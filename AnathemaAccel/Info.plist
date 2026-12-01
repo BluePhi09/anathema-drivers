@@ -39,8 +39,15 @@
 		<dict>
 			<key>CFBundleIdentifier</key>
 			<string>net.summyt.anathema.accel</string>
+			<key>IOAccelDisplayPipeCapabilities</key>
+			<dict>
+				<key>DisplayPipeSupported</key>
+				<true/>
+				<key>TransactionsSupported</key>
+				<true/>
+			</dict>
 			<key>IOClass</key>
-			<string>AnathemaAccel</string>
+			<string>AnathemaGA</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
 			<key>IOPCIMatch</key>
@@ -54,6 +61,8 @@
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.AppleGraphicsDeviceControl</key>
+		<string>1.0.0</string>
+		<key>com.apple.iokit.IOAcceleratorFamily2</key>
 		<string>1.0.0</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
 		<string>2.0</string>

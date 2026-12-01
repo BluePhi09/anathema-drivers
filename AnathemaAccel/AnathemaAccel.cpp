@@ -94,6 +94,16 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	}
 	case 0x2001:
 		return kIOReturnSuccess;
+	case 0x921: // logical device capabilities, 176 bytes in/out (u32 device/stream id first). v1: keep the id,
+	            // report nothing else; bit 0 of byte 8 would ask IOPresentment to gather link capabilities
+		if (!o || osz < 0xb0) return kIOReturnBadArgument;
+		{
+			uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
+			bzero(o, 0xb0);
+			*(uint32_t *)o = id;
+		}
+		*outSize = 0xb0;
+		return kIOReturnSuccess;
 	default:
 		return kIOReturnUnsupported;
 	}

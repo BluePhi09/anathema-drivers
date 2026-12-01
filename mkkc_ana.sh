@@ -11,7 +11,7 @@ python3 $T/kcbuild.py --kernel k_26B131/kdk_files/System/Library/Kernels/kernel 
   --prefer-last com.apple.kec.corecrypto --prefer-last com.apple.kec.Compression --prefer-last com.apple.kec.pthread --prefer-last com.apple.kec.Libm \
   --prefer-last com.apple.kec.AppleEncryptedArchive --prefer-last com.apple.kec.XrtHostedXnu --prefer-last com.apple.security.AppleImage4 \
   --override com.apple.filesystems.lifs=$PWD/ext_ovr/lifs.kext --override com.apple.iokit.CoreAnalyticsFamily=$PWD/ext_ovr/CoreAnalyticsFamily.kext --override com.apple.iokit.IOHIDFamily=$PWD/ext_ovr/IOHIDFamily.kext --override com.apple.iokit.IOGraphicsFamily=$PWD/ext_ovr/IOGraphicsFamily.kext \
-  --override com.apple.AppleGPUWrangler=$PWD/ext_ovr/AppleGPUWrangler.kext --override com.apple.AppleGraphicsDeviceControl=$PWD/ext_ovr/AppleGraphicsDeviceControl.kext \
+  --override com.apple.iokit.IOAcceleratorFamily2=$PWD/ext_ovr/IOAcceleratorFamily2.kext --override com.apple.AppleGPUWrangler=$PWD/ext_ovr/AppleGPUWrangler.kext --override com.apple.AppleGraphicsDeviceControl=$PWD/ext_ovr/AppleGraphicsDeviceControl.kext \
   --strip com.apple.security.AppleImage4:AppleSecurityExtension --strip com.apple.kext.CoreTrust:AppleSecurityExtension \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out $PWD/xkc_$TAG.bin $(cat $T/kc-roots.txt) com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel 2>&1 | grep -E 'selected|rror' || true
 if [ "$(diff <(awk '{print $1, $2}' xkc_wr2.bin.map) <(awk '{print $1, $2}' xkc_$TAG.bin.map) | grep -c '^<')" != 0 ]; then echo "LAYOUT CHANGED, not deploying"; exit 1; fi
