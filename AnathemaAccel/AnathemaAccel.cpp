@@ -77,7 +77,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		bzero(o, osz);
 		*(uint32_t *)(o + 0x0) = 1;
 		strlcpy((char *)o + 4, "Anathema", 32);
-		*(uint32_t *)(o + 0x24) = 0x1234;
+		*(uint32_t *)(o + 0x24) = 0x8086;	// IOPresentment special-cases Intel (0x8086) and Apple (0x106b)
 		*(uint32_t *)(o + 0x28) = 2;
 		*outSize = 44;
 		return kIOReturnSuccess;
@@ -94,6 +94,39 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	}
 	case 0x2001:
 		return kIOReturnSuccess;
+	case 0x711: { // display pipeline capabilities: 6508-byte table query {u32 stream; u32 table type; u32 count}.
+	              // IOPresentment asks per table type (0x10 first, 0x8 scaler, 0x4, ...); the reply's count at
+	              // +8 must be 1..8. v2: one zeroed entry per table.
+		if (!o || osz < 12) return kIOReturnBadArgument;
+		uint32_t q[3] = {0, 0, 0};
+		if (in && inSize >= 12) memcpy(q, in, 12);
+		bzero(o, osz);
+		*(uint32_t *)(o + 0) = q[0];
+		*(uint32_t *)(o + 4) = q[1];
+		*(uint32_t *)(o + 8) = 1;
+		if (q[1] == 0x10 && osz >= 0xc + 0x32c) {
+			// table 0x10 describes planes, 0x32c bytes each from +0xc: flags @0, blend type @4, a u64 count
+			// of 32-byte format records @0x1c, records from @0x24 with a pixel format mask at +0x10.
+			// One plane with one format record: mask bit 0 (32-bit ARGB/BGRA, which the VGA framebuffer is)
+			uint8_t *plane = o + 0xc;
+			*(uint64_t *)(plane + 0x1c) = 1;
+			*(uint32_t *)(plane + 0x24 + 0x10) = 0x1;
+		}
+		if (q[1] == 0x40 && osz >= 0xc + 0x32c) {
+			// table 0x40 is the inline buffer (IB). IOPresentment only builds InlineBufferDictionary from an
+			// entry with nonzero max height/width, and CoreDisplay calls the capabilities MALFORMED (0x2004,
+			// missing key) without it. Entry: flags @0, activation/deactivation latency floats @4/@8,
+			// max height @0xc, max width @0x10, AGDC pixel format @0x14.
+			uint8_t *ib = o + 0xc;
+			*(uint32_t *)(ib + 0x0) = 1;
+			*(uint32_t *)(ib + 0xc) = 4096;
+			*(uint32_t *)(ib + 0x10) = 4096;
+			*(uint32_t *)(ib + 0x14) = 0x1;
+		}
+		static int logged;
+		if (logged++ < 24) IOLog("anathema-agdc: 0x711 table type 0x%x (asked %u entries)\n", q[1], q[2]);
+		return kIOReturnSuccess;
+	}
 	case 0x921: // logical device capabilities, 176 bytes in/out (u32 device/stream id first). v1: keep the id,
 	            // report nothing else; bit 0 of byte 8 would ask IOPresentment to gather link capabilities
 		if (!o || osz < 0xb0) return kIOReturnBadArgument;
