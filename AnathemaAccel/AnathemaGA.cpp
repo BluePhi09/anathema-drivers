@@ -6,6 +6,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/graphics/IOFramebuffer.h>
 #include "RuntimeVT.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
@@ -16,10 +17,22 @@ FAMILY_VT(vt_IOAccelSurface, "__ZTV14IOAccelSurface")
 FAMILY_VT(vt_IOAccelResource2, "__ZTV16IOAccelResource2")
 FAMILY_VT(vt_IOAccelMemoryMap, "__ZTV16IOAccelMemoryMap")
 FAMILY_VT(vt_IOAccelSysMemory, "__ZTV16IOAccelSysMemory")
+FAMILY_VT(vt_IOAccelDisplayPipe, "__ZTV18IOAccelDisplayPipe")
 
 // exported family methods called directly
 extern "C" bool fam_IOAccelTask_init(void *task, void *accel, unsigned int options, void *allocators)
     asm("__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator");
+extern "C" IOFramebuffer *fam_pipe_getFramebuffer(const void *pipe) asm("__ZNK18IOAccelDisplayPipe14getFramebufferEv");
+extern "C" void *fam_tx_getPlaneIOSurface(const void *tx, unsigned plane, unsigned index)
+    asm("__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj");
+// IOSurface (IOSurface.kext) accessors
+extern "C" IOMemoryDescriptor *sfc_getMemoryDescriptor(const void *s) asm("__ZNK9IOSurface19getMemoryDescriptorEv");
+extern "C" uint32_t sfc_getWidth(const void *s) asm("__ZNK9IOSurface8getWidthEv");
+extern "C" uint32_t sfc_getHeight(const void *s) asm("__ZNK9IOSurface9getHeightEv");
+extern "C" uint32_t sfc_getBytesPerRow(const void *s) asm("__ZNK9IOSurface14getBytesPerRowEv");
+extern "C" uint32_t sfc_getPixelFormat(const void *s) asm("__ZNK9IOSurface14getPixelFormatEv");
+extern "C" uint32_t sfc_getBaseOffset(const void *s) asm("__ZNK9IOSurface13getBaseOffsetEv");
+extern "C" uint32_t sfc_getSurfaceID(const void *s) asm("__ZNK9IOSurface12getSurfaceIDEv");
 
 ANA_FAMILY_CLASS(IOGraphicsAccelerator2, IOService, 0xdd8)
 ANA_FAMILY_CLASS(IOAccelEventMachineFast2, OSObject, 0xd30)
@@ -28,6 +41,7 @@ ANA_FAMILY_CLASS(IOAccelSurface, OSObject, 0x1338)
 ANA_FAMILY_CLASS(IOAccelResource2, OSObject, 0x180)
 ANA_FAMILY_CLASS(IOAccelMemoryMap, OSObject, 0x118)
 ANA_FAMILY_CLASS(IOAccelSysMemory, OSObject, 0x198)
+ANA_FAMILY_CLASS(IOAccelDisplayPipe, IOService, 0x318)
 
 #define ANA_SUBCLASS(name, family)                                                                 \
 	class name : public family {                                                               \
@@ -42,6 +56,7 @@ ANA_SUBCLASS(AnaSurface, IOAccelSurface)
 ANA_SUBCLASS(AnaResource, IOAccelResource2)
 ANA_SUBCLASS(AnaMemoryMap, IOAccelMemoryMap)
 ANA_SUBCLASS(AnaSysMemory, IOAccelSysMemory)
+ANA_SUBCLASS(AnaDisplayPipe, IOAccelDisplayPipe)
 
 // ---- the accelerator -----------------------------------------------------------------------------
 static AnaVT gaVT = {vt_IOGraphicsAccelerator2, 351};
@@ -105,7 +120,7 @@ static uintptr_t ga_createDisplayPipe(void *self, uintptr_t fb, uintptr_t index,
 }
 static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
-	void *pipe = ((ga_ndp_fn)gaVT.family[2 + 329])(self);
+	void *pipe = new AnaDisplayPipe;
 	IOLog("anathema-ga: newDisplayPipe -> %p\n", pipe);
 	return (uintptr_t)pipe;
 }
@@ -283,3 +298,129 @@ ANA_DEFINE_CLASS(AnaMemoryMap, IOAccelMemoryMap)
 static AnaVT smVT = {vt_IOAccelSysMemory, 67};
 void AnaSysMemory::installVT() { anaInstallVT(this, smVT, nullptr, nullptr, 0); }
 ANA_DEFINE_CLASS(AnaSysMemory, IOAccelSysMemory)
+
+// ---- display pipe: software scanout ------------------------------------------------------------------
+// The family runs a transaction like this (IOAccelDisplayPipe::event_interrupt_gated): once the GPU events a
+// transaction waits on have passed, it makes it the live transaction (+0x248), calls performTransaction to
+// program the hardware, then asks isTransactionComplete and completes it. The base class answers
+// unsupported / never. Here there is no hardware: performTransaction copies the transaction's plane-0
+// IOSurface into the framebuffer's VRAM, and the transaction is complete as soon as that returns.
+static AnaVT dpVT = {vt_IOAccelDisplayPipe, 306};
+
+struct AnaScanout {
+	IOMemoryMap *vram;
+	uint8_t *base;
+	uint32_t width, height, rowBytes, depthBytes;
+};
+static AnaScanout gScanout;
+
+static bool dp_mapVRAM(IOFramebuffer *fb)
+{
+	IODisplayModeID mode = 0;
+	IOIndex depth = 0;
+	IOPixelInformation info;
+	bzero(&info, sizeof info);
+	if (fb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess ||
+	    fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &info) != kIOReturnSuccess)
+		return false;
+	if (info.activeWidth != gScanout.width || info.activeHeight != gScanout.height || info.bytesPerRow != gScanout.rowBytes) {
+		if (gScanout.vram) {
+			gScanout.vram->release();
+			gScanout.vram = nullptr;
+		}
+	}
+	if (!gScanout.vram) {
+		IODeviceMemory *aperture = fb->getApertureRange(kIOFBSystemAperture);
+		if (!aperture)
+			return false;
+		gScanout.vram = aperture->map(kIOMapWriteCombineCache);
+		aperture->release();
+		if (!gScanout.vram)
+			return false;
+		gScanout.base = (uint8_t *)gScanout.vram->getVirtualAddress();
+		gScanout.width = info.activeWidth;
+		gScanout.height = info.activeHeight;
+		gScanout.rowBytes = info.bytesPerRow;
+		gScanout.depthBytes = info.bitsPerPixel / 8;
+		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, vram %p (%llu bytes)\n", gScanout.width,
+		      gScanout.height, gScanout.rowBytes, (unsigned)info.bitsPerPixel, gScanout.base,
+		      (unsigned long long)gScanout.vram->getLength());
+	}
+	return gScanout.base != nullptr;
+}
+
+static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	static int calls;
+	bool log = calls++ < 6;
+	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
+	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	if (!fb || !sfc) {
+		if (log)
+			IOLog("anathema-dp: transaction %d: fb %p surface %p, nothing to show\n", calls, fb, sfc);
+		return kIOReturnSuccess;
+	}
+	if (!dp_mapVRAM(fb)) {
+		if (log)
+			IOLog("anathema-dp: transaction %d: no VRAM mapping\n", calls);
+		return kIOReturnSuccess;
+	}
+	IOMemoryDescriptor *md = sfc_getMemoryDescriptor(sfc);
+	uint32_t w = sfc_getWidth(sfc), h = sfc_getHeight(sfc), bpr = sfc_getBytesPerRow(sfc), off = sfc_getBaseOffset(sfc);
+	if (log)
+		IOLog("anathema-dp: transaction %d: surface %u %ux%u bpr %u fmt %08x off %u md %p\n", calls,
+		      sfc_getSurfaceID(sfc), w, h, bpr, sfc_getPixelFormat(sfc), off, md);
+	if (!md)
+		return kIOReturnSuccess;
+	IOMemoryMap *map = md->map();
+	if (!map)
+		return kIOReturnSuccess;
+	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
+	uint64_t srcLen = map->getLength();
+	uint32_t rows = h < gScanout.height ? h : gScanout.height;
+	uint32_t cols = (w < gScanout.width ? w : gScanout.width) * gScanout.depthBytes;
+	if (cols > bpr)
+		cols = bpr;
+	for (uint32_t y = 0; y < rows; y++) {
+		if (off + (uint64_t)y * bpr + cols > srcLen)
+			break;
+		memcpy(gScanout.base + (size_t)y * gScanout.rowBytes, src + (size_t)y * bpr, cols);
+	}
+	map->release();
+	return kIOReturnSuccess;
+}
+static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return 1; }
+typedef uintptr_t (*dp_tx_fn)(void *, uintptr_t);
+static uintptr_t dp_validateTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	uintptr_t r = ((dp_tx_fn)dpVT.family[2 + 276])(self, tx);
+	static int calls;
+	if (calls++ < 6)
+		IOLog("anathema-dp: validateTransaction(%p) surface %p -> 0x%lx\n", (void *)tx,
+		      tx ? fam_tx_getPlaneIOSurface((void *)tx, 0, 0) : nullptr, r);
+	return r;
+}
+static uintptr_t dp_submitTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	uintptr_t r = ((dp_tx_fn)dpVT.family[2 + 279])(self, tx);
+	static int calls;
+	if (calls++ < 6)
+		IOLog("anathema-dp: submitTransaction(%p) -> 0x%lx\n", (void *)tx, r);
+	return r;
+}
+static uintptr_t dp_beginTransaction(void *self, uintptr_t ev, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	static int calls;
+	if (calls++ < 6)
+		IOLog("anathema-dp: beginTransaction(%p)\n", (void *)ev);
+	return ((dp_tx_fn)dpVT.family[2 + 283])(self, ev);
+}
+void AnaDisplayPipe::installVT()
+{
+	static const int slots[] = {277, 278, 276, 279, 283};
+	static void *const fns[] = {(void *)dp_performTransaction, (void *)dp_isTransactionComplete,
+		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction};
+	anaInstallVT(this, dpVT, slots, fns, 5);
+	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
+}
+ANA_DEFINE_CLASS(AnaDisplayPipe, IOAccelDisplayPipe)
