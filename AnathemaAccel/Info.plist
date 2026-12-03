@@ -64,6 +64,8 @@
 		<string>1.0.0</string>
 		<key>com.apple.iokit.IOAcceleratorFamily2</key>
 		<string>1.0.0</string>
+		<key>com.apple.iokit.IONDRVSupport</key>
+		<string>1.0.0b1</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
 		<string>2.0</string>
 		<key>com.apple.iokit.IOSurface</key>

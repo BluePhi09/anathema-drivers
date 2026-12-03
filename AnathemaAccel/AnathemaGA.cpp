@@ -25,6 +25,8 @@ FAMILY_VT(vt_IOAccelDisplayPipe, "__ZTV18IOAccelDisplayPipe")
 extern "C" bool fam_IOAccelTask_init(void *task, void *accel, unsigned int options, void *allocators)
     asm("__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator");
 extern "C" IOFramebuffer *fam_pipe_getFramebuffer(const void *pipe) asm("__ZNK18IOAccelDisplayPipe14getFramebufferEv");
+extern "C" IOReturn ndrv_getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info)
+    asm("__ZN17IONDRVFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation");
 extern "C" void fam_pipe_signalVBLInterrupt(void *pipe, void *ref) asm("__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv");
 extern "C" void *fam_tx_getPlaneIOSurface(const void *tx, unsigned plane, unsigned index)
     asm("__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj");
@@ -440,11 +442,54 @@ static void dp_vblTick(OSObject *, IOTimerEventSource *t)
 	}
 	t->setTimeoutUS(16667);
 }
+// 0 Hz: IONDRV's boot-display mode has no timing, so its getInformationForDisplayMode reports a refresh rate of
+// 0 and WindowServer's display mode is 1280x800 at 0 Hz. Give the framebuffer object a copy of its vtable whose
+// getInformationForDisplayMode answers 60 Hz when IONDRV says 0. The slot is found by scanning for IONDRV's
+// exported implementation, so no IOFramebuffer slot number is hardcoded.
+#define FB_VT_COPY 1024
+static void *gFbVT[FB_VT_COPY];
+static IOReturn fb_getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info)
+{
+	IOReturn r = ndrv_getInformationForDisplayMode(fb, mode, info);
+	static int calls;
+	if (r == kIOReturnSuccess && info && info->refreshRate == 0)
+		info->refreshRate = 60 << 16;
+	if (calls++ < 6)
+		IOLog("anathema-fb: mode %d info -> 0x%x %ux%u refresh 0x%x\n", mode, r, info ? info->nominalWidth : 0,
+		      info ? info->nominalHeight : 0, info ? info->refreshRate : 0);
+	return r;
+}
+static void fb_install60Hz(IOFramebuffer *fb)
+{
+	if (!fb || gFbVT[0])
+		return;
+	void **orig = *(void ***)fb;
+	int slot = -1;
+	for (int i = 0; i < FB_VT_COPY; i++)
+		if (orig[i] == (void *)ndrv_getInformationForDisplayMode) {
+			slot = i;
+			break;
+		}
+	if (slot < 0) {
+		IOLog("anathema-fb: %s: getInformationForDisplayMode not in its vtable, leaving it\n", fb->getMetaClass()->getClassName());
+		return;
+	}
+	// the vtable pointer points past offset-to-top and typeinfo; copy those too
+	void **origFull = orig - 2;
+	for (int i = 0; i < FB_VT_COPY; i++)
+		gFbVT[i] = origFull[i];
+	gFbVT[2 + slot] = (void *)fb_getInformationForDisplayMode;
+	*(void ***)fb = &gFbVT[2];
+	IOLog("anathema-fb: %s slot %d: refresh 0 now reads as 60 Hz\n", fb->getMetaClass()->getClassName(), slot);
+}
+
 typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb, uintptr_t index, uintptr_t)
 {
 	uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
-	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r);
+	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r & 0xff);
+	if (r & 0xff)
+		fb_install60Hz((IOFramebuffer *)fb);
 	if (r && !gVBLPipe) {
 		gVBLLoop = IOWorkLoop::workLoop();
 		gVBLTimer = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_vblTick) : nullptr;
