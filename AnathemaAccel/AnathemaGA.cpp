@@ -7,6 +7,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include "RuntimeVT.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
@@ -23,6 +25,7 @@ FAMILY_VT(vt_IOAccelDisplayPipe, "__ZTV18IOAccelDisplayPipe")
 extern "C" bool fam_IOAccelTask_init(void *task, void *accel, unsigned int options, void *allocators)
     asm("__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator");
 extern "C" IOFramebuffer *fam_pipe_getFramebuffer(const void *pipe) asm("__ZNK18IOAccelDisplayPipe14getFramebufferEv");
+extern "C" void fam_pipe_signalVBLInterrupt(void *pipe, void *ref) asm("__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv");
 extern "C" void *fam_tx_getPlaneIOSurface(const void *tx, unsigned plane, unsigned index)
     asm("__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj");
 // IOSurface (IOSurface.kext) accessors
@@ -415,12 +418,68 @@ static uintptr_t dp_beginTransaction(void *self, uintptr_t ev, uintptr_t, uintpt
 		IOLog("anathema-dp: beginTransaction(%p)\n", (void *)ev);
 	return ((dp_tx_fn)dpVT.family[2 + 283])(self, ev);
 }
+// VBL: the family's enableVBLInterrupt only arms the framebuffer's hardware VBL interrupt, which QEMU's VGA
+// never raises, so VBL notify requests from WindowServer would never complete. A 60 Hz timer on our own work
+// loop stands in for the interrupt and calls the family's signalVBLInterrupt (normally run from the primary
+// interrupt), which wakes the pipe's gated VBL handler. Pipe fields (KDK 26B131): +0x2a8 VBL enable count,
+// +0x2a0 pending VBL notifies, +0x281 transaction interrupt enabled.
+static IOWorkLoop *gVBLLoop;
+static IOTimerEventSource *gVBLTimer;
+static void *gVBLPipe;
+static uint64_t gVBLTicks;
+#define DP_FIELD(p, off, type) (*(volatile type *)((uint8_t *)(p) + (off)))
+static void dp_vblTick(OSObject *, IOTimerEventSource *t)
+{
+	void *pipe = gVBLPipe;
+	if (pipe) {
+		fam_pipe_signalVBLInterrupt(pipe, pipe);
+		gVBLTicks++;
+		if (gVBLTicks == 60 || gVBLTicks == 600 || gVBLTicks == 3600 || gVBLTicks % 36000 == 0)
+			IOLog("anathema-dp: vbl tick %llu: enable %d notifies %d txint %d\n", gVBLTicks,
+			      DP_FIELD(pipe, 0x2a8, int), DP_FIELD(pipe, 0x2a0, int), DP_FIELD(pipe, 0x281, uint8_t));
+	}
+	t->setTimeoutUS(16667);
+}
+typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb, uintptr_t index, uintptr_t)
+{
+	uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
+	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r);
+	if (r && !gVBLPipe) {
+		gVBLLoop = IOWorkLoop::workLoop();
+		gVBLTimer = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_vblTick) : nullptr;
+		if (gVBLTimer && gVBLLoop->addEventSource(gVBLTimer) == kIOReturnSuccess) {
+			gVBLPipe = self;
+			gVBLTimer->setTimeoutUS(16667);
+			IOLog("anathema-dp: software vbl at 60 Hz\n");
+		} else
+			IOLog("anathema-dp: no vbl timer\n");
+	}
+	return r;
+}
+typedef void (*dp_void_fn)(void *);
+#define DP_LOGGED(fn, slot, label)                                                                  \
+	static uintptr_t fn(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)    \
+	{                                                                                         \
+		static int calls;                                                                 \
+		if (calls++ < 8)                                                                  \
+			IOLog("anathema-dp: %s (enable %d notifies %d)\n", label, DP_FIELD(self, 0x2a8, int), \
+			      DP_FIELD(self, 0x2a0, int));                                         \
+		((dp_void_fn)dpVT.family[2 + slot])(self);                                         \
+		return 0;                                                                         \
+	}
+DP_LOGGED(dp_enableVBL, 271, "enableVBLInterrupt")
+DP_LOGGED(dp_disableVBL, 272, "disableVBLInterrupt")
+DP_LOGGED(dp_enableTxInt, 273, "enableTransactionInterrupt")
+DP_LOGGED(dp_disableTxInt, 274, "disableTransactionInterrupt")
+
 void AnaDisplayPipe::installVT()
 {
-	static const int slots[] = {277, 278, 276, 279, 283};
+	static const int slots[] = {277, 278, 276, 279, 283, 266, 271, 272, 273, 274};
 	static void *const fns[] = {(void *)dp_performTransaction, (void *)dp_isTransactionComplete,
-		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction};
-	anaInstallVT(this, dpVT, slots, fns, 5);
+		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction, (void *)dp_init,
+		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt};
+	anaInstallVT(this, dpVT, slots, fns, 10);
 	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
 }
 ANA_DEFINE_CLASS(AnaDisplayPipe, IOAccelDisplayPipe)
