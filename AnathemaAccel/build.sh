@@ -7,6 +7,7 @@ F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -DKERNEL -DKERNEL_PRIVATE -
 clang++ $F -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -c AnathemaAccel.cpp -o a.o
 clang++ $F -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -Wno-unused-parameter -c AnathemaGA.cpp -o g.o
 clang $F -c info.c -o i.o
-clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic a.o g.o i.o -L$SDK/usr/lib -lkmodc++ -lkmod -lcc_kext -o AnathemaAccel
+clang $F -c kmod_glue.c -o k.o
+clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic a.o g.o i.o k.o -o AnathemaAccel
 rm -rf AnathemaAccel.kext && mkdir -p AnathemaAccel.kext/Contents/MacOS
 cp Info.plist AnathemaAccel.kext/Contents/ && cp AnathemaAccel AnathemaAccel.kext/Contents/MacOS/
