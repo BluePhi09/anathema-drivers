@@ -13,7 +13,7 @@
 # NET3P_EXPERIMENTAL=1 also builds, untested and not used by the stick:
 #   AppleIGC.kext   Intel I225/I226 2.5GbE (SongXiaoXi, GPLv2, Linux igc)   links cleanly
 #   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (donatengit, GPLv2, Linux igb)   loads on QEMU igb and
-#                   brings the link up, then the first ifconfig on it hung (not debugged)
+#                   brings the link up, but with it loaded the in-guest probe stopped answering (cause not found)
 # Our own kmod_glue.c replaces the SDK's libkmod (same as AnathemaAccel).
 # usage: build.sh OUTDIR    -> OUTDIR/RealtekRTL8111.kext OUTDIR/IntelMausiEthernet.kext
 set -euo pipefail
