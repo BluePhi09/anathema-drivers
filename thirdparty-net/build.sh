@@ -17,6 +17,10 @@
 #   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (ayushere fork of donatengit, GPLv2, Linux igb)
 #                   works on QEMU igb (82576): DHCP, 16 ms ping, HTTPS, 20 MB at ~16 MB/s. The donatengit
 #                   build hung the guest after link up (unbounded IPv6 header walk; the fork bounds it).
+#   itlwm.kext      Intel Wi-Fi (OpenIntelWireless, GPLv2; firmware under Intel's iwlwifi license, redistributable in
+#                   binary form), presented as an ethernet interface. Builds and links into a 27.3 collection;
+#                   untested (QEMU has no Wi-Fi). Joining a network needs WiFiConfig entries or a client app; none
+#                   ship: the sample networks in upstream's Info.plist are stripped to an empty WiFiConfig dict.
 # Our own kmod_glue.c replaces the SDK's libkmod (same as AnathemaAccel).
 # usage: build.sh OUTDIR    -> OUTDIR/RealtekRTL8111.kext OUTDIR/IntelMausiEthernet.kext
 set -euo pipefail
@@ -33,6 +37,7 @@ git -C "$W/mausi" apply "$HERE/IntelMausi-minpkt.patch"
 if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   fetch igc https://github.com/SongXiaoXi/AppleIGC.git 8802cba391e68ad66fdabacc7a0f5e9e0cd61597
   fetch igb https://github.com/ayushere/AppleIGB.git 2a52697eed2f8a783d19865280ecad635f29bd12
+  fetch itlwm https://github.com/OpenIntelWireless/itlwm.git 53c51c2cdd6e4b69beb91f310d74c53422b0f8bd
   git -C "$W/igc" apply "$HERE/AppleIGC-spi.patch"
   git -C "$W/igb" apply "$HERE/AppleIGB-msi.patch"
 fi
@@ -90,3 +95,53 @@ if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   kext "$W/igb/AppleIGB" AppleIGB com.amdosx.driver.AppleIGB e1000_82575.c e1000_api.c e1000_base.c e1000_i210.c e1000_mac.c \
     e1000_manage.c e1000_mbx.c e1000_nvm.c e1000_phy.c igb_param.c igb_vmdq.c
 fi
+
+itlwm() { # no source patch; own multi-directory build, mirrors the Xcode itlwm target (all .c compiled as C++)
+  local SRC=$W/itlwm NAME=itlwm BID=com.zxystd.itlwm VER=2.4.0 B=$W/obj/itlwm f
+  local INCS="-I$H -I$SRC/itl80211/openbsd -I$SRC/itl80211 -I$SRC/include -I$SRC/itl80211/linux -I$SRC/itlwm -I$SRC/itlwm/hal_iwm -I$SRC/itlwm/hal_iwn -I$SRC/itlwm/hal_iwx -I$SRC/include/HAL -I$SRC"
+  local F="-arch x86_64 -mkernel -fno-builtin -nostdinc $INCS -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -D__PRIVATE_SPI__ -DIEEE80211_STA_ONLY -DITLWM_VERSION=\"$VER\" -DGIT_COMMIT=\"$(git -C "$SRC" rev-parse --short HEAD)\" -mmacosx-version-min=10.15 -O1 -w"
+  rm -rf "$B"; mkdir -p "$B"
+  # Xcode's "Generate Firmware" phase: zlib-compress itlwm/firmware/* into include/FwBinary.cpp (untracked, never committed)
+  python3 -I "$SRC/scripts/zlib_compress_fw.py" "$SRC/include/FwBinary.cpp" "$SRC/itlwm/firmware/"
+  cat > "$B/info.c" <<C
+#include <mach/mach_types.h>
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL($BID, "$VER", _start, _stop)
+__private_extern__ kmod_start_func_t *_realmain = 0;
+__private_extern__ kmod_stop_func_t *_antimain = 0;
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+C
+  # Sources phase: itl80211 (all), itlwm/hal_*, itlwm.cpp, pm.cpp, ItlNetworkUserClient.cpp, ItlHalService.cpp, FwBinary.cpp
+  local FILES; FILES=$( (find "$SRC/itl80211" "$SRC/itlwm/hal_iwm" "$SRC/itlwm/hal_iwn" "$SRC/itlwm/hal_iwx" \( -name '*.c' -o -name '*.cpp' \)
+    ls "$SRC/itlwm/itlwm.cpp" "$SRC/itlwm/pm.cpp" "$SRC/itlwm/ItlNetworkUserClient.cpp" "$SRC/include/HAL/ItlHalService.cpp" "$SRC/include/FwBinary.cpp") | grep -v -E '/(des|md4|xform)' )
+  local n=0 pids=()
+  while IFS= read -r f; do
+    n=$((n+1))
+    clang++ -x c++ $F -fapple-kext -std=gnu++14 -fno-rtti -fno-exceptions -Wno-deprecated-register -include "$SRC/itlwm/PrivateSPI.pch" -c "$f" -o "$B/$n.$(basename "$f").o" &
+    pids+=($!); if [ ${#pids[@]} -ge 8 ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
+  done <<< "$FILES"
+  for n in ${pids[@]+"${pids[@]}"}; do wait "$n"; done
+  clang $F -c "$B/info.c" -o "$B/info.o"; clang $F -c "$HERE/kmod_glue.c" -o "$B/glue.o"
+  clang++ -arch x86_64 -mmacosx-version-min=10.15 -nostdlib -Xlinker -kext -Xlinker -export_dynamic "$B"/*.o -o "$B/$NAME"
+  local K=$OUT/$NAME.kext; rm -rf "$K"; mkdir -p "$K/Contents/MacOS"
+  cp "$B/$NAME" "$K/Contents/MacOS/"
+  python3 -I - "$SRC/itlwm/Info.plist" "$K/Contents/Info.plist" "$BID" "$NAME" "$VER" <<'PY'
+import plistlib, re, sys
+src, dst, bid, name, ver = sys.argv[1:]
+s = open(src).read()
+for k, v in (('PRODUCT_BUNDLE_IDENTIFIER', bid), ('EXECUTABLE_NAME', name), ('PRODUCT_NAME', name), ('MODULE_VERSION', ver),
+             ('DEVELOPMENT_LANGUAGE', 'en'), ('PRODUCT_BUNDLE_PACKAGE_TYPE', 'KEXT')):
+    s = re.sub(r'\$[({]' + k + r'[)}]', v, s)
+left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]', s)
+if left: sys.exit('unsubstituted build variables: %s' % left)
+d = plistlib.loads(s.encode())
+for v in d.get('IOKitPersonalities', {}).values():
+    if 'WiFiConfig' in v: v['WiFiConfig'] = {}  # drop upstream's sample networks, no credentials ship
+if re.search(r'ssid|password', plistlib.dumps(d).decode(), re.I): sys.exit('credentials left in Info.plist')
+open(dst, 'wb').write(plistlib.dumps(d))
+PY
+  plutil -lint -s "$K/Contents/Info.plist"
+  echo "built $K"
+}
+if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then itlwm; fi
