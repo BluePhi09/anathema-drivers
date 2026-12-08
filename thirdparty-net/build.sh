@@ -54,7 +54,10 @@ kext() { # srcdir name bundleid cfiles...
   local B=$W/obj/$NAME PCH INC VER f; rm -rf "$B"; mkdir -p "$B"
   PCH=$(ls "$SRC"/*Prefix.pch 2>/dev/null || true); INC=${PCH:+-include $PCH}
   VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$SRC/Info.plist" 2>/dev/null || echo 1.0.0)
-  case "$VER" in *'$'*) VER=1.0.0;; esac
+  case "$VER" in *'$'*) # the plist takes it from the Xcode project (RealtekRTL8111 uses bare $MARKETING_VERSION)
+    VER=$(grep -h -m1 -o 'MARKETING_VERSION = [0-9.]*' "$SRC"/../*.xcodeproj/project.pbxproj 2>/dev/null | head -1 | grep -o '[0-9.]*$' || true)
+    VER=${VER:-1.0.0};;
+  esac
   cat > "$B/info.c" <<C
 #include <mach/mach_types.h>
 extern kern_return_t _start(kmod_info_t *, void *);
@@ -78,6 +81,7 @@ s = re.sub(r'com\.insanelymac\.\$[({]PRODUCT_NAME[^)}]*[)}]', bid, s)
 for k, v in (('PRODUCT_BUNDLE_IDENTIFIER', bid), ('EXECUTABLE_NAME', name), ('PRODUCT_NAME', name),
              ('MODULE_VERSION', ver), ('CURRENT_PROJECT_VERSION', ver), ('MARKETING_VERSION', ver), ('DEVELOPMENT_LANGUAGE', 'en')):
     s = re.sub(r'\$[({]' + k + r'(:[a-z0-9]+)?[)}]', v, s)
+    s = re.sub(r'\$' + k + r'\b', v, s)  # bare form, e.g. $MODULE_VERSION in the Mieze plists
 import plistlib
 d = plistlib.loads(s.encode())
 for k, v in (('CFBundleIdentifier', bid), ('CFBundleExecutable', name), ('CFBundleName', name), ('CFBundlePackageType', 'KEXT'),
@@ -86,7 +90,7 @@ for k, v in (('CFBundleIdentifier', bid), ('CFBundleExecutable', name), ('CFBund
 for v in d.get('IOKitPersonalities', {}).values():
     v.setdefault('CFBundleIdentifier', bid)
 s = plistlib.dumps(d).decode()
-left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]', s)
+left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]|\$[A-Z][A-Z_]{2,}\b', s)
 if left: sys.exit('unsubstituted build variables: %s' % left)
 open(dst, 'w').write(s)
 PY
@@ -140,7 +144,7 @@ s = open(src).read()
 for k, v in (('PRODUCT_BUNDLE_IDENTIFIER', bid), ('EXECUTABLE_NAME', name), ('PRODUCT_NAME', name), ('MODULE_VERSION', ver),
              ('DEVELOPMENT_LANGUAGE', 'en'), ('PRODUCT_BUNDLE_PACKAGE_TYPE', 'KEXT')):
     s = re.sub(r'\$[({]' + k + r'[)}]', v, s)
-left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]', s)
+left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]|\$[A-Z][A-Z_]{2,}\b', s)
 if left: sys.exit('unsubstituted build variables: %s' % left)
 d = plistlib.loads(s.encode())
 for v in d.get('IOKitPersonalities', {}).values():
