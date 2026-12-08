@@ -14,16 +14,16 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 bash "$here/build.sh" "$t/build" >"$t/build.log" 2>&1 || { tail -20 "$t/build.log" >&2; echo "build failed" >&2; exit 1; }
 mkdir -p "$t/pkg/source"
 cp -R "$t/build/RealtekRTL8111.kext" "$t/build/IntelMausiEthernet.kext" "$t/pkg/"
-for k in AppleIGC AppleIGB itlwm; do [ -d "$t/build/$k.kext" ] && cp -R "$t/build/$k.kext" "$t/pkg/"; done
+for k in AppleIGC AppleIGB AtherosE2200Ethernet itlwm; do [ -d "$t/build/$k.kext" ] && cp -R "$t/build/$k.kext" "$t/pkg/"; done
 if [ -d "$t/build/itlwm.kext" ]; then cp "$t/build/.src/itlwm/iwlwifi-firmware-license" "$t/pkg/LICENSE-iwlwifi-firmware.txt"; fi
 cp "$here"/*.patch "$here/build.sh" "$here/kmod_glue.c" "$t/pkg/source/"
 {
   echo "RealtekRTL8111.kext and IntelMausiEthernet.kext, by Laura Mueller (Mieze), GPLv2."
   echo "Built for the Anathema macOS 27 kext collection with source/build.sh from these trees:"
   grep -E '^fetch ' "$here/build.sh" | awk '{print "  " $3 " @ " $4}'
-  if [ -d "$t/build/itlwm.kext" ]; then
-    echo "itlwm.kext (OpenIntelWireless, GPLv2; firmware under Intel's iwlwifi license, see LICENSE-iwlwifi-firmware.txt):"
-    grep -E '^ +fetch itlwm ' "$here/build.sh" | awk '{print "  " $3 " @ " $4}'
+  if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
+    echo "Experimental drivers (GPLv2; itlwm's firmware is under Intel's iwlwifi license, see LICENSE-iwlwifi-firmware.txt):"
+    grep -E '^ +fetch ' "$here/build.sh" | awk '{print "  " $3 " @ " $4}'
   fi
   echo "plus the patches in source/."
 } > "$t/pkg/SOURCES.txt"

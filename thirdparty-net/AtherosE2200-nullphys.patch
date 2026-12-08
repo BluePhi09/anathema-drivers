@@ -1,0 +1,30 @@
+diff --git a/AtherosE2200Ethernet/AtherosE2200Ethernet.cpp b/AtherosE2200Ethernet/AtherosE2200Ethernet.cpp
+index 8c89de5..478b59f 100644
+--- a/AtherosE2200Ethernet/AtherosE2200Ethernet.cpp
++++ b/AtherosE2200Ethernet/AtherosE2200Ethernet.cpp
+@@ -109,8 +109,8 @@ bool AtherosE2200::init(OSDictionary *properties)
+         txDirtyDescIndex = 0;
+ 
+         rxBufDesc = NULL;
+-        rxRetPhyAddr = NULL;
+-        rxFreePhyAddr = NULL;
++        rxRetPhyAddr = 0;
++        rxFreePhyAddr = 0;
+         rxDescDmaCmd = NULL;
+         rxRetDescArray = NULL;
+         rxFreeDescArray = NULL;
+diff --git a/AtherosE2200Ethernet/AtherosE2200Setup.cpp b/AtherosE2200Ethernet/AtherosE2200Setup.cpp
+index 04feb5b..fc06b1a 100644
+--- a/AtherosE2200Ethernet/AtherosE2200Setup.cpp
++++ b/AtherosE2200Ethernet/AtherosE2200Setup.cpp
+@@ -347,8 +347,8 @@ error_rx_buf:
+     RELEASE(rxPool);
+ 
+ error_rx_pool:
+-    rxRetPhyAddr = NULL;
+-    rxFreePhyAddr = NULL;
++    rxRetPhyAddr = 0;
++    rxFreePhyAddr = 0;
+     
+ error_segm:
+     rxDescDmaCmd->clearMemoryDescriptor();

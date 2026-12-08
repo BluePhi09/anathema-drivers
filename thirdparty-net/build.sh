@@ -17,6 +17,9 @@
 #   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (ayushere fork of donatengit, GPLv2, Linux igb)
 #                   works on QEMU igb (82576): DHCP, 16 ms ping, HTTPS, 20 MB at ~16 MB/s. The donatengit
 #                   build hung the guest after link up (unbounded IPv6 header walk; the fork bounds it).
+#   AtherosE2200Ethernet.kext  Qualcomm Atheros AR816x/AR817x and Killer E2200/E2400/E2500 (Mieze, GPLv2)
+#                   builds and links into a 27.3 collection; untested (QEMU has no Atheros NIC).
+#                   AtherosE2200-nullphys.patch: newer clang rejects NULL assigned to an IOPhysicalAddress64.
 #   itlwm.kext      Intel Wi-Fi (OpenIntelWireless, GPLv2; firmware under Intel's iwlwifi license, redistributable in
 #                   binary form), presented as an ethernet interface. Builds and links into a 27.3 collection;
 #                   untested (QEMU has no Wi-Fi). Joining a network needs WiFiConfig entries or a client app; none
@@ -38,8 +41,10 @@ if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   fetch igc https://github.com/SongXiaoXi/AppleIGC.git 8802cba391e68ad66fdabacc7a0f5e9e0cd61597
   fetch igb https://github.com/ayushere/AppleIGB.git 2a52697eed2f8a783d19865280ecad635f29bd12
   fetch itlwm https://github.com/OpenIntelWireless/itlwm.git 53c51c2cdd6e4b69beb91f310d74c53422b0f8bd
+  fetch ath https://github.com/Mieze/AtherosE2200Ethernet.git 49f49da651132d493df4b5939452c9305c55e138
   git -C "$W/igc" apply "$HERE/AppleIGC-spi.patch"
   git -C "$W/igb" apply "$HERE/AppleIGB-msi.patch"
+  git -C "$W/ath" apply "$HERE/AtherosE2200-nullphys.patch"
 fi
 H=$W/MacKernelSDK/Headers
 
@@ -94,6 +99,8 @@ if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   kext "$W/igc/AppleIGC" AppleIGC com.sxx.AppleIGC igc/igc_base.c igc/igc_i225.c igc/igc_mac.c igc/igc_nvm.c igc/igc_phy.c
   kext "$W/igb/AppleIGB" AppleIGB com.amdosx.driver.AppleIGB e1000_82575.c e1000_api.c e1000_base.c e1000_i210.c e1000_mac.c \
     e1000_manage.c e1000_mbx.c e1000_nvm.c e1000_phy.c igb_param.c igb_vmdq.c
+  cp "$W/ath/AtherosE2200Ethernet/AtherosE2200Ethernet-Info.plist" "$W/ath/AtherosE2200Ethernet/Info.plist"
+  kext "$W/ath/AtherosE2200Ethernet" AtherosE2200Ethernet com.insanelymac.AtherosE2200Ethernet
 fi
 
 itlwm() { # no source patch; own multi-directory build, mirrors the Xcode itlwm target (all .c compiled as C++)
