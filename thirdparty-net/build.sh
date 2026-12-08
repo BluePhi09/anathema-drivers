@@ -8,6 +8,12 @@
 #   MacKernelSDK-27-slots.patch  macOS 27 IONetworkController fills reserved slots 6 and 7 (allocatePacketNoWait,
 #                                setHardwareAssists), without it the kexts reference _RESERVEDIONetworkController6/7
 #   IntelMausi-minpkt.patch      upstream declares a getMinPacketSize override it never defines
+#   AppleIGC-spi.patch           (NET3P_EXPERIMENTAL=1) private-SPI build declares outputPacket and setLinkStatus
+#                                without defining them
+# NET3P_EXPERIMENTAL=1 also builds, untested and not used by the stick:
+#   AppleIGC.kext   Intel I225/I226 2.5GbE (SongXiaoXi, GPLv2, Linux igc)   links cleanly
+#   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (donatengit, GPLv2, Linux igb)   loads on QEMU igb and
+#                   brings the link up, then the first ifconfig on it hung (not debugged)
 # Our own kmod_glue.c replaces the SDK's libkmod (same as AnathemaAccel).
 # usage: build.sh OUTDIR    -> OUTDIR/RealtekRTL8111.kext OUTDIR/IntelMausiEthernet.kext
 set -euo pipefail
@@ -21,13 +27,18 @@ fetch rtl8111 https://github.com/Mieze/RTL8111_driver_for_OS_X.git a3dad34ed4f1e
 fetch mausi https://github.com/Mieze/IntelMausiEthernet.git b50f9d21837874d58592b9fcf7d06b68688c89af
 git -C "$W/MacKernelSDK" apply "$HERE/MacKernelSDK-27-slots.patch"
 git -C "$W/mausi" apply "$HERE/IntelMausi-minpkt.patch"
+if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
+  fetch igc https://github.com/SongXiaoXi/AppleIGC.git 8802cba391e68ad66fdabacc7a0f5e9e0cd61597
+  fetch igb https://github.com/donatengit/AppleIGB.git 2c1edab8750ae9e397e558ac027bed217c870d30
+  git -C "$W/igc" apply "$HERE/AppleIGC-spi.patch"
+fi
 H=$W/MacKernelSDK/Headers
 
 kext() { # srcdir name bundleid cfiles...
   local SRC=$1 NAME=$2 BID=$3; shift 3
-  local F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -I$SRC -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -mmacosx-version-min=10.15 -O2 -w"
-  local B=$W/obj/$NAME PCH VER f; rm -rf "$B"; mkdir -p "$B"
-  PCH=$(ls "$SRC"/*Prefix.pch)
+  local F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -I$SRC -I$SRC/igc -D__PRIVATE_SPI__ -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -mmacosx-version-min=10.15 -O2 -w"
+  local B=$W/obj/$NAME PCH INC VER f; rm -rf "$B"; mkdir -p "$B"
+  PCH=$(ls "$SRC"/*Prefix.pch 2>/dev/null || true); INC=${PCH:+-include $PCH}
   VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$SRC/Info.plist" 2>/dev/null || echo 1.0.0)
   case "$VER" in *'$'*) VER=1.0.0;; esac
   cat > "$B/info.c" <<C
@@ -39,8 +50,8 @@ __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 C
-  for f in "$SRC"/*.cpp; do clang++ $F -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -include "$PCH" -c "$f" -o "$B/$(basename "$f").o"; done
-  for f in "$@"; do clang $F -std=gnu11 -include "$PCH" -c "$SRC/$f" -o "$B/$f.o"; done
+  for f in "$SRC"/*.cpp; do clang++ $F -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions $INC -c "$f" -o "$B/$(basename "$f").o"; done
+  for f in "$@"; do clang $F -std=gnu11 $INC -c "$SRC/$f" -o "$B/$(basename "$f").o"; done
   clang $F -c "$B/info.c" -o "$B/info.o"; clang $F -c "$HERE/kmod_glue.c" -o "$B/glue.o"
   clang++ -arch x86_64 -mmacosx-version-min=10.15 -nostdlib -Xlinker -kext -Xlinker -export_dynamic "$B"/*.o -o "$B/$NAME"
   local K=$OUT/$NAME.kext; rm -rf "$K"; mkdir -p "$K/Contents/MacOS"
@@ -53,6 +64,14 @@ s = re.sub(r'com\.insanelymac\.\$[({]PRODUCT_NAME[^)}]*[)}]', bid, s)
 for k, v in (('PRODUCT_BUNDLE_IDENTIFIER', bid), ('EXECUTABLE_NAME', name), ('PRODUCT_NAME', name),
              ('MODULE_VERSION', ver), ('CURRENT_PROJECT_VERSION', ver), ('MARKETING_VERSION', ver), ('DEVELOPMENT_LANGUAGE', 'en')):
     s = re.sub(r'\$[({]' + k + r'(:[a-z0-9]+)?[)}]', v, s)
+import plistlib
+d = plistlib.loads(s.encode())
+for k, v in (('CFBundleIdentifier', bid), ('CFBundleExecutable', name), ('CFBundleName', name), ('CFBundlePackageType', 'KEXT'),
+             ('CFBundleInfoDictionaryVersion', '6.0'), ('CFBundleShortVersionString', ver), ('CFBundleVersion', ver)):
+    d.setdefault(k, v)  # AppleIGC's Xcode project generates these
+for v in d.get('IOKitPersonalities', {}).values():
+    v.setdefault('CFBundleIdentifier', bid)
+s = plistlib.dumps(d).decode()
 left = re.findall(r'\$[({][A-Za-z_:0-9]+[)}]', s)
 if left: sys.exit('unsubstituted build variables: %s' % left)
 open(dst, 'w').write(s)
@@ -62,3 +81,8 @@ PY
 }
 kext "$W/rtl8111/RealtekRTL8111" RealtekRTL8111 com.insanelymac.RealtekRTL8111
 kext "$W/mausi/IntelMausiEthernet" IntelMausiEthernet com.insanelymac.IntelMausiEthernet ich8lan.c mac.c manage.c netdev.c nvm.c phy.c
+if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
+  kext "$W/igc/AppleIGC" AppleIGC com.sxx.AppleIGC igc/igc_base.c igc/igc_i225.c igc/igc_mac.c igc/igc_nvm.c igc/igc_phy.c
+  kext "$W/igb/AppleIGB" AppleIGB com.amdosx.driver.AppleIGB e1000_82575.c e1000_api.c e1000_base.c e1000_i210.c e1000_mac.c \
+    e1000_manage.c e1000_mbx.c e1000_nvm.c e1000_phy.c igb_param.c igb_vmdq.c
+fi
