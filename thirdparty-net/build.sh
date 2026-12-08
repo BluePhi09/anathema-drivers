@@ -10,12 +10,13 @@
 #   IntelMausi-minpkt.patch      upstream declares a getMinPacketSize override it never defines
 #   AppleIGC-spi.patch           (NET3P_EXPERIMENTAL=1) private-SPI build declares outputPacket and setLinkStatus
 #                                without defining them
+#   AppleIGB-msi.patch           (NET3P_EXPERIMENTAL=1) prefer MSI over legacy INTx, which never fires here, so RX
+#                                only moved on a timer (~1 s ping)
 # NET3P_EXPERIMENTAL=1 also builds, untested and not used by the stick:
 #   AppleIGC.kext   Intel I225/I226 2.5GbE (SongXiaoXi, GPLv2, Linux igc)   links cleanly
 #   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (ayushere fork of donatengit, GPLv2, Linux igb)
-#                   the donatengit build loaded on QEMU igb and brought the link up, then the in-guest probe
-#                   stopped answering. Its IPv6 header walk has no bounds check (loops past the packet); the
-#                   ayushere fork bounds it and fixes a TX ring race. The fork is not boot-tested yet.
+#                   works on QEMU igb (82576): DHCP, 16 ms ping, HTTPS, 20 MB at ~16 MB/s. The donatengit
+#                   build hung the guest after link up (unbounded IPv6 header walk; the fork bounds it).
 # Our own kmod_glue.c replaces the SDK's libkmod (same as AnathemaAccel).
 # usage: build.sh OUTDIR    -> OUTDIR/RealtekRTL8111.kext OUTDIR/IntelMausiEthernet.kext
 set -euo pipefail
@@ -33,6 +34,7 @@ if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   fetch igc https://github.com/SongXiaoXi/AppleIGC.git 8802cba391e68ad66fdabacc7a0f5e9e0cd61597
   fetch igb https://github.com/ayushere/AppleIGB.git 2a52697eed2f8a783d19865280ecad635f29bd12
   git -C "$W/igc" apply "$HERE/AppleIGC-spi.patch"
+  git -C "$W/igb" apply "$HERE/AppleIGB-msi.patch"
 fi
 H=$W/MacKernelSDK/Headers
 
