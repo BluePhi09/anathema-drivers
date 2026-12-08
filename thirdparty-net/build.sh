@@ -12,8 +12,10 @@
 #                                without defining them
 # NET3P_EXPERIMENTAL=1 also builds, untested and not used by the stick:
 #   AppleIGC.kext   Intel I225/I226 2.5GbE (SongXiaoXi, GPLv2, Linux igc)   links cleanly
-#   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (donatengit, GPLv2, Linux igb)   loads on QEMU igb and
-#                   brings the link up, but with it loaded the in-guest probe stopped answering (cause not found)
+#   AppleIGB.kext   Intel 82575/82576/82580/I210/I211/I350 (ayushere fork of donatengit, GPLv2, Linux igb)
+#                   the donatengit build loaded on QEMU igb and brought the link up, then the in-guest probe
+#                   stopped answering. Its IPv6 header walk has no bounds check (loops past the packet); the
+#                   ayushere fork bounds it and fixes a TX ring race. The fork is not boot-tested yet.
 # Our own kmod_glue.c replaces the SDK's libkmod (same as AnathemaAccel).
 # usage: build.sh OUTDIR    -> OUTDIR/RealtekRTL8111.kext OUTDIR/IntelMausiEthernet.kext
 set -euo pipefail
@@ -29,7 +31,7 @@ git -C "$W/MacKernelSDK" apply "$HERE/MacKernelSDK-27-slots.patch"
 git -C "$W/mausi" apply "$HERE/IntelMausi-minpkt.patch"
 if [ "${NET3P_EXPERIMENTAL:-0}" = 1 ]; then
   fetch igc https://github.com/SongXiaoXi/AppleIGC.git 8802cba391e68ad66fdabacc7a0f5e9e0cd61597
-  fetch igb https://github.com/donatengit/AppleIGB.git 2c1edab8750ae9e397e558ac027bed217c870d30
+  fetch igb https://github.com/ayushere/AppleIGB.git 2a52697eed2f8a783d19865280ecad635f29bd12
   git -C "$W/igc" apply "$HERE/AppleIGC-spi.patch"
 fi
 H=$W/MacKernelSDK/Headers
