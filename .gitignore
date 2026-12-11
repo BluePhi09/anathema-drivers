@@ -1,0 +1,5 @@
+*.kext/
+*.o
+AnathemaPS2/AnathemaPS2
+AnathemaPlatform/AnathemaPlatform
+AnathemaI2CHID/AnathemaI2CHID

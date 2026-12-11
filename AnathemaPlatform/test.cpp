@@ -1,0 +1,32 @@
+// host test for acpi_power.h: clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
+#include "acpi_power.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main() {
+    BatteryInfo i;
+    BatteryState s;
+    const uint64_t bif[] = {1, 5000, 4000, 1, 11400, 400, 200, 100, 100};          // mAh units
+    assert(battery_info(bif, 9, 0, &i) && i.full_mah == 4000 && i.design_mah == 5000 && !i.cycles);
+    const uint64_t bix[] = {0, 0, 57000, 45600, 1, 11400, 0, 0, 321};              // mWh units, revision first
+    assert(battery_info(bix, 9, 1, &i) && i.full_mah == 4000 && i.design_mah == 5000 && i.cycles == 321);
+    const uint64_t dis[] = {1, 11400, 22800, 11100};                                // 1 A, 2000 mAh left
+    assert(battery_state(dis, 4, &i, 0, &s));
+    assert(s.percent == 50 && s.discharging && s.amperage_ma == -1000 && s.minutes == 120 && !s.full);
+    const uint64_t chg[] = {2, 22800, 34200, 12000};
+    assert(battery_state(chg, 4, &i, 1, &s) && s.charging && s.minutes == 30 && s.percent == 75);
+    const uint64_t done[] = {0, 0, 45600, 12600};
+    assert(battery_state(done, 4, &i, 1, &s) && s.full && s.percent == 100 && s.minutes == -1);
+    const uint64_t unknown[] = {1, ACPI_UNKNOWN, ACPI_UNKNOWN, ACPI_UNKNOWN};
+    assert(!battery_state(unknown, 4, &i, 0, &s));
+    uint16_t d, c;
+    const uint8_t crs[] = {0x47, 1, 0x62, 0, 0x62, 0, 0, 1, 0x47, 1, 0x66, 0, 0x66, 0, 0, 1, 0x79, 0};
+    ec_ports(crs, sizeof(crs), &d, &c);
+    assert(d == 0x62 && c == 0x66);
+    const uint8_t odd[] = {0x4b, 0x80, 0x02, 1, 0x4b, 0x84, 0x02, 1, 0x79, 0};
+    ec_ports(odd, sizeof(odd), &d, &c);
+    assert(d == 0x280 && c == 0x284);
+    ec_ports(crs, 3, &d, &c);                                                       // truncated
+    assert(d == 0x62 && c == 0x66);
+    puts("acpi_power: ok");
+}
