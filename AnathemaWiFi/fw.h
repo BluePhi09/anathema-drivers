@@ -1,0 +1,42 @@
+/* Reader for Intel's iwlwifi .ucode container (the "TLV" format). Plain C, no allocation,
+ * so the kext and the host test build the same file. */
+#ifndef ANATHEMA_IWL_FW_H
+#define ANATHEMA_IWL_FW_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define IWL_FW_MAX_SECTIONS 64
+
+/* a section whose load address is one of these is a marker, not code */
+#define IWL_SEP_CPU1_CPU2 0xffffccccu
+#define IWL_SEP_PAGING    0xaaaabbbbu
+
+struct iwl_fw_section {
+	uint32_t addr;        /* device address */
+	const uint8_t *data;  /* points into the file buffer */
+	uint32_t len;
+};
+
+struct iwl_fw {
+	char name[65];
+	uint32_t ver, build;
+	uint32_t major, minor, local;
+	uint32_t num_cpu, phy_sku, n_scan_channels;
+	uint32_t capa[8], api[8];                  /* 256-bit capability and API bitmaps */
+	struct iwl_fw_section rt[IWL_FW_MAX_SECTIONS]; /* runtime image, in file order */
+	unsigned n_rt;
+	unsigned n_lmac, n_umac, n_paging;         /* split of rt at the two separators */
+	unsigned n_tlv;
+};
+
+enum iwl_fw_error {
+	IWL_FW_OK = 0,
+	IWL_FW_SHORT = -1,
+	IWL_FW_MAGIC = -2,
+	IWL_FW_TLV = -3,
+	IWL_FW_SECTIONS = -4,
+};
+
+int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw);
+
+#endif
