@@ -165,8 +165,13 @@ bool AnathemaPlatform::start(IOService *provider) {
     return true;
 }
 
+// Exported by IOPCIFamily for the platform driver to call: it creates the MSI/MSI-X interrupt controller (and VT-d
+// when a DMAR table is published). Without it every PCI device is left on legacy INTx and some do not work at all.
+extern bool IOPCIPlatformInitialize(void);
+
 bool AnathemaPlatform::configure(IOService *) {
     startCPUs();
+    IOPCIPlatformInitialize();      // before any PCI nub exists
     publishNamespace();
     return true;
 }
