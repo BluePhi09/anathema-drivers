@@ -6,6 +6,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include "ps2_decode.h"
@@ -35,6 +36,9 @@ static bool device(bool mouse, uint8_t byte) {
     if (!data(byte)) return false;
     return waitData(500) == 0xfa;
 }
+
+/* the poll and the led write share the data port: without this the poll can take the led write's acknowledge */
+static IOLock *portLock;
 
 static const uint8_t kKeyboardDescriptor[] = {
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,                     // generic desktop, keyboard, report 1
@@ -89,8 +93,10 @@ public:
         report->readBytes(0, b, 2);
         // hid: num, caps, scroll; ps/2: scroll, num, caps
         uint8_t leds = (uint8_t)(((b[1] & 1) << 1) | ((b[1] & 2) << 1) | ((b[1] & 4) >> 2));
-        if (!device(false, 0xed) || !device(false, leds)) return kIOReturnIOError;
-        return kIOReturnSuccess;
+        IOLockLock(portLock);
+        bool ok = device(false, 0xed) && device(false, leds);
+        IOLockUnlock(portLock);
+        return ok ? kIOReturnSuccess : kIOReturnIOError;
     }
     void send(const void *bytes, size_t n) {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(bytes, n, kIODirectionOut);
@@ -119,11 +125,14 @@ class AnathemaPS2 : public IOService {
         return h;
     }
     void poll() {
-        for (int i = 0; i < 32; i++) {
-            uint8_t st = inb_(kStatus);
-            if (!(st & kOutputFull)) break;
-            uint8_t b = inb_(kData);
-            if (st & kFromMouse) {
+        uint8_t bytes[32], status[32];
+        int n = 0;
+        IOLockLock(portLock);
+        for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) bytes[n] = inb_(kData);
+        IOLockUnlock(portLock);
+        for (int i = 0; i < n; i++) {
+            uint8_t b = bytes[i];
+            if (status[i] & kFromMouse) {
                 uint8_t r[4];
                 if (pointer && ps2_mouse_byte(&packets, b, r)) pointer->send(r, sizeof(r));
                 continue;
@@ -146,6 +155,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
         if (inb_(kStatus) == 0xff) return false;              // no controller: the port reads as all ones
+        if (!portLock && !(portLock = IOLockAlloc())) return false;
         command(0xad); command(0xa7); flush();                // both devices quiet while configuring
         if (!command(0x20)) return false;
         int config = waitData();
