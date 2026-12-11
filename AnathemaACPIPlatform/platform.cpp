@@ -527,6 +527,14 @@ IOReturn AnathemaPlatform::writeAddressSpace(UInt64 value, IOACPIAddressSpaceID 
 
 // ---- power ----
 
+// The power tree has to follow the device tree. The base class makes every driver a child of the root domain, so a
+// controller never hears from its own ports and stays off (USB found no devices).
+void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
+    for (IOService *parent = nub; parent; parent = parent->getProvider())
+        if (parent != device && parent->inPlane(gIOPowerPlane) && parent->addPowerChild(device) == IOPMNoErr) return;
+    super::PMRegisterDevice(nub, device);
+}
+
 IOReturn AnathemaPlatform::setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) {
     static const char *method[] = { "_PS0", "_PS1", "_PS2", "_PS3" };
     if (state > 3) return kIOReturnBadArgument;
