@@ -24,7 +24,8 @@ static inline uint8_t in8(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, %0"
 
 void anacpiSetEcam(uint64_t base, unsigned startBus, unsigned endBus) {
     uint64_t len = (uint64_t)(endBus - startBus + 1) << 20;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(base + ((uint64_t)startBus << 20), len, kIODirectionOutIn);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(base + ((uint64_t)startBus << 20), len,
+                                                                    kIODirectionOutIn | kIOMemoryMapperNone, NULL);
     if (!md) return;
     IOMemoryMap *map = md->map(kIOMapInhibitCache);      // kept for the life of the system
     md->release();

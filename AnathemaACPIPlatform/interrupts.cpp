@@ -53,7 +53,7 @@ static void apicWrite(AnathemaIOAPIC::Chip &c, uint32_t reg, uint32_t v) { c.reg
 
 bool AnathemaIOAPIC::addChip(uint64_t pa, UInt32 gsiBase) {
     if (nchips >= 8) return false;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, 0x20, kIODirectionOutIn);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, 0x20, kIODirectionOutIn | kIOMemoryMapperNone, NULL);
     if (!md) return false;
     IOMemoryMap *map = md->map(kIOMapInhibitCache);
     md->release();
