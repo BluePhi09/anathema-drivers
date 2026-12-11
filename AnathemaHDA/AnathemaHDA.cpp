@@ -557,6 +557,7 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	hda->w32(INTCTL, 0x80000000u | (1u << hda->outStream));
 
 	running = true;
+	clips = mixNonZero = outNonZero = 0;
 	takeTimeStamp(false);
 	hda->w8(ctl, 0x06);	// run + interrupt on completion
 	LOG("start, SDCTL %08x SDSTS %02x", hda->r32(ctl), hda->r8(hda->sd(SDSTS)));
@@ -567,6 +568,7 @@ IOReturn AnathemaHDAEngine::performAudioEngineStop()
 {
 	running = false;
 	LOG("stop at LPIB %u after %u wraps", hda->r32(hda->sd(SDLPIB)), wraps);
+	LOG("clip calls %u, nonzero samples: mix %u, out %u", clips, mixNonZero, outNonZero);
 	stopStream();
 	hda->w32(INTCTL, 0);
 	return kIOReturnSuccess;
@@ -586,18 +588,26 @@ IOReturn AnathemaHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBu
 					      const IOAudioStreamFormat *fmt, IOAudioStream *)
 {
 	UInt32 at = first * fmt->fNumChannels;
-	IOAF_Float32ToNativeInt16((const float *)mixBuf + at, (SInt16 *)sampleBuf + at, frames * fmt->fNumChannels);
+	UInt32 n = frames * fmt->fNumChannels;
+	IOAF_Float32ToNativeInt16((const float *)mixBuf + at, (SInt16 *)sampleBuf + at, n);
+	clips++;
+	for (UInt32 i = at; i < at + n; i++) {	// compared as integers: no float math needed
+		mixNonZero += (((const UInt32 *)mixBuf)[i] & 0x7FFFFFFF) != 0;
+		outNonZero += ((const SInt16 *)sampleBuf)[i] != 0;
+	}
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::volumeChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
+	LOG("volume %d", (int)v);
 	((AnathemaHDAEngine *)target)->hda->setVolume(v);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::muteChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
+	LOG("mute %d", (int)v);
 	((AnathemaHDAEngine *)target)->hda->setMute(v != 0);
 	return kIOReturnSuccess;
 }

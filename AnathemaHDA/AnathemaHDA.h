@@ -123,4 +123,5 @@ private:
 	IOFilterInterruptEventSource *irq = nullptr;
 	bool running = false;
 	UInt32 wraps = 0;
+	UInt32 clips = 0, mixNonZero = 0, outNonZero = 0;	// since the last start, logged at stop
 };
