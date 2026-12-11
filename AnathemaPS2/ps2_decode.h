@@ -1,0 +1,95 @@
+/* PS/2 scancodes and mouse packets to HID reports. No kernel dependencies, so test.cpp checks it on the host. */
+#pragma once
+#include <stdint.h>
+
+struct PS2Keyboard {
+    uint8_t modifiers;
+    uint8_t keys[6];
+    uint8_t consumer;   /* bit 0 mute, 1 volume down, 2 volume up */
+    uint8_t prefix;     /* 0xe0 seen */
+    uint8_t skip;       /* bytes left of the pause key sequence */
+};
+
+enum { PS2_NOTHING = 0, PS2_KEYS = 1, PS2_CONSUMER = 2 };
+
+/* scancode set 1 (the controller's translation of set 2) to keyboard page usages */
+static const uint8_t ps2_usage[0x59] = {
+    0,    0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b, /* 00 */
+    0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16, /* 10 */
+    0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33, 0x34, 0x35, 0xe1, 0x31, 0x1d, 0x1b, 0x06, 0x19, /* 20 */
+    0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, /* 30 */
+    0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59, /* 40 */
+    0x5a, 0x5b, 0x62, 0x63, 0,    0,    0x64, 0x44, 0x45,                                           /* 50 */
+};
+
+static inline uint8_t ps2_usage_e0(uint8_t c) {
+    switch (c) {
+    case 0x1c: return 0x58; case 0x1d: return 0xe4; case 0x35: return 0x54; case 0x37: return 0x46;
+    case 0x38: return 0xe6; case 0x47: return 0x4a; case 0x48: return 0x52; case 0x49: return 0x4b;
+    case 0x4b: return 0x50; case 0x4d: return 0x4f; case 0x4f: return 0x4d; case 0x50: return 0x51;
+    case 0x51: return 0x4e; case 0x52: return 0x49; case 0x53: return 0x4c; case 0x5b: return 0xe3;
+    case 0x5c: return 0xe7; case 0x5d: return 0x65;
+    default: return 0;
+    }
+}
+
+/* feeds one byte from the keyboard; the return value says which report changed */
+static inline int ps2_key_byte(PS2Keyboard *k, uint8_t b) {
+    if (k->skip) { k->skip--; return PS2_NOTHING; }
+    if (b == 0xe1) { k->skip = 5; return PS2_NOTHING; }          /* pause: e1 1d 45 e1 9d c5 */
+    if (b == 0xe0) { k->prefix = 1; return PS2_NOTHING; }
+    int e0 = k->prefix;
+    k->prefix = 0;
+    uint8_t code = b & 0x7f;
+    int down = !(b & 0x80);
+    if (e0) {
+        uint8_t bit = code == 0x20 ? 1 : code == 0x2e ? 2 : code == 0x30 ? 4 : 0;
+        if (bit) {
+            uint8_t before = k->consumer;
+            k->consumer = down ? (before | bit) : (before & ~bit);
+            return before != k->consumer ? PS2_CONSUMER : PS2_NOTHING;
+        }
+    }
+    uint8_t u = e0 ? ps2_usage_e0(code) : (code < sizeof(ps2_usage) ? ps2_usage[code] : 0);
+    if (!u) return PS2_NOTHING;
+    if (u >= 0xe0) {
+        uint8_t before = k->modifiers, bit = (uint8_t)(1 << (u - 0xe0));
+        k->modifiers = down ? (before | bit) : (before & ~bit);
+        return before != k->modifiers ? PS2_KEYS : PS2_NOTHING;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (k->keys[i] != u) continue;
+        if (down) return PS2_NOTHING;                             /* typematic repeat */
+        k->keys[i] = 0;
+        return PS2_KEYS;
+    }
+    if (!down) return PS2_NOTHING;
+    for (int i = 0; i < 6; i++)
+        if (!k->keys[i]) { k->keys[i] = u; return PS2_KEYS; }
+    return PS2_NOTHING;
+}
+
+struct PS2Mouse {
+    uint8_t packet[4];
+    uint8_t have;
+    uint8_t size;       /* 3, or 4 with a wheel */
+};
+
+/* feeds one byte from the mouse; 1 when report[4] = buttons, x, y, wheel is ready */
+static inline int ps2_mouse_byte(PS2Mouse *m, uint8_t b, uint8_t report[4]) {
+    if (!m->have && !(b & 0x08)) return 0;                       /* the first byte always has bit 3: resync */
+    m->packet[m->have++] = b;
+    if (m->have < m->size) return 0;
+    m->have = 0;
+    uint8_t f = m->packet[0];
+    int x = m->packet[1] - ((f << 4) & 0x100);
+    int y = m->packet[2] - ((f << 3) & 0x100);
+    if (f & 0xc0) x = y = 0;                                     /* overflow */
+    y = -y;                                                      /* PS/2 counts up, HID counts down */
+    int w = m->size == 4 ? -(int8_t)m->packet[3] : 0;
+    report[0] = f & 7;
+    report[1] = (uint8_t)(int8_t)(x < -127 ? -127 : x > 127 ? 127 : x);
+    report[2] = (uint8_t)(int8_t)(y < -127 ? -127 : y > 127 ? 127 : y);
+    report[3] = (uint8_t)(int8_t)(w < -127 ? -127 : w > 127 ? 127 : w);
+    return 1;
+}
