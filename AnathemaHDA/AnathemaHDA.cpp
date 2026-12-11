@@ -521,8 +521,10 @@ bool AnathemaHDAEngine::interruptFilter(OSObject *owner, IOFilterInterruptEventS
 	UInt8 s = e->hda->r8(sts);
 	if (s & 0x1C) {
 		e->hda->w8(sts, s & 0x1C);
-		if ((s & 0x04) && e->running)
+		if ((s & 0x04) && e->running) {
+			e->wraps++;
 			e->takeTimeStamp();
+		}
 	}
 	return false;
 }
@@ -557,12 +559,14 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	running = true;
 	takeTimeStamp(false);
 	hda->w8(ctl, 0x06);	// run + interrupt on completion
+	LOG("start, SDCTL %08x SDSTS %02x", hda->r32(ctl), hda->r8(hda->sd(SDSTS)));
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::performAudioEngineStop()
 {
 	running = false;
+	LOG("stop at LPIB %u after %u wraps", hda->r32(hda->sd(SDLPIB)), wraps);
 	stopStream();
 	hda->w32(INTCTL, 0);
 	return kIOReturnSuccess;

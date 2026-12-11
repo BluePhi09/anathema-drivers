@@ -122,4 +122,5 @@ private:
 	UInt64 bufPhys = 0, bdlPhys = 0;
 	IOFilterInterruptEventSource *irq = nullptr;
 	bool running = false;
+	UInt32 wraps = 0;
 };
