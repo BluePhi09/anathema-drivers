@@ -1,0 +1,132 @@
+// CPUs, the CPU interrupt controller and the I/O APIC. Copyright Anathema.
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include "anacpi.h"
+
+extern "C" void kprintf(const char *, ...);
+
+OSDefineMetaClassAndStructors(AnathemaCPUInterruptController, IOCPUInterruptController);
+
+IOReturn AnathemaCPUInterruptController::handleInterrupt(void *, IOService *, int source) {
+    // source is the IDT vector; device controllers own ranges of it.
+    if (table && source >= 0 && source < kAnVectors && table[source])
+        table[source]->handleInterrupt(NULL, NULL, source);
+    lapic_end_of_interrupt();
+    return kIOReturnSuccess;
+}
+
+OSDefineMetaClassAndStructors(AnathemaCPU, IOCPU);
+
+bool AnathemaCPU::bringUp(AnathemaCPUInterruptController *ic, UInt32 lapicId, UInt32 cpuIndex) {
+    controller = ic; lapic = lapicId; index = cpuIndex;
+    setCPUState(kAnCPUStateUninitalized);
+    setCPUNumber(index);
+    kern_return_t kr = ml_processor_register(this, lapic, &machProcessor, index == 0, TRUE);
+    setProperty("processor-number", index, 32);
+    if (kr != KERN_SUCCESS) {
+        kprintf("AnathemaCPU: register lapic %u failed 0x%x\n", lapic, kr);
+        controller->enableCPUInterrupt(this);   // so the controller's CPU count still completes
+        return false;
+    }
+    controller->setCPUInterruptProperties(this);
+    registerService();
+    return true;
+}
+void AnathemaCPU::initCPU(bool) {
+    controller->enableCPUInterrupt(this);
+    setCPUState(kAnCPUStateRunning);
+}
+void AnathemaCPU::quiesceCPU(void) {}
+kern_return_t AnathemaCPU::startCPU(vm_offset_t, vm_offset_t) { return KERN_SUCCESS; }   // XNU sends the SIPI itself
+void AnathemaCPU::haltCPU(void) {}
+const OSSymbol *AnathemaCPU::getCPUName(void) {
+    char name[16];
+    snprintf(name, sizeof(name), "CPU%u", (unsigned)index);
+    return OSSymbol::withCString(name);
+}
+
+OSDefineMetaClassAndStructors(AnathemaIOAPIC, IOInterruptController);
+
+static uint32_t apicRead(AnathemaIOAPIC::Chip &c, uint32_t reg) { c.regs[0] = reg; return c.regs[4]; }
+static void apicWrite(AnathemaIOAPIC::Chip &c, uint32_t reg, uint32_t v) { c.regs[0] = reg; c.regs[4] = v; }
+
+bool AnathemaIOAPIC::addChip(uint64_t pa, UInt32 gsiBase) {
+    if (nchips >= 8) return false;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, 0x20, kIODirectionOutIn);
+    if (!md) return false;
+    IOMemoryMap *map = md->map(kIOMapInhibitCache);
+    md->release();
+    if (!map) return false;
+    Chip &c = chips[nchips++];
+    c.map = map; c.regs = (volatile uint32_t *)map->getVirtualAddress();
+    c.gsiBase = gsiBase;
+    c.pins = ((apicRead(c, 1) >> 16) & 0xff) + 1;
+    for (UInt32 p = 0; p < c.pins; p++) { apicWrite(c, 0x10 + 2 * p, 0x10000); apicWrite(c, 0x11 + 2 * p, 0); }
+    UInt32 end = gsiBase + c.pins;
+    if (end > kAnIOAPICMaxGSI) end = kAnIOAPICMaxGSI;
+    if (end > count) count = end;
+    return true;
+}
+
+bool AnathemaIOAPIC::setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId) {
+    destination = lapicId;
+    if (!count) return false;
+    vectors = IONew(IOInterruptVector, count);
+    if (!vectors) return false;
+    bzero(vectors, count * sizeof(IOInterruptVector));
+    for (UInt32 i = 0; i < count; i++) if (!(vectors[i].interruptLock = IOLockAlloc())) return false;
+    if (!attach(platform)) return false;
+    setProperty("InterruptControllerName", const_cast<OSSymbol *>(name));
+    setProperty("Base Vector Number", kAnIOAPICBase, 32);
+    setProperty("Vector Count", count, 32);
+    registerService();
+    return platform->getPlatform()->registerInterruptController(const_cast<OSSymbol *>(name), this) == kIOReturnSuccess;
+}
+
+void AnathemaIOAPIC::route(UInt32 gsi, bool masked) {
+    for (UInt32 i = 0; i < nchips; i++) {
+        Chip &c = chips[i];
+        if (gsi < c.gsiBase || gsi >= c.gsiBase + c.pins) continue;
+        UInt32 pin = gsi - c.gsiBase;
+        uint32_t low = (kAnIOAPICBase + gsi);
+        if (flags[gsi] & 2) low |= 1u << 13;
+        if (flags[gsi] & 1) low |= 1u << 15;
+        if (masked) low |= 1u << 16;
+        apicWrite(c, 0x11 + 2 * pin, destination << 24);
+        apicWrite(c, 0x10 + 2 * pin, low);
+        return;
+    }
+}
+
+IOInterruptAction AnathemaIOAPIC::getInterruptHandlerAddress(void) {
+    return OSMemberFunctionCast(IOInterruptAction, this, &AnathemaIOAPIC::handleInterrupt);
+}
+int AnathemaIOAPIC::getVectorType(IOInterruptVectorNumber n, IOInterruptVector *) {
+    return (n >= 0 && (UInt32)n < count && (flags[n] & 1)) ? kIOInterruptTypeLevel : kIOInterruptTypeEdge;
+}
+bool AnathemaIOAPIC::vectorCanBeShared(IOInterruptVectorNumber, IOInterruptVector *) { return true; }
+void AnathemaIOAPIC::initVector(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, true); }
+void AnathemaIOAPIC::disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, true); }
+void AnathemaIOAPIC::enableVector(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, false); }
+
+IOReturn AnathemaIOAPIC::handleInterrupt(void *, IOService *, int source) {
+    int gsi = source - kAnIOAPICBase;
+    if (gsi < 0 || (UInt32)gsi >= count) return kIOReturnSuccess;
+    IOInterruptVector *vector = &vectors[gsi];
+    vector->interruptActive = 1;
+    __asm__ volatile("mfence" ::: "memory");
+    if (!vector->interruptDisabledSoft && vector->interruptRegistered) {
+        vector->handler(vector->target, vector->refCon, vector->nub, vector->source);
+        // a level interrupt left disabled by its handler would fire again at once
+        if (vector->interruptDisabledSoft && (flags[gsi] & 1)) {
+            vector->interruptDisabledHard = 1;
+            route(gsi, true);
+        }
+    } else {
+        vector->interruptDisabledHard = 1;
+        route(gsi, true);
+    }
+    vector->interruptActive = 0;
+    return kIOReturnSuccess;
+}
