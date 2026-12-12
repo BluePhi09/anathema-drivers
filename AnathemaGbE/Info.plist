@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>AnathemaGbE</string>
+	<key>CFBundleIdentifier</key>
+	<string>net.summyt.anathema.gbe</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AnathemaGbE</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1.0.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>AnathemaGbE</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.gbe</string>
+			<key>IOClass</key>
+			<string>AnathemaGbE</string>
+			<key>IOPCIMatch</key>
+			<string>0x153a8086 0x153b8086 0x155a8086 0x15598086 0x15a08086 0x15a18086 0x15a28086 0x15a38086 0x156f8086 0x15708086 0x15b78086 0x15b88086 0x15b98086 0x15d68086 0x15d78086 0x15d88086 0x15e38086 0x15bb8086 0x15bc8086 0x15bd8086 0x15be8086 0x15df8086 0x15e08086 0x15e18086 0x15e28086 0x0d4c8086 0x0d4d8086 0x0d4e8086 0x0d4f8086 0x0d538086 0x0d558086 0x10d38086 0x10f68086</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>1.5.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>9.0</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Network-Root</string>
+</dict>
+</plist>

@@ -1,0 +1,94 @@
+// QEMU stdvga (-vga std, 1234:1111) backend. It exists to test the IOFramebuffer side in a VM, where there is
+// no Intel GPU: EDID, the mode list, mode switching and the console handover all run through the same code.
+// Interface (QEMU docs/specs/standard-vga.rst): BAR0 = VRAM, BAR2 = MMIO with the EDID blob at 0x000,
+// Bochs DISPI registers at 0x500 (16-bit, index * 2).
+#include "hw.h"
+
+enum {
+	DISPI = 0x500,
+	ID = 0, XRES = 1, YRES = 2, BPP = 3, ENABLE = 4, VIRT_W = 6, VIRT_H = 7, X_OFF = 8, Y_OFF = 9, VMEM64K = 10,
+	EN_ON = 0x01, EN_LFB = 0x40, EN_NOCLEAR = 0x80,
+};
+
+static uint16_t dr(FBHW *h, int i) { return rd16(h, DISPI + i * 2); }
+static void dw(FBHW *h, int i, uint16_t v) { wr16(h, DISPI + i * 2, v); }
+
+bool bochsProbe(FBHW *h)
+{
+	IOPhysicalAddress pa;
+	if (!fbMapBar(h, kIOPCIConfigBaseAddress2, &h->mmioMap, &h->mmio, &pa, &h->mmioLen) || h->mmioLen < 0x1000) {
+		FB_LOG("bochs: no MMIO BAR (old QEMU or -vga cirrus?)");
+		return false;
+	}
+	uint16_t id = dr(h, ID);
+	if (id < 0xB0C0 || id > 0xB0CF) { FB_LOG("bochs: DISPI id 0x%x", id); return false; }
+	IODeviceMemory *vram = h->pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	if (!vram) return false;
+	h->apertureBase = vram->getPhysicalAddress();
+	h->apertureLen = vram->getLength();
+	uint64_t v64 = (uint64_t)dr(h, VMEM64K) * 65536;
+	if (v64 && v64 < h->apertureLen) h->apertureLen = v64;
+	h->surfOffset = 0;
+	h->surfMax = h->apertureLen;
+	FBMode m = {};
+	m.hActive = m.srcW = dr(h, XRES);
+	m.vActive = m.srcH = dr(h, YRES);
+	m.preferred = 1;
+	if (!(dr(h, ENABLE) & EN_ON) || dr(h, BPP) != 32 || !m.srcW || !m.srcH) {
+		FB_LOG("bochs: firmware mode not 32 bpp linear (en 0x%x bpp %u)", dr(h, ENABLE), dr(h, BPP));
+		return false;
+	}
+	m.hBlank = (uint16_t)(m.srcW / 5); m.vBlank = (uint16_t)(m.srcH / 25 + 3);
+	m.pclkKHz = (uint32_t)((uint64_t)(m.srcW + m.hBlank) * (m.srcH + m.vBlank) * 60 / 1000);
+	h->native = m;
+	h->stride = dr(h, VIRT_W) * 4;
+	FB_LOG("bochs: id 0x%x, vram %llu MiB at 0x%llx, firmware mode %ux%u stride %u", id,
+	       h->apertureLen >> 20, (unsigned long long)h->apertureBase, m.srcW, m.srcH, h->stride);
+	return true;
+}
+
+bool bochsStart(FBHW *h)
+{
+	// QEMU always provides an EDID block (edid=on is the default since 5.0); its preferred mode is xres x yres
+	for (uint32_t i = 0; i < 256; i++) h->edid[i] = *(volatile uint8_t *)(h->mmio + i);
+	h->edidLen = edidValid(h->edid) ? (h->edid[126] ? 256 : 128) : 0;
+	FBMode pref = {};
+	h->modeCount = 0;
+	// the boot mode first, so it stays mode 1 even if the EDID prefers another size
+	h->modes[h->modeCount++] = h->native;
+	if (h->edidLen) {
+		FBMode em[8];
+		uint32_t n = edidModes(h->edid, h->edidLen, em, 8, &pref);
+		for (uint32_t i = 0; i < n && h->modeCount < FB_MAX_MODES; i++) {
+			if (em[i].srcW == h->native.srcW && em[i].srcH == h->native.srcH) continue;
+			if ((uint64_t)em[i].srcW * 4 * em[i].srcH > h->surfMax) continue;
+			em[i].preferred = 0;
+			h->modes[h->modeCount++] = em[i];
+		}
+	}
+	addStdModes(h, h->native, false, 4096, 2160, h->surfMax);
+	h->curMode = 0;
+	FB_LOG("bochs: EDID %u bytes, %u modes", h->edidLen, h->modeCount);
+	return true;
+}
+
+bool bochsSetMode(FBHW *h, uint32_t idx)
+{
+	const FBMode &m = h->modes[idx];
+	dw(h, ENABLE, 0);
+	dw(h, XRES, (uint16_t)m.srcW);
+	dw(h, YRES, (uint16_t)m.srcH);
+	dw(h, BPP, 32);
+	dw(h, VIRT_W, (uint16_t)m.srcW);
+	dw(h, VIRT_H, (uint16_t)m.srcH);
+	dw(h, X_OFF, 0);
+	dw(h, Y_OFF, 0);
+	dw(h, ENABLE, EN_ON | EN_LFB);
+	if (dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH) {
+		FB_LOG("bochs: mode %ux%u refused", m.srcW, m.srcH);
+		return false;
+	}
+	h->stride = m.srcW * 4;
+	h->curMode = idx;
+	return true;
+}
