@@ -6,6 +6,7 @@
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include "hw.h"
@@ -57,6 +58,7 @@ public:
 	void stop(IOService *provider) override;
 	void free() override;
 
+	IOReturn enableController() override;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -136,6 +138,22 @@ void AnathemaFB::free()
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	IOFramebuffer::free();
+}
+
+IOReturn AnathemaFB::enableController()
+{
+	// IOFramebuffer leaves power management to the subclass (IONDRVFramebuffer::initForPM does this): without a
+	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
+	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
+	static IOPMPowerState ps[3] = {
+		{kIOPMPowerStateVersion1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, 0x10, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, 0x8010, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+	};
+	registerPowerDriver(this, ps, 3);
+	temporaryPowerClampOn();
+	changePowerStateTo(1);
+	return kIOReturnSuccess;
 }
 
 IODeviceMemory *AnathemaFB::getApertureRange(IOPixelAperture aperture)
