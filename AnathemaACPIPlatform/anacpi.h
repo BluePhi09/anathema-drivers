@@ -199,6 +199,7 @@ public:
                                       UInt32 width, UInt32 offset, IOOptionBits options) APPLE_KEXT_OVERRIDE;
     virtual IOReturn writeAddressSpace(UInt64 value, IOACPIAddressSpaceID space, IOACPIAddress address,
                                        UInt32 width, UInt32 offset, IOOptionBits options) APPLE_KEXT_OVERRIDE;
+    virtual void PMRegisterDevice(IOService *nub, IOService *device) APPLE_KEXT_OVERRIDE;
     virtual IOReturn setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) APPLE_KEXT_OVERRIDE;
     virtual IOReturn getDevicePowerState(IOACPIPlatformDevice *device, UInt32 *state) APPLE_KEXT_OVERRIDE;
     virtual IOReturn setDeviceWakeEnable(IOACPIPlatformDevice *device, bool enable) APPLE_KEXT_OVERRIDE;

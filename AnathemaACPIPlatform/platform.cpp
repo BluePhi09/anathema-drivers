@@ -165,8 +165,13 @@ bool AnathemaPlatform::start(IOService *provider) {
     return true;
 }
 
+// Exported by IOPCIFamily for the platform driver to call: it creates the MSI/MSI-X interrupt controller (and VT-d
+// when a DMAR table is published). Without it every PCI device is left on legacy INTx and some do not work at all.
+extern bool IOPCIPlatformInitialize(void);
+
 bool AnathemaPlatform::configure(IOService *) {
     startCPUs();
+    IOPCIPlatformInitialize();      // before any PCI nub exists
     publishNamespace();
     return true;
 }
@@ -526,6 +531,14 @@ IOReturn AnathemaPlatform::writeAddressSpace(UInt64 value, IOACPIAddressSpaceID 
 }
 
 // ---- power ----
+
+// The power tree has to follow the device tree. The base class makes every driver a child of the root domain, so a
+// controller never hears from its own ports and stays off (USB found no devices).
+void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
+    for (IOService *parent = nub; parent; parent = parent->getProvider())
+        if (parent != device && parent->inPlane(gIOPowerPlane) && parent->addPowerChild(device) == IOPMNoErr) return;
+    super::PMRegisterDevice(nub, device);
+}
 
 IOReturn AnathemaPlatform::setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) {
     static const char *method[] = { "_PS0", "_PS1", "_PS2", "_PS3" };
