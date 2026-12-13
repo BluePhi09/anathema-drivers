@@ -338,6 +338,16 @@ void AnathemaHDADevice::setMute(bool m)
 
 bool AnathemaHDADevice::initHardware(IOService *provider)
 {
+	// the class match (0x0403) also hits GPU HDMI/DP audio functions (NVIDIA 10de, AMD/ATI 1002). Those have no
+	// analog codec and are not supported (HDMI audio is a later step), so leave them alone instead of probing them
+	IOPCIDevice *cand = OSDynamicCast(IOPCIDevice, provider);
+	if (cand) {
+		UInt16 v = cand->configRead16(kIOPCIConfigVendorID);
+		if (v == 0x10de || v == 0x1002) {
+			LOG("skipping GPU audio function %04x:%04x", v, cand->configRead16(kIOPCIConfigDeviceID));
+			return false;
+		}
+	}
 	if (!IOAudioDevice::initHardware(provider))
 		return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
