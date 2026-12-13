@@ -316,6 +316,10 @@ struct AnaScanout {
 	IOMemoryMap *vram;
 	uint8_t *base;
 	uint32_t width, height, rowBytes, depthBytes;
+	// copy of what is already on screen, in ordinary cached memory, so a present only writes the chunks that changed
+	IOBufferMemoryDescriptor *shadowMD;
+	uint8_t *shadow;
+	bool shadowValid;
 };
 static AnaScanout gScanout;
 
@@ -332,6 +336,7 @@ static bool dp_mapVRAM(IOFramebuffer *fb)
 		if (gScanout.vram) {
 			gScanout.vram->release();
 			gScanout.vram = nullptr;
+			gScanout.shadowValid = false;
 		}
 	}
 	if (!gScanout.vram) {
@@ -386,10 +391,56 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	uint32_t cols = (w < gScanout.width ? w : gScanout.width) * gScanout.depthBytes;
 	if (cols > bpr)
 		cols = bpr;
+	// the shadow is the size of the scanout: allocate it once per mode
+	size_t shadowBytes = (size_t)gScanout.rowBytes * gScanout.height;
+	if (!gScanout.shadowMD || gScanout.shadowMD->getLength() != shadowBytes) {
+		if (gScanout.shadowMD) {
+			gScanout.shadowMD->release();
+			gScanout.shadowMD = nullptr;
+		}
+		gScanout.shadow = nullptr;
+		gScanout.shadowValid = false;
+		gScanout.shadowMD = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionNone, shadowBytes, PAGE_SIZE);
+		if (gScanout.shadowMD)
+			gScanout.shadow = (uint8_t *)gScanout.shadowMD->getBytesNoCopy();
+	}
+	uint8_t *sh = gScanout.shadow;
+	bool useShadow = sh && gScanout.shadowValid;
+	const uint32_t chunk = 256;
+	uint64_t t0 = 0, t1 = 0, wrote = 0;
+	clock_get_uptime(&t0);
 	for (uint32_t y = 0; y < rows; y++) {
 		if (off + (uint64_t)y * bpr + cols > srcLen)
 			break;
-		memcpy(gScanout.base + (size_t)y * gScanout.rowBytes, src + (size_t)y * bpr, cols);
+		const uint8_t *s = src + (size_t)y * bpr;
+		uint8_t *d = gScanout.base + (size_t)y * gScanout.rowBytes;
+		uint8_t *r = sh ? sh + (size_t)y * gScanout.rowBytes : nullptr;
+		if (!r) {
+			memcpy(d, s, cols);
+			wrote += cols;
+			continue;
+		}
+		for (uint32_t x = 0; x < cols; x += chunk) {
+			uint32_t n = cols - x < chunk ? cols - x : chunk;
+			if (useShadow && memcmp(r + x, s + x, n) == 0)
+				continue;
+			memcpy(d + x, s + x, n);
+			memcpy(r + x, s + x, n);
+			wrote += n;
+		}
+	}
+	if (sh)
+		gScanout.shadowValid = true;
+	clock_get_uptime(&t1);
+	static uint64_t totalTicks, totalWrote, frames;
+	totalTicks += t1 - t0;
+	totalWrote += wrote;
+	if (++frames % 300 == 0) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(totalTicks / 300, &ns);
+		IOLog("anathema-dp: scanout: %llu frames, avg %llu us per present, avg %llu KB written\n", frames, ns / 1000,
+		      totalWrote / 300 / 1024);
+		totalTicks = totalWrote = 0;
 	}
 	map->release();
 	return kIOReturnSuccess;
@@ -483,6 +534,7 @@ static void fb_install60Hz(IOFramebuffer *fb)
 	IOLog("anathema-fb: %s slot %d: refresh 0 now reads as 60 Hz\n", fb->getMetaClass()->getClassName(), slot);
 }
 
+extern "C" boolean_t PE_parse_boot_argn(const char *, void *, int);
 typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb, uintptr_t index, uintptr_t)
 {
@@ -490,7 +542,9 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r & 0xff);
 	if (r & 0xff)
 		fb_install60Hz((IOFramebuffer *)fb);
-	if (r && !gVBLPipe) {
+	uint32_t anvbl = 1;
+	PE_parse_boot_argn("anvbl", &anvbl, sizeof(anvbl));      // anvbl=0: no software vbl timer (SMP bisect)
+	if (r && !gVBLPipe && anvbl) {
 		gVBLLoop = IOWorkLoop::workLoop();
 		gVBLTimer = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_vblTick) : nullptr;
 		if (gVBLTimer && gVBLLoop->addEventSource(gVBLTimer) == kIOReturnSuccess) {
