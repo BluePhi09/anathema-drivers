@@ -12,6 +12,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include "acpi_power.h"
+#include "storage_trace.h"
 
 // IOACPIFamily has no header in the SDK. These calls are made directly to its exported functions (not through the
 // vtable), so only the signatures have to match.
