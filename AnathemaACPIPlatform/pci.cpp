@@ -67,6 +67,70 @@ void anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, ui
 
 // ---- root bridge ----
 #define super IOPCIHostBridge
+// ---- I/O port space ----
+// IOPCIDevice::ioRead*/ioWrite*(offset, map) use offset + map->getVirtualAddress() as the port, so the map of an I/O
+// BAR has to report its first port as its address. A physical range (IODeviceMemory::withRange(0, 0x10000), what
+// this was) gives no such map: mapping a sub-range of it failed, mapDeviceMemoryWithRegister returned NULL for every
+// I/O BAR, and Apple16X50Serial never started on QEMU's pci-serial (I/O BAR 0). Here the map of ports [P, P+len)
+// is that of a kernel-task virtual range at P mapped into the kernel task, which xnu hands back as a static map at P
+// without touching the VM: only the address is used, as a port number.
+OSDefineMetaClassAndStructors(AnathemaIOSpace, IOGeneralMemoryDescriptor);
+
+// kernel-private (xnu's kIOMap64Bit): createMappingInTask sets it and passes its new IOMemoryMap as atAddress
+// (0x8000000 in 27.3's IOMemoryDescriptor::createMappingInTask)
+static const IOOptionBits kAnaIOMap64Bit = 0x08000000;
+
+// The SDK's headers spell vm_map_t as ipc_port *, the kernel as _vm_map *: the inherited doMap in our vtable would
+// name a symbol the kernel does not have, so it is forwarded to the kernel's by its real name.
+extern "C" IOReturn anaGMDDoMap(IOGeneralMemoryDescriptor *self, vm_map_t addressMap, IOVirtualAddress *atAddress,
+                                IOOptionBits options, IOByteCount sourceOffset, IOByteCount length)
+    __asm("__ZN25IOGeneralMemoryDescriptor5doMapEP7_vm_mapPyjyy");
+IOReturn AnathemaIOSpace::doMap(vm_map_t addressMap, IOVirtualAddress *atAddress, IOOptionBits options,
+                                IOByteCount sourceOffset, IOByteCount length) {
+    return anaGMDDoMap(this, addressMap, atAddress, options, sourceOffset, length);
+}
+
+extern "C" IOReturn anaGMDDoUnmap(IOGeneralMemoryDescriptor *self, vm_map_t addressMap, IOVirtualAddress logical,
+                                  IOByteCount length) __asm("__ZN25IOGeneralMemoryDescriptor7doUnmapEP7_vm_mapyy");
+IOReturn AnathemaIOSpace::doUnmap(vm_map_t addressMap, IOVirtualAddress logical, IOByteCount length) {
+    return anaGMDDoUnmap(this, addressMap, logical, length);
+}
+
+AnathemaIOSpace *AnathemaIOSpace::create(void) {
+    AnathemaIOSpace *m = OSTypeAlloc(AnathemaIOSpace);
+    IOAddressRange r = { 0, 0x10000 };
+    if (m && !m->initWithOptions(&r, 1, 0, NULL, kIOMemoryTypePhysical64 | kIODirectionNone | kIOMemoryMapperNone, NULL)) {
+        m->release();
+        m = NULL;
+    }
+    return m;
+}
+
+IOMemoryMap *AnathemaIOSpace::makeMapping(IOMemoryDescriptor *owner, task_t intoTask, IOVirtualAddress atAddress,
+                                          IOOptionBits options, IOByteCount offset, IOByteCount length) {
+    // the whole space from port 0 (IOPCIDevice's default I/O map) cannot be a map at address 0: left as it was
+    if (!offset) return IOGeneralMemoryDescriptor::makeMapping(owner, intoTask, atAddress, options, offset, length);
+    // with kIOMap64Bit, atAddress is the IOMemoryMap that createMappingInTask made for the result; it is ours to
+    // release, and its length is the one asked for
+    IOMemoryMap *pre = (options & kAnaIOMap64Bit) ? (IOMemoryMap *)atAddress : NULL;
+    if (pre) { length = pre->getLength(); pre->release(); }
+    if (intoTask != kernel_task || !length || offset + length > 0x10000) {
+        kprintf("AnathemaIOSpace: no map for ports 0x%llx+0x%llx\n", (unsigned long long)offset, (unsigned long long)length);
+        return NULL;
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(offset, length, kIODirectionOutIn, kernel_task);
+    if (!md) return NULL;
+    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    md->release();
+    if (!map || map->getVirtualAddress() != offset) {
+        kprintf("AnathemaIOSpace: ports 0x%llx+0x%llx mapped at 0x%llx\n", (unsigned long long)offset,
+                (unsigned long long)length, map ? (unsigned long long)map->getVirtualAddress() : 0ULL);
+        if (map) map->release();
+        return NULL;
+    }
+    return map;
+}
+
 OSDefineMetaClassAndStructors(AnathemaPCIRoot, IOPCIHostBridge);
 
 IOService *AnathemaPCIRoot::probe(IOService *provider, SInt32 *score) {
@@ -80,7 +144,7 @@ bool AnathemaPCIRoot::start(IOService *provider) {
     UInt32 bbn = 0;
     if (nub->evaluateInteger("_BBN", &bbn) != kIOReturnSuccess) bbn = 0;
     firstBus = bbn; lastBus = 0xff;
-    ioSpace = IODeviceMemory::withRange(0, 0x10000);
+    ioSpace = (IODeviceMemory *)AnathemaIOSpace::create();
     if (!ioSpace) return false;
     if (!super::start(provider)) { kprintf("AnathemaPCIRoot: start failed\n"); return false; }
     registerService();
