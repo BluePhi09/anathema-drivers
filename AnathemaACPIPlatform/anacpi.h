@@ -160,6 +160,7 @@ public:
 class AnathemaPlatform : public IOACPIPlatformExpert {
     OSDeclareDefaultStructors(AnathemaPlatform);
 public:
+    void startNVRAM(void);        // nvram.cpp
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;

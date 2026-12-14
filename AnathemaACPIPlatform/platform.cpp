@@ -169,6 +169,7 @@ bool AnathemaPlatform::start(IOService *provider) {
     if (!super::start(provider)) return false;      // calls configure()
     publishResource("ACPI", this);
     publishResource("IORTC", this);
+    startNVRAM();
     return true;
 }
 
