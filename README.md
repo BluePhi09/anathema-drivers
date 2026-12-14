@@ -44,3 +44,54 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
   hardware it also saves the firmware's DSDT/SSDTs once to `\anathema\acpi\`.
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
+
+## Building on Linux
+
+Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
+`clang`, `clang++` and `xcrun` first in PATH. Compiles go to LLVM clang with `-target x86_64-apple-macos` (for
+`-arch x86_64`), the `-Xlinker -kext` link goes to `anathema-kextld` (crates/anathema-kc/src/kextld.rs), and `xcrun
+--show-sdk-path` names the SDK that `fetch_kernel_headers.py` made (`$WORK/sdk/MacOSX.sdk`, or `SDK=`). That script
+shows Apple's SDK license and downloads nothing until you type AGREE; it keeps only Kernel.framework/Headers.
+
+anathema-kextld links what clang emits for kexts into the form kcbuild.py applies: everything inside the kext is
+resolved, imports are left as external UNSIGNED 64 (pointers, GOT slots) and BRANCH relocations, internal pointers as
+local rebases. Unwind sections are dropped, as in Apple's kexts. Like Apple's linker it merges identical C strings,
+turns GOT loads of symbols defined in the kext into `lea` (no slot), and keeps local symbols, so panic backtraces with
+keepsyms=1 name static functions. `cargo test -p anathema-kc --test kextld` checks it against clang's output when
+clang is installed.
+
+### Linux builds compared with Mac builds
+
+Byte-for-byte equality with a Mac build isn't possible while the compilers differ (Apple clang there, LLVM clang
+here), so the comparison is of what the linker controls. Mac builds (Xcode `ld -kext`) of all six kexts, compared on
+2026-12-13 with the same kexts built through `portable/build.sh` (export and import names identical, not just counts,
+as are `Info.plist` and `kmod_info`; every local symbol kextld writes is in the Mac build with the same type):
+
+| Kext | exports | imports | GOT slots | ext UNSIGNED64 | local rebases | `__cstring` bytes | local symbols |
+|---|---|---|---|---|---|---|---|
+| ACPIPlatform | 1047 = | 594 = | 26 = | 1653 = | 409 = | 22612 = | 114 of Mac's 119 |
+| Accel | 192 = | 370 = | 16 = | 1515 = | 79 vs 100 | 2536 = | 142 of 144 |
+| FB | 55 = | 369 = | 5 = | 349 = | 38 = | 1213 = | 26 = |
+| GbE | 72 = | 423 = | 5 = | 401 = | 63 = | 956 = | 13 = |
+| HDA | 69 = | 489 = | 7 = | 745 = | 29 = | 791 vs 843 | 15 = |
+| USBMap | 20 = | 295 = | 5 = | 291 = | 12 = | 159 = | 12 = |
+
+The three differences:
+
+- **HDA, `__cstring` 791 vs 843: a different source, not the toolchain.** The Mac build came from branch
+  `claude/drivers-f16c07`, whose `AnathemaHDA.cpp` adds one check and its log line (`skipping GPU audio function
+  %04x:%04x`, 52 bytes with the `AnathemaHDA: ` prefix, newline and NUL). That branch's source built here gives
+  `__cstring` 0x34b = 843 bytes; the source in this tree gives 0x317 = 791.
+- **Accel, 21 more local rebases and 2 more locals in the Mac build: inlining.** `AnathemaGA::installVT` passes two
+  function-static arrays (`slots`, 21 ints, and `fns`, 21 function pointers) to `anaInstallVT`. LLVM inlines that
+  call and unrolls the loop, so each function pointer becomes a pc-relative `leaq` in the code (no relocation) and
+  the slots become immediates; disassembling the Linux build shows the 21 `leaq`s. Apple clang keeps both arrays as
+  data, `fns` in `__DATA,__const`: 21 pointers that need a rebase each, and two local symbols. The values written
+  to the vtable are the same.
+- **ACPIPlatform, 5 fewer locals: Apple clang's hot/cold splitting.** The Mac build's 5 extra locals are `.cold.1`
+  parts of functions that Apple clang split off; LLVM clang doesn't split here (`-mllvm -hot-cold-split=true` did not
+  produce them either), so the code stays in the parent function and there is no extra symbol. This one is from the
+  comparison's symbol names only: there is no Mac build on hand to recheck, and the source has grown since (221
+  locals now).
+
+Code size is within about 2%, and `BRANCH` counts differ by up to 4 (inlining choices).
