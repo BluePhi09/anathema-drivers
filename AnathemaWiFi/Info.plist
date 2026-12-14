@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaWiFi</key>
@@ -27,7 +27,7 @@
 			<key>IOClass</key>
 			<string>AnathemaWiFi</string>
 			<key>IOPCIMatch</key>
-			<string>0x08b18086 0x08b28086 0x095a8086 0x095b8086 0x24f38086 0x24fd8086 0x25268086 0x9df08086 0xa3708086 0x31dc8086 0x30dc8086 0x27238086 0x02f08086 0x06f08086 0x34f08086 0x3df08086 0x43f08086 0x4df08086 0xa0f08086 0x27258086 0x51f08086 0x51f18086 0x54f08086 0x7a708086 0x7af08086</string>
+			<string>0x27238086</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
@@ -36,8 +36,12 @@
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>1.5.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>2.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>9.0</string>
 		<key>com.apple.kpi.iokit</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.libkern</key>

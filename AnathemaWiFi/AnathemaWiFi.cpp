@@ -1,71 +1,898 @@
-/* AnathemaWiFi, stage 1: find an Intel Wi-Fi card, read what silicon and radio it has, and publish
- * that in the registry. It does not load firmware or create a network interface yet
- * (tools/m27/drivers/WIFI.md has the stages). */
+/*
+ * AnathemaWiFi: the Ethernet-style front end of the Anathema Wi-Fi driver. It presents the Wi-Fi card as an
+ * IOEthernetController (en1), so DHCP and traffic work without IO80211Family, and drives the chip backend through
+ * include/wifi_backend.h. The network to join comes from the boot-args:
+ *     anxwifi_ssid=NAME   [anxwifi_psk=PASSPHRASE]     (no psk: an open network)
+ *     anxwifi_extsup=1    the front end runs the WPA2 key agreement itself, through the backend's external
+ *                         supplicant interface (EAPOL up through wifiRxPacket, replies down through tx(), keys
+ *                         through setKey()), as an IO80211 front end with a userspace supplicant would
+ * Link status follows the backend's link state.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
 #include <IOKit/IOLib.h>
-#include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOEthernetInterface.h>
+#include <IOKit/network/IOGatedOutputQueue.h>
+#include <IOKit/network/IONetworkMedium.h>
+#include <sys/kpi_mbuf.h>
+#include <net/kpi_interface.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include <IOKit/IOLocks.h>
+#include "include/wifi_backend.h"
+#include "src/wpa/wpa.h"
+#include <sys/random.h>
 
-#define CSR_HW_REV   0x028
-#define CSR_HW_RF_ID 0x09c
+extern "C" {
+int anx_sysctl_register(const char *ssid, int anybody);
+void anx_sysctl_unregister(void);
+int anx_ctl_status(char *buf, size_t len);
+int anx_ctl_scan_results(char *buf, size_t len);
+int anx_ctl_scan_start(void);
+int anx_ctl_join(const char *ssid, const char *psk);
+int anx_ctl_power(int on);
+int anx_ctl_powered(void);
+int anx_ctl_mac(char *buf, size_t len);
+int anx_ctl_set_mac(const char *text);
+}
 
-class AnathemaWiFi : public IOService
-{
+#define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+
+static bool parseMac(const char *t, uint8_t m[6]);
+using namespace anxwifi;
+
+class AnathemaWiFi;
+
+/* the backend's callbacks land here and are passed to the controller */
+class AnxWiFiClient : public WiFiBackendClient {
+public:
+	AnathemaWiFi *ctl = nullptr;
+	void wifiScanResult(const WiFiScanResult &r) override;
+	void wifiScanDone(int status) override;
+	void wifiLinkChanged(uint32_t state, int reason) override;
+	void wifiRxPacket(const uint8_t *frame, size_t len) override;
+	void wifiFatalError(int code) override;
+	void wifiTxSpace() override;
+};
+
+class AnathemaWiFi : public IOEthernetController {
 	OSDeclareDefaultStructors(AnathemaWiFi)
 public:
 	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+	void free() override;
+	bool createWorkLoop() override;
+	IOWorkLoop *getWorkLoop() const override;
+	IOOutputQueue *createOutputQueue() override;
+	bool configureInterface(IONetworkInterface *netif) override;
+	IOReturn enable(IONetworkInterface *netif) override;
+	IOReturn disable(IONetworkInterface *netif) override;
+	UInt32 outputPacket(mbuf_t m, void *param) override;
+	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
+	IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
+	IOReturn applyMac(void *mac, void *setLladdr);
+	int ctlSetMac(const char *text);
+	IOReturn setPromiscuousMode(bool active) override { return kIOReturnSuccess; }
+	IOReturn setMulticastMode(bool active) override { return kIOReturnSuccess; }
+	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override { return kIOReturnSuccess; }
+	IOReturn selectMedium(const IONetworkMedium *medium) override { setSelectedMedium(medium); return kIOReturnSuccess; }
+	const OSString *newVendorString() const override { return OSString::withCString("Intel"); }
+	const OSString *newModelString() const override { return OSString::withCString("Wi-Fi 6 AX200 (Anathema)"); }
+
+	void linkChanged(uint32_t state, int reason);
+	void rxPacket(const uint8_t *frame, size_t len);
+	void joinTick(IOTimerEventSource *t);
+	void eapolTick(IOTimerEventSource *t);
+	void setupExtSup();
+	void scanResult(const WiFiScanResult &r);
+	void fatalError(int code);
+	void txSpace()
+	{
+		txWakes++;
+		if (queue)
+			queue->service(IOBasicOutputQueue::kServiceAsync);
+	}
+	void scanDone(int status);
+	/* the sysctl hooks (anx_sysctl.c) */
+	int ctlStatus(char *buf, size_t len);
+	int ctlScanResults(char *buf, size_t len);
+	int ctlScanStart();
+	int ctlJoin(const char *ssid, const char *psk);
+	IOReturn applyJoin(const char *ssid, const char *psk);
+	IOReturn applyPower(void *on);
+	int ctlPower(int on);
+	bool ctlPowered() const { return be && be->isPoweredOn(); }
+	const uint8_t *currentMac() const { return caps.mac; }
+
+private:
+	IOPCIDevice *pci = nullptr;
+	IOWorkLoop *workLoop = nullptr;
+	IOEthernetInterface *netif = nullptr;
+	IOOutputQueue *queue = nullptr;
+	IONetworkStats *netStats = nullptr;
+	OSDictionary *media = nullptr;
+	const IONetworkMedium *medium = nullptr;
+	IOTimerEventSource *joinTimer = nullptr;
+	/* external supplicant test mode (anxwifi_extsup=1): EAPOL frames queued by rxPacket, run by eapolTick on our
+	 * work loop (setKey blocks, so it cannot run in the backend's callback) */
+	bool extSup = false;
+	struct anx_wpa sup = {};
+	IOTimerEventSource *eapolTimer = nullptr;
+	IOLock *eapolLock = nullptr;
+	struct EapolFrame { uint16_t len; uint8_t data[512]; };
+	EapolFrame eapolQ[4] = {};
+	uint32_t eapolHead = 0, eapolTail = 0;
+	volatile bool supReset = false;
+	uint8_t supAA[6] = {};
+	WiFiBackend *be = nullptr;
+	AnxWiFiClient client;
+	WiFiCapabilities caps{};
+	WiFiJoinParams joinParams{};
+	bool haveJoin = false, enabled = false;
+	volatile bool linkUp = false;
+	volatile bool joining = false;
+	uint32_t joinAttempts = 0;
+	volatile bool recovering = false;     /* the firmware died: power it on again from joinTick */
+	uint32_t recoveries = 0, restartFails = 0;
+	volatile uint32_t txStalls = 0, txWakes = 0;   /* TX ring full (output queue stalled), restarts */
+	uint64_t joinStarted = 0;
+	uint8_t txBuf[2048];
+	/* the networks seen (every scan result and beacon the backend reports), for net.anxwifi.scan */
+	struct Seen { WiFiScanResult r; uint64_t at; bool valid; };
+	static constexpr int kMaxSeen = 32;
+	Seen seen[kMaxSeen] = {};
+	IOLock *seenLock = nullptr;
+	uint32_t scansDone = 0;
+	bool sysctlUp = false;
 };
 
-OSDefineMetaClassAndStructors(AnathemaWiFi, IOService)
+static AnathemaWiFi *gAnxCtl;
 
-static const struct { uint16_t id; const char *name; const char *family; } chips[] = {
-	{ 0x08b1, "Wireless-AC 7260", "7000" }, { 0x08b2, "Wireless-AC 7260", "7000" },
-	{ 0x095a, "Wireless-AC 7265", "7000" }, { 0x095b, "Wireless-AC 7265", "7000" },
-	{ 0x24f3, "Wireless-AC 8260", "8000" }, { 0x24fd, "Wireless-AC 8265", "8000" },
-	{ 0x2526, "Wireless-AC 9260", "9000" }, { 0x9df0, "Wireless-AC 9462/9560", "9000" },
-	{ 0xa370, "Wireless-AC 9462/9560", "9000" }, { 0x31dc, "Wireless-AC 9462/9560", "9000" },
-	{ 0x30dc, "Wireless-AC 9462/9560", "9000" },
-	{ 0x2723, "Wi-Fi 6 AX200", "22000" }, { 0x02f0, "Wi-Fi 6 AX201", "22000" },
-	{ 0x06f0, "Wi-Fi 6 AX201", "22000" }, { 0x34f0, "Wi-Fi 6 AX201", "22000" },
-	{ 0x3df0, "Wi-Fi 6 AX201", "22000" }, { 0x43f0, "Wi-Fi 6 AX201", "22000" },
-	{ 0x4df0, "Wi-Fi 6 AX201", "22000" }, { 0xa0f0, "Wi-Fi 6 AX201", "22000" },
-	{ 0x2725, "Wi-Fi 6E AX210", "AX210" }, { 0x51f0, "Wi-Fi 6E AX211", "AX210" },
-	{ 0x51f1, "Wi-Fi 6E AX211", "AX210" }, { 0x54f0, "Wi-Fi 6E AX211", "AX210" },
-	{ 0x7a70, "Wi-Fi 6E AX211", "AX210" }, { 0x7af0, "Wi-Fi 6E AX211", "AX210" },
-};
+#define super IOEthernetController
+OSDefineMetaClassAndStructors(AnathemaWiFi, IOEthernetController)
+
+void AnxWiFiClient::wifiScanResult(const WiFiScanResult &r) { ctl->scanResult(r); }
+void AnxWiFiClient::wifiScanDone(int status) { ctl->scanDone(status); }
+void AnxWiFiClient::wifiLinkChanged(uint32_t state, int reason) { ctl->linkChanged(state, reason); }
+void AnxWiFiClient::wifiRxPacket(const uint8_t *frame, size_t len) { ctl->rxPacket(frame, len); }
+void AnxWiFiClient::wifiFatalError(int code) { ctl->fatalError(code); }
+void AnxWiFiClient::wifiTxSpace() { ctl->txSpace(); }
+
+bool AnathemaWiFi::createWorkLoop()
+{
+	if (!workLoop)
+		workLoop = IOWorkLoop::workLoop();
+	return workLoop != nullptr;
+}
+
+IOWorkLoop *AnathemaWiFi::getWorkLoop() const { return workLoop; }
+
+IOOutputQueue *AnathemaWiFi::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 512); }
 
 bool AnathemaWiFi::start(IOService *provider)
 {
-	if (!IOService::start(provider))
-		return false;
-	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci)
 		return false;
-
-	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-	const char *name = "unknown device", *family = "?";
-	for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++)
-		if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086 && chips[i].id == dev) {
-			name = chips[i].name;
-			family = chips[i].family;
-		}
-
-	pci->setMemoryEnable(true);
-	IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-	if (!map || map->getLength() < 0x1000) {
-		IOLog("AnathemaWiFi: %s (%04x): no usable BAR0\n", name, dev);
-		OSSafeReleaseNULL(map);
+	pci->retain();
+	if (!super::start(provider))
 		return false;
+	if (!pci->open(this)) {
+		LOG("cannot open the PCI device");
+		goto fail;
 	}
-	volatile uint8_t *regs = (volatile uint8_t *)map->getVirtualAddress();
-	uint32_t rev = *(volatile uint32_t *)(regs + CSR_HW_REV);
-	uint32_t rf = *(volatile uint32_t *)(regs + CSR_HW_RF_ID);
-	map->release();
+	if (pci->hasPCIPowerManagement(kPCIPMCD3Support))
+		pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+	client.ctl = this;
+	seenLock = IOLockAlloc();
+	if (!seenLock)
+		goto fail;
+	be = anxwifi_intel_create(this, pci, &client);
+	if (!be) {
+		LOG("no backend for this device");
+		goto fail;
+	}
+	/* the firmware is booted here so the MAC address is known before the interface is attached */
+	{
+		int r = be->powerOn();
+		if (r) {
+			LOG("power on failed (%d)", r);
+			goto fail;
+		}
+	}
+	{
+		/* a station address of our own choosing (e.g. random, as macOS does for privacy) before the interface
+		 * exists, so it attaches with that address */
+		char text[32] = {};
+		uint8_t m[6];
+		if (PE_parse_boot_argn("anxwifi_mac", text, sizeof text - 1) && text[0]) {
+			if (!parseMac(text, m))
+				LOG("anxwifi_mac=%s: not an address or \"random\"", text);
+			else
+				LOG("anxwifi_mac: %d", be->setMacAddress(m));
+		}
+	}
+	be->getCapabilities(&caps);
+	LOG("%s, firmware %s, MAC %02x:%02x:%02x:%02x:%02x:%02x", caps.chip, caps.firmware, caps.mac[0], caps.mac[1],
+	    caps.mac[2], caps.mac[3], caps.mac[4], caps.mac[5]);
 
-	IOLog("AnathemaWiFi: %s (%04x) hw_rev=0x%08x rf_id=0x%08x\n", name, dev, rev, rf);
-	setProperty("Chip", name);
-	setProperty("Family", family);
-	setProperty("HardwareRevision", rev, 32);
-	setProperty("RadioID", rf, 32);
+	{
+		char ssid[64] = {}, psk[80] = {};
+		if (PE_parse_boot_argn("anxwifi_ssid", ssid, sizeof ssid - 1) && ssid[0]) {
+			bzero(&joinParams, sizeof joinParams);
+			size_t n = strnlen(ssid, kWiFiMaxSSID);
+			memcpy(joinParams.ssid, ssid, n);
+			joinParams.ssidLen = (uint8_t)n;
+			if (PE_parse_boot_argn("anxwifi_psk", psk, sizeof psk - 1) && psk[0]) {
+				joinParams.security = kWiFiSecWPA2PSK;
+				strlcpy(joinParams.passphrase, psk, sizeof joinParams.passphrase);
+				/* the person chose this; say what it costs, never what it is */
+				LOG("warning: the Wi-Fi password came from the anxwifi_psk boot-arg, which is stored in plain text "
+				    "on the stick and readable by every local user (sysctl kern.bootargs); "
+				    "sudo sysctl -w net.anxwifi.psk=... after boot does not leave it there");
+			} else {
+				joinParams.security = kWiFiSecOpen;
+			}
+			haveJoin = true;
+			int es = 0;
+			extSup = PE_parse_boot_argn("anxwifi_extsup", &es, sizeof es) && es;
+			setupExtSup();
+			LOG("will join \"%s\" (%s%s)", ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
+			    (joinParams.flags & kJoinExternalSupplicant) ? ", external supplicant" : "");
+		} else {
+			LOG("no anxwifi_ssid boot-arg: not joining any network");
+		}
+		bzero(psk, sizeof psk);
+	}
+
+	media = OSDictionary::withCapacity(1);
+	if (!media)
+		goto fail;
+	{
+		IONetworkMedium *m = IONetworkMedium::medium(kIOMediumEthernetAuto, 54000000);
+		IONetworkMedium::addMedium(media, m);
+		medium = m;
+		m->release();
+	}
+	if (!publishMediumDictionary(media))
+		goto fail;
+	setSelectedMedium(medium);
+	setCurrentMedium(medium);
+
+	joinTimer = IOTimerEventSource::timerEventSource(this,
+	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaWiFi::joinTick));
+	if (!joinTimer || workLoop->addEventSource(joinTimer) != kIOReturnSuccess)
+		goto fail;
+	eapolLock = IOLockAlloc();
+	eapolTimer = IOTimerEventSource::timerEventSource(this,
+	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaWiFi::eapolTick));
+	if (!eapolLock || !eapolTimer || workLoop->addEventSource(eapolTimer) != kIOReturnSuccess)
+		goto fail;
+
+	queue = getOutputQueue();
+	if (!attachInterface((IONetworkInterface **)&netif, false))
+		goto fail;
+	setLinkStatus(kIONetworkLinkValid);
+	netif->registerService();
 	registerService();
+	if (!gAnxCtl) {
+		gAnxCtl = this;
+		int anybody = 0;
+		if (!PE_parse_boot_argn("anxwifi_ctl_anybody", &anybody, sizeof anybody))
+			anybody = 0;
+		if (anybody)
+			LOG("warning: anxwifi_ctl_anybody boot-arg: any local user can join and leave networks, power the card "
+			    "and change its MAC through net.anxwifi.*");
+		if (anx_sysctl_register(haveJoin ? (const char *)joinParams.ssid : nullptr, anybody) == 0) {
+			sysctlUp = true;
+		} else {
+			/* the interface still works with the boot-arg network; only the run-time control is missing */
+			LOG("net.anxwifi.* not registered (no memory for its lock)");
+			gAnxCtl = nullptr;
+		}
+	}
+	/* join right away (configd brings the interface up later; DHCP starts once the link is active) */
+	if (haveJoin)
+		joinTimer->setTimeoutMS(100);
 	return true;
+
+fail:
+	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
+	 * reached only after the base start, which is all its last step needs) */
+	stop(provider);
+	return false;
+}
+
+void AnathemaWiFi::stop(IOService *provider)
+{
+	if (sysctlUp) {
+		anx_sysctl_unregister();
+		sysctlUp = false;
+		gAnxCtl = nullptr;
+	}
+	if (joinTimer) {
+		joinTimer->cancelTimeout();
+		workLoop->removeEventSource(joinTimer);
+		OSSafeReleaseNULL(joinTimer);
+	}
+	if (eapolTimer) {
+		eapolTimer->cancelTimeout();
+		workLoop->removeEventSource(eapolTimer);
+		OSSafeReleaseNULL(eapolTimer);
+	}
+	if (netif) {
+		detachInterface(netif, true);
+		OSSafeReleaseNULL(netif);
+	}
+	if (be) {
+		be->powerOff();
+		delete be;
+		be = nullptr;
+	}
+	if (pci)
+		pci->close(this);
+	super::stop(provider);
+}
+
+void AnathemaWiFi::free()
+{
+	OSSafeReleaseNULL(media);
+	if (seenLock) {
+		IOLockFree(seenLock);
+		seenLock = nullptr;
+	}
+	if (eapolLock) {
+		IOLockFree(eapolLock);
+		eapolLock = nullptr;
+	}
+	bzero(&sup, sizeof sup);
+	OSSafeReleaseNULL(workLoop);
+	OSSafeReleaseNULL(pci);
+	super::free();
+}
+
+/* (re)join when the link is down: at start, after a deauthentication, after a failed attempt */
+void AnathemaWiFi::joinTick(IOTimerEventSource *t)
+{
+	if (!be)
+		return;
+	if (recovering) {
+		/* a firmware error stopped the backend: boot it again (as iwlmvm restarts the firmware) and rejoin */
+		recovering = false;
+		recoveries++;
+		int r = be->powerOn();
+		LOG("restart after the firmware error: power on %d (restart %u)", r, recoveries);
+		if (r) {
+			if (++restartFails < 5) {
+				recovering = true;
+				t->setTimeoutMS(2000);
+			} else {
+				LOG("the firmware does not restart: giving up (net.anxwifi.power=1 tries again)");
+			}
+			return;
+		}
+		restartFails = 0;
+		joinAttempts = 0;
+	}
+	if (!haveJoin || !be->isPoweredOn())
+		return;
+	uint64_t now;
+	clock_get_uptime(&now);
+	/* a join that never reported back (it should: up, or down with an error) is given up after 60 s */
+	if (joining && joinStarted) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(now - joinStarted, &ns);
+		if (ns > 60ull * 1000000000ull) {
+			LOG("join timed out");
+			joining = false;
+		}
+	}
+	if (!linkUp && !joining) {
+		joinAttempts++;
+		LOG("join attempt %u", joinAttempts);
+		joining = true;
+		joinStarted = now;
+		if (be->join(joinParams) != kWiFiOK)
+			joining = false;
+	}
+	t->setTimeoutMS(linkUp ? 10000 : 5000);
+}
+
+void AnathemaWiFi::linkChanged(uint32_t state, int reason)
+{
+	LOG("link state %u (reason %d)", state, reason);
+	if (state == kLinkUp) {
+		WiFiLinkInfo li;
+		be->getLinkInfo(&li);
+		linkUp = true;
+		joining = false;
+		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 54000000);
+		LOG("en link up: \"%.*s\" channel %u, %d dBm", li.ssidLen, (const char *)li.ssid, li.channel, li.rssi);
+		if (queue)
+			queue->service(IOBasicOutputQueue::kServiceAsync);
+	} else if (state == kLinkKeying && (joinParams.flags & kJoinExternalSupplicant)) {
+		/* a new key agreement with this AP: the supplicant starts over (on our work loop, before the next frame) */
+		WiFiLinkInfo li;
+		be->getLinkInfo(&li);
+		memcpy(supAA, li.bssid, 6);
+		IOLockLock(eapolLock);
+		eapolHead = eapolTail = 0;
+		supReset = true;
+		IOLockUnlock(eapolLock);
+	} else if (state == kLinkDown) {
+		if (linkUp)
+			setLinkStatus(kIONetworkLinkValid);
+		linkUp = false;
+		/* a join in progress takes the old link down first (reason >= 0); only an error (< 0) ends it */
+		if (reason < 0 || !haveJoin)
+			joining = false;
+	}
+}
+
+void AnathemaWiFi::rxPacket(const uint8_t *frame, size_t len)
+{
+	if (len >= 14 && frame[12] == 0x88 && frame[13] == 0x8e && (joinParams.flags & kJoinExternalSupplicant)) {
+		if (len > sizeof eapolQ[0].data)
+			return;
+		IOLockLock(eapolLock);
+		if (eapolHead - eapolTail < 4) {
+			EapolFrame &e = eapolQ[eapolHead++ % 4];
+			e.len = (uint16_t)len;
+			memcpy(e.data, frame, len);
+		}
+		IOLockUnlock(eapolLock);
+		eapolTimer->setTimeoutUS(1);
+		return;
+	}
+	if (!enabled || !netif)
+		return;
+	mbuf_t m = allocatePacket((UInt32)len);
+	if (!m) {
+		if (netStats) netStats->inputErrors++;
+		return;
+	}
+	if (mbuf_copyback(m, 0, len, frame, MBUF_DONTWAIT) != 0) {
+		freePacket(m);
+		return;
+	}
+	netif->inputPacket(m, (UInt32)len);
+	if (netStats) netStats->inputPackets++;
+	/* IONetworkStats is not what netstat/if_data report, and the direct inputPacket path does not count the
+	 * packet on the ifnet (seen: Ipkts 0 after a 10 MiB download), so count it there */
+	if (ifnet_t ifp = netif->getIfnet())
+		ifnet_stat_increment_in(ifp, 1, (u_int32_t)len, 0);
+}
+
+UInt32 AnathemaWiFi::outputPacket(mbuf_t m, void *)
+{
+	size_t len = mbuf_pkthdr_len(m);
+	if (!enabled || !linkUp || len < 14 || len > sizeof txBuf) {
+		freePacket(m);
+		if (netStats) netStats->outputErrors++;
+		return kIOReturnOutputDropped;
+	}
+	if (mbuf_copydata(m, 0, len, txBuf) != 0) {
+		freePacket(m);
+		return kIOReturnOutputDropped;
+	}
+	int r = be->tx(txBuf, len);
+	if (r == kWiFiErrBusy) {
+		txStalls++;
+		return kIOReturnOutputStall;     /* the queue keeps the packet; wifiTxSpace() restarts it */
+	}
+	freePacket(m);
+	if (r != kWiFiOK) {
+		if (netStats) netStats->outputErrors++;
+		return kIOReturnOutputDropped;
+	}
+	if (netStats) netStats->outputPackets++;
+	return kIOReturnOutputSuccess;
+}
+
+bool AnathemaWiFi::configureInterface(IONetworkInterface *interface)
+{
+	if (!super::configureInterface(interface))
+		return false;
+	IONetworkData *data = interface->getParameter(kIONetworkStatsKey);
+	if (!data || !(netStats = (IONetworkStats *)data->getBuffer()))
+		return false;
+	return true;
+}
+
+IOReturn AnathemaWiFi::enable(IONetworkInterface *)
+{
+	if (enabled)
+		return kIOReturnSuccess;
+	enabled = true;
+	queue->setCapacity(512);
+	queue->start();
+	LOG("interface enabled");
+	if (linkUp)
+		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 54000000);
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaWiFi::disable(IONetworkInterface *)
+{
+	if (!enabled)
+		return kIOReturnSuccess;
+	enabled = false;
+	queue->stop();
+	queue->flush();
+	queue->setCapacity(0);
+	return kIOReturnSuccess;
+}
+
+/* "random" (a random locally administered unicast address), "perm" or "0" (back to the device's own), or
+ * xx:xx:xx:xx:xx:xx */
+static bool parseMac(const char *t, uint8_t m[6])
+{
+	if (!strcmp(t, "random")) {
+		read_random(m, 6);
+		m[0] = (uint8_t)((m[0] & 0xfc) | 0x02);
+		return true;
+	}
+	if (!strcmp(t, "perm") || !strcmp(t, "0")) {
+		bzero(m, 6);
+		return true;
+	}
+	for (int i = 0; i < 6; i++) {
+		int v = 0;
+		for (int j = 0; j < 2; j++) {
+			char c = *t++;
+			int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+			    c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+			if (d < 0)
+				return false;
+			v = v * 16 + d;
+		}
+		m[i] = (uint8_t)v;
+		if (i < 5 && *t++ != ':')
+			return false;
+	}
+	return *t == 0 || *t == '\n';
+}
+
+/* on the work loop: the backend takes the address while idle; then the interface's own address follows (the
+ * stack's SIOCSIFLLADDR path has set it already, so not then) */
+IOReturn AnathemaWiFi::applyMac(void *mp, void *setLladdr)
+{
+	if (joining || linkUp)
+		return kIOReturnBusy;
+	int r = be->setMacAddress((const uint8_t *)mp);
+	if (r)
+		return r == kWiFiErrBusy ? kIOReturnBusy : r == kWiFiErrInval ? kIOReturnBadArgument : kIOReturnError;
+	be->getCapabilities(&caps);
+	memcpy(sup.spa, caps.mac, 6);
+	if (setLladdr && netif && netif->getIfnet()) {
+		errno_t e = ifnet_set_lladdr(netif->getIfnet(), caps.mac, 6);
+		if (e)
+			LOG("ifnet_set_lladdr: %d", e);
+	}
+	LOG("station address now %02x:%02x:%02x:%02x:%02x:%02x", caps.mac[0], caps.mac[1], caps.mac[2], caps.mac[3],
+	    caps.mac[4], caps.mac[5]);
+	return kIOReturnSuccess;
+}
+
+/* ifconfig en1 ether xx:...: the stack has the new address; the device gets it too */
+IOReturn AnathemaWiFi::setHardwareAddress(const IOEthernetAddress *addr)
+{
+	uint8_t m[6];
+	memcpy(m, addr->bytes, 6);
+	return applyMac(m, nullptr);
+}
+
+int AnathemaWiFi::ctlSetMac(const char *text)
+{
+	uint8_t m[6];
+	if (!parseMac(text, m))
+		return 22;      /* EINVAL */
+	IOReturn r = workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaWiFi::applyMac),
+	    this, m, (void *)1);
+	return r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? 22 : 16 /* EBUSY */;
+}
+
+extern "C" int anx_ctl_set_mac(const char *text) { return gAnxCtl ? gAnxCtl->ctlSetMac(text) : 6; }
+
+extern "C" int anx_ctl_mac(char *buf, size_t len)
+{
+	if (!gAnxCtl)
+		return snprintf(buf, len, "-");
+	const uint8_t *m = gAnxCtl->currentMac();
+	return snprintf(buf, len, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+IOReturn AnathemaWiFi::getHardwareAddress(IOEthernetAddress *addr)
+{
+	memcpy(addr->bytes, caps.mac, 6);
+	return kIOReturnSuccess;
+}
+
+/* ---- runtime control (net.anxwifi.*) --------------------------------------------------------------------- */
+
+void AnathemaWiFi::scanResult(const WiFiScanResult &r)
+{
+	if (!seenLock)
+		return;
+	uint64_t now;
+	clock_get_uptime(&now);
+	IOLockLock(seenLock);
+	int slot = -1, oldest = 0;
+	for (int i = 0; i < kMaxSeen; i++) {
+		if (seen[i].valid && !memcmp(seen[i].r.bssid, r.bssid, 6)) { slot = i; break; }
+		if (!seen[i].valid) { if (slot < 0) slot = i; }
+		else if (seen[i].at < seen[oldest].at) oldest = i;
+	}
+	if (slot < 0)
+		slot = oldest;
+	seen[slot].r = r;
+	seen[slot].r.ies = nullptr;
+	seen[slot].r.iesLen = 0;
+	seen[slot].at = now;
+	seen[slot].valid = true;
+	IOLockUnlock(seenLock);
+}
+
+void AnathemaWiFi::scanDone(int status)
+{
+	scansDone++;
+	LOG("scan done (%d)", status);
+}
+
+static const char *secName(uint32_t s)
+{
+	if (s & kWiFiSecWPA3SAE) return "wpa3-sae";
+	if (s & kWiFiSecWPA2Enterprise) return "wpa2-eap";
+	if (s & kWiFiSecWPA2PSK) return "wpa2-psk";
+	if (s & kWiFiSecWPAPSK) return "wpa-psk";
+	if (s & kWiFiSecWEP) return "wep";
+	return "open";
+}
+
+int AnathemaWiFi::ctlStatus(char *buf, size_t len)
+{
+	static const char *names[] = { "down", "associating", "keying", "up" };
+	WiFiLinkInfo li;
+	WiFiStats st;
+	be->getLinkInfo(&li);
+	be->getStats(&st);
+	snprintf(buf, len,
+	    "state %s, target \"%.*s\" (%s)%s\n"
+	    "bssid %02x:%02x:%02x:%02x:%02x:%02x, ssid \"%.*s\", channel %u, rssi %d dBm, aid %u\n"
+	    "tx %llu packets %llu bytes %llu errors, rx %llu packets %llu bytes %llu errors %llu dropped, beacons %llu\n"
+	    "join attempts %u, scans %u, tx ring full %u (restarted %u), mac %02x:%02x:%02x:%02x:%02x:%02x, firmware %s",
+	    li.state < 4 ? names[li.state] : "?", haveJoin ? joinParams.ssidLen : 0, (const char *)joinParams.ssid,
+	    haveJoin ? secName(joinParams.security) : "none", joining ? ", joining" : "",
+	    li.bssid[0], li.bssid[1], li.bssid[2], li.bssid[3], li.bssid[4], li.bssid[5], li.ssidLen,
+	    (const char *)li.ssid, li.channel, li.rssi, li.aid,
+	    st.txPackets, st.txBytes, st.txErrors, st.rxPackets, st.rxBytes, st.rxErrors, st.rxDropped, st.beacons,
+	    joinAttempts, scansDone, txStalls, txWakes, caps.mac[0], caps.mac[1], caps.mac[2], caps.mac[3], caps.mac[4], caps.mac[5],
+	    caps.firmware);
+	return 0;
+}
+
+int AnathemaWiFi::ctlScanResults(char *buf, size_t len)
+{
+	uint64_t now;
+	clock_get_uptime(&now);
+	size_t o = 0;
+	buf[0] = 0;
+	o += snprintf(buf + o, len - o, "%-17s %3s %4s %-8s %6s  %s", "bssid", "ch", "rssi", "security", "age", "ssid");
+	IOLockLock(seenLock);
+	for (int i = 0; i < kMaxSeen && o < len - 1; i++) {
+		if (!seen[i].valid)
+			continue;
+		const WiFiScanResult &r = seen[i].r;
+		uint64_t ns;
+		absolutetime_to_nanoseconds(now - seen[i].at, &ns);
+		o += snprintf(buf + o, len - o, "\n%02x:%02x:%02x:%02x:%02x:%02x %3u %4d %-8s %5llus  %.*s",
+		    r.bssid[0], r.bssid[1], r.bssid[2], r.bssid[3], r.bssid[4], r.bssid[5], r.channel, r.rssi,
+		    secName(r.security), ns / 1000000000ull, r.ssidLen, (const char *)r.ssid);
+	}
+	IOLockUnlock(seenLock);
+	return 0;
+}
+
+int AnathemaWiFi::ctlScanStart()
+{
+	WiFiScanRequest q;
+	bzero(&q, sizeof q);
+	int r = be->startScan(q);
+	LOG("scan requested (%d)", r);
+	return r == kWiFiOK ? 0 : -1;
+}
+
+IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
+{
+	size_t n = strnlen(ssid, kWiFiMaxSSID + 1);
+	if (n == 0 || (n == 1 && ssid[0] == '-')) {
+		LOG("leaving the network (sysctl)");
+		haveJoin = false;
+		joining = false;
+		be->disconnect(3 /* leaving */);
+		return kIOReturnSuccess;
+	}
+	if (n > kWiFiMaxSSID)
+		return kIOReturnBadArgument;
+	bzero(&joinParams, sizeof joinParams);
+	memcpy(joinParams.ssid, ssid, n);
+	joinParams.ssidLen = (uint8_t)n;
+	if (psk && psk[0]) {
+		joinParams.security = kWiFiSecWPA2PSK;
+		strlcpy(joinParams.passphrase, psk, sizeof joinParams.passphrase);
+	} else {
+		joinParams.security = kWiFiSecOpen;
+	}
+	setupExtSup();
+	haveJoin = true;
+	joinAttempts = 0;
+	LOG("will join \"%s\" (%s, sysctl)", joinParams.ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	/* join now; if the backend is busy, the join timer retries */
+	joining = true;
+	clock_get_uptime(&joinStarted);
+	joinAttempts++;
+	if (be->join(joinParams) != kWiFiOK)
+		joining = false;
+	joinTimer->setTimeoutMS(joining ? 5000 : 500);
+	return kIOReturnSuccess;
+}
+
+int AnathemaWiFi::ctlJoin(const char *ssid, const char *psk)
+{
+	IOReturn r = workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaWiFi::applyJoin),
+	    this, (void *)ssid, (void *)psk);
+	return r == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int anx_ctl_status(char *buf, size_t len)
+{
+	if (!gAnxCtl) { strlcpy(buf, "no device", len); return 0; }
+	return gAnxCtl->ctlStatus(buf, len);
+}
+
+extern "C" int anx_ctl_scan_results(char *buf, size_t len)
+{
+	if (!gAnxCtl) { strlcpy(buf, "no device", len); return 0; }
+	return gAnxCtl->ctlScanResults(buf, len);
+}
+
+extern "C" int anx_ctl_scan_start(void) { return gAnxCtl ? gAnxCtl->ctlScanStart() : -1; }
+
+extern "C" int anx_ctl_join(const char *ssid, const char *psk) { return gAnxCtl ? gAnxCtl->ctlJoin(ssid, psk) : -1; }
+
+/* ---- external supplicant test mode -------------------------------------------------------------------------- */
+
+void AnathemaWiFi::setupExtSup()
+{
+	joinParams.flags &= ~kJoinExternalSupplicant;
+	joinParams.extraIEs = nullptr;
+	joinParams.extraIEsLen = 0;
+	if (!extSup || joinParams.security != kWiFiSecWPA2PSK)
+		return;
+	bzero(&sup, sizeof sup);
+	if (anx_wpa_pmk_from_passphrase(sup.pmk, joinParams.passphrase, joinParams.ssid, joinParams.ssidLen)) {
+		LOG("external supplicant: the passphrase must be 8 to 63 characters");
+		return;
+	}
+	memcpy(sup.spa, caps.mac, 6);
+	anx_wpa_default_ie(&sup);
+	/* the backend gets the RSN element to send, and no passphrase: the keys come from us */
+	joinParams.flags |= kJoinExternalSupplicant;
+	joinParams.extraIEs = sup.ie;
+	joinParams.extraIEsLen = (uint16_t)sup.ie_len;
+	bzero(joinParams.passphrase, sizeof joinParams.passphrase);
+}
+
+void AnathemaWiFi::eapolTick(IOTimerEventSource *)
+{
+	for (;;) {
+		EapolFrame f;
+		bool reset;
+		IOLockLock(eapolLock);
+		reset = supReset;
+		supReset = false;
+		bool have = eapolTail != eapolHead;
+		if (have)
+			f = eapolQ[eapolTail++ % 4];
+		IOLockUnlock(eapolLock);
+		if (reset) {
+			read_random(sup.snonce, sizeof sup.snonce);
+			anx_wpa_reset(&sup, supAA);
+		}
+		if (!have)
+			return;
+		uint8_t out[256 + 14];
+		size_t outLen = 0;
+		int ev = anx_wpa_input(&sup, f.data + 14, f.len - 14, out + 14, &outLen);
+		LOG("external supplicant: EAPOL-Key in (%u bytes), events 0x%x", f.len - 14, ev);
+		if (ev & ANX_WPA_EV_BAD_MIC)
+			LOG("external supplicant: bad MIC (wrong passphrase?)");
+		if (ev & ANX_WPA_EV_SEND) {
+			memcpy(out, sup.aa, 6);
+			memcpy(out + 6, sup.spa, 6);
+			out[12] = 0x88;
+			out[13] = 0x8e;
+			int r = be->tx(out, outLen + 14);
+			LOG("external supplicant: EAPOL-Key out (%u bytes) through tx(): %d", (unsigned)outLen, r);
+		}
+		if (ev & ANX_WPA_EV_INSTALL_PTK) {
+			WiFiKey k;
+			bzero(&k, sizeof k);
+			k.pairwise = 1;
+			k.index = 0;
+			k.cipher = kCipherCCMP;
+			k.keyLen = 16;
+			memcpy(k.key, anx_wpa_tk(&sup), 16);
+			memcpy(k.addr, sup.aa, 6);
+			LOG("external supplicant: setKey(pairwise) = %d", be->setKey(k));
+			bzero(&k, sizeof k);
+		}
+		if (ev & ANX_WPA_EV_INSTALL_GTK) {
+			WiFiKey k;
+			bzero(&k, sizeof k);
+			k.pairwise = 0;
+			k.index = (uint8_t)sup.gtk_idx;
+			k.cipher = kCipherCCMP;
+			k.keyLen = (uint8_t)sup.gtk_len;
+			memcpy(k.key, sup.gtk, sup.gtk_len);
+			memcpy(k.rsc, sup.gtk_rsc, 8);
+			LOG("external supplicant: setKey(group %u) = %d", k.index, be->setKey(k));
+			bzero(&k, sizeof k);
+		}
+		if (ev & ANX_WPA_EV_DONE)
+			LOG("external supplicant: 4-way handshake done");
+	}
+}
+
+/* Wi-Fi off/on (what a menu-bar toggle does): off leaves the network and stops the firmware; on boots it again and
+ * rejoins the configured network */
+IOReturn AnathemaWiFi::applyPower(void *onp)
+{
+	bool on = onp != nullptr;
+	if (on == be->isPoweredOn())
+		return kIOReturnSuccess;
+	if (!on) {
+		LOG("power off (sysctl)");
+		joinTimer->cancelTimeout();
+		be->powerOff();
+		joining = false;
+		if (linkUp)
+			setLinkStatus(kIONetworkLinkValid);
+		linkUp = false;
+		LOG("powered off");
+		return kIOReturnSuccess;
+	}
+	LOG("power on (sysctl)");
+	int r = be->powerOn();
+	LOG("power on: %d", r);
+	if (r)
+		return kIOReturnIOError;
+	joinAttempts = 0;
+	if (haveJoin)
+		joinTimer->setTimeoutMS(100);
+	return kIOReturnSuccess;
+}
+
+int AnathemaWiFi::ctlPower(int on)
+{
+	IOReturn r = workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaWiFi::applyPower),
+	    this, on ? (void *)1 : nullptr);
+	return r == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int anx_ctl_power(int on) { return gAnxCtl ? gAnxCtl->ctlPower(on) : -1; }
+
+extern "C" int anx_ctl_powered(void) { return gAnxCtl && gAnxCtl->ctlPowered() ? 1 : 0; }
+
+/* the backend stopped after a firmware error (from its control thread): drop the link, restart from joinTick */
+void AnathemaWiFi::fatalError(int code)
+{
+	LOG("backend stopped (%d): restarting the firmware", code);
+	linkChanged(kLinkDown, code);
+	recovering = true;
+	joinTimer->setTimeoutMS(500);
 }
