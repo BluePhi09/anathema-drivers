@@ -41,7 +41,7 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
   - `\anathema\usbmap.txt` with lines like `00:14.0 1-6,9,16-21` (hex bus:dev.fn, 1-based xHCI port numbers)
   - `\anathema\no-usb-map` turns the map off
 - The loader logs its decisions (`usb map 00:14.0: ...`) to the screen, COM1 and `\anathema\boot.log`. On real
-  hardware it also saves the firmware's DSDT/SSDTs once to `\anathema\acpi\`.
+  hardware it also keeps a copy of the firmware's DSDT/SSDTs in `\anathema\firmware-acpi\`.
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
 

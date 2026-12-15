@@ -44,6 +44,7 @@ public:
 	void wifiLinkChanged(uint32_t state, int reason) override;
 	void wifiRxPacket(const uint8_t *frame, size_t len) override;
 	void wifiFatalError(int code) override;
+	void wifiRadioBlocked(int why) override;
 };
 
 class AnxWiFiController : public IO80211Controller {
@@ -92,7 +93,7 @@ public:
 
 private:
 	/* events from the backend threads */
-	enum EvKind : uint8_t { kEvqScanResult, kEvqScanDone, kEvqLink, kEvqRx, kEvqFatal };
+	enum EvKind : uint8_t { kEvqScanResult, kEvqScanDone, kEvqLink, kEvqRx, kEvqFatal, kEvqBlocked };
 	struct EvSlot {
 		uint8_t kind;
 		int32_t a;
@@ -145,6 +146,12 @@ private:
 	IOTimerEventSource *joinTimer = nullptr;
 	/* event 39 every 5 s while connected (03 §3.15, 05 §4.2): without it WCL declares missed beacons after 60 s */
 	IOTimerEventSource *lqmTimer = nullptr;
+	IOTimerEventSource *restartTimer = nullptr;
+	int restartFails = 0;
+	void restartLater();
+	void restartTick(IOTimerEventSource *t);
+	void stopScan();
+	void radioIsUp();
 	anxwifi::WiFiStats lqmPrev{};
 	uint32_t lqmCount = 0;
 	bool pipesStarted = false;
@@ -172,7 +179,7 @@ private:
 	bool joinSecured = false, sent211 = false, leaving = false;
 	uint8_t joinBssid[6] = {};
 	uint8_t curChannel = 0, lastChannel = 6;
-	char country[3] = { 'U', 'S', 0 };
+	char country[3] = { 'Z', 'Z', 0 };   /* what macOS set; until then the world (02 §3, request 51): never a guess */
 	uint32_t powersave = 0;
 
 	struct Bss {

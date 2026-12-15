@@ -12,6 +12,8 @@ enum {
 	TLV_ENABLED_CAPA = 30,
 	TLV_N_SCAN_CHANNELS = 31,
 	TLV_FW_VERSION = 36,
+	TLV_CMD_VERSIONS = 48,
+	TLV_IML = 52,
 };
 
 static uint32_t le32(const uint8_t *p)
@@ -76,6 +78,14 @@ int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw)
 				fw->local = le32(d + 8);
 			}
 			break;
+		case TLV_CMD_VERSIONS:
+			fw->cmd_ver = d;
+			fw->cmd_ver_len = n;
+			break;
+		case TLV_IML:
+			fw->iml = d;
+			fw->iml_len = n;
+			break;
 		case TLV_NUM_OF_CPU:
 			if (n >= 4) fw->num_cpu = le32(d);
 			break;
@@ -93,4 +103,12 @@ int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw)
 		p += step;
 	}
 	return IWL_FW_OK;
+}
+
+uint8_t iwl_fw_cmd_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, uint8_t def)
+{
+	for (uint32_t i = 0; i + 4 <= fw->cmd_ver_len; i += 4)
+		if (fw->cmd_ver[i] == cmd && fw->cmd_ver[i + 1] == group && fw->cmd_ver[i + 2] != 99)
+			return fw->cmd_ver[i + 2];
+	return def;
 }

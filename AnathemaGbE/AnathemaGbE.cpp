@@ -1,5 +1,5 @@
 /* AnathemaGbE: Anathema's own Ethernet driver for Intel's PCH-integrated gigabit LAN (I217/I218 on Lynx Point,
- * I219 on Sunrise/Cannon Point) and the 82574L (QEMU's -device e1000e). Written against Intel's public datasheets; the
+ * I219 on Sunrise/Cannon Point) and the 82540EM / 82574L (QEMU e1000 / e1000e). Written against Intel's public datasheets; the
  * PCH hardware workarounds follow the errata that Intel's open Linux driver documents (no code taken from it).
  *
  * Design: legacy descriptors, one TX and one RX ring, frames copied through preallocated contiguous DMA buffers
@@ -18,16 +18,14 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
-#include "regs.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaGbE: " fmt "\n", ##__VA_ARGS__)
 
-enum { kNumTx = 256, kNumRx = 256, kBufSize = 2048, kRingBytes = 4096, kMaxFrame = 1522, kMaxMulticast = 64 };
-
-enum Mac { kMac82574, kMacLPT, kMacSPT, kMacCNP };
+#include "hardware.h"
 
 struct DevId { uint16_t id; Mac mac; const char *name; };
 static const DevId kDevices[] = {
+    {0x100e, kMac82540, "82540EM"},
     {0x10d3, kMac82574, "82574L"}, {0x10f6, kMac82574, "82574LA"},
     {0x153a, kMacLPT, "I217-LM"}, {0x153b, kMacLPT, "I217-V"}, {0x155a, kMacLPT, "I218-LM"}, {0x1559, kMacLPT, "I218-V"},
     {0x15a0, kMacLPT, "I218-LM"}, {0x15a1, kMacLPT, "I218-V"}, {0x15a2, kMacLPT, "I218-LM"}, {0x15a3, kMacLPT, "I218-V"},
@@ -78,8 +76,7 @@ public:
 private:
     IOPCIDevice *pci;
     IOMemoryMap *map;
-    volatile uint8_t *regs;
-    Mac mac;
+    GbeHardware hw;
     const char *model;
 
     IOWorkLoop *workLoop;
@@ -101,44 +98,30 @@ private:
     uint32_t mta[128];
     uint32_t mtaRegs;
     uint16_t advertise, advertise1000;
-    uint32_t phyAddr;
     volatile uint32_t pendingCause;
     bool enabled, promisc, allMulti, msi;
     bool linkUp;
     uint32_t linkSpeed;
     bool linkFull;
 
-    bool isPch() const { return mac != kMac82574; }
-    uint32_t rr(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
-    void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
-    void flush() { (void)rr(R_STATUS); }
+    uint32_t rr(uint32_t r) const { return hw.rr(r); }
+    void wr(uint32_t r, uint32_t v) { hw.wr(r, v); }
+    void flush() { hw.flush(); }
 
-    bool poll(uint32_t reg, uint32_t mask, uint32_t want, uint32_t ms);
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
 
-    bool acquireSwflag();
-    void releaseSwflag();
-    bool mdicRead(uint32_t addr, uint32_t reg, uint16_t *val);
-    bool mdicWrite(uint32_t addr, uint32_t reg, uint16_t val);
-    bool phyRead(uint32_t reg, uint16_t *val);
-    bool phyWrite(uint32_t reg, uint16_t val);
     bool phyId(uint32_t *id);
     void kmrnWrite(uint32_t off, uint16_t val);
     uint16_t kmrnRead(uint32_t off);
 
-    void disableInterrupts();
-    void resetMac();
     void toggleLanPhyPc();
     void unforceSmbus();
     void exitUlp();
     void makePhyAccessible();
     void configurePch();
     void clearLowPower();
-    void setupLink();
     void setK1(bool on);
-    bool readMac();
-    void writeRar0();
     void writeFilters();
     void initRings();
     void startHardware();
@@ -157,14 +140,6 @@ private:
 OSDefineMetaClassAndStructors(AnathemaGbE, IOEthernetController)
 
 /* ---- helpers */
-
-bool AnathemaGbE::poll(uint32_t reg, uint32_t mask, uint32_t want, uint32_t ms) {
-    for (uint32_t i = 0; i <= ms * 10; i++) {
-        if ((rr(reg) & mask) == want) return true;
-        IODelay(100);
-    }
-    return false;
-}
 
 bool AnathemaGbE::allocDma(DmaBlock &b, size_t bytes) {
     /* below 4 GiB so a mis-set high address register can never matter */
@@ -191,69 +166,9 @@ void AnathemaGbE::freeDma(DmaBlock &b) {
 
 /* ---- PHY access. On the PCH parts the management engine shares the MDIO bus, so software takes SWFLAG first. */
 
-bool AnathemaGbE::acquireSwflag() {
-    if (!poll(R_EXTCNF_CTRL, EXTCNF_SWFLAG, 0, 100)) { LOG("SWFLAG stuck held"); return false; }
-    wr(R_EXTCNF_CTRL, rr(R_EXTCNF_CTRL) | EXTCNF_SWFLAG);
-    if (!poll(R_EXTCNF_CTRL, EXTCNF_SWFLAG, EXTCNF_SWFLAG, 1000)) {
-        releaseSwflag();
-        LOG("could not take SWFLAG (FWSM 0x%08x)", rr(R_FWSM));
-        return false;
-    }
-    return true;
-}
-
-void AnathemaGbE::releaseSwflag() { wr(R_EXTCNF_CTRL, rr(R_EXTCNF_CTRL) & ~EXTCNF_SWFLAG); }
-
-bool AnathemaGbE::mdicRead(uint32_t addr, uint32_t reg, uint16_t *val) {
-    wr(R_MDIC, (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_READ);
-    uint32_t v = 0;
-    for (int i = 0; i < 640; i++) {
-        IODelay(50);
-        v = rr(R_MDIC);
-        if (v & MDIC_READY) break;
-    }
-    if (isPch()) IODelay(100);   /* back-to-back MDIC cycles can corrupt the Kumeran in-band link */
-    if (!(v & MDIC_READY) || (v & MDIC_ERROR)) return false;
-    *val = v & MDIC_DATA_MASK;
-    return true;
-}
-
-bool AnathemaGbE::mdicWrite(uint32_t addr, uint32_t reg, uint16_t val) {
-    wr(R_MDIC, val | (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_WRITE);
-    uint32_t v = 0;
-    for (int i = 0; i < 640; i++) {
-        IODelay(50);
-        v = rr(R_MDIC);
-        if (v & MDIC_READY) break;
-    }
-    if (isPch()) IODelay(100);
-    return (v & MDIC_READY) && !(v & MDIC_ERROR);
-}
-
-/* reg is PHY_REG(page, offset). The 82574's registers used here are all on page 0. */
-bool AnathemaGbE::phyRead(uint32_t reg, uint16_t *val) {
-    uint32_t page = PHY_PAGE(reg), off = PHY_OFF(reg), addr = phyAddr;
-    if (isPch()) {
-        addr = page >= HV_PAGE_BASE_HI ? HV_PHY_ADDR_HI : HV_PHY_ADDR;
-        if (page == HV_PAGE_BASE_HI) page = 0;
-        if (off > 0xF && !mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
-    }
-    return mdicRead(addr, off, val);
-}
-
-bool AnathemaGbE::phyWrite(uint32_t reg, uint16_t val) {
-    uint32_t page = PHY_PAGE(reg), off = PHY_OFF(reg), addr = phyAddr;
-    if (isPch()) {
-        addr = page >= HV_PAGE_BASE_HI ? HV_PHY_ADDR_HI : HV_PHY_ADDR;
-        if (page == HV_PAGE_BASE_HI) page = 0;
-        if (off > 0xF && !mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
-    }
-    return mdicWrite(addr, off, val);
-}
-
 bool AnathemaGbE::phyId(uint32_t *id) {
     uint16_t a = 0, b = 0;
-    if (!phyRead(MII_PHYID1, &a) || !phyRead(MII_PHYID2, &b) || a == 0 || a == 0xFFFF) return false;
+    if (!hw.phyRead(MII_PHYID1, &a) || !hw.phyRead(MII_PHYID2, &b) || a == 0 || a == 0xFFFF) return false;
     *id = ((uint32_t)a << 16) | b;
     return true;
 }
@@ -271,33 +186,6 @@ uint16_t AnathemaGbE::kmrnRead(uint32_t off) {
     return (uint16_t)rr(R_KUMCTRLSTA);
 }
 
-/* ---- reset and PCH quirks */
-
-void AnathemaGbE::disableInterrupts() {
-    wr(R_IMC, 0xFFFFFFFF);
-    flush();
-    (void)rr(R_ICR);
-}
-
-void AnathemaGbE::resetMac() {
-    disableInterrupts();
-    wr(R_RCTL, 0);
-    wr(R_TCTL, TCTL_PSP);
-    flush();
-    IOSleep(10);
-
-    wr(R_CTRL, rr(R_CTRL) | CTRL_GIO_MASTER_DIS);
-    if (!poll(R_STATUS, STATUS_GIO_MASTER_EN, 0, 100)) LOG("PCIe master did not go idle");
-
-    bool flag = acquireSwflag();
-    wr(R_CTRL, rr(R_CTRL) | CTRL_RST);   /* MAC only: the PHY keeps the firmware's configuration */
-    IOSleep(20);                         /* the PCH parts must not be touched while the reset runs */
-    if (flag && (rr(R_EXTCNF_CTRL) & EXTCNF_SWFLAG)) releaseSwflag();
-    if (!isPch() && !poll(R_EECD, R_EECD_AUTO_RD, R_EECD_AUTO_RD, 200)) LOG("EEPROM auto read did not finish");
-
-    disableInterrupts();
-}
-
 /* power cycle the PCH PHY through the LANPHYPC pin */
 void AnathemaGbE::toggleLanPhyPc() {
     uint32_t v = rr(R_FEXTNVM3);
@@ -308,7 +196,7 @@ void AnathemaGbE::toggleLanPhyPc() {
     IODelay(10);
     wr(R_CTRL, ctrl & ~CTRL_LANPHYPC_OVR);
     flush();
-    if (!poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
+    if (!hw.poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
     IOSleep(30);
 }
 
@@ -318,7 +206,7 @@ void AnathemaGbE::unforceSmbus() {
     wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_FORCE_SMBUS);   /* reach the PHY over SMBus to clear its own bit */
     flush();
     IOSleep(50);
-    if (phyRead(HV_SMB_CTRL, &v)) phyWrite(HV_SMB_CTRL, v & ~HV_SMB_FORCE);
+    if (hw.phyRead(HV_SMB_CTRL, &v)) hw.phyWrite(HV_SMB_CTRL, v & ~HV_SMB_FORCE);
     wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_FORCE_SMBUS);
     flush();
 }
@@ -331,29 +219,29 @@ void AnathemaGbE::exitUlp() {
 
     if (rr(R_FWSM) & FWSM_FW_VALID) {
         wr(R_H2ME, (rr(R_H2ME) & ~H2ME_ULP) | H2ME_ENFORCE);
-        if (!poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) LOG("ME did not leave ULP");
+        if (!hw.poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) LOG("ME did not leave ULP");
         wr(R_H2ME, rr(R_H2ME) & ~H2ME_ENFORCE);
         return;
     }
-    if (!acquireSwflag()) return;
+    if (!hw.acquireSwflag()) return;
     toggleLanPhyPc();
     unforceSmbus();
     uint16_t v;
-    if (phyRead(HV_PM_CTRL, &v)) phyWrite(HV_PM_CTRL, v | HV_PM_CTRL_K1_ENABLE);
-    if (phyRead(I218_ULP_CONFIG1, &v)) {
+    if (hw.phyRead(HV_PM_CTRL, &v)) hw.phyWrite(HV_PM_CTRL, v | HV_PM_CTRL_K1_ENABLE);
+    if (hw.phyRead(I218_ULP_CONFIG1, &v)) {
         v &= ~(ULP_IND | ULP_STICKY | ULP_RESET_TO_SMBUS | ULP_WOL_HOST | ULP_INBAND_EXIT | ULP_EN_ULP_LANPHYPC |
                ULP_DIS_CLR_STICKY | ULP_DIS_SMB_PERST);
-        phyWrite(I218_ULP_CONFIG1, v);
-        phyWrite(I218_ULP_CONFIG1, v | ULP_START);   /* commit */
+        hw.phyWrite(I218_ULP_CONFIG1, v);
+        hw.phyWrite(I218_ULP_CONFIG1, v | ULP_START);   /* commit */
     }
     wr(R_FEXTNVM7, rr(R_FEXTNVM7) & ~FEXTNVM7_DIS_SMB_PERST);
-    releaseSwflag();
+    hw.releaseSwflag();
 }
 
 /* the firmware normally leaves the PHY reachable; recover if it did not */
 void AnathemaGbE::makePhyAccessible() {
     uint32_t id;
-    if (!acquireSwflag()) return;
+    if (!hw.acquireSwflag()) return;
     bool ok = phyId(&id);
     if (!ok && !(rr(R_FWSM) & FWSM_FW_VALID)) {   /* with an ME present, power cycling the PHY is the ME's job */
         toggleLanPhyPc();
@@ -363,7 +251,7 @@ void AnathemaGbE::makePhyAccessible() {
         unforceSmbus();
         ok = phyId(&id);
     }
-    releaseSwflag();
+    hw.releaseSwflag();
     if (!ok) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
 }
 
@@ -379,7 +267,7 @@ void AnathemaGbE::configurePch() {
     /* packet buffer ECC */
     wr(R_PBECCSTS, rr(R_PBECCSTS) | PBECCSTS_ECC_EN);
     wr(R_CTRL, rr(R_CTRL) | CTRL_MEHE);
-    if (mac == kMacSPT) {   /* Sunrise Point transmit hang: allow two outstanding requests, not three */
+    if (hw.mac == kMacSPT) {   /* Sunrise Point transmit hang: allow two outstanding requests, not three */
         wr(R_IOSFPC, rr(R_IOSFPC) | IOSFPC_SPT_HANG_FIX);
         wr(R_TARC0, (rr(R_TARC0) & ~TARC0_CB_MULTIQ_MASK) | TARC0_CB_MULTIQ_2REQ);
         wr(R_FEXTNVM11, rr(R_FEXTNVM11) | FEXTNVM11_DIS_MULR_FIX);
@@ -394,23 +282,14 @@ void AnathemaGbE::clearLowPower() {
     wr(R_PHY_CTRL, rr(R_PHY_CTRL) &
        ~(PHY_CTRL_D0A_LPLU | PHY_CTRL_NOND0A_LPLU | PHY_CTRL_NOND0A_GBE_DIS | PHY_CTRL_GBE_DIS));
     uint16_t v;
-    if (!acquireSwflag()) return;
-    if (phyRead(HV_OEM_BITS, &v)) {
+    if (!hw.acquireSwflag()) return;
+    if (hw.phyRead(HV_OEM_BITS, &v)) {
         v &= ~(HV_OEM_LPLU | HV_OEM_GBE_DIS);
         if (rr(R_FWSM) & FWSM_RSPCIPHY) v |= HV_OEM_RESTART_AN;   /* only when the ME is not blocking PHY resets */
-        phyWrite(HV_OEM_BITS, v);
+        hw.phyWrite(HV_OEM_BITS, v);
         IOSleep(10);
     }
-    releaseSwflag();
-}
-
-void AnathemaGbE::setupLink() {
-    wr(R_CTRL, (rr(R_CTRL) | CTRL_SLU) & ~(CTRL_FRCSPD | CTRL_FRCDPX));
-    if (!acquireSwflag()) return;
-    phyWrite(MII_ANAR, advertise | ANAR_SEL_8023);   /* no PAUSE: flow control stays off */
-    phyWrite(MII_GTCR, advertise1000);
-    if (!phyWrite(MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART)) LOG("could not restart autonegotiation");
-    releaseSwflag();
+    hw.releaseSwflag();
 }
 
 /* K1 is the Kumeran link's power saving state. On Lynx Point it drops packets at gigabit, so keep it off there.
@@ -430,43 +309,8 @@ void AnathemaGbE::setK1(bool on) {
     IODelay(20);
 }
 
-/* the hardware loads receive address 0 from the NVM at reset */
-bool AnathemaGbE::readMac() {
-    uint32_t lo = rr(R_RAL0), hi = rr(R_RAH0);
-    uint8_t a[6] = {(uint8_t)lo, (uint8_t)(lo >> 8), (uint8_t)(lo >> 16), (uint8_t)(lo >> 24),
-                    (uint8_t)hi, (uint8_t)(hi >> 8)};
-    bool valid = (hi & RAH_AV) && !(a[0] & 1) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
-    if (!valid && !isPch()) {   /* 82574: read the EEPROM words directly */
-        for (uint32_t i = 0; i < 3; i++) {
-            wr(R_EERD, (i << EERD_ADDR_SHIFT) | EERD_START);
-            if (!poll(R_EERD, EERD_DONE, EERD_DONE, 10)) return false;
-            uint16_t w = (uint16_t)(rr(R_EERD) >> EERD_DATA_SHIFT);
-            a[i * 2] = (uint8_t)w;
-            a[i * 2 + 1] = (uint8_t)(w >> 8);
-        }
-        valid = !(a[0] & 1) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
-    }
-    if (!valid) return false;
-    memcpy(macAddr.bytes, a, 6);
-    return true;
-}
-
-void AnathemaGbE::writeRar0() {
-    const uint8_t *a = macAddr.bytes;
-    wr(R_RAL0, a[0] | (a[1] << 8) | (a[2] << 16) | ((uint32_t)a[3] << 24));
-    flush();
-    wr(R_RAH0, a[4] | (a[5] << 8) | RAH_AV);
-    flush();
-}
-
 void AnathemaGbE::writeFilters() {
-    for (uint32_t i = 0; i < mtaRegs; i++) wr(R_MTA + i * 4, mta[i]);
-    uint32_t rctl = RCTL_BAM | RCTL_SZ_2048 | RCTL_SECRC | RCTL_RDMTS_HALF;
-    if (promisc) rctl |= RCTL_UPE | RCTL_MPE;
-    if (allMulti) rctl |= RCTL_MPE;
-    if (enabled) rctl |= RCTL_EN;
-    wr(R_RCTL, rctl);
-    flush();
+    hw.writeFilters(mta, mtaRegs, promisc, allMulti, enabled);
 }
 
 /* ---- rings */
@@ -486,57 +330,32 @@ void AnathemaGbE::initRings() {
 }
 
 void AnathemaGbE::startHardware() {
-    resetMac();
-    wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_DRV_LOAD);   /* tell the management engine a driver owns the port */
-    if (isPch()) {
+    hw.resetMac();
+    if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_DRV_LOAD);
+    if (hw.isPch()) {
         exitUlp();
         makePhyAccessible();
         configurePch();
         clearLowPower();
     }
-    writeRar0();
+    hw.writeRar0(macAddr.bytes);
     for (uint32_t r = R_CRCERRS; r < R_STATS_END; r += 4) (void)rr(r);   /* clear on read */
 
     initRings();
-    __sync_synchronize();
-
-    wr(R_TDBAL, (uint32_t)txRing.pa);
-    wr(R_TDBAH, (uint32_t)(txRing.pa >> 32));
-    wr(R_TDLEN, kNumTx * sizeof(TxDesc));
-    wr(R_TDH, 0);
-    wr(R_TDT, 0);
-    wr(R_TIDV, 0);
-    wr(R_TADV, 0);
-    /* write each descriptor back as soon as it is sent */
-    wr(R_TXDCTL0, (rr(R_TXDCTL0) & ~(TXDCTL_WTHRESH_MASK | TXDCTL_PTHRESH_MASK)) | TXDCTL_GRAN | (1u << 16) | 31 |
-                  (isPch() ? TXDCTL_BIT22 : 0));
-    wr(R_TIPG, 8 | (8 << 10) | (6 << 20));   /* IEEE 802.3 copper inter-packet gap */
-    wr(R_TCTL, TCTL_EN | TCTL_PSP | TCTL_RTLC | TCTL_MULR | (15 << TCTL_CT_SHIFT) | (63 << TCTL_COLD_SHIFT));
-
-    wr(R_RCTL, 0);
-    wr(R_RDBAL, (uint32_t)rxRing.pa);
-    wr(R_RDBAH, (uint32_t)(rxRing.pa >> 32));
-    wr(R_RDLEN, kNumRx * sizeof(RxDesc));
-    wr(R_RDH, 0);
-    wr(R_RDT, 0);
-    wr(R_RDTR, 0);
-    wr(R_RADV, 0);
-    wr(R_ITR, 488);   /* about 8000 interrupts per second at most */
-    wr(R_RXCSUM, rr(R_RXCSUM) | RXCSUM_IPOFL | RXCSUM_TUOFL);
-
+    hw.programRings(txRing.pa, rxRing.pa);
     enabled = true;
     writeFilters();
     wr(R_RDT, kNumRx - 1);
 
     linkUp = false;
-    setupLink();
+    hw.setupLink(advertise, advertise1000);
 }
 
 void AnathemaGbE::stopHardware() {
     enabled = false;
-    disableInterrupts();
-    resetMac();
-    wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
+    hw.disableInterrupts();
+    hw.resetMac();
+    if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
     linkUp = false;
 }
 
@@ -558,9 +377,9 @@ void AnathemaGbE::checkLink() {
         LOG("link down");
         return;
     }
-    if (isPch() && acquireSwflag()) {
-        setK1(!(mac == kMacLPT && speed == 1000));
-        releaseSwflag();
+    if (hw.isPch() && hw.acquireSwflag()) {
+        setK1(!(hw.mac == kMacLPT && speed == 1000));
+        hw.releaseSwflag();
     }
     const IONetworkMedium *m = speed == 1000 ? medium1000 :
                                speed == 100 ? (full ? medium100f : medium100h) : (full ? medium10f : medium10h);
@@ -598,16 +417,7 @@ UInt32 AnathemaGbE::outputPacket(mbuf_t m, void *) {
     }
     freePacket(m);
 
-    tx[i].addr = txBuf.pa + i * kBufSize;
-    tx[i].length = (uint16_t)len;
-    tx[i].cso = 0;
-    tx[i].css = 0;
-    tx[i].special = 0;
-    tx[i].status = 0;
-    tx[i].cmd = TXC_EOP | TXC_IFCS | TXC_RS;
-    txTail = (i + 1) % kNumTx;
-    __sync_synchronize();
-    wr(R_TDT, txTail);
+    hw.submit(tx, txTail, txBuf.pa + i * kBufSize, (uint16_t)len);
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
 }
@@ -664,10 +474,8 @@ void AnathemaGbE::receive() {
 }
 
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
-    uint32_t icr = rr(R_ICR);   /* reading clears */
-    if (icr == 0 || icr == 0xFFFFFFFF) return false;
-    if (!msi && !(icr & 0x80000000u)) return false;   /* shared line, not ours */
-    wr(R_IMC, 0xFFFFFFFF);
+    uint32_t icr = hw.claimInterrupt(msi);
+    if (!icr) return false;
     __sync_fetch_and_or(&pendingCause, icr);
     return true;
 }
@@ -711,7 +519,7 @@ bool AnathemaGbE::start(IOService *provider) {
     uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
     model = NULL;
     for (const DevId &d : kDevices)
-        if (d.id == dev) { mac = d.mac; model = d.name; break; }
+        if (d.id == dev) { hw.mac = d.mac; model = d.name; break; }
     if (!model) return false;
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
@@ -721,10 +529,9 @@ bool AnathemaGbE::start(IOService *provider) {
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
-    regs = (volatile uint8_t *)map->getVirtualAddress();
+    hw.regs = (volatile uint8_t *)map->getVirtualAddress();
 
-    mtaRegs = isPch() ? 32 : 128;
-    phyAddr = 1;
+    mtaRegs = hw.isPch() ? 32 : 128;
     advertise = ANAR_10HD | ANAR_10FD | ANAR_100HD | ANAR_100FD;
     advertise1000 = GTCR_1000FD;
 
@@ -736,9 +543,9 @@ bool AnathemaGbE::start(IOService *provider) {
     tx = (TxDesc *)txRing.va;
     rx = (RxDesc *)rxRing.va;
 
-    resetMac();
-    if (!readMac()) { LOG("no valid MAC address"); goto fail; }
-    writeRar0();
+    hw.resetMac();
+    if (!hw.readMac(macAddr.bytes)) { LOG("no valid MAC address"); goto fail; }
+    hw.writeRar0(macAddr.bytes);
 
     {
         int index = 0, type = 0, msiIndex = -1;
@@ -799,7 +606,7 @@ void AnathemaGbE::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (regs && enabled) stopHardware();
+    if (hw.regs && enabled) stopHardware();
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (pci) pci->close(this);
@@ -855,7 +662,7 @@ IOReturn AnathemaGbE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaGbE::setHardwareAddress(const IOEthernetAddress *addr) {
     macAddr = *addr;
-    writeRar0();
+    hw.writeRar0(macAddr.bytes);
     return kIOReturnSuccess;
 }
 
@@ -873,7 +680,7 @@ IOReturn AnathemaGbE::setMulticastMode(bool active) {
 IOReturn AnathemaGbE::setMulticastList(IOEthernetAddress *addrs, UInt32 count) {
     bzero(mta, sizeof(mta));
     allMulti = count > kMaxMulticast;
-    /* the table is indexed by the top 10 (PCH, 32 registers) or 12 (82574, 128) bits of the last two address bytes */
+    /* the table is indexed by the top 10 (PCH, 32 registers) or 12 (discrete, 128) bits of the last two address bytes */
     uint32_t shift = mtaRegs == 32 ? 2 : 4;
     for (uint32_t i = 0; i < count && !allMulti; i++) {
         const uint8_t *a = addrs[i].bytes;
@@ -901,7 +708,7 @@ IOReturn AnathemaGbE::selectMedium(const IONetworkMedium *medium) {
         advertise1000 = medium == medium1000 ? GTCR_1000FD : 0;
     }
     setSelectedMedium(medium);
-    if (enabled) setupLink();
+    if (enabled) hw.setupLink(advertise, advertise1000);
     return kIOReturnSuccess;
 }
 

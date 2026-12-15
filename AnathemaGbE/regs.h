@@ -1,5 +1,5 @@
-/* Register map for Intel's e1000e-class gigabit MACs: the 82574L and the PCH-integrated LAN (I217/I218 on Lynx Point,
- * I219 on Sunrise Point and Cannon Point). Offsets and bit meanings come from Intel's public datasheets (82574 GbE
+/* Register map for Intel's gigabit MACs: the 82540EM, 82574L and the PCH-integrated LAN (I217/I218 on Lynx Point,
+ * I219 on Sunrise Point and Cannon Point). Offsets and bit meanings come from Intel's public datasheets (PCI/PCI-X Family, 82574 GbE
  * Controller Family, Intel 8/9-Series and 100/300-Series PCH datasheets, I217/I218/I219 PHY datasheets). The names
  * follow the datasheets so they can be looked up there. */
 #pragma once
@@ -114,7 +114,9 @@
 #define STATUS_PHYRA       (1u << 10)
 #define STATUS_GIO_MASTER_EN (1u << 19)
 
-/* EERD (82574) */
+/* The PCI 82540 and PCIe 82574 use different EERD layouts. */
+#define EERD_82540_DONE       (1u << 4)
+#define EERD_82540_ADDR_SHIFT 8
 #define EERD_START         (1u << 0)
 #define EERD_DONE          (1u << 1)
 #define EERD_ADDR_SHIFT    2
@@ -145,6 +147,7 @@
 #define KUM_INBAND_PARAM   0x9
 
 /* ICR / IMS */
+#define ICR_INT_ASSERTED   (1u << 31)   /* PCIe only */
 #define INT_TXDW           (1u << 0)
 #define INT_LSC            (1u << 2)
 #define INT_RXSEQ          (1u << 3)

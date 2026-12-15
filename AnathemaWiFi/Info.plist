@@ -27,7 +27,7 @@
 			<key>IOClass</key>
 			<string>AnathemaWiFi</string>
 			<key>IOPCIMatch</key>
-			<string>0x27238086</string>
+			<string>0x27238086 0x02f08086 0x06f08086 0x34f08086 0x3df08086 0x4df08086 0x43f08086 0xa0f08086 0x27258086 0x7af08086 0x7f708086 0x51f08086 0x51f18086 0x54f08086 0x7a708086 0x7e408086 0x27298086</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
