@@ -95,3 +95,18 @@ The three differences:
   locals now).
 
 Code size is within about 2%, and `BRANCH` counts differ by up to 4 (inlining choices).
+
+# AnathemaAMFI: dyld's launch policy without AppleMobileFileIntegrity
+
+27.3's AMFI is linked codeless, so no MAC policy named "AMFI" exists. dyld asks one at every exec
+(`__mac_syscall("AMFI", 0x5a, {flags, &out})`) and takes a failed call as "nothing allowed": no `@executable_path`,
+`@loader_path` or `@rpath`, no `DYLD_` variables. Apple's programs load by absolute path and start anyway; an
+ordinary app cannot load its own frameworks.
+
+- `policy.c` registers a policy of that name with one hook, the policy syscall (slot 117, `ops + 0x3a8`, read from
+  27.3's `__mac_syscall`), and answers call 0x5a only. Every other call returns ENOPOLICY, as before.
+- The answer: nothing for set-id programs and programs with a `__RESTRICT` segment; @-paths and fallback paths for
+  hardened-runtime or platform programs; everything for the rest. Entitlements are not consulted.
+- **This relaxes a security check.** `sysctl kern.anx_dyld_flags=0`, or the boot argument `anx_dyld_flags=0`, gives
+  the old deny-all answer back (-1 is the policy above).
+- `70-stick-portable.sh` builds and links it when our kexts are built; `M27_AMFI_POLICY=0` leaves it out.
