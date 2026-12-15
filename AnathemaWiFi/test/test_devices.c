@@ -49,6 +49,52 @@ int main(void)
 		printf("FAIL latency rows\n");
 		fails++;
 	}
+	/* the AX210 generation: the firmware by MAC (Ty, So, SoF) and radio, the PNVM only with the GF radio */
+	static const uint16_t so[] = { 0x7af0, 0x7f70, 0x51f0, 0x51f1, 0x54f0, 0x7a70 };
+	for (unsigned i = 0; i < sizeof so / sizeof so[0]; i++) {
+		const struct iwl_pci_dev *d = iwl_pci_lookup(so[i]);
+		if (!d || d->gen != IWL_GEN3 || !d->integrated || !!(d->flags & IWL_DEV_IMR) != (so[i] == 0x51f1 || so[i] == 0x7a70)) {
+			printf("FAIL table %04x\n", so[i]);
+			fails++;
+		}
+		fw(so[i], 0x370, 0x10d000, "iwlwifi-so-a0-gf-a0-77.ucode");
+		fw(so[i], 0x430, 0x10d100, "iwlwifi-so-a0-gf-a0-77.ucode");
+		fw(so[i], 0x372, 0x10a100, "iwlwifi-so-a0-hr-b0-77.ucode");
+		fw(so[i], 0x370, 0x1010d000, "iwlwifi-so-a0-gf4-a0-77.ucode");   /* CDB: AX411, not embedded by default */
+		fw(so[i], 0x370, 0x105110, NULL);
+		fw(so[i], 0x340, 0x10a100, NULL);                                /* a 22000 MAC is not this generation's */
+	}
+	fw(0x2725, 0x420, 0x10d000, "iwlwifi-ty-a0-gf-a0-77.ucode");
+	fw(0x7e40, 0x441, 0x10d000, "iwlwifi-ma-b0-gf-a0-89.ucode");           /* Meteor Lake: MLD API firmware */
+	fw(0x7e40, 0x370, 0x10d000, NULL);                                     /* a So MAC wants another command set */
+	fw(0x51f0, 0x441, 0x10d000, NULL);
+	if (!(iwl_pci_lookup(0x7e40)->flags & IWL_DEV_MLD) || iwl_pci_lookup(0x51f0)->flags & IWL_DEV_MLD) {
+		printf("FAIL MLD flag\n");
+		fails++;
+	}
+	fw(0x2725, 0x340, 0x10a100, NULL);
+	fw(0x2723, 0x420, 0x10d000, NULL);
+	{
+		char b[48];
+		const struct iwl_pci_dev *d = iwl_pci_lookup(0x2725);
+		const char *n = iwl_pnvm_file_name(d, 0x420, 0x10d000, b, sizeof b);
+		if (!d || d->integrated || d->xtal_latency != 500 || !n || strcmp(n, "iwlwifi-ty-a0-gf-a0.pnvm")) {
+			printf("FAIL 2725 row or PNVM name\n");
+			fails++;
+		}
+		if (iwl_pnvm_file_name(iwl_pci_lookup(0x51f0), 0x370, 0x10a100, b, sizeof b) ||
+		    iwl_pnvm_file_name(iwl_pci_lookup(0x2723), 0x340, 0x10a100, b, sizeof b)) {
+			printf("FAIL PNVM name for a card without one\n");
+			fails++;
+		}
+	}
+	name(0x2725, 0x0024, 0x10d000, "Intel Wi-Fi 6E AX210");
+	name(0x2725, 0x1674, 0x10d000, "Killer Wi-Fi 6E AX1675x");
+	name(0x51f0, 0x0090, 0x10d000, "Intel Wi-Fi 6E AX211");
+	name(0x54f0, 0x1672, 0x10d000, "Killer Wi-Fi 6E AX1675i");
+	name(0x7af0, 0x0090, 0x1010d000, "Intel Wi-Fi 6E AX411");
+	name(0x51f0, 0x0074, 0x10a100, "Intel Wi-Fi 6 AX201");
+	name(0x54f0, 0x0274, 0x10a100, "Intel Wi-Fi 6 AX203");
 	if (iwl_pci_lookup(0x1234)) {
 		printf("FAIL unknown id found\n");
 		fails++;

@@ -5,7 +5,7 @@
  *
  * Anathema: which Intel Wi-Fi devices the backend knows, and how it names their firmware. Collected from Linux
  * 7.3.8 drivers/net/wireless/intel/iwlwifi: the PCI table and dev-info table of pcie/drv.c, the per-family
- * configuration of cfg/22000.c and cfg/rf-hr.c, iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
+ * configuration of cfg/22000.c, cfg/ax210.c, cfg/rf-hr.c and cfg/rf-gf.c, fw/pnvm.c (when a PNVM file is used), iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
  * CSR_HW_RF_ID field layout of iwl-csr.h. Those files carry "SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause";
  * Anathema uses them under BSD-3-Clause (the full terms are in iwl_api.h). Plain C, no allocation: the kext and the
  * host test (test/test_devices.c) build the same file.
@@ -33,8 +33,13 @@ struct iwl_pci_dev {
 	uint8_t low_latency_xtal; /* integrated: the platform's crystal needs the low-latency flag */
 	uint8_t bisr_workaround;  /* wait 2 ms before INIT_DONE (the TOP FSM may still be in the previous reset) */
 	uint8_t ucode_api;        /* the firmware API version the backend speaks (file name suffix) */
-	uint16_t xtal_latency;    /* integrated: crystal start-up latency, microseconds */
+	uint16_t xtal_latency;    /* crystal start-up latency, microseconds */
+	uint8_t flags;            /* IWL_DEV_* */
 };
+
+/* iwl_pci_dev.flags (gen3) */
+#define IWL_DEV_IMR     0x01      /* the platform has an IMR region (iwl_mac_cfg.imr_enabled) */
+#define IWL_DEV_MLD     0x02      /* the firmware has the MLD API only (MAC/LINK/STA_CONFIG, no MAC_CONTEXT/ADD_STA) */
 
 /* CSR_HW_REV: bits 4..15 MAC type, bits 0..3 step (8000 family and later) */
 #define IWL_HW_REV_TYPE(v)      (((v) & 0x000fff0) >> 4)
@@ -49,6 +54,11 @@ struct iwl_pci_dev {
 #define IWL_MAC_TYPE_QU         0x33
 #define IWL_MAC_TYPE_CC         0x34
 #define IWL_MAC_TYPE_QUZ        0x35
+#define IWL_MAC_TYPE_SO         0x37
+#define IWL_MAC_TYPE_TY         0x42
+#define IWL_MAC_TYPE_SOF        0x43
+#define IWL_MAC_TYPE_MA         0x44
+#define IWL_RF_TYPE_GF          0x10d
 #define IWL_RF_TYPE_HR2         0x10a
 #define IWL_RF_TYPE_HR1         0x10c
 
@@ -60,6 +70,8 @@ const struct iwl_pci_dev *iwl_pci_lookup(uint16_t device);
 /* the firmware file for this chip, e.g. "iwlwifi-QuZ-a0-hr-b0-77.ucode", written to buf (at least 48 bytes);
  * NULL when the backend has no firmware for the MAC/RF combination */
 const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len);
+/* the PNVM file for this chip, e.g. "iwlwifi-ty-a0-gf-a0.pnvm"; NULL when it has none */
+const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len);
 /* the product name, e.g. "Intel Wi-Fi 6 AX201" */
 const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id);
 #ifdef __cplusplus

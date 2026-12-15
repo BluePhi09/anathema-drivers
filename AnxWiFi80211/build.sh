@@ -34,6 +34,7 @@ if [ -z "${NO_INTEL:-}" ]; then
 	cc1 $INTEL/src/iwl/fw.c fw
 	cc1 $INTEL/src/iwl/iwl_devices.c devices
 	cc1 $INTEL/src/iwl/bss_params.c bssparams
+	cc1 $INTEL/src/iwl/gen3/pnvm.c pnvm
 	cc1 $B/fw_blob.c fw_blob
 	cxx1 $INTEL/src/iwl/IwlBackend.cpp intel_backend
 else

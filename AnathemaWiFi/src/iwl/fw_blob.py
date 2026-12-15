@@ -18,6 +18,15 @@ NAMES = [
     "iwlwifi-Qu-b0-hr-b0-77.ucode",
     "iwlwifi-Qu-c0-hr-b0-77.ucode",
     "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+    # AX210 generation (gen3): AX210 (Ty), AX211 (So; Ma on Meteor Lake), and So with an HR radio (12th-generation
+    # AX201/AX203/AX101); the GF radio's platform NVM files go with the GF firmware
+    "iwlwifi-ty-a0-gf-a0-77.ucode",
+    "iwlwifi-ty-a0-gf-a0.pnvm",
+    "iwlwifi-so-a0-gf-a0-77.ucode",
+    "iwlwifi-so-a0-gf-a0.pnvm",
+    "iwlwifi-so-a0-hr-b0-77.ucode",
+    "iwlwifi-ma-b0-gf-a0-89.ucode",
+    "iwlwifi-ma-b0-gf-a0.pnvm",
 ]
 
 

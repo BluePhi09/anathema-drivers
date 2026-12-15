@@ -27,6 +27,10 @@ struct iwl_fw {
 	unsigned n_rt;
 	unsigned n_lmac, n_umac, n_paging;         /* split of rt at the two separators */
 	unsigned n_tlv;
+	const uint8_t *cmd_ver;                    /* TLV 48: 4-byte entries (cmd, group, command and notification version) */
+	uint32_t cmd_ver_len;
+	const uint8_t *iml;                        /* the image loader (AX210 generation; NULL elsewhere) */
+	uint32_t iml_len;
 };
 
 enum iwl_fw_error {
@@ -41,6 +45,11 @@ enum iwl_fw_error {
 extern "C"
 #endif
 int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw);
+#ifdef __cplusplus
+extern "C"
+#endif
+/* the version of a command the firmware takes (its TLV 48), or def when it does not say */
+uint8_t iwl_fw_cmd_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, uint8_t def);
 
 /* the firmware files embedded at build time (fw_blob.py writes the table; never committed) */
 struct anx_iwl_fw_image {

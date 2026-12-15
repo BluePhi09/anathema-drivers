@@ -2,7 +2,7 @@
 
 A *front end* is the macOS-facing driver (the IOService that matched the PCI device and talks to the network
 stack). A *backend* drives one chip family. The Intel backend (`src/iwl/`) implements this interface for the
-AX200 (iwlwifi `cc-a0` firmware). Two front ends use it:
+AX200, AX201, AX210 and AX211 families (the list is in `../../AnxWiFi80211/README.md`). Two front ends use it:
 
 * `AnathemaWiFi` (this directory): an IOEthernetController, the bring-up and fallback front end. The network to
   join comes from `net.anxwifi.*` sysctls at run time, or from boot-args (`anxwifi_ssid=...`, `anxwifi_psk=...`;

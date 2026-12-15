@@ -2,7 +2,9 @@
  * The Intel backend of the Anathema Wi-Fi driver: the 22000 family on macOS (Wi-Fi 6 AX200, "cc-a0", discrete;
  * and the CNVi parts on Qu/QuZ with the HR radio: AX201, AX101, AX203, "Qu-b0/Qu-c0/QuZ-a0-hr-b0"), behind the
  * narrow interface in include/wifi_backend.h. Which device ids, which firmware file, and what differs between
- * discrete and integrated: iwl_devices.c.
+ * discrete and integrated: iwl_devices.c. The AX210 generation (AX210, AX211, and So/Ma platforms) runs through the
+ * same code with another boot and other ring formats: where it branches on `gen3`, see gen3/IwlGen3.inc, and on `mld`
+ * (firmware with newer station commands), gen3/IwlMld.inc.
  *
  * Layers:
  *  - PCIe transport (gen2, context-info boot, one RX queue, the command queue and one data queue, MSI-X): the
@@ -41,6 +43,8 @@
 #include "iwl_devices.h"
 #include "bss_params.h"
 #include "rx_frame.h"
+#include "gen3/iwl_gen3.h"
+#include "gen3/iwl_mld.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -102,6 +106,7 @@ enum : uint32_t {
 	EV_RF_KILL = 1u << 13,    /* the radio switch moved */
 	EV_CT_KILL = 1u << 14,    /* critical temperature */
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
+	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_QUIT = 1u << 31,
 };
 
@@ -420,6 +425,39 @@ public:
 
 	static void ctlMain(void *arg, wait_result_t);
 	void ctlLoop();
+
+	/* gen3 { the AX210 generation: its state and its methods, which are in gen3/IwlGen3.inc. The inline helpers
+	 * pick the ring and register formats; with gen3 false they are the 22000 family's, as before. */
+	bool gen3;
+	uint32_t cmdQueueSize;                /* TFDs: 32, gen3 at least 128 (ax210.c min_txq_size) */
+	DmaBlock prphScratch{}, prphInfo{}, iml{}, pnvmBuf{}, pnvmDesc{}, pnvmSeg[IWL_PNVM_MAX_SEGS]{};
+	char pnvmName[48] = {};
+	uint32_t pnvmTotal = 0;
+	bool pnvmFragmented = false;
+	uint32_t skuId[3] = {};               /* from ALIVE: which PNVM section is this card's */
+	volatile bool imlDone = false, resetDone = false;
+	/* TX write pointers: the 22000 family's wrap at 256, this generation's at 65536, for every ring size */
+	uint32_t wrPtr(uint32_t count) const { return count & (gen3 ? 0xffff : kWritePtrMod - 1); }
+	void wrUmacPrph(uint32_t a, uint32_t v) { wrPrph(a + (gen3 ? IWL_GEN3_UMAC_PRPH_OFFSET : 0), v); }
+	void rxPut(uint32_t slot, uint32_t vid);
+	uint32_t rxVid(uint32_t slot) const;
+	bool gen3RxSkip(uint32_t slot, uint32_t off);
+	bool rxJoined = false;                /* the last buffer's packet goes on in the next one */
+	uint32_t crfRfId();
+	void gen3PutTxCmd(uint8_t *at, const iwl_tx_cmd_gen2 &g2);
+	bool allocFwSections();
+	bool gen3LoadFirmware();
+	int gen3LoadPnvm();
+	void gen3StopHandshake();
+	/* firmware with the MLD API only (the Ma parts): gen3/IwlMld.inc */
+	bool mld;
+	int mldMacConfig(uint32_t action, bool assoc);
+	int mldLinkConfig(uint32_t action, uint32_t changes, bool active);
+	int mldStaConfig(bool assoc);
+	int mldAddContexts();
+	int mldMacContext(uint32_t action, bool assoc);
+	void mldRemoveContexts();
+	/* } gen3 */
 };
 
 /* ---------------------------------------------------------------------------------------------------------- */
@@ -427,6 +465,9 @@ public:
 IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c, const iwl_pci_dev *d) : owner(o), pci(p),
     client(c), dev(d)
 {
+	gen3 = dev->gen == IWL_GEN3;
+	mld = (dev->flags & IWL_DEV_MLD) != 0;
+	cmdQueueSize = gen3 ? 128 : kCmdQueueSize;
 	memset(&fw, 0, sizeof fw);
 	memset(bss, 0, sizeof bss);
 	memset(&wpa, 0, sizeof wpa);
@@ -457,7 +498,7 @@ void IwlBackend::releaseNic()
 void IwlBackend::wrPrph(uint32_t a, uint32_t v)
 {
 	if (grabNic()) {
-		wr(HBUS_TARG_PRPH_WADDR, (a & 0x000fffff) | (3 << 24));
+		wr(HBUS_TARG_PRPH_WADDR, (a & (gen3 ? 0x00ffffff : 0x000fffff)) | (3 << 24));
 		wr(HBUS_TARG_PRPH_WDAT, v);
 		releaseNic();
 	}
@@ -467,7 +508,7 @@ uint32_t IwlBackend::rdPrph(uint32_t a)
 {
 	uint32_t v = 0xffffffff;
 	if (grabNic()) {
-		wr(HBUS_TARG_PRPH_RADDR, (a & 0x000fffff) | (3 << 24));
+		wr(HBUS_TARG_PRPH_RADDR, (a & (gen3 ? 0x00ffffff : 0x000fffff)) | (3 << 24));
 		v = rd(HBUS_TARG_PRPH_RDAT);
 		releaseNic();
 	}
@@ -553,9 +594,11 @@ void IwlBackend::apmInit()
 /* iwl_pcie_rx_stop: the device stops writing receive buffers before it is reset */
 void IwlBackend::stopRxDma()
 {
-	wrPrph(RFH_RXF_DMA_CFG, 0);
+	const uint32_t cfg = gen3 ? RFH_RXF_DMA_CFG_AX210 + IWL_GEN3_UMAC_PRPH_OFFSET : RFH_RXF_DMA_CFG;
+	const uint32_t status = gen3 ? RFH_GEN_STATUS_AX210 + IWL_GEN3_UMAC_PRPH_OFFSET : RFH_GEN_STATUS;
+	wrPrph(cfg, 0);
 	for (int i = 0; i < 100; i++) {
-		if (rdPrph(RFH_GEN_STATUS) & RXF_DMA_IDLE)
+		if (rdPrph(status) & RXF_DMA_IDLE)
 			return;
 		IODelay(10);
 	}
@@ -588,8 +631,9 @@ bool IwlBackend::readRfId()
 	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000))
 		LOG("MAC clock not ready at probe (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
 	rfId = rd(CSR_HW_RF_ID);
+	if (!IWL_HW_RFID_TYPE(rfId))
+		rfId = crfRfId();               /* a blank OTP: the radio module says what it is */
 	if (!IWL_HW_RFID_TYPE(rfId)) {
-		/* a blank OTP: Linux then maps the CRF id from a peripheral register (map_crf_id); not done here */
 		LOG("CSR_HW_RF_ID reads 0x%08x (no RF type): cannot pick a firmware", rfId);
 		return false;
 	}
@@ -687,8 +731,10 @@ bool IwlBackend::attach()
 		return false;
 	}
 	fwParsed = true;
-	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)", fwName, fw.name, fw.n_rt,
-	    fw.n_lmac, fw.n_umac, fw.n_paging);
+	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
+		pnvmName[0] = 0;
+	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)%s%s", fwName, fw.name, fw.n_rt,
+	    fw.n_lmac, fw.n_umac, fw.n_paging, pnvmName[0] ? ", platform NVM " : "", pnvmName);
 
 	wl = IOWorkLoop::workLoop();
 	if (!wl)
@@ -749,6 +795,11 @@ IwlBackend::~IwlBackend()
 		freeDma(*b);
 	for (auto &b : fwSec)
 		freeDma(b);
+	DmaBlock *const blocks3[] = { &prphScratch, &prphInfo, &iml, &pnvmBuf, &pnvmDesc };
+	for (DmaBlock *b : blocks3)
+		freeDma(*b);
+	for (auto &b : pnvmSeg)
+		freeDma(b);
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -790,7 +841,7 @@ bool IwlBackend::transInit()
 	fwDead = false;
 	confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_FH_ERR, MSIX_HW_INT_CAUSES_REG_ALIVE |
 	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_SW_ERR |
-	    MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	    MSIX_HW_INT_CAUSES_REG_HW_ERR | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
 	readMac();
 	if (radioOff()) {
 		/* loading firmware into a card whose radio is off leads nowhere (iwx_run_init_mvm_ucode refuses too) */
@@ -799,17 +850,18 @@ bool IwlBackend::transInit()
 	}
 
 	/* RX queue 0: free RBDs (64-bit: address | vid), used RBDs (32-bit vid), status, the buffers */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * 8) || !allocDma(rxUsed, kRxQueueSize * 4) ||
+	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) ||
+	    !allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) ||
 	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
 		return false;
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = rxWrite = 0;
 	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		((uint64_t *)rxFree.va)[i] = (rxBufs.pa + (uint64_t)i * kRbSize) | (i + 1);   /* vid 1..N */
+		rxPut(i, i + 1);                /* vid 1..N */
 	/* the command queue: TFDs and one buffer per slot */
-	if (!cmdTfd.va && (!allocDma(cmdTfd, kCmdQueueSize * sizeof(iwl_tfh_tfd)) ||
-	    !allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize)))
+	if (!cmdTfd.va && (!allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) ||
+	    !allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize)))
 		return false;
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
@@ -823,7 +875,7 @@ bool IwlBackend::transInit()
  * A reset clears the table and the masks */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
-	wrPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
+	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	for (int i = 0; i < 48; i++)
@@ -848,6 +900,8 @@ void IwlBackend::readMac()
 /* iwl_pcie_ctxt_info_init + iwl_pcie_init_fw_sec: each firmware section in its own DMA block */
 bool IwlBackend::loadFirmware()
 {
+	if (gen3)
+		return gen3LoadFirmware();
 	if (!ctxt.va && !allocDma(ctxt, sizeof(iwl_context_info)))
 		return false;
 	iwl_context_info *ci = (iwl_context_info *)ctxt.va;
@@ -891,10 +945,15 @@ bool IwlBackend::loadFirmware()
 	return true;
 }
 
+#include "gen3/IwlGen3.inc"
+#include "gen3/IwlMld.inc"
+
 void IwlBackend::transStop()
 {
 	if (!regs)
 		return;
+	if (gen3)
+		gen3StopHandshake();
 	wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
 	wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
 	/* _iwl_trans_pcie_gen2_stop_device: no more DMA, then the reset, then the MAC back to sleep */
@@ -925,18 +984,20 @@ void IwlBackend::rxHandle()
 		return;
 	}
 	__sync_synchronize();
+	/* ring positions, compared modulo the ring as iwl_pcie_rx_handle does: the count the device gives may or may not
+	 * run on past the ring's end */
 	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & (kRxQueueSize - 1);
 	uint32_t n = 0;
 	while (rxRead != closed && n < kRxQueueSize) {
 		uint32_t slot = rxRead & (kRxQueueSize - 1);
-		uint32_t vid = ((uint32_t *)rxUsed.va)[slot] & 0xfff;
+		uint32_t vid = rxVid(slot);
 		if (vid == 0 || vid > kRxQueueSize) {
 			LOG("rx: bad vid %u in slot %u", vid, slot);
 			vid = slot + 1;
 		}
 		const uint8_t *rb = rxBufs.va + (size_t)(vid - 1) * kRbSize;
 		uint32_t off = 0;
-		while (off + 8 <= kRbSize) {
+		while (off + 8 <= kRbSize && !(gen3 && gen3RxSkip(slot, off))) {
 			uint32_t lnf = le32(rb + off);
 			uint32_t len = lnf & FH_RSCSR_FRAME_SIZE_MSK;
 			if (lnf == FH_RSCSR_FRAME_INVALID || len == 0 || off + 4 + len > kRbSize)
@@ -945,7 +1006,7 @@ void IwlBackend::rxHandle()
 			off += (4 + len + FH_RSCSR_FRAME_ALIGN - 1) & ~(FH_RSCSR_FRAME_ALIGN - 1);
 		}
 		/* give the same buffer back at the write position */
-		((uint64_t *)rxFree.va)[rxWrite & (kRxQueueSize - 1)] = (rxBufs.pa + (uint64_t)(vid - 1) * kRbSize) | vid;
+		rxPut(rxWrite & (kRxQueueSize - 1), vid);
 		rxWrite++;
 		rxRead = (rxRead + 1) & (kRxQueueSize - 1);
 		n++;
@@ -965,6 +1026,10 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		irqCount++;
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, fh);
 	wr(CSR_MSIX_HW_INT_CAUSES_AD, hw);
+	if (hw & MSIX_HW_INT_CAUSES_REG_RESET_DONE)
+		resetDone = true;               /* gen3: the answer to gen3StopHandshake() */
+	if (gen3 && (hw & MSIX_HW_INT_CAUSES_REG_IML))
+		imlDone = true;
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
 		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
 	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
@@ -1050,7 +1115,7 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	if (fwDead)
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
-	uint32_t idx = cmdWrite & (kCmdQueueSize - 1);
+	uint32_t idx = cmdWrite & (cmdQueueSize - 1);
 	uint16_t seq = QUEUE_TO_SEQ(0) | INDEX_TO_SEQ(idx);
 	uint8_t *buf = cmdBuf.va + (size_t)idx * kCmdBufSize;
 	if (group) {
@@ -1078,8 +1143,8 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 
 	cmdWrite++;
 	__sync_synchronize();
-	/* the device's write pointers wrap at 256 whatever the ring's size (iwlwifi max_tfd_queue_size) */
-	wr(HBUS_TARG_WRPTR, (0u << 16) | (cmdWrite & (kWritePtrMod - 1)));
+	/* the device's write pointers wrap where they do whatever the ring's size (iwlwifi max_tfd_queue_size) */
+	wr(HBUS_TARG_WRPTR, (0u << 16) | wrPtr(cmdWrite));
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
@@ -1144,6 +1209,9 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 			 * dbg_ptrs whose first word is error_event_table_ptr), umac_data (versions, error_info_addr) */
 			lmacErrTable = plen >= 24 ? le32(p + 4 + 16) : 0;
 			umacErrTable = plen >= 112 ? le32(p + 4 + 96 + 8) : 0;
+			if (gen3 && plen >= IWL_ALIVE_V6_SKU_ID_OFF + 12)
+				for (int i = 0; i < 3; i++)
+					skuId[i] = le32(p + IWL_ALIVE_V6_SKU_ID_OFF + 4 * i);
 			alive = true;
 			post(EV_ALIVE);
 		} else {
@@ -1153,6 +1221,11 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 		break;
 	case WIDE_ID(LEGACY_GROUP, INIT_COMPLETE_NOTIF):
 		post(EV_INIT_COMPLETE);
+		break;
+	case WIDE_ID(REGULATORY_AND_NVM_GROUP, PNVM_INIT_COMPLETE_NTFY):
+		if (plen >= 4 && le32(p))
+			LOG("PNVM: the firmware reports status 0x%x", le32(p));
+		post(EV_PNVM_DONE);
 		break;
 	case WIDE_ID(LEGACY_GROUP, REPLY_ERROR):
 		LOG("firmware REPLY_ERROR (%u bytes): 0x%08x 0x%08x", plen, plen >= 4 ? le32(p) : 0, plen >= 8 ? le32(p + 4) : 0);
@@ -1233,15 +1306,17 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 
 void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 {
-	if (len < IWL_RX_DESC_SIZE_V1 + 10)
+	/* gen3 has the longer descriptor (v3): the first 20 bytes are the same, the rest is not */
+	const uint32_t descLen = gen3 ? IWL_RX_DESC_SIZE_V3 : IWL_RX_DESC_SIZE_V1;
+	if (len < descLen + 10)
 		return;
 	uint16_t mpduLen = le16(p + RX_MPDU_LEN_OFF);
 	uint32_t status = le32(p + RX_MPDU_STATUS_OFF);
-	int8_t rssi = -(int8_t)p[RX_MPDU_ENERGY_A_OFF];
-	uint8_t chan = p[RX_MPDU_CHANNEL_OFF];
-	rxGp2 = le32(p + RX_MPDU_GP2_OFF);
-	const uint8_t *f = p + IWL_RX_DESC_SIZE_V1;
-	uint32_t avail = len - IWL_RX_DESC_SIZE_V1;
+	int8_t rssi = -(int8_t)p[gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF];
+	uint8_t chan = p[gen3 ? RX_MPDU_V3_CHANNEL_OFF : RX_MPDU_CHANNEL_OFF];
+	rxGp2 = le32(p + (gen3 ? RX_MPDU_V3_GP2_OFF : RX_MPDU_GP2_OFF));
+	const uint8_t *f = p + descLen;
+	uint32_t avail = len - descLen;
 	/* every frame handled below starts with a 24-byte header (management, data); shorter ones are control frames
 	 * or junk, and the data path reads addr2 and the header before its own length checks */
 	if (mpduLen > avail || mpduLen < 24)
@@ -1554,7 +1629,8 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	if (dataQueue < 0)
 		return kWiFiErrNotUp;
 	uint32_t pad = (hdrLen & 3) ? 2 : 0;
-	uint32_t total = 4 + sizeof(iwl_tx_cmd_gen2) + hdrLen + pad + bodyLen;
+	const uint32_t cmdLen = gen3 ? sizeof(iwl_tx_cmd_gen3) : sizeof(iwl_tx_cmd_gen2);
+	uint32_t total = 4 + cmdLen + hdrLen + pad + bodyLen;
 	if (total > kTxBufSize)
 		return kWiFiErrInval;
 	IOSimpleLockLock(txLock);
@@ -1573,7 +1649,7 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	h->cmd = TX_CMD;
 	h->group_id = 0;
 	h->sequence = QUEUE_TO_SEQ(dataQueue) | INDEX_TO_SEQ(idx);
-	iwl_tx_cmd_gen2 *tc = (iwl_tx_cmd_gen2 *)(b + 4);
+	iwl_tx_cmd_gen2 g3tc, *tc = gen3 ? &g3tc : (iwl_tx_cmd_gen2 *)(b + 4);   /* gen3: rewritten below */
 	bzero(tc, sizeof *tc);
 	tc->len = (uint16_t)(hdrLen + bodyLen);
 	tc->offload_assist = (uint16_t)(((hdrLen / 2) << TX_CMD_OFFLD_MH_SIZE) | (pad ? (1u << TX_CMD_OFFLD_PAD) : 0));
@@ -1585,7 +1661,9 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	tc->flags = (tlcRate ? 0 : IWL_TX_FLAGS_CMD_RATE) | (encrypt ? 0 : IWL_TX_FLAGS_ENCRYPT_DIS) |
 	    (mgmt ? IWL_TX_FLAGS_HIGH_PRI : 0);
 	tc->rate_n_flags = tlcRate ? 0 : basicRate();
-	uint8_t *mh = b + 4 + sizeof *tc;
+	if (gen3)
+		gen3PutTxCmd(b + 4, *tc);
+	uint8_t *mh = b + 4 + cmdLen;
 	memcpy(mh, hdr, hdrLen);
 	/* non-QoS frames: we number them (the firmware numbers QoS data only) */
 	wle16(mh + 22, (uint16_t)((txSeq++ & 0xfff) << 4));
@@ -1599,12 +1677,13 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	tfd->tbs[0].addr = dataBuf.pa + (uint64_t)idx * kTxBufSize;
 	/* byte count table entry: the scheduler sizes the transmission from it, so a wrong one shows only on a card (or
 	 * on a model that checks it) */
-	((uint16_t *)dataBc.va)[idx] = iwl_gen2_bc_entry(hdrLen + bodyLen, tfd->num_tbs);
+	((uint16_t *)dataBc.va)[idx] = gen3 ? iwl_gen3_bc_entry(hdrLen + bodyLen, tfd->num_tbs) :
+	    iwl_gen2_bc_entry(hdrLen + bodyLen, tfd->num_tbs);
 	if (!txPending())
 		txProgressMs = nowMs();         /* the watchdog counts from here */
 	dataWrite++;
 	__sync_synchronize();
-	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | (dataWrite & (kDataQueueSize - 1)));
+	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | wrPtr(dataWrite));
 	IOSimpleLockUnlock(txLock);
 	return kWiFiOK;
 }
@@ -1693,6 +1772,8 @@ int IwlBackend::fwInit()
 		    rd(CSR_MSIX_HW_INT_CAUSES_AD));
 		return kWiFiErrIO;
 	}
+	if (gen3 && gen3LoadPnvm() != kWiFiOK)
+		return kWiFiErrIO;
 	iwl_init_extended_cfg_cmd ext = { IWL_BIT(IWL_INIT_NVM) };
 	int r = sendCmd(WIDE_ID(SYSTEM_GROUP, INIT_EXTENDED_CFG_CMD), 0, &ext, sizeof ext);
 	if (r) return r;
@@ -1744,8 +1825,8 @@ int IwlBackend::fwInit()
 	if (dev->integrated) {
 		soc.flags = ((uint32_t)dev->ltr_delay << 2 & SOC_FLAGS_LTR_APPLY_DELAY_MASK) |
 		    (dev->low_latency_xtal ? SOC_CONFIG_CMD_FLAGS_LOW_LATENCY : 0);
-		soc.latency = dev->xtal_latency;
 	}
+	soc.latency = dev->xtal_latency;                /* 0 on the AX200; the AX210 (discrete) has 500 us */
 	iwl_device_power_cmd pw = { 0, 0 };
 	iwl_scan_config_v5 sc;
 	bzero(&sc, sizeof sc);
@@ -1964,6 +2045,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 		return kWiFiErrBusy;
 	}
 	iwl_scan_req_umac_v17 &s = scanCmd;
+	const uint8_t scanVer = iwl_fw_cmd_version(&fw, LONG_GROUP, SCAN_REQ_UMAC, 15);
 	uint64_t scanStart = nowMs();
 	bzero(&s, sizeof s);
 	scanUid = (scanUid + 1) & 0xff;
@@ -1988,11 +2070,13 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 			return;                         /* (a channel this card may not use here) */
 		iwl_scan_channel_cfg_umac &c = s.channel_params.channel_config[n++];
 		c.channel_num = ch;
-		c.band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+		uint8_t band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+		if (scanVer < 17)
+			c.band = band;          /* from v17 on this byte is the PSD limit, and the band is in the flags only */
 		/* bit 0: send the probe of direct_scan[0] here (the SSID bitmap iwlmvm puts in every channel's flags,
 		 * iwl_mvm_umac_scan_cfg_channels_v7). Without it no directed probe goes out, so a hidden network is
 		 * never found (the model checks this) */
-		c.flags = ((uint32_t)c.band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
+		c.flags = ((uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
 		c.iter_count = 1;
 		c.iter_interval = 0;
 	};
@@ -2042,7 +2126,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	IOLockLock(evLock);
 	events &= ~EV_SCAN_DONE;
 	IOLockUnlock(evLock);
-	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), 15, &s, sizeof s);
+	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), scanVer, &s, sizeof s);
 	if (r) {
 		scanning = false;
 		return r;
@@ -2145,6 +2229,8 @@ int IwlBackend::movePhyContext(uint8_t channel)
  */
 int IwlBackend::macContext(uint32_t action, bool assoc)
 {
+	if (mld)
+		return mldMacContext(action, assoc);
 	iwl_mac_ctx_cmd m;
 	bzero(&m, sizeof m);
 	m.id_and_color = kMacId;
@@ -2251,6 +2337,8 @@ int IwlBackend::addContexts(const Bss &b)
 {
 	int r;
 	if ((r = addPhyContext(b.r.channel))) return r;
+	if (mld)
+		return mldAddContexts();
 
 	if ((r = macContext(macAdded ? FW_CTXT_ACTION_MODIFY : FW_CTXT_ACTION_ADD, false))) return r;
 	macAdded = true;
@@ -2272,6 +2360,8 @@ int IwlBackend::addContexts(const Bss &b)
 
 int IwlBackend::addStation(bool assoc)
 {
+	if (mld)
+		return mldStaConfig(assoc);
 	iwl_mvm_add_sta_cmd a;
 	bzero(&a, sizeof a);
 	a.add_modify = staAdded ? STA_MODE_MODIFY : STA_MODE_ADD;
@@ -2315,7 +2405,8 @@ int IwlBackend::addDataQueue()
 	}
 	IOSimpleLockLock(txLock);
 	dataQueue = rsp.queue_number;
-	dataWrite = dataRead = rsp.write_pointer & (kDataQueueSize - 1);
+	dataWrite = wrPtr(rsp.write_pointer);
+	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
 	txClosed = false;
 	IOSimpleLockUnlock(txLock);
 	LOG("data queue %d for station %d (TID %d)", dataQueue, kStaId, IWL_MGMT_TID);
@@ -2738,7 +2829,9 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
  * the firmware asserts over a queue removed with frames in it */
 void IwlBackend::flushStation()
 {
-	auto drain = [this](bool on) {
+	auto drain = [this](bool on) -> int {
+		if (mld)
+			return kWiFiOK;                 /* not needed, and no command for it (iwx_drain_sta, iwl_mvm_mld_rm_sta) */
 		iwl_mvm_add_sta_cmd a;
 		bzero(&a, sizeof a);
 		a.add_modify = STA_MODE_MODIFY;
@@ -2802,6 +2895,8 @@ void IwlBackend::removeContexts()
 		dataQueue = -1;
 		IOSimpleLockUnlock(txLock);
 	}
+	if (mld)
+		mldRemoveContexts();            /* leaves nothing of the MAC, link and station for the rest */
 	if (staAdded) {
 		iwl_mvm_rm_sta_cmd rm = { kStaId, {0, 0, 0} };
 		sendCmd(REMOVE_STA, 0, &rm, sizeof rm);
@@ -3196,7 +3291,7 @@ anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi
 		IOLog("AnathemaWiFi: 8086:%04x is not supported by the Intel backend\n", id);
 		return nullptr;
 	}
-	if (d->gen != IWL_GEN2) {
+	if (d->gen != IWL_GEN2 && d->gen != IWL_GEN3) {
 		/* other transport generations have their own backends; none is wired here */
 		IOLog("AnathemaWiFi: 8086:%04x needs the gen%u transport, not in this backend\n", id, d->gen);
 		return nullptr;

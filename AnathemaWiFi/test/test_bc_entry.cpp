@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "../src/iwl/iwl_api.h"
+#include "../src/iwl/gen3/iwl_gen3.h"
 
 int main(void)
 {
@@ -20,6 +21,12 @@ int main(void)
 	assert(iwl_gen2_bc_entry(1500, 6) == 375);
 	assert(iwl_gen2_bc_entry(1500, 7) == (375 | 1 << 12));
 	assert(iwl_gen2_bc_entry(1500, 25) == (375 | 3 << 12));
+	/* the AX210 generation: bytes, and the chunk count two bits higher */
+	for (uint32_t len = 1; len <= 2400; len++)
+		assert(iwl_gen3_bc_entry(len, 1) == len);
+	assert(iwl_gen3_bc_entry(1500, 6) == 1500);
+	assert(iwl_gen3_bc_entry(1500, 7) == (1500 | 1 << 14));
+	assert(iwl_gen3_bc_entry(1500, 25) == (1500 | 3 << 14));
 	puts("byte-count entries ok");
 	return 0;
 }

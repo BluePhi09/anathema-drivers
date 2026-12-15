@@ -12,14 +12,28 @@
  * 34f0, 3df0, Jasper Lake 4df0, Tiger Lake 43f0/a0f0); which radio sits behind it comes from CSR_HW_RF_ID. */
 static const struct iwl_pci_dev iwl_pci_devs[] = {
 	/* device  gen       integ ltr_delay              lowlat bisr api  xtal */
-	{ 0x2723, IWL_GEN2, 0, IWL_LTR_DELAY_NONE,   0, 1, 77, 0 },       /* AX200 */
-	{ 0x02f0, IWL_GEN2, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500 },
-	{ 0x06f0, IWL_GEN2, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500 },
-	{ 0x34f0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820 },
-	{ 0x3df0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820 },
-	{ 0x4df0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820 },
-	{ 0x43f0, IWL_GEN2, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000 },
-	{ 0xa0f0, IWL_GEN2, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000 },
+	{ 0x2723, IWL_GEN2, 0, IWL_LTR_DELAY_NONE,   0, 1, 77, 0, 0 },       /* AX200 */
+	{ 0x02f0, IWL_GEN2, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500, 0 },
+	{ 0x06f0, IWL_GEN2, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500, 0 },
+	{ 0x34f0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820, 0 },
+	{ 0x3df0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820, 0 },
+	{ 0x4df0, IWL_GEN2, 1, IWL_LTR_DELAY_1820US, 0, 0, 77, 1820, 0 },
+	{ 0x43f0, IWL_GEN2, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, 0 },
+	{ 0xa0f0, IWL_GEN2, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, 0 },
+	/* the AX210 generation (cfg/ax210.c: iwl_ty_mac_cfg, iwl_so_mac_cfg, iwl_so_long_latency_mac_cfg and
+	 * iwl_so_long_latency_imr_mac_cfg, iwl_ma_mac_cfg). 2725 is the discrete AX210 (Ty); the others are the CNVi
+	 * of 12th to 14th generation Core (So) and Meteor Lake (Ma): AX211 with the GF radio, AX201/AX203/AX101 with an
+	 * HR one. API 77 is the last So/Ty firmware with the MAC-context and station commands the AX200 code uses;
+	 * Ma has the MLD API only. OpenBSD iwx(4) picks the same files. */
+	{ 0x2725, IWL_GEN3, 0, IWL_LTR_DELAY_NONE,   0, 0, 77, 500, 0 },
+	{ 0x7af0, IWL_GEN3, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500, 0 },
+	{ 0x7f70, IWL_GEN3, 1, IWL_LTR_DELAY_200US,  0, 0, 77, 500, 0 },
+	{ 0x51f0, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, 0 },
+	{ 0x54f0, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, 0 },
+	{ 0x51f1, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, IWL_DEV_IMR },
+	{ 0x7a70, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, IWL_DEV_IMR },
+	{ 0x7e40, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
+	{ 0x2729, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
 };
 
 const struct iwl_pci_dev *iwl_pci_lookup(uint16_t device)
@@ -38,15 +52,15 @@ static size_t put(char *buf, size_t len, size_t o, const char *s)
 	return o;
 }
 
-/* iwl_drv_get_fwname_pre() for the gen2 MACs this backend drives, plus "-<api>.ucode" */
-const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len)
+/* iwl_drv_get_fwname_pre() for the MACs and radios this backend drives; the length written, 0: none */
+static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len)
 {
-	char step[3] = { 0, '0', 0 }, api[4];
+	char step[3] = { 0, '0', 0 };
 	const char *mac;
 	size_t o;
 
 	if (!d || !buf || len < 48)
-		return NULL;
+		return 0;
 	step[0] = (char)('a' + IWL_HW_REV_STEP(hw_rev));
 	switch (IWL_HW_REV_TYPE(hw_rev)) {
 	case IWL_MAC_TYPE_CC:
@@ -60,9 +74,29 @@ const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint3
 		mac = "QuZ";
 		step[0] = 'a';                  /* every QuZ takes the A0 firmware */
 		break;
+	case IWL_MAC_TYPE_SO:
+	case IWL_MAC_TYPE_SOF:
+		mac = "so";
+		step[0] = 'a';
+		break;
+	case IWL_MAC_TYPE_TY:
+		mac = "ty";
+		step[0] = 'a';
+		break;
+	case IWL_MAC_TYPE_MA:
+		mac = "ma";                     /* by step: linux-firmware has ma-b0 */
+		break;
 	default:
-		return NULL;
+		return 0;
 	}
+	/* the MAC must be one of the row's transport generation */
+	if ((d->gen == IWL_GEN3) != (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SO ||
+	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SOF || IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_TY ||
+	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA))
+		return 0;
+	/* the file's API version and the row's commands go together: Ma only with an MLD row, So/Ty only without */
+	if (d->gen == IWL_GEN3 && (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA) != ((d->flags & IWL_DEV_MLD) != 0))
+		return 0;
 	o = put(buf, len, 0, "iwlwifi-");
 	if (!mac) {
 		o = put(buf, len, o, "cc-a0");
@@ -70,22 +104,44 @@ const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint3
 		/* the HR radio (AX201, AX101, AX203) runs "hr-b0" firmware whatever its step. JF (9461/9462/9560 on
 		 * Qu) would be "jf-b0", not supported here yet */
 		uint32_t rf = IWL_HW_RFID_TYPE(hw_rf_id);
-		if (rf != IWL_RF_TYPE_HR1 && rf != IWL_RF_TYPE_HR2)
-			return NULL;
+		if (rf != IWL_RF_TYPE_HR1 && rf != IWL_RF_TYPE_HR2 && !(d->gen == IWL_GEN3 && rf == IWL_RF_TYPE_GF))
+			return 0;
 		o = put(buf, len, o, mac);
 		o = put(buf, len, o, "-");
 		o = put(buf, len, o, step);
-		o = put(buf, len, o, "-hr");
+		o = put(buf, len, o, rf == IWL_RF_TYPE_GF ? "-gf" : "-hr");
 		if (IWL_HW_RFID_IS_CDB(hw_rf_id))
 			o = put(buf, len, o, "4");
-		o = put(buf, len, o, "-b0");
+		o = put(buf, len, o, rf == IWL_RF_TYPE_GF ? "-a0" : "-b0");
 	}
+	return o;
+}
+
+const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len)
+{
+	char api[4];
+	size_t o = fwname_pre(d, hw_rev, hw_rf_id, buf, len);
+
+	if (!o)
+		return NULL;
 	api[0] = (char)('0' + d->ucode_api / 10 % 10);
 	api[1] = (char)('0' + d->ucode_api % 10);
 	api[2] = 0;
 	o = put(buf, len, o, "-");
 	o = put(buf, len, o, api);
 	put(buf, len, o, ".ucode");
+	return buf;
+}
+
+/* the platform NVM file (iwl_pnvm_get_from_fs: "<fwname_pre>.pnvm"); only the AX210 generation with the GF radio
+ * takes it from a file (iwl_select_pnvm_source), others have none */
+const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len)
+{
+	size_t o = fwname_pre(d, hw_rev, hw_rf_id, buf, len);
+
+	if (!o || d->gen != IWL_GEN3 || IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_GF)
+		return NULL;
+	put(buf, len, o, ".pnvm");
 	return buf;
 }
 
@@ -105,6 +161,23 @@ const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id)
 		return "Killer Wi-Fi 6 AX1650i";
 	if (device == 0x2723)
 		return "Intel Wi-Fi 6 AX200";
+	if (rf == IWL_RF_TYPE_GF) {
+		switch (subdevice) {
+		case 0x1671: return "Killer Wi-Fi 6E AX1675s";
+		case 0x1672: return "Killer Wi-Fi 6E AX1675i";
+		case 0x1673: return "Killer Wi-Fi 6E AX1675w";
+		case 0x1674: return "Killer Wi-Fi 6E AX1675x";
+		case 0x1691: return "Killer Wi-Fi 6E AX1690s";
+		case 0x1692: return "Killer Wi-Fi 6E AX1690i";
+		}
+		if (device == 0x2725)
+			return "Intel Wi-Fi 6E AX210";
+		if (IWL_HW_RFID_IS_CDB(hw_rf_id))
+			return "Intel Wi-Fi 6E AX411";
+		if (subdevice == 0x0294)
+			return "Intel Wi-Fi 6E AX231";
+		return "Intel Wi-Fi 6E AX211";
+	}
 	if (rf == IWL_RF_TYPE_HR2 && IWL_SUBDEVICE_BW_LIM(subdevice))
 		return "Intel Wi-Fi 6 AX203";
 	if (rf == IWL_RF_TYPE_HR1)

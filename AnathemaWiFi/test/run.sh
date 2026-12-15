@@ -1,5 +1,5 @@
 #!/bin/bash
-# host tests: the firmware file parser, the device table and firmware names, the byte-count table entry, the WPA2 station logic (with the OpenBSD crypto it uses) and the CCMP
+# host tests: the firmware file parser, the device table and firmware names, the PNVM section finder, the byte-count table entries, the WPA2 station logic (with the OpenBSD crypto it uses) and the CCMP
 # replay counters
 set -e
 cd "$(dirname "$0")/.."
@@ -13,6 +13,9 @@ clang $CF src/iwl/fw.c src/iwl/test_fw.c -o "$t/test_fw"
 "$t/test_fw" "$@"
 clang $CF src/iwl/iwl_devices.c test/test_devices.c -o "$t/test_devices"
 "$t/test_devices"
+clang $CF src/iwl/gen3/pnvm.c test/test_pnvm.c -o "$t/test_pnvm"
+"$t/test_pnvm"
+if [ -n "${PNVM_DIR:-}" ]; then for f in "$PNVM_DIR"/iwlwifi-*.pnvm; do "$t/test_pnvm" "$f"; done; fi   # real files, optional
 clang++ -std=gnu++17 $CF test/test_bc_entry.cpp -o "$t/test_bc_entry"
 "$t/test_bc_entry"
 clang $CF src/iwl/bss_params.c test/test_bss_params.c -o "$t/test_bss_params"
