@@ -37,6 +37,9 @@ enum iwl_fw_error {
 	IWL_FW_SECTIONS = -4,
 };
 
+#ifdef __cplusplus
+extern "C"
+#endif
 int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw);
 
 #endif

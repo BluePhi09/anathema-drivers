@@ -1,0 +1,467 @@
+# IO80211Controller vtable in IO80211Family 27.3 (x86_64, UUID B622E35F-E65A-3AC2-8757-CB0ED6B3CDF3). Slot offsets are from the vtable address point.
+# columns: slot	offset	declared_by	symbol_in_base_vtable(mangled)	signature	disposition	requests
+0	0x0000	IO80211Controller	__ZN17IO80211ControllerD1Ev	~IO80211Controller()	inherit	
+1	0x0008	IO80211Controller	__ZN17IO80211ControllerD0Ev	~IO80211Controller()	inherit	
+2	0x0010	OSObject	__ZNK8OSObject7releaseEi	release(int) const	inherit	
+3	0x0018	OSObject	__ZNK8OSObject14getRetainCountEv	getRetainCount() const	inherit	
+4	0x0020	OSObject	__ZNK8OSObject6retainEv	retain() const	inherit	
+5	0x0028	OSObject	__ZNK8OSObject7releaseEv	release() const	inherit	
+6	0x0030	OSObject	__ZNK8OSObject9serializeEP11OSSerialize	serialize(OSSerialize*) const	inherit	
+7	0x0038	IO80211Controller	__ZNK17IO80211Controller12getMetaClassEv	getMetaClass() const	inherit	
+8	0x0040	OSMetaClassBase	__ZNK15OSMetaClassBase9isEqualToEPKS_	isEqualTo(OSMetaClassBase const*) const	inherit	
+9	0x0048	OSObject	__ZNK8OSObject12taggedRetainEPKv	taggedRetain(void const*) const	inherit	
+10	0x0050	OSObject	__ZNK8OSObject13taggedReleaseEPKv	taggedRelease(void const*) const	inherit	
+11	0x0058	OSObject	__ZNK8OSObject13taggedReleaseEPKvi	taggedRelease(void const*, int) const	inherit	
+12	0x0060	IOService	__ZN9IOService8DispatchE5IORPC	Dispatch(IORPC)	inherit	
+13	0x0068	OSMetaClassBase	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev	_RESERVEDOSMetaClassBase4()	reserved: never override	
+14	0x0070	OSMetaClassBase	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev	_RESERVEDOSMetaClassBase5()	reserved: never override	
+15	0x0078	OSMetaClassBase	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev	_RESERVEDOSMetaClassBase6()	reserved: never override	
+16	0x0080	OSMetaClassBase	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev	_RESERVEDOSMetaClassBase7()	reserved: never override	
+17	0x0088	OSObject	__ZN8OSObject4initEv	init()	inherit	
+18	0x0090	IO80211Controller	__ZN17IO80211Controller4freeEv	free()	override; call super	
+19	0x0098	OSObject	__ZN8OSObject18_RESERVEDOSObject0Ev	_RESERVEDOSObject0()	reserved: never override	
+20	0x00a0	OSObject	__ZN8OSObject18_RESERVEDOSObject1Ev	_RESERVEDOSObject1()	reserved: never override	
+21	0x00a8	OSObject	__ZN8OSObject18_RESERVEDOSObject2Ev	_RESERVEDOSObject2()	reserved: never override	
+22	0x00b0	OSObject	__ZN8OSObject18_RESERVEDOSObject3Ev	_RESERVEDOSObject3()	reserved: never override	
+23	0x00b8	OSObject	__ZN8OSObject18_RESERVEDOSObject4Ev	_RESERVEDOSObject4()	reserved: never override	
+24	0x00c0	OSObject	__ZN8OSObject18_RESERVEDOSObject5Ev	_RESERVEDOSObject5()	reserved: never override	
+25	0x00c8	OSObject	__ZN8OSObject18_RESERVEDOSObject6Ev	_RESERVEDOSObject6()	reserved: never override	
+26	0x00d0	OSObject	__ZN8OSObject18_RESERVEDOSObject7Ev	_RESERVEDOSObject7()	reserved: never override	
+27	0x00d8	OSObject	__ZN8OSObject18_RESERVEDOSObject8Ev	_RESERVEDOSObject8()	reserved: never override	
+28	0x00e0	OSObject	__ZN8OSObject18_RESERVEDOSObject9Ev	_RESERVEDOSObject9()	reserved: never override	
+29	0x00e8	OSObject	__ZN8OSObject19_RESERVEDOSObject10Ev	_RESERVEDOSObject10()	reserved: never override	
+30	0x00f0	OSObject	__ZN8OSObject19_RESERVEDOSObject11Ev	_RESERVEDOSObject11()	reserved: never override	
+31	0x00f8	OSObject	__ZN8OSObject19_RESERVEDOSObject12Ev	_RESERVEDOSObject12()	reserved: never override	
+32	0x0100	OSObject	__ZN8OSObject19_RESERVEDOSObject13Ev	_RESERVEDOSObject13()	reserved: never override	
+33	0x0108	OSObject	__ZN8OSObject19_RESERVEDOSObject14Ev	_RESERVEDOSObject14()	reserved: never override	
+34	0x0110	OSObject	__ZN8OSObject19_RESERVEDOSObject15Ev	_RESERVEDOSObject15()	reserved: never override	
+35	0x0118	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPKcPK15IORegistryPlanej	copyProperty(char const*, IORegistryPlane const*, unsigned int) const	inherit	
+36	0x0120	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPK8OSStringPK15IORegistryPlanej	copyProperty(OSString const*, IORegistryPlane const*, unsigned int) const	inherit	
+37	0x0128	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbolPK15IORegistryPlanej	copyProperty(OSSymbol const*, IORegistryPlane const*, unsigned int) const	inherit	
+38	0x0130	IORegistryEntry	__ZNK15IORegistryEntry15copyParentEntryEPK15IORegistryPlane	copyParentEntry(IORegistryPlane const*) const	inherit	
+39	0x0138	IORegistryEntry	__ZNK15IORegistryEntry14copyChildEntryEPK15IORegistryPlane	copyChildEntry(IORegistryPlane const*) const	inherit	
+40	0x0140	IORegistryEntry	__ZN15IORegistryEntry17runPropertyActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_	runPropertyAction(int (*)(OSObject*, void*, void*, void*, void*), OSObject*, void*, void*, void*, void*)	inherit	
+41	0x0148	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry0Ev	_RESERVEDIORegistryEntry0()	reserved: never override	
+42	0x0150	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry1Ev	_RESERVEDIORegistryEntry1()	reserved: never override	
+43	0x0158	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry2Ev	_RESERVEDIORegistryEntry2()	reserved: never override	
+44	0x0160	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry3Ev	_RESERVEDIORegistryEntry3()	reserved: never override	
+45	0x0168	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry4Ev	_RESERVEDIORegistryEntry4()	reserved: never override	
+46	0x0170	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry5Ev	_RESERVEDIORegistryEntry5()	reserved: never override	
+47	0x0178	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry6Ev	_RESERVEDIORegistryEntry6()	reserved: never override	
+48	0x0180	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry7Ev	_RESERVEDIORegistryEntry7()	reserved: never override	
+49	0x0188	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry8Ev	_RESERVEDIORegistryEntry8()	reserved: never override	
+50	0x0190	IORegistryEntry	__ZN15IORegistryEntry25_RESERVEDIORegistryEntry9Ev	_RESERVEDIORegistryEntry9()	reserved: never override	
+51	0x0198	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry10Ev	_RESERVEDIORegistryEntry10()	reserved: never override	
+52	0x01a0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry11Ev	_RESERVEDIORegistryEntry11()	reserved: never override	
+53	0x01a8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry12Ev	_RESERVEDIORegistryEntry12()	reserved: never override	
+54	0x01b0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry13Ev	_RESERVEDIORegistryEntry13()	reserved: never override	
+55	0x01b8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry14Ev	_RESERVEDIORegistryEntry14()	reserved: never override	
+56	0x01c0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry15Ev	_RESERVEDIORegistryEntry15()	reserved: never override	
+57	0x01c8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry16Ev	_RESERVEDIORegistryEntry16()	reserved: never override	
+58	0x01d0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry17Ev	_RESERVEDIORegistryEntry17()	reserved: never override	
+59	0x01d8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry18Ev	_RESERVEDIORegistryEntry18()	reserved: never override	
+60	0x01e0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry19Ev	_RESERVEDIORegistryEntry19()	reserved: never override	
+61	0x01e8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry20Ev	_RESERVEDIORegistryEntry20()	reserved: never override	
+62	0x01f0	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry21Ev	_RESERVEDIORegistryEntry21()	reserved: never override	
+63	0x01f8	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry22Ev	_RESERVEDIORegistryEntry22()	reserved: never override	
+64	0x0200	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry23Ev	_RESERVEDIORegistryEntry23()	reserved: never override	
+65	0x0208	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry24Ev	_RESERVEDIORegistryEntry24()	reserved: never override	
+66	0x0210	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry25Ev	_RESERVEDIORegistryEntry25()	reserved: never override	
+67	0x0218	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry26Ev	_RESERVEDIORegistryEntry26()	reserved: never override	
+68	0x0220	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry27Ev	_RESERVEDIORegistryEntry27()	reserved: never override	
+69	0x0228	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry28Ev	_RESERVEDIORegistryEntry28()	reserved: never override	
+70	0x0230	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry29Ev	_RESERVEDIORegistryEntry29()	reserved: never override	
+71	0x0238	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry30Ev	_RESERVEDIORegistryEntry30()	reserved: never override	
+72	0x0240	IORegistryEntry	__ZN15IORegistryEntry26_RESERVEDIORegistryEntry31Ev	_RESERVEDIORegistryEntry31()	reserved: never override	
+73	0x0248	IO80211Controller	__ZN17IO80211Controller4initEP12OSDictionary	init(OSDictionary*)	optional; call super	
+74	0x0250	IORegistryEntry	__ZN15IORegistryEntry16setPropertyTableEP12OSDictionary	setPropertyTable(OSDictionary*)	inherit	
+75	0x0258	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject	setProperty(OSSymbol const*, OSObject*)	inherit	
+76	0x0260	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPK8OSStringP8OSObject	setProperty(OSString const*, OSObject*)	inherit	
+77	0x0268	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPKcP8OSObject	setProperty(char const*, OSObject*)	inherit	
+78	0x0270	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPKcS1_	setProperty(char const*, char const*)	inherit	
+79	0x0278	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPKcb	setProperty(char const*, bool)	inherit	
+80	0x0280	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPKcyj	setProperty(char const*, unsigned long long, unsigned int)	inherit	
+81	0x0288	IORegistryEntry	__ZN15IORegistryEntry11setPropertyEPKcPvj	setProperty(char const*, void*, unsigned int)	inherit	
+82	0x0290	IORegistryEntry	__ZN15IORegistryEntry14removePropertyEPK8OSSymbol	removeProperty(OSSymbol const*)	inherit	
+83	0x0298	IORegistryEntry	__ZN15IORegistryEntry14removePropertyEPK8OSString	removeProperty(OSString const*)	inherit	
+84	0x02a0	IORegistryEntry	__ZN15IORegistryEntry14removePropertyEPKc	removeProperty(char const*)	inherit	
+85	0x02a8	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol	getProperty(OSSymbol const*) const	inherit	
+86	0x02b0	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPK8OSString	getProperty(OSString const*) const	inherit	
+87	0x02b8	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPKc	getProperty(char const*) const	inherit	
+88	0x02c0	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPK8OSSymbolPK15IORegistryPlanej	getProperty(OSSymbol const*, IORegistryPlane const*, unsigned int) const	inherit	
+89	0x02c8	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPK8OSStringPK15IORegistryPlanej	getProperty(OSString const*, IORegistryPlane const*, unsigned int) const	inherit	
+90	0x02d0	IORegistryEntry	__ZNK15IORegistryEntry11getPropertyEPKcPK15IORegistryPlanej	getProperty(char const*, IORegistryPlane const*, unsigned int) const	inherit	
+91	0x02d8	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol	copyProperty(OSSymbol const*) const	inherit	
+92	0x02e0	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPK8OSString	copyProperty(OSString const*) const	inherit	
+93	0x02e8	IORegistryEntry	__ZNK15IORegistryEntry12copyPropertyEPKc	copyProperty(char const*) const	inherit	
+94	0x02f0	IORegistryEntry	__ZNK15IORegistryEntry24dictionaryWithPropertiesEv	dictionaryWithProperties() const	inherit	
+95	0x02f8	IOService	__ZNK9IOService19serializePropertiesEP11OSSerialize	serializeProperties(OSSerialize*) const	inherit	
+96	0x0300	IORegistryEntry	__ZN15IORegistryEntry13setPropertiesEP8OSObject	setProperties(OSObject*)	inherit	
+97	0x0308	IORegistryEntry	__ZNK15IORegistryEntry17getParentIteratorEPK15IORegistryPlane	getParentIterator(IORegistryPlane const*) const	inherit	
+98	0x0310	IORegistryEntry	__ZNK15IORegistryEntry14applyToParentsEPFvPS_PvES1_PK15IORegistryPlane	applyToParents(void (*)(IORegistryEntry*, void*), void*, IORegistryPlane const*) const	inherit	
+99	0x0318	IORegistryEntry	__ZNK15IORegistryEntry14getParentEntryEPK15IORegistryPlane	getParentEntry(IORegistryPlane const*) const	inherit	
+100	0x0320	IORegistryEntry	__ZNK15IORegistryEntry16getChildIteratorEPK15IORegistryPlane	getChildIterator(IORegistryPlane const*) const	inherit	
+101	0x0328	IORegistryEntry	__ZNK15IORegistryEntry15applyToChildrenEPFvPS_PvES1_PK15IORegistryPlane	applyToChildren(void (*)(IORegistryEntry*, void*), void*, IORegistryPlane const*) const	inherit	
+102	0x0330	IORegistryEntry	__ZNK15IORegistryEntry13getChildEntryEPK15IORegistryPlane	getChildEntry(IORegistryPlane const*) const	inherit	
+103	0x0338	IORegistryEntry	__ZNK15IORegistryEntry7isChildEPS_PK15IORegistryPlaneb	isChild(IORegistryEntry*, IORegistryPlane const*, bool) const	inherit	
+104	0x0340	IORegistryEntry	__ZNK15IORegistryEntry8isParentEPS_PK15IORegistryPlaneb	isParent(IORegistryEntry*, IORegistryPlane const*, bool) const	inherit	
+105	0x0348	IORegistryEntry	__ZNK15IORegistryEntry7inPlaneEPK15IORegistryPlane	inPlane(IORegistryPlane const*) const	inherit	
+106	0x0350	IORegistryEntry	__ZNK15IORegistryEntry8getDepthEPK15IORegistryPlane	getDepth(IORegistryPlane const*) const	inherit	
+107	0x0358	IORegistryEntry	__ZN15IORegistryEntry14attachToParentEPS_PK15IORegistryPlane	attachToParent(IORegistryEntry*, IORegistryPlane const*)	inherit	
+108	0x0360	IORegistryEntry	__ZN15IORegistryEntry16detachFromParentEPS_PK15IORegistryPlane	detachFromParent(IORegistryEntry*, IORegistryPlane const*)	inherit	
+109	0x0368	IORegistryEntry	__ZN15IORegistryEntry13attachToChildEPS_PK15IORegistryPlane	attachToChild(IORegistryEntry*, IORegistryPlane const*)	inherit	
+110	0x0370	IORegistryEntry	__ZN15IORegistryEntry15detachFromChildEPS_PK15IORegistryPlane	detachFromChild(IORegistryEntry*, IORegistryPlane const*)	inherit	
+111	0x0378	IORegistryEntry	__ZN15IORegistryEntry11detachAboveEPK15IORegistryPlane	detachAbove(IORegistryPlane const*)	inherit	
+112	0x0380	IORegistryEntry	__ZN15IORegistryEntry9detachAllEPK15IORegistryPlane	detachAll(IORegistryPlane const*)	inherit	
+113	0x0388	IORegistryEntry	__ZNK15IORegistryEntry7getNameEPK15IORegistryPlane	getName(IORegistryPlane const*) const	inherit	
+114	0x0390	IORegistryEntry	__ZNK15IORegistryEntry8copyNameEPK15IORegistryPlane	copyName(IORegistryPlane const*) const	inherit	
+115	0x0398	IORegistryEntry	__ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString	compareNames(OSObject*, OSString**) const	inherit	
+116	0x03a0	IORegistryEntry	__ZNK15IORegistryEntry11compareNameEP8OSStringPS1_	compareName(OSString*, OSString**) const	inherit	
+117	0x03a8	IORegistryEntry	__ZN15IORegistryEntry7setNameEPK8OSSymbolPK15IORegistryPlane	setName(OSSymbol const*, IORegistryPlane const*)	inherit	
+118	0x03b0	IORegistryEntry	__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane	setName(char const*, IORegistryPlane const*)	inherit	
+119	0x03b8	IORegistryEntry	__ZNK15IORegistryEntry11getLocationEPK15IORegistryPlane	getLocation(IORegistryPlane const*) const	inherit	
+120	0x03c0	IORegistryEntry	__ZNK15IORegistryEntry12copyLocationEPK15IORegistryPlane	copyLocation(IORegistryPlane const*) const	inherit	
+121	0x03c8	IORegistryEntry	__ZN15IORegistryEntry11setLocationEPK8OSSymbolPK15IORegistryPlane	setLocation(OSSymbol const*, IORegistryPlane const*)	inherit	
+122	0x03d0	IORegistryEntry	__ZN15IORegistryEntry11setLocationEPKcPK15IORegistryPlane	setLocation(char const*, IORegistryPlane const*)	inherit	
+123	0x03d8	IORegistryEntry	__ZNK15IORegistryEntry7getPathEPcPiPK15IORegistryPlane	getPath(char*, int*, IORegistryPlane const*) const	inherit	
+124	0x03e0	IORegistryEntry	__ZNK15IORegistryEntry16getPathComponentEPcPiPK15IORegistryPlane	getPathComponent(char*, int*, IORegistryPlane const*) const	inherit	
+125	0x03e8	IORegistryEntry	__ZN15IORegistryEntry13childFromPathEPKcPK15IORegistryPlanePcPi	childFromPath(char const*, IORegistryPlane const*, char*, int*)	inherit	
+126	0x03f0	IOService	__ZN9IOService4initEP15IORegistryEntryPK15IORegistryPlane	init(IORegistryEntry*, IORegistryPlane const*)	inherit	
+127	0x03f8	IOService	__ZN9IOService16requestTerminateEPS_j	requestTerminate(IOService*, unsigned int)	inherit	
+128	0x0400	IOService	__ZN9IOService13willTerminateEPS_j	willTerminate(IOService*, unsigned int)	inherit	
+129	0x0408	IOService	__ZN9IOService12didTerminateEPS_jPb	didTerminate(IOService*, unsigned int, bool*)	inherit	
+130	0x0410	IOService	__ZN9IOService15nextIdleTimeoutEyyj	nextIdleTimeout(unsigned long long, unsigned long long, unsigned int)	inherit	
+131	0x0418	IONetworkController	__ZN19IONetworkController18systemWillShutdownEj	systemWillShutdown(unsigned int)	inherit	
+132	0x0420	IOService	__ZN9IOService22copyClientWithCategoryEPK8OSSymbol	copyClientWithCategory(OSSymbol const*)	inherit	
+133	0x0428	IO80211Controller	__ZN17IO80211Controller15configureReportEP19IOReportChannelListjPvS2_	configureReport(IOReportChannelList*, unsigned int, void*, void*)	inherit	
+134	0x0430	IO80211Controller	__ZN17IO80211Controller12updateReportEP19IOReportChannelListjPvS2_	updateReport(IOReportChannelList*, unsigned int, void*, void*)	inherit	
+135	0x0438	IOService	__ZN9IOService19_RESERVEDIOService2Ev	_RESERVEDIOService2()	reserved: never override	
+136	0x0440	IOService	__ZN9IOService19_RESERVEDIOService3Ev	_RESERVEDIOService3()	reserved: never override	
+137	0x0448	IOService	__ZN9IOService19_RESERVEDIOService4Ev	_RESERVEDIOService4()	reserved: never override	
+138	0x0450	IOService	__ZN9IOService19_RESERVEDIOService5Ev	_RESERVEDIOService5()	reserved: never override	
+139	0x0458	IOService	__ZN9IOService19_RESERVEDIOService6Ev	_RESERVEDIOService6()	reserved: never override	
+140	0x0460	IOService	__ZN9IOService19_RESERVEDIOService7Ev	_RESERVEDIOService7()	reserved: never override	
+141	0x0468	IOService	__ZN9IOService19_RESERVEDIOService8Ev	_RESERVEDIOService8()	reserved: never override	
+142	0x0470	IOService	__ZN9IOService19_RESERVEDIOService9Ev	_RESERVEDIOService9()	reserved: never override	
+143	0x0478	IOService	__ZN9IOService20_RESERVEDIOService10Ev	_RESERVEDIOService10()	reserved: never override	
+144	0x0480	IOService	__ZN9IOService20_RESERVEDIOService11Ev	_RESERVEDIOService11()	reserved: never override	
+145	0x0488	IOService	__ZN9IOService20_RESERVEDIOService12Ev	_RESERVEDIOService12()	reserved: never override	
+146	0x0490	IOService	__ZN9IOService20_RESERVEDIOService13Ev	_RESERVEDIOService13()	reserved: never override	
+147	0x0498	IOService	__ZN9IOService20_RESERVEDIOService14Ev	_RESERVEDIOService14()	reserved: never override	
+148	0x04a0	IOService	__ZN9IOService20_RESERVEDIOService15Ev	_RESERVEDIOService15()	reserved: never override	
+149	0x04a8	IOService	__ZN9IOService20_RESERVEDIOService16Ev	_RESERVEDIOService16()	reserved: never override	
+150	0x04b0	IOService	__ZN9IOService20_RESERVEDIOService17Ev	_RESERVEDIOService17()	reserved: never override	
+151	0x04b8	IOService	__ZN9IOService20_RESERVEDIOService18Ev	_RESERVEDIOService18()	reserved: never override	
+152	0x04c0	IOService	__ZN9IOService20_RESERVEDIOService19Ev	_RESERVEDIOService19()	reserved: never override	
+153	0x04c8	IOService	__ZN9IOService20_RESERVEDIOService20Ev	_RESERVEDIOService20()	reserved: never override	
+154	0x04d0	IOService	__ZN9IOService20_RESERVEDIOService21Ev	_RESERVEDIOService21()	reserved: never override	
+155	0x04d8	IOService	__ZN9IOService20_RESERVEDIOService22Ev	_RESERVEDIOService22()	reserved: never override	
+156	0x04e0	IOService	__ZN9IOService20_RESERVEDIOService23Ev	_RESERVEDIOService23()	reserved: never override	
+157	0x04e8	IOService	__ZN9IOService20_RESERVEDIOService24Ev	_RESERVEDIOService24()	reserved: never override	
+158	0x04f0	IOService	__ZN9IOService20_RESERVEDIOService25Ev	_RESERVEDIOService25()	reserved: never override	
+159	0x04f8	IOService	__ZN9IOService20_RESERVEDIOService26Ev	_RESERVEDIOService26()	reserved: never override	
+160	0x0500	IOService	__ZN9IOService20_RESERVEDIOService27Ev	_RESERVEDIOService27()	reserved: never override	
+161	0x0508	IOService	__ZN9IOService20_RESERVEDIOService28Ev	_RESERVEDIOService28()	reserved: never override	
+162	0x0510	IOService	__ZN9IOService20_RESERVEDIOService29Ev	_RESERVEDIOService29()	reserved: never override	
+163	0x0518	IOService	__ZN9IOService20_RESERVEDIOService30Ev	_RESERVEDIOService30()	reserved: never override	
+164	0x0520	IOService	__ZN9IOService20_RESERVEDIOService31Ev	_RESERVEDIOService31()	reserved: never override	
+165	0x0528	IOService	__ZN9IOService20_RESERVEDIOService32Ev	_RESERVEDIOService32()	reserved: never override	
+166	0x0530	IOService	__ZN9IOService20_RESERVEDIOService33Ev	_RESERVEDIOService33()	reserved: never override	
+167	0x0538	IOService	__ZN9IOService20_RESERVEDIOService34Ev	_RESERVEDIOService34()	reserved: never override	
+168	0x0540	IOService	__ZN9IOService20_RESERVEDIOService35Ev	_RESERVEDIOService35()	reserved: never override	
+169	0x0548	IOService	__ZN9IOService20_RESERVEDIOService36Ev	_RESERVEDIOService36()	reserved: never override	
+170	0x0550	IOService	__ZN9IOService20_RESERVEDIOService37Ev	_RESERVEDIOService37()	reserved: never override	
+171	0x0558	IOService	__ZN9IOService20_RESERVEDIOService38Ev	_RESERVEDIOService38()	reserved: never override	
+172	0x0560	IOService	__ZN9IOService20_RESERVEDIOService39Ev	_RESERVEDIOService39()	reserved: never override	
+173	0x0568	IOService	__ZN9IOService20_RESERVEDIOService40Ev	_RESERVEDIOService40()	reserved: never override	
+174	0x0570	IOService	__ZN9IOService20_RESERVEDIOService41Ev	_RESERVEDIOService41()	reserved: never override	
+175	0x0578	IOService	__ZN9IOService20_RESERVEDIOService42Ev	_RESERVEDIOService42()	reserved: never override	
+176	0x0580	IOService	__ZN9IOService20_RESERVEDIOService43Ev	_RESERVEDIOService43()	reserved: never override	
+177	0x0588	IOService	__ZN9IOService20_RESERVEDIOService44Ev	_RESERVEDIOService44()	reserved: never override	
+178	0x0590	IOService	__ZN9IOService20_RESERVEDIOService45Ev	_RESERVEDIOService45()	reserved: never override	
+179	0x0598	IOService	__ZN9IOService20_RESERVEDIOService46Ev	_RESERVEDIOService46()	reserved: never override	
+180	0x05a0	IOService	__ZN9IOService20_RESERVEDIOService47Ev	_RESERVEDIOService47()	reserved: never override	
+181	0x05a8	IOService	__ZNK9IOService8getStateEv	getState() const	inherit	
+182	0x05b0	IOService	__ZN9IOService15registerServiceEj	registerService(unsigned int)	inherit	
+183	0x05b8	IOService	__ZN9IOService5probeEPS_Pi	probe(IOService*, int*)	inherit	
+184	0x05c0	IO80211Controller	__ZN17IO80211Controller5startEP9IOService	start(IOService*)	override; call super first after creating the work queue	
+185	0x05c8	IO80211Controller	__ZN17IO80211Controller4stopEP9IOService	stop(IOService*)	override; call super last	
+186	0x05d0	IOService	__ZN9IOService4openEPS_jPv	open(IOService*, unsigned int, void*)	inherit	
+187	0x05d8	IOService	__ZN9IOService5closeEPS_j	close(IOService*, unsigned int)	inherit	
+188	0x05e0	IOService	__ZNK9IOService6isOpenEPKS_	isOpen(IOService const*) const	inherit	
+189	0x05e8	IONetworkController	__ZN19IONetworkController10handleOpenEP9IOServicejPv	handleOpen(IOService*, unsigned int, void*)	inherit	
+190	0x05f0	IONetworkController	__ZN19IONetworkController11handleCloseEP9IOServicej	handleClose(IOService*, unsigned int)	inherit	
+191	0x05f8	IONetworkController	__ZNK19IONetworkController12handleIsOpenEPK9IOService	handleIsOpen(IOService const*) const	inherit	
+192	0x0600	IOService	__ZN9IOService9terminateEj	terminate(unsigned int)	inherit	
+193	0x0608	IOService	__ZN9IOService8finalizeEj	finalize(unsigned int)	inherit	
+194	0x0610	IOService	__ZN9IOService18lockForArbitrationEb	lockForArbitration(bool)	inherit	
+195	0x0618	IOService	__ZN9IOService20unlockForArbitrationEv	unlockForArbitration()	inherit	
+196	0x0620	IOService	__ZN9IOService15terminateClientEPS_j	terminateClient(IOService*, unsigned int)	inherit	
+197	0x0628	IOService	__ZN9IOService12getBusyStateEv	getBusyState()	inherit	
+198	0x0630	IOService	__ZN9IOService10adjustBusyEi	adjustBusy(int)	inherit	
+199	0x0638	IOService	__ZN9IOService18matchPropertyTableEP12OSDictionaryPi	matchPropertyTable(OSDictionary*, int*)	inherit	
+200	0x0640	IOService	__ZN9IOService18matchPropertyTableEP12OSDictionary	matchPropertyTable(OSDictionary*)	inherit	
+201	0x0648	IOService	__ZN9IOService13matchLocationEPS_	matchLocation(IOService*)	inherit	
+202	0x0650	IOService	__ZN9IOService17addNeededResourceEPKc	addNeededResource(char const*)	inherit	
+203	0x0658	IOService	__ZN9IOService15comparePropertyEP12OSDictionaryPKc	compareProperty(OSDictionary*, char const*)	inherit	
+204	0x0660	IOService	__ZN9IOService15comparePropertyEP12OSDictionaryPK8OSString	compareProperty(OSDictionary*, OSString const*)	inherit	
+205	0x0668	IOService	__ZN9IOService17comparePropertiesEP12OSDictionaryP12OSCollection	compareProperties(OSDictionary*, OSCollection*)	inherit	
+206	0x0670	IOService	__ZN9IOService6attachEPS_	attach(IOService*)	inherit	
+207	0x0678	IOService	__ZN9IOService6detachEPS_	detach(IOService*)	inherit	
+208	0x0680	IOService	__ZNK9IOService11getProviderEv	getProvider() const	inherit	
+209	0x0688	IO80211Controller	__ZNK17IO80211Controller11getWorkLoopEv	getWorkLoop() const	inherit	
+210	0x0690	IOService	__ZNK9IOService19getProviderIteratorEv	getProviderIterator() const	inherit	
+211	0x0698	IOService	__ZNK9IOService23getOpenProviderIteratorEv	getOpenProviderIterator() const	inherit	
+212	0x06a0	IOService	__ZNK9IOService9getClientEv	getClient() const	inherit	
+213	0x06a8	IOService	__ZNK9IOService17getClientIteratorEv	getClientIterator() const	inherit	
+214	0x06b0	IOService	__ZNK9IOService21getOpenClientIteratorEv	getOpenClientIterator() const	inherit	
+215	0x06b8	IOService	__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_	callPlatformFunction(OSSymbol const*, bool, void*, void*, void*, void*)	inherit	
+216	0x06c0	IOService	__ZN9IOService20callPlatformFunctionEPKcbPvS2_S2_S2_	callPlatformFunction(char const*, bool, void*, void*, void*, void*)	inherit	
+217	0x06c8	IOService	__ZN9IOService12getResourcesEv	getResources()	inherit	
+218	0x06d0	IOService	__ZN9IOService20getDeviceMemoryCountEv	getDeviceMemoryCount()	inherit	
+219	0x06d8	IOService	__ZN9IOService24getDeviceMemoryWithIndexEj	getDeviceMemoryWithIndex(unsigned int)	inherit	
+220	0x06e0	IOService	__ZN9IOService24mapDeviceMemoryWithIndexEjj	mapDeviceMemoryWithIndex(unsigned int, unsigned int)	inherit	
+221	0x06e8	IOService	__ZN9IOService15getDeviceMemoryEv	getDeviceMemory()	inherit	
+222	0x06f0	IOService	__ZN9IOService15setDeviceMemoryEP7OSArray	setDeviceMemory(OSArray*)	inherit	
+223	0x06f8	IOService	__ZN9IOService17registerInterruptEiP8OSObjectPFvS1_PvPS_iES2_	registerInterrupt(int, OSObject*, void (*)(OSObject*, void*, IOService*, int), void*)	inherit	
+224	0x0700	IOService	__ZN9IOService19unregisterInterruptEi	unregisterInterrupt(int)	inherit	
+225	0x0708	IOService	__ZN9IOService16getInterruptTypeEiPi	getInterruptType(int, int*)	inherit	
+226	0x0710	IOService	__ZN9IOService15enableInterruptEi	enableInterrupt(int)	inherit	
+227	0x0718	IOService	__ZN9IOService16disableInterruptEi	disableInterrupt(int)	inherit	
+228	0x0720	IOService	__ZN9IOService14causeInterruptEi	causeInterrupt(int)	inherit	
+229	0x0728	IOService	__ZN9IOService12requestProbeEj	requestProbe(unsigned int)	inherit	
+230	0x0730	IONetworkController	__ZN19IONetworkController7messageEjP9IOServicePv	message(unsigned int, IOService*, void*)	inherit	
+231	0x0738	IOService	__ZN9IOService13messageClientEjP8OSObjectPvm	messageClient(unsigned int, OSObject*, void*, unsigned long)	inherit	
+232	0x0740	IOService	__ZN9IOService14messageClientsEjPvm	messageClients(unsigned int, void*, unsigned long)	inherit	
+233	0x0748	IOService	__ZN9IOService16registerInterestEPK8OSSymbolPFiPvS3_jPS_S3_mES3_S3_	registerInterest(OSSymbol const*, int (*)(void*, void*, unsigned int, IOService*, void*, unsigned long), void*, void*)	inherit	
+234	0x0750	IOService	__ZN9IOService16applyToProvidersEPFvPS_PvES1_	applyToProviders(void (*)(IOService*, void*), void*)	inherit	
+235	0x0758	IOService	__ZN9IOService14applyToClientsEPFvPS_PvES1_	applyToClients(void (*)(IOService*, void*), void*)	inherit	
+236	0x0760	IOService	__ZN9IOService17applyToInterestedEPK8OSSymbolPFvP8OSObjectPvES5_	applyToInterested(OSSymbol const*, void (*)(OSObject*, void*), void*)	inherit	
+237	0x0768	IOService	__ZN9IOService23acknowledgeNotificationEPvj	acknowledgeNotification(void*, unsigned int)	inherit	
+238	0x0770	IOService	__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient	newUserClient(task*, void*, unsigned int, OSDictionary*, IOUserClient**)	inherit	
+239	0x0778	IOService	__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient	newUserClient(task*, void*, unsigned int, IOUserClient**)	inherit	
+240	0x0780	IO80211Controller	__ZN17IO80211Controller16stringFromReturnEi	stringFromReturn(int)	inherit	
+241	0x0788	IO80211Controller	__ZN17IO80211Controller15errnoFromReturnEi	errnoFromReturn(int)	inherit	
+242	0x0790	IOService	__ZN9IOService6PMinitEv	PMinit()	inherit	
+243	0x0798	IOService	__ZN9IOService6PMstopEv	PMstop()	inherit	
+244	0x07a0	IOService	__ZN9IOService10joinPMtreeEPS_	joinPMtree(IOService*)	inherit	
+245	0x07a8	IOService	__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem	registerPowerDriver(IOService*, IOPMPowerState*, unsigned long)	inherit	
+246	0x07b0	IOService	__ZN9IOService23requestPowerDomainStateEmP17IOPowerConnectionm	requestPowerDomainState(unsigned long, IOPowerConnection*, unsigned long)	inherit	
+247	0x07b8	IOService	__ZN9IOService14activityTickleEmm	activityTickle(unsigned long, unsigned long)	inherit	
+248	0x07c0	IONetworkController	__ZN19IONetworkController17setAggressivenessEmm	setAggressiveness(unsigned long, unsigned long)	inherit	
+249	0x07c8	IOService	__ZN9IOService17getAggressivenessEmPm	getAggressiveness(unsigned long, unsigned long*)	inherit	
+250	0x07d0	IOService	__ZN9IOService13addPowerChildEPS_	addPowerChild(IOService*)	inherit	
+251	0x07d8	IOService	__ZN9IOService16removePowerChildEP17IOPowerConnection	removePowerChild(IOPowerConnection*)	inherit	
+252	0x07e0	IOService	__ZN9IOService18setIdleTimerPeriodEm	setIdleTimerPeriod(unsigned long)	inherit	
+253	0x07e8	IOService	__ZN9IOService13setPowerStateEmPS_	setPowerState(unsigned long, IOService*)	recommended if the driver registers its own power states	
+254	0x07f0	IOService	__ZN9IOService27maxCapabilityForDomainStateEm	maxCapabilityForDomainState(unsigned long)	inherit	
+255	0x07f8	IOService	__ZN9IOService31initialPowerStateForDomainStateEm	initialPowerStateForDomainState(unsigned long)	inherit	
+256	0x0800	IOService	__ZN9IOService24powerStateForDomainStateEm	powerStateForDomainState(unsigned long)	inherit	
+257	0x0808	IOService	__ZN9IOService22powerStateWillChangeToEmmPS_	powerStateWillChangeTo(unsigned long, unsigned long, IOService*)	inherit	
+258	0x0810	IOService	__ZN9IOService21powerStateDidChangeToEmmPS_	powerStateDidChangeTo(unsigned long, unsigned long, IOService*)	inherit	
+259	0x0818	IOService	__ZN9IOService13askChangeDownEm	askChangeDown(unsigned long)	inherit	
+260	0x0820	IOService	__ZN9IOService14tellChangeDownEm	tellChangeDown(unsigned long)	inherit	
+261	0x0828	IOService	__ZN9IOService16tellNoChangeDownEm	tellNoChangeDown(unsigned long)	inherit	
+262	0x0830	IOService	__ZN9IOService12tellChangeUpEm	tellChangeUp(unsigned long)	inherit	
+263	0x0838	IOService	__ZN9IOService16allowPowerChangeEm	allowPowerChange(unsigned long)	inherit	
+264	0x0840	IOService	__ZN9IOService17cancelPowerChangeEm	cancelPowerChange(unsigned long)	inherit	
+265	0x0848	IOService	__ZN9IOService15powerChangeDoneEm	powerChangeDone(unsigned long)	inherit	
+266	0x0850	IONetworkController	__ZN19IONetworkController14executeCommandEP8OSObjectPFiPvS2_S2_S2_S2_ES2_S2_S2_S2_S2_	executeCommand(OSObject*, int (*)(void*, void*, void*, void*, void*), void*, void*, void*, void*, void*)	inherit	
+267	0x0858	IONetworkController	__ZN19IONetworkController12outputPacketEP6__mbufPv	outputPacket(__mbuf*, void*)	inherit	
+268	0x0860	IO80211Controller	__ZNK17IO80211Controller11getFeaturesEv	getFeatures() const	inherit	
+269	0x0868	IO80211Controller	__ZNK17IO80211Controller15newVendorStringEv	newVendorString() const	optional	
+270	0x0870	IO80211Controller	__ZNK17IO80211Controller14newModelStringEv	newModelString() const	optional	
+271	0x0878	IONetworkController	__ZNK19IONetworkController17newRevisionStringEv	newRevisionString() const	inherit	
+272	0x0880	IONetworkController	__ZNK19IONetworkController17getSelectedMediumEv	getSelectedMedium() const	inherit	
+273	0x0888	IONetworkController	__ZNK19IONetworkController19getMediumDictionaryEv	getMediumDictionary() const	inherit	
+274	0x0890	IONetworkController	__ZNK19IONetworkController20copyMediumDictionaryEv	copyMediumDictionary() const	inherit	
+275	0x0898	IONetworkController	__ZNK19IONetworkController16getOutputHandlerEv	getOutputHandler() const	inherit	
+276	0x08a0	IONetworkController	__ZN19IONetworkController8doEnableEP9IOService	doEnable(IOService*)	inherit	
+277	0x08a8	IONetworkController	__ZN19IONetworkController9doDisableEP9IOService	doDisable(IOService*)	inherit	
+278	0x08b0	IONetworkController	__ZNK19IONetworkController14getCommandGateEv	getCommandGate() const	inherit	
+279	0x08b8	IOEthernetController	__ZN20IOEthernetController18getHardwareAddressEPvPj	getHardwareAddress(void*, unsigned int*)	inherit	
+280	0x08c0	IOEthernetController	__ZN20IOEthernetController18setHardwareAddressEPKvj	setHardwareAddress(void const*, unsigned int)	inherit	
+281	0x08c8	IONetworkController	__ZN19IONetworkController6enableEP9IOService	enable(IOService*)	inherit	
+282	0x08d0	IONetworkController	__ZN19IONetworkController7disableEP9IOService	disable(IOService*)	inherit	
+283	0x08d8	IONetworkController	__ZN19IONetworkController16setMaxPacketSizeEj	setMaxPacketSize(unsigned int)	inherit	
+284	0x08e0	IOEthernetController	__ZNK20IOEthernetController16getMaxPacketSizeEPj	getMaxPacketSize(unsigned int*) const	inherit	
+285	0x08e8	IOEthernetController	__ZNK20IOEthernetController16getMinPacketSizeEPj	getMinPacketSize(unsigned int*) const	inherit	
+286	0x08f0	IONetworkController	__ZN19IONetworkController12selectMediumEPK15IONetworkMedium	selectMedium(IONetworkMedium const*)	inherit	
+287	0x08f8	IONetworkController	__ZN19IONetworkController20selectMediumWithNameEPK8OSSymbol	selectMediumWithName(OSSymbol const*)	inherit	
+288	0x0900	IOEthernetController	__ZNK20IOEthernetController16getPacketFiltersEPK8OSSymbolPj	getPacketFilters(OSSymbol const*, unsigned int*) const	inherit	
+289	0x0908	IOEthernetController	__ZN20IOEthernetController18enablePacketFilterEPK8OSSymboljjj	enablePacketFilter(OSSymbol const*, unsigned int, unsigned int, unsigned int)	inherit	
+290	0x0910	IOEthernetController	__ZN20IOEthernetController19disablePacketFilterEPK8OSSymboljjj	disablePacketFilter(OSSymbol const*, unsigned int, unsigned int, unsigned int)	inherit	
+291	0x0918	IONetworkController	__ZNK19IONetworkController14getOutputQueueEv	getOutputQueue() const	inherit	
+292	0x0920	IONetworkController	__ZNK19IONetworkController26getPacketBufferConstraintsEP25IOPacketBufferConstraints	getPacketBufferConstraints(IOPacketBufferConstraints*) const	inherit	
+293	0x0928	IONetworkController	__ZN19IONetworkController14allocatePacketEj	allocatePacket(unsigned int)	inherit	
+294	0x0930	IONetworkController	__ZN19IONetworkController10copyPacketEP6__mbufj	copyPacket(__mbuf*, unsigned int)	inherit	
+295	0x0938	IONetworkController	__ZN19IONetworkController13replacePacketEPP6__mbufj	replacePacket(__mbuf**, unsigned int)	inherit	
+296	0x0940	IONetworkController	__ZN19IONetworkController19replaceOrCopyPacketEPP6__mbufjPb	replaceOrCopyPacket(__mbuf**, unsigned int, bool*)	inherit	
+297	0x0948	IONetworkController	__ZN19IONetworkController10freePacketEP6__mbufj	freePacket(__mbuf*, unsigned int)	inherit	
+298	0x0950	IONetworkController	__ZN19IONetworkController18releaseFreePacketsEv	releaseFreePackets()	inherit	
+299	0x0958	IONetworkController	__ZN19IONetworkController18getChecksumSupportEPjjb	getChecksumSupport(unsigned int*, unsigned int, bool)	inherit	
+300	0x0960	IONetworkController	__ZN19IONetworkController17setChecksumResultEP6__mbufjjjjj	setChecksumResult(__mbuf*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)	inherit	
+301	0x0968	IONetworkController	__ZN19IONetworkController17getChecksumDemandEP6__mbufjPjPvS3_	getChecksumDemand(__mbuf*, unsigned int, unsigned int*, void*, void*)	inherit	
+302	0x0970	IONetworkController	__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary	publishMediumDictionary(OSDictionary const*)	inherit	
+303	0x0978	IONetworkController	__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium	setSelectedMedium(IONetworkMedium const*)	inherit	
+304	0x0980	IONetworkController	__ZN19IONetworkController13setLinkStatusEjPK15IONetworkMediumyP6OSData	setLinkStatus(unsigned int, IONetworkMedium const*, unsigned long long, OSData*)	inherit	
+305	0x0988	IONetworkController	__ZN19IONetworkController23registerWithPolicyMakerEP9IOService	registerWithPolicyMaker(IOService*)	inherit	
+306	0x0990	IO80211Controller	__ZN17IO80211Controller14createWorkLoopEv	createWorkLoop()	inherit	
+307	0x0998	IONetworkController	__ZN19IONetworkController7prepareEv	prepare()	inherit	
+308	0x09a0	IOEthernetController	__ZN20IOEthernetController17publishPropertiesEv	publishProperties()	inherit	
+309	0x09a8	IONetworkController	__ZNK19IONetworkController16getCommandClientEv	getCommandClient() const	inherit	
+310	0x09b0	IONetworkController	__ZN19IONetworkController6enableEP18IONetworkInterface	enable(IONetworkInterface*)	inherit	
+311	0x09b8	IONetworkController	__ZN19IONetworkController7disableEP18IONetworkInterface	disable(IONetworkInterface*)	inherit	
+312	0x09c0	IONetworkController	__ZN19IONetworkController15attachInterfaceEPP18IONetworkInterfaceb	attachInterface(IONetworkInterface**, bool)	inherit	
+313	0x09c8	IONetworkController	__ZN19IONetworkController15detachInterfaceEP18IONetworkInterfaceb	detachInterface(IONetworkInterface*, bool)	inherit	
+314	0x09d0	IOEthernetController	__ZN20IOEthernetController15createInterfaceEv	createInterface()	inherit	
+315	0x09d8	IONetworkController	__ZN19IONetworkController18configureInterfaceEP18IONetworkInterface	configureInterface(IONetworkInterface*)	inherit	
+316	0x09e0	IONetworkController	__ZN19IONetworkController17createOutputQueueEv	createOutputQueue()	inherit	
+317	0x09e8	IONetworkController	__ZN19IONetworkController6enableEP16IOKernelDebugger	enable(IOKernelDebugger*)	inherit	
+318	0x09f0	IONetworkController	__ZN19IONetworkController7disableEP16IOKernelDebugger	disable(IOKernelDebugger*)	inherit	
+319	0x09f8	IONetworkController	__ZN19IONetworkController20attachDebuggerClientEPP16IOKernelDebugger	attachDebuggerClient(IOKernelDebugger**)	inherit	
+320	0x0a00	IONetworkController	__ZN19IONetworkController20detachDebuggerClientEP16IOKernelDebugger	detachDebuggerClient(IOKernelDebugger*)	inherit	
+321	0x0a08	IONetworkController	__ZN19IONetworkController13receivePacketEPvPjj	receivePacket(void*, unsigned int*, unsigned int)	inherit	
+322	0x0a10	IONetworkController	__ZN19IONetworkController10sendPacketEPvj	sendPacket(void*, unsigned int)	inherit	
+323	0x0a18	IONetworkController	__ZN19IONetworkController21getDebuggerLinkStatusEv	getDebuggerLinkStatus()	inherit	
+324	0x0a20	IONetworkController	__ZN19IONetworkController15setDebuggerModeEb	setDebuggerMode(bool)	inherit	
+325	0x0a28	IONetworkController	__ZN19IONetworkController11outputStartEP18IONetworkInterfacej	outputStart(IONetworkInterface*, unsigned int)	inherit	
+326	0x0a30	IONetworkController	__ZN19IONetworkController27setInputPacketPollingEnableEP18IONetworkInterfaceb	setInputPacketPollingEnable(IONetworkInterface*, bool)	inherit	
+327	0x0a38	IONetworkController	__ZN19IONetworkController16pollInputPacketsEP18IONetworkInterfacejP11IOMbufQueuePv	pollInputPackets(IONetworkInterface*, unsigned int, IOMbufQueue*, void*)	inherit	
+328	0x0a40	IONetworkController	__ZN19IONetworkController28networkInterfaceNotificationEP18IONetworkInterfacejPv	networkInterfaceNotification(IONetworkInterface*, unsigned int, void*)	inherit	
+329	0x0a48	IONetworkController	__ZN19IONetworkController20allocatePacketNoWaitEj	allocatePacketNoWait(unsigned int)	inherit	
+330	0x0a50	IONetworkController	__ZN19IONetworkController18setHardwareAssistsEjj	setHardwareAssists(unsigned int, unsigned int)	inherit	
+331	0x0a58	IONetworkController	__ZN19IONetworkController29_RESERVEDIONetworkController8Ev	_RESERVEDIONetworkController8()	reserved: never override	
+332	0x0a60	IONetworkController	__ZN19IONetworkController29_RESERVEDIONetworkController9Ev	_RESERVEDIONetworkController9()	reserved: never override	
+333	0x0a68	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController10Ev	_RESERVEDIONetworkController10()	reserved: never override	
+334	0x0a70	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController11Ev	_RESERVEDIONetworkController11()	reserved: never override	
+335	0x0a78	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController12Ev	_RESERVEDIONetworkController12()	reserved: never override	
+336	0x0a80	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController13Ev	_RESERVEDIONetworkController13()	reserved: never override	
+337	0x0a88	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController14Ev	_RESERVEDIONetworkController14()	reserved: never override	
+338	0x0a90	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController15Ev	_RESERVEDIONetworkController15()	reserved: never override	
+339	0x0a98	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController16Ev	_RESERVEDIONetworkController16()	reserved: never override	
+340	0x0aa0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController17Ev	_RESERVEDIONetworkController17()	reserved: never override	
+341	0x0aa8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController18Ev	_RESERVEDIONetworkController18()	reserved: never override	
+342	0x0ab0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController19Ev	_RESERVEDIONetworkController19()	reserved: never override	
+343	0x0ab8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController20Ev	_RESERVEDIONetworkController20()	reserved: never override	
+344	0x0ac0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController21Ev	_RESERVEDIONetworkController21()	reserved: never override	
+345	0x0ac8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController22Ev	_RESERVEDIONetworkController22()	reserved: never override	
+346	0x0ad0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController23Ev	_RESERVEDIONetworkController23()	reserved: never override	
+347	0x0ad8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController24Ev	_RESERVEDIONetworkController24()	reserved: never override	
+348	0x0ae0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController25Ev	_RESERVEDIONetworkController25()	reserved: never override	
+349	0x0ae8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController26Ev	_RESERVEDIONetworkController26()	reserved: never override	
+350	0x0af0	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController27Ev	_RESERVEDIONetworkController27()	reserved: never override	
+351	0x0af8	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController28Ev	_RESERVEDIONetworkController28()	reserved: never override	
+352	0x0b00	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController29Ev	_RESERVEDIONetworkController29()	reserved: never override	
+353	0x0b08	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController30Ev	_RESERVEDIONetworkController30()	reserved: never override	
+354	0x0b10	IONetworkController	__ZN19IONetworkController30_RESERVEDIONetworkController31Ev	_RESERVEDIONetworkController31()	reserved: never override	
+355	0x0b18	IOEthernetController	__ZNK20IOEthernetController16getPacketFiltersEPj	getPacketFilters(unsigned int*) const	inherit	
+356	0x0b20	IO80211Controller	__ZN17IO80211Controller18getHardwareAddressEP17IOEthernetAddress	getHardwareAddress(IOEthernetAddress*)	inherit	
+357	0x0b28	IOEthernetController	__ZN20IOEthernetController18setHardwareAddressEPK17IOEthernetAddress	setHardwareAddress(IOEthernetAddress const*)	inherit	
+358	0x0b30	IO80211Controller	__ZN17IO80211Controller16setMulticastModeEb	setMulticastMode(bool)	optional	
+359	0x0b38	IOEthernetController	__ZN20IOEthernetController16setMulticastListEP17IOEthernetAddressj	setMulticastList(IOEthernetAddress*, unsigned int)	inherit	
+360	0x0b40	IO80211Controller	__ZN17IO80211Controller18setPromiscuousModeEb	setPromiscuousMode(bool)	optional	
+361	0x0b48	IOEthernetController	__ZN20IOEthernetController20setWakeOnMagicPacketEb	setWakeOnMagicPacket(bool)	inherit	
+362	0x0b50	IOEthernetController	__ZN20IOEthernetController16getVlanTagDemandEP6__mbufPj	getVlanTagDemand(__mbuf*, unsigned int*)	inherit	
+363	0x0b58	IOEthernetController	__ZN20IOEthernetController10setVlanTagEP6__mbufj	setVlanTag(__mbuf*, unsigned int)	inherit	
+364	0x0b60	IOEthernetController	__ZN20IOEthernetController21setAVBControllerStateE28IOEthernetControllerAVBState	setAVBControllerState(IOEthernetControllerAVBState)	inherit	
+365	0x0b68	IOEthernetController	__ZN20IOEthernetController23transmitRealtimePacketsEjPPNS_19IOEthernetAVBPacketEjbPj	transmitRealtimePackets(unsigned int, IOEthernetController::IOEthernetAVBPacket**, unsigned int, bool, unsigned int*)	inherit	
+366	0x0b70	IOEthernetController	__ZN20IOEthernetController20cleanupTransmitQueueEj	cleanupTransmitQueue(unsigned int)	inherit	
+367	0x0b78	IOEthernetController	__ZN20IOEthernetController29setRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEj	setRealtimeReceiveQueueFilter(unsigned int, IOEthernetController::IOEthernetAVBIngressFilterElement*, unsigned int)	inherit	
+368	0x0b80	IOEthernetController	__ZN20IOEthernetController29getRealtimeReceiveQueueFilterEjPNS_33IOEthernetAVBIngressFilterElementEPj	getRealtimeReceiveQueueFilter(unsigned int, IOEthernetController::IOEthernetAVBIngressFilterElement*, unsigned int*)	inherit	
+369	0x0b88	IOEthernetController	__ZN20IOEthernetController36setRealtimeReceiveQueuePacketHandlerEjPFvPvPNS_19IOEthernetAVBPacketEES0_	setRealtimeReceiveQueuePacketHandler(unsigned int, void (*)(void*, IOEthernetController::IOEthernetAVBPacket*), void*)	inherit	
+370	0x0b90	IOEthernetController	__ZN20IOEthernetController36setRealtimeReceiveDestinationMACListEjP17IOEthernetAddressi	setRealtimeReceiveDestinationMACList(unsigned int, IOEthernetAddress*, int)	inherit	
+371	0x0b98	IOEthernetController	__ZN20IOEthernetController22transmitTimeSyncPacketEPNS_19IOEthernetAVBPacketEy	transmitTimeSyncPacket(IOEthernetController::IOEthernetAVBPacket*, unsigned long long)	inherit	
+372	0x0ba0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController10Ev	_RESERVEDIOEthernetController10()	reserved: never override	
+373	0x0ba8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController11Ev	_RESERVEDIOEthernetController11()	reserved: never override	
+374	0x0bb0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController12Ev	_RESERVEDIOEthernetController12()	reserved: never override	
+375	0x0bb8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController13Ev	_RESERVEDIOEthernetController13()	reserved: never override	
+376	0x0bc0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController14Ev	_RESERVEDIOEthernetController14()	reserved: never override	
+377	0x0bc8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController15Ev	_RESERVEDIOEthernetController15()	reserved: never override	
+378	0x0bd0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController16Ev	_RESERVEDIOEthernetController16()	reserved: never override	
+379	0x0bd8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController17Ev	_RESERVEDIOEthernetController17()	reserved: never override	
+380	0x0be0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController18Ev	_RESERVEDIOEthernetController18()	reserved: never override	
+381	0x0be8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController19Ev	_RESERVEDIOEthernetController19()	reserved: never override	
+382	0x0bf0	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController20Ev	_RESERVEDIOEthernetController20()	reserved: never override	
+383	0x0bf8	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController21Ev	_RESERVEDIOEthernetController21()	reserved: never override	
+384	0x0c00	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController22Ev	_RESERVEDIOEthernetController22()	reserved: never override	
+385	0x0c08	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController23Ev	_RESERVEDIOEthernetController23()	reserved: never override	
+386	0x0c10	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController24Ev	_RESERVEDIOEthernetController24()	reserved: never override	
+387	0x0c18	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController25Ev	_RESERVEDIOEthernetController25()	reserved: never override	
+388	0x0c20	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController26Ev	_RESERVEDIOEthernetController26()	reserved: never override	
+389	0x0c28	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController27Ev	_RESERVEDIOEthernetController27()	reserved: never override	
+390	0x0c30	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController28Ev	_RESERVEDIOEthernetController28()	reserved: never override	
+391	0x0c38	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController29Ev	_RESERVEDIOEthernetController29()	reserved: never override	
+392	0x0c40	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController30Ev	_RESERVEDIOEthernetController30()	reserved: never override	
+393	0x0c48	IOEthernetController	__ZN20IOEthernetController31_RESERVEDIOEthernetController31Ev	_RESERVEDIOEthernetController31()	reserved: never override	
+394	0x0c50	IO80211Controller	___cxa_pure_virtual	isCommandProhibited(int)	MUST-OVERRIDE (pure); returns int: 0 = allowed, anything else becomes the result of every request	
+395	0x0c58	IO80211Controller	__ZN17IO80211Controller15createWorkQueueEv	createWorkQueue()	MUST override: base returns false; createWorkLoop() (slot 306) returns this value and IONetworkController::start fails when it is false. Create the IO80211WorkQueue here (or earlier) and return true	
+396	0x0c60	IO80211Controller	__ZN17IO80211Controller14debugStateInitEv	debugStateInit()	inherit	
+397	0x0c68	IO80211Controller	__ZNK17IO80211Controller12getWorkQueueEv	getWorkQueue() const	MUST override: base returns NULL and IO80211Controller::start then fails	
+398	0x0c70	IO80211Controller	__ZN17IO80211Controller15requestPacketTxEPvj	requestPacketTx(void*, unsigned int)	inherit	
+399	0x0c78	IO80211Controller	__ZNK17IO80211Controller21getIO80211CommandGateEv	getIO80211CommandGate() const	inherit	
+400	0x0c80	IO80211Controller	__ZN17IO80211Controller26getPrimarySkywalkInterfaceEv	getPrimarySkywalkInterface()	inherit	
+401	0x0c88	IO80211Controller	__ZN17IO80211Controller15bpfOutputPacketEP8OSObjectjP6__mbuf	bpfOutputPacket(OSObject*, unsigned int, __mbuf*)	inherit	
+402	0x0c90	IO80211Controller	__ZN17IO80211Controller21monitorModeSetEnabledEbj	monitorModeSetEnabled(bool, unsigned int)	inherit	
+403	0x0c98	IO80211Controller	___cxa_pure_virtual	handleCardSpecific(IO80211SkywalkInterface*, unsigned long, void*, bool)	MUST-OVERRIDE (pure); may return kIOReturnUnsupported	
+404	0x0ca0	IO80211Controller	__ZN17IO80211Controller24hardwareOutputQueueDepthEv	hardwareOutputQueueDepth()	inherit	
+405	0x0ca8	IO80211Controller	__ZN17IO80211Controller27performCountryCodeOperationE20IO80211CountryCodeOp	performCountryCodeOperation(IO80211CountryCodeOp)	inherit	
+406	0x0cb0	IO80211Controller	__ZN17IO80211Controller27dataLinkLayerAttachCompleteEv	dataLinkLayerAttachComplete()	inherit	
+407	0x0cb8	IO80211Controller	__ZN17IO80211Controller13enableFeatureE18IO80211FeatureCodePv	enableFeature(IO80211FeatureCode, void*)	inherit	
+408	0x0cc0	IO80211Controller	___cxa_pure_virtual	getDRIVER_VERSION(IO80211SkywalkInterface*, apple80211_version_data*)	MUST-OVERRIDE (pure); must succeed: userspace bind sanity test and airportd init fail without it	get 43(DRIVER_VERSION)
+409	0x0cc8	IO80211Controller	___cxa_pure_virtual	getHARDWARE_VERSION(IO80211SkywalkInterface*, apple80211_version_data*)	MUST-OVERRIDE (pure); needed for: none (recommended)	get 44(HARDWARE_VERSION)
+410	0x0cd0	IO80211Controller	___cxa_pure_virtual	getCARD_CAPABILITIES(IO80211SkywalkInterface*, apple80211_capability_data*)	MUST-OVERRIDE (pure); must succeed: userspace bind fails without it; also gates WCL features	get 12(CARD_CAPABILITIES)
+411	0x0cd8	IO80211Controller	___cxa_pure_virtual	getPOWER(IO80211SkywalkInterface*, apple80211_power_data*)	MUST-OVERRIDE (pure); must succeed (menu bar / Settings power state)	get 19(POWER)
+412	0x0ce0	IO80211Controller	___cxa_pure_virtual	setPOWER(IO80211SkywalkInterface*, apple80211_power_data*)	MUST-OVERRIDE (pure); must succeed (turning Wi-Fi on/off)	set 19(POWER)
+413	0x0ce8	IO80211Controller	___cxa_pure_virtual	getCOUNTRY_CODE(IO80211SkywalkInterface*, apple80211_country_code_data*)	MUST-OVERRIDE (pure); recommended to succeed	get 51(COUNTRY_CODE)
+414	0x0cf0	IO80211Controller	___cxa_pure_virtual	setCOUNTRY_CODE(IO80211SkywalkInterface*, apple80211_country_code_data*)	MUST-OVERRIDE (pure); recommended to succeed (WCL sets it after firmware load)	set 51(COUNTRY_CODE)
+415	0x0cf8	IO80211Controller	___cxa_pure_virtual	setGET_DEBUG_INFO(IO80211SkywalkInterface*, apple80211_debug_command*)	MUST-OVERRIDE (pure); may return kIOReturnUnsupported	set 157(GET_DEBUG_INFO)
+416	0x0d00	IO80211Controller	__ZN17IO80211Controller18getPLATFORM_CONFIGEP23IO80211SkywalkInterfaceP26apple80211_platform_config	getPLATFORM_CONFIG(IO80211SkywalkInterface*, apple80211_platform_config*)	optional: base returns an error, WCL tolerates it	get 534(PLATFORM_CONFIG)
+417	0x0d08	IO80211Controller	__ZN17IO80211Controller22enableVirtualInterfaceEP23IO80211VirtualInterface	enableVirtualInterface(IO80211VirtualInterface*)	inherit	
+418	0x0d10	IO80211Controller	__ZN17IO80211Controller23disableVirtualInterfaceEP23IO80211VirtualInterface	disableVirtualInterface(IO80211VirtualInterface*)	inherit	
+419	0x0d18	IO80211Controller	__ZN17IO80211Controller27requiresExplicitMBufReleaseEv	requiresExplicitMBufRelease()	inherit	
+420	0x0d20	IO80211Controller	__ZN17IO80211Controller15flowIdSupportedEv	flowIdSupported()	inherit	
+421	0x0d28	IO80211Controller	__ZN17IO80211Controller16requestFlowQueueEPK14FlowIdMetadata	requestFlowQueue(FlowIdMetadata const*)	inherit	
+422	0x0d30	IO80211Controller	__ZN17IO80211Controller16releaseFlowQueueEP16IO80211FlowQueue	releaseFlowQueue(IO80211FlowQueue*)	inherit	
+423	0x0d38	IO80211Controller	__ZN17IO80211Controller11getLogPipesEPP6CCPipeS2_S2_	getLogPipes(CCPipe**, CCPipe**, CCPipe**)	inherit	
+424	0x0d40	IO80211Controller	___cxa_pure_virtual	getLogger() const	MUST-OVERRIDE (pure); must return a real CCLogStream (NULL makes IO80211Controller::start fail)	
+425	0x0d48	IO80211Controller	__ZN17IO80211Controller28enableFeatureForLoggingFlagsEy	enableFeatureForLoggingFlags(unsigned long long)	inherit	
+426	0x0d50	IO80211Controller	__ZN17IO80211Controller26requestQueueSizeAndTimeoutEPtS0_	requestQueueSizeAndTimeout(unsigned short*, unsigned short*)	inherit	
+427	0x0d58	IO80211Controller	__ZN17IO80211Controller24enablePacketTimestampingEv	enablePacketTimestamping()	inherit	
+428	0x0d60	IO80211Controller	__ZN17IO80211Controller25disablePacketTimestampingEv	disablePacketTimestamping()	inherit	
+429	0x0d68	IO80211Controller	__ZN17IO80211Controller18getPacketTSCounterEv	getPacketTSCounter()	inherit	
+430	0x0d70	IO80211Controller	__ZN17IO80211Controller16getDriverTextLogEv	getDriverTextLog()	inherit	
+431	0x0d78	IO80211Controller	__ZN17IO80211Controller21selfDiagnosticsReportEiPKcj	selfDiagnosticsReport(int, char const*, unsigned int)	inherit	
+432	0x0d80	IO80211Controller	___cxa_pure_virtual	getFaultReporterFromDriver()	MUST-OVERRIDE (pure); must return a real CCFaultReporter (NULL panics in IO80211Controller::start)	
+433	0x0d88	IO80211Controller	__ZN17IO80211Controller25allocIO80211RecursiveLockEv	allocIO80211RecursiveLock()	inherit	
+434	0x0d90	IO80211Controller	__ZN17IO80211Controller17getDataQueueDepthEP8OSObject	getDataQueueDepth(OSObject*)	inherit	
+435	0x0d98	IO80211Controller	__ZN17IO80211Controller23wasDynSARInFailSafeModeEv	wasDynSARInFailSafeMode()	inherit	
+436	0x0da0	IO80211Controller	__ZN17IO80211Controller26updateAdvisoryScoresIfNeedEv	updateAdvisoryScoresIfNeed()	inherit	
+437	0x0da8	IO80211Controller	__ZN17IO80211Controller18getAVCAdvisoryInfoEP27IO80211InterfaceAVCAdvisory	getAVCAdvisoryInfo(IO80211InterfaceAVCAdvisory*)	inherit	
+438	0x0db0	IO80211Controller	__ZN17IO80211Controller26getActionFramePoolCapacityEv	getActionFramePoolCapacity()	inherit	
+439	0x0db8	IO80211Controller	__ZN17IO80211Controller13getPostOfficeEv	getPostOffice()	inherit	
+440	0x0dc0	IO80211Controller	__ZN17IO80211Controller16CreatePostOfficeEv	CreatePostOffice()	inherit	
+441	0x0dc8	IO80211Controller	__ZN17IO80211Controller15attachInterfaceEP8OSObjectP9IOService	attachInterface(OSObject*, IOService*)	inherit	
+442	0x0dd0	IO80211Controller	__ZN17IO80211Controller15detachInterfaceEP8OSObjectb	detachInterface(OSObject*, bool)	inherit	
+443	0x0dd8	IO80211Controller	__ZN17IO80211Controller22createVirtualInterfaceEP10ether_addrj	createVirtualInterface(ether_addr*, unsigned int)	optional: leave inherited, nothing in the family calls it for STA-only drivers	
+444	0x0de0	IO80211Controller	__ZN17IO80211Controller22attachVirtualInterfaceEPP23IO80211VirtualInterfaceP10ether_addrjb	attachVirtualInterface(IO80211VirtualInterface**, ether_addr*, unsigned int, bool)	inherit	
+445	0x0de8	IO80211Controller	__ZN17IO80211Controller22detachVirtualInterfaceEP23IO80211VirtualInterfaceb	detachVirtualInterface(IO80211VirtualInterface*, bool)	inherit	
+446	0x0df0	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller0Ev	_RESERVEDIO80211Controller0()	reserved: never override	
+447	0x0df8	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller1Ev	_RESERVEDIO80211Controller1()	reserved: never override	
+448	0x0e00	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller2Ev	_RESERVEDIO80211Controller2()	reserved: never override	
+449	0x0e08	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller3Ev	_RESERVEDIO80211Controller3()	reserved: never override	
+450	0x0e10	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller4Ev	_RESERVEDIO80211Controller4()	reserved: never override	
+451	0x0e18	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller5Ev	_RESERVEDIO80211Controller5()	reserved: never override	
+452	0x0e20	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller6Ev	_RESERVEDIO80211Controller6()	reserved: never override	
+453	0x0e28	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller7Ev	_RESERVEDIO80211Controller7()	reserved: never override	
+454	0x0e30	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller8Ev	_RESERVEDIO80211Controller8()	reserved: never override	
+455	0x0e38	IO80211Controller	__ZN17IO80211Controller27_RESERVEDIO80211Controller9Ev	_RESERVEDIO80211Controller9()	reserved: never override	
+456	0x0e40	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller10Ev	_RESERVEDIO80211Controller10()	reserved: never override	
+457	0x0e48	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller11Ev	_RESERVEDIO80211Controller11()	reserved: never override	
+458	0x0e50	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller12Ev	_RESERVEDIO80211Controller12()	reserved: never override	
+459	0x0e58	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller13Ev	_RESERVEDIO80211Controller13()	reserved: never override	
+460	0x0e60	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller14Ev	_RESERVEDIO80211Controller14()	reserved: never override	
+461	0x0e68	IO80211Controller	__ZN17IO80211Controller28_RESERVEDIO80211Controller15Ev	_RESERVEDIO80211Controller15()	reserved: never override	
+462	0x0e70	IO80211Controller	__ZN17IO80211Controller16setMulticastListEPK10ether_addrj	setMulticastList(ether_addr const*, unsigned int)	recommended: program the multicast filter (or accept all)	
+463	0x0e78	IO80211Controller	__ZN17IO80211Controller23getTotalRxUnicastFramesER24apple80211_tracker_stats	getTotalRxUnicastFrames(apple80211_tracker_stats&)	inherit	
+464	0x0e80	IO80211Controller	__ZN17IO80211Controller34reportsPerInterfacePeerCacheLimitsEv	reportsPerInterfacePeerCacheLimits()	inherit	

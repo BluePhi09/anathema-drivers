@@ -5,6 +5,7 @@
 typedef uint64_t IOPMDriverAssertionID;
 typedef uint64_t IOPMDriverAssertionType;
 typedef uint32_t IOPMDriverAssertionLevel;
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOInterrupts.h>
 #include <IOKit/IOInterruptController.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -159,6 +160,7 @@ public:
 class AnathemaPlatform : public IOACPIPlatformExpert {
     OSDeclareDefaultStructors(AnathemaPlatform);
 public:
+    void startNVRAM(void);        // nvram.cpp
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;
@@ -211,6 +213,18 @@ private:
     void     startCPUs();
     void     publishNamespace();
     IOReturn resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector);
+};
+
+// The PCI I/O port space, as AnathemaPCIRoot::ioDeviceMemory gives it to IOPCIFamily (see pci.cpp).
+class AnathemaIOSpace : public IOGeneralMemoryDescriptor {
+    OSDeclareDefaultStructors(AnathemaIOSpace);
+public:
+    static AnathemaIOSpace *create(void);
+    virtual IOMemoryMap *makeMapping(IOMemoryDescriptor *owner, task_t intoTask, IOVirtualAddress atAddress,
+                                     IOOptionBits options, IOByteCount offset, IOByteCount length) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn doMap(vm_map_t addressMap, IOVirtualAddress *atAddress, IOOptionBits options,
+                           IOByteCount sourceOffset = 0, IOByteCount length = 0) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn doUnmap(vm_map_t addressMap, IOVirtualAddress logical, IOByteCount length) APPLE_KEXT_OVERRIDE;
 };
 
 class AnathemaPCIRoot : public IOPCIHostBridge {

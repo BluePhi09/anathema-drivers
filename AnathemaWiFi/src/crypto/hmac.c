@@ -1,0 +1,81 @@
+/*	$OpenBSD: hmac.c,v 1.4 2016/09/19 18:09:40 tedu Exp $	*/
+
+/*-
+ * Copyright (c) 2008 Damien Bergamini <damien.bergamini@free.fr>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * This code implements the HMAC algorithm described in RFC 2104 using
+ * the MD5, SHA1 and SHA-256 hash functions.
+ */
+
+#include "obsd_compat.h"
+#include "sha1.h"
+#include "hmac.h"
+
+void
+HMAC_SHA1_Init(HMAC_SHA1_CTX *ctx, const u_int8_t *key, u_int key_len)
+{
+	u_int8_t k_ipad[SHA1_BLOCK_LENGTH];
+	int i;
+
+	if (key_len > SHA1_BLOCK_LENGTH) {
+		SHA1Init(&ctx->ctx);
+		SHA1Update(&ctx->ctx, key, key_len);
+		SHA1Final(ctx->key, &ctx->ctx);
+		ctx->key_len = SHA1_DIGEST_LENGTH;
+	} else {
+		bcopy(key, ctx->key, key_len);
+		ctx->key_len = key_len;
+	}
+
+	bzero(k_ipad, SHA1_BLOCK_LENGTH);
+	memcpy(k_ipad, ctx->key, ctx->key_len);
+	for (i = 0; i < SHA1_BLOCK_LENGTH; i++)
+		k_ipad[i] ^= 0x36;
+
+	SHA1Init(&ctx->ctx);
+	SHA1Update(&ctx->ctx, k_ipad, SHA1_BLOCK_LENGTH);
+
+	explicit_bzero(k_ipad, sizeof k_ipad);
+}
+
+void
+HMAC_SHA1_Update(HMAC_SHA1_CTX *ctx, const u_int8_t *data, u_int len)
+{
+	SHA1Update(&ctx->ctx, data, len);
+}
+
+void
+HMAC_SHA1_Final(u_int8_t digest[SHA1_DIGEST_LENGTH], HMAC_SHA1_CTX *ctx)
+{
+	u_int8_t k_opad[SHA1_BLOCK_LENGTH];
+	int i;
+
+	SHA1Final(digest, &ctx->ctx);
+
+	bzero(k_opad, SHA1_BLOCK_LENGTH);
+	memcpy(k_opad, ctx->key, ctx->key_len);
+	for (i = 0; i < SHA1_BLOCK_LENGTH; i++)
+		k_opad[i] ^= 0x5c;
+
+	SHA1Init(&ctx->ctx);
+	SHA1Update(&ctx->ctx, k_opad, SHA1_BLOCK_LENGTH);
+	SHA1Update(&ctx->ctx, digest, SHA1_DIGEST_LENGTH);
+	SHA1Final(digest, &ctx->ctx);
+
+	explicit_bzero(k_opad, sizeof k_opad);
+}
+

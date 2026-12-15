@@ -1,0 +1,229 @@
+/*
+ * wifi_backend.h: the narrow interface between a macOS Wi-Fi front end and a chip backend.
+ *
+ * Written by the anathema-wifi intel team from scratch. It contains nothing derived from Apple material: no Apple
+ * class, type or constant appears here, and nothing in it describes IO80211Family. A front end (our Ethernet-style
+ * AnathemaWiFi, or the clean team's IO80211 front end) owns the IOService that matched the PCI device; it creates a
+ * backend for that device, hands it a client object for callbacks, and drives it through the calls below.
+ *
+ * Rules (stable: add, don't break):
+ *  - All calls are made from thread context (never from a primary interrupt handler). Calls that talk to the
+ *    firmware may block for up to a few hundred milliseconds; they say so below. tx() never blocks.
+ *  - Callbacks (WiFiBackendClient) come from the backend's own threads (its work loop or its control thread).
+ *    They must not call back into a blocking backend call; tx() and the getters are fine.
+ *  - Frames crossing this interface are Ethernet II frames (dst, src, ethertype, payload), as a FullMAC chip would
+ *    present them. The backend does 802.11 framing, association and (by default) the WPA2-PSK 4-way handshake.
+ *    A front end that runs its own supplicant sets kJoinExternalSupplicant and gets the EAPOL frames (ethertype
+ *    0x888e) through wifiRxPacket(), sends its replies with tx(), and installs keys with setKey().
+ *  - Return codes are 0 for success or a negative errno-style value (kWiFiErr*).
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+#ifndef ANX_WIFI_BACKEND_H
+#define ANX_WIFI_BACKEND_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+namespace anxwifi {
+
+enum : int {
+	kWiFiOK = 0,
+	kWiFiErrIO = -5,          /* the device or its firmware failed */
+	kWiFiErrNoMem = -12,
+	kWiFiErrBusy = -16,       /* another operation (scan, join) is in progress, or the TX ring is full */
+	kWiFiErrInval = -22,
+	kWiFiErrNotUp = -50,      /* powerOn() has not succeeded */
+	kWiFiErrNotFound = -2,    /* join: no such network seen */
+	kWiFiErrTimeout = -60,
+	kWiFiErrAuth = -13,       /* authentication, association or key agreement refused */
+	kWiFiErrUnsupported = -45,
+};
+
+enum { kWiFiMaxSSID = 32, kWiFiMaxPassphrase = 63, kWiFiPMKLen = 32, kWiFiMaxScanChannels = 64 };
+
+/* security of a network (bit mask in scan results, one value in JoinParams) */
+enum WiFiSecurity : uint32_t {
+	kWiFiSecOpen = 0,
+	kWiFiSecWEP = 1u << 0,        /* reported in scans only; join() refuses it */
+	kWiFiSecWPAPSK = 1u << 1,     /* reported in scans only (WPA1/TKIP) */
+	kWiFiSecWPA2PSK = 1u << 2,    /* RSN, AKM PSK, CCMP */
+	kWiFiSecWPA2Enterprise = 1u << 3, /* RSN, AKM 802.1X: needs kJoinExternalSupplicant */
+	kWiFiSecWPA3SAE = 1u << 4,    /* reported in scans only for now */
+};
+
+enum WiFiBand : uint8_t { kWiFiBand2GHz = 0, kWiFiBand5GHz = 1, kWiFiBand6GHz = 2 };
+
+struct WiFiCapabilities {
+	uint8_t mac[6];               /* the permanent address from the NVM / OTP */
+	uint8_t bands;                /* bit per WiFiBand */
+	uint8_t reserved0;
+	uint32_t securities;          /* WiFiSecurity bits join() accepts */
+	uint32_t flags;               /* kCap* */
+	uint16_t maxScanSSIDs;
+	uint16_t reserved1;
+	char chip[48];                /* e.g. "Intel Wi-Fi 6 AX200" */
+	char firmware[64];            /* firmware name/version string */
+};
+enum : uint32_t {
+	kCapHardwareCrypto = 1u << 0,   /* CCMP runs in the device */
+	kCapInternalSupplicant = 1u << 1, /* the backend can do WPA2-PSK itself */
+	kCapExternalSupplicant = 1u << 2, /* EAPOL can be passed to the front end */
+};
+
+struct WiFiScanRequest {
+	uint8_t ssid[kWiFiMaxSSID];   /* directed scan for this SSID when ssidLen > 0 (else broadcast) */
+	uint8_t ssidLen;
+	uint8_t nChannels;            /* 0: every channel the device allows */
+	uint8_t channels[kWiFiMaxScanChannels]; /* IEEE channel numbers (1-14 2.4 GHz, 36-177 5 GHz) */
+	uint8_t passive;              /* 1: no probe requests */
+};
+
+struct WiFiScanResult {
+	uint8_t bssid[6];
+	uint8_t ssid[kWiFiMaxSSID];
+	uint8_t ssidLen;
+	uint8_t channel;
+	uint8_t band;                 /* WiFiBand */
+	int8_t rssi;                  /* dBm */
+	int8_t noise;                 /* dBm, 0 if unknown */
+	uint8_t reserved;
+	uint16_t capability;          /* the 802.11 capability field */
+	uint16_t beaconInterval;      /* TU */
+	uint32_t security;            /* WiFiSecurity bits */
+	uint64_t tsf;
+	const uint8_t *ies;           /* the information elements of the beacon/probe response; valid during the call */
+	uint16_t iesLen;
+	uint16_t reserved2;
+};
+
+struct WiFiJoinParams {
+	uint8_t ssid[kWiFiMaxSSID];
+	uint8_t ssidLen;
+	uint8_t bssid[6];             /* all zero: any BSS with this SSID (the strongest from the last scan) */
+	uint8_t channel;              /* 0: from the scan */
+	uint32_t security;            /* one WiFiSecurity value */
+	char passphrase[kWiFiMaxPassphrase + 1]; /* WPA2-PSK: 8..63 characters, NUL-terminated, or ... */
+	uint8_t pmk[kWiFiPMKLen];     /* ... the PMK itself when hasPMK */
+	uint8_t hasPMK;
+	uint8_t reserved[3];
+	uint32_t flags;               /* kJoin* */
+	const uint8_t *extraIEs;      /* appended to the association request (e.g. the front end's own RSN IE);
+	                               * join() copies them (up to 256 bytes), so the buffer need not outlive the call */
+	uint16_t extraIEsLen;
+};
+enum : uint32_t {
+	kJoinExternalSupplicant = 1u << 0, /* the front end does the key agreement (EAPOL up, setKey down) */
+};
+
+enum WiFiLinkState : uint32_t {
+	kLinkDown = 0,
+	kLinkAssociating = 1,         /* authenticating / associating */
+	kLinkKeying = 2,              /* associated, waiting for the key agreement */
+	kLinkUp = 3,                  /* the port is open: data flows */
+};
+
+struct WiFiLinkInfo {
+	uint32_t state;               /* WiFiLinkState */
+	uint8_t bssid[6];
+	uint8_t ssid[kWiFiMaxSSID];
+	uint8_t ssidLen;
+	uint8_t channel;
+	uint8_t band;
+	int8_t rssi;
+	int8_t noise;
+	uint8_t reserved;
+	uint16_t aid;
+	uint32_t security;
+	uint32_t txRateKbps;
+	uint32_t rxRateKbps;
+};
+
+struct WiFiKey {
+	uint8_t pairwise;             /* 1: pairwise (TK), 0: group (GTK) */
+	uint8_t index;                /* key id 0..3 */
+	uint8_t cipher;               /* kCipherCCMP */
+	uint8_t keyLen;               /* 16 for CCMP */
+	uint8_t key[32];
+	uint8_t rsc[8];               /* receive sequence counter, little endian (group keys) */
+	uint8_t addr[6];              /* the peer, for a pairwise key */
+};
+enum : uint8_t { kCipherNone = 0, kCipherCCMP = 2 };
+
+struct WiFiStats {
+	uint64_t txPackets, txBytes, txErrors;
+	uint64_t rxPackets, rxBytes, rxErrors, rxDropped;
+	uint64_t beacons;
+	int8_t rssi;                  /* last known, dBm */
+	int8_t noise;
+	uint8_t reserved[6];
+};
+
+/* Implemented by the front end. */
+class WiFiBackendClient {
+public:
+	virtual void wifiScanResult(const WiFiScanResult &r) = 0;
+	virtual void wifiScanDone(int status) = 0;                /* 0, or kWiFiErr* when aborted/failed */
+	/* every change of WiFiLinkState; reason is the 802.11 reason/status code (> 0), 0, or a kWiFiErr* code (< 0)
+	 * when a join() failed (not found, authentication/association refused or timed out, wrong passphrase) */
+	virtual void wifiLinkChanged(uint32_t state, int reason) = 0;
+	/* an Ethernet II frame for the host stack (and EAPOL with kJoinExternalSupplicant) */
+	virtual void wifiRxPacket(const uint8_t *frame, size_t len) = 0;
+	/* the backend has stopped (firmware error, device gone); everything must be redone from powerOn() */
+	virtual void wifiFatalError(int code) { (void)code; }
+protected:
+	virtual ~WiFiBackendClient() {}
+public:
+	/* (1.3) tx() said kWiFiErrBusy (the TX ring was full) and there is room again: the front end restarts its
+	 * output queue. Called from the backend's interrupt path; may come without a preceding Busy. */
+	virtual void wifiTxSpace() {}
+};
+
+class WiFiBackend {
+public:
+	virtual ~WiFiBackend() {}
+
+	/* boot the firmware and read the NVM. Blocks (up to ~2 s). */
+	virtual int powerOn() = 0;
+	/* stop the device; drops the link without callbacks. Blocks briefly. */
+	virtual void powerOff() = 0;
+	virtual bool isPoweredOn() const = 0;
+	virtual void getCapabilities(WiFiCapabilities *caps) const = 0;
+
+	/* results arrive through wifiScanResult(), then one wifiScanDone(). Returns at once. */
+	virtual int startScan(const WiFiScanRequest &req) = 0;
+	virtual int abortScan() = 0;
+
+	/* starts associating; progress through wifiLinkChanged(). Returns at once (kWiFiErrBusy if busy). */
+	virtual int join(const WiFiJoinParams &p) = 0;
+	/* leaves the network (deauthentication with REASON) and reports kLinkDown. Returns at once. */
+	virtual int disconnect(uint16_t reason) = 0;
+	/* install a key (kJoinExternalSupplicant only; the internal supplicant installs its own). May block. */
+	virtual int setKey(const WiFiKey &k) = 0;
+
+	/* queue one Ethernet II frame for transmission. Never blocks: kWiFiErrBusy when full, kWiFiErrNotUp when the
+	 * port is not open (EAPOL may be sent from kLinkKeying). */
+	virtual int tx(const void *frame, size_t len) = 0;
+
+	virtual void getLinkInfo(WiFiLinkInfo *info) const = 0;
+	virtual void getStats(WiFiStats *stats) const = 0;
+
+	/* (1.2) the station address, e.g. a random locally administered one. Call only while not associated (no
+	 * join or scan in progress): kWiFiErrBusy otherwise; kWiFiErrInval for a group address. All zero restores
+	 * the device's own address. It applies to the following scans and joins (frame headers, the firmware's
+	 * MAC context, the 4-way handshake), survives powerOff()/powerOn(), and is what getCapabilities() reports
+	 * from then on. The front end updates the network interface's own address itself. */
+	virtual int setMacAddress(const uint8_t mac[6]) { (void)mac; return kWiFiErrUnsupported; }
+};
+
+} /* namespace anxwifi */
+
+/*
+ * Backend factories. OWNER is the front end's IOService (it owns the work loop and interrupt sources the backend
+ * creates); PCI is the matched IOPCIDevice (passed as void * so this header needs no IOKit include). Returns NULL
+ * when the device is not supported. Delete the backend with `delete` after powerOff().
+ */
+class IOService;
+anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
+
+#endif /* ANX_WIFI_BACKEND_H */
