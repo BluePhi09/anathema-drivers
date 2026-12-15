@@ -4,8 +4,8 @@
  * Copyright (C) 2013-2015 Intel Mobile Communications GmbH
  * Copyright (C) 2016-2017 Intel Deutschland GmbH
  *
- * Anathema: register offsets, command ids and firmware structure layouts for the 22000-family (AX200, "cc-a0")
- * PCIe transport and the iwlwifi-cc-a0-77 firmware API, collected from Linux 7.3.8
+ * Anathema: register offsets, command ids and firmware structure layouts for the 22000-family (AX200, "cc-a0";
+ * AX201/AX101/AX203, "Qu/QuZ-hr-b0") PCIe transport and the -77 firmware API, collected from Linux 7.3.8
  * drivers/net/wireless/intel/iwlwifi: iwl-csr.h, iwl-fh.h, iwl-prph.h, pcie/iwl-context-info.h, the pcie
  * internal.h (the TFD layout) and fw/api/{alive,binding,cmdhdr,coex,commands,config,datapath,filter,mac,nvm-reg,
  * phy-ctxt,power,rs,rx,scan,sta,system,time-event,tx,txq}.h, as the section comments below say. Those files
@@ -48,6 +48,31 @@
 #define CSR_HW_REV                      0x028
 #define CSR_UCODE_DRV_GP1_CLR           0x05c
 #define CSR_HW_RF_ID                    0x09c
+#define CSR_LTR_LONG_VAL_AD             0x0d4
+/* bring-up and stop (pcie/gen1_2/trans.c, trans-gen2.c) */
+#define CSR_GIO_REG                     0x03c
+#define CSR_GIO_REG_VAL_L0S_DISABLED            0x00000002
+#define CSR_GIO_CHICKEN_BITS            0x100
+#define CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX 0x00800000
+#define CSR_DBG_HPET_MEM_REG            0x240
+#define CSR_DBG_HPET_MEM_REG_VAL                0xffff0000
+#define CSR_HW_IF_CONFIG_REG_HAP_WAKE           0x00080000
+#define CSR_RESET_REG_FLAG_MASTER_DISABLED      0x00000100
+#define CSR_RESET_REG_FLAG_STOP_MASTER          0x00000200
+#define HPM_DEBUG                       0xa03440
+#define PERSISTENCE_BIT                         0x00001000
+#define PREG_PRPH_WPROT_22000           0xa04d00
+#define PREG_WFPM_ACCESS                        0x00001000
+#define HPM_HIPM_GEN_CFG                0xa03458
+#define HPM_HIPM_GEN_CFG_CR_PG_EN               0x00000001
+#define HPM_HIPM_GEN_CFG_CR_SLP_EN              0x00000002
+#define HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE        0x00000400
+#define RFH_GEN_STATUS                  0xa09808
+#define RXF_DMA_IDLE                            0x80000000
+#define RFH_RXF_DMA_CFG                 0xa09820
+#define CSR_LTR_LONG_VAL_AD_NO_SNOOP_REQ        0x80000000
+#define CSR_LTR_LONG_VAL_AD_SNOOP_REQ           0x00008000
+#define CSR_LTR_LONG_VAL_AD_SCALE_USEC          2
 #define CSR_MAC_SHADOW_REG_CTRL         0x0a8
 #define CSR_MAC_ADDR0_OTP               0x380
 #define CSR_MAC_ADDR1_OTP               0x384
@@ -74,6 +99,8 @@
 #define CSR_MSIX_IVAR(c)                (0x2890 + (c))
 #define MSIX_NON_AUTO_CLEAR_CAUSE       IWL_BIT(7)
 #define MSIX_FH_INT_CAUSES_Q0           IWL_BIT(0)
+#define MSIX_FH_INT_CAUSES_FH_ERR       IWL_BIT(21)
+#define MSIX_HW_INT_CAUSES_REG_CT_KILL  IWL_BIT(6)
 #define MSIX_HW_INT_CAUSES_REG_ALIVE    IWL_BIT(0)
 #define MSIX_HW_INT_CAUSES_REG_RF_KILL  IWL_BIT(7)
 #define MSIX_HW_INT_CAUSES_REG_SW_ERR   IWL_BIT(25)
@@ -91,6 +118,9 @@
 #define UREG_CHICK                      0xa05c00
 #define UREG_CHICK_MSIX_ENABLE          IWL_BIT(25)
 #define UREG_CPU_INIT_RUN               0xa05c44
+#define HPM_UMAC_LTR                    0xa03480        /* integrated (CNVi) parts: the boot-time LTR */
+#define HPM_MAC_LTR_CSR                 0xa0348c
+#define HPM_MAC_LRT_ENABLE_ALL          0xf
 /* iwl-fh.h: RX free-buffer write index (22000) */
 #define RFH_Q0_FRBDCB_WIDX_TRG          0x1c80
 #define FH_RSCSR_FRAME_SIZE_MSK         0x00003fff
@@ -140,6 +170,16 @@ struct iwl_tfh_tfd {
 	struct iwl_tfh_tb tbs[IWL_TFH_NUM_TBS];
 	uint32_t __pad;
 } IWL_PACKED;
+
+/* pcie tx-gen2.c: iwl_pcie_gen2_update_byte_tbl, before the AX210. A data queue's byte-count table has one le16 per
+ * TFD. Bits 0-11: the length of the 802.11 frame, the TX command's len (header and payload; not the command, its
+ * header or the padding), in dwords rounded up. Bits 12-15: the 64-byte chunks of the TFD itself (not of the frame)
+ * that are in use, minus one: 0 for up to 6 TBs. */
+static inline uint16_t iwl_gen2_bc_entry(uint32_t frameLen, uint32_t numTbs)
+{
+	uint32_t tfd = (uint32_t)sizeof(uint16_t) + numTbs * (uint32_t)sizeof(struct iwl_tfh_tb);
+	return (uint16_t)(((frameLen + 3) / 4) | (((tfd + 63) / 64 - 1) << 12));
+}
 
 /* struct iwl_rb_status */
 struct iwl_rb_status {
@@ -206,9 +246,16 @@ struct iwl_cmd_header_wide {
 #define REPLY_BEACON_FILTERING_CMD      0xd2
 #define MCAST_FILTER_CMD                0xd0
 #define MCC_UPDATE_CMD                  0xc8
+#define MCC_CHUB_UPDATE_CMD             0xc9    /* notification: the firmware found out the country */
+#define TEMP_REPORTING_THRESHOLDS_CMD   0x04    /* PHY_OPS_GROUP */
+#define CT_KILL_NOTIFICATION            0xfe    /* PHY_OPS_GROUP */
+#define CHANNEL_SWITCH_START_NOTIF      0xff    /* MAC_CONF_GROUP */
+#define IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW 74
 /* fw/api/nvm-reg.h (GPL-2.0 OR BSD-3-Clause) */
 #define MCC_SOURCE_OLD_FW               0
 #define MCC_SOURCE_GET_CURRENT          0x10
+#define MCC_SOURCE_WIFI                 5       /* from the beacons around */
+#define MCC_SOURCE_MCC_API              9       /* the user or the system said so */
 #define IWL_UCODE_TLV_API_WIFI_MCC_UPDATE 9
 struct iwl_mcc_update_cmd { uint16_t mcc; uint8_t source_id, reserved; uint32_t key; uint8_t reserved2[20]; }
     __attribute__((packed));                                                                          /* VER_2 */
@@ -225,6 +272,8 @@ static_assert(sizeof(iwl_mcc_update_resp_v4) == 20, "mcc update resp v4");
 /* fw/api/coex.h, system.h, power.h, scan.h (GPL-2.0 OR BSD-3-Clause) */
 #define BT_COEX_WIFI                    0x3
 #define SOC_CONFIG_CMD_FLAGS_DISCRETE   (1u << 0)
+#define SOC_CONFIG_CMD_FLAGS_LOW_LATENCY (1u << 1)
+#define SOC_FLAGS_LTR_APPLY_DELAY_MASK  0xc
 struct iwl_bt_coex_cmd { uint32_t mode; uint32_t enabled_modules; } __attribute__((packed));          /* VER_6 */
 struct iwl_soc_configuration_cmd { uint32_t flags; uint32_t latency; } __attribute__((packed));       /* VER_1/2 */
 struct iwl_device_power_cmd { uint16_t flags; uint16_t reserved; } __attribute__((packed));           /* VER_7 */
@@ -250,6 +299,7 @@ static_assert(sizeof(iwl_beacon_filter_cmd) == 60, "beacon filter v4");
 #define SESSION_PROTECTION_NOTIF        0xfb    /* MAC_CONF_GROUP */
 #define SCD_QUEUE_CONFIG_CMD            0x17    /* DATA_PATH_GROUP */
 #define SEC_KEY_CMD                     0x18    /* DATA_PATH_GROUP */
+#define RLC_CONFIG_CMD                  0x08    /* DATA_PATH_GROUP */
 #define TLC_MNG_CONFIG_CMD              0x0f    /* DATA_PATH_GROUP; cc-a0-77 has v4 */
 #define NVM_ACCESS_COMPLETE             0x00    /* REGULATORY_AND_NVM_GROUP */
 #define NVM_GET_INFO                    0x02    /* REGULATORY_AND_NVM_GROUP */
@@ -317,6 +367,18 @@ struct iwl_phy_context_cmd {
 	uint8_t secondary_ctrl_chnl_loc;
 	uint8_t reserved[3];
 } IWL_PACKED;
+/* RLC_CONFIG_CMD_API_S_VER_2 (fw/api/datapath.h): the receive chains of a PHY context, which on firmware that has this
+ * version are not in PHY_CONTEXT_CMD any more. rx_chain_info as in fw/api/phy-ctxt.h */
+#define PHY_RX_CHAIN_VALID_POS          1
+#define PHY_RX_CHAIN_CNT_POS            10
+#define PHY_RX_CHAIN_MIMO_CNT_POS       12
+struct iwl_rlc_config_cmd {
+	uint32_t phy_id;
+	uint32_t rx_chain_info, reserved;               /* struct iwl_rlc_properties */
+	uint32_t sad[4];                                /* struct iwl_sad_properties: antenna diversity, not used */
+	uint8_t flags, reserved2[3];
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_rlc_config_cmd) == 32, "RLC_CONFIG_CMD v2");
 #define MAX_MACS_IN_BINDING             3
 #define FW_CTXT_INVALID                 0xffffffffu
 struct iwl_binding_cmd {
@@ -331,6 +393,9 @@ struct iwl_binding_cmd {
 #define MAC_FILTER_ACCEPT_GRP           IWL_BIT(2)
 #define MAC_PROT_FLG_TGG_PROTECT        IWL_BIT(3)
 #define MAC_FLG_SHORT_SLOT              IWL_BIT(4)
+#define MAC_FLG_SHORT_PREAMBLE          IWL_BIT(5)
+#define NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED IWL_BIT(0)
+#define NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED IWL_BIT(1)
 struct iwl_ac_qos {
 	uint16_t cw_min;
 	uint16_t cw_max;
@@ -405,6 +470,14 @@ struct iwl_mvm_rm_sta_cmd {
 	uint8_t sta_id;
 	uint8_t reserved[3];
 } IWL_PACKED;
+
+#define STA_FLG_DRAIN_FLOW              (1 << 12)
+/* phy.h: struct temp_report_ths_cmd; empty, it hands CT-kill and TX backoff to the firmware */
+struct iwl_temp_report_ths_cmd {
+	uint32_t num_temps;
+	uint16_t thresholds[8];
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_temp_report_ths_cmd) == 20, "temp report thresholds");
 
 /* ---- fw/api/time-event.h */
 #define SESSION_PROTECT_CONF_ASSOC      0
@@ -495,6 +568,7 @@ struct iwl_tx_cmd_gen2 {
 	uint32_t rate_n_flags;
 } IWL_PACKED;
 /* rate_n_flags, version 2 (fw/api/rs.h) */
+#define RATE_MCS_ANT_POS                14
 #define RATE_MCS_ANT_A_MSK              (1u << 14)
 #define RATE_MCS_MOD_TYPE_CCK           (0u << 8)
 #define RATE_MCS_MOD_TYPE_LEGACY_OFDM   (1u << 8)
@@ -512,6 +586,7 @@ struct iwl_tx_cmd_gen2 {
 #define RX_MPDU_ENERGY_A_OFF            32
 #define RX_MPDU_ENERGY_B_OFF            33
 #define RX_MPDU_CHANNEL_OFF             34
+#define RX_MPDU_GP2_OFF                 36      /* the device's clock when the frame came, microseconds */
 #define IWL_RX_MPDU_MFLG2_PAD           0x20
 #define IWL_RX_MPDU_STATUS_CRC_OK       IWL_BIT(0)
 #define IWL_RX_MPDU_STATUS_OVERRUN_OK   IWL_BIT(1)
@@ -522,6 +597,8 @@ struct iwl_tx_cmd_gen2 {
 /* ---- fw/api/scan.h: SCAN_REQ_UMAC version 15 (struct iwl_scan_req_umac_v17, "_VER_17 - 14") */
 #define SCAN_TWO_LMACS                  2
 #define SCAN_MAX_NUM_CHANS_V3           67
+#define IWL_SCAN_MAX_OUT_OF_TIME        120     /* TU off the access point's channel at a time, and back on it */
+#define IWL_SCAN_SUSPEND_TIME           120
 #define PROBE_OPTION_MAX                20
 #define SCAN_SHORT_SSID_MAX_SIZE        8
 #define SCAN_BSSID_MAX_SIZE             16

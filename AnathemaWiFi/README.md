@@ -1,6 +1,7 @@
 # AnathemaWiFi
 
-Intel Wi-Fi 6 AX200 driver: the chip backend (`src/iwl`, `src/wpa`, `src/crypto`, interface in
+Intel Wi-Fi 6/6E driver (AX200, AX210; the integrated AX201/AX101/AX203 of 10th and 11th generation chipsets and the
+AX211/AX201/AX203/AX101 of 12th generation and later ones): the chip backend (`src/iwl`, `src/wpa`, `src/crypto`, interface in
 `include/wifi_backend.h`) and an Ethernet front end (`AnathemaWiFi.cpp`, `anx_sysctl.c`). The native macOS Wi-Fi
 front end on the same backend is `../AnxWiFi80211`; its [README](../AnxWiFi80211/README.md) covers both drivers:
 building, firmware, what was tested (QEMU only, emulated card) and the limits. Licences: THIRD_PARTY.md.

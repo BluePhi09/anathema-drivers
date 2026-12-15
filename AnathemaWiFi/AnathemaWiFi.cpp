@@ -38,6 +38,8 @@ int anx_ctl_power(int on);
 int anx_ctl_powered(void);
 int anx_ctl_mac(char *buf, size_t len);
 int anx_ctl_set_mac(const char *text);
+int anx_ctl_country(char *buf, size_t len);
+int anx_ctl_set_country(const char *text);
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
@@ -56,6 +58,7 @@ public:
 	void wifiLinkChanged(uint32_t state, int reason) override;
 	void wifiRxPacket(const uint8_t *frame, size_t len) override;
 	void wifiFatalError(int code) override;
+	void wifiRadioBlocked(int why) override;
 	void wifiTxSpace() override;
 };
 
@@ -76,12 +79,23 @@ public:
 	IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
 	IOReturn applyMac(void *mac, void *setLladdr);
 	int ctlSetMac(const char *text);
+	int ctlSetCountry(const char *text);
+	char country[3] = { '0', '0', 0 };   /* what the user said, "00": nobody did */
 	IOReturn setPromiscuousMode(bool active) override { return kIOReturnSuccess; }
 	IOReturn setMulticastMode(bool active) override { return kIOReturnSuccess; }
 	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override { return kIOReturnSuccess; }
 	IOReturn selectMedium(const IONetworkMedium *medium) override { setSelectedMedium(medium); return kIOReturnSuccess; }
 	const OSString *newVendorString() const override { return OSString::withCString("Intel"); }
-	const OSString *newModelString() const override { return OSString::withCString("Wi-Fi 6 AX200 (Anathema)"); }
+	/* the chip the backend found, e.g. "Wi-Fi 6 AX201 (Anathema)" (asked for in attachInterface, after caps) */
+	const OSString *newModelString() const override
+	{
+		char s[sizeof caps.chip + 16];
+		const char *c = caps.chip;
+		if (!strncmp(c, "Intel ", 6))
+			c += 6;
+		snprintf(s, sizeof s, "%s (Anathema)", *c ? c : "Wi-Fi");
+		return OSString::withCString(s);
+	}
 
 	void linkChanged(uint32_t state, int reason);
 	void rxPacket(const uint8_t *frame, size_t len);
@@ -90,6 +104,7 @@ public:
 	void setupExtSup();
 	void scanResult(const WiFiScanResult &r);
 	void fatalError(int code);
+	void radioBlocked(int why);
 	void txSpace()
 	{
 		txWakes++;
@@ -128,6 +143,8 @@ private:
 	uint32_t eapolHead = 0, eapolTail = 0;
 	volatile bool supReset = false;
 	uint8_t supAA[6] = {};
+	uint8_t supRsn[2 + 255];              /* that AP's RSN element, from the scan */
+	uint16_t supRsnLen = 0;
 	WiFiBackend *be = nullptr;
 	AnxWiFiClient client;
 	WiFiCapabilities caps{};
@@ -142,7 +159,7 @@ private:
 	uint64_t joinStarted = 0;
 	uint8_t txBuf[2048];
 	/* the networks seen (every scan result and beacon the backend reports), for net.anxwifi.scan */
-	struct Seen { WiFiScanResult r; uint64_t at; bool valid; };
+	struct Seen { WiFiScanResult r; uint64_t at; bool valid; uint8_t rsn[2 + 255]; uint16_t rsnLen; };
 	static constexpr int kMaxSeen = 32;
 	Seen seen[kMaxSeen] = {};
 	IOLock *seenLock = nullptr;
@@ -160,6 +177,7 @@ void AnxWiFiClient::wifiScanDone(int status) { ctl->scanDone(status); }
 void AnxWiFiClient::wifiLinkChanged(uint32_t state, int reason) { ctl->linkChanged(state, reason); }
 void AnxWiFiClient::wifiRxPacket(const uint8_t *frame, size_t len) { ctl->rxPacket(frame, len); }
 void AnxWiFiClient::wifiFatalError(int code) { ctl->fatalError(code); }
+void AnxWiFiClient::wifiRadioBlocked(int why) { ctl->radioBlocked(why); }
 void AnxWiFiClient::wifiTxSpace() { ctl->txSpace(); }
 
 bool AnathemaWiFi::createWorkLoop()
@@ -198,8 +216,17 @@ bool AnathemaWiFi::start(IOService *provider)
 	}
 	/* the firmware is booted here so the MAC address is known before the interface is attached */
 	{
+		/* the country, if the user gave it: the card starts with its radio rules (else the strictest, the world's) */
+		char cc[8] = {};
+		if (PE_parse_boot_argn("anxwifi_country", cc, sizeof cc - 1) && cc[0] && ctlSetCountry(cc))
+			LOG("anxwifi_country=%s: not two letters (\"00\" for none)", cc);
+	}
+	{
 		int r = be->powerOn();
-		if (r) {
+		if (r == kWiFiErrRadioOff) {
+			/* the machine's radio switch is off: come up without a link; radioBlocked(0) starts the card */
+			LOG("the radio is switched off");
+		} else if (r) {
 			LOG("power on failed (%d)", r);
 			goto fail;
 		}
@@ -365,7 +392,9 @@ void AnathemaWiFi::joinTick(IOTimerEventSource *t)
 		recovering = false;
 		recoveries++;
 		int r = be->powerOn();
-		LOG("restart after the firmware error: power on %d (restart %u)", r, recoveries);
+		LOG("restart of the card: power on %d (restart %u)", r, recoveries);
+		if (r == kWiFiErrRadioOff)
+			return;                         /* radioBlocked(0) comes when it may */
 		if (r) {
 			if (++restartFails < 5) {
 				recovering = true;
@@ -418,8 +447,19 @@ void AnathemaWiFi::linkChanged(uint32_t state, int reason)
 		/* a new key agreement with this AP: the supplicant starts over (on our work loop, before the next frame) */
 		WiFiLinkInfo li;
 		be->getLinkInfo(&li);
-		memcpy(supAA, li.bssid, 6);
+		uint8_t rsn[sizeof supRsn];
+		uint16_t rsnLen = 0;
+		IOLockLock(seenLock);
+		for (int i = 0; i < kMaxSeen; i++)
+			if (seen[i].valid && !memcmp(seen[i].r.bssid, li.bssid, 6)) {
+				rsnLen = seen[i].rsnLen;
+				memcpy(rsn, seen[i].rsn, rsnLen);
+			}
+		IOLockUnlock(seenLock);
 		IOLockLock(eapolLock);
+		memcpy(supAA, li.bssid, 6);
+		memcpy(supRsn, rsn, rsnLen);
+		supRsnLen = rsnLen;
 		eapolHead = eapolTail = 0;
 		supReset = true;
 		IOLockUnlock(eapolLock);
@@ -598,6 +638,28 @@ int AnathemaWiFi::ctlSetMac(const char *text)
 
 extern "C" int anx_ctl_set_mac(const char *text) { return gAnxCtl ? gAnxCtl->ctlSetMac(text) : 6; }
 
+/* two letters (any case), or "00": the world domain. A backend without countries takes it as nothing */
+int AnathemaWiFi::ctlSetCountry(const char *text)
+{
+	char cc[2] = { text[0], text[0] ? text[1] : (char)0 };
+	for (char &c : cc)
+		if (c >= 'a' && c <= 'z')
+			c = (char)(c - 32);
+	bool world = cc[0] == '0' && cc[1] == '0';
+	if ((!world && (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z')) || (text[2] && text[2] != '\n'))
+		return 22;
+	int r = be ? be->setCountry(cc) : kWiFiOK;
+	if (r && r != kWiFiErrUnsupported)
+		return 22;
+	country[0] = cc[0];
+	country[1] = cc[1];
+	LOG("country %c%c%s", cc[0], cc[1], r == kWiFiErrUnsupported ? " (this card's driver has no country rules)" : "");
+	return 0;
+}
+
+extern "C" int anx_ctl_set_country(const char *text) { return gAnxCtl ? gAnxCtl->ctlSetCountry(text) : 6; }
+extern "C" int anx_ctl_country(char *buf, size_t len) { return snprintf(buf, len, "%s", gAnxCtl ? gAnxCtl->country : "00"); }
+
 extern "C" int anx_ctl_mac(char *buf, size_t len)
 {
 	if (!gAnxCtl)
@@ -632,6 +694,13 @@ void AnathemaWiFi::scanResult(const WiFiScanResult &r)
 	seen[slot].r = r;
 	seen[slot].r.ies = nullptr;
 	seen[slot].r.iesLen = 0;
+	seen[slot].rsnLen = 0;
+	for (uint32_t i = 0; r.ies && i + 2 <= r.iesLen && i + 2 + r.ies[i + 1] <= r.iesLen; i += 2 + r.ies[i + 1])
+		if (r.ies[i] == 48) {
+			seen[slot].rsnLen = (uint16_t)(2 + r.ies[i + 1]);
+			memcpy(seen[slot].rsn, r.ies + i, seen[slot].rsnLen);
+			break;
+		}
 	seen[slot].at = now;
 	seen[slot].valid = true;
 	IOLockUnlock(seenLock);
@@ -801,7 +870,9 @@ void AnathemaWiFi::eapolTick(IOTimerEventSource *)
 		IOLockUnlock(eapolLock);
 		if (reset) {
 			read_random(sup.snonce, sizeof sup.snonce);
-			anx_wpa_reset(&sup, supAA);
+			IOLockLock(eapolLock);
+			anx_wpa_reset(&sup, supAA, supRsn, supRsnLen);
+			IOLockUnlock(eapolLock);
 		}
 		if (!have)
 			return;
@@ -811,6 +882,10 @@ void AnathemaWiFi::eapolTick(IOTimerEventSource *)
 		LOG("external supplicant: EAPOL-Key in (%u bytes), events 0x%x", f.len - 14, ev);
 		if (ev & ANX_WPA_EV_BAD_MIC)
 			LOG("external supplicant: bad MIC (wrong passphrase?)");
+		if (ev & ANX_WPA_EV_BAD_IE) {
+			LOG("external supplicant: message 3 does not repeat the RSN element of the AP's beacon: leaving");
+			be->disconnect(ANX_WPA_REASON_IE_DIFFERS);
+		}
 		if (ev & ANX_WPA_EV_SEND) {
 			memcpy(out, sup.aa, 6);
 			memcpy(out + 6, sup.spa, 6);
@@ -887,6 +962,19 @@ int AnathemaWiFi::ctlPower(int on)
 extern "C" int anx_ctl_power(int on) { return gAnxCtl ? gAnxCtl->ctlPower(on) : -1; }
 
 extern "C" int anx_ctl_powered(void) { return gAnxCtl && gAnxCtl->ctlPowered() ? 1 : 0; }
+
+/* the radio switch, or a card that is too hot (from the backend's control thread): it is stopped and says when it may
+ * start again; then as after a firmware error */
+void AnathemaWiFi::radioBlocked(int why)
+{
+	LOG("radio %s", why == kRadioFree ? "free again" : why == kRadioTooHot ? "off: the card is too hot" : "switched off");
+	if (why != kRadioFree) {
+		linkChanged(kLinkDown, kWiFiErrRadioOff);
+		return;
+	}
+	recovering = true;
+	joinTimer->setTimeoutMS(500);
+}
 
 /* the backend stopped after a firmware error (from its control thread): drop the link, restart from joinTick */
 void AnathemaWiFi::fatalError(int code)

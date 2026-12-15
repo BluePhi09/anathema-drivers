@@ -1,12 +1,16 @@
 /*
- * The Intel backend of the Anathema Wi-Fi driver: Wi-Fi 6 AX200 ("cc-a0", 22000 family) on macOS, behind the
- * narrow interface in include/wifi_backend.h.
+ * The Intel backend of the Anathema Wi-Fi driver: the 22000 family on macOS (Wi-Fi 6 AX200, "cc-a0", discrete;
+ * and the CNVi parts on Qu/QuZ with the HR radio: AX201, AX101, AX203, "Qu-b0/Qu-c0/QuZ-a0-hr-b0"), behind the
+ * narrow interface in include/wifi_backend.h. Which device ids, which firmware file, and what differs between
+ * discrete and integrated: iwl_devices.c. The AX210 generation (AX210, AX211, and So/Ma platforms) runs through the
+ * same code with another boot and other ring formats: where it branches on `gen3`, see gen3/IwlGen3.inc, and on `mld`
+ * (firmware with newer station commands), gen3/IwlMld.inc.
  *
  * Layers:
  *  - PCIe transport (gen2, context-info boot, one RX queue, the command queue and one data queue, MSI-X): the
  *    sequence and register use follow Linux iwlwifi pcie/ctxt-info.c and pcie/gen1_2/{trans,trans-gen2,rx,
  *    tx-gen2}.c (GPL-2.0 OR BSD-3-Clause, used under BSD-3-Clause); the code is written for IOKit.
- *  - firmware operation (what Linux's iwlmvm does with the cc-a0-77 firmware: the unified init, NVM_GET_INFO,
+ *  - firmware operation (what Linux's iwlmvm does with the -77 firmware, the same API on cc-a0 and Qu/QuZ: the unified init, NVM_GET_INFO,
  *    UMAC scan v15, PHY/binding/MAC contexts, ADD_STA v12, SCD_QUEUE_CONFIG v3, SESSION_PROTECTION, SEC_KEY v1,
  *    TX_CMD gen2), with the layouts in iwl_api.h.
  *  - a small station MLME (open-system authentication, association, 802.11 <-> Ethernet II framing) and the WPA2
@@ -36,14 +40,13 @@
 #include "../../include/wifi_backend.h"
 #include "iwl_api.h"
 #include "fw.h"
+#include "iwl_devices.h"
+#include "bss_params.h"
+#include "rx_frame.h"
+#include "gen3/iwl_gen3.h"
+#include "gen3/iwl_mld.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
-
-extern "C" {
-extern const unsigned char anx_iwl_fw_blob[];
-extern const unsigned int anx_iwl_fw_blob_len;
-extern const char anx_iwl_fw_name[];
-}
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -57,6 +60,7 @@ enum {
 	kCmdQueueSize = 32,       /* TFDs in the command queue */
 	kCmdBufSize = 4096,       /* per command slot: header + payload */
 	kDataQueueSize = 256,     /* TFDs in the data queue */
+	kWritePtrMod = 256,       /* where the device's TX write pointers wrap (22000 family) */
 	kTxBufSize = 2048,        /* per data slot: command header, TX command, MAC header, payload */
 	kMaxScan = 32,            /* scan results kept */
 	kStaId = 0,               /* the AP station */
@@ -64,6 +68,9 @@ enum {
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */      /* scan results older than this are not joined without a fresh scan */
+	kTxStuckMs = 10000,       /* frames in the ring and no TX response for this long: the firmware hangs */
+	kCoolDownMs = 60000,      /* after the firmware reported a critical temperature: try again then */
+	kMaxIes = 2304,           /* a beacon's elements: as long as a management frame can be */
 	kMissedBeaconsLost = 20,  /* consecutive missed beacons the firmware reports that mean the same */
 };
 
@@ -78,7 +85,7 @@ struct DmaBlock {
 struct Bss {
 	bool valid;
 	WiFiScanResult r;
-	uint8_t ies[512];
+	uint8_t ies[kMaxIes];
 	uint64_t seenAt;
 };
 
@@ -95,10 +102,19 @@ enum : uint32_t {
 	EV_DEAUTH = 1u << 8,
 	EV_REQUEST = 1u << 9,     /* a front-end request is queued */
 	EV_FW_ERROR = 1u << 10,
+	EV_BSS_CHANGED = 1u << 12, /* the AP's beacon says something the firmware was not told */
+	EV_RF_KILL = 1u << 13,    /* the radio switch moved */
+	EV_CT_KILL = 1u << 14,    /* critical temperature */
+	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
+	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_QUIT = 1u << 31,
 };
 
 enum Req { REQ_NONE, REQ_SCAN, REQ_JOIN, REQ_DISCONNECT };
+
+/* the transmit FIFO of an access category, as the firmware's EDCA tables name it. ac[] goes BK, BE, VI, VO and the FIFOs
+ * of these devices are 1 to 4 for them (enum iwl_gen2_tx_fifo): FIFO 0 is the command queue's */
+static inline uint8_t acFifoMask(int ac) { return (uint8_t)(2u << ac); }
 
 static inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -128,7 +144,7 @@ namespace {
 
 class IwlBackend : public WiFiBackend {
 public:
-	IwlBackend(IOService *owner, IOPCIDevice *pci, WiFiBackendClient *client);
+	IwlBackend(IOService *owner, IOPCIDevice *pci, WiFiBackendClient *client, const iwl_pci_dev *dev);
 	~IwlBackend() override;
 	bool attach();
 
@@ -140,6 +156,7 @@ public:
 	int abortScan() override;
 	int join(const WiFiJoinParams &p) override;
 	int setMacAddress(const uint8_t m[6]) override;
+	int setCountry(const char cc[2]) override;
 	int disconnect(uint16_t reason) override;
 	int setKey(const WiFiKey &k) override;
 	int tx(const void *frame, size_t len) override;
@@ -161,6 +178,10 @@ public:
 	bool alive = false;
 	uint32_t lmacErrTable = 0, umacErrTable = 0;    /* SRAM addresses of the firmware's error logs (ALIVE) */
 	uint32_t hwRev = 0, rfId = 0;
+	const iwl_pci_dev *dev;               /* the device table row: generation, discrete or integrated */
+	uint16_t subdev = 0;
+	const char *chipName = "Intel Wi-Fi";
+	char fwName[48] = {};
 	iwl_fw fw;
 	bool fwParsed = false;
 
@@ -170,7 +191,7 @@ public:
 	DmaBlock rxFree{}, rxUsed{}, rxStatus{}, rxBufs{};
 	DmaBlock cmdTfd{}, cmdBuf{};
 	DmaBlock dataTfd{}, dataBc{}, dataBuf{};
-	uint32_t rxRead = 0;      /* RBs processed (12-bit running count, like closed_rb_num) */
+	uint32_t rxRead = 0;      /* ring position of the next filled RB */
 	uint32_t rxWrite = 0;     /* free RBDs handed to the device */
 	uint32_t cmdWrite = 0;
 	int dataQueue = -1;
@@ -213,6 +234,60 @@ public:
 	Bss cur{};
 	uint16_t aid = 0;
 	bool staAdded = false, macAdded = false, phyAdded = false, bound = false;
+	uint8_t phyChannel = 0;
+	bool macAssoc = false;                /* the MAC context says associated */
+	bool sessionOn = false;               /* session protection asked for and not ended yet */
+
+	/* what the AP asks for: told to the firmware, and what its last beacon said (evLock) */
+	anx_bss_params bssTold{}, bssNow{};
+	bool timingTold = false;              /* the MAC context has the DTIM clock */
+	bool bcnSeen = false;
+	uint32_t bcnGp2 = 0;                  /* the last beacon of our AP: the device's clock, the AP's clock */
+	uint64_t bcnTsf = 0;
+	uint32_t rxGp2 = 0;                   /* of the frame being handled (RX path) */
+	/* a channel switch the AP announced (evLock): when it is done, where to */
+	uint64_t csaAt = 0;
+	uint8_t csaChannel = 0;
+	volatile bool txQuiet = false;        /* ... and nobody may transmit until then */
+
+	/* the channels this card may use here: the NVM's, then what the firmware answers for a country */
+	uint32_t chFlags[51] = {};
+	bool chKnown = false;
+	uint32_t skuFlags = 0;
+	bool lar = false;
+	char country[2] = { '0', '0' };       /* setCountry(): "00", nobody said */
+	uint16_t mccFound = 0;                /* what the firmware found out, to be confirmed; its source */
+	uint8_t mccSource = 0;
+
+	/* trouble */
+	volatile bool inReset = false;        /* the registers take no writes for 5 ms */
+	volatile bool fwDead = false;         /* no answer will come any more: waits end at once */
+	volatile uint64_t txProgressMs = 0;
+	volatile bool txClosed = true;        /* (txLock) no data frames: not joined yet, or leaving */
+	void closeTx(bool closed)
+	{
+		IOSimpleLockLock(txLock);
+		txClosed = closed;
+		IOSimpleLockUnlock(txLock);
+	}
+	int blocked = 0;                      /* kRadio*: why the radio is off against our will */
+	uint64_t coolAt = 0;
+	/* are there interrupts at all? (a device without them still works, slowly, through the poll) */
+	uint32_t irqCount = 0, pollFound = 0;
+	bool irqOn = false;
+	void irqSwitch(bool on)
+	{
+		if (!irq || on == irqOn)
+			return;
+		irqOn = on;
+		if (on) irq->enable(); else irq->disable();
+	}
+
+	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
+	uint16_t lastSeq[ANX_RX_SEQ_COUNTS];
+	volatile bool eapolProtected = false; /* the last EAPOL frame came protected: the answer goes the same way */
+	/* the keys in the firmware: the same one again is not installed a second time (pairwise, then group 0-3) */
+	struct { uint8_t key[32]; bool valid; } keyIn[5] = {};
 	bool keysSet = false, externalSupplicant = false;
 	volatile bool ctlBusy = false;        /* the control thread is running a request */
 	volatile bool tlcSet = false;         /* TLC_MNG_CONFIG accepted: data frames use the firmware's rates */
@@ -257,13 +332,26 @@ public:
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
 	bool grabNic();
 	void releaseNic();
+	bool readRfId();
+	void setLtr();
 	void wrPrph(uint32_t a, uint32_t v);
+	uint32_t rdPrph(uint32_t a);
+	void setPrph(uint32_t a, uint32_t set, uint32_t clear);
+	bool wakeMac();
+	void swReset();
+	void clearPersistence();
+	bool forcePowerGating();
+	void apmInit();
+	void stopRxDma();
+	void stopMaster();
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
 
 	bool transInit();
 	void transStop();
 	bool loadFirmware();
+	/* where the device may fill to: inside the ring, in steps of 8 (iwl_pcie_rxq_inc_wr_ptr, iwm, iwx) */
+	uint32_t rxWidx() const { return rxWrite & (kRxQueueSize - 1) & ~7u; }
 	void rxRestock();
 	void rxHandle();
 	void handlePacket(const uint8_t *pkt, uint32_t len);
@@ -287,8 +375,36 @@ public:
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	int addContexts(const Bss &b);
+	int addPhyContext(uint8_t channel);
+	void removePhyContext();
 	void removeContexts();
 	int addStation(bool assoc);
+	virtual int macContext(uint32_t action, bool assoc);
+	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
+	virtual void setAssociated();
+	/* called by the control thread while the device is up, after every event and at least every tickMs */
+	virtual void periodic();
+	uint32_t tickMs = 1000;
+	int movePhyContext(uint8_t channel);
+	int sendRlc();
+	virtual void flushStation();
+	void unprotectSession();
+	void followBeacon();
+	void channelSwitch();
+	uint32_t basicRate() const;
+	void ownBeacon(const uint8_t *f, uint32_t len, uint8_t channel);
+	void announceSwitch(const anx_bss_params &p);
+	void setChannelMap(const uint32_t *flags, uint32_t n);
+	bool channelOk(uint8_t ch) const;
+	int updateCountry(uint16_t mcc, uint8_t source);
+	void readMac();
+	void confMsix(uint32_t fhOn, uint32_t hwOn);
+	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
+	void fwFailed(const char *what);
+	void dropDevice(int reason);
+	void blockRadio(int why);
+	void radioSwitch();
+	bool txPending() const { return ((dataWrite - dataRead) & (kDataQueueSize - 1)) != 0; }
 	int addDataQueue();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendAuth();
@@ -296,7 +412,7 @@ public:
 	void groupRekey();
 	bool readMem(uint32_t addr, uint32_t *out, uint32_t dwords);
 	void dumpFwError();
-	int sendEapol(const uint8_t *eapol, size_t len);
+	int sendEapol(const uint8_t *eapol, size_t len, bool protect);
 	void setLink(uint32_t state, int reason);
 	const Bss *findBss(const WiFiJoinParams &p);
 	void configureTlc();
@@ -309,12 +425,49 @@ public:
 
 	static void ctlMain(void *arg, wait_result_t);
 	void ctlLoop();
+
+	/* gen3 { the AX210 generation: its state and its methods, which are in gen3/IwlGen3.inc. The inline helpers
+	 * pick the ring and register formats; with gen3 false they are the 22000 family's, as before. */
+	bool gen3;
+	uint32_t cmdQueueSize;                /* TFDs: 32, gen3 at least 128 (ax210.c min_txq_size) */
+	DmaBlock prphScratch{}, prphInfo{}, iml{}, pnvmBuf{}, pnvmDesc{}, pnvmSeg[IWL_PNVM_MAX_SEGS]{};
+	char pnvmName[48] = {};
+	uint32_t pnvmTotal = 0;
+	bool pnvmFragmented = false;
+	uint32_t skuId[3] = {};               /* from ALIVE: which PNVM section is this card's */
+	volatile bool imlDone = false, resetDone = false;
+	/* TX write pointers: the 22000 family's wrap at 256, this generation's at 65536, for every ring size */
+	uint32_t wrPtr(uint32_t count) const { return count & (gen3 ? 0xffff : kWritePtrMod - 1); }
+	void wrUmacPrph(uint32_t a, uint32_t v) { wrPrph(a + (gen3 ? IWL_GEN3_UMAC_PRPH_OFFSET : 0), v); }
+	void rxPut(uint32_t slot, uint32_t vid);
+	uint32_t rxVid(uint32_t slot) const;
+	bool gen3RxSkip(uint32_t slot, uint32_t off);
+	bool rxJoined = false;                /* the last buffer's packet goes on in the next one */
+	uint32_t crfRfId();
+	void gen3PutTxCmd(uint8_t *at, const iwl_tx_cmd_gen2 &g2);
+	bool allocFwSections();
+	bool gen3LoadFirmware();
+	int gen3LoadPnvm();
+	void gen3StopHandshake();
+	/* firmware with the MLD API only (the Ma parts): gen3/IwlMld.inc */
+	bool mld;
+	int mldMacConfig(uint32_t action, bool assoc);
+	int mldLinkConfig(uint32_t action, uint32_t changes, bool active);
+	int mldStaConfig(bool assoc);
+	int mldAddContexts();
+	int mldMacContext(uint32_t action, bool assoc);
+	void mldRemoveContexts();
+	/* } gen3 */
 };
 
 /* ---------------------------------------------------------------------------------------------------------- */
 
-IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c) : owner(o), pci(p), client(c)
+IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c, const iwl_pci_dev *d) : owner(o), pci(p),
+    client(c), dev(d)
 {
+	gen3 = dev->gen == IWL_GEN3;
+	mld = (dev->flags & IWL_DEV_MLD) != 0;
+	cmdQueueSize = gen3 ? 128 : kCmdQueueSize;
 	memset(&fw, 0, sizeof fw);
 	memset(bss, 0, sizeof bss);
 	memset(&wpa, 0, sizeof wpa);
@@ -345,9 +498,160 @@ void IwlBackend::releaseNic()
 void IwlBackend::wrPrph(uint32_t a, uint32_t v)
 {
 	if (grabNic()) {
-		wr(HBUS_TARG_PRPH_WADDR, (a & 0x000fffff) | (3 << 24));
+		wr(HBUS_TARG_PRPH_WADDR, (a & (gen3 ? 0x00ffffff : 0x000fffff)) | (3 << 24));
 		wr(HBUS_TARG_PRPH_WDAT, v);
 		releaseNic();
+	}
+}
+
+uint32_t IwlBackend::rdPrph(uint32_t a)
+{
+	uint32_t v = 0xffffffff;
+	if (grabNic()) {
+		wr(HBUS_TARG_PRPH_RADDR, (a & (gen3 ? 0x00ffffff : 0x000fffff)) | (3 << 24));
+		v = rd(HBUS_TARG_PRPH_RDAT);
+		releaseNic();
+	}
+	return v;
+}
+
+void IwlBackend::setPrph(uint32_t a, uint32_t set, uint32_t clear)
+{
+	wrPrph(a, (rdPrph(a) & ~clear) | set);
+}
+
+/* ---- bring-up and stop of the chip, the order of iwl_trans_pcie_start_hw / _stop_device ------------------- */
+
+/* INIT_DONE, then the MAC clock (iwl_trans_activate_nic) */
+bool IwlBackend::wakeMac()
+{
+	if (dev->bisr_workaround)
+		IOSleep(2);                     /* AX200: let the TOP FSM leave the reset */
+	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000);
+}
+
+/* the device takes 5 ms to come out of a software reset (iwl_trans_pcie_sw_reset, iwx_sw_reset): what is written to
+ * it before that can be lost */
+void IwlBackend::swReset()
+{
+	/* the interrupt and the poll stay off the registers meanwhile: wait for a pass that is running, then keep them out */
+	inReset = true;
+	if (wl && target)
+		wl->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn { return kIOReturnSuccess; }, target);
+	setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+	IOSleep(6);
+	inReset = false;
+}
+
+/* 22000 family: a bit that earlier firmware or a warm reboot can leave set, with which a reset does not clean the
+ * device (iwl_trans_pcie_clear_persistence_bit). Read and written without asking for MAC access, which a device in
+ * this state may not give. */
+void IwlBackend::clearPersistence()
+{
+	auto rdRaw = [&](uint32_t a) {
+		wr(HBUS_TARG_PRPH_RADDR, (a & 0x000fffff) | (3 << 24));
+		return rd(HBUS_TARG_PRPH_RDAT);
+	};
+	uint32_t hpm = rdRaw(HPM_DEBUG);
+	if ((hpm & 0xfffffff0) == 0xa5a5a5a0 || hpm == 0xffffffff || !(hpm & PERSISTENCE_BIT))
+		return;                         /* no access, or nothing to do */
+	if (rdRaw(PREG_PRPH_WPROT_22000) & PREG_WFPM_ACCESS) {
+		LOG("the persistence bit is set and write-protected: the reset may not clean the device");
+		return;
+	}
+	wr(HBUS_TARG_PRPH_WADDR, (HPM_DEBUG & 0x000fffff) | (3 << 24));
+	wr(HBUS_TARG_PRPH_WDAT, hpm & ~PERSISTENCE_BIT);
+	LOG("persistence bit cleared before the reset");
+}
+
+/* integrated 22000 parts: one power-gating cycle, and a second reset after it (iwl_pcie_gen2_force_power_gating);
+ * without it a CNVi does not always leave its low-power state */
+bool IwlBackend::forcePowerGating()
+{
+	if (!wakeMac())
+		return false;
+	setPrph(HPM_HIPM_GEN_CFG, HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE, 0);
+	IODelay(20);
+	setPrph(HPM_HIPM_GEN_CFG, HPM_HIPM_GEN_CFG_CR_PG_EN | HPM_HIPM_GEN_CFG_CR_SLP_EN, 0);
+	IODelay(20);
+	setPrph(HPM_HIPM_GEN_CFG, 0, HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE);
+	swReset();
+	return true;
+}
+
+/* iwl_pcie_gen2_apm_init before the MAC wakes: L0s off (unstable on these devices; "must always" be set), no wait for
+ * the chipset's L0s, the FH wait threshold at its maximum (hardware errors under stress otherwise), and the management
+ * bus may wake the link */
+void IwlBackend::apmInit()
+{
+	setBit(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX);
+	setBit(CSR_DBG_HPET_MEM_REG, CSR_DBG_HPET_MEM_REG_VAL);
+	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_HAP_WAKE);
+	setBit(CSR_GIO_REG, CSR_GIO_REG_VAL_L0S_DISABLED);
+}
+
+/* iwl_pcie_rx_stop: the device stops writing receive buffers before it is reset */
+void IwlBackend::stopRxDma()
+{
+	const uint32_t cfg = gen3 ? RFH_RXF_DMA_CFG_AX210 + IWL_GEN3_UMAC_PRPH_OFFSET : RFH_RXF_DMA_CFG;
+	const uint32_t status = gen3 ? RFH_GEN_STATUS_AX210 + IWL_GEN3_UMAC_PRPH_OFFSET : RFH_GEN_STATUS;
+	wrPrph(cfg, 0);
+	for (int i = 0; i < 100; i++) {
+		if (rdPrph(status) & RXF_DMA_IDLE)
+			return;
+		IODelay(10);
+	}
+	LOG("the receive DMA did not come to rest");
+}
+
+/* iwl_pcie_apm_stop_master */
+void IwlBackend::stopMaster()
+{
+	setBit(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+	if (!poll(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100))
+		LOG("the bus master did not stop");
+}
+
+/* CSR_HW_RF_ID is read once the NIC owns the device and its MAC is awake, as iwl_pci_gen1_2_probe does after
+ * iwl_pcie_prepare_card_hw and iwl_trans_activate_nic: the radio (HR1/HR2 behind a CNVi) picks the firmware.
+ * transInit() resets the device again before the firmware load. */
+bool IwlBackend::readRfId()
+{
+	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
+	if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, 50000)) {
+		setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE);
+		if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
+		    150000))
+			LOG("NIC not ready at probe (HW_IF_CONFIG 0x%08x): RF id read anyway", rd(CSR_HW_IF_CONFIG_REG));
+	}
+	if (dev->bisr_workaround)
+		IOSleep(2);
+	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000))
+		LOG("MAC clock not ready at probe (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
+	rfId = rd(CSR_HW_RF_ID);
+	if (!IWL_HW_RFID_TYPE(rfId))
+		rfId = crfRfId();               /* a blank OTP: the radio module says what it is */
+	if (!IWL_HW_RFID_TYPE(rfId)) {
+		LOG("CSR_HW_RF_ID reads 0x%08x (no RF type): cannot pick a firmware", rfId);
+		return false;
+	}
+	return true;
+}
+
+/* The boot-time LTR, written between the context-info kick and CPU_INIT_RUN (iwl_pcie_set_ltr): about 250 us,
+ * snoop and no-snoop, to work around a ROM that sets it wrong; the firmware sets its own later. A discrete card
+ * takes it in CSR_LTR_LONG_VAL_AD, an integrated (CNVi) MAC through its HPM peripheral registers. */
+void IwlBackend::setLtr()
+{
+	const uint32_t ltr = CSR_LTR_LONG_VAL_AD_NO_SNOOP_REQ | (CSR_LTR_LONG_VAL_AD_SCALE_USEC << 26) | (250u << 16) |
+	    CSR_LTR_LONG_VAL_AD_SNOOP_REQ | (CSR_LTR_LONG_VAL_AD_SCALE_USEC << 10) | 250u;
+	if (dev->integrated) {
+		wrPrph(HPM_MAC_LTR_CSR, HPM_MAC_LRT_ENABLE_ALL);
+		wrPrph(HPM_UMAC_LTR, ltr);
+	} else {
+		wr(CSR_LTR_LONG_VAL_AD, ltr);
 	}
 }
 
@@ -401,24 +705,47 @@ bool IwlBackend::attach()
 	}
 	regs = (volatile uint8_t *)map->getVirtualAddress();
 	hwRev = rd(CSR_HW_REV);
-	rfId = rd(CSR_HW_RF_ID);
+	subdev = pci->configRead16(kIOPCIConfigSubSystemID);
+	if (!readRfId())
+		return false;
+	chipName = iwl_dev_name(pci->configRead16(kIOPCIConfigDeviceID), subdev, rfId);
 
-	int r = iwl_fw_parse(anx_iwl_fw_blob, anx_iwl_fw_blob_len, &fw);
+	/* the firmware file follows from the MAC type and step and the radio, as iwlwifi names it */
+	if (!iwl_fw_file_name(dev, hwRev, rfId, fwName, sizeof fwName)) {
+		LOG("%s: no firmware for MAC type 0x%x step %u with RF type 0x%x", chipName, IWL_HW_REV_TYPE(hwRev),
+		    IWL_HW_REV_STEP(hwRev), IWL_HW_RFID_TYPE(rfId));
+		return false;
+	}
+	const anx_iwl_fw_image *img = nullptr;
+	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
+		if (!strcmp(anx_iwl_fw_images[i].name, fwName))
+			img = &anx_iwl_fw_images[i];
+	if (!img) {
+		LOG("%s needs %s, which is not in this build (%u firmware files embedded)", chipName, fwName,
+		    anx_iwl_fw_count);
+		return false;
+	}
+	int r = iwl_fw_parse(img->data, img->len, &fw);
 	if (r != IWL_FW_OK || fw.n_rt == 0) {
-		LOG("firmware %s: parse error %d", anx_iwl_fw_name, r);
+		LOG("firmware %s: parse error %d", fwName, r);
 		return false;
 	}
 	fwParsed = true;
-	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)", anx_iwl_fw_name, fw.name, fw.n_rt,
-	    fw.n_lmac, fw.n_umac, fw.n_paging);
+	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
+		pnvmName[0] = 0;
+	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)%s%s", fwName, fw.name, fw.n_rt,
+	    fw.n_lmac, fw.n_umac, fw.n_paging, pnvmName[0] ? ", platform NVM " : "", pnvmName);
 
 	wl = IOWorkLoop::workLoop();
 	if (!wl)
 		return false;
-	/* MSI-X only on this device (the model has no MSI/INTx): take the first message-signalled source */
+	/* transInit() sets the device up for MSI-X. These cards offer plain MSI too, and macOS takes that unless told
+	 * otherwise: then no interrupt would ever come. So ask for MSI-X, and poll if we do not get it */
+	if (pci->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, 1) != kIOReturnSuccess)
+		LOG("MSI-X refused");
 	for (int i = 0, type = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++) {
 		LOG("interrupt source %d: type 0x%x", i, type);
-		if ((type & kIOInterruptTypePCIMessaged) && irqIndex < 0)
+		if ((type & kIOInterruptTypePCIMessagedX) && irqIndex < 0)
 			irqIndex = i;
 	}
 	target = OSTypeAlloc(AnxIwlTarget);
@@ -433,7 +760,7 @@ bool IwlBackend::attach()
 			OSSafeReleaseNULL(irq);
 		}
 	} else {
-		LOG("no message-signalled interrupt: polling only");
+		LOG("no MSI-X interrupt: polling only");
 	}
 	/* a backstop for lost interrupts, and the only RX path when there is no interrupt */
 	poller = IOTimerEventSource::timerEventSource(target,
@@ -443,7 +770,8 @@ bool IwlBackend::attach()
 
 	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
-	LOG("Intel Wi-Fi 6 AX200 hw_rev 0x%08x rf_id 0x%08x, BAR0 %llu KiB, interrupt %s", hwRev, rfId,
+	LOG("%s (8086:%04x/%04x, %s) hw_rev 0x%08x rf_id 0x%08x, BAR0 %llu KiB, interrupt %s", chipName, dev->device,
+	    subdev, dev->integrated ? "integrated CNVi" : "discrete", hwRev, rfId,
 	    (unsigned long long)map->getLength() / 1024, irq ? "MSI-X" : "none (polling)");
 	return true;
 }
@@ -462,6 +790,16 @@ IwlBackend::~IwlBackend()
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
+	DmaBlock *const blocks[] = { &ctxt, &rxFree, &rxUsed, &rxStatus, &rxBufs, &cmdTfd, &cmdBuf, &dataTfd, &dataBc, &dataBuf };
+	for (DmaBlock *b : blocks)
+		freeDma(*b);
+	for (auto &b : fwSec)
+		freeDma(b);
+	DmaBlock *const blocks3[] = { &prphScratch, &prphInfo, &iml, &pnvmBuf, &pnvmDesc };
+	for (DmaBlock *b : blocks3)
+		freeDma(*b);
+	for (auto &b : pnvmSeg)
+		freeDma(b);
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -485,41 +823,45 @@ bool IwlBackend::transInit()
 	wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
 	wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
 	wr(CSR_INT, 0xffffffff);
-	/* software reset, then wake the MAC (iwl_finish_nic_init) */
-	wr(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-	IODelay(20);
+	/* software reset, then wake the MAC */
+	if (dev->gen == IWL_GEN2)
+		clearPersistence();
+	swReset();
+	if (dev->gen == IWL_GEN2 && dev->integrated && !forcePowerGating()) {
+		LOG("MAC clock not ready for the power-gating cycle (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
+		return false;
+	}
+	apmInit();
 	wr(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
 	wr(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
-	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000)) {
+	if (!wakeMac()) {
 		LOG("MAC clock not ready (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
 		return false;
 	}
-	if (!(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW))
-		LOG("radio is switched off (RF-kill)");
-
-	/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear) */
-	wrPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
-	for (int i = 0; i < 16; i++)
-		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
-	for (int i = 0; i < 48; i++)
-		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
-	wr(CSR_MSIX_FH_INT_MASK_AD, ~MSIX_FH_INT_CAUSES_Q0);
-	wr(CSR_MSIX_HW_INT_MASK_AD, ~(MSIX_HW_INT_CAUSES_REG_ALIVE | MSIX_HW_INT_CAUSES_REG_RF_KILL |
-	    MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR));
+	fwDead = false;
+	confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_FH_ERR, MSIX_HW_INT_CAUSES_REG_ALIVE |
+	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_SW_ERR |
+	    MSIX_HW_INT_CAUSES_REG_HW_ERR | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
+	readMac();
+	if (radioOff()) {
+		/* loading firmware into a card whose radio is off leads nowhere (iwx_run_init_mvm_ucode refuses too) */
+		LOG("the radio is switched off (RF-kill): waiting for the switch");
+		return false;
+	}
 
 	/* RX queue 0: free RBDs (64-bit: address | vid), used RBDs (32-bit vid), status, the buffers */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * 8) || !allocDma(rxUsed, kRxQueueSize * 4) ||
+	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) ||
+	    !allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) ||
 	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
 		return false;
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = rxWrite = 0;
 	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		((uint64_t *)rxFree.va)[i] = (rxBufs.pa + (uint64_t)i * kRbSize) | (i + 1);   /* vid 1..N */
+		rxPut(i, i + 1);                /* vid 1..N */
 	/* the command queue: TFDs and one buffer per slot */
-	if (!cmdTfd.va && (!allocDma(cmdTfd, kCmdQueueSize * sizeof(iwl_tfh_tfd)) ||
-	    !allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize)))
+	if (!cmdTfd.va && (!allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) ||
+	    !allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize)))
 		return false;
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
@@ -529,9 +871,37 @@ bool IwlBackend::transInit()
 	return loadFirmware();
 }
 
+/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
+ * A reset clears the table and the masks */
+void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
+{
+	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
+	for (int i = 0; i < 16; i++)
+		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
+	for (int i = 0; i < 48; i++)
+		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
+	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
+	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
+}
+
+/* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
+void IwlBackend::readMac()
+{
+	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP), a1 = rd(CSR_MAC_ADDR1_STRAP);
+	if ((!a0 && !a1) || (a0 == 0xffffffff)) {
+		a0 = rd(CSR_MAC_ADDR0_OTP);
+		a1 = rd(CSR_MAC_ADDR1_OTP);
+	}
+	permMac[0] = a0 >> 24; permMac[1] = a0 >> 16; permMac[2] = a0 >> 8; permMac[3] = a0; permMac[4] = a1 >> 8;
+	permMac[5] = a1;
+	memcpy(mac, userMacSet ? userMac : permMac, 6);
+}
+
 /* iwl_pcie_ctxt_info_init + iwl_pcie_init_fw_sec: each firmware section in its own DMA block */
 bool IwlBackend::loadFirmware()
 {
+	if (gen3)
+		return gen3LoadFirmware();
 	if (!ctxt.va && !allocDma(ctxt, sizeof(iwl_context_info)))
 		return false;
 	iwl_context_info *ci = (iwl_context_info *)ctxt.va;
@@ -567,23 +937,37 @@ bool IwlBackend::loadFirmware()
 	/* kick the firmware self-load: the device reads the context info on the write of the high half */
 	wr(CSR_CTXT_INFO_BA, (uint32_t)ctxt.pa);
 	wr(CSR_CTXT_INFO_BA + 4, (uint32_t)(ctxt.pa >> 32));
+	setLtr();
 	wrPrph(UREG_CPU_INIT_RUN, 1);
 	/* hand the device its free RBs (the write index must be a multiple of 8 on the 22000 family) */
 	rxWrite = kRxQueueSize - 8;
-	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWrite & ~7u);
+	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
 	return true;
 }
+
+#include "gen3/IwlGen3.inc"
+#include "gen3/IwlMld.inc"
 
 void IwlBackend::transStop()
 {
 	if (!regs)
 		return;
+	if (gen3)
+		gen3StopHandshake();
 	wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
 	wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
-	wr(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-	IODelay(20);
+	/* _iwl_trans_pcie_gen2_stop_device: no more DMA, then the reset, then the MAC back to sleep */
+	stopRxDma();
+	releaseNic();
+	stopMaster();
+	swReset();
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	alive = false;
+	IOSimpleLockLock(txLock);
 	dataQueue = -1;
+	dataWrite = dataRead = 0;
+	txClosed = true;
+	IOSimpleLockUnlock(txLock);
 }
 
 /* RBs the device has filled: from our read count up to closed_rb_num; each RB can hold several packets */
@@ -600,18 +984,20 @@ void IwlBackend::rxHandle()
 		return;
 	}
 	__sync_synchronize();
-	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & 0xfff;
+	/* ring positions, compared modulo the ring as iwl_pcie_rx_handle does: the count the device gives may or may not
+	 * run on past the ring's end */
+	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & (kRxQueueSize - 1);
 	uint32_t n = 0;
 	while (rxRead != closed && n < kRxQueueSize) {
 		uint32_t slot = rxRead & (kRxQueueSize - 1);
-		uint32_t vid = ((uint32_t *)rxUsed.va)[slot] & 0xfff;
+		uint32_t vid = rxVid(slot);
 		if (vid == 0 || vid > kRxQueueSize) {
 			LOG("rx: bad vid %u in slot %u", vid, slot);
 			vid = slot + 1;
 		}
 		const uint8_t *rb = rxBufs.va + (size_t)(vid - 1) * kRbSize;
 		uint32_t off = 0;
-		while (off + 8 <= kRbSize) {
+		while (off + 8 <= kRbSize && !(gen3 && gen3RxSkip(slot, off))) {
 			uint32_t lnf = le32(rb + off);
 			uint32_t len = lnf & FH_RSCSR_FRAME_SIZE_MSK;
 			if (lnf == FH_RSCSR_FRAME_INVALID || len == 0 || off + 4 + len > kRbSize)
@@ -620,28 +1006,41 @@ void IwlBackend::rxHandle()
 			off += (4 + len + FH_RSCSR_FRAME_ALIGN - 1) & ~(FH_RSCSR_FRAME_ALIGN - 1);
 		}
 		/* give the same buffer back at the write position */
-		((uint64_t *)rxFree.va)[rxWrite & (kRxQueueSize - 1)] = (rxBufs.pa + (uint64_t)(vid - 1) * kRbSize) | vid;
+		rxPut(rxWrite & (kRxQueueSize - 1), vid);
 		rxWrite++;
-		rxRead = (rxRead + 1) & 0xfff;
+		rxRead = (rxRead + 1) & (kRxQueueSize - 1);
 		n++;
 	}
 	if (n) {
 		__sync_synchronize();
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWrite & ~7u);
+		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
 	}
 }
 
 void IwlBackend::interrupt(IOInterruptEventSource *, int)
 {
+	if (inReset)
+		return;                         /* (the reset clears causes and masks) */
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
+	if (irq)
+		irqCount++;
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, fh);
 	wr(CSR_MSIX_HW_INT_CAUSES_AD, hw);
+	if (hw & MSIX_HW_INT_CAUSES_REG_RESET_DONE)
+		resetDone = true;               /* gen3: the answer to gen3StopHandshake() */
+	if (gen3 && (hw & MSIX_HW_INT_CAUSES_REG_IML))
+		imlDone = true;
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWrite & ~7u);   /* the RFH is configured now: restock (rx.c) */
-	if (hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) {
-		LOG("firmware error (hw causes 0x%08x)", hw);
+		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
+	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
+		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
+		fwDead = true;
 		post(EV_FW_ERROR);
 	}
+	if (hw & MSIX_HW_INT_CAUSES_REG_RF_KILL)
+		post(EV_RF_KILL);
+	if (hw & MSIX_HW_INT_CAUSES_REG_CT_KILL)
+		post(EV_CT_KILL);
 	rxHandle();
 	/* MSI-X auto-masks the vector after it fires: unmask vector 0 */
 	wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
@@ -651,7 +1050,16 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
-	rxHandle();
+	if (inReset) {
+		/* next time */
+	} else if (!irq) {
+		interrupt(nullptr, 0);          /* nobody else reads the causes */
+	} else {
+		uint32_t before = rxRead;
+		rxHandle();
+		if (rxRead != before)
+			pollFound++;
+	}
 	t->setTimeoutMS(irq ? 100 : 5);
 }
 
@@ -671,6 +1079,8 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
 	while (!(events & mask)) {
+		if (fwDead && !(mask & EV_FW_ERROR))
+			break;                          /* nothing will come any more */
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
 	}
@@ -678,6 +1088,14 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
+}
+
+/* the firmware stopped answering without raising an error (iwx_watchdog): treat it as one */
+void IwlBackend::fwFailed(const char *what)
+{
+	LOG("%s: the firmware hangs", what);
+	fwDead = true;
+	post(EV_FW_ERROR);
 }
 
 /* one host command on the command queue; waits for its response (status word or structure) */
@@ -694,8 +1112,10 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	uint32_t hdr = group ? sizeof(iwl_cmd_header_wide) : sizeof(iwl_cmd_header);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
+	if (fwDead)
+		return kWiFiErrIO;
 	IOLockLock(cmdLock);
-	uint32_t idx = cmdWrite & (kCmdQueueSize - 1);
+	uint32_t idx = cmdWrite & (cmdQueueSize - 1);
 	uint16_t seq = QUEUE_TO_SEQ(0) | INDEX_TO_SEQ(idx);
 	uint8_t *buf = cmdBuf.va + (size_t)idx * kCmdBufSize;
 	if (group) {
@@ -723,12 +1143,15 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 
 	cmdWrite++;
 	__sync_synchronize();
-	wr(HBUS_TARG_WRPTR, (0u << 16) | (cmdWrite & (kCmdQueueSize - 1)));
+	/* the device's write pointers wrap where they do whatever the ring's size (iwlwifi max_tfd_queue_size) */
+	wr(HBUS_TARG_WRPTR, (0u << 16) | wrPtr(cmdWrite));
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) timed out", group, cmd, seq);
-		ret = kWiFiErrTimeout;
+		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead)
+			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;
 		memcpy(resp, cmdResp, n);
@@ -786,6 +1209,9 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 			 * dbg_ptrs whose first word is error_event_table_ptr), umac_data (versions, error_info_addr) */
 			lmacErrTable = plen >= 24 ? le32(p + 4 + 16) : 0;
 			umacErrTable = plen >= 112 ? le32(p + 4 + 96 + 8) : 0;
+			if (gen3 && plen >= IWL_ALIVE_V6_SKU_ID_OFF + 12)
+				for (int i = 0; i < 3; i++)
+					skuId[i] = le32(p + IWL_ALIVE_V6_SKU_ID_OFF + 4 * i);
 			alive = true;
 			post(EV_ALIVE);
 		} else {
@@ -795,6 +1221,11 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 		break;
 	case WIDE_ID(LEGACY_GROUP, INIT_COMPLETE_NOTIF):
 		post(EV_INIT_COMPLETE);
+		break;
+	case WIDE_ID(REGULATORY_AND_NVM_GROUP, PNVM_INIT_COMPLETE_NTFY):
+		if (plen >= 4 && le32(p))
+			LOG("PNVM: the firmware reports status 0x%x", le32(p));
+		post(EV_PNVM_DONE);
 		break;
 	case WIDE_ID(LEGACY_GROUP, REPLY_ERROR):
 		LOG("firmware REPLY_ERROR (%u bytes): 0x%08x 0x%08x", plen, plen >= 4 ? le32(p) : 0, plen >= 8 ? le32(p + 4) : 0);
@@ -814,6 +1245,8 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 			const iwl_mvm_session_prot_notif *n = (const iwl_mvm_session_prot_notif *)p;
 			if (n->start && n->status)
 				post(EV_SESSION_START);
+			else if (!n->start)
+				sessionOn = false;
 		}
 		break;
 	case WIDE_ID(LEGACY_GROUP, STATISTICS_NOTIFICATION):
@@ -825,6 +1258,27 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 			deauthReason = 4;
 			post(EV_DEAUTH);
 		}
+		break;
+	case WIDE_ID(LEGACY_GROUP, MCC_CHUB_UPDATE_CMD):
+		/* the firmware found out the country (iwl_mvm_rx_chub_update_mcc): it applies it once we say so too */
+		if (plen >= 3 && lar) {
+			IOLockLock(evLock);
+			mccFound = le16(p);
+			mccSource = p[2];
+			IOLockUnlock(evLock);
+			post(EV_COUNTRY);
+		}
+		break;
+	case WIDE_ID(PHY_OPS_GROUP, CT_KILL_NOTIFICATION):
+		LOG("critical temperature: %u degrees", plen >= 2 ? le16(p) : 0);
+		post(EV_CT_KILL);
+		break;
+	case WIDE_ID(MAC_CONF_GROUP, CHANNEL_SWITCH_START_NOTIF):
+		IOLockLock(evLock);
+		if (csaAt)
+			csaAt = 1;                      /* the AP goes now */
+		IOLockUnlock(evLock);
+		post(EV_BSS_CHANGED);
 		break;
 	default:
 		break;
@@ -840,6 +1294,7 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 	IOSimpleLockLock(txLock);
 	/* everything before the scheduler's SSN is done */
 	dataRead = ssn & (kDataQueueSize - 1);
+	txProgressMs = nowMs();
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);
@@ -851,14 +1306,17 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 
 void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 {
-	if (len < IWL_RX_DESC_SIZE_V1 + 10)
+	/* gen3 has the longer descriptor (v3): the first 20 bytes are the same, the rest is not */
+	const uint32_t descLen = gen3 ? IWL_RX_DESC_SIZE_V3 : IWL_RX_DESC_SIZE_V1;
+	if (len < descLen + 10)
 		return;
 	uint16_t mpduLen = le16(p + RX_MPDU_LEN_OFF);
 	uint32_t status = le32(p + RX_MPDU_STATUS_OFF);
-	int8_t rssi = -(int8_t)p[RX_MPDU_ENERGY_A_OFF];
-	uint8_t chan = p[RX_MPDU_CHANNEL_OFF];
-	const uint8_t *f = p + IWL_RX_DESC_SIZE_V1;
-	uint32_t avail = len - IWL_RX_DESC_SIZE_V1;
+	int8_t rssi = -(int8_t)p[gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF];
+	uint8_t chan = p[gen3 ? RX_MPDU_V3_CHANNEL_OFF : RX_MPDU_CHANNEL_OFF];
+	rxGp2 = le32(p + (gen3 ? RX_MPDU_V3_GP2_OFF : RX_MPDU_GP2_OFF));
+	const uint8_t *f = p + descLen;
+	uint32_t avail = len - descLen;
 	/* every frame handled below starts with a 24-byte header (management, data); shorter ones are control frames
 	 * or junk, and the data path reads addr2 and the header before its own length checks */
 	if (mpduLen > avail || mpduLen < 24)
@@ -869,8 +1327,9 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 		return;
 	}
 	if (p[RX_MPDU_MAC_FLAGS2_OFF] & IWL_RX_MPDU_MFLG2_PAD) {
-		/* the firmware put 2 bytes after the MAC header: take them out (header lengths here are 24 or 26) */
-		uint32_t hl = ((f[0] & 0x0c) == 0x08 && (f[0] & 0x80)) ? 26 : 24;
+		/* the firmware put 2 bytes before the payload to align it: after the MAC header, and after the CCMP header
+		 * when it decrypted the frame (iwx_rx_mpdu_mq). Take them out */
+		uint32_t hl = anx_rx_pad_at(f, (status & IWL_RX_MPDU_STATUS_DECRYPTED) != 0);
 		if (mpduLen < hl + 2 || mpduLen > sizeof rxPad)
 			return;
 		memcpy(rxPad, f, hl);
@@ -936,6 +1395,8 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 					bss[i].seenAt = lastBeaconMs;
 			cur.r.rssi = rssi;
 			stats.rssi = rssi;
+			if (sub == 0x80)
+				ownBeacon(f, len, channel);
 		}
 		if (!scanning)
 			return;
@@ -970,7 +1431,13 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		Bss &b = bss[slot];
 		b.valid = true;
 		b.r = r;
-		b.r.iesLen = n < sizeof b.ies ? n : sizeof b.ies;
+		if (n > sizeof b.ies) {                 /* cut between elements, never in one */
+			uint32_t o = 0;
+			while (o + 2 <= sizeof b.ies && o + 2 + ies[o + 1] <= sizeof b.ies)
+				o += 2 + ies[o + 1];
+			n = o;
+		}
+		b.r.iesLen = (uint16_t)n;
 		memcpy(b.ies, ies, b.r.iesLen);
 		b.r.ies = b.ies;
 		b.seenAt = nowMs();
@@ -994,6 +1461,48 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
 		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
 		post(EV_DEAUTH);
+	} else if (sub == 0xd0 && len >= 26 + 5 && f[24] == 0 && f[25] == 4) {  /* spectrum management: channel switch */
+		anx_bss_params p;
+		anx_bss_params_parse(&p, f + 26, len - 26, 0, channel);
+		announceSwitch(p);
+	}
+}
+
+/* a beacon of the AP we are with: what it asks of its clients now, and its clock */
+void IwlBackend::ownBeacon(const uint8_t *f, uint32_t len, uint8_t channel)
+{
+	anx_bss_params p;
+	uint64_t tsf;
+	anx_bss_params_parse(&p, f + 36, len - 36, le16(f + 34), channel);
+	memcpy(&tsf, f + 24, 8);
+	IOLockLock(evLock);
+	bssNow = p;
+	bcnGp2 = rxGp2;
+	bcnTsf = tsf;
+	bcnSeen = true;
+	if (macAssoc && (anx_bss_params_differ(&p, &bssTold) || (p.hasTim && !timingTold))) {
+		events |= EV_BSS_CHANGED;
+		IOLockWakeup(evLock, &events, false);
+	}
+	IOLockUnlock(evLock);
+	announceSwitch(p);
+}
+
+/* the AP says it will change channel after csaCount beacons */
+void IwlBackend::announceSwitch(const anx_bss_params &p)
+{
+	if (!p.csa || linkState != kLinkUp || p.csaChannel == cur.r.channel)
+		return;                         /* (some go on announcing it when they are there) */
+	uint32_t bi = cur.r.beaconInterval ? cur.r.beaconInterval : 100;
+	IOLockLock(evLock);
+	bool first = csaAt == 0;
+	csaChannel = p.csaChannel;
+	csaAt = nowMs() + (uint64_t)p.csaCount * bi * 1024 / 1000 + 5;
+	txQuiet = p.csaQuiet;
+	IOLockUnlock(evLock);
+	if (first) {
+		LOG("the AP goes to channel %u in %u beacons%s", p.csaChannel, p.csaCount, p.csaQuiet ? ", quiet until then" : "");
+		post(EV_BSS_CHANGED);
 	}
 }
 
@@ -1024,6 +1533,14 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		return;
 	if (f[0] & 0x40)
 		return;                                         /* null data: no payload */
+	/* our own broadcast, which the AP sends to its whole network, us too: IPv6 would take its own probe for somebody
+	 * else's and give its address up (net80211 ieee80211_inputm, is_rx_mcastecho) */
+	if ((f[4] & 1) && !memcmp(f + 16, mac, 6))
+		return;
+	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
+		stats.rxDropped++;
+		return;
+	}
 	if (fc & 0x4000) {
 		/* protected: the firmware decrypted it and left the CCMP header (MIC stripped) */
 		if (!(status & IWL_RX_MPDU_STATUS_DECRYPTED) || !(status & IWL_RX_MPDU_STATUS_MIC_OK) || len < hl + 8) {
@@ -1058,6 +1575,8 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	memcpy(eth + 6, f + 16, 6);                             /* SA = addr3 */
 	memcpy(eth + 12, f + hl + 6, 2);
 	memcpy(eth + 14, f + hl + 8, payload);
+	if (eth[12] == 0x88 && eth[13] == 0x8e)
+		eapolProtected = (fc & 0x4000) != 0;
 	if (eth[12] == 0x88 && eth[13] == 0x8e && externalSupplicant && early) {
 		/* the front end's supplicant starts on kLinkKeying: hand this over right after that (join()) */
 		IOLockLock(evLock);
@@ -1087,16 +1606,39 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 
 /* ---- TX on the data queue ------------------------------------------------------------------------------- */
 
+/* rate_n_flags for frames we send at a fixed rate: the lowest basic rate, on the first antenna the NVM allows (A on 2x2
+ * parts; a 1x1 such as the AX101 may have only one) */
+uint32_t IwlBackend::basicRate() const
+{
+	static const uint8_t cck[] = { 2, 4, 11, 22 }, ofdm[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
+	uint32_t ant = (validTx & 1 ? 1 : validTx & 2 ? 2 : 1) << RATE_MCS_ANT_POS;
+	uint8_t r = bssTold.lowestBasic;
+	if (cur.r.channel <= 14)
+		for (uint32_t i = 0; i < sizeof cck; i++)
+			if (cck[i] == r)
+				return ant | RATE_MCS_MOD_TYPE_CCK | i;
+	for (uint32_t i = 0; i < sizeof ofdm; i++)
+		if (ofdm[i] == r)
+			return ant | RATE_MCS_MOD_TYPE_LEGACY_OFDM | i;
+	return ant | (cur.r.channel <= 14 ? RATE_MCS_MOD_TYPE_CCK : RATE_MCS_MOD_TYPE_LEGACY_OFDM);
+}
+
 int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
     bool mgmt, bool tlcRate)
 {
 	if (dataQueue < 0)
 		return kWiFiErrNotUp;
 	uint32_t pad = (hdrLen & 3) ? 2 : 0;
-	uint32_t total = 4 + sizeof(iwl_tx_cmd_gen2) + hdrLen + pad + bodyLen;
+	const uint32_t cmdLen = gen3 ? sizeof(iwl_tx_cmd_gen3) : sizeof(iwl_tx_cmd_gen2);
+	uint32_t total = 4 + cmdLen + hdrLen + pad + bodyLen;
 	if (total > kTxBufSize)
 		return kWiFiErrInval;
 	IOSimpleLockLock(txLock);
+	if (txClosed && !mgmt) {
+		/* the link is being taken down: a frame queued behind the flush would be in the queue when it is removed */
+		IOSimpleLockUnlock(txLock);
+		return kWiFiErrNotUp;
+	}
 	if (((dataWrite + 1) & (kDataQueueSize - 1)) == dataRead) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
@@ -1107,19 +1649,21 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	h->cmd = TX_CMD;
 	h->group_id = 0;
 	h->sequence = QUEUE_TO_SEQ(dataQueue) | INDEX_TO_SEQ(idx);
-	iwl_tx_cmd_gen2 *tc = (iwl_tx_cmd_gen2 *)(b + 4);
+	iwl_tx_cmd_gen2 g3tc, *tc = gen3 ? &g3tc : (iwl_tx_cmd_gen2 *)(b + 4);   /* gen3: rewritten below */
 	bzero(tc, sizeof *tc);
 	tc->len = (uint16_t)(hdrLen + bodyLen);
 	tc->offload_assist = (uint16_t)(((hdrLen / 2) << TX_CMD_OFFLD_MH_SIZE) | (pad ? (1u << TX_CMD_OFFLD_PAD) : 0));
 	/* data frames once TLC is configured: the firmware's rate scaling picks the rate (no CMD_RATE, rate 0, as
-	 * iwlmvm sends them); management and EAPOL frames: the basic rate from the TX command, 1 Mb/s CCK on 2.4 GHz,
-	 * 6 Mb/s OFDM on 5 GHz */
+	 * iwlmvm sends them); management and EAPOL frames: the network's lowest basic rate, which is the one every station
+	 * of it has to hear (iwx_tx_fill_cmd, iwl_mvm_mac_ctxt_get_lowest_rate). An AP whose low rates are switched off
+	 * does not answer 1 Mb/s */
 	tlcRate = tlcRate && tlcSet && !mgmt;
 	tc->flags = (tlcRate ? 0 : IWL_TX_FLAGS_CMD_RATE) | (encrypt ? 0 : IWL_TX_FLAGS_ENCRYPT_DIS) |
 	    (mgmt ? IWL_TX_FLAGS_HIGH_PRI : 0);
-	tc->rate_n_flags = tlcRate ? 0 : RATE_MCS_ANT_A_MSK |
-	    (cur.r.channel > 14 ? RATE_MCS_MOD_TYPE_LEGACY_OFDM : RATE_MCS_MOD_TYPE_CCK);
-	uint8_t *mh = b + 4 + sizeof *tc;
+	tc->rate_n_flags = tlcRate ? 0 : basicRate();
+	if (gen3)
+		gen3PutTxCmd(b + 4, *tc);
+	uint8_t *mh = b + 4 + cmdLen;
 	memcpy(mh, hdr, hdrLen);
 	/* non-QoS frames: we number them (the firmware numbers QoS data only) */
 	wle16(mh + 22, (uint16_t)((txSeq++ & 0xfff) << 4));
@@ -1131,11 +1675,15 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	tfd->num_tbs = 1;
 	tfd->tbs[0].tb_len = (uint16_t)total;
 	tfd->tbs[0].addr = dataBuf.pa + (uint64_t)idx * kTxBufSize;
-	/* byte count table entry (22000: length in dwords, fetch chunks in the top bits) */
-	((uint16_t *)dataBc.va)[idx] = (uint16_t)(((total + 3) / 4) | (((total + 63) / 64 - 1) << 12));
+	/* byte count table entry: the scheduler sizes the transmission from it, so a wrong one shows only on a card (or
+	 * on a model that checks it) */
+	((uint16_t *)dataBc.va)[idx] = gen3 ? iwl_gen3_bc_entry(hdrLen + bodyLen, tfd->num_tbs) :
+	    iwl_gen2_bc_entry(hdrLen + bodyLen, tfd->num_tbs);
+	if (!txPending())
+		txProgressMs = nowMs();         /* the watchdog counts from here */
 	dataWrite++;
 	__sync_synchronize();
-	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | (dataWrite & (kDataQueueSize - 1)));
+	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | wrPtr(dataWrite));
 	IOSimpleLockUnlock(txLock);
 	return kWiFiOK;
 }
@@ -1148,6 +1696,11 @@ int IwlBackend::tx(const void *frame, size_t len)
 	bool eapol = eth[12] == 0x88 && eth[13] == 0x8e;
 	if (linkState != kLinkUp && !(eapol && linkState == kLinkKeying))
 		return kWiFiErrNotUp;
+	if (txQuiet) {
+		/* the AP is changing channel and wants silence: wifiTxSpace() says when it goes on */
+		txFull = true;
+		return kWiFiErrBusy;
+	}
 	uint8_t hdr[24];
 	uint8_t body[2400];
 	if (len - 14 + 8 > sizeof body)
@@ -1162,8 +1715,9 @@ int IwlBackend::tx(const void *frame, size_t len)
 	memcpy(body + 6, eth + 12, 2);
 	memcpy(body + 8, eth + 14, len - 14);
 	/* keysSet goes true only once the pairwise key is installed, after message 4 left: from then on EAPOL too is
-	 * encrypted (the group key handshake) */
-	int r = sendFrame(hdr, 24, body, (uint32_t)(len - 14 + 8), keysSet, false, !eapol);
+	 * encrypted (the group key handshake), unless the AP asked in clear: it repeats message 3 that way when message 4
+	 * was lost, and has no key yet to read a protected answer with */
+	int r = sendFrame(hdr, 24, body, (uint32_t)(len - 14 + 8), keysSet && (!eapol || eapolProtected), false, !eapol);
 	if (r == kWiFiErrBusy) {
 		IOSimpleLockLock(txLock);
 		/* a TX response may have come in since sendFrame looked: then there is room already */
@@ -1184,7 +1738,7 @@ int IwlBackend::tx(const void *frame, size_t len)
 	return r;
 }
 
-int IwlBackend::sendEapol(const uint8_t *eapol, size_t len)
+int IwlBackend::sendEapol(const uint8_t *eapol, size_t len, bool protect)
 {
 	uint8_t eth[14 + 512];
 	if (len > 512)
@@ -1203,8 +1757,9 @@ int IwlBackend::sendEapol(const uint8_t *eapol, size_t len)
 	memcpy(body, snap, 8);
 	memcpy(body + 8, eapol, len);
 	/* EAPOL of the 4-way handshake goes out unencrypted (the PTK is installed after message 4); later ones (the
-	 * group key handshake) are protected with the PTK, as 802.11 wants once a pairwise key is in place */
-	return sendFrame(hdr, 24, body, (uint32_t)(8 + len), keysSet, true);
+	 * group key handshake) are protected with the PTK, as 802.11 wants once a pairwise key is in place. A message the
+	 * AP sent in clear although we have the key is a repeat by an AP that has not: it is answered in clear */
+	return sendFrame(hdr, 24, body, (uint32_t)(8 + len), protect, true);
 }
 
 /* ---- firmware operation ---------------------------------------------------------------------------------- */
@@ -1217,6 +1772,8 @@ int IwlBackend::fwInit()
 		    rd(CSR_MSIX_HW_INT_CAUSES_AD));
 		return kWiFiErrIO;
 	}
+	if (gen3 && gen3LoadPnvm() != kWiFiOK)
+		return kWiFiErrIO;
 	iwl_init_extended_cfg_cmd ext = { IWL_BIT(IWL_INIT_NVM) };
 	int r = sendCmd(WIDE_ID(SYSTEM_GROUP, INIT_EXTENDED_CFG_CMD), 0, &ext, sizeof ext);
 	if (r) return r;
@@ -1239,39 +1796,37 @@ int IwlBackend::fwInit()
 	}
 	validTx = nvm.valid_tx_ant ? nvm.valid_tx_ant : 1;
 	validRx = nvm.valid_rx_ant ? nvm.valid_rx_ant : 1;
-	/* the address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
-	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP), a1 = rd(CSR_MAC_ADDR1_STRAP);
-	if ((!a0 && !a1) || (a0 == 0xffffffff)) {
-		a0 = rd(CSR_MAC_ADDR0_OTP);
-		a1 = rd(CSR_MAC_ADDR1_OTP);
-	}
-	mac[0] = a0 >> 24; mac[1] = a0 >> 16; mac[2] = a0 >> 8; mac[3] = a0; mac[4] = a1 >> 8; mac[5] = a1;
-	memcpy(permMac, mac, 6);
 	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, LAR %s, MAC %02x:%02x:%02x:%02x:%02x:%02x",
 	    nvm.nvm_version, nvm.mac_sku_flags, validTx, validRx, nvm.n_channels, nvm.lar_enabled ? "on" : "off",
-	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	    permMac[0], permMac[1], permMac[2], permMac[3], permMac[4], permMac[5]);
+	skuFlags = nvm.mac_sku_flags;
+	lar = nvm.lar_enabled != 0;
+	setChannelMap(nvm.channel_profile, nvm.n_channels);
 
 	if (userMacSet) {
-		memcpy(mac, userMac, 6);
 		LOG("station address %02x:%02x:%02x:%02x:%02x:%02x (set by the client)", mac[0], mac[1], mac[2], mac[3],
 		    mac[4], mac[5]);
 	}
 
 	iwl_tx_ant_cfg_cmd ant = { validTx };
 	sendCmd(TX_ANT_CONFIGURATION_CMD, 0, &ant, sizeof ant);
-	iwl_phy_cfg_cmd_v3 phy;
-	bzero(&phy, sizeof phy);
-	phy.phy_cfg = fw.phy_sku;
-	sendCmd(PHY_CONFIGURATION_CMD, 0, &phy, sizeof phy);
+	/* no PHY_CONFIGURATION_CMD: this firmware does its own calibrations at init, and neither iwlmvm (only without
+	 * unified firmware) nor iwx (only for SISO diversity parts) sends it one */
 
 	/* The rest of the runtime set-up that iwlmvm's iwl_mvm_up() and OpenBSD's iwx_init_hw() send after the
 	 * firmware is up. The model accepts these without needing them; real firmware expects them. BT coex goes
-	 * Wi-Fi only (no BT shared antenna). SoC config is the discrete case (AX200 is a discrete part, no crystal
-	 * latency). Device power is CAM (no power save; flags 0). Reduced scan config gives the chains only (v5:
+	 * Wi-Fi only (no BT shared antenna). SoC config (iwl_set_soc_latency): a discrete card (AX200) says so and has
+	 * no crystal latency; a CNVi (AX201/AX101/AX203) gives the platform's crystal latency, LTR apply delay and,
+	 * on Tiger Lake, the low-latency crystal flag (the device table row). Device power is CAM (no power save; flags 0). Reduced scan config gives the chains only (v5:
 	 * no broadcast station). Beacon filtering is off (all zero), because beacon loss is timed from received
 	 * beacons. A refusal is logged, not fatal. */
 	iwl_bt_coex_cmd bt = { BT_COEX_WIFI, 0 };
 	iwl_soc_configuration_cmd soc = { SOC_CONFIG_CMD_FLAGS_DISCRETE, 0 };
+	if (dev->integrated) {
+		soc.flags = ((uint32_t)dev->ltr_delay << 2 & SOC_FLAGS_LTR_APPLY_DELAY_MASK) |
+		    (dev->low_latency_xtal ? SOC_CONFIG_CMD_FLAGS_LOW_LATENCY : 0);
+	}
+	soc.latency = dev->xtal_latency;                /* 0 on the AX200; the AX210 (discrete) has 500 us */
 	iwl_device_power_cmd pw = { 0, 0 };
 	iwl_scan_config_v5 sc;
 	bzero(&sc, sizeof sc);
@@ -1296,26 +1851,108 @@ int IwlBackend::fwInit()
 	}
 	LOG("runtime set-up sent (%d refused)", bad);
 
+	/* an empty threshold list hands the firmware the job of throttling and stopping a card that gets too hot
+	 * (iwx_send_temp_report_ths_cmd, iwl_mvm_up) */
+	if (fw.capa[IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW / 32] & (1u << (IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW % 32))) {
+		iwl_temp_report_ths_cmd th;
+		bzero(&th, sizeof th);
+		if (sendCmd(WIDE_ID(PHY_OPS_GROUP, TEMP_REPORTING_THRESHOLDS_CMD), 0, &th, sizeof th))
+			LOG("temperature control refused by the firmware");
+	}
+
 	/* LAR (location-aware regulatory, set in most cards' NVM): the firmware keeps TX off and only scans
 	 * passively until it has a country; like iwlmvm's iwl_mvm_init_mcc and iwx's iwx_send_update_mcc_cmd, ask
-	 * for "ZZ" (world) with source GET_CURRENT, which lets the firmware keep what it knows (BIOS, beacons) */
-	if (nvm.lar_enabled) {
-		iwl_mcc_update_cmd mc;
-		bzero(&mc, sizeof mc);
-		mc.mcc = (uint16_t)('Z' << 8 | 'Z');
-		mc.source_id = (fw.api[IWL_UCODE_TLV_API_WIFI_MCC_UPDATE / 32] &
-		    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW;
-		uint8_t rsp[sizeof(iwl_mcc_update_resp_v4) + 4 * 64];
-		uint32_t n = sizeof rsp;
-		int rc = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-		if (rc || n < sizeof(iwl_mcc_update_resp_v4)) {
-			LOG("LAR: MCC update failed (%d, %u bytes): scans may stay passive", rc, n);
-		} else {
-			const iwl_mcc_update_resp_v4 *mr = (const iwl_mcc_update_resp_v4 *)rsp;
-			LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", mr->mcc >> 8,
-			    mr->mcc & 0xff, mr->status, mr->source_id, mr->n_channels);
+	 * for "ZZ" (world) with source GET_CURRENT, which lets the firmware keep what it knows (BIOS, beacons). A
+	 * country somebody gave is asked for by name */
+	if (lar) {
+		char cc[2];
+		IOLockLock(evLock);
+		memcpy(cc, country, 2);
+		mccFound = 0;
+		IOLockUnlock(evLock);
+		if (cc[0] != '0')
+			updateCountry((uint16_t)(cc[0] << 8 | cc[1]), MCC_SOURCE_MCC_API);
+		else
+			updateCountry((uint16_t)('Z' << 8 | 'Z'), (fw.api[IWL_UCODE_TLV_API_WIFI_MCC_UPDATE / 32] &
+			    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW);
+	}
+	return kWiFiOK;
+}
+
+/* tell the firmware the country; its answer is the list of channels with what is allowed on them */
+int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
+{
+	iwl_mcc_update_cmd mc;
+	bzero(&mc, sizeof mc);
+	mc.mcc = mcc;
+	mc.source_id = source;
+	uint8_t rsp[sizeof(iwl_mcc_update_resp_v4) + 4 * 110];
+	uint32_t n = sizeof rsp;
+	int rc = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
+	if (rc || n < sizeof(iwl_mcc_update_resp_v4)) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes): scans may stay passive", mcc >> 8, mcc & 0xff, rc, n);
+		return rc ? rc : kWiFiErrIO;
+	}
+	const iwl_mcc_update_resp_v4 *mr = (const iwl_mcc_update_resp_v4 *)rsp;
+	uint32_t have = (n - (uint32_t)sizeof *mr) / 4;
+	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", mr->mcc >> 8, mr->mcc & 0xff,
+	    mr->status, mr->source_id, mr->n_channels);
+	if (mr->n_channels <= have)
+		setChannelMap((const uint32_t *)(rsp + sizeof *mr), mr->n_channels);
+	return kWiFiOK;
+}
+
+/* the channels of the NVM's and the country answer's lists, in their order (iwx_nvm_channels_8000) */
+static const uint8_t nvmChannels[51] = {
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+	36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136,
+	140, 144, 149, 153, 157, 161, 165, 169, 173, 177, 181
+};
+
+void IwlBackend::setChannelMap(const uint32_t *flags, uint32_t n)
+{
+	uint32_t ok = 0;
+	bool g5 = !skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED);
+	bool g24 = !skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED);
+	for (uint32_t i = 0; i < sizeof nvmChannels; i++) {
+		chFlags[i] = i < n ? flags[i] : 0;
+		if (!(nvmChannels[i] <= 14 ? g24 : g5))
+			chFlags[i] = 0;                 /* the list alone does not say what the SKU leaves out */
+		ok += chFlags[i] & NVM_CHANNEL_VALID;
+	}
+	chKnown = n != 0;
+	LOG("%u channels may be used here", ok);
+}
+
+bool IwlBackend::channelOk(uint8_t ch) const
+{
+	for (uint32_t i = 0; i < sizeof nvmChannels; i++)
+		if (nvmChannels[i] == ch)
+			return !chKnown || (chFlags[i] & NVM_CHANNEL_VALID);
+	return false;
+}
+
+/* (1.5) at any time; the control thread passes it on while the firmware runs, powerOn() otherwise */
+int IwlBackend::setCountry(const char cc[2])
+{
+	bool world = cc[0] == '0' && cc[1] == '0';
+	if (!world && (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z'))
+		return kWiFiErrInval;
+	IOLockLock(evLock);
+	bool same = !memcmp(country, cc, 2);
+	memcpy(country, cc, 2);
+	if (!same) {
+		mccFound = 0;
+		if (up && lar) {
+			mccFound = world ? (uint16_t)('Z' << 8 | 'Z') : (uint16_t)(cc[0] << 8 | cc[1]);
+			mccSource = world ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_MCC_API;
+			events |= EV_COUNTRY;
+			IOLockWakeup(evLock, &events, false);
 		}
 	}
+	IOLockUnlock(evLock);
+	if (!same && up && !lar)
+		LOG("country %c%c: this card's NVM has its own fixed channel list", cc[0], cc[1]);
 	return kWiFiOK;
 }
 
@@ -1325,14 +1962,21 @@ int IwlBackend::powerOn()
 		return kWiFiOK;
 	if (!fwParsed)
 		return kWiFiErrIO;
-	if (irq)
-		irq->enable();
+	irqSwitch(true);
 	poller->setTimeoutMS(5);
 	IOLockLock(evLock);
 	events = 0;
 	IOLockUnlock(evLock);
+	blocked = 0;
+	irqCount = pollFound = 0;
 	if (!transInit()) {
+		bool off = radioOff();
 		transStop();
+		if (off) {
+			blocked = kRadioSwitchedOff;
+			radioSwitch();                  /* listen for the switch */
+			return kWiFiErrRadioOff;
+		}
 		return kWiFiErrIO;
 	}
 	int r = fwInit();
@@ -1346,8 +1990,16 @@ int IwlBackend::powerOn()
 
 void IwlBackend::powerOff()
 {
+	if (blocked) {
+		/* stopped already, listening for the radio switch or cooling down: not any more */
+		blocked = 0;
+		if (regs)
+			wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
+		irqSwitch(false);
+	}
 	if (!up)
 		return;
+	LOG("power off after %u interrupts (%u receive passes only the poll found)", irqCount, pollFound);
 	/* no new work for the control thread; let a scan or join in progress finish against a live device */
 	up = false;
 	__sync_synchronize();
@@ -1363,20 +2015,20 @@ void IwlBackend::powerOff()
 	transStop();
 	tlcSet = false;
 	scanning = false;
-	if (irq)
-		irq->disable();
-	staAdded = macAdded = phyAdded = bound = keysSet = false;
+	irqSwitch(false);
+	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
 }
 
 void IwlBackend::getCapabilities(WiFiCapabilities *c) const
 {
 	bzero(c, sizeof *c);
 	memcpy(c->mac, mac, 6);
-	c->bands = (1 << kWiFiBand2GHz) | (1 << kWiFiBand5GHz);
+	c->bands = (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED) ? 1 << kWiFiBand2GHz : 0) |
+	    (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED) ? 1 << kWiFiBand5GHz : 0);
 	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
 	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
 	c->maxScanSSIDs = 1;
-	strlcpy(c->chip, "Intel Wi-Fi 6 AX200", sizeof c->chip);
+	strlcpy(c->chip, chipName, sizeof c->chip);
 	snprintf(c->firmware, sizeof c->firmware, "%s", fw.name);
 }
 
@@ -1393,6 +2045,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 		return kWiFiErrBusy;
 	}
 	iwl_scan_req_umac_v17 &s = scanCmd;
+	const uint8_t scanVer = iwl_fw_cmd_version(&fw, LONG_GROUP, SCAN_REQ_UMAC, 15);
 	uint64_t scanStart = nowMs();
 	bzero(&s, sizeof s);
 	scanUid = (scanUid + 1) & 0xff;
@@ -1404,16 +2057,26 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	s.general_params.passive_dwell[0] = s.general_params.passive_dwell[1] = 110;
 	s.general_params.num_of_fragments[0] = s.general_params.num_of_fragments[1] = 1;
 	s.general_params.scan_start_mac_or_link_id = kMacId;
+	bool linked = linkState >= kLinkKeying;
+	if (linked) {
+		/* with a link the firmware goes back to the AP between channels: traffic goes on and beacons are heard
+		 * (iwx_scan_umac_dwell_v11, iwl_mvm_scan_type "wild") */
+		s.general_params.max_out_of_time[0] = s.general_params.max_out_of_time[1] = IWL_SCAN_MAX_OUT_OF_TIME;
+		s.general_params.suspend_time[0] = s.general_params.suspend_time[1] = IWL_SCAN_SUSPEND_TIME;
+	}
 	int n = 0;
 	auto addChan = [&](uint8_t ch) {
-		if (n >= SCAN_MAX_NUM_CHANS_V3) return;
+		if (n >= SCAN_MAX_NUM_CHANS_V3 || !channelOk(ch))
+			return;                         /* (a channel this card may not use here) */
 		iwl_scan_channel_cfg_umac &c = s.channel_params.channel_config[n++];
 		c.channel_num = ch;
-		c.band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+		uint8_t band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+		if (scanVer < 17)
+			c.band = band;          /* from v17 on this byte is the PSD limit, and the band is in the flags only */
 		/* bit 0: send the probe of direct_scan[0] here (the SSID bitmap iwlmvm puts in every channel's flags,
 		 * iwl_mvm_umac_scan_cfg_channels_v7). Without it no directed probe goes out, so a hidden network is
 		 * never found (the model checks this) */
-		c.flags = ((uint32_t)c.band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
+		c.flags = ((uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
 		c.iter_count = 1;
 		c.iter_interval = 0;
 	};
@@ -1421,12 +2084,13 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 		for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
 			addChan(q.channels[i]);
 	} else {
-		for (uint8_t ch = 1; ch <= 13; ch++)
+		/* every channel the NVM and the country allow (iwx_umac_scan_fill_channels_v5) */
+		for (uint8_t ch : nvmChannels)
 			addChan(ch);
-		static const uint8_t ch5[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132,
-		    136, 140, 144, 149, 153, 157, 161, 165 };
-		for (uint8_t ch : ch5)
-			addChan(ch);
+	}
+	if (!n) {
+		LOG("scan: none of the %u channels asked for may be used here", q.nChannels);
+		return kWiFiOK;
 	}
 	s.channel_params.count = (uint8_t)n;
 	s.periodic_params.schedule[0].iter_count = 1;
@@ -1462,12 +2126,12 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	IOLockLock(evLock);
 	events &= ~EV_SCAN_DONE;
 	IOLockUnlock(evLock);
-	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), 15, &s, sizeof s);
+	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), scanVer, &s, sizeof s);
 	if (r) {
 		scanning = false;
 		return r;
 	}
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, 10000);
+	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, linked ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
 		iwl_umac_scan_abort ab = { scanUid, 0 };
@@ -1488,40 +2152,195 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 
 /* ---- join ------------------------------------------------------------------------------------------------- */
 
-int IwlBackend::addContexts(const Bss &b)
+/* The PHY context (the channel) lives from a join to the leaving, so a join never moves one to another band by MODIFY:
+ * this firmware (capability BINDING_CDB_SUPPORT) wants it removed and added for that (iwl_mvm_phy_ctxt_changed,
+ * iwx_phy_ctxt_update). RLC_CONFIG_CMD then says which antennas to receive on and how many chains to keep on
+ * (iwx_phy_send_rlc, iwl_mvm_phy_send_rlc); without it the firmware is never told. As iwlmvm does for a one-stream
+ * link: every chain the card has, all the time, so it can combine them (maximum ratio combining); iwx keeps one on. */
+int IwlBackend::addPhyContext(uint8_t channel)
 {
 	int r;
+	removePhyContext();
 	iwl_phy_context_cmd phy;
 	bzero(&phy, sizeof phy);
 	phy.id_and_color = kPhyId;
-	phy.action = phyAdded ? FW_CTXT_ACTION_MODIFY : FW_CTXT_ACTION_ADD;
-	phy.ci.channel = b.r.channel;
-	phy.ci.band = b.r.channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+	phy.action = FW_CTXT_ACTION_ADD;
+	phy.ci.channel = channel;
+	phy.ci.band = channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	phy.lmac_id = b.r.channel <= 14 ? 0 : 1;   /* LMAC 0 serves 2.4 GHz on CDB devices; one LMAC here anyway */
-	phy.lmac_id = 0;
+	phy.lmac_id = 0;                        /* the only one, but for CDB parts (AX411), which we do not drive */
 	if ((r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy))) return r;
 	phyAdded = true;
+	phyChannel = channel;
+	return sendRlc();
+}
 
+int IwlBackend::sendRlc()
+{
+	iwl_rlc_config_cmd rlc;
+	bzero(&rlc, sizeof rlc);
+	rlc.phy_id = kPhyId;
+	uint32_t chains = (uint32_t)__builtin_popcount(validRx & 7);
+	rlc.rx_chain_info = (validRx & 7) << PHY_RX_CHAIN_VALID_POS | chains << PHY_RX_CHAIN_CNT_POS |
+	    chains << PHY_RX_CHAIN_MIMO_CNT_POS;
+	return sendCmd(WIDE_ID(DATA_PATH_GROUP, RLC_CONFIG_CMD), 2, &rlc, sizeof rlc);
+}
+
+void IwlBackend::removePhyContext()
+{
+	if (!phyAdded)
+		return;
+	iwl_phy_context_cmd phy;
+	bzero(&phy, sizeof phy);
+	phy.id_and_color = kPhyId;
+	phy.action = FW_CTXT_ACTION_REMOVE;
+	phy.ci.channel = phyChannel;
+	phy.ci.band = phyChannel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
+	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
+	sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	phyAdded = false;
+}
+
+/* the AP moved to another channel of the same band: the PHY context goes with it, everything bound to it stays
+ * (iwx_phy_ctxt_update) */
+int IwlBackend::movePhyContext(uint8_t channel)
+{
+	iwl_phy_context_cmd phy;
+	bzero(&phy, sizeof phy);
+	phy.id_and_color = kPhyId;
+	phy.action = FW_CTXT_ACTION_MODIFY;
+	phy.ci.channel = channel;
+	phy.ci.band = channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
+	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
+	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
+	int r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	if (r) return r;
+	phyChannel = channel;
+	return sendRlc();
+}
+
+/*
+ * The MAC context: our address, the AP's, and what its network asks of every station in it: the rates of our
+ * acknowledgements, slot, preamble, 802.11g protection, and once associated the AID and the clock of its DTIM beacons
+ * (iwx_mac_ctxt_cmd_common, iwx_mac_ctxt_cmd_fill_sta; iwl_mvm_mac_ctxt_cmd_sta). bssTold holds the network's side.
+ * ac[] goes by access category, each with the FIFO it uses.
+ */
+int IwlBackend::macContext(uint32_t action, bool assoc)
+{
+	if (mld)
+		return mldMacContext(action, assoc);
 	iwl_mac_ctx_cmd m;
 	bzero(&m, sizeof m);
 	m.id_and_color = kMacId;
-	m.action = macAdded ? FW_CTXT_ACTION_MODIFY : FW_CTXT_ACTION_ADD;
-	m.mac_type = FW_MAC_TYPE_BSS_STA;
-	memcpy(m.node_addr, mac, 6);
-	memcpy(m.bssid_addr, b.r.bssid, 6);
-	m.cck_rates = 0xf;                 /* 1, 2, 5.5, 11 */
-	m.ofdm_rates = 0xff;               /* 6 .. 54 */
-	m.short_slot = (b.r.capability & 0x0400) ? MAC_FLG_SHORT_SLOT : 0;
-	m.filter_flags = MAC_FILTER_IN_BEACON | MAC_FILTER_ACCEPT_GRP;
-	for (int i = 0; i < 4; i++) {
-		m.ac[i].cw_min = 15; m.ac[i].cw_max = 1023; m.ac[i].aifsn = 2; m.ac[i].fifos_mask = 1u << i;
+	m.action = action;
+	if (action != FW_CTXT_ACTION_REMOVE) {
+		m.mac_type = FW_MAC_TYPE_BSS_STA;
+		memcpy(m.node_addr, mac, 6);
+		memcpy(m.bssid_addr, cur.r.bssid, 6);
+		m.cck_rates = bssTold.ackCck;
+		m.ofdm_rates = bssTold.ackOfdm;
+		m.short_slot = bssTold.shortSlot ? MAC_FLG_SHORT_SLOT : 0;
+		m.cck_short_preamble = bssTold.shortPreamble ? MAC_FLG_SHORT_PREAMBLE : 0;
+		m.protection_flags = bssTold.erpProtect ? MAC_PROT_FLG_TGG_PROTECT : 0;
+		/* beacons always come up: our beacon loss timer and the AP's changes live on them */
+		m.filter_flags = MAC_FILTER_IN_BEACON | MAC_FILTER_ACCEPT_GRP;
+		for (int i = 0; i < 4; i++) {
+			m.ac[i].cw_min = 15; m.ac[i].cw_max = 1023; m.ac[i].aifsn = 2; m.ac[i].fifos_mask = txFifoMask(i);
+		}
+		uint32_t bi = cur.r.beaconInterval ? cur.r.beaconInterval : 100;
+		m.sta.bi = bi;
+		m.sta.dtim_interval = bi * bssTold.dtimPeriod;
+		m.sta.listen_interval = 10;
+		if (assoc) {
+			m.sta.is_assoc = 1;
+			m.sta.assoc_id = aid;
+			IOLockLock(evLock);
+			bool clock = bcnSeen && bssNow.hasTim;
+			uint32_t off = bssNow.dtimCount * bi * 1024, gp2 = bcnGp2;
+			uint64_t tsf = bcnTsf;
+			timingTold = clock;
+			IOLockUnlock(evLock);
+			if (clock) {
+				m.sta.dtim_time = gp2 + off;
+				m.sta.dtim_tsf = tsf + off;
+				m.sta.assoc_beacon_arrive_time = gp2;
+			}
+		}
 	}
-	m.sta.bi = b.r.beaconInterval;
-	m.sta.dtim_interval = b.r.beaconInterval;
-	m.sta.listen_interval = 10;
-	if ((r = sendCmd(MAC_CONTEXT_CMD, 0, &m, sizeof m))) return r;
+	int r = sendCmd(MAC_CONTEXT_CMD, 0, &m, sizeof m);
+	if (!r)
+		macAssoc = assoc;
+	return r;
+}
+
+/* the AP accepted us: the MAC context with the association, the station with its AID */
+void IwlBackend::setAssociated()
+{
+	macContext(FW_CTXT_ACTION_MODIFY, true);
+	addStation(true);
+}
+
+/* a beacon differs from what the firmware was told (an 802.11b station came or went, the slot changed, or it is the
+ * first one with the DTIM clock): iwx_mac_ctxt_task, iwx_updateprot, iwx_updateslot */
+void IwlBackend::followBeacon()
+{
+	if (!macAssoc || !macAdded)
+		return;
+	IOLockLock(evLock);
+	anx_bss_params now = bssNow;
+	bool news = bcnSeen && (anx_bss_params_differ(&now, &bssTold) || (now.hasTim && !timingTold));
+	IOLockUnlock(evLock);
+	if (!news)
+		return;
+	if (anx_bss_params_differ(&now, &bssTold))
+		LOG("the AP's network: protection %s, %s slots, %s preambles, DTIM every %u beacons, acknowledgements 0x%x/0x%02x",
+		    now.erpProtect ? "on" : "off", now.shortSlot ? "short" : "long", now.shortPreamble ? "short" : "long",
+		    now.dtimPeriod, now.ackCck, now.ackOfdm);
+	bssTold = now;
+	macContext(FW_CTXT_ACTION_MODIFY, true);
+}
+
+/* the announced channel switch is due: go along when the new channel is one we can use in the same band, else leave
+ * (and the front end joins again) */
+void IwlBackend::channelSwitch()
+{
+	IOLockLock(evLock);
+	uint8_t ch = csaChannel;
+	bool quiet = txQuiet;
+	csaAt = 0;
+	IOLockUnlock(evLock);
+	if (linkState == kLinkUp && ch != cur.r.channel) {
+		bool sameBand = (ch <= 14) == (cur.r.channel <= 14);
+		if (sameBand && channelOk(ch) && movePhyContext(ch) == kWiFiOK) {
+			LOG("followed the AP from channel %u to %u", cur.r.channel, ch);
+			cur.r.channel = ch;
+			for (auto &b : bss)
+				if (b.valid && !memcmp(b.r.bssid, cur.r.bssid, 6))
+					b.r.channel = ch;
+			lastBeaconMs = nowMs();
+		} else {
+			LOG("the AP goes to channel %u, where we do not follow: leaving", ch);
+			forgetBss(cur.r.bssid);
+			doDisconnect(4 /* inactivity */, !quiet);
+		}
+	}
+	txQuiet = false;
+	if (txFull) {
+		txFull = false;
+		client->wifiTxSpace();
+	}
+}
+
+int IwlBackend::addContexts(const Bss &b)
+{
+	int r;
+	if ((r = addPhyContext(b.r.channel))) return r;
+	if (mld)
+		return mldAddContexts();
+
+	if ((r = macContext(macAdded ? FW_CTXT_ACTION_MODIFY : FW_CTXT_ACTION_ADD, false))) return r;
 	macAdded = true;
 
 	if (!bound) {
@@ -1541,6 +2360,8 @@ int IwlBackend::addContexts(const Bss &b)
 
 int IwlBackend::addStation(bool assoc)
 {
+	if (mld)
+		return mldStaConfig(assoc);
 	iwl_mvm_add_sta_cmd a;
 	bzero(&a, sizeof a);
 	a.add_modify = staAdded ? STA_MODE_MODIFY : STA_MODE_ADD;
@@ -1584,7 +2405,9 @@ int IwlBackend::addDataQueue()
 	}
 	IOSimpleLockLock(txLock);
 	dataQueue = rsp.queue_number;
-	dataWrite = dataRead = rsp.write_pointer & (kDataQueueSize - 1);
+	dataWrite = wrPtr(rsp.write_pointer);
+	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
+	txClosed = false;
 	IOSimpleLockUnlock(txLock);
 	LOG("data queue %d for station %d (TID %d)", dataQueue, kStaId, IWL_MGMT_TID);
 	return kWiFiOK;
@@ -1592,6 +2415,13 @@ int IwlBackend::addDataQueue()
 
 int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
 {
+	/* the same key again would start its packet numbers over (key reinstallation). wpa.c does not ask for it; an
+	 * external supplicant might */
+	auto &in = keyIn[pairwise ? 0 : 1 + (idx & 3)];
+	if (in.valid && len <= sizeof in.key && !memcmp(in.key, key, len)) {
+		LOG("%s key %u is in the firmware already", pairwise ? "pairwise" : "group", idx);
+		return kWiFiOK;
+	}
 	iwl_sec_key_cmd k;
 	bzero(&k, sizeof k);
 	k.action = FW_CTXT_ACTION_ADD;
@@ -1611,6 +2441,11 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	IOSimpleLockUnlock(pnLock);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
+	in.valid = !r && len <= sizeof in.key;
+	if (in.valid) {
+		bzero(in.key, sizeof in.key);
+		memcpy(in.key, key, len);
+	}
 	return r;
 }
 
@@ -1756,6 +2591,17 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	keysSet = false;
+	bzero(keyIn, sizeof keyIn);
+	eapolProtected = false;
+	for (auto &q : lastSeq)
+		q = 0xffff;
+	anx_bss_params_parse(&bssTold, cur.ies, cur.r.iesLen, cur.r.capability, cur.r.channel);
+	IOLockLock(evLock);
+	bssNow = bssTold;
+	bcnSeen = timingTold = false;
+	csaAt = 0;
+	txQuiet = false;
+	IOLockUnlock(evLock);
 	IOSimpleLockLock(pnLock);
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
@@ -1771,7 +2617,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		}
 		read_random(wpa.snonce, sizeof wpa.snonce);
 		anx_wpa_default_ie(&wpa);
-		anx_wpa_reset(&wpa, cur.r.bssid);
+		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
 	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
 	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
@@ -1796,6 +2642,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	assocDone = false;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
+	sessionOn = true;
 	if ((r = sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp)) ||
 	    !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
 		LOG("join: no session protection start (%d), going on", r);
@@ -1850,29 +2697,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	LOG("associated, AID %u", aid);
 	assocDone = true;
-	/* the firmware learns the association: MAC context with is_assoc, station with its AID */
-	{
-		iwl_mac_ctx_cmd m;
-		bzero(&m, sizeof m);
-		m.id_and_color = kMacId;
-		m.action = FW_CTXT_ACTION_MODIFY;
-		m.mac_type = FW_MAC_TYPE_BSS_STA;
-		memcpy(m.node_addr, mac, 6);
-		memcpy(m.bssid_addr, cur.r.bssid, 6);
-		m.cck_rates = 0xf;
-		m.ofdm_rates = 0xff;
-		m.filter_flags = MAC_FILTER_IN_BEACON | MAC_FILTER_ACCEPT_GRP;
-		for (int i = 0; i < 4; i++) {
-			m.ac[i].cw_min = 15; m.ac[i].cw_max = 1023; m.ac[i].aifsn = 2; m.ac[i].fifos_mask = 1u << i;
-		}
-		m.sta.is_assoc = 1;
-		m.sta.bi = cur.r.beaconInterval;
-		m.sta.dtim_interval = cur.r.beaconInterval;
-		m.sta.listen_interval = 10;
-		m.sta.assoc_id = aid;
-		sendCmd(MAC_CONTEXT_CMD, 0, &m, sizeof m);
-		addStation(true);
-	}
+	setAssociated();
 	configureTlc();
 	{
 		/* let every multicast frame of this BSS through (ARP, IPv6 neighbour discovery, mDNS): the stack above
@@ -1932,8 +2757,13 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			doDisconnect(15 /* 4-way handshake timeout */, true);
 			return kWiFiErrAuth;
 		}
+		if (ev & ANX_WPA_EV_BAD_IE) {
+			LOG("4-way handshake: message 3 does not repeat the RSN element of the AP's beacon: refused");
+			doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
+			return kWiFiErrAuth;
+		}
 		if (ev & ANX_WPA_EV_SEND)
-			sendEapol(out, outLen);
+			sendEapol(out, outLen, false);
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {
 			IOSleep(5);   /* let message 4 leave unencrypted before the key is in place */
 			installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
@@ -1978,10 +2808,76 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 		sendFrame(hdr, 24, body, 2, false, true);
 		IOSleep(10);
 	}
+	LOG("leaving: %u interrupts so far (%u receive passes only the poll found)", irqCount, pollFound);
+	IOLockLock(evLock);
+	csaAt = 0;
+	txQuiet = false;
+	IOLockUnlock(evLock);
+	closeTx(true);
+	if (staAdded && dataQueue >= 0)
+		flushStation();
+	if (macAdded && macAssoc)
+		macContext(FW_CTXT_ACTION_MODIFY, false);       /* iwx_run_stop: the firmware stops following the AP */
+	unprotectSession();
 	removeContexts();
 	keysSet = false;
 	tlcSet = false;
 	setLink(kLinkDown, reason);
+}
+
+/* before a station or its queue goes: nothing more goes out for it, and what waits is thrown away (iwx_flush_sta);
+ * the firmware asserts over a queue removed with frames in it */
+void IwlBackend::flushStation()
+{
+	auto drain = [this](bool on) -> int {
+		if (mld)
+			return kWiFiOK;                 /* not needed, and no command for it (iwx_drain_sta, iwl_mvm_mld_rm_sta) */
+		iwl_mvm_add_sta_cmd a;
+		bzero(&a, sizeof a);
+		a.add_modify = STA_MODE_MODIFY;
+		a.mac_id_n_color = kMacId;
+		a.sta_id = kStaId;
+		a.station_flags = on ? STA_FLG_DRAIN_FLOW : 0;
+		a.station_flags_msk = STA_FLG_DRAIN_FLOW;
+		return sendCmd(ADD_STA, 12, &a, sizeof a);
+	};
+	if (drain(true))
+		return;
+	iwl_tx_path_flush_cmd fl;
+	bzero(&fl, sizeof fl);
+	fl.sta_id = kStaId;
+	fl.tid_mask = 0xffff;
+	struct { uint16_t sta_id, n; struct { uint16_t tid, queue, before, after; } q[16]; } rsp;
+	uint32_t n = sizeof rsp;
+	bzero(&rsp, sizeof rsp);
+	if (!sendCmd(TXPATH_FLUSH, 2, &fl, sizeof fl, &rsp, &n)) {
+		for (uint32_t i = 0; i < rsp.n && i < 16; i++) {
+			if (rsp.q[i].queue != dataQueue)
+				continue;
+			IOSimpleLockLock(txLock);
+			uint32_t left = (dataWrite - rsp.q[i].after) & (kDataQueueSize - 1);
+			uint32_t gone = (rsp.q[i].after - dataRead) & (kDataQueueSize - 1);
+			dataRead = rsp.q[i].after & (kDataQueueSize - 1);
+			IOSimpleLockUnlock(txLock);
+			if (gone || left)
+				LOG("%u frames thrown away on leaving, %u left", gone, left);
+		}
+	}
+	drain(false);
+}
+
+/* iwx_unprotect_session: the time on the AP's channel asked for in doJoin(), if it is still running */
+void IwlBackend::unprotectSession()
+{
+	if (!sessionOn)
+		return;
+	iwl_mvm_session_prot_cmd sp;
+	bzero(&sp, sizeof sp);
+	sp.id_and_color = kMacId;
+	sp.action = FW_CTXT_ACTION_REMOVE;
+	sp.conf_id = SESSION_PROTECT_CONF_ASSOC;
+	sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp);
+	sessionOn = false;
 }
 
 void IwlBackend::removeContexts()
@@ -1999,6 +2895,8 @@ void IwlBackend::removeContexts()
 		dataQueue = -1;
 		IOSimpleLockUnlock(txLock);
 	}
+	if (mld)
+		mldRemoveContexts();            /* leaves nothing of the MAC, link and station for the rest */
 	if (staAdded) {
 		iwl_mvm_rm_sta_cmd rm = { kStaId, {0, 0, 0} };
 		sendCmd(REMOVE_STA, 0, &rm, sizeof rm);
@@ -2015,13 +2913,10 @@ void IwlBackend::removeContexts()
 		bound = false;
 	}
 	if (macAdded) {
-		iwl_mac_ctx_cmd m;
-		bzero(&m, sizeof m);
-		m.id_and_color = kMacId;
-		m.action = FW_CTXT_ACTION_REMOVE;
-		sendCmd(MAC_CONTEXT_CMD, 0, &m, sizeof m);
+		macContext(FW_CTXT_ACTION_REMOVE, false);
 		macAdded = false;
 	}
+	removePhyContext();
 }
 
 /* ---- the control thread: runs scans and joins so the front end never waits on the firmware ---------------- */
@@ -2035,17 +2930,22 @@ void IwlBackend::groupRekey()
 	inLen = eapolLen;
 	memcpy(in, eapolFrame, inLen);
 	IOLockUnlock(evLock);
-	/* key information (after the 4-byte 802.1X header and the descriptor type): pairwise without a MIC is message
-	 * 1 of a new 4-way handshake, a pairwise rekey. It needs a fresh SNonce (IEEE 802.11 12.7.6.2) */
-	uint16_t info = inLen >= 7 ? (uint16_t)(in[5] << 8 | in[6]) : 0;
-	if ((info & 0x0008) && !(info & 0x0100)) {
+	/* message 1 of a new 4-way handshake, a pairwise rekey, needs a fresh SNonce (IEEE 802.11 12.7.6.2) */
+	if (anx_wpa_wants_snonce(&wpa, in, inLen)) {
 		read_random(wpa.snonce, sizeof wpa.snonce);
 		LOG("pairwise rekey: message 1 from the AP");
 	}
 	int ev = anx_wpa_input(&wpa, in, inLen, out, &outLen);
 	LOG("EAPOL-Key from the AP while up (%zu bytes): events 0x%x", inLen, ev);
+	if (ev & ANX_WPA_EV_BAD_IE) {
+		LOG("message 3 does not repeat the RSN element of the AP's beacon: leaving");
+		doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
+		return;
+	}
+	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
+		LOG("message 3 again: answered, the pairwise key stays as it is");
 	if (ev & ANX_WPA_EV_SEND)
-		sendEapol(out, outLen);
+		sendEapol(out, outLen, eapolProtected);
 	if (ev & ANX_WPA_EV_INSTALL_PTK) {
 		/* message 4 goes out under the old key, and so do data frames already queued: let the data queue drain
 		 * before the key changes, or the AP drops them (it has switched keys), then remove the old key and add the
@@ -2059,6 +2959,7 @@ void IwlBackend::groupRekey()
 		k.u.remove.key_id = 0;
 		k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP;
 		sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+		keyIn[0].valid = false;
 		int r = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
 		LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed" : "installed");
 	}
@@ -2102,10 +3003,22 @@ void IwlBackend::ctlMain(void *arg, wait_result_t)
 	thread_terminate(current_thread());
 }
 
+/* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */
+void IwlBackend::periodic()
+{
+	if (dataQueue >= 0 && txPending() && !txQuiet && nowMs() - txProgressMs > kTxStuckMs)
+		fwFailed("no TX response for 10 s");
+}
+
 void IwlBackend::ctlLoop()
 {
 	while (!quitting) {
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL, 1000);
+		uint32_t wait = tickMs;
+		uint64_t sw = csaAt, now = nowMs();
+		if (sw)
+			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
+		    EV_CT_KILL | EV_COUNTRY, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_FW_ERROR) {
@@ -2114,17 +3027,27 @@ void IwlBackend::ctlLoop()
 				 * stop; the front end decides whether to powerOn() again */
 				LOG("firmware error: the device is stopped");
 				dumpFwError();
-				up = false;
-				if (linkState != kLinkDown)
-					setLink(kLinkDown, kWiFiErrIO);
-				transStop();
-				if (irq)
-					irq->disable();
-				staAdded = macAdded = phyAdded = bound = keysSet = false;
-				tlcSet = false;
-				scanning = false;
+				dropDevice(kWiFiErrIO);
+				irqSwitch(false);
 				client->wifiFatalError(kWiFiErrIO);
 			}
+			continue;
+		}
+		if ((got & EV_CT_KILL) && up) {
+			LOG("the card is too hot: off for %u s", kCoolDownMs / 1000);
+			blockRadio(kRadioTooHot);
+			coolAt = nowMs() + kCoolDownMs;
+			continue;
+		}
+		if (got & EV_RF_KILL) {
+			radioSwitch();
+			if (!up)
+				continue;
+		}
+		if (blocked == kRadioTooHot && nowMs() >= coolAt) {
+			blocked = 0;
+			LOG("cooled down: the radio may be used again");
+			client->wifiRadioBlocked(0);
 			continue;
 		}
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
@@ -2139,6 +3062,21 @@ void IwlBackend::ctlLoop()
 		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();
+		if (got & EV_BSS_CHANGED)
+			followBeacon();
+		if (csaAt && nowMs() >= csaAt)
+			channelSwitch();
+		if (got & EV_COUNTRY) {
+			IOLockLock(evLock);
+			uint16_t mcc = mccFound;
+			uint8_t src = mccSource;
+			mccFound = 0;
+			IOLockUnlock(evLock);
+			/* what beacons say is not taken while we are in a network (iwl_mvm_rx_chub_update_mcc) */
+			if (mcc && lar && !(src == MCC_SOURCE_WIFI && linkState != kLinkDown))
+				updateCountry(mcc, src);
+		}
+		periodic();
 		/* an external supplicant that never installs the pairwise key (wrong passphrase, gone): give up, as the
 		 * internal one does after its 5 s */
 		if (linkState == kLinkKeying && externalSupplicant && nowMs() - keyingSince > kExtKeyingMs) {
@@ -2188,6 +3126,54 @@ void IwlBackend::ctlLoop()
 			break;
 		}
 		ctlBusy = false;
+	}
+}
+
+/* the link and everything the firmware knew are gone; the device is reset */
+void IwlBackend::dropDevice(int reason)
+{
+	LOG("%u interrupts in this run (%u receive passes only the poll found)", irqCount, pollFound);
+	up = false;
+	if (linkState != kLinkDown)
+		setLink(kLinkDown, reason);
+	transStop();
+	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
+	tlcSet = false;
+	scanning = false;
+	IOLockLock(evLock);
+	req = REQ_NONE;                         /* a request nobody took would keep the next ones out (Busy) */
+	IOLockUnlock(evLock);
+}
+
+/* the radio may not be used, by no wish of ours: stop, say so, and listen for the switch (wifi_backend.h 1.6) */
+void IwlBackend::blockRadio(int why)
+{
+	dropDevice(kWiFiErrRadioOff);
+	blocked = why;
+	/* the reset cleared the interrupt set-up; a stopped card still reports its switch */
+	apmInit();
+	if (wakeMac())
+		confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL);
+	client->wifiRadioBlocked(why);
+}
+
+/* the machine's radio switch (iwx_check_rfkill), at its interrupt and after a start it stopped */
+void IwlBackend::radioSwitch()
+{
+	bool off = radioOff();
+	if (off && up) {
+		LOG("the radio was switched off");
+		blockRadio(kRadioSwitchedOff);
+	} else if (blocked == kRadioSwitchedOff && !off) {
+		LOG("the radio was switched on");
+		blocked = 0;
+		client->wifiRadioBlocked(0);
+	} else if (blocked == kRadioSwitchedOff && !up) {
+		apmInit();
+		if (wakeMac())
+			confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL);
+		else
+			LOG("the card does not wake: the switch is noticed at the next start only");
 	}
 }
 
@@ -2299,12 +3285,18 @@ anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, (OSObject *)pciv);
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x8086)
 		return nullptr;
-	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-	if (dev != 0x2723) {
-		IOLog("AnathemaWiFi: 8086:%04x is not supported by the Intel backend yet (AX200 only)\n", dev);
+	uint16_t id = pci->configRead16(kIOPCIConfigDeviceID);
+	const iwl_pci_dev *d = iwl_pci_lookup(id);
+	if (!d) {
+		IOLog("AnathemaWiFi: 8086:%04x is not supported by the Intel backend\n", id);
 		return nullptr;
 	}
-	IwlBackend *b = new IwlBackend(owner, pci, client);
+	if (d->gen != IWL_GEN2 && d->gen != IWL_GEN3) {
+		/* other transport generations have their own backends; none is wired here */
+		IOLog("AnathemaWiFi: 8086:%04x needs the gen%u transport, not in this backend\n", id, d->gen);
+		return nullptr;
+	}
+	IwlBackend *b = new IwlBackend(owner, pci, client, d);
 	if (!b)
 		return nullptr;
 	if (!b->attach()) {

@@ -40,6 +40,8 @@ extern int anx_ctl_power(int on);
 extern int anx_ctl_powered(void);
 extern int anx_ctl_mac(char *buf, size_t len);
 extern int anx_ctl_set_mac(const char *text);
+extern int anx_ctl_country(char *buf, size_t len);
+extern int anx_ctl_set_country(const char *text);
 
 enum { ANX_OUT_LEN = 4096 };    /* status and scan text: too big for the stack, so allocated per request */
 
@@ -186,6 +188,26 @@ static int anx_sysctl_mac(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 	return SYSCTL_OUT(req, tmp, strlen(tmp) + 1);
 }
 
+static int anx_sysctl_country(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	char tmp[8];
+	(void)oidp; (void)arg1; (void)arg2;
+	if (req->newptr) {
+		int e;
+		if (!anx_may_write())
+			return EPERM;
+		if (req->newlen >= sizeof tmp)
+			return EINVAL;
+		bzero(tmp, sizeof tmp);
+		if ((e = SYSCTL_IN(req, tmp, req->newlen)) != 0)
+			return e;
+		if ((e = anx_ctl_set_country(tmp)) != 0)
+			return e;
+	}
+	anx_ctl_country(tmp, sizeof tmp);
+	return SYSCTL_OUT(req, tmp, strlen(tmp) + 1);
+}
+
 SYSCTL_DECL(_net);
 SYSCTL_NODE(_net, OID_AUTO, anxwifi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Anathema Wi-Fi");
 SYSCTL_PROC(_net_anxwifi, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, anx_sysctl_status,
@@ -200,6 +222,8 @@ SYSCTL_PROC(_net_anxwifi, OID_AUTO, mac, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_A
     "A", "station address (write xx:xx:xx:xx:xx:xx, \"random\" or \"perm\" while not joined)");
 SYSCTL_PROC(_net_anxwifi, OID_AUTO, ssid, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, anx_sysctl_ssid,
     "A", "network to join (\"-\": leave)");
+SYSCTL_PROC(_net_anxwifi, OID_AUTO, country, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    anx_sysctl_country, "A", "country for the radio rules (two letters; \"00\": none known, the strictest)");
 
 /* 0, or ENOMEM with nothing registered. Called once, from the controller's start(). */
 int anx_sysctl_register(const char *ssid, int anybody)
@@ -217,11 +241,13 @@ int anx_sysctl_register(const char *ssid, int anybody)
 	sysctl_register_oid(&sysctl__net_anxwifi_ssid);
 	sysctl_register_oid(&sysctl__net_anxwifi_power);
 	sysctl_register_oid(&sysctl__net_anxwifi_mac);
+	sysctl_register_oid(&sysctl__net_anxwifi_country);
 	return 0;
 }
 
 void anx_sysctl_unregister(void)
 {
+	sysctl_unregister_oid(&sysctl__net_anxwifi_country);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_mac);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_power);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_ssid);

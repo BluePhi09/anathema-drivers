@@ -2,7 +2,7 @@
 
 A *front end* is the macOS-facing driver (the IOService that matched the PCI device and talks to the network
 stack). A *backend* drives one chip family. The Intel backend (`src/iwl/`) implements this interface for the
-AX200 (iwlwifi `cc-a0` firmware). Two front ends use it:
+AX200, AX201, AX210 and AX211 families (the list is in `../../AnxWiFi80211/README.md`). Two front ends use it:
 
 * `AnathemaWiFi` (this directory): an IOEthernetController, the bring-up and fallback front end. The network to
   join comes from `net.anxwifi.*` sysctls at run time, or from boot-args (`anxwifi_ssid=...`, `anxwifi_psk=...`;
@@ -92,3 +92,5 @@ delete backend
 | 1.1 | comments only: `extraIEs` is copied by `join()`; `wifiLinkChanged` reasons < 0 are `kWiFiErr*` (no ABI change) |
 | 1.3 | `WiFiBackendClient::wifiTxSpace()` added at the end, with an empty default: room in the TX ring again after `tx()` returned `kWiFiErrBusy` |
 | 1.2 | `setMacAddress(mac)` added at the end of `WiFiBackend`. The default returns `kWiFiErrUnsupported`; the Intel backend implements it (clean team request R1) |
+| 1.5 | `setCountry(cc)` added at the end of `WiFiBackend`: "00" (nobody knows) until a front end passes the country someone gave. The default returns `kWiFiErrUnsupported`; the MediaTek and Intel backends implement it |
+| 1.6 | `WiFiBackendClient::wifiRadioBlocked(why)` added at the end, with an empty default, and `kWiFiErrRadioOff`: the machine's radio switch is off, or the card is too hot; called again with `kRadioFree` when the front end may `powerOn()`. The Intel backend calls it |
