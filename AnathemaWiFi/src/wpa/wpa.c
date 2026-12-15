@@ -5,7 +5,8 @@
  * ieee80211_derive_ptk(), ieee80211_eapol_key_mic(), ieee80211_eapol_key_check_mic() and
  * ieee80211_eapol_key_decrypt() from OpenBSD sys/net80211/ieee80211_crypto.c (rev 1.82), reduced to the
  * SHA1/descriptor-version-2 case. The message handling follows the shape of ieee80211_recv_4way_msg1/msg3 and
- * ieee80211_recv_rsn_group_msg1 in OpenBSD sys/net80211/ieee80211_pae_input.c and ieee80211_send_4way_msg2/msg4
+ * ieee80211_recv_rsn_group_msg1 (with ieee80211_must_update_group_key and the RSN element comparison) in OpenBSD
+ * sys/net80211/ieee80211_pae_input.c (rev 1.40) and ieee80211_send_4way_msg2/msg4
  * in ieee80211_pae_output.c, rewritten for a flat buffer interface. The OpenBSD copyright and licence follow.
  *
  * Copyright (c) 2007,2008 Damien Bergamini <damien.bergamini@free.fr>
@@ -168,19 +169,55 @@ void anx_wpa_default_ie(struct anx_wpa *w)
 	w->ie_len = sizeof ie;
 }
 
-void anx_wpa_reset(struct anx_wpa *w, const uint8_t aa[6])
+/* the RSN element (48) in a list of elements, with its length in *N, or NULL */
+static const uint8_t *find_rsn(const uint8_t *d, size_t len, size_t *n)
 {
+	const uint8_t *e = d + len;
+
+	while (d && e - d >= 2 && e - d >= 2 + d[1]) {
+		if (d[0] == 0x30) {
+			*n = 2 + (size_t)d[1];
+			return d;
+		}
+		d += 2 + d[1];
+	}
+	return NULL;
+}
+
+void anx_wpa_reset(struct anx_wpa *w, const uint8_t aa[6], const uint8_t *ap_ies, size_t ap_ies_len)
+{
+	const uint8_t *rsn;
+	size_t n;
+
 	memcpy(w->aa, aa, 6);
 	memset(w->anonce, 0, sizeof w->anonce);
-	memset(w->ptk, 0, sizeof w->ptk);
-	memset(w->tptk, 0, sizeof w->tptk);
+	explicit_bzero(w->ptk, sizeof w->ptk);
+	explicit_bzero(w->tptk, sizeof w->tptk);
 	w->ptk_set = w->tptk_set = 0;
 	w->replay = 0;
 	w->replay_set = 0;
-	memset(w->gtk, 0, sizeof w->gtk);
+	explicit_bzero(w->gtk, sizeof w->gtk);
 	w->gtk_len = w->gtk_idx = 0;
 	memset(w->gtk_rsc, 0, sizeof w->gtk_rsc);
+	explicit_bzero(w->gtk_in, sizeof w->gtk_in);
+	w->ap_ie_len = 0;
+	rsn = find_rsn(ap_ies, ap_ies ? ap_ies_len : 0, &n);
+	if (rsn) {
+		memcpy(w->ap_ie, rsn, n);
+		w->ap_ie_len = (int)n;
+	}
 	w->done = 0;
+}
+
+int anx_wpa_wants_snonce(const struct anx_wpa *w, const uint8_t *pkt, size_t len)
+{
+	uint16_t info;
+
+	if (len < K_DATA || pkt[K_TYPE] != 3)
+		return 0;
+	info = be16(pkt + K_INFO);
+	return (info & EAPOL_KEY_PAIRWISE) && !(info & EAPOL_KEY_KEYMIC) &&
+	    (!w->tptk_set || memcmp(pkt + K_NONCE, w->anonce, 32) != 0);
 }
 
 /* an EAPOL-Key reply: header, INFO, REPLAY copied from the request, NONCE, DATA; MIC with KCK */
@@ -205,7 +242,32 @@ static size_t build_reply(const uint8_t *req, uint16_t info, const uint8_t *nonc
 	return len;
 }
 
-/* the GTK KDE in decrypted key data: 0xdd len 00-0f-ac 01, key id byte, reserved, key */
+/*
+ * The RSN elements of message 3 (ieee80211_recv_4way_msg3): the first must be, byte for byte, the one the AP put in
+ * its beacon, or somebody rewrote the beacon to a weaker choice. A second one names the pairwise cipher to use
+ * instead; we only have CCMP. 0 when good.
+ */
+static int check_ap_ie(const struct anx_wpa *w, const uint8_t *d, size_t len)
+{
+	static const uint8_t ccmp1[] = { 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04 };  /* one pairwise cipher: CCMP */
+	const uint8_t *e = d + len, *r;
+	size_t n;
+
+	r = find_rsn(d, len, &n);
+	if (!r || !w->ap_ie_len || n != (size_t)w->ap_ie_len || memcmp(r, w->ap_ie, n) != 0)
+		return -1;
+	r = find_rsn(r + n, (size_t)(e - (r + n)), &n);
+	if (r && (n < 8 + sizeof ccmp1 || memcmp(r + 8, ccmp1, sizeof ccmp1) != 0))
+		return -1;
+	return 0;
+}
+
+/*
+ * The GTK KDE in decrypted key data: 0xdd len 00-0f-ac 01, key id byte, reserved, key. Returns -1 without a good one,
+ * 1 for a new key (in w->gtk, to be installed), 0 for the key that is in use already under this id: installing it
+ * again would set its receive counter back, so that old broadcast frames pass a second time (CVE-2017-13080;
+ * ieee80211_must_update_group_key).
+ */
 static int parse_gtk(struct anx_wpa *w, const uint8_t *d, size_t n, const uint8_t *rsc)
 {
 	const uint8_t *e = d + n;
@@ -221,11 +283,16 @@ static int parse_gtk(struct anx_wpa *w, const uint8_t *d, size_t n, const uint8_
 			/* a CCMP group key is 16 bytes (32 for TKIP); anything shorter would be installed padded with zeros */
 			if (klen < 16 || klen > 32)
 				return -1;
-			w->gtk_idx = d[6] & 3;
+			int id = d[6] & 3;
+			if (w->gtk_in[id].len == klen && !memcmp(w->gtk_in[id].key, d + 8, klen))
+				return 0;
+			w->gtk_in[id].len = klen;
+			memcpy(w->gtk_in[id].key, d + 8, klen);
+			w->gtk_idx = id;
 			w->gtk_len = klen;
 			memcpy(w->gtk, d + 8, klen);
 			memcpy(w->gtk_rsc, rsc, 8);
-			return 0;
+			return 1;
 		}
 		d += 2 + d[1];
 	}
@@ -238,6 +305,7 @@ int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out
 	uint16_t info;
 	uint64_t replay;
 	size_t plen, dlen;
+	int newkey;
 
 	if (len < K_DATA || in[K_TYPE] != 3 || in[K_DESC] != EAPOL_KEY_DESC_IEEE80211)
 		return ANX_WPA_EV_IGNORED;
@@ -276,16 +344,22 @@ int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out
 			return ANX_WPA_EV_BAD_MIC;
 		if (key_decrypt(pkt, w->tptk + 16, &dlen))
 			return ANX_WPA_EV_BAD_MIC;
+		if (check_ap_ie(w, pkt + K_DATA, dlen))
+			return ANX_WPA_EV_BAD_IE;
+		/* the AP repeats message 3 when message 4 did not reach it. Answer, but do not install the same pairwise key
+		 * again: that would start its packet numbers over (key reinstallation, CVE-2017-13077) */
+		if (!w->ptk_set || memcmp(w->ptk, w->tptk, 48) != 0)
+			ev |= ANX_WPA_EV_INSTALL_PTK;
 		memcpy(w->ptk, w->tptk, 48);
 		w->ptk_set = 1;
 		w->replay = replay;
 		w->replay_set = 1;
-		if (parse_gtk(w, pkt + K_DATA, dlen, pkt + K_RSC) == 0)
+		if (parse_gtk(w, pkt + K_DATA, dlen, pkt + K_RSC) == 1)
 			ev |= ANX_WPA_EV_INSTALL_GTK;
 		*out_len = build_reply(pkt, EAPOL_KEY_DESC_V2 | EAPOL_KEY_PAIRWISE | EAPOL_KEY_KEYMIC | EAPOL_KEY_SECURE,
 		    NULL, NULL, 0, w->ptk, out);
 		w->done = 1;
-		return ev | ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_DONE;
+		return ev | ANX_WPA_EV_SEND | ANX_WPA_EV_DONE;
 	}
 
 	/* group key handshake message 1 (a GTK rekey) */
@@ -293,11 +367,14 @@ int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out
 		return ANX_WPA_EV_IGNORED;
 	if (check_mic(pkt, w->ptk))
 		return ANX_WPA_EV_BAD_MIC;
-	if (key_decrypt(pkt, w->ptk + 16, &dlen) || parse_gtk(w, pkt + K_DATA, dlen, pkt + K_RSC))
+	if (key_decrypt(pkt, w->ptk + 16, &dlen))
+		return ANX_WPA_EV_IGNORED;
+	newkey = parse_gtk(w, pkt + K_DATA, dlen, pkt + K_RSC);
+	if (newkey < 0)
 		return ANX_WPA_EV_IGNORED;
 	w->replay = replay;
 	w->replay_set = 1;
 	*out_len = build_reply(pkt, EAPOL_KEY_DESC_V2 | EAPOL_KEY_KEYMIC | EAPOL_KEY_SECURE, NULL, NULL, 0, w->ptk,
 	    out);
-	return ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_GTK;
+	return ANX_WPA_EV_SEND | (newkey ? ANX_WPA_EV_INSTALL_GTK : 0);
 }

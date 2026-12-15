@@ -42,4 +42,19 @@ extern "C"
 #endif
 int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw);
 
+/* the firmware files embedded at build time (fw_blob.py writes the table; never committed) */
+struct anx_iwl_fw_image {
+	const char *name;             /* e.g. "iwlwifi-QuZ-a0-hr-b0-77.ucode" */
+	const unsigned char *data;
+	unsigned int len;
+};
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern const struct anx_iwl_fw_image anx_iwl_fw_images[];
+extern const unsigned int anx_iwl_fw_count;
+#ifdef __cplusplus
+}
+#endif
+
 #endif

@@ -20,6 +20,78 @@ static void hex(const char *what, const uint8_t *p, size_t n, const char *want)
 	}
 }
 
+static void check(int ok, const char *what, int ev)
+{
+	printf("%s %s (ev 0x%x)\n", ok ? "ok  " : "FAIL", what, ev);
+	if (!ok)
+		fails++;
+}
+
+/* the authenticator's side: key data (padded, wrapped with the KEK) in an EAPOL-Key packet with a good MIC */
+static size_t ap_packet(uint8_t pkt[512], const uint8_t ptk[48], uint16_t info, uint8_t replay, const uint8_t *anonce,
+    const uint8_t *kd, size_t n)
+{
+	uint8_t pad[256], d[20];
+	aes_key_wrap_ctx c;
+	HMAC_SHA1_CTX h;
+
+	memset(pad, 0, sizeof pad);
+	memcpy(pad, kd, n);
+	if (n % 8 || n < 16) {
+		pad[n++] = 0xdd;
+		while (n % 8 || n < 16)
+			n++;
+	}
+	memset(pkt, 0, 512);
+	aes_key_wrap_set_key(&c, ptk + 16, 16);
+	aes_key_wrap(&c, pad, n / 8, pkt + 99);
+	n += 8;
+	pkt[0] = 2; pkt[1] = 3; pkt[2] = (uint8_t)((95 + n) >> 8); pkt[3] = (uint8_t)(95 + n); pkt[4] = 2;
+	pkt[5] = (uint8_t)(info >> 8); pkt[6] = (uint8_t)info;
+	pkt[8] = 16; pkt[16] = replay;
+	if (anonce)
+		memcpy(pkt + 17, anonce, 32);
+	pkt[97] = (uint8_t)(n >> 8); pkt[98] = (uint8_t)n;
+	HMAC_SHA1_Init(&h, ptk, 16); HMAC_SHA1_Update(&h, pkt, 99 + n); HMAC_SHA1_Final(d, &h);
+	memcpy(pkt + 81, d, 16);
+	return 99 + n;
+}
+static size_t gtk_kde(uint8_t *kd, int id, const uint8_t *key, int klen)
+{
+	const uint8_t h[8] = {0xdd, (uint8_t)(6 + klen), 0x00, 0x0f, 0xac, 1, (uint8_t)id, 0};
+	memcpy(kd, h, 8);
+	memcpy(kd + 8, key, klen);
+	return 8 + klen;
+}
+#define INFO_MSG3  0x13ca      /* v2, pairwise, install, ack, MIC, secure, encrypted */
+#define INFO_GROUP 0x1382      /* v2, ack, MIC, secure, encrypted */
+
+/* station W through messages 1 and 2 with an AP whose beacon had the elements IES; PTK: the AP's keys */
+static const uint8_t aa[6] = {2, 0, 0, 0, 0, 1}, spa[6] = {0x52, 0x54, 0, 0x12, 0x34, 0x56};
+static const uint8_t ap_rsn[22] = {0x30, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x0c, 0};
+static void start(struct anx_wpa *w, const uint8_t *ies, size_t n, uint8_t anonce[32], uint8_t ptk[48], uint8_t msg2[256],
+    size_t *msg2len)
+{
+	uint8_t pkt[256] = {0}, buf[2 * 6 + 64];
+	int ev;
+
+	memset(w, 0, sizeof *w);
+	anx_wpa_pmk_from_passphrase(w->pmk, "anathema", (const uint8_t *)"anathema", 8);
+	memcpy(w->spa, spa, 6);
+	for (int i = 0; i < 32; i++) { w->snonce[i] = 0x40 + i; anonce[i] = 0x90 - i; }
+	anx_wpa_default_ie(w);
+	anx_wpa_reset(w, aa, ies, n);
+	pkt[0] = 2; pkt[1] = 3; pkt[2] = 0; pkt[3] = 95; pkt[4] = 2; pkt[5] = 0x00; pkt[6] = 0x8a;
+	pkt[8] = 16; pkt[16] = 1; memcpy(pkt + 17, anonce, 32);
+	check(anx_wpa_wants_snonce(w, pkt, 99) == 1, "message 1 with a new ANonce wants an SNonce", 0);
+	ev = anx_wpa_input(w, pkt, 99, msg2, msg2len);
+	check(ev == ANX_WPA_EV_SEND, "message 1 -> message 2", ev);
+	check(anx_wpa_wants_snonce(w, pkt, 99) == 0, "message 1 repeated keeps the SNonce", 0);
+	memcpy(buf, aa, 6); memcpy(buf + 6, spa, 6);     /* aa < spa */
+	memcpy(buf + 12, w->snonce, 32); memcpy(buf + 44, anonce, 32);   /* snonce (0x40..) < anonce (0x90..) */
+	anx_wpa_prf(w->pmk, 32, (const uint8_t *)"Pairwise key expansion", 23, buf, 76, ptk, 48);
+}
+
 int main(void)
 {
 	uint8_t out[64];
@@ -59,92 +131,110 @@ int main(void)
 	/* a 4-way handshake against a minimal authenticator */
 	{
 		struct anx_wpa w;
-		const uint8_t aa[6] = {2, 0, 0, 0, 0, 1}, spa[6] = {0x52, 0x54, 0, 0x12, 0x34, 0x56};
-		uint8_t pkt[256] = {0}, reply[256], ptk[48], anonce[32], gtk[16], buf[2 * 6 + 64];
-		size_t rlen = 0;
+		uint8_t pkt[512], reply[256], ptk[48], anonce[32], gtk[16], gtk2[16], kd[128], beacon[64];
+		size_t rlen = 0, n, len, bn = 0;
+		const int keys = ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_INSTALL_GTK;
 		int ev;
 
-		memset(&w, 0, sizeof w);
-		anx_wpa_pmk_from_passphrase(w.pmk, "anathema", (const uint8_t *)"anathema", 8);
-		memcpy(w.spa, spa, 6);
-		for (int i = 0; i < 32; i++) { w.snonce[i] = 0x40 + i; anonce[i] = 0x90 - i; }
-		for (int i = 0; i < 16; i++) gtk[i] = 0xa0 + i;
-		anx_wpa_default_ie(&w);
-		anx_wpa_reset(&w, aa);
-		/* message 1 */
-		pkt[0] = 2; pkt[1] = 3; pkt[2] = 0; pkt[3] = 95; pkt[4] = 2; pkt[5] = 0x00; pkt[6] = 0x8a;
-		pkt[8] = 16; pkt[16] = 1; memcpy(pkt + 17, anonce, 32);
-		ev = anx_wpa_input(&w, pkt, 99, reply, &rlen);
-		printf("%s message 1 -> message 2 (ev 0x%x, %zu bytes)\n", ev == ANX_WPA_EV_SEND ? "ok  " : "FAIL", ev, rlen);
-		if (ev != ANX_WPA_EV_SEND) fails++;
-		/* authenticator: PTK from its side, check message 2's MIC */
-		memcpy(buf, aa, 6); memcpy(buf + 6, spa, 6);     /* aa < spa */
-		memcpy(buf + 12, w.snonce, 32); memcpy(buf + 44, anonce, 32);   /* snonce (0x40..) < anonce (0x90..) */
-		anx_wpa_prf(w.pmk, 32, (const uint8_t *)"Pairwise key expansion", 23, buf, 76, ptk, 48);
+		for (int i = 0; i < 16; i++) { gtk[i] = 0xa0 + i; gtk2[i] = 0x30 + i; }
+		/* the beacon: SSID, rates, then the RSN element */
+		memcpy(beacon, "\x00\x08" "anathema" "\x01\x01\x82", 13); bn = 13;
+		memcpy(beacon + bn, ap_rsn, sizeof ap_rsn); bn += sizeof ap_rsn;
+		start(&w, beacon, bn, anonce, ptk, reply, &rlen);
 		{
 			uint8_t m[256], mic[16], d[20];
 			HMAC_SHA1_CTX c;
 			memcpy(m, reply, rlen); memcpy(mic, m + 81, 16); memset(m + 81, 0, 16);
 			HMAC_SHA1_Init(&c, ptk, 16); HMAC_SHA1_Update(&c, m, rlen); HMAC_SHA1_Final(d, &c);
-			int ok = memcmp(d, mic, 16) == 0 && rlen == 99 + 22 && !memcmp(reply + 99, w.ie, 22);
-			printf("%s message 2 MIC and RSN element\n", ok ? "ok  " : "FAIL");
-			if (!ok) fails++;
+			check(memcmp(d, mic, 16) == 0 && rlen == 99 + 22 && !memcmp(reply + 99, w.ie, 22), "message 2 MIC and RSN element", 0);
 		}
-		/* message 3: GTK KDE wrapped with the KEK */
+		memcpy(kd, ap_rsn, sizeof ap_rsn);
+		n = sizeof ap_rsn + gtk_kde(kd + sizeof ap_rsn, 1, gtk, 16);
+		len = ap_packet(pkt, ptk, INFO_MSG3, 2, anonce, kd, n);
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == (ANX_WPA_EV_SEND | keys | ANX_WPA_EV_DONE), "message 3 -> message 4, keys", ev);
+		check(!memcmp(anx_wpa_tk(&w), ptk + 32, 16) && !memcmp(w.gtk, gtk, 16) && w.gtk_idx == 1 && w.gtk_len == 16,
+		    "TK and GTK match the authenticator's", 0);
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == ANX_WPA_EV_IGNORED, "replayed message 3 ignored", ev);
+
+		/* CVE-2017-13077/13080: message 4 was lost, the AP sends message 3 again with the next replay counter. It is
+		 * answered, and neither key is installed a second time */
+		len = ap_packet(pkt, ptk, INFO_MSG3, 3, anonce, kd, n);
+		rlen = 0;
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check((ev & ANX_WPA_EV_SEND) && rlen == 99 && reply[16] == 3, "repeated message 3 is answered", ev);
+		check(!(ev & ANX_WPA_EV_INSTALL_PTK), "repeated message 3 does not install the pairwise key again", ev);
+		check(!(ev & ANX_WPA_EV_INSTALL_GTK), "repeated message 3 does not install the group key again", ev);
+
+		/* a new group key, then the same message again (message 2 was lost), then a key that is too short */
+		len = ap_packet(pkt, ptk, INFO_GROUP, 4, NULL, kd, gtk_kde(kd, 2, gtk2, 16));
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == (ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_GTK) && !memcmp(w.gtk, gtk2, 16) && w.gtk_idx == 2,
+		    "group rekey with a 16-byte GTK installed", ev);
+		len = ap_packet(pkt, ptk, INFO_GROUP, 5, NULL, kd, gtk_kde(kd, 2, gtk2, 16));
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == ANX_WPA_EV_SEND, "repeated group message answered, the key not installed again", ev);
+		/* the first key once more under its own id: in use, not new */
+		len = ap_packet(pkt, ptk, INFO_GROUP, 6, NULL, kd, gtk_kde(kd, 1, gtk, 16));
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == ANX_WPA_EV_SEND, "the other group key in use not installed again either", ev);
+		len = ap_packet(pkt, ptk, INFO_GROUP, 7, NULL, kd, gtk_kde(kd, 2, gtk, 5));
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == ANX_WPA_EV_IGNORED && !memcmp(w.gtk, gtk2, 16) && w.gtk_len == 16, "group rekey with a 5-byte GTK refused", ev);
+		len = ap_packet(pkt, ptk, INFO_GROUP, 8, NULL, kd, gtk_kde(kd, 1, gtk2, 16));
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == (ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_GTK) && w.gtk_idx == 1, "a new key under the old id is installed", ev);
+
+		/* message 3's RSN element against the beacon's (a rewritten beacon: here its capabilities, or a group cipher) */
+		for (int k = 0; k < 5; k++) {
+			static const char *const what[] = { "the same RSN element accepted", "other RSN capabilities refused",
+			    "another group cipher in the beacon refused", "a beacon without an RSN element refused",
+			    "message 3 without an RSN element refused" };
+			uint8_t b[64];
+			size_t m = bn;
+			memcpy(b, beacon, bn);
+			if (k == 1) b[bn - 2] ^= 0x80;
+			if (k == 2) b[13 + 7] = 2;                /* TKIP */
+			if (k == 3) m = 13;
+			start(&w, b, m, anonce, ptk, reply, &rlen);
+			memcpy(kd, ap_rsn, sizeof ap_rsn);
+			size_t o = k == 4 ? 0 : sizeof ap_rsn;
+			len = ap_packet(pkt, ptk, INFO_MSG3, 2, anonce, kd, o + gtk_kde(kd + o, 1, gtk, 16));
+			ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+			check(k ? ev == ANX_WPA_EV_BAD_IE && !w.done && !w.ptk_set : (ev & keys) == keys, what[k], ev);
+		}
+		/* a second RSN element: the pairwise cipher to use; CCMP is fine, TKIP is not */
+		for (int k = 0; k < 2; k++) {
+			start(&w, beacon, bn, anonce, ptk, reply, &rlen);
+			memcpy(kd, ap_rsn, sizeof ap_rsn);
+			memcpy(kd + 22, ap_rsn, sizeof ap_rsn);
+			if (k) kd[22 + 13] = 2;
+			len = ap_packet(pkt, ptk, INFO_MSG3, 2, anonce, kd, 44 + gtk_kde(kd + 44, 1, gtk, 16));
+			ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+			check(k ? ev == ANX_WPA_EV_BAD_IE : (ev & keys) == keys, k ? "second RSN element with TKIP refused" :
+			    "second RSN element with CCMP accepted", ev);
+		}
+		/* a rekey: a new ANonce makes a new pairwise key, which is installed */
+		start(&w, beacon, bn, anonce, ptk, reply, &rlen);
+		memcpy(kd, ap_rsn, sizeof ap_rsn);
+		n = 22 + gtk_kde(kd + 22, 1, gtk, 16);
+		len = ap_packet(pkt, ptk, INFO_MSG3, 2, anonce, kd, n);
+		anx_wpa_input(&w, pkt, len, reply, &rlen);
 		{
-			uint8_t kd[32] = {0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0}, wrapped[40], d[20];
-			aes_key_wrap_ctx c;
-			HMAC_SHA1_CTX h;
-			memcpy(kd + 8, gtk, 16);
-			kd[24] = 0xdd;                          /* pad to 32 */
-			aes_key_wrap_set_key(&c, ptk + 16, 16);
-			aes_key_wrap(&c, kd, 4, wrapped);
+			uint8_t buf[76];
+			anonce[0] ^= 0xff;                      /* 0x6f.., still above the SNonce */
 			memset(pkt, 0, sizeof pkt);
-			pkt[0] = 2; pkt[1] = 3; pkt[2] = 0; pkt[3] = 95 + 40; pkt[4] = 2; pkt[5] = 0x13; pkt[6] = 0xca;
-			pkt[8] = 16; pkt[16] = 2; memcpy(pkt + 17, anonce, 32); pkt[98] = 40; memcpy(pkt + 99, wrapped, 40);
-			HMAC_SHA1_Init(&h, ptk, 16); HMAC_SHA1_Update(&h, pkt, 139); HMAC_SHA1_Final(d, &h);
-			memcpy(pkt + 81, d, 16);
-		}
-		ev = anx_wpa_input(&w, pkt, 139, reply, &rlen);
-		int want = ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_INSTALL_GTK | ANX_WPA_EV_DONE;
-		printf("%s message 3 -> message 4, keys (ev 0x%x)\n", ev == want ? "ok  " : "FAIL", ev);
-		if (ev != want) fails++;
-		int ok = !memcmp(anx_wpa_tk(&w), ptk + 32, 16) && !memcmp(w.gtk, gtk, 16) && w.gtk_idx == 1 && w.gtk_len == 16;
-		printf("%s TK and GTK match the authenticator's\n", ok ? "ok  " : "FAIL");
-		if (!ok) fails++;
-		/* a replay of message 3 is ignored */
-		ev = anx_wpa_input(&w, pkt, 139, reply, &rlen);
-		printf("%s replayed message 3 ignored\n", ev == ANX_WPA_EV_IGNORED ? "ok  " : "FAIL");
-		if (ev != ANX_WPA_EV_IGNORED) fails++;
-		/* group key handshake message 1 with a GTK KDE of klen bytes (replay counter rc): a 16-byte key is
-		 * installed, a short one is refused and leaves the installed key alone */
-		for (int round = 0; round < 2; round++) {
-			int klen = round ? 5 : 16;
-			uint8_t kd[32] = {0xdd, (uint8_t)(6 + klen), 0x00, 0x0f, 0xac, 1, 2, 0}, wrapped[40], d[20], ng[16];
-			aes_key_wrap_ctx c;
-			HMAC_SHA1_CTX h;
-			for (int i = 0; i < 16; i++) ng[i] = (uint8_t)(0x30 + i + round);
-			memcpy(kd + 8, ng, klen);
-			kd[8 + klen] = 0xdd;                    /* padding */
-			size_t kn = (8 + klen + 1 + 7) & ~7u;
-			aes_key_wrap_set_key(&c, ptk + 16, 16);
-			aes_key_wrap(&c, kd, kn / 8, wrapped);
-			memset(pkt, 0, sizeof pkt);
-			pkt[0] = 2; pkt[1] = 3; pkt[2] = 0; pkt[3] = (uint8_t)(95 + kn + 8); pkt[4] = 2; pkt[5] = 0x13; pkt[6] = 0x82;
-			pkt[8] = 16; pkt[16] = (uint8_t)(3 + round); pkt[98] = (uint8_t)(kn + 8); memcpy(pkt + 99, wrapped, kn + 8);
-			HMAC_SHA1_Init(&h, ptk, 16); HMAC_SHA1_Update(&h, pkt, 99 + kn + 8); HMAC_SHA1_Final(d, &h);
-			memcpy(pkt + 81, d, 16);
-			uint8_t before[32];
-			memcpy(before, w.gtk, sizeof before);
-			ev = anx_wpa_input(&w, pkt, 99 + kn + 8, reply, &rlen);
-			if (!round) {
-				ok = ev == (ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_GTK) && !memcmp(w.gtk, ng, 16) && w.gtk_idx == 2;
-				printf("%s group rekey with a 16-byte GTK installed (ev 0x%x)\n", ok ? "ok  " : "FAIL", ev);
-			} else {
-				ok = ev == ANX_WPA_EV_IGNORED && !memcmp(w.gtk, before, sizeof before) && w.gtk_len == 16;
-				printf("%s group rekey with a 5-byte GTK refused (ev 0x%x)\n", ok ? "ok  " : "FAIL", ev);
-			}
-			if (!ok) fails++;
+			pkt[0] = 2; pkt[1] = 3; pkt[3] = 95; pkt[4] = 2; pkt[6] = 0x8a; pkt[8] = 16; pkt[16] = 3;
+			memcpy(pkt + 17, anonce, 32);
+			anx_wpa_input(&w, pkt, 99, reply, &rlen);
+			memcpy(buf, aa, 6); memcpy(buf + 6, spa, 6);
+			memcpy(buf + 12, w.snonce, 32); memcpy(buf + 44, anonce, 32);
+			anx_wpa_prf(w.pmk, 32, (const uint8_t *)"Pairwise key expansion", 23, buf, 76, ptk, 48);
+			len = ap_packet(pkt, ptk, INFO_MSG3, 4, anonce, kd, n);
+			ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+			check((ev & keys) == ANX_WPA_EV_INSTALL_PTK && !memcmp(anx_wpa_tk(&w), ptk + 32, 16),
+			    "pairwise rekey installs the new key, not the old group key", ev);
 		}
 	}
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);

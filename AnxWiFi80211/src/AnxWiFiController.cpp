@@ -207,6 +207,8 @@ bool AnxWiFiController::start(IOService *provider)
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnxWiFiController::testJoin));
 	lqmTimer = IOTimerEventSource::timerEventSource(this,
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnxWiFiController::lqmTick));
+	restartTimer = IOTimerEventSource::timerEventSource(this,
+	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnxWiFiController::restartTick));
 	{
 		/* every one is tried, so that none is left created but not added */
 		bool ok = addSource(wq, evSource);
@@ -215,6 +217,7 @@ bool AnxWiFiController::start(IOService *provider)
 		ok = addSource(wq, nameTimer) && ok;
 		ok = addSource(wq, testTimer) && ok;
 		ok = addSource(wq, lqmTimer) && ok;
+		ok = addSource(wq, restartTimer) && ok;
 		if (!ok) {
 			ALOG("event source setup failed");
 			goto fail;
@@ -237,8 +240,22 @@ bool AnxWiFiController::start(IOService *provider)
 		goto fail;
 	}
 	{
+		/* the country, if the user gave it (anxwifi_country=XX, as AnathemaWiFi): else the backend's strictest rules
+		 * until macOS says (setCOUNTRY_CODE) */
+		char cc[8] = {};
+		if (!useMock && PE_parse_boot_argn("anxwifi_country", cc, sizeof cc - 1) && cc[0]) {
+			int r = be->setCountry(cc);
+			ALOG("anxwifi_country=%s: backend %d", cc, r);
+			if (!r && cc[0] != '0')
+				memcpy(country, cc, 2);
+		}
+	}
+	{
 		int r = be->powerOn();
-		if (r) {
+		if (r == kWiFiErrRadioOff) {
+			/* the machine's radio switch is off: the interface exists, and wifiRadioBlocked(0) starts the card */
+			ALOG("the radio is switched off");
+		} else if (r) {
 			ALOG("backend power on failed (%d)", r);
 			goto fail;
 		}
@@ -349,6 +366,11 @@ void AnxWiFiController::teardown(IOService *provider)
 		wq->removeEventSource(testTimer);
 		OSSafeReleaseNULL(testTimer);
 	}
+	if (restartTimer) {
+		restartTimer->cancelTimeout();
+		wq->removeEventSource(restartTimer);
+		OSSafeReleaseNULL(restartTimer);
+	}
 	if (lqmTimer) {
 		lqmTimer->cancelTimeout();
 		wq->removeEventSource(lqmTimer);
@@ -425,11 +447,69 @@ void AnxBackendClient::wifiScanDone(int status) { ctl->evPush(AnxWiFiController:
 void AnxBackendClient::wifiLinkChanged(uint32_t state, int reason) { ctl->evPush(AnxWiFiController::kEvqLink, reason, state, nullptr, 0, nullptr); }
 void AnxBackendClient::wifiRxPacket(const uint8_t *frame, size_t len) { ctl->evPush(AnxWiFiController::kEvqRx, 0, 0, frame, len, nullptr); }
 void AnxBackendClient::wifiFatalError(int code) { ctl->evPush(AnxWiFiController::kEvqFatal, code, 0, nullptr, 0, nullptr); }
+void AnxBackendClient::wifiRadioBlocked(int why) { ctl->evPush(AnxWiFiController::kEvqBlocked, why, 0, nullptr, 0, nullptr); }
 
 void AnxWiFiController::drain(IOInterruptEventSource *, int)
 {
 	/* run the handlers under the family's gate, serialised with the requests (02 §1.3) */
 	wq->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnxWiFiController::drainGated), this);
+}
+
+/*
+ * The backend stopped (a firmware error): start it again and say the radio is back, so that airportd and WCL scan and
+ * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Five tries in
+ * a row; a switch off and on by the user tries again.
+ */
+void AnxWiFiController::restartLater()
+{
+	stopScan();
+	if (!radioOn || restartFails >= 5)
+		return;
+	postDriverAvailable(false);
+	restartTimer->setTimeoutMS(500);
+}
+
+void AnxWiFiController::restartTick(IOTimerEventSource *t)
+{
+	if (!radioOn || !iface || be->isPoweredOn())
+		return;
+	int r = be->powerOn();
+	ALOG("restart of the backend: %d", r);
+	if (r == kWiFiErrRadioOff)
+		return;                                 /* wifiRadioBlocked(0) comes when it may */
+	if (r) {
+		if (++restartFails < 5)
+			t->setTimeoutMS(2000);
+		else
+			ALOG("the card does not restart: giving up until Wi-Fi is switched off and on");
+		return;
+	}
+	restartFails = 0;
+	radioIsUp();
+	iface->post(kEvPowerChanged, nullptr, 0);
+}
+
+/* a scan that the stopped backend will not finish */
+void AnxWiFiController::stopScan()
+{
+	if (!scanActive)
+		return;
+	uint32_t st = (uint32_t)kAnxAborted;
+	scanActive = false;
+	iface->post(kEvScanDone, &st, sizeof st);
+}
+
+void AnxWiFiController::radioIsUp()
+{
+	iface->enableDatapath();   /* 04 §3.6 step 4: no-op unless en0 is already up */
+	postDriverAvailable(true);
+	if (PE_parse_boot_argn("anx80211_testjoin", testJoinArg, sizeof testJoinArg - 1)) {
+		if (strchr(testJoinArg, ':'))
+			ALOG("warning: the Wi-Fi password came from the anx80211_testjoin boot-arg, which is stored in plain "
+			     "text on the stick and readable by every local user; join from the Wi-Fi menu or networksetup "
+			     "instead");
+		testTimer->setTimeoutMS(5000);
+	}
 }
 
 IOReturn AnxWiFiController::drainGated()
@@ -448,7 +528,20 @@ IOReturn AnxWiFiController::drainGated()
 		case kEvqScanDone: onScanDone(s->a); break;
 		case kEvqLink: onLink(s->b, s->a); break;
 		case kEvqRx: if (iface) iface->deliverRx(s->data, s->len); break;
-		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); break;
+		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(); break;
+		case kEvqBlocked:
+			/* the radio switch, or the heat: the backend is stopped, and says when it may start again */
+			ALOG("radio %s", s->a == kRadioFree ? "free again" : s->a == kRadioTooHot ? "off: the card is too hot" :
+			    "switched off");
+			if (s->a != kRadioFree) {
+				onLink(kLinkDown, kWiFiErrRadioOff);
+				stopScan();
+				if (radioOn)
+					postDriverAvailable(false);
+			} else {
+				restartLater();
+			}
+			break;
 		}
 		IOLockLock(evLock);
 		ringTail = (ringTail + 1) % kEvSlots;
@@ -895,18 +988,18 @@ IOReturn AnxWiFiController::setPOWER(IO80211SkywalkInterface *, apple80211_power
 		postDriverAvailable(false);
 	} else {
 		/* the firmware stays loaded while "off" (07 §5); on = accept scans and joins again */
-		if (!be->isPoweredOn() && be->powerOn() != 0)
-			return kAnxError;
-		radioOn = true;
-		iface->enableDatapath();   /* 04 §3.6 step 4: no-op unless en0 is already up */
-		postDriverAvailable(true);
-		if (PE_parse_boot_argn("anx80211_testjoin", testJoinArg, sizeof testJoinArg - 1)) {
-			if (strchr(testJoinArg, ':'))
-				ALOG("warning: the Wi-Fi password came from the anx80211_testjoin boot-arg, which is stored in plain "
-				     "text on the stick and readable by every local user; join from the Wi-Fi menu or networksetup "
-				     "instead");
-			testTimer->setTimeoutMS(5000);
+		restartFails = 0;
+		if (!be->isPoweredOn()) {
+			int r = be->powerOn();
+			if (r && r != kWiFiErrRadioOff)
+				return kAnxError;
+			if (r) {
+				radioOn = true;         /* wanted: wifiRadioBlocked(0) starts it */
+				return kIOReturnSuccess;
+			}
 		}
+		radioOn = true;
+		radioIsUp();
 	}
 	iface->post(kEvPowerChanged, nullptr, 0);
 	/* 03 §1.0a: these are dropped silently if airportd's event pipe isn't open yet; say it again shortly */
@@ -956,6 +1049,11 @@ IOReturn AnxWiFiController::setCOUNTRY_CODE(IO80211SkywalkInterface *, apple8021
 	if (d->cc[0] >= 'A' && d->cc[0] <= 'Z' && d->cc[1] >= 'A' && d->cc[1] <= 'Z') {
 		country[0] = d->cc[0];
 		country[1] = d->cc[1];
+		/* macOS knows where it is: the backend applies that country's radio rules (wifi_backend.h 1.5). "ZZ" and "XZ"
+		 * are no countries but the world: what we said ourselves comes back here too */
+		bool world = (country[0] == 'Z' && country[1] == 'Z') || country[0] == 'X';
+		if (be && !mockBackend)
+			ALOG("country %c%c from macOS: backend %d", country[0], country[1], be->setCountry(world ? "00" : country));
 	}
 	return kIOReturnSuccess;
 }

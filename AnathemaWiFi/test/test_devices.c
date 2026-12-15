@@ -1,0 +1,66 @@
+/* host test: the device table and the firmware file names the backend picks, against what Linux 7.3.8 iwlwifi
+ * loads for the same CSR_HW_REV / CSR_HW_RF_ID (iwl-drv.c iwl_drv_get_fwname_pre) and names in its log */
+#include <stdio.h>
+#include <string.h>
+#include "../src/iwl/iwl_devices.h"
+
+static int fails;
+
+static void fw(uint16_t dev, uint32_t rev, uint32_t rf, const char *want)
+{
+	char buf[64];
+	const char *got = iwl_fw_file_name(iwl_pci_lookup(dev), rev, rf, buf, sizeof buf);
+	if ((want == NULL) != (got == NULL) || (want && strcmp(got, want))) {
+		printf("FAIL fw %04x rev 0x%x rf 0x%x: %s, want %s\n", dev, rev, rf, got ? got : "(none)", want ? want : "(none)");
+		fails++;
+	}
+}
+
+static void name(uint16_t dev, uint16_t sub, uint32_t rf, const char *want)
+{
+	const char *got = iwl_dev_name(dev, sub, rf);
+	if (strcmp(got, want)) {
+		printf("FAIL name %04x/%04x rf 0x%x: %s, want %s\n", dev, sub, rf, got, want);
+		fails++;
+	}
+}
+
+int main(void)
+{
+	static const uint16_t qu[] = { 0x02f0, 0x06f0, 0x34f0, 0x3df0, 0x4df0, 0x43f0, 0xa0f0 };
+	for (unsigned i = 0; i < sizeof qu / sizeof qu[0]; i++) {
+		const struct iwl_pci_dev *d = iwl_pci_lookup(qu[i]);
+		if (!d || d->gen != IWL_GEN2 || !d->integrated || !d->xtal_latency) {
+			printf("FAIL table %04x\n", qu[i]);
+			fails++;
+		}
+		fw(qu[i], 0x331, 0x10a100, "iwlwifi-Qu-b0-hr-b0-77.ucode");
+		fw(qu[i], 0x332, 0x10a100, "iwlwifi-Qu-c0-hr-b0-77.ucode");
+		fw(qu[i], 0x351, 0x10a100, "iwlwifi-QuZ-a0-hr-b0-77.ucode");
+		fw(qu[i], 0x354, 0x10c100, "iwlwifi-QuZ-a0-hr-b0-77.ucode");   /* QuZ: always a0; HR1 runs hr-b0 */
+		fw(qu[i], 0x332, 0x105110, NULL);                               /* JF radio: not supported */
+	}
+	if (iwl_pci_lookup(0x2723)->integrated || !iwl_pci_lookup(0x2723)->bisr_workaround) {
+		printf("FAIL table 2723\n");
+		fails++;
+	}
+	if (iwl_pci_lookup(0x43f0)->ltr_delay != IWL_LTR_DELAY_2500US || !iwl_pci_lookup(0xa0f0)->low_latency_xtal ||
+	    iwl_pci_lookup(0x34f0)->xtal_latency != 1820 || iwl_pci_lookup(0x02f0)->ltr_delay != IWL_LTR_DELAY_200US) {
+		printf("FAIL latency rows\n");
+		fails++;
+	}
+	if (iwl_pci_lookup(0x1234)) {
+		printf("FAIL unknown id found\n");
+		fails++;
+	}
+	fw(0x2723, 0x340, 0x10a100, "iwlwifi-cc-a0-77.ucode");
+	fw(0x2723, 0x300, 0x10a100, NULL);                                  /* unknown MAC type */
+	name(0x2723, 0x0084, 0x10a100, "Intel Wi-Fi 6 AX200");
+	name(0x2723, 0x1654, 0x10a100, "Killer Wi-Fi 6 AX1650x");
+	name(0x02f0, 0x0074, 0x10a100, "Intel Wi-Fi 6 AX201");
+	name(0xa0f0, 0x1651, 0x10a100, "Killer Wi-Fi 6 AX1650s");
+	name(0x4df0, 0x0244, 0x10c100, "Intel Wi-Fi 6 AX101");
+	name(0x06f0, 0x0274, 0x10a100, "Intel Wi-Fi 6 AX203");
+	printf("%s: device table and firmware names\n", fails ? "FAILED" : "ok");
+	return fails != 0;
+}
