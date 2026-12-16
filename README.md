@@ -180,7 +180,8 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   access Apple's own programs have: Apple-made keychain ACLs, every item in the "apple:" partition, Apple-identity TCC
   records. `anchor apple generic` and certificate-field requirements are not affected (they still fail for ad-hoc code).
 - What is listed (owner decisions D1 and Q1), each slice by the cdhash it has on the finished volume:
-  - every x86_64 slice of the paths m27aot built (`payload/aot/list.tsv`, signed ad hoc by m27aot, page hashes intact);
+  - every x86_64 slice whose cdhash is one of the payload's m27aot outputs (`payload/aot/list.tsv` and its files,
+    signed ad hoc by m27aot, page hashes intact), wherever the install step put it (m27-apply moves some aside);
   - every x86_64 slice that carries Apple's CMS signature (with the macOS software signing marker) and whose page
     hashes still match; dyld must be among them;
   - every Apple binary our build patched and re-signed ad hoc (importcheck's weakened imports, m27-apply's patches):
@@ -212,4 +213,5 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
 - Tests: `AnathemaAMFI/tests/run.sh` (table checks, lookup, the call's argument handling on a simulated user address
   space; also run by `cargo test -p anathema-media`, which feeds it the pipeline's own output);
   `AnathemaAMFI/tests/vm_trust_cache.sh` is the in-guest test for a VM (codesign `anchor apple` on recompiled programs,
-  a tampered copy fails, the sysctls).
+  a tampered copy fails, the sysctls); `tests/tctest.c` (built on Linux by `build_tctest.sh`) asks call 0x5f directly
+  and runs Security's static and dynamic checks.
