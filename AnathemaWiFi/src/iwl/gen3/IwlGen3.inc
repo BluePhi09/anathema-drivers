@@ -246,7 +246,7 @@ uint32_t IwlBackend::crfRfId()
 	case REG_CRF_ID_TYPE_HR_NONE_CDB_1X1: type = IWL_RF_TYPE_HR1; break;
 	case REG_CRF_ID_TYPE_HR_NONE_CDB:
 	case REG_CRF_ID_TYPE_HR_CDB: type = IWL_RF_TYPE_HR2; break;
-	case REG_CRF_ID_TYPE_JF_1: type = 0x108; break;         /* known, and refused by name: no firmware for it */
+	case REG_CRF_ID_TYPE_JF_1: type = 0x108; break;         /* with a 22000 or 9000 MAC; no firmware here for a newer one */
 	case REG_CRF_ID_TYPE_JF_2: type = 0x105; break;
 	default:
 		LOG("the OTP has no RF type and the radio's id 0x%08x is none we know", crf);

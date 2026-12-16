@@ -18,6 +18,10 @@ NAMES = [
     "iwlwifi-Qu-b0-hr-b0-77.ucode",
     "iwlwifi-Qu-c0-hr-b0-77.ucode",
     "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+    # the same MACs with the older JF radio: 9560/9462/9461
+    "iwlwifi-Qu-b0-jf-b0-77.ucode",
+    "iwlwifi-Qu-c0-jf-b0-77.ucode",
+    "iwlwifi-QuZ-a0-jf-b0-77.ucode",
     # AX210 generation (gen3): AX210 (Ty), AX211 (So; Ma on Meteor Lake), and So with an HR radio (12th-generation
     # AX201/AX203/AX101); the GF radio's platform NVM files go with the GF firmware
     "iwlwifi-ty-a0-gf-a0-77.ucode",
@@ -27,6 +31,9 @@ NAMES = [
     "iwlwifi-so-a0-hr-b0-77.ucode",
     "iwlwifi-ma-b0-gf-a0-89.ucode",
     "iwlwifi-ma-b0-gf-a0.pnvm",
+    # 9000 family (gen1): the 9260 card; the CNVi 9560/9462/9461
+    "iwlwifi-9260-th-b0-jf-b0-46.ucode",
+    "iwlwifi-9000-pu-b0-jf-b0-46.ucode",
 ]
 
 

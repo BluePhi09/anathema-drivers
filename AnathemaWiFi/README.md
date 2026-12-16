@@ -5,6 +5,7 @@ AX211/AX201/AX203/AX101 of 12th generation and later ones): the chip backend (`s
 `include/wifi_backend.h`) and an Ethernet front end (`AnathemaWiFi.cpp`, `anx_sysctl.c`). The native macOS Wi-Fi
 front end on the same backend is `../AnxWiFi80211`; its [README](../AnxWiFi80211/README.md) covers both drivers:
 building, firmware, what was tested (QEMU only, emulated card) and the limits. Licences: THIRD_PARTY.md.
+The backend also drives the Wi-Fi 5 generation, Wireless-AC 9260, 9560, 9462 and 9461 (`src/iwl/gen1`).
 
 Built with `QWX_FW_DIR`, it also drives the Qualcomm WCN6855 and QCA6390 (chip backend `src/qwx`).
 

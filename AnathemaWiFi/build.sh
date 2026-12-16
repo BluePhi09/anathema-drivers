@@ -29,6 +29,7 @@ cc1 $SRC/iwl/fw.c fw
 cc1 $SRC/iwl/iwl_devices.c devices
 cc1 $SRC/iwl/bss_params.c bssparams
 cc1 $SRC/iwl/gen3/pnvm.c pnvm
+cc1 $SRC/iwl/amrr.c amrr
 cc1 $B/fw_blob.c fw_blob
 cxx1 $SRC/iwl/IwlBackend.cpp backend
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there

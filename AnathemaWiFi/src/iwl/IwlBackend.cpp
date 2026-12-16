@@ -45,6 +45,7 @@
 #include "rx_frame.h"
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
+#include "amrr.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -146,7 +147,7 @@ class IwlBackend : public WiFiBackend {
 public:
 	IwlBackend(IOService *owner, IOPCIDevice *pci, WiFiBackendClient *client, const iwl_pci_dev *dev);
 	~IwlBackend() override;
-	bool attach();
+	virtual bool attach();
 
 	int powerOn() override;
 	void powerOff() override;
@@ -347,48 +348,53 @@ public:
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
 
-	bool transInit();
-	void transStop();
+	virtual bool transInit();
+	virtual void transStop();
 	bool loadFirmware();
 	/* where the device may fill to: inside the ring, in steps of 8 (iwl_pcie_rxq_inc_wr_ptr, iwm, iwx) */
 	uint32_t rxWidx() const { return rxWrite & (kRxQueueSize - 1) & ~7u; }
 	void rxRestock();
 	void rxHandle();
-	void handlePacket(const uint8_t *pkt, uint32_t len);
+	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
-	void handleTxResp(const uint8_t *p, uint32_t len);
+	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
+	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
-	int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
+	virtual int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
 	    uint32_t *respLen = nullptr, uint32_t ms = 2000);
-	int sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
+	virtual int sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
 	    bool mgmt,
 	    bool tlcRate = false);
+	/* hooks for a generation whose firmware does these differently (gen1/IwlGen1.inc) */
+	virtual int protectSession();
+	virtual void removePairwiseKey();
+	int finishScan(uint64_t scanStart);
 
-	int fwInit();
-	int doScan(const WiFiScanRequest &r);
+	virtual int fwInit();
+	virtual int doScan(const WiFiScanRequest &r);
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
-	int addContexts(const Bss &b);
+	virtual int addContexts(const Bss &b);
 	int addPhyContext(uint8_t channel);
 	void removePhyContext();
-	void removeContexts();
-	int addStation(bool assoc);
+	virtual void removeContexts();
+	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
 	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
 	virtual void setAssociated();
 	/* called by the control thread while the device is up, after every event and at least every tickMs */
 	virtual void periodic();
 	uint32_t tickMs = 1000;
-	int movePhyContext(uint8_t channel);
+	virtual int movePhyContext(uint8_t channel);
 	int sendRlc();
 	virtual void flushStation();
-	void unprotectSession();
+	virtual void unprotectSession();
 	void followBeacon();
 	void channelSwitch();
 	uint32_t basicRate() const;
@@ -396,7 +402,7 @@ public:
 	void announceSwitch(const anx_bss_params &p);
 	void setChannelMap(const uint32_t *flags, uint32_t n);
 	bool channelOk(uint8_t ch) const;
-	int updateCountry(uint16_t mcc, uint8_t source);
+	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
 	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
@@ -405,8 +411,11 @@ public:
 	void blockRadio(int why);
 	void radioSwitch();
 	bool txPending() const { return ((dataWrite - dataRead) & (kDataQueueSize - 1)) != 0; }
-	int addDataQueue();
-	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	virtual int addDataQueue();
+	bool keyThere(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len) const;
+	void keyTaken(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, bool ok);
+	void askCountry();
+	virtual int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendAuth();
 	int sendAssoc(const WiFiJoinParams &p);
 	void groupRekey();
@@ -415,7 +424,7 @@ public:
 	int sendEapol(const uint8_t *eapol, size_t len, bool protect);
 	void setLink(uint32_t state, int reason);
 	const Bss *findBss(const WiFiJoinParams &p);
-	void configureTlc();
+	virtual void configureTlc();
 	void forgetBss(const uint8_t *bssid)
 	{
 		for (int i = 0; i < kMaxScan; i++)
@@ -1030,6 +1039,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		resetDone = true;               /* gen3: the answer to gen3StopHandshake() */
 	if (gen3 && (hw & MSIX_HW_INT_CAUSES_REG_IML))
 		imlDone = true;
+	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
 		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
 	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
@@ -1860,23 +1870,26 @@ int IwlBackend::fwInit()
 			LOG("temperature control refused by the firmware");
 	}
 
-	/* LAR (location-aware regulatory, set in most cards' NVM): the firmware keeps TX off and only scans
-	 * passively until it has a country; like iwlmvm's iwl_mvm_init_mcc and iwx's iwx_send_update_mcc_cmd, ask
-	 * for "ZZ" (world) with source GET_CURRENT, which lets the firmware keep what it knows (BIOS, beacons). A
-	 * country somebody gave is asked for by name */
-	if (lar) {
-		char cc[2];
-		IOLockLock(evLock);
-		memcpy(cc, country, 2);
-		mccFound = 0;
-		IOLockUnlock(evLock);
-		if (cc[0] != '0')
-			updateCountry((uint16_t)(cc[0] << 8 | cc[1]), MCC_SOURCE_MCC_API);
-		else
-			updateCountry((uint16_t)('Z' << 8 | 'Z'), (fw.api[IWL_UCODE_TLV_API_WIFI_MCC_UPDATE / 32] &
-			    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW);
-	}
+	if (lar)
+		askCountry();
 	return kWiFiOK;
+}
+
+/* LAR (location-aware regulatory, set in most cards' NVM): the firmware keeps TX off and only scans passively until it has a
+ * country; like iwlmvm's iwl_mvm_init_mcc and iwx's iwx_send_update_mcc_cmd, ask for "ZZ" (world) with source GET_CURRENT,
+ * which lets the firmware keep what it knows (BIOS, beacons). A country somebody gave is asked for by name */
+void IwlBackend::askCountry()
+{
+	char cc[2];
+	IOLockLock(evLock);
+	memcpy(cc, country, 2);
+	mccFound = 0;
+	IOLockUnlock(evLock);
+	if (cc[0] != '0')
+		updateCountry((uint16_t)(cc[0] << 8 | cc[1]), MCC_SOURCE_MCC_API);
+	else
+		updateCountry((uint16_t)('Z' << 8 | 'Z'), (fw.api[IWL_UCODE_TLV_API_WIFI_MCC_UPDATE / 32] &
+		    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW);
 }
 
 /* tell the firmware the country; its answer is the list of channels with what is allowed on them */
@@ -2131,7 +2144,13 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 		scanning = false;
 		return r;
 	}
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, linked ? 25000 : 10000);
+	return finishScan(scanStart);
+}
+
+/* wait for a scan the firmware has taken, and count what came in since it started */
+int IwlBackend::finishScan(uint64_t scanStart)
+{
+	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
 		iwl_umac_scan_abort ab = { scanUid, 0 };
@@ -2413,15 +2432,31 @@ int IwlBackend::addDataQueue()
 	return kWiFiOK;
 }
 
+/* the same key again would start its packet numbers over (key reinstallation). wpa.c does not ask for it; an external
+ * supplicant might */
+bool IwlBackend::keyThere(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len) const
+{
+	auto &in = keyIn[pairwise ? 0 : 1 + (idx & 3)];
+	if (!in.valid || len > sizeof in.key || memcmp(in.key, key, len))
+		return false;
+	LOG("%s key %u is in the firmware already", pairwise ? "pairwise" : "group", idx);
+	return true;
+}
+
+void IwlBackend::keyTaken(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, bool ok)
+{
+	auto &in = keyIn[pairwise ? 0 : 1 + (idx & 3)];
+	in.valid = ok && len <= sizeof in.key;
+	if (in.valid) {
+		bzero(in.key, sizeof in.key);
+		memcpy(in.key, key, len);
+	}
+}
+
 int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
 {
-	/* the same key again would start its packet numbers over (key reinstallation). wpa.c does not ask for it; an
-	 * external supplicant might */
-	auto &in = keyIn[pairwise ? 0 : 1 + (idx & 3)];
-	if (in.valid && len <= sizeof in.key && !memcmp(in.key, key, len)) {
-		LOG("%s key %u is in the firmware already", pairwise ? "pairwise" : "group", idx);
+	if (keyThere(pairwise, idx, key, len))
 		return kWiFiOK;
-	}
 	iwl_sec_key_cmd k;
 	bzero(&k, sizeof k);
 	k.action = FW_CTXT_ACTION_ADD;
@@ -2441,11 +2476,7 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	IOSimpleLockUnlock(pnLock);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
-	in.valid = !r && len <= sizeof in.key;
-	if (in.valid) {
-		bzero(in.key, sizeof in.key);
-		memcpy(in.key, key, len);
-	}
+	keyTaken(pairwise, idx, key, len, !r);
 	return r;
 }
 
@@ -2566,6 +2597,17 @@ void IwlBackend::setLink(uint32_t state, int reason)
 	client->wifiLinkChanged(state, reason);
 }
 
+int IwlBackend::protectSession()
+{
+	iwl_mvm_session_prot_cmd sp;
+	bzero(&sp, sizeof sp);
+	sp.id_and_color = kMacId;
+	sp.action = FW_CTXT_ACTION_ADD;
+	sp.conf_id = SESSION_PROTECT_CONF_ASSOC;
+	sp.duration_tu = 900;
+	return sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp);
+}
+
 int IwlBackend::doJoin(const WiFiJoinParams &p)
 {
 	if (linkState != kLinkDown)
@@ -2631,19 +2673,13 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return r;
 	}
 	/* stay on the channel for the exchange (iwl_mvm_protect_assoc / session protection) */
-	iwl_mvm_session_prot_cmd sp;
-	bzero(&sp, sizeof sp);
-	sp.id_and_color = kMacId;
-	sp.action = FW_CTXT_ACTION_ADD;
-	sp.conf_id = SESSION_PROTECT_CONF_ASSOC;
-	sp.duration_tu = 900;
 	IOLockLock(evLock);
 	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
 	assocDone = false;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
 	sessionOn = true;
-	if ((r = sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp)) ||
+	if ((r = protectSession()) ||
 	    !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
 		LOG("join: no session protection start (%d), going on", r);
 
@@ -2921,6 +2957,17 @@ void IwlBackend::removeContexts()
 
 /* ---- the control thread: runs scans and joins so the front end never waits on the firmware ---------------- */
 
+void IwlBackend::removePairwiseKey()
+{
+	iwl_sec_key_cmd k;
+	bzero(&k, sizeof k);
+	k.action = FW_CTXT_ACTION_REMOVE;
+	k.u.remove.sta_mask = 1u << kStaId;
+	k.u.remove.key_id = 0;
+	k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP;
+	sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+}
+
 /* EAPOL while the link is up: the AP's group key handshake (a GTK rekey); message 2 goes back under the PTK */
 void IwlBackend::groupRekey()
 {
@@ -2952,13 +2999,7 @@ void IwlBackend::groupRekey()
 		 * new one. Without extended key IDs both keys use id 0, so they cannot overlap. */
 		for (int i = 0; i < 100 && (dataWrite & (kDataQueueSize - 1)) != dataRead; i++)
 			IOSleep(2);
-		iwl_sec_key_cmd k;
-		bzero(&k, sizeof k);
-		k.action = FW_CTXT_ACTION_REMOVE;
-		k.u.remove.sta_mask = 1u << kStaId;
-		k.u.remove.key_id = 0;
-		k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP;
-		sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+		removePairwiseKey();
 		keyIn[0].valid = false;
 		int r = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
 		LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed" : "installed");
@@ -3278,6 +3319,8 @@ void IwlBackend::getStats(WiFiStats *s) const
 	*s = stats;
 }
 
+#include "gen1/IwlGen1.inc"
+
 } /* namespace */
 
 anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi::WiFiBackendClient *client)
@@ -3291,12 +3334,13 @@ anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi
 		IOLog("AnathemaWiFi: 8086:%04x is not supported by the Intel backend\n", id);
 		return nullptr;
 	}
-	if (d->gen != IWL_GEN2 && d->gen != IWL_GEN3) {
+	if (d->gen != IWL_GEN1 && d->gen != IWL_GEN2 && d->gen != IWL_GEN3) {
 		/* other transport generations have their own backends; none is wired here */
 		IOLog("AnathemaWiFi: 8086:%04x needs the gen%u transport, not in this backend\n", id, d->gen);
 		return nullptr;
 	}
-	IwlBackend *b = new IwlBackend(owner, pci, client, d);
+	IwlBackend *b = d->gen == IWL_GEN1 ? new IwlGen1Backend(owner, pci, client, d) :
+	    new IwlBackend(owner, pci, client, d);
 	if (!b)
 		return nullptr;
 	if (!b->attach()) {

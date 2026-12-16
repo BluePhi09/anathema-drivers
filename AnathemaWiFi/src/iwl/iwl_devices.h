@@ -5,7 +5,7 @@
  *
  * Anathema: which Intel Wi-Fi devices the backend knows, and how it names their firmware. Collected from Linux
  * 7.3.8 drivers/net/wireless/intel/iwlwifi: the PCI table and dev-info table of pcie/drv.c, the per-family
- * configuration of cfg/22000.c, cfg/ax210.c, cfg/rf-hr.c and cfg/rf-gf.c, fw/pnvm.c (when a PNVM file is used), iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
+ * configuration of cfg/9000.c, cfg/22000.c, cfg/ax210.c, cfg/rf-jf.c, cfg/rf-hr.c and cfg/rf-gf.c, fw/pnvm.c (when a PNVM file is used), iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
  * CSR_HW_RF_ID field layout of iwl-csr.h. Those files carry "SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause";
  * Anathema uses them under BSD-3-Clause (the full terms are in iwl_api.h). Plain C, no allocation: the kext and the
  * host test (test/test_devices.c) build the same file.
@@ -50,7 +50,12 @@ struct iwl_pci_dev {
 #define IWL_HW_RFID_IS_CDB(v)   (((v) & 0x10000000) >> 28)
 /* the subsystem id says how the module is built */
 #define IWL_SUBDEVICE_BW_LIM(s) (((s) & 0x0200) >> 9)
+#define IWL_SUBDEVICE_RF_ID(s)  (((s) & 0x00f0) >> 4)
+#define IWL_RF_ID_JF            0x3
+#define IWL_RF_ID_JF1_DIV       0xa
 
+#define IWL_MAC_TYPE_PU         0x31
+#define IWL_MAC_TYPE_TH         0x32
 #define IWL_MAC_TYPE_QU         0x33
 #define IWL_MAC_TYPE_CC         0x34
 #define IWL_MAC_TYPE_QUZ        0x35
@@ -59,6 +64,8 @@ struct iwl_pci_dev {
 #define IWL_MAC_TYPE_SOF        0x43
 #define IWL_MAC_TYPE_MA         0x44
 #define IWL_RF_TYPE_GF          0x10d
+#define IWL_RF_TYPE_JF2         0x105
+#define IWL_RF_TYPE_JF1         0x108
 #define IWL_RF_TYPE_HR2         0x10a
 #define IWL_RF_TYPE_HR1         0x10c
 
