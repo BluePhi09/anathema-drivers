@@ -69,25 +69,59 @@ static inline int ps2_key_byte(PS2Keyboard *k, uint8_t b) {
     return PS2_NOTHING;
 }
 
+enum PS2MouseID : uint8_t { PS2_BASIC = 0, PS2_WHEEL = 3, PS2_EXPLORER = 4 };
+
+/* Sample rates 200/100/80 unlock the wheel. Only wheel mice need the second probe for buttons 4 and 5. */
+template<class Send, class Read>
+static inline PS2MouseID ps2_mouse_probe(Send send, Read read) {
+    auto identify = [&](uint8_t middle) -> int {
+        const uint8_t sequence[] = {0xf3, 200, 0xf3, middle, 0xf3, 80, 0xf2};
+        for (uint8_t cmd : sequence)
+            if (!send(cmd)) return -1;
+        return read();
+    };
+    int id = identify(100);
+    if (id == PS2_EXPLORER) return PS2_EXPLORER;
+    if (id != PS2_WHEEL) return PS2_BASIC;
+    id = identify(200);
+    if (id == PS2_BASIC) return PS2_BASIC;
+    return id == PS2_EXPLORER ? PS2_EXPLORER : PS2_WHEEL;
+}
+
 struct PS2Mouse {
     uint8_t packet[4];
     uint8_t have;
-    uint8_t size;       /* 3, or 4 with a wheel */
+    PS2MouseID id;
+    uint8_t sideButtons;
+    int size() const { return id == PS2_BASIC ? 3 : 4; }
 };
 
 /* feeds one byte from the mouse; 1 when report[4] = buttons, x, y, wheel is ready */
 static inline int ps2_mouse_byte(PS2Mouse *m, uint8_t b, uint8_t report[4]) {
     if (!m->have && !(b & 0x08)) return 0;                       /* the first byte always has bit 3: resync */
     m->packet[m->have++] = b;
-    if (m->have < m->size) return 0;
+    if (m->have < m->size()) return 0;
     m->have = 0;
     uint8_t f = m->packet[0];
     int x = m->packet[1] - ((f << 4) & 0x100);
     int y = m->packet[2] - ((f << 3) & 0x100);
     if (f & 0xc0) x = y = 0;                                     /* overflow */
     y = -y;                                                      /* PS/2 counts up, HID counts down */
-    int w = m->size == 4 ? -(int8_t)m->packet[3] : 0;
+    int w = 0;
     report[0] = f & 7;
+    if (m->id == PS2_WHEEL) w = -(int8_t)b;
+    if (m->id == PS2_EXPLORER) {
+        /* Extended scroll packets carry a signed six-bit delta instead of button state.
+           Ignore horizontal scroll (0x40) without releasing a held button. */
+        switch (b & 0xc0) {
+        case 0x40: break;
+        case 0x80: w = (b & 0x20) - (b & 0x1f); break;
+        default:
+            m->sideButtons = (b >> 1) & 0x18;
+            w = (b & 8) - (b & 7);                              /* negate signed low nibble */
+        }
+        report[0] |= m->sideButtons;
+    }
     report[1] = (uint8_t)(int8_t)(x < -127 ? -127 : x > 127 ? 127 : x);
     report[2] = (uint8_t)(int8_t)(y < -127 ? -127 : y > 127 ? 127 : y);
     report[3] = (uint8_t)(int8_t)(w < -127 ? -127 : w > 127 ? 127 : w);

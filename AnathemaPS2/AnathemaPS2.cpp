@@ -59,8 +59,8 @@ static const uint8_t kKeyboardDescriptor[] = {
 };
 static const uint8_t kMouseDescriptor[] = {
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00,
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
-    0x75, 0x05, 0x95, 0x01, 0x81, 0x01,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+    0x75, 0x03, 0x95, 0x01, 0x81, 0x01,
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
     0xc0, 0xc0,
 };
@@ -218,11 +218,9 @@ class AnathemaPS2 : public IOService {
         command(0xae); command(0xa8); flush();
         *kbd = device(false, 0xf4);
         bool mouse = device(true, 0xf6);
-        packets.size = 3;
-        if (mouse) {                                          // the wheel knock: sample rates 200, 100, 80
-            const uint8_t knock[] = {0xf3, 200, 0xf3, 100, 0xf3, 80, 0xf2};
-            for (uint8_t k : knock) device(true, k);
-            if (waitData() == 3) packets.size = 4;
+        if (mouse) {
+            packets.id = ps2_mouse_probe([](uint8_t cmd) { return device(true, cmd); },
+                                         [] { return waitData(); });
             device(true, 0xf3); device(true, 100);
             mouse = device(true, 0xf4);
         }
@@ -246,7 +244,7 @@ public:
         bool driven = interrupts(kbd, mouse);
         timer->setTimeoutMS(kPollMs);       // also with interrupts: once, for what came while they were off
         polled = !driven;
-        IOLog("AnathemaPS2: keyboard %d, mouse %d (%d byte packets), %s\n", kbd, mouse, packets.size,
+        IOLog("AnathemaPS2: keyboard %d, mouse %d (id %d, %d byte packets), %s\n", kbd, mouse, packets.id, packets.size(),
               driven ? "interrupts" : "polled");
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
@@ -269,10 +267,14 @@ public:
         asleep = state == 0;
         IOLockUnlock(portLock);
         if (asleep) { timer->cancelTimeout(); return IOPMAckImplied; }
-        IOLog("AnathemaPS2: wake: controller %d, keyboard %d, mouse %d\n", ok, kbd, mouse);
+        IOLog("AnathemaPS2: wake: controller %d, keyboard %d, mouse %d (id %d)\n", ok, kbd, mouse, packets.id);
         if (keyboard) {                                        // a key held into the sleep was never seen going up
             uint8_t r[9] = {1};
             keyboard->send(r, sizeof(r));
+        }
+        if (pointer) {
+            uint8_t r[4] = {};
+            pointer->send(r, sizeof(r));
         }
         timer->setTimeoutMS(kPollMs);
         return IOPMAckImplied;
