@@ -87,7 +87,7 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
 }
 
 /* struct mac_policy_ops is a table of hook pointers whose slots move between xnu versions. 27.3's __mac_syscall
- * (26C5056a, x86_64) finds the policy by name and calls `[ops + 0x3a8](proc, call, arg)`: slot 117,
+ * (26C5056a and 26C60, x86_64) finds the policy by name and calls `[ops + 0x3a8](proc, call, arg)`: slot 117,
  * mpo_policy_syscall. (Its two earlier `call [ops + 0x388]` are a check hook it runs on every policy for every
  * policy call: a function there that answers for the wrong hook denies all of them, and nothing starts.)
  * Every other slot stays null (no hook). 512 slots is more than the kernel's table, so no hook lookup of any 27
