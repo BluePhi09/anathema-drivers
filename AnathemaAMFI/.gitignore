@@ -1,0 +1,5 @@
+# build.sh output (tc_data.c carries a build's trust cache: never commit it)
+tc_data.c
+*.o
+/AnathemaAMFI
+*.kext/

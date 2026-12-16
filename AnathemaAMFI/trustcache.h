@@ -1,0 +1,70 @@
+/* AnathemaAMFI's build-time trust cache: the table, its checks and the answer to AMFI call 95.
+ *
+ * Plain C with no kernel headers, so the same file builds into the kext and into the host test
+ * (tests/trustcache_test.c). The format is the one crates/anathema-media/src/trustcache.rs writes:
+ *   header 32 bytes  "ANTC", version u32 = 1, build UUID[16], entry count u32, reserved u32 = 0 (little-endian)
+ *   entries          count x 22 bytes: cdhash[20], hash type, flags; ascending by cdhash, no duplicates
+ *   trailer          SHA-256 of everything before it
+ * Any fault rejects the whole table (fail closed: no entries, every query answers "not in a trust cache"). */
+#ifndef ANX_TRUSTCACHE_H
+#define ANX_TRUSTCACHE_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define ANX_TC_HEADER 32
+#define ANX_TC_ENTRY 22
+#define ANX_TC_TRAILER 32
+#define ANX_TC_CDHASH 20
+#define ANX_TC_MAX_ENTRIES (1u << 20)
+
+/* AMFI's policy syscall numbers this file knows */
+#define ANX_AMFI_CALL_TRUST_CACHE_QUERY 0x5f
+
+/* errno values (the same on macOS and Linux; the kext cannot include sys/errno.h here) */
+#define ANX_EFAULT 14
+#define ANX_EINVAL 22
+
+enum anx_tc_status {
+    ANX_TC_OK = 0,
+    ANX_TC_ABSENT,     /* the build compiled no table in */
+    ANX_TC_SHORT,      /* shorter than header + trailer */
+    ANX_TC_MAGIC,
+    ANX_TC_VERSION,
+    ANX_TC_RESERVED,
+    ANX_TC_TOO_MANY,
+    ANX_TC_SIZE,       /* size does not match the entry count */
+    ANX_TC_CHECKSUM,   /* trailer SHA-256 differs */
+    ANX_TC_ORDER,      /* not strictly ascending (unsorted or a duplicate) */
+};
+
+struct anx_tc {
+    const uint8_t *entries; /* inside the blob given to anx_tc_load, which must outlive this */
+    uint32_t count;
+    int status;
+    uint8_t uuid[16];
+};
+
+const char *anx_tc_reason(int status);
+
+/* Check `blob` and point `t` at its entries. Returns the status; on anything but ANX_TC_OK, t->count is 0. */
+int anx_tc_load(struct anx_tc *t, const uint8_t *blob, size_t len);
+
+/* 1 if `cdhash` (20 bytes) is in the table, else 0 (binary search) */
+int anx_tc_contains(const struct anx_tc *t, const uint8_t *cdhash);
+
+/* user memory access, as the kernel's copyin/copyout: 0 or an errno */
+typedef int (*anx_copyin_fn)(uint64_t uaddr, void *kaddr, size_t len, void *ctx);
+typedef int (*anx_copyout_fn)(const void *kaddr, uint64_t uaddr, size_t len, void *ctx);
+
+/* AMFI call 95 (0x5f), the trust cache query of 27.3's Security.framework. `arg` points at the caller's 24-byte
+ * block: +0 u64 address of a 64-byte hash buffer, +8 u32 number of valid hash bytes (20..64), +12 u32 unused,
+ * +16 u64 result. The first 20 bytes of the hash are looked up and the result is written as 1 (found) or 0.
+ * Returns 0, EINVAL for a length outside 20..64, EFAULT when the block or the hash cannot be read or the result
+ * cannot be written (callers take any error as "not trusted"). `cdhash_out` (20 bytes, may be NULL) gets the
+ * hash looked up, `found_out` (may be NULL) the answer, for the caller's log. */
+int anx_tc_call95(const struct anx_tc *t, uint64_t arg, anx_copyin_fn in, anx_copyout_fn out, void *ctx,
+                  uint8_t *cdhash_out, int *found_out);
+
+void anx_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+
+#endif
