@@ -36,6 +36,24 @@
 			<key>IOProviderClass</key>
 			<string>IOACPIPlatformDevice</string>
 		</dict>
+		<key>AnathemaI2CHID Intel ACPI</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.i2chid</string>
+			<key>IOClass</key>
+			<string>AnathemaI2CHID</string>
+			<key>IONameMatch</key>
+			<array>
+				<string>INT33C2</string>
+				<string>INT33C3</string>
+				<string>INT3432</string>
+				<string>INT3433</string>
+			</array>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOACPIPlatformDevice</string>
+		</dict>
 		<key>AnathemaI2CHID Intel</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

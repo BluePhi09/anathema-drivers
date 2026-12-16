@@ -1,8 +1,10 @@
 // AnathemaI2CHID: laptop touchpads and keyboards that sit on an I2C bus (ACPI PNP0C50, "HID over I2C").
-//   AnathemaI2CHID     drives one DesignWare controller: Intel LPSS (PCI) or AMD FCH (ACPI AMDI0010)
+//   AnathemaI2CHID     drives one DesignWare controller: Intel LPSS (PCI, or ACPI INT33C2/3 on Haswell and
+//                      INT3432/3 on Broadwell) or AMD FCH (ACPI AMDI0010)
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
-// A device whose _CRS names an I/O APIC interrupt is read when it raises it; one that has a GPIO interrupt is polled
-// every 8 ms (there is no GPIO driver). A precision touchpad stays in its mouse mode.
+// A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
+// read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
+// else it is polled every 8 ms. A precision touchpad stays in its mouse mode.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -46,6 +48,7 @@ struct Controller {
     bool lpss;
     volatile uint8_t *base;
     IOLock *lock;
+    DWTiming timing;
 };
 static uint32_t mmioRead(void *c, uint32_t r) { return *(volatile uint32_t *)(((Controller *)c)->base + r); }
 static void mmioWrite(void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)(((Controller *)c)->base + r) = v; }
@@ -165,7 +168,53 @@ class AnathemaI2CHID : public IOService {
         d->release();
         if (!map) return false;
         c.base = (volatile uint8_t *)map->getVirtualAddress();
+        openClock(provider);
         return true;
+    }
+
+    /* Haswell's and Broadwell's LPSS in ACPI mode: the clock gate in the private registers at 0x800. OpenBSD's
+     * dwiic_acpi opens it on Broadwell, where it can be shut after boot or S3; Linux's LPSS code does so on Haswell
+     * too, so here on all four. */
+    void openClock(IOService *provider) {
+        static const char *const ids[] = {"INT33C2", "INT33C3", "INT3432", "INT3433"};
+        for (const char *id : ids) {
+            OSString *s = OSString::withCString(id);
+            bool match = s && provider->compareName(s);
+            OSSafeReleaseNULL(s);
+            if (match) { mmioWrite(&c, 0x800, 1); return; }
+        }
+    }
+
+    /* Bus timing from the firmware's SSCN and FMCN (high count, low count, SDA hold), as OpenBSD's dwiic_acpi, and
+     * standard mode if a device on the bus is no faster than 100 kHz in its _CRS, as Linux does. */
+    void readTiming(IORegistryEntry *node, OSIterator *children) {
+        static const char *const methods[2] = {"SSCN", "FMCN"};
+        uint32_t slowest = 0, nodes = 0;
+        for (int i = 0; i < 2; i++) {
+            OSObject *o = evaluate(node, methods[i]);
+            OSArray *a = OSDynamicCast(OSArray, o);
+            OSNumber *n[3] = {};
+            for (unsigned k = 0; a && k < 3 && k < a->getCount(); k++) n[k] = OSDynamicCast(OSNumber, a->getObject(k));
+            if (n[0] && n[1]) {
+                (i ? c.timing.fs_hcnt : c.timing.ss_hcnt) = (uint16_t)n[0]->unsigned32BitValue();
+                (i ? c.timing.fs_lcnt : c.timing.ss_lcnt) = (uint16_t)n[1]->unsigned32BitValue();
+                if (i && n[2]) c.timing.sda_hold = n[2]->unsigned32BitValue();
+            }
+            OSSafeReleaseNULL(o);
+        }
+        while (IORegistryEntry *child = OSDynamicCast(IORegistryEntry, children->getNextObject())) {
+            OSObject *o = evaluate(child, "_CRS");
+            OSData *crs = OSDynamicCast(OSData, o);
+            uint32_t hz = crs ? crs_i2c_speed((const uint8_t *)crs->getBytesNoCopy(), crs->getLength()) : 0;
+            if (hz && (!slowest || hz < slowest)) slowest = hz;
+            nodes++;
+            OSSafeReleaseNULL(o);
+        }
+        children->reset();
+        c.timing.standard = slowest && slowest <= 100000;
+        c.bus.timing = &c.timing;
+        IOLog("AnathemaI2CHID: %u device%s in ACPI, %s mode%s%s\n", (unsigned)nodes, nodes == 1 ? "" : "s",
+              c.timing.standard ? "standard" : "fast", c.timing.ss_hcnt ? ", SSCN" : "", c.timing.fs_hcnt ? ", FMCN" : "");
     }
 
     void addDevice(IORegistryEntry *child) {
@@ -175,7 +224,11 @@ class AnathemaI2CHID : public IOService {
         if (OSData *crs = OSDynamicCast(OSData, o))
             address = crs_i2c_address((const uint8_t *)crs->getBytesNoCopy(), crs->getLength());
         OSSafeReleaseNULL(o);
-        if (!address || count >= kMaxDevices || !descriptorRegister(child, &reg)) return;
+        if (!address || count >= kMaxDevices) return;
+        if (!descriptorRegister(child, &reg)) {
+            IOLog("AnathemaI2CHID: %s at 0x%x: no HID descriptor register (_DSM)\n", child->getName(), address);
+            return;
+        }
         run(child, "_PS0");
         IOSleep(60);
         AnathemaI2CDevice *h = OSTypeAlloc(AnathemaI2CDevice);
@@ -189,11 +242,17 @@ class AnathemaI2CHID : public IOService {
         }
         h->startUp();
         if (!h->init()) { h->release(); return; }
+        const char *failed = nullptr;
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
         h->setProperty("HIDDefaultBehavior", "");
-        if (!h->attach(this)) { h->release(); return; }
-        if (!h->start(this)) { h->detach(this); h->release(); return; }
+        if (!h->attach(this)) failed = "attach";
+        else if (!h->start(this)) { h->detach(this); failed = "start (report descriptor)"; }
+        if (failed) {
+            IOLog("AnathemaI2CHID: %04x:%04x at 0x%x: %s failed\n", h->hid.vendor, h->hid.product, address, failed);
+            h->release();
+            return;
+        }
         h->registerService();
         devices[count++] = h;
         child->retain();
@@ -201,10 +260,127 @@ class AnathemaI2CHID : public IOService {
         IOService *nub = OSDynamicCast(IOService, child);
         if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
             h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
+        if (!h->interrupt) h->interrupt = gpioInterrupt(h, child);
         if (h->interrupt && loop->addEventSource(h->interrupt) != kIOReturnSuccess) OSSafeReleaseNULL(h->interrupt);
         if (h->interrupt) h->interrupt->enable(); else polled = true;
         IOLog("AnathemaI2CHID: %04x:%04x at 0x%x, %s\n", h->hid.vendor, h->hid.product, address,
               h->interrupt ? "interrupt" : "polled");
+    }
+
+    /* a child of @scope in the ACPI plane by its 4-character name (nubs drop the trailing underscores); retained */
+    static IORegistryEntry *acpiChild(IORegistryEntry *scope, const char want[4], const IORegistryPlane *plane) {
+        IORegistryEntry *found = nullptr;
+        OSIterator *it = scope->getChildIterator(plane);
+        while (IORegistryEntry *e = it && !found ? OSDynamicCast(IORegistryEntry, it->getNextObject()) : nullptr) {
+            char have[4] = {'_', '_', '_', '_'};
+            const char *name = e->getName(plane);
+            for (int k = 0; k < 4 && name && name[k]; k++) have[k] = name[k];
+            if (!memcmp(have, want, 4)) { e->retain(); found = e; }
+        }
+        OSSafeReleaseNULL(it);
+        return found;
+    }
+
+    /* The node a namespace path in a _CRS names: absolute (\_SB.GPIO), with ^ for a parent scope, or relative to
+     * the device, a single name searched upwards as ACPI does. Retained, or none. */
+    static IORegistryEntry *acpiLookup(IORegistryEntry *device, const char *path) {
+        const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+        if (!plane) return nullptr;
+        bool search = path[0] != '\\' && path[0] != '^' && !strchr(path, '.');
+        IORegistryEntry *at = path[0] == '\\' ? IORegistryEntry::getRegistryRoot() : device;
+        if (path[0] == '\\') path++;
+        at->retain();
+        for (; *path == '^'; path++) {
+            IORegistryEntry *up = at->copyParentEntry(plane);
+            at->release();
+            if (!(at = up)) return nullptr;
+        }
+        while (*path) {
+            char want[4] = {'_', '_', '_', '_'};
+            for (int k = 0; k < 4 && *path && *path != '.'; k++) want[k] = *path++;
+            if (*path && *path != '.') { at->release(); return nullptr; }       // longer than a name
+            if (*path == '.') path++;
+            IORegistryEntry *found = acpiChild(at, want, plane);
+            while (!found && search) {
+                IORegistryEntry *up = at->copyParentEntry(plane);
+                if (!up) break;
+                at->release();
+                at = up;
+                found = acpiChild(at, want, plane);
+            }
+            at->release();
+            if (!(at = found)) return nullptr;
+        }
+        return at;
+    }
+
+    /* The interrupt controller the GPIO controller's driver published (InterruptControllerName on it). Waits until
+     * matching on that node is over: the controller may start after this one. */
+    static const OSSymbol *gpioController(IOService *gpio) {
+        for (int ms = 0; ms < 10000; ms += 20) {
+            const OSSymbol *name = nullptr;
+            if (OSIterator *it = gpio->getClientIterator()) {
+                while (OSObject *o = it->getNextObject()) {
+                    IOService *s = OSDynamicCast(IOService, o);
+                    OSSymbol *n = s && s->metaCast("IOInterruptController") ?
+                        OSDynamicCast(OSSymbol, s->getProperty("InterruptControllerName")) : nullptr;
+                    if (n) { n->retain(); name = n; break; }
+                }
+                it->release();
+            }
+            if (name || ((gpio->getState() & kIOServiceRegisteredState) && !gpio->getBusyState())) return name;
+            IOSleep(20);
+        }
+        return nullptr;
+    }
+
+    /* A GpioInt in the device's _CRS, made an ordinary interrupt source of the HID device: its pin and flags are the
+     * specifier the GPIO controller's driver reads. None if no driver took that controller. */
+    IOInterruptEventSource *gpioInterrupt(AnathemaI2CDevice *h, IORegistryEntry *child) {
+        uint16_t pin = 0, flags = 0;
+        char path[64];
+        OSObject *o = evaluate(child, "_CRS");
+        OSData *crs = OSDynamicCast(OSData, o);
+        bool has = crs && crs_gpio_int((const uint8_t *)crs->getBytesNoCopy(), crs->getLength(), &pin, &flags, path,
+                                       sizeof(path));
+        OSSafeReleaseNULL(o);
+        if (!has) return nullptr;
+        IORegistryEntry *node = acpiLookup(child, path);
+        IOService *gpio = OSDynamicCast(IOService, node);
+        const OSSymbol *name = gpio ? gpioController(gpio) : nullptr;
+        OSSafeReleaseNULL(node);
+        if (!name) {
+            IOLog("AnathemaI2CHID: GPIO %u of %s has no driver: polled\n", pin, path);
+            return nullptr;
+        }
+        uint32_t spec[2] = {pin, flags};
+        OSData *d = OSData::withBytes(spec, sizeof(spec));
+        OSArray *specs = d ? OSArray::withObjects((const OSObject **)&d, 1) : nullptr;
+        OSArray *names = OSArray::withObjects((const OSObject **)&name, 1);
+        if (specs && names) {
+            h->setProperty(gIOInterruptSpecifiersKey, specs);
+            h->setProperty(gIOInterruptControllersKey, names);
+        }
+        OSSafeReleaseNULL(d);
+        OSSafeReleaseNULL(specs);
+        OSSafeReleaseNULL(names);
+        IOInterruptEventSource *source = IOInterruptEventSource::interruptEventSource(this, raised, h, 0);
+        IOLog("AnathemaI2CHID: %04x:%04x uses GPIO %u of %s (%s, %s)%s\n", h->hid.vendor, h->hid.product, pin, path,
+              (flags & GPIO_INT_EDGE) ? "edge" : "level", (flags & GPIO_INT_POLARITY) == GPIO_INT_ACTIVE_LOW ?
+              "active low" : "active high", source ? "" : ": could not register it");
+        name->release();
+        return source;
+    }
+
+    /* AnathemaACPIPlatform registers a device's nub before it makes the nubs below it, so this can start before the
+     * touchpad's node exists (seen on two of seven boots in QEMU: the bus found empty). The platform publishes the
+     * resource "ACPI" once the whole namespace is there. */
+    static void waitForNamespace() {
+        OSDictionary *m = resourceMatching("ACPI");
+        IOService *acpi = m ? waitForMatchingService(m, 10ULL * 1000 * 1000 * 1000) : nullptr;
+        if (!acpi) IOLog("AnathemaI2CHID: the ACPI platform did not finish within 10 s\n");
+        OSSafeReleaseNULL(acpi);
+        OSSafeReleaseNULL(m);
     }
 
     /* the controller's node in the ACPI plane: the provider itself, or a PCI device's: the child of the PCI root with
@@ -245,6 +421,7 @@ class AnathemaI2CHID : public IOService {
 
 public:
     bool start(IOService *provider) override {
+        waitForNamespace();
         if (!IOService::start(provider)) return false;
         node = acpiNode(provider);
         const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
@@ -255,6 +432,7 @@ public:
         loop = IOWorkLoop::workLoop();
         bool ready = c.lock && loop && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
         OSIterator *it = ready ? node->getChildIterator(plane) : nullptr;
+        if (it) readTiming(node, it);
         while (it) {
             IORegistryEntry *child = OSDynamicCast(IORegistryEntry, it->getNextObject());
             if (!child) break;
