@@ -6,11 +6,8 @@
 # From the host (anthem's adb/push, as the app-test harness uses them; M is the machine):
 #   anthem push $M $WORK/trustcache.tsv /private/var/tmp/trustcache.tsv
 #   anthem push $M tools/m27/kext/AnathemaAMFI/tests/vm_trust_cache.sh /private/var/tmp/vm_trust_cache.sh
-#   # 27.3 ships codesign for arm64 only and the image does not carry it; push an m27aot build of it if needed:
-#   #   m27aot $WORK/root27/usr/bin/codesign -o codesign.x86 --portable --rt-objs $WORK/prebuilt/rt \
-#   #          --entitlements <(m27aot --dump-ents $WORK/root27/usr/bin/codesign)
-#   #   anthem push $M codesign.x86 /private/var/tmp/codesign
-#   anthem adb $M "TC_TSV=/private/var/tmp/trustcache.tsv CODESIGN=/private/var/tmp/codesign sh /private/var/tmp/vm_trust_cache.sh"
+#   anthem adb $M "TC_TSV=/private/var/tmp/trustcache.tsv sh /private/var/tmp/vm_trust_cache.sh"
+# (27.3's /usr/bin/codesign is universal and ships unchanged, Apple-signed; tctest.c is the finer-grained probe.)
 #
 # Prints PASS/FAIL/SKIP per check and exits 1 if anything failed. Run it once on an image built with M27_TRUST_CACHE=0
 # too: there T2 must fail (the "before" column of tests.md).
@@ -18,8 +15,9 @@ set -u
 TC_TSV=${TC_TSV:-/private/var/tmp/trustcache.tsv}
 CODESIGN=${CODESIGN:-/usr/bin/codesign}
 AIRPORTD=/usr/libexec/airportd
-# recompiled programs beside airportd (all in aot_targets.txt)
-OTHERS="/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock /usr/bin/log"
+# recompiled programs beside airportd (all in aot_targets.txt). Not app bundles: codesign -v on a bundle's executable
+# also checks the bundle's sealed resources, which m27aot builds do not reseal yet (a separate gap)
+OTHERS="/usr/bin/log /usr/libexec/logd /sbin/launchd"
 T=$(/usr/bin/mktemp -d /private/tmp/anx-tc.XXXXXX) || exit 1
 trap '/bin/rm -rf "$T"' EXIT
 fails=0
@@ -35,7 +33,7 @@ echo "trust cache: status=${st:-none} entries=${n:-none} uuid=${u:-none} volume=
 if [ "$st" = 0 ] && [ "${n:-0}" -gt 0 ]; then pass "T0 table loaded ($n entries)"; else fail "T0 table not loaded (status ${st:-no sysctl})"; fi
 if [ -n "$u" ] && [ "$u" = "$vol" ]; then pass "T0 build uuid is this volume's"; else fail "T0 build uuid $u, volume $vol"; fi
 if [ -f "$TC_TSV" ]; then
-	want=$(/usr/bin/awk -F'\t' '$3 == "m27aot" || $3 == "apple" {n = split($4, a, ","); for (i = 1; i <= n; i++) print a[i]}' "$TC_TSV" | /usr/bin/sort -u | /usr/bin/wc -l | /usr/bin/tr -d ' ')
+	want=$(/usr/bin/awk -F'\t' '$3 == "m27aot" || $3 == "apple" || $3 == "apple-patched" {n = split($4, a, ","); for (i = 1; i <= n; i++) print a[i]}' "$TC_TSV" | /usr/bin/sort -u | /usr/bin/wc -l | /usr/bin/tr -d ' ')
 	[ "$want" = "$n" ] && pass "T0 entry count matches the build report" || fail "T0 $n entries, build report lists $want"
 else skip "T0 no $TC_TSV (push the build's trustcache.tsv)"; fi
 
