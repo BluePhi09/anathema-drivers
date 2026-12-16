@@ -58,6 +58,11 @@ pair, MSI-X on the I210/I350/82576 and MSI elsewhere, checksum offload, 1000/100
 stick with `M27_NET=1`, in place of AnathemaGbE (`M27_NET_GBE=1` picks AnathemaGbE instead); tested on QEMU models
 only. See `AnathemaEM/README.md`.
 
+# AnathemaIGC: Intel I225/I226 2.5 gigabit Ethernet
+
+A port of OpenBSD's igc(4): one queue pair, one MSI-X vector, checksum offload, 2500/1000/100/10 media. Built by the
+27.3 stick with `M27_NET_IGC=1` (with `M27_NET=1`); tested on QEMU's emulated I226-V only. See `AnathemaIGC/README.md`.
+
 ## Building on Linux
 
 Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
