@@ -175,6 +175,38 @@ Known limits:
 - The Wi-Fi menu in the menu bar and Control Center highlight but draw no window (a platform drawing issue, the
   data reaches ControlCenter); use System Settings.
 
+## MediaTek MT7921 and MT7922
+
+Both drivers can also carry a second chip backend, `../AnathemaWiFi/src/mt76`, for the cards in many AMD laptops:
+
+| chip | PCI ids (14c3:) | firmware |
+|------|-----------------|----------|
+| MT7921 (also sold as AMD RZ608) | 7961 0608 | `WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_1.bin` |
+| MT7922 (also sold as AMD RZ616) | 7922 0616 | `WIFI_MT7922_patch_mcu_1_1_hdr.bin`, `WIFI_RAM_CODE_MT7922_1.bin` |
+
+The MT7920 and the MT7925 are not supported. Add `M27_WIFI_MT76=1` to the stick
+build. It downloads MediaTek's files from linux-firmware (pinned, hashes checked, `fetch_firmware_mt76.py`), embeds them, and puts
+MediaTek's licence and the notice of two BSD-3-Clause-Clear functions next to the stick. `build.sh` alone takes
+`MT76_FW_DIR=dir` with those files. Without either, the kext has no MediaTek code.
+
+**Radio rules.** Before the first frame the driver gives the firmware the country records of its own file, the channels
+it may use and a power limit for every channel and rate. A card that refuses any of them is stopped, and before each
+join the limit is read back. Channels and limits are always this driver's world domain, the lowest of the public rules
+named in `mt76_air.c`: 2.4 GHz channels 1-11 at 20 dBm; 12, 13 and all of 5 GHz only where an access point is heard;
+52-144 as radar channels; 5725-5850 MHz at 13 dBm; channel 14 and anything above 165 never. A country (`anxwifi_country=XX`,
+`net.anxwifi.country`, or macOS) only picks the firmware's records. Without one it is "00", the world.
+
+**Tested only in QEMU, on our own model of the two chips, with MediaTek's real firmware files downloaded to it. No real
+card has run this yet.** See the pull request that added it for the list.
+
+Limits, besides those above for all cards:
+
+- 2.4 and 5 GHz, 20 MHz, no 6 GHz.
+- When the access point moves to another channel, the driver stops sending, leaves, and joins it again there: some
+  seconds without a network.
+- The access point's WMM parameters are not used, and the power constraint it may announce is not applied.
+- Nothing is sent to keep an idle link alive. Whether MediaTek's firmware does that by itself is not known without a card.
+
 ## How it was written: clean room
 
 The native driver has to subclass and call Apple's private IO80211Family, IOSkywalkFamily and corecapture

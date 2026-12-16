@@ -44,6 +44,7 @@ fi
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh
 HAVE=; SRC=$INTEL/src
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
+[ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue

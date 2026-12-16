@@ -85,7 +85,16 @@ public:
 	IOReturn setMulticastMode(bool active) override { return kIOReturnSuccess; }
 	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override { return kIOReturnSuccess; }
 	IOReturn selectMedium(const IONetworkMedium *medium) override { setSelectedMedium(medium); return kIOReturnSuccess; }
-	const OSString *newVendorString() const override { return OSString::withCString("Intel"); }
+	/* the first word of the chip's name: "Intel", "MediaTek", ... */
+	const OSString *newVendorString() const override
+	{
+		char s[sizeof caps.chip];
+		strlcpy(s, caps.chip[0] ? caps.chip : "Wi-Fi", sizeof s);
+		for (char *c = s; *c; c++)
+			if (*c == ' ')
+				*c = 0;
+		return OSString::withCString(s);
+	}
 	/* the chip the backend found, e.g. "Wi-Fi 6 AX201 (Anathema)" (asked for in attachInterface, after caps) */
 	const OSString *newModelString() const override
 	{
