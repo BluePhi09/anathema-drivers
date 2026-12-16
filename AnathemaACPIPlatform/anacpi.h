@@ -18,6 +18,22 @@ uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg,
 void     anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, uint64_t value, unsigned width);
 void     anacpiSetEcam(uint64_t base, unsigned startBus, unsigned endBus);
 
+// the CMOS clock and its alarm (platform.cpp), for sleep.cpp
+long     anacpiSeconds(long year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second);
+bool     anacpiSetAlarm(long at, long now, uint8_t dayRegister, uint8_t monthRegister);
+bool     anacpiClearAlarm(void);      // true if it has gone off
+void     anacpiMaskPIC(void);
+void     anacpiUsesLink(void *handle); // a PCI interrupt link device whose routing sleep has to keep
+bool     anacpiCanSleep(void);
+bool     anacpiGPERuns(struct acpi_device_info *info);     // events.cpp: its wake GPE is used while the machine runs too
+
+// sleep_low.cpp: firmware memory the kernel was loaded over, and S3 with it put back
+void     anacpiFindS3Block(void);
+bool     anacpiHasS3Block(void);       // without one there is no sleep
+uint64_t anacpiFirmwareMemory(uint64_t pa, uint64_t len);
+uint64_t anacpiWakeVector(void);
+void     anacpiEnterLow(uint32_t pm1a, uint32_t pm1b);
+
 // ---- classes the SDK headers do not declare ----
 
 // Layout and virtual order taken from the vtables of the 27.3 x86_64 kernel and IOPCIFamily.
@@ -117,6 +133,7 @@ static_assert(sizeof(IOPCIHostBridge) == 0xb8, "IOPCIHostBridge size");
 #define kAnMaxCPUs       64
 #define kAnVectors       0x200
 #define kAnIOAPICBase    0x40      // IDT vector of GSI 0
+#define kAnIOAPICMaxPins 240       // of one I/O APIC
 #define kAnIOAPICMaxGSI  0x30      // vectors 0x40..0x6f; message interrupts start at 0x70
 
 class AnathemaCPUInterruptController : public IOCPUInterruptController {
@@ -126,9 +143,11 @@ public:
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source) APPLE_KEXT_OVERRIDE;
 };
 
+class AnathemaPlatform;
 class AnathemaCPU : public IOCPU {
     OSDeclareDefaultStructors(AnathemaCPU);
 public:
+    AnathemaPlatform *platform;
     AnathemaCPUInterruptController *controller;
     UInt32 lapic, index;
     bool bringUp(AnathemaCPUInterruptController *ic, UInt32 lapicId, UInt32 cpuIndex);
@@ -145,9 +164,12 @@ public:
     struct Chip { volatile uint32_t *regs; IOMemoryMap *map; UInt32 gsiBase, pins; } chips[8];
     UInt32 nchips, count, destination;
     uint8_t flags[kAnIOAPICMaxGSI];    // bit 0 level, bit 1 active low
+    uint64_t saved[8][kAnIOAPICMaxPins];
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
     void route(UInt32 gsi, bool masked);
+    void save(void);                   // around S3, with interrupts off
+    void restore(void);
     virtual int      getVectorType(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual bool     vectorCanBeShared(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     initVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
@@ -161,6 +183,8 @@ class AnathemaPlatform : public IOACPIPlatformExpert {
     OSDeclareDefaultStructors(AnathemaPlatform);
 public:
     void startNVRAM(void);        // nvram.cpp
+    void startSleep(void);        // sleep.cpp
+    void sleepMachine(void);      // S3 and back, on the boot CPU
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;

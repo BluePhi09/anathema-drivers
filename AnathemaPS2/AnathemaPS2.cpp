@@ -116,7 +116,7 @@ class AnathemaPS2 : public IOService {
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
-    bool polled;
+    bool polled, asleep;
     uint8_t config;         // the controller's configuration byte, without
     uint8_t lines;          // the interrupts to have on, as bits of it
 
@@ -137,6 +137,7 @@ class AnathemaPS2 : public IOService {
         uint8_t bytes[32], status[32];
         int n = 0;
         IOLockLock(portLock);
+        if (asleep) { IOLockUnlock(portLock); return; }
         for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) bytes[n] = inb_(kData);
         IOLockUnlock(portLock);
         for (int i = 0; i < n; i++) {
@@ -160,7 +161,8 @@ class AnathemaPS2 : public IOService {
     }
     static void fired(OSObject *owner, IOTimerEventSource *) {
         ((AnathemaPS2 *)owner)->poll();
-        if (((AnathemaPS2 *)owner)->polled) ((AnathemaPS2 *)owner)->timer->setTimeoutMS(kPollMs);
+        AnathemaPS2 *self = (AnathemaPS2 *)owner;
+        if (self->polled && !self->asleep) self->timer->setTimeoutMS(kPollMs);      // setPowerState starts it again
     }
     static void raised(OSObject *owner, IOInterruptEventSource *, int) { ((AnathemaPS2 *)owner)->poll(); }
 
@@ -246,8 +248,34 @@ public:
         polled = !driven;
         IOLog("AnathemaPS2: keyboard %d, mouse %d (%d byte packets), %s\n", kbd, mouse, packets.size,
               driven ? "interrupts" : "polled");
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        registerPowerDriver(this, states, 2);
+        makeUsable();
         registerService();
         return true;
+    }
+
+    /* the keyboard keeps scanning while the machine sleeps: a key may be what wakes it */
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (asleep == (state == 0)) return IOPMAckImplied;
+        IOLockLock(portLock);
+        bool kbd = false, mouse = false, ok = true;
+        if (state) ok = configure(&kbd, &mouse);
+        asleep = state == 0;
+        IOLockUnlock(portLock);
+        if (asleep) { timer->cancelTimeout(); return IOPMAckImplied; }
+        IOLog("AnathemaPS2: wake: controller %d, keyboard %d, mouse %d\n", ok, kbd, mouse);
+        if (keyboard) {                                        // a key held into the sleep was never seen going up
+            uint8_t r[9] = {1};
+            keyboard->send(r, sizeof(r));
+        }
+        timer->setTimeoutMS(kPollMs);
+        return IOPMAckImplied;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaPS2, IOService)

@@ -3,11 +3,17 @@
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
+//   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
+typedef uint64_t IOPMDriverAssertionID;         // RootDomain.h in this SDK uses these without declaring them
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include "hw.h"
@@ -40,6 +46,12 @@ void fbClearSurface(FBHW *h, uint64_t bytes)
 class AnathemaFB : public IOFramebuffer {
 	OSDeclareDefaultStructors(AnathemaFB)
 	FBHW hw;
+	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
+	bool managed;                  // the family manages our power: from the first open (WindowServer) on
+	IONotifier *sleepWake;
+	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
+	void hardwareSleep();
+	void hardwareWake();
 
 	uint32_t modeStride(uint32_t idx) const
 	{
@@ -77,6 +89,7 @@ public:
 	IOItemCount getConnectionCount() override { return 1; }
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
 	IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
+	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
 	                       UInt32 *displayType) override;
@@ -127,12 +140,14 @@ bool AnathemaFB::start(IOService *provider)
 		return false;
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	return true;
 }
 
 void AnathemaFB::stop(IOService *provider)
 {
+	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
@@ -149,12 +164,21 @@ IOReturn AnathemaFB::enableController()
 	// IOFramebuffer leaves power management to the subclass (IONDRVFramebuffer::initForPM does this): without a
 	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
 	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
-	static IOPMPowerState ps[3] = {
-		{kIOPMPowerStateVersion1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-		{kIOPMPowerStateVersion1, 0x10, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
-		{kIOPMPowerStateVersion1, 0x8010, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+	// Its flag kIOPMPreventSystemSleep (the kernel then names us under "System sleep preventers") is for a display that
+	// does not come back after a sleep, which is Intel's here: there only bit 4 of anfb lets the machine sleep.
+	static IOPMPowerState canSleep[3] = {
+		{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	registerPowerDriver(this, ps, 3);
+	static IOPMPowerState keepsAwake[3] = {
+		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+	};
+	bool restores = hw.kind == kFBBochs || (hw.flags & kANFBSleep);
+	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
+	managed = true;
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
 	return kIOReturnSuccess;
@@ -270,6 +294,51 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 		return kIOReturnSuccess;
 	}
 	return IOFramebuffer::getAttribute(attribute, value);
+}
+
+void AnathemaFB::hardwareSleep()
+{
+	if (poweredOff) return;
+	poweredOff = true;
+}
+
+void AnathemaFB::hardwareWake()
+{
+	if (!poweredOff) return;
+	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
+	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
+	bool ok = hw.kind == kFBBochs && bochsWake(&hw);
+	poweredOff = false;
+	FB_LOG("wake: %ux%u %s", hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+}
+
+// Before anything has opened the framebuffer (no WindowServer: a headless machine) the family does not manage its
+// power, and the kernel's console would stay dark after a sleep.
+IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t)
+{
+	AnathemaFB *fb = (AnathemaFB *)target;
+	if (fb->managed) return kIOReturnUnsupported;
+	if (message == kIOMessageSystemWillSleep) fb->hardwareSleep();
+	else if (message == kIOMessageSystemHasPoweredOn) fb->hardwareWake();
+	return kIOReturnSuccess;        // acknowledged: nothing to wait for
+}
+
+// IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
+// system sleep: the device loses its power, so the mode is set again on the way out of it.
+IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
+{
+	bool off = value == 0;
+	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
+	if (off) {
+		handleEvent(kIOFBNotifyWillSleep);
+		hardwareSleep();
+		handleEvent(kIOFBNotifyDidSleep);
+		return kIOReturnSuccess;
+	}
+	handleEvent(kIOFBNotifyWillWake);
+	hardwareWake();
+	handleEvent(kIOFBNotifyDidWake, (void *)true);
+	return kIOReturnSuccess;
 }
 
 // This adapter has a laptop's panel with a backlight in the ACPI tables: AnathemaPlatform's service "backlight" says

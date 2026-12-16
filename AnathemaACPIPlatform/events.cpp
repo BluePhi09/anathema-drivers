@@ -45,8 +45,15 @@ static void notified(ACPI_HANDLE handle, UINT32 code, void *) {
     ((IOACPIPlatformDevice *)nub)->messageClients(kIOACPIMessageDeviceNotification, &value, sizeof(value));
 }
 
-// A GPE that a device's _PRW names only wakes the machine, unless the device is one whose GPE matters while it runs:
-// the embedded controller and the buttons. The others stay off; a level one could fire for ever.
+// The devices whose _PRW GPE matters while the machine runs as well: the embedded controller and the buttons.
+bool anacpiGPERuns(struct acpi_device_info *info) {
+    static const char *const runtime[] = { "PNP0C09", "PNP0C0C", "PNP0C0D", "PNP0C0E" };
+    for (const char *id : runtime)
+        if ((info->Valid & ACPI_VALID_HID) && !strcmp(info->HardwareId.String, id)) return true;
+    return false;
+}
+
+// A GPE that any other device's _PRW names only wakes the machine. Those stay off; a level one could fire for ever.
 static void markWakeGPE(ACPI_HANDLE handle) {
     ACPI_BUFFER out = { ACPI_ALLOCATE_BUFFER, NULL };
     if (ACPI_FAILURE(AcpiEvaluateObjectTyped(handle, (char *)"_PRW", NULL, &out, ACPI_TYPE_PACKAGE))) return;
@@ -54,11 +61,7 @@ static void markWakeGPE(ACPI_HANDLE handle) {
     ACPI_DEVICE_INFO *info;
     if (prw->Package.Count >= 2 && prw->Package.Elements[0].Type == ACPI_TYPE_INTEGER &&
         ACPI_SUCCESS(AcpiGetObjectInfo(handle, &info))) {
-        static const char *const runtime[] = { "PNP0C09", "PNP0C0C", "PNP0C0D", "PNP0C0E" };
-        bool wakeOnly = true;
-        for (const char *id : runtime)
-            if ((info->Valid & ACPI_VALID_HID) && !strcmp(info->HardwareId.String, id)) wakeOnly = false;
-        if (wakeOnly) AcpiSetupGpeForWake(handle, NULL, (UINT32)prw->Package.Elements[0].Integer.Value);
+        if (!anacpiGPERuns(info)) AcpiSetupGpeForWake(handle, NULL, (UINT32)prw->Package.Elements[0].Integer.Value);
         ACPI_FREE(info);
     }
     AcpiOsFree(prw);

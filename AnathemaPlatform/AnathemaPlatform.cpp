@@ -1,7 +1,7 @@
 // AnathemaPlatform: what a PC laptop keeps behind ACPI.
 //   AnathemaEC        PNP0C09  serves the embedded controller's address space to the firmware's AML
 //   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar
-//   AnathemaLid       PNP0C0D  reports the lid switch (closing it sleeps the machine only with boot-arg anlid_sleep=1)
+//   AnathemaLid       PNP0C0D  reports the lid switch to the root domain, which may sleep the machine (boot-arg anlid_sleep=0: it does not)
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
@@ -340,20 +340,27 @@ OSDefineMetaClassAndStructors(AnathemaBattery, AnathemaPolled)
 
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
+    enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
     int closed;
-    bool maySleep;
+    bool maySleep, woke, asleep;
 
     void poll() override {
         uint64_t open = 1;
         if (!integer(device, "_LID", &open)) return;
         int now = open == 0;
-        if (now == closed) return;
+        bool opened = closed == 1 && !now, said = !woke && now == closed;
+        woke = false;
+        if (said) return;
         closed = now;
         setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
         IOPMrootDomain *root = getPMRootDomain();
         if (root && maySleep) {
-            root->receivePowerNotification(now ? kIOPMClamshellClosed : kIOPMClamshellOpened);
+            // IOGraphics waits for this resource (IOFramebuffer.cpp, clamshellHandler) and only then tells the root domain
+            // that a closed lid may sleep the machine (kIOPMEnableClamshell); without it the lid never counts
+            publishResource(kAppleClamshellStateKey, now ? kOSBooleanTrue : kOSBooleanFalse);
+            // with kIOPMSetValue somebody opened it, which counts as the user and lights the display; without, it is open
+            root->receivePowerNotification(now ? kIOPMClamshellClosed : kIOPMClamshellOpened | (opened ? kIOPMSetValue : 0));
         } else if (root) {
             // What the root domain would publish and tell its clients, without it taking part: once it knows of a lid it
             // sleeps when that closes. kIOPMDisableClamshell does not hold it back, since IOGraphics turns that off
@@ -370,12 +377,27 @@ public:
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
         closed = -1;
-        // Off by default: the machine cannot sleep and wake yet, so a closed lid must not put it to sleep.
-        // Boot-arg anlid_sleep=1 lets it.
-        uint32_t on = 0;
-        maySleep = PE_parse_boot_argn("anlid_sleep", &on, sizeof(on)) && on;
+        // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
+        // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
+        uint32_t on = 1;
+        PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
+        maySleep = on;
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        registerPowerDriver(this, states, 2);
+        makeUsable();
         registerService();
         return run(1000, 1000, 0);
+    }
+    // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (state && asleep) { woke = true; again(); }
+        asleep = state == 0;
+        return IOPMAckImplied;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)

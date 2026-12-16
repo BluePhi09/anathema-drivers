@@ -43,6 +43,7 @@ static bool descriptorRegister(IORegistryEntry *e, uint16_t *reg) {
 
 struct Controller {
     DWBus bus;
+    bool lpss;
     volatile uint8_t *base;
     IOLock *lock;
 };
@@ -68,6 +69,7 @@ class AnathemaI2CDevice : public IOHIDDevice {
 public:
     Controller *controller;
     I2CHIDDescriptor hid;
+    IORegistryEntry *node;          // in the ACPI plane
     uint8_t address;
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
@@ -94,6 +96,13 @@ public:
         uint8_t w[4] = {(uint8_t)hid.command_register, (uint8_t)(hid.command_register >> 8), value, opcode};
         transfer(controller, address, w, 4, nullptr, 0);
     }
+    void startUp() {
+        command(0, 0x08);           // set power: on
+        command(0, 0x01);           // reset
+        IOSleep(100);
+        uint8_t ack[2];
+        transfer(controller, address, nullptr, 0, ack, 2);
+    }
     void poll() {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
         if (!transfer(controller, address, nullptr, 0, buffer, max)) return;
@@ -117,22 +126,31 @@ class AnathemaI2CHID : public IOService {
     IOTimerEventSource *timer;
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
-    bool polled;
+    bool polled, asleep;
+    IOPCIDevice *pci;
+    IORegistryEntry *node;          // the controller in the ACPI plane
+
+    void enablePCI() {
+        pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+        pci->setMemoryEnable(true);
+        pci->setBusMasterEnable(true);
+    }
+    // intel lpss private registers: take the function out of reset
+    void leaveReset() {
+        if (!c.lpss) return;
+        mmioWrite(&c, 0x204, 0);
+        IODelay(10);
+        mmioWrite(&c, 0x204, 7);
+    }
 
     bool mapRegisters(IOService *provider) {
-        if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
-            pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-            pci->setMemoryEnable(true);
-            pci->setBusMasterEnable(true);
+        if ((pci = OSDynamicCast(IOPCIDevice, provider))) {
+            enablePCI();
             map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
             if (!map) return false;
+            c.lpss = map->getLength() >= 0x208;
             c.base = (volatile uint8_t *)map->getVirtualAddress();
-            // intel lpss private registers: take the function out of reset
-            if (map->getLength() >= 0x208) {
-                mmioWrite(&c, 0x204, 0);
-                IODelay(10);
-                mmioWrite(&c, 0x204, 7);
-            }
+            leaveReset();
             return true;
         }
         uint32_t phys = 0;
@@ -169,11 +187,7 @@ class AnathemaI2CHID : public IOService {
             h->release();
             return;
         }
-        h->command(0, 0x08);        // set power: on
-        h->command(0, 0x01);        // reset
-        IOSleep(100);
-        uint8_t ack[2];
-        transfer(&c, address, nullptr, 0, ack, 2);
+        h->startUp();
         if (!h->init()) { h->release(); return; }
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
@@ -182,6 +196,8 @@ class AnathemaI2CHID : public IOService {
         if (!h->start(this)) { h->detach(this); h->release(); return; }
         h->registerService();
         devices[count++] = h;
+        child->retain();
+        h->node = child;
         IOService *nub = OSDynamicCast(IOService, child);
         if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
             h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
@@ -215,12 +231,14 @@ class AnathemaI2CHID : public IOService {
     }
 
     void poll() {
+        if (asleep) return;         // setPowerState starts the timer again
         for (int i = 0; i < count; i++) if (!devices[i]->interrupt) devices[i]->poll();
         timer->setTimeoutMS(kPollMs);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
         AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
+        if (self->asleep) return;
         for (int i = 0; i < self->count; i++) if (self->devices[i]->interrupt == source) self->devices[i]->poll();
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
@@ -228,7 +246,7 @@ class AnathemaI2CHID : public IOService {
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
-        IORegistryEntry *node = acpiNode(provider);
+        node = acpiNode(provider);
         const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
         if (!node || !plane) { OSSafeReleaseNULL(node); return false; }
         run(node, "_PS0");
@@ -243,15 +261,45 @@ public:
             addDevice(child);
         }
         OSSafeReleaseNULL(it);
-        node->release();
         if (!count) return false;
         if (polled) {
             timer = IOTimerEventSource::timerEventSource(this, fired);
             if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
             timer->setTimeoutMS(kPollMs);
         }
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        registerPowerDriver(this, states, 2);
+        makeUsable();
         registerService();
         return true;
+    }
+
+    /* a system sleep takes the power of the controller and of what is on its bus */
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (asleep == (state == 0)) return IOPMAckImplied;
+        if (!state) {
+            asleep = true;
+            for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->disable();
+            if (timer) timer->cancelTimeout();
+            return IOPMAckImplied;
+        }
+        run(node, "_PS0");
+        if (pci) enablePCI();
+        leaveReset();
+        for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
+        IOSleep(60);
+        for (int i = 0; i < count; i++) devices[i]->startUp();
+        asleep = false;
+        for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->enable();
+        if (timer) timer->setTimeoutMS(kPollMs);
+        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
+              mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
+        return IOPMAckImplied;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CHID, IOService)

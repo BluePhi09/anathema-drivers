@@ -57,7 +57,8 @@ ACPI_STATUS AcpiOsTableOverride(ACPI_TABLE_HEADER *, ACPI_TABLE_HEADER **t) { *t
 ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *, ACPI_PHYSICAL_ADDRESS *a, UINT32 *l) { *a = 0; *l = 0; return AE_OK; }
 
 void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS pa, ACPI_SIZE len) {
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, len, kIODirectionOutIn | kIOMemoryMapperNone, NULL);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(anacpiFirmwareMemory(pa, len), len,
+                                                                    kIODirectionOutIn | kIOMemoryMapperNone, NULL);
     if (!md) return NULL;
     IOMemoryMap *map = md->map();
     Mapping *m = IONew(Mapping, 1);
@@ -223,6 +224,9 @@ void AcpiOsVprintf(const char *fmt, va_list ap) {
 void AcpiOsRedirectOutput(void *) {}
 ACPI_STATUS AcpiOsGetLine(char *, UINT32, UINT32 *) { return AE_NOT_IMPLEMENTED; }
 ACPI_STATUS AcpiOsSignal(UINT32, void *) { return AE_OK; }
-ACPI_STATUS AcpiOsEnterSleep(UINT8, UINT32, UINT32) { return AE_OK; }
+ACPI_STATUS AcpiOsEnterSleep(UINT8 state, UINT32 pm1a, UINT32 pm1b) {
+    if (state == ACPI_STATE_S3) anacpiEnterLow(pm1a, pm1b);
+    return AE_OK;       // another state: ACPICA writes the registers itself
+}
 
 } // extern "C"
