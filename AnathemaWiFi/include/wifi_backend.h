@@ -239,5 +239,9 @@ public:
  */
 class IOService;
 anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
+anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
+/* (1.4) the backend for whatever card PCI is, among those this kext was built with (src/backend_select.cpp): what a
+ * front end calls */
+anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 
 #endif /* ANX_WIFI_BACKEND_H */

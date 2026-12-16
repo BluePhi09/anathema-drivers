@@ -19,6 +19,13 @@ The AX411 (two GF radios) would need `iwlwifi-so-a0-gf4-a0-77`, which the build 
 firmware knows only the newer station commands (Linux's "MLD API"), which the driver uses there.
 Which chip, which firmware, and what differs for an integrated part is in `../AnathemaWiFi/src/iwl/iwl_devices.c`.
 
+A build that asks for it (`M27_WIFI_QWX=1`, see "Firmware") also has a Qualcomm backend, for both drivers:
+
+| chip | PCI ids (17cb:) | firmware |
+|------|-----------------|----------|
+| WCN6855 ("QCNFA765", Wi-Fi 6E M.2 cards and laptops) | 1103 | `ath11k/WCN6855/hw2.0` |
+| QCA6390 | 1101 | `ath11k/QCA6390/hw2.0` |
+
 | kext | bundle id | what macOS sees | how a network is chosen |
 |------|-----------|-----------------|-------------------------|
 | `AnxWiFi80211` (this directory) | `net.summyt.anathema.io80211` | a real Wi-Fi interface (IO80211Family): System Settings > Wi-Fi scans, lists networks, joins open and WPA2 networks; airportd runs the WPA2 handshake | the normal macOS UI (System Settings, `networksetup`) |
@@ -55,6 +62,13 @@ directly with `build.sh` embeds those it finds in `IWL_FW_DIR` (default `/usr/li
 `.ucode.zst`; the names: `../AnathemaWiFi/src/iwl/fw_blob.py --names`). `IWL_FW=path` embeds that one file only, in
 either build. Intel's firmware licence (`LICENCE.iwlwifi_firmware` in linux-firmware) allows redistribution in binary
 form; a built kext or stick that is handed out contains the firmware, so it must carry that licence.
+
+**Qualcomm.** `M27_WIFI_QWX=1` beside `M27_WIFI` adds the Qualcomm backend (`../AnathemaWiFi/src/qwx`, a port of
+OpenBSD's qwx(4)) to whichever driver is built. Its firmware (`amss.bin`, `m3.bin`, `board-2.bin` of each chip and the
+WCN6855's `regdb.bin`, 17 MB together) comes from linux-firmware through
+`tools/m27/drivers/wifi/fetch_firmware_ath11k.py` (pinned, hashes checked) and is embedded the same way; Qualcomm's
+licence and notices are put next to the stick. With `build.sh` directly, set `QWX_FW_DIR` to the directory that script
+filled (`QWX_CHIPS=wcn6855` leaves the other chip out).
 
 **The system disk needs** (separate pull requests): the m27aot fix that makes `_os_feature_enabled_impl` return a
 bool (without it airportd keeps Wi-Fi off), and the sandbox stand-in with per-process state (without it wifip2pd
@@ -111,12 +125,27 @@ The first two entries are the AX200; then the integrated parts and the AX210 gen
   points with long beacons, no low rates, 802.11b protection, lost handshake answers and repeated frames.
 - An AX210 or AX211 whose own memory names no radio type gets it from the radio module (51f0 with a blank OTP: joins).
 
+**Qualcomm WCN6855 and QCA6390**, also only on an emulated card (`wcn6855`, our own model, which does not run Qualcomm's
+firmware; Linux's ath11k passes on it), headless 27.3:
+
+- Both chips with both drivers: WPA2 join (AnxWiFi80211 through its `anx80211_testjoin` hook), DHCP, ping, 32 MiB down and
+  up with matching checksums, and the same after a reboot.
+- AnathemaWiFi, both chips: an access point that says its handshake messages again, sends frames twice and has long
+  beacons (over 600 bytes); a replayed frame; group and pairwise rekeys; the access point's change to another channel; a firmware crash and
+  a firmware that stops answering (both restarted by themselves).
+- AnathemaWiFi, WCN6855: a 5 GHz and a hidden network, a wrong password (stays down), `net.anxwifi.country` (leaves a
+  channel the new country does not have), a board data variant named by SMBIOS, an interrupt that never comes (noticed,
+  then polled every 5 ms).
+
 Known limits:
 
 - The chips in the table at the top only; 7000/8000/9000 cards need the older transport.
 - 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211 (no scan of those channels, and the front ends have no 6 GHz band).
 - AX210/AX211: the PNVM always comes from Intel's file. Some laptop makers keep their own in a UEFI variable
   (`UefiCnvWlanOemSignedPnvm`); it is not read. Linux falls back to the file too when the variable is not there.
+- Qualcomm: one MSI vector, no 6 GHz, no fragments. The radio switch is not read (ath11k, which this follows, has no code
+  for it). The QCA2066 (also 17cb:1103) is recognised and refused. OpenBSD has the QCA6390 switched off, so that chip is
+  the less proven one.
 - Legacy rates only (11a/b/g, at most 54 Mb/s): the association carries no HT/VHT/HE capabilities.
 - WPA2-PSK (CCMP) and open only: no WPA3/SAE, 802.1X, TKIP or PMF. No power save, no background scanning, roaming
   only after link loss. An access point that moves to another channel of the same band is followed; to the other band,

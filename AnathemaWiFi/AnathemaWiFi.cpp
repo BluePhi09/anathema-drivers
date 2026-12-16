@@ -209,7 +209,7 @@ bool AnathemaWiFi::start(IOService *provider)
 	seenLock = IOLockAlloc();
 	if (!seenLock)
 		goto fail;
-	be = anxwifi_intel_create(this, pci, &client);
+	be = anxwifi_backend_create(this, pci, &client);
 	if (!be) {
 		LOG("no backend for this device");
 		goto fail;

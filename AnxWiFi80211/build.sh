@@ -40,6 +40,10 @@ if [ -z "${NO_INTEL:-}" ]; then
 else
 	cxx1 $IMPL/src/no_intel.cpp no_intel
 fi
+# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh
+HAVE=; SRC=$INTEL/src
+[ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
+CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue
 # our vtables must match the abi tables slot for slot, or the family calls the wrong method (needs llvm-nm/llvm-objdump)

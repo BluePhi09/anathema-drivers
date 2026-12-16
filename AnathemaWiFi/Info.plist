@@ -33,6 +33,19 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
+		<key>AnathemaWiFi Qualcomm</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.wifi</string>
+			<key>IOClass</key>
+			<string>AnathemaWiFi</string>
+			<key>IOPCIMatch</key>
+			<string>0x110317cb 0x110117cb</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

@@ -6,6 +6,8 @@ AX211/AX201/AX203/AX101 of 12th generation and later ones): the chip backend (`s
 front end on the same backend is `../AnxWiFi80211`; its [README](../AnxWiFi80211/README.md) covers both drivers:
 building, firmware, what was tested (QEMU only, emulated card) and the limits. Licences: THIRD_PARTY.md.
 
+Built with `QWX_FW_DIR`, it also drives the Qualcomm WCN6855 and QCA6390 (chip backend `src/qwx`).
+
 This is the bring-up and fallback driver: no IO80211Family or airportd involved, so it is the first step on a new
 card, a way online when the native interface doesn't come up, and the smallest front end to copy when porting
 another chip to `include/wifi_backend.h`.
