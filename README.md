@@ -63,6 +63,12 @@ only. See `AnathemaEM/README.md`.
 A port of OpenBSD's igc(4): one queue pair, one MSI-X vector, checksum offload, 2500/1000/100/10 media. Built by the
 27.3 stick with `M27_NET_IGC=1` (with `M27_NET=1`); tested on QEMU's emulated I226-V only. See `AnathemaIGC/README.md`.
 
+# AnathemaIX: Intel 82599/X520, X540 and X550 10 gigabit Ethernet
+
+A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vector), checksum offload,
+10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
+with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
+
 ## Building on Linux
 
 Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
