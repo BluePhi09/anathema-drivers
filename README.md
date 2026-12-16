@@ -164,3 +164,43 @@ ordinary app cannot load its own frameworks.
 - `quarantine.c` answers with the responsible process's token: launchd's children are responsible for themselves (set
   in `mpo_proc_notify_exec_complete`), their descendants inherit it in the kernel. Calls 4, 5 and 6 are refused.
   Approximate: a spawn cannot disclaim its child; app extensions and XPC services are responsible for themselves.
+
+## The build-time trust cache (AMFI call 0x5f)
+
+`anchor apple` is decided in the asking process by Security.framework, and its first step asks the policy named "AMFI"
+whether the code's cdhash is in a trust cache (`__mac_syscall("AMFI", 0x5f, &block)`). AnathemaAMFI answers that call
+from a list of cdhashes made by our build, so our recompiled system programs (which Apple never signed) and the Apple
+x86_64 binaries the image ships unchanged pass `anchor apple`, the keychain's "apple:" partition and every Apple-made
+requirement of the form `identifier "x" and anchor apple`. Nothing else changes: no process is marked as a platform
+binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
+
+- **This relaxes a security check.** On a Mac a cdhash counts only if Apple signed the trust cache that holds it; here
+  the list is unsigned and comes from our build pipeline, so whoever controls the build, or can write the kext
+  collection on the ESP, decides what passes `anchor apple`. Code Apple never signed (our m27aot builds) gets the
+  access Apple's own programs have: Apple-made keychain ACLs, every item in the "apple:" partition, Apple-identity TCC
+  records. `anchor apple generic` and certificate-field requirements are not affected (they still fail for ad-hoc code).
+- What is listed (owner decision D1): every x86_64 slice of the paths m27aot built (`payload/aot/list.tsv`, signed ad
+  hoc by m27aot, page hashes intact) and every x86_64 slice that carries Apple's CMS signature (with the macOS software
+  signing marker) and whose page hashes still match. dyld must be among them. Left out: our own helpers, unsigned
+  files, Apple binaries we changed and re-signed. Each CodeDirectory of a listed slice contributes its cdhash.
+- Where the list comes from: `r273/pipeline/81-install-host.sh` runs `anathema-media m27-trust-cache` on the finished
+  tree, after `m27-apply` and before `apfs-mkfs`, and writes `$WORK/trustcache.bin` (stamped with the new volume's UUID)
+  and `$WORK/trustcache.tsv` (per slice: path, class or the reason it is out, cdhashes). The walk is sorted, so the same
+  tree and UUID give the same bytes.
+- How it gets into the kext collection (D6): step 70 passes the file to `build.sh` as `ANX_TRUST_CACHE`, which writes
+  it into `tc_data.c` as a const array, so it is compiled into AnathemaAMFI's `__TEXT,__const` and linked into the
+  collection with the kext: as protected as kernel code, and with no separate file to edit between boots. Step 70
+  refuses a list whose UUID is not the boot-uuid's (`anathema-media trust-cache-info`), and after `kcbuild` checks
+  that the collection holds the file's bytes exactly once. Changing a listed binary later (m27-apply without rebuilding
+  the stick) makes it untrusted: fail closed. There is no way to add entries at run time.
+- At start (`trustcache.c`) the kext checks magic, version, size, order and the SHA-256 trailer before the policy is
+  registered; any fault rejects the whole table (log: `rejected trust cache (...)`, every query answers 0). The format
+  is in `crates/anathema-media/src/trustcache.rs`.
+- Call 0x5f: copy in the caller's 24-byte block (+0 hash address, +8 hash length, +16 result), length outside 20..64
+  is EINVAL, unreadable memory is EFAULT, else look up the first 20 bytes and write 1 or 0 as a 64-bit result; return 0.
+- Read-only sysctls: `kern.anx_tc_entries`, `kern.anx_tc_uuid`, `kern.anx_tc_status` (0 = loaded), `kern.anx_tc_hits`,
+  `kern.anx_tc_misses`. The first 24 queries per boot are logged with the caller's name and the cdhash's first bytes.
+- Tests: `AnathemaAMFI/tests/run.sh` (table checks, lookup, the call's argument handling on a simulated user address
+  space; also run by `cargo test -p anathema-media`, which feeds it the pipeline's own output);
+  `AnathemaAMFI/tests/vm_trust_cache.sh` is the in-guest test for a VM (codesign `anchor apple` on recompiled programs,
+  a tampered copy fails, the sysctls).
