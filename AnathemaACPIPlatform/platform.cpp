@@ -204,9 +204,17 @@ static void addInterrupt(OSArray *controllers, OSArray *specifiers, const OSSymb
 
 struct Resources { AnathemaPlatform *platform; OSArray *memory, *controllers, *specifiers; };
 
-static void addRange(OSArray *memory, uint64_t base, uint64_t len) {
+// Apple's ACPI platform tags a range of I/O ports with kIOACPIIOSpace (1; memory is kIOACPIMemorySpace, 0), and its
+// drivers check that tag before they treat the address as a port: ApplePVPanicISA::start (27.3 KDK) refuses its
+// device unless getTag() & 1, so QEMU's pvpanic (QEMU0001, port 0x505) found no driver without it.
+enum { kAnaACPIMemorySpace = 0, kAnaACPIIOSpace = 1 };
+
+static void addRange(OSArray *memory, uint64_t base, uint64_t len, bool io = false) {
     if (!len) return;
-    if (IODeviceMemory *m = IODeviceMemory::withRange(base, len)) { memory->setObject(m); m->release(); }
+    if (IODeviceMemory *m = IODeviceMemory::withRange(base, len)) {
+        m->setTag(io ? kAnaACPIIOSpace : kAnaACPIMemorySpace);
+        memory->setObject(m); m->release();
+    }
 }
 
 static void addIRQ(Resources *r, uint32_t irq, bool isa, uint32_t flags) {
@@ -221,8 +229,8 @@ static ACPI_STATUS addResource(ACPI_RESOURCE *res, void *context) {
     Resources *r = (Resources *)context;
     ACPI_RESOURCE_ADDRESS64 a;
     switch (res->Type) {
-    case ACPI_RESOURCE_TYPE_IO:           addRange(r->memory, res->Data.Io.Minimum, res->Data.Io.AddressLength); break;
-    case ACPI_RESOURCE_TYPE_FIXED_IO:     addRange(r->memory, res->Data.FixedIo.Address, res->Data.FixedIo.AddressLength); break;
+    case ACPI_RESOURCE_TYPE_IO:           addRange(r->memory, res->Data.Io.Minimum, res->Data.Io.AddressLength, true); break;
+    case ACPI_RESOURCE_TYPE_FIXED_IO:     addRange(r->memory, res->Data.FixedIo.Address, res->Data.FixedIo.AddressLength, true); break;
     case ACPI_RESOURCE_TYPE_MEMORY32:     addRange(r->memory, res->Data.Memory32.Minimum, res->Data.Memory32.AddressLength); break;
     case ACPI_RESOURCE_TYPE_FIXED_MEMORY32:
         addRange(r->memory, res->Data.FixedMemory32.Address, res->Data.FixedMemory32.AddressLength); break;
@@ -240,7 +248,7 @@ static ACPI_STATUS addResource(ACPI_RESOURCE *res, void *context) {
     case ACPI_RESOURCE_TYPE_ADDRESS16: case ACPI_RESOURCE_TYPE_ADDRESS32: case ACPI_RESOURCE_TYPE_ADDRESS64:
         if (ACPI_SUCCESS(AcpiResourceToAddress64(res, &a)) && a.ResourceType != ACPI_BUS_NUMBER_RANGE &&
             a.ProducerConsumer == ACPI_CONSUMER)
-            addRange(r->memory, a.Address.Minimum, a.Address.AddressLength);
+            addRange(r->memory, a.Address.Minimum, a.Address.AddressLength, a.ResourceType == ACPI_IO_RANGE);
         break;
     default: break;
     }
