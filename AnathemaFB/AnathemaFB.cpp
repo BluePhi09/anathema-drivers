@@ -5,6 +5,7 @@
 //   +4      no hardware cursor
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/IODeviceMemory.h>
@@ -77,6 +78,9 @@ public:
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
 	IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
+	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
+	                       UInt32 *displayType) override;
+	bool builtIn();
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
@@ -268,6 +272,35 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 	return IOFramebuffer::getAttribute(attribute, value);
 }
 
+// This adapter has a laptop's panel with a backlight in the ACPI tables: AnathemaPlatform's service "backlight" says
+// which adapter that is (device and function on bus 0).
+bool AnathemaFB::builtIn()
+{
+	if (!hw.pci || hw.pci->getBusNumber()) return false;
+	OSDictionary *matching = IOService::nameMatching("backlight");
+	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
+	bool yes = false;
+	while (IORegistryEntry *e = it && !yes ? OSDynamicCast(IORegistryEntry, it->getNextObject()) : nullptr) {
+		OSNumber *address = OSDynamicCast(OSNumber, e->getProperty("AnathemaPanelAdapter"));
+		yes = address && address->unsigned32BitValue() ==
+		                 ((UInt32)hw.pci->getDeviceNumber() << 16 | hw.pci->getFunctionNumber());
+	}
+	OSSafeReleaseNULL(it);
+	return yes;
+}
+
+// IOGraphics asks this of a built-in connection before it drives a backlight
+IOReturn AnathemaFB::getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType)
+{
+	if (!builtIn()) return IOFramebuffer::getAppleSense(index, senseType, primary, extended, displayType);
+	if (senseType) *senseType = 0;
+	if (primary) *primary = 0;
+	if (extended) *extended = 0;
+	if (displayType) *displayType = kGenericLCD;
+	return kIOReturnSuccess;
+}
+
 IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)
 {
 	switch (attribute) {
@@ -276,7 +309,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 		if (value) *value = 1;
 		return kIOReturnSuccess;
 	case kConnectionFlags:
-		if (value) *value = 0;
+		if (value) *value = builtIn() ? kIOConnectionBuiltIn : 0;
 		return kIOReturnSuccess;
 	case kConnectionSupportsHLDDCSense:
 		return hw.edidLen ? kIOReturnSuccess : kIOReturnUnsupported;

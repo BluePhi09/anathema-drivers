@@ -32,7 +32,7 @@ static uint64_t findRSDP() {
             OSData *table = OSDynamicCast(OSData, e->getProperty("table"));
             if (!guid || !table || guid->getLength() < 16 || table->getLength() < 4) continue;
             uint64_t pa = 0;
-            memcpy(&pa, table->getBytesNoCopy(), min(table->getLength(), 8u));
+            memcpy(&pa, table->getBytesNoCopy(), IOMin(table->getLength(), 8u));
             if (!memcmp(guid->getBytesNoCopy(), acpi20, 16)) v20 = pa;
             if (!memcmp(guid->getBytesNoCopy(), acpi10, 16)) v10 = pa;
         }
@@ -181,6 +181,7 @@ bool AnathemaPlatform::configure(IOService *) {
     startCPUs();
     IOPCIPlatformInitialize();      // before any PCI nub exists
     publishNamespace();
+    startEvents();
     return true;
 }
 const char *AnathemaPlatform::deleteList(void) { return "()"; }
@@ -308,6 +309,7 @@ static void walk(AnathemaPlatform *platform, ACPI_HANDLE parent, IORegistryEntry
         IOACPIPlatformDevice *nub = makeNub(platform, child);
         if (!nub) continue;
         nub->attachToParent(parentEntry, gIOACPIPlane);
+        AnathemaPlatform::prepareEvents(child, nub);
         // also in the device tree plane, as Apple's ACPI platform does (with \_SB left out, so PCI0@0 sits under the
         // root): IOPCIFamily hangs the PCI devices under the root bridge's node in that plane, and without a parent
         // there no IODeviceTree path resolves. diskarbitrationd builds every disk's bus path that way and refused
@@ -442,21 +444,35 @@ IOReturn AnathemaPlatform::validateObject(IOACPIPlatformDevice *device, const OS
     return validateObject(device, name->getCStringNoCopy());
 }
 
+// `elements` is the storage for packages (OSArray), of which `left` remain. A _DSM's last argument is one, mostly empty.
+static bool fromOS(OSObject *param, ACPI_OBJECT *o, ACPI_OBJECT *&elements, unsigned &left) {
+    if (OSNumber *n = OSDynamicCast(OSNumber, param)) {
+        o->Type = ACPI_TYPE_INTEGER; o->Integer.Value = n->unsigned64BitValue();
+    } else if (OSString *s = OSDynamicCast(OSString, param)) {
+        o->Type = ACPI_TYPE_STRING; o->String.Length = s->getLength(); o->String.Pointer = (char *)s->getCStringNoCopy();
+    } else if (OSData *d = OSDynamicCast(OSData, param)) {
+        o->Type = ACPI_TYPE_BUFFER; o->Buffer.Length = d->getLength(); o->Buffer.Pointer = (UINT8 *)d->getBytesNoCopy();
+    } else if (OSArray *a = OSDynamicCast(OSArray, param)) {
+        unsigned count = a->getCount();
+        if (count > left) return false;
+        o->Type = ACPI_TYPE_PACKAGE; o->Package.Count = count; o->Package.Elements = elements;
+        ACPI_OBJECT *mine = elements;
+        elements += count; left -= count;
+        for (unsigned i = 0; i < count; i++)
+            if (!fromOS(a->getObject(i), &mine[i], elements, left)) return false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 IOReturn AnathemaPlatform::evaluateObject(IOACPIPlatformDevice *device, const char *name, OSObject **result,
                                           OSObject *params[], IOItemCount nparams, IOOptionBits) {
-    ACPI_OBJECT in[7];
+    ACPI_OBJECT in[7], elements[16], *next = elements;
+    unsigned left = 16;
     if (nparams > 7) return kIOReturnBadArgument;
-    for (IOItemCount i = 0; i < nparams; i++) {
-        if (OSNumber *n = OSDynamicCast(OSNumber, params[i])) {
-            in[i].Type = ACPI_TYPE_INTEGER; in[i].Integer.Value = n->unsigned64BitValue();
-        } else if (OSString *s = OSDynamicCast(OSString, params[i])) {
-            in[i].Type = ACPI_TYPE_STRING; in[i].String.Length = s->getLength(); in[i].String.Pointer = (char *)s->getCStringNoCopy();
-        } else if (OSData *d = OSDynamicCast(OSData, params[i])) {
-            in[i].Type = ACPI_TYPE_BUFFER; in[i].Buffer.Length = d->getLength(); in[i].Buffer.Pointer = (UINT8 *)d->getBytesNoCopy();
-        } else {
-            return kIOReturnBadArgument;
-        }
-    }
+    for (IOItemCount i = 0; i < nparams; i++)
+        if (!fromOS(params[i], &in[i], next, left)) return kIOReturnBadArgument;
     ACPI_OBJECT_LIST args = { nparams, in };
     ACPI_BUFFER out = { ACPI_ALLOCATE_BUFFER, NULL };
     ACPI_STATUS s = AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)name, &args, &out);

@@ -170,6 +170,9 @@ public:
     OSDictionary *tables;
     IOInterruptController *dispatch[kAnVectors];
 
+    void startEvents(void);       // events.cpp
+    static void prepareEvents(void *handle, IOACPIPlatformDevice *nub);
+
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual const char *deleteList(void) APPLE_KEXT_OVERRIDE;

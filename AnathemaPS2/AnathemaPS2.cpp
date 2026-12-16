@@ -1,9 +1,11 @@
 // AnathemaPS2: the i8042 PS/2 controller of PC laptops (built-in keyboard, touchpad in its mouse emulation) and old
-// desktops, published as two HID devices so IOHIDFamily's event driver handles them like USB ones. The controller is
-// polled every 8 ms, so no interrupt routing is needed.
+// desktops, published as two HID devices so IOHIDFamily's event driver handles them like USB ones. Interrupts come
+// from the firmware's keyboard and mouse nodes (PNP0303, PNP0F13 and their kin); without those it polls every 8 ms.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -114,12 +116,19 @@ class AnathemaPS2 : public IOService {
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
+    bool polled;
+    uint8_t config;         // the controller's configuration byte, without
+    uint8_t lines;          // the interrupts to have on, as bits of it
 
     AnathemaPS2HID *publish(bool mouse) {
         AnathemaPS2HID *h = OSTypeAlloc(AnathemaPS2HID);
         if (!h) return nullptr;
         h->mouse = mouse;
-        if (!h->init() || !h->attach(this)) { h->release(); return nullptr; }
+        if (!h->init()) { h->release(); return nullptr; }
+        // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
+        // turns the reports into events
+        h->setProperty("HIDDefaultBehavior", "");
+        if (!h->attach(this)) { h->release(); return nullptr; }
         if (!h->start(this)) { h->detach(this); h->release(); return nullptr; }
         h->registerService();
         return h;
@@ -147,24 +156,65 @@ class AnathemaPS2 : public IOService {
                 keyboard->send(r, sizeof(r));
             }
         }
-        timer->setTimeoutMS(kPollMs);
+        if (n == 32) timer->setTimeoutMS(1);    // an edge interrupt does not come again for what is left
     }
-    static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaPS2 *)owner)->poll(); }
+    static void fired(OSObject *owner, IOTimerEventSource *) {
+        ((AnathemaPS2 *)owner)->poll();
+        if (((AnathemaPS2 *)owner)->polled) ((AnathemaPS2 *)owner)->timer->setTimeoutMS(kPollMs);
+    }
+    static void raised(OSObject *owner, IOInterruptEventSource *, int) { ((AnathemaPS2 *)owner)->poll(); }
 
-public:
-    bool start(IOService *provider) override {
-        if (!IOService::start(provider)) return false;
-        if (inb_(kStatus) == 0xff) return false;              // no controller: the port reads as all ones
-        if (!portLock && !(portLock = IOLockAlloc())) return false;
+    // the interrupt of the first device in the ACPI plane with one of these ids, on our work loop
+    IOInterruptEventSource *listen(const char *const *ids, int n) {
+        const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+        IORegistryIterator *it = plane ? IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively) : nullptr;
+        IOInterruptEventSource *source = nullptr;
+        while (IORegistryEntry *e = it && !source ? it->getNextObject() : nullptr) {
+            IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+            if (!d || !d->getProperty(gIOInterruptSpecifiersKey)) continue;
+            for (int i = 0; i < n && !source; i++) {
+                OSString *id = OSString::withCString(ids[i]), *matched = nullptr;
+                if (id && d->compareName(id, &matched)) {
+                    source = IOInterruptEventSource::interruptEventSource(this, raised, d, 0);
+                    if (source && loop->addEventSource(source) != kIOReturnSuccess) OSSafeReleaseNULL(source);
+                }
+                OSSafeReleaseNULL(id);
+            }
+        }
+        OSSafeReleaseNULL(it);
+        return source;
+    }
+    // both or neither: the two share one data port
+    bool interrupts(bool kbd, bool mouse) {
+        static const char *const keyboards[] = {"PNP0303", "PNP030B", "PNP0309", "PNP0300", "PNP0301", "PNP0302", "PNP0304"};
+        static const char *const mice[] = {"PNP0F13", "PNP0F03", "PNP0F0E", "PNP0F0B", "PNP0F12"};
+        IOInterruptEventSource *k = kbd ? listen(keyboards, 7) : nullptr, *m = mouse ? listen(mice, 5) : nullptr;
+        lines = (uint8_t)((kbd ? 1 : 0) | (mouse ? 2 : 0));
+        if ((kbd && !k) || (mouse && !m) || !enableLines()) {
+            if (k) loop->removeEventSource(k);
+            if (m) loop->removeEventSource(m);
+            lines = 0;
+            return false;
+        }
+        if (k) k->enable();
+        if (m) m->enable();
+        return true;
+    }
+
+    bool enableLines() { return command(0x60) && data(config | lines); }
+    /* the controller and both devices, from any state */
+    bool configure(bool *kbd, bool *pointing) {
+        bzero(&packets, sizeof(packets));
+        bzero(&keys, sizeof(keys));
         command(0xad); command(0xa7); flush();                // both devices quiet while configuring
         if (!command(0x20)) return false;
-        int config = waitData();
-        if (config < 0) return false;
-        // scancode translation on, both clocks on, no interrupts (polled)
-        config = (config | 0x40) & ~0x33;
-        if (!command(0x60) || !data((uint8_t)config)) return false;
+        int found = waitData();
+        if (found < 0) return false;
+        // scancode translation on, both clocks on, no interrupts while the two answer
+        config = (uint8_t)((found | 0x40) & ~0x33);
+        if (!command(0x60) || !data(config)) return false;
         command(0xae); command(0xa8); flush();
-        bool kbd = device(false, 0xf4);
+        *kbd = device(false, 0xf4);
         bool mouse = device(true, 0xf6);
         packets.size = 3;
         if (mouse) {                                          // the wheel knock: sample rates 200, 100, 80
@@ -174,14 +224,28 @@ public:
             device(true, 0xf3); device(true, 100);
             mouse = device(true, 0xf4);
         }
-        IOLog("AnathemaPS2: keyboard %d, mouse %d (%d byte packets)\n", kbd, mouse, packets.size);
+        *pointing = mouse;
+        return !lines || enableLines();
+    }
+
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        if (inb_(kStatus) == 0xff) return false;              // no controller: the port reads as all ones
+        if (!portLock && !(portLock = IOLockAlloc())) return false;
+        bool kbd, mouse;
+        if (!configure(&kbd, &mouse)) return false;
         if (!kbd && !mouse) return false;
         if (kbd) keyboard = publish(false);
         if (mouse) pointer = publish(true);
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
-        timer->setTimeoutMS(kPollMs);
+        bool driven = interrupts(kbd, mouse);
+        timer->setTimeoutMS(kPollMs);       // also with interrupts: once, for what came while they were off
+        polled = !driven;
+        IOLog("AnathemaPS2: keyboard %d, mouse %d (%d byte packets), %s\n", kbd, mouse, packets.size,
+              driven ? "interrupts" : "polled");
         registerService();
         return true;
     }

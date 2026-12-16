@@ -1,10 +1,13 @@
 // AnathemaI2CHID: laptop touchpads and keyboards that sit on an I2C bus (ACPI PNP0C50, "HID over I2C").
 //   AnathemaI2CHID     drives one DesignWare controller: Intel LPSS (PCI) or AMD FCH (ACPI AMDI0010)
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
-// Inputs are polled every 8 ms (no GPIO interrupt driver). A precision touchpad stays in its mouse mode.
+// A device whose _CRS names an I/O APIC interrupt is read when it raises it; one that has a GPIO interrupt is polled
+// every 8 ms (there is no GPIO driver). A precision touchpad stays in its mouse mode.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -13,19 +16,13 @@
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include "i2chid.h"
 
-// IOACPIFamily has no header in the SDK; direct calls to its exported functions
-class IOACPIPlatformDevice : public IOService {
-public:
-    IOReturn evaluateObject(const char *name, OSObject **result, OSObject **params, IOItemCount count, IOOptionBits);
-};
-
 enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
 
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
     OSObject *result = nullptr;
     IOACPIPlatformDevice *d = static_cast<IOACPIPlatformDevice *>(e);
-    if (d->IOACPIPlatformDevice::evaluateObject(name, &result, args, count, 0) != kIOReturnSuccess) return nullptr;
+    if (d->evaluateObject(name, &result, args, count, 0) != kIOReturnSuccess) return nullptr;
     return result;
 }
 static void run(IORegistryEntry *e, const char *method) { OSObject *o = evaluate(e, method); OSSafeReleaseNULL(o); }
@@ -73,6 +70,7 @@ public:
     I2CHIDDescriptor hid;
     uint8_t address;
     uint8_t buffer[kMaxInput];
+    IOInterruptEventSource *interrupt;      // none: polled
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
@@ -119,6 +117,7 @@ class AnathemaI2CHID : public IOService {
     IOTimerEventSource *timer;
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
+    bool polled;
 
     bool mapRegisters(IOService *provider) {
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
@@ -175,23 +174,54 @@ class AnathemaI2CHID : public IOService {
         IOSleep(100);
         uint8_t ack[2];
         transfer(&c, address, nullptr, 0, ack, 2);
-        if (!h->init() || !h->attach(this)) { h->release(); return; }
+        if (!h->init()) { h->release(); return; }
+        // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
+        // turns the reports into events
+        h->setProperty("HIDDefaultBehavior", "");
+        if (!h->attach(this)) { h->release(); return; }
         if (!h->start(this)) { h->detach(this); h->release(); return; }
         h->registerService();
         devices[count++] = h;
-        IOLog("AnathemaI2CHID: %04x:%04x at 0x%x\n", h->hid.vendor, h->hid.product, address);
+        IOService *nub = OSDynamicCast(IOService, child);
+        if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
+            h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
+        if (h->interrupt && loop->addEventSource(h->interrupt) != kIOReturnSuccess) OSSafeReleaseNULL(h->interrupt);
+        if (h->interrupt) h->interrupt->enable(); else polled = true;
+        IOLog("AnathemaI2CHID: %04x:%04x at 0x%x, %s\n", h->hid.vendor, h->hid.product, address,
+              h->interrupt ? "interrupt" : "polled");
     }
 
-    /* the controller's node in the ACPI plane: the provider itself, or the one a PCI device names */
+    /* the controller's node in the ACPI plane: the provider itself, or a PCI device's: the child of the PCI root with
+     * its _ADR. (Apple's ACPI platform names it in "acpi-path"; AnathemaACPIPlatform sets no such property.) */
     IORegistryEntry *acpiNode(IOService *provider) {
         if (provider->metaCast("IOACPIPlatformDevice")) { provider->retain(); return provider; }
-        OSString *path = OSDynamicCast(OSString, provider->getProperty("acpi-path"));
-        return path ? IORegistryEntry::fromPath(path->getCStringNoCopy()) : nullptr;
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+        const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+        if (!pci || !plane || pci->getBusNumber()) return nullptr;         // these sit on bus 0
+        uint64_t address = (uint64_t)pci->getDeviceNumber() << 16 | pci->getFunctionNumber();
+        IORegistryIterator *it = IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively);
+        IORegistryEntry *found = nullptr;
+        while (IORegistryEntry *e = it && !found ? it->getNextObject() : nullptr) {
+            OSNumber *adr = OSDynamicCast(OSNumber, e->getProperty("_ADR"));
+            if (!adr || adr->unsigned64BitValue() != address) continue;
+            IORegistryEntry *parent = e->copyParentEntry(plane);
+            IOACPIPlatformDevice *root = OSDynamicCast(IOACPIPlatformDevice, parent);
+            OSString *hid = root ? OSDynamicCast(OSString, root->getProperty("_HID")) : nullptr;
+            if (hid && (hid->isEqualTo("PNP0A08") || hid->isEqualTo("PNP0A03"))) { e->retain(); found = e; }
+            OSSafeReleaseNULL(parent);
+        }
+        OSSafeReleaseNULL(it);
+        return found;
     }
 
     void poll() {
-        for (int i = 0; i < count; i++) devices[i]->poll();
+        for (int i = 0; i < count; i++) if (!devices[i]->interrupt) devices[i]->poll();
         timer->setTimeoutMS(kPollMs);
+    }
+    // on the work loop's thread; a device with more to say keeps the line up and this runs again
+    static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
+        AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
+        for (int i = 0; i < self->count; i++) if (self->devices[i]->interrupt == source) self->devices[i]->poll();
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
 
@@ -204,7 +234,8 @@ public:
         run(node, "_PS0");
         c.bus = {mmioRead, mmioWrite, mmioDelay, &c};
         c.lock = IOLockAlloc();
-        bool ready = c.lock && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+        loop = IOWorkLoop::workLoop();
+        bool ready = c.lock && loop && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
         OSIterator *it = ready ? node->getChildIterator(plane) : nullptr;
         while (it) {
             IORegistryEntry *child = OSDynamicCast(IORegistryEntry, it->getNextObject());
@@ -214,10 +245,11 @@ public:
         OSSafeReleaseNULL(it);
         node->release();
         if (!count) return false;
-        loop = IOWorkLoop::workLoop();
-        timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
-        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
-        timer->setTimeoutMS(kPollMs);
+        if (polled) {
+            timer = IOTimerEventSource::timerEventSource(this, fired);
+            if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+            timer->setTimeoutMS(kPollMs);
+        }
         registerService();
         return true;
     }
