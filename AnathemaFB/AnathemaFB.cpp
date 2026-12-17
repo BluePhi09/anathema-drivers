@@ -15,8 +15,10 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
-#include "hw.h"
+#include "virtio_gpu.h"
 
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len)
 {
@@ -46,17 +48,34 @@ void fbClearSurface(FBHW *h, uint64_t bytes)
 class AnathemaFB : public IOFramebuffer {
 	OSDeclareDefaultStructors(AnathemaFB)
 	FBHW hw;
+	// virtio-gpu: WindowServer draws straight into the aperture (no display-pipe transaction runs), and the host
+	// only sees guest memory that is transferred, so the frame goes to the host on this timer
+	IOWorkLoop *refreshLoop;
+	IOTimerEventSource *refreshTimer;
+	static void refresh(OSObject *owner, IOTimerEventSource *t);
+	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
+	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
+	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
+	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
+	volatile uint32_t curLogN, curLogDone;
+	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
+	// they sit with it the way the framebuffers of one GPU do
+	AnathemaFB *heads[16];
+	uint32_t headCount;
 	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
 	bool managed;                  // the family manages our power: from the first open (WindowServer) on
 	IONotifier *sleepWake;
 	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
 	void hardwareSleep();
 	void hardwareWake();
+	bool initHead(AnathemaFB *primary, uint32_t index);
+	void startHeads(IOService *provider);
 
 	uint32_t modeStride(uint32_t idx) const
 	{
 		if (idx == hw.curMode) return hw.stride;
 		uint32_t w = hw.modes[idx].srcW * 4;
+		if (hw.kind == kFBVirtio) return virtioStride(hw.modes[idx].srcW);
 		return hw.kind == kFBBochs ? w : (w + 63) & ~63u;
 	}
 	bool validMode(IODisplayModeID id) const { return id >= 1 && (uint32_t)id <= hw.modeCount; }
@@ -100,9 +119,12 @@ public:
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
+
+static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
@@ -123,39 +145,119 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 		ok = bochsProbe(&hw);
 	} else if (vendor == 0x8086 && (hw.kind = intelKind(hw.deviceID)) != kFBNone) {
 		ok = intelProbe(&hw);
+	} else if (vendor == 0x1af4 && hw.deviceID == 0x1050) {
+		hw.kind = kFBVirtio;
+		ok = virtioProbe(&hw);
 	}
 	if (!ok) {
+		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
 	}
 	return this;
 }
 
+bool AnathemaFB::initHead(AnathemaFB *primary, uint32_t index)
+{
+	bzero(&hw, sizeof(hw));
+	headCount = 0;
+	return virtioAttachHead(&hw, &primary->hw, index);
+}
+
+void AnathemaFB::startHeads(IOService *provider)
+{
+	uint32_t n = virtioScanouts(&hw);
+	for (uint32_t i = 1; i < n && headCount < 15; i++) {
+		AnathemaFB *fb = OSTypeAlloc(AnathemaFB);
+		if (!fb) break;
+		if (!fb->init() || !fb->initHead(this, i)) { fb->release(); continue; }
+		fb->setProperty("AnathemaFBHead", i, 32);
+		if (fb->attach(provider)) {
+			if (fb->start(provider)) heads[headCount++] = fb;    // the reference from OSTypeAlloc is kept
+			else { fb->detach(provider); fb->release(); }
+		} else {
+			fb->release();
+		}
+	}
+	FB_LOG("virtio: %u of %u outputs have a framebuffer", headCount + 1, n);
+}
+
 bool AnathemaFB::start(IOService *provider)
 {
-	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : intelStart(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
+		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
+		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+		if (!cursorTmp || !cursorPlane) hw.hwCursor = false;
+	}
 	if (!ok) return false;
+	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
+		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
+		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
+		setProperty("IOFBDependentIndex", hw.head, 32);
+	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		return false;
 	}
+	if (hw.kind == kFBVirtio) {
+		refreshLoop = IOWorkLoop::workLoop();
+		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
+		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
+			refreshTimer->setTimeoutMS(kRefreshMS);
+		else
+			FB_LOG("virtio: no refresh timer, the host will not see updates");
+	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
+	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
+	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	return true;
 }
 
+void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	while (fb->curLogDone != fb->curLogN) {
+		const CursorLog &l = fb->curLog[fb->curLogDone % 8];
+		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
+		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
+		fb->curLogDone++;
+	}
+	virtioRefresh(&fb->hw);
+	t->setTimeoutMS(kRefreshMS);
+}
+
 void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
-	if (hw.kind != kFBBochs) intelStop(&hw);
+	for (uint32_t i = 0; i < headCount; i++) {
+		heads[i]->stop(provider);
+		heads[i]->detach(provider);
+		heads[i]->release();
+	}
+	headCount = 0;
+	if (refreshTimer) {
+		refreshTimer->cancelTimeout();
+		if (refreshLoop) refreshLoop->removeEventSource(refreshTimer);
+	}
+	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
+	if (hw.kind == kFBVirtio) virtioStop(&hw);
+	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
 void AnathemaFB::free()
 {
+	OSSafeReleaseNULL(refreshTimer);
+	OSSafeReleaseNULL(refreshLoop);
+	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
+	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
+	if (hw.kind == kFBVirtio) virtioFree(&hw);
 	IOFramebuffer::free();
 }
 
@@ -176,7 +278,7 @@ IOReturn AnathemaFB::enableController()
 		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	bool restores = hw.kind == kFBBochs || (hw.flags & kANFBSleep);
+	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || (hw.flags & kANFBSleep);
 	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
 	managed = true;
 	temporaryPowerClampOn();
@@ -254,7 +356,8 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (!validMode(id) || depth != 0) return kIOReturnUnsupportedMode;
 	uint32_t idx = (uint32_t)id - 1;
 	if (idx == hw.curMode) return kIOReturnSuccess;
-	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : intelSetMode(&hw, idx);
+	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
+	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
@@ -299,6 +402,7 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
+	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	poweredOff = true;
 }
 
@@ -307,9 +411,9 @@ void AnathemaFB::hardwareWake()
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
 	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
-	bool ok = hw.kind == kFBBochs && bochsWake(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
 	poweredOff = false;
-	FB_LOG("wake: %ux%u %s", hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
 
 // Before anything has opened the framebuffer (no WindowServer: a headless machine) the family does not manage its
@@ -403,9 +507,60 @@ IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, 
 	return kIOReturnSuccess;
 }
 
+// virtio: the plane is 64x64, but IOFramebuffer is told the largest cursor it has (kIOFBMaxCursorWidth), so it never
+// falls back for size: what it does instead of a refused hardware cursor (here: drew nothing at all, and the plane kept
+// the previous picture) is worse than a cursor cut to the plane. A bigger image (Retina, an enlarged pointer) keeps its
+// size and is cut to the 64x64 around its hot spot, which keeps the tip.
+bool AnathemaFB::virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info)
+{
+	const uint32_t D = FB_CURSOR_DIM, MAX = kIOFBMaxCursorWidth;
+	bzero(cursorTmp, MAX * MAX * 4);
+	IOHardwareCursorDescriptor desc = {};
+	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+	desc.width = desc.height = MAX;
+	desc.bitDepth = 32;
+	info->majorVersion = kHardwareCursorInfoMajorVersion;
+	info->hardwareCursorData = (UInt8 *)cursorTmp;
+	if (!convertCursorImage(cursorImage, &desc, info)) return false;
+	uint32_t w = info->cursorWidth, h = info->cursorHeight, hx = info->cursorHotSpotX, hy = info->cursorHotSpotY;
+	if (!w || !h || w > MAX || h > MAX || hx >= w || hy >= h) return false;
+	uint32_t ox = 0, oy = 0;
+	if (w > D) ox = hx > 8 ? (hx - 8 < w - D ? hx - 8 : w - D) : 0;
+	if (h > D) oy = hy > 8 ? (hy - 8 < h - D ? hy - 8 : h - D) : 0;
+	bzero(cursorPlane, D * D * 4);
+	for (uint32_t y = 0; y < D && oy + y < h; y++)
+		for (uint32_t x = 0; x < D && ox + x < w; x++) cursorPlane[y * D + x] = cursorTmp[(oy + y) * w + ox + x];
+	return ::virtioCursorImage(&hw, cursorPlane, hx - ox, hy - oy);
+}
+
 IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 {
 	if (!hw.hwCursor) return kIOReturnUnsupported;
+	if (hw.kind == kFBVirtio) {
+		IOHardwareCursorInfo info = {};
+		bool ok = virtioCursorImage(cursorImage, &info);
+		// IOFramebuffer's first call is a probe that is meant to fail. Any other failure: the plane must not keep
+		// showing the previous picture while IOFramebuffer handles the cursor some other way.
+		if (!ok) virtioCursorHide(&hw);
+		// noted here (a spin lock is held: no logging), logged by the refresh timer, the first 64. A refused image
+		// has no converted size: the one IOFramebuffer holds is logged instead.
+		// only a picture different from the last one logged (IOFramebuffer goes round its cursor frames with the
+		// same one in each)
+		uint32_t frame = (uint32_t)(uintptr_t)cursorImage;
+		CursorLog l = {frame, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY, ok};
+		if (!ok && priv)
+			l = {frame, (uint32_t)priv->cursorSize[0 != frame].width, (uint32_t)priv->cursorSize[0 != frame].height,
+			     (uint32_t)priv->hotSpot[0 != frame].x, (uint32_t)priv->hotSpot[0 != frame].y, ok};
+		bool fresh = l.w != curLogLast.w || l.h != curLogLast.h || l.hx != curLogLast.hx || l.hy != curLogLast.hy ||
+		             l.ok != curLogLast.ok;
+		if (fresh && curLogN - curLogDone < 8 && curLogN < 64) {
+			curLog[curLogN % 8] = l;
+			curLogLast = l;
+			__sync_synchronize();
+			curLogN++;
+		}
+		return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+	}
 	uint32_t *tmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	if (!tmp) return kIOReturnNoMemory;
 	bzero(tmp, FB_CURSOR_DIM * FB_CURSOR_DIM * 4);
@@ -434,7 +589,8 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 IOReturn AnathemaFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
 	if (!hw.hwCursor) return kIOReturnUnsupported;
-	intelCursorState(&hw, x, y, visible);
+	if (hw.kind == kFBVirtio) virtioCursorState(&hw, x, y, visible);
+	else intelCursorState(&hw, x, y, visible);
 	return kIOReturnSuccess;
 }
 
@@ -443,5 +599,24 @@ bool AnathemaFB::isConsoleDevice()
 	PE_Video v = {};
 	if (getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) return false;
 	uint64_t base = (uint64_t)v.v_baseAddr & ~1ULL;
+	if (hw.kind == kFBVirtio) return virtioOwnsConsole(&hw, base);
 	return base >= hw.apertureBase && base < hw.apertureBase + hw.apertureLen;
 }
+
+// "AnathemaFBFlush": the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
+// be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
+IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (name && name->isEqualTo("AnathemaFBFlush")) {
+		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
+		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
+	}
+	return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
+// Apple's AppleVirtIOPCITransport matches every virtio PCI device and would set the GPU up as well. This claims the
+// virtio-gpu device in the default match category first (it has no virtio-gpu driver to offer anyway).
+class AnathemaVirtioHold : public IOService {
+	OSDeclareDefaultStructors(AnathemaVirtioHold)
+};
+OSDefineMetaClassAndStructors(AnathemaVirtioHold, IOService)
