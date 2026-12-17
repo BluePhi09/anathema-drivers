@@ -8,22 +8,44 @@ OSDefineMetaClassAndStructors(AnathemaHDAEngine, IOAudioEngine)
 
 #define LOG(fmt, ...) IOLog("AnathemaHDA: " fmt "\n", ##__VA_ARGS__)
 
-enum {
-	GCAP = 0x00, GCTL = 0x08, STATESTS = 0x0E, INTCTL = 0x20,
-	CORBLBASE = 0x40, CORBUBASE = 0x44, CORBWP = 0x48, CORBRP = 0x4A, CORBCTL = 0x4C, CORBSIZE = 0x4E,
-	RIRBLBASE = 0x50, RIRBUBASE = 0x54, RIRBWP = 0x58, RINTCNT = 0x5A, RIRBCTL = 0x5C, RIRBSTS = 0x5D, RIRBSIZE = 0x5E,
-	ICW = 0x60, IRR = 0x64, ICS = 0x68,
-	// stream descriptor offsets
-	SDCTL = 0x00, SDSTS = 0x03, SDLPIB = 0x04, SDCBL = 0x08, SDLVI = 0x0C, SDFMT = 0x12, SDBDPL = 0x18, SDBDPU = 0x1C,
-};
-
+// registers and their bits are in azalia/azalia.h (HDA_*)
 static const UInt32 kFrames = 16384;
-static const UInt32 kFrameBytes = 4;			// 16-bit stereo
-static const UInt32 kBufferBytes = kFrames * kFrameBytes;
-static const UInt16 kStreamFormat = 0x0011;		// 48 kHz, 16-bit, 2 channels
-static const UInt8 kStreamTag = 1;
+static const UInt8 kJackTag = 0x10;		// unsolicited responses we ask for; azalia has 1 and 2
+static const UInt32 kJackSettleMs = 150;	// a plug being pushed in makes and breaks contact
+static const int kMicBoostSteps = 2;		// of the pin's own steps (10 dB each on Realtek's)
+static const SInt32 kStartQuarterDB = -80;	// volume before macOS has set one: -20 dB
 
 #define WAIT_FOR(cond) ({ int w_ = 1000; while (!(cond) && --w_) IODelay(10); (cond); })
+
+// --- what azalia/ needs from us -----------------------------------------------
+
+extern "C" void *az_alloc(size_t size)
+{
+	// OpenBSD's gives a pointer for 0 bytes too, and azalia takes NULL for a failure
+	UInt64 *p = (UInt64 *)IOMalloc(size + 16);
+	if (!p)
+		return nullptr;
+	bzero(p, size + 16);
+	p[0] = size + 16;
+	return p + 2;
+}
+
+extern "C" void az_free(void *v)
+{
+	if (v)
+		IOFree((UInt64 *)v - 2, (vm_size_t)((UInt64 *)v)[-2]);
+}
+
+extern "C" int azalia_comresp(const codec_t *codec, nid_t nid, uint32_t control, uint32_t param, uint32_t *result)
+{
+	UInt32 r = 0;
+	AnathemaHDADevice *hda = (AnathemaHDADevice *)codec->az;
+	if (!hda->command(((UInt32)codec->address << 28) | ((UInt32)nid << 20) | (control << 8) | param, &r))
+		return ETIMEDOUT;
+	if (result)
+		*result = r;
+	return 0;
+}
 
 // --- controller -------------------------------------------------------------
 
@@ -54,12 +76,12 @@ void AnathemaHDADevice::freeDMA(IOBufferMemoryDescriptor *&m)
 
 bool AnathemaHDADevice::resetController()
 {
-	w32(GCTL, r32(GCTL) & ~1u);
-	if (!WAIT_FOR(!(r32(GCTL) & 1)))
+	w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_CRST);
+	if (!WAIT_FOR(!(r32(HDA_GCTL) & HDA_GCTL_CRST)))
 		return false;
 	IODelay(200);
-	w32(GCTL, r32(GCTL) | 1u);
-	if (!WAIT_FOR(r32(GCTL) & 1))
+	w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST);
+	if (!WAIT_FOR(r32(HDA_GCTL) & HDA_GCTL_CRST))
 		return false;
 	IOSleep(2);	// codecs need 521 us to enumerate
 	return true;
@@ -67,9 +89,9 @@ bool AnathemaHDADevice::resetController()
 
 static UInt16 ringSize(UInt8 reg, UInt8 *sel)
 {
-	if (reg & 0x40) { *sel = 2; return 256; }
-	if (reg & 0x20) { *sel = 1; return 16; }
-	*sel = 0;
+	if (reg & HDA_CORBSIZE_CORBSZCAP_256) { *sel = HDA_CORBSIZE_CORBSIZE_256; return 256; }
+	if (reg & HDA_CORBSIZE_CORBSZCAP_16) { *sel = HDA_CORBSIZE_CORBSIZE_16; return 16; }
+	*sel = HDA_CORBSIZE_CORBSIZE_2;
 	return 2;
 }
 
@@ -81,260 +103,557 @@ bool AnathemaHDADevice::setupRings()
 	corb = (volatile UInt32 *)ringMem->getBytesNoCopy();
 	rirb = (volatile UInt64 *)((UInt8 *)ringMem->getBytesNoCopy() + 1024);
 
-	w8(CORBCTL, 0);
-	w8(RIRBCTL, 0);
+	w8(HDA_CORBCTL, 0);
+	w8(HDA_RIRBCTL, 0);
 	UInt8 csel, rsel;
-	corbEntries = ringSize(r8(CORBSIZE), &csel);
-	rirbEntries = ringSize(r8(RIRBSIZE), &rsel);
-	w8(CORBSIZE, csel);
-	w8(RIRBSIZE, rsel);
-	w32(CORBLBASE, (UInt32)ringPhys);
-	w32(CORBUBASE, (UInt32)(ringPhys >> 32));
-	w32(RIRBLBASE, (UInt32)(ringPhys + 1024));
-	w32(RIRBUBASE, (UInt32)((ringPhys + 1024) >> 32));
-	w16(CORBWP, 0);
+	corbEntries = ringSize(r8(HDA_CORBSIZE), &csel);
+	rirbEntries = ringSize(r8(HDA_RIRBSIZE), &rsel);
+	w8(HDA_CORBSIZE, csel);
+	w8(HDA_RIRBSIZE, rsel);
+	w32(HDA_CORBLBASE, (UInt32)ringPhys);
+	w32(HDA_CORBUBASE, (UInt32)(ringPhys >> 32));
+	w32(HDA_RIRBLBASE, (UInt32)(ringPhys + 1024));
+	w32(HDA_RIRBUBASE, (UInt32)((ringPhys + 1024) >> 32));
+	w16(HDA_CORBWP, 0);
 	// the read pointer reset bit does not read back on every controller, so don't insist on it
-	w16(CORBRP, 0x8000);
-	WAIT_FOR(r16(CORBRP) & 0x8000);
-	w16(CORBRP, 0);
-	WAIT_FOR(!(r16(CORBRP) & 0x8000));
-	w16(RIRBWP, 0x8000);
+	w16(HDA_CORBRP, HDA_CORBRP_CORBRPRST);
+	WAIT_FOR(r16(HDA_CORBRP) & HDA_CORBRP_CORBRPRST);
+	w16(HDA_CORBRP, 0);
+	WAIT_FOR(!(r16(HDA_CORBRP) & HDA_CORBRP_CORBRPRST));
+	w16(HDA_RIRBWP, HDA_RIRBWP_RIRBWPRST);
 	rirbRead = 0;
-	w16(RINTCNT, 0xFF);
-	w8(CORBCTL, 0x02);
-	w8(RIRBCTL, 0x02);
+	w16(HDA_RINTCNT, 1);	// an unsolicited response is to be heard of at once
+	w8(HDA_CORBCTL, HDA_CORBCTL_CORBRUN);
+	w8(HDA_RIRBCTL, HDA_RIRBCTL_RIRBDMAEN | HDA_RIRBCTL_RINTCTL);
 	return true;
 }
 
-bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp)
+// takes what has arrived: unsolicited responses are kept for later, an answer is returned. With cmdLock held.
+bool AnathemaHDADevice::pollRing(UInt32 *resp)
 {
-	if (!immediate) {
-		UInt16 wp = (r16(CORBWP) + 1) % corbEntries;
-		corb[wp] = v;
-		__asm__ volatile("sfence" ::: "memory");
-		w16(CORBWP, wp);
-		for (int i = 0; i < 1000; i++) {
-			if ((r16(RIRBWP) & 0xFF) != rirbRead) {
-				bool unsolicited = true;
-				while ((r16(RIRBWP) & 0xFF) != rirbRead && unsolicited) {
-					rirbRead = (rirbRead + 1) % rirbEntries;
-					UInt64 e = rirb[rirbRead];
-					unsolicited = (e >> 32) & 0x10;
-					*resp = (UInt32)e;
-				}
-				w8(RIRBSTS, 0x05);
-				if (!unsolicited)
-					return true;
-			}
-			IODelay(10);
-		}
-		LOG("CORB/RIRB timed out, switching to immediate commands");
-		immediate = true;
-		w8(CORBCTL, 0);
-		w8(RIRBCTL, 0);
-	}
-	if (!WAIT_FOR(!(r16(ICS) & 1)))
-		return false;
-	w16(ICS, 0x2);
-	w32(ICW, v);
-	w16(ICS, 0x1);
-	if (!WAIT_FOR((r16(ICS) & 0x3) == 0x2))
-		return false;
-	*resp = r32(IRR);
-	return true;
-}
-
-UInt32 AnathemaHDADevice::verb12(UInt8 nid, UInt16 v, UInt8 payload)
-{
-	UInt32 r = 0;
-	return command(((UInt32)cad << 28) | ((UInt32)nid << 20) | ((UInt32)v << 8) | payload, &r) ? r : 0;
-}
-
-UInt32 AnathemaHDADevice::verb4(UInt8 nid, UInt8 v, UInt16 payload)
-{
-	UInt32 r = 0;
-	return command(((UInt32)cad << 28) | ((UInt32)nid << 20) | ((UInt32)v << 16) | payload, &r) ? r : 0;
-}
-
-// --- codec ------------------------------------------------------------------
-
-int AnathemaHDADevice::connections(UInt8 nid, UInt8 *list, int max)
-{
-	UInt32 len = param(nid, 0x0E);
-	bool longForm = len & 0x80;
-	len &= 0x7F;
-	int per = longForm ? 2 : 4, shift = longForm ? 16 : 8, n = 0;
-	UInt32 rangeBit = longForm ? 0x8000 : 0x80;
-	UInt32 resp = 0, prev = 0;
-	for (UInt32 i = 0; i < len && n < max; i++) {
-		if (i % per == 0)
-			resp = verb12(nid, 0xF02, (UInt8)i);
-		UInt32 e = (resp >> ((i % per) * shift)) & ((1u << shift) - 1);
-		UInt32 id = e & (rangeBit - 1);
-		if (e & rangeBit) {
-			for (UInt32 k = prev + 1; k <= id && n < max; k++)
-				list[n++] = (UInt8)k;
-		} else {
-			list[n++] = (UInt8)id;
-		}
-		prev = id;
-	}
-	return n;
-}
-
-// depth-first from a pin toward an analog output converter
-bool AnathemaHDADevice::walk(AnaHDAPath *p, UInt8 nid, int depth)
-{
-	if (depth >= ANA_HDA_MAX_DEPTH || nid < firstNid || nid >= firstNid + numNids)
-		return false;
-	UInt32 caps = param(nid, 0x09);
-	UInt32 type = (caps >> 20) & 0xF;
-	if (caps & 0x200)	// digital widget
-		return false;
-	p->nodes[depth] = nid;
-	if (type == 0) {	// output converter
-		p->dac = nid;
-		p->len = (UInt8)(depth + 1);
-		return true;
-	}
-	if (depth && type != 2 && type != 3)	// only pass through mixers and selectors
-		return false;
-	UInt8 list[32];
-	int n = connections(nid, list, 32);
-	for (int i = 0; i < n; i++) {
-		p->sel[depth] = (UInt8)i;
-		if (walk(p, list[i], depth + 1))
+	while ((r16(HDA_RIRBWP) & HDA_RIRBWP_RIRBWP) != rirbRead) {
+		rirbRead = (rirbRead + 1) % rirbEntries;
+		UInt64 e = rirb[rirbRead];
+		if ((e >> 32) & RIRB_RESP_UNSOL) {
+			unsol[unsolWrite++ % 16] = (UInt32)e;
+		} else if (resp) {
+			*resp = (UInt32)e;
 			return true;
+		}
 	}
 	return false;
 }
 
-bool AnathemaHDADevice::findPath(UInt8 pin, UInt8 dev, AnaHDAPath *out)
+bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp)
 {
-	bzero(out, sizeof(*out));
-	out->pin = pin;
-	out->dev = dev;
-	return walk(out, pin, 0);
+	bool ok = false;
+
+	IOLockLock(cmdLock);
+	if (!immediate) {
+		UInt32 late;
+		while (pollRing(&late))	// an answer to a command that was given up
+			;
+		UInt16 wp = (r16(HDA_CORBWP) + 1) % corbEntries;
+		corb[wp] = v;
+		__asm__ volatile("sfence" ::: "memory");
+		w16(HDA_CORBWP, wp);
+		for (int i = 0; i < 1000 && !ok; i++) {
+			w8(HDA_RIRBSTS, HDA_RIRBSTS_RIRBOIS | HDA_RIRBSTS_RINTFL);
+			if (!(ok = pollRing(resp)))
+				IODelay(10);
+		}
+		if (!ok) {
+			LOG("CORB/RIRB timed out, switching to immediate commands");
+			immediate = true;
+			w8(HDA_CORBCTL, 0);
+			w8(HDA_RIRBCTL, 0);
+		}
+	}
+	if (!ok && WAIT_FOR(!(r16(HDA_IRS) & HDA_IRS_ICB))) {
+		w16(HDA_IRS, HDA_IRS_IRV);
+		w32(HDA_IC, v);
+		w16(HDA_IRS, HDA_IRS_ICB);
+		if ((ok = WAIT_FOR((r16(HDA_IRS) & (HDA_IRS_IRV | HDA_IRS_ICB)) == HDA_IRS_IRV)))
+			*resp = r32(HDA_IR);
+	}
+	bool more = unsolRead != unsolWrite;
+	IOLockUnlock(cmdLock);
+	if (more && irq)	// its interrupt has been answered here
+		irq->signalInterrupt();
+	return ok;
 }
 
-bool AnathemaHDADevice::probeCodec(UInt8 address)
-{
-	cad = address;
-	UInt32 vendor = param(0, 0x00);
-	if (!vendor || vendor == 0xFFFFFFFF)
-		return false;
-	UInt32 sub = param(0, 0x04);
-	UInt8 start = (sub >> 16) & 0xFF, count = sub & 0xFF;
-	LOG("codec %u vendor %08x revision %08x", cad, vendor, param(0, 0x02));
+// --- interrupts ---------------------------------------------------------------
 
-	afg = 0;
-	for (int i = 0; i < count; i++)
-		if ((param((UInt8)(start + i), 0x05) & 0xFF) == 0x01) {
-			afg = (UInt8)(start + i);
+// in primary interrupt context, so that the time stamps are accurate
+bool AnathemaHDADevice::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+	bool codecToo = false;
+
+	// a message is sent when the status goes from nothing to something, so leave nothing behind
+	for (int i = 0; i < 8; i++) {
+		UInt32 sts = d->r32(HDA_INTSTS) & d->intctl;
+		if (sts == 0xFFFFFFFF || !(sts & (HDA_INTSTS_SIS | HDA_INTSTS_CIS)))
+			break;
+		for (int k = 0; k < ANA_HDA_ENGINES; k++)
+			if (d->engines[k] && (sts & (1u << d->engines[k]->index)))
+				d->engines[k]->streamInterrupt();
+		if (sts & HDA_INTSTS_CIS) {
+			d->w8(HDA_RIRBSTS, HDA_RIRBSTS_RIRBOIS | HDA_RIRBSTS_RINTFL);
+			codecToo = true;
+		}
+	}
+	return codecToo;
+}
+
+// on the work loop: what the codec had to say unasked
+void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+	bool jacks = false;
+
+	IOLockLock(d->cmdLock);
+	d->pollRing(nullptr);
+	IOLockUnlock(d->cmdLock);
+	while (d->unsolRead != d->unsolWrite) {
+		int t = RIRB_UNSOL_TAG(d->unsol[d->unsolRead++ % 16]);
+		if (t == AZ_TAG_SPKR || t == AZ_TAG_PLAYVOL)
+			azalia_unsol_event(&d->codec, t);
+		jacks |= t == kJackTag || t == AZ_TAG_SPKR;
+	}
+	if (jacks)
+		d->jackDelay->setTimeoutMS(kJackSettleMs);
+}
+
+void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
+{
+	((AnathemaHDADevice *)owner)->jacksChanged(false);
+}
+
+void AnathemaHDADevice::tearDownInterrupt()
+{
+	if (regs)
+		w32(HDA_INTCTL, 0);
+	if (irq) {
+		irq->disable();
+		getWorkLoop()->removeEventSource(irq);
+		OSSafeReleaseNULL(irq);
+	}
+	if (jackDelay) {
+		jackDelay->cancelTimeout();
+		getWorkLoop()->removeEventSource(jackDelay);
+		OSSafeReleaseNULL(jackDelay);
+	}
+}
+
+void AnathemaHDADevice::streamInterrupt(UInt32 index, bool on)
+{
+	intctl = on ? intctl | (1u << index) : intctl & ~(1u << index);
+	w32(HDA_INTCTL, intctl);
+}
+
+bool AnathemaHDADevice::setUpInterrupt()
+{
+	// prefer MSI, legacy INTx lines are often shared and badly routed on PCs
+	int index = 0, type = 0;
+	for (int i = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
+		if (type & kIOInterruptTypePCIMessaged) {
+			index = i;
 			break;
 		}
-	if (!afg)
+	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, interrupt, interruptFilter, pci, index);
+	jackDelay = IOTimerEventSource::timerEventSource(this, jackTimer);
+	if (!irq || !jackDelay || getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
+	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess)
 		return false;
-	verb12(afg, 0x705, 0x00);
-	IOSleep(10);
-	sub = param(afg, 0x04);
-	firstNid = (sub >> 16) & 0xFF;
-	numNids = sub & 0xFF;
-
-	npaths = 0;
-	// speaker, line out, headphone, so the volume node comes from the main output
-	static const UInt8 wanted[] = { 1, 0, 2 };
-	for (int w = 0; w < 3; w++) {
-		for (int i = 0; i < numNids; i++) {
-			UInt8 nid = (UInt8)(firstNid + i);
-			if (((param(nid, 0x09) >> 20) & 0xF) != 4)
-				continue;
-			UInt32 cfg = verb12(nid, 0xF1C, 0);
-			if (w == 0)
-				LOG("pin %02x default %08x caps %08x", nid, cfg, param(nid, 0x0C));
-			if ((cfg >> 30) == 1 || ((cfg >> 20) & 0xF) != wanted[w] || !(param(nid, 0x0C) & 0x10))
-				continue;
-			if (npaths < ANA_HDA_MAX_PATHS && findPath(nid, wanted[w], &paths[npaths])) {
-				LOG("output pin %02x -> dac %02x (device %u, %u nodes)", nid, paths[npaths].dac, wanted[w], paths[npaths].len);
-				npaths++;
-			}
-		}
-	}
-	return npaths > 0;
+	irq->enable();
+	intctl = HDA_INTCTL_GIE | HDA_INTCTL_CIE;
+	w32(HDA_INTCTL, intctl);
+	w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
+	return true;
 }
 
-UInt32 AnathemaHDADevice::ampCaps(UInt8 nid, bool output)
-{
-	UInt32 w = param(nid, 0x09);
-	return param((w & 0x08) ? nid : afg, output ? 0x12 : 0x0D);
-}
+// --- codec --------------------------------------------------------------------
 
-void AnathemaHDADevice::programPaths()
+// the first codec with analog jacks; HDMI ones (a graphics card's) are not for us
+bool AnathemaHDADevice::openCodec()
 {
-	volNid = 0;
-	volCaps = 0;
-	for (int i = 0; i < npaths; i++) {
-		AnaHDAPath &p = paths[i];
-		for (int d = 0; d < p.len; d++) {
-			UInt8 nid = p.nodes[d];
-			UInt32 w = param(nid, 0x09), type = (w >> 20) & 0xF;
-			if (w & 0x400)
-				verb12(nid, 0x705, 0x00);
-			if (d + 1 < p.len && type != 2)	// mixers sum every input, they have no selector
-				verb12(nid, 0x701, p.sel[d]);
-			if (d + 1 < p.len && (w & 0x02)) {	// unmute this input at 0 dB
-				UInt32 a = ampCaps(nid, false);
-				verb4(nid, 0x3, (UInt16)(0x7000 | (p.sel[d] << 8) | (a & 0x7F)));
-			}
-			if (w & 0x04)	// unmute the output at 0 dB
-				verb4(nid, 0x3, (UInt16)(0xB000 | (ampCaps(nid, true) & 0x7F)));
-		}
-		UInt32 pc = param(p.pin, 0x0C);
-		verb12(p.pin, 0x707, (UInt8)(0x40 | (p.dev == 2 && (pc & 0x08) ? 0x80 : 0)));
-		if (pc & 0x10000)
-			verb12(p.pin, 0x70C, 0x02);	// EAPD
-		verb4(p.dac, 0x2, kStreamFormat);
-		verb12(p.dac, 0x706, kStreamTag << 4);
-	}
-	// volume: the first node on the main path with a variable output amp
-	for (int d = npaths ? paths[0].len - 1 : -1; d >= 0; d--) {
-		UInt8 nid = paths[0].nodes[d];
-		if (!(param(nid, 0x09) & 0x04))
+	UInt16 there = r16(HDA_STATESTS) & HDA_STATESTS_SDIWAKE;
+
+	LOG("controller %04x:%04x gcap %04x codecs %04x", pci->configRead16(kIOPCIConfigVendorID),
+	    pci->configRead16(kIOPCIConfigDeviceID), gcap, there);
+	for (int a = 0; a < HDA_MAX_CODECS; a++) {
+		if (!(there & (1u << a)))
 			continue;
-		UInt32 a = ampCaps(nid, true);
-		if ((a >> 8) & 0x7F) {
-			volNid = nid;
-			volCaps = a;
-			break;
+		bzero(&codec, sizeof(codec));
+		codec.az = (struct azalia_t *)this;
+		codec.address = a;
+		codec.subid = pci->configRead32(kIOPCIConfigSubSystemVendorID);
+		int err = azalia_codec_init(&codec);
+		if (!err && codec.codec_type == AZ_CODEC_TYPE_ANALOG && codec.dacs.ngroups > 0 && !azalia_mixer_default(&codec)) {
+			LOG("codec %d: %s (%08x, subsystem %08x)", a, codec.name ? codec.name : "unknown", codec.vid, codec.subid);
+			codecOpen = true;
+			return true;
 		}
+		LOG("codec %d (%08x) is not used: %s", a, codec.vid, err ? "it did not start" : "no analog output");
+		azalia_codec_delete(&codec);
+	}
+	return false;
+}
+
+// Some Realtek codecs can have the external amplifier's power (EAPD) taken out of the pin verb's hands by bit 1 of
+// processing coefficient 7, in the vendor widget 0x20: azalia turns EAPD on, and the jack stays silent. Clear, the
+// verb controls it. Which bit it is, and for which codecs (ALC898, ALC1150, ALC1200, ALC1220 under both its ids), is
+// known from Linux only, sound/hda/codecs/realtek/realtek.c (alc_fill_eapd_coef); OpenBSD does not touch it. That fact
+// is all that was taken: this code is ours. Wanted after every reset of the codec.
+void AnathemaHDADevice::eapdToVerb()
+{
+	static const uint32_t known[] = { 0x10ec0899, 0x10ec0900, 0x10ec0b00, 0x10ec1168, 0x10ec1220 };
+	const nid_t vendor = 0x20;
+	const uint32_t index = 7, taken = 0x0002;
+	uint32_t v = 0;
+	bool ours = false;
+
+	for (uint32_t id : known)
+		ours |= codec.vid == id;
+	if (!ours || azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr) ||
+	    azalia_comresp(&codec, vendor, CORB_GET_PROCESSING_COEFFICIENT, 0, &v) || !(v & taken))
+		return;
+	// the index moves on with every access
+	azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr);
+	azalia_comresp(&codec, vendor, CORB_SET_PROCESSING_COEFFICIENT, v & 0xffff & ~taken, nullptr);
+	LOG("coefficient 7 was %04x: EAPD given back to the pins", v & 0xffff);
+}
+
+void AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
+{
+	uint32_t caps = output ? codec.w[nid].outamp_cap : codec.w[nid].inamp_cap;
+	static const uint32_t side[2][2] = { { CORB_GAGM_LEFT, CORB_AGM_LEFT }, { CORB_GAGM_RIGHT, CORB_AGM_RIGHT } };
+
+	if (!(codec.w[nid].widgetcap & (output ? COP_AWCAP_OUTAMP : COP_AWCAP_INAMP)) || !(caps & COP_AMPCAP_MUTE))
+		return;
+	for (int s = 0; s < WIDGET_CHANNELS(&codec.w[nid]); s++) {
+		uint32_t v = 0;
+		azalia_comresp(&codec, nid, CORB_GET_AMPLIFIER_GAIN_MUTE,
+			       (output ? CORB_GAGM_OUTPUT : CORB_GAGM_INPUT | index) | side[s][0], &v);
+		azalia_comresp(&codec, nid, CORB_SET_AMPLIFIER_GAIN_MUTE,
+			       (output ? CORB_AGM_OUTPUT : CORB_AGM_INPUT | (index << CORB_AGM_INDEX_SHIFT)) | side[s][1] |
+			       CORB_GAGM_GAIN(v) | (mute ? CORB_AGM_MUTE : 0), nullptr);
 	}
 }
 
-// the volume control is applied on the DAC side of every path
+// sorts the jacks into what macOS is shown, and undoes what a mixer(1) user would have set up by hand
+void AnathemaHDADevice::setUpRouting()
+{
+	for (int i = 0; i < codec.nopins; i++) {
+		nid_t pin = codec.opins[i].nid;
+		const widget_t *w = &codec.w[pin];
+		LOG("output pin %02x (%s, %08x) <- dac %02x", pin, w->name, w->d.pin.config, codec.opins[i].conv);
+		if (w->d.pin.device == CORB_CD_HEADPHONE) {
+			if (nHP < 4)
+				hpPins[nHP++] = pin;
+		} else if (w->d.pin.device == CORB_CD_LINEOUT || w->d.pin.device == CORB_CD_SPEAKER) {
+			if (nMain < 8)
+				mainPins[nMain++] = pin;
+		}
+	}
+	if (codec.speaker != -1 && nMain < 8)
+		mainPins[nMain++] = codec.speaker;
+	if (codec.speaker2 != -1 && nMain < 8)
+		mainPins[nMain++] = codec.speaker2;
+	for (int i = 0; i < nHP; i++) {
+		mixer_ctrl_t mc = {};
+		mc.type = AUDIO_MIXER_ENUM;
+		mc.un.ord = 1;
+		if (codec.w[hpPins[i]].d.pin.cap & COP_PINCAP_HEADPHONE)
+			azalia_mixer_set(&codec, hpPins[i], MI_TARGET_PINBOOST, &mc);
+	}
+
+	// azalia leaves every input audible in the outputs: no microphone in the speakers here
+	nid_t i;
+	FOR_EACH_WIDGET(&codec, i) {
+		const widget_t *w = &codec.w[i];
+		if (w->type != COP_AWTYPE_AUDIO_MIXER || w->mixer_class == AZ_CLASS_RECORD)
+			continue;
+		for (int k = 0; k < w->nconnections; k++)
+			if (i == codec.input_mixer || (codec.input_mixer != -1 && w->connections[k] == codec.input_mixer))
+				muteAmp(i, false, k, true);
+	}
+
+	// the amplifier that the volume control moves
+	for (int k = 0; k < codec.playvols.nslaves; k++) {
+		uint32_t caps = codec.w[codec.playvols.slaves[k]].outamp_cap;
+		if ((codec.playvols.cur & (1 << k)) && COP_AMPCAP_NUMSTEPS(caps)) {
+			volCaps = caps;
+			break;
+		}
+	}
+	SInt32 start = (SInt32)COP_AMPCAP_OFFSET(volCaps) + kStartQuarterDB / (SInt32)(COP_AMPCAP_STEPSIZE(volCaps) + 1);
+	volumes[0] = volumes[1] = start < 0 ? COP_AMPCAP_OFFSET(volCaps) : start;
+	setVolume(volumes[0]);
+
+	if (codec.adcs.ngroups < 1 || (codec.w[codec.adcs.groups[0].conv[0]].widgetcap & COP_AWCAP_DIGITAL))
+		return;
+	nid_t adc = codec.adcs.groups[0].conv[0];
+	adcCaps = codec.w[adc].inamp_cap;
+	bool rearMic = false;
+	auto add = [&](nid_t pin) {
+		const widget_t *w = &codec.w[pin];
+		if (nInputs >= ANA_HDA_INPUTS || azalia_codec_fnode(&codec, pin, adc, 0) < 0)
+			return;
+		bool mic = w->d.pin.device == CORB_CD_MICIN, front = CORB_CD_LOC_GEO(w->d.pin.config) == CORB_CD_FRONT;
+		Input &in = inputs[nInputs];
+		in.pin = pin;
+		in.gain = COP_AMPCAP_OFFSET(adcCaps);
+		if (pin == codec.mic) {
+			in.code = kIOAudioSelectorControlSelectionValueInternalMicrophone;
+			in.name = "Internal Microphone";
+		} else if (!mic) {
+			in.code = kIOAudioSelectorControlSelectionValueLine;
+			in.name = "Line In";
+		} else if (!front && !rearMic) {
+			in.code = kIOAudioSelectorControlSelectionValueExternalMicrophone;
+			in.name = "Microphone (rear)";
+			rearMic = true;
+		} else {
+			in.code = kIOAudioSelectorControlSelectionValueExternalMicrophone;
+			in.name = front ? "Microphone (front)" : "Microphone";
+		}
+		LOG("input pin %02x (%s, %08x): %s", pin, w->name, w->d.pin.config, in.name);
+		nInputs++;
+		mixer_ctrl_t mc = {};
+		mc.type = AUDIO_MIXER_VALUE;
+		mc.un.value.num_channels = 2;
+		int steps = COP_AMPCAP_NUMSTEPS(w->inamp_cap);
+		if (steps && (w->widgetcap & COP_AWCAP_INAMP)) {
+			int max = AUDIO_MAX_GAIN - AUDIO_MAX_GAIN % steps, boost = mic ? IOMin(kMicBoostSteps, steps) : 0;
+			mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(boost * max / steps);
+			azalia_mixer_set(&codec, pin, 0, &mc);
+		}
+	};
+	if (codec.mic != -1)
+		add(codec.mic);
+	for (int k = 0; k < codec.nipins; k++) {
+		int dev = codec.w[codec.ipins[k].nid].d.pin.device;
+		if (dev == CORB_CD_MICIN || dev == CORB_CD_LINEIN)
+			add(codec.ipins[k].nid);
+	}
+}
+
+// --- what plays -----------------------------------------------------------------
+
 void AnathemaHDADevice::setVolume(SInt32 v)
 {
-	volValue = v;
-	for (int i = 0; i < npaths; i++) {
-		UInt8 nid = (i == 0) ? volNid : paths[i].dac;
-		if (!nid || !(param(nid, 0x09) & 0x04))
-			continue;
-		SInt32 steps = (ampCaps(nid, true) >> 8) & 0x7F;
-		SInt32 gain = v > steps ? steps : v;
-		verb4(nid, 0x3, (UInt16)(0xB000 | (muted ? 0x80 : 0) | (gain & 0x7F)));
+	SInt32 steps = COP_AMPCAP_NUMSTEPS(volCaps);
+
+	volumes[useHP] = v;
+	if (!steps)
+		return;
+	// azalia counts in 255ths, of which a whole number make one of the amplifier's steps
+	mixer_ctrl_t mc = {};
+	mc.type = AUDIO_MIXER_VALUE;
+	mc.un.value.num_channels = 2;
+	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(IOMin(v, steps) * (AUDIO_MAX_GAIN / steps));
+	azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
+	// the DACs of the surround jacks are not in azalia's group
+	const convgroup_t *g = &codec.dacs.groups[0];
+	for (int i = 1; i < g->nconv; i++)
+		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps)
+			azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc);
+}
+
+void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
+{
+	const widget_t *w = &codec.w[pin];
+
+	if ((w->widgetcap & COP_AWCAP_OUTAMP) && (w->outamp_cap & COP_AMPCAP_MUTE)) {
+		muteAmp(pin, true, 0, !on);
+		return;
 	}
+	uint32_t v = 0;
+	azalia_comresp(&codec, pin, CORB_GET_PIN_WIDGET_CONTROL, 0, &v);
+	v = on ? v | CORB_PWC_OUTPUT : v & ~CORB_PWC_OUTPUT;
+	azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
+}
+
+void AnathemaHDADevice::applyOutput()
+{
+	// the pins that go silent first
+	for (int pass = 0; pass < 2; pass++) {
+		bool hp = pass ? useHP : !useHP;
+		for (int i = 0; i < (hp ? nHP : nMain); i++)
+			setOutputPin(hp ? hpPins[i] : mainPins[i], pass && !muted);
+	}
+	// a codec whose pins cannot mute does it at the DAC
+	bool changed = false;
+	for (int k = 0; k < codec.playvols.nslaves; k++) {
+		nid_t nid = codec.playvols.slaves[k];
+		if ((codec.playvols.cur & (1 << k)) && codec.w[nid].type != COP_AWTYPE_PIN_COMPLEX &&
+		    (codec.w[nid].outamp_cap & COP_AMPCAP_MUTE)) {
+			muteAmp(nid, true, 0, muted);
+			changed = true;
+		}
+	}
+	if (changed && !muted)
+		setVolume(volumes[useHP]);	// azalia does not move an amplifier that is muted
 }
 
 void AnathemaHDADevice::setMute(bool m)
 {
 	muted = m;
-	for (int i = 0; i < npaths; i++) {
-		// pin widget output enable works on every codec, with or without a mute capable amp
-		UInt32 pc = param(paths[i].pin, 0x0C);
-		verb12(paths[i].pin, 0x707, m ? 0 : (UInt8)(0x40 | (paths[i].dev == 2 && (pc & 0x08) ? 0x80 : 0)));
+	applyOutput();
+}
+
+// --- what records -----------------------------------------------------------------
+
+// opens the way from an ADC back to one pin and closes the others
+bool AnathemaHDADevice::routeInput(nid_t from, nid_t pin, int depth)
+{
+	const widget_t *w = &codec.w[from];
+	int hop = -1;
+
+	if (from == pin)
+		return true;
+	if (depth > 4)
+		return false;
+	for (int i = 0; i < w->nconnections && hop < 0; i++)
+		if (w->connections[i] == pin)
+			hop = i;
+	for (int i = 0; i < w->nconnections && hop < 0; i++)
+		if (w->connections[i] != codec.input_mixer && azalia_widget_enabled(&codec, w->connections[i]) &&
+		    azalia_codec_fnode(&codec, pin, w->connections[i], 1) >= 0)
+			hop = i;
+	if (hop < 0)
+		return false;
+	if (w->type == COP_AWTYPE_AUDIO_MIXER) {
+		for (int i = 0; i < w->nconnections; i++)
+			muteAmp(from, false, i, i != hop);
+	} else if (w->nconnections > 1) {
+		azalia_comresp(&codec, from, CORB_SET_CONNECTION_SELECT_CONTROL, hop, nullptr);
+	}
+	return routeInput(w->connections[hop], pin, depth + 1);
+}
+
+nid_t AnathemaHDADevice::openInput(int i)
+{
+	const convgroup_t *g = &codec.adcs.groups[0];
+
+	for (int k = 0; k < g->nconv; k++) {
+		bool taken = false;
+		for (int o = 0; o < nInputs; o++)
+			taken |= inputs[o].adc == g->conv[k];
+		if (taken || !routeInput(g->conv[k], inputs[i].pin, 0))
+			continue;
+		inputs[i].adc = g->conv[k];
+		setInput(i, inputs[i].gain, inputs[i].muted);
+		LOG("%s records through adc %02x", inputs[i].name, g->conv[k]);
+		return g->conv[k];
+	}
+	LOG("%s: every adc is in use", inputs[i].name);
+	return 0;
+}
+
+void AnathemaHDADevice::closeInput(int i)
+{
+	inputs[i].adc = 0;
+}
+
+void AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
+{
+	nid_t adc = inputs[i].adc;
+
+	inputs[i].gain = IOMin(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
+	inputs[i].muted = mute;
+	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))
+		return;
+	azalia_comresp(&codec, adc, CORB_SET_AMPLIFIER_GAIN_MUTE, CORB_AGM_INPUT | CORB_AGM_LEFT | CORB_AGM_RIGHT |
+		       (inputs[i].gain & CORB_AGM_GAIN_MASK) |
+		       (mute && (adcCaps & COP_AMPCAP_MUTE) ? CORB_AGM_MUTE : 0), nullptr);
+}
+
+// --- jacks ----------------------------------------------------------------------
+
+// a jack that cannot tell counts as plugged in
+bool AnathemaHDADevice::present(nid_t pin)
+{
+	uint32_t v = 0;
+
+	for (int i = 0; i < codec.nsense_pins; i++)
+		if (codec.sense_pins[i] == pin)
+			return azalia_comresp(&codec, pin, CORB_GET_PIN_SENSE, 0, &v) || (v & CORB_PS_PRESENCE);
+	return true;
+}
+
+bool AnathemaHDADevice::headphonesIn()
+{
+	for (int i = 0; i < nHP; i++)
+		if (present(hpPins[i]))
+			return true;
+	return false;
+}
+
+void AnathemaHDADevice::jacksChanged(bool first)
+{
+	static const char *const in[] = { "out", "in" };
+	bool hp = headphonesIn(), want = (hp && nHP) || !nMain;
+
+	if (first || want != useHP) {
+		if (nHP)
+			LOG("headphones %s: the %s", in[hp], want ? "headphones play" : "line outs play");
+		// silent in between, and at the other one's own volume before it is heard
+		bool m = muted;
+		muted = true;
+		applyOutput();
+		useHP = want;
+		setVolume(volumes[useHP]);
+		muted = m;
+		applyOutput();
+		if (engines[kAnaHDAOutput])
+			engines[kAnaHDAOutput]->showOutput();
+	}
+	for (int i = 0; i < nInputs; i++) {
+		bool p = present(inputs[i].pin);
+		if (first || p != inputs[i].present)
+			LOG("%s %s", inputs[i].name, in[p]);
+		inputs[i].present = p;
 	}
 }
 
 // --- device -----------------------------------------------------------------
+
+// a stream descriptor and a stream tag for each engine; inputs and outputs have their own of both
+bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
+{
+	UInt32 nin = HDA_GCAP_ISS(gcap), nout = HDA_GCAP_OSS(gcap), n = kind == kAnaHDAInput ? jack : kind, at = kind + jack;
+
+	if (n >= (kind == kAnaHDAInput ? nin : nout))
+		return false;
+	AnathemaHDAEngine *e = new AnathemaHDAEngine;
+	if (!e || !e->initWithDevice(this, kind, jack, kind == kAnaHDAInput ? n : nin + n, (UInt8)(n + 1))) {
+		OSSafeReleaseNULL(e);
+		return false;
+	}
+	engines[at] = e;
+	if (activateAudioEngine(e) != kIOReturnSuccess) {
+		LOG("engine %u did not start", at);
+		engines[at] = nullptr;
+		e->release();
+		return false;
+	}
+	return true;
+}
+
+void AnathemaHDADevice::setUpPCI()
+{
+	pci->setMemoryEnable(true);
+	pci->setBusMasterEnable(true);
+	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
+		// as azalia_configure_pci: traffic class 0 and snooped DMA
+		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
+		pci->configWrite8(0x79, (UInt8)(pci->configRead8(0x79) & 0xf7));
+	}
+}
 
 bool AnathemaHDADevice::initHardware(IOService *provider)
 {
@@ -351,16 +670,11 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	if (!IOAudioDevice::initHardware(provider))
 		return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
-	if (!pci)
+	cmdLock = IOLockAlloc();
+	if (!pci || !cmdLock)
 		return false;
 	pci->retain();
-	pci->setMemoryEnable(true);
-	pci->setBusMasterEnable(true);
-	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
-		// as Linux's azx_init_pci: traffic class 0 and snooped DMA
-		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
-		pci->configWrite16(0x78, (UInt16)(pci->configRead16(0x78) & ~0x0800));
-	}
+	setUpPCI();
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map)
 		return false;
@@ -370,59 +684,59 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		LOG("controller reset failed");
 		return false;
 	}
-	gcap = r16(GCAP);
-	outStream = (gcap >> 8) & 0xF;
-	if (!((gcap >> 12) & 0xF)) {
-		LOG("no output streams");
-		return false;
-	}
-	w32(INTCTL, 0);
-	UInt16 present = r16(STATESTS);
-	LOG("controller %04x:%04x gcap %04x codecs %04x", pci->configRead16(kIOPCIConfigVendorID),
-	    pci->configRead16(kIOPCIConfigDeviceID), gcap, present);
-	if (!present || !setupRings())
-		return false;
-
-	bool found = false;
-	for (UInt8 i = 0; i < 15 && !found; i++)
-		if (present & (1u << i))
-			found = probeCodec(i);
-	if (!found) {
+	gcap = r16(HDA_GCAP);
+	w32(HDA_INTCTL, 0);
+	if (!HDA_GCAP_OSS(gcap) || !setupRings() || !openCodec()) {
 		LOG("no codec with an analog output");
 		return false;
 	}
-	programPaths();
+	eapdToVerb();
+	setUpRouting();
+	jacksChanged(true);
+	for (int i = 0; i < codec.nsense_pins; i++)	// azalia has asked for those that mute a speaker
+		if (!(codec.spkr_muters & (1 << i)) && (codec.w[codec.sense_pins[i]].widgetcap & COP_AWCAP_UNSOL))
+			azalia_comresp(&codec, codec.sense_pins[i], CORB_SET_UNSOLICITED_RESPONSE,
+				       CORB_UNSOL_ENABLE | kJackTag, nullptr);
 
 	setDeviceName("Built-in Audio");
 	setDeviceShortName("Built-in");
 	setManufacturerName("Anathema");
+	if (codec.name)
+		setDeviceModelName(codec.name);
 	setDeviceTransportType(kIOAudioDeviceTransportTypeBuiltIn);
 
-	engine = new AnathemaHDAEngine;
-	if (!engine || !engine->initWithDevice(this))
-		return false;
-	if (activateAudioEngine(engine) != kIOReturnSuccess) {
-		LOG("engine activation failed");
+	if (!setUpInterrupt() || !publish(kAnaHDAOutput, 0)) {
+		LOG("no interrupt or no output engine");
+		tearDownInterrupt();
 		return false;
 	}
-	LOG("ready, %d output(s)", npaths);
+	for (int i = 0; i < nInputs; i++)
+		publish(kAnaHDAInput, i);
+	if (codec.dacs.ngroups > 1)
+		publish(kAnaHDADigital, 0);
+	LOG("ready: %d line outs, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
 	return true;
 }
 
 void AnathemaHDADevice::stop(IOService *provider)
 {
 	IOAudioDevice::stop(provider);
+	tearDownInterrupt();
 	if (regs) {
-		w32(INTCTL, 0);
-		w8(CORBCTL, 0);
-		w8(RIRBCTL, 0);
+		w8(HDA_CORBCTL, 0);
+		w8(HDA_RIRBCTL, 0);
 	}
 }
 
 void AnathemaHDADevice::free()
 {
-	OSSafeReleaseNULL(engine);
+	for (int i = 0; i < ANA_HDA_ENGINES; i++)
+		OSSafeReleaseNULL(engines[i]);
+	if (codecOpen)
+		azalia_codec_delete(&codec);
 	freeDMA(ringMem);
+	if (cmdLock)
+		IOLockFree(cmdLock);
 	OSSafeReleaseNULL(map);
 	OSSafeReleaseNULL(pci);
 	IOAudioDevice::free();
@@ -430,11 +744,137 @@ void AnathemaHDADevice::free()
 
 // --- engine -----------------------------------------------------------------
 
-bool AnathemaHDAEngine::initWithDevice(AnathemaHDADevice *dev)
+bool AnathemaHDAEngine::initWithDevice(AnathemaHDADevice *dev, AnaHDAKind k, int j, UInt32 sdIndex, UInt8 streamTag)
 {
 	if (!IOAudioEngine::init(nullptr))
 		return false;
 	hda = dev;
+	kind = k;
+	jack = j;
+	index = sdIndex;
+	tag = streamTag;
+	return true;
+}
+
+const char *AnathemaHDAEngine::name() const
+{
+	return input() ? hda->inputs[jack].name : kind == kAnaHDADigital ? "S/PDIF Output" : "Built-in Output";
+}
+
+// System Settings lists a built-in device once for each source it has, all under the name of the one in use: so there
+// is only ever the one in use
+UInt32 AnathemaHDAEngine::sourceCode() const
+{
+	return input() ? hda->inputs[jack].code : hda->useHP ? kIOAudioSelectorControlSelectionValueHeadphones :
+	       kIOAudioSelectorControlSelectionValueLine;
+}
+
+const char *AnathemaHDAEngine::sourceName() const
+{
+	return kind != kAnaHDAOutput ? name() : hda->useHP ? "Headphones" : "Line Out";
+}
+
+// every rate and size all converters of the group have: stereo, and 5.1 where there are the jacks for it
+bool AnathemaHDAEngine::addFormats(IOAudioStream *stream)
+{
+	static const struct { uint32_t bit; UInt32 rate; } rates[] = {
+		{ COP_PCM_R441, 44100 }, { COP_PCM_R480, 48000 }, { COP_PCM_R882, 88200 },
+		{ COP_PCM_R960, 96000 }, { COP_PCM_R1764, 176400 }, { COP_PCM_R1920, 192000 } };
+	codec_t *c = &hda->codec;
+	const convgroup_t *g = input() ? &c->adcs.groups[0] : &c->dacs.groups[kind == kAnaHDADigital ? 1 : 0];
+	uint32_t pcm = c->w[g->conv[0]].d.audio.bits_rates;
+	IOAudioStreamFormat chosen = {};
+	IOAudioSampleRate chosenRate = { 0, 0 };
+
+	for (UInt32 ch = 2; ch <= 6; ch += 4) {
+		if (ch == 6 && (kind != kAnaHDAOutput || g->nconv < 3 || c->nout_jacks < 3))
+			break;
+		for (UInt32 b = 16; b <= 24; b += 8) {
+			if (!(pcm & (b == 16 ? COP_PCM_B16 : COP_PCM_B24)))
+				continue;
+			IOAudioStreamFormat fmt = {};
+			fmt.fNumChannels = ch;
+			fmt.fSampleFormat = kIOAudioStreamSampleFormatLinearPCM;
+			fmt.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
+			fmt.fBitDepth = (UInt8)b;
+			fmt.fBitWidth = b == 16 ? 16 : 32;
+			fmt.fAlignment = kIOAudioStreamAlignmentHighByte;
+			fmt.fByteOrder = kIOAudioStreamByteOrderLittleEndian;
+			fmt.fIsMixable = true;
+			for (unsigned r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
+				if (!(pcm & rates[r].bit))
+					continue;
+				IOAudioSampleRate sr = { rates[r].rate, 0 };
+				stream->addAvailableFormat(&fmt, &sr, &sr);
+				// 48 kHz stereo at the larger sample size to begin with
+				if (ch == 2 && (!chosenRate.whole || sr.whole == 48000)) {
+					chosen = fmt;
+					chosenRate = sr;
+				}
+				channels = IOMax(channels, ch);	// for the buffer's size
+			}
+		}
+	}
+	if (!chosenRate.whole)
+		return false;
+	setSampleRate(&chosenRate);
+	rate = chosenRate.whole;
+	bufBytes = kFrames * channels * 4;
+	bufMem = hda->allocDMA(bufBytes, &bufPhys);
+	bdlMem = hda->allocDMA(4096, &bdlPhys);
+	if (!bufMem || !bdlMem)
+		return false;
+	stream->setSampleBuffer(bufMem->getBytesNoCopy(), bufBytes);
+	channels = chosen.fNumChannels;
+	bits = chosen.fBitDepth;
+	frameBytes = channels * chosen.fBitWidth / 8;
+	return stream->setFormat(&chosen) == kIOReturnSuccess;
+}
+
+bool AnathemaHDAEngine::addControl(IOAudioControl *c, IOAudioControl::IntValueChangeHandler h)
+{
+	if (!c)
+		return false;
+	c->setValueChangeHandler(h, this);
+	addDefaultAudioControl(c);
+	c->release();
+	return true;
+}
+
+static IOFixed stepsToDB(uint32_t caps, SInt32 steps)
+{
+	return (steps - (SInt32)COP_AMPCAP_OFFSET(caps)) * (SInt32)(COP_AMPCAP_STEPSIZE(caps) + 1) * (65536 / 4);
+}
+
+bool AnathemaHDAEngine::addControls()
+{
+	uint32_t caps = input() ? hda->adcCaps : hda->volCaps;
+	SInt32 steps = COP_AMPCAP_NUMSTEPS(caps);
+	UInt32 usage = input() ? kIOAudioControlUsageInput : kIOAudioControlUsageOutput;
+
+	// none for S/PDIF, not even a source that says so: macOS takes one for better than a line out and makes it the
+	// default output, whether or not anything listens there
+	if (kind == kAnaHDADigital)
+		return true;
+	if (steps)
+		level = IOAudioLevelControl::createVolumeControl(input() ? hda->inputs[jack].gain : hda->volumes[hda->useHP],
+				0, steps, stepsToDB(caps, 0), stepsToDB(caps, steps), kIOAudioControlChannelIDAll,
+				kIOAudioControlChannelNameAll, 0, usage);
+	if (level) {
+		level->retain();
+		addControl(level, volumeChanged);
+	}
+	if (!input() || (caps & COP_AMPCAP_MUTE))
+		addControl(IOAudioToggleControl::createMuteControl(false, kIOAudioControlChannelIDAll,
+				kIOAudioControlChannelNameAll, 0, usage), muteChanged);
+	source = input() ? IOAudioSelectorControl::createInputSelector(sourceCode(), kIOAudioControlChannelIDAll,
+								       kIOAudioControlChannelNameAll) :
+			   IOAudioSelectorControl::createOutputSelector(sourceCode(), kIOAudioControlChannelIDAll,
+									kIOAudioControlChannelNameAll);
+	if (source) {
+		source->addAvailableSelection(sourceCode(), sourceName());
+		addDefaultAudioControl(source);
+	}
 	return true;
 }
 
@@ -442,198 +882,224 @@ bool AnathemaHDAEngine::initHardware(IOService *provider)
 {
 	if (!IOAudioEngine::initHardware(provider))
 		return false;
-	bufMem = hda->allocDMA(kBufferBytes, &bufPhys);
-	bdlMem = hda->allocDMA(4096, &bdlPhys);
-	if (!bufMem || !bdlMem)
-		return false;
-
-	// two halves, interrupt when the second one finishes (the ring wraps)
-	UInt32 *bdl = (UInt32 *)bdlMem->getBytesNoCopy();
-	for (int i = 0; i < 2; i++) {
-		UInt64 a = bufPhys + i * (kBufferBytes / 2);
-		bdl[i * 4 + 0] = (UInt32)a;
-		bdl[i * 4 + 1] = (UInt32)(a >> 32);
-		bdl[i * 4 + 2] = kBufferBytes / 2;
-		bdl[i * 4 + 3] = i == 1;
-	}
-
-	IOAudioSampleRate rate = { 48000, 0 };
-	setSampleRate(&rate);
 	setNumSampleFramesPerBuffer(kFrames);
-	setSampleOffset(64);
 	setClockIsStable(true);
-	setDescription("Built-in Output");
+	setDescription(name());
 
 	IOAudioStream *stream = new IOAudioStream;
-	if (!stream || !stream->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1)) {
+	if (!stream || !stream->initWithAudioEngine(this, input() ? kIOAudioStreamDirectionInput :
+						    kIOAudioStreamDirectionOutput, 1)) {
 		OSSafeReleaseNULL(stream);
 		return false;
 	}
-	IOAudioStreamFormat fmt = {};
-	fmt.fNumChannels = 2;
-	fmt.fSampleFormat = kIOAudioStreamSampleFormatLinearPCM;
-	fmt.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
-	fmt.fBitDepth = 16;
-	fmt.fBitWidth = 16;
-	fmt.fAlignment = kIOAudioStreamAlignmentLowByte;
-	fmt.fByteOrder = kIOAudioStreamByteOrderLittleEndian;
-	fmt.fIsMixable = true;
-	stream->setSampleBuffer(bufMem->getBytesNoCopy(), kBufferBytes);
-	stream->addAvailableFormat(&fmt, &rate, &rate);
-	stream->setFormat(&fmt);
-	IOReturn r = addAudioStream(stream);
+	bool ok = addFormats(stream) && addAudioStream(stream) == kIOReturnSuccess;
 	stream->release();
-	if (r != kIOReturnSuccess)
-		return false;
-
-	if (hda->volNid) {
-		SInt32 steps = (hda->volCaps >> 8) & 0x7F, zero = hda->volCaps & 0x7F;
-		SInt32 stepQ = ((hda->volCaps >> 16) & 0x7F) + 1;	// quarter dB per step
-		IOFixed minDB = -zero * stepQ * (65536 / 4), maxDB = (steps - zero) * stepQ * (65536 / 4);
-		IOAudioLevelControl *vol = IOAudioLevelControl::createVolumeControl(zero, 0, steps, minDB, maxDB,
-			kIOAudioControlChannelIDAll, kIOAudioControlChannelNameAll, 0, kIOAudioControlUsageOutput);
-		if (vol) {
-			vol->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)volumeChanged, this);
-			addDefaultAudioControl(vol);
-			vol->release();
-		}
-		hda->volValue = zero;
-	}
-	IOAudioToggleControl *mute = IOAudioToggleControl::createMuteControl(false, kIOAudioControlChannelIDAll,
-		kIOAudioControlChannelNameAll, 0, kIOAudioControlUsageOutput);
-	if (mute) {
-		mute->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)muteChanged, this);
-		addDefaultAudioControl(mute);
-		mute->release();
-	}
-
-	// prefer MSI, legacy INTx lines are often shared and badly routed on PCs
-	int index = 0, type = 0;
-	for (int i = 0; hda->pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
-		if (type & kIOInterruptTypePCIMessaged) {
-			index = i;
-			break;
-		}
-	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, interrupt, interruptFilter, hda->pci, index);
-	if (!irq || getWorkLoop()->addEventSource(irq) != kIOReturnSuccess) {
-		LOG("no interrupt");
-		return false;
-	}
-	irq->enable();
-	return true;
+	setSampleOffset(64);
+	return ok && addControls();
 }
 
-// runs in primary interrupt context so the wrap timestamp is accurate
-bool AnathemaHDAEngine::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *)
+void AnathemaHDAEngine::showOutput()
 {
-	AnathemaHDAEngine *e = (AnathemaHDAEngine *)owner;
-	UInt32 sts = e->hda->sd(SDSTS);
-	UInt8 s = e->hda->r8(sts);
-	if (s & 0x1C) {
-		e->hda->w8(sts, s & 0x1C);
-		if ((s & 0x04) && e->running) {
-			e->wraps++;
-			e->takeTimeStamp();
-		}
+	SInt32 was = source ? source->getIntValue() : 0, now = (SInt32)sourceCode();
+	OSNumber *n;
+
+	if (source && was != now && (n = OSNumber::withNumber((UInt32)now, 32))) {
+		source->addAvailableSelection(now, sourceName());
+		source->hardwareValueChanged(n);
+		source->removeAvailableSelection(was);
+		n->release();
 	}
-	return false;
+	if (level && (n = OSNumber::withNumber((UInt32)hda->volumes[hda->useHP], 32))) {
+		level->hardwareValueChanged(n);
+		n->release();
+	}
 }
 
-void AnathemaHDAEngine::interrupt(OSObject *, IOInterruptEventSource *, int) {}
+// the ring's second half has finished: in interrupt context
+void AnathemaHDAEngine::streamInterrupt()
+{
+	UInt8 s = hda->r8(sd(HDA_SD_STS));
+
+	hda->w8(sd(HDA_SD_STS), s & (HDA_SD_STS_DESE | HDA_SD_STS_FIFOE | HDA_SD_STS_BCIS));
+	if (s & (HDA_SD_STS_DESE | HDA_SD_STS_FIFOE))
+		fifoErrors++;
+	if ((s & HDA_SD_STS_BCIS) && running) {
+		// The interrupt may be late, and CoreAudio takes the time stamp for the moment the buffer started over:
+		// go back by as much as the stream has moved on since. The position may also still be short of the end.
+		SInt64 frames = hda->r32(sd(HDA_SD_LPIB)) / frameBytes;
+		if (frames > kFrames / 2)
+			frames -= kFrames;
+		UInt64 off = 0;
+		AbsoluteTime t;
+		nanoseconds_to_absolutetime((UInt64)(frames < 0 ? -frames : frames) * 1000000000ULL / rate, &off);
+		clock_get_uptime(&t);
+		t = frames < 0 ? t + off : t - off;
+		takeTimeStamp(true, &t);
+		wraps++;
+	}
+}
 
 void AnathemaHDAEngine::stopStream()
 {
-	UInt32 ctl = hda->sd(SDCTL);
-	hda->w8(ctl, hda->r8(ctl) & ~0x1Eu);
-	WAIT_FOR(!(hda->r8(ctl) & 0x02));
+	UInt32 ctl = sd(HDA_SD_CTL);
+
+	hda->w8(ctl, hda->r8(ctl) & ~(HDA_SD_CTL_DEIE | HDA_SD_CTL_FEIE | HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN));
+	WAIT_FOR(!(hda->r8(ctl) & HDA_SD_CTL_RUN));
 }
 
 IOReturn AnathemaHDAEngine::performAudioEngineStart()
 {
-	UInt32 ctl = hda->sd(SDCTL);
-	stopStream();
-	hda->w8(ctl, 0x01);
-	WAIT_FOR(hda->r8(ctl) & 0x01);
-	hda->w8(ctl, 0x00);
-	if (!WAIT_FOR(!(hda->r8(ctl) & 0x01)))
-		return kIOReturnTimeout;
-	hda->w8(hda->sd(SDSTS), 0x1C);
-	hda->w32(hda->sd(SDCBL), kBufferBytes);
-	hda->w16(hda->sd(SDLVI), 1);
-	hda->w16(hda->sd(SDFMT), kStreamFormat);
-	hda->w32(hda->sd(SDBDPL), (UInt32)bdlPhys);
-	hda->w32(hda->sd(SDBDPU), (UInt32)(bdlPhys >> 32));
-	hda->w8(ctl + 2, kStreamTag << 4);
-	hda->w32(INTCTL, 0x80000000u | (1u << hda->outStream));
+	UInt32 ctl = sd(HDA_SD_CTL), bytes = kFrames * frameBytes;
+	uint16_t fmt = 0;
 
+	if (azalia_params2fmt(rate, bits, channels, &fmt))
+		return kIOReturnUnsupported;
+	stopStream();
+	hda->w8(ctl, HDA_SD_CTL_SRST);
+	WAIT_FOR(hda->r8(ctl) & HDA_SD_CTL_SRST);
+	hda->w8(ctl, 0);
+	if (!WAIT_FOR(!(hda->r8(ctl) & HDA_SD_CTL_SRST)))
+		return kIOReturnTimeout;
+
+	// two halves, interrupt when the second one finishes (the ring wraps)
+	bdlist_entry_t *bdl = (bdlist_entry_t *)bdlMem->getBytesNoCopy();
+	for (int i = 0; i < 2; i++) {
+		UInt64 a = bufPhys + i * (bytes / 2);
+		bdl[i].low = (UInt32)a;
+		bdl[i].high = (UInt32)(a >> 32);
+		bdl[i].length = bytes / 2;
+		bdl[i].flags = i ? BDLIST_ENTRY_IOC : 0;
+	}
+	__asm__ volatile("sfence" ::: "memory");
+	hda->w8(sd(HDA_SD_STS), HDA_SD_STS_DESE | HDA_SD_STS_FIFOE | HDA_SD_STS_BCIS);
+	hda->w32(sd(HDA_SD_CBL), bytes);
+	hda->w16(sd(HDA_SD_LVI), 1);
+	hda->w16(sd(HDA_SD_FMT), fmt);
+	hda->w32(sd(HDA_SD_BDPL), (UInt32)bdlPhys);
+	hda->w32(sd(HDA_SD_BDPU), (UInt32)(bdlPhys >> 32));
+	hda->w8(sd(HDA_SD_CTL2), (UInt8)(tag << HDA_SD_CTL2_STRM_SHIFT));
+
+	codec_t *c = &hda->codec;
+	if (input()) {	// one ADC for this jack; azalia would give the stream to all of them
+		nid_t adc = hda->openInput(jack);
+		if (!adc)
+			return kIOReturnBusy;
+		azalia_comresp(c, adc, CORB_SET_CONVERTER_FORMAT, fmt, nullptr);
+		azalia_comresp(c, adc, CORB_SET_CONVERTER_STREAM_CHANNEL, (uint32_t)tag << 4, nullptr);
+	} else {
+		c->dacs.cur = kind == kAnaHDADigital ? 1 : 0;
+		if (azalia_codec_connect_stream(c, AUMODE_PLAY, tag, fmt))
+			return kIOReturnError;
+	}
+
+	wraps = fifoErrors = 0;
 	running = true;
-	clips = mixNonZero = outNonZero = 0;
+	hda->streamInterrupt(index, true);
+	hda->w8(ctl, HDA_SD_CTL_DEIE | HDA_SD_CTL_FEIE | HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN);
 	takeTimeStamp(false);
-	hda->w8(ctl, 0x06);	// run + interrupt on completion
-	LOG("start, SDCTL %08x SDSTS %02x", hda->r32(ctl), hda->r8(hda->sd(SDSTS)));
+	LOG("%s starts: %u Hz, %u bits, %u channels (format %04x)", sourceName(), rate, bits, channels, fmt);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::performAudioEngineStop()
 {
+	codec_t *c = &hda->codec;
+
 	running = false;
-	LOG("stop at LPIB %u after %u wraps", hda->r32(hda->sd(SDLPIB)), wraps);
-	LOG("clip calls %u, nonzero samples: mix %u, out %u", clips, mixNonZero, outNonZero);
 	stopStream();
-	hda->w32(INTCTL, 0);
+	hda->streamInterrupt(index, false);
+	if (input()) {
+		if (hda->inputs[jack].adc)
+			azalia_comresp(c, hda->inputs[jack].adc, CORB_SET_CONVERTER_STREAM_CHANNEL, 0, nullptr);
+		hda->closeInput(jack);
+	} else {
+		c->dacs.cur = kind == kAnaHDADigital ? 1 : 0;
+		azalia_codec_disconnect_stream(c, AUMODE_PLAY);
+	}
+	LOG("%s stops after %u turns of the buffer, %u FIFO or descriptor errors", sourceName(), wraps, fifoErrors);
+	if (input()) {	// tells a dead jack from a program that macOS gives silence to
+		UInt32 peak = 0;
+		for (UInt32 i = 0; i < kFrames * channels; i++) {
+			SInt32 v = frameBytes == channels * 2 ? ((SInt16 *)bufMem->getBytesNoCopy())[i] * 65536 :
+								((SInt32 *)bufMem->getBytesNoCopy())[i];
+			peak = IOMax(peak, (UInt32)(v < 0 ? -(SInt64)v : v));
+		}
+		LOG("the last buffer recorded peaks at %u.%02u%% of full scale", (UInt32)((UInt64)peak * 100 >> 31),
+		    (UInt32)(((UInt64)peak * 10000 >> 31) % 100));
+	}
 	return kIOReturnSuccess;
 }
 
 UInt32 AnathemaHDAEngine::getCurrentSampleFrame()
 {
-	return (hda->r32(hda->sd(SDLPIB)) % kBufferBytes) / kFrameBytes;
+	return (hda->r32(sd(HDA_SD_LPIB)) / frameBytes) % kFrames;
 }
 
-IOReturn AnathemaHDAEngine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *, const IOAudioSampleRate *)
+// the engine is stopped here; the next start uses it
+IOReturn AnathemaHDAEngine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *f, const IOAudioSampleRate *r)
 {
-	return kIOReturnSuccess;	// only one format is offered
+	if (f) {
+		channels = f->fNumChannels;
+		bits = f->fBitDepth;
+		frameBytes = channels * f->fBitWidth / 8;
+	}
+	if (r)
+		rate = r->whole;
+	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 first, UInt32 frames,
 					      const IOAudioStreamFormat *fmt, IOAudioStream *)
 {
-	UInt32 at = first * fmt->fNumChannels;
-	UInt32 n = frames * fmt->fNumChannels;
-	IOAF_Float32ToNativeInt16((const float *)mixBuf + at, (SInt16 *)sampleBuf + at, n);
-	clips++;
-	for (UInt32 i = at; i < at + n; i++) {	// compared as integers: no float math needed
-		mixNonZero += (((const UInt32 *)mixBuf)[i] & 0x7FFFFFFF) != 0;
-		outNonZero += ((const SInt16 *)sampleBuf)[i] != 0;
-	}
+	UInt32 at = first * fmt->fNumChannels, n = frames * fmt->fNumChannels;
+
+	if (fmt->fBitWidth == 16)
+		IOAF_Float32ToNativeInt16((const float *)mixBuf + at, (SInt16 *)sampleBuf + at, n);
+	else
+		IOAF_Float32ToNativeInt32((const float *)mixBuf + at, (SInt32 *)sampleBuf + at, n);
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaHDAEngine::convertInputSamples(const void *sampleBuf, void *destBuf, UInt32 first, UInt32 frames,
+						const IOAudioStreamFormat *fmt, IOAudioStream *)
+{
+	UInt32 at = first * fmt->fNumChannels, n = frames * fmt->fNumChannels;
+
+	if (fmt->fBitWidth == 16)
+		IOAF_NativeInt16ToFloat32((const SInt16 *)sampleBuf + at, (float *)destBuf, n);
+	else
+		IOAF_NativeInt32ToFloat32((const SInt32 *)sampleBuf + at, (float *)destBuf, n);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::volumeChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
-	LOG("volume %d", (int)v);
-	((AnathemaHDAEngine *)target)->hda->setVolume(v);
+	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
+
+	if (e->input())
+		e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted);
+	else
+		e->hda->setVolume(v);
+	LOG("%s: volume %d", e->sourceName(), (int)v);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaHDAEngine::muteChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
-	LOG("mute %d", (int)v);
-	((AnathemaHDAEngine *)target)->hda->setMute(v != 0);
-	return kIOReturnSuccess;
-}
+	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
 
-void AnathemaHDAEngine::stop(IOService *provider)
-{
-	if (irq) {
-		irq->disable();
-		getWorkLoop()->removeEventSource(irq);
-	}
-	IOAudioEngine::stop(provider);
+	if (e->input())
+		e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0);
+	else
+		e->hda->setMute(v != 0);
+	LOG("%s: mute %d", e->sourceName(), (int)v);
+	return kIOReturnSuccess;
 }
 
 void AnathemaHDAEngine::free()
 {
-	OSSafeReleaseNULL(irq);
+	OSSafeReleaseNULL(source);
+	OSSafeReleaseNULL(level);
 	if (hda) {
 		hda->freeDMA(bufMem);
 		hda->freeDMA(bdlMem);

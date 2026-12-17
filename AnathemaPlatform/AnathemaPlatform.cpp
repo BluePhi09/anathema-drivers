@@ -1,38 +1,38 @@
 // AnathemaPlatform: what a PC laptop keeps behind ACPI.
 //   AnathemaEC        PNP0C09  serves the embedded controller's address space to the firmware's AML
 //   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar
-//   AnathemaLid       PNP0C0D  reports the lid switch (it does not sleep the machine)
-//   AnathemaBacklight          panel brightness through the firmware's _BCL/_BCM
-// All polled; embedded controller query events (_Qxx, used by hot keys) are not handled.
+//   AnathemaLid       PNP0C0D  reports the lid switch to the root domain, which may sleep the machine (boot-arg anlid_sleep=0: it does not)
+//   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
+// They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
+// embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
+// nothing runs yet.
 #include <IOKit/IOService.h>
+// RootDomain.h in this SDK uses these without declaring them
+typedef uint64_t IOPMDriverAssertionID;
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/graphics/IODisplay.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <pexpert/pexpert.h>
 #include "acpi_power.h"
 #include "storage_trace.h"
-
-// IOACPIFamily has no header in the SDK. These calls are made directly to its exported functions (not through the
-// vtable), so only the signatures have to match.
-union IOACPIAddress { UInt64 addr64; };
-typedef IOReturn (*IOACPIAddressSpaceHandler)(UInt32 operation, IOACPIAddress address, UInt64 *value,
-                                              UInt32 bitWidth, UInt32 bitOffset, void *context);
-class IOACPIPlatformDevice : public IOService {
-public:
-    IOReturn validateObject(const char *name);
-    IOReturn evaluateObject(const char *name, OSObject **result, OSObject **params, IOItemCount count, IOOptionBits);
-    IOReturn registerAddressSpaceHandler(UInt32 space, IOACPIAddressSpaceHandler, void *context, IOOptionBits);
-};
-enum { kECSpace = 3 };
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
     return e && e->metaCast("IOACPIPlatformDevice") ? static_cast<IOACPIPlatformDevice *>(e) : nullptr;
 }
 static OSObject *evaluate(IOACPIPlatformDevice *d, const char *name, OSObject **args = nullptr, int count = 0) {
     OSObject *result = nullptr;
-    if (!d || d->IOACPIPlatformDevice::evaluateObject(name, &result, args, count, 0) != kIOReturnSuccess)
+    if (!d || d->evaluateObject(name, &result, args, count, 0) != kIOReturnSuccess)
         return nullptr;
     return result;
 }
@@ -72,27 +72,60 @@ static IOACPIPlatformDevice *findDevice(bool (*want)(IOACPIPlatformDevice *)) {
     return found;
 }
 
-// ---------------------------------------------------------------- polled base
+static bool isEC(IOACPIPlatformDevice *d) {
+    OSString *matched = nullptr, *id = OSString::withCString("PNP0C09");
+    bool yes = id && d->compareName(id, &matched);
+    OSSafeReleaseNULL(id);
+    return yes;
+}
+
+// ---------------------------------------------------------------- base: read the firmware again when it says so
 
 class AnathemaPolled : public IOService {
     OSDeclareAbstractStructors(AnathemaPolled)
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
+    UInt32 period;                  // 0: only when notified
+    UInt32 every;                   // what it polls with if notifications do not say it all
+    bool looked;
     static void fired(OSObject *owner, IOTimerEventSource *) {
         AnathemaPolled *p = (AnathemaPolled *)owner;
+        if (!p->looked) {
+            p->looked = true;
+            IOACPIPlatformDevice *ec = findDevice(isEC);
+            if (ec || p->getPlatform()->getProperty("AnathemaACPIEvents") != kOSBooleanTrue) p->period = p->every;
+            OSSafeReleaseNULL(ec);
+            p->ready();
+        }
         p->poll();
-        p->timer->setTimeoutMS(p->period);
+        if (p->period) p->timer->setTimeoutMS(p->period);
     }
 protected:
-    UInt32 period;
     virtual void poll() = 0;
-    bool run(UInt32 first, UInt32 every) {
-        period = every;
+    virtual void ready() {}         // once, before the first poll: every device of the namespace exists by now
+    void again() { if (timer) timer->setTimeoutMS(1); }
+    // `polling`: how often, in ms, where notifications are missing (an embedded controller, or no ACPI events)
+    // and `anyway` what any machine does (0: nothing)
+    bool run(UInt32 first, UInt32 polling, UInt32 anyway) {
+        every = polling;
+        period = anyway;
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
         timer->setTimeoutMS(first);
         return true;
+    }
+    static IOReturn interested(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
+        if (type == kIOACPIMessageDeviceNotification) ((AnathemaPolled *)target)->again();
+        return kIOReturnSuccess;
+    }
+    // notifications of another device than the provider
+    void follow(IOService *other) { other->registerInterest(gIOGeneralInterest, interested, this); }
+public:
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override {
+        if (type != kIOACPIMessageDeviceNotification) return IOService::message(type, provider, argument);
+        again();
+        return kIOReturnSuccess;
     }
 };
 OSDefineMetaClassAndAbstractStructors(AnathemaPolled, IOService)
@@ -159,11 +192,11 @@ public:
         if (OSData *crs = OSDynamicCast(OSData, o))
             ec_ports((const uint8_t *)crs->getBytesNoCopy(), crs->getLength(), &dataPort, &commandPort);
         OSSafeReleaseNULL(o);
-        IOReturn r = d->IOACPIPlatformDevice::registerAddressSpaceHandler(kECSpace, handle, this, 0);
+        IOReturn r = d->registerAddressSpaceHandler(kIOACPIAddressSpaceIDEmbeddedController, handle, this, 0);
         IOLog("AnathemaEC: ports 0x%x/0x%x, address space handler 0x%x\n", dataPort, commandPort, r);
         if (r != kIOReturnSuccess) return false;
         // tell the AML the space is there: many firmwares test this flag before touching the controller
-        OSObject *args[2] = {OSNumber::withNumber(kECSpace, 32), OSNumber::withNumber(1, 32)};
+        OSObject *args[2] = {OSNumber::withNumber(3, 32), OSNumber::withNumber(1, 32)};
         OSObject *res = evaluate(d, "_REG", args, 2);
         OSSafeReleaseNULL(res);
         OSSafeReleaseNULL(args[0]);
@@ -179,6 +212,7 @@ OSDefineMetaClassAndStructors(AnathemaEC, IOService)
 // the class name is the point: powerd and tools look the power source up as AppleSmartBattery
 class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
+    const OSSymbol *updateTime;
     void number(const char *key, uint64_t v) {
         if (OSNumber *n = OSNumber::withNumber(v, 32)) { setProperty(key, n); n->release(); }
     }
@@ -203,6 +237,25 @@ public:
         number("AvgTimeToEmpty", s.discharging && s.minutes >= 0 ? s.minutes : 65535);
         number("AvgTimeToFull", s.charging && s.minutes >= 0 ? s.minutes : 65535);
         setProperty("FullyCharged", s.full ? kOSBooleanTrue : kOSBooleanFalse);
+        // powerd gives no time remaining for a minute after the power source changed, and then not before it hears of
+        // the battery again: with this in it every publication is news, also when nothing changed
+        clock_sec_t seconds;
+        clock_usec_t microseconds;
+        clock_get_calendar_microtime(&seconds, &microseconds);
+        if (OSNumber *n = OSNumber::withNumber(seconds, 32)) {
+            if (!updateTime) updateTime = OSSymbol::withCString("UpdateTime");
+            setPSProperty(updateTime, n);
+            n->release();
+        }
+        updateStatus();
+    }
+    void removed(bool online) {
+        setBatteryInstalled(false);
+        setExternalConnected(online);
+        setIsCharging(false);
+        setCurrentCapacity(0);
+        setAmperage(0);
+        setTimeRemaining(0);
         updateStatus();
     }
 };
@@ -213,15 +266,31 @@ class AnathemaBattery : public AnathemaPolled {
     IOACPIPlatformDevice *device, *adapter;
     AppleSmartBattery *source;
     BatteryInfo info;
-    bool haveInfo, logged;
+    bool haveInfo, newInfo, logged;
 
     static bool isAdapter(IOACPIPlatformDevice *d) { return d->validateObject("_PSR") == kIOReturnSuccess; }
 
+    void ready() override {
+        adapter = findDevice(isAdapter);
+        if (adapter) follow(adapter);       // plugging it in or out changes what the battery does
+    }
     void poll() override {
         uint64_t status = 0;
-        if (integer(device, "_STA", &status) && !(status & 0x10)) { haveInfo = false; return; }  // slot empty
         uint64_t n[24];
-        if (!haveInfo) {
+        if (integer(device, "_STA", &status) && !(status & 0x10)) {       // slot empty
+            if (source && source->batteryInstalled()) {
+                // powerd goes on showing the last state: no Mac has a battery that comes out while it runs. Taking the
+                // power source away does not help, the next one is then called InternalBattery-1.
+                uint64_t online = 1;
+                if (adapter) integer(adapter, "_PSR", &online);
+                source->removed(online);
+                IOLog("AnathemaBattery: removed\n");
+            }
+            haveInfo = logged = false;
+            return;
+        }
+        if (!haveInfo || newInfo) {
+            newInfo = false;
             size_t c = numbers(device, "_BIX", n, 24);
             haveInfo = c && battery_info(n, c, 1, &info);
             if (!haveInfo) {
@@ -231,7 +300,6 @@ class AnathemaBattery : public AnathemaPolled {
             if (!haveInfo) return;
         }
         uint64_t online = 0;
-        if (!adapter) adapter = findDevice(isAdapter);
         bool knowAC = adapter && integer(adapter, "_PSR", &online);
         BatteryState s;
         size_t c = numbers(device, "_BST", n, 4);
@@ -258,7 +326,12 @@ public:
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
         registerService();
-        return run(1000, 10000);
+        return run(1000, 10000, 60000);
+    }
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override {
+        // 0x80: the state changed; 0x81: the information (another battery, another full charge)
+        if (type == kIOACPIMessageDeviceNotification && argument && *(UInt32 *)argument == 0x81) newInfo = true;
+        return AnathemaPolled::message(type, provider, argument);
     }
 };
 OSDefineMetaClassAndStructors(AnathemaBattery, AnathemaPolled)
@@ -267,16 +340,35 @@ OSDefineMetaClassAndStructors(AnathemaBattery, AnathemaPolled)
 
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
+    enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
     int closed;
+    bool maySleep, woke, asleep;
 
     void poll() override {
         uint64_t open = 1;
         if (!integer(device, "_LID", &open)) return;
         int now = open == 0;
-        if (now == closed) return;
+        bool opened = closed == 1 && !now, said = !woke && now == closed;
+        woke = false;
+        if (said) return;
         closed = now;
         setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
+        IOPMrootDomain *root = getPMRootDomain();
+        if (root && maySleep) {
+            // IOGraphics waits for this resource (IOFramebuffer.cpp, clamshellHandler) and only then tells the root domain
+            // that a closed lid may sleep the machine (kIOPMEnableClamshell); without it the lid never counts
+            publishResource(kAppleClamshellStateKey, now ? kOSBooleanTrue : kOSBooleanFalse);
+            // with kIOPMSetValue somebody opened it, which counts as the user and lights the display; without, it is open
+            root->receivePowerNotification(now ? kIOPMClamshellClosed : kIOPMClamshellOpened | (opened ? kIOPMSetValue : 0));
+        } else if (root) {
+            // What the root domain would publish and tell its clients, without it taking part: once it knows of a lid it
+            // sleeps when that closes. kIOPMDisableClamshell does not hold it back, since IOGraphics turns that off
+            // again for a built-in display.
+            root->setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
+            root->setProperty("AppleClamshellCausesSleep", kOSBooleanFalse);
+            root->messageClients(kIOPMMessageClamshellStateChange, (void *)(uintptr_t)(now ? kClamshellStateBit : 0));
+        }
         IOLog("AnathemaLid: lid %s\n", now ? "closed" : "open");
     }
 
@@ -285,61 +377,221 @@ public:
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
         closed = -1;
+        // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
+        // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
+        uint32_t on = 1;
+        PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
+        maySleep = on;
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        registerPowerDriver(this, states, 2);
+        makeUsable();
         registerService();
-        return run(1000, 1000);
+        return run(1000, 1000, 0);
+    }
+    // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (state && asleep) { woke = true; again(); }
+        asleep = state == 0;
+        return IOPMAckImplied;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)
 
+// ---------------------------------------------------------------- brightness keys
+
+// The firmware only says that a key was pressed. Sent on as the keyboard usages macOS knows, so that it moves the
+// brightness itself, with its usual picture on the screen.
+class AnathemaHotKeys : public IOHIDDevice {
+    OSDeclareDefaultStructors(AnathemaHotKeys)
+public:
+    enum { kBrightnessUp = 1, kBrightnessDown = 2 };
+    static constexpr uint8_t kDescriptor[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,                                     // a keyboard, so that it is one to macOS
+        0x05, 0x0c, 0x15, 0x00, 0x25, 0x01, 0x09, 0x6f, 0x09, 0x70,             // consumer: brightness up, down
+        0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x01, 0xc0,
+    };
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        *descriptor = IOBufferMemoryDescriptor::withBytes(kDescriptor, sizeof(kDescriptor), kIODirectionOut);
+        return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("ACPI"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Anathema"); }
+    OSString *newProductString() const override { return OSString::withCString("Laptop Hot Keys"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x1209, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0xa703, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x41435049, 32); }
+    void press(uint8_t keys) {
+        const uint8_t reports[2] = {keys, 0};
+        for (const uint8_t &report : reports) {
+            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(&report, 1, kIODirectionOut);
+            if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
+        }
+    }
+    static AnathemaHotKeys *publish(IOService *on) {
+        AnathemaHotKeys *h = OSTypeAlloc(AnathemaHotKeys);
+        if (h && h->init()) {
+            h->setProperty("HIDDefaultBehavior", "");       // what 27's IOHIDEventDriver matches
+            if (h->attach(on)) {
+                if (h->start(on)) { h->registerService(); return h; }
+                h->detach(on);
+            }
+        }
+        OSSafeReleaseNULL(h);
+        return nullptr;
+    }
+};
+constexpr uint8_t AnathemaHotKeys::kDescriptor[];
+OSDefineMetaClassAndStructors(AnathemaHotKeys, IOHIDDevice)
+
 // ---------------------------------------------------------------- backlight
 
-class AnathemaBacklight : public IOService {
+// What IOGraphics (its published source) wants of a laptop: a service named "backlight" before the first framebuffer is
+// opened, a framebuffer that says its connection is built in (AnathemaFB does, for the display adapter named in
+// AnathemaPanelAdapter), and then, below "backlight", the IODisplayParameterHandler that makes the display's
+// "brightness" parameter: here the panel's _BCL/_BCM/_BQC. It also makes the "dsyp" one (the display's power: off, dimmed,
+// on): without it IOGraphics takes brightness for that, on a scale of 255, and the panel wakes up at a quarter.
+//
+// 27's own brightness slider does not get here: its corebrightnessd keeps the value to itself on this machine, and
+// nothing in the registry changes. So a brightness key moves the panel here as well as the slider there.
+enum { kBrightnessRange = 1024, kBrightnessStep = kBrightnessRange / 16 };
+
+class AnathemaBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(AnathemaBacklight)
     IOACPIPlatformDevice *output;
-    uint64_t levels[103];
+    IODisplay *display;
+    AnathemaHotKeys *keys;
+    uint64_t levels[103];       // [0] and [1] are the defaults on AC and on battery
     size_t count;
+    uint32_t value;             // 0..kBrightnessRange, as last set or read
+    uint32_t power;             // kIODisplayPowerState...
 
-    static bool hasBrightness(IOACPIPlatformDevice *d) {
-        return d->validateObject("_BCL") == kIOReturnSuccess && d->validateObject("_BCM") == kIOReturnSuccess;
-    }
-
-public:
-    bool start(IOService *provider) override {
-        if (!IOService::start(provider)) return false;
-        output = findDevice(hasBrightness);
-        if (!output) return false;
-        count = numbers(output, "_BCL", levels, 103);
-        if (count < 3) return false;
-        uint64_t max = 0;
-        for (size_t i = 2; i < count; i++) if (levels[i] > max) max = levels[i];   // [0],[1] are the defaults
-        setProperty("AnathemaBrightnessMax", max, 32);
-        IOLog("AnathemaBacklight: %zu levels, max %llu\n", count - 2, max);
-        registerService();
-        return true;
-    }
-    // IORegistryEntrySetCFProperty(service, CFSTR("AnathemaBrightness"), number in percent)
-    IOReturn setProperties(OSObject *properties) override {
-        OSDictionary *d = OSDynamicCast(OSDictionary, properties);
-        OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaBrightness")) : nullptr;
-        if (!n) return kIOReturnBadArgument;
-        uint64_t max = 0, min = 100, want = n->unsigned32BitValue(), best = 0;
-        if (want > 100) want = 100;
+    void range(uint64_t *min, uint64_t *max) {
+        *min = ~0ull; *max = 0;
         for (size_t i = 2; i < count; i++) {
-            if (levels[i] > max) max = levels[i];
-            if (levels[i] < min) min = levels[i];
+            if (levels[i] > *max) *max = levels[i];
+            if (levels[i] < *min) *min = levels[i];
         }
-        want = min + (max - min) * want / 100;
+    }
+    void set(uint32_t v) {
+        value = v > kBrightnessRange ? kBrightnessRange : v;
+        apply();
+    }
+    void apply() {
+        uint64_t min, max, best = levels[2];
+        range(&min, &max);
+        uint32_t shown = power == kIODisplayPowerStateOff ? 0 : power == kIODisplayPowerStateMinUsable ? value / 2 : value;
+        uint64_t want = min + ((max - min) * shown + kBrightnessRange / 2) / kBrightnessRange;
         for (size_t i = 2; i < count; i++) {
             uint64_t a = levels[i] > want ? levels[i] - want : want - levels[i];
             uint64_t b = best > want ? best - want : want - best;
-            if (i == 2 || a < b) best = levels[i];
+            if (a < b) best = levels[i];
         }
         OSObject *arg = OSNumber::withNumber(best, 32);
         OSObject *result = evaluate(output, "_BCM", &arg, 1);
         OSSafeReleaseNULL(result);
         OSSafeReleaseNULL(arg);
-        setProperty("AnathemaBrightness", n->unsigned32BitValue(), 32);
+        setProperty("AnathemaBrightness", best, 32);
+    }
+    void read() {
+        uint64_t min, max, now;
+        range(&min, &max);
+        if (!integer(output, "_BQC", &now) || now < min || now > max || max == min) return;
+        value = (uint32_t)(((now - min) * kBrightnessRange + (max - min) / 2) / (max - min));
+        setProperty("AnathemaBrightness", now, 32);
+    }
+    const OSSymbol *brightnessKey, *powerKey;
+    void publish() {
+        if (!display) return;
+        OSDictionary *old = OSDynamicCast(OSDictionary, display->getProperty(kIODisplayParametersKey));
+        OSDictionary *all = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(2);
+        if (!all) return;
+        all->removeObject(brightnessKey);       // a copy of the dictionary still shares what is in it
+        IODisplay::addParameter(all, brightnessKey, 0, kBrightnessRange);
+        IODisplay::setParameter(all, brightnessKey, value);
+        IODisplay::addParameter(all, powerKey, kIODisplayPowerStateOff, kIODisplayPowerStateOn);
+        IODisplay::setParameter(all, powerKey, power);
+        display->setProperty(kIODisplayParametersKey, all);
+        all->release();
+    }
+    void step(int by, uint8_t pressed) {
+        int v = (int)value + by;
+        set(v < 0 ? 0 : (uint32_t)v);
+        publish();
+        if (keys) keys->press(pressed);
+    }
+    static IOReturn notified(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
+        AnathemaBacklight *self = (AnathemaBacklight *)target;
+        if (type != kIOACPIMessageDeviceNotification || !argument) return kIOReturnSuccess;
+        switch (*(UInt32 *)argument) {
+        case 0x86: self->step(kBrightnessStep, AnathemaHotKeys::kBrightnessUp); break;
+        case 0x87: self->step(-kBrightnessStep, AnathemaHotKeys::kBrightnessDown); break;
+        default:   if (self->power == kIODisplayPowerStateOn) { self->read(); self->publish(); } break;  // set by the firmware
+        }
+        return kIOReturnSuccess;
+    }
+
+public:
+    bool startPanel(IOService *provider, IOACPIPlatformDevice *panel) {
+        brightnessKey = OSSymbol::withCString(kIODisplayBrightnessKey);
+        powerKey = OSSymbol::withCString(kIODisplayPowerStateKey);
+        output = panel;
+        count = numbers(output, "_BCL", levels, 103);
+        if (count < 4 || !start(provider)) return false;
+        value = kBrightnessRange;
+        power = kIODisplayPowerStateOn;
+        read();
+        keys = AnathemaHotKeys::publish(this);
+        output->registerInterest(gIOGeneralInterest, notified, this);
+        IOLog("AnathemaBacklight: %zu levels, now %u/%u\n", count - 2, value, kBrightnessRange);
+        registerService();
+        return true;
+    }
+    bool setDisplay(IODisplay *d) override { display = d; return true; }
+    bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 v) override {
+        if (name == powerKey) { power = v; apply(); return true; }
+        if (name != brightnessKey) return false;
+        set(v);
+        return true;
+    }
+    bool doDataSet(const OSSymbol *, OSData *) override { return false; }
+    bool doUpdate() override { publish(); return true; }
+    // without a display: IORegistryEntrySetCFProperty(service, CFSTR("AnathemaBrightness"), percent)
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+        OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaBrightness")) : nullptr;
+        if (!n) return kIOReturnUnsupported;
+        uint32_t percent = n->unsigned32BitValue();
+        set((percent > 100 ? 100 : percent) * kBrightnessRange / 100);
+        publish();
         return kIOReturnSuccess;
     }
 };
-OSDefineMetaClassAndStructors(AnathemaBacklight, IOService)
+OSDefineMetaClassAndStructors(AnathemaBacklight, IODisplayParameterHandler)
+
+class AnathemaPanel : public IOService {
+    OSDeclareDefaultStructors(AnathemaPanel)
+    static bool hasBrightness(IOACPIPlatformDevice *d) {
+        return d->validateObject("_BCL") == kIOReturnSuccess && d->validateObject("_BCM") == kIOReturnSuccess;
+    }
+public:
+    bool start(IOService *provider) override {
+        IOACPIPlatformDevice *panel = findDevice(hasBrightness);
+        if (!panel || !IOService::start(provider)) return false;
+        // the display adapter is the parent in the namespace; its _ADR is the device and function on PCI bus 0
+        IORegistryEntry *adapter = panel->copyParentEntry(IORegistryEntry::getPlane("IOACPIPlane"));
+        if (OSObject *address = adapter ? adapter->getProperty("_ADR") : nullptr) setProperty("AnathemaPanelAdapter", address);
+        OSSafeReleaseNULL(adapter);
+        AnathemaBacklight *b = OSTypeAlloc(AnathemaBacklight);
+        if (!b || !b->init() || !b->attach(this)) { OSSafeReleaseNULL(b); return false; }
+        if (!b->startPanel(this, panel)) { b->detach(this); b->release(); return false; }
+        setName("backlight");
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaPanel, IOService)

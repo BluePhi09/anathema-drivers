@@ -1,0 +1,1883 @@
+/*
+ * The Qualcomm backend of the Anathema Wi-Fi driver: WCN6855 (17cb:1103, "QCNFA765") and QCA6390 (17cb:1101), behind
+ * the narrow interface in include/wifi_backend.h.
+ *
+ *  - The chip code (MHI and the firmware download, QMI, the copy engines, WMI, HTT and the data rings) is OpenBSD's
+ *    qwx(4) in qwx.c and if_qwx_pci.c, C, kept close to OpenBSD's text through qwx_compat.h. qwx_xnu.c drives it.
+ *  - This file is the rest: the IOKit side (BAR, interrupt, DMA memory, threads) and a small station MLME
+ *    (open-system authentication, association, 802.11 <-> Ethernet II), with the WPA2 supplicant in src/wpa. The MLME
+ *    follows our own one for the Intel chips (src/iwl/IwlBackend.cpp).
+ *
+ * Locks: cardLock is the driver's "splnet" (qwx_compat.h): held around every call into the chip code, given up by its
+ * tsleep. Callbacks to the front end are never made with it held: what the interrupt path receives is queued and
+ * handed on after the lock is dropped (service()). evLock covers the events and requests of the control thread.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <sys/random.h>
+#include <sys/errno.h>
+#include <libkern/OSAtomic.h>
+#include <string.h>
+
+#include "../../include/wifi_backend.h"
+#include "qwx_glue.h"
+#include "qwx_fw.h"
+#include "../wpa/wpa.h"
+#include "../wpa/ccmp_replay.h"
+#include "../iwl/bss_params.h"
+
+#define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+
+using namespace anxwifi;
+
+namespace {
+
+enum {
+	kMaxScan = 48,            /* scan results kept */
+	kMaxIes = 2048,           /* elements kept of each: a whole frame's */
+	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
+	kKeyingMs = 10000,        /* time for the 4-way handshake */
+	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */
+	kScanMs = 20000,          /* a scan takes a few seconds; the firmware gives up by itself after 20 */
+	kRxiHwDecrypted = 1,      /* IEEE80211_RXI_HWDEC */
+};
+
+struct Bss {
+	bool valid;
+	WiFiScanResult r;
+	uint8_t ies[kMaxIes];
+	uint64_t seenAt;
+};
+
+enum : uint32_t {
+	EV_SCAN_DONE = 1u << 3,
+	EV_AUTH = 1u << 5,
+	EV_ASSOC = 1u << 6,
+	EV_EAPOL = 1u << 7,
+	EV_DEAUTH = 1u << 8,
+	EV_REQUEST = 1u << 9,
+	EV_FW_ERROR = 1u << 10,
+	EV_BEACON_MISS = 1u << 11,
+	EV_AP_SEEN = 1u << 12,    /* a beacon or probe response from the AP we are with */
+	EV_REG = 1u << 13,        /* a country or radio rules to hand on */
+	EV_BSS = 1u << 14,        /* the AP's beacon asks for something new */
+	EV_QUIT = 1u << 31,
+};
+
+enum Req { REQ_NONE, REQ_SCAN, REQ_JOIN, REQ_DISCONNECT };
+
+static inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static inline void wle16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static struct qwx_bss_params bssWants(const struct anx_bss_params &p)
+{
+	struct qwx_bss_params q = { p.shortSlot, p.shortPreamble, p.erpProtect, (uint8_t)(p.hasTim ? p.dtimPeriod : 0) };
+	return q;
+}
+static const uint8_t zeroMac[6] = {};
+static const uint8_t llcSnap[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+
+static uint64_t nowNs()
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+static uint64_t nowMs() { return nowNs() / 1000000; }
+
+/* errno from the chip code (positive) -> the interface's codes */
+static int wifiErr(int e)
+{
+	switch (e) {
+	case 0: return kWiFiOK;
+	case ENOMEM: case ENOBUFS: return kWiFiErrNoMem;
+	case ENOSPC: case EBUSY: return kWiFiErrBusy;
+	case EINVAL: return kWiFiErrInval;
+	case ENXIO: return kWiFiErrNotUp;
+	case EWOULDBLOCK: case ETIMEDOUT: return kWiFiErrTimeout;
+	default: return kWiFiErrIO;
+	}
+}
+
+class QwxBackend;
+
+} /* namespace */
+
+/* IOKit event-source actions are called with an OSObject owner; this one carries the backend pointer */
+class AnxQwxTarget : public OSObject {
+	OSDeclareDefaultStructors(AnxQwxTarget)
+public:
+	QwxBackend *be;
+	bool initTarget(QwxBackend *b) { be = b; return OSObject::init(); }
+};
+OSDefineMetaClassAndStructors(AnxQwxTarget, OSObject)
+
+namespace {
+
+/* the chip code's buffer pool is shared by all cards and outlives them */
+static IOSimpleLock *volatile poolLock;
+
+class QwxBackend : public WiFiBackend {
+public:
+	QwxBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c) : owner(o), pci(p), client(c)
+	{
+		bzero(bss, sizeof bss);
+		bzero(&wpa, sizeof wpa);
+	}
+	~QwxBackend() override;
+	bool attach();
+
+	int powerOn() override;
+	void powerOff() override;
+	bool isPoweredOn() const override { return up; }
+	void getCapabilities(WiFiCapabilities *caps) const override;
+	int startScan(const WiFiScanRequest &req) override;
+	int abortScan() override;
+	int join(const WiFiJoinParams &p) override;
+	int setMacAddress(const uint8_t m[6]) override;
+	int disconnect(uint16_t reason) override;
+	int setKey(const WiFiKey &k) override;
+	int setCountry(const char cc[2]) override;
+	int tx(const void *frame, size_t len) override;
+	void getLinkInfo(WiFiLinkInfo *info) const override;
+	void getStats(WiFiStats *s) const override
+	{
+		*s = stats;
+		s->txErrors += qwx_card_tx_errors(card);
+	}
+
+	IOService *owner;
+	IOPCIDevice *pci;
+	WiFiBackendClient *client;
+	IOMemoryMap *map = nullptr;
+	IOWorkLoop *wl = nullptr;
+	IOInterruptEventSource *irq = nullptr;
+	IOTimerEventSource *poller = nullptr;
+	AnxQwxTarget *target = nullptr;
+	IOLock *cardLock = nullptr;
+	IOLock *evLock = nullptr;
+	struct qwx_softc *card = nullptr;
+	volatile bool up = false;
+
+	/* under cardLock */
+	struct mbuf *rxHead = nullptr, *rxTail = nullptr;       /* received, not handed on yet */
+	bool inIntr = false;
+	uint32_t lateEvents = 0;                                /* to post once the queue has been handed on */
+	bool txFull = false, txSpace = false;
+	uint64_t pollAt = 0;                                    /* when the poller is due (ms) */
+	uint32_t irqs = 0, pollFinds = 0;                       /* interrupts; times the poller found work without one */
+	uint64_t heardAt = 0;                                   /* when the card last had something for us (ns) */
+	bool irqDead = false;
+
+	/* under evLock */
+	uint32_t events = 0;
+	Req req = REQ_NONE;
+	WiFiScanRequest scanReq{};
+	WiFiJoinParams joinReq{};
+	uint8_t joinIEs[256];
+	uint16_t discReason = 0;
+	uint8_t mgmtFrame[512];
+	uint32_t mgmtLen = 0;
+	uint8_t eapolFrame[512];
+	uint32_t eapolLen = 0;
+	uint8_t earlyEapol[14 + 512];
+	uint32_t earlyEapolLen = 0;
+	struct anx_bss_params heard{};                          /* the AP's beacon, as last heard (EV_BSS) */
+	uint64_t csaAt = 0;                                     /* a channel switch the AP announced: when (ms), where to */
+	uint8_t csaChannel = 0;
+	volatile bool txQuiet = false;                          /* ... and nothing may be sent until then */
+
+	thread_t ctlThread = nullptr;
+	volatile bool quitting = false;
+	volatile bool ctlBusy = false;
+
+	Bss bss[kMaxScan];
+	volatile bool scanning = false;
+	uint8_t mac[6] = {}, permMac[6] = {}, userMac[6] = {};
+	bool userMacSet = false, macDirty = false;              /* dirty: the firmware's interface has another address */
+	char chipName[48] = {}, fwName[64] = {};
+	bool fiveGHz = false;
+	volatile uint32_t linkState = kLinkDown;
+	Bss cur{};
+	uint16_t aid = 0;
+	uint16_t mgmtSeq = 0;
+	volatile bool keysSet = false, externalSupplicant = false, assocDone = false;
+	struct anx_wpa wpa;
+	uint16_t deauthReason = 0;
+	uint64_t keyingSince = 0;
+	uint64_t gtkStart[4] = {};
+	uint16_t rxSeq[17];                                     /* the work loop's: the last sequence control, by TID */
+	struct anx_ccmp_replay rxPtk{};                         /* and frames no reorder queue has checked (joinEpoch) */
+	struct KeyInUse { bool set; uint8_t key[16]; } inUse[5] = {};  /* the group keys by number, then the pairwise one */
+	volatile uint32_t joinEpoch = 0;
+	uint32_t joinSeen = 0;
+	struct anx_ccmp_replay rxGtk[4] = {};                   /* the work loop's; gtkEpoch says when to start over */
+	volatile uint32_t gtkEpoch[4] = {};
+	uint32_t gtkSeen[4] = {};
+	WiFiStats stats{};
+	uint8_t rxEth[2400];                                    /* work loop only */
+
+	void lock() { IOLockLock(cardLock); }
+	void unlock() { IOLockUnlock(cardLock); }
+	void service(bool timer);
+	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t channel);
+	void handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv);
+
+	void post(uint32_t ev);
+	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	void clearEvents(uint32_t mask)
+	{
+		IOLockLock(evLock);
+		events &= ~mask;
+		IOLockUnlock(evLock);
+	}
+
+	int doScan(const WiFiScanRequest &q);
+	int doJoin(const WiFiJoinParams &p);
+	void doDisconnect(uint16_t reason, bool sendDeauth);
+	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
+	void channelSwitch();
+	void checkAp();
+	void rekey();
+	int restartIfNeeded();
+	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	int sendMgmt(uint16_t fc, const uint8_t *body, uint32_t len);
+	int sendAssoc(const WiFiJoinParams &p);
+	int sendData(const uint8_t *da, const uint8_t *typeAndPayload, size_t len);
+	int sendEapol(const uint8_t *eapol, size_t len);
+	void setLink(uint32_t state, int reason);
+	const Bss *findBss(const WiFiJoinParams &p);
+	void forgetBss(const uint8_t *bssid)
+	{
+		for (auto &b : bss)
+			if (b.valid && !memcmp(b.r.bssid, bssid, 6))
+				b.valid = false;
+	}
+	void ctlLoop();
+	static void ctlMain(void *arg, wait_result_t)
+	{
+		((QwxBackend *)arg)->ctlLoop();
+		((QwxBackend *)arg)->ctlThread = nullptr;
+		thread_terminate(current_thread());
+	}
+};
+
+/* ---- what the chip code asks for (qwx_compat.h) --------------------------------------------------------- */
+
+struct DmaMem {
+	IOBufferMemoryDescriptor *md;
+	IODMACommand *cmd;
+};
+
+} /* namespace */
+
+extern "C" {
+
+void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void qwx_os_printf(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	IOLogv(fmt, ap);
+	va_end(ap);
+}
+
+/* sizes are kept in front: the OpenBSD code gives 0 or a different size to free() in places */
+void *qwx_os_malloc(size_t size, int)
+{
+	uint64_t *p = (uint64_t *)IOMalloc(size + 16);
+	if (!p)
+		return nullptr;
+	bzero(p, size + 16);
+	p[0] = size + 16;
+	return p + 2;
+}
+
+void qwx_os_free(void *v, size_t)
+{
+	if (v) {
+		uint64_t *p = (uint64_t *)v - 2;
+		IOFree(p, p[0]);
+	}
+}
+
+int qwx_os_tsleep(void *ctx, void *chan, const char *what, uint64_t ns)
+{
+	QwxBackend *be = (QwxBackend *)ctx;
+	uint64_t deadline, dt;
+	nanoseconds_to_absolutetime(ns, &dt);
+	clock_absolutetime_interval_to_deadline(dt, &deadline);
+	uint64_t since = nowNs();
+	if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+		return 0;
+	/* a second or more without the answer to a command, nor anything else: the firmware is gone */
+	if (be->up && ns >= 1000000000ULL && be->heardAt < since) {
+		LOG("no answer from the firmware (%s)", what);
+		be->post(EV_FW_ERROR);
+	}
+	return EWOULDBLOCK;
+}
+
+void qwx_os_wakeup(void *chan) { thread_wakeup((event_t)chan); }
+
+void qwx_os_delay(uint32_t us)
+{
+	if (us >= 1000)
+		IOSleep((us + 999) / 1000);     /* (with the card's lock held: nothing else has business there then) */
+	else
+		IODelay(us);
+}
+
+uint32_t qwx_os_random(void)
+{
+	uint32_t v;
+	read_random(&v, sizeof v);
+	return v;
+}
+
+uint64_t qwx_os_uptime_ns(void) { return nowNs(); }
+
+void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
+{
+	DmaMem *d = (DmaMem *)IOMalloc(sizeof *d);
+	if (!d)
+		return nullptr;
+	bzero(d, sizeof *d);
+	size = (size + 4095) & ~(size_t)4095;
+	/* one page alone can come from above 4 GiB despite the mask (seen on 27.3); two are allocated as asked */
+	if (size < 8192)
+		size = 8192;
+	if (align < 4096)
+		align = 4096;
+	UInt64 off = 0;
+	IODMACommand::Segment64 seg;
+	UInt32 n = 1;
+	d->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xffffffffULL & ~(mach_vm_address_t)(align - 1));
+	if (!d->md || d->md->prepare() != kIOReturnSuccess) {
+		OSSafeReleaseNULL(d->md);
+		IOFree(d, sizeof *d);
+		return nullptr;
+	}
+	d->cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0, IODMACommand::kMapped, 0,
+	    (UInt32)align);
+	IOReturn e1 = d->cmd ? d->cmd->setMemoryDescriptor(d->md) : kIOReturnNoMemory;
+	IOReturn e2 = e1 ? e1 : d->cmd->gen64IOVMSegments(&off, &seg, &n);
+	/* memory from above 4 GiB would be copied to a place below by IODMACommand: the card and we would look at
+	 * different pages */
+	IOByteCount whole = 0;
+	if (!e2 && d->md->getPhysicalSegment(0, &whole, kIOMemoryMapperNone) >> 32)
+		e2 = kIOReturnNotAligned;
+	if (e2 || n != 1 || seg.fLength < size || (seg.fIOVMAddr & (align - 1))) {
+		LOG("DMA memory of %zu bytes, alignment %zu: 0x%x 0x%x, %u segments, 0x%llx + 0x%llx", size, align, e1, e2,
+		    (unsigned)n, seg.fIOVMAddr, seg.fLength);
+		qwx_os_dma_free(d);
+		return nullptr;
+	}
+	bzero(d->md->getBytesNoCopy(), size);
+	*paddr = seg.fIOVMAddr;
+	*handle = d;
+	return d->md->getBytesNoCopy();
+}
+
+void qwx_os_dma_free(void *handle)
+{
+	DmaMem *d = (DmaMem *)handle;
+	if (!d)
+		return;
+	if (d->cmd) {
+		d->cmd->clearMemoryDescriptor();
+		d->cmd->release();
+	}
+	if (d->md) {
+		d->md->complete();
+		d->md->release();
+	}
+	IOFree(d, sizeof *d);
+}
+
+/* (the card's own 256 bytes; nothing here uses the extended ones) */
+uint32_t qwx_os_pci_read(void *ctx, uint32_t off)
+{
+	return off < 256 ? ((QwxBackend *)ctx)->pci->configRead32((UInt8)off) : ~0u;
+}
+void qwx_os_pci_write(void *ctx, uint32_t off, uint32_t v)
+{
+	if (off < 256)
+		((QwxBackend *)ctx)->pci->configWrite32((UInt8)off, v);
+}
+
+int qwx_os_firmware(const char *name, const uint8_t **data, size_t *len)
+{
+	for (const struct qwx_fw_image *i = qwx_fw_images; i->name; i++) {
+		if (!strcmp(i->name, name)) {
+			*data = i->data;
+			*len = i->len;
+			return 0;
+		}
+	}
+	return ENOENT;
+}
+
+/* LEN bytes of physical memory; CALL gets them (mapped only for that time) */
+extern "C++" template <typename F> static bool withPhysical(uint64_t pa, uint32_t len, F call)
+{
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, len, kIODirectionIn | kIOMemoryMapperNone, nullptr);
+	IOMemoryMap *mm = md ? md->map(kIOMapReadOnly) : nullptr;
+	bool ok = mm != nullptr;
+	if (ok)
+		call((const uint8_t *)mm->getVirtualAddress());
+	OSSafeReleaseNULL(mm);
+	OSSafeReleaseNULL(md);
+	return ok;
+}
+
+/* the firmware's SMBIOS tables, where the EFI configuration table (which the loader puts in the device tree) says */
+int qwx_os_smbios(uint8_t type, int nth, uint8_t *buf, size_t len)
+{
+	static const struct { const char *path; bool v3; } entries[] = {
+		{ "/efi/configuration-table/F2FD1544-9794-4A2C-992E-E5BBCF20E394", true },
+		{ "/efi/configuration-table/EB9D2D31-2D88-11D3-9A16-0090273FC14D", false },
+	};
+	bzero(buf, len);
+	for (const auto &e : entries) {
+		IORegistryEntry *n = IORegistryEntry::fromPath(e.path, gIODTPlane);
+		OSObject *o = n ? n->copyProperty("table") : nullptr;
+		OSData *d = OSDynamicCast(OSData, o);
+		uint64_t pa = 0, table = 0;
+		uint32_t size = 0;
+		if (d && d->getLength() == 8)
+			memcpy(&pa, d->getBytesNoCopy(), 8);
+		OSSafeReleaseNULL(o);
+		OSSafeReleaseNULL(n);
+		if (!pa)
+			continue;
+		withPhysical(pa, 32, [&](const uint8_t *p) {
+			uint32_t a;
+			uint16_t l;
+			if (e.v3 && !memcmp(p, "_SM3_", 5)) {
+				memcpy(&size, p + 12, 4);
+				memcpy(&table, p + 16, 8);
+			} else if (!e.v3 && !memcmp(p, "_SM_", 4)) {
+				memcpy(&l, p + 0x16, 2);
+				memcpy(&a, p + 0x18, 4);
+				size = l;
+				table = a;
+			}
+		});
+		if (!table || size < 4 || size > 1024 * 1024)
+			continue;
+		bool found = false;
+		withPhysical(table, size, [&](const uint8_t *p) {
+			/* each: type, length, handle, the rest; then strings, each with a zero, and one more zero */
+			for (uint32_t i = 0; i + 4 <= size && p[i + 1] >= 4 && i + p[i + 1] <= size; ) {
+				uint32_t end = i + p[i + 1];
+				uint32_t s = end;
+				while (end + 1 < size && (p[end] || p[end + 1]))
+					end++;
+				if (p[i] == type && nth-- == 0) {
+					while (s < size && p[s])
+						s++;
+					uint32_t k = s - i;
+					memcpy(buf, p + i, k < len ? k : len - 1);
+					found = true;
+					return;
+				}
+				if (p[i] == 127)
+					return;
+				i = end + 2;
+			}
+		});
+		return found ? 0 : ENOENT;
+	}
+	return ENOENT;
+}
+
+void qwx_os_pool_lock(void) { IOSimpleLockLock(poolLock); }
+void qwx_os_pool_unlock(void) { IOSimpleLockUnlock(poolLock); }
+
+/* (cardLock held) */
+void qwx_os_timer_kick(void *ctx, uint64_t ms)
+{
+	QwxBackend *be = (QwxBackend *)ctx;
+	uint64_t at = nowMs() + (ms ? ms : 1);
+	if (be->poller && at < be->pollAt) {
+		be->pollAt = at;
+		be->poller->setTimeoutMS((UInt32)(ms ? ms : 1));
+	}
+}
+
+/* ---- what the chip code reports (qwx_glue.h), cardLock held --------------------------------------------- */
+
+static void queueFrame(QwxBackend *be, struct mbuf *m, uint64_t note)
+{
+	qwx_frame_note(m, note);
+	qwx_frame_set_next(m, nullptr);
+	if (be->rxTail)
+		qwx_frame_set_next(be->rxTail, m);
+	else
+		be->rxHead = m;
+	be->rxTail = m;
+}
+
+/* note: bit 63 management; bits 0-7 RSSI, 8-31 rxi flags (data) or the channel (management) */
+void qwx_glue_mgmt_rx(void *os, struct mbuf *m, int rssi, uint32_t channel)
+{
+	queueFrame((QwxBackend *)os, m, 1ull << 63 | (uint8_t)rssi | (uint64_t)(channel & 0xffffff) << 8);
+}
+
+void qwx_glue_data_rx(void *os, struct mbuf *m, int rssi, uint32_t flags)
+{
+	queueFrame((QwxBackend *)os, m, (uint8_t)rssi | (uint64_t)(flags & 0xffffff) << 8);
+}
+
+static void report(QwxBackend *be, uint32_t ev)
+{
+	if (be->inIntr)
+		be->lateEvents |= ev;   /* after the frames that came before it */
+	else
+		be->post(ev);
+}
+
+void qwx_glue_scan_done(void *os, int failed)
+{
+	(void)failed;
+	report((QwxBackend *)os, EV_SCAN_DONE);
+}
+void qwx_glue_reg_changed(void *os) { report((QwxBackend *)os, EV_REG); }
+void qwx_glue_beacon_miss(void *os) { report((QwxBackend *)os, EV_BEACON_MISS); }
+void qwx_glue_fw_crash(void *os) { report((QwxBackend *)os, EV_FW_ERROR); }
+
+void qwx_glue_tx_done(void *os)
+{
+	QwxBackend *be = (QwxBackend *)os;
+	if (be->txFull) {
+		be->txFull = false;
+		be->txSpace = true;
+	}
+}
+
+} /* extern "C" */
+
+namespace {
+
+/* ---- attach: map, interrupt, threads ------------------------------------------------------------------- */
+
+bool QwxBackend::attach()
+{
+	if (!poolLock) {
+		IOSimpleLock *l = IOSimpleLockAlloc();
+		if (!l)
+			return false;
+		if (!OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&poolLock))
+			IOSimpleLockFree(l);
+	}
+	cardLock = IOLockAlloc();
+	evLock = IOLockAlloc();
+	wl = IOWorkLoop::workLoop();
+	target = OSTypeAlloc(AnxQwxTarget);
+	if (!cardLock || !evLock || !wl || !target || !target->initTarget(this))
+		return false;
+
+	pci->setBusMasterEnable(true);
+	pci->setMemoryEnable(true);
+	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	if (!map || map->getLength() < 0x100000) {
+		LOG("no usable BAR0");
+		return false;
+	}
+
+	int irqIndex = -1;
+	for (int i = 0, type = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++) {
+		if ((type & kIOInterruptTypePCIMessaged) && irqIndex < 0)
+			irqIndex = i;
+	}
+	if (irqIndex >= 0) {
+		irq = IOInterruptEventSource::interruptEventSource(target,
+		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxQwxTarget *)o)->be->service(false); },
+		    pci, irqIndex);
+		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
+			LOG("cannot use interrupt source %d: polling only", irqIndex);
+			OSSafeReleaseNULL(irq);
+		} else {
+			/* the MSI address and data are in the PCI capability from here on: the rings are told them */
+			irq->enable();
+		}
+	} else {
+		LOG("no message-signalled interrupt: polling only");
+	}
+	poller = IOTimerEventSource::timerEventSource(target,
+	    [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
+	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
+		return false;
+
+	lock();
+	card = qwx_card_attach(this, (volatile void *)map->getVirtualAddress(), map->getLength(),
+	    map->getPhysicalAddress());
+	unlock();
+	if (!card)
+		return false;
+	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+		return false;
+	return true;
+}
+
+QwxBackend::~QwxBackend()
+{
+	if (ctlThread) {
+		quitting = true;
+		post(EV_QUIT);
+		for (int i = 0; i < 3000 && ctlThread; i++)
+			IOSleep(10);
+	}
+	powerOff();
+	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
+	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	OSSafeReleaseNULL(wl);
+	if (card) {
+		lock();
+		qwx_card_detach(card);
+		card = nullptr;
+		unlock();
+	}
+	while (rxHead) {
+		struct mbuf *m = rxHead;
+		rxHead = qwx_frame_next(m);
+		qwx_frame_free(m);
+	}
+	OSSafeReleaseNULL(target);
+	OSSafeReleaseNULL(map);
+	if (cardLock) IOLockFree(cardLock);
+	if (evLock) IOLockFree(evLock);
+}
+
+/* ---- the interrupt and the timer (the work loop's thread) ------------------------------------------------ */
+
+void QwxBackend::service(bool timer)
+{
+	lock();
+	if (!card) {
+		unlock();
+		return;
+	}
+	uint64_t now = nowMs();
+	inIntr = true;
+	/* the timer looks at the rings too: a backstop for a lost interrupt, and the only way without one. Several
+	 * passes while there is work: the one message covers every ring */
+	int passes = 0;
+	while (passes < 8 && qwx_card_intr(card))
+		passes++;
+	if (passes)
+		heardAt = nowNs();
+	if (!timer)
+		irqs++;
+	else if (passes)
+		pollFinds++;
+	if (timer) {
+		/* (an interrupt that never comes must not go unnoticed behind this) */
+		if (irq && !irqDead && irqs == 0 && pollFinds >= 20) {
+			irqDead = true;
+			LOG("the card has had work %u times and never interrupted: polling only", pollFinds);
+		}
+		uint32_t next = irq && !irqDead ? 100 : 5;
+		pollAt = now + next;
+		poller->setTimeoutMS(next);
+		qwx_card_timeouts(card, now);
+	}
+	inIntr = false;
+	struct mbuf *list = rxHead;
+	rxHead = rxTail = nullptr;
+	uint32_t ev = lateEvents;
+	lateEvents = 0;
+	bool space = txSpace;
+	txSpace = false;
+	unlock();
+
+	while (list) {
+		struct mbuf *m = list;
+		list = qwx_frame_next(m);
+		uint64_t note = qwx_frame_noted(m);
+		int len;
+		const uint8_t *f = qwx_frame_data(m, &len);
+		int rssi = (int8_t)(note & 0xff);
+		uint32_t info = (uint32_t)(note >> 8) & 0xffffff;
+		if (len >= 24) {
+			if (note >> 63)
+				handleMgmt(f, (uint32_t)len, rssi, info);
+			else
+				handleData(f, (uint32_t)len, info, qwx_frame_iv(m));
+		}
+		qwx_frame_free(m);
+	}
+	if (ev)
+		post(ev);
+	if (space)
+		client->wifiTxSpace();
+}
+
+void QwxBackend::post(uint32_t ev)
+{
+	IOLockLock(evLock);
+	events |= ev;
+	IOLockWakeup(evLock, &events, false);
+	IOLockUnlock(evLock);
+}
+
+uint32_t QwxBackend::waitEvents(uint32_t mask, uint32_t ms)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	IOLockLock(evLock);
+	while (!(events & mask)) {
+		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+			break;
+	}
+	uint32_t got = events & mask;
+	events &= ~got;
+	IOLockUnlock(evLock);
+	return got;
+}
+
+/* ---- received frames ------------------------------------------------------------------------------------ */
+
+/* how much of a list of LEN bytes are whole elements that fit in MAX */
+static uint32_t wholeElements(const uint8_t *ies, uint32_t len, uint32_t max)
+{
+	uint32_t n = 0;
+	while (n + 2 <= len && n + 2 + ies[n + 1] <= len && n + 2 + ies[n + 1] <= max)
+		n += 2 + ies[n + 1];
+	return n;
+}
+
+static uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
+{
+	uint32_t sec = 0;
+	for (uint32_t i = 0; i + 2 <= n && i + 2 + ies[i + 1] <= n; i += 2 + ies[i + 1]) {
+		const uint8_t *e = ies + i;
+		if (e[0] == 48 && e[1] >= 2) {
+			/* RSN: look at the AKM suites */
+			uint32_t o = 2 + 2 + 4, l = e[1] + 2;
+			if (o + 2 > l) { sec |= kWiFiSecWPA2PSK; continue; }
+			uint16_t np = le16(e + o); o += 2 + 4 * np;
+			if (o + 2 > l) { sec |= kWiFiSecWPA2PSK; continue; }
+			uint16_t na = le16(e + o); o += 2;
+			for (uint16_t k = 0; k < na && o + 4 <= l; k++, o += 4) {
+				if (e[o] == 0x00 && e[o + 1] == 0x0f && e[o + 2] == 0xac) {
+					if (e[o + 3] == 2) sec |= kWiFiSecWPA2PSK;
+					else if (e[o + 3] == 1) sec |= kWiFiSecWPA2Enterprise;
+					else if (e[o + 3] == 8) sec |= kWiFiSecWPA3SAE;
+				}
+			}
+		} else if (e[0] == 221 && e[1] >= 4 && e[2] == 0x00 && e[3] == 0x50 && e[4] == 0xf2 && e[5] == 1) {
+			sec |= kWiFiSecWPAPSK;
+		}
+	}
+	if (!sec && (cap & 0x0010))
+		sec = kWiFiSecWEP;
+	return sec;
+}
+
+void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t channel)
+{
+	uint8_t sub = f[0] & 0xf0;
+	if ((f[0] & 0x0c) != 0)
+		return;
+	if (sub == 0x80 || sub == 0x50) {          /* beacon, probe response */
+		if (len < 36)
+			return;
+		if (linkState != kLinkDown && !memcmp(f + 16, cur.r.bssid, 6)) {
+			stats.beacons++;
+			cur.r.rssi = (int8_t)rssi;
+			stats.rssi = (int8_t)rssi;
+			apSays(f + 36, len - 36, le16(f + 34));
+			post(EV_AP_SEEN);
+		}
+		if (!scanning)
+			return;
+		const uint8_t *ies = f + 36;
+		uint32_t n = wholeElements(ies, len - 36, kMaxIes);
+		WiFiScanResult r;
+		bzero(&r, sizeof r);
+		memcpy(r.bssid, f + 16, 6);
+		memcpy(&r.tsf, f + 24, 8);
+		r.beaconInterval = le16(f + 32);
+		r.capability = le16(f + 34);
+		r.channel = (uint8_t)channel;
+		r.rssi = (int8_t)rssi;
+		r.noise = -95;
+		for (uint32_t i = 0; i + 2 <= n && i + 2 + ies[i + 1] <= n; i += 2 + ies[i + 1]) {
+			if (ies[i] == 0 && ies[i + 1] <= kWiFiMaxSSID) {
+				memcpy(r.ssid, ies + i + 2, ies[i + 1]);
+				r.ssidLen = ies[i + 1];
+			} else if (ies[i] == 3 && ies[i + 1] == 1) {
+				r.channel = ies[i + 2];     /* (heard on a neighbouring channel) */
+			}
+		}
+		if (r.channel == 0)
+			return;                             /* 6 GHz: not joined, so not shown */
+		r.band = r.channel <= 14 ? kWiFiBand2GHz : kWiFiBand5GHz;
+		r.security = parseSecurity(ies, n, r.capability);
+		int slot = 0;
+		uint64_t oldest = ~0ull;
+		for (int i = 0; i < kMaxScan; i++) {
+			if (bss[i].valid && !memcmp(bss[i].r.bssid, r.bssid, 6)) { slot = i; break; }
+			uint64_t at = bss[i].valid ? bss[i].seenAt : 0;
+			if (at < oldest) { slot = i; oldest = at; }
+		}
+		Bss &b = bss[slot];
+		b.valid = false;
+		__sync_synchronize();
+		b.r = r;
+		b.r.iesLen = (uint16_t)n;
+		memcpy(b.ies, ies, n);
+		b.r.ies = b.ies;
+		b.seenAt = nowMs();
+		__sync_synchronize();
+		b.valid = true;
+		client->wifiScanResult(b.r);
+		return;
+	}
+	if (memcmp(f + 16, cur.r.bssid, 6) || linkState == kLinkDown)
+		return;
+	if (sub == 0xb0 || sub == 0x10 || sub == 0x30) {   /* authentication, (re)association response */
+		if (memcmp(f + 4, mac, 6))
+			return;
+		IOLockLock(evLock);
+		mgmtLen = len < sizeof mgmtFrame ? len : (uint32_t)sizeof mgmtFrame;
+		memcpy(mgmtFrame, f, mgmtLen);
+		events |= sub == 0xb0 ? EV_AUTH : EV_ASSOC;
+		if (sub != 0xb0 && len >= 28 && le16(f + 26) == 0)
+			assocDone = true;                       /* status 0: message 1 of the 4-way handshake follows */
+		IOLockWakeup(evLock, &events, false);
+		IOLockUnlock(evLock);
+	} else if ((sub == 0xc0 || sub == 0xa0) &&         /* deauthentication, disassociation: for us, or for all */
+	    (!memcmp(f + 4, mac, 6) || (f[4] & 1))) {
+		deauthReason = len >= 26 ? le16(f + 24) : 0;
+		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
+		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		post(EV_DEAUTH);
+	} else if (sub == 0xd0 && len >= 26 && !memcmp(f + 10, cur.r.bssid, 6)) {
+		/* action frames that announce a channel switch: spectrum management (its elements follow), and the public one
+		 * without (mode, operating class, channel, count) */
+		if (f[24] == 0 && f[25] == 4) {
+			apSays(f + 26, len - 26, cur.r.capability);
+		} else if (f[24] == 4 && f[25] == 4 && len >= 30) {
+			uint8_t e[6] = { 60, 4, f[26], f[27], f[28], f[29] };
+			apSays(e, sizeof e, cur.r.capability);
+		}
+	}
+}
+
+/* a beacon, probe response or announcement of the AP we are with: what it wants of its stations may have changed */
+void QwxBackend::apSays(const uint8_t *ies, uint32_t len, uint16_t capability)
+{
+	struct anx_bss_params p;
+	if (linkState != kLinkUp)
+		return;
+	anx_bss_params_parse(&p, ies, len, capability, cur.r.channel);
+	uint32_t ev = 0;
+	IOLockLock(evLock);
+	if (p.csa && p.csaChannel != cur.r.channel) {
+		uint64_t at = nowMs() + (uint64_t)p.csaCount * (cur.r.beaconInterval ? cur.r.beaconInterval : 100) * 1024 / 1000 + 5;
+		if (!csaAt)
+			LOG("the AP goes to channel %u in %u beacons%s", p.csaChannel, p.csaCount, p.csaQuiet ? ", quiet until then" : "");
+		csaAt = at;
+		csaChannel = p.csaChannel;
+		txQuiet = p.csaQuiet;
+		ev = EV_BSS;                            /* (the control thread looks at the clock) */
+	}
+	/* (an announcement alone says nothing of the rest) */
+	if (len > 8 && p.hasTim && anx_bss_params_differ(&p, &heard)) {
+		heard = p;
+		ev = EV_BSS;
+	}
+	IOLockUnlock(evLock);
+	if (ev)
+		post(ev);
+}
+
+/* A data frame from the AP, decrypted by the chip: 802.11 header + LLC/SNAP -> Ethernet II. IV: the CCMP header as it
+ * came over the air, of a frame whose packet number the chip has not checked: a group frame, or one that no reorder
+ * queue took */
+void QwxBackend::handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv)
+{
+	uint8_t *const eth = rxEth;
+	uint16_t fc = le16(f);
+	bool qos = f[0] & 0x80;
+	uint32_t hl = qos ? ((fc & 0x8000) ? 30 : 26) : 24;
+	if ((f[0] & 0x0c) != 0x08 || (f[0] & 0x40) || len < hl)
+		return;
+	/* no fragments, and no A-MSDU the chip has not split (see IwlBackend::handleData) */
+	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (qos && (f[24] & 0x80))) {
+		stats.rxDropped++;
+		return;
+	}
+	bool early = linkState < kLinkKeying;
+	if ((fc & 0x0300) != 0x0200 || linkState == kLinkDown || (early && !assocDone))
+		return;
+	if (memcmp(f + 10, cur.r.bssid, 6) || (!(f[4] & 1) && memcmp(f + 4, mac, 6)))
+		return;
+	if (joinSeen != joinEpoch) {
+		joinSeen = joinEpoch;
+		__sync_synchronize();
+		memset(rxSeq, 0xff, sizeof rxSeq);              /* (no frame without fragments has this) */
+		anx_ccmp_replay_reset(&rxPtk, 0);
+	}
+	if (f[4] & 1) {
+		/* our own broadcast, which the AP sends on to all its stations */
+		if (!memcmp(f + 16, mac, 6))
+			return;
+	} else {
+		/* the same frame again, because our acknowledgement was lost (the chip's reorder queue drops it too) */
+		uint16_t &last = rxSeq[qos ? f[24] & 15 : 16], seq = le16(f + 22);
+		if ((fc & 0x0800) && seq == last) {
+			stats.rxDropped++;
+			return;
+		}
+		last = seq;
+	}
+	const uint8_t *p = f + hl;
+	uint32_t n = len - hl;
+	if (flags & kRxiHwDecrypted) {
+		/* the chip takes the CCMP header out; should it have left it, the payload starts 8 bytes later */
+		if (n >= 16 && memcmp(p, llcSnap, 3) && (p[3] & 0x20) && !memcmp(p + 8, llcSnap, 3)) {
+			if (!iv)
+				iv = p;
+			p += 8;
+			n -= 8;
+		}
+		if (f[4] & 1) {
+			if (!iv || !(iv[3] & 0x20)) {
+				stats.rxErrors++;
+				return;
+			}
+			unsigned k = iv[3] >> 6;
+			uint32_t epoch = gtkEpoch[k];
+			if (gtkSeen[k] != epoch) {
+				__sync_synchronize();
+				anx_ccmp_replay_reset(&rxGtk[k], gtkStart[k]);
+				gtkSeen[k] = epoch;
+			}
+			if (!anx_ccmp_replay_check(&rxGtk[k], anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv))) {
+				stats.rxDropped++;
+				return;
+			}
+		} else if (iv && !anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv))) {
+			stats.rxDropped++;
+			return;
+		}
+	} else if (keysSet) {
+		/* the port is protected: only EAPOL may come in clear */
+		if (n < 8 || p[6] != 0x88 || p[7] != 0x8e) {
+			stats.rxDropped++;
+			return;
+		}
+	}
+	if (n < 8 || memcmp(p, llcSnap, 3) || 14 + n - 8 > sizeof rxEth)
+		return;
+	uint32_t payload = n - 8;
+	bool eapol = p[6] == 0x88 && p[7] == 0x8e;
+	if (early && !eapol)
+		return;
+	memcpy(eth, f + 4, 6);                                  /* DA = addr1 */
+	memcpy(eth + 6, f + 16, 6);                             /* SA = addr3 */
+	memcpy(eth + 12, p + 6, 2);
+	memcpy(eth + 14, p + 8, payload);
+	if (eapol && externalSupplicant && early) {
+		/* the front end's supplicant starts on kLinkKeying: hand this over right after that (doJoin) */
+		IOLockLock(evLock);
+		earlyEapolLen = 14 + payload <= sizeof earlyEapol ? 14 + payload : 0;
+		if (earlyEapolLen)
+			memcpy(earlyEapol, eth, earlyEapolLen);
+		IOLockUnlock(evLock);
+		return;
+	}
+	if (eapol && !externalSupplicant) {
+		IOLockLock(evLock);
+		eapolLen = payload < sizeof eapolFrame ? payload : (uint32_t)sizeof eapolFrame;
+		memcpy(eapolFrame, eth + 14, eapolLen);
+		events |= EV_EAPOL;
+		IOLockWakeup(evLock, &events, false);
+		IOLockUnlock(evLock);
+		return;
+	}
+	if (linkState != kLinkUp && !eapol)
+		return;
+	stats.rxPackets++;
+	stats.rxBytes += 14 + payload;
+	client->wifiRxPacket(eth, 14 + payload);
+}
+
+/* ---- sending -------------------------------------------------------------------------------------------- */
+
+/* a management frame to the AP */
+int QwxBackend::sendMgmt(uint16_t fc, const uint8_t *body, uint32_t len)
+{
+	uint8_t f[512];
+	if (24 + len > sizeof f)
+		return kWiFiErrInval;
+	wle16(f, fc);
+	wle16(f + 2, 0);
+	memcpy(f + 4, cur.r.bssid, 6);
+	memcpy(f + 10, mac, 6);
+	memcpy(f + 16, cur.r.bssid, 6);
+	wle16(f + 22, (uint16_t)((mgmtSeq++ & 0xfff) << 4));
+	memcpy(f + 24, body, len);
+	lock();
+	int r = qwx_card_tx_mgmt(card, f, 24 + len);
+	unlock();
+	return wifiErr(r);
+}
+
+int QwxBackend::sendAssoc(const WiFiJoinParams &p)
+{
+	uint8_t body[400];
+	uint32_t o = 0;
+	uint16_t cap = (uint16_t)(0x0001 | (cur.r.capability & 0x0420) | ((p.security != kWiFiSecOpen) ? 0x0010 : 0));
+	wle16(body, cap);
+	wle16(body + 2, 10);                     /* listen interval */
+	o = 4;
+	body[o++] = 0; body[o++] = cur.r.ssidLen;
+	memcpy(body + o, cur.r.ssid, cur.r.ssidLen); o += cur.r.ssidLen;
+	if (cur.r.channel <= 14) {
+		static const uint8_t rates[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c };
+		memcpy(body + o, rates, sizeof rates); o += sizeof rates;
+	} else {
+		static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+		memcpy(body + o, rates, sizeof rates); o += sizeof rates;
+	}
+	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
+		memcpy(body + o, wpa.ie, (size_t)wpa.ie_len); o += (uint32_t)wpa.ie_len;
+	}
+	if (p.extraIEs && p.extraIEsLen && o + p.extraIEsLen <= sizeof body) {
+		memcpy(body + o, p.extraIEs, p.extraIEsLen); o += p.extraIEsLen;
+	}
+	return sendMgmt(0x0000, body, o);
+}
+
+/* TYPEANDPAYLOAD: the ethertype and what follows it. The chip encrypts by itself once the pairwise key is in */
+int QwxBackend::sendData(const uint8_t *da, const uint8_t *typeAndPayload, size_t len)
+{
+	uint8_t hdr[24 + 6];
+	/* data, ToDS; "protected" once the pairwise key is in, as Linux marks it. Its fourth message of the first key
+	 * agreement leaves before that */
+	wle16(hdr, keysSet ? 0x4108 : 0x0108);
+	wle16(hdr + 2, 0);
+	memcpy(hdr + 4, cur.r.bssid, 6);        /* RA = the AP */
+	memcpy(hdr + 10, mac, 6);               /* TA = us (the frame's source must be us) */
+	memcpy(hdr + 16, da, 6);                /* DA */
+	wle16(hdr + 22, 0);
+	memcpy(hdr + 24, llcSnap, 6);
+	lock();
+	int r = qwx_card_tx_data(card, hdr, sizeof hdr, typeAndPayload, len);
+	if (r == ENOSPC)
+		txFull = true;                  /* qwx_glue_tx_done() clears it and the client hears of it */
+	unlock();
+	return wifiErr(r);
+}
+
+int QwxBackend::tx(const void *frame, size_t len)
+{
+	const uint8_t *eth = (const uint8_t *)frame;
+	if (len < 14 || len > 1600)
+		return kWiFiErrInval;
+	bool eapol = eth[12] == 0x88 && eth[13] == 0x8e;
+	if (!up || (linkState != kLinkUp && !(eapol && linkState == kLinkKeying)))
+		return kWiFiErrNotUp;
+	if (txQuiet) {
+		lock();
+		txFull = true;                  /* channelSwitch() takes it back */
+		unlock();
+		return kWiFiErrBusy;
+	}
+	int r = sendData(eth, eth + 12, len - 12);
+	if (r == kWiFiOK) {
+		stats.txPackets++;
+		stats.txBytes += len;
+	} else if (r != kWiFiErrBusy) {
+		stats.txErrors++;
+	}
+	return r;
+}
+
+int QwxBackend::sendEapol(const uint8_t *eapol, size_t len)
+{
+	uint8_t b[2 + 512];
+	if (len > 512)
+		return kWiFiErrInval;
+	b[0] = 0x88; b[1] = 0x8e;
+	memcpy(b + 2, eapol, len);
+	return sendData(cur.r.bssid, b, 2 + len);
+}
+
+/* ---- power ----------------------------------------------------------------------------------------------- */
+
+int QwxBackend::powerOn()
+{
+	if (up)
+		return kWiFiOK;
+	if (!card)
+		return kWiFiErrIO;
+	IOLockLock(evLock);
+	events = 0;
+	req = REQ_NONE;
+	IOLockUnlock(evLock);
+	lock();
+	pollAt = nowMs() + 5;
+	poller->setTimeoutMS(5);
+	uint64_t t0 = nowMs();
+	int r = qwx_card_up(card, userMacSet ? userMac : nullptr);
+	if (!r) {
+		memcpy(permMac, qwx_card_mac(card), 6);
+		memcpy(mac, userMacSet ? userMac : permMac, 6);
+		macDirty = false;
+		fiveGHz = qwx_card_has_5ghz(card);
+		snprintf(fwName, sizeof fwName, "%s 0x%08x", qwx_card_name(card), qwx_card_fwver(card));
+		txFull = txSpace = false;
+	}
+	unlock();
+	if (r) {
+		LOG("the Qualcomm card did not start (%d)", r);
+		return r == EWOULDBLOCK ? kWiFiErrTimeout : kWiFiErrIO;
+	}
+	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
+	    irq ? "MSI" : "no MSI", irqs, pollFinds);
+	up = true;
+	return kWiFiOK;
+}
+
+void QwxBackend::powerOff()
+{
+	if (!up)
+		return;
+	/* no new work for the control thread; let a scan or join in progress finish against a live device */
+	up = false;
+	__sync_synchronize();
+	if (scanning) {
+		lock();
+		qwx_card_scan_abort(card);
+		unlock();
+	}
+	for (int i = 0; i < 1500 && ctlBusy; i++)
+		IOSleep(10);
+	if (ctlBusy)
+		LOG("power off: the control thread is still busy");
+	if (linkState != kLinkDown)
+		doDisconnect(3 /* leaving */, true);
+	lock();
+	qwx_card_down(card);
+	unlock();
+	poller->cancelTimeout();
+	LOG("off: %u interrupts, %u times work found by polling", irqs, pollFinds);
+	scanning = keysSet = false;
+}
+
+void QwxBackend::getCapabilities(WiFiCapabilities *c) const
+{
+	bzero(c, sizeof *c);
+	memcpy(c->mac, mac, 6);
+	c->bands = (uint8_t)((1 << kWiFiBand2GHz) | (fiveGHz ? 1 << kWiFiBand5GHz : 0));
+	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
+	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
+	c->maxScanSSIDs = 1;
+	strlcpy(c->chip, pci->configRead16(kIOPCIConfigDeviceID) == 0x1101 ? "Qualcomm QCA6390 Wi-Fi 6" :
+	    "Qualcomm WCN6855 Wi-Fi 6E", sizeof c->chip);
+	strlcpy(c->firmware, fwName, sizeof c->firmware);
+}
+
+/* a changed station address needs a new virtual interface in the firmware, and qwx makes that at start only */
+int QwxBackend::restartIfNeeded()
+{
+	if (!macDirty)
+		return 0;
+	LOG("restarting the firmware with the new station address");
+	lock();
+	qwx_card_down(card);
+	int r = qwx_card_up(card, userMacSet ? userMac : nullptr);
+	unlock();
+	if (r)
+		post(EV_FW_ERROR);
+	else
+		macDirty = false;
+	return wifiErr(r);
+}
+
+/* ---- scan, join, leave (the control thread) -------------------------------------------------------------- */
+
+int QwxBackend::doScan(const WiFiScanRequest &q)
+{
+	uint8_t chans[kWiFiMaxScanChannels];
+	int n = 0;
+	int r = restartIfNeeded();
+	if (r)
+		return r;
+	lock();
+	for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
+		if (qwx_card_channel_ok(card, q.channels[i]))
+			chans[n++] = q.channels[i];
+	unlock();
+	if (q.nChannels && n == 0)
+		return kWiFiOK;                 /* only channels that are not allowed here */
+	clearEvents(EV_SCAN_DONE);
+	scanning = true;
+	lock();
+	r = qwx_card_scan(card, q.ssid, q.ssidLen, chans, n, q.passive);
+	unlock();
+	if (r) {
+		scanning = false;
+		LOG("scan refused (%d)", r);
+		return wifiErr(r);
+	}
+	uint32_t got = waitEvents(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT, kScanMs);
+	if (got & (EV_FW_ERROR | EV_QUIT))
+		post(got & (EV_FW_ERROR | EV_QUIT));
+	if (!(got & EV_SCAN_DONE)) {
+		lock();
+		qwx_card_scan_abort(card);
+		unlock();
+	}
+	scanning = false;
+	return got & EV_SCAN_DONE ? kWiFiOK : got ? kWiFiErrIO : kWiFiErrTimeout;
+}
+
+const Bss *QwxBackend::findBss(const WiFiJoinParams &p)
+{
+	const Bss *best = nullptr;
+	for (const Bss &b : bss) {
+		if (!b.valid || b.r.ssidLen != p.ssidLen || memcmp(b.r.ssid, p.ssid, p.ssidLen))
+			continue;
+		if (nowMs() - b.seenAt > kBssMaxAgeMs)
+			continue;
+		if (memcmp(p.bssid, zeroMac, 6) && memcmp(p.bssid, b.r.bssid, 6))
+			continue;
+		if (!best || b.r.rssi > best->r.rssi)
+			best = &b;
+	}
+	return best;
+}
+
+void QwxBackend::setLink(uint32_t state, int reason)
+{
+	if (linkState == state)
+		return;
+	linkState = state;
+	if (state == kLinkKeying)
+		keyingSince = nowMs();
+	client->wifiLinkChanged(state, reason);
+}
+
+int QwxBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
+{
+	if (len != 16 || idx > 3)
+		return kWiFiErrInval;
+	/* the key in use, handed over again (a repeated message 3 and a supplicant that falls for it): installing it would
+	 * start the packet numbers over, so it stays as it is */
+	KeyInUse &have = inUse[pairwise ? 4 : idx];
+	if (have.set && !memcmp(have.key, key, 16))
+		return kWiFiOK;
+	if (pairwise) {
+		joinEpoch++;
+	} else {
+		gtkStart[idx] = rsc ? anx_ccmp_pn_le(rsc) : 0;
+		__sync_synchronize();
+		gtkEpoch[idx]++;
+	}
+	lock();
+	int r = qwx_card_key(card, pairwise, idx, key, (uint8_t)len);
+	unlock();
+	if (r) {
+		LOG("%s key %u not installed (%d)", pairwise ? "pairwise" : "group", idx, r);
+		return kWiFiErrIO;
+	}
+	memcpy(have.key, key, 16);
+	have.set = true;
+	return kWiFiOK;
+}
+
+int QwxBackend::doJoin(const WiFiJoinParams &p)
+{
+	if (linkState != kLinkDown)
+		doDisconnect(3 /* leaving */, true);
+	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
+		return kWiFiErrUnsupported;
+	int r = restartIfNeeded();
+	if (r)
+		return r;
+	const Bss *b = findBss(p);
+	if (!b) {
+		WiFiScanRequest q;
+		bzero(&q, sizeof q);
+		memcpy(q.ssid, p.ssid, p.ssidLen);
+		q.ssidLen = p.ssidLen;
+		if (p.channel) { q.nChannels = 1; q.channels[0] = p.channel; }
+		client->wifiScanDone(doScan(q));
+		b = findBss(p);
+	}
+	if (!b) {
+		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		return kWiFiErrNotFound;
+	}
+	cur = *b;
+	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	keysSet = false;
+	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
+		memcpy(wpa.spa, mac, 6);
+		if (p.hasPMK) {
+			memcpy(wpa.pmk, p.pmk, 32);
+		} else if (anx_wpa_pmk_from_passphrase(wpa.pmk, p.passphrase, p.ssid, p.ssidLen)) {
+			LOG("join: the passphrase must be 8 to 63 characters");
+			return kWiFiErrInval;
+		}
+		read_random(wpa.snonce, sizeof wpa.snonce);
+		anx_wpa_default_ie(&wpa);
+		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
+	}
+	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
+	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
+	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+
+	/* what the firmware wants to know of the AP: its legacy rates come from its two rates elements */
+	struct qwx_join j;
+	bzero(&j, sizeof j);
+	memcpy(j.bssid, cur.r.bssid, 6);
+	j.channel = cur.r.channel;
+	j.beacon_interval = cur.r.beaconInterval;
+	j.capinfo = cur.r.capability;
+	j.rsn = p.security != kWiFiSecOpen;
+	for (uint32_t i = 0; i + 2 <= cur.r.iesLen && i + 2 + cur.ies[i + 1] <= cur.r.iesLen; i += 2 + cur.ies[i + 1])
+		if (cur.ies[i] == 1 || cur.ies[i] == 50)
+			for (uint32_t k = 0; k < cur.ies[i + 1] && j.nrates < sizeof j.rates; k++) {
+				uint8_t v = cur.ies[i + 2 + k] & 0x7f;
+				/* (a membership selector, 122-127, is no rate) */
+				if (v <= 108)
+					j.rates[j.nrates++] = cur.ies[i + 2 + k];
+			}
+	struct anx_bss_params says;
+	anx_bss_params_parse(&says, cur.ies, cur.r.iesLen, cur.r.capability, cur.r.channel);
+	j.bss = bssWants(says);
+	cur.r.ies = nullptr;
+
+	assocDone = false;
+	joinEpoch++;
+	bzero(inUse, sizeof inUse);
+	IOLockLock(evLock);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_BEACON_MISS);
+	earlyEapolLen = 0;
+	heard = says;
+	csaAt = 0;
+	IOLockUnlock(evLock);
+	txQuiet = false;
+	setLink(kLinkAssociating, 0);
+
+	lock();
+	qwx_card_reg_update(card);
+	r = qwx_card_auth(card, &j);
+	unlock();
+	if (r) {
+		LOG("join: the firmware refused the channel or the peer (%d)", r);
+		doDisconnect(1, false);
+		return wifiErr(r);
+	}
+
+	/* authentication: open system */
+	bool ok = false;
+	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+		static const uint8_t open[6] = { 0, 0, 1, 0, 0, 0 };    /* algorithm 0, transaction 1, status 0 */
+		sendMgmt(0x00b0, open, sizeof open);
+		if (waitEvents(EV_AUTH, 400) & EV_AUTH) {
+			IOLockLock(evLock);
+			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
+			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
+			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 28) : 0xffff;
+			IOLockUnlock(evLock);
+			if (alg != 0 || trans != 2 || st != 0) {
+				LOG("authentication refused (algorithm %u, status %u)", alg, st);
+				doDisconnect(1, false);
+				return kWiFiErrAuth;
+			}
+			ok = true;
+		}
+	}
+	if (!ok) {
+		LOG("authentication timed out");
+		forgetBss(cur.r.bssid);
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
+	}
+	LOG("authenticated");
+	lock();
+	r = qwx_card_assoc(card);
+	unlock();
+	if (r) {
+		doDisconnect(1, false);
+		return wifiErr(r);
+	}
+	ok = false;
+	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+		sendAssoc(p);
+		if (waitEvents(EV_ASSOC, 400) & EV_ASSOC) {
+			IOLockLock(evLock);
+			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
+			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
+			IOLockUnlock(evLock);
+			if (st != 0) {
+				LOG("association refused (status %u)", st);
+				doDisconnect(1, false);
+				return kWiFiErrAuth;
+			}
+			ok = true;
+		}
+	}
+	if (!ok) {
+		LOG("association timed out");
+		forgetBss(cur.r.bssid);
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
+	}
+	LOG("associated, AID %u", aid);
+	assocDone = true;
+	lock();
+	r = qwx_card_run(card, aid);
+	unlock();
+	if (r) {
+		LOG("join: the firmware did not take the association (%d)", r);
+		doDisconnect(1, true);
+		return wifiErr(r);
+	}
+	if (p.security == kWiFiSecOpen) {
+		setLink(kLinkUp, 0);
+		LOG("link up (open network), %u interrupts", irqs);
+		return kWiFiOK;
+	}
+	setLink(kLinkKeying, 0);
+	if (externalSupplicant) {
+		/* the front end runs the handshake and calls setKey(); message 1 may be here already */
+		uint8_t first[sizeof earlyEapol];
+		IOLockLock(evLock);
+		uint32_t n = earlyEapolLen;
+		if (n)
+			memcpy(first, earlyEapol, n);
+		earlyEapolLen = 0;
+		IOLockUnlock(evLock);
+		if (n) {
+			stats.rxPackets++;
+			stats.rxBytes += n;
+			client->wifiRxPacket(first, n);
+		}
+		return kWiFiOK;
+	}
+
+	/* the 4-way handshake */
+	/* (as long as wpa_supplicant gives it: an AP says each of its messages again for three seconds or more) */
+	uint64_t deadline = nowMs() + kKeyingMs;
+	while (nowMs() < deadline && !wpa.done) {
+		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_FW_ERROR | EV_QUIT, 500);
+		if (got & (EV_FW_ERROR | EV_QUIT)) {
+			post(got & (EV_FW_ERROR | EV_QUIT));
+			doDisconnect(1, false);
+			return kWiFiErrIO;
+		}
+		if (got & EV_DEAUTH) {
+			doDisconnect(deauthReason, false);
+			return kWiFiErrAuth;
+		}
+		if (!(got & EV_EAPOL))
+			continue;
+		uint8_t in[512], out[256];
+		size_t inLen, outLen = 0;
+		IOLockLock(evLock);
+		inLen = eapolLen;
+		memcpy(in, eapolFrame, inLen);
+		IOLockUnlock(evLock);
+		int ev = anx_wpa_input(&wpa, in, inLen, out, &outLen);
+		LOG("EAPOL-Key from the AP (%zu bytes): events 0x%x", inLen, ev);
+		if (ev & ANX_WPA_EV_BAD_MIC) {
+			LOG("4-way handshake: MIC check failed (wrong password?)");
+			doDisconnect(15 /* 4-way handshake timeout */, true);
+			return kWiFiErrAuth;
+		}
+		if (ev & ANX_WPA_EV_BAD_IE) {
+			LOG("4-way handshake: message 3 does not repeat the RSN element of the AP's beacon: refused");
+			doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
+			return kWiFiErrAuth;
+		}
+		if (ev & ANX_WPA_EV_SEND)
+			sendEapol(out, outLen);
+		/* (installing the pairwise key waits until message 4 has left) */
+		if (((ev & ANX_WPA_EV_INSTALL_PTK) && installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr)) ||
+		    ((ev & ANX_WPA_EV_INSTALL_GTK) &&
+		    installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc))) {
+			doDisconnect(1, true);
+			return kWiFiErrIO;
+		}
+	}
+	if (!wpa.done) {
+		LOG("4-way handshake timed out");
+		doDisconnect(15, true);
+		return kWiFiErrTimeout;
+	}
+	keysSet = true;
+	setLink(kLinkUp, 0);
+	LOG("link up (WPA2-PSK, CCMP keys in the firmware), %u interrupts", irqs);
+	return kWiFiOK;
+}
+
+int QwxBackend::setKey(const WiFiKey &k)
+{
+	if (!up || linkState < kLinkKeying)
+		return kWiFiErrNotUp;
+	if (k.cipher != kCipherCCMP)
+		return kWiFiErrUnsupported;
+	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
+	if (!r && k.pairwise) {
+		keysSet = true;
+		setLink(kLinkUp, 0);
+	}
+	return r;
+}
+
+void QwxBackend::doDisconnect(uint16_t reason, bool sendDeauth)
+{
+	assocDone = false;
+	if (sendDeauth && linkState != kLinkDown) {
+		uint8_t body[2];
+		wle16(body, reason);
+		sendMgmt(0x00c0, body, 2);
+		IOSleep(20);
+	}
+	lock();
+	qwx_card_leave(card);
+	unlock();
+	keysSet = txQuiet = false;
+	csaAt = 0;
+	bzero(inUse, sizeof inUse);
+	setLink(kLinkDown, reason);
+}
+
+/* The announced channel switch is due: go along when the new channel is one we may use in the same band, else leave,
+ * and the front end joins again */
+void QwxBackend::channelSwitch()
+{
+	IOLockLock(evLock);
+	uint8_t ch = csaChannel;
+	csaAt = 0;
+	IOLockUnlock(evLock);
+	if (linkState == kLinkUp && ch != cur.r.channel) {
+		int r = EINVAL;
+		if ((ch <= 14) == (cur.r.channel <= 14)) {
+			lock();
+			r = qwx_card_switch(card, ch);
+			unlock();
+		}
+		if (r == 0) {
+			LOG("followed the AP from channel %u to %u", cur.r.channel, ch);
+			cur.r.channel = ch;
+			for (auto &b : bss)
+				if (b.valid && !memcmp(b.r.bssid, cur.r.bssid, 6))
+					b.r.channel = ch;
+		} else {
+			LOG("the AP goes to channel %u, where we cannot follow (%d): leaving", ch, r);
+			forgetBss(cur.r.bssid);
+			doDisconnect(4 /* inactivity */, !txQuiet);
+		}
+	}
+	txQuiet = false;
+	lock();
+	bool space = txFull;
+	txFull = false;
+	unlock();
+	if (space)
+		client->wifiTxSpace();
+}
+
+/* The firmware has missed the AP's beacons (it does not hand them up while associated): ask the AP, as OpenBSD's and
+ * Linux's drivers do, and leave when it does not answer */
+void QwxBackend::checkAp()
+{
+	uint8_t body[2 + kWiFiMaxSSID + 10];
+	uint32_t o = 0;
+	body[o++] = 0; body[o++] = cur.r.ssidLen;
+	memcpy(body + o, cur.r.ssid, cur.r.ssidLen); o += cur.r.ssidLen;
+	static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+	memcpy(body + o, rates, sizeof rates); o += sizeof rates;
+	clearEvents(EV_AP_SEEN);
+	for (int i = 0; i < 3; i++) {
+		sendMgmt(0x0040, body, o);
+		if (waitEvents(EV_AP_SEEN, 300) & EV_AP_SEEN)
+			return;
+	}
+	LOG("the AP sends no beacons and does not answer: link lost");
+	forgetBss(cur.r.bssid);
+	doDisconnect(4 /* inactivity */, false);
+}
+
+/* EAPOL while the link is up: the AP's group key handshake, or a new 4-way handshake. The answers go out under the
+ * pairwise key in place */
+void QwxBackend::rekey()
+{
+	uint8_t in[512], out[256];
+	size_t inLen, outLen = 0;
+	IOLockLock(evLock);
+	inLen = eapolLen;
+	memcpy(in, eapolFrame, inLen);
+	IOLockUnlock(evLock);
+	/* message 1 of a pairwise rekey needs a fresh SNonce (IEEE 802.11 12.7.6.2), a repeat of it the same one */
+	if (anx_wpa_wants_snonce(&wpa, in, inLen))
+		read_random(wpa.snonce, sizeof wpa.snonce);
+	int ev = anx_wpa_input(&wpa, in, inLen, out, &outLen);
+	LOG("EAPOL-Key from the AP while up (%zu bytes): events 0x%x", inLen, ev);
+	if (ev & ANX_WPA_EV_BAD_IE) {
+		LOG("message 3 does not repeat the RSN element of the AP's beacon: leaving");
+		doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
+		return;
+	}
+	if (ev & ANX_WPA_EV_SEND)
+		sendEapol(out, outLen);
+	if (ev & ANX_WPA_EV_INSTALL_PTK)
+		LOG("pairwise rekey: %s", installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr) ? "failed" : "done");
+	if (ev & ANX_WPA_EV_INSTALL_GTK)
+		LOG("group key %d from the AP: %s", wpa.gtk_idx, installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk,
+		    (uint32_t)wpa.gtk_len, wpa.gtk_rsc) ? "not installed" : "installed");
+}
+
+void QwxBackend::ctlLoop()
+{
+	while (!quitting) {
+		uint64_t sw = csaAt, t = nowMs();
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
+		    EV_BSS, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
+		if (quitting || (got & EV_QUIT))
+			break;
+		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
+		ctlBusy = true;
+		__sync_synchronize();
+		if (!up) {
+			ctlBusy = false;
+			continue;
+		}
+		if (got & EV_FW_ERROR) {
+			LOG("firmware error: the device is stopped");
+			up = false;
+			scanning = keysSet = assocDone = txQuiet = false;
+			csaAt = 0;
+			lock();
+			qwx_card_dead(card);
+			qwx_card_down(card);
+			unlock();
+			if (linkState != kLinkDown)
+				setLink(kLinkDown, kWiFiErrIO);
+			ctlBusy = false;
+			client->wifiFatalError(kWiFiErrIO);
+			continue;
+		}
+		if ((got & EV_DEAUTH) && linkState != kLinkDown)
+			doDisconnect(deauthReason, false);
+		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
+			rekey();
+		if (csaAt && nowMs() >= csaAt)
+			channelSwitch();
+		if ((got & EV_BSS) && linkState == kLinkUp) {
+			IOLockLock(evLock);
+			struct qwx_bss_params want = bssWants(heard);
+			IOLockUnlock(evLock);
+			lock();
+			qwx_card_bss(card, &want);
+			unlock();
+		}
+		if (got & EV_REG) {
+			lock();
+			qwx_card_reg_update(card);
+			bool ok = linkState == kLinkDown || qwx_card_channel_ok(card, cur.r.channel);
+			unlock();
+			if (!ok) {
+				LOG("channel %u is not allowed in this country: leaving", cur.r.channel);
+				doDisconnect(3 /* leaving */, true);
+			}
+		}
+		if ((got & EV_BEACON_MISS) && linkState == kLinkUp)
+			checkAp();
+		if (linkState == kLinkKeying && externalSupplicant && nowMs() - keyingSince > kExtKeyingMs) {
+			LOG("external supplicant: no pairwise key after %u ms", (unsigned)kExtKeyingMs);
+			doDisconnect(15 /* 4-way handshake timeout */, true);
+			client->wifiLinkChanged(kLinkDown, kWiFiErrTimeout);
+		}
+		if (!(got & EV_REQUEST)) {
+			ctlBusy = false;
+			continue;
+		}
+		IOLockLock(evLock);
+		Req r = req;
+		req = REQ_NONE;
+		WiFiScanRequest sq = scanReq;
+		WiFiJoinParams jp = joinReq;
+		uint8_t jpIEs[sizeof joinIEs];
+		if (jp.extraIEs) {
+			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
+			jp.extraIEs = jpIEs;
+		}
+		uint16_t reason = discReason;
+		IOLockUnlock(evLock);
+		switch (r) {
+		case REQ_SCAN:
+			client->wifiScanDone(doScan(sq));
+			break;
+		case REQ_JOIN: {
+			int e = doJoin(jp);
+			if (e && linkState != kLinkDown)
+				setLink(kLinkDown, e);
+			else if (e)
+				client->wifiLinkChanged(kLinkDown, e);
+			break;
+		}
+		case REQ_DISCONNECT:
+			doDisconnect(reason, true);
+			break;
+		default:
+			break;
+		}
+		ctlBusy = false;
+	}
+}
+
+/* ---- the front end's requests ---------------------------------------------------------------------------- */
+
+int QwxBackend::startScan(const WiFiScanRequest &q)
+{
+	if (!up) return kWiFiErrNotUp;
+	if (q.ssidLen > kWiFiMaxSSID) return kWiFiErrInval;
+	IOLockLock(evLock);
+	if (req != REQ_NONE || scanning) { IOLockUnlock(evLock); return kWiFiErrBusy; }
+	scanReq = q;
+	req = REQ_SCAN;
+	events |= EV_REQUEST;
+	IOLockWakeup(evLock, &events, false);
+	IOLockUnlock(evLock);
+	return kWiFiOK;
+}
+
+int QwxBackend::abortScan()
+{
+	if (!up || !scanning) return kWiFiOK;
+	lock();
+	qwx_card_scan_abort(card);
+	unlock();
+	return kWiFiOK;
+}
+
+int QwxBackend::setCountry(const char cc[2])
+{
+	bool world = cc[0] == '0' && cc[1] == '0';
+	if (!world && (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z'))
+		return kWiFiErrInval;
+	lock();
+	qwx_card_set_country(card, cc);
+	unlock();
+	post(EV_REG);                                   /* (before power on: the start sends it) */
+	return kWiFiOK;
+}
+
+int QwxBackend::setMacAddress(const uint8_t m[6])
+{
+	bool revert = !memcmp(m, zeroMac, 6);
+	if (!revert && (m[0] & 1))
+		return kWiFiErrInval;                   /* a group address */
+	IOLockLock(evLock);
+	if (req != REQ_NONE || ctlBusy || scanning || linkState != kLinkDown) {
+		IOLockUnlock(evLock);
+		return kWiFiErrBusy;
+	}
+	userMacSet = !revert;
+	if (!revert)
+		memcpy(userMac, m, 6);
+	if (memcmp(mac, revert ? permMac : userMac, 6)) {
+		memcpy(mac, revert ? permMac : userMac, 6);
+		macDirty = up;                          /* the next scan or join restarts the firmware with it */
+	}
+	IOLockUnlock(evLock);
+	LOG("station address set to %02x:%02x:%02x:%02x:%02x:%02x%s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+	    revert ? " (the card's own)" : "");
+	return kWiFiOK;
+}
+
+int QwxBackend::join(const WiFiJoinParams &p)
+{
+	if (!up) return kWiFiErrNotUp;
+	if (p.ssidLen == 0 || p.ssidLen > kWiFiMaxSSID) return kWiFiErrInval;
+	IOLockLock(evLock);
+	if (req != REQ_NONE) { IOLockUnlock(evLock); return kWiFiErrBusy; }
+	joinReq = p;
+	joinReq.extraIEs = nullptr;
+	joinReq.extraIEsLen = 0;
+	if (p.extraIEs && p.extraIEsLen) {
+		uint16_t n = p.extraIEsLen < sizeof joinIEs ? p.extraIEsLen : (uint16_t)sizeof joinIEs;
+		memcpy(joinIEs, p.extraIEs, n);
+		joinReq.extraIEs = joinIEs;
+		joinReq.extraIEsLen = n;
+	}
+	req = REQ_JOIN;
+	events |= EV_REQUEST;
+	IOLockWakeup(evLock, &events, false);
+	IOLockUnlock(evLock);
+	return kWiFiOK;
+}
+
+int QwxBackend::disconnect(uint16_t reason)
+{
+	if (!up) return kWiFiErrNotUp;
+	IOLockLock(evLock);
+	discReason = reason;
+	req = REQ_DISCONNECT;
+	events |= EV_REQUEST;
+	IOLockWakeup(evLock, &events, false);
+	IOLockUnlock(evLock);
+	return kWiFiOK;
+}
+
+void QwxBackend::getLinkInfo(WiFiLinkInfo *i) const
+{
+	bzero(i, sizeof *i);
+	i->state = linkState;
+	if (linkState == kLinkDown)
+		return;
+	memcpy(i->bssid, cur.r.bssid, 6);
+	memcpy(i->ssid, cur.r.ssid, cur.r.ssidLen);
+	i->ssidLen = cur.r.ssidLen;
+	i->channel = cur.r.channel;
+	i->band = cur.r.band;
+	int rssi = qwx_card_rssi(card);         /* (of the last acknowledgement; 0: none yet) */
+	i->rssi = rssi ? (int8_t)rssi : cur.r.rssi;
+	i->noise = -95;
+	i->aid = aid;
+	i->txRateKbps = i->rxRateKbps = (uint32_t)qwx_card_tx_rate(card);
+}
+
+} /* namespace */
+
+anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pciv, anxwifi::WiFiBackendClient *client)
+{
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, (OSObject *)pciv);
+	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x17cb)
+		return nullptr;
+	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+	if (dev != 0x1103 && dev != 0x1101) {
+		IOLog("AnathemaWiFi: 17cb:%04x is not supported (WCN6855 and QCA6390 only)\n", dev);
+		return nullptr;
+	}
+	QwxBackend *b = new QwxBackend(owner, pci, client);
+	if (b && !b->attach()) {
+		delete b;
+		b = nullptr;
+	}
+	return b;
+}

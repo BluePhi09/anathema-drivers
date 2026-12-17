@@ -1,0 +1,397 @@
+/*	$OpenBSD: amdgpio.c,v 1.12 2025/06/16 15:44:35 kettenis Exp $	*/
+/*
+ * Copyright (c) 2016 Mark Kettenis
+ * Copyright (c) 2019 James Hastings
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+/*
+ * AnathemaAMDGPIO: OpenBSD's amdgpio(4) for macOS 27 (IOKit). The GPIO
+ * controller of AMD's FCH (ACPI AMDI0030, AMD0030); on Ryzen laptops the I2C
+ * HID touchpad's interrupt is a GpioInt on it.
+ *
+ * Where OpenBSD hangs a handler on a pin with acpi_gpio's intr_establish,
+ * this driver is an IOInterruptController: a client puts the controller's
+ * InterruptControllerName (a property of this service) into its own
+ * IOInterruptControllers and { pin, GpioInt interrupt flags } (two 32-bit
+ * words) into its IOInterruptSpecifiers, then uses IOInterruptEventSource as
+ * with any interrupt. AnathemaI2CHID does so.
+ *
+ * Differences from OpenBSD, and why:
+ * - IOKit registers a handler disabled and enables it on its own, so
+ *   intr_establish's register change leaves the interrupt off; enabling is
+ *   amdgpio_intr_enable.
+ * - IOKit masks a level interrupt while its handler's work loop runs (the
+ *   I2C read cannot happen at interrupt level) and unmasks it after. That
+ *   mask is the pin's interrupt mask bit alone, so an edge that comes
+ *   meanwhile is latched and not lost; amdgpio_intr_disable clears the enable
+ *   bit too and is used for unhandled pins, as in OpenBSD.
+ * - A pin whose handler is masked is left alone in the interrupt routine
+ *   instead of being called.
+ * - Read and write of pins (acpi_gpio read_pin, write_pin) are not ported:
+ *   nothing here uses them yet.
+ */
+#include <IOKit/IOService.h>
+#include <IOKit/IOInterruptController.h>
+#include <IOKit/IOInterrupts.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include "amdgpio.h"
+
+enum { kMaxPins = 184 };
+
+class AnathemaAMDGPIO : public IOInterruptController {
+	OSDeclareDefaultStructors(AnathemaAMDGPIO)
+
+	IOMemoryMap *sc_map;
+	volatile uint8_t *sc_base;
+	IOSimpleLock *sc_lock;		/* read-modify-write of a pin's register */
+	const OSSymbol *sc_name;
+	int sc_npins;
+	bool sc_asleep;
+	uint32_t sc_flags[kMaxPins];	/* GpioInt flags of each pin's handler */
+	uint32_t sc_pin_cfg[kMaxPins];	/* saved over a sleep */
+	struct amdgpio_regs sc_regs;
+
+	uint32_t
+	read4(uint32_t off)
+	{
+		return *(volatile uint32_t *)(sc_base + off);
+	}
+	void
+	write4(uint32_t off, uint32_t v)
+	{
+		*(volatile uint32_t *)(sc_base + off) = v;
+	}
+	static uint32_t
+	read4_cb(void *c, uint32_t off)
+	{
+		return ((AnathemaAMDGPIO *)c)->read4(off);
+	}
+	static void
+	write4_cb(void *c, uint32_t off, uint32_t v)
+	{
+		((AnathemaAMDGPIO *)c)->write4(off, v);
+	}
+
+	/* reg = (reg & ~clear) | set, safe against the interrupt routine */
+	void
+	update4(int pin, uint32_t clear, uint32_t set)
+	{
+		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+		write4(pin * 4, (read4(pin * 4) & ~clear) | set);
+		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	}
+
+	/* the pin and flags a client asks for, -1 if it is no pin of ours */
+	int
+	specifier(IOService *nub, int source, uint32_t *flags)
+	{
+		OSArray *specs = OSDynamicCast(OSArray,
+		    nub->getProperty(gIOInterruptSpecifiersKey));
+		OSData *d = specs ?
+		    OSDynamicCast(OSData, specs->getObject(source)) : nullptr;
+		if (!d || d->getLength() < 4)
+			return -1;
+		const uint32_t *w = (const uint32_t *)d->getBytesNoCopy();
+		int pin = (int)w[0];
+		*flags = d->getLength() >= 8 ? w[1] : LR_GPIO_LEVEL;
+		if (pin < 0 || pin >= sc_npins || pin == AMDGPIO_NO_PIN)
+			return -1;
+		return pin;
+	}
+
+	int amdgpio_pin_intr(int pin);
+	static int
+	pin_intr_cb(void *arg, int pin)
+	{
+		return ((AnathemaAMDGPIO *)arg)->amdgpio_pin_intr(pin);
+	}
+
+	void amdgpio_save();
+	void amdgpio_restore();
+
+public:
+	bool start(IOService *provider) override;
+	IOReturn setPowerState(unsigned long state, IOService *) override;
+
+	IOReturn registerInterrupt(IOService *nub, int source, void *target,
+	    IOInterruptHandler handler, void *refCon) override;
+	IOReturn getInterruptType(IOService *nub, int source,
+	    int *interruptType) override;
+	IOInterruptAction getInterruptHandlerAddress(void) override;
+	IOReturn handleInterrupt(void *refCon, IOService *nub,
+	    int source) override;
+	bool
+	vectorCanBeShared(IOInterruptVectorNumber, IOInterruptVector *) override
+	{
+		return false;
+	}
+	void initVector(IOInterruptVectorNumber, IOInterruptVector *) override;
+	int getVectorType(IOInterruptVectorNumber, IOInterruptVector *) override;
+	void disableVectorHard(IOInterruptVectorNumber,
+	    IOInterruptVector *) override;
+	void enableVector(IOInterruptVectorNumber, IOInterruptVector *) override;
+};
+
+OSDefineMetaClassAndStructors(AnathemaAMDGPIO, IOInterruptController)
+
+bool
+AnathemaAMDGPIO::start(IOService *provider)
+{
+	IOACPIPlatformDevice *acpi =
+	    OSDynamicCast(IOACPIPlatformDevice, provider);
+	UInt32 uid;
+	char name[48];
+
+	if (!acpi || !IOService::start(provider))
+		return false;
+
+	if (acpi->evaluateInteger("_UID", &uid) != kIOReturnSuccess) {
+		IOLog("AnathemaAMDGPIO: %s: can't find uid\n",
+		    provider->getName());
+		return false;
+	}
+
+	switch (uid) {
+	case 0:
+		sc_npins = 184;
+		break;
+	default:
+		IOLog("AnathemaAMDGPIO: %s: uid %u not supported\n",
+		    provider->getName(), (unsigned)uid);
+		return false;
+	}
+
+	sc_map = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
+	if (!sc_map) {
+		IOLog("AnathemaAMDGPIO: %s: can't map registers\n",
+		    provider->getName());
+		return false;
+	}
+	sc_base = (volatile uint8_t *)sc_map->getVirtualAddress();
+	sc_regs = { read4_cb, write4_cb, this };
+
+	sc_lock = IOSimpleLockAlloc();
+	vectors = IONew(IOInterruptVector, sc_npins);
+	if (!sc_lock || !vectors)
+		return false;
+	bzero(vectors, sc_npins * sizeof(IOInterruptVector));
+	for (int i = 0; i < sc_npins; i++)
+		if (!(vectors[i].interruptLock = IOLockAlloc()))
+			return false;
+
+	/* one name per controller: a machine may have more than one */
+	snprintf(name, sizeof(name), "AnathemaAMDGPIO@%llx",
+	    provider->getRegistryEntryID());
+	sc_name = OSSymbol::withCString(name);
+	if (!sc_name)
+		return false;
+
+	if (provider->registerInterrupt(0, this,
+	    getInterruptHandlerAddress(), nullptr) != kIOReturnSuccess) {
+		IOLog("AnathemaAMDGPIO: %s: can't establish interrupt\n",
+		    provider->getName());
+		return false;
+	}
+	if (getPlatform()->registerInterruptController(
+	    const_cast<OSSymbol *>(sc_name), this) != kIOReturnSuccess) {
+		provider->unregisterInterrupt(0);
+		return false;
+	}
+	setProperty("InterruptControllerName", const_cast<OSSymbol *>(sc_name));
+	provider->enableInterrupt(0);
+
+	static IOPMPowerState states[2] = {
+		{kIOPMPowerStateVersion1, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn,
+		    kIOPMPowerOn},
+	};
+	PMinit();
+	provider->joinPMtree(this);
+	registerPowerDriver(this, states, 2);
+	makeUsable();
+
+	IOLog("AnathemaAMDGPIO: %s uid %u addr 0x%llx/0x%llx, %d pins\n",
+	    provider->getName(), (unsigned)uid,
+	    (unsigned long long)sc_map->getPhysicalAddress(),
+	    (unsigned long long)sc_map->getLength(), sc_npins);
+	registerService();
+	return true;
+}
+
+/* amdgpio_activate: DVACT_SUSPEND and DVACT_RESUME */
+IOReturn
+AnathemaAMDGPIO::setPowerState(unsigned long state, IOService *)
+{
+	if (!state && !sc_asleep) {
+		amdgpio_save();
+		sc_asleep = true;
+	} else if (state && sc_asleep) {
+		amdgpio_restore();
+		sc_asleep = false;
+	}
+	return IOPMAckImplied;
+}
+
+void
+AnathemaAMDGPIO::amdgpio_save()
+{
+	int pin;
+
+	for (pin = 0; pin < sc_npins; pin++)
+		if (pin != AMDGPIO_NO_PIN)
+			sc_pin_cfg[pin] = read4(pin * 4);
+}
+
+void
+AnathemaAMDGPIO::amdgpio_restore()
+{
+	int pin;
+
+	for (pin = 0; pin < sc_npins; pin++) {
+		if (pin == AMDGPIO_NO_PIN || !vectors[pin].interruptRegistered)
+			continue;
+		write4(pin * 4, sc_pin_cfg[pin]);
+	}
+}
+
+IOReturn
+AnathemaAMDGPIO::registerInterrupt(IOService *nub, int source, void *target,
+    IOInterruptHandler handler, void *refCon)
+{
+	uint32_t flags;
+	int pin = specifier(nub, source, &flags);
+
+	if (pin < 0)
+		return kIOReturnBadArgument;
+	sc_flags[pin] = flags;
+	IOReturn r = IOInterruptController::registerInterrupt(nub, source,
+	    target, handler, refCon);
+	IOLog("AnathemaAMDGPIO: pin %d (%s, %s) for %s: 0x%x\n", pin,
+	    (flags & LR_GPIO_MODE) ? "edge" : "level",
+	    (flags & LR_GPIO_POLARITY) == LR_GPIO_ACTLO ? "active low" :
+	    (flags & LR_GPIO_POLARITY) == LR_GPIO_ACTBOTH ? "both" :
+	    "active high", nub->getName(), r);
+	return r;
+}
+
+/* asked before the handler is registered, so from the specifier itself */
+IOReturn
+AnathemaAMDGPIO::getInterruptType(IOService *nub, int source,
+    int *interruptType)
+{
+	uint32_t flags;
+
+	if (!interruptType || specifier(nub, source, &flags) < 0)
+		return kIOReturnBadArgument;
+	*interruptType = (flags & LR_GPIO_MODE) ? kIOInterruptTypeEdge :
+	    kIOInterruptTypeLevel;
+	return kIOReturnSuccess;
+}
+
+int
+AnathemaAMDGPIO::getVectorType(IOInterruptVectorNumber pin,
+    IOInterruptVector *)
+{
+	return (sc_flags[pin] & LR_GPIO_MODE) ? kIOInterruptTypeEdge :
+	    kIOInterruptTypeLevel;
+}
+
+/* amdgpio_intr_establish, without enabling the interrupt */
+void
+AnathemaAMDGPIO::initVector(IOInterruptVectorNumber pin, IOInterruptVector *)
+{
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+	write4(pin * 4, amdgpio_intr_conf(read4(pin * 4), sc_flags[pin]));
+	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+}
+
+/* amdgpio_intr_enable */
+void
+AnathemaAMDGPIO::enableVector(IOInterruptVectorNumber pin,
+    IOInterruptVector *)
+{
+	update4(pin, 0, AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN);
+}
+
+/* masked only: the pin keeps latching edges meanwhile */
+void
+AnathemaAMDGPIO::disableVectorHard(IOInterruptVectorNumber pin,
+    IOInterruptVector *)
+{
+	update4(pin, AMDGPIO_CONF_INT_MASK, 0);
+}
+
+int
+AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
+{
+	IOInterruptVector *vector = &vectors[pin];
+	uint32_t reg;
+	int rc = 0;
+
+	reg = read4(pin * 4);
+	if (!(reg & AMDGPIO_CONF_INT_STS))
+		return 0;
+
+	if (vector->interruptRegistered) {
+		if (!(reg & AMDGPIO_CONF_INT_MASK))
+			return 0;	/* masked: enableVector brings it back */
+		vector->interruptActive = 1;
+		if (!vector->interruptDisabledSoft) {
+			vector->handler(vector->target, vector->refCon,
+			    vector->nub, vector->source);
+			/*
+			 * IOInterruptEventSource disables a level interrupt
+			 * until its work loop has run: it would come back at
+			 * once if left unmasked.
+			 */
+			if (vector->interruptDisabledSoft &&
+			    !(sc_flags[pin] & LR_GPIO_MODE)) {
+				vector->interruptDisabledHard = 1;
+				disableVectorHard(pin, vector);
+			}
+		} else {
+			vector->interruptDisabledHard = 1;
+			disableVectorHard(pin, vector);
+		}
+		vector->interruptActive = 0;
+
+		/* Clear interrupt */
+		update4(pin, 0, 0);
+		rc = 1;
+	} else {
+		/* Mask unhandled interrupt */
+		update4(pin, AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN, 0);
+	}
+
+	return rc;
+}
+
+IOInterruptAction
+AnathemaAMDGPIO::getInterruptHandlerAddress(void)
+{
+	return OSMemberFunctionCast(IOInterruptAction, this,
+	    &AnathemaAMDGPIO::handleInterrupt);
+}
+
+/* amdgpio_intr, at interrupt level: the controller's line is shared */
+IOReturn
+AnathemaAMDGPIO::handleInterrupt(void *, IOService *, int)
+{
+	amdgpio_intr(&sc_regs, sc_npins, pin_intr_cb, this);
+	return kIOReturnSuccess;
+}

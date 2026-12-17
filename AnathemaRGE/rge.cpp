@@ -1,0 +1,2248 @@
+/*	$OpenBSD: if_rge.c,v 1.52 2026/12/10 08:57:53 kevlo Exp $	*/
+
+/*
+ * Copyright (c) 2019, 2020, 2023-2026
+ *	Kevin Lo <kevlo@openbsd.org>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+/*
+ * AnathemaRGE: OpenBSD's sys/dev/pci/if_rge.c at the revision above, ported to macOS 27's kernel, for the RTL8125
+ * family (RTL8125A, RTL8125B, RTL8125D: MAC_R25, MAC_R25B, MAC_R25D_1/2) and the RTL8126 (MAC_R26_1/2: its own
+ * functions are in rge_r26.cpp, its branches of the shared ones are here as in if_rge.c). The chip handling
+ * (reset, OOB exit, MAC and PHY microcode, EPHY and PHY configuration, init, stop, filters, interrupt moderation
+ * with the timer,
+ * descriptor handling, media) follows if_rge.c function by function; the first half of this file is if_rge.c's
+ * text with only the 8127 branches taken out. What changed:
+ *  - mbufs and bus_dma maps: every ring slot owns a fixed 2 KB DMA buffer; frames are copied into it for transmit
+ *    (by the IOKit side) and out of it on receive (sc_input). One descriptor per frame, 32-byte descriptors
+ *    (rge(4)'s "v1" format for these chips; the RTL8126 uses rge(4)'s 16-byte "v2" format, RGE_FLAG_DESCV2, in
+ *    the same DMA blocks), 256-entry rings.
+ *  - the firmware file (rge_loadfirmware) is replaced by tables compiled in: rge_fw.h, which fetch_firmware.py
+ *    makes at build time from OpenBSD's rgemcode.h (Realtek's data, pinned revision and hash, never committed).
+ *  - ifnet/ifqueue/ifmedia/kstat/timeout calls become fields and callbacks in struct rge_softc that
+ *    AnathemaRGE.cpp services; locking is IOKit's work loop, so the spl/barrier calls are gone.
+ *  - no TSO, no transmit checksum offload, no RSS or multiple queues, no wake-on-LAN, no SFP (8127ATF).
+ */
+
+#include <IOKit/IOLib.h>
+#include <libkern/OSByteOrder.h>
+#include <string.h>
+#include "rge_var.h"
+#include "rge_fw.h"
+
+#define DELAY(us)		IODelay(us)
+#define printf			IOLog
+#define nitems(a)		(sizeof(a) / sizeof((a)[0]))
+#ifndef MIN
+#define MIN(a, b)		((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b)		((a) > (b) ? (a) : (b))
+#endif
+#define htole16(x)		OSSwapHostToLittleInt16(x)
+#define htole32(x)		OSSwapHostToLittleInt32(x)
+#define htole64(x)		OSSwapHostToLittleInt64(x)
+#define letoh16(x)		OSSwapLittleToHostInt16(x)
+#define letoh32(x)		OSSwapLittleToHostInt32(x)
+#define swap32(x)		OSSwapInt32(x)
+#define swap16(x)		OSSwapInt16(x)
+#define ETIMEDOUT		60
+#define ENXIO			6
+
+int		rge_reset(struct rge_softc *);
+int		rge_chipinit(struct rge_softc *);
+void		rge_set_phy_power(struct rge_softc *, int);
+void		rge_mac_config_mcu(struct rge_softc *, enum rge_mac_type);
+void		rge_ephy_config(struct rge_softc *);
+void		rge_ephy_config_mac_r25(struct rge_softc *);
+void		rge_ephy_config_mac_r25b(struct rge_softc *);
+int		rge_phy_config(struct rge_softc *);
+void		rge_phy_config_mac_r25(struct rge_softc *);
+void		rge_phy_config_mac_r25b(struct rge_softc *);
+void		rge_phy_config_mac_r25d_1(struct rge_softc *);
+void		rge_phy_config_mac_r25d_2(struct rge_softc *);
+void		rge_phy_config_mcu(struct rge_softc *, uint16_t);
+void		rge_set_macaddr(struct rge_softc *, const uint8_t *);
+void		rge_get_macaddr(struct rge_softc *, uint8_t *);
+void		rge_hw_init(struct rge_softc *);
+int		rge_hw_reset(struct rge_softc *);
+void		rge_disable_phy_ocp_pwrsave(struct rge_softc *);
+void		rge_patch_phy_mcu(struct rge_softc *, int);
+void		rge_config_imtype(struct rge_softc *, int);
+void		rge_disable_aspm_clkreq(struct rge_softc *);
+void		rge_disable_hw_im(struct rge_softc *);
+void		rge_disable_sim_im(struct rge_softc *);
+void		rge_setup_sim_im(struct rge_softc *);
+void		rge_setup_intr(struct rge_softc *, int);
+void		rge_switch_mcu_ram_page(struct rge_softc *, int);
+int		rge_exit_oob(struct rge_softc *);
+void		rge_write_csi(struct rge_softc *, uint32_t, uint32_t);
+uint32_t	rge_read_csi(struct rge_softc *, uint32_t);
+void		rge_write_mac_ocp(struct rge_softc *, uint16_t, uint16_t);
+uint16_t	rge_read_mac_ocp(struct rge_softc *, uint16_t);
+void		rge_write_ephy(struct rge_softc *, uint16_t, uint16_t);
+uint16_t	rge_read_ephy(struct rge_softc *, uint16_t);
+void		rge_write_phy(struct rge_softc *, uint16_t, uint16_t, uint16_t);
+uint16_t	rge_read_phy(struct rge_softc *, uint16_t, uint16_t);
+void		rge_write_phy_ocp(struct rge_softc *, uint16_t, uint16_t);
+uint16_t	rge_read_phy_ocp(struct rge_softc *, uint16_t);
+int		rge_rxstatus_mask(struct rge_softc *, int);
+/* rge_r26.cpp */
+uint16_t	rge_get_rx_fifo_empty_r26(struct rge_softc *);
+uint16_t	rge_get_rx_fifo_full_r26(struct rge_softc *);
+void		rge_mac_config_ext_mcu(struct rge_softc *, enum rge_mac_type);
+void		rge_phy_config_mac_r26_1(struct rge_softc *);
+void		rge_phy_config_mac_r26_2(struct rge_softc *);
+
+/* MII registers rge(4) touches (OpenBSD dev/mii/mii.h) */
+#define MII_BMCR		0x00
+#define MII_ANAR		0x04
+#define MII_100T2CR		0x09
+#define BMCR_RESET		0x8000
+#define BMCR_AUTOEN		0x1000
+#define BMCR_PDOWN		0x0800
+#define BMCR_STARTNEG		0x0200
+#define ANAR_10			0x0020
+#define ANAR_10_FD		0x0040
+#define ANAR_TX			0x0080
+#define ANAR_TX_FD		0x0100
+#define ANAR_FC			0x0400
+#define ANAR_PAUSE_ASYM		0x0800
+#define GTCR_ADV_1000THDX	0x0100
+#define GTCR_ADV_1000TFDX	0x0200
+
+/* ---- if_rge.c, chip handling ---- */
+
+
+int
+rge_reset(struct rge_softc *sc)
+{
+	int i;
+
+	RGE_CLRBIT_4(sc, RGE_RXCFG, RGE_RXCFG_ALLPHYS | RGE_RXCFG_INDIV |
+	    RGE_RXCFG_MULTI | RGE_RXCFG_BROAD | RGE_RXCFG_RUNT |
+	    RGE_RXCFG_ERRPKT);
+
+	/* Enable RXDV gate. */
+	RGE_SETBIT_1(sc, RGE_PPSW, 0x08);
+
+	RGE_SETBIT_1(sc, RGE_CMD, RGE_CMD_STOPREQ);
+	DELAY(200);
+
+	for (i = 0; i < 3000; i++) {
+		DELAY(50);
+		if ((RGE_READ_1(sc, RGE_MCUCMD) & (RGE_MCUCMD_RXFIFO_EMPTY |
+		    RGE_MCUCMD_TXFIFO_EMPTY)) == (RGE_MCUCMD_RXFIFO_EMPTY |
+		    RGE_MCUCMD_TXFIFO_EMPTY))
+			break;
+	}
+	if (sc->rge_type != MAC_R25) {
+		for (i = 0; i < 3000; i++) {
+			DELAY(50);
+			if ((RGE_READ_2(sc, RGE_IM) & 0x0103) == 0x0103)
+				break;
+		}
+	}
+
+	RGE_WRITE_1(sc, RGE_CMD,
+	    RGE_READ_1(sc, RGE_CMD) & (RGE_CMD_TXENB | RGE_CMD_RXENB));
+
+	/* Soft reset. */
+	RGE_WRITE_1(sc, RGE_CMD, RGE_CMD_RESET);
+
+	for (i = 0; i < RGE_TIMEOUT; i++) {
+		DELAY(100);
+		if (!(RGE_READ_1(sc, RGE_CMD) & RGE_CMD_RESET))
+			break;
+	}
+	if (i == RGE_TIMEOUT) {
+		printf("%s: reset never completed!\n", sc->sc_dev.dv_xname);
+		return (ETIMEDOUT);
+	}
+
+	return (0);
+}
+
+int
+rge_chipinit(struct rge_softc *sc)
+{
+	int error;
+
+	if ((error = rge_exit_oob(sc)) != 0)
+		return (error);
+	rge_set_phy_power(sc, 1);
+	rge_hw_init(sc);
+
+	error = rge_hw_reset(sc);
+
+	return (error);
+}
+
+void
+rge_set_phy_power(struct rge_softc *sc, int on)
+{
+	int i;
+
+	if (on) {
+		RGE_SETBIT_1(sc, RGE_PMCH, 0xc0);
+
+		rge_write_phy(sc, 0, MII_BMCR, BMCR_AUTOEN);
+
+		for (i = 0; i < RGE_TIMEOUT; i++) {
+			if ((rge_read_phy_ocp(sc, 0xa420) & 0x0007) == 3)
+				break;
+			DELAY(1000);
+		}
+	} else {
+		rge_write_phy(sc, 0, MII_BMCR, BMCR_AUTOEN | BMCR_PDOWN);
+		RGE_CLRBIT_1(sc, RGE_PMCH, 0x80);
+		RGE_CLRBIT_1(sc, RGE_PPSW, 0x40);
+	}
+}
+
+void
+rge_mac_config_mcu(struct rge_softc *sc, enum rge_mac_type type)
+{
+	const struct rge_pair *macp = sc->rge_macp;
+	uint16_t reg;
+	int i, npages;
+
+	if (type == MAC_R25) {
+		for (npages = 0; npages < 3; npages++) {
+			rge_switch_mcu_ram_page(sc, npages);
+			for (i = 0; i < sc->rge_nmac; i++) {
+				if (npages == 0)
+					rge_write_mac_ocp(sc, macp[i].reg,
+					    macp[i].val);
+				else if (npages == 1)
+					rge_write_mac_ocp(sc, macp[i].reg, 0);
+				else {
+					if (macp[i].reg < 0xf9f8)
+						rge_write_mac_ocp(sc,
+						    macp[i].reg, 0);
+				}
+			}
+			if (npages == 2) {
+				rge_write_mac_ocp(sc, 0xf9f8, 0x6486);
+				rge_write_mac_ocp(sc, 0xf9fa, 0x0b15);
+				rge_write_mac_ocp(sc, 0xf9fc, 0x090e);
+				rge_write_mac_ocp(sc, 0xf9fe, 0x1139);
+			}
+		}
+		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
+		rge_write_mac_ocp(sc, 0xfc2a, 0x0540);
+		rge_write_mac_ocp(sc, 0xfc2e, 0x0a06);
+		rge_write_mac_ocp(sc, 0xfc30, 0x0eb8);
+		rge_write_mac_ocp(sc, 0xfc32, 0x3a5c);
+		rge_write_mac_ocp(sc, 0xfc34, 0x10a8);
+		rge_write_mac_ocp(sc, 0xfc40, 0x0d54);
+		rge_write_mac_ocp(sc, 0xfc42, 0x0e24);
+		rge_write_mac_ocp(sc, 0xfc48, 0x307a);
+	} else if (type == MAC_R25B) {
+		rge_switch_mcu_ram_page(sc, 0);
+		for (i = 0; i < sc->rge_nmac; i++)
+			rge_write_mac_ocp(sc, macp[i].reg, macp[i].val);
+	} else if (type == MAC_R25D_1) {
+		for (npages = 0; npages < 3; npages++) {
+			rge_switch_mcu_ram_page(sc, npages);
+
+			rge_write_mac_ocp(sc, 0xf800,
+			    (npages == 0) ? 0xe002 : 0);
+			rge_write_mac_ocp(sc, 0xf802,
+			    (npages == 0) ? 0xe006 : 0);
+			rge_write_mac_ocp(sc, 0xf804,
+			    (npages == 0) ? 0x4166 : 0);
+			rge_write_mac_ocp(sc, 0xf806,
+			    (npages == 0) ? 0x9cf6 : 0);
+			rge_write_mac_ocp(sc, 0xf808,
+			    (npages == 0) ? 0xc002 : 0);
+			rge_write_mac_ocp(sc, 0xf80a,
+			    (npages == 0) ? 0xb800 : 0);
+			rge_write_mac_ocp(sc, 0xf80c,
+			    (npages == 0) ? 0x14a4 : 0);
+			rge_write_mac_ocp(sc, 0xf80e,
+			    (npages == 0) ? 0xc102 : 0);
+			rge_write_mac_ocp(sc, 0xf810,
+			    (npages == 0) ? 0xb900 : 0);
+
+			for (reg = 0xf812; reg <= 0xf9f6; reg += 2)
+				rge_write_mac_ocp(sc, reg, 0);
+
+			rge_write_mac_ocp(sc, 0xf9f8,
+			    (npages == 2) ? 0x6938 : 0);
+			rge_write_mac_ocp(sc, 0xf9fa,
+			    (npages == 2) ? 0x0a18 : 0);
+			rge_write_mac_ocp(sc, 0xf9fc,
+			    (npages == 2) ? 0x0217 : 0);
+			rge_write_mac_ocp(sc, 0xf9fe,
+			    (npages == 2) ? 0x0d2a : 0);
+		}
+		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
+		rge_write_mac_ocp(sc, 0xfc28, 0x14a2);
+		rge_write_mac_ocp(sc, 0xfc48, 0x0001);
+	} else if (type == MAC_R25D_2) {
+		for (npages = 0; npages < 3; npages++) {
+			rge_switch_mcu_ram_page(sc, npages);
+
+			for (i = 0; i < sc->rge_nmac; i++) {
+				if (npages == 0)
+					rge_write_mac_ocp(sc, macp[i].reg,
+					    macp[i].val);
+				else
+					rge_write_mac_ocp(sc, macp[i].reg, 0);
+			}
+
+			for (reg = 0xf884; reg <= 0xf9f6; reg += 2)
+				rge_write_mac_ocp(sc, reg, 0);
+
+			rge_write_mac_ocp(sc, 0xf9f8,
+			    (npages == 2) ? 0x6938 : 0);
+			rge_write_mac_ocp(sc, 0xf9fa,
+			    (npages == 2) ? 0x0a19: 0);
+			rge_write_mac_ocp(sc, 0xf9fc,
+			    (npages == 2) ? 0x030e: 0);
+			rge_write_mac_ocp(sc, 0xf9fe,
+			    (npages == 2) ? 0x0b2f: 0);
+		}
+		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
+		rge_write_mac_ocp(sc, 0xfc28, 0x2382);
+		rge_write_mac_ocp(sc, 0xfc48, 0x0001);
+	}
+}
+
+void
+rge_ephy_config(struct rge_softc *sc)
+{
+	switch (sc->rge_type) {
+	case MAC_R25:
+		rge_ephy_config_mac_r25(sc);
+		break;
+	case MAC_R25B:
+		rge_ephy_config_mac_r25b(sc);
+		break;
+	default:
+		break;	/* Nothing to do. */
+	}
+}
+
+void
+rge_ephy_config_mac_r25(struct rge_softc *sc)
+{
+	uint16_t val;
+	int i;
+
+	for (i = 0; i < nitems(mac_r25_ephy); i++)
+		rge_write_ephy(sc, mac_r25_ephy[i].reg, mac_r25_ephy[i].val);
+
+	val = rge_read_ephy(sc, 0x002a) & ~0x7000;
+	rge_write_ephy(sc, 0x002a, val | 0x3000);
+	RGE_EPHY_CLRBIT(sc, 0x0019, 0x0040);
+	RGE_EPHY_SETBIT(sc, 0x001b, 0x0e00);
+	RGE_EPHY_CLRBIT(sc, 0x001b, 0x7000);
+	rge_write_ephy(sc, 0x0002, 0x6042);
+	rge_write_ephy(sc, 0x0006, 0x0014);
+	val = rge_read_ephy(sc, 0x006a) & ~0x7000;
+	rge_write_ephy(sc, 0x006a, val | 0x3000);
+	RGE_EPHY_CLRBIT(sc, 0x0059, 0x0040);
+	RGE_EPHY_SETBIT(sc, 0x005b, 0x0e00);
+	RGE_EPHY_CLRBIT(sc, 0x005b, 0x7000);
+	rge_write_ephy(sc, 0x0042, 0x6042);
+	rge_write_ephy(sc, 0x0046, 0x0014);
+}
+
+void
+rge_ephy_config_mac_r25b(struct rge_softc *sc)
+{
+	int i;
+
+	for (i = 0; i < nitems(mac_r25b_ephy); i++)
+		rge_write_ephy(sc, mac_r25b_ephy[i].reg, mac_r25b_ephy[i].val);
+}
+
+int
+rge_phy_config(struct rge_softc *sc)
+{
+	uint16_t val = 0;
+	int i;
+
+	rge_ephy_config(sc);
+
+	/* PHY reset. */
+	rge_write_phy(sc, 0, MII_ANAR,
+	    rge_read_phy(sc, 0, MII_ANAR) &
+	    ~(ANAR_TX_FD | ANAR_TX | ANAR_10_FD | ANAR_10));
+	rge_write_phy(sc, 0, MII_100T2CR,
+	    rge_read_phy(sc, 0, MII_100T2CR) &
+	    ~(GTCR_ADV_1000TFDX | GTCR_ADV_1000THDX));
+	switch (sc->rge_type) {
+	case MAC_R27:
+	case MAC_R27ATF:
+		val |= RGE_ADV_10000TFDX;
+		/* fallthrough */
+	case MAC_R26_1:
+	case MAC_R26_2:
+		val |= RGE_ADV_5000TFDX;
+		/* fallthrough */
+	default:
+		val |= RGE_ADV_2500TFDX;
+		break;
+	}
+	RGE_PHY_CLRBIT(sc, 0xa5d4, val);
+	rge_write_phy(sc, 0, MII_BMCR, BMCR_RESET | BMCR_AUTOEN |
+	    BMCR_STARTNEG);
+	for (i = 0; i < 2500; i++) {
+		if (!(rge_read_phy(sc, 0, MII_BMCR) & BMCR_RESET))
+			break;
+		DELAY(1000);
+	}
+	if (i == 2500) {
+		printf("%s: PHY reset failed\n", sc->sc_dev.dv_xname);
+		return (ETIMEDOUT);
+	}
+
+	/* Read ram code version. */
+	rge_write_phy_ocp(sc, 0xa436, 0x801e);
+	sc->rge_rcodever = rge_read_phy_ocp(sc, 0xa438);
+
+	switch (sc->rge_type) {
+	case MAC_R25:
+		rge_phy_config_mac_r25(sc);
+		break;
+	case MAC_R25B:
+		rge_phy_config_mac_r25b(sc);
+		break;
+	case MAC_R25D_1:
+		rge_phy_config_mac_r25d_1(sc);
+		break;
+	case MAC_R25D_2:
+		rge_phy_config_mac_r25d_2(sc);
+		break;
+	case MAC_R26_1:
+		rge_phy_config_mac_r26_1(sc);
+		break;
+	case MAC_R26_2:
+		rge_phy_config_mac_r26_2(sc);
+		break;
+	default:
+		break;	/* Can't happen: rge_attach takes only the 8125 and 8126 families. */
+	}
+
+	RGE_PHY_CLRBIT(sc, 0xa5b4, 0x8000);
+
+	/* Disable EEE. */
+	RGE_MAC_CLRBIT(sc, 0xe040, 0x0003);
+	if (sc->rge_type == MAC_R25) {
+		RGE_MAC_CLRBIT(sc, 0xeb62, 0x0006);
+		RGE_PHY_CLRBIT(sc, 0xa432, 0x0010);
+	} else if (sc->rge_type == MAC_R25B || RGE_TYPE_R25D(sc))
+		RGE_PHY_SETBIT(sc, 0xa432, 0x0010);
+
+	RGE_PHY_CLRBIT(sc, 0xa5d0, RGE_TYPE_R27(sc) ? 0x000e : 0x0006);
+	if (RGE_TYPE_R26(sc) || RGE_TYPE_R27(sc))
+		RGE_PHY_CLRBIT(sc, 0xa6d4, 0x0003);
+	else
+		RGE_PHY_CLRBIT(sc, 0xa6d4, 0x0001);
+	RGE_PHY_CLRBIT(sc, 0xa6d8, 0x0010);
+	RGE_PHY_CLRBIT(sc, 0xa428, 0x0080);
+	RGE_PHY_CLRBIT(sc, 0xa4a2, 0x0200);
+
+	/* Disable advanced EEE. */
+	RGE_MAC_CLRBIT(sc, 0xe052, 0x0001);
+	RGE_PHY_CLRBIT(sc, 0xa442, 0x3000);
+	RGE_PHY_CLRBIT(sc, 0xa430, 0x8000);
+
+	return (0);
+}
+
+void
+rge_phy_config_mac_r25(struct rge_softc *sc)
+{
+	uint16_t val;
+	int i;
+	static const uint16_t mac_cfg3_a438_value[] =
+	    { 0x0043, 0x00a7, 0x00d6, 0x00ec, 0x00f6, 0x00fb, 0x00fd, 0x00ff,
+	      0x00bb, 0x0058, 0x0029, 0x0013, 0x0009, 0x0004, 0x0002 };
+
+	static const uint16_t mac_cfg3_b88e_value[] =
+	    { 0xc091, 0x6e12, 0xc092, 0x1214, 0xc094, 0x1516, 0xc096, 0x171b,
+	      0xc098, 0x1b1c, 0xc09a, 0x1f1f, 0xc09c, 0x2021, 0xc09e, 0x2224,
+	      0xc0a0, 0x2424, 0xc0a2, 0x2424, 0xc0a4, 0x2424, 0xc018, 0x0af2,
+	      0xc01a, 0x0d4a, 0xc01c, 0x0f26, 0xc01e, 0x118d, 0xc020, 0x14f3,
+	      0xc022, 0x175a, 0xc024, 0x19c0, 0xc026, 0x1c26, 0xc089, 0x6050,
+	      0xc08a, 0x5f6e, 0xc08c, 0x6e6e, 0xc08e, 0x6e6e, 0xc090, 0x6e12 };
+
+	rge_phy_config_mcu(sc, RGE_MAC_R25_RCODE_VER);
+
+	RGE_PHY_SETBIT(sc, 0xad4e, 0x0010);
+	val = rge_read_phy_ocp(sc, 0xad16) & ~0x03ff;
+	rge_write_phy_ocp(sc, 0xad16, val | 0x03ff);
+	val = rge_read_phy_ocp(sc, 0xad32) & ~0x003f;
+	rge_write_phy_ocp(sc, 0xad32, val | 0x0006);
+	RGE_PHY_CLRBIT(sc, 0xac08, 0x1000);
+	RGE_PHY_CLRBIT(sc, 0xac08, 0x0100);
+	val = rge_read_phy_ocp(sc, 0xacc0) & ~0x0003;
+	rge_write_phy_ocp(sc, 0xacc0, val | 0x0002);
+	val = rge_read_phy_ocp(sc, 0xad40) & ~0x00e0;
+	rge_write_phy_ocp(sc, 0xad40, val | 0x0040);
+	val = rge_read_phy_ocp(sc, 0xad40) & ~0x0007;
+	rge_write_phy_ocp(sc, 0xad40, val | 0x0004);
+	RGE_PHY_CLRBIT(sc, 0xac14, 0x0080);
+	RGE_PHY_CLRBIT(sc, 0xac80, 0x0300);
+	val = rge_read_phy_ocp(sc, 0xac5e) & ~0x0007;
+	rge_write_phy_ocp(sc, 0xac5e, val | 0x0002);
+	rge_write_phy_ocp(sc, 0xad4c, 0x00a8);
+	rge_write_phy_ocp(sc, 0xac5c, 0x01ff);
+	val = rge_read_phy_ocp(sc, 0xac8a) & ~0x00f0;
+	rge_write_phy_ocp(sc, 0xac8a, val | 0x0030);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8157);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0500);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8159);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0700);
+	rge_write_phy_ocp(sc, 0xb87c, 0x80a2);
+	rge_write_phy_ocp(sc, 0xb87e, 0x0153);
+	rge_write_phy_ocp(sc, 0xb87c, 0x809c);
+	rge_write_phy_ocp(sc, 0xb87e, 0x0153);
+
+	rge_write_phy_ocp(sc, 0xa436, 0x81b3);
+	for (i = 0; i < nitems(mac_cfg3_a438_value); i++)
+		rge_write_phy_ocp(sc, 0xa438, mac_cfg3_a438_value[i]);
+	for (i = 0; i < 26; i++)
+		rge_write_phy_ocp(sc, 0xa438, 0);
+	rge_write_phy_ocp(sc, 0xa436, 0x8257);
+	rge_write_phy_ocp(sc, 0xa438, 0x020f);
+	rge_write_phy_ocp(sc, 0xa436, 0x80ea);
+	rge_write_phy_ocp(sc, 0xa438, 0x7843);
+
+	rge_patch_phy_mcu(sc, 1);
+	RGE_PHY_CLRBIT(sc, 0xb896, 0x0001);
+	RGE_PHY_CLRBIT(sc, 0xb892, 0xff00);
+	for (i = 0; i < nitems(mac_cfg3_b88e_value); i += 2) {
+		rge_write_phy_ocp(sc, 0xb88e, mac_cfg3_b88e_value[i]);
+		rge_write_phy_ocp(sc, 0xb890, mac_cfg3_b88e_value[i + 1]);
+	}
+	RGE_PHY_SETBIT(sc, 0xb896, 0x0001);
+	rge_patch_phy_mcu(sc, 0);
+
+	RGE_PHY_SETBIT(sc, 0xd068, 0x2000);
+	rge_write_phy_ocp(sc, 0xa436, 0x81a2);
+	RGE_PHY_SETBIT(sc, 0xa438, 0x0100);
+	val = rge_read_phy_ocp(sc, 0xb54c) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb54c, val | 0xdb00);
+	RGE_PHY_CLRBIT(sc, 0xa454, 0x0001);
+	RGE_PHY_SETBIT(sc, 0xa5d4, 0x0020);
+	RGE_PHY_CLRBIT(sc, 0xad4e, 0x0010);
+	RGE_PHY_CLRBIT(sc, 0xa86a, 0x0001);
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0800);
+	RGE_PHY_SETBIT(sc, 0xa424, 0x0008);
+}
+
+void
+rge_phy_config_mac_r25b(struct rge_softc *sc)
+{
+	uint16_t val;
+	int i;
+
+	rge_phy_config_mcu(sc, RGE_MAC_R25B_RCODE_VER);
+
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0800);
+	val = rge_read_phy_ocp(sc, 0xac46) & ~0x00f0;
+	rge_write_phy_ocp(sc, 0xac46, val | 0x0090);
+	val = rge_read_phy_ocp(sc, 0xad30) & ~0x0003;
+	rge_write_phy_ocp(sc, 0xad30, val | 0x0001);
+	rge_write_phy_ocp(sc, 0xb87c, 0x80f5);
+	rge_write_phy_ocp(sc, 0xb87e, 0x760e);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8107);
+	rge_write_phy_ocp(sc, 0xb87e, 0x360e);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8551);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0800);
+	val = rge_read_phy_ocp(sc, 0xbf00) & ~0xe000;
+	rge_write_phy_ocp(sc, 0xbf00, val | 0xa000);
+	val = rge_read_phy_ocp(sc, 0xbf46) & ~0x0f00;
+	rge_write_phy_ocp(sc, 0xbf46, val | 0x0300);
+	for (i = 0; i < 10; i++) {
+		rge_write_phy_ocp(sc, 0xa436, 0x8044 + i * 6);
+		rge_write_phy_ocp(sc, 0xa438, 0x2417);
+	}
+	RGE_PHY_SETBIT(sc, 0xa4ca, 0x0040);
+	val = rge_read_phy_ocp(sc, 0xbf84) & ~0xe000;
+	rge_write_phy_ocp(sc, 0xbf84, val | 0xa000);
+	rge_write_phy_ocp(sc, 0xa436, 0x8170);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0x2700;
+	rge_write_phy_ocp(sc, 0xa438, val | 0xd800);
+	RGE_PHY_SETBIT(sc, 0xa424, 0x0008);
+}
+
+void
+rge_phy_config_mac_r25d_1(struct rge_softc *sc)
+{
+	uint16_t val;
+	int i;
+
+	rge_phy_config_mcu(sc, RGE_MAC_R25D_1_RCODE_VER);
+
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0800);
+
+	rge_patch_phy_mcu(sc, 1);
+	RGE_PHY_SETBIT(sc, 0xbf96, 0x8000);
+	val = rge_read_phy_ocp(sc, 0xbf94) & ~0x0007;
+	rge_write_phy_ocp(sc, 0xbf94, val | 0x0005);
+	val = rge_read_phy_ocp(sc, 0xbf8e) & ~0x3c00;
+	rge_write_phy_ocp(sc, 0xbf8e, val | 0x2800);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x4000);
+	RGE_PHY_SETBIT(sc, 0xbcd8, 0xc000);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x4000);
+	val = rge_read_phy_ocp(sc, 0xbc80) & ~0x001f;
+	rge_write_phy_ocp(sc, 0xbc80, val | 0x0004);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0xe000);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0x1c00);
+	val = rge_read_phy_ocp(sc, 0xbc80) & ~0x001f;
+	rge_write_phy_ocp(sc, 0xbc80, val | 0x0005);
+	val = rge_read_phy_ocp(sc, 0xbc82) & ~0x00e0;
+	rge_write_phy_ocp(sc, 0xbc82, val | 0x0040);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0x001c);
+	RGE_PHY_CLRBIT(sc, 0xbcd8, 0xc000);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x8000);
+	RGE_PHY_CLRBIT(sc, 0xbcd8, 0xc000);
+	RGE_PHY_CLRBIT(sc, 0xbd70, 0x0100);
+	RGE_PHY_SETBIT(sc, 0xa466, 0x0002);
+	rge_write_phy_ocp(sc, 0xa436, 0x836a);
+	RGE_PHY_CLRBIT(sc, 0xa438, 0xff00);
+	rge_patch_phy_mcu(sc, 0);
+
+	rge_write_phy_ocp(sc, 0xb87c, 0x832c);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0500);
+	val = rge_read_phy_ocp(sc, 0xb106) & ~0x0700;
+	rge_write_phy_ocp(sc, 0xb106, val | 0x0100);
+	val = rge_read_phy_ocp(sc, 0xb206) & ~0x0700;
+	rge_write_phy_ocp(sc, 0xb206, val | 0x0200);
+	val = rge_read_phy_ocp(sc, 0xb306) & ~0x0700;
+	rge_write_phy_ocp(sc, 0xb306, val | 0x0300);
+	rge_write_phy_ocp(sc, 0xb87c, 0x80cb);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0300);
+	rge_write_phy_ocp(sc, 0xbcf4, 0x0000);
+	rge_write_phy_ocp(sc, 0xbcf6, 0x0000);
+	rge_write_phy_ocp(sc, 0xbc12, 0x0000);
+	rge_write_phy_ocp(sc, 0xb87c, 0x844d);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0200);
+
+	rge_write_phy_ocp(sc, 0xb87c, 0x8feb);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0100);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8fe9);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0600);
+
+	val = rge_read_phy_ocp(sc, 0xac7e) & ~0x01fc;
+	rge_write_phy_ocp(sc, 0xac7e, val | 0x00B4);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8105);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x7a00);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8117);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x3a00);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8103);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x7400);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8115);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x3400);
+	RGE_PHY_CLRBIT(sc, 0xad40, 0x0030);
+	val = rge_read_phy_ocp(sc, 0xad66) & ~0x000f;
+	rge_write_phy_ocp(sc, 0xad66, val | 0x0007);
+	val = rge_read_phy_ocp(sc, 0xad68) & ~0xf000;
+	rge_write_phy_ocp(sc, 0xad68, val | 0x8000);
+	val = rge_read_phy_ocp(sc, 0xad68) & ~0x0f00;
+	rge_write_phy_ocp(sc, 0xad68, val | 0x0500);
+	val = rge_read_phy_ocp(sc, 0xad68) & ~0x000f;
+	rge_write_phy_ocp(sc, 0xad68, val | 0x0002);
+	val = rge_read_phy_ocp(sc, 0xad6a) & ~0xf000;
+	rge_write_phy_ocp(sc, 0xad6a, val | 0x7000);
+	rge_write_phy_ocp(sc, 0xac50, 0x01e8);
+	rge_write_phy_ocp(sc, 0xa436, 0x81fa);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x5400);
+	val = rge_read_phy_ocp(sc, 0xa864) & ~0x00f0;
+	rge_write_phy_ocp(sc, 0xa864, val | 0x00c0);
+	val = rge_read_phy_ocp(sc, 0xa42c) & ~0x00ff;
+	rge_write_phy_ocp(sc, 0xa42c, val | 0x0002);
+	rge_write_phy_ocp(sc, 0xa436, 0x80e1);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x0f00);
+	rge_write_phy_ocp(sc, 0xa436, 0x80de);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xf000;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x0700);
+	RGE_PHY_SETBIT(sc, 0xa846, 0x0080);
+	rge_write_phy_ocp(sc, 0xa436, 0x80ba);
+	rge_write_phy_ocp(sc, 0xa438, 0x8a04);
+	rge_write_phy_ocp(sc, 0xa436, 0x80bd);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0xca00);
+	rge_write_phy_ocp(sc, 0xa436, 0x80b7);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0xb300);
+	rge_write_phy_ocp(sc, 0xa436, 0x80ce);
+	rge_write_phy_ocp(sc, 0xa438, 0x8a04);
+	rge_write_phy_ocp(sc, 0xa436, 0x80d1);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0xca00);
+	rge_write_phy_ocp(sc, 0xa436, 0x80cb);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0xbb00);
+	rge_write_phy_ocp(sc, 0xa436, 0x80a6);
+	rge_write_phy_ocp(sc, 0xa438, 0x4909);
+	rge_write_phy_ocp(sc, 0xa436, 0x80a8);
+	rge_write_phy_ocp(sc, 0xa438, 0x05b8);
+	rge_write_phy_ocp(sc, 0xa436, 0x8200);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x5800);
+	rge_write_phy_ocp(sc, 0xa436, 0x8ff1);
+	rge_write_phy_ocp(sc, 0xa438, 0x7078);
+	rge_write_phy_ocp(sc, 0xa436, 0x8ff3);
+	rge_write_phy_ocp(sc, 0xa438, 0x5d78);
+	rge_write_phy_ocp(sc, 0xa436, 0x8ff5);
+	rge_write_phy_ocp(sc, 0xa438, 0x7862);
+	rge_write_phy_ocp(sc, 0xa436, 0x8ff7);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x1400);
+
+	rge_write_phy_ocp(sc, 0xa436, 0x814c);
+	rge_write_phy_ocp(sc, 0xa438, 0x8455);
+	rge_write_phy_ocp(sc, 0xa436, 0x814e);
+	rge_write_phy_ocp(sc, 0xa438, 0x84a6);
+	rge_write_phy_ocp(sc, 0xa436, 0x8163);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x0600);
+	rge_write_phy_ocp(sc, 0xa436, 0x816a);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x0500);
+	rge_write_phy_ocp(sc, 0xa436, 0x8171);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x1f00);
+
+	val = rge_read_phy_ocp(sc, 0xbc3a) & ~0x000f;
+	rge_write_phy_ocp(sc, 0xbc3a, val | 0x0006);
+	for (i = 0; i < 10; i++) {
+		rge_write_phy_ocp(sc, 0xa436, 0x8064 + i * 3);
+		RGE_PHY_CLRBIT(sc, 0xa438, 0x0700);
+	}
+	val = rge_read_phy_ocp(sc, 0xbfa0) & ~0xff70;
+	rge_write_phy_ocp(sc, 0xbfa0, val | 0x5500);
+	rge_write_phy_ocp(sc, 0xbfa2, 0x9d00);
+	rge_write_phy_ocp(sc, 0xa436, 0x8165);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0x0700;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x0200);
+
+	rge_write_phy_ocp(sc, 0xa436, 0x8019);
+	RGE_PHY_SETBIT(sc, 0xa438, 0x0100);
+	rge_write_phy_ocp(sc, 0xa436, 0x8fe3);
+	rge_write_phy_ocp(sc, 0xa438, 0x0005);
+	rge_write_phy_ocp(sc, 0xa438, 0x0000);
+	rge_write_phy_ocp(sc, 0xa438, 0x00ed);
+	rge_write_phy_ocp(sc, 0xa438, 0x0502);
+	rge_write_phy_ocp(sc, 0xa438, 0x0b00);
+	rge_write_phy_ocp(sc, 0xa438, 0xd401);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x2900);
+
+	rge_write_phy_ocp(sc, 0xa436, 0x8018);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x1700);
+
+	rge_write_phy_ocp(sc, 0xa436, 0x815b);
+	val = rge_read_phy_ocp(sc, 0xa438) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xa438, val | 0x1700);
+
+	RGE_PHY_CLRBIT(sc, 0xa4e0, 0x8000);
+	RGE_PHY_CLRBIT(sc, 0xa5d4, 0x0020);
+	RGE_PHY_CLRBIT(sc, 0xa654, 0x0800);
+	RGE_PHY_SETBIT(sc, 0xa430, 0x1001);
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0080);
+}
+
+void
+rge_phy_config_mac_r25d_2(struct rge_softc *sc)
+{
+	uint16_t val;
+
+	rge_phy_config_mcu(sc, RGE_MAC_R25D_2_RCODE_VER);
+
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0800);
+
+	rge_patch_phy_mcu(sc, 1);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x4000);
+	RGE_PHY_SETBIT(sc, 0xbcd8, 0xc000);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x4000);
+	val = rge_read_phy_ocp(sc, 0xbc80) & ~0x001f;
+	rge_write_phy_ocp(sc, 0xbc80, val | 0x0004);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0xe000);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0x1c00);
+	val = rge_read_phy_ocp(sc, 0xbc80) & ~0x001f;
+	rge_write_phy_ocp(sc, 0xbc80, val | 0x0005);
+	val = rge_read_phy_ocp(sc, 0xbc82) & ~0x00e0;
+	rge_write_phy_ocp(sc, 0xbc82, val | 0x0040);
+	RGE_PHY_SETBIT(sc, 0xbc82, 0x001c);
+	RGE_PHY_CLRBIT(sc, 0xbcd8, 0xc000);
+	val = rge_read_phy_ocp(sc, 0xbcd8) & ~0xc000;
+	rge_write_phy_ocp(sc, 0xbcd8, val | 0x8000);
+	RGE_PHY_CLRBIT(sc, 0xbcd8, 0xc000);
+	rge_patch_phy_mcu(sc, 0);
+
+	val = rge_read_phy_ocp(sc, 0xac7e) & ~0x01fc;
+	rge_write_phy_ocp(sc, 0xac7e, val | 0x00b4);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8105);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x7a00);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8117);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x3a00);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8103);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x7400);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8115);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x3400);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8feb);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0500);
+	rge_write_phy_ocp(sc, 0xb87c, 0x8fea);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0x0700);
+	rge_write_phy_ocp(sc, 0xb87c, 0x80d6);
+	val = rge_read_phy_ocp(sc, 0xb87e) & ~0xff00;
+	rge_write_phy_ocp(sc, 0xb87e, val | 0xef00);
+	RGE_PHY_CLRBIT(sc, 0xa5d4, 0x0020);
+	RGE_PHY_CLRBIT(sc, 0xa654, 0x0800);
+	RGE_PHY_CLRBIT(sc, 0xa448, 0x0400);
+	RGE_PHY_CLRBIT(sc, 0xa586, 0x0400);
+	RGE_PHY_SETBIT(sc, 0xa430, 0x1001);
+	RGE_PHY_SETBIT(sc, 0xa442, 0x0080);
+}
+
+void
+rge_phy_config_mcu(struct rge_softc *sc, uint16_t rcodever)
+{
+	const struct rge_pair *phyp = sc->rge_phyp;
+
+	if (sc->rge_rcodever != rcodever) {
+		int i;
+
+		rge_patch_phy_mcu(sc, 1);
+
+		if (sc->rge_type == MAC_R25) {
+			rge_write_phy_ocp(sc, 0xa436, 0x8024);
+			rge_write_phy_ocp(sc, 0xa438, 0x8601);
+			rge_write_phy_ocp(sc, 0xa436, 0xb82e);
+			rge_write_phy_ocp(sc, 0xa438, 0x0001);
+
+			RGE_PHY_SETBIT(sc, 0xb820, 0x0080);
+
+			for (i = 0; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+
+			RGE_PHY_CLRBIT(sc, 0xb820, 0x0080);
+
+			rge_write_phy_ocp(sc, 0xa436, 0);
+			rge_write_phy_ocp(sc, 0xa438, 0);
+			RGE_PHY_CLRBIT(sc, 0xb82e, 0x0001);
+			rge_write_phy_ocp(sc, 0xa436, 0x8024);
+			rge_write_phy_ocp(sc, 0xa438, 0);
+		} else if (sc->rge_type == MAC_R25B) {
+			for (i = 0; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		} else if (sc->rge_type == MAC_R25D_1) {
+			for (i = 0; i < 2403; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+			rge_patch_phy_mcu(sc, 0);
+
+			rge_patch_phy_mcu(sc, 1);
+			for (; i < 2528; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+			rge_patch_phy_mcu(sc, 0);
+
+			rge_patch_phy_mcu(sc, 1);
+			for (; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		} else if (sc->rge_type == MAC_R25D_2) {
+			for (i = 0; i < 1269; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+			rge_patch_phy_mcu(sc, 0);
+
+			rge_patch_phy_mcu(sc, 1);
+			for (; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		} else if (sc->rge_type == MAC_R26_1) {
+			for (i = 0; i < 6989; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+			rge_patch_phy_mcu(sc, 0);
+
+			rge_patch_phy_mcu(sc, 1);
+			for (; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		} else if (sc->rge_type == MAC_R26_2) {
+			for (i = 0; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		} else if (RGE_TYPE_R27(sc)) {
+			for (i = 0; i < 4097; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+			rge_patch_phy_mcu(sc, 0);
+
+			rge_patch_phy_mcu(sc, 1);
+			for (; i < sc->rge_nphy; i++)
+				rge_write_phy_ocp(sc, phyp[i].reg, phyp[i].val);
+		}
+
+		rge_patch_phy_mcu(sc, 0);
+
+		/* Write ram code version. */
+		rge_write_phy_ocp(sc, 0xa436, 0x801e);
+		rge_write_phy_ocp(sc, 0xa438, rcodever);
+	}
+}
+
+void
+rge_set_macaddr(struct rge_softc *sc, const uint8_t *addr)
+{
+	RGE_SETBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+	RGE_WRITE_4(sc, RGE_MAC0,
+	    addr[3] << 24 | addr[2] << 16 | addr[1] << 8 | addr[0]);
+	RGE_WRITE_4(sc, RGE_MAC4,
+	    addr[5] <<  8 | addr[4]);
+	RGE_CLRBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+}
+
+void
+rge_get_macaddr(struct rge_softc *sc, uint8_t *addr)
+{
+	int i;
+
+	for (i = 0; i < ETHER_ADDR_LEN; i++)
+		addr[i] = RGE_READ_1(sc, RGE_MAC0 + i);
+
+	*(uint32_t *)&addr[0] = RGE_READ_4(sc, RGE_ADDR0);
+	*(uint16_t *)&addr[4] = RGE_READ_2(sc, RGE_ADDR1);
+
+	rge_set_macaddr(sc, addr);
+}
+
+void
+rge_hw_init(struct rge_softc *sc)
+{
+	uint16_t reg;
+
+	rge_disable_aspm_clkreq(sc);
+	RGE_CLRBIT_1(sc, 0xf1, 0x80);
+
+	/* Disable UPS. */
+	RGE_MAC_CLRBIT(sc, 0xd40a, 0x0010);
+
+	/* Disable MAC MCU. */
+	rge_disable_aspm_clkreq(sc);
+	rge_write_mac_ocp(sc, 0xfc48, 0);
+	for (reg = 0xfc28; reg < 0xfc48; reg += 2)
+		rge_write_mac_ocp(sc, reg, 0);
+	DELAY(3000);
+	rge_write_mac_ocp(sc, 0xfc26, 0);
+
+	if (RGE_TYPE_R26(sc))
+		rge_mac_config_ext_mcu(sc, sc->rge_type);
+	else
+		rge_mac_config_mcu(sc, sc->rge_type);
+
+	/* Disable PHY power saving. */
+	if (sc->rge_type == MAC_R25)
+		rge_disable_phy_ocp_pwrsave(sc);
+
+	/* Set PCIe uncorrectable error status. */
+	sc->sc_cfg_write32(sc->sc_cfg_ctx, 0x108,
+	    sc->sc_cfg_read32(sc->sc_cfg_ctx, 0x108) | 0x00100000);
+}
+
+int
+rge_hw_reset(struct rge_softc *sc)
+{
+	int error;
+
+	/* Disable interrupts */
+	if (sc->rge_flags & RGE_FLAG_MULTIVEC) {
+		RGE_WRITE_4(sc, RGE_IMR_CLR_V2, 0xffffffff);
+		RGE_WRITE_4(sc, RGE_ISR_V2, 0xffffffff);
+		if (RGE_TYPE_R27(sc)) {
+			RGE_WRITE_4(sc, RGE_IMR_V4, 0xffffffff);
+			RGE_WRITE_4(sc, RGE_ISR_V4, 0xffffffff);
+		}
+	} else {
+		RGE_WRITE_4(sc, RGE_IMR, 0);
+		RGE_WRITE_4(sc, RGE_ISR, RGE_READ_4(sc, RGE_ISR));
+	}
+
+	/* Clear timer interrupts. */
+	RGE_WRITE_4(sc, RGE_TIMERINT0, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT1, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT2, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT3, 0);
+
+	error = rge_reset(sc);
+
+	return (error);
+}
+
+void
+rge_disable_phy_ocp_pwrsave(struct rge_softc *sc)
+{
+	if (rge_read_phy_ocp(sc, 0xc416) != 0x0500) {
+		rge_patch_phy_mcu(sc, 1);
+		rge_write_phy_ocp(sc, 0xc416, 0);
+		rge_write_phy_ocp(sc, 0xc416, 0x0500);
+		rge_patch_phy_mcu(sc, 0);
+	}
+}
+
+void
+rge_patch_phy_mcu(struct rge_softc *sc, int set)
+{
+	int i;
+
+	if (set)
+		RGE_PHY_SETBIT(sc, 0xb820, 0x0010);
+	else
+		RGE_PHY_CLRBIT(sc, 0xb820, 0x0010);
+
+	for (i = 0; i < 1000; i++) {
+		if (set) {
+			if ((rge_read_phy_ocp(sc, 0xb800) & 0x0040) != 0)
+				break;
+		} else {
+			if (!(rge_read_phy_ocp(sc, 0xb800) & 0x0040))
+				break;
+		}
+		DELAY(100);
+	}
+	if (i == 1000)
+		printf("%s: timeout waiting to patch phy mcu\n",
+		    sc->sc_dev.dv_xname);
+}
+
+void
+rge_config_imtype(struct rge_softc *sc, int imtype)
+{
+	switch (imtype) {
+	case RGE_IMTYPE_NONE:
+		sc->rge_intrs = RGE_INTRS;
+		break;
+	case RGE_IMTYPE_SIM:
+		sc->rge_intrs = RGE_INTRS_TIMER;
+		break;
+	default:
+		printf("%s: unknown imtype %d\n", sc->sc_dev.dv_xname, imtype);
+	}
+}
+
+void
+rge_disable_aspm_clkreq(struct rge_softc *sc)
+{
+	int unlock = 1;
+
+	if ((RGE_READ_1(sc, RGE_EECMD) & RGE_EECMD_WRITECFG) ==
+	    RGE_EECMD_WRITECFG)
+		unlock = 0;
+
+	if (unlock)
+		RGE_SETBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+
+	if (RGE_TYPE_R26(sc) || RGE_TYPE_R27(sc))
+		RGE_CLRBIT_1(sc, RGE_INT_CFG0, 0x08);
+	else
+		RGE_CLRBIT_1(sc, RGE_CFG2, RGE_CFG2_CLKREQ_EN);
+	RGE_CLRBIT_1(sc, RGE_CFG5, RGE_CFG5_PME_STS);
+
+	if (unlock)
+		RGE_CLRBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+}
+
+void
+rge_disable_hw_im(struct rge_softc *sc)
+{
+	RGE_WRITE_2(sc, RGE_IM, 0);
+}
+
+void
+rge_disable_sim_im(struct rge_softc *sc)
+{
+	RGE_WRITE_4(sc, RGE_TIMERINT0, 0);
+	sc->rge_timerintr = 0;
+}
+
+void
+rge_setup_sim_im(struct rge_softc *sc)
+{
+	RGE_WRITE_4(sc, RGE_TIMERINT0, 0x2600);
+	RGE_WRITE_4(sc, RGE_TIMERCNT, 1);
+	sc->rge_timerintr = 1;
+}
+
+void
+rge_setup_intr(struct rge_softc *sc, int imtype)
+{
+	rge_config_imtype(sc, imtype);
+
+	/* Enable interrupts. */
+	RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
+
+	switch (imtype) {
+	case RGE_IMTYPE_NONE:
+		rge_disable_sim_im(sc);
+		rge_disable_hw_im(sc);
+		break;
+	case RGE_IMTYPE_SIM:
+		rge_disable_hw_im(sc);
+		rge_setup_sim_im(sc);
+		break;
+	default:
+		printf("%s: unknown imtype %d\n", sc->sc_dev.dv_xname, imtype);
+	}
+}
+
+void
+rge_switch_mcu_ram_page(struct rge_softc *sc, int page)
+{
+	uint16_t val;
+
+	val = rge_read_mac_ocp(sc, 0xe446) & ~0x0003;
+	val |= page;
+	rge_write_mac_ocp(sc, 0xe446, val);
+}
+
+int
+rge_exit_oob(struct rge_softc *sc)
+{
+	int error, i;
+
+	/* Disable RealWoW. */
+	rge_write_mac_ocp(sc, 0xc0bc, 0x00ff);
+
+	if ((error = rge_reset(sc)) != 0)
+		return (error);
+
+	/* Disable OOB. */
+	RGE_CLRBIT_1(sc, RGE_MCUCMD, RGE_MCUCMD_IS_OOB);
+
+	RGE_MAC_CLRBIT(sc, 0xe8de, 0x4000);
+
+	for (i = 0; i < 10; i++) {
+		DELAY(100);
+		if (RGE_READ_2(sc, RGE_TWICMD) & 0x0200)
+			break;
+	}
+
+	if (RGE_TYPE_R26(sc)) {
+		rge_write_mac_ocp(sc, 0xc0aa, rge_get_rx_fifo_empty_r26(sc));
+		rge_write_mac_ocp(sc, 0xc0a6, rge_get_rx_fifo_full_r26(sc));
+	} else {
+		rge_write_mac_ocp(sc, 0xc0aa, 0x07d0);
+		rge_write_mac_ocp(sc, 0xc0a6, 0x01b5);
+	}
+	rge_write_mac_ocp(sc, 0xc01e, 0x5555);
+
+	for (i = 0; i < 10; i++) {
+		DELAY(100);
+		if (RGE_READ_2(sc, RGE_TWICMD) & 0x0200)
+			break;
+	}
+
+	if (rge_read_mac_ocp(sc, 0xd42c) & 0x0100) {
+		for (i = 0; i < RGE_TIMEOUT; i++) {
+			if ((rge_read_phy_ocp(sc, 0xa420) & 0x0007) == 2)
+				break;
+			DELAY(1000);
+		}
+		RGE_MAC_CLRBIT(sc, 0xd42c, 0x0100);
+		if (sc->rge_type != MAC_R25)
+			RGE_PHY_CLRBIT(sc, 0xa466, 0x0001);
+		RGE_PHY_CLRBIT(sc, 0xa468, 0x000a);
+	}
+
+	return (0);
+}
+
+void
+rge_write_csi(struct rge_softc *sc, uint32_t reg, uint32_t val)
+{
+	int i;
+
+	RGE_WRITE_4(sc, RGE_CSIDR, val);
+	RGE_WRITE_4(sc, RGE_CSIAR, (reg & RGE_CSIAR_ADDR_MASK) |
+	    (RGE_CSIAR_BYTE_EN << RGE_CSIAR_BYTE_EN_SHIFT) | RGE_CSIAR_BUSY);
+
+	for (i = 0; i < 20000; i++) {
+		 DELAY(1);
+		 if (!(RGE_READ_4(sc, RGE_CSIAR) & RGE_CSIAR_BUSY))
+			break;
+	}
+
+	DELAY(20);
+}
+
+uint32_t
+rge_read_csi(struct rge_softc *sc, uint32_t reg)
+{
+	int i;
+
+	RGE_WRITE_4(sc, RGE_CSIAR, (reg & RGE_CSIAR_ADDR_MASK) |
+	    (RGE_CSIAR_BYTE_EN << RGE_CSIAR_BYTE_EN_SHIFT));
+
+	for (i = 0; i < 20000; i++) {
+		 DELAY(1);
+		 if (RGE_READ_4(sc, RGE_CSIAR) & RGE_CSIAR_BUSY)
+			break;
+	}
+
+	DELAY(20);
+
+	return (RGE_READ_4(sc, RGE_CSIDR));
+}
+
+void
+rge_write_mac_ocp(struct rge_softc *sc, uint16_t reg, uint16_t val)
+{
+	uint32_t tmp;
+
+	tmp = (reg >> 1) << RGE_MACOCP_ADDR_SHIFT;
+	tmp += val;
+	tmp |= RGE_MACOCP_BUSY;
+	RGE_WRITE_4(sc, RGE_MACOCP, tmp);
+}
+
+uint16_t
+rge_read_mac_ocp(struct rge_softc *sc, uint16_t reg)
+{
+	uint32_t val;
+
+	val = (reg >> 1) << RGE_MACOCP_ADDR_SHIFT;
+	RGE_WRITE_4(sc, RGE_MACOCP, val);
+
+	return (RGE_READ_4(sc, RGE_MACOCP) & RGE_MACOCP_DATA_MASK);
+}
+
+void
+rge_write_ephy(struct rge_softc *sc, uint16_t reg, uint16_t val)
+{
+	uint32_t tmp;
+	int i;
+
+	tmp = (reg & RGE_EPHYAR_ADDR_MASK) << RGE_EPHYAR_ADDR_SHIFT;
+	tmp |= RGE_EPHYAR_BUSY | (val & RGE_EPHYAR_DATA_MASK);
+	RGE_WRITE_4(sc, RGE_EPHYAR, tmp);
+
+	for (i = 0; i < 20000; i++) {
+		DELAY(1);
+		if (!(RGE_READ_4(sc, RGE_EPHYAR) & RGE_EPHYAR_BUSY))
+			break;
+	}
+
+	DELAY(20);
+}
+
+uint16_t
+rge_read_ephy(struct rge_softc *sc, uint16_t reg)
+{
+	uint32_t val;
+	int i;
+
+	val = (reg & RGE_EPHYAR_ADDR_MASK) << RGE_EPHYAR_ADDR_SHIFT;
+	RGE_WRITE_4(sc, RGE_EPHYAR, val);
+
+	for (i = 0; i < 20000; i++) {
+		DELAY(1);
+		val = RGE_READ_4(sc, RGE_EPHYAR);
+		if (val & RGE_EPHYAR_BUSY)
+			break;
+	}
+
+	DELAY(20);
+
+	return (val & RGE_EPHYAR_DATA_MASK);
+}
+
+void
+rge_write_phy(struct rge_softc *sc, uint16_t addr, uint16_t reg, uint16_t val)
+{
+	uint16_t off, phyaddr;
+
+	phyaddr = addr ? addr : RGE_PHYBASE + (reg / 8);
+	phyaddr <<= 4;
+
+	off = addr ? reg : 0x10 + (reg % 8);
+
+	phyaddr += (off - 16) << 1;
+
+	rge_write_phy_ocp(sc, phyaddr, val);
+}
+
+uint16_t
+rge_read_phy(struct rge_softc *sc, uint16_t addr, uint16_t reg)
+{
+	uint16_t off, phyaddr;
+
+	phyaddr = addr ? addr : RGE_PHYBASE + (reg / 8);
+	phyaddr <<= 4;
+
+	off = addr ? reg : 0x10 + (reg % 8);
+
+	phyaddr += (off - 16) << 1;
+
+	return (rge_read_phy_ocp(sc, phyaddr));
+}
+
+void
+rge_write_phy_ocp(struct rge_softc *sc, uint16_t reg, uint16_t val)
+{
+	uint32_t tmp;
+	int i;
+
+	tmp = (reg >> 1) << RGE_PHYOCP_ADDR_SHIFT;
+	tmp |= RGE_PHYOCP_BUSY | val;
+	RGE_WRITE_4(sc, RGE_PHYOCP, tmp);
+
+	for (i = 0; i < 20000; i++) {
+		DELAY(1);
+		if (!(RGE_READ_4(sc, RGE_PHYOCP) & RGE_PHYOCP_BUSY))
+			break;
+	}
+}
+
+uint16_t
+rge_read_phy_ocp(struct rge_softc *sc, uint16_t reg)
+{
+	uint32_t val;
+	int i;
+
+	val = (reg >> 1) << RGE_PHYOCP_ADDR_SHIFT;
+	RGE_WRITE_4(sc, RGE_PHYOCP, val);
+
+	for (i = 0; i < 20000; i++) {
+		DELAY(1);
+		val = RGE_READ_4(sc, RGE_PHYOCP);
+		if (val & RGE_PHYOCP_BUSY)
+			break;
+	}
+
+	return (val & RGE_PHYOCP_DATA_MASK);
+}
+
+int
+rge_get_link_status(struct rge_softc *sc)
+{
+	return ((RGE_READ_2(sc, RGE_PHYSTAT) & RGE_PHYSTAT_LINK) ? 1 : 0);
+}
+
+/* ---- if_rge.c, the parts that meet the OS: adapted to fixed buffers and the IOKit side ---- */
+
+static int
+rge_fls(uint32_t v)
+{
+	int n = 0;
+
+	while (v) {
+		n++;
+		v >>= 1;
+	}
+	return (n);
+}
+
+/* OpenBSD's ether_crc32_be */
+static uint32_t
+rge_crc32_be(const uint8_t *buf, size_t len)
+{
+	uint32_t c = 0xffffffff, carry;
+	size_t i;
+	int bit;
+	uint8_t data;
+
+	for (i = 0; i < len; i++) {
+		for (data = buf[i], bit = 0; bit < 8; bit++, data >>= 1) {
+			carry = ((c & 0x80000000) ? 1 : 0) ^ (data & 0x01);
+			c <<= 1;
+			if (carry)
+				c = (c ^ 0x04c11db6) | carry;
+		}
+	}
+	return (c);
+}
+
+/*
+ * rge_attach: the revision probe and what the attach hook does before the interface exists. The firmware the
+ * hook loads from disk comes from rge_fw.h instead; 8127 revisions are refused (AnathemaRGE matches 10ec:8125 and
+ * 10ec:8126 only).
+ */
+int
+rge_attach(struct rge_softc *sc)
+{
+	uint32_t hwrev;
+	uint8_t eaddr[ETHER_ADDR_LEN];
+
+	/* Determine hardware revision */
+	hwrev = RGE_READ_4(sc, RGE_TXCFG) & RGE_TXCFG_HWREV;
+	sc->rge_hwrev = hwrev;
+	switch (hwrev) {
+	case 0x60900000:
+		sc->rge_type = MAC_R25;
+		sc->rge_chipname = "RTL8125";
+		sc->rge_macp = rtl8125_mac_bps;
+		sc->rge_nmac = nitems(rtl8125_mac_bps);
+		sc->rge_phyp = mac_r25_mcu;
+		sc->rge_nphy = nitems(mac_r25_mcu);
+		break;
+	case 0x64100000:
+		sc->rge_type = MAC_R25B;
+		sc->rge_chipname = "RTL8125B";
+		sc->rge_macp = rtl8125b_mac_bps;
+		sc->rge_nmac = nitems(rtl8125b_mac_bps);
+		sc->rge_phyp = mac_r25b_mcu;
+		sc->rge_nphy = nitems(mac_r25b_mcu);
+		break;
+	case 0x64900000:
+		sc->rge_type = MAC_R26_1;
+		sc->rge_chipname = "RTL8126";
+		sc->rge_macp = rtl8126_1_mac_bps;
+		sc->rge_nmac = nitems(rtl8126_1_mac_bps);
+		sc->rge_phyp = mac_r26_1_mcu;
+		sc->rge_nphy = nitems(mac_r26_1_mcu);
+		sc->rge_flags |= RGE_FLAG_DESCV2;
+		break;
+	case 0x64a00000:
+		sc->rge_type = MAC_R26_2;
+		sc->rge_chipname = "RTL8126";
+		sc->rge_macp = rtl8126_2_mac_bps;
+		sc->rge_nmac = nitems(rtl8126_2_mac_bps);
+		sc->rge_phyp = mac_r26_2_mcu;
+		sc->rge_nphy = nitems(mac_r26_2_mcu);
+		sc->rge_flags |= RGE_FLAG_DESCV2;
+		break;
+	case 0x68800000:
+		sc->rge_type = MAC_R25D_1;
+		sc->rge_chipname = "RTL8125D";
+		sc->rge_macp = NULL;
+		sc->rge_nmac = 0;
+		sc->rge_phyp = mac_r25d_1_mcu;
+		sc->rge_nphy = nitems(mac_r25d_1_mcu);
+		break;
+	case 0x68900000:
+		sc->rge_type = MAC_R25D_2;
+		sc->rge_chipname = "RTL8125D";
+		sc->rge_macp = rtl8125d_2_mac_bps;
+		sc->rge_nmac = nitems(rtl8125d_2_mac_bps);
+		sc->rge_phyp = mac_r25d_2_mcu;
+		sc->rge_nphy = nitems(mac_r25d_2_mcu);
+		break;
+	default:
+		printf("%s: unknown version 0x%08x\n", sc->sc_dev.dv_xname, hwrev);
+		return (ENXIO);
+	}
+
+	/* PCI Express: disable ASPM L0s/L1 and clock PM (link control at capability + 0x10). */
+	if (sc->sc_pcie_off) {
+		uint32_t reg = sc->sc_cfg_read32(sc->sc_cfg_ctx, sc->sc_pcie_off + 0x10);
+		reg &= ~(0x0001 | 0x0002 | 0x0100);
+		sc->sc_cfg_write32(sc->sc_cfg_ctx, sc->sc_pcie_off + 0x10, reg);
+	}
+
+	rge_get_macaddr(sc, eaddr);
+	memcpy(sc->sc_enaddr, eaddr, ETHER_ADDR_LEN);
+
+	/* rge_attachhook: chip init once, so the PHY and MAC microcode are in before the first ifconfig up */
+	if (rge_chipinit(sc))
+		return (ETIMEDOUT);
+	sc->sc_media = RGE_MEDIA_AUTO;
+	return (0);
+}
+
+static void
+rge_rx_list_init(struct rge_softc *sc)
+{
+	int i;
+
+	memset(sc->rge_rx_list, 0, RGE_RX_CNT * sizeof(struct rge_rx_desc));
+	/* rge_newbuf for every slot: the buffer, its length, OWN; EOR on the last */
+	for (i = 0; i < RGE_RX_CNT; i++) {
+		struct rge_rx_desc *r = &sc->rge_rx_list[i];
+		struct rge_rx_desc_v2 *rv2 = &((struct rge_rx_desc_v2 *)sc->rge_rx_list)[i];
+		uint32_t cmdsts = RGE_BUF_SIZE;
+
+		if (i == RGE_RX_CNT - 1)
+			cmdsts |= RGE_RDCMDSTS_EOR;
+		if (sc->rge_flags & RGE_FLAG_DESCV2) {
+			rv2->rx_qword0.rge_extsts = 0;
+			rv2->qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+			__asm__ volatile("" ::: "memory");
+			rv2->rx_qword0.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
+			continue;
+		}
+		r->hi_qword1.rx_qword4.rge_extsts = 0;
+		r->hi_qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+		__asm__ volatile("" ::: "memory");
+		r->hi_qword1.rx_qword4.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
+	}
+	sc->rge_rxq_considx = 0;
+	sc->rge_rx_frag = 0;
+}
+
+static void
+rge_tx_list_init(struct rge_softc *sc)
+{
+	memset(sc->rge_tx_list, 0, RGE_TX_CNT * sizeof(struct rge_tx_desc));
+	if (sc->rge_flags & RGE_FLAG_DESCV2)
+		((struct rge_tx_desc_v2 *)sc->rge_tx_list)[RGE_TX_CNT - 1].rge_cmdsts =
+		    htole32(RGE_TDCMDSTS_EOR);
+	else
+		sc->rge_tx_list[RGE_TX_CNT - 1].rge_cmdsts = htole32(RGE_TDCMDSTS_EOR);
+	sc->rge_txq_prodidx = sc->rge_txq_considx = 0;
+}
+
+int
+rge_init(struct rge_softc *sc)
+{
+	uint32_t rxconf, val;
+	int i, num_miti;
+
+	rge_stop(sc);
+
+	/* Set MAC address. */
+	rge_set_macaddr(sc, sc->sc_enaddr);
+
+	/* Initialize RX and TX descriptors lists. */
+	rge_rx_list_init(sc);
+	rge_tx_list_init(sc);
+
+	if (rge_chipinit(sc))
+		return (ETIMEDOUT);
+
+	if (rge_phy_config(sc))
+		return (ETIMEDOUT);
+
+	RGE_SETBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+
+	RGE_CLRBIT_1(sc, 0xf1, 0x80);
+	rge_disable_aspm_clkreq(sc);
+	RGE_WRITE_2(sc, RGE_EEE_TXIDLE_TIMER,
+	    RGE_JUMBO_MTU + ETHER_HDR_LEN + 32);
+
+	/* Load the addresses of the RX and TX lists into the chip. */
+	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_LO, (uint32_t)sc->rge_rx_list_pa);
+	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_HI, (uint32_t)(sc->rge_rx_list_pa >> 32));
+	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_LO, (uint32_t)sc->rge_tx_list_pa);
+	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_HI, (uint32_t)(sc->rge_tx_list_pa >> 32));
+
+	/* Set the initial RX and TX configurations. */
+	if (sc->rge_type == MAC_R25)
+		rxconf = RGE_RXCFG_CONFIG;
+	else if (sc->rge_type == MAC_R25B)
+		rxconf = RGE_RXCFG_CONFIG_8125B;
+	else if (RGE_TYPE_R25D(sc))
+		rxconf = RGE_RXCFG_CONFIG_8125D;
+	else
+		rxconf = RGE_RXCFG_CONFIG_8126;
+	if (sc->rge_flags & RGE_FLAG_DESCV2)
+		rxconf &= ~RGE_RXCFG_ENBDESCV1;
+	RGE_WRITE_4(sc, RGE_RXCFG, rxconf);
+	RGE_WRITE_4(sc, RGE_TXCFG, RGE_TXCFG_CONFIG);
+
+	val = rge_read_csi(sc, 0x70c) & ~0x3f000000;
+	rge_write_csi(sc, 0x70c, val | 0x27000000);
+
+	if (RGE_TYPE_R26(sc)) {
+		/* Disable L1 timeout. */
+		val = sc->sc_cfg_read32(sc->sc_cfg_ctx, 0x890) & ~0x00000001;
+		sc->sc_cfg_write32(sc->sc_cfg_ctx, 0x890, val);
+	} else if (!RGE_TYPE_R25D(sc))
+		RGE_WRITE_2(sc, 0x0382, 0x221b);
+
+	RGE_WRITE_4(sc, RGE_RSS_CTRL, 0);
+
+	val = RGE_READ_2(sc, RGE_RXQUEUE_CTRL) & ~0x001c;
+	RGE_WRITE_2(sc, RGE_RXQUEUE_CTRL, val | (rge_fls(1) - 1) << 2);
+
+	RGE_CLRBIT_1(sc, RGE_CFG1, RGE_CFG1_SPEED_DOWN);
+
+	rge_write_mac_ocp(sc, 0xc140, 0xffff);
+	rge_write_mac_ocp(sc, 0xc142, 0xffff);
+
+	if (sc->rge_flags & RGE_FLAG_DESCV2) {
+		val = rge_read_mac_ocp(sc, 0xeb58) & ~0x0003;
+		rge_write_mac_ocp(sc, 0xeb58, val | 0x0002);
+	} else
+		RGE_MAC_SETBIT(sc, 0xeb58, 0x0001);
+
+	if (RGE_TYPE_R26(sc)) {
+		if (sc->rge_flags & RGE_FLAG_DESCV2)
+			RGE_SETBIT_1(sc, RGE_RXDESC_TYPE_CTRL, 0x02);
+		else
+			RGE_CLRBIT_1(sc, RGE_RXDESC_TYPE_CTRL, 0x02);
+		RGE_CLRBIT_1(sc, RGE_RXDESC_TYPE_CTRL,
+		    RGE_RXDESC_TYPE_CTRL_DROP_CRC_EN);
+	}
+
+	val = rge_read_mac_ocp(sc, 0xe614) & ~0x0700;
+	if (sc->rge_type == MAC_R25 || RGE_TYPE_R25D(sc) || RGE_TYPE_R26(sc))
+		rge_write_mac_ocp(sc, 0xe614, val | 0x0300);
+	else
+		rge_write_mac_ocp(sc, 0xe614, val | 0x0200);
+
+	val = rge_read_mac_ocp(sc, 0xe63e) & ~0x0c00;
+	rge_write_mac_ocp(sc, 0xe63e, val | ((rge_fls(1) - 1) & 0x03) << 10);
+
+	val = rge_read_mac_ocp(sc, 0xe63e) & ~0x0030;
+	rge_write_mac_ocp(sc, 0xe63e, val | 0x0020);
+
+	RGE_MAC_CLRBIT(sc, 0xc0b4, 0x0001);
+	RGE_MAC_SETBIT(sc, 0xc0b4, 0x0001);
+
+	RGE_MAC_SETBIT(sc, 0xc0b4, 0x000c);
+
+	val = rge_read_mac_ocp(sc, 0xeb6a) & ~0x00ff;
+	rge_write_mac_ocp(sc, 0xeb6a, val | 0x0033);
+
+	val = rge_read_mac_ocp(sc, 0xeb50) & ~0x03e0;
+	rge_write_mac_ocp(sc, 0xeb50, val | 0x0040);
+
+	RGE_MAC_CLRBIT(sc, 0xe056, 0x00f0);
+
+	RGE_WRITE_1(sc, RGE_TDFNR, 0x10);
+
+	RGE_MAC_CLRBIT(sc, 0xe040, 0x1000);
+
+	val = rge_read_mac_ocp(sc, 0xea1c) & ~0x0003;
+	rge_write_mac_ocp(sc, 0xea1c, val | 0x0001);
+
+	if (RGE_TYPE_R25D(sc))
+		rge_write_mac_ocp(sc, 0xe0c0, 0x4403);
+	else
+		rge_write_mac_ocp(sc, 0xe0c0, 0x4000);
+
+	RGE_MAC_SETBIT(sc, 0xe052, 0x0060);
+	RGE_MAC_CLRBIT(sc, 0xe052, 0x0088);
+
+	val = rge_read_mac_ocp(sc, 0xd430) & ~0x0fff;
+	rge_write_mac_ocp(sc, 0xd430, val | 0x045f);
+
+	RGE_SETBIT_1(sc, RGE_DLLPR, RGE_DLLPR_PFM_EN | RGE_DLLPR_TX_10M_PS_EN);
+	RGE_SETBIT_1(sc, RGE_PPSW, 0x40);
+
+	if (sc->rge_type == MAC_R25)
+		RGE_SETBIT_1(sc, RGE_MCUCMD, 0x01);
+
+	if (!RGE_TYPE_R25D(sc)) {
+		/* Disable EEE plus. */
+		RGE_MAC_CLRBIT(sc, 0xe080, 0x0002);
+	}
+
+	if (RGE_TYPE_R26(sc))
+		RGE_MAC_CLRBIT(sc, 0xea1c, 0x0304);
+	else
+		RGE_MAC_CLRBIT(sc, 0xea1c, 0x0004);
+
+	/* Clear tcam entries. */
+	RGE_MAC_SETBIT(sc, 0xeb54, 0x0001);
+	DELAY(1);
+	RGE_MAC_CLRBIT(sc, 0xeb54, 0x0001);
+
+	RGE_CLRBIT_2(sc, 0x1880, 0x0030);
+
+	/* Config interrupt type. */
+	if (sc->rge_type != MAC_R25)
+		RGE_CLRBIT_1(sc, RGE_INT_CFG0, RGE_INT_CFG0_EN);
+
+	/* Clear timer interrupts. */
+	RGE_WRITE_4(sc, RGE_TIMERINT0, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT1, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT2, 0);
+	RGE_WRITE_4(sc, RGE_TIMERINT3, 0);
+
+	num_miti = (sc->rge_type == MAC_R25B || RGE_TYPE_R26(sc)) ? 32 : 64;
+	/* Clear interrupt moderation timer. */
+	for (i = 0; i < num_miti; i++)
+		RGE_WRITE_4(sc, RGE_INTMITI(i), 0);
+
+	if (RGE_TYPE_R26(sc)) {
+		RGE_CLRBIT_1(sc, RGE_INT_CFG0,
+		    RGE_INT_CFG0_TIMEOUT_BYPASS | RGE_INT_CFG0_RDU_BYPASS_8126 |
+		    RGE_INT_CFG0_MITIGATION_BYPASS);
+		RGE_WRITE_2(sc, RGE_INT_CFG1, 0);
+	}
+
+	RGE_MAC_SETBIT(sc, 0xc0ac, 0x1f80);
+
+	rge_write_mac_ocp(sc, 0xe098, 0xc302);
+
+	RGE_MAC_CLRBIT(sc, 0xe032, 0x0003);
+	val = rge_read_csi(sc, 0x98) & ~0x0000ff00;
+	rge_write_csi(sc, 0x98, val);
+	DELAY(20);
+
+	if (RGE_TYPE_R25D(sc)) {
+		val = rge_read_mac_ocp(sc, 0xe092) & ~0x00ff;
+		rge_write_mac_ocp(sc, 0xe092, val | 0x0008);
+	} else
+		RGE_MAC_CLRBIT(sc, 0xe092, 0x00ff);
+
+	/* no hardware VLAN tagging here: the RXCFG_VLANSTRIP bits stay clear */
+
+	RGE_SETBIT_2(sc, RGE_CPLUSCMD, RGE_CPLUSCMD_RXCSUM);
+	RGE_READ_2(sc, RGE_CPLUSCMD);
+
+	/* Set Maximum frame size. */
+	if (sc->rge_type == MAC_R25 || sc->rge_type == MAC_R25B)
+		RGE_WRITE_2(sc, RGE_RXMAXSIZE, RGE_JUMBO_FRAMELEN);
+	else
+		RGE_WRITE_2(sc, RGE_RXMAXSIZE,
+		    RGE_JUMBO_FRAMELEN | RGE_RXCFG_VLANPHYS);
+
+	/* Disable RXDV gate. */
+	RGE_CLRBIT_1(sc, RGE_PPSW, 0x08);
+
+	/* Program promiscuous mode and multicast filters. */
+	sc->sc_running = 1;
+	rge_iff(sc);
+
+	rge_disable_aspm_clkreq(sc);
+
+	RGE_CLRBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+	DELAY(10);
+
+	rge_ifmedia_upd(sc);
+
+	/* Enable transmit and receive. */
+	RGE_WRITE_1(sc, RGE_CMD, RGE_CMD_TXENB | RGE_CMD_RXENB);
+
+	/* Enable interrupts. */
+	rge_setup_intr(sc, RGE_IMTYPE_SIM);
+
+	sc->sc_link = 0;
+	return (0);
+}
+
+/*
+ * Stop the adapter. OpenBSD also frees the RX and TX mbufs here; the fixed buffers stay, rge_init refills the
+ * descriptors.
+ */
+void
+rge_stop(struct rge_softc *sc)
+{
+	sc->sc_timer = 0;
+	sc->sc_running = 0;
+	sc->rge_timerintr = 0;
+
+	RGE_CLRBIT_4(sc, RGE_RXCFG, RGE_RXCFG_ALLPHYS | RGE_RXCFG_INDIV |
+	    RGE_RXCFG_MULTI | RGE_RXCFG_BROAD | RGE_RXCFG_RUNT |
+	    RGE_RXCFG_ERRPKT);
+
+	rge_hw_reset(sc);
+
+	RGE_MAC_CLRBIT(sc, 0xc0ac, 0x1f80);
+}
+
+/* Set media options (rge_ifmedia_upd, with the medium from sc_media instead of ifmedia). */
+int
+rge_ifmedia_upd(struct rge_softc *sc)
+{
+	int anar, gig, val;
+
+	/* Disable Gigabit Lite. */
+	RGE_PHY_CLRBIT(sc, 0xa428, 0x0200);
+	if (RGE_TYPE_R26(sc))
+		RGE_PHY_CLRBIT(sc, 0xa5ea, 0x0007);
+	else
+		RGE_PHY_CLRBIT(sc, 0xa5ea, 0x0001);
+
+	val = rge_read_phy_ocp(sc, 0xa5d4) & ~RGE_ADV_2500TFDX;
+	if (RGE_TYPE_R26(sc))
+		val &= ~RGE_ADV_5000TFDX;
+
+	anar = ANAR_TX_FD | ANAR_TX | ANAR_10_FD | ANAR_10;
+	gig = GTCR_ADV_1000TFDX | GTCR_ADV_1000THDX;
+
+	switch (sc->sc_media) {
+	case RGE_MEDIA_AUTO:
+		val |= RGE_ADV_2500TFDX;
+		if (RGE_TYPE_R26(sc))
+			val |= RGE_ADV_5000TFDX;
+		break;
+	case RGE_MEDIA_5000:
+		val |= RGE_ADV_5000TFDX;
+		break;
+	case RGE_MEDIA_2500:
+		val |= RGE_ADV_2500TFDX;
+		break;
+	case RGE_MEDIA_1000:
+		break;
+	case RGE_MEDIA_100:
+		gig = rge_read_phy(sc, 0, MII_100T2CR) &
+		    ~(GTCR_ADV_1000TFDX | GTCR_ADV_1000THDX);
+		anar = sc->sc_media_fdx ?
+		    ANAR_TX | ANAR_TX_FD | ANAR_10_FD | ANAR_10 :
+		    ANAR_TX | ANAR_10_FD | ANAR_10;
+		break;
+	case RGE_MEDIA_10:
+		gig = rge_read_phy(sc, 0, MII_100T2CR) &
+		    ~(GTCR_ADV_1000TFDX | GTCR_ADV_1000THDX);
+		anar = sc->sc_media_fdx ? ANAR_10_FD | ANAR_10 : ANAR_10;
+		break;
+	}
+
+	rge_write_phy(sc, 0, MII_ANAR, anar | ANAR_PAUSE_ASYM | ANAR_FC);
+	rge_write_phy(sc, 0, MII_100T2CR, gig);
+	rge_write_phy_ocp(sc, 0xa5d4, val);
+	rge_write_phy(sc, 0, MII_BMCR, BMCR_RESET | BMCR_AUTOEN |
+	    BMCR_STARTNEG);
+
+	return (0);
+}
+
+/* What rge_ifmedia_sts reports, as a speed in Mbit/s (0: no link). */
+int
+rge_link_speed(struct rge_softc *sc, int *fdx)
+{
+	uint16_t status;
+
+	if (!rge_get_link_status(sc))
+		return (0);
+	status = RGE_READ_2(sc, RGE_PHYSTAT);
+	*fdx = (status & RGE_PHYSTAT_FDX) ||
+	    (status & (RGE_PHYSTAT_1000MBPS | RGE_PHYSTAT_2500MBPS |
+	    RGE_PHYSTAT_5000MBPS));
+	if (status & RGE_PHYSTAT_10MBPS)
+		return (10);
+	if (status & RGE_PHYSTAT_100MBPS)
+		return (100);
+	if (status & RGE_PHYSTAT_1000MBPS)
+		return (1000);
+	if (status & RGE_PHYSTAT_2500MBPS)
+		return (2500);
+	if (status & RGE_PHYSTAT_5000MBPS)
+		return (5000);
+	return (0);
+}
+
+void
+rge_iff(struct rge_softc *sc)
+{
+	uint32_t hashes[2];
+	uint32_t rxfilt;
+	uint32_t i;
+	int h = 0;
+
+	rxfilt = RGE_READ_4(sc, RGE_RXCFG);
+	rxfilt &= ~(RGE_RXCFG_ALLPHYS | RGE_RXCFG_MULTI);
+
+	/*
+	 * Always accept frames destined to our station address.
+	 * Always accept broadcast frames.
+	 */
+	rxfilt |= RGE_RXCFG_INDIV | RGE_RXCFG_BROAD;
+
+	if (sc->sc_promisc || sc->sc_allmulti) {
+		rxfilt |= RGE_RXCFG_MULTI;
+		if (sc->sc_promisc)
+			rxfilt |= RGE_RXCFG_ALLPHYS;
+		hashes[0] = hashes[1] = 0xffffffff;
+	} else {
+		rxfilt |= RGE_RXCFG_MULTI;
+		/* Program new filter. */
+		memset(hashes, 0, sizeof(hashes));
+
+		for (i = 0; i < sc->sc_mcast_cnt; i++) {
+			h = rge_crc32_be(sc->sc_mcast[i],
+			    ETHER_ADDR_LEN) >> 26;
+
+			if (h < 32)
+				hashes[0] |= (1 << h);
+			else
+				hashes[1] |= (1 << (h - 32));
+		}
+	}
+
+	RGE_WRITE_4(sc, RGE_RXCFG, rxfilt);
+	RGE_WRITE_4(sc, RGE_MAR0, swap32(hashes[1]));
+	RGE_WRITE_4(sc, RGE_MAR4, swap32(hashes[0]));
+}
+
+int
+rge_rxstatus_mask(struct rge_softc *sc, int status)
+{
+	switch (status) {
+	case CMDSTS_EOF:
+		return (sc->rge_flags & RGE_FLAG_DESCV2) ?
+		    RGE_RDCMDSTS_EOF_V2 : RGE_RDCMDSTS_EOF;
+	case CMDSTS_SOF:
+		return (sc->rge_flags & RGE_FLAG_DESCV2) ?
+		    RGE_RDCMDSTS_SOF_V2 : RGE_RDCMDSTS_SOF;
+	default:
+		return (sc->rge_flags & RGE_FLAG_DESCV2) ?
+		    RGE_RDCMDSTS_RXERRSUM_V2 : RGE_RDCMDSTS_RXERRSUM;
+	}
+}
+
+/* rge_rxcsum, as flags for the IOKit side */
+static int
+rge_rxcsum(struct rge_softc *sc, uint32_t cmdsts, uint32_t extsts)
+{
+	int csum = 0;
+
+	if (sc->rge_flags & RGE_FLAG_DESCV2) {
+		if (extsts & RGE_RDEXTSTS_IPV4) {
+			csum |= RGE_RXCSUM_IP4;
+			if (!(cmdsts & RGE_RDCMDSTS_IPCSUMERR_V2))
+				csum |= RGE_RXCSUM_IP4_OK;
+		}
+		if (extsts & RGE_RDEXTSTS_IPV6)
+			csum |= RGE_RXCSUM_IP6;
+		if (extsts & (RGE_RDEXTSTS_IPV4 | RGE_RDEXTSTS_IPV6)) {
+			if (cmdsts & RGE_RDCMDSTS_TCPPKT_V2) {
+				csum |= RGE_RXCSUM_L4 | RGE_RXCSUM_TCP;
+				if (!(cmdsts & RGE_RDCMDSTS_TCPCSUMERR_V2))
+					csum |= RGE_RXCSUM_L4_OK;
+			} else if (cmdsts & RGE_RDCMDSTS_UDPPKT_V2) {
+				csum |= RGE_RXCSUM_L4 | RGE_RXCSUM_UDP;
+				if (!(cmdsts & RGE_RDCMDSTS_UDPCSUMERR_V2))
+					csum |= RGE_RXCSUM_L4_OK;
+			}
+		}
+		return (csum);
+	}
+
+	if (extsts & RGE_RDEXTSTS_IPV4) {
+		csum |= RGE_RXCSUM_IP4;
+		if (!(extsts & RGE_RDEXTSTS_IPCSUMERR))
+			csum |= RGE_RXCSUM_IP4_OK;
+	}
+	if (extsts & RGE_RDEXTSTS_IPV6)
+		csum |= RGE_RXCSUM_IP6;
+	if (extsts & (RGE_RDEXTSTS_IPV4 | RGE_RDEXTSTS_IPV6)) {
+		if (extsts & RGE_RDEXTSTS_TCPPKT) {
+			csum |= RGE_RXCSUM_L4 | RGE_RXCSUM_TCP;
+			if (!(extsts & RGE_RDEXTSTS_TCPCSUMERR))
+				csum |= RGE_RXCSUM_L4_OK;
+		} else if (extsts & RGE_RDEXTSTS_UDPPKT) {
+			csum |= RGE_RXCSUM_L4 | RGE_RXCSUM_UDP;
+			if (!(extsts & RGE_RDEXTSTS_UDPCSUMERR))
+				csum |= RGE_RXCSUM_L4_OK;
+		}
+	}
+	return (csum);
+}
+
+/*
+ * rge_rxeof: frames are copied out of the slot's buffer to the IOKit side and the descriptor goes straight back
+ * to the chip. A frame spanning descriptors (larger than a 2 KB buffer: not possible at MTU 1500) is dropped.
+ */
+int
+rge_rxeof(struct rge_softc *sc)
+{
+	int i, rx = 0, n;
+
+	i = sc->rge_rxq_considx;
+	for (n = 0; n < RGE_RX_CNT; n++) {
+		struct rge_rx_desc *cur_rx = &sc->rge_rx_list[i];
+		struct rge_rx_desc_v2 *cur_rx_v2 = &((struct rge_rx_desc_v2 *)sc->rge_rx_list)[i];
+		int v2 = sc->rge_flags & RGE_FLAG_DESCV2;
+		uint32_t rxstat, extsts, cmdsts;
+		uint32_t sof = rge_rxstatus_mask(sc, CMDSTS_SOF), eof = rge_rxstatus_mask(sc, CMDSTS_EOF);
+		int mlen;
+
+		rxstat = v2 ? letoh32(cur_rx_v2->rx_qword0.rge_cmdsts) :
+		    letoh32(cur_rx->hi_qword1.rx_qword4.rge_cmdsts);
+		if (rxstat & RGE_RDCMDSTS_OWN)
+			break;
+		extsts = v2 ? letoh32(cur_rx_v2->rx_qword0.rge_extsts) :
+		    letoh32(cur_rx->hi_qword1.rx_qword4.rge_extsts);
+		rx = 1;
+		mlen = rxstat & RGE_RDCMDSTS_FRAGLEN;
+
+		if (rxstat & rge_rxstatus_mask(sc, CMDSTS_RXERRSUM)) {
+			sc->sc_ierror(sc->sc_ctx);
+		} else if (!(rxstat & sof) || !(rxstat & eof) || sc->rge_rx_frag) {
+			/* part of a frame larger than one buffer */
+			if (rxstat & sof)
+				sc->sc_ierror(sc->sc_ctx);
+			sc->rge_rx_frag = !(rxstat & eof);
+		} else if (mlen > ETHER_CRC_LEN) {
+			sc->sc_input(sc->sc_ctx, sc->rge_rx_buf + (size_t)i * RGE_BUF_SIZE,
+			    mlen - ETHER_CRC_LEN, rge_rxcsum(sc, rxstat, extsts),
+			    (extsts & RGE_RDEXTSTS_VTAG) ?
+			    (int)swap16(extsts & RGE_RDEXTSTS_VLAN_MASK) : -1);
+		}
+
+		/* back to the chip: rge_newbuf without the new mbuf */
+		cmdsts = RGE_BUF_SIZE;
+		if (i == RGE_RX_CNT - 1)
+			cmdsts |= RGE_RDCMDSTS_EOR;
+		if (v2) {
+			/* the chip writes RSS information over the address: put it back every time */
+			cur_rx_v2->rx_qword0.rge_extsts = 0;
+			cur_rx_v2->qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+			__asm__ volatile("" ::: "memory");
+			cur_rx_v2->rx_qword0.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
+			i = (i + 1) % RGE_RX_CNT;
+			continue;
+		}
+		cur_rx->hi_qword1.rx_qword4.rge_extsts = 0;
+		cur_rx->hi_qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+		__asm__ volatile("" ::: "memory");
+		cur_rx->hi_qword1.rx_qword4.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
+
+		i = (i + 1) % RGE_RX_CNT;
+	}
+	sc->rge_rxq_considx = i;
+	return (rx);
+}
+
+int
+rge_tx_free(struct rge_softc *sc)
+{
+	int free = sc->rge_txq_considx;
+
+	if (free <= sc->rge_txq_prodidx)
+		free += RGE_TX_CNT;
+	return (free - sc->rge_txq_prodidx);
+}
+
+int
+rge_txeof(struct rge_softc *sc)
+{
+	int cons, prod, idx;
+	int free = 0;
+
+	prod = sc->rge_txq_prodidx;
+	cons = sc->rge_txq_considx;
+
+	idx = cons;
+	while (idx != prod) {
+		uint32_t txstat = (sc->rge_flags & RGE_FLAG_DESCV2) ?
+		    letoh32(((struct rge_tx_desc_v2 *)sc->rge_tx_list)[idx].rge_cmdsts) :
+		    letoh32(sc->rge_tx_list[idx].rge_cmdsts);
+
+		if (txstat & RGE_TDCMDSTS_OWN) {
+			free = 2;
+			break;
+		}
+
+		if (txstat & (RGE_TDCMDSTS_EXCESSCOLL | RGE_TDCMDSTS_COLL))
+			sc->sc_oerror(sc->sc_ctx, 1);
+		if (txstat & RGE_TDCMDSTS_TXERR)
+			sc->sc_oerror(sc->sc_ctx, 0);
+
+		idx = (idx + 1) % RGE_TX_CNT;
+		free = 1;
+	}
+
+	if (free == 0)
+		return (0);
+
+	sc->rge_txq_considx = idx;
+	if (free == 1)
+		sc->sc_timer = 0;
+	sc->sc_txdone(sc->sc_ctx);
+	return (1);
+}
+
+/*
+ * rge_encap for a frame the IOKit side copied into the slot's buffer: one descriptor. rge_tx_offload's padding
+ * stays: the RTL8125/RTL8125B hang on short UDP frames to port 319/320 with fewer than 47 data bytes, and frames
+ * shorter than 60 bytes are padded. Returns the descriptors used.
+ */
+int
+rge_encap(struct rge_softc *sc, int idx, int len)
+{
+	uint8_t *buf = sc->rge_tx_buf + (size_t)idx * RGE_BUF_SIZE;
+	struct rge_tx_desc *d = &sc->rge_tx_list[idx];
+	uint32_t cmdsts;
+	int padlen = 0;
+
+	if ((sc->rge_type == MAC_R25 || sc->rge_type == MAC_R25B) &&
+	    len < 128 + RGE_MIN_PATCHLEN && len >= ETHER_HDR_LEN + 20) {
+		int etype = buf[12] << 8 | buf[13], hdrlen = 0, proto = 0;
+
+		if (etype == 0x0800) {
+			hdrlen = ETHER_HDR_LEN + (buf[ETHER_HDR_LEN] & 0x0f) * 4;
+			proto = buf[ETHER_HDR_LEN + 9];
+		} else if (etype == 0x86dd && len >= ETHER_HDR_LEN + 40) {
+			hdrlen = ETHER_HDR_LEN + 40;
+			proto = buf[ETHER_HDR_LEN + 6];
+		}
+		if (proto == 17) {
+			int udplen = len - hdrlen;
+
+			if (udplen > 3 && udplen < RGE_MIN_PATCHLEN) {
+				int port = buf[hdrlen + 2] << 8 | buf[hdrlen + 3];
+
+				if (port == 319 || port == 320)
+					padlen = RGE_MIN_PATCHLEN - udplen;
+			}
+			if (udplen < 8)
+				padlen = MAX(padlen, 8 - udplen);
+		}
+	}
+	if (len + padlen < RGE_MIN_FRAMELEN)
+		padlen = RGE_MIN_FRAMELEN - len;
+	if (padlen > 0) {
+		memset(buf + len, 0, padlen);
+		len += padlen;
+	}
+
+	cmdsts = RGE_TDCMDSTS_SOF | RGE_TDCMDSTS_EOF | len;
+	if (idx == RGE_TX_CNT - 1)
+		cmdsts |= RGE_TDCMDSTS_EOR;
+
+	if (sc->rge_flags & RGE_FLAG_DESCV2) {
+		struct rge_tx_desc_v2 *dv2 = &((struct rge_tx_desc_v2 *)sc->rge_tx_list)[idx];
+
+		dv2->rge_extsts = 0;
+		dv2->rge_addr = htole64(sc->rge_tx_buf_pa + (uint64_t)idx * RGE_BUF_SIZE);
+		__asm__ volatile("" ::: "memory");
+		/* Transfer ownership of packet to the chip. */
+		dv2->rge_cmdsts = htole32(cmdsts | RGE_TDCMDSTS_OWN);
+		return (1);
+	}
+	d->rge_extsts = 0;
+	d->rge_addr = htole64(sc->rge_tx_buf_pa + (uint64_t)idx * RGE_BUF_SIZE);
+	__asm__ volatile("" ::: "memory");
+	/* Transfer ownership of packet to the chip. */
+	d->rge_cmdsts = htole32(cmdsts | RGE_TDCMDSTS_OWN);
+	return (1);
+}
+
+void
+rge_txstart(struct rge_softc *sc)
+{
+	RGE_WRITE_2(sc, RGE_TXSTART, RGE_TXSTART_START);
+}
+
+/* rge_intr, called on the work loop after the filter masked IMR */
+int
+rge_intr(struct rge_softc *sc)
+{
+	uint32_t status;
+	int claimed = 0, rv;
+
+	if (!sc->sc_running)
+		return (0);
+
+	/* Disable interrupts. */
+	RGE_WRITE_4(sc, RGE_IMR, 0);
+
+	if (!(sc->rge_flags & RGE_FLAG_MSI)) {
+		if ((RGE_READ_4(sc, RGE_ISR) & sc->rge_intrs) == 0) {
+			RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
+			return (0);
+		}
+	}
+
+	status = RGE_READ_4(sc, RGE_ISR);
+	if (status)
+		RGE_WRITE_4(sc, RGE_ISR, status);
+
+	if (status & RGE_ISR_PCS_TIMEOUT)
+		claimed = 1;
+
+	rv = 0;
+	if (status & sc->rge_intrs) {
+		rv |= rge_rxeof(sc);
+		rv |= rge_txeof(sc);
+
+		if (status & RGE_ISR_SYSTEM_ERR) {
+			rge_init(sc);
+			return (1);
+		}
+		claimed = 1;
+	}
+
+	if (sc->rge_timerintr) {
+		if (!rv) {
+			/*
+			 * Nothing needs to be processed, fallback
+			 * to use TX/RX interrupts.
+			 */
+			rge_setup_intr(sc, RGE_IMTYPE_NONE);
+
+			/*
+			 * Recollect, mainly to avoid the possible
+			 * race introduced by changing interrupt
+			 * masks.
+			 */
+			rge_rxeof(sc);
+			rge_txeof(sc);
+		} else
+			RGE_WRITE_4(sc, RGE_TIMERCNT, 1);
+	} else if (rv) {
+		/*
+		 * Assume that using simulated interrupt moderation
+		 * (hardware timer based) could reduce the interrupt
+		 * rate.
+		 */
+		rge_setup_intr(sc, RGE_IMTYPE_SIM);
+	}
+
+	RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
+
+	return (claimed);
+}
+
+/* rge_tick's link check; the IOKit side polls rge_link_speed after it */
+void
+rge_tick(struct rge_softc *sc)
+{
+	sc->sc_link = rge_get_link_status(sc);
+}
+
+/* the tally counter dump (rge_kstat_read) */
+#define RGE_DTCCR_CMD		(1U << 3)
+#define RGE_DTCCR_LO		0x10
+#define RGE_DTCCR_HI		0x14
+
+int
+rge_stats_read(struct rge_softc *sc)
+{
+	uint32_t reg;
+	uint8_t command;
+	int tmo;
+
+	command = RGE_READ_1(sc, RGE_CMD);
+	if (!(command & RGE_CMD_RXENB) || command == 0xff)
+		return (ENXIO);
+
+	RGE_WRITE_4(sc, RGE_DTCCR_HI, (uint32_t)(sc->rge_stats_pa >> 32));
+	RGE_READ_1(sc, RGE_CMD);
+	RGE_WRITE_4(sc, RGE_DTCCR_LO, (uint32_t)sc->rge_stats_pa);
+	RGE_WRITE_4(sc, RGE_DTCCR_LO, (uint32_t)sc->rge_stats_pa | RGE_DTCCR_CMD);
+
+	tmo = 1000;
+	do {
+		reg = RGE_READ_4(sc, RGE_DTCCR_LO);
+		if (!(reg & RGE_DTCCR_CMD))
+			break;
+		DELAY(10);
+	} while (--tmo);
+
+	return ((reg & RGE_DTCCR_CMD) ? ETIMEDOUT : 0);
+}

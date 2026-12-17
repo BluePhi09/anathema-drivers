@@ -30,8 +30,24 @@ static IOLock *gMapLock;
 
 extern "C" {
 
+// ACPICA calls AcpiOsExecute for a GPE with its GPE spinlock held, where nothing may be allocated: the calls are made
+// beforehand. There are never more outstanding than GPEs and notifications firing at the same moment.
+struct Deferred { ACPI_OSD_EXEC_CALLBACK fn; void *ctx; thread_call_t call; volatile UInt32 busy; };
+static Deferred gDeferred[64];
+static volatile SInt32 gPending;
+static void runDeferred(thread_call_param_t p0, thread_call_param_t) {
+    Deferred *d = (Deferred *)p0;
+    ACPI_OSD_EXEC_CALLBACK fn = d->fn;
+    void *ctx = d->ctx;
+    OSCompareAndSwap(1, 0, &d->busy);
+    fn(ctx);
+    OSDecrementAtomic(&gPending);
+}
+
 ACPI_STATUS AcpiOsInitialize(void) {
     if (!gMapLock) gMapLock = IOLockAlloc();
+    for (Deferred &d : gDeferred)
+        if (!d.call && !(d.call = thread_call_allocate(runDeferred, &d))) return AE_NO_MEMORY;
     return gMapLock ? AE_OK : AE_NO_MEMORY;
 }
 ACPI_STATUS AcpiOsTerminate(void) { return AE_OK; }
@@ -41,7 +57,8 @@ ACPI_STATUS AcpiOsTableOverride(ACPI_TABLE_HEADER *, ACPI_TABLE_HEADER **t) { *t
 ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *, ACPI_PHYSICAL_ADDRESS *a, UINT32 *l) { *a = 0; *l = 0; return AE_OK; }
 
 void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS pa, ACPI_SIZE len) {
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, len, kIODirectionOutIn | kIOMemoryMapperNone, NULL);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(anacpiFirmwareMemory(pa, len), len,
+                                                                    kIODirectionOutIn | kIOMemoryMapperNone, NULL);
     if (!md) return NULL;
     IOMemoryMap *map = md->map();
     Mapping *m = IONew(Mapping, 1);
@@ -82,24 +99,16 @@ BOOLEAN AcpiOsWritable(void *, ACPI_SIZE) { return TRUE; }
 
 ACPI_THREAD_ID AcpiOsGetThreadId(void) { return (ACPI_THREAD_ID)(uintptr_t)IOThreadSelf(); }
 
-struct Deferred { ACPI_OSD_EXEC_CALLBACK fn; void *ctx; thread_call_t call; };
-static volatile SInt32 gPending;
-static void runDeferred(thread_call_param_t p0, thread_call_param_t) {
-    Deferred *d = (Deferred *)p0;
-    d->fn(d->ctx);
-    thread_call_free(d->call);
-    IODelete(d, Deferred, 1);
-    OSDecrementAtomic(&gPending);
-}
 ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE, ACPI_OSD_EXEC_CALLBACK fn, void *ctx) {
-    Deferred *d = IONew(Deferred, 1);
-    if (!d) return AE_NO_MEMORY;
-    d->fn = fn; d->ctx = ctx;
-    d->call = thread_call_allocate(runDeferred, d);
-    if (!d->call) { IODelete(d, Deferred, 1); return AE_NO_MEMORY; }
-    OSIncrementAtomic(&gPending);
-    thread_call_enter(d->call);
-    return AE_OK;
+    for (Deferred &d : gDeferred) {
+        if (!d.call || !OSCompareAndSwap(0, 1, &d.busy)) continue;
+        d.fn = fn; d.ctx = ctx;
+        OSIncrementAtomic(&gPending);
+        thread_call_enter(d.call);
+        return AE_OK;
+    }
+    kprintf("AnathemaACPI: an ACPI event was lost, too many at once\n");
+    return AE_NO_MEMORY;
 }
 void AcpiOsWaitEventsComplete(void) { while (gPending) IOSleep(1); }
 void AcpiOsSleep(UINT64 ms) { IOSleep((unsigned)ms); }
@@ -165,10 +174,6 @@ void AcpiOsReleaseLock(ACPI_SPINLOCK h, ACPI_CPU_FLAGS flags) {
     IOSimpleLockUnlockEnableInterrupt((IOSimpleLock *)h, (IOInterruptState)flags);
 }
 
-// The SCI is not wired up yet: no ACPI events (power button, GPEs, EC queries) are delivered.
-ACPI_STATUS AcpiOsInstallInterruptHandler(UINT32, ACPI_OSD_HANDLER, void *) { return AE_OK; }
-ACPI_STATUS AcpiOsRemoveInterruptHandler(UINT32, ACPI_OSD_HANDLER) { return AE_OK; }
-
 ACPI_STATUS AcpiOsReadPort(ACPI_IO_ADDRESS a, UINT32 *v, UINT32 width) {
     *v = width <= 8 ? in8(a) : width <= 16 ? in16(a) : in32(a);
     return AE_OK;
@@ -219,6 +224,9 @@ void AcpiOsVprintf(const char *fmt, va_list ap) {
 void AcpiOsRedirectOutput(void *) {}
 ACPI_STATUS AcpiOsGetLine(char *, UINT32, UINT32 *) { return AE_NOT_IMPLEMENTED; }
 ACPI_STATUS AcpiOsSignal(UINT32, void *) { return AE_OK; }
-ACPI_STATUS AcpiOsEnterSleep(UINT8, UINT32, UINT32) { return AE_OK; }
+ACPI_STATUS AcpiOsEnterSleep(UINT8 state, UINT32 pm1a, UINT32 pm1b) {
+    if (state == ACPI_STATE_S3) anacpiEnterLow(pm1a, pm1b);
+    return AE_OK;       // another state: ACPICA writes the registers itself
+}
 
 } // extern "C"

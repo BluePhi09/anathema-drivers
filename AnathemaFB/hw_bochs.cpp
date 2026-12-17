@@ -72,7 +72,7 @@ bool bochsStart(FBHW *h)
 	return true;
 }
 
-bool bochsSetMode(FBHW *h, uint32_t idx)
+static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
 {
 	const FBMode &m = h->modes[idx];
 	dw(h, ENABLE, 0);
@@ -83,7 +83,7 @@ bool bochsSetMode(FBHW *h, uint32_t idx)
 	dw(h, VIRT_H, (uint16_t)m.srcH);
 	dw(h, X_OFF, 0);
 	dw(h, Y_OFF, 0);
-	dw(h, ENABLE, EN_ON | EN_LFB);
+	dw(h, ENABLE, EN_ON | EN_LFB | flags);
 	if (dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH) {
 		FB_LOG("bochs: mode %ux%u refused", m.srcW, m.srcH);
 		return false;
@@ -91,4 +91,14 @@ bool bochsSetMode(FBHW *h, uint32_t idx)
 	h->stride = m.srcW * 4;
 	h->curMode = idx;
 	return true;
+}
+
+bool bochsSetMode(FBHW *h, uint32_t idx) { return setMode(h, idx, 0); }
+
+// after S3: the registers are gone and nothing has run the firmware's display driver. The picture is still in VRAM, which
+// QEMU keeps; the kernel's console would not draw it again.
+bool bochsWake(FBHW *h)
+{
+	h->pci->setMemoryEnable(true);
+	return setMode(h, h->curMode, EN_NOCLEAR);
 }

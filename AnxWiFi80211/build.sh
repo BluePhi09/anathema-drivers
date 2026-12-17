@@ -35,11 +35,17 @@ if [ -z "${NO_INTEL:-}" ]; then
 	cc1 $INTEL/src/iwl/iwl_devices.c devices
 	cc1 $INTEL/src/iwl/bss_params.c bssparams
 	cc1 $INTEL/src/iwl/gen3/pnvm.c pnvm
+	cc1 $INTEL/src/iwl/amrr.c amrr
 	cc1 $B/fw_blob.c fw_blob
 	cxx1 $INTEL/src/iwl/IwlBackend.cpp intel_backend
 else
 	cxx1 $IMPL/src/no_intel.cpp no_intel
 fi
+# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh
+HAVE=; SRC=$INTEL/src
+[ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
+[ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
+CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue
 # our vtables must match the abi tables slot for slot, or the family calls the wrong method (needs llvm-nm/llvm-objdump)

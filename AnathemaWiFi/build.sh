@@ -29,8 +29,15 @@ cc1 $SRC/iwl/fw.c fw
 cc1 $SRC/iwl/iwl_devices.c devices
 cc1 $SRC/iwl/bss_params.c bssparams
 cc1 $SRC/iwl/gen3/pnvm.c pnvm
+cc1 $SRC/iwl/amrr.c amrr
 cc1 $B/fw_blob.c fw_blob
 cxx1 $SRC/iwl/IwlBackend.cpp backend
+# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there
+HAVE=
+[ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
+# MT76_FW_DIR=dir with fetch_firmware_mt76.py's files: MediaTek MT7921 and MT7922
+[ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
+CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl
 cc1 info.c info

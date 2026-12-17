@@ -233,7 +233,7 @@ bool AnxWiFiController::start(IOService *provider)
 	} else {
 		pci->setMemoryEnable(true);
 		pci->setBusMasterEnable(true);
-		be = anxwifi_intel_create(this, pci, &client);
+		be = anxwifi_backend_create(this, pci, &client);
 	}
 	if (!be) {
 		ALOG("no backend");

@@ -1,6 +1,6 @@
 # Wi-Fi: AnxWiFi80211 and AnathemaWiFi
 
-Two drivers for Intel Wi-Fi 6 and 6E cards on macOS 27.3. They share one chip backend, and a stick carries one of them
+Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip backend, and a stick carries one of them
 (both match the same cards):
 
 | chip | PCI ids (8086:) | firmware |
@@ -11,13 +11,23 @@ Two drivers for Intel Wi-Fi 6 and 6E cards on macOS 27.3. They share one chip ba
 | AX211 in 12th to 14th generation Core (CNVi) | 51f0 51f1 54f0 7a70 7af0 7f70 | `iwlwifi-so-a0-gf-a0-77` + `.pnvm` |
 | AX201, AX203, AX101 in the same machines (an HR radio behind the same ids) | the same six | `iwlwifi-so-a0-hr-b0-77` |
 | AX211 in Meteor Lake (CNVi) | 7e40 2729 | `iwlwifi-ma-b0-gf-a0-89` + `.pnvm` |
+| Wireless-AC 9260 (discrete, M.2) | 2526 271b 271c | `iwlwifi-9260-th-b0-jf-b0-46` |
+| Wireless-AC 9560, 9462, 9461 in 8th-9th generation laptops and Gemini Lake (CNVi) | 9df0 a370 30dc 31dc | `iwlwifi-9000-pu-b0-jf-b0-46` |
+| the same modules in 10th-11th generation laptops and Jasper Lake | the AX201's seven | by the MAC step: `iwlwifi-Qu-b0-jf-b0-77`, `iwlwifi-Qu-c0-jf-b0-77` or `iwlwifi-QuZ-a0-jf-b0-77` |
 
-The last four are the "AX210 generation": another boot (an image loader and a context the device reads by itself), a
+The four with an AX210 or AX211 firmware (`ty`, `so`, `ma`) are the "AX210 generation": another boot (an image loader and a context the device reads by itself), a
 platform NVM file (PNVM) with regulatory and calibration data for the card's SKU, and other ring formats
-(`../AnathemaWiFi/src/iwl/gen3/`). The same PCI ids also come with a 9560-family radio (JF), which is not supported.
+(`../AnathemaWiFi/src/iwl/gen3/`). Their PCI ids also come with a 9560-family radio (JF), which is supported only behind the AX201's ids.
 The AX411 (two GF radios) would need `iwlwifi-so-a0-gf4-a0-77`, which the build does not embed. Meteor Lake's
 firmware knows only the newer station commands (Linux's "MLD API"), which the driver uses there.
 Which chip, which firmware, and what differs for an integrated part is in `../AnathemaWiFi/src/iwl/iwl_devices.c`.
+
+A build that asks for it (`M27_WIFI_QWX=1`, see "Firmware") also has a Qualcomm backend, for both drivers:
+
+| chip | PCI ids (17cb:) | firmware |
+|------|-----------------|----------|
+| WCN6855 ("QCNFA765", Wi-Fi 6E M.2 cards and laptops) | 1103 | `ath11k/WCN6855/hw2.0` |
+| QCA6390 | 1101 | `ath11k/QCA6390/hw2.0` |
 
 | kext | bundle id | what macOS sees | how a network is chosen |
 |------|-----------|-----------------|-------------------------|
@@ -47,7 +57,7 @@ with `M27_KEXT_LINUX=1 tools/m27/r273/pipeline/70-stick-portable.sh`. The native
 against `abi/` (`tools/vtcheck.py`, needs `llvm-nm` and `llvm-objdump`).
 
 **Firmware.** Intel's firmware files (table above) are embedded in the kext at build time, and the driver picks the
-one for the chip it finds (about 12 MB for all of them, with the PNVM files). They are never committed. They are in linux-firmware
+one for the chip it finds (about 19 MB for all of them, with the PNVM files). They are never committed. They are in linux-firmware
 (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git, or a distribution's `linux-firmware` /
 `firmware-iwlwifi` package). The stick build (`70-stick-portable.sh`) downloads the pinned files and Intel's licence
 with `tools/m27/drivers/wifi/fetch_firmware.py` (hashes checked) and puts the licence next to the stick. A kext built
@@ -55,6 +65,13 @@ directly with `build.sh` embeds those it finds in `IWL_FW_DIR` (default `/usr/li
 `.ucode.zst`; the names: `../AnathemaWiFi/src/iwl/fw_blob.py --names`). `IWL_FW=path` embeds that one file only, in
 either build. Intel's firmware licence (`LICENCE.iwlwifi_firmware` in linux-firmware) allows redistribution in binary
 form; a built kext or stick that is handed out contains the firmware, so it must carry that licence.
+
+**Qualcomm.** `M27_WIFI_QWX=1` beside `M27_WIFI` adds the Qualcomm backend (`../AnathemaWiFi/src/qwx`, a port of
+OpenBSD's qwx(4)) to whichever driver is built. Its firmware (`amss.bin`, `m3.bin`, `board-2.bin` of each chip and the
+WCN6855's `regdb.bin`, 17 MB together) comes from linux-firmware through
+`tools/m27/drivers/wifi/fetch_firmware_ath11k.py` (pinned, hashes checked) and is embedded the same way; Qualcomm's
+licence and notices are put next to the stick. With `build.sh` directly, set `QWX_FW_DIR` to the directory that script
+filled (`QWX_CHIPS=wcn6855` leaves the other chip out).
 
 **The system disk needs** (separate pull requests): the m27aot fix that makes `_os_feature_enabled_impl` return a
 bool (without it airportd keeps Wi-Fi off), and the sandbox stand-in with per-process state (without it wifip2pd
@@ -110,13 +127,37 @@ The first two entries are the AX200; then the integrated parts and the AX210 gen
   switch, scan under traffic, firmware crash and hang, stuck transmit queue, radio switch, heat (2725 only), and access
   points with long beacons, no low rates, 802.11b protection, lost handshake answers and repeated frames.
 - An AX210 or AX211 whose own memory names no radio type gets it from the radio module (51f0 with a blank OTP: joins).
+- 9260, 9560, 9462 (2026-12-15, headless 27.3, on an emulated card that Linux 7.3.8 passes without a complaint). Both drivers on
+  2526, 9df0 and, as a JF radio behind an AX201 id, 02f0: WPA2 join at boot, DHCP, ping, 24 MiB down and 20 MiB up with matching
+  checksums; 2526 and 02f0 again after a reboot, 2526 also on the open network. AnathemaWiFi only, one boot each: 271b 271c a370
+  30dc 31dc, a 9462, a 9462 on 34f0, 5 GHz, a hidden network. The 9461 was only checked by name. On 2526 also: the driver settles at the
+  fastest rate that gets through (24, 5.5 and 1 Mb/s when only that much does, 54 again when the air is clear) without losing one of
+  6707 pings; firmware crash and hang, DMA error, stuck transmit queue, heat, radio switch, rekeys, channel switch, 802.11b protection,
+  repeated frames, a scan under traffic, leaving under load.
+
+**Qualcomm WCN6855 and QCA6390**, also only on an emulated card (`wcn6855`, our own model, which does not run Qualcomm's
+firmware; Linux's ath11k passes on it), headless 27.3:
+
+- Both chips with both drivers: WPA2 join (AnxWiFi80211 through its `anx80211_testjoin` hook), DHCP, ping, 32 MiB down and
+  up with matching checksums, and the same after a reboot.
+- AnathemaWiFi, both chips: an access point that says its handshake messages again, sends frames twice and has long
+  beacons (over 600 bytes); a replayed frame; group and pairwise rekeys; the access point's change to another channel; a firmware crash and
+  a firmware that stops answering (both restarted by themselves).
+- AnathemaWiFi, WCN6855: a 5 GHz and a hidden network, a wrong password (stays down), `net.anxwifi.country` (leaves a
+  channel the new country does not have), a board data variant named by SMBIOS, an interrupt that never comes (noticed,
+  then polled every 5 ms).
 
 Known limits:
 
-- The chips in the table at the top only; 7000/8000/9000 cards need the older transport.
+- The chips in the table at the top only; 7000 and 8000 series cards are older than the 9000 and not covered.
+- 9260/9560 on their own ids: the firmware has no rate control of its own, so the driver does it (AMRR): it starts at the
+  slowest rate after a join and goes up one step every half second while there is traffic.
 - 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211 (no scan of those channels, and the front ends have no 6 GHz band).
 - AX210/AX211: the PNVM always comes from Intel's file. Some laptop makers keep their own in a UEFI variable
   (`UefiCnvWlanOemSignedPnvm`); it is not read. Linux falls back to the file too when the variable is not there.
+- Qualcomm: one MSI vector, no 6 GHz, no fragments. The radio switch is not read (ath11k, which this follows, has no code
+  for it). The QCA2066 (also 17cb:1103) is recognised and refused. OpenBSD has the QCA6390 switched off, so that chip is
+  the less proven one.
 - Legacy rates only (11a/b/g, at most 54 Mb/s): the association carries no HT/VHT/HE capabilities.
 - WPA2-PSK (CCMP) and open only: no WPA3/SAE, 802.1X, TKIP or PMF. No power save, no background scanning, roaming
   only after link loss. An access point that moves to another channel of the same band is followed; to the other band,
@@ -133,6 +174,38 @@ Known limits:
   relaxation, nothing in this tree does it.
 - The Wi-Fi menu in the menu bar and Control Center highlight but draw no window (a platform drawing issue, the
   data reaches ControlCenter); use System Settings.
+
+## MediaTek MT7921 and MT7922
+
+Both drivers can also carry a second chip backend, `../AnathemaWiFi/src/mt76`, for the cards in many AMD laptops:
+
+| chip | PCI ids (14c3:) | firmware |
+|------|-----------------|----------|
+| MT7921 (also sold as AMD RZ608) | 7961 0608 | `WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_1.bin` |
+| MT7922 (also sold as AMD RZ616) | 7922 0616 | `WIFI_MT7922_patch_mcu_1_1_hdr.bin`, `WIFI_RAM_CODE_MT7922_1.bin` |
+
+The MT7920 and the MT7925 are not supported. Add `M27_WIFI_MT76=1` to the stick
+build. It downloads MediaTek's files from linux-firmware (pinned, hashes checked, `fetch_firmware_mt76.py`), embeds them, and puts
+MediaTek's licence and the notice of two BSD-3-Clause-Clear functions next to the stick. `build.sh` alone takes
+`MT76_FW_DIR=dir` with those files. Without either, the kext has no MediaTek code.
+
+**Radio rules.** Before the first frame the driver gives the firmware the country records of its own file, the channels
+it may use and a power limit for every channel and rate. A card that refuses any of them is stopped, and before each
+join the limit is read back. Channels and limits are always this driver's world domain, the lowest of the public rules
+named in `mt76_air.c`: 2.4 GHz channels 1-11 at 20 dBm; 12, 13 and all of 5 GHz only where an access point is heard;
+52-144 as radar channels; 5725-5850 MHz at 13 dBm; channel 14 and anything above 165 never. A country (`anxwifi_country=XX`,
+`net.anxwifi.country`, or macOS) only picks the firmware's records. Without one it is "00", the world.
+
+**Tested only in QEMU, on our own model of the two chips, with MediaTek's real firmware files downloaded to it. No real
+card has run this yet.** See the pull request that added it for the list.
+
+Limits, besides those above for all cards:
+
+- 2.4 and 5 GHz, 20 MHz, no 6 GHz.
+- When the access point moves to another channel, the driver stops sending, leaves, and joins it again there: some
+  seconds without a network.
+- The access point's WMM parameters are not used, and the power constraint it may announce is not applied.
+- Nothing is sent to keep an idle link alive. Whether MediaTek's firmware does that by itself is not known without a card.
 
 ## How it was written: clean room
 

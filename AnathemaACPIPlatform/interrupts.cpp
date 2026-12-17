@@ -34,12 +34,18 @@ bool AnathemaCPU::bringUp(AnathemaCPUInterruptController *ic, UInt32 lapicId, UI
     return true;
 }
 void AnathemaCPU::initCPU(bool) {
-    controller->enableCPUInterrupt(this);
+    // a CPU that comes back from sleep is counted and has its handler already
+    if (getCPUState() != kAnCPUStateStopped) controller->enableCPUInterrupt(this);
     setCPUState(kAnCPUStateRunning);
 }
 void AnathemaCPU::quiesceCPU(void) {}
 kern_return_t AnathemaCPU::startCPU(vm_offset_t, vm_offset_t) { return KERN_SUCCESS; }   // XNU sends the SIPI itself
-void AnathemaCPU::haltCPU(void) {}
+// IOCPUSleepKernel, for a system sleep: the other CPUs first, which the kernel takes off line itself once this returns
+// (it panics with "Spurious wakeup" if one still says it runs), then the boot CPU, on which the machine sleeps here.
+void AnathemaCPU::haltCPU(void) {
+    if (index) setCPUState(kAnCPUStateStopped);
+    else if (platform) platform->sleepMachine();
+}
 const OSSymbol *AnathemaCPU::getCPUName(void) {
     char name[16];
     snprintf(name, sizeof(name), "CPU%u", (unsigned)index);
@@ -62,6 +68,7 @@ bool AnathemaIOAPIC::addChip(uint64_t pa, UInt32 gsiBase) {
     c.map = map; c.regs = (volatile uint32_t *)map->getVirtualAddress();
     c.gsiBase = gsiBase;
     c.pins = ((apicRead(c, 1) >> 16) & 0xff) + 1;
+    if (c.pins > kAnIOAPICMaxPins) c.pins = kAnIOAPICMaxPins;
     for (UInt32 p = 0; p < c.pins; p++) { apicWrite(c, 0x10 + 2 * p, 0x10000); apicWrite(c, 0x11 + 2 * p, 0); }
     UInt32 end = gsiBase + c.pins;
     if (end > kAnIOAPICMaxGSI) end = kAnIOAPICMaxGSI;
@@ -97,6 +104,19 @@ void AnathemaIOAPIC::route(UInt32 gsi, bool masked) {
         apicWrite(c, 0x10 + 2 * pin, low);
         return;
     }
+}
+
+void AnathemaIOAPIC::save(void) {
+    for (UInt32 i = 0; i < nchips; i++)
+        for (UInt32 p = 0; p < chips[i].pins; p++)
+            saved[i][p] = apicRead(chips[i], 0x10 + 2 * p) | (uint64_t)apicRead(chips[i], 0x11 + 2 * p) << 32;
+}
+void AnathemaIOAPIC::restore(void) {
+    for (UInt32 i = 0; i < nchips; i++)
+        for (UInt32 p = 0; p < chips[i].pins; p++) {
+            apicWrite(chips[i], 0x11 + 2 * p, (uint32_t)(saved[i][p] >> 32));
+            apicWrite(chips[i], 0x10 + 2 * p, (uint32_t)saved[i][p] & ~0x5000u);      // not the two read-only status bits
+        }
 }
 
 IOInterruptAction AnathemaIOAPIC::getInterruptHandlerAddress(void) {

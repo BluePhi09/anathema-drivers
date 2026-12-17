@@ -4,12 +4,19 @@
 #include <stddef.h>
 
 enum {
-    DW_CON = 0x00, DW_TAR = 0x04, DW_DATA_CMD = 0x10, DW_FS_HCNT = 0x1c, DW_FS_LCNT = 0x20, DW_INTR_MASK = 0x30,
-    DW_CLR_INTR = 0x40, DW_ENABLE = 0x6c, DW_STATUS = 0x70, DW_TXFLR = 0x74, DW_RXFLR = 0x78,
-    DW_TX_ABRT_SOURCE = 0x80, DW_ENABLE_STATUS = 0x9c, DW_COMP_PARAM = 0xf4, DW_COMP_TYPE = 0xfc,
+    DW_CON = 0x00, DW_TAR = 0x04, DW_DATA_CMD = 0x10, DW_SS_HCNT = 0x14, DW_SS_LCNT = 0x18, DW_FS_HCNT = 0x1c,
+    DW_FS_LCNT = 0x20, DW_INTR_MASK = 0x30, DW_CLR_INTR = 0x40, DW_ENABLE = 0x6c, DW_STATUS = 0x70, DW_TXFLR = 0x74,
+    DW_RXFLR = 0x78, DW_SDA_HOLD = 0x7c, DW_TX_ABRT_SOURCE = 0x80, DW_ENABLE_STATUS = 0x9c, DW_COMP_PARAM = 0xf4, DW_COMP_TYPE = 0xfc,
 };
 #define DW_MAGIC 0x44570140u
 enum { DW_CMD_READ = 0x100, DW_CMD_STOP = 0x200, DW_CMD_RESTART = 0x400 };
+
+/* the bus timing the firmware gives (SSCN, FMCN) and the speed its devices want; 0: keep what is there */
+struct DWTiming {
+    uint16_t ss_hcnt, ss_lcnt, fs_hcnt, fs_lcnt;
+    uint32_t sda_hold;
+    int standard;                       /* a device on the bus is no faster than 100 kHz */
+};
 
 /* the controller's registers: the kext maps them, the test fakes them */
 struct DWBus {
@@ -17,6 +24,7 @@ struct DWBus {
     void (*write)(void *, uint32_t, uint32_t);
     void (*delay)(void *, uint32_t us);
     void *ctx;
+    const DWTiming *timing;             /* none: fast mode with the firmware's counts */
 };
 
 static inline uint32_t dw_r(DWBus *b, uint32_t r) { return b->read(b->ctx, r); }
@@ -31,14 +39,21 @@ static inline int dw_enable(DWBus *b, int on) {
     return 0;
 }
 
-/* master, fast mode, 7 bit. The firmware's bus timing is kept when it set one. */
+/* master, 7 bit, fast mode unless a device needs standard. Counts from the firmware's SSCN and FMCN (as OpenBSD's
+ * dwiic_acpi takes them), else what the registers hold, else made up for a 100 to 133 MHz clock. */
 static inline int dw_init(DWBus *b, uint8_t address) {
+    const DWTiming *t = b->timing;
+    int standard = t && t->standard;
     if (dw_r(b, DW_COMP_TYPE) != DW_MAGIC) return 0;
     if (!dw_enable(b, 0)) return 0;
-    dw_w(b, DW_CON, 0x65);                       /* master, fast, restart, slave off */
+    dw_w(b, DW_CON, standard ? 0x63 : 0x65);     /* master, standard or fast, restart, slave off */
     dw_w(b, DW_TAR, address);
     dw_w(b, DW_INTR_MASK, 0);
-    if (!dw_r(b, DW_FS_HCNT)) { dw_w(b, DW_FS_HCNT, 0x87); dw_w(b, DW_FS_LCNT, 0xf8); }
+    if (t && t->ss_hcnt && t->ss_lcnt) { dw_w(b, DW_SS_HCNT, t->ss_hcnt); dw_w(b, DW_SS_LCNT, t->ss_lcnt); }
+    else if (standard && !dw_r(b, DW_SS_HCNT)) { dw_w(b, DW_SS_HCNT, 0x214); dw_w(b, DW_SS_LCNT, 0x271); }
+    if (t && t->fs_hcnt && t->fs_lcnt) { dw_w(b, DW_FS_HCNT, t->fs_hcnt); dw_w(b, DW_FS_LCNT, t->fs_lcnt); }
+    else if (!dw_r(b, DW_FS_HCNT)) { dw_w(b, DW_FS_HCNT, 0x87); dw_w(b, DW_FS_LCNT, 0xf8); }
+    if (t && t->sda_hold) dw_w(b, DW_SDA_HOLD, t->sda_hold);
     return dw_enable(b, 1);
 }
 
@@ -127,6 +142,47 @@ static inline uint32_t crs_memory32(const uint8_t *crs, size_t len) {
         size_t size = tag & 0x80 ? (i + 3 > len ? len : 3 + (size_t)le16(crs + i + 1)) : 1 + (size_t)(tag & 7);
         if (i + size > len || (tag >> 3) == 0x0f) break;
         if (tag == 0x86 && size >= 12) return (uint32_t)le16(crs + i + 4) | (uint32_t)le16(crs + i + 6) << 16;
+        i += size;
+    }
+    return 0;
+}
+
+/* the connection speed of the first I2cSerialBus descriptor in Hz, 0 if there is none */
+static inline uint32_t crs_i2c_speed(const uint8_t *crs, size_t len) {
+    for (size_t i = 0; i < len;) {
+        uint8_t tag = crs[i];
+        size_t size = tag & 0x80 ? (i + 3 > len ? len : 3 + (size_t)le16(crs + i + 1)) : 1 + (size_t)(tag & 7);
+        if (i + size > len || (tag >> 3) == 0x0f) break;
+        if (tag == 0x8e && size >= 18 && crs[i + 5] == 1)
+            return (uint32_t)le16(crs + i + 12) | (uint32_t)le16(crs + i + 14) << 16;
+        i += size;
+    }
+    return 0;
+}
+
+/* GpioInt flags, as the descriptor has them: bit 0 edge (else level), bits 2:1 active high, low, both */
+enum { GPIO_INT_EDGE = 1, GPIO_INT_POLARITY = 3 << 1, GPIO_INT_ACTIVE_LOW = 1 << 1, GPIO_INT_ACTIVE_BOTH = 2 << 1 };
+
+/* the first GpioInt (a GPIO connection of interrupt type) of a _CRS buffer: its first pin, its flags and the path of
+ * its controller, NUL-terminated in path[max]. 1 if there is one */
+static inline int crs_gpio_int(const uint8_t *crs, size_t len, uint16_t *pin, uint16_t *flags, char *path,
+                               size_t max) {
+    for (size_t i = 0; i < len;) {
+        uint8_t tag = crs[i];
+        size_t size = tag & 0x80 ? (i + 3 > len ? len : 3 + (size_t)le16(crs + i + 1)) : 1 + (size_t)(tag & 7);
+        if (i + size > len || (tag >> 3) == 0x0f) break;
+        if (tag == 0x8c && size >= 23 && crs[i + 4] == 0) {
+            const uint8_t *d = crs + i;
+            size_t pins = le16(d + 14), name = le16(d + 17), vendor = le16(d + 19), end = vendor ? vendor : size;
+            if (pins < 23 || pins + 2 > name || name >= end || end > size || !max) return 0;
+            size_t n = 0;
+            while (name + n < end && d[name + n] && n + 1 < max) { path[n] = (char)d[name + n]; n++; }
+            if (!n || name + n >= end || d[name + n]) return 0;      /* empty, unterminated or too long */
+            path[n] = 0;
+            *pin = le16(d + pins);
+            *flags = le16(d + 7);
+            return 1;
+        }
         i += size;
     }
     return 0;

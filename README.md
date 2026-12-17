@@ -33,8 +33,13 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 - The loader (`crates/anathema-xboot/src/usbmap.rs`) picks the ports per xHCI at boot:
   - it reads the protocol caps and the ACPI `_UPC`/`_PLD` of the controller's port devices in the DSDT and SSDTs
-  - it drops non-connectable ports, and over 15 it drops in this order: ports with no ACPI node, hidden ports, USB3, then USB2
-  - it writes `IODeviceTree:/anathema-usb/xhci@B,D,F` with one `port@N` child per kept port
+  - it drops ports that the tables plainly call non-connectable, and over 15 it drops in this order: ports with no ACPI
+    node, hidden ports, USB3, then USB2. It reads the tables without running them, so where a method has conditions or a
+    value is changed later it knows nothing and the port stays
+  - ports with a device on them at that moment go last, whatever the tables say: one of them can be the stick macOS starts from
+  - it writes `IODeviceTree:/anathema-usb/xhci@B,D,F` with one `port@N` child per kept port. A port above 15 gets a
+    `usb-port-location`, a free number from 1 to 15: its place in the location ID, which has four bits for it. Without
+    one macOS says `createPort: failed to attach or start port 17`
 - This probe-only kext matches every xHCI (score 100000, before Apple's drivers start), sets the property when a
   node with the same `pci-location` exists, and never attaches.
 - Overrides on the stick's EFI partition:
@@ -44,6 +49,25 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
   hardware it also keeps a copy of the firmware's DSDT/SSDTs in `\anathema\firmware-acpi\`.
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
+
+# AnathemaEM: Intel gigabit Ethernet (em(4) port)
+
+A port of OpenBSD's em(4) (its shared code compiled as it is, apart from three marked fixes): the I210/I211,
+I350, 82576, 82574, 82540EM and the chipset LAN (82577/82578, 82579, I217, I218, I219 up to Panther Lake). One queue
+pair, MSI-X on the I210/I350/82576 and MSI elsewhere, checksum offload, 1000/100/10 media. Built by the portable 27.3
+stick with `M27_NET=1`, in place of AnathemaGbE (`M27_NET_GBE=1` picks AnathemaGbE instead); tested on QEMU models
+only. See `AnathemaEM/README.md`.
+
+# AnathemaIGC: Intel I225/I226 2.5 gigabit Ethernet
+
+A port of OpenBSD's igc(4): one queue pair, one MSI-X vector, checksum offload, 2500/1000/100/10 media. Built by the
+27.3 stick with `M27_NET_IGC=1` (with `M27_NET=1`); tested on QEMU's emulated I226-V only. See `AnathemaIGC/README.md`.
+
+# AnathemaIX: Intel 82599/X520, X540 and X550 10 gigabit Ethernet
+
+A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vector), checksum offload,
+10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
+with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
 
 ## Building on Linux
 
