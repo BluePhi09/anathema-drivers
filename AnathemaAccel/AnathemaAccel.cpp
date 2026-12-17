@@ -31,6 +31,8 @@ bool AnathemaAccel::start(IOService *provider)
 // ---- stage 2: an AGDC service for the GPU, so IOPresentment's device map finds one. The vendor hook logs
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
 #include "AGDC.h"
+bool anathemaDisplayPipesOn();
+#include <IOKit/graphics/IOFramebuffer.h>
 
 class AnathemaAGDC : public AppleGraphicsDeviceControl {
 	OSDeclareDefaultStructors(AnathemaAGDC)
@@ -49,19 +51,28 @@ bool AnathemaAGDC::start(IOService *provider)
 	return ok;
 }
 
-// the framebuffer that IONDRVFramebuffer drives on the same PCI device
-static IOService *siblingFramebuffer(IOService *pci)
+// the framebuffers on the same PCI device (IONDRVFramebuffer's one, or AnathemaFB's, one per output on virtio-gpu),
+// ordered by their AnathemaFBHead property (output 0 has none)
+static uint32_t siblingFramebuffers(IOService *pci, IOService **out, uint32_t max)
 {
-	IOService *fb = nullptr;
+	uint32_t n = 0;
 	OSIterator *it = pci->getChildIterator(gIOServicePlane);
 	if (it) {
 		while (OSObject *o = it->getNextObject()) {
 			IOService *s = OSDynamicCast(IOService, o);
-			if (s && s->metaCast("IOFramebuffer")) { fb = s; break; }
+			if (s && s->metaCast("IOFramebuffer") && n < max) out[n++] = s;
 		}
 		it->release();
 	}
-	return fb;
+	auto headOf = [](IOService *s) -> uint32_t {
+		OSNumber *h = OSDynamicCast(OSNumber, s->getProperty("AnathemaFBHead"));
+		return h ? h->unsigned32BitValue() : 0;
+	};
+	for (uint32_t i = 1; i < n; i++)
+		for (uint32_t j = i; j > 0 && headOf(out[j]) < headOf(out[j - 1]); j--) {
+			IOService *t = out[j]; out[j] = out[j - 1]; out[j - 1] = t;
+		}
+	return n;
 }
 
 IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *in, unsigned long inSize,
@@ -83,13 +94,15 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		return kIOReturnSuccess;
 	case 0x980: { // kAGDCGPUCapability: framebuffer count @0x30, then the framebuffers from @0x3c as IOService
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
-		IOService *fb = siblingFramebuffer(getProvider());
-		IOLog("anathema-agdc: gpu capability, framebuffer %s id 0x%llx\n", fb ? fb->getName() : "none",
-		      fb ? fb->getRegistryEntryID() : 0ULL);
-		if (!o || osz < 0x44 || !fb) return kIOReturnBadArgument;
+		IOService *fbs[8];
+		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
+		if (o && n > 1 && osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply
+		IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
+		      n ? fbs[0]->getName() : "none", n ? fbs[0]->getRegistryEntryID() : 0ULL);
+		if (!o || osz < 0x44 || !n) return kIOReturnBadArgument;
 		bzero(o, osz);
-		*(uint32_t *)(o + 0x30) = 1;
-		*(uint64_t *)(o + 0x3c) = (uint64_t)(uintptr_t)fb;
+		*(uint32_t *)(o + 0x30) = n;
+		for (uint32_t i = 0; i < n; i++) *(uint64_t *)(o + 0x3c + 8 * i) = (uint64_t)(uintptr_t)fbs[i];
 		return kIOReturnSuccess;
 	}
 	case 0x2001:
@@ -112,6 +125,18 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint64_t *)(plane + 0x1c) = 1;
 			*(uint32_t *)(plane + 0x24 + 0x10) = 0x1;
 		}
+		if (q[1] == 0x02 && osz >= 0xc + 0x32c && anathemaDisplayPipesOn()) {
+			// table 0x02 is gamma (gpu-cleanroom spec 15): one linear table for plane 0 (plane mask @4), type
+			// 0x200 @0x10, values 0.0..1.0 @0x20/@0x24 (floats, as bits), 256 points @0x28. With no entry for plane
+			// 0, CoreDisplay logged "Attempting to get capabilities from plane with no gamma"; the tables it now
+			// sends with transactions are ignored (identity, the pixels go out unchanged)
+			uint8_t *gm = o + 0xc;
+			*(uint64_t *)(gm + 0x04) = 1;
+			*(uint32_t *)(gm + 0x10) = 0x200;
+			*(uint32_t *)(gm + 0x20) = 0x00000000;   // 0.0f
+			*(uint32_t *)(gm + 0x24) = 0x3f800000;   // 1.0f
+			*(uint64_t *)(gm + 0x28) = 256;
+		}
 		if (q[1] == 0x40 && osz >= 0xc + 0x32c) {
 			// table 0x40 is the inline buffer (IB). IOPresentment only builds InlineBufferDictionary from an
 			// entry with nonzero max height/width, and CoreDisplay calls the capabilities MALFORMED (0x2004,
@@ -127,16 +152,62 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		if (logged++ < 24) IOLog("anathema-agdc: 0x711 table type 0x%x (asked %u entries)\n", q[1], q[2]);
 		return kIOReturnSuccess;
 	}
-	case 0x921: // logical device capabilities, 176 bytes in/out (u32 device/stream id first). v1: keep the id,
-	            // report nothing else; bit 0 of byte 8 would ask IOPresentment to gather link capabilities
+	case 0x921: { // logical device capabilities, 176 bytes in/out (u32 device/stream id first). The endpoint
+	              // (gpu-cleanroom spec 14): IOPresentment's EndPointDictionary comes only from this reply, and
+	              // CoreDisplay skips every display-pipe commit while its active width or height is 0 ("Invalid end
+	              // point size"). Filled from the framebuffer's current mode; bit 0 of +8 (gather link capabilities)
+	              // stays 0.
 		if (!o || osz < 0xb0) return kIOReturnBadArgument;
-		{
-			uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
-			bzero(o, 0xb0);
-			*(uint32_t *)o = id;
+		uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
+		bzero(o, 0xb0);
+		*(uint32_t *)o = id;
+		IOService *fbs[8];
+		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
+		IOFramebuffer *fb = n ? OSDynamicCast(IOFramebuffer, fbs[id < n ? id : 0]) : nullptr;
+		IODisplayModeID mode = 0;
+		IOIndex depth = 0;
+		IOTimingInformation t;
+		IOPixelInformation px;
+		bzero(&t, sizeof t);
+		bzero(&px, sizeof px);
+		bool haveMode = fb && fb->getCurrentDisplayMode(&mode, &depth) == kIOReturnSuccess;
+		bool haveTiming = haveMode && fb->getTimingInfoForDisplayMode(mode, &t) == kIOReturnSuccess &&
+		                  (t.flags & kIODetailedTimingValid) && t.detailedInfo.v2.pixelClock &&
+		                  t.detailedInfo.v2.horizontalActive && t.detailedInfo.v2.verticalActive &&
+		                  !(t.flags & kIOScalingInfoValid);
+		bool havePixels = haveMode && fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &px) == kIOReturnSuccess;
+		const IODetailedTimingInformationV2 &d = t.detailedInfo.v2;
+		uint32_t w = 0, h = 0;
+		if (haveTiming) {
+			// a full timing: clock, active and blanking together, so the derived refresh is the real one
+			w = d.horizontalActive;
+			h = d.verticalActive;
+			*(uint64_t *)(o + 0x2c) = d.pixelClock;
+			*(uint64_t *)(o + 0x34) = d.minPixelClock ? d.minPixelClock : d.pixelClock;
+			*(uint64_t *)(o + 0x3c) = d.maxPixelClock ? d.maxPixelClock : d.pixelClock;
+			*(uint32_t *)(o + 0x48) = d.horizontalBlanking;
+			*(uint32_t *)(o + 0x4c) = d.horizontalSyncOffset;
+			*(uint32_t *)(o + 0x50) = d.horizontalSyncPulseWidth;
+			*(uint32_t *)(o + 0x58) = d.verticalBlanking;
+			*(uint32_t *)(o + 0x5c) = d.verticalSyncOffset;
+			*(uint32_t *)(o + 0x60) = d.verticalSyncPulseWidth;
+		} else if (havePixels) {
+			// no usable timing (IONDRV, a scaled mode): the active size only, clock and blanking 0, so
+			// IOPresentment keeps its 60 Hz default instead of deriving 0 Hz
+			w = (uint32_t)px.activeWidth;
+			h = (uint32_t)px.activeHeight;
 		}
+		*(uint32_t *)(o + 0x44) = w;
+		*(uint32_t *)(o + 0x54) = h;
 		*outSize = 0xb0;
+		static int logged;
+		if (logged++ < 8)
+			IOLog("anathema-agdc: logical device %u: %s mode %d: endpoint %ux%u, %s, clock %llu Hz, blanking %u/%u\n", id,
+			      fb ? fb->getName() : "no framebuffer", (int)mode, w, h,
+			      haveTiming ? "timing" : havePixels ? "active size only" : "nothing", haveTiming ? d.pixelClock : 0ull,
+			      haveTiming ? d.horizontalBlanking : 0, haveTiming ? d.verticalBlanking : 0);
 		return kIOReturnSuccess;
+	}
 	default:
 		return kIOReturnUnsupported;
 	}
