@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+// Host tests for radeon_probe.c. The discovery binary and VFCT table are built here from the layouts in discovery.h and
+// atombios.h with made-up base addresses: no dump of a real GPU. The IP versions are the ones public for Krackan Point
+// (amdgpu sources, Mesa ac_gpu_info.c). Run: ./run.sh
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../radeon_probe.h"
+
+static uint8_t bin[RP_DISCOVERY_TMR_SIZE];
+static size_t at;
+static void w8(size_t o, unsigned v) { bin[o] = (uint8_t)v; }
+static void w16(size_t o, unsigned v) { w8(o, v); w8(o + 1, v >> 8); }
+static void w32(size_t o, uint32_t v) { w16(o, v); w16(o + 2, v >> 16); }
+static uint16_t sum(size_t o, size_t n) { uint16_t s = 0; while (n--) s += bin[o++]; return s; }
+
+struct ipdef { unsigned hw, inst, maj, min, rev, var, sub, nbase; };
+// GC 11.5.2, DCN 3.5.0 (DMU), PSP/SMU 14.0.4, SDMA 6.1.2, VCN 4.0.5 (revision with "encode disabled" bit 0x80 set,
+// amdgpu strips bits 7:6), VPE 6.1.3, NBIF, MMHUB, OSSSYS, HDP, a second VCN instance-less entry
+static const struct ipdef krackan[] = {
+	{11, 0, 11, 5, 2, 0, 0, 2}, {271, 0, 3, 5, 0, 0, 0, 3}, {255, 0, 14, 0, 4, 0, 0, 2}, {1, 0, 14, 0, 4, 0, 0, 1},
+	{42, 0, 6, 1, 2, 0, 0, 1}, {12, 0, 4, 0, 5 | 0x80, 0, 0, 2}, {21, 0, 6, 1, 3, 0, 0, 1}, {108, 0, 7, 11, 3, 0, 0, 2},
+	{34, 0, 3, 3, 1, 0, 0, 1}, {40, 0, 6, 1, 0, 0, 0, 1}, {41, 0, 6, 1, 0, 0, 0, 1}, {4, 0, 14, 0, 0, 1, 2, 1},
+};
+
+// binary_header, ip_discovery_header (version iv, 64-bit bases if wide), one die; returns binary size
+static size_t build(const struct ipdef *ips, int n, int iv, int wide)
+{
+	memset(bin, 0, sizeof(bin));
+	size_t ih = 0x60, die = ih + 0x50;  // header 0x34 bytes, ip header 0x4c; leave gaps like the real table
+	w32(ih, 0x53445049); w16(ih + 4, iv); w32(ih + 8, 0); w16(ih + 12, 1);
+	w16(ih + 14, 0); w16(ih + 16, die);  // die_info[0]
+	if (wide) w8(ih + 14 + 64, 1);       // base_addr_64_bit after die_info[16]
+	w16(die, 0); w16(die + 2, n);
+	at = die + 4;
+	for (int i = 0; i < n; i++) {
+		w16(at, ips[i].hw); w8(at + 2, ips[i].inst); w8(at + 3, ips[i].nbase);
+		w8(at + 4, ips[i].maj); w8(at + 5, ips[i].min); w8(at + 6, ips[i].rev); w8(at + 7, ips[i].sub | ips[i].var << 4);
+		at += 8;
+		for (unsigned k = 0; k < ips[i].nbase; k++) {
+			if (wide) { w32(at, 0x1000 * (i + 1) + k); w32(at + 4, 0xabc0); at += 8; }  // upper half: ASIC-specific bits
+			else { w32(at, 0x1000 * (i + 1) + k); at += 4; }
+		}
+	}
+	size_t ipsize = at - ih;
+	w16(ih + 6, ipsize);
+	// binary header: signature, version 1.0, checksum, size, table_list[IP_DISCOVERY]
+	w32(0, 0x28211407); w16(4, 1); w16(6, 0);
+	w16(12, ih); w16(14, sum(ih, ipsize)); w16(16, ipsize);
+	w16(10, at);
+	w16(8, sum(10, at - 10));
+	return at;
+}
+
+static char seen[512];
+static void collect(void *ctx, const char *block, const char *file) { (void)ctx; strcat(seen, block); strcat(seen, ":"); strcat(seen, file); strcat(seen, " "); }
+
+// register mock: MM_INDEX/MM_INDEX_HI/MM_DATA over a fake VRAM, plus MEMSIZE and C2PMSG_33
+static uint8_t *vram; static uint64_t vram_size; static uint32_t idx, idxhi, memsize_mb, c2p, writes, ready_after;
+static uint32_t mrd(void *c, uint32_t r)
+{
+	(void)c;
+	if (r == RP_mmRCC_CONFIG_MEMSIZE) return memsize_mb;
+	if (r == RP_mmMP0_SMN_C2PMSG_33) return ready_after && ready_after-- ? 0 : c2p;
+	if (r == RP_mmMM_INDEX) return idx;
+	if (r == RP_mmMM_INDEX_HI) return idxhi;
+	if (r == RP_mmMM_DATA) {
+		uint64_t p = ((uint64_t)idxhi << 31) | (idx & 0x7fffffff);
+		assert(idx & 0x80000000u);
+		uint32_t v; memcpy(&v, vram + p, 4); return v;
+	}
+	return ~0u;
+}
+static void mwr(void *c, uint32_t r, uint32_t v) { (void)c; writes++; if (r == RP_mmMM_INDEX) idx = v; else if (r == RP_mmMM_INDEX_HI) idxhi = v; else assert(!"write outside the MM_INDEX window"); }
+static unsigned slept; static void msleep(void *c, unsigned ms) { (void)c; slept += ms; }
+static int aper_size_ok; static int aper(void *c, uint64_t pos, uint8_t *b, size_t len) { (void)c; if (!aper_size_ok) return -1; memcpy(b, vram + pos, len); return 0; }
+
+int main(void)
+{
+	struct rp_result r; char err[128];
+	int n = (int)(sizeof(krackan) / sizeof(krackan[0]));
+
+	// 1. Krackan-like table, discovery version 4 with 32-bit bases
+	size_t sz = build(krackan, n, 4, 0);
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0);
+	assert(r.count == n && r.num_dies == 1 && r.bin_size == sz);
+	assert(rp_version(&r, 11) == RP_IP_VERSION(11, 5, 2));
+	assert(rp_version(&r, 12) == RP_IP_VERSION(4, 0, 5));  // VCN: en/decode bits gone
+	assert(rp_version(&r, 271) == RP_IP_VERSION(3, 5, 0));
+	assert(r.block[0].base0 == 0x1000 && r.block[11].variant == 1 && r.block[11].subrev == 2);
+	seen[0] = 0;
+	int fw = rp_firmware(&r, collect, NULL);
+	printf("firmware (%d): %s\n", fw, seen);
+	const char *want[] = { "GC:gc_11_5_2_pfp", "GC:gc_11_5_2_me ", "GC:gc_11_5_2_mec ", "GC:gc_11_5_2_rlc", "GC:gc_11_5_2_imu",
+	                       "GC:gc_11_5_2_mes_2", "GC:gc_11_5_2_mes1", "PSP:psp_14_0_4_toc", "PSP:psp_14_0_4_ta",
+	                       "SDMA:sdma_6_1_2", "VCN:vcn_4_0_5", "VPE:vpe_6_1_3", "DCN:dcn_3_5_dmcub" };
+	for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) { if (!strstr(seen, want[i])) printf("missing %s\n", want[i]); assert(strstr(seen, want[i])); }
+	assert(fw == 13);  // no SMU file: APUs get their SMU firmware from the system BIOS
+	assert(!strstr(seen, "SMU:"));
+
+	// 2. version 3 and 64-bit bases (version 4 flag): base truncated to 30 bits like amdgpu
+	build(krackan, n, 4, 1);
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.count == n && r.block[1].base0 == 0x2000);
+	build(krackan, n, 2, 0);  // pre-v3: no variant/subrev, nibble is harvest
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.block[11].variant == 0 && r.block[11].harvest == 2);
+
+	// 3. broken tables fail with a reason, never read past the buffer (run.sh builds with ASan)
+	build(krackan, n, 4, 0); bin[0] ^= 1;
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == -2);
+	sz = build(krackan, n, 4, 0); bin[sz - 2] ^= 0x55;
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == -22); printf("checksum: %s\n", err);
+	sz = build(krackan, n, 4, 0);
+	{   // claim more IPs than there are: the walk must stop at binary_size; fix both checksums so only bounds catch it
+		size_t ih = 0x60, die = ih + 0x50; w16(die + 2, 200);
+		w16(14, sum(ih, (size_t)bin[ih + 6] | bin[ih + 7] << 8)); w16(8, sum(10, sz - 10));
+		uint8_t *copy = malloc(sz); memcpy(copy, bin, sz);
+		assert(rp_parse_discovery(copy, sz, &r, err, sizeof(err)) == -22); printf("truncated: %s\n", err);
+		free(copy);
+	}
+	build(krackan, n, 4, 0); w16(10, 0xffff); w16(8, sum(10, sizeof(bin) - 10));  // binary_size beyond the buffer
+	assert(rp_parse_discovery(bin, 512, &r, err, sizeof(err)) == -22);
+
+	// 4. reading through the register mock: MM_INDEX path, aperture path, MM_INDEX forbidden, all-ones BAR
+	sz = build(krackan, n, 4, 0);
+	memsize_mb = 2048; vram_size = (uint64_t)memsize_mb << 20; vram = calloc(1, vram_size);
+	memcpy(vram + vram_size - RP_DISCOVERY_TMR_OFFSET, bin, sizeof(bin));
+	uint8_t got[RP_DISCOVERY_TMR_SIZE]; uint32_t mb, msg;
+	struct rp_mmio m = { NULL, mrd, mwr, aper, msleep, 1 };
+	c2p = 0x80000000u; ready_after = 3; idx = 0x1234; idxhi = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_MM_INDEX);
+	assert(mb == 2048 && slept == 3 && !memcmp(got, bin, sizeof(got)) && idx == 0x1234 && idxhi == 0);  // window restored
+	assert(idx == 0x1234);
+	memset(got, 0, sizeof(got)); aper_size_ok = 1; writes = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_APERTURE && !writes && !memcmp(got, bin, sizeof(got)));
+	aper_size_ok = 0; m.allow_index = 0; writes = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -1 && !writes); printf("read-only: %s\n", err);
+	memsize_mb = ~0u; slept = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -5 && slept == 0);
+	free(vram);
+
+	// 5. VFCT with two images; the second matches 0000:c4:00.0 1002:1114
+	static uint8_t v[0x200]; memset(v, 0, sizeof(v));
+	memcpy(v, "VFCT", 4); v[4] = sizeof(v) & 0xff; v[5] = sizeof(v) >> 8; v[0x34] = 0x4c;
+	size_t o = 0x4c;
+	uint32_t hdr1[] = { 3, 0, 0, 0x73ff1002, 0, 0, 0x10 };   // bus 3 dev 0 fn 0, 1002:73ff, rev, length 16
+	memcpy(v + o, hdr1, 0x1c); o += 0x1c + 0x10;
+	uint32_t hdr2[] = { 0xc4, 0, 0, 0x11141002, 0, 0, 0x80 };
+	memcpy(v + o, hdr2, 0x1c); o += 0x1c;
+	uint8_t *img2 = v + o; img2[0] = 0x55; img2[1] = 0xaa; img2[0x48] = 0x40; memcpy(img2 + 0x44, "ATOM", 4);
+	v[4] = (o + 0x80) & 0xff; v[5] = (o + 0x80) >> 8;  // table ends after the second image
+	const uint8_t *img; uint32_t il;
+	assert(rp_vfct_find(v, sizeof(v), 0xc4, 0, 0, 0x1002, 0x1114, &img, &il) == 0 && img == img2 && il == 0x80);
+	assert(rp_atom_valid(img, il));
+	assert(rp_vfct_find(v, sizeof(v), 0xc5, 0, 0, 0x1002, 0x1114, &img, &il) == -2);
+	assert(rp_vfct_find(v, o + 0x40, 0xc4, 0, 0, 0x1002, 0x1114, &img, &il) == -22);  // image cut off
+	img2[0x45] = 'X'; assert(!rp_atom_valid(img2, 0x80));
+	assert(rp_fnv1a((const uint8_t *)"a", 1) == 0xe40c292c);
+
+	printf("ok\n");
+	return 0;
+}
