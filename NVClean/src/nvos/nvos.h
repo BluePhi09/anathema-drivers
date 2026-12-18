@@ -49,6 +49,18 @@ void nvc_steps_begin(void);                         /* reads nvc_pause and nvc_s
 void nvc_steps_end(void);                           /* no more pauses and no more refusals */
 int nvc_steps_stage(const char *name);              /* a stage as a step; 1: stop here (nvc_stop was reached) */
 
+void nvc_steps_on(void);                            /* nvc_mock: numbering from now, without RM's VT switch */
+int nvc_pramin_open(const nvc_gpu_desc *g);         /* video memory through BAR0's PRAMIN window, for mock.c */
+NvU32 nvc_pramin_rd32(NvU64 fb);
+void nvc_pramin_close(void);
+
+/* mock.c: nvc_mock=1, the test hook for a mock PCI device without GSP or display engine; off by default */
+int nvc_mock(void);
+int nvc_mock_at(const char *stage);                 /* nvc_mock_fail / nvc_mock_hang: 1 = this stage fails */
+unsigned nvc_mock_offsets(NvU64 size, NvU64 extra, NvU64 *out, unsigned max);
+void nvc_mock_bar1_test(nvc_dev *d);                /* sets d->bar1_ok */
+int nvc_mock_display_start(nvc_display *out);       /* kms.c */
+
 /* gpu.c: the start's time limit, and the way back to the boot screen */
 int nvc_start_late(void);                           /* 1: the limit passed; drawing was released without us */
 int nvc_start_done(void);                           /* stops the limit; 0 if it already passed */

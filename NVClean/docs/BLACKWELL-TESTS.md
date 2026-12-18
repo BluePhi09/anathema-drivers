@@ -18,6 +18,25 @@ port's `lspci -vvv`, `/proc/iomem` and `dmesg | grep -i -E "bar|resiz|pci 0000:0
 - That the UEFI GOP runs on the NVIDIA card and the boot screen is on it (BIOS: primary display PCIe, not the HD 4600).
   NVClean takes the card only when the boot screen lies in its BAR1.
 
+### macOS 27.3 breaks a BAR1 of 2 GiB or more
+
+Seen with a mock NVIDIA device in QEMU (2026-12-18, any BAR1 from 2 GiB to 32 GiB, with or without the hypervisor
+CPUID bit, with `pci64=16384`): IOPCIFamily's configurator writes BAR1's upper half with garbage such as `0xf2000000`,
+so BAR1 lands outside the CPU's address space. NVClean then logs "BAR1 (framebuffer window) has no address assigned"
+and leaves the card to the boot framebuffer. A 256 MiB BAR1 is fine. Not yet seen on a real PC, but a 16-24 GB card
+with resizable BAR on (BAR1 16 or 32 GiB) would likely hit it: then the card is not used at all.
+
+NVClean cannot fix this itself: IOPCIFamily configures the bus before any kext runs, and NVClean never moves a BAR.
+The fix belongs in the loader (xboot, proposed, not written): after the firmware's last use of the GOP, for an NVIDIA
+display function with the Resizable BAR capability (PCIe extended capability 0x15) whose BAR1 is larger than 256 MiB,
+turn memory decode off, set BAR1's size to 256 MiB in the capability's control register, read it back, turn decode
+on. The base stays where the firmware put it (a 256 MiB BAR is still aligned there), so the boot screen at BAR1 + 0
+stays valid; the root port's window may stay larger. RM uses only the first 256 MiB anyway (DESIGN.md, "Large
+BAR1"). Until then: turn resizable BAR off in the firmware setup for these tests.
+
+Step 0 therefore also records whether the firmware sized BAR1 above 2 GiB, and if so the first macOS boot shows
+whether 27.3 on real hardware breaks it too (NVClean's record: "has no address assigned", the BARs as IOKit sees them).
+
 ## 1. Build and install
 
 ```
@@ -38,6 +57,7 @@ the series until the cause is known.
 
 | # | Boot args added | What it shows | Pass |
 |---|---|---|---|
+| 0 | `nvc_mock=1` (optional, on the card too) | NVClean's own BAR1 test at every power of two and its hand-over, without NVIDIA's code | `mock BAR1 test` lines, a surface lit at the boot mode |
 | 1 | `nvc=0` | the collection boots with the kext present | desktop on the boot screen |
 | 2 | none, firmware files deliberately absent | family detection, firmware refusal path | record: `PMC_BOOT_42 0x1b3.....: Blackwell GB20x`, firmware "not found", `result failed`, boot screen keeps working |
 | 3 | `nvc_gsponly=1` | FSP boot of GSP, BAR1 bind registers, PRAMIN at 0x10FD40, format-3 page walk, BAR1 test, BAR1 back to physical | `result gsp-only`, `BAR1 test: PASSED`, boot screen back after the start |

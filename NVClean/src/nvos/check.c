@@ -142,6 +142,12 @@ static void step_ended(int n, NvU32 what)
     mk_trace_pin("nvc_stop: stopping after step #%d", n);
 }
 
+/* nvc_mock=1: there is no VT-switch control to start the numbering, so it starts at once */
+void nvc_steps_on(void)
+{
+    if (steps == STEPS_WAIT) steps = STEPS_ON;
+}
+
 int nvc_steps_stage(const char *name)
 {
     int n;
@@ -298,6 +304,11 @@ static void pramin_close(void)
     mk_unmap((void *)pramin);
     win_page = NULL; pramin = NULL;
 }
+
+/* for mock.c */
+int nvc_pramin_open(const nvc_gpu_desc *g) { return pramin_open(g); }
+NvU32 nvc_pramin_rd32(NvU64 a) { return fb_rd32(a); }
+void nvc_pramin_close(void) { pramin_close(); }
 
 /* An instance block's page directory base (RAMIN words 128-131: PAGE_DIR_BASE lo/hi, ADR_LIMIT lo/hi). */
 static NvU64 inst_pdb(const char *what, NvU32 block_reg, NvU32 block_high)

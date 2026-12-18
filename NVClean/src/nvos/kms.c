@@ -314,6 +314,95 @@ static NvU64 ms_since(NvU64 t0) { return (mk_now_ns() - t0) / 1000000; }
         if (nvc_steps_stage(name)) { DFAIL("display: stopped by nvc_stop before: " name); goto done; } \
     } while (0)
 
+/* nvc_mock=1 (mock.c): a display start without the modesetting core. A surface in BAR1 (physical mode there: no page
+ * tables), the boot mode, the test writes and the clear as below, then the caller's real hand-over. The mock device
+ * has no display engine: the harness shows the surface from the line logged here. The numbering began in the GPU
+ * start (mock_gpu_start), so nvc_stop=N counts across both. */
+static void *mock_va;
+
+int nvc_mock_display_start(nvc_display *out)
+{
+    nvc_dev *d = nvc_the_dev;
+    mk_screen sc;
+    NvU64 bar1, bsize, off, size, t0 = mk_now_ns();
+    NvU32 pitch, w, h;
+    int rc = -1;
+
+    mk_memset(out, 0, sizeof(*out));
+    mk_stack_mark();
+    if (!d) goto done;
+    if (!d->bar1_ok && mk_boot_arg("nvc_bar1check", 1)) {
+        DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
+        goto done;
+    }
+    STEP("mock: surface in BAR1");
+    bar1 = d->desc.bar[1].phys; bsize = d->desc.bar[1].size;
+    if (!mk_boot_screen(&sc) || sc.base < bar1 || sc.base >= bar1 + bsize || !sc.width || !sc.height) {
+        DFAIL("display: mock: no boot screen in BAR1 to take the mode from"); goto done;
+    }
+    w = sc.width; h = sc.height;
+    pitch = (w * 4 + 255) & ~255u;
+    size = ((NvU64)pitch * h + 0xffff) & ~0xffffULL;
+    off = mk_boot_arg("nvc_mock_surface", 0);
+    if (!off) off = (sc.base - bar1 + (NvU64)sc.pitch * sc.height + 0xffff) & ~0xffffULL;
+    if (nvc_mock_at("surface") || off + size > bsize) {
+        DFAIL("display: mock: surface at BAR1+0x%llx (%llu bytes) not usable in a BAR1 of %llu bytes",
+              (unsigned long long)off, (unsigned long long)size, (unsigned long long)bsize);
+        goto done;
+    }
+    mock_va = mk_map_phys(bar1 + off, size, MK_CACHE_WC);
+    if (!mock_va) { DFAIL("display: mock: mapping the surface failed"); goto done; }
+    out->phys = bar1 + off;
+
+    STEP("mock: test writes to the surface");
+    {
+        volatile NvU32 *p = mock_va;
+        NvU64 n = size / 4, k, bad = 0;
+        NvU64 probe[4] = { 0, n / 3, (2 * n) / 3, n - 1 };
+        for (k = 0; k < 4; k++) p[probe[k]] = 0x5a000000u | (NvU32)k;
+        __asm__ volatile("sfence" ::: "memory");
+        for (k = 0; k < 4; k++) if (p[probe[k]] != (0x5a000000u | (NvU32)k)) bad++;
+        if (nvc_mock_at("pattern") || bad) {
+            DFAIL("display: surface at 0x%llx: %llu of 4 test writes did not land: not using it",
+                  (unsigned long long)out->phys, (unsigned long long)bad);
+            goto done;
+        }
+        DLOG("display: 4 of 4 test writes read back");
+        STEP("mock: clearing the surface");
+        mk_memset(mock_va, 0, size);
+        __asm__ volatile("sfence" ::: "memory");
+        panic_surf.pitch = pitch; panic_surf.width = w; panic_surf.height = h;
+        panic_surf.va = mock_va;
+    }
+
+    STEP("mock: mode set");
+    if (nvc_mock_at("modeset")) { DFAIL("display: mode set failed (nvc_mock_fail)"); goto done; }
+    out->mode.width = w; out->mode.height = h; out->mode.refresh_mhz = 60000;
+    out->mode.h_active = (NvU16)w; out->mode.h_sync_start = (NvU16)(w + 48);
+    out->mode.h_sync_end = (NvU16)(w + 80); out->mode.h_total = (NvU16)(w + 160);
+    out->mode.v_active = (NvU16)h; out->mode.v_sync_start = (NvU16)(h + 3);
+    out->mode.v_sync_end = (NvU16)(h + 8); out->mode.v_total = (NvU16)(h + 45);
+    out->mode.pclk_khz = (NvU32)((NvU64)out->mode.h_total * out->mode.v_total * 60 / 1000);
+    out->va = mock_va;
+    out->pitch = pitch;
+    out->size = size;
+    DLOG("display: mock surface at BAR1 offset 0x%llx, %llu bytes, pitch %u, %ux%u", (unsigned long long)off,
+         (unsigned long long)size, pitch, w, h);
+    DLOG("display: lit %ux%u (mock: no display engine), surface 0x%llx pitch %u (%llu ms)", w, h,
+         (unsigned long long)out->phys, pitch, (unsigned long long)ms_since(t0));
+    rc = 0;
+
+done:
+    nvc_steps_end();
+    if (!rc && !nvc_start_done()) { DFAIL("display: lit after the time limit: undone"); rc = -1; }
+    if (rc) {
+        nvc_stage("display: undoing the display start");
+        nvc_display_stop();
+        nvc_display_failed();
+    }
+    return rc;
+}
+
 int nvc_display_start(nvc_display *out)
 {
     struct NvKmsKapiAllocateDeviceParams ap;
@@ -332,6 +421,7 @@ int nvc_display_start(nvc_display *out)
     NvU8 compressible = 0;                  /* in: no compression wanted; out: what RM gave. Never NULL. */
     int found = 0, rc = -1, want60 = mk_boot_arg("nvc_60hz", 0) != 0;
 
+    if (nvc_mock()) return nvc_mock_display_start(out);
     mk_memset(out, 0, sizeof(*out));
     mk_stack_mark();
     nvc_steps_begin();
@@ -553,6 +643,7 @@ done:
 void nvc_display_stop(void)
 {
     panic_surf.va = NULL;
+    if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
     if (ksurf) { kapi.destroySurface(kdev, ksurf); ksurf = NULL; }
     if (kmem) {

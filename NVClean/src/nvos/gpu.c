@@ -306,6 +306,46 @@ static int bar1_window(nvc_dev *d)
     return 1;
 }
 
+/* nvc_mock=1 (mock.c): the start as below with none of NVIDIA's code. Drawing is held, the time limit armed and the
+ * fault registers read exactly as before rm_init_adapter; "start" stands for rm_init_adapter and fails like it. */
+static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
+{
+    nvc_dev *d = mk_alloc(sizeof(*d));
+    if (!d) return -1;
+    nvc_the_dev = d;
+    d->desc = *desc;
+    d->nv.os_state = d;
+    mk_trace_pin("nvc_mock=1: none of NVIDIA's code runs; NVClean's own BAR1 test and display start only (test hook)");
+    mk_console("nvclean: nvc_mock=1: test hook, the NVIDIA resource manager is not started");
+    mk_screen_hold();
+    guard_arm(desc);
+    nvc_check_before_start(d);
+    adapter_entered = 1;
+    nvc_steps_begin();
+    nvc_steps_on();
+    nvc_stage("mock: GPU start (instead of rm_init_adapter)");
+    if (nvc_steps_stage("mock: GPU start") || nvc_mock_at("start")) {
+        nvc_steps_end();
+        mk_log("mock: GPU start: FAILED");
+        nvc_gpu_stop();
+        restore_bar1(desc);
+        if (!nvc_start_late()) clear_screen();
+        nvc_start_done();
+        mk_screen_release();
+        mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
+        return -1;
+    }
+    if (mk_boot_arg("nvc_sync", 1)) mk_trace_sync(1);
+    nvc_mock_bar1_test(d);
+    if (mk_boot_arg("nvc_gsponly", 0) || nvc_start_late()) {
+        nvc_steps_end();
+        back_to_boot_screen(d, 0);
+        if (nvc_start_late()) { mk_trace_pin_error("GPU start: came back after the time limit: not used"); return -1; }
+    }
+    mk_log("mock GPU up: %llu ms since start of nvc_gpu_start", (unsigned long long)((mk_now_ns() - t0) / 1000000));
+    return 0;
+}
+
 int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 {
     nvc_dev *d;
@@ -331,6 +371,8 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 
     /* nvc_sync=2: write the record at every trace line from here on (slow; normally only after rm_init_adapter) */
     if (mk_boot_arg("nvc_sync", 1) == 2) mk_trace_sync(1);
+
+    if (nvc_mock()) return mock_gpu_start(desc, t0);
 
     if (!rm_ready) {
         if (!timed("resource manager init", init_rm, unused)) return -1;

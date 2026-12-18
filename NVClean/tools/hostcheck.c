@@ -5,7 +5,8 @@
  *   - Turing's register table is exactly what the driver touched before families existed (it booted with those),
  *   - Blackwell GB20x's values against NVIDIA's open headers (family.c names them),
  *   - the family each PMC_BOOT_42 gives, and that a Turing card is told by its device ID without a register read,
- *   - that Ampere and Ada are refused unless nvc_untested=1.
+ *   - that Ampere and Ada are refused unless nvc_untested=1,
+ *   - the nvc_mock test hook (src/nvos/mock.c): off unless nvc_mock=1 is given, its BAR1 test offsets, its stage names.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -23,14 +24,28 @@ typedef uint64_t NvU64;
 /* stand-ins for the kext */
 static NvU32 fake_boot42;
 static int reads, untested;
+static const char *args_str[2][2];     /* string boot arguments: name, value */
+static uint64_t arg_mock;
+int mk_boot_arg_str(const char *name, char *buf, size_t size)
+{
+    for (int i = 0; i < 2; i++)
+        if (args_str[i][0] && strcmp(args_str[i][0], name) == 0) { snprintf(buf, size, "%s", args_str[i][1]); return 1; }
+    return 0;
+}
 void *mk_map_phys(uint64_t phys, uint64_t size, int cache) { (void)phys; (void)size; (void)cache; reads++; return &fake_boot42; }
 void mk_unmap(void *va) { (void)va; }
-uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_untested") == 0 ? (uint64_t)untested : def; }
+uint64_t mk_boot_arg(const char *name, uint64_t def)
+{
+    if (strcmp(name, "nvc_untested") == 0) return (uint64_t)untested;
+    if (strcmp(name, "nvc_mock") == 0) return arg_mock ? arg_mock : def;
+    return def;
+}
 void mk_log(const char *fmt, ...) { (void)fmt; }
 void mk_trace_pin(const char *fmt, ...) { (void)fmt; }
 
 #define NVC_HOSTCHECK
 #include "../src/nvos/family.c"
+#include "../src/nvos/mock.c"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "hostcheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
@@ -91,7 +106,29 @@ int main(void)
     CHECK(family(0x1c03, 0, 1) == -1);                                /* Pascal */
     CHECK(family(0x3000, 0x1b6000a1u, 1) == -1);                      /* outside the ranges looked at */
 
+    /* nvc_mock: off by default, so every hook (gpu.c, kms.c: "if (nvc_mock())") is skipped and nothing changes */
+    arg_mock = 0;
+    CHECK(nvc_mock() == 0);
+    arg_mock = 1;
+    CHECK(nvc_mock() == 1);
+    arg_mock = 0;
+    {
+        NvU64 o[72];
+        unsigned n = nvc_mock_offsets(256ULL << 20, 0, o, 72), i;
+        /* 0x10000, 1 MiB .. 128 MiB, 256 MiB - 64 KiB */
+        CHECK(n == 10 && o[0] == 0x10000 && o[1] == 1ULL << 20 && o[8] == 128ULL << 20 && o[9] == (256ULL << 20) - 0x10000);
+        n = nvc_mock_offsets(16ULL << 30, 0x123450000ULL, o, 72);
+        CHECK(n == 17 && o[n - 1] == (16ULL << 30) - 0x10000);
+        for (i = 1; i < n; i++) CHECK(o[i] > o[i - 1]);
+        CHECK(nvc_mock_offsets(256ULL << 20, 1ULL << 20, o, 72) == 10);           /* a repeat is not tested twice */
+        CHECK(nvc_mock_offsets(256ULL << 20, 300ULL << 20, o, 72) == 10);         /* beyond the BAR: dropped */
+    }
+    CHECK(!names("nvc_mock_fail", "start"));
+    args_str[0][0] = "nvc_mock_fail"; args_str[0][1] = "surface";
+    CHECK(names("nvc_mock_fail", "surface") && !names("nvc_mock_fail", "surf") && !names("nvc_mock_fail", "surfaces"));
+    args_str[0][0] = NULL;
+
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
-    printf("hostcheck: family and register tables ok\n");
+    printf("hostcheck: family and register tables, nvc_mock hook ok\n");
     return 0;
 }

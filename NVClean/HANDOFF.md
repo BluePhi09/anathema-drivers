@@ -59,6 +59,14 @@ open modules 620.70.06 (details in [docs/DESIGN.md](docs/DESIGN.md), "Card famil
   is worked out from the root port window and the address width. `nvc_bar1mb` changes it.
 - Ampere and Ada would use the same firmware and Turing's registers: refused unless `nvc_untested=1`.
 
+- `nvc_mock=1`: a test hook for a mock NVIDIA device in QEMU (no GSP, no display engine). NVIDIA's code is not run;
+  NVClean's own BAR1 test (every power of two up to the BAR size, read back and through PRAMIN) and a display start at
+  the boot mode with the real hand-over run instead, as numbered steps (`nvc_pause`, `nvc_stop`), with
+  `nvc_mock_fail=` / `nvc_mock_hang=` (stages `start`, `bar1test`, `surface`, `pattern`, `modeset`). Off by default.
+- Found with the mock: macOS 27.3's PCI configurator gives a BAR1 of 2 GiB or more an unusable address, so NVClean
+  leaves the card alone. Large resizable BARs may need the loader to shrink BAR1 to 256 MiB before macOS starts
+  (BLACKWELL-TESTS.md); until then, resizable BAR off.
+
 Test plan for the first card: [docs/BLACKWELL-TESTS.md](docs/BLACKWELL-TESTS.md).
 
 Provenance: this branch also used facts-only notes from a separate team that has read another driver

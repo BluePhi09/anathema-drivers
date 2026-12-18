@@ -27,7 +27,7 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
   -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-braces -Werror=implicit-function-declaration \
   -Werror=incompatible-pointer-types -Werror=int-conversion -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
 
-OURS := os nv registry firmware gpu kms stubs check family
+OURS := os nv registry firmware gpu kms stubs check family mock
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
