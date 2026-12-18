@@ -585,14 +585,25 @@ void screen_opening(uint32_t max_s)
 
 int mk_boot_screen(mk_screen *s)
 {
+    static bool bootScreenBad;
+    if (bootScreenBad) return 0;
     if (!bootScreenKnown) {
         PE_Video v = {};
         if (IOService::getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return 0;
+        // A boot display without a linear framebuffer (a blt-only GOP, or none) leaves the console info unset: the
+        // fields are whatever was there. Only a plausible framebuffer is used, or printed.
+        uint64_t w = v.v_width, h = v.v_height, d = v.v_depth, pitch = v.v_rowBytes;
+        if ((d != 8 && d != 16 && d != 24 && d != 32) || !w || !h || w > 16384 || h > 16384 || pitch < w * d / 8 ||
+            pitch > 16384 * 4 || ((uint64_t)v.v_baseAddr & ~1ULL) >> 52) {
+            bootScreenBad = true;
+            mk_log("the boot display has no linear framebuffer this driver can use (console info not plausible)");
+            return 0;
+        }
         bootScreen.base = (uint64_t)v.v_baseAddr & ~1ULL;
-        bootScreen.width = (uint32_t)v.v_width;
-        bootScreen.height = (uint32_t)v.v_height;
-        bootScreen.depth = (uint32_t)v.v_depth;
-        bootScreen.pitch = (uint32_t)v.v_rowBytes;
+        bootScreen.width = (uint32_t)w;
+        bootScreen.height = (uint32_t)h;
+        bootScreen.depth = (uint32_t)d;
+        bootScreen.pitch = (uint32_t)pitch;
         bootScreenKnown = true;
     }
     *s = bootScreen;

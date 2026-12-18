@@ -103,17 +103,45 @@ static void clear_screen(void)
 {
     mk_screen sc;
     void *va;
-    NvU64 size;
+    NvU64 size, i;
     if (!mk_boot_screen(&sc) || !sc.pitch || !sc.height) return;
     /* 64K more: the modesetting core restores the console at video memory 0x10000, where RM keeps it on Turing, so after
      * a failed display start the card may show from there. RM reserves both (the first 64K and the console). */
     size = (NvU64)sc.pitch * sc.height + 0x10000;
     va = mk_map_phys(sc.base, size, MK_CACHE_WC);
     if (!va) return;
-    mk_memset(va, 0, size);
+    /* 8-byte stores: an eighth of the bus transactions of a byte-wise clear (the boot screen and 64K: 8 MB at 1080p) */
+    for (i = 0; i < size / 8; i++) ((volatile NvU64 *)va)[i] = 0;
     __asm__ volatile("sfence" ::: "memory");
     mk_unmap(va);
     mk_trace("boot screen cleared");
+}
+
+/* A card that fell off the bus (or was reset under us) answers every read with all-ones. Said once, in the record's
+ * pinned errors, so that a failure after it is not mistaken for a BAR1 or RM problem; and nothing is cleared then. */
+static int card_gone;
+int nvc_card_gone(const nvc_gpu_desc *desc)
+{
+    volatile NvU32 *p;
+    NvU32 v;
+    if (card_gone) return 1;
+    p = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
+    if (!p) return 0;
+    v = *p;
+    mk_unmap((void *)p);
+    if (v != 0xffffffffu) return 0;
+    card_gone = 1;
+    mk_trace_pin_error("the card is gone: PMC_BOOT_0 reads all-ones (0xffffffff); it fell off the bus or was reset");
+    mk_console("nvclean: the NVIDIA card no longer answers (reads all-ones)");
+    return 1;
+}
+
+/* Stop the time limit first, so it cannot fire in the middle of the undo; skip the clear if it already fired (drawing
+ * was released without us) or the card is gone. */
+static void undo_screen(const nvc_gpu_desc *desc, int clear)
+{
+    int late = !nvc_start_done();
+    if (clear && !late && !nvc_card_gone(desc)) clear_screen();
 }
 
 /* nvc_gsponly=1 after the checks, or a failed display start: the GPU stays up, but BAR1 goes back to physical mode
@@ -250,14 +278,15 @@ int nvc_start_done(void)
 static void back_to_boot_screen(nvc_dev *d, int clear)
 {
     bar1_physical(d);
-    if (clear && !nvc_start_late()) clear_screen();
-    nvc_start_done();
+    undo_screen(&d->desc, clear);
     mk_screen_release();        /* nothing left to release when the time limit passed */
 }
 
 void nvc_display_failed(void)
 {
-    if (nvc_the_dev) back_to_boot_screen(nvc_the_dev, 1);
+    if (!nvc_the_dev) return;
+    nvc_card_gone(&nvc_the_dev->desc);
+    back_to_boot_screen(nvc_the_dev, 1);
 }
 
 /* RM's watchdog channel writes its USERD through BAR1 all the time. It is off unless nvc_reg turns it on (registry.c),
@@ -328,10 +357,10 @@ static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
     if (nvc_steps_stage("mock: GPU start") || nvc_mock_at("start")) {
         nvc_steps_end();
         mk_log("mock: GPU start: FAILED (%s)", nvc_start_late() ? "time limit" : "nvc_stop or injected failure");
+        nvc_card_gone(desc);
         nvc_gpu_stop();
         restore_bar1(desc);
-        if (!nvc_start_late()) clear_screen();
-        nvc_start_done();
+        undo_screen(desc, 1);
         mk_screen_release();
         mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
         return -1;
@@ -359,7 +388,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     if (!desc->bars_ok) { mk_trace_error("nvc_gpu_start: BARs not usable, refused"); return -1; }
     if (!nvc_regs_for(desc->family)) { mk_trace_error("nvc_gpu_start: card family %d unknown, refused", desc->family); return -1; }
     nvc_r = nvc_regs_for(desc->family);
-    if (desc->family != NVC_FAMILY_TURING)
+    if (desc->family != NVC_FAMILY_TURING || desc->boot42)     /* every card told by PMC_BOOT_42, not by device ID */
         mk_trace_pin("GPU family %s (PMC_BOOT_42 0x%08x), registers: BAR1 block 0x%x, PRAMIN window 0x%x, MMU format %d",
                      nvc_family_name(desc->family), desc->boot42, nvc_r->bar1_block, nvc_r->bar0_window, nvc_r->mmu_ver);
     nvc_rm_debug_level = (NvU32)mk_boot_arg("nvc_dbg", NV_DBG_WARNINGS);
@@ -486,11 +515,12 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     return 0;
 
 fail:
+    if (adapter_entered) nvc_card_gone(desc);
     nvc_gpu_stop();
     if (adapter_entered) restore_bar1(desc);
-    if (adapter_entered && !nvc_start_late()) clear_screen();
+    if (held) undo_screen(desc, adapter_entered);
+    else if (adapter_entered && !nvc_start_late() && !nvc_card_gone(desc)) clear_screen();
     if (held) {
-        nvc_start_done();
         mk_screen_release();
         mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
     }

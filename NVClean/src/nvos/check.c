@@ -755,7 +755,9 @@ void nvc_check_after_start(nvc_dev *d)
         bar1_test(d, "BAR1 test after rebind");
     }
     d->bar1_ok = t != 0;    /* a test that could not be made does not stop the display; a failed one does */
-    if (t == 0) {
+    if (t == 0 && nvc_card_gone(&d->desc)) {
+        mk_log("BAR1 test failed because the card is gone: the display will not be started");
+    } else if (t == 0) {
         mk_console("nvclean: writes to video memory through BAR1 do not read back: not starting the display");
         mk_log("BAR1 test failed: the display will not be started (nvc_bar1check=0 starts it anyway)");
     }

@@ -153,6 +153,8 @@ void nvc_mock_bar1_test(nvc_dev *d)
     if (injected) {
         mk_trace_error("mock BAR1 test: injected failure at stage bar1test: the display will not be started");
         mk_console("nvclean: nvc_mock: injected failure at stage bar1test: not starting the display");
+    } else if (bad_in_window && nvc_card_gone(g)) {
+        mk_log("BAR1 test failed because the card is gone: the display will not be started");
     } else if (bad_in_window) {
         mk_trace_error("mock BAR1 test: CPU writes through BAR1 did not reach video memory inside RM's window");
         mk_console("nvclean: writes to video memory through BAR1 do not read back: not starting the display");
