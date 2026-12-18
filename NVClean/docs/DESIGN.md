@@ -113,6 +113,66 @@ Physical page 0: the resource manager's x86 emulator maps 0x0-0x5ff (real-mode v
 primary VGA device. This UEFI machine has no legacy BIOS behind those vectors and macOS cannot map page 0, so the
 emulator gets a private zero-filled page, and a VBIOS call fails cleanly instead of running garbage.
 
+## Card families
+
+NVIDIA's resource manager drives Turing to Blackwell with one code base and picks the chip's code at run time, so the
+OS layer has almost nothing per family. What it has (`src/nvos/family.c`, `regs.h`):
+
+- **Which card.** Turing by device ID (0x1E00-0x21FF), exactly as before. Any other card in 0x2200-0x2FFF by
+  `NV_PMC_BOOT_42` (BAR0 0xA00), read in `nvc_check_device` once BAR0 passed the window checks: architecture 0x1B with
+  implementation 2-7 is Blackwell GB20x; Ampere (0x17, not GA100) and Ada (0x19) only with `nvc_untested=1`.
+- **Which firmware.** RM derives its chip family from the same register (`nv_firmware_get_chip_family`) and asks
+  `nv_get_firmware` for it: TU10X/TU11X get `gsp_tu10x` + `ucodes_tu10x`; GB20X (and GA10X, AD10X) get `gsp_ga10x` +
+  `ucodes_ga10x`. The family must match the one the card was taken as. Blackwell's images do not fit in the kext
+  collection and are read from `/private/var/db/nvclean/` before `rm_init_adapter` (on the start-up thread, never
+  inside RM's call, which holds RM's locks deep in a 16 KiB stack).
+- **How GSP boots** is RM's business, but differs: Turing, Ampere and Ada go through booter and FWSEC
+  (`kgspBootstrap_TU102`); Blackwell through the FSP chain of trust (`kgspBootstrap_GH100`: RM waits for FSP's own
+  secure boot, sends it the boot commands, FSP starts GSP-FMC, which is compiled into RM, and that starts GSP-RM).
+- **Display.** nvkms takes NVCA7D (display 5.x, `nvEvoCA`) on GB20x and C57D (`nvEvoC5`) on Turing. The build embeds
+  every shader set, `gb20x` included.
+- **The registers the driver touches itself**, to put BAR1 back in physical mode (failure, time limit, panic) and to
+  read video memory through PRAMIN for the record:
+
+| | Turing (and Ampere, Ada) | Blackwell GB20x |
+|---|---|---|
+| BAR1 bind | VF 0xB80F40 (mode 31, target 29:28) and PBUS 0x1704 | VF 0xB80F60 LOW (mode 9, target 11:10, status 1:0) + 0xB80F64 HIGH; a write to HIGH starts the bind |
+| physical mode | write 0 to both | LOW with mode and target cleared, then HIGH rewritten (`kbusTeardownMailbox_GH100`, `kbusBar1InstBlkBind_GH100`) |
+| BAR2 bind | 0xB80F48, 0x1714 | 0xB80F70 / 0xB80F74 |
+| bind status | 0xB80F50 | bits 1:0 of LOW |
+| PRAMIN window | 0x1700 (base 23:0, target 25:24) | 0x10FD40, XAL (base 22:0, video memory only) |
+| page tables | format 2 | format 3 (six levels, addresses 51:12) |
+
+  PRAMIN at 0x700000, the MMU fault registers at 0xB83080-0xB83094 and the instance block's page directory word are
+  the same on both.
+
+## Large BAR1
+
+Cards with 16-24 GB and resizable BAR come with a BAR1 of 16 GB or more. RM then spreads its BAR1 mappings over the
+whole window, and when BAR1 can hold all of video memory once plus its own needs it maps all of it statically, from a
+512 MB aligned offset with 2 MB pages (`kbusIsStaticBar1Supported_TU102`, `RMForceStaticBar1` auto). On a B550 board
+with an RTX 30 card, CPU writes far into a large BAR1 were lost; where exactly was never found. A write far into BAR1
+can be lost at the host bridge (outside `_CRS`, or above the CPU's address width), at the root port (its prefetchable
+window ends before BAR1 does), in the GPU's BAR1 page tables (nothing mapped there) or look lost because the static
+mapping moved it.
+
+What the driver does, without moving or resizing a BAR (resizing means decode off, a new base and a wider bridge
+window, and moving BARs hung or reset the test PC twice):
+
+1. `gpu.cpp` works out how much of BAR1 the CPU can reach: the part inside the root port's window (memory window
+   0x20, prefetchable 0x24/0x28/0x2C), below the CPU's physical address width (CPUID 0x80000008) and below 2^44, which
+   XNU's 32-bit page numbers can describe. The `_CRS` and MCFG checks stay as they were.
+2. With a BAR1 larger than 256 MB, or one not reachable whole, RM is told to use only its first 256 MB
+   (`RMBar1ApertureSizeMB`, which `kbusDetermineBar1ApertureLength` honours to shrink BAR1) and no static mapping
+   (`RMForceStaticBar1=0`). These are per-GPU registry keys, which `RmPackageRegistry` also sends to GSP-RM. That is
+   the BAR1 every card without resizable BAR runs with, the GTX 1650 included, so all mappings, the console and the
+   surface sit where the working boot had them. `nvc_bar1mb` picks another size, 0 RM's defaults.
+3. The BAR1 test after the start and the surface's test writes stay, and with them the page-table walk through PRAMIN
+   (format 3 on Blackwell), which tells "nothing mapped" from "the write never reached the card".
+
+The cost is speed for a later accelerator: static BAR1 makes mapping video memory much cheaper. Once a card with a
+large BAR1 has booted with the window, `nvc_bar1mb=0` is the test for whether static BAR1 works on that PC.
+
 ## Dynamic power
 
 `rm_init_dynamic_power_management` must run after `rm_init_private_state`, as in NVIDIA's Linux probe, although this

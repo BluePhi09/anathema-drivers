@@ -125,9 +125,10 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
 
     nvc_gpu_desc d;
     uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
-    // Turing (TU102..TU117): the GSP firmware this driver carries is the TU10x one
-    if (device < 0x1e00 || device > 0x21ff) {
-        mk_log("10de:%04x is not a Turing GPU: not taking it", device);
+    // Turing (TU102..TU117) by device ID; Ampere, Ada and Blackwell are told apart by PMC_BOOT_42 in nvc_check_device
+    // (src/nvos/family.c), which takes only Turing and Blackwell GB20x unless nvc_untested=1
+    if (device < 0x1e00 || device > 0x2fff) {
+        mk_log("10de:%04x is not a Turing or Blackwell GPU: not taking it", device);
         return nullptr;
     }
     mk_log("10de:%04x at %02x:%02x.%x, kernel %s", device, pci->getBusNumber(), pci->getDeviceNumber(),

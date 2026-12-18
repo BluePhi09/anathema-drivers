@@ -1,0 +1,97 @@
+/*
+ * hostcheck.c: checks run on the build machine (build.sh) before anything is built for macOS.
+ *
+ * It compiles src/nvos/family.c with stand-ins for the few mk_* calls it makes and checks
+ *   - Turing's register table is exactly what the driver touched before families existed (it booted with those),
+ *   - Blackwell GB20x's values against NVIDIA's open headers (family.c names them),
+ *   - the family each PMC_BOOT_42 gives, and that a Turing card is told by its device ID without a register read,
+ *   - that Ampere and Ada are refused unless nvc_untested=1.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+
+typedef uint32_t NvU32;
+typedef uint64_t NvU64;
+#include "../src/mk.h"
+#include "../src/nvos/regs.h"
+
+/* stand-ins for the kext */
+static NvU32 fake_boot42;
+static int reads, untested;
+void *mk_map_phys(uint64_t phys, uint64_t size, int cache) { (void)phys; (void)size; (void)cache; reads++; return &fake_boot42; }
+void mk_unmap(void *va) { (void)va; }
+uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_untested") == 0 ? (uint64_t)untested : def; }
+void mk_log(const char *fmt, ...) { (void)fmt; }
+void mk_trace_pin(const char *fmt, ...) { (void)fmt; }
+
+#define NVC_HOSTCHECK
+#include "../src/nvos/family.c"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "hostcheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
+
+static int family(uint16_t device, NvU32 boot42, int allow)
+{
+    nvc_gpu_desc d;
+    memset(&d, 0, sizeof(d));
+    d.device = device;
+    d.bar[0].phys = 0xf6000000;
+    fake_boot42 = boot42;
+    untested = allow;
+    return nvc_gpu_family(&d) ? d.family : -1;
+}
+
+int main(void)
+{
+    const nvc_regs *t = nvc_regs_for(NVC_FAMILY_TURING), *b = nvc_regs_for(NVC_FAMILY_GB20X);
+
+    /* Turing: the registers of the booted build (gpu.c, check.c, panic path before families) */
+    CHECK(t && t->bar1_block == 0xB80F40 && t->bar1_block2 == 0x1704 && t->bar1_high == 0);
+    CHECK(t->bar2_block == 0xB80F48 && t->bar2_block2 == 0x1714 && t->bind_status == 0xB80F50);
+    CHECK(t->mode_mask == 0xb0000000u && t->virt_bit == 0x80000000u && t->phys_keep == 0);
+    CHECK(t->bar0_window == 0x1700 && t->window_base == 0xffffff && t->window_clear == 0x03ffffff && t->mmu_ver == 2);
+    CHECK(nvc_block_addr(t, 0x80012345u, 0) == 0x12345000ULL && nvc_block_target(t, 0xa0000000u) == 2);
+    CHECK((0x80012345u & t->phys_keep) == 0);
+    CHECK(nvc_regs_for(NVC_FAMILY_GA10X_AD10X) == t);
+
+    /* GB20x: gh100/dev_vm.h FUNC_BAR1_BLOCK_LOW_ADDR 0xF60 (+0xB80000), HIGH 0xF64, BAR2 0xF70/0xF74, mode 9:9,
+     * target 11:10; XAL 0x10F000 + BAR0_WINDOW 0xD40, base 22:0 */
+    CHECK(b && b->bar1_block == 0xB80F60 && b->bar1_high == 0xB80F64 && b->bar1_block2 == 0);
+    CHECK(b->bar2_block == 0xB80F70 && b->bar2_high == 0xB80F74 && b->bind_status == 0xB80F60);
+    CHECK(b->virt_bit == 1u << 9 && b->mode_mask == 0xe00u && b->bar0_window == 0x10FD40 && b->window_base == 0x7fffff);
+    CHECK(b->mmu_ver == 3);
+    /* physical mode as kbusTeardownMailbox_GH100 makes it: mode and target cleared, pointer kept */
+    CHECK((0x12345e03u & b->phys_keep) == 0x12345003u);
+    CHECK(nvc_block_addr(b, 0x00abc200u, 0x1u) == 0x100abc000ULL && nvc_block_target(b, 0x00000c00u) == 3);
+
+    /* PMC_BOOT_42: architecture 29:24, implementation 23:20 */
+    CHECK(nvc_family_of_boot42(0x16700000u) == NVC_FAMILY_TURING);     /* TU117 */
+    CHECK(nvc_family_of_boot42(0x1b600000u) == NVC_FAMILY_GB20X);      /* GB206: RTX 5060 Ti */
+    CHECK(nvc_family_of_boot42(0x1b300000u) == NVC_FAMILY_GB20X);      /* GB203 */
+    CHECK(nvc_family_of_boot42(0x1bb00000u) == NVC_FAMILY_NONE);       /* GB20B: GB20Y family */
+    CHECK(nvc_family_of_boot42(0x1a000000u) == NVC_FAMILY_NONE);       /* GB100 */
+    CHECK(nvc_family_of_boot42(0x18000000u) == NVC_FAMILY_NONE);       /* GH100 */
+    CHECK(nvc_family_of_boot42(0x17000000u) == NVC_FAMILY_NONE);       /* GA100 */
+    CHECK(nvc_family_of_boot42(0x17200000u) == NVC_FAMILY_GA10X_AD10X);
+    CHECK(nvc_family_of_boot42(0x19400000u) == NVC_FAMILY_GA10X_AD10X);
+
+    /* the probe's decision */
+    reads = 0;
+    CHECK(family(0x2188, 0, 0) == NVC_FAMILY_TURING && reads == 0);     /* GTX 1650: no register read, as before */
+    CHECK(family(0x2d04, 0x1b6000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX 5060 Ti */
+    CHECK(family(0x2c34, 0x1b3000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX PRO 4000 Blackwell */
+    CHECK(family(0x2c34, 0xffffffffu, 0) == -1);                      /* BAR0 does not answer */
+    CHECK(family(0x2484, 0x174000a1u, 0) == -1);                      /* RTX 3070: refused ... */
+    CHECK(family(0x2484, 0x174000a1u, 1) == NVC_FAMILY_GA10X_AD10X);  /* ... unless nvc_untested=1 */
+    CHECK(family(0x1c03, 0, 1) == -1);                                /* Pascal */
+    CHECK(family(0x3000, 0x1b6000a1u, 1) == -1);                      /* outside the ranges looked at */
+
+    if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
+    printf("hostcheck: family and register tables ok\n");
+    return 0;
+}

@@ -55,8 +55,13 @@ int nvc_start_done(void);                           /* stops the limit; 0 if it 
 void nvc_display_failed(void);                      /* after nvc_display_stop: BAR1 physical, drawing released */
 
 /* firmware.c */
-int nvc_fw_get(nv_firmware_type_t type, const void **data, NvU32 *size);
+int nvc_fw_get(nv_firmware_type_t type, nv_firmware_chip_family_t family, const void **data, NvU32 *size);
 void nvc_fw_release_all(void);
+
+#include "regs.h"
+
+/* firmware.c: images too large for the kext, read from the Data volume before rm_init_adapter */
+int nvc_fw_preload(int family);
 
 /* stage reporting (gpu.c): the last stage reached goes to the log, the console and the breadcrumb */
 void nvc_stage(const char *stage);

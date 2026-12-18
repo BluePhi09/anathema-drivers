@@ -2,7 +2,8 @@
  * check.c: what the GPU start left behind, read back before anything relies on it.
  *
  * After rm_init_adapter, before the modesetting core starts:
- *   - the card's config registers and the registers that bind BAR1 and BAR2 (BAR0 0x1704/0x1714, 0xB80F40/0xB80F48),
+ *   - the card's config registers and the registers that bind BAR1 and BAR2 (Turing: BAR0 0x1704/0x1714,
+ *     0xB80F40/0xB80F48; Blackwell: 0xB80F60/64, 0xB80F70/74; family.c),
  *   - every mapping RM made into BAR1 or BAR3, read back through a mapping of our own,
  *   - a test of CPU access to video memory through BAR1, made the way every RM client makes it (the watchdog, the
  *     modesetting core): allocate video memory with the RM API, map it for the kernel, write, read back.
@@ -243,7 +244,8 @@ void nvc_note_unmap(void *va)
 /* ---- video memory through BAR0's PRAMIN window ------------------------------------------------------------------
  * NV_PBUS_BAR0_WINDOW (BAR0 0x1700): BASE 23:0 is the video memory address >> 16, TARGET 25:24 (0 video memory);
  * BAR0 0x700000 + (address & 0xffff) then reads it. Independent of BAR1 and BAR2, so it shows what the GPU's MMU
- * reads. The window register is put back as found. */
+ * reads. The window register is put back as found. Blackwell has it at 0x10FD40 (NV_XAL_EP_ZB_BAR0_WINDOW, base 22:0,
+ * video memory only). */
 static NvU32 rd32(NvU64 phys);
 static int mk_snprintf(char *b, size_t n, const char *f, ...)
 {
@@ -260,7 +262,7 @@ static NvU32 win_saved, win_cur;
 
 static int pramin_open(const nvc_gpu_desc *g)
 {
-    win_page = mk_map_phys(g->bar[0].phys + 0x1000, 0x1000, MK_CACHE_UNCACHED);
+    win_page = mk_map_phys(g->bar[0].phys + (nvc_r->bar0_window & ~0xfffu), 0x1000, MK_CACHE_UNCACHED);
     pramin = mk_map_phys(g->bar[0].phys + 0x700000, 0x10000, MK_CACHE_UNCACHED);
     if (!win_page || !pramin) {
         if (win_page) mk_unmap(win_page);
@@ -268,7 +270,7 @@ static int pramin_open(const nvc_gpu_desc *g)
         win_page = NULL; pramin = NULL;
         return 0;
     }
-    win_reg = (volatile NvU32 *)((NvU8 *)win_page + 0x700);
+    win_reg = (volatile NvU32 *)((NvU8 *)win_page + (nvc_r->bar0_window & 0xfffu));
     win_saved = *win_reg;
     win_cur = ~0u;
     return 1;
@@ -276,9 +278,9 @@ static int pramin_open(const nvc_gpu_desc *g)
 
 static NvU32 fb_rd32(NvU64 a)
 {
-    NvU32 base = (NvU32)(a >> 16) & 0xffffffu;
+    NvU32 base = (NvU32)(a >> 16) & nvc_r->window_base;
     if (base != win_cur) {
-        *win_reg = (win_saved & ~0x03ffffffu) | base;      /* target 0: video memory */
+        *win_reg = (win_saved & ~nvc_r->window_clear) | base;      /* target 0: video memory */
         (void)*win_reg;
         win_cur = base;
     }
@@ -298,13 +300,13 @@ static void pramin_close(void)
 }
 
 /* An instance block's page directory base (RAMIN words 128-131: PAGE_DIR_BASE lo/hi, ADR_LIMIT lo/hi). */
-static NvU64 inst_pdb(const char *what, NvU32 block_reg)
+static NvU64 inst_pdb(const char *what, NvU32 block_reg, NvU32 block_high)
 {
-    NvU64 inst = (NvU64)(block_reg & 0x0fffffffu) << 12;
+    NvU64 inst = nvc_block_addr(nvc_r, block_reg, block_high);
     NvU32 w0 = fb_rd32(inst + 0x200), w1 = fb_rd32(inst + 0x204), w2 = fb_rd32(inst + 0x208), w3 = fb_rd32(inst + 0x20c);
     NvU64 pdb = ((NvU64)w1 << 32) | (w0 & 0xfffff000u);
     mk_trace_pin("%s instance block fb 0x%llx (target %u): page dir 0x%08x 0x%08x (fb 0x%llx, target %u, vol %u, ver2 %u, "
-                 "big page %s), limit 0x%08x 0x%08x", what, (unsigned long long)inst, (block_reg >> 28) & 3, w0, w1,
+                 "big page %s), limit 0x%08x 0x%08x", what, (unsigned long long)inst, nvc_block_target(nvc_r, block_reg), w0, w1,
                  (unsigned long long)pdb, w0 & 3, (w0 >> 2) & 1, (w0 >> 10) & 1, (w0 >> 11) & 1 ? "64K" : "128K", w2, w3);
     return (w0 & 3) == 0 ? pdb : 0;     /* only a page directory in video memory is walked */
 }
@@ -358,6 +360,72 @@ static void walk(const char *what, NvU64 pdb, NvU64 va)
         mk_trace_pin_error("%s walk va 0x%llx: no page table in video memory", what, (unsigned long long)va);
 }
 
+/* Page table format 3 (Hopper and later; kern_gmmu_fmt_gh10x.c, published/hopper/gh100/dev_mmu.h): levels at VA bits
+ * 56, 55:47, 46:38, 37:29 (8-byte entries), a dual level at 28:21 (16 bytes: 64K-page table low, 4K-page table high),
+ * then the page tables. Entry: bit 0 IS_PTE (a large page ends the walk there) or VALID in a PTE, aperture 2:1 (PDE:
+ * 1 video memory; PTE: 0 video memory), address 51:12. Dual entry: big table address 51:8, small half like a PDE. */
+static void leaf3(const char *what, NvU64 va, const char *size, NvU64 pte_at, NvU64 pte, int shift)
+{
+    NvU32 ap = (NvU32)((pte >> 1) & 3);
+    mk_trace_pin("%s va 0x%llx: %s PTE at fb 0x%llx = 0x%llx: %s, aperture %u, fb 0x%llx, kind 0x%x", what,
+                 (unsigned long long)va, size, (unsigned long long)pte_at, (unsigned long long)pte,
+                 (pte & 1) ? "valid" : "not valid", ap,
+                 (unsigned long long)((pte & 0x000ffffffffff000ULL) + (va & ((1ULL << shift) - 1))),
+                 (unsigned)((pte >> 8) & 0xf));
+}
+
+static void walk3(const char *what, NvU64 pdb, NvU64 va)
+{
+    static const int shift[4] = { 56, 47, 38, 29 };
+    static const NvU64 mask[4] = { 1, 0x1ff, 0x1ff, 0x1ff };
+    NvU64 a = pdb, e, lo, hi, big, small;
+    NvU32 idx;
+    int lv, ap, n = 0;
+    char path[128];
+    path[0] = 0;
+    for (lv = 0; lv < 4; lv++) {
+        idx = (NvU32)((va >> shift[lv]) & mask[lv]);
+        e = fb_rd64(a + idx * 8);
+        n += mk_snprintf(path + n, sizeof(path) - n, "L%d[%u]=0x%llx ", lv, idx, (unsigned long long)e);
+        if (e & 1) {    /* a 256 GB or 512 MB page */
+            mk_trace_pin("%s walk va 0x%llx: %s", what, (unsigned long long)va, path);
+            leaf3(what, va, lv == 2 ? "256G" : "512M", a + idx * 8, e, shift[lv]);
+            return;
+        }
+        ap = (int)((e >> 1) & 3);
+        if (ap != 1) {
+            mk_trace_pin_error("%s walk va 0x%llx: %s at fb 0x%llx (%s)", what, (unsigned long long)va, path,
+                               (unsigned long long)(a + idx * 8), ap ? "points to system memory" : "not valid");
+            return;
+        }
+        a = e & 0x000ffffffffff000ULL;
+    }
+    idx = (NvU32)((va >> 21) & 0xff);
+    lo = fb_rd64(a + idx * 16);
+    hi = fb_rd64(a + idx * 16 + 8);
+    mk_trace_pin("%s walk va 0x%llx: %sL4[%u]=0x%llx:0x%llx", what, (unsigned long long)va, path, idx,
+                 (unsigned long long)lo, (unsigned long long)hi);
+    if (lo & 1) { leaf3(what, va, "2M", a + idx * 16, lo, 21); return; }
+    big = ((lo >> 8) & ((1ULL << 44) - 1)) << 8;
+    small = hi & 0x000ffffffffff000ULL;
+    if (((lo >> 1) & 3) == 1) {
+        NvU64 at = big + ((va >> 16) & 0x1f) * 8;
+        leaf3(what, va, "64K", at, fb_rd64(at), 16);
+    }
+    if (((hi >> 1) & 3) == 1) {
+        NvU64 at = small + ((va >> 12) & 0x1ff) * 8;
+        leaf3(what, va, "4K", at, fb_rd64(at), 12);
+    }
+    if (((lo >> 1) & 3) != 1 && ((hi >> 1) & 3) != 1)
+        mk_trace_pin_error("%s walk va 0x%llx: no page table in video memory", what, (unsigned long long)va);
+}
+
+static void walk_any(const char *what, NvU64 pdb, NvU64 va)
+{
+    if (nvc_r->mmu_ver == 3) walk3(what, pdb, va);
+    else walk(what, pdb, va);
+}
+
 /* ---- reading registers through mappings of our own ---------------------------------------------------------------- */
 static NvU32 rd32(NvU64 phys)
 {
@@ -367,6 +435,15 @@ static NvU32 rd32(NvU64 phys)
     v = *p;
     mk_unmap((void *)p);
     return v;
+}
+
+/* BAR1's instance block: Turing's copy in NV_PBUS_BAR1_BLOCK, as before; Blackwell's two halves */
+static NvU64 bar1_pdb(const nvc_gpu_desc *g)
+{
+    NvU64 r = g->bar[0].phys;
+    const nvc_regs *R = nvc_r;
+    if (R->bar1_block2) return inst_pdb("BAR1", rd32(r + R->bar1_block2), 0);
+    return inst_pdb("BAR1", rd32(r + R->bar1_block), rd32(r + R->bar1_high));
 }
 
 static void report(const nvc_dev *d)
@@ -379,22 +456,29 @@ static void report(const nvc_dev *d)
                  mk_pci_read(g->pci, 0x04, 4), mk_pci_read(g->pci, 0x10, 4), mk_pci_read(g->pci, 0x14, 4),
                  mk_pci_read(g->pci, 0x18, 4), mk_pci_read(g->pci, 0x1c, 4), mk_pci_read(g->pci, 0x20, 4),
                  mk_pci_read(g->pci, 0x24, 4));
-    mk_trace_pin("after start: PMC_BOOT_0 0x%08x, BAR1 block 0x%08x (vf 0x%08x), BAR2 block 0x%08x (vf 0x%08x)",
-                 rd32(r), rd32(r + 0x1704), rd32(r + 0xB80F40), rd32(r + 0x1714), rd32(r + 0xB80F48));
+    const nvc_regs *R = nvc_r;
+    if (R->bar1_block2)
+        mk_trace_pin("after start: PMC_BOOT_0 0x%08x, BAR1 block 0x%08x (vf 0x%08x), BAR2 block 0x%08x (vf 0x%08x)",
+                     rd32(r), rd32(r + R->bar1_block2), rd32(r + R->bar1_block), rd32(r + R->bar2_block2),
+                     rd32(r + R->bar2_block));
+    else
+        mk_trace_pin("after start: PMC_BOOT_0 0x%08x, BAR1 block 0x%08x:%08x, BAR2 block 0x%08x:%08x", rd32(r),
+                     rd32(r + R->bar1_high), rd32(r + R->bar1_block), rd32(r + R->bar2_high), rd32(r + R->bar2_block));
     /* the BAR1 and BAR2 page tables as the GPU's MMU sees them, read through PRAMIN */
     if (pramin_open(g)) {
-        NvU64 p1 = inst_pdb("BAR1", rd32(r + 0x1704)), p2 = inst_pdb("BAR2", rd32(r + 0x1714));
+        NvU64 p1 = bar1_pdb(g), p2 = R->bar2_block2 ? inst_pdb("BAR2", rd32(r + R->bar2_block2), 0)
+                                                     : inst_pdb("BAR2", rd32(r + R->bar2_block), rd32(r + R->bar2_high));
         if (p1) {
             mk_trace_pin("BAR1 root: 0x%016llx 0x%016llx 0x%016llx 0x%016llx", (unsigned long long)fb_rd64(p1),
                          (unsigned long long)fb_rd64(p1 + 8), (unsigned long long)fb_rd64(p1 + 16),
                          (unsigned long long)fb_rd64(p1 + 24));
-            walk("BAR1", p1, 0);                    /* the boot console RM keeps at BAR1 offset 0 */
+            walk_any("BAR1", p1, 0);                /* the boot console RM keeps at BAR1 offset 0 */
             for (i = 0; i < NMAPS; i++) {
                 if (bar_maps[i].va && bar_of(bar_maps[i].phys) == 1)
-                    walk("BAR1", p1, bar_maps[i].phys - g->bar[1].phys);
+                    walk_any("BAR1", p1, bar_maps[i].phys - g->bar[1].phys);
             }
         }
-        if (p2) walk("BAR2", p2, 0);
+        if (p2) walk_any("BAR2", p2, 0);
         pramin_close();
     } else {
         mk_trace_pin_error("PRAMIN window not mapped: no page table dump");
@@ -439,8 +523,12 @@ static NvU32 faults(const char *when, const nvc_gpu_desc *g)
     mk_trace_pin("%s: fault addr 0x%08x%08x inst 0x%08x%08x info 0x%08x status 0x%08x%s", when, v[1], v[0], v[3], v[2],
                  v[4], v[5], !last_fault.known ? "" : same ? " (unchanged)" : " (CHANGED)");
     last_fault.known = 1;
-    mk_trace_pin("%s: BAR1 block 0x%08x (vf 0x%08x), bind status 0x%08x", when, rd32(r + 0x1704), rd32(r + 0xB80F40),
-                 rd32(r + 0xB80F50));
+    if (nvc_r->bar1_block2)
+        mk_trace_pin("%s: BAR1 block 0x%08x (vf 0x%08x), bind status 0x%08x", when, rd32(r + nvc_r->bar1_block2),
+                     rd32(r + nvc_r->bar1_block), rd32(r + nvc_r->bind_status));
+    else
+        mk_trace_pin("%s: BAR1 block 0x%08x:%08x (bind status in bits 1:0)", when, rd32(r + nvc_r->bar1_high),
+                     rd32(r + nvc_r->bar1_block));
     return v[5];
 }
 
@@ -588,8 +676,8 @@ static int bar1_test(nvc_dev *d, const char *name)
                      after[0], after[1], after[2], after[3], before[0], before[1], before[2], before[3]);
         /* the page tables for the test buffer, and its video memory read directly */
         if (b == 1 && pramin_open(&d->desc)) {
-            NvU64 p1 = inst_pdb("BAR1", rd32(d->desc.bar[0].phys + 0x1704));
-            if (p1) walk(name, p1, phys - d->desc.bar[1].phys);
+            NvU64 p1 = bar1_pdb(&d->desc);
+            if (p1) walk_any(name, p1, phys - d->desc.bar[1].phys);
             mk_trace_pin("%s: its video memory at fb 0x%llx through PRAMIN: 0x%08x 0x%08x", name,
                          (unsigned long long)mem.offset, fb_rd32(mem.offset), fb_rd32(mem.offset + 0x100));
             pramin_close();
@@ -619,19 +707,24 @@ out:
 static void bar1_rebind(const nvc_gpu_desc *g)
 {
     NvU64 r = g->bar[0].phys;
-    NvU32 block = rd32(r + 0x1704), st = 0;
+    const nvc_regs *R = nvc_r;
+    NvU32 block = rd32(r + (R->bar1_block2 ? R->bar1_block2 : R->bar1_block)), st = 0;
     volatile NvU32 *p;
     int ms;
-    if (!(block & 0x80000000u) || block == 0xffffffffu) {
+    if (!(block & R->virt_bit) || block == 0xffffffffu) {
         mk_trace_pin("BAR1 block 0x%08x is not a virtual binding: not bound again", block);
         return;
     }
-    p = mk_map_phys(r + 0xB80F40, 4, MK_CACHE_UNCACHED);
+    p = mk_map_phys(r + R->bar1_block, 4, MK_CACHE_UNCACHED);
     if (!p) return;
-    *p = block;
+    *p = R->bar1_high ? block & ~3u : block;    /* Blackwell: bits 1:0 are the read-only bind status */
+    if (R->bar1_high) {         /* its write to the high half starts the bind (kbusBar1InstBlkBind_GH100) */
+        volatile NvU32 *h = mk_map_phys(r + R->bar1_high, 4, MK_CACHE_UNCACHED);
+        if (h) { *h = *h; mk_unmap((void *)h); }
+    }
     __asm__ volatile("sfence" ::: "memory");
     for (ms = 0; ms < 100; ms++) {
-        st = rd32(r + 0xB80F50);
+        st = rd32(r + R->bind_status);
         if (!(st & 3)) break;
         mk_sleep_ms(1);
     }

@@ -26,7 +26,9 @@ if [ ! -d "$W/MacKernelSDK" ]; then
 	git -C "$W/MacKernelSDK" checkout -q "$SDK_COMMIT"
 fi
 [ "$(git -C "$W/MacKernelSDK" rev-parse HEAD)" = "$SDK_COMMIT" ] || { echo "MacKernelSDK is not at $SDK_COMMIT" >&2; exit 1; }
-[ -f "$W/fw/gsp_tu10x.bin" ] || "$HERE/tools/fetch_firmware.sh" "$W/fw"
+{ [ -f "$W/fw/gsp_tu10x.bin" ] && [ -f "$W/fw/ucodes_ga10x.bin" ]; } || "$HERE/tools/fetch_firmware.sh" "$W/fw"
+# host checks: the family and register tables, and the page-table decoding, on this machine before anything is built
+cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c" && "$W/hostcheck"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }
 
 # ---- NVIDIA's code and the OS layer under it (NVIDIA headers) ----------------------------------------------------

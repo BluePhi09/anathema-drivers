@@ -2,11 +2,13 @@
 # Packs the GSP firmware images into the kext: each image is xz-compressed (CRC32 check, no filters: what NVIDIA's
 # xz decoder in the kext takes), included with .incbin, and listed in nvc_firmware[] with its size and SHA-256.
 # The driver unpacks and checks them again when the GPU asks (src/nvos/firmware.c pins the same values).
+# Only Turing's images by default: Ampere's and later (gsp_ga10x, ucodes_ga10x) are 50 MB with xz, more than the kext
+# collection has room for, and are read from the Data volume instead. NVC_EMBED overrides the list.
 # usage: embed_firmware.sh FWDIR OUTDIR     (FWDIR from tools/fetch_firmware.sh)
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 FW=$(cd "$1" && pwd); OUT=$2
-IMAGES=(gsp_tu10x.bin ucodes_tu10x.bin)
+read -r -a IMAGES <<< "${NVC_EMBED:-gsp_tu10x.bin ucodes_tu10x.bin}"
 mkdir -p "$OUT"
 S=$OUT/firmware.s C=$OUT/firmware_table.c
 {

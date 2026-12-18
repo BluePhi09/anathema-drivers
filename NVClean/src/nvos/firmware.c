@@ -1,9 +1,14 @@
 /*
  * firmware.c: NVIDIA's GSP firmware for the resource manager.
  *
- * The build embeds gsp_tu10x.bin and ucodes_tu10x.bin from NVIDIA's 620.70.06 Linux package, xz-compressed
- * (mk.h: nvc_firmware[]). They are unpacked on first request and checked against the size and SHA-256 pinned here
- * for this exact release; a wrong image is refused before the GPU sees it.
+ * Turing: the build embeds gsp_tu10x.bin and ucodes_tu10x.bin from NVIDIA's 620.70.06 Linux package, xz-compressed
+ * (mk.h: nvc_firmware[]). They are unpacked on first request.
+ * Ampere, Ada and Blackwell use gsp_ga10x.bin and ucodes_ga10x.bin from the same package (nv-firmware.h). Those are
+ * 74 MB, 50 MB with xz: more than the kext collection has room for (it must end below 0x6000000). Unless the build
+ * embedded them, they are read from the Data volume, /private/var/db/nvclean/, by the start-up thread before
+ * rm_init_adapter (the thread waits for the Data volume anyway, for the record). tools/fetch_firmware.sh fetches them.
+ * Either way every image is checked against the size and SHA-256 pinned here for this exact release, and a wrong one
+ * is refused before the GPU sees it.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -13,15 +18,19 @@
 /* ---- the release this driver was built against ------------------------------------------------------------- */
 typedef struct {
     nv_firmware_type_t type;
+    int ga10x;                  /* 0: the Turing images, 1: Ampere and later (NV_FIRMWARE_CHIP_FAMILY_GA10X and up) */
     const char *name;
     NvU64 size;
     const char *sha256;
 } fw_pin;
 
 static const fw_pin pins[] = {
-    { NV_FIRMWARE_TYPE_GSP,    "gsp_tu10x.bin",    16692112, "92af243e48c22325568ce24ef2edf5fa257b9bacc10a18fd38342cddeaf83fd8" },
-    { NV_FIRMWARE_TYPE_UCODES, "ucodes_tu10x.bin", 12532480, "db482009e834e26e901bfdf1f3428d1ab54b59b645ea9b987d0f6f14f4567a4f" },
+    { NV_FIRMWARE_TYPE_GSP,    0, "gsp_tu10x.bin",    16692112, "92af243e48c22325568ce24ef2edf5fa257b9bacc10a18fd38342cddeaf83fd8" },
+    { NV_FIRMWARE_TYPE_UCODES, 0, "ucodes_tu10x.bin", 12532480, "db482009e834e26e901bfdf1f3428d1ab54b59b645ea9b987d0f6f14f4567a4f" },
+    { NV_FIRMWARE_TYPE_GSP,    1, "gsp_ga10x.bin",    18266264, "26a32926507e19e8c92911ed6a9b7981c9699c7a10bb78cc76b4f4abcbff84b6" },
+    { NV_FIRMWARE_TYPE_UCODES, 1, "ucodes_ga10x.bin", 56128512, "b8f3d94d33cc284da4e0b758f069271818694b2ce8b50769d6a14b46df5d3cbf" },
 };
+#define FW_DIR "/private/var/db/nvclean/"
 #define NPINS (sizeof(pins) / sizeof(pins[0]))
 
 static struct { NvU8 *data; NvU64 size; int state; } loaded[NPINS];   /* state: 0 not tried, 1 ok, -1 refused */
@@ -142,11 +151,71 @@ refuse:
     return -1;
 }
 
-int nvc_fw_get(nv_firmware_type_t type, const void **data, NvU32 *size)
+static int uses_ga10x(nv_firmware_chip_family_t family)
+{
+    return family != NV_FIRMWARE_CHIP_FAMILY_TU10X && family != NV_FIRMWARE_CHIP_FAMILY_TU11X;
+}
+
+/* An image that is not embedded, read from FW_DIR and checked as an embedded one. */
+static int load_file(unsigned i)
+{
+    const fw_pin *p = &pins[i];
+    char path[96];
+    NvU8 digest[32];
+    char got[65];
+    uint8_t *data = NULL;
+    uint64_t size = 0;
+    NvU64 t0 = mk_now_ns();
+
+    mk_memcpy(path, FW_DIR, sizeof(FW_DIR) - 1);
+    mk_memcpy(path + sizeof(FW_DIR) - 1, p->name, os_string_length(p->name) + 1);
+    mk_trace("firmware: reading %s", path);
+    if (!mk_file_read(path, p->size, &data, &size)) {
+        FW_ERR("firmware: %s not found or not readable: copy it from NVIDIA's 620.70.06 package "
+               "(tools/fetch_firmware.sh) to %s", p->name, FW_DIR);
+        return -1;
+    }
+    if (size != p->size) {
+        FW_ERR("firmware: %s REFUSED: the file is %llu bytes, release 620.70.06 has %llu", path,
+               (unsigned long long)size, (unsigned long long)p->size);
+        mk_free(data, size);
+        return -1;
+    }
+    sha256(data, p->size, digest);
+    hex(digest, got);
+    if (os_string_compare(got, p->sha256) != 0) {
+        FW_ERR("firmware: %s REFUSED: SHA-256 %s, release 620.70.06 has %s", path, got, p->sha256);
+        mk_free(data, size);
+        return -1;
+    }
+    loaded[i].data = data;
+    loaded[i].size = p->size;
+    mk_log("firmware: %s ok (%llu bytes from the Data volume, SHA-256 matches 620.70.06, %llu ms)", p->name,
+           (unsigned long long)p->size, (unsigned long long)((mk_now_ns() - t0) / 1000000));
+    return 1;
+}
+
+/* From the start-up thread, before rm_init_adapter: RM asks for the images under its own locks and deep in its stack,
+ * where a file read must not happen. Embedded images are left for nvc_fw_get as before. 1 if every image of the
+ * family is there. */
+int nvc_fw_preload(int family)
 {
     unsigned i;
+    int ok = 1, ga = family != NVC_FAMILY_TURING;
     for (i = 0; i < NPINS; i++) {
-        if (pins[i].type != type) continue;
+        if (pins[i].ga10x != ga || find_blob(pins[i].name)) continue;
+        if (loaded[i].state == 0) loaded[i].state = load_file(i);
+        if (loaded[i].state != 1) ok = 0;
+    }
+    return ok;
+}
+
+int nvc_fw_get(nv_firmware_type_t type, nv_firmware_chip_family_t family, const void **data, NvU32 *size)
+{
+    unsigned i;
+    int ga = uses_ga10x(family);
+    for (i = 0; i < NPINS; i++) {
+        if (pins[i].type != type || pins[i].ga10x != ga) continue;
         if (loaded[i].state == 0) loaded[i].state = load(i);
         if (loaded[i].state != 1) return 0;
         *data = loaded[i].data;

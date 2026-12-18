@@ -1,12 +1,19 @@
 # nvclean
 
-A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116) on macOS 27.3 x86_64 under
-Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
+A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, untested, Blackwell GB20x
+(RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** See
-[HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
+**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** Blackwell support
+builds but has **not run on a card yet**. See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
+continue.
+
+| Family | Cards | Firmware | Status |
+|---|---|---|---|
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | not run yet |
+| Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 MIT licence. NVIDIA's open kernel modules (620.70.06) and the GSP firmware are fetched and checked at build time,
 never committed.
@@ -19,8 +26,25 @@ ANATHEMA_KEXTLD=/path/to/anathema-kextld ./build.sh
 ```
 
 `build.sh` fetches NVIDIA's sources at tag 620.70.06 and MacKernelSDK at a pinned commit, downloads NVIDIA's driver
-package and takes the two TU10x firmware images from it (checked by SHA-256), builds everything, and writes
-`$NVC_WORK/NVClean.kext` (`NVC_WORK` defaults to `~/nvw`). Needs clang/LLVM (17 or later), make, xz, zstd, git, curl.
+package and takes the four firmware images from it (checked by SHA-256), runs the host checks (`tools/hostcheck.c`),
+builds everything, and writes `$NVC_WORK/NVClean.kext` (`NVC_WORK` defaults to `~/nvw`). Needs clang/LLVM (17 or
+later), make, xz, zstd, git, curl.
+
+### Firmware for Blackwell (and Ampere, Ada)
+
+Only Turing's two images go into the kext. Blackwell uses NVIDIA's `gsp_ga10x.bin` and `ucodes_ga10x.bin` (the same
+images as Ampere and Ada: `nv-firmware.h`), 74 MB, 50 MB even with xz: the kext collection must end below
+`0x6000000` and has no room for them. The driver reads them from the Data volume when it starts the card (its start-up
+thread waits for that volume anyway) and checks size and SHA-256 exactly like the embedded ones:
+
+```
+sudo mkdir -p /private/var/db/nvclean
+sudo cp gsp_ga10x.bin ucodes_ga10x.bin /private/var/db/nvclean/      # from $NVC_WORK/fw after build.sh
+```
+
+Copy them once, after a normal boot (Apple's boot framebuffer works without the driver), from a USB stick. Without
+them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED="gsp_ga10x.bin ucodes_ga10x.bin"
+./build.sh` would embed them instead, for a collection that has the room.
 
 ## Boot arguments
 
@@ -28,6 +52,8 @@ package and takes the two TU10x firmware images from it (checked by SHA-256), bu
 |---|---|
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
+| `nvc_untested=1` | also take Ampere (RTX 30) and Ada (RTX 40) cards. They would run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |
 | `nvc_dbg=N` | NVIDIA resource manager log level (0 everything, 4 errors only; default 3, warnings) |
 | `nvc_kmsdbg=1` | NVIDIA modesetting core info messages |

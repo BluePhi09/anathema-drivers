@@ -45,6 +45,26 @@ Photos show the desktop, Dock, Terminal, and System Settings > Displays with "Od
 
 There is **no graphics acceleration**. WindowServer draws in software.
 
+## Blackwell (branch agent/nvclean-blackwell, not run yet)
+
+Blackwell GB20x support builds, passes the host checks, and has **not run on a card**. What it adds, all from NVIDIA's
+open modules 620.70.06 (details in [docs/DESIGN.md](docs/DESIGN.md), "Card families" and "Large BAR1"):
+
+- GB20x cards are told by `PMC_BOOT_42` (Turing still by device ID). They use `gsp_ga10x.bin` + `ucodes_ga10x.bin`,
+  pinned by SHA-256, read from `/private/var/db/nvclean/` because they do not fit in the kext collection (README).
+- RM boots GSP through FSP on Blackwell (`kgspBootstrap_GH100`); nothing in the OS layer changes for it.
+- The registers the driver touches itself have a Blackwell table: BAR1 bind at 0xB80F60/64, PRAMIN window at 0x10FD40,
+  page-table format 3. Turing's table is the old values, checked by `tools/hostcheck.c`.
+- Large BAR1: RM is limited to the first 256 MB of a larger BAR1, with static BAR1 off; the CPU-reachable part of BAR1
+  is worked out from the root port window and the address width. `nvc_bar1mb` changes it.
+- Ampere and Ada would use the same firmware and Turing's registers: refused unless `nvc_untested=1`.
+
+Test plan for the first card: [docs/BLACKWELL-TESTS.md](docs/BLACKWELL-TESTS.md).
+
+Provenance: this branch also used facts-only notes from a separate team that has read another driver
+(nv-cleanroom/spec on destinal's side; NVIDIA's code was checked for each one used). They were released before
+NVClean's owner agreed to such notes. The owner decides whether to take the branch.
+
 ## What you need
 
 | You have | You can |

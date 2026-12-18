@@ -206,12 +206,20 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *phys, NvU32 *w, NvU32
 const void *NV_API_CALL nv_get_firmware(nv_state_t *nv, nv_firmware_type_t type, nv_firmware_chip_family_t family,
                                         const void **data, NvU32 *size)
 {
-    if (family != NV_FIRMWARE_CHIP_FAMILY_TU10X && family != NV_FIRMWARE_CHIP_FAMILY_TU11X) {
-        mk_log("firmware: chip family %d is not built in (this build carries Turing's)", (int)family);
+    /* The family RM derives from PMC_BOOT_42 must be the one the card was taken as (family.c): Turing's TU10X/TU11X
+     * with gsp_tu10x, Blackwell's GB20X or Ampere's and Ada's GA10X/AD10X with gsp_ga10x (nv-firmware.h). */
+    int want = nvc_the_dev ? nvc_the_dev->desc.family : NVC_FAMILY_NONE;
+    int ok = (family == NV_FIRMWARE_CHIP_FAMILY_TU10X || family == NV_FIRMWARE_CHIP_FAMILY_TU11X) ? want == NVC_FAMILY_TURING
+           : family == NV_FIRMWARE_CHIP_FAMILY_GB20X ? want == NVC_FAMILY_GB20X
+           : (family == NV_FIRMWARE_CHIP_FAMILY_GA10X || family == NV_FIRMWARE_CHIP_FAMILY_AD10X) ? want == NVC_FAMILY_GA10X_AD10X
+           : 0;
+    if (!ok) {
+        mk_log("firmware: chip family %d does not match the card's (%s): refused", (int)family, nvc_family_name(want));
+        mk_trace_error("nv_get_firmware: chip family %d, card taken as %s: refused", (int)family, nvc_family_name(want));
         return NULL;
     }
     mk_trace("nv_get_firmware type %d family %d", (int)type, (int)family);
-    if (!nvc_fw_get(type, data, size)) return NULL;
+    if (!nvc_fw_get(type, family, data, size)) return NULL;
     return *data;   /* the handle is the image itself */
 }
 void NV_API_CALL nv_put_firmware(const void *h) {}

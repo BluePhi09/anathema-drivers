@@ -526,3 +526,59 @@ void mk_breadcrumb(const char *s)
     unlockRec();
     if (owner) owner->setProperty("NVCleanStage", s);
 }
+
+// Firmware too large for the kext (src/nvos/firmware.c), read whole from the Data volume by the start-up thread, which
+// has waited for that volume (persist_open). Read only; the caller checks size and SHA-256.
+int mk_file_read(const char *path, uint64_t max, uint8_t **data, uint64_t *size)
+{
+    vfs_context_t c = vfs_context_create(nullptr);
+    vnode_t v = nullptr;
+    uint8_t *buf = nullptr, extra;
+    uint64_t got = 0;
+    int e;
+    *data = nullptr; *size = 0;
+    if (!c) return 0;
+    e = vnode_open(path, FREAD, 0, 0, &v, c);
+    if (e) { mk_trace("file %s: open error %d", path, e); vfs_context_rele(c); return 0; }
+    buf = (uint8_t *)mk_alloc(max);
+    while (buf && got < max) {
+        uint64_t chunk = max - got > (8u << 20) ? (8u << 20) : max - got;
+        uio_t u = uio_create(1, (off_t)got, UIO_SYSSPACE, UIO_READ);
+        if (!u) break;
+        uio_addiov(u, CAST_USER_ADDR_T(buf + got), chunk);
+        e = VNOP_READ(v, u, 0, c);
+        uint64_t n = chunk - (uint64_t)uio_resid(u);
+        uio_free(u);
+        if (e || !n) break;
+        got += n;
+    }
+    // one byte more must not be there: a longer file is not this image
+    if (buf && got == max) {
+        uio_t u = uio_create(1, (off_t)got, UIO_SYSSPACE, UIO_READ);
+        if (u) {
+            uio_addiov(u, CAST_USER_ADDR_T(&extra), 1);
+            if (!VNOP_READ(v, u, 0, c) && uio_resid(u) == 0) got = max + 1;
+            uio_free(u);
+        }
+    }
+    vnode_close(v, FREAD, c);
+    vfs_context_rele(c);
+    if (!buf) return 0;
+    if (got > max) {
+        mk_trace("file %s: larger than %llu bytes", path, (unsigned long long)max);
+        mk_free(buf, max);
+        *size = max + 1;
+        return 0;
+    }
+    if (got < max) {
+        // shorter than the image: keep it in an allocation of its own size so that mk_free(data, size) matches
+        uint8_t *b = got ? (uint8_t *)mk_alloc(got) : nullptr;
+        if (b) memcpy(b, buf, got);
+        mk_free(buf, max);
+        buf = b;
+        if (!buf) return 0;
+    }
+    *data = buf;
+    *size = got;
+    return 1;
+}

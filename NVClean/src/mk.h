@@ -170,10 +170,21 @@ typedef struct {
     uint8_t sha256[32];                 /* of the uncompressed image */
 } mk_blob;
 extern const mk_blob nvc_firmware[];    /* name == 0 ends the list */
+/* Firmware too large for the kext collection is read from the Data volume (src/kext/persist.cpp), from the start-up
+ * thread before rm_init_adapter. Allocated with mk_alloc(*size); 0 if missing, unreadable or larger than max. */
+int mk_file_read(const char *path, uint64_t max, uint8_t **data, uint64_t *size);
 
 /* ============================================================================================================ */
 /* What src/nvos provides to the kext.                                                                          */
 /* ============================================================================================================ */
+
+/* Card families, by the register layout the driver touches directly and the GSP firmware it needs. */
+enum {
+    NVC_FAMILY_NONE = 0,
+    NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
+    NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; untested, opt-in */
+};
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
 typedef struct {
@@ -183,7 +194,16 @@ typedef struct {
     struct { uint64_t phys, size; } bar[3];     /* BAR0 regs, BAR1 fb window, BAR3 instance memory */
     int msi;                                    /* the kext delivers interrupts through nvc_gpu_interrupt */
     int bars_ok;                                /* every BAR is decoded by the host bridge and clear of ECAM */
+    int family;                                 /* NVC_FAMILY_*: nvc_gpu_family */
+    uint32_t boot42;                            /* NV_PMC_BOOT_42 as read for the family (0: Turing, by device ID) */
+    uint64_t bar1_reach;                        /* bytes from BAR1's start the CPU can reach (bridge, address width) */
 } nvc_gpu_desc;
+
+/* Which family the card is (fills d->family and d->boot42) and whether this build may drive it. Turing is told by its
+ * device ID alone, as before; any other card by NV_PMC_BOOT_42, read through BAR0 (BAR0 must have passed the window
+ * checks). 0: not taken, with a log line that says why. */
+int nvc_gpu_family(nvc_gpu_desc *d);
+const char *nvc_family_name(int family);
 
 /* A display mode and the surface scanned out with it. */
 typedef struct {

@@ -53,20 +53,36 @@ static NvBool supported(nvidia_stack_t *sp, nv_state_t *nv) { return rm_is_suppo
  * screen freezes. Put BAR1 back in physical mode, VRAM target, as RM's own teardown does (kbusTeardownMailbox).
  * Turing binds BAR1 through NV_VIRTUAL_FUNCTION_PRIV_BAR1_BLOCK (BAR0 + 0xB80F40) and keeps NV_PBUS_BAR1_BLOCK
  * (BAR0 + 0x1704); bit 31 is the mode (1 virtual), bits 29:28 the target (0 VRAM), 27:0 the block pointer.
+ * Blackwell binds it through NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR (BAR0 + 0xB80F60): bit 9 the mode,
+ * 11:10 the target; RM's teardown (kbusTeardownMailbox_GH100) clears those and keeps the rest. See family.c.
  */
+/* Blackwell: a write to the high half of the block pointer is what starts a bind, the mode included
+ * (kbusBar1InstBlkBind_GH100 writes LOW, then HIGH, also for physical mode). Its value is written back unchanged. */
+static void bind_high(const nvc_gpu_desc *desc)
+{
+    volatile NvU32 *h;
+    if (!nvc_r->bar1_high) return;
+    h = mk_map_phys(desc->bar[0].phys + nvc_r->bar1_high, 4, MK_CACHE_UNCACHED);
+    if (!h) return;
+    *h = *h;
+    mk_unmap((void *)h);
+}
+
 static void restore_bar1(const nvc_gpu_desc *desc)
 {
-    static const NvU32 regs[2] = { 0xB80F40, 0x1704 };
+    const nvc_regs *R = nvc_r;
+    const NvU32 regs[2] = { R->bar1_block, R->bar1_block2 };
     unsigned i;
     for (i = 0; i < 2; i++) {
-        volatile NvU32 *r = mk_map_phys(desc->bar[0].phys + regs[i], 4, MK_CACHE_UNCACHED);
+        volatile NvU32 *r = regs[i] ? mk_map_phys(desc->bar[0].phys + regs[i], 4, MK_CACHE_UNCACHED) : NULL;
         NvU32 v, after;
         if (!r) continue;
         v = *r;
         if (v == 0xffffffffu) {
             mk_trace_error("BAR1 block 0x%x reads 0xffffffff: the GPU does not answer; left alone", regs[i]);
-        } else if (v & 0xb0000000u) {
-            *r = 0;
+        } else if (v & R->mode_mask) {
+            *r = v & R->phys_keep;
+            if (i == 0) bind_high(desc);
             after = *r;
             mk_trace_error("BAR1 block 0x%x was 0x%08x (virtual mode or system memory): set to physical VRAM, now 0x%08x",
                            regs[i], v, after);
@@ -116,10 +132,12 @@ static void bar1_physical(nvc_dev *d)
 enum { GUARD_OFF, GUARD_ARMED, GUARD_DONE, GUARD_FIRED };
 static int guard_state;
 static mk_timer *guard_timer;
-static volatile NvU32 *guard_reg[2];
+static volatile NvU32 *guard_reg[2], *guard_high;
+static NvU32 guard_mask, guard_keep, guard_virt;    /* nvc_r's, for the timer and the panic: no pointer chasing there */
 /* for a panic only: the bind status (0xB80F50), PRAMIN's window register and the first word of the window */
 static volatile NvU32 *panic_bind, *panic_win, *panic_pramin;
 static NvU64 panic_bar1, panic_bar1_size;
+static NvU32 panic_win_base, panic_win_clear;
 static NvU32 guard_secs;
 
 static void guard_fire(void *unused)
@@ -131,7 +149,10 @@ static void guard_fire(void *unused)
     for (i = 0; i < 2; i++) {
         if (!guard_reg[i]) continue;
         before[i] = *guard_reg[i];
-        if (before[i] != 0xffffffffu && (before[i] & 0xb0000000u)) *guard_reg[i] = 0;
+        if (before[i] != 0xffffffffu && (before[i] & guard_mask)) {
+            *guard_reg[i] = before[i] & guard_keep;
+            if (i == 0 && guard_high) *guard_high = *guard_high;
+        }
         after[i] = *guard_reg[i];
     }
     mk_screen_force_release();      /* before any trace: the start's thread may hold the record's lock */
@@ -142,11 +163,15 @@ static void guard_fire(void *unused)
 
 static void guard_arm(const nvc_gpu_desc *desc)
 {
+    const nvc_regs *R = nvc_r;
     guard_secs = mk_start_limit_s();
-    if (!guard_reg[0]) guard_reg[0] = mk_map_phys(desc->bar[0].phys + 0xB80F40, 4, MK_CACHE_UNCACHED);
-    if (!guard_reg[1]) guard_reg[1] = mk_map_phys(desc->bar[0].phys + 0x1704, 4, MK_CACHE_UNCACHED);
-    if (!panic_bind) panic_bind = mk_map_phys(desc->bar[0].phys + 0xB80F50, 4, MK_CACHE_UNCACHED);
-    if (!panic_win) panic_win = mk_map_phys(desc->bar[0].phys + 0x1700, 4, MK_CACHE_UNCACHED);
+    guard_mask = R->mode_mask; guard_keep = R->phys_keep; guard_virt = R->virt_bit;
+    panic_win_base = R->window_base; panic_win_clear = R->window_clear;
+    if (!guard_reg[0]) guard_reg[0] = mk_map_phys(desc->bar[0].phys + R->bar1_block, 4, MK_CACHE_UNCACHED);
+    if (!guard_reg[1] && R->bar1_block2) guard_reg[1] = mk_map_phys(desc->bar[0].phys + R->bar1_block2, 4, MK_CACHE_UNCACHED);
+    if (!guard_high && R->bar1_high) guard_high = mk_map_phys(desc->bar[0].phys + R->bar1_high, 4, MK_CACHE_UNCACHED);
+    if (!panic_bind) panic_bind = mk_map_phys(desc->bar[0].phys + R->bind_status, 4, MK_CACHE_UNCACHED);
+    if (!panic_win) panic_win = mk_map_phys(desc->bar[0].phys + R->bar0_window, 4, MK_CACHE_UNCACHED);
     if (!panic_pramin) panic_pramin = mk_map_phys(desc->bar[0].phys + 0x700000, 0x10000, MK_CACHE_UNCACHED);
     panic_bar1 = desc->bar[1].phys; panic_bar1_size = desc->bar[1].size;
     if (!guard_timer) guard_timer = mk_timer_alloc(guard_fire, NULL);
@@ -167,7 +192,7 @@ int nvc_panic(nvc_panic_state *s)
     unsigned i;
     for (i = 0; i < 2; i++) panic_found[i] = guard_reg[i] ? *guard_reg[i] : 0xffffffffu;
     s->vf = panic_found[0]; s->bus = panic_found[1];
-    s->virt = panic_found[0] != 0xffffffffu && (panic_found[0] & 0x80000000u) != 0;
+    s->virt = panic_found[0] != 0xffffffffu && (panic_found[0] & guard_virt) != 0;
     switch (__atomic_load_n(&guard_state, __ATOMIC_ACQUIRE)) {
     case GUARD_ARMED: return NVC_PANIC_STARTING;
     case GUARD_DONE: return NVC_PANIC_DONE;
@@ -181,7 +206,10 @@ void nvc_panic_bar1(int physical, nvc_panic_state *s)
     unsigned i;
     for (i = 0; i < 2; i++) {
         NvU32 v = panic_found[i];
-        if (v != 0xffffffffu && (v & 0xb0000000u)) *guard_reg[i] = physical ? 0 : v;
+        if (guard_reg[i] && v != 0xffffffffu && (v & guard_mask)) {
+            *guard_reg[i] = physical ? v & guard_keep : v;
+            if (i == 0 && guard_high) *guard_high = *guard_high;
+        }
     }
     for (i = 0; i < 1000 && panic_bind && (*panic_bind & 3); i++) mk_delay_us(10);
     s->vf_now = guard_reg[0] ? *guard_reg[0] : 0xffffffffu;
@@ -199,7 +227,7 @@ int nvc_panic_lands(volatile void *px, NvU64 phys)
     (void)*(volatile NvU32 *)px;                        /* the write is out once a read behind it returns */
     win = *panic_win;
     if (win == 0xffffffffu) return -1;
-    *panic_win = (win & ~0x03ffffffu) | (NvU32)(fb >> 16);
+    *panic_win = (win & ~panic_win_clear) | ((NvU32)(fb >> 16) & panic_win_base);
     (void)*panic_win;
     got = panic_pramin[(fb & 0xffff) >> 2];
     *panic_win = win;
@@ -241,6 +269,43 @@ static void note_watchdog(void)
     mk_trace_pin("RM watchdog: %s (RmRcWatchdog=%u%s)", v ? "ON" : "off", v, st == NV_OK ? "" : ", RM's default");
 }
 
+/*
+ * Large BAR1. On cards with a large or resizable BAR1 (16-24 GB of video memory, BAR1 as large or larger), RM spreads
+ * its BAR1 mappings over the whole window, and when BAR1 can hold all of video memory once plus its own needs it maps
+ * all of it statically from a 512 MB aligned offset with 2 MB pages (kbusIsStaticBar1Supported_TU102, AUTO by
+ * default). The display surface then sits far into BAR1, where on one PC (RTX 30, AMD B550) CPU writes were lost.
+ * Every card without resizable BAR runs with 256 MB, as the tested GTX 1650 does. So RM is told to use only the first
+ * 256 MB (RMBar1ApertureSizeMB: "used to shrink BAR1", kbusDetermineBar1ApertureLength) and no static mapping
+ * (RMForceStaticBar1=0). Both are per-GPU registry keys, which RmPackageRegistry also hands to GSP-RM. The BAR itself
+ * is left as the firmware sized and placed it: resizing it means turning decoding off and moving it, and moving a BAR
+ * hung or reset the test PC twice. If the CPU cannot reach all of BAR1 (bridge window, physical address width:
+ * gpu.cpp), the window is cut to what it can reach. nvc_bar1mb=N picks another size; 0 leaves RM's defaults.
+ */
+static int bar1_window(nvc_dev *d)
+{
+    const NvU64 def = 256ULL << 20;
+    NvU64 size = d->desc.bar[1].size, reach = d->desc.bar1_reach && d->desc.bar1_reach < size ? d->desc.bar1_reach : size;
+    NvU64 want = mk_boot_arg("nvc_bar1mb", def >> 20) << 20, win;
+    if (size <= def && (reach == size || d->desc.family == NVC_FAMILY_TURING))
+        return 1;       /* as every card without resizable BAR, and Turing as it was tested: nothing to do */
+    if (!want) {
+        mk_trace_pin("BAR1 %llu MB, CPU reaches %llu MB: nvc_bar1mb=0, RM uses all of it (static mapping as it decides)",
+                     (unsigned long long)(size >> 20), (unsigned long long)(reach >> 20));
+        return 1;
+    }
+    win = want < reach ? want : reach & ~((1ULL << 20) - 1);
+    if (win < (64ULL << 20)) {
+        mk_trace_pin_error("BAR1: the CPU reaches only %llu MB of it: too little for RM and a surface, not starting",
+                           (unsigned long long)(reach >> 20));
+        return 0;
+    }
+    rm_write_registry_dword(NULL, &d->nv, "RMBar1ApertureSizeMB", (NvU32)(win >> 20));
+    rm_write_registry_dword(NULL, &d->nv, "RMForceStaticBar1", 0);
+    mk_trace_pin("BAR1 %llu MB, CPU reaches %llu MB: RM uses the first %llu MB (RMBar1ApertureSizeMB), no static mapping",
+                 (unsigned long long)(size >> 20), (unsigned long long)(reach >> 20), (unsigned long long)(win >> 20));
+    return 1;
+}
+
 int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 {
     nvc_dev *d;
@@ -251,6 +316,11 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 
     progress = cb; progress_ctx = ctx;
     if (!desc->bars_ok) { mk_trace_error("nvc_gpu_start: BARs not usable, refused"); return -1; }
+    if (!nvc_regs_for(desc->family)) { mk_trace_error("nvc_gpu_start: card family %d unknown, refused", desc->family); return -1; }
+    nvc_r = nvc_regs_for(desc->family);
+    if (desc->family != NVC_FAMILY_TURING)
+        mk_trace_pin("GPU family %s (PMC_BOOT_42 0x%08x), registers: BAR1 block 0x%x, PRAMIN window 0x%x, MMU format %d",
+                     nvc_family_name(desc->family), desc->boot42, nvc_r->bar1_block, nvc_r->bar0_window, nvc_r->mmu_ver);
     nvc_rm_debug_level = (NvU32)mk_boot_arg("nvc_dbg", NV_DBG_WARNINGS);
     mk_trace("gpu %04x:%04x sub %04x:%04x at %02x:%02x.%x, %s, %u CPUs", desc->vendor, desc->device, desc->subvendor,
              desc->subdevice, desc->bus, desc->dev, desc->fn, desc->msi ? "MSI" : "INTx", mk_cpu_count());
@@ -327,6 +397,16 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     mk_log("GSP firmware %s", nv->request_firmware ? "requested" : "NOT requested (open RM needs it)");
     if (!nv->request_firmware) goto fail;
     nv->enable_firmware_logs = mk_boot_arg("nvc_gsplog", 0) ? NV_TRUE : NV_FALSE;
+    /* the images not built into the kext (Ampere and later), from the Data volume, while the boot screen still draws */
+    if (desc->family != NVC_FAMILY_TURING) {
+        nvc_stage("firmware from the Data volume");
+        if (!nvc_fw_preload(desc->family)) {
+            mk_console("nvclean: NVIDIA's GSP firmware for this card is missing or wrong in /private/var/db/nvclean/: "
+                       "not starting the card");
+            goto fail;
+        }
+    }
+    if (!bar1_window(d)) goto fail;
 
     note_watchdog();
     mk_console("nvclean: starting the NVIDIA card (GSP firmware): the screen stands still meanwhile, at most %u s",
