@@ -56,6 +56,7 @@ void nvc_pramin_close(void);
 
 /* mock.c: nvc_mock=1, the test hook for a mock PCI device without GSP or display engine; off by default */
 int nvc_mock(void);
+int nvc_mock_injected(const char *stage);           /* that stage was named for injection (no log line) */
 int nvc_mock_at(const char *stage);                 /* nvc_mock_fail / nvc_mock_hang: 1 = this stage fails */
 unsigned nvc_mock_offsets(NvU64 size, NvU64 extra, NvU64 *out, unsigned max);
 void nvc_mock_bar1_test(nvc_dev *d);                /* sets d->bar1_ok */

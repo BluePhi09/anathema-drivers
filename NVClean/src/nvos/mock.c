@@ -57,6 +57,12 @@ static int names(const char *arg, const char *stage)
     return !stage[i] && !v[i];
 }
 
+/* 1 if nvc_mock_fail or nvc_mock_hang names this stage (no log line: for messages about it later) */
+int nvc_mock_injected(const char *stage)
+{
+    return nvc_mock() && (names("nvc_mock_fail", stage) || names("nvc_mock_hang", stage));
+}
+
 #ifndef NVC_HOSTCHECK
 /* 1: fail this stage. A hang waits for the time limit (gpu.c's timer, which puts BAR1 back and releases drawing),
  * then fails, as a start that comes back late does. */

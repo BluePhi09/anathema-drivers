@@ -332,7 +332,8 @@ int nvc_mock_display_start(nvc_display *out)
     mk_stack_mark();
     if (!d) goto done;
     if (!d->bar1_ok && mk_boot_arg("nvc_bar1check", 1)) {
-        DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
+        if (nvc_mock_injected("bar1test")) DFAIL("display: not started: injected failure at stage bar1test");
+        else DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
         goto done;
     }
     STEP("mock: surface in BAR1");

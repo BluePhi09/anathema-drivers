@@ -126,6 +126,10 @@ int main(void)
     CHECK(!names("nvc_mock_fail", "start"));
     args_str[0][0] = "nvc_mock_fail"; args_str[0][1] = "surface";
     CHECK(names("nvc_mock_fail", "surface") && !names("nvc_mock_fail", "surf") && !names("nvc_mock_fail", "surfaces"));
+    CHECK(!nvc_mock_injected("surface"));                                      /* nvc_mock off: never */
+    arg_mock = 1;
+    CHECK(nvc_mock_injected("surface") && !nvc_mock_injected("bar1test"));
+    arg_mock = 0;
     args_str[0][0] = NULL;
 
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
