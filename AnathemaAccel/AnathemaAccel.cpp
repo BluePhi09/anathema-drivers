@@ -96,10 +96,10 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
 		IOService *fbs[8];
 		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
-		if (o && n > 1 && osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply
 		IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
 		      n ? fbs[0]->getName() : "none", n ? fbs[0]->getRegistryEntryID() : 0ULL);
 		if (!o || osz < 0x44 || !n) return kIOReturnBadArgument;
+		if (osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply (osz >= 0x44: n >= 1)
 		bzero(o, osz);
 		*(uint32_t *)(o + 0x30) = n;
 		for (uint32_t i = 0; i < n; i++) *(uint64_t *)(o + 0x3c + 8 * i) = (uint64_t)(uintptr_t)fbs[i];
@@ -161,6 +161,10 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
 		bzero(o, 0xb0);
 		*(uint32_t *)o = id;
+		if (!anathemaDisplayPipesOn()) {    // no display pipes (std VGA, IONDRV, switches off): the id only, as before
+			*outSize = 0xb0;
+			return kIOReturnSuccess;
+		}
 		IOService *fbs[8];
 		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
 		IOFramebuffer *fb = n ? OSDynamicCast(IOFramebuffer, fbs[id < n ? id : 0]) : nullptr;
