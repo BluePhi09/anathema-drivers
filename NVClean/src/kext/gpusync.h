@@ -35,7 +35,9 @@ void gsync_transfer(GSync *dst, uint64_t dst_point, GSync *src, uint64_t src_poi
 
 // Fences. A context counts what its producer has submitted (gsync_fence_next) and completed
 // (gsync_fence_complete, from the driver's completion interrupt or worker). Points bound to a sequence number are
-// signalled when it completes; a lost context (device lost, channel error) signals nothing and fails its waiters.
+// signalled when it completes. A lost context (channel killed, device lost) signals every point bound to it, so that
+// nobody waits for ever, and says it is lost: the next EXEC on it fails with kIOReturnNoDevice (as nouveau's fences
+// signal with an error and EXEC returns -ENODEV).
 GFenceCtx *gsync_fence_ctx_create(void);
 void gsync_fence_ctx_destroy(GFenceCtx *c);         // pending bindings are dropped as lost
 uint64_t gsync_fence_next(GFenceCtx *c);            // the next sequence number (1, 2, ...)

@@ -75,7 +75,12 @@ int main(void)
     CHECK(t->bar0_window == 0x1700 && t->window_base == 0xffffff && t->window_clear == 0x03ffffff && t->mmu_ver == 2);
     CHECK(nvc_block_addr(t, 0x80012345u, 0) == 0x12345000ULL && nvc_block_target(t, 0xa0000000u) == 2);
     CHECK((0x80012345u & t->phys_keep) == 0);
-    CHECK(nvc_regs_for(NVC_FAMILY_GA10X_AD10X) == t);
+    CHECK(t->doorbell == 0x810090 && t->chan_class == 0xc46f && t->sem64);
+    {   /* Ampere/Ada: Turing's display registers, no user channels yet */
+        const nvc_regs *g = nvc_regs_for(NVC_FAMILY_GA10X_AD10X);
+        CHECK(g && g != t && g->bar1_block == t->bar1_block && g->bar0_window == t->bar0_window && g->mmu_ver == 2 &&
+              g->chan_class == 0);
+    }
 
     /* GB20x: gh100/dev_vm.h FUNC_BAR1_BLOCK_LOW_ADDR 0xF60 (+0xB80000), HIGH 0xF64, BAR2 0xF70/0xF74, mode 9:9,
      * target 11:10; XAL 0x10F000 + BAR0_WINDOW 0xD40, base 22:0 */
@@ -83,6 +88,7 @@ int main(void)
     CHECK(b->bar2_block == 0xB80F70 && b->bar2_high == 0xB80F74 && b->bind_status == 0xB80F60);
     CHECK(b->virt_bit == 1u << 9 && b->mode_mask == 0xe00u && b->bar0_window == 0x10FD40 && b->window_base == 0x7fffff);
     CHECK(b->mmu_ver == 3);
+    CHECK(b->doorbell == 0x30090 && b->chan_class == 0xca6f && !b->sem64);     /* gb202 dev_vm.h, clca6f.h */
     /* physical mode as kbusTeardownMailbox_GH100 makes it: mode and target cleared, pointer kept */
     CHECK((0x12345e03u & b->phys_keep) == 0x12345003u);
     CHECK(nvc_block_addr(b, 0x00abc200u, 0x1u) == 0x100abc000ULL && nvc_block_target(b, 0x00000c00u) == 3);

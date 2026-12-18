@@ -184,7 +184,12 @@ void gsync_fence_lost(GFenceCtx *c)
 {
     IOLockLock(gs);
     c->lost = true;
-    dropBinds(c);
+    while (GBind *b = c->binds) {
+        c->binds = b->next;
+        signalLocked(b->s, b->point);
+        unrefLocked(b->s);
+        IOFree(b, sizeof(*b));
+    }
     wakeAll();
     IOLockUnlock(gs);
 }
@@ -195,10 +200,12 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
     if (!b) return false;
     b->s = s; b->point = point; b->seq = seq;
     IOLockLock(gs);
-    if (c->lost) {
+    if (c->lost) {              // signalled at once, as gsync_fence_lost does with the points it held
+        signalLocked(s, point);
+        wakeAll();
         IOLockUnlock(gs);
         IOFree(b, sizeof(*b));
-        return true;            // nothing will signal it: as on Linux, the job's fence never signals on a lost channel
+        return true;
     }
     if (seq <= c->completed) {
         signalLocked(s, point);

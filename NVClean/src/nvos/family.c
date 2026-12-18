@@ -43,6 +43,22 @@ static const nvc_regs turing = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
+    /* TURING_USERMODE_A at 0x810000 (kfifoConstructUsermodeMemdescs_TU102) + NVC361_NOTIFY_CHANNEL_PENDING 0x90;
+     * TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT */
+    .doorbell = 0x810090, .chan_class = 0xc46f, .sem64 = 1,
+};
+
+/* Ampere and Ada: Turing's registers, but their own channel class (AMPERE_CHANNEL_GPFIFO_A); user channels are not
+ * offered on them until someone with such a card checks them */
+static const nvc_regs ga10x = {
+    .name = "Ampere/Ada",
+    .bar1_block = 0xB80F40, .bar1_block2 = 0x1704, .bar1_high = 0,
+    .bar2_block = 0xB80F48, .bar2_block2 = 0x1714, .bar2_high = 0,
+    .bind_status = 0xB80F50,
+    .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
+    .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
+    .mmu_ver = 2,
+    .doorbell = 0x810090, .chan_class = 0, .sem64 = 1,
 };
 
 static const nvc_regs gb20x = {
@@ -54,14 +70,18 @@ static const nvc_regs gb20x = {
     .mode_mask = 0x00000e00u, .virt_bit = 0x00000200u, .phys_keep = ~0x00000e00u,
     .bar0_window = 0x10FD40, .window_base = 0x007fffffu, .window_clear = 0x007fffffu,
     .mmu_ver = 3,
+    /* Hopper and later put the usermode region in NV_VIRTUAL_FUNCTION at 0x30000 (kfifoConstructUsermodeMemdescs_GH100);
+     * gb202/dev_vm.h names 0x30090 NV_VIRTUAL_FUNCTION_DOORBELL. BLACKWELL_CHANNEL_GPFIFO_B (clca6f.h) publishes only
+     * the 32-bit semaphore payload: completion values are released as 32 bits and widened by the kernel. */
+    .doorbell = 0x30090, .chan_class = 0xca6f, .sem64 = 0,
 };
 
 const nvc_regs *nvc_regs_for(int family)
 {
     switch (family) {
     case NVC_FAMILY_GB20X: return &gb20x;
-    case NVC_FAMILY_TURING:
-    case NVC_FAMILY_GA10X_AD10X: return &turing;
+    case NVC_FAMILY_TURING: return &turing;
+    case NVC_FAMILY_GA10X_AD10X: return &ga10x;
     default: return NULL;
     }
 }

@@ -5,11 +5,15 @@
  * FERMI_VASPACE_A. Buffer objects are RM memory (VRAM: NV01_MEMORY_LOCAL_USER; system memory: the user client's wired
  * pages as an NV01_MEMORY_SYSTEM_OS_DESCRIPTOR page array). A VM_BIND map is an NV50_MEMORY_VIRTUAL reservation at the
  * fixed address plus an NV04_MAP_MEMORY_DMA into it (inside a sparse range: the sparse range's reservation). A channel
- * is a TURING_CHANNEL_GPFIFO_A on the GR runlist with the engine objects asked for, its GPFIFO ring, USERD and
+ * is a GPFIFO channel (TURING_CHANNEL_GPFIFO_A, or BLACKWELL_CHANNEL_GPFIFO_B on GB20x: family.c) on the GR runlist
+ * with the engine objects asked for, its GPFIFO ring, USERD and
  * completion semaphore in one block of system memory the kernel maps for itself and into the connection's
  * kernel-managed VA range. EXEC writes GPFIFO entries for the user's pushes plus one kernel push that releases the
- * channel's 64-bit completion value (host SEM_EXECUTE, PAYLOAD_SIZE_64BIT) and raises a non-stall interrupt, then
- * writes GP_PUT and rings the usermode doorbell with the channel's work-submit token.
+ * channel's completion value (host SEM_EXECUTE: 64-bit where the class publishes it, else 32 bits widened here) and
+ * raises a non-stall interrupt, then writes GP_PUT and rings the usermode doorbell with the work-submit token. The
+ * non-stall interrupt reaches the user client through an RM kernel-callback event (NV01_EVENT_KERNEL_CALLBACK_EX on
+ * the subdevice, NV2080_NOTIFIERS_FIFO_EVENT_MTHD, as RM's own scrubber does: mem_utils.c). A channel RM kills is
+ * seen in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier).
  *
  * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Nothing here has run
  * on a card yet.
@@ -24,6 +28,8 @@
 #include "class/cl0080.h"
 #include "class/cl2080.h"
 #include "class/cl0040.h"
+#include "class/cl0005.h"
+#include "ctrl/ctrl2080/ctrl2080event.h"
 #include "class/cl003e.h"
 #include "class/cl0071.h"
 #include "class/cl50a0.h"
@@ -54,8 +60,6 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define SLOTS           ((CHAN_BLOCK - CHAN_SLOTS) / SLOT_SIZE)
 #define USERD_GP_GET    0x88            /* Nvc46fControl */
 #define USERD_GP_PUT    0x8c
-#define USERMODE_BASE   0x810000        /* TURING_USERMODE_A's BAR0 window (kfifoConstructUsermodeMemdescs_TU102) */
-#define USERMODE_DOORBELL 0x90          /* NVC361_NOTIFY_CHANNEL_PENDING */
 
 typedef struct vmap { NvU64 va, size; NvHandle hDma, hMem; int ownDma; } vmap;
 typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
@@ -88,9 +92,92 @@ struct nvc_accel_chan {
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
+    volatile NvU8 *err;                 /* kernel mapping of the error notifier */
 };
 
 static volatile NvU32 *doorbell;
+
+/* ---- completion events: one RM kernel-callback event for the device ------------------------------------------------ */
+static void (*notifyFn)(void);
+static NvHandle evClient;
+static NVOS10_EVENT_KERNEL_CALLBACK_EX evCallback;
+
+/* From RM's non-stall interrupt servicing on the kext's interrupt thread: no RM calls, no blocking. */
+static void nonstall(void *a1, void *a2, NvHandle hEvent, NvU32 data, NvU32 status)
+{
+    if (notifyFn) notifyFn();
+}
+
+void nvc_accel_set_notify(void (*fn)(void)) { notifyFn = fn; }
+
+static NvU32 kAlloc(NvHandle client, NvHandle parent, NvHandle h, NvU32 cls, void *params)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_ALLOC;
+    o.params.alloc.hRoot = client;
+    o.params.alloc.hObjectParent = parent;
+    o.params.alloc.hObjectNew = h;
+    o.params.alloc.hClass = cls;
+    o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(params);
+    rm_kernel_rmapi_op(NULL, &o);
+    return o.params.alloc.status;
+}
+
+/* The event lives in a kernel RM client of its own, made once (kernel privilege is right here: it is the kernel's). */
+static void eventInit(void)
+{
+    nvc_dev *d = nvc_the_dev;
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS id;
+    NV0080_ALLOC_PARAMETERS dev;
+    NV2080_ALLOC_PARAMETERS sub;
+    NV0005_ALLOC_PARAMETERS ev;
+    NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS set;
+    nvidia_kernel_rmapi_ops_t o;
+    const NvHandle hDev = 0x4e450001, hSub = 0x4e450002, hEv = 0x4e450003;
+    NvHandle c = 0;
+    if (evClient || !d) return;
+    if (kAlloc(0, 0, 0, NV01_ROOT, &c) || !c) return;
+    mk_memset(&id, 0, sizeof(id));
+    id.gpuId = d->nv.gpu_id;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_CONTROL;
+    o.params.control.hClient = c; o.params.control.hObject = c;
+    o.params.control.cmd = NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2;
+    o.params.control.params = NV_PTR_TO_NvP64(&id); o.params.control.paramsSize = sizeof(id);
+    rm_kernel_rmapi_op(NULL, &o);
+    mk_memset(&dev, 0, sizeof(dev));
+    dev.deviceId = id.deviceInstance;
+    dev.hClientShare = c;
+    mk_memset(&sub, 0, sizeof(sub));
+    evCallback.func = nonstall;
+    evCallback.arg = NULL;
+    mk_memset(&ev, 0, sizeof(ev));
+    ev.hParentClient = c;
+    ev.hClass = NV01_EVENT_KERNEL_CALLBACK_EX;
+    ev.notifyIndex = NV2080_NOTIFIERS_FIFO_EVENT_MTHD | NV01_EVENT_NONSTALL_INTR;
+    ev.data = NV_PTR_TO_NvP64(&evCallback);
+    mk_memset(&set, 0, sizeof(set));
+    set.event = NV2080_NOTIFIERS_FIFO_EVENT_MTHD;
+    set.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+    if (o.params.control.status || kAlloc(c, c, hDev, NV01_DEVICE_0, &dev) || kAlloc(c, hDev, hSub, NV20_SUBDEVICE_0, &sub) ||
+        kAlloc(c, hSub, hEv, NV01_EVENT_KERNEL_CALLBACK_EX, &ev)) {
+        mk_log("accel: no completion event: completions are polled");
+        mk_memset(&o, 0, sizeof(o));
+        o.op = NV01_FREE;
+        o.params.free.hRoot = c; o.params.free.hObjectOld = c;
+        rm_kernel_rmapi_op(NULL, &o);
+        return;
+    }
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_CONTROL;
+    o.params.control.hClient = c; o.params.control.hObject = hSub;
+    o.params.control.cmd = NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION;
+    o.params.control.params = NV_PTR_TO_NvP64(&set); o.params.control.paramsSize = sizeof(set);
+    rm_kernel_rmapi_op(NULL, &o);
+    if (o.params.control.status) mk_log("accel: completion event not armed (0x%x): completions are polled", o.params.control.status);
+    evClient = c;
+}
 
 /* ---- RM calls ------------------------------------------------------------------------------------------------------- */
 static NvHandle newHandle(nvc_accel_conn *c) { return 0x4e560000u + __atomic_add_fetch(&c->nextHandle, 1, __ATOMIC_ACQ_REL); }
@@ -187,8 +274,8 @@ uint64_t nvc_accel_features(void)
     uint64_t f = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
                  AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_SPARSE | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_TILED |
                  AGPU_FEATURE_VRAM_USED | AGPU_FEATURE_ZCULL;
-    /* channels: the doorbell window and methods above are Turing's; other families once checked */
-    if (nvc_the_dev && nvc_the_dev->desc.family == NVC_FAMILY_TURING) f |= AGPU_FEATURE_EXEC;
+    /* channels where family.c knows the channel class and doorbell: Turing, Blackwell GB20x */
+    if (nvc_the_dev && nvc_r->chan_class) f |= AGPU_FEATURE_EXEC;
     return f;
 }
 
@@ -394,6 +481,7 @@ int nvc_accel_open(nvc_accel_conn **out)
         mk_free(c, sizeof(*c));
         return AGPU_EIO;
     }
+    eventInit();
     *out = c;
     return AGPU_OK;
 }
@@ -631,7 +719,7 @@ static int doorbellMap(void)
 {
     if (doorbell) return 1;
     if (!nvc_the_dev) return 0;
-    doorbell = mk_map_phys(nvc_the_dev->desc.bar[0].phys + USERMODE_BASE, 0x1000, MK_CACHE_UNCACHED);
+    doorbell = mk_map_phys(nvc_the_dev->desc.bar[0].phys + nvc_r->doorbell, 4, MK_CACHE_UNCACHED);
     return doorbell != NULL;
 }
 
@@ -685,7 +773,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     cp.engineType = NV2080_ENGINE_TYPE_GR0;
     ch->hChan = newHandle(c);
     e = AGPU_EIO;
-    if (uAlloc(c, c->hDevice, ch->hChan, TURING_CHANNEL_GPFIFO_A, &cp)) { ch->hChan = 0; goto fail; }
+    if (uAlloc(c, c->hDevice, ch->hChan, nvc_r->chan_class, &cp)) { ch->hChan = 0; goto fail; }
+    ch->err = kMap(c, c->hDevice, ch->hErr, 0x1000);
 
     /* engine objects; the copy engine is the graphics runlist's partner (GRCE) */
     for (i = 0; i < n && i < 8; i++) {
@@ -736,13 +825,23 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
     /* the block's GPU mapping and kernel VA stay reserved: the kernel range is not reused in version 1 */
     if (ch->cpu) kUnmap(c, c->hDevice, ch->hMem, ch->cpu);
+    if (ch->err) kUnmap(c, c->hDevice, ch->hErr, (void *)ch->err);
     if (ch->hErr) uFree(c, c->hDevice, ch->hErr);
     mk_free(ch, sizeof(*ch));
 }
 
 static NvU32 gpGet(nvc_accel_chan *ch) { return *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_GET) % GPFIFO_ENTRIES; }
 
-uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch) { return *(volatile NvU64 *)(ch->cpu + CHAN_SEM); }
+/* 64-bit releases are read as they are; 32-bit ones are widened against the last value pushed (never more than 2^31
+ * submissions outstanding: the ring holds 1024) */
+uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
+{
+    NvU64 v;
+    if (nvc_r->sem64) return *(volatile NvU64 *)(ch->cpu + CHAN_SEM);
+    v = (ch->seq & ~0xffffffffULL) | *(volatile NvU32 *)(ch->cpu + CHAN_SEM);
+    if (v > ch->seq) v -= 1ULL << 32;
+    return v;
+}
 
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
 {
@@ -753,8 +852,12 @@ uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
 
 int nvc_accel_chan_error(nvc_accel_chan *ch)
 {
-    /* RM marks a killed channel in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier); reading it,
-     * and RM's RC event, come with the non-stall event work. Until then only a channel we found dead counts. */
+    /* NvNotification {timeStamp[2], info32 (the Xid), info16, status}: RM writes status 0xffff when it kills the channel */
+    if (!ch->dead && ch->err && *(volatile NvU16 *)(ch->err + 14) == 0xffff) {
+        ch->dead = 1;
+        mk_log("accel: channel 0x%x killed by RM: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
+        mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
+    }
     return ch->dead;
 }
 
@@ -779,16 +882,18 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     k[w++] = (NvU32)sem & ~3u;
     k[w++] = (NvU32)(sem >> 32) & 0xff;
     k[w++] = (NvU32)s;
-    k[w++] = (NvU32)(s >> 32);
+    k[w++] = nvc_r->sem64 ? (NvU32)(s >> 32) : 0;
+    /* the same host methods on c46f and ca6f (SEM_ADDR_LO 0x5c .. SEM_EXECUTE 0x6c, OPERATION 2:0, RELEASE_WFI 20,
+     * PAYLOAD_SIZE 24) */
     k[w++] = NVC46F_SEM_EXECUTE_OPERATION_RELEASE | (NVC46F_SEM_EXECUTE_RELEASE_WFI_EN << 20) |
-             (NVC46F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT << 24);
+             ((nvc_r->sem64 ? NVC46F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT : NVC46F_SEM_EXECUTE_PAYLOAD_SIZE_32BIT) << 24);
     k[w++] = mthd(0, NVC46F_NON_STALL_INTERRUPT, 1);
     k[w++] = 0;
     gpEntry(ch, ch->gpu + CHAN_SLOTS + slot * SLOT_SIZE, w * 4, 0);
     __asm__ volatile("mfence" ::: "memory");
     *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_PUT) = ch->put;
     __asm__ volatile("mfence" ::: "memory");
-    doorbell[USERMODE_DOORBELL / 4] = ch->token;
+    *doorbell = ch->token;
     ch->seq = s;
     *seq = s;
     return AGPU_OK;

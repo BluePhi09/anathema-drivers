@@ -1,0 +1,105 @@
+# NVClean on an RTX PRO 4000 Blackwell passed through to a macOS 27.3 guest
+
+The first real run of NVClean's Blackwell path and of the GPU user client (docs/GPU-INTERFACE.md). The card is an RTX
+PRO 4000 Blackwell (GB203, 24 GB), fitted in the owner's PC next to the host's own RTX 5060 Ti (GB206), which stays
+with the host. **Nothing here runs until the owner has fitted the card.** Same shape as AnathemaNouveau's plan
+(`tools/m27/kext/AnathemaNouveau/docs/TESTPLAN.md` on `agent/nouveau`, section 1), so results compare; what differs
+is listed here. Nothing in this plan has been run.
+
+## 1. Host set-up (owner, once)
+
+1. **Firmware**: IOMMU on, Above 4G Decoding on, CSM off. Kernel command line `amd_iommu=on`/`intel_iommu=on`,
+   `iommu=pt`.
+2. **Resizable BAR**: macOS 27.3's PCI configurator gives a BAR1 of 2 GiB or more an unusable address, and NVClean
+   then leaves the card alone (BLACKWELL-TESTS.md). QEMU shows the guest the BAR sizes the card has on the host. So
+   BAR1 must be 256 MiB on the host side before the VM starts. Do it per device, not with the firmware's global switch,
+   which the host's 5060 Ti also uses:
+   - with the card bound to vfio-pci but no VM running, unbind it
+     (`echo 0000:BB:00.0 > /sys/bus/pci/drivers/vfio-pci/unbind`);
+   - check what it offers with `cat /sys/bus/pci/devices/0000:BB:00.0/resource1_resize`;
+   - write the 256 MiB size, `echo 8 > .../resource1_resize` (bit n = 2^n MiB);
+   - bind it again and check `lspci -vvv -s BB:00.0` shows `Region 1: ... [size=256M]`.
+   If the kernel refuses (another function still bound, or no room in the window), stop and report.
+3. **IOMMU group**: the card's functions (00.0 VGA and 00.1 HDMI audio, and any other function `lspci -s BB:00`
+   lists) alone in their group, at most with their PCIe root port. The 5060 Ti must be in another group. If the slot
+   shares a group with chipset devices, use another x16 slot. Do not use the ACS override patch on the daily PC.
+4. **Binding**: the PRO 4000 is `10de:2c34` (subsystem `10de:2052` or a vendor's), the 5060 Ti `10de:2d04`: the GPU
+   functions differ by device ID, so `vfio-pci.ids=10de:2c34` on the kernel command line, with
+   `softdep nvidia pre: vfio-pci` (and `nouveau`) in modprobe.d, keeps the host's NVIDIA driver off the PRO 4000 and
+   on the 5060 Ti. **The HDMI audio functions of both cards may have the same ID** (`lspci -nn -s BB:00.1` and the
+   5060 Ti's): if they do, do not put that ID in `vfio-pci.ids` (it would take the 5060 Ti's audio too); bind the PRO
+   4000's audio by address instead, with `driver_override`
+   (`echo vfio-pci > /sys/bus/pci/devices/0000:BB:00.1/driver_override` before `snd_hda_intel` loads, e.g. from a
+   udev rule on that address). After boot: `lspci -nnk -s BB:00` shows `vfio-pci` for every function of the PRO 4000,
+   and `nvidia` still has the 5060 Ti (`nvidia-smi -L` lists only it).
+5. **Reset**: `cat /sys/bus/pci/devices/0000:BB:00.0/reset_method` should list `flr` and `bus`. Test once with no VM:
+   `echo 1 > .../reset`, then `lspci -vvv -s BB:00.0` still shows the BARs (BAR1 256 MiB) and `setpci -s BB:00.0
+   COMMAND` is sane. After a reset the card's FSP boots again on its own (RM waits for it: "FSP secure boot"); the run
+   record shows how long it took.
+6. **VBIOS for the record** (local only, never uploaded or committed): `echo 1 > .../rom; cat .../rom > pro4000.rom;
+   echo 0 > .../rom`; its size, SHA-256 and whether it has an EFI image (PCI ROM header chain, code type 3). The guest
+   needs that EFI image for its boot display (2).
+7. `/dev/vfio/<group>` owned by the user that runs QEMU; memlock at least the guest RAM.
+
+## 2. Guest set-up
+
+- macOS 27.3 (26C5056a or 26C62, recorded per run), q35, OVMF, 8 GiB, 4 vCPUs. Headless on the host: VNC on localhost
+  only, nothing on the owner's desktop.
+- **Boot display: the PRO 4000 itself.** NVClean takes a card only when the boot screen is in that card's BAR1, which
+  is also the path a real PC takes. So `-vga none`, no other display device, and the card's ROM exposed
+  (`rombar=1`, or `romfile=pro4000.rom` if the host cannot read it at VM start): OVMF runs the card's EFI GOP and the
+  boot screen, Anathema's loader and macOS's boot framebuffer are on the card. A monitor on one of the card's outputs
+  (DisplayPort first) shows them; the owner reports what it shows. With no monitor attached the GOP may not start:
+  then that run is invalid, not failed.
+- If OVMF does not run the card's GOP (no EFI image, or it fails), the fallback is a second display device for the
+  guest. NVClean then refuses the card ("the boot screen is not in this card's BAR1") and nothing below can run until
+  NVClean has a path without a boot screen (as AnathemaNouveau plans).
+- Devices:
+  ```
+  -device pcie-root-port,id=rpnv,bus=pcie.0,chassis=9,slot=9
+  -device vfio-pci,host=0000:BB:00.0,bus=rpnv,addr=00.0,multifunction=on,rombar=1
+  -device vfio-pci,host=0000:BB:00.1,bus=rpnv,addr=00.1
+  -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=65536
+  ```
+  (and every other function of the card on the same port).
+- **Firmware files**: NVClean reads `gsp_ga10x.bin` and `ucodes_ga10x.bin` (620.70.06, 74 MB) from
+  `/private/var/db/nvclean/` and checks size and SHA-256. Put them on the guest disk once: boot the guest with
+  `nvc=0`, copy them from `$NVC_WORK/fw` over the guest's network (scp) or from a disk image attached for that boot,
+  check `shasum -a 256` against `tools/fetch_firmware.sh`'s values, shut down, and keep that disk as the base the runs
+  start from (copy-on-write per run). Run R2 below checks the refusal path without them.
+- Boot args: the usual Anathema line (`npci=0x3000`, `-v`), plus per run below. Record them per run.
+- The kext collection: NVClean as built by `build.sh` at the run's commit (its build id is in the record).
+
+## 3. Register tracing
+
+As AnathemaNouveau's 1.3: QEMU's VFIO trace events (`vfio_region_read/write`, config accesses, interrupts, resets)
+to a file, `x-no-mmap=on` only for runs that need every BAR0 access (slow). The baseline is a Debian guest with
+NVIDIA's open driver 620.70.06 and the same passthrough, run once from a fresh host boot and once after a reset, so
+NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's own on the same card.
+
+## 4. Runs
+
+| run | boot args | what it shows | pass | stop if |
+|---|---|---|---|---|
+| R0 | (host) | 1.1-1.7 | group, binding, 256 MiB BAR1, reset, ROM as described | anything differs: report, do not start a VM |
+| R1 | Debian guest, NVIDIA 620.70.06 | the card and set-up work at all | `nvidia-smi` shows it; console on its output | the card or the set-up is the problem, not NVClean |
+| R2 | `nvc=0`, then no firmware files | probe; `PMC_BOOT_42 0x1b3...: Blackwell GB20x`; the refusal path | desktop on the boot framebuffer; then "firmware ... not found", `result failed`, boot screen kept | a hang or a wrong refusal |
+| R3 | `nvc_gsponly=1` (files in place) | FSP and GSP boot, BAR1 bind registers at 0xB80F60/64, PRAMIN at 0x10FD40, format-3 page walk, BAR1 test | `result gsp-only`, `BAR1 test: PASSED`, boot screen back | GSP does not boot: R1's trace to compare |
+| R4 | none | the display | `result ok`, native mode on the monitor, desktop | |
+| R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB203, 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART with CPU maps, VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
+| R6 | as R5, with a push that faults (bad VA) | channel errors | EXEC afterwards returns kIOReturnNoDevice; the record has the Xid; the guest and the desktop stay up | the guest hangs or panics |
+| R7 | 10 runs of R4+R5 with a reset between (FLR, then one series with a bus reset) | repeatability | 10/10 | a run that needs a host reboot |
+| R8 | `nvc_stop=N` at a few display steps, `nvc_timeout` short | the undo paths on real silicon | boot screen back, guest up, record says why | a hang |
+
+The GPU smoke test (`tools/agpu-smoke.c`, to be written next to the kernel side) is a small macOS command-line program
+over AnathemaGPU.h. It is built the way AnathemaVirtGPU's test program is, and run in the guest as root.
+
+Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
+(`nvclean.state`, `nvclean.prev.state`), the guest kernel log, the trace if any, and the smoke test's output. Kept per
+run in the work directory, not uploaded. One line per run series goes in PROGRESS.md and #builds.
+
+## 5. What passthrough cannot show
+
+A real PC's PCI windows and BAR placement (the guest's are QEMU's), large BAR1 as the firmware sets it (here forced to
+256 MiB), the panic screen on a real reset, cold boots, and the Dell lab's native runs (BLACKWELL-TESTS.md). Those
+follow once R4-R7 pass.

@@ -22,6 +22,10 @@ typedef struct nvc_regs {
     NvU32 window_base;          /* its base field (64 KiB units, from bit 0) */
     NvU32 window_clear;         /* bits cleared before the base is put in (Turing: base and target) */
     int mmu_ver;                /* page table format: 2 (Turing) or 3 (Hopper and later) */
+    /* the GPU user client's channels (accel.c) */
+    NvU32 doorbell;             /* usermode NOTIFY_CHANNEL_PENDING: BAR0 offset the work-submit token is written to */
+    NvU32 chan_class;           /* GPFIFO channel class; 0: user channels not supported on this family yet */
+    int sem64;                  /* host SEM_EXECUTE PAYLOAD_SIZE_64BIT published for that class */
 } nvc_regs;
 extern const nvc_regs *nvc_r;       /* the card's; set by nvc_gpu_start */
 const nvc_regs *nvc_regs_for(int family);

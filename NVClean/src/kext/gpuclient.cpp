@@ -13,6 +13,7 @@
 #include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <sys/systm.h>
+#include <kern/clock.h>
 #include "kext.h"
 #include "gpusync.h"
 #include "../accel.h"
@@ -37,9 +38,11 @@ static IOReturn toIOReturn(int e)
     }
 }
 
-// ---- channel completion: one poller for the whole device ---------------------------------------------------------
-// Each EXEC ends with a semaphore release the kernel appends (accel.c). Until RM's non-stall completion event is
-// wired in, a thread reads the released values every millisecond while any channel has work out, and nowhere else.
+// ---- channel completion: one thread for the whole device ----------------------------------------------------------
+// Each EXEC ends with a semaphore release and a non-stall interrupt the kernel appends (accel.c). RM's non-stall event
+// wakes this thread (nvc_accel_set_notify); it reads the released values and the channels' error notifiers. While
+// work is out it also wakes every 2 ms on its own, which bounds a wakeup lost between its check and its sleep (the
+// event comes from the interrupt thread, which may not take this lock) and covers a GPU that never interrupts.
 struct Chan {
     nvc_accel_chan *nv;
     GFenceCtx *fence;
@@ -66,19 +69,23 @@ static void pollThread(void *)
             if (!c->lost && done < c->submitted) busy = true;
         }
         if (busy) {
-            IOLockUnlock(pollLock);
-            IOSleep(1);
-            IOLockLock(pollLock);
+            uint64_t deadline;
+            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+            IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
         }
     }
 }
 
+// from the GPU's interrupt thread at each non-stall interrupt: wake the thread above, nothing else
+static void pollNotify(void) { if (pollLock) IOLockWakeup(pollLock, &pollEvent, false); }
+
 static bool pollInit(void)
 {
     if (!pollLock) pollLock = IOLockAlloc();
     if (!pollLock) return false;
+    nvc_accel_set_notify(pollNotify);
     IOLockLock(pollLock);
     bool start = !pollRunning;
     pollRunning = true;
