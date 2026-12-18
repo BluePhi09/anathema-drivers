@@ -88,6 +88,7 @@ struct VGPU {
 	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
 	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
+	volatile SInt64 nextConn;        // connection ids (kept ranges are owned by id, never by a reusable pointer)
 	struct Hole { uint64_t off, len; } *holes;   // free parts of the host-visible region, sorted, merged
 	uint32_t holeCount;
 	uint64_t quarantined;            // bytes of the region held back (VKept): a task may still map them
