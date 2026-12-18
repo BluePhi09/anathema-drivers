@@ -1612,6 +1612,5 @@ void virtioFree(FBHW *h)
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
-	if (g->binds) IODelete(g->binds, VGPU::VBind, 256);
 	IODelete(g, VGPU, 1);
 }

@@ -112,9 +112,6 @@ struct VGPU {
 	                                 // -1 where scanoutShown (boot-arg anapipeflip overrides)
 	struct VBlobAt { uint64_t off, len; uint32_t res; } *blobAt;  // host blobs mapped in the host-visible region
 	uint32_t blobAtN;                //   (under lock)
-	struct VBind { uint32_t sid, res; uint64_t off; uint32_t stride, format, w, h; void *conn; OSObject *surface; }
-	    *binds;                      // IOSurface -> blob (ANVGPU_SURFACE_BIND, under lock)
-	uint32_t bindN;
 	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
 	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
 	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];

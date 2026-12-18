@@ -96,8 +96,8 @@ static void syncUnref(VSync *s)
 	IODelete(s, VSync, 1);
 }
 
-// ---- the display pipe's blob lookups: host blobs by where they are mapped, IOSurface bindings ----------------------
-enum { MAX_BLOBS_AT = 1024, MAX_BINDS = 256, MAX_BINDS_PER_CONNECTION = 64 };
+// ---- the display pipe's blob lookups: host blobs by where they are mapped ------------------------------------------
+enum { MAX_BLOBS_AT = 1024 };
 
 static void blobAtAdd(VGPU *g, uint64_t off, uint64_t len, uint32_t res)
 {
@@ -106,23 +106,15 @@ static void blobAtAdd(VGPU *g, uint64_t off, uint64_t len, uint32_t res)
 	IOLockUnlock(g->lock);
 }
 
-// a resource going away: no longer found by the pipe (its bindings too), and off any output the pipe flipped it to.
+// a resource going away: no longer found by the pipe, and off any output the pipe flipped it to.
 // The lookups run under the output's mode lock, so once this returns no flip to it can start.
 static void pipeForget(VGPU *g, uint32_t res)
 {
-	OSObject *pinned[MAX_BINDS];
-	uint32_t n = 0;
 	IOLockLock(g->lock);
 	for (uint32_t i = 0; i < g->blobAtN;)
 		if (g->blobAt[i].res == res) g->blobAt[i] = g->blobAt[--g->blobAtN];
 		else i++;
-	for (uint32_t i = 0; i < g->bindN;)
-		if (g->binds[i].res == res) {
-			if (g->binds[i].surface) pinned[n++] = g->binds[i].surface;
-			g->binds[i] = g->binds[--g->bindN];
-		} else i++;
 	IOLockUnlock(g->lock);
-	for (uint32_t i = 0; i < n; i++) pinned[i]->release();
 	for (uint32_t i = 0; i < 16; i++)
 		if (g->heads[i]) vgScanoutRelease(g, i, res);
 }
@@ -131,21 +123,7 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
 {
 	bool found = false;
 	IOLockLock(g->lock);
-	for (uint32_t i = 0; i < g->bindN && !found; i++) {
-		VGPU::VBind &b = g->binds[i];
-		if (b.sid != f.sid || b.w != f.w || b.h != f.h) continue;
-		if (!b.surface && f.surface) {
-			// the first transaction with this binding: from now on it is this IOSurface object only
-			f.surface->retain();
-			b.surface = f.surface;
-		}
-		if (b.surface != f.surface) continue;      // the id was reused by another surface: not this binding
-		s->res = b.res;
-		s->offset = b.off;
-		s->stride = b.stride;
-		found = true;
-	}
-	if (!found && f.pa && g->shmLen && f.pa >= g->shmPhys && f.pa + f.need <= g->shmPhys + g->shmLen) {
+	if (f.pa && g->shmLen && f.pa >= g->shmPhys && f.pa + f.need <= g->shmPhys + g->shmLen) {
 		uint64_t off = f.pa - g->shmPhys;
 		for (uint32_t i = 0; i < g->blobAtN && !found; i++) {
 			const VGPU::VBlobAt &a = g->blobAt[i];
@@ -440,9 +418,6 @@ void vg3dDeviceLost(VGPU *g)
 {
 	FB_LOG("virtgpu: the device was set up again: every 3D context is gone");
 	g->blobAtN = 0;
-	for (uint32_t i = 0; i < g->bindN; i++)
-		if (g->binds[i].surface) g->binds[i].surface->release();
-	g->bindN = 0;
 	// the display pipe's surface blobs went with the device: their pages are free to unwire (no RESOURCE_UNREF)
 	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
 		VGPU::VSurfBlob &b = g->surfBlobs[i];
@@ -943,7 +918,6 @@ void vg3dPublish(IOService *fb, VGPU *g)
 	// Venus blobs black; Anthem's own window shows them): only the VM's launcher knows, and says so per run.
 	s->setProperty("AnathemaScanoutShown", g->scanoutShown);
 	if (!g->blobAt) g->blobAt = IONew(VGPU::VBlobAt, MAX_BLOBS_AT);
-	if (!g->binds) g->binds = IONew(VGPU::VBind, MAX_BINDS);
 	g->service = s;
 	s->registerService();
 	FB_LOG("virtgpu: 3D published: capsets %s, host-visible %llu MiB, context init %d", ids, g->shmLen >> 20, g->ctxInit);
@@ -1051,9 +1025,6 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	IOReturn syncWait(const anvgpu_sync_wait *w, const anvgpu_sync_point *p, uint64_t *first);
 	IOReturn syncExport(uint32_t h, uint64_t token[2]);
 	IOReturn syncImport(uint64_t lo, uint64_t hi, uint64_t *out);
-	IOReturn surfaceBind(const anvgpu_surface_bind *b);
-	IOReturn surfaceUnbind(uint32_t sid);
-	void surfaceUnbindAll();
 	uint32_t exports;                // syncs this connection exported
 	uint32_t badImports;             // imports of unknown tokens (MAX_BAD_IMPORTS, then no more imports)
 	IOReturn dispatch(uint32_t selector, IOExternalMethodArguments *a);
@@ -1163,7 +1134,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SCANOUT_FLUSHES: *v = g->scanoutFlushes; break;
 	case ANVGPU_PARAM_SCANOUT_SHOWN: *v = g->scanoutShown; break;
 	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
-	case ANVGPU_PARAM_SURFACE_BIND: *v = 1; break;
+	case 0x10b: *v = 0; break;                     // the removed IOSurface binding: not there
 	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
 	case ANVGPU_PARAM_PIPE_FLIPS:
 		// the pipe shows surfaces in place on this boot: the host shows blob scanouts and takes guest-memory ones
@@ -2127,109 +2098,8 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 	case ANVGPU_SYNC_IMPORT:
 		if (nin != 2 || nout != 1) return kIOReturnBadArgument;
 		return syncImport(in[0], in[1], &out[0]);
-	case ANVGPU_SURFACE_BIND:
-		if (sinLen != sizeof(anvgpu_surface_bind)) return kIOReturnBadArgument;
-		return surfaceBind((const anvgpu_surface_bind *)sin);
-	case ANVGPU_SURFACE_UNBIND:
-		if (nin != 1 || in[0] > 0xffffffffull) return kIOReturnBadArgument;
-		return surfaceUnbind((uint32_t)in[0]);
 	default:
 		return kIOReturnBadArgument;
-	}
-}
-
-// ANVGPU_SURFACE_BIND (see AnathemaVirtGPU.h). Who may: a task with the display owner's entitlement, the one the
-// accelerator family asks of a display pipe's owner. Such a task (WindowServer) already decides what the screen
-// shows; nobody without it can put a blob under any surface, so binding cannot be used to replace the screen.
-// "The caller holds this IOSurface" cannot be checked from the kernel with public interfaces; the pin on first use
-// (vgPipeLookup) keeps a reused surface id from being shown from an old binding.
-IOReturn AnathemaVirtGPUUserClient::surfaceBind(const anvgpu_surface_bind *b)
-{
-	OSObject *ent = IOUserClient::copyClientEntitlement(current_task(), "com.apple.private.hid.client.event-monitor");
-	bool allowed = ent == kOSBooleanTrue;
-	OSSafeReleaseNULL(ent);
-	if (!allowed) return kIOReturnNotPermitted;
-	if (b->flags || !b->surface || !b->width || !b->height || b->width > 16384 || b->height > 16384)
-		return kIOReturnBadArgument;
-	if (b->format != ANVGPU_FORMAT_B8G8R8A8 && b->format != ANVGPU_FORMAT_B8G8R8X8) return kIOReturnBadArgument;
-	if (b->stride % 4 || b->stride < b->width * 4u || !g->binds || !g->shmLen) return kIOReturnBadArgument;
-	uint64_t need = (uint64_t)b->stride * (b->height - 1) + (uint64_t)b->width * 4;
-	// The blob behind the address, in the caller's own task: only memory it has mapped can be named. Its pages are
-	// the blob's place in the host-visible region; the blob is found there (the index of mapped host blobs).
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(b->address, 4, kIODirectionIn, current_task());
-	if (!md) return kIOReturnBadArgument;
-	addr64_t pa = 0;
-	if (md->prepare() == kIOReturnSuccess) {
-		pa = md->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-		md->complete();
-	}
-	md->release();
-	if (!pa || pa < g->shmPhys || pa >= g->shmPhys + g->shmLen) return kIOReturnBadArgument;
-	uint64_t off = pa - g->shmPhys;
-	OSObject *drop = nullptr;
-	IOReturn rc = kIOReturnSuccess;
-	// lookup and insert under one hold of g->lock: a blob destroyed meanwhile is either not found, or its
-	// destruction (pipeForget, under the same lock) removes this binding too
-	IOLockLock(g->lock);
-	uint32_t res = 0;
-	uint64_t boff = 0;
-	for (uint32_t i = 0; i < g->blobAtN && !res; i++) {
-		const VGPU::VBlobAt &a = g->blobAt[i];
-		if (off < a.off || off >= a.off + a.len) continue;
-		if (off + need > a.off + a.len) break;            // does not fit in the blob
-		res = a.res;
-		boff = off - a.off;
-	}
-	uint32_t mine = 0, at = g->bindN;
-	for (uint32_t i = 0; i < g->bindN; i++) {
-		if (g->binds[i].conn == this) mine++;
-		if (g->binds[i].sid == b->surface) at = i;
-	}
-	if (!res) rc = kIOReturnBadArgument;
-	else if (at < g->bindN && g->binds[at].conn != this) rc = kIOReturnExclusiveAccess;
-	else if (at == g->bindN && (mine >= MAX_BINDS_PER_CONNECTION || g->bindN >= MAX_BINDS)) rc = kIOReturnNoResources;
-	else {
-		if (at < g->bindN) drop = g->binds[at].surface;
-		else g->bindN++;
-		g->binds[at] = {b->surface, res, boff, b->stride, b->format, b->width, b->height, this, nullptr};
-	}
-	IOLockUnlock(g->lock);
-	if (drop) drop->release();
-	if (!rc) FB_LOG("virtgpu: IOSurface %u bound to resource %u (+%llu, %u bytes/row, %ux%u)", b->surface, res,
-	                boff, b->stride, b->width, b->height);
-	return rc;
-}
-
-IOReturn AnathemaVirtGPUUserClient::surfaceUnbind(uint32_t sid)
-{
-	OSObject *drop = nullptr;
-	uint32_t res = 0;
-	IOLockLock(g->lock);
-	for (uint32_t i = 0; i < g->bindN; i++)
-		if (g->binds[i].sid == sid && g->binds[i].conn == this) {
-			drop = g->binds[i].surface;
-			res = g->binds[i].res;
-			g->binds[i] = g->binds[--g->bindN];
-			break;
-		}
-	IOLockUnlock(g->lock);
-	if (!res) return kIOReturnNotFound;
-	if (drop) drop->release();
-	for (uint32_t i = 0; i < 16; i++)
-		if (g->heads[i]) vgScanoutRelease(g, i, res);
-	return kIOReturnSuccess;
-}
-
-void AnathemaVirtGPUUserClient::surfaceUnbindAll()
-{
-	if (!g || !g->binds) return;
-	for (;;) {
-		uint32_t sid = 0;
-		IOLockLock(g->lock);
-		for (uint32_t i = 0; i < g->bindN && !sid; i++)
-			if (g->binds[i].conn == this) sid = g->binds[i].sid;
-		IOLockUnlock(g->lock);
-		if (!sid || surfaceUnbind(sid) != kIOReturnSuccess) break;
 	}
 }
 
@@ -2261,7 +2131,6 @@ void AnathemaVirtGPUUserClient::teardown()
 	while (active) IOLockSleep(lock, &active, THREAD_UNINT);
 	scanoutRelease();
 	IOLockUnlock(lock);
-	surfaceUnbindAll();
 	for (uint32_t i = 0; i < resCap; i++) {
 		if (!res[i]) continue;
 		ResEntry *e = res[i];

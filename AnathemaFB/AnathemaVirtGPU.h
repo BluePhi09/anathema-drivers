@@ -38,8 +38,7 @@ enum {
 	ANVGPU_SCANOUT = 16,           /* struct in: anvgpu_scanout: show a blob on a display output, or give it back */
 	ANVGPU_SYNC_EXPORT = 17,       /* scalar in: handle  out: token lo, hi (128 bits; the same for every export) */
 	ANVGPU_SYNC_IMPORT = 18,       /* scalar in: token lo, hi  out: handle (a new one, in this connection) */
-	ANVGPU_SURFACE_BIND = 19,      /* struct in: anvgpu_surface_bind: the display pipe shows this IOSurface as the blob */
-	ANVGPU_SURFACE_UNBIND = 20,    /* scalar in: IOSurface id (bound by this connection) */
+	/* 19, 20: not used (an earlier IOSurface binding, removed; refused as unknown selectors) */
 	ANVGPU_BLOB_FROM_MEMORY = 21,  /* struct in: anvgpu_blob_from_memory  struct out: anvgpu_create_blob_out */
 	ANVGPU_SELECTOR_COUNT
 };
@@ -63,9 +62,9 @@ enum {
 	ANVGPU_PARAM_SCREEN_FLUSHES = 0x107,   /* desktop updates sent to the host so far (all outputs; measurements) */
 	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
 	ANVGPU_PARAM_SYNC_SHARE = 0x10a,       /* 1: ANVGPU_SYNC_EXPORT / ANVGPU_SYNC_IMPORT exist */
-	ANVGPU_PARAM_SURFACE_BIND = 0x10b,     /* 1: ANVGPU_SURFACE_BIND / ANVGPU_SURFACE_UNBIND exist */
+	/* 0x10b: not used (the removed IOSurface binding; answers 0) */
 	ANVGPU_PARAM_BLOB_FROM_MEMORY = 0x10d, /* 1: ANVGPU_BLOB_FROM_MEMORY exists */
-	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe scans bound surfaces out on this boot (the host shows
+	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe shows surfaces in place on this boot (the host shows
 	                                          blob scanouts, or boot-arg anapipeflip=1); 0: every frame is copied from
 	                                          the IOSurface's own pages, so they must hold the picture. Can go from
 	                                          1 to 0 while running (the host refused a flip, or left one unanswered) */
@@ -157,31 +156,6 @@ struct anvgpu_blob_from_memory {
 	uint64_t size;                 /* bytes, page aligned */
 	uint32_t flags;                /* 0 */
 	uint32_t pad;
-};
-
-/* ANVGPU_SURFACE_BIND: an IOSurface whose pixels the caller keeps in a blob (a Metal layer copying CoreDisplay's
- * composited frame into a linear host3d blob instead of the surface's own pages). The blob is named by where the
- * calling task has it mapped (ANVGPU_MAP, on any of the task's connections): address is the user address of the
- * first pixel. When the display pipe is given that surface as plane 0 and it is exactly the output's size, the output
- * scans the blob out (SET_SCANOUT_BLOB) instead of copying the surface's pages; anything else is copied as before.
- * Only a task with the display owner's entitlement (com.apple.private.hid.client.event-monitor, which the
- * accelerator family already asks of whoever owns a display pipe: WindowServer) may bind (kIOReturnNotPermitted
- * otherwise): such a task already decides what the screen shows, nobody else can put a blob under its surfaces, and
- * a task can only name memory it has mapped itself. The first transaction that uses a binding pins that IOSurface
- * object; a later surface with the same (reused) id is not shown from it. One binding per IOSurface
- * (kIOReturnExclusiveAccess while another connection has it; the same connection replaces it), 64 per connection,
- * 256 in all. A binding ends with UNBIND, the blob's destruction (unmapping alone keeps it), or the close of the
- * connection it was made on; if its blob is on screen then, the output goes back to the copied frame. The blob must
- * hold stride * (height - 1) + width * 4 bytes from address (kIOReturnBadArgument otherwise, and when address is
- * not in a blob mapped from the host-visible region). The caller has finished writing the blob before the surface
- * is presented (no fence is taken). */
-struct anvgpu_surface_bind {
-	uint32_t surface;              /* IOSurface id */
-	uint32_t flags;                /* 0 */
-	uint64_t address;              /* the first pixel, in the caller's mapping of the blob */
-	uint32_t stride;               /* bytes per row in the blob (>= width * 4, a multiple of 4) */
-	uint32_t format;               /* ANVGPU_FORMAT_B8G8R8A8 or _B8G8R8X8 */
-	uint32_t width, height;        /* the surface's size */
 };
 
 #define ANVGPU_SYNC_WAIT_ALL 1
@@ -338,17 +312,6 @@ static inline kern_return_t anvgpu_create_blob_from_memory(io_connect_t c, uint6
 	struct anvgpu_blob_from_memory m = {address, size, 0, 0};
 	size_t got = sizeof *out;
 	return IOConnectCallMethod(c, ANVGPU_BLOB_FROM_MEMORY, NULL, 0, &m, sizeof m, NULL, NULL, out, &got);
-}
-
-static inline kern_return_t anvgpu_surface_bind(io_connect_t c, const struct anvgpu_surface_bind *b)
-{
-	return IOConnectCallMethod(c, ANVGPU_SURFACE_BIND, NULL, 0, b, sizeof *b, NULL, NULL, NULL, NULL);
-}
-
-static inline kern_return_t anvgpu_surface_unbind(io_connect_t c, uint32_t surface)
-{
-	uint64_t in = surface;
-	return IOConnectCallMethod(c, ANVGPU_SURFACE_UNBIND, &in, 1, NULL, 0, NULL, NULL, NULL, NULL);
 }
 
 static inline kern_return_t anvgpu_scanout(io_connect_t c, const struct anvgpu_scanout *s)
