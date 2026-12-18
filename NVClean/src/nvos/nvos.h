@@ -74,6 +74,9 @@ void nvc_fw_release_all(void);
 
 #include "regs.h"
 
+/* accel.c -> nv.c: wired pages handed to RM as an OS page array (nv_register_user_pages) */
+typedef struct nvc_pagelist { NvU64 count; const NvU64 *phys; } nvc_pagelist;
+
 /* firmware.c: images too large for the kext, read from the Data volume before rm_init_adapter */
 int nvc_fw_preload(int family);
 

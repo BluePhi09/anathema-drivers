@@ -48,7 +48,7 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL 
 # the build's identity in the record: unfinished starts are counted per build (a hash of the sources)
 BID=$(cd "$HERE" && find src build build.sh -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
-for f in mk persist panic gpu fb; do
+for f in mk persist panic gpu fb gpusync gpuclient; do
 	clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done

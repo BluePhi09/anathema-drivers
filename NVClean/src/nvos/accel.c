@@ -1,0 +1,795 @@
+/*
+ * accel.c: the GPU user client's RM backend (accel.h), Turing first.
+ *
+ * Per connection: an RM client of its own (user privilege, src/rm/accel_rm.c) with device, subdevice and a
+ * FERMI_VASPACE_A. Buffer objects are RM memory (VRAM: NV01_MEMORY_LOCAL_USER; system memory: the user client's wired
+ * pages as an NV01_MEMORY_SYSTEM_OS_DESCRIPTOR page array). A VM_BIND map is an NV50_MEMORY_VIRTUAL reservation at the
+ * fixed address plus an NV04_MAP_MEMORY_DMA into it (inside a sparse range: the sparse range's reservation). A channel
+ * is a TURING_CHANNEL_GPFIFO_A on the GR runlist with the engine objects asked for, its GPFIFO ring, USERD and
+ * completion semaphore in one block of system memory the kernel maps for itself and into the connection's
+ * kernel-managed VA range. EXEC writes GPFIFO entries for the user's pushes plus one kernel push that releases the
+ * channel's 64-bit completion value (host SEM_EXECUTE, PAYLOAD_SIZE_64BIT) and raises a non-stall interrupt, then
+ * writes GP_PUT and rings the usermode doorbell with the channel's work-submit token.
+ *
+ * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Nothing here has run
+ * on a card yet.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "../../../../../common/sdk/nvidia/inc/nvos.h"
+#include "nvos.h"
+#include "../accel.h"
+#include "nv-kernel-rmapi-ops.h"
+#include "class/cl0000.h"
+#include "class/cl0080.h"
+#include "class/cl2080.h"
+#include "class/cl0040.h"
+#include "class/cl003e.h"
+#include "class/cl0071.h"
+#include "class/cl50a0.h"
+#include "class/cl90f1.h"
+#include "class/clc46f.h"
+#include "class/clb0b5sw.h"
+#include "class/cl2080_notification.h"
+#include "alloc/alloc_channel.h"
+#include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "ctrl/ctrl0080/ctrl0080gpu.h"
+#include "ctrl/ctrl2080/ctrl2080gr.h"
+#include "ctrl/ctrl2080/ctrl2080fb.h"
+#include "ctrl/ctrl2080/ctrl2080tmr.h"
+#include "ctrl/ctrl2080/ctrl2080gpu.h"
+#include "ctrl/ctrla06f/ctrla06fgpfifo.h"
+#include "ctrl/ctrlc36f.h"
+
+void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
+
+#define CHAN_BLOCK      0x10000ULL      /* one channel's system memory */
+#define CHAN_USERD      0x0000          /* 512 bytes (NV_RAMUSERD) */
+#define CHAN_SEM        0x0400          /* 64-bit completion value */
+#define CHAN_GPFIFO     0x1000          /* GPFIFO_ENTRIES * 8 */
+#define GPFIFO_ENTRIES  1024u
+#define CHAN_PROLOGUE   0x3000          /* SET_OBJECT for the subchannels, once */
+#define CHAN_SLOTS      0x4000          /* kernel pushes: one completion release per EXEC */
+#define SLOT_SIZE       64u
+#define SLOTS           ((CHAN_BLOCK - CHAN_SLOTS) / SLOT_SIZE)
+#define USERD_GP_GET    0x88            /* Nvc46fControl */
+#define USERD_GP_PUT    0x8c
+#define USERMODE_BASE   0x810000        /* TURING_USERMODE_A's BAR0 window (kfifoConstructUsermodeMemdescs_TU102) */
+#define USERMODE_DOORBELL 0x90          /* NVC361_NOTIFY_CHANNEL_PENDING */
+
+typedef struct vmap { NvU64 va, size; NvHandle hDma, hMem; int ownDma; } vmap;
+typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
+
+struct nvc_accel_conn {
+    NvHandle hClient, hDevice, hSubdevice, hVASpace;
+    volatile NvU32 nextHandle;
+    NvU64 kva, kvaSize, kvaUsed;        /* the kernel-managed VA range (VM_INIT) and what channels took of it */
+    vmap *maps; NvU32 nmaps, mapCap;
+    sparse_t *sparses; NvU32 nsparse, sparseCap;
+};
+
+struct nvc_accel_bo {
+    NvHandle hMem;
+    NvU64 size;
+    int vram;
+    void *kva;                          /* the BAR1 kernel mapping (VRAM, made on first CPU map) */
+    NvU64 bar1Phys;
+    nvc_pagelist pages;                 /* system memory: the user client's pages */
+};
+
+struct nvc_accel_chan {
+    nvc_accel_conn *c;
+    NvHandle hChan, hMem, hErr, hVirt, hObj[8];
+    NvU32 nobj;
+    NvU8 *cpu;                          /* kernel mapping of the block */
+    NvU64 gpu;                          /* its GPU VA */
+    NvU32 put;                          /* next GPFIFO entry */
+    NvU64 seq;                          /* last completion value pushed */
+    NvU32 token;                        /* work-submit token for the doorbell */
+    NvU32 prologueDwords;
+    int prologueDone, dead;
+};
+
+static volatile NvU32 *doorbell;
+
+/* ---- RM calls ------------------------------------------------------------------------------------------------------- */
+static NvHandle newHandle(nvc_accel_conn *c) { return 0x4e560000u + __atomic_add_fetch(&c->nextHandle, 1, __ATOMIC_ACQ_REL); }
+
+static NvU32 uAlloc(nvc_accel_conn *c, NvHandle parent, NvHandle h, NvU32 cls, void *params)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_ALLOC;
+    o.params.alloc.hRoot = c->hClient;
+    o.params.alloc.hObjectParent = parent;
+    o.params.alloc.hObjectNew = h;
+    o.params.alloc.hClass = cls;
+    o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(params);
+    nvc_rm_user_op(&o);
+    if (o.params.alloc.status) mk_log("accel: alloc class 0x%x -> 0x%x", cls, o.params.alloc.status);
+    return o.params.alloc.status;
+}
+
+static NvU32 uControl(nvc_accel_conn *c, NvHandle h, NvU32 cmd, void *params, NvU32 size)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_CONTROL;
+    o.params.control.hClient = c->hClient;
+    o.params.control.hObject = h;
+    o.params.control.cmd = cmd;
+    o.params.control.params = NV_PTR_TO_NvP64(params);
+    o.params.control.paramsSize = size;
+    nvc_rm_user_op(&o);
+    return o.params.control.status;
+}
+
+static void uFree(nvc_accel_conn *c, NvHandle parent, NvHandle h)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    if (!h) return;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV01_FREE;
+    o.params.free.hRoot = c->hClient;
+    o.params.free.hObjectParent = parent;
+    o.params.free.hObjectOld = h;
+    nvc_rm_user_op(&o);
+}
+
+/* CPU mappings are the kernel's own: the kernel RMAPI, on the connection's client */
+static void *kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_MAP_MEMORY;
+    o.params.mapMemory.hClient = c->hClient;
+    o.params.mapMemory.hDevice = hDev;
+    o.params.mapMemory.hMemory = hMem;
+    o.params.mapMemory.length = size;
+    rm_kernel_rmapi_op(NULL, &o);
+    return o.params.mapMemory.status ? NULL : NvP64_VALUE(o.params.mapMemory.pLinearAddress);
+}
+
+static void kUnmap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, void *va)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_UNMAP_MEMORY;
+    o.params.unmapMemory.hClient = c->hClient;
+    o.params.unmapMemory.hDevice = hDev;
+    o.params.unmapMemory.hMemory = hMem;
+    o.params.unmapMemory.pLinearAddress = NV_PTR_TO_NvP64(va);
+    rm_kernel_rmapi_op(NULL, &o);
+}
+
+static int status_err(NvU32 st)
+{
+    if (!st) return AGPU_OK;
+    if (st == NV_ERR_NO_MEMORY || st == NV_ERR_INSUFFICIENT_RESOURCES) return AGPU_ENOSPC;
+    if (st == NV_ERR_INVALID_ARGUMENT || st == NV_ERR_INVALID_OFFSET || st == NV_ERR_INVALID_LIMIT) return AGPU_EINVAL;
+    if (st == NV_ERR_NOT_SUPPORTED) return AGPU_ENOSYS;
+    return AGPU_EIO;
+}
+
+/* ---- device ----------------------------------------------------------------------------------------------------------- */
+int nvc_accel_ready(void)
+{
+    nvc_dev *d = nvc_the_dev;
+    return d && d->started && !nvc_mock();
+}
+
+int nvc_accel_mock(void) { return nvc_mock(); }
+
+uint64_t nvc_accel_features(void)
+{
+    if (nvc_mock()) return AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
+                           AGPU_FEATURE_WAIT_SUBMITTED;
+    uint64_t f = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
+                 AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_SPARSE | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_TILED |
+                 AGPU_FEATURE_VRAM_USED | AGPU_FEATURE_ZCULL;
+    /* channels: the doorbell window and methods above are Turing's; other families once checked */
+    if (nvc_the_dev && nvc_the_dev->desc.family == NVC_FAMILY_TURING) f |= AGPU_FEATURE_EXEC;
+    return f;
+}
+
+static NvU32 boot0(void)
+{
+    volatile NvU32 *p;
+    NvU32 v;
+    if (!nvc_the_dev) return 0;
+    p = mk_map_phys(nvc_the_dev->desc.bar[0].phys, 4, MK_CACHE_UNCACHED);
+    if (!p) return 0;
+    v = *p;
+    mk_unmap((void *)p);
+    return v;
+}
+
+static int fbInfo(nvc_accel_conn *c, NvU32 index, NvU64 *v)
+{
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS p;
+    mk_memset(&p, 0, sizeof(p));
+    p.fbInfoListSize = 1;
+    p.fbInfoList[0].index = index;
+    if (uControl(c, c->hSubdevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, &p, sizeof(p))) return AGPU_EIO;
+    *v = (NvU64)p.fbInfoList[0].data << 10;     /* KiB */
+    return AGPU_OK;
+}
+
+static int graphUnits(nvc_accel_conn *c, NvU32 *gpcs, NvU32 *tpcs)
+{
+    NV2080_CTRL_GR_GET_GPC_MASK_PARAMS g;
+    NvU32 i, n = 0, t = 0;
+    mk_memset(&g, 0, sizeof(g));
+    if (uControl(c, c->hSubdevice, NV2080_CTRL_CMD_GR_GET_GPC_MASK, &g, sizeof(g))) return AGPU_EIO;
+    for (i = 0; i < 32; i++) {
+        NV2080_CTRL_GR_GET_TPC_MASK_PARAMS tp;
+        if (!(g.gpcMask & (1u << i))) continue;
+        n++;
+        mk_memset(&tp, 0, sizeof(tp));
+        tp.gpcId = i;
+        if (!uControl(c, c->hSubdevice, NV2080_CTRL_CMD_GR_GET_TPC_MASK, &tp, sizeof(tp)))
+            t += __builtin_popcount(tp.tpcMask);
+    }
+    *gpcs = n; *tpcs = t;
+    return AGPU_OK;
+}
+
+int nvc_accel_getparam(nvc_accel_conn *c, uint64_t param, uint64_t *v)
+{
+    nvc_dev *d = nvc_the_dev;
+    if (!d) return AGPU_ENODEV;
+    switch (param) {
+    case AGPU_PARAM_PCI_VENDOR: *v = d->desc.vendor; return AGPU_OK;
+    case AGPU_PARAM_PCI_DEVICE: *v = d->desc.device; return AGPU_OK;
+    case AGPU_PARAM_BUS_TYPE: *v = 2; return AGPU_OK;
+    case AGPU_PARAM_CHIPSET_ID: *v = (boot0() >> 20) & 0x1ff; return AGPU_OK;
+    case AGPU_PARAM_FB_SIZE: return fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE, v);
+    case AGPU_PARAM_VRAM_BAR_SIZE: *v = d->desc.bar[1].size; return AGPU_OK;   /* RM's BAR1 window may be less: spec */
+    case AGPU_PARAM_VRAM_USED: {
+        NvU64 size, free;
+        if (fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE, &size) || fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE, &free))
+            return AGPU_EIO;
+        *v = size > free ? size - free : 0;
+        return AGPU_OK;
+    }
+    case AGPU_PARAM_GRAPH_UNITS: {
+        NvU32 g, t;
+        int e = graphUnits(c, &g, &t);
+        if (!e) *v = (g & 0xff) | ((NvU64)(t & 0xffff) << 8);
+        return e;
+    }
+    case AGPU_PARAM_PTIMER_TIME: {
+        NV2080_CTRL_TIMER_GET_TIME_PARAMS p;
+        mk_memset(&p, 0, sizeof(p));
+        if (uControl(c, c->hSubdevice, NV2080_CTRL_CMD_TIMER_GET_TIME, &p, sizeof(p))) return AGPU_EIO;
+        *v = p.time_nsec;
+        return AGPU_OK;
+    }
+    case AGPU_PARAM_HAS_VMA_TILEMODE: *v = 1; return AGPU_OK;
+    case AGPU_PARAM_VA_KERNEL_START: *v = 1ULL << 39; return AGPU_OK;
+    case AGPU_PARAM_VA_BITS: *v = 49; return AGPU_OK;
+    case AGPU_PARAM_GPFIFO_ENTRIES: *v = GPFIFO_ENTRIES; return AGPU_OK;
+    default: return AGPU_EINVAL;
+    }
+}
+
+int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
+{
+    nvc_dev *d = nvc_the_dev;
+    NvU32 b0 = boot0(), chip = (b0 >> 20) & 0x1ff;
+    static const struct { NvU32 chip; const char *name; } names[] = {
+        { 0x162, "TU102" }, { 0x164, "TU104" }, { 0x166, "TU106" }, { 0x168, "TU116" }, { 0x167, "TU117" },
+        { 0x1b2, "GB202" }, { 0x1b3, "GB203" }, { 0x1b5, "GB205" }, { 0x1b6, "GB206" }, { 0x1b7, "GB207" },
+    };
+    unsigned i;
+    if (!d) return AGPU_ENODEV;
+    mk_memset(o, 0, sizeof(*o));
+    o->chipset = chip;
+    o->platform = AGPU_PLATFORM_DISCRETE;
+    o->vendor_id = d->desc.vendor; o->device_id = d->desc.device;
+    o->subsystem_vendor_id = d->desc.subvendor; o->subsystem_id = d->desc.subdevice;
+    o->pci_domain = d->desc.domain; o->pci_bus = d->desc.bus; o->pci_dev = d->desc.dev; o->pci_func = d->desc.fn;
+    o->revision = (NvU8)(b0 & 0xff);
+    fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE, &o->vram_size);
+    o->vram_bar_size = d->desc.bar[1].size;
+    graphUnits(c, &o->gpc_count, &o->tpc_count);
+    {
+        static const char hx[] = "0123456789ABCDEF";
+        o->chip[0] = 'N'; o->chip[1] = 'V'; o->chip[2] = hx[(chip >> 8) & 15]; o->chip[3] = hx[(chip >> 4) & 15];
+        o->chip[4] = hx[chip & 15]; o->chip[5] = 0;
+    }
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (names[i].chip == chip) mk_memcpy(o->chip, names[i].name, os_string_length(names[i].name) + 1);
+    {
+        /* RM's name for the board, else "NVIDIA <chip> (10de:xxxx)": never a guessed retail name */
+        char *n = o->name;
+        const char *pre = "NVIDIA ";
+        unsigned k = 0, j;
+        for (j = 0; pre[j]; j++) n[k++] = pre[j];
+        for (j = 0; o->chip[j] && k < 40; j++) n[k++] = o->chip[j];
+        n[k++] = ' '; n[k++] = '(';
+        {
+            static const char hx[] = "0123456789abcdef";
+            NvU16 id = o->device_id;
+            n[k++] = '1'; n[k++] = '0'; n[k++] = 'd'; n[k++] = 'e'; n[k++] = ':';
+            n[k++] = hx[(id >> 12) & 15]; n[k++] = hx[(id >> 8) & 15]; n[k++] = hx[(id >> 4) & 15]; n[k++] = hx[id & 15];
+        }
+        n[k++] = ')'; n[k] = 0;
+    }
+    return AGPU_OK;
+}
+
+/* The engine classes the device has, picked as NVK picks them: per engine the highest class with its low byte. */
+int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *out, uint32_t max, uint32_t *n)
+{
+    static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS p;   /* 800 bytes: not on a 16 KiB kernel stack */
+    static const struct { NvU32 engine, lo; } want[] = {
+        { AGPU_ENGINE_COPY, 0xb5 }, { AGPU_ENGINE_2D, 0x2d }, { AGPU_ENGINE_3D, 0x97 }, { AGPU_ENGINE_M2MF, 0x40 },
+        { AGPU_ENGINE_COMPUTE, 0xc0 },
+    };
+    unsigned i, k;
+    *n = 0;
+    mk_memset(&p, 0, sizeof(p));
+    if (uControl(c, c->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &p, sizeof(p))) return AGPU_EIO;
+    for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        NvU32 best = 0;
+        if (!(engines & want[i].engine)) continue;
+        for (k = 0; k < p.numClasses && k < NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE; k++)
+            if ((p.classList[k] & 0xff) == want[i].lo && p.classList[k] > best && p.classList[k] > 0x9000) best = p.classList[k];
+        if (best && *n < max) out[(*n)++] = best;
+    }
+    return AGPU_OK;
+}
+
+int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *o)
+{
+    NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS p;
+    mk_memset(&p, 0, sizeof(p));
+    if (uControl(c, c->hSubdevice, NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, &p, sizeof(p))) return AGPU_EIO;
+    mk_memset(o, 0, sizeof(*o));
+    o->width_align_pixels = p.widthAlignPixels;
+    o->height_align_pixels = p.heightAlignPixels;
+    o->pixel_squares_by_aliquots = p.pixelSquaresByAliquots;
+    o->aliquot_total = p.aliquotTotal;
+    o->zcull_region_byte_multiplier = p.zcullRegionByteMultiplier;
+    o->zcull_region_header_size = p.zcullRegionHeaderSize;
+    o->zcull_subregion_header_size = p.zcullSubregionHeaderSize;
+    o->subregion_count = p.subregionCount;
+    o->subregion_width_align_pixels = p.subregionWidthAlignPixels;
+    o->subregion_height_align_pixels = p.subregionHeightAlignPixels;
+    return AGPU_OK;     /* ctxsw_size 0: no zcull context switching (as nouveau reports without it) */
+}
+
+/* ---- connections ------------------------------------------------------------------------------------------------------ */
+int nvc_accel_open(nvc_accel_conn **out)
+{
+    nvc_dev *d = nvc_the_dev;
+    nvc_accel_conn *c;
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS id;
+    NV0080_ALLOC_PARAMETERS dev;
+    NV2080_ALLOC_PARAMETERS sub;
+    nvidia_kernel_rmapi_ops_t o;
+    *out = NULL;
+    if (!nvc_accel_ready()) return AGPU_ENODEV;
+    c = mk_alloc(sizeof(*c));
+    if (!c) return AGPU_ENOMEM;
+    /* the client itself at user privilege: RM derives its channels' privilege from it */
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_ALLOC;
+    o.params.alloc.hClass = NV01_ROOT;
+    o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(&c->hClient);
+    nvc_rm_user_op(&o);
+    if (o.params.alloc.status || !c->hClient) { mk_free(c, sizeof(*c)); return AGPU_EIO; }
+    mk_memset(&id, 0, sizeof(id));
+    id.gpuId = d->nv.gpu_id;
+    c->hDevice = newHandle(c);
+    c->hSubdevice = newHandle(c);
+    mk_memset(&dev, 0, sizeof(dev));
+    mk_memset(&sub, 0, sizeof(sub));
+    if (uControl(c, c->hClient, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof(id)) ||
+        (dev.deviceId = id.deviceInstance, dev.hClientShare = c->hClient,
+         uAlloc(c, c->hClient, c->hDevice, NV01_DEVICE_0, &dev)) ||
+        uAlloc(c, c->hDevice, c->hSubdevice, NV20_SUBDEVICE_0, &sub)) {
+        uFree(c, c->hClient, c->hClient);
+        mk_free(c, sizeof(*c));
+        return AGPU_EIO;
+    }
+    *out = c;
+    return AGPU_OK;
+}
+
+void nvc_accel_close(nvc_accel_conn *c)
+{
+    if (!c) return;
+    uFree(c, c->hClient, c->hClient);           /* RM frees everything under the client */
+    if (c->maps) mk_free(c->maps, c->mapCap * sizeof(vmap));
+    if (c->sparses) mk_free(c->sparses, c->sparseCap * sizeof(sparse_t));
+    mk_free(c, sizeof(*c));
+}
+
+int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kaddr, uint64_t ksize)
+{
+    NV_VASPACE_ALLOCATION_PARAMETERS p;
+    if (ksize < (64ULL << 20) || (kaddr | ksize) & 0xffff || kaddr < (1ULL << 32)) return AGPU_EINVAL;
+    mk_memset(&p, 0, sizeof(p));
+    p.index = NV_VASPACE_ALLOCATION_INDEX_GPU_NEW;
+    p.bigPageSize = NV_VASPACE_BIG_PAGE_SIZE_64K;
+    c->hVASpace = newHandle(c);
+    if (uAlloc(c, c->hDevice, c->hVASpace, FERMI_VASPACE_A, &p)) { c->hVASpace = 0; return AGPU_EIO; }
+    if (p.vaSize && kaddr + ksize > p.vaBase + p.vaSize) {
+        uFree(c, c->hDevice, c->hVASpace);
+        c->hVASpace = 0;
+        return AGPU_EINVAL;
+    }
+    c->kva = kaddr; c->kvaSize = ksize; c->kvaUsed = 0;
+    return AGPU_OK;
+}
+
+/* ---- memory ------------------------------------------------------------------------------------------------------------ */
+int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, int mappable, nvc_accel_bo **out)
+{
+    NV_MEMORY_ALLOCATION_PARAMS m;
+    nvc_accel_bo *b = mk_alloc(sizeof(*b));
+    NvU32 st;
+    if (!b) return AGPU_ENOMEM;
+    mk_memset(&m, 0, sizeof(m));
+    m.owner = 0x4e564b00;       /* 'NVK' */
+    m.type = NVOS32_TYPE_IMAGE;
+    m.flags = align > 4096 ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0;
+    m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _ALLOW_NONCONTIGUOUS) |
+             DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH);
+    m.attr2 = DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
+    m.size = size;
+    m.alignment = align;
+    b->hMem = newHandle(c);
+    st = uAlloc(c, c->hDevice, b->hMem, NV01_MEMORY_LOCAL_USER, &m);
+    if (st) { mk_free(b, sizeof(*b)); return status_err(st) == AGPU_EIO ? AGPU_ENOSPC : status_err(st); }
+    b->size = size;
+    b->vram = 1;
+    (void)kind; (void)mappable;         /* the kind is a property of each mapping (VM_BIND), as on nouveau */
+    *out = b;
+    return AGPU_OK;
+}
+
+int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out)
+{
+    NV_OS_DESC_MEMORY_ALLOCATION_PARAMS m;
+    nvc_accel_bo *b = mk_alloc(sizeof(*b));
+    NvU32 st;
+    if (!b) return AGPU_ENOMEM;
+    b->pages.count = npages;
+    b->pages.phys = phys;               /* read only during the alloc (nv_register_user_pages copies it) */
+    mk_memset(&m, 0, sizeof(m));
+    m.type = NVOS32_TYPE_IMAGE;
+    m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS) |
+             (cached ? DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED) : DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED));
+    m.attr2 = DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _NO);
+    m.descriptor = NV_PTR_TO_NvP64(&b->pages);
+    m.limit = npages * 4096 - 1;
+    m.descriptorType = NVOS32_DESCRIPTOR_TYPE_OS_PAGE_ARRAY;
+    b->hMem = newHandle(c);
+    st = uAlloc(c, c->hDevice, b->hMem, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, &m);
+    b->pages.phys = NULL;
+    if (st) { mk_free(b, sizeof(*b)); return status_err(st); }
+    b->size = npages * 4096;
+    *out = b;
+    return AGPU_OK;
+}
+
+int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t *phys, uint64_t *size)
+{
+    if (!b->vram) return AGPU_EINVAL;
+    if (!b->kva) {
+        b->kva = kMap(c, c->hSubdevice, b->hMem, b->size);
+        if (!b->kva) return AGPU_ENOSPC;         /* RM's BAR1 window is full */
+        b->bar1Phys = mk_mapped_phys(b->kva);
+        if (!b->bar1Phys) { kUnmap(c, c->hSubdevice, b->hMem, b->kva); b->kva = NULL; return AGPU_EIO; }
+    }
+    *phys = b->bar1Phys;
+    *size = b->size;
+    return AGPU_OK;
+}
+
+void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
+{
+    if (!b) return;
+    if (b->kva) kUnmap(c, c->hSubdevice, b->hMem, b->kva);
+    uFree(c, c->hDevice, b->hMem);
+    mk_free(b, sizeof(*b));
+}
+
+/* ---- GPU VA ------------------------------------------------------------------------------------------------------------ */
+static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange)
+{
+    NV_MEMORY_ALLOCATION_PARAMS m;
+    NvHandle h = newHandle(c);
+    mk_memset(&m, 0, sizeof(m));
+    m.owner = 0x4e564b00;
+    m.type = NVOS32_TYPE_IMAGE;
+    m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE |
+              (sparseRange ? NVOS32_ALLOC_FLAGS_SPARSE : 0);
+    m.size = size;
+    m.offset = va;
+    m.hVASpace = c->hVASpace;
+    return uAlloc(c, c->hDevice, h, NV50_MEMORY_VIRTUAL, &m) ? 0 : h;
+}
+
+static sparse_t *sparseOf(nvc_accel_conn *c, NvU64 va, NvU64 size)
+{
+    NvU32 i;
+    for (i = 0; i < c->nsparse; i++)
+        if (va >= c->sparses[i].va && va + size <= c->sparses[i].va + c->sparses[i].size) return &c->sparses[i];
+    return NULL;
+}
+
+static int growArray(void **arr, NvU32 *cap, NvU32 n, size_t elem)
+{
+    void *nw;
+    NvU32 ncap;
+    if (n < *cap) return 1;
+    ncap = *cap ? *cap * 2 : 64;
+    nw = mk_alloc(ncap * elem);
+    if (!nw) return 0;
+    if (*arr) { mk_memcpy(nw, *arr, n * elem); mk_free(*arr, *cap * elem); }
+    *arr = nw;
+    *cap = ncap;
+    return 1;
+}
+
+static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 size, NvU32 kind)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    sparse_t *s = sparseOf(c, va, size);
+    NvHandle hDma = s ? s->hDma : reserve(c, va, size, 0);
+    if (!hDma) return AGPU_ENOSPC;
+    if (!growArray((void **)&c->maps, &c->mapCap, c->nmaps, sizeof(vmap))) { if (!s) uFree(c, c->hDevice, hDma); return AGPU_ENOMEM; }
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_MAP_MEMORY_DMA;
+    o.params.mapMemoryDma.hClient = c->hClient;
+    o.params.mapMemoryDma.hDevice = c->hDevice;
+    o.params.mapMemoryDma.hDma = hDma;
+    o.params.mapMemoryDma.hMemory = hMem;
+    o.params.mapMemoryDma.offset = off;
+    o.params.mapMemoryDma.length = size;
+    o.params.mapMemoryDma.flags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) |
+                                  DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH) | DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+    o.params.mapMemoryDma.kindOverride = kind;
+    o.params.mapMemoryDma.dmaOffset = va;
+    nvc_rm_user_op(&o);
+    if (o.params.mapMemoryDma.status) {
+        mk_log("accel: map 0x%llx +0x%llx kind 0x%x -> 0x%x", (unsigned long long)va, (unsigned long long)size, kind,
+               o.params.mapMemoryDma.status);
+        if (!s) uFree(c, c->hDevice, hDma);
+        return status_err(o.params.mapMemoryDma.status);
+    }
+    c->maps[c->nmaps].va = va; c->maps[c->nmaps].size = size; c->maps[c->nmaps].hDma = hDma;
+    c->maps[c->nmaps].hMem = hMem; c->maps[c->nmaps].ownDma = !s;
+    c->nmaps++;
+    return AGPU_OK;
+}
+
+int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t off, uint64_t va, uint64_t size, uint32_t kind)
+{
+    if (!c->hVASpace) return AGPU_ENOTREADY;
+    if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;     /* the kernel's range */
+    return mapAt(c, bo->hMem, off, va, size, kind);
+}
+
+int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
+{
+    NvU32 i;
+    for (i = 0; i < c->nmaps; i++) {
+        nvidia_kernel_rmapi_ops_t o;
+        vmap m = c->maps[i];
+        if (m.va != va || m.size != size) continue;
+        mk_memset(&o, 0, sizeof(o));
+        o.op = NV04_UNMAP_MEMORY_DMA;
+        o.params.unmapMemoryDma.hClient = c->hClient;
+        o.params.unmapMemoryDma.hDevice = c->hDevice;
+        o.params.unmapMemoryDma.hDma = m.hDma;
+        o.params.unmapMemoryDma.hMemory = m.hMem;
+        o.params.unmapMemoryDma.dmaOffset = m.va;
+        nvc_rm_user_op(&o);
+        if (m.ownDma) uFree(c, c->hDevice, m.hDma);     /* inside a sparse range the pages go back to sparse */
+        c->maps[i] = c->maps[--c->nmaps];
+        return status_err(o.params.unmapMemoryDma.status);
+    }
+    return AGPU_EINVAL;
+}
+
+int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on)
+{
+    NvU32 i;
+    if (!c->hVASpace) return AGPU_ENOTREADY;
+    if (on) {
+        NvHandle h;
+        if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;
+        if (!growArray((void **)&c->sparses, &c->sparseCap, c->nsparse, sizeof(sparse_t))) return AGPU_ENOMEM;
+        h = reserve(c, va, size, 1);
+        if (!h) return AGPU_ENOSPC;
+        c->sparses[c->nsparse].va = va; c->sparses[c->nsparse].size = size; c->sparses[c->nsparse].hDma = h;
+        c->nsparse++;
+        return AGPU_OK;
+    }
+    for (i = 0; i < c->nsparse; i++) {
+        if (c->sparses[i].va != va || c->sparses[i].size != size) continue;
+        uFree(c, c->hDevice, c->sparses[i].hDma);       /* the user client unmapped what was mapped in it first */
+        c->sparses[i] = c->sparses[--c->nsparse];
+        return AGPU_OK;
+    }
+    return AGPU_EINVAL;
+}
+
+/* ---- channels ------------------------------------------------------------------------------------------------------------ */
+static NvU32 mthd(NvU32 subch, NvU32 method, NvU32 count)
+{
+    /* SEC_OP 31:29 = 1 (incrementing), COUNT 28:16, SUBCHANNEL 15:13, ADDRESS 11:0 (dwords) */
+    return (1u << 29) | (count << 16) | (subch << 13) | (method >> 2);
+}
+
+static int doorbellMap(void)
+{
+    if (doorbell) return 1;
+    if (!nvc_the_dev) return 0;
+    doorbell = mk_map_phys(nvc_the_dev->desc.bar[0].phys + USERMODE_BASE, 0x1000, MK_CACHE_UNCACHED);
+    return doorbell != NULL;
+}
+
+int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subch, uint32_t n,
+                         nvc_accel_chan **out)
+{
+    NV_MEMORY_ALLOCATION_PARAMS m;
+    NV_CHANNEL_ALLOC_PARAMS cp;
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sched;
+    NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tok;
+    nvc_accel_chan *ch;
+    NvU32 i, *pro;
+    int e = AGPU_EIO;
+
+    *out = NULL;
+    if (!(nvc_accel_features() & AGPU_FEATURE_EXEC)) return AGPU_ENOSYS;
+    if (runlist != AGPU_ENGINE_RUNLIST_GR) return AGPU_ENOSYS;          /* copy and video runlists: later */
+    if (!c->hVASpace) return AGPU_ENOTREADY;
+    if (c->kvaUsed + CHAN_BLOCK > c->kvaSize || !doorbellMap()) return AGPU_ENOSPC;
+    ch = mk_alloc(sizeof(*ch));
+    if (!ch) return AGPU_ENOMEM;
+    ch->c = c;
+
+    /* the block: USERD, completion value, GPFIFO, prologue and kernel pushes, in system memory */
+    mk_memset(&m, 0, sizeof(m));
+    m.owner = 0x4e564b00;
+    m.type = NVOS32_TYPE_IMAGE;
+    m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS) |
+             DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED);
+    m.attr2 = DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _NO);
+    m.size = CHAN_BLOCK;
+    ch->hMem = newHandle(c);
+    if (uAlloc(c, c->hDevice, ch->hMem, NV01_MEMORY_SYSTEM, &m)) goto fail;
+    m.size = 0x1000;
+    ch->hErr = newHandle(c);
+    if (uAlloc(c, c->hDevice, ch->hErr, NV01_MEMORY_SYSTEM, &m)) goto fail;
+    ch->cpu = kMap(c, c->hDevice, ch->hMem, CHAN_BLOCK);
+    if (!ch->cpu) goto fail;
+    mk_memset(ch->cpu, 0, CHAN_BLOCK);
+    ch->gpu = c->kva + c->kvaUsed;
+    if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) goto fail;
+    c->kvaUsed += CHAN_BLOCK;
+
+    mk_memset(&cp, 0, sizeof(cp));
+    cp.hObjectError = ch->hErr;
+    cp.gpFifoOffset = ch->gpu + CHAN_GPFIFO;
+    cp.gpFifoEntries = GPFIFO_ENTRIES;
+    cp.hVASpace = c->hVASpace;
+    cp.hUserdMemory[0] = ch->hMem;
+    cp.userdOffset[0] = CHAN_USERD;
+    cp.engineType = NV2080_ENGINE_TYPE_GR0;
+    ch->hChan = newHandle(c);
+    e = AGPU_EIO;
+    if (uAlloc(c, c->hDevice, ch->hChan, TURING_CHANNEL_GPFIFO_A, &cp)) { ch->hChan = 0; goto fail; }
+
+    /* engine objects; the copy engine is the graphics runlist's partner (GRCE) */
+    for (i = 0; i < n && i < 8; i++) {
+        NVB0B5_ALLOCATION_PARAMETERS ce;
+        void *params = NULL;
+        if ((classes[i] & 0xff) == 0xb5) {
+            NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS pl;
+            mk_memset(&pl, 0, sizeof(pl));
+            pl.engineType = NV2080_ENGINE_TYPE_GR0;
+            pl.partnershipClassId = classes[i];
+            mk_memset(&ce, 0, sizeof(ce));
+            ce.version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1;
+            ce.engineType = !uControl(c, c->hSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, &pl, sizeof(pl)) &&
+                            pl.numPartners ? pl.partnerList[0] : NV2080_ENGINE_TYPE_COPY0;
+            params = &ce;
+        }
+        ch->hObj[i] = newHandle(c);
+        if (uAlloc(c, ch->hChan, ch->hObj[i], classes[i], params)) { ch->hObj[i] = 0; goto fail; }
+        ch->nobj = i + 1;
+    }
+    mk_memset(&sched, 0, sizeof(sched));
+    sched.bEnable = NV_TRUE;
+    if (uControl(c, ch->hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sched, sizeof(sched))) goto fail;
+    mk_memset(&tok, 0, sizeof(tok));
+    if (uControl(c, ch->hChan, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tok, sizeof(tok))) goto fail;
+    ch->token = tok.workSubmitToken;
+
+    /* the prologue binds the engine objects to their subchannels (SET_OBJECT takes the class on Volta and later) */
+    pro = (NvU32 *)(ch->cpu + CHAN_PROLOGUE);
+    for (i = 0; i < n && i < 8; i++) {
+        if (subch[i] > 7) continue;
+        pro[ch->prologueDwords++] = mthd(subch[i], NVC46F_SET_OBJECT, 1);
+        pro[ch->prologueDwords++] = classes[i] & 0xffff;
+    }
+    *out = ch;
+    return AGPU_OK;
+
+fail:
+    nvc_accel_chan_free(c, ch);
+    return e;
+}
+
+void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
+{
+    NvU32 i;
+    if (!ch) return;
+    for (i = ch->nobj; i-- > 0;) uFree(c, ch->hChan, ch->hObj[i]);
+    if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
+    /* the block's GPU mapping and kernel VA stay reserved: the kernel range is not reused in version 1 */
+    if (ch->cpu) kUnmap(c, c->hDevice, ch->hMem, ch->cpu);
+    if (ch->hErr) uFree(c, c->hDevice, ch->hErr);
+    mk_free(ch, sizeof(*ch));
+}
+
+static NvU32 gpGet(nvc_accel_chan *ch) { return *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_GET) % GPFIFO_ENTRIES; }
+
+uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch) { return *(volatile NvU64 *)(ch->cpu + CHAN_SEM); }
+
+uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
+{
+    NvU32 used = (ch->put + GPFIFO_ENTRIES - gpGet(ch)) % GPFIFO_ENTRIES;
+    if (ch->seq - nvc_accel_chan_completed(ch) >= SLOTS - 1) return 0;
+    return GPFIFO_ENTRIES - 1 - used;
+}
+
+int nvc_accel_chan_error(nvc_accel_chan *ch)
+{
+    /* RM marks a killed channel in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier); reading it,
+     * and RM's RC event, come with the non-stall event work. Until then only a channel we found dead counts. */
+    return ch->dead;
+}
+
+static void gpEntry(nvc_accel_chan *ch, NvU64 va, NvU32 bytes, int noPrefetch)
+{
+    volatile NvU32 *e = (volatile NvU32 *)(ch->cpu + CHAN_GPFIFO + ch->put * 8);
+    e[0] = (NvU32)va & ~3u;                                                       /* GET 31:2, FETCH unconditional */
+    e[1] = ((NvU32)(va >> 32) & 0xff) | ((bytes / 4) << 10) | (noPrefetch ? 1u << 31 : 0);   /* LENGTH 30:10, SYNC 31 */
+    ch->put = (ch->put + 1) % GPFIFO_ENTRIES;
+}
+
+int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
+{
+    NvU64 s = ch->seq + 1, sem = ch->gpu + CHAN_SEM;
+    NvU32 slot = (NvU32)(s % SLOTS), *k = (NvU32 *)(ch->cpu + CHAN_SLOTS + slot * SLOT_SIZE), i, w = 0;
+    if (ch->dead) return AGPU_ENODEV;
+    if (!ch->prologueDone && ch->prologueDwords) gpEntry(ch, ch->gpu + CHAN_PROLOGUE, ch->prologueDwords * 4, 0);
+    ch->prologueDone = 1;
+    for (i = 0; i < n; i++) gpEntry(ch, p[i].va, p[i].va_len, p[i].flags & AGPU_EXEC_PUSH_NO_PREFETCH);
+    /* the kernel's push: release s as a 64-bit value after the work (WFI), then a non-stall interrupt */
+    k[w++] = mthd(0, NVC46F_SEM_ADDR_LO, 5);
+    k[w++] = (NvU32)sem & ~3u;
+    k[w++] = (NvU32)(sem >> 32) & 0xff;
+    k[w++] = (NvU32)s;
+    k[w++] = (NvU32)(s >> 32);
+    k[w++] = NVC46F_SEM_EXECUTE_OPERATION_RELEASE | (NVC46F_SEM_EXECUTE_RELEASE_WFI_EN << 20) |
+             (NVC46F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT << 24);
+    k[w++] = mthd(0, NVC46F_NON_STALL_INTERRUPT, 1);
+    k[w++] = 0;
+    gpEntry(ch, ch->gpu + CHAN_SLOTS + slot * SLOT_SIZE, w * 4, 0);
+    __asm__ volatile("mfence" ::: "memory");
+    *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_PUT) = ch->put;
+    __asm__ volatile("mfence" ::: "memory");
+    doorbell[USERMODE_DOORBELL / 4] = ch->token;
+    ch->seq = s;
+    *seq = s;
+    return AGPU_OK;
+}

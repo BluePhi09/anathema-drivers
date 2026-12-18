@@ -27,11 +27,11 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
   -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-braces -Werror=implicit-function-declaration \
   -Werror=incompatible-pointer-types -Werror=int-conversion -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
 
-OURS := os nv registry firmware gpu kms stubs check family mock
+OURS := os nv registry firmware gpu kms stubs check family mock accel
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
-$(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h
+$(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h
 	@mkdir -p $(OUT)
 	@echo CC $(notdir $<); $(CLANG) $(CFLAGS) -c $< -o $@
 $(OUT)/xz_%.o: $(C)/unix/xzminidec/src/%.c

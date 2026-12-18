@@ -150,8 +150,29 @@ NV_STATUS NV_API_CALL nv_get_phys_pages(void *priv, void *pages, NvU32 *n) { ret
 
 NV_STATUS NV_API_CALL nv_alias_pages(nv_state_t *nv, NvU32 n, NvU64 ps, NvU32 contig, NvU32 cache, NvU64 guest,
                                      NvU64 *pte, NvBool carveout, void **priv) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 n, NvU64 *p, void *ip, void **priv, NvBool u) { return NV_ERR_NOT_SUPPORTED; }
-void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 n, void **ip, void **priv) {}
+/* Pages the GPU user client wired (its buffers, later IOSurfaces), described to RM as NVOS32_DESCRIPTOR_TYPE_OS_PAGE_ARRAY
+ * (accel.c): *priv comes in as the user client's page list. RM gets their addresses and, as private data, a record of
+ * ours like nv_register_phys_pages makes (so a kernel mapping of them works); the pages stay the user client's. */
+NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 n, NvU64 *p, void *ip, void **priv, NvBool u)
+{
+    const nvc_pagelist *l = priv ? *priv : NULL;
+    nvc_alloc *a;
+    NvU64 i;
+    if (!l || l->count != n) return NV_ERR_INVALID_ARGUMENT;
+    a = alloc_new(n);
+    if (!a) return NV_ERR_NO_MEMORY;
+    a->physical = 1;
+    a->cache = NV_MEMORY_CACHED;
+    a->chunk_pages = 1;
+    for (i = 0; i < n; i++) p[i] = a->phys[i] = l->phys[i];
+    a->refs = 1;
+    *priv = a;
+    return NV_OK;
+}
+void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 n, void **ip, void **priv)
+{
+    if (priv && *priv) { alloc_free(*priv); *priv = NULL; }
+}
 NV_STATUS NV_API_CALL nv_register_sgt(nv_state_t *nv, NvU64 *p, NvU64 n, NvU32 c, void **priv, struct sg_table *s, void *ip, NvBool io) { return NV_ERR_NOT_SUPPORTED; }
 void NV_API_CALL nv_unregister_sgt(nv_state_t *nv, struct sg_table **s, void **ip, void *priv) {}
 NV_STATUS NV_API_CALL nv_register_peer_io_mem(nv_state_t *nv, NvU64 *p, NvU64 n, void **priv) { return NV_ERR_NOT_SUPPORTED; }
