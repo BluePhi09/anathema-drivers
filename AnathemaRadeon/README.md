@@ -1,0 +1,59 @@
+# AnathemaRadeon (P1a, work in progress)
+
+amdgpu from FreeBSD's drm-kmod (master, Linux 6.14), compiled unchanged into a kext on top of our own FreeBSD/LinuxKPI
+layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114). P1a brings the GPU up stage by stage, without the
+display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothing happens without the boot argument
+`radeon=<mode>`, and the kext is in no stick build by default.
+
+| Mode | What it does | Status |
+|---|---|---|
+| `selftest` | layer self-tests on any AMD display function (QEMU's `-device ati-vga` will do) | QEMU: green |
+| `discovery` | IP discovery, VBIOS from ACPI VFCT, ATOM, early_init, then a deliberate stop (-EBUSY) | hardware: ran, 11 IP blocks as on Linux |
+| `gmc`, `psp`, `smu`, `gfx`, `sdma` | each adds hw_init of more blocks (`xkpi_amdgpu.c: stages[]`) | not run on hardware |
+
+`radeon_test_any=1 radeon_test_id=1114` lets a stage run on a device P1a does not support (QEMU's ati-vga), to test
+the error paths.
+
+## Layout
+
+| Part | What | Licence |
+|---|---|---|
+| drm-kmod (`amd/amdgpu` without `display/`, `drm`, `ttm`, `dmabuf`) | unchanged, not in the repo, compiled against FreeBSD's `sys/` and linuxkpi headers | MIT, dual GPL-2.0/MIT, BSD (see below) |
+| FreeBSD files (`build.py`: `REUSE_SYS`, `REUSE_LKPI`) | unchanged, not in the repo | BSD-2/3-Clause |
+| `shims.py` | writes adapted copies of a few FreeBSD headers at build time (linker sets, `%gs` accesses) | MIT (the copies BSD-2) |
+| `lkpi/` | our FreeBSD base layer: threads/curthread, locks, sleepq, callout, malloc, time, printf console, sysinits | MIT |
+| `xb/` | the narrow bridge to XNU/IOKit (`xb.h` has only C types); `xb_host.c` is a pthreads mock for host tests | MIT |
+| `xkpi_guard.c`, `lkpi/fbguard.c` | display guard: keeps amdgpu's VRAM reservation over the live boot framebuffer, or stops the stage | MIT |
+| `tests/` | self-tests, run on the host and in the kext (`radeon=selftest`) | MIT |
+| `probe/` | AnathemaRadeonP0, a read-only probe (IP discovery table, VBIOS, firmware names) | MIT |
+
+Rules `build.py` enforces:
+- No object of the FreeBSD side touches `%gs` (XNU's per-CPU data), except FreeBSD's barrier `lock addl $0,%gs:0x100`.
+- Open imports of the FreeBSD side may only be `KERNEL_SAME` (memcpy, strlen, ..., same meaning in XNU). Everything
+  else is defined or becomes a generated stub that panics with its name (`OUT/link/stubs.txt`); data symbols and
+  address-taken functions without a definition stop the build. `reach.py OUT` shows which stubs the kext can reach.
+- drm-kmod files under GPL only (`GPL_ONLY`) are not compiled; what calls into them gets a panic stub. P1a does not
+  reach them (writeback connectors exist only with DC, GEM mmap only through a /dev node, and none is published).
+
+## Building
+
+Sources (not in the repo): a drm-kmod checkout (master), freebsd-src `sys/` (sparse is enough: `sys/sys`, `amd64`,
+`x86`, `compat/linuxkpi`, `kern`, `libkern`, `vm`, `dev/{pci,acpica,fb,iicbus,backlight,agp,vt}`, `contrib/{ck,dev/acpica/include}`,
+`net*`, `tools`, `conf`), an xnu source tree and IOKit headers.
+
+    DRMKMOD=... FBSD_SYS=.../sys python3 -I build.py --host-test OUT     # layer + self-tests on the host
+    DRMKMOD=... FBSD_SYS=.../sys XNU=... IOKIT_HEADERS=... python3 -I build.py OUT   # OUT/AnathemaRadeon.kext
+
+The link uses `anathema-kextld` (`cargo build --release -p anathema-kc`, or `KEXTLD=`).
+
+## Firmware
+
+No AMD firmware is in the repo, and the kext embeds none unless asked. Without firmware every amdgpu stage on the
+hardware stops at PSP's first `request_firmware`; QEMU needs none. For the hardware:
+
+    python3 -I fetch_firmware.py FW          # 12 files from linux-firmware 20261019, SHA-256 pinned, + LICENSE.amdgpu
+    FIRMWARE=FW REQUIRE_FIRMWARE=1 ... python3 -I build.py OUT
+
+`OUT/firmware.txt` lists what was embedded (sha256, size, name). DCN's DMCUB is never embedded (no display core), and
+the layer refuses every `amdgpu/dcn*` request. A kext built with firmware carries AMD's binaries: do not commit or
+redistribute it without `LICENSE.amdgpu`.
