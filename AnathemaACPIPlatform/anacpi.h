@@ -207,6 +207,7 @@ public:
     virtual long     getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
     virtual void     setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
     virtual bool     getMachineName(char *name, int max) APPLE_KEXT_OVERRIDE;
+    virtual bool     getModelName(char *name, int max) APPLE_KEXT_OVERRIDE;
 
     // IOACPIPlatformExpert
     virtual SInt32   installDeviceInterruptForFixedEvent(IOService *device, UInt32 event) APPLE_KEXT_OVERRIDE;
