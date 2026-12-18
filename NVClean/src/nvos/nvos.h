@@ -1,0 +1,64 @@
+/*
+ * nvos.h: shared by the files that implement NVIDIA's OS interface on macOS (built with NVIDIA's headers).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef NVCLEAN_NVOS_H
+#define NVCLEAN_NVOS_H
+
+#include "nvtypes.h"
+#include "nvstatus.h"
+#include "os-interface.h"
+#include "nv.h"
+#include "nv-firmware.h"
+#include "../mk.h"
+
+/* The per-GPU state; nv_state_t comes first so RM's nv_state_t * is also ours. */
+typedef struct nvc_dev {
+    nv_state_t nv;
+    nvc_gpu_desc desc;
+    struct os_work_queue *queue;    /* nv->queue: RM's per-GPU work items */
+    mk_timer *rc_timer;             /* robust-channel watchdog, 1 s */
+    int rc_running;
+    NvU32 dma_bits;
+    int started;                    /* rm_init_adapter succeeded */
+    int private_state;              /* rm_init_private_state succeeded */
+    int dynamic_power;              /* rm_init_dynamic_power_management was called */
+    int event_locks;
+    int bar1_ok;                    /* check.c: CPU writes to video memory through BAR1 read back (or untested) */
+} nvc_dev;
+
+extern nvc_dev *nvc_the_dev;        /* the one GPU this version drives */
+extern struct os_work_queue *nvc_global_queue;
+extern NvU32 nvc_rm_debug_level;
+
+struct os_work_queue *nvc_work_queue_create(const char *name);
+void nvc_work_queue_destroy(struct os_work_queue *q);
+
+/* check.c */
+void nvc_rmapi_op(void *ops);                       /* the RM API for kernel clients, traced op by op */
+void nvc_note_map(NvU64 phys, NvU64 size, void *va); /* os_map_kernel_space: RM mapped part of BAR1/BAR3 */
+void nvc_note_unmap(void *va);
+void nvc_check_before_start(nvc_dev *d);            /* BAR1 binding and fault registers; clears an old fault */
+void nvc_check_adapter_done(nvc_dev *d);            /* the same registers right after rm_init_adapter */
+void nvc_check_after_start(nvc_dev *d);             /* registers, RM's BAR mappings and the BAR1 test */
+void nvc_console_access(int on);                    /* os_disable_console_access / os_enable_console_access */
+
+/* check.c: numbered steps of the display start */
+void nvc_steps_begin(void);                         /* reads nvc_pause and nvc_stop; numbering starts at the VT save */
+void nvc_steps_end(void);                           /* no more pauses and no more refusals */
+int nvc_steps_stage(const char *name);              /* a stage as a step; 1: stop here (nvc_stop was reached) */
+
+/* gpu.c: the start's time limit, and the way back to the boot screen */
+int nvc_start_late(void);                           /* 1: the limit passed; drawing was released without us */
+int nvc_start_done(void);                           /* stops the limit; 0 if it already passed */
+void nvc_display_failed(void);                      /* after nvc_display_stop: BAR1 physical, drawing released */
+
+/* firmware.c */
+int nvc_fw_get(nv_firmware_type_t type, const void **data, NvU32 *size);
+void nvc_fw_release_all(void);
+
+/* stage reporting (gpu.c): the last stage reached goes to the log, the console and the breadcrumb */
+void nvc_stage(const char *stage);
+
+#endif

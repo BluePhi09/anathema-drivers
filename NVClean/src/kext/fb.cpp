@@ -1,0 +1,450 @@
+// fb.cpp: NVCleanFB, the IOFramebuffer of the NVIDIA card.
+//
+// It takes the card from IONDRVFramebuffer (higher probe score, same match category) and starts at once on the
+// firmware's framebuffer, as IONDRV would. The GPU starts on NVCleanGPU's thread; when the monitor's native mode is lit
+// on a new surface the framebuffer moves to it and tells IOFramebuffer
+// the connection changed. Anything that fails leaves it on the boot framebuffer: never a black screen from us.
+//
+// Boot arguments: nvc=0 turns the driver off (IONDRV keeps the card); nvc_anykernel=1 skips the kernel version check;
+// nvc_force=1 starts the card although the last boots did not finish starting it; nvc_dbg, nvc_kmsdbg, nvc_gsplog,
+// nvc_reg: NVIDIA's logging and registry options.
+// SPDX-License-Identifier: MIT
+#include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/version.h>
+#include <pexpert/pexpert.h>
+#include "kext.h"
+
+// The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit. Headers that disagree would
+// put our members over the superclass's: refuse to build, and check the running kernel's again in probe().
+static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
+static_assert(sizeof(IOFramebuffer) == 0x1d0, "IOFramebuffer size differs from the 27.3 KDK");
+static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
+
+enum { kBootMode = 1, kNativeMode = 2 };
+
+struct Mode {
+    uint32_t w, h, pitch, refreshMilliHz, pclkKHz;
+    uint16_t hActive, hBlank, hSyncOff, hSyncW, vActive, vBlank, vSyncOff, vSyncW;
+    bool hSyncPos, vSyncPos;
+    uint64_t phys;
+};
+
+class NVCleanFB : public IOFramebuffer {
+    OSDeclareDefaultStructors(NVCleanFB)
+    struct State {
+        IOPCIDevice *pci;
+        nvc_gpu_desc desc;
+        NVCleanGPU *gpu;
+        Mode boot, native;
+        IODisplayModeID cur;
+        uint8_t edid[512];
+        uint32_t edidLen;
+    } *s;
+    const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
+    bool validMode(IODisplayModeID id) const { return id == s->cur; }
+    // IOFramebuffer's connection-change handler, which it hands us through registerForInterruptType
+    IOFBInterruptProc connectProc;
+    OSObject *connectTarget;
+    void *connectRef;
+    bool connectOn;
+    static void gpuUp(void *ctx, bool up);
+    void displayUp(const nvc_display &d);
+    void displayChanged();
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+    IOReturn enableController() override;
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
+    IODeviceMemory *getVRAMRange() override;
+    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    IOItemCount getDisplayModeCount() override { return 1; }
+    IOReturn getDisplayModes(IODisplayModeID *ids) override { ids[0] = s->cur; return kIOReturnSuccess; }
+    IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+    IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
+                                 IOPixelInformation *info) override;
+    IOReturn getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth) override;
+    IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override;
+    IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override { return getCurrentDisplayMode(id, depth); }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) override;
+    IOItemCount getConnectionCount() override { return 1; }
+    IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
+    IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
+    IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
+    bool hasDDCConnect(IOIndex) override { return s->edidLen >= 128; }
+    IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
+                         IOByteCount *length) override;
+    bool isConsoleDevice() override;
+    IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                      void **interruptRef) override;
+    IOReturn unregisterInterrupt(void *interruptRef) override;
+    IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+};
+
+OSDefineMetaClassAndStructors(NVCleanFB, IOFramebuffer)
+
+static bool classSizesMatch()
+{
+    struct { const OSMetaClass *m; unsigned built; } c[] = {
+        { IOService::metaClass, sizeof(IOService) },
+        { IOFramebuffer::metaClass, sizeof(IOFramebuffer) },
+        { IOPCIDevice::metaClass, sizeof(IOPCIDevice) },
+    };
+    bool ok = true;
+    for (auto &k : c) {
+        if (k.m->getClassSize() == k.built) continue;
+        mk_log("%s is 0x%x bytes in this kernel, 0x%x in the headers we were built with", k.m->getClassName(),
+               k.m->getClassSize(), k.built);
+        ok = false;
+    }
+    return ok;
+}
+
+IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
+{
+    mk_init();
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return nullptr;
+    if (!mk_boot_arg("nvc", 1)) { mk_log("off (boot-arg nvc=0): the firmware framebuffer driver keeps the card"); return nullptr; }
+
+    // The driver is built for one kernel: macOS 27.3 (Darwin 27.3, xnu-13432.61.2).
+    if ((version_major != 27 || version_minor != 3) && !mk_boot_arg("nvc_anykernel", 0)) {
+        mk_log("built for macOS 27.3 (Darwin 27.3), running on Darwin %d.%d (%s): not taking the card", version_major,
+               version_minor, version);
+        return nullptr;
+    }
+    if (!classSizesMatch()) { mk_log("not taking the card"); return nullptr; }
+
+    nvc_gpu_desc d;
+    uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
+    // Turing (TU102..TU117): the GSP firmware this driver carries is the TU10x one
+    if (device < 0x1e00 || device > 0x21ff) {
+        mk_log("10de:%04x is not a Turing GPU: not taking it", device);
+        return nullptr;
+    }
+    mk_log("10de:%04x at %02x:%02x.%x, kernel %s", device, pci->getBusNumber(), pci->getDeviceNumber(),
+           pci->getFunctionNumber(), version);
+    pci->setMemoryEnable(true);
+    if (!nvc_check_device(pci, &d)) return nullptr;
+
+    // The firmware's framebuffer must be this card's (in BAR1): it is what we show until the native mode is lit.
+    mk_screen sc;
+    if (!mk_boot_screen(&sc) || sc.base < d.bar[1].phys || sc.base >= d.bar[1].phys + d.bar[1].size || sc.depth != 32) {
+        mk_log("the boot screen (0x%llx, %u bpp) is not in this card's BAR1: not taking it", sc.base, sc.depth);
+        return nullptr;
+    }
+    if (!IOFramebuffer::probe(provider, score)) return nullptr;
+    return this;
+}
+
+bool NVCleanFB::start(IOService *provider)
+{
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return false;
+    s = (State *)IOMallocZero(sizeof(State));
+    if (!s) return false;
+    s->pci = pci;
+    if (!nvc_check_device(pci, &s->desc)) return false;
+    // The driver never moves a BAR: where macOS's PCI layer put them is where they stay. A BAR outside the host
+    // bridge's windows or on PCI configuration space (MCFG) means the GPU is not started (the framebuffer still is).
+    mk_console("nvclean: framebuffer starting; GPU start %s", s->desc.bars_ok ? "follows" : "skipped (BARs not usable)");
+
+    mk_screen sc;
+    mk_boot_screen(&sc);
+    Mode &b = s->boot;
+    b.w = sc.width; b.h = sc.height; b.pitch = sc.pitch; b.phys = sc.base;
+    // the firmware does not say its timing: a plausible 60 Hz one for the boot mode
+    b.hActive = (uint16_t)b.w; b.hBlank = 160; b.hSyncOff = 48; b.hSyncW = 32;
+    b.vActive = (uint16_t)b.h; b.vBlank = 45; b.vSyncOff = 3; b.vSyncW = 5;
+    b.refreshMilliHz = 60000;
+    b.pclkKHz = (uint32_t)((uint64_t)(b.w + b.hBlank) * (b.h + b.vBlank) * 60 / 1000);
+    s->cur = kBootMode;
+    persist_init(this);
+
+    if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
+
+    s->gpu = NVCleanGPU::create(pci, &s->desc);
+    if (!s->gpu || !s->gpu->attach(pci)) {
+        mk_log("no GPU service: staying on the boot framebuffer");
+        OSSafeReleaseNULL(s->gpu);
+        return true;
+    }
+    retain();       // for gpuUp
+    screen_start_pending(true);
+    if (!s->gpu->begin(gpuUp, this)) {
+        screen_start_pending(false);
+        release();
+        mk_log("the GPU start did not begin: staying on the boot framebuffer");
+    }
+    return true;
+}
+
+// On NVCleanGPU's start-up thread.
+void NVCleanFB::gpuUp(void *ctx, bool up)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    nvc_display d;
+    if (!up) {
+        screen_start_pending(false);    // nvc_gpu_start put the boot screen back
+    } else if (mk_boot_arg("nvc_gsponly", 0)) {
+        // the GPU core alone: GSP up and checked, no modesetting core; the boot screen stays
+        screen_start_pending(false);
+        mk_console("nvclean: nvc_gsponly=1: the card is up with GSP; the display is not started (boot screen stays)");
+        persist_result("gsp-only");
+    } else if (nvc_display_start(&d) == 0) {
+        // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
+        // a waiting open goes on only then.
+        bool wasOpen = screen_is_open();
+        fb->displayUp(d);
+        mk_screen_release();
+        screen_start_pending(false);
+        mk_breadcrumb("display up");
+        if (wasOpen) fb->displayChanged();
+        mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
+        persist_result("ok");
+    } else {
+        screen_start_pending(false);    // nvc_display_start put the boot screen back
+        mk_console("nvclean: the card started but no display could be lit; keeping the boot screen");
+        persist_result("failed");
+    }
+    fb->release();
+}
+
+void NVCleanFB::displayUp(const nvc_display &d)
+{
+    Mode &n = s->native;
+    n.w = d.mode.width; n.h = d.mode.height; n.pitch = d.pitch; n.phys = d.phys;
+    n.refreshMilliHz = d.mode.refresh_mhz; n.pclkKHz = d.mode.pclk_khz;
+    n.hActive = d.mode.h_active; n.hBlank = (uint16_t)(d.mode.h_total - d.mode.h_active);
+    n.hSyncOff = (uint16_t)(d.mode.h_sync_start - d.mode.h_active);
+    n.hSyncW = (uint16_t)(d.mode.h_sync_end - d.mode.h_sync_start);
+    n.vActive = d.mode.v_active; n.vBlank = (uint16_t)(d.mode.v_total - d.mode.v_active);
+    n.vSyncOff = (uint16_t)(d.mode.v_sync_start - d.mode.v_active);
+    n.vSyncW = (uint16_t)(d.mode.v_sync_end - d.mode.v_sync_start);
+    n.hSyncPos = d.mode.h_sync_pos; n.vSyncPos = d.mode.v_sync_pos;
+
+    memcpy(s->edid, d.edid, d.edid_len);
+    s->edidLen = d.edid_len;
+    // Last, and without the graphics family's gate: normally nobody has opened the framebuffer yet. An open that is
+    // waiting in enableController holds that gate, and reads the mode only after it goes on.
+    __sync_synchronize();
+    s->cur = kNativeMode;
+    setProperty("NVCleanNativeMode", n.w << 16 | n.h, 32);
+
+    // The kernel's console follows at the release, at the surface's kernel mapping. If the framebuffer is open,
+    // IOFramebuffer moves the console itself when it reads the new mode (displayChanged).
+    PE_Video v = {};
+    if (!screen_is_open() && getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
+        v.v_baseAddr = (unsigned long)d.va;
+        v.v_rowBytes = n.pitch;
+        v.v_width = n.w;
+        v.v_height = n.h;
+        v.v_depth = 32;
+        v.v_offset = v.v_length = 0;
+        v.v_rotate = 0;
+        screen_move(&v);
+    }
+}
+
+// After the hand-over: an already open framebuffer (opened before the start, or after its time limit) reads the modes
+// again, and WindowServer follows. One that opens later finds the native mode.
+void NVCleanFB::displayChanged()
+{
+    if (connectProc && connectOn) connectProc(connectTarget, connectRef);
+}
+
+void NVCleanFB::stop(IOService *provider)
+{
+    if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
+    IOFramebuffer::stop(provider);
+}
+
+void NVCleanFB::free()
+{
+    if (s) { OSSafeReleaseNULL(s->gpu); IOFree(s, sizeof(State)); s = nullptr; }
+    IOFramebuffer::free();
+}
+
+IOReturn NVCleanFB::enableController()
+{
+    // IOFramebuffer::open calls this before anyone gets a mapping of the framebuffer. Nothing may write through BAR1
+    // while the GPU starts (mk_screen_hold), so the open waits for it.
+    // The start has its own time limit (gpu.c, 45 s) after at most 30 s for the Data volume; this one only backs it up.
+    screen_opening(mk_start_limit_s() + 15);
+    // As IONDRVFramebuffer does for a boot display: off, doze, on. The card is not brought back after a system sleep
+    // yet, so it keeps the machine from sleeping.
+    static IOPMPowerState states[3] = {
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0,
+          0, 0, 0 },
+    };
+    registerPowerDriver(this, states, 3);
+    temporaryPowerClampOn();
+    changePowerStateTo(1);
+    return kIOReturnSuccess;
+}
+
+IODeviceMemory *NVCleanFB::getApertureRange(IOPixelAperture aperture)
+{
+    if (aperture != kIOFBSystemAperture) return nullptr;
+    const Mode &m = mode(s->cur);
+    return IODeviceMemory::withRange(m.phys, round_page((uint64_t)m.pitch * m.h));
+}
+
+IODeviceMemory *NVCleanFB::getVRAMRange() { return getApertureRange(kIOFBSystemAperture); }
+
+IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
+{
+    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    const Mode &m = mode(id);
+    bzero(info, sizeof(*info));
+    info->nominalWidth = m.w;
+    info->nominalHeight = m.h;
+    info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz << 16) / 1000);
+    info->maxDepthIndex = 0;
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
+                                        IOPixelInformation *info)
+{
+    if (!validMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
+    const Mode &m = mode(id);
+    bzero(info, sizeof(*info));
+    info->bytesPerRow = m.pitch;
+    info->bytesPerPlane = m.pitch * m.h;
+    info->bitsPerPixel = 32;
+    info->pixelType = kIORGBDirectPixels;
+    info->componentCount = 3;
+    info->bitsPerComponent = 8;
+    info->componentMasks[0] = 0x00ff0000;
+    info->componentMasks[1] = 0x0000ff00;
+    info->componentMasks[2] = 0x000000ff;
+    strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+    info->activeWidth = m.w;
+    info->activeHeight = m.h;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
+{
+    if (id) *id = s->cur;
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
+}
+
+// One mode at a time: the boot mode until the native mode is lit, then the native mode.
+IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
+{
+    return validMode(id) && !depth ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+}
+
+IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info)
+{
+    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    const Mode &m = mode(id);
+    bzero(info, sizeof(*info));
+    info->appleTimingID = kIOTimingIDInvalid;
+    info->flags = kIODetailedTimingValid;
+    IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
+    t.pixelClock = t.minPixelClock = t.maxPixelClock = (UInt64)m.pclkKHz * 1000;
+    t.horizontalActive = m.hActive;
+    t.horizontalBlanking = m.hBlank;
+    t.horizontalSyncOffset = m.hSyncOff;
+    t.horizontalSyncPulseWidth = m.hSyncW;
+    t.verticalActive = m.vActive;
+    t.verticalBlanking = m.vBlank;
+    t.verticalSyncOffset = m.vSyncOff;
+    t.verticalSyncPulseWidth = m.vSyncW;
+    t.horizontalSyncConfig = m.hSyncPos ? kIOSyncPositivePolarity : 0;
+    t.verticalSyncConfig = m.vSyncPos ? kIOSyncPositivePolarity : 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)
+{
+    switch (attribute) {
+    case kConnectionEnable:
+    case kConnectionCheckEnable:
+        if (value) *value = 1;
+        return kIOReturnSuccess;
+    case kConnectionFlags:
+        if (value) *value = 0;
+        return kIOReturnSuccess;
+    case kConnectionSupportsHLDDCSense:
+        return s->edidLen ? kIOReturnSuccess : kIOReturnUnsupported;
+    default:
+        return IOFramebuffer::getAttributeForConnection(index, attribute, value);
+    }
+}
+
+IOReturn NVCleanFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
+{
+    if (attribute == kConnectionProbe) return kIOReturnSuccess;
+    return IOFramebuffer::setAttributeForConnection(index, attribute, value);
+}
+
+// Power states from enableController's table: the head stays lit (no sleep and wake of the card yet).
+IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
+{
+    if (attribute == kIOPowerAttribute) return kIOReturnSuccess;
+    return IOFramebuffer::setAttribute(attribute, value);
+}
+
+IOReturn NVCleanFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
+{
+    // block numbers start at 1
+    if (!data || !length || block < 1 || block * 128 > s->edidLen) return kIOReturnBadArgument;
+    IOByteCount n = *length < 128 ? *length : 128;
+    memcpy(data, s->edid + (block - 1) * 128, n);
+    *length = n;
+    return kIOReturnSuccess;
+}
+
+bool NVCleanFB::isConsoleDevice()
+{
+    PE_Video v = {};
+    if (getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) return false;
+    // a physical address with bit 0 set from the booter, or the kernel mapping displayUp gave it
+    uint64_t base = (uint64_t)v.v_baseAddr & ~1ULL, phys = mk_mapped_phys((const void *)v.v_baseAddr);
+    if (phys) base = phys;
+    return base >= s->desc.bar[1].phys && base < s->desc.bar[1].phys + s->desc.bar[1].size;
+}
+
+IOReturn NVCleanFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                             void **interruptRef)
+{
+    if (type != kIOFBConnectInterruptType) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+    connectProc = proc;
+    connectTarget = target;
+    connectRef = ref;
+    connectOn = true;
+    if (interruptRef) *interruptRef = &connectProc;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::unregisterInterrupt(void *interruptRef)
+{
+    if (interruptRef != &connectProc) return IOFramebuffer::unregisterInterrupt(interruptRef);
+    connectProc = nullptr;
+    connectOn = false;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::setInterruptState(void *interruptRef, UInt32 state)
+{
+    if (interruptRef != &connectProc) return IOFramebuffer::setInterruptState(interruptRef, state);
+    connectOn = state != 0;
+    return kIOReturnSuccess;
+}

@@ -1,0 +1,8 @@
+# NVIDIA firmware and anything built: never committed
+*.bin
+*.xz
+*.o
+*.kext/
+out/
+fw/
+test/
