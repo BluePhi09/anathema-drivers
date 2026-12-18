@@ -33,17 +33,20 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 - The loader (`crates/anathema-xboot/src/usbmap.rs`) picks the ports per xHCI at boot:
   - it reads the protocol caps and the ACPI `_UPC`/`_PLD` of the controller's port devices in the DSDT and SSDTs
-  - it drops ports that the tables plainly call non-connectable, and over 15 it drops in this order: ports with no ACPI
-    node, hidden ports, USB3, then USB2. It reads the tables without running them, so where a method has conditions or a
-    value is changed later it knows nothing and the port stays
-  - ports with a device on them at that moment go last, whatever the tables say: one of them can be the stick macOS starts from
+  - at most 15 ports: nothing changes. Over 15 it drops ports that the tables plainly call non-connectable, then
+    fills the 15 places with: ports with a device on them and the other half of their connector, every USB3 port, the
+    USB2 halves of USB3 connectors, other external USB2 ports, internal USB2 ports. A USB3 port macOS does not create
+    still takes a USB3 device's SuperSpeed link, so that device shows up nowhere. Details: [docs/usb-port-map.md](../../../docs/usb-port-map.md)
+  - it reads the tables without running them, so where a method has conditions or a value is changed later it knows
+    nothing and the port stays
   - it writes `IODeviceTree:/anathema-usb/xhci@B,D,F` with one `port@N` child per kept port. A port above 15 gets a
     `usb-port-location`, a free number from 1 to 15: its place in the location ID, which has four bits for it. Without
     one macOS says `createPort: failed to attach or start port 17`
 - This probe-only kext matches every xHCI (score 100000, before Apple's drivers start), sets the property when a
   node with the same `pci-location` exists, and never attaches.
 - Overrides on the stick's EFI partition:
-  - `\anathema\usbmap.txt` with lines like `00:14.0 1-6,9,16-21` (hex bus:dev.fn, 1-based xHCI port numbers)
+  - `\anathema\usbmap.txt` with lines like `00:14.0 1-6,9,16-21` or `8086:8c31 1-6=usb2,16-21=usb3` (hex
+    bus:dev.fn or vendor:device, 1-based xHCI port numbers, optional connector types)
   - `\anathema\no-usb-map` turns the map off
 - The loader logs its decisions (`usb map 00:14.0: ...`) to the screen, COM1 and `\anathema\boot.log`. On real
   hardware it also keeps a copy of the firmware's DSDT/SSDTs in `\anathema\firmware-acpi\`.
