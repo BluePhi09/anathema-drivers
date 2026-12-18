@@ -79,11 +79,16 @@ static AnaVT gaVT = {vt_IOGraphicsAccelerator2, 351};
 typedef bool (*start_fn)(void *, IOService *);
 
 static bool gAnametal;            // boot-arg anametal non-zero: the display path WindowServer composites through
-// Display pipes (and IOAccelDisplayPipeCapabilities, and type-4 clients) only for virtio-gpu with anametal >= 1 and
+// The GPU display path's pipes (gPipes: IOAccelDisplayPipeCapabilities, type-4 clients) only for virtio-gpu with anametal >= 1 and
 // anaiop >= 1. A pipe makes CoreDisplay keep IOPresentment on and present through it; until our pipe really
 // scans out, that froze std VGA displays with IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay
 // says "no display pipes are present" and goes back to the framebuffer by itself.
 static bool gPipes;
+// Any other display with anametal unset (std VGA, IONDRV, real hardware: main's default path) keeps the display pipe the
+// accelerator always offered there: capabilities, type-4 clients, a pipe per framebuffer. CoreDisplay does not use it
+// while IOPresentment is off (fix39/fix40 on release disks). gPipes alone decides what is new (endpoint, gamma, flips).
+static bool gLegacyPipes;
+static bool pipesOffered() { return gPipes || gLegacyPipes; }
 bool anathemaDisplayPipesOn() { return gPipes; }     // for the AGDC service (AnathemaAccel.cpp)
 static IOService *gGA;             // the accelerator (one per PCI device)
 
@@ -103,13 +108,15 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	}
 	uint32_t anaiop = 0;
 	gPipes = metal && pciID == 0x10501af4 && PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop) && anaiop;
-	IOLog("anathema-ga: display pipes %s (PCI %08x, anametal %u, anaiop %u)\n", gPipes ? "on" : "off", pciID,
+	gLegacyPipes = !metal && pciID != 0x10501af4;
+	IOLog("anathema-ga: display pipes %s (PCI %08x, anametal %u, anaiop %u)\n",
+	      gPipes ? "on" : gLegacyPipes ? "as before (not used while IOPresentment is off)" : "off", pciID,
 	      anametal, anaiop);
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,
 	      ((IOService *)self)->getProperty("IOAccelIndex") ? "set" : "missing");
 	if (ok) {
-		if (!gPipes) ((IOService *)self)->removeProperty("IOAccelDisplayPipeCapabilities");
+		if (!pipesOffered()) ((IOService *)self)->removeProperty("IOAccelDisplayPipeCapabilities");
 		// GPUWrangler pairs a GPU with its accelerator through IOAccelIndex on a registered IOAccelerator
 		if (!((IOService *)self)->getProperty("IOAccelIndex"))
 			((IOService *)self)->setProperty("IOAccelIndex", (unsigned long long)0, 32);
@@ -278,7 +285,7 @@ static uintptr_t ga_populateAccelConfig(void *self, uintptr_t config, uintptr_t,
 	IOLog("anathema-ga: populateAccelConfig(config at self+0x%lx)\n", (unsigned long)(c - (uint8_t *)self));
 	*(uint32_t *)(c + 0x38) = 0x200000;
 	c[0x45] = 0;
-	c[0x47] = gPipes ? 1 : 0;      // display-pipe user clients (type 4) only where there are pipes
+	c[0x47] = pipesOffered() ? 1 : 0;      // display-pipe user clients (type 4) only where there are pipes
 	*(uint64_t *)(c + 0x48) = 0xf;
 	return 0;
 }
@@ -370,7 +377,7 @@ static uintptr_t dm_foundFramebuffer(void *self, uintptr_t fb, uintptr_t, uintpt
 {
 	IOLog("anathema-ga: dm.found_framebuffer(%s) pipes %d\n", fb ? ((IOService *)fb)->getName() : "null",
 	      *(int *)((char *)self + 0x108));
-	if (!gPipes) {
+	if (!pipesOffered()) {
 		IOLog("anathema-ga: no display pipe for %s (pipes off)\n", fb ? ((IOService *)fb)->getName() : "null");
 		return true;
 	}
@@ -687,8 +694,8 @@ static void dp_logSummary()
 }
 static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart, gFlips, gFlipNs;
 
-// Zero copy: a plane-0 surface whose pixels are a virtio-gpu blob (bound to one with ANVGPU_SURFACE_BIND, or made
-// over a blob's mapping in the host-visible region) is scanned out as the blob by AnathemaFB; nothing is copied.
+// Zero copy: a plane-0 surface whose pixels are a virtio-gpu blob (made over a blob's mapping in the host-visible
+// region, or the surface's own pages as a guest blob) is scanned out as the blob by AnathemaFB; nothing is copied.
 // Anything else returns false and is copied. Same layout as AnathemaFB's VPipeFrame (virtio_gpu.h).
 static void dp_summary(uint64_t t3);
 static uint64_t gFlipSeq;           // the live transaction's flip, until the host has taken it (0: none)
@@ -1182,7 +1189,7 @@ void AnaDisplayPipe::installVT()
 		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt,
 		(void *)dp_initFramebufferResource, (void *)dp_destroyFramebufferResource};
 	// the framebuffer resource hooks (spec 09) only where pipes are on (virtio-gpu, anametal, anaiop)
-	anaInstallVT(this, dpVT, slots, fns, gPipes ? 12 : 10);
+	anaInstallVT(this, dpVT, slots, fns, pipesOffered() ? 12 : 10);
 	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
 }
 ANA_DEFINE_CLASS(AnaDisplayPipe, IOAccelDisplayPipe)
