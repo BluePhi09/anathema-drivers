@@ -6,6 +6,7 @@
  *   - Blackwell GB20x's values against NVIDIA's open headers (family.c names them),
  *   - the family each PMC_BOOT_42 gives, and that a Turing card is told by its device ID without a register read,
  *   - that Ampere and Ada are refused unless nvc_untested=1,
+ *   - the GPU interface's structures (AnathemaGPU.h) have nouveau's and AnathemaVirtGPU's layouts,
  *   - the nvc_mock test hook (src/nvos/mock.c): off unless nvc_mock=1 is given, its BAR1 test offsets, its stage names.
  *
  * SPDX-License-Identifier: MIT
@@ -20,6 +21,8 @@ typedef uint32_t NvU32;
 typedef uint64_t NvU64;
 #include "../src/mk.h"
 #include "../src/nvos/regs.h"
+#include "../src/uapi/AnathemaGPU.h"
+#include <stddef.h>
 
 /* stand-ins for the kext */
 static NvU32 fake_boot42;
@@ -132,7 +135,22 @@ int main(void)
     arg_mock = 0;
     args_str[0][0] = NULL;
 
+    /* AnathemaGPU.h: field for field nouveau_drm.h's (and anvgpu's sync structures), so NVK's backend copies them */
+    CHECK(sizeof(struct agpu_bo_info) == 40 && offsetof(struct agpu_bo_info, map_handle) == 24);
+    CHECK(sizeof(struct agpu_bo_new) == 48 && offsetof(struct agpu_bo_new, align) == 44);
+    CHECK(sizeof(struct agpu_vm_init) == 16);
+    CHECK(sizeof(struct agpu_vm_bind_op) == 40 && offsetof(struct agpu_vm_bind_op, addr) == 16);
+    CHECK(sizeof(struct agpu_vm_bind) == 40 && offsetof(struct agpu_vm_bind, op_ptr) == 32);
+    CHECK(sizeof(struct agpu_sync) == 16 && offsetof(struct agpu_sync, timeline_value) == 8);
+    CHECK(sizeof(struct agpu_exec_push) == 16 && sizeof(struct agpu_exec) == 40 && offsetof(struct agpu_exec, push_ptr) == 32);
+    CHECK(sizeof(struct agpu_channel_alloc) == 88 && offsetof(struct agpu_channel_alloc, nr_subchan) == 84);
+    CHECK(sizeof(struct agpu_zcull_info) == 48);
+    CHECK(sizeof(struct agpu_sync_point) == 16 && sizeof(struct agpu_sync_wait) == 16);
+    CHECK(sizeof(struct agpu_sync_transfer) == 32 && sizeof(struct agpu_token) == 16);
+    CHECK(AGPU_VM_INIT == 0x10 && AGPU_VM_BIND == 0x11 && AGPU_EXEC == 0x12 && AGPU_BO_NEW == 0x40);   /* nouveau's numbers */
+    CHECK(AGPU_SYNC_CREATE == 10 && AGPU_SYNC_WAIT == 15);                                             /* anvgpu's */
+
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
-    printf("hostcheck: family and register tables, nvc_mock hook ok\n");
+    printf("hostcheck: family and register tables, nvc_mock hook, GPU interface layouts ok\n");
     return 0;
 }
