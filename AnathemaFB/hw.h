@@ -81,7 +81,11 @@ struct FBHW {
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
-enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16, kANFBNo3D = 32 };
+enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16 };
+
+// virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client) only with boot-arg anvgpu3d=1; without
+// it the device is driven as a display only, whatever the host offers
+bool anvgpu3dOn();
 
 static inline uint32_t rd32(FBHW *h, uint32_t off) { return *(volatile uint32_t *)(h->mmio + off); }
 static inline void wr32(FBHW *h, uint32_t off, uint32_t v) { *(volatile uint32_t *)(h->mmio + off) = v; }

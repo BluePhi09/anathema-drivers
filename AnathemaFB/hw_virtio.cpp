@@ -29,6 +29,12 @@
 // queued without waiting; setup and mode changes wait for their own command. Nothing spins a vCPU on a refresh.
 #include "virtio_gpu.h"
 #include <pexpert/pexpert.h>
+
+bool anvgpu3dOn()
+{
+	uint32_t v = 0;
+	return PE_parse_boot_argn("anvgpu3d", &v, sizeof(v)) && v == 1;
+}
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/thread_call.h>
@@ -701,7 +707,7 @@ static bool headAlloc(FBHW *h, uint32_t index)
 	return v->modeLock != nullptr;
 }
 
-// reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered unless anfb has bit 32.
+// reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered when anvgpu3d=1.
 static bool bringUp(VGPU *g, bool want3d)
 {
 	w8(g, C_STATUS, 0);
@@ -771,7 +777,7 @@ bool virtioProbe(FBHW *h)
 	g->wakeLock = IOLockAlloc();
 	if (!g->lock || !g->wakeLock) return false;
 	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
-	if (!bringUp(g, !(h->flags & kANFBNo3D))) return false;
+	if (!bringUp(g, anvgpu3dOn())) return false;
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
 	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
 	if (!displayInfo(g)) return false;
