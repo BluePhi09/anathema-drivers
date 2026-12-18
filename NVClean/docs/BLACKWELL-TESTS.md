@@ -34,6 +34,9 @@ on. The base stays where the firmware put it (a 256 MiB BAR is still aligned the
 stays valid; the root port's window may stay larger. RM uses only the first 256 MiB anyway (DESIGN.md, "Large
 BAR1"). Until then: turn resizable BAR off in the firmware setup for these tests.
 
+In the mock (`bar1-drop-from=`), the undo after a failed start clears the boot screen through BAR1 with every write
+past the drop point trapped, which takes about a minute: expected, not a hang.
+
 Step 0 therefore also records whether the firmware sized BAR1 above 2 GiB, and if so the first macOS boot shows
 whether 27.3 on real hardware breaks it too (NVClean's record: "has no address assigned", the BARs as IOKit sees them).
 

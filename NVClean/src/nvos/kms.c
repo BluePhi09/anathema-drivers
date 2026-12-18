@@ -345,7 +345,8 @@ int nvc_mock_display_start(nvc_display *out)
     size = ((NvU64)pitch * h + 0xffff) & ~0xffffULL;
     off = mk_boot_arg("nvc_mock_surface", 0);
     if (!off) off = (sc.base - bar1 + (NvU64)sc.pitch * sc.height + 0xffff) & ~0xffffULL;
-    if (nvc_mock_at("surface") || off + size > bsize) {
+    if (nvc_mock_at("surface")) { DFAIL("display: mock: injected failure at stage surface"); goto done; }
+    if (off + size > bsize) {
         DFAIL("display: mock: surface at BAR1+0x%llx (%llu bytes) not usable in a BAR1 of %llu bytes",
               (unsigned long long)off, (unsigned long long)size, (unsigned long long)bsize);
         goto done;
@@ -362,7 +363,8 @@ int nvc_mock_display_start(nvc_display *out)
         for (k = 0; k < 4; k++) p[probe[k]] = 0x5a000000u | (NvU32)k;
         __asm__ volatile("sfence" ::: "memory");
         for (k = 0; k < 4; k++) if (p[probe[k]] != (0x5a000000u | (NvU32)k)) bad++;
-        if (nvc_mock_at("pattern") || bad) {
+        if (nvc_mock_at("pattern")) { DFAIL("display: mock: injected failure at stage pattern"); goto done; }
+        if (bad) {
             DFAIL("display: surface at 0x%llx: %llu of 4 test writes did not land: not using it",
                   (unsigned long long)out->phys, (unsigned long long)bad);
             goto done;
@@ -376,7 +378,7 @@ int nvc_mock_display_start(nvc_display *out)
     }
 
     STEP("mock: mode set");
-    if (nvc_mock_at("modeset")) { DFAIL("display: mode set failed (nvc_mock_fail)"); goto done; }
+    if (nvc_mock_at("modeset")) { DFAIL("display: mock: injected failure at stage modeset"); goto done; }
     out->mode.width = w; out->mode.height = h; out->mode.refresh_mhz = 60000;
     out->mode.h_active = (NvU16)w; out->mode.h_sync_start = (NvU16)(w + 48);
     out->mode.h_sync_end = (NvU16)(w + 80); out->mode.h_total = (NvU16)(w + 160);

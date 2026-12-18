@@ -321,12 +321,13 @@ static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
     guard_arm(desc);
     nvc_check_before_start(d);
     adapter_entered = 1;
+    mk_stack_mark();            /* the steps' end reports the stack left; the start may end before the display start */
     nvc_steps_begin();
     nvc_steps_on();
     nvc_stage("mock: GPU start (instead of rm_init_adapter)");
     if (nvc_steps_stage("mock: GPU start") || nvc_mock_at("start")) {
         nvc_steps_end();
-        mk_log("mock: GPU start: FAILED");
+        mk_log("mock: GPU start: FAILED (%s)", nvc_start_late() ? "time limit" : "nvc_stop or injected failure");
         nvc_gpu_stop();
         restore_bar1(desc);
         if (!nvc_start_late()) clear_screen();

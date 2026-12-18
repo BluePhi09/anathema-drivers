@@ -67,11 +67,11 @@ int nvc_mock_at(const char *stage)
         NvU64 t0 = mk_now_ns(), limit = (mk_start_limit_s() + 30) * 1000000000ULL;
         mk_trace_pin("nvc_mock_hang=%s: blocking until the time limit", stage);
         while (!nvc_start_late() && mk_now_ns() - t0 < limit) mk_sleep_ms(100);
-        mk_trace_pin_error("nvc_mock_hang=%s: back after %llu ms", stage, (unsigned long long)((mk_now_ns() - t0) / 1000000));
+        mk_trace_pin_error("injected hang at stage %s (nvc_mock_hang): back after %llu ms, failing it", stage, (unsigned long long)((mk_now_ns() - t0) / 1000000));
         return 1;
     }
     if (names("nvc_mock_fail", stage)) {
-        mk_trace_pin_error("nvc_mock_fail=%s: this stage fails as if RM had returned an error", stage);
+        mk_trace_pin_error("injected failure at stage %s (nvc_mock_fail): it fails as if RM had returned an error", stage);
         return 1;
     }
     return 0;
@@ -86,21 +86,25 @@ static NvU64 rm_window(const nvc_gpu_desc *g)
     return want < size ? want : size;
 }
 
+/* Every offset is written, also past the first failure, so that the record shows how far a lost-writes region
+ * reaches (the "last passing before the first failure" and the "highest passing" differ when it has holes). */
 void nvc_mock_bar1_test(nvc_dev *d)
 {
     const nvc_gpu_desc *g = &d->desc;
-    NvU64 offs[72], best = 0, win = rm_window(g);
-    unsigned n = nvc_mock_offsets(g->bar[1].size, mk_boot_arg("nvc_mock_bar1_at", 0), offs, 72), i, k, passed = 0;
-    int bad_in_window = 0, pramin = nvc_pramin_open(g), stopped = 0;
+    NvU64 offs[72], best = 0, prefix = 0, first_bad = 0, win = rm_window(g);
+    unsigned n = nvc_mock_offsets(g->bar[1].size, mk_boot_arg("nvc_mock_bar1_at", 0), offs, 72), i, k, passed = 0, tried = 0;
+    int bad_in_window = 0, injected = 0, any_bad = 0, pramin, stopped = 0;
 
     nvc_stage("mock: BAR1 test");
-    if (nvc_mock_at("bar1test")) bad_in_window = 1;
-    for (i = 0; i < n && !bad_in_window; i++) {
+    if (nvc_mock_at("bar1test")) injected = 1;
+    pramin = injected ? 0 : nvc_pramin_open(g);
+    for (i = 0; i < n && !injected; i++) {
         NvU64 off = offs[i];
         volatile NvU32 *p;
         NvU32 before[4], after[4], fb[4] = { 0, 0, 0, 0 };
         int bad = 0, fbad = 0;
         if (nvc_steps_stage("mock: BAR1 offset")) { stopped = 1; break; }
+        tried++;
         p = mk_map_phys(g->bar[1].phys + off, 16, MK_CACHE_WC);
         if (!p) { mk_trace_pin_error("mock BAR1 +0x%llx: not mapped", (unsigned long long)off); bad = 4; goto rec; }
         for (k = 0; k < 4; k++) before[k] = p[k];
@@ -116,15 +120,34 @@ void nvc_mock_bar1_test(nvc_dev *d)
                      "0x%08x 0x%08x", (unsigned long long)off, bad || fbad ? "FAILED" : "PASSED", after[0], after[1],
                      after[2], after[3], !pramin ? "(not mapped) " : fbad ? "(WRONG) " : "", fb[0], fb[1], fb[2], fb[3]);
     rec:
-        if (!bad && !fbad) { passed++; best = off; }
-        else if (off < win) bad_in_window = 1;
+        if (!bad && !fbad) {
+            passed++;
+            best = off;
+            if (!any_bad) prefix = off;
+        } else {
+            if (!any_bad) first_bad = off;
+            any_bad = 1;
+            if (off < win) bad_in_window = 1;
+        }
     }
     if (pramin) nvc_pramin_close();
-    mk_trace_pin("mock BAR1 test: %u of %u offsets passed, highest passing offset 0x%llx, BAR1 %llu MB, RM window %llu MB%s",
-                 passed, n, (unsigned long long)best, (unsigned long long)(g->bar[1].size >> 20),
-                 (unsigned long long)(win >> 20), stopped ? " (stopped by nvc_stop)" : "");
-    d->bar1_ok = !bad_in_window;
-    if (bad_in_window) {
+    if (injected) {
+        mk_trace_pin_error("mock BAR1 test: injected failure at stage bar1test (nvc_mock): no offset written");
+    } else if (any_bad) {
+        mk_trace_pin("mock BAR1 test: %u of %u offsets passed; all passed up to 0x%llx, first failure at 0x%llx, highest "
+                     "passing 0x%llx; BAR1 %llu MB, RM window %llu MB%s", passed, tried, (unsigned long long)prefix,
+                     (unsigned long long)first_bad, (unsigned long long)best, (unsigned long long)(g->bar[1].size >> 20),
+                     (unsigned long long)(win >> 20), stopped ? " (stopped by nvc_stop)" : "");
+    } else {
+        mk_trace_pin("mock BAR1 test: %u of %u offsets passed, up to 0x%llx; BAR1 %llu MB, RM window %llu MB%s", passed,
+                     tried, (unsigned long long)best, (unsigned long long)(g->bar[1].size >> 20),
+                     (unsigned long long)(win >> 20), stopped ? " (stopped by nvc_stop)" : "");
+    }
+    d->bar1_ok = !bad_in_window && !injected;
+    if (injected) {
+        mk_trace_error("mock BAR1 test: injected failure at stage bar1test: the display will not be started");
+        mk_console("nvclean: nvc_mock: injected failure at stage bar1test: not starting the display");
+    } else if (bad_in_window) {
         mk_trace_error("mock BAR1 test: CPU writes through BAR1 did not reach video memory inside RM's window");
         mk_console("nvclean: writes to video memory through BAR1 do not read back: not starting the display");
         mk_log("BAR1 test failed: the display will not be started (nvc_bar1check=0 starts it anyway)");
