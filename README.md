@@ -72,6 +72,23 @@ A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vect
 10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
 with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
 
+# AnathemaUSBConsole: the kernel log on a USB serial adapter
+
+For PCs without a COM port. With the boot-arg `anusbcon=1` it sends the kernel's message buffer from the start of the
+boot, then each new line, to the first FTDI or Silicon Labs CP210x adapter it finds. The adapter is set to 8N1, no
+flow control, 115200 baud or `anusbcon_baud=`. Without the boot-arg it leaves the adapter alone. Usage, wiring and
+the reading side are in [docs/usb-console.md](../../../docs/usb-console.md).
+
+- `usbser_proto.h`: the adapters' setup requests. The CP210x requests are as in OpenBSD's uslcom(4); the FTDI
+  divisor follows FTDI's AN232B-05.
+- `logtail.h`: follows xnu's `msgbufp` into a ring of its own, which the USB side drains. Text is dropped and
+  counted rather than making the kernel wait.
+- `test.cpp` checks both on the host: `c++ -std=c++17 -o t test.cpp && ./t`.
+- It cannot send the panic text (see the comment at the top of `AnathemaUSBConsole.cpp`).
+
+Build: `build.sh` (on Linux `portable/build.sh AnathemaUSBConsole`). It goes into the collection as an optional kext
+(asset `AnathemaUSBConsole.kext`, bundle id `net.summyt.anathema.usbconsole`).
+
 ## Building on Linux
 
 Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
