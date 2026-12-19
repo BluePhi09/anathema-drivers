@@ -29,6 +29,8 @@
 int printf(const char *, ...);
 extern void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
 extern void free(void *);
+extern char *getenv(const char *);
+extern int atoi(const char *);
 /* from the test: around every RM call and GPU step (a lock, a stack check), and a broken rule */
 void model_enter(void);
 void model_leave(void);
@@ -40,7 +42,11 @@ void model_failed(const char *what, int line);
 #define NOBJ 2048
 #define NMEM 256
 #define VA_BASE 0x4000000ull            /* gvaspaceGetReservedVaspaceBase: 1 or 64 MiB */
-static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse, small; NvU64 va, size; } objs[NOBJ];
+/* The card refuses 0x1000 at 0x70001000 even with the attribute for 4 KiB pages, and takes addresses in steps of 64 KiB: so this is 64 KiB
+ * there, or RM would have refused those, too. MODEL_COMP_PAGE tries another one, MODEL_SAY=1 tells refusals, 2 every reservation */
+static NvU64 compPage(void) { const char *e = getenv("MODEL_COMP_PAGE"); return e ? (NvU64)atoi(e) : 0x10000; }
+static int sayRm(void) { const char *e = getenv("MODEL_SAY"); return e ? atoi(e) : 0; }
+static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse; NvU64 va, size, pages; } objs[NOBJ];      /* pages: the page sizes a reservation has tables for */
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
 static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
 static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; NvU32 kind; } dmas[NOBJ];
@@ -207,8 +213,33 @@ static NvU32 *statusOf(nvidia_kernel_rmapi_ops_t *o)
     return &o->params.alloc.status;
 }
 
+/* memmgrAllocResources, memmgrAllocDetermineAlignment_GM107, gvaspaceApplyDefaultAlignment and eheapAlloc for a fixed address: what RM makes of
+ * the range asked for, and whether it takes it */
+static int reserveVa(NV_MEMORY_ALLOCATION_PARAMS *mp, NvU64 *pages)
+{
+    const NvU64 K4 = 0x1000, K64 = 0x10000, M2 = 0x200000, va = mp->offset, size = mp->size;
+    const int force = !!(mp->flags & NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE);
+    NvU64 align = force || (mp->flags & NVOS32_ALLOC_FLAGS_ALIGNMENT_HINT) ? mp->alignment : K4, hw;
+    switch (DRF_VAL(OS32, _ATTR, _PAGE_SIZE, mp->attr)) {
+    case NVOS32_ATTR_PAGE_SIZE_4KB: hw = *pages = K4; break;
+    case NVOS32_ATTR_PAGE_SIZE_BIG: hw = *pages = K64; break;
+    case NVOS32_ATTR_PAGE_SIZE_HUGE: hw = *pages = M2; break;
+    default: hw = size >= M2 ? M2 : K64; *pages = K4 | K64 | hw;
+    }
+    if (align && !(align > hw ? align % hw : hw % align)) align = align > hw ? align : hw;
+    else if (align && force) return 1;
+    else align = hw;
+    mp->offset -= mp->offset % align;                           /* alignPad */
+    mp->size = (mp->size + hw - 1) & ~(hw - 1);
+    if (!force) { if (align < hw) align = hw; if (align < compPage()) align = compPage(); }
+    if (sayRm() > 1 || (sayRm() && (mp->offset % align || mp->offset != va)))
+        printf("model: RM %s 0x%llx +0x%llx: 0x%llx +0x%llx, alignment 0x%llx\n", mp->offset % align ? "refuses" : "reserves", va, size, mp->offset, mp->size, align);
+    return mp->offset % align != 0;
+}
+
 static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
 {
+    NvU64 pages = 0;
     NvHandle c = o->params.alloc.hRoot, h = o->params.alloc.hObjectNew, parent = o->params.alloc.hObjectParent;
     NvU32 cls = o->params.alloc.hClass;
     void *p = NvP64_VALUE(o->params.alloc.pAllocParms);
@@ -247,15 +278,13 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
     if (cls == NV50_MEMORY_VIRTUAL) {
         CHECK(find(c, mp->hVASpace));
         if ((mp->offset | mp->size) & 4095 || !mp->size || mp->offset < VA_BASE) return NV_ERR_INVALID_ARGUMENT;
-        /* with the default page size RM rounds the size up to a big page and refuses an address that is not aligned to one
-         * (gvaspaceFillAllocParams, eheapAlloc) */
-        if (FLD_TEST_DRF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT, mp->attr)) {
-            if (mp->offset & 0xffff) return NV_ERR_INSUFFICIENT_RESOURCES;
-            mp->size = (mp->size + 0xffff) & ~0xffffull;
-        }
+        if (reserveVa(mp, &pages)) return NV_ERR_INSUFFICIENT_RESOURCES;
         for (int i = 0; i < NOBJ; i++)
             if (objs[i].h && objs[i].client == c && objs[i].size && objs[i].va < mp->offset + mp->size &&
-                mp->offset < objs[i].va + objs[i].size) return NV_ERR_INSUFFICIENT_RESOURCES;
+                mp->offset < objs[i].va + objs[i].size) {
+                if (sayRm()) printf("model: RM refuses 0x%llx +0x%llx: taken by 0x%llx +0x%llx\n", mp->offset, mp->size, objs[i].va, objs[i].size);
+                return NV_ERR_INSUFFICIENT_RESOURCES;
+            }
     }
     if (cls == CHAN_CLASS) {
         NV_CHANNEL_ALLOC_PARAMS *cp = p;
@@ -272,7 +301,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
     }
     if ((cls & 0xff) == 0xb5) CHECK(((NVB0B5_ALLOCATION_PARAMETERS *)p)->engineType == PARTNER || model_fail_op);
     if (!(x = add(c, h, parent, cls, m))) return NV_ERR_NO_MEMORY;
-    if (cls == NV50_MEMORY_VIRTUAL) { x->va = mp->offset; x->size = mp->size; x->sparse = !!(mp->flags & NVOS32_ALLOC_FLAGS_SPARSE); x->small = FLD_TEST_DRF(OS32, _ATTR, _PAGE_SIZE, _4KB, mp->attr); }
+    if (cls == NV50_MEMORY_VIRTUAL) { x->va = mp->offset; x->size = mp->size; x->sparse = !!(mp->flags & NVOS32_ALLOC_FLAGS_SPARSE); x->pages = pages; }
     return 0;
 }
 
@@ -327,17 +356,24 @@ static NvU32 mapDma(nvidia_kernel_rmapi_ops_t *o)
     CHECK(v && v->size && x && x->mem);
     if (!v || !x) return NV_ERR_INVALID_OBJECT_HANDLE;
     CHECK(va >= v->va && va + size <= v->va + v->size && off + size <= mems[x->mem].size);
-    {   /* the page size as dmaAllocMapping_GM107 chooses it: whole pages are mapped, so the address and the offset must agree inside
-         * a page, and the range rounded to pages must stay inside what is reserved */
-        NvU64 phys = !mems[x->mem].vram ? 4096 : mems[x->mem].size >= 1u << 21 ? 1u << 21 : 65536, ps;
+    {   /* the page size as dmaAllocMapping_GM107 chooses it (isPageSizeCompatibleWithVA). RM maps whole pages, and puts the page that holds
+         * the offset at the page that holds the address */
+        NvU64 phys = !mems[x->mem].vram ? 4096 : mems[x->mem].size >= 1u << 21 ? 1u << 21 : 65536, ps, most = v->pages, lo, hi;
+        while (most & (most - 1)) most &= most - 1;        /* the largest page of the reservation */
         switch (DRF_VAL(OS46, _FLAGS, _PAGE_SIZE, o->params.mapMemoryDma.flags)) {
         case NVOS46_FLAGS_PAGE_SIZE_4KB: ps = 4096; break;
         case NVOS46_FLAGS_PAGE_SIZE_BIG: ps = 65536; break;
-        default: ps = !(va % phys) || va % phys == off % phys ? phys : v->small ? 4096 : 65536;
+        default: ps = !(va % phys) || va % phys == off % phys ? phys : most < phys ? most : phys;
         }
         if (ps > phys) ps = phys;
-        CHECK(va % ps == 0 && off % ps == 0 && va + ((size + ps - 1) & ~(ps - 1)) <= v->va + v->size);
-        CHECK(!v->small || ps == 4096);       /* only the tables for small pages are there */
+        lo = va & ~(ps - 1); hi = lo + ((off % ps + size + ps - 1) & ~(ps - 1));
+        if ((va != lo && va % ps != off % ps) || lo < v->va || hi > v->va + v->size) {
+            if (sayRm()) printf("model: RM refuses to map 0x%llx +0x%llx from 0x%llx in pages of 0x%llx\n", va, size, off, ps);
+            return NV_ERR_INVALID_OFFSET;
+        }
+        CHECK(va % ps == off % ps);             /* otherwise the GPU finds other memory at this address */
+        CHECK(v->pages & ps);                   /* RM made tables for these page sizes only */
+        CHECK(!v->sparse || (lo == va && hi == va + size));     /* more than asked for would fill in what has to read as zeros */
     }
     for (i = 0; i < NOBJ; i++) {
         if (!dmas[i].size) { if (slot < 0) slot = i; continue; }

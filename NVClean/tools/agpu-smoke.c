@@ -4,7 +4,7 @@
  * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--console]
+ *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--ranges] [--console]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1); with --engines also that a second program starts
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
@@ -695,6 +695,39 @@ static int smallPages(const struct bo *sys, const struct bo *vid, int32_t ch, ui
 #undef SAME
 }
 
+/* --ranges: which addresses, sizes and offsets the driver and RM take. Only tells: the model of RM (tools/rmmodel.h) with the same driver
+ * has to give the same lines, or it is wrong about RM. Binds only, the GPU uses none of them */
+static int tellRanges;
+static void ranges(void)
+{
+    enum { SYS = 1, VID = 2, KEEP = 4 };
+    const uint64_t K = 1024, M = 1 << 20, R = 0x78000000ull;
+    const struct { const char *name; int what; uint64_t va, off, size; } t[] = {
+        { "64K at 64K", SYS, 64 * K, 0, 64 * K }, { "64K at 128K", SYS, 128 * K, 0, 64 * K }, { "4K at 0", SYS, 0, 0, 4 * K },
+        { "4K at 4K", SYS | KEEP, 4 * K, 0, 4 * K }, { "4K at 8K, beside it", SYS, 8 * K, 0, 4 * K }, { "4K at 64K, the next 64K", SYS, 64 * K, 0, 4 * K },
+        { "68K at 1M", SYS | KEEP, M, 0, 68 * K }, { "64K at 1M+128K, after it", SYS, M + 128 * K, 0, 64 * K }, { "4K at 1M+68K, after it", SYS, M + 68 * K, 0, 4 * K },
+        { "2M at 4M", SYS, 4 * M, 0, 2 * M }, { "2M at 4M+64K", SYS, 4 * M + 64 * K, 0, 2 * M }, { "2M-64K at 4M+64K", SYS, 4 * M + 64 * K, 0, 2 * M - 64 * K },
+        { "2M+64K at 8M", SYS | KEEP, 8 * M, 0, 2 * M + 64 * K }, { "64K at 10M+128K, after it", SYS, 10 * M + 128 * K, 0, 64 * K },
+        { "video 2M at 12M", VID, 12 * M, 0, 2 * M }, { "video 2M at 12M+64K", VID, 12 * M + 64 * K, 0, 2 * M }, { "video 2M at 12M from 64K", VID, 12 * M, 64 * K, 2 * M },
+        { "video 64K at 12M from 64K", VID, 12 * M, 64 * K, 64 * K }, { "video 64K at 12M+64K from 64K", VID, 12 * M + 64 * K, 64 * K, 64 * K },
+        { "video 4K at 12M+4K from 8K", VID, 12 * M + 4 * K, 8 * K, 4 * K } };
+    enum { N = sizeof t / sizeof t[0] };
+    uint32_t r[N], i, n, e, took = 0;
+    struct bo a, b;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    e = boNew(&a, AGPU_BO_DOMAIN_GART, 4 * M) | boNew(&b, AGPU_BO_DOMAIN_VRAM, 4 * M);
+    for (n = 0; !e && n < N; n++) {
+        r[n] = bind(AGPU_VM_BIND_OP_MAP, 0, t[n].what & VID ? b.i.handle : a.i.handle, R + t[n].va, t[n].off, t[n].size);
+        say("     range: %-30s 0x%08x", t[n].name, r[n]);
+        took += !r[n];
+        if (!r[n] && !(t[n].what & KEEP)) e |= bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, R + t[n].va, 0, t[n].size);
+    }
+    for (i = 0; i < n; i++) if (!r[i] && t[i].what & KEEP) e |= bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, R + t[i].va, 0, t[i].size);
+    if (a.i.handle) e |= in1(AGPU_BO_CLOSE, a.i.handle);
+    if (b.i.handle) e |= in1(AGPU_BO_CLOSE, b.i.handle);
+    step(!e, "ranges", "%u of %u taken, making and clearing up 0x%x", took, n, e);
+}
+
 static void gpu(int more, int fault)
 {
     static uint64_t lat[200];
@@ -781,7 +814,8 @@ static void gpu(int more, int fault)
         go = !r && !r2;
         step(go && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
     } else skip("copy from video", go ? "video memory not bound" : "no working channel");
-    if (go && vidOn) go = smallPages(&sys, &vid, ch, s);
+    if (go && vidOn && tellRanges) ranges();
+    else if (go && vidOn) go = smallPages(&sys, &vid, ch, s);
     else skip("4 KiB steps", go ? "video memory not bound" : "no working channel");
     /* unbacked sparse pages read as zero */
     if (go && sparseOn) {
@@ -902,9 +936,10 @@ int main(int argc, char **argv)
             want = parts[k].steps; more = 1; i++;
         }
         else if (!strcmp(argv[i], "--fault")) fault = 1;
+        else if (!strcmp(argv[i], "--ranges")) tellRanges = 1;
         else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
         else if (!strcmp(argv[i], "--worker")) return worker();
-        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--console]\n"); return 2; }
+        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--ranges] [--console]\n"); return 2; }
     }
     if (!(svc = service(&abi, 1))) { printf("no GPU with this interface is up\n"); return 2; }
     r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C);

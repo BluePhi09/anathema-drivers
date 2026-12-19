@@ -427,17 +427,18 @@ static void limits(bool strict, bool hang)
     // sizes and addresses that don't fit RM's page sizes of 64 KiB and 2 MiB (the model checks RM's choice of the page size)
     if (strict) {
         const uint64_t at = 0x7200000000ull, K4 = 4096, K64 = 65536, M2 = 2 << 20;
-        uint32_t *none, big = boNew(AGPU_BO_DOMAIN_VRAM, M2, &none), map = AGPU_VM_BIND_OP_MAP, unmap = AGPU_VM_BIND_OP_UNMAP, sparse = AGPU_VM_BIND_SPARSE;
+        uint32_t *none, big = boNew(AGPU_BO_DOMAIN_VRAM, M2, &none), wide = boNew(AGPU_BO_DOMAIN_GART, M2, &none), map = AGPU_VM_BIND_OP_MAP, unmap = AGPU_VM_BIND_OP_UNMAP, sparse = AGPU_VM_BIND_SPARSE;
         agpu_vm_bind_op in[] = { { map, 0, big, 0, at, 0, M2 }, { map, 0, big, 0, at + M2, 0, K64 }, { map, 0, big, 0, at + M2 + K64, K64, K64 }, { map, 0, big, 0, at + 2 * M2, K64, M2 / 2 },
                                  { map, 0, big, 0, at + 3 * M2, K4, K64 }, { map, 0, big, 0, at + 4 * M2 - K4, 0, K4 }, { map, 0, hSys, 0, at + 4 * M2, 0, K4 }, { map, 0, hSys, 0, at + 4 * M2 + K4, K4, K64 },
                                  { map, sparse, 0, 0, at + 5 * M2 + K4, 0, M2 }, { map, 0, big, 0, at + 5 * M2 + K64, 0, K64 }, { map, 0, hSys, 0, at + 5 * M2 + K4, 0, K4 },
-                                 { map, sparse, 0, 0, at + 7 * M2, 0, M2 }, { map, 0, big, 0, at + 7 * M2 + K4, K4, K4 }, { map, 0, big, 0, at + 7 * M2 + K64, K64, K64 } };
+                                 { map, sparse, 0, 0, at + 7 * M2, 0, M2 }, { map, 0, big, 0, at + 7 * M2 + K4, K4, K4 }, { map, 0, big, 0, at + 7 * M2 + K64, K64, K64 },
+                                 { map, 0, wide, 0, at + 9 * M2 + K64, 0, M2 }, { map, 0, big, 0, at + 11 * M2 + K64, 0, M2 }, { map, 0, big, 0, at + 12 * M2 + K64, 0, K64 },
+                                 { map, sparse, 0, 0, at + 13 * M2 + K64, 0, M2 }, { map, 0, big, 0, at + 13 * M2 + 2 * K64, K64, K64 } };
         const uint32_t n = sizeof in / sizeof in[0];
-        OK(big);
+        OK(big && wide);
         for (uint32_t i = 0; i < n; i++) CHECK(!bindOps(&in[i], 1));
         for (uint32_t i = n; i-- > 0;) { in[i].op = unmap; in[i].handle = 0; in[i].bo_offset = 0; CHECK(!bindOps(&in[i], 1)); }
-        const uint64_t h = big;
-        CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+        for (const uint64_t h : { big, wide }) CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
     }
 
     // as many bindings as one call takes, waiting for and signalling as many syncs: pages of the buffer come and go
