@@ -12,6 +12,53 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
    dep_libdrm = dependency(
      'libdrm', version : '>=' + _drm_ver,
      required : with_dri2 or with_dri or with_gbm,
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -298,6 +298,7 @@
+   cpp_args : [radv_flags, cpp_msvc_compat_args],
+   link_args : [
+     ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
++    host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup', '-Wl,-framework,CoreGraphics', '-Wl,-framework,Foundation'] : [],
+   ],
+   link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+--- a/src/amd/addrlib/inc/addrtypes.h
++++ b/src/amd/addrlib/inc/addrtypes.h
+@@ -15,7 +15,7 @@
+ #ifndef __ADDR_TYPES_H__
+ #define __ADDR_TYPES_H__
+ 
+-#if defined(__APPLE__) && !defined(HAVE_TSERVER)
++#if 0 /* AnathemaRadeon: addrExtDef.h is Apple\'s; the plain definitions below do */
+ // External definitions header maintained by Apple driver team, but not for diag team under Mac.
+ // Helps address compilation issues & reduces code covered by NDA
+ #include "addrExtDef.h"
+@@ -44,6 +44,7 @@
+ #endif
+ 
+ #include <stdarg.h> // va_list...etc need this header
++#include <string.h> // memset, memcpy: Apple\'s header brought them
+ 
+ #endif // defined (__APPLE__) && !defined(HAVE_TSERVER)
+ 
+@@ -642,7 +643,7 @@
+ //
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-#if !defined(__APPLE__) || defined(HAVE_TSERVER)
++#if 1 /* AnathemaRadeon: see above */
+ 
+ #ifndef BOOL_32        // no bool type in C
+ /// @brief Boolean type, since none is defined in C
+@@ -718,7 +719,7 @@
+ #define UINT_64  unsigned long long OR unsigned __int64
+ #endif
+ 
+-#endif // #if !defined(__APPLE__) || defined(HAVE_TSERVER)
++#endif // #if 1 /* AnathemaRadeon: see above */
+ 
+ //  ADDR64X is used to print addresses in hex form on both Windows and Linux
+ //
 --- a/src/util/os_drm.h
 +++ b/src/util/os_drm.h
 @@ -17,6 +17,9 @@
@@ -95,18 +142,13 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
  }
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -14,9 +14,26 @@
- #include "vulkan/vulkan_core.h"
- 
- #ifdef MAJOR_IN_SYSMACROS
-+#ifdef __APPLE__
-+#include <sys/types.h>
-+#include <andrm.h>
-+#else
+@@ -17,6 +17,20 @@
  #include <sys/sysmacros.h>
  #endif
  
 +#ifdef __APPLE__
++#include <sys/types.h>
++#include <andrm.h>
 +#define RADV_DRM_OPEN(path) (!strcmp(path, ANDRM_RENDER_NODE) ? andrm_open() : -1)
 +#define RADV_DRM_DUP(fd) andrm_dup(fd)
 +#define RADV_DRM_CLOSE(fd) andrm_close(fd)
@@ -117,12 +159,11 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
 +#define RADV_DRM_CLOSE(fd) close(fd)
 +#define UTIL_APPLE 0
 +#endif
-+#endif
 +
  #include "vk_drm_syncobj.h"
  #include "vk_log.h"
  #include "vk_shader_module.h"
-@@ -2534,9 +2551,9 @@
+@@ -2534,9 +2548,9 @@
     disk_cache_destroy(pdev->vk.disk_cache);
     disk_cache_destroy(pdev->disk_cache_meta);
     if (pdev->wsi_master_fd != -1)
@@ -134,7 +175,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
     simple_mtx_destroy(&pdev->drm_device_mtx);
  #ifndef _WIN32
     if (pdev->drm_device)
-@@ -2609,14 +2626,14 @@
+@@ -2609,14 +2623,14 @@
     enum radv_drm_device_type drm_device_type;
     drmVersionPtr version;
  
@@ -151,7 +192,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
  
        return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                         "Could not get the kernel driver version for device %s: %m", path);
-@@ -2627,7 +2644,7 @@
+@@ -2627,7 +2641,7 @@
  #ifdef HAVE_AMDGPU_VIRTIO
        if (debug_get_bool_option("AMD_FORCE_VPIPE", false)) {
           drm_device_type = RADV_DRM_DEVICE_AMDGPU_VPIPE;
@@ -160,7 +201,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
           fd = -1;
        }
  #endif
-@@ -2639,7 +2656,7 @@
+@@ -2639,7 +2653,7 @@
  #endif
     {
        drmFreeVersion(version);
@@ -169,7 +210,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
  
        return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Device '%s' is not using the AMDGPU kernel driver: %m",
                         path);
-@@ -2718,13 +2735,13 @@
+@@ -2718,13 +2732,13 @@
  
           if (drm_ioctl_write(pdev->wsi_master_fd, DRM_AMDGPU_INFO, &request, sizeof(struct drm_amdgpu_info)) < 0 ||
               !accel_working) {
@@ -185,7 +226,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
     }
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
-@@ -2881,7 +2898,10 @@
+@@ -2881,7 +2895,10 @@
     }
     pdev->primary_devid = primary_stat.st_rdev;
  
@@ -197,7 +238,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
         stat(drm_device->nodes[DRM_NODE_RENDER], &render_stat) != 0) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "failed to stat DRM render node %s",
                           drm_device->nodes[DRM_NODE_RENDER]);
-@@ -2944,7 +2964,7 @@
+@@ -2944,7 +2961,7 @@
     *pdev_out = pdev;
  
     if (fd != -1)
@@ -206,7 +247,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
     fd = -1;
  
     return VK_SUCCESS;
-@@ -2953,7 +2973,7 @@
+@@ -2953,7 +2970,7 @@
     radv_physical_device_destroy(&pdev->vk);
  fail_fd:
     if (fd != -1)
@@ -215,7 +256,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
     return result;
  #endif
  }
-@@ -3242,7 +3262,7 @@
+@@ -3242,7 +3259,7 @@
  
        const char *path = drm_device->nodes[DRM_NODE_RENDER];
  
@@ -224,7 +265,7 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
        drmFreeDevice(&drm_device);
        if (fd < 0)
           return;
-@@ -3253,7 +3273,7 @@
+@@ -3253,7 +3270,7 @@
  
     r = ac_drm_device_initialize(fd, is_virtio, &drm_major, &drm_minor, &dev);
     if (fd != -1)

@@ -3,11 +3,13 @@
 # cross-built on Linux: libdrm and libdrm_amdgpu with user/andrm.c standing for /dev/dri (patches/libdrm-anathema.patch), then
 # Mesa (patches/mesa-radv-anathema.patch). Sources are fetched at pinned versions and checked; nothing of theirs is committed.
 #   usage: SDK=path user/build-radv.sh
-#   SDK   a whole macOS SDK (userland headers and .tbd stubs): tools/m27/kext/fetch_kernel_headers.py --full
+#   SDK   a whole macOS SDK (userland headers and .tbd stubs): tools/m27/kext/fetch_kernel_headers.py --full. Its .tbd files
+#         are edited in place when the linker cannot read them (tbd_for_lld.py)
 #   OUT   work and output directory (default ~/m27/radv)
 #   needs: clang/lld/llvm-ar 17+, meson >= 1.4, ninja, pkg-config, python3 with mako, yaml and packaging, glslangValidator >= 12.2
 #   output: $OUT/anathema-radv-macos-x86_64.tar.gz (unpack at / as root)
-# Not built yet: the patches apply and user/andrm.c passes tests/andrm_test.c, nothing more.
+# Built with LLVM 22 and the macOS 27.3 SDK; never run: no program has used it yet. The Vulkan loader is not part of it
+# (tools/m27/virtio3d/build-vulkan.sh builds one).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 SDK=${SDK:?set SDK to a whole macOS SDK}
@@ -17,10 +19,12 @@ PREFIX=/Library/Anathema/Vulkan
 MESA=26.3.1 DRM=2.4.134
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
-for t in clang clang++ llvm-ar llvm-strip llvm-install-name-tool meson ninja pkg-config python3 glslangValidator curl sha256sum; do
+for t in clang clang++ llvm-ar llvm-strip llvm-objdump llvm-install-name-tool meson ninja pkg-config python3 glslangValidator curl sha256sum; do
 	command -v $t >/dev/null || die "missing tool: $t"
 done
 [ -f "$SDK/usr/lib/libSystem.tbd" ] && [ -f "$SDK/usr/include/stdio.h" ] || die "$SDK is not a whole macOS SDK"
+# the 27.3 SDK's stubs name a CPU the linker does not know
+if grep -q 'arm64e\.x1-' "$SDK/usr/lib/libSystem.tbd"; then python3 "$here/tbd_for_lld.py" "$SDK"; fi
 python3 -c 'import mako, yaml, packaging' || die "python3 needs mako, yaml and packaging (Mesa's generators)"
 mkdir -p "$OUT/dl" "$OUT/src" "$OUT/build"
 
@@ -93,6 +97,23 @@ DESTDIR="$STAGE" meson install -C "$B/mesa" --no-rebuild >>"$B/mesa-build.log" 2
 
 log "package"
 [ -f "$STAGE$PREFIX/lib/libvulkan_radeon.dylib" ] || die "no libvulkan_radeon.dylib came out"
+# meson leaves @rpath names and this machine's build path in them: give every library its installed path instead
+L=$STAGE$PREFIX/lib
+for d in "$L"/*.dylib; do
+	[ -L "$d" ] && continue
+	args=(-id "$PREFIX/lib/$(basename "$d")")
+	for dep in $(llvm-objdump --macho --dylibs-used "$d" | awk '$1 ~ /^@rpath\// { print $1 }'); do
+		args+=(-change "$dep" "$PREFIX/lib/${dep#@rpath/}")
+	done
+	for r in $(llvm-objdump --macho --private-headers "$d" | awk '$1 == "cmd" { c = $2 } c == "LC_RPATH" && $1 == "path" { print $2 }'); do
+		args+=(-delete_rpath "$r")
+	done
+	llvm-install-name-tool "${args[@]}" "$d"
+	! llvm-objdump --macho --dylibs-used "$d" | tail -n +2 | grep -q @rpath || die "$(basename "$d") still uses @rpath"
+done
+# where the Vulkan loader looks
+mkdir -p "$STAGE/usr/local/share/vulkan/icd.d"
+cp "$STAGE$PREFIX/share/vulkan/icd.d/radeon_icd.x86_64.json" "$STAGE/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --exclude='*.pc' --exclude=include \
 	-czf "$OUT/anathema-radv-macos-x86_64.tar.gz" .
 log "done: $OUT/anathema-radv-macos-x86_64.tar.gz"
