@@ -38,7 +38,7 @@ void NV_API_CALL nvc_rm_user_op(void *ops_cmd)
         case NV04_UNMAP_MEMORY_DMA: Nv04UnmapMemoryDmaWithSecInfo(&ops->params.unmapMemoryDma, sec); break;
         case NV04_DUP_OBJECT:       Nv04DupObjectWithSecInfo(&ops->params.dupObject, sec); break;
         default:
-            /* CPU mappings go through rm_kernel_rmapi_op: they are the kernel's own (the user client maps them on) */
+            /* no NV04_MAP_MEMORY: on a user client RM prepares an mmap; accel.c maps on a kernel client (kMap) */
             break;
     }
 }

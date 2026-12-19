@@ -15,8 +15,9 @@
  * the subdevice, NV2080_NOTIFIERS_FIFO_EVENT_MTHD, as RM's own scrubber does: mem_utils.c). A channel RM kills is
  * seen in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier).
  *
- * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Nothing here has run
- * on a card yet.
+ * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Run on a card so far
+ * (GB206, docs/VFIO-TESTPLAN.md): connections, the VA space, system memory buffers. Not yet: video memory seen by the
+ * CPU, bindings, channels. tools/accelcheck.c checks the CPU mappings against a model of RM's rules.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -66,17 +67,21 @@ typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
 
 struct nvc_accel_conn {
     NvHandle hClient, hDevice, hSubdevice, hVASpace;
+    NvHandle hKern;                     /* the kernel's client for CPU mappings (kMap), with K_DEVICE and K_SUBDEVICE */
     volatile NvU32 nextHandle;
     NvU64 kva, kvaSize, kvaUsed;        /* the kernel-managed VA range (VM_INIT) and what channels took of it */
     vmap *maps; NvU32 nmaps, mapCap;
     sparse_t *sparses; NvU32 nsparse, sparseCap;
 };
 
+/* a kernel mapping of a connection's memory: the duplicate it was made through, and its address */
+typedef struct kmapping { NvHandle hDup, hDev; void *va; } kmapping;
+
 struct nvc_accel_bo {
     NvHandle hMem;
     NvU64 size;
     int vram;
-    void *kva;                          /* the BAR1 kernel mapping (VRAM, made on first CPU map) */
+    kmapping map;                       /* the BAR1 kernel mapping (VRAM, made on first CPU map) */
     NvU64 bar1Phys;
     nvc_pagelist pages;                 /* system memory: the user client's pages */
 };
@@ -85,6 +90,7 @@ struct nvc_accel_chan {
     nvc_accel_conn *c;
     NvHandle hChan, hMem, hErr, hVirt, hObj[8];
     NvU32 nobj;
+    kmapping memMap, errMap;
     NvU8 *cpu;                          /* kernel mapping of the block */
     NvU64 gpu;                          /* its GPU VA */
     NvU32 put;                          /* next GPFIFO entry */
@@ -124,32 +130,66 @@ static NvU32 kAlloc(NvHandle client, NvHandle parent, NvHandle h, NvU32 cls, voi
     return o.params.alloc.status;
 }
 
-/* The event lives in a kernel RM client of its own, made once (kernel privilege is right here: it is the kernel's). */
-static void eventInit(void)
+static NvU32 kControl(NvHandle client, NvHandle h, NvU32 cmd, void *params, NvU32 size)
 {
-    nvc_dev *d = nvc_the_dev;
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_CONTROL;
+    o.params.control.hClient = client;
+    o.params.control.hObject = h;
+    o.params.control.cmd = cmd;
+    o.params.control.params = NV_PTR_TO_NvP64(params);
+    o.params.control.paramsSize = size;
+    rm_kernel_rmapi_op(NULL, &o);
+    return o.params.control.status;
+}
+
+static void kFree(NvHandle client, NvHandle parent, NvHandle h)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV01_FREE;
+    o.params.free.hRoot = client;
+    o.params.free.hObjectParent = parent;
+    o.params.free.hObjectOld = h;
+    rm_kernel_rmapi_op(NULL, &o);
+}
+
+/* A kernel-privilege RM client with the card's device and subdevice. 0 and an error line if RM refuses. */
+#define K_DEVICE    0x4e450001u
+#define K_SUBDEVICE 0x4e450002u
+static NvHandle kClient(const char *what)
+{
     NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS id;
     NV0080_ALLOC_PARAMETERS dev;
     NV2080_ALLOC_PARAMETERS sub;
+    NvHandle c = 0;
+    NvU32 st = kAlloc(0, 0, 0, NV01_ROOT, &c);
+    if (st || !c) { mk_log("accel: no RM client for %s: 0x%x", what, st); return 0; }
+    mk_memset(&id, 0, sizeof(id));
+    mk_memset(&dev, 0, sizeof(dev));
+    mk_memset(&sub, 0, sizeof(sub));
+    id.gpuId = nvc_the_dev->nv.gpu_id;
+    dev.hClientShare = c;
+    if (!(st = kControl(c, c, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof(id)))) {
+        dev.deviceId = id.deviceInstance;
+        if (!(st = kAlloc(c, c, K_DEVICE, NV01_DEVICE_0, &dev)) &&
+            !(st = kAlloc(c, K_DEVICE, K_SUBDEVICE, NV20_SUBDEVICE_0, &sub))) return c;
+    }
+    mk_log("accel: no device for %s: 0x%x", what, st);
+    kFree(c, 0, c);
+    return 0;
+}
+
+/* The event lives in a kernel RM client of its own, made once (kernel privilege is right here: it is the kernel's). */
+static void eventInit(void)
+{
     NV0005_ALLOC_PARAMETERS ev;
     NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS set;
-    nvidia_kernel_rmapi_ops_t o;
-    const NvHandle hDev = 0x4e450001, hSub = 0x4e450002, hEv = 0x4e450003;
-    NvHandle c = 0;
-    if (evClient || !d) return;
-    if (kAlloc(0, 0, 0, NV01_ROOT, &c) || !c) return;
-    mk_memset(&id, 0, sizeof(id));
-    id.gpuId = d->nv.gpu_id;
-    mk_memset(&o, 0, sizeof(o));
-    o.op = NV04_CONTROL;
-    o.params.control.hClient = c; o.params.control.hObject = c;
-    o.params.control.cmd = NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2;
-    o.params.control.params = NV_PTR_TO_NvP64(&id); o.params.control.paramsSize = sizeof(id);
-    rm_kernel_rmapi_op(NULL, &o);
-    mk_memset(&dev, 0, sizeof(dev));
-    dev.deviceId = id.deviceInstance;
-    dev.hClientShare = c;
-    mk_memset(&sub, 0, sizeof(sub));
+    const NvHandle hEv = 0x4e450003;
+    NvHandle c;
+    NvU32 st;
+    if (evClient || !nvc_the_dev || !(c = kClient("the completion event"))) return;
     evCallback.func = nonstall;
     evCallback.arg = NULL;
     mk_memset(&ev, 0, sizeof(ev));
@@ -160,22 +200,13 @@ static void eventInit(void)
     mk_memset(&set, 0, sizeof(set));
     set.event = NV2080_NOTIFIERS_FIFO_EVENT_MTHD;
     set.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
-    if (o.params.control.status || kAlloc(c, c, hDev, NV01_DEVICE_0, &dev) || kAlloc(c, hDev, hSub, NV20_SUBDEVICE_0, &sub) ||
-        kAlloc(c, hSub, hEv, NV01_EVENT_KERNEL_CALLBACK_EX, &ev)) {
-        mk_log("accel: no completion event: completions are polled");
-        mk_memset(&o, 0, sizeof(o));
-        o.op = NV01_FREE;
-        o.params.free.hRoot = c; o.params.free.hObjectOld = c;
-        rm_kernel_rmapi_op(NULL, &o);
+    if ((st = kAlloc(c, K_SUBDEVICE, hEv, NV01_EVENT_KERNEL_CALLBACK_EX, &ev))) {
+        mk_log("accel: no completion event (0x%x): completions are polled", st);
+        kFree(c, 0, c);
         return;
     }
-    mk_memset(&o, 0, sizeof(o));
-    o.op = NV04_CONTROL;
-    o.params.control.hClient = c; o.params.control.hObject = hSub;
-    o.params.control.cmd = NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION;
-    o.params.control.params = NV_PTR_TO_NvP64(&set); o.params.control.paramsSize = sizeof(set);
-    rm_kernel_rmapi_op(NULL, &o);
-    if (o.params.control.status) mk_log("accel: completion event not armed (0x%x): completions are polled", o.params.control.status);
+    if ((st = kControl(c, K_SUBDEVICE, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &set, sizeof(set))))
+        mk_log("accel: completion event not armed (0x%x): completions are polled", st);
     evClient = c;
 }
 
@@ -208,6 +239,7 @@ static NvU32 uControl(nvc_accel_conn *c, NvHandle h, NvU32 cmd, void *params, Nv
     o.params.control.params = NV_PTR_TO_NvP64(params);
     o.params.control.paramsSize = size;
     nvc_rm_user_op(&o);
+    if (o.params.control.status) mk_log("accel: control 0x%x -> 0x%x", cmd, o.params.control.status);
     return o.params.control.status;
 }
 
@@ -223,30 +255,62 @@ static void uFree(nvc_accel_conn *c, NvHandle parent, NvHandle h)
     nvc_rm_user_op(&o);
 }
 
-/* CPU mappings are the kernel's own: the kernel RMAPI, on the connection's client */
-static void *kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size)
+/* A kernel CPU mapping of the connection's memory. Not on the connection's client: what RM makes of NV04_MAP_MEMORY
+ * follows the privilege the client was made with, not the caller's (serverMap_Prologue, rmclientGetCachedPrivilege). On
+ * a user's client it prepares a Linux mmap instead: it returns the bus address as if it were a pointer (video memory)
+ * or fails (system memory). So the memory is duplicated into the connection's kernel client, which RM lets a kernel
+ * client do, and mapped there. The duplicate keeps the memory alive until kUnmap. */
+static NvU32 kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size, const char *what, kmapping *m)
 {
     nvidia_kernel_rmapi_ops_t o;
+    NvHandle dup = newHandle(c);
+    NvU32 st;
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_DUP_OBJECT;
+    o.params.dupObject.hClient = c->hKern;
+    o.params.dupObject.hParent = K_DEVICE;
+    o.params.dupObject.hObject = dup;
+    o.params.dupObject.hClientSrc = c->hClient;
+    o.params.dupObject.hObjectSrc = hMem;
+    rm_kernel_rmapi_op(NULL, &o);
+    if ((st = o.params.dupObject.status)) {
+        mk_log("accel: CPU mapping of %s: duplicate -> 0x%x", what, st);
+        return st;
+    }
     mk_memset(&o, 0, sizeof(o));
     o.op = NV04_MAP_MEMORY;
-    o.params.mapMemory.hClient = c->hClient;
+    o.params.mapMemory.hClient = c->hKern;
     o.params.mapMemory.hDevice = hDev;
-    o.params.mapMemory.hMemory = hMem;
+    o.params.mapMemory.hMemory = dup;
     o.params.mapMemory.length = size;
     rm_kernel_rmapi_op(NULL, &o);
-    return o.params.mapMemory.status ? NULL : NvP64_VALUE(o.params.mapMemory.pLinearAddress);
+    st = o.params.mapMemory.status;
+    if (!st && !NvP64_VALUE(o.params.mapMemory.pLinearAddress)) st = NV_ERR_INVALID_ADDRESS;
+    if (st) {
+        mk_log("accel: CPU mapping of %s, 0x%llx bytes: map -> 0x%x", what, (unsigned long long)size, st);
+        kFree(c->hKern, K_DEVICE, dup);
+        return st;
+    }
+    m->hDup = dup;
+    m->hDev = hDev;
+    m->va = NvP64_VALUE(o.params.mapMemory.pLinearAddress);
+    return 0;
 }
 
-static void kUnmap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, void *va)
+static void kUnmap(nvc_accel_conn *c, kmapping *m)
 {
     nvidia_kernel_rmapi_ops_t o;
+    if (!m->va) return;
     mk_memset(&o, 0, sizeof(o));
     o.op = NV04_UNMAP_MEMORY;
-    o.params.unmapMemory.hClient = c->hClient;
-    o.params.unmapMemory.hDevice = hDev;
-    o.params.unmapMemory.hMemory = hMem;
-    o.params.unmapMemory.pLinearAddress = NV_PTR_TO_NvP64(va);
+    o.params.unmapMemory.hClient = c->hKern;
+    o.params.unmapMemory.hDevice = m->hDev;
+    o.params.unmapMemory.hMemory = m->hDup;
+    o.params.unmapMemory.pLinearAddress = NV_PTR_TO_NvP64(m->va);
     rm_kernel_rmapi_op(NULL, &o);
+    if (o.params.unmapMemory.status) mk_log("accel: CPU unmap -> 0x%x", o.params.unmapMemory.status);
+    kFree(c->hKern, K_DEVICE, m->hDup);
+    mk_memset(m, 0, sizeof(*m));
 }
 
 static int status_err(NvU32 st)
@@ -482,7 +546,8 @@ int nvc_accel_open(nvc_accel_conn **out)
     if (uControl(c, c->hClient, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof(id)) ||
         (dev.deviceId = id.deviceInstance, dev.hClientShare = c->hClient,
          uAlloc(c, c->hClient, c->hDevice, NV01_DEVICE_0, &dev)) ||
-        uAlloc(c, c->hDevice, c->hSubdevice, NV20_SUBDEVICE_0, &sub)) {
+        uAlloc(c, c->hDevice, c->hSubdevice, NV20_SUBDEVICE_0, &sub) ||
+        !(c->hKern = kClient("CPU mappings"))) {
         uFree(c, c->hClient, c->hClient);
         mk_free(c, sizeof(*c));
         return AGPU_EIO;
@@ -495,6 +560,7 @@ int nvc_accel_open(nvc_accel_conn **out)
 void nvc_accel_close(nvc_accel_conn *c)
 {
     if (!c) return;
+    kFree(c->hKern, 0, c->hKern);               /* the mappings first: they hold the memory */
     uFree(c, c->hClient, c->hClient);           /* RM frees everything under the client */
     if (c->maps) mk_free(c->maps, c->mapCap * sizeof(vmap));
     if (c->sparses) mk_free(c->sparses, c->sparseCap * sizeof(sparse_t));
@@ -574,11 +640,17 @@ int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t *phys, uint64
 {
     if (!b->vram) return AGPU_EINVAL;
     if (nvc_bar1_taken()) return AGPU_ENODEV;
-    if (!b->kva) {
-        b->kva = kMap(c, c->hSubdevice, b->hMem, b->size);
-        if (!b->kva) return AGPU_ENOSPC;         /* RM's BAR1 window is full */
-        b->bar1Phys = mk_mapped_phys(b->kva);
-        if (!b->bar1Phys) { kUnmap(c, c->hSubdevice, b->hMem, b->kva); b->kva = NULL; return AGPU_EIO; }
+    if (!b->map.va) {
+        NvU64 base = nvc_the_dev->desc.bar[1].phys, end = base + nvc_the_dev->desc.bar[1].size;
+        NvU32 st = kMap(c, K_SUBDEVICE, b->hMem, b->size, "video memory", &b->map);
+        if (st) return status_err(st);
+        b->bar1Phys = mk_mapped_phys(b->map.va);
+        /* this address goes to a user process: only ever a piece of the card's own window */
+        if (b->bar1Phys < base || b->bar1Phys + b->size > end) {
+            mk_log("accel: CPU mapping of video memory at 0x%llx, outside BAR1: refused", (unsigned long long)b->bar1Phys);
+            kUnmap(c, &b->map);
+            return AGPU_EIO;
+        }
     }
     *phys = b->bar1Phys;
     *size = b->size;
@@ -588,7 +660,7 @@ int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t *phys, uint64
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 {
     if (!b) return;
-    if (b->kva) kUnmap(c, c->hSubdevice, b->hMem, b->kva);
+    kUnmap(c, &b->map);
     uFree(c, c->hDevice, b->hMem);
     mk_free(b, sizeof(*b));
 }
@@ -763,8 +835,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     m.size = 0x1000;
     ch->hErr = newHandle(c);
     if (uAlloc(c, c->hDevice, ch->hErr, NV01_MEMORY_SYSTEM, &m)) goto fail;
-    ch->cpu = kMap(c, c->hDevice, ch->hMem, CHAN_BLOCK);
-    if (!ch->cpu) goto fail;
+    if (kMap(c, K_DEVICE, ch->hMem, CHAN_BLOCK, "a channel's block", &ch->memMap)) goto fail;
+    ch->cpu = ch->memMap.va;
     mk_memset(ch->cpu, 0, CHAN_BLOCK);
     ch->gpu = c->kva + c->kvaUsed;
     if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) goto fail;
@@ -781,7 +853,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     ch->hChan = newHandle(c);
     e = AGPU_EIO;
     if (uAlloc(c, c->hDevice, ch->hChan, nvc_r->chan_class, &cp)) { ch->hChan = 0; goto fail; }
-    ch->err = kMap(c, c->hDevice, ch->hErr, 0x1000);
+    if (kMap(c, K_DEVICE, ch->hErr, 0x1000, "a channel's error notifier", &ch->errMap)) goto fail;   /* errors unseen */
+    ch->err = ch->errMap.va;
 
     /* engine objects; the copy engine is the graphics runlist's partner (GRCE) */
     for (i = 0; i < n && i < 8; i++) {
@@ -831,8 +904,8 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     for (i = ch->nobj; i-- > 0;) uFree(c, ch->hChan, ch->hObj[i]);
     if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
     /* the block's GPU mapping and kernel VA stay reserved: the kernel range is not reused in version 1 */
-    if (ch->cpu) kUnmap(c, c->hDevice, ch->hMem, ch->cpu);
-    if (ch->err) kUnmap(c, c->hDevice, ch->hErr, (void *)ch->err);
+    kUnmap(c, &ch->memMap);
+    kUnmap(c, &ch->errMap);
     if (ch->hErr) uFree(c, c->hDevice, ch->hErr);
     mk_free(ch, sizeof(*ch));
 }
