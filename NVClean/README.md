@@ -73,6 +73,7 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
+| `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
 | `nvc_sync=N` | synchronous record writes: 0 never, 1 from the end of `rm_init_adapter` (default), 2 the whole start. During the display start each write also has the drive flush its cache |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |

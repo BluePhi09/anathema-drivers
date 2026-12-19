@@ -14,7 +14,8 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 | R1 | passed: Debian 13, kernel 6.12, NVIDIA's open modules 620.70.06: 16311 MiB, 12 GiB of VRAM written and computed on without a wrong sampled block, 53.7 C at most. Again after a reset: the driver loads and `nvidia-smi` reads the card |
 | R2 | passed (26C62, nothing observed on the monitor). `nvc=0`: NVClean stays off and IONDRVFramebuffer has the card's boot screen. Without the firmware files: both named as not found, card not started, `result failed`, no panic |
 | R3 | passed on the first attempt (build e28ae2bfe038): both files read and their SHA-256 right (0.5 s), `rm_init_adapter` 2.5 s, BAR1 bound through 0xb80f60/64, format-3 walk right, `BAR1 test: PASSED`, BAR1 put back in physical mode, `result gsp-only`, clean shutdown and reset. Nobody watched the monitor, so whether the boot screen came back is not known |
-| R5a | first start (build 8f286a85b2bc): GSP up in 2.5 s, BAR1 left to RM, boot console checked page by page, no panic, clean reset. Smoke test 15 passed, 1 failed: the CPU mapping of a video memory buffer, where that version of the test stopped. Cause and fix in 4.2; not run on a card since |
+| R5a | first start (build 8f286a85b2bc): GSP up in 2.5 s, BAR1 left to RM, boot console checked page by page, no panic, clean reset. Smoke test 15 passed, 1 failed: the CPU mapping of a video memory buffer, where that version of the test stopped. Cause and fix in 4.2 |
+| R5a, again | build 15087acf8b90: GSP up in 2.5 s; smoke test 17 steps passed, the CPU mapping of video memory among them, then a guest panic at the first `VM_BIND`: kernel stack overflow (4.2). The host and the card were not affected, clean reset. Bindings, channels and EXEC have not run on a card |
 | R4, R5-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
@@ -167,6 +168,18 @@ status when a step of that fails. The BAR1 test never saw it: its client is the 
 assertion at osmemdesc.c:1243 for each system memory buffer freed: our `os_unlock_user_pages` refused where there is
 nothing to unlock. Neither path runs on the mock card; `tools/accelcheck.c` checks the first on the build machine
 against a model of RM's rules.
+
+What its second start found: `VM_BIND` and `EXEC` each kept 16 KiB of arrays on the stack, and a kernel stack is 16 KiB, so
+the first `VM_BIND` was a double fault. Those arrays are on the heap now, and the build refuses large frames in the driver's own
+code (384 bytes in the user client, 1 KiB in the rest of `src/kext`, 1.5 KiB in `src/nvos`). `tools/clientcheck/` runs the
+whole user client on the build machine, over a model of RM and the GPU, with the smoke test, at the interface's limits, with a GPU
+that hangs, with two threads, and with each RM call refused in turn. Each call has a stack of the kernel's size, and 12 KiB of it must be
+left at every RM call (what NVIDIA's driver gives RM on Linux). The client of that start fails it in `VM_BIND`. The model cannot show how deep RM
+really goes, what GSP refuses, or whether the engines accept our methods.
+
+Runs of code new to a card get `kernel_stack_pages=8` (XNU's own boot argument: 32 KiB kernel stacks) and `nvc_clientlog=1`,
+which logs each client call as it starts and ends with the stack it left unused. With `agpu-smoke --console` the serial log then
+names the step a panic happened in. After an unclean end the guest's disk is kept, and booted without the card for the record.
 
 The smoke test goes on after a failed step and lists what it skips. It gives a channel that stalled no more work, frees
 the channel before its memory, and lets the CPU write to video memory only after a copy by the GPU has been read back
