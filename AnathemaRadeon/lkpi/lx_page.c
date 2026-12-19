@@ -39,6 +39,7 @@ static struct palloc *by_va[HASH];
 static struct pnode *by_pfn[HASH];
 static void *spin;
 static volatile u_long pages_live;
+int xkpi_keep_pages;		/* set after a failed GPU init: XNU keeps the pages (xkpi_trace.c) */
 
 static unsigned
 vhash(const void *va)
@@ -165,7 +166,8 @@ palloc_free(struct palloc *a)
 			pfn_remove(atop(a->pages[i].phys_addr));
 		free(a->pages, M_XKPI_PAGE);
 	}
-	xb_pages_free(a->handle);
+	if (!xkpi_keep_pages)
+		xb_pages_free(a->handle);
 	free(a, M_XKPI_PAGE);
 }
 

@@ -177,11 +177,18 @@ enter(struct amdgpu_ip_block *b, const char *what)
 	return (real[b - b->adev->ip_blocks]);
 }
 
+extern int xkpi_keep_pages;	/* lkpi/lx_page.c */
+
 static int
 leave(struct amdgpu_ip_block *b, const char *what, int r)
 {
 	if (xkpi_steps_on())
 		printf("AnathemaRadeon: %s-%s done: %d\n", short_name(b->version->type), what, r);
+	/* a failed init unwinds with buffers still mapped: Linux frees their pages anyway, XNU panics on that */
+	if (r != 0 && !xkpi_keep_pages) {
+		xkpi_keep_pages = 1;
+		printf("AnathemaRadeon: a step failed; page allocations are not freed from here on\n");
+	}
 	return (r);
 }
 
