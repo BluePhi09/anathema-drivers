@@ -17,6 +17,7 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 | R5a | first start (build 8f286a85b2bc): GSP up in 2.5 s, BAR1 left to RM, boot console checked page by page, no panic, clean reset. Smoke test 15 passed, 1 failed: the CPU mapping of a video memory buffer, where that version of the test stopped. Cause and fix in 4.2 |
 | R5a, again | build 15087acf8b90: GSP up in 2.5 s; smoke test 17 steps passed, the CPU mapping of video memory among them, then a guest panic at the first `VM_BIND`: kernel stack overflow (4.2). The host and the card were not affected, clean reset. Bindings, channels and EXEC have not run on a card |
 | R5a, third | build 629d3d950d4d: smoke test 27 passed, 1 failed, 8 skipped. First time on a card: `VM_BIND` (system and video memory, sparse, overlap refused) and `CHANNEL_ALLOC`. The first `EXEC` never ran: nothing written after 2 s, no error from RM. No panic, clean shutdown and reset. Cause in 4.2; the fix has not run on a card |
+| R5a, fourth | build 757ea90143bd: **smoke test 37 passed, 0 failed, 0 skipped**. The first work on a card: a value written by `EXEC`, copies to and from video memory, CPU reads and writes of it, sparse reads, an `EXEC` after a wait, and 200 submissions with a median of 57 us from submit to wake (worst 2.6 ms). Our doorbell matches RM's. A buffer closed while mapped was held, then freed. No panic, clean shutdown and reset, no new link errors. One run, one channel, copy engine only |
 | R4, R5-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
@@ -123,7 +124,7 @@ NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's o
 The GPU smoke test is `tools/agpu-smoke.c`, a macOS command-line program over AnathemaGPU.h, built on Linux without
 Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--fault` for R6, `--sync` for what
 works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
-mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps have not run anywhere yet.
+mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps have passed on GB206 (R5a), except `--fault`.
 
 ### 4.1 R4: what the monitor shows
 
@@ -178,7 +179,8 @@ that hangs, with two threads, and with each RM call refused in turn. Each call h
 left at every RM call (what NVIDIA's driver gives RM on Linux). The client of that start fails it in `VM_BIND`. The model cannot show how deep RM
 really goes, what GSP refuses, or whether the engines accept our methods.
 
-What its third start found, by comparing each step of a submission with NVIDIA's code afterwards. The card has not confirmed it yet:
+What its third start found, by comparing each step of a submission with NVIDIA's code afterwards. With all four fixed together
+the fourth start passed, so the card confirms them as a set, not each alone:
 
 | step | NVIDIA's open modules 620.70.06 | ours in that run |
 |---|---|---|

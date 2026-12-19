@@ -286,20 +286,22 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 
 ## 11. Status in NVClean (branch agent/nvclean-accel)
 
-**Not for other users yet: see the blocker at the top of README.md.** On a card (GB206) connections, the VA space, buffers and
-their CPU mappings, bindings and making a channel have worked; no EXEC has completed there yet (docs/VFIO-TESTPLAN.md). Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
+**Not for other users yet: see the blocker at the top of README.md.** On a card (GB206, in a VM) the
+smoke test has passed once: buffers, bindings, sparse ranges, a channel, EXEC on the copy engine and the completion event
+(docs/VFIO-TESTPLAN.md). No 3D or compute work has run on a card, and no second channel at the same time. Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
 BO_FROM_USER: `kIOReturnUnsupported`, feature bits clear), sync objects with transfer, export/import and
 wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/accel.c`): user-privilege RM client,
 VA space, VRAM and system-memory BOs, CPU maps, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
 kernel completion release, doorbell.
 - **Families** (`family.c`, checked by `tools/hostcheck.c`): Turing (TURING_CHANNEL_GPFIFO_A 0xc46f, doorbell BAR0
-  0x810090, 64-bit release) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
+  0xBB0090, 64-bit release; **never run on a card**) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
   widened by the kernel because clca6f.h publishes only the 32-bit payload). Engine classes come from RM's class list
   (GB20x: BLACKWELL_B 0xce97, BLACKWELL_COMPUTE_B 0xcec0, BLACKWELL_DMA_COPY_B 0xcab5, FERMI_TWOD_A). Ampere/Ada:
   no user channels yet (EXEC bit clear). Blackwell's USERD has no GP_GET: how far the ring was read follows
-  from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; not seen on a card yet.
-- **Before a channel runs on Turing** (left as first written, never run): RM rings 0xBB0090 there too, not 0x810090
-  (`gpuGetRegBaseOffset_TU102`); system memory needs `snoop`, and the copy engine `ce_partner` (both in `family.c`).
+  from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; seen on GB206.
+- **Turing's channels have never run.** Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
+  `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
+  The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
 - **Not handled**: pushes the CPU has just written to video memory through BAR1. On Hopper and later RM reads BAR1 or sends a
   barrier before a BAR0 doorbell, so that those writes arrive first (`kfifoUpdateUsermodeDoorbell`). Pushes in system memory are fine.
 - **Completion**: RM's non-stall event (`NV01_EVENT_KERNEL_CALLBACK_EX`, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD`) wakes the
@@ -307,5 +309,5 @@ kernel completion release, doorbell.
 - **Channel errors**: the channel's error notifier (status 0xffff, Xid in info32) is read with every completion check;
   a killed channel signals every point bound to it and its next EXEC returns `kIOReturnNoDevice`.
 - Under `nvc_mock=1` the user client opens with parameters and syncs only.
-Next: the first run on the RTX PRO 4000 (docs/VFIO-TESTPLAN.md) with a smoke test; GPU-side waits; copy runlist;
+Next: repeats, the fault test, then compute and 3D on a card (docs/VFIO-TESTPLAN.md); GPU-side waits; copy runlist;
 exports and IOSurface import.

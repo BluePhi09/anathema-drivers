@@ -1,33 +1,33 @@
 # nvclean
 
-A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, untested, Blackwell GB20x
-(RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
+A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, with its display untested,
+Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** Blackwell support
-builds but has **not run on a card yet**. See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
+**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** On
+Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test
+passed once, 37 of 37 steps, with the copy engine only (docs/VFIO-TESTPLAN.md). See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
 continue.
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |
-| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | not run yet |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti, display not run |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 ## BLOCKER: not for anyone else's machine yet
 
-**Until both items here are closed, the GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) must not reach another
+**Until item 2 is closed too, the GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) must not reach another
 user: no release, no build handed out, and any pull request that contains it must quote this section.** Programs that can open it: root's,
 WindowServer's and the console user's.
 
-1. **Video memory still mapped after its buffer is closed.** A program's mapping shows a range of BAR1. The driver used to free
+1. **Closed: video memory still mapped after its buffer is closed.** A program's mapping shows a range of BAR1. The driver used to free
    the buffer at `BO_CLOSE` or when the connection closed, and the range went to the next buffer, so an old mapping could read and write
    another program's video memory. Now the buffer is held until its last mapping is gone (`boHold`, `heldSweep` in
-   `src/kext/gpuclient.cpp`). Tested on the build machine only (`tools/clientcheck`, which fails on the code before the fix).
-   It relies on IOKit keeping a reference on the descriptor for each mapping, read in XNU's published source and not yet
-   seen in macOS 27.3. To close: the "closed while mapped" step of `agpu-smoke` passes on a card, and with `nvc_clientlog=1` the log shows
-   the buffer "held" and, after the program has ended, "freed".
+   `src/kext/gpuclient.cpp`). Tested on the build machine (`tools/clientcheck`, which fails on the code before the fix) and
+   seen on a card in macOS 27.3 (GB206, one run): the "closed while mapped" step of `agpu-smoke` passes, and the log shows the
+   buffer "held" and, after the program has ended, "freed".
 2. **A copy of a mapping made with `mach_vm_remap`.** It has no IOKit mapping object, so the driver cannot see it: a program that
    copies its mapping on purpose, then drops the original and closes the buffer, still gets at whatever uses that BAR1 range
    next. Open, no fix yet (from XNU's source; not tried).
