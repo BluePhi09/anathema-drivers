@@ -68,7 +68,7 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define USERD_GP_PUT    0x8c
 
 typedef struct vmap { NvU64 va, size; NvHandle hDma, hMem; int ownDma; } vmap;
-typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
+typedef struct sparse { NvU64 va, size; NvHandle hDma; int small; } sparse_t;      /* small: 4 KiB pages only */
 
 struct nvc_accel_conn {
     NvHandle hClient, hDevice, hSubdevice, hVASpace;
@@ -85,6 +85,7 @@ typedef struct kmapping { NvHandle hDup, hDev; void *va; } kmapping;
 struct nvc_accel_bo {
     NvHandle hMem;
     NvU64 size;
+    int vram;
     nvc_pagelist pages;                 /* system memory: the user client's pages */
 };
 
@@ -612,6 +613,7 @@ int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t
     st = uAlloc(c, c->hDevice, b->hMem, NV01_MEMORY_LOCAL_USER, &m);
     if (st) { mk_free(b, sizeof(*b)); return status_err(st) == AGPU_EIO ? AGPU_ENOSPC : status_err(st); }
     b->size = size;
+    b->vram = 1;
     (void)kind;                         /* the kind is a property of each mapping (VM_BIND), as on nouveau */
     *out = b;
     return AGPU_OK;
@@ -650,6 +652,12 @@ void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 }
 
 /* ---- GPU VA ------------------------------------------------------------------------------------------------------------ */
+/* With the default page size RM rounds the size up to a big page, into whatever comes next, and refuses an address that is not aligned
+ * to one (gvaspaceFillAllocParams). The interface promises 4 KiB steps, so ranges that need them are reserved for 4 KiB pages. */
+#define BIG_PAGE 0x10000ULL
+#define HUGE_PAGE 0x200000ULL
+static int smallPages(NvU64 va, NvU64 size) { return !!((va | size) & (BIG_PAGE - 1)); }
+
 static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange)
 {
     NV_MEMORY_ALLOCATION_PARAMS m;
@@ -659,6 +667,7 @@ static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange
     m.type = NVOS32_TYPE_IMAGE;
     m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE |
               (sparseRange ? NVOS32_ALLOC_FLAGS_SPARSE : 0);
+    if (smallPages(va, size)) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
     m.size = size;
     m.offset = va;
     m.hVASpace = c->hVASpace;
@@ -687,7 +696,7 @@ static int growArray(void **arr, NvU32 *cap, NvU32 n, size_t elem)
     return 1;
 }
 
-static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 size, NvU32 kind)
+static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va, NvU64 size, NvU32 kind)
 {
     nvidia_kernel_rmapi_ops_t o;
     sparse_t *s = sparseOf(c, va, size);
@@ -703,7 +712,12 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 si
     o.params.mapMemoryDma.offset = off;
     o.params.mapMemoryDma.length = size;
     o.params.mapMemoryDma.flags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) |
-                                  DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH) | DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+                                  DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+    /* RM maps whole pages, and left to itself it takes video memory's own page size, 2 MiB in a large buffer, as soon as the address is
+     * aligned to it, even if the offset or the size is not */
+    if ((s && s->small) || smallPages(va | off, size)) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+    else if (vram && ((va | off | size) & (HUGE_PAGE - 1))) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+    else o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH);
     /* The CPU has system memory cached. Without this flag RM makes the mapping non-coherent, and the GPU may read what
      * memory held before the CPU's last writes (dmaAllocMapping_GM107). No effect on video memory. */
     if (nvc_r->snoop) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
@@ -726,7 +740,7 @@ int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t off, uint64_t va
 {
     if (!c->hVASpace) return AGPU_ENOTREADY;
     if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;     /* the kernel's range */
-    return mapAt(c, bo->hMem, off, va, size, kind);
+    return mapAt(c, bo->hMem, bo->vram, off, va, size, kind);
 }
 
 int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
@@ -762,6 +776,7 @@ int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on)
         h = reserve(c, va, size, 1);
         if (!h) return AGPU_ENOSPC;
         c->sparses[c->nsparse].va = va; c->sparses[c->nsparse].size = size; c->sparses[c->nsparse].hDma = h;
+        c->sparses[c->nsparse].small = smallPages(va, size);
         c->nsparse++;
         return AGPU_OK;
     }
@@ -846,7 +861,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     ch->cpu = ch->memMap.va;
     mk_memset(ch->cpu, 0, CHAN_BLOCK);
     ch->gpu = c->kva + c->kvaUsed;
-    if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) { ch->gpu = 0; goto fail; }
+    if ((e = mapAt(c, ch->hMem, 0, 0, ch->gpu, CHAN_BLOCK, 0))) { ch->gpu = 0; goto fail; }
     c->kvaUsed += CHAN_BLOCK;
 
     mk_memset(&cp, 0, sizeof(cp));
