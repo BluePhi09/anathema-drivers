@@ -6,6 +6,8 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
@@ -625,6 +627,8 @@ static const uint32_t kLogHaltOffset = 0x11;
 #define kIOMessageSystemWillPowerOff 0xe0000250
 #endif
 
+static IOReturn haltMarkInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
+
 void AnathemaPlatform::startHaltMark(void) {
     haltMark = NULL;
     uint32_t on = 1;
@@ -642,7 +646,20 @@ void AnathemaPlatform::startHaltMark(void) {
         return;
     }
     haltMark = a + kLogHaltOffset;              // the mapping stays for the life of the platform
+    // a plain function of the kernel's power management (RootDomain.h), no root domain object needed
+    if (registerPrioritySleepWakeInterest(haltMarkInterest, this, NULL)) IOLog("AnathemaACPI: shutdown mark waits for kIOMessageSystemPagingOff\n");
+    else IOLog("AnathemaACPI: shutdown mark: no sleep/wake interest (only systemWillShutdown and haltRestart set it)\n");
     IOLog("AnathemaACPI: shutdown mark ready (loader log area at %#llx)\n", (unsigned long long)kLogAreaPA);
+}
+
+// Where the mark is really set: IOKit's own systemWillShutdown never reaches the platform on this path (gfx2 boot: reboot(2)
+// 0x8, PMRD "sysPowerDownHandler message kIOMessageSystemPagingOff", then unmounts and the reset, and none of the platform's
+// shutdown lines). PMRD sends kIOMessageSystemPagingOff to its sleep/wake clients first thing in every shutdown, restart
+// included. So this marks at that message, and the loader's _halt_all_cpus hook then keeps the mark for a halt (reboot = 0)
+// and clears it for a restart (halt_flag in the loader).
+static IOReturn haltMarkInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    if (type == kIOMessageSystemPagingOff) ((AnathemaPlatform *)target)->markHalt("kIOMessageSystemPagingOff");
+    return kIOReturnSuccess;
 }
 
 void AnathemaPlatform::markHalt(const char *why) {
