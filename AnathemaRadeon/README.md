@@ -1,7 +1,8 @@
 # AnathemaRadeon (P1a, work in progress)
 
 amdgpu from FreeBSD's drm-kmod (master, Linux 6.14), compiled unchanged into a kext on top of our own FreeBSD/LinuxKPI
-layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114). P1a brings the GPU up stage by stage, without the
+layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114) and the Radeon 880M/890M (Strix Point, 1002:150E; same amdgpu
+code paths and DCN 3.5 registers, other firmware names). P1a brings the GPU up stage by stage, without the
 display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothing happens without the boot argument
 `radeon=<mode>`, and the kext is in no stick build by default.
 
@@ -51,8 +52,10 @@ The link uses `anathema-kextld` (`cargo build --release -p anathema-kc`, or `KEX
 No AMD firmware is in the repo, and the kext embeds none unless asked. Without firmware every amdgpu stage on the
 hardware stops at PSP's first `request_firmware`; QEMU needs none. For the hardware:
 
-    python3 -I fetch_firmware.py FW          # 12 files from linux-firmware 20261019, SHA-256 pinned, + LICENSE.amdgpu
-    FIRMWARE=FW REQUIRE_FIRMWARE=1 ... python3 -I build.py OUT
+    python3 -I fetch_firmware.py FW [krackan,strix]   # 12 files per chip from linux-firmware 20261019, SHA-256 pinned
+    FIRMWARE=FW RADEON_CHIPS=krackan,strix REQUIRE_FIRMWARE=1 ... python3 -I build.py OUT
+
+On Strix Point the `discovery` stage has not run yet; the first run should be `radeon=discovery`.
 
 `OUT/firmware.txt` lists what was embedded (sha256, size, name). DCN's DMCUB is never embedded (no display core), and
 the layer refuses every `amdgpu/dcn*` request. A kext built with firmware carries AMD's binaries: do not commit or

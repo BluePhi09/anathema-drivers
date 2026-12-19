@@ -285,8 +285,28 @@ def host_test(out):
 XNU_SRCS = ['AnathemaRadeon.cpp', 'info.c', 'xb/xb_xnu.cpp', 'xb/aks.cpp']
 # firmware the kext embeds when FIRMWARE is set (Krackan: GC 11.5.2, PSP 14.0.4, SDMA 6.1.2, VCN 4.0.5, VPE 6.1.3;
 # SMU 14.0.4 has none, an APU takes it from the BIOS; DCN's DMCUB is not needed without DC)
-FW_FILES = ['gc_11_5_2_pfp', 'gc_11_5_2_me', 'gc_11_5_2_mec', 'gc_11_5_2_rlc', 'gc_11_5_2_imu', 'gc_11_5_2_mes_2',
-            'gc_11_5_2_mes1', 'psp_14_0_4_toc', 'psp_14_0_4_ta', 'sdma_6_1_2', 'vcn_4_0_5', 'vpe_6_1_3']
+# Strix Point (1002:150E): GC 11.5.0, PSP 14.0.0, SDMA 6.1.0, VCN 4.0.5, VPE 6.1.0; SMU 14.0.0 from the BIOS as well.
+# RADEON_CHIPS=krackan,strix picks the sets (default krackan); amdgpu asks only for its own chip's names.
+FW_SETS = {
+    'krackan': ['gc_11_5_2_pfp', 'gc_11_5_2_me', 'gc_11_5_2_mec', 'gc_11_5_2_rlc', 'gc_11_5_2_imu', 'gc_11_5_2_mes_2',
+                'gc_11_5_2_mes1', 'psp_14_0_4_toc', 'psp_14_0_4_ta', 'sdma_6_1_2', 'vcn_4_0_5', 'vpe_6_1_3'],
+    'strix': ['gc_11_5_0_pfp', 'gc_11_5_0_me', 'gc_11_5_0_mec', 'gc_11_5_0_rlc', 'gc_11_5_0_imu', 'gc_11_5_0_mes_2',
+              'gc_11_5_0_mes1', 'psp_14_0_0_toc', 'psp_14_0_0_ta', 'sdma_6_1_0', 'vcn_4_0_5', 'vpe_6_1_0'],
+}
+
+
+def fw_files():
+    chips = [c for c in os.environ.get('RADEON_CHIPS', 'krackan').split(',') if c]
+    bad = [c for c in chips if c not in FW_SETS]
+    if bad:
+        sys.exit(f'RADEON_CHIPS: unknown {bad}, known {sorted(FW_SETS)}')
+    out = []
+    for c in chips:
+        out += [n for n in FW_SETS[c] if n not in out]
+    return out
+
+
+FW_FILES = fw_files()
 
 
 def xnu_flags():
