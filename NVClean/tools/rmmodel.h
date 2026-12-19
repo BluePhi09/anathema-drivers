@@ -21,6 +21,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <sys/mman.h>
 #include "../src/nvos/accel.c"
 #include "../src/nvos/family.c"
 #include "swref/published/turing/tu102/dev_vm.h"
@@ -33,11 +34,11 @@ void model_enter(void);
 void model_leave(void);
 void model_failed(const char *what, int line);
 
-#define BAR0 0x94000000ull
+#define BAR0 0xc4000000ull
 #define BAR1 0x80000000ull
 #define BUS_AT(i) (BAR1 + 0x200000ull * (i))
-#define NOBJ 1024
-#define NMEM 128
+#define NOBJ 2048
+#define NMEM 256
 #define VA_BASE 0x4000000ull            /* gvaspaceGetReservedVaspaceBase: 1 or 64 MiB */
 static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse, small; NvU64 va, size; } objs[NOBJ];
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
@@ -110,6 +111,7 @@ static void drop(struct obj *o, int all)
         for (int i = 0; !all && i < NOBJ; i++) CHECK(!dmas[i].size || dmas[i].mem != o->mem);       /* freed under a GPU mapping */
         for (int i = 0; !all && i < 8; i++) CHECK(!chans[i].h || (chans[i].userd != o->mem && chans[i].err != o->mem));
         if (!m->vram) free(m->va);
+        else if (m->size > sizeof(vram[0])) munmap(m->va, m->size);
         free(m->pages);
         m->va = NULL; m->pages = NULL;
     }
@@ -137,6 +139,7 @@ static int translate(NvHandle c, NvU64 va, NvU8 **p)
         if (objs[i].h && objs[i].client == c && objs[i].sparse && va >= objs[i].va && va < objs[i].va + objs[i].size) return 2;
     return 0;
 }
+static NvU64 gm_bad;         /* the last address the GPU found nothing at */
 static int gpuRead(NvHandle c, NvU64 va, void *to, NvU64 n)
 {
     while (n) {
@@ -144,7 +147,7 @@ static int gpuRead(NvHandle c, NvU64 va, void *to, NvU64 n)
         NvU8 *p;
         int t = translate(c, va, &p);
         if (k > n) k = n;
-        if (!t) return 0;
+        if (!t) { gm_bad = va; return 0; }
         if (t == 1) __builtin_memcpy(to, p, k); else __builtin_memset(to, 0, k);
         va += k; to = (NvU8 *)to + k; n -= k;
     }
@@ -157,7 +160,7 @@ static int gpuWrite(NvHandle c, NvU64 va, const void *from, NvU64 n)
         NvU8 *p;
         int t = translate(c, va, &p);
         if (k > n) k = n;
-        if (!t) return 0;
+        if (!t) { gm_bad = va; return 0; }
         if (t == 1) __builtin_memcpy(p, from, k);
         va += k; from = (const NvU8 *)from + k; n -= k;
     }
@@ -235,8 +238,10 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
             for (NvU64 i = 0; i < l->count; i++) mems[m].pages[i] = l->phys[i];
         } else {
             mems[m].size = mp->size;
-            CHECK(cls != NV01_MEMORY_LOCAL_USER || mp->size <= sizeof(vram[m]));
-            mems[m].va = !mems[m].vram ? calloc(1, mp->size) : model_old_data ? vram[m] : __builtin_memset(vram[m], 0, mp->size);
+            if (mems[m].vram && mp->size > sizeof(vram[m])) {         /* large: its own pages, which BAR1 does not show */
+                mems[m].va = mmap(NULL, mp->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                CHECK(mems[m].va != MAP_FAILED);
+            } else mems[m].va = !mems[m].vram ? calloc(1, mp->size) : model_old_data ? vram[m] : __builtin_memset(vram[m], 0, mp->size);
         }
     }
     if (cls == NV50_MEMORY_VIRTUAL) {
@@ -284,6 +289,13 @@ static NvU32 control(NvHandle c, NvHandle h, NvU32 cmd, void *p)
         for (l->numClasses = 0; l->numClasses < 8; l->numClasses++) l->classList[l->numClasses] = k[l->numClasses];
         break; }
     case NV2080_CTRL_CMD_FB_GET_INFO_V2: ((NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)p)->fbInfoList[0].data = 16u << 20; break;
+    case NV2080_CTRL_CMD_GR_GET_ZCULL_INFO: {       /* made up, but usable: zeros would be a divisor of nothing in NVK */
+        NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS *z = p;
+        z->widthAlignPixels = z->heightAlignPixels = 32; z->pixelSquaresByAliquots = 1024; z->aliquotTotal = 8192;
+        z->zcullRegionByteMultiplier = 32; z->zcullRegionHeaderSize = 224; z->zcullSubregionHeaderSize = 448;
+        z->subregionCount = 16; z->subregionWidthAlignPixels = 256; z->subregionHeightAlignPixels = 128;
+        break;
+    }
     case NV2080_CTRL_CMD_GR_GET_GPC_MASK: ((NV2080_CTRL_GR_GET_GPC_MASK_PARAMS *)p)->gpcMask = 7; break;
     case NV2080_CTRL_CMD_GR_GET_TPC_MASK: ((NV2080_CTRL_GR_GET_TPC_MASK_PARAMS *)p)->tpcMask = 0x3f; break;
     case NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST: {
@@ -424,6 +436,8 @@ int model_gpu(void)
                 (rc = gm_push(&engines[i], (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff, &ch->at)) == GM_FAULT || rc == GM_REFUSED) {
                 NvU8 *n = memAt(ch->err, 0);
                 *(NvU32 *)(n + 8) = rc == GM_REFUSED ? 13 : 31;         /* Xid 31: an MMU fault */
+                if (model_lenient) printf("model: channel %d killed: Xid %d, last method 0x%x of class 0x%x, last bad address 0x%llx\n", i,
+                                          rc == GM_REFUSED ? 13 : 31, gm_last[0], gm_last[1], (unsigned long long)gm_bad);
                 __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
                 ch->dead = 1;
                 break;

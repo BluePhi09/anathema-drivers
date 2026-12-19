@@ -717,6 +717,14 @@ static void gpu(int more, int fault)
     step(!r && di.vendor_id == 0x10de && di.vram_size, "DEVICE_INFO", "0x%x %.64s, %.16s 0x%x, %04x:%04x, VRAM %llu MiB, CPU window %llu MiB, "
          "%u GPC %u TPC", r, di.name, di.chip, di.chipset, di.vendor_id, di.device_id, (unsigned long long)(di.vram_size >> 20),
          (unsigned long long)(di.vram_bar_size >> 20), di.gpc_count, di.tpc_count);
+    {   /* told, not judged: NVK divides by some of these as soon as a program makes a depth image */
+        struct agpu_zcull_info z;
+        memset(&z, 0, sizeof z);
+        r = call(AGPU_GET_ZCULL_INFO, 0, 0, 0, 0, 0, 0, &z, sizeof z);
+        say("     zcull: 0x%x, align %ux%u, pixel squares %u, aliquots %u, region %u + %u, subregion header %u, %u subregions of %ux%u", r,
+            z.width_align_pixels, z.height_align_pixels, z.pixel_squares_by_aliquots, z.aliquot_total, z.zcull_region_byte_multiplier,
+            z.zcull_region_header_size, z.zcull_subregion_header_size, z.subregion_count, z.subregion_width_align_pixels, z.subregion_height_align_pixels);
+    }
     r = classes(&k3d, &kc, &kce, &n);
     step(k3d && kc && kce, "CLASS_LIST", "0x%x, %u classes: 3D 0x%x, compute 0x%x, copy 0x%x", r, n, k3d, kc, kce);
 
