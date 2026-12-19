@@ -469,8 +469,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     mk_log("GSP firmware %s", nv->request_firmware ? "requested" : "NOT requested (open RM needs it)");
     if (!nv->request_firmware) goto fail;
     nv->enable_firmware_logs = mk_boot_arg("nvc_gsplog", 0) ? NV_TRUE : NV_FALSE;
-    /* the images not built into the kext (Ampere and later), from the Data volume, while the boot screen still draws */
-    if (desc->family != NVC_FAMILY_TURING) {
+    /* the images not built into the kext (Ampere and later always; Turing in a build without firmware, NVC_NO_FIRMWARE=1),
+     * from the Data volume, while the boot screen still draws. A Turing build with its images embedded reads nothing. */
+    if (nvc_fw_needs_files(desc->family)) {
         nvc_stage("firmware from the Data volume");
         if (!nvc_fw_preload(desc->family)) {
             mk_console("nvclean: NVIDIA's GSP firmware for this card is missing or wrong in /private/var/db/nvclean/: "

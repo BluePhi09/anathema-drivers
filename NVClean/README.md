@@ -30,6 +30,17 @@ package and takes the four firmware images from it (checked by SHA-256), runs th
 builds everything, and writes `$NVC_WORK/NVClean.kext` (`NVC_WORK` defaults to `~/nvw`). Needs clang/LLVM (17 or
 later), make, xz, zstd, git, curl.
 
+### Builds to be distributed: no NVIDIA firmware inside
+
+NVIDIA's GSP firmware is under NVIDIA's own licence (THIRD_PARTY.md). **Any build that is given to someone else is made
+with `NVC_NO_FIRMWARE=1`**: it embeds no firmware at all (the build checks it) and needs no NVIDIA package to build.
+The driver then reads every image it needs from `/private/var/db/nvclean/` (Turing: `gsp_tu10x.bin`,
+`ucodes_tu10x.bin`; Blackwell: `gsp_ga10x.bin`, `ucodes_ga10x.bin`), checked against the same SHA-256 values, and if one
+is missing or wrong it says so and keeps the boot screen. The files are put there on the user's own machine at
+install time (Anathema's installer, as for Apple's files: fetched from NVIDIA, hash-pinned, NVIDIA's licence shown;
+`tools/fetch_firmware.sh` does the same by hand and keeps the licence next to them). The default, a local build for
+one's own machines, embeds Turing's images as before.
+
 ### Firmware for Blackwell (and Ampere, Ada)
 
 Only Turing's two images go into the kext. Blackwell uses NVIDIA's `gsp_ga10x.bin` and `ucodes_ga10x.bin` (the same

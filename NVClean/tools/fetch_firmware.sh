@@ -3,6 +3,7 @@
 #   gsp_tu10x.bin, ucodes_tu10x.bin   Turing (TU10x/TU11x); embedded in the kext
 #   gsp_ga10x.bin, ucodes_ga10x.bin   Ampere GA10x, Ada and Blackwell GB20x (nv-firmware.h); too large for the kext
 #                                     collection, so they go to /private/var/db/nvclean/ on the target (README.md)
+#   NVIDIA-Driver-License.txt         the licence the images come under (the package's LICENSE), kept with them
 # The firmware is under NVIDIA's own licence: it is downloaded at build time and never committed.
 # usage: tools/fetch_firmware.sh OUTDIR   -> OUTDIR/*.bin
 set -euo pipefail
@@ -20,14 +21,17 @@ check() { echo "$2  $1" | sha256sum -c --quiet - || { echo "SHA-256 mismatch: $1
 ok() { [ -f "$1" ] && echo "$2  $1" | sha256sum -c --quiet - 2>/dev/null; }
 all=1
 for i in "${!IMAGES[@]}"; do ok "$OUT/${IMAGES[$i]}" "${SHAS[$i]}" || all=0; done
+[ -f "$OUT/NVIDIA-Driver-License.txt" ] || all=0
 if [ $all = 1 ]; then echo "firmware present"; exit 0; fi
 CACHE=${NV_RUN_CACHE:-$OUT/.cache}; mkdir -p "$CACHE"
 ok "$CACHE/$RUN" $RUN_SHA || curl -fL --retry 3 -o "$CACHE/$RUN" "$URL"
 check "$CACHE/$RUN" $RUN_SHA
 T=$(mktemp -d "$OUT/.x.XXXXXX"); trap 'rm -rf "$T"' EXIT
-NAMES=(); for f in "${IMAGES[@]}"; do NAMES+=("firmware/$f"); done
+NAMES=(LICENSE); for f in "${IMAGES[@]}"; do NAMES+=("firmware/$f"); done
 tail -n +1019 "$CACHE/$RUN" | zstd -dc | tar -x -C "$T" "${NAMES[@]}" \
   || tail -n +1019 "$CACHE/$RUN" | zstd -dc | tar -x -C "$T" --wildcards "${NAMES[@]/#/*/}"
 for f in "${IMAGES[@]}"; do find "$T" -name "$f" -exec mv {} "$OUT/$f" \; ; done
+find "$T" -maxdepth 2 -name LICENSE -exec mv {} "$OUT/NVIDIA-Driver-License.txt" \;
+echo "These files are NVIDIA's, under the NVIDIA Driver License Agreement: $OUT/NVIDIA-Driver-License.txt"
 for i in "${!IMAGES[@]}"; do check "$OUT/${IMAGES[$i]}" "${SHAS[$i]}"; done
 ls -l "$OUT"/*.bin

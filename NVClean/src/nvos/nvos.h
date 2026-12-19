@@ -79,6 +79,7 @@ typedef struct nvc_pagelist { NvU64 count; const NvU64 *phys; } nvc_pagelist;
 
 /* firmware.c: images too large for the kext, read from the Data volume before rm_init_adapter */
 int nvc_fw_preload(int family);
+int nvc_fw_needs_files(int family);                 /* 1: some image of the family is not built into the kext */
 
 /* stage reporting (gpu.c): the last stage reached goes to the log, the console and the breadcrumb */
 void nvc_stage(const char *stage);

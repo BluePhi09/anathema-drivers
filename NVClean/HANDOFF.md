@@ -94,6 +94,8 @@ MacKernelSDK, this repository, and your own test results. [docs/DESCRIPTION.md](
 driver was written from. Its section 7 is about the first author's own setup.
 
 Never commit NVIDIA's firmware, a built kext or a kext collection. `build.sh` downloads the firmware and checks it.
+A build that is given to anyone else is made with `NVC_NO_FIRMWARE=1` (no firmware inside; the driver reads it from
+`/private/var/db/nvclean/`, see README and THIRD_PARTY.md). This is a proposal to m1guelkx, whose driver this is.
 
 ## Build
 

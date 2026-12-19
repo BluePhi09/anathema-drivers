@@ -26,7 +26,14 @@ if [ ! -d "$W/MacKernelSDK" ]; then
 	git -C "$W/MacKernelSDK" checkout -q "$SDK_COMMIT"
 fi
 [ "$(git -C "$W/MacKernelSDK" rev-parse HEAD)" = "$SDK_COMMIT" ] || { echo "MacKernelSDK is not at $SDK_COMMIT" >&2; exit 1; }
-{ [ -f "$W/fw/gsp_tu10x.bin" ] && [ -f "$W/fw/ucodes_ga10x.bin" ]; } || "$HERE/tools/fetch_firmware.sh" "$W/fw"
+# NVC_NO_FIRMWARE=1: a build to be distributed carries no NVIDIA firmware (owner policy: NVIDIA's licence lets its
+# binaries be redistributed only on its terms); the driver then reads every image from /private/var/db/nvclean, put
+# there on the user's own machine (README). A local build embeds Turing's images, as before.
+if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
+	export NVC_EMBED=""
+else
+	{ [ -f "$W/fw/gsp_tu10x.bin" ] && [ -f "$W/fw/ucodes_ga10x.bin" ]; } || "$HERE/tools/fetch_firmware.sh" "$W/fw"
+fi
 # host checks: the family and register tables, and the page-table decoding, on this machine before anything is built
 cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c" && "$W/hostcheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
@@ -76,4 +83,11 @@ cp "$O/NVClean" "$B/Contents/MacOS/"
 # no build paths, user or host names in the binary
 LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|$(id -un)|$(hostname)" | head -5 || true)
 [ -z "$LEAK" ] || { echo "build paths or names in the binary:" >&2; echo "$LEAK" >&2; exit 1; }
+if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
+	# nothing of NVIDIA's firmware may be in it: no embedded image (the names in the table are only the pins')
+	if grep -q incbin "$O/fw/firmware.s"; then
+		echo "NVC_NO_FIRMWARE=1 but firmware is embedded" >&2; exit 1
+	fi
+	echo "NVClean.kext: no NVIDIA firmware inside (NVC_NO_FIRMWARE=1): it reads it from /private/var/db/nvclean"
+fi
 echo "NVClean.kext: $(du -sh "$B" | cut -f1) in $B"

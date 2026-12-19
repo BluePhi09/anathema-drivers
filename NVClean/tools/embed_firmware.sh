@@ -7,8 +7,8 @@
 # usage: embed_firmware.sh FWDIR OUTDIR     (FWDIR from tools/fetch_firmware.sh)
 # SPDX-License-Identifier: MIT
 set -euo pipefail
-FW=$(cd "$1" && pwd); OUT=$2
-read -r -a IMAGES <<< "${NVC_EMBED:-gsp_tu10x.bin ucodes_tu10x.bin}"
+FW=$(cd "$1" 2>/dev/null && pwd || echo "$1"); OUT=$2
+read -r -a IMAGES <<< "${NVC_EMBED-gsp_tu10x.bin ucodes_tu10x.bin}"
 mkdir -p "$OUT"
 S=$OUT/firmware.s C=$OUT/firmware_table.c
 {
@@ -20,7 +20,7 @@ S=$OUT/firmware.s C=$OUT/firmware_table.c
 	echo '#include "mk.h"'
 } > "$C"
 i=0
-for f in "${IMAGES[@]}"; do
+for f in ${IMAGES[@]+"${IMAGES[@]}"}; do
 	[ -f "$FW/$f" ] || { echo "embed_firmware: $FW/$f missing (run tools/fetch_firmware.sh)" >&2; exit 1; }
 	xz -k -c -9e -C crc32 "$FW/$f" > "$OUT/$f.xz"
 	size=$(stat -c %s "$FW/$f")
@@ -40,7 +40,7 @@ for f in "${IMAGES[@]}"; do
 done
 echo 'const mk_blob nvc_firmware[] = {' >> "$C"
 i=0
-for f in "${IMAGES[@]}"; do
+for f in ${IMAGES[@]+"${IMAGES[@]}"}; do
 	eval "size=\$SIZE_$i sha=\$SHA_$i xzsize=\$XZ_$i"
 	bytes=$(echo "$sha" | sed 's/../0x&,/g; s/,$//')
 	echo "    { \"$f\", nvc_fw_${i}_start, ${xzsize}ULL, ${size}ULL, { $bytes } }," >> "$C"
