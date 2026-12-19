@@ -3,7 +3,7 @@
  * (src/nvos/accel.c, NVIDIA's headers), as mk.h is for the display. Plain C, fixed-width integers, opaque handles.
  *
  * The user client owns the interface (AnathemaGPU.h): argument checks, handle tables, sync objects, lifetime, CPU
- * mappings. The backend owns the RM objects: one RM client per connection with its device, subdevice and VA space,
+ * mappings (of system memory: video memory has none). The backend owns the RM objects: one RM client per connection with its device, subdevice and VA space,
  * memory, mappings into the VA space, channels. Every call returns 0 or a negative AGPU_E* (mapped to IOReturn by
  * the user client).
  *
@@ -52,11 +52,8 @@ int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kernel_addr, uint64_t kernel_s
 
 /* Memory. VRAM: RM allocates it. System memory: the user client supplies wired pages (its own buffer, an IOSurface's
  * or a user range) as a list of physical addresses, and RM describes them (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR). */
-int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, int mappable,
-                      nvc_accel_bo **out);
+int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, nvc_accel_bo **out);
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out);
-/* The CPU's view of a VRAM BO: a BAR1 range (physical address), made on first call and kept with the BO. */
-int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t *phys, uint64_t *size);
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *bo);   /* after every binding of it is gone */
 
 /* GPU VA: map a BO range at a fixed address of the connection's VA space, unmap, sparse ranges. */

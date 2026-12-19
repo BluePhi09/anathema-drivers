@@ -1,6 +1,7 @@
-# The GPU user-client interface (AnathemaGPU), version 1.1
+# The GPU user-client interface (AnathemaGPU), version 1.2
 
-Versions: 1.0 (2026-12-18) the first; 1.1 adds SURFACE_WRITE_FENCE (section 6a), proposed by AnathemaNouveau.
+Versions: 1.0 (2026-12-18) the first; 1.1 adds SURFACE_WRITE_FENCE (section 6a), proposed by AnathemaNouveau;
+1.2 adds the feature bit VRAM_MAP (section 3): clear on NVClean, where the CPU maps system memory only.
 
 Anathema's NVIDIA drivers share one user-space interface. NVClean implements it on NVIDIA's resource manager (Turing
 and later); AnathemaNouveau implements it on nvkm (Maxwell and Pascal). One Darwin backend for Mesa's NVK drives both,
@@ -91,22 +92,29 @@ SPARSE, ASYNC_BIND, TILED (= HAS_VMA_TILEMODE), COMPRESSION, MAP_FIXED, VRAM_USE
 channels), VIDEO (NVDEC runlist), SYNC_TIMELINE (always), SYNC_EXPORT, SYNC_TRANSFER, WAIT_SUBMITTED, BO_EXPORT,
 IOSURFACE, USER_MEMORY, EXEC (channels and EXEC work), USER_SUBMIT (reserved: user-mode GPFIFO and doorbell maps),
 SURFACE_WRITE_FENCE (1.1, bit 18: whenever this driver's display shows an IOSurface it first waits for its write
-fences).
+fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU, section 3).
 
 ## 3. Memory
 
 - **BO_NEW** (`drm_nouveau_gem_new`): `domain` VRAM and/or GART (system memory), MAPPABLE, NO_SHARE; `tile_mode`;
   `tile_flags` with the PTE kind in 15:8; `align` (power of two). VRAM|GART takes VRAM and falls back to system memory
-  only when VRAM is full, as nouveau. Out: `handle`, final `domain`, `size` (page-rounded), `map_handle`
-  (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`).
-- **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. VRAM is mapped through
-  BAR1 write-combined (the BAR1 range is made on the first map and kept with the BO; BAR1 is limited, see 6), system
-  memory cached. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
+  only when VRAM is full, as nouveau. With MAPPABLE and no VRAM_MAP bit the buffer is in system memory, and VRAM|MAPPABLE
+  without GART is refused (`kIOReturnUnsupported`). Out: `handle`, final `domain` (read it: it says where the buffer
+  is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`).
+- **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. System memory is
+  mapped cached. VRAM is mapped (through BAR1, write-combined) only if the feature bit VRAM_MAP is set; otherwise its
+  `map_handle` is 0, VRAM_BAR_SIZE and `vram_bar_size` are 0, and the CPU reaches it through copies by the GPU. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
   mapping with PROT_NONE) is not offered in 1.0. Unmap with `IOConnectUnmapMemory64`.
 - **BO_CLOSE** drops the handle. The memory is freed when no VA mapping and no CPU mapping of it remains (as GEM with
   VM_BIND). Unmap before closing: `IOConnectUnmapMemory64` finds a mapping by its handle, so one left over stays, with its
-  memory, until the connection's port is gone. A driver must not give video memory back under a CPU mapping, also when
-  the connection closes first: **see the blocker at the top of NVClean's README**.
+  memory, until the connection's port is gone.
+- **Why VRAM_MAP is clear on NVClean.** A CPU mapping of video memory shows a range of BAR1, not pages of its own: when
+  the buffer is freed, the range shows the next one, maybe another program's. A driver can hold a buffer while IOKit
+  still has a mapping of it, but a program can copy a mapping (`mach_vm_remap`), and nothing tells a driver when the last
+  copy is gone. A system memory buffer has a VM object of its own, which every mapping and copy keeps alive, so it has no
+  such problem. (From XNU's source, xnu-12377.121.6: `kernel_memory_allocate` without `KMA_KOBJECT`.) **A driver that sets
+  VRAM_MAP has to solve this first.** The bit is per connection, so that it could later be set for root and WindowServer
+  only, if copying turns out to cost too much.
 - **BO_CPU_PREP**: with VM_BIND the kernel does not know which BOs a job uses (nouveau is the same), so it returns at
   once; NVK never calls it. Kept for completeness.
 - **Export/import**: BO_EXPORT returns a token: 16 random bytes naming the object for any connection of any task while
@@ -204,10 +212,10 @@ same registry.
 | `kIOReturnBadArgument` | bad sizes, alignment, flags, counts; unknown selector or parameter | EINVAL |
 | `kIOReturnNotFound` | a handle or token that names nothing | ENOENT |
 | `kIOReturnNoMemory` | kernel memory | ENOMEM |
-| `kIOReturnNoResources` | VRAM, BAR1, VA or channels exhausted | ENOSPC |
+| `kIOReturnNoResources` | VRAM, VA or channels exhausted | ENOSPC |
 | `kIOReturnExclusiveAccess` | VM_BIND MAP over a mapping | EEXIST |
 | `kIOReturnNotReady` | before VM_INIT; GPU not up yet | ENOSYS (nouveau's VM_INIT rule) |
-| `kIOReturnUnsupported` | the call's feature bit is clear | EOPNOTSUPP |
+| `kIOReturnUnsupported` | the call's feature bit is clear; BO_NEW of VRAM with MAPPABLE, or a map of VRAM, without VRAM_MAP | EOPNOTSUPP |
 | `kIOReturnNoDevice` | channel dead, device lost, GPU gone | ENODEV |
 | `kIOReturnTimeout` | a wait ran out | ETIME |
 | `kIOReturnAborted` | interrupted wait | EINTR |
@@ -229,7 +237,7 @@ A failed call changes nothing it did not report (VM_BIND: ops before the failing
 | `CHANNEL_ALLOC` + NVIF SCLASS + NVIF NEW per class | CLASS_LIST, CHANNEL_ALLOC with `subchan[]` | `TURING_CHANNEL_GPFIFO_A` + engine objects + `GPFIFO_SCHEDULE` + work-submit token | fifo channel + objects |
 | `CHANNEL_FREE` | CHANNEL_FREE | RM free after idle | nvkm |
 | `GEM_NEW` (domain, tile_flags kind, tile_mode, align) | BO_NEW | `NV01_MEMORY_LOCAL_USER`; system memory: wired pages as `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` (page array) | `nvkm_ram` / host memory |
-| `mmap(map_handle)` (+ `MAP_FIXED`) | `IOConnectMapMemory64` (+ `kIOMapFixedAddress`) | BAR1 range of an RM kernel mapping, WC / the buffer's own pages | BAR1 window / pages |
+| `mmap(map_handle)` (+ `MAP_FIXED`) | `IOConnectMapMemory64` (+ `kIOMapFixedAddress`) | the buffer's own pages; VRAM: refused (no VRAM_MAP) | BAR1 window / pages |
 | `GEM_INFO` (import) | BO_INFO | | |
 | `GEM_CLOSE` | BO_CLOSE | RM free after the last unmap | |
 | PRIME fd export/import | BO_EXPORT / BO_IMPORT (tokens) | `DUP_OBJECT` into the importer's client | same nvkm object |
@@ -254,6 +262,10 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
      (`VK_EXT_physical_device_drm` off). `get_drm_fd`/`get_drm_primary_fd` NULL.
    - dev/mem/va/ctx: as `nvkmd_nouveau`, over BO_NEW/BO_CLOSE/map, VM_BIND (sync for `bind_mem`/sparse alloc, async
      for the bind context), CHANNEL_ALLOC + CLASS_LIST, EXEC.
+   - memory types without VRAM_MAP: NVK puts command pools, descriptor sets and its event heap in `NVKMD_MEM_LOCAL` memory
+     that it maps. The backend asks for `LOCAL | CAN_MAP` as GART | MAPPABLE, so those live in system memory, and
+     `nvk_physical_device.c` must not offer its DEVICE_LOCAL | HOST_VISIBLE type (it does so even with a window of 0).
+     Shader uploads go through the queue when the window is smaller than VRAM, which 0 is.
 2. Sync: a `util_sync_provider` (`src/util/u_sync_provider.h`) over SYNC_* (create, destroy, signal,
    timeline_signal, reset, query, wait/timeline_wait with WAIT_FOR_SUBMIT/AVAILABLE, transfer), with `handle_to_fd`/
    `fd_to_handle` and sync_file left out. `vk_drm_syncobj_get_type_from_provider()` then gives NVK its sync type and
@@ -277,7 +289,7 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 - **User privilege for RM objects.** NVIDIA's kernel RM API makes privileged objects; a privileged GPFIFO channel would
   run a user's pushbuffers with privileged host methods. NVClean allocates each connection's RM client and everything
   under it at user privilege (`src/rm/accel_rm.c`, as Linux's ioctl path does), never USER_ROOT, which RM treats as
-  admin. Only CPU mappings use the kernel path (they are the kernel's own, then mapped on into the task).
+  admin. Only the kernel's own CPU mappings (a channel's block and error notifier) use the kernel path.
 - **Tokens instead of file descriptors.** No fds on IOKit. A 128-bit random token is a capability like an fd number
   that cannot be guessed; Mach ports could replace it in a minor version (a new selector).
 - **System memory for IOSurfaces in 1.0.** spec/03 4.2: a VRAM device cache needs stable VRAM identity across page
@@ -286,12 +298,12 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 
 ## 11. Status in NVClean (branch agent/nvclean-accel)
 
-**Not for other users yet: see the blocker at the top of README.md.** On a card (GB206, in a VM) the
+On a card (GB206, in a VM) the
 smoke test has passed once: buffers, bindings, sparse ranges, a channel, EXEC on the copy engine and the completion event
 (docs/VFIO-TESTPLAN.md). No 3D or compute work has run on a card, and no second channel at the same time. Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
 BO_FROM_USER: `kIOReturnUnsupported`, feature bits clear), sync objects with transfer, export/import and
 wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/accel.c`): user-privilege RM client,
-VA space, VRAM and system-memory BOs, CPU maps, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
+VA space, VRAM and system-memory BOs, CPU maps of system memory, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
 kernel completion release, doorbell.
 - **Families** (`family.c`, checked by `tools/hostcheck.c`): Turing (TURING_CHANNEL_GPFIFO_A 0xc46f, doorbell BAR0
   0xBB0090, 64-bit release; **never run on a card**) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
@@ -302,8 +314,9 @@ kernel completion release, doorbell.
 - **Turing's channels have never run.** Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
-- **Not handled**: pushes the CPU has just written to video memory through BAR1. On Hopper and later RM reads BAR1 or sends a
-  barrier before a BAR0 doorbell, so that those writes arrive first (`kfifoUpdateUsermodeDoorbell`). Pushes in system memory are fine.
+- **CPU writes through BAR1 before a doorbell** need a flush on Hopper and later (RM reads BAR1 or sends a barrier first,
+  `kfifoUpdateUsermodeDoorbell`). Without VRAM_MAP there are none: pushes are in system memory. Setting the bit needs it.
+- **1.2 has not run on a card yet.** The run above was 1.1, with CPU maps of video memory.
 - **Completion**: RM's non-stall event (`NV01_EVENT_KERNEL_CALLBACK_EX`, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD`) wakes the
   completion thread; a 2 ms fallback while work is out.
 - **Channel errors**: the channel's error notifier (status 0xffff, Xid in info32) is read with every completion check;

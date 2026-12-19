@@ -14,7 +14,6 @@
  *    A write anywhere else starts nothing. Turing writes GP_GET back to USERD, Blackwell does not.
  *  - the GPU reads system memory through snooping mappings only: the CPU has it cached.
  *  - a copy object on a GR0 channel names the partner engine that the channel's class gives.
- *  - a BAR1 range shows whatever buffer has it now: one that is given back while a program maps it is reported.
  * model_turing = 1 before model_init: a Turing card (its classes, GP_GET, 64-bit releases). Only the model has run that.
  * The n-th call RM could refuse fails with model_fail_op = n.
  *
@@ -31,7 +30,6 @@ extern void free(void *);
 void model_enter(void);
 void model_leave(void);
 void model_failed(const char *what, int line);
-int model_user_maps(uint64_t phys);     /* mappings a program has of this BAR1 address */
 
 #define BAR0 0x94000000ull
 #define BAR1 0x80000000ull
@@ -51,7 +49,7 @@ static struct chan {
 } chans[8];
 static struct { NvHandle h; int kernel; } clients[NMEM];
 static int nclient, channelPriv = -1, eventArmed;
-static NvU32 failDup, failMap, misplace;
+static NvU32 failDup, failMap;
 static nvc_dev dev;
 nvc_dev *nvc_the_dev = &dev;
 #define DOORBELL (DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL)
@@ -106,8 +104,7 @@ static void drop(struct obj *o, int all)
         struct mem *m = &mems[o->mem];
         for (int i = 0; !all && i < NOBJ; i++) CHECK(!dmas[i].size || dmas[i].mem != o->mem);       /* freed under a GPU mapping */
         for (int i = 0; !all && i < 8; i++) CHECK(!chans[i].h || (chans[i].userd != o->mem && chans[i].err != o->mem));
-        if (m->vram) CHECK(!model_user_maps(BUS_AT(o->mem)));
-        else free(m->va);
+        if (!m->vram) free(m->va);
         free(m->pages);
         m->va = NULL; m->pages = NULL;
     }
@@ -334,7 +331,6 @@ static void rm(nvidia_kernel_rmapi_ops_t *o, int kernel)
         struct obj *x = find(o->params.unmapMemory.hClient, o->params.unmapMemory.hMemory);
         CHECK(x && x->mem && x->maps == 1 && NvP64_VALUE(o->params.unmapMemory.pLinearAddress) == mems[x->mem].va);
         CHECK(find(o->params.unmapMemory.hClient, o->params.unmapMemory.hDevice));
-        if (x && mems[x->mem].vram) CHECK(!model_user_maps(BUS_AT(x->mem)));
         if (x) x->maps--;
         break; }
     case NV04_MAP_MEMORY_DMA: *st = mapDma(o); break;
@@ -444,11 +440,9 @@ void *mk_map_phys(uint64_t phys, uint64_t size, int cache)
 }
 uint64_t mk_mapped_phys(const void *va)
 {
-    for (int i = 1; i < NMEM; i++) if (mems[i].refs && mems[i].va == va) return misplace ? 0x1000 : BUS_AT(i);
+    for (int i = 1; i < NMEM; i++) if (mems[i].refs && mems[i].va == va) return BUS_AT(i);
     return 0;
 }
-/* the CPU's view of a BAR1 address */
-void *model_bar1(uint64_t phys) { return vram[(phys - BAR1) / 0x200000]; }
 int model_memories(void) { return memories(); }
 /* what a closed connection must leave: the completion event's client, device, subdevice and event, or nothing */
 int model_clean(void) { int n = count(0); return !mapped() && !memories() && (n == 4 ? count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1 : n == 0); }

@@ -72,7 +72,7 @@ typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
 
 struct nvc_accel_conn {
     NvHandle hClient, hDevice, hSubdevice, hVASpace;
-    NvHandle hKern;                     /* the kernel's client for CPU mappings (kMap), with K_DEVICE and K_SUBDEVICE */
+    NvHandle hKern;                     /* the kernel's client for its own CPU mappings (kMap), with K_DEVICE and K_SUBDEVICE */
     volatile NvU32 nextHandle;
     NvU64 kva, kvaSize, kvaUsed;        /* the kernel-managed VA range (VM_INIT) and what channels took of it */
     vmap *maps; NvU32 nmaps, mapCap;
@@ -85,9 +85,6 @@ typedef struct kmapping { NvHandle hDup, hDev; void *va; } kmapping;
 struct nvc_accel_bo {
     NvHandle hMem;
     NvU64 size;
-    int vram;
-    kmapping map;                       /* the BAR1 kernel mapping (VRAM, made on first CPU map) */
-    NvU64 bar1Phys;
     nvc_pagelist pages;                 /* system memory: the user client's pages */
 };
 
@@ -409,7 +406,7 @@ int nvc_accel_getparam(nvc_accel_conn *c, uint64_t param, uint64_t *v)
     case AGPU_PARAM_BUS_TYPE: *v = 2; return AGPU_OK;
     case AGPU_PARAM_CHIPSET_ID: *v = (boot0() >> 20) & 0x1ff; return AGPU_OK;
     case AGPU_PARAM_FB_SIZE: return fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE, v);
-    case AGPU_PARAM_VRAM_BAR_SIZE: *v = d->desc.bar[1].size; return AGPU_OK;   /* RM's BAR1 window may be less: spec */
+    case AGPU_PARAM_VRAM_BAR_SIZE: *v = 0; return AGPU_OK;    /* no AGPU_FEATURE_VRAM_MAP (gpuclient.cpp, struct Bo) */
     case AGPU_PARAM_VRAM_USED: {
         NvU64 size, free;
         if (fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE, &size) || fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE, &free))
@@ -456,7 +453,6 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
     o->pci_domain = d->desc.domain; o->pci_bus = d->desc.bus; o->pci_dev = d->desc.dev; o->pci_func = d->desc.fn;
     o->revision = (NvU8)(b0 & 0xff);
     fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE, &o->vram_size);
-    o->vram_bar_size = d->desc.bar[1].size;
     graphUnits(c, &o->gpc_count, &o->tpc_count);
     {
         static const char hx[] = "0123456789ABCDEF";
@@ -487,23 +483,26 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
 /* The engine classes the device has, picked as NVK picks them: per engine the highest class with its low byte. */
 int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *out, uint32_t max, uint32_t *n)
 {
-    static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS p;   /* 800 bytes: not on a 16 KiB kernel stack */
     static const struct { NvU32 engine, lo; } want[] = {
         { AGPU_ENGINE_COPY, 0xb5 }, { AGPU_ENGINE_2D, 0x2d }, { AGPU_ENGINE_3D, 0x97 }, { AGPU_ENGINE_M2MF, 0x40 },
         { AGPU_ENGINE_COMPUTE, 0xc0 },
     };
+    NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *p = mk_alloc(sizeof(*p));      /* 800 bytes: not on the stack above RM, and not
+                                                                               shared: two programs may ask at once */
+    NvU32 st;
     unsigned i, k;
     *n = 0;
-    mk_memset(&p, 0, sizeof(p));
-    if (uControl(c, c->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &p, sizeof(p))) return AGPU_EIO;
-    for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+    if (!p) return AGPU_ENOMEM;
+    st = uControl(c, c->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, p, sizeof(*p));
+    for (i = 0; !st && i < sizeof(want) / sizeof(want[0]); i++) {
         NvU32 best = 0;
         if (!(engines & want[i].engine)) continue;
-        for (k = 0; k < p.numClasses && k < NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE; k++)
-            if ((p.classList[k] & 0xff) == want[i].lo && p.classList[k] > best && p.classList[k] > 0x9000) best = p.classList[k];
+        for (k = 0; k < p->numClasses && k < NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE; k++)
+            if ((p->classList[k] & 0xff) == want[i].lo && p->classList[k] > best && p->classList[k] > 0x9000) best = p->classList[k];
         if (best && *n < max) out[(*n)++] = best;
     }
-    return AGPU_OK;
+    mk_free(p, sizeof(*p));
+    return st ? AGPU_EIO : AGPU_OK;
 }
 
 int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *o)
@@ -594,7 +593,7 @@ int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kaddr, uint64_t ksize)
 }
 
 /* ---- memory ------------------------------------------------------------------------------------------------------------ */
-int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, int mappable, nvc_accel_bo **out)
+int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, nvc_accel_bo **out)
 {
     NV_MEMORY_ALLOCATION_PARAMS m;
     nvc_accel_bo *b = mk_alloc(sizeof(*b));
@@ -613,8 +612,7 @@ int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t
     st = uAlloc(c, c->hDevice, b->hMem, NV01_MEMORY_LOCAL_USER, &m);
     if (st) { mk_free(b, sizeof(*b)); return status_err(st) == AGPU_EIO ? AGPU_ENOSPC : status_err(st); }
     b->size = size;
-    b->vram = 1;
-    (void)kind; (void)mappable;         /* the kind is a property of each mapping (VM_BIND), as on nouveau */
+    (void)kind;                         /* the kind is a property of each mapping (VM_BIND), as on nouveau */
     *out = b;
     return AGPU_OK;
 }
@@ -644,31 +642,9 @@ int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages,
     return AGPU_OK;
 }
 
-int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t *phys, uint64_t *size)
-{
-    if (!b->vram) return AGPU_EINVAL;
-    if (nvc_bar1_taken()) return AGPU_ENODEV;
-    if (!b->map.va) {
-        NvU64 base = nvc_the_dev->desc.bar[1].phys, end = base + nvc_the_dev->desc.bar[1].size;
-        NvU32 st = kMap(c, K_SUBDEVICE, b->hMem, b->size, "video memory", &b->map);
-        if (st) return status_err(st);
-        b->bar1Phys = mk_mapped_phys(b->map.va);
-        /* this address goes to a user process: only ever a piece of the card's own window */
-        if (b->bar1Phys < base || b->bar1Phys + b->size > end) {
-            mk_log("accel: CPU mapping of video memory at 0x%llx, outside BAR1: refused", (unsigned long long)b->bar1Phys);
-            kUnmap(c, &b->map);
-            return AGPU_EIO;
-        }
-    }
-    *phys = b->bar1Phys;
-    *size = b->size;
-    return AGPU_OK;
-}
-
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 {
     if (!b) return;
-    kUnmap(c, &b->map);
     uFree(c, c->hDevice, b->hMem);
     mk_free(b, sizeof(*b));
 }

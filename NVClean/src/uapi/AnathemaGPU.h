@@ -28,8 +28,8 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 1                        /* additions only: selectors, parameters, feature bits, struct tails.
-                                                   1.1: SURFACE_WRITE_FENCE */
+#define AGPU_ABI_MINOR 2                        /* additions only: selectors, parameters, feature bits, struct tails.
+                                                   1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
 /* ---- selectors (IOConnectCallMethod) -----------------------------------------------------------------------------
@@ -78,7 +78,7 @@ enum agpu_param {
     AGPU_PARAM_GRAPH_UNITS      = 13,   /* GPC count 7:0, TPC count 23:8 (as nouveau) */
     AGPU_PARAM_PTIMER_TIME      = 14,   /* the GPU's timer, ns */
     AGPU_PARAM_EXEC_PUSH_MAX    = 17,   /* most agpu_exec_push entries in one EXEC */
-    AGPU_PARAM_VRAM_BAR_SIZE    = 18,   /* bytes of BAR1 user space can map through (see the spec: may be less than BAR1) */
+    AGPU_PARAM_VRAM_BAR_SIZE    = 18,   /* bytes of VRAM the CPU can see; 0: none (no AGPU_FEATURE_VRAM_MAP) */
     AGPU_PARAM_VRAM_USED        = 19,   /* bytes of VRAM in use, all clients (VK_EXT_memory_budget) */
     AGPU_PARAM_HAS_VMA_TILEMODE = 20,   /* 1: VM_BIND takes a PTE kind and tiled BO_NEW works (AGPU_FEATURE_TILED) */
 
@@ -119,6 +119,8 @@ enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
 #define AGPU_FEATURE_USER_SUBMIT       (1ull << 17) /* reserved for user-mode submission (GPFIFO + doorbell maps) */
 #define AGPU_FEATURE_SURFACE_WRITE_FENCE (1ull << 18) /* 1.1: SURFACE_WRITE_FENCE: whenever this driver's display shows an
                                                          IOSurface, it first waits (bounded) for its write fences */
+#define AGPU_FEATURE_VRAM_MAP          (1ull << 19) /* 1.2: this connection may map VRAM for the CPU. Clear: memory the CPU
+                                                         maps is system memory, and BO_NEW places MAPPABLE there */
 
 /* ---- device ------------------------------------------------------------------------------------------------------- */
 enum { AGPU_PLATFORM_DISCRETE = 0, AGPU_PLATFORM_IGP = 1, AGPU_PLATFORM_SOC = 2 };
@@ -150,11 +152,13 @@ struct agpu_zcull_info {
 };
 
 /* ---- buffer objects ------------------------------------------------------------------------------------------------
- * A BO's memory is mapped into the caller with IOConnectMapMemory64(connection, type = map_handle, ...): VRAM through
- * BAR1 write-combined, system memory cached. kIOMapFixedAddress places it (AGPU_FEATURE_MAP_FIXED). */
+ * A BO's memory is mapped into the caller with IOConnectMapMemory64(connection, type = map_handle, ...): system memory
+ * cached, VRAM write-combined and only with AGPU_FEATURE_VRAM_MAP. Without that bit VRAM has map_handle 0, VRAM | GART |
+ * MAPPABLE is system memory, and VRAM | MAPPABLE is refused (kIOReturnUnsupported): the CPU reaches VRAM through copies by
+ * the GPU. kIOMapFixedAddress places a mapping (AGPU_FEATURE_MAP_FIXED). */
 #define AGPU_BO_DOMAIN_VRAM      (1u << 1)      /* NOUVEAU_GEM_DOMAIN_* values */
 #define AGPU_BO_DOMAIN_GART      (1u << 2)      /* system memory the GPU reaches over PCIe */
-#define AGPU_BO_DOMAIN_MAPPABLE  (1u << 3)      /* the CPU will map it (VRAM: placed where BAR1 reaches) */
+#define AGPU_BO_DOMAIN_MAPPABLE  (1u << 3)      /* the CPU will map it: see above for VRAM */
 #define AGPU_BO_DOMAIN_COHERENT  (1u << 4)
 #define AGPU_BO_DOMAIN_NO_SHARE  (1u << 5)      /* never exported */
 #define AGPU_BO_DOMAIN_IOSURFACE (1u << 16)     /* ours, in BO_INFO: wraps an IOSurface's pages */

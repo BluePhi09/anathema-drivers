@@ -13,7 +13,6 @@ static int fails;
 void model_enter(void) {}
 void model_leave(void) {}
 void model_failed(const char *what, int line) { printf("accelcheck: FAILED %s (line %d)\n", what, line); fails++; }
-int model_user_maps(uint64_t phys) { return 0; }
 void *mk_alloc(size_t n) { return calloc(1, n); }
 void mk_free(void *p, size_t n) { free(p); }
 void mk_log(const char *fmt, ...) {}
@@ -29,7 +28,7 @@ int main(void)
     nvc_accel_conn *c = NULL;
     nvc_accel_bo *b = NULL;
     nvc_accel_chan *ch = NULL;
-    uint64_t phys = 0, size = 0;
+    uint64_t v = 1;
     int idle;
     model_init();
     CHECK(nvc_accel_open(&c) == AGPU_OK && c);
@@ -37,24 +36,9 @@ int main(void)
     CHECK(nvc_accel_vm_init(c, 1ull << 39, 1ull << 39) == AGPU_OK);
     idle = count(0);
 
-    /* a video memory buffer: mapped once, inside BAR1, and gone with the buffer */
-    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, 1, &b) == AGPU_OK);
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_OK && size == 1 << 20);
-    CHECK(phys >= BAR1 && phys + size <= BAR1 + 0x10000000 && mapped() == 1);
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_OK && mapped() == 1);
-    nvc_accel_bo_free(c, b);
-    CHECK(!mapped() && !memories() && count(0) == idle);
-
-    /* refusals reach the caller and leave nothing behind */
-    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, 1, &b) == AGPU_OK);
-    failDup = NV_ERR_INVALID_ARGUMENT;
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_EINVAL && !mapped() && memories() == 1);
-    failDup = 0; failMap = NV_ERR_INSUFFICIENT_RESOURCES;
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_ENOSPC && !mapped() && count(0) == idle + 1);
-    failMap = 0; misplace = 1;
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_EIO && !mapped() && count(0) == idle + 1);
-    misplace = 0;
-    CHECK(nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_OK);
+    /* a video memory buffer: never mapped for the CPU, and gone when freed. The card says so too */
+    CHECK(!(nvc_accel_features() & AGPU_FEATURE_VRAM_MAP) && nvc_accel_getparam(c, AGPU_PARAM_VRAM_BAR_SIZE, &v) == AGPU_OK && !v);
+    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) == AGPU_OK && !mapped() && memories() == 1);
     nvc_accel_bo_free(c, b);
     CHECK(!mapped() && !memories() && count(0) == idle);
 
@@ -68,12 +52,17 @@ int main(void)
         nvc_accel_chan_free(c, ch);
     }
     CHECK(!mapped());
+    /* refusals of its CPU mappings reach the caller and leave nothing behind */
+    idle = count(0);
     failMap = NV_ERR_NO_MEMORY;
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped());
-    failMap = 0;
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    failMap = 0; failDup = NV_ERR_INVALID_ARGUMENT;
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    failDup = 0;
 
-    /* close with a buffer still mapped: everything goes but the completion event's client (device, subdevice, event) */
-    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, 1, &b) == AGPU_OK && nvc_accel_bo_bar1(c, b, &phys, &size) == AGPU_OK);
+    /* close with a buffer and a channel alive: everything goes but the completion event's client (device, subdevice, event) */
+    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) == AGPU_OK);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && mapped() == 2);
     nvc_accel_close(c);
     CHECK(!mapped() && !memories() && count(0) == 4 && count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1);
     if (fails) return 1;

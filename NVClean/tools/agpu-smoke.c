@@ -1,7 +1,7 @@
 /*
  * agpu-smoke: exercises the GPU user client of src/uapi/AnathemaGPU.h on a running driver, step by step, and says
  * which step failed. A failed step does not end the run: what depends on it is listed as skipped, the rest still runs.
- * The CPU writes to video memory only after the GPU has shown that the mapping is this program's own buffer. For a macOS
+ * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
  *   agpu-smoke [--sync] [--fault] [--console]
@@ -41,6 +41,10 @@ extern CFTypeRef IORegistryEntryCreateCFProperty(io_object_t entry, CFTypeRef ke
 extern CFTypeRef CFStringCreateWithCString(CFTypeRef alloc, const char *s, uint32_t encoding);
 extern unsigned char CFNumberGetValue(CFTypeRef number, long type, void *value);
 extern void CFRelease(CFTypeRef cf);
+/* <mach/mach_vm.h> */
+extern kern_return_t mach_vm_remap(mach_port_t task, uint64_t *address, uint64_t size, uint64_t mask, int flags, mach_port_t from,
+                                   uint64_t fromAddress, int copy, int *cur, int *max, unsigned inherit);
+extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint64_t size);
 #define kCFStringEncodingUTF8 0x08000100u
 #define kCFNumberSInt32Type 3
 #define kIOMapAnywhere 1u
@@ -48,6 +52,7 @@ extern void CFRelease(CFTypeRef cf);
 #define R_NODEVICE   0xe00002c0u
 #define R_BADARG     0xe00002c2u
 #define R_EXCLUSIVE  0xe00002c5u
+#define R_UNSUPPORTED 0xe00002c7u
 #define R_TIMEOUT    0xe00002d6u
 #define R_NOTREADY   0xe00002d8u
 #define R_NOTFOUND   0xe00002f0u
@@ -168,14 +173,19 @@ static uint32_t boNew(struct bo *b, uint32_t domain, uint64_t size)
     uint64_t at = 0;
     memset(&n, 0, sizeof n);
     memset(b, 0, sizeof *b);
-    n.info.domain = domain | AGPU_BO_DOMAIN_MAPPABLE;
+    n.info.domain = domain == AGPU_BO_DOMAIN_VRAM ? domain : domain | AGPU_BO_DOMAIN_MAPPABLE;
     n.info.size = size;
     if ((r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n))) return r;
     b->i = n.info;
+    if (domain == AGPU_BO_DOMAIN_VRAM) return 0;        /* the CPU sees it through copies by the GPU */
     say("     -> map buffer %u", n.info.handle);
     b->mapRc = (uint32_t)IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &at, &b->len, kIOMapAnywhere);
     if (!b->mapRc && b->len >= size) b->cpu = (volatile uint32_t *)(uintptr_t)at;
     return 0;
+}
+static void unmap(const struct bo *b)
+{
+    if (b->cpu) IOConnectUnmapMemory64(C, (uint32_t)b->i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)b->cpu);
 }
 static uint32_t bind(uint32_t op, uint32_t flags, uint32_t handle, uint64_t va, uint64_t off, uint64_t range)
 {
@@ -194,7 +204,7 @@ static void fill(const struct bo *b, uint64_t bytes, uint32_t seed)
 {
     uint32_t i;
     for (i = 0; i < bytes / 4; i++) b->cpu[i] = pattern(i, seed);
-    __asm__ volatile("mfence" ::: "memory");       /* video memory is mapped write-combined */
+    __asm__ volatile("mfence" ::: "memory");
 }
 
 /* ---- pushes: incrementing methods on a subchannel ------------------------------------------------------------------------ */
@@ -234,6 +244,7 @@ static uint32_t exec(int32_t ch, uint32_t waitH, uint64_t waitV, uint32_t sigH, 
 }
 
 #define SEC 1000000000ull
+#define SZ (1u << 20)
 /* run what was built: signal the next point of s when it is done and wait for that, at most 2 s */
 static uint64_t point;
 static uint32_t run(int32_t ch, uint32_t s, uint32_t *waited)
@@ -243,8 +254,60 @@ static uint32_t run(int32_t ch, uint32_t s, uint32_t *waited)
     return r;
 }
 
+/* without AGPU_FEATURE_VRAM_MAP a program gets no address of video memory, whichever way it asks */
+static void directMap(const struct bo *vid, uint64_t window)
+{
+    struct agpu_bo_new n;
+    uint64_t at = 0, len = 0, par;
+    uint32_t r, r2 = R_UNSUPPORTED, rp;
+    if (param(AGPU_PARAM_FEATURES, 0) & AGPU_FEATURE_VRAM_MAP) { skip("direct map refused", "this driver allows it"); return; }
+    memset(&n, 0, sizeof n);
+    n.info.domain = AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE;
+    n.info.size = SZ;
+    r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n);
+    if (!r) in1(AGPU_BO_CLOSE, n.info.handle);
+    if (vid->i.handle) {
+        r2 = (uint32_t)IOConnectMapMemory64(C, vid->i.handle, mach_task_self(), &at, &len, kIOMapAnywhere);
+        if (!r2) IOConnectUnmapMemory64(C, vid->i.handle, mach_task_self(), at);
+    }
+    par = param(AGPU_PARAM_VRAM_BAR_SIZE, &rp);
+    step(r == R_UNSUPPORTED && r2 && !vid->i.map_handle && !rp && !par && !window, "direct map refused", "BO_NEW 0x%x (want 0x%x), map 0x%x, "
+         "map handle %llu, window %llu", r, R_UNSUPPORTED, r2, (unsigned long long)vid->i.map_handle, (unsigned long long)(par | window));
+}
+
+/* A buffer closed while mapped, and one whose mapping was copied (mach_vm_remap) before it was dropped and the buffer closed:
+ * the memory stays this program's, new buffers must not show through */
+static void leftover(void)
+{
+    struct bo old, nw[4];
+    uint64_t twin;
+    uint32_t r, r2, k, bad;
+    int pass, cur, max;
+    for (pass = 0; pass < 2; pass++) {
+        const char *name = pass ? "copied mapping" : "closed while mapped";
+        r = boNew(&old, AGPU_BO_DOMAIN_GART, SZ);
+        if (r || !old.cpu) { step(0, name, "0x%x, map 0x%x", r, old.mapRc); continue; }
+        fill(&old, SZ, 11 + (uint32_t)pass);
+        if (pass) {
+            twin = 0;
+            r = (uint32_t)mach_vm_remap(mach_task_self(), &twin, SZ, 0, 1 /* anywhere */, mach_task_self(), (uint64_t)(uintptr_t)old.cpu, 0, &cur, &max, 2 /* none */);
+            unmap(&old);
+            if (r) { in1(AGPU_BO_CLOSE, old.i.handle); skip(name, "the system refuses the copy"); continue; }
+            old.cpu = (volatile uint32_t *)(uintptr_t)twin;
+        }
+        r = in1(AGPU_BO_CLOSE, old.i.handle);
+        for (k = 0, r2 = 0; k < 4; k++) {
+            uint32_t e = boNew(&nw[k], AGPU_BO_DOMAIN_GART, SZ);
+            if (e) r2 = e; else if (nw[k].cpu) fill(&nw[k], SZ, 20 + k);
+        }
+        bad = wrong(&old, SZ, 11 + (uint32_t)pass);
+        for (k = 0; k < 4; k++) if (nw[k].i.handle) { unmap(&nw[k]); in1(AGPU_BO_CLOSE, nw[k].i.handle); }
+        step(!r && !r2 && !bad, name, "0x%x 0x%x, wrong words %u", r, r2, bad);
+        if (pass) mach_vm_deallocate(mach_task_self(), twin, SZ);
+    }
+}
+
 static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
-#define SZ (1u << 20)
 
 static int32_t channel(uint32_t eng3d, uint32_t compute, uint32_t ce, uint32_t *rc)
 {
@@ -269,7 +332,7 @@ static void gpu(int fault)
     size_t l = sizeof cls;
     uint64_t eng = 0x7f, t;
     int32_t ch = -1;
-    int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go, copied = 0, seen = 0;
+    int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go;
 
     memset(&sys, 0, sizeof sys); memset(&vid, 0, sizeof vid);
 
@@ -296,8 +359,7 @@ static void gpu(int fault)
     step(!r && sys.cpu, "BO system memory", "0x%x, map 0x%x, %llu bytes", r, sys.mapRc, (unsigned long long)sys.len);
     r = boNew(&vid, AGPU_BO_DOMAIN_VRAM, SZ);
     step(!r && (vid.i.domain & AGPU_BO_DOMAIN_VRAM), "BO video memory", "0x%x, domain 0x%x", r, vid.i.domain);
-    if (r) skip("video memory CPU map", "no buffer");
-    else step(vid.cpu != 0, "video memory CPU map", "0x%x, %llu bytes", vid.mapRc, (unsigned long long)vid.len);
+    directMap(&vid, di.vram_bar_size);
     r = boNew(&pushBo, AGPU_BO_DOMAIN_GART, 1u << 18);
     step(!r && pushBo.cpu, "BO pushes", "0x%x, map 0x%x", r, pushBo.mapRc);
     if (sys.cpu) { fill(&sys, SZ, 1); bad = wrong(&sys, SZ, 1); step(!bad, "CPU access", "wrong words in system memory: %u", bad); }
@@ -332,7 +394,7 @@ static void gpu(int fault)
         go = step(!r && !r2 && sys.cpu[0] == 0x600df00d, "EXEC value", "exec 0x%x, wait 0x%x, memory 0x%x", r, r2, sys.cpu[0]);
     } else skip("EXEC value", "no channel, or nothing bound for it");
 
-    /* 1 MiB each way on the copy engine. Back in system memory it needs no CPU mapping of video memory */
+    /* 1 MiB each way on the copy engine */
     if (go && vidOn) {
         fill(&sys, SZ, 3);
         copy(SYS_VA, VID_VA, SZ);
@@ -344,21 +406,8 @@ static void gpu(int fault)
         copy(VID_VA, SYS_VA, SZ);
         r = run(ch, s, &r2); bad = wrong(&sys, SZ, 3);
         go = !r && !r2;
-        copied = step(go && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+        step(go && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
     } else skip("copy from video", go ? "video memory not bound" : "no working channel");
-    /* the CPU reads first: only a mapping that shows what the GPU copied there is this buffer, and only then written */
-    if (copied && vid.cpu) {
-        bad = wrong(&vid, SZ, 3);
-        if (step(!bad, "video memory CPU read", "wrong words %u", bad)) {
-            seen = 1;
-            fill(&vid, SZ, 4);
-            copy(VID_VA, SYS_VA, SZ);
-            r = run(ch, s, &r2); bad = wrong(&sys, SZ, 4);
-            go = !r && !r2;
-            step(go && !bad, "video memory CPU write", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
-        } else skip("video memory CPU write", "the mapping is not shown to be this buffer");
-    } else { skip("video memory CPU read", "not mapped, or no copy to compare with"); skip("video memory CPU write", "not read first"); }
-
     /* unbacked sparse pages read as zero */
     if (go && sparseOn) {
         fill(&sys, 65536, 5);
@@ -433,27 +482,10 @@ static void gpu(int fault)
     if (chOn) { r = in1(AGPU_CHANNEL_FREE, (uint64_t)ch); step(!r, "CHANNEL_FREE", "0x%x", r); }
     else skip("CHANNEL_FREE", "no channel");
     if (vid.i.handle && !r) {
-        if (vid.cpu) IOConnectUnmapMemory64(C, (uint32_t)vid.i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)vid.cpu);
         r = in1(AGPU_BO_CLOSE, vid.i.handle); r2 = in1(AGPU_BO_CLOSE, vid.i.handle);
         step(!r && r2 == R_NOTFOUND, "BO_CLOSE", "0x%x, again 0x%x", r, r2);
     } else skip("BO_CLOSE", "no buffer, or the channel is still there");
-    /* a buffer closed while mapped stays this program's: new buffers must not show through the old mapping */
-    if (seen) {
-        struct bo old, nw[4];
-        uint32_t k;
-        r = boNew(&old, AGPU_BO_DOMAIN_VRAM, SZ);
-        if (!r && old.cpu) {
-            fill(&old, SZ, 11);
-            r = in1(AGPU_BO_CLOSE, old.i.handle);
-            for (k = 0, r2 = 0; k < 4; k++) { uint32_t e = boNew(&nw[k], AGPU_BO_DOMAIN_VRAM, SZ); if (e) r2 = e; else if (nw[k].cpu) fill(&nw[k], SZ, 12 + k); }
-            bad = wrong(&old, SZ, 11);
-            for (k = 0; k < 4; k++) if (nw[k].i.handle) {
-                if (nw[k].cpu) IOConnectUnmapMemory64(C, (uint32_t)nw[k].i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)nw[k].cpu);
-                in1(AGPU_BO_CLOSE, nw[k].i.handle);
-            }
-            step(!r && !r2 && !bad, "closed while mapped", "0x%x 0x%x, wrong words %u", r, r2, bad);
-        } else step(0, "closed while mapped", "0x%x, map 0x%x", r, old.mapRc);
-    } else skip("closed while mapped", "the mapping is not shown to be this program's");
+    leftover();
     if (s) in1(AGPU_SYNC_DESTROY, s);
 }
 

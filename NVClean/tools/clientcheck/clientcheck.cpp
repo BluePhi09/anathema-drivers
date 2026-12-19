@@ -35,7 +35,6 @@
 extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
-void *model_bar1(uint64_t phys);
 extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps;
 }
 
@@ -208,14 +207,6 @@ static std::vector<IOUserClient *> clients;
 struct Map { unsigned c; void *at; IOMemoryDescriptor *md; };
 static std::vector<Map> maps;           // as IOKit keeps them: with the connection's port, each with a reference on its descriptor
 static pthread_mutex_t mapsLock = PTHREAD_MUTEX_INITIALIZER;
-int model_user_maps(uint64_t phys)
-{
-    int n = 0;
-    pthread_mutex_lock(&mapsLock);
-    for (auto &m : maps) n += m.md->phys == phys;
-    pthread_mutex_unlock(&mapsLock);
-    return n;
-}
 static void dropMap(size_t i)
 {
     pthread_mutex_lock(&mapsLock);
@@ -269,7 +260,8 @@ int IOConnectMapMemory64(unsigned c, uint32_t type, unsigned, uint64_t *at, uint
 {
     MapCall a = memoryFor(c, type);
     if (a.rc) return a.rc;
-    void *p = a.md->bytes ? a.md->bytes : (uint8_t *)model_bar1(a.md->phys);
+    void *p = a.md->bytes;
+    CHECK(p && !a.md->phys);            // pages of its own, never a range of the card's
     pthread_mutex_lock(&mapsLock);
     maps.push_back({ c, p, a.md });
     pthread_mutex_unlock(&mapsLock);
@@ -285,6 +277,24 @@ int IOConnectUnmapMemory64(unsigned c, uint32_t type, unsigned, uint64_t at)
     for (size_t i = 0; i < maps.size(); i++)
         if (maps[i].c == c && maps[i].md == a.md && (uint64_t)maps[i].at == at) { dropMap(i); return 0; }
     return kIOReturnBadArgument;
+}
+// a copy of a mapping: IOKit has no mapping object for it, but it shares the memory object, which it keeps alive
+int mach_vm_remap(unsigned, uint64_t *to, uint64_t, uint64_t, int, unsigned, uint64_t from, int, int *, int *, unsigned)
+{
+    pthread_mutex_lock(&mapsLock);
+    for (size_t i = 0; i < maps.size(); i++) if ((uint64_t)maps[i].at == from) {
+        maps[i].md->retain();
+        maps.push_back({ 0, maps[i].at, maps[i].md });
+        *to = from;
+        break;
+    }
+    pthread_mutex_unlock(&mapsLock);
+    return 0;
+}
+int mach_vm_deallocate(unsigned, uint64_t at, uint64_t)
+{
+    for (size_t i = 0; i < maps.size(); i++) if (!maps[i].c && (uint64_t)maps[i].at == at) { dropMap(i); return 0; }
+    return 1;
 }
 // what agpu-smoke prints, one step a line
 static int smokeSteps;
@@ -316,8 +326,9 @@ static uint32_t boNew(uint32_t domain, uint64_t size, uint32_t **cpu)
     uint64_t at = 0, len = 0;
     n.info.domain = domain | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = size;
     *cpu = nullptr;
+    if (domain == AGPU_BO_DOMAIN_VRAM) n.info.domain = domain;     // the CPU cannot map it
     if (call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n)) return 0;
-    if (!IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, 1, &at, &len, 1)) *cpu = (uint32_t *)at;
+    if (n.info.map_handle && !IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, 1, &at, &len, 1)) *cpu = (uint32_t *)at;
     return n.info.handle;
 }
 static uint32_t bindOps(const agpu_vm_bind_op *op, uint32_t n, const agpu_sync *w = nullptr, uint32_t nw = 0, const agpu_sync *s = nullptr, uint32_t ns = 0)
@@ -386,7 +397,7 @@ static void limits(bool strict, bool hang)
     OK(!rc);
     hSys = boNew(AGPU_BO_DOMAIN_GART, 1 << 20, &sys);
     hVid = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &vid);
-    OK(hSys && hVid && sys && vid);
+    OK(hSys && hVid && sys && !vid);
 
     for (uint32_t i = 0; i < nsync; i++) {
         uint64_t zero = 0, h = 0;
@@ -460,7 +471,18 @@ static void limits(bool strict, bool hang)
         if (hang) CHECK(rc == (uint32_t)kIOReturnTimeout && model_dumps == 1);     // what is known of the stuck channel is in the log
         else OK(!rc && sys[0x20000] == 1 && sys[0x20000 + npush - 3] == npush - 2);
         if (strict && !hang) {
-            CHECK(vid && vid[0] == npush - 1 && vid[2048] == npush);
+            // what the last two wrote is in video memory, on either side of the hole: the copy engine brings it back
+            agpu_exec_push back[2];
+            for (uint32_t k = 0; k < 2; k++) {
+                uint32_t d[11] = { 1u << 29 | 8u << 16 | 4u << 13 | 0x400 >> 2, 0, MAPS + k * 8192, 0, VA + 0xc0000 + k * 8192, 4096, 4096, 4096, 1,
+                                   1u << 29 | 1u << 16 | 4u << 13 | 0x300 >> 2, 2 | 1u << 2 | 1u << 7 | 1u << 8 };
+                memcpy(sys + 0x24000 + k * 16, d, sizeof d);
+                back[k] = { VA + 0x90000 + k * 64, sizeof d, 0 };
+            }
+            agpu_sync one = { AGPU_SYNC_TIMELINE, hs[1], 4 };
+            agpu_sync_point done = { hs[1], 0, 4 };
+            CHECK(!execN((uint32_t)ch, back, 2, nullptr, 0, &one, 1) && !waitPoints(&done, 1, 5000000000ull));
+            CHECK(sys[0x30000] == npush - 1 && sys[0x30000 + 2048] == npush);
             CHECK(execN((uint32_t)ch, p.data(), PUSHES + 1, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnBadArgument);
             CHECK(execN((uint32_t)ch, p.data(), 1, w.data(), MAXS + 1, nullptr, 0) == (uint32_t)kIOReturnBadArgument);
         }
@@ -487,61 +509,94 @@ static void limits(bool strict, bool hang)
     model_hang = 0;
 }
 
-// Video memory stays the program's own for as long as the program maps it: after BO_CLOSE, after its last binding, and after
-// the connection is closed. Then it is freed without another call.
 static bool within(bool (*ok)(void)) { for (int i = 0; i < 2000; i++) { if (ok()) return true; usleep(1000); } return false; }
 static bool clean(void) { model_enter(); bool c = model_clean(); model_leave(); return c && !allocs; }
-static void stillMapped(int)
+// What the CPU can map (no AGPU_FEATURE_VRAM_MAP): system memory, which stays the program's own for as long as it maps it,
+// after BO_CLOSE, after the last binding and after the connection is closed. Video memory never, however it is asked for.
+static void mappings(int)
 {
     agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
     unsigned first, second;
-    uint32_t *a, *b, *n, hA, hB, words = (1 << 20) / 4;
-    uint64_t h;
-    static int before;
+    uint32_t *a, *b, hA, hB, words = (1 << 20) / 4;
+    uint64_t h, at = 0, len = 0, v = 1, p = AGPU_PARAM_VRAM_BAR_SIZE;
     CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &first)); CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &second));
     C = second; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
     C = first; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
-    before = model_memories();
-    auto back = [] { model_enter(); bool r = model_memories() == before; model_leave(); return r; };
-    // a program that fills new buffers of its own: none may show through a mapping of an old one
+
+    // the card says so in every place a program may look
+    agpu_device_info di;
+    CHECK(!call(AGPU_GETPARAM, &p, 1, nullptr, 0, &v, 1) && v == 0);
+    p = AGPU_PARAM_FEATURES; CHECK(!call(AGPU_GETPARAM, &p, 1, nullptr, 0, &v, 1) && !(v & AGPU_FEATURE_VRAM_MAP) && v & AGPU_FEATURE_EXEC);
+    CHECK(!call(AGPU_DEVICE_INFO, nullptr, 0, nullptr, 0, nullptr, 0, &di, sizeof di) && di.vram_bar_size == 0 && di.vram_size);
+    // asked for outright: refused. With system memory allowed: that. Not asked for: video memory with no number to map it by
+    agpu_bo_new n = {}; agpu_bo_info i = {};
+    int before = model_memories();
+    n.info.size = 1 << 20; n.info.domain = AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE;
+    CHECK(call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n) == (uint32_t)kIOReturnUnsupported && model_memories() == before);
+    n.info.domain |= AGPU_BO_DOMAIN_GART;
+    CHECK(!call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n) && (n.info.domain & 6) == AGPU_BO_DOMAIN_GART && n.info.map_handle);
+    CHECK(!IOConnectMapMemory64(first, (uint32_t)n.info.map_handle, 1, &at, &len, 1) && len == 1 << 20);
+    h = n.info.handle; CHECK(!IOConnectUnmapMemory64(first, (uint32_t)h, 1, at) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+    for (uint32_t d : { (uint32_t)AGPU_BO_DOMAIN_VRAM, AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART }) {
+        n = {}; n.info.size = 1 << 20; n.info.domain = d; n.info.map_handle = 77;
+        CHECK(!call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n) && (n.info.domain & 6) == AGPU_BO_DOMAIN_VRAM && !n.info.map_handle);
+        h = n.info.handle;
+        CHECK(!call(AGPU_BO_INFO, &h, 1, nullptr, 0, nullptr, 0, &i, sizeof i) && i.size == 1 << 20 && !i.map_handle);
+        CHECK(IOConnectMapMemory64(first, (uint32_t)h, 1, &at, &len, 1) == (int)kIOReturnUnsupported);
+        CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+        CHECK(IOConnectMapMemory64(first, (uint32_t)h, 1, &at, &len, 1) == (int)kIOReturnNotFound);
+    }
+    CHECK(IOConnectMapMemory64(first, 0, 1, &at, &len, 1) && model_memories() == before);
+
+    // another program that fills new buffers of its own: none may show through a mapping of an old one
     auto others = [&](uint32_t *old, uint32_t value) {
         C = second;
-        for (uint32_t i = 0; i < 6; i++) {
-            uint32_t *p, hN = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &p);
-            CHECK(hN && p && p != old);
-            if (p) for (uint32_t k = 0; k < words; k += 1024) p[k] = 0xbad;
-            h = hN; CHECK(!IOConnectUnmapMemory64(C, hN, 1, (uint64_t)p) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+        for (uint32_t k = 0; k < 6; k++) {
+            uint32_t *q, hN = boNew(AGPU_BO_DOMAIN_GART, 1 << 20, &q);
+            CHECK(hN && q && q != old);
+            if (q) for (uint32_t k = 0; k < words; k += 1024) { CHECK(!q[k]); q[k] = 0xbad; }
+            h = hN; CHECK(!IOConnectUnmapMemory64(C, hN, 1, (uint64_t)q) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
         }
         C = first;
         CHECK(old[0] == value && old[words - 1024] == value);
     };
-    auto fill = [&](uint32_t *p, uint32_t value) { for (uint32_t k = 0; k < words; k += 1024) p[k] = value; };
-
-    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &a); hB = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &b);
+    auto fill = [&](uint32_t *q, uint32_t value) { for (uint32_t k = 0; k < words; k += 1024) q[k] = value; };
+    hA = boNew(AGPU_BO_DOMAIN_GART, 1 << 20, &a); hB = boNew(AGPU_BO_DOMAIN_GART, 1 << 20, &b);
     CHECK(a && b); if (!a || !b) return;
     fill(a, 1); fill(b, 2);
     h = hA; CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
     others(a, 1);
-    CHECK(IOConnectMapMemory64(C, hA, 1, &h, &h, 1));       // no handle, no new mapping
-    // closed while bound: the last unbinding finds it still mapped
+    CHECK(IOConnectMapMemory64(C, hA, 1, &at, &len, 1) == (int)kIOReturnNotFound);      // no handle, no new mapping
     agpu_vm_bind_op on = { AGPU_VM_BIND_OP_MAP, 0, hB, 0, VA, 0, 1 << 20 }, off = { AGPU_VM_BIND_OP_UNMAP, 0, 0, 0, VA, 0, 1 << 20 };
-    h = hB; CHECK(!bindOps(&on, 1) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0) && !bindOps(&off, 1));
+    h = hB; CHECK(!bindOps(&on, 1) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0) && !bindOps(&off, 1) && model_memories() == before);
     others(b, 2); others(a, 1);
-    // the mappings go: so do the buffers, and nothing asked for it
-    dropPort(first);
-    CHECK(within(back));
-    // the usual order frees at once
-    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &n);
-    h = hA; CHECK(!IOConnectUnmapMemory64(C, hA, 1, (uint64_t)n) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0) && back());
-    // the connection closes before the port: one buffer still open, one closed, both mapped
-    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &a); hB = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &b);
-    CHECK(a && b); if (!a || !b) return;
-    fill(a, 3); fill(b, 4);
-    h = hB; CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
     closeOnly(first);
-    others(a, 3); others(b, 4);
-    CHECK(!IOServiceClose(second));
+    others(a, 1); others(b, 2);
     dropPort(first);
+    CHECK(!IOServiceClose(second));
+}
+
+// two programs ask for the classes at once: each gets all of them
+static void *classes(void *c)
+{
+    uint64_t all = 0x7f;
+    for (int i = 0; i < 300 && !fails; i++) {
+        uint32_t k[16] = {};
+        size_t l = sizeof k;
+        CHECK(!IOConnectCallMethod((unsigned)(uintptr_t)c, AGPU_CLASS_LIST, &all, 1, nullptr, 0, nullptr, nullptr, k, &l) && l == 5 * 4 && k[0] && k[4]);
+    }
+    return nullptr;
+}
+static void twoAsk(int)
+{
+    unsigned c[4];
+    pthread_t t[4];
+    for (auto &x : c) CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &x));
+    slowRm = true;
+    for (int i = 0; i < 4; i++) CHECK(!pthread_create(&t[i], nullptr, classes, (void *)(uintptr_t)c[i]));
+    for (auto &x : t) pthread_join(x, nullptr);
+    slowRm = false;
+    for (auto &x : c) CHECK(!IOServiceClose(x));
 }
 
 static void *gpuThread(void *) { for (;;) if (!model_gpu()) usleep(20); }
@@ -584,12 +639,14 @@ int main(int argc, char **argv)
     }, 0);
     int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
     int hang = inChild([](int) { limits(true, true); }, 0);
-    int still = inChild(stillMapped, 0);
+    int maps_ = inChild(mappings, 0);
+    int ask = inChild(twoAsk, 0);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
     if (result(lim)) { printf("clientcheck: the limits part failed\n"); bad++; }
     if (result(hang)) { printf("clientcheck: the hung GPU part failed\n"); bad++; }
-    if (result(still)) { printf("clientcheck: the still mapped part failed\n"); bad++; }
+    if (result(maps_)) { printf("clientcheck: the mappings part failed\n"); bad++; }
+    if (result(ask)) { printf("clientcheck: the class list part failed\n"); bad++; }
     if (result(probe)) { printf("clientcheck: the short run failed\n"); bad++; }
     // RM refuses its first call, its second, ...: nothing may break or be left over
     if (!bad) for (n = 1; n <= shared[0]; n += 8) {
