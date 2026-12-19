@@ -324,6 +324,10 @@ static int graphUnits(nvc_accel_conn *c, NvU32 *gpcs, NvU32 *tpcs)
 int nvc_accel_getparam(nvc_accel_conn *c, uint64_t param, uint64_t *v)
 {
     nvc_dev *d = nvc_the_dev;
+    /* c is NULL under nvc_mock=1: these ask the resource manager. An unknown parameter stays EINVAL there too */
+    if (!c && (param == AGPU_PARAM_FB_SIZE || param == AGPU_PARAM_VRAM_USED || param == AGPU_PARAM_GRAPH_UNITS ||
+               param == AGPU_PARAM_PTIMER_TIME))
+        return AGPU_ENODEV;
     if (!d) return AGPU_ENODEV;
     switch (param) {
     case AGPU_PARAM_PCI_VENDOR: *v = d->desc.vendor; return AGPU_OK;

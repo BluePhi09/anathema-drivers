@@ -249,7 +249,7 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
     case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
     case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | AGPU_FEATURE_SURFACE_WRITE_FENCE; return kIOReturnSuccess;
-    default: return conn ? toIOReturn(nvc_accel_getparam(conn, p, v)) : kIOReturnNoDevice;
+    default: return toIOReturn(nvc_accel_getparam(conn, p, v));
     }
 }
 
