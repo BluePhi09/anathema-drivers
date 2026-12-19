@@ -16,8 +16,8 @@
  * seen in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier).
  *
  * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Run on a card so far
- * (GB206, docs/VFIO-TESTPLAN.md): connections, the VA space, system memory buffers. Not yet: video memory seen by the
- * CPU, bindings, channels. tools/accelcheck.c checks the CPU mappings against a model of RM's rules.
+ * (GB206, docs/VFIO-TESTPLAN.md): connections, the VA space, buffers and the CPU's view of them. Not yet: bindings,
+ * channels. tools/accelcheck.c and tools/clientcheck run this file over a model of RM's rules.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -359,13 +359,15 @@ static NvU32 boot0(void)
 
 static int fbInfo(nvc_accel_conn *c, NvU32 index, NvU64 *v)
 {
-    NV2080_CTRL_FB_GET_INFO_V2_PARAMS p;
-    mk_memset(&p, 0, sizeof(p));
-    p.fbInfoListSize = 1;
-    p.fbInfoList[0].index = index;
-    if (uControl(c, c->hSubdevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, &p, sizeof(p))) return AGPU_EIO;
-    *v = (NvU64)p.fbInfoList[0].data << 10;     /* KiB */
-    return AGPU_OK;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS *p = mk_alloc(sizeof(*p));    /* 1 KiB: too much for the stack above RM */
+    NvU32 st;
+    if (!p) return AGPU_ENOMEM;
+    p->fbInfoListSize = 1;
+    p->fbInfoList[0].index = index;
+    st = uControl(c, c->hSubdevice, NV2080_CTRL_CMD_FB_GET_INFO_V2, p, sizeof(*p));
+    if (!st) *v = (NvU64)p->fbInfoList[0].data << 10;     /* KiB */
+    mk_free(p, sizeof(*p));
+    return st ? AGPU_EIO : AGPU_OK;
 }
 
 static int graphUnits(nvc_accel_conn *c, NvU32 *gpcs, NvU32 *tpcs)
@@ -831,15 +833,15 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     m.attr2 = DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _NO);
     m.size = CHAN_BLOCK;
     ch->hMem = newHandle(c);
-    if (uAlloc(c, c->hDevice, ch->hMem, NV01_MEMORY_SYSTEM, &m)) goto fail;
+    if (uAlloc(c, c->hDevice, ch->hMem, NV01_MEMORY_SYSTEM, &m)) { ch->hMem = 0; goto fail; }
     m.size = 0x1000;
     ch->hErr = newHandle(c);
-    if (uAlloc(c, c->hDevice, ch->hErr, NV01_MEMORY_SYSTEM, &m)) goto fail;
+    if (uAlloc(c, c->hDevice, ch->hErr, NV01_MEMORY_SYSTEM, &m)) { ch->hErr = 0; goto fail; }
     if (kMap(c, K_DEVICE, ch->hMem, CHAN_BLOCK, "a channel's block", &ch->memMap)) goto fail;
     ch->cpu = ch->memMap.va;
     mk_memset(ch->cpu, 0, CHAN_BLOCK);
     ch->gpu = c->kva + c->kvaUsed;
-    if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) goto fail;
+    if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) { ch->gpu = 0; goto fail; }
     c->kvaUsed += CHAN_BLOCK;
 
     mk_memset(&cp, 0, sizeof(cp));
@@ -903,10 +905,12 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     if (!ch) return;
     for (i = ch->nobj; i-- > 0;) uFree(c, ch->hChan, ch->hObj[i]);
     if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
-    /* the block's GPU mapping and kernel VA stay reserved: the kernel range is not reused in version 1 */
+    /* with the channel gone nothing reads its block. Its addresses stay used: the kernel range is not reused in version 1 */
+    if (ch->gpu) nvc_accel_unmap(c, ch->gpu, CHAN_BLOCK);
     kUnmap(c, &ch->memMap);
     kUnmap(c, &ch->errMap);
     if (ch->hErr) uFree(c, c->hDevice, ch->hErr);
+    if (ch->hMem) uFree(c, c->hDevice, ch->hMem);
     mk_free(ch, sizeof(*ch));
 }
 

@@ -39,6 +39,7 @@ cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c" && "$W/hostcheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
 	"$HERE/src/kext/gpusync.cpp" && "$W/synccheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck" && "$W/out/nvos/accelcheck"
+"$HERE/tools/clientcheck/run.sh" "$W"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }
 
 # ---- NVIDIA's code and the OS layer under it (NVIDIA headers) ----------------------------------------------------
@@ -58,8 +59,10 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL 
 # the build's identity in the record: unfinished starts are counted per build (a hash of the sources)
 BID=$(cd "$HERE" && find src build build.sh -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
+# the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
 for f in mk persist panic gpu fb gpusync surffence gpuclient; do
-	clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
+	case $f in gpusync | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
+	clang++ "${F[@]}" -Wframe-larger-than=$FL -Werror=frame-larger-than= -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done
 for f in info kmod_glue; do clang "${F[@]}" -c "$HERE/src/kext/$f.c" -o "$K/$f.o"; done

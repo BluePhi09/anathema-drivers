@@ -25,14 +25,19 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
   -DPORT_MODULE_mmio=0 -DRS_STANDALONE=0 -DRS_STANDALONE_TEST=0 -DRS_COMPATABILITY_MODE=1 -DRS_PROVIDES_API_STATE=0 \
   -DNV_CONTAINERS_NO_TEMPLATES -DNV_XZ_CUSTOM_MEM_HOOKS -DXZ_DEC_SINGLE \
   -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-braces -Werror=implicit-function-declaration \
-  -Werror=incompatible-pointer-types -Werror=int-conversion -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
+  -Werror=incompatible-pointer-types -Werror=int-conversion -Wframe-larger-than=1536 -Werror=frame-larger-than= -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
 
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \
   -Wno-incompatible-pointer-types    # uint64_t is long here, long long there
-$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(SRC)/accel.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
+
+# the same model for the test of the whole user client (tools/clientcheck/run.sh)
+$(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
 OURS := os nv registry firmware gpu kms stubs check family mock accel
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2

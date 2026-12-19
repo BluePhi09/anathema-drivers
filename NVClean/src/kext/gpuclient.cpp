@@ -25,6 +25,7 @@ static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 
 static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wait per frame (AnathemaNouveau's)
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
 
+static bool clientLog(void) { static int on = -1; if (on < 0) on = mk_boot_arg("nvc_clientlog", 0) != 0; return on; }
 static IOReturn toIOReturn(int e)
 {
     switch (e) {
@@ -160,6 +161,33 @@ template <typename T> struct Table {
     void destroy() { if (v) IODelete(v, T *, cap); v = nullptr; cap = 0; }
 };
 
+// The syncs a call names, up to kSyncMax of them: on the heap, as everything here that grows with a count. The kernel
+// stack is 16 KiB, and RM's calls need most of it (the first VM_BIND on a card overflowed it: 16 KiB of arrays in one
+// frame). build.sh refuses large frames in this directory.
+struct SyncRefs {
+    uint32_t n;
+    GSync **s;              // referenced
+    GSyncWaitPoint *p;      // the same objects with their points
+    static size_t bytes(uint32_t n) { return n * (sizeof(GSync *) + sizeof(GSyncWaitPoint)); }
+    bool alloc(uint32_t count)
+    {
+        n = 0; s = nullptr; p = nullptr; cap = count;
+        if (!count) return true;
+        p = (GSyncWaitPoint *)IOMallocZero(bytes(count));
+        s = (GSync **)(p + count);
+        return p != nullptr;
+    }
+    void add(GSync *o, uint64_t value) { gsync_ref(o); s[n] = o; p[n].s = o; p[n].value = value; n++; }
+    void drop()
+    {
+        for (uint32_t i = 0; i < n; i++) gsync_unref(s[i]);
+        if (p) IOFree(p, bytes(cap));
+        n = cap = 0; s = nullptr; p = nullptr;
+    }
+private:
+    uint32_t cap;
+};
+
 class NVCleanGPUClient : public IOUserClient {
     OSDeclareDefaultStructors(NVCleanGPUClient)
     task_t task;
@@ -174,8 +202,10 @@ class NVCleanGPUClient : public IOUserClient {
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
+    uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
     IOReturn dispatch(uint32_t sel, IOExternalMethodArguments *a);
+    IOReturn dispatchLarge(uint32_t sel, IOExternalMethodArguments *a);
     IOReturn getParam(uint64_t p, uint64_t *v);
     IOReturn syncWait(const agpu_sync_wait *w, const agpu_sync_point *p, uint64_t *first);
     IOReturn syncTransfer(const agpu_sync_transfer *t);
@@ -194,7 +224,8 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
     IOReturn exec(const agpu_exec *e);
-    bool getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync **refs);
+    IOReturn getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out);
+    IOReturn syncMany(uint32_t sel, const void *in, uint32_t n, uint64_t *values);
     void teardown();
 
 public:
@@ -256,26 +287,46 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
 // ---- syncs ---------------------------------------------------------------------------------------------------------
 IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_point *p, uint64_t *first)
 {
-    GSyncWaitPoint pts[kSyncMax];
+    SyncRefs r;
     IOReturn rc = kIOReturnSuccess;
-    uint32_t i, got = 0, hit = 0;
+    uint32_t hit = 0;
+    if (!r.alloc(w->count)) return kIOReturnNoMemory;
     IOLockLock(lock);
-    for (i = 0; i < w->count; i++) {
+    for (uint32_t i = 0; !rc && i < w->count; i++) {
         GSync *s = syncs.get(p[i].handle);
-        if (!s) { rc = kIOReturnNotFound; break; }
-        gsync_ref(s);
-        pts[i].s = s;
-        pts[i].value = p[i].value;
-        got++;
+        if (s) r.add(s, p[i].value); else rc = kIOReturnNotFound;
     }
     IOLockUnlock(lock);
     if (!rc) {
         uint32_t f = (w->flags & AGPU_SYNC_WAIT_ALL ? GSYNC_WAIT_ALL : 0) |
                      (w->flags & AGPU_SYNC_WAIT_SUBMITTED ? GSYNC_WAIT_SUBMITTED : 0);
-        rc = gsync_wait(pts, got, f, w->timeout_ns, &hit, &closing);
+        rc = gsync_wait(r.p, r.n, f, w->timeout_ns, &hit, &closing);
         *first = hit;
     }
-    for (i = 0; i < got; i++) gsync_unref(pts[i].s);
+    r.drop();
+    return rc;
+}
+
+// SYNC_SIGNAL, SYNC_RESET and SYNC_QUERY: all the objects named, or none
+IOReturn NVCleanGPUClient::syncMany(uint32_t sel, const void *in, uint32_t n, uint64_t *values)
+{
+    const agpu_sync_point *pt = (const agpu_sync_point *)in;
+    const uint32_t *hs = (const uint32_t *)in;
+    SyncRefs r;
+    IOReturn rc = kIOReturnSuccess;
+    if (!r.alloc(n)) return kIOReturnNoMemory;
+    IOLockLock(lock);
+    for (uint32_t i = 0; !rc && i < n; i++) {
+        GSync *s = syncs.get(sel == AGPU_SYNC_SIGNAL ? pt[i].handle : hs[i]);
+        if (s) r.add(s, sel == AGPU_SYNC_SIGNAL ? pt[i].value : 0); else rc = kIOReturnNotFound;
+    }
+    IOLockUnlock(lock);
+    for (uint32_t i = 0; !rc && i < n; i++) {
+        if (sel == AGPU_SYNC_SIGNAL) gsync_signal(r.s[i], r.p[i].value);
+        else if (sel == AGPU_SYNC_RESET) gsync_reset(r.s[i]);
+        else values[i] = gsync_value(r.s[i]);
+    }
+    r.drop();
     return rc;
 }
 
@@ -432,6 +483,7 @@ IOReturn NVCleanGPUClient::clientMemoryForType(UInt32 type, IOOptionBits *option
     }
     if (md) md->retain();
     IOLockUnlock(lock);
+    if (clientLog()) mk_log("client: map buffer %u: %s", (unsigned)type, md ? "ok" : "failed");
     if (!md) return b ? kIOReturnNoResources : kIOReturnNotFound;
     *memory = md;       // IOUserClient releases it after making the mapping
     return kIOReturnSuccess;
@@ -499,49 +551,52 @@ IOReturn NVCleanGPUClient::vmBind(const agpu_vm_bind *a)
     // which is what Vulkan's sparse-binding queue needs. (A bind worker can take them later without a change here.)
     bool async = a->flags & AGPU_VM_BIND_RUN_ASYNC;
     if (!async && (a->wait_count || a->sig_count)) return kIOReturnBadArgument;
-    agpu_sync ws[kSyncMax], ss[kSyncMax];
-    GSync *wr[kSyncMax], *sr[kSyncMax];
-    if (!getSyncs(a->wait_ptr, a->wait_count, ws, wr)) return kIOReturnBadArgument;
-    if (!getSyncs(a->sig_ptr, a->sig_count, ss, sr)) { for (uint32_t i = 0; i < a->wait_count; i++) gsync_unref(wr[i]); return kIOReturnBadArgument; }
-    IOReturn rc = kIOReturnSuccess;
-    if (a->wait_count) {
-        GSyncWaitPoint p[kSyncMax];
-        for (uint32_t i = 0; i < a->wait_count; i++) { p[i].s = wr[i]; p[i].value = ws[i].flags & AGPU_SYNC_TIMELINE ? ws[i].timeline_value : 1; }
-        rc = gsync_wait(p, a->wait_count, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
-    }
-    for (uint32_t i = 0; !rc && i < a->op_count; i += 64) {
-        agpu_vm_bind_op ops[64];
-        uint32_t n = a->op_count - i < 64 ? a->op_count - i : 64;
+    SyncRefs wait, sig;
+    IOReturn rc = getSyncs(a->wait_ptr, a->wait_count, &wait);
+    if (rc) return rc;
+    rc = getSyncs(a->sig_ptr, a->sig_count, &sig);
+    if (rc) { wait.drop(); return rc; }
+    const uint32_t chunk = a->op_count < 64 ? a->op_count : 64;
+    agpu_vm_bind_op *ops = chunk ? IONew(agpu_vm_bind_op, chunk) : nullptr;
+    if (chunk && !ops) rc = kIOReturnNoMemory;
+    if (!rc && wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    for (uint32_t i = 0; !rc && i < a->op_count; i += chunk) {
+        uint32_t n = a->op_count - i < chunk ? a->op_count - i : chunk;
         if (copyin((user_addr_t)(a->op_ptr + i * sizeof(agpu_vm_bind_op)), ops, n * sizeof(agpu_vm_bind_op))) { rc = kIOReturnBadArgument; break; }
         IOLockLock(lock);
         for (uint32_t k = 0; !rc && k < n; k++) rc = bindOne(&ops[k]);
         IOLockUnlock(lock);
     }
-    if (!rc)
-        for (uint32_t i = 0; i < a->sig_count; i++) gsync_signal(sr[i], ss[i].flags & AGPU_SYNC_TIMELINE ? ss[i].timeline_value : 1);
-    for (uint32_t i = 0; i < a->wait_count; i++) gsync_unref(wr[i]);
-    for (uint32_t i = 0; i < a->sig_count; i++) gsync_unref(sr[i]);
+    if (ops) IODelete(ops, agpu_vm_bind_op, chunk);
+    for (uint32_t i = 0; !rc && i < sig.n; i++) gsync_signal(sig.s[i], sig.p[i].value);
+    wait.drop();
+    sig.drop();
     return rc;
 }
 
-// Reads n agpu_sync from the caller and references their objects; false (nothing referenced) on any bad one.
-bool NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync **refs)
+// Reads n agpu_sync from the caller and references their objects. On any bad one an error, with nothing to drop.
+IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 {
-    if (!n) return true;
-    if (copyin((user_addr_t)ptr, out, n * sizeof(agpu_sync))) return false;
-    IOLockLock(lock);
-    uint32_t i;
-    for (i = 0; i < n; i++) {
-        uint32_t t = out[i].flags & AGPU_SYNC_TYPE_MASK;
-        GSync *s = syncs.get(out[i].handle);
-        if (!s || (t != AGPU_SYNC_BINARY && t != AGPU_SYNC_TIMELINE) || (t == AGPU_SYNC_TIMELINE && !out[i].timeline_value)) break;
-        gsync_ref(s);
-        refs[i] = s;
+    if (!out->alloc(n)) return kIOReturnNoMemory;
+    if (!n) return kIOReturnSuccess;
+    IOReturn rc = kIOReturnSuccess;
+    agpu_sync *in = IONew(agpu_sync, n);
+    if (!in) rc = kIOReturnNoMemory;
+    else if (copyin((user_addr_t)ptr, in, n * sizeof(agpu_sync))) rc = kIOReturnBadArgument;
+    if (!rc) {
+        IOLockLock(lock);
+        for (uint32_t i = 0; !rc && i < n; i++) {
+            uint32_t t = in[i].flags & AGPU_SYNC_TYPE_MASK;
+            GSync *s = syncs.get(in[i].handle);
+            if (!s || (t != AGPU_SYNC_BINARY && t != AGPU_SYNC_TIMELINE) || (t == AGPU_SYNC_TIMELINE && !in[i].timeline_value))
+                rc = kIOReturnBadArgument;
+            else out->add(s, t == AGPU_SYNC_TIMELINE ? in[i].timeline_value : 1);
+        }
+        IOLockUnlock(lock);
     }
-    IOLockUnlock(lock);
-    if (i == n) return true;
-    while (i--) gsync_unref(refs[i]);
-    return false;
+    if (in) IODelete(in, agpu_sync, n);
+    if (rc) out->drop();
+    return rc;
 }
 
 // ---- surface write fences (1.1) --------------------------------------------------------------------------------------
@@ -549,7 +604,6 @@ bool NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync 
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
 IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
 {
-    GSync *refs[kSyncMax];
     uint32_t i, sets = 0;
     IOReturn rc = kIOReturnSuccess;
     for (i = 0; i < n; i++) {
@@ -561,6 +615,8 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
     }
     // all or nothing: room is checked before anything is set
     if (sfr_owner_writers(sfrOwner) + sets > kSfrMaxPerOwner || sfr_entries() + sets > kSfrMaxEntries) return kIOReturnNoResources;
+    GSync **refs = IONew(GSync *, n);
+    if (!refs) return kIOReturnNoMemory;
     IOLockLock(lock);
     for (i = 0; i < n && !rc; i++) {
         refs[i] = nullptr;
@@ -569,7 +625,7 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
         else gsync_ref(refs[i]);
     }
     IOLockUnlock(lock);
-    if (rc) { while (i--) if (refs[i]) gsync_unref(refs[i]); return rc; }
+    if (rc) { while (i--) if (refs[i]) gsync_unref(refs[i]); IODelete(refs, GSync *, n); return rc; }
     uint64_t now = mk_now_ns();
     for (i = 0; i < n; i++) {
         if (!refs[i]) { sfr_clear(sfrOwner, f[i].surface_id); continue; }
@@ -578,6 +634,7 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
         if (r && !rc) rc = r;
         gsync_unref(refs[i]);
     }
+    IODelete(refs, GSync *, n);
     return rc;
 }
 
@@ -592,7 +649,9 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
     if (!c) return kIOReturnNoMemory;
     c->lock = IOLockAlloc();
     c->fence = gsync_fence_ctx_create();
+    IOLockLock(lock);           // a channel's block is mapped in the connection's VA space, as VM_BIND maps buffers
     int e = c->lock && c->fence ? nvc_accel_chan_alloc(conn, a->tt_ctxdma_handle, classes, subch, n, &c->nv) : AGPU_ENOMEM;
+    IOLockUnlock(lock);
     if (e) {
         if (c->fence) gsync_fence_ctx_destroy(c->fence);
         if (c->lock) IOLockFree(c->lock);
@@ -617,7 +676,9 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         for (int i = 0; i < 5000 && nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv); i++)
             IOSleep(1);
     }
+    IOLockLock(lock);
     nvc_accel_chan_free(conn, c->nv);
+    IOLockUnlock(lock);
     gsync_fence_ctx_destroy(c->fence);
     IOLockFree(c->lock);
     IOFree(c, sizeof(*c));
@@ -636,8 +697,7 @@ IOReturn NVCleanGPUClient::chanFree(uint64_t h)
 IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
 {
     if (e->push_count > kPushMax || e->wait_count > kSyncMax || e->sig_count > kSyncMax) return kIOReturnBadArgument;
-    agpu_sync ws[kSyncMax], ss[kSyncMax];
-    GSync *wr[kSyncMax], *sr[kSyncMax];
+    SyncRefs wait, sig;
     agpu_exec_push *push = nullptr;
     IOReturn rc = kIOReturnSuccess;
     uint64_t seq = 0;
@@ -654,21 +714,13 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
         for (uint32_t i = 0; i < e->push_count; i++)
             if ((push[i].va | push[i].va_len) & 3 || !push[i].va_len || push[i].va_len >= (1u << 23)) rc = kIOReturnBadArgument;
     }
-    if (!rc && !getSyncs(e->wait_ptr, e->wait_count, ws, wr)) rc = kIOReturnBadArgument;
-    if (!rc && !getSyncs(e->sig_ptr, e->sig_count, ss, sr)) {
-        for (uint32_t i = 0; i < e->wait_count; i++) gsync_unref(wr[i]);
-        rc = kIOReturnBadArgument;
-    }
+    if (!rc && !(rc = getSyncs(e->wait_ptr, e->wait_count, &wait)) && (rc = getSyncs(e->sig_ptr, e->sig_count, &sig))) wait.drop();
     if (rc) { if (push) IODelete(push, agpu_exec_push, e->push_count); return rc; }
 
     // Waits: every fence a wait names exists already (NVK's submit thread holds back waits for unsubmitted points),
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
-    if (e->wait_count) {
-        GSyncWaitPoint p[kSyncMax];
-        for (uint32_t i = 0; i < e->wait_count; i++) { p[i].s = wr[i]; p[i].value = ws[i].flags & AGPU_SYNC_TIMELINE ? ws[i].timeline_value : 1; }
-        rc = gsync_wait(p, e->wait_count, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
-    }
+    if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
     if (!rc) {
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the kernel's completion entry
@@ -684,12 +736,11 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
         IOLockUnlock(c->lock);
     }
     if (!rc) {
-        for (uint32_t i = 0; i < e->sig_count; i++)
-            gsync_bind(sr[i], ss[i].flags & AGPU_SYNC_TIMELINE ? ss[i].timeline_value : 1, c->fence, seq);
+        for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
         pollKick();
     }
-    for (uint32_t i = 0; i < e->wait_count; i++) gsync_unref(wr[i]);
-    for (uint32_t i = 0; i < e->sig_count; i++) gsync_unref(sr[i]);
+    wait.drop();
+    sig.drop();
     if (push) IODelete(push, agpu_exec_push, e->push_count);
     return rc;
 }
@@ -757,23 +808,7 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         uint32_t esz = sel == AGPU_SYNC_SIGNAL ? sizeof(agpu_sync_point) : 4, n = sinLen / esz;
         if (!sinLen || sinLen % esz || n > kSyncMax) return kIOReturnBadArgument;
         if (sel == AGPU_SYNC_QUERY && (!sout || soutLen != n * 8)) return kIOReturnBadArgument;
-        GSync *refs[kSyncMax];
-        IOLockLock(lock);
-        uint32_t i;
-        for (i = 0; i < n; i++) {
-            uint32_t h = sel == AGPU_SYNC_SIGNAL ? ((const agpu_sync_point *)sin)[i].handle : ((const uint32_t *)sin)[i];
-            if (!(refs[i] = syncs.get(h))) break;
-            gsync_ref(refs[i]);
-        }
-        IOLockUnlock(lock);
-        if (i == n)
-            for (uint32_t k = 0; k < n; k++) {
-                if (sel == AGPU_SYNC_SIGNAL) gsync_signal(refs[k], ((const agpu_sync_point *)sin)[k].value);
-                else if (sel == AGPU_SYNC_RESET) gsync_reset(refs[k]);
-                else ((uint64_t *)sout)[k] = gsync_value(refs[k]);
-            }
-        for (uint32_t k = 0; k < i; k++) gsync_unref(refs[k]);
-        return i == n ? kIOReturnSuccess : kIOReturnNotFound;
+        return syncMany(sel, sin, n, (uint64_t *)sout);
     }
     case AGPU_SYNC_WAIT: {
         if (sinLen < sizeof(agpu_sync_wait) || nout != 1) return kIOReturnBadArgument;
@@ -837,6 +872,49 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     }
 }
 
+// IOKit passes an input structure of more than 4096 bytes as a descriptor of the caller's memory: 256 points to wait for
+// or 256 surface fences are such. Nothing this interface takes is larger than kLargeMax.
+IOReturn NVCleanGPUClient::dispatchLarge(uint32_t sel, IOExternalMethodArguments *a)
+{
+    const uint64_t kLargeMax = kSyncMax * sizeof(agpu_surface_write_fence);
+    IOMemoryDescriptor *d = a->structureInputDescriptor;
+    uint64_t n = d->getLength();
+    if (!n || n > kLargeMax) return kIOReturnBadArgument;
+    void *buf = IOMalloc(n);
+    if (!buf) return kIOReturnNoMemory;
+    IOReturn rc = d->prepare();
+    if (!rc) {
+        if (d->readBytes(0, buf, n) != n) rc = kIOReturnBadArgument;
+        d->complete();
+    }
+    if (!rc) {
+        a->structureInput = buf; a->structureInputSize = (uint32_t)n; a->structureInputDescriptor = nullptr;
+        rc = dispatch(sel, a);
+        a->structureInput = nullptr; a->structureInputSize = 0; a->structureInputDescriptor = d;    // IOKit releases it
+    }
+    IOFree(buf, n);
+    return rc;
+}
+
+// nvc_clientlog=1: the first calls of each kind on a connection in the kernel log (the serial port, with serial=3) as they
+// start and end, then only those that fail, with the kernel stack each left unused. Calls that only wait or ask are
+// left out. After a panic the last line names the call.
+static const char *callName(uint32_t sel)
+{
+    switch (sel) {
+    case AGPU_DEVICE_INFO: return "DEVICE_INFO";
+    case AGPU_CLASS_LIST: return "CLASS_LIST";
+    case AGPU_VM_INIT: return "VM_INIT";
+    case AGPU_VM_BIND: return "VM_BIND";
+    case AGPU_BO_NEW: return "BO_NEW";
+    case AGPU_BO_CLOSE: return "BO_CLOSE";
+    case AGPU_CHANNEL_ALLOC: return "CHANNEL_ALLOC";
+    case AGPU_CHANNEL_FREE: return "CHANNEL_FREE";
+    case AGPU_EXEC: return "EXEC";
+    default: return nullptr;
+    }
+}
+
 IOReturn NVCleanGPUClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                                           OSObject *, void *)
 {
@@ -844,8 +922,14 @@ IOReturn NVCleanGPUClient::externalMethod(uint32_t selector, IOExternalMethodArg
     IOLockLock(lock);
     if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
     active++;
+    uint32_t nth = ++calls[selector];
     IOLockUnlock(lock);
-    IOReturn rc = dispatch(selector, args);
+    const char *name = clientLog() ? callName(selector) : nullptr;
+    bool tell = name && nth <= 8;
+    if (tell) { mk_log("client: %s %u", name, nth); mk_stack_mark(); }
+    IOReturn rc = args->structureInputDescriptor ? dispatchLarge(selector, args) : dispatch(selector, args);
+    if (tell) { uint32_t left = mk_stack_low(); mk_log("client: %s %u -> 0x%x, %u bytes of stack never used", name, nth, rc, left); }
+    else if (name && rc) mk_log("client: %s %u -> 0x%x", name, nth, rc);
     IOLockLock(lock);
     if (!--active && closing) IOLockWakeup(lock, &active, false);
     IOLockUnlock(lock);
@@ -859,6 +943,7 @@ void NVCleanGPUClient::teardown()
     if (closing) { IOLockUnlock(lock); return; }
     closing = true;
     IOLockUnlock(lock);
+    if (clientLog()) mk_log("client: closing");
     gsync_kick();
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);
@@ -873,6 +958,7 @@ void NVCleanGPUClient::teardown()
     sfr_drop_owner(sfrOwner);
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { nvc_accel_close(conn); conn = nullptr; }
+    if (clientLog()) mk_log("client: closed");
 }
 
 IOReturn NVCleanGPUClient::clientClose()
