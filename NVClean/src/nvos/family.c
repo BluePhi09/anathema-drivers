@@ -43,11 +43,10 @@ static const nvc_regs turing = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
-    /* TURING_USERMODE_A at 0x810000 (kfifoConstructUsermodeMemdescs_TU102) + NVC361_NOTIFY_CHANNEL_PENDING 0x90;
-     * TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT */
-    /* Kept as first written; no channel has run on a Turing card yet. Before one does: RM itself rings BAR0 0xBB0090
-     * from Turing on, and gb20x's snoop and ce_partner apply here too (docs/GPU-INTERFACE.md, section 11) */
-    .doorbell = 0x810090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1,
+    /* NEVER RUN: no channel has run on a Turing card. The doorbell is where RM rings it from Turing on, in the virtual
+     * function's registers and not NV_USERMODE's 0x810090 (gpuGetRegBaseOffset_TU102); it, snoop and ce_partner follow the
+     * rules that a Blackwell card has confirmed. TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT, GP_GET */
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
 /* Ampere and Ada: Turing's registers, but their own channel class (AMPERE_CHANNEL_GPFIFO_A); user channels are not
@@ -60,7 +59,7 @@ static const nvc_regs ga10x = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
-    .doorbell = 0x810090, .chan_class = 0, .sem64 = 1, .gp_get = 1,
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
 static const nvc_regs gb20x = {

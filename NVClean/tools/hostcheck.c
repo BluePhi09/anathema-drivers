@@ -84,7 +84,8 @@ int main(void)
     CHECK(t->bar0_window == 0x1700 && t->window_base == 0xffffff && t->window_clear == 0x03ffffff && t->mmu_ver == 2);
     CHECK(nvc_block_addr(t, 0x80012345u, 0) == 0x12345000ULL && nvc_block_target(t, 0xa0000000u) == 2);
     CHECK((0x80012345u & t->phys_keep) == 0);
-    CHECK(t->doorbell == 0x810090 && t->chan_class == 0xc46f && t->sem64 && t->gp_get && !t->snoop && !t->ce_partner);
+    /* its channels, which have never run: RM's doorbell (gpuGetRegBaseOffset_TU102), not NV_USERMODE's 0x810090 */
+    CHECK(t->doorbell == 0xBB0090 && t->chan_class == 0xc46f && t->sem64 && t->gp_get && t->snoop && t->ce_partner);
     {   /* Ampere/Ada: Turing's display registers, no user channels yet */
         const nvc_regs *g = nvc_regs_for(NVC_FAMILY_GA10X_AD10X);
         CHECK(g && g != t && g->bar1_block == t->bar1_block && g->bar0_window == t->bar0_window && g->mmu_ver == 2 &&

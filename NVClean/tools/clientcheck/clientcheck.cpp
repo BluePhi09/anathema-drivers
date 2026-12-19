@@ -36,7 +36,7 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 void *model_bar1(uint64_t phys);
-extern int model_ops, model_fail_op, model_interrupts, model_hang, model_dumps;
+extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -347,7 +347,8 @@ static uint32_t chanNew(int32_t *ch)
 {
     agpu_channel_alloc a = {};
     a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR;
-    a.subchan[0] = { 0, 0xce97 }; a.subchan[1] = { 1, 0xcec0 }; a.subchan[2] = { 4, 0xcab5 };
+    a.subchan[0] = { 0, model_turing ? 0xc597u : 0xce97u }; a.subchan[1] = { 1, model_turing ? 0xc5c0u : 0xcec0u };
+    a.subchan[2] = { 4, model_turing ? 0xc5b5u : 0xcab5u };
     a.nr_subchan = 3;
     uint32_t rc = call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a);
     *ch = a.channel;
@@ -566,6 +567,8 @@ int main(int argc, char **argv)
     sa.sa_sigaction = overflow; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
     verbose = argc > 1 && !strcmp(argv[1], "-v");
+    const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
+    model_turing = family && !strcmp(family, "turing");
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
@@ -595,7 +598,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 8; k++) if (result(pid[k])) { printf("clientcheck: failed with RM call %d refused\n", n + k); bad++; }
     }
     if (bad) return 1;
-    printf("clientcheck: ok (%d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", shared[1], shared[0],
+    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", model_turing ? "Turing" : "GB20x", shared[1], shared[0],
            shared[2] < shared[3] ? shared[2] : shared[3]);
     return 0;
 }

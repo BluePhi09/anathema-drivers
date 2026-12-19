@@ -11,10 +11,11 @@
  *  - a channel runs once it is scheduled and its doorbell is rung with its token. It reads GP_PUT, the GPFIFO and the
  *    pushes through the connection's VA space. An address nothing is mapped at kills it: RM writes the error notifier.
  *  - the doorbell is where RM rings it: NV_VIRTUAL_FUNCTION_DOORBELL in the physical function's copy of the registers.
- *    A write anywhere else starts nothing. Blackwell does not write GP_GET back.
+ *    A write anywhere else starts nothing. Turing writes GP_GET back to USERD, Blackwell does not.
  *  - the GPU reads system memory through snooping mappings only: the CPU has it cached.
  *  - a copy object on a GR0 channel names the partner engine that the channel's class gives.
  *  - a BAR1 range shows whatever buffer has it now: one that is given back while a program maps it is reported.
+ * model_turing = 1 before model_init: a Turing card (its classes, GP_GET, 64-bit releases). Only the model has run that.
  * The n-th call RM could refuse fails with model_fail_op = n.
  *
  * SPDX-License-Identifier: MIT
@@ -54,7 +55,8 @@ static NvU32 failDup, failMap, misplace;
 static nvc_dev dev;
 nvc_dev *nvc_the_dev = &dev;
 #define DOORBELL (DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL)
-#define CHAN_CLASS 0xca6f
+int model_turing;
+#define CHAN_CLASS (model_turing ? 0xc46fu : 0xca6fu)
 #define PARTNER NV2080_ENGINE_TYPE_COPY2     /* not COPY0: a fallback shows */
 static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
@@ -65,10 +67,11 @@ int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy;
 static void model_init(void)
 {
     dev.started = 1;
-    dev.desc.vendor = 0x10de; dev.desc.device = 0x2d04;
+    dev.desc.vendor = 0x10de; dev.desc.device = model_turing ? 0x2188 : 0x2d04;
+    if (model_turing) boot0Reg = 0x168000a1;
     dev.desc.bar[0].phys = BAR0; dev.desc.bar[0].size = 0x4000000;
     dev.desc.bar[1].phys = BAR1; dev.desc.bar[1].size = 0x10000000;
-    nvc_r = nvc_regs_for(NVC_FAMILY_GB20X);
+    nvc_r = nvc_regs_for(model_turing ? NVC_FAMILY_TURING : NVC_FAMILY_GB20X);
 }
 
 static int kernelClient(NvHandle h) { for (int i = 0; i < nclient; i++) if (clients[i].h == h) return clients[i].kernel; return -1; }
@@ -240,9 +243,11 @@ static NvU32 control(NvHandle c, NvHandle h, NvU32 cmd, void *p)
     CHECK(find(c, h));
     switch (cmd) {
     case NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: {
-        static const NvU32 k[] = { 0xca6f, 0xce97, 0xcec0, 0xcab5, 0xc9b5, 0x902d, 0xa140, 0xcb97 };
+        static const NvU32 gb[8] = { 0xca6f, 0xce97, 0xcec0, 0xcab5, 0xc9b5, 0x902d, 0xa140, 0xcb97 };
+        static const NvU32 tu[8] = { 0xc46f, 0xc597, 0xc5c0, 0xc5b5, 0xc3b5, 0x902d, 0xa140, 0xb197 };
+        const NvU32 *k = model_turing ? tu : gb;
         NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *l = p;
-        for (l->numClasses = 0; l->numClasses < sizeof(k) / 4; l->numClasses++) l->classList[l->numClasses] = k[l->numClasses];
+        for (l->numClasses = 0; l->numClasses < 8; l->numClasses++) l->classList[l->numClasses] = k[l->numClasses];
         break; }
     case NV2080_CTRL_CMD_FB_GET_INFO_V2: ((NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)p)->fbInfoList[0].data = 16u << 20; break;
     case NV2080_CTRL_CMD_GR_GET_GPC_MASK: ((NV2080_CTRL_GR_GET_GPC_MASK_PARAMS *)p)->gpcMask = 7; break;
@@ -408,6 +413,7 @@ int model_gpu(void)
                 break;
             }
             ch->get = (ch->get + 1) % ch->entries;
+            if (model_turing) userd[USERD_GP_GET / 4] = ch->get;
         }
     }
     model_leave();
