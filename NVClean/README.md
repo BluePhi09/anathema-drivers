@@ -21,8 +21,9 @@ continue.
 **No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
 release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
 starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card: everything said about it here comes from the model.
-That includes the mapping of memory in 4 KiB steps (after 326bdddb99c2), which also changes the page size flags RM gets for Turing;
-no card of any family has run that change yet. Any pull request that contains the user client must quote
+That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
+have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
+alignment forced) has run only on the model. Any pull request that contains the user client must quote
 this section. Programs that can open it: root's, WindowServer's and the console user's.
 
 It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the

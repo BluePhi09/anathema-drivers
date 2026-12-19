@@ -134,7 +134,8 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
   itself (NVK: a heap from 4 KiB and a replay heap up to 2^39); the kernel puts channel memory in the kernel range.
   NVK passes `1 << 39, 1 << 39`.
 - **VM_BIND** (`drm_nouveau_vm_bind`): `op_count` ops of `agpu_vm_bind_op` `{op, flags, handle, addr, bo_offset,
-  range}`, all 4 KiB aligned.
+  range}`, all 4 KiB aligned. On NVClean no card has passed this yet (README): until one has, use 64 KiB aligned addresses, offsets and
+  ranges, and for 2 MiB or more a 2 MiB aligned address with the rest of the last 2 MiB left free.
   - MAP with a handle: map that BO range at `addr`; the PTE kind is the low byte of `flags`. Overlapping an existing
     mapping is refused (`kIOReturnExclusiveAccess`).
   - MAP with `AGPU_VM_BIND_SPARSE` (no handle): make `[addr, addr+range)` a sparse range: unmapped pages read zero and
