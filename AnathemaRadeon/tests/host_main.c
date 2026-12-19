@@ -14,6 +14,45 @@ int xkpi_selftest_linux(void);
 int xkpi_selftest_guard(void);
 int xkpi_selftest_linux_pci(void *fake_device);
 
+int xkpi_steps_start(void (*park)(const char *));
+void xkpi_steps_end(void);
+int xkpi_step_stops(const char *name);
+void xkpi_step(const char *name);
+int xb_thread_start(void (*fn)(void *), void *arg, const char *name);
+
+static volatile int step_before, step_after, parked;
+static void on_park(const char *when) { parked = 1; }
+static void
+stepper(void *arg)
+{
+	xkpi_step("gmc-sw");
+	step_before = 1;
+	xkpi_step("gmc-hw");
+	step_after = 1;
+}
+
+/* a stop point parks its thread before the step, an unknown one starts nothing, and steps are silent when off */
+static int
+steps_test(void)
+{
+	int bad = 0, i;
+
+	xkpi_step("gmc-hw");
+	setenv("radeonstop", "gmc-hwx", 1);
+	bad += xkpi_steps_start(on_park) == 0 || xkpi_step_stops("gmc-hwx");
+	setenv("radeonstop", "gmc-hw", 1);
+	bad += xkpi_steps_start(on_park) != 0 || !xkpi_step_stops("gmc-hw") || xkpi_step_stops("gmc-sw");
+	xb_thread_start(stepper, NULL, "stepper");
+	for (i = 0; i < 100 && !parked; i++)
+		usleep(10000);
+	usleep(50000);
+	bad += !step_before || step_after || !parked;
+	xkpi_steps_end();
+	unsetenv("radeonstop");
+	printf("host steps: %s\n", bad ? "FAILED" : "ok");
+	return bad;
+}
+
 struct fake_pci { unsigned char cfg[4096]; void *bar0; };
 extern struct fake_pci xb_host_pci;
 
@@ -48,6 +87,7 @@ main(void)
 	fail += xkpi_selftest_linux();
 	fail += xkpi_selftest_guard();
 	fail += xkpi_selftest_linux_pci(&xb_host_pci);
+	fail += steps_test();
 	unlink(path);
 	snprintf(path, sizeof(path), "%s/amdgpu/dcn_3_5_dmcub.bin", dir);
 	unlink(path);

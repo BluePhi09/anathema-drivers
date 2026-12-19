@@ -33,6 +33,16 @@ NOT_CONFIGURED = {'si.c', 'gmc_v6_0.c', 'gfx_v6_0.c', 'si_ih.c', 'si_dma.c', 'dc
 # drm-kmod files under GPL only (SPDX GPL-2.0 / GPL-2.0-or-later), left out so the kext has no GPL-only code; what
 # else calls into them gets a panic stub like every other missing function. P1a reaches none of them (no DC, no fbdev).
 GPL_ONLY = {'drm_hdcp_helper.c', 'drm_writeback.c', 'drm_gem_ttm_helper.c'}
+# single callers of amdgpu that reach a wrapper of xkpi_trace.c instead (drm-kmod's files stay as they are): {file: names}.
+# In amdgpu_device.c the two register functions themselves move aside; everywhere else xkpi_trace.c's take their names.
+RENAMES = {
+    'amdgpu_device.c': {'amdgpu_device_rreg': 'xkpi_real_rreg', 'amdgpu_device_wreg': 'xkpi_real_wreg',
+                        **{n: 'xkpi_s_' + n for n in ('amdgpu_ib_pool_init', 'amdgpu_ucode_create_bo',
+                                                      'amdgpu_fence_driver_hw_init')}},
+    'gmc_v11_0.c': {n: 'xkpi_s_' + n for n in ('amdgpu_bo_init', 'amdgpu_gart_table_vram_alloc')},
+    'amdgpu_ttm.c': {n: 'xkpi_s_' + n for n in ('amdgpu_vram_mgr_init', 'amdgpu_gtt_mgr_init',
+                                                'amdgpu_doorbell_create_kernel_doorbells')},
+}
 
 
 def env(name):
@@ -68,7 +78,7 @@ def compile_all(jobs, flags_of, out_tag, outdir, njobs):
     stamp = os.path.join(outdir, f'.flags-{out_tag}')
     shim_dir = next((x[2:] for x in flags_of(None) if x.startswith('-I') and x.endswith('/shim')), None)
     shim_text = ''.join(open(os.path.join(d, f)).read() for d, _, fs in sorted(os.walk(shim_dir)) for f in sorted(fs)) if shim_dir else ''
-    h = hashlib.sha256(json.dumps([flags_of(None), shim_text]).encode()).hexdigest()
+    h = hashlib.sha256(json.dumps([flags_of(None), shim_text, [j[2] for j in jobs]]).encode()).hexdigest()
     fresh = not os.path.exists(stamp) or open(stamp).read() != h
 
     import glob
@@ -115,9 +125,11 @@ def drmkmod_jobs(drm, sysdir, obj_root):
             extra = []
             for v in per.get(s, []):
                 extra += [e for e in v.replace('${FPUFLAGS}', '').split() if '${' not in e and e != '-msse']
+            if mod == 'amd/amdgpu':
+                extra += [f'-D{a}={b}' for a, b in RENAMES.get(os.path.basename(s), {}).items()]
             jobs.append((mod, src, os.path.join(obj, s[:-2] + '.o'), fl + extra))
         # ours, built like the module they look into
-        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c']}.get(mod, []):
+        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c']}.get(mod, []):
             jobs.append((mod, os.path.join(HERE, src), os.path.join(obj, 'x_' + os.path.basename(src)[:-2] + '.o'), fl))
     return jobs
 

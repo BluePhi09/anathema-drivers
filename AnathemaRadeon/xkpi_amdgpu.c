@@ -10,6 +10,7 @@
 #include "amd_shared.h"
 #include <linux/pci.h>
 #include "xb/xb.h"
+#include "lkpi/xkpi_steps.h"
 
 int xkpi_init(int verbose);
 int xkpi_pci_attach_driver(void *xb, struct pci_driver *only);
@@ -62,6 +63,8 @@ extern int (*xkpi_testenv_hook)(const char *name);
 int xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev);
 int xkpi_guard_check(const char *when);
 int xkpi_guard_verify(struct amdgpu_device *adev);
+int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
+void xkpi_trace_end(void);
 void xkpi_pci_detach(void);
 void xkpi_pci_test_override(uint16_t device, int bar_to, int bar_from);
 
@@ -92,7 +95,16 @@ xkpi_testenv_gate(const char *name)
 		    active->name);
 		return (1);
 	}
+	if (!xkpi_trace_setup(drm_to_adev(ddev), (active->ip_block_mask & B_GFX) != 0, (active->ip_block_mask & B_SDMA) != 0))
+		return (1);
 	return (0);
+}
+
+static void
+before_park(const char *when)
+{
+	xkpi_trace_end();
+	xkpi_guard_check(when);
 }
 
 static void
@@ -188,16 +200,21 @@ xkpi_main(void *dev, const char *mode)
 	amdgpu_gpu_recovery = 0;
 	amdgpu_pp_feature_mask &= ~PP_GFXOFF_MASK;
 	amdgpu_ip_block_mask = s->ip_block_mask;
+	if (!s->stop_after_discovery && (r = xkpi_steps_start(before_park)) != 0)
+		return (r);
 	active = s;
 	xkpi_testenv_hook = xkpi_testenv_gate;
 	printf("AnathemaRadeon: stage %s: %s; ip_block_mask %#x\n", s->name, s->what, s->ip_block_mask);
 	r = xkpi_pci_attach_driver(dev, NULL);
 	printf("AnathemaRadeon: stage %s: amdgpu probe returned %d\n", s->name, r);
 	if (r != 0) {
+		xkpi_trace_end();
 		xkpi_guard_check("after amdgpu's error path");
+		xkpi_steps_end();
 		return (r);
 	}
 	pause("radeon", 3 * hz);	/* amdgpu's delayed init work runs the IB tests after 2 s */
+	xkpi_trace_end();
 	summary();
 	xkpi_guard_check("after the stage");
 	if (unload) {
@@ -205,6 +222,7 @@ xkpi_main(void *dev, const char *mode)
 		printf("AnathemaRadeon: stage %s: amdgpu removed\n", s->name);
 		xkpi_guard_check("after unload");
 	}
+	xkpi_steps_end();
 	return (0);
 }
 

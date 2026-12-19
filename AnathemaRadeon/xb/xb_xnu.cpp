@@ -384,7 +384,18 @@ void xb_iounmap(void *handle) { ((IOMemoryMap *)handle)->release(); }
 
 // ---- log, boot-args, ACPI ----
 
-void xb_log(const char *text, size_t len) { IOLog("%.*s", (int)len, text); }
+static volatile int log_durable;
+void xb_log_durable(int on) { log_durable = on; }
+
+void
+xb_log(const char *text, size_t len)
+{
+	IOLog("%.*s", (int)len, text);
+	// the message buffer is ordinary cached memory: a reset throws dirty lines away and the loader then saves a log that ends
+	// too early (seen on the laptop). Slow, so only while a hardware stage runs
+	if (log_durable)
+		__asm__ volatile("mfence; wbinvd; mfence" ::: "memory");
+}
 void xb_panic(const char *text) { panic("AnathemaRadeon: %s", text); }
 void xb_backtrace(void) { OSReportWithBacktrace("AnathemaRadeon: backtrace"); }
 int xb_boot_arg(const char *name, char *buffer, size_t len) { return aks_boot_arg(name, buffer, len); }

@@ -361,6 +361,7 @@ xb_panic(const char *text)
 }
 
 void xb_backtrace(void) { }
+void xb_log_durable(int on) { }
 
 int
 xb_boot_arg(const char *name, char *buffer, size_t len)
@@ -458,3 +459,26 @@ void *xb_irq_register(void *dev, void (*handler)(void *), void *arg, int *is_msi
 void xb_irq_enable(void *irq) { }
 void xb_irq_disable(void *irq) { }
 void xb_irq_free(void *irq) { }
+
+/* glibc before 2.38 has no strlcpy and strlcat; the layer's imports expect them, as XNU has them */
+__attribute__((weak)) size_t
+strlcpy(char *dst, const char *src, size_t size)
+{
+	size_t n = strlen(src);
+
+	if (size != 0) {
+		size_t c = n < size ? n : size - 1;
+
+		memcpy(dst, src, c);
+		dst[c] = '\0';
+	}
+	return n;
+}
+
+__attribute__((weak)) size_t
+strlcat(char *dst, const char *src, size_t size)
+{
+	size_t d = strnlen(dst, size);
+
+	return d == size ? size + strlen(src) : d + strlcpy(dst + d, src, size - d);
+}

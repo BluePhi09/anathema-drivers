@@ -10,10 +10,24 @@ display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothin
 |---|---|---|
 | `selftest` | layer self-tests on any AMD display function (QEMU's `-device ati-vga` will do) | QEMU: green |
 | `discovery` | IP discovery, VBIOS from ACPI VFCT, ATOM, early_init, then a deliberate stop (-EBUSY) | hardware: ran, 11 IP blocks as on Linux |
-| `gmc`, `psp`, `smu`, `gfx`, `sdma` | each adds hw_init of more blocks (`xkpi_amdgpu.c: stages[]`) | not run on hardware |
+| `gmc` | hw_init of COMMON, GMC and IH | hardware: run once on an 880M, the machine reset (see Steps) |
+| `psp`, `smu`, `gfx`, `sdma` | each adds hw_init of more blocks (`xkpi_amdgpu.c: stages[]`) | not run on hardware |
 
 `radeon_test_any=1 radeon_test_id=1114` lets a stage run on a device P1a does not support (QEMU's ati-vga), to test
 the error paths.
+
+## Steps and stop points
+
+Past `discovery`, every log line is written back to RAM (a machine reset otherwise loses the last lines), each step
+is logged before it runs, and so is each register access (`radeontrace=0`: steps only). `radeonstop=<step>` parks the GPU
+thread in front of that step: amdgpu does not return, so its error path runs no hardware code either. An unknown name
+starts nothing. The steps, in order, are in `lkpi/steps.c`. Useful first stops: `vram-map` (before the VRAM carve-out is
+mapped), `gmc-hw` (all memory set-up done, MMHUB untouched), `ih-hw` (GART on, interrupts not).
+
+The first `gmc` run reset the laptop; where is not known, because its log ended early. Reading the code found three faults that
+kept every stage below `sdma` from finishing, whatever caused the reset: no firmware size (amdgpu_ucode_create_bo fails the init with
+-ENOMEM), a NULL `buffer_funcs_ring`, and GFXHUB register writes in gmc's late_init with GC never brought up. `xkpi_trace.c`
+handles all three without changing drm-kmod. None of this has run on hardware.
 
 ## Layout
 
