@@ -35,7 +35,7 @@
 extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
-extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps;
+extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -637,6 +637,15 @@ int main(int argc, char **argv)
     int *shared = (int *)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0), bad = 0, n = 0;
     static int *sh;
     sh = shared;
+    // the smoke test alone, for one engine, with or without the card refusing a method: SMOKE="args" REFUSE=method
+    if (const char *args = getenv("SMOKE")) {
+        static char line[256], *av[16] = { (char *)"agpu-smoke" };
+        static int ac = 1;
+        snprintf(line, sizeof line, "%s", args);
+        for (char *w = strtok(line, " "); w && ac < 16; w = strtok(nullptr, " ")) av[ac++] = w;
+        model_refuse = getenv("REFUSE") ? (int)strtol(getenv("REFUSE"), nullptr, 0) : 0;
+        return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
+    }
     int smoke = inChild([](int) {
         char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", *av[] = { a0, a1, a2, nullptr };
         smoke_main(3, av);

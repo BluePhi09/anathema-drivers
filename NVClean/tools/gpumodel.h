@@ -11,7 +11,7 @@
 #include "agpu-shader.h"
 
 struct gm { void *who; uint32_t cls[8], r[8][4096], inl; };
-enum { GM_ON, GM_FAULT, GM_WAIT };
+enum { GM_ON, GM_FAULT, GM_WAIT, GM_REFUSED };
 #define GM_V64(hi, lo) ((uint64_t)(hi) << 32 | (lo))
 
 static uint32_t gm_bits(const uint32_t *w, unsigned from, unsigned end)
@@ -117,6 +117,7 @@ static int gm_method(struct gm *g, unsigned s, unsigned m, uint32_t v)
     uint32_t *r = g->r[s], cls = g->cls[s] & 0xff;
     unsigned i;
     r[m / 4] = v;
+    if (model_refuse && m == (unsigned)model_refuse && (m != 0x300 || (v >> 7 & 3) != 3)) return GM_REFUSED;       /* 0x300: copies in blocks only */
     if (m == 0) { GM_CHECK(gm_class(g->who, v)); g->cls[s] = v; return GM_ON; }
     if (m == 0x6c) return gm_semaphore(g, s, v);
     if (m == 0x20) { gm_interrupt(g->who); return GM_ON; }

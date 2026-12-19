@@ -63,6 +63,7 @@ static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
 int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_old_data;
+int model_refuse;       /* the method that starts an engine: the card refuses it and RM kills the channel (Xid 13) */
 #define CHECK(c) do { if (!(c)) model_failed(#c, __LINE__); } while (0)
 
 static void model_init(void)
@@ -401,9 +402,9 @@ int model_gpu(void)
             NvU32 e[2];
             CHECK(userd[USERD_GP_PUT / 4] < ch->entries);
             if (!gpuRead(ch->client, ch->gpfifo + ch->get * 8, e, 8) ||
-                (rc = gm_push(&engines[i], (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff, &ch->at)) == GM_FAULT) {
+                (rc = gm_push(&engines[i], (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff, &ch->at)) == GM_FAULT || rc == GM_REFUSED) {
                 NvU8 *n = memAt(ch->err, 0);
-                *(NvU32 *)(n + 8) = 31;         /* Xid 31: an MMU fault */
+                *(NvU32 *)(n + 8) = rc == GM_REFUSED ? 13 : 31;         /* Xid 31: an MMU fault */
                 __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
                 ch->dead = 1;
                 break;

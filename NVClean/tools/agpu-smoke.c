@@ -4,10 +4,11 @@
  * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--engines] [--fault] [--console]
+ *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--console]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1); with --engines also that a second program starts
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
+ *     --engine NAME  one of those only: inline, compute, clear, tiled (2 steps), ring, channels, programs, memory (2 steps)
  *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
  *     --fault  last, a push that copies from an address nothing is mapped at: the channel must die, the rest not
  *
@@ -505,35 +506,63 @@ static int peerDone(int *rc)
 }
 #endif
 
+/* After a step whose push ended with the wrong result: did the card refuse it? Then RM has killed the channel, and the steps
+ * after this one get a new one. Says which it was. Returns whether there is a working channel. */
+static int refused(const struct bo *sys, int32_t *ch, uint32_t s, uint32_t k3d, uint32_t kc, uint32_t kce)
+{
+    uint32_t r, r2 = 0;
+    int ok;
+    sys->cpu[0] = 0;
+    release(SYS_VA, 0x600df00d);
+    r = run(*ch, s, &r2);
+    if (r != R_NODEVICE) { say("     -> not refused: the channel is still there (0x%x 0x%x)", r, r2); return !r && !r2; }
+    say("     -> refused: the channel was killed");
+    in1(AGPU_CHANNEL_FREE, (uint64_t)*ch);
+    *ch = channel(k3d, kc, kce, &r);
+    release(SYS_VA, 0x600df00d);
+    if (!r) r = run(*ch, s, &r2);
+    ok = !r && !r2 && sys->cpu[0] == 0x600df00d;
+    step(ok, "channel after refusal", "0x%x 0x%x, memory 0x%x", r, r2, sys->cpu[0]);
+    return ok;
+}
+
 #define RING 3000u
-/* every step needs the one before to have left a working channel. Returns whether it still is one. */
-static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, uint32_t kc, uint32_t kce, int go)
+static unsigned want = 0x1ff;           /* which steps of engines(), by their place in names[] */
+static const struct { const char *name; unsigned steps; } parts[] = {
+    { "inline", 1 }, { "compute", 2 }, { "clear", 4 }, { "tiled", 0x18 }, { "ring", 0x20 }, { "channels", 0x40 }, { "programs", 0x80 },
+    { "memory", 0x180 },                /* the second program leaves the old data */
+};
+/* every step needs the one before to have left a working channel. Returns whether there still is one. */
+static int engines(const struct bo *sys, int32_t *chan, uint32_t s, uint32_t k3d, uint32_t kc, uint32_t kce, int go)
 {
     static const char *const names[] = { "inline write", "compute", "3D clear", "tiled copy", "tiled layout", "full ring", "two channels", "two programs",
                                          "new video memory" };
-    uint32_t r, r2 = 0, i, x, y, bad, n = 0;
+    uint32_t r, r2 = 0, i, x, y, bad, done = 0;
     uint64_t t;
-    if (go) {
+    int32_t ch = *chan;
+#define WANT(k) (go && (want >> (k) & 1))
+#define REFUSED() (*chan = ch, go = refused(sys, chan, s, k3d, kc, kce), ch = *chan)
+    if (WANT(0)) {
         fill(sys, 4096, 30);
         inlineWrite(SYS_VA + 256, 32, 31);
-        r = run(ch, s, &r2); go = !r && !r2; n++;
+        r = run(ch, s, &r2); go = !r && !r2; done |= 1;
         for (bad = 0, i = 0; i < 1024; i++) bad += sys->cpu[i] != (i >= 64 && i < 96 ? pattern(i - 64, 31) : pattern(i, 30));
-        step(go && !bad, names[0], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+        if (!step(go && !bad, names[0], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad) && go) REFUSED();
     }
-    if (go && kc != SHADER_CLASS) { skip(names[1], "no program for this compute class"); n++; }
-    else if (go) {
+    if (WANT(1) && kc != SHADER_CLASS) { skip(names[1], "no program for this compute class"); done |= 2; }
+    else if (WANT(1)) {
         uint64_t data = SYS_VA + AT_DATA;
         for (i = 0; i < sizeof shader_code / 4; i++) sys->cpu[AT_CODE / 4 + i] = shader_code[i];
         for (i = 0; i < sizeof shader_qmd / 4; i++) sys->cpu[AT_QMD / 4 + i] = shader_qmd[i];
         for (i = 0; i < 64; i++) sys->cpu[AT_CB0 / 4 + i] = i == 0 ? (uint32_t)data : i == 1 ? (uint32_t)(data >> 32) : 0;
         for (i = 0; i < SHADER_COUNT + 64; i++) sys->cpu[AT_DATA / 4 + i] = pattern(i, 32);
         dispatch(SYS_VA + AT_QMD);
-        r = run(ch, s, &r2); go = !r && !r2; n++;
+        r = run(ch, s, &r2); go = !r && !r2; done |= 2;
         for (bad = 0, i = 0; i < SHADER_COUNT + 64; i++)
             bad += sys->cpu[AT_DATA / 4 + i] != (i < SHADER_COUNT ? pattern(i, 32) * SHADER_MUL + i : pattern(i, 32));
-        step(go && !bad, names[1], "exec 0x%x, wait 0x%x, %u invocations, wrong words %u", r, r2, SHADER_COUNT, bad);
+        if (!step(go && !bad, names[1], "exec 0x%x, wait 0x%x, %u invocations, wrong words %u", r, r2, SHADER_COUNT, bad) && go) REFUSED();
     }
-    if (go) {       /* 256 x 64 pixels in video memory, a smaller rectangle in it, and the lines below left alone */
+    if (WANT(2)) {  /* 256 x 64 pixels in video memory, a smaller rectangle in it, and the lines below left alone */
         fill(sys, 131072, 33);
         copy(SYS_VA, VID_VA, 131072);
         clear(VID_VA, 1024, 64, 0, 0, 256, 64, 0xc1ea2001);
@@ -543,14 +572,15 @@ static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, u
             x = i % 256; y = i / 256;
             bad += sys->cpu[SYS2 / 4 + i] != (y >= 64 ? pattern(i, 33) : x >= 33 && x < 97 && y >= 9 && y < 23 ? 0xc1ea2002 : 0xc1ea2001);
         }
-        step(go && !bad, names[2], "exec 0x%x, wait 0x%x, wrong pixels %u", r, r2, bad); n++;
+        done |= 4;
+        if (!step(go && !bad, names[2], "exec 0x%x, wait 0x%x, wrong pixels %u", r, r2, bad) && (go || r == R_NODEVICE)) REFUSED();
     }
-    if (go) {       /* 512 bytes by 64 lines */
+    if (WANT(3)) {  /* 512 bytes by 64 lines */
         struct bo t2;
         uint32_t e = boNew(&t2, AGPU_BO_DOMAIN_VRAM, M2), plain = 0, b2 = 0;
         if (!e) e = bind(AGPU_VM_BIND_OP_MAP, 6, t2.i.handle, TILE_VA, 0, M2);          /* GENERIC_MEMORY on Turing to Blackwell */
         if (!e) e = bind(AGPU_VM_BIND_OP_MAP, 0, t2.i.handle, RAW_VA, 0, M2);
-        n += 2;
+        done |= 0x18;
         if (e) { step(0, names[3], "memory 0x%x", e); skip(names[4], "nothing tiled"); }
         else {
             fill(sys, 32768, 34);
@@ -559,32 +589,33 @@ static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, u
             copy(RAW_VA, SYS_VA + SYS2 + 65536, 32768);
             r = run(ch, s, &r2); go = !r && !r2;
             bad = wrongAt(sys, SYS2, 32768, 34);
-            step(go && !bad, names[3], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
-            for (i = 0; i < 8192; i++) {
+            x = (uint32_t)step(go && !bad, names[3], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+            for (i = 0; x && i < 8192; i++) {
                 b2 += sys->cpu[(SYS2 + 65536 + tiledAt(i * 4 % 512, i / 128, 512)) / 4] != pattern(i, 34);
                 plain += sys->cpu[(SYS2 + 65536) / 4 + i] == pattern(i, 34);
             }
-            step(go && !b2 && plain < 8192, names[4], "words not where a block has them %u, in line order %u of 8192", b2, plain);
+            if (x) step(!b2 && plain < 8192, names[4], "words not where a block has them %u, in line order %u of 8192", b2, plain);
+            else { skip(names[4], "the copies went wrong"); if (go) REFUSED(); }
         }
         if (go) {
             bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, TILE_VA, 0, M2); bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, RAW_VA, 0, M2);
             if (t2.i.handle) in1(AGPU_BO_CLOSE, t2.i.handle);
         }
     }
-    if (go) {       /* the ring has 1024 entries, two a submission: EXEC has to wait for room and nothing may be lost */
+    if (WANT(5)) {  /* the ring has 1024 entries, two a submission: EXEC has to wait for room and nothing may be lost */
         for (i = 0; i < RING; i++) sys->cpu[i] = 0;
         t = mach_absolute_time();
         for (i = 0, r = 0; i < RING && !r; i++) { release(SYS_VA + i * 4, i + 1); r = exec(ch, 0, 0, s, ++point); }
         r2 = r ? r : syncWait(s, point, 10 * SEC, 0); t = mach_absolute_time() - t;
-        go = !r && !r2; n++;
+        go = !r && !r2; done |= 0x20;
         for (bad = 0, i = 0; i < RING; i++) bad += sys->cpu[i] != i + 1;
         step(go && !bad, names[5], "exec 0x%x, wait 0x%x, %u submissions in %llu us, lost %u", r, r2, RING, (unsigned long long)US(t), bad);
     }
-    if (go) {       /* neither push can end unless the other channel runs too, four times back and forth */
+    if (WANT(6)) {  /* neither push can end unless the other channel runs too, four times back and forth */
         uint32_t s2 = syncNew(0), rc;
         int32_t c2 = channel(k3d, kc, kce, &rc);
         uint64_t X = SYS_VA + 256, Y = SYS_VA + 512;
-        n++;
+        done |= 0x40;
         if (rc || !s2) step(0, names[6], "second channel 0x%x", rc);
         else {
             sys->cpu[64] = sys->cpu[128] = 0;
@@ -601,9 +632,9 @@ static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, u
         }
         if (s2) in1(AGPU_SYNC_DESTROY, s2);
     }
-    if (go) {
+    if (WANT(7)) {
         int rc = -1, late = 0;
-        n++; bad = 0;
+        done |= 0x80; bad = 0;
         if (!peerStart()) step(0, names[7], "the second program did not start");
         else {
             t = mach_absolute_time();
@@ -614,14 +645,16 @@ static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, u
             step(go && !bad && !rc, names[7], "the other ended with %d%s, %u rounds here meanwhile, wrong words %u", rc, late ? " (still running after 60 s)" : "", i, bad);
         }
     }
-    if (go) {       /* after the other program left its marks in 16 MiB without giving it back, and this one in 16 MiB more */
+    if (WANT(8)) {  /* after the other program left its marks in 16 MiB without giving it back, and this one in 16 MiB more */
         uint32_t found = 0, other = 0, zero = 0;
-        r = marks(sys, ch, s, 8, 1, &zero, &zero, &go); n++;
+        r = marks(sys, ch, s, 8, 1, &zero, &zero, &go); done |= 0x100;
         r2 = r ? r : marks(sys, ch, s, 16, 0, &found, &other, &go);
         step(!r && !r2 && !found, names[8], "0x%x 0x%x, words of old data in 32 MiB %u, words not 0 %u", r, r2, found, other);
     }
-    for (; n < sizeof names / sizeof names[0]; n++) skip(names[n], "no working channel");
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) if ((want & ~done) >> i & 1) skip(names[i], "no working channel");
     return go;
+#undef WANT
+#undef REFUSED
 }
 
 static void gpu(int more, int fault)
@@ -744,7 +777,7 @@ static void gpu(int more, int fault)
              (unsigned long long)US(lat[i / 2]), (unsigned long long)US(lat[i - 1]));
     } else skip("completion event", "no working channel");
 
-    if (more) go = engines(&sys, ch, s, k3d, kc, kce, go && vidOn);
+    if (more) go = engines(&sys, &ch, s, k3d, kc, kce, go && vidOn);
 
     /* not under a push that may still run */
     if (go || !chOn) {
@@ -814,10 +847,16 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sync")) only = 1;
         else if (!strcmp(argv[i], "--engines")) more = 1;
+        else if (!strcmp(argv[i], "--engine") && i + 1 < argc) {
+            unsigned k = 0;
+            while (k < sizeof parts / sizeof parts[0] && strcmp(argv[i + 1], parts[k].name)) k++;
+            if (k == sizeof parts / sizeof parts[0]) { printf("no engine test called %s\n", argv[i + 1]); return 2; }
+            want = parts[k].steps; more = 1; i++;
+        }
         else if (!strcmp(argv[i], "--fault")) fault = 1;
         else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
         else if (!strcmp(argv[i], "--worker")) return worker();
-        else { printf("usage: agpu-smoke [--sync] [--engines] [--fault] [--console]\n"); return 2; }
+        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--console]\n"); return 2; }
     }
     if (!(svc = service(&abi, 1))) { printf("no GPU with this interface is up\n"); return 2; }
     r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C);
