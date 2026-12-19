@@ -30,12 +30,12 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \
   -Wno-incompatible-pointer-types    # uint64_t is long here, long long there
-$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
 
 # the same model for the test of the whole user client (tools/clientcheck/run.sh)
-$(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+$(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 

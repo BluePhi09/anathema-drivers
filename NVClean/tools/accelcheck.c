@@ -18,8 +18,10 @@ void *mk_alloc(size_t n) { return calloc(1, n); }
 void mk_free(void *p, size_t n) { free(p); }
 void mk_log(const char *fmt, ...) {}
 void mk_trace_error(const char *fmt, ...) {}
+void mk_trace_pin(const char *fmt, ...) {}
 uint64_t mk_now_ns(void) { return 0; }
 void mk_delay_us(uint64_t us) {}
+uint64_t mk_boot_arg(const char *name, uint64_t def) { return def; }
 
 int main(void)
 {

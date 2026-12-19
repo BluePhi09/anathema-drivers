@@ -26,6 +26,9 @@ typedef struct nvc_regs {
     NvU32 doorbell;             /* usermode NOTIFY_CHANNEL_PENDING: BAR0 offset the work-submit token is written to */
     NvU32 chan_class;           /* GPFIFO channel class; 0: user channels not supported on this family yet */
     int sem64;                  /* host SEM_EXECUTE PAYLOAD_SIZE_64BIT published for that class */
+    int gp_get;                 /* the GPU writes GP_GET back to USERD; 0: how far it read follows from completions */
+    int snoop;                  /* GPU mappings of system memory ask for CPU cache snooping (NVOS46 CACHE_SNOOP) */
+    int ce_partner;             /* the copy engine object names GR0's partner engine as RM lists it */
 } nvc_regs;
 extern const nvc_regs *nvc_r;       /* the card's; set by nvc_gpu_start */
 const nvc_regs *nvc_regs_for(int family);

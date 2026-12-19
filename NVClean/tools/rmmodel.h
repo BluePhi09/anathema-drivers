@@ -10,12 +10,18 @@
  *    reservation and its memory.
  *  - a channel runs once it is scheduled and its doorbell is rung with its token. It reads GP_PUT, the GPFIFO and the
  *    pushes through the connection's VA space. An address nothing is mapped at kills it: RM writes the error notifier.
+ *  - the doorbell is where RM rings it: NV_VIRTUAL_FUNCTION_DOORBELL in the physical function's copy of the registers.
+ *    A write anywhere else starts nothing. Blackwell does not write GP_GET back.
+ *  - the GPU reads system memory through snooping mappings only: the CPU has it cached.
+ *  - a copy object on a GR0 channel names the partner engine that the channel's class gives.
  *  - a BAR1 range shows whatever buffer has it now: one that is given back while a program maps it is reported.
  * The n-th call RM could refuse fails with model_fail_op = n.
  *
  * SPDX-License-Identifier: MIT
  */
 #include "../src/nvos/accel.c"
+#include "../src/nvos/family.c"
+#include "swref/published/turing/tu102/dev_vm.h"
 
 int printf(const char *, ...);
 extern void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
@@ -35,7 +41,7 @@ int model_user_maps(uint64_t phys);     /* mappings a program has of this BAR1 a
 static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse; NvU64 va, size; } objs[NOBJ];
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
 static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
-static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; } dmas[NOBJ];
+static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; } dmas[NOBJ];
 static struct chan {
     NvHandle client, h;
     int sched, dead, userd, err;
@@ -47,9 +53,12 @@ static int nclient, channelPriv = -1, eventArmed;
 static NvU32 failDup, failMap, misplace;
 static nvc_dev dev;
 nvc_dev *nvc_the_dev = &dev;
-static nvc_regs regs;
-const nvc_regs *nvc_r = &regs;
+#define DOORBELL (DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL)
+#define CHAN_CLASS 0xca6f
+#define PARTNER NV2080_ENGINE_TYPE_COPY2     /* not COPY0: a fallback shows */
+static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
+int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy;
 #define CHECK(c) do { if (!(c)) model_failed(#c, __LINE__); } while (0)
 
@@ -59,8 +68,7 @@ static void model_init(void)
     dev.desc.vendor = 0x10de; dev.desc.device = 0x2d04;
     dev.desc.bar[0].phys = BAR0; dev.desc.bar[0].size = 0x4000000;
     dev.desc.bar[1].phys = BAR1; dev.desc.bar[1].size = 0x10000000;
-    regs.chan_class = 0xca6f;
-    regs.doorbell = 0x30090;
+    nvc_r = nvc_regs_for(NVC_FAMILY_GB20X);
 }
 
 static int kernelClient(NvHandle h) { for (int i = 0; i < nclient; i++) if (clients[i].h == h) return clients[i].kernel; return -1; }
@@ -116,6 +124,7 @@ static int translate(NvHandle c, NvU64 va, NvU8 **p)
 {
     for (int i = 0; i < NOBJ; i++)
         if (dmas[i].size && dmas[i].client == c && va >= dmas[i].va && va < dmas[i].va + dmas[i].size) {
+            CHECK(mems[dmas[i].mem].vram || dmas[i].snoop);
             *p = memAt(dmas[i].mem, dmas[i].off + (va - dmas[i].va));
             return 1;
         }
@@ -208,7 +217,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
             if (objs[i].h && objs[i].client == c && objs[i].size && objs[i].va < mp->offset + mp->size &&
                 mp->offset < objs[i].va + objs[i].size) return NV_ERR_INSUFFICIENT_RESOURCES;
     }
-    if (cls == regs.chan_class) {
+    if (cls == CHAN_CLASS) {
         NV_CHANNEL_ALLOC_PARAMS *cp = p;
         struct obj *userd = find(c, cp->hUserdMemory[0]), *err = find(c, cp->hObjectError);
         int i;
@@ -219,6 +228,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
                                   .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
         channelPriv = kernelClient(c);
     }
+    if ((cls & 0xff) == 0xb5) CHECK(((NVB0B5_ALLOCATION_PARAMETERS *)p)->engineType == PARTNER || model_fail_op);
     if (!(x = add(c, h, parent, cls, m))) return NV_ERR_NO_MEMORY;
     if (cls == NV50_MEMORY_VIRTUAL) { x->va = mp->offset; x->size = mp->size; x->sparse = !!(mp->flags & NVOS32_ALLOC_FLAGS_SPARSE); }
     return 0;
@@ -237,6 +247,16 @@ static NvU32 control(NvHandle c, NvHandle h, NvU32 cmd, void *p)
     case NV2080_CTRL_CMD_FB_GET_INFO_V2: ((NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)p)->fbInfoList[0].data = 16u << 20; break;
     case NV2080_CTRL_CMD_GR_GET_GPC_MASK: ((NV2080_CTRL_GR_GET_GPC_MASK_PARAMS *)p)->gpcMask = 7; break;
     case NV2080_CTRL_CMD_GR_GET_TPC_MASK: ((NV2080_CTRL_GR_GET_TPC_MASK_PARAMS *)p)->tpcMask = 0x3f; break;
+    case NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST: {
+        NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS *l = p;
+        if (l->partnershipClassId != CHAN_CLASS) return NV_ERR_NOT_SUPPORTED;
+        l->numPartners = 1; l->partnerList[0] = PARTNER;
+        break; }
+    case NVB06F_CTRL_CMD_GET_CHANNEL_HW_STATE: case NV906F_CTRL_CMD_GET_MMU_FAULT_INFO: CHECK(ch); break;
+    case NV208F_CTRL_CMD_FIFO_GET_CHANNEL_STATE:
+        CHECK(chanOf(((NV208F_CTRL_FIFO_GET_CHANNEL_STATE_PARAMS *)p)->hClient, ((NV208F_CTRL_FIFO_GET_CHANNEL_STATE_PARAMS *)p)->hChannel));
+        model_dumps++;
+        break;
     case NVA06F_CTRL_CMD_GPFIFO_SCHEDULE: CHECK(ch); if (ch) ch->sched = ((NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *)p)->bEnable; break;
     case NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN:
         CHECK(ch);
@@ -261,7 +281,7 @@ static NvU32 mapDma(nvidia_kernel_rmapi_ops_t *o)
         CHECK(dmas[i].client != c || dmas[i].va >= va + size || va >= dmas[i].va + dmas[i].size);
     }
     CHECK(slot >= 0);
-    if (slot >= 0) dmas[slot] = (struct dma){ c, v->h, x->mem, va, off, size };
+    if (slot >= 0) dmas[slot] = (struct dma){ c, v->h, x->mem, va, off, size, FLD_TEST_DRF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE, o->params.mapMemoryDma.flags) };
     return 0;
 }
 
@@ -388,7 +408,6 @@ int model_gpu(void)
                 break;
             }
             ch->get = (ch->get + 1) % ch->entries;
-            userd[USERD_GP_GET / 4] = ch->get;
         }
     }
     model_leave();
@@ -398,14 +417,24 @@ int model_gpu(void)
 /* ---- stand-ins for the kext --------------------------------------------------------------------------------------------- */
 int nvc_mock(void) { return 0; }
 int nvc_bar1_taken(void) { return 0; }
+NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool ramfc, nvc_chan_state *s)
+{
+    struct chan *ch;
+    model_enter();
+    __builtin_memset(s, 0, sizeof *s);
+    CHECK((ch = chanOf(hClient, hChannel)));
+    s->doorbell = DOORBELL;
+    if (ramfc && ch) { s->ramfc = 0x1000; s->fc[38] = ch->get; }
+    model_leave();
+    return 0;
+}
 void *mk_memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
 void *mk_memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
 NvU32 NV_API_CALL os_string_length(const char *s) { return (NvU32)__builtin_strlen(s); }
 void mk_unmap(void *va) {}
 void *mk_map_phys(uint64_t phys, uint64_t size, int cache)
 {
-    CHECK(phys == BAR0 || phys == BAR0 + regs.doorbell);
-    return phys == BAR0 ? &boot0Reg : &doorbellReg;
+    return phys == BAR0 ? &boot0Reg : phys == BAR0 + DOORBELL ? &doorbellReg : &strayReg;
 }
 uint64_t mk_mapped_phys(const void *va)
 {

@@ -53,7 +53,7 @@ $(OUT)/bc/nvclean/%.c.bc: $(HERE)/../src/rm/%.c
 $(OUT)/exports.txt: $(SRC)/exports_link_command.txt $(HERE)/nvrm.mk
 	@mkdir -p $(OUT)
 	sed -n 's/^--undefined=//p' $< > $@
-	echo nvc_rm_user_op >> $@
+	printf '%s\n' nvc_rm_user_op nvc_rm_chan_state >> $@
 $(OUT)/nv-kernel.o: $(BCS) $(OUT)/exports.txt
 	llvm-link -o $(OUT)/rm.bc $(BCS)
 	opt -passes='internalize,globaldce,default<O2>' -internalize-public-api-file=$(OUT)/exports.txt $(OUT)/rm.bc -o $(OUT)/rm-opt.bc

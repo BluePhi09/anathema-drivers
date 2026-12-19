@@ -52,7 +52,7 @@ struct Chan {
     uint64_t submitted;     // last completion value pushed
     IOLock *lock;           // pushes are in order per channel
     Chan *nextLive;         // the poller's list
-    bool lost;
+    bool lost, dumped;      // dumped: nvc_accel_chan_dump ran, once a channel
 };
 
 static void heldSweep(void);
@@ -285,6 +285,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
+    static void dump(Chan *c, const char *why) { if (!c->dumped) { c->dumped = true; nvc_accel_chan_dump(c->nv, why); } }
     IOReturn exec(const agpu_exec *e);
     IOReturn getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out);
     IOReturn syncMany(uint32_t sel, const void *in, uint32_t n, uint64_t *values);
@@ -371,6 +372,13 @@ IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_poi
         *first = hit;
     }
     r.drop();
+    // nvc_clientlog: a program waited a second and more for work that is still out
+    if (rc == kIOReturnTimeout && clientLog() && w->timeout_ns >= 1000000000ull) {
+        IOLockLock(lock);       // keeps every channel in the table alive
+        for (uint32_t i = 0; i < chans.cap; i++)
+            if (Chan *c = chans.get(i + 1); c && nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "a wait timed out");
+        IOLockUnlock(lock);
+    }
     return rc;
 }
 
@@ -743,6 +751,8 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
             IOSleep(1);
     }
     IOLockLock(lock);
+    if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
+    else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
     nvc_accel_chan_free(conn, c->nv);
     IOLockUnlock(lock);
     gsync_fence_ctx_destroy(c->fence);

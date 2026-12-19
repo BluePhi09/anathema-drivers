@@ -16,8 +16,8 @@
  * seen in its error notifier (NvNotification status 0xffff, krcErrorSetNotifier).
  *
  * Values and methods: NVIDIA's open modules 620.70.06 (class/clc46f.h, clc361.h, nvos.h, ctrl*). Run on a card so far
- * (GB206, docs/VFIO-TESTPLAN.md): connections, the VA space, buffers and the CPU's view of them. Not yet: bindings,
- * channels. tools/accelcheck.c and tools/clientcheck run this file over a model of RM's rules.
+ * (GB206, docs/VFIO-TESTPLAN.md): connections, the VA space, buffers and the CPU's view of them, bindings, making a
+ * channel. Not yet: a channel that runs. tools/accelcheck.c and tools/clientcheck run this file over a model of RM's rules.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -47,6 +47,11 @@
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
 #include "ctrl/ctrlc36f.h"
+#include "ctrl/ctrlb06f.h"
+#include "ctrl/ctrl906f.h"
+#include "ctrl/ctrl208f/ctrl208ffifo.h"
+#include "class/cl208f.h"
+#include "../rm/chanstate.h"
 
 void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 
@@ -98,6 +103,7 @@ struct nvc_accel_chan {
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
+    NvU16 endPut[SLOTS];                /* where GP_PUT stood after each completion value's entries (gpGet) */
     volatile NvU8 *err;                 /* kernel mapping of the error notifier */
 };
 
@@ -722,6 +728,9 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 si
     o.params.mapMemoryDma.length = size;
     o.params.mapMemoryDma.flags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) |
                                   DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH) | DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+    /* The CPU has system memory cached. Without this flag RM makes the mapping non-coherent, and the GPU may read what
+     * memory held before the CPU's last writes (dmaAllocMapping_GM107). No effect on video memory. */
+    if (nvc_r->snoop) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     o.params.mapMemoryDma.kindOverride = kind;
     o.params.mapMemoryDma.dmaOffset = va;
     nvc_rm_user_op(&o);
@@ -804,6 +813,26 @@ static int doorbellMap(void)
     return doorbell != NULL;
 }
 
+/* The doorbell is the one address here that fails without a sign: the write goes elsewhere and the channel never starts.
+ * So the family table's address is compared with the one RM rings itself. */
+static int doorbellCheck(nvc_accel_chan *ch)
+{
+    nvc_chan_state *s = mk_alloc(sizeof(*s));
+    int ok = 0;
+    NvU32 st;
+    if (!s) return 0;
+    if ((st = nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s)))
+        mk_log("accel: RM does not say where its doorbell is (0x%x): no channel", st);
+    else if (s->doorbell != nvc_r->doorbell)
+        mk_log("accel: RM's doorbell is at BAR0 0x%x, ours at 0x%x: no channel", s->doorbell, nvc_r->doorbell);
+    else ok = 1;
+    if (ok && mk_boot_arg("nvc_clientlog", 0))
+        mk_log("accel: channel %u on runlist %u, token 0x%x, doorbell 0x%x (time 0x%x, 0x%x), CHRAM 0x%x: 0x%08x", s->chid,
+               s->runlist, ch->token, s->doorbell, s->time[0], s->time[1], s->chram_at, s->chram);
+    mk_free(s, sizeof(*s));
+    return ok;
+}
+
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subch, uint32_t n,
                          nvc_accel_chan **out)
 {
@@ -866,7 +895,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
             NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS pl;
             mk_memset(&pl, 0, sizeof(pl));
             pl.engineType = NV2080_ENGINE_TYPE_GR0;
-            pl.partnershipClassId = classes[i];
+            /* RM takes the channel's class here, not the copy engine's: that one it refuses */
+            pl.partnershipClassId = nvc_r->ce_partner ? nvc_r->chan_class : classes[i];
             mk_memset(&ce, 0, sizeof(ce));
             ce.version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1;
             ce.engineType = !uControl(c, c->hSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, &pl, sizeof(pl)) &&
@@ -883,6 +913,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     mk_memset(&tok, 0, sizeof(tok));
     if (uControl(c, ch->hChan, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tok, sizeof(tok))) goto fail;
     ch->token = tok.workSubmitToken;
+    if (nvc_r->mmu_ver == 3 && !doorbellCheck(ch)) goto fail;
 
     /* the prologue binds the engine objects to their subchannels (SET_OBJECT takes the class on Volta and later) */
     pro = (NvU32 *)(ch->cpu + CHAN_PROLOGUE);
@@ -914,8 +945,6 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     mk_free(ch, sizeof(*ch));
 }
 
-static NvU32 gpGet(nvc_accel_chan *ch) { return *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_GET) % GPFIFO_ENTRIES; }
-
 /* 64-bit releases are read as they are; 32-bit ones are widened against the last value pushed (never more than 2^31
  * submissions outstanding: the ring holds 1024) */
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
@@ -925,6 +954,16 @@ uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
     v = (ch->seq & ~0xffffffffULL) | *(volatile NvU32 *)(ch->cpu + CHAN_SEM);
     if (v > ch->seq) v -= 1ULL << 32;
     return v;
+}
+
+/* How far the GPU has read the ring. Blackwell's USERD has no GP_GET (Nvca6fControl): there everything up to the last
+ * completed submission is read, as nvidia-push does with its progress semaphore. */
+static NvU32 gpGet(nvc_accel_chan *ch)
+{
+    NvU64 done;
+    if (nvc_r->gp_get) return *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_GET) % GPFIFO_ENTRIES;
+    done = nvc_accel_chan_completed(ch);
+    return done ? ch->endPut[done % SLOTS] : 0;
 }
 
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
@@ -974,6 +1013,7 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     k[w++] = mthd(0, NVC46F_NON_STALL_INTERRUPT, 1);
     k[w++] = 0;
     gpEntry(ch, ch->gpu + CHAN_SLOTS + slot * SLOT_SIZE, w * 4, 0);
+    ch->endPut[slot] = (NvU16)ch->put;
     __asm__ volatile("mfence" ::: "memory");
     *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_PUT) = ch->put;
     __asm__ volatile("mfence" ::: "memory");
@@ -981,4 +1021,85 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     ch->seq = s;
     *seq = s;
     return AGPU_OK;
+}
+
+/* ---- a channel that got stuck --------------------------------------------------------------------------------------------
+ * Everything that tells where it stopped, while it still exists: our memory first, then the registers, then what GSP says
+ * (slowest, and the part that may fail). Only reads. */
+static void dumpWords(const char *what, const volatile NvU32 *w, NvU32 n)
+{
+    NvU32 i;
+    for (i = 0; i + 8 <= n; i += 8)
+        mk_log("stuck: %s +0x%03x: %08x %08x %08x %08x %08x %08x %08x %08x", what, i * 4, w[i], w[i + 1], w[i + 2], w[i + 3],
+               w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
+}
+
+void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
+{
+    nvc_accel_conn *c = ch->c;
+    union {
+        nvc_chan_state s;
+        NVB06F_CTRL_GET_CHANNEL_HW_STATE_PARAMS hw;
+        NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS mmu;
+        NV208F_CTRL_FIFO_GET_CHANNEL_STATE_PARAMS st;
+    } *u = mk_alloc(sizeof(*u));
+    const volatile NvU32 *userd = (const volatile NvU32 *)(ch->cpu + CHAN_USERD);
+    NvHandle diag;
+    NvU32 st, v;
+
+    mk_log("stuck: channel 0x%x: %s. Completed %llu of %llu, GP_PUT ours %u, USERD %u, GP_GET %u%s", ch->hChan, why,
+           (unsigned long long)nvc_accel_chan_completed(ch), (unsigned long long)ch->seq, ch->put, userd[USERD_GP_PUT / 4],
+           userd[USERD_GP_GET / 4], nvc_r->gp_get ? "" : " (not written on this card)");
+    mk_log("stuck: class 0x%x, token 0x%x, doorbell BAR0 0x%x, block at 0x%llx", nvc_r->chan_class, ch->token, nvc_r->doorbell,
+           (unsigned long long)ch->gpu);
+    dumpWords("USERD", userd, 64);
+    dumpWords("completion", (const volatile NvU32 *)(ch->cpu + CHAN_SEM), 8);
+    dumpWords("GPFIFO", (const volatile NvU32 *)(ch->cpu + CHAN_GPFIFO), 16);
+    dumpWords("prologue", (const volatile NvU32 *)(ch->cpu + CHAN_PROLOGUE), 8);
+    dumpWords("last kernel push", (const volatile NvU32 *)(ch->cpu + CHAN_SLOTS + (ch->seq % SLOTS) * SLOT_SIZE), 16);
+    dumpWords("error notifier", (const volatile NvU32 *)ch->err, 8);
+    if (!u) return;
+
+    if ((st = nvc_rm_chan_state(c->hClient, ch->hChan, NV_TRUE, &u->s))) mk_log("stuck: registers: RM says 0x%x", st);
+    else {
+        v = u->s.chram;
+        mk_log("stuck: RM: channel %u, runlist %u, doorbell BAR0 0x%x (time 0x%x, 0x%x)", u->s.chid, u->s.runlist, u->s.doorbell,
+               u->s.time[0], u->s.time[1]);
+        /* NV_CHRAM_CHANNEL, gb202/dev_runlist.h. The doorbell makes a channel PENDING or BUSY */
+        mk_log("stuck: CHRAM 0x%x: 0x%08x%s%s%s%s%s%s%s%s%s%s%s%s", u->s.chram_at, v, v & 1u << 1 ? " enabled" : " NOT-ENABLED",
+               v & 1u << 2 ? " next" : "", v & 1u << 3 ? " busy" : "", v & 1u << 4 ? " PBDMA-FAULTED" : "",
+               v & 1u << 5 ? " ENGINE-FAULTED" : "", v & 1u << 6 ? " on-pbdma" : "", v & 1u << 7 ? " on-engine" : "",
+               v & 1u << 8 ? " pending" : "", v & 1u << 9 ? " ctx-reload" : "", v & 1u << 10 ? " pbdma-busy" : "",
+               v & 1u << 11 ? " engine-busy" : "", v & 1u << 12 ? " ACQUIRE-FAIL" : "");
+        mk_log("stuck: runlist registers 0x%x, PREEMPT 0x%08x", u->s.runlist_at, u->s.preempt);
+        mk_log("stuck: MMU fault registers: addr 0x%08x%08x inst 0x%08x%08x info 0x%08x status 0x%08x", u->s.fault[1], u->s.fault[0],
+               u->s.fault[3], u->s.fault[2], u->s.fault[4], u->s.fault[5]);
+        if (u->s.ramfc) {
+            /* gb100/dev_ram.h: GP_BASE words 36 and 37, GP_GET 38. Current while the channel is off its PBDMA */
+            mk_log("stuck: saved host context at 0x%llx: GP_GET %u, GP_BASE 0x%08x 0x%08x", (unsigned long long)u->s.ramfc, u->s.fc[38],
+                   u->s.fc[37], u->s.fc[36]);
+            dumpWords("RAMFC", u->s.fc, 64);
+        } else mk_log("stuck: saved host context not read");
+    }
+
+    mk_memset(u, 0, sizeof(*u));
+    if (!uControl(c, ch->hChan, NVB06F_CTRL_CMD_GET_CHANNEL_HW_STATE, &u->hw, sizeof(u->hw)))
+        mk_log("stuck: GSP: hardware state 0x%x (1 next, 2 reload, 4 pending, 8 engine fault, 16 PBDMA fault, 32 acquire fail)",
+               u->hw.state);
+    mk_memset(u, 0, sizeof(*u));
+    if (!uControl(c, ch->hChan, NV906F_CTRL_CMD_GET_MMU_FAULT_INFO, &u->mmu, sizeof(u->mmu)))
+        mk_log("stuck: GSP: MMU fault 0x%08x%08x, type 0x%x %.31s", u->mmu.addrHi, u->mmu.addrLo, u->mmu.faultType,
+               u->mmu.faultString);
+    diag = newHandle(c);
+    if (!uAlloc(c, c->hSubdevice, diag, NV20_SUBDEVICE_DIAG, NULL)) {
+        mk_memset(u, 0, sizeof(*u));
+        u->st.hClient = c->hClient;
+        u->st.hChannel = ch->hChan;
+        if (!uControl(c, diag, NV208F_CTRL_CMD_FIFO_GET_CHANNEL_STATE, &u->st, sizeof(u->st)))
+            mk_log("stuck: GSP: enabled %d, scheduled %d, contention %d, error recovery deferred %d; RM: runlist set %d", u->st.bEnabled,
+                   u->st.bScheduled, u->st.bContention, u->st.bDeferRC, u->st.bRunlistSet);
+        uFree(c, c->hSubdevice, diag);
+    }
+    mk_free(u, sizeof(*u));
+    mk_log("stuck: end");
 }

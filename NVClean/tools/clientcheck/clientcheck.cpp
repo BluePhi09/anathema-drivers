@@ -36,7 +36,7 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 void *model_bar1(uint64_t phys);
-extern int model_ops, model_fail_op, model_interrupts, model_hang;
+extern int model_ops, model_fail_op, model_interrupts, model_hang, model_dumps;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -165,6 +165,7 @@ void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 void mk_log(const char *fmt, ...) { va_list ap; if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap); }
 void mk_trace_error(const char *, ...) {}
+void mk_trace_pin(const char *, ...) {}
 struct Start { mk_thread_fn *fn; void *arg; };
 static void *threadMain(void *p) { Start s = *(Start *)p; free(p); onKernelStack("a kernel thread", s.fn, s.arg); return nullptr; }
 int mk_thread_start(mk_thread_fn *fn, void *arg)
@@ -454,8 +455,8 @@ static void limits(bool strict, bool hang)
         model_hang = hang;
         rc = execN((uint32_t)ch, p.data(), npush, w.data(), nsync, s.data(), nsync);
         OK(!rc);
-        if (!rc) rc = waitPoints(pt.data(), nsync, hang ? 50000000 : 5000000000ull);
-        if (hang) CHECK(rc == (uint32_t)kIOReturnTimeout);
+        if (!rc) rc = waitPoints(pt.data(), nsync, hang ? 1000000000 : 5000000000ull);
+        if (hang) CHECK(rc == (uint32_t)kIOReturnTimeout && model_dumps == 1);     // what is known of the stuck channel is in the log
         else OK(!rc && sys[0x20000] == 1 && sys[0x20000 + npush - 3] == npush - 2);
         if (strict && !hang) {
             CHECK(vid && vid[0] == npush - 1 && vid[2048] == npush);
@@ -481,6 +482,7 @@ static void limits(bool strict, bool hang)
     if (strict) { waiting = !pthread_create(&th, nullptr, waitForever, &waiter); usleep(20000); }
     CHECK(!IOServiceClose(C));
     if (waiting) { pthread_join(th, nullptr); CHECK(waiter == (uint32_t)kIOReturnNotAttached); }
+    CHECK(model_dumps == hang);         // once, and never for a channel that works
     model_hang = 0;
 }
 

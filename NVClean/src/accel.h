@@ -74,6 +74,7 @@ uint32_t nvc_accel_chan_room(nvc_accel_chan *ch);              /* free GPFIFO en
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq);
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch);
 int nvc_accel_chan_error(nvc_accel_chan *ch);                  /* nonzero: the channel is dead (device lost) */
+void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why); /* a stuck channel in the log, before it is freed */
 /* fn runs on the GPU's interrupt thread at every non-stall interrupt (completions): it must only wake someone */
 void nvc_accel_set_notify(void (*fn)(void));
 
