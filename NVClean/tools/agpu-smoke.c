@@ -657,6 +657,44 @@ static int engines(const struct bo *sys, int32_t *chan, uint32_t s, uint32_t k3d
 #undef REFUSED
 }
 
+/* Addresses, offsets and sizes in 4 KiB steps, as the interface promises, next to each other and off RM's page sizes of 64 KiB and
+ * 2 MiB; what goes through them is checked through the aligned mappings. Returns 0 if the channel no longer works. */
+#define SMALL_VA 0x70000000ull
+#define BIG_VA   0x70400000ull
+static int smallPages(const struct bo *sys, const struct bo *vid, int32_t ch, uint32_t s)
+{
+    const uint32_t K4 = 4096, K64 = 65536;
+    struct bo big;
+    struct { uint32_t h; uint64_t va, off, size; } m[] = {
+        { sys->i.handle, SMALL_VA + K4, 2 * K4, K4 }, { vid->i.handle, SMALL_VA + 2 * K4, K4, K4 }, { sys->i.handle, SMALL_VA + 3 * K4, SYS2, K64 + K4 },
+        { vid->i.handle, SMALL_VA + K64 + 4 * K4, 3 * K4, K64 + K4 }, { 0, BIG_VA, 0, M2 }, { 0, BIG_VA + M2, K64, K64 }, { 0, BIG_VA + 2 * M2, K64, M2 - K64 } };
+    uint32_t r, r2 = 0, n, bad = 0, i, e = 0;
+    int go = 1;
+    r = boNew(&big, AGPU_BO_DOMAIN_VRAM, M2);
+    for (n = 0; !r && n < sizeof m / sizeof m[0]; n++)
+        if ((r = bind(AGPU_VM_BIND_OP_MAP, 0, m[n].h ? m[n].h : big.i.handle, m[n].va, m[n].off, m[n].size))) break;
+#define GO(a, b, len) do { if (go && !r) { copy(a, b, len); r = run(ch, s, &r2); go = !r && !r2; } } while (0)
+#define SAME(at, from, words) do { if (go && !r) for (i = 0; i < (words); i++) bad += sys->cpu[(at) / 4 + i] != sys->cpu[(from) / 4 + i]; } while (0)
+    if (!r) {
+        fill(sys, SYS2, 71); memset((char *)sys->cpu + SYS2, 0, SYS2);
+        GO(SYS_VA, VID_VA, SYS2);                                       /* video memory has the pattern */
+        GO(m[1].va, m[2].va, K4); SAME(SYS2, K4, 1024);                 /* a page of it into the odd range of system memory */
+        GO(m[3].va, m[2].va, K64 + K4); SAME(SYS2, 3 * K4, (K64 + K4) / 4);
+        GO(m[2].va, m[0].va, K4); SAME(2 * K4, 3 * K4, 1024);           /* and back into the other */
+        GO(SYS_VA, BIG_VA, SYS2); GO(m[5].va, SYS_VA + SYS2, K64); SAME(SYS2, K64, K64 / 4);       /* windows into a buffer of 2 MiB */
+        GO(m[6].va + K64, SYS_VA + SYS2, K64); SAME(SYS2, 2 * K64, K64 / 4);
+    }
+    step(!r && !r2 && !bad, "4 KiB steps", "0x%x 0x%x, %u of %u mappings, wrong words %u", r, r2, n, (uint32_t)(sizeof m / sizeof m[0]), bad);
+    if (go) {
+        while (n-- > 0) e |= bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, m[n].va, 0, m[n].size);
+        if (big.i.handle) e |= in1(AGPU_BO_CLOSE, big.i.handle);
+        if (e) say("     unmapping them: 0x%x", e);
+    }
+    return go;
+#undef GO
+#undef SAME
+}
+
 static void gpu(int more, int fault)
 {
     static uint64_t lat[200];
@@ -735,6 +773,8 @@ static void gpu(int more, int fault)
         go = !r && !r2;
         step(go && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
     } else skip("copy from video", go ? "video memory not bound" : "no working channel");
+    if (go && vidOn) go = smallPages(&sys, &vid, ch, s);
+    else skip("4 KiB steps", go ? "video memory not bound" : "no working channel");
     /* unbacked sparse pages read as zero */
     if (go && sparseOn) {
         fill(&sys, 65536, 5);
