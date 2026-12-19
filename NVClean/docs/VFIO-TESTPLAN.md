@@ -16,6 +16,7 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 | R3 | passed on the first attempt (build e28ae2bfe038): both files read and their SHA-256 right (0.5 s), `rm_init_adapter` 2.5 s, BAR1 bound through 0xb80f60/64, format-3 walk right, `BAR1 test: PASSED`, BAR1 put back in physical mode, `result gsp-only`, clean shutdown and reset. Nobody watched the monitor, so whether the boot screen came back is not known |
 | R5a | first start (build 8f286a85b2bc): GSP up in 2.5 s, BAR1 left to RM, boot console checked page by page, no panic, clean reset. Smoke test 15 passed, 1 failed: the CPU mapping of a video memory buffer, where that version of the test stopped. Cause and fix in 4.2 |
 | R5a, again | build 15087acf8b90: GSP up in 2.5 s; smoke test 17 steps passed, the CPU mapping of video memory among them, then a guest panic at the first `VM_BIND`: kernel stack overflow (4.2). The host and the card were not affected, clean reset. Bindings, channels and EXEC have not run on a card |
+| R5a, third | build 629d3d950d4d: smoke test 27 passed, 1 failed, 8 skipped. First time on a card: `VM_BIND` (system and video memory, sparse, overlap refused) and `CHANNEL_ALLOC`. The first `EXEC` never ran: nothing written after 2 s, no error from RM. No panic, clean shutdown and reset. Cause in 4.2; the fix has not run on a card |
 | R4, R5-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
@@ -176,6 +177,25 @@ whole user client on the build machine, over a model of RM and the GPU, with the
 that hangs, with two threads, and with each RM call refused in turn. Each call has a stack of the kernel's size, and 12 KiB of it must be
 left at every RM call (what NVIDIA's driver gives RM on Linux). The client of that start fails it in `VM_BIND`. The model cannot show how deep RM
 really goes, what GSP refuses, or whether the engines accept our methods.
+
+What its third start found, by comparing each step of a submission with NVIDIA's code afterwards. The card has not confirmed it yet:
+
+| step | NVIDIA's open modules 620.70.06 | ours in that run |
+|---|---|---|
+| doorbell | BAR0 0xBB0090: `NV_VIRTUAL_FUNCTION_DOORBELL` 0x30090 counts from 0xB80000 (`GPU_GET_VREG_OFFSET`) | **wrong**: bare 0x30090, so the host was never told of the work. Enough to explain the run |
+| GPU mapping of cached system memory | `CACHE_SNOOP_ENABLE` (`nv_gpu_ops.c`, nvidia-push) | **wrong**: not set, so non-coherent; the GPU could have read old memory |
+| ring space | Blackwell's USERD has only `GP_PUT` | **wrong**: read `GP_GET`, so the ring would have looked full for good after 1023 entries |
+| copy engine | the partner list is asked with the channel's class | **wrong**: asked with the copy class, refused, fell back to COPY0. RM finds the partner itself on this card |
+| channel class, work-submit token, `GP_PUT` at 0x8c | 0xca6f; RM's token written as it is | same |
+| scheduling | engine objects, then `GPFIFO_SCHEDULE`, no bind (RM's own watchdog channel) | same |
+| GPFIFO entry, extended base | `SET_PB_SEGMENT_EXTENDED_BASE` carries address bits 40 and up; RM sets it to 0 | same: our addresses are below 2^40 |
+| semaphore release, interrupt | `SEM_ADDR_LO`..`SEM_EXECUTE`, `NON_STALL_INTERRUPT` | same |
+
+`tools/rmmodel.h` had our assumptions in it and could not show this. It now has NVIDIA's rules, and with the old doorbell the smoke test fails
+there as it did on the card. The driver also compares its doorbell with RM's before it makes a channel. A channel that gets
+stuck is reported before it is freed ("stuck:" lines: USERD, ring, error notifier, channel RAM, runlist, fault registers, saved host
+context, GSP's view), with `nvc_clientlog=1` already when a wait of a second or more times out. The 5.7 s that `CHANNEL_FREE` took are mostly the
+driver's own 5 s of waiting for the work.
 
 Runs of code new to a card get `kernel_stack_pages=8` (XNU's own boot argument: 32 KiB kernel stacks) and `nvc_clientlog=1`,
 which logs each client call as it starts and ends with the stack it left unused. With `agpu-smoke --console` the serial log then

@@ -287,17 +287,21 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 ## 11. Status in NVClean (branch agent/nvclean-accel)
 
 **Not for other users yet: see the blocker at the top of README.md.** On a card (GB206) connections, the VA space, buffers and
-their CPU mappings have worked; bindings, channels and EXEC have not run there yet (docs/VFIO-TESTPLAN.md). Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
+their CPU mappings, bindings and making a channel have worked; no EXEC has completed there yet (docs/VFIO-TESTPLAN.md). Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
 BO_FROM_USER: `kIOReturnUnsupported`, feature bits clear), sync objects with transfer, export/import and
 wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/accel.c`): user-privilege RM client,
 VA space, VRAM and system-memory BOs, CPU maps, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
 kernel completion release, doorbell.
 - **Families** (`family.c`, checked by `tools/hostcheck.c`): Turing (TURING_CHANNEL_GPFIFO_A 0xc46f, doorbell BAR0
-  0x810090, 64-bit release) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell 0x30090, 32-bit release
+  0x810090, 64-bit release) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
   widened by the kernel because clca6f.h publishes only the 32-bit payload). Engine classes come from RM's class list
   (GB20x: BLACKWELL_B 0xce97, BLACKWELL_COMPUTE_B 0xcec0, BLACKWELL_DMA_COPY_B 0xcab5, FERMI_TWOD_A). Ampere/Ada:
-  no user channels yet (EXEC bit clear). Assumption to check on GB203: USERD GP_GET at 0x88 as on Turing and Hopper
-  (clca6f.h names only GP_PUT), host NON_STALL_INTERRUPT at 0x20.
+  no user channels yet (EXEC bit clear). Blackwell's USERD has no GP_GET: how far the ring was read follows
+  from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; not seen on a card yet.
+- **Before a channel runs on Turing** (left as first written, never run): RM rings 0xBB0090 there too, not 0x810090
+  (`gpuGetRegBaseOffset_TU102`); system memory needs `snoop`, and the copy engine `ce_partner` (both in `family.c`).
+- **Not handled**: pushes the CPU has just written to video memory through BAR1. On Hopper and later RM reads BAR1 or sends a
+  barrier before a BAR0 doorbell, so that those writes arrive first (`kfifoUpdateUsermodeDoorbell`). Pushes in system memory are fine.
 - **Completion**: RM's non-stall event (`NV01_EVENT_KERNEL_CALLBACK_EX`, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD`) wakes the
   completion thread; a 2 ms fallback while work is out.
 - **Channel errors**: the channel's error notifier (status 0xffff, Xid in info32) is read with every completion check;
