@@ -1,6 +1,7 @@
 /*
  * agpu-smoke: exercises the GPU user client of src/uapi/AnathemaGPU.h on a running driver, step by step, and says
- * which step failed. For a macOS guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's
+ * which step failed. A failed step does not end the run: what depends on it is listed as skipped, the rest still runs.
+ * The CPU writes to video memory only after the GPU has shown that the mapping is this program's own buffer. For a macOS guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's
  * SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
  *   agpu-smoke [--sync] [--fault]
@@ -50,7 +51,7 @@ extern void CFRelease(CFTypeRef cf);
 #define R_NOTFOUND   0xe00002f0u
 
 static io_object_t C;
-static int failed, passed;
+static int failed, passed, skipped;
 #define US(t) ((t) / 1000)      /* mach_absolute_time counts nanoseconds on x86_64 */
 
 static int step(int ok, const char *name, const char *fmt, ...)
@@ -65,6 +66,8 @@ static int step(int ok, const char *name, const char *fmt, ...)
     if (ok) passed++; else failed++;
     return ok;
 }
+
+static void skip(const char *name, const char *why) { printf("skip %-22s %s\n", name, why); fflush(stdout); skipped++; }
 
 static uint32_t call(uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t nout,
                      void *so, size_t sol)
@@ -123,7 +126,8 @@ static void syncs(void)
 }
 
 /* ---- memory ------------------------------------------------------------------------------------------------------------ */
-struct bo { struct agpu_bo_info i; volatile uint32_t *cpu; uint64_t len; };
+struct bo { struct agpu_bo_info i; volatile uint32_t *cpu; uint64_t len; uint32_t mapRc; };
+/* the BO_NEW result; the CPU mapping's is in mapRc (IOKit may report any failure of it as a bad argument) */
 static uint32_t boNew(struct bo *b, uint32_t domain, uint64_t size)
 {
     struct agpu_bo_new n;
@@ -135,9 +139,9 @@ static uint32_t boNew(struct bo *b, uint32_t domain, uint64_t size)
     n.info.size = size;
     if ((r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n))) return r;
     b->i = n.info;
-    r = (uint32_t)IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &at, &b->len, kIOMapAnywhere);
-    if (!r) b->cpu = (volatile uint32_t *)(uintptr_t)at;
-    return r;
+    b->mapRc = (uint32_t)IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &at, &b->len, kIOMapAnywhere);
+    if (!b->mapRc && b->len >= size) b->cpu = (volatile uint32_t *)(uintptr_t)at;
+    return 0;
 }
 static uint32_t bind(uint32_t op, uint32_t flags, uint32_t handle, uint64_t va, uint64_t off, uint64_t range)
 {
@@ -195,8 +199,17 @@ static uint32_t exec(int32_t ch, uint32_t waitH, uint64_t waitV, uint32_t sigH, 
     return st(AGPU_EXEC, &e, sizeof e);
 }
 
-static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 #define SEC 1000000000ull
+/* run what was built: signal the next point of s when it is done and wait for that, at most 2 s */
+static uint64_t point;
+static uint32_t run(int32_t ch, uint32_t s, uint32_t *waited)
+{
+    uint32_t r = exec(ch, 0, 0, s, ++point);
+    *waited = r ? r : syncWait(s, point, 2 * SEC, 0);
+    return r;
+}
+
+static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 #define SZ (1u << 20)
 
 static int32_t channel(uint32_t eng3d, uint32_t compute, uint32_t ce, uint32_t *rc)
@@ -221,7 +234,10 @@ static void gpu(int fault)
     uint32_t cls[256], n, i, r, r2, k3d = 0, kc = 0, kce = 0, s, bad;
     size_t l = sizeof cls;
     uint64_t eng = 0x7f, t;
-    int32_t ch;
+    int32_t ch = -1;
+    int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go, copied = 0;
+
+    memset(&sys, 0, sizeof sys); memset(&vid, 0, sizeof vid);
 
     r = boNew(&sys, AGPU_BO_DOMAIN_GART, 4096);
     step(r == R_NOTREADY, "order", "BO_NEW before VM_INIT: 0x%x (want 0x%x)", r, R_NOTREADY);
@@ -242,84 +258,123 @@ static void gpu(int fault)
     step(k3d && kc && kce, "CLASS_LIST", "0x%x, %u classes: 3D 0x%x, compute 0x%x, copy 0x%x", r, n, k3d, kc, kce);
 
     r = boNew(&sys, AGPU_BO_DOMAIN_GART, SZ);
-    if (!step(!r && sys.cpu, "BO system memory", "0x%x, mapped %llu bytes", r, (unsigned long long)sys.len)) return;
+    step(!r && sys.cpu, "BO system memory", "0x%x, map 0x%x, %llu bytes", r, sys.mapRc, (unsigned long long)sys.len);
     r = boNew(&vid, AGPU_BO_DOMAIN_VRAM, SZ);
-    if (!step(!r && vid.cpu && (vid.i.domain & AGPU_BO_DOMAIN_VRAM), "BO video memory", "0x%x, domain 0x%x, mapped %llu bytes", r,
-              vid.i.domain, (unsigned long long)vid.len)) return;
+    step(!r && (vid.i.domain & AGPU_BO_DOMAIN_VRAM), "BO video memory", "0x%x, domain 0x%x", r, vid.i.domain);
+    if (r) skip("video memory CPU map", "no buffer");
+    else step(vid.cpu != 0, "video memory CPU map", "0x%x, %llu bytes", vid.mapRc, (unsigned long long)vid.len);
     r = boNew(&pushBo, AGPU_BO_DOMAIN_GART, 1u << 18);
-    if (!step(!r && pushBo.cpu, "BO pushes", "0x%x", r)) return;
-    fill(&sys, SZ, 1); fill(&vid, SZ, 2);
-    step(!wrong(&sys, SZ, 1) && !wrong(&vid, SZ, 2), "CPU access", "wrong words: system %u, video %u", wrong(&sys, SZ, 1), wrong(&vid, SZ, 2));
+    step(!r && pushBo.cpu, "BO pushes", "0x%x, map 0x%x", r, pushBo.mapRc);
+    if (sys.cpu) { fill(&sys, SZ, 1); bad = wrong(&sys, SZ, 1); step(!bad, "CPU access", "wrong words in system memory: %u", bad); }
+    else skip("CPU access", "system memory not mapped");
 
-    r = bind(AGPU_VM_BIND_OP_MAP, 0, pushBo.i.handle, PUSH_VA, 0, pushBo.i.size);
-    r2 = bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, SYS_VA, 0, SZ);
-    s = bind(AGPU_VM_BIND_OP_MAP, 0, vid.i.handle, VID_VA, 0, SZ);
-    if (!step(!r && !r2 && !s, "VM_BIND map", "0x%x 0x%x 0x%x", r, r2, s)) return;
-    r = bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, SYS_VA, 0, 4096);
-    step(r == R_EXCLUSIVE, "VM_BIND overlap", "0x%x (want 0x%x)", r, R_EXCLUSIVE);
+    /* each on its own: a push buffer and system memory are enough for a channel */
+    if (pushBo.cpu) { r = bind(AGPU_VM_BIND_OP_MAP, 0, pushBo.i.handle, PUSH_VA, 0, pushBo.i.size); pushOn = step(!r, "VM_BIND pushes", "0x%x", r); }
+    else skip("VM_BIND pushes", "no buffer");
+    if (sys.cpu) { r = bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, SYS_VA, 0, SZ); sysOn = step(!r, "VM_BIND system", "0x%x", r); }
+    else skip("VM_BIND system", "no buffer");
+    if (vid.i.handle && (vid.i.domain & AGPU_BO_DOMAIN_VRAM)) {
+        r = bind(AGPU_VM_BIND_OP_MAP, 0, vid.i.handle, VID_VA, 0, SZ); vidOn = step(!r, "VM_BIND video", "0x%x", r);
+    } else skip("VM_BIND video", "no buffer");
+    if (sysOn) {
+        r = bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, SYS_VA, 0, 4096);
+        step(r == R_EXCLUSIVE, "VM_BIND overlap", "0x%x (want 0x%x)", r, R_EXCLUSIVE);
+    } else skip("VM_BIND overlap", "nothing bound to overlap");
     r = bind(AGPU_VM_BIND_OP_MAP, AGPU_VM_BIND_SPARSE, 0, SPARSE_VA, 0, 4 * SZ);
-    step(!r, "VM_BIND sparse", "0x%x", r);
+    sparseOn = step(!r, "VM_BIND sparse", "0x%x", r);
 
-    if (!(param(AGPU_PARAM_FEATURES, 0) & AGPU_FEATURE_EXEC)) { printf("--   no channels on this card (EXEC feature bit clear)\n"); return; }
-    ch = channel(k3d, kc, kce, &r);
-    if (!step(!r, "CHANNEL_ALLOC", "0x%x, channel %d", r, ch)) return;
+    if (!(param(AGPU_PARAM_FEATURES, 0) & AGPU_FEATURE_EXEC)) skip("CHANNEL_ALLOC", "no channels on this card (EXEC feature bit clear)");
+    else if (!(k3d && kc && kce)) skip("CHANNEL_ALLOC", "classes missing");
+    else { ch = channel(k3d, kc, kce, &r); chOn = step(!r, "CHANNEL_ALLOC", "0x%x, channel %d", r, ch); }
     s = syncNew(0);
+    /* from here a push runs only while every push before it has finished: a channel that stalls gets no more work */
+    go = chOn && pushOn && sysOn && s;
 
-    sys.cpu[0] = 0;
-    release(SYS_VA, 0x600df00d);
-    r = exec(ch, 0, 0, s, 1);
-    r2 = r ? r : syncWait(s, 1, 2 * SEC, 0);
-    if (!step(!r && !r2 && sys.cpu[0] == 0x600df00d, "EXEC value", "exec 0x%x, wait 0x%x, memory 0x%x", r, r2, sys.cpu[0])) return;
+    if (go) {
+        sys.cpu[0] = 0;
+        release(SYS_VA, 0x600df00d);
+        r = run(ch, s, &r2);
+        go = step(!r && !r2 && sys.cpu[0] == 0x600df00d, "EXEC value", "exec 0x%x, wait 0x%x, memory 0x%x", r, r2, sys.cpu[0]);
+    } else skip("EXEC value", "no channel, or nothing bound for it");
 
-    /* 1 MiB each way on the copy engine, checked by the CPU */
-    fill(&sys, SZ, 3);
-    copy(SYS_VA, VID_VA, SZ);
-    r = exec(ch, 0, 0, s, 2); r2 = r ? r : syncWait(s, 2, 2 * SEC, 0); bad = wrong(&vid, SZ, 3);
-    step(!r && !r2 && !bad, "copy to video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
-    fill(&vid, SZ, 4);
-    copy(VID_VA, SYS_VA, SZ);
-    r = exec(ch, 0, 0, s, 3); r2 = r ? r : syncWait(s, 3, 2 * SEC, 0); bad = wrong(&sys, SZ, 4);
-    step(!r && !r2 && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+    /* 1 MiB each way on the copy engine. Back in system memory it needs no CPU mapping of video memory */
+    if (go && vidOn) {
+        fill(&sys, SZ, 3);
+        copy(SYS_VA, VID_VA, SZ);
+        r = run(ch, s, &r2);
+        go = step(!r && !r2, "copy to video", "exec 0x%x, wait 0x%x", r, r2);
+    } else skip("copy to video", go ? "video memory not bound" : "no working channel");
+    if (go && vidOn) {
+        fill(&sys, SZ, 9);
+        copy(VID_VA, SYS_VA, SZ);
+        r = run(ch, s, &r2); bad = wrong(&sys, SZ, 3);
+        go = !r && !r2;
+        copied = step(go && !bad, "copy from video", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+    } else skip("copy from video", go ? "video memory not bound" : "no working channel");
+    /* the CPU reads first: only a mapping that shows what the GPU copied there is this buffer, and only then written */
+    if (copied && vid.cpu) {
+        bad = wrong(&vid, SZ, 3);
+        if (step(!bad, "video memory CPU read", "wrong words %u", bad)) {
+            fill(&vid, SZ, 4);
+            copy(VID_VA, SYS_VA, SZ);
+            r = run(ch, s, &r2); bad = wrong(&sys, SZ, 4);
+            go = !r && !r2;
+            step(go && !bad, "video memory CPU write", "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+        } else skip("video memory CPU write", "the mapping is not shown to be this buffer");
+    } else { skip("video memory CPU read", "not mapped, or no copy to compare with"); skip("video memory CPU write", "not read first"); }
 
     /* unbacked sparse pages read as zero */
-    copy(SPARSE_VA, SYS_VA, 65536);
-    r = exec(ch, 0, 0, s, 4); r2 = r ? r : syncWait(s, 4, 2 * SEC, 0);
-    for (bad = 0, i = 0; i < 65536 / 4; i++) bad += sys.cpu[i] != 0;
-    step(!r && !r2 && !bad, "sparse reads 0", "exec 0x%x, wait 0x%x, non-zero words %u", r, r2, bad);
+    if (go && sparseOn) {
+        fill(&sys, 65536, 5);
+        copy(SPARSE_VA, SYS_VA, 65536);
+        r = run(ch, s, &r2);
+        go = !r && !r2;
+        for (bad = 0, i = 0; i < 65536 / 4; i++) bad += sys.cpu[i] != 0;
+        step(go && !bad, "sparse reads 0", "exec 0x%x, wait 0x%x, non-zero words %u", r, r2, bad);
+    } else skip("sparse reads 0", go ? "no sparse range" : "no working channel");
 
     /* an EXEC that waits for a point the CPU signals 20 ms later must not run before it */
-    {
+    if (go) {
         uint32_t g = syncNew(0);
         struct later lt = { g, 1, 20000, 0 };
         pthread_t th;
         t = mach_absolute_time();
         pthread_create(&th, 0, signalLater, &lt);
         release(SYS_VA, 0x11111111);
-        r = exec(ch, g, 1, s, 5); r2 = r ? r : syncWait(s, 5, 2 * SEC, 0); t = mach_absolute_time() - t;
+        r = exec(ch, g, 1, s, ++point); r2 = r ? r : syncWait(s, point, 2 * SEC, 0); t = mach_absolute_time() - t;
         pthread_join(th, 0);
-        step(!r && !r2 && t >= 20000000 && sys.cpu[0] == 0x11111111, "EXEC after a wait", "0x%x 0x%x, %llu us (at least 20000)", r, r2,
+        go = !r && !r2;
+        step(go && t >= 20000000 && sys.cpu[0] == 0x11111111, "EXEC after a wait", "0x%x 0x%x, %llu us (at least 20000)", r, r2,
              (unsigned long long)US(t));
         in1(AGPU_SYNC_DESTROY, g);
-    }
+    } else skip("EXEC after a wait", "no working channel");
 
     /* 200 submissions one by one: the GPU's event wakes the waiter. Through the 2 ms fallback alone the median would
      * be about 1-2 ms */
-    for (i = 0, bad = 0; i < 200 && !bad; i++) {
-        release(SYS_VA, i);
-        t = mach_absolute_time();
-        bad = exec(ch, 0, 0, s, 6 + i) || syncWait(s, 6 + i, 2 * SEC, 0);
-        lat[i] = mach_absolute_time() - t;
-        bad |= sys.cpu[0] != i;
-    }
-    qsort(lat, i, 8, cmp);
-    step(!bad && lat[i / 2] < 800000, "completion event", "%u submissions, failed %u, median %llu us, worst %llu us", i, bad,
-         (unsigned long long)US(lat[i / 2]), (unsigned long long)US(lat[i - 1]));
+    if (go) {
+        for (i = 0, bad = 0; i < 200 && !bad; i++) {
+            release(SYS_VA, i);
+            t = mach_absolute_time();
+            r = run(ch, s, &r2);
+            lat[i] = mach_absolute_time() - t;
+            go = !r && !r2;
+            bad = !go || sys.cpu[0] != i;
+        }
+        qsort(lat, i, 8, cmp);
+        step(!bad && lat[i / 2] < 800000, "completion event", "%u submissions, failed %u, median %llu us, worst %llu us", i, bad,
+             (unsigned long long)US(lat[i / 2]), (unsigned long long)US(lat[i - 1]));
+    } else skip("completion event", "no working channel");
 
-    r = bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, VID_VA, 0, SZ);
-    r2 = bind(AGPU_VM_BIND_OP_UNMAP, AGPU_VM_BIND_SPARSE, 0, SPARSE_VA, 0, 4 * SZ);
-    step(!r && !r2, "VM_BIND unmap", "0x%x, sparse 0x%x", r, r2);
+    /* not under a push that may still run */
+    if (go || !chOn) {
+        r = vidOn ? bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, VID_VA, 0, SZ) : 0;
+        r2 = sparseOn ? bind(AGPU_VM_BIND_OP_UNMAP, AGPU_VM_BIND_SPARSE, 0, SPARSE_VA, 0, 4 * SZ) : 0;
+        if (vidOn || sparseOn) step(!r && !r2, "VM_BIND unmap", "0x%x, sparse 0x%x", r, r2);
+        else skip("VM_BIND unmap", "nothing bound");
+    } else skip("VM_BIND unmap", "a push may still be running");
 
-    if (fault) {
+    if (fault && !go) skip("fault", "no working channel");
+    else if (fault) {
         uint32_t s2 = syncNew(0);
         copy(HOLE_VA, SYS_VA, 4096);
         r = exec(ch, 0, 0, s2, 1);
@@ -330,18 +385,23 @@ static void gpu(int fault)
         step(r == R_NODEVICE, "fault: channel dead", "EXEC 0x%x (want 0x%x)", r, R_NODEVICE);
         in1(AGPU_CHANNEL_FREE, (uint64_t)ch);
         ch = channel(k3d, kc, kce, &r);
+        chOn = !r;
         sys.cpu[0] = 0;
         release(SYS_VA, 0x22222222);
         r = r ? r : exec(ch, 0, 0, s2, 3); r2 = r ? r : syncWait(s2, 3, 2 * SEC, 0);
         step(!r && !r2 && sys.cpu[0] == 0x22222222, "fault: new channel", "0x%x 0x%x, memory 0x%x", r, r2, sys.cpu[0]);
         in1(AGPU_SYNC_DESTROY, s2);
     }
-    r = in1(AGPU_CHANNEL_FREE, (uint64_t)ch);
-    step(!r, "CHANNEL_FREE", "0x%x", r);
-    IOConnectUnmapMemory64(C, (uint32_t)vid.i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)vid.cpu);
-    r = in1(AGPU_BO_CLOSE, vid.i.handle); r2 = in1(AGPU_BO_CLOSE, vid.i.handle);
-    step(!r && r2 == R_NOTFOUND, "BO_CLOSE", "0x%x, again 0x%x", r, r2);
-    in1(AGPU_SYNC_DESTROY, s);
+    /* the channel before its memory */
+    r = 0;
+    if (chOn) { r = in1(AGPU_CHANNEL_FREE, (uint64_t)ch); step(!r, "CHANNEL_FREE", "0x%x", r); }
+    else skip("CHANNEL_FREE", "no channel");
+    if (vid.i.handle && !r) {
+        if (vid.cpu) IOConnectUnmapMemory64(C, (uint32_t)vid.i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)vid.cpu);
+        r = in1(AGPU_BO_CLOSE, vid.i.handle); r2 = in1(AGPU_BO_CLOSE, vid.i.handle);
+        step(!r && r2 == R_NOTFOUND, "BO_CLOSE", "0x%x, again 0x%x", r, r2);
+    } else skip("BO_CLOSE", "no buffer, or the channel is still there");
+    if (s) in1(AGPU_SYNC_DESTROY, s);
 }
 
 int main(int argc, char **argv)
@@ -380,6 +440,6 @@ int main(int argc, char **argv)
     if (!only) gpu(fault);
     r = (uint32_t)IOServiceClose(C);
     step(!r, "close", "0x%x", r);
-    printf("agpu-smoke: %d passed, %d failed\n", passed, failed);
+    printf("agpu-smoke: %d passed, %d failed, %d skipped\n", passed, failed, skipped);
     return failed ? 1 : 0;
 }
