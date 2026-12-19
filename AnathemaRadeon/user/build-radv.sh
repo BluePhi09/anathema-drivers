@@ -114,6 +114,8 @@ done
 # where the Vulkan loader looks
 mkdir -p "$STAGE/usr/local/share/vulkan/icd.d"
 cp "$STAGE$PREFIX/share/vulkan/icd.d/radeon_icd.x86_64.json" "$STAGE/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json"
+# the test program, and libvulkan.1.dylib for programs that want the loader (Anathema's Metal layer does)
+SDK="$SDK" bash "$here/vktest/build.sh" "$STAGE" "$S/mesa-$MESA/include"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --exclude='*.pc' --exclude=include \
 	-czf "$OUT/anathema-radv-macos-x86_64.tar.gz" .
 log "done: $OUT/anathema-radv-macos-x86_64.tar.gz"
