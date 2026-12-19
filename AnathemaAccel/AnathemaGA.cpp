@@ -195,6 +195,12 @@ bool anathemaNouveauCard(IOService *provider, uint32_t waitMs)
 		}
 		OSNumber *heads = OSDynamicCast(OSNumber, pci->getProperty("AnathemaHeads"));
 		if (!fbs) return false;
+		// the start ended without a display (no heads, nvkm down): AnathemaNouveau says so, nothing to wait for
+		if (OSBoolean *ready = OSDynamicCast(OSBoolean, pci->getProperty("AnathemaDisplayReady")))
+			if (!ready->isTrue()) {
+				IOLog("anathema-ga: AnathemaNouveau card without a working display: not taking it\n");
+				return false;
+			}
 		if (heads && fbs >= heads->unsigned32BitValue()) {
 			if (waited) IOLog("anathema-ga: AnathemaNouveau's %u head(s) there after %llu ms\n", fbs, waited);
 			return true;
@@ -934,6 +940,11 @@ static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinSt
 // region, or the surface's own pages as a guest blob) is scanned out as the blob by AnathemaFB; nothing is copied.
 // A framebuffer with kAnaScanoutShowCopies (AnathemaNouveau) takes every linear frame and copies or flips it itself.
 // Anything else returns false and is copied here.
+// Content readiness: the family's wait before perform covers only IOAccel channels' writes (gpu-cleanroom spec 15 2.2),
+// and nothing here waits for the GPU either. A framebuffer with its own GPU waits in show(), on its own worker
+// (AnathemaNouveau: the surface fence registry, docs/proposal-surface-write-fence.md); virtio-gpu's zero-copy flip is
+// ordered behind the 3D submissions on the host's queue. The copy below cannot wait: it runs inside the family's
+// transaction handling.
 static void dp_summary(uint64_t t3);
 static uint64_t gFlipWaits, gFlipWaitNs;
 // from performTransaction to the family being told that the transaction is complete: the same measure for frames copied
