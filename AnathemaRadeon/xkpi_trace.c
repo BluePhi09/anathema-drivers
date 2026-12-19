@@ -21,8 +21,9 @@
 uint32_t xkpi_real_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags);
 void xkpi_real_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t acc_flags);
 
-enum { TRACE_LINES = 4000 };
-static int trace, lines, refuse_gc, refused;
+/* per step, so that one long step (gfx) does not use up the lines of the ones behind it */
+enum { TRACE_LINES = 1500 };
+static int trace, lines, cut, refuse_gc, refused;
 static uint32_t gc_base[2];
 static uint32_t last_reg = ~0u, last_val;
 static unsigned int repeats;
@@ -51,8 +52,9 @@ traced(void)
 		return (false);
 	if (lines++ < TRACE_LINES)
 		return (true);
-	printf("AnathemaRadeon: register trace ends after %d lines\n", TRACE_LINES);
-	trace = 0;
+	if (!cut)
+		printf("AnathemaRadeon: register trace pauses after %d lines, until the next step\n", TRACE_LINES);
+	cut = 1;
 	return (false);
 }
 
@@ -171,6 +173,7 @@ enter(struct amdgpu_ip_block *b, const char *what)
 
 	snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
 	xkpi_step(name);
+	lines = cut = 0;
 	return (real[b - b->adev->ip_blocks]);
 }
 

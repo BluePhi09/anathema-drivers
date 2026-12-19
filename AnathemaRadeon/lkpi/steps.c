@@ -7,11 +7,14 @@
 #include "xkpi.h"
 #include "xkpi_steps.h"
 
-/* in the order radeon=gmc reaches them */
+/* in the order a stage reaches them; a stage skips the steps of the blocks it masks */
 static const char *const names[] = {
 	"common-sw", "common-hw", "gmc-sw", "bo-init", "vram-mgr", "vram-map", "vram-mapped", "gtt-mgr", "doorbells",
-	"gart-table", "gmc-hw", "ih-sw", "irq-request", "irq-enable", "ib-pool", "fw-buffer", "ih-hw", "fences", "common-late",
-	"gmc-late", "ih-late", "common-cg", "gmc-cg", "ih-cg",
+	"gart-table", "gmc-hw", "ih-sw", "irq-request", "irq-enable", "psp-sw", "smu-sw", "gfx-sw", "sdma-sw", "mes-sw",
+	"ib-pool", "fw-buffer", "ih-hw", "psp-hw", "smu-hw", "gfx-hw", "sdma-hw", "mes-hw", "fences",
+	"common-late", "gmc-late", "ih-late", "psp-late", "smu-late", "gfx-late", "sdma-late", "mes-late",
+	"common-cg", "gmc-cg", "ih-cg", "psp-cg", "smu-cg", "gfx-cg", "sdma-cg", "mes-cg",
+	"smu-pg", "gfx-pg", "sdma-pg", "apps",
 };
 
 static char stop_at[24];
