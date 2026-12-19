@@ -91,6 +91,8 @@ struct MtDesc {                     /* struct mt76_desc */
 	volatile uint32_t buf0, ctrl, buf1, info;
 };
 
+#include "mt76_diag.h"
+
 struct RxRing {
 	DmaBlock desc, bufs;
 	uint32_t n, tail;
@@ -306,6 +308,8 @@ public:
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
+	void logNoAnswer();
+	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
 	bool pollRadioSwitch();
 	void park();
@@ -773,6 +777,8 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		/* one buffer per packet: the MAC was told to keep frames below 1536 bytes. A longer one is dropped whole: what
 		 * its later buffers hold is frame, not a packet's head */
 		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
+		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va + (size_t)i * kRxBuf,
+		    len <= kRxBuf ? len : kRxBuf, c3 ? 32 : 24);
 		if (last && !r.skip && len >= 4 && len <= kRxBuf)
 			handlePacket(r.bufs.va + (size_t)i * kRxBuf, len);
 		else if (last)
@@ -809,6 +815,29 @@ uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
+}
+
+/* why was there no answer: did the card take the command, did anything come back, is it waiting on a ring unread.
+ * Reads only; nothing is acknowledged or cleared */
+void Mt76Backend::logNoAnswer()
+{
+	LOG("no answer: command ring cpu %u dma %u; HOST_INT_STA 0x%08x ENA 0x%08x, MAC ENA 0x%08x, MCU_CMD 0x%08x",
+	    rd(MT_TX_RING(mcuRing) + 8), rd(MT_TX_RING(mcuRing) + 12), rd(MT_WFDMA0_HOST_INT_STA),
+	    rd(MT_WFDMA0_HOST_INT_ENA), rd(MT_PCIE_MAC_INT_ENABLE), rd(MT_MCU_CMD));
+	LOG("no answer: CONN_ON_MISC 0x%08x, LPCTL 0x%08x, GLO_CFG 0x%08x; %u interrupts, %u packets received",
+	    rd(MT_CONN_ON_MISC), rd(MT_CONN_ON_LPCTL), rd(MT_WFDMA0_GLO_CFG), (unsigned)irqCount, seen.total);
+	for (unsigned i = 0; i < sizeof rx / sizeof rx[0]; i++) {
+		RxRing &r = rx[i];
+		if (!r.n)
+			continue;
+		LOG("no answer: rx %u: cpu %u dma %u, read up to %u, its descriptor 0x%08x", i, rd(r.reg + 8), rd(r.reg + 12),
+		    r.tail, ((MtDesc *)r.desc.va)[r.tail].ctrl);
+	}
+	for (unsigned i = 0; i < mt76_diag_count(&seen); i++) {
+		const mt76_seen *s = mt76_diag_get(&seen, i);
+		LOG("no answer: got at %u ms on rx %u: len %u rxd0 0x%08x eid 0x%02x seq %u option 0x%02x ext 0x%02x%s", s->ms,
+		    s->ring, s->len, s->rxd0, s->eid, s->seq, s->option, s->ext_eid, s->parsed ? "" : " (too short)");
+	}
 }
 
 /* ---- commands to the firmware ------------------------------------------------------------------------------- */
@@ -898,6 +927,8 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		if (!(waitEvents(EV_MCU_DONE, ms) & EV_MCU_DONE)) {
 			if (!quiet)
 				LOG("firmware command 0x%05x (seq %u) timed out", cmd, mcuSeq);
+			if (!quiet)
+				logNoAnswer();
 			ret = kWiFiErrTimeout;
 			if (up)
 				post(EV_FW_ERROR);          /* as Linux resets the chip: it is not answering */
