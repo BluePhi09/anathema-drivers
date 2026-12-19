@@ -225,6 +225,8 @@ Nine steps after the plain copies, on the same channel. Each needs the one befor
 | two programs | a second process with its own connection copies at the same GPU addresses at the same time | address spaces mixed up |
 | new video memory | 32 MiB of new memory after two programs left a mark in 32 MiB; one of them ended without giving it back | RM's scrub on free is off or late |
 
+With `--sync --engines` (mock card) only the start of the second program is tried.
+
 The last step cannot prove more than it sees: RM decides which memory it hands out. RM's source says that freed video memory
 is scrubbed by default on this chip (`bScrubOnFreeEnabled`, `memmgrScrubRegistryOverrides_GA100`).
 

@@ -5,7 +5,7 @@
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
  *   agpu-smoke [--sync] [--engines] [--fault] [--console]
- *     --sync   only parameters and sync objects (all that works under nvc_mock=1)
+ *     --sync   only parameters and sync objects (all that works under nvc_mock=1); with --engines also that a second program starts
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
  *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
@@ -830,6 +830,11 @@ int main(int argc, char **argv)
     step(r == R_BADARG, "unknown parameter", "0x%x (want 0x%x)", r, R_BADARG);
     syncs();
     if (!only) gpu(more, fault);
+    else if (more) {        /* no GPU work here: the second program must start, and end at VM_INIT (3) */
+        int rc = -1, k = 0;
+        if (peerStart()) while (!peerDone(&rc) && ++k < 10000) usleep(1000);
+        step(rc == 3, "second program", "ended with %d (want 3: no VM_INIT without RM)", rc);
+    }
     say("     -> close");
     r = (uint32_t)IOServiceClose(C);
     step(!r, "close", "0x%x", r);
