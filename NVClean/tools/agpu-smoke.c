@@ -269,7 +269,7 @@ static void gpu(int fault)
     size_t l = sizeof cls;
     uint64_t eng = 0x7f, t;
     int32_t ch = -1;
-    int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go, copied = 0;
+    int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go, copied = 0, seen = 0;
 
     memset(&sys, 0, sizeof sys); memset(&vid, 0, sizeof vid);
 
@@ -350,6 +350,7 @@ static void gpu(int fault)
     if (copied && vid.cpu) {
         bad = wrong(&vid, SZ, 3);
         if (step(!bad, "video memory CPU read", "wrong words %u", bad)) {
+            seen = 1;
             fill(&vid, SZ, 4);
             copy(VID_VA, SYS_VA, SZ);
             r = run(ch, s, &r2); bad = wrong(&sys, SZ, 4);
@@ -436,6 +437,23 @@ static void gpu(int fault)
         r = in1(AGPU_BO_CLOSE, vid.i.handle); r2 = in1(AGPU_BO_CLOSE, vid.i.handle);
         step(!r && r2 == R_NOTFOUND, "BO_CLOSE", "0x%x, again 0x%x", r, r2);
     } else skip("BO_CLOSE", "no buffer, or the channel is still there");
+    /* a buffer closed while mapped stays this program's: new buffers must not show through the old mapping */
+    if (seen) {
+        struct bo old, nw[4];
+        uint32_t k;
+        r = boNew(&old, AGPU_BO_DOMAIN_VRAM, SZ);
+        if (!r && old.cpu) {
+            fill(&old, SZ, 11);
+            r = in1(AGPU_BO_CLOSE, old.i.handle);
+            for (k = 0, r2 = 0; k < 4; k++) { uint32_t e = boNew(&nw[k], AGPU_BO_DOMAIN_VRAM, SZ); if (e) r2 = e; else if (nw[k].cpu) fill(&nw[k], SZ, 12 + k); }
+            bad = wrong(&old, SZ, 11);
+            for (k = 0; k < 4; k++) if (nw[k].i.handle) {
+                if (nw[k].cpu) IOConnectUnmapMemory64(C, (uint32_t)nw[k].i.map_handle, mach_task_self(), (uint64_t)(uintptr_t)nw[k].cpu);
+                in1(AGPU_BO_CLOSE, nw[k].i.handle);
+            }
+            step(!r && !r2 && !bad, "closed while mapped", "0x%x 0x%x, wrong words %u", r, r2, bad);
+        } else step(0, "closed while mapped", "0x%x, map 0x%x", r, old.mapRc);
+    } else skip("closed while mapped", "the mapping is not shown to be this program's");
     if (s) in1(AGPU_SYNC_DESTROY, s);
 }
 

@@ -10,6 +10,7 @@
  *    reservation and its memory.
  *  - a channel runs once it is scheduled and its doorbell is rung with its token. It reads GP_PUT, the GPFIFO and the
  *    pushes through the connection's VA space. An address nothing is mapped at kills it: RM writes the error notifier.
+ *  - a BAR1 range shows whatever buffer has it now: one that is given back while a program maps it is reported.
  * The n-th call RM could refuse fails with model_fail_op = n.
  *
  * SPDX-License-Identifier: MIT
@@ -23,6 +24,7 @@ extern void free(void *);
 void model_enter(void);
 void model_leave(void);
 void model_failed(const char *what, int line);
+int model_user_maps(uint64_t phys);     /* mappings a program has of this BAR1 address */
 
 #define BAR0 0x94000000ull
 #define BAR1 0x80000000ull
@@ -32,6 +34,7 @@ void model_failed(const char *what, int line);
 #define VA_BASE 0x4000000ull            /* gvaspaceGetReservedVaspaceBase: 1 or 64 MiB */
 static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse; NvU64 va, size; } objs[NOBJ];
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
+static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
 static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; } dmas[NOBJ];
 static struct chan {
     NvHandle client, h;
@@ -92,7 +95,9 @@ static void drop(struct obj *o, int all)
         struct mem *m = &mems[o->mem];
         for (int i = 0; !all && i < NOBJ; i++) CHECK(!dmas[i].size || dmas[i].mem != o->mem);       /* freed under a GPU mapping */
         for (int i = 0; !all && i < 8; i++) CHECK(!chans[i].h || (chans[i].userd != o->mem && chans[i].err != o->mem));
-        free(m->va); free(m->pages);
+        if (m->vram) CHECK(!model_user_maps(BUS_AT(o->mem)));
+        else free(m->va);
+        free(m->pages);
         m->va = NULL; m->pages = NULL;
     }
     for (int i = 0; i < NOBJ; i++) if (dmas[i].size && dmas[i].client == c && dmas[i].hDma == h) dmas[i].size = 0;
@@ -192,7 +197,8 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
             for (NvU64 i = 0; i < l->count; i++) mems[m].pages[i] = l->phys[i];
         } else {
             mems[m].size = mp->size;
-            mems[m].va = calloc(1, mp->size);
+            CHECK(cls != NV01_MEMORY_LOCAL_USER || mp->size <= sizeof(vram[m]));
+            mems[m].va = mems[m].vram ? __builtin_memset(vram[m], 0, mp->size) : calloc(1, mp->size);
         }
     }
     if (cls == NV50_MEMORY_VIRTUAL) {
@@ -303,6 +309,7 @@ static void rm(nvidia_kernel_rmapi_ops_t *o, int kernel)
         struct obj *x = find(o->params.unmapMemory.hClient, o->params.unmapMemory.hMemory);
         CHECK(x && x->mem && x->maps == 1 && NvP64_VALUE(o->params.unmapMemory.pLinearAddress) == mems[x->mem].va);
         CHECK(find(o->params.unmapMemory.hClient, o->params.unmapMemory.hDevice));
+        if (x && mems[x->mem].vram) CHECK(!model_user_maps(BUS_AT(x->mem)));
         if (x) x->maps--;
         break; }
     case NV04_MAP_MEMORY_DMA: *st = mapDma(o); break;
@@ -406,6 +413,7 @@ uint64_t mk_mapped_phys(const void *va)
     return 0;
 }
 /* the CPU's view of a BAR1 address */
-void *model_bar1(uint64_t phys) { return mems[(phys - BAR1) / 0x200000].va; }
+void *model_bar1(uint64_t phys) { return vram[(phys - BAR1) / 0x200000]; }
+int model_memories(void) { return memories(); }
 /* what a closed connection must leave: the completion event's client, device, subdevice and event, or nothing */
 int model_clean(void) { int n = count(0); return !mapped() && !memories() && (n == 4 ? count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1 : n == 0); }

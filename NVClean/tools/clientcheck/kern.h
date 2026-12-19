@@ -74,6 +74,7 @@ class OSObject {
 public:
     virtual ~OSObject() {}
     virtual void free() { this->~OSObject(); ::free(this); }
+    virtual int getRetainCount() const { return __atomic_load_n(&refs, __ATOMIC_ACQUIRE); }
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
     void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) free(); }
 };

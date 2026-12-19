@@ -15,6 +15,23 @@ continue.
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | not run yet |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
+## BLOCKER: not for anyone else's machine yet
+
+**Until both items here are closed, the GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) must not reach another
+user: no release, no build handed out, and any pull request that contains it must quote this section.** Programs that can open it: root's,
+WindowServer's and the console user's.
+
+1. **Video memory still mapped after its buffer is closed.** A program's mapping shows a range of BAR1. The driver used to free
+   the buffer at `BO_CLOSE` or when the connection closed, and the range went to the next buffer, so an old mapping could read and write
+   another program's video memory. Now the buffer is held until its last mapping is gone (`boHold`, `heldSweep` in
+   `src/kext/gpuclient.cpp`). Tested on the build machine only (`tools/clientcheck`, which fails on the code before the fix).
+   It relies on IOKit keeping a reference on the descriptor for each mapping, read in XNU's published source and not yet
+   seen in macOS 27.3. To close: the "closed while mapped" step of `agpu-smoke` passes on a card, and with `nvc_clientlog=1` the log shows
+   the buffer "held" and, after the program has ended, "freed".
+2. **A copy of a mapping made with `mach_vm_remap`.** It has no IOKit mapping object, so the driver cannot see it: a program that
+   copies its mapping on purpose, then drops the original and closes the buffer, still gets at whatever uses that BAR1 range
+   next. Open, no fix yet (from XNU's source; not tried).
+
 MIT licence. NVIDIA's open kernel modules (620.70.06) and the GSP firmware are fetched and checked at build time,
 never committed.
 

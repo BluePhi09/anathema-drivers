@@ -55,6 +55,8 @@ struct Chan {
     bool lost;
 };
 
+static void heldSweep(void);
+static struct Bo *heldBos;      // closed buffers a program still has mapped (below), under pollLock
 static IOLock *pollLock;
 static Chan *liveChans;
 static bool pollRunning;
@@ -65,15 +67,16 @@ static void pollThread(void *)
     IOLockLock(pollLock);
     for (;;) {
         bool busy = false;
+        if (heldBos) { IOLockUnlock(pollLock); heldSweep(); IOLockLock(pollLock); }
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             gsync_fence_complete(c->fence, done);
             if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
             if (!c->lost && done < c->submitted) busy = true;
         }
-        if (busy) {
+        if (busy || heldBos) {      // nothing tells the driver of an unmap: look every 20 ms while a buffer is held
             uint64_t deadline;
-            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(busy ? 2 : 20, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
@@ -125,6 +128,22 @@ static void pollKick(void)
     IOLockUnlock(pollLock);
 }
 
+// ---- a connection's RM side, and buffers that outlive their handle -----------------------------------------------------
+// A program's mapping of video memory shows a range of BAR1, not pages of its own. Were the buffer freed under it, the
+// range would go to the next buffer, maybe another program's, and the old mapping would read and write that. IOKit does
+// not take a mapping back: it lasts until the program unmaps it or drops the connection's port, which can be long after
+// BO_CLOSE and even after the connection is closed. So such a buffer is held, with the connection's RM objects, until its
+// last mapping is gone, as a mapping keeps a buffer alive on Linux. Each IOMemoryMap holds a reference on the descriptor it was
+// made from; with only ours left there is none, and as the handle is gone none can be made.
+struct Conn { nvc_accel_conn *nv; int32_t refs; };      // the user client's reference, and one per held buffer
+
+static void connPut(Conn *c)
+{
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (c->nv) nvc_accel_close(c->nv);
+    IOFree(c, sizeof(*c));
+}
+
 // ---- per-connection objects ------------------------------------------------------------------------------------------
 struct Bo {
     nvc_accel_bo *nv;
@@ -134,7 +153,49 @@ struct Bo {
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
     bool closed;
+    Conn *owner;                    // while it is held: a reference
+    Bo *nextHeld;
 };
+
+static void boFree(nvc_accel_conn *conn, Bo *b)
+{
+    nvc_accel_bo_free(conn, b->nv);
+    if (b->cpu) b->cpu->release();
+    if (b->buf) { b->buf->complete(); b->buf->release(); }
+    IOFree(b, sizeof(*b));
+}
+
+static bool boMapped(const Bo *b) { return b->cpu && b->cpu->getRetainCount() > 1; }
+
+static void boHold(Conn *owner, Bo *b)
+{
+    __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
+    b->owner = owner;
+    if (clientLog()) mk_log("client: a closed buffer of %llu bytes is still mapped: held", (unsigned long long)b->size);
+    IOLockLock(pollLock);
+    b->nextHeld = heldBos;
+    heldBos = b;
+    IOLockWakeup(pollLock, &pollEvent, false);
+    IOLockUnlock(pollLock);
+}
+
+// Frees the held buffers whose mappings are gone. RM is not called under pollLock.
+static void heldSweep(void)
+{
+    for (;;) {
+        IOLockLock(pollLock);
+        Bo **pp = &heldBos;
+        while (*pp && boMapped(*pp)) pp = &(*pp)->nextHeld;
+        Bo *b = *pp;
+        if (b) *pp = b->nextHeld;
+        IOLockUnlock(pollLock);
+        if (!b) return;
+        Conn *owner = b->owner;
+        if (clientLog()) mk_log("client: a held buffer of %llu bytes is no longer mapped: freed", (unsigned long long)b->size);
+        boFree(owner->nv, b);
+        connPut(owner);
+    }
+}
 
 struct Bind { uint64_t va, size, boOffset; Bo *bo; uint32_t kind; };
 
@@ -192,6 +253,7 @@ class NVCleanGPUClient : public IOUserClient {
     OSDeclareDefaultStructors(NVCleanGPUClient)
     task_t task;
     IOLock *lock;
+    Conn *owner;                    // conn, with the buffers held for it
     nvc_accel_conn *conn;
     bool vmReady;
     Table<GSync> syncs;
@@ -265,7 +327,12 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     if (!lock) return false;
     sfrOwner = sfr_owner_new();
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
-    return nvc_accel_open(&conn) == AGPU_OK;
+    owner = (Conn *)IOMallocZero(sizeof(Conn));
+    if (!owner) return false;
+    owner->refs = 1;
+    if (nvc_accel_open(&conn) != AGPU_OK) return false;
+    owner->nv = conn;
+    return true;
 }
 
 IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
@@ -386,6 +453,7 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
         return kIOReturnBadArgument;
     if (!vmReady) return kIOReturnNotReady;
+    heldSweep();        // room a program has just unmapped
     b = (Bo *)IOMallocZero(sizeof(Bo));
     if (!b) return kIOReturnNoMemory;
     b->size = size; b->tileMode = i->tile_mode; b->tileFlags = i->tile_flags;
@@ -430,12 +498,10 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     return kIOReturnSuccess;
 }
 
+// No handle and no VA mapping left. System memory is the descriptor's own pages: the program's mapping keeps those.
 void NVCleanGPUClient::boRelease(Bo *b)
 {
-    nvc_accel_bo_free(conn, b->nv);
-    if (b->cpu) b->cpu->release();
-    if (b->buf) { b->buf->complete(); b->buf->release(); }
-    IOFree(b, sizeof(*b));
+    if (boMapped(b)) boHold(owner, b); else boFree(conn, b);
 }
 
 IOReturn NVCleanGPUClient::boInfo(uint64_t h, agpu_bo_info *out)
@@ -957,7 +1023,7 @@ void NVCleanGPUClient::teardown()
     for (uint32_t i = 0; i < bos.cap; i++) if (Bo *b = bos.take(i + 1)) boRelease(b);
     sfr_drop_owner(sfrOwner);
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
-    if (conn) { nvc_accel_close(conn); conn = nullptr; }
+    if (owner) { connPut(owner); owner = nullptr; conn = nullptr; }     // held buffers keep the RM client
     if (clientLog()) mk_log("client: closed");
 }
 

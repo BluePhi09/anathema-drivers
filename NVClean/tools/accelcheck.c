@@ -13,6 +13,7 @@ static int fails;
 void model_enter(void) {}
 void model_leave(void) {}
 void model_failed(const char *what, int line) { printf("accelcheck: FAILED %s (line %d)\n", what, line); fails++; }
+int model_user_maps(uint64_t phys) { return 0; }
 void *mk_alloc(size_t n) { return calloc(1, n); }
 void mk_free(void *p, size_t n) { free(p); }
 void mk_log(const char *fmt, ...) {}

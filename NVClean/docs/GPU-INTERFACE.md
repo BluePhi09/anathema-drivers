@@ -103,7 +103,10 @@ fences).
   BAR1 write-combined (the BAR1 range is made on the first map and kept with the BO; BAR1 is limited, see 6), system
   memory cached. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
   mapping with PROT_NONE) is not offered in 1.0. Unmap with `IOConnectUnmapMemory64`.
-- **BO_CLOSE** drops the handle. The memory is freed when no VA mapping of it remains (as GEM with VM_BIND).
+- **BO_CLOSE** drops the handle. The memory is freed when no VA mapping and no CPU mapping of it remains (as GEM with
+  VM_BIND). Unmap before closing: `IOConnectUnmapMemory64` finds a mapping by its handle, so one left over stays, with its
+  memory, until the connection's port is gone. A driver must not give video memory back under a CPU mapping, also when
+  the connection closes first: **see the blocker at the top of NVClean's README**.
 - **BO_CPU_PREP**: with VM_BIND the kernel does not know which BOs a job uses (nouveau is the same), so it returns at
   once; NVK never calls it. Kept for completeness.
 - **Export/import**: BO_EXPORT returns a token: 16 random bytes naming the object for any connection of any task while
@@ -283,7 +286,8 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 
 ## 11. Status in NVClean (branch agent/nvclean-accel)
 
-Builds; nothing has run on a card. Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
+**Not for other users yet: see the blocker at the top of README.md.** On a card (GB206) connections, the VA space, buffers and
+their CPU mappings have worked; bindings, channels and EXEC have not run there yet (docs/VFIO-TESTPLAN.md). Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
 BO_FROM_USER: `kIOReturnUnsupported`, feature bits clear), sync objects with transfer, export/import and
 wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/accel.c`): user-privilege RM client,
 VA space, VRAM and system-memory BOs, CPU maps, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a

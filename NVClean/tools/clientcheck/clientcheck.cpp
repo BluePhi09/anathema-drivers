@@ -34,7 +34,7 @@
 
 extern "C" {
 void clientcheck_rm_init(void);
-int model_gpu(void), model_clean(void), smoke_main(int argc, char **argv);
+int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 void *model_bar1(uint64_t phys);
 extern int model_ops, model_fail_op, model_interrupts, model_hang;
 }
@@ -204,7 +204,26 @@ unsigned char CFNumberGetValue(const void *, long, void *v) { *(int *)v = AGPU_A
 void CFRelease(const void *) {}
 
 static std::vector<IOUserClient *> clients;
-static std::vector<std::pair<void *, IOMemoryDescriptor *>> maps;
+struct Map { unsigned c; void *at; IOMemoryDescriptor *md; };
+static std::vector<Map> maps;           // as IOKit keeps them: with the connection's port, each with a reference on its descriptor
+static pthread_mutex_t mapsLock = PTHREAD_MUTEX_INITIALIZER;
+int model_user_maps(uint64_t phys)
+{
+    int n = 0;
+    pthread_mutex_lock(&mapsLock);
+    for (auto &m : maps) n += m.md->phys == phys;
+    pthread_mutex_unlock(&mapsLock);
+    return n;
+}
+static void dropMap(size_t i)
+{
+    pthread_mutex_lock(&mapsLock);
+    IOMemoryDescriptor *md = maps[i].md;
+    maps.erase(maps.begin() + (long)i);
+    pthread_mutex_unlock(&mapsLock);
+    md->release();
+}
+static void dropPort(unsigned c) { for (size_t i = maps.size(); i-- > 0;) if (maps[i].c == c) dropMap(i); }
 int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
 {
     struct A { uint32_t type; IOUserClient *uc; IOReturn rc; } a = { type, nullptr, 0 };
@@ -214,13 +233,12 @@ int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
     *c = (unsigned)clients.size();
     return 0;
 }
-int IOServiceClose(unsigned c)
+static void closeOnly(unsigned c)
 {
     onKernelStack("IOServiceClose", [](void *p) { IOUserClient *u = (IOUserClient *)p; u->clientClose(); u->release(); }, clients[c - 1]);
-    for (auto &m : maps) m.second->release();
-    maps.clear();
-    return 0;
 }
+// the library's call also drops the port, and the mappings go with it
+int IOServiceClose(unsigned c) { closeOnly(c); dropPort(c); return 0; }
 int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t *nout,
                         void *so, size_t *sol)
 {
@@ -239,19 +257,32 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
     CHECK(!held);
     return a.rc;
 }
+struct MapCall { IOUserClient *uc; uint32_t type; IOOptionBits o; IOMemoryDescriptor *md; IOReturn rc; };
+static MapCall memoryFor(unsigned c, uint32_t type)
+{
+    MapCall a = { clients[c - 1], type, 0, nullptr, 0 };
+    onKernelStack("clientMemoryForType", [](void *p) { MapCall *a = (MapCall *)p; a->rc = a->uc->clientMemoryForType(a->type, &a->o, &a->md); }, &a);
+    return a;
+}
 int IOConnectMapMemory64(unsigned c, uint32_t type, unsigned, uint64_t *at, uint64_t *size, uint32_t)
 {
-    struct A { IOUserClient *uc; uint32_t type; IOOptionBits o; IOMemoryDescriptor *md; IOReturn rc; } a = { clients[c - 1], type, 0, nullptr, 0 };
-    onKernelStack("clientMemoryForType", [](void *p) { A *a = (A *)p; a->rc = a->uc->clientMemoryForType(a->type, &a->o, &a->md); }, &a);
+    MapCall a = memoryFor(c, type);
     if (a.rc) return a.rc;
     void *p = a.md->bytes ? a.md->bytes : (uint8_t *)model_bar1(a.md->phys);
-    maps.push_back({ p, a.md });
+    pthread_mutex_lock(&mapsLock);
+    maps.push_back({ c, p, a.md });
+    pthread_mutex_unlock(&mapsLock);
     *at = (uint64_t)p; *size = a.md->length;
     return 0;
 }
-int IOConnectUnmapMemory64(unsigned, uint32_t, unsigned, uint64_t at)
+// IOKit asks the client for the memory again and looks for a mapping of it at that address
+int IOConnectUnmapMemory64(unsigned c, uint32_t type, unsigned, uint64_t at)
 {
-    for (size_t i = 0; i < maps.size(); i++) if ((uint64_t)maps[i].first == at) { maps[i].second->release(); maps.erase(maps.begin() + (long)i); return 0; }
+    MapCall a = memoryFor(c, type);
+    if (a.rc) return a.rc;
+    a.md->release();
+    for (size_t i = 0; i < maps.size(); i++)
+        if (maps[i].c == c && maps[i].md == a.md && (uint64_t)maps[i].at == at) { dropMap(i); return 0; }
     return kIOReturnBadArgument;
 }
 // what agpu-smoke prints, one step a line
@@ -453,6 +484,63 @@ static void limits(bool strict, bool hang)
     model_hang = 0;
 }
 
+// Video memory stays the program's own for as long as the program maps it: after BO_CLOSE, after its last binding, and after
+// the connection is closed. Then it is freed without another call.
+static bool within(bool (*ok)(void)) { for (int i = 0; i < 2000; i++) { if (ok()) return true; usleep(1000); } return false; }
+static bool clean(void) { model_enter(); bool c = model_clean(); model_leave(); return c && !allocs; }
+static void stillMapped(int)
+{
+    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
+    unsigned first, second;
+    uint32_t *a, *b, *n, hA, hB, words = (1 << 20) / 4;
+    uint64_t h;
+    static int before;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &first)); CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &second));
+    C = second; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
+    C = first; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
+    before = model_memories();
+    auto back = [] { model_enter(); bool r = model_memories() == before; model_leave(); return r; };
+    // a program that fills new buffers of its own: none may show through a mapping of an old one
+    auto others = [&](uint32_t *old, uint32_t value) {
+        C = second;
+        for (uint32_t i = 0; i < 6; i++) {
+            uint32_t *p, hN = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &p);
+            CHECK(hN && p && p != old);
+            if (p) for (uint32_t k = 0; k < words; k += 1024) p[k] = 0xbad;
+            h = hN; CHECK(!IOConnectUnmapMemory64(C, hN, 1, (uint64_t)p) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+        }
+        C = first;
+        CHECK(old[0] == value && old[words - 1024] == value);
+    };
+    auto fill = [&](uint32_t *p, uint32_t value) { for (uint32_t k = 0; k < words; k += 1024) p[k] = value; };
+
+    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &a); hB = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &b);
+    CHECK(a && b); if (!a || !b) return;
+    fill(a, 1); fill(b, 2);
+    h = hA; CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+    others(a, 1);
+    CHECK(IOConnectMapMemory64(C, hA, 1, &h, &h, 1));       // no handle, no new mapping
+    // closed while bound: the last unbinding finds it still mapped
+    agpu_vm_bind_op on = { AGPU_VM_BIND_OP_MAP, 0, hB, 0, VA, 0, 1 << 20 }, off = { AGPU_VM_BIND_OP_UNMAP, 0, 0, 0, VA, 0, 1 << 20 };
+    h = hB; CHECK(!bindOps(&on, 1) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0) && !bindOps(&off, 1));
+    others(b, 2); others(a, 1);
+    // the mappings go: so do the buffers, and nothing asked for it
+    dropPort(first);
+    CHECK(within(back));
+    // the usual order frees at once
+    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &n);
+    h = hA; CHECK(!IOConnectUnmapMemory64(C, hA, 1, (uint64_t)n) && !call(AGPU_BO_CLOSE, &h, 1, nullptr, 0) && back());
+    // the connection closes before the port: one buffer still open, one closed, both mapped
+    hA = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &a); hB = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &b);
+    CHECK(a && b); if (!a || !b) return;
+    fill(a, 3); fill(b, 4);
+    h = hB; CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
+    closeOnly(first);
+    others(a, 3); others(b, 4);
+    CHECK(!IOServiceClose(second));
+    dropPort(first);
+}
+
 static void *gpuThread(void *) { for (;;) if (!model_gpu()) usleep(20); }
 static void start(void)
 {
@@ -465,7 +553,7 @@ static int inChild(void (*fn)(int), int arg)
 {
     fflush(stdout);
     pid_t p = fork();
-    if (!p) { alarm(120); start(); fn(arg); CHECK(model_clean() && !allocs); fflush(stdout); _exit(fails ? 1 : 0); }
+    if (!p) { alarm(120); start(); fn(arg); CHECK(within(clean)); fflush(stdout); _exit(fails ? 1 : 0); }
     return (int)p;
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
@@ -491,10 +579,12 @@ int main(int argc, char **argv)
     }, 0);
     int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
     int hang = inChild([](int) { limits(true, true); }, 0);
+    int still = inChild(stillMapped, 0);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
     if (result(lim)) { printf("clientcheck: the limits part failed\n"); bad++; }
     if (result(hang)) { printf("clientcheck: the hung GPU part failed\n"); bad++; }
+    if (result(still)) { printf("clientcheck: the still mapped part failed\n"); bad++; }
     if (result(probe)) { printf("clientcheck: the short run failed\n"); bad++; }
     // RM refuses its first call, its second, ...: nothing may break or be left over
     if (!bad) for (n = 1; n <= shared[0]; n += 8) {
