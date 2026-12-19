@@ -5,7 +5,7 @@
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
-// nothing runs yet.
+// AnathemaEC runs when the controller raises an event (SCI_EVT; it looks every 100 ms, boot-arg anec_query=<ms>, 0: off).
 #include <IOKit/IOService.h>
 // RootDomain.h in this SDK uses these without declaring them
 typedef uint64_t IOPMDriverAssertionID;
@@ -25,6 +25,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
+#include "ec_query.h"
+#include "edp_backlight.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -140,27 +142,73 @@ class AnathemaEC : public IOService {
     IOLock *lock;
     uint16_t dataPort, commandPort;
     int failures;
+    // the protocol itself is in ec_query.h (host-tested against a model of the controller); these are its ports
+    EcPorts ports;
+    static uint8_t portIn(void *, uint16_t port) { return inb_(port); }
+    static void portOut(void *, uint16_t port, uint8_t value) { outb_(port, value); }
+    static void portDelay(void *, unsigned us) { IODelay(us); }
+    void setPorts() { ports = EcPorts{this, portIn, portOut, portDelay, dataPort, commandPort}; }
 
-    bool wait(uint8_t mask, uint8_t want) {
-        for (int i = 0; i < 2000; i++, IODelay(i < 100 ? 2 : 50))
-            if ((inb_(commandPort) & mask) == want) return true;
-        return false;
-    }
-    bool inputFree() { return wait(2, 0); }
-    bool outputReady() { return wait(1, 1); }
-    bool access(uint8_t address, uint8_t *value, bool write) {
-        if (!inputFree()) return false;
-        outb_(commandPort, write ? 0x81 : 0x80);
-        if (!inputFree()) return false;
-        outb_(dataPort, address);
-        if (write) {
-            if (!inputFree()) return false;
-            outb_(dataPort, *value);
-            return inputFree();
+    bool wait(uint8_t mask, uint8_t want) { return ec_wait(&ports, mask, want); }
+    bool inputFree() { return wait(EC_IBF, 0); }
+    bool outputReady() { return wait(EC_OBF, EC_OBF); }
+    bool access(uint8_t address, uint8_t *value, bool write) { return ec_access(&ports, address, value, write); }
+
+    // ---- events: the controller's SCI_EVT, answered with a query and the firmware's _Qxx for it
+    IOACPIPlatformDevice *device;
+    IOWorkLoop *queryLoop;
+    IOTimerEventSource *queryTimer;
+    uint32_t queryPeriod, trace, logged, queryFailures;
+    uint64_t queries;
+    void runQuery(uint8_t query) {
+        char name[5];
+        ec_query_method(query, name);
+        IOReturn r = device->evaluateObject(name);
+        queries++;
+        // the first ones on every boot, all with boot-arg anec_trace=1: which keys and switches arrive this way
+        if (trace || logged < 32) {
+            logged++;
+            IOLog("AnathemaEC: event 0x%02x, %s: 0x%x\n", query, name, r);
         }
-        if (!outputReady()) return false;
-        *value = inb_(dataPort);
-        return true;
+        setProperty("AnathemaECQueries", queries, 64);
+        setProperty("AnathemaECLastQuery", query, 32);
+    }
+    static void queryFired(OSObject *owner, IOTimerEventSource *) {
+        AnathemaEC *ec = (AnathemaEC *)owner;
+        // a few in a row: the firmware queues several at once (plugging in the adapter: _QA0, then the battery's)
+        for (int n = 0; n < 16; n++) {
+            uint8_t query = 0;
+            IOLockLock(ec->lock);
+            int r = ec_query(&ec->ports, &query);
+            IOLockUnlock(ec->lock);
+            if (r < 0) {
+                if (ec->queryFailures++ < 8)
+                    IOLog("AnathemaEC: query timed out (status 0x%02x)\n", inb_(ec->commandPort));
+                break;
+            }
+            if (r == 0) break;
+            ec->runQuery(query);       // not under the lock: the method reads and writes the controller through handle()
+        }
+        ec->queryTimer->setTimeoutMS(ec->queryPeriod);
+    }
+    void startQueries() {
+        uint32_t ms = 0;
+        bool given = PE_parse_boot_argn("anec_query", &ms, sizeof(ms));
+        queryPeriod = ec_query_period(given, ms);
+        trace = 0;
+        PE_parse_boot_argn("anec_trace", &trace, sizeof(trace));
+        if (!queryPeriod) { IOLog("AnathemaEC: events not queried (anec_query=0)\n"); return; }
+        queryLoop = IOWorkLoop::workLoop();
+        queryTimer = queryLoop ? IOTimerEventSource::timerEventSource(this, queryFired) : nullptr;
+        if (!queryTimer || queryLoop->addEventSource(queryTimer) != kIOReturnSuccess) {
+            IOLog("AnathemaEC: no work loop for events\n");
+            OSSafeReleaseNULL(queryTimer);
+            OSSafeReleaseNULL(queryLoop);
+            return;
+        }
+        setProperty("AnathemaECQueryPeriod", queryPeriod, 32);
+        IOLog("AnathemaEC: events queried every %u ms%s\n", queryPeriod, ec_event_pending(&ports) ? ", one pending" : "");
+        queryTimer->setTimeoutMS(1);
     }
     static IOReturn handle(UInt32 operation, IOACPIAddress address, UInt64 *value, UInt32 bitWidth, UInt32,
                            void *context) {
@@ -192,6 +240,8 @@ public:
         if (OSData *crs = OSDynamicCast(OSData, o))
             ec_ports((const uint8_t *)crs->getBytesNoCopy(), crs->getLength(), &dataPort, &commandPort);
         OSSafeReleaseNULL(o);
+        setPorts();
+        device = d;
         IOReturn r = d->registerAddressSpaceHandler(kIOACPIAddressSpaceIDEmbeddedController, handle, this, 0);
         IOLog("AnathemaEC: ports 0x%x/0x%x, address space handler 0x%x\n", dataPort, commandPort, r);
         if (r != kIOReturnSuccess) return false;
@@ -202,6 +252,7 @@ public:
         OSSafeReleaseNULL(args[0]);
         OSSafeReleaseNULL(args[1]);
         registerService();
+        startQueries();
         return true;
     }
 };
@@ -496,6 +547,10 @@ class AnathemaBacklight : public IODisplayParameterHandler {
         OSSafeReleaseNULL(result);
         OSSafeReleaseNULL(arg);
         setProperty("AnathemaBrightness", best, 32);
+        setProperty("AnathemaBrightnessSlider", shown, 32);       // 0..kBrightnessRange, what a display driver turns into its own value
+        // On this laptop (UM5606WA) _BCM ends in the GPU's ATIF method: a notification for the GPU's driver, which is
+        // what moves the panel (edp_backlight.h). With none loaded, only this number changes.
+        setProperty("AnathemaBacklightActuator", "ACPI _BCM only; the panel needs the display driver (see docs/zenbook-power-plan.md)");
     }
     void read() {
         uint64_t min, max, now;

@@ -47,6 +47,14 @@ bool AnathemaPlatform::initACPI() {
     if (!rsdp) { IOLog("AnathemaACPI: no RSDP in /efi/configuration-table\n"); return false; }
     anacpiSetRsdp(rsdp);
     anacpiFindS3Block();
+    // Windows lets a method that ends without Return hand back a value (an implicit return), and firmware counts on it:
+    // on the UM5606WA \_SB.ALIB stores the result of A026, which returns nothing, so EC0._INI and AC0._PSR abort with
+    // AE_AML_NO_RETURN_VALUE (native boot logs, and acpiexec on its tables; with slack both finish). ACPICA's slack mode
+    // gives the same leniency. Off unless boot-arg anacpislack=1: it lets _INI code run that has never run here.
+    uint32_t slack = 0;
+    PE_parse_boot_argn("anacpislack", &slack, sizeof(slack));
+    AcpiGbl_EnableInterpreterSlack = slack != 0;
+    IOLog("AnathemaACPI: interpreter slack %s\n", slack ? "on (anacpislack=1: implicit returns, as Windows)" : "off");
     const char *step = "AcpiInitializeSubsystem";
     ACPI_STATUS s = AcpiInitializeSubsystem();
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
