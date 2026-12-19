@@ -53,6 +53,15 @@ void mk_trace_pin(const char *fmt, ...) { (void)fmt; }
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "hostcheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
 
+/* page tables of format 3 as R3 read them on a GB206 (BAR1's root 0x3ed365000), and a few made-up entries */
+static const struct { NvU64 at, v; } pt[] = {
+    { 0x3ed365000, 0x3ea517012 }, { 0x3ea517000, 0x3ea516012 }, { 0x3ea516000, 0x3ea515012 }, { 0x3ea515000, 0x3ea514012 },
+    { 0x3ea514000, 0 }, { 0x3ea514008, 0x3ea513012 }, { 0x3ea513000, 0x81 }, { 0x3ea513008, 0x1081 },
+    { 0x3ea514030, 0x3ea4c6f12 }, { 0x3ea514038, 0x3ea510012 }, { 0x3ea4c6f60, 0x3e25e0681 }, { 0x3ea4c6f68, 0x640681 },
+    { 0x3ea514040, 0x800001 }, { 0x3ea514050, 0 }, { 0x3ea514058, 0x3ea512012 }, { 0x3ea512000, 0x5005 },
+};
+static NvU64 pt_rd(NvU64 a) { for (unsigned i = 0; i < sizeof(pt) / sizeof(pt[0]); i++) if (pt[i].at == a) return pt[i].v; return 0; }
+
 static int family(uint16_t device, NvU32 boot42, int allow)
 {
     nvc_gpu_desc d;
@@ -158,7 +167,19 @@ int main(void)
     CHECK(AGPU_ABI_VERSION == 0x10001 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
     CHECK(sizeof(struct agpu_surface_write_fence) == 24 && offsetof(struct agpu_surface_write_fence, sync) == 8);
 
+    {   /* the page table lookup */
+        const NvU64 pdb = 0x3ed365000;
+        NvU64 fb = 0;
+        CHECK(nvc_lookup3(pt_rd, pdb, 0x10, &fb) && fb == 0x10);                    /* the console: 4K pages */
+        CHECK(nvc_lookup3(pt_rd, pdb, 0x1ffc, &fb) && fb == 0x1ffc);
+        CHECK(!nvc_lookup3(pt_rd, pdb, 0x2000, &fb));                               /* not mapped */
+        CHECK(nvc_lookup3(pt_rd, pdb, 0x6c1234, &fb) && fb == 0x3e25e1234);         /* RM's USERD: 64K pages */
+        CHECK(nvc_lookup3(pt_rd, pdb, 0x6d0100, &fb) && fb == 0x640100);            /* the BAR1 test's memory */
+        CHECK(nvc_lookup3(pt_rd, pdb, 0x812345, &fb) && fb == 0x812345);            /* a 2M page */
+        CHECK(!nvc_lookup3(pt_rd, pdb, 0xa00000, &fb));                             /* a page in system memory */
+        CHECK(!nvc_lookup3(pt_rd, pdb, 1ULL << 40, &fb));
+    }
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
-    printf("hostcheck: family and register tables, nvc_mock hook, GPU interface layouts ok\n");
+    printf("hostcheck: family and register tables, nvc_mock hook, page table lookup, GPU interface layouts ok\n");
     return 0;
 }

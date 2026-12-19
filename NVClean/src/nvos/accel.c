@@ -259,10 +259,12 @@ static int status_err(NvU32 st)
 }
 
 /* ---- device ----------------------------------------------------------------------------------------------------------- */
+/* Not after BAR1 went back to physical mode (nvc_gsponly=1, a failed display start): RM's scrubber drives its channel
+ * through BAR1, and a CPU mapping of video memory would reach memory of someone else. */
 int nvc_accel_ready(void)
 {
     nvc_dev *d = nvc_the_dev;
-    return d && d->started && !nvc_mock();
+    return d && d->started && !nvc_mock() && !nvc_bar1_taken();
 }
 
 int nvc_accel_mock(void) { return nvc_mock(); }
@@ -571,6 +573,7 @@ int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages,
 int nvc_accel_bo_bar1(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t *phys, uint64_t *size)
 {
     if (!b->vram) return AGPU_EINVAL;
+    if (nvc_bar1_taken()) return AGPU_ENODEV;
     if (!b->kva) {
         b->kva = kMap(c, c->hSubdevice, b->hMem, b->size);
         if (!b->kva) return AGPU_ENOSPC;         /* RM's BAR1 window is full */

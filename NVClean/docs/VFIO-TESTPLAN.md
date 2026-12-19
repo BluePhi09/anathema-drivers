@@ -110,7 +110,8 @@ NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's o
 | R1 | Debian guest, NVIDIA 620.70.06 | the card and set-up work at all | `nvidia-smi` shows it; console on its output | the card or the set-up is the problem, not NVClean |
 | R2 | `nvc=0`, then no firmware files | probe; `PMC_BOOT_42 0x1b6...: Blackwell GB20x`; the refusal path | desktop on the boot framebuffer; then "firmware ... not found", `result failed`, boot screen kept | a hang or a wrong refusal |
 | R3 | `nvc_gsponly=1` (files in place) | FSP and GSP boot, BAR1 bind registers at 0xB80F60/64, PRAMIN at 0x10FD40, format-3 page walk, BAR1 test | `result gsp-only`, `BAR1 test: PASSED`, boot screen back | GSP does not boot: R1's trace to compare |
-| R4 | none | the display | `result ok`, native mode on the monitor, desktop | |
+| R4 | `nvc_timeout=30 nvc_pattern=100`, someone at the monitor (4.1) | the display | `result ok`, the test picture at the monitor's own mode, the square moving | see 4.1 |
+| R5a | `nvc_gsponly=2 nvc_timeout=30`, then the GPU smoke test; nobody needed at the monitor (4.2) | the user client without the display code | as R5; the record says "BAR1 left to RM" | as R5 |
 | R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB206, 0x1b6, 16 GB; GB203: 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART with CPU maps, VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
 | R6 | as R5, with a push that faults (bad VA) | channel errors | EXEC afterwards returns kIOReturnNoDevice; the record has the Xid; the guest and the desktop stay up | the guest hangs or panics |
 | R7 | 10 runs of R4+R5 with a reset between (FLR, then one series with a bus reset) | repeatability | 10/10 | a run that needs a host reboot |
@@ -120,6 +121,42 @@ The GPU smoke test is `tools/agpu-smoke.c`, a macOS command-line program over An
 Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--fault` for R6, `--sync` for what
 works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
 mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps have not run anywhere yet.
+
+### 4.1 R4: what the monitor shows
+
+A guest whose kernel console is the serial port (`serial=3`) draws almost nothing after its first lines, and without a
+desktop a working display is simply black, as is a failed one (the driver clears the boot screen). Hence `nvc_pattern`.
+Times from the start of the VM; the first four from R3 and the mock card, the display start on real hardware is a guess.
+
+| about | on the monitor |
+|---|---|
+| 0-3 s | the monitor wakes; firmware logo, then Anathema's loader text (1280x800, so large and possibly stretched) |
+| 8-10 s | black, with a block of small white kernel text at the top; then it stands still |
+| 13-20 s | black or "no signal" for a few seconds while the monitor changes mode |
+| then, 100 s | **good**: eight colour bars (white, yellow, cyan, green, magenta, red, blue, near black), a grey ramp below, a thin white edge on all four sides, a white square walking along the bottom |
+| at the end | the last picture stands still for up to 3 minutes (shutdown), then "no signal": the card was reset. Normal |
+
+| on the monitor | means | the run |
+|---|---|---|
+| text stands still for more than 35 s after it stopped | the start hangs; at 30 s the time limit gives up | ends by itself |
+| black, no picture, backlight on | the display was refused or undone, or it is lit but shows the wrong memory: the record tells which | ends by itself |
+| "no signal" for more than 20 s | mode set without a working link | ends by itself; or stop it now |
+| bars, but the square stands still | lit, the CPU's writes stop arriving | let it run: the record is wanted |
+| bars sheared, torn, wrong colours, an edge missing, flicker | pitch, format or timing wrong | photograph, let it run |
+| garbage, flashing, "out of range" | wrong timing | stop it now |
+| white text on black with "panic" | the guest crashed | photograph; ends by itself after some seconds |
+
+Stopping it now means ending the VM: the card is reset when QEMU closes it, and the monitor loses its signal. A wrong
+mode does not harm a monitor that rejects it, but there is no reason to keep one on a flashing picture.
+
+### 4.2 The GPU user client without the display
+
+Not after `nvc_gsponly=1`: that puts BAR1 back in physical mode, while RM's memory scrubber keeps its channel's USERD in
+video memory and drives it through BAR1 (`ceutilsConstruct`, `bUseBar1`; in R3 at BAR1+0x6c0000), and a CPU mapping of a
+VRAM buffer would reach someone else's memory. Clients are refused in that state, and after a failed display start.
+`nvc_gsponly=2` leaves BAR1 to RM. RM maps the boot console at BAR1 offset 0; on GB206 R3 read that page as video memory
+0, the same as in physical mode, so the boot screen keeps working. The driver checks every page of it first and falls
+back to `nvc_gsponly=1` otherwise (Turing's console is at 0x10000). Not run on a card yet.
 
 Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
 (`nvclean.state`, `nvclean.prev.state`), the guest kernel log, the trace if any, and the smoke test's output. Kept per

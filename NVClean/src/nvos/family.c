@@ -158,3 +158,34 @@ int nvc_gpu_family(nvc_gpu_desc *d)
     d->family = f;
     return 1;
 }
+
+int nvc_lookup3(NvU64 (*rd)(NvU64 fb), NvU64 pdb, NvU64 va, NvU64 *fb)
+{
+    static const int shift[4] = { 56, 47, 38, 29 };
+    const NvU64 addr = 0x000ffffffffff000ULL;
+    NvU64 a = pdb, e = 0, big, small;
+    int lv, page = 0;
+    for (lv = 0; lv < 4 && !page; lv++) {
+        e = rd(a + ((va >> shift[lv]) & (lv ? 0x1ff : 1)) * 8);
+        if (e & 1) page = shift[lv];                    /* a large page ends the walk */
+        else if (((e >> 1) & 3) != 1) return 0;         /* not a table in video memory */
+        a = e & addr;
+    }
+    if (!page) {
+        a += ((va >> 21) & 0xff) * 16;
+        big = rd(a); small = rd(a + 8);
+        e = big;
+        if (big & 1) page = 21;
+        if (!page && ((big >> 1) & 3) == 1) {
+            e = rd((big & 0x000fffffffffff00ULL) + ((va >> 16) & 0x1f) * 8);
+            if (e & 1) page = 16;
+        }
+        if (!page && ((small >> 1) & 3) == 1) {
+            e = rd((small & addr) + ((va >> 12) & 0x1ff) * 8);
+            if (e & 1) page = 12;
+        }
+    }
+    if (!page || ((e >> 1) & 3) != 0) return 0;         /* a page's aperture 0 is video memory */
+    *fb = (e & addr & ~((1ULL << page) - 1)) + (va & ((1ULL << page) - 1));
+    return 1;
+}

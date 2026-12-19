@@ -32,5 +32,8 @@ const nvc_regs *nvc_regs_for(int family);
 NvU64 nvc_block_addr(const nvc_regs *r, NvU32 low, NvU32 high);
 NvU32 nvc_block_target(const nvc_regs *r, NvU32 low);
 int nvc_family_of_boot42(NvU32 boot42);
+/* Where a virtual address lands in video memory by page table format 3, read through rd (check.c walks and reports the
+ * same tables): 1 and *fb, or 0 when it is not mapped to video memory. */
+int nvc_lookup3(NvU64 (*rd)(NvU64 fb), NvU64 pdb, NvU64 va, NvU64 *fb);
 
 #endif

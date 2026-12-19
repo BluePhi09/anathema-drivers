@@ -231,7 +231,8 @@ uint32_t mk_start_limit_s(void);
 typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);
 
 /* Blocks for seconds: own thread. Drawing on the boot screen is held from its start (mk_screen_hold). On failure, and
- * with nvc_gsponly=1, BAR1 is back in physical mode and drawing released when it returns. On success BAR1 is in
+ * with nvc_gsponly=1, BAR1 is back in physical mode and drawing released when it returns (nvc_gsponly=2: drawing
+ * released, BAR1 left to RM when the boot screen still shows through it). On success BAR1 is in
  * virtual mode, where the boot screen no longer is what the card shows, and drawing is still held: call
  * nvc_display_start next. */
 int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx);
