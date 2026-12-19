@@ -34,11 +34,15 @@ if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 else
 	{ [ -f "$W/fw/gsp_tu10x.bin" ] && [ -f "$W/fw/ucodes_ga10x.bin" ]; } || "$HERE/tools/fetch_firmware.sh" "$W/fw"
 fi
+# (one command a line: set -e does not see a failure before &&)
 # host checks: the family and register tables, and the page-table decoding, on this machine before anything is built
-cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c" && "$W/hostcheck"
+cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c"
+"$W/hostcheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
-	"$HERE/src/kext/gpusync.cpp" && "$W/synccheck"
-make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck" && "$W/out/nvos/accelcheck"
+	"$HERE/src/kext/gpusync.cpp"
+"$W/synccheck"
+make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
+"$W/out/nvos/accelcheck"
 "$HERE/tools/clientcheck/run.sh" "$W"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }

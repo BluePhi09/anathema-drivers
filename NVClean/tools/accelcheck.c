@@ -5,6 +5,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <sys/mman.h>
 #include "rmmodel.h"
 
 void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
