@@ -53,6 +53,19 @@ The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `us
 with the two patches in `user/patches/`. It needs a whole macOS SDK. It builds (LLVM 22, macOS 27.3 SDK) and has never run. `tests/andrm_test.c` runs the
 shim against a fake kernel on the host.
 
+The package also has `bin/vktest` (`user/vktest/`): a fill, a copy and a compute shader, each verified, every step printed
+before it runs. It passes on this laptop's Radeon 880M under Windows with AMD's driver, so a failure under Anathema is in
+our stack. Unpack `anathema-radv-macos-x86_64.tar.gz` at `/`, boot with `radeon=sdma radeonapps=1`, then:
+
+    /Library/Anathema/Vulkan/bin/vktest --stop-after list     # then device, fill, copy, and without the option
+
+### Metal
+
+Not reachable yet. Upstream's Metal layer (open PRs 320 to 323) sits on any Vulkan driver it finds at
+`/Library/Anathema/Vulkan/lib/libvulkan.1.dylib`; the package has such a library, forwarding to RADV. Still needed:
+those PRs built (LLVM 23 for macOS), and a change to `AnathemaGA`, which on purpose gives real hardware no accelerator
+when `anametal` is set, since a broken one can take the display with it. That waits until `vktest` passes.
+
 ## Layout
 
 | Part | What | Licence |
