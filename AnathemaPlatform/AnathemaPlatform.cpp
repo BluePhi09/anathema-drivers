@@ -28,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "acpi_power.h"
 #include "ec_query.h"
 #include "edp_backlight.h"
+#include "hotkeys.h"
 #include "asus_wmi.h"
 #include "storage_trace.h"
 
@@ -139,6 +140,9 @@ OSDefineMetaClassAndAbstractStructors(AnathemaPolled, IOService)
 static inline uint8_t inb_(uint16_t port) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void outb_(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
 
+static void postHotKey(IOService *on, HotKey key);      // after AnathemaHotKeys
+static bool hotKeysOn(void);
+
 class AnathemaEC : public IOService {
     OSDeclareDefaultStructors(AnathemaEC)
     IOLock *lock;
@@ -166,6 +170,17 @@ class AnathemaEC : public IOService {
     void runQuery(uint8_t query) {
         char name[5];
         ec_query_method(query, name);
+        // F7: the firmware's _Q11 types LeftWin+P into the keyboard controller, which macOS takes for Cmd+P. Not run, the
+        // AirPlay key is sent instead (anahotkeys=0 runs it as before)
+        if (hk_ec_skips_aml(query) && hotKeysOn()) {
+            queries++;
+            postHotKey(this, hk_from_ec_query(query));
+            if (trace || seen[query] < 4) IOLog("AnathemaEC: event 0x%02x, %s not run (it types Win+P): AirPlay key sent\n", query, name);
+            if (seen[query] < 255) seen[query]++;
+            setProperty("AnathemaECQueries", queries, 64);
+            setProperty("AnathemaECLastQuery", query, 32);
+            return;
+        }
         // a query without a method (UM5606WA: 0xd0, every second or so from some point on) is what Windows ignores too:
         // no AML to run, and a line in the log for the first few only
         bool has = device->validateObject(name) == kIOReturnSuccess;
@@ -511,6 +526,12 @@ class AnathemaASUSWMI : public AnathemaPolled {
         if (key == ASUS_KEY_KBD_UP || key == ASUS_KEY_KBD_DOWN || key == ASUS_KEY_KBD_TOGGLE) {
             if (kbd) setKeyboard(asus_kbd_next(kbdLevel, key, kbdLast));
         }
+        // media keys, and the keys macOS has no name for (microphone F18, camera F19): the HID side of hotkeys.h
+        HotKey hot = hk_from_atk(code);
+        if (hot != HK_NONE && hotKeysOn()) {
+            postHotKey(this, hot);
+            if (trace || logged < 32) IOLog("AnathemaASUSWMI: key 0x%02x sent as hot key %d\n", code & 0xff, (int)hot);
+        }
     }
     void poll() override {
         for (int n = 0; n < 16; n++) {          // a few queued at once (the firmware's queue holds 16)
@@ -551,15 +572,10 @@ OSDefineMetaClassAndStructors(AnathemaASUSWMI, AnathemaPolled)
 // brightness itself, with its usual picture on the screen.
 class AnathemaHotKeys : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaHotKeys)
+    HotKeyState state;
 public:
-    enum { kBrightnessUp = 1, kBrightnessDown = 2 };
-    static constexpr uint8_t kDescriptor[] = {
-        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,                                     // a keyboard, so that it is one to macOS
-        0x05, 0x0c, 0x15, 0x00, 0x25, 0x01, 0x09, 0x6f, 0x09, 0x70,             // consumer: brightness up, down
-        0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x01, 0xc0,
-    };
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
-        *descriptor = IOBufferMemoryDescriptor::withBytes(kDescriptor, sizeof(kDescriptor), kIODirectionOut);
+        *descriptor = IOBufferMemoryDescriptor::withBytes(hk_descriptor, sizeof(hk_descriptor), kIODirectionOut);
         return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
     }
     OSString *newTransportString() const override { return OSString::withCString("ACPI"); }
@@ -568,10 +584,12 @@ public:
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x1209, 32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0xa703, 32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x41435049, 32); }
-    void press(uint8_t keys) {
-        const uint8_t reports[2] = {keys, 0};
-        for (const uint8_t &report : reports) {
-            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(&report, 1, kIODirectionOut);
+    // the firmware says "pressed" once, never "released": down and up in a row
+    void post(HotKey key) {
+        for (int down = 1; down >= 0; down--) {
+            uint8_t report[3];
+            size_t n = hk_report(&state, key, down, report);
+            IOBufferMemoryDescriptor *d = n ? IOBufferMemoryDescriptor::withBytes(report, n, kIODirectionOut) : nullptr;
             if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
         }
     }
@@ -587,9 +605,33 @@ public:
         OSSafeReleaseNULL(h);
         return nullptr;
     }
+    // one device for every producer (the backlight, the EC, ASUS WMI), made by the first
+    static AnathemaHotKeys *shared(IOService *on) {
+        static AnathemaHotKeys *only;
+        static IOLock *lock;
+        if (!lock) lock = IOLockAlloc();
+        if (!lock) return nullptr;
+        IOLockLock(lock);
+        if (!only) only = publish(on);
+        IOLockUnlock(lock);
+        return only;
+    }
 };
-constexpr uint8_t AnathemaHotKeys::kDescriptor[];
 OSDefineMetaClassAndStructors(AnathemaHotKeys, IOHIDDevice)
+
+// anahotkeys=0 leaves the function keys to the firmware alone: no AirPlay/microphone/camera/media keys, F7 as it types
+static bool hotKeysOn(void) {
+    static int on = -1;
+    if (on < 0) {
+        uint32_t v = 1;
+        PE_parse_boot_argn("anahotkeys", &v, sizeof(v));
+        on = v != 0;
+    }
+    return on;
+}
+static void postHotKey(IOService *on, HotKey key) {
+    if (AnathemaHotKeys *h = AnathemaHotKeys::shared(on)) h->post(key);
+}
 
 // ---------------------------------------------------------------- backlight
 
@@ -665,18 +707,18 @@ class AnathemaBacklight : public IODisplayParameterHandler {
         display->setProperty(kIODisplayParametersKey, all);
         all->release();
     }
-    void step(int by, uint8_t pressed) {
+    void step(int by, HotKey pressed) {
         int v = (int)value + by;
         set(v < 0 ? 0 : (uint32_t)v);
         publish();
-        if (keys) keys->press(pressed);
+        if (keys) keys->post(pressed);
     }
     static IOReturn notified(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
         AnathemaBacklight *self = (AnathemaBacklight *)target;
         if (type != kIOACPIMessageDeviceNotification || !argument) return kIOReturnSuccess;
         switch (*(UInt32 *)argument) {
-        case 0x86: self->step(kBrightnessStep, AnathemaHotKeys::kBrightnessUp); break;
-        case 0x87: self->step(-kBrightnessStep, AnathemaHotKeys::kBrightnessDown); break;
+        case 0x86: self->step(kBrightnessStep, HK_BRIGHT_UP); break;
+        case 0x87: self->step(-kBrightnessStep, HK_BRIGHT_DOWN); break;
         default:   if (self->power == kIODisplayPowerStateOn) { self->read(); self->publish(); } break;  // set by the firmware
         }
         return kIOReturnSuccess;
@@ -701,7 +743,7 @@ public:
         }
         power = kIODisplayPowerStateOn;
         read();
-        keys = AnathemaHotKeys::publish(this);
+        keys = AnathemaHotKeys::shared(this);
         output->registerInterest(gIOGeneralInterest, notified, this);
         IOLog("AnathemaBacklight: %zu levels, now %u/%u\n", count - 2, value, kBrightnessRange);
         registerService();
