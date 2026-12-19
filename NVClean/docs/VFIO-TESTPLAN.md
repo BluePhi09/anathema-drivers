@@ -116,15 +116,18 @@ NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's o
 | R3 | `nvc_gsponly=1` (files in place) | FSP and GSP boot, BAR1 bind registers at 0xB80F60/64, PRAMIN at 0x10FD40, format-3 page walk, BAR1 test | `result gsp-only`, `BAR1 test: PASSED`, boot screen back | GSP does not boot: R1's trace to compare |
 | R4 | `nvc_timeout=30 nvc_pattern=100`, someone at the monitor (4.1) | the display | `result ok`, the test picture at the monitor's own mode, the square moving | see 4.1 |
 | R5a | `nvc_gsponly=2 nvc_timeout=30`, then the GPU smoke test; nobody needed at the monitor (4.2) | the user client without the display code | as R5; the record says "BAR1 left to RM" | as R5 |
-| R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB206, 0x1b6, 16 GB; GB203: 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART with CPU maps, VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
+| R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB206, 0x1b6, 16 GB; GB203: 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART, CPU maps of GART only (of VRAM: refused), VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
 | R6 | as R5, with a push that faults (bad VA) | channel errors | EXEC afterwards returns kIOReturnNoDevice; the record has the Xid; the guest and the desktop stay up | the guest hangs or panics |
+| R6a | as R5, with `--engines` (4.3) | compute, 3D, tiled copies, a full ring, two channels, two programs, no old data in new video memory | each step passes | as R5 |
 | R7 | 10 runs of R4+R5 with a reset between (FLR, then one series with a bus reset) | repeatability | 10/10 | a run that needs a host reboot |
 | R8 | `nvc_stop=N` at a few display steps, `nvc_timeout` short | the undo paths on real silicon | boot screen back, guest up, record says why | a hang |
 
 The GPU smoke test is `tools/agpu-smoke.c`, a macOS command-line program over AnathemaGPU.h, built on Linux without
-Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--fault` for R6, `--sync` for what
+Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--engines` for R6a, `--fault` for R6, `--sync` for what
 works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
-mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps have passed on GB206 (R5a), except `--fault`.
+mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps
+have passed on GB206 (R5a) in the version before CPU maps of video memory were removed. `--fault`, `--engines`, "direct map
+refused" and "copied mapping" have run only on the model in `tools/rmmodel.h`.
 
 ### 4.1 R4: what the monitor shows
 
@@ -204,8 +207,30 @@ which logs each client call as it starts and ends with the stack it left unused.
 names the step a panic happened in. After an unclean end the guest's disk is kept, and booted without the card for the record.
 
 The smoke test goes on after a failed step and lists what it skips. It gives a channel that stalled no more work, frees
-the channel before its memory, and lets the CPU write to video memory only after a copy by the GPU has been read back
-through the same mapping.
+the channel before its memory. The CPU never maps video memory: the test sees it through copies by the GPU.
+
+### 4.3 `agpu-smoke --engines`
+
+Nine steps after the plain copies, on the same channel. Each needs the one before to have left it working.
+
+| step | what it shows | how it could fail on a card though the model passes |
+|---|---|---|
+| inline write | the compute engine takes methods (data from the push itself) | class or subchannel not set up for compute |
+| compute | a program of 1024 invocations reads and writes system memory | launch descriptor or shader encoding wrong for this chip; memory windows |
+| 3D clear | the 3D engine fills a rectangle in video memory and nothing beside it | state the clear needs and we did not set |
+| tiled copy | PTE kind 6 and block-linear copies agree, there and back | kind refused for the page size |
+| tiled layout | the blocks lie in memory as Mesa's NIL describes them | raw reads of a tiled page are not plain |
+| full ring | 3000 submissions without waiting, none lost (the ring holds 512) | ring accounting without `GP_GET` |
+| two channels | two channels wait for each other by semaphore, so both must run | time slicing, or the second channel never scheduled |
+| two programs | a second process with its own connection copies at the same GPU addresses at the same time | address spaces mixed up |
+| new video memory | 32 MiB of new memory after two programs left a mark in 32 MiB; one of them ended without giving it back | RM's scrub on free is off or late |
+
+The last step cannot prove more than it sees: RM decides which memory it hands out. RM's source says that freed video memory
+is scrubbed by default on this chip (`bScrubOnFreeEnabled`, `memmgrScrubRegistryOverrides_GA100`).
+
+The compute program and its launch descriptor are in `tools/agpu-shader.h`, made by `tools/agpu-shader-gen.c` with Mesa's compiler
+for class 0xcec0. Another class skips that step. `tools/gpumodel.h` is the model of the engines for the build machine: it is written
+from the same headers as the test, so it finds mistakes in the test and the driver, not in our reading of the headers.
 
 Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
 (`nvclean.state`, `nvclean.prev.state`), the guest kernel log, the trace if any, and the smoke test's output. Kept per
