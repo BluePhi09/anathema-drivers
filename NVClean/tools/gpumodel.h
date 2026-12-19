@@ -1,6 +1,7 @@
 /*
  * gpumodel.h: what a GPU's host interface, copy, compute and 3D engines do with the methods agpu-smoke sends, for tests
- * without a GPU (rmmodel.h). It knows those methods only and fails on any other. It is written from the class headers
+ * without a GPU (rmmodel.h). It knows those methods only and fails on any other,
+ * unless model_lenient is set (a whole driver's pushes): then what it does not know is counted and does nothing. It is written from the class headers
  * and Mesa's use of them: it shows that a push means what was intended, not that a card agrees.
  *
  * The includer gives, for a channel `who`: gm_rd and gm_wr (0: nothing is mapped there), gm_kind (the PTE kind at an
@@ -53,7 +54,8 @@ static int gm_copy(struct gm *g, const uint32_t *r, uint32_t how)
     uint64_t from = GM_V64(r[0x400 / 4], r[0x404 / 4]), to = GM_V64(r[0x408 / 4], r[0x40c / 4]);
     uint32_t len = r[0x418 / 4], lines = how >> 9 & 1 ? r[0x41c / 4] : 1, x, y;
     int srcPitch = how >> 7 & 1, dstPitch = how >> 8 & 1;
-    GM_CHECK((how & 3) == 2 && (how >> 2 & 1) && len && len <= sizeof line);
+    if (model_lenient && (!(how & 3) || !len)) { GM_CHECK(!(how >> 3 & 3)); return GM_ON; }          /* only a flush: no data, no semaphore */
+    GM_CHECK(((how & 3) == 2 || (model_lenient && (how & 3) == 1)) && (how >> 2 & 1) && len && len <= sizeof line);
     if (srcPitch && dstPitch) {
         for (y = 0; y < lines; y++) {
             if (!gm_rd(g->who, from + (uint64_t)y * r[0x410 / 4], line, len)) return GM_FAULT;
@@ -78,6 +80,7 @@ static int gm_dispatch(struct gm *g, const uint32_t *r, uint32_t action)
 {
     uint32_t q[sizeof shader_qmd / 4], code[sizeof shader_code / 4], i, v;
     uint64_t cb, data;
+    if (model_lenient) { model_ignored++; return GM_ON; }
     GM_CHECK(action == 3 && r[0x2a0 / 4] && !r[0x2a4 / 4] && r[0x7b4 / 4]);    /* both memory windows set, the shared one 4 GiB aligned */
     if (!gm_rd(g->who, (uint64_t)r[0x2b4 / 4] << 8, q, sizeof q)) return GM_FAULT;
     if (!gm_rd(g->who, (uint64_t)q[32] << 4, code, sizeof code)) return GM_FAULT;      /* PROGRAM_ADDRESS_LOWER_SHIFTED4 */
@@ -97,6 +100,7 @@ static int gm_clear(struct gm *g, const uint32_t *r, uint32_t what)
 {
     uint64_t at = GM_V64(r[0x800 / 4], r[0x804 / 4]);
     uint32_t pitch = r[0x808 / 4], h = r[0xd6c / 4], v = r[0xd70 / 4], x, y;
+    if (model_lenient) { model_ignored++; return GM_ON; }
     GM_CHECK(what == 0x3c && r[0x810 / 4] == 0xe4 && r[0x814 / 4] == 1u << 12 && r[0x818 / 4] == 1 && !(at & 127) && !(pitch & 127));
     GM_CHECK((r[0x121c / 4] & 15) == 1 && r[0x1558 / 4] == 1 && r[0x10f8 / 4] == 1u << 4);
     GM_CHECK((h >> 16) <= r[0xff4 / 4] >> 16 && (v >> 16) <= r[0xff8 / 4] >> 16 && (h >> 16) * 4 <= pitch && (v >> 16) <= r[0x80c / 4]);
@@ -132,6 +136,7 @@ static int gm_method(struct gm *g, unsigned s, unsigned m, uint32_t v)
         return gm_wr(g->who, GM_V64(r[0x188 / 4], r[0x18c / 4]) + g->inl - 4, &v, 4) ? GM_ON : GM_FAULT;
     }
     for (i = 0; i < sizeof known / sizeof known[0]; i++) if (known[i].cls == cls && m >= known[i].first && m <= known[i].last) return GM_ON;
+    if (model_lenient) { model_ignored++; return GM_ON; }
     GM_CHECK(!"known method");
     return GM_FAULT;
 }
@@ -144,6 +149,12 @@ static int gm_push(struct gm *g, uint64_t va, uint32_t dwords, uint32_t *at)
         int rc;
         if (!gm_rd(g->who, va + i++ * 4ull, &h, 4)) return GM_FAULT;
         op = h >> 29; n = h >> 16 & 0x1fff; m = (h & 0xfff) << 2;
+        if (op == 4) {                  /* the value is in the header */
+            if ((rc = gm_method(g, h >> 13 & 7, m, n))) return rc;
+            *at = i;
+            continue;
+        }
+        if (model_lenient && (op == 1 || op == 3 || op == 5) && !n) { *at = i; continue; }
         GM_CHECK((op == 1 || op == 3 || op == 5) && n && i + n <= dwords);     /* incrementing, not, once */
         if (!n || i + n > dwords) return GM_FAULT;
         for (k = 0; k < n; k++) {

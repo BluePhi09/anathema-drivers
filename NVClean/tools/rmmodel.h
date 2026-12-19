@@ -63,6 +63,7 @@ static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
 int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_old_data;
+int model_lenient, model_ignored;       /* gpumodel.h */
 int model_refuse;       /* the method that starts an engine: the card refuses it and RM kills the channel (Xid 13) */
 #define CHECK(c) do { if (!(c)) model_failed(#c, __LINE__); } while (0)
 
