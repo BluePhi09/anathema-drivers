@@ -162,15 +162,21 @@ class AnathemaEC : public IOService {
     IOTimerEventSource *queryTimer;
     uint32_t queryPeriod, trace, logged, queryFailures;
     uint64_t queries;
+    uint8_t seen[256];          // how often each query came in, for the log
     void runQuery(uint8_t query) {
         char name[5];
         ec_query_method(query, name);
-        IOReturn r = device->evaluateObject(name);
+        // a query without a method (UM5606WA: 0xd0, every second or so from some point on) is what Windows ignores too:
+        // no AML to run, and a line in the log for the first few only
+        bool has = device->validateObject(name) == kIOReturnSuccess;
+        IOReturn r = has ? device->evaluateObject(name) : kIOReturnNotFound;
         queries++;
-        // the first ones on every boot, all with boot-arg anec_trace=1: which keys and switches arrive this way
-        if (trace || logged < 32) {
+        uint8_t n = seen[query] < 255 ? ++seen[query] : 255;
+        // the first four of each query on every boot (a repeating one would fill the log), every one with anec_trace=1
+        if (trace || n <= 4) {
             logged++;
-            IOLog("AnathemaEC: event 0x%02x, %s: 0x%x\n", query, name, r);
+            IOLog("AnathemaEC: event 0x%02x, %s%s: 0x%x%s\n", query, name, has ? "" : " (no such method)", r,
+                  !trace && n == 4 ? " (not logged again)" : "");
         }
         setProperty("AnathemaECQueries", queries, 64);
         setProperty("AnathemaECLastQuery", query, 32);

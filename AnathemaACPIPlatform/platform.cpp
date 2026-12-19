@@ -613,11 +613,16 @@ IOReturn AnathemaPlatform::getDevicePowerState(IOACPIPlatformDevice *device, UIn
 }
 
 int AnathemaPlatform::haltRestart(unsigned int type) {
+    // kprintf, not IOLog: this runs with the system going down, and the log must show how far it got (a boot that ends
+    // with no reset hook and none of these lines never got here)
+    kprintf("AnathemaACPI: haltRestart(%u)\n", type);
     if (type == kPERestartCPU) {
         AcpiReset();
         out8(0xcf9, 0x06);
     } else if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
-        if (ACPI_SUCCESS(AcpiEnterSleepStatePrep(ACPI_STATE_S5))) {
+        ACPI_STATUS s = AcpiEnterSleepStatePrep(ACPI_STATE_S5);
+        kprintf("AnathemaACPI: S5 prepared (_PTS): %u\n", (unsigned)s);
+        if (ACPI_SUCCESS(s)) {
             __asm__ volatile("cli");
             AcpiEnterSleepState(ACPI_STATE_S5);
         }
