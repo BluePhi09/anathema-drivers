@@ -21,6 +21,8 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 - **No monitor, no boot screen**: with nothing plugged in that driver binds to the card but makes no display, so there
   is no framebuffer in BAR1, and NVClean leaves the card alone (`nvc_gsponly=1` too).
 - **Link**: the root port counts correctable errors (RxErr, some BadTLP), most of them under load; none uncorrectable.
+  Every run records the port's counters before and after. Stop on an uncorrectable error, a link speed or width that
+  stays lower, or a clear jump in the rate.
 
 ## 1. Host set-up (once; items 2-4 are for a second card next to the host's own)
 
@@ -107,8 +109,10 @@ NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's o
 | R7 | 10 runs of R4+R5 with a reset between (FLR, then one series with a bus reset) | repeatability | 10/10 | a run that needs a host reboot |
 | R8 | `nvc_stop=N` at a few display steps, `nvc_timeout` short | the undo paths on real silicon | boot screen back, guest up, record says why | a hang |
 
-The GPU smoke test (`tools/agpu-smoke.c`, to be written next to the kernel side) is a small macOS command-line program
-over AnathemaGPU.h. It is built the way AnathemaVirtGPU's test program is, and run in the guest as root.
+The GPU smoke test is `tools/agpu-smoke.c`, a macOS command-line program over AnathemaGPU.h, built on Linux without
+Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--fault` for R6, `--sync` for what
+works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
+mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps have not run anywhere yet.
 
 Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
 (`nvclean.state`, `nvclean.prev.state`), the guest kernel log, the trace if any, and the smoke test's output. Kept per
