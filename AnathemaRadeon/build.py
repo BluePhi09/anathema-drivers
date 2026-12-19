@@ -254,7 +254,9 @@ def host_test(out):
     report_bad(out, 'host', bad)
     objs = [o for _, o, _ in jobs]
     # the layer defines malloc, printf, ... with FreeBSD's signatures: rename those libc also has
-    libc = {t.split('@')[0] for t in subprocess.run(['nm', '-D', '--defined-only', '/usr/lib/libc.so.6'],
+    libc_so = next((c for c in ('/usr/lib/libc.so.6', '/lib/x86_64-linux-gnu/libc.so.6', '/usr/lib/x86_64-linux-gnu/libc.so.6',
+                                '/lib64/libc.so.6') if os.path.exists(c)), None) or sys.exit('no libc.so.6 found')
+    libc = {t.split('@')[0] for t in subprocess.run(['nm', '-D', '--defined-only', libc_so],
                                                      capture_output=True, text=True).stdout.split()} | {'main', 'log'}
     defined = set()
     for o in objs:
