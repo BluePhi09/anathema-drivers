@@ -209,6 +209,7 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
     }
     if (seq <= c->completed) {
         signalLocked(s, point);
+        wakeAll();              // a waiter on s must see it (was missing; found by AnathemaNouveau, their 7f1348e)
         IOLockUnlock(gs);
         IOFree(b, sizeof(*b));
         return true;
