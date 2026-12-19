@@ -13,6 +13,8 @@
 #include "amdgpu_doorbell.h"
 #include "amd_shared.h"
 #include "soc15_common.h"
+#include "gc/gc_11_5_0_offset.h"
+#include "mp/mp_14_0_0_offset.h"
 #include "xb/xb.h"
 #include "lkpi/xkpi_steps.h"
 
@@ -166,6 +168,53 @@ short_name(enum amd_ip_block_type t)
 	}
 }
 
+/* ---- what the chip says when something goes wrong ---- */
+
+/* RLC's boot loader status, not in gc_11_5_0_offset.h (gc_11_0_0_offset.h has it, as gfx_v11_0 reads it) */
+#define regRLC_RLCS_BOOTLOAD_STATUS		0x4e82
+#define regRLC_RLCS_BOOTLOAD_STATUS_BASE_IDX	1
+
+static int gc_up;	/* SMU's hw_init succeeded with GFX in the stage: only then are GC's registers read */
+
+/* reads only. The SMU mailbox and the hubs' fault status are reachable whatever is powered */
+static void
+dump_state(struct amdgpu_device *adev)
+{
+	printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n", RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66),
+	    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
+	if (adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status)
+		printf("AnathemaRadeon: state: MMHUB fault status %#x\n",
+		    RREG32(adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status));
+	if (!gc_up) {
+		printf("AnathemaRadeon: state: GC not read, the SMU step that powers it has not succeeded\n");
+		return;
+	}
+	if (adev->vmhub[AMDGPU_GFXHUB(0)].vm_l2_pro_fault_status)
+		printf("AnathemaRadeon: state: GFXHUB fault status %#x\n",
+		    RREG32(adev->vmhub[AMDGPU_GFXHUB(0)].vm_l2_pro_fault_status));
+	printf("AnathemaRadeon: state: GRBM_STATUS %#x GRBM_STATUS2 %#x CP_STAT %#x\n", RREG32_SOC15(GC, 0, regGRBM_STATUS),
+	    RREG32_SOC15(GC, 0, regGRBM_STATUS2), RREG32_SOC15(GC, 0, regCP_STAT));
+	printf("AnathemaRadeon: state: IMU reset control %#x, RLC boot load status %#x\n",
+	    RREG32_SOC15(GC, 0, regGFX_IMU_GFX_RESET_CTRL), RREG32_SOC15(GC, 0, regRLC_RLCS_BOOTLOAD_STATUS));
+}
+
+/* what the PSP is about to be given: a block missing here (IMU, RLC, ...) never gets its firmware */
+static void
+list_firmware(struct amdgpu_device *adev)
+{
+	int i, n = 0;
+
+	for (i = 0; i < AMDGPU_UCODE_ID_MAXIMUM; i++) {
+		const struct amdgpu_firmware_info *u = &adev->firmware.ucode[i];
+
+		if (u->fw == NULL || u->ucode_size == 0)
+			continue;
+		printf("AnathemaRadeon: firmware for the PSP: id %d, %u bytes\n", i, u->ucode_size);
+		n++;
+	}
+	printf("AnathemaRadeon: firmware for the PSP: %d images\n", n);
+}
+
 static const struct amd_ip_funcs *
 enter(struct amdgpu_ip_block *b, const char *what)
 {
@@ -174,6 +223,8 @@ enter(struct amdgpu_ip_block *b, const char *what)
 	snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
 	xkpi_step(name);
 	lines = cut = 0;
+	if (strcmp(name, "psp-hw") == 0 && xkpi_steps_on())
+		list_firmware(b->adev);
 	return (real[b - b->adev->ip_blocks]);
 }
 
@@ -188,7 +239,10 @@ leave(struct amdgpu_ip_block *b, const char *what, int r)
 	if (r != 0 && !xkpi_keep_pages) {
 		xkpi_keep_pages = 1;
 		printf("AnathemaRadeon: a step failed; page allocations are not freed from here on\n");
+		dump_state(b->adev);	/* the first failure only: the unwinding would repeat it */
 	}
+	if (r == 0 && !refuse_gc && b->version->type == AMD_IP_BLOCK_TYPE_SMC && strcmp(what, "hw") == 0)
+		gc_up = 1;
 	return (r);
 }
 
