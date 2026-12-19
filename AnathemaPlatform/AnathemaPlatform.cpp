@@ -2,6 +2,7 @@
 //   AnathemaEC        PNP0C09  serves the embedded controller's address space to the firmware's AML
 //   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar
 //   AnathemaLid       PNP0C0D  reports the lid switch to the root domain, which may sleep the machine (boot-arg anlid_sleep=0: it does not)
+//   AnathemaASUSWMI   PNP0C14   ASUS's WMI device (_UID ATK): Fn key codes, the keyboard backlight
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
@@ -27,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "acpi_power.h"
 #include "ec_query.h"
 #include "edp_backlight.h"
+#include "asus_wmi.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -452,6 +454,84 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)
+
+// ---------------------------------------------------------------- ASUS WMI
+
+// The firmware queues a code and does Notify (ATKD, 0xFF); _WED (0xFF) hands the codes out. Not every machine that
+// matches PNP0C14 is one of these: WMNB must be there. Codes and calls: asus_wmi.h. What this does with them: the
+// keyboard backlight keys move the backlight through DEVS (0..3); the others are logged, the first 32 on every boot and
+// all of them with boot-arg anasus_trace=1, so that the next ones to handle are known from a real run.
+class AnathemaASUSWMI : public AnathemaPolled {
+    OSDeclareDefaultStructors(AnathemaASUSWMI)
+    IOACPIPlatformDevice *device;
+    bool kbd;
+    uint32_t kbdLevel, kbdLast, trace, logged, keys;
+
+    // WMNB (0, method, five dwords): the integer it returns, ASUS_NO_EVENT if the call failed
+    uint32_t call(uint32_t method, uint32_t device_id, uint32_t value) {
+        uint8_t bytes[ASUS_ARGS_LEN];
+        asus_args(bytes, device_id, value);
+        OSObject *args[3] = {OSNumber::withNumber((uint64_t)0, 32), OSNumber::withNumber((uint64_t)method, 32),
+                             OSData::withBytes(bytes, sizeof(bytes))};
+        uint32_t out = ASUS_NO_EVENT;
+        if (args[0] && args[1] && args[2]) {
+            OSObject *r = evaluate(device, "WMNB", args, 3);
+            if (OSNumber *n = OSDynamicCast(OSNumber, r)) out = (uint32_t)n->unsigned64BitValue();
+            OSSafeReleaseNULL(r);
+        }
+        for (OSObject *a : args) OSSafeReleaseNULL(a);
+        return out;
+    }
+    void setKeyboard(uint32_t level) {
+        call(ASUS_METHOD_DEVS, ASUS_DEVID_KBD_BACKLIGHT, asus_kbd_value(level));
+        if (level) kbdLast = level;
+        kbdLevel = level;
+        setProperty("AnathemaKeyboardBacklight", level, 32);
+    }
+    void handle(uint32_t code) {
+        AsusKey key = asus_key(code);
+        keys++;
+        if (trace || logged < 32) {
+            logged++;
+            IOLog("AnathemaASUSWMI: key 0x%02x (%s)\n", code & 0xff, key == ASUS_KEY_NONE ? "unknown" : key == ASUS_KEY_OTHER ? "noted" : "handled");
+        }
+        setProperty("AnathemaASUSLastKey", code & 0xff, 32);
+        if (key == ASUS_KEY_KBD_UP || key == ASUS_KEY_KBD_DOWN || key == ASUS_KEY_KBD_TOGGLE) {
+            if (kbd) setKeyboard(asus_kbd_next(kbdLevel, key, kbdLast));
+        }
+    }
+    void poll() override {
+        for (int n = 0; n < 16; n++) {          // a few queued at once (the firmware's queue holds 16)
+            OSObject *arg = OSNumber::withNumber((uint64_t)0xFF, 32);
+            OSObject *r = arg ? evaluate(device, "_WED", &arg, 1) : nullptr;
+            OSSafeReleaseNULL(arg);
+            OSNumber *code = OSDynamicCast(OSNumber, r);
+            uint32_t v = code ? (uint32_t)code->unsigned64BitValue() : ASUS_NO_EVENT;
+            OSSafeReleaseNULL(r);
+            if (v == ASUS_NO_EVENT) break;
+            handle(v);
+        }
+    }
+public:
+    bool start(IOService *provider) override {
+        device = acpiDevice(provider);
+        if (!device || device->validateObject("WMNB") != kIOReturnSuccess || !AnathemaPolled::start(provider)) return false;
+        trace = logged = keys = 0;
+        PE_parse_boot_argn("anasus_trace", &trace, sizeof(trace));
+        // INIT: from now on the firmware queues its key codes (ATKP)
+        uint32_t init = call(ASUS_METHOD_INIT, 0, 0);
+        uint32_t state = call(ASUS_METHOD_DSTS, ASUS_DEVID_KBD_BACKLIGHT, 0);
+        kbd = asus_kbd_present(state);
+        kbdLevel = kbd ? asus_kbd_level(state) : 0;
+        kbdLast = kbdLevel ? kbdLevel : 1;
+        IOLog("AnathemaASUSWMI: INIT 0x%x, keyboard backlight %s%s\n", init, kbd ? "at level " : "not present",
+              kbd ? (kbdLevel == 0 ? "0" : kbdLevel == 1 ? "1" : kbdLevel == 2 ? "2" : "3") : "");
+        if (kbd) setProperty("AnathemaKeyboardBacklight", kbdLevel, 32);
+        registerService();
+        return run(1000, 0, 0);     // only when the firmware notifies; one look at the start for what was queued before
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaASUSWMI, AnathemaPolled)
 
 // ---------------------------------------------------------------- brightness keys
 
