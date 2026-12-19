@@ -14,7 +14,8 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 | R1 | passed: Debian 13, kernel 6.12, NVIDIA's open modules 620.70.06: 16311 MiB, 12 GiB of VRAM written and computed on without a wrong sampled block, 53.7 C at most. Again after a reset: the driver loads and `nvidia-smi` reads the card |
 | R2 | passed (26C62, nothing observed on the monitor). `nvc=0`: NVClean stays off and IONDRVFramebuffer has the card's boot screen. Without the firmware files: both named as not found, card not started, `result failed`, no panic |
 | R3 | passed on the first attempt (build e28ae2bfe038): both files read and their SHA-256 right (0.5 s), `rm_init_adapter` 2.5 s, BAR1 bound through 0xb80f60/64, format-3 walk right, `BAR1 test: PASSED`, BAR1 put back in physical mode, `result gsp-only`, clean shutdown and reset. Nobody watched the monitor, so whether the boot screen came back is not known |
-| R4-R8 | not run |
+| R5a | first start (build 8f286a85b2bc): GSP up in 2.5 s, BAR1 left to RM, boot console checked page by page, no panic, clean reset. Smoke test 15 passed, 1 failed: the CPU mapping of a video memory buffer, where that version of the test stopped. Cause and fix in 4.2; not run on a card since |
+| R4, R5-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
   reads nothing. The VBIOS is readable from a Linux guest through BAR0 at 0x300000 (`NV_PROM_DATA`, 1 MiB, read only);
@@ -156,7 +157,20 @@ video memory and drives it through BAR1 (`ceutilsConstruct`, `bUseBar1`; in R3 a
 VRAM buffer would reach someone else's memory. Clients are refused in that state, and after a failed display start.
 `nvc_gsponly=2` leaves BAR1 to RM. RM maps the boot console at BAR1 offset 0; on GB206 R3 read that page as video memory
 0, the same as in physical mode, so the boot screen keeps working. The driver checks every page of it first and falls
-back to `nvc_gsponly=1` otherwise (Turing's console is at 0x10000). Not run on a card yet.
+back to `nvc_gsponly=1` otherwise (Turing's console is at 0x10000). Seen working on GB206 (R5a).
+
+What R5a's first start found: RM decides what `NV04_MAP_MEMORY` makes by the privilege its client was made with, not the
+caller's (`serverMap_Prologue`). The user client's RM client is a user's on purpose, so RM prepared a Linux mmap and
+returned a bus address with status 0 for video memory; for system memory it refuses, so `CHANNEL_ALLOC` would have
+failed next. The kernel now maps a duplicate of the memory on a kernel client of the connection's own, and logs RM's
+status when a step of that fails. The BAR1 test never saw it: its client is the kernel's. The same start logged an
+assertion at osmemdesc.c:1243 for each system memory buffer freed: our `os_unlock_user_pages` refused where there is
+nothing to unlock. Neither path runs on the mock card; `tools/accelcheck.c` checks the first on the build machine
+against a model of RM's rules.
+
+The smoke test goes on after a failed step and lists what it skips. It gives a channel that stalled no more work, frees
+the channel before its memory, and lets the CPU write to video memory only after a copy by the GPU has been read back
+through the same mapping.
 
 Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
 (`nvclean.state`, `nvclean.prev.state`), the guest kernel log, the trace if any, and the smoke test's output. Kept per
