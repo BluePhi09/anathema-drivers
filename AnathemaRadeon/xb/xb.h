@@ -63,6 +63,12 @@ void xb_physmap(uint64_t *base, uint64_t *size);	/* the physmap: va = base + pa 
 /* a kernel mapping of physical pages (each PAGE_SIZE); cache as below. NULL on failure */
 void *xb_vmap(const uint64_t *phys, unsigned count, int cache, void **handle);
 void xb_vunmap(void *handle);
+/* the calling thread's task: copies (0 or EFAULT), and a mapping of physical pages in it (task: its task_t; fixed: the wanted
+ * address, a free range, or 0). The mapping goes with xb_user_unmap or with the task, whichever is first. */
+int xb_copyin(const void *uaddr, void *kaddr, size_t len);
+int xb_copyout(const void *kaddr, void *uaddr, size_t len);
+void *xb_user_map(void *task, const uint64_t *phys, unsigned count, int cache, uint64_t fixed, uint64_t *addr);
+void xb_user_unmap(void *handle);
 uint64_t xb_mem_bytes(void);		/* installed memory */
 void xb_on_all_cpus(void (*fn)(void *), void *arg);	/* runs fn on every CPU, interrupts off, and waits */
 

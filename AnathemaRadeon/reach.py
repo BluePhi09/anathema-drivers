@@ -104,7 +104,9 @@ def main():
             else:
                 dst = target
             graph[src].add(dst)
-    roots.update({'_xkpi_main', '_xkpi_init', '_xkpi_selftest_bsd', '_xkpi_selftest_linux', '_xkpi_selftest_drm'})
+    # what the gate lets programs call (xkpi_gate.h); the ioctl tables themselves stay cut
+    roots.update({'_amdgpu_drm_ioctl', '_drm_ioctl', '_drm_release', '_drm_version', '_drm_getclient', '_drm_getcap', '_drm_gem_close_ioctl', '_amdgpu_gem_create_ioctl', '_amdgpu_gem_mmap_ioctl', '_amdgpu_ctx_ioctl', '_amdgpu_bo_list_ioctl', '_amdgpu_cs_ioctl', '_amdgpu_info_ioctl', '_amdgpu_gem_metadata_ioctl', '_amdgpu_gem_wait_idle_ioctl', '_amdgpu_gem_va_ioctl', '_amdgpu_cs_wait_ioctl', '_amdgpu_cs_wait_fences_ioctl', '_amdgpu_gem_op_ioctl', '_amdgpu_vm_ioctl', '_amdgpu_cs_fence_to_handle_ioctl', '_drm_syncobj_create_ioctl', '_drm_syncobj_destroy_ioctl', '_drm_syncobj_wait_ioctl', '_drm_syncobj_reset_ioctl', '_drm_syncobj_signal_ioctl', '_drm_syncobj_timeline_wait_ioctl', '_drm_syncobj_query_ioctl', '_drm_syncobj_transfer_ioctl', '_drm_syncobj_timeline_signal_ioctl'})
+    roots.update({'_xkpi_gate_open', '_xkpi_gate_close', '_xkpi_gate_ioctl', '_xkpi_gate_mmap', '_xkpi_gate_munmap', '_xkpi_main', '_xkpi_init', '_xkpi_selftest_bsd', '_xkpi_selftest_linux', '_xkpi_selftest_drm'})
 
     def plain(n):
         n = n.split(':')[-1]

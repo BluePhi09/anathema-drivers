@@ -306,7 +306,20 @@ lkpi_i2cbb_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int nmsgs
 	return (-EIO);
 }
 
-/* TTM unmaps a moved BO from every process; there are no such mappings */
+/* user memory of the calling task: only the gate's threads (xkpi_gate.c) have any */
+int
+copyin(const void *uaddr, void *kaddr, size_t len)
+{
+	return (xb_copyin(uaddr, kaddr, len));
+}
+
+int
+copyout(const void *kaddr, void *uaddr, size_t len)
+{
+	return (xb_copyout(kaddr, uaddr, len));
+}
+
+/* TTM unmaps a moved BO from every process; a BO that user space has mapped is pinned and does not move (xkpi_gate.c) */
 void
 lkpi_unmap_mapping_range(void *obj, loff_t const holebegin, loff_t const holelen, int even_cows)
 {
