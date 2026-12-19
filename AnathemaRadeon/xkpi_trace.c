@@ -207,9 +207,9 @@ list_firmware(struct amdgpu_device *adev)
 	for (i = 0; i < AMDGPU_UCODE_ID_MAXIMUM; i++) {
 		const struct amdgpu_firmware_info *u = &adev->firmware.ucode[i];
 
-		if (u->fw == NULL || u->ucode_size == 0)
+		if (u->fw == NULL)	/* ucode_size is filled in later, by psp's own hw_init */
 			continue;
-		printf("AnathemaRadeon: firmware for the PSP: id %d, %u bytes\n", i, u->ucode_size);
+		printf("AnathemaRadeon: firmware for the PSP: id %d, from a file of %zu bytes\n", i, (size_t)u->fw->size);
 		n++;
 	}
 	printf("AnathemaRadeon: firmware for the PSP: %d images\n", n);
@@ -250,7 +250,19 @@ leave(struct amdgpu_ip_block *b, const char *what, int r)
 static int w_##field(struct amdgpu_ip_block *b) { return (leave(b, what, enter(b, what)->field(b))); }
 WRAP(sw_init, "sw")
 WRAP(hw_init, "hw")
-WRAP(late_init, "late")
+static int
+w_late_init(struct amdgpu_ip_block *b)
+{
+	const struct amd_ip_funcs *f = enter(b, "late");
+
+	/* MES's late_init is only amdgpu_mes_self_test, which Linux 6.16 removed; the first radeon=gfx boot reset in it, and
+	 * it makes an SDMA queue although a stage may have no SDMA */
+	if (b->version->type == AMD_IP_BLOCK_TYPE_MES) {
+		printf("AnathemaRadeon: mes-late: the self test is skipped\n");
+		return (leave(b, "late", 0));
+	}
+	return (leave(b, "late", f->late_init(b)));
+}
 WRAP(hw_fini, "hw-fini")
 WRAP(sw_fini, "sw-fini")
 
