@@ -12,7 +12,9 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 |---|---|
 | R0 | passed: own IOMMU group (with its root port), vfio-pci on both functions, BAR1 already 256 MiB, resets `flr bus` complete. `PMC_BOOT_42` 0x1b6a1000 (architecture 0x1b, implementation 6 = GB206) |
 | R1 | passed: Debian 13, kernel 6.12, NVIDIA's open modules 620.70.06: 16311 MiB, 12 GiB of VRAM written and computed on without a wrong sampled block, 53.7 C at most. Again after a reset: the driver loads and `nvidia-smi` reads the card |
-| R2-R8 | not run. They need a monitor, or a plug that answers as one, on the card: see 2 |
+| R2 | passed (26C62, nothing observed on the monitor). `nvc=0`: NVClean stays off and IONDRVFramebuffer has the card's boot screen. Without the firmware files: both named as not found, card not started, `result failed`, no panic |
+| R3 | passed on the first attempt (build e28ae2bfe038): both files read and their SHA-256 right (0.5 s), `rm_init_adapter` 2.5 s, BAR1 bound through 0xb80f60/64, format-3 walk right, `BAR1 test: PASSED`, BAR1 put back in physical mode, `result gsp-only`, clean shutdown and reset. Nobody watched the monitor, so whether the boot screen came back is not known |
+| R4-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
   reads nothing. The VBIOS is readable from a Linux guest through BAR0 at 0x300000 (`NV_PROM_DATA`, 1 MiB, read only);
@@ -20,6 +22,11 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
   last-image bit). Given to QEMU with `romfile=`, OVMF loads the card's display driver from it.
 - **No monitor, no boot screen**: with nothing plugged in that driver binds to the card but makes no display, so there
   is no framebuffer in BAR1, and NVClean leaves the card alone (`nvc_gsponly=1` too).
+- **QEMU's PCIe slot**: QEMU 11.1.4 as distributed reports a card present at start as "slot empty, link down" (emulated
+  cards too). macOS then skips the card (`pcie-root-port`: it claims link-active reporting) or writes slot control 0x7c0,
+  which switches the card off while drivers probe (`ioh3420`: NVClean read device ID 0xffff and refused it). Linux and OVMF
+  do not mind. `ioh3420,power_controller_present=off` works.
+- **The macOS stick as a USB disk**: OVMF missed it in 2 of 5 starts with the card; as a virtio disk it has always booted.
 - **Link**: the root port counts correctable errors (RxErr, some BadTLP), most of them under load; none uncorrectable.
   Every run records the port's counters before and after. Stop on an uncorrectable error, a link speed or width that
   stays lower, or a clear jump in the rate.
@@ -74,10 +81,10 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
   NVClean has a path without a boot screen (as AnathemaNouveau plans).
 - Devices:
   ```
-  -device pcie-root-port,id=rpnv,bus=pcie.0,chassis=9,slot=9
-  -device vfio-pci,host=0000:BB:00.0,bus=rpnv,addr=00.0,multifunction=on,rombar=1
+  -device ioh3420,id=rpnv,bus=pcie.0,chassis=9,slot=9,power_controller_present=off
+  -device vfio-pci,host=0000:BB:00.0,bus=rpnv,addr=00.0,multifunction=on,romfile=gb206.rom
   -device vfio-pci,host=0000:BB:00.1,bus=rpnv,addr=00.1
-  -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=65536
+  -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=0
   ```
   (and every other function of the card on the same port).
 - **Firmware files**: NVClean reads `gsp_ga10x.bin` and `ucodes_ga10x.bin` (620.70.06, 74 MB) from
