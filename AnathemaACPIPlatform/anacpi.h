@@ -184,6 +184,9 @@ class AnathemaPlatform : public IOACPIPlatformExpert {
 public:
     void startNVRAM(void);        // nvram.cpp
     void startSleep(void);        // sleep.cpp
+    volatile uint8_t *haltMark;   // the loader log area header, mapped (platform.cpp), NULL if the loader left it off
+    void startHaltMark(void);
+    void markHalt(const char *why);
     void sleepMachine(void);      // S3 and back, on the boot CPU
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
