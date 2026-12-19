@@ -652,13 +652,18 @@ void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 }
 
 /* ---- GPU VA ------------------------------------------------------------------------------------------------------------ */
-/* With the default page size RM rounds the size up to a big page, into whatever comes next, and refuses an address that is not aligned
- * to one (gvaspaceFillAllocParams). The interface promises 4 KiB steps, so ranges that need them are reserved for 4 KiB pages. */
+/* What RM makes of a fixed range (memmgrAllocDetermineAlignment_GM107, gvaspaceApplyDefaultAlignment): it picks a page size, by default 64 KiB
+ * or, from 2 MiB on, 2 MiB, moves the address down to it and rounds the size up, into whatever lies there. And whatever the page size, it refuses
+ * an address that is not aligned to the compression page size, 64 KiB on GB206, unless the caller forces the alignment, which is for ranges that
+ * never hold compressed memory. We never allocate any. So: the page size the range can have, and that alignment forced. */
+#define SMALL_PAGE 0x1000ULL
 #define BIG_PAGE 0x10000ULL
 #define HUGE_PAGE 0x200000ULL
 static int smallPages(NvU64 va, NvU64 size) { return !!((va | size) & (BIG_PAGE - 1)); }
+static int hugeMisfit(NvU64 va, NvU64 size) { return size >= HUGE_PAGE && ((va | size) & (HUGE_PAGE - 1)); }
 
-static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange)
+/* small: only 4 KiB pages are ever mapped there, as in system memory */
+static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange, int small)
 {
     NV_MEMORY_ALLOCATION_PARAMS m;
     NvHandle h = newHandle(c);
@@ -667,7 +672,9 @@ static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange
     m.type = NVOS32_TYPE_IMAGE;
     m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE |
               (sparseRange ? NVOS32_ALLOC_FLAGS_SPARSE : 0);
-    if (smallPages(va, size)) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
+    if (small) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB), m.alignment = SMALL_PAGE;
+    else if (hugeMisfit(va, size)) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG), m.alignment = BIG_PAGE;
+    if (m.alignment) m.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
     m.size = size;
     m.offset = va;
     m.hVASpace = c->hVASpace;
@@ -700,7 +707,8 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va
 {
     nvidia_kernel_rmapi_ops_t o;
     sparse_t *s = sparseOf(c, va, size);
-    NvHandle hDma = s ? s->hDma : reserve(c, va, size, 0);
+    const int small = s ? s->small : smallPages(va | off, size) || (!vram && hugeMisfit(va, size));
+    NvHandle hDma = s ? s->hDma : reserve(c, va, size, 0, small);
     if (!hDma) return AGPU_ENOSPC;
     if (!growArray((void **)&c->maps, &c->mapCap, c->nmaps, sizeof(vmap))) { if (!s) uFree(c, c->hDevice, hDma); return AGPU_ENOMEM; }
     mk_memset(&o, 0, sizeof(o));
@@ -715,7 +723,7 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va
                                   DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
     /* RM maps whole pages, and left to itself it takes video memory's own page size, 2 MiB in a large buffer, as soon as the address is
      * aligned to it, even if the offset or the size is not */
-    if ((s && s->small) || smallPages(va | off, size)) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+    if (small || smallPages(va | off, size)) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     else if (vram && ((va | off | size) & (HUGE_PAGE - 1))) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
     else o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH);
     /* The CPU has system memory cached. Without this flag RM makes the mapping non-coherent, and the GPU may read what
@@ -773,10 +781,11 @@ int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on)
         NvHandle h;
         if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;
         if (!growArray((void **)&c->sparses, &c->sparseCap, c->nsparse, sizeof(sparse_t))) return AGPU_ENOMEM;
-        h = reserve(c, va, size, 1);
+        const int small = smallPages(va, size) || hugeMisfit(va, size);        /* a sparse range takes pages of every size, or only small ones */
+        h = reserve(c, va, size, 1, small);
         if (!h) return AGPU_ENOSPC;
         c->sparses[c->nsparse].va = va; c->sparses[c->nsparse].size = size; c->sparses[c->nsparse].hDma = h;
-        c->sparses[c->nsparse].small = smallPages(va, size);
+        c->sparses[c->nsparse].small = small;
         c->nsparse++;
         return AGPU_OK;
     }
