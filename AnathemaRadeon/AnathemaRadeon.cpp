@@ -8,12 +8,26 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOLocks.h>
+#include <sys/ioccom.h>
+#include <sys/errno.h>
 #include "xb/aks.h"
+#include "user/AnathemaRadeonUser.h"
 
 extern "C" {
 void xb_xnu_init(void);
 int xkpi_main(void *dev, const char *mode);	// xkpi_amdgpu.c, on the FreeBSD side
 int xb_guarded_call(int (*fn)(void *), void *arg, int *aborted);
+int xb_copyin(const void *uaddr, void *kaddr, size_t len);
+int xb_copyout(const void *kaddr, void *uaddr, size_t len);
+// xkpi_gate.c: 0 or a positive errno
+int xkpi_gate_open(void **out);
+void xkpi_gate_close(void *cookie);
+int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
+int xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_t fixed, uint64_t *addr);
+int xkpi_gate_munmap(void *cookie, uint64_t addr);
+void xkpi_thread_release(void);	// lkpi/bsd_thread.c
 }
 
 class AnathemaRadeon : public IOService {
@@ -26,6 +40,9 @@ public:
 	void stop(IOService *provider) override;
 	static void run(void *self, wait_result_t);
 	static int main_trampoline(void *self);
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+	    IOUserClient **handler) override;
+	void info(anradeon_info *i);
 };
 
 OSDefineMetaClassAndStructors(AnathemaRadeon, IOService)
@@ -97,4 +114,247 @@ void
 AnathemaRadeon::stop(IOService *provider)
 {
 	IOService::stop(provider);
+}
+
+// ---- programs (radeonapps=1) ----
+
+// One connection of a program: a drm_file in the kernel's amdgpu (xkpi_gate.c). Calls run on the program's own threads, several at
+// a time; closing waits for them, which takes at most ANRADEON_WAIT_NS.
+class AnathemaRadeonClient : public IOUserClient {
+	OSDeclareDefaultStructors(AnathemaRadeonClient)
+	AnathemaRadeon *owner;
+	task_t task;
+	IORWLock *gate;		// shared: a call is inside; exclusive: the connection opens or closes
+	void *cookie;
+public:
+	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+	bool start(IOService *provider) override;
+	IOReturn clientClose() override;
+	void free() override;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	    OSObject *target, void *reference) override;
+private:
+	void shut();
+};
+
+OSDefineMetaClassAndStructors(AnathemaRadeonClient, IOUserClient)
+
+// A contained panic (a driver bug, an unimplemented stub) unwinds the call but leaves its locks held: from then on every program
+// is turned away, and nothing of amdgpu is entered again, not even to clean up.
+static volatile bool gateDead;
+
+struct gate_call {
+	enum { OPEN, CLOSE, IOCTL, MMAP, MUNMAP } what;
+	void *cookie, *data, *task;
+	unsigned int cmd;
+	uint64_t offset, size, addr;
+};
+
+static int
+gate_body(void *p)
+{
+	gate_call *c = (gate_call *)p;
+
+	switch (c->what) {
+	case gate_call::OPEN: return xkpi_gate_open(&c->cookie);
+	case gate_call::CLOSE: xkpi_gate_close(c->cookie); return 0;
+	case gate_call::IOCTL: return xkpi_gate_ioctl(c->cookie, c->cmd, c->data);
+	case gate_call::MMAP: return xkpi_gate_mmap(c->cookie, c->task, c->offset, c->size, c->addr, &c->addr);
+	case gate_call::MUNMAP: return xkpi_gate_munmap(c->cookie, c->addr);
+	}
+	return EINVAL;
+}
+
+static int
+gate_enter(gate_call *c)
+{
+	int aborted, r;
+
+	if (gateDead)
+		return EIO;
+	r = xb_guarded_call(gate_body, c, &aborted);
+	if (aborted) {
+		gateDead = true;
+		IOLog("AnathemaRadeon: a program's call %d (%#x) ended in a contained panic: no program gets in any more, "
+		    "reboot\n", (int)c->what, c->cmd);
+		return EIO;	// the thread's records stay: something may still point to them
+	}
+	xkpi_thread_release();
+	return r;
+}
+
+void
+AnathemaRadeon::info(anradeon_info *i)
+{
+	uint32_t id = device.pci->configRead32(0), sub = device.pci->configRead32(0x2c);
+
+	bzero(i, sizeof(*i));
+	i->abi = ANRADEON_ABI;
+	i->vendor = (uint16_t)id;
+	i->device = (uint16_t)(id >> 16);
+	i->subvendor = (uint16_t)sub;
+	i->subdevice = (uint16_t)(sub >> 16);
+	i->revision = device.pci->configRead8(8);
+	i->bus = device.pci->getBusNumber();
+	i->slot = device.pci->getDeviceNumber();
+	i->func = device.pci->getFunctionNumber();
+}
+
+IOReturn
+AnathemaRadeon::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
+{
+	AnathemaRadeonClient *c;
+
+	if (type != 0)
+		return kIOReturnBadArgument;
+	c = OSTypeAlloc(AnathemaRadeonClient);
+	if (c == NULL)
+		return kIOReturnNoMemory;
+	if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
+		c->release();
+		return kIOReturnError;
+	}
+	if (!c->start(this)) {		// the gate is shut: no radeonapps=1, or the stage did not finish
+		c->detach(this);
+		c->release();
+		return kIOReturnNotReady;
+	}
+	*handler = c;
+	return kIOReturnSuccess;
+}
+
+bool
+AnathemaRadeonClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties))
+		return false;
+	task = owningTask;	// alive while it has the connection: its death closes it first
+	gate = IORWLockAlloc();
+	return gate != NULL;
+}
+
+bool
+AnathemaRadeonClient::start(IOService *provider)
+{
+	gate_call c = {};
+
+	owner = OSDynamicCast(AnathemaRadeon, provider);
+	if (owner == NULL || !IOUserClient::start(provider))
+		return false;
+	c.what = gate_call::OPEN;
+	if (gate_enter(&c) != 0) {
+		IOUserClient::stop(provider);
+		return false;
+	}
+	cookie = c.cookie;
+	return true;
+}
+
+void
+AnathemaRadeonClient::shut()
+{
+	gate_call c = {};
+
+	IORWLockWrite(gate);
+	c.what = gate_call::CLOSE;
+	c.cookie = cookie;
+	cookie = NULL;
+	if (c.cookie != NULL)
+		gate_enter(&c);
+	IORWLockUnlock(gate);
+}
+
+// the program closed the connection, or died (clientDied calls this)
+IOReturn
+AnathemaRadeonClient::clientClose()
+{
+	shut();
+	if (!isInactive())
+		terminate();
+	return kIOReturnSuccess;
+}
+
+void
+AnathemaRadeonClient::free()
+{
+	if (gate != NULL) {
+		shut();
+		IORWLockFree(gate);
+	}
+	IOUserClient::free();
+}
+
+IOReturn
+AnathemaRadeonClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *)
+{
+	gate_call c = {};
+	uint64_t small[32];	// 256 bytes: every amdgpu command fits, so the allocation below is the exception
+	size_t len = 0;
+	int r;
+
+	if (selector == ANRADEON_INFO) {
+		anradeon_info i;
+
+		if (a->structureOutput == NULL || a->structureOutputSize < sizeof(i))
+			return kIOReturnBadArgument;
+		owner->info(&i);
+		memcpy(a->structureOutput, &i, sizeof(i));
+		a->structureOutputSize = sizeof(i);
+		return kIOReturnSuccess;
+	}
+	if (a->scalarOutputCount < (selector == ANRADEON_MMAP ? 2 : 1))
+		return kIOReturnBadArgument;
+	switch (selector) {
+	case ANRADEON_IOCTL:
+		if (a->scalarInputCount != 2 || a->scalarInput[0] > 0xffffffffULL)
+			return kIOReturnBadArgument;
+		c.what = gate_call::IOCTL;
+		c.cmd = (unsigned int)a->scalarInput[0];
+		len = IOCPARM_LEN(c.cmd);
+		c.data = len <= sizeof(small) ? small : IOMallocZero(len);
+		if (c.data == NULL)
+			return kIOReturnNoMemory;
+		if (len <= sizeof(small))
+			bzero(small, sizeof(small));
+		break;
+	case ANRADEON_MMAP:
+		if (a->scalarInputCount != 3)
+			return kIOReturnBadArgument;
+		c.what = gate_call::MMAP;
+		c.task = task;
+		c.offset = a->scalarInput[0];
+		c.size = a->scalarInput[1];
+		c.addr = a->scalarInput[2];
+		break;
+	case ANRADEON_MUNMAP:
+		if (a->scalarInputCount != 1)
+			return kIOReturnBadArgument;
+		c.what = gate_call::MUNMAP;
+		c.addr = a->scalarInput[0];
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	r = 0;
+	if (c.what == gate_call::IOCTL && (c.cmd & IOC_IN) && len != 0)
+		r = xb_copyin((const void *)a->scalarInput[1], c.data, len);
+	if (r == 0) {
+		IORWLockRead(gate);
+		c.cookie = cookie;
+		r = c.cookie != NULL ? gate_enter(&c) : ENXIO;
+		IORWLockUnlock(gate);
+		// also after an error, as drm_ioctl does: some commands say in the argument what went wrong
+		if (c.what == gate_call::IOCTL && (c.cmd & IOC_OUT) && len != 0 &&
+		    xb_copyout(c.data, (void *)a->scalarInput[1], len) != 0)
+			r = EFAULT;
+	}
+	if (c.data != NULL && c.data != small)
+		IOFree(c.data, len);
+	a->scalarOutput[0] = (uint64_t)r;
+	a->scalarOutputCount = 1;
+	if (c.what == gate_call::MMAP) {
+		a->scalarOutput[1] = r == 0 ? c.addr : 0;
+		a->scalarOutputCount = 2;
+	}
+	return kIOReturnSuccess;
 }

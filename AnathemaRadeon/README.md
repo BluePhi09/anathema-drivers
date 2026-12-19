@@ -29,6 +29,26 @@ kept every stage below `sdma` from finishing, whatever caused the reset: no firm
 -ENOMEM), a NULL `buffer_funcs_ring`, and GFXHUB register writes in gmc's late_init with GC never brought up. `xkpi_trace.c`
 handles all three without changing drm-kmod. None of this has run on hardware.
 
+## Combined boot options
+
+Each stage includes the ones before it, so blocks that need each other come up in one boot. These are opt-in: nothing sets
+them by default. Take them one at a time, each only after the one before has finished and its log has been read. All need a
+build with the firmware embedded (`FIRMWARE=`).
+
+| Boot arguments | Brings up | If it stops the machine |
+|---|---|---|
+| `radeon=smu` | GMC, then the security processor (PSP) and power management (SMU) together | `radeonstop=psp-hw` or `radeonstop=smu-hw` |
+| `radeon=sdma` | the above, then graphics, MES and the copy engines together | `radeonstop=gfx-hw`, `sdma-hw` or `mes-hw` |
+| `radeon=sdma radeonapps=1` | the above, then opens the GPU to programs | `radeonstop=apps` |
+
+## Programs (`radeonapps=1`)
+
+An IOUserClient on the `AnathemaRadeon` service carries amdgpu's own ioctls (`user/AnathemaRadeonUser.h`, `xkpi_gate.c`):
+buffers, GPU addresses, command submission, fences and sync objects, plus CPU mappings of buffers. It opens only when the
+stage left graphics and copy rings ready. `xkpi_gate.h` lists the allowed commands; nothing that passes file descriptors,
+takes over user memory or needs a DRM master gets through. It has not run: it compiles, and only the rules have a host
+test (`tests/gate_rules.c`).
+
 ## Layout
 
 | Part | What | Licence |

@@ -58,12 +58,14 @@ xkpi_pcpu(void)
 	return (&pcpus[cpu < XKPI_MAXCPU ? cpu : 0]);
 }
 
+#define XTHREAD_BYTES (1ul << flsl(sizeof(struct xthread) - 1))
+
 static struct xthread *
 xthread_new(uint64_t id)
 {
 	struct xthread *x;
 
-	x = xb_alloc(sizeof(*x), 1);
+	x = xb_alloc(XTHREAD_BYTES, 1);	/* a power of two: aligned by xb_alloc's rule, whatever zone it comes from */
 	if (x == NULL)
 		return (NULL);
 	if ((uintptr_t)x & 63)	/* the lock words keep flags in the owner pointer's low bits */
@@ -180,9 +182,23 @@ kthread_exit(void)
 	xthread_remove(x);
 	if (x->owned) {
 		mtx_destroy(&x->lock);
-		xb_free(x, sizeof(*x));
+		xb_free(x, XTHREAD_BYTES);
 	}
 	xb_thread_exit();
+}
+
+/* a thread of a user process that leaves our code (xkpi_gate.c's callers): it may never come back, so nothing of it stays */
+void
+xkpi_thread_release(void)
+{
+	struct xthread *x = xthread(curthread);
+
+	if (x->owned || x->td.td_critnest != 0)
+		panic("xkpi: thread released inside a critical section, or not a visitor");
+	xkpi_thread_exit_hook(&x->td);
+	xthread_remove(x);
+	mtx_destroy(&x->lock);
+	xb_free(x, XTHREAD_BYTES);
 }
 
 /* the scheduler: a stopped kthread starts when it is added; priorities stay XNU's */

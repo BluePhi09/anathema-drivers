@@ -334,6 +334,10 @@ xb_vmap(const uint64_t *phys, unsigned count, int cache, void **handle)
 }
 
 void xb_vunmap(void *handle) { }
+int xb_copyin(const void *u, void *k, size_t len) { memcpy(k, u, len); return 0; }
+int xb_copyout(const void *k, void *u, size_t len) { memcpy(u, k, len); return 0; }
+void *xb_user_map(void *task, const uint64_t *phys, unsigned n, int cache, uint64_t fixed, uint64_t *addr) { return NULL; }
+void xb_user_unmap(void *handle) { }
 uint64_t xb_mem_bytes(void) { return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE); }
 void xb_on_all_cpus(void (*fn)(void *), void *arg) { fn(arg); }
 

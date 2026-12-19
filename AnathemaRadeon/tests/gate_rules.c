@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: MIT */
+/* host test of xkpi_gate.h: clang -o gate_rules gate_rules.c && ./gate_rules */
+#include <stdio.h>
+#include <string.h>
+#include "../xkpi_gate.h"
+
+#define CMD(nr) (0xc0000000u | 'd' << 8 | (nr))
+static int bad;
+#define T(c) do { if (!(c)) { printf("FAILED %s:%d %s\n", __FILE__, __LINE__, #c); bad++; } } while (0)
+
+int
+main(void)
+{
+	unsigned long long d[8], now = 1000, slice = 50;
+	unsigned int nr, let = 0;
+
+	for (nr = 0; nr < 256; nr++) {
+		memset(d, 0, sizeof(d));
+		let += xkg_check(CMD(nr), d, sizeof(d), now, slice);
+	}
+	T(let == sizeof(xkg_rules) / sizeof(xkg_rules[0]));
+	/* file descriptors, user pointers, the scheduler override, modesetting, the legacy core */
+	const unsigned char no[] = { 0x05, 0x2d, 0x2e, 0xc1, 0xc2, 0xcf, 0x51, 0x55, 0x56, 0xa0, 0xa2, 0x0a, 0x0b, 0x1e };
+	for (nr = 0; nr < sizeof(no); nr++)
+		T(!xkg_check(CMD(no[nr]), d, sizeof(d), now, slice));
+	T(!xkg_check(0xc0000000u | 'e' << 8 | 0x44, d, sizeof(d), now, slice));	/* another ioctl group */
+	/* deadlines: far ones are cut, near and past ones stay, a short argument is refused */
+	const unsigned char wait[][2] = { { 0x47, 1 }, { 0x49, 1 }, { 0x52, 2 }, { 0xc3, 1 }, { 0xca, 2 } };
+	for (nr = 0; nr < sizeof(wait) / sizeof(wait[0]); nr++) {
+		int at = wait[nr][1];
+
+		memset(d, 0xff, sizeof(d));
+		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == now + slice && d[at - 1] == ~0ull && d[at + 1] == ~0ull);
+		d[at] = now + 10;
+		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == now + 10);
+		d[at] = 5;
+		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == 5);
+		T(!xkg_check(CMD(wait[nr][0]), d, at * 8 + 4, now, slice));
+	}
+	memset(d, 0, sizeof(d));
+	T(xkg_check(CMD(0x54), d, 32, now, slice));
+	d[3] = 1;	/* what = GET_SYNCOBJ_FD */
+	T(!xkg_check(CMD(0x54), d, 32, now, slice));
+	T(!xkg_check(CMD(0x54), d, 24, now, slice));
+	printf("gate rules: %s\n", bad ? "FAILED" : "ok");
+	return (bad != 0);
+}

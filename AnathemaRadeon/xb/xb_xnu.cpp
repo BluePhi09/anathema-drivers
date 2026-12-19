@@ -361,6 +361,53 @@ xb_vmap(const uint64_t *phys, unsigned count, int cache, void **handle)
 }
 
 void xb_vunmap(void *handle) { ((IOMemoryMap *)handle)->release(); }
+
+int xb_copyin(const void *uaddr, void *kaddr, size_t len) { return copyin((user_addr_t)uaddr, kaddr, len); }
+int xb_copyout(const void *kaddr, void *uaddr, size_t len) { return copyout(kaddr, (user_addr_t)uaddr, len); }
+
+void *
+xb_user_map(void *task, const uint64_t *phys, unsigned count, int cache, uint64_t fixed, uint64_t *addr)
+{
+	IOAddressRange *r;
+	IOMemoryDescriptor *md;
+	IOMemoryMap *map = NULL;
+	unsigned i, n;
+
+	for (i = 1, n = 1; i < count; i++)	// runs of neighbouring pages
+		n += phys[i] != phys[i - 1] + PAGE_SIZE;
+	r = (IOAddressRange *)IOMallocZero(n * sizeof(*r));
+	if (r == NULL)
+		return NULL;
+	for (i = 0, n = 0; i < count; i++) {
+		if (i != 0 && phys[i] == phys[i - 1] + PAGE_SIZE) {
+			r[n - 1].length += PAGE_SIZE;
+			continue;
+		}
+		r[n].address = phys[i];
+		r[n++].length = PAGE_SIZE;
+	}
+	md = IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryTypePhysical64, NULL);
+	IOFree(r, n * sizeof(*r));
+	if (md != NULL) {
+		map = md->createMappingInTask((task_t)task, fixed, (fixed ? 0 : kIOMapAnywhere) |
+		    (cache == 2 ? kIOMapCopybackCache : cache_option(cache)));
+		md->release();	// the map keeps it
+	}
+	if (map == NULL)
+		return NULL;
+	*addr = map->getAddress();
+	return map;
+}
+
+void
+xb_user_unmap(void *handle)
+{
+	IOMemoryMap *map = (IOMemoryMap *)handle;
+
+	map->unmap();	// now, whoever else holds the map
+	map->release();
+}
+
 uint64_t xb_mem_bytes(void) { return max_mem; }	// mach/vm_param.h
 void xb_on_all_cpus(void (*fn)(void *), void *arg) { mp_rendezvous_no_intrs(fn, arg); }
 
