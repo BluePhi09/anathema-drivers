@@ -239,6 +239,12 @@ class AnathemaEC : public IOService {
     }
 
 public:
+    // IOKit tells every service when the system is going down (leaf to root); log it for the halt path (kprintf: the log
+    // must show how far a shutdown got), and change nothing
+    void systemWillShutdown(IOOptionBits specifier) override {
+        kprintf("AnathemaEC: systemWillShutdown(%#x) after %llu queries\n", (unsigned)specifier, (unsigned long long)queries);
+        IOService::systemWillShutdown(specifier);
+    }
     bool start(IOService *provider) override {
         IOACPIPlatformDevice *d = acpiDevice(provider);
         if (!d || !IOService::start(provider) || !(lock = IOLockAlloc())) return false;

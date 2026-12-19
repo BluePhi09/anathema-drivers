@@ -204,6 +204,7 @@ public:
     virtual IOReturn registerInterruptController(OSSymbol *name, IOInterruptController *ic) APPLE_KEXT_OVERRIDE;
     virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     virtual int      haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
+    virtual void     systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
     virtual long     getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
     virtual void     setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
     virtual bool     getMachineName(char *name, int max) APPLE_KEXT_OVERRIDE;

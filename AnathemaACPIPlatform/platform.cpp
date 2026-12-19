@@ -612,6 +612,13 @@ IOReturn AnathemaPlatform::getDevicePowerState(IOACPIPlatformDevice *device, UIn
     return kIOReturnSuccess;
 }
 
+// Reached on a shutdown or restart before haltRestart. The 26C62 boots that ended with reboot(2) flags 0x8 reset before
+// _halt_all_cpus, so this line (kprintf, into the loader log) shows whether IOKit's shutdown got as far as the platform.
+void AnathemaPlatform::systemWillShutdown(IOOptionBits specifier) {
+    kprintf("AnathemaACPI: systemWillShutdown(%#x)\n", (unsigned)specifier);
+    super::systemWillShutdown(specifier);
+}
+
 int AnathemaPlatform::haltRestart(unsigned int type) {
     // kprintf, not IOLog: this runs with the system going down, and the log must show how far it got (a boot that ends
     // with no reset hook and none of these lines never got here)
