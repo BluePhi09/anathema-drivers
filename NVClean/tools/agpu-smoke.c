@@ -1,16 +1,18 @@
 /*
  * agpu-smoke: exercises the GPU user client of src/uapi/AnathemaGPU.h on a running driver, step by step, and says
  * which step failed. A failed step does not end the run: what depends on it is listed as skipped, the rest still runs.
- * The CPU writes to video memory only after the GPU has shown that the mapping is this program's own buffer. For a macOS guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's
- * SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
+ * The CPU writes to video memory only after the GPU has shown that the mapping is this program's own buffer. For a macOS
+ * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--fault]
+ *   agpu-smoke [--sync] [--fault] [--console]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1)
+ *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
  *     --fault  last, a push that copies from an address nothing is mapped at: the channel must die, the rest not
  *
  * Exit status: 0 all passed, 1 a step failed, 2 no device or it could not be opened.
  * MIT licence, like the rest of Anathema.
  */
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -54,6 +56,23 @@ static io_object_t C;
 static int failed, passed, skipped;
 #define US(t) ((t) / 1000)      /* mach_absolute_time counts nanoseconds on x86_64 */
 
+static int console = -1;
+/* one line, out before the next thing happens: a hang or a panic must not take it along */
+static void say(const char *fmt, ...)
+{
+    char l[352];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(l, sizeof l - 1, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof l - 2) n = (int)sizeof l - 2;
+    printf("%s\n", l);
+    fflush(stdout);
+    l[n] = '\n';
+    if (console >= 0 && write(console, l, (size_t)n + 1) < 0) console = -1;
+}
+
 static int step(int ok, const char *name, const char *fmt, ...)
 {
     char d[256] = "";
@@ -61,19 +80,33 @@ static int step(int ok, const char *name, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(d, sizeof d, fmt, ap);
     va_end(ap);
-    printf("%s %-22s %s\n", ok ? "ok  " : "FAIL", name, d);
-    fflush(stdout);             /* a hang or a panic must not take the lines before it along */
+    say("%s %-22s %s", ok ? "ok  " : "FAIL", name, d);
     if (ok) passed++; else failed++;
     return ok;
 }
 
-static void skip(const char *name, const char *why) { printf("skip %-22s %s\n", name, why); fflush(stdout); skipped++; }
+static void skip(const char *name, const char *why) { say("skip %-22s %s", name, why); skipped++; }
+
+/* before a call that makes the driver or the GPU do something new: the first few of each kind */
+static void asking(uint32_t sel)
+{
+    static const struct { uint32_t sel; const char *name; } names[] = {
+        { AGPU_DEVICE_INFO, "DEVICE_INFO" }, { AGPU_CLASS_LIST, "CLASS_LIST" }, { AGPU_VM_INIT, "VM_INIT" }, { AGPU_VM_BIND, "VM_BIND" },
+        { AGPU_BO_NEW, "BO_NEW" }, { AGPU_BO_CLOSE, "BO_CLOSE" }, { AGPU_CHANNEL_ALLOC, "CHANNEL_ALLOC" },
+        { AGPU_CHANNEL_FREE, "CHANNEL_FREE" }, { AGPU_EXEC, "EXEC" },
+    };
+    static int n[sizeof names / sizeof names[0]];
+    unsigned i;
+    for (i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (names[i].sel == sel && n[i]++ < 10) say("     -> %s %d", names[i].name, n[i]);
+}
 
 static uint32_t call(uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t nout,
                      void *so, size_t sol)
 {
     size_t l = sol;
     uint32_t n = nout;
+    asking(sel);
     return (uint32_t)IOConnectCallMethod(C, sel, in, nin, si, sil, out, out ? &n : 0, so, so ? &l : 0);
 }
 static uint32_t in1(uint32_t sel, uint64_t a) { return call(sel, &a, 1, 0, 0, 0, 0, 0, 0); }
@@ -139,6 +172,7 @@ static uint32_t boNew(struct bo *b, uint32_t domain, uint64_t size)
     n.info.size = size;
     if ((r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n))) return r;
     b->i = n.info;
+    say("     -> map buffer %u", n.info.handle);
     b->mapRc = (uint32_t)IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &at, &b->len, kIOMapAnywhere);
     if (!b->mapRc && b->len >= size) b->cpu = (volatile uint32_t *)(uintptr_t)at;
     return 0;
@@ -248,6 +282,7 @@ static void gpu(int fault)
     step(!r && di.vendor_id == 0x10de && di.vram_size, "DEVICE_INFO", "0x%x %.64s, %.16s 0x%x, %04x:%04x, VRAM %llu MiB, CPU window %llu MiB, "
          "%u GPC %u TPC", r, di.name, di.chip, di.chipset, di.vendor_id, di.device_id, (unsigned long long)(di.vram_size >> 20),
          (unsigned long long)(di.vram_bar_size >> 20), di.gpc_count, di.tpc_count);
+    asking(AGPU_CLASS_LIST);
     r = (uint32_t)IOConnectCallMethod(C, AGPU_CLASS_LIST, &eng, 1, 0, 0, 0, 0, cls, &l);
     n = r ? 0 : (uint32_t)(l / 4);
     for (i = 0; i < n; i++) {       /* the newest of each kind: 3D xx97, compute xxc0, copy xxb5 */
@@ -415,7 +450,8 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sync")) only = 1;
         else if (!strcmp(argv[i], "--fault")) fault = 1;
-        else { printf("usage: agpu-smoke [--sync] [--fault]\n"); return 2; }
+        else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
+        else { printf("usage: agpu-smoke [--sync] [--fault] [--console]\n"); return 2; }
     }
     key = CFStringCreateWithCString(0, AGPU_SERVICE_PROPERTY, kCFStringEncodingUTF8);
     for (i = 0; i < 2 && !num; i++) {
@@ -438,8 +474,9 @@ int main(int argc, char **argv)
     step(r == R_BADARG, "unknown parameter", "0x%x (want 0x%x)", r, R_BADARG);
     syncs();
     if (!only) gpu(fault);
+    say("     -> close");
     r = (uint32_t)IOServiceClose(C);
     step(!r, "close", "0x%x", r);
-    printf("agpu-smoke: %d passed, %d failed, %d skipped\n", passed, failed, skipped);
+    say("agpu-smoke: %d passed, %d failed, %d skipped", passed, failed, skipped);
     return failed ? 1 : 0;
 }
