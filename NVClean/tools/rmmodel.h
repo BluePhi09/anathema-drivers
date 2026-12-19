@@ -13,6 +13,8 @@
  *  - the doorbell is where RM rings it: NV_VIRTUAL_FUNCTION_DOORBELL in the physical function's copy of the registers.
  *    A write anywhere else starts nothing. Turing writes GP_GET back to USERD, Blackwell does not.
  *  - the GPU reads system memory through snooping mappings only: the CPU has it cached.
+ *  - freed video memory is zero when it is handed out again (RM scrubs on free). model_old_data = 1: it is not.
+ *  - a channel whose push waits for a semaphore gives way to the others (gpumodel.h has what the engines do).
  *  - a copy object on a GR0 channel names the partner engine that the channel's class gives.
  * model_turing = 1 before model_init: a Turing card (its classes, GP_GET, 64-bit releases). Only the model has run that.
  * The n-th call RM could refuse fails with model_fail_op = n.
@@ -40,11 +42,12 @@ void model_failed(const char *what, int line);
 static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse; NvU64 va, size; } objs[NOBJ];
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
 static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
-static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; } dmas[NOBJ];
+static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; NvU32 kind; } dmas[NOBJ];
 static struct chan {
     NvHandle client, h;
     int sched, dead, userd, err;
-    NvU32 token, get, entries, sub[8];
+    NvU32 token, get, entries, at;      /* at: where in the push at get it goes on */
+    int waiting;
     NvU64 gpfifo;
 } chans[8];
 static struct { NvHandle h; int kernel; } clients[NMEM];
@@ -59,7 +62,7 @@ int model_turing;
 static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
 int model_dumps;       /* stuck channels reported to the end */
-int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy;
+int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_old_data;
 #define CHECK(c) do { if (!(c)) model_failed(#c, __LINE__); } while (0)
 
 static void model_init(void)
@@ -159,6 +162,30 @@ static int gpuWrite(NvHandle c, NvU64 va, const void *from, NvU64 n)
     return 1;
 }
 
+static int gm_rd(void *who, NvU64 va, void *to, NvU64 n) { return gpuRead(((struct chan *)who)->client, va, to, n); }
+static int gm_wr(void *who, NvU64 va, const void *from, NvU64 n) { return gpuWrite(((struct chan *)who)->client, va, from, n); }
+static int gm_kind(void *who, NvU64 va)
+{
+    for (int i = 0; i < NOBJ; i++)
+        if (dmas[i].size && dmas[i].client == ((struct chan *)who)->client && va >= dmas[i].va && va < dmas[i].va + dmas[i].size) return (int)dmas[i].kind;
+    return -1;
+}
+static int gm_class(void *who, NvU32 cls)
+{
+    struct chan *ch = who;
+    for (int i = 0; i < NOBJ; i++) if (objs[i].h && objs[i].client == ch->client && objs[i].parent == ch->h && objs[i].cls == cls) return 1;
+    return 0;
+}
+static void gm_interrupt(void *who)
+{
+    (void)who;
+    model_interrupts++;
+    if (eventArmed) evCallback.func(evCallback.arg, NULL, 0, 0, 0);
+}
+#define GM_CHECK CHECK
+#include "gpumodel.h"
+static struct gm engines[8];
+
 static NvU32 *statusOf(nvidia_kernel_rmapi_ops_t *o)
 {
     switch (o->op) {
@@ -207,7 +234,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
         } else {
             mems[m].size = mp->size;
             CHECK(cls != NV01_MEMORY_LOCAL_USER || mp->size <= sizeof(vram[m]));
-            mems[m].va = mems[m].vram ? __builtin_memset(vram[m], 0, mp->size) : calloc(1, mp->size);
+            mems[m].va = !mems[m].vram ? calloc(1, mp->size) : model_old_data ? vram[m] : __builtin_memset(vram[m], 0, mp->size);
         }
     }
     if (cls == NV50_MEMORY_VIRTUAL) {
@@ -226,6 +253,8 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
         if (i == 8 || !userd || !err) return NV_ERR_INVALID_ARGUMENT;
         chans[i] = (struct chan){ .client = c, .h = h, .userd = userd->mem, .err = err->mem, .token = 0x10000u + (NvU32)i + 1,
                                   .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
+        __builtin_memset(&engines[i], 0, sizeof(engines[i]));
+        engines[i].who = &chans[i];
         channelPriv = kernelClient(c);
     }
     if ((cls & 0xff) == 0xb5) CHECK(((NVB0B5_ALLOCATION_PARAMETERS *)p)->engineType == PARTNER || model_fail_op);
@@ -283,7 +312,8 @@ static NvU32 mapDma(nvidia_kernel_rmapi_ops_t *o)
         CHECK(dmas[i].client != c || dmas[i].va >= va + size || va >= dmas[i].va + dmas[i].size);
     }
     CHECK(slot >= 0);
-    if (slot >= 0) dmas[slot] = (struct dma){ c, v->h, x->mem, va, off, size, FLD_TEST_DRF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE, o->params.mapMemoryDma.flags) };
+    if (slot >= 0) dmas[slot] = (struct dma){ c, v->h, x->mem, va, off, size, FLD_TEST_DRF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE, o->params.mapMemoryDma.flags),
+                                             o->params.mapMemoryDma.kindOverride };
     return 0;
 }
 
@@ -349,71 +379,43 @@ void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops) { rm(ops, 1);
 void NV_API_CALL nvc_rm_user_op(void *ops) { rm(ops, 0); }
 
 /* ---- the GPU ---------------------------------------------------------------------------------------------------------- */
-static int runPush(struct chan *ch, NvU64 va, NvU32 dwords)
-{
-    NvU32 d[8], i = 0, k;
-    static NvU8 line[0x200000];
-    static NvU64 from, to;
-    static NvU32 len;
-    while (i < dwords) {
-        NvU32 h, n, sub, m;
-        if (!gpuRead(ch->client, va + i++ * 4ull, &h, 4)) return 0;
-        n = h >> 16 & 0x1fff; sub = h >> 13 & 7; m = (h & 0xfff) << 2;
-        CHECK(h >> 29 == 1 && n && n <= 8 && i + n <= dwords);
-        if (h >> 29 != 1 || !n || n > 8 || i + n > dwords) return 0;
-        for (k = 0; k < n; k++) if (!gpuRead(ch->client, va + i++ * 4ull, &d[k], 4)) return 0;
-        if (m == NVC46F_SET_OBJECT) {
-            int have = 0;
-            for (k = 0; k < NOBJ; k++) have |= objs[k].h && objs[k].client == ch->client && objs[k].parent == ch->h && objs[k].cls == d[0];
-            CHECK(have);
-            ch->sub[sub] = d[0];
-        } else if (m == NVC46F_SEM_ADDR_LO) {
-            CHECK(n == 5 && (d[4] & 7) == NVC46F_SEM_EXECUTE_OPERATION_RELEASE && !(d[0] & 3));
-            if (!gpuWrite(ch->client, d[0] | (NvU64)d[1] << 32, &d[2], d[4] >> 24 & 1 ? 8 : 4)) return 0;
-        } else if (m == NVC46F_NON_STALL_INTERRUPT) {
-            model_interrupts++;
-            if (eventArmed) evCallback.func(evCallback.arg, NULL, 0, 0, 0);
-        } else if (m == 0x400) {
-            CHECK((ch->sub[sub] & 0xff) == 0xb5 && n == 8);
-            from = (NvU64)d[0] << 32 | d[1]; to = (NvU64)d[2] << 32 | d[3]; len = d[6];
-        } else if (m == 0x300) {
-            CHECK((ch->sub[sub] & 0xff) == 0xb5 && len <= sizeof(line));
-            if (!gpuRead(ch->client, from, line, len)) return 0;
-            if (model_bad_copy) line[4] ^= 1;
-            if (!gpuWrite(ch->client, to, line, len)) return 0;
-        } else CHECK(!"known method");
-    }
-    return 1;
-}
-
-/* one look at the doorbell; nonzero if it was rung */
+/* one look at the doorbell and at the channels that wait; nonzero if there was something to do */
 int model_gpu(void)
 {
     NvU32 token = __atomic_exchange_n(&doorbellReg, 0, __ATOMIC_ACQ_REL);
-    if (!token) return 0;
+    int waiting = 0, rung = 0;
+    for (int i = 0; i < 8; i++) waiting |= __atomic_load_n(&chans[i].waiting, __ATOMIC_RELAXED);
+    if (!token && !waiting) return 0;
     model_enter();
+    /* one register stands for the doorbell: of two rings close together only the last is seen. So a ring with a token
+     * that some channel has is a ring for all of them. */
+    for (int i = 0; i < 8; i++) rung |= chans[i].h && chans[i].token == token;
     for (int i = 0; i < 8; i++) {
         struct chan *ch = &chans[i];
         volatile NvU32 *userd;
-        if (!ch->h || ch->token != token || !ch->sched || ch->dead || model_hang) continue;
+        int rc = GM_ON;
+        if (!ch->h || (!rung && !ch->waiting) || !ch->sched || ch->dead || model_hang) continue;
         userd = (volatile NvU32 *)memAt(ch->userd, CHAN_USERD);
+        ch->waiting = 0;
         while (ch->get != userd[USERD_GP_PUT / 4]) {
             NvU32 e[2];
             CHECK(userd[USERD_GP_PUT / 4] < ch->entries);
             if (!gpuRead(ch->client, ch->gpfifo + ch->get * 8, e, 8) ||
-                !runPush(ch, (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff)) {
+                (rc = gm_push(&engines[i], (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff, &ch->at)) == GM_FAULT) {
                 NvU8 *n = memAt(ch->err, 0);
                 *(NvU32 *)(n + 8) = 31;         /* Xid 31: an MMU fault */
                 __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
                 ch->dead = 1;
                 break;
             }
+            if (rc == GM_WAIT) { ch->waiting = 1; break; }
+            ch->at = 0;
             ch->get = (ch->get + 1) % ch->entries;
             if (model_turing) userd[USERD_GP_GET / 4] = ch->get;
         }
     }
     model_leave();
-    return 1;
+    return !!token;
 }
 
 /* ---- stand-ins for the kext --------------------------------------------------------------------------------------------- */

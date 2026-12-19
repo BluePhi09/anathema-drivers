@@ -203,26 +203,29 @@ const void *IORegistryEntryCreateCFProperty(unsigned, const void *, const void *
 unsigned char CFNumberGetValue(const void *, long, void *v) { *(int *)v = AGPU_ABI_MAJOR; return 1; }
 void CFRelease(const void *) {}
 
-static std::vector<IOUserClient *> clients;
+static IOUserClient *clients[256];      // never moves: two threads of the smoke test each have a connection
+static std::atomic<unsigned> clientCount{0};
 struct Map { unsigned c; void *at; IOMemoryDescriptor *md; };
 static std::vector<Map> maps;           // as IOKit keeps them: with the connection's port, each with a reference on its descriptor
-static pthread_mutex_t mapsLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mapsLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+struct MapsLocked { MapsLocked() { pthread_mutex_lock(&mapsLock); } ~MapsLocked() { pthread_mutex_unlock(&mapsLock); } };
 static void dropMap(size_t i)
 {
-    pthread_mutex_lock(&mapsLock);
+    MapsLocked l;
     IOMemoryDescriptor *md = maps[i].md;
     maps.erase(maps.begin() + (long)i);
-    pthread_mutex_unlock(&mapsLock);
     md->release();
 }
-static void dropPort(unsigned c) { for (size_t i = maps.size(); i-- > 0;) if (maps[i].c == c) dropMap(i); }
+static void dropPort(unsigned c) { MapsLocked l; for (size_t i = maps.size(); i-- > 0;) if (maps[i].c == c) dropMap(i); }
 int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
 {
     struct A { uint32_t type; IOUserClient *uc; IOReturn rc; } a = { type, nullptr, 0 };
     onKernelStack("IOServiceOpen", [](void *p) { A *a = (A *)p; a->rc = gpu.newUserClient((task_t)2, nullptr, a->type, nullptr, &a->uc); }, &a);
     if (a.rc) return a.rc;
-    clients.push_back(a.uc);
-    *c = (unsigned)clients.size();
+    unsigned n = clientCount++;
+    if (n == 256) { fail("too many connections", __LINE__); _exit(3); }
+    clients[n] = a.uc;
+    *c = n + 1;
     return 0;
 }
 static void closeOnly(unsigned c)
@@ -274,6 +277,7 @@ int IOConnectUnmapMemory64(unsigned c, uint32_t type, unsigned, uint64_t at)
     MapCall a = memoryFor(c, type);
     if (a.rc) return a.rc;
     a.md->release();
+    MapsLocked l;
     for (size_t i = 0; i < maps.size(); i++)
         if (maps[i].c == c && maps[i].md == a.md && (uint64_t)maps[i].at == at) { dropMap(i); return 0; }
     return kIOReturnBadArgument;
@@ -293,6 +297,7 @@ int mach_vm_remap(unsigned, uint64_t *to, uint64_t, uint64_t, int, unsigned, uin
 }
 int mach_vm_deallocate(unsigned, uint64_t at, uint64_t)
 {
+    MapsLocked l;
     for (size_t i = 0; i < maps.size(); i++) if (!maps[i].c && (uint64_t)maps[i].at == at) { dropMap(i); return 0; }
     return 1;
 }
@@ -308,7 +313,8 @@ int smoke_printf(const char *fmt, ...)
     if (verbose) fputs(line, stdout);
     if (!strncmp(line, "ok ", 3)) smokeSteps++;
     // this one measures the machine: here it counts if the interrupts came (checked after the run)
-    else if (!strncmp(line, "FAIL", 4) ? !strstr(line, "completion event") : !strncmp(line, "skip", 4)) { printf("%s", line); fail("a smoke test step", __LINE__); }
+    // and there is no compute program for Turing
+    else if (!strncmp(line, "FAIL", 4) ? !strstr(line, "completion event") : !strncmp(line, "skip", 4) && !(model_turing && strstr(line, "this compute class"))) { printf("%s", line); fail("a smoke test step", __LINE__); }
     return 0;
 }
 }
@@ -632,8 +638,8 @@ int main(int argc, char **argv)
     static int *sh;
     sh = shared;
     int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", *av[] = { a0, a1, nullptr };
-        smoke_main(2, av);
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", *av[] = { a0, a1, a2, nullptr };
+        smoke_main(3, av);
         CHECK(model_interrupts > 200);
         sh[1] = smokeSteps; sh[2] = (int)least.load();
     }, 0);

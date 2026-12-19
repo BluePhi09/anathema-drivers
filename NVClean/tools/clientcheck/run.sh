@@ -7,7 +7,7 @@ while read -r h; do mkdir -p "$O/inc/${h%/*}"; echo '#include "kern.h"' > "$O/in
 for h in mach mach_time; do echo '#include "machshim.h"' > "$O/inc/mach/$h.h"; done
 make -s -f "$T/../../build/nvos.mk" NV="$W/ogkm" OUT="$O" "$O/rm.o"
 F=(-O2 -g -Wall -Wno-unused-parameter -Wno-unknown-warning-option -I"$O/inc" -I"$T" -DSTACK=${SAN:+16*}16384 ${SAN:+-fsanitize=address,undefined -fno-sanitize-recover=undefined})
-clang "${F[@]}" -D_GNU_SOURCE -Dmain=smoke_main -Dprintf=smoke_printf -c "$T/../agpu-smoke.c" -o "$O/smoke.o" &
+clang "${F[@]}" -D_GNU_SOURCE -DSMOKE_THREADS -Dmain=smoke_main -Dprintf=smoke_printf -c "$T/../agpu-smoke.c" -o "$O/smoke.o" &
 for f in gpusync surffence; do clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -c "$T/../../src/kext/$f.cpp" -o "$O/$f.o" & done
 clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -Wno-keyword-macro -Wno-inconsistent-missing-override ${GPUCLIENT:+-DGPUCLIENT="\"$GPUCLIENT\""} \
 	-c "$T/clientcheck.cpp" -o "$O/clientcheck.o"

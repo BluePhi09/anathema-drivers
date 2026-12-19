@@ -4,8 +4,10 @@
  * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--fault] [--console]
+ *   agpu-smoke [--sync] [--engines] [--fault] [--console]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1)
+ *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
+ *              --worker), and whether new video memory shows what was in it before
  *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
  *     --fault  last, a push that copies from an address nothing is mapped at: the channel must die, the rest not
  *
@@ -22,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../src/uapi/AnathemaGPU.h"
+#include "agpu-shader.h"
 
 /* IOKit and CoreFoundation, the parts used */
 typedef mach_port_t io_object_t;
@@ -57,7 +60,14 @@ extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint
 #define R_NOTREADY   0xe00002d8u
 #define R_NOTFOUND   0xe00002f0u
 
-static io_object_t C;
+/* one a connection: host tests run the second program as a thread */
+#ifdef SMOKE_THREADS
+#define OWN __thread
+#else
+#define OWN
+#endif
+static OWN io_object_t C;
+static OWN int quiet;
 static int failed, passed, skipped;
 #define US(t) ((t) / 1000)      /* mach_absolute_time counts nanoseconds on x86_64 */
 
@@ -102,6 +112,7 @@ static void asking(uint32_t sel)
     };
     static int n[sizeof names / sizeof names[0]];
     unsigned i;
+    if (quiet) return;
     for (i = 0; i < sizeof names / sizeof names[0]; i++)
         if (names[i].sel == sel && n[i]++ < 10) say("     -> %s %d", names[i].name, n[i]);
 }
@@ -128,14 +139,14 @@ static uint32_t syncWait(uint32_t h, uint64_t v, uint64_t ns, uint32_t flags)
     uint64_t i;
     return call(AGPU_SYNC_WAIT, 0, 0, &a, sizeof a, &i, 1, 0, 0);
 }
-struct later { uint32_t h; uint64_t v; uint32_t us; uint64_t at; };
-static void *signalLater(void *p) { struct later *l = p; usleep(l->us); l->at = mach_absolute_time(); syncSignal(l->h, l->v); return 0; }
+struct later { uint32_t h; uint64_t v; uint32_t us; uint64_t at; io_object_t c; };
+static void *signalLater(void *p) { struct later *l = p; C = l->c; usleep(l->us); l->at = mach_absolute_time(); syncSignal(l->h, l->v); return 0; }
 
 static void syncs(void)
 {
     uint32_t a = syncNew(5), b = syncNew(0), r, r2;
     uint64_t t, v = 0;
-    struct later l = { b, 7, 20000, 0 };
+    struct later l = { b, 7, 20000, 0, C };
     pthread_t th;
     struct agpu_token tok;
     uint64_t h = a, imp = 0;
@@ -163,6 +174,8 @@ static void syncs(void)
     step(!r && r2 == R_NOTFOUND, "sync destroy", "0x%x, again 0x%x", r, r2);
 }
 
+#define SEC 1000000000ull
+#define SZ (1u << 20)
 /* ---- memory ------------------------------------------------------------------------------------------------------------ */
 struct bo { struct agpu_bo_info i; volatile uint32_t *cpu; uint64_t len; uint32_t mapRc; };
 /* the BO_NEW result; the CPU mapping's is in mapRc (IOKit may report any failure of it as a bad argument) */
@@ -175,10 +188,11 @@ static uint32_t boNew(struct bo *b, uint32_t domain, uint64_t size)
     memset(b, 0, sizeof *b);
     n.info.domain = domain == AGPU_BO_DOMAIN_VRAM ? domain : domain | AGPU_BO_DOMAIN_MAPPABLE;
     n.info.size = size;
+    n.align = size > SZ ? 65536 : 0;
     if ((r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n))) return r;
     b->i = n.info;
     if (domain == AGPU_BO_DOMAIN_VRAM) return 0;        /* the CPU sees it through copies by the GPU */
-    say("     -> map buffer %u", n.info.handle);
+    if (!quiet) say("     -> map buffer %u", n.info.handle);
     b->mapRc = (uint32_t)IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &at, &b->len, kIOMapAnywhere);
     if (!b->mapRc && b->len >= size) b->cpu = (volatile uint32_t *)(uintptr_t)at;
     return 0;
@@ -208,14 +222,14 @@ static void fill(const struct bo *b, uint64_t bytes, uint32_t seed)
 }
 
 /* ---- pushes: incrementing methods on a subchannel ------------------------------------------------------------------------ */
-static uint32_t P[64], pn;
-static struct bo pushBo;
+static OWN uint32_t P[64], pn;
+static OWN struct bo pushBo;
 #define PUSH_VA 0x10000000ull
 #define SYS_VA  0x20000000ull
 #define VID_VA  0x30000000ull
 #define SPARSE_VA 0x40000000ull
 #define HOLE_VA 0x7000000000ull
-static uint32_t pushAt;
+static OWN uint32_t pushAt;
 static void m(uint32_t sub, uint32_t method, uint32_t n) { P[pn++] = 1u << 29 | n << 16 | sub << 13 | method >> 2; }
 static void d(uint32_t v) { P[pn++] = v; }
 /* host semaphore release of a 32-bit value (SEM_ADDR_LO 0x5c .. SEM_EXECUTE 0x6c: the same on c46f and ca6f) */
@@ -243,10 +257,8 @@ static uint32_t exec(int32_t ch, uint32_t waitH, uint64_t waitV, uint32_t sigH, 
     return st(AGPU_EXEC, &e, sizeof e);
 }
 
-#define SEC 1000000000ull
-#define SZ (1u << 20)
 /* run what was built: signal the next point of s when it is done and wait for that, at most 2 s */
-static uint64_t point;
+static OWN uint64_t point;
 static uint32_t run(int32_t ch, uint32_t s, uint32_t *waited)
 {
     uint32_t r = exec(ch, 0, 0, s, ++point);
@@ -321,16 +333,305 @@ static int32_t channel(uint32_t eng3d, uint32_t compute, uint32_t ce, uint32_t *
     *rc = call(AGPU_CHANNEL_ALLOC, 0, 0, &a, sizeof a, 0, 0, &a, sizeof a);
     return a.channel;
 }
+/* the newest of each kind: 3D xx97, compute xxc0, copy xxb5. Returns the error, n classes in all */
+static uint32_t classes(uint32_t *k3d, uint32_t *kc, uint32_t *kce, uint32_t *n)
+{
+    uint32_t cls[256], r, i;
+    size_t l = sizeof cls;
+    uint64_t eng = 0x7f;
+    asking(AGPU_CLASS_LIST);
+    r = (uint32_t)IOConnectCallMethod(C, AGPU_CLASS_LIST, &eng, 1, 0, 0, 0, 0, cls, &l);
+    *n = r ? 0 : (uint32_t)(l / 4);
+    *k3d = *kc = *kce = 0;
+    for (i = 0; i < *n; i++) {
+        if ((cls[i] & 0xff) == 0x97 && cls[i] > *k3d) *k3d = cls[i];
+        if ((cls[i] & 0xff) == 0xc0 && cls[i] > *kc) *kc = cls[i];
+        if ((cls[i] & 0xff) == 0xb5 && cls[i] > *kce) *kce = cls[i];
+    }
+    return r;
+}
 
-static void gpu(int fault)
+/* ---- --engines: the engines beyond plain copies, more than one channel and more than one program ------------------------- */
+#define SYS2    0x80000u                /* second half of the system memory buffer */
+#define TILE_VA 0x50000000ull           /* one buffer twice: in blocks, and as it lies in memory */
+#define RAW_VA  0x50800000ull
+#define NEW_VA  0x60000000ull
+#define M2      (2u << 20)
+#define MARK    0x5ec2e75eu
+
+/* compute engine, subchannel 1: the words of a pattern from the push itself (LINE_LENGTH_IN 0x180 .., LAUNCH_DMA 0x1b0, then the
+ * data at LOAD_INLINE_DATA: "increment once") */
+static void inlineWrite(uint64_t to, uint32_t n, uint32_t seed)
+{
+    uint32_t i;
+    m(1, 0x180, 4); d(n * 4); d(1); d((uint32_t)(to >> 32)); d((uint32_t)to);
+    P[pn++] = 5u << 29 | (n + 1) << 16 | 1u << 13 | 0x1b0 >> 2;
+    d(1 | 1u << 4);
+    for (i = 0; i < n; i++) d(pattern(i, seed));
+}
+/* shared and local memory windows where nothing is mapped, then the launch descriptor's address */
+static void dispatch(uint64_t qmd)
+{
+    m(1, 0x2a0, 2); d(1); d(0);
+    m(1, 0x7b0, 2); d(0); d(0xff000000u);
+    m(1, 0x298, 1); d(0);
+    m(1, 0x2b4, 1); d((uint32_t)(qmd >> 8));
+    m(1, 0x2c0, 1); d(3);               /* SEND_SIGNALING_PCAS2_B: invalidate, copy, schedule */
+}
+/* 3D engine, subchannel 0: fill a rectangle of a target with one 32-bit integer a pixel (RU32), stored in lines */
+static void clear(uint64_t at, uint32_t pitch, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t colour)
+{
+    m(0, 0x1558, 1); d(1);                                      /* SET_RENDER_ENABLE_C */
+    m(0, 0x800, 9); d((uint32_t)(at >> 32)); d((uint32_t)at); d(pitch); d(h); d(0xe4); d(1u << 12); d(1); d(0); d(0);
+    m(0, 0x19e0, 1); d(0);                                      /* no compression */
+    m(0, 0x121c, 1); d(1); m(0, 0x1538, 1); d(0);               /* one colour target, no depth */
+    m(0, 0xff4, 2); d(pitch / 4 << 16); d(h << 16);
+    m(0, 0x15cc, 1); d(0);
+    m(0, 0x10f8, 1); d(1u << 4);                                /* the clear rectangle counts */
+    m(0, 0xd6c, 2); d(x1 << 16 | x0); d(y1 << 16 | y0);
+    m(0, 0xd80, 4); d(colour); d(0); d(0); d(0);
+    m(0, 0x19d0, 1); d(0x3c);
+    m(0, 0x110, 1); d(0);                                       /* WAIT_FOR_IDLE */
+}
+/* copy engine between lines and blocks one GOB wide and two high */
+static void copyTiled(uint64_t from, uint64_t to, uint32_t w, uint32_t h, int toTiled)
+{
+    m(4, 0x400, 8); d((uint32_t)(from >> 32)); d((uint32_t)from); d((uint32_t)(to >> 32)); d((uint32_t)to); d(w); d(w); d(w); d(h);
+    m(4, toTiled ? 0x70c : 0x728, 5); d(1u << 4 | 1u << 12); d(w); d(h); d(1); d(0);
+    m(4, toTiled ? 0x74c : 0x744, 2); d(0); d(0);
+    m(4, 0x300, 1); d(2 | 1u << 2 | 1u << 9 | (toTiled ? 1u << 7 : 1u << 8));
+}
+/* where byte (x, y) of such a surface lies: a GOB is 64 bytes by 8 lines, in 16-byte pieces */
+static uint32_t tiledAt(uint32_t x, uint32_t y, uint32_t w)
+{
+    return (y / 16 * (w / 64) + x / 64) * 1024 + y / 8 % 2 * 512 + x / 32 % 2 * 256 + y / 4 % 2 * 128 + x / 16 % 2 * 64 + y % 4 * 16 + x % 16;
+}
+/* host semaphore acquire: wait until the word has come this far, and let other channels run meanwhile */
+static void acquire(uint64_t va, uint32_t v) { m(0, 0x5c, 5); d((uint32_t)va); d((uint32_t)(va >> 32)); d(v); d(0); d(3 | 1u << 12); }
+
+static uint32_t wrongAt(const struct bo *b, uint32_t at, uint64_t bytes, uint32_t seed)
+{
+    struct bo part = *b;
+    part.cpu += at / 4;
+    return wrong(&part, bytes, seed);
+}
+
+/* what a second program does to this one's memory, if anything: both copy at the same addresses at the same time, and the
+ * other one's turn can come between the write and the read */
+static int round_(const struct bo *sys, int32_t ch, uint32_t s, uint32_t seed, uint32_t *bad)
+{
+    uint32_t r, r2;
+    fill(sys, 65536, seed);
+    copy(SYS_VA, VID_VA, 65536);
+    r = run(ch, s, &r2);
+    if (r || r2) return 0;
+    copy(VID_VA, SYS_VA + SYS2, 65536);
+    r = run(ch, s, &r2);
+    *bad += wrongAt(sys, SYS2, 65536, seed);
+    return !r && !r2;
+}
+
+/* n buffers of 2 MiB of video memory: fill them with MARK, or count the words that still have it. Returns 0 or the error. */
+static uint32_t marks(const struct bo *sys, int32_t ch, uint32_t s, uint32_t n, int write, uint32_t *found, uint32_t *other, int *go)
+{
+    struct bo b[16];
+    uint32_t i, k, j, r, r2, rc = 0;
+    if (write) for (i = 0; i < SZ / 4; i++) sys->cpu[i] = MARK;
+    memset(b, 0, sizeof b);
+    for (k = 0; k < n && !rc; k++) {
+        if ((rc = boNew(&b[k], AGPU_BO_DOMAIN_VRAM, M2)) || (rc = bind(AGPU_VM_BIND_OP_MAP, 0, b[k].i.handle, NEW_VA + (uint64_t)k * M2, 0, M2))) break;
+        for (j = 0; j < 2 && !rc; j++) {
+            uint64_t at = NEW_VA + (uint64_t)k * M2 + j * SZ;
+            copy(write ? SYS_VA : at, write ? at : SYS_VA, SZ);
+            r = run(ch, s, &r2);
+            if ((rc = r ? r : r2)) { *go = 0; return rc; }       /* it may still run: leave everything in place */
+            if (!write) for (i = 0; i < SZ / 4; i++) { *found += sys->cpu[i] == MARK; *other += sys->cpu[i] != 0; }
+        }
+    }
+    for (k = 0; k < n; k++) if (b[k].i.handle) {
+        bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, NEW_VA + (uint64_t)k * M2, 0, M2);
+        in1(AGPU_BO_CLOSE, b[k].i.handle);
+    }
+    return rc;
+}
+
+/* the second program (agpu-smoke --worker): its own connection, channel and memory. It ends without giving anything back. */
+static io_object_t service(int *abi, int talk);
+static int worker(void)
+{
+    struct agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
+    struct bo sys, vid;
+    uint32_t k3d, kc, kce, n, r, s, bad = 0, i, x = 0;
+    int32_t ch;
+    int abi, go = 1;
+    io_object_t svc = service(&abi, 0);
+    quiet = 1;
+    if (!svc || IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C)) return 2;
+    IOObjectRelease(svc);
+    if (st(AGPU_VM_INIT, &vi, sizeof vi) || classes(&k3d, &kc, &kce, &n)) return 3;
+    if (boNew(&sys, AGPU_BO_DOMAIN_GART, SZ) || boNew(&vid, AGPU_BO_DOMAIN_VRAM, SZ) || boNew(&pushBo, AGPU_BO_DOMAIN_GART, 1u << 18) || !sys.cpu || !pushBo.cpu) return 4;
+    if (bind(AGPU_VM_BIND_OP_MAP, 0, pushBo.i.handle, PUSH_VA, 0, pushBo.i.size) || bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, SYS_VA, 0, SZ) ||
+        bind(AGPU_VM_BIND_OP_MAP, 0, vid.i.handle, VID_VA, 0, SZ)) return 5;
+    ch = channel(k3d, kc, kce, &r);
+    if (r || !(s = syncNew(0))) return 6;
+    for (i = 0; i < 200; i++) if (!round_(&sys, ch, s, 0x40000000 + i, &bad)) return 7;
+    if (bad) return 8;
+    return marks(&sys, ch, s, 8, 1, &x, &x, &go) ? 9 : 0;
+}
+#ifdef SMOKE_THREADS                    /* host tests: a thread with a connection of its own */
+static int peerRc;
+static void *peerMain(void *p) { (void)p; peerRc = worker(); IOServiceClose(C); return 0; }
+static pthread_t peerThread;
+static int peerStart(void) { return !pthread_create(&peerThread, 0, peerMain, 0); }
+static int peerDone(int *rc) { if (pthread_tryjoin_np(peerThread, 0)) return 0; *rc = peerRc; return 1; }
+#else
+extern int posix_spawn(int *pid, const char *path, const void *actions, const void *attr, char *const argv[], char *const envp[]);
+extern int waitpid(int pid, int *status, int options);
+extern int _NSGetExecutablePath(char *buf, uint32_t *size);
+static int peerPid;
+static int peerStart(void)
+{
+    static char path[1024];
+    char *av[] = { path, (char *)"--worker", 0 }, *none[] = { 0 };
+    uint32_t n = sizeof path;
+    return !_NSGetExecutablePath(path, &n) && !posix_spawn(&peerPid, path, 0, 0, av, none);
+}
+static int peerDone(int *rc)
+{
+    int status = 0, r = waitpid(peerPid, &status, 1 /* WNOHANG */);
+    if (!r) return 0;
+    *rc = r == peerPid && !(status & 0x7f) ? status >> 8 & 0xff : 100 + (status & 0x7f);        /* 100 and up: killed by a signal */
+    return 1;
+}
+#endif
+
+#define RING 3000u
+/* every step needs the one before to have left a working channel. Returns whether it still is one. */
+static int engines(const struct bo *sys, int32_t ch, uint32_t s, uint32_t k3d, uint32_t kc, uint32_t kce, int go)
+{
+    static const char *const names[] = { "inline write", "compute", "3D clear", "tiled copy", "tiled layout", "full ring", "two channels", "two programs",
+                                         "new video memory" };
+    uint32_t r, r2 = 0, i, x, y, bad, n = 0;
+    uint64_t t;
+    if (go) {
+        fill(sys, 4096, 30);
+        inlineWrite(SYS_VA + 256, 32, 31);
+        r = run(ch, s, &r2); go = !r && !r2; n++;
+        for (bad = 0, i = 0; i < 1024; i++) bad += sys->cpu[i] != (i >= 64 && i < 96 ? pattern(i - 64, 31) : pattern(i, 30));
+        step(go && !bad, names[0], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+    }
+    if (go && kc != SHADER_CLASS) { skip(names[1], "no program for this compute class"); n++; }
+    else if (go) {
+        uint64_t data = SYS_VA + AT_DATA;
+        for (i = 0; i < sizeof shader_code / 4; i++) sys->cpu[AT_CODE / 4 + i] = shader_code[i];
+        for (i = 0; i < sizeof shader_qmd / 4; i++) sys->cpu[AT_QMD / 4 + i] = shader_qmd[i];
+        for (i = 0; i < 64; i++) sys->cpu[AT_CB0 / 4 + i] = i == 0 ? (uint32_t)data : i == 1 ? (uint32_t)(data >> 32) : 0;
+        for (i = 0; i < SHADER_COUNT + 64; i++) sys->cpu[AT_DATA / 4 + i] = pattern(i, 32);
+        dispatch(SYS_VA + AT_QMD);
+        r = run(ch, s, &r2); go = !r && !r2; n++;
+        for (bad = 0, i = 0; i < SHADER_COUNT + 64; i++)
+            bad += sys->cpu[AT_DATA / 4 + i] != (i < SHADER_COUNT ? pattern(i, 32) * SHADER_MUL + i : pattern(i, 32));
+        step(go && !bad, names[1], "exec 0x%x, wait 0x%x, %u invocations, wrong words %u", r, r2, SHADER_COUNT, bad);
+    }
+    if (go) {       /* 256 x 64 pixels in video memory, a smaller rectangle in it, and the lines below left alone */
+        fill(sys, 131072, 33);
+        copy(SYS_VA, VID_VA, 131072);
+        clear(VID_VA, 1024, 64, 0, 0, 256, 64, 0xc1ea2001);
+        r = run(ch, s, &r2); go = !r && !r2;
+        if (go) { clear(VID_VA, 1024, 64, 33, 9, 97, 23, 0xc1ea2002); copy(VID_VA, SYS_VA + SYS2, 131072); r = run(ch, s, &r2); go = !r && !r2; }
+        for (bad = 0, i = 0; i < 32768; i++) {
+            x = i % 256; y = i / 256;
+            bad += sys->cpu[SYS2 / 4 + i] != (y >= 64 ? pattern(i, 33) : x >= 33 && x < 97 && y >= 9 && y < 23 ? 0xc1ea2002 : 0xc1ea2001);
+        }
+        step(go && !bad, names[2], "exec 0x%x, wait 0x%x, wrong pixels %u", r, r2, bad); n++;
+    }
+    if (go) {       /* 512 bytes by 64 lines */
+        struct bo t2;
+        uint32_t e = boNew(&t2, AGPU_BO_DOMAIN_VRAM, M2), plain = 0, b2 = 0;
+        if (!e) e = bind(AGPU_VM_BIND_OP_MAP, 6, t2.i.handle, TILE_VA, 0, M2);          /* GENERIC_MEMORY on Turing to Blackwell */
+        if (!e) e = bind(AGPU_VM_BIND_OP_MAP, 0, t2.i.handle, RAW_VA, 0, M2);
+        n += 2;
+        if (e) { step(0, names[3], "memory 0x%x", e); skip(names[4], "nothing tiled"); }
+        else {
+            fill(sys, 32768, 34);
+            copyTiled(SYS_VA, TILE_VA, 512, 64, 1);
+            copyTiled(TILE_VA, SYS_VA + SYS2, 512, 64, 0);
+            copy(RAW_VA, SYS_VA + SYS2 + 65536, 32768);
+            r = run(ch, s, &r2); go = !r && !r2;
+            bad = wrongAt(sys, SYS2, 32768, 34);
+            step(go && !bad, names[3], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad);
+            for (i = 0; i < 8192; i++) {
+                b2 += sys->cpu[(SYS2 + 65536 + tiledAt(i * 4 % 512, i / 128, 512)) / 4] != pattern(i, 34);
+                plain += sys->cpu[(SYS2 + 65536) / 4 + i] == pattern(i, 34);
+            }
+            step(go && !b2 && plain < 8192, names[4], "words not where a block has them %u, in line order %u of 8192", b2, plain);
+        }
+        if (go) {
+            bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, TILE_VA, 0, M2); bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, RAW_VA, 0, M2);
+            if (t2.i.handle) in1(AGPU_BO_CLOSE, t2.i.handle);
+        }
+    }
+    if (go) {       /* the ring has 1024 entries, two a submission: EXEC has to wait for room and nothing may be lost */
+        for (i = 0; i < RING; i++) sys->cpu[i] = 0;
+        t = mach_absolute_time();
+        for (i = 0, r = 0; i < RING && !r; i++) { release(SYS_VA + i * 4, i + 1); r = exec(ch, 0, 0, s, ++point); }
+        r2 = r ? r : syncWait(s, point, 10 * SEC, 0); t = mach_absolute_time() - t;
+        go = !r && !r2; n++;
+        for (bad = 0, i = 0; i < RING; i++) bad += sys->cpu[i] != i + 1;
+        step(go && !bad, names[5], "exec 0x%x, wait 0x%x, %u submissions in %llu us, lost %u", r, r2, RING, (unsigned long long)US(t), bad);
+    }
+    if (go) {       /* neither push can end unless the other channel runs too, four times back and forth */
+        uint32_t s2 = syncNew(0), rc;
+        int32_t c2 = channel(k3d, kc, kce, &rc);
+        uint64_t X = SYS_VA + 256, Y = SYS_VA + 512;
+        n++;
+        if (rc || !s2) step(0, names[6], "second channel 0x%x", rc);
+        else {
+            sys->cpu[64] = sys->cpu[128] = 0;
+            for (i = 1; i <= 4; i++) { acquire(X, i); release(Y, i); }
+            r = exec(ch, 0, 0, s, ++point);
+            for (i = 1; i <= 4; i++) { release(X, i); acquire(Y, i); }
+            t = mach_absolute_time();
+            r2 = exec(c2, 0, 0, s2, 1);
+            if (!r && !r2) { r = syncWait(s, point, 5 * SEC, 0); r2 = syncWait(s2, 1, 5 * SEC, 0); }
+            t = mach_absolute_time() - t;
+            go = !r && !r2;
+            step(go && sys->cpu[64] == 4 && sys->cpu[128] == 4, names[6], "0x%x 0x%x, values %u %u, %llu us", r, r2, sys->cpu[64], sys->cpu[128], (unsigned long long)US(t));
+            in1(AGPU_CHANNEL_FREE, (uint64_t)c2);
+        }
+        if (s2) in1(AGPU_SYNC_DESTROY, s2);
+    }
+    if (go) {
+        int rc = -1, late = 0;
+        n++; bad = 0;
+        if (!peerStart()) step(0, names[7], "the second program did not start");
+        else {
+            t = mach_absolute_time();
+            for (i = 0; !peerDone(&rc) && !late; i++) {
+                if (go) go = round_(sys, ch, s, 0x20000000 + i, &bad); else usleep(1000);
+                late = mach_absolute_time() - t > 60 * SEC;
+            }
+            step(go && !bad && !rc, names[7], "the other ended with %d%s, %u rounds here meanwhile, wrong words %u", rc, late ? " (still running after 60 s)" : "", i, bad);
+        }
+    }
+    if (go) {       /* after the other program left its marks in 16 MiB without giving it back, and this one in 16 MiB more */
+        uint32_t found = 0, other = 0, zero = 0;
+        r = marks(sys, ch, s, 8, 1, &zero, &zero, &go); n++;
+        r2 = r ? r : marks(sys, ch, s, 16, 0, &found, &other, &go);
+        step(!r && !r2 && !found, names[8], "0x%x 0x%x, words of old data in 32 MiB %u, words not 0 %u", r, r2, found, other);
+    }
+    for (; n < sizeof names / sizeof names[0]; n++) skip(names[n], "no working channel");
+    return go;
+}
+
+static void gpu(int more, int fault)
 {
     static uint64_t lat[200];
     struct agpu_device_info di;
     struct agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
     struct bo sys, vid;
-    uint32_t cls[256], n, i, r, r2, k3d = 0, kc = 0, kce = 0, s, bad;
-    size_t l = sizeof cls;
-    uint64_t eng = 0x7f, t;
+    uint32_t n, i, r, r2, k3d, kc, kce, s, bad;
+    uint64_t t;
     int32_t ch = -1;
     int pushOn = 0, sysOn = 0, vidOn = 0, sparseOn = 0, chOn = 0, go;
 
@@ -345,14 +646,7 @@ static void gpu(int fault)
     step(!r && di.vendor_id == 0x10de && di.vram_size, "DEVICE_INFO", "0x%x %.64s, %.16s 0x%x, %04x:%04x, VRAM %llu MiB, CPU window %llu MiB, "
          "%u GPC %u TPC", r, di.name, di.chip, di.chipset, di.vendor_id, di.device_id, (unsigned long long)(di.vram_size >> 20),
          (unsigned long long)(di.vram_bar_size >> 20), di.gpc_count, di.tpc_count);
-    asking(AGPU_CLASS_LIST);
-    r = (uint32_t)IOConnectCallMethod(C, AGPU_CLASS_LIST, &eng, 1, 0, 0, 0, 0, cls, &l);
-    n = r ? 0 : (uint32_t)(l / 4);
-    for (i = 0; i < n; i++) {       /* the newest of each kind: 3D xx97, compute xxc0, copy xxb5 */
-        if ((cls[i] & 0xff) == 0x97 && cls[i] > k3d) k3d = cls[i];
-        if ((cls[i] & 0xff) == 0xc0 && cls[i] > kc) kc = cls[i];
-        if ((cls[i] & 0xff) == 0xb5 && cls[i] > kce) kce = cls[i];
-    }
+    r = classes(&k3d, &kc, &kce, &n);
     step(k3d && kc && kce, "CLASS_LIST", "0x%x, %u classes: 3D 0x%x, compute 0x%x, copy 0x%x", r, n, k3d, kc, kce);
 
     r = boNew(&sys, AGPU_BO_DOMAIN_GART, SZ);
@@ -421,7 +715,7 @@ static void gpu(int fault)
     /* an EXEC that waits for a point the CPU signals 20 ms later must not run before it */
     if (go) {
         uint32_t g = syncNew(0);
-        struct later lt = { g, 1, 20000, 0 };
+        struct later lt = { g, 1, 20000, 0, C };
         pthread_t th;
         t = mach_absolute_time();
         pthread_create(&th, 0, signalLater, &lt);
@@ -449,6 +743,8 @@ static void gpu(int fault)
         step(!bad && lat[i / 2] < 800000, "completion event", "%u submissions, failed %u, median %llu us, worst %llu us", i, bad,
              (unsigned long long)US(lat[i / 2]), (unsigned long long)US(lat[i - 1]));
     } else skip("completion event", "no working channel");
+
+    if (more) go = engines(&sys, ch, s, k3d, kc, kce, go && vidOn);
 
     /* not under a push that may still run */
     if (go || !chOn) {
@@ -489,31 +785,41 @@ static void gpu(int fault)
     if (s) in1(AGPU_SYNC_DESTROY, s);
 }
 
-int main(int argc, char **argv)
+static io_object_t service(int *abi, int talk)
 {
     static const char *const names[] = { "NVCleanGPU", "AnathemaNouveauGPU" };
-    int i, only = 0, fault = 0, abi = 0;
-    uint32_t r;
-    uint64_t ver, feat;
     io_object_t svc = 0;
-    CFTypeRef key, num = 0;
-    for (i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--sync")) only = 1;
-        else if (!strcmp(argv[i], "--fault")) fault = 1;
-        else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
-        else { printf("usage: agpu-smoke [--sync] [--fault] [--console]\n"); return 2; }
-    }
-    key = CFStringCreateWithCString(0, AGPU_SERVICE_PROPERTY, kCFStringEncodingUTF8);
+    CFTypeRef key = CFStringCreateWithCString(0, AGPU_SERVICE_PROPERTY, kCFStringEncodingUTF8), num = 0;
+    int i;
+    *abi = 0;
     for (i = 0; i < 2 && !num; i++) {
         if (!(svc = IOServiceGetMatchingService(0, IOServiceMatching(names[i])))) continue;
         num = IORegistryEntryCreateCFProperty(svc, key, 0, 0);
-        printf("%s: %s\n", names[i], num ? "offers the GPU interface" : "there, but without the " AGPU_SERVICE_PROPERTY " property");
+        if (talk) printf("%s: %s\n", names[i], num ? "offers the GPU interface" : "there, but without the " AGPU_SERVICE_PROPERTY " property");
         if (!num) IOObjectRelease(svc);
     }
     CFRelease(key);
-    if (!num) { printf("no GPU with this interface is up\n"); return 2; }
-    CFNumberGetValue(num, kCFNumberSInt32Type, &abi);
+    if (!num) return 0;
+    CFNumberGetValue(num, kCFNumberSInt32Type, abi);
     CFRelease(num);
+    return svc;
+}
+
+int main(int argc, char **argv)
+{
+    int i, only = 0, more = 0, fault = 0, abi = 0;
+    uint32_t r;
+    uint64_t ver, feat;
+    io_object_t svc;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--sync")) only = 1;
+        else if (!strcmp(argv[i], "--engines")) more = 1;
+        else if (!strcmp(argv[i], "--fault")) fault = 1;
+        else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
+        else if (!strcmp(argv[i], "--worker")) return worker();
+        else { printf("usage: agpu-smoke [--sync] [--engines] [--fault] [--console]\n"); return 2; }
+    }
+    if (!(svc = service(&abi, 1))) { printf("no GPU with this interface is up\n"); return 2; }
     r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C);
     IOObjectRelease(svc);
     if (r) { printf("IOServiceOpen: 0x%x\n", r); return 2; }
@@ -523,7 +829,7 @@ int main(int argc, char **argv)
     param(0xfff, &r);
     step(r == R_BADARG, "unknown parameter", "0x%x (want 0x%x)", r, R_BADARG);
     syncs();
-    if (!only) gpu(fault);
+    if (!only) gpu(more, fault);
     say("     -> close");
     r = (uint32_t)IOServiceClose(C);
     step(!r, "close", "0x%x", r);
