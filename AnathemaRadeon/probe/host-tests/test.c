@@ -24,6 +24,14 @@ static const struct ipdef krackan[] = {
 	{34, 0, 3, 3, 1, 0, 0, 1}, {40, 0, 6, 1, 0, 0, 0, 1}, {41, 0, 6, 1, 0, 0, 0, 1}, {4, 0, 14, 0, 0, 1, 2, 1},
 };
 
+// Strix Point (1002:150E, Radeon 880M/890M): GC 11.5.0, DCN 3.5.0, PSP/SMU 14.0.0, SDMA 6.1.0, VCN 4.0.5, VPE 6.1.0,
+// NBIO 7.11.0, MMHUB 3.3.0 (public Linux values; no dump of the laptop's table yet)
+static const struct ipdef strix[] = {
+	{11, 0, 11, 5, 0, 0, 0, 2}, {271, 0, 3, 5, 0, 0, 0, 3}, {255, 0, 14, 0, 0, 0, 0, 2}, {1, 0, 14, 0, 0, 0, 0, 1},
+	{42, 0, 6, 1, 0, 0, 0, 1}, {12, 0, 4, 0, 5 | 0x80, 0, 0, 2}, {21, 0, 6, 1, 0, 0, 0, 1}, {108, 0, 7, 11, 0, 0, 0, 2},
+	{34, 0, 3, 3, 0, 0, 0, 1}, {40, 0, 6, 1, 0, 0, 0, 1}, {41, 0, 6, 1, 0, 0, 0, 1},
+};
+
 // binary_header, ip_discovery_header (version iv, 64-bit bases if wide), one die; returns binary size
 static size_t build(const struct ipdef *ips, int n, int iv, int wide)
 {
@@ -98,6 +106,22 @@ int main(void)
 	for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) { if (!strstr(seen, want[i])) printf("missing %s\n", want[i]); assert(strstr(seen, want[i])); }
 	assert(fw == 13);  // no SMU file: APUs get their SMU firmware from the system BIOS
 	assert(!strstr(seen, "SMU:"));
+
+	// 1b. Strix Point: the twelve files fetch_firmware.py strix pins, plus DMCUB
+	{
+		int ns = (int)(sizeof(strix) / sizeof(strix[0]));
+		build(strix, ns, 4, 0);
+		assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.count == ns);
+		assert(rp_version(&r, 11) == RP_IP_VERSION(11, 5, 0));
+		seen[0] = 0;
+		int fws = rp_firmware(&r, collect, NULL);
+		printf("firmware strix (%d): %s\n", fws, seen);
+		const char *ws[] = { "GC:gc_11_5_0_pfp", "GC:gc_11_5_0_me ", "GC:gc_11_5_0_mec ", "GC:gc_11_5_0_rlc",
+		                     "GC:gc_11_5_0_imu", "GC:gc_11_5_0_mes_2", "GC:gc_11_5_0_mes1", "PSP:psp_14_0_0_toc",
+		                     "PSP:psp_14_0_0_ta", "SDMA:sdma_6_1_0", "VCN:vcn_4_0_5", "VPE:vpe_6_1_0", "DCN:dcn_3_5_dmcub" };
+		for (unsigned i = 0; i < sizeof(ws) / sizeof(ws[0]); i++) { if (!strstr(seen, ws[i])) printf("missing %s\n", ws[i]); assert(strstr(seen, ws[i])); }
+		assert(fws == 13 && !strstr(seen, "SMU:"));
+	}
 
 	// 2. version 3 and 64-bit bases (version 4 flag): base truncated to 30 bits like amdgpu
 	build(krackan, n, 4, 1);

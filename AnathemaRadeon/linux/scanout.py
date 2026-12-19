@@ -28,11 +28,11 @@ MMHUB = [('FB_LOCATION_BASE', 0x09ec), ('FB_LOCATION_TOP', 0x09ed), ('FB_OFFSET'
 def device():
     for d in glob.glob('/sys/bus/pci/devices/*'):
         try:
-            if open(d + '/vendor').read().strip() == '0x1002' and open(d + '/device').read().strip() == '0x1114':
+            if open(d + '/vendor').read().strip() == '0x1002' and open(d + '/device').read().strip() in ('0x1114', '0x150e'):
                 return d
         except OSError:
             pass
-    sys.exit('no 1002:1114 on this machine')
+    sys.exit('no 1002:1114 or 1002:150e on this machine')
 
 
 def bound(dev):
