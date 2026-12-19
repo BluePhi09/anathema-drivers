@@ -155,6 +155,8 @@ int main(void)
     CHECK(sizeof(struct agpu_sync_transfer) == 32 && sizeof(struct agpu_token) == 16);
     CHECK(AGPU_VM_INIT == 0x10 && AGPU_VM_BIND == 0x11 && AGPU_EXEC == 0x12 && AGPU_BO_NEW == 0x40);   /* nouveau's numbers */
     CHECK(AGPU_SYNC_CREATE == 10 && AGPU_SYNC_WAIT == 15);                                             /* anvgpu's */
+    CHECK(AGPU_ABI_VERSION == 0x10001 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
+    CHECK(sizeof(struct agpu_surface_write_fence) == 24 && offsetof(struct agpu_surface_write_fence, sync) == 8);
 
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
     printf("hostcheck: family and register tables, nvc_mock hook, GPU interface layouts ok\n");

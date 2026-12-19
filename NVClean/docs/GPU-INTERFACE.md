@@ -1,4 +1,6 @@
-# The GPU user-client interface (AnathemaGPU), version 1.0
+# The GPU user-client interface (AnathemaGPU), version 1.1
+
+Versions: 1.0 (2026-12-18) the first; 1.1 adds SURFACE_WRITE_FENCE (section 6a), proposed by AnathemaNouveau.
 
 Anathema's NVIDIA drivers share one user-space interface. NVClean implements it on NVIDIA's resource manager (Turing
 and later); AnathemaNouveau implements it on nvkm (Maxwell and Pascal). One Darwin backend for Mesa's NVK drives both,
@@ -72,6 +74,7 @@ sync block.
 | 0x47 | BO_IMPORT | struct in `agpu_token`; struct out `agpu_bo_info` | `PRIME_FD_TO_HANDLE` |
 | 0x48 | BO_FROM_IOSURFACE | struct in `agpu_bo_from_iosurface`; struct out `agpu_bo_info` | (none) |
 | 0x49 | BO_FROM_USER | struct in `agpu_bo_from_user`; struct out `agpu_bo_info` | (none: `VK_EXT_external_memory_host`) |
+| 0x4a | SURFACE_WRITE_FENCE (1.1) | struct in `agpu_surface_write_fence[n]`, 1 <= n <= SYNC_MAX | (none: implicit sync of dma-bufs) |
 | map | CPU mapping | `IOConnectMapMemory64(type = map_handle)`; `kIOMapFixedAddress` for placed maps | `mmap(fd, map_handle)` |
 
 ### GETPARAM
@@ -79,12 +82,16 @@ sync block.
 29:20: TU116 0x168, GB206 0x1b6), GRAPH_UNITS 13 (GPCs 7:0, TPCs 23:8), PTIMER_TIME 14, EXEC_PUSH_MAX 17,
 VRAM_BAR_SIZE 18, VRAM_USED 19, HAS_VMA_TILEMODE 20. Ours from 0x100: ABI_VERSION, FEATURES, DRIVER (1 NVClean,
 2 AnathemaNouveau), VA_KERNEL_START (lowest `kernel_managed_addr` VM_INIT takes), VA_BITS, BIND_ALIGN (4096),
-GPFIFO_ENTRIES, SYNC_MAX (256 waits or signals per call), BIND_OPS_MAX (4096).
+GPFIFO_ENTRIES, SYNC_MAX (256 waits or signals per call), BIND_OPS_MAX (4096); 1.1: SURFACE_FENCE_BUDGET_NS
+(0x109, how long the display waits for a frame's write fences) and SURFACE_FENCE_PENALTY_NS (0x10a, how long a late
+writer is then not waited for).
 
 ### Feature bits (`AGPU_FEATURE_*`)
 SPARSE, ASYNC_BIND, TILED (= HAS_VMA_TILEMODE), COMPRESSION, MAP_FIXED, VRAM_USED, ZCULL, COPY_QUEUE (CE runlist
 channels), VIDEO (NVDEC runlist), SYNC_TIMELINE (always), SYNC_EXPORT, SYNC_TRANSFER, WAIT_SUBMITTED, BO_EXPORT,
-IOSURFACE, USER_MEMORY, EXEC (channels and EXEC work), USER_SUBMIT (reserved: user-mode GPFIFO and doorbell maps).
+IOSURFACE, USER_MEMORY, EXEC (channels and EXEC work), USER_SUBMIT (reserved: user-mode GPFIFO and doorbell maps),
+SURFACE_WRITE_FENCE (1.1, bit 18: whenever this driver's display shows an IOSurface it first waits for its write
+fences).
 
 ## 3. Memory
 
@@ -165,6 +172,27 @@ IOSURFACE, USER_MEMORY, EXEC (channels and EXEC work), USER_SUBMIT (reserved: us
 - Waiters sleep on the completion event; nobody polls in user space. (NVClean 1.0 learns completions from a kernel
   thread that reads each busy channel's completion value every millisecond while work is out; RM's non-stall
   completion event replaces it, with no change here.)
+
+## 6a. Surface write fences (1.1)
+
+The accelerator family waits for a display plane's last-write event before it performs a transaction, but only its
+own channels arm those events, and CoreDisplay passes no fence with a transaction. So the producer tells the kernel
+which GPU work writes which IOSurface: SURFACE_WRITE_FENCE `{surface_id, plane (0), sync}` says the writes are done
+when that sync point is reached (handle 0: forget this connection's fences on the surface). The display takes a
+snapshot of the surface's fences when it is handed a plane and waits for them on its own worker, bounded by
+SURFACE_FENCE_BUDGET_NS; after that the frame is shown as it is and the late writers are not waited for for
+SURFACE_FENCE_PENALTY_NS. Up to 4 writers (sync objects) per surface, a later point on a listed sync replaces the
+earlier one; entries go when reached, cleared, at close, after 5 s, or when the surface ID is reused. Limits: 4096
+surfaces per device, 1024 writer entries per connection (`kIOReturnNoResources`). All entries are checked before any is
+set. The registry (`src/kext/surffence.cpp`, shared with AnathemaNouveau) holds sync references only, never pages, so a
+wrong or hostile entry can delay a frame by one budget at most.
+
+Decisions on the proposal's open points: a separate call rather than an array in EXEC (it also covers writes signalled
+by VM_BIND, SYNC_SIGNAL and imported syncs); budget and penalty readable as parameters; no WAIT_SUBMITTED-style rule
+(a fence may be set before the EXEC that signals it). Where the driver can look IOSurfaces up, the surface must be one
+the caller's task can look up (as BO_FROM_IOSURFACE); otherwise the open rules (root, 88, console user) are the check.
+NVClean sets the bit: its display shows no IOSurface yet, so nothing waits yet, and AnathemaGA on NVClean will read the
+same registry.
 
 ## 7. Errors
 

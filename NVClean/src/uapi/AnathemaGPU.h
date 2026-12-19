@@ -28,7 +28,8 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 0                        /* additions only: selectors, parameters, feature bits, struct tails */
+#define AGPU_ABI_MINOR 1                        /* additions only: selectors, parameters, feature bits, struct tails.
+                                                   1.1: SURFACE_WRITE_FENCE */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
 /* ---- selectors (IOConnectCallMethod) -----------------------------------------------------------------------------
@@ -62,6 +63,7 @@ enum agpu_selector {
     AGPU_BO_IMPORT         = 0x47, /* struct in: agpu_token  struct out: agpu_bo_info       (PRIME_FD_TO_HANDLE) */
     AGPU_BO_FROM_IOSURFACE = 0x48, /* struct in: agpu_bo_from_iosurface  struct out: agpu_bo_info */
     AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
+    AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
     AGPU_SELECTOR_LIMIT    = 0x80
 };
 
@@ -89,6 +91,8 @@ enum agpu_param {
     AGPU_PARAM_GPFIFO_ENTRIES   = 0x106,/* entries of a channel's GPFIFO ring (EXEC waits for room past this) */
     AGPU_PARAM_SYNC_MAX         = 0x107,/* most waits or signals in one EXEC, VM_BIND or SYNC_WAIT (256) */
     AGPU_PARAM_BIND_OPS_MAX     = 0x108,/* most ops in one VM_BIND (4096) */
+    AGPU_PARAM_SURFACE_FENCE_BUDGET_NS  = 0x109, /* 1.1: longest a frame waits for its surface's write fences */
+    AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
 };
 
 enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
@@ -113,6 +117,8 @@ enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
 #define AGPU_FEATURE_USER_MEMORY       (1ull << 15) /* BO_FROM_USER (VK_EXT_external_memory_host) */
 #define AGPU_FEATURE_EXEC              (1ull << 16) /* CHANNEL_ALLOC and EXEC work (graphics/compute/copy) */
 #define AGPU_FEATURE_USER_SUBMIT       (1ull << 17) /* reserved for user-mode submission (GPFIFO + doorbell maps) */
+#define AGPU_FEATURE_SURFACE_WRITE_FENCE (1ull << 18) /* 1.1: SURFACE_WRITE_FENCE: whenever this driver's display shows an
+                                                         IOSurface, it first waits (bounded) for its write fences */
 
 /* ---- device ------------------------------------------------------------------------------------------------------- */
 enum { AGPU_PLATFORM_DISCRETE = 0, AGPU_PLATFORM_IGP = 1, AGPU_PLATFORM_SOC = 2 };
@@ -229,6 +235,19 @@ struct agpu_vm_bind {                           /* drm_nouveau_vm_bind */
     uint64_t wait_ptr;                          /* agpu_sync[wait_count] */
     uint64_t sig_ptr;                           /* agpu_sync[sig_count] */
     uint64_t op_ptr;                            /* agpu_vm_bind_op[op_count] */
+};
+
+/* SURFACE_WRITE_FENCE (1.1, proposed by AnathemaNouveau): the writes a submission makes into an IOSurface are done
+ * when sync reaches its point. The display waits for them, bounded, before it shows the surface. Call it after (or
+ * before) the EXEC, VM_BIND or SYNC_SIGNAL whose signal ends the writes, before the surface is handed to the display.
+ * Entries are all checked first; a failed call changes nothing. Up to 4 writers (sync objects) per surface; a later
+ * point on a listed sync replaces the earlier one. Entries go when reached, cleared (sync.handle 0), at close, or
+ * after 5 s. */
+struct agpu_surface_write_fence {
+    uint32_t surface_id;                        /* IOSurfaceGetID; 0 is refused */
+    uint32_t plane;                             /* 0: the whole surface (the only value 1.1 takes) */
+    struct agpu_sync sync;                      /* BINARY = point 1, TIMELINE = timeline_value (not 0); handle 0:
+                                                   forget this connection's write fences on the surface */
 };
 
 /* ---- channels and submission --------------------------------------------------------------------------------------- */

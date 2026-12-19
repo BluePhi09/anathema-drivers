@@ -16,11 +16,13 @@
 #include <kern/clock.h>
 #include "kext.h"
 #include "gpusync.h"
+#include "surffence.h"
 #include "../accel.h"
 
 
 static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 27.3 KDK");
 
+static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wait per frame (AnathemaNouveau's)
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
 
 static IOReturn toIOReturn(int e)
@@ -171,6 +173,7 @@ class NVCleanGPUClient : public IOUserClient {
     uint32_t nbinds, bindCap;
     uint32_t active;
     volatile bool closing;
+    uint64_t sfrOwner;              // this connection in the surface fence registry
 
     IOReturn dispatch(uint32_t sel, IOExternalMethodArguments *a);
     IOReturn getParam(uint64_t p, uint64_t *v);
@@ -186,6 +189,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn vmBind(const agpu_vm_bind *a);
     IOReturn bindOne(const agpu_vm_bind_op *op);
     IOReturn unmapRange(uint64_t va, uint64_t size);
+    IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
@@ -212,7 +216,7 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess)
         return kIOReturnNotPrivileged;
-    if (!gsync_init() || !pollInit()) return kIOReturnNoMemory;
+    if (!gsync_init() || !sfr_init() || !pollInit()) return kIOReturnNoMemory;
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
     if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) { c->release(); return kIOReturnError; }
@@ -228,6 +232,7 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     if (task) task_reference(task);
     lock = IOLockAlloc();
     if (!lock) return false;
+    sfrOwner = sfr_owner_new();
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
     return nvc_accel_open(&conn) == AGPU_OK;
 }
@@ -236,12 +241,14 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
 {
     switch (p) {
     case AGPU_PARAM_ABI_VERSION: *v = AGPU_ABI_VERSION; return kIOReturnSuccess;
-    case AGPU_PARAM_FEATURES: *v = nvc_accel_features(); return kIOReturnSuccess;
     case AGPU_PARAM_DRIVER: *v = AGPU_DRIVER_NVCLEAN; return kIOReturnSuccess;
     case AGPU_PARAM_EXEC_PUSH_MAX: *v = kPushMax; return kIOReturnSuccess;
     case AGPU_PARAM_SYNC_MAX: *v = kSyncMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_OPS_MAX: *v = kBindOpsMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_ALIGN: *v = 4096; return kIOReturnSuccess;
+    case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
+    case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
+    case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | AGPU_FEATURE_SURFACE_WRITE_FENCE; return kIOReturnSuccess;
     default: return conn ? toIOReturn(nvc_accel_getparam(conn, p, v)) : kIOReturnNoDevice;
     }
 }
@@ -537,6 +544,43 @@ bool NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync 
     return false;
 }
 
+// ---- surface write fences (1.1) --------------------------------------------------------------------------------------
+// NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
+// registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
+IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
+{
+    GSync *refs[kSyncMax];
+    uint32_t i, sets = 0;
+    IOReturn rc = kIOReturnSuccess;
+    for (i = 0; i < n; i++) {
+        uint32_t t = f[i].sync.flags & AGPU_SYNC_TYPE_MASK;
+        if (!f[i].surface_id || f[i].plane || (f[i].sync.flags & ~AGPU_SYNC_TYPE_MASK) ||
+            (t != AGPU_SYNC_BINARY && t != AGPU_SYNC_TIMELINE) || (t == AGPU_SYNC_TIMELINE && f[i].sync.handle && !f[i].sync.timeline_value))
+            return kIOReturnBadArgument;
+        if (f[i].sync.handle) sets++;
+    }
+    // all or nothing: room is checked before anything is set
+    if (sfr_owner_writers(sfrOwner) + sets > kSfrMaxPerOwner || sfr_entries() + sets > kSfrMaxEntries) return kIOReturnNoResources;
+    IOLockLock(lock);
+    for (i = 0; i < n && !rc; i++) {
+        refs[i] = nullptr;
+        if (!f[i].sync.handle) continue;
+        if (!(refs[i] = syncs.get(f[i].sync.handle))) rc = kIOReturnNotFound;
+        else gsync_ref(refs[i]);
+    }
+    IOLockUnlock(lock);
+    if (rc) { while (i--) if (refs[i]) gsync_unref(refs[i]); return rc; }
+    uint64_t now = mk_now_ns();
+    for (i = 0; i < n; i++) {
+        if (!refs[i]) { sfr_clear(sfrOwner, f[i].surface_id); continue; }
+        uint64_t point = (f[i].sync.flags & AGPU_SYNC_TYPE_MASK) == AGPU_SYNC_TIMELINE ? f[i].sync.timeline_value : 1;
+        IOReturn r = sfr_set(sfrOwner, f[i].surface_id, 0, refs[i], point, now);
+        if (r && !rc) rc = r;
+        gsync_unref(refs[i]);
+    }
+    return rc;
+}
+
 // ---- channels and EXEC -------------------------------------------------------------------------------------------------
 IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
 {
@@ -667,7 +711,7 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     if (a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
     // without an RM connection (nvc_mock) only parameters and sync objects
     if (!conn && sel != AGPU_GETPARAM && !(sel >= AGPU_SYNC_CREATE && sel <= AGPU_SYNC_WAIT) &&
-        !(sel >= AGPU_SYNC_TRANSFER && sel <= AGPU_SYNC_IMPORT))
+        !(sel >= AGPU_SYNC_TRANSFER && sel <= AGPU_SYNC_IMPORT) && sel != AGPU_SURFACE_WRITE_FENCE)
         return kIOReturnNoDevice;
 
     switch (sel) {
@@ -779,6 +823,10 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     case AGPU_EXEC:
         if (!fits<agpu_exec>(sinLen)) return kIOReturnBadArgument;
         return exec((const agpu_exec *)sin);
+    case AGPU_SURFACE_WRITE_FENCE:
+        if (!sinLen || sinLen % sizeof(agpu_surface_write_fence) || sinLen / sizeof(agpu_surface_write_fence) > kSyncMax)
+            return kIOReturnBadArgument;
+        return surfaceWriteFence((const agpu_surface_write_fence *)sin, sinLen / sizeof(agpu_surface_write_fence));
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:
@@ -822,6 +870,7 @@ void NVCleanGPUClient::teardown()
         if (!--b.bo->binds && b.bo->closed) boRelease(b.bo);
     }
     for (uint32_t i = 0; i < bos.cap; i++) if (Bo *b = bos.take(i + 1)) boRelease(b);
+    sfr_drop_owner(sfrOwner);
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { nvc_accel_close(conn); conn = nullptr; }
 }
