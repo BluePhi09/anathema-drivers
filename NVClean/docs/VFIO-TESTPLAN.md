@@ -126,7 +126,8 @@ The GPU smoke test is `tools/agpu-smoke.c`, a macOS command-line program over An
 Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options for R5, `--engines` for R6a, `--fault` for R6, `--sync` for what
 works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
 mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps
-have passed on GB206 (R5a) in the version before CPU maps of video memory were removed. `--fault`, `--engines`, "direct map
+have passed on GB206 (R5a) in the version before CPU maps of video memory were removed: seven starts, and `--fault` in one of them
+(a copy from an unmapped address: Xid 31, the waiter released after 30 ms, a new channel worked). `--engines`, "direct map
 refused" and "copied mapping" have run only on the model in `tools/rmmodel.h`.
 
 ### 4.1 R4: what the monitor shows
@@ -224,6 +225,16 @@ Nine steps after the plain copies, on the same channel. Each needs the one befor
 | two channels | two channels wait for each other by semaphore, so both must run | time slicing, or the second channel never scheduled |
 | two programs | a second process with its own connection copies at the same GPU addresses at the same time | address spaces mixed up |
 | new video memory | 32 MiB of new memory after two programs left a mark in 32 MiB; one of them ended without giving it back | RM's scrub on free is off or late |
+
+`--engine NAME` runs one of them alone: `inline`, `compute`, `clear`, `tiled` (both tiled steps), `ring`, `channels`, `programs`,
+`memory` (with the two programs, whose leftovers it looks for). On a card each gets a start of its own, after a plain one.
+
+**When the card refuses a command.** For the first five steps a mistake in our methods is the likeliest failure, and RM answers it by
+killing the channel. The test then opens a new channel ("channel after refusal") and goes on, so one refused command does not fail the
+steps after it. Such a start has failed, but the series may go on if all of this holds: the step is one of those five, the Xid is one
+of 13, 32, 39, 40, 41 or 69 (an error of the command itself), the new channel works, and the guest, the host and the shutdown are
+perfect. Anything else ends the series: wrong data without an Xid, a push that never ends, an MMU fault (31), any other Xid, or
+a second refusal.
 
 With `--sync --engines` (mock card) only the start of the second program is tried.
 

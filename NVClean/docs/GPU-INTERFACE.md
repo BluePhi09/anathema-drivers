@@ -183,6 +183,10 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
 - Waiters sleep on the completion event; nobody polls in user space. (NVClean 1.0 learns completions from a kernel
   thread that reads each busy channel's completion value every millisecond while work is out; RM's non-stall
   completion event replaces it, with no change here.)
+- A RESET does not touch what was submitted before it: an EXEC wait, an EXEC signal or a VM_BIND already accepted keeps the
+  point it was given. Mesa resets a binary semaphore right after the submission that waits for it. NVClean meets this because
+  EXEC and VM_BIND wait in the calling thread; a driver that hands waits to the GPU or to a worker must take the point along.
+  A pending SYNC_TRANSFER is different: resetting its source or destination drops it, so wait before the reset.
 
 ## 6a. Surface write fences (1.1)
 
