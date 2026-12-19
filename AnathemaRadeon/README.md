@@ -50,7 +50,7 @@ takes over user memory or needs a DRM master gets through. It has not run: it co
 test (`tests/gate_rules.c`).
 
 The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `user/build-radv.sh` cross-builds libdrm and RADV
-with the two patches in `user/patches/`. It needs a whole macOS SDK and has not been built yet. `tests/andrm_test.c` runs the
+with the two patches in `user/patches/`. It needs a whole macOS SDK. It builds (LLVM 22, macOS 27.3 SDK) and has never run. `tests/andrm_test.c` runs the
 shim against a fake kernel on the host.
 
 ## Layout
