@@ -13,14 +13,15 @@ continue.
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |
-| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti, display not run |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 ## Before anyone else runs it
 
-**The GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) must not reach another user until the version without CPU
-mappings of video memory has passed `agpu-smoke` on a card: no release, no build handed out, and any pull request that
-contains it must quote this section.** Programs that can open it: root's, WindowServer's and the console user's.
+**No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
+release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
+starts on one RTX 5060 Ti in a VM. Turing's user client has never run. Any pull request that contains the user client must quote
+this section. Programs that can open it: root's, WindowServer's and the console user's.
 
 It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the
 next buffer, maybe another program's:
@@ -30,7 +31,7 @@ next buffer, maybe another program's:
 **Both are closed by the design now: no program gets a CPU mapping of video memory** (interface 1.2, the feature bit VRAM_MAP is
 clear, docs/GPU-INTERFACE.md section 3). What the CPU touches is system memory, whose pages stay a program's own for as long as any
 mapping or copy of it exists. Tested on the build machine (`tools/clientcheck`); the steps "direct map refused", "closed while
-mapped" and "copied mapping" of `agpu-smoke` test it on a card, which has **not been done yet**.
+mapped" and "copied mapping" of `agpu-smoke` test it on a card and passed in all nine starts.
 
 MIT licence. NVIDIA's open kernel modules (620.70.06) and the GSP firmware are fetched and checked at build time,
 never committed.

@@ -303,8 +303,8 @@ tables. The nouveau backend is `nvkmd/nouveau/*` + `src/nouveau/winsys/*`, about
 ## 11. Status in NVClean (branch agent/nvclean-accel)
 
 On a card (GB206, in a VM) the
-smoke test has passed once: buffers, bindings, sparse ranges, a channel, EXEC on the copy engine and the completion event
-(docs/VFIO-TESTPLAN.md). No 3D or compute work has run on a card, and no second channel at the same time. Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
+smoke test passes: buffers, bindings, sparse ranges, a compute program, a 3D clear, tiled copies, a full ring, two channels, two
+programs and the completion event, one short run of each engine test (docs/VFIO-TESTPLAN.md). Nothing has been drawn yet. Done: the user client (all calls above except BO_EXPORT/IMPORT, BO_FROM_IOSURFACE,
 BO_FROM_USER: `kIOReturnUnsupported`, feature bits clear), sync objects with transfer, export/import and
 wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/accel.c`): user-privilege RM client,
 VA space, VRAM and system-memory BOs, CPU maps of system memory, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
@@ -320,7 +320,7 @@ kernel completion release, doorbell.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
 - **CPU writes through BAR1 before a doorbell** need a flush on Hopper and later (RM reads BAR1 or sends a barrier first,
   `kfifoUpdateUsermodeDoorbell`). Without VRAM_MAP there are none: pushes are in system memory. Setting the bit needs it.
-- **1.2 has not run on a card yet.** The run above was 1.1, with CPU maps of video memory.
+- **What ran on a card is 1.2**, build 326bdddb99c2 on GB206. A killed channel and its waiter were seen on the version before it.
 - **Completion**: RM's non-stall event (`NV01_EVENT_KERNEL_CALLBACK_EX`, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD`) wakes the
   completion thread; a 2 ms fallback while work is out.
 - **Channel errors**: the channel's error notifier (status 0xffff, Xid in info32) is read with every completion check;

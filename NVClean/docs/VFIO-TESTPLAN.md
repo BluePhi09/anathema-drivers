@@ -127,8 +127,9 @@ Apple's SDK by `tools/build_smoke.sh` and run in the guest as root: no options f
 works under `nvc_mock=1`. It prints one line per step and exits 1 if any failed. Rehearsed on macOS 27.3 (26C62) with a
 mock card and `nvc_mock=1`: `--sync` passes (10 of 10). Its GPU steps
 have passed on GB206 (R5a) in the version before CPU maps of video memory were removed: seven starts, and `--fault` in one of them
-(a copy from an unmapped address: Xid 31, the waiter released after 30 ms, a new channel worked). `--engines`, "direct map
-refused" and "copied mapping" have run only on the model in `tools/rmmodel.h`.
+(a copy from an unmapped address: Xid 31, the waiter released after 30 ms, a new channel worked). The version without those maps passed nine starts on GB206: a plain one, then each `--engine` test in a start of
+its own, with "direct map refused" and "copied mapping" in every one. Not run on a card: `--fault` on that version, a fault while a
+second program works, and the recovery after a refused command (nothing was refused).
 
 ### 4.1 R4: what the monitor shows
 
