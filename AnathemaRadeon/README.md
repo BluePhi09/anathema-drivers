@@ -49,6 +49,10 @@ stage left graphics and copy rings ready. `xkpi_gate.h` lists the allowed comman
 takes over user memory or needs a DRM master gets through. It has not run: it compiles, and only the rules have a host
 test (`tests/gate_rules.c`).
 
+The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `user/build-radv.sh` cross-builds libdrm and RADV
+with the two patches in `user/patches/`. It needs a whole macOS SDK and has not been built yet. `tests/andrm_test.c` runs the
+shim against a fake kernel on the host.
+
 ## Layout
 
 | Part | What | Licence |
