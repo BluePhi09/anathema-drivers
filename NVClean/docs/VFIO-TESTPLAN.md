@@ -1,12 +1,28 @@
-# NVClean on an RTX PRO 4000 Blackwell passed through to a macOS 27.3 guest
+# NVClean on a Blackwell card passed through to a macOS 27.3 guest
 
-The first real run of NVClean's Blackwell path and of the GPU user client (docs/GPU-INTERFACE.md). The card is an RTX
-PRO 4000 Blackwell (GB203, 24 GB), fitted in the owner's PC next to the host's own RTX 5060 Ti (GB206), which stays
-with the host. **Nothing here runs until the owner has fitted the card.** Same shape as AnathemaNouveau's plan
-(`tools/m27/kext/AnathemaNouveau/docs/TESTPLAN.md` on `agent/nouveau`, section 1), so results compare; what differs
-is listed here. Nothing in this plan has been run.
+The first real run of NVClean's Blackwell path and of the GPU user client (docs/GPU-INTERFACE.md). The card is the
+test PC's RTX 5060 Ti (GB206, 10de:2d04, 16 GB), reserved for VMs with vfio-pci while the host's desktop runs on its
+Intel GPU. The RTX PRO 4000 (GB203, 24 GB) this plan was first written for follows when it can be powered; section 1
+covers fitting it as a second card. Same shape as AnathemaNouveau's plan
+(`tools/m27/kext/AnathemaNouveau/docs/TESTPLAN.md` on `agent/nouveau`, section 1), so results compare.
 
-## 1. Host set-up (owner, once)
+## 0. Results on the RTX 5060 Ti (2026-12-19)
+
+| run | result |
+|---|---|
+| R0 | passed: own IOMMU group (with its root port), vfio-pci on both functions, BAR1 already 256 MiB, resets `flr bus` complete. `PMC_BOOT_42` 0x1b6a1000 (architecture 0x1b, implementation 6 = GB206) |
+| R1 | passed: Debian 13, kernel 6.12, NVIDIA's open modules 620.70.06: 16311 MiB, 12 GiB of VRAM written and computed on without a wrong sampled block, 53.7 C at most. Again after a reset: the driver loads and `nvidia-smi` reads the card |
+| R2-R8 | not run. They need a monitor, or a plug that answers as one, on the card: see 2 |
+
+- **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
+  reads nothing. The VBIOS is readable from a Linux guest through BAR0 at 0x300000 (`NV_PROM_DATA`, 1 MiB, read only);
+  the option ROM inside it is the image chain that starts with code type 0 and ends with the EFI image (code type 3,
+  last-image bit). Given to QEMU with `romfile=`, OVMF loads the card's display driver from it.
+- **No monitor, no boot screen**: with nothing plugged in that driver binds to the card but makes no display, so there
+  is no framebuffer in BAR1, and NVClean leaves the card alone (`nvc_gsponly=1` too).
+- **Link**: the root port counts correctable errors (RxErr, some BadTLP), most of them under load; none uncorrectable.
+
+## 1. Host set-up (once; items 2-4 are for a second card next to the host's own)
 
 1. **Firmware**: IOMMU on, Above 4G Decoding on, CSM off. Kernel command line `amd_iommu=on`/`intel_iommu=on`,
    `iommu=pt`.
@@ -45,12 +61,12 @@ is listed here. Nothing in this plan has been run.
 
 - macOS 27.3 (26C5056a or 26C62, recorded per run), q35, OVMF, 8 GiB, 4 vCPUs. Headless on the host: VNC on localhost
   only, nothing on the owner's desktop.
-- **Boot display: the PRO 4000 itself.** NVClean takes a card only when the boot screen is in that card's BAR1, which
+- **Boot display: the passed-through card itself.** NVClean takes a card only when the boot screen is in that card's BAR1, which
   is also the path a real PC takes. So `-vga none`, no other display device, and the card's ROM exposed
-  (`rombar=1`, or `romfile=pro4000.rom` if the host cannot read it at VM start): OVMF runs the card's EFI GOP and the
+  (`romfile=` with the local dump, section 0; or `rombar=1` where the host can read it): OVMF runs the card's EFI GOP and the
   boot screen, Anathema's loader and macOS's boot framebuffer are on the card. A monitor on one of the card's outputs
-  (DisplayPort first) shows them; the owner reports what it shows. With no monitor attached the GOP may not start:
-  then that run is invalid, not failed.
+  (DisplayPort first) shows them; the owner reports what it shows. With no monitor attached the GOP makes no display
+  (seen, section 0): such a run is invalid, not failed.
 - If OVMF does not run the card's GOP (no EFI image, or it fails), the fallback is a second display device for the
   guest. NVClean then refuses the card ("the boot screen is not in this card's BAR1") and nothing below can run until
   NVClean has a path without a boot screen (as AnathemaNouveau plans).
@@ -83,10 +99,10 @@ NVClean's BAR0 sequence up to `rm_init_adapter` can be diffed against NVIDIA's o
 |---|---|---|---|---|
 | R0 | (host) | 1.1-1.7 | group, binding, 256 MiB BAR1, reset, ROM as described | anything differs: report, do not start a VM |
 | R1 | Debian guest, NVIDIA 620.70.06 | the card and set-up work at all | `nvidia-smi` shows it; console on its output | the card or the set-up is the problem, not NVClean |
-| R2 | `nvc=0`, then no firmware files | probe; `PMC_BOOT_42 0x1b3...: Blackwell GB20x`; the refusal path | desktop on the boot framebuffer; then "firmware ... not found", `result failed`, boot screen kept | a hang or a wrong refusal |
+| R2 | `nvc=0`, then no firmware files | probe; `PMC_BOOT_42 0x1b6...: Blackwell GB20x`; the refusal path | desktop on the boot framebuffer; then "firmware ... not found", `result failed`, boot screen kept | a hang or a wrong refusal |
 | R3 | `nvc_gsponly=1` (files in place) | FSP and GSP boot, BAR1 bind registers at 0xB80F60/64, PRAMIN at 0x10FD40, format-3 page walk, BAR1 test | `result gsp-only`, `BAR1 test: PASSED`, boot screen back | GSP does not boot: R1's trace to compare |
 | R4 | none | the display | `result ok`, native mode on the monitor, desktop | |
-| R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB203, 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART with CPU maps, VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
+| R5 | none, then the GPU smoke test in the guest | the user client: ABI/FEATURES, DEVICE_INFO (GB206, 0x1b6, 16 GB; GB203: 0x1b3), CLASS_LIST (0xce97, 0xcec0, 0xcab5), BO_NEW VRAM and GART with CPU maps, VM_BIND map/unmap and sparse, CHANNEL_ALLOC, EXEC of a push that writes a value, a timeline signal reached, SYNC_WAIT woken by the completion event (not by the 2 ms fallback: the test times it) | each step passes, values read back | a step fails: the record and the kernel log name the RM call and status |
 | R6 | as R5, with a push that faults (bad VA) | channel errors | EXEC afterwards returns kIOReturnNoDevice; the record has the Xid; the guest and the desktop stay up | the guest hangs or panics |
 | R7 | 10 runs of R4+R5 with a reset between (FLR, then one series with a bus reset) | repeatability | 10/10 | a run that needs a host reboot |
 | R8 | `nvc_stop=N` at a few display steps, `nvc_timeout` short | the undo paths on real silicon | boot screen back, guest up, record says why | a hang |
