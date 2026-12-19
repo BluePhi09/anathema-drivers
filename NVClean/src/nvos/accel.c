@@ -97,7 +97,8 @@ struct nvc_accel_chan {
     NvU8 *cpu;                          /* kernel mapping of the block */
     NvU64 gpu;                          /* its GPU VA */
     NvU32 put;                          /* next GPFIFO entry */
-    NvU64 seq;                          /* last completion value pushed */
+    NvU64 seq;                          /* last completion value pushed; stored before the doorbell rings */
+    NvU64 done;                         /* 32-bit releases: the last one read that made sense */
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
@@ -945,15 +946,24 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     mk_free(ch, sizeof(*ch));
 }
 
-/* 64-bit releases are read as they are; 32-bit ones are widened against the last value pushed (never more than 2^31
- * submissions outstanding: the ring holds 1024) */
+/* 64-bit releases are read as they are. A 32-bit one says how far it is behind the last value pushed: less than SLOTS
+ * (nvc_accel_chan_room), also where the low half wraps. The completion thread calls this without the channel's lock, so
+ * the card's value is read first: its submission was in ch->seq before the doorbell rang, and what is read after it is
+ * not older. A value that still makes no sense, newer than anything pushed or too old, counts as nothing new. It must
+ * never be widened to a huge one: every later fence of the channel would signal at once (seen on a GB206: a copy was
+ * "done" while its data was still on the way). */
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
 {
-    NvU64 v;
+    NvU64 seq, done;
+    NvU32 sem, behind;
     if (nvc_r->sem64) return *(volatile NvU64 *)(ch->cpu + CHAN_SEM);
-    v = (ch->seq & ~0xffffffffULL) | *(volatile NvU32 *)(ch->cpu + CHAN_SEM);
-    if (v > ch->seq) v -= 1ULL << 32;
-    return v;
+    done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
+    sem = __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
+    seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE);
+    behind = (NvU32)seq - sem;
+    if (behind >= SLOTS || behind > seq || seq - behind <= done) return done;
+    __atomic_store_n(&ch->done, seq - behind, __ATOMIC_RELAXED);
+    return seq - behind;
 }
 
 /* How far the GPU has read the ring. Blackwell's USERD has no GP_GET (Nvca6fControl): there everything up to the last
@@ -1014,11 +1024,11 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     k[w++] = 0;
     gpEntry(ch, ch->gpu + CHAN_SLOTS + slot * SLOT_SIZE, w * 4, 0);
     ch->endPut[slot] = (NvU16)ch->put;
+    __atomic_store_n(&ch->seq, s, __ATOMIC_RELEASE);        /* before the card can finish it: nvc_accel_chan_completed */
     __asm__ volatile("mfence" ::: "memory");
     *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_PUT) = ch->put;
     __asm__ volatile("mfence" ::: "memory");
     *doorbell = ch->token;
-    ch->seq = s;
     *seq = s;
     return AGPU_OK;
 }
