@@ -1,0 +1,264 @@
+/* SPDX-License-Identifier: MIT */
+/* What a stage past discovery puts around amdgpu, without changing its files (build.py RENAMES lets single callers reach the
+ * wrappers below; the IP blocks are wrapped through their function tables at the stage gate):
+ *  - every step and every register access is logged before it happens (radeontrace=0: steps only);
+ *  - three things amdgpu takes for granted because Linux never runs it with these blocks masked off:
+ *      firmware.fw_size 0: amdgpu_ucode_create_bo gets no buffer and fails the whole init with -ENOMEM;
+ *      mman.buffer_funcs_ring NULL without SDMA: amdgpu_device_ip_init reads ->sched.ready through it;
+ *      gmc_v11_0_late_init writes GFXHUB (GC) registers, though nothing has powered GC up: such accesses are refused. */
+#include "amdgpu.h"
+#include "amdgpu_ring.h"
+#include "amdgpu_ttm.h"
+#include "amdgpu_ucode.h"
+#include "amdgpu_doorbell.h"
+#include "amd_shared.h"
+#include "soc15_common.h"
+#include "xb/xb.h"
+#include "lkpi/xkpi_steps.h"
+
+/* ---- registers ---- */
+
+uint32_t xkpi_real_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags);
+void xkpi_real_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t acc_flags);
+
+enum { TRACE_LINES = 4000 };
+static int trace, lines, refuse_gc, refused;
+static uint32_t gc_base[2];
+static uint32_t last_reg = ~0u, last_val;
+static unsigned int repeats;
+
+/* GC's two low register segments (GFXHUB, CP, GRBM, SDMA), dword offsets; no other block of the stage lies in them */
+static bool
+in_gc(uint32_t reg)
+{
+	return ((reg >= gc_base[0] && reg < gc_base[0] + 0x2000) || (reg >= gc_base[1] && reg < gc_base[1] + 0x5000));
+}
+
+static bool
+gc_refused(const char *what, uint32_t reg)
+{
+	if (!refuse_gc || !in_gc(reg))
+		return (false);
+	if (refused++ < 4)
+		printf("AnathemaRadeon: reg %s %#x refused: GC is not up in this stage\n", what, reg);
+	return (true);
+}
+
+static bool
+traced(void)
+{
+	if (!trace)
+		return (false);
+	if (lines++ < TRACE_LINES)
+		return (true);
+	printf("AnathemaRadeon: register trace ends after %d lines\n", TRACE_LINES);
+	trace = 0;
+	return (false);
+}
+
+static void
+flush_repeats(void)
+{
+	if (repeats != 0)
+		printf("AnathemaRadeon: reg R %#x same value %u more times\n", last_reg, repeats);
+	repeats = 0;
+}
+
+uint32_t
+amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags)
+{
+	uint32_t v;
+	bool again;
+
+	if (gc_refused("R", reg))
+		return (0);
+	if (!trace)
+		return (xkpi_real_rreg(adev, reg, acc_flags));
+	again = reg == last_reg;	/* a poll: only its changes are worth a line */
+	if (!again) {
+		flush_repeats();
+		if (traced())
+			printf("AnathemaRadeon: reg R %#x\n", reg);
+	}
+	v = xkpi_real_rreg(adev, reg, acc_flags);
+	if (again && v == last_val)
+		repeats++;
+	else if (traced())
+		printf("AnathemaRadeon: reg R %#x = %#x\n", reg, v);
+	last_reg = reg;
+	last_val = v;
+	return (v);
+}
+
+void
+amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t acc_flags)
+{
+	if (gc_refused("W", reg))
+		return;
+	if (trace) {
+		flush_repeats();
+		last_reg = ~0u;
+		if (traced())
+			printf("AnathemaRadeon: reg W %#x = %#x\n", reg, v);
+	}
+	xkpi_real_wreg(adev, reg, v, acc_flags);
+}
+
+/* ---- single calls inside amdgpu (build.py RENAMES) ---- */
+
+#define STEP_INT(fn, step)				\
+int xkpi_s_##fn(struct amdgpu_device *adev);		\
+int xkpi_s_##fn(struct amdgpu_device *adev)		\
+{							\
+	int r;						\
+							\
+	xkpi_step(step);				\
+	r = fn(adev);					\
+	if (r != 0 && xkpi_steps_on())			\
+		printf("AnathemaRadeon: step %s returned %d\n", step, r); \
+	return (r);					\
+}
+
+STEP_INT(amdgpu_bo_init, "bo-init")
+STEP_INT(amdgpu_vram_mgr_init, "vram-mgr")
+STEP_INT(amdgpu_doorbell_create_kernel_doorbells, "doorbells")
+STEP_INT(amdgpu_gart_table_vram_alloc, "gart-table")
+STEP_INT(amdgpu_ib_pool_init, "ib-pool")
+STEP_INT(amdgpu_ucode_create_bo, "fw-buffer")
+
+int xkpi_s_amdgpu_gtt_mgr_init(struct amdgpu_device *adev, uint64_t gtt_size);
+int
+xkpi_s_amdgpu_gtt_mgr_init(struct amdgpu_device *adev, uint64_t gtt_size)
+{
+	xkpi_step("gtt-mgr");
+	return (amdgpu_gtt_mgr_init(adev, gtt_size));
+}
+
+void xkpi_s_amdgpu_fence_driver_hw_init(struct amdgpu_device *adev);
+void
+xkpi_s_amdgpu_fence_driver_hw_init(struct amdgpu_device *adev)
+{
+	xkpi_step("fences");
+	amdgpu_fence_driver_hw_init(adev);
+}
+
+/* ---- the IP blocks' own functions ---- */
+
+static const struct amd_ip_funcs *real[AMDGPU_MAX_IP_NUM];
+static struct amd_ip_funcs funcs[AMDGPU_MAX_IP_NUM];
+static char version_mem[AMDGPU_MAX_IP_NUM][sizeof(struct amdgpu_ip_block_version)] __aligned(8);
+
+static const char *
+short_name(enum amd_ip_block_type t)
+{
+	switch (t) {
+	case AMD_IP_BLOCK_TYPE_COMMON: return ("common");
+	case AMD_IP_BLOCK_TYPE_GMC: return ("gmc");
+	case AMD_IP_BLOCK_TYPE_IH: return ("ih");
+	case AMD_IP_BLOCK_TYPE_PSP: return ("psp");
+	case AMD_IP_BLOCK_TYPE_SMC: return ("smu");
+	case AMD_IP_BLOCK_TYPE_GFX: return ("gfx");
+	case AMD_IP_BLOCK_TYPE_MES: return ("mes");
+	case AMD_IP_BLOCK_TYPE_SDMA: return ("sdma");
+	default: return ("other");
+	}
+}
+
+static const struct amd_ip_funcs *
+enter(struct amdgpu_ip_block *b, const char *what)
+{
+	char name[24];
+
+	snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
+	xkpi_step(name);
+	return (real[b - b->adev->ip_blocks]);
+}
+
+static int
+leave(struct amdgpu_ip_block *b, const char *what, int r)
+{
+	if (xkpi_steps_on())
+		printf("AnathemaRadeon: %s-%s done: %d\n", short_name(b->version->type), what, r);
+	return (r);
+}
+
+#define WRAP(field, what)				\
+static int w_##field(struct amdgpu_ip_block *b) { return (leave(b, what, enter(b, what)->field(b))); }
+WRAP(sw_init, "sw")
+WRAP(hw_init, "hw")
+WRAP(late_init, "late")
+WRAP(hw_fini, "hw-fini")
+WRAP(sw_fini, "sw-fini")
+
+static int
+w_cg(struct amdgpu_ip_block *b, enum amd_clockgating_state s)
+{
+	return (leave(b, "cg", enter(b, "cg")->set_clockgating_state(b, s)));
+}
+
+static int
+w_pg(struct amdgpu_ip_block *b, enum amd_powergating_state s)
+{
+	return (leave(b, "pg", enter(b, "pg")->set_powergating_state(b, s)));
+}
+
+/* at the stage gate: after discovery and every early_init, before the first sw_init. has_gfx, has_sdma: in the stage's mask */
+int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
+int
+xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma)
+{
+	static struct amdgpu_ring no_ring;	/* sched.ready false: "no SDMA yet", as before SDMA's hw_init on Linux */
+	char arg[4];
+	int i;
+
+	if (!has_gfx) {
+		if (adev->reg_offset[GC_HWIP][0] == NULL) {
+			printf("AnathemaRadeon: GC's registers are not known, refusing the stage\n");
+			return (0);
+		}
+		gc_base[0] = adev->reg_offset[GC_HWIP][0][0];
+		gc_base[1] = adev->reg_offset[GC_HWIP][0][1];
+		refuse_gc = 1;
+		printf("AnathemaRadeon: GC registers refused: %#x-%#x, %#x-%#x\n", gc_base[0], gc_base[0] + 0x1fff, gc_base[1],
+		    gc_base[1] + 0x4fff);
+		if (adev->firmware.fw_size == 0) {
+			adev->firmware.fw_size = PAGE_SIZE;
+			printf("AnathemaRadeon: no firmware in this stage: a one-page firmware buffer instead of none\n");
+		}
+	}
+	if (!has_sdma && adev->mman.buffer_funcs_ring == NULL)
+		adev->mman.buffer_funcs_ring = &no_ring;
+	for (i = 0; i < adev->num_ip_blocks; i++) {
+		const struct amdgpu_ip_block_version *v = adev->ip_blocks[i].version;
+		struct amdgpu_ip_block_version nv = { v->type, v->major, v->minor, v->rev, &funcs[i] };
+
+		if (!adev->ip_blocks[i].status.valid)
+			continue;
+		real[i] = v->funcs;
+		funcs[i] = *v->funcs;
+#define PUT(f, w) if (funcs[i].f != NULL) funcs[i].f = w
+		PUT(sw_init, w_sw_init);
+		PUT(hw_init, w_hw_init);
+		PUT(late_init, w_late_init);
+		PUT(hw_fini, w_hw_fini);
+		PUT(sw_fini, w_sw_fini);
+		PUT(set_clockgating_state, w_cg);
+		PUT(set_powergating_state, w_pg);
+#undef PUT
+		memcpy(version_mem[i], &nv, sizeof(nv));
+		adev->ip_blocks[i].version = (const struct amdgpu_ip_block_version *)version_mem[i];
+	}
+	trace = !(xb_boot_arg("radeontrace", arg, sizeof(arg)) > 0 && arg[0] == '0');
+	return (1);
+}
+
+void xkpi_trace_end(void);
+void
+xkpi_trace_end(void)
+{
+	if (trace)
+		flush_repeats();
+	if (refused != 0)
+		printf("AnathemaRadeon: %d GC register accesses refused\n", refused);
+	trace = 0;	/* refuse_gc stays: amdgpu is still loaded */
+}

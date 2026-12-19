@@ -72,6 +72,7 @@ void xb_iounmap(void *handle);
 
 /* log and panic */
 void xb_log(const char *text, size_t len);	/* raw text, as printed */
+void xb_log_durable(int on);	/* on: every xb_log is written back to RAM, so a machine reset does not lose it */
 void xb_panic(const char *text) __attribute__((noreturn));
 int xb_boot_arg(const char *name, char *buffer, size_t len);	/* length, -1 when absent */
 void xb_backtrace(void);

@@ -4,6 +4,7 @@
  * finds the matching id_table entry and calls probe. BARs, interrupts (MSI preferred, handler in a thread),
  * ioremap, the ROM, ACPI tables and firmware go to the XNU bridge. */
 #include "xkpi.h"
+#include "xkpi_steps.h"
 #include <sys/bus.h>
 #include <sys/firmware.h>
 #include <dev/pci/pcivar.h>
@@ -341,10 +342,12 @@ lkpi_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler, ir
 	the_irq.handler = handler;
 	the_irq.thread_handler = thread_handler;
 	the_irq.arg = arg;
+	xkpi_step("irq-request");
 	the_irq.xb = xb_irq_register(the_dev->xb, irq_thread, &the_irq, &msi);
 	if (the_irq.xb == NULL)
 		return (-ENXIO);
 	printf("xkpi: irq %u for %s: %s\n", irq, name, msi ? "MSI" : "pin");
+	xkpi_step("irq-enable");
 	xb_irq_enable(the_irq.xb);
 	the_irq.enabled = 1;
 	return (0);
@@ -392,12 +395,18 @@ _ioremap_attr(vm_paddr_t phys_addr, unsigned long size, int attr)
 {
 	struct iomapping *m;
 	int cache = attr == VM_MEMATTR_WRITE_COMBINING ? 1 : attr == VM_MEMATTR_WRITE_BACK ? 2 : 0;
+	int vram;
 
 	/* an absent BAR (address or length 0) is no mapping, not physical page 0 */
 	if (phys_addr == 0 || size == 0) {
 		printf("xkpi: ioremap %#jx+%#lx refused\n", (uintmax_t)phys_addr, size);
 		return (NULL);
 	}
+	vram = cache == 1 && size >= (16UL << 20);
+	if (xkpi_steps_on())
+		printf("xkpi: ioremap %#jx+%#lx cache %d\n", (uintmax_t)phys_addr, size, cache);
+	if (vram)
+		xkpi_step("vram-map");
 	m = malloc(sizeof(*m), M_XKPI_PCI, M_WAITOK);
 	m->va = xb_iomap(phys_addr, size, cache, &m->handle);
 	if (m->va == NULL) {
@@ -409,6 +418,8 @@ _ioremap_attr(vm_paddr_t phys_addr, unsigned long size, int attr)
 	m->next = iomaps;
 	iomaps = m;
 	mtx_unlock(&iomaps_lock);
+	if (vram)
+		xkpi_step("vram-mapped");
 	return (m->va);
 }
 
