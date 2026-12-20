@@ -50,6 +50,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
                                      NvU64 *pte_array, void **priv_data)
 {
     nvc_alloc *a;
+    mk_dma *whole = NULL;
     NvU64 i, chunk_pages;
     unsigned bits = (nv && nvc_the_dev && nvc_the_dev->dma_bits) ? nvc_the_dev->dma_bits : 64;
 
@@ -65,14 +66,29 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     if (contiguous) chunk_pages = page_count;
     else if (page_size > 4096) chunk_pages = page_size / 4096;
     else chunk_pages = page_count;
+    /* RM maps its large buffers as a whole (the GSP firmware: about 13,700 pages). Across chunks that is a second
+     * mapping of every page, and each takes an entry from a reserve of the kernel that holds about 4,000 on a machine
+     * with 4 GB and is refilled by a thread: when that thread does not get to run in time, the kernel panics ("Mapping
+     * alias chain exhaustion", seen once, on a busy host). One contiguous buffer has its own mapping of everything.
+     * Where there is none, or not aligned for RM's big pages, the chunks as before. */
+    if (!contiguous && page_size > 4096 && page_count >= 1024) {
+        mk_dma *one = mk_dma_alloc((NvU64)page_count * 4096, 1, mk_cache_of(cache_type), bits);
+        if (one && !(mk_dma_page(one, 0) & (page_size - 1))) {
+            whole = one;
+            chunk_pages = page_count;
+        } else {
+            if (one) mk_dma_free(one);
+            mk_log("system memory: no contiguous buffer of %u pages: in pieces", page_count);
+        }
+    }
     a->chunk_pages = chunk_pages;
     a->nchunks = (page_count + chunk_pages - 1) / chunk_pages;
     a->chunks = mk_alloc(a->nchunks * sizeof(mk_dma *));
-    if (!a->chunks) { alloc_free(a); return NV_ERR_NO_MEMORY; }
+    if (!a->chunks) { if (whole) mk_dma_free(whole); alloc_free(a); return NV_ERR_NO_MEMORY; }
     for (i = 0; i < a->nchunks; i++) {
         NvU64 n = (i == a->nchunks - 1) ? page_count - i * chunk_pages : chunk_pages, j;
         int contig_chunk = contiguous || page_size > 4096;
-        a->chunks[i] = mk_dma_alloc(n * 4096, contig_chunk, mk_cache_of(cache_type), bits);
+        a->chunks[i] = whole ? whole : mk_dma_alloc(n * 4096, contig_chunk, mk_cache_of(cache_type), bits);
         if (!a->chunks[i]) {
             mk_log("NVRM: system memory: %u pages (%s, chunk %llu) failed", page_count,
                    contiguous ? "contiguous" : "scattered", (unsigned long long)chunk_pages);
