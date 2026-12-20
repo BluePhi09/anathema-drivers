@@ -63,6 +63,46 @@ uint32_t edidModes(const uint8_t *e, uint32_t len, FBMode *out, uint32_t max, FB
 	return n;
 }
 
+// An EDID of our own for a screen only the firmware knows: its one timing and its size in millimetres, no maker's
+// name and no serial number. macOS works out from the size how dense the panel is, and offers the sharp double-density
+// (HiDPI) sizes for a dense one.
+bool edidMake(const FBMode &m, uint32_t mmW, uint32_t mmH, uint8_t *e)
+{
+	const uint32_t clk = m.pclkKHz / 10;
+	if (!clk || clk > 0xffff || m.hActive > 4095 || m.vActive > 4095 || m.hBlank > 4095 || m.vBlank > 4095 ||
+	    m.hSyncOff > 1023 || m.hSyncW > 1023 || m.vSyncOff > 63 || m.vSyncW > 63 || !mmW || !mmH || mmW > 4095 || mmH > 4095)
+		return false;
+	static const uint8_t head[54] = {
+		0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0,
+		0x05, 0xc1, 0x01, 0x00, 0, 0, 0, 0,      // maker "ANA", product 1, no serial number
+		0, 36, 1, 4,                             // 2026, EDID 1.4
+		0xa5, 0, 0, 0x78, 0x02,                  // digital, 8 bits a colour, DisplayPort; size below; gamma 2.2; preferred timing
+		0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54,      // sRGB
+		0, 0, 0,
+		1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	};
+	for (int i = 0; i < 128; i++) e[i] = i < 54 ? head[i] : 0;
+	e[21] = (uint8_t)((mmW + 5) / 10 > 255 ? 0 : (mmW + 5) / 10);
+	e[22] = (uint8_t)((mmH + 5) / 10 > 255 ? 0 : (mmH + 5) / 10);
+	uint8_t *d = e + 54;
+	d[0] = (uint8_t)clk; d[1] = (uint8_t)(clk >> 8);
+	d[2] = (uint8_t)m.hActive; d[3] = (uint8_t)m.hBlank; d[4] = (uint8_t)((m.hActive >> 8) << 4 | m.hBlank >> 8);
+	d[5] = (uint8_t)m.vActive; d[6] = (uint8_t)m.vBlank; d[7] = (uint8_t)((m.vActive >> 8) << 4 | m.vBlank >> 8);
+	d[8] = (uint8_t)m.hSyncOff; d[9] = (uint8_t)m.hSyncW;
+	d[10] = (uint8_t)((m.vSyncOff & 15) << 4 | (m.vSyncW & 15));
+	d[11] = (uint8_t)((m.hSyncOff >> 8) << 6 | (m.hSyncW >> 8) << 4 | (m.vSyncOff >> 4) << 2 | m.vSyncW >> 4);
+	d[12] = (uint8_t)mmW; d[13] = (uint8_t)mmH; d[14] = (uint8_t)((mmW >> 8) << 4 | mmH >> 8);
+	d[17] = 0x18 | (m.vSyncPos ? 4 : 0) | (m.hSyncPos ? 2 : 0);
+	static const char name[13] = {'B','u','i','l','t','-','i','n',' ','L','C','D','\n'};
+	e[75] = 0xfc;                                // 72..: the name
+	for (int i = 0; i < 13; i++) e[77 + i] = (uint8_t)name[i];
+	e[93] = e[111] = 0x10;                       // 90.., 108..: unused
+	uint8_t sum = 0;
+	for (int i = 0; i < 127; i++) sum += e[i];
+	e[127] = (uint8_t)-sum;
+	return true;
+}
+
 static bool haveSize(FBHW *h, uint32_t w, uint32_t hh)
 {
 	for (uint32_t i = 0; i < h->modeCount; i++)
