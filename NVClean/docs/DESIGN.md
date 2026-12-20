@@ -207,4 +207,11 @@ undoing, interrupts, work items, timers. Interrupt handlers of the kernel itself
 - One path could need more than that: NVIDIA's code finding the card gone from the bus in the middle of a deep display call,
   and then telling every channel. Added up from the compiled frames it takes about 7.3 KB. It has never been seen.
 - Below 4 KB nothing is sent to the kernel's log, which alone needs about 3 KB. The record still gets the line.
-- xnu has a boot argument for larger stacks, `kernel_stack_pages=8` (32 KiB for every kernel thread).
+- xnu has a boot argument for larger stacks, `kernel_stack_pages=8` (32 KiB for every kernel thread). In QEMU it booted to the
+  login screen and left 27088 bytes of the display start's stack unused instead of about 10800. Not tried on the PC.
+
+## A panic that does not restart
+
+After a panic macOS writes a stackshot to the disk by polling, before it lets our handler draw the whole text and restart. In
+QEMU that write sometimes never came back: only the two yellow lines show, and the machine stays there. `debug=0x20014e` instead of
+`debug=0x14e` (xnu's `DB_DISABLE_STACKSHOT_TO_DISK`) leaves the write out. The price is that no panic report is saved to disk.

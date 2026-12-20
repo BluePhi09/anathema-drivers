@@ -69,11 +69,11 @@ What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds
   our handler saw to its end shows as `CF9=E, as our panic handler does`, any other panic or restart as another kind of software reset.
 
 A second file, `/private/var/db/nvclean.history`, has one line for each boot with the driver, oldest first, the last
-100 boots, at most 20 KB:
+100 boots, at most 20 KB. It has the build, the date (UTC), the result, the time until the picture was lit, the mode, the
+time spent waiting for the log, the last stage, and why the PC restarted before this boot. A line from a QEMU test:
 
 ```
-build        date (UTC)          result   time until lit, mode, time spent waiting for the record | last stage | restart before
-8487728b4d03 2026-12-18 09:12:44 ok       lit 15.031 s  1920x1080@143.981      log  1234 ms | display up | before: CF9=6
+0e0c324b516e 2026-12-20 17:49:17 ok       lit 15.748 s  1920x1080@60.000       log   120 ms | display up | before: no reason given
 ```
 
 The line is written as `running` before the card is touched and rewritten at every stage. The next boot turns a `running`

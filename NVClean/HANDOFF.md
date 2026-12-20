@@ -45,6 +45,15 @@ Photos show the desktop, Dock, Terminal, and System Settings > Displays with "Od
 
 There is **no graphics acceleration**. WindowServer draws in software.
 
+### Since then (20 December 2026, QEMU only)
+
+The current sources are a later build than `8487728b4d03` and have **not run on a real card yet**. New: a boot history
+(`/private/var/db/nvclean.history`), no more waiting for a disk that is too slow, a faster start without waiting for the log
+(`nvc_sync=0`), fixes for the order of the GPU start and the window server's open, a safe order for ending a failed start, and
+stack numbers for every kind of thread. All QEMU tests listed above as not repeated have passed, on `8487728b4d03` and on the
+new sources, with 1, 4 and 12 threads. [docs/DISPLAY-CHANGES.md](docs/DISPLAY-CHANGES.md) is a design for hot-plug, mode
+changes, sleep and wake.
+
 ## What you need
 
 | You have | You can |
@@ -107,6 +116,7 @@ The equivalent on today's `main` should be:
 4. Read the record afterwards, also after a crash:
 
 ```
+cat /private/var/db/nvclean.history
 grep -E "^(build|result|stage)|display" /private/var/db/nvclean.state
 tail -40 /private/var/db/nvclean.state
 ```
@@ -162,6 +172,6 @@ claims one and Metal can't create a device.
 - The driver runs NVIDIA's signed firmware on the card, and the card can read and write system memory. The tested boot
   line has `dart=0`, so no IOMMU limits it.
 - The kext is linked into the collection, so macOS checks no signature on it, as with every Anathema kext.
-- It writes one text file as the kernel, `/private/var/db/nvclean.state`, readable by every user. It holds PCI
-  addresses, register values and kernel addresses. Read it before you post it.
+- It writes text files as the kernel, `/private/var/db/nvclean.state`, `nvclean.prev.state` and `nvclean.history`, readable
+  by every user. The first two hold PCI addresses, register values and kernel addresses. Read it before you post it.
 - It relaxes no signature, entitlement, sandbox or quarantine check.
