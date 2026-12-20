@@ -74,6 +74,20 @@ Copy them once, after a normal boot (Apple's boot framebuffer works without the 
 them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED="gsp_ga10x.bin ucodes_ga10x.bin"
 ./build.sh` would embed them instead, for a collection that has the room.
 
+### A disk for the desktop on the card (experimental, `nvc_pipe=1`)
+
+What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
+
+| What | Where, owner and mode |
+|---|---|
+| both firmware files of the card's generation (above) | `/private/var/db/nvclean/`, root:wheel, 644; the kernel reads them, and without them the card is not started |
+| the Vulkan loader and NVK with its ICD file | `/Library/Anathema/Vulkan/`, root:wheel, readable by `_windowserver` |
+| the Metal layer, `AnathemaMetal.bundle` | `/System/Library/Extensions/` |
+| the CoreDisplay vendor patch | in the shared cache, which is signed again ad hoc and **no longer carries Apple's signature**: a relaxed check, only for test disks |
+
+Boot arguments: `nvc_pipe=1 anametal=1 anaiop=1 kernel_stack_pages=8`; AnathemaAccel has to be in the kext collection.
+The mock card needs no firmware files, so a run on the mock does not notice when they are missing.
+
 ## Boot arguments
 
 | | |
