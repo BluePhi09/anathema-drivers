@@ -48,6 +48,11 @@ static inline int rbl_probe(const AuxIo *io, EdpPanel *p, RblLog log) {
         "mode %02x level %u\n", p->inst, p->dpcd_rev, p->edp_rev, p->edp_cap, p->adj_cap, p->caps.aux_set,
         p->caps.two_bytes ? 2 : 1, p->control, p->mode, p->level);
     rbl_dump(io, p->inst, 0x000, log);
+    rbl_dump(io, p->inst, 0x010, log);  /* the link rates it takes */
+    rbl_dump(io, p->inst, 0x060, log);  /* stream compression it can do */
+    rbl_dump(io, p->inst, 0x100, log);  /* the link as the firmware set it: rate, lanes, variable refresh (107) */
+    rbl_dump(io, p->inst, 0x110, log);
+    rbl_dump(io, p->inst, 0x160, log);  /* stream compression in use */
     rbl_dump(io, p->inst, 0x320, log);
     rbl_dump(io, p->inst, 0x700, log);
     rbl_dump(io, p->inst, 0x710, log);

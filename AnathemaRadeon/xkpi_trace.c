@@ -15,6 +15,8 @@
 #include "soc15_common.h"
 #include "gc/gc_11_5_0_offset.h"
 #include "mp/mp_14_0_0_offset.h"
+#include "vcn/vcn_4_0_5_offset.h"
+#include "amdgpu_smu.h"
 #include "xb/xb.h"
 #include "lkpi/xkpi_steps.h"
 
@@ -247,10 +249,56 @@ leave(struct amdgpu_ip_block *b, const char *what, int r)
 	return (r);
 }
 
+/* The video block has to be powered before its registers are touched. amdgpu asks the SMU for that through
+ * smu_dpm_set_vcn_enable, which does nothing when the JPEG block is masked off (is_vcn_enabled), as it is in the vcn stage:
+ * the first radeon=vcn boot read ones from every VCN register, the PSP could not load its firmware and the machine stopped.
+ * So the request is sent from here, and the block is left alone unless its power status register then answers. */
+static int
+vcn_power_up(struct amdgpu_device *adev)
+{
+	struct smu_context *smu = adev->powerplay.pp_handle;
+	uint32_t v;
+	int i, r, t, up = 0;
+
+	if (!adev->pm.dpm_enabled || smu == NULL || smu->ppt_funcs == NULL || smu->ppt_funcs->dpm_set_vcn_enable == NULL) {
+		printf("AnathemaRadeon: vcn: no SMU to power it up with\n");
+		return (-ENODEV);
+	}
+	for (i = 0; i < adev->vcn.num_vcn_inst; i++) {
+		if (adev->vcn.harvest_config & (1 << i)) {
+			printf("AnathemaRadeon: vcn%d: not in this chip\n", i);
+			continue;
+		}
+		r = smu->ppt_funcs->dpm_set_vcn_enable(smu, true, i);
+		printf("AnathemaRadeon: vcn%d: SMU power up returned %d\n", i, r);
+		if (r != 0)
+			return (r);
+		atomic_set(&smu->smu_power.power_gate.vcn_gated[i], 0);
+		for (t = 0; (v = RREG32_SOC15(VCN, i, regUVD_POWER_STATUS)) == 0xffffffff && t < 20; t++)
+			msleep(1);
+		printf("AnathemaRadeon: vcn%d: power status %#x after %d ms\n", i, v, t);
+		if (v == 0xffffffff)
+			return (-EIO);
+		up++;
+	}
+	return (up != 0 ? 0 : -ENODEV);
+}
+
 #define WRAP(field, what)				\
 static int w_##field(struct amdgpu_ip_block *b) { return (leave(b, what, enter(b, what)->field(b))); }
 WRAP(sw_init, "sw")
-WRAP(hw_init, "hw")
+static int
+w_hw_init(struct amdgpu_ip_block *b)
+{
+	const struct amd_ip_funcs *f = enter(b, "hw");
+	int r;
+
+	if (b->version->type == AMD_IP_BLOCK_TYPE_VCN && (r = vcn_power_up(b->adev)) != 0) {
+		printf("AnathemaRadeon: vcn: not powered, its registers are left alone\n");
+		return (leave(b, "hw", r));
+	}
+	return (leave(b, "hw", f->hw_init(b)));
+}
 static int
 w_late_init(struct amdgpu_ip_block *b)
 {
