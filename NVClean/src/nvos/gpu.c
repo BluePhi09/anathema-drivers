@@ -334,7 +334,11 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     /* Nothing draws through BAR1 from here until the new surface is lit and the console points at it, or BAR1 is back
      * in physical mode. RM asks for a quiet console only around its own call (os_disable_console_access), but after it
      * BAR1 offset 0 is video memory 0x10000, not the 0 the card shows. */
-    mk_screen_hold();
+    if (mk_screen_hold()) {
+        mk_trace_pin_error("the framebuffer is open already, so WindowServer may be drawing: the card is left alone");
+        mk_console("nvclean: the display was opened before the card could start; keeping the boot screen");
+        goto fail;
+    }
     held = 1;
     guard_arm(desc);
     nvc_check_before_start(d);

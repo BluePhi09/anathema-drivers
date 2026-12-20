@@ -483,26 +483,32 @@ static bool bootScreenKnown;
 // on requests during a bind). kPEDisableScreen stops the kernel's text, cursor and progress drawing under the locks
 // they draw with, so none is in flight when it returns. WindowServer draws through its own mapping, which it gets only
 // by opening the framebuffer: that open waits.
+//
+// screenLock guards all of this, so that an open and the start see each other in one order: either the open waits for the
+// start, or the start finds the framebuffer open and leaves the card alone.
 static unsigned screenHolds;
 static uint64_t screenHeldNs;
-static volatile bool screenPending, screenOpened, screenWaiting;
+static bool screenPending, screenOpened, screenWaiting;
+static bool screenTaken;        // screenResume gave the text console the new screen
 static PE_Video screenNew;
 static bool screenMove;
 
-void mk_screen_hold(void)
+// 0 when nothing draws any more; -1, with nothing held, when the framebuffer is open already.
+int mk_screen_hold(void)
 {
-    if (!screenLock) return;
+    if (!screenLock) return 0;
     IOLockLock(screenLock);
+    if (!screenHolds && screenOpened) { IOLockUnlock(screenLock); return -1; }
     bool first = screenHolds++ == 0;
     if (first) {
         IOService::getPlatform()->setConsoleInfo(nullptr, kPEDisableScreen);
         screenHeldNs = mk_now_ns();
     }
     IOLockUnlock(screenLock);
-    if (!first) return;
+    if (!first) return 0;
     mk_trace_pin("boot screen: drawing stopped");
-    if (screenOpened) mk_trace_pin_error("boot screen: the framebuffer is already open: WindowServer may still draw");
     IOSleep(20);        // writes still in other CPUs' write-combining buffers
+    return 0;
 }
 
 // With screenLock held. The console moves the way IOFramebuffer moves it (findConsole): release and enable with the
@@ -520,7 +526,10 @@ static void screenResume(void)
     pe->setConsoleInfo(nullptr, kPEReleaseScreen);
     pe->setConsoleInfo(&screenNew, kPEReleaseScreen);
     pe->setConsoleInfo(&screenNew, kPEEnableScreen);
-    if (!screenWaiting && !screenOpened) pe->setConsoleInfo(nullptr, kPEAcquireScreen);
+    if (!screenWaiting && !screenOpened) {
+        pe->setConsoleInfo(nullptr, kPEAcquireScreen);
+        screenTaken = true;
+    }
 }
 
 void mk_screen_release(void)
@@ -545,6 +554,7 @@ void mk_screen_force_release(void)
         screenResume();
     }
     screenPending = false;
+    IOLockWakeup(screenLock, &screenPending, false);
     IOLockUnlock(screenLock);
 }
 
@@ -565,22 +575,46 @@ uint32_t mk_start_limit_s(void)
     return s < 10 ? 10 : s > 3600 ? 3600 : (uint32_t)s;
 }
 
-void screen_start_pending(bool on) { screenPending = on; }
-
-void screen_opening(uint32_t max_s)
+void screen_start_pending(bool on)
 {
-    uint64_t t0 = mk_now_ns();
-    if (screenPending) {
-        screenWaiting = true;
+    if (!screenLock) return;
+    IOLockLock(screenLock);
+    screenPending = on;
+    if (!on) IOLockWakeup(screenLock, &screenPending, false);
+    IOLockUnlock(screenLock);
+}
+
+// The start ends by itself: once drawing is stopped, by its time limit. Before that it waits for the Data volume, at most
+// 30 s, and sets the resource manager up. The two limits here only back that up. An open that goes on without the start
+// makes mk_screen_hold refuse, so the start cannot begin under a WindowServer that draws.
+void screen_opening(void)
+{
+    if (!screenLock) return;
+    uint64_t t0 = mk_now_ns(), deadline;
+    IOLockLock(screenLock);
+    bool waits = screenWaiting = screenPending;
+    if (waits) {
+        IOLockUnlock(screenLock);
         mk_trace_pin("framebuffer open: waiting for the GPU start");
-        while (screenPending && mk_now_ns() - t0 < max_s * 1000000000ULL) IOSleep(50);
-        if (screenPending) mk_trace_pin_error("framebuffer open: the GPU start is not over after %u s, going on", max_s);
-        else mk_trace_pin("framebuffer open: went on after %llu ms", (mk_now_ns() - t0) / 1000000);
-    } else {
-        mk_trace_pin("framebuffer open: no GPU start running");
+        IOLockLock(screenLock);
     }
+    while (screenPending) {
+        uint64_t since = screenHolds ? screenHeldNs : t0, max = screenHolds ? mk_start_limit_s() + 15 : 90;
+        if (mk_now_ns() - since > max * 1000000000ULL) break;
+        clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+        IOLockSleepDeadline(screenLock, &screenPending, deadline, THREAD_UNINT);
+    }
+    bool over = !screenPending, taken = screenTaken;
     screenOpened = true;
-    screenWaiting = false;
+    screenWaiting = screenTaken = false;
+    // IOFramebuffer gave the text console up before it came here (newUserClient). If the new screen was handed over in
+    // between, the console took it again and would write over the desktop: give it up once more.
+    if (taken) IOService::getPlatform()->setConsoleInfo(nullptr, kPEReleaseScreen);
+    IOLockUnlock(screenLock);
+    if (!waits) mk_trace_pin("framebuffer open: no GPU start running%s", taken ? "; text console released" : "");
+    else if (over) mk_trace_pin("framebuffer open: went on after %llu ms%s", (mk_now_ns() - t0) / 1000000,
+                                taken ? "; text console released" : "");
+    else mk_trace_pin_error("framebuffer open: the GPU start is not over after %llu ms, going on", (mk_now_ns() - t0) / 1000000);
 }
 
 int mk_boot_screen(mk_screen *s)

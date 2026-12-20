@@ -20,7 +20,7 @@ void mk_boot_screen_rebase(uint64_t bar1, uint64_t size);
 // The GPU start is coming or running (on) or over (off). Until it is over, screen_opening (called when the framebuffer
 // is opened, before WindowServer gets its mapping) waits, at most max_s seconds.
 void screen_start_pending(bool on);
-void screen_opening(uint32_t max_s);
+void screen_opening(void);
 bool screen_is_open(void);
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);

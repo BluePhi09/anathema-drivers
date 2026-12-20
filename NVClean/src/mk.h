@@ -131,7 +131,7 @@ int mk_boot_screen(mk_screen *s);       /* the firmware framebuffer macOS booted
 /* Stop everything that draws on the boot screen (kernel text and cursor, progress bar; a framebuffer open by
  * WindowServer waits), as Linux's console_lock does for RM. Counted: drawing resumes at the last release. Text printed
  * meanwhile still goes to the kernel log. From a thread that can block. */
-void mk_screen_hold(void);
+int mk_screen_hold(void);         /* -1: the framebuffer is open already, nothing held */
 void mk_screen_release(void);
 /* Drop every hold at once (the start's time limit); the releases still to come then do nothing. */
 void mk_screen_force_release(void);
