@@ -10,10 +10,10 @@
 import collections, os, re, subprocess, sys
 
 # the blocks amdgpu adds on Krackan for the P1a stages (discovery logs: soc21_common gmc_v11_0 ih_v6_1 psp smu
-# gfx_v11_0 sdma_v6_0 [vcn jpeg vpe masked off] mes_v11_0)
+# gfx_v11_0 sdma_v6_0 vcn_v4_0_5 [jpeg vpe masked off] mes_v11_0)
 KEEP_BLOCKS = {'soc21_common_ip_block', 'gmc_v11_0_ip_block', 'ih_v6_1_ip_block', 'psp_v13_0_ip_block',
                'psp_v13_0_4_ip_block', 'psp_v14_0_ip_block', 'smu_v14_0_ip_block', 'gfx_v11_0_ip_block',
-               'sdma_v6_0_ip_block', 'mes_v11_0_ip_block'}
+               'sdma_v6_0_ip_block', 'mes_v11_0_ip_block', 'vcn_v4_0_5_ip_block'}
 # entry tables only userland reaches (ioctls, file operations): no /dev node is published
 CUT_TABLES = {'amdgpu_ioctls_kms', 'drm_ioctls', 'amdgpu_driver_kms_fops', 'drm_stub_fops', 'linuxfileops',
               'linux_dev_fops', 'drm_fops', 'dma_buf_fops', 'sync_file_fops',
