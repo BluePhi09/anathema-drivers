@@ -370,7 +370,7 @@ static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
         mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
         return -1;
     }
-    if (mk_boot_arg("nvc_sync", 1)) mk_trace_sync(1);
+    mk_trace_sync(nvc_sync_lines(), 0);
     nvc_mock_bar1_test(d);
     if (mk_boot_arg("nvc_gsponly", 0) || nvc_start_late()) {
         nvc_steps_end();
@@ -404,8 +404,8 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
              (unsigned long long)desc->bar[1].phys, (unsigned long long)(desc->bar[1].size >> 20),
              (unsigned long long)desc->bar[2].phys, (unsigned long long)(desc->bar[2].size >> 20));
 
-    /* nvc_sync=2: write the record at every trace line from here on (slow; normally only after rm_init_adapter) */
-    if (mk_boot_arg("nvc_sync", 1) == 2) mk_trace_sync(1);
+    /* nvc_sync=2: write the record at every trace line from here on (slow) */
+    if (mk_boot_arg("nvc_sync", 1) == 2) mk_trace_sync(MK_SYNC_ALL, 0);
 
     if (nvc_mock()) return mock_gpu_start(desc, t0);
 
@@ -505,8 +505,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     d->started = 1;
     nv->flags |= NV_FLAG_INITIALIZED;
     nvc_check_adapter_done(d);
-    /* from here to the end of the display start every trace line is written to the record before going on */
-    if (mk_boot_arg("nvc_sync", 1)) mk_trace_sync(1);
+    mk_trace_sync(nvc_sync_lines(), 0);
     /* The UUID: RM first asks the card's PBI mailbox (config 0xb4: command 0xb8, mutex 0xc4), polling up to 100 ms;
      * on GSP Turing it times out and RM takes the UUID GSP reported. NVIDIA's Linux driver makes the same call. */
     nvc_stage("GPU UUID");

@@ -224,11 +224,13 @@ and waits on top of the resource manager's objects (`nvc_rmapi_op`).
   ring on the test PC.) Error lines are also kept apart (the first 12 and the last 12), so the polling cannot push the
   first error out, and the BARs, windows and MCFG are pinned in a section of their own. A flusher thread writes the
   record every 250 ms while the card starts and puts a progress line on the console every 2 s.
-- From the end of `rm_init_adapter` on (`nvc_sync`), every new trace line is in the record before the thread
-  that made it goes on (a writer thread does the write: the file system needs 4 KiB of stack, and NVIDIA's calls nest
-  deeply on a 16 KiB one). `IO_SYNC` writes go to the drive but do not empty its cache, so during the display start
-  each one ends with `F_FULLFSYNC`, up to 15 s in all. Also, and every RM call of the modesetting core is traced before it is made: a reset
-  leaves the step it happened in. A write is skipped where the thread could not block (interrupts off, interrupt
+- Each stage, and each error line, is in the record before the thread that made it goes on; the other trace lines stay in
+  memory until the flusher or the next stage writes them, at most 250 ms. `IO_SYNC` writes go to the drive but do not
+  empty its cache, so during the display start each one ends with `F_FULLFSYNC`, up to 15 s in all. Every line used to
+  be written like that: on the RTX 5060 Ti 964 flushes took 15.0 of the 15.9 s of the display start, and only the 15 s
+  bound ended them. `nvc_sync=2`, `nvc_pause`, and a start after a boot that died in one still go line by line (a writer
+  thread writes: the file system needs 4 KiB of stack, and NVIDIA's calls nest deeply on a 16 KiB one). Every RM call of the modesetting core
+  is traced before it is made. A write is skipped where the thread could not block (interrupts off, interrupt
   context).
 - Interrupts are delivered on a work-loop thread. Past 2000 unclaimed interrupts in a second (a level-triggered line
   the resource manager cannot clear yet), the source is switched off and the resource manager goes on by polling.

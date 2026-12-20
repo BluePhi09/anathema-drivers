@@ -78,8 +78,9 @@ static NvU32 op_status(const nvidia_kernel_rmapi_ops_t *o)
 /* ---- numbered steps -----------------------------------------------------------------------------------------------
  * The display start, taken slowly enough that a reset cannot hide where it happened. From the modesetting core's
  * first VT-switch control (0x801e01) on, every RM call and every stage has a number: "#N ..." goes to the record
- * before the call, then a pause if asked for (nvc_pause, ms), "#N now" after it, and "#N ... -> status" when it returns,
- * each line flushed to the drive before going on.
+ * before the call, then a pause if asked for (nvc_pause, ms), "#N now" after it, and "#N ... -> status" when it returns.
+ * The lines are kept in memory and reach the drive at every stage, every 250 ms and at an error; each one before going
+ * on only line by line (nvc_sync_lines).
  * A call that came up twice already is not paused for again and has no number in its lines, so that a loop
  * (DisplayPort, EDID) stays a few lines of the trace. The pauses end 35 s before the time limit could: 65 s into the
  * display start with the default limit.
@@ -95,8 +96,19 @@ static NvU64 pause_until;
 static struct { NvU32 op, what, n; } seen[kSeen];
 static unsigned nseen;
 
+/* nvc_sync: 0 no waiting, 1 stages and errors, 2 every line. Every line too with nvc_pause, whose point is that the
+ * step is on the drive before it runs, and when the last boot died in the start: then the exact step is wanted, and the
+ * start may take the time. */
+int nvc_sync_lines(void)
+{
+    int n = (int)mk_boot_arg("nvc_sync", 1);
+    if (!n) return MK_SYNC_NONE;
+    return n == 2 || mk_boot_arg("nvc_pause", 0) || mk_start_died() ? MK_SYNC_ALL : MK_SYNC_ERRORS;
+}
+
 void nvc_steps_begin(void)
 {
+    int lines = nvc_sync_lines();
     pause_ms = (NvU32)mk_boot_arg("nvc_pause", 0);
     if (pause_ms > 5000) pause_ms = 5000;
     stop_at = (NvU32)mk_boot_arg("nvc_stop", 0);
@@ -104,7 +116,9 @@ void nvc_steps_begin(void)
     step_no = 0; stop_hit = refuse = refused = 0; paused_ms = 0; nseen = 0;
     mk_trace_pin("display steps: pause %u ms from RM control 0x%x on, stop at %s0x%x", pause_ms,
                  NV0080_CTRL_CMD_OS_UNIX_VT_SWITCH, stop_at ? "" : "(none) ", stop_at);
-    mk_trace_sync(2);
+    mk_trace_pin("record: %s", lines == MK_SYNC_ALL ? "every line before going on (slow)" :
+                 lines == MK_SYNC_ERRORS ? "stages and errors before going on, the rest every 250 ms" : "every 250 ms");
+    mk_trace_sync(lines, lines != MK_SYNC_NONE);
     steps = STEPS_WAIT;
 }
 
@@ -115,7 +129,7 @@ void nvc_steps_end(void)
     refuse = 0;
     mk_trace_pin("display steps: %d taken, %u ms of pauses, at least %u bytes of stack never used", step_no, paused_ms,
                  mk_stack_low());
-    mk_trace_sync(mk_boot_arg("nvc_sync", 1) ? 1 : 0);
+    mk_trace_sync(nvc_sync_lines(), 0);
 }
 
 static unsigned times_seen(NvU32 op, NvU32 what)

@@ -331,6 +331,8 @@ int nvc_mock_display_start(nvc_display *out)
     mk_memset(out, 0, sizeof(*out));
     mk_stack_mark();
     if (!d) goto done;
+    /* the drive flushes with each write, as nvc_steps_begin has it in a real display start */
+    mk_trace_sync(nvc_sync_lines(), nvc_sync_lines() != MK_SYNC_NONE);
     if (!d->bar1_ok && mk_boot_arg("nvc_bar1check", 1)) {
         if (nvc_mock_injected("bar1test")) DFAIL("display: not started: injected failure at stage bar1test");
         else DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
@@ -355,6 +357,15 @@ int nvc_mock_display_start(nvc_display *out)
     mock_va = mk_map_phys(bar1 + off, size, MK_CACHE_WC);
     if (!mock_va) { DFAIL("display: mock: mapping the surface failed"); goto done; }
     out->phys = bar1 + off;
+
+    /* nvc_mock_lines=N: as many trace lines as the modesetting core's RM calls make on a card (1900), and no calls */
+    if (mk_boot_arg("nvc_mock_lines", 0)) {
+        NvU32 k, n = (NvU32)mk_boot_arg("nvc_mock_lines", 0);
+        NvU64 t = mk_now_ns();
+        STEP("mock: trace lines");
+        for (k = 0; k < n && k < 100000; k++) mk_trace_all("mock: line %u of %u, as long as an RM call's", k + 1, n);
+        DLOG("display: mock: %u trace lines in %llu ms", k, (unsigned long long)ms_since(t));
+    }
 
     STEP("mock: test writes to the surface");
     {
@@ -432,8 +443,8 @@ int nvc_display_start(nvc_display *out)
         DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
         goto done;
     }
-    /* Each step is a breadcrumb (a synchronous record write); every RM call the modesetting core makes is traced
-     * in check.c, and in the synchronous window written before it is made. */
+    /* Each step is a breadcrumb (a record write that the drive has flushed); every RM call the modesetting core makes
+     * is traced in check.c. */
     STEP("modesetting core (nvKmsModuleLoad)");
     if (!kms_start()) goto done;
     STEP("enumerate GPUs");
