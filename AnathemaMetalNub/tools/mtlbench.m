@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // mtlbench: how fast is the Metal device? Through the public Metal API only, so that a GPU and the processor (lavapipe) can be compared.
-//   mtlbench [compute|draw]   (default both) prints one line per measurement: "bench NAME: VALUE UNIT ..."; exit 1 if a result is wrong or a step fails
+//   mtlbench [compute|draw|copy]   (default compute, which has copy in it, and draw) prints one line per measurement: "bench NAME: VALUE UNIT ..."; exit 1 if a result is wrong or a step fails
 // Every result is also checked (the shaders compute values known beforehand), so a fast wrong answer does not count.
 //   round trip   an almost empty command buffer, from commit to completed
 //   chain        one SIMD group whose instructions each wait for the one before. On a GPU whose latency for a multiply-add is known
@@ -56,7 +56,7 @@ static double measure(id<MTLCommandQueue> q, double want, uint32_t n, uint32_t m
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
-		bool compute = argc < 2 || !strcmp(argv[1], "compute"), draw = argc < 2 || !strcmp(argv[1], "draw");
+		bool compute = argc < 2 || !strcmp(argv[1], "compute"), draw = argc < 2 || !strcmp(argv[1], "draw"), copies = compute || !strcmp(argv[1], "copy");
 		id<MTLDevice> d = MTLCreateSystemDefaultDevice();
 		if (!d) { printf("bench FAILED: no Metal device\n"); return 100; }
 		printf("bench device: %s\n", d.name.UTF8String);
@@ -103,6 +103,9 @@ int main(int argc, char **argv)
 		check(@"multiply-add", T, 16);
 		if (s > 0) printf("bench multiply-add: %.0f billion operations per second (32-bit)\n", 2.0 * 256 * T / s / 1e9);
 
+		}
+		if (copies) {
+		double s;
 		const NSUInteger M = 128u << 20;
 		id<MTLBuffer> a = [d newBufferWithLength:M options:MTLResourceStorageModePrivate], b = [d newBufferWithLength:M options:MTLResourceStorageModePrivate];
 		id<MTLBuffer> sh = [d newBufferWithLength:M options:MTLResourceStorageModeShared], back = [d newBufferWithLength:M options:MTLResourceStorageModeShared];
