@@ -33,6 +33,9 @@ struct ScanPipe {
     bool quit, ended;
     // since the last summary in the log
     uint64_t saidAt, copied, dropped, waited, gaveUp, copyNs, copyMaxNs, waitNs;
+    // mapNs: the part of the copy that maps the surface's pages. restNs: from a finished frame to the next one handed over,
+    // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
+    uint64_t mapNs, restNs, rests, finishedAt;
     uint64_t refused, late;
 };
 
@@ -73,15 +76,19 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         uint64_t start, len;
         const uint64_t off = f.mdOffset + (uint64_t)y * f.stride;
         const uint32_t n = scan_window(off, px, f.stride, rows - y, max, &start, &len);
+        const uint64_t t0 = mk_now_ns();
         IOMemoryMap *map = f.md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique, start, len);
         if (!map) return false;
+        const uint64_t t1 = mk_now_ns();
         const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
         for (uint32_t k = 0; k < n; k++, y++) {
             uint8_t *out = p->va + (size_t)y * p->pitch;
             scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)k * f.stride), px, ten);
             if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
         }
+        const uint64_t t2 = mk_now_ns();
         map->release();
+        p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
     for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
@@ -92,9 +99,11 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
 {
     if (!p->copied || now - p->saidAt < kSayNs) return;
     mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
-           "%llu not waited for any longer, %llu replaced by a newer one", p->copied, (now - p->saidAt) / 1000000,
+           "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
+           "frame to the next (%llu)", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
-           p->gaveUp, p->dropped);
+           p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests);
+    p->mapNs = p->restNs = p->rests = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
     p->saidAt = now;
 }
@@ -120,6 +129,7 @@ static void worker(void *ctx)
         drop(&c);
         IOLockLock(p->lock);
         const uint64_t seq = p->q.finish();
+        p->finishedAt = t2;
         static bool first, bad;
         const bool sayFirst = ok && !first, sayBad = !ok && !bad;
         if (ok) {
@@ -197,6 +207,8 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
     IOLockLock(p->lock);
     f->seq = p->q.put(n, now, &old, &oldSeq);
     if (oldSeq) p->dropped++;
+    if (p->finishedAt && now - p->finishedAt < 100000000ULL) { p->restNs += now - p->finishedAt; p->rests++; }  // in motion
+    p->finishedAt = 0;
     IOLockWakeup(p->lock, &p->q, true);
     IOLockUnlock(p->lock);
     if (oldSeq) drop(&old);

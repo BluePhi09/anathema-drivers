@@ -63,6 +63,8 @@ struct Chan {
     uint32_t id;            // and whose channel this is
     int pid;
     char name[32];
+    // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
+    uint64_t busyFrom, busyNs, toldAt, heldNs;
 };
 
 static IOLock *pollLock;
@@ -71,10 +73,18 @@ static bool pollRunning;
 static int pollEvent;
 static uint32_t chanIds;
 
-static void chanTell(const Chan *c, uint64_t done, const char *end)
+// busy: the time with work of this channel out, from the EXEC to the moment the kernel sees it finished. held: the time
+// its EXECs waited in the kernel for earlier work.
+static void chanTell(Chan *c, uint64_t done, const char *end)
 {
-    mk_log("work: %s[%d] channel %u: the card finished %llu of %llu%s", c->name, c->pid, c->id,
-           (unsigned long long)done, (unsigned long long)c->submitted, end);
+    const uint64_t now = mk_now_ns(), busy = c->busyNs + (c->busyFrom ? now - c->busyFrom : 0);
+    mk_log("work: %s[%d] channel %u: the card finished %llu of %llu%s; %llu in %llu ms, busy %llu us, held %llu us",
+           c->name, c->pid, c->id, (unsigned long long)done, (unsigned long long)c->submitted, end,
+           (unsigned long long)(done - c->told), (unsigned long long)(c->toldAt ? (now - c->toldAt) / 1000000 : 0),
+           (unsigned long long)(busy / 1000), (unsigned long long)(c->heldNs / 1000));
+    if (c->busyFrom) c->busyFrom = now;
+    c->busyNs = c->heldNs = 0;
+    c->toldAt = now;
 }
 
 static void pollThread(void *)
@@ -89,6 +99,7 @@ static void pollThread(void *)
             gsync_fence_complete(c->fence, done);
             if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
             if (!c->lost && done < c->submitted) busy = true;
+            else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
             if (done == c->told) continue;
             if (tell) { chanTell(c, done, ""); c->told = done; }
             else untold = true;
@@ -146,9 +157,11 @@ static void pollRemove(Chan *c)
     IOLockUnlock(pollLock);
 }
 
-static void pollKick(void)
+static void pollKick(Chan *c, uint64_t from, uint64_t held)
 {
     IOLockLock(pollLock);
+    if (!c->busyFrom) c->busyFrom = from;       // finished already: the poller, woken here, closes it at once
+    c->heldNs += held;
     IOLockWakeup(pollLock, &pollEvent, false);
     IOLockUnlock(pollLock);
 }
@@ -752,7 +765,9 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
     // Waits: every fence a wait names exists already (NVK's submit thread holds back waits for unsubmitted points),
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
+    const uint64_t t0 = mk_now_ns();
     if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    const uint64_t t1 = mk_now_ns();
     if (!rc) {
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the kernel's completion entry
@@ -769,7 +784,7 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
     }
     if (!rc) {
         for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
-        pollKick();
+        pollKick(c, t1, t1 - t0);
     }
     wait.drop();
     sig.drop();
