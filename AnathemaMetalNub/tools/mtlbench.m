@@ -117,6 +117,12 @@ int main(int argc, char **argv)
 				(void)measure(q, 0, 1, 1, &used, copy); // the first touch of the pages is not the copy's speed
 				s = measure(q, 0.1, 1, 512, &used, copy);
 				if (s > 0) printf("bench copy %s: %.1f GB/s\n", c[i].n, M / s / 1e9);
+				// the same with the card's copy engine instead of a shader; only NVK knows the switch, elsewhere the figure is the same
+				setenv("NVK_COPY", "ce", 1);
+				(void)measure(q, 0, 1, 1, &used, copy);
+				s = measure(q, 0.1, 1, 512, &used, copy);
+				unsetenv("NVK_COPY");
+				if (s > 0) printf("bench copy engine %s: %.1f GB/s\n", c[i].n, M / s / 1e9);
 			}
 			if (memcmp(sh.contents, back.contents, M)) bad(@"copy: wrong data");
 		}
