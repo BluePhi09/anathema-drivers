@@ -73,6 +73,9 @@ void xkpi_pci_test_override(uint16_t device, int bar_to, int bar_from);
  * before any block's sw_init or hw_init: "hw.amdgpu.used.<pci>" (amdgpu_fbsd_used_before). Answering yes makes
  * amdgpu fail with -EBUSY through its own error path. Here the display guard plans and arranges the reservation;
  * the discovery stage, and any stage the guard cannot make safe, stop. */
+/* the DCN block's segment 2 base from IP discovery, for radeonbl= (radeon_bl.h); 0 until the gate has seen it */
+unsigned int xkpi_dcn_base;
+
 static int
 xkpi_testenv_gate(const char *name)
 {
@@ -86,6 +89,8 @@ xkpi_testenv_gate(const char *name)
 		printf("AnathemaRadeon: stage %s: no amdgpu device at the gate, stopping\n", active->name);
 		return (1);
 	}
+	if (drm_to_adev(ddev)->reg_offset[DCE_HWIP][0] != NULL)
+		xkpi_dcn_base = drm_to_adev(ddev)->reg_offset[DCE_HWIP][0][2];
 	safe = xkpi_guard_setup(drm_to_adev(ddev), pdev);
 	if (active->stop_after_discovery) {
 		printf("AnathemaRadeon: stage %s stops here (amdgpu fails with -EBUSY on purpose)\n", active->name);
