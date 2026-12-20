@@ -272,7 +272,7 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 	const char *what = "allocating";	/* for the log, when it fails */
 	int cache = 2, r;
 
-	if (size == 0 || ((offset | size | fixed) & PAGE_MASK) != 0) {
+	if (size == 0 || ((offset | size | fixed) & (PAGE_SIZE - 1)) != 0) {	/* linuxkpi's PAGE_MASK is Linux's, the inverse */
 		printf("AnathemaRadeon: gate: mmap: bad request: %#llx bytes at %#llx, address %#llx\n",
 		    (unsigned long long)size, (unsigned long long)offset, (unsigned long long)fixed);
 		return (EINVAL);
