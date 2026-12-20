@@ -14,6 +14,7 @@
 #include <sys/errno.h>
 #include "xb/aks.h"
 #include "user/AnathemaRadeonUser.h"
+#include "radeon_bl.h"
 
 extern "C" {
 void xb_xnu_init(void);
@@ -28,6 +29,101 @@ int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
 int xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_t fixed, uint64_t *addr);
 int xkpi_gate_munmap(void *cookie, uint64_t addr);
 void xkpi_thread_release(void);	// lkpi/bsd_thread.c
+extern unsigned int xkpi_dcn_base;
+}
+
+// ---- the panel backlight (radeonbl=, radeon_bl.h) ----
+// Its own mapping of BAR5, not amdgpu's: the AUX registers are all within it, amdgpu (dc=0) never touches them, and
+// the mapping stays after a stage that takes amdgpu down again.
+static uint32_t
+bl_read(void *c, uint32_t dword)
+{
+	return OSReadLittleInt32((const volatile void *)c, (uintptr_t)dword * 4);
+}
+
+static void
+bl_write(void *c, uint32_t dword, uint32_t value)
+{
+	OSWriteLittleInt32((volatile void *)c, (uintptr_t)dword * 4, value);
+}
+
+static void
+bl_delay(void *, unsigned us)
+{
+	IODelay(us);
+}
+
+// the platform kext's slider position (AnathemaBacklight); false while there is none
+static bool
+bl_slider(uint32_t *position)
+{
+	bool found = false;
+	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+
+	if (!it)
+		return false;
+	while (IORegistryEntry *e = it->getNextObject()) {
+		if (!e->metaCast("AnathemaBacklight"))
+			continue;
+		OSObject *o = e->copyProperty("AnathemaBrightnessSlider");
+		if (OSNumber *n = OSDynamicCast(OSNumber, o)) {
+			*position = n->unsigned32BitValue();
+			found = true;
+		}
+		OSSafeReleaseNULL(o);
+		break;
+	}
+	it->release();
+	return found;
+}
+
+static void
+backlight(IOPCIDevice *pci)
+{
+	char arg[16];
+	uint32_t position = 0;
+
+	if (aks_boot_arg("radeonbl", arg, sizeof(arg)) <= 0)
+		return;
+	const int what = rbl_parse(arg, &position);
+	if (what == RBL_NONE) {
+		IOLog("AnathemaRadeon: bl: radeonbl=%s is not probe, follow or 0..1024\n", arg);
+		return;
+	}
+	if (!xkpi_dcn_base) {
+		IOLog("AnathemaRadeon: bl: the stage did not find the display block\n");
+		return;
+	}
+	pci->setMemoryEnable(true);
+	IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+	const uint64_t need = ((uint64_t)xkpi_dcn_base + AUX_REG_CONTROL + AUX_INSTANCES * AUX_STRIDE) * 4;
+	if (!map || map->getLength() < need) {
+		IOLog("AnathemaRadeon: bl: the registers are not in BAR5\n");
+		OSSafeReleaseNULL(map);
+		return;
+	}
+	AuxIo io = {(void *)map->getVirtualAddress(), bl_read, bl_write, bl_delay, xkpi_dcn_base};
+	EdpPanel panel;
+	if (rbl_probe(&io, &panel, IOLog) == 0 && what == RBL_SET)
+		IOLog("AnathemaRadeon: bl: position %u: %d\n", position, rbl_set(&io, &panel, position));
+	if (what == RBL_FOLLOW && panel.inst >= 0 && panel.caps.aux_set) {
+		IOLog("AnathemaRadeon: bl: following the brightness slider\n");
+		uint32_t last = ~0u;
+		unsigned logged = 0;
+		for (;;) {		// the kext never unloads
+			if (bl_slider(&position) && position != last) {
+				int r = rbl_set(&io, &panel, position);
+				if (r >= 0)
+					last = position;
+				if (logged < 16) {
+					logged++;
+					IOLog("AnathemaRadeon: bl: slider %u: %d\n", position, r);
+				}
+			}
+			IOSleep(100);
+		}
+	}
+	map->release();
 }
 
 class AnathemaRadeon : public IOService {
@@ -105,6 +201,8 @@ AnathemaRadeon::run(void *self, wait_result_t)
 		    "using the GPU\n", me->mode);
 	IOLog("AnathemaRadeon: radeon=%s finished: %d\n", me->mode, r);
 	me->setProperty("Result", (unsigned long long)(long long)r, 32);
+	if (!aborted)
+		backlight(me->device.pci);	// radeonbl=follow stays here
 	me->release();
 }
 

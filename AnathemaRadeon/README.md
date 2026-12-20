@@ -41,6 +41,18 @@ build with the firmware embedded (`FIRMWARE=`).
 | `radeon=sdma` | the above, then graphics, MES and the copy engines together | `radeonstop=gfx-hw`, `sdma-hw` or `mes-hw` |
 | `radeon=sdma radeonapps=1` | the above, then opens the GPU to programs | `radeonstop=apps` |
 
+## Panel backlight (`radeonbl=`)
+
+The Zenbook's OLED takes its brightness over the display's AUX channel (`docs/zenbook-edp-backlight.md`,
+`../AnathemaPlatform/edp_aux.h`). It needs only IP discovery, so it works with `radeon=discovery` and every later stage,
+and runs after the stage has finished. Without `radeonbl=` nothing happens.
+
+- `radeonbl=probe`: finds the panel and logs its registers (`AnathemaRadeon: bl:` lines). Writes nothing to the panel.
+- `radeonbl=<0..1024>`: the same, then sets that slider position once.
+- `radeonbl=follow`: the same, then follows the platform kext's `AnathemaBrightnessSlider`.
+
+Position 0 is the lowest lit level: the backlight is never switched off. Not booted yet.
+
 ## Programs (`radeonapps=1`)
 
 An IOUserClient on the `AnathemaRadeon` service carries amdgpu's own ioctls (`user/AnathemaRadeonUser.h`, `xkpi_gate.c`):
