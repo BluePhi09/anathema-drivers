@@ -1,0 +1,109 @@
+# Hot-plug, mode changes, sleep and wake: a design
+
+Nothing here is written yet. It comes from reading NVIDIA's open kernel modules 620.70.06 and Apple's published
+IOFramebuffer.cpp. Each section marks what those sources say, what is our choice, and what is a **guess** that only a test
+can settle. macOS 27.3's own IOGraphics may differ from the published source.
+
+Order of work: hot-plug events first (least risk, no picture is taken down), then mode changes, then sleep and wake.
+
+## What all three need first
+
+1. **A display thread.** Today one thread starts the card and ends. Later work needs a thread that lives on and takes one
+   request at a time: event, mode, sleep, wake. NVKMS calls us back with its lock held, and IOFramebuffer calls us under its
+   own gate, so neither may do the work in place.
+2. **One record of the screen's state** in nvos: connected, EDID, mode, surface, lit or dark. The kext side copies it under
+   a lock. Today `Mode` is written once, before anyone reads it.
+3. **The time limit and the step log for each request**, not only for the start. A request that hangs must not leave a black
+   screen without a way out; see "When it fails".
+4. **The record file open for longer.** It closes 120 s after the start. Later requests need it again, with few drive flushes.
+
+## Monitor hot-plug
+
+*From the sources.* The resource manager reports NV2080_NOTIFIERS_HOTPLUG and, for short DisplayPort pulses,
+NV2080_NOTIFIERS_DP_IRQ. NVKMS registers for both and defers the work to its own timers. It handles the DisplayPort link
+itself and then tells its clients DPY_CHANGED, or DYNAMIC_DPY_CONNECTED for a monitor behind a hub. A KAPI client gets them
+only after `declareEventInterest`; NVClean passes a callback but never declares an interest, so today it hears nothing.
+The state behind the event is read with `getDynamicDisplayInfo`.
+
+On Apple's side the driver calls the handler it got through `registerForInterruptType(kIOFBConnectInterruptType)`.
+IOFramebuffer then counts a change and tells the window server. `processConnectChange` asks us for `kConnectionChanged`,
+then, through `updateOnline`, whether the connection is enabled, and reads the EDID again. NVClean uses that same handler
+once already, when the native mode is lit.
+
+*Design.*
+- Declare interest in DPY_CHANGED and DYNAMIC_DPY_CONNECTED once the screen is lit, not before.
+- The callback only queues a request. The display thread waits 500 ms for the line to settle, then reads the state.
+- **Unplugged:** keep the head and surface running and change nothing for macOS for 5 s. A monitor that is switched off often
+  looks unplugged, and a Mac without any online screen is a state we have never tested.
+- **Back, same EDID:** set the same mode again, because a DisplayPort link has to be trained again, and report nothing.
+- **Back, other EDID:** choose the mode as at the start, light it, then call Apple's handler.
+- A second monitor is out of scope: one framebuffer, one head.
+
+*Guess:* that the picture does not come back by itself on the same monitor. NVKMS may retrain the link on its own.
+
+## Mode changes
+
+*From the sources.* `doSetDisplayMode` runs `suspend(true)`, which stops the cursor, takes the console off the screen and
+sends DisplayModeWillChange. It then calls our `setDisplayMode`, and `suspend(false)` reads size, pitch and aperture again.
+On NVIDIA's side `applyModeSetConfig` with `commit` 0 checks a configuration without applying it, and `validateDisplayMode`
+checks one timing.
+
+*Design.*
+- List the modes NVKMS validates for the monitor, with one number for each, at most 32. Numbers are never used again for
+  another mode while the machine runs. Today's two numbers (boot screen, native) stay as they are.
+- Allocate **one surface, large enough for the largest mode**, and keep it for good. Each mode uses the start of it with its
+  own pitch. The aperture's address then never moves, and a mapping that someone still holds never points at freed memory.
+- `setDisplayMode`: check with `commit` 0; clear the surface; apply; on failure apply the old mode again and return an error.
+  It waits for the display thread, at most 10 s.
+- The text console needs the new size as well, for panics. Use the order that fixed the tab-stop overrun: release first,
+  then hand over the new screen.
+- Start with refresh rates at one resolution. They need no new size and no new mapping.
+
+*Guess:* that the window server of 27.3 maps the framebuffer again after the change. The published code sends the
+notification; whether a software-rendering window server acts on it is unknown.
+
+## Sleep and wake
+
+*From the sources.* Linux suspends NVKMS first and the resource manager second, and resumes in the opposite order.
+`nvKmsSuspend` shuts all heads down, with a comment that DisplayPort training fails after a resume otherwise, skips the
+console restore and frees the core channel. `rm_power_management(STANDBY)` turns the interrupts off, saves video memory to
+system memory, and unloads the GSP firmware with data for its return; RESUME boots the GSP again and restores memory.
+`nvKmsResume` allocates the core channel and restores the output routing, and lights a head only as a console restore when
+nobody owns the display. **The owner has to set its mode again.**
+
+IOFramebuffer's `setPowerState` hands the change to a worker thread, which calls our `setAttribute(kIOPowerAttribute)`
+with the new state and expects it done on return. NVClean answers "fine" and does nothing, and its power states carry
+`kIOPMPreventSystemSleep`, so the PC does not sleep today.
+
+*Design, in three steps that can each be shipped:*
+1. **Screen off only (doze).** State 1: `applyModeSetConfig` with the head inactive; state 2: the saved mode again. The card
+   stays powered and the surface stays in place. This is also the first test of taking a picture down and bringing it back.
+2. **Sleep (S3).** Copy the visible surface to normal memory ourselves (8 MB at 1920x1080) and clear it on the way back if
+   that fails. Then: head off, `nvKmsSuspend`, interrupts off, `rm_power_management(STANDBY)`, save the PCI configuration.
+   Wake: PCI configuration, memory space and bus mastering on, check the BARs as at the start, interrupts on, RESUME,
+   `nvKmsResume`, our mode, our picture. Only then answer IOFramebuffer.
+3. Remove `kIOPMPreventSystemSleep`, and only after ten sleeps in a row have worked with a boot argument.
+
+Not planned: hibernation, where the firmware lights its own screen before we return, and turning the card off at run time.
+
+*Guesses:* that this board and macOS under Anathema reach S3 and come back at all **without** the card, which is the first
+thing to test; that the GSP's return works from our start, which is NVIDIA's but has never run here; that the firmware
+leaves the BARs where they were.
+
+## When it fails
+
+There is no boot screen to go back to once the desktop runs. So, in this order: apply the last mode that worked; if that
+fails, the first 60 Hz mode of the same size; if that fails, free the device as the undo of the start does, which makes
+NVKMS restore the console at the boot mode, and give that surface to macOS as a mode change. After a wake, the last resort is
+a restart by our panic handler, with the reason in the record: a clean restart is better than a black screen that still runs.
+
+## What QEMU can and cannot show
+
+QEMU can run everything on our side: the display thread, its queue and time limit, Apple's connection and mode change paths
+with a real window server, the failure order, and the NVKMS part up to the calls the fake card answers. It cannot show link
+training, the GSP's suspend and return, the saving of video memory, or S3 on this board. Those need the GTX 1650.
+
+## To be decided by a person
+
+- Whether an unplugged monitor should ever be reported to macOS as gone, or the screen just kept.
+- Whether sleep is worth the risk on this PC, or screen-off is enough.
