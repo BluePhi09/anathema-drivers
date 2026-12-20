@@ -129,7 +129,7 @@ def drmkmod_jobs(drm, sysdir, obj_root):
                 extra += [f'-D{a}={b}' for a, b in RENAMES.get(os.path.basename(s), {}).items()]
             jobs.append((mod, src, os.path.join(obj, s[:-2] + '.o'), fl + extra))
         # ours, built like the module they look into
-        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c']}.get(mod, []):
+        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_present.c']}.get(mod, []):
             jobs.append((mod, os.path.join(HERE, src), os.path.join(obj, 'x_' + os.path.basename(src)[:-2] + '.o'), fl))
     return jobs
 
