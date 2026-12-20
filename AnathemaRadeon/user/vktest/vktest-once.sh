@@ -1,13 +1,13 @@
 #!/bin/sh
 # Runs vktest step by step, once, when the GPU was started for programs (boot argument radeonapps=1), and keeps the
 # output in /Library/Logs/anathema-vktest.log. The marker is written before the first step, so a hang or panic does not
-# repeat at the next boot; delete it (vktest-ran-6) to run again. ANVK_* are for the host test.
+# repeat at the next boot; delete it (vktest-ran-7) to run again. ANVK_* are for the host test.
 P=${ANVK_DIR:-/Library/Anathema/Vulkan}
 LOG=${ANVK_LOG:-/Library/Logs/anathema-vktest.log}
 args=${ANVK_BOOTARGS-$(sysctl -n kern.bootargs)}
 case " $args " in *" radeonapps=1 "*) ;; *) exit 0 ;; esac
-[ -e "$P/vktest-ran-6" ] && exit 0
-: > "$P/vktest-ran-6" || exit 1
+[ -e "$P/vktest-ran-7" ] && exit 0
+: > "$P/vktest-ran-7" || exit 1
 say() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; sync; }
 say "vktest-once: waiting ${ANVK_SETTLE:-60} s for the system to settle"
 sleep "${ANVK_SETTLE:-60}"
