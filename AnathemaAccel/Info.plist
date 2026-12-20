@@ -29,7 +29,7 @@
 			<key>IOMatchCategory</key>
 			<string>AppleGraphicsDeviceControl</string>
 			<key>IOPCIMatch</key>
-			<string>0x11111234&amp;0xffffffff</string>
+			<string>0x11111234&amp;0xffffffff 0x150e1002&amp;0xffffffff</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>

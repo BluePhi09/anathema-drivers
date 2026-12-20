@@ -103,14 +103,15 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, (IOService *)provider);
 	const uint32_t pciID = pci ? pci->configRead32(kIOPCIConfigVendorID) : 0;
 	// Or the Strix Point Radeon, whose Vulkan driver (RADV over AnathemaRadeon.kext) the Metal layer runs on: anametal=1
-	// only, so just the programs that ask get the device, and no display pipe: the desktop stays on the software path.
+	// only, so just WindowServer (with anaiop, below) and the programs that ask get the device. The display pipe copies
+	// each frame into the firmware's framebuffer, whoever drives it.
 	const bool radeon = pciID == 0x150e1002 && anametal == 1;
 	if (metal && pciID != 0x10501af4 && !radeon) {
 		IOLog("anathema-ga: anametal=%u on PCI %08x (not virtio-gpu, not a Radeon with anametal=1): no accelerator here\n", anametal, pciID);
 		return false;
 	}
 	uint32_t anaiop = 0;
-	gPipes = metal && pciID == 0x10501af4 && PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop) && anaiop;
+	gPipes = metal && (pciID == 0x10501af4 || radeon) && PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop) && anaiop;
 	gLegacyPipes = !metal && pciID != 0x10501af4;
 	IOLog("anathema-ga: display pipes %s (PCI %08x, anametal %u, anaiop %u)\n",
 	      gPipes ? "on" : gLegacyPipes ? "as before (not used while IOPresentment is off)" : "off", pciID,
