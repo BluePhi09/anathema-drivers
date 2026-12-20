@@ -22,6 +22,7 @@ bool card_twin_stale(CardCopy *c, uint32_t sid);
 // nothing is known to be there, copy by processor. One thread only. The pages of md stay wired for a while (the last
 // few surfaces are kept mapped).
 // *twin: it came from the surface's twin.
-bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, bool *twin);
+// to: where in the lit memory the picture goes (0, or nvc_display_second).
+bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin);
 bool card_copy_dead(const CardCopy *c);     // it failed once: never again in this run
 #endif

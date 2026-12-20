@@ -40,6 +40,7 @@ struct CardCopy {
     CardTwin twin[kTwins];
     uint64_t twins;
     bool pushMapped, litMapped, dead;
+    uint64_t litSize;
     uint64_t failAt, copies;        // boot arg nvc_pipecopy_fail
 };
 
@@ -197,6 +198,7 @@ CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
         card_copy_destroy(c);
         return nullptr;
     }
+    c->litSize = litSize;
     mk_log("card copy: ready, class 0x%x, lit surface %llu bytes", cls, (unsigned long long)litSize);
     return c;
 }
@@ -218,11 +220,11 @@ void card_copy_destroy(CardCopy *c)
 
 bool card_copy_dead(const CardCopy *c) { return !c || c->dead; }
 
-static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, bool *twin)
+static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t lit, bool *twin)
 {
     const uint64_t now = mk_now_ns();
     const uint32_t line = c->w * 4;
-    const uint64_t to = kLitVA;
+    const uint64_t to = kLitVA + lit;
     uint64_t from = 0;
     for (uint32_t i = 0; i < kTwins && !from; i++)
         if (sid && c->twin[i].sid == sid) { from = c->twin[i].va; stride = c->twin[i].pitch; *twin = true; }
@@ -254,12 +256,12 @@ static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64
     return !e;
 }
 
-bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, bool *twin)
+bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin)
 {
     *twin = false;
-    if (!c || !c->w || !c->h) return false;
+    if (!c || !c->w || !c->h || to + (uint64_t)c->pitch * c->h > c->litSize) return false;
     IOLockLock(c->lock);
-    const bool ok = !c->dead && copyLocked(c, sid, md, off, stride, twin);
+    const bool ok = !c->dead && copyLocked(c, sid, md, off, stride, to, twin);
     IOLockUnlock(c->lock);
     return ok;
 }

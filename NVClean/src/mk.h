@@ -255,6 +255,9 @@ int nvc_gpu_interrupt(void);            /* from the kext's interrupt thread; 1 i
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
+int nvc_display_flip(int second);
+int nvc_display_flip_pending(void);
 int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
 
 #ifdef __cplusplus
