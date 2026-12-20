@@ -696,6 +696,13 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
 		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
 	}
+	// "AnathemaFBScanoutMemory" on the firmware screen (virtio-gpu answers it below): the screen's memory. Without
+	// it the pipe's framebuffer resource is empty, the pipe never becomes active and no frame reaches it.
+	if (name && hw.kind == kFBGop && name->isEqualTo("AnathemaFBScanoutMemory")) {
+		if (!p1) return kIOReturnBadArgument;
+		*(IOMemoryDescriptor **)p1 = vramRange(hw.surfMax);
+		return *(IOMemoryDescriptor **)p1 ? kIOReturnSuccess : kIOReturnNoMemory;
+	}
 	// "AnathemaFBPipeShow" (p1: the display pipe's frame, a VPipeFrame): show it with no copy if it is a blob;
 	// kIOReturnUnsupported (and the pipe copies) otherwise. "AnathemaFBPipeRelease": the pipe stopped presenting.
 	// "AnathemaFBHostVisible" (p1, p2: uint64_t *): where the host-visible region is, physically (0, 0: none).
