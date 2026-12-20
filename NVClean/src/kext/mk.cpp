@@ -102,19 +102,20 @@ static IOOptionBits cacheBits(int cache)
 
 struct mk_dma { IOBufferMemoryDescriptor *md; };
 
-mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits)
+static mk_dma *dmaAlloc(uint64_t size, int contiguous, int cache, unsigned addr_bits, uint64_t align, bool quiet)
 {
     mk_dma *d = (mk_dma *)IOMallocZero(sizeof(*d));
     if (!d) return nullptr;
     size = round_page(size ? size : 1);
-    mach_vm_address_t mask = addr_bits >= 64 ? ~(mach_vm_address_t)PAGE_MASK
-                                             : (((mach_vm_address_t)1 << addr_bits) - 1) & ~(mach_vm_address_t)PAGE_MASK;
+    mach_vm_address_t mask = addr_bits >= 64 ? ~(mach_vm_address_t)(align - 1)
+                                             : (((mach_vm_address_t)1 << addr_bits) - 1) & ~(mach_vm_address_t)(align - 1);
     IOOptionBits opt = kIODirectionInOut | cacheBits(cache) | (contiguous ? kIOMemoryPhysicallyContiguous : 0);
     mk_trace("dma alloc %llu KiB %s cache %d %u-bit", size >> 10, contiguous ? "contig" : "scattered", cache, addr_bits);
     d->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opt, size, mask);
     if (!d->md || d->md->prepare() != kIOReturnSuccess) {
         if (d->md) d->md->release();
         IOFree(d, sizeof(*d));
+        if (quiet) return nullptr;
         mk_log("DMA allocation of %llu bytes (%s, %u address bits) failed", size, contiguous ? "contiguous" : "scattered",
                addr_bits);
         mk_trace_error("dma alloc %llu KiB FAILED", size >> 10);
@@ -122,6 +123,16 @@ mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bit
     }
     bzero(d->md->getBytesNoCopy(), (size_t)size);
     return d;
+}
+
+mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits)
+{
+    return dmaAlloc(size, contiguous, cache, addr_bits, PAGE_SIZE, false);
+}
+
+mk_dma *mk_dma_alloc_aligned(uint64_t size, uint64_t align, int cache, unsigned addr_bits)
+{
+    return dmaAlloc(size, 1, cache, addr_bits, align, true);
 }
 
 void mk_dma_free(mk_dma *d)
