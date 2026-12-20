@@ -38,6 +38,7 @@ void persist_result(const char *result);
 void persist_restart_reason(const char *why);                       // both for the history line
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
+unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic context
 
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge
 // decodes them. Fills the BARs and ids of desc; false (with a log line saying why) when the card must be left alone.

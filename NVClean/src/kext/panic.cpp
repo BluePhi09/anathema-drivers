@@ -45,6 +45,8 @@ static uint64_t bootPhys;
 static int state;
 static nvc_panic_state regs;
 static char head[2][200];
+static char steps[13][200];             // the stage and the last trace lines, from memory
+static unsigned nSteps;
 
 // Panic context from here to callPlatformFunction: one CPU, interrupts off. No locks, no allocation, no tracing.
 static void drawCell(const Screen &s, uint32_t col, uint32_t row, unsigned char ch, uint32_t fg)
@@ -82,6 +84,7 @@ static void drawAll(const Screen &s, bool all)
     static const char blank[] = "\n";
     uint32_t row = drawText(s, 0, blank, blank + 1, 0);
     for (auto &h : head) row = drawText(s, row, h, h + sizeof(h), 0x00ffff00);
+    for (unsigned i = 0; i < nSteps; i++) row = drawText(s, row, steps[i], steps[i] + sizeof(steps[i]), 0x00a0c0ff);
     row = drawText(s, row, blank, blank + 1, 0);
     if (all) {
         const char *b = debug_buf_base, *e = debug_buf_ptr;
@@ -128,8 +131,10 @@ IOReturn NVCleanPanic::callPlatformFunction(const OSSymbol *fn, bool wait, void 
         state = nvc_panic(&regs);
         snprintf(head[0], sizeof(head[0]), "nvclean: PANIC while the NVIDIA card was starting. Please photograph this; "
                  "restart in %u s.", waitSeconds);
+        nSteps = trace_panic_lines(steps, sizeof(steps) / sizeof(steps[0]));
         show(false);
         printf("%s\n%s\n", head[0], head[1]);
+        for (unsigned i = 0; i < nSteps; i++) printf("%s\n", steps[i]);
     }
     if ((type == kPEPanicEnd || type == kPEPanicRestartCPU) && !waited) {
         waited = true;

@@ -270,8 +270,9 @@ void NVCleanGPU::thread(void *arg)
     int opened = persist_open(30000);
     reset_reason_note();
     if (opened != 0) {
-        mk_console("nvclean: the card did not finish starting in the last boots: not starting it this time. "
-                   "Boot with nvc_force=1 to try again, or delete /private/var/db/nvclean.state.");
+        mk_console("nvclean: the card did not finish starting in the last boots: leaving it alone for this boot. The next "
+                   "boot tries once more; nvc_force=1 always starts it, nvc=0 never.");
+        mk_trace_pin("the card did not finish starting in the last boots: left alone for this boot");
     } else if (!g->desc.bars_ok) {
         mk_console("nvclean: the card's memory windows are not usable where they are; not starting the GPU");
         mk_breadcrumb("BAR check");
