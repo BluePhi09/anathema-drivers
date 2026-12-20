@@ -50,6 +50,8 @@ static const struct stage stages[] = {
 	{ "smu", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU, 0, "+ SMU 14.0.4 / 14.0.0 (firmware from the BIOS)" },
 	{ "gfx", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU | B_GFX | B_MES, 0, "+ GFX 11.5.2 / 11.5.0 and MES: ring tests" },
 	{ "sdma", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU | B_GFX | B_MES | B_SDMA, 0, "+ SDMA 6.1.2 / 6.1.0: ring test" },
+	{ "vcn", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU | B_GFX | B_MES | B_SDMA | B_VCN, 0,
+	  "+ Strix Point VCN 4.0.5 unified video ring" },
 	{ NULL, 0, 0, NULL }
 };
 
@@ -92,6 +94,17 @@ xkpi_testenv_gate(const char *name)
 	if (drm_to_adev(ddev)->reg_offset[DCE_HWIP][0] != NULL)
 		xkpi_dcn_base = drm_to_adev(ddev)->reg_offset[DCE_HWIP][0][2];
 	safe = xkpi_guard_setup(drm_to_adev(ddev), pdev);
+	if (active->ip_block_mask & B_VCN) {
+		struct amdgpu_device *adev = drm_to_adev(ddev);
+		/* The numeric mask depends on discovery order with DC disabled. */
+		const struct amdgpu_ip_block_version *v =
+		    adev->num_ip_blocks > 7 ? adev->ip_blocks[7].version : NULL;
+		if (!v || v->type != AMD_IP_BLOCK_TYPE_VCN || v->major != 4 || v->minor != 0 ||
+		    v->rev != 5 || !adev->ip_blocks[7].status.valid) {
+			printf("AnathemaRadeon: expected enabled VCN 4.0.5 at block 7, stopping before hardware init\n");
+			return (1);
+		}
+	}
 	if (active->stop_after_discovery) {
 		printf("AnathemaRadeon: stage %s stops here (amdgpu fails with -EBUSY on purpose)\n", active->name);
 		return (1);
@@ -138,6 +151,18 @@ summary(void)
 	for (i = 0; i < adev->num_rings; i++)
 		if (adev->rings[i] != NULL)
 			printf("AnathemaRadeon:   ring %s: ready %d\n", adev->rings[i]->name, adev->rings[i]->sched.ready);
+	if (active->ip_block_mask & B_VCN) {
+		unsigned int live = 0, ready = 0;
+		for (i = 0; i < adev->vcn.num_vcn_inst; ++i) {
+			if (adev->vcn.harvest_config & (1u << i))
+				continue;
+			++live;
+			if (adev->vcn.inst[i].ring_enc[0].sched.ready)
+				++ready;
+		}
+		printf("AnathemaRadeon: VCN 4.0.5: sw=%d hw=%d unified rings ready=%u/%u\n",
+		    adev->ip_blocks[7].status.sw, adev->ip_blocks[7].status.hw, ready, live);
+	}
 }
 
 int
@@ -199,6 +224,8 @@ xkpi_main(void *dev, const char *mode)
 		printf("AnathemaRadeon: radeon=%s is not a known stage, left alone\n", mode);
 		return (-EINVAL);
 	}
+	if ((s->ip_block_mask & B_VCN) && (i.vendor != 0x1002 || i.device != 0x150e))
+		return (-ENODEV);
 	/* as amdgpu.dc=0 amdgpu.runpm=0 amdgpu.aspm=0 amdgpu.gpu_recovery=0 amdgpu.ppfeaturemask=<no GFXOFF> */
 	amdgpu_dc = 0;
 	amdgpu_runtime_pm = 0;

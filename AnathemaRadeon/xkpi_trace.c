@@ -164,6 +164,7 @@ short_name(enum amd_ip_block_type t)
 	case AMD_IP_BLOCK_TYPE_GFX: return ("gfx");
 	case AMD_IP_BLOCK_TYPE_MES: return ("mes");
 	case AMD_IP_BLOCK_TYPE_SDMA: return ("sdma");
+	case AMD_IP_BLOCK_TYPE_VCN: return ("vcn");
 	default: return ("other");
 	}
 }
