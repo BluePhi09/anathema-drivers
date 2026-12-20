@@ -62,6 +62,7 @@ class NVCleanFB : public IOFramebuffer {
     void displayUp(const nvc_display &d);
     void displayChanged();
     void offerDisplay(const nvc_display &d);
+    void nameAccelerator();
     static const AnaScanoutOps scanoutOps;
     static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
@@ -170,6 +171,23 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     return this;
 }
 
+// The three properties that lead from a framebuffer to its accelerator (IOGraphicsInterfaceTypes.h). The accelerator's
+// family sets them when the accelerator starts, which on a card is seconds after WindowServer has found this framebuffer;
+// WindowServer then takes the display for one without an accelerator and draws on the processor for good. So they are here
+// from the start: where AnathemaGA, matched on the same PCI device, is going to be. By the time the open is let through
+// (newUserClient) it is there.
+void NVCleanFB::nameAccelerator()
+{
+    char path[512];
+    int len = sizeof(path) - 12;
+    if (!s->pci->getPath(path, &len, gIOServicePlane)) return;
+    strlcat(path, "/AnathemaGA", sizeof(path));
+    setProperty("IOAccelTypes", path);
+    setProperty("IOAccelIndex", 0ULL, 32);
+    setProperty("IOAccelRevision", 2ULL, 32);
+    mk_log("display pipe: accelerator named in advance: %s", path);
+}
+
 bool NVCleanFB::start(IOService *provider)
 {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -195,6 +213,7 @@ bool NVCleanFB::start(IOService *provider)
     // here, before the GPU's service can have clients: their first connection sets the registry up too
     s->offerPipe = mk_boot_arg("nvc_pipe", 0) && mk_boot_arg("anametal", 0) && sfr_init();
     persist_init(this);
+    if (s->offerPipe) nameAccelerator();
 
     if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
