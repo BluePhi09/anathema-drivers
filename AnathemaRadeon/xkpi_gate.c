@@ -250,14 +250,20 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 	struct umap *m;
 	uint64_t *phys;
 	size_t n = size >> PAGE_SHIFT;
+	const char *what = "allocating";	/* for the log, when it fails */
 	int cache = 2, r;
 
 	if (size == 0 || ((offset | size | fixed) & PAGE_MASK) != 0)
 		return (EINVAL);
 	bo = bo_at(c, offset, size);
-	if (bo == NULL)
+	if (bo == NULL) {
+		printf("AnathemaRadeon: gate: mmap: no buffer of %#llx bytes at %#llx\n", (unsigned long long)size,
+		    (unsigned long long)offset);
 		return (EINVAL);
+	}
 	if (size > bo->tbo.base.size || (bo->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) || amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) {
+		printf("AnathemaRadeon: gate: mmap: buffer of %#llx bytes (flags %#llx) is not for the processor\n",
+		    (unsigned long long)bo->tbo.base.size, (unsigned long long)bo->flags);
 		drm_gem_object_put(&bo->tbo.base);
 		return (EPERM);
 	}
@@ -267,13 +273,16 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 		r = -ENOMEM;
 		goto out;
 	}
+	what = "reserving";
 	r = amdgpu_bo_reserve(bo, true);
 	if (r != 0)
 		goto out;
+	what = "pinning";
 	r = pin_pages(bo, phys, n, &cache);
 	amdgpu_bo_unreserve(bo);
 	if (r != 0)
 		goto out;
+	what = "mapping into the program";
 	m->bo = bo;
 	m->handle = xb_user_map(task, phys, (unsigned)n, cache, fixed, &m->addr);
 	if (m->handle == NULL) {
@@ -291,6 +300,9 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 	*addr = m->addr;
 	return (0);
 out:
+	printf("AnathemaRadeon: gate: mmap: %s failed: %d (%zu pages, domains %#x of %#x, cache %d, first page %#llx)\n", what, r, n,
+	    bo->preferred_domains, bo->allowed_domains, cache,
+	    phys != NULL && what[0] == 'm' ? (unsigned long long)phys[0] : 0);
 	kvfree(phys);
 	kfree(m);
 	drm_gem_object_put(&bo->tbo.base);
