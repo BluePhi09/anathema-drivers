@@ -28,6 +28,10 @@ void xkpi_gate_close(void *cookie);
 int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
 int xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_t fixed, uint64_t *addr);
 int xkpi_gate_munmap(void *cookie, uint64_t addr);
+// xkpi_present.c: 0 or a positive errno
+int xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out);
+void xkpi_present_unbind(void *cookie);
+int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h);
 void xkpi_thread_release(void);	// lkpi/bsd_thread.c
 extern unsigned int xkpi_dcn_base;
 }
@@ -126,6 +130,8 @@ backlight(IOPCIDevice *pci)
 	map->release();
 }
 
+static IOLock *presentLock;	// the desktop's frames, below
+
 class AnathemaRadeon : public IOService {
 	OSDeclareDefaultStructors(AnathemaRadeon)
 	aks_device device;
@@ -139,6 +145,8 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	    IOUserClient **handler) override;
 	void info(anradeon_info *i);
+	using IOService::callPlatformFunction;
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(AnathemaRadeon, IOService)
@@ -166,6 +174,7 @@ AnathemaRadeon::start(IOService *provider)
 		return false;
 	}
 	device.pci->retain();
+	presentLock = IOLockAlloc();
 	xb_xnu_init();
 	IOLog("AnathemaRadeon: radeon=%s, %02x:%02x.%x\n", mode, device.pci->getBusNumber(),
 	    device.pci->getDeviceNumber(), device.pci->getFunctionNumber());
@@ -242,10 +251,11 @@ OSDefineMetaClassAndStructors(AnathemaRadeonClient, IOUserClient)
 static volatile bool gateDead;
 
 struct gate_call {
-	enum { OPEN, CLOSE, IOCTL, MMAP, MUNMAP } what;
+	enum { OPEN, CLOSE, IOCTL, MMAP, MUNMAP, BIND, UNBIND, COPY } what;
 	void *cookie, *data, *task;
 	unsigned int cmd;
 	uint64_t offset, size, addr;
+	uint32_t row, w, h;
 };
 
 static int
@@ -259,6 +269,9 @@ gate_body(void *p)
 	case gate_call::IOCTL: return xkpi_gate_ioctl(c->cookie, c->cmd, c->data);
 	case gate_call::MMAP: return xkpi_gate_mmap(c->cookie, c->task, c->offset, c->size, c->addr, &c->addr);
 	case gate_call::MUNMAP: return xkpi_gate_munmap(c->cookie, c->addr);
+	case gate_call::BIND: return xkpi_present_bind((const uint64_t *)c->data, (uint32_t)c->size, &c->cookie);
+	case gate_call::UNBIND: xkpi_present_unbind(c->cookie); return 0;
+	case gate_call::COPY: return xkpi_present_copy(c->cookie, c->offset, c->row, c->w, c->h);
 	}
 	return EINVAL;
 }
@@ -279,6 +292,109 @@ gate_enter(gate_call *c)
 	}
 	xkpi_thread_release();
 	return r;
+}
+
+// ---- the desktop's frames (radeonpresent=1, xkpi_present.c) ----
+
+// WindowServer takes turns with a few surfaces: each stays wired and entered in GART until another one needs its place. The
+// descriptor is retained, so its address cannot come to mean another surface.
+static struct present_source {
+	IOMemoryDescriptor *md;
+	void *cookie;
+	uint64_t used;
+} sources[6];
+static bool presentDead;
+
+static int
+present_source_for(IOMemoryDescriptor *md, present_source **out)
+{
+	static uint64_t turn;
+	present_source *s = &sources[0];
+
+	for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+		if (sources[i].md == md) {
+			sources[i].used = ++turn;
+			*out = &sources[i];
+			return 0;
+		}
+		if (sources[i].used < s->used)
+			s = &sources[i];
+	}
+	if (s->md != NULL) {	// its last copy is over: every copy is waited for
+		gate_call c = {};
+		c.what = gate_call::UNBIND;
+		c.cookie = s->cookie;
+		int r = gate_enter(&c);
+		if (r != 0)
+			return r;
+		s->md->complete(kIODirectionOut);
+		s->md->release();
+		s->md = NULL;
+		s->used = 0;
+	}
+	uint64_t len = md->getLength();
+	if (len == 0 || len > (64ull << 20) || md->prepare(kIODirectionOut) != kIOReturnSuccess)
+		return ENOMEM;
+	uint32_t n = (uint32_t)((len + PAGE_SIZE - 1) / PAGE_SIZE);
+	uint64_t *phys = (uint64_t *)IOMallocData(n * sizeof(*phys));
+	int r = phys != NULL ? 0 : ENOMEM;
+	for (uint32_t i = 0; r == 0 && i < n; i++) {
+		IOByteCount run = 0;
+		phys[i] = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &run, kIOMemoryMapperNone);
+		if (phys[i] == 0 || (phys[i] & (PAGE_SIZE - 1)) != 0 || (i + 1 < n && run < PAGE_SIZE))
+			r = EINVAL;	// not whole pages
+	}
+	gate_call c = {};
+	if (r == 0) {
+		c.what = gate_call::BIND;
+		c.data = phys;
+		c.size = n;
+		r = gate_enter(&c);
+	}
+	if (phys != NULL)
+		IOFreeData(phys, n * sizeof(*phys));
+	if (r != 0) {
+		if (!gateDead)	// after a contained panic the pages may be in GART: they stay wired
+			md->complete(kIODirectionOut);
+		return r;
+	}
+	md->retain();
+	s->md = md;
+	s->cookie = c.cookie;
+	s->used = ++turn;
+	*out = s;
+	return 0;
+}
+
+// "AnathemaRadeonPresent"(descriptor, offset of the first pixel, bytes per row, height << 32 | width): the whole panel from a
+// surface, done when it returns success. Anything else: the caller copies the frame itself.
+IOReturn
+AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (name == NULL || !name->isEqualTo("AnathemaRadeonPresent"))
+		return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+	if (p1 == NULL || presentLock == NULL || presentDead)
+		return kIOReturnUnsupported;
+	IOLockLock(presentLock);
+	present_source *s = NULL;
+	int r = presentDead ? EIO : present_source_for((IOMemoryDescriptor *)p1, &s);
+	if (r == 0) {
+		gate_call c = {};
+		c.what = gate_call::COPY;
+		c.cookie = s->cookie;
+		c.offset = (uint64_t)p2;
+		c.row = (uint32_t)(uintptr_t)p3;
+		c.w = (uint32_t)(uintptr_t)p4;
+		c.h = (uint32_t)((uintptr_t)p4 >> 32);
+		r = gate_enter(&c);
+	}
+	// ENXIO: not up yet (or not asked for); EINVAL: not a frame of the panel's layout. The rest does not get better.
+	if (r != 0 && r != ENXIO && r != EINVAL) {
+		presentDead = true;
+		IOLog("AnathemaRadeon: present: failed (%d), the processor copies from now on\n", r);
+	}
+	IOLockUnlock(presentLock);
+	return r == 0 ? kIOReturnSuccess : r == ENXIO ? kIOReturnNotReady : r == EINVAL ? kIOReturnBadArgument : kIOReturnError;
 }
 
 void

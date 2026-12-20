@@ -68,6 +68,8 @@ int xkpi_guard_verify(struct amdgpu_device *adev);
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 void xkpi_trace_end(void);
 int xkpi_gate_enable(struct amdgpu_device *adev);
+/* xkpi_present.c */
+int xkpi_present_enable(struct amdgpu_device *adev);
 void xkpi_pci_detach(void);
 void xkpi_pci_test_override(uint16_t device, int bar_to, int bar_from);
 
@@ -258,7 +260,10 @@ xkpi_main(void *dev, const char *mode)
 	/* radeonapps=1: programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
 	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && any[0] == '1') {
 		xkpi_step("apps");
-		xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
+		r = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
+		/* radeonpresent=1: the copy engine also takes the desktop's frames to the panel (xkpi_present.c) */
+		if (r && xb_boot_arg("radeonpresent", any, sizeof(any)) > 0 && any[0] == '1')
+			xkpi_present_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 	}
 	xkpi_steps_end();
 	return (0);

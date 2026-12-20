@@ -177,6 +177,33 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	return (1);
 }
 
+/* what the one live pipe scans out right now, and how much of VRAM amdgpu keeps away from; 0 when that is not one plain 32-bit pipe */
+int xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, uint64_t *reserved);
+int
+xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, uint64_t *reserved)
+{
+	struct xkpi_pipe now[XKPI_FBGUARD_PIPES];
+	int i, live = -1;
+
+	if (!ready || !read_pipes(now) || !xkpi_fbguard_same(before, now))
+		return (0);
+	for (i = 0; i < XKPI_FBGUARD_PIPES; i++) {
+		if (!now[i].otg_enabled || now[i].hubp_blank)
+			continue;
+		if (live >= 0)
+			return (0);
+		live = i;
+	}
+	if (live < 0 || now[live].format != 8)	/* 8: ARGB8888, what the firmware left */
+		return (0);
+	*addr = now[live].addr;
+	*pitch = now[live].pitch;
+	*w = now[live].width;
+	*h = now[live].height;
+	*reserved = plan.reserve_end;
+	return (1);
+}
+
 /* after a stage (or amdgpu's error path): the pipes must scan out what they did before */
 int
 xkpi_guard_check(const char *when)
