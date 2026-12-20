@@ -430,6 +430,7 @@ void nvc_gpu_stop(void)
     if (d->event_locks) { rm_destroy_event_locks(NULL, &d->nv); d->event_locks = 0; }
     rc_timer_end(d);                        /* RM may have started it again meanwhile */
     if (d->rc_timer) { mk_timer_free(d->rc_timer); d->rc_timer = NULL; }
+    os_flush_work_queue(nvc_global_queue, NV_TRUE);     /* where items went after quiet() */
     nvc_the_dev = NULL;
     mk_free(d, sizeof(*d));
     /* rm_init_rm stays: RM's global state is kept for a later start, as Linux keeps it while the module is loaded */

@@ -267,7 +267,9 @@ void NVCleanGPU::thread(void *arg)
     uint64_t t0 = mk_now_ns();
     bool ok = false;
     // the record across resets needs the Data volume; the boot screen shows meanwhile
-    if (persist_open(30000) != 0) {
+    int opened = persist_open(30000);
+    reset_reason_note();
+    if (opened != 0) {
         mk_console("nvclean: the card did not finish starting in the last boots: not starting it this time. "
                    "Boot with nvc_force=1 to try again, or delete /private/var/db/nvclean.state.");
     } else if (!g->desc.bars_ok) {
@@ -276,7 +278,6 @@ void NVCleanGPU::thread(void *arg)
         persist_result("failed");
     } else {
         mk_trace_watch(1);
-        reset_reason_note();
         panic_watch_start(g);
         ok = nvc_gpu_start(&g->desc, progress, g) == 0;
         if (!ok) persist_result("failed");

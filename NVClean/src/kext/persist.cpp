@@ -488,6 +488,7 @@ void persist_restart_reason(const char *why)
     lockRec();
     if (histRestart[0]) strlcat(histRestart, ", ", sizeof(histRestart));
     strlcat(histRestart, why, sizeof(histRestart));
+    histUpdate();
     unlockRec();
 }
 
