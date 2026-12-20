@@ -602,20 +602,34 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 		}
 		if (!sc->vram) {
 			IODeviceMemory *aperture = fb->getApertureRange(kIOFBSystemAperture);
-			if (!aperture)
-				return false;
-			sc->vram = aperture->map(kIOMapWriteCombineCache);
-			aperture->release();
+			if (aperture) {
+				sc->vram = aperture->map(kIOMapWriteCombineCache);
+				aperture->release();
+			}
+			if (!sc->vram && gRealScreen && memSym) {
+				pages = nullptr;
+				if (fb->callPlatformFunction(memSym, false, &pages, nullptr, nullptr, nullptr) == kIOReturnSuccess && pages) {
+					sc->vram = pages->map();
+					pages->release();
+					cached = sc->vram != nullptr;
+				}
+			}
 		}
 		if (!sc->vram)
 			return false;
+		if (!sc->vram->getVirtualAddress() || (uint64_t)info.bytesPerRow * info.activeHeight > sc->vram->getLength() ||
+		    (uint64_t)info.activeWidth * (info.bitsPerPixel / 8) > info.bytesPerRow) {
+			sc->vram->release();
+			sc->vram = nullptr;
+			return false;
+		}
 		sc->base = (uint8_t *)sc->vram->getVirtualAddress();
 		sc->width = info.activeWidth;
 		sc->height = info.activeHeight;
 		sc->rowBytes = info.bytesPerRow;
 		sc->depthBytes = info.bitsPerPixel / 8;
 		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, %s %p (%llu bytes)\n", sc->width,
-		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel, cached ? "framebuffer pages (cached)" : "aperture (write-combining)", sc->base,
+		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel, cached ? "framebuffer pages (default)" : "aperture (write-combining)", sc->base,
 		      (unsigned long long)sc->vram->getLength());
 	}
 	return sc->base != nullptr;
@@ -966,7 +980,14 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 			d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
 		}
 	}
+	// Drain write-combined panel stores before reporting the copy complete.
+	if (gRealScreen) __asm__ volatile("sfence" ::: "memory");
 	uint64_t t2 = mach_absolute_time();
+	if (gRealScreen && !gTxCount && !gWinStart) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(t2 - t1, &ns);
+		IOLog("anathema-dp: first panel copy %llu us, %ux%u, fmt %08x\n", ns / 1000, px, rows, fmt);
+	}
 	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
 	if (track) dp_logAfter(sc, sfc, false);
 	map->release();
@@ -1194,10 +1215,13 @@ static void dp_announce(thread_call_param_t fb, thread_call_param_t)
 	IOReturn r = s ? ((IOFramebuffer *)fb)->callPlatformFunction(s, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
 	OSSafeReleaseNULL(s);
 	tries++;
-	// the framebuffer has no work loop until it is first opened: try again every 2 s for a minute
-	if (r == kIOReturnNotReady && tries < 30 && gAnnounce) {
+	// A native panel can open between polls while WindowServer chooses its compositor.
+	// Bound the wait after open to one short poll during startup. Keep the original
+	// schedule on virtio and back off after the native startup window.
+	const bool fast = gRealScreen && tries <= 200;
+	if (r == kIOReturnNotReady && tries < (gRealScreen ? 220 : 30) && gAnnounce) {
 		uint64_t deadline;
-		clock_interval_to_deadline(2, kSecondScale, &deadline);
+		clock_interval_to_deadline(fast ? 100 : 2000, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(gAnnounce, deadline);
 		if (tries == 1) IOLog("anathema-dp: mode announce: framebuffer not open yet, trying again\n");
 		return;
