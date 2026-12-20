@@ -84,6 +84,7 @@ static bool gAnametal;            // boot-arg anametal non-zero: the display pat
 // scans out, that froze std VGA displays with IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay
 // says "no display pipes are present" and goes back to the framebuffer by itself.
 static bool gPipes;
+static bool gRealScreen;   // the framebuffer is a real panel's memory (Radeon), not virtio-gpu's guest pages
 // Any other display with anametal unset (std VGA, IONDRV, real hardware: main's default path) keeps the display pipe the
 // accelerator always offered there: capabilities, type-4 clients, a pipe per framebuffer. CoreDisplay does not use it
 // while IOPresentment is off (fix39/fix40 on release disks). gPipes alone decides what is new (endpoint, gamma, flips).
@@ -111,6 +112,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		return false;
 	}
 	uint32_t anaiop = 0;
+	gRealScreen = radeon;
 	gPipes = metal && (pciID == 0x10501af4 || radeon) && PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop) && anaiop;
 	gLegacyPipes = !metal && pciID != 0x10501af4;
 	IOLog("anathema-ga: display pipes %s (PCI %08x, anametal %u, anaiop %u)\n",
@@ -528,9 +530,10 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 		IOMemoryDescriptor *pages = nullptr;
 		bool cached = false;
 		if (!wc && memSym && fb->callPlatformFunction(memSym, false, &pages, nullptr, nullptr, nullptr) == kIOReturnSuccess && pages) {
-			// a real screen's memory is device memory: the default mapping of it is uncached, so take the
-			// write-combining aperture below instead
-			sc->vram = pages->metaCast("IODeviceMemory") ? nullptr : pages->map();
+			// a real screen's memory: the default mapping of it is uncached (337 ms a 2880x1800 frame on a Zenbook),
+			// so take the write-combining aperture below instead. (IODeviceMemory::withRange() does not make an object
+			// of that class, so the descriptor cannot be asked what it is.)
+			sc->vram = gRealScreen ? nullptr : pages->map();
 			cached = sc->vram != nullptr;
 			pages->release();
 		}
