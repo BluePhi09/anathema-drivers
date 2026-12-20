@@ -39,7 +39,10 @@ uint64_t mk_load_ns(void) { return t_start ? mk_now_ns() - t_start : 0; }
 // ---- logging ---------------------------------------------------------------------------------------------------
 int mk_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) { return vsnprintf(buf, size, fmt, ap); }
 
-void mk_vlog(const char *fmt, va_list ap)
+// Near the end of a stack nothing goes to the kernel's log, which needs about 3 KiB; the record's trace still gets it.
+static const uint32_t kLogStack = 4096;
+
+static void __attribute__((noinline)) vlogNow(const char *fmt, va_list ap)
 {
     char buf[512];
     uint64_t ms = (mk_now_ns() - t_start) / 1000000;
@@ -48,6 +51,8 @@ void mk_vlog(const char *fmt, va_list ap)
     while (n && buf[n - 1] == '\n') buf[--n] = 0;
     IOLog("nvclean %llu.%03llu: %s\n", ms / 1000, ms % 1000, buf);
 }
+
+void mk_vlog(const char *fmt, va_list ap) { if (mk_stack_left() >= kLogStack) vlogNow(fmt, ap); }
 
 void mk_log(const char *fmt, ...)
 {
@@ -62,6 +67,7 @@ void mk_console(const char *fmt, ...)
 {
     char buf[256];
     va_list ap;
+    if (mk_stack_left() < kLogStack) return;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
@@ -69,7 +75,7 @@ void mk_console(const char *fmt, ...)
     mk_log("%s", buf);
 }
 
-void mk_backtrace(void) { OSReportWithBacktrace("nvclean: backtrace"); }
+void mk_backtrace(void) { if (mk_stack_left() >= kLogStack) OSReportWithBacktrace("nvclean: backtrace"); }
 
 uint64_t mk_boot_arg(const char *name, uint64_t def)
 {
@@ -294,24 +300,55 @@ static const uint8_t kStackFill = 0xA5;
 static thread_t markThread;
 static volatile uint8_t *markLow, *markHigh;
 
-__attribute__((noinline)) void mk_stack_mark(void)
+// Fills the caller's unused stack; false if its size makes no sense. Inline: the callers' own frames stay out of it.
+static inline __attribute__((always_inline)) bool stackFill(volatile uint8_t **low, volatile uint8_t **high)
 {
     volatile uint8_t *sp;
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
     uintptr_t left = OSKernelStackRemaining();
-    if (left < 2048 || left > 65536) { markThread = nullptr; return; }
-    markLow = sp - left + 256;
-    markHigh = sp - 512;
-    for (volatile uint8_t *p = markLow; p < markHigh; p++) *p = kStackFill;
-    markThread = current_thread();
+    if (left < 2048 || left > 65536) return false;
+    *low = sp - left + 256;
+    *high = sp - 512;
+    for (volatile uint8_t *p = *low; p < *high; p++) *p = kStackFill;
+    return true;
+}
+
+static uint32_t stackUnused(volatile uint8_t *low, volatile uint8_t *high)
+{
+    volatile uint8_t *p = low;
+    while (p < high && *p == kStackFill) p++;
+    return (uint32_t)(p - low);
+}
+
+__attribute__((noinline)) void mk_stack_mark(void)
+{
+    markThread = stackFill(&markLow, &markHigh) ? current_thread() : nullptr;
 }
 
 uint32_t mk_stack_low(void)
 {
-    if (!markThread || markThread != current_thread()) return 0;
-    volatile uint8_t *p = markLow;
-    while (p < markHigh && *p == kStackFill) p++;
-    return (uint32_t)(p - markLow);
+    return markThread && markThread == current_thread() ? stackUnused(markLow, markHigh) : 0;
+}
+
+static const uint32_t kStackRuns = 3000;        // measured calls of each kind: filling costs about a microsecond
+static uint32_t stackLeast[MK_STACK_KINDS], stackCalls[MK_STACK_KINDS];
+
+__attribute__((noinline)) void mk_stack_run(int kind, mk_thread_fn *fn, void *arg)
+{
+    volatile uint8_t *low, *high;
+    if (__sync_fetch_and_add(&stackCalls[kind], 1) >= kStackRuns || !stackFill(&low, &high)) { fn(arg); return; }
+    fn(arg);
+    uint32_t n = stackUnused(low, high), was;
+    if (!n) n = 1;
+    do { was = stackLeast[kind]; } while ((!was || n < was) && !__sync_bool_compare_and_swap(&stackLeast[kind], was, n));
+}
+
+uint32_t mk_stack_least(int kind, uint32_t *calls) { *calls = stackCalls[kind]; return stackLeast[kind]; }
+
+uint32_t mk_stack_left(void)
+{
+    uintptr_t left = OSKernelStackRemaining();
+    return left > 65536 ? 65536 : (uint32_t)left;
 }
 
 uint64_t mk_thread_id(void) { return thread_tid(current_thread()); }
@@ -367,7 +404,7 @@ struct mk_timer { thread_call_t tc; mk_thread_fn *fn; void *arg; };
 static void timerMain(thread_call_param_t p0, thread_call_param_t)
 {
     mk_timer *t = (mk_timer *)p0;
-    t->fn(t->arg);     // may free t
+    mk_stack_run(MK_STACK_TIMER, t->fn, t->arg);     // may free t
 }
 
 mk_timer *mk_timer_alloc(mk_thread_fn *fn, void *arg)

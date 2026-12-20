@@ -354,7 +354,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     /* the references nv_start_device holds around it; with power management off they count nothing */
     if (rm_ref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_COARSE) != NV_OK || rm_ref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_FINE) != NV_OK)
         mk_trace_pin_error("rm_ref_dynamic_power failed");
+    mk_stack_mark();
     if (!timed("GPU init with GSP (rm_init_adapter)", rm_init_adapter, nv)) goto fail;
+    mk_trace_pin("stack: GPU init left at least %u bytes never used", mk_stack_low());
     rm_unref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_FINE);
     d->started = 1;
     nv->flags |= NV_FLAG_INITIALIZED;
@@ -376,6 +378,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 
 fail:
     nvc_gpu_stop();
+    if (adapter_entered) mk_trace_pin("stack: GPU init and its undoing left at least %u bytes never used", mk_stack_low());
     if (adapter_entered) restore_bar1(desc);
     if (adapter_entered && !nvc_start_late()) clear_screen();
     if (held) {
@@ -433,19 +436,34 @@ void nvc_gpu_stop(void)
 }
 
 /* The kext's interrupt thread: RM's top half, then its locked bottom half when it asks for one. */
+static void handle_irq(void *ours)
+{
+    NvU32 need_bh = 0;
+    if (!rm_isr(NULL, &nvc_the_dev->nv, &need_bh)) return;
+    *(int *)ours = 1;
+    if (need_bh) rm_isr_bh(NULL, &nvc_the_dev->nv);
+}
+
 int nvc_gpu_interrupt(void)
 {
     mk_mutex *l = __atomic_load_n(&irq_lock, __ATOMIC_ACQUIRE);
-    NvU32 need_bh = 0;
     int ours = 0;
     if (!l) return 0;
     mk_mutex_lock(l);
-    if (irq_on && nvc_the_dev) {
-        ours = rm_isr(NULL, &nvc_the_dev->nv, &need_bh) ? 1 : 0;
-        if (ours && need_bh) rm_isr_bh(NULL, &nvc_the_dev->nv);
-    }
+    if (irq_on && nvc_the_dev) mk_stack_run(MK_STACK_IRQ, handle_irq, &ours);
     mk_mutex_unlock(l);
     return ours;
+}
+
+/* How close each kind of thread came to the end of its 16 KiB stack. 0 of 0 calls: it never ran. */
+void nvc_stack_report(const char *when)
+{
+    NvU32 n[MK_STACK_KINDS], least[MK_STACK_KINDS];
+    int i;
+    for (i = 0; i < MK_STACK_KINDS; i++) least[i] = mk_stack_least(i, &n[i]);
+    mk_trace_pin("stack %s, least bytes never used: interrupts %u of %u calls, work items %u of %u, timers %u of %u", when,
+                 least[MK_STACK_IRQ], n[MK_STACK_IRQ], least[MK_STACK_WORK], n[MK_STACK_WORK], least[MK_STACK_TIMER],
+                 n[MK_STACK_TIMER]);
 }
 
 /* ---- what the modesetting core asks of the RM side (Linux: nvidia_get_rm_ops) ---------------------------------- */

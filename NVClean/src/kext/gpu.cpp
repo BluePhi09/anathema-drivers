@@ -287,6 +287,7 @@ void NVCleanGPU::thread(void *arg)
         g->registerService();
     }
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
+    if (ok) nvc_stack_report("at the start");
     if (g->upFn) g->upFn(g->upCtx, ok);
     mk_trace_watch(0);
     // the record stays open a while: what RM reports after the start (watchdog, Xid errors) is still written
@@ -294,6 +295,7 @@ void NVCleanGPU::thread(void *arg)
     if (ok && linger) {
         mk_trace("start finished; the record stays open for %llu s", linger);
         IOSleep((uint32_t)(linger > 3600 ? 3600 : linger) * 1000);
+        nvc_stack_report("after that");
     }
     mk_trace_sync(0);
     panic_watch_end();

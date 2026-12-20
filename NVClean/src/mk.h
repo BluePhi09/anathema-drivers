@@ -76,6 +76,12 @@ uint32_t mk_cpu_count(void);
  * pattern; low returns how many bytes never got used since (0: marked by another thread, or not at all). */
 void mk_stack_mark(void);
 uint32_t mk_stack_low(void);
+/* The same for what runs on other threads: calls fn(arg), and keeps the least that was left for each kind. */
+enum { MK_STACK_IRQ, MK_STACK_WORK, MK_STACK_TIMER, MK_STACK_KINDS };
+void mk_stack_run(int kind, mk_thread_fn *fn, void *arg);
+uint32_t mk_stack_least(int kind, uint32_t *calls);     /* 0: never ran */
+/* Bytes left below the caller; a large number where that means nothing (an interrupt's own stack). */
+uint32_t mk_stack_left(void);
 
 typedef struct mk_mutex mk_mutex;       /* sleeping mutex */
 mk_mutex *mk_mutex_alloc(void);
@@ -224,6 +230,7 @@ void nvc_panic_bar1(int physical, nvc_panic_state *s);      /* 0: as found */
 int nvc_panic_lands(volatile void *px, uint64_t phys);      /* a write to px is at that video memory: 1, 0, -1 unknown */
 void *nvc_panic_surface(uint32_t *pitch, uint32_t *width, uint32_t *height);    /* NULL: not mapped */
 int nvc_gpu_interrupt(void);            /* from the kext's interrupt thread; 1 if the GPU raised it */
+void nvc_stack_report(const char *when);           /* stack use of the other threads, into the record */
 /* After nvc_gpu_start: light the head at the monitor's native mode with a fresh surface. 0: lit, drawing still held
  * until the caller has moved the console to the surface and calls mk_screen_release. Otherwise everything is undone:
  * BAR1 physical, drawing released. */
