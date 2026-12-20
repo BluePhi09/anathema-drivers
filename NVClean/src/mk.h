@@ -45,6 +45,8 @@ int mk_memcmp(const void *a, const void *b, size_t n);
 enum { MK_CACHE_DEFAULT = 0, MK_CACHE_UNCACHED = 1, MK_CACHE_WC = 2 };
 typedef struct mk_dma mk_dma;
 mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits);
+/* One physical range that starts on a multiple of align (a power of two, 4096 or more). Says nothing when there is none. */
+mk_dma *mk_dma_alloc_aligned(uint64_t size, uint64_t align, int cache, unsigned addr_bits);
 void mk_dma_free(mk_dma *d);
 void *mk_dma_va(mk_dma *d);
 uint64_t mk_dma_page(mk_dma *d, uint64_t index);   /* physical address of 4 KiB page index */

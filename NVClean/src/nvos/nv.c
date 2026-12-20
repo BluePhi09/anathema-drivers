@@ -24,6 +24,12 @@ typedef struct nvc_alloc {
 
 static int mk_cache_of(NvU32 t) { return t == NV_MEMORY_CACHED ? MK_CACHE_DEFAULT : t == NV_MEMORY_WRITECOMBINED ? MK_CACHE_WC : MK_CACHE_UNCACHED; }
 
+/* A second kernel mapping of a page of RAM takes an entry from a reserve of the kernel: 3,000 on a machine with 4 GB,
+ * refilled by a thread. Early in the start nothing else is used, and a kernel that finds the reserve empty panics ("Mapping
+ * alias chain exhaustion"). So no larger second mapping than this: RM then gets no mapping, and the start ends with the
+ * boot screen still there. */
+enum { MAP_AGAIN_MAX = 1024 };
+
 static nvc_alloc *alloc_new(NvU64 pages)
 {
     nvc_alloc *a = mk_alloc(sizeof(*a));
@@ -66,20 +72,16 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     if (contiguous) chunk_pages = page_count;
     else if (page_size > 4096) chunk_pages = page_size / 4096;
     else chunk_pages = page_count;
-    /* RM maps its large buffers as a whole (the GSP firmware: about 13,700 pages). Across chunks that is a second
-     * mapping of every page, and each takes an entry from a reserve of the kernel that holds about 4,000 on a machine
-     * with 4 GB and is refilled by a thread: when that thread does not get to run in time, the kernel panics ("Mapping
-     * alias chain exhaustion", seen once, on a busy host). One contiguous buffer has its own mapping of everything.
-     * Where there is none, or not aligned for RM's big pages, the chunks as before. */
-    if (!contiguous && page_size > 4096 && page_count >= 1024) {
-        mk_dma *one = mk_dma_alloc((NvU64)page_count * 4096, 1, mk_cache_of(cache_type), bits);
-        if (one && !(mk_dma_page(one, 0) & (page_size - 1))) {
-            whole = one;
-            chunk_pages = page_count;
-        } else {
-            if (one) mk_dma_free(one);
-            mk_log("system memory: no contiguous buffer of %u pages: in pieces", page_count);
+    /* RM maps its large buffers as a whole (the GSP firmware: 13,733 pages and 4,458 more). Across chunks that is a second
+     * mapping of every page, see MAP_AGAIN_MAX. One contiguous buffer has its own mapping of everything. On RM's page
+     * boundary if there is one; if not, any: the chunks are not on such a boundary either. */
+    if (!contiguous && page_size > 4096 && page_count > MAP_AGAIN_MAX) {
+        whole = mk_dma_alloc_aligned((NvU64)page_count * 4096, page_size, mk_cache_of(cache_type), bits);
+        if (!whole) {
+            whole = mk_dma_alloc_aligned((NvU64)page_count * 4096, 4096, mk_cache_of(cache_type), bits);
+            mk_log("system memory: %u pages: %s", page_count, whole ? "contiguous, not aligned" : "no contiguous buffer, in pieces");
         }
+        if (whole) chunk_pages = page_count;
     }
     a->chunk_pages = chunk_pages;
     a->nchunks = (page_count + chunk_pages - 1) / chunk_pages;
@@ -127,6 +129,10 @@ void *NV_API_CALL nv_alloc_kernel_mapping(nv_state_t *nv, void *priv, NvU64 page
         return (NvU8 *)mk_dma_va(a->chunks[chunk]) + (page % a->chunk_pages) * 4096 + offset;
     /* across chunks, or registered pages: a new mapping of the pages */
     if (page + pages > a->num_pages) return NULL;
+    if (a->chunks && pages > MAP_AGAIN_MAX) {
+        mk_log("system memory: no second mapping of %llu pages: more than the kernel can be asked for", (unsigned long long)pages);
+        return NULL;
+    }
     {
         NvU8 *va = mk_map_pages(&a->phys[page], pages, mk_cache_of(a->cache));
         if (!va) return NULL;
