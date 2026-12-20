@@ -504,6 +504,71 @@ static AnaScanout *scanoutFor(IOFramebuffer *fb)
 }
 static const OSSymbol *gFlushSym;   // "AnathemaFBFlush", made on first use (no guard variables in the kernel)
 
+// ---- the real panel's frame by the GPU's copy engine ---------------------------------------------------------
+// AnathemaRadeon (radeonpresent=1) copies a whole surface to the panel. Its first frames are checked here against the
+// surface, through the processor; one wrong pixel or one failure and the processor copies every frame again.
+static IOService *gPresenter;
+static bool gPresentOff;
+static uint32_t gPresented;
+static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uint32_t w, uint32_t h, uint32_t bpr)
+{
+	static const OSSymbol *sym;
+	static uint32_t asked;
+	if (gPresentOff || w != sc->width || h != sc->height || bpr != sc->rowBytes) return false;
+	if (!gPresenter) {
+		uint32_t on = 0;
+		if (!PE_parse_boot_argn("radeonpresent", &on, sizeof on) || !on) {
+			gPresentOff = true;
+			return false;
+		}
+		if (asked++ % 30) return false;         // not attached yet: now and then
+		OSDictionary *match = IOService::serviceMatching("AnathemaRadeon");
+		if (match) {
+			gPresenter = IOService::copyMatchingService(match);
+			match->release();
+		}
+		if (!gPresenter) return false;
+	}
+	if (!sym) sym = OSSymbol::withCStringNoCopy("AnathemaRadeonPresent");
+	if (!sym) return false;
+	uint64_t t0 = mach_absolute_time();
+	IOReturn r = gPresenter->callPlatformFunction(sym, true, md, (void *)(uintptr_t)off, (void *)(uintptr_t)bpr,
+	                                              (void *)(((uintptr_t)h << 32) | w));
+	uint64_t t1 = mach_absolute_time(), ns;
+	if (r == kIOReturnNotReady) return false;   // the GPU is still coming up
+	if (r != kIOReturnSuccess) {
+		gPresentOff = true;
+		IOLog("anathema-dp: gpu copy refused (0x%x): the processor copies\n", r);
+		return false;
+	}
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	if (gPresented < 4) {
+		IOMemoryMap *map = md->map(kIOMapReadOnly);
+		uint32_t bad = 0, seen = 0, nonzero = 0;
+		if (map && off + (uint64_t)bpr * h <= map->getLength()) {
+			const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
+			for (uint32_t y = 0; y < 32; y++)
+				for (uint32_t x = 0; x < 32; x++) {
+					size_t at = (size_t)((uint64_t)(h - 1) * y / 31) * bpr + (size_t)((uint64_t)(w - 1) * x / 31) * 4;
+					uint32_t a = *(const volatile uint32_t *)(src + at), b = *(const volatile uint32_t *)(sc->base + at);
+					seen++;
+					nonzero += (a & 0xffffff) != 0;
+					bad += ((a ^ b) & 0xffffff) != 0;       // (the panel ignores the top byte)
+				}
+		}
+		if (map) map->release();
+		IOLog("anathema-dp: gpu copy %u: %llu us, %u of %u pixels checked differ (%u not black)\n", gPresented + 1,
+		      ns / 1000, bad, seen, nonzero);
+		if (!seen || bad) {
+			gPresentOff = true;
+			IOLog("anathema-dp: gpu copy not trusted: the processor copies\n");
+			return false;
+		}
+	}
+	gPresented++;
+	return true;
+}
+
 // ---- the real panel's copy -------------------------------------------------------------------------------
 // A surface whose memory the processor does not cache (write-combined, as display surfaces often are) reads at some
 // tens of MB/s with memcpy. SSE4.1's streaming load reads such memory a cache line at a time. The kernel is built
@@ -962,8 +1027,9 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	static const OSSymbol *copySym;
 	if (!copySym) copySym = OSSymbol::withCStringNoCopy("AnathemaFBPipeCopy");
 	if (copySym) fb->callPlatformFunction(copySym, false, nullptr, nullptr, nullptr, nullptr);
-	if (gRealScreen && !ten && srcLen > off) probeCopy(sc->base, src, (size_t)(srcLen - off));
-	for (uint32_t y = 0; y < rows; y++) {
+	const bool byGPU = gRealScreen && !ten && dp_present(sc, md, off, w, h, bpr);
+	if (gRealScreen && !ten && !byGPU && srcLen > off) probeCopy(sc->base, src, (size_t)(srcLen - off));
+	for (uint32_t y = byGPU ? rows : 0; y < rows; y++) {
 		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
 			break;
 		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
@@ -986,7 +1052,8 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	if (gRealScreen && !gTxCount && !gWinStart) {
 		uint64_t ns;
 		absolutetime_to_nanoseconds(t2 - t1, &ns);
-		IOLog("anathema-dp: first panel copy %llu us, %ux%u, fmt %08x\n", ns / 1000, px, rows, fmt);
+		IOLog("anathema-dp: first panel copy %llu us, %ux%u, fmt %08x, by the %s\n", ns / 1000, px, rows, fmt,
+		      byGPU ? "gpu" : "processor");
 	}
 	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
 	if (track) dp_logAfter(sc, sfc, false);
