@@ -1,19 +1,20 @@
 # nvclean
 
-A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, with its display untested,
+A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and
 Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
 **Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** On
-Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test
-passed once, 37 of 37 steps, with the copy engine only (docs/VFIO-TESTPLAN.md). See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
+Blackwell only an RTX 5060 Ti in a VM has run it (19 December 2026): GSP starts, the GPU user client's smoke test passes, and in one
+start the display was lit at 2560x1440, 60 Hz over DisplayPort with the driver's own test pattern, seen on the monitor. That is a
+test pattern, not yet a desktop (docs/VFIO-TESTPLAN.md). See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
 continue.
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |
-| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 ## Before anyone else runs it

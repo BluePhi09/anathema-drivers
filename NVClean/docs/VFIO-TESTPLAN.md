@@ -18,7 +18,8 @@ covers fitting it as a second card. Same shape as AnathemaNouveau's plan
 | R5a, again | build 15087acf8b90: GSP up in 2.5 s; smoke test 17 steps passed, the CPU mapping of video memory among them, then a guest panic at the first `VM_BIND`: kernel stack overflow (4.2). The host and the card were not affected, clean reset. Bindings, channels and EXEC have not run on a card |
 | R5a, third | build 629d3d950d4d: smoke test 27 passed, 1 failed, 8 skipped. First time on a card: `VM_BIND` (system and video memory, sparse, overlap refused) and `CHANNEL_ALLOC`. The first `EXEC` never ran: nothing written after 2 s, no error from RM. No panic, clean shutdown and reset. Cause in 4.2; the fix has not run on a card |
 | R5a, fourth | build 757ea90143bd: **smoke test 37 passed, 0 failed, 0 skipped**. The first work on a card: a value written by `EXEC`, copies to and from video memory, CPU reads and writes of it, sparse reads, an `EXEC` after a wait, and 200 submissions with a median of 57 us from submit to wake (worst 2.6 ms). Our doorbell matches RM's. A buffer closed while mapped was held, then freed. No panic, clean shutdown and reset, no new link errors. One run, one channel, copy engine only |
-| R4, R5-R8 | not run |
+| R4 | **passed, seen on the monitor** (2026-12-19, 18:35 to 18:39, one start, 26C5056a, build 757ea90143bd): 2560x1440 at 59.951 Hz, 241.5 MHz pixel clock, DisplayPort. The owner watched: eight colour bars, the grey ramp, the white edge on all four sides, and the square kept moving. `result ok`, no panic, clean shutdown and reset, no link error. A test pattern: the guest ran no WindowServer, so this is not yet a desktop. The display start took 15.9 s, 15.0 s of it the record's own drive flushes, so the bars came at about 30 s |
+| R5-R8 | not run |
 
 - **ROM**: when the firmware made the card the primary display, Linux's sysfs `rom` file is the shadow at 0xc0000 and
   reads nothing. The VBIOS is readable from a Linux guest through BAR0 at 0x300000 (`NV_PROM_DATA`, 1 MiB, read only);
@@ -141,7 +142,7 @@ Times from the start of the VM; the first four from R3 and the mock card, the di
 |---|---|
 | 0-3 s | the monitor wakes; firmware logo, then Anathema's loader text (1280x800, so large and possibly stretched) |
 | 8-10 s | black, with a block of small white kernel text at the top; then it stands still |
-| 13-20 s | black or "no signal" for a few seconds while the monitor changes mode |
+| 13-20 s (about 30 s in the run of 2026-12-19) | black or "no signal" for a few seconds while the monitor changes mode |
 | then, 100 s | **good**: eight colour bars (white, yellow, cyan, green, magenta, red, blue, near black), a grey ramp below, a thin white edge on all four sides, a white square walking along the bottom |
 | at the end | the last picture stands still for up to 3 minutes (shutdown), then "no signal": the card was reset. Normal |
 
