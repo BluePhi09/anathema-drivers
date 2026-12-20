@@ -495,7 +495,9 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
         settled = true;
         if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
     }
-    return IOFramebuffer::newUserClient(task, security, type, client);
+    const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
+    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) scan_server(task);
+    return rc;
 }
 
 IOReturn NVCleanFB::enableController()

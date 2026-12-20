@@ -19,6 +19,7 @@
 #include "kext.h"
 #include "gpusync.h"
 #include "surffence.h"
+#include "scantwin.h"
 #include "../accel.h"
 
 
@@ -238,6 +239,10 @@ private:
     uint32_t cap;
 };
 
+static IOLock *clientsLock;
+class NVCleanGPUClient;
+static NVCleanGPUClient *openClients;
+
 class NVCleanGPUClient : public IOUserClient {
     OSDeclareDefaultStructors(NVCleanGPUClient)
     task_t task;
@@ -252,6 +257,8 @@ class NVCleanGPUClient : public IOUserClient {
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
+    NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
+    bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
     IOReturn dispatch(uint32_t sel, IOExternalMethodArguments *a);
@@ -269,6 +276,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn bindOne(const agpu_vm_bind_op *op);
     IOReturn unmapRange(uint64_t va, uint64_t size);
     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
+    IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
@@ -298,6 +306,11 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess)
         return kIOReturnNotPrivileged;
     if (!gsync_init() || !sfr_init() || !pollInit()) return kIOReturnNoMemory;
+    if (!clientsLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
+        if (!clientsLock) return kIOReturnNoMemory;
+    }
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
     if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) { c->release(); return kIOReturnError; }
@@ -315,7 +328,12 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     if (!lock) return false;
     sfrOwner = sfr_owner_new();
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
-    return nvc_accel_open(&conn) == AGPU_OK;
+    if (nvc_accel_open(&conn) != AGPU_OK) return false;
+    IOLockLock(clientsLock);
+    nextClient = openClients;
+    openClients = this;
+    IOLockUnlock(clientsLock);
+    return true;
 }
 
 IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
@@ -428,7 +446,7 @@ IOReturn NVCleanGPUClient::vmInit(const agpu_vm_init *a)
     IOLockLock(lock);
     if (vmReady) { IOLockUnlock(lock); return kIOReturnBadArgument; }
     int e = nvc_accel_vm_init(conn, a->kernel_managed_addr, a->kernel_managed_size);
-    if (!e) vmReady = true;
+    if (!e) vmReady = drew = true;
     IOLockUnlock(lock);
     return toIOReturn(e);
 }
@@ -644,6 +662,25 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 // ---- surface write fences (1.1) --------------------------------------------------------------------------------------
 // NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
+// The memory is found by its address in the connections of the same task: the one that asks is seldom the one that draws.
+IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
+{
+    *state = 0;
+    if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+    if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
+    IOReturn rc = kIOReturnNotFound;
+    IOLockLock(clientsLock);
+    for (NVCleanGPUClient *c = openClients; c && rc == kIOReturnNotFound; c = c->nextClient) {
+        if (c->task != task || !c->drew) continue;
+        IOLockLock(c->lock);        // its mappings stay as they are
+        if (!c->closing && nvc_accel_mapped(c->conn, t->va, t->size))
+            rc = scan_twin(task, t->surface_id, t->op, c->conn, t->va, t->size, t->pitch, state);
+        IOLockUnlock(c->lock);
+    }
+    IOLockUnlock(clientsLock);
+    return rc;
+}
+
 IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
 {
     uint32_t i, sets = 0;
@@ -912,6 +949,9 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         if (!sinLen || sinLen % sizeof(agpu_surface_write_fence) || sinLen / sizeof(agpu_surface_write_fence) > kSyncMax)
             return kIOReturnBadArgument;
         return surfaceWriteFence((const agpu_surface_write_fence *)sin, sinLen / sizeof(agpu_surface_write_fence));
+    case AGPU_SURFACE_TWIN:
+        if (!fits<agpu_surface_twin>(sinLen) || nout != 1) return kIOReturnBadArgument;
+        return surfaceTwin((const agpu_surface_twin *)sin, &out[0]);
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:
@@ -994,6 +1034,11 @@ void NVCleanGPUClient::teardown()
     closing = true;
     IOLockUnlock(lock);
     if (clientLog()) mk_log("client: closing");
+    IOLockLock(clientsLock);        // from here no twin call finds this connection
+    for (NVCleanGPUClient **pp = &openClients; *pp; pp = &(*pp)->nextClient)
+        if (*pp == this) { *pp = nextClient; break; }
+    IOLockUnlock(clientsLock);
+    if (drew) scan_twin_gone(task);
     gsync_kick();
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);

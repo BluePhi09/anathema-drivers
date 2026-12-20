@@ -166,7 +166,7 @@ int main(void)
     CHECK(sizeof(struct agpu_sync_transfer) == 32 && sizeof(struct agpu_token) == 16);
     CHECK(AGPU_VM_INIT == 0x10 && AGPU_VM_BIND == 0x11 && AGPU_EXEC == 0x12 && AGPU_BO_NEW == 0x40);   /* nouveau's numbers */
     CHECK(AGPU_SYNC_CREATE == 10 && AGPU_SYNC_WAIT == 15);                                             /* anvgpu's */
-    CHECK(AGPU_ABI_VERSION == 0x10002 && AGPU_FEATURE_VRAM_MAP == 1ull << 19 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
+    CHECK(AGPU_ABI_VERSION == 0x10003 && AGPU_SURFACE_TWIN == 0x4b && sizeof(struct agpu_surface_twin) == 32 && AGPU_FEATURE_VRAM_MAP == 1ull << 19 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
     CHECK(sizeof(struct agpu_surface_write_fence) == 24 && offsetof(struct agpu_surface_write_fence, sync) == 8);
 
     {   /* the page table lookup */

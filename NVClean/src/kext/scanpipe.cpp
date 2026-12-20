@@ -9,6 +9,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../mk.h"
+#include "../accel.h"
 #include "scanpipe.h"
 #include "scanq.h"
 #include "cardcopy.h"
@@ -41,8 +42,12 @@ struct ScanPipe {
     uint64_t refused, late;
     CardCopy *card;                                     // the copy thread's; nvc_pipecopy=1
     bool cardAsked;
-    uint64_t byCard;
+    uint64_t byCard, byTwin;
+    struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
 };
+
+static ScanPipe *thePipe;                               // one display
+static const void *theServer;
 
 static void drop(ScanFrame *f)
 {
@@ -105,10 +110,10 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
     if (!p->copied || now - p->saidAt < kSayNs) return;
     mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
            "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
-           "frame to the next (%llu); %llu by the card", p->copied, (now - p->saidAt) / 1000000,
+           "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
-           p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard);
-    p->mapNs = p->restNs = p->rests = p->byCard = 0;
+           p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
+    p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
     p->saidAt = now;
 }
@@ -131,10 +136,16 @@ static void worker(void *ctx)
         const uint64_t t1 = mk_now_ns();
         if (!p->cardAsked) {
             p->cardAsked = true;
-            if (mk_boot_arg("nvc_pipecopy", 0) == 1) p->card = card_copy_create(p->w, p->h, p->pitch);
+            if (mk_boot_arg("nvc_pipecopy", 0) == 1) {
+                CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
+                IOLockLock(p->lock);
+                p->card = cc;
+                IOLockUnlock(p->lock);
+            }
         }
+        bool twin = false;
         const bool card = p->card && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) &&
-                          card_copy(p->card, c.f.md, c.f.mdOffset, c.f.stride);
+                          card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, &twin);
         const bool ok = card || copy(p, c.f);
         const uint64_t t2 = mk_now_ns();
         drop(&c);
@@ -147,6 +158,7 @@ static void worker(void *ctx)
             first = true;
             p->copied++;
             p->byCard += card;
+            p->byTwin += card && twin;
             p->copyNs += t2 - t1;
             if (t2 - t1 > p->copyMaxNs) p->copyMaxNs = t2 - t1;
         } else {
@@ -177,7 +189,7 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
     p->pitch = pitch;
     p->saidAt = mk_now_ns();
     p->lock = IOLockAlloc();
-    if (p->lock && mk_thread_start(worker, p) == 0) return p;
+    if (p->lock && mk_thread_start(worker, p) == 0) return thePipe = p;
     if (p->lock) IOLockFree(p->lock);
     IOFree(p, sizeof(ScanPipe));
     return nullptr;
@@ -186,6 +198,7 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
 void scan_destroy(ScanPipe *p)
 {
     if (!p) return;
+    thePipe = nullptr;
     scan_events(p, nullptr, nullptr);
     scan_release(p);
     IOLockLock(p->lock);
@@ -220,6 +233,11 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
     IOLockLock(p->lock);
     f->seq = p->q.put(n, now, &old, &oldSeq);
     if (oldSeq) p->dropped++;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < 8; i++) if (p->shown[i].at < p->shown[at].at) at = i;
+    for (uint32_t i = 0; i < 8; i++) if (p->shown[i].sid == f->sid) at = i;
+    p->shown[at].sid = f->sid;
+    p->shown[at].at = now;
     if (p->finishedAt && now - p->finishedAt < 100000000ULL) { p->restNs += now - p->finishedAt; p->rests++; }  // in motion
     p->finishedAt = 0;
     IOLockWakeup(p->lock, &p->q, true);
@@ -262,4 +280,40 @@ IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg)
     p->fn = fn;
     IOLockUnlock(p->lock);
     return kIOReturnSuccess;
+}
+
+void scan_server(const void *task) { theServer = task; }
+
+IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch,
+                   uint64_t *state)
+{
+    ScanPipe *p = thePipe;
+    *state = 0;
+    if (!task || task != theServer) return kIOReturnNotPrivileged;
+    if (!p) return kIOReturnSuccess;
+    const uint64_t now = mk_now_ns();
+    bool shown = false;
+    IOLockLock(p->lock);
+    CardCopy *card = p->card;
+    for (uint32_t i = 0; i < 8; i++) shown |= p->shown[i].sid == sid && now - p->shown[i].at < 10000000000ULL;
+    IOLockUnlock(p->lock);
+    if (!card || card_copy_dead(card)) return kIOReturnSuccess;
+    if (op == AGPU_TWIN_SET) {
+        if (!shown) return kIOReturnNotReady;
+        if (card_twin_set(card, task, sid, from, va, size, pitch)) return kIOReturnNoResources;
+    } else if (op == AGPU_TWIN_CLEAR) {
+        card_twin_clear(card, task, sid);
+    }
+    *state = (shown ? AGPU_TWIN_SHOWN : 0) | (card_twin_is_set(card, sid) ? AGPU_TWIN_IS_SET : 0);
+    return kIOReturnSuccess;
+}
+
+void scan_twin_gone(const void *task)
+{
+    ScanPipe *p = thePipe;
+    if (!p || !task || task != theServer) return;
+    IOLockLock(p->lock);
+    CardCopy *card = p->card;
+    IOLockUnlock(p->lock);
+    if (card) card_twin_clear(card, task, 0);
 }

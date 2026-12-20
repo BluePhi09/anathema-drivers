@@ -3,6 +3,7 @@
 // mapped until they have not been used for a while.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "../accel.h"
 #include "../mk.h"
@@ -11,7 +12,7 @@
 // the connection's address space: the push, the lit surface, the surfaces' slots, then the channel's own range
 static const uint64_t kPushVA = 0x10000000ULL, kLitVA = 0x40000000ULL, kSlotVA = 0x80000000ULL, kSlotSize = 0x8000000ULL,
                       kKernelVA = 0x200000000ULL, kKernelSize = 0x4000000ULL, kIdleNs = 10000000000ULL, kLimitNs = 200000000ULL;
-static const uint32_t kSlots = 6;
+static const uint32_t kSlots = 6, kTwins = 6;      // the twins' slots follow the surfaces'
 
 struct CardSlot {
     IOMemoryDescriptor *md;         // retained and prepared
@@ -19,13 +20,24 @@ struct CardSlot {
     uint64_t size, usedAt;
 };
 
+struct CardTwin {
+    const void *owner;
+    nvc_accel_bo *bo;
+    uint64_t va, mapped;            // of the first pixel; bytes mapped from the slot's start
+    uint32_t sid, pitch;            // sid 0: free
+    uint64_t order;
+};
+
 struct CardCopy {
+    IOLock *lock;                   // the copy thread and the twins' callers: RM objects, slots, the push
     nvc_accel_conn *conn;
     nvc_accel_chan *chan;
     nvc_accel_bo *lit, *pushBo;
     IOBufferMemoryDescriptor *push;
     uint32_t w, h, pitch;
     CardSlot slot[kSlots];
+    CardTwin twin[kTwins];
+    uint64_t twins;
     bool pushMapped, litMapped, dead;
 };
 
@@ -82,12 +94,71 @@ static int slotOf(CardCopy *c, IOMemoryDescriptor *md, uint64_t now)
     return at;
 }
 
+static void twinDrop(CardCopy *c, uint32_t i)
+{
+    CardTwin &t = c->twin[i];
+    if (!t.sid) return;
+    nvc_accel_unmap(c->conn, kSlotVA + (kSlots + i) * kSlotSize, t.mapped);
+    nvc_accel_bo_free(c->conn, t.bo);
+    bzero(&t, sizeof(t));
+}
+
+int card_twin_set(CardCopy *c, const void *owner, uint32_t sid, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch)
+{
+    if (!sid || va & 3 || pitch & 3 || pitch < c->w * 4 || size > kSlotSize - 65536 || size < (uint64_t)pitch * (c->h - 1) + c->w * 4)
+        return AGPU_EINVAL;
+    IOLockLock(c->lock);
+    int e = c->dead ? AGPU_ENODEV : AGPU_OK;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < kTwins; i++) if (c->twin[i].order < c->twin[at].order) at = i;     // free ones have 0
+    for (uint32_t i = 0; i < kTwins; i++) if (c->twin[i].sid == sid) at = i;
+    if (!e) {
+        // an older twin makes room only if it is the same surface's: another's pages may be stale
+        if (c->twin[at].sid && c->twin[at].sid != sid) e = AGPU_ENOSPC;
+        else twinDrop(c, at);
+    }
+    CardTwin t = {};
+    uint64_t off = 0;
+    if (!e) e = nvc_accel_bo_at(from, va, size, c->conn, &t.bo, &off);
+    if (!e) {
+        const uint64_t skip = off & 0xffff, slot = kSlotVA + (kSlots + at) * kSlotSize;    // video memory: 64 KiB pages
+        t.mapped = (skip + size + 0xffff) & ~0xffffULL;
+        e = nvc_accel_map(c->conn, t.bo, off - skip, slot, t.mapped, 0);
+        if (e) nvc_accel_bo_free(c->conn, t.bo);
+        t.va = slot + skip; t.owner = owner; t.sid = sid; t.pitch = pitch; t.order = ++c->twins;
+        if (!e) c->twin[at] = t;
+    }
+    IOLockUnlock(c->lock);
+    if (e) mk_log("card copy: no twin for surface %u (%d)", sid, e);
+    else mk_log("card copy: surface %u has a twin, %llu bytes, pitch %u", sid, (unsigned long long)size, pitch);
+    return e;
+}
+
+void card_twin_clear(CardCopy *c, const void *owner, uint32_t sid)
+{
+    IOLockLock(c->lock);
+    for (uint32_t i = 0; i < kTwins; i++)
+        if (c->twin[i].sid && c->twin[i].owner == owner && (!sid || c->twin[i].sid == sid)) twinDrop(c, i);
+    IOLockUnlock(c->lock);
+}
+
+bool card_twin_is_set(CardCopy *c, uint32_t sid)
+{
+    bool is = false;
+    IOLockLock(c->lock);
+    for (uint32_t i = 0; i < kTwins; i++) is |= sid && !c->dead && c->twin[i].sid == sid;
+    IOLockUnlock(c->lock);
+    return is;
+}
+
 CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
 {
     if (!nvc_accel_ready()) return nullptr;
     CardCopy *c = (CardCopy *)IOMallocZero(sizeof(CardCopy));
     if (!c) return nullptr;
     c->w = width; c->h = height; c->pitch = pitch;
+    c->lock = IOLockAlloc();
+    if (!c->lock) { IOFree(c, sizeof(*c)); return nullptr; }
     const uint32_t sub = 4;
     uint32_t cls = 0, n = 0;
     uint64_t litSize = 0;
@@ -120,25 +191,32 @@ void card_copy_destroy(CardCopy *c)
     if (!c) return;
     if (c->chan) nvc_accel_chan_free(c->conn, c->chan);     // first: nothing reads or writes after it
     for (uint32_t i = 0; i < kSlots; i++) slotDrop(c, i);
+    for (uint32_t i = 0; i < kTwins; i++) twinDrop(c, i);
     if (c->pushMapped) nvc_accel_unmap(c->conn, kPushVA, 4096);
     if (c->pushBo) nvc_accel_bo_free(c->conn, c->pushBo);
     if (c->push) { c->push->complete(); c->push->release(); }
     if (c->lit) nvc_accel_bo_free(c->conn, c->lit);         // with its mapping
     if (c->conn) nvc_accel_close(c->conn);
+    IOLockFree(c->lock);
     IOFree(c, sizeof(*c));
 }
 
 bool card_copy_dead(const CardCopy *c) { return !c || c->dead; }
 
-bool card_copy(CardCopy *c, IOMemoryDescriptor *md, uint64_t off, uint32_t stride)
+static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, bool *twin)
 {
-    if (card_copy_dead(c) || !c->w || !c->h) return false;
     const uint64_t now = mk_now_ns();
     const uint32_t line = c->w * 4;
-    if (off + (uint64_t)(c->h - 1) * stride + line > md->getLength()) return false;
-    const int at = slotOf(c, md, now);
-    if (at < 0) { c->dead = true; return false; }
-    const uint64_t from = kSlotVA + (uint32_t)at * kSlotSize + off, to = kLitVA;
+    const uint64_t to = kLitVA;
+    uint64_t from = 0;
+    for (uint32_t i = 0; i < kTwins && !from; i++)
+        if (sid && c->twin[i].sid == sid) { from = c->twin[i].va; stride = c->twin[i].pitch; *twin = true; }
+    if (!from) {
+        if (off + (uint64_t)(c->h - 1) * stride + line > md->getLength()) return false;
+        const int at = slotOf(c, md, now);
+        if (at < 0) { c->dead = true; return false; }
+        from = kSlotVA + (uint32_t)at * kSlotSize + off;
+    }
     // OFFSET_IN_UPPER 0x400 .. LINE_COUNT 0x41c; LAUNCH_DMA 0x300: non-pipelined, flush, both sides pitch, many lines
     volatile uint32_t *p = (volatile uint32_t *)c->push->getBytesNoCopy();
     const uint32_t head = 1u << 29 | 4u << 13;
@@ -158,4 +236,14 @@ bool card_copy(CardCopy *c, IOMemoryDescriptor *md, uint64_t off, uint32_t strid
     }
     if (e) { mk_log("card copy: failed (%d): from here the processor copies the frames", e); c->dead = true; }
     return !e;
+}
+
+bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, bool *twin)
+{
+    *twin = false;
+    if (!c || !c->w || !c->h) return false;
+    IOLockLock(c->lock);
+    const bool ok = !c->dead && copyLocked(c, sid, md, off, stride, twin);
+    IOLockUnlock(c->lock);
+    return ok;
 }

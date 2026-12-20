@@ -3,6 +3,7 @@
 #ifndef NVCLEAN_SCANPIPE_H
 #define NVCLEAN_SCANPIPE_H
 #include "AnaScanout.h"
+#include "scantwin.h"
 
 struct ScanPipe;
 // va: the lit surface's kernel mapping, 32-bit pixels, pitch bytes a row. NULL when there is no memory or no thread.

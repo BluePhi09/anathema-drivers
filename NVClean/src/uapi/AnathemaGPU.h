@@ -28,8 +28,8 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 2                        /* additions only: selectors, parameters, feature bits, struct tails.
-                                                   1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP */
+#define AGPU_ABI_MINOR 3                        /* additions only: selectors, parameters, feature bits, struct tails.
+                                                   1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP. 1.3: SURFACE_TWIN */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
 /* ---- selectors (IOConnectCallMethod) -----------------------------------------------------------------------------
@@ -64,6 +64,7 @@ enum agpu_selector {
     AGPU_BO_FROM_IOSURFACE = 0x48, /* struct in: agpu_bo_from_iosurface  struct out: agpu_bo_info */
     AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
     AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
+    AGPU_SURFACE_TWIN      = 0x4b, /* 1.3: struct in: agpu_surface_twin  out: AGPU_TWIN_* */
     AGPU_SELECTOR_LIMIT    = 0x80
 };
 
@@ -252,6 +253,27 @@ struct agpu_surface_write_fence {
     uint32_t plane;                             /* 0: the whole surface (the only value 1.1 takes) */
     struct agpu_sync sync;                      /* BINARY = point 1, TIMELINE = timeline_value (not 0); handle 0:
                                                    forget this connection's write fences on the surface */
+};
+
+/* SURFACE_TWIN (1.3): a frame stays in video memory on its way to the screen. The display server draws a display's
+ * IOSurface in an image of its own; instead of bringing it back into the surface's pages, from where the display would fetch
+ * it again, it copies it into a linear buffer in VRAM, the surface's twin, and names that buffer here once. From then on
+ * the display shows the twin whenever it is handed the surface. The caller finishes each copy into the twin before it
+ * hands the surface over. Only for the process that has the display's framebuffer open. The buffer is named by its GPU
+ * address in any AnathemaGPU connection of the same process, so whoever draws needs no handle of the memory.
+ * Every op returns what holds after it: SHOWN without SET asks for a twin; SET gone (the display's card copy ended)
+ * means the surface's pages are what is shown again. */
+#define AGPU_TWIN_QUERY 0u
+#define AGPU_TWIN_SET   1u                      /* va, size, pitch; replaces an earlier twin */
+#define AGPU_TWIN_CLEAR 2u                      /* the pages hold the picture again */
+#define AGPU_TWIN_SHOWN  0x1u                   /* out: the display showed this surface lately and can show a twin */
+#define AGPU_TWIN_IS_SET 0x2u                   /* out: it has a twin */
+struct agpu_surface_twin {
+    uint32_t surface_id;                        /* IOSurfaceGetID; 0 is refused */
+    uint32_t op;
+    uint64_t va, size;                          /* bytes from the first pixel; 4-byte aligned */
+    uint32_t pitch;
+    uint32_t pad;                               /* 0 */
 };
 
 /* ---- channels and submission --------------------------------------------------------------------------------------- */

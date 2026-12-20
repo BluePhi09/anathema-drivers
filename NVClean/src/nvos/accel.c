@@ -67,7 +67,7 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define USERD_GP_GET    0x88            /* Nvc46fControl */
 #define USERD_GP_PUT    0x8c
 
-typedef struct vmap { NvU64 va, size; NvHandle hDma, hMem; int ownDma; } vmap;
+typedef struct vmap { NvU64 va, size, off; NvHandle hDma, hMem; int ownDma; } vmap;
 typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
 
 struct nvc_accel_conn {
@@ -643,13 +643,11 @@ int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages,
     return AGPU_OK;
 }
 
-int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
+/* a memory object of one client as an object of c. As the kernel: the user client decides what may be duplicated. */
+static int dupInto(nvc_accel_conn *c, NvHandle hClient, NvHandle hMem, NvU64 size, const char *what, nvc_accel_bo **out)
 {
     nvidia_kernel_rmapi_ops_t o;
-    NvU32 hClient, hMem;
-    nvc_accel_bo *b;
-    if (!nvc_display_memory(&hClient, &hMem, size)) return AGPU_ENODEV;
-    b = mk_alloc(sizeof(*b));
+    nvc_accel_bo *b = mk_alloc(sizeof(*b));
     if (!b) return AGPU_ENOMEM;
     b->hMem = newHandle(c);
     mk_memset(&o, 0, sizeof(o));
@@ -659,15 +657,43 @@ int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
     o.params.dupObject.hObject = b->hMem;
     o.params.dupObject.hClientSrc = hClient;
     o.params.dupObject.hObjectSrc = hMem;
-    rm_kernel_rmapi_op(NULL, &o);               /* as the kernel: both clients are ours */
+    rm_kernel_rmapi_op(NULL, &o);
     if (o.params.dupObject.status) {
-        mk_log("accel: duplicate of the lit surface -> 0x%x", o.params.dupObject.status);
+        mk_log("accel: duplicate of %s -> 0x%x", what, o.params.dupObject.status);
         mk_free(b, sizeof(*b));
         return status_err(o.params.dupObject.status);
     }
-    b->size = *size;
+    b->size = size;
     *out = b;
     return AGPU_OK;
+}
+
+int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
+{
+    NvU32 hClient, hMem;
+    if (!nvc_display_memory(&hClient, &hMem, size)) return AGPU_ENODEV;
+    return dupInto(c, hClient, hMem, *size, "the lit surface", out);
+}
+
+int nvc_accel_mapped(nvc_accel_conn *c, uint64_t va, uint64_t size)
+{
+    NvU32 i;
+    for (i = 0; size && va + size > va && i < c->nmaps; i++)
+        if (va >= c->maps[i].va && va + size <= c->maps[i].va + c->maps[i].size) return 1;
+    return 0;
+}
+
+int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *off)
+{
+    NvU32 i;
+    if (!size || va + size < va) return AGPU_EINVAL;
+    for (i = 0; i < from->nmaps; i++) {
+        const vmap *m = &from->maps[i];
+        if (va < m->va || va + size > m->va + m->size) continue;
+        *off = m->off + (va - m->va);
+        return dupInto(c, from->hClient, m->hMem, m->off + m->size, "a surface's twin", out);
+    }
+    return AGPU_EINVAL;
 }
 
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
@@ -745,6 +771,7 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 si
         return status_err(o.params.mapMemoryDma.status);
     }
     c->maps[c->nmaps].va = va; c->maps[c->nmaps].size = size; c->maps[c->nmaps].hDma = hDma;
+    c->maps[c->nmaps].off = off;
     c->maps[c->nmaps].hMem = hMem; c->maps[c->nmaps].ownDma = !s;
     c->nmaps++;
     return AGPU_OK;
