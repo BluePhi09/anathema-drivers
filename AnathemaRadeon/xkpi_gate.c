@@ -146,10 +146,29 @@ xkpi_gate_close(void *cookie)
 	kfree(c);
 }
 
-static unsigned int refused_logged, failed_logged;
 
 /* data: a kernel copy of the argument, IOCPARM_LEN(cmd) bytes, written back by the caller. Returns a positive errno. */
 int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
+static unsigned int refused_logged;
+
+/* true the first time this command fails this way */
+static int
+first_time(unsigned int cmd, long r)
+{
+	static struct { unsigned int cmd; long r; } seen[32];
+	static unsigned int n;
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		if (seen[i].cmd == cmd && seen[i].r == r)
+			return (0);
+	if (n == 32)
+		return (0);
+	seen[n].cmd = cmd;
+	seen[n++].r = r;
+	return (1);
+}
+
 int
 xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data)
 {
@@ -169,7 +188,7 @@ xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data)
 	t->bsd_ioctl_len = 0;
 	if (r == -ERESTARTSYS)
 		return (EINTR);
-	if (r < 0 && r != -ETIME && failed_logged++ < 16)	/* the first failures say what a program could not do */
+	if (r < 0 && r != -ETIME && first_time(cmd, r))	/* each way of failing once: repeats must not hide a new one */
 		printf("AnathemaRadeon: gate: ioctl %#x failed: %ld\n", cmd, r);
 	return (r < 0 ? (int)-r : 0);
 }
@@ -253,8 +272,11 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 	const char *what = "allocating";	/* for the log, when it fails */
 	int cache = 2, r;
 
-	if (size == 0 || ((offset | size | fixed) & PAGE_MASK) != 0)
+	if (size == 0 || ((offset | size | fixed) & PAGE_MASK) != 0) {
+		printf("AnathemaRadeon: gate: mmap: bad request: %#llx bytes at %#llx, address %#llx\n",
+		    (unsigned long long)size, (unsigned long long)offset, (unsigned long long)fixed);
 		return (EINVAL);
+	}
 	bo = bo_at(c, offset, size);
 	if (bo == NULL) {
 		printf("AnathemaRadeon: gate: mmap: no buffer of %#llx bytes at %#llx\n", (unsigned long long)size,
@@ -298,6 +320,12 @@ xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_
 	list_add(&m->link, &c->maps);
 	mutex_unlock(&c->lock);
 	*addr = m->addr;
+	{
+		static int logged;
+
+		if (logged++ < 4)
+			printf("AnathemaRadeon: gate: mmap: %zu pages mapped, cache %d\n", n, cache);
+	}
 	return (0);
 out:
 	printf("AnathemaRadeon: gate: mmap: %s failed: %d (%zu pages, domains %#x of %#x, cache %d, first page %#llx)\n", what, r, n,

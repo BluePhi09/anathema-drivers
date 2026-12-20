@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -276,6 +277,8 @@ andrm_ioctl(int fd, unsigned long cmd, void *arg)
 	unref(c);
 	if (e == 0)
 		return 0;
+	if (getenv("ANDRM_DEBUG") != NULL)
+		fprintf(stderr, "andrm: ioctl %#lx failed: %llu\n", cmd, (unsigned long long)e);
 	errno = darwin_errno(e);
 	return -1;
 }
@@ -297,6 +300,9 @@ andrm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
 		munmap(addr, in[1]);	/* the caller's reservation: the kernel only maps into free space */
 	if (andrm_be_call(c->port, ANRADEON_MMAP, in, 3, out, 2, NULL, 0) != 0 || out[0] != 0) {
 		unref(c);
+		fprintf(stderr, "andrm: mapping %#llx bytes at %#llx failed: %s %llu\n", (unsigned long long)in[1],
+		    (unsigned long long)in[0], out[0] != 0 ? "kext error" : "the call did not reach the kext",
+		    (unsigned long long)out[0]);
 		errno = out[0] != 0 ? darwin_errno(out[0]) : ENXIO;
 		return MAP_FAILED;
 	}
