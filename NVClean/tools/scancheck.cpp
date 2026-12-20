@@ -1,6 +1,7 @@
 // scancheck.cpp: host test of the display pipe's frame logic (src/kext/scanq.h), built and run by build.sh.
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
+#include <initializer_list>
 #include "../src/kext/scanq.h"
 
 static int fails;
@@ -37,6 +38,22 @@ int main()
     CHECK(scan_rows(4, 3, 20, 56) == 3 && scan_rows(4, 3, 20, 55) == 2);
     CHECK(scan_rows(4, 3, 15, 999) == 0 && scan_rows(0, 3, 16, 999) == 0 && scan_rows(4, 0, 16, 999) == 0);
     CHECK(scan_rows(0xffffffffu, 2, 0xffffffffu, ~0ULL) == 0);
+
+    // windows: every row once, in order, inside its window, and none larger than allowed unless one row is
+    for (uint32_t stride : { 7680u, 10240u, 7684u, 4096u, 2000000u })
+        for (uint64_t base : { 0ULL, 64ULL, 4095ULL, 70000ULL }) {
+            const uint32_t px = stride / 4 - 1, rows = 1440;
+            uint32_t y = 0, n;
+            for (uint64_t start, len; y < rows; y += n) {
+                const uint64_t off = base + (uint64_t)y * stride;
+                n = scan_window(off, px, stride, rows - y, 1 << 20, &start, &len);
+                CHECK(n && n <= rows - y && !(start & 4095) && start <= off && off - start < 4096);
+                CHECK(off + (uint64_t)(n - 1) * stride + px * 4ULL == start + len && (len <= 1 << 20 || n == 1));
+                CHECK(n == rows - y || len + stride > 1 << 20);
+                if (!n) break;
+            }
+            CHECK(y == rows);
+        }
 
     uint32_t in[2] = { 0x3ff00000u, 0x000ffc00u | 0x3ffu }, out[3] = { 0, 0, 7 };
     scan_line(out, in, 2, true);

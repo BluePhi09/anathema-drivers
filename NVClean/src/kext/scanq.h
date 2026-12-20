@@ -69,6 +69,19 @@ static inline uint32_t scan_rows(uint32_t w, uint32_t h, uint32_t stride, uint64
     return n < h ? (uint32_t)n : h;
 }
 
+// The rows that fit into one window of at most max bytes, starting at row y whose first byte is at off in the surface's
+// memory. The window starts at the page before off (*start) and is *len bytes long. At least one row.
+static inline uint32_t scan_window(uint64_t off, uint32_t px, uint32_t stride, uint32_t left, uint64_t max, uint64_t *start,
+                                   uint64_t *len)
+{
+    const uint64_t page = 4096, skip = off & (page - 1), line = (uint64_t)px * 4;
+    uint64_t n = skip + line < max ? (max - skip - line) / stride + 1 : 1;
+    if (n > left) n = left;
+    *start = off - skip;
+    *len = skip + (n - 1) * stride + line;
+    return (uint32_t)n;
+}
+
 static inline void scan_line(uint32_t *out, const uint32_t *in, uint32_t px, bool ten)
 {
     if (!ten) { __builtin_memcpy(out, in, (uint64_t)px * 4); return; }

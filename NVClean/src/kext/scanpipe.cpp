@@ -58,23 +58,31 @@ static void tell(ScanPipe *p, uint64_t seq)
 }
 
 // What does not fit is cut, what the frame does not cover is black.
+// The surface is mapped a window at a time: its pages are mapped by WindowServer already, and every further mapping of a
+// page takes an entry from a small reserve of the kernel (nvos/nv.c, nv_alloc_pages). A whole 2560x1440 frame would take
+// 3600 of the about 4000 a machine with 4 GB has; a window takes 257 at most and gives them back.
 static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
 {
-    IOMemoryMap *map = f.md->map(kIOMapReadOnly);
-    if (!map) return false;
-    const uint64_t len = map->getLength();
-    const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + f.mdOffset;
+    const uint64_t size = f.md->getLength(), max = 1024 * 1024;
     const uint32_t px = f.w < p->w ? f.w : p->w;
-    uint32_t rows = f.mdOffset < len ? scan_rows(px, f.h, f.stride, len - f.mdOffset) : 0;
+    uint32_t rows = f.mdOffset < size ? scan_rows(px, f.h, f.stride, size - f.mdOffset) : 0;
     if (rows > p->h) rows = p->h;
-    const bool ten = scan_ten(f.format);
-    for (uint32_t y = 0; y < rows; y++) {
-        uint8_t *out = p->va + (size_t)y * p->pitch;
-        scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)y * f.stride), px, ten);
-        if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
-    }
-    map->release();
     if (!rows) return false;
+    const bool ten = scan_ten(f.format);
+    for (uint32_t y = 0; y < rows;) {
+        uint64_t start, len;
+        const uint64_t off = f.mdOffset + (uint64_t)y * f.stride;
+        const uint32_t n = scan_window(off, px, f.stride, rows - y, max, &start, &len);
+        IOMemoryMap *map = f.md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique, start, len);
+        if (!map) return false;
+        const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
+        for (uint32_t k = 0; k < n; k++, y++) {
+            uint8_t *out = p->va + (size_t)y * p->pitch;
+            scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)k * f.stride), px, ten);
+            if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
+        }
+        map->release();
+    }
     for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
     return true;
