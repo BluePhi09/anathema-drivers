@@ -10,6 +10,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <sys/systm.h>
@@ -26,6 +27,10 @@ static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wa
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
 
 static bool clientLog(void) { static int on = -1; if (on < 0) on = mk_boot_arg("nvc_clientlog", 0) != 0; return on; }
+// nvc_worklog=S: every S seconds, for each channel with news, whose it is and how much of its work the card has finished.
+// The number is the one the card itself writes at the end of each EXEC, so it tells who draws: a desktop drawn by the
+// processor leaves WindowServer's channels at 0.
+static uint32_t workLog(void) { static int s = -1; if (s < 0) s = (int)(mk_boot_arg("nvc_worklog", 0) & 0xfff); return (uint32_t)s; }
 static IOReturn toIOReturn(int e)
 {
     switch (e) {
@@ -53,28 +58,47 @@ struct Chan {
     IOLock *lock;           // pushes are in order per channel
     Chan *nextLive;         // the poller's list
     bool lost, dumped;      // dumped: nvc_accel_chan_dump ran, once a channel
+    uint64_t told;          // nvc_worklog: the finished value last logged
+    uint32_t id;            // and whose channel this is
+    int pid;
+    char name[32];
 };
 
 static IOLock *pollLock;
 static Chan *liveChans;
 static bool pollRunning;
 static int pollEvent;
+static uint32_t chanIds;
+
+static void chanTell(const Chan *c, uint64_t done, const char *end)
+{
+    mk_log("work: %s[%d] channel %u: the card finished %llu of %llu%s", c->name, c->pid, c->id,
+           (unsigned long long)done, (unsigned long long)c->submitted, end);
+}
 
 static void pollThread(void *)
 {
+    uint64_t nextTell = 0;
     IOLockLock(pollLock);
     for (;;) {
-        bool busy = false;
+        bool busy = false, untold = false;
+        bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             gsync_fence_complete(c->fence, done);
             if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
             if (!c->lost && done < c->submitted) busy = true;
+            if (done == c->told) continue;
+            if (tell) { chanTell(c, done, ""); c->told = done; }
+            else untold = true;
         }
+        if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
         if (busy) {
             uint64_t deadline;
             clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
+        } else if (untold && workLog()) {
+            IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
         }
@@ -104,7 +128,10 @@ static bool pollInit(void)
 
 static void pollAdd(Chan *c)
 {
+    c->pid = proc_selfpid();
+    proc_selfname(c->name, sizeof(c->name));
     IOLockLock(pollLock);
+    c->id = ++chanIds;
     c->nextLive = liveChans;
     liveChans = c;
     IOLockUnlock(pollLock);
@@ -677,6 +704,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         for (int i = 0; i < 5000 && nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv); i++)
             IOSleep(1);
     }
+    if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
     IOLockLock(lock);
     if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
