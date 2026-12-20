@@ -2,7 +2,8 @@
 //
 // The accelerator hands a frame over inside the family's transaction handling, where nothing may wait. The frame's
 // content may still be on its way from the GPU: the surface fence registry (surffence.h) knows which writes are to be
-// waited for, so the waiting and the copy happen here. The copy is the processor's, through BAR1 (write-combined).
+// waited for, so the waiting and the copy happen here. The copy is the processor's, through BAR1 (write-combined),
+// or with nvc_pipecopy=1 the card's (cardcopy.cpp).
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -10,6 +11,7 @@
 #include "../mk.h"
 #include "scanpipe.h"
 #include "scanq.h"
+#include "cardcopy.h"
 #include "surffence.h"
 
 // At 60 Hz three frames. A writer that has not finished by then is not waited for again for a while (sfr_penalize), so
@@ -37,6 +39,9 @@ struct ScanPipe {
     // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
     uint64_t mapNs, restNs, rests, finishedAt;
     uint64_t refused, late;
+    CardCopy *card;                                     // the copy thread's; nvc_pipecopy=1
+    bool cardAsked;
+    uint64_t byCard;
 };
 
 static void drop(ScanFrame *f)
@@ -100,10 +105,10 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
     if (!p->copied || now - p->saidAt < kSayNs) return;
     mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
            "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
-           "frame to the next (%llu)", p->copied, (now - p->saidAt) / 1000000,
+           "frame to the next (%llu); %llu by the card", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
-           p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests);
-    p->mapNs = p->restNs = p->rests = 0;
+           p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard);
+    p->mapNs = p->restNs = p->rests = p->byCard = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
     p->saidAt = now;
 }
@@ -124,7 +129,13 @@ static void worker(void *ctx)
             gaveUp = true;
         }
         const uint64_t t1 = mk_now_ns();
-        const bool ok = copy(p, c.f);
+        if (!p->cardAsked) {
+            p->cardAsked = true;
+            if (mk_boot_arg("nvc_pipecopy", 0) == 1) p->card = card_copy_create(p->w, p->h, p->pitch);
+        }
+        const bool card = p->card && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) &&
+                          card_copy(p->card, c.f.md, c.f.mdOffset, c.f.stride);
+        const bool ok = card || copy(p, c.f);
         const uint64_t t2 = mk_now_ns();
         drop(&c);
         IOLockLock(p->lock);
@@ -135,6 +146,7 @@ static void worker(void *ctx)
         if (ok) {
             first = true;
             p->copied++;
+            p->byCard += card;
             p->copyNs += t2 - t1;
             if (t2 - t1 > p->copyMaxNs) p->copyMaxNs = t2 - t1;
         } else {
@@ -182,6 +194,7 @@ void scan_destroy(ScanPipe *p)
     while (!p->ended) IOLockSleep(p->lock, &p->ended, THREAD_UNINT);
     IOLockUnlock(p->lock);
     scan_release(p);                                    // one that came in between
+    card_copy_destroy(p->card);
     IOLockFree(p->lock);
     IOFree(p, sizeof(ScanPipe));
 }

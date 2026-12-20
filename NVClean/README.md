@@ -108,6 +108,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
 | `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |
 | `nvc_early=0` | with `nvc_pipe=1`: offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
+| `nvc_pipecopy=1` | with `nvc_pipe=1`: the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
 | `nvc_sync=N` | what waits for the record: 0 nothing, 1 each stage and each error line (default; the other lines follow within 250 ms), 2 every line of the whole start. During the display start each write also has the drive flush its cache. With 2 a display start takes about 15 s longer. `nvc_pause`, and a start after a boot that died in one, go line by line by themselves |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |

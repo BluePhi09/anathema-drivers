@@ -643,6 +643,33 @@ int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages,
     return AGPU_OK;
 }
 
+int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
+{
+    nvidia_kernel_rmapi_ops_t o;
+    NvU32 hClient, hMem;
+    nvc_accel_bo *b;
+    if (!nvc_display_memory(&hClient, &hMem, size)) return AGPU_ENODEV;
+    b = mk_alloc(sizeof(*b));
+    if (!b) return AGPU_ENOMEM;
+    b->hMem = newHandle(c);
+    mk_memset(&o, 0, sizeof(o));
+    o.op = NV04_DUP_OBJECT;
+    o.params.dupObject.hClient = c->hClient;
+    o.params.dupObject.hParent = c->hDevice;
+    o.params.dupObject.hObject = b->hMem;
+    o.params.dupObject.hClientSrc = hClient;
+    o.params.dupObject.hObjectSrc = hMem;
+    rm_kernel_rmapi_op(NULL, &o);               /* as the kernel: both clients are ours */
+    if (o.params.dupObject.status) {
+        mk_log("accel: duplicate of the lit surface -> 0x%x", o.params.dupObject.status);
+        mk_free(b, sizeof(*b));
+        return status_err(o.params.dupObject.status);
+    }
+    b->size = *size;
+    *out = b;
+    return AGPU_OK;
+}
+
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 {
     if (!b) return;

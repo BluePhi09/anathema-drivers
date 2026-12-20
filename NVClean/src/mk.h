@@ -255,6 +255,7 @@ int nvc_gpu_interrupt(void);            /* from the kext's interrupt thread; 1 i
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
 
 #ifdef __cplusplus
 }

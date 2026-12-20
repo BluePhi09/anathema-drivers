@@ -654,6 +654,19 @@ done:
     return rc;
 }
 
+/* src/rm/kapi_mem.c */
+void nvc_kapi_memory(const struct NvKmsKapiDevice *dev, const struct NvKmsKapiMemory *mem, NvU32 *hClient, NvU32 *hMem, NvU64 *size);
+
+/* The lit surface's memory object, to be duplicated (accel.c). 0: nothing is lit. */
+int nvc_display_memory(NvU32 *hClient, NvU32 *hMem, uint64_t *size)
+{
+    if (!kdev || !kmem || !ksurf) return 0;
+    NvU64 bytes = 0;
+    nvc_kapi_memory(kdev, kmem, hClient, hMem, &bytes);
+    *size = bytes;
+    return 1;
+}
+
 void nvc_display_stop(void)
 {
     panic_surf.va = NULL;
