@@ -1,0 +1,232 @@
+// scanpipe.cpp: copies the accelerator's frames onto the lit surface (scanpipe.h), on a thread of its own.
+//
+// The accelerator hands a frame over inside the family's transaction handling, where nothing may wait. The frame's
+// content may still be on its way from the GPU: the surface fence registry (surffence.h) knows which writes are to be
+// waited for, so the waiting and the copy happen here. The copy is the processor's, through BAR1 (write-combined).
+// SPDX-License-Identifier: MIT
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include "../mk.h"
+#include "scanpipe.h"
+#include "scanq.h"
+#include "surffence.h"
+
+// At 60 Hz three frames. A writer that has not finished by then is not waited for again for a while (sfr_penalize), so
+// one that never signals cannot stop the desktop.
+static const uint64_t kFenceWaitNs = 50000000ULL, kSayNs = 10000000000ULL;
+
+struct ScanFrame {
+    AnaScanoutFrame f;                                  // f.surface is retained
+    SfrSnapshot fence;
+};
+
+struct ScanPipe {
+    IOLock *lock;
+    uint8_t *va;
+    uint32_t w, h, pitch;
+    ScanQ<ScanFrame> q;
+    ScanFrame cur;                                      // the copy thread's
+    AnaScanoutEventFn *fn;
+    void *arg;
+    uint32_t calling;                                   // event calls under way
+    bool quit, ended;
+    // since the last summary in the log
+    uint64_t saidAt, copied, dropped, waited, gaveUp, copyNs, copyMaxNs, waitNs;
+    uint64_t refused, late;
+};
+
+static void drop(ScanFrame *f)
+{
+    sfr_release(&f->fence);
+    OSSafeReleaseNULL(f->f.surface);
+}
+
+// Tells the accelerator. Not under the lock: it may ask done() at once.
+static void tell(ScanPipe *p, uint64_t seq)
+{
+    IOLockLock(p->lock);
+    AnaScanoutEventFn *fn = p->fn;
+    void *arg = p->arg;
+    if (fn) p->calling++;
+    IOLockUnlock(p->lock);
+    if (!fn) return;
+    fn(arg, kAnaScanoutEventFrameDone, seq);
+    IOLockLock(p->lock);
+    if (!--p->calling) IOLockWakeup(p->lock, &p->calling, false);
+    IOLockUnlock(p->lock);
+}
+
+// What does not fit is cut, what the frame does not cover is black.
+static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
+{
+    IOMemoryMap *map = f.md->map(kIOMapReadOnly);
+    if (!map) return false;
+    const uint64_t len = map->getLength();
+    const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + f.mdOffset;
+    const uint32_t px = f.w < p->w ? f.w : p->w;
+    uint32_t rows = f.mdOffset < len ? scan_rows(px, f.h, f.stride, len - f.mdOffset) : 0;
+    if (rows > p->h) rows = p->h;
+    const bool ten = scan_ten(f.format);
+    for (uint32_t y = 0; y < rows; y++) {
+        uint8_t *out = p->va + (size_t)y * p->pitch;
+        scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)y * f.stride), px, ten);
+        if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
+    }
+    map->release();
+    if (!rows) return false;
+    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
+    __asm__ volatile("sfence" ::: "memory");
+    return true;
+}
+
+static void say(ScanPipe *p, uint64_t now)              // under the lock
+{
+    if (!p->copied || now - p->saidAt < kSayNs) return;
+    mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
+           "%llu not waited for any longer, %llu replaced by a newer one", p->copied, (now - p->saidAt) / 1000000,
+           p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
+           p->gaveUp, p->dropped);
+    p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
+    p->saidAt = now;
+}
+
+static void worker(void *ctx)
+{
+    ScanPipe *p = (ScanPipe *)ctx;
+    IOLockLock(p->lock);
+    while (!p->quit) {
+        if (!p->q.take(&p->cur)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
+        IOLockUnlock(p->lock);
+        ScanFrame &c = p->cur;
+        const uint64_t t0 = mk_now_ns();
+        const bool wait = c.fence.n != 0;
+        bool gaveUp = false;
+        if (wait && sfr_wait(&c.fence, kFenceWaitNs) != kIOReturnSuccess) {
+            sfr_penalize(&c.fence, mk_now_ns());
+            gaveUp = true;
+        }
+        const uint64_t t1 = mk_now_ns();
+        const bool ok = copy(p, c.f);
+        const uint64_t t2 = mk_now_ns();
+        drop(&c);
+        IOLockLock(p->lock);
+        const uint64_t seq = p->q.finish();
+        static bool first, bad;
+        const bool sayFirst = ok && !first, sayBad = !ok && !bad;
+        if (ok) {
+            first = true;
+            p->copied++;
+            p->copyNs += t2 - t1;
+            if (t2 - t1 > p->copyMaxNs) p->copyMaxNs = t2 - t1;
+        } else {
+            bad = true;
+        }
+        if (wait) { p->waited++; p->waitNs += t1 - t0; }
+        p->gaveUp += gaveUp;
+        say(p, t2);
+        IOLockUnlock(p->lock);
+        if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
+        if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
+        tell(p, seq);
+        IOLockLock(p->lock);
+    }
+    p->ended = true;
+    IOLockWakeup(p->lock, &p->ended, false);
+    IOLockUnlock(p->lock);
+}
+
+ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    if (!va || !width || !height || pitch < (uint64_t)width * 4) return nullptr;
+    ScanPipe *p = (ScanPipe *)IOMallocZero(sizeof(ScanPipe));
+    if (!p) return nullptr;
+    p->va = (uint8_t *)va;
+    p->w = width;
+    p->h = height;
+    p->pitch = pitch;
+    p->saidAt = mk_now_ns();
+    p->lock = IOLockAlloc();
+    if (p->lock && mk_thread_start(worker, p) == 0) return p;
+    if (p->lock) IOLockFree(p->lock);
+    IOFree(p, sizeof(ScanPipe));
+    return nullptr;
+}
+
+void scan_destroy(ScanPipe *p)
+{
+    if (!p) return;
+    scan_events(p, nullptr, nullptr);
+    scan_release(p);
+    IOLockLock(p->lock);
+    p->quit = true;
+    IOLockWakeup(p->lock, &p->q, false);
+    while (!p->ended) IOLockSleep(p->lock, &p->ended, THREAD_UNINT);
+    IOLockUnlock(p->lock);
+    scan_release(p);                                    // one that came in between
+    IOLockFree(p->lock);
+    IOFree(p, sizeof(ScanPipe));
+}
+
+IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
+{
+    if (!p) return kIOReturnUnsupported;
+    if (!scan_format(f->format) || f->addressFormat || f->compression || !f->w || !f->h ||
+        f->stride < (uint64_t)f->w * 4 || !f->md || !f->surface) {
+        IOLockLock(p->lock);
+        const bool first = !p->refused++;
+        IOLockUnlock(p->lock);
+        if (first) mk_log("display pipe: frame %ux%u, format %08x, layout %u/%u not taken: the accelerator copies it", f->w,
+                          f->h, f->format, f->addressFormat, f->compression);
+        return kIOReturnUnsupported;
+    }
+    ScanFrame n = {}, old = {};
+    n.f = *f;
+    const uint64_t now = mk_now_ns();
+    sfr_snapshot(f->sid, 0, now, &n.fence);
+    f->surface->retain();
+    uint64_t oldSeq;
+    IOLockLock(p->lock);
+    f->seq = p->q.put(n, now, &old, &oldSeq);
+    if (oldSeq) p->dropped++;
+    IOLockWakeup(p->lock, &p->q, true);
+    IOLockUnlock(p->lock);
+    if (oldSeq) drop(&old);
+    return kIOReturnSuccess;
+}
+
+bool scan_done(ScanPipe *p, uint64_t seq)
+{
+    if (!p) return true;
+    bool late;
+    IOLockLock(p->lock);
+    const bool done = p->q.done(seq, mk_now_ns(), &late);
+    const bool first = late && !p->late++;
+    IOLockUnlock(p->lock);
+    if (first) mk_log("display pipe: frame %llu not shown after %llu ms: given up", seq, kScanGiveUpNs / 1000000);
+    return done;
+}
+
+void scan_release(ScanPipe *p)
+{
+    if (!p) return;
+    ScanFrame old = {};
+    IOLockLock(p->lock);
+    const uint64_t seq = p->q.clear(&old);
+    IOLockUnlock(p->lock);
+    if (!seq) return;
+    drop(&old);
+    tell(p, seq);
+}
+
+IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg)
+{
+    if (!p) return kIOReturnNotReady;
+    IOLockLock(p->lock);
+    p->fn = nullptr;                                    // nobody is called with the old fn and the new arg
+    while (p->calling) IOLockSleep(p->lock, &p->calling, THREAD_UNINT);
+    p->arg = arg;
+    p->fn = fn;
+    IOLockUnlock(p->lock);
+    return kIOReturnSuccess;
+}

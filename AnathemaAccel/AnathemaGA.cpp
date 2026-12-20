@@ -174,7 +174,10 @@ bool anathemaDisplayPipesOn(IOService *pci)          // for the AGDC service (An
 	return ga && ga->st.pipes;
 }
 
-// An NVIDIA card is ours only when AnathemaNouveau drives it: its framebuffers (AnathemaNouveauFB, one per head) are
+// NVClean (NVCleanFB) follows the same rules with its one framebuffer, but only when it offers its display (its
+// boot-arg nvc_pipe=1): then, and only then, the PCI device has "AnathemaHeads". Without it the card is refused at
+// once, as before.
+// Otherwise an NVIDIA card is ours only when AnathemaNouveau drives it: its framebuffers (AnathemaNouveauFB, one per head) are
 // children of the PCI device, and once all of them exist head 0 names their number in the PCI device's "AnathemaHeads"
 // (and registers the device again, which is what matches our NVIDIA personalities: they want that property). A card
 // without an AnathemaNouveauFB (NVClean's Turing cards, IONDRV) is refused at once, without waiting. With the
@@ -187,14 +190,17 @@ bool anathemaNouveauCard(IOService *provider, uint32_t waitMs)
 	uint64_t start = mach_absolute_time(), waited = 0;
 	for (;;) {
 		uint32_t fbs = 0;
+		bool nvclean = false;
 		if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
 			while (OSObject *o = it->getNextObject())
-				if (IOService *s = OSDynamicCast(IOService, o))
+				if (IOService *s = OSDynamicCast(IOService, o)) {
 					if (s->metaCast("AnathemaNouveauFB")) fbs++;
+					else if (s->metaCast("NVCleanFB")) { fbs++; nvclean = true; }
+				}
 			it->release();
 		}
 		OSNumber *heads = OSDynamicCast(OSNumber, pci->getProperty("AnathemaHeads"));
-		if (!fbs) return false;
+		if (!fbs || (nvclean && !heads)) return false;
 		// the start ended without a display (no heads, nvkm down): AnathemaNouveau says so, nothing to wait for
 		if (OSBoolean *ready = OSDynamicCast(OSBoolean, pci->getProperty("AnathemaDisplayReady")))
 			if (!ready->isTrue()) {
