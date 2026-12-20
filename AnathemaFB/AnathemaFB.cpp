@@ -152,6 +152,9 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	} else if (vendor == 0x1af4 && hw.deviceID == 0x1050) {
 		hw.kind = kFBVirtio;
 		ok = virtioProbe(&hw);
+	} else if (vendor == 0x1002 && hw.deviceID == 0x150e) {
+		hw.kind = kFBGop;
+		ok = gopProbe(&hw);
 	}
 	if (!ok) {
 		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
@@ -188,10 +191,10 @@ void AnathemaFB::startHeads(IOService *provider)
 
 bool AnathemaFB::start(IOService *provider)
 {
-	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : hw.kind == kFBGop ? true : intelStart(&hw);
 	// WindowServer's accelerated state only where the Metal display path exists: virtio-gpu (as AnathemaGA)
 	uint32_t anametal = 0;
-	wsaaTaken = hw.kind == kFBVirtio && PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
+	wsaaTaken = (hw.kind == kFBVirtio || hw.kind == kFBGop) && PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -254,7 +257,7 @@ void AnathemaFB::stop(IOService *provider)
 	}
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
-	else if (hw.kind != kFBBochs) intelStop(&hw);
+	else if (hw.kind != kFBBochs && hw.kind != kFBGop) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
