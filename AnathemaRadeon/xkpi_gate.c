@@ -146,6 +146,8 @@ xkpi_gate_close(void *cookie)
 	kfree(c);
 }
 
+static unsigned int refused_logged, failed_logged;
+
 /* data: a kernel copy of the argument, IOCPARM_LEN(cmd) bytes, written back by the caller. Returns a positive errno. */
 int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
 int
@@ -155,8 +157,11 @@ xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data)
 	struct task_struct *t = current;
 	long r;
 
-	if (!xkg_check(cmd, data, IOCPARM_LEN(cmd), xb_uptime_ns(), ANRADEON_WAIT_NS))
+	if (!xkg_check(cmd, data, IOCPARM_LEN(cmd), xb_uptime_ns(), ANRADEON_WAIT_NS)) {
+		if (refused_logged++ < 16)
+			printf("AnathemaRadeon: gate: ioctl %#x refused\n", cmd);
 		return (EOPNOTSUPP);
+	}
 	t->bsd_ioctl_data = data;
 	t->bsd_ioctl_len = IOCPARM_LEN(cmd);
 	r = c->filp.f_op->unlocked_ioctl(&c->filp, cmd, LINUX_IOCTL_MIN_PTR);
@@ -164,6 +169,8 @@ xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data)
 	t->bsd_ioctl_len = 0;
 	if (r == -ERESTARTSYS)
 		return (EINTR);
+	if (r < 0 && r != -ETIME && failed_logged++ < 16)	/* the first failures say what a program could not do */
+		printf("AnathemaRadeon: gate: ioctl %#x failed: %ld\n", cmd, r);
 	return (r < 0 ? (int)-r : 0);
 }
 
