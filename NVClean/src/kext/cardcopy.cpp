@@ -26,6 +26,7 @@ struct CardTwin {
     uint64_t va, mapped;            // of the first pixel; bytes mapped from the slot's start
     uint32_t sid, pitch;            // sid 0: free
     uint64_t order;
+    bool fresh;                     // after the failure: the surface's pages hold the picture again
 };
 
 struct CardCopy {
@@ -39,6 +40,7 @@ struct CardCopy {
     CardTwin twin[kTwins];
     uint64_t twins;
     bool pushMapped, litMapped, dead;
+    uint64_t failAt, copies;        // boot arg nvc_pipecopy_fail
 };
 
 static int pagesOf(nvc_accel_conn *conn, IOMemoryDescriptor *md, uint64_t size, nvc_accel_bo **bo)
@@ -138,7 +140,10 @@ void card_twin_clear(CardCopy *c, const void *owner, uint32_t sid)
 {
     IOLockLock(c->lock);
     for (uint32_t i = 0; i < kTwins; i++)
-        if (c->twin[i].sid && c->twin[i].owner == owner && (!sid || c->twin[i].sid == sid)) twinDrop(c, i);
+        if (c->twin[i].sid && c->twin[i].owner == owner && (!sid || c->twin[i].sid == sid)) {
+            if (c->dead) c->twin[i].fresh = true;       // the failed copy may still read it: it stays mapped
+            else twinDrop(c, i);
+        }
     IOLockUnlock(c->lock);
 }
 
@@ -151,12 +156,22 @@ bool card_twin_is_set(CardCopy *c, uint32_t sid)
     return is;
 }
 
+bool card_twin_stale(CardCopy *c, uint32_t sid)
+{
+    bool is = false;
+    IOLockLock(c->lock);
+    for (uint32_t i = 0; i < kTwins; i++) is |= sid && c->twin[i].sid == sid && !c->twin[i].fresh;
+    IOLockUnlock(c->lock);
+    return is;
+}
+
 CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
 {
     if (!nvc_accel_ready()) return nullptr;
     CardCopy *c = (CardCopy *)IOMallocZero(sizeof(CardCopy));
     if (!c) return nullptr;
     c->w = width; c->h = height; c->pitch = pitch;
+    c->failAt = mk_boot_arg("nvc_pipecopy_fail", 0);
     c->lock = IOLockAlloc();
     if (!c->lock) { IOFree(c, sizeof(*c)); return nullptr; }
     const uint32_t sub = 4;
@@ -228,7 +243,8 @@ static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64
     __asm__ volatile("mfence" ::: "memory");
     const agpu_exec_push push = { kPushVA, n * 4, 0 };
     uint64_t seq = 0;
-    int e = nvc_accel_chan_push(c->chan, &push, 1, &seq);
+    const bool asked = c->failAt && ++c->copies == c->failAt;      // a test: this copy fails
+    int e = asked ? AGPU_EINVAL : nvc_accel_chan_push(c->chan, &push, 1, &seq);
     while (!e && nvc_accel_chan_completed(c->chan) < seq) {
         if (nvc_accel_chan_error(c->chan)) e = AGPU_ENODEV;
         else if (mk_now_ns() - now > kLimitNs) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }

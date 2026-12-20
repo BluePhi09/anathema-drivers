@@ -15,6 +15,9 @@ void card_copy_destroy(CardCopy *c);
 int card_twin_set(CardCopy *c, const void *owner, uint32_t sid, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch);
 void card_twin_clear(CardCopy *c, const void *owner, uint32_t sid);     // sid 0: all of the owner's
 bool card_twin_is_set(CardCopy *c, uint32_t sid);
+// The surface's own pages are older than its picture. After a failure that holds until the owner clears the twin, which it
+// does when it has written the picture into the pages.
+bool card_twin_stale(CardCopy *c, uint32_t sid);
 // The whole picture, lit surface's size, stride bytes a row from offset off of md. Returns when it is there. false:
 // nothing is known to be there, copy by processor. One thread only. The pages of md stay wired for a while (the last
 // few surfaces are kept mapped).

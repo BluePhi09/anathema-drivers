@@ -42,7 +42,7 @@ struct ScanPipe {
     uint64_t refused, late;
     CardCopy *card;                                     // the copy thread's; nvc_pipecopy=1
     bool cardAsked;
-    uint64_t byCard, byTwin;
+    uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
 };
 
@@ -146,14 +146,15 @@ static void worker(void *ctx)
         bool twin = false;
         const bool card = p->card && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) &&
                           card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, &twin);
-        const bool ok = card || copy(p, c.f);
+        const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
+        const bool ok = card || (!stale && copy(p, c.f));
         const uint64_t t2 = mk_now_ns();
         drop(&c);
         IOLockLock(p->lock);
         const uint64_t seq = p->q.finish();
         p->finishedAt = t2;
         static bool first, bad;
-        const bool sayFirst = ok && !first, sayBad = !ok && !bad;
+        const bool sayFirst = ok && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
         if (ok) {
             first = true;
             p->copied++;
@@ -161,6 +162,8 @@ static void worker(void *ctx)
             p->byTwin += card && twin;
             p->copyNs += t2 - t1;
             if (t2 - t1 > p->copyMaxNs) p->copyMaxNs = t2 - t1;
+        } else if (stale) {
+            p->kept++;
         } else {
             bad = true;
         }
@@ -170,6 +173,7 @@ static void worker(void *ctx)
         IOLockUnlock(p->lock);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
+        if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
         tell(p, seq);
         IOLockLock(p->lock);
     }
@@ -297,12 +301,12 @@ IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *
     CardCopy *card = p->card;
     for (uint32_t i = 0; i < 8; i++) shown |= p->shown[i].sid == sid && now - p->shown[i].at < 10000000000ULL;
     IOLockUnlock(p->lock);
-    if (!card || card_copy_dead(card)) return kIOReturnSuccess;
+    if (!card) return kIOReturnSuccess;
+    if (op == AGPU_TWIN_CLEAR) card_twin_clear(card, task, sid);
+    if (card_copy_dead(card)) return kIOReturnSuccess;
     if (op == AGPU_TWIN_SET) {
         if (!shown) return kIOReturnNotReady;
         if (card_twin_set(card, task, sid, from, va, size, pitch)) return kIOReturnNoResources;
-    } else if (op == AGPU_TWIN_CLEAR) {
-        card_twin_clear(card, task, sid);
     }
     *state = (shown ? AGPU_TWIN_SHOWN : 0) | (card_twin_is_set(card, sid) ? AGPU_TWIN_IS_SET : 0);
     return kIOReturnSuccess;
