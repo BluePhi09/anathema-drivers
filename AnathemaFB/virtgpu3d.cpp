@@ -109,6 +109,112 @@ static void blobAtAdd(VGPU *g, uint64_t off, uint64_t len, uint32_t res)
 	IOLockUnlock(g->lock);
 }
 
+// ---- ANVGPU_SURFACE_TWIN ---------------------------------------------------------------------------------------------
+int vgTwinLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
+{
+	int r = TWIN_NONE;
+	const uint64_t now = mach_absolute_time();
+	IOLockLock(g->lock);
+	uint32_t at = 8;
+	for (uint32_t i = 0; i < 8; i++) if (g->shownSids[i].sid == f.sid) at = i;
+	if (at == 8) at = g->shownNext++ % 8;
+	g->shownSids[at].sid = f.sid;
+	g->shownSids[at].at = now;
+	for (auto &t : g->twins) {
+		if (!f.sid || t.sid != f.sid) continue;
+		r = t.stale || t.stride < (uint64_t)f.w * 4 || (uint64_t)t.stride * (f.h - 1) + f.w * 4 > t.need ? TWIN_STALE : TWIN_SHOW;
+		s->res = t.res;
+		s->offset = t.offset;
+		s->stride = t.stride;
+	}
+	IOLockUnlock(g->lock);
+	return r;
+}
+
+void vgTwinRefused(VGPU *g, uint32_t sid)
+{
+	IOLockLock(g->lock);
+	g->twinsOff = true;
+	for (auto &t : g->twins) if (t.sid) t.stale = true;
+	IOLockUnlock(g->lock);
+	FB_LOG("virtgpu: the device does not scan out surface %u's twin: no twins on this boot", sid);
+}
+
+static bool twinsUsable(VGPU *g)
+{
+	return g->blob && !g->twinsOff && !g->flipsOff && !g->asleep && (g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown));
+}
+
+// Where [va, va + size) of a task lies in the host-visible region: every page must follow the one before. 0: it does not
+static uint64_t hostVisibleAt(VGPU *g, task_t task, uint64_t va, uint64_t size)
+{
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionOut, task);
+	if (!md) return 0;
+	uint64_t pa = 0;
+	if (md->prepare() == kIOReturnSuccess) {
+		uint64_t off = 0;
+		while (off < size) {
+			IOByteCount sl = 0;
+			const uint64_t at = md->getPhysicalSegment(off, &sl, kIOMemoryMapperNone);
+			if (!at || !sl || (off && at != pa + off)) break;
+			if (!off) pa = at;
+			off += sl;
+		}
+		if (off < size || !g->shmLen || pa < g->shmPhys || pa + size > g->shmPhys + g->shmLen) pa = 0;
+		md->complete();
+	}
+	md->release();
+	return pa;
+}
+
+static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint64_t *state)
+{
+	*state = 0;
+	if (!t->surface_id || t->op > ANVGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+	if (!task || task != g->server) return kIOReturnNotPrivileged;
+	VScanout s = {};
+	if (t->op == ANVGPU_TWIN_SET) {
+		if (!t->size || t->size > (64ull << 20) || t->address + t->size < t->address || (t->address & 3) || !t->pitch ||
+		    (t->pitch & 3) || t->pitch > t->size)
+			return kIOReturnBadArgument;
+		VPipeFrame f = {};
+		f.need = t->size;
+		f.pa = hostVisibleAt(g, task, t->address, t->size);
+		if (!f.pa || !vgPipeLookup(g, f, &s)) return kIOReturnNotFound;
+	}
+	uint64_t age = ~0ull;
+	const uint64_t now = mach_absolute_time();
+	IOReturn rc = kIOReturnSuccess;
+	IOLockLock(g->lock);
+	const bool usable = twinsUsable(g);
+	for (auto &q : g->shownSids) if (q.sid == t->surface_id) absolutetime_to_nanoseconds(now - q.at, &age);
+	const bool shown = age < 10000000000ull;
+	VGPU::VTwin *slot = nullptr, *empty = nullptr;
+	for (auto &q : g->twins) {
+		if (q.sid == t->surface_id) slot = &q;
+		else if (!q.sid && !empty) empty = &q;
+	}
+	if (t->op == ANVGPU_TWIN_CLEAR) {
+		if (slot) *slot = {};
+		slot = nullptr;
+	} else if (t->op == ANVGPU_TWIN_SET && usable) {
+		if (!shown) rc = kIOReturnNotReady;
+		else if (!slot && !(slot = empty)) rc = kIOReturnNoResources;    // another surface's pages may be stale
+		else {
+			// the blob may have gone since the lookup
+			bool there = false;
+			for (uint32_t i = 0; i < g->blobAtN; i++) there |= g->blobAt[i].res == s.res;
+			if (there) *slot = {t->surface_id, s.res, t->pitch, s.offset, t->size, false};
+			else rc = kIOReturnNotFound;
+		}
+	}
+	if (!rc && usable) *state = (shown ? ANVGPU_TWIN_SHOWN : 0) | (slot && !slot->stale ? ANVGPU_TWIN_IS_SET : 0);
+	IOLockUnlock(g->lock);
+	if (t->op == ANVGPU_TWIN_SET)
+		FB_LOG("virtgpu: surface %u: twin in resource %u at 0x%llx, %u bytes a row -> 0x%x", t->surface_id, s.res, (unsigned long long)s.offset, t->pitch, rc);
+	return rc;
+}
+
 // a resource going away: no longer found by the pipe, and off any output the pipe flipped it to.
 // The lookups run under the output's mode lock, so once this returns no flip to it can start.
 static void pipeForget(VGPU *g, uint32_t res)
@@ -117,6 +223,7 @@ static void pipeForget(VGPU *g, uint32_t res)
 	for (uint32_t i = 0; i < g->blobAtN;)
 		if (g->blobAt[i].res == res) g->blobAt[i] = g->blobAt[--g->blobAtN];
 		else i++;
+	for (auto &t : g->twins) if (t.sid && t.res == res) t.stale = true;
 	IOLockUnlock(g->lock);
 	for (uint32_t i = 0; i < 16; i++)
 		if (g->heads[i]) vgScanoutRelease(g, i, res);
@@ -1173,6 +1280,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
 	case 0x10b: *v = 0; break;                     // the removed IOSurface binding: not there
 	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
+	case ANVGPU_PARAM_SURFACE_TWIN: *v = g->blob; break;
 	case ANVGPU_PARAM_PIPE_FLIPS:
 		// the pipe shows surfaces in place on this boot: the host shows blob scanouts and takes guest-memory ones
 		// (or the anapipeflip=1 test override), and has not refused one or left one unanswered
@@ -2128,6 +2236,9 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 			return kIOReturnBadArgument;
 		a->structureOutputSize = sizeof(anvgpu_create_blob_out);
 		return createBlob((const anvgpu_create_blob *)sin, (anvgpu_create_blob_out *)a->structureOutput);
+	case ANVGPU_SURFACE_TWIN:
+		if (sinLen != sizeof(anvgpu_surface_twin) || nout != 1) return kIOReturnBadArgument;
+		return vgTwin(g, task, (const anvgpu_surface_twin *)sin, &out[0]);
 	case ANVGPU_BLOB_FROM_MEMORY:
 		if (sinLen != sizeof(anvgpu_blob_from_memory) || a->structureOutputSize < sizeof(anvgpu_create_blob_out) ||
 		    !a->structureOutput)
