@@ -569,69 +569,6 @@ static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uin
 	return true;
 }
 
-// ---- the real panel's copy -------------------------------------------------------------------------------
-// A surface whose memory the processor does not cache (write-combined, as display surfaces often are) reads at some
-// tens of MB/s with memcpy. SSE4.1's streaming load reads such memory a cache line at a time. The kernel is built
-// without SSE, so the four registers used are saved and put back here, with interrupts off so that nothing runs in
-// between (a kernel thread's registers are not kept across a switch).
-extern "C" boolean_t ml_set_interrupts_enabled(boolean_t);
-static void streamBlocks(uint8_t *dst, const uint8_t *src, size_t blocks)   // 64 bytes each, src 16-byte aligned
-{
-	uint8_t save[64];
-	__asm__ volatile(
-	    "movdqu %%xmm0, 0(%3)\n\t movdqu %%xmm1, 16(%3)\n\t movdqu %%xmm2, 32(%3)\n\t movdqu %%xmm3, 48(%3)\n"
-	    "1:\n\t movntdqa 0(%1), %%xmm0\n\t movntdqa 16(%1), %%xmm1\n\t movntdqa 32(%1), %%xmm2\n\t movntdqa 48(%1), %%xmm3\n\t"
-	    "movdqu %%xmm0, 0(%0)\n\t movdqu %%xmm1, 16(%0)\n\t movdqu %%xmm2, 32(%0)\n\t movdqu %%xmm3, 48(%0)\n\t"
-	    "add $64, %0\n\t add $64, %1\n\t dec %2\n\t jnz 1b\n\t"
-	    "movdqu 0(%3), %%xmm0\n\t movdqu 16(%3), %%xmm1\n\t movdqu 32(%3), %%xmm2\n\t movdqu 48(%3), %%xmm3\n\t mfence"
-	    : "+r"(dst), "+r"(src), "+r"(blocks)
-	    : "r"(save)
-	    : "memory", "cc");
-}
-static void streamCopy(uint8_t *dst, const uint8_t *src, size_t n)
-{
-	if ((uintptr_t)src & 15) {
-		memcpy(dst, src, n);
-		return;
-	}
-	while (n >= 64) {
-		size_t part = n > 4096 ? 4096 : n & ~(size_t)63;   // interrupts stay off for a page at most
-		boolean_t was = ml_set_interrupts_enabled(FALSE);
-		streamBlocks(dst, src, part / 64);
-		ml_set_interrupts_enabled(was);
-		dst += part;
-		src += part;
-		n -= part;
-	}
-	if (n) memcpy(dst, src, n);
-}
-// which side of the copy is slow, measured once on 1 MiB of the first frame, and which read is the faster one
-static bool gStream;
-static void probeCopy(uint8_t *dst, const uint8_t *src, size_t len)
-{
-	const size_t n = 1u << 20;
-	static bool done;
-	if (done || len < n) return;
-	done = true;
-	uint8_t *tmp = (uint8_t *)IOMallocAligned(n, 64);
-	if (!tmp) return;
-	uint64_t t0 = mach_absolute_time();
-	memcpy(tmp, src, n);
-	uint64_t t1 = mach_absolute_time();
-	streamCopy(tmp, src, n);
-	uint64_t t2 = mach_absolute_time();
-	memcpy(dst, tmp, n);
-	uint64_t t3 = mach_absolute_time();
-	uint64_t plain, stream, write;
-	absolutetime_to_nanoseconds(t1 - t0, &plain);
-	absolutetime_to_nanoseconds(t2 - t1, &stream);
-	absolutetime_to_nanoseconds(t3 - t2, &write);
-	IOFreeAligned(tmp, n);
-	gStream = stream * 2 < plain;
-	IOLog("anathema-dp: 1 MiB probe: surface read %llu us (memcpy), %llu us (streaming), panel write %llu us -> %s\n",
-	      plain / 1000, stream / 1000, write / 1000, gStream ? "streaming reads" : "memcpy");
-}
-
 static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 {
 	IODisplayModeID mode = 0;
@@ -1028,15 +965,13 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	if (!copySym) copySym = OSSymbol::withCStringNoCopy("AnathemaFBPipeCopy");
 	if (copySym) fb->callPlatformFunction(copySym, false, nullptr, nullptr, nullptr, nullptr);
 	const bool byGPU = gRealScreen && !ten && dp_present(sc, md, off, w, h, bpr);
-	if (gRealScreen && !ten && !byGPU && srcLen > off) probeCopy(sc->base, src, (size_t)(srcLen - off));
 	for (uint32_t y = byGPU ? rows : 0; y < rows; y++) {
 		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
 			break;
 		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
 		const uint8_t *line = src + (size_t)y * bpr;
 		if (!ten) {
-			if (gStream) streamCopy(dst, line, (size_t)px * 4);
-			else memcpy(dst, line, (size_t)px * 4);
+			memcpy(dst, line, (size_t)px * 4);
 			continue;
 		}
 		const uint32_t *s32 = (const uint32_t *)line;
