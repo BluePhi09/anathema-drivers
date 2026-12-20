@@ -9,6 +9,10 @@ no accelerator yet.
 builds but has **not run on a card yet**. See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
 continue.
 
+**Provenance:** destinal's branches (this one, PR #334, and later) used facts-only notes from a separate team that had
+read another driver. Each fact used now names its public source ([docs/SOURCES.md](docs/SOURCES.md)), and the design
+choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-INFLUENCE.md). Details in HANDOFF.md.
+
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |

@@ -69,9 +69,22 @@ open modules 620.70.06 (details in [docs/DESIGN.md](docs/DESIGN.md), "Card famil
 
 Test plan for the first card: [docs/BLACKWELL-TESTS.md](docs/BLACKWELL-TESTS.md).
 
-Provenance: this branch also used facts-only notes from a separate team that has read another driver
-(nv-cleanroom/spec on destinal's side; NVIDIA's code was checked for each one used). They were released before
-NVClean's owner agreed to such notes. The owner decides whether to take the branch.
+Smoke test for a GTX 1650 (TU116) before anything of this branch merges: [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md).
+
+### Provenance: notes from a team that read another driver were used
+
+This branch and destinal's later NVClean branches **did use** facts-only notes (nv-cleanroom/spec 01-04 on destinal's
+side) written by a separate team that had read NullMoth's driver. No code, names or structure of that driver are in
+NVClean, and nobody who wrote NVClean code read it; but the notes did inform facts and some design choices, and they
+were released to the writers before NVClean's owner had agreed to such notes. The conditions agreed on hub #1833:
+
+1. Every fact taken from the notes names the line in NVIDIA's open modules 620.70.06 (or another public source) that
+   confirms it; that is the source of record. Facts without one are removed. For this branch:
+   [docs/SOURCES.md](docs/SOURCES.md).
+2. Every design choice the notes influenced is listed for review: [docs/NOTES-INFLUENCE.md](docs/NOTES-INFLUENCE.md).
+3. This section, and the README, say so.
+4. `4033433` on `agent/nvclean` (build `8487728b4d03`) stays as it is; nothing here rewrites it.
+5. Nothing merges into `agent/nvclean` until that exact build has booted to the desktop on the GTX 1650 again.
 
 ## What you need
 
@@ -85,7 +98,9 @@ Also: a PC that already boots Anathema 27.3, a USB stick, and Linux (Debian or W
 
 ## The clean-room rule
 
-This driver is MIT because nobody writing it has used NullMoth's driver, which is under PolyForm Noncommercial.
+This driver is MIT. NullMoth's driver is under PolyForm Noncommercial: none of its code, names or structure may come
+in. Nobody who wrote NVClean code has read it, but facts-only notes from a team that had read it were used on
+destinal's branches (see "Provenance" above); each such fact now has a public source of record.
 **If you have read NullMoth's source, please don't write code here.** You can still test and report. Don't copy its code,
 names or details into issues, commits or prompts for an AI agent.
 
