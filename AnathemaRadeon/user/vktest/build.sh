@@ -12,3 +12,7 @@ glslangValidator -V --quiet --vn vktest_spv -o "$t/vktest_spv.h" "$here/vktest.c
 "${CC[@]}" "$here/vktest.c" -o "$P/bin/vktest"
 "${CC[@]}" -dynamiclib -fvisibility=hidden -install_name /Library/Anathema/Vulkan/lib/libvulkan.1.dylib \
 	"$here/vulkan_loader.c" -o "$P/lib/libvulkan.1.dylib"
+# vktest at the first boot with radeonapps=1, once, logged (vktest-once.sh)
+install -m 755 "$here/vktest-once.sh" "$P/bin/vktest-once.sh"
+mkdir -p "$STAGE/Library/LaunchDaemons"
+install -m 644 "$here/org.anathema.vktest.plist" "$STAGE/Library/LaunchDaemons/"
