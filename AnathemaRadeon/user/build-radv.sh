@@ -111,6 +111,8 @@ for d in "$L"/*.dylib; do
 	llvm-install-name-tool "${args[@]}" "$d"
 	! llvm-objdump --macho --dylibs-used "$d" | tail -n +2 | grep -q @rpath || die "$(basename "$d") still uses @rpath"
 done
+# install-name-tool can leave the string table where macOS 27's dyld will not load it
+python3 "$here/fix_linkedit.py" "$STAGE$PREFIX"/lib/*.dylib
 # where the Vulkan loader looks
 mkdir -p "$STAGE/usr/local/share/vulkan/icd.d"
 cp "$STAGE$PREFIX/share/vulkan/icd.d/radeon_icd.x86_64.json" "$STAGE/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json"
