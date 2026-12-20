@@ -35,7 +35,7 @@ package and takes the two TU10x firmware images from it (checked by SHA-256), bu
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
-| `nvc_sync=N` | synchronous record writes: 0 never, 1 from the end of `rm_init_adapter` (default), 2 the whole start. During the display start each write also has the drive flush its cache |
+| `nvc_sync=N` | waiting for the record: 0 never (the faster start: the record is still written every 250 ms and at every stage, so a reset can lose the last quarter second), 1 from the end of `rm_init_adapter` (default), 2 the whole start. With 1 and 2 each write of the display start also has the drive flush its cache. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
@@ -66,9 +66,20 @@ What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds
   three lines: `#N ...` before the wait, `#N now` right before the call, and `#N ... -> status` when it came back.
 - `last restart (0x...)` among the pinned lines: why the machine last restarted, from the AMD chipset's reset status
   register. A watchdog, a CPU shutdown or a hardware error shows here; a panic during the start that
-  our handler saw to its end shows as `software, CF9=E`, any other panic or restart as another kind of software reset.
+  our handler saw to its end shows as `CF9=E, as our panic handler does`, any other panic or restart as another kind of software reset.
 
-While the card starts it is rewritten every 250 ms, and the console shows a progress line every 2 s. From the end of
+A second file, `/private/var/db/nvclean.history`, has one line for each boot with the driver, oldest first, the last
+100 boots, at most 20 KB:
+
+```
+build        date (UTC)          result   time until lit, mode, time spent waiting for the record | last stage | restart before
+8487728b4d03 2026-12-18 09:12:44 ok       lit 15.031 s  1920x1080@143.981      log  1234 ms | display up | before: CF9=6
+```
+
+The line is written as `running` before the card is touched and rewritten at every stage. The next boot turns a `running`
+it finds into `DIED`: that boot never finished, and its last stage is in the line.
+
+While the card starts the record is rewritten every 250 ms, and the console shows a progress line every 2 s. From the end of
 `rm_init_adapter` to the end of the display start (and 120 s after it), every new trace line is also written before
 the code goes on (during the display start down to the drive's own media), so after a reset the last line is the last
 step. The previous boot's record is copied to

@@ -167,11 +167,44 @@ and waits on top of the resource manager's objects (`nvc_rmapi_op`).
 - From the end of `rm_init_adapter` on (`nvc_sync`), every new trace line is in the record before the thread
   that made it goes on (a writer thread does the write: the file system needs 4 KiB of stack, and NVIDIA's calls nest
   deeply on a 16 KiB one). `IO_SYNC` writes go to the drive but do not empty its cache, so during the display start
-  each one ends with `F_FULLFSYNC`, up to 15 s in all. Also, and every RM call of the modesetting core is traced before it is made: a reset
-  leaves the step it happened in. A write is skipped where the thread could not block (interrupts off, interrupt
+  each one ends with `F_FULLFSYNC`, up to 15 s in all. Every RM call of the modesetting core is traced before it is
+  made, so a reset leaves the step it happened in. Waiting has limits (5 s for one write, a third of the start's time
+  limit for all): past them the flusher writes alone, so a slow disk cannot use up the time limit. A write is skipped where the thread could not block (interrupts off, interrupt
   context).
 - Interrupts are delivered on a work-loop thread. Past 2000 unclaimed interrupts in a second (a level-triggered line
   the resource manager cannot clear yet), the source is switched off and the resource manager goes on by polling.
 - No wait in the OS layer spins with interrupts off. The resource manager's spinlocks are sleeping mutexes, and
   delays of 2 ms or more sleep. Shorter ones use `IODelay`, which blocks rather than spins past about 10 µs when the
   thread may be preempted.
+
+## Who may draw, and when
+
+One lock (`screenLock` in mk.cpp) orders the three parties: the text console, the GPU start, and whoever opens the
+framebuffer (the window server).
+
+| The card finishes | What happens |
+|---|---|
+| before the open | The console gets the new screen; the open takes it away as usual |
+| between IOFramebuffer's console release and our `enableController` | The console took the new screen again. The open sees that and releases it once more, or text would be written over the desktop |
+| while the open waits | The console is not given the new screen; the open goes on with the new mode |
+| never (a hang) | The time limit puts BAR1 back and ends the wait; the open goes on with the boot screen |
+
+The start is announced before `IOFramebuffer::start` publishes the framebuffer, so no open can come too early to wait. If an
+open gives up waiting before the start has stopped drawing, the start finds the framebuffer open and leaves the card alone.
+
+## Ending a failed start
+
+The order is Linux's: stop RM's one-second timer, `rm_disable_adapter`, then no more interrupts (one being handled is waited
+for) and no more work items, then `rm_shutdown_adapter`, then free the device. Without it a late interrupt or timer could use
+the device after it was freed.
+
+## Stack
+
+Kernel threads have 16 KiB. The record says how much was never used on each kind of thread: GPU init, the display start, its
+undoing, interrupts, work items, timers. Interrupt handlers of the kernel itself run on a stack of their own.
+
+- The display start is the deepest: 5944 bytes were left on the test PC.
+- One path could need more than that: NVIDIA's code finding the card gone from the bus in the middle of a deep display call,
+  and then telling every channel. Added up from the compiled frames it takes about 7.3 KB. It has never been seen.
+- Below 4 KB nothing is sent to the kernel's log, which alone needs about 3 KB. The record still gets the line.
+- xnu has a boot argument for larger stacks, `kernel_stack_pages=8` (32 KiB for every kernel thread).
