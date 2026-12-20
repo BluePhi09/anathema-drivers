@@ -262,7 +262,16 @@ static struct NvKmsKapiGpuInfo kgpu;
 static int kgpus;
 
 static void gpu_cb(const struct NvKmsKapiGpuInfo *info) { if (!kgpus++) kgpu = *info; }
-static void event_cb(const struct NvKmsKapiEvent *e) { mk_log("nvkms event %d", (int)e->type); }
+/* flips asked for and flips that have happened; NVKMS reports each at the blank (kapi.getFlipPendingStatus is declared, but
+ * this release never fills it in) */
+static volatile NvU32 flips_asked, flips_done;
+static void event_cb(const struct NvKmsKapiEvent *e)
+{
+    if (e->type != NVKMS_EVENT_TYPE_FLIP_OCCURRED) mk_log("nvkms event %d", (int)e->type);
+    else if (e->u.flipOccurred.head == flip_head && e->u.flipOccurred.layer == NVKMS_KAPI_LAYER_PRIMARY_IDX &&
+             flips_done != flips_asked)
+        __sync_fetch_and_add(&flips_done, 1);
+}
 
 static int kms_start(void)
 {
@@ -589,6 +598,12 @@ int nvc_display_start(nvc_display *out)
         sp.planes[0].offset = size;
         ksurf2 = kapi.createSurface(kdev, &sp);
         surf2_off = size;
+        /* asked for before the mode set, which arms the display's completion notice */
+        if (ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, 1u << NVKMS_EVENT_TYPE_FLIP_OCCURRED))) {
+            DLOG("display: no flip events");
+            kapi.destroySurface(kdev, ksurf2);
+            ksurf2 = NULL;
+        }
         DLOG("display: second surface %s", ksurf2 ? "made" : "refused: pictures go into the one that is shown");
     }
 
@@ -639,6 +654,7 @@ int nvc_display_start(nvc_display *out)
             mk_memset(&h->layerRequestedConfig[i].flags, 0, sizeof(h->layerRequestedConfig[i].flags));
         h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_TRUE;
         flip_head = khead;
+        flips_asked = flips_done = 0;
     }
 
     out->mode.width = best.timings.hVisible;
@@ -702,18 +718,17 @@ int nvc_display_flip(int second)
     if (!nvc_display_second() || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
     flip_req->headRequestedConfig[flip_head].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface = second ? ksurf2 : ksurf;
+    __sync_fetch_and_add(&flips_asked, 1);              /* before the request: the event may come at once */
     ok = kapi.applyModeSetConfig(kdev, flip_req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     mk_free(reply, sizeof(*reply));
     if (ok) panic_surf.va = (NvU8 *)kmem_va + (second ? surf2_off : 0);
     return ok ? 0 : -1;
 }
 
-/* 1: the last flip has not happened yet, 0: it has, -1: unknown */
+/* 1: the last flip has not happened yet, 0: it has, -1: there is no second surface */
 int nvc_display_flip_pending(void)
 {
-    NvBool pending = NV_TRUE;
-    if (!nvc_display_second() || !kapi.getFlipPendingStatus(kdev, flip_head, NVKMS_KAPI_LAYER_PRIMARY_IDX, &pending)) return -1;
-    return pending ? 1 : 0;
+    return !nvc_display_second() ? -1 : flips_done != flips_asked;
 }
 
 void nvc_display_stop(void)
