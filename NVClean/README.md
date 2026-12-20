@@ -5,7 +5,8 @@ Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** See
+**Status: two native boots to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 and 20 December 2026), one for each of two
+builds.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 
 MIT licence. NVIDIA's open kernel modules (620.70.06) and the GSP firmware are fetched and checked at build time,

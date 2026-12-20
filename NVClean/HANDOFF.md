@@ -3,21 +3,22 @@
 NVClean is a clean-room, MIT-licensed display driver for NVIDIA Turing cards on macOS 27.3 under Anathema. It runs
 NVIDIA's own open kernel modules (620.70.06) and GSP firmware under a macOS OS layer written for this driver.
 
-m1guelkx started it on a GTX 1650 and is away from 18 to about 21 December 2026. Anyone may continue on this branch.
+m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 
 ## Result so far
 
-**On 18 December 2026 it lit a GTX 1650 at its native mode, and macOS reached the desktop. That is one boot.**
+**It has lit a GTX 1650 at its native mode twice, and macOS reached the desktop both times: on 18 December 2026 with build
+`8487728b4d03`, and on 20 December with build `adcb408f3ee3`. That is one boot for each build.**
 
 | | |
 |---|---|
 | PC | Ryzen 5 5500, BIOSTAR A520MHP, 32 GB, Above 4G Decoding on |
 | Card | GTX 1650, `10de:2188` (TU116), DisplayPort, Samsung Odyssey G30B |
 | System | 27.3 build 26C5056a (the release candidate, not 26C62), Darwin 27.3.0, 12 threads |
-| Build id | `8487728b4d03`: the `src/`, `build/` and `build.sh` in the commit that added this file |
+| Build ids | `8487728b4d03`: the `src/`, `build/` and `build.sh` in the commit that added this file. `adcb408f3ee3`: commit `ee655af` |
 | Boot line | the usual one, with `npci=0x3000 dart=0` and no `nvc_*` arguments |
 
-From the record of that boot (seconds since the driver loaded):
+From the record of the first boot (seconds since the driver loaded):
 
 ```
 build 8487728b4d03
@@ -31,11 +32,24 @@ stage display up
 15.031 display steps: 572 taken, 0 ms of pauses, at least 5944 bytes of stack never used
 ```
 
-Photos show the desktop, Dock, Terminal, and System Settings > Displays with "Odyssey G30B" and "1080p (Default)".
+The history line of the second, a warm boot:
+
+```
+adcb408f3ee3 2026-12-20 18:31:50 ok  lit 15.733 s  1920x1080@143.981  log 9152 ms | display up | before: software, CF9=6
+```
+
+| Build | Writes waited for | Drive flushes among them |
+|---|---|---|
+| `8487728b4d03` | 1642, 8956 ms | 1554, 6949 ms, 0 failed |
+| `adcb408f3ee3` | 1665, 9154 ms | 1555, 7878 ms, 0 failed |
+
+So about 58% of the time until the picture was waiting for the driver's own log.
+
+Photos of the first boot show the desktop, Dock, Terminal, and System Settings > Displays with "Odyssey G30B" and "1080p (Default)".
 
 ### What has not been shown
 
-- **Reliability.** The final build has had one boot on a real card. No repeat boots, cold-boot series or long session.
+- **Reliability.** Two builds have had one boot each on a real card. No cold start, no series of boots, no long session.
 - **Any other card**, including other Turing cards. Any other PC. HDMI. 26C62.
 - **The failure paths on real hardware:** undoing a failed mode set, the time limit, `nvc_60hz=1`, and the panic
   screen. They were tested in QEMU only, with the GPU faked. QEMU has no NVIDIA card.
@@ -45,14 +59,14 @@ Photos show the desktop, Dock, Terminal, and System Settings > Displays with "Od
 
 There is **no graphics acceleration**. WindowServer draws in software.
 
-### Since then (20 December 2026, QEMU only)
+### New in `adcb408f3ee3` (20 December 2026)
 
-The current sources are a later build than `8487728b4d03` and have **not run on a real card yet**. New: a boot history
+A boot history
 (`/private/var/db/nvclean.history`), no more waiting for a disk that is too slow, a faster start without waiting for the log
 (`nvc_sync=0`), fixes for the order of the GPU start and the window server's open, a safe order for ending a failed start, and
 stack numbers for every kind of thread. All QEMU tests listed above as not repeated have passed, on `8487728b4d03` and on the
 new sources, with 1, 4 and 12 threads. [docs/DISPLAY-CHANGES.md](docs/DISPLAY-CHANGES.md) is a design for hot-plug, mode
-changes, sleep and wake.
+changes, sleep and wake. On the card only the normal start has run; the rest of this list is tested in QEMU only.
 
 ## What you need
 
