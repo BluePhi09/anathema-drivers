@@ -68,6 +68,16 @@ stack numbers for every kind of thread. All QEMU tests listed above as not repea
 new sources, with 1, 4 and 12 threads. [docs/DISPLAY-CHANGES.md](docs/DISPLAY-CHANGES.md) is a design for hot-plug, mode
 changes, sleep and wake. On the card only the normal start has run; the rest of this list is tested in QEMU only.
 
+### New in `01723934c806` (20 December 2026, QEMU only so far)
+
+- **The start no longer waits for its log.** Only a new stage is waited for; a separate thread writes the rest. In QEMU the
+  waiting fell from 1.2-2.5 s to about 0.3-0.4 s. On the test PC, where it was 9.2 s, the picture should come after about 7 s
+  (a guess). A hard reset in QEMU lost the last 4 of 300 lines traced 1 ms apart, and never the stage. `nvc_sync=1` brings the
+  full logging back. **The card has never been started without those waits**, so a timing problem they hid could show now.
+- A panic's screen shows the stage and the last twelve trace lines from memory.
+- After two unfinished boots the card is left alone for one boot, not for good.
+- A full, missing or damaged record or history never stops the start.
+
 ## What you need
 
 | You have | You can |
@@ -100,7 +110,7 @@ ANATHEMA_KEXTLD=$PWD/target/release/anathema-kextld tools/m27/kext/NVClean/build
 ```
 
 The result is `~/nvw/NVClean.kext`. It contains NVIDIA's firmware, so don't upload it. The build id is a hash of the
-sources, so an unchanged checkout must give `8487728b4d03`.
+sources: an unchanged checkout must give the id under "New in" above, the newest one.
 
 ## Put it in a kext collection
 
@@ -126,7 +136,7 @@ The equivalent on today's `main` should be:
 1. Boot the collection in QEMU first. That only proves the driver doesn't break a boot.
 2. On the PC, put it on the stick as `\anathema\xkc-try.bin` with `\anathema\xargs-try.txt`. The loader uses them for one
    boot, then goes back to your working setup. See [docs/boot-report.md](../../../../docs/boot-report.md).
-3. Film the screen. It stands still while the card starts: about 11 seconds in the working boot, at most about 100.
+3. Film the screen. It stands still while the card starts: about 11 seconds in the first working boot, at most about 100.
 4. Read the record afterwards, also after a crash:
 
 ```
@@ -160,7 +170,7 @@ Each of these cost at least one boot, so check them first if you see something s
 
 **Needs a Turing card**
 
-1. Boot it ten times in a row, warm and cold, and report every `result` line.
+1. Use it every day, with warm and cold starts, and report `/private/var/db/nvclean.history`.
 2. Try other Turing cards, HDMI, other resolutions and `nvc_60hz=1`.
 3. Test a forced failure on a real card: `nvc_stop=N` should bring the boot screen back.
 4. Make it robust: monitor hot-plug, mode changes, sleep and wake.

@@ -164,13 +164,21 @@ and waits on top of the resource manager's objects (`nvc_rmapi_op`).
   ring on the test PC.) Error lines are also kept apart (the first 12 and the last 12), so the polling cannot push the
   first error out, and the BARs, windows and MCFG are pinned in a section of their own. A flusher thread writes the
   record every 250 ms while the card starts and puts a progress line on the console every 2 s.
-- From the end of `rm_init_adapter` on (`nvc_sync`), every new trace line is in the record before the thread
-  that made it goes on (a writer thread does the write: the file system needs 4 KiB of stack, and NVIDIA's calls nest
-  deeply on a 16 KiB one). `IO_SYNC` writes go to the drive but do not empty its cache, so during the display start
-  each one ends with `F_FULLFSYNC`, up to 15 s in all. Every RM call of the modesetting core is traced before it is
-  made, so a reset leaves the step it happened in. Waiting has limits (5 s for one write, a third of the start's time
-  limit for all): past them the flusher writes alone, so a slow disk cannot use up the time limit. A write is skipped where the thread could not block (interrupts off, interrupt
-  context).
+- A writer thread does all the writing the start waits for: the file system needs 4 KiB of stack, and NVIDIA's calls nest
+  deeply on a 16 KiB one. `IO_SYNC` writes go to the drive but do not empty its cache, so the ones that matter end with
+  `F_FULLFSYNC`.
+- The start waits for each new stage to be on the drive, and for nothing else. From the end of `rm_init_adapter` to the end of
+  the display start the writer also follows the trace: whenever there is a new line it writes the record and has the drive empty
+  its cache, rests 2 ms, and looks again. The thread that traces does not wait, take the writer's lock or wake it.
+- With `nvc_sync=1` every new trace line in that window is on the drive before the thread that made it goes on. This was the
+  default up to `adcb408f3ee3`, when the driver kept dying in places nobody knew. It cost 9 of 15.7 s.
+- Every RM call of the modesetting core is traced before it is made. Waiting has limits (5 s for one write, a third of the
+  start's time limit for all, 15 s for the flushes of the trace): past them the flusher writes alone, so a slow disk cannot use
+  up the time limit. A write is skipped where the thread could not block (interrupts off, interrupt context).
+- The panic screen shows the stage and the last lines straight from memory, so what a panic can lose in the file can still be
+  photographed.
+- The record and the history are held with a use count and checked (`vnode_getwithvid`) at each access, so they do not stand in
+  the way of unmounting the volume.
 - Interrupts are delivered on a work-loop thread. Past 2000 unclaimed interrupts in a second (a level-triggered line
   the resource manager cannot clear yet), the source is switched off and the resource manager goes on by polling.
 - No wait in the OS layer spins with interrupts off. The resource manager's spinlocks are sleeping mutexes, and
@@ -205,7 +213,9 @@ undoing, interrupts, work items, timers. Interrupt handlers of the kernel itself
 
 - The display start is the deepest: 5944 bytes were left on the test PC.
 - One path could need more than that: NVIDIA's code finding the card gone from the bus in the middle of a deep display call,
-  and then telling every channel. Added up from the compiled frames it takes about 7.3 KB. It has never been seen.
+  and then telling every channel. Added up from the compiled frames it takes about 7.3 KB. It has never been seen. The sum is a
+  worst case that goes through freeing video memory and vGPU bookkeeping, which this call probably cannot reach (not proven).
+  There is no option to leave the step out, and patching NVIDIA's error handling for it would be the greater risk.
 - Below 4 KB nothing is sent to the kernel's log, which alone needs about 3 KB. The record still gets the line.
 - xnu has a boot argument for larger stacks, `kernel_stack_pages=8` (32 KiB for every kernel thread). In QEMU it booted to the
   login screen and left 27088 bytes of the display start's stack unused instead of about 10800. Not tried on the PC.

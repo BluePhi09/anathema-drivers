@@ -103,7 +103,7 @@ QEMU can run everything on our side: the display thread, its queue and time limi
 with a real window server, the failure order, and the NVKMS part up to the calls the fake card answers. It cannot show link
 training, the GSP's suspend and return, the saving of video memory, or S3 on this board. Those need the GTX 1650.
 
-## To be decided by a person
+## Decided by m1guelkx (20 December 2026)
 
-- Whether an unplugged monitor should ever be reported to macOS as gone, or the screen just kept.
-- Whether sleep is worth the risk on this PC, or screen-off is enough.
+- Screen off is enough for now: step 1 of sleep and wake. No real sleep; `kIOPMPreventSystemSleep` stays.
+- An unplugged monitor is not reported to macOS as gone for now. The screen is kept.
