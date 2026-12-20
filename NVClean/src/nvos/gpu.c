@@ -367,7 +367,7 @@ static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
         restore_bar1(desc);
         undo_screen(desc, 1);
         mk_screen_release();
-        mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
+        mk_console("nvclean: the NVIDIA card did not start; going on with the firmware's display (its picture may be cleared)");
         return -1;
     }
     mk_trace_sync(nvc_sync_lines(), 0);
@@ -533,7 +533,7 @@ fail:
     else if (adapter_entered && !nvc_start_late() && !nvc_card_gone(desc)) clear_screen();
     if (held) {
         mk_screen_release();
-        mk_console("nvclean: the NVIDIA card did not start; keeping the boot screen");
+        mk_console("nvclean: the NVIDIA card did not start; going on with the firmware's display (its picture may be cleared)");
     }
     return -1;
 }
