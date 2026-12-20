@@ -72,6 +72,63 @@ rd(uint32_t dw, uint32_t *v)
 	return (1);
 }
 
+/* What the firmware set the panel up with, for a later refresh rate change: timing, flip state and the DisplayPort encoder.
+ * Reads only. The refresh rate itself is counted: frames between two calls. */
+#define OTG(i, r)	(regOTG0_##r + (i) * (regOTG1_##r - regOTG0_##r))
+#define REQ(i, r)	(regHUBPREQ0_##r + (i) * (regHUBPREQ1_##r - regHUBPREQ0_##r))
+#define DP(i, r)	(regDP0_##r + (i) * (regDP1_##r - regDP0_##r))
+
+_Static_assert(regOTG0_OTG_STATUS_FRAME_COUNT_BASE_IDX == 2 && regHUBPREQ0_DCSURF_FLIP_CONTROL_BASE_IDX == 2 &&
+    regDP0_DP_VID_M_BASE_IDX == 2 && regOTG3_OTG_V_TOTAL == regOTG0_OTG_V_TOTAL + 3 * (regOTG1_OTG_V_TOTAL -
+    regOTG0_OTG_V_TOTAL) && regDP3_DP_VID_M == regDP0_DP_VID_M + 3 * (regDP1_DP_VID_M - regDP0_DP_VID_M), "display strides");
+
+static uint32_t
+rd0(uint32_t reg)
+{
+	uint32_t v;
+
+	return (rd(dcn_base + reg, &v) ? v : 0xdeadbeef);
+}
+
+static void
+log_display(const char *when, const struct xkpi_pipe *p)
+{
+	static uint32_t frames0;
+	static uint64_t t0;
+	static int pipe0 = -1;
+	int i;
+
+	for (i = 0; i < XKPI_FBGUARD_PIPES; i++) {
+		uint32_t frames;
+		uint64_t t;
+
+		if (!p[i].otg_enabled)
+			continue;
+		frames = rd0(OTG(i, OTG_STATUS_FRAME_COUNT)) & 0xffffff;
+		t = ktime_get_ns();
+		if (pipe0 == i && t > t0) {
+			printf("AnathemaRadeon: display %s: otg%d %u frames in %llu us\n", when, i, (frames - frames0) & 0xffffff,
+			    (unsigned long long)((t - t0) / 1000));
+			return;
+		}
+		pipe0 = i;
+		frames0 = frames;
+		t0 = t;
+		printf("AnathemaRadeon: display %s: otg%d h total %#x blank %#x sync %#x, v total %#x min %#x max %#x control %#x "
+		    "blank %#x sync %#x\n", when, i, rd0(OTG(i, OTG_H_TOTAL)), rd0(OTG(i, OTG_H_BLANK_START_END)),
+		    rd0(OTG(i, OTG_H_SYNC_A)), rd0(OTG(i, OTG_V_TOTAL)), rd0(OTG(i, OTG_V_TOTAL_MIN)),
+		    rd0(OTG(i, OTG_V_TOTAL_MAX)), rd0(OTG(i, OTG_V_TOTAL_CONTROL)), rd0(OTG(i, OTG_V_BLANK_START_END)),
+		    rd0(OTG(i, OTG_V_SYNC_A)));
+		printf("AnathemaRadeon: display %s: hubp%d surface control %#x flip control %#x in use %#x:%#x\n", when, i,
+		    rd0(REQ(i, DCSURF_SURFACE_CONTROL)), rd0(REQ(i, DCSURF_FLIP_CONTROL)),
+		    rd0(REQ(i, DCSURF_SURFACE_INUSE_HIGH)), rd0(REQ(i, DCSURF_SURFACE_INUSE)));
+	}
+	for (i = 0; i < 4; i++)
+		printf("AnathemaRadeon: display %s: dp%d stream %#x link %#x config %#x M %#x N %#x format %#x\n", when, i,
+		    rd0(DP(i, DP_VID_STREAM_CNTL)), rd0(DP(i, DP_LINK_CNTL)), rd0(DP(i, DP_CONFIG)), rd0(DP(i, DP_VID_M)),
+		    rd0(DP(i, DP_VID_N)), rd0(DP(i, DP_PIXEL_FORMAT)));
+}
+
 static int
 read_pipes(struct xkpi_pipe *p)
 {
@@ -165,6 +222,7 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	    (unsigned long long)in.aper_base, (unsigned long long)gop_addr, (unsigned long long)gop_size, gw, gh,
 	    grow, gdepth);
 	log_pipes("before", before);
+	log_display("before", before);
 	for (i = 0; i < 8; i++)
 		printf("AnathemaRadeon: guard before: MMMC_VM_%s %#x\n", mmhub_names[i], mmhub_before[i]);
 	xkpi_fbguard_plan(&in, &plan);
@@ -222,6 +280,7 @@ xkpi_guard_check(const char *when)
 	printf("AnathemaRadeon: guard %s: scanout %s\n", when, same ? "unchanged" : "CHANGED");
 	if (!same)
 		log_pipes(when, now);
+	log_display(when, now);
 	read_mmhub(mm);
 	for (i = 0; i < 8; i++)
 		if (mm[i] != mmhub_before[i])
