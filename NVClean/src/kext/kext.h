@@ -21,6 +21,8 @@ void mk_boot_screen_rebase(uint64_t bar1, uint64_t size);
 // is opened, before WindowServer gets its mapping) waits, at most max_s seconds.
 void screen_start_pending(bool on);
 void screen_opening(uint32_t max_s);
+// The same wait for a client that is about to open it, with no lock of the graphics family held.
+void screen_client_wait(uint32_t max_s);
 bool screen_is_open(void);
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);

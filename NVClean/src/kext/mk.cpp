@@ -578,20 +578,31 @@ uint32_t mk_start_limit_s(void)
 
 void screen_start_pending(bool on) { screenPending = on; }
 
-void screen_opening(uint32_t max_s)
+// Waits until the GPU start is over; the time it took, in milliseconds.
+static uint64_t screenWaitStart(uint32_t max_s, const char *who)
 {
     uint64_t t0 = mk_now_ns();
-    if (screenPending) {
-        screenWaiting = true;
-        mk_trace_pin("framebuffer open: waiting for the GPU start");
-        while (screenPending && mk_now_ns() - t0 < max_s * 1000000000ULL) IOSleep(50);
-        if (screenPending) mk_trace_pin_error("framebuffer open: the GPU start is not over after %u s, going on", max_s);
-        else mk_trace_pin("framebuffer open: went on after %llu ms", (mk_now_ns() - t0) / 1000000);
-    } else {
-        mk_trace_pin("framebuffer open: no GPU start running");
-    }
-    screenOpened = true;
+    screenWaiting = true;
+    mk_trace_pin("%s: waiting for the GPU start", who);
+    while (screenPending && mk_now_ns() - t0 < max_s * 1000000000ULL) IOSleep(50);
+    uint64_t ms = (mk_now_ns() - t0) / 1000000;
+    if (screenPending) mk_trace_pin_error("%s: the GPU start is not over after %u s, going on", who, max_s);
+    else mk_trace_pin("%s: went on after %llu ms", who, ms);
     screenWaiting = false;
+    return ms;
+}
+
+void screen_client_wait(uint32_t max_s)
+{
+    if (screenPending && !screenOpened)
+        mk_log("framebuffer client: came before the display, waited %llu ms", screenWaitStart(max_s, "framebuffer client"));
+}
+
+void screen_opening(uint32_t max_s)
+{
+    if (screenPending) screenWaitStart(max_s, "framebuffer open");
+    else mk_trace_pin("framebuffer open: no GPU start running");
+    screenOpened = true;
 }
 
 int mk_boot_screen(mk_screen *s)

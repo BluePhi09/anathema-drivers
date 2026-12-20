@@ -78,6 +78,7 @@ public:
     void stop(IOService *provider) override;
     void free() override;
 
+    IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
     IOReturn enableController() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
@@ -435,6 +436,17 @@ void NVCleanFB::free()
 {
     if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
+}
+
+// IOFramebuffer::open tells the accelerator to look for its framebuffers (probeAccelerator), once per controller and
+// before enableController. The accelerator starts only when the display is lit, so a WindowServer that is faster than the
+// card has to wait here, before the open: waiting inside it, as enableController does, is too late, and the accelerator
+// then never makes a display pipe. The family's own newUserClient waits first until matching on the card is over
+// (waitQuietController): offerDisplay has started that matching before the wait here ends.
+IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
+{
+    if (s && s->offerPipe && type == kIOFBServerConnectType) screen_client_wait(mk_start_limit_s() + 15);
+    return IOFramebuffer::newUserClient(task, security, type, client);
 }
 
 IOReturn NVCleanFB::enableController()
