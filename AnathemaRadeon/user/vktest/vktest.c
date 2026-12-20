@@ -20,7 +20,14 @@ static const char *kLibs[] = { "vulkan-1.dll" };
 #include <dlfcn.h>
 #include <unistd.h>
 #define sleep_ms(n) usleep((n) * 1000)
-#define OPEN(p) dlopen(p, RTLD_NOW | RTLD_LOCAL)
+static void *open_library(const char *p)
+{
+	void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+	if (h == NULL)
+		printf("vktest: cannot load %s: %s\n", p, dlerror());	/* the reason is the whole diagnosis */
+	return h;
+}
+#define OPEN(p) open_library(p)
 #define SYM(h, n) dlsym(h, n)
 static const char *kLibs[] = { "/Library/Anathema/Vulkan/lib/libvulkan_radeon.dylib",
     "/Library/Anathema/Vulkan/lib/libvulkan.1.dylib", "libvulkan.so.1", "libvulkan.1.dylib" };
@@ -104,6 +111,10 @@ int main(int argc, char **argv)
 	PFN_vkCreateInstance vkCreateInstance = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
 	VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
 	VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+	if (vkCreateInstance == NULL) {
+		printf("vktest: FAIL: the library gives no vkCreateInstance (the driver behind it did not load)\n");
+		return 1;
+	}
 	check(vkCreateInstance(&ici, NULL, &inst), "vkCreateInstance");
 
 	step("listing the devices");
