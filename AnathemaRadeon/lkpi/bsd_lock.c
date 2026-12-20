@@ -110,11 +110,32 @@ mtx_get(struct mtx *m, int try)
 	}
 }
 
+/* the return addresses up the frame pointer chain, as numbers (%p is hidden in this log): symbolize.py names them with
+ * the kext's load address from the backtrace that follows the panic */
+static void
+print_callers(const struct mtx *m)
+{
+	const uintptr_t *fp = __builtin_frame_address(0);
+	int i;
+
+	printf("xkpi: mutex %#lx word %#lx flags %#x, thread %#lx, callers:", (u_long)m, (u_long)m->mtx_lock,
+	    m->lock_object.lo_flags, (u_long)curthread);
+	for (i = 0; i < 8 && ((uintptr_t)fp >> 47) == 0x1ffff && ((uintptr_t)fp & 7) == 0; i++) {
+		printf(" %#lx", (u_long)fp[1]);
+		if (fp[0] <= (uintptr_t)fp || fp[0] - (uintptr_t)fp > 0x4000)
+			break;
+		fp = (const uintptr_t *)fp[0];
+	}
+	printf("\n");
+}
+
 static void
 mtx_put(struct mtx *m)
 {
 	uintptr_t v = m->mtx_lock;
 
+	if (lv_mtx_owner(v) != curthread)
+		print_callers(m);
 	if (lv_mtx_owner(v) != curthread)
 		panic("xkpi: unlocking mutex %s held by %p", m->lock_object.lo_name, lv_mtx_owner(v));
 	if (v & MTX_RECURSED) {
