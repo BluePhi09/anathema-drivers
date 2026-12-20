@@ -50,6 +50,7 @@ static struct chan {
     int waiting;
     NvU64 gpfifo;
 } chans[8];
+static NvU32 tokensGiven;              /* bit i: channel slot i has had its token */
 static struct { NvHandle h; int kernel; } clients[NMEM];
 static int nclient, channelPriv = -1, eventArmed;
 static NvU32 failDup, failMap;
@@ -251,6 +252,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
         for (i = 0; i < 8 && chans[i].h; i++) ;
         CHECK(i < 8 && userd && userd->mem && err && err->mem && find(c, cp->hVASpace) && !(cp->gpFifoEntries & (cp->gpFifoEntries - 1)));
         if (i == 8 || !userd || !err) return NV_ERR_INVALID_ARGUMENT;
+        tokensGiven |= 1u << i;
         chans[i] = (struct chan){ .client = c, .h = h, .userd = userd->mem, .err = err->mem, .token = 0x10000u + (NvU32)i + 1,
                                   .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
         __builtin_memset(&engines[i], 0, sizeof(engines[i]));
@@ -388,8 +390,9 @@ int model_gpu(void)
     if (!token && !waiting) return 0;
     model_enter();
     /* one register stands for the doorbell: of two rings close together only the last is seen. So a ring with a token
-     * that some channel has is a ring for all of them. */
-    for (int i = 0; i < 8; i++) rung |= chans[i].h && chans[i].token == token;
+     * that some channel has, or had, is a ring for all of them: the channel of the last ring may be gone by now, and the
+     * one whose ring it covered still waits. */
+    rung = token > 0x10000u && token <= 0x10008u && (tokensGiven >> (token - 0x10001u) & 1);
     for (int i = 0; i < 8; i++) {
         struct chan *ch = &chans[i];
         volatile NvU32 *userd;
