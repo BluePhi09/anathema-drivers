@@ -302,17 +302,26 @@ static struct present_source {
 	IOMemoryDescriptor *md;
 	void *cookie;
 	uint64_t used;
+	uint64_t first, pages;	// the part of it in GART, in pages
 } sources[6];
 static bool presentDead;
 
 static int
-present_source_for(IOMemoryDescriptor *md, present_source **out)
+present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_source **out)
 {
 	static uint64_t turn;
 	present_source *s = &sources[0];
+	const uint64_t len = md->getLength(), first = off / PAGE_SIZE;
+
+	// only the frame's own pages: what else the surface's memory holds (it may be longer) does not matter
+	if (need == 0 || need > (64ull << 20) || off > len || need > len - off) {
+		IOLog("AnathemaRadeon: present: a frame of %llu bytes at %llu is not within the surface's %llu\n", need, off, len);
+		return EINVAL;
+	}
+	const uint32_t n = (uint32_t)((off + need + PAGE_SIZE - 1) / PAGE_SIZE - first);
 
 	for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
-		if (sources[i].md == md) {
+		if (sources[i].md == md && sources[i].first == first && sources[i].pages == n) {
 			sources[i].used = ++turn;
 			*out = &sources[i];
 			return 0;
@@ -332,17 +341,21 @@ present_source_for(IOMemoryDescriptor *md, present_source **out)
 		s->md = NULL;
 		s->used = 0;
 	}
-	uint64_t len = md->getLength();
-	if (len == 0 || len > (64ull << 20) || md->prepare(kIODirectionOut) != kIOReturnSuccess)
+	IOReturn wired = md->prepare(kIODirectionOut);
+	if (wired != kIOReturnSuccess) {
+		IOLog("AnathemaRadeon: present: the surface cannot be wired: 0x%x\n", wired);
 		return ENOMEM;
-	uint32_t n = (uint32_t)((len + PAGE_SIZE - 1) / PAGE_SIZE);
+	}
 	uint64_t *phys = (uint64_t *)IOMallocData(n * sizeof(*phys));
 	int r = phys != NULL ? 0 : ENOMEM;
 	for (uint32_t i = 0; r == 0 && i < n; i++) {
 		IOByteCount run = 0;
-		phys[i] = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &run, kIOMemoryMapperNone);
-		if (phys[i] == 0 || (phys[i] & (PAGE_SIZE - 1)) != 0 || (i + 1 < n && run < PAGE_SIZE))
+		phys[i] = md->getPhysicalSegment((IOByteCount)(first + i) * PAGE_SIZE, &run, kIOMemoryMapperNone);
+		if (phys[i] == 0 || (phys[i] & (PAGE_SIZE - 1)) != 0 || (i + 1 < n && run < PAGE_SIZE)) {
+			IOLog("AnathemaRadeon: present: page %u of %u: %#llx, %llu bytes in a row\n", i, n, phys[i],
+			    (uint64_t)run);
 			r = EINVAL;	// not whole pages
+		}
 	}
 	gate_call c = {};
 	if (r == 0) {
@@ -350,6 +363,9 @@ present_source_for(IOMemoryDescriptor *md, present_source **out)
 		c.data = phys;
 		c.size = n;
 		r = gate_enter(&c);
+		static unsigned logged;
+		if (r != 0 ? r != ENXIO : logged++ < 6)
+			IOLog("AnathemaRadeon: present: %u pages of a %llu byte surface entered in GART: %d\n", n, len, r);
 	}
 	if (phys != NULL)
 		IOFreeData(phys, n * sizeof(*phys));
@@ -361,6 +377,8 @@ present_source_for(IOMemoryDescriptor *md, present_source **out)
 	md->retain();
 	s->md = md;
 	s->cookie = c.cookie;
+	s->first = first;
+	s->pages = n;
 	s->used = ++turn;
 	*out = s;
 	return 0;
@@ -377,16 +395,19 @@ AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, 
 		return kIOReturnUnsupported;
 	IOLockLock(presentLock);
 	present_source *s = NULL;
-	int r = presentDead ? EIO : present_source_for((IOMemoryDescriptor *)p1, &s);
+	const uint64_t off = (uint64_t)p2, need = (uint64_t)(uint32_t)(uintptr_t)p3 * ((uintptr_t)p4 >> 32);
+	int r = presentDead ? EIO : present_source_for((IOMemoryDescriptor *)p1, off, need, &s);
 	if (r == 0) {
 		gate_call c = {};
 		c.what = gate_call::COPY;
 		c.cookie = s->cookie;
-		c.offset = (uint64_t)p2;
+		c.offset = off - s->first * PAGE_SIZE;
 		c.row = (uint32_t)(uintptr_t)p3;
 		c.w = (uint32_t)(uintptr_t)p4;
 		c.h = (uint32_t)((uintptr_t)p4 >> 32);
 		r = gate_enter(&c);
+		if (r != 0)
+			IOLog("AnathemaRadeon: present: copy of %ux%u, %u bytes/row, at %llu: %d\n", c.w, c.h, c.row, c.offset, r);
 	}
 	// ENXIO: not up yet (or not asked for); EINVAL: not a frame of the panel's layout. The rest does not get better.
 	if (r != 0 && r != ENXIO && r != EINVAL) {
