@@ -35,6 +35,8 @@ void reset_reason_note(void);
 void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 void persist_result(const char *result);
+void persist_restart_reason(const char *why);                       // both for the history line
+void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
 
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge

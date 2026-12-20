@@ -21,6 +21,13 @@
 // display start each write also ends with F_FULLFSYNC: IO_SYNC alone does not make the drive empty its cache.
 // A line that repeats one of the last few lines (a polling loop) only counts, and does not cause a write.
 // At the next start the previous record is copied to nvclean.prev.state.
+// Waiting for the disk has limits: 5 s for one write and a third of the start's time limit for all of them. Past
+// either, or from the beginning with nvc_sync=0, nobody waits any more and the flusher alone writes.
+//
+// /private/var/db/nvclean.history has one line for each boot with this driver, oldest first, the last kHistMax boots:
+// build, date (UTC, as the kernel's clock has it), result, time until lit, mode, time spent waiting for the record, last
+// stage, reason of the restart before it. The line is there, as 'running', before the card is touched, and is rewritten in
+// place at every stage; the next boot turns a 'running' it finds into 'DIED'.
 //
 // A start that finds "running" from the previous boot knows that boot died at that stage. After kMaxAttempts such
 // boots in a row with the same build the card is not started (the boot screen stays) until boot-arg nvc_force=1 or
@@ -48,6 +55,9 @@ static const char kPath[] = "/private/var/db/nvclean.state";
 static const char kPrevPath[] = "/private/var/db/nvclean.prev.state";
 static const unsigned kRecord = 32768;
 static const unsigned kMaxAttempts = 2;
+static const char kHistPath[] = "/private/var/db/nvclean.history";
+static const unsigned kHistLine = 192, kHistMax = 100;      // bytes in a line (padded), boots kept
+static const unsigned kHistResult = 33;                     // where a line's result starts
 
 static IOLock *lock;                    // the file and the header fields
 static thread_t lockOwner;              // who holds lock (a trace made while writing must not write again)
@@ -58,6 +68,10 @@ static char result[16] = "running";
 static unsigned attempts;
 static IOService *owner;
 static char *recBuf;                    // kRecord bytes, composed under lock
+static vnode_t histVp;                  // the history, and this boot's line in it (all under lock)
+static off_t histAt;
+static char histDate[24], histMode[40], histRestart[64];
+static uint64_t litMs;
 
 // ---- the trace ring -------------------------------------------------------------------------------------------
 struct TraceLine { uint64_t us, lastUs; const char *fmt; uint32_t repeat; char text[124]; };
@@ -76,6 +90,9 @@ static uint64_t flushNs;
 static uint32_t flushes, flushFailed;
 static volatile uint32_t syncWrites;
 static volatile uint64_t syncNs;
+static const uint64_t kWaitNs = 5000000000ULL;             // the longest wait for one write
+static bool fast;                       // nvc_sync=0: no waiting at all
+static volatile bool slow;              // the disk is too slow to wait for: the flusher writes alone from then on
 
 // flusher
 static volatile bool flushRun, flushStop, watching;
@@ -118,10 +135,27 @@ static void writer(void *)
 
 // The synchronous window: the tracing thread has the record written and waits for it, unless it cannot block here (interrupts off,
 // interrupt context) or is the writer already.
+static void tooSlow(const char *why)
+{
+    if (slow) return;
+    slow = true;
+    syncOn = flushDrive = false;        // first: the line below must not wait again
+    mk_trace_pin_error("record: %s (%u waits, %llu ms so far): not waiting for the disk any more", why, syncWrites,
+                       syncNs / 1000000);
+}
+
+static void waited(uint64_t t0)
+{
+    syncWrites++;
+    syncNs += mk_now_ns() - t0;
+    if (syncOn && syncNs > mk_start_limit_s() * 1000000000ULL / 3) tooSlow("the disk is slow");
+}
+
 static void syncWrite(void)
 {
     if (!lock || !ml_get_interrupts_enabled() || ml_at_interrupt_context() || lockOwner == current_thread()) return;
     uint64_t t0 = mk_now_ns();
+    bool stuck = false;
     if (!writerRun || current_thread() == writerThread) {
         lockRec();
         writeLocked();
@@ -130,11 +164,14 @@ static void syncWrite(void)
         IOLockLock(writerLock);
         uint64_t mine = ++writeAsked;
         IOLockWakeup(writerLock, &writeAsked, true);
-        while (writeDone < mine && writerRun) IOLockSleep(writerLock, &writeDone, THREAD_UNINT);
+        uint64_t until;
+        nanoseconds_to_absolutetime(t0 + kWaitNs, &until);
+        while (writeDone < mine && writerRun && !stuck)
+            stuck = IOLockSleepDeadline(writerLock, &writeDone, until, THREAD_UNINT) == THREAD_TIMED_OUT && writeDone < mine;
         IOLockUnlock(writerLock);
     }
-    syncWrites++;
-    syncNs += mk_now_ns() - t0;
+    waited(t0);
+    if (stuck) tooSlow("a write did not come back in 5 s");
 }
 
 enum { kMerge = 1, kError = 2, kPin = 4 };
@@ -237,6 +274,7 @@ void mk_trace_pin_error(const char *fmt, ...)
 
 void mk_trace_sync(int on)
 {
+    if (fast || slow) on = 0;
     flushDrive = on == 2;
     syncOn = on != 0;
     if (syncOn) syncWrite();
@@ -319,20 +357,147 @@ static void compose(void)
     b[kRecord - 1] = '\n';
 }
 
-static int writeFile(vnode_t v, const char *buf, unsigned len)
+static void flushFile(vnode_t v)
 {
-    uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+    uint64_t t0 = mk_now_ns();
+    if (VNOP_IOCTL(v, F_FULLFSYNC, nullptr, 0, ctx)) flushFailed++;
+    flushNs += mk_now_ns() - t0;
+    flushes++;
+}
+
+static int writeAt(vnode_t v, const char *buf, unsigned len, off_t at)
+{
+    uio_t u = uio_create(1, at, UIO_SYSSPACE, UIO_WRITE);
     if (!u) return ENOMEM;
     uio_addiov(u, CAST_USER_ADDR_T(buf), len);
     int e = VNOP_WRITE(v, u, IO_SYNC, ctx);
     uio_free(u);
-    if (!e && flushDrive && flushNs < kFlushBudgetNs) {
-        uint64_t t0 = mk_now_ns();
-        if (VNOP_IOCTL(v, F_FULLFSYNC, nullptr, 0, ctx)) flushFailed++;
-        flushNs += mk_now_ns() - t0;
-        flushes++;
-    }
     return e;
+}
+
+static unsigned readFile(vnode_t v, char *buf, unsigned len)
+{
+    uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+    if (!u) return 0;
+    uio_addiov(u, CAST_USER_ADDR_T(buf), len);
+    int e = VNOP_READ(v, u, 0, ctx);
+    unsigned n = e ? 0 : len - (unsigned)uio_resid(u);
+    uio_free(u);
+    return n;
+}
+
+static int writeFile(vnode_t v, const char *buf, unsigned len)
+{
+    int e = writeAt(v, buf, len, 0);
+    if (!e && flushDrive && flushNs < kFlushBudgetNs) flushFile(v);
+    return e;
+}
+
+// ---- the history ----------------------------------------------------------------------------------------------
+static void histCompose(char *l)
+{
+    char lit[16] = "-";
+    if (litMs) snprintf(lit, sizeof(lit), "%llu.%03llu s", litMs / 1000, litMs % 1000);
+    Out o = { l, kHistLine - 1, 0 };
+    o.put("%-12s %-19s %-8s lit %-9s %-22s log %5llu ms | %.48s | before: %s", NVC_BUILD_ID, histDate, result, lit,
+          histMode[0] ? histMode : "-", (unsigned long long)(syncNs / 1000000), stage, histRestart[0] ? histRestart : "-");
+    memset(l + o.n, ' ', kHistLine - o.n);
+    l[kHistLine - 1] = '\n';
+}
+
+static void histUpdate(void)
+{
+    static char l[kHistLine + 1];
+    if (!histVp) return;
+    histCompose(l);
+    int e = writeAt(histVp, l, kHistLine, histAt);
+    if (e) { mk_log("history file: write failed (%d)", e); vnode_close(histVp, FREAD | FWRITE, ctx); histVp = nullptr; }
+}
+
+static void histNow(void)
+{
+    uint32_t sec, usec;
+    mk_wall_time(&sec, &usec);
+    uint32_t days = sec / 86400, s = sec % 86400, z = days + 719468, era = z / 146097, doe = z - era * 146097;
+    uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint32_t mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    snprintf(histDate, sizeof(histDate), "%04u-%02u-%02u %02u:%02u:%02u", yoe + era * 400 + (m <= 2), m, d, s / 3600,
+             s / 60 % 60, s % 60);
+}
+
+// Reads the history, keeps its last kHistMax - 1 boots, adds this one and writes it back (lock held). The file is only cut
+// when it was longer than it ever gets from us: a crash here otherwise leaves the old lines.
+static void histOpen(void)
+{
+    const unsigned cap = (kHistMax + 1) * kHistLine;        // a comment line and the boots
+    char *in = (char *)IOMallocZero(cap + 1), *out = (char *)IOMallocZero(cap);
+    vnode_t v = nullptr;
+    histNow();
+    if (in && out && !vnode_open(kHistPath, O_CREAT | FREAD | FWRITE, 0644, 0, &v, ctx)) {
+        unsigned got = readFile(v, in, cap + 1), n = 0, skip, k = 0;
+        if (got > cap) {
+            vnode_close(v, FREAD | FWRITE, ctx);
+            v = nullptr;
+            if (vnode_open(kHistPath, O_CREAT | O_TRUNC | FREAD | FWRITE, 0644, 0, &v, ctx)) v = nullptr;
+            got = cap;
+        }
+        // twice over the lines: count the boots, then copy the last ones
+        for (int pass = 0; pass < 2 && v; pass++) {
+            skip = n > kHistMax - 1 ? n - (kHistMax - 1) : 0;
+            if (pass) {
+                int c = snprintf(out, kHistLine, "# nvclean, one line for each boot, oldest first: build, date (UTC), result, "
+                                 "time until lit, mode, waiting for the log | last stage | why the PC restarted before it");
+                memset(out + c, ' ', kHistLine - c);
+                out[kHistLine - 1] = '\n';
+                k = 1;
+            }
+            for (unsigned i = 0; i < got; ) {
+                unsigned e = i;
+                while (e < got && in[e] != '\n') e++;
+                unsigned len = e - i;
+                while (len && (in[i + len - 1] == ' ' || !in[i + len - 1])) len--;
+                if (len && len < kHistLine && in[i] != '#' && !memchr(in + i, 0, len)) {
+                    if (!pass) n++;
+                    else if (skip) skip--;
+                    else {
+                        char *l = out + k++ * kHistLine;
+                        memset(l, ' ', kHistLine);
+                        memcpy(l, in + i, len);
+                        if (len > kHistResult + 7 && !strncmp(l + kHistResult, "running ", 8)) memcpy(l + kHistResult, "DIED   ", 7);
+                        l[kHistLine - 1] = '\n';
+                    }
+                }
+                i = e + 1;
+            }
+        }
+        if (v) {
+            histCompose(out + k * kHistLine);
+            int e = writeAt(v, out, (k + 1) * kHistLine, 0);
+            if (!e) { histVp = v; histAt = k * kHistLine; flushFile(v); }
+            else { mk_log("history file: write failed (%d)", e); vnode_close(v, FREAD | FWRITE, ctx); }
+        }
+    }
+    if (!histVp) mk_trace_error("no history line for this boot: %s could not be written", kHistPath);
+    if (in) IOFree(in, cap + 1);
+    if (out) IOFree(out, cap);
+}
+
+void persist_restart_reason(const char *why)
+{
+    if (!lock) return;
+    lockRec();
+    if (histRestart[0]) strlcat(histRestart, ", ", sizeof(histRestart));
+    strlcat(histRestart, why, sizeof(histRestart));
+    unlockRec();
+}
+
+void persist_lit(uint32_t w, uint32_t h, uint32_t mhz)
+{
+    if (!lock) return;
+    lockRec();
+    litMs = mk_load_ns() / 1000000;
+    snprintf(histMode, sizeof(histMode), "%ux%u@%u.%03u", w, h, mhz / 1000, mhz % 1000);
+    unlockRec();
 }
 
 static void writeLocked(void)
@@ -367,6 +532,7 @@ void persist_init(IOService *svc)
     if (!recBuf) recBuf = (char *)IOMallocZero(kRecord);
     if (!writerLock) writerLock = IOLockAlloc();
     trace_init();
+    fast = mk_boot_arg("nvc_sync", 1) == 0;
     owner = svc;
 }
 
@@ -425,12 +591,7 @@ int persist_open(uint32_t timeout_ms)
     // the previous record, kept whole in nvclean.prev.state before this boot overwrites it
     char *rec = (char *)IOMallocZero(kRecord + 1);
     if (rec) {
-        uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
-        if (u) {
-            uio_addiov(u, CAST_USER_ADDR_T(rec), kRecord);
-            VNOP_READ(vp, u, 0, ctx);
-            uio_free(u);
-        }
+        readFile(vp, rec, kRecord);
         size_t len = strnlen(rec, kRecord);
         if (len) {
             vnode_t pv = nullptr;
@@ -471,6 +632,7 @@ int persist_open(uint32_t timeout_ms)
         strlcpy(result, "skipped", sizeof(result));
         rc = -1;
     }
+    histOpen();
     writeLocked();
     unlockRec();
     if (owner) owner->setProperty("NVCleanPreviousBoot", prevResult[0] ? prevStage : "none");
@@ -488,10 +650,14 @@ void persist_result(const char *r)
 {
     if (!lock) return;
     mk_trace("result: %s", r);
+    mk_trace_pin("record: waited for %u times, %llu ms; %u drive flushes, %llu ms%s", syncWrites, syncNs / 1000000, flushes,
+                 flushNs / 1000000, fast ? " (nvc_sync=0)" : "");
     lockRec();
     strlcpy(result, r, sizeof(result));
     if (strcmp(r, "running")) attempts = 0;      // the start finished, whichever way
+    histUpdate();
     writeLocked();
+    if (vp) flushFile(vp);
     unlockRec();
 }
 
@@ -512,7 +678,8 @@ void persist_close(void)
         writeLocked();
         unlockRec();
     }
-    if (vp) { vnode_close(vp, FWRITE, ctx); vp = nullptr; }
+    if (histVp) { vnode_close(histVp, FREAD | FWRITE, ctx); histVp = nullptr; }
+    if (vp) { vnode_close(vp, FREAD | FWRITE, ctx); vp = nullptr; }
     if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }
 }
 
@@ -520,9 +687,18 @@ void mk_breadcrumb(const char *s)
 {
     if (!lock) return;
     mk_trace("stage: %s", s);
+    uint64_t t0 = mk_now_ns();
+    if (slow) {                                 // the lock may be held by a write that hangs
+        if (!IOLockTryLock(lock)) return;
+        strlcpy(stage, s, sizeof(stage));
+        IOLockUnlock(lock);
+        return;
+    }
     lockRec();
     strlcpy(stage, s, sizeof(stage));
+    histUpdate();
     writeLocked();
     unlockRec();
+    waited(t0);
     if (owner) owner->setProperty("NVCleanStage", s);
 }

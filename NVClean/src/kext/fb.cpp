@@ -201,6 +201,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         mk_console("nvclean: nvc_gsponly=1: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
     } else if (nvc_display_start(&d) == 0) {
+        persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
         // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
         // a waiting open goes on only then.
         bool wasOpen = screen_is_open();
