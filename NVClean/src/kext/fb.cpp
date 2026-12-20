@@ -445,7 +445,14 @@ void NVCleanFB::free()
 // (waitQuietController): offerDisplay has started that matching before the wait here ends.
 IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
-    if (s && s->offerPipe && type == kIOFBServerConnectType) screen_client_wait(mk_start_limit_s() + 15);
+    if (s && s->offerPipe && type == kIOFBServerConnectType) {
+        screen_client_wait(mk_start_limit_s() + 15);
+        // nvc_settle=MS, to look for what else has to be ready: a pause after the display is lit, before the first open
+        static bool settled;
+        const uint32_t ms = settled ? 0 : (uint32_t)mk_boot_arg("nvc_settle", 0);
+        settled = true;
+        if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
+    }
     return IOFramebuffer::newUserClient(task, security, type, client);
 }
 
