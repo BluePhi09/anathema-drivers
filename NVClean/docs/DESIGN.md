@@ -223,5 +223,19 @@ undoing, interrupts, work items, timers. Interrupt handlers of the kernel itself
 ## A panic that does not restart
 
 After a panic macOS writes a stackshot to the disk by polling, before it lets our handler draw the whole text and restart. In
-QEMU that write sometimes never came back: only the two yellow lines show, and the machine stays there. `debug=0x20014e` instead of
+QEMU that write often never comes back: only our own lines show, and the machine stays there. `debug=0x20014e` instead of
 `debug=0x14e` (xnu's `DB_DISABLE_STACKSHOT_TO_DISK`) leaves the write out. The price is that no panic report is saved to disk.
+
+Where it hangs (four stuck machines, stopped and looked at): the panicking CPU is in Apple's SATA driver (`AppleAHCIPort`, called
+by `IOAHCIBlockStorage`), under xnu's `IOPolledFilePollersClose`, after a seek past the end of the 1 MB dump file has failed.
+The driver cannot get it out of there:
+
+- xnu tells nobody between our first call (the panic begins) and the end of the write.
+- Interrupts are off and the other CPUs are stopped, so nothing of ours can run and watch the time.
+- Waiting 1.5 s at the first call, so that disk commands in flight can finish, did not help: 4 of 8 runs got stuck with it and
+  6 of 8 without it, which can be chance.
+- Restarting at the first call, or switching the write off, would lose macOS's report.
+- A hardware watchdog could do it, but the chipset's is not described in the sources this driver may use, and QEMU cannot test it.
+
+So it is left alone, and everything we know is on the screen before the write begins. Whether a real PC gets stuck too is open:
+the test PC has macOS on a SATA disk, so the same Apple driver runs there, but the panics seen on it so far restarted by themselves.

@@ -71,12 +71,15 @@ changes, sleep and wake. On the card only the normal start has run; the rest of 
 ### New in `01723934c806` (20 December 2026, QEMU only so far)
 
 - **The start no longer waits for its log.** Only a new stage is waited for; a separate thread writes the rest. In QEMU the
-  waiting fell from 1.2-2.5 s to about 0.3-0.4 s. On the test PC, where it was 9.2 s, the picture should come after about 7 s
+  waiting fell from 1.2-2.5 s to 0.1-0.8 s. On the test PC, where it was 9.2 s, the picture should come after about 7 s
   (a guess). A hard reset in QEMU lost the last 4 of 300 lines traced 1 ms apart, and never the stage. `nvc_sync=1` brings the
   full logging back. **The card has never been started without those waits**, so a timing problem they hid could show now.
 - A panic's screen shows the stage and the last twelve trace lines from memory.
 - After two unfinished boots the card is left alone for one boot, not for good.
 - A full, missing or damaged record or history never stops the start.
+
+All of the QEMU tests ran on these sources: 144 and 60 Hz, undo, failure, hang, panic, hard reset, slow and full disk, the skip
+rule, the window server opening before, during and after the start, and 1, 4 and 12 threads.
 
 ## What you need
 
