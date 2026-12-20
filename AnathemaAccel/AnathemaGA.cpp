@@ -530,7 +530,7 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 		if (!wc && memSym && fb->callPlatformFunction(memSym, false, &pages, nullptr, nullptr, nullptr) == kIOReturnSuccess && pages) {
 			// a real screen's memory is device memory: the default mapping of it is uncached, so take the
 			// write-combining aperture below instead
-			sc->vram = OSDynamicCast(IODeviceMemory, pages) ? nullptr : pages->map();
+			sc->vram = pages->metaCast("IODeviceMemory") ? nullptr : pages->map();
 			cached = sc->vram != nullptr;
 			pages->release();
 		}
