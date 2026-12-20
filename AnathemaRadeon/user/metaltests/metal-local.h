@@ -34,8 +34,7 @@ static id<MTLDevice> zenDevice(void) {
     if (!gpu) { puts("No unique 1002:150e PCI device"); return nil; }
     // Process-local only. The project initializer uses the registry port for identity.
     setenv("ANATHEMA_METAL_VK","RADV STRIX1",1);
-    setenv("VK_DRIVER_FILES","/Library/Anathema/Compare13/radv.json",1);
-    if (!dlopen("/Library/Anathema/Compare13/libanametal.dylib",RTLD_NOW|RTLD_LOCAL)) {
+    if (!dlopen("/Library/Anathema/Compare14/libanametal.dylib",RTLD_NOW|RTLD_LOCAL)) {
         fprintf(stderr,"runtime: %s\n",dlerror()); IOObjectRelease(gpu); return nil;
     }
     Class<ZenLocalDevice> cls=(Class<ZenLocalDevice>)NSClassFromString(@"AnaDevice");
@@ -45,10 +44,10 @@ static id<MTLDevice> zenDevice(void) {
     id<MTLDevice> device=(id<MTLDevice>)[[cls alloc] initWithAcceleratorPort:gpu];
     printf("local runtime: %s\n",device.name.UTF8String ?: "unavailable");
     if (!device || ![device.name.lowercaseString containsString:@"radv"]) return nil;
-    if (!dlopen("/Library/Anathema/Compare13/libvulkan_radeon.dylib",RTLD_NOLOAD | RTLD_NOW)) {
-        puts("FAIL private RADV is not loaded");
+    if (!dlopen("/Library/Anathema/Vulkan/lib/libvulkan_radeon.dylib",RTLD_NOLOAD | RTLD_NOW)) {
+        puts("FAIL the installed RADV is not loaded");
         return nil;
     }
-    puts("private RADV loaded");
+    puts("the installed RADV loaded");
     return device;
 }
