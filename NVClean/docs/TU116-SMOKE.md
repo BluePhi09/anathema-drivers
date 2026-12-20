@@ -36,6 +36,13 @@ Link the collection exactly as for `4033433` (HANDOFF.md, "Put it in a kext coll
 only `NVClean.kext` differs. Check the link reports the same unresolved symbols as your working collection and ends
 below `0x6000000`.
 
+Checked on our side before this was handed over (2026-12-20, this exact build `0d8fa2cccc49`, kext sha256 starts
+`9eee01daecbe8b32`, 89-kext collection on the 26C62 headless disk, 3 unresolved AMFI symbols as usual): in QEMU with
+the nv-mock device as a TU116 (`card=tu116`, `nvc_mock=1`, RM not started): 0 panics, "1920x1080 lit on the NVIDIA
+card", record `result ok`, the surface at BAR1+0x7f0000 shown; in a plain QEMU VM (std VGA, no NVIDIA device): 0
+panics, NVClean silent (no lines), boot reached userspace (launchd "Early boot complete", adb connected). Neither is
+a real card: the mock has no GSP and no display engine.
+
 ## The boots, in this order
 
 Each needs the one before it to pass. If one fails, stop, power off, and send the record (below): the next boot is

@@ -13,9 +13,9 @@ open modules directly; [NOTES-INFLUENCE.md](NOTES-INFLUENCE.md) lists every desi
 | Where a CPU write into a large BAR1 can get lost (DESIGN.md "Large BAR1", BLACKWELL-TESTS.md), one check each: | |
 | - the GPU's BAR1 page tables / RM's BAR1 mappings | 620.70.06 `src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c:271`, `src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c:3000`, `src/nvidia/src/kernel/gpu/bus/kern_bus.c:1012` |
 | - static BAR1 moves the mapping (512 MB aligned offset, automatic when BAR1 holds all of video memory) | 620.70.06 `kern_bus_gm107.c:1213`; `kern_bus_tu102.c:387-389`, `:473-501` (`"Enabling static BAR1 automatically!"` at `:501`), `:611`, `:823` |
-| - the root port's prefetchable window ends before BAR1 | PCIe Base, Type 1 configuration header, registers 0x24/0x28/0x2C (UNCHECKED: section number still to be looked up) |
-| - above the CPU's physical address width | CPUID leaf 0x80000008 EAX[7:0] (Intel SDM Vol. 2A, AMD APM Vol. 3; UNCHECKED: page to be looked up) |
-| - outside the host bridge's `_CRS` | ACPI, `_CRS` of the PCI root bridge (UNCHECKED: section to be looked up) |
+| - the root port's prefetchable window ends before BAR1 | Type 1 configuration header 0x20/0x24/0x28/0x2C: Linux v7.4 `include/uapi/linux/pci_regs.h:148`, `:152`, `:156`, `:158`, `:159`; decode `drivers/pci/probe.c:429-436`, `:459-466` (facts only). PCIe section number not checkable: the PCIe Base Specification is PCI-SIG members only |
+| - above the CPU's physical address width | Intel SDM Vol. 2A, CPUID, Table 3-8, leaf 80000008H EAX bits 07-00 "#Physical Address Bits" (checked on felixcloutier.com/x86/cpuid, an extract of the Dec 2023 SDM). The table's note: with TME-MK on, usable bits = EAX[7:0] minus IA32_TME_ACTIVATE[35:32] (not subtracted yet). AMD APM not checked |
+| - outside the host bridge's `_CRS` | ACPI 6.5 §6.2.2 (`_CRS`: a bus device supplies the resources it decodes) and §6.4.3.5.1 (QWord Address Space Descriptor), read at uefi.org/specs/ACPI/6.5/06_Device_Configuration.html |
 
 Removed: the 64-bit window end of one AMD B550 board (seen on hardware by others, no public source and no test of
 ours). The B550 report itself was already on `agent/nvclean` (DESCRIPTION.md) before the notes existed.

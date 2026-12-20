@@ -5,7 +5,10 @@ had read another driver. Nobody writing NVClean code read that driver. This list
 (condition 2 of hub #1833): every design choice in NVClean that the notes influenced or may have influenced, where it
 is, and the public source that would justify it alone. Paths under `tools/m27/kext/NVClean/` are written `NVC/`.
 Public sources: ogkm = NVIDIA open-gpu-kernel-modules 620.70.06 (git e6a2e01); xnu = Apple's xnu source.
-Citations marked UNCHECKED name a specification section from memory and still have to be looked up.
+Specification citations were checked on 2026-12-20: ACPI 6.5 and the Intel SDM were read; the PCIe Base Specification is
+not public, so PCIe facts are carried by Linux v7.4 `include/uapi/linux/pci_regs.h` (facts only) or by ogkm's
+`src/nvidia/arch/nvalloc/common/inc/nvpcie.h` (which names PCIe Base 6.0 sections), and a PCIe section number is
+given only where such a public file names it.
 
 Status words:
 - **STATED**: a commit, doc or our team notes names the notes as the reason.
@@ -40,7 +43,7 @@ informed the docs/test plan").
 - Where: `NVC/docs/DESIGN.md:149-160` (host bridge / root port / GPU page tables / static offset);
   `NVC/docs/BLACKWELL-TESTS.md:72` (step 9) and :80-83 ("layer C", PRAMIN vs BAR1, offset mix-up); commit 6b055bb8.
 - Note: 02 §0 (table), §6 (probe).
-- Public source alone: partly. Root-port window decode: `[UNCHECKED: PCIe Base 5.0 §7.5.1.3]` (Type 1 header: Memory
+- Public source alone: partly. Root-port window decode: Linux v7.4 `include/uapi/linux/pci_regs.h:148-159` (Type 1 header: Memory
   Base/Limit, Prefetchable Memory Base/Limit, Prefetchable Base/Limit Upper 32 Bits). Static-BAR1 offset:
   `[ogkm 620.70.06: src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c:367]` (kbusIsStaticBar1Supported_TU102),
   `:501` ("Enabling static BAR1 automatically!"). "Nothing mapped in the GPU's BAR1" as a separate case: RM's own
@@ -52,14 +55,16 @@ informed the docs/test plan").
 - Where: `NVC/src/kext/gpu.cpp:175-191`; commit 6b055bb8. Before #334, `agent/nvclean` `gpu.cpp:180-181` only logged
   0x20/0x24/0x28/0x2c.
 - Note: 02 §0 layer B, §3 (window register layout).
-- Public source alone: yes. `[UNCHECKED: PCIe Base 5.0 §7.5.1.3]` (registers 0x20, 0x24, 0x28, 0x2C of the Type 1 header).
+- Public source alone: yes. Linux v7.4 `include/uapi/linux/pci_regs.h:148`, `:152`, `:158`, `:159`, decode
+  `drivers/pci/probe.c:429-436`, `:459-466` (registers 0x20, 0x24, 0x28, 0x2C of the Type 1 header; PCIe section number not checkable: the PCIe Base Specification is PCI-SIG members only).
 - Carried by: #334.
 
 **#334-5. BAR1 reach clipped to the CPU's physical address width (CPUID 0x80000008)** — POSSIBLE (not stated).
 - Where: `NVC/src/kext/gpu.cpp:193-206`; commit 6b055bb8; test plan item `NVC/docs/BLACKWELL-TESTS.md:17`.
 - Note: 02 §4.1 ("clip it to the CPU's physical address width").
-- Public source alone: yes. UNCHECKED: Intel SDM Vol. 2A, CPUID leaf 80000008H, EAX[7:0] = physical address bits (AMD APM
-  Vol. 3, CPUID Fn8000_0008 EAX[7:0]).
+- Public source alone: yes. Intel SDM Vol. 2A, CPUID, Table 3-8, leaf 80000008H EAX bits 07-00 = physical address bits
+  (checked on felixcloutier.com/x86/cpuid, Dec 2023 SDM extract; AMD APM not checked). Open point: the same table's note
+  says TME-MK reduces the usable bits by IA32_TME_ACTIVATE[35:32]; `gpu.cpp` does not subtract it.
 - Carried by: #334.
 
 **#334-6. RM limited to the first 256 MB of BAR1, static BAR1 off by default (`nvc_bar1mb`)** — POSSIBLE (not stated;
@@ -94,7 +99,8 @@ POSSIBLE (not stated; the trigger was our own mock finding, our team notes macOS
 - Where: `NVC/docs/BLACKWELL-TESTS.md:21-35`; `NVC/HANDOFF.md:66-68`; commit 38dd5bd1 (docs only, nothing written in
   xboot).
 - Note: 02 §3 (ReBAR mechanics), §4.3 (present a small BAR1 to macOS).
-- Public source alone: yes for the mechanics: `[UNCHECKED: PCIe Base 5.0 §7.8.6]` (Resizable BAR Extended Capability, ID 0x15;
+- Public source alone: yes for the mechanics: PCIe Base 6.0 §7.8.6 per ogkm `nvpcie.h:89-92`, `:348`, `:396`; Linux v7.4
+  `include/uapi/linux/pci_regs.h:746`, `:1038-1045` (Resizable BAR Extended Capability, ID 0x15;
   control register BAR size field). The need for it rests on our mock test (our team notes).
 - Carried by: #334.
 
