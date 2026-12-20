@@ -159,7 +159,7 @@ void mk_free(void *p, size_t n) { kern_free(p, n); }
 uint64_t mk_now_ns(void) { return now(); }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
 void mk_random(void *p, size_t n) { static std::atomic<uint8_t> x{1}; for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = x++; }
-uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_clientlog") ? def : 1; }
+uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 void mk_log(const char *fmt, ...) { va_list ap; if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap); }
