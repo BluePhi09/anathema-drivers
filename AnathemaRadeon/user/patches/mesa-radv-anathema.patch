@@ -310,3 +310,30 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
  
     return result;
  #endif
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1396,8 +1396,12 @@
+       result =
+          radv_create_cmd_stream(device, ip, cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY, &cmd_buffer->cs);
+       if (result != VK_SUCCESS) {
+-         radv_destroy_cmd_buffer(&cmd_buffer->vk);
+-         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         /* No stream was published. The normal destructor walks lists and
++          * finishes descriptor objects that are not initialized yet. */
++         radv_cmd_buffer_finish_shader_part_cache(cmd_buffer);
++         vk_command_buffer_finish(&cmd_buffer->vk);
++         vk_free(&pool->alloc, cmd_buffer);
++         return vk_error(device, result);
+       }
+ 
+       for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -645,6 +645,7 @@
+ 
+    r = ac_drm_bo_alloc(ws->dev, &request, &buf_handle);
+    if (r) {
++      fprintf(stderr, "radv: ac_drm_bo_alloc returned %d, heap=%u flags=0x%llx\n", r, (unsigned)request.preferred_heap, (unsigned long long)request.flags);
+       fprintf(stderr, "radv/amdgpu: Failed to allocate a buffer:\n");
+       fprintf(stderr, "radv/amdgpu:    size      : %" PRIu64 " bytes\n", size);
+       fprintf(stderr, "radv/amdgpu:    alignment : %u bytes\n", alignment);
