@@ -64,7 +64,7 @@ enum {
 	kRxDataRing = 512,
 	kRxEventRing = 64,
 	kRxBuf = 2048,
-	kMaxScan = 48,
+	kMaxScan = 128,
 	kBmcWcid = 19,              /* our own station record (MT792x_WTBL_RESERVED): broadcast, group keys */
 	kApWcid = 1,                /* the access point's */
 	kBssIdx = 0, kOmacIdx = 0, kWmmIdx = 0, kBandIdx = 0,
