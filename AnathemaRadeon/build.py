@@ -141,9 +141,10 @@ REUSE_SYS = ['kern/subr_prf.c', 'kern/kern_sema.c', 'kern/subr_taskqueue.c', 'ke
              'libkern/strndup.c', 'libkern/explicit_bzero.c', 'libkern/memmem.c', 'libkern/strcasestr.c',
              'libkern/strspn.c', 'libkern/strcspn.c', 'libkern/bsearch.c', 'libkern/asprintf.c',
              'kern/subr_scanf.c', 'kern/subr_sbuf.c']
-# linuxkpi files taken unchanged (compat/linuxkpi/common/src); the rest of linuxkpi is ours (lkpi/lx_*.c)
+# linuxkpi files taken unchanged (compat/linuxkpi/common/src); the rest of linuxkpi is ours (lkpi/lx_*.c, among them
+# lx_idr.c, which includes linux_idr.c)
 REUSE_LKPI = ['linux_work.c', 'linux_schedule.c', 'linux_lock.c', 'linux_kthread.c', 'linux_hrtimer.c',
-              'linux_xarray.c', 'linux_radix.c', 'linux_idr.c', 'linux_seq_buf.c', 'linux_devres.c',
+              'linux_xarray.c', 'linux_radix.c', 'linux_seq_buf.c', 'linux_devres.c',
               'linux_shrinker.c', 'linux_compat.c', 'linux_slab.c', 'linux_kobject.c', 'linux_seq_file.c',
               'linux_dmi.c', 'linux_firmware.c']
 
