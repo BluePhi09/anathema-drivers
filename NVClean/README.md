@@ -90,7 +90,7 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
 | `nvc_untested=1` | also take Ampere (RTX 30) and Ada (RTX 40) cards. They would run with Blackwell's firmware and Turing's registers, and have never been tried |
-| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang. Off by default |
+| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |
 | `nvc_dbg=N` | NVIDIA resource manager log level (0 everything, 4 errors only; default 3, warnings) |
@@ -101,7 +101,7 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
-| `nvc_sync=N` | synchronous record writes: 0 never, 1 from the end of `rm_init_adapter` (default), 2 the whole start. During the display start each write also has the drive flush its cache |
+| `nvc_sync=N` | what waits for the record: 0 nothing, 1 each stage and each error line (default; the other lines follow within 250 ms), 2 every line of the whole start. During the display start each write also has the drive flush its cache. With 2 a display start takes about 15 s longer. `nvc_pause`, and a start after a boot that died in one, go line by line by themselves |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
@@ -135,10 +135,10 @@ What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds
   register. A watchdog, a CPU shutdown or a hardware error shows here; a panic during the start that
   our handler saw to its end shows as `software, CF9=E`, any other panic or restart as another kind of software reset.
 
-While the card starts it is rewritten every 250 ms, and the console shows a progress line every 2 s. From the end of
-`rm_init_adapter` to the end of the display start (and 120 s after it), every new trace line is also written before
-the code goes on (during the display start down to the drive's own media), so after a reset the last line is the last
-step. The previous boot's record is copied to
+While the card starts it is rewritten every 250 ms, and the console shows a progress line every 2 s. Each stage and
+each error line is also written before the code goes on (during the display start down to the drive's own media), so after
+a reset the stage is right and at most the last 250 ms of lines are missing. The next start then writes every line
+before going on, and its last line is the last step. The previous boot's record is copied to
 `/private/var/db/nvclean.prev.state` before the next start overwrites it. When `result` still says `running` at the
 next boot, that boot stopped during the start. After two such boots in a row with the same build the driver does not
 start the card any more (the boot screen stays) until `nvc_force=1` or the file is deleted; a boot that stopped with

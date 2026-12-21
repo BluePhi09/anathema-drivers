@@ -249,7 +249,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         }
     } else {
         screen_start_pending(false);    // nvc_display_start put the boot screen back
-        mk_console("nvclean: the card started but no display could be lit; keeping the boot screen");
+        mk_console("nvclean: the card started but no display could be lit; going on with the firmware's display (its picture may be cleared)");
         persist_result("failed");
     }
     fb->release();

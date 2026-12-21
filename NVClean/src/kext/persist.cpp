@@ -14,11 +14,14 @@
 //   errors:             the first and the last error lines (RM's own and the OS layer's)
 //   trace:              the last OS-layer calls, oldest first: "load-time  text  (xN, last at T)"
 //
-// While the GPU starts, a flusher thread rewrites the record every 250 ms. In the synchronous window (from the end of
-// rm_init_adapter to the end of the display start, or the whole start with nvc_sync=2) every new trace line is also
-// written before the thread that traced it goes on, so after a reset the last line is the last step. A writer thread
-// does it: the file system needs about 4 KiB of stack, and these threads are deep inside NVIDIA's calls. During the
-// display start each write also ends with F_FULLFSYNC: IO_SYNC alone does not make the drive empty its cache.
+// Trace lines stay in memory. While the GPU starts, a flusher thread rewrites the record every 250 ms, each stage
+// writes it before it begins, and an error line before the thread that traced it goes on. During the display start
+// these writes also end with F_FULLFSYNC: IO_SYNC alone does not make the drive empty its cache. So a reset loses at
+// most the last 250 ms of lines, never the stage.
+// Line by line (nvc_sync=2, nvc_pause, or by itself when the last boot died in the start) every new line is written
+// like that, so after a reset the last line is the last step. That is slow: 1900 writes made 15 of the 15.9 s of the
+// first display start on a Blackwell card. A writer thread does these: the file system needs about 4 KiB of stack, and
+// the threads that trace are deep inside NVIDIA's calls.
 // A line that repeats one of the last few lines (a polling loop) only counts, and does not cause a write.
 // At the next start the previous record is copied to nvclean.prev.state.
 //
@@ -70,7 +73,8 @@ static unsigned nErrFirst, errLastHead, nErrLast, nErrDropped;
 static char pinned[kPinned][168];
 static unsigned nPinned, nPinDropped;
 static volatile bool dirty;
-static volatile bool syncOn, flushDrive;
+static volatile int syncLines;          // MK_SYNC_*
+static volatile bool flushDrive;
 static const uint64_t kFlushBudgetNs = 15000000000ULL;     // a slow drive must not use up the start's time limit
 static uint64_t flushNs;
 static uint32_t flushes, flushFailed;
@@ -192,7 +196,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
     }
     dirty = true;
     IOSimpleLockUnlock(traceLock);
-    if (added && syncOn) syncWrite();
+    if (added && (syncLines == MK_SYNC_ALL || (syncLines == MK_SYNC_ERRORS && (how & kError)))) syncWrite();
 }
 
 void mk_trace(const char *fmt, ...)
@@ -235,12 +239,16 @@ void mk_trace_pin_error(const char *fmt, ...)
     va_end(ap);
 }
 
-void mk_trace_sync(int on)
+void mk_trace_sync(int lines, int drive)
 {
-    flushDrive = on == 2;
-    syncOn = on != 0;
-    if (syncOn) syncWrite();
+    // what was traced so far goes out under the stricter of the old and the new setting
+    flushDrive = flushDrive || drive;
+    if (syncLines || lines) syncWrite();
+    flushDrive = drive != 0;
+    syncLines = lines;
 }
+
+int mk_start_died(void) { return attempts != 0; }
 
 // The newest trace line as text, for the console progress line.
 static void lastTrace(char *out, size_t size)

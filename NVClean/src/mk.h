@@ -45,6 +45,8 @@ int mk_memcmp(const void *a, const void *b, size_t n);
 enum { MK_CACHE_DEFAULT = 0, MK_CACHE_UNCACHED = 1, MK_CACHE_WC = 2 };
 typedef struct mk_dma mk_dma;
 mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits);
+/* One physical range that starts on a multiple of align (a power of two, 4096 or more). Says nothing when there is none. */
+mk_dma *mk_dma_alloc_aligned(uint64_t size, uint64_t align, int cache, unsigned addr_bits);
 void mk_dma_free(mk_dma *d);
 void *mk_dma_va(mk_dma *d);
 uint64_t mk_dma_page(mk_dma *d, uint64_t index);   /* physical address of 4 KiB page index */
@@ -155,10 +157,13 @@ void mk_trace_watch(int on);
 /* Kept in the record's "pinned" section, which the trace cannot push out (BARs, windows, MCFG, state after start). */
 void mk_trace_pin(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void mk_trace_pin_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* 1: every new trace line is in the record before the thread that made it goes on (a writer thread writes it, so the
- * file system does not run on that thread's stack). 2: the drive has also been told to flush it (F_FULLFSYNC), so it
- * survives a reset. 0: the flusher alone. */
-void mk_trace_sync(int on);
+/* Which new trace lines are in the record before the thread that made them goes on (a writer thread writes them, so the
+ * file system does not run on that thread's stack); the others wait for the flusher or the next stage. With drive set
+ * every write also has the drive flush its cache (F_FULLFSYNC), so that it survives a reset. */
+enum { MK_SYNC_NONE, MK_SYNC_ERRORS, MK_SYNC_ALL };
+void mk_trace_sync(int lines, int drive);
+/* 1: the boot before this one ended inside the start (a hang, a reset, a panic) */
+int mk_start_died(void);
 
 /* ---- embedded firmware --------------------------------------------------------------------------------------- */
 /* The xz-compressed images linked into the kext by the build (see tools/embed_firmware.sh). */

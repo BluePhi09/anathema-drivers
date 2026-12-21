@@ -341,7 +341,7 @@ void NVCleanGPU::thread(void *arg)
         mk_trace("start finished; the record stays open for %llu s", linger);
         IOSleep((uint32_t)(linger > 3600 ? 3600 : linger) * 1000);
     }
-    mk_trace_sync(0);
+    mk_trace_sync(MK_SYNC_NONE, 0);
     panic_watch_end();
     persist_close();
     g->release();
