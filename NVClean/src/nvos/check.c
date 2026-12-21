@@ -120,9 +120,13 @@ void nvc_steps_end(void)
 
 static unsigned times_seen(NvU32 op, NvU32 what)
 {
-    unsigned i;
-    for (i = 0; i < nseen; i++) if (seen[i].op == op && seen[i].what == what) return seen[i].n++;
-    if (nseen < kSeen) { seen[nseen].op = op; seen[nseen].what = what; seen[nseen++].n = 1; }
+    /* nvkms calls RM from its timers too: a slot is taken with one atomic step. Two threads may both add a new entry,
+     * which then only counts twice. */
+    unsigned i, have = __atomic_load_n(&nseen, __ATOMIC_ACQUIRE);
+    for (i = 0; i < have && i < kSeen; i++) if (seen[i].op == op && seen[i].what == what) return seen[i].n++;
+    if (have < kSeen && (i = __atomic_fetch_add(&nseen, 1, __ATOMIC_ACQ_REL)) < kSeen) {
+        seen[i].op = op; seen[i].what = what; seen[i].n = 1;
+    }
     return 0;
 }
 

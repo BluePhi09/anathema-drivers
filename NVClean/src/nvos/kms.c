@@ -638,6 +638,7 @@ done:
     if (rc) {
         nvc_stage("display: undoing the display start");
         nvc_display_stop();
+        mk_trace_pin("stack: the display start and its undoing left at least %u bytes never used", mk_stack_low());
         nvc_display_failed();
     }
     return rc;

@@ -325,6 +325,8 @@ struct os_work_queue {
     const char *name;
 };
 
+static void run_item(void *data) { rm_execute_work_item(NULL, data); }
+
 static void work_thread(void *arg)
 {
     struct os_work_queue *q = arg;
@@ -339,7 +341,7 @@ static void work_thread(void *arg)
         q->busy = 1;
         mk_mutex_unlock(q->m);
         mk_trace("work item %p on %s", w->data, q->name);
-        rm_execute_work_item(NULL, w->data);
+        mk_stack_run(MK_STACK_WORK, run_item, w->data);
         mk_trace("work item %p done", w->data);
         mk_free(w, sizeof(*w));
         mk_mutex_lock(q->m);

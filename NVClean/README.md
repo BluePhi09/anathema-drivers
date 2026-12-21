@@ -5,9 +5,9 @@ A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** Blackwell support
-builds but has **not run on a card yet**. See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
-continue.
+**Status: two native boots to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 and 20 December 2026), one for each of two
+builds.** See
+[HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 
 **Provenance:** destinal's branches (this one, PR #334, and later) used facts-only notes from a separate team that had
 read another driver. Each fact used now names its public source ([docs/SOURCES.md](docs/SOURCES.md)), and the design
@@ -15,7 +15,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | one boot on a GTX 1650 |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | several boots on one GTX 1650 |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | not run yet |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
@@ -66,7 +66,7 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
-| `nvc_sync=N` | synchronous record writes: 0 never, 1 from the end of `rm_init_adapter` (default), 2 the whole start. During the display start each write also has the drive flush its cache |
+| `nvc_sync=N` | how much the start waits for the record. Not given: for each stage only (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
@@ -97,19 +97,43 @@ What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds
   three lines: `#N ...` before the wait, `#N now` right before the call, and `#N ... -> status` when it came back.
 - `last restart (0x...)` among the pinned lines: why the machine last restarted, from the AMD chipset's reset status
   register. A watchdog, a CPU shutdown or a hardware error shows here; a panic during the start that
-  our handler saw to its end shows as `software, CF9=E`, any other panic or restart as another kind of software reset.
+  our handler saw to its end shows as `CF9=E, as our panic handler does`, any other panic or restart as another kind of software reset.
 
-While the card starts it is rewritten every 250 ms, and the console shows a progress line every 2 s. From the end of
-`rm_init_adapter` to the end of the display start (and 120 s after it), every new trace line is also written before
-the code goes on (during the display start down to the drive's own media), so after a reset the last line is the last
-step. The previous boot's record is copied to
-`/private/var/db/nvclean.prev.state` before the next start overwrites it. When `result` still says `running` at the
-next boot, that boot stopped during the start. After two such boots in a row with the same build the driver does not
-start the card any more (the boot screen stays) until `nvc_force=1` or the file is deleted; a boot that stopped with
-an older build counts once.
+A second file, `/private/var/db/nvclean.history`, has one line for each boot with the driver, oldest first, the last
+100 boots, at most 20 KB. It has the build, the date (UTC), the result, the time until the picture was lit, the mode, the
+time spent waiting for the log, the last stage, and why the PC restarted before this boot. A line from a QEMU test:
+
+```
+0e0c324b516e 2026-12-20 17:49:17 ok       lit 15.748 s  1920x1080@60.000       log   120 ms | display up | before: no reason given
+```
+
+The line is written as `running` before the card is touched and rewritten at every stage. The next boot turns a `running`
+it finds into `DIED`: that boot never finished, and its last stage is in the line.
+
+While the card starts the record is rewritten every 250 ms, and the console shows a progress line every 2 s. How much more
+is kept when the PC stops dead depends on `nvc_sync`:
+
+| What happened | Default | `nvc_sync=1` |
+|---|---|---|
+| Hard reset or power loss | The stage is always right: it is on the drive before the stage begins. From the end of `rm_init_adapter` on, a separate thread writes new lines as fast as the drive takes them, and nobody waits for it, so the lines of the last write or two can be missing | the last line is the last step |
+| Hang with the rest of macOS alive | nothing is missing | nothing is missing |
+| Panic | the last write or two can be missing from the file, but the panic screen shows the stage and the last twelve lines from memory | nothing is missing |
+
+To find the exact call that resets the PC, boot once more with `nvc_sync=1`.
+
+The previous boot's record is copied to `/private/var/db/nvclean.prev.state` before the next start overwrites it. When
+`result` still says `running` at the next boot, that boot stopped during the start. After two such boots in a row with the
+same build the driver leaves the card alone for one boot (the boot screen stays, and the history says `skipped`). The boot
+after that tries once more; if it stops too, the next one leaves the card alone again. `nvc_force=1` always starts the card. A
+boot that stopped with another build counts once.
+
+A full disk, or a record or history that is missing or damaged, never stops the start. Without space the files keep what they
+had: that boot has no line, and an unfinished one is not counted. A damaged line is left out; a file that is too long is cut to
+the last 100 boots.
 
 A panic during the start draws its text on the boot screen (and on the new surface once there is one) and waits
-`nvc_panicwait` seconds. Two yellow lines on top say what state the card's BAR1 was in. Its backtrace names this
+`nvc_panicwait` seconds. Two yellow lines on top say what state the card's BAR1 was in; below them are the stage and the last
+lines of the trace. Its backtrace names this
 driver's functions by offset (`net.summyt.anathema.nvclean + N`); `tools/whereis.py <NVClean binary> N` names them.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.

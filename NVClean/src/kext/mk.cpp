@@ -39,7 +39,10 @@ uint64_t mk_load_ns(void) { return t_start ? mk_now_ns() - t_start : 0; }
 // ---- logging ---------------------------------------------------------------------------------------------------
 int mk_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) { return vsnprintf(buf, size, fmt, ap); }
 
-void mk_vlog(const char *fmt, va_list ap)
+// Near the end of a stack nothing goes to the kernel's log, which needs about 3 KiB; the record's trace still gets it.
+static const uint32_t kLogStack = 4096;
+
+static void __attribute__((noinline)) vlogNow(const char *fmt, va_list ap)
 {
     char buf[512];
     uint64_t ms = (mk_now_ns() - t_start) / 1000000;
@@ -48,6 +51,8 @@ void mk_vlog(const char *fmt, va_list ap)
     while (n && buf[n - 1] == '\n') buf[--n] = 0;
     IOLog("nvclean %llu.%03llu: %s\n", ms / 1000, ms % 1000, buf);
 }
+
+void mk_vlog(const char *fmt, va_list ap) { if (mk_stack_left() >= kLogStack) vlogNow(fmt, ap); }
 
 void mk_log(const char *fmt, ...)
 {
@@ -62,6 +67,7 @@ void mk_console(const char *fmt, ...)
 {
     char buf[256];
     va_list ap;
+    if (mk_stack_left() < kLogStack) return;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
@@ -69,7 +75,7 @@ void mk_console(const char *fmt, ...)
     mk_log("%s", buf);
 }
 
-void mk_backtrace(void) { OSReportWithBacktrace("nvclean: backtrace"); }
+void mk_backtrace(void) { if (mk_stack_left() >= kLogStack) OSReportWithBacktrace("nvclean: backtrace"); }
 
 uint64_t mk_boot_arg(const char *name, uint64_t def)
 {
@@ -294,24 +300,55 @@ static const uint8_t kStackFill = 0xA5;
 static thread_t markThread;
 static volatile uint8_t *markLow, *markHigh;
 
-__attribute__((noinline)) void mk_stack_mark(void)
+// Fills the caller's unused stack; false if its size makes no sense. Inline: the callers' own frames stay out of it.
+static inline __attribute__((always_inline)) bool stackFill(volatile uint8_t **low, volatile uint8_t **high)
 {
     volatile uint8_t *sp;
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
     uintptr_t left = OSKernelStackRemaining();
-    if (left < 2048 || left > 65536) { markThread = nullptr; return; }
-    markLow = sp - left + 256;
-    markHigh = sp - 512;
-    for (volatile uint8_t *p = markLow; p < markHigh; p++) *p = kStackFill;
-    markThread = current_thread();
+    if (left < 2048 || left > 65536) return false;
+    *low = sp - left + 256;
+    *high = sp - 512;
+    for (volatile uint8_t *p = *low; p < *high; p++) *p = kStackFill;
+    return true;
+}
+
+static uint32_t stackUnused(volatile uint8_t *low, volatile uint8_t *high)
+{
+    volatile uint8_t *p = low;
+    while (p < high && *p == kStackFill) p++;
+    return (uint32_t)(p - low);
+}
+
+__attribute__((noinline)) void mk_stack_mark(void)
+{
+    markThread = stackFill(&markLow, &markHigh) ? current_thread() : nullptr;
 }
 
 uint32_t mk_stack_low(void)
 {
-    if (!markThread || markThread != current_thread()) return 0;
-    volatile uint8_t *p = markLow;
-    while (p < markHigh && *p == kStackFill) p++;
-    return (uint32_t)(p - markLow);
+    return markThread && markThread == current_thread() ? stackUnused(markLow, markHigh) : 0;
+}
+
+static const uint32_t kStackRuns = 3000;        // measured calls of each kind: filling costs about a microsecond
+static uint32_t stackLeast[MK_STACK_KINDS], stackCalls[MK_STACK_KINDS];
+
+__attribute__((noinline)) void mk_stack_run(int kind, mk_thread_fn *fn, void *arg)
+{
+    volatile uint8_t *low, *high;
+    if (__sync_fetch_and_add(&stackCalls[kind], 1) >= kStackRuns || !stackFill(&low, &high)) { fn(arg); return; }
+    fn(arg);
+    uint32_t n = stackUnused(low, high), was;
+    if (!n) n = 1;
+    do { was = stackLeast[kind]; } while ((!was || n < was) && !__sync_bool_compare_and_swap(&stackLeast[kind], was, n));
+}
+
+uint32_t mk_stack_least(int kind, uint32_t *calls) { *calls = stackCalls[kind]; return stackLeast[kind]; }
+
+uint32_t mk_stack_left(void)
+{
+    uintptr_t left = OSKernelStackRemaining();
+    return left > 65536 ? 65536 : (uint32_t)left;
 }
 
 uint64_t mk_thread_id(void) { return thread_tid(current_thread()); }
@@ -367,7 +404,7 @@ struct mk_timer { thread_call_t tc; mk_thread_fn *fn; void *arg; };
 static void timerMain(thread_call_param_t p0, thread_call_param_t)
 {
     mk_timer *t = (mk_timer *)p0;
-    t->fn(t->arg);     // may free t
+    mk_stack_run(MK_STACK_TIMER, t->fn, t->arg);     // may free t
 }
 
 mk_timer *mk_timer_alloc(mk_thread_fn *fn, void *arg)
@@ -483,26 +520,32 @@ static bool bootScreenKnown;
 // on requests during a bind). kPEDisableScreen stops the kernel's text, cursor and progress drawing under the locks
 // they draw with, so none is in flight when it returns. WindowServer draws through its own mapping, which it gets only
 // by opening the framebuffer: that open waits.
+//
+// screenLock guards all of this, so that an open and the start see each other in one order: either the open waits for the
+// start, or the start finds the framebuffer open and leaves the card alone.
 static unsigned screenHolds;
 static uint64_t screenHeldNs;
-static volatile bool screenPending, screenOpened, screenWaiting;
+static bool screenPending, screenOpened, screenWaiting;
+static bool screenTaken;        // screenResume gave the text console the new screen
 static PE_Video screenNew;
 static bool screenMove;
 
-void mk_screen_hold(void)
+// 0 when nothing draws any more; -1, with nothing held, when the framebuffer is open already.
+int mk_screen_hold(void)
 {
-    if (!screenLock) return;
+    if (!screenLock) return 0;
     IOLockLock(screenLock);
+    if (!screenHolds && screenOpened) { IOLockUnlock(screenLock); return -1; }
     bool first = screenHolds++ == 0;
     if (first) {
         IOService::getPlatform()->setConsoleInfo(nullptr, kPEDisableScreen);
         screenHeldNs = mk_now_ns();
     }
     IOLockUnlock(screenLock);
-    if (!first) return;
+    if (!first) return 0;
     mk_trace_pin("boot screen: drawing stopped");
-    if (screenOpened) mk_trace_pin_error("boot screen: the framebuffer is already open: WindowServer may still draw");
     IOSleep(20);        // writes still in other CPUs' write-combining buffers
+    return 0;
 }
 
 // With screenLock held. The console moves the way IOFramebuffer moves it (findConsole): release and enable with the
@@ -520,7 +563,10 @@ static void screenResume(void)
     pe->setConsoleInfo(nullptr, kPEReleaseScreen);
     pe->setConsoleInfo(&screenNew, kPEReleaseScreen);
     pe->setConsoleInfo(&screenNew, kPEEnableScreen);
-    if (!screenWaiting && !screenOpened) pe->setConsoleInfo(nullptr, kPEAcquireScreen);
+    if (!screenWaiting && !screenOpened) {
+        pe->setConsoleInfo(nullptr, kPEAcquireScreen);
+        screenTaken = true;
+    }
 }
 
 void mk_screen_release(void)
@@ -545,6 +591,7 @@ void mk_screen_force_release(void)
         screenResume();
     }
     screenPending = false;
+    IOLockWakeup(screenLock, &screenPending, false);
     IOLockUnlock(screenLock);
 }
 
@@ -565,22 +612,46 @@ uint32_t mk_start_limit_s(void)
     return s < 10 ? 10 : s > 3600 ? 3600 : (uint32_t)s;
 }
 
-void screen_start_pending(bool on) { screenPending = on; }
-
-void screen_opening(uint32_t max_s)
+void screen_start_pending(bool on)
 {
-    uint64_t t0 = mk_now_ns();
-    if (screenPending) {
-        screenWaiting = true;
+    if (!screenLock) return;
+    IOLockLock(screenLock);
+    screenPending = on;
+    if (!on) IOLockWakeup(screenLock, &screenPending, false);
+    IOLockUnlock(screenLock);
+}
+
+// The start ends by itself: once drawing is stopped, by its time limit. Before that it waits for the Data volume, at most
+// 30 s, and sets the resource manager up. The two limits here only back that up. An open that goes on without the start
+// makes mk_screen_hold refuse, so the start cannot begin under a WindowServer that draws.
+void screen_opening(void)
+{
+    if (!screenLock) return;
+    uint64_t t0 = mk_now_ns(), deadline;
+    IOLockLock(screenLock);
+    bool waits = screenWaiting = screenPending;
+    if (waits) {
+        IOLockUnlock(screenLock);
         mk_trace_pin("framebuffer open: waiting for the GPU start");
-        while (screenPending && mk_now_ns() - t0 < max_s * 1000000000ULL) IOSleep(50);
-        if (screenPending) mk_trace_pin_error("framebuffer open: the GPU start is not over after %u s, going on", max_s);
-        else mk_trace_pin("framebuffer open: went on after %llu ms", (mk_now_ns() - t0) / 1000000);
-    } else {
-        mk_trace_pin("framebuffer open: no GPU start running");
+        IOLockLock(screenLock);
     }
+    while (screenPending) {
+        uint64_t since = screenHolds ? screenHeldNs : t0, max = screenHolds ? mk_start_limit_s() + 15 : 90;
+        if (mk_now_ns() - since > max * 1000000000ULL) break;
+        clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+        IOLockSleepDeadline(screenLock, &screenPending, deadline, THREAD_UNINT);
+    }
+    bool over = !screenPending, taken = screenTaken;
     screenOpened = true;
-    screenWaiting = false;
+    screenWaiting = screenTaken = false;
+    // IOFramebuffer gave the text console up before it came here (newUserClient). If the new screen was handed over in
+    // between, the console took it again and would write over the desktop: give it up once more.
+    if (taken) IOService::getPlatform()->setConsoleInfo(nullptr, kPEReleaseScreen);
+    IOLockUnlock(screenLock);
+    if (!waits) mk_trace_pin("framebuffer open: no GPU start running%s", taken ? "; text console released" : "");
+    else if (over) mk_trace_pin("framebuffer open: went on after %llu ms%s", (mk_now_ns() - t0) / 1000000,
+                                taken ? "; text console released" : "");
+    else mk_trace_pin_error("framebuffer open: the GPU start is not over after %llu ms, going on", (mk_now_ns() - t0) / 1000000);
 }
 
 int mk_boot_screen(mk_screen *s)

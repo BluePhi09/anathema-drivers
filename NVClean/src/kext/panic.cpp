@@ -45,6 +45,8 @@ static uint64_t bootPhys;
 static int state;
 static nvc_panic_state regs;
 static char head[2][200];
+static char steps[13][200];             // the stage and the last trace lines, from memory
+static unsigned nSteps;
 
 // Panic context from here to callPlatformFunction: one CPU, interrupts off. No locks, no allocation, no tracing.
 static void drawCell(const Screen &s, uint32_t col, uint32_t row, unsigned char ch, uint32_t fg)
@@ -82,6 +84,7 @@ static void drawAll(const Screen &s, bool all)
     static const char blank[] = "\n";
     uint32_t row = drawText(s, 0, blank, blank + 1, 0);
     for (auto &h : head) row = drawText(s, row, h, h + sizeof(h), 0x00ffff00);
+    for (unsigned i = 0; i < nSteps; i++) row = drawText(s, row, steps[i], steps[i] + sizeof(steps[i]), 0x00a0c0ff);
     row = drawText(s, row, blank, blank + 1, 0);
     if (all) {
         const char *b = debug_buf_base, *e = debug_buf_ptr;
@@ -128,8 +131,10 @@ IOReturn NVCleanPanic::callPlatformFunction(const OSSymbol *fn, bool wait, void 
         state = nvc_panic(&regs);
         snprintf(head[0], sizeof(head[0]), "nvclean: PANIC while the NVIDIA card was starting. Please photograph this; "
                  "restart in %u s.", waitSeconds);
+        nSteps = trace_panic_lines(steps, sizeof(steps) / sizeof(steps[0]));
         show(false);
         printf("%s\n%s\n", head[0], head[1]);
+        for (unsigned i = 0; i < nSteps; i++) printf("%s\n", steps[i]);
     }
     if ((type == kPEPanicEnd || type == kPEPanicRestartCPU) && !waited) {
         waited = true;
@@ -173,7 +178,7 @@ void reset_reason_note(void)
     static const struct { uint8_t bit; const char *what; } why[] = {
         { 0, "thermal trip" }, { 1, "power button held 4 s" }, { 2, "shutdown pin" }, { 4, "remote power off" },
         { 9, "CPU thermal limit" }, { 16, "reset button or pin" }, { 17, "software PCI reset" },
-        { 18, "software, CF9=4" }, { 19, "software, CF9=6" }, { 20, "software, CF9=E (as our panic handler restarts)" }, { 21, "ACPI power state change" },
+        { 18, "software, CF9=4" }, { 19, "software, CF9=6" }, { 20, "CF9=E, as our panic handler does" }, { 21, "ACPI power state change" },
         { 22, "keyboard reset pin" }, { 23, "CPU SHUTDOWN (triple fault)" }, { 24, "failed boot timer" },
         { 25, "HARDWARE WATCHDOG" }, { 26, "remote reset" }, { 27, "SYNC FLOOD, uncorrected hardware error" },
         { 29, "failed warm reset handshake" }, { 30, "PARITY ERROR" }, { 31, "SOFTWARE SYNC FLOOD" },
@@ -190,10 +195,14 @@ void reset_reason_note(void)
     uint32_t v = *r;
     if (v == 0xffffffff || !v) {
         mk_trace_pin("last restart: the chipset gives no reason (0x%08x)%s", v, (c & 0x80000000u) ? ", hypervisor" : "");
+        persist_restart_reason("no reason given");
     } else {
         *r = v;
         for (unsigned i = 0; i < sizeof(why) / sizeof(why[0]); i++)
-            if (v & (1u << why[i].bit)) mk_trace_pin("last restart (0x%08x): %s", v, why[i].what);
+            if (v & (1u << why[i].bit)) {
+                mk_trace_pin("last restart (0x%08x): %s", v, why[i].what);
+                persist_restart_reason(why[i].what);
+            }
     }
     mk_unmap((void *)r);
 }

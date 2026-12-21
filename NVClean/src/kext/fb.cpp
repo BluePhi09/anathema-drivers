@@ -174,17 +174,23 @@ bool NVCleanFB::start(IOService *provider)
     s->cur = kBootMode;
     persist_init(this);
 
-    if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
+    screen_start_pending(true);
+    if (!IOFramebuffer::start(provider)) {
+        screen_start_pending(false);
+        mk_log("IOFramebuffer::start failed");
+        return false;
+    }
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     s->gpu = NVCleanGPU::create(pci, &s->desc);
     if (!s->gpu || !s->gpu->attach(pci)) {
+        screen_start_pending(false);
         mk_log("no GPU service: staying on the boot framebuffer");
         OSSafeReleaseNULL(s->gpu);
         return true;
     }
     retain();       // for gpuUp
-    screen_start_pending(true);
     if (!s->gpu->begin(gpuUp, this)) {
         screen_start_pending(false);
         release();
@@ -206,6 +212,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         mk_console("nvclean: nvc_gsponly=1: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
     } else if (nvc_display_start(&d) == 0) {
+        persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
         // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
         // a waiting open goes on only then.
         bool wasOpen = screen_is_open();
@@ -283,8 +290,7 @@ IOReturn NVCleanFB::enableController()
 {
     // IOFramebuffer::open calls this before anyone gets a mapping of the framebuffer. Nothing may write through BAR1
     // while the GPU starts (mk_screen_hold), so the open waits for it.
-    // The start has its own time limit (gpu.c, 45 s) after at most 30 s for the Data volume; this one only backs it up.
-    screen_opening(mk_start_limit_s() + 15);
+    screen_opening();
     // As IONDRVFramebuffer does for a boot display: off, doze, on. The card is not brought back after a system sleep
     // yet, so it keeps the machine from sleeping.
     static IOPMPowerState states[3] = {

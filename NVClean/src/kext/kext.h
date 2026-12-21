@@ -20,7 +20,7 @@ void mk_boot_screen_rebase(uint64_t bar1, uint64_t size);
 // The GPU start is coming or running (on) or over (off). Until it is over, screen_opening (called when the framebuffer
 // is opened, before WindowServer gets its mapping) waits, at most max_s seconds.
 void screen_start_pending(bool on);
-void screen_opening(uint32_t max_s);
+void screen_opening(void);
 bool screen_is_open(void);
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);
@@ -35,7 +35,10 @@ void reset_reason_note(void);
 void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 void persist_result(const char *result);
+void persist_restart_reason(const char *why);                       // both for the history line
+void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
+unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic context
 
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge
 // decodes them. Fills the BARs and ids of desc; false (with a log line saying why) when the card must be left alone.
