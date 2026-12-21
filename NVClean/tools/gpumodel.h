@@ -11,7 +11,7 @@
  */
 #include "agpu-shader.h"
 
-struct gm { void *who; uint32_t cls[8], r[8][4096], inl; };
+struct gm { void *who; uint32_t cls[8], r[8][4096], inl; struct { uint32_t n, m, op, s; } rest; };      /* rest: of a method whose data goes on in the next push */
 enum { GM_ON, GM_FAULT, GM_WAIT, GM_REFUSED };
 #define GM_V64(hi, lo) ((uint64_t)(hi) << 32 | (lo))
 
@@ -22,6 +22,7 @@ static uint32_t gm_bits(const uint32_t *w, unsigned from, unsigned end)
     return v;
 }
 
+static uint32_t gm_last[2];             /* for the message when a channel dies */
 static int gm_semaphore(struct gm *g, unsigned s, uint32_t how)
 {
     uint64_t at = GM_V64(g->r[s][0x60 / 4], g->r[s][0x5c / 4]), v = GM_V64(g->r[s][0x68 / 4], g->r[s][0x64 / 4]);
@@ -55,6 +56,13 @@ static int gm_copy(struct gm *g, const uint32_t *r, uint32_t how)
     uint32_t len = r[0x418 / 4], lines = how >> 9 & 1 ? r[0x41c / 4] : 1, x, y;
     int srcPitch = how >> 7 & 1, dstPitch = how >> 8 & 1;
     if (model_lenient && (!(how & 3) || !len)) { GM_CHECK(!(how >> 3 & 3)); return GM_ON; }          /* only a flush: no data, no semaphore */
+    if (model_lenient && how >> 10 & 1 && (r[0x708 / 4] & 7) == 4 && !(r[0x708 / 4] >> 24 & 3)) {      /* a fill: every element is SET_REMAP_CONST_A, the source is not read */
+        uint32_t size = (r[0x708 / 4] >> 16 & 3) + 1;
+        GM_CHECK(dstPitch && !(how >> 3 & 3));
+        for (y = 0; y < lines; y++)
+            for (x = 0; x < len; x++) if (!gm_wr(g->who, to + (uint64_t)y * r[0x414 / 4] + x * size, &r[0x700 / 4], size)) return GM_FAULT;
+        return GM_ON;
+    }
     GM_CHECK(((how & 3) == 2 || (model_lenient && (how & 3) == 1)) && (how >> 2 & 1) && len && len <= sizeof line);
     if (srcPitch && dstPitch) {
         for (y = 0; y < lines; y++) {
@@ -120,6 +128,7 @@ static int gm_method(struct gm *g, unsigned s, unsigned m, uint32_t v)
     };
     uint32_t *r = g->r[s], cls = g->cls[s] & 0xff;
     unsigned i;
+    gm_last[0] = m; gm_last[1] = g->cls[s];
     r[m / 4] = v;
     if (model_refuse && m == (unsigned)model_refuse && (m != 0x300 || (v >> 7 & 3) != 3)) return GM_REFUSED;       /* 0x300: copies in blocks only */
     if (m == 0) { GM_CHECK(gm_class(g->who, v)); g->cls[s] = v; return GM_ON; }
@@ -147,6 +156,16 @@ static int gm_push(struct gm *g, uint64_t va, uint32_t dwords, uint32_t *at)
     while (*at < dwords) {
         uint32_t h, n, op, m, i = *at, k, v;
         int rc;
+        if (g->rest.n) {                /* only from the first dword on: a push that ends before that cannot be waited in */
+            n = g->rest.n < dwords - i ? g->rest.n : dwords - i; m = g->rest.m;
+            for (k = 0; k < n; k++) {
+                if (!gm_rd(g->who, va + i++ * 4ull, &v, 4)) return GM_FAULT;
+                if ((rc = gm_method(g, g->rest.s, m, v))) return rc;
+                if (g->rest.op == 1) m += 4;
+            }
+            g->rest.n -= n; g->rest.m = m; *at = i;
+            continue;
+        }
         if (!gm_rd(g->who, va + i++ * 4ull, &h, 4)) return GM_FAULT;
         op = h >> 29; n = h >> 16 & 0x1fff; m = (h & 0xfff) << 2;
         if (op == 4) {                  /* the value is in the header */
@@ -155,6 +174,18 @@ static int gm_push(struct gm *g, uint64_t va, uint32_t dwords, uint32_t *at)
             continue;
         }
         if (model_lenient && (op == 1 || op == 3 || op == 5) && !n) { *at = i; continue; }
+        if (model_lenient && (op == 1 || op == 3 || op == 5) && i + n > dwords) {              /* NVK: the next push brings the rest */
+            g->rest.s = h >> 13 & 7; g->rest.op = op;
+            for (k = 0; i < dwords; k++) {
+                if (!gm_rd(g->who, va + i++ * 4ull, &v, 4)) return GM_FAULT;
+                if ((rc = gm_method(g, g->rest.s, m, v))) return rc;
+                if (op == 1 || (op == 5 && !k)) m += 4;
+            }
+            g->rest.n = n - k; g->rest.m = m; *at = i;
+            if (op == 5 && !k) g->rest.op = 5;
+            GM_CHECK(g->rest.op != 5 || k);         /* a "once" method split right after its header: nobody does that so far */
+            continue;
+        }
         GM_CHECK((op == 1 || op == 3 || op == 5) && n && i + n <= dwords);     /* incrementing, not, once */
         if (!n || i + n > dwords) return GM_FAULT;
         for (k = 0; k < n; k++) {

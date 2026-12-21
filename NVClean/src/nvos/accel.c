@@ -68,7 +68,7 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define USERD_GP_PUT    0x8c
 
 typedef struct vmap { NvU64 va, size; NvHandle hDma, hMem; int ownDma; } vmap;
-typedef struct sparse { NvU64 va, size; NvHandle hDma; } sparse_t;
+typedef struct sparse { NvU64 va, size; NvHandle hDma; int small; } sparse_t;      /* small: 4 KiB pages only */
 
 struct nvc_accel_conn {
     NvHandle hClient, hDevice, hSubdevice, hVASpace;
@@ -85,6 +85,7 @@ typedef struct kmapping { NvHandle hDup, hDev; void *va; } kmapping;
 struct nvc_accel_bo {
     NvHandle hMem;
     NvU64 size;
+    int vram;
     nvc_pagelist pages;                 /* system memory: the user client's pages */
 };
 
@@ -96,7 +97,8 @@ struct nvc_accel_chan {
     NvU8 *cpu;                          /* kernel mapping of the block */
     NvU64 gpu;                          /* its GPU VA */
     NvU32 put;                          /* next GPFIFO entry */
-    NvU64 seq;                          /* last completion value pushed */
+    NvU64 seq;                          /* last completion value pushed; stored before the doorbell rings */
+    NvU64 done;                         /* 32-bit releases: the last one read that made sense */
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
@@ -612,6 +614,7 @@ int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t
     st = uAlloc(c, c->hDevice, b->hMem, NV01_MEMORY_LOCAL_USER, &m);
     if (st) { mk_free(b, sizeof(*b)); return status_err(st) == AGPU_EIO ? AGPU_ENOSPC : status_err(st); }
     b->size = size;
+    b->vram = 1;
     (void)kind;                         /* the kind is a property of each mapping (VM_BIND), as on nouveau */
     *out = b;
     return AGPU_OK;
@@ -650,7 +653,18 @@ void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 }
 
 /* ---- GPU VA ------------------------------------------------------------------------------------------------------------ */
-static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange)
+/* What RM makes of a fixed range (memmgrAllocDetermineAlignment_GM107, gvaspaceApplyDefaultAlignment): it picks a page size, by default 64 KiB
+ * or, from 2 MiB on, 2 MiB, moves the address down to it and rounds the size up, into whatever lies there. And whatever the page size, it refuses
+ * an address that is not aligned to the compression page size, 64 KiB on GB206, unless the caller forces the alignment, which is for ranges that
+ * never hold compressed memory. We never allocate any. So: the page size the range can have, and that alignment forced. */
+#define SMALL_PAGE 0x1000ULL
+#define BIG_PAGE 0x10000ULL
+#define HUGE_PAGE 0x200000ULL
+static int smallPages(NvU64 va, NvU64 size) { return !!((va | size) & (BIG_PAGE - 1)); }
+static int hugeMisfit(NvU64 va, NvU64 size) { return size >= HUGE_PAGE && ((va | size) & (HUGE_PAGE - 1)); }
+
+/* small: only 4 KiB pages are ever mapped there, as in system memory */
+static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange, int small)
 {
     NV_MEMORY_ALLOCATION_PARAMS m;
     NvHandle h = newHandle(c);
@@ -659,6 +673,9 @@ static NvHandle reserve(nvc_accel_conn *c, NvU64 va, NvU64 size, int sparseRange
     m.type = NVOS32_TYPE_IMAGE;
     m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE |
               (sparseRange ? NVOS32_ALLOC_FLAGS_SPARSE : 0);
+    if (small) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB), m.alignment = SMALL_PAGE;
+    else if (hugeMisfit(va, size)) m.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG), m.alignment = BIG_PAGE;
+    if (m.alignment) m.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
     m.size = size;
     m.offset = va;
     m.hVASpace = c->hVASpace;
@@ -687,11 +704,12 @@ static int growArray(void **arr, NvU32 *cap, NvU32 n, size_t elem)
     return 1;
 }
 
-static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 size, NvU32 kind)
+static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va, NvU64 size, NvU32 kind)
 {
     nvidia_kernel_rmapi_ops_t o;
     sparse_t *s = sparseOf(c, va, size);
-    NvHandle hDma = s ? s->hDma : reserve(c, va, size, 0);
+    const int small = s ? s->small : smallPages(va | off, size) || (!vram && hugeMisfit(va, size));
+    NvHandle hDma = s ? s->hDma : reserve(c, va, size, 0, small);
     if (!hDma) return AGPU_ENOSPC;
     if (!growArray((void **)&c->maps, &c->mapCap, c->nmaps, sizeof(vmap))) { if (!s) uFree(c, c->hDevice, hDma); return AGPU_ENOMEM; }
     mk_memset(&o, 0, sizeof(o));
@@ -703,7 +721,12 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, NvU64 off, NvU64 va, NvU64 si
     o.params.mapMemoryDma.offset = off;
     o.params.mapMemoryDma.length = size;
     o.params.mapMemoryDma.flags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) |
-                                  DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH) | DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+                                  DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
+    /* RM maps whole pages, and left to itself it takes video memory's own page size, 2 MiB in a large buffer, as soon as the address is
+     * aligned to it, even if the offset or the size is not */
+    if (small || smallPages(va | off, size)) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+    else if (vram && ((va | off | size) & (HUGE_PAGE - 1))) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+    else o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BOTH);
     /* The CPU has system memory cached. Without this flag RM makes the mapping non-coherent, and the GPU may read what
      * memory held before the CPU's last writes (dmaAllocMapping_GM107). No effect on video memory. */
     if (nvc_r->snoop) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
@@ -726,7 +749,7 @@ int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t off, uint64_t va
 {
     if (!c->hVASpace) return AGPU_ENOTREADY;
     if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;     /* the kernel's range */
-    return mapAt(c, bo->hMem, off, va, size, kind);
+    return mapAt(c, bo->hMem, bo->vram, off, va, size, kind);
 }
 
 int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
@@ -759,9 +782,11 @@ int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on)
         NvHandle h;
         if (va + size > c->kva && va < c->kva + c->kvaSize) return AGPU_EINVAL;
         if (!growArray((void **)&c->sparses, &c->sparseCap, c->nsparse, sizeof(sparse_t))) return AGPU_ENOMEM;
-        h = reserve(c, va, size, 1);
+        const int small = smallPages(va, size) || hugeMisfit(va, size);        /* a sparse range takes pages of every size, or only small ones */
+        h = reserve(c, va, size, 1, small);
         if (!h) return AGPU_ENOSPC;
         c->sparses[c->nsparse].va = va; c->sparses[c->nsparse].size = size; c->sparses[c->nsparse].hDma = h;
+        c->sparses[c->nsparse].small = small;
         c->nsparse++;
         return AGPU_OK;
     }
@@ -846,7 +871,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     ch->cpu = ch->memMap.va;
     mk_memset(ch->cpu, 0, CHAN_BLOCK);
     ch->gpu = c->kva + c->kvaUsed;
-    if ((e = mapAt(c, ch->hMem, 0, ch->gpu, CHAN_BLOCK, 0))) { ch->gpu = 0; goto fail; }
+    if ((e = mapAt(c, ch->hMem, 0, 0, ch->gpu, CHAN_BLOCK, 0))) { ch->gpu = 0; goto fail; }
     c->kvaUsed += CHAN_BLOCK;
 
     mk_memset(&cp, 0, sizeof(cp));
@@ -921,15 +946,24 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     mk_free(ch, sizeof(*ch));
 }
 
-/* 64-bit releases are read as they are; 32-bit ones are widened against the last value pushed (never more than 2^31
- * submissions outstanding: the ring holds 1024) */
+/* 64-bit releases are read as they are. A 32-bit one says how far it is behind the last value pushed: less than SLOTS
+ * (nvc_accel_chan_room), also where the low half wraps. The completion thread calls this without the channel's lock, so
+ * the card's value is read first: its submission was in ch->seq before the doorbell rang, and what is read after it is
+ * not older. A value that still makes no sense, newer than anything pushed or too old, counts as nothing new. It must
+ * never be widened to a huge one: every later fence of the channel would signal at once (seen on a GB206: a copy was
+ * "done" while its data was still on the way). */
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
 {
-    NvU64 v;
+    NvU64 seq, done;
+    NvU32 sem, behind;
     if (nvc_r->sem64) return *(volatile NvU64 *)(ch->cpu + CHAN_SEM);
-    v = (ch->seq & ~0xffffffffULL) | *(volatile NvU32 *)(ch->cpu + CHAN_SEM);
-    if (v > ch->seq) v -= 1ULL << 32;
-    return v;
+    done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
+    sem = __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
+    seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE);
+    behind = (NvU32)seq - sem;
+    if (behind >= SLOTS || behind > seq || seq - behind <= done) return done;
+    __atomic_store_n(&ch->done, seq - behind, __ATOMIC_RELAXED);
+    return seq - behind;
 }
 
 /* How far the GPU has read the ring. Blackwell's USERD has no GP_GET (Nvca6fControl): there everything up to the last
@@ -990,11 +1024,11 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     k[w++] = 0;
     gpEntry(ch, ch->gpu + CHAN_SLOTS + slot * SLOT_SIZE, w * 4, 0);
     ch->endPut[slot] = (NvU16)ch->put;
+    __atomic_store_n(&ch->seq, s, __ATOMIC_RELEASE);        /* before the card can finish it: nvc_accel_chan_completed */
     __asm__ volatile("mfence" ::: "memory");
     *(volatile NvU32 *)(ch->cpu + CHAN_USERD + USERD_GP_PUT) = ch->put;
     __asm__ volatile("mfence" ::: "memory");
     *doorbell = ch->token;
-    ch->seq = s;
     *seq = s;
     return AGPU_OK;
 }
