@@ -42,6 +42,20 @@ What each test proves:
 | QEMU, a private test variant with a faked card | the real kernel side: threads, file, flushes, the hand-over of the screen, panics and resets | anything about the GPU |
 | The card | everything else | |
 
+Results for build `a5ccea33a663` (the sources of commit `1be76ca`; later commits change only documents), 21 December 2026:
+
+- **Host:** all five checks pass, clientcheck also with the address and undefined-behaviour sanitizers (`SAN=1`, needs
+  `ASAN_OPTIONS=use_sigaltstack=0`, because the check sets its own signal stack).
+- **QEMU, this build with `nvc_gputest=1`:** login screen. No card, so no test ran.
+- **QEMU, faked card, GPU test:** everything right; a card that does nothing; wrong data from the copy and from the program; a killed channel (Xid 13);
+  a call that never returns; a hard reset and a panic during the copy, each followed by a boot that skipped the test. The login screen came up after a pass
+  and after the timeout; the other failures were not run that long.
+- **QEMU, faked card, display:** 144 Hz, undo, failure, hang, `nvc_stop`, the window server opening before, during and after the start, panics, the skip rule, a hard
+  reset. The panic with an open waiting did not restart by itself in one run: the known hang in Apple's SATA driver (DESIGN.md).
+- **Not run on these sources:** 60 Hz, 1 and 12 threads, slow and full disk (they passed on `01723934c806`); a GPU test file that cannot be written and
+  `nvc_gputest=2` were tried on the host only.
+- **Card:** not booted yet.
+
 Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
 but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
 
