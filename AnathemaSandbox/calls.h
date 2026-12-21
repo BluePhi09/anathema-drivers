@@ -77,4 +77,28 @@ static inline int anx_call2_approval_unrestricted(const uint64_t *req,
     int e = out(&zero, req[0], 8);
     return e ? e : out(&zero, req[ANX_CALL2_LEN_PTR_WORD], 8);
 }
+
+/* ---- containers (spec/10) ---- */
+#define ANX_PROFILE_MAX 0x80000u  /* call 0: a longer profile is EINVAL */
+#define ANX_CTR_PATH_MAX 0x3ff0ul /* call 66: the path with its NUL */
+struct anx_call4 { /* read a process's container path */
+    uint64_t pid, id, path /* OUT */, size /* IN: room at path, OUT: length with the NUL */, flags /* 1: check id */;
+};
+struct anx_call66 { /* set it */
+    uint64_t pid, id, path;
+};
+
+/* Writes the path and its length through call 4's two pointers. A buffer that is too small is ENAMETOOLONG (63 on
+ * macOS, as copyoutstr answers) and stays untouched. */
+#define ANX_ENAMETOOLONG 63
+static inline int anx_call4_answer(const struct anx_call4 *r, const char *path, uint32_t len,
+                                   int (*in)(uint64_t u, void *k, unsigned long n),
+                                   int (*out)(const void *k, uint64_t u, unsigned long n)) {
+    uint64_t room = 0, need = (uint64_t)len + 1;
+    int e = in(r->size, &room, 8);
+    if (e) return e;
+    if (room < need) return ANX_ENAMETOOLONG;
+    e = out(path, r->path, need);
+    return e ? e : out(&need, r->size, 8);
+}
 #endif
