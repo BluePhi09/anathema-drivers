@@ -52,6 +52,10 @@ int main(void) {
         note(who, ANX_HOOK, 1, 0, "x", 400);
     }
     assert(L.overflow > 0 && L.used <= ANX_LOG_SLOTS);
+    /* hooks stop at three quarters, so a syscall from a process started late still gets its own entry */
+    assert(L.used <= ANX_LOG_HOOK_MAX);
+    assert(note("CoreServicesUIAgent", ANX_SYSCALL, 32, 0, "call", 500) >= 0);
+    assert(anx_log_seen(&L, anx_log_key("CoreServicesUIAgent", ANX_SYSCALL, 32, 0)) == 1);
     n = anx_log_dump(&L, buf, 64);
     assert(n > 64 && strlen(buf) == 63);
 

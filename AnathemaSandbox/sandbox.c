@@ -224,16 +224,20 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
     }
     /* the numbers the real dispatcher has no handler for answer ENOTSUP, as there (spec/05 Q5) */
     if (anx_call_unsupported(call)) {
+        at = anx_strlcpy(args, "unsupported n ", sizeof args);
+        at += anx_fmt_i(args + at, sizeof args - at, call);
         anx_fmt_x(t, sizeof t, arg);
-        at = anx_strlcpy(args, "unsupported, arg ", sizeof args);
+        at = anx_cat(args, sizeof args, at, " arg ");
         anx_strlcpy(args + at, t, sizeof args - at);
         anx_sys_note(call, 0, "call", args, ANX_ENOTSUP, 0);
         return ANX_ENOTSUP;
     }
     /* calls 2 and 5 pass 0x38 bytes, call 6 only 0x18: copy in no more than was passed */
     if (call != 2 && call != 5 && call != 6) {
+        at = anx_strlcpy(args, "n ", sizeof args);
+        at += anx_fmt_i(args + at, sizeof args - at, call);
         anx_fmt_x(t, sizeof t, arg);
-        at = anx_strlcpy(args, "arg ", sizeof args);
+        at = anx_cat(args, sizeof args, at, " arg ");
         anx_strlcpy(args + at, t, sizeof args - at);
         anx_sys_note(call, 0, "call", args, 0, 0);
         return 0;

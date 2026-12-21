@@ -90,6 +90,12 @@ int anx_log_add(struct anx_log *l, uint64_t key, int kind, int id, const char *w
                 const char *args, int answer, const char *ans, uint64_t now) {
     uint32_t i = (uint32_t)(key % ANX_LOG_SLOTS);
     struct anx_log_ent *e = 0;
+    /* hooks (about 100 per process name) filled the whole table in one boot, and the syscalls of processes started
+     * later (CoreServicesUIAgent) went unnamed: a quarter of the table is kept for everything but hooks */
+    if (kind == ANX_HOOK && l->used >= ANX_LOG_HOOK_MAX) {
+        __atomic_fetch_add(&l->overflow, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     for (int n = 0; n < ANX_LOG_PROBE; n++, i = (i + 1) % ANX_LOG_SLOTS) {
         uint64_t k = __atomic_load_n(&l->ent[i].key, __ATOMIC_ACQUIRE);
         if (k == key) {

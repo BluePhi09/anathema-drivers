@@ -16,6 +16,7 @@
 enum anx_kind { ANX_SYSCALL = 1, ANX_HOOK = 2, ANX_EXPORT = 3, ANX_EXTENSION = 4, ANX_EVAL = 5 };
 
 #define ANX_LOG_SLOTS 4096 /* 1024 filled in one boot: about 100 hooks times every process name */
+#define ANX_LOG_HOOK_MAX (ANX_LOG_SLOTS / 4 * 3) /* hooks never take the last quarter */
 #define ANX_LOG_PROBE 64
 #define ANX_LOG_LINES_PER_SEC 40
 
