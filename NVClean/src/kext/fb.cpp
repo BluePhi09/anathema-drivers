@@ -250,6 +250,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
+        nvc_gputest_start();        // nothing without nvc_gputest=1; waits by itself until the desktop is there
         if (uint32_t s = (uint32_t)mk_boot_arg("nvc_pattern", 0)) {
             mk_trace_watch(0);      // the start is over: no progress lines meanwhile
             show_pattern(d, s > 600 ? 600 : s);

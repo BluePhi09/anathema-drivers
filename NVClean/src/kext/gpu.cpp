@@ -345,6 +345,7 @@ void NVCleanGPU::thread(void *arg)
         IOSleep((uint32_t)(linger > 3600 ? 3600 : linger) * 1000);
         nvc_stack_report("after that");
     }
+    for (unsigned s = 0; nvc_gputest_busy() && s < 1200; s++) IOSleep(1000);     // its file needs the record's context
     mk_trace_sync(0);
     panic_watch_end();
     persist_close();

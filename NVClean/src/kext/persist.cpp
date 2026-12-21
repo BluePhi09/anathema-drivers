@@ -500,14 +500,14 @@ static void histUpdate(void)
     writeAt(&hist, "history file", l, kHistLine, histAt);
 }
 
-static void histNow(void)
+void mk_date(char *to, size_t size)
 {
     uint32_t sec, usec;
     mk_wall_time(&sec, &usec);
     uint32_t days = sec / 86400, s = sec % 86400, z = days + 719468, era = z / 146097, doe = z - era * 146097;
     uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     uint32_t mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
-    snprintf(histDate, sizeof(histDate), "%04u-%02u-%02u %02u:%02u:%02u", yoe + era * 400 + (m <= 2), m, d, s / 3600,
+    snprintf(to, size, "%04u-%02u-%02u %02u:%02u:%02u", yoe + era * 400 + (m <= 2), m, d, s / 3600,
              s / 60 % 60, s % 60);
 }
 
@@ -518,7 +518,7 @@ static void histOpen(void)
     const unsigned cap = (kHistMax + 1) * kHistLine;        // a comment line and the boots
     char *in = (char *)IOMallocZero(cap + 1), *out = (char *)IOMallocZero(cap);
     int e = ENOMEM;
-    histNow();
+    mk_date(histDate, sizeof(histDate));
     if (in && out && !(e = openFile(&hist, kHistPath, O_CREAT))) {
         unsigned got = readFile(&hist, in, cap + 1), n = 0, skip, k = 0;
         if (got > cap) {
@@ -769,6 +769,38 @@ void persist_close(void)
     }
     if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }
 }
+
+// ---- the GPU test's file (src/nvos/gputest.c) -------------------------------------------------------------------
+// Opened for each access, with the record's context: nothing holds the volume between two steps of the test.
+static const char kGpuPath[] = "/private/var/db/nvclean.gpu";
+
+int mk_report_write(const char *text, uint32_t size)
+{
+    RecFile f = {};
+    if (!ctx) return ENXIO;
+    int e = openFile(&f, kGpuPath, O_CREAT);
+    if (e) { mk_log("GPU test file: open failed (%d)", e); return e; }
+    e = writeAt(&f, "GPU test file", text, size, 0);
+    if (!e && !(e = vnode_getwithvid(f.v, f.vid))) {
+        e = VNOP_IOCTL(f.v, F_FULLFSYNC, nullptr, 0, ctx);
+        vnode_put(f.v);
+        if (e) mk_log("GPU test file: the drive did not flush (%d)", e);
+        e = 0;                  // written all the same, as the record's flushes are taken
+    }
+    closeFile(&f);
+    return e;
+}
+
+uint32_t mk_report_read(char *text, uint32_t size)
+{
+    RecFile f = {};
+    if (!ctx || openFile(&f, kGpuPath, 0)) return 0;
+    uint32_t n = readFile(&f, text, size);
+    closeFile(&f);
+    return n;
+}
+
+const char *mk_build_id(void) { return NVC_BUILD_ID; }
 
 void mk_breadcrumb(const char *s)
 {

@@ -179,6 +179,12 @@ extern const mk_blob nvc_firmware[];    /* name == 0 ends the list */
 /* Firmware too large for the kext collection is read from the Data volume (src/kext/persist.cpp), from the start-up
  * thread before rm_init_adapter. Allocated with mk_alloc(*size); 0 if missing, unreadable or larger than max. */
 int mk_file_read(const char *path, uint64_t max, uint8_t **data, uint64_t *size);
+/* The GPU test's file, /private/var/db/nvclean.gpu (gputest.c). write: all of it in place and on the drive when it returns;
+ * 0 or an errno. read: how many bytes there were. Only while the record is open. */
+int mk_report_write(const char *text, uint32_t size);
+uint32_t mk_report_read(char *text, uint32_t size);
+void mk_date(char *to, size_t size);    /* "2026-12-21 18:00:00", UTC as the kernel's clock has it */
+const char *mk_build_id(void);
 
 /* ============================================================================================================ */
 /* What src/nvos provides to the kext.                                                                          */
@@ -257,6 +263,10 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+
+/* The GPU test (gputest.c): starts its own threads if nvc_gputest=1 or 2, once the display is up. */
+void nvc_gputest_start(void);
+int nvc_gputest_busy(void);
 
 #ifdef __cplusplus
 }
