@@ -7,7 +7,9 @@
 //
 // Boot arguments: nvc=0 turns the driver off (IONDRV keeps the card); nvc_anykernel=1 skips the kernel version check;
 // nvc_force=1 starts the card although the last boots did not finish starting it; nvc_dbg, nvc_kmsdbg, nvc_gsplog,
-// nvc_reg: NVIDIA's logging and registry options.
+// nvc_reg: NVIDIA's logging and registry options. nvc_pipe=1 (with anametal=1) offers the display to the accelerator
+// AnathemaGA, so that WindowServer can draw with Metal and hand over whole frames (scanpipe.cpp); without it nothing
+// about the display differs from a build that does not know the accelerator.
 // SPDX-License-Identifier: MIT
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -16,6 +18,10 @@
 #include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include "kext.h"
+#include "scanpipe.h"
+#include "surffence.h"
+#include "../accel.h"
+#include "../uapi/AnathemaGPU.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit. Headers that disagree would
 // put our members over the superclass's: refuse to build, and check the running kernel's again in probe().
@@ -42,6 +48,8 @@ class NVCleanFB : public IOFramebuffer {
         IODisplayModeID cur;
         uint8_t edid[512];
         uint32_t edidLen;
+        bool offerPipe;                 // nvc_pipe=1 and anametal=1
+        ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
     bool validMode(IODisplayModeID id) const { return id == s->cur; }
@@ -53,6 +61,16 @@ class NVCleanFB : public IOFramebuffer {
     static void gpuUp(void *ctx, bool up);
     void displayUp(const nvc_display &d);
     void displayChanged();
+    void offerDisplay(const nvc_display &d);
+    static const AnaScanoutOps scanoutOps;
+    static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
+    static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
+    static IOReturn opShow(IOService *fb, AnaScanoutFrame *f);
+    static bool opDone(IOService *fb, uint64_t seq);
+    static void opRelease(IOService *fb);
+    static IOReturn opAnnounceMode(IOService *fb);
+    static IOReturn opTiming(IOService *fb, AnaScanoutTiming *t);
+    static IOReturn opSetEvents(IOService *fb, AnaScanoutEventFn *fn, void *arg);
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -60,6 +78,7 @@ public:
     void stop(IOService *provider) override;
     void free() override;
 
+    IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
     IOReturn enableController() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
@@ -87,6 +106,7 @@ public:
                                       void **interruptRef) override;
     IOReturn unregisterInterrupt(void *interruptRef) override;
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(NVCleanFB, IOFramebuffer)
@@ -172,6 +192,8 @@ bool NVCleanFB::start(IOService *provider)
     b.refreshMilliHz = 60000;
     b.pclkKHz = (uint32_t)((uint64_t)(b.w + b.hBlank) * (b.h + b.vBlank) * 60 / 1000);
     s->cur = kBootMode;
+    // here, before the GPU's service can have clients: their first connection sets the registry up too
+    s->offerPipe = mk_boot_arg("nvc_pipe", 0) && mk_boot_arg("anametal", 0) && sfr_init();
     persist_init(this);
 
     if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
@@ -237,6 +259,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         // a waiting open goes on only then.
         bool wasOpen = screen_is_open();
         fb->displayUp(d);
+        fb->offerDisplay(d);
         mk_screen_release();
         screen_start_pending(false);
         mk_breadcrumb("display up");
@@ -291,6 +314,111 @@ void NVCleanFB::displayUp(const nvc_display &d)
     }
 }
 
+// ---- the display pipe (AnaScanout.h): AnathemaGA hands WindowServer's frames to this framebuffer ----
+
+// Only with nvc_pipe=1, and only once the native mode is lit: the accelerator lists the framebuffers and their modes
+// when it starts, and it matches the card by "AnathemaHeads". A card that stays on the boot screen gets none.
+void NVCleanFB::offerDisplay(const nvc_display &d)
+{
+    if (!s->offerPipe) return;
+    s->pipe = scan_create(d.va, d.mode.width, d.mode.height, d.pitch);
+    if (!s->pipe) { mk_log("display pipe: no memory or thread: the display is not offered to the accelerator"); return; }
+    nvc_accel_conn *c = nullptr;
+    agpu_device_info *info = (agpu_device_info *)IOMallocZero(sizeof(agpu_device_info));
+    if (info && nvc_accel_ready() && nvc_accel_open(&c) == 0) {
+        if (nvc_accel_device_info(c, info) == 0 && info->vram_size)
+            s->pci->setProperty("AnathemaVRAMBytes", (unsigned long long)info->vram_size, 64);
+        nvc_accel_close(c);
+    }
+    if (info) IOFree(info, sizeof(agpu_device_info));
+    setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
+    __sync_synchronize();
+    s->pci->setProperty("AnathemaDisplayReady", true);
+    s->pci->setProperty("AnathemaHeads", 1ull, 32);
+    s->pci->registerService();          // matched again, now with the property
+    mk_log("display pipe: offered to the accelerator");
+}
+
+IOReturn NVCleanFB::opScanoutMemory(IOService *fb, IOMemoryDescriptor **md)
+{
+    NVCleanFB *f = self(fb);
+    if (!f || !md) return kIOReturnBadArgument;
+    *md = f->getApertureRange(kIOFBSystemAperture);
+    return *md ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn NVCleanFB::opShow(IOService *fb, AnaScanoutFrame *f)
+{
+    NVCleanFB *t = self(fb);
+    return t && f ? scan_show(t->s->pipe, f) : kIOReturnBadArgument;
+}
+
+bool NVCleanFB::opDone(IOService *fb, uint64_t seq)
+{
+    NVCleanFB *f = self(fb);
+    return !f || scan_done(f->s->pipe, seq);
+}
+
+// Console and frames share the one surface, so there is nothing to switch back to.
+void NVCleanFB::opRelease(IOService *fb)
+{
+    if (NVCleanFB *f = self(fb)) scan_release(f->s->pipe);
+}
+
+// As IOFramebuffer's own mode set does it: both notices on its work loop.
+IOReturn NVCleanFB::opAnnounceMode(IOService *fb)
+{
+    NVCleanFB *f = self(fb);
+    IOWorkLoop *wl = f ? f->getWorkLoop() : nullptr;
+    if (!wl) return kIOReturnNotReady;          // not opened yet
+    return wl->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+        NVCleanFB *me = (NVCleanFB *)o;
+        IOReturn a = me->deliverFramebufferNotification(kIOFBNotifyDisplayModeWillChange);
+        IOReturn b = me->deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange);
+        mk_log("display pipe: mode announced (0x%x, 0x%x)", a, b);
+        return kIOReturnSuccess;
+    }, f);
+}
+
+IOReturn NVCleanFB::opTiming(IOService *fb, AnaScanoutTiming *t)
+{
+    NVCleanFB *f = self(fb);
+    if (!f || !t) return kIOReturnBadArgument;
+    const Mode &m = f->mode(f->s->cur);
+    *t = AnaScanoutTiming();
+    t->width = m.w; t->height = m.h;
+    t->pixelClock = (uint64_t)m.pclkKHz * 1000;
+    t->hBlank = m.hBlank; t->hSyncOffset = m.hSyncOff; t->hSyncWidth = m.hSyncW;
+    t->vBlank = m.vBlank; t->vSyncOffset = m.vSyncOff; t->vSyncWidth = m.vSyncW;
+    t->refreshMilliHz = m.refreshMilliHz;
+    t->flags = kAnaTimingOnline;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVCleanFB::opSetEvents(IOService *fb, AnaScanoutEventFn *fn, void *arg)
+{
+    NVCleanFB *f = self(fb);
+    return f ? scan_events(f->s->pipe, fn, arg) : kIOReturnBadArgument;
+}
+
+// No hardware vertical blank yet: the accelerator runs its timer at the mode's refresh rate.
+const AnaScanoutOps NVCleanFB::scanoutOps = {
+    kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps),
+    kAnaScanoutShowCopies | kAnaScanoutDoneEvents | kAnaScanoutDeviceMemory,
+    opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, opTiming, nullptr, nullptr, nullptr, opSetEvents,
+};
+
+IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (s && s->pipe && name && name->isEqualTo(kAnaScanoutGetOps)) {
+        if (!p1) return kIOReturnBadArgument;
+        *(const AnaScanoutOps **)p1 = &scanoutOps;
+        if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
 // After the hand-over: an already open framebuffer (opened before the start, or after its time limit) reads the modes
 // again, and WindowServer follows. One that opens later finds the native mode.
 void NVCleanFB::displayChanged()
@@ -306,8 +434,19 @@ void NVCleanFB::stop(IOService *provider)
 
 void NVCleanFB::free()
 {
-    if (s) { OSSafeReleaseNULL(s->gpu); IOFree(s, sizeof(State)); s = nullptr; }
+    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
+}
+
+// IOFramebuffer::open tells the accelerator to look for its framebuffers (probeAccelerator), once per controller and
+// before enableController. The accelerator starts only when the display is lit, so a WindowServer that is faster than the
+// card has to wait here, before the open: waiting inside it, as enableController does, is too late, and the accelerator
+// then never makes a display pipe. The family's own newUserClient waits first until matching on the card is over
+// (waitQuietController): offerDisplay has started that matching before the wait here ends.
+IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
+{
+    if (s && s->offerPipe && type == kIOFBServerConnectType) screen_client_wait(mk_start_limit_s() + 15);
+    return IOFramebuffer::newUserClient(task, security, type, client);
 }
 
 IOReturn NVCleanFB::enableController()
