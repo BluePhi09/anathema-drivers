@@ -49,6 +49,7 @@ class NVCleanFB : public IOFramebuffer {
         uint8_t edid[512];
         uint32_t edidLen;
         bool offerPipe;                 // nvc_pipe=1 and anametal=1
+        bool offered;                   // the accelerator has been asked for (offerCard)
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
@@ -62,6 +63,8 @@ class NVCleanFB : public IOFramebuffer {
     void displayUp(const nvc_display &d);
     void displayChanged();
     void offerDisplay(const nvc_display &d);
+    void offerCard(const char *when);
+    void nameAccelerator();
     static const AnaScanoutOps scanoutOps;
     static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
@@ -170,6 +173,23 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     return this;
 }
 
+// The three properties that lead from a framebuffer to its accelerator (IOGraphicsInterfaceTypes.h). The accelerator's
+// family sets them when the accelerator starts, which on a card is seconds after WindowServer has found this framebuffer;
+// WindowServer then takes the display for one without an accelerator and draws on the processor for good. So they are here
+// from the start: where AnathemaGA, matched on the same PCI device, is going to be. By the time the open is let through
+// (newUserClient) it is there.
+void NVCleanFB::nameAccelerator()
+{
+    char path[512];
+    int len = sizeof(path) - 12;
+    if (!s->pci->getPath(path, &len, gIOServicePlane)) return;
+    strlcat(path, "/AnathemaGA", sizeof(path));
+    setProperty("IOAccelTypes", path);
+    setProperty("IOAccelIndex", 0ULL, 32);
+    setProperty("IOAccelRevision", 2ULL, 32);
+    mk_log("display pipe: accelerator named in advance: %s", path);
+}
+
 bool NVCleanFB::start(IOService *provider)
 {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -195,8 +215,10 @@ bool NVCleanFB::start(IOService *provider)
     // here, before the GPU's service can have clients: their first connection sets the registry up too
     s->offerPipe = mk_boot_arg("nvc_pipe", 0) && mk_boot_arg("anametal", 0) && sfr_init();
     persist_init(this);
+    if (s->offerPipe) nameAccelerator();
 
     if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    if (s->offerPipe && mk_boot_arg("nvc_early", 1)) offerCard("before the card's start");
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     s->gpu = NVCleanGPU::create(pci, &s->desc);
@@ -316,8 +338,23 @@ void NVCleanFB::displayUp(const nvc_display &d)
 
 // ---- the display pipe (AnaScanout.h): AnathemaGA hands WindowServer's frames to this framebuffer ----
 
-// Only with nvc_pipe=1, and only once the native mode is lit: the accelerator lists the framebuffers and their modes
-// when it starts, and it matches the card by "AnathemaHeads". A card that stays on the boot screen gets none.
+// The accelerator matches the card by "AnathemaHeads". WindowServer asks the GPU wrangler for the graphics cards before it
+// opens the framebuffer, and keeps that answer: an accelerator that comes only when the display is lit, seconds later,
+// is missing from it. So the card is offered at once (nvc_early=0: only when lit). Nobody uses the accelerator before the
+// display is lit: the opens of the framebuffer and of the GPU's user client wait for that, and the display pipe is made
+// at the framebuffer's open.
+void NVCleanFB::offerCard(const char *when)
+{
+    if (s->offered) return;
+    s->offered = true;
+    setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
+    __sync_synchronize();
+    s->pci->setProperty("AnathemaHeads", 1ull, 32);
+    s->pci->registerService();          // matched again, now with the property
+    mk_log("display pipe: offered to the accelerator %s", when);
+}
+
+// Only with nvc_pipe=1: the native mode is lit, frames can be shown from now on.
 void NVCleanFB::offerDisplay(const nvc_display &d)
 {
     if (!s->offerPipe) return;
@@ -326,17 +363,22 @@ void NVCleanFB::offerDisplay(const nvc_display &d)
     nvc_accel_conn *c = nullptr;
     agpu_device_info *info = (agpu_device_info *)IOMallocZero(sizeof(agpu_device_info));
     if (info && nvc_accel_ready() && nvc_accel_open(&c) == 0) {
-        if (nvc_accel_device_info(c, info) == 0 && info->vram_size)
+        if (nvc_accel_device_info(c, info) == 0 && info->vram_size) {
             s->pci->setProperty("AnathemaVRAMBytes", (unsigned long long)info->vram_size, 64);
+            // an accelerator that is there already could not know it when it started
+            if (OSIterator *it = s->pci->getChildIterator(gIOServicePlane)) {
+                while (OSObject *o = it->getNextObject())
+                    if (IOService *a = o->metaCast("AnathemaGA") ? OSDynamicCast(IOService, o) : nullptr)
+                        a->setProperty("VRAM,totalMB", (unsigned long long)(info->vram_size >> 20), 32);
+                it->release();
+            }
+        }
         nvc_accel_close(c);
     }
     if (info) IOFree(info, sizeof(agpu_device_info));
-    setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
     __sync_synchronize();
     s->pci->setProperty("AnathemaDisplayReady", true);
-    s->pci->setProperty("AnathemaHeads", 1ull, 32);
-    s->pci->registerService();          // matched again, now with the property
-    mk_log("display pipe: offered to the accelerator");
+    offerCard("with the display lit");
 }
 
 IOReturn NVCleanFB::opScanoutMemory(IOService *fb, IOMemoryDescriptor **md)
@@ -410,7 +452,7 @@ const AnaScanoutOps NVCleanFB::scanoutOps = {
 
 IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
-    if (s && s->pipe && name && name->isEqualTo(kAnaScanoutGetOps)) {
+    if (s && s->offerPipe && name && name->isEqualTo(kAnaScanoutGetOps)) {
         if (!p1) return kIOReturnBadArgument;
         *(const AnaScanoutOps **)p1 = &scanoutOps;
         if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
@@ -445,8 +487,17 @@ void NVCleanFB::free()
 // (waitQuietController): offerDisplay has started that matching before the wait here ends.
 IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
-    if (s && s->offerPipe && type == kIOFBServerConnectType) screen_client_wait(mk_start_limit_s() + 15);
-    return IOFramebuffer::newUserClient(task, security, type, client);
+    if (s && s->offerPipe && type == kIOFBServerConnectType) {
+        screen_client_wait(mk_start_limit_s() + 15);
+        // nvc_settle=MS, to look for what else has to be ready: a pause after the display is lit, before the first open
+        static bool settled;
+        const uint32_t ms = settled ? 0 : (uint32_t)mk_boot_arg("nvc_settle", 0);
+        settled = true;
+        if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
+    }
+    const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
+    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) scan_server(task);
+    return rc;
 }
 
 IOReturn NVCleanFB::enableController()

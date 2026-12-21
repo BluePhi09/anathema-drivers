@@ -67,7 +67,7 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" "-I$HERE/
 BID=$(cd "$HERE" && find src build build.sh ../AnathemaAccel/AnaScanout.h -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
 # the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
-for f in mk persist panic gpu fb gpusync surffence scanpipe gpuclient; do
+for f in mk persist panic gpu fb gpusync surffence scanpipe cardcopy gpuclient; do
 	case $f in gpusync | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
 	clang++ "${F[@]}" -Wframe-larger-than=$FL -Werror=frame-larger-than= -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
@@ -81,7 +81,7 @@ clang -target x86_64-apple-macos12 -mkernel -ffreestanding -nostdinc "-I$S" "-I$
 	-o "$O/fw/firmware_table.o"
 
 # ---- link and bundle -------------------------------------------------------------------------------------------------
-OBJS=("$O/rm/nv-kernel.o" "$O/kms/nv-modeset-kernel.o" "$O/kms/shaders.o" "$O"/nvos/*.o "$K"/*.o "$O/fw/firmware.o"
+OBJS=("$O/rm/nv-kernel.o" "$O/kms/nv-modeset-kernel.o" "$O/kms/shaders.o" "$O/kms/kapi_mem.o" "$O"/nvos/*.o "$K"/*.o "$O/fw/firmware.o"
       "$O/fw/firmware_table.o")
 "$KEXTLD" -o "$O/NVClean" "${OBJS[@]}"
 B=$W/NVClean.kext

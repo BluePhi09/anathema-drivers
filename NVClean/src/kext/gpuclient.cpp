@@ -10,13 +10,16 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include "kext.h"
 #include "gpusync.h"
 #include "surffence.h"
+#include "scantwin.h"
 #include "../accel.h"
 
 
@@ -26,6 +29,10 @@ static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wa
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
 
 static bool clientLog(void) { static int on = -1; if (on < 0) on = mk_boot_arg("nvc_clientlog", 0) != 0; return on; }
+// nvc_worklog=S: every S seconds, for each channel with news, whose it is and how much of its work the card has finished.
+// The number is the one the card itself writes at the end of each EXEC, so it tells who draws: a desktop drawn by the
+// processor leaves WindowServer's channels at 0.
+static uint32_t workLog(void) { static int s = -1; if (s < 0) s = (int)(mk_boot_arg("nvc_worklog", 0) & 0xfff); return (uint32_t)s; }
 static IOReturn toIOReturn(int e)
 {
     switch (e) {
@@ -53,28 +60,58 @@ struct Chan {
     IOLock *lock;           // pushes are in order per channel
     Chan *nextLive;         // the poller's list
     bool lost, dumped;      // dumped: nvc_accel_chan_dump ran, once a channel
+    uint64_t told;          // nvc_worklog: the finished value last logged
+    uint32_t id;            // and whose channel this is
+    int pid;
+    char name[32];
+    // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
+    uint64_t busyFrom, busyNs, toldAt, heldNs;
 };
 
 static IOLock *pollLock;
 static Chan *liveChans;
 static bool pollRunning;
 static int pollEvent;
+static uint32_t chanIds;
+
+// busy: the time with work of this channel out, from the EXEC to the moment the kernel sees it finished. held: the time
+// its EXECs waited in the kernel for earlier work.
+static void chanTell(Chan *c, uint64_t done, const char *end)
+{
+    const uint64_t now = mk_now_ns(), busy = c->busyNs + (c->busyFrom ? now - c->busyFrom : 0);
+    mk_log("work: %s[%d] channel %u: the card finished %llu of %llu%s; %llu in %llu ms, busy %llu us, held %llu us",
+           c->name, c->pid, c->id, (unsigned long long)done, (unsigned long long)c->submitted, end,
+           (unsigned long long)(done - c->told), (unsigned long long)(c->toldAt ? (now - c->toldAt) / 1000000 : 0),
+           (unsigned long long)(busy / 1000), (unsigned long long)(c->heldNs / 1000));
+    if (c->busyFrom) c->busyFrom = now;
+    c->busyNs = c->heldNs = 0;
+    c->toldAt = now;
+}
 
 static void pollThread(void *)
 {
+    uint64_t nextTell = 0;
     IOLockLock(pollLock);
     for (;;) {
-        bool busy = false;
+        bool busy = false, untold = false;
+        bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             gsync_fence_complete(c->fence, done);
             if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
             if (!c->lost && done < c->submitted) busy = true;
+            else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
+            if (done == c->told) continue;
+            if (tell) { chanTell(c, done, ""); c->told = done; }
+            else untold = true;
         }
+        if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
         if (busy) {
             uint64_t deadline;
             clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
+        } else if (untold && workLog()) {
+            IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
         }
@@ -104,7 +141,10 @@ static bool pollInit(void)
 
 static void pollAdd(Chan *c)
 {
+    c->pid = proc_selfpid();
+    proc_selfname(c->name, sizeof(c->name));
     IOLockLock(pollLock);
+    c->id = ++chanIds;
     c->nextLive = liveChans;
     liveChans = c;
     IOLockUnlock(pollLock);
@@ -118,9 +158,11 @@ static void pollRemove(Chan *c)
     IOLockUnlock(pollLock);
 }
 
-static void pollKick(void)
+static void pollKick(Chan *c, uint64_t from, uint64_t held)
 {
     IOLockLock(pollLock);
+    if (!c->busyFrom) c->busyFrom = from;       // finished already: the poller, woken here, closes it at once
+    c->heldNs += held;
     IOLockWakeup(pollLock, &pollEvent, false);
     IOLockUnlock(pollLock);
 }
@@ -197,6 +239,10 @@ private:
     uint32_t cap;
 };
 
+static IOLock *clientsLock;
+class NVCleanGPUClient;
+static NVCleanGPUClient *openClients;
+
 class NVCleanGPUClient : public IOUserClient {
     OSDeclareDefaultStructors(NVCleanGPUClient)
     task_t task;
@@ -211,6 +257,8 @@ class NVCleanGPUClient : public IOUserClient {
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
+    NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
+    bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
     IOReturn dispatch(uint32_t sel, IOExternalMethodArguments *a);
@@ -228,6 +276,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn bindOne(const agpu_vm_bind_op *op);
     IOReturn unmapRange(uint64_t va, uint64_t size);
     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
+    IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
@@ -257,6 +306,11 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess)
         return kIOReturnNotPrivileged;
     if (!gsync_init() || !sfr_init() || !pollInit()) return kIOReturnNoMemory;
+    if (!clientsLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
+        if (!clientsLock) return kIOReturnNoMemory;
+    }
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
     if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) { c->release(); return kIOReturnError; }
@@ -274,7 +328,12 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     if (!lock) return false;
     sfrOwner = sfr_owner_new();
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
-    return nvc_accel_open(&conn) == AGPU_OK;
+    if (nvc_accel_open(&conn) != AGPU_OK) return false;
+    IOLockLock(clientsLock);
+    nextClient = openClients;
+    openClients = this;
+    IOLockUnlock(clientsLock);
+    return true;
 }
 
 IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
@@ -387,7 +446,7 @@ IOReturn NVCleanGPUClient::vmInit(const agpu_vm_init *a)
     IOLockLock(lock);
     if (vmReady) { IOLockUnlock(lock); return kIOReturnBadArgument; }
     int e = nvc_accel_vm_init(conn, a->kernel_managed_addr, a->kernel_managed_size);
-    if (!e) vmReady = true;
+    if (!e) vmReady = drew = true;
     IOLockUnlock(lock);
     return toIOReturn(e);
 }
@@ -603,6 +662,25 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 // ---- surface write fences (1.1) --------------------------------------------------------------------------------------
 // NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
+// The memory is found by its address in the connections of the same task: the one that asks is seldom the one that draws.
+IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
+{
+    *state = 0;
+    if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+    if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
+    IOReturn rc = kIOReturnNotFound;
+    IOLockLock(clientsLock);
+    for (NVCleanGPUClient *c = openClients; c && rc == kIOReturnNotFound; c = c->nextClient) {
+        if (c->task != task || !c->drew) continue;
+        IOLockLock(c->lock);        // its mappings stay as they are
+        if (!c->closing && nvc_accel_mapped(c->conn, t->va, t->size))
+            rc = scan_twin(task, t->surface_id, t->op, c->conn, t->va, t->size, t->pitch, state);
+        IOLockUnlock(c->lock);
+    }
+    IOLockUnlock(clientsLock);
+    return rc;
+}
+
 IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
 {
     uint32_t i, sets = 0;
@@ -677,6 +755,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         for (int i = 0; i < 5000 && nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv); i++)
             IOSleep(1);
     }
+    if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
     IOLockLock(lock);
     if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
@@ -723,7 +802,9 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
     // Waits: every fence a wait names exists already (NVK's submit thread holds back waits for unsubmitted points),
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
+    const uint64_t t0 = mk_now_ns();
     if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    const uint64_t t1 = mk_now_ns();
     if (!rc) {
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the kernel's completion entry
@@ -740,7 +821,7 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
     }
     if (!rc) {
         for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
-        pollKick();
+        pollKick(c, t1, t1 - t0);
     }
     wait.drop();
     sig.drop();
@@ -868,6 +949,9 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         if (!sinLen || sinLen % sizeof(agpu_surface_write_fence) || sinLen / sizeof(agpu_surface_write_fence) > kSyncMax)
             return kIOReturnBadArgument;
         return surfaceWriteFence((const agpu_surface_write_fence *)sin, sinLen / sizeof(agpu_surface_write_fence));
+    case AGPU_SURFACE_TWIN:
+        if (!fits<agpu_surface_twin>(sinLen) || nout != 1) return kIOReturnBadArgument;
+        return surfaceTwin((const agpu_surface_twin *)sin, &out[0]);
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:
@@ -950,6 +1034,11 @@ void NVCleanGPUClient::teardown()
     closing = true;
     IOLockUnlock(lock);
     if (clientLog()) mk_log("client: closing");
+    IOLockLock(clientsLock);        // from here no twin call finds this connection
+    for (NVCleanGPUClient **pp = &openClients; *pp; pp = &(*pp)->nextClient)
+        if (*pp == this) { *pp = nextClient; break; }
+    IOLockUnlock(clientsLock);
+    if (drew) scan_twin_gone(task);
     gsync_kick();
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);

@@ -54,6 +54,11 @@ int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kernel_addr, uint64_t kernel_s
  * or a user range) as a list of physical addresses, and RM describes them (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR). */
 int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, nvc_accel_bo **out);
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out);
+/* the lit surface (kms.c), for the kernel's own connection only: a duplicate of the display's memory object */
+int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size);
+int nvc_accel_mapped(nvc_accel_conn *c, uint64_t va, uint64_t size);    /* 1: one mapping of c covers the range */
+/* memory that another connection has mapped at [va, va + size), as a memory object of c: *off is where va lies in it */
+int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *off);
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *bo);   /* after every binding of it is gone */
 
 /* GPU VA: map a BO range at a fixed address of the connection's VA space, unmap, sparse ranges. */
