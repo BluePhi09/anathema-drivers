@@ -15,6 +15,12 @@ int main() {
     assert(s.percent == 50 && s.discharging && s.amperage_ma == -1000 && s.minutes == 120 && !s.full);
     const uint64_t chg[] = {2, 22800, 34200, 12000};
     assert(battery_state(chg, 4, &i, 1, &s) && s.charging && s.minutes == 30 && s.percent == 75);
+    // An online pack at 99% is not full while firmware still reports charging.
+    const uint64_t topoff[] = {2, 1140, 45144, 12500};
+    assert(battery_state(topoff, 4, &i, 1, &s) && s.percent == 99 && s.charging && !s.full);
+    // A complete/idle pack can report 99% because of fuel-gauge rounding.
+    const uint64_t idle[] = {0, 0, 45144, 12500};
+    assert(battery_state(idle, 4, &i, 1, &s) && s.percent == 99 && !s.charging && s.full);
     const uint64_t done[] = {0, 0, 45600, 12600};
     assert(battery_state(done, 4, &i, 1, &s) && s.full && s.percent == 100 && s.minutes == -1);
     const uint64_t unknown[] = {1, ACPI_UNKNOWN, ACPI_UNKNOWN, ACPI_UNKNOWN};

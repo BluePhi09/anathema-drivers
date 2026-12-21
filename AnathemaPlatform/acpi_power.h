@@ -49,7 +49,7 @@ static inline int battery_state(const uint64_t *n, size_t count, const BatteryIn
     s->current_mah = to_ma(n[2], i);
     if (s->current_mah > i->full_mah) s->current_mah = i->full_mah;
     s->percent = (uint32_t)(((uint64_t)s->current_mah * 100 + i->full_mah / 2) / i->full_mah);
-    s->full = online && !s->discharging && s->percent >= 99;
+    s->full = online && !s->charging && !s->discharging && s->percent >= 99;
     s->minutes = -1;
     if (rate && s->discharging) s->minutes = (int32_t)((uint64_t)s->current_mah * 60 / rate);
     if (rate && s->charging) s->minutes = (int32_t)((uint64_t)(i->full_mah - s->current_mah) * 60 / rate);
