@@ -59,4 +59,22 @@ static inline void anx_label_fill(uint8_t *label, const uint8_t *persistent) {
     if (persistent)
         for (int i = 0; i < ANX_ID_LEN; i++) label[ANX_LABEL_PERSISTENT + i] = persistent[i];
 }
+/* Call 2's approval-policy flavour (sandbox_query_approval_policy_for_path, spec/08 Q15): the 0xa8-byte request has
+ * bit 0x10000000 in the mode-flags word at +0x28, a pointer to the u64 "restricted" flag at +0x00 and a pointer to
+ * the size_t category length at +0x48, which libsandbox presets to the buffer's 128. On return 0 libsandbox reads
+ * both: flag 0 and length 0 mean "not restricted, no category". A length left at 128 makes it strdup the untouched
+ * buffer into a non-NULL empty category, which SecTranslocate treats as restricted. */
+#define ANX_CALL2_REQ_LEN 0xa8
+#define ANX_CALL2_APPROVAL 0x10000000ull
+#define ANX_CALL2_FLAGS_WORD 5
+#define ANX_CALL2_LEN_PTR_WORD 9
+static inline int anx_call2_is_approval(const uint64_t *req) { return (req[ANX_CALL2_FLAGS_WORD] & ANX_CALL2_APPROVAL) != 0; }
+
+/* Writes the "not restricted" answer through the request's two OUT pointers; 0 or the first copyout error. */
+static inline int anx_call2_approval_unrestricted(const uint64_t *req,
+                                                  int (*out)(const void *k, uint64_t u, unsigned long len)) {
+    static const uint64_t zero = 0;
+    int e = out(&zero, req[0], 8);
+    return e ? e : out(&zero, req[ANX_CALL2_LEN_PTR_WORD], 8);
+}
 #endif

@@ -270,6 +270,15 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         at += anx_fmt_i(args + at, sizeof args - at, (int)a[1]);
         at = anx_cat(args, sizeof args, at, " op ");
         anx_cat(args, sizeof args, at, op);
+        if (anx_call2_is_approval(a)) {
+            /* approval-policy query: the OUT length pointer is at +0x48, past the 0x38 bytes read above */
+            uint64_t r[ANX_CALL2_REQ_LEN / 8];
+            e = copyin(arg, r, sizeof r);
+            if (!e) e = anx_call2_approval_unrestricted(r, copyout);
+            anx_sys_note(2, anx_log_key(op, 0, 0, 1), "approval_query", args, e,
+                         e ? "copy error" : "0, not restricted, no category (no profile)");
+            return e;
+        }
         anx_sys_note(2, anx_log_key(op, 0, 0, 0), "check", args, 0, "0 allow (no profile)");
         return 0;
     }
