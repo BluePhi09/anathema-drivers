@@ -25,6 +25,18 @@ int main() {
     assert(battery_state(done, 4, &i, 1, &s) && s.full && s.percent == 100 && s.minutes == -1);
     const uint64_t unknown[] = {1, ACPI_UNKNOWN, ACPI_UNKNOWN, ACPI_UNKNOWN};
     assert(!battery_state(unknown, 4, &i, 0, &s));
+    // UM5606WA BAT0 uses AML Ones on failed reads, including 64-bit Ones.
+    const uint64_t invalid[] = {1, ~0ull, ~0ull, ~0ull};
+    assert(!battery_state(invalid, 4, &i, 0, &s));
+    const uint64_t partial[] = {1, ~0ull, 22800, ~0ull};
+    assert(battery_state(partial, 4, &i, 0, &s) && !s.amperage_ma && s.minutes == -1 && s.voltage_mv == 11400);
+    uint64_t lcd[52] = {90, 60};
+    for (unsigned j = 2; j < 52; ++j) lcd[j] = (j - 1) * 2;
+    assert(initial_brightness(lcd, 52, true, 98) == 88);
+    assert(initial_brightness(lcd, 52, false, 98) == 58);
+    lcd[1] = 61;
+    assert(initial_brightness(lcd, 52, false, 98) == 98);
+    assert(initial_brightness(lcd, 2, true, 98) == 98);
     uint16_t d, c;
     const uint8_t crs[] = {0x47, 1, 0x62, 0, 0x62, 0, 0, 1, 0x47, 1, 0x66, 0, 0x66, 0, 0, 1, 0x79, 0};
     ec_ports(crs, sizeof(crs), &d, &c);

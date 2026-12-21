@@ -543,6 +543,15 @@ public:
         count = numbers(output, "_BCL", levels, 103);
         if (count < 4 || !start(provider)) return false;
         value = kBrightnessRange;
+        if (output->validateObject("_BQC") == kIOReturnNotFound) {
+            auto *adapter = findDevice([](IOACPIPlatformDevice *d) {
+                return d->validateObject("_PSR") == kIOReturnSuccess;
+            });
+            uint64_t online = 0;
+            if (adapter && integer(adapter, "_PSR", &online) && online <= 1)
+                value = initial_brightness(levels, count, online != 0, kBrightnessRange);
+            OSSafeReleaseNULL(adapter);
+        }
         power = kIODisplayPowerStateOn;
         read();
         keys = AnathemaHotKeys::publish(this);
