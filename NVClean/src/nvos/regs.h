@@ -22,11 +22,21 @@ typedef struct nvc_regs {
     NvU32 window_base;          /* its base field (64 KiB units, from bit 0) */
     NvU32 window_clear;         /* bits cleared before the base is put in (Turing: base and target) */
     int mmu_ver;                /* page table format: 2 (Turing) or 3 (Hopper and later) */
+    /* the GPU user client's channels (accel.c) */
+    NvU32 doorbell;             /* usermode NOTIFY_CHANNEL_PENDING: BAR0 offset the work-submit token is written to */
+    NvU32 chan_class;           /* GPFIFO channel class; 0: user channels not supported on this family yet */
+    int sem64;                  /* host SEM_EXECUTE PAYLOAD_SIZE_64BIT published for that class */
+    int gp_get;                 /* the GPU writes GP_GET back to USERD; 0: how far it read follows from completions */
+    int snoop;                  /* GPU mappings of system memory ask for CPU cache snooping (NVOS46 CACHE_SNOOP) */
+    int ce_partner;             /* the copy engine object names GR0's partner engine as RM lists it */
 } nvc_regs;
 extern const nvc_regs *nvc_r;       /* the card's; set by nvc_gpu_start */
 const nvc_regs *nvc_regs_for(int family);
 NvU64 nvc_block_addr(const nvc_regs *r, NvU32 low, NvU32 high);
 NvU32 nvc_block_target(const nvc_regs *r, NvU32 low);
 int nvc_family_of_boot42(NvU32 boot42);
+/* Where a virtual address lands in video memory by page table format 3, read through rd (check.c walks and reports the
+ * same tables): 1 and *fb, or 0 when it is not mapped to video memory. */
+int nvc_lookup3(NvU64 (*rd)(NvU64 fb), NvU64 pdb, NvU64 va, NvU64 *fb);
 
 #endif

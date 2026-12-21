@@ -199,6 +199,33 @@ bool NVCleanFB::start(IOService *provider)
     return true;
 }
 
+// nvc_pattern=S: for S seconds after the display is lit, something to judge it by from the chair (a guest whose console
+// is the serial port shows only black): eight colour bars, a grey ramp, a white one-pixel edge, and a white square that
+// walks along the bottom while the CPU's writes keep reaching the screen. Draws over whatever else is there.
+static void show_pattern(const nvc_display &d, uint32_t seconds)
+{
+    static const uint32_t bar[8] = { 0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x202020 };
+    const uint32_t w = d.mode.width, h = d.mode.height, sq = h / 12, y0 = h - 2 * sq, steps = seconds * 10;
+    if (!d.va || w < 64 || h < 64) return;
+    for (uint32_t y = 0; y < h; y++) {
+        volatile uint32_t *p = (volatile uint32_t *)((uint8_t *)d.va + (uint64_t)y * d.pitch);
+        for (uint32_t x = 0; x < w; x++)
+            p[x] = !x || !y || x == w - 1 || y == h - 1 ? 0xffffff : y < h * 2 / 3 ? bar[x * 8 / w] :
+                   y < y0 - sq / 2 ? (x * 256 / w) * 0x010101u : 0;
+    }
+    for (uint32_t i = 0; i < steps; i++) {
+        uint32_t at = 1 + (i * sq / 4) % (w - sq - 2);
+        for (int on = 1; on >= 0; on--) {
+            for (uint32_t y = y0; y < y0 + sq; y++) {
+                volatile uint32_t *p = (volatile uint32_t *)((uint8_t *)d.va + (uint64_t)y * d.pitch);
+                for (uint32_t x = at; x < at + sq; x++) p[x] = on ? 0xffffff : 0;
+            }
+            __asm__ volatile("sfence" ::: "memory");
+            if (on) mk_sleep_ms(100);
+        }
+    }
+}
+
 // On NVCleanGPU's start-up thread.
 void NVCleanFB::gpuUp(void *ctx, bool up)
 {
@@ -209,7 +236,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
     } else if (mk_boot_arg("nvc_gsponly", 0)) {
         // the GPU core alone: GSP up and checked, no modesetting core; the boot screen stays
         screen_start_pending(false);
-        mk_console("nvclean: nvc_gsponly=1: the card is up with GSP; the display is not started (boot screen stays)");
+        mk_console("nvclean: nvc_gsponly: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
     } else if (nvc_display_start(&d) == 0) {
         persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
@@ -223,6 +250,10 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
+        if (uint32_t s = (uint32_t)mk_boot_arg("nvc_pattern", 0)) {
+            mk_trace_watch(0);      // the start is over: no progress lines meanwhile
+            show_pattern(d, s > 600 ? 600 : s);
+        }
     } else {
         screen_start_pending(false);    // nvc_display_start put the boot screen back
         mk_console("nvclean: the card started but no display could be lit; keeping the boot screen");

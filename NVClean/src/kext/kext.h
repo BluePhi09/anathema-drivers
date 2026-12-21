@@ -57,6 +57,9 @@ public:
     void end();                         // before detach
     bool isUp() const { return up; }
     void free() override;
+    // The GPU user client (gpuclient.cpp, AnathemaGPU.h): type AGPU_CLIENT_TYPE once the GPU is up.
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                           IOUserClient **handler) override;
 
 private:
     IOPCIDevice *pci;

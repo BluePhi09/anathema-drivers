@@ -747,6 +747,28 @@ static void bar1_rebind(const nvc_gpu_desc *g)
     mk_trace_pin("BAR1 bound again to 0x%08x: bind status 0x%08x after %d ms", block, st, ms);
 }
 
+/* nvc_gsponly=2 leaves BAR1 with RM. RM keeps the boot console mapped at BAR1 offset 0 (kbusInitBar1_GM107); whether the
+ * boot screen then still lands on the video memory the card shows is asked of the page tables, page by page. */
+int nvc_boot_screen_mapped(const nvc_dev *d)
+{
+    const nvc_gpu_desc *g = &d->desc;
+    mk_screen sc;
+    NvU64 off, end, va, fb = 0, pdb;
+    int ok = 0;
+    if (nvc_r->mmu_ver != 3 || !mk_boot_screen(&sc) || sc.base < g->bar[1].phys) return 0;
+    off = sc.base - g->bar[1].phys;
+    end = off + (NvU64)sc.pitch * sc.height;
+    if (end > g->bar[1].size || !pramin_open(g)) return 0;
+    pdb = bar1_pdb(g);
+    for (va = off & ~0xfffULL, ok = pdb != 0; ok && va < end; va += 0x1000)
+        if (!nvc_lookup3(fb_rd64, pdb, va, &fb) || fb != va) { ok = 0; break; }
+    pramin_close();
+    mk_trace_pin("boot screen under RM's BAR1 mapping: 0x%llx-0x%llx %s (0x%llx)", (unsigned long long)off,
+                 (unsigned long long)end, ok ? "lands where the card shows it" : "does NOT land where the card shows it",
+                 (unsigned long long)va);
+    return ok;
+}
+
 void nvc_check_after_start(nvc_dev *d)
 {
     int t;

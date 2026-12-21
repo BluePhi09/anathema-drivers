@@ -43,6 +43,23 @@ static const nvc_regs turing = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
+    /* NEVER RUN: no channel has run on a Turing card. The doorbell is where RM rings it from Turing on, in the virtual
+     * function's registers and not NV_USERMODE's 0x810090 (gpuGetRegBaseOffset_TU102); it, snoop and ce_partner follow the
+     * rules that a Blackwell card has confirmed. TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT, GP_GET */
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
+};
+
+/* Ampere and Ada: Turing's registers, but their own channel class (AMPERE_CHANNEL_GPFIFO_A); user channels are not
+ * offered on them until someone with such a card checks them */
+static const nvc_regs ga10x = {
+    .name = "Ampere/Ada",
+    .bar1_block = 0xB80F40, .bar1_block2 = 0x1704, .bar1_high = 0,
+    .bar2_block = 0xB80F48, .bar2_block2 = 0x1714, .bar2_high = 0,
+    .bind_status = 0xB80F50,
+    .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
+    .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
+    .mmu_ver = 2,
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
 static const nvc_regs gb20x = {
@@ -54,14 +71,20 @@ static const nvc_regs gb20x = {
     .mode_mask = 0x00000e00u, .virt_bit = 0x00000200u, .phys_keep = ~0x00000e00u,
     .bar0_window = 0x10FD40, .window_base = 0x007fffffu, .window_clear = 0x007fffffu,
     .mmu_ver = 3,
+    /* NV_VIRTUAL_FUNCTION_DOORBELL 0x30090 (gb202/dev_vm.h) counts from the virtual function's registers, which the
+     * physical function has at BAR0 0xB80000 (NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET, GPU_GET_VREG_OFFSET): RM rings
+     * 0xBB0090 (gpuGetRegBaseOffset_GB100 + NVC361_NOTIFY_CHANNEL_PENDING). At bare 0x30090 the first EXEC on a card
+     * never started. BLACKWELL_CHANNEL_GPFIFO_B (clca6f.h) publishes only the 32-bit semaphore payload (completion
+     * values are released as 32 bits and widened by the kernel), and only GP_PUT in USERD. */
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0xca6f, .sem64 = 0, .gp_get = 0, .snoop = 1, .ce_partner = 1,
 };
 
 const nvc_regs *nvc_regs_for(int family)
 {
     switch (family) {
     case NVC_FAMILY_GB20X: return &gb20x;
-    case NVC_FAMILY_TURING:
-    case NVC_FAMILY_GA10X_AD10X: return &turing;
+    case NVC_FAMILY_TURING: return &turing;
+    case NVC_FAMILY_GA10X_AD10X: return &ga10x;
     default: return NULL;
     }
 }
@@ -136,5 +159,36 @@ int nvc_gpu_family(nvc_gpu_desc *d)
         return 0;
     }
     d->family = f;
+    return 1;
+}
+
+int nvc_lookup3(NvU64 (*rd)(NvU64 fb), NvU64 pdb, NvU64 va, NvU64 *fb)
+{
+    static const int shift[4] = { 56, 47, 38, 29 };
+    const NvU64 addr = 0x000ffffffffff000ULL;
+    NvU64 a = pdb, e = 0, big, small;
+    int lv, page = 0;
+    for (lv = 0; lv < 4 && !page; lv++) {
+        e = rd(a + ((va >> shift[lv]) & (lv ? 0x1ff : 1)) * 8);
+        if (e & 1) page = shift[lv];                    /* a large page ends the walk */
+        else if (((e >> 1) & 3) != 1) return 0;         /* not a table in video memory */
+        a = e & addr;
+    }
+    if (!page) {
+        a += ((va >> 21) & 0xff) * 16;
+        big = rd(a); small = rd(a + 8);
+        e = big;
+        if (big & 1) page = 21;
+        if (!page && ((big >> 1) & 3) == 1) {
+            e = rd((big & 0x000fffffffffff00ULL) + ((va >> 16) & 0x1f) * 8);
+            if (e & 1) page = 16;
+        }
+        if (!page && ((small >> 1) & 3) == 1) {
+            e = rd((small & addr) + ((va >> 12) & 0x1ff) * 8);
+            if (e & 1) page = 12;
+        }
+    }
+    if (!page || ((e >> 1) & 3) != 0) return 0;         /* a page's aperture 0 is video memory */
+    *fb = (e & addr & ~((1ULL << page) - 1)) + (va & ((1ULL << page) - 1));
     return 1;
 }

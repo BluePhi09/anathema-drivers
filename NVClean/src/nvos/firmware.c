@@ -1,8 +1,9 @@
 /*
  * firmware.c: NVIDIA's GSP firmware for the resource manager.
  *
- * Turing: the build embeds gsp_tu10x.bin and ucodes_tu10x.bin from NVIDIA's 620.70.06 Linux package, xz-compressed
- * (mk.h: nvc_firmware[]). They are unpacked on first request.
+ * Turing: a local build embeds gsp_tu10x.bin and ucodes_tu10x.bin from NVIDIA's 620.70.06 Linux package, xz-compressed
+ * (mk.h: nvc_firmware[]). They are unpacked on first request. A build made to be distributed (NVC_NO_FIRMWARE=1)
+ * carries no NVIDIA firmware at all: Turing's images are then read from the Data volume like Blackwell's.
  * Ampere, Ada and Blackwell use gsp_ga10x.bin and ucodes_ga10x.bin from the same package (nv-firmware.h). Those are
  * 74 MB, 50 MB with xz: more than the kext collection has room for (it must end below 0x6000000). Unless the build
  * embedded them, they are read from the Data volume, /private/var/db/nvclean/, by the start-up thread before
@@ -198,6 +199,15 @@ static int load_file(unsigned i)
 /* From the start-up thread, before rm_init_adapter: RM asks for the images under its own locks and deep in its stack,
  * where a file read must not happen. Embedded images are left for nvc_fw_get as before. 1 if every image of the
  * family is there. */
+int nvc_fw_needs_files(int family)
+{
+    unsigned i;
+    int ga = family != NVC_FAMILY_TURING;
+    for (i = 0; i < NPINS; i++)
+        if (pins[i].ga10x == ga && !find_blob(pins[i].name)) return 1;
+    return 0;
+}
+
 int nvc_fw_preload(int family)
 {
     unsigned i;

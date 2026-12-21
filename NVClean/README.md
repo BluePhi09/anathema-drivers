@@ -1,13 +1,14 @@
 # nvclean
 
-A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, untested, Blackwell GB20x
-(RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
+A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, with its display untested,
+Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
 **Status: two native boots to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 and 20 December 2026), one for each of two
 builds.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
+On Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test passed ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)).
 
 **Provenance:** destinal's branches (this one, PR #334, and later) used facts-only notes from a separate team that had
 read another driver. Each fact used now names its public source ([docs/SOURCES.md](docs/SOURCES.md)), and the design
@@ -15,9 +16,29 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | several boots on one GTX 1650 |
-| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | not run yet |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; GPU user client: never run |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+
+## Before anyone else runs it
+
+**No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
+release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
+starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card: everything said about it here comes from the model.
+That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
+have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
+alignment forced) has run only on the model. Any pull request that contains the user client must quote
+this section. Programs that can open it: root's, WindowServer's and the console user's.
+
+It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the
+next buffer, maybe another program's:
+1. **A mapping left over after its buffer was closed.** Fixed first by holding the buffer (seen to work on a card, GB206).
+2. **A copy of a mapping made with `mach_vm_remap`.** IOKit has no object for it, so a driver cannot see it and could not hold the buffer.
+
+**Both are closed by the design now: no program gets a CPU mapping of video memory** (interface 1.2, the feature bit VRAM_MAP is
+clear, docs/GPU-INTERFACE.md section 3). What the CPU touches is system memory, whose pages stay a program's own for as long as any
+mapping or copy of it exists. Tested on the build machine (`tools/clientcheck`); the steps "direct map refused", "closed while
+mapped" and "copied mapping" of `agpu-smoke` test it on a card and passed in all nine starts.
 
 MIT licence. NVIDIA's open kernel modules (620.70.06) and the GSP firmware are fetched and checked at build time,
 never committed.
@@ -33,6 +54,17 @@ ANATHEMA_KEXTLD=/path/to/anathema-kextld ./build.sh
 package and takes the four firmware images from it (checked by SHA-256), runs the host checks (`tools/hostcheck.c`),
 builds everything, and writes `$NVC_WORK/NVClean.kext` (`NVC_WORK` defaults to `~/nvw`). Needs clang/LLVM (17 or
 later), make, xz, zstd, git, curl.
+
+### Builds to be distributed: no NVIDIA firmware inside
+
+NVIDIA's GSP firmware is under NVIDIA's own licence (THIRD_PARTY.md). **Any build that is given to someone else is made
+with `NVC_NO_FIRMWARE=1`**: it embeds no firmware at all (the build checks it) and needs no NVIDIA package to build.
+The driver then reads every image it needs from `/private/var/db/nvclean/` (Turing: `gsp_tu10x.bin`,
+`ucodes_tu10x.bin`; Blackwell: `gsp_ga10x.bin`, `ucodes_ga10x.bin`), checked against the same SHA-256 values, and if one
+is missing or wrong it says so and keeps the boot screen. The files are put there on the user's own machine at
+install time (Anathema's installer, as for Apple's files: fetched from NVIDIA, hash-pinned, NVIDIA's licence shown;
+`tools/fetch_firmware.sh` does the same by hand and keeps the licence next to them). The default, a local build for
+one's own machines, embeds Turing's images as before.
 
 ### Firmware for Blackwell (and Ampere, Ada)
 
@@ -64,13 +96,16 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_kmsdbg=1` | NVIDIA modesetting core info messages |
 | `nvc_gsplog=1` | GSP firmware logs |
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
-| `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working |
+| `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
+| `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
+| `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
 | `nvc_sync=N` | how much the start waits for the record. Not given: for each stage only (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |
+| `nvc_pattern=S` | after the display is lit, a test picture for S seconds: colour bars, a grey ramp, a white edge and a moving square. Off by default |
 | `nvc_panicwait=S` | after a panic during the start, hold the restart for S seconds so that its text can be photographed (default 60) |
 | `nvc_linger=S` | keep writing the record for S seconds after the start (default 120) |
 

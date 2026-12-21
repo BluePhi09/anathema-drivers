@@ -148,8 +148,12 @@ static void undo_screen(const nvc_gpu_desc *desc, int clear)
 
 /* nvc_gsponly=1 after the checks, or a failed display start: the GPU stays up, but BAR1 goes back to physical mode
  * (BAR1 offset = video memory offset), so the boot screen at BAR1 + 0 shows again. RM's own BAR1 mappings no longer translate after this. */
+static int bar1_taken;
+int nvc_bar1_taken(void) { return __atomic_load_n(&bar1_taken, __ATOMIC_ACQUIRE); }
+
 static void bar1_physical(nvc_dev *d)
 {
+    __atomic_store_n(&bar1_taken, 1, __ATOMIC_RELEASE);
     mk_trace("BAR1 back to physical mode for the boot screen");
     restore_bar1(&d->desc);
 }
@@ -176,6 +180,7 @@ static void guard_fire(void *unused)
     NvU32 before[2] = { 0, 0 }, after[2] = { 0, 0 };
     unsigned i;
     if (!__atomic_compare_exchange_n(&guard_state, &was, GUARD_FIRED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&bar1_taken, 1, __ATOMIC_RELEASE);
     for (i = 0; i < 2; i++) {
         if (!guard_reg[i]) continue;
         before[i] = *guard_reg[i];
@@ -481,8 +486,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     mk_log("GSP firmware %s", nv->request_firmware ? "requested" : "NOT requested (open RM needs it)");
     if (!nv->request_firmware) goto fail;
     nv->enable_firmware_logs = mk_boot_arg("nvc_gsplog", 0) ? NV_TRUE : NV_FALSE;
-    /* the images not built into the kext (Ampere and later), from the Data volume, while the boot screen still draws */
-    if (desc->family != NVC_FAMILY_TURING) {
+    /* the images not built into the kext (Ampere and later always; Turing in a build without firmware, NVC_NO_FIRMWARE=1),
+     * from the Data volume, while the boot screen still draws. A Turing build with its images embedded reads nothing. */
+    if (nvc_fw_needs_files(desc->family)) {
         nvc_stage("firmware from the Data volume");
         if (!nvc_fw_preload(desc->family)) {
             mk_console("nvclean: NVIDIA's GSP firmware for this card is missing or wrong in /private/var/db/nvclean/: "
@@ -524,7 +530,13 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nvc_stage("GPU UUID");
     rm_get_gpu_uuid_raw(NULL, nv);
     nvc_check_after_start(d);
-    if (mk_boot_arg("nvc_gsponly", 0) || nvc_start_late()) {
+    if (mk_boot_arg("nvc_gsponly", 0) == 2 && d->bar1_ok && !nvc_start_late() && nvc_boot_screen_mapped(d)) {
+        /* BAR1 stays RM's, so that GPU clients work without the display; if the limit fires first it wins, as below */
+        undo_screen(&d->desc, 0);
+        mk_screen_release();
+        if (nvc_start_late()) { mk_trace_pin_error("GPU start: came back after the time limit: not used"); return -1; }
+        mk_trace_pin("nvc_gsponly=2: BAR1 left to RM, drawing allowed again: GPU clients can run");
+    } else if (mk_boot_arg("nvc_gsponly", 0) || nvc_start_late()) {
         back_to_boot_screen(d, 0);
         if (nvc_start_late()) { mk_trace_pin_error("GPU start: came back after the time limit: not used"); return -1; }
     }

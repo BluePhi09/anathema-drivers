@@ -6,6 +6,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
 #include "kext.h"
+#include "../accel.h"
 
 OSDefineMetaClassAndStructors(NVCleanGPU, IOService)
 
@@ -329,6 +330,8 @@ void NVCleanGPU::thread(void *arg)
     g->up = ok;
     if (ok) {
         g->setProperty("NVCleanGPUUp", true);
+        // user space finds the GPU interface by this property (AnathemaGPU.h): only when RM can take its clients
+        if (nvc_accel_ready() || nvc_accel_mock()) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
         g->registerService();
     }
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
