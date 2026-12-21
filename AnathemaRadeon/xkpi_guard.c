@@ -127,6 +127,115 @@ log_display(const char *when, const struct xkpi_pipe *p)
 		printf("AnathemaRadeon: display %s: dp%d stream %#x link %#x config %#x M %#x N %#x format %#x\n", when, i,
 		    rd0(DP(i, DP_VID_STREAM_CNTL)), rd0(DP(i, DP_LINK_CNTL)), rd0(DP(i, DP_CONFIG)), rd0(DP(i, DP_VID_M)),
 		    rd0(DP(i, DP_VID_N)), rd0(DP(i, DP_PIXEL_FORMAT)));
+	printf("AnathemaRadeon: display %s: dp0 msa1 %#x msa2 %#x msa3 %#x msa4 %#x vbid_misc %#x vid_timing %#x\n", when,
+	    rd0(DP(0, DP_MSA_TIMING_PARAM1)), rd0(DP(0, DP_MSA_TIMING_PARAM2)),
+	    rd0(DP(0, DP_MSA_TIMING_PARAM3)), rd0(DP(0, DP_MSA_TIMING_PARAM4)),
+	    rd0(DP(0, DP_MSA_VBID_MISC)), rd0(DP(0, DP_VID_TIMING)));
+}
+
+static void
+wr0(uint32_t reg, uint32_t val)
+{
+	if (((resource_size_t)(dcn_base + reg) + 1) * 4 <= mmio_len)
+		writel(val, (char __iomem *)mmio + 4 * (resource_size_t)(dcn_base + reg));
+}
+
+static int
+aux0_xfer(uint8_t cmd, uint32_t addr, uint8_t *val, int is_write)
+{
+	uint32_t arb, st = 0, ic, ctl, dw, rep;
+	int i;
+
+	arb = rd0(regDP_AUX0_AUX_ARB_CONTROL);
+	wr0(regDP_AUX0_AUX_ARB_CONTROL, arb | DP_AUX0_AUX_ARB_CONTROL__AUX_SW_USE_AUX_REG_REQ_MASK);
+	/* Acknowledge any stale done bit and wait until AUX_SW_DONE == 0 */
+	ic = rd0(regDP_AUX0_AUX_INTERRUPT_CONTROL);
+	wr0(regDP_AUX0_AUX_INTERRUPT_CONTROL, ic | DP_AUX0_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK_MASK);
+	for (i = 0; i < 200; i++) {
+		if (!(rd0(regDP_AUX0_AUX_SW_STATUS) & DP_AUX0_AUX_SW_STATUS__AUX_SW_DONE_MASK))
+			break;
+		udelay(10);
+	}
+	/* Set AUX_SW_WR_BYTES (4 for read, 5 for write) */
+	ctl = (is_write ? 5u : 4u) << DP_AUX0_AUX_SW_CONTROL__AUX_SW_WR_BYTES__SHIFT;
+	wr0(regDP_AUX0_AUX_SW_CONTROL, ctl);
+	/* Write header bytes matching dce_aux.c:243-275: RW=0, INDEX=0, AUTOINCREMENT_DISABLE=1 first then 0 */
+	dw = DP_AUX0_AUX_SW_DATA__AUX_SW_AUTOINCREMENT_DISABLE_MASK |
+	    ((((uint32_t)cmd << 4) | ((addr >> 16) & 0xfu)) << DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT);
+	wr0(regDP_AUX0_AUX_SW_DATA, dw);
+	wr0(regDP_AUX0_AUX_SW_DATA, ((addr >> 8) & 0xffu) << DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT);
+	wr0(regDP_AUX0_AUX_SW_DATA, (addr & 0xffu) << DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT);
+	wr0(regDP_AUX0_AUX_SW_DATA, 0); /* len - 1 = 0 (1 byte) */
+	if (is_write)
+		wr0(regDP_AUX0_AUX_SW_DATA, ((uint32_t)*val) << DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT);
+	/* Start transaction */
+	wr0(regDP_AUX0_AUX_SW_CONTROL, ctl | DP_AUX0_AUX_SW_CONTROL__AUX_SW_GO_MASK);
+	for (i = 0; i < 2000; i++) {
+		st = rd0(regDP_AUX0_AUX_SW_STATUS);
+		if (st & DP_AUX0_AUX_SW_STATUS__AUX_SW_DONE_MASK)
+			break;
+		udelay(10);
+	}
+	if (!(st & DP_AUX0_AUX_SW_STATUS__AUX_SW_DONE_MASK)) {
+		printf("AnathemaRadeon: drr120: aux0 timeout cmd=%#x addr=%#x st=%#x\n", cmd, addr, st);
+		wr0(regDP_AUX0_AUX_ARB_CONTROL, arb);
+		return -1;
+	}
+	if (!is_write) {
+		/* dce_aux.c:307-332: INDEX=0, AUTOINCREMENT_DISABLE=1, RW=1 */
+		wr0(regDP_AUX0_AUX_SW_DATA,
+		    DP_AUX0_AUX_SW_DATA__AUX_SW_AUTOINCREMENT_DISABLE_MASK |
+		    DP_AUX0_AUX_SW_DATA__AUX_SW_DATA_RW_MASK);
+		rep = (rd0(regDP_AUX0_AUX_SW_DATA) & DP_AUX0_AUX_SW_DATA__AUX_SW_DATA_MASK) >>
+		    (DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT + 4);
+		if (rep != 0) {
+			printf("AnathemaRadeon: drr120: aux0 reply=%#x st=%#x addr=%#x\n", rep, st, addr);
+			wr0(regDP_AUX0_AUX_ARB_CONTROL, arb);
+			return -1;
+		}
+		*val = (uint8_t)((rd0(regDP_AUX0_AUX_SW_DATA) & DP_AUX0_AUX_SW_DATA__AUX_SW_DATA_MASK) >>
+		    DP_AUX0_AUX_SW_DATA__AUX_SW_DATA__SHIFT);
+	}
+	wr0(regDP_AUX0_AUX_INTERRUPT_CONTROL, ic | DP_AUX0_AUX_INTERRUPT_CONTROL__AUX_SW_DONE_ACK_MASK);
+	wr0(regDP_AUX0_AUX_ARB_CONTROL, arb);
+	return 0;
+}
+
+/* 120 Hz by a shorter vertical total (what optc1_set_drr writes), only with the boot argument an120hz=drr.
+ * KNOWN ISSUE: the timing generator then runs at 120 Hz (frame counts in the log), but the Zenbook's OLED stays black. Leave it off.
+ * Does NOT stop DP0 stream and does NOT touch OTG_V_BLANK_START_END or MSA. */
+static void
+try_drr_120hz(void)
+{
+	char mode[16] = {};
+	uint32_t vtotal;
+	uint8_t dp007 = 0, dp107 = 0, dp107_rb = 0;
+
+	if (xb_boot_arg("an120hz", mode, sizeof(mode)) <= 0 || strcmp(mode, "drr") != 0)
+		return;
+	vtotal = rd0(OTG(0, OTG_V_TOTAL));
+	if (vtotal != 0xe3f) {
+		printf("AnathemaRadeon: drr120: unexpected OTG0_V_TOTAL %#x (want 0xe3f), skipping\n", vtotal);
+		return;
+	}
+	if (aux0_xfer(0x9, 0x00007, &dp007, 0) != 0 || !(dp007 & 0x40)) {
+		printf("AnathemaRadeon: drr120: DPCD 0x007=%#x lacks MSA_TIMING_PAR_IGNORED, skipping\n", dp007);
+		return;
+	}
+	if (aux0_xfer(0x9, 0x00107, &dp107, 0) == 0) {
+		uint8_t want = dp107 | 0x80;
+		aux0_xfer(0x8, 0x00107, &want, 1);
+		aux0_xfer(0x9, 0x00107, &dp107_rb, 0);
+		printf("AnathemaRadeon: drr120: DPCD 0x107 %#x -> %#x (readback %#x)\n", dp107, want, dp107_rb);
+	}
+	/* optc1_set_drr: V_TOTAL_MIN = V_TOTAL_MAX = 0x71f, a fixed 120 Hz (0xe3f is 60 Hz),
+	 * OTG_V_TOTAL_CONTROL: MIN_SEL=1, MAX_SEL=1, FORCE_LOCK_ON_EVENT=0, SET_V_TOTAL_MIN_MASK=(1<<1) */
+	wr0(OTG(0, OTG_V_TOTAL_MIN), 0x71f);
+	wr0(OTG(0, OTG_V_TOTAL_MAX), 0x71f);
+	wr0(OTG(0, OTG_V_TOTAL_CONTROL), 0x00020003u);
+	printf("AnathemaRadeon: drr120: APPLIED min=%#x max=%#x ctrl=%#x (vtotal=%#x untouched)\n",
+	    rd0(OTG(0, OTG_V_TOTAL_MIN)), rd0(OTG(0, OTG_V_TOTAL_MAX)),
+	    rd0(OTG(0, OTG_V_TOTAL_CONTROL)), rd0(OTG(0, OTG_V_TOTAL)));
 }
 
 static int
@@ -223,6 +332,7 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	    grow, gdepth);
 	log_pipes("before", before);
 	log_display("before", before);
+	try_drr_120hz();
 	for (i = 0; i < 8; i++)
 		printf("AnathemaRadeon: guard before: MMMC_VM_%s %#x\n", mmhub_names[i], mmhub_before[i]);
 	xkpi_fbguard_plan(&in, &plan);

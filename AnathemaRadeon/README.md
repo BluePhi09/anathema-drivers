@@ -53,6 +53,11 @@ and runs after the stage has finished. Without `radeonbl=` nothing happens.
 
 Position 0 is the lowest lit level: the backlight is never switched off. Not booted yet.
 
+## 120 Hz (`an120hz=drr`): known issue, off by default
+
+`xkpi_guard.c` can halve the vertical total of the running timing generator. On the Zenbook the counters then show 120 Hz, but the
+panel stays black until the next boot. It is here for further work only; without the argument no display register is written.
+
 ## Programs (`radeonapps=1`)
 
 An IOUserClient on the `AnathemaRadeon` service carries amdgpu's own ioctls (`user/AnathemaRadeonUser.h`, `xkpi_gate.c`):
