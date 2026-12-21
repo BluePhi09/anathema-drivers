@@ -1,4 +1,4 @@
-// host test for probe_policy.h: clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
+// host test for probe_policy.h (display and 3D): clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
 #include "probe_policy.h"
 #include <assert.h>
 #include <stdio.h>
@@ -22,6 +22,14 @@ int main()
 	}
 	assert(fbProbeTakes(kFBWayDefault) && fbProbeTakes(kFBWayArg));
 	assert(!fbProbeTakes(kFBWayOff) && !fbProbeTakes(kFBWayOptIn));
+	// virtio-gpu 3D: on where offered unless anvgpu3d=0; never where the device has no VIRGL
+	assert(fb3DWay(false, 0, true) == kFB3DDefault);
+	assert(fb3DWay(true, 1, true) == kFB3DArg);
+	assert(fb3DWay(true, 0, true) == kFB3DOff);
+	assert(fb3DWay(true, 0, false) == kFB3DOff);
+	assert(fb3DWay(false, 0, false) == kFB3DNone);
+	assert(fb3DWay(true, 1, false) == kFB3DNone);
+	assert(fb3DOn(kFB3DDefault) && fb3DOn(kFB3DArg) && !fb3DOn(kFB3DOff) && !fb3DOn(kFB3DNone));
 	puts("probe policy: ok");
 	return 0;
 }

@@ -24,3 +24,21 @@ static inline FBProbeWay fbProbeWay(uint16_t vendor, uint16_t device, bool hasAr
 }
 
 static inline bool fbProbeTakes(FBProbeWay w) { return w == kFBWayDefault || w == kFBWayArg; }
+
+// virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on when the device offers VIRGL,
+// unless boot-arg anvgpu3d=0. A device without VIRGL is driven as a display only.
+enum FB3DWay {
+	kFB3DDefault,    // offered, no anvgpu3d: on
+	kFB3DArg,        // offered, anvgpu3d other than 0: on
+	kFB3DOff,        // anvgpu3d=0: display only, whatever the device offers
+	kFB3DNone,       // the device offers no VIRGL: display only
+};
+
+static inline FB3DWay fb3DWay(bool hasArg, uint32_t value, bool offered)
+{
+	if (hasArg && value == 0) return kFB3DOff;
+	if (!offered) return kFB3DNone;
+	return hasArg ? kFB3DArg : kFB3DDefault;
+}
+
+static inline bool fb3DOn(FB3DWay w) { return w == kFB3DDefault || w == kFB3DArg; }

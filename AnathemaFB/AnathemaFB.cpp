@@ -5,7 +5,7 @@
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
-// virtio-gpu: its 3D user client (Vulkan through Venus) also needs boot-arg anvgpu3d=1.
+// virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
