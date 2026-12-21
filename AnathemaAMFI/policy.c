@@ -16,7 +16,7 @@
  * writes). THIS RELAXES A SECURITY CHECK as well: on a Mac only trust caches Apple signed count, here an unsigned list
  * from our build pipeline decides what passes `anchor apple`.
  *
- * With the boot argument anx_tc_platform=1 (off by default) it also marks the same programs as platform binaries in
+ * By default (the boot argument anx_tc_platform=0 turns it off) it also marks the same programs as platform binaries in
  * the kernel (vnode_check_signature below), as AMFI does on a Mac for code in Apple's trust caches. THIS RELAXES A
  * SECURITY CHECK: our recompiled and patched system programs, which Apple never signed, become platform code to the
  * kernel and to everything that asks it (Quarantine's xpcproxy check, the keychain's "*" group, ...). It is limited
@@ -213,7 +213,7 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
 }
 #define ANX_SLOT_VNODE_CHECK_SIGNATURE (0x980 / 8)
 
-/* Two tables, chosen once before registering: without the boot argument the hook is not even installed. */
+/* Two tables, chosen once before registering: with anx_tc_platform=0 the hook is not even installed. */
 static const void *const anx_ops[512] = { [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall };
 static const void *const anx_ops_platform[512] = {
     [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
@@ -248,13 +248,16 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_tc_uuid);
     sysctl_register_oid(&sysctl__kern_anx_tc_hits);
     sysctl_register_oid(&sysctl__kern_anx_tc_misses);
-    PE_parse_boot_argn("anx_tc_platform", &anx_tc_platform, sizeof anx_tc_platform);
-    if (anx_tc_platform != 1) anx_tc_platform = 0;
+    {
+        int v = 0, found = PE_parse_boot_argn("anx_tc_platform", &v, sizeof v);
+        anx_tc_platform = anx_tc_platform_on(found, v);
+    }
     if (anx_tc_platform) {
         anx_conf.ops = anx_ops_platform;
-        printf("AnathemaAMFI: anx_tc_platform=1: programs in the trust cache (%u entries) are marked platform binaries; "
-               "relaxes a security check\n", anx_tc.count);
-    }
+        printf("AnathemaAMFI: programs in the trust cache (%u entries) are marked platform binaries (anx_tc_platform=0 "
+               "turns it off); relaxes a security check\n", anx_tc.count);
+    } else
+        printf("AnathemaAMFI: anx_tc_platform=0: no platform marking\n");
     sysctl_register_oid(&sysctl__kern_anx_tc_platform);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);

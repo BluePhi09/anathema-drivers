@@ -210,9 +210,9 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   is EINVAL, unreadable memory is EFAULT, else look up the first 20 bytes and write 1 or 0 as a 64-bit result; return 0.
 - Read-only sysctls: `kern.anx_tc_entries`, `kern.anx_tc_uuid`, `kern.anx_tc_status` (0 = loaded), `kern.anx_tc_hits`,
   `kern.anx_tc_misses`. The first 24 queries per boot are logged with the caller's name and the cdhash's first bytes.
-- Kernel platform marking (design P4), **off unless the boot argument `anx_tc_platform=1` is given**. Then the policy
-  also fills `mpo_vnode_check_signature` (slot 304, byte offset 0x980, as in xnu-12377; on 27.3 the neighbouring
-  Sandbox hooks 303, 305 and 306 are called for exactly their operations) and adds `CS_PLATFORM_BINARY` to the flags of
+- Kernel platform marking (design P4), **on by default; the boot argument `anx_tc_platform=0` turns it off** (owner,
+  2026-12-21: without it per-pid XPC services and .dmg do not work). The policy also fills `mpo_vnode_check_signature` (slot 304, byte offset 0x980, as in xnu-12377; on 27.3 the neighbouring
+  Sandbox hooks 303, 305 and 306 are called for exactly their operations) and adds `CS_PLATFORM_BINARY` and `CS_SIGNED` to the flags of
   every signature whose cdhash is listed as m27aot output, Apple original or Apple binary we patched (not the entries
   flagged "do not mark"). The process that execs it is then a platform binary to the kernel. **This relaxes a security
   check**: code Apple never signed becomes platform code, for example for Quarantine's call 181, which lets only a

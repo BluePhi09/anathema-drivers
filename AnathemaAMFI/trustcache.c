@@ -148,6 +148,8 @@ int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *h,
     return 1;
 }
 
+int anx_tc_platform_on(int found, int value) { return !(found && value == 0); }
+
 int anx_tc_call95(const struct anx_tc *t, uint64_t arg, anx_copyin_fn in, anx_copyout_fn out, void *ctx,
                   uint8_t *cdhash_out, int *found_out) {
     uint8_t a[24], h[ANX_TC_CDHASH], res[8];

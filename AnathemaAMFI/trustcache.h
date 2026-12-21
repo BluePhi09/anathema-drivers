@@ -90,4 +90,9 @@ int anx_tc_flags(const struct anx_tc *t, const uint8_t *cdhash);
 #define ANX_CPU_TYPE_X86_64 0x01000007
 int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *cdhash, uint32_t *cs_flags);
 
+/* Whether the platform marking above is on, from the boot argument anx_tc_platform: on by default (owner, 2026-12-21:
+ * without it per-pid XPC services and .dmg do not work), anx_tc_platform=0 turns it off for debugging. `found` is what
+ * PE_parse_boot_argn returned, `value` the number it parsed. Returns 1 for on, 0 for off. */
+int anx_tc_platform_on(int found, int value);
+
 #endif

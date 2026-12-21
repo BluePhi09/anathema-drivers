@@ -215,6 +215,14 @@ static void test_call95(void) {
 }
 
 /* P4: which listed signatures get CS_PLATFORM_BINARY, and that nothing else changes */
+/* the marking is on unless the boot argument says 0 (owner, 2026-12-21) */
+static void test_platform_on(void) {
+    assert(anx_tc_platform_on(0, 0) == 1);  /* no boot argument: on */
+    assert(anx_tc_platform_on(1, 1) == 1);
+    assert(anx_tc_platform_on(1, 2) == 1);
+    assert(anx_tc_platform_on(1, 0) == 0);  /* anx_tc_platform=0: off */
+}
+
 static void test_platform_mark(void) {
     static const uint8_t kinds[] = { ANX_TC_FLAG_M27AOT, ANX_TC_FLAG_APPLE, ANX_TC_FLAG_APPLE_PATCHED,
                                      ANX_TC_FLAG_APPLE | ANX_TC_FLAG_NO_PLATFORM, ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_NO_PLATFORM,
@@ -301,6 +309,7 @@ int main(int argc, char **argv) {
     test_sha256();
     test_load_and_lookup();
     test_call95();
+    test_platform_on();
     test_platform_mark();
     if (argc > 1) return test_file(argc, argv);
     printf("trustcache_test: ok\n");
