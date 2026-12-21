@@ -242,7 +242,7 @@ With `--sync --engines` (mock card) only the start of the second program is trie
 The last step cannot prove more than it sees: RM decides which memory it hands out. RM's source says that freed video memory
 is scrubbed by default on this chip (`bScrubOnFreeEnabled`, `memmgrScrubRegistryOverrides_GA100`).
 
-The compute program and its launch descriptor are in `tools/agpu-shader.h`, made by `tools/agpu-shader-gen.c` with Mesa's compiler
+The compute program and its launch descriptor are in `src/uapi/agpu-shader.h`, made by `tools/agpu-shader-gen.c` with Mesa's compiler
 for class 0xcec0. Another class skips that step. `tools/gpumodel.h` is the model of the engines for the build machine: it is written
 from the same headers as the test, so it finds mistakes in the test and the driver, not in our reading of the headers.
 

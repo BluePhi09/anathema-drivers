@@ -25,7 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../src/uapi/AnathemaGPU.h"
-#include "agpu-shader.h"
+#include "../src/uapi/agpu-shader.h"
 
 /* IOKit and CoreFoundation, the parts used */
 typedef mach_port_t io_object_t;
@@ -370,14 +370,15 @@ static void inlineWrite(uint64_t to, uint32_t n, uint32_t seed)
     d(1 | 1u << 4);
     for (i = 0; i < n; i++) d(pattern(i, seed));
 }
-/* shared and local memory windows where nothing is mapped, then the launch descriptor's address */
-static void dispatch(uint64_t qmd)
+/* shared and local memory windows where nothing is mapped, then the launch descriptor's address and the method that starts it
+ * (up to Turing SEND_SIGNALING_PCAS_B: invalidate, schedule; then SEND_SIGNALING_PCAS2_B: invalidate, copy, schedule) */
+static void dispatch(const struct agpu_shader *p, uint64_t qmd)
 {
-    m(1, 0x2a0, 2); d(1); d(0);
+    m(1, 0x2a0, 2); d((uint32_t)(p->shared_window >> 32)); d((uint32_t)p->shared_window);
     m(1, 0x7b0, 2); d(0); d(0xff000000u);
     m(1, 0x298, 1); d(0);
     m(1, 0x2b4, 1); d((uint32_t)(qmd >> 8));
-    m(1, 0x2c0, 1); d(3);               /* SEND_SIGNALING_PCAS2_B: invalidate, copy, schedule */
+    m(1, p->start, 1); d(p->start_v);
 }
 /* 3D engine, subchannel 0: fill a rectangle of a target with one 32-bit integer a pixel (RU32), stored in lines */
 static void clear(uint64_t at, uint32_t pitch, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t colour)
@@ -554,14 +555,15 @@ static int engines(const struct bo *sys, int32_t *chan, uint32_t s, uint32_t k3d
         for (bad = 0, i = 0; i < 1024; i++) bad += sys->cpu[i] != (i >= 64 && i < 96 ? pattern(i - 64, 31) : pattern(i, 30));
         if (!step(go && !bad, names[0], "exec 0x%x, wait 0x%x, wrong words %u", r, r2, bad) && go) REFUSED();
     }
-    if (WANT(1) && kc != SHADER_CLASS) { skip(names[1], "no program for this compute class"); done |= 2; }
+    if (WANT(1) && !agpu_shader_for(kc)) { skip(names[1], "no program for this compute class"); done |= 2; }
     else if (WANT(1)) {
+        const struct agpu_shader *p = agpu_shader_for(kc);
         uint64_t data = SYS_VA + AT_DATA;
-        for (i = 0; i < sizeof shader_code / 4; i++) sys->cpu[AT_CODE / 4 + i] = shader_code[i];
-        for (i = 0; i < sizeof shader_qmd / 4; i++) sys->cpu[AT_QMD / 4 + i] = shader_qmd[i];
+        for (i = 0; i < p->code_n; i++) sys->cpu[AT_CODE / 4 + i] = p->code[i];
+        for (i = 0; i < p->qmd_n; i++) sys->cpu[AT_QMD / 4 + i] = p->qmd[i];
         for (i = 0; i < 64; i++) sys->cpu[AT_CB0 / 4 + i] = i == 0 ? (uint32_t)data : i == 1 ? (uint32_t)(data >> 32) : 0;
         for (i = 0; i < SHADER_COUNT + 64; i++) sys->cpu[AT_DATA / 4 + i] = pattern(i, 32);
-        dispatch(SYS_VA + AT_QMD);
+        dispatch(p, SYS_VA + AT_QMD);
         r = run(ch, s, &r2); go = !r && !r2; done |= 2;
         for (bad = 0, i = 0; i < SHADER_COUNT + 64; i++)
             bad += sys->cpu[AT_DATA / 4 + i] != (i < SHADER_COUNT ? pattern(i, 32) * SHADER_MUL + i : pattern(i, 32));
