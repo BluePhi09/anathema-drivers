@@ -42,6 +42,7 @@ void nvc_note_unmap(void *va);
 void nvc_check_before_start(nvc_dev *d);            /* BAR1 binding and fault registers; clears an old fault */
 void nvc_check_adapter_done(nvc_dev *d);            /* the same registers right after rm_init_adapter */
 void nvc_check_after_start(nvc_dev *d);             /* registers, RM's BAR mappings and the BAR1 test */
+int nvc_boot_screen_mapped(const nvc_dev *d);       /* BAR1 as RM maps it still reaches the boot screen */
 void nvc_console_access(int on);                    /* os_disable_console_access / os_enable_console_access */
 
 /* check.c: numbered steps of the display start */
@@ -65,6 +66,7 @@ int nvc_mock_display_start(nvc_display *out);       /* kms.c */
 /* gpu.c: the start's time limit, and the way back to the boot screen */
 int nvc_card_gone(const nvc_gpu_desc *desc);       /* PMC_BOOT_0 reads all-ones: recorded once */
 int nvc_start_late(void);                           /* 1: the limit passed; drawing was released without us */
+int nvc_bar1_taken(void);                           /* 1: BAR1 went back to physical mode under a running RM */
 int nvc_start_done(void);                           /* stops the limit; 0 if it already passed */
 void nvc_display_failed(void);                      /* after nvc_display_stop: BAR1 physical, drawing released */
 
@@ -74,8 +76,12 @@ void nvc_fw_release_all(void);
 
 #include "regs.h"
 
+/* accel.c -> nv.c: wired pages handed to RM as an OS page array (nv_register_user_pages) */
+typedef struct nvc_pagelist { NvU64 count; const NvU64 *phys; } nvc_pagelist;
+
 /* firmware.c: images too large for the kext, read from the Data volume before rm_init_adapter */
 int nvc_fw_preload(int family);
+int nvc_fw_needs_files(int family);                 /* 1: some image of the family is not built into the kext */
 
 /* stage reporting (gpu.c): the last stage reached goes to the log, the console and the breadcrumb */
 void nvc_stage(const char *stage);

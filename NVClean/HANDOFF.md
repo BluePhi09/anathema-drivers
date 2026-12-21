@@ -45,9 +45,10 @@ Photos show the desktop, Dock, Terminal, and System Settings > Displays with "Od
 
 There is **no graphics acceleration**. WindowServer draws in software.
 
-## Blackwell (branch agent/nvclean-blackwell, not run yet)
+## Blackwell (run in a VM only, without the display)
 
-Blackwell GB20x support builds, passes the host checks, and has **not run on a card**. What it adds, all from NVIDIA's
+On an RTX 5060 Ti passed through to a macOS 27.3 VM, GSP starts and the GPU user client's smoke test has passed once (copy engine
+only); the display has **not run** ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)). What Blackwell support adds, all from NVIDIA's
 open modules 620.70.06 (details in [docs/DESIGN.md](docs/DESIGN.md), "Card families" and "Large BAR1"):
 
 - GB20x cards are told by `PMC_BOOT_42` (Turing still by device ID). They use `gsp_ga10x.bin` + `ucodes_ga10x.bin`,
@@ -109,6 +110,8 @@ MacKernelSDK, this repository, and your own test results. [docs/DESCRIPTION.md](
 driver was written from. Its section 7 is about the first author's own setup.
 
 Never commit NVIDIA's firmware, a built kext or a kext collection. `build.sh` downloads the firmware and checks it.
+A build that is given to anyone else is made with `NVC_NO_FIRMWARE=1` (no firmware inside; the driver reads it from
+`/private/var/db/nvclean/`, see README and THIRD_PARTY.md). This is a proposal to m1guelkx, whose driver this is.
 
 ## Build
 

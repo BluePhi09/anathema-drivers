@@ -5,6 +5,7 @@
 NV  ?= $(error set NV)
 OUT ?= $(error set OUT)
 CLANG ?= clang
+HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SRC := $(NV)/src/nvidia
 include $(SRC)/srcs.mk
 include $(SRC)/src/libraries/libspdm/nvidia/openspdm.mk
@@ -34,7 +35,7 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(addprefix -I$(SRC)
   -O2 -g0 -ffile-prefix-map=$(NV)=nv -emit-llvm
 SPDM := $(addprefix -I$(SRC)/,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES))
 
-BCS := $(patsubst %,$(OUT)/bc/%.bc,$(SRCS) $(SRCS_CXX))
+BCS := $(patsubst %,$(OUT)/bc/%.bc,$(SRCS) $(SRCS_CXX)) $(OUT)/bc/nvclean/accel_rm.c.bc
 all: $(OUT)/nv-kernel.o
 $(OUT)/bc/%.c.bc: $(SRC)/%.c
 	@mkdir -p $(dir $@)
@@ -43,10 +44,16 @@ $(OUT)/bc/%.cpp.bc: $(SRC)/%.cpp
 	@mkdir -p $(dir $@)
 	@cd $(SRC) && $(CLANG)++ $(CFLAGS) -std=gnu++11 -fno-rtti -fno-exceptions -c $< -o $@ 2>$@.err || { cat $@.err; false; }
 
+# NVClean's own code that has to live inside RM (src/rm): user-privilege RM API calls for the GPU user client
+$(OUT)/bc/nvclean/%.c.bc: $(HERE)/../src/rm/%.c
+	@mkdir -p $(dir $@)
+	@cd $(SRC) && $(CLANG) $(CFLAGS) -std=gnu11 -ffile-prefix-map=$(HERE)/..=nvclean -c $< -o $@ 2>$@.err || { cat $@.err; false; }
+
 # NVIDIA's exports_link_command.txt lists the symbols nv-kernel.o must keep (--undefined=NAME).
-$(OUT)/exports.txt: $(SRC)/exports_link_command.txt
+$(OUT)/exports.txt: $(SRC)/exports_link_command.txt $(HERE)/nvrm.mk
 	@mkdir -p $(OUT)
 	sed -n 's/^--undefined=//p' $< > $@
+	printf '%s\n' nvc_rm_user_op nvc_rm_chan_state >> $@
 $(OUT)/nv-kernel.o: $(BCS) $(OUT)/exports.txt
 	llvm-link -o $(OUT)/rm.bc $(BCS)
 	opt -passes='internalize,globaldce,default<O2>' -internalize-public-api-file=$(OUT)/exports.txt $(OUT)/rm.bc -o $(OUT)/rm-opt.bc

@@ -1,0 +1,15 @@
+IOKit/IOLib.h
+IOKit/IOLocks.h
+IOKit/IOReturn.h
+IOKit/IOService.h
+IOKit/IOUserClient.h
+IOKit/IOWorkLoop.h
+IOKit/IOInterruptEventSource.h
+IOKit/IOBufferMemoryDescriptor.h
+IOKit/pci/IOPCIDevice.h
+pexpert/pexpert.h
+kern/clock.h
+libkern/libkern.h
+libkern/OSAtomic.h
+sys/kauth.h
+sys/systm.h

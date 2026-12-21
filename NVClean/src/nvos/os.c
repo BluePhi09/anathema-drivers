@@ -504,7 +504,9 @@ NvBool NV_API_CALL os_is_nvswitch_present(void) { return NV_FALSE; }
 NV_STATUS NV_API_CALL os_get_acpi_rsdp_from_uefi(NvU32 *p) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_lock_user_pages(void *a, NvU64 n, void **p, NvU32 f) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *a, NvU64 n, NvU64 **p) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 n, void *p, NvU32 f) { return NV_ERR_NOT_SUPPORTED; }
+/* RM calls this whenever memory made from a page array goes (osmemdesc.c). The pages are wired by the GPU user client and
+ * stay its own (nv_register_user_pages; nv_unregister_user_pages cleared p): nothing for RM to unlock. */
+NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 n, void *p, NvU32 f) { return p ? NV_ERR_NOT_SUPPORTED : NV_OK; }
 NV_STATUS NV_API_CALL os_numa_memblock_size(NvU64 *s) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_alloc_pages_node(NvS32 n, NvU32 a, NvU32 b, NvU64 *c) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_get_page(NvU64 a) { return NV_ERR_NOT_SUPPORTED; }
