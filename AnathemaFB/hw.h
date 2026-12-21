@@ -113,6 +113,13 @@ uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
 bool virtioRefresh(FBHW *h);
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
+IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
+IOReturn virtioPipeShow(FBHW *h, void *frame);                     // a VPipeFrame from the display pipe: flip to it
+void virtioPipeCopy(FBHW *h);
+bool virtioPipeDone(FBHW *h, uint64_t seq);                         // the host has taken that flip
+void virtioCollect(FBHW *h);                                        // surface blobs idle for 1 s let go
+void virtioPipeRelease(FBHW *h);                                    // the pipe stopped: the framebuffer again
+void virtioHostVisible(FBHW *h, uint64_t *base, uint64_t *len);     // the host-visible region (physical)
 bool virtioCursorImage(FBHW *h, const uint32_t *argb64x64, uint32_t hotX, uint32_t hotY);   // spin-lock safe
 void virtioCursorHide(FBHW *h);                                                          // spin-lock safe
 void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible);                     // spin-lock safe

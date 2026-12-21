@@ -37,6 +37,7 @@ struct VReq;
 struct VCtx;
 struct VHead;
 struct VKept;
+struct VSync;
 
 enum { VGPU_MAX_CAPSETS = 16, VGPU_MAX_HOLES = 1024 };
 enum { VGPU_IRQ_POLL = 0, VGPU_IRQ_INTX = 1, VGPU_IRQ_MSI = 2 };
@@ -82,6 +83,8 @@ struct VGPU {
 	struct { uint32_t id, maxVer, maxSize; } capsets[VGPU_MAX_CAPSETS];
 	uint64_t shmPhys, shmLen;        // the host-visible region (shared memory id 1), 0 when there is none
 	uint64_t nextFence;
+	uint32_t timelineFence;          // the last fence number used on the device's own timeline (no ring; vgPost)
+	bool testLostFence;              // boot-arg anfb_lostfence=1 (a test)
 	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
 	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
@@ -102,9 +105,26 @@ struct VGPU {
 	uint32_t cqBusy;                 // slots the device has not answered yet
 	bool cqOK;
 	IOSimpleLock *cursorLock;
+	struct SyncShare { uint64_t lo, hi; VSync *s; } *shares;   // exported syncs, sorted by token (under lock)
+	uint32_t shareCount;
 	bool scanoutShown;               // the host's display shows direct-scanout blobs (boot-arg anfb_scanout=1, which
 	                                 // the loader sets from Anthem's fw_cfg entry opt/anthem/scanout)
+	int32_t pipeFlip;                // the display pipe shows blob-backed IOSurfaces by scanout: 1 yes, 0 no (copies),
+	                                 // -1 where scanoutShown (boot-arg anapipeflip overrides)
+	struct VBlobAt { uint64_t off, len; uint32_t res; } *blobAt;  // host blobs mapped in the host-visible region
+	uint32_t blobAtN;                //   (under lock)
+	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
+	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
+	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
+	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
+	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
+	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
+	uint64_t flipSeq;                // display flips sent (each one's flush is fenced)
+	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
+	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
+	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
 };
+enum { SURF_BLOBS = 8 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.
 enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX = 2048 };
@@ -141,6 +161,8 @@ struct VReq {
 	uint16_t ndesc;                  // ring descriptors the chain took
 	uint32_t respType;
 	VFence *fence;
+	struct VHead *flipHead;          // a display flip's fenced flush: its answer means the host has taken it
+	uint64_t flipSeq;
 };
 
 struct VCtx {
@@ -154,6 +176,9 @@ struct VCtx {
 struct VSync {
 	uint32_t refs;
 	uint64_t value;
+	bool exported;                   // has a token in g->shares (ANVGPU_SYNC_EXPORT): never goes back
+	uint64_t tokLo, tokHi;
+	struct VGPU *g;                  // whose share table holds it (when exported)
 };
 
 struct VRes {
@@ -185,6 +210,21 @@ void vgDmaFree(IOBufferMemoryDescriptor *&m);
 struct VScanout { uint32_t res, width, height, format, stride, offset; };
 IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s);
 void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res);
+// the display pipe (AnathemaGA) showing a plane-0 IOSurface whose pixels are a blob: by its binding (sid, surface) or
+// by where its pages are (pa, contiguous for need bytes). vgPipeLookup (virtgpu3d.cpp) fills res and offset of s,
+// under g->lock, called with the output's mode lock held.
+struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface;
+                    IOMemoryDescriptor *md; uint64_t mdOffset; uint64_t seq; };   // seq (out): the flip's number   // md: the surface's pages, mdOffset: its base offset
+bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s);           // the surface's pages as a guest blob
+void vgSurfaceBlobRefused(VGPU *g, uint32_t res);
+bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
+IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
+bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
+void vgSurfaceBlobsOffScreen(VGPU *g);                                // (under lock) no output shows them
+void vgSurfaceBlobsFlipped(VGPU *g, uint32_t res, uint64_t seq);      // (under lock) res is now shown
+void vgSurfaceBlobsFlipDone(VGPU *g, uint64_t seq);                   // (under lock)
+void vgSurfaceBlobCollect(VGPU *g);                                   // unpin surfaces idle for 1 s
+void vgPipeRelease(VGPU *g, uint32_t index);
 
 // the 3D side (virtgpu3d.cpp)
 void vg3dDeviceUp(VGPU *g);                                               // capsets, after every bring-up
