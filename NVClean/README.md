@@ -5,6 +5,14 @@ Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
+## Authors
+
+- **[m1guelkx](https://github.com/miguelo96)**: original author. Started NVClean and wrote the first version, for Turing cards, which
+  reached the macOS desktop at native resolution on a GTX 1650 on 18 December 2026. Turing support, reliability and hardware tests.
+- **[destinal](https://github.com/destinal)**: Blackwell support, the mock device, the GPU interface, and the display and Metal work on Blackwell.
+
+## Status
+
 **Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). A channel, copies and a
 compute program have run on it in one boot, by the driver's own test (`nvc_gputest=1`).** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
@@ -205,12 +213,3 @@ stays allocated until the restart. If the PC went down in the test, the next boo
 and does not run it; `nvc_gputest=2` does.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.
-
-## Authors
-
-- **m1guelkx**: original author. Wrote the first driver: NVIDIA's resource manager and modesetting core on macOS, the display on Turing, the record and the panic
-  screen; later the start order, the history, the driver's own GPU tests and the Turing compute program. Runs every test on the GTX 1650.
-- **destinal**: Blackwell support, the mock device (`nvc_mock`), the GPU interface (`AnathemaGPU`) with its backend, sync objects, smoke test and host model, and the tests on
-  the RTX 5060 Ti. Also display and Metal work for NVClean on separate branches, which this branch does not contain.
-
-`git log` has the details. NVIDIA's open kernel modules, Mesa and the other projects used are named in the repository's [THIRD_PARTY.md](../../../../THIRD_PARTY.md).
