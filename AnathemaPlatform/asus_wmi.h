@@ -17,6 +17,15 @@ enum : uint32_t {
     ASUS_NO_EVENT = 0xFFFFFFFF,
 };
 
+/* The firmware's maker as its DSDT names it: an ACPI table's OEM ID, 6 bytes at offset 10. ASUS laptops say "_ASUS_"; the Fn
+ * keys, the skipped _Q11 and the default event polling are for them. */
+static inline int asus_firmware(const uint8_t *dsdt, size_t length) {
+    static const char id[] = "_ASUS_";
+    if (!dsdt || length < 36) return 0;
+    for (int i = 0; i < 6; i++) if (dsdt[10 + i] != (uint8_t)id[i]) return 0;
+    return 1;
+}
+
 /* WMNB's third argument: five little endian dwords (the AML makes fields at 0, 4, 8, 12 and 0x10 and fails on a shorter
  * buffer). Device or first argument first, then the value. */
 enum { ASUS_ARGS_LEN = 20 };

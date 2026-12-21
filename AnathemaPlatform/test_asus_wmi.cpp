@@ -1,9 +1,18 @@
 // host test for asus_wmi.h: g++ -std=gnu++17 -o /tmp/ta test_asus_wmi.cpp && /tmp/ta
 #include "asus_wmi.h"
+#include <initializer_list>
 #include <assert.h>
 #include <stdio.h>
 
 int main() {
+    {   // whose firmware: the DSDT's OEM ID (the UM5606WA's header, and others)
+        uint8_t dsdt[36] = {'D', 'S', 'D', 'T', 0xae, 0x27, 1, 0, 2, 0x83, '_', 'A', 'S', 'U', 'S', '_', 'N', 'o', 't', 'e', 'b', 'o', 'o', 'k'};
+        assert(asus_firmware(dsdt, sizeof(dsdt)) && !asus_firmware(dsdt, 35) && !asus_firmware(nullptr, 36));
+        for (const char *other : {"ALASKA", "LENOVO", "HPQOEM", "DELL  ", "_ASUS "}) {
+            for (int i = 0; i < 6; i++) dsdt[10 + i] = (uint8_t)other[i];
+            assert(!asus_firmware(dsdt, sizeof(dsdt)));
+        }
+    }
     // the method names are the ASCII bytes of the names, first letter lowest
     assert(ASUS_METHOD_INIT == ('I' | 'N' << 8 | 'I' << 16 | 'T' << 24));
     assert(ASUS_METHOD_DSTS == ('D' | 'S' << 8 | 'T' << 16 | 'S' << 24));

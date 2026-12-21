@@ -6,7 +6,8 @@
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
-// AnathemaEC runs when the controller raises an event (SCI_EVT; it looks every 100 ms, boot-arg anec_query=<ms>, 0: off).
+// AnathemaEC runs when the controller raises an event (SCI_EVT; it looks every 100 ms on ASUS firmware; on any other only with
+// boot-arg anec_query=<ms>; 0: off).
 #include <IOKit/IOService.h>
 // RootDomain.h in this SDK uses these without declaring them
 typedef uint64_t IOPMDriverAssertionID;
@@ -82,6 +83,20 @@ static bool isEC(IOACPIPlatformDevice *d) {
     bool yes = id && d->compareName(id, &matched);
     OSSafeReleaseNULL(id);
     return yes;
+}
+
+/* The DSDT's OEM ID, from the platform's "ACPI Tables" (asus_firmware in asus_wmi.h) */
+static bool asusMachine(void) {
+    static int is = -1;
+    if (is < 0) {
+        IOService *platform = IOService::getPlatform();
+        OSObject *o = platform ? platform->copyProperty("ACPI Tables") : nullptr;
+        OSDictionary *tables = OSDynamicCast(OSDictionary, o);
+        OSData *dsdt = tables ? OSDynamicCast(OSData, tables->getObject("DSDT")) : nullptr;
+        is = dsdt && asus_firmware((const uint8_t *)dsdt->getBytesNoCopy(), dsdt->getLength());
+        OSSafeReleaseNULL(o);
+    }
+    return is == 1;
 }
 
 // ---------------------------------------------------------------- base: read the firmware again when it says so
@@ -170,9 +185,9 @@ class AnathemaEC : public IOService {
     void runQuery(uint8_t query) {
         char name[5];
         ec_query_method(query, name);
-        // F7: the firmware's _Q11 types LeftWin+P into the keyboard controller, which macOS takes for Cmd+P. Not run, the
+        // F7 on an ASUS laptop: the firmware's _Q11 types LeftWin+P into the keyboard controller, which macOS takes for Cmd+P. Not run, the
         // AirPlay key is sent instead (anahotkeys=0 runs it as before)
-        if (hk_ec_skips_aml(query) && hotKeysOn()) {
+        if (asusMachine() && hk_ec_skips_aml(query) && hotKeysOn()) {
             queries++;
             postHotKey(this, hk_from_ec_query(query));
             if (trace || seen[query] < 4) IOLog("AnathemaEC: event 0x%02x, %s not run (it types Win+P): AirPlay key sent\n", query, name);
@@ -217,10 +232,10 @@ class AnathemaEC : public IOService {
     void startQueries() {
         uint32_t ms = 0;
         bool given = PE_parse_boot_argn("anec_query", &ms, sizeof(ms));
-        queryPeriod = ec_query_period(given, ms);
+        queryPeriod = ec_query_period(given, ms, asusMachine());
         trace = 0;
         PE_parse_boot_argn("anec_trace", &trace, sizeof(trace));
-        if (!queryPeriod) { IOLog("AnathemaEC: events not queried (anec_query=0)\n"); return; }
+        if (!queryPeriod) { IOLog("AnathemaEC: events not queried (%s)\n", given ? "anec_query=0" : "not ASUS firmware: anec_query=<ms> turns it on"); return; }
         queryLoop = IOWorkLoop::workLoop();
         queryTimer = queryLoop ? IOTimerEventSource::timerEventSource(this, queryFired) : nullptr;
         if (!queryTimer || queryLoop->addEventSource(queryTimer) != kIOReturnSuccess) {
@@ -485,7 +500,7 @@ OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)
 // ---------------------------------------------------------------- ASUS WMI
 
 // The firmware queues a code and does Notify (ATKD, 0xFF); _WED (0xFF) hands the codes out. Not every machine that
-// matches PNP0C14 is one of these: WMNB must be there. Codes and calls: asus_wmi.h. What this does with them: the
+// matches PNP0C14 is one of these: the DSDT must be ASUS's and WMNB must be there. Codes and calls: asus_wmi.h. What this does with them: the
 // keyboard backlight keys move the backlight through DEVS (0..3); the others are logged, the first 32 on every boot and
 // all of them with boot-arg anasus_trace=1, so that the next ones to handle are known from a real run.
 class AnathemaASUSWMI : public AnathemaPolled {
@@ -548,7 +563,7 @@ class AnathemaASUSWMI : public AnathemaPolled {
 public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
-        if (!device || device->validateObject("WMNB") != kIOReturnSuccess || !AnathemaPolled::start(provider)) return false;
+        if (!device || !asusMachine() || device->validateObject("WMNB") != kIOReturnSuccess || !AnathemaPolled::start(provider)) return false;
         trace = logged = keys = 0;
         PE_parse_boot_argn("anasus_trace", &trace, sizeof(trace));
         // INIT: from now on the firmware queues its key codes (ATKP)

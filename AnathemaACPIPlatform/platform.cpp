@@ -656,10 +656,19 @@ void AnathemaPlatform::startHaltMark(void) {
 // 0x8, PMRD "sysPowerDownHandler message kIOMessageSystemPagingOff", then unmounts and the reset, and none of the platform's
 // shutdown lines). PMRD sends kIOMessageSystemPagingOff to its sleep/wake clients first thing in every shutdown, restart
 // included. So this marks at that message, and the loader's _halt_all_cpus hook then keeps the mark for a halt (reboot = 0)
-// and clears it for a restart (halt_flag in the loader).
+// and clears it for a restart (halt_flag in the loader), as haltRestart(kPERestartCPU) does.
 static IOReturn haltMarkInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
     if (type == kIOMessageSystemPagingOff) ((AnathemaPlatform *)target)->markHalt("kIOMessageSystemPagingOff");
     return kIOReturnSuccess;
+}
+
+// A restart must never leave the mark: kIOMessageSystemPagingOff sets it for a restart too, and if that restart then resets without
+// passing the loader's _halt_all_cpus hook, the next start would switch the machine off.
+void AnathemaPlatform::clearHalt(const char *why) {
+    if (!haltMark) return;
+    *haltMark = 0;
+    __asm__ volatile("wbinvd" ::: "memory");
+    kprintf("AnathemaACPI: shutdown mark cleared (%s)\n", why);
 }
 
 void AnathemaPlatform::markHalt(const char *why) {
@@ -683,6 +692,7 @@ int AnathemaPlatform::haltRestart(unsigned int type) {
     kprintf("AnathemaACPI: haltRestart(%u)\n", type);
     if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) markHalt("haltRestart");
     if (type == kPERestartCPU) {
+        clearHalt("haltRestart, restart");
         AcpiReset();
         out8(0xcf9, 0x06);
     } else if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {

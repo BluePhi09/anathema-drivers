@@ -187,6 +187,7 @@ public:
     volatile uint8_t *haltMark;   // the loader log area header, mapped (platform.cpp), NULL if the loader left it off
     void startHaltMark(void);
     void markHalt(const char *why);
+    void clearHalt(const char *why);
     void sleepMachine(void);      // S3 and back, on the boot CPU
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;

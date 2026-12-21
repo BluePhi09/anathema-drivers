@@ -72,9 +72,12 @@ int main() {
     ec_query_method(0x80, name); assert(!strcmp(name, "_Q80"));
     ec_query_method(0xff, name); assert(!strcmp(name, "_QFF"));
 
-    assert(ec_query_period(0, 0) == 100);       // no boot-arg
-    assert(ec_query_period(1, 0) == 0);         // anec_query=0: off
-    assert(ec_query_period(1, 1) == 10 && ec_query_period(1, 50) == 50 && ec_query_period(1, 99999) == 1000);
+    assert(ec_query_period(0, 0, 1) == 100);    // no boot-arg, ASUS firmware
+    assert(ec_query_period(0, 0, 0) == 0);      // no boot-arg, another maker's: off
+    for (int asus : {0, 1}) {
+        assert(ec_query_period(1, 0, asus) == 0);   // anec_query=0: off
+        assert(ec_query_period(1, 1, asus) == 10 && ec_query_period(1, 50, asus) == 50 && ec_query_period(1, 99999, asus) == 1000);
+    }
 
     {   // reads and writes of the address space, also when the controller is slow
         for (int latency : {0, 1, 3, 40, 150}) {

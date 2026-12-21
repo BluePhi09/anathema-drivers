@@ -72,9 +72,10 @@ static inline void ec_query_method(uint8_t query, char out[5]) {
     out[0] = '_'; out[1] = 'Q'; out[2] = hex[query >> 4]; out[3] = hex[query & 15]; out[4] = 0;
 }
 
-/* How often to look for events: boot-arg anec_query=<ms>, 0 turns it off, 10 at least, 1000 at most. */
-static inline uint32_t ec_query_period(int given, uint32_t ms) {
-    if (!given) return 100;
+/* How often to look for events: boot-arg anec_query=<ms>, 0 turns it off, 10 at least, 1000 at most. Without it every 100 ms on
+ * ASUS firmware, the only one this has run on, and not at all on another maker's until a log from such a laptop says it is safe. */
+static inline uint32_t ec_query_period(int given, uint32_t ms, int asus) {
+    if (!given) return asus ? 100 : 0;
     if (!ms) return 0;
     return ms < 10 ? 10 : ms > 1000 ? 1000 : ms;
 }
