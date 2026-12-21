@@ -70,8 +70,35 @@ but they change the early start, which has worked in every boot on this card. Ta
 Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only when m1guelkx has said yes and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
 `com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU.
 
-Next steps: the second GPU test (`nvc_gputest=3`: 3D clear, tiled copy, a full ring, two channels, larger copies, 100 repeats), then the fault test, then the user client
-with `tools/agpu-smoke.c`.
+### Prepared, not yet on the card
+
+**1. The kext that passed (`a5ccea33a663`), linked without the IOHIDFamily override.** Same kext, 45 bytes of the collection differ, the same three unresolved AMFI symbols as
+before. QEMU, two boots: login screen, the keyboard types and erases, a USB tablet moves the pointer. A relative USB mouse did not move the pointer, and it did not in the
+control boot with the override either, so that is not the relink, but **a normal mouse is not proven without the override**. IOHIDFamily asks the loader's AMFI stand-in for each
+program's entitlements; whether the loader on the real stick answers as the one in the test copy does is not known.
+
+**2. The second GPU test, build `f139e9364ada`** (README, "The GPU test"): `nvc_gputest=3`, and `nvc_gputest_fault=1` with it for the fault step. `4` runs it again after a boot
+that died in it. Linked with the override, as the collection that passed, so that one boot changes one thing.
+
+- **Host:** hostcheck, synccheck, accelcheck, clientcheck and gputestcheck pass. gputestcheck runs both tests as Turing and as Blackwell; in the second test
+  each of 241 RM calls refused and hung once, 26 power cuts, wrong data, refused methods. It also passes with the address and undefined-behaviour sanitizers.
+- **QEMU, faked card** (a private test variant of the same sources): all 11 steps pass with the fault step, then the login screen; a hard reset in round 10 to 19 of
+  the repeats and one at the bad read, each followed by a boot that skipped the test and named the step; a wrong pixel, a killed channel at the clear (Xid 13) and a
+  call that never returns in round 28 each stop the test, and the login screen still comes up. Its speeds mean nothing. Not run there: `nvc_gputest=4`, wrong data or
+  a hang in steps 5 to 8, a fault that RM never reports (host only).
+- **QEMU, this build with `nvc_gputest=3`:** login screen. No card, so no test ran.
+
+| Collection | Build id | SHA-256 |
+|---|---|---|
+| without the override | `a5ccea33a663` | `515cf9bca493c87a59186554f13a7dfed8e3fa83eebaef120ac78b17aa90cf4b` |
+| second GPU test | `f139e9364ada` (sources of commit `2795169`) | `97a40ad0385ebe8415b8d8b02fcb47da09a86d09fbb91cb9e5d74f57592c6971` |
+
+**3. Who can open the GPU interface** was read from the source: README, "Before anyone else runs it". Two things are open there and block any hand-out: a program can make the
+kernel use a freed channel (EXEC in one thread, CHANNEL_FREE in another; reproduced on the build machine), and nothing limits how much memory a program takes.
+[docs/patches/exec-channel-free.patch](docs/patches/exec-channel-free.patch) fixes the first one (`git apply` at the top of the repository). It is not in any build; applying it
+changes the build id, so it needs a new build, QEMU and a boot. `SAN=1 tools/clientcheck/run.sh NVC_WORK race` is its test.
+
+Next steps: those boots, then the user client on the card with `tools/agpu-smoke.c`.
 
 ## The display, in detail
 
