@@ -189,7 +189,12 @@ bool AnathemaPlatform::configure(IOService *) {
 }
 const char *AnathemaPlatform::deleteList(void) { return "()"; }
 const char *AnathemaPlatform::excludeList(void) { return "()"; }
-bool AnathemaPlatform::getMachineName(char *name, int max) { strlcpy(name, "Anathema1,1", max); return true; }
+// On x86 the kernel asks these two for hw.machine (uname -m) and hw.model (hw.product too). Homebrew, configure scripts
+// and installers take the architecture from hw.machine, so it has to be the architecture, as on an Intel Mac. Both
+// have to be here: IODTPlatformExpert takes the machine name from the device tree's "model" and the model name from its
+// "compatible", and ours is "ACPI" (this driver matches on it).
+bool AnathemaPlatform::getMachineName(char *name, int max) { strlcpy(name, "x86_64", max); return true; }
+bool AnathemaPlatform::getModelName(char *name, int max) { strlcpy(name, "Anathema1,1", max); return true; }
 
 // ---- device nubs ----
 

@@ -33,17 +33,20 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 - The loader (`crates/anathema-xboot/src/usbmap.rs`) picks the ports per xHCI at boot:
   - it reads the protocol caps and the ACPI `_UPC`/`_PLD` of the controller's port devices in the DSDT and SSDTs
-  - it drops ports that the tables plainly call non-connectable, and over 15 it drops in this order: ports with no ACPI
-    node, hidden ports, USB3, then USB2. It reads the tables without running them, so where a method has conditions or a
-    value is changed later it knows nothing and the port stays
-  - ports with a device on them at that moment go last, whatever the tables say: one of them can be the stick macOS starts from
+  - at most 15 ports: nothing changes. Over 15 it drops ports that the tables plainly call non-connectable, then
+    fills the 15 places with: ports with a device on them and the other half of their connector, every USB3 port, the
+    USB2 halves of USB3 connectors, other external USB2 ports, internal USB2 ports. A USB3 port macOS does not create
+    still takes a USB3 device's SuperSpeed link, so that device shows up nowhere. Details: [docs/usb-port-map.md](../../../docs/usb-port-map.md)
+  - it reads the tables without running them, so where a method has conditions or a value is changed later it knows
+    nothing and the port stays
   - it writes `IODeviceTree:/anathema-usb/xhci@B,D,F` with one `port@N` child per kept port. A port above 15 gets a
     `usb-port-location`, a free number from 1 to 15: its place in the location ID, which has four bits for it. Without
     one macOS says `createPort: failed to attach or start port 17`
 - This probe-only kext matches every xHCI (score 100000, before Apple's drivers start), sets the property when a
   node with the same `pci-location` exists, and never attaches.
 - Overrides on the stick's EFI partition:
-  - `\anathema\usbmap.txt` with lines like `00:14.0 1-6,9,16-21` (hex bus:dev.fn, 1-based xHCI port numbers)
+  - `\anathema\usbmap.txt` with lines like `00:14.0 1-6,9,16-21` or `8086:8c31 1-6=usb2,16-21=usb3` (hex
+    bus:dev.fn or vendor:device, 1-based xHCI port numbers, optional connector types)
   - `\anathema\no-usb-map` turns the map off
 - The loader logs its decisions (`usb map 00:14.0: ...`) to the screen, COM1 and `\anathema\boot.log`. On real
   hardware it also keeps a copy of the firmware's DSDT/SSDTs in `\anathema\firmware-acpi\`.
@@ -68,6 +71,23 @@ A port of OpenBSD's igc(4): one queue pair, one MSI-X vector, checksum offload, 
 A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vector), checksum offload,
 10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
 with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
+
+# AnathemaUSBConsole: the kernel log on a USB serial adapter
+
+For PCs without a COM port. With the boot-arg `anusbcon=1` it sends the kernel's message buffer from the start of the
+boot, then each new line, to the first FTDI or Silicon Labs CP210x adapter it finds. The adapter is set to 8N1, no
+flow control, 115200 baud or `anusbcon_baud=`. Without the boot-arg it leaves the adapter alone. Usage, wiring and
+the reading side are in [docs/usb-console.md](../../../docs/usb-console.md).
+
+- `usbser_proto.h`: the adapters' setup requests. The CP210x requests are as in OpenBSD's uslcom(4); the FTDI
+  divisor follows FTDI's AN232B-05.
+- `logtail.h`: follows xnu's `msgbufp` into a ring of its own, which the USB side drains. Text is dropped and
+  counted rather than making the kernel wait.
+- `test.cpp` checks both on the host: `c++ -std=c++17 -o t test.cpp && ./t`.
+- It cannot send the panic text (see the comment at the top of `AnathemaUSBConsole.cpp`).
+
+Build: `build.sh` (on Linux `portable/build.sh AnathemaUSBConsole`). It goes into the collection as an optional kext
+(asset `AnathemaUSBConsole.kext`, bundle id `net.summyt.anathema.usbconsole`).
 
 ## Building on Linux
 
@@ -134,3 +154,13 @@ ordinary app cannot load its own frameworks.
 - **This relaxes a security check.** `sysctl kern.anx_dyld_flags=0`, or the boot argument `anx_dyld_flags=0`, gives
   the old deny-all answer back (-1 is the policy above).
 - `70-stick-portable.sh` builds and links it when our kexts are built; `M27_AMFI_POLICY=0` leaves it out.
+- `quarantine.c` also registers the "Quarantine" policy (no Quarantine kext runs here), before xcp3's stand-in of
+  that name, which then gets EEXIST. It answers one call, 182: the audit token of the process with the pid and
+  pidversion asked for, which `responsibility_*` in libquarantine use for the process responsible for another.
+  xcp3's stand-in answered 0 without writing it, and tccd read uninitialised memory as that token
+  (`PID[1918988898]`) and failed every request. Calls 4, 5 and 6 are EINVAL; the rest return 0 and write nothing. **This
+  relaxes a security check**: TCC requests are decided again instead of all failing. `tests/run.sh` tests it on the
+  host.
+- `quarantine.c` answers with the responsible process's token: launchd's children are responsible for themselves (set
+  in `mpo_proc_notify_exec_complete`), their descendants inherit it in the kernel. Calls 4, 5 and 6 are refused.
+  Approximate: a spawn cannot disclaim its child; app extensions and XPC services are responsible for themselves.

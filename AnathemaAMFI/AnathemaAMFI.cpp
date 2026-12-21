@@ -1,4 +1,5 @@
-// AnathemaAMFI: starts the registration of policy.c's dyld launch policy once, when IOResources appears.
+// AnathemaAMFI: starts the registration of policy.c's dyld launch policy (and quarantine.c's Quarantine policy) once,
+// when IOResources appears.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 
