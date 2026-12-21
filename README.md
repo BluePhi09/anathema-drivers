@@ -191,20 +191,27 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   CodeDirectory of a listed slice contributes its cdhash (Security.framework and the kernel rank them differently).
 - m27aot copies the original's designated requirement (only type 3; other types are logged, not copied) into its
   signatures only for builds that make a trust cache (`M27AOT_KEEP_REQS=1`, set by `r273/pipeline/config.sh` for
-  `INSTALL=host` with `M27_TRUST_CACHE=1`): without the list our ad-hoc code could not satisfy it. The CodeDirectory
+  Linux builds with `M27_TRUST_CACHE=1`, and always by `anathema-core`): without the list our ad-hoc code could not satisfy it. The CodeDirectory
   platform byte (27) is always copied; it feeds only `platform N` requirements and reporting.
 - Where the list comes from: `r273/pipeline/81-install-host.sh` runs `anathema-media m27-trust-cache` on the finished
   tree, after `m27-apply` and before `apfs-mkfs`, and writes `$WORK/trustcache.bin` (stamped with the new volume's UUID)
   and `$WORK/trustcache.tsv` (per slice: path, class or the reason it is out, cdhashes). The walk is sorted, so the same
   tree and UUID give the same bytes.
-- How it gets into the kext collection (D6): step 70 passes the file to `build.sh` as `ANX_TRUST_CACHE`, which writes
+  `INSTALL=guest`: step 83 reads the volume the install guest wrote. The graphical installer and every other
+  `anathema-core` build make it from the tree the volume is written from (`trustcache.bin` in the build folder); our own
+  companion app is translated too but stays out.
+- How it gets into the kext collection on those: AnathemaAMFI is built with room for 16384 programs and nothing in it
+  (`tc_data.c`: a 16-byte mark, the room, the length 0), and `trustcache::embed` writes the list there, before the
+  kext is linked (`anathema-core`) or into the finished collection (step 83). No list, a bad one, or a kext without the
+  room: a warning in the build log, `AnathemaAMFI: no trust cache (...)` in the kernel log, and nothing is marked.
+- How it gets into the kext collection on the host install (D6): step 70 passes the file to `build.sh` as `ANX_TRUST_CACHE`, which writes
   it into `tc_data.c` as a const array, so it is compiled into AnathemaAMFI's `__TEXT,__const` and linked into the
   collection with the kext: as protected as kernel code, and with no separate file to edit between boots. Step 70
   refuses a list whose UUID is not the boot-uuid's (`anathema-media trust-cache-info`), and after `kcbuild` checks
   that the collection holds the file's bytes exactly once. Changing a listed binary later (m27-apply without rebuilding
   the stick) makes it untrusted: fail closed. There is no way to add entries at run time.
 - At start (`trustcache.c`) the kext checks magic, version, size, order and the SHA-256 trailer before the policy is
-  registered; any fault rejects the whole table (log: `rejected trust cache (...)`, every query answers 0). The format
+  registered; any fault rejects the whole table (log: `no trust cache (...)`, every query answers 0, nothing is marked). The format
   is in `crates/anathema-media/src/trustcache.rs`.
 - Call 0x5f: copy in the caller's 24-byte block (+0 hash address, +8 hash length, +16 result), length outside 20..64
   is EINVAL, unreadable memory is EFAULT, else look up the first 20 bytes and write 1 or 0 as a 64-bit result; return 0.

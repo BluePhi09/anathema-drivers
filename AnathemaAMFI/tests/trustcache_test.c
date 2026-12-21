@@ -304,11 +304,38 @@ static int test_file(int argc, char **argv) {
     return 0;
 }
 
+/* the kext's slot: empty, with a list, and sizes that do not fit. Nothing is marked unless the list is good. */
+static void test_slot(void) {
+    static uint8_t slot[ANX_TC_SLOT_HEADER + 4096];
+    size_t len;
+    uint8_t *b = table((const uint8_t (*)[20])H, 9, &len);
+    struct anx_tc t;
+    uint32_t room = 4096, n = (uint32_t)len, big = 4097, fl = 0;
+    memcpy(slot + 16, &room, 4);
+    assert(anx_tc_load_slot(&t, slot, sizeof slot) == ANX_TC_ABSENT && t.count == 0);
+    assert(!anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[0], &fl) && fl == 0);
+    memcpy(slot + 20, &n, 4);
+    memcpy(slot + ANX_TC_SLOT_HEADER, b, len);
+    assert(anx_tc_load_slot(&t, slot, sizeof slot) == ANX_TC_OK && t.count == 9 && anx_tc_contains(&t, H[0]));
+    slot[ANX_TC_SLOT_HEADER + 40] ^= 1;
+    assert(anx_tc_load_slot(&t, slot, sizeof slot) != ANX_TC_OK && t.count == 0 && !anx_tc_contains(&t, H[0]));
+    assert(!anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[0], &fl) && fl == 0);
+    slot[ANX_TC_SLOT_HEADER + 40] ^= 1;
+    memcpy(slot + 20, &big, 4);
+    assert(anx_tc_load_slot(&t, slot, sizeof slot) == ANX_TC_SLOT && t.count == 0);
+    memcpy(slot + 20, &n, 4);
+    assert(anx_tc_load_slot(&t, slot, sizeof slot - 1) == ANX_TC_SLOT && t.count == 0);
+    assert(anx_tc_load_slot(&t, slot, 10) == ANX_TC_SLOT && t.count == 0);
+    assert(anx_tc_load_slot(&t, 0, 0) == ANX_TC_SLOT && t.count == 0);
+    free(b);
+}
+
 int main(int argc, char **argv) {
     make_hashes();
     test_sha256();
     test_load_and_lookup();
     test_call95();
+    test_slot();
     test_platform_on();
     test_platform_mark();
     if (argc > 1) return test_file(argc, argv);

@@ -77,9 +77,10 @@ static int anx_dyld_flags = -1;
 SYSCTL_INT(_kern, OID_AUTO, anx_dyld_flags, CTLFLAG_RW | CTLFLAG_LOCKED, &anx_dyld_flags, 0, "dyld policy answer, -1 = by program");
 extern boolean_t PE_parse_boot_argn(const char *arg, void *ptr, int size);
 
-/* the build-time trust cache: tc_data.c holds the file's bytes (or none), checked once at start */
-extern const unsigned char anx_tc_blob[];
-extern const unsigned int anx_tc_blob_len;
+/* the build-time trust cache: tc_data.c (build.sh) holds the list, or room for the installer to put one in; checked
+ * once at start */
+extern const unsigned char anx_tc_slot[];
+extern const unsigned int anx_tc_slot_size;
 static struct anx_tc anx_tc;
 static int anx_tc_entries, anx_tc_status_code;
 static char anx_tc_uuid[37];
@@ -96,7 +97,7 @@ static int anx_copyout(const void *k, uint64_t u, size_t n, void *ctx) { return 
 static void anx_tc_init(void) {
     static const char hx[] = "0123456789ABCDEF";
     int i, j = 0;
-    anx_tc_load(&anx_tc, anx_tc_blob, anx_tc_blob_len);
+    anx_tc_load_slot(&anx_tc, anx_tc_slot, anx_tc_slot_size);
     anx_tc_entries = (int)anx_tc.count;
     anx_tc_status_code = anx_tc.status;
     for (i = 0; i < 16; i++) {
@@ -107,8 +108,8 @@ static void anx_tc_init(void) {
     anx_tc_uuid[j] = 0;
     if (anx_tc.status == ANX_TC_OK)
         printf("AnathemaAMFI: trust cache: %u entries, build %s\n", anx_tc.count, anx_tc_uuid);
-    else /* fail closed: no entries, call 0x5f answers 0 for everything */
-        printf("AnathemaAMFI: rejected trust cache (%s, %u bytes): no entries\n", anx_tc_reason(anx_tc.status), anx_tc_blob_len);
+    else /* fail closed: no entries, call 0x5f answers 0 for everything and no program is marked */
+        printf("AnathemaAMFI: no trust cache (%s): no program is marked platform\n", anx_tc_reason(anx_tc.status));
 }
 
 static int anx_trust_cache_query(struct proc *p, user_addr_t arg) {

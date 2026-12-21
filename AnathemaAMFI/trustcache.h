@@ -35,6 +35,7 @@ enum anx_tc_status {
     ANX_TC_SIZE,       /* size does not match the entry count */
     ANX_TC_CHECKSUM,   /* trailer SHA-256 differs */
     ANX_TC_ORDER,      /* not strictly ascending (unsorted or a duplicate) */
+    ANX_TC_SLOT,       /* the slot's sizes do not fit each other */
 };
 
 struct anx_tc {
@@ -48,6 +49,11 @@ const char *anx_tc_reason(int status);
 
 /* Check `blob` and point `t` at its entries. Returns the status; on anything but ANX_TC_OK, t->count is 0. */
 int anx_tc_load(struct anx_tc *t, const uint8_t *blob, size_t len);
+
+/* The same for the kext's slot: 16 bytes mark, room u32, length u32, then `room` bytes that start with the list. The
+ * installer writes the list and its length into the built kext (trustcache::embed in crates/anathema-media). */
+#define ANX_TC_SLOT_HEADER 24
+int anx_tc_load_slot(struct anx_tc *t, const uint8_t *slot, size_t size);
 
 /* 1 if `cdhash` (20 bytes) is in the table, else 0 (binary search) */
 int anx_tc_contains(const struct anx_tc *t, const uint8_t *cdhash);

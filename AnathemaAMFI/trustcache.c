@@ -84,6 +84,7 @@ const char *anx_tc_reason(int s) {
     case ANX_TC_SIZE: return "size does not match the entry count";
     case ANX_TC_CHECKSUM: return "checksum does not match";
     case ANX_TC_ORDER: return "entries not sorted or duplicated";
+    case ANX_TC_SLOT: return "its size does not fit the room for it";
     }
     return "?";
 }
@@ -119,6 +120,15 @@ int anx_tc_load(struct anx_tc *t, const uint8_t *b, size_t len) {
     t->count = n;
     t->status = ANX_TC_OK;
     return ANX_TC_OK;
+}
+
+int anx_tc_load_slot(struct anx_tc *t, const uint8_t *slot, size_t size) {
+    uint32_t len;
+    int s = anx_tc_load(t, 0, 0);
+    if (!slot || size < ANX_TC_SLOT_HEADER || rd_le32(slot + 16) != size - ANX_TC_SLOT_HEADER) return fail(t, ANX_TC_SLOT);
+    len = rd_le32(slot + 20);
+    if (len > size - ANX_TC_SLOT_HEADER) return fail(t, ANX_TC_SLOT);
+    return len ? anx_tc_load(t, slot + ANX_TC_SLOT_HEADER, len) : s;
 }
 
 int anx_tc_flags(const struct anx_tc *t, const uint8_t *h) {
