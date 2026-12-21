@@ -419,17 +419,22 @@ static uint32_t wrongAt(const struct bo *b, uint32_t at, uint64_t bytes, uint32_
 
 /* what a second program does to this one's memory, if anything: both copy at the same addresses at the same time, and the
  * other one's turn can come between the write and the read */
+static __thread uint32_t roundErr[3];   /* the last round that failed: which copy (1, 2), its exec's and its wait's error */
 static int round_(const struct bo *sys, int32_t ch, uint32_t s, uint32_t seed, uint32_t *bad)
 {
-    uint32_t r, r2;
+    uint32_t r, r2, k = 1;
     fill(sys, 65536, seed);
     copy(SYS_VA, VID_VA, 65536);
     r = run(ch, s, &r2);
-    if (r || r2) return 0;
-    copy(VID_VA, SYS_VA + SYS2, 65536);
-    r = run(ch, s, &r2);
-    *bad += wrongAt(sys, SYS2, 65536, seed);
-    return !r && !r2;
+    if (!r && !r2) {
+        k = 2;
+        copy(VID_VA, SYS_VA + SYS2, 65536);
+        r = run(ch, s, &r2);
+        *bad += wrongAt(sys, SYS2, 65536, seed);
+    }
+    if (!r && !r2) return 1;
+    roundErr[0] = k; roundErr[1] = r; roundErr[2] = r2;
+    return 0;
 }
 
 /* n buffers of 2 MiB of video memory: fill them with MARK, or count the words that still have it. Returns 0 or the error. */
@@ -642,7 +647,8 @@ static int engines(const struct bo *sys, int32_t *chan, uint32_t s, uint32_t k3d
                 if (go) go = round_(sys, ch, s, 0x20000000 + i, &bad); else usleep(1000);
                 late = mach_absolute_time() - t > 60 * SEC;
             }
-            step(go && !bad && !rc, names[7], "the other ended with %d%s, %u rounds here meanwhile, wrong words %u", rc, late ? " (still running after 60 s)" : "", i, bad);
+            step(go && !bad && !rc, names[7], "the other ended with %d%s, %u rounds here meanwhile, wrong words %u, failed copy %u: exec 0x%x, wait 0x%x", rc,
+                 late ? " (still running after 60 s)" : "", i, bad, roundErr[0], roundErr[1], roundErr[2]);
         }
     }
     if (WANT(8)) {  /* after the other program left its marks in 16 MiB without giving it back, and this one in 16 MiB more */
