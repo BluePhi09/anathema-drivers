@@ -1,5 +1,5 @@
-// AnathemaAMFI: starts the registration of policy.c's dyld launch policy (and quarantine.c's Quarantine policy) once,
-// when IOResources appears.
+// AnathemaAMFI: starts the registration of policy.c's dyld launch policy once, when IOResources appears. (Its
+// Quarantine stand-in is gone: Apple's own Quarantine.kext runs on AnathemaSandbox.)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 
