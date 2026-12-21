@@ -102,10 +102,14 @@ static unsigned int anx_handle;
 extern kern_return_t kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out);
 extern void thread_deallocate(thread_t t);
 
+extern void anx_qtn_register(void);
+
 static void anx_register_thread(void *arg, int wr) {
     int e = mac_policy_register(&anx_conf, &anx_handle, 0);
     printf("AnathemaAMFI: dyld policy \"AMFI\" %s (%d): relaxes the deny-all a missing AMFI gives\n",
            e ? "not registered" : "registered", e);
+    /* quarantine.c's policy, on this thread for the same reason */
+    anx_qtn_register();
 }
 
 int anx_amfi_register(void) {
