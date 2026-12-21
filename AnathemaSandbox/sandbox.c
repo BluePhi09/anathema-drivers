@@ -268,7 +268,9 @@ static int anx_container_path(struct proc *p, user_addr_t arg) {
     lck_mtx_unlock(anx_Pl);
     if (e) {
         size_t at = anx_strlcpy(args, "pid ", sizeof args);
-        anx_fmt_i(args + at, sizeof args - at, (int)r.pid);
+        at += anx_fmt_i(args + at, sizeof args - at, (int)r.pid);
+        at = anx_cat(args, sizeof args, at, " size word ");
+        anx_fmt_x(args + at, sizeof args - at, r.size);
         anx_sys_note(4, 2, "container_path_copy", args, e, 0);
     }
     return e;
