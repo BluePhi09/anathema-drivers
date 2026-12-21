@@ -25,8 +25,8 @@ to NVClean's owner for review with the later PRs (GPU interface, display pipe, M
 
 # Values the GPU path uses on Turing, and their public source
 
-Checked on 21 December 2026. No channel had run on a Turing card then: this table says that NVIDIA publishes these values, not
-that they work here. Paths are in open-gpu-kernel-modules 620.70.06 unless another project is named. Short names:
+Checked on 21 December 2026, before the first channel ran on a Turing card. On the same day a GTX 1650 passed `nvc_gputest=1` with them (one boot);
+the 3D and tiled methods had not run then. Paths are in open-gpu-kernel-modules 620.70.06 unless another project is named. Short names:
 `class/` = `src/common/sdk/nvidia/inc/class/`, `tu102/` = `src/common/inc/swref/published/turing/tu102/`,
 `kernel/` = `src/nvidia/src/kernel/`.
 

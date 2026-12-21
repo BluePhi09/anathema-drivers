@@ -13,16 +13,18 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 |---|---|---|
 | `8487728b4d03` | the one that added this file | desktop, 18 December 2026 |
 | `adcb408f3ee3` | `ee655af` | desktop, 20 December |
-| `01723934c806` | `2e0c968`, `agent/nvclean-turing` | desktop, lit at 7.9 s; the test PC's normal build since |
+| `01723934c806` | `2e0c968`, `agent/nvclean-turing` | desktop, lit at 7.9 s; the test PC's normal build since. Linked again without the `lifs` shim: lit at 7.805 s |
+| `a5ccea33a663` | `1be76ca`, this branch | desktop, and **the first GPU work on a Turing card**: `nvc_gputest=1` passed 9 of 9 steps, 21 December (below) |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
-**No GPU channel, copy, compute or 3D work has ever run on a Turing card.** This branch, `agent/nvclean-turing-gpu`, is made to try that: see the
-next section.
+**A channel, a semaphore, copies and a compute program have run on the GTX 1650, each with its data checked, in one boot.** 3D, tiled copies, a full ring, several
+channels, the user client and the fault path have not run on a Turing card.
 
 ## This branch: the first GPU work on Turing (21 December 2026)
 
 It is `agent/nvclean` (`e443c6ee`, with PR #334) + `agent/nvclean-turing` (`2e0c968`) + destinal's `agent/nvclean-sysmem-maps` (`d32b65a3`) and his
-test fix `c71ba0bf`. **Nothing of it has run on a card.** It merges into `agent/nvclean` only after a boot on m1guelkx's card and their OK.
+test fix `c71ba0bf`. Build `a5ccea33a663` of it has had one boot on the GTX 1650, with the GPU test. destinal is preparing one PR to `main` that includes this branch;
+nobody merges it on their own.
 
 New here:
 
@@ -57,17 +59,19 @@ Results for build `a5ccea33a663` (the sources of commit `1be76ca`; later commits
   opening before, during and after the start, an open that gives up waiting, a panic on the new surface.
 - **Not run on this branch:** 60 Hz, 1 and 12 threads, slow and full disk (they passed on `01723934c806`); a GPU test file that cannot be written and
   `nvc_gputest=2` were tried on the host only.
-- **Card:** not booted yet.
+- **Card (GTX 1650, 21 December, one boot):** `RESULT PASS`, 9 of 9 steps, compute class 0xC5C0, copy class 0xC5B5, doorbell 0xBB0090; the desktop stayed fine.
+
+The FAT32 stick did not mount by itself in macOS, although the collection was linked without the `lifs` shim. Its first partition has the EFI type, which macOS does not
+normally mount on its own. `diskutil mount` has not been tried, so whether the relink fixed mounting is still open on the PC.
 
 Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
 but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
 
-Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only after the GPU test has booted on the card, m1guelkx has
-said yes, and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
+Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only when m1guelkx has said yes and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
 `com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU.
 
-Next steps: boot it on the card; if the test passes, run it a few more times, then `tools/agpu-smoke.c` (3D clear, two channels, two programs),
-the fault test last.
+Next steps: the second GPU test (`nvc_gputest=3`: 3D clear, tiled copy, a full ring, two channels, larger copies, 100 repeats), then the fault test, then the user client
+with `tools/agpu-smoke.c`.
 
 ## The display, in detail
 

@@ -5,8 +5,8 @@ Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). GPU work (channels, copy, compute)
-has never run on a Turing card; `nvc_gputest=1` is there to try it.** See
+**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). A channel, copies and a
+compute program have run on it in one boot, by the driver's own test (`nvc_gputest=1`).** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 On Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test passed ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)).
 
@@ -16,7 +16,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; GPU user client: never run |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channel, copy and compute: one boot, by the driver's own test; GPU user client: never run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
@@ -24,7 +24,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 **No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
 release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
-starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card: everything said about it here comes from the model.
+starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card; the backend under it has, once, in the driver's own test (build a5ccea33a663).
 That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
 have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
@@ -205,3 +205,12 @@ stays allocated until the restart. If the PC went down in the test, the next boo
 and does not run it; `nvc_gputest=2` does.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.
+
+## Authors
+
+- **m1guelkx**: original author. Wrote the first driver: NVIDIA's resource manager and modesetting core on macOS, the display on Turing, the record and the panic
+  screen; later the start order, the history, the driver's own GPU tests and the Turing compute program. Runs every test on the GTX 1650.
+- **destinal**: Blackwell support, the mock device (`nvc_mock`), the GPU interface (`AnathemaGPU`) with its backend, sync objects, smoke test and host model, and the tests on
+  the RTX 5060 Ti. Also display and Metal work for NVClean on separate branches, which this branch does not contain.
+
+`git log` has the details. NVIDIA's open kernel modules, Mesa and the other projects used are named in the repository's [THIRD_PARTY.md](../../../../THIRD_PARTY.md).
