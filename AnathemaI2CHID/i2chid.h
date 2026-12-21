@@ -129,7 +129,15 @@ static inline uint8_t crs_i2c_address(const uint8_t *crs, size_t len) {
             size = 1 + (size_t)(tag & 7);
         }
         if (i + size > len || (tag >> 3) == 0x0f) break;
-        if (tag == 0x8e && size >= 18 && crs[i + 5] == 1) return (uint8_t)(le16(crs + i + 16) & 0x7f);
+        if (tag == 0x8e && size >= 6 && crs[i + 5] == 1) {
+            // ACPI I2cSerialBus: dw_init only supports 7-bit addressing.
+            // Never mask a 10-bit address into a different device on this bus.
+            if (size < 18 || (crs[i + 7] & 1)) return 0;
+            size_t data = le16(crs + i + 10);
+            if (data < 6 || data > size - 12) return 0;
+            uint16_t address = le16(crs + i + 16);
+            return address <= 0x7f ? (uint8_t)address : 0;
+        }
         i += size;
     }
     return 0;
