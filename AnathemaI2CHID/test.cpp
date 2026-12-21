@@ -98,5 +98,29 @@ int main() {
     assert(crs_i2c_address(crs, sizeof(crs)) == 0x2c);
     assert(crs_memory32(crs, sizeof(crs)) == 0xfedc2000);
     assert(!crs_i2c_address(crs, 12));
+
+    // The controller is 7-bit only. A 10-bit device must not alias a
+    // different device at the low seven bits of its firmware address.
+    uint8_t *bus = crs + 12;
+    for (size_t len = 0; len < 18; ++len) assert(!crs_i2c_address(bus, len));
+    bus[7] = 1;
+    assert(!crs_i2c_address(bus, 18)); // 10-bit mode even at address 0x02c
+    bus[17] = 1;
+    assert(!crs_i2c_address(bus, 18)); // 0x12c is not 0x2c
+    bus[7] = 0;
+    assert(!crs_i2c_address(bus, 18)); // high byte in 7-bit mode
+    bus[17] = 0;
+    bus[16] = 0xac;
+    assert(!crs_i2c_address(bus, 18)); // bit 7 in 7-bit mode
+    bus[16] = 0x2c;
+    bus[10] = 5;
+    assert(!crs_i2c_address(bus, 18)); // address straddles the type data
+    bus[10] = 7;
+    assert(!crs_i2c_address(bus, 18)); // type data exceeds this descriptor
+    bus[10] = 6;
+    assert(crs_i2c_address(bus, 18) == 0x2c);
+    const uint8_t vendor[] = {0x8e, 19, 0, 2, 0, 1, 0, 0, 0, 1, 7, 0,
+                              0x80, 0x1a, 0x06, 0, 0x15, 0, 0xaa, 'I', '2', 0, 0x79, 0};
+    assert(crs_i2c_address(vendor, sizeof(vendor)) == 0x15);
     puts("i2chid: ok");
 }
