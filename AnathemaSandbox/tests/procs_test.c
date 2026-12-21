@@ -8,7 +8,6 @@ static void *anx_mem_alloc(size_t n) { live++; return calloc(1, n); }
 static void anx_mem_free(void *p, size_t n) { (void)n; live--; free(p); }
 #include "../procs.h"
 #include "../calls.h"
-static int in(uint64_t u, void *k, unsigned long n) { memcpy(k, (void *)(uintptr_t)u, n); return 0; }
 static int out(const void *k, uint64_t u, unsigned long n) { memcpy((void *)(uintptr_t)u, k, n); return 0; }
 
 int main(void) {
@@ -28,12 +27,11 @@ int main(void) {
     p = anx_proc_get(&t, 100 + ANX_PROC_BUCKETS);
     assert(p && p->pid == 9 && p->ctr && !strcmp(p->ctr->path, path) && p->ctr->refs == 1);
     char buf[64];
-    uint64_t size = sizeof buf;
-    struct anx_call4 r = { 9, 0, (uintptr_t)buf, (uintptr_t)&size, 0 };
+    struct anx_call4 r = { 9, 0, (uintptr_t)buf, strlen(path) + 1, 0 };
     assert(sizeof r == 0x28 && sizeof(struct anx_call66) == 0x18);
-    assert(!anx_call4_answer(&r, p->ctr->path, p->ctr->len, in, out) && !strcmp(buf, path) && size == strlen(path) + 1);
-    size = strlen(path), buf[0] = 'x';
-    assert(anx_call4_answer(&r, p->ctr->path, p->ctr->len, in, out) == ANX_ENAMETOOLONG && buf[0] == 'x');
+    assert(!anx_call4_answer(&r, p->ctr->path, p->ctr->len, out) && !strcmp(buf, path));
+    r.size = strlen(path), buf[0] = 'x';
+    assert(anx_call4_answer(&r, p->ctr->path, p->ctr->len, out) == ANX_ENAMETOOLONG && buf[0] == 'x');
     anx_proc_del(&t, 100 + ANX_PROC_BUCKETS);
     anx_proc_del(&t, 100);
     assert(!t.count && !live);

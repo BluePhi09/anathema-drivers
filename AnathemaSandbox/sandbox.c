@@ -262,14 +262,14 @@ static int anx_container_path(struct proc *p, user_addr_t arg) {
     lck_mtx_unlock(anx_Pl);
     proc_rele(q);
     if (!c) return ANX_ENOTSUP;
-    e = anx_call4_answer(&r, c->path, c->len, copyin, copyout);
+    e = anx_call4_answer(&r, c->path, c->len, copyout);
     lck_mtx_lock(anx_Pl);
     anx_ctr_drop(c);
     lck_mtx_unlock(anx_Pl);
     if (e) {
         size_t at = anx_strlcpy(args, "pid ", sizeof args);
         at += anx_fmt_i(args + at, sizeof args - at, (int)r.pid);
-        at = anx_cat(args, sizeof args, at, " size word ");
+        at = anx_cat(args, sizeof args, at, " room ");
         anx_fmt_x(args + at, sizeof args - at, r.size);
         anx_sys_note(4, 2, "container_path_copy", args, e, 0);
     }
