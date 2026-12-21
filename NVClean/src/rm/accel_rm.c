@@ -67,13 +67,17 @@ static void chanState(OBJGPU *pGpu, KernelChannel *pKernelChannel, NvBool bRamfc
     s->runlist = kchannelGetRunlistId(pKernelChannel);
     for (i = 0; i < 2; i++) s->time[i] = GPU_REG_RD32(pGpu, GPU_GET_VREG_OFFSET(pGpu, NV_VIRTUAL_FUNCTION_TIME_0));
     for (i = 0; i < 6; i++) s->fault[i] = GPU_REG_RD32(pGpu, 0xB83080 + i * 4);
-    if (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, s->runlist,
+    /* The channel RAM and the runlist registers per runlist came with Ampere (kfifoIsPerRunlistChramSupportedInHw). On
+     * Turing RM's table has no address for them, and the offsets would be other registers: left at 0 there. */
+    if (kfifoIsPerRunlistChramEnabled(pKernelFifo) &&
+        kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, s->runlist,
                                  ENGINE_INFO_TYPE_CHRAM_PRI_BASE, &s->chram_at) == NV_OK)
     {
         s->chram_at += NV_CHRAM_CHANNEL(s->chid);
         s->chram = GPU_REG_RD32(pGpu, s->chram_at);
     }
-    if (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, s->runlist,
+    if (kfifoIsPerRunlistChramEnabled(pKernelFifo) &&
+        kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, s->runlist,
                                  ENGINE_INFO_TYPE_RUNLIST_PRI_BASE, &s->runlist_at) == NV_OK)
         s->preempt = GPU_REG_RD32(pGpu, s->runlist_at + NV_RUNLIST_PREEMPT);
 
