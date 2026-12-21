@@ -62,6 +62,10 @@ Results for build `a5ccea33a663` (the sources of commit `1be76ca`; later commits
 Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
 but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
 
+Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only after the GPU test has booted on the card, m1guelkx has
+said yes, and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
+`com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU.
+
 Next steps: boot it on the card; if the test passes, run it a few more times, then `tools/agpu-smoke.c` (3D clear, two channels, two programs),
 the fault test last.
 
