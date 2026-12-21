@@ -11,7 +11,8 @@
  *    ENOTSUP as there (spec/05 Q5), every other number 0;
  *  - security.mac.sandbox.sentinel holds the same string.
  * Containers are real (spec/10): a process that entered a sandbox stays recorded with its fork children until it exits
- * (procs.h), call 66 gives it a container path (containermanagerd only: com.apple.private.security.container-manager),
+ * (procs.h); its container path comes with the profile in call 0 (from secinitd, through libsecinit) or from call 66
+ * (containermanagerd only: com.apple.private.security.container-manager);
  * call 4 reads the path back (root, the same user, or com.apple.private.sandbox.container-query.all-users; ENOTSUP when
  * there is none) and call 67 tells a process whether it has one. The container is not a wall yet: without the profile
  * evaluator nothing stops a process from reaching files outside it.
@@ -273,6 +274,20 @@ static int anx_container_path(struct proc *p, user_addr_t arg) {
     return e;
 }
 
+/* Gives process q its container unless it has one: 0, EEXIST or ENOMEM. */
+static int anx_give_container(struct proc *q, const char *path) {
+    struct anx_ctr *c = 0;
+    int e = 0;
+    lck_mtx_lock(anx_Pl);
+    /* a process with an embedded profile is sandboxed from exec on and gets its entry here */
+    struct anx_proc *ent = anx_proc_add(&anx_P, proc_uniqueid(q), proc_pid(q));
+    if (ent && ent->ctr) e = EEXIST;
+    else if (!ent || !(c = anx_ctr_new(path, (uint32_t)strlen(path)))) e = ENOMEM;
+    else ent->ctr = c;
+    lck_mtx_unlock(anx_Pl);
+    return e;
+}
+
 /* call 66: gives a sandboxed process its container, once (spec/10) */
 static int anx_set_container(struct proc *p, user_addr_t arg) {
     struct anx_call66 r;
@@ -293,20 +308,33 @@ static int anx_set_container(struct proc *p, user_addr_t arg) {
     else e = copyinstr(r.path, path, ANX_CTR_PATH_MAX, &done);
     const char *why = "";
     if (!e && !anx_sbx_is_sandboxed(q)) e = ANX_ENOTSUP, why = " (not sandboxed)";
-    if (!e) {
-        struct anx_ctr *c = 0;
-        lck_mtx_lock(anx_Pl);
-        /* a process with an embedded profile is sandboxed from exec on and gets its entry here */
-        struct anx_proc *ent = anx_proc_add(&anx_P, proc_uniqueid(q), proc_pid(q));
-        if (ent && ent->ctr) e = ANX_ENOTSUP, why = " (container already set)";
-        else if (!ent || !(c = anx_ctr_new(path, (uint32_t)strlen(path)))) e = ENOMEM;
-        else ent->ctr = c;
-        lck_mtx_unlock(anx_Pl);
-    }
+    if (!e && (e = anx_give_container(q, path)) == EEXIST) e = ANX_ENOTSUP, why = " (container already set)";
     printf("AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
     kprintf("AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
     if (path) IOFreeData(path, ANX_CTR_PATH_MAX);
     proc_rele(q);
+    return e;
+}
+
+/* Call 0's second half: the container path libsecinit got from secinitd and its length with the NUL (seen in every
+ * call 0 of an app-sandboxed process on 27.3; NULL and 0 for a profile without a container). The process names it
+ * itself, so it says where the process's files are, not what it may reach. The first container stays. */
+static int anx_profile_container(struct proc *p, user_addr_t upath, uint64_t len, int new) {
+    if (!upath || !len) return 0;
+    if (len > ANX_CTR_PATH_MAX) return EINVAL;
+    char *path = IOMallocZeroData_external(ANX_CTR_PATH_MAX + 1);
+    if (!path) return ENOMEM;
+    int e = copyin(upath, path, len), r = 0;
+    if (!e && path[0] != '/') {
+        anx_sys_note(0, 2, "profile_container", "not an absolute path", 0, "ignored");
+    } else if (!e && (r = anx_give_container(p, path)) != EEXIST) {
+        e = r;
+    }
+    if (e || r || !new) {
+        printf("AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
+        kprintf("AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
+    }
+    IOFreeData(path, ANX_CTR_PATH_MAX + 1);
     return e;
 }
 
@@ -346,10 +374,7 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         if (!call) {
             at = anx_cat(args, sizeof args, at, ", bytes ");
             at += anx_fmt_i(args + at, sizeof args - at, r[1]);
-            for (int i = 2; i < 4; i++) {
-                at = anx_cat(args, sizeof args, at, " ");
-                at += anx_fmt_x(args + at, sizeof args - at, r[i]);
-            }
+            if ((e = anx_profile_container(p, r[2], r[3], new))) return e;
         }
         anx_sys_note(call, new, call ? "set_builtin_profile" : "set_profile", args, 0, "0 (profile not applied)");
         return 0;
