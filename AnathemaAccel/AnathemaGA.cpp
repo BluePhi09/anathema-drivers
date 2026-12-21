@@ -9,6 +9,8 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -509,6 +511,7 @@ static const OSSymbol *gFlushSym;   // "AnathemaFBFlush", made on first use (no 
 // surface, through the processor; one wrong pixel or one failure and the processor copies every frame again.
 static IOService *gPresenter;
 static bool gPresentOff;
+static volatile bool gQuiescing;
 static uint32_t gPresented;
 static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uint32_t w, uint32_t h, uint32_t bpr)
 {
@@ -894,6 +897,7 @@ static void dp_summary(uint64_t t3)
 }
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
+	if (gQuiescing) return kIOReturnSuccess;
 	static int calls;
 	bool log = calls++ < 6;
 	gPerfAt = mach_absolute_time();
@@ -931,19 +935,6 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
 		return kIOReturnSuccess;
 	}
-	uint64_t t0 = mach_absolute_time();
-	IOMemoryMap *map = md->map();
-	if (!map)
-		return kIOReturnSuccess;
-	if (off >= map->getLength()) {
-		map->release();
-		return kIOReturnSuccess;
-	}
-	uint64_t t1 = mach_absolute_time();
-	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
-	uint64_t srcLen = map->getLength();
-	uint32_t rows = h < sc->height ? h : sc->height;
-	uint32_t px = w < sc->width ? w : sc->width;
 	// the surface's pixels as the framebuffer's 32-bit xRGB: 8-bit BGRA copies as it is; 10-bit ARGB2101010
 	// ('l10r', 'w30r': CoreDisplay's BGR10A2 surfaces) keeps the top 8 bits of each channel; anything else (half
 	// float 'RGhA', 8- or 16-bit formats) is not shown rather than shown wrong
@@ -957,15 +948,49 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 			IOLog("anathema-dp: surface format %08x (%u bytes/pixel) is not shown on this %u-byte framebuffer\n",
 			      fmt, spp, sc->depthBytes);
 		}
-		map->release();
 		return kIOReturnSuccess;
 	}
+	uint32_t rows = h < sc->height ? h : sc->height;
+	uint32_t px = w < sc->width ? w : sc->width;
 	// (AnathemaFB's own writes check must not take this copy for somebody else's)
 	static const OSSymbol *copySym;
 	if (!copySym) copySym = OSSymbol::withCStringNoCopy("AnathemaFBPipeCopy");
+	uint64_t t0 = mach_absolute_time();
+	// Fast path for real panels: let the GPU copy engine (SDMA) read the surface's physical pages directly via GART
+	// without md->map(), dp_noteSurface(), map->release() (cross-CPU TLB shootdown), sfence, or AnathemaFBFlush.
+	if (gRealScreen && !ten && dp_present(sc, md, off, w, h, bpr)) {
+		uint64_t t2 = mach_absolute_time();
+		if (!gTxCount && !gWinStart) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(t2 - t0, &ns);
+			IOLog("anathema-dp: first panel copy %llu us, %ux%u, fmt %08x, by the gpu\n", ns / 1000, px, rows, fmt);
+		}
+		if (gAnametal) {
+			static uint64_t windowStart, count;
+			uint64_t now = t2, ns = 0;
+			count++;
+			absolutetime_to_nanoseconds(now - windowStart, &ns);
+			if (ns >= 1000000000ull) {
+				((IOService *)self)->setProperty("AnathemaPipeTransactionsPerSecond", count * 1000000000ull / ns, 32);
+				windowStart = now;
+				count = 0;
+			}
+		}
+		dp_noteTiming(t0, t0, t2, mach_absolute_time());
+		return kIOReturnSuccess;
+	}
+	IOMemoryMap *map = md->map();
+	if (!map)
+		return kIOReturnSuccess;
+	if (off >= map->getLength()) {
+		map->release();
+		return kIOReturnSuccess;
+	}
+	uint64_t t1 = mach_absolute_time();
+	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
+	uint64_t srcLen = map->getLength();
 	if (copySym) fb->callPlatformFunction(copySym, false, nullptr, nullptr, nullptr, nullptr);
-	const bool byGPU = gRealScreen && !ten && dp_present(sc, md, off, w, h, bpr);
-	for (uint32_t y = byGPU ? rows : 0; y < rows; y++) {
+	for (uint32_t y = 0; y < rows; y++) {
 		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
 			break;
 		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
@@ -988,7 +1013,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		uint64_t ns;
 		absolutetime_to_nanoseconds(t2 - t1, &ns);
 		IOLog("anathema-dp: first panel copy %llu us, %ux%u, fmt %08x, by the %s\n", ns / 1000, px, rows, fmt,
-		      byGPU ? "gpu" : "processor");
+		      "processor");
 	}
 	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
 	if (track) dp_logAfter(sc, sfc, false);
@@ -1118,6 +1143,7 @@ static uint64_t vblPeriodNS(IOFramebuffer *fb)
 }
 static void dp_vblTick(OSObject *, IOTimerEventSource *t)
 {
+	if (gQuiescing) return;
 	void *pipe = gVBLPipe;
 	if (pipe) {
 		fam_pipe_signalVBLInterrupt(pipe, pipe);
@@ -1260,6 +1286,20 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 			nanoseconds_to_absolutetime(gVBLPeriodNS, &period);
 			gVBLNext = mach_absolute_time() + period;
 			gVBLTimer->wakeAtTime(gVBLNext);
+			static bool gShutHooked;
+			if (!gShutHooked) {
+				gShutHooked = true;
+				registerPrioritySleepWakeInterest([](void *, void *, UInt32 type, IOService *, void *, vm_size_t) -> IOReturn {
+					if (type == kIOMessageSystemPagingOff) {
+						gQuiescing = true;
+						gPresentOff = true;
+						if (gVBLTimer) gVBLTimer->cancelTimeout();
+						if (gTxPoll) gTxPoll->cancelTimeout();
+						kprintf("anathema-dp: quiesced for shutdown (kIOMessageSystemPagingOff)\n");
+					}
+					return kIOReturnSuccess;
+				}, nullptr, nullptr);
+			}
 		} else
 			IOLog("anathema-dp: no vbl timer\n");
 	}
