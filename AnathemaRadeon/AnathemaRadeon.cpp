@@ -225,6 +225,30 @@ AnathemaRadeon::stop(IOService *provider)
 
 // ---- programs (radeonapps=1) ----
 
+// Who may have the GPU. amdgpu's ioctls are a large surface and the machine has no IOMMU behind them, so not any local process:
+//   root; a program with the entitlement below; WindowServer's account (_windowserver, uid 88), which composites on this GPU and
+//   carries only Apple's own entitlements. radeonapps=2 drops the check and lets every program in: for test boots only.
+#define ANRADEON_ENTITLEMENT "net.summyt.anathema.radeon"
+extern "C" uid_t kauth_getuid(void);
+
+static bool
+client_allowed(task_t task, void *securityID)
+{
+	uint32_t apps = 0;
+	bool ok;
+
+	if (PE_parse_boot_argn("radeonapps", &apps, sizeof(apps)) && apps == 2)
+		return true;
+	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess)
+		return true;
+	if (kauth_getuid() == 88)
+		return true;
+	OSObject *e = IOUserClient::copyClientEntitlement(task, ANRADEON_ENTITLEMENT);
+	ok = e == kOSBooleanTrue;
+	OSSafeReleaseNULL(e);
+	return ok;
+}
+
 // One connection of a program: a drm_file in the kernel's amdgpu (xkpi_gate.c). Calls run on the program's own threads, several at
 // a time; closing waits for them, which takes at most ANRADEON_WAIT_NS.
 class AnathemaRadeonClient : public IOUserClient {
@@ -442,6 +466,8 @@ AnathemaRadeon::newUserClient(task_t owningTask, void *securityID, UInt32 type, 
 
 	if (type != 0)
 		return kIOReturnBadArgument;
+	if (!client_allowed(owningTask, securityID))
+		return kIOReturnNotPrivileged;
 	c = OSTypeAlloc(AnathemaRadeonClient);
 	if (c == NULL)
 		return kIOReturnNoMemory;

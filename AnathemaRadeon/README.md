@@ -61,6 +61,10 @@ stage left graphics and copy rings ready. `xkpi_gate.h` lists the allowed comman
 takes over user memory or needs a DRM master gets through. It has not run: it compiles, and only the rules have a host
 test (`tests/gate_rules.c`).
 
+Who may connect with `radeonapps=1`: root, WindowServer's account (`_windowserver`, it composites on this GPU) and programs signed
+with the entitlement `net.summyt.anathema.radeon`. Everyone else gets `kIOReturnNotPrivileged`. `radeonapps=2` lets every local
+process in; there is no IOMMU behind these ioctls, so that is for test boots only.
+
 The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `user/build-radv.sh` cross-builds libdrm and RADV
 with the two patches in `user/patches/`. It needs a whole macOS SDK. It builds (LLVM 22, macOS 27.3 SDK) and has never run. `tests/andrm_test.c` runs the
 shim against a fake kernel on the host.
@@ -88,7 +92,7 @@ when `anametal` is set, since a broken one can take the display with it. That wa
 | `lkpi/` | our FreeBSD base layer: threads/curthread, locks, sleepq, callout, malloc, time, printf console, sysinits | MIT |
 | `xb/` | the narrow bridge to XNU/IOKit (`xb.h` has only C types); `xb_host.c` is a pthreads mock for host tests | MIT |
 | `xkpi_guard.c`, `lkpi/fbguard.c` | display guard: keeps amdgpu's VRAM reservation over the live boot framebuffer, or stops the stage | MIT |
-| `tests/` | self-tests, run on the host and in the kext (`radeon=selftest`) | MIT |
+| `tests/` | self-tests, run on the host (by hand: `build.py --host-test`; CI does not run them) and in the kext (`radeon=selftest`) | MIT |
 | `probe/` | AnathemaRadeonP0, a read-only probe (IP discovery table, VBIOS, firmware names) | MIT |
 
 Rules `build.py` enforces:
