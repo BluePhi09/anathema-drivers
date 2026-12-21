@@ -50,9 +50,12 @@ Results for build `a5ccea33a663` (the sources of commit `1be76ca`; later commits
 - **QEMU, faked card, GPU test:** everything right; a card that does nothing; wrong data from the copy and from the program; a killed channel (Xid 13);
   a call that never returns; a hard reset and a panic during the copy, each followed by a boot that skipped the test. The login screen came up after a pass
   and after the timeout; the other failures were not run that long.
-- **QEMU, faked card, display:** 144 Hz, undo, failure, hang, `nvc_stop`, the window server opening before, during and after the start, panics, the skip rule, a hard
-  reset. The panic with an open waiting did not restart by itself in one run: the known hang in Apple's SATA driver (DESIGN.md).
-- **Not run on these sources:** 60 Hz, 1 and 12 threads, slow and full disk (they passed on `01723934c806`); a GPU test file that cannot be written and
+- **QEMU, faked card, display, final sources:** the skip rule over five boots, a hard reset, and a panic while the window server's open waits. That panic was
+  caught, but in 5 of 5 runs the machine did not restart by itself: the known hang in Apple's SATA driver (DESIGN.md; 6 of 8 before). Five runs cannot tell whether it got
+  more frequent. A panic during the GPU test did restart (one run).
+- **QEMU, faked card, display, the merge before the GPU test was added** (test build `14290cb7ef2c`): 144 Hz, undo, failure, hang, `nvc_stop`, the window server
+  opening before, during and after the start, an open that gives up waiting, a panic on the new surface.
+- **Not run on this branch:** 60 Hz, 1 and 12 threads, slow and full disk (they passed on `01723934c806`); a GPU test file that cannot be written and
   `nvc_gputest=2` were tried on the host only.
 - **Card:** not booted yet.
 
