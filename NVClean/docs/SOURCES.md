@@ -56,5 +56,8 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 | Compute, inline data: LINE_LENGTH_IN 0x180, LAUNCH_DMA 0x1B0, LOAD_INLINE_DATA 0x1B4 | `class/clc5c0.h:90`, `:141`, `:174` |
 | Compute, a program: INVALIDATE_SKED_CACHES 0x298, shared window 0x2A0, SEND_PCAS_A 0x2B4, **SEND_SIGNALING_PCAS_B 0x2BC**, local window 0x7B0. Blackwell starts a program with 0x2C0 instead | `class/clc5c0.h:319`, `:340`, `:357`, `:364`, `:501` |
 | Values of the two windows | Mesa 26.3.2 (959338a) `src/nouveau/vulkan/nvk_cmd_dispatch.c:72-85` |
-| 3D clear | `class/clc597.h`, compared method by method: same offsets as Blackwell's |
+| 3D clear | `class/clc597.h`, compared method by method: same offsets as Blackwell's. SET_COLOR_TARGET_A 0x800 .. LAYER 0x820 `:836-950` (RU32 `:883`, stored in lines `:939`), SET_CLEAR_RECT 0xD6C, 0xD70 `:1115`, `:1119`, SET_COLOR_CLEAR_VALUE 0xD80 `:1134`, SET_SURFACE_CLIP 0xFF4 `:1554`, SET_CLEAR_SURFACE_CONTROL 0x10F8 `:1723-1729`, SET_CT_SELECT 0x121C `:2158`, SET_ZT_SELECT 0x1538 `:2922`, SET_RENDER_ENABLE_C 0x1558 `:2939`, SET_RT_LAYER 0x15CC `:3081`, CLEAR_SURFACE 0x19D0 `:3726`, SET_COLOR_COMPRESSION 0x19E0 `:3751`, WAIT_FOR_IDLE 0x110 `:52` |
+| Waiting for a value (two channels, the full ring): SEM_EXECUTE ACQ_CIRC_GEQ 3, SWITCH_TSG bit 12 | `class/clc46f.h:214`, `:220` |
+| Where a pixel lies in a block (Turing's 64 x 8 byte GOB, in pieces of 16 bytes) | Mesa `src/nouveau/nil/copy.rs`, `CopyGOBTuring2D` |
+| Freed video memory is cleared by default on TU116 | `src/nvidia/generated/g_mem_mgr_nvoc.c:343-353` (`bScrubOnFreeEnabled`); switched off only in the cases of `kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c:1395` |
 | The compute program and its launch descriptor (QMD 2.2 for 0xC5C0) | made by Mesa's compiler, `tools/agpu-shader-gen.c`; every set bit compared with Mesa's `src/nouveau/headers/nvidia/classes/clc5c0qmd.h` |

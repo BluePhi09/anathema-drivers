@@ -264,7 +264,7 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
 
-/* The GPU test (gputest.c): starts its own threads if nvc_gputest=1 or 2, once the display is up. */
+/* The GPU tests (gputest.c): start their own threads if nvc_gputest is 1 to 4, once the display is up. */
 void nvc_gputest_start(void);
 int nvc_gputest_busy(void);
 

@@ -273,6 +273,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
             if (mems[m].vram && mp->size > sizeof(vram[m])) {         /* large: its own pages, which BAR1 does not show */
                 mems[m].va = mmap(NULL, mp->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 CHECK(mems[m].va != MAP_FAILED);
+                if (model_old_data) __builtin_memset(mems[m].va, 0xaa, mp->size);
             } else mems[m].va = !mems[m].vram ? calloc(1, mp->size) : model_old_data ? vram[m] : __builtin_memset(vram[m], 0, mp->size);
         }
     }

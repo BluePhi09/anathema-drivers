@@ -28,7 +28,7 @@ of nouveau semantics instead of that document's RM-passthrough recommendation, s
 - The driver publishes the property `AnathemaGPUInterface` (the ABI major, a number) on the service that takes the user
   client: NVClean's `NVCleanGPU`, AnathemaNouveau's `AnathemaNouveauGPU`. It appears only once the GPU can take clients.
 - User space matches on that property, `IOServiceOpen(type = AGPU_CLIENT_TYPE = 0x4e564b00)`. Allowed: root,
-  WindowServer's user (88) and the console user's tasks (as AnathemaVirtGPU). Others get `kIOReturnNotPrivileged`.
+  WindowServer's user (88) and the console user's tasks (as AnathemaVirtGPU): every program of every logged-in user. Others get `kIOReturnNotPrivileged`.
 - First calls, always: `GETPARAM(ABI_VERSION)` and `GETPARAM(FEATURES)`.
   - `ABI_VERSION` = major 31:16, minor 15:0. A different **major** is incompatible: user space must not go on.
   - A **minor** bump only adds: selectors, GETPARAM parameters, feature bits, fields at the end of a structure.
@@ -321,7 +321,9 @@ kernel completion release, doorbell.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on every family. Each Turing value has its public source in
   [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`src/uapi/agpu-shader.h`).
 - **The driver's own test** (`nvc_gputest=1`, `src/nvos/gputest.c`, README "The GPU test") uses this backend without the user client:
-  channel, semaphore, copies, compute. `tools/gputestcheck.c` runs it over the host model.
+  channel, semaphore, copies, compute. `nvc_gputest=3` adds a 3D clear, copies in blocks, a full ring, two channels, large copies and
+  100 repeats, and with `nvc_gputest_fault=1` an MMU fault. `tools/gputestcheck.c` runs both over the host model.
+- **Open: EXEC and CHANNEL_FREE from two threads** can make the kernel use a freed channel (README, "Before anyone else runs it").
 - **CPU writes through BAR1 before a doorbell** need a flush on Hopper and later (RM reads BAR1 or sends a barrier first,
   `kfifoUpdateUsermodeDoorbell`). Without VRAM_MAP there are none: pushes are in system memory. Setting the bit needs it.
 - **What ran on a card is 1.2**, build 326bdddb99c2 on GB206. A killed channel and its waiter were seen on the version before it.

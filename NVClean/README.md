@@ -38,6 +38,25 @@ have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM re
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
 this section. Programs that can open it: root's, WindowServer's and the console user's.
 
+**Who that is on a normal boot, and what they can do** (read from the source on 21 December 2026, build a5ccea33a663). The interface is always there once the
+display is up; no boot argument turns it off. "The console user's" means **every program of every user who is logged in at the machine**, also in the background after
+switching users, with no question to the user and no entitlement (`kIOClientPrivilegeLocalUser`). Apps in Apple's sandbox should be refused by the sandbox;
+nobody has tried it here.
+
+- **Open: a program can make the kernel use freed memory.** `CHANNEL_FREE` in one thread frees a channel that another thread's `EXEC` still holds, for example
+  while that waits for a sync object. IOKit runs the two at the same time. Reproduced on the build machine with the address sanitizer (`NVCleanGPUClient::exec`), not
+  tried on a card. A crash of the kernel is the least it can do. `CHANNEL_ALLOC` has a smaller window of the same kind: the handle is out before the channel is on
+  the completion thread's list. **Until both are fixed, no build with the user client goes to anyone else.**
+  A fix for both, with the test that shows the first one, is in [docs/patches/exec-channel-free.patch](docs/patches/exec-channel-free.patch). It is **not applied**: it passes on the
+  build machine (clientcheck with the sanitizers, Turing and Blackwell) and has never been built into a kext or booted.
+- **Open: no limits.** `BO_NEW` wires as much system memory as it is asked for and takes as much video memory as there is; channels are not counted either. A program can
+  use up the machine's memory.
+- A program can keep the GPU busy or hang its own channel. The picture is drawn by the CPU, so it should stay; not tried.
+- It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
+  address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can
+  break its own channel and its own fences, and the fences it shared with others.
+- Data another program left in video memory: RM clears it when it is freed. Seen on a GB206; on Turing `nvc_gputest=3` looks.
+
 It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the
 next buffer, maybe another program's:
 1. **A mapping left over after its buffer was closed.** Fixed first by holding the buffer (seen to work on a card, GB206).
@@ -115,6 +134,8 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |
 | `nvc_pattern=S` | after the display is lit, a test picture for S seconds: colour bars, a grey ramp, a white edge and a moving square. Off by default |
 | `nvc_gputest=1` | after the display is up: test a channel, a semaphore, copies and a compute program, each checked, with the result in `/private/var/db/nvclean.gpu` (see "The GPU test"). `2`: also when the last test's boot died in it. Off by default |
+| `nvc_gputest=3` | the second test, for a card that passed the first: 3D clear, copies in blocks, a full ring, two channels, large copies with their speed, 100 repeats of the first test. `4`: also when the last test's boot died in it |
+| `nvc_gputest_fault=1` | only with `nvc_gputest=3` or `4`: a last step in which the GPU reads where nothing is mapped. RM has to kill that channel, and a new one has to work |
 | `nvc_gputest_delay=S` | how long after the display came up the test starts (default 40 s, at most 600) |
 | `nvc_panicwait=S` | after a panic during the start, hold the restart for S seconds so that its text can be photographed (default 60) |
 | `nvc_linger=S` | keep writing the record for S seconds after the start (default 120) |
@@ -211,5 +232,41 @@ The first step that fails ends the test; the display stays up, and the error not
 word are written below the steps. The GPU gets 5 s for each piece of work. A step that does not come back is given up after 15-45 s. What a failed test used
 stays allocated until the restart. If the PC went down in the test, the next boot with `nvc_gputest=1` says `SKIPPED`, marks the step as `DIED`
 and does not run it; `nvc_gputest=2` does.
+
+**The second test** (`nvc_gputest=3`) writes the same file, by the same rules. This one is from the host model too, so its times and speeds mean nothing:
+
+```
+nvclean GPU test (nvc_gputest=3)  build 0123456789ab  2026-12-21 18:00:00 UTC
+RESULT PASS  11 of 11 steps
+NVIDIA TU116 (10de:2188), 16384 MiB, compute 0xc5c0, copy 0xc5b5, 3D 0xc597
+
+ 1 open the GPU       PASS      0 ms
+ 2 memory             PASS      0 ms
+ 3 channel            PASS      0 ms  token 0x10001, doorbell 0xbb0090
+ 4 3D clear           PASS      0 ms  32768 pixels right, 20 us
+ 5 copy in blocks     PASS      0 ms  8192 words right, in blocks, 10 us
+ 6 full ring          PASS      0 ms  3000 done, full at 511, 60 us
+ 7 two channels       PASS      0 ms  4 times back and forth, 50 us
+ 8 large copies       PASS      0 ms  MB/s: in 419430, VRAM 419430, out 419430
+ 9 clean up           PASS      0 ms  all given back
+10 first test again   PASS      0 ms  100 times, 0 ms each, VRAM +0 KiB
+11 fault              PASS      0 ms  Xid 31 in 1000 us, new channel works
+
+
+
+
+not empty: new video memory 0, freed and taken again 0 of 4194304 words
+```
+
+- **Full ring:** the first submission waits for a word that only the CPU writes, so the ring really fills (1024 entries, two a submission) before the card may go on.
+- **Two channels:** neither push can end unless the other channel runs too.
+- **Large copies:** 64 MiB from system to video memory, 64 MiB inside video memory, 64 MiB back, every word compared. Speeds in 10^6 bytes a second, as the CPU
+  sees them.
+- **First test again:** all nine steps of the first test, from open to clean up. The file says every tenth round. `VRAM`: how much more video memory is in use
+  in the last round than in the first; RM may keep some for itself.
+- **Fault:** only with `nvc_gputest_fault=1`. Xid 31 in the record is what this step asks for.
+- **The last line** is no step and cannot fail the test. It counts the words that are not zero in video memory never used by this test, and in memory it filled, gave back
+  and took again. RM clears freed video memory by default on Turing. A second number that is not 0 means that it did not, and that one program could read what another
+  one left.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.

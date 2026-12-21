@@ -1,0 +1,135 @@
+--- a/tools/m27/kext/NVClean/src/kext/gpuclient.cpp
++++ b/tools/m27/kext/NVClean/src/kext/gpuclient.cpp
+@@ -47,6 +47,8 @@
+ // work is out it also wakes every 2 ms on its own, which bounds a wakeup lost between its check and its sleep (the
+ // event comes from the interrupt thread, which may not take this lock) and covers a GPU that never interrupts.
+ struct Chan {
++    uint32_t users;             // EXEC calls that hold it (the connection's lock)
++    volatile bool gone;         // CHANNEL_FREE took its handle: the last EXEC that holds it frees it
+     nvc_accel_chan *nv;
+     GFenceCtx *fence;
+     uint64_t submitted;     // last completion value pushed
+@@ -230,6 +232,8 @@
+     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
+     IOReturn chanAlloc(agpu_channel_alloc *a);
+     IOReturn chanFree(uint64_t h);
++    void chanDrop(Chan *c);
++    IOReturn execOn(Chan *c, const agpu_exec *e);
+     void chanDestroy(Chan *c);
+     static void dump(Chan *c, const char *why) { if (!c->dumped) { c->dumped = true; nvc_accel_chan_dump(c->nv, why); } }
+     IOReturn exec(const agpu_exec *e);
+@@ -659,11 +663,11 @@
+         IOFree(c, sizeof(*c));
+         return toIOReturn(e);
+     }
++    pollAdd(c);                 // before it has a handle: from there on another thread can free it
+     IOLockLock(lock);
+     uint32_t h = chans.put(c);
+     IOLockUnlock(lock);
+     if (!h) { chanDestroy(c); return kIOReturnNoMemory; }
+-    pollAdd(c);
+     a->channel = (int32_t)h;
+     return kIOReturnSuccess;
+ }
+@@ -691,24 +695,43 @@
+ {
+     IOLockLock(lock);
+     Chan *c = chans.take(h);
++    bool now = c && !c->users;
++    if (c) c->gone = true;
+     IOLockUnlock(lock);
+     if (!c) return kIOReturnNotFound;
+-    chanDestroy(c);
++    if (now) chanDestroy(c);    // else another thread is in EXEC on it, maybe asleep in a wait: chanDrop frees it
+     return kIOReturnSuccess;
+ }
+ 
++// the end of an EXEC's hold on its channel
++void NVCleanGPUClient::chanDrop(Chan *c)
++{
++    IOLockLock(lock);
++    bool last = !--c->users && c->gone;
++    IOLockUnlock(lock);
++    if (last) chanDestroy(c);
++}
++
+ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
+ {
+     if (e->push_count > kPushMax || e->wait_count > kSyncMax || e->sig_count > kSyncMax) return kIOReturnBadArgument;
++    IOReturn rc;
++    IOLockLock(lock);
++    Chan *c = chans.get(e->channel);
++    if (c) c->users++;
++    IOLockUnlock(lock);         // another thread's CHANNEL_FREE leaves it to chanDrop
++    if (!c) return kIOReturnNotFound;
++    rc = execOn(c, e);
++    chanDrop(c);
++    return rc;
++}
++
++IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
++{
+     SyncRefs wait, sig;
+     agpu_exec_push *push = nullptr;
+     IOReturn rc = kIOReturnSuccess;
+     uint64_t seq = 0;
+-
+-    IOLockLock(lock);
+-    Chan *c = chans.get(e->channel);
+-    IOLockUnlock(lock);         // a channel is freed only by CHANNEL_FREE or close, never during this call (active)
+-    if (!c) return kIOReturnNotFound;
+     if (c->lost || nvc_accel_chan_error(c->nv)) return kIOReturnNoDevice;
+     if (e->push_count) {
+         push = IONew(agpu_exec_push, e->push_count);
+@@ -724,11 +747,12 @@
+     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
+     // waits on this device's own channels come later without a change to the interface.
+     if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
++    if (!rc && c->gone) rc = kIOReturnNoDevice;
+     if (!rc) {
+         IOLockLock(c->lock);
+         // room in the ring: one entry per push plus the kernel's completion entry
+         while (!rc && nvc_accel_chan_room(c->nv) < e->push_count + 2) {
+-            if (nvc_accel_chan_error(c->nv) || closing) rc = kIOReturnNoDevice;
++            if (nvc_accel_chan_error(c->nv) || closing || c->gone) rc = kIOReturnNoDevice;
+             else IOSleep(1);
+         }
+         if (!rc) {
+--- a/tools/m27/kext/NVClean/tools/clientcheck/clientcheck.cpp
++++ b/tools/m27/kext/NVClean/tools/clientcheck/clientcheck.cpp
+@@ -639,6 +639,27 @@
+ }
+ static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
+ 
++static int32_t raceCh; static uint32_t raceRc = 0xffffffff;
++static void *raceExec(void *) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; raceRc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
++// a thread's EXEC waits for a sync object while another thread frees its channel
++static void execAndFree(void)
++{
++    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
++    uint64_t zero = 0, h = 0;
++    pthread_t th;
++    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &C) && !call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi) && !chanNew(&raceCh));
++    CHECK(!call(AGPU_SYNC_CREATE, &zero, 1, nullptr, 0, &h, 1) && h == 1);
++    pthread_create(&th, nullptr, raceExec, nullptr);
++    usleep(100000);
++    h = (uint64_t)raceCh;
++    CHECK(!call(AGPU_CHANNEL_FREE, &h, 1, nullptr, 0));
++    agpu_sync_point pt = { 1, 0, 1 };
++    call(AGPU_SYNC_SIGNAL, nullptr, 0, &pt, sizeof pt);
++    pthread_join(th, nullptr);
++    CHECK(raceRc == (uint32_t)kIOReturnNoDevice);
++    printf("race: EXEC came back with 0x%x\n", raceRc);
++    IOServiceClose(C);
++}
+ int main(int argc, char **argv)
+ {
+     struct sigaction sa = {};
+@@ -648,6 +669,7 @@
+     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
+     model_turing = family && !strcmp(family, "turing");
+ 
++    if (argc > 1 && !strcmp(argv[1], "race")) return result(inChild([](int) { execAndFree(); }, 0)) ? 1 : 0;
+     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
+ 
+     // each part in a process of its own, side by side: what it prints is whole lines

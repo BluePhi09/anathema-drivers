@@ -43,9 +43,8 @@ static const nvc_regs turing = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
-    /* NEVER RUN: no channel has run on a Turing card. The doorbell is where RM rings it from Turing on, in the virtual
-     * function's registers and not NV_USERMODE's 0x810090 (gpuGetRegBaseOffset_TU102); it, snoop and ce_partner follow the
-     * rules that a Blackwell card has confirmed. TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT, GP_GET */
+    /* One boot on a TU116 (21 December 2026, build a5ccea33a663, nvc_gputest=1). The doorbell is where RM rings it from Turing
+     * on, in the virtual function's registers and not NV_USERMODE's 0x810090 (gpuGetRegBaseOffset_TU102). TURING_CHANNEL_GPFIFO_A, clc46f.h: SEM_EXECUTE PAYLOAD_SIZE_64BIT, GP_GET */
     .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
