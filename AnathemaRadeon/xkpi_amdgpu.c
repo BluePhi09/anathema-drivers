@@ -257,8 +257,8 @@ xkpi_main(void *dev, const char *mode)
 		printf("AnathemaRadeon: stage %s: amdgpu removed\n", s->name);
 		xkpi_guard_check("after unload");
 	}
-	/* radeonapps=1: programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
-	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && any[0] == '1') {
+	/* radeonapps=1 (or 2, no check of who asks): programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
+	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && (any[0] == '1' || any[0] == '2')) {
 		xkpi_step("apps");
 		r = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 		/* radeonpresent=1: the copy engine also takes the desktop's frames to the panel (xkpi_present.c) */

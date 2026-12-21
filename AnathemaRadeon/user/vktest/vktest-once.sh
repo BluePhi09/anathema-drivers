@@ -5,7 +5,7 @@
 P=${ANVK_DIR:-/Library/Anathema/Vulkan}
 LOG=${ANVK_LOG:-/Library/Logs/anathema-vktest.log}
 args=${ANVK_BOOTARGS-$(sysctl -n kern.bootargs)}
-case " $args " in *" radeonapps=1 "*) ;; *) exit 0 ;; esac
+case " $args " in *" radeonapps=1 "*|*" radeonapps=2 "*) ;; *) exit 0 ;; esac
 [ -e "$P/vktest-ran-9" ] && exit 0
 : > "$P/vktest-ran-9" || exit 1
 say() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; sync; }
