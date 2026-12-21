@@ -1,10 +1,11 @@
 // AnathemaFB: Anathema's own IOFramebuffer for real PCs, replacing IONDRVFramebuffer's firmware framebuffer.
-// Off unless boot-arg `anfb` has bit 0: then this driver outbids IONDRV on the display's PCI device.
+// QEMU's virtio-gpu: taken by default, anfb=0 turns it off. Any other display only with boot-arg `anfb` bit 0: then
+// this driver outbids IONDRV on the display's PCI device (probe_policy.h).
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
-// virtio-gpu (QEMU): the display with anfb; its 3D user client (Vulkan through Venus) also needs boot-arg anvgpu3d=1.
+// virtio-gpu: its 3D user client (Vulkan through Venus) also needs boot-arg anvgpu3d=1.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -20,6 +21,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
+#include "probe_policy.h"
 
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len)
 {
@@ -129,16 +131,25 @@ static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
-	uint32_t flags = 0;
-	if (!PE_parse_boot_argn("anfb", &flags, sizeof(flags)) || !(flags & kANFBEnable)) return nullptr;
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
+	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID), device = pci->configRead16(kIOPCIConfigDeviceID);
+	uint32_t flags = 0;
+	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
+	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
+	switch (way) {
+	case kFBWayDefault: FB_LOG("%04x:%04x taken by default (virtio-gpu, no anfb boot-arg; anfb=0 turns it off)", vendor, device); break;
+	case kFBWayArg: FB_LOG("%04x:%04x taken (anfb=%u)", vendor, device, flags); break;
+	case kFBWayOff: FB_LOG("%04x:%04x off by anfb=%u: left to IONDRV", vendor, device, flags); break;
+	case kFBWayOptIn: FB_LOG("%04x:%04x opt-in, no anfb bit 0: left to IONDRV", vendor, device); break;
+	}
+	if (!fbProbeTakes(way)) return nullptr;
+	if (way == kFBWayDefault) flags = kANFBEnable;
 	if (!IOFramebuffer::probe(provider, score)) return nullptr;
 	bzero(&hw, sizeof(hw));
 	hw.pci = pci;
 	hw.flags = flags;
-	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
-	hw.deviceID = pci->configRead16(kIOPCIConfigDeviceID);
+	hw.deviceID = device;
 	pci->setMemoryEnable(true);
 	bool ok = false;
 	if (vendor == 0x1234 && hw.deviceID == 0x1111) {
@@ -146,7 +157,7 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 		ok = bochsProbe(&hw);
 	} else if (vendor == 0x8086 && (hw.kind = intelKind(hw.deviceID)) != kFBNone) {
 		ok = intelProbe(&hw);
-	} else if (vendor == 0x1af4 && hw.deviceID == 0x1050) {
+	} else if (fbIsVirtioGPU(vendor, hw.deviceID)) {
 		hw.kind = kFBVirtio;
 		ok = virtioProbe(&hw);
 	}
