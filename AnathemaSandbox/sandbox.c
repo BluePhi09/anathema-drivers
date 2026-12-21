@@ -7,11 +7,13 @@
  *  - nothing is enforced; no profile is applied (calls 0 and 1 only record that the process asked for one);
  *  - sandbox_check (call 2) with no operation says "sandboxed" for a process that asked for a profile or carries an
  *    embedded profile entitlement, and allows every operation;
- *  - call 4 (container path) is EINVAL, 5 and 6 (extension issue / consume) hand out placeholders, everything else 0;
+ *  - call 4 (container path) is EINVAL, 5 and 6 (extension issue / consume) hand out placeholders; the numbers the real
+ *    dispatcher has no handler for are ENOTSUP as there (spec/05 Q5), every other number 0;
  *  - security.mac.sandbox.sentinel holds the same string.
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
  * logging stubs for (hooks.h; each returns 0, what the kernel computes when no policy has the hook) and the five
- * functions Quarantine imports. `sysctl security.mac.sandbox.unimpl` dumps the log.
+ * functions Quarantine imports (real signatures, spec/05 Q1/Q2; the responsibility label carries Quarantine's
+ * persistent identifier). `sysctl security.mac.sandbox.unimpl` dumps the log.
  *
  * Real Sandbox's start first calls AMFI's amfi_register_mac_policy. Here AMFI is linked codeless and AnathemaAMFI
  * holds the "AMFI" name, so the call is built only with -DANX_SBX_REAL_AMFI (with AMFI as a library in Info.plist),
@@ -22,6 +24,7 @@
 #include <sys/sysctl.h>
 #include <kern/locks.h>
 #include "unimpl.h"
+#include "calls.h"
 
 struct proc;
 struct vnode;
@@ -219,6 +222,14 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         anx_sys_note(4, 0, "container_path", "", EINVAL, 0);
         return EINVAL;
     }
+    /* the numbers the real dispatcher has no handler for answer ENOTSUP, as there (spec/05 Q5) */
+    if (anx_call_unsupported(call)) {
+        anx_fmt_x(t, sizeof t, arg);
+        at = anx_strlcpy(args, "unsupported, arg ", sizeof args);
+        anx_strlcpy(args + at, t, sizeof args - at);
+        anx_sys_note(call, 0, "call", args, ANX_ENOTSUP, 0);
+        return ANX_ENOTSUP;
+    }
     /* calls 2 and 5 pass 0x38 bytes, call 6 only 0x18: copy in no more than was passed */
     if (call != 2 && call != 5 && call != 6) {
         anx_fmt_x(t, sizeof t, arg);
@@ -272,67 +283,78 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
     return 0;
 }
 
-/* ---- the five functions Quarantine imports (spec/01). Their argument lists are not known yet (clean/QUESTIONS.md
- * Q1): each takes the six argument registers, logs the first three and gives the answer that matches "no sandbox
- * says anything", as the system had before. ---- */
-static void anx_export_note(int id, const char *name, uint64_t a0, uint64_t a1, uint64_t a2, int answer,
-                            const char *ans) {
-    char args[72], t[24];
-    size_t at = 0;
-    uint64_t v[3] = { a0, a1, a2 };
-    for (int i = 0; i < 3; i++) {
-        anx_fmt_x(t, sizeof t, v[i]);
-        if (at) at = anx_cat(args, sizeof args, at, " ");
-        at = anx_cat(args, sizeof args, at, t);
+/* ---- the five functions Quarantine imports, with the real signatures (spec/05 Q1, Q2) ---- */
+static void anx_export_note(int id, uint64_t sub, const char *name, const char *args, int answer, const char *ans) {
+    anx_note(ANX_EXPORT, id, sub, name, args, answer, ans);
+}
+
+typedef void *(*anx_resp_ptr_fn)(void *identity);
+typedef void *(*anx_resp_pid_fn)(void *identity, int which);
+static void *anx_resp[ANX_RESP_SLOTS];
+static int anx_resp_set;
+
+/* Called once, from Quarantine's policy_init, with a 16-pointer table on its stack: the first 15 are copied (the
+ * table itself does not outlive the call), and only the first registration counts. */
+__attribute__((visibility("default"))) void sandbox_set_responsibility_functions(void *const *table) {
+    char args[72];
+    size_t at;
+    int n = 0;
+    if (!table || !__sync_bool_compare_and_swap(&anx_resp_set, 0, 1)) {
+        anx_export_note(1, 1, "sandbox_set_responsibility_functions", table ? "second call" : "NULL table", 0,
+                        "ignored (first registration kept)");
+        return;
     }
-    if (!at) args[0] = 0;
-    anx_note(ANX_EXPORT, id, 0, name, args, answer, ans);
+    for (int i = 0; i < ANX_RESP_SLOTS; i++) n += !!(anx_resp[i] = table[i]);
+    at = anx_strlcpy(args, "slots copied, non-NULL ", sizeof args);
+    anx_fmt_i(args + at, sizeof args - at, n);
+    printf("AnathemaSandbox: Quarantine's responsibility functions: %d of %d set\n", n, ANX_RESP_SLOTS);
+    anx_export_note(1, 0, "sandbox_set_responsibility_functions", args, 0, "kept (first 15 slots)");
 }
 
-static const void *volatile anx_qtn_functions;
-
-__attribute__((visibility("default"))) int sandbox_set_responsibility_functions(uint64_t a0, uint64_t a1, uint64_t a2,
-                                                                               uint64_t a3, uint64_t a4, uint64_t a5) {
-    anx_qtn_functions = (const void *)a0;
-    printf("AnathemaSandbox: Quarantine handed its responsibility table %p (%llx %llx); kept, not called yet\n",
-           (void *)a0, a1, a2);
-    anx_export_note(1, "sandbox_set_responsibility_functions", a0, a1, a2, 0, "0 (table kept, unused)");
-    return 0;
-}
-
-__attribute__((visibility("default"))) int sandbox_check_vnode(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
-                                                              uint64_t a4, uint64_t a5) {
-    anx_export_note(2, "sandbox_check_vnode", a0, a1, a2, 0, "0 allow (no profile)");
-    return 0;
-}
-
-__attribute__((visibility("default"))) int sandbox_requires_quarantine_for_vnode(uint64_t a0, uint64_t a1, uint64_t a2,
-                                                                                uint64_t a3, uint64_t a4, uint64_t a5) {
-    anx_export_note(3, "sandbox_requires_quarantine_for_vnode", a0, a1, a2, 0, "0 not required");
-    return 0;
-}
-
-/* A responsibility label is Sandbox's own object: a zeroed block, with a mark in front so free can tell ours. */
-#define ANX_LABEL_SIZE 256
-#define ANX_LABEL_MARK 0x6c6273786e61ull /* "anxsbl" */
-
-__attribute__((visibility("default"))) void *sandbox_responsibility_label_alloc(uint64_t a0, uint64_t a1, uint64_t a2,
-                                                                                uint64_t a3, uint64_t a4, uint64_t a5) {
-    uint64_t *b = IOMallocZeroData_external(ANX_LABEL_SIZE + 16);
-    if (b) b[0] = ANX_LABEL_MARK;
-    anx_export_note(4, "sandbox_responsibility_label_alloc", a0, a1, a2, 0, b ? "zeroed label" : "NULL (no memory)");
-    return b ? b + 2 : 0;
-}
-
-__attribute__((visibility("default"))) void sandbox_responsibility_label_free(uint64_t a0, uint64_t a1, uint64_t a2,
-                                                                              uint64_t a3, uint64_t a4, uint64_t a5) {
-    uint64_t *b = a0 ? (uint64_t *)a0 - 2 : 0;
-    int ours = b && b[0] == ANX_LABEL_MARK;
-    anx_export_note(5, "sandbox_responsibility_label_free", a0, a1, a2, 0, ours ? "freed" : "not ours, left");
-    if (ours) {
-        b[0] = 0;
-        IOFreeData(b, ANX_LABEL_SIZE + 16);
+/* Quarantine asks whether the subject may do operation index op (0..4) on vp; name is e.g. an xattr name. There is
+ * no profile evaluator yet, so every valid index is allowed, as before; an index past the table is EINVAL, as the
+ * real one answers. */
+__attribute__((visibility("default"))) int sandbox_check_vnode(void *cred, unsigned int op, void *vp, void *ctx,
+                                                              const char *name) {
+    char args[72];
+    size_t at = anx_strlcpy(args, "op ", sizeof args);
+    int e = op >= ANX_CHECK_VNODE_OPS ? EINVAL : 0;
+    at += anx_fmt_i(args + at, sizeof args - at, op);
+    at = anx_cat(args, sizeof args, at, (cred == 0 || cred == (void *)-1) ? " no cred" : " cred");
+    if (name) {
+        at = anx_cat(args, sizeof args, at, " ");
+        anx_strlcpy(args + at, name, sizeof args - at < 40 ? sizeof args - at : 40);
     }
+    anx_export_note(2, op < ANX_CHECK_VNODE_OPS ? op : ANX_CHECK_VNODE_OPS, "sandbox_check_vnode", args, e,
+                    e ? "EINVAL (op index)" : "0 allow (no profile)");
+    return e;
+}
+
+/* True only for a Trash or TemporaryItems storage class on a volume without native xattrs (spec/05 Q1.3); which
+ * name is meant by "storage class" is not known yet (QUESTIONS.md Q9), so it says false, as before. */
+__attribute__((visibility("default"))) int sandbox_requires_quarantine_for_vnode(void *vp) {
+    anx_export_note(3, 0, "sandbox_requires_quarantine_for_vnode", "", 0, "false (storage class not checked)");
+    return 0;
+}
+
+/* Quarantine calls it at exec with the responsibility identity it built and a pointer into that identity; the label
+ * goes into *out (NULL when there is no memory), the return is always 0. */
+__attribute__((visibility("default"))) int sandbox_responsibility_label_alloc(void *identity, void **out) {
+    const uint8_t *pid = 0;
+    uint8_t *label = IOMallocZeroData_external(ANX_LABEL_LEN);
+    if (identity && anx_resp[ANX_RESP_GET_PERSISTENT_IDENTIFIER])
+        pid = ((anx_resp_pid_fn)anx_resp[ANX_RESP_GET_PERSISTENT_IDENTIFIER])(identity, 0);
+    if (label) anx_label_fill(label, pid);
+    if (out) *out = label;
+    anx_export_note(4, label ? (pid ? 0 : 1) : 2, "sandbox_responsibility_label_alloc",
+                    pid ? "persistent id set, exception ids zero" : "no persistent id, all zero", 0,
+                    label ? "0, label in *out" : "0, *out NULL (no memory)");
+    return 0;
+}
+
+__attribute__((visibility("default"))) void sandbox_responsibility_label_free(void *label) {
+    anx_export_note(5, !label, "sandbox_responsibility_label_free", "", 0, label ? "freed" : "NULL, nothing");
+    if (label) IOFreeData(label, ANX_LABEL_LEN);
 }
 
 /* ---- sysctls: security.mac.sandbox.{sentinel, unimpl, unimpl_serial} ---- */

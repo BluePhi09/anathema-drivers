@@ -1,6 +1,8 @@
 #!/bin/bash
-# builds tests/unimpl_test.c (which includes unimpl.c) on the host and runs it
+# builds the host tests (unimpl_test.c includes unimpl.c; calls_test.c the pure interface parts) and runs them
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-${CC:-cc} -Wall -Werror -o "$T/t" "$H/unimpl_test.c"
-"$T/t"
+for t in unimpl_test calls_test; do
+  ${CC:-cc} -Wall -Werror -o "$T/$t" "$H/$t.c"
+  "$T/$t"
+done

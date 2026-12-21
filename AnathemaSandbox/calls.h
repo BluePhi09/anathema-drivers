@@ -1,0 +1,62 @@
+/* AnathemaSandbox: the pure parts of the interface the real 27.3 Sandbox has (sec-cleanroom spec/05), kept apart so
+ * the host test (tests/calls_test.c) checks them without a kernel. */
+#ifndef ANX_CALLS_H
+#define ANX_CALLS_H
+#include <stdint.h>
+
+/* __mac_syscall("Sandbox", n): numbers the real dispatcher answers ENOTSUP (45) for (spec/05 Q5): its explicit
+ * unsupported cases, every number in [0x5d, 0x102] and every number above 0x108. Not ENOSYS, not EINVAL. */
+#define ANX_ENOTSUP 45
+static inline int anx_call_unsupported(int64_t n) {
+    static const uint8_t explicit_unsupported[] = { 0x09, 0x0d, 0x0e, 0x0f, 0x11, 0x12, 0x13, 0x14, 0x17, 0x18, 0x19,
+                                                    0x1a, 0x1b, 0x1e, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b,
+                                                    0x2c, 0x2d, 0x2f, 0x30, 0x31, 0x32, 0x36, 0x37, 0x38, 0x39, 0x3a,
+                                                    0x3c, 0x40, 0x46, 0x48, 0x49, 0x4a, 0x4e, 0x51, 0x54, 0x5a };
+    if (n < 0 || n > 0x108 || (n >= 0x5d && n <= 0x102)) return 1;
+    for (unsigned i = 0; i < sizeof explicit_unsupported; i++)
+        if (explicit_unsupported[i] == n) return 1;
+    return 0;
+}
+
+/* sandbox_check_vnode's operation is an index into a 5-entry table; anything else is EINVAL (spec/05 Q1.2) */
+#define ANX_CHECK_VNODE_OPS 5
+
+/* What sandbox_set_responsibility_functions keeps: the first 15 of the 16 pointers Quarantine passes, in this order
+ * (spec/05 Q2). The 16th (get_binary_vnode) is not used by Sandbox. */
+enum anx_resp_slot {
+    ANX_RESP_GET_ATTRIBUTION_FOR_PROC = 0,
+    ANX_RESP_RETAIN,
+    ANX_RESP_RELEASE,
+    ANX_RESP_GET_USER_UUID,
+    ANX_RESP_GET_BINARY_PATH,
+    ANX_RESP_GET_BINARY_OFFSET,
+    ANX_RESP_GET_BINARY_TEAM_ID,
+    ANX_RESP_GET_BINARY_SIGNING_ID,
+    ANX_RESP_GET_PERSISTENT_IDENTIFIER,
+    ANX_RESP_GET_BINARY_ENTITLEMENTS,
+    ANX_RESP_GET_BINARY_IS_PLATFORM,
+    ANX_RESP_GET_HOSTED_PATH,
+    ANX_RESP_GET_HOSTED_TEAM_ID,
+    ANX_RESP_GET_SANDBOX_LABEL,
+    ANX_RESP_GET_SDK,
+    ANX_RESP_SLOTS /* 15 */
+};
+
+/* The label sandbox_responsibility_label_alloc hands out: macl_identity_info, 0x5c bytes, four 0x17-byte
+ * identifiers (spec/05 Q1.4). */
+#define ANX_ID_LEN 0x17
+#define ANX_LABEL_LEN 0x5c
+#define ANX_LABEL_PERSISTENT 0x00
+#define ANX_LABEL_APP_EXCEPTION 0x17
+#define ANX_LABEL_TEAM_EXCEPTION 0x2e
+#define ANX_LABEL_PACKAGE_EXCEPTION 0x45
+
+/* Fills a label from what is known: the persistent identifier Quarantine's callback gives (NULL: zeros). The three
+ * exception identifiers stay zero until their derivation is known (clean/QUESTIONS.md Q8), as every label was
+ * before. */
+static inline void anx_label_fill(uint8_t *label, const uint8_t *persistent) {
+    for (int i = 0; i < ANX_LABEL_LEN; i++) label[i] = 0;
+    if (persistent)
+        for (int i = 0; i < ANX_ID_LEN; i++) label[ANX_LABEL_PERSISTENT + i] = persistent[i];
+}
+#endif
