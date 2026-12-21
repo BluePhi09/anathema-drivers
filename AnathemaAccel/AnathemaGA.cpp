@@ -109,6 +109,10 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	// only, so just WindowServer (with anaiop, below) and the programs that ask get the device. The display pipe copies
 	// each frame into the firmware's framebuffer, whoever drives it.
 	const bool radeon = pciID == 0x150e1002 && anametal == 1;
+	if (pciID == 0x150e1002 && !radeon) {
+		IOLog("anathema-ga: Radeon 1002:150e without anametal=1: no accelerator here\n");
+		return false;
+	}
 	if (metal && pciID != 0x10501af4 && !radeon) {
 		IOLog("anathema-ga: anametal=%u on PCI %08x (not virtio-gpu, not a Radeon with anametal=1): no accelerator here\n", anametal, pciID);
 		return false;
@@ -508,11 +512,14 @@ static const OSSymbol *gFlushSym;   // "AnathemaFBFlush", made on first use (no 
 
 // ---- the real panel's frame by the GPU's copy engine ---------------------------------------------------------
 // AnathemaRadeon (radeonpresent=1) copies a whole surface to the panel. Its first frames are checked here against the
-// surface, through the processor; one wrong pixel or one failure and the processor copies every frame again.
+// surface, through the processor, until four that are not black matched; one wrong pixel or one failure and the processor
+// copies every frame again.
 static IOService *gPresenter;
 static bool gPresentOff;
 static volatile bool gQuiescing;
-static uint32_t gPresented;
+static uint32_t gPresented;         // checked frames that had a picture in them (at least one pixel that is not black)
+static uint32_t gChecked;           // checked frames, black ones too
+enum { kPictures = 4, kMaxChecked = 600 };
 static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uint32_t w, uint32_t h, uint32_t bpr)
 {
 	static const OSSymbol *sym;
@@ -545,7 +552,7 @@ static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uin
 		return false;
 	}
 	absolutetime_to_nanoseconds(t1 - t0, &ns);
-	if (gPresented < 4) {
+	if (gPresented < kPictures && gChecked < kMaxChecked) {
 		IOMemoryMap *map = md->map(kIOMapReadOnly);
 		uint32_t bad = 0, seen = 0, nonzero = 0;
 		if (map && off + (uint64_t)bpr * h <= map->getLength()) {
@@ -560,15 +567,21 @@ static bool dp_present(AnaScanout *sc, IOMemoryDescriptor *md, uint32_t off, uin
 				}
 		}
 		if (map) map->release();
-		IOLog("anathema-dp: gpu copy %u: %llu us, %u of %u pixels checked differ (%u not black)\n", gPresented + 1,
-		      ns / 1000, bad, seen, nonzero);
+		// a black frame that matches proves nothing: it is checked, but only frames with a picture count, so the check
+		// goes on until kPictures of those matched the surface as the processor reads it
+		if (gChecked++ < 4 || nonzero || bad)
+			IOLog("anathema-dp: gpu copy %u: %llu us, %u of %u pixels checked differ (%u not black)\n", gChecked,
+			      ns / 1000, bad, seen, nonzero);
 		if (!seen || bad) {
 			gPresentOff = true;
 			IOLog("anathema-dp: gpu copy not trusted: the processor copies\n");
 			return false;
 		}
+		if (nonzero && ++gPresented == kPictures)
+			IOLog("anathema-dp: gpu copy verified: %u frames that are not black match the surface\n", gPresented);
+		else if (gChecked == kMaxChecked)
+			IOLog("anathema-dp: gpu copy: only %u of %u frames checked were not black, not verified\n", gPresented, gChecked);
 	}
-	gPresented++;
 	return true;
 }
 

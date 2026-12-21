@@ -46,6 +46,13 @@ OSDefineMetaClassAndStructors(AnathemaAGDC, AppleGraphicsDeviceControl)
 
 bool AnathemaAGDC::start(IOService *provider)
 {
+	// the Zenbook's Radeon (1002:150e): only with the display path opted in, as AnathemaGA.cpp does
+	if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
+		uint32_t anametal = 0;
+		if (pci->configRead32(kIOPCIConfigVendorID) == 0x150e1002 &&
+		    (!PE_parse_boot_argn("anametal", &anametal, sizeof anametal) || anametal != 1))
+			return false;
+	}
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;
