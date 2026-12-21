@@ -361,7 +361,10 @@ class AnathemaBattery : public AnathemaPolled {
     IOACPIPlatformDevice *device, *adapter;
     AppleSmartBattery *source;
     BatteryInfo info;
-    bool haveInfo, newInfo, logged;
+    bool haveInfo, newInfo, logged, psrBroken;
+    uint8_t psrFails;
+    uint64_t lastBst;
+    int lastOnline;
 
     static bool isAdapter(IOACPIPlatformDevice *d) { return d->validateObject("_PSR") == kIOReturnSuccess; }
 
@@ -395,9 +398,18 @@ class AnathemaBattery : public AnathemaPolled {
             if (!haveInfo) return;
         }
         uint64_t online = 0;
-        bool knowAC = adapter && integer(adapter, "_PSR", &online);
+        bool knowAC = false;
+        if (adapter && !psrBroken) {
+            knowAC = integer(adapter, "_PSR", &online);
+            if (knowAC) psrFails = 0;
+            else if (++psrFails >= 2) {         // there, but it does not run (UM5606WA): the battery's own state says it
+                psrBroken = true;
+                IOLog("AnathemaBattery: AC _PSR unavailable, using _BST discharging state\n");
+            }
+        }
         BatteryState s;
         size_t c = numbers(device, "_BST", n, 4);
+        if (!knowAC && c >= 1) online = (n[0] & 1) == 0;
         if (!battery_state(n, c, &info, (int)online, &s)) return;
         if (!knowAC) online = !s.discharging;
         if (!source) {
@@ -409,10 +421,13 @@ class AnathemaBattery : public AnathemaPolled {
         } else {
             source->publish(info, s, online);
         }
-        if (!logged) {
+        if (!logged || n[0] != lastBst || (int)online != lastOnline) {      // the first reading and every change of state
             logged = true;
-            IOLog("AnathemaBattery: %u%%, %u/%u mAh, %s\n", s.percent, s.current_mah, info.full_mah,
-                  online ? "on ac" : "on battery");
+            lastBst = n[0];
+            lastOnline = (int)online;
+            IOLog("AnathemaBattery: %u%%, %u/%u mAh, %s (bst=0x%llx chg=%d dis=%d rate=%llu)\n", s.percent, s.current_mah,
+                  info.full_mah, online ? "on ac" : "on battery", (unsigned long long)n[0], (int)s.charging, (int)s.discharging,
+                  (unsigned long long)(c >= 2 ? n[1] : 0));
         }
     }
 
@@ -421,7 +436,7 @@ public:
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
         registerService();
-        return run(1000, 10000, 60000);
+        return run(1000, 3000, 60000);          // the menu bar follows the adapter within 3 s
     }
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         // 0x80: the state changed; 0x81: the information (another battery, another full charge)
