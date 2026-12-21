@@ -77,12 +77,15 @@ void anx_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 int anx_tc_flags(const struct anx_tc *t, const uint8_t *cdhash);
 
 /* Kernel platform marking (trust-cleanroom design P4), the decision of AnathemaAMFI's vnode_check_signature hook.
- * Adds CS_PLATFORM_BINARY to *cs_flags when the signature's cdhash is listed as one of our build's system programs
- * (m27aot output, Apple original, Apple binary we patched) and not flagged NO_PLATFORM. Only adds the bit: never
- * clears one, never sets CS_PLATFORM_PATH. `cpu_type` is the hook's argument: the exec's CPU type, or CPU_TYPE_ANY
+ * Adds CS_PLATFORM_BINARY and CS_SIGNED to *cs_flags when the signature's cdhash is listed as one of our build's
+ * system programs (m27aot output, Apple original, Apple binary we patched) and not flagged NO_PLATFORM. CS_SIGNED is
+ * what real AMFI adds for every signature it accepts; without it the kernel's csproc_get_blob / cs_identity_get
+ * return nothing for the process, so platform and identifier checks on it (Quarantine's is_xpcproxy for call 181)
+ * fail although the blob is marked. Only adds bits: never clears one, never sets CS_PLATFORM_PATH. `cpu_type` is the hook's argument: the exec's CPU type, or CPU_TYPE_ANY
  * for a mapping without an exec; anything else is not a call of the shape this expects and is left alone.
  * Returns 1 when it marked, 0 when not. */
 #define ANX_CS_PLATFORM_BINARY 0x04000000u
+#define ANX_CS_SIGNED 0x20000000u
 #define ANX_CPU_TYPE_ANY (-1)
 #define ANX_CPU_TYPE_X86_64 0x01000007
 int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *cdhash, uint32_t *cs_flags);

@@ -144,7 +144,7 @@ int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *h,
     if (f < 0 || (f & ANX_TC_FLAG_NO_PLATFORM) ||
         !(f & (ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE | ANX_TC_FLAG_APPLE_PATCHED)))
         return 0;
-    *cs_flags |= ANX_CS_PLATFORM_BINARY;
+    *cs_flags |= ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED;
     return 1;
 }
 

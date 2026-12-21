@@ -232,7 +232,7 @@ static void test_platform_mark(void) {
         uint32_t f = before;
         assert(anx_tc_flags(&t, H[i]) == kinds[i]);
         assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[i], &f) == marks[i]);
-        assert(f == (marks[i] ? (before | ANX_CS_PLATFORM_BINARY) : before));
+        assert(f == (marks[i] ? (before | ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED) : before));
         /* a mapping without an exec (CPU_TYPE_ANY) is decided the same way */
         f = before;
         assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_ANY, H[i], &f) == marks[i]);

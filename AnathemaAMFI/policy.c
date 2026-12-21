@@ -161,9 +161,11 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
 /* Kernel platform marking (trust-cleanroom design P4, owner decision D2: behind a boot argument).
  * ubc_cs_blob_add (and ubc_cs_blob_revalidate) call mpo_vnode_check_signature with a copy of the code-signing flags
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
- * so the process that execs it, a platform binary (xnu-12377 bsd/kern/ubc_subr.c, security/mac_vfs.c). The hook never
+ * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
+ * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
+ * security/mac_vfs.c). The hook never
  * refuses a signature (always returns 0), never writes a fatal description (that panics with error 0) and only adds
- * the one bit. The validation category stays as the loader's AMFI interface stand-in sets it (design P5, not done).
+ * those two bits. The validation category stays as the loader's AMFI interface stand-in sets it (design P5, not done).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
  * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
  * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
