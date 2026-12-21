@@ -210,6 +210,20 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   is EINVAL, unreadable memory is EFAULT, else look up the first 20 bytes and write 1 or 0 as a 64-bit result; return 0.
 - Read-only sysctls: `kern.anx_tc_entries`, `kern.anx_tc_uuid`, `kern.anx_tc_status` (0 = loaded), `kern.anx_tc_hits`,
   `kern.anx_tc_misses`. The first 24 queries per boot are logged with the caller's name and the cdhash's first bytes.
+- Kernel platform marking (design P4), **off unless the boot argument `anx_tc_platform=1` is given**. Then the policy
+  also fills `mpo_vnode_check_signature` (slot 304, byte offset 0x980, as in xnu-12377; on 27.3 the neighbouring
+  Sandbox hooks 303, 305 and 306 are called for exactly their operations) and adds `CS_PLATFORM_BINARY` to the flags of
+  every signature whose cdhash is listed as m27aot output, Apple original or Apple binary we patched (not the entries
+  flagged "do not mark"). The process that execs it is then a platform binary to the kernel. **This relaxes a security
+  check**: code Apple never signed becomes platform code, for example for Quarantine's call 181, which lets only a
+  platform binary with identifier `com.apple.xpc.proxy` hand responsibility to an XPC service it starts, and for the
+  keychain's "*" access group. Limits: only cdhashes of the build-time list (never a path, name or identifier), the
+  hook never refuses a signature, never clears a bit, never sets `CS_PLATFORM_PATH`, and leaves calls alone whose
+  CPU type is not x86_64/any or whose flags argument is not the blob's own flags (a different hook layout). The
+  validation category stays what the loader's AMFI stand-in sets (P5 not done). Sysctls: `kern.anx_tc_platform`,
+  `kern.anx_tc_sig_calls`, `kern.anx_tc_sig_marked`, `kern.anx_tc_sig_odd`; the first 16 marks are logged with the
+  signing identifier. Side effects to expect on marked programs (xnu-12377): the strict IPC policy and EXC_GUARD
+  defaults of platform restrictions version 3, the dyld answer for platform programs (no `DYLD_` variables).
 - Tests: `AnathemaAMFI/tests/run.sh` (table checks, lookup, the call's argument handling on a simulated user address
   space; also run by `cargo test -p anathema-media`, which feeds it the pipeline's own output);
   `AnathemaAMFI/tests/vm_trust_cache.sh` is the in-guest test for a VM (codesign `anchor apple` on recompiled programs,

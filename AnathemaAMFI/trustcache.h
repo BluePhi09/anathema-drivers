@@ -67,4 +67,24 @@ int anx_tc_call95(const struct anx_tc *t, uint64_t arg, anx_copyin_fn in, anx_co
 
 void anx_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 
+/* Entry flags, as crates/anathema-media/src/trustcache.rs writes them. */
+#define ANX_TC_FLAG_M27AOT 1        /* an m27aot output */
+#define ANX_TC_FLAG_APPLE 2         /* an Apple x86_64 original shipped unchanged */
+#define ANX_TC_FLAG_NO_PLATFORM 4   /* listed for `anchor apple`, never marked platform at exec */
+#define ANX_TC_FLAG_APPLE_PATCHED 8 /* an Apple binary our build patched and re-signed */
+
+/* The flags of the entry for `cdhash` (20 bytes), or -1 when it is not in the table. */
+int anx_tc_flags(const struct anx_tc *t, const uint8_t *cdhash);
+
+/* Kernel platform marking (trust-cleanroom design P4), the decision of AnathemaAMFI's vnode_check_signature hook.
+ * Adds CS_PLATFORM_BINARY to *cs_flags when the signature's cdhash is listed as one of our build's system programs
+ * (m27aot output, Apple original, Apple binary we patched) and not flagged NO_PLATFORM. Only adds the bit: never
+ * clears one, never sets CS_PLATFORM_PATH. `cpu_type` is the hook's argument: the exec's CPU type, or CPU_TYPE_ANY
+ * for a mapping without an exec; anything else is not a call of the shape this expects and is left alone.
+ * Returns 1 when it marked, 0 when not. */
+#define ANX_CS_PLATFORM_BINARY 0x04000000u
+#define ANX_CPU_TYPE_ANY (-1)
+#define ANX_CPU_TYPE_X86_64 0x01000007
+int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *cdhash, uint32_t *cs_flags);
+
 #endif

@@ -14,7 +14,14 @@
  * It also answers call 0x5f, the trust cache query Security.framework makes for `anchor apple` (trustcache.c), from
  * the build-time list of cdhashes compiled into this kext (tc_data.c, made by build.sh from the file r273 step 81
  * writes). THIS RELAXES A SECURITY CHECK as well: on a Mac only trust caches Apple signed count, here an unsigned list
- * from our build pipeline decides what passes `anchor apple`. It marks nothing as a platform binary in the kernel.
+ * from our build pipeline decides what passes `anchor apple`.
+ *
+ * With the boot argument anx_tc_platform=1 (off by default) it also marks the same programs as platform binaries in
+ * the kernel (vnode_check_signature below), as AMFI does on a Mac for code in Apple's trust caches. THIS RELAXES A
+ * SECURITY CHECK: our recompiled and patched system programs, which Apple never signed, become platform code to the
+ * kernel and to everything that asks it (Quarantine's xpcproxy check, the keychain's "*" group, ...). It is limited
+ * to the cdhashes of the build-time list: no path, name, identifier or signature that merely looks like Apple's
+ * counts, nothing added after the build (no user apps, nothing translated later on the PC).
  */
 #include <mach/mach_types.h>
 #include <sys/types.h>
@@ -150,7 +157,66 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * Every other slot stays null (no hook). 512 slots is more than the kernel's table, so no hook lookup of any 27
  * kernel reads past it. */
 #define ANX_SLOT_POLICY_SYSCALL (0x3a8 / 8)
+
+/* Kernel platform marking (trust-cleanroom design P4, owner decision D2: behind a boot argument).
+ * ubc_cs_blob_add (and ubc_cs_blob_revalidate) call mpo_vnode_check_signature with a copy of the code-signing flags
+ * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
+ * so the process that execs it, a platform binary (xnu-12377 bsd/kern/ubc_subr.c, security/mac_vfs.c). The hook never
+ * refuses a signature (always returns 0), never writes a fatal description (that panics with error 0) and only adds
+ * the one bit. The validation category stays as the loader's AMFI interface stand-in sets it (design P5, not done).
+ * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
+ * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
+ * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
+struct cs_blob;
+extern const uint8_t *csblob_get_cdhash(struct cs_blob *blob);
+extern unsigned int csblob_get_flags(struct cs_blob *blob);
+extern const char *csblob_get_identity(struct cs_blob *blob);
+static int anx_tc_platform;
+static uint64_t anx_tc_sig_calls, anx_tc_sig_marked, anx_tc_sig_odd;
+SYSCTL_INT(_kern, OID_AUTO, anx_tc_platform, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_platform, 0, "platform marking from the trust cache, boot argument anx_tc_platform");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_calls, "vnode_check_signature calls");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_marked, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_marked, "signatures marked platform");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_odd, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_odd, "calls not of the expected shape, left alone");
+
+static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
+                                     unsigned int *signer_type, int flags, unsigned int platform, char **fatal_desc,
+                                     size_t *fatal_desc_len) {
+    static int said, said_odd;
+    const uint8_t *h;
+    uint32_t f;
+    __atomic_fetch_add(&anx_tc_sig_calls, 1, __ATOMIC_RELAXED);
+    /* both callers start *cs_flags as a copy of the blob's flags: if that does not hold, the arguments are not where
+     * this expects them (another kernel's hook order) and nothing is touched */
+    if (!blob || !cs_flags || (cpu_type != ANX_CPU_TYPE_X86_64 && cpu_type != ANX_CPU_TYPE_ANY) ||
+        *cs_flags != csblob_get_flags(blob)) {
+        __atomic_fetch_add(&anx_tc_sig_odd, 1, __ATOMIC_RELAXED);
+        if (said_odd < 4) {
+            said_odd++;
+            printf("AnathemaAMFI: vnode_check_signature: unexpected call (cpu type %x), left alone\n", cpu_type);
+        }
+        return 0;
+    }
+    h = csblob_get_cdhash(blob);
+    f = *cs_flags;
+    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) return 0;
+    *cs_flags = f;
+    __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);
+    if (said < 16) {
+        const char *id = csblob_get_identity(blob);
+        said++;
+        printf("AnathemaAMFI: platform binary by trust cache: %s, cdhash %02x%02x%02x%02x%02x%02x... flags %x\n",
+               id ? id : "(no identifier)", h[0], h[1], h[2], h[3], h[4], h[5], f);
+    }
+    return 0;
+}
+#define ANX_SLOT_VNODE_CHECK_SIGNATURE (0x980 / 8)
+
+/* Two tables, chosen once before registering: without the boot argument the hook is not even installed. */
 static const void *const anx_ops[512] = { [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall };
+static const void *const anx_ops_platform[512] = {
+    [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
+    [ANX_SLOT_VNODE_CHECK_SIGNATURE] = (const void *)anx_vnode_check_signature,
+};
 static struct anx_policy_conf anx_conf = { "AMFI", "Anathema dyld policy and trust cache (AMFI stand-in)", 0, 0, anx_ops, 0, 0, 0, 0, 0 };
 static unsigned int anx_handle;
 
@@ -180,6 +246,17 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_tc_uuid);
     sysctl_register_oid(&sysctl__kern_anx_tc_hits);
     sysctl_register_oid(&sysctl__kern_anx_tc_misses);
+    PE_parse_boot_argn("anx_tc_platform", &anx_tc_platform, sizeof anx_tc_platform);
+    if (anx_tc_platform != 1) anx_tc_platform = 0;
+    if (anx_tc_platform) {
+        anx_conf.ops = anx_ops_platform;
+        printf("AnathemaAMFI: anx_tc_platform=1: programs in the trust cache (%u entries) are marked platform binaries; "
+               "relaxes a security check\n", anx_tc.count);
+    }
+    sysctl_register_oid(&sysctl__kern_anx_tc_platform);
+    sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
+    sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);
+    sysctl_register_oid(&sysctl__kern_anx_tc_sig_odd);
     kern_return_t kr = kernel_thread_start(anx_register_thread, 0, &t);
     if (kr == KERN_SUCCESS) thread_deallocate(t);
     return kr;

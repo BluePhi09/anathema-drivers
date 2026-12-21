@@ -214,6 +214,52 @@ static void test_call95(void) {
     free(b);
 }
 
+/* P4: which listed signatures get CS_PLATFORM_BINARY, and that nothing else changes */
+static void test_platform_mark(void) {
+    static const uint8_t kinds[] = { ANX_TC_FLAG_M27AOT, ANX_TC_FLAG_APPLE, ANX_TC_FLAG_APPLE_PATCHED,
+                                     ANX_TC_FLAG_APPLE | ANX_TC_FLAG_NO_PLATFORM, ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_NO_PLATFORM,
+                                     0, 0x10, ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE_PATCHED };
+    static const int marks[] = { 1, 1, 1, 0, 0, 0, 0, 1 };
+    enum { N = sizeof kinds };
+    struct anx_tc t;
+    size_t l;
+    uint8_t *b = table(H, N, &l);
+    for (int i = 0; i < N; i++) b[ANX_TC_HEADER + i * ANX_TC_ENTRY + 21] = kinds[i];
+    anx_sha256(b, l - ANX_TC_TRAILER, b + l - ANX_TC_TRAILER);
+    assert(anx_tc_load(&t, b, l) == ANX_TC_OK && t.count == N);
+    const uint32_t before = 0x1 | 0x2 | 0x200 | 0x300000; /* valid, adhoc, ... : whatever the kernel set stays */
+    for (int i = 0; i < N; i++) {
+        uint32_t f = before;
+        assert(anx_tc_flags(&t, H[i]) == kinds[i]);
+        assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[i], &f) == marks[i]);
+        assert(f == (marks[i] ? (before | ANX_CS_PLATFORM_BINARY) : before));
+        /* a mapping without an exec (CPU_TYPE_ANY) is decided the same way */
+        f = before;
+        assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_ANY, H[i], &f) == marks[i]);
+        /* any other cpu type is not the call this expects: left alone */
+        f = before;
+        assert(anx_tc_platform_mark(&t, 0x0100000c, H[i], &f) == 0 && f == before);
+        assert(anx_tc_platform_mark(&t, 7, H[i], &f) == 0 && f == before);
+    }
+    /* already platform stays platform, nothing is cleared */
+    uint32_t f = ANX_CS_PLATFORM_BINARY | 1;
+    assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[3], &f) == 0 && f == (ANX_CS_PLATFORM_BINARY | 1));
+    /* not listed: a near miss of a marked entry (a tampered and re-signed copy has another cdhash) */
+    uint8_t x[20];
+    memcpy(x, H[0], 20);
+    x[19] ^= 1;
+    f = before;
+    assert(anx_tc_flags(&t, x) == -1 && anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, x, &f) == 0 && f == before);
+    assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, 0, &f) == 0 && f == before);
+    assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[0], 0) == 0);
+    /* a rejected table marks nothing */
+    b[ANX_TC_HEADER + 21] ^= 0x40;
+    assert(anx_tc_load(&t, b, l) == ANX_TC_CHECKSUM);
+    f = before;
+    assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[0], &f) == 0 && f == before);
+    free(b);
+}
+
 static int unhex(const char *s, uint8_t *o) {
     if (strlen(s) != 40) return -1;
     for (int i = 0; i < 20; i++) {
@@ -255,6 +301,7 @@ int main(int argc, char **argv) {
     test_sha256();
     test_load_and_lookup();
     test_call95();
+    test_platform_mark();
     if (argc > 1) return test_file(argc, argv);
     printf("trustcache_test: ok\n");
     return 0;

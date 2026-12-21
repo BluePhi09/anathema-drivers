@@ -121,16 +121,31 @@ int anx_tc_load(struct anx_tc *t, const uint8_t *b, size_t len) {
     return ANX_TC_OK;
 }
 
-int anx_tc_contains(const struct anx_tc *t, const uint8_t *h) {
+int anx_tc_flags(const struct anx_tc *t, const uint8_t *h) {
     uint32_t lo = 0, hi = t->count;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        int c = cmp20(t->entries + (size_t)mid * ANX_TC_ENTRY, h);
-        if (c == 0) return 1;
+        const uint8_t *e = t->entries + (size_t)mid * ANX_TC_ENTRY;
+        int c = cmp20(e, h);
+        if (c == 0) return e[ANX_TC_CDHASH + 1];
         if (c < 0) lo = mid + 1;
         else hi = mid;
     }
-    return 0;
+    return -1;
+}
+
+int anx_tc_contains(const struct anx_tc *t, const uint8_t *h) { return anx_tc_flags(t, h) >= 0; }
+
+int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *h, uint32_t *cs_flags) {
+    int f;
+    if (!h || !cs_flags || (cpu_type != ANX_CPU_TYPE_X86_64 && cpu_type != ANX_CPU_TYPE_ANY)) return 0;
+    f = anx_tc_flags(t, h);
+    /* an entry with none of the three kinds is not ours to mark (a future flag must opt in, not slip in) */
+    if (f < 0 || (f & ANX_TC_FLAG_NO_PLATFORM) ||
+        !(f & (ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE | ANX_TC_FLAG_APPLE_PATCHED)))
+        return 0;
+    *cs_flags |= ANX_CS_PLATFORM_BINARY;
+    return 1;
 }
 
 int anx_tc_call95(const struct anx_tc *t, uint64_t arg, anx_copyin_fn in, anx_copyout_fn out, void *ctx,
