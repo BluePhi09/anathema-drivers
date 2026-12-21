@@ -7,8 +7,48 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 
 ## Result so far
 
-**It has lit a GTX 1650 at its native mode twice, and macOS reached the desktop both times: on 18 December 2026 with build
-`8487728b4d03`, and on 20 December with build `adcb408f3ee3`. That is one boot for each build.**
+**It lights a GTX 1650 at its native mode, 1920x1080 at 144 Hz, and macOS reaches the desktop.** On the card so far:
+
+| Build | Commit | On the card |
+|---|---|---|
+| `8487728b4d03` | the one that added this file | desktop, 18 December 2026 |
+| `adcb408f3ee3` | `ee655af` | desktop, 20 December |
+| `01723934c806` | `2e0c968`, `agent/nvclean-turing` | desktop, lit at 7.9 s; the test PC's normal build since |
+| `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
+
+**No GPU channel, copy, compute or 3D work has ever run on a Turing card.** This branch, `agent/nvclean-turing-gpu`, is made to try that: see the
+next section.
+
+## This branch: the first GPU work on Turing (21 December 2026)
+
+It is `agent/nvclean` (`e443c6ee`, with PR #334) + `agent/nvclean-turing` (`2e0c968`) + destinal's `agent/nvclean-sysmem-maps` (`d32b65a3`) and his
+test fix `c71ba0bf`. **Nothing of it has run on a card.** It merges into `agent/nvclean` only after a boot on m1guelkx's card and their OK.
+
+New here:
+
+- **`nvc_gputest=1`**: the driver tests the GPU by itself, once the desktop is there, and writes `/private/var/db/nvclean.gpu` (README, "The GPU test";
+  `src/nvos/gputest.c`). It is in the driver because it then needs no program on a volume that mounts, no login and no second boot.
+- **A compute program for Turing** (class 0xC5C0): `tools/agpu-shader-gen.c` makes one for each class with Mesa's compiler, into
+  `src/uapi/agpu-shader.h`. The Blackwell one is unchanged.
+- **Every Turing value of the GPU path has a public source**: [docs/SOURCES.md](docs/SOURCES.md).
+- The doorbell is compared with RM's on Turing too; registers that only Ampere and later have are not read on Turing.
+
+What each test proves:
+
+| Test | Shows | Does not show |
+|---|---|---|
+| Host (`build.sh` runs them: hostcheck, synccheck, accelcheck, clientcheck, gputestcheck) | the driver's logic over a model of RM and the GPU, as Turing and as Blackwell; each RM call refused and hung once, wrong data, a killed channel, a power cut at each write | that the card or RM agrees with the model |
+| QEMU, the plain build | the build boots to the login screen. There is no NVIDIA card in it, so the driver does nothing | anything about the GPU |
+| QEMU, a private test variant with a faked card | the real kernel side: threads, file, flushes, the hand-over of the screen, panics and resets | anything about the GPU |
+| The card | everything else | |
+
+Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
+but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
+
+Next steps: boot it on the card; if the test passes, run it a few more times, then `tools/agpu-smoke.c` (3D clear, two channels, two programs),
+the fault test last.
+
+## The display, in detail
 
 | | |
 |---|---|
@@ -49,7 +89,7 @@ Photos of the first boot show the desktop, Dock, Terminal, and System Settings >
 
 ### What has not been shown
 
-- **Reliability.** Two builds have had one boot each on a real card. No cold start, no series of boots, no long session.
+- **Reliability.** A few boots on one card, one of them cold. No long series of boots, no long session.
 - **Any other card**, including other Turing cards. Any other PC. HDMI. 26C62.
 - **The failure paths on real hardware:** undoing a failed mode set, the time limit, `nvc_60hz=1`, and the panic
   screen. They were tested in QEMU only, with the GPU faked. QEMU has no NVIDIA card.
@@ -68,12 +108,12 @@ stack numbers for every kind of thread. All QEMU tests listed above as not repea
 new sources, with 1, 4 and 12 threads. [docs/DISPLAY-CHANGES.md](docs/DISPLAY-CHANGES.md) is a design for hot-plug, mode
 changes, sleep and wake. On the card only the normal start has run; the rest of this list is tested in QEMU only.
 
-### New in `01723934c806` (20 December 2026, QEMU only so far)
+### New in `01723934c806` (20 December 2026; on the card it lit at 7.9 s)
 
 - **The start no longer waits for its log.** Only a new stage is waited for; a separate thread writes the rest. In QEMU the
-  waiting fell from 1.2-2.5 s to 0.1-0.8 s. On the test PC, where it was 9.2 s, the picture should come after about 7 s
-  (a guess). A hard reset in QEMU lost the last 4 of 300 lines traced 1 ms apart, and never the stage. `nvc_sync=1` brings the
-  full logging back. **The card has never been started without those waits**, so a timing problem they hid could show now.
+  waiting fell from 1.2-2.5 s to 0.1-0.8 s. On the test PC, where it was 9.2 s, the picture came after 7.9 s instead of 15.7 s.
+  A hard reset in QEMU lost the last 4 of 300 lines traced 1 ms apart, and never the stage. `nvc_sync=1` brings the
+  full logging back.
 - A panic's screen shows the stage and the last twelve trace lines from memory.
 - After two unfinished boots the card is left alone for one boot, not for good.
 - A full, missing or damaged record or history never stops the start.
@@ -179,6 +219,8 @@ The equivalent on today's `main` should be:
 - The link reports no new unresolved symbols compared with the same collection without NVClean.
 - The collection ends below `0x6000000` in memory (it loads at `0x2000000`). The tested one ended at `0x44ee040`.
 - `tools/kc_nosyms.py` was needed on the older linker. The linker in `main` now empties every kext's symbol table itself.
+- An older linker must not give `com.apple.filesystems.lifs` the entitlement shim (fixed on `main` in `19958879`): FAT32 volumes then don't mount.
+  Seen in QEMU with a FAT32 volume on a SATA disk: it mounts without the override and doesn't with it.
 
 ## Boot it safely
 

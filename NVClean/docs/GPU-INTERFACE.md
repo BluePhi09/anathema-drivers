@@ -318,7 +318,10 @@ kernel completion release, doorbell.
   from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; seen on GB206.
 - **Turing's channels have never run.** Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
-  The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
+  The comparison with RM's doorbell in CHANNEL_ALLOC is made on every family. Each Turing value has its public source in
+  [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`src/uapi/agpu-shader.h`).
+- **The driver's own test** (`nvc_gputest=1`, `src/nvos/gputest.c`, README "The GPU test") uses this backend without the user client:
+  channel, semaphore, copies, compute. `tools/gputestcheck.c` runs it over the host model.
 - **CPU writes through BAR1 before a doorbell** need a flush on Hopper and later (RM reads BAR1 or sends a barrier first,
   `kfifoUpdateUsermodeDoorbell`). Without VRAM_MAP there are none: pushes are in system memory. Setting the bit needs it.
 - **What ran on a card is 1.2**, build 326bdddb99c2 on GB206. A killed channel and its waiter were seen on the version before it.

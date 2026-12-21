@@ -5,8 +5,8 @@ Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
-**Status: two native boots to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 and 20 December 2026), one for each of two
-builds.** See
+**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). GPU work (channels, copy, compute)
+has never run on a Turing card; `nvc_gputest=1` is there to try it.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 On Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test passed ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)).
 
@@ -106,6 +106,8 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |
 | `nvc_pattern=S` | after the display is lit, a test picture for S seconds: colour bars, a grey ramp, a white edge and a moving square. Off by default |
+| `nvc_gputest=1` | after the display is up: test a channel, a semaphore, copies and a compute program, each checked, with the result in `/private/var/db/nvclean.gpu` (see "The GPU test"). `2`: also when the last test's boot died in it. Off by default |
+| `nvc_gputest_delay=S` | how long after the display came up the test starts (default 40 s, at most 600) |
 | `nvc_panicwait=S` | after a panic during the start, hold the restart for S seconds so that its text can be photographed (default 60) |
 | `nvc_linger=S` | keep writing the record for S seconds after the start (default 120) |
 
@@ -170,5 +172,36 @@ A panic during the start draws its text on the boot screen (and on the new surfa
 `nvc_panicwait` seconds. Two yellow lines on top say what state the card's BAR1 was in; below them are the stage and the last
 lines of the trace. Its backtrace names this
 driver's functions by offset (`net.summyt.anathema.nvclean + N`); `tools/whereis.py <NVClean binary> N` names them.
+
+## The GPU test
+
+`nvc_gputest=1` makes the driver do the first work on the GPU by itself (`src/nvos/gputest.c`), over the same code as the GPU user
+client. No program, login or USB volume is needed. The result is 24 lines of text:
+
+```
+cat /private/var/db/nvclean.gpu
+```
+
+```
+nvclean GPU test  build 0123456789ab  2026-12-21 18:00:00 UTC
+RESULT PASS  9 of 9 steps
+NVIDIA TU116 (10de:2188), 16384 MiB, compute 0xc5c0, copy 0xc5b5
+
+ 1 open the GPU       PASS      0 ms
+ 2 memory             PASS      0 ms
+ 3 channel            PASS      0 ms  token 0x10001, doorbell 0xbb0090
+ 4 semaphore          PASS      0 ms  value right, 10 us
+ 5 copy RAM-RAM       PASS      0 ms  16384 words right, 10 us
+ 6 copy RAM-VRAM-RAM  PASS      0 ms  16384 words right, 20 us
+ 7 compute inline     PASS      0 ms  32 words right, 10 us
+ 8 compute program    PASS      0 ms  1024 words right, 10 us
+ 9 clean up           PASS      0 ms  all given back
+```
+
+(This one is from the host model, `tools/gputestcheck.c`, not from a card.) Each step is on the drive as `RUNNING` before it starts.
+The first step that fails ends the test; the display stays up, and the error notifier, Xid, GP_PUT, GP_GET, semaphore and first wrong
+word are written below the steps. The GPU gets 5 s for each piece of work. A step that does not come back is given up after 15-45 s. What a failed test used
+stays allocated until the restart. If the PC went down in the test, the next boot with `nvc_gputest=1` says `SKIPPED`, marks the step as `DIED`
+and does not run it; `nvc_gputest=2` does.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.

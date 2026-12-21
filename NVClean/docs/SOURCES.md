@@ -22,3 +22,39 @@ ours). The B550 report itself was already on `agent/nvclean` (DESCRIPTION.md) be
 
 The checked notes as a whole (196 items: 133 with a source of record, 63 removed) are kept on destinal's side and go
 to NVClean's owner for review with the later PRs (GPU interface, display pipe, Metal).
+
+# Values the GPU path uses on Turing, and their public source
+
+Checked on 21 December 2026. No channel had run on a Turing card then: this table says that NVIDIA publishes these values, not
+that they work here. Paths are in open-gpu-kernel-modules 620.70.06 unless another project is named. Short names:
+`class/` = `src/common/sdk/nvidia/inc/class/`, `tu102/` = `src/common/inc/swref/published/turing/tu102/`,
+`kernel/` = `src/nvidia/src/kernel/`.
+
+| Value (where it is used) | Source |
+|---|---|
+| **Channel class** 0xC46F, TURING_CHANNEL_GPFIFO_A (`family.c`) | `class/clc46f.h:43`; TU116 has it: `src/nvidia/generated/g_gpu_class_list.c:500`. nouveau (Linux v7.0) `drivers/gpu/drm/nouveau/nouveau_chan.c:257` |
+| **Doorbell** at BAR0 0xBB0090 = 0xB80000 + 0x30090 | `tu102/dev_vm.h:28`, `:229`; the base is added in `kernel/gpu/arch/turing/kern_gpu_tu102.c:283`, RM's own ring is `kernel/gpu/fifo/kernel_fifo.c:4204`; `class/clc361.h:33` (0x90 in the user-mode page) |
+| Doorbell value: runlist << 16, channel (RM's token is used as it is, and compared) | `tu102/dev_ctrl.h:36-37`, `kernel/gpu/fifo/arch/turing/kernel_fifo_tu102.c:55` |
+| **USERD**: GP_GET 0x88, GP_PUT 0x8C | `class/clc46f.h:61-62`, `tu102/dev_ram.h:65-66` (words 34 and 35) |
+| USERD in a memory object of the client's | `src/common/sdk/nvidia/inc/alloc/alloc_channel.h:315-318` |
+| **GPFIFO entry**: 8 bytes, address 31:2 and 7:0, length 30:10 | `class/clc46f.h:264-277` |
+| Method headers (increasing, non-increasing, increase once) | `class/clc46f.h:285-327` |
+| SET_OBJECT 0x0, NON_STALL_INTERRUPT 0x20 | `class/clc46f.h:68`, `:110` |
+| **Completion release, 64 bits**: SEM_ADDR_LO 0x5C .. SEM_EXECUTE 0x6C; RELEASE 1, WFI bit 20, 64-bit payload bit 24 | `class/clc46f.h:201-229` (operation `:210-212`, WFI `:221-223`, size `:224-226`) |
+| **Engine classes** on TU116: compute 0xC5C0, copy 0xC5B5. The driver takes them from RM's class list, not from here | `src/nvidia/generated/g_gpu_class_list.c:501-502`; `class/clc5b5.h:33` |
+| **Copy engine partner** of the graphics runlist: RM is asked; it ignores the class given as partner, but it must be a valid one | `kernel/gpu/fifo/arch/maxwell/kernel_fifo_gm107.c:931-944`, `kernel/gpu/subdevice/subdevice_ctrl_gpu_kernel.c:1652-1690`; RM asks the same way in `kernel/gpu/fifo/channel_descendant.c:139` |
+| **Snooping** of cached system memory: the map flag CACHE_SNOOP | `src/common/sdk/nvidia/inc/nvos.h:2005-2007`; used in `kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c:436-437`. nouveau sets the same two PTE fields for host memory: `nvkm/subdev/mmu/vmmgp100.c:241`, `:446`, `:492` |
+| **Page kinds**: field 11:4 of the PTE's second word; pitch 0, generic 6, invalid 7 | `tu102/dev_mmu.h:96-99`; nouveau `nvkm/subdev/mmu/tu102.c` (`tu102_mmu_kind`) |
+| VF time 0x30080 and the MMU fault registers 0x3080-0x3094, read for a stuck channel | `tu102/dev_vm.h:224`, `:114-119` |
+| No channel RAM for each runlist before Ampere, so it is not read | `src/nvidia/generated/g_kernel_fifo_nvoc.c:191-201`, `g_kernel_fifo_nvoc.h:3009` |
+
+Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
+
+| Methods | Source |
+|---|---|
+| Copy: LAUNCH_DMA 0x300 (type 1:0, flush 2, pitch 7 and 8), OFFSET_IN_UPPER 0x400 .. LINE_COUNT 0x41C, tiled 0x70C-0x750 | `class/clc5b5.h:68-108`, `:139-153`, `:207-273` |
+| Compute, inline data: LINE_LENGTH_IN 0x180, LAUNCH_DMA 0x1B0, LOAD_INLINE_DATA 0x1B4 | `class/clc5c0.h:90`, `:141`, `:174` |
+| Compute, a program: INVALIDATE_SKED_CACHES 0x298, shared window 0x2A0, SEND_PCAS_A 0x2B4, **SEND_SIGNALING_PCAS_B 0x2BC**, local window 0x7B0. Blackwell starts a program with 0x2C0 instead | `class/clc5c0.h:319`, `:340`, `:357`, `:364`, `:501` |
+| Values of the two windows | Mesa 26.3.2 (959338a) `src/nouveau/vulkan/nvk_cmd_dispatch.c:72-85` |
+| 3D clear | `class/clc597.h`, compared method by method: same offsets as Blackwell's |
+| The compute program and its launch descriptor (QMD 2.2 for 0xC5C0) | made by Mesa's compiler, `tools/agpu-shader-gen.c`; every set bit compared with Mesa's `src/nouveau/headers/nvidia/classes/clc5c0qmd.h` |
