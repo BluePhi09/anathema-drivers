@@ -5,6 +5,14 @@ A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
+## Authors
+
+- **[m1guelkx](https://github.com/miguelo96)**: original author. Started NVClean and wrote the first version, for Turing cards, which
+  reached the macOS desktop at native resolution on a GTX 1650 on 18 December 2026. Turing support, reliability and hardware tests.
+- **[destinal](https://github.com/destinal)**: Blackwell support, the mock device, the GPU interface, and the display and Metal work on Blackwell.
+
+## Status
+
 **Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** Blackwell support
 builds but has **not run on a card yet**. See [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to
 continue.
