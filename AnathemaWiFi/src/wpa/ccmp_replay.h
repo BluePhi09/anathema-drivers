@@ -2,8 +2,9 @@
  * CCMP receive replay detection (IEEE 802.11-2016 12.5.3.4.4), written from the standard.
  *
  * A receiver keeps, for every key, one packet-number counter per QoS TID, one more for data frames without a QoS
- * control field, and one for protected management frames; a frame is a replay only when its PN is not above the
- * counter it belongs to. A sender numbers all frames of a key from one PN sequence but queues and retries them per
+ * control field, and one for protected management frames. Behind each counter is a window of 64 packet numbers: aggregated
+ * frames arrive out of order when some of them are sent again, and one that is late but was never seen is not a replay. A
+ * frame is a replay when its PN was seen, or lies below the window or at or below where the key started. A sender numbers all frames of a key from one PN sequence but queues and retries them per
  * access category, so frames of different TIDs can arrive with their PNs out of order: with a single counter the
  * late ones, though genuine, are dropped.
  *
@@ -25,15 +26,20 @@ enum {
 
 /* the counters of one key (a pairwise key, or one group key index) */
 struct anx_ccmp_replay {
-	uint64_t last[ANX_CCMP_NCTR];
+	uint64_t last[ANX_CCMP_NCTR];   /* the highest PN seen */
+	uint64_t floor[ANX_CCMP_NCTR];  /* strict minimum allowed PN (0 for PTK, RSC for GTK) */
+	uint64_t mask[ANX_CCMP_NCTR];   /* bit d = 1 if (last - d) has been seen, d in 0..63 */
 };
 
 /* a key was installed: every counter starts from START (0 for a pairwise key, the RSC of the key agreement for a
  * group key) */
 static inline void anx_ccmp_replay_reset(struct anx_ccmp_replay *r, uint64_t start)
 {
-	for (int i = 0; i < ANX_CCMP_NCTR; i++)
+	for (int i = 0; i < ANX_CCMP_NCTR; i++) {
 		r->last[i] = start;
+		r->floor[i] = start;
+		r->mask[i] = 0;
+	}
 }
 
 /* six bytes, least significant first (the order of a key's RSC) */
@@ -73,12 +79,22 @@ static inline int anx_ccmp_replay_counter(const uint8_t *hdr, size_t len)
 	}
 }
 
-/* 1: PN is new for this counter, which now holds it. 0: a replay (or no such counter); nothing changes. */
+/* 1: PN is new for this counter, which now remembers it. 0: a replay, or too old to tell (or no such counter); nothing changes. */
 static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, uint64_t pn)
 {
-	if (counter < 0 || counter >= ANX_CCMP_NCTR || pn <= r->last[counter])
+	if (counter < 0 || counter >= ANX_CCMP_NCTR || pn <= r->floor[counter])
 		return 0;
-	r->last[counter] = pn;
+	uint64_t last = r->last[counter];
+	if (pn > last) {
+		uint64_t diff = pn - last;
+		r->mask[counter] = (diff >= 64) ? 1ULL : ((r->mask[counter] << diff) | 1ULL);
+		r->last[counter] = pn;
+		return 1;
+	}
+	uint64_t diff = last - pn;
+	if (diff >= 64 || (r->mask[counter] & (1ULL << diff)))
+		return 0;
+	r->mask[counter] |= (1ULL << diff);
 	return 1;
 }
 

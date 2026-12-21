@@ -1,5 +1,5 @@
 /* Host test of the CCMP replay counters (src/wpa/ccmp_replay.h): frames of different TIDs carry packet numbers that
- * are not ordered among themselves and must all be accepted; the same or a lower PN on one TID is a replay.
+ * are not ordered among themselves and must all be accepted; on one TID a PN seen before, or 64 or more behind, is a replay.
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <string.h>
@@ -73,7 +73,7 @@ int main(void)
 		check("interleaved TIDs with independent packet numbers are all accepted", ok);
 	}
 	check("the same PN again on its TID is a replay", !rx(&r, 6, 9));
-	check("a lower PN on its TID is a replay", !rx(&r, 6, 5) && !rx(&r, 0, 9));
+	check("a lower PN seen before on its TID is a replay", !rx(&r, 6, 5) && !rx(&r, 0, 3));
 	check("a replay on the non-QoS counter is caught", !rx(&r, -1, 7));
 	check("a rejected frame does not move the counter", r.last[6] == 9 && r.last[0] == 10 && rx(&r, 6, 10));
 	check("the first frame of every TID is accepted, and only once", ({
@@ -86,6 +86,16 @@ int main(void)
 	check("PN 0 is never accepted after a reset to 0", (anx_ccmp_replay_reset(&r, 0), !rx(&r, 2, 0)));
 	check("48-bit packet numbers compare in full", rx(&r, 2, 0xffffffffff00ull) && !rx(&r, 2, 0x0000ffffffffull) &&
 	    rx(&r, 2, 0xffffffffffffull));
+
+	/* aggregation: frames sent again arrive behind later ones, within the window */
+	anx_ccmp_replay_reset(&r, 0);
+	check("a late PN never seen is accepted once", rx(&r, 0, 1) && rx(&r, 0, 5) && rx(&r, 0, 3) && !rx(&r, 0, 3) &&
+	    !rx(&r, 0, 1) && !rx(&r, 0, 5) && rx(&r, 0, 2) && rx(&r, 0, 4) && !rx(&r, 0, 2) && r.last[0] == 5);
+	check("63 behind is inside the window, 64 behind is not", rx(&r, 0, 100) && rx(&r, 0, 37) && !rx(&r, 0, 37) && !rx(&r, 0, 36));
+	check("a jump past the window forgets nothing it must remember", rx(&r, 0, 1000) && !rx(&r, 0, 1000) && !rx(&r, 0, 100) &&
+	    rx(&r, 0, 999) && !rx(&r, 0, 999));
+	check("the window ends where the key started", (anx_ccmp_replay_reset(&g, 0x100), rx(&g, 0, 0x110)) && !rx(&g, 0, 0x100) &&
+	    !rx(&g, 0, 0xff) && rx(&g, 0, 0x101) && !rx(&g, 0, 0x101));
 
 	/* key install: a rekeyed pairwise key starts from 0 on every TID; a group key from the AP's RSC */
 	anx_ccmp_replay_reset(&r, 0);
