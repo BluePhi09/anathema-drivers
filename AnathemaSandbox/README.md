@@ -17,6 +17,8 @@ apply. Everything is written from the security clean room's specs and public xnu
   `AnathemaSandbox: would deny(errno) proc(pid) operation path | node N of own flags ... unsure ...`, rate-limited;
   all of them, with counts, are in `sysctl security.mac.sandbox.denies`; counters in `sysctl security.mac.sandbox.eval`.
 - Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME` limits that to processes named NAME);
+  siriactionsd, which exits unless its own sandbox denies its profile cache, is enforced anyway (`ansb_enforce_self=0`
+  leaves it in report mode);
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
 - Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
   (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the
@@ -38,7 +40,12 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
   and used only if its SHA-256 matches a pinned value (as NVClean does with firmware); a missing or different one is
   skipped with a log line, never a failure.
 - built-ins (as base profiles or by name through call 1): none are loaded. A profile that names a base still loads;
-  its "delegate" answers then deny, marked `unsure base` in report mode. Call 1 still only records the process.
+  its "delegate" answers then deny, marked `unsure base` in report mode. Call 1 still only records the process for
+  a 27.3 built-in name and is EINVAL for any other; call 22 ("is there a built-in X") answers 0 only for the 14 names
+  of 27.3's collection, ENOENT otherwise. Answering 0 for every name made libsandbox hand siriactionsd's own profile
+  (com.apple.siriactionsd.sb) to call 1 as a built-in, so nothing was applied; now it compiles it and uses call 0.
+- the posix_spawn "Sandbox" attribute launchd passes at an app extension's exec ("application", "plugin"): logged
+  (`exec_spawn_sandbox_attr`), not applied; what the kernel does with it is open (clean/QUESTIONS.md Q-SB1).
 
 ## Tests
 
