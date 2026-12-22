@@ -1,5 +1,7 @@
 # build.sh output (tc_data.c carries a build's trust cache: never commit it)
 tc_data.c
+# roots_data.c carries Apple's root certificates, fetched at build time: never commit it
+roots_data.c
 *.o
 /AnathemaAMFI
 *.kext/
