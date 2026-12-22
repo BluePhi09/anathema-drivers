@@ -1,0 +1,181 @@
+/* Host test of the chip side (rge.cpp, rge_r26.cpp) against a simulated register file: run tests/run.sh.
+ * The simulation knows only what the driver itself relies on (OpenBSD's rge(4)): the indirect MAC and PHY windows with
+ * their busy bits, the reset and FIFO bits, and the PHY's patch handshake. It says nothing about real silicon. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../rge_var.h"
+
+static uint8_t R[0x10000];
+static uint16_t mac[3][0x8000], phy[0x8000];	/* the MAC's microcode RAM has pages, picked by 0xe446 */
+static uint32_t macocp, phyocp, ephyar, csiar, hwrev;
+static unsigned long macwrites, badmac;
+static int inputs, inputLen, inputCsum, errors, failures;
+
+#define CHECK(c) do { if (!(c)) { failures++; printf("FAIL %s:%d: %s (rev %08x)\n", __FILE__, __LINE__, #c, hwrev); } } while (0)
+
+void IODelay(unsigned us) { (void)us; }
+static int page() { return mac[0][0xe446 >> 1] & 3; }
+static uint16_t *macreg(uint32_t reg) { int p = reg >= 0xf800 && reg < 0xfa00 ? page() : 0; return &mac[p > 2 ? 2 : p][reg >> 1]; }
+
+uint32_t fake_read(uint32_t reg, int size) {
+	uint32_t v = 0;
+	if (reg == RGE_MACOCP) return *macreg((macocp >> 16 & 0x7fff) << 1);
+	if (reg == RGE_PHYOCP) return phyocp;
+	if (reg == RGE_EPHYAR) return ephyar;
+	if (reg == RGE_CSIAR) return csiar;
+	memcpy(&v, R + reg, size);
+	if (reg <= RGE_TXCFG && reg + size > RGE_TXCFG) return (v & ~RGE_TXCFG_HWREV) | hwrev;
+	if (reg == RGE_CMD) return v & ~RGE_CMD_RESET;
+	if (reg == RGE_MCUCMD) return v | 0x32;		/* FIFOs empty, link list ready */
+	if (reg == RGE_TWICMD) return v | 0x0200;
+	return v;
+}
+void fake_write(uint32_t reg, uint32_t val, int size) {
+	if (reg == RGE_MACOCP) {
+		macocp = val;
+		if (val & RGE_MACOCP_BUSY) {
+			uint32_t r = (val >> 16 & 0x7fff) << 1;
+			*macreg(r) = val; macwrites++;
+			if (r >= 0xfa00 && r < 0xfc00) badmac++;	/* past the microcode RAM page */
+		}
+		return;
+	}
+	if (reg == RGE_PHYOCP) {
+		uint32_t r = (val >> 16 & 0x7fff) << 1;
+		if (val & RGE_PHYOCP_BUSY) {
+			phy[r >> 1] = val; phyocp = 0;
+			if (r == 0xb820) phy[0xb800 >> 1] = val & 0x10 ? 0x40 : 0;
+			if (r == 0xa400) phy[r >> 1] &= ~0x8000;
+		} else {
+			phyocp = RGE_PHYOCP_BUSY | (r == 0xa420 ? 3 : phy[r >> 1]);
+		}
+		return;
+	}
+	if (reg == RGE_EPHYAR) { ephyar = val ^ RGE_EPHYAR_BUSY; return; }
+	if (reg == RGE_CSIAR) { csiar = val ^ RGE_CSIAR_BUSY; return; }
+	if (reg == RGE_ISR) { uint32_t v; memcpy(&v, R + reg, 4); v &= ~val; memcpy(R + reg, &v, 4); return; }
+	memcpy(R + reg, &val, size);
+}
+
+static struct rge_softc sc;
+static uint8_t txring[RGE_TX_CNT * 32], rxring[RGE_RX_CNT * 32], txbuf[RGE_TX_CNT * RGE_BUF_SIZE], rxbuf[RGE_RX_CNT * RGE_BUF_SIZE];
+static uint32_t cfg(void *, int) { return 0; }
+static void setcfg(void *, int, uint32_t) {}
+static void in(void *, const uint8_t *, int len, int csum, int) { inputs++; inputLen = len; inputCsum = csum; }
+static void ierr(void *) { errors++; }
+static void oerr(void *, int) { errors++; }
+static void txdone(void *) {}
+
+static int bring(uint32_t rev) {
+	memset(R, 0, sizeof R); memset(mac, 0, sizeof mac); memset(phy, 0, sizeof phy); memset(&sc, 0, sizeof sc);
+	hwrev = rev; macwrites = badmac = 0;
+	uint8_t a[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+	memcpy(R + 0x19e0, a, 6); memcpy(R, a, 6);
+	sc.sc_dev.dv_xname = "test"; sc.sc_input = in; sc.sc_ierror = ierr; sc.sc_oerror = oerr; sc.sc_txdone = txdone;
+	sc.sc_cfg_read32 = cfg; sc.sc_cfg_write32 = setcfg;
+	sc.rge_tx_list = (struct rge_tx_desc *)txring; sc.rge_rx_list = (struct rge_rx_desc *)rxring;
+	sc.rge_tx_buf = txbuf; sc.rge_rx_buf = rxbuf; sc.rge_tx_buf_pa = 0x10000000; sc.rge_rx_buf_pa = 0x20000000;
+	sc.rge_flags = RGE_FLAG_MSI;
+	return rge_attach(&sc);
+}
+
+static uint32_t txcmd(int i) {
+	return sc.rge_flags & RGE_FLAG_TXDESCV2 ? ((struct rge_tx_desc_v2 *)txring)[i].rge_cmdsts : ((struct rge_tx_desc *)txring)[i].rge_cmdsts;
+}
+
+/* a frame of LEN bytes in slot IDX, as the chip leaves it; ok = checksums good */
+static void deliver(int idx, int len, int ok, int firstlast) {
+	if (sc.rge_flags & RGE_FLAG_RXDESCV2) {
+		struct rge_rx_desc_v2 *d = &((struct rge_rx_desc_v2 *)rxring)[idx];
+		d->rx_qword0.rge_extsts = RGE_RDEXTSTS_IPV4;
+		d->rx_qword0.rge_cmdsts = len | RGE_RDCMDSTS_TCPPKT_V2 | (firstlast & 2 ? RGE_RDCMDSTS_SOF_V2 : 0) | (firstlast & 1 ? RGE_RDCMDSTS_EOF_V2 : 0) | (ok ? 0 : RGE_RDCMDSTS_TCPCSUMERR_V2);
+	} else {
+		struct rge_rx_desc *d = &((struct rge_rx_desc *)rxring)[idx];
+		d->hi_qword1.rx_qword4.rge_extsts = RGE_RDEXTSTS_IPV4 | RGE_RDEXTSTS_TCPPKT | (ok ? 0 : RGE_RDEXTSTS_TCPCSUMERR);
+		d->hi_qword1.rx_qword4.rge_cmdsts = len | (firstlast & 2 ? RGE_RDCMDSTS_SOF : 0) | (firstlast & 1 ? RGE_RDCMDSTS_EOF : 0);
+	}
+}
+
+/* the length the driver gives the chip for a frame of LEN bytes with this UDP destination port */
+static int sent(int len, int port) {
+	uint8_t *b = txbuf; memset(b, 0, 256);
+	b[12] = 0x08; b[14] = 0x45; b[23] = 17; b[36] = port >> 8; b[37] = port;
+	rge_encap(&sc, 0, len);
+	return txcmd(0) & 0xffff;
+}
+
+int main() {
+	static const struct { uint32_t rev; const char *name; int txv2, rxv2, macmcu; } chip[] = {
+		{0x60900000, "RTL8125", 0, 0, 1}, {0x64100000, "RTL8125B", 0, 0, 1}, {0x68100000, "RTL8125BP", 0, 1, 1},
+		{0x68800000, "RTL8125D", 0, 1, 1}, {0x68900000, "RTL8125D", 0, 1, 1},
+		{0x64900000, "RTL8126", 1, 1, 1}, {0x64a00000, "RTL8126", 1, 1, 1},
+	};
+	for (auto &c : chip) {
+		CHECK(rge_known(c.rev));
+		CHECK(bring(c.rev) == 0);
+		CHECK(!strcmp(sc.rge_chipname, c.name));
+		CHECK(!!(sc.rge_flags & RGE_FLAG_TXDESCV2) == c.txv2 && !!(sc.rge_flags & RGE_FLAG_RXDESCV2) == c.rxv2);
+		CHECK(sc.rge_flags & RGE_FLAG_MSI);	/* the flag bits must not overlap */
+		CHECK(badmac == 0);
+		CHECK(mac[0][0xfc26 >> 1] == 0x8000 && mac[0][0xfc48 >> 1] != 0);	/* microcode switched on */
+		/* the version at the end of page 2 is what the driver compares before loading: a second init must not load */
+		CHECK(mac[2][0xf9f8 >> 1] != 0);
+		macwrites = 0;
+		CHECK(rge_init(&sc) == 0);
+		CHECK(macwrites < 400);
+		CHECK(sc.sc_running && (R[RGE_CMD] & (RGE_CMD_TXENB | RGE_CMD_RXENB)) == (RGE_CMD_TXENB | RGE_CMD_RXENB));
+		CHECK((mac[0][0xeb58 >> 1] & 3) == (c.txv2 ? 2 : 1));
+		CHECK(!!(R[RGE_RXCFG + 3] & (RGE_RXCFG_ENBDESCV1 >> 24)) == !c.rxv2);
+
+		/* receive: good, bad checksum, a frame in two pieces, one after it, and the ring's wrap */
+		inputs = errors = 0;
+		deliver(0, 64 + 4, 1, 3); rge_rxeof(&sc);
+		CHECK(inputs == 1 && inputLen == 64 && (inputCsum & RGE_RXCSUM_L4_OK) && (inputCsum & RGE_RXCSUM_IP4_OK));
+		deliver(1, 64 + 4, 0, 3); rge_rxeof(&sc);
+		CHECK(inputs == 2 && (inputCsum & RGE_RXCSUM_L4) && !(inputCsum & RGE_RXCSUM_L4_OK));
+		deliver(2, 2048, 1, 2); deliver(3, 100, 1, 1); deliver(4, 100, 1, 3); rge_rxeof(&sc);
+		CHECK(inputs == 3 && errors == 1);
+		for (int i = 5; i < RGE_RX_CNT + 5; i++) { deliver(i % RGE_RX_CNT, 1518, 1, 3); rge_rxeof(&sc); }
+		CHECK(inputs == 3 + RGE_RX_CNT && sc.rge_rxq_considx == 5);
+
+		/* transmit: short frames are padded, the 8125 and 8125B also for the PTP ports */
+		bool ptp = c.rev == 0x60900000 || c.rev == 0x64100000;
+		CHECK(sent(42, 53) == RGE_MIN_FRAMELEN);
+		CHECK(sent(74, 319) == (ptp ? 34 + RGE_MIN_PATCHLEN : 74));
+		CHECK(sent(74, 320) == (ptp ? 34 + RGE_MIN_PATCHLEN : 74));
+		CHECK(sent(74, 321) == 74);
+		CHECK(sent(1514, 319) == 1514);
+		rge_encap(&sc, RGE_TX_CNT - 1, 100);
+		CHECK(txcmd(RGE_TX_CNT - 1) & RGE_TDCMDSTS_EOR);
+
+		/* interrupts that never arrive */
+		struct rge_lostintr l = {0, 0, 0};
+		uint32_t st, all = 0xffffffff, zero = 0;
+		memcpy(R + RGE_IMR, &sc.rge_intrs, 4); memcpy(R + RGE_ISR, &zero, 4);
+		CHECK(!rge_lost_intr(&sc, &l) && !rge_polling(&l));		/* an idle link */
+		st = sc.rge_intrs; memcpy(R + RGE_ISR, &st, 4);
+		CHECK(rge_lost_intr(&sc, &l) && rge_lost_intr(&sc, &l) && !rge_polling(&l));
+		l.seen++;
+		CHECK(!rge_lost_intr(&sc, &l) && l.missed == 0);		/* one came after all */
+		memcpy(R + RGE_IMR, &zero, 4);
+		CHECK(!rge_lost_intr(&sc, &l));				/* the filter has it already */
+		memcpy(R + RGE_IMR, &sc.rge_intrs, 4);
+		for (int i = 0; i < RGE_LOSTINTR_MAX; i++) rge_lost_intr(&sc, &l);
+		CHECK(rge_polling(&l));
+		memcpy(R + RGE_ISR, &all, 4);
+		CHECK(!rge_lost_intr(&sc, &l));				/* the card is gone */
+
+		memset(R + RGE_ISR, 0, 4);
+		rge_stop(&sc);
+		CHECK(!sc.sc_running);
+		/* sleep: the microcode RAM is lost, the next init must load it again */
+		memset(mac, 0, sizeof mac);
+		CHECK(rge_init(&sc) == 0 && mac[0][0xfc48 >> 1] != 0 && mac[2][0xf9f8 >> 1] != 0);
+	}
+	CHECK(!rge_known(0x70800000));	/* RTL8125CP: Apple's driver */
+	CHECK(!rge_known(0x54100000));	/* an RTL8168 */
+	CHECK(bring(0x70800000) != 0);
+	printf("%s\n", failures ? "FAILED" : "ok");
+	return failures != 0;
+}

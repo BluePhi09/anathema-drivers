@@ -75,9 +75,10 @@ struct rge_softc {
 	uint32_t		rge_hwrev;
 	const char		*rge_chipname;
 	uint32_t		rge_flags;
-#define RGE_FLAG_DESCV2		0x00000001
-#define RGE_FLAG_MSI		0x00000002
-#define RGE_FLAG_MULTIVEC	0x00000004
+#define RGE_FLAG_RXDESCV2	0x00000001
+#define RGE_FLAG_TXDESCV2	0x00000002
+#define RGE_FLAG_MSI		0x00000004
+#define RGE_FLAG_MULTIVEC	0x00000008
 
 	/* the firmware tables (OpenBSD: rge_loadfirmware) */
 	const struct rge_pair	*rge_macp;
@@ -85,7 +86,7 @@ struct rge_softc {
 	int			rge_nmac;
 	int			rge_nphy;
 	uint16_t		rge_rcodever;
-	uint64_t		rge_mcodever;	/* RTL8126: MAC microcode version (rge_mac_config_ext_mcu) */
+	uint64_t		rge_mcodever;	/* MAC microcode version (rge_mac_config_mcu) */
 
 	uint32_t		rge_intrs;
 	int			rge_timerintr;
@@ -134,7 +135,18 @@ struct rge_softc {
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
 
+/* interrupts that never arrive (AnathemaRGE.cpp's timer): see rge_lost_intr */
+struct rge_lostintr {
+	uint32_t	seen;		/* interrupts handled */
+	uint32_t	last;		/* seen at the last check */
+	uint32_t	missed;		/* checks in a row that found work nobody signalled */
+};
+#define RGE_LOSTINTR_MAX	3
+static inline int rge_polling(const struct rge_lostintr *l) { return l->missed >= RGE_LOSTINTR_MAX; }
+
 /* rge.cpp */
+int	rge_known(uint32_t hwrev);
+int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);
 int	rge_attach(struct rge_softc *);
 int	rge_init(struct rge_softc *);
 void	rge_stop(struct rge_softc *);
@@ -151,12 +163,16 @@ int	rge_link_speed(struct rge_softc *, int *fdx);
 void	rge_tick(struct rge_softc *);
 int	rge_stats_read(struct rge_softc *);
 
-/* register access (OpenBSD: bus_space over the BAR) */
+/* register access (OpenBSD: bus_space over the BAR); tests/ puts a simulated chip in its place */
+#ifdef RGE_HOST_TEST
+#include "tests/fakechip.h"
+#else
 #define RGE_WRITE_4(sc, reg, val) (*(volatile uint32_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_WRITE_2(sc, reg, val) (*(volatile uint16_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_WRITE_1(sc, reg, val) (*(volatile uint8_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_READ_4(sc, reg)	(*(volatile uint32_t *)((sc)->rge_regs + (reg)))
 #define RGE_READ_2(sc, reg)	(*(volatile uint16_t *)((sc)->rge_regs + (reg)))
 #define RGE_READ_1(sc, reg)	(*(volatile uint8_t *)((sc)->rge_regs + (reg)))
+#endif
 
 #endif /* ANATHEMA_RGE_VAR_H */
