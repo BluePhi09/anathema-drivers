@@ -21,6 +21,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -710,11 +711,22 @@ static uint32_t rbind(struct race *r, uint32_t op, uint32_t h, uint64_t va)
     struct agpu_vm_bind b = { 1, 0, 0, 0, 0, 0, (uint64_t)(uintptr_t)&o };
     return rcall(r, AGPU_VM_BIND, &b, sizeof b, 0, 0, 0, 0);
 }
+/* a fault in this program: where, and which racing thread (kind) was in it */
+static __thread int raceKind = -1;
+static void faulted(int sig, siginfo_t *si, void *uc)
+{
+    char l[160];
+    int n = snprintf(l, sizeof l, "FAIL fault                   signal %d at %p, racing thread kind %d\n", sig, si ? si->si_addr : 0, raceKind);
+    (void)uc;
+    if (write(1, l, (size_t)n) < 0 || (console >= 0 && write(console, l, (size_t)n) < 0)) {}
+    _exit(3);
+}
 static void *raceUser(void *p)
 {
     struct race *r = ((struct racer *)p)->r;
     const int kind = ((struct racer *)p)->kind;
     const uint32_t word = ((struct racer *)p)->word;
+    raceKind = kind;
     uint64_t own = 0, h, v, at, len;
     uint32_t i, e;
     for (i = 0; !r->stop; i++) {
@@ -1097,6 +1109,10 @@ int main(int argc, char **argv)
     int i, only = 0, more = 0, race = 0, fault = 0, abi = 0;
     uint32_t r;
     uint64_t ver, feat;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = faulted; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0);
     io_object_t svc;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sync")) only = 1;
