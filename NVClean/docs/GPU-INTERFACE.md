@@ -101,12 +101,15 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
   `tile_flags` with the PTE kind in 15:8; `align` (power of two). VRAM|GART takes VRAM and falls back to system memory
   only when VRAM is full, as nouveau. With MAPPABLE and no VRAM_MAP bit the buffer is in system memory, and VRAM|MAPPABLE
   without GART is refused (`kIOReturnUnsupported`). Out: `handle`, final `domain` (read it: it says where the buffer
-  is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`). "Full" is
+  is), `size` (page-rounded), `map_handle` (a number of its own, never that of a later buffer under the same handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`). "Full" is
   also the caller's limit, so VRAM|GART then falls back too.
 - **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. System memory is
   mapped cached. VRAM is mapped (through BAR1, write-combined) only if the feature bit VRAM_MAP is set; otherwise its
   `map_handle` is 0, VRAM_BAR_SIZE and `vram_bar_size` are 0, and the CPU reaches it through copies by the GPU. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
   mapping with PROT_NONE) is not offered in 1.0. Unmap with `IOConnectUnmapMemory64`.
+  One mapping per buffer per program: IOKit gives every map of a buffer in one task the same mapping (`kIOMapUnique` is not
+  among the options a program may pass), and `IOConnectUnmapMemory64` takes it whatever address it is given, also from under
+  another thread. Map a buffer once and share the address between threads, as libdrm's `bo->map`.
 - **BO_CLOSE** drops the handle. The memory is freed when no VA mapping and no CPU mapping of it remains (as GEM with
   VM_BIND). Unmap before closing: `IOConnectUnmapMemory64` finds a mapping by its handle, so one left over stays, with its
   memory, until the connection's port is gone.

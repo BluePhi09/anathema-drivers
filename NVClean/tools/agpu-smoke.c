@@ -55,7 +55,6 @@ extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint
 #define kCFStringEncodingUTF8 0x08000100u
 #define kCFNumberSInt32Type 3
 #define kIOMapAnywhere 1u
-#define kIOMapUnique 0x400u     /* IOTypes.h: a mapping of its own, not one another thread of this task already has */
 
 #define R_NODEVICE   0xe00002c0u
 #define R_BADARG     0xe00002c2u
@@ -741,18 +740,18 @@ static void *raceUser(void *p)
             rnote(r, e, 0);
             if (!e && (e = rbind(r, AGPU_VM_BIND_OP_UNMAP, 0, RACE_VA))) rnote(r, e, 0);
             break;
-        case 11:
+        case 11: {      /* mapped, written, unmapped, by its map handle, while the buffer is closed */
+            struct agpu_bo_info b;
             at = len = 0;
-            /* unique: two threads mapping the same buffer would otherwise get one shared mapping, and the first unmap
-             * takes it from under the other (SIGSEGV in the program on the 5060 Ti, land4-race) */
-            if (!IOConnectMapMemory64(r->c, x, mach_task_self(), &at, &len, kIOMapAnywhere | kIOMapUnique)) {
+            if (rcall(r, AGPU_BO_INFO, 0, 0, &h, 0, &b, sizeof b) || !b.map_handle) { rnote(r, R_NOTFOUND, 0); break; }
+            if (!IOConnectMapMemory64(r->c, (uint32_t)b.map_handle, mach_task_self(), &at, &len, kIOMapAnywhere)) {
                 volatile uint32_t *q = (volatile uint32_t *)(uintptr_t)at;
                 q[word] = i; q[len / 4 - 1 - word] = i;
                 e = q[word] != i;          /* the pages are this program's for as long as it has them mapped */
                 rnote(r, e ? 1 : 0, 0);
-                IOConnectUnmapMemory64(r->c, x, mach_task_self(), at);
+                IOConnectUnmapMemory64(r->c, (uint32_t)b.map_handle, mach_task_self(), at);
             }
-            break;
+            break; }
         case 12: { struct agpu_bo_info b; rnote(r, rcall(r, AGPU_BO_INFO, 0, 0, &h, 0, &b, sizeof b), 0); break; }
         case 20: {
             struct { struct agpu_sync_wait w; struct agpu_sync_point p; } w = { { 200000, 0, 1 }, { x, 0, 5 } };
@@ -793,10 +792,13 @@ static uint32_t raceMake(struct race *r, int what)
     }
     return rcall(r, AGPU_SYNC_CREATE, 0, 0, &v, &v, 0, 0) ? 0 : (uint32_t)v;
 }
+/* One thread maps the buffers: IOKit gives every map of one buffer in a task the same mapping (kIOMapUnique is not among the
+ * options a program may pass) and IOConnectUnmapMemory64 takes it, whatever the address, from under any other thread that
+ * has it (SIGSEGV on the 5060 Ti in land4-race and land5-race; xnu IOUserClient.cpp, is_io_connect_unmap_memory_from_task). */
 static int races(const struct bo *sys, int32_t ch, uint32_t s, const uint32_t *classes)
 {
     static const struct { const char *name; uint32_t end; int kinds[4]; } t[] = {
-        { "race: channels", AGPU_CHANNEL_FREE, { 0, 0, 1, 1 } }, { "race: buffers", AGPU_BO_CLOSE, { 10, 11, 11, 12 } },
+        { "race: channels", AGPU_CHANNEL_FREE, { 0, 0, 1, 1 } }, { "race: buffers", AGPU_BO_CLOSE, { 10, 11, 12, 12 } },
         { "race: sync objects", AGPU_SYNC_DESTROY, { 20, 20, 21, 22 } } };
     uint32_t i, k, n, r, r2 = 0, bad;
     int go = 1;

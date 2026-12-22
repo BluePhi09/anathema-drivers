@@ -210,6 +210,7 @@ struct Bo {
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
     bool closed;
+    uint32_t mapId;                 // its map handle (mapIdFor)
     GAccount *account;
     Cost cost;                      // taken from it
     int refs;                       // the descriptor's when nobody has it mapped
@@ -254,6 +255,14 @@ static bool reapBos(void)
     }
     return leftBos != nullptr;
 }
+
+// A buffer's map handle (the memory type of IOConnectMapMemory64) is its handle's slot with a number of its own, never that of
+// a later buffer in the same slot: IOConnectUnmapMemory64 asks the client for the memory of that type again and takes a mapping
+// of it at whatever address, so an unmap that comes after the close would take a new buffer's mapping from under the program.
+static const uint32_t kMapSlotBits = 20;            // kHandlesMax
+static_assert(kHandlesMax <= 1u << kMapSlotBits, "map handles hold the slot");
+static uint32_t mapIdFor(uint32_t h, uint32_t gen) { return (h - 1) | gen << kMapSlotBits; }
+static uint32_t mapSlot(uint32_t id) { return (id & ((1u << kMapSlotBits) - 1)) + 1; }
 
 struct Bind { uint64_t va, size, boOffset; Bo *bo; uint32_t kind; };
 
@@ -322,6 +331,7 @@ class NVCleanGPUClient : public IOUserClient {
     bool vmReady;
     Table<GSync> syncs;
     Table<Bo> bos;
+    uint32_t mapGen;                // lock
     Table<Chan> chans;
     Bind *binds;
     uint32_t nbinds, bindCap;
@@ -649,13 +659,15 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     bool map = b->buf != nullptr;
     IOLockLock(lock);
     uint32_t h = bos.put(b, account);
+    if (h) { mapGen = mapGen % ((1u << (32 - kMapSlotBits)) - 1) + 1; b->mapId = mapIdFor(h, mapGen); }
+    const uint32_t mapId = b->mapId;
     IOLockUnlock(lock);             // from here another thread of the program can close it
     if (!h) { boFree(conn, b); return kIOReturnNoResources; }
     i->handle = h;
     i->domain = domain | (i->domain & (AGPU_BO_DOMAIN_MAPPABLE | AGPU_BO_DOMAIN_NO_SHARE));
     i->size = size;
     i->offset = 0;
-    i->map_handle = map ? h : 0;
+    i->map_handle = map ? mapId : 0;
     return kIOReturnSuccess;
 }
 
@@ -665,7 +677,7 @@ IOReturn NVCleanGPUClient::boInfo(uint64_t h, agpu_bo_info *out)
     Bo *b = bos.get(h);
     if (b) {
         bzero(out, sizeof(*out));
-        out->handle = (uint32_t)h; out->domain = b->domain; out->size = b->size; out->map_handle = b->buf ? h : 0;
+        out->handle = (uint32_t)h; out->domain = b->domain; out->size = b->size; out->map_handle = b->buf ? b->mapId : 0;
         out->tile_mode = b->tileMode; out->tile_flags = b->tileFlags;
     }
     IOLockUnlock(lock);
@@ -689,7 +701,8 @@ IOReturn NVCleanGPUClient::clientMemoryForType(UInt32 type, IOOptionBits *option
 {
     IOLockLock(lock);
     if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }      // not among the active calls that teardown waits for
-    Bo *b = bos.get(type);
+    Bo *b = bos.get(mapSlot(type));
+    if (b && b->mapId != type) b = nullptr;
     IOMemoryDescriptor *md = b ? b->buf : nullptr;
     if (md) md->retain();
     IOLockUnlock(lock);

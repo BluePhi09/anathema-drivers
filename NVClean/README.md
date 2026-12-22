@@ -56,6 +56,9 @@ limits, and have the faults listed below: **none of them may be handed out**). T
   - A mapping made (`IOConnectMapMemory64`) while the connection closes could use a freed buffer.
   - `VM_BIND` that takes a hole out of a binding could leave a piece mapped without a record of it, so the GPU still reached the buffer after it was freed.
   - Long chains of `SYNC_TRANSFER` overflowed the kernel's stack, and rings of them were never freed.
+  - A buffer's map handle was its handle, so an unmap that came after the close took the mapping of the next buffer under that
+    handle (IOKit unmaps any mapping of the memory it is given, at any address): a fault in the program, not freed memory. Found on
+    the 5060 Ti by agpu-smoke --race (land5-race); map handles are now never reused.
 - A program can keep the GPU busy or hang its own channel. The picture is drawn by the CPU, so it should stay; not tried.
 - It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
   address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can

@@ -156,7 +156,8 @@ struct agpu_zcull_info {
  * A BO's memory is mapped into the caller with IOConnectMapMemory64(connection, type = map_handle, ...): system memory
  * cached, VRAM write-combined and only with AGPU_FEATURE_VRAM_MAP. Without that bit VRAM has map_handle 0, VRAM | GART |
  * MAPPABLE is system memory, and VRAM | MAPPABLE is refused (kIOReturnUnsupported): the CPU reaches VRAM through copies by
- * the GPU. kIOMapFixedAddress places a mapping (AGPU_FEATURE_MAP_FIXED). */
+ * the GPU. kIOMapFixedAddress places a mapping (AGPU_FEATURE_MAP_FIXED). A task has one mapping of a BO, which any
+ * IOConnectUnmapMemory64 of its map_handle removes: map once per program. map_handle is never that of an earlier BO. */
 #define AGPU_BO_DOMAIN_VRAM      (1u << 1)      /* NOUVEAU_GEM_DOMAIN_* values */
 #define AGPU_BO_DOMAIN_GART      (1u << 2)      /* system memory the GPU reaches over PCIe */
 #define AGPU_BO_DOMAIN_MAPPABLE  (1u << 3)      /* the CPU will map it: see above for VRAM */

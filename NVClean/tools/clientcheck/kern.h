@@ -89,6 +89,7 @@ public:
     uint64_t phys = 0, length = 0;
     uint8_t *bytes = nullptr;
     int prepared = 0;
+    int fd = -1;                    /* an IOBufferMemoryDescriptor's pages: a memory file, which every mapping of it maps again */
     static IOMemoryDescriptor *withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t);
     static IOMemoryDescriptor *forUser(const void *p, uint64_t n);
     void free() override;
