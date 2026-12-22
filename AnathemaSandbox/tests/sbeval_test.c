@@ -331,7 +331,9 @@ int main(void) {
         x.ops[5] = 7;
         assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "out-of-range address (operation)"));
         x.ops[5] = 0;
-        x.regex[x.nregex++] = pb_obj(&x, (const uint8_t[]){ 0, 0, 0, 2, 0, 0 }, 6, 1); /* wrong magic */
+        x.regex[x.nregex++] = pb_obj(&x, (const uint8_t[]){ 0, 0, 0, 2, 0, 0 }, 6, 1); /* wrong magic: counted */
+        assert(!parse(&x, &y, 0) && y.odd_regex == 1);
+        x.regex[0] = 0x7000; /* past the end */
         assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "invalid regex"));
         x.nregex = 0;
         x.flags = 4;

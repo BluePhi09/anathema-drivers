@@ -72,6 +72,8 @@ struct anx_sbp {
     uint16_t flags, nodes, nregex, nidx;
     uint8_t nvars, nstate, nen, ntest;
     uint8_t platform;            /* 1: the platform profile, whose flags are not masked */
+    uint16_t odd_regex;          /* regex objects that do not look like spec/03's AppleMatch blob (Q22 f) */
+    uint32_t odd_regex_at;       /* the first one's byte offset */
     const struct anx_sbp *base;  /* header bit2: the named base profile, set by whoever resolves the name */
 };
 
@@ -250,8 +252,14 @@ static inline int anx_sbp_parse(struct anx_sbp *p, const uint8_t *b, uint32_t le
     if (p->data0 > len) ANX_BAD("truncated", p->node0 > len ? t : p->node0);
     for (unsigned i = 0; i < p->nregex; i++) {
         uint32_t n;
-        if (!(z = anx_sbp_obj(p, anx_le16(b + p->t_regex + 2 * i), &n)) || !anx_re_valid(z, n))
-            ANX_BAD("invalid regex", p->t_regex + 2 * i);
+        uint16_t a = anx_le16(b + p->t_regex + 2 * i);
+        uint32_t o = anx_sbp_data(p, a, 6);
+        if (!o) ANX_BAD("invalid regex", p->t_regex + 2 * i);
+        /* Every profile libsandbox made on 27.3 failed spec/03's blob check as we read it, so a regex that fails
+         * it (or whose object is not {u16 count, bytes}) is counted, not refused: no regex is matched yet anyway
+         * (every regex filter is "not known"). */
+        z = anx_sbp_obj(p, a, &n);
+        if ((!z || !anx_re_valid(z, n)) && !p->odd_regex++) p->odd_regex_at = o + 2;
     }
     const uint32_t tabs[4] = { p->t_vars, p->t_state, p->t_en, p->t_test };
     const unsigned counts[4] = { p->nvars, p->nstate, p->nen, p->ntest };

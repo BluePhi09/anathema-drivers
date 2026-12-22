@@ -469,6 +469,18 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
         return old;
     }
     anx_inc(profiles);
+    if (f->sbp.odd_regex) {
+        char hx[64];
+        size_t at = 0;
+        for (uint32_t i = f->sbp.odd_regex_at - 2; i < f->sbp.odd_regex_at + 14 && i < len && at + 4 < sizeof hx; i++) {
+            hx[at++] = "0123456789abcdef"[f->blob[i] >> 4];
+            hx[at++] = "0123456789abcdef"[f->blob[i] & 15];
+            hx[at++] = ' ';
+        }
+        hx[at] = 0;
+        printf("AnathemaSandbox: profile %llx: %u of %u regex objects are not spec/03's AppleMatch blob (first at 0x%x: %s)\n",
+               f->hash, f->sbp.odd_regex, f->sbp.nregex, f->sbp.odd_regex_at, hx);
+    }
     const char *base = anx_sbp_base_name(&f->sbp);
     printf("AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex, flags 0x%x%s%s%s\n", f->hash, len,
            f->sbp.nodes, f->sbp.nregex, f->sbp.flags, base ? ", base " : "", base ? base : "",
