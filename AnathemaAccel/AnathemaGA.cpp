@@ -13,6 +13,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
+#include <sys/vnode.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
@@ -89,6 +90,7 @@ struct GAState {
 	bool legacyPipes;
 	bool nouveau;                   // an NVIDIA card AnathemaNouveau drives
 	bool metalOff;                  // "AnathemaMetalOff" seen on the PCI device: metal and pipes off from then on
+	bool layerLooked;               // the Metal layer was looked for (metal_policy.h anaPipeOpenLooksForLayer)
 	IOBufferMemoryDescriptor *stamps;
 	// the software VBL (framebuffers without a hardware 'vbl ') and the pipes' flip polls run on this loop
 	IOWorkLoop *loop;
@@ -131,6 +133,9 @@ struct DPState {
 	uint64_t flipAt;                // when that frame was handed over
 	bool flipWaited;                // it was not done yet when the family first asked
 	uint64_t perfAt;                // performTransaction of the live transaction
+	volatile uintptr_t heldTx;      // the live transaction, held back while the GPU still draws its surface (dp_showHeld);
+	                                // kShowing while it is being handed to the framebuffer
+	uint64_t heldMark, heldAt;      // the newest submission into its surface when it came, and when
 	IOTimerEventSource *txPoll;     // asks done() until the frame is shown (on the accelerator's loop)
 	thread_call_t announce;
 	int announceTries;
@@ -154,7 +159,8 @@ typedef bool (*start_fn)(void *, IOService *);
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
 // Until the Metal layer finds that the Vulkan device behind this GPU is the host's CPU (lavapipe through Venus), which
-// the kernel cannot see: then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
+// the kernel cannot see, or the first pipe client finds no Metal layer installed (metalOffWithoutLayer, AnathemaGA
+// marks the same itself): then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
 // the PCI device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on
 // it is as with anametal=0: WindowServer composites in software from its next start.
 static bool metalTurnedOff(AnathemaGA *ga)
@@ -162,7 +168,7 @@ static bool metalTurnedOff(AnathemaGA *ga)
 	if (!ga) return false;
 	if (!ga->st.metalOff && ga->st.pci && ga->st.pci->getProperty("AnathemaMetalOff")) {
 		ga->st.metalOff = true;
-		IOLog("anathema-ga: Metal and display pipes off from now on: no hardware Vulkan device behind this GPU\n");
+		IOLog("anathema-ga: Metal and display pipes off from now on: no Metal layer or no hardware Vulkan device\n");
 	}
 	return ga->st.metalOff;
 }
@@ -484,9 +490,39 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 	IOLog("anathema-ga: newDisplayPipe -> %p\n", pipe);
 	return (uintptr_t)pipe;
 }
+// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): Metal and pipes off for the boot, marked as the
+// gate's CPU turn-off marks them (AnathemaVirtGPU ANVGPU_METAL_CPU), so AnathemaFB, the AGDC service and a later
+// WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
+static void metalOffWithoutLayer(AnathemaGA *ga)
+{
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = NULLVP;
+	const int err = ctx ? vnode_lookup(kAnaMetalLayerPath, 0, &vp, ctx) : ENOMEM;
+	if (!err) vnode_put(vp);
+	if (ctx) vfs_context_rele(ctx);
+	if (!err) {
+		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
+		return;
+	}
+	if (IOService *pci = ga->st.pci) {
+		if (!pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOff", true);
+		pci->setProperty("AnathemaMetal", false);
+	}
+	IOService *svc = (IOService *)ga;
+	svc->removeProperty("MetalPluginName");
+	svc->removeProperty("MetalPluginClassName");
+	svc->removeProperty("IOAccelDisplayPipeCapabilities");
+	IOLog("anathema-ga: no Metal layer installed (%s: errno %d): Metal and display pipes off for this boot, "
+	      "WindowServer composites in software\n", kAnaMetalLayerPath, err);
+}
+
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
 static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uintptr_t type, uintptr_t handler, uintptr_t)
 {
+	if (anaPipeOpenLooksForLayer((uint32_t)type, pipesOn((AnathemaGA *)self), ((AnathemaGA *)self)->st.layerLooked)) {
+		((AnathemaGA *)self)->st.layerLooked = true;
+		metalOffWithoutLayer((AnathemaGA *)self);
+	}
 	// populateAccelConfig let type 4 in at start; after the CPU turn-off the family would still open it (metal_policy.h)
 	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered((AnathemaGA *)self))
 	                 ? kIOReturnUnsupported
@@ -1017,6 +1053,8 @@ static uint64_t gFlipWaits, gFlipWaitNs;
 // from performTransaction to the family being told that the transaction is complete: the same measure for frames copied
 // and shown in place (WindowServer owns the pipe, so nothing outside can time it there); all pipes together
 static uint64_t gDoneN, gDoneSum, gDoneMax;
+// frames held for the GPU (dp_performTransaction); of them at the bound, longer than 100 ms; completions over 300 ms
+static uint64_t gHeld, gHeldNs, gHeldOut, gHeldLimit, gHeldLong, gSlow;
 static bool dp_flip(DPState &p, void *sfc, IOMemoryDescriptor *md, uint32_t off, uint32_t w, uint32_t h, uint32_t bpr,
                     bool *inBlob)
 {
@@ -1119,24 +1157,26 @@ static void dp_summary(uint64_t t3)
 	uint64_t da = 0, dm = 0;
 	if (gDoneN) absolutetime_to_nanoseconds(gDoneSum / gDoneN, &da);
 	absolutetime_to_nanoseconds(gDoneMax, &dm);
-	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions)\n", da / 1000, dm / 1000, gDoneN);
+	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions, %llu over 300 ms); %llu held "
+	      "for the GPU, %llu us each, %llu over 100 ms, %llu at the 250 ms bound\n", da / 1000, dm / 1000, gDoneN, gSlow,
+	      gHeld, gHeld ? gHeldNs / gHeld / 1000 : 0, gHeldLong, gHeldLimit);
 	gDoneN = gDoneSum = gDoneMax = 0;
+	gHeld = gHeldNs = gHeldLimit = gHeldLong = gSlow = 0;
 	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = gFlipWaits = gFlipWaitNs = 0;
 	gWinStart = t3;
 	if (gPipeLog) dp_logSummary();
 }
-static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+static void dp_show(void *self, uintptr_t tx)
 {
 	static int calls;
 	bool log = calls++ < 6;
 	DPState &p = dps(self);
-	p.perfAt = mach_absolute_time();
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
 	if (!fb || !sfc || !p.ops) {
 		if (log)
 			IOLog("anathema-dp: transaction %d: fb %p surface %p, nothing to show\n", calls, fb, sfc);
-		return kIOReturnSuccess;
+		return;
 	}
 	if (fb != p.fb) {       // (the family's pipe keeps its framebuffer; this would be a new one)
 		p.fb = fb;
@@ -1148,7 +1188,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	if (!dp_mapVRAM(p)) {
 		if (log)
 			IOLog("anathema-dp: transaction %d: no VRAM mapping\n", calls);
-		return kIOReturnSuccess;
+		return;
 	}
 	IOMemoryDescriptor *md = sfc_getMemoryDescriptor(sfc);
 	uint32_t w = sfc_getWidth(sfc), h = sfc_getHeight(sfc), bpr = sfc_getBytesPerRow(sfc), off = sfc_getBaseOffset(sfc);
@@ -1156,28 +1196,28 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		IOLog("anathema-dp: transaction %d: surface %u %ux%u bpr %u fmt %08x off %u md %p\n", calls,
 		      sfc_getSurfaceID(sfc), w, h, bpr, sfc_getPixelFormat(sfc), off, md);
 	if (!md)
-		return kIOReturnSuccess;
+		return;
 	bool inBlob = false;
 	const bool track = gPipeLog && sc->depthBytes == 4;
 	if (track) dp_logBefore(sc);
 	if (dp_flip(p, sfc, md, off, w, h, bpr, &inBlob)) {
 		if (track && !inBlob) dp_logAfter(sc, sfc, true);       // (a host blob's pages are far too slow to read)
-		return kIOReturnSuccess;
+		return;
 	}
 	if (inBlob) {
 		// the surface's pages are a blob in the host-visible region, which the processor reads at a few MB/s
 		// (uncached device memory): a copy of a frame would take seconds. Not shown; the output keeps its picture.
 		static int skipped;
 		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
-		return kIOReturnSuccess;
+		return;
 	}
 	uint64_t t0 = mach_absolute_time();
 	IOMemoryMap *map = md->map();
 	if (!map)
-		return kIOReturnSuccess;
+		return;
 	if (off >= map->getLength()) {
 		map->release();
-		return kIOReturnSuccess;
+		return;
 	}
 	uint64_t t1 = mach_absolute_time();
 	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
@@ -1198,7 +1238,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 			      fmt, spp, sc->depthBytes);
 		}
 		map->release();
-		return kIOReturnSuccess;
+		return;
 	}
 	// (AnathemaFB's own writes check must not take this copy for somebody else's)
 	if (p.ops->copyBegin) p.ops->copyBegin(fb);
@@ -1237,7 +1277,78 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	// the others answer success or unsupported and nothing happens
 	if (p.ops->flush) p.ops->flush(fb);
 	dp_noteTiming(t0, t1, t2, mach_absolute_time());
+	return;
+}
+// A frame whose surface the display server's GPU still draws ("AnathemaFBSurfaceBusy": its Metal reported "scheduled" at
+// submission, AnaBusyMarks.h) is held, and shown once the drawing submitted before it is done, at most 250 ms later
+// (under the family's 300 ms watchdog; a lost IDLE ends after 1 s in the framebuffer anyway): showing it now would put a
+// half-drawn or old picture on the screen. The transaction stays live meanwhile, so the family sends no other on this
+// pipe. The poll shows it as soon as it may go, and the family's isTransactionComplete if it asks first: an extra round
+// trip through the family before the flip cost time, and an interrupt signalled before any flip was sometimes lost
+// (300 ms completions, the family's watchdog). Only AnathemaFB on virtio-gpu answers the function; other framebuffers
+// are never busy (their Metal waits for the GPU before it says "scheduled").
+static const uintptr_t kShowing = 1;
+static const uint64_t kHoldMaxNs = 250000000ull;
+static const OSSymbol *gBusySym;
+// *mark 0 in: takes the newest submission outstanding for the surface; else whether one <= *mark still is
+static bool dp_surfaceBusy(IOFramebuffer *fb, void *sfc, uint64_t *mark)
+{
+	if (!fb || !sfc) return false;
+	if (!gBusySym) gBusySym = OSSymbol::withCStringNoCopy("AnathemaFBSurfaceBusy");
+	uint32_t sid = sfc_getSurfaceID(sfc);
+	return gBusySym && fb->callPlatformFunction(gBusySym, false, &sid, mark, nullptr, nullptr) == kIOReturnBusy;
+}
+static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	DPState &p = dps(self);
+	p.perfAt = mach_absolute_time();
+	p.heldTx = 0;
+	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
+	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	uint64_t mark = 0;      // (only work submitted before this frame holds it, not the next frames' into the same surface)
+	if (p.ops && dp_surfaceBusy(fb, sfc, &mark) && mark) {
+		p.heldAt = p.perfAt;
+		p.heldMark = mark;
+		__sync_synchronize();
+		p.heldTx = tx;
+		if (p.txPoll) p.txPoll->setTimeoutUS(500);
+		return kIOReturnSuccess;
+	}
+	dp_show(self, tx);
 	return kIOReturnSuccess;
+}
+// whether the held frame may go now (its surface is done, or the bound is over); *still: it is busy
+static bool dp_heldReady(DPState &p, IOFramebuffer *fb, uintptr_t tx, bool *still, uint64_t *ns)
+{
+	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	absolutetime_to_nanoseconds(mach_absolute_time() - p.heldAt, ns);
+	uint64_t mark = p.heldMark;
+	*still = sfc && mark && dp_surfaceBusy(fb, sfc, &mark);
+	return !*still || *ns >= kHoldMaxNs;
+}
+// true once no frame is held on this pipe any more (the held one handed over, here or on the other thread: the poll's
+// or the family's, whoever comes first takes it)
+static bool dp_showHeld(void *pipe)
+{
+	DPState &p = dps(pipe);
+	const uintptr_t tx = p.heldTx;
+	if (!tx) return true;
+	if (tx == kShowing) return false;
+	bool still;
+	uint64_t ns = 0;
+	if (!dp_heldReady(p, fam_pipe_getFramebuffer(pipe), tx, &still, &ns)) return false;
+	if (!__sync_bool_compare_and_swap(&p.heldTx, tx, kShowing)) return false;
+	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	gHeld++;
+	gHeldNs += ns;
+	if (ns > 100000000ull) gHeldLong++;
+	if (still) gHeldLimit++;
+	if (still && gHeldOut++ < 8)
+		IOLog("anathema-dp: surface %u still busy after 250 ms: shown anyway\n", sfc ? sfc_getSurfaceID(sfc) : 0);
+	dp_show(pipe, tx);
+	__sync_synchronize();
+	p.heldTx = 0;
+	return true;
 }
 // complete when nothing is pending, or the framebuffer says the live transaction's frame is shown; otherwise the family
 // waits (watchdog 300 ms) for signalTransactionInterrupt, which the framebuffer's frame-done event or the poll below
@@ -1262,13 +1373,16 @@ static bool dp_flipDone(DPState &p)
 static uintptr_t dp_isTransactionComplete(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	DPState &p = dps(self);
-	if (dp_flipDone(p)) {
+	if (dp_showHeld(self) && dp_flipDone(p)) {
 		if (uint64_t at = p.perfAt) {
 			uint64_t d = mach_absolute_time() - at;
 			p.perfAt = 0;
 			gDoneN++;
 			gDoneSum += d;
 			if (d > gDoneMax) gDoneMax = d;
+			uint64_t dn = 0;
+			absolutetime_to_nanoseconds(d, &dn);
+			if (dn > 300000000ull) gSlow++;
 		}
 		return 1;
 	}
@@ -1280,7 +1394,8 @@ static void dp_txPoll(OSObject *pipe, IOTimerEventSource *t)
 {
 	// asks until the framebuffer says the frame is shown or given up. No limit of its own: the family asks again every
 	// few ms (its watchdog, once 300 ms have passed), and a count started over on each of those never ran out
-	if (!dp_flipDone(dps(pipe))) t->setTimeoutUS(500);
+	if (dps(pipe).heldTx && !dp_showHeld(pipe)) t->setTimeoutUS(500);   // still held (or the family is handing it over)
+	else if (!dp_flipDone(dps(pipe))) t->setTimeoutUS(500);
 	else fam_pipe_signalTransactionInterrupt(pipe, pipe);
 }
 // The framebuffer's frame-done event (kAnaScanoutDoneEvents): the family asks isTransactionComplete again at once

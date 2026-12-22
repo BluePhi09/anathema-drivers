@@ -3,6 +3,7 @@
 // No GPL code.
 #pragma once
 #include "hw.h"
+#include "AnaBusyMarks.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -120,6 +121,14 @@ struct VGPU {
 	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
 	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
 	uint64_t flipSeq;                // display flips sent (each one's flush is fenced)
+	// ANVGPU_SURFACE_TWIN, under lock: surfaces the host takes from a host blob (res, from offset, stride bytes a row).
+	// stale: the twin is over, but the surface's pages do not hold the picture yet. shownSids: what the pipe showed lately
+	struct VTwin { uint32_t sid, res, stride; uint64_t offset, need; bool stale; } twins[4];
+	struct { uint32_t sid; uint64_t at; } shownSids[8];
+	uint32_t shownNext;
+	bool twinsOff;                   // the host refused one: none on this boot
+	AnaBusyMarks busy;               // ANVGPU_TWIN_BUSY marks (under lock)
+	const void *volatile server;     // the task that has the framebuffer open
 	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
 	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
 	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
@@ -218,6 +227,10 @@ struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObj
 bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s);           // the surface's pages as a guest blob
 void vgSurfaceBlobRefused(VGPU *g, uint32_t res);
 bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
+enum { TWIN_NONE, TWIN_SHOW, TWIN_STALE };
+int vgTwinLookup(VGPU *g, const VPipeFrame &f, VScanout *s);          // TWIN_*; notes that the surface is shown
+void vgTwinRefused(VGPU *g, uint32_t sid);
+bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark);          // the server's GPU still draws into it (AnathemaFBSurfaceBusy)
 IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
 bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
 void vgSurfaceBlobsOffScreen(VGPU *g);                                // (under lock) no output shows them

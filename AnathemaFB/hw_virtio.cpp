@@ -1217,6 +1217,10 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return kIOReturnBadArgument;
 	if (g->asleep) return kIOReturnNotReady;
+	VScanout tw = {};
+	const int twin = vgTwinLookup(g, f, &tw);
+	// the pages do not hold the picture: the last one stays on the screen until the display server has written them
+	if (twin == TWIN_STALE || (g->flipsOff && twin == TWIN_SHOW)) { f.seq = 0; return kIOReturnSuccess; }
 	if (g->flipsOff || !(g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown))) return kIOReturnUnsupported;
 	IOLockLock(v->modeLock);
 	IOReturn rc = kIOReturnUnsupported;
@@ -1227,7 +1231,9 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 	s.stride = f.stride;
 	bool refused = false, guestBlob = false;
 	bool fits = !g->scanoutOwner[index] && f.w == v->modeW && f.h == v->modeH;
-	bool found = fits && vgPipeLookup(g, f, &s);
+	const bool useTwin = fits && twin == TWIN_SHOW;
+	if (useTwin) { s.res = tw.res; s.offset = tw.offset; s.stride = tw.stride; }
+	bool found = useTwin || (fits && vgPipeLookup(g, f, &s));
 	if (fits && !found) found = guestBlob = vgSurfaceBlob(g, f, &s);     // the surface's own pages, in place
 	if (found) {
 		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
@@ -1246,6 +1252,10 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 				f.seq = seq;
 				v->pipeShown = true;
 				v->pipeAt = mach_absolute_time();
+			} else if (rc == kIOReturnUnsupported && useTwin) {
+				vgTwinRefused(g, f.sid);
+				f.seq = 0;
+				rc = kIOReturnSuccess;           // nothing new shown: the pages are stale
 			} else if (rc == kIOReturnUnsupported && guestBlob) {
 				vgSurfaceBlobRefused(g, s.res);
 			} else if (rc == kIOReturnUnsupported) {
@@ -1277,6 +1287,21 @@ void vgPipeRelease(VGPU *g, uint32_t index)
 	}
 	IOLockUnlock(v->modeLock);
 	if (was) refreshHead(g, v);
+}
+
+void virtioServer(FBHW *h, const void *task)
+{
+	if (!h->virt) return;
+	VGPU *g = (VGPU *)h->virt;
+	IOLockLock(g->lock);
+	g->busy.reset();      // a new server: the old one's marks mean nothing
+	g->server = task;
+	IOLockUnlock(g->lock);
+}
+
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark)
+{
+	return h->virt && vgSurfaceBusy((VGPU *)h->virt, sid, mark);
 }
 
 IOReturn virtioPipeShow(FBHW *h, void *frame)

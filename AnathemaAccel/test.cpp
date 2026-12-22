@@ -23,6 +23,11 @@ int main()
 	// pipe clients: refused once pipes are no longer offered (the gate's CPU turn-off), other types untouched
 	assert(anaPipeClientRefused(4, false) && !anaPipeClientRefused(4, true));
 	assert(!anaPipeClientRefused(0, false) && !anaPipeClientRefused(2, false));
+	// the Metal layer is looked for at the first pipe client where our pipes are on, never for other types, legacy
+	// pipes or twice (a missing layer turns Metal off, which turns the pipes off: the refusal above follows)
+	assert(anaPipeOpenLooksForLayer(4, true, false));
+	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
+	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
 	puts("metal policy: ok");
 	return 0;
 }
