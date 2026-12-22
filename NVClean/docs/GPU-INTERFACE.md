@@ -101,13 +101,6 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
   only when VRAM is full, as nouveau. With MAPPABLE and no VRAM_MAP bit the buffer is in system memory, and VRAM|MAPPABLE
   without GART is refused (`kIOReturnUnsupported`). Out: `handle`, final `domain` (read it: it says where the buffer
   is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`).
-- **Limits** (NVClean): per process (all its connections together) and for all processes together, for system memory,
-  video memory and channels. Past one, BO_NEW or CHANNEL_ALLOC fails with `kIOReturnNoResources` and the kernel log names
-  the limit and its boot argument; VRAM|GART goes to system memory when the process's VRAM limit is reached. Defaults:
-  system memory a quarter of the machine's memory per process and half in all, video memory three quarters of the card's
-  per process and all of it in all, 32 channels per process and 256 in all. System memory counts until its pages are gone:
-  a buffer closed while the program still maps it counts until that mapping goes. Boot arguments (0 = default):
-  `nvc_lim_sys`, `nvc_lim_vram` (MiB), `nvc_lim_chan` per process; the same with `_all` for the total.
 - **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. System memory is
   mapped cached. VRAM is mapped (through BAR1, write-combined) only if the feature bit VRAM_MAP is set; otherwise its
   `map_handle` is 0, VRAM_BAR_SIZE and `vram_bar_size` are 0, and the CPU reaches it through copies by the GPU. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
@@ -224,7 +217,7 @@ same registry.
 | `kIOReturnBadArgument` | bad sizes, alignment, flags, counts; unknown selector or parameter | EINVAL |
 | `kIOReturnNotFound` | a handle or token that names nothing | ENOENT |
 | `kIOReturnNoMemory` | kernel memory | ENOMEM |
-| `kIOReturnNoResources` | VRAM, VA or channels exhausted, or a limit of section 3 reached | ENOSPC |
+| `kIOReturnNoResources` | VRAM, VA or channels exhausted | ENOSPC |
 | `kIOReturnExclusiveAccess` | VM_BIND MAP over a mapping | EEXIST |
 | `kIOReturnNotReady` | before VM_INIT; GPU not up yet | ENOSYS (nouveau's VM_INIT rule) |
 | `kIOReturnUnsupported` | the call's feature bit is clear; BO_NEW of VRAM with MAPPABLE, or a map of VRAM, without VRAM_MAP | EOPNOTSUPP |

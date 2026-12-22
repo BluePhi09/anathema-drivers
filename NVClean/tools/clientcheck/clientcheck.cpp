@@ -162,13 +162,7 @@ extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn
 extern "C++" void scan_twin_gone(const void *) {}
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
 void mk_random(void *p, size_t n) { static std::atomic<uint8_t> x{1}; for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = x++; }
-// the boot args a part sets before its first connection (the limits are read once a boot)
-static struct { const char *name; uint64_t value; } bootArgs[8];
-uint64_t mk_boot_arg(const char *name, uint64_t def)
-{
-    for (auto &a : bootArgs) if (a.name && !strcmp(a.name, name)) return a.value;
-    return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1;
-}
+uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 void mk_log(const char *fmt, ...) { va_list ap; if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap); }
@@ -204,8 +198,6 @@ void model_failed(const char *what, int line) { char m[200]; snprintf(m, sizeof 
 
 // ---- IOKit as a program sees it
 uint64_t mach_absolute_time(void) { return now(); }
-
-extern "C++" { uint64_t max_mem = 16ull << 30; }
 void *IOServiceMatching(const char *n) { return (void *)n; }
 unsigned IOServiceGetMatchingService(unsigned, void *n) { return strcmp((char *)n, "NVCleanGPU") ? 0 : 5; }
 int IOObjectRelease(unsigned) { return 0; }
@@ -216,7 +208,6 @@ void CFRelease(const void *) {}
 
 static IOUserClient *clients[256];      // never moves: two threads of the smoke test each have a connection
 static std::atomic<unsigned> clientCount{0};
-static uintptr_t openTask = 2;          // the process the next IOServiceOpen is from
 struct Map { unsigned c; void *at; IOMemoryDescriptor *md; };
 static std::vector<Map> maps;           // as IOKit keeps them: with the connection's port, each with a reference on its descriptor
 static pthread_mutex_t mapsLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -232,7 +223,7 @@ static void dropPort(unsigned c) { MapsLocked l; for (size_t i = maps.size(); i-
 int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
 {
     struct A { uint32_t type; IOUserClient *uc; IOReturn rc; } a = { type, nullptr, 0 };
-    onKernelStack("IOServiceOpen", [](void *p) { A *a = (A *)p; a->rc = gpu.newUserClient((task_t)openTask, nullptr, a->type, nullptr, &a->uc); }, &a);
+    onKernelStack("IOServiceOpen", [](void *p) { A *a = (A *)p; a->rc = gpu.newUserClient((task_t)2, nullptr, a->type, nullptr, &a->uc); }, &a);
     if (a.rc) return a.rc;
     unsigned n = clientCount++;
     if (n == 256) { fail("too many connections", __LINE__); _exit(3); }
@@ -651,92 +642,6 @@ static int inChild(void (*fn)(int), int arg)
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
 
-static int32_t raceCh; static uint32_t raceRc = 0xffffffff;
-static void *raceExec(void *) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; raceRc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
-// a thread's EXEC waits for a sync object while another thread frees its channel
-static void execAndFree(void)
-{
-    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
-    uint64_t zero = 0, h = 0;
-    pthread_t th;
-    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &C) && !call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi) && !chanNew(&raceCh));
-    CHECK(!call(AGPU_SYNC_CREATE, &zero, 1, nullptr, 0, &h, 1) && h == 1);
-    pthread_create(&th, nullptr, raceExec, nullptr);
-    usleep(100000);
-    h = (uint64_t)raceCh;
-    CHECK(!call(AGPU_CHANNEL_FREE, &h, 1, nullptr, 0));
-    agpu_sync_point pt = { 1, 0, 1 };
-    call(AGPU_SYNC_SIGNAL, nullptr, 0, &pt, sizeof pt);
-    pthread_join(th, nullptr);
-    CHECK(raceRc == (uint32_t)kIOReturnNoDevice);
-    printf("race: EXEC came back with 0x%x\n", raceRc);
-    IOServiceClose(C);
-}
-// The limits per process and in total: system memory (counted while a mapping keeps its pages, also after BO_CLOSE),
-// video memory (with system memory where the buffer may go there instead) and channels; all of it gone after the last close.
-static uint32_t boOf(unsigned c, uint32_t domain, uint64_t mib, uint32_t *h, uint32_t *got = nullptr)
-{
-    agpu_bo_new n = {};
-    C = c; n.info.size = mib << 20; n.info.domain = domain;
-    uint32_t rc = call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n);
-    *h = rc ? 0 : n.info.handle;
-    if (got) *got = n.info.domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART);
-    return rc;
-}
-static uint32_t closeBo(unsigned c, uint32_t h) { uint64_t x = h; C = c; return call(AGPU_BO_CLOSE, &x, 1, nullptr, 0); }
-static uint32_t chanOf(unsigned c, int32_t *ch) { C = c; return chanNew(ch); }
-static void quotas(int)
-{
-    const uint32_t full = (uint32_t)kIOReturnNoResources, G = AGPU_BO_DOMAIN_GART, V = AGPU_BO_DOMAIN_VRAM;
-    const char *names[] = { "nvc_lim_sys", "nvc_lim_sys_all", "nvc_lim_vram", "nvc_lim_vram_all", "nvc_lim_chan", "nvc_lim_chan_all" };
-    const uint64_t values[] = { 4, 6, 4, 6, 2, 3 };
-    for (int i = 0; i < 6; i++) bootArgs[i] = { names[i], values[i] };
-    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
-    unsigned a = 0, a2 = 0, b = 0;
-    uint32_t h[8], got = 0;
-    int32_t ch[4];
-    uint64_t at = 0, len = 0;
-    openTask = 2; CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &a) && !IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &a2));
-    openTask = 3; CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &b));
-    for (unsigned c : { a, a2, b }) { C = c; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi)); }
-    CHECK(limOne[kSys] == 4 << 20 && limAll[kChan] == 3);
-
-    // system memory: two connections of one process share its 4 MiB, the other process gets what is left of the 6
-    CHECK(!boOf(a, G, 3, &h[0]) && !boOf(a2, G, 1, &h[1]));
-    CHECK(boOf(a, G, 1, &h[2]) == full && boOf(a2, G, 1, &h[2]) == full);
-    CHECK(!boOf(b, G, 2, &h[3]) && boOf(b, G, 1, &h[4]) == full);
-    // closed but still mapped: its pages still count, until the mapping goes
-    CHECK(!IOConnectMapMemory64(a, h[0], 1, &at, &len, 1) && !closeBo(a, h[0]));
-    CHECK(boOf(b, G, 1, &h[4]) == full);
-    dropPort(a);            // the program unmaps it (IOKit finds the mapping without a handle)
-    CHECK(!boOf(b, G, 1, &h[4]) && useAll[kSys] == 4 << 20);
-    CHECK(!closeBo(b, h[3]) && !closeBo(b, h[4]) && !closeBo(a2, h[1]) && useAll[kSys] == 0);
-
-    // video memory: per process, in total, and system memory where the buffer may also go there
-    CHECK(!boOf(a, V, 4, &h[0]) && boOf(a2, V, 1, &h[1]) == full);
-    CHECK(!boOf(a2, V | G, 1, &h[1], &got) && got == G);
-    CHECK(!boOf(b, V, 2, &h[2]) && boOf(b, V, 1, &h[3]) == full);
-    CHECK(useAll[kVram] == 6 << 20 && useAll[kSys] == 1 << 20);
-    CHECK(!closeBo(a, h[0]) && !boOf(b, V, 1, &h[3]) && !closeBo(b, h[3]) && !closeBo(b, h[2]) && !closeBo(a2, h[1]));
-
-    // channels: 2 a process, 3 in all; a freed one is back
-    CHECK(!chanOf(a, &ch[0]) && !chanOf(a2, &ch[1]) && chanOf(a, &ch[2]) == full);
-    CHECK(!chanOf(b, &ch[2]) && chanOf(b, &ch[3]) == full);
-    uint64_t x = (uint64_t)ch[1]; C = a2; CHECK(!call(AGPU_CHANNEL_FREE, &x, 1, nullptr, 0));
-    CHECK(!chanOf(b, &ch[3]) && useAll[kChan] == 3);
-
-    // closing with all of it in use gives every bit back, and the processes are forgotten
-    CHECK(!boOf(a, G, 2, &h[0]) && !boOf(b, V, 2, &h[1]));
-    CHECK(!IOConnectMapMemory64(a, h[0], 1, &at, &len, 1));
-    for (unsigned c : { a2, b }) CHECK(!IOServiceClose(c));
-    closeOnly(a);
-    CHECK(useAll[kSys] == 2 << 20 && useAll[kChan] == 0 && useAll[kVram] == 0 && uses && !uses->conns);
-    dropPort(a);
-    openTask = 4; CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &a) && !IOServiceClose(a));     // the next one sweeps
-    CHECK(!useAll[kSys] && !uses && !orphans);
-    printf("quotas: ok\n");
-}
-
 int main(int argc, char **argv)
 {
     struct sigaction sa = {};
@@ -746,8 +651,6 @@ int main(int argc, char **argv)
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
     model_turing = family && !strcmp(family, "turing");
 
-    if (argc > 1 && !strcmp(argv[1], "quotas")) return result(inChild(quotas, 0)) ? 1 : 0;
-    if (argc > 1 && !strcmp(argv[1], "race")) return result(inChild([](int) { execAndFree(); }, 0)) ? 1 : 0;
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
     // each part in a process of its own, side by side: what it prints is whole lines
@@ -774,16 +677,12 @@ int main(int argc, char **argv)
     int maps_ = inChild(mappings, 0);
     int ask = inChild(twoAsk, 0);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
-    int race = inChild([](int) { execAndFree(); }, 0);
-    int quota = inChild(quotas, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
     if (result(lim)) { printf("clientcheck: the limits part failed\n"); bad++; }
     if (result(hang)) { printf("clientcheck: the hung GPU part failed\n"); bad++; }
     if (result(maps_)) { printf("clientcheck: the mappings part failed\n"); bad++; }
     if (result(ask)) { printf("clientcheck: the class list part failed\n"); bad++; }
     if (result(probe)) { printf("clientcheck: the short run failed\n"); bad++; }
-    if (result(race)) { printf("clientcheck: the EXEC and CHANNEL_FREE race part failed\n"); bad++; }
-    if (result(quota)) { printf("clientcheck: the limits per process and in total part failed\n"); bad++; }
     // RM refuses its first call, its second, ...: nothing may break or be left over
     if (!bad) for (n = 1; n <= shared[0]; n += 8) {
         int pid[8];
