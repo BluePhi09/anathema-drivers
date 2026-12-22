@@ -191,18 +191,25 @@ static inline uint32_t anx_re_ilen(uint8_t b) {
     }
 }
 
-/* t is the offset of an instruction in stream s (N bytes, lengths already checked) */
-static inline int anx_re_is_start(const uint8_t *s, uint32_t N, uint32_t t) {
-    uint32_t at = 0;
+/* The first instruction at or after every 128th byte of a stream (at most 65535 bytes, so 512 entries), so that a jump
+ * target is checked in at most 128 steps wherever it points (from the start, one long program of jumps took a second) */
+#define ANX_RE_MARK 128u
+#define ANX_RE_MARKS 512u
+
+/* t is the offset of an instruction in stream s (N bytes, lengths already checked, marks filled) */
+static inline int anx_re_is_start(const uint8_t *s, uint32_t N, const uint16_t *marks, uint32_t t) {
+    if (t >= N) return 0; /* before the walk: past the stream there are no instructions to step over */
+    uint32_t at = marks[t / ANX_RE_MARK];
     while (at < t) at += anx_re_ilen(s[at]);
-    return at == t && t < N;
+    return at == t;
 }
 
 /* matchUnpack's checks, all or nothing (R.2). The number of thread states the matcher may need (instructions plus
  * every string's inner positions) in *states. 1 valid, 0 rejected. */
 static inline int anx_re_valid(const uint8_t *r, uint32_t n, uint32_t *states) {
     if (n < 6 || (r[0] | r[1] << 8 | r[2] << 16 | (uint32_t)r[3] << 24) != 0x03000000u) return 0;
-    uint32_t N = anx_le16(r + 4), at = 0, last = 0, st = 0;
+    uint32_t N = anx_le16(r + 4), at = 0, last = 0, st = 0, mk = 0;
+    uint16_t marks[ANX_RE_MARKS];
     if (!N || 6 + N > n) return 0;
     const uint8_t *s = r + 6;
     uint32_t litn = n - 6 - N;
@@ -210,9 +217,11 @@ static inline int anx_re_valid(const uint8_t *r, uint32_t n, uint32_t *states) {
         uint32_t l = anx_re_ilen(s[at]);
         if (!l || at + l > N) return 0;
         last = at;
+        while (mk * ANX_RE_MARK <= at) marks[mk++] = (uint16_t)at;
         st++;
         at += l;
     }
+    while (mk < ANX_RE_MARKS) marks[mk++] = (uint16_t)N; /* no instruction starts there */
     uint8_t lk = s[last] & 0xf;
     if (!(lk == 5 || lk == 0xa || lk == 3 || (lk == 9 && ((s[last] >> 4) & 7) == 4))) return 0;
     for (at = 0; at < N; at += anx_re_ilen(s[at])) {
@@ -225,14 +234,14 @@ static inline int anx_re_valid(const uint8_t *r, uint32_t n, uint32_t *states) {
             break;
         case 3:
             for (unsigned j = 0; j < k; j++)
-                if (!anx_re_is_start(s, N, anx_le16(s + at + 1 + 3 * j))) return 0;
+                if (!anx_re_is_start(s, N, marks, anx_le16(s + at + 1 + 3 * j))) return 0;
             break;
         case 0xa:
-            if (!anx_re_is_start(s, N, anx_le16(s + at + 1))) return 0;
+            if (!anx_re_is_start(s, N, marks, anx_le16(s + at + 1))) return 0;
             break;
         case 0xf:
             for (unsigned j = 0; j + 1 < k; j++)
-                if (!anx_re_is_start(s, N, anx_le16(s + at + 1 + 2 * j))) return 0;
+                if (!anx_re_is_start(s, N, marks, anx_le16(s + at + 1 + 2 * j))) return 0;
             break;
         }
     }
@@ -401,6 +410,10 @@ static inline const char *anx_sbp_check_arg(const struct anx_sbp *p, int id, int
     }
 }
 
+/* the bytes of regex blobs one profile may have checked: four times the longest profile call 0 takes. Blobs lie side by
+ * side, so a compiled profile stays below its own length; 65535 indexes naming one long blob do not. */
+#define ANX_SB_REGEX_MAX 0x200000u
+
 /* Parses and checks blob b (len bytes) as spec/14 §1 says call 0's kernel side does. 0, or EINVAL with the reason
  * in *why. Nodes with an opcode or filter id outside the spec are left for the walk, which answers deny for them
  * (§2.3 "an invalid node anywhere in the walk"). */
@@ -438,12 +451,16 @@ static inline int anx_sbp_parse(struct anx_sbp *p, const uint8_t *b, uint32_t le
     p->node0 = (t + 7) & ~7u;
     p->data0 = p->node0 + 8u * p->nodes;
     if (p->data0 > len) ANX_BAD("truncated", p->node0 > len ? t : p->node0);
+    uint32_t rework = ANX_SB_REGEX_MAX;
     for (unsigned i = 0; i < p->nregex; i++) {
         uint32_t n;
         uint16_t a = anx_le16(b + p->t_regex + 2 * i);
         uint32_t o = anx_sbp_data(p, a, 6), st;
         /* every blob goes through matchUnpack at load; one it rejects makes the profile invalid (R.1) */
-        if (!o || !(z = anx_sbp_obj(p, a, &n)) || !anx_re_valid(z, n, &st)) ANX_BAD("invalid regex", o ? o : p->t_regex + 2 * i);
+        if (!o || !(z = anx_sbp_obj(p, a, &n))) ANX_BAD("invalid regex", o ? o : p->t_regex + 2 * i);
+        if (n > rework) ANX_BAD("too many regex bytes", o); /* only blobs that share bytes get here */
+        rework -= n;
+        if (!anx_re_valid(z, n, &st)) ANX_BAD("invalid regex", o);
         if (anx_re_ws_need(anx_le16(z + 4), st) > p->re_ws) p->re_ws = anx_re_ws_need(anx_le16(z + 4), st);
     }
     const uint32_t tabs[4] = { p->t_vars, p->t_state, p->t_en, p->t_test };
