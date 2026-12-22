@@ -93,12 +93,33 @@ that died in it. Linked with the override, as the collection that passed, so tha
 | without the override | `a5ccea33a663` | `515cf9bca493c87a59186554f13a7dfed8e3fa83eebaef120ac78b17aa90cf4b` |
 | second GPU test | `f139e9364ada` (sources of commit `2795169`) | `97a40ad0385ebe8415b8d8b02fcb47da09a86d09fbb91cb9e5d74f57592c6971` |
 
-**3. Who can open the GPU interface** was read from the source: README, "Before anyone else runs it". Two things are open there and block any hand-out: a program can make the
-kernel use a freed channel (EXEC in one thread, CHANNEL_FREE in another; reproduced on the build machine), and nothing limits how much memory a program takes.
-[docs/patches/exec-channel-free.patch](docs/patches/exec-channel-free.patch) fixes the first one (`git apply` at the top of the repository). It is not in any build; applying it
-changes the build id, so it needs a new build, QEMU and a boot. `SAN=1 tools/clientcheck/run.sh NVC_WORK race` is its test.
+**3. The user client made safe to have in the driver, build `0115a4f4c01d`** (commit `884a5a2`; README, "Before anyone else runs it"). Root and WindowServer only, limits, a channel
+held while EXEC uses it, and three more faults found by reading. The GPU test in it is the one of `f139e9364ada`, unchanged; it does not go through the user client, so
+**a boot with it shows that nothing else broke, not that the user client works on Turing.**
 
-Next steps: those boots, then the user client on the card with `tools/agpu-smoke.c`.
+- **Host:** all five checks, clientcheck also with the sanitizers, as Turing and as Blackwell. `agpu-smoke` runs in it through the real user client, 52 steps with the
+  new `--race`. The tests were also run against the driver from before: channel, binding hole, rings and chains of transfers and mapping while closing fail there. Each limit, the access rule and
+  the accounting were taken out one at a time, and the test for it failed each time. The report on a wait that timed out was already safe against `CHANNEL_FREE`.
+- **QEMU, a faked card behind the real user client in the real kernel** (private variant, called from kernel threads, because no program can be added to the test volume):
+  two boots, 220 checks each, all passed: who may open (WindowServer's real task and user), each limit for one program and in total, a buffer that is closed while mapped, transfer chains
+  of 5000 on a 16 KiB stack, channels, buffers and sync objects freed while four threads use them (3 s each, about 16,000 objects), the report on hung channels while they are
+  freed, 40 connections closed under calls. Nothing was left over. The same test with the channel hold taken out panicked the kernel in the channel race. Not shown there: a console
+  user let in by `nvc_gpuclient=1`, because nobody is logged in on the test volume (host only).
+- **QEMU, faked card, `nvc_gputest=3` with the fault step:** 11 of 11 steps, then the login screen. The failure cases (resets, wrong data, a hang) were not repeated; the test and the record are unchanged since `f139e9364ada`.
+- **QEMU, this build:** login screen with either collection; without the override the keyboard types and erases and a USB tablet moves the pointer.
+
+| Collection | SHA-256 | For |
+|---|---|---|
+| without the override | `46ada2fc0f3133a16ccfa949e0a66c88b443306e5b4377007c87a2998f280007` | if the relink (1.) passes on the card |
+| with it | `5b4d9bab96c39475944200c3f96a12fe69c8e2cc8b4ffc736d644125197cc5a9` | if it does not |
+
+**Boots, decided by m1guelkx on 21 December 2026:** the relink (1.) first, then the second GPU test with the fault step (2.); it is not run without the fault step first. If the relink
+passes, no later build has the IOHIDFamily override.
+
+Known gaps: nothing is kept back for WindowServer within the totals; RM's own memory for a channel or a connection is only bounded by their number; class numbers and page kinds
+go to RM as the program gave them. `tools/build_smoke.sh` makes `agpu-smoke` for macOS and needs `ld64.lld`.
+
+Next steps: those boots, then the user client on the card with `tools/agpu-smoke.c` as root (`--race` last, where a panic does no harm).
 
 ## The display, in detail
 
