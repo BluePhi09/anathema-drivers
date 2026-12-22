@@ -106,7 +106,9 @@ static int same_string(const u8 *p, const u8 *e, const char *value)
 /* The families, as key prefixes, each ended by a NUL; an empty one ends the list. One block per family, so a family is
  * added or removed on its own lines. Each lets the holder reach past a check meant for the system itself, so a program
  * that signs itself ad hoc with one must not get it. With the trust cache mark "platform" means the program's cdhash
- * is in our build's list; without it no process is platform and nobody holds them. */
+ * is in our build's list. Without the mark (anx_tc_platform=0, or no usable list) no process is platform, so the table
+ * is not applied at all: Apple's own daemons would lose these keys too, and every program holds what it declares, as
+ * before the mark existed. */
 static const char gated[] =
 	/* responsibility (62a9996a): choose which process the system blames for another's actions (Quarantine calls
 	 * 181-185: who TCC asks, whose quarantine a download gets) */
@@ -136,6 +138,8 @@ static const char gated[] =
 /* a gated key asked about a process that is not platform code: not held, whatever its signature says */
 static int withheld(struct proc *proc, const char *key)
 {
+	if (!anx_rules_platform_mark)
+		return 0;
 	for (const char *g = gated; *g;) {
 		const char *k = key;
 		while (*g && *g == *k)

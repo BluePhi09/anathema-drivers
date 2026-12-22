@@ -94,6 +94,7 @@ static void entitlements(void)
 	char xml[8192];
 	snprintf(xml, sizeof xml, XML, "");
 	struct prog *p = process(xml, strlen(xml), 0), *plat = process(xml, strlen(xml), 1);
+	anx_rules_platform_mark = 1;
 	CHECK(!anx_ent_bool(P(p), "yes") && !anx_ent_bool(P(p), "last"), "declared true is held");
 	const char *not_held[] = { "no", "text", "list", "nested", "inner", "commented", "number", "empty", "ye", "yess", "", "absent" };
 	for (size_t i = 0; i < sizeof not_held / sizeof *not_held; i++)
@@ -154,6 +155,12 @@ static void entitlements(void)
 		CHECK(anx_ent_bool(P(fplat), fam[i].k) == 0, "%s platform", fam[i].k);
 	}
 	CHECK(!anx_ent_bool(P(fp), "yes") && !anx_ent_bool(P(fp), "last"), "the rest stays");
+	/* without the mark nothing is platform, so the table is not applied: everyone holds what they declare (Apple's
+	 * daemons keep their keys), as before the mark */
+	anx_rules_platform_mark = 0;
+	for (size_t i = 0; i < sizeof fam / sizeof *fam; i++)
+		CHECK(anx_ent_bool(P(fp), fam[i].k) == 0 && anx_ent_bool(P(fplat), fam[i].k) == 0, "%s without the mark", fam[i].k);
+	anx_rules_platform_mark = 1;
 	done(fp);
 	done(fplat);
 
