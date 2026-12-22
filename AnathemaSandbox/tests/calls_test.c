@@ -117,16 +117,60 @@ int main(void) {
                                    "\t<key>com.apple.private.sandbox.profile</key>\t<string>com.apple.sandboxd</string>\n"
                                    "\t<key>com.apple.private.sandbox.profile:macos</key><array/>\n"
                                    "\t<key>e</key><string/>\n</dict></plist>";
+        static struct ptree T;
         const char *v;
         uint32_t vl;
-        unsigned long el = sizeof ents - 1;
-        assert(anx_xml_ent(ents, el, "com.apple.security.app-sandbox", &v, &vl) == ANX_XE_TRUE);
-        assert(anx_xml_ent(ents, el, "com.apple.security.app-sandbox.x", &v, &vl) == ANX_XE_FALSE);
-        assert(anx_xml_ent(ents, el, "com.apple.security.app", &v, &vl) == ANX_XE_ABSENT);
-        assert(anx_xml_ent(ents, el, "com.apple.private.sandbox.profile", &v, &vl) == ANX_XE_STRING && vl == 18 && !memcmp(v, "com.apple.sandboxd", 18));
-        assert(anx_xml_ent(ents, el, "com.apple.private.sandbox.profile:macos", &v, &vl) == ANX_XE_OTHER);
-        assert(anx_xml_ent(ents, el, "e", &v, &vl) == ANX_XE_STRING && vl == 0);
-        assert(anx_xml_ent(ents, 60, "com.apple.security.app-sandbox", &v, &vl) == ANX_XE_ABSENT); /* cut short */
+        int r = anx_ents_read(&T, ents, sizeof ents - 1);
+        assert(r >= 0);
+        assert(anx_ent_get(&T, r, "com.apple.security.app-sandbox", &v, &vl) == ANX_XE_TRUE);
+        assert(anx_ent_get(&T, r, "com.apple.security.app-sandbox.x", &v, &vl) == ANX_XE_FALSE);
+        assert(anx_ent_get(&T, r, "com.apple.security.app", &v, &vl) == ANX_XE_ABSENT);
+        assert(anx_ent_get(&T, r, "com.apple.private.sandbox.profile", &v, &vl) == ANX_XE_STRING && vl == 18 && !memcmp(v, "com.apple.sandboxd", 18));
+        assert(anx_ent_get(&T, r, "com.apple.private.sandbox.profile:macos", &v, &vl) == ANX_XE_OTHER);
+        assert(anx_ent_get(&T, r, "e", &v, &vl) == ANX_XE_STRING && vl == 0);
+        assert(anx_ents_read(&T, ents, 60) < 0); /* cut short */
+        /* every legal spelling of "app-sandbox = true" is seen: a program must not look unsandboxed by how its
+         * entitlements are written */
+#define AS "com.apple.security.app-sandbox"
+        static const char *const yes[] = {
+            "<dict><key>" AS "</key><true/></dict>",
+            "<dict ><key >" AS "</key ><true /></dict >",
+            "<dict>\n<key\n>" AS "</key\t>\r\n<true\n/></dict>",
+            "<dict><!-- <key>x</key> --><key>" AS "</key><!-- > --><true/></dict>",
+            "<dict><key>com.apple.security.app&#45;sandbox</key><true/></dict>",
+            "<dict><key>&#x63;om.apple.security.app-sandb&#111;x</key><true></true></dict>",
+            "\xef\xbb\xbf<?xml version=\"1.0\"?><!DOCTYPE plist PUBLIC \"a\" \"b\"><plist version=\"1.0\"><dict><key>" AS "</key><true/></dict></plist>\n",
+        };
+        for (unsigned i = 0; i < sizeof yes / sizeof yes[0]; i++) {
+            r = anx_ents_read(&T, yes[i], strlen(yes[i]));
+            if (r < 0 || anx_ent_get(&T, r, AS, &v, &vl) != ANX_XE_TRUE) printf("not seen: %s\n", yes[i]);
+            assert(r >= 0 && anx_ent_get(&T, r, AS, &v, &vl) == ANX_XE_TRUE);
+        }
+        /* not the program's own claim: in a comment, in a string, in a dict further down */
+        static const char *const no[] = {
+            "<dict><!--<key>" AS "</key><true/>--></dict>",
+            "<dict><key>a</key><string>&lt;key>" AS "&lt;/key>&lt;true/></string></dict>",
+            "<dict><key>a</key><dict><key>" AS "</key><true/></dict></dict>",
+        };
+        for (unsigned i = 0; i < sizeof no / sizeof no[0]; i++) {
+            r = anx_ents_read(&T, no[i], strlen(no[i]));
+            assert(r >= 0 && anx_ent_get(&T, r, AS, &v, &vl) == ANX_XE_ABSENT);
+        }
+        /* what two parsers may read in two ways is no answer at all */
+        static const char *const bad[] = {
+            "<dict><key>" AS "</key><false/><key>" AS "</key><true/></dict>",
+            "<dict><key ID=\"1\">" AS "</key><true/></dict>",
+            "<dict><key>a</key><string IDREF=\"1\"/></dict>",
+            "<dict><key><![CDATA[" AS "]]></key><true/></dict>",
+            "<dict><key>" AS "</key></dict>",
+            "<array><true/></array>",
+            "<dict><key>" AS "</key><true/></dict><dict/>",
+        };
+        for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) assert(anx_ents_read(&T, bad[i], strlen(bad[i])) < 0);
+        /* a decoded profile name comes out decoded */
+        static const char en[] = "<dict><key>p</key><string>com.apple.sandbox&#100;</string></dict>";
+        r = anx_ents_read(&T, en, sizeof en - 1);
+        assert(r >= 0 && anx_ent_get(&T, r, "p", &v, &vl) == ANX_XE_STRING && vl == 18 && !memcmp(v, "com.apple.sandboxd", 18));
         /* call 75's descriptor must fit in an int */
         int fd;
         assert(!anx_call75_fd(3, &fd) && fd == 3 && anx_call75_fd(1ll << 31, &fd) == ANX_EINVAL);

@@ -2,6 +2,10 @@
  * the host test (tests/calls_test.c) checks them without a kernel. */
 #ifndef ANX_CALLS_H
 #define ANX_CALLS_H
+#define PV_MAX 4096
+#define PV_ARENA 16384
+#define PV_KEY_MAX 256
+#include "../shared/plist.h"
 #include <stdint.h>
 
 /* __mac_syscall("Sandbox", n): numbers the real dispatcher answers ENOTSUP (45) for (spec/05 Q5): its explicit
@@ -169,40 +173,26 @@ static inline int anx_spawnattr_parse(const void *attr, unsigned long len, struc
     return 0;
 }
 
-/* One entitlement in a program's XML entitlements (the code signature's entitlement blob without its 8-byte header).
- * At exec the new image's entitlements can only come from its file: the process still answers for the old image
- * (p_textvp changes after the label hooks), and the vnode dictionary (IOVnodeGetEntitlement) is filled by Apple's
- * AMFI only. Keys are looked up wherever they are; values: absent, true, false, a string (*v, *vlen), other. */
+/* A program's entitlements as the exec hook needs them, from its code signature's XML blob without the 8-byte header. At
+ * exec they can only come from the new image's file: the process still answers for the old image (p_textvp changes after
+ * the label hooks), and the vnode dictionary (IOVnodeGetEntitlement) is filled by Apple's AMFI only. The tree is large
+ * (sizeof struct ptree): not for the stack. */
 enum { ANX_XE_ABSENT = 0, ANX_XE_TRUE, ANX_XE_FALSE, ANX_XE_STRING, ANX_XE_OTHER };
-static inline int anx_xml_at(const char *s, const char *e, const char *w) {
-    for (; *w; s++, w++)
-        if (s >= e || *s != *w) return 0;
-    return 1;
+/* the root dict, or -1: the blob does not parse. Then nothing is known, and "no such key" would be a guess in the
+ * program's favour: the exec is refused, as on a Mac */
+static inline int anx_ents_read(struct ptree *t, const void *x, size_t n) {
+    int r = xml_plist(t, x, n);
+    return r >= 0 && t->v[r].type == PV_DICT ? r : -1;
 }
-static inline int anx_xml_ent(const char *x, unsigned long n, const char *key, const char **v, uint32_t *vlen) {
-    const char *e = x + n;
-    uint32_t kl = 0;
-    while (key[kl]) kl++;
-    for (const char *s = x; s + 5 + kl + 6 <= e; s++) {
-        if (!anx_xml_at(s, e, "<key>") || !anx_xml_at(s + 5, e, key) || !anx_xml_at(s + 5 + kl, e, "</key>")) continue;
-        const char *t = s + 5 + kl + 6;
-        while (t < e && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r')) t++;
-        if (anx_xml_at(t, e, "<true/>")) return ANX_XE_TRUE;
-        if (anx_xml_at(t, e, "<false/>")) return ANX_XE_FALSE;
-        if (anx_xml_at(t, e, "<string/>")) {
-            *v = t, *vlen = 0;
-            return ANX_XE_STRING;
-        }
-        if (anx_xml_at(t, e, "<string>")) {
-            const char *a = t + 8, *b = a;
-            while (b < e && *b != '<') b++;
-            if (!anx_xml_at(b, e, "</string>")) return ANX_XE_OTHER;
-            *v = a, *vlen = (uint32_t)(b - a);
-            return ANX_XE_STRING;
-        }
-        return ANX_XE_OTHER;
-    }
-    return ANX_XE_ABSENT;
+/* key in the root dict: absent, true, false, a string (*v, *vlen: into the blob or the tree), other */
+static inline int anx_ent_get(const struct ptree *t, int root, const char *key, const char **v, uint32_t *vlen) {
+    int i = pv_get(t, root, key);
+    if (i < 0) return ANX_XE_ABSENT;
+    if (t->v[i].type == PV_TRUE) return ANX_XE_TRUE;
+    if (t->v[i].type == PV_FALSE) return ANX_XE_FALSE;
+    if (t->v[i].type != PV_STRING) return ANX_XE_OTHER;
+    *v = (const char *)t->v[i].s, *vlen = (uint32_t)t->v[i].n;
+    return ANX_XE_STRING;
 }
 
 /* What the exec does with a profile name (spec/17 §1.3 b-d). The name: the entitlement

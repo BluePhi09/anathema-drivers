@@ -22,8 +22,10 @@ apply. Everything is written from the security clean room's specs and public xnu
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
 - Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
   (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the
-  pid binding and adds the extension to the consumer's set (copied to a fork child, kept over exec), calls 7 / 80
-  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. With
+  pid binding and adds the extension to the consumer's set (shared with a fork child until one of them changes it, kept over exec), calls 7 / 80
+  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. A process holds at
+  most 4096 of them and 2 MB (then call 6 is ENOMEM; "ext_full" in the eval sysctl counts it); every lookup goes
+  through an index. With
   `ansb_eval=0` calls 5 / 6 hand out the old placeholders.
 - `unsure` in a line says the answer may differ from Apple's kernel: filter 0xNN (a filter the evaluator does not
   compute), base (a delegation with no base profile), and the other bits in `sbeval.h`.
@@ -47,7 +49,8 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
 - the posix_spawn "Sandbox" attribute (spec/17 §1): xpcproxy passes it when it starts a launchd job with a sandbox
   profile or container (app extensions: "application", "plugin", an extension point's name; the container id is a
   bundle id). At exec (`cred_label_update_execve`, entered only for execs that carry it) the kext checks its layout
-  (0x450 bytes, EINVAL otherwise), reads the new image's entitlements from its code signature's XML (the process
+  (0x450 bytes, EINVAL otherwise), reads the new image's entitlements from its code signature's XML (`../shared/plist.h`, AnathemaAMFI's reader: every
+  legal spelling, and XML that does not parse is EINVAL, not "no entitlements") (the process
   still answers for the old image there, and the vnode entitlement dictionary is filled only by Apple's AMFI: with
   it every extension looked unsandboxed and was killed) and takes the profile name from the entitlement
   com.apple.private.sandbox.profile(:macos) first, then from the attribute. An app-sandboxed process (or an iOS app)

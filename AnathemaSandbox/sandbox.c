@@ -748,7 +748,7 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     }
     struct anx_exec_in in = { 0 };
     in.sa = &a;
-    /* the new image's XML entitlements, from its code signature (calls.h anx_xml_ent says why not the task's) */
+    /* the new image's XML entitlements, from its code signature (calls.h says why not the task's) */
     struct cs_blob *csb = vp ? csvnode_get_blob(vp, off) : 0;
     void *eb = 0;
     size_t elen = 0;
@@ -756,16 +756,24 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     uint32_t evl = 0;
     if (csb && !csblob_get_entitlements(csb, &eb, &elen) && eb && elen > 8) x = (const char *)eb + 8, elen -= 8;
     else elen = 0;
+    struct ptree *tr = 0;
+    int root = -1;
+    if (x) {
+        if (!(tr = IOMallocData_external(sizeof *tr))) return ENOMEM;
+        root = anx_ents_read(tr, x, elen);
+    }
     const char *ename = anx_ent_prof_macos, *ent = 0;
-    int t = x ? anx_xml_ent(x, elen, ename, &ev, &evl) : ANX_XE_ABSENT;
+    int t = root >= 0 ? anx_ent_get(tr, root, ename, &ev, &evl) : ANX_XE_ABSENT;
     if (t == ANX_XE_ABSENT) {
         ename = anx_ent_prof;
-        t = x ? anx_xml_ent(x, elen, ename, &ev, &evl) : ANX_XE_ABSENT;
+        t = root >= 0 ? anx_ent_get(tr, root, ename, &ev, &evl) : ANX_XE_ABSENT;
     }
     if (t == ANX_XE_STRING) in.ent_name = ent = ev, in.ent_len = evl;
     else if (t != ANX_XE_ABSENT) in.ent_bad = 1;
-    in.app_sandbox = x && anx_xml_ent(x, elen, "com.apple.security.app-sandbox", &ev, &evl) == ANX_XE_TRUE;
-    in.no_sandbox = x && anx_xml_ent(x, elen, "com.apple.private.security.no-sandbox", &ev, &evl) == ANX_XE_TRUE;
+    in.app_sandbox = root >= 0 && anx_ent_get(tr, root, "com.apple.security.app-sandbox", &ev, &evl) == ANX_XE_TRUE;
+    in.no_sandbox = root >= 0 && anx_ent_get(tr, root, "com.apple.private.security.no-sandbox", &ev, &evl) == ANX_XE_TRUE;
+    int unread = x && root < 0;
+    if (unread) in.ent_bad = 1;
     in.platform = proc_platform(p);
     const char *name;
     uint32_t nlen;
@@ -783,7 +791,8 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
      * path, and call 4 answers paths, so it is not kept as the container. A runtime profile (call 59) is not kept
      * here either: nothing is applied. */
     anx_exec_line(p, vp, &a, name, nlen, ent ? ename : x ? 0 : "no entitlements", in.app_sandbox, in.platform,
-                  e == ENOMEM ? "no memory" : in.ent_bad ? "entitlement is not a string" : anx_exec_what(d), d == ANX_SX_EINVAL);
+                  e == ENOMEM ? "no memory" : unread ? "entitlements do not parse" : in.ent_bad ? "entitlement is not a string" : anx_exec_what(d), d == ANX_SX_EINVAL);
+    if (tr) IOFreeData(tr, sizeof *tr); /* name may point into it */
     if (e) return e;
     return d == ANX_SX_EINVAL && anx_spawnattr_on ? EINVAL : 0;
 }
