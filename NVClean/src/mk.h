@@ -80,6 +80,12 @@ uint64_t mk_memory_size(void);          /* the machine's, in bytes */
 void mk_stack_mark(void);
 uint32_t mk_stack_low(void);
 uint32_t mk_stack_left(void);    /* the calling thread's kernel stack below its stack pointer */
+/* Deepest use per thread (nvc_stackwatch, on by default): probe in the callbacks RM calls most, check from a thread
+ * that reads its own fill, report (any thread) logs what is deeper than before, with a backtrace. */
+void mk_stack_watch_init(void);
+void mk_stack_probe(const char *where);
+void mk_stack_check(const char *where);
+void mk_stack_report(const char *when);
 
 typedef struct mk_mutex mk_mutex;       /* sleeping mutex */
 mk_mutex *mk_mutex_alloc(void);

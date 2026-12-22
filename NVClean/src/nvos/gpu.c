@@ -19,6 +19,7 @@ static void *progress_ctx;
 
 void nvc_stage(const char *stage)
 {
+    mk_stack_report(stage);
     mk_breadcrumb(stage);
     if (progress) progress(progress_ctx, stage, 0, 1);
 }

@@ -333,6 +333,7 @@ void NVCleanGPU::thread(void *arg)
         if (clients && (nvc_accel_ready() || nvc_accel_mock())) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
         g->registerService();
     }
+    mk_stack_report(ok ? "GPU up" : "GPU not started");
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
     if (g->upFn) g->upFn(g->upCtx, ok);
     mk_trace_watch(0);
@@ -340,7 +341,8 @@ void NVCleanGPU::thread(void *arg)
     uint64_t linger = mk_boot_arg("nvc_linger", 120);
     if (ok && linger) {
         mk_trace("start finished; the record stays open for %llu s", linger);
-        IOSleep((uint32_t)(linger > 3600 ? 3600 : linger) * 1000);
+        // in 5 s steps: the deepest stack use of the display, interrupt and client threads meanwhile
+        for (uint64_t s = 0; s < (linger > 3600 ? 3600 : linger); s += 5) { IOSleep(5000); mk_stack_report("open"); }
     }
     mk_trace_sync(MK_SYNC_NONE, 0);
     panic_watch_end();

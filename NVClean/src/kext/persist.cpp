@@ -147,6 +147,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
 {
     char text[160];
     bool added = true;
+    mk_stack_probe("trace");
     if (!traceLock) return;
     vsnprintf(text, sizeof(text), fmt, ap);
     uint64_t us = mk_load_ns() / 1000;

@@ -56,7 +56,7 @@ int nvkms_memcmp(const void *a, const void *b, size_t n) { return mk_memcmp(a, b
 size_t nvkms_strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 int nvkms_strcmp(const char *a, const char *b) { return os_string_compare(a, b); }
 void nvkms_usleep(NvU64 us) { mk_delay_us(us); }
-NvU64 nvkms_get_usec(void) { return mk_now_ns() / 1000; }
+NvU64 nvkms_get_usec(void) { mk_stack_probe("kms time"); return mk_now_ns() / 1000; }
 void nvkms_yield(void) { mk_yield(); }
 void nvkms_dump_stack(void) { mk_backtrace(); }
 /* kernel clients only: "user" addresses are kernel addresses */
