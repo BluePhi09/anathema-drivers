@@ -5,6 +5,7 @@
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
+#include <libkern/version.h>
 #include "kext.h"
 #include "../accel.h"
 
@@ -95,8 +96,10 @@ bool nvc_check_device(IOPCIDevice *pci, nvc_gpu_desc *d)
             return false;
         }
     }
-    // The boot screen address from the platform may be cut to 32 bits the same way.
-    mk_boot_screen_rebase(d->bar[1].phys, d->bar[1].size);
+    // The boot screen address from the platform may be cut to 32 bits the same way. Not looked for on a card without
+    // outputs: another card's boot screen below 4 GB can equal the low half of this BAR1.
+    d->headless = pci->configRead16(kIOPCIConfigClassCode + 1) == 0x0302;
+    if (!d->headless) mk_boot_screen_rebase(d->bar[1].phys, d->bar[1].size);
 
     if (!checkBars(pci, d)) return false;
     return nvc_gpu_family(d) != 0;
@@ -325,7 +328,7 @@ void NVCleanGPU::thread(void *arg)
         persist_result("failed");
     } else {
         mk_trace_watch(1);
-        panic_watch_start(g);
+        if (!g->desc.headless) panic_watch_start(g);      // it draws on this card's boot screen
         ok = nvc_gpu_start(&g->desc, progress, g) == 0;
         if (!ok) persist_result("failed");
     }
@@ -367,5 +370,70 @@ void NVCleanGPU::free()
 {
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(irqLoop);
+    IOService::free();
+}
+
+// ---- NVCleanRender ------------------------------------------------------------------------------------------------
+OSDefineMetaClassAndStructors(NVCleanRender, IOService)
+
+// The driver is built for one kernel: macOS 27.3 (Darwin 27.3, xnu-13432.61.2).
+bool nvc_kernel_ok(void)
+{
+    if ((version_major == 27 && version_minor == 3) || mk_boot_arg("nvc_anykernel", 0)) return true;
+    mk_log("built for macOS 27.3 (Darwin 27.3), running on Darwin %d.%d (%s): not taking the card", version_major,
+           version_minor, version);
+    return false;
+}
+
+IOService *NVCleanRender::probe(IOService *provider, SInt32 *score)
+{
+    mk_init();
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || !mk_boot_arg("nvc", 1) || !nvc_kernel_ok()) return nullptr;
+    nvc_gpu_desc d;
+    pci->setMemoryEnable(true);
+    if (!nvc_check_device(pci, &d) || !d.headless) return nullptr;
+    // Turing and Blackwell cards without outputs were always left alone, and none has been tried
+    if (d.family != NVC_FAMILY_GA10X_AD10X && !mk_boot_arg("nvc_render", 0)) {
+        mk_log("10de:%04x has no outputs, and that has only been tried on Ampere: not taking it (nvc_render=1 tries it)", d.device);
+        return nullptr;
+    }
+    return IOService::probe(provider, score);
+}
+
+bool NVCleanRender::start(IOService *provider)
+{
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    nvc_gpu_desc d;
+    if (!pci || !IOService::start(provider) || !nvc_check_device(pci, &d)) return false;
+    mk_console("nvclean: 10de:%04x without outputs; GPU start %s", d.device, d.bars_ok ? "follows" : "skipped (BARs not usable)");
+    persist_init(this);
+    gpu = NVCleanGPU::create(pci, &d);
+    if (!gpu || !gpu->attach(pci)) { mk_log("no GPU service"); OSSafeReleaseNULL(gpu); return false; }
+    retain();       // for gpuUp
+    if (!gpu->begin(gpuUp, this)) { release(); mk_log("the GPU start did not begin"); }
+    return true;
+}
+
+// On NVCleanGPU's start-up thread.
+void NVCleanRender::gpuUp(void *ctx, bool up)
+{
+    if (up) {
+        mk_breadcrumb("GPU up");
+        mk_console("nvclean: the NVIDIA card is up, for GPU work only");
+        persist_result("ok");
+    }
+    ((NVCleanRender *)ctx)->release();
+}
+
+void NVCleanRender::stop(IOService *provider)
+{
+    if (gpu) { gpu->end(); gpu->detach(provider); }
+    IOService::stop(provider);
+}
+
+void NVCleanRender::free()
+{
+    OSSafeReleaseNULL(gpu);
     IOService::free();
 }

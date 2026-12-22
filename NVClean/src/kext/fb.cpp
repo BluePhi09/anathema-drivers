@@ -138,12 +138,7 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     if (!pci) return nullptr;
     if (!mk_boot_arg("nvc", 1)) { mk_log("off (boot-arg nvc=0): the firmware framebuffer driver keeps the card"); return nullptr; }
 
-    // The driver is built for one kernel: macOS 27.3 (Darwin 27.3, xnu-13432.61.2).
-    if ((version_major != 27 || version_minor != 3) && !mk_boot_arg("nvc_anykernel", 0)) {
-        mk_log("built for macOS 27.3 (Darwin 27.3), running on Darwin %d.%d (%s): not taking the card", version_major,
-               version_minor, version);
-        return nullptr;
-    }
+    if (!nvc_kernel_ok()) return nullptr;
     if (!classSizesMatch()) { mk_log("not taking the card"); return nullptr; }
 
     nvc_gpu_desc d;

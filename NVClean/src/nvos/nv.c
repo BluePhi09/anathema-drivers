@@ -232,6 +232,7 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *phys, NvU32 *w, NvU32
 {
     mk_screen s;
     *phys = 0; *w = *h = *depth = *pitch = 0; *size = 0;
+    if (nvc_the_dev && nvc_the_dev->desc.headless) return;     /* the boot screen is another card's */
     if (!mk_boot_screen(&s)) return;
     if (!NV_IS_CONSOLE_MAPPED(nv, s.base)) {
         mk_log("boot screen at 0x%llx is not at the start of BAR1 (0x%llx): RM is not told about it",

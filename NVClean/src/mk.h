@@ -220,6 +220,7 @@ typedef struct {
     int bars_ok;                                /* every BAR is decoded by the host bridge and clear of ECAM */
     int family;                                 /* NVC_FAMILY_*: nvc_gpu_family */
     uint32_t boot42;                            /* NV_PMC_BOOT_42 as read for the family (0: Turing, by device ID) */
+    int headless;                               /* no outputs (PCI class 3D controller): the boot screen is another card's */
     uint64_t bar1_reach;                        /* bytes from BAR1's start the CPU can reach (bridge, address width) */
 } nvc_gpu_desc;
 

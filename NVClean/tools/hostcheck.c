@@ -86,10 +86,11 @@ int main(void)
     CHECK((0x80012345u & t->phys_keep) == 0);
     /* its channels, which have never run: RM's doorbell (gpuGetRegBaseOffset_TU102), not NV_USERMODE's 0x810090 */
     CHECK(t->doorbell == 0xBB0090 && t->chan_class == 0xc46f && t->sem64 && t->gp_get && t->snoop && t->ce_partner);
-    {   /* Ampere/Ada: Turing's display registers, no user channels yet */
+    {   /* Ampere/Ada: Turing's registers, their own channel class (clc56f.h) */
         const nvc_regs *g = nvc_regs_for(NVC_FAMILY_GA10X_AD10X);
         CHECK(g && g != t && g->bar1_block == t->bar1_block && g->bar0_window == t->bar0_window && g->mmu_ver == 2 &&
-              g->chan_class == 0);
+              g->bar2_block == t->bar2_block && g->bind_status == t->bind_status && g->mode_mask == t->mode_mask &&
+              g->doorbell == 0xBB0090 && g->chan_class == 0xc56f && g->sem64 && g->gp_get);
     }
 
     /* GB20x: gh100/dev_vm.h FUNC_BAR1_BLOCK_LOW_ADDR 0xF60 (+0xB80000), HIGH 0xF64, BAR2 0xF70/0xF74, mode 9:9,
