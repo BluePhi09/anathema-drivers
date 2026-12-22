@@ -119,7 +119,7 @@ static uint32_t WS[8192];
 static int rmatch(const uint8_t *blob, int bn, const char *s) {
     uint32_t st;
     assert(anx_re_valid(blob, (uint32_t)bn, &st));
-    return anx_re_exec(blob, s, (uint32_t)strlen(s), WS, sizeof WS / 4);
+    return anx_re_exec(blob, s, (uint32_t)strlen(s), WS, sizeof WS / 4, 0);
 }
 static uint16_t pb_regex(struct pb *p, const uint8_t *blob, int n) {
     p->regex[p->nregex++] = pb_obj(p, blob, n, 1);
@@ -440,7 +440,7 @@ int main(void) {
         assert(rmatch(bl, n, "/x/foo.app/Icon\r") == 0);
         assert(rmatch(bl, n, "/foo.app/icon\rzz") == 0);
         assert(rmatch(bl, n, "/foo.ap/icon\r") == 0);
-        assert(anx_re_exec(bl, "/x/foo.app/icon\r", 16, WS, 10) == ANX_RE_NOMEM);
+        assert(anx_re_exec(bl, "/x/foo.app/icon\r", 16, WS, 10, 0) == ANX_RE_NOMEM);
         static struct ra a;
         /* anchored at the start, not at the end: "ab" matches "abc", not "xab" */
         memset(&a, 0, sizeof a);

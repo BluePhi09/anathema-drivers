@@ -265,6 +265,7 @@ struct anx_cx {
     int name_id;
     const char *iclass; /* issue / consume checks: the extension class asked for (0x18), else NULL */
     const char *ent;  /* the entitlement %entitlement-load named last (0x1e) */
+    uint32_t *re_ws, re_wsn, *work; /* the question's (struct anx_sbq) */
 };
 #define ANX_PATH_MAX 1024
 #define ANX_DPATH_MAX (3 * ANX_PATH_MAX) /* a folded path: NFD may be longer than its input */
@@ -292,18 +293,13 @@ static uint32_t anx_fold(char *s, uint32_t n, char *out) {
     return (uint32_t)ol;
 }
 
-/* string s against a filter's pattern program or regex (types 5-7): 1, 0, ANX_FERR */
-static int anx_cx_str(const struct anx_sbp *p, int rx, uint16_t arg, const char *s, uint32_t n, uint32_t *unsure) {
+/* string s against a filter's pattern program or regex (types 5-7): 1, 0, ANX_FERR. The workspace and the steps left are
+ * the question's: the walk runs one filter at a time. */
+static int anx_cx_str(const struct anx_cx *cx, const struct anx_sbp *p, int rx, uint16_t arg, const char *s, uint32_t n,
+                      uint32_t *unsure) {
     struct anx_sbq q = { 0 };
-    uint32_t ws[1]; /* regex: the caller's workspace is not passed down here, so regexes get one of their own */
-    if (!rx) return anx_sb_string_filter(p, &q, 0, arg, s, n, 5, unsure);
-    uint32_t need = p->re_ws ? p->re_ws : 1;
-    uint32_t *w = need > 1 ? IOMallocZeroData_external(need * 4) : ws;
-    if (!w) return ANX_FERR(ENOMEM);
-    q.re_ws = w, q.re_wsn = need;
-    int m = anx_sb_string_filter(p, &q, 1, arg, s, n, 5, unsure);
-    if (w != ws) IOFreeData(w, need * 4);
-    return m;
+    q.re_ws = cx->re_ws, q.re_wsn = cx->re_wsn, q.work = cx->work;
+    return anx_sb_string_filter(p, &q, rx, arg, s, n, 5, unsure);
 }
 
 static int anx_cx_getattr(struct vnode *vp, struct vnode_attr *va) {
@@ -391,7 +387,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
     case 0x20: { /* %entitlement-string: the loaded string value against the pattern */
         char val[256];
         int l = cx->ent ? anx_ent_string(cx->p, cx->ent, val, sizeof val) : -1;
-        return l < 0 ? 0 : anx_cx_str(p, rx, arg, val, (uint32_t)l, unsure);
+        return l < 0 ? 0 : anx_cx_str(cx, p, rx, arg, val, (uint32_t)l, unsure);
     }
     case 0x57: /* %entitlement-is-bool-true */
         if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
@@ -429,7 +425,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         }
     case 0x33: /* signing-identifier (not normalized) */
         s = cs_identity_get(cx->p);
-        return s ? anx_cx_str(p, rx, arg, s, (uint32_t)strlen(s), unsure) : 0;
+        return s ? anx_cx_str(cx, p, rx, arg, s, (uint32_t)strlen(s), unsure) : 0;
     case 0x27: { /* process-path: the executable's derived path */
         struct vnode *ev = proc_getexecutablevnode(cx->p);
         char *b = ev ? IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX) : 0;
@@ -439,7 +435,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         else if (vn_getpath(ev, b, &len)) m = ANX_FERR(ENOENT);
         else {
             uint32_t fl = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
-            m = anx_cx_str(p, rx, arg, b + ANX_PATH_MAX, fl, unsure);
+            m = anx_cx_str(cx, p, rx, arg, b + ANX_PATH_MAX, fl, unsure);
         }
         if (b) IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
         vnode_put(ev);
@@ -452,7 +448,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
         if (!mp) return cx->vp ? ANX_FERR(ENOENT) : -1;
         vfs_name(mp, fs);
-        return anx_cx_str(p, rx, arg, fs, (uint32_t)strlen(fs), unsure);
+        return anx_cx_str(cx, p, rx, arg, fs, (uint32_t)strlen(fs), unsure);
     }
     case 0x6b: { /* mount-flag: arg is the MNT_* bit number */
         mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
@@ -484,7 +480,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         uint32_t ol = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX), rl = cx->plen;
         const char *on = b + ANX_PATH_MAX, *rel = cx->path;
         int m;
-        if (id == 0x5b) m = anx_cx_str(p, rx, arg, on, ol, unsure);
+        if (id == 0x5b) m = anx_cx_str(cx, p, rx, arg, on, ol, unsure);
         else {
             if (ol > 1 && ol <= rl && (ol == rl || rel[ol] == '/')) {
                 uint32_t i = 0;
@@ -492,7 +488,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
                 if (i == ol) rel += ol, rl -= ol;
             }
             if (!rl) rel = "/", rl = 1;
-            m = anx_cx_str(p, rx, arg, rel, rl, unsure);
+            m = anx_cx_str(cx, p, rx, arg, rel, rl, unsure);
         }
         IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
         return m;
@@ -513,7 +509,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         return m;
     }
     case 0x18: /* extension-class: the class an issue / consume check is about (F.0: false elsewhere) */
-        return cx->iclass ? anx_cx_str(p, rx, arg, cx->iclass, (uint32_t)strlen(cx->iclass), unsure) : 0;
+        return cx->iclass ? anx_cx_str(cx, p, rx, arg, cx->iclass, (uint32_t)strlen(cx->iclass), unsure) : 0;
     case 0x38: case 0x3b: case 0x44: {
         /* extension-path-ancestor (F.8); storage-class-extension and user-intent-extension: we keep no storage
          * classes, so they are a certain no only while no extension could carry one */
@@ -530,10 +526,10 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
 }
 
 static size_t anx_unsure_text(char *b, size_t cap, const struct anx_sbr *r) {
-    static const char *const names[] = { "regex", "ext", "filter", "ctx", "var", "base", "pattern", "invalid" };
+    static const char *const names[] = { "regex", "ext", "filter", "ctx", "var", "base", "pattern", "invalid", "work" };
     size_t at = 0;
     b[0] = 0;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 9; i++)
         if (r->unsure & (1u << i)) {
             if (at) at += anx_strlcpy(b + at, ",", cap - at);
             at += anx_strlcpy(b + at, names[i], cap - at);
@@ -578,15 +574,17 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
                       const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
-    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0 };
+    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0, 0, 0, 0 };
     struct anx_sbr r;
-    uint32_t need = 0;
+    uint32_t need = 0, work = ANX_SB_WORK;
     for (const struct anx_sbp *b = &f->sbp; b; b = b->base)
         if (b->re_ws > need) need = b->re_ws;
     q->filter = anx_cx_filter;
     q->cx = &cx;
     q->re_ws = need ? IOMallocZeroData_external(need * 4) : 0;
+    q->work = &work;
     q->re_wsn = q->re_ws ? need : 0; /* none: a regex denies with ENOMEM, as the kernel's matcher out of memory */
+    cx.re_ws = q->re_ws, cx.re_wsn = q->re_wsn, cx.work = &work;
     anx_inc(evals);
     int d = anx_sb_check(0, &f->sbp, q, &r);
     if (q->re_ws) IOFreeData(q->re_ws, need * 4);

@@ -79,6 +79,25 @@ struct anx_sbp {
     const struct anx_sbp *base;  /* header bit2: the named base profile, set by whoever resolves the name */
 };
 
+/* What one question may cost, in steps (a regex thread moved on by one byte, a byte sought, a node walked): any process
+ * can load a profile of 65535 filters that each run a long regex, and the kernel answers on the caller's thread. About
+ * a tenth of a second at most; 27.3's own profiles stay far below. When it is used up the answer is deny with ENOMEM
+ * (as for a matcher out of memory, R.3) and ANX_UNSURE_WORK. */
+#define ANX_SB_WORK (1u << 25)
+#define ANX_UNSURE_WORK 0x100
+#define ANX_SB_ASK_COST 128 /* a filter the kext answers: it may look up a path, a mount or an entitlement */
+
+/* takes n steps from *work (NULL: not counted). 0 when there are not that many left */
+static inline int anx_sb_spend(uint32_t *work, uint32_t n) {
+    if (!work) return 1;
+    if (*work < n) {
+        *work = 0;
+        return 0;
+    }
+    *work -= n;
+    return 1;
+}
+
 /* one question */
 struct anx_sbq {
     int op;
@@ -100,6 +119,7 @@ struct anx_sbq {
     /* the regex matcher's workspace: at least the profiles' re_ws u32s (too small: deny with ENOMEM, as R.3) */
     uint32_t *re_ws;
     uint32_t re_wsn;
+    uint32_t *work; /* the steps left for this question; anx_sb_check brings its own when NULL */
     void *cx;
 };
 
@@ -175,6 +195,7 @@ static inline const char *anx_sbp_base_name(const struct anx_sbp *p) {
  * blob = u32 0x03000000 | u16 N | N bytes of instructions | literal text. An instruction's kind is its first byte's
  * low nibble. The kernel never compiles regex text; it only runs these blobs. */
 #define ANX_RE_NOMEM (-4)
+#define ANX_RE_WORK (-5)
 
 /* the length of the instruction starting with byte b, 0 when the kind is rejected */
 static inline uint32_t anx_re_ilen(uint8_t b) {
@@ -269,6 +290,7 @@ struct anx_re_run {
     const uint8_t *s, *lit;
     const char *subj;
     uint32_t N, n, *mark, *stk;
+    uint32_t steps; /* taken since anx_re_exec last counted them */
     int fail_all;
 };
 
@@ -282,6 +304,7 @@ static inline uint32_t anx_re_add(struct anx_re_run *m, uint32_t *l, uint32_t *l
         pc = m->stk[--sp];
         uint8_t b = m->s[pc];
         uint32_t len = anx_re_ilen(b);
+        m->steps += 1 + (b >> 4);
         switch (b & 0xf) {
         case 0: case 4: case 8: case 0xc:
             if (b >> 2) l[(*ln)++] = pc;
@@ -327,8 +350,10 @@ static inline uint32_t anx_re_add(struct anx_re_run *m, uint32_t *l, uint32_t *l
 
 /* matchExec over subj (n bytes, NUL is an ordinary byte): every branch in parallel, anchored at the start only, a
  * match as soon as any thread reaches ACCEPT. 1 match, 0 no match, ANX_RE_NOMEM when ws (wsn u32s) is too small,
- * The blob must have passed anx_re_valid (at profile load). */
-static inline int anx_re_exec(const uint8_t *r, const char *subj, uint32_t n, uint32_t *ws, uint32_t wsn) {
+ * ANX_RE_WORK when *work (may be NULL) ran out. The blob must have passed anx_re_valid (at profile load). */
+static inline int anx_re_exec(const uint8_t *r, const char *subj, uint32_t n, uint32_t *ws, uint32_t wsn,
+                              uint32_t *work) {
+    if (!anx_sb_spend(work, 1 + anx_le16(r + 4) / 4u)) return ANX_RE_WORK; /* the passes over the program below */
     uint32_t states = anx_re_states(r);
     struct anx_re_run m = { 0 };
     m.N = anx_le16(r + 4);
@@ -345,10 +370,13 @@ static inline int anx_re_exec(const uint8_t *r, const char *subj, uint32_t n, ui
     for (uint32_t pos = 0; !acc && !m.fail_all && pos < n && ncl; pos++) {
         uint8_t c = (uint8_t)subj[pos];
         uint32_t gen = pos + 2;
+        if (!anx_sb_spend(work, m.steps)) return ANX_RE_WORK;
+        m.steps = 0;
         nnl = 0;
         for (uint32_t i = 0; i < ncl && !acc && !m.fail_all; i++) {
             uint32_t pc = cl[i] & 0xffff, k = cl[i] >> 16;
             uint8_t b = m.s[pc];
+            m.steps += 1 + (b >> 4);
             switch (b & 0xf) {
             case 0: case 4: case 8: case 0xc:
                 if (m.lit[anx_le16(m.s + pc + 1) + k] != c) break;
@@ -572,12 +600,13 @@ static inline uint32_t anx_pat_len(const uint8_t *g, uint32_t pc, uint32_t gl) {
 /* Runs pattern program g (gl bytes) over subject s (n bytes). 1 match (ACCEPT reached), 0 no match (R.7 a): a test
  * only sets or clears the flag; RETRY (0x0f) with the flag clear resumes at the one repeat-seek retry point (seeking
  * its byte again from just after the last find) or is no match; conditional jumps jump when the flag is clear,
- * counted from the jump's own first byte; seeks leave the cursor just after the byte found. */
+ * counted from the jump's own first byte; seeks leave the cursor just after the byte found. ANX_RE_WORK when *work
+ * (may be NULL) ran out. */
 static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint32_t gl, const char *s, uint32_t n,
-                                uint32_t *unsure) {
+                                uint32_t *unsure, uint32_t *work) {
     uint32_t stk[ANX_PAT_BT];
     int sp = 0, flag = 1, steps = ANX_PAT_STEPS, rs = 0;
-    uint32_t pc = 0, cur = 0, rs_pc = 0, rs_at = 0;
+    uint32_t pc = 0, cur = 0, rs_pc = 0, rs_at = 0, spent = 0; /* spent: the subject bytes the last instruction read */
     uint8_t rs_x = 0;
     for (;;) {
         if (--steps < 0) {
@@ -592,10 +621,13 @@ static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint3
             return 0;
         }
         if (pc + l > gl) return 0;
+        if (!anx_sb_spend(work, l + spent)) return ANX_RE_WORK;
+        spent = 0;
         if (c >= 0x80 || c == 0x08) {
             pc += flag ? l : c >= 0x80 ? (uint32_t)(c & 0x7f) + 2 : (uint32_t)anx_le16(g + pc + 1) + 0x84;
             continue;
         }
+        const uint32_t was = cur;
         if (c >= 0x40 || c == 0x04) {
             uint32_t k = c == 0x04 ? (uint32_t)g[pc + 1] + 0x41 : (uint32_t)(c & 0x3f) + 1;
             const uint8_t *lit = g + pc + (c == 0x04 ? 2 : 1);
@@ -605,15 +637,17 @@ static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint3
             if (flag) cur += k;
         } else if (c >= 0x10 && c <= 0x1f) {
             flag = anx_pat_var(p, c & 0xf, s, n, &cur, unsure);
+            spent = n - was;
         } else {
             switch (c) {
             case 0x00: flag = cur == n; break;
-            case 0x01: flag = anx_pat_var(p, anx_le16(g + pc + 1), s, n, &cur, unsure); break;
+            case 0x01: flag = anx_pat_var(p, anx_le16(g + pc + 1), s, n, &cur, unsure), spent = n - was; break;
             case 0x02:
             case 0x03: {
                 uint32_t k = cur;
                 while (k < n && (uint8_t)s[k] != g[pc + 1]) k++;
                 flag = k < n;
+                spent = k - was;
                 if (!flag) break;
                 if (c == 0x03) {
                     if (rs || sp >= ANX_PAT_BT) return 0; /* one retry point only (R.7 a) */
@@ -644,6 +678,7 @@ static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint3
                             in = (uint8_t)s[cur] >= g[pc + 2 + 2 * i] && (uint8_t)s[cur] <= g[pc + 3 + 2 * i];
                     if (in) cur++;
                 } while (rep && in);
+                spent = (cur - was) * r;
                 flag = rep ? 0 : (int)in; /* the repeating form always leaves the flag clear */
                 break;
             }
@@ -654,6 +689,7 @@ static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint3
                     uint32_t k = rs_at + 1;
                     while (k < n && (uint8_t)s[k] != rs_x) k++;
                     if (k >= n) return 0;
+                    spent = k - rs_at;
                     rs_at = k, cur = k + 1, flag = 1, pc = rs_pc;
                 }
                 continue;
@@ -695,22 +731,29 @@ static inline int anx_sb_string_filter(const struct anx_sbp *p, const struct anx
     if (rx) {
         const uint8_t *re = arg < p->nregex ? anx_sbp_obj(p, anx_le16(p->b + p->t_regex + 2 * arg), &l) : 0;
         if (!re) return ANX_FERR(1); /* checked at load */
-        int m = anx_re_exec(re, s, n, q->re_ws, q->re_wsn);
-        return m == ANX_RE_NOMEM ? ANX_FERR(12) : m;
+        int m = anx_re_exec(re, s, n, q->re_ws, q->re_wsn, q->work);
+        if (m == ANX_RE_WORK) *unsure |= ANX_UNSURE_WORK;
+        return m < 0 ? ANX_FERR(12) : m;
     }
     if (t == 4) { /* a plain string: exact, case-sensitive */
         const char *str = anx_sbp_str(p, arg, &l);
         if (!str || l != n) return 0;
+        if (!anx_sb_spend(q->work, n)) goto spent;
         for (uint32_t i = 0; i < n; i++)
             if (str[i] != s[i]) return 0;
         return 1;
     }
     const uint8_t *g = anx_sbp_obj(p, arg, &l);
-    return g && anx_pat_match(p, g, l, s, n, unsure);
+    int m = g ? anx_pat_match(p, g, l, s, n, unsure, q->work) : 0;
+    if (m >= 0) return m;
+spent:
+    *unsure |= ANX_UNSURE_WORK;
+    return ANX_FERR(12);
 }
 
-/* profile-flag (0x5d, R.7 e): the tested name is in the enabled table of the profile or one of its bases */
-static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg) {
+/* profile-flag (0x5d, R.7 e): the tested name is in the enabled table of the profile or one of its bases. 1, 0, or
+ * ANX_FERR when *work ran out */
+static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg, uint32_t *work) {
     uint32_t tl, el;
     const char *t = arg < p->ntest ? anx_sbp_tab_str(p, p->t_test, arg, &tl) : 0;
     if (!t) return 0;
@@ -718,6 +761,7 @@ static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg) {
         for (unsigned i = 0; i < b->nen; i++) {
             const char *e = anx_sbp_tab_str(b, b->t_en, i, &el);
             uint32_t k = 0;
+            if (!anx_sb_spend(work, e && el == tl ? 1 + tl : 1)) return ANX_FERR(12);
             if (!e || el != tl) continue;
             while (k < tl && e[k] == t[k]) k++;
             if (k == tl) return 1;
@@ -755,9 +799,17 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
         if (!q->num_id || q->num_id != id) return 0;
         return rx ? anx_sbp_bitmask(p, arg, q->num) : arg == q->num;
     }
-    if (id == ANX_F_PROFILE_FLAG) return anx_sb_profile_flag(p, arg);
+    if (id == ANX_F_PROFILE_FLAG) {
+        int f = anx_sb_profile_flag(p, arg, q->work);
+        if (f < 0) r->unsure |= ANX_UNSURE_WORK;
+        return f;
+    }
     if (id == ANX_F_STATE_FLAG) return 0; /* bits are set only by call 65 or an enable-state-flag modifier: neither here */
-ask:;
+ask:
+    if (!anx_sb_spend(q->work, ANX_SB_ASK_COST)) {
+        r->unsure |= ANX_UNSURE_WORK;
+        return ANX_FERR(12);
+    }
     int m = q->filter ? q->filter(q->cx, p, id, rx, arg, &r->unsure) : -1;
     if (m == -1) {
         if (!r->unknown_filter) r->unknown_filter = (uint8_t)id, r->unknown_arg = rx ? 0xffff : arg;
@@ -838,8 +890,11 @@ static inline void anx_sb_walk(const struct anx_sbp *p, const struct anx_sbq *q,
 
 /* One check for a process (§2.1 steps 3-5): platform (may be NULL: allow, as no platform profile of ours exists),
  * then own (NULL: not sandboxed) and its base chain while the answer is delegate. Returns r->err. */
-static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_sbp *own, const struct anx_sbq *q,
+static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_sbp *own, const struct anx_sbq *question,
                                struct anx_sbr *r) {
+    uint32_t work = ANX_SB_WORK;
+    struct anx_sbq own_q = *question, *q = &own_q;
+    if (!q->work) q->work = &work;
     *r = (struct anx_sbr){ 0, 0, -1, 0, 0, 0, 0, 0 };
     if (platform) {
         anx_sb_walk(platform, q, r);
