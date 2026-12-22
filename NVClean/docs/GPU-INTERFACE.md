@@ -29,6 +29,7 @@ of nouveau semantics instead of that document's RM-passthrough recommendation, s
   client: NVClean's `NVCleanGPU`, AnathemaNouveau's `AnathemaNouveauGPU`. It appears only once the GPU can take clients.
 - User space matches on that property, `IOServiceOpen(type = AGPU_CLIENT_TYPE = 0x4e564b00)`. Allowed: root,
   WindowServer's user (88) and the console user's tasks (as AnathemaVirtGPU). Others get `kIOReturnNotPrivileged`.
+- The driver may limit connections, and what a program takes through all of its connections: `kIOReturnNoResources` (NVClean's limits: README, "Before anyone else runs it").
 - First calls, always: `GETPARAM(ABI_VERSION)` and `GETPARAM(FEATURES)`.
   - `ABI_VERSION` = major 31:16, minor 15:0. A different **major** is incompatible: user space must not go on.
   - A **minor** bump only adds: selectors, GETPARAM parameters, feature bits, fields at the end of a structure.
@@ -100,7 +101,8 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
   `tile_flags` with the PTE kind in 15:8; `align` (power of two). VRAM|GART takes VRAM and falls back to system memory
   only when VRAM is full, as nouveau. With MAPPABLE and no VRAM_MAP bit the buffer is in system memory, and VRAM|MAPPABLE
   without GART is refused (`kIOReturnUnsupported`). Out: `handle`, final `domain` (read it: it says where the buffer
-  is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`).
+  is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`). "Full" is
+  also the caller's limit, so VRAM|GART then falls back too.
 - **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. System memory is
   mapped cached. VRAM is mapped (through BAR1, write-combined) only if the feature bit VRAM_MAP is set; otherwise its
   `map_handle` is 0, VRAM_BAR_SIZE and `vram_bar_size` are 0, and the CPU reaches it through copies by the GPU. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
@@ -175,6 +177,8 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
 - **SYNC_TRANSFER** `{src_handle, dst_handle, src_point, dst_point}`: when src reaches src_point, dst goes to dst_point.
   A point 0 means the binary point: dst_point 0 resets dst first and then signals it at 1. This is what Mesa's
   `copy_sync_payloads` and binary/timeline conversions need.
+  Refused with `kIOReturnNoResources`: more than 64 pending from one source, and one that leads back to its source through other
+  pending transfers (a ring could never be freed; more than 1024 objects behind the destination count as one).
 - **SYNC_EXPORT / SYNC_IMPORT**: tokens as for BOs. The token stays valid while any connection holds the object.
   This is how MTLSharedEvent crosses processes. There is no sync_file: Mesa's sync_file paths are compiled out on
   Darwin, and a sync_file export is a transfer into a fresh exported object.
@@ -206,7 +210,7 @@ wrong or hostile entry can delay a frame by one budget at most.
 Decisions on the proposal's open points: a separate call rather than an array in EXEC (it also covers writes signalled
 by VM_BIND, SYNC_SIGNAL and imported syncs); budget and penalty readable as parameters; no WAIT_SUBMITTED-style rule
 (a fence may be set before the EXEC that signals it). Where the driver can look IOSurfaces up, the surface must be one
-the caller's task can look up (as BO_FROM_IOSURFACE); otherwise the open rules (root, 88, console user) are the check.
+the caller's task can look up (as BO_FROM_IOSURFACE); otherwise the open rules (section 1) are the check.
 NVClean sets the bit: its display shows no IOSurface yet, so nothing waits yet, and AnathemaGA on NVClean will read the
 same registry.
 
@@ -217,7 +221,7 @@ same registry.
 | `kIOReturnBadArgument` | bad sizes, alignment, flags, counts; unknown selector or parameter | EINVAL |
 | `kIOReturnNotFound` | a handle or token that names nothing | ENOENT |
 | `kIOReturnNoMemory` | kernel memory | ENOMEM |
-| `kIOReturnNoResources` | VRAM, VA or channels exhausted | ENOSPC |
+| `kIOReturnNoResources` | VRAM, VA or channels exhausted; a limit of the program's or of all programs reached; a SYNC_TRANSFER too many (section 6) | ENOSPC |
 | `kIOReturnExclusiveAccess` | VM_BIND MAP over a mapping | EEXIST |
 | `kIOReturnNotReady` | before VM_INIT; GPU not up yet | ENOSYS (nouveau's VM_INIT rule) |
 | `kIOReturnUnsupported` | the call's feature bit is clear; BO_NEW of VRAM with MAPPABLE, or a map of VRAM, without VRAM_MAP | EOPNOTSUPP |
@@ -225,7 +229,7 @@ same registry.
 | `kIOReturnTimeout` | a wait ran out | ETIME |
 | `kIOReturnAborted` | interrupted wait | EINTR |
 | `kIOReturnBusy` | BO_CPU_PREP with NOWAIT on a busy BO | EBUSY |
-| `kIOReturnNotPrivileged` | not root, 88 or the console user | EACCES |
+| `kIOReturnNotPrivileged` | not root or 88 (NVClean with `nvc_gpuclient=1`: nor the console user) | EACCES |
 | `kIOReturnIOError` | the driver's lower layer refused (logged with its status) | EIO |
 
 A failed call changes nothing it did not report (VM_BIND: ops before the failing one stay done, as nouveau).
@@ -319,6 +323,9 @@ kernel completion release, doorbell.
 - **Turing's channels have never run.** Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
+  100 repeats, and with `nvc_gputest_fault=1` an MMU fault. `tools/gputestcheck.c` runs both over the host model.
+- **Handles and threads.** Any object may lose its handle while another thread's call uses it. That call works or is refused (`kIOReturnNotFound`, and for an EXEC on a channel
+  freed under it `kIOReturnNoDevice`); the object goes with its last user. `agpu-smoke --race` tries it for channels, buffers and sync objects.
 - **CPU writes through BAR1 before a doorbell** need a flush on Hopper and later (RM reads BAR1 or sends a barrier first,
   `kfifoUpdateUsermodeDoorbell`). Without VRAM_MAP there are none: pushes are in system memory. Setting the bit needs it.
 - **What ran on a card is 1.2**, build 326bdddb99c2 on GB206. A killed channel and its waiter were seen on the version before it.

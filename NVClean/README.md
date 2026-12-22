@@ -29,7 +29,35 @@ starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turin
 That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
 have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
-this section. Programs that can open it: root's, WindowServer's and the console user's.
+this section. Programs that can open it: root's and WindowServer's, unless a boot argument lets more in.
+
+**Who can open it, and what they can do** (since 21 December 2026; builds up to f139e9364ada are open to every program of every user who is logged in, have no
+limits, and have the faults listed below: **none of them may be handed out**). The interface is there once the display is up.
+
+- **Root and WindowServer (user 88), nobody else.** `nvc_gpuclient=1` in the boot line, for tests, also lets in the console user's programs: every program of every user who
+  is logged in at the machine (`kIOClientPrivilegeLocalUser`), with no question to the user.
+- **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
+
+  | | One program | All together |
+  |---|---|---|
+  | System memory: buffers' pages, and 4 KiB for each object | a quarter of the RAM | half of the RAM |
+  | Video memory as RM hands it out: buffers and page tables | 3/4 of the card's | 7/8 of the card's |
+  | Channels | 16 | 64 |
+  | Connections | 32 | 256 |
+
+  A buffer that was closed while the program still has it mapped stays counted. Not counted: what RM keeps for itself for a channel or a connection (their number bounds it),
+  and pages kept alive only by a copy of a mapping (`mach_vm_remap`) after the mapping itself is gone. Nothing is set aside for WindowServer, so programs of root's can still
+  leave it without.
+- **Fixed, found by reading and by tests on the build machine; none was ever seen on a card:**
+  - `CHANNEL_FREE` in one thread freed a channel that another thread's `EXEC` still used, and a new channel had its handle a moment too early.
+  - A mapping made (`IOConnectMapMemory64`) while the connection closes could use a freed buffer.
+  - `VM_BIND` that takes a hole out of a binding could leave a piece mapped without a record of it, so the GPU still reached the buffer after it was freed.
+  - Long chains of `SYNC_TRANSFER` overflowed the kernel's stack, and rings of them were never freed.
+- A program can keep the GPU busy or hang its own channel. The picture is drawn by the CPU, so it should stay; not tried.
+- It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
+  address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can
+  break its own channel and its own fences, and the fences it shared with others.
+- Data another program left in video memory: RM clears it when it is freed. Seen on a GB206; on Turing `nvc_gputest=3` looks.
 
 It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the
 next buffer, maybe another program's:
@@ -113,6 +141,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
+| `nvc_gpuclient=1` | for tests: the GPU interface also opens for the console user's programs, not only for root and WindowServer |
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
 | `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |
