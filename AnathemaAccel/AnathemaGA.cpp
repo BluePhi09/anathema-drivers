@@ -79,18 +79,34 @@ ANA_SUBCLASS(AnaDisplayPipe, IOAccelDisplayPipe)
 static AnaVT gaVT = {vt_IOGraphicsAccelerator2, 351};
 typedef bool (*start_fn)(void *, IOService *);
 
-static bool gAnametal;            // the Metal layer is offered here (metal_policy.h: by default on a 3D side, or anametal)
-// The GPU display path's pipes (gPipes: IOAccelDisplayPipeCapabilities, type-4 clients) only for virtio-gpu with Metal on and
+static bool gAnametalAtStart;     // the Metal layer is offered here (metal_policy.h: by default on a 3D side, or anametal)
+// The GPU display path's pipes (pipesOn(): IOAccelDisplayPipeCapabilities, type-4 clients) only for virtio-gpu with Metal on and
 // anaiop not 0. A pipe makes CoreDisplay keep IOPresentment on and present through it; until our pipe really
 // scans out, that froze std VGA displays with IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay
 // says "no display pipes are present" and goes back to the framebuffer by itself.
-static bool gPipes;
+static bool gPipesAtStart;
 // Any other display with anametal unset (std VGA, IONDRV, real hardware: main's default path) keeps the display pipe the
 // accelerator always offered there: capabilities, type-4 clients, a pipe per framebuffer. CoreDisplay does not use it
-// while IOPresentment is off (fix39/fix40 on release disks). gPipes alone decides what is new (endpoint, gamma, flips).
+// while IOPresentment is off (fix39/fix40 on release disks). pipesOn() alone decides what is new (endpoint, gamma, flips).
 static bool gLegacyPipes;
-static bool pipesOffered() { return gPipes || gLegacyPipes; }
-bool anathemaDisplayPipesOn() { return gPipes; }     // for the AGDC service (AnathemaAccel.cpp)
+// Until the Metal layer finds that the Vulkan device behind this GPU is the host's CPU (lavapipe through Venus), which
+// the kernel cannot see: then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
+// the PCI device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on
+// it is as with anametal=0: WindowServer composites in software from its next start.
+static IOService *gPCI;
+static bool metalTurnedOff()
+{
+	static bool off;
+	if (!off && gPCI && gPCI->getProperty("AnathemaMetalOff")) {
+		off = true;
+		IOLog("anathema-ga: Metal and display pipes off from now on: no hardware Vulkan device behind this GPU\n");
+	}
+	return off;
+}
+static bool pipesOn() { return gPipesAtStart && !metalTurnedOff(); }
+static bool metalOn() { return gAnametalAtStart && !metalTurnedOff(); }
+static bool pipesOffered() { return pipesOn() || gLegacyPipes; }
+bool anathemaDisplayPipesOn() { return pipesOn(); }     // for the AGDC service (AnathemaAccel.cpp)
 static IOService *gGA;             // the accelerator (one per PCI device)
 
 // Is there a working 3D side under this PCI device: a service with kAnaGPU3DKey (AnathemaVirtGPU, published by
@@ -146,10 +162,11 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	if (way == kAnaMetalNoAccel) return false;
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
-	gPipes = anaPipesOn(metal, virtio, hasIop, anaiop);
+	gPCI = pci;
+	gPipesAtStart = anaPipesOn(metal, virtio, hasIop, anaiop);
 	gLegacyPipes = !metal && !virtio;
 	IOLog("anathema-ga: display pipes %s (PCI %08x, Metal %s, anaiop %s%u)\n",
-	      gPipes ? "on" : gLegacyPipes ? "as before (not used while IOPresentment is off)" : "off", pciID,
+	      pipesOn() ? "on" : gLegacyPipes ? "as before (not used while IOPresentment is off)" : "off", pciID,
 	      metal ? "on" : "off", hasIop ? "" : "unset ", anaiop);
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,
@@ -164,7 +181,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		// accelerator's registry ID) is named here, where metal_policy.h says Metal is on; else nothing changes.
 		if (metal) {
 			IOService *ga = (IOService *)self;
-			gAnametal = true;
+			gAnametalAtStart = true;
 			gGA = ga;
 			// what Metal and CoreDisplay read on an accelerator (spec 03, step 6): a revision number (>= 2 adds a
 			// capability bit), and none of the marks that make Metal skip a device
@@ -226,7 +243,7 @@ static uintptr_t ga_newTask(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr
 {
 	OSObject *t = OSMetaClass::allocClassWithName("IOAccelTask");
 	IORangeAllocator *va = nullptr;
-	if (gPipes) {
+	if (pipesOn()) {
 		va = IORangeAllocator::withRange(0, PAGE_SIZE, 0, IORangeAllocator::kLocking);
 		if (va) va->deallocate(4ull << 30, 64ull << 30);
 	}
@@ -260,7 +277,7 @@ static uintptr_t ga_createDisplayPipe(void *self, uintptr_t fb, uintptr_t index,
 	      pipe, f ? f->getMetaClass()->getClassName() : "-", f ? f->getRegistryEntryID() : 0);
 	// CoreDisplay finds a display's pipe by the framebuffer's registry entry ID (spec 03, step 3): named on the
 	// pipe so the pairing can be checked from ioreg
-	if (gAnametal && pipe && f) {
+	if (metalOn() && pipe && f) {
 		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferID", f->getRegistryEntryID(), 64);
 		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferClass", f->getMetaClass()->getClassName());
 		// the pipes are not in the registry: the accelerator lists the framebuffers it made pipes for
@@ -293,7 +310,7 @@ static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uin
 		      (!r && handler && *(IOUserClient **)handler) ? (*(IOUserClient **)handler)->getMetaClass()->getClassName() : "");
 	// opens per type and outcome, for the display-path checks (spec 03, step 5): "type N" = opened, "type N
 	// refused" = an error, in the property AnathemaGAClientOpens
-	if (gAnametal && type < 64) {
+	if (metalOn() && type < 64) {
 		static uint32_t opened[64], refused[64];
 		(r ? refused : opened)[type]++;
 		OSDictionary *d = OSDictionary::withCapacity(8);
@@ -340,7 +357,7 @@ ANA_STUB(ga_newVideoContext, "newVideoContext", 0)
 typedef uintptr_t (*ga_rtype_fn)(void *, void *);
 static uintptr_t ga_resourceTypeForIOSurface(void *self, uintptr_t surface, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
-	if (!gPipes) return ((ga_rtype_fn)gaVT.family[2 + 288])(self, (void *)surface);
+	if (!pipesOn()) return ((ga_rtype_fn)gaVT.family[2 + 288])(self, (void *)surface);
 	static int calls;
 	if (calls++ < 3) IOLog("anathema-ga: resourceTypeForIOSurface -> 0x80 (system memory only)\n");
 	return 0x80;
@@ -489,7 +506,7 @@ static AnaVT mmVT = {vt_IOAccelMemoryMap, 58};
 	static uintptr_t fn(void *, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t, uintptr_t)       \
 	{                                                                                              \
 		static int calls;                                                                          \
-		uintptr_t r = gPipes ? 1 : 0;                                                              \
+		uintptr_t r = pipesOn() ? 1 : 0;                                                              \
 		if (calls++ < 6)                                                                           \
 			IOLog("anathema-ga: %s(%lx, %lx, %lx) -> %lu\n", label, a, b, c, r);                  \
 		return r;                                                                                  \
@@ -935,7 +952,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	if (track) dp_logAfter(sc, sfc, false);
 	map->release();
 	// transactions per second as a property of the pipe (the display path's screen rate)
-	if (gAnametal) {
+	if (metalOn()) {
 		static uint64_t windowStart, count;
 		uint64_t now = mach_absolute_time(), ns = 0;
 		count++;
@@ -1174,7 +1191,7 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 {
 	uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
 	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r & 0xff);
-	if ((r & 0xff) && gAnametal && fb) {
+	if ((r & 0xff) && metalOn() && fb) {
 		if (!gAnnounce) gAnnounce = thread_call_allocate(dp_announce, (thread_call_param_t)fb);
 		uint64_t deadline;
 		clock_interval_to_deadline(1, kSecondScale, &deadline);

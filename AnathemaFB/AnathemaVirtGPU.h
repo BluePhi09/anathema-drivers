@@ -40,6 +40,8 @@ enum {
 	ANVGPU_SYNC_IMPORT = 18,       /* scalar in: token lo, hi  out: handle (a new one, in this connection) */
 	/* 19, 20: not used (an earlier IOSurface binding, removed; refused as unknown selectors) */
 	ANVGPU_BLOB_FROM_MEMORY = 21,  /* struct in: anvgpu_blob_from_memory  struct out: anvgpu_create_blob_out */
+	ANVGPU_METAL_CPU = 22,         /* no arguments; root or WindowServer only: the Vulkan device behind this GPU is the
+	                                  host's CPU, so the Metal layer and the display pipes go off (anametal=0 from now) */
 	ANVGPU_SELECTOR_COUNT
 };
 

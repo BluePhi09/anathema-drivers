@@ -1054,6 +1054,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint32_t exports;                // syncs this connection exported
 	uint32_t badImports;             // imports of unknown tokens (MAX_BAD_IMPORTS, then no more imports)
 	IOReturn dispatch(uint32_t selector, IOExternalMethodArguments *a);
+	IOReturn metalCPU();
 
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
@@ -2061,6 +2062,38 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 	return rc;
 }
 
+// ANVGPU_METAL_CPU: the Metal layer's gate (tools/m27/metal/runtime/gate.m) found that Venus forwards the host's CPU
+// (lavapipe), which nothing here can see. AnathemaGA offers Metal and display pipes by default on this 3D side
+// (AnathemaAccel/metal_policy.h); a WindowServer that is then turned away by the gate, with pipes present, never draws
+// (seen: 14 restarts, black screen). So they go off for the rest of the boot: the PCI device is marked (AnathemaGA and
+// AnathemaFB read the mark), and the accelerator loses the plugin's name and the pipe capabilities, so the next
+// WindowServer (and every app) finds no Metal device and composites in software, as with anametal=0.
+IOReturn AnathemaVirtGPUUserClient::metalCPU()
+{
+	uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (uid != 0 && uid != 88) return kIOReturnNotPrivileged;
+	IOService *pci = getProvider();                                     // AnathemaVirtGPU
+	pci = pci ? pci->getProvider() : nullptr;                          // AnathemaFB
+	pci = pci ? pci->getProvider() : nullptr;                          // the PCI device
+	if (!pci) return kIOReturnNotAttached;
+	if (pci->getProperty("AnathemaMetalOff")) return kIOReturnSuccess;
+	pci->setProperty("AnathemaMetalOff", true);
+	pci->setProperty("AnathemaMetal", false);
+	int n = 0;
+	if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+		while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
+			if (!e->getProperty("MetalPluginName")) continue;
+			e->removeProperty("MetalPluginName");
+			e->removeProperty("MetalPluginClassName");
+			e->removeProperty("IOAccelDisplayPipeCapabilities");
+			n++;
+		}
+		it->release();
+	}
+	FB_LOG("virtgpu: the Metal layer has no hardware Vulkan device (uid %u says): Metal and display pipes off, %d accelerator(s)", uid, n);
+	return kIOReturnSuccess;
+}
+
 IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
 {
 	const uint64_t *in = a->scalarInput;
@@ -2096,6 +2129,9 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 			return kIOReturnBadArgument;
 		a->structureOutputSize = sizeof(anvgpu_create_blob_out);
 		return blobFromMemory((const anvgpu_blob_from_memory *)sin, (anvgpu_create_blob_out *)a->structureOutput);
+	case ANVGPU_METAL_CPU:
+		if (nin || nout) return kIOReturnBadArgument;
+		return metalCPU();
 	case ANVGPU_MAP:
 		if (nin != 1 || nout != 2 || in[0] > 0xffffffffull) return kIOReturnBadArgument;
 		return mapRes((uint32_t)in[0], &out[0], &out[1]);
