@@ -150,6 +150,10 @@ int main(void) {
     assert(!anx_ext_release(&c->ext, 1, 0, 0, 0, &last) && last && !FM(&c->ext, cls_rw, "/users/ada/project/x"));
     assert(FM(&p->ext, cls_rw, "/users/ada/project/x"));
     assert(consume(&c->ext, t, n, 8, 1, &err) == 2); /* handles keep counting in the copy */
+    /* an unsandboxed consumer's entry holds its extensions but is no sandbox for a fork child */
+    struct anx_proc *uc = anx_proc_add(&pt, 200, 20);
+    assert(consume(&uc->ext, t, n, 20, 1, &err) == 1 && !anx_proc_fork(&pt, 200, 201, 21) && !anx_proc_get(&pt, 201));
+    anx_proc_del(&pt, 200);
     anx_ext_free_all(&x);
     anx_ext_free_all(&y);
     anx_proc_del(&pt, 100);

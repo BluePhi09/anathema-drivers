@@ -129,6 +129,7 @@ static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
 static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, int child_pid) {
     struct anx_proc *p = anx_proc_get(t, parent), *c;
     if (!p || parent == child) return 0;
+    if (!p->sbx && !p->ctr && !p->prof) return 0; /* an entry that only holds extensions: the child starts clean */
     if (!(c = anx_proc_add(t, child, child_pid))) return -1;
     if (!c->ctr && p->ctr) {
         c->ctr = p->ctr;

@@ -834,7 +834,8 @@ static const char anx_ent_query_all[] = "com.apple.private.sandbox.container-que
  * kext applies that one at exec; wifip2pd never enters one itself) */
 static int anx_sbx_is_sandboxed(struct proc *q) {
     lck_mtx_lock(anx_Pl);
-    int hit = anx_proc_get(&anx_P, proc_uniqueid(q)) != 0;
+    struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(q));
+    int hit = e && (e->sbx || e->ctr || e->prof); /* an entry that only holds extensions is not a sandbox */
     lck_mtx_unlock(anx_Pl);
     if (hit) return 1;
     char *s = IOTaskGetEntitlement(proc_task(q), anx_embedded);
@@ -1213,15 +1214,15 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
     for (uint32_t i = 0; i < k.cl; i++) cls[i] = k.cls[i];
     cls[k.cl] = 0;
     if ((e = anx_token_bound_ok(&k, (uint32_t)proc_pid(p), (uint32_t)proc_pidversion(p)))) {
-        printf("AnathemaSandbox: pid %d %s: forbidden-extension-process-mismatch (%s)\n", proc_pid(p), who, cls);
+        printf("AnathemaSandbox: pid %d %s: forbidden-extension-process-mismatch (%s; token pid %u version %u flags 0x%x, "
+               "own version %d)\n", proc_pid(p), who, cls, k.pid, k.pidver, k.flags, proc_pidversion(p));
         anx_ext_note(6, who, cls, k.type, "extension_consume_mismatch", 0, e);
         goto out;
     }
-    lck_mtx_lock(anx_Pl);
-    struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
-    int sbx = x && x->sbx;
-    lck_mtx_unlock(anx_Pl);
-    if (!sbx) goto out; /* an unsandboxed consumer installs nothing: handle 0 */
+    /* An unsandboxed consumer gets a real handle too (spec/14 §3.3 says handle 0, but with that the boot proof lost
+     * every app's call 0: secinitd and libsecinit consume before a profile is applied and treat 0 as a failure).
+     * Its set only matters once it enters a sandbox, and then it holds exactly the tokens it was given. */
+    struct anx_proc *x;
     struct anx_ctr *c;
     struct anx_prof *f = anx_prof_get(p, &c);
     if (f) {
@@ -1247,7 +1248,7 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
         data = d;
     }
     lck_mtx_lock(anx_Pl);
-    x = anx_proc_get(&anx_P, proc_uniqueid(p));
+    x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
     h = x ? anx_ext_add(&x->ext, k.type, k.flags, k.sig, cls, k.cl, data ? data : "", data ? dl : 0) : 0;
     lck_mtx_unlock(anx_Pl);
     if (!h) e = ENOMEM;
@@ -1264,9 +1265,9 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
     proc_selfname(who, sizeof who);
     lck_mtx_lock(anx_Pl);
     struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
-    int sbx = x && x->sbx;
+    int has = x && x->ext.head;
     lck_mtx_unlock(anx_Pl);
-    if (!sbx) return 0;
+    if (!has) return 0; /* nothing consumed: nothing to release (as before) */
     uint8_t sig[32], *sp = 0;
     char *b = 0, *path = 0;
     uint32_t pl = 0;
