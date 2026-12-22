@@ -338,6 +338,7 @@ void NVCleanGPU::thread(void *arg)
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
     if (ok) nvc_stack_report("at the start");
     if (g->upFn) g->upFn(g->upCtx, ok);
+    panic_watch_over(ok);
     mk_trace_watch(0);
     // the record stays open a while: what RM reports after the start (watchdog, Xid errors) is still written
     uint64_t linger = mk_boot_arg("nvc_linger", 120);

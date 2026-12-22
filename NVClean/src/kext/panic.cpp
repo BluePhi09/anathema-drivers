@@ -1,4 +1,4 @@
-// panic.cpp: what a crash during the start leaves to see.
+// panic.cpp: what a crash during the start, or while the record is still open after it, leaves to see.
 //
 // With this machine's boot line a panic restarts it after a few seconds (SIP restricts kernel debugging, so xnu does
 // not stop and wait), and while the GPU starts the kernel draws nothing: a panic then looks exactly like a hardware
@@ -43,6 +43,8 @@ static uint32_t waitSeconds;
 static Screen boot;
 static uint64_t bootPhys;
 static int state;
+static volatile uint64_t overNs;         // when the start was over, since the driver loaded; 0: not yet
+static volatile bool overOk;
 static nvc_panic_state regs;
 static char head[2][200];
 static char steps[13][200];             // the stage and the last trace lines, from memory
@@ -94,6 +96,17 @@ static void drawAll(const Screen &s, bool all)
     __asm__ volatile("sfence" ::: "memory");
 }
 
+// What the card was doing: a panic long after the start must not read as if the start had caused it.
+static void headline(char *out, size_t size)
+{
+    const uint64_t over = overNs, now = mk_load_ns();
+    if (over && now >= over)
+        snprintf(out, size, "nvclean: PANIC, %llu s after the NVIDIA card %s. Please photograph this; restart in %u s.",
+                 (now - over) / 1000000000ULL, overOk ? "had finished starting" : "was given up", waitSeconds);
+    else snprintf(out, size, "nvclean: PANIC %s. Please photograph this; restart in %u s.",
+                  state == NVC_PANIC_LATE ? "after the NVIDIA card's start ran out of time" : "while the NVIDIA card was starting", waitSeconds);
+}
+
 static void show(bool all)
 {
     uint32_t pitch, w, h;
@@ -129,8 +142,7 @@ IOReturn NVCleanPanic::callPlatformFunction(const OSSymbol *fn, bool wait, void 
     if (!begun) {
         begun = true;
         state = nvc_panic(&regs);
-        snprintf(head[0], sizeof(head[0]), "nvclean: PANIC while the NVIDIA card was starting. Please photograph this; "
-                 "restart in %u s.", waitSeconds);
+        headline(head[0], sizeof(head[0]));
         nSteps = trace_panic_lines(steps, sizeof(steps) / sizeof(steps[0]));
         show(false);
         printf("%s\n%s\n", head[0], head[1]);
@@ -166,6 +178,13 @@ void panic_watch_start(IOService *owner)
     if (!boot.va) mk_trace_pin_error("panic watch: the boot screen is not mapped: a panic's text will not show there");
     active = true;
     mk_trace_pin("panic watch: on; a panic's text is shown and stays %u s", waitSeconds);
+}
+
+void panic_watch_over(bool ok)
+{
+    overOk = ok;
+    __asm__ volatile("" ::: "memory");
+    overNs = mk_load_ns();
 }
 
 void panic_watch_end(void) { active = false; }

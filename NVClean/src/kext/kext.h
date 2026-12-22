@@ -28,6 +28,7 @@ void screen_move(const PE_Video *v);
 // Panics during the start (panic.cpp): without it the panic text stays invisible while drawing is held, and this PC
 // reboots a few seconds later.
 void panic_watch_start(IOService *owner);
+void panic_watch_over(bool ok);          // the start is over, and the card up or not: the panic text says so
 void panic_watch_end(void);
 // Why the machine last restarted, from the AMD chipset's own register, to the record.
 void reset_reason_note(void);
