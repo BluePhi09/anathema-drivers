@@ -40,9 +40,26 @@ uint64_t glimit_used(GLimit what) { IOLockLock(gl); uint64_t n = used[what]; IOL
 // used may be over a limit that was lowered since
 static bool room(uint64_t have, uint64_t limit, uint64_t n) { return !n || (have <= limit && n <= limit - have); }
 
+static const char *const kWhat[GL_KINDS] = { "system memory", "video memory", "channels", "connections" };
+static const char *const kArg[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
+
+// a refusal in the log, the first 16 times a boot: which limit, what was asked, what is in use, the boot argument for it
+static void tellRefused(GAccount *a, GLimit what, uint64_t n, bool program)
+{
+    static uint32_t told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) >= 16) return;
+    const bool bytes = what == GL_SYSTEM || what == GL_VIDEO;
+    const uint64_t have = program ? a->used[what] : used[what], lim = program ? perProgram[what] : inTotal[what];
+    mk_log("client: %s refused for task %p: %llu%s more is over the limit %s of %llu%s (%llu in use); boot arg %s%s",
+           kWhat[what], (void *)a->task, (unsigned long long)(bytes ? (n + 0xfffff) >> 20 : n), bytes ? " MiB" : "",
+           program ? "for one program" : "for all programs", (unsigned long long)(bytes ? lim >> 20 : lim), bytes ? " MiB" : "",
+           (unsigned long long)(bytes ? have >> 20 : have), kArg[what], program ? "" : "_all");
+}
+
 static bool takeLocked(GAccount *a, GLimit what, uint64_t n)
 {
-    if (!room(a->used[what], perProgram[what], n) || !room(used[what], inTotal[what], n)) return false;
+    const bool program = !room(a->used[what], perProgram[what], n);
+    if (program || !room(used[what], inTotal[what], n)) { tellRefused(a, what, n, program); return false; }
     a->used[what] += n;
     used[what] += n;
     return true;

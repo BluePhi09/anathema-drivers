@@ -34,17 +34,20 @@ this section. Programs that can open it: root's and WindowServer's, unless a boo
 **Who can open it, and what they can do** (since 21 December 2026; builds up to f139e9364ada are open to every program of every user who is logged in, have no
 limits, and have the faults listed below: **none of them may be handed out**). The interface is there once the display is up.
 
-- **Root and WindowServer (user 88), nobody else.** `nvc_gpuclient=1` in the boot line, for tests, also lets in the console user's programs: every program of every user who
-  is logged in at the machine (`kIOClientPrivilegeLocalUser`), with no question to the user.
+- **Root, WindowServer (user 88) and the console user's programs**, as AnathemaVirtGPU: every program of every user who is logged in at the machine
+  (`kIOClientPrivilegeLocalUser`), with no question to the user. AnathemaMetal opens it inside each app, so Metal in apps needs it. `nvc_gpuclient=0`
+  narrows it to root and WindowServer.
 - **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
 
   | | One program | All together |
   |---|---|---|
   | System memory: buffers' pages, and 4 KiB for each object | a quarter of the RAM | half of the RAM |
   | Video memory as RM hands it out: buffers and page tables | 3/4 of the card's | 7/8 of the card's |
-  | Channels | 16 | 64 |
+  | Channels | 16 | 256 |
   | Connections | 32 | 256 |
 
+  Boot arguments change them (0 = the default): `nvc_lim_sys`, `nvc_lim_vram` (MiB), `nvc_lim_chan`, `nvc_lim_conn` for one program, the same with `_all` for all
+  programs. A refusal is in the kernel log ("client: ... refused ..."), with the limit and its boot argument, the first 16 times a boot.
   A buffer that was closed while the program still has it mapped stays counted. Not counted: what RM keeps for itself for a channel or a connection (their number bounds it),
   and pages kept alive only by a copy of a mapping (`mach_vm_remap`) after the mapping itself is gone. Nothing is set aside for WindowServer, so programs of root's can still
   leave it without.
@@ -141,7 +144,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
-| `nvc_gpuclient=1` | for tests: the GPU interface also opens for the console user's programs, not only for root and WindowServer |
+| `nvc_gpuclient=0` | the GPU interface opens only for root and WindowServer, not for the console user's programs (the default lets them in: Metal in apps) |
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
 | `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |

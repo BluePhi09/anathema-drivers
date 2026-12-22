@@ -229,7 +229,7 @@ same registry.
 | `kIOReturnTimeout` | a wait ran out | ETIME |
 | `kIOReturnAborted` | interrupted wait | EINTR |
 | `kIOReturnBusy` | BO_CPU_PREP with NOWAIT on a busy BO | EBUSY |
-| `kIOReturnNotPrivileged` | not root or 88 (NVClean with `nvc_gpuclient=1`: nor the console user) | EACCES |
+| `kIOReturnNotPrivileged` | not root, 88 or the console user (NVClean with `nvc_gpuclient=0`: not root or 88) | EACCES |
 | `kIOReturnIOError` | the driver's lower layer refused (logged with its status) | EIO |
 
 A failed call changes nothing it did not report (VM_BIND: ops before the failing one stay done, as nouveau).

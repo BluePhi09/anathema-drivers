@@ -40,7 +40,8 @@
 uid_t test_uid;
 bool test_console = true;
 int test_tasks;
-static uint64_t clientArg;          // nvc_gpuclient
+static int64_t clientArg = -1;      // nvc_gpuclient; -1: not in the boot line
+static struct { const char *name; uint64_t value; } bootArgs[4];    // more boot args a part sets before its first connection
 static task_t program = (task_t)2;  // who opens connections
 IOReturn IOUserClient::clientHasPrivilege(task_t, const char *) { return test_console ? kIOReturnSuccess : kIOReturnNotPrivileged; }
 
@@ -179,7 +180,12 @@ void mk_random(void *p, size_t n)       // never the same twice: the driver trie
     uint64_t v[2] = { x++, 0x6e6f742072616e64ull };
     for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = ((uint8_t *)v)[i % 16];
 }
-uint64_t mk_boot_arg(const char *name, uint64_t def) { return !strcmp(name, "nvc_gpuclient") ? clientArg : strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }
+uint64_t mk_boot_arg(const char *name, uint64_t def)
+{
+    for (auto &a : bootArgs) if (a.name && !strcmp(a.name, name)) return a.value;
+    if (!strcmp(name, "nvc_gpuclient")) return clientArg < 0 ? def : (uint64_t)clientArg;
+    return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1;
+}
 uint64_t mk_memory_size(void) { return 32ull << 30; }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
@@ -798,13 +804,32 @@ static void dumpAndFree(int)
 }
 
 #if LIMITS
+// ---- the limits from the boot line: in MiB for memory, counts for the rest; past one, kIOReturnNoResources
+static void limitArgs(int)
+{
+    bootArgs[0] = { "nvc_lim_chan", 2 }; bootArgs[1] = { "nvc_lim_chan_all", 3 }; bootArgs[2] = { "nvc_lim_sys", 64 }; bootArgs[3] = { "nvc_lim_vram_all", 100 };
+    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
+    unsigned a = 0;
+    int32_t ch[3] = {};
+    uint64_t p, all;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &a)); C = a;
+    glimit_get(GL_CHANNELS, &p, &all); CHECK(p == 2 && all == 3);
+    glimit_get(GL_SYSTEM, &p, &all); CHECK(p == 64ull << 20 && all == 16ull << 30);
+    glimit_get(GL_VIDEO, &p, &all); CHECK(p == 12ull << 30 && all == 100ull << 20);
+    CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
+    CHECK(!chanNew(&ch[0]) && !chanNew(&ch[1]) && chanNew(&ch[2]) == (uint32_t)kIOReturnNoResources);
+    CHECK(!IOServiceClose(a));
+}
+
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
-    const struct { uid_t uid; bool console; uint64_t arg; bool may; } t[] = {
-        { 0, false, 0, true }, { 88, false, 0, true }, { 0, true, 1, true }, { 88, false, 1, true },
-        { 501, true, 0, false }, { 501, false, 0, false }, { 89, true, 0, false },
-        { 501, true, 1, true }, { 501, false, 1, false }, { 501, true, 2, false } };
+    // the console user's programs by default (AnathemaMetal opens it in apps); nvc_gpuclient=0: root and WindowServer only
+    const int64_t U = -1;
+    const struct { uid_t uid; bool console; int64_t arg; bool may; } t[] = {
+        { 0, false, U, true }, { 88, false, U, true }, { 0, true, 0, true }, { 88, false, 0, true },
+        { 501, true, U, true }, { 501, false, U, false }, { 89, true, U, true },
+        { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true } };
     for (auto &x : t) {
         unsigned c = 0;
         test_uid = x.uid; test_console = x.console; clientArg = x.arg;
@@ -812,9 +837,9 @@ static void access(int)
         CHECK(rc == (x.may ? 0 : (int)kIOReturnNotPrivileged));
         if (rc) CHECK(nothingTaken()); else CHECK(!IOServiceClose(c));
     }
-    test_uid = 0; test_console = true; clientArg = 0;
+    test_uid = 0; test_console = true; clientArg = -1;
     // the limits a 32 GiB machine and the model's 16 GiB card get
-    const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 64 }, { 32, 256 } };
+    const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 256 }, { 32, 256 } };
     for (int k = 0; k < GL_KINDS; k++) { uint64_t p, all; glimit_get((GLimit)k, &p, &all); CHECK(p == want[k][0] && all == want[k][1]); }
 }
 
@@ -996,7 +1021,7 @@ int main(int argc, char **argv)
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
 #if LIMITS
-        { "who may open", access, 0 }, { "the limits' edges", edges, 0 },
+        { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
         { "limit 6", quotas, 6 }, { "limit 7", quotas, 7 },
 #endif

@@ -390,21 +390,33 @@ static bool setLimits(nvc_accel_conn *conn)
 {
     uint64_t heap = 0, ram = mk_memory_size();
     if (conn && nvc_accel_heap_size(conn, &heap)) return false;
-    glimit_set(GL_SYSTEM, ram / 4, ram / 2);
-    glimit_set(GL_VIDEO, heap / 4 * 3, heap / 8 * 7);
-    glimit_set(GL_CHANNELS, 16, 64);
-    glimit_set(GL_CLIENTS, 32, 256);
-    mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels 16 / 64, connections 32 / 256",
-           (unsigned long long)(ram >> 22), (unsigned long long)(ram >> 21), (unsigned long long)(heap / 4 * 3 >> 20), (unsigned long long)(heap / 8 * 7 >> 20));
+    // Channels: WindowServer has 3 and each app with our Metal device 2 (card rounds land-c-3, d30), so 64 in all would stop the
+    // desktop at about 30 apps; 256 is a few MiB of RM's own state each at most. Boot args (MiB for memory, 0 = the default):
+    // nvc_lim_sys, nvc_lim_vram, nvc_lim_chan, nvc_lim_conn for one program, the same with _all for all programs.
+    static const char *const one[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
+    static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all" };
+    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { 32, 256 } };
+    uint64_t lim[GL_KINDS][2];
+    for (int k = 0; k < GL_KINDS; k++) {
+        const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;
+        lim[k][0] = mk_boot_arg(one[k], 0) * unit; if (!lim[k][0]) lim[k][0] = def[k][0];
+        lim[k][1] = mk_boot_arg(all[k], 0) * unit; if (!lim[k][1]) lim[k][1] = def[k][1];
+        glimit_set((GLimit)k, lim[k][0], lim[k][1]);
+    }
+    mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels %llu / %llu, connections %llu / %llu",
+           (unsigned long long)(lim[0][0] >> 20), (unsigned long long)(lim[0][1] >> 20), (unsigned long long)(lim[1][0] >> 20),
+           (unsigned long long)(lim[1][1] >> 20), (unsigned long long)lim[2][0], (unsigned long long)lim[2][1],
+           (unsigned long long)lim[3][0], (unsigned long long)lim[3][1]);
     return true;
 }
 
-// Root and WindowServer's user (88). nvc_gpuclient=1, for tests: also every program of a user who is logged in at the machine.
+// Root, WindowServer's user (88) and every program of a user who is logged in at the machine, as AnathemaVirtGPU: AnathemaMetal
+// opens this inside each app (owner's decision, 2026-12-21). nvc_gpuclient=0: root and WindowServer only.
 static bool mayOpen(task_t task)
 {
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (uid == 0 || uid == 88) return true;
-    return mk_boot_arg("nvc_gpuclient", 0) == 1 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+    return mk_boot_arg("nvc_gpuclient", 1) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
 }
 
 IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
