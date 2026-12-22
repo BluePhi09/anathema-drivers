@@ -32,7 +32,7 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
     tools/nvk/build.sh DIR
 
 makes `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` for x86_64 macOS 13 and later, on Linux, without Apple's SDK. Everything it fetches is pinned by commit, checksum or version, and stays in DIR
-(about 3 GB; the first run took 7 minutes on four cores). The list of Debian packages is on top of the script.
+(about 2 GB; the first run took 7 minutes on four cores). The list of Debian packages is on top of the script.
 
 | Needed for macOS | Where it comes from |
 |---|---|

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build.sh DIR: NVK (Mesa's Vulkan driver for NVIDIA) with destinal's AnathemaGPU backend, nvkprobe and nvkwork, for x86_64 macOS, on Linux
-# without Apple's SDK. Everything it makes and fetches stays in DIR (about 3 GB); the result is DIR/out. Run it again to go on where it stopped.
+# without Apple's SDK. Everything it makes and fetches stays in DIR (about 2 GB); the result is DIR/out. Run it again to go on where it stopped.
 #
 # Everything fetched is pinned: Mesa and the port by commit, the rest by checksum or version.
 #   Mesa         41b693e0d018 (a git commit names its content, so any mirror will do: MESA_URL)
