@@ -42,6 +42,7 @@ enum {
     ANX_F_PATH = 0x01,
     ANX_F_EXTENSION = 0x17,
     ANX_F_VNODE_TYPE = 0x1d,
+    ANX_F_TARGET = 0x0e,
     ANX_F_PROFILE_FLAG = 0x5d,
     ANX_F_STATE_FLAG = 0x55,
 };
@@ -91,6 +92,9 @@ struct anx_sbq {
     uint32_t nlen;
     int num_id;       /* number subject: its filter id, 0: none */
     uint64_t num;
+    /* the target process (filter target 0x0e): bit v set when it relates to the acting process as target value v
+     * (self 1, pgrp 2, others 3, children 4, same-sandbox 5, initproc 6); 0: the question names no target */
+    uint8_t target_rel;
     /* anything else about the subject or the process: 1 match, 0 no match, -1 not known (then: no match, logged) */
     int (*filter)(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t arg, uint32_t *unsure);
     /* the regex matcher's workspace: at least the profiles' re_ws u32s (too small: deny with ENOMEM, as R.3) */
@@ -713,7 +717,13 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
     if (k == 'V' && !q->path && !q->file) return 0;
     if (k == 'V' && !q->path && (id == 1 || id == 2 || id == 0x38 || id == 0x5b))
         return ANX_FERR(q->path_err ? q->path_err : 2);
-    if (k == 'S' || k == 'T') return 0; /* no socket or target-process questions are asked yet */
+    if (id == ANX_F_TARGET && q->target_rel) {
+        if (!rx) return arg < 8 && (q->target_rel >> arg & 1);
+        for (int v = 1; v < 8; v++)
+            if ((q->target_rel >> v & 1) && anx_sbp_bitmask(p, arg, (uint64_t)v)) return 1;
+        return 0;
+    }
+    if (k == 'S' || k == 'T') return 0; /* no socket questions, and no other target-process filter, are asked yet */
     if (id == ANX_F_PATH) return anx_sb_string_filter(p, q, rx, arg, q->path, q->plen, t, &r->unsure);
     if (id == ANX_F_VNODE_TYPE) {
         if (!q->vtype) goto ask;
@@ -739,6 +749,10 @@ ask:;
     }
     return m;
 }
+
+/* a call-2 question that names no second process asks about the target itself: self, its own process group and
+ * sandbox; initproc when it is launchd */
+#define ANX_TGT_SELF(is_init) (uint8_t)((1u << 1) | (1u << 2) | (1u << 5) | ((is_init) ? 1u << 6 : 0))
 
 /* the errno a return node's modifiers give a plain deny (§2.3), or 0 for none */
 static inline int anx_sb_mod_errno(const struct anx_sbp *p, const uint8_t *n, uint32_t fl) {

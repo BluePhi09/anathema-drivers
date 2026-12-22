@@ -44,8 +44,24 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
   a 27.3 built-in name and is EINVAL for any other; call 22 ("is there a built-in X") answers 0 only for the 14 names
   of 27.3's collection, ENOENT otherwise. Answering 0 for every name made libsandbox hand siriactionsd's own profile
   (com.apple.siriactionsd.sb) to call 1 as a built-in, so nothing was applied; now it compiles it and uses call 0.
-- the posix_spawn "Sandbox" attribute launchd passes at an app extension's exec ("application", "plugin"): logged
-  (`exec_spawn_sandbox_attr`), not applied; what the kernel does with it is open (clean/QUESTIONS.md Q-SB1).
+- the posix_spawn "Sandbox" attribute (spec/17 §1): xpcproxy passes it when it starts a launchd job with a sandbox
+  profile or container (app extensions: "application", "plugin", an extension point's name; the container id is a
+  bundle id). At exec (`cred_label_update_execve`, entered only for execs that carry it) the kext checks its layout
+  (0x450 bytes, EINVAL otherwise) and takes the profile name from the entitlement
+  com.apple.private.sandbox.profile(:macos) first, then from the attribute. An app-sandboxed process (or an iOS app)
+  gets nothing applied: name and container id are kept for secinitd, which reads the name with call 51 (selector 0;
+  1 = container id; ENODATA when there is none) and picks its .sb. Any other process gets the built-in of that name
+  (recorded, as call 1), and a name that is no built-in kills the exec with EINVAL, as on a Mac (the VoiceMemos Spotlight
+  index extension, which has no app-sandbox entitlement, is one: on a Mac it cannot run either, spec/17 §3). A
+  sandboxed spawner needs com.apple.private.security.sandbox-spawnattrs to pass the attribute (EPERM). Every exec
+  with an attribute prints `AnathemaSandbox: exec pid N path: spawn attribute name ... -> decision`.
+  `ansb_spawnattr=0` refuses nothing (only logs). Not done: the entitlement alone (no attribute) does not apply a
+  built-in at exec yet; "uuid:" runtime profiles (call 59) are not kept; a built-in's container id is not kept.
+- call 75 (spec/17 §2.3) registers a protected app container (directory fd; needs
+  com.apple.private.security.appcontainer-authority, else EPERM; not a directory ENOTSUP; EEXIST when registered).
+  The index is in memory only (not written to /private/var/db/Sandbox/containers) and nothing reads it yet.
+- the target filter (0x0e) is answered for a call 2 that a process asks about itself (self, its process group, its
+  sandbox): siriactionsd's (allow mach-task-name (target self)) now matches. Other target questions stay false.
 
 ## Tests
 

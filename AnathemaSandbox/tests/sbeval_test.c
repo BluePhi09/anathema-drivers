@@ -12,6 +12,7 @@ static int live;
 static void *anx_mem_alloc(size_t n) { live++; return calloc(1, n); }
 static void anx_mem_free(void *p, size_t n) { (void)n; live--; free(p); }
 #include "../procs.h"
+#include "../sbops.h"
 
 /* ---- a tiny profile assembler ---- */
 struct pb {
@@ -601,6 +602,43 @@ int main(void) {
         assert(!anx_proc_apply(&t, 20, 9, 0, 1, &what) && what == ANX_APPLY_NEW && e->sbx);
         anx_proc_del(&t, 20);
         assert(live == 0);
+    }
+    /* ---- the target filter (0x0e) for a process asking about itself (spec/17 §5, siriactionsd's profile):
+     * (allow mach-task-name (target self)), (allow process-info-pidinfo (target self)), (deny default) ---- */
+    {
+        int tn = -1, pi = -1;
+        for (int i = 0; i < ANX_SB_OPS; i++) {
+            if (!strcmp(anx_sb_op_names[i], "mach-task-name")) tn = i;
+            if (!strcmp(anx_sb_op_names[i], "process-info-pidinfo")) pi = i;
+        }
+        assert(tn >= 0 && pi >= 0);
+        static struct pb tb;
+        static struct anx_sbp T;
+        pb_init(&tb, N_DENY);
+        pb_ret(&tb, N_ALLOW, 0, 0);
+        pb_ret(&tb, N_DENY, ANX_A_DENY, 0);
+        tb.ops[tn] = 0, tb.ops[pi] = 1;
+        pb_filter(&tb, 0, ANX_F_TARGET, 1 /* self */, N_ALLOW, N_DENY);
+        pb_filter(&tb, 1, ANX_F_TARGET, 3 /* others */, N_DENY, 2);
+        pb_filter(&tb, 2, ANX_F_TARGET, 1 /* self */, N_ALLOW, N_DENY);
+        assert(!parse(&tb, &T, &why));
+        struct anx_sbq q = { 0 };
+        q.op = tn;
+        /* no target in the question: as before, the filter is false, so denied */
+        assert(anx_sb_check(0, &T, &q, &R) == 1);
+        /* the process asks about itself */
+        q.target_rel = ANX_TGT_SELF(0);
+        assert(anx_sb_check(0, &T, &q, &R) == 0 && R.node == N_ALLOW);
+        q.op = pi;
+        assert(anx_sb_check(0, &T, &q, &R) == 0 && R.node == N_ALLOW);
+        /* another process (others) is denied by the others branch */
+        q.target_rel = 1u << 3;
+        assert(anx_sb_check(0, &T, &q, &R) == 1);
+        q.op = tn;
+        assert(anx_sb_check(0, &T, &q, &R) == 1);
+        /* initproc only for launchd; same-sandbox and pgrp for itself */
+        assert(ANX_TGT_SELF(1) & (1u << 6) && !(ANX_TGT_SELF(0) & (1u << 6)) && (ANX_TGT_SELF(0) & (1u << 5)) && (ANX_TGT_SELF(0) & (1u << 2)));
+        assert(!(ANX_TGT_SELF(0) & (1u << 3)) && !(ANX_TGT_SELF(0) & (1u << 4)));
     }
     printf("sbeval_test: ok\n");
     return 0;

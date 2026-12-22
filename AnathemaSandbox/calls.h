@@ -138,4 +138,92 @@ static inline int anx_call4_answer(const struct anx_call4 *r, const char *path, 
     uint64_t need = (uint64_t)len + 1;
     return r->size < need ? ANX_ENAMETOOLONG : out(path, r->path, need);
 }
+
+/* ---- the posix_spawn "Sandbox" attribute at exec (spec/17 §1) ----
+ * xpcproxy passes it (posix_spawnattr_setmacpolicyinfo_np "Sandbox", 0x450 bytes): +0x00 u32 0, +0x04 u32 0x450,
+ * +0x08 u32 profile-name length, +0x0c u32 container-id length (strlen, no NUL; 0 = none), +0x10 the name (64 bytes),
+ * +0x50 the container id (1024 bytes, an identifier such as a bundle id, not a path). Anything else kills the exec
+ * with EINVAL ("invalid spawn attributes"). The strings are cut at their lengths. */
+#define ANX_SA_LEN 0x450u
+#define ANX_SA_NAME 0x10u
+#define ANX_SA_NAME_MAX 0x40u
+#define ANX_SA_CTR 0x50u
+#define ANX_SA_CTR_MAX 0x400u
+#define ANX_ENODATA 96
+struct anx_spawnattr {
+    const char *name, *ctr; /* not NUL-terminated: use the lengths */
+    uint32_t nlen, clen;
+};
+static inline uint32_t anx_le32(const uint8_t *b) { return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; }
+static inline int anx_spawnattr_parse(const void *attr, unsigned long len, struct anx_spawnattr *a) {
+    const uint8_t *b = attr;
+    if (!b || len < ANX_SA_LEN || anx_le32(b) != 0 || anx_le32(b + 4) != ANX_SA_LEN) return ANX_EINVAL;
+    uint32_t nl = anx_le32(b + 8), cl = anx_le32(b + 12);
+    if (nl >= ANX_SA_NAME_MAX || cl >= ANX_SA_CTR_MAX) return ANX_EINVAL;
+    /* NUL-cut at the length: a NUL inside makes the string shorter */
+    uint32_t i = 0, j = 0;
+    while (i < nl && b[ANX_SA_NAME + i]) i++;
+    while (j < cl && b[ANX_SA_CTR + j]) j++;
+    a->name = (const char *)b + ANX_SA_NAME, a->nlen = i;
+    a->ctr = (const char *)b + ANX_SA_CTR, a->clen = j;
+    return 0;
+}
+
+/* What the exec does with a profile name (spec/17 §1.3 b-d). The name: the entitlement
+ * com.apple.private.sandbox.profile:macos, else com.apple.private.sandbox.profile (a value that is not a string kills
+ * the exec), else the attribute's name when its length is not 0. */
+enum {
+    ANX_SX_NONE = 0,  /* no name: the child inherits its spawner's sandbox (or autobox), no container */
+    ANX_SX_STASH,     /* app-sandboxed (or an iOS app): nothing applied, name + container id kept for call 51 */
+    ANX_SX_BUILTIN,   /* a built-in by name is applied */
+    ANX_SX_RUNTIME,   /* "uuid:" + 36: a profile registered with call 59 */
+    ANX_SX_DEXT,      /* DriverKit (platform 10): not this path */
+    ANX_SX_EINVAL,    /* the exec is killed with EINVAL */
+};
+#define ANX_PLATFORM_IOS 2
+#define ANX_PLATFORM_DRIVERKIT 10
+struct anx_exec_in {
+    const char *ent_name; /* the entitlement's string (macos one first), NULL: none */
+    int ent_bad;          /* the entitlement is there but not a string */
+    const struct anx_spawnattr *sa; /* NULL: no attribute */
+    int app_sandbox;      /* com.apple.security.app-sandbox = true */
+    int no_sandbox;       /* com.apple.private.security.no-sandbox = true */
+    int platform;
+};
+static inline int anx_exec_decide(const struct anx_exec_in *in, const char **name, uint32_t *nlen) {
+    *name = 0, *nlen = 0;
+    if (in->ent_bad) return ANX_SX_EINVAL;
+    if (in->ent_name) {
+        *name = in->ent_name;
+        while ((*name)[*nlen]) (*nlen)++;
+    } else if (in->sa && in->sa->nlen) {
+        *name = in->sa->name, *nlen = in->sa->nlen;
+    }
+    if (!*name) return ANX_SX_NONE;
+    if (in->platform == ANX_PLATFORM_DRIVERKIT) return ANX_SX_DEXT;
+    if (in->app_sandbox || (in->platform == ANX_PLATFORM_IOS && !in->no_sandbox)) return ANX_SX_STASH;
+    const char *n = *name;
+    if (*nlen == 41 && n[0] == 'u' && n[1] == 'u' && n[2] == 'i' && n[3] == 'd' && n[4] == ':') return ANX_SX_RUNTIME;
+    char b[ANX_SA_NAME_MAX + 1];
+    if (*nlen > ANX_SA_NAME_MAX) return ANX_SX_EINVAL; /* longer than any built-in */
+    for (uint32_t i = 0; i < *nlen; i++) b[i] = n[i];
+    b[*nlen] = 0;
+    return anx_builtin_known(b) ? ANX_SX_BUILTIN : ANX_SX_EINVAL;
+}
+static inline const char *anx_exec_what(int d) {
+    static const char *const w[] = { "no name", "stashed for secinitd", "built-in", "runtime profile", "driverkit", "EINVAL" };
+    return d >= 0 && d <= ANX_SX_EINVAL ? w[d] : "?";
+}
+
+/* Call 51 (spawnattrs query, spec/17 §2.1): copyin 0x28 bytes. Selector 0 = the stashed profile name, 1 = the container
+ * id; other selectors EINVAL. The target by pid + pid version (none: ESRCH). No stash or an empty field: ENODATA. */
+struct anx_call51 {
+    uint64_t selector, pid, pidversion, buf /* OUT */, size /* pointer to a u64: in room, out bytes with the NUL */;
+};
+/* Call 75 (app container register, spec/17 §2.3): copyin 8 bytes, a file descriptor widened to 64 bits */
+static inline int anx_call75_fd(int64_t v, int *fd) {
+    if (v < -2147483647ll - 1 || v > 2147483647ll) return ANX_EINVAL;
+    *fd = (int)v;
+    return 0;
+}
 #endif

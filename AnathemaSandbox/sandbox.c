@@ -94,6 +94,10 @@ extern bool extended_research_mode_state(void);
 extern int restricted_execution_mode_state(void);
 extern int vnode_getfromfd(vfs_context_t ctx, int fd, struct vnode **vpp);
 extern void read_random(void *buffer, unsigned int numBytes);
+extern boolean_t IOVnodeHasEntitlement(struct vnode *vnode, int64_t off, const char *entitlement);
+extern boolean_t IOVnodeIsEntitlementPresentWithAnyValue(struct vnode *vnode, int64_t off, const char *entitlement);
+extern char *IOVnodeGetEntitlement(struct vnode *vnode, int64_t offset, const char *entitlement);
+extern int copyoutstr(const void *from, user_addr_t to, size_t maxlen, size_t *lencopied);
 
 /* struct mac_policy_conf, the part every xnu has had since 10.5 (as AnathemaAMFI's policy.c) */
 struct anx_policy_conf {
@@ -205,6 +209,8 @@ static lck_mtx_t *anx_Pl;
 
 static void anx_sys_note(int call, uint64_t sub, const char *what, const char *args, int e, const char *ans);
 static int anx_profile_container(struct proc *p, user_addr_t upath, uint64_t len, int new);
+static int anx_sbx_record(struct proc *p);
+static int anx_sbx_is_sandboxed(struct proc *q);
 
 /* ---- the evaluator's settings, counters and its log ---- */
 static int anx_eval_on = 1;     /* ansb_eval=0: no profile is parsed or asked */
@@ -674,31 +680,111 @@ static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
     if (!e && tcnp) e = anx_file(dst, tvp ? 2 : 1, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, anx_vtype(vp));
     return e;
 }
-/* A posix_spawn "Sandbox" policy attribute. launchd passes one when it starts an app extension (26C62: 1104 bytes,
- * +0x00 u32 0, +0x04 u32 its length, +0x08 u32 the profile name's length, +0x0c u32 a second length, the name from
- * +0x10: "application", or "plugin" for Spotlight index extensions). spec/14 §4 says an exec's profile can come from
- * it, but not its layout nor what "application" / "plugin" make the kernel do: nothing is applied from it here
- * (clean/QUESTIONS.md Q-SB1), it is only logged, once per executable. */
-static void anx_spawn_attr_note(struct vnode *vp, const void *attr, size_t attrlen) {
-    const uint8_t *b = attr;
-    uint32_t nl = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
-    char path[160], args[72], name[24];
-    int pl = sizeof path;
-    if (vn_getpath(vp, path, &pl)) anx_strlcpy(path, "?", sizeof path);
-    const char *base = path;
-    for (const char *c = path; *c; c++)
-        if (*c == '/') base = c + 1;
+/* ---- exec: the posix_spawn "Sandbox" attribute (spec/17 §1) ----
+ * xpcproxy passes it when it starts a launchd job that has a sandbox profile or container (app extensions:
+ * "application", "plugin", an extension point's name; the container id is the bundle id). An app-sandboxed process
+ * keeps name and id for secinitd (call 51) and runs unsandboxed until libsecinit's call 0; any other process gets the
+ * built-in of that name, and a name that is no built-in kills the exec with EINVAL, as on a Mac.
+ * ansb_spawnattr=0: nothing is refused (the decision is only logged). */
+static int anx_spawnattr_on = 1;
+static int anx_sa_lines = 1500; /* every exec with an attribute is printed, up to this many */
+static const char anx_ent_spawnattrs[] = "com.apple.private.security.sandbox-spawnattrs";
+static const char anx_ent_prof_macos[] = "com.apple.private.sandbox.profile:macos";
+static const char anx_ent_prof[] = "com.apple.private.sandbox.profile";
+
+static void anx_scopy(char *d, size_t cap, const char *s, uint32_t n) {
     size_t i = 0;
-    for (; i < nl && i + 1 < sizeof name && 0x10 + i < attrlen && b[0x10 + i] >= 0x20 && b[0x10 + i] < 0x7f; i++) name[i] = (char)b[0x10 + i];
-    name[i] = 0;
-    size_t at = anx_strlcpy(args, i ? name : "?", sizeof args);
-    at = anx_cat(args, sizeof args, at, " for ");
-    anx_cat(args, sizeof args, at, base);
-    anx_note(ANX_HOOK, 258, anx_log_key(path, 0, 0, 0x5a), "exec_spawn_sandbox_attr", args, 0, "0 (not applied)");
+    for (; i < n && i + 1 < cap; i++) d[i] = (s[i] >= 0x20 && s[i] < 0x7f) ? s[i] : '?';
+    d[i] = 0;
 }
+static void anx_exec_line(struct proc *p, struct vnode *vp, const struct anx_spawnattr *a, const char *name, uint32_t nlen,
+                          const char *ent, int app, int plat, const char *what, int e) {
+    if (__atomic_fetch_sub(&anx_sa_lines, 1, __ATOMIC_RELAXED) <= 0) return;
+    char path[160], an[ANX_SA_NAME_MAX + 1], ac[100], pn[ANX_SA_NAME_MAX + 1];
+    int pl = sizeof path;
+    if (!vp || vn_getpath(vp, path, &pl)) anx_strlcpy(path, "?", sizeof path);
+    size_t n = strlen(path);
+    const char *tail = n > 100 ? path + n - 100 : path;
+    anx_scopy(an, sizeof an, a ? a->name : "", a ? a->nlen : 0);
+    anx_scopy(ac, sizeof ac, a ? a->ctr : "", a ? a->clen : 0);
+    anx_scopy(pn, sizeof pn, name ? name : "", name ? nlen : 0);
+    printf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s, app-sandbox %d, platform %d -> %s%s\n",
+           proc_pid(p), tail, an, ac, pn, ent ? " (entitlement)" : "", app, plat, what,
+           e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
+    kprintf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s, app-sandbox %d, platform %d -> %s%s\n",
+            proc_pid(p), tail, an, ac, pn, ent ? " (entitlement)" : "", app, plat, what,
+            e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
+}
+
+/* mpo_cred_check_label_update_execve: an exec with our attribute changes the label (the kernel then calls the hook
+ * below); every other exec does not, as before */
+static int anx_c_check_execve(kauth_cred_t old, struct vnode *vp, off_t off, struct vnode *svp, void *vl, void *sl, void *el,
+                              struct proc *p, void *attr, size_t attrlen) {
+    if (attr && attrlen && anx_eval_on) return 1;
+    return anx_h_cred_check_label_update_execve((uint64_t)old, (uint64_t)vp, (uint64_t)off, (uint64_t)svp, (uint64_t)vl, (uint64_t)sl);
+}
+
+/* mpo_cred_label_update_execve for the new image p (spec/17 §1.3 a-e); its errno kills the exec */
+static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc *p, struct vnode *vp, off_t off,
+                               struct vnode *svp, void *vl, void *sl, void *el, u_int *csflags, void *attr, size_t attrlen,
+                               int *disjointp) {
+    if (!attr || !attrlen || !anx_eval_on) return 0;
+    struct anx_spawnattr a;
+    if (anx_spawnattr_parse(attr, attrlen, &a)) {
+        printf("AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
+               anx_spawnattr_on ? ", exec killed (EINVAL)" : ", report only");
+        kprintf("AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
+                anx_spawnattr_on ? ", exec killed (EINVAL)" : ", report only");
+        return anx_spawnattr_on ? EINVAL : 0;
+    }
+    struct anx_exec_in in = { 0 };
+    in.sa = &a;
+    const char *ename = anx_ent_prof_macos;
+    char *ent = IOVnodeGetEntitlement(vp, off, ename);
+    if (!ent && !(in.ent_bad = !!IOVnodeIsEntitlementPresentWithAnyValue(vp, off, ename))) {
+        ename = anx_ent_prof;
+        ent = IOVnodeGetEntitlement(vp, off, ename);
+        if (!ent) in.ent_bad = !!IOVnodeIsEntitlementPresentWithAnyValue(vp, off, ename);
+    }
+    in.ent_name = ent;
+    in.app_sandbox = !!IOVnodeHasEntitlement(vp, off, "com.apple.security.app-sandbox");
+    in.no_sandbox = !!IOVnodeHasEntitlement(vp, off, "com.apple.private.security.no-sandbox");
+    in.platform = proc_platform(p);
+    const char *name;
+    uint32_t nlen;
+    int d = anx_exec_decide(&in, &name, &nlen), e = 0;
+    lck_mtx_lock(anx_Pl);
+    if (d == ANX_SX_STASH) {
+        e = anx_proc_stash(&anx_P, proc_uniqueid(p), proc_pid(p), name, nlen, a.ctr, a.clen);
+    } else {
+        struct anx_proc *ent0 = anx_proc_get(&anx_P, proc_uniqueid(p));
+        if (ent0) anx_proc_unstash(ent0); /* an earlier image's */
+    }
+    lck_mtx_unlock(anx_Pl);
+    if (d == ANX_SX_BUILTIN && anx_sbx_record(p) < 0) e = ENOMEM;
+    /* a built-in is recorded like call 1 (its compiled profile is Apple's and not here); its container id is not a
+     * path, and call 4 answers paths, so it is not kept as the container. A runtime profile (call 59) is not kept
+     * here either: nothing is applied. */
+    anx_exec_line(p, vp, &a, name, nlen, ent ? ename : 0, in.app_sandbox, in.platform,
+                  e == ENOMEM ? "no memory" : in.ent_bad ? "entitlement is not a string" : anx_exec_what(d), d == ANX_SX_EINVAL);
+    if (ent) kfree_data_external(ent, strlen(ent) + 1);
+    if (e) return e;
+    return d == ANX_SX_EINVAL && anx_spawnattr_on ? EINVAL : 0;
+}
+
 static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptvp, void *vl, void *sl, void *el,
                       void *cnp, void *csflags, void *attr, size_t attrlen) {
-    if (attr && attrlen >= 0x10) anx_spawn_attr_note(vp, attr, attrlen);
+    if (attr && attrlen && anx_eval_on) {
+        /* a sandboxed spawner may pass the attribute only with the entitlement (spec/17 §1.3 1) */
+        struct proc *sp = current_proc();
+        if (anx_sbx_is_sandboxed(sp) && !IOTaskHasEntitlement(proc_task(sp), anx_ent_spawnattrs)) {
+            char who[20];
+            proc_selfname(who, sizeof who);
+            printf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
+            kprintf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
+            if (anx_spawnattr_on) return EPERM;
+        }
+    }
     if (!anx_eval_on) return anx_h_vnode_check_exec((uint64_t)cred, (uint64_t)vp, (uint64_t)scriptvp, (uint64_t)vl, (uint64_t)sl, (uint64_t)el);
     static const int ops[] = { ANX_OP_PROCESS_EXEC };
     return anx_file(ops, 1, vp, 0, 0, 0);
@@ -1046,6 +1132,10 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     char *val = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
     struct anx_sbq q = { 0 };
     q.op = opn;
+    /* A process asking about itself, with no second process named (flags bit 24): the target filter's target is
+     * that process (spec/17 §5: siriactionsd's (allow mach-task-name (target self)) lets it ask about itself). Who
+     * the target is when another process asks is not settled, so the filter stays false there, as before. */
+    if (t == current_proc() && !(a[5] & 0x01000000)) q.target_rel = ANX_TGT_SELF(proc_pid(t) == 1);
     const char *subj = op;
     if (!val) e = ENOMEM;
     else if (ft == ANX_F_PATH || ft == 0xf0) {
@@ -1381,6 +1471,85 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
     return e;
 }
 
+/* ---- call 51: what the exec's attribute named (spec/17 §2.1); secinitd asks for the profile name ---- */
+static int anx_spawnattrs_query(struct proc *p, user_addr_t arg) {
+    struct anx_call51 r;
+    char args[72], val[ANX_SA_CTR_MAX];
+    uint64_t room = 0;
+    const char *s = 0;
+    int e = copyin(arg, &r, sizeof r);
+    if (e) return e;
+    if (r.selector > 1) return EINVAL;
+    struct proc *q = proc_find((int)r.pid);
+    if (q && (uint32_t)proc_pidversion(q) != (uint32_t)r.pidversion) {
+        proc_rele(q);
+        q = 0;
+    }
+    size_t at = anx_strlcpy(args, r.selector ? "container id of pid " : "profile name of pid ", sizeof args);
+    at += anx_fmt_i(args + at, sizeof args - at, (int64_t)r.pid);
+    if (!q) {
+        at = anx_cat(args, sizeof args, at, " version ");
+        anx_fmt_x(args + at, sizeof args - at, r.pidversion);
+        anx_sys_note(51, anx_log_key("esrch", 0, 0, r.selector), "spawnattrs_query", args, ESRCH, "ESRCH (no such pid + version)");
+        return ESRCH;
+    }
+    lck_mtx_lock(anx_Pl);
+    e = anx_call51_pick(anx_proc_get(&anx_P, proc_uniqueid(q)), r.selector, &s);
+    if (!e) anx_strlcpy(val, s, sizeof val);
+    lck_mtx_unlock(anx_Pl);
+    proc_rele(q);
+    if (!e && !(e = copyin(r.size, &room, sizeof room))) {
+        size_t done = 0;
+        if (!(e = copyoutstr(val, r.buf, room, &done))) {
+            uint64_t d = done;
+            e = copyout(&d, r.size, sizeof d);
+        }
+    }
+    if (!e) {
+        at = anx_cat(args, sizeof args, at, ": ");
+        anx_cat(args, sizeof args, at, val);
+    }
+    anx_sys_note(51, anx_log_key(e ? "" : val, 0, e, r.selector), "spawnattrs_query", args, e, e == ANX_ENODATA ? "ENODATA (none)" : 0);
+    return e;
+}
+
+/* ---- call 75: register a protected app container (spec/17 §2.3) ----
+ * The index is kept in memory only: writing /private/var/db/Sandbox/containers is not done. Nothing here reads it
+ * yet (filters process/vnode-in-app-container, call 77). */
+static struct anx_pac *anx_pacs;
+static int anx_npac, anx_pac_persist_noted;
+static int anx_register_app_container(struct proc *p, user_addr_t arg) {
+    int64_t v;
+    int fd, e;
+    struct vnode *vp = 0;
+    if (!IOTaskHasEntitlement(proc_task(p), "com.apple.private.security.appcontainer-authority")) {
+        anx_sys_note(75, 1, "app_container_register", "no appcontainer-authority entitlement", EPERM, 0);
+        return EPERM;
+    }
+    if ((e = copyin(arg, &v, sizeof v))) return e;
+    if ((e = anx_call75_fd(v, &fd))) return e;
+    if ((e = vnode_getfromfd(vfs_context_current(), fd, &vp))) return e;
+    char *b = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
+    int len = ANX_PATH_MAX;
+    if (vnode_vtype(vp) != VDIR) e = ANX_ENOTSUP;
+    else if (!b) e = ENOMEM;
+    else if (vn_getpath(vp, b, &len)) e = ENOENT;
+    vnode_put(vp);
+    if (!e) {
+        uint32_t fl = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
+        lck_mtx_lock(anx_Pl);
+        e = anx_pac_add(&anx_pacs, &anx_npac, b + ANX_PATH_MAX, fl);
+        lck_mtx_unlock(anx_Pl);
+        if (!e) printf("AnathemaSandbox: registered app container for %s%s\n", b + ANX_PATH_MAX,
+                       anx_pac_persist_noted++ ? "" : " (index kept in memory, not written to /private/var/db/Sandbox/containers)");
+        else if (e != EEXIST) printf("AnathemaSandbox: failed to register app container for %s: %d\n", b + ANX_PATH_MAX, e);
+    }
+    anx_sys_note(75, (uint64_t)e << 1, "app_container_register", e == ANX_ENOTSUP ? "not a directory" : "", e,
+                 !e ? "0 registered" : e == EEXIST ? "EEXIST (registered already)" : 0);
+    if (b) IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
+    return e;
+}
+
 int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
     uint64_t a[7], one = 1;
     char args[72], t[24];
@@ -1425,6 +1594,8 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         return 0;
     }
     if (call == 4) return anx_container_path(p, arg);
+    if (call == 51 && anx_eval_on) return anx_spawnattrs_query(p, arg);
+    if (call == 75 && anx_eval_on) return anx_register_app_container(p, arg);
     if (call == 66) return anx_set_container(p, arg);
     if (call == 67) return anx_container_expected(p, arg);
     /* the numbers the real dispatcher has no handler for answer ENOTSUP, as there (spec/05 Q5) */
@@ -1699,6 +1870,8 @@ static const void *const anx_ops[512] = {
     [283] = (const void *)anx_v_unlink,
     [120] = (const void *)anx_v_rename,
     [258] = (const void *)anx_v_exec,
+    [6] = (const void *)anx_c_check_execve,
+    [18] = (const void *)anx_c_update_execve,
     [282] = (const void *)anx_v_truncate,
 #pragma clang diagnostic pop
 };
@@ -1728,6 +1901,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
+    PE_parse_boot_argn("ansb_spawnattr", &anx_spawnattr_on, sizeof anx_spawnattr_on);
     anx_enforce = anx_eval_on && anx_enforce;
     anx_enforce_self = anx_eval_on && anx_enforce_self;
     /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
@@ -1752,6 +1926,9 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
            e ? "NOT registered" : "registered", e, stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
            anx_enforce_proc[0] ? " for " : "", anx_enforce_proc,
            anx_enforce_self ? ", enforcing for programs that test their own sandbox (siriactionsd)" : "");
+    printf("AnathemaSandbox: exec spawn attribute %s\n", !anx_eval_on ? "ignored (evaluator off)" : anx_spawnattr_on ?
+           "applied (app sandbox: stashed for secinitd; built-in names applied; other names kill the exec, EINVAL)" :
+           "logged only (ansb_spawnattr=0)");
     /* a registered policy must never be unloaded, and Quarantine cannot work without one */
     return e ? KERN_FAILURE : KERN_SUCCESS;
 }

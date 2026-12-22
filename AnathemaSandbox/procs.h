@@ -35,6 +35,9 @@ struct anx_proc {
     struct anx_prof *prof; /* the profile it runs (call 0), NULL: none evaluated */
     uint8_t sbx;           /* it has a sandbox: call 0 or 1, or a sandboxed parent */
     struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): its own copy after a fork, kept over exec */
+    /* the exec's "Sandbox" attribute for an app-sandboxed process (spec/17 §1.3 c): the profile name and container id
+     * secinitd reads with call 51. NULL: none. Not inherited by a fork child; the next exec with an attribute replaces it. */
+    char *sa_name, *sa_ctr;
 };
 #define ANX_PROC_BUCKETS 64
 struct anx_procs {
@@ -110,6 +113,66 @@ static void anx_ctr_drop(struct anx_ctr *c) {
     if (c && !--c->refs) anx_mem_free(c, sizeof *c + c->len + 1);
 }
 
+static inline char *anx_strndup(const char *s, uint32_t n) {
+    char *d = anx_mem_alloc(n + 1);
+    if (d)
+        for (uint32_t i = 0; i < n; i++) d[i] = s[i];
+    return d;
+}
+static inline void anx_str_free(char *s) {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n]) n++;
+    anx_mem_free(s, n + 1);
+}
+static inline void anx_proc_unstash(struct anx_proc *e) {
+    anx_str_free(e->sa_name);
+    anx_str_free(e->sa_ctr);
+    e->sa_name = e->sa_ctr = 0;
+}
+/* keeps an exec's name and container id (either may be empty) for call 51: 0 or ENOMEM (12); the old stash goes */
+static inline int anx_proc_stash(struct anx_procs *t, uint64_t uid, int pid, const char *name, uint32_t nlen, const char *ctr, uint32_t clen) {
+    struct anx_proc *e = anx_proc_add(t, uid, pid);
+    if (!e) return 12;
+    anx_proc_unstash(e);
+    if ((nlen && !(e->sa_name = anx_strndup(name, nlen))) || (clen && !(e->sa_ctr = anx_strndup(ctr, clen)))) {
+        anx_proc_unstash(e);
+        return 12;
+    }
+    return 0;
+}
+/* call 51's string for selector sel: 0 with *s, EINVAL (22) for another selector, ENODATA (96) for none */
+static inline int anx_call51_pick(const struct anx_proc *e, uint64_t sel, const char **s) {
+    if (sel > 1) return 22;
+    *s = !e ? 0 : sel ? e->sa_ctr : e->sa_name;
+    return *s && **s ? 0 : 96;
+}
+
+/* The protected app containers (spec/17 §2.3): directories registered with call 75, by normalized path. */
+struct anx_pac {
+    struct anx_pac *next;
+    uint32_t len;
+    char path[];
+};
+#define ANX_PAC_MAX 4096
+/* 0, EEXIST (17) when it is there, ENOMEM (12) */
+static inline int anx_pac_add(struct anx_pac **head, int *count, const char *path, uint32_t len) {
+    for (struct anx_pac *c = *head; c; c = c->next) {
+        uint32_t i = 0;
+        if (c->len != len) continue;
+        while (i < len && c->path[i] == path[i]) i++;
+        if (i == len) return 17;
+    }
+    struct anx_pac *n = *count < ANX_PAC_MAX ? anx_mem_alloc(sizeof *n + len + 1) : 0;
+    if (!n) return 12;
+    n->len = len;
+    for (uint32_t i = 0; i < len; i++) n->path[i] = path[i];
+    n->next = *head;
+    *head = n;
+    (*count)++;
+    return 0;
+}
+
 static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
     for (struct anx_proc **at = &t->b[uid % ANX_PROC_BUCKETS]; *at; at = &(*at)->next) {
         struct anx_proc *e = *at;
@@ -117,6 +180,7 @@ static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
         *at = e->next;
         t->count--;
         anx_ctr_drop(e->ctr);
+        anx_proc_unstash(e);
         anx_ext_free_all(&e->ext);
         if (e->prof) t->with_prof--;
         anx_prof_drop(t, e->prof);

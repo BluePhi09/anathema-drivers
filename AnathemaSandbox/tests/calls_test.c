@@ -54,6 +54,68 @@ int main(void) {
     /* siriactionsd exits unless its own profile denies its cache directory: it is enforced even in report mode */
     assert(anx_self_checker("siriactionsd") && !anx_self_checker("siriactionsd2") && !anx_self_checker("siri"));
     assert(!anx_self_checker("TextEdit") && !anx_self_checker(""));
+    /* the exec's "Sandbox" spawn attribute (spec/17 §1.1, §1.3) */
+    {
+        static uint8_t b[ANX_SA_LEN + 8];
+        struct anx_spawnattr a;
+        memset(b, 0, sizeof b);
+        b[4] = 0x50, b[5] = 0x04; /* 0x450 */
+        b[8] = 6, memcpy(b + 0x10, "plugin", 6);
+        b[12] = 29, memcpy(b + 0x50, "com.apple.VoiceMemos.Spotlight", 29);
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && a.nlen == 6 && !memcmp(a.name, "plugin", 6) && a.clen == 29);
+        assert(anx_spawnattr_parse(b, ANX_SA_LEN - 1, &a) == ANX_EINVAL); /* short */
+        b[0] = 1;
+        assert(anx_spawnattr_parse(b, ANX_SA_LEN, &a) == ANX_EINVAL); /* format word */
+        b[0] = 0, b[4] = 0x4f;
+        assert(anx_spawnattr_parse(b, ANX_SA_LEN, &a) == ANX_EINVAL); /* length word */
+        b[4] = 0x50, b[8] = 0x40;
+        assert(anx_spawnattr_parse(b, ANX_SA_LEN, &a) == ANX_EINVAL); /* name too long */
+        b[8] = 6, b[12] = 0, b[13] = 4;
+        assert(anx_spawnattr_parse(b, ANX_SA_LEN, &a) == ANX_EINVAL); /* container id too long */
+        b[12] = 29, b[13] = 0, b[8] = 10;                             /* a NUL inside the length cuts the name */
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && a.nlen == 6);
+        b[8] = 6;
+        const char *n;
+        uint32_t nl;
+        struct anx_exec_in in = { 0 };
+        in.sa = &a, in.platform = 1;
+        /* app-sandboxed: stashed, never refused, whatever the name */
+        in.app_sandbox = 1;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_STASH && nl == 6 && !memcmp(n, "plugin", 6));
+        /* not app-sandboxed (the VoiceMemos index extension, platform 6): "plugin" is no built-in, EINVAL */
+        in.app_sandbox = 0, in.platform = 6;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
+        /* an iOS app is stashed unless it has no-sandbox */
+        in.platform = ANX_PLATFORM_IOS;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_STASH);
+        in.no_sandbox = 1;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
+        in.no_sandbox = 0, in.platform = 1;
+        /* a name of length 0: no name, the exec goes on (no profile, the container id dropped) */
+        b[8] = 0;
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a));
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_NONE && !n);
+        /* a built-in by name; a runtime profile name; DriverKit is not this path */
+        memcpy(b + 0x10, "no-network", 10), b[8] = 10;
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && anx_exec_decide(&in, &n, &nl) == ANX_SX_BUILTIN);
+        memcpy(b + 0x10, "uuid:01234567-89ab-cdef-0123-456789abcdef", 41), b[8] = 41;
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && anx_exec_decide(&in, &n, &nl) == ANX_SX_RUNTIME);
+        in.platform = ANX_PLATFORM_DRIVERKIT;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_DEXT);
+        in.platform = 1;
+        /* the entitlement comes first (a built-in there wins over an unknown attribute name); not a string: EINVAL */
+        memcpy(b + 0x10, "application", 11), b[8] = 11;
+        assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
+        in.ent_name = "com.apple.sandboxd";
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_BUILTIN && nl == 18);
+        in.ent_name = 0, in.ent_bad = 1;
+        assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
+        /* call 75's descriptor must fit in an int */
+        int fd;
+        assert(!anx_call75_fd(3, &fd) && fd == 3 && anx_call75_fd(1ll << 31, &fd) == ANX_EINVAL);
+        assert(!anx_call75_fd(-1, &fd) && fd == -1 && anx_call75_fd(-(1ll << 31) - 1, &fd) == ANX_EINVAL);
+        assert(sizeof(struct anx_call51) == 0x28);
+    }
     puts("calls_test: ok");
     return 0;
 }
