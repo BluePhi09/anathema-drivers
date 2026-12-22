@@ -1,0 +1,15 @@
+#!/bin/sh
+# Host tests of ../decode.c, ../step.c and ../run.S on x86_64 Linux: run.sh [ROUNDS per instruction] [fuzz seconds]
+set -e
+cd "$(dirname "$0")"
+CC=${CC:-clang}; out=${OUT:-$(mktemp -d)}
+src="../decode.c ../step.c ../run.S"
+$CC -O2 -Wall -Wextra -Wno-missing-field-initializers -mno-mmx -mno-sse -no-pie -fno-pie cpu_test.c $src -o "$out/cpu_test"
+"$out/cpu_test" "${1:-20000}"
+$CC -g -O1 -Wall -Wextra -DSTANDALONE -fsanitize=address,undefined -fno-sanitize-recover=all fuzz.c $src -o "$out/fuzz_loop"
+"$out/fuzz_loop" 3000000
+if [ "${2:-0}" -gt 0 ]; then
+	$CC -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all fuzz.c $src -o "$out/fuzz"
+	mkdir -p "$out/corpus"
+	"$out/fuzz" -max_total_time="$2" -max_len=256 -print_final_stats=1 "$out/corpus" 2>&1 | tail -12
+fi
