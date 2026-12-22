@@ -138,6 +138,28 @@ int anx_devid_has_cms(const uint8_t *sb, size_t len);
  * or App Store code. Needs no memory, for deciding what to do when the full check cannot run. */
 int anx_devid_cms_names_apple(const uint8_t *sb, size_t len);
 
+/* What the exec hook (policy.c, vnode_check_signature) answers, decided here so the host tests see it. A refusal is an
+ * errno AND a fatal description: with the errno alone xnu runs the program on as unsigned code, because it ignores a
+ * failed load_code_signature unless code signing is enforced globally (bsd/kern/mach_loader.c), which it is not on
+ * x86_64 macOS; the description is what makes mac_vnode_check_signature (security/mac_vfs.c) set ip_cs_error, so
+ * process_signature (bsd/kern/kern_exec.c) fails the exec, as with AMFI on a Mac. Booted (#415's first try, #269 review
+ * 3): EPERM alone ran the refused program with csflags 0x20000000.
+ * Each returns 0 (runs) or ANX_EPERM / ANX_ENOMEM, and on a refusal writes the description into `desc` (`cap` bytes,
+ * NUL-terminated, cut to fit; cap ANX_REFUSAL_MAX holds every text these make with a 64-byte identifier). `refuse` 0
+ * (boot argument anx_devid_refuse=0) answers 0 for everything. `id` is the signing identifier (0: none). */
+#define ANX_EPERM 1
+#define ANX_ENOMEM 12
+#define ANX_REFUSAL_MAX 256
+/* a checked signature: refused when the check says a Mac refuses it (out->refuse: Developer ID code with restricted
+ * entitlements no provisioning profile allows, or platform-only ones) */
+int anx_devid_exec_verdict(const struct anx_devid_result *r, int refuse, const char *id, char *desc, size_t cap);
+/* no memory for the check: refused when the CMS names Apple's extensions (anx_devid_cms_names_apple: what could be
+ * Developer ID or App Store code, which the check can refuse), so nothing runs with entitlements nobody judged; any
+ * other CMS signature (self-signed) runs unverified, as it would after the check */
+int anx_devid_oom_verdict(const uint8_t *sb, size_t len, int refuse, const char *id, char *desc, size_t cap);
+/* "AnathemaAMFI: " id ": " what key, into `desc` (cap bytes, NUL-terminated, cut to fit); returns the length written */
+size_t anx_refusal_text(char *desc, size_t cap, const char *id, const char *what, const char *key);
+
 /* Checks the signature: `sb` the superblob (`len` bytes), `cd` the CodeDirectory the kernel uses (inside sb), `roots`
  * the anchors, `work` anx_devid_work_size() bytes. Fills `out`; returns out->status. kind is set only when the chain is
  * Developer ID or Mac App Store, the team id matches and the entitlements are ones such code may hold without a

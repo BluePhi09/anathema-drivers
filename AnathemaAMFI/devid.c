@@ -739,7 +739,7 @@ int anx_devid_cms_names_apple(const u8 *sb, size_t len) {
     size_t n;
     const u8 *c = sb ? sb_slot(sb, len, CSSLOT_SIGNATURESLOT, CSMAGIC_BLOBWRAPPER, &n) : 0;
     if (!c || n <= 8) return 0;
-    for (const u8 *p = c + 8, *e = c + n; (size_t)(e - p) > sizeof OID_APPLE; p++)
+    for (const u8 *p = c + 8, *e = c + n; (size_t)(e - p) > sizeof OID_APPLE + 1; p++)
         if (p[0] == 0x06 && p[1] > sizeof OID_APPLE && eq(p + 2, sizeof OID_APPLE, OID_APPLE, sizeof OID_APPLE)) return 1;
     return 0;
 }
@@ -1473,6 +1473,34 @@ const char *anx_devid_reason(int s) {
     case ANX_DV_ENT_PROFILE: return "restricted entitlement no provisioning profile allows";
     }
     return "?";
+}
+
+size_t anx_refusal_text(char *desc, size_t cap, const char *id, const char *what, const char *key) {
+    const char *parts[5] = {"AnathemaAMFI: ", id && id[0] ? id : "(no identifier)", ": ", what ? what : "", key ? key : ""};
+    size_t n = 0;
+    if (!desc || !cap) return 0;
+    for (int i = 0; i < 5; i++)
+        for (const char *c = parts[i]; *c && n + 1 < cap; c++) desc[n++] = *c;
+    desc[n] = 0;
+    return n;
+}
+
+int anx_devid_exec_verdict(const struct anx_devid_result *r, int refuse, const char *id, char *desc, size_t cap) {
+    char what[96];
+    size_t n = 0;
+    if (!r || !r->refuse || !refuse) return 0;
+    /* "<reason>: <key>" when the check named the key that stopped it */
+    for (const char *c = anx_devid_reason(r->status); *c && n + 3 < sizeof what; c++) what[n++] = *c;
+    if (r->key[0]) what[n++] = ':', what[n++] = ' ';
+    what[n] = 0;
+    anx_refusal_text(desc, cap, id, what, r->key);
+    return ANX_EPERM;
+}
+
+int anx_devid_oom_verdict(const u8 *sb, size_t len, int refuse, const char *id, char *desc, size_t cap) {
+    if (!refuse || !anx_devid_cms_names_apple(sb, len)) return 0;
+    anx_refusal_text(desc, cap, id, "no memory to verify its CMS signature, which names Apple's certificate extensions", 0);
+    return ANX_ENOMEM;
 }
 
 static int fin(struct anx_devid_result *o, int s) {

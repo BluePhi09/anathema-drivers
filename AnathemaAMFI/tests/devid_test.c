@@ -13,6 +13,22 @@ static int fails;
 static void be32_put(unsigned char *p, unsigned v) { p[0] = v >> 24, p[1] = v >> 16, p[2] = v >> 8, p[3] = v; }
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+/* the exec hook's answer for a checked signature (anx_devid_exec_verdict): a refusal is EPERM with a fatal description
+ * naming the program and why (without one xnu runs the refused program on as unsigned code); anx_devid_refuse=0 runs it */
+static void exec_verdict_is(const char *name, const struct anx_devid_result *r, int refused) {
+    char d[ANX_REFUSAL_MAX], tiny[8] = {0};
+    memset(d, 0x55, sizeof d - 1), d[sizeof d - 1] = 0;
+    int e = anx_devid_exec_verdict(r, 1, name, d, sizeof d);
+    CHECK(e == (refused ? ANX_EPERM : 0), "%s: exec verdict %d, refuse %d", name, e, refused);
+    if (e) {
+        CHECK(!strncmp(d, "AnathemaAMFI: ", 14) && strstr(d, name) && strstr(d, anx_devid_reason(r->status)) &&
+              (!r->key[0] || strstr(d, r->key)), "%s: fatal description '%s'", name, d);
+        CHECK(anx_devid_exec_verdict(r, 1, name, tiny, sizeof tiny) == ANX_EPERM && strlen(tiny) == sizeof tiny - 1,
+              "%s: description cut to fit", name);
+    }
+    CHECK(anx_devid_exec_verdict(r, 0, name, d, sizeof d) == 0, "%s: exec verdict with anx_devid_refuse=0", name);
+}
+
 static unsigned char *slurp(const char *dir, const char *name, size_t *n) {
     char path[1024];
     FILE *f;
@@ -94,6 +110,7 @@ static int profile_cases(const char *dir, const struct anx_roots *roots, void *w
         CHECK((r.kind == ANX_DEVID_DEVELOPER_ID) == (want == ANX_DV_OK) && r.category == (want == ANX_DV_OK ? 6u : 0u),
               "%s: kind %d category %u", name, r.kind, r.category);
         if (strcmp(key, "-")) CHECK(!strcmp(r.key, key), "%s: key '%s', want %s", name, r.key, key);
+        exec_verdict_is(name, &r, refuse);
         if (!strcmp(name, "ff_valid")) {
             /* the validated bits come only from the profile: the same code under no roots, or a profile of no use */
             static struct anx_roots none;
@@ -180,6 +197,22 @@ int main(int argc, char **argv) {
                 free(b);
             }
 
+    /* a CMS blob that ends inside Apple's OID, in a buffer of exactly its size: the scan for it must stop at the end
+     * (it read one byte past it, under the sanitizers a heap overflow) */
+    {
+        static const unsigned char tail[] = {0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63};
+        for (size_t cut = 0; cut <= sizeof tail; cut++) {
+            size_t pl = sizeof tail - cut, sz = 20 + 8 + pl;
+            unsigned char *b = malloc(sz);
+            be32_put(b, 0xfade0cc0u), be32_put(b + 4, (unsigned)sz), be32_put(b + 8, 1);
+            be32_put(b + 12, 0x10000u), be32_put(b + 16, 20);
+            be32_put(b + 20, 0xfade0b01u), be32_put(b + 24, (unsigned)(8 + pl));
+            memcpy(b + 28, tail, pl);
+            CHECK(!anx_devid_cms_names_apple(b, sz), "a CMS cut inside Apple's OID (%zu bytes) names apple", pl);
+            free(b);
+        }
+    }
+
     CHECK(anx_roots_load(&roots, rootsder, rn) == 1, "roots: %d", roots.count);
     CHECK(anx_roots_load(&none, rootsder, rn - 1) == -1 && none.count == 0, "a cut root loads");
     none.count = 0;
@@ -202,13 +235,27 @@ int main(int argc, char **argv) {
         if (want != ANX_DV_OK && want > ANX_DV_ENT_FORMAT) CHECK(r.key[0], "%s: no key named", name);
         /* what the exec hook refuses when it has no memory for the check: Apple extensions named in the CMS */
         if (want == ANX_DV_NO_CMS) CHECK(!anx_devid_cms_names_apple(sb, n), "%s: names apple without a cms", name);
+        /* ... and its answer then (anx_devid_oom_verdict): ENOMEM with a fatal description exactly for those */
+        {
+            char d[ANX_REFUSAL_MAX];
+            int apple = anx_devid_cms_names_apple(sb, n), e = anx_devid_oom_verdict(sb, n, 1, name, d, sizeof d);
+            CHECK(e == (apple ? ANX_ENOMEM : 0), "%s: no-memory verdict %d, apple %d", name, e, apple);
+            if (e) CHECK(strstr(d, name) && strstr(d, "no memory"), "%s: no-memory description '%s'", name, d);
+            CHECK(!anx_devid_oom_verdict(sb, n, 0, name, d, sizeof d), "%s: no-memory verdict with anx_devid_refuse=0", name);
+        }
+        exec_verdict_is(name, &r, r.refuse);
         if (want == ANX_DV_OK) {
             unsigned char *c = malloc(n);
+            char d[ANX_REFUSAL_MAX];
             memcpy(c, sb, n);
             CHECK(anx_devid_cms_names_apple(c, n), "%s: apple extensions not seen", name);
+            CHECK(anx_devid_oom_verdict(c, n, 1, 0, d, sizeof d) == ANX_ENOMEM && strstr(d, "(no identifier)"),
+                  "%s: no memory, apple-chained: not refused", name);
             for (size_t i = 0; i + 7 <= n; i++)
                 if (!memcmp(c + i, "\x2a\x86\x48\x86\xf7\x63\x64", 7)) c[i + 6] = 0x65;
             CHECK(!anx_devid_cms_names_apple(c, n), "%s: no apple extension left, still seen", name);
+            /* a CMS that names no Apple extension (self-signed) runs unverified when there is no memory */
+            CHECK(!anx_devid_oom_verdict(c, n, 1, name, d, sizeof d), "%s: no memory, self-signed: refused", name);
             free(c);
         }
         /* the same signature with no roots never verifies */
