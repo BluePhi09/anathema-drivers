@@ -78,6 +78,7 @@ uint32_t mk_cpu_count(void);
  * pattern; low returns how many bytes never got used since (0: marked by another thread, or not at all). */
 void mk_stack_mark(void);
 uint32_t mk_stack_low(void);
+uint32_t mk_stack_left(void);    /* the calling thread's kernel stack below its stack pointer */
 
 typedef struct mk_mutex mk_mutex;       /* sleeping mutex */
 mk_mutex *mk_mutex_alloc(void);

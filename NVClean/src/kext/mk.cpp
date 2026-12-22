@@ -325,6 +325,8 @@ uint32_t mk_stack_low(void)
     return (uint32_t)(p - markLow);
 }
 
+uint32_t mk_stack_left(void) { return (uint32_t)OSKernelStackRemaining(); }
+
 uint64_t mk_thread_id(void) { return thread_tid(current_thread()); }
 uint32_t mk_cpu_number(void) { return 0; }
 
