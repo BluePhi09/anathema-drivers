@@ -7,8 +7,8 @@
  *  - nothing is enforced; no profile is applied (calls 0 and 1 only record that the process asked for one);
  *  - sandbox_check (call 2) with no operation says "sandboxed" for a process that asked for a profile or carries an
  *    embedded profile entitlement, and allows every operation;
- *  - 5 and 6 (extension issue / consume) hand out placeholders; the numbers the real dispatcher has no handler for are
- *    ENOTSUP as there (spec/05 Q5), every other number 0;
+ *  - with the evaluator off, 5 and 6 (extension issue / consume) hand out placeholders (with it on they are real, ext.h);
+ *    the numbers the real dispatcher has no handler for are ENOTSUP as there (spec/05 Q5), every other number 0;
  *  - security.mac.sandbox.sentinel holds the same string.
  * Containers are real (spec/10): a process that entered a sandbox stays recorded with its fork children until it exits
  * (procs.h); its container path comes with the profile in call 0 (from secinitd, through libsecinit) or from call 66

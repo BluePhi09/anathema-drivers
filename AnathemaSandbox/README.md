@@ -18,10 +18,13 @@ apply. Everything is written from the security clean room's specs and public xnu
   all of them, with counts, are in `sysctl security.mac.sandbox.denies`; counters in `sysctl security.mac.sandbox.eval`.
 - Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME` limits that to processes named NAME);
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
-- `unsure` in a line says the answer may differ from Apple's kernel: regex (AppleMatch matching is not known yet,
-  every regex filter is "no match"), ext (extensions are not issued for real yet; only the container extension is
-  inferred from call 0's container path), filter 0xNN (a filter the evaluator does not compute), base (a delegation
-  with no base profile), and the other bits in `sbeval.h`.
+- Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
+  (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the
+  pid binding and adds the extension to the consumer's set (copied to a fork child, kept over exec), calls 7 / 80
+  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. With
+  `ansb_eval=0` calls 5 / 6 hand out the old placeholders.
+- `unsure` in a line says the answer may differ from Apple's kernel: filter 0xNN (a filter the evaluator does not
+  compute), base (a delegation with no base profile), and the other bits in `sbeval.h`.
 - `sysctl -b security.mac.sandbox.profile` returns the last profile loaded (or the one of `profile_pid`). It is built
   from Apple's SBPL: keep such dumps on the test machine, never commit one.
 
