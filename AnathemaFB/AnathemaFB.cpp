@@ -827,6 +827,14 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
 		return kIOReturnSuccess;
 	}
+	// "AnathemaFBSurfaceBusy" (p1: uint32_t IOSurface id, p2: uint64_t mark, AnaBusyMarks.h): kIOReturnBusy while the
+	// display server's GPU still draws into that surface for a frame (ANVGPU_TWIN_BUSY), so the display pipe holds the
+	// frame back; kIOReturnSuccess otherwise. *p2 0 in: takes the newest submission outstanding; else waits for <= it.
+	// (a platform function, not a contract op: the contract's other providers have no busy marks)
+	if (name->isEqualTo("AnathemaFBSurfaceBusy")) {
+		if (hw.kind != kFBVirtio || !p1 || !p2) return kIOReturnSuccess;
+		return virtioSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
+	}
 	if (name->isEqualTo("AnathemaFBFlush")) return opFlush(this);
 	if (name->isEqualTo("AnathemaFBPipeShow")) return opShow(this, (AnaScanoutFrame *)p1);
 	if (name->isEqualTo("AnathemaFBPipeCopy")) {

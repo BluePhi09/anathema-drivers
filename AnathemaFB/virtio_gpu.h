@@ -3,6 +3,7 @@
 // No GPL code.
 #pragma once
 #include "hw.h"
+#include "AnaBusyMarks.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -126,6 +127,7 @@ struct VGPU {
 	struct { uint32_t sid; uint64_t at; } shownSids[8];
 	uint32_t shownNext;
 	bool twinsOff;                   // the host refused one: none on this boot
+	AnaBusyMarks busy;               // ANVGPU_TWIN_BUSY marks (under lock)
 	const void *volatile server;     // the task that has the framebuffer open
 	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
 	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
@@ -228,6 +230,7 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
 enum { TWIN_NONE, TWIN_SHOW, TWIN_STALE };
 int vgTwinLookup(VGPU *g, const VPipeFrame &f, VScanout *s);          // TWIN_*; notes that the surface is shown
 void vgTwinRefused(VGPU *g, uint32_t sid);
+bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark);          // the server's GPU still draws into it (AnathemaFBSurfaceBusy)
 IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
 bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
 void vgSurfaceBlobsOffScreen(VGPU *g);                                // (under lock) no output shows them

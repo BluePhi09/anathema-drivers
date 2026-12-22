@@ -69,6 +69,8 @@ enum {
 	/* 0x10b: not used (the removed IOSurface binding; answers 0) */
 	ANVGPU_PARAM_BLOB_FROM_MEMORY = 0x10d, /* 1: ANVGPU_BLOB_FROM_MEMORY exists */
 	ANVGPU_PARAM_SURFACE_TWIN = 0x10e,     /* 1: ANVGPU_SURFACE_TWIN exists */
+	ANVGPU_PARAM_SURFACE_BUSY = 0x10f,     /* 2: ANVGPU_SURFACE_TWIN takes ANVGPU_TWIN_BUSY / ANVGPU_TWIN_IDLE with a
+	                                          submission number (1 was an unnumbered count) */
 	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe shows surfaces in place on this boot (the host shows
 	                                          blob scanouts, or boot-arg anapipeflip=1); 0: every frame is copied from
 	                                          the IOSurface's own pages, so they must hold the picture. Can go from
@@ -173,6 +175,14 @@ struct anvgpu_blob_from_memory {
 #define ANVGPU_TWIN_QUERY 0u
 #define ANVGPU_TWIN_SET   1u
 #define ANVGPU_TWIN_CLEAR 2u
+/* BUSY / IDLE (address: the command buffer's submission number, not 0, rising; size, pitch 0): the caller's GPU starts /
+ * has finished a command buffer that draws into the surface, and with twins off its pages hold the result. The display
+ * pipe holds a frame of the surface back (at most 100 ms) until every mark submitted before the frame is gone, so the
+ * caller may report the command buffer "scheduled" at submission. At most 64 marks; BUSY answers kIOReturnNoResources
+ * when they are taken (wait for the GPU instead). A mark older than 1 s, or the server's connection made again, is gone.
+ * Works with or without a twin. */
+#define ANVGPU_TWIN_BUSY  3u
+#define ANVGPU_TWIN_IDLE  4u
 #define ANVGPU_TWIN_SHOWN  0x1u        /* out: the display showed this surface lately and can show a twin */
 #define ANVGPU_TWIN_IS_SET 0x2u        /* out: it has a twin */
 struct anvgpu_surface_twin {

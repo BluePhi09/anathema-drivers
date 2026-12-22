@@ -167,11 +167,41 @@ static uint64_t hostVisibleAt(VGPU *g, task_t task, uint64_t va, uint64_t size)
 	return pa;
 }
 
+// A mark left by a server that died or lost an IDLE must not hold the display back for good: 1 s.
+static uint64_t busyStale()
+{
+	static uint64_t t;
+	if (!t) nanoseconds_to_absolutetime(1000000000ull, &t);
+	return t;
+}
+
+bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark)
+{
+	IOLockLock(g->lock);
+	const bool b = g->busy.busy(sid, mark, mach_absolute_time(), busyStale());
+	IOLockUnlock(g->lock);
+	return b;
+}
+
+// seq: the command buffer's submission number (address field), not 0
+static IOReturn vgBusy(VGPU *g, uint32_t sid, uint64_t seq, bool start)
+{
+	if (!seq) return kIOReturnBadArgument;
+	IOReturn rc = kIOReturnSuccess;
+	IOLockLock(g->lock);
+	if (!start) g->busy.remove(sid, seq);
+	else if (!g->busy.add(sid, seq, mach_absolute_time(), busyStale()))
+		rc = kIOReturnNoResources;    // the caller waits for its GPU instead
+	IOLockUnlock(g->lock);
+	return rc;
+}
+
 static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint64_t *state)
 {
 	*state = 0;
-	if (!t->surface_id || t->op > ANVGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+	if (!t->surface_id || t->op > ANVGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
 	if (!task || task != g->server) return kIOReturnNotPrivileged;
+	if (t->op == ANVGPU_TWIN_BUSY || t->op == ANVGPU_TWIN_IDLE) return vgBusy(g, t->surface_id, t->address, t->op == ANVGPU_TWIN_BUSY);
 	VScanout s = {};
 	if (t->op == ANVGPU_TWIN_SET) {
 		if (!t->size || t->size > (64ull << 20) || t->address + t->size < t->address || (t->address & 3) || !t->pitch ||
@@ -1281,6 +1311,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case 0x10b: *v = 0; break;                     // the removed IOSurface binding: not there
 	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
 	case ANVGPU_PARAM_SURFACE_TWIN: *v = g->blob; break;
+	case ANVGPU_PARAM_SURFACE_BUSY: *v = 2; break;     // 2: marks carry the submission number
 	case ANVGPU_PARAM_PIPE_FLIPS:
 		// the pipe shows surfaces in place on this boot: the host shows blob scanouts and takes guest-memory ones
 		// (or the anapipeflip=1 test override), and has not refused one or left one unanswered
