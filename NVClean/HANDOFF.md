@@ -93,6 +93,20 @@ Both collections are linked without the IOHIDFamily override. m1guelkx booted ea
 
 `f139e9364ada`, the build before with the same GPU test, was not booted and need not be. The GPU test does not go through the user client.
 
+### Back at the login screen after swapping keyboard and mouse: found, not NVClean's
+
+m1guelkx saw it on several boots. In QEMU it happens **without NVClean too** (4 of 4 trials). WindowServer dies first: Anathema's translation runtime (`tools/m27/aot/rt/aot_rt.c`) leaves two
+pointers into every translated library behind when macOS unloads it, here the mouse plug-in. With both taken out: 48 swaps, no crash. **Open: the fix belongs in the translator, which `main` owns, and
+the seven HID plug-ins have to be translated again.** Cause, proposed change, tests, and why no crash reports were written: [docs/USB-REPLUG-CRASH.md](docs/USB-REPLUG-CRASH.md).
+
+### Why copies inside video memory are no faster than over PCIe
+
+[docs/COPY-SPEED.md](docs/COPY-SPEED.md): all three use the graphics queue's copy engine, probably at idle clocks. `agpu-smoke --speed` is there to tell the two apart; it has not run on the card.
+
+### Vulkan
+
+[docs/VULKAN-TU116.md](docs/VULKAN-TU116.md): what destinal's `agent/nvk-darwin` has, what is missing for TU116, and the first program.
+
 ### How those two builds were tested before their boots
 
 **1. The kext that passed (`a5ccea33a663`), linked without the IOHIDFamily override.** Same kext, 45 bytes of the collection differ, the same three unresolved AMFI symbols as
