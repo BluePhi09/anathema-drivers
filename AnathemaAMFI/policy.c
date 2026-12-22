@@ -307,7 +307,14 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
     const char *id;
     void *w;
     if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return 0;
-    if (!(w = IOMallocData(wn))) return 0;
+    /* no memory for the check: refused (fails closed), as a signature that could not be judged is not run with the
+     * entitlements it claims; anx_devid_refuse=0 runs it unverified, as for any other refusal */
+    if (!(w = IOMallocData(wn))) {
+        if (anx_devid_refuse) __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
+        printf("AnathemaAMFI: CMS signature %s: no memory to verify it%s\n", csblob_get_identity(blob) ? csblob_get_identity(blob) :
+               "(no identifier)", anx_devid_refuse ? ", EXEC REFUSED" : ", runs unverified (anx_devid_refuse=0)");
+        return anx_devid_refuse ? ENOMEM : 0;
+    }
     anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
     if (r.want_profile) anx_devid_profile(vp, blob, w, &r);
     IOFreeData(w, wn);
