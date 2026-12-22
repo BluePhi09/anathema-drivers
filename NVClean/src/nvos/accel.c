@@ -538,6 +538,16 @@ int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *o)
     return AGPU_OK;     /* ctxsw_size 0: no zcull context switching (as nouveau reports without it) */
 }
 
+uint64_t nvc_accel_vram(void)
+{
+    nvc_accel_conn *c;
+    uint64_t v = 0;
+    if (nvc_accel_open(&c)) return 0;
+    if (nvc_accel_getparam(c, AGPU_PARAM_FB_SIZE, &v)) v = 0;
+    nvc_accel_close(c);
+    return v;
+}
+
 /* ---- connections ------------------------------------------------------------------------------------------------------ */
 int nvc_accel_open(nvc_accel_conn **out)
 {

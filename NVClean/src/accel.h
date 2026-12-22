@@ -41,6 +41,7 @@ int nvc_accel_ready(void);
  * interface's kernel side can be tested on the mock device */
 int nvc_accel_mock(void);
 uint64_t nvc_accel_features(void);
+uint64_t nvc_accel_vram(void);                 /* the card's video memory in bytes; 0: RM did not say */
 int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *out);
 int nvc_accel_getparam(nvc_accel_conn *c, uint64_t param, uint64_t *value);
 int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *classes, uint32_t max, uint32_t *n);

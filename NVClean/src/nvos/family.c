@@ -127,6 +127,9 @@ int nvc_family_of_boot42(NvU32 boot42)
     }
 }
 
+/* GA107 (RTX 3050 Ti Laptop, 10de:25a0, in a VM) has run. GA102-GA106 and Ada use the same code, but nobody has tried them. */
+int nvc_ampere_ran(NvU32 boot42) { return ((boot42 >> 20) & 0x3ff) == 0x177; }
+
 int nvc_gpu_family(nvc_gpu_desc *d)
 {
     volatile NvU32 *p;
@@ -154,9 +157,9 @@ int nvc_gpu_family(nvc_gpu_desc *d)
         mk_log("10de:%04x: PMC_BOOT_42 0x%08x is no family this driver supports: not taking it", d->device, v);
         return 0;
     }
-    if (f == NVC_FAMILY_GA10X_AD10X && !mk_boot_arg("nvc_untested", 0)) {
-        mk_log("10de:%04x is %s: it would use Blackwell's firmware and Turing's registers, but has never been tried; "
-               "boot with nvc_untested=1 to try it", d->device, nvc_family_name(f));
+    if (f == NVC_FAMILY_GA10X_AD10X && !nvc_ampere_ran(v) && !mk_boot_arg("nvc_untested", 0)) {
+        mk_log("10de:%04x is %s: only GA107 has run, this chip has never been tried; boot with nvc_untested=1 to try it",
+               d->device, nvc_family_name(f));
         return 0;
     }
     d->family = f;
