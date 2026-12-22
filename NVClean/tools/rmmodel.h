@@ -50,13 +50,14 @@ static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
 static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
 static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; NvU32 kind; } dmas[NOBJ];
+#define NCHAN 20                /* more than the 16 the driver lets a program have */
 static struct chan {
     NvHandle client, h;
     int sched, dead, userd, err;
     NvU32 token, get, entries, at;      /* at: where in the push at get it goes on */
     int waiting;
     NvU64 gpfifo;
-} chans[8];
+} chans[NCHAN];
 static NvU32 tokensGiven;              /* bit i: channel slot i has had its token */
 static struct { NvHandle h; int kernel; } clients[4096];       /* never used again */
 static int nclient, channelPriv = -1, eventArmed;
@@ -93,7 +94,7 @@ static struct obj *find(NvHandle c, NvHandle h)
 }
 static struct chan *chanOf(NvHandle c, NvHandle h)
 {
-    for (int i = 0; i < 8; i++) if (chans[i].h && chans[i].client == c && chans[i].h == h) return &chans[i];
+    for (int i = 0; i < NCHAN; i++) if (chans[i].h && chans[i].client == c && chans[i].h == h) return &chans[i];
     return NULL;
 }
 /* objects of a class, 0: all (NV01_ROOT is 0 too) */
@@ -116,7 +117,7 @@ static void drop(struct obj *o, int all)
     if (o->mem && --mems[o->mem].refs == 0) {
         struct mem *m = &mems[o->mem];
         for (int i = 0; !all && i < NOBJ; i++) CHECK(!dmas[i].size || dmas[i].mem != o->mem);       /* freed under a GPU mapping */
-        for (int i = 0; !all && i < 8; i++) CHECK(!chans[i].h || (chans[i].userd != o->mem && chans[i].err != o->mem));
+        for (int i = 0; !all && i < NCHAN; i++) CHECK(!chans[i].h || (chans[i].userd != o->mem && chans[i].err != o->mem));
         if (!m->vram) free(m->va);
         else if (m->size > sizeof(vram[0])) munmap(m->va, m->size);
         free(m->pages);
@@ -196,7 +197,7 @@ static void gm_interrupt(void *who)
 }
 #define GM_CHECK CHECK
 #include "gpumodel.h"
-static struct gm engines[8];
+static struct gm engines[NCHAN];
 
 static NvU32 *statusOf(nvidia_kernel_rmapi_ops_t *o)
 {
@@ -292,9 +293,9 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
         NV_CHANNEL_ALLOC_PARAMS *cp = p;
         struct obj *userd = find(c, cp->hUserdMemory[0]), *err = find(c, cp->hObjectError);
         int i;
-        for (i = 0; i < 8 && chans[i].h; i++) ;
-        CHECK(i < 8 && userd && userd->mem && err && err->mem && find(c, cp->hVASpace) && !(cp->gpFifoEntries & (cp->gpFifoEntries - 1)));
-        if (i == 8 || !userd || !err) return NV_ERR_INVALID_ARGUMENT;
+        for (i = 0; i < NCHAN && chans[i].h; i++) ;
+        CHECK(i < NCHAN && userd && userd->mem && err && err->mem && find(c, cp->hVASpace) && !(cp->gpFifoEntries & (cp->gpFifoEntries - 1)));
+        if (i == NCHAN || !userd || !err) return NV_ERR_INVALID_ARGUMENT;
         tokensGiven |= 1u << i;
         chans[i] = (struct chan){ .client = c, .h = h, .userd = userd->mem, .err = err->mem, .token = 0x10000u + (NvU32)i + 1,
                                   .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
@@ -455,14 +456,14 @@ int model_gpu(void)
 {
     NvU32 token = __atomic_exchange_n(&doorbellReg, 0, __ATOMIC_ACQ_REL);
     int waiting = 0, rung = 0;
-    for (int i = 0; i < 8; i++) waiting |= __atomic_load_n(&chans[i].waiting, __ATOMIC_RELAXED);
+    for (int i = 0; i < NCHAN; i++) waiting |= __atomic_load_n(&chans[i].waiting, __ATOMIC_RELAXED);
     if (!token && !waiting) return 0;
     model_enter();
     /* one register stands for the doorbell: of two rings close together only the last is seen. So a ring with a token
      * that some channel has, or had, is a ring for all of them: the channel of the last ring may be gone by now, and the
      * one whose ring it covered still waits. */
-    rung = token > 0x10000u && token <= 0x10008u && (tokensGiven >> (token - 0x10001u) & 1);
-    for (int i = 0; i < 8; i++) {
+    rung = token > 0x10000u && token <= 0x10000u + NCHAN && (tokensGiven >> (token - 0x10001u) & 1);
+    for (int i = 0; i < NCHAN; i++) {
         struct chan *ch = &chans[i];
         volatile NvU32 *userd;
         int rc = GM_ON;

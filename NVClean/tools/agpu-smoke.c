@@ -4,11 +4,16 @@
  * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--race] [--ranges] [--console]
+ *   agpu-smoke [--sync] [--engines | --engine NAME] [--limits] [--speed] [--fault] [--race] [--ranges] [--console] [--log FILE]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1); with --engines also that a second program starts
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
  *     --engine NAME  one of those only: inline, compute, clear, tiled (2 steps), ring, channels, programs, memory (2 steps)
+ *     --limits  the limits the driver worked out, from the kernel's message buffer, against the card's memory; then video memory, system
+ *              memory, channels and connections taken up to them: one more must be refused, and work again once something is given back
+ *     --speed  copies between system and video memory and 3D clears for a while each, with the speed as it goes: a card that is slow
+ *              only at first was saving power. Takes 20 s
+ *     --log FILE  every line also there, on the drive before the next thing happens
  *     --race   last but the fault: channels, buffers and sync objects freed by one thread while others use them, half a second each.
  *              A driver that gets this wrong uses freed memory in the kernel: run it where a panic does no harm
  *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
@@ -47,7 +52,9 @@ extern CFTypeRef IORegistryEntryCreateCFProperty(io_object_t entry, CFTypeRef ke
 extern CFTypeRef CFStringCreateWithCString(CFTypeRef alloc, const char *s, uint32_t encoding);
 extern unsigned char CFNumberGetValue(CFTypeRef number, long type, void *value);
 extern void CFRelease(CFTypeRef cf);
-/* <mach/mach_vm.h> */
+/* <sys/sysctl.h>, <mach/mach_vm.h> */
+extern int fsync(int fd);
+extern int sysctlbyname(const char *name, void *old, size_t *oldLen, void *new_, size_t newLen);
 extern kern_return_t mach_vm_remap(mach_port_t task, uint64_t *address, uint64_t size, uint64_t mask, int flags, mach_port_t from,
                                    uint64_t fromAddress, int copy, int *cur, int *max, unsigned inherit);
 extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint64_t size);
@@ -61,6 +68,7 @@ extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint
 #define R_UNSUPPORTED 0xe00002c7u
 #define R_TIMEOUT    0xe00002d6u
 #define R_NOTREADY   0xe00002d8u
+#define R_NORESOURCES 0xe00002beu
 #define R_NOTFOUND   0xe00002f0u
 
 /* one a connection: host tests run the second program as a thread */
@@ -74,7 +82,7 @@ static OWN int quiet;
 static int failed, passed, skipped;
 #define US(t) ((t) / 1000)      /* mach_absolute_time counts nanoseconds on x86_64 */
 
-static int console = -1;
+static int console = -1, logFile = -1;
 /* one line, out before the next thing happens: a hang or a panic must not take it along */
 static void say(const char *fmt, ...)
 {
@@ -89,6 +97,7 @@ static void say(const char *fmt, ...)
     fflush(stdout);
     l[n] = '\n';
     if (console >= 0 && write(console, l, (size_t)n + 1) < 0) console = -1;
+    if (logFile >= 0 && (write(logFile, l, (size_t)n + 1) < 0 || fsync(logFile))) logFile = -1;
 }
 
 static int step(int ok, const char *name, const char *fmt, ...)
@@ -324,6 +333,7 @@ static void leftover(void)
 
 static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 
+static int doLimits, doSpeed;
 static int32_t channel(uint32_t eng3d, uint32_t compute, uint32_t ce, uint32_t *rc)
 {
     struct agpu_channel_alloc a;
@@ -896,6 +906,193 @@ static void ranges(void)
     step(!e, "ranges", "%u of %u taken, making and clearing up 0x%x", took, n, e);
 }
 
+/* ---- --limits ------------------------------------------------------------------------------------------------------------ */
+#define MIB (1ull << 20)
+/* the driver's own line, made at the first connection since the start: "client: limits of a program / in total: system memory
+ * 4096 / 8192 MiB, video memory 2900 / 3300 MiB, ...". The four numbers in MiB, or 0 if the line is no longer there. Root only */
+static int told(unsigned long long v[4])
+{
+#ifndef SMOKE_THREADS
+    static char b[1 << 20];
+    size_t n = sizeof b - 1;
+    char *at = 0, *q = b;
+    if (sysctlbyname("kern.msgbuf", b, &n, 0, 0)) return 0;
+    b[n < sizeof b ? n : sizeof b - 1] = 0;
+    while ((q = strstr(q, "limits of a program"))) at = q++;
+    if (!at) return 0;
+    if ((q = strchr(at, '\n'))) *q = 0;
+    say("     the driver: %.200s", at);
+    return sscanf(at, "limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB", &v[0], &v[1], &v[2], &v[3]) == 4;
+#else
+    (void)v;
+    return 0;
+#endif
+}
+static uint64_t ramSize(void)
+{
+#ifndef SMOKE_THREADS
+    uint64_t v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname("hw.memsize", &v, &n, 0, 0) ? 0 : v;
+#else
+    extern uint64_t mk_memory_size(void);
+    return mk_memory_size();
+#endif
+}
+static uint32_t gart(uint64_t size, uint32_t *h)
+{
+    struct agpu_bo_new n;
+    uint32_t r;
+    memset(&n, 0, sizeof n);
+    n.info.domain = AGPU_BO_DOMAIN_GART; n.info.size = size;
+    r = call(AGPU_BO_NEW, 0, 0, &n, sizeof n, 0, 0, &n, sizeof n);
+    *h = r ? 0 : n.info.handle;
+    return r;
+}
+static void limits(uint64_t card, uint32_t k3d, uint32_t kc, uint32_t kce, int haveChannel)
+{
+    enum { VMAX = 256, HELD = 8 };
+    unsigned long long v[4] = { 0, 0, 0, 0 };
+    uint32_t h[VMAX], n = 0, i, r = 0, r2, r3, e = 0;
+    uint64_t piece, got = 0, u0 = param(AGPU_PARAM_VRAM_USED, 0), u1, u2, ram = ramSize(), t;
+    int known = told(v);
+    struct bo b;
+    if (known) {
+        step(v[2] && v[2] <= v[3] && v[3] < card / MIB && v[2] <= card / MIB / 4 * 3 && v[3] <= card / MIB / 8 * 7, "limits: video fit",
+             "a program %llu, all %llu, the card %llu MiB: %llu MiB always left over", v[2], v[3], (unsigned long long)(card / MIB),
+             (unsigned long long)(card / MIB) - v[3]);
+        step(v[0] == ram / 4 / MIB && v[1] == ram / 2 / MIB, "limits: system fit", "a program %llu, all %llu, this computer %llu MiB", v[0], v[1], (unsigned long long)(ram / MIB));
+    } else say("     the driver's line with its limits is no longer in the kernel's message buffer: only measured here");
+
+    /* video memory costs the computer nothing: up to the limit, in smaller and smaller pieces. Nothing is written into it */
+    quiet = 1;
+    t = mach_absolute_time();
+    for (piece = 256 * MIB; piece >= 2 * MIB; piece /= 2)
+        while (n < VMAX && !(r = boNew(&b, AGPU_BO_DOMAIN_VRAM, piece))) { h[n++] = b.i.handle; got += piece; }
+    t = mach_absolute_time() - t;
+    u1 = param(AGPU_PARAM_VRAM_USED, 0);
+    say("     video memory: %llu MiB in %u buffers until refused, %llu us; in use on the card %llu, then %llu MiB", (unsigned long long)(got / MIB), n,
+        (unsigned long long)US(t), (unsigned long long)(u0 / MIB), (unsigned long long)(u1 / MIB));
+    step(r == R_NORESOURCES && got && got <= card / 4 * 3 && (!known || (got / MIB <= v[2] && got / MIB + 16 >= v[2])), "limits: video memory",
+         "one more: 0x%x (want 0x%x)", r, R_NORESOURCES);
+    if (n) { e |= in1(AGPU_BO_CLOSE, h[--n]); r = boNew(&b, AGPU_BO_DOMAIN_VRAM, 2 * MIB); if (!r) h[n++] = b.i.handle; }
+    else r = R_NOTFOUND;
+    while (n) e |= in1(AGPU_BO_CLOSE, h[--n]);
+    for (i = 0; i < 100 && (u2 = param(AGPU_PARAM_VRAM_USED, 0)) > u0 + 16 * MIB; i++) usleep(20000);
+    step(!r && !e && u2 <= u0 + 16 * MIB, "limits: video back", "after one was given back 0x%x, all given back 0x%x, in use %llu MiB", r, e, (unsigned long long)(u2 / MIB));
+
+    /* system memory is taken from the computer for real, so only half a GiB of it; what is refused is refused before anything is taken */
+    if (ram >= 8ull << 30 || known) {
+        const uint64_t lim = ram / 4, one = 64 * MIB;
+        uint32_t x;
+        r = gart(lim + 4096, &x); if (!r) in1(AGPU_BO_CLOSE, x);
+        for (e = 0, n = 0; n < HELD && !(e = gart(one, &h[n])); n++) ;
+        r2 = gart(lim - n * one + 4096, &x); if (!r2) in1(AGPU_BO_CLOSE, x);
+        while (n) e |= in1(AGPU_BO_CLOSE, h[--n]);
+        r3 = gart(one, &x); if (!r3) e |= in1(AGPU_BO_CLOSE, x);
+        step(r == R_NORESOURCES && r2 == R_NORESOURCES && !e && !r3, "limits: system memory", "%llu MiB and a page: 0x%x; the rest and a page with 512 MiB held: 0x%x; "
+             "held 0x%x, again 0x%x", (unsigned long long)(lim / MIB), r, r2, e, r3);
+    } else skip("limits: system memory", "less than 8 GiB of memory");
+
+    if (haveChannel) {
+        int32_t c[32];
+        for (n = 0, r = 0; n < 32 && !r; ) { c[n] = channel(k3d, kc, kce, &r); if (!r) n++; }
+        for (r2 = 1, e = 0, i = n; n > 0; ) {
+            e |= in1(AGPU_CHANNEL_FREE, (uint64_t)c[--n]);
+            if (r2 == 1) { c[n] = channel(k3d, kc, kce, &r2); if (!r2) n++; }
+        }
+        step(i == 15 && r == R_NORESOURCES && !r2 && !e, "limits: channels", "%u beside this one (want 15), then 0x%x; after one was freed 0x%x, all freed 0x%x", i, r, r2, e);
+    } else skip("limits: channels", "no channel");
+    {
+        io_object_t c[64], x = 0, svc;
+        int abi;
+        svc = service(&abi, 0);
+        for (n = 0, r = 0; n < 64 && !r; ) { r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &c[n]); if (!r) n++; }
+        i = n;
+        for (e = 0, r2 = 1; n > 0; ) {
+            e |= (uint32_t)IOServiceClose(c[--n]);
+            if (r2 == 1) {              /* closing may finish a moment later */
+                for (t = 0; t < 50 && (r2 = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &x)); t++) usleep(20000);
+                if (!r2) c[n++] = x;
+            }
+        }
+        IOObjectRelease(svc);
+        step(i == 31 && r == R_NORESOURCES && !r2 && !e, "limits: connections", "%u beside this one (want 31), then 0x%x; after one was closed 0x%x, all closed 0x%x", i, r, r2, e);
+    }
+    quiet = 0;
+}
+
+/* ---- --speed ------------------------------------------------------------------------------------------------------------- */
+#ifdef SMOKE_THREADS
+#define SPEED_MS 40
+#define SPEED_REST 1000
+#define BIG (1ull << 20)                /* the model's buffers are small */
+#else
+#define SPEED_MS 1500
+#define SPEED_REST 3000000
+#define BIG (64ull << 20)
+#endif
+#define QUARTER ((uint32_t)(BIG / 4))
+#define FROM_VA 0x80000000ull           /* system memory, and two buffers in video memory */
+#define ONE_VA  0x88000000ull
+#define TWO_VA  0x90000000ull
+/* 64 MiB a push, two pushes in flight, so the card never waits for this program. In 10^6 bytes a second */
+static int speed(int32_t ch, uint32_t s)
+{
+    static const struct { const char *name; uint64_t from, to; } t[] = {
+        { "RAM to video", FROM_VA, ONE_VA }, { "video to video", ONE_VA, TWO_VA }, { "video to RAM", TWO_VA, FROM_VA },
+        { "3D clear", 0, TWO_VA }, { "RAM to video, again", FROM_VA, ONE_VA } };
+    struct bo sys, one, two;
+    uint32_t r, r2 = 0, i, k, n = 0;
+    int go = 1;
+    memset(&one, 0, sizeof one); memset(&two, 0, sizeof two);
+    r = boNew(&sys, AGPU_BO_DOMAIN_GART, BIG);
+    if (!r) r = boNew(&one, AGPU_BO_DOMAIN_VRAM, BIG);
+    if (!r) r = boNew(&two, AGPU_BO_DOMAIN_VRAM, BIG);
+    if (!r) { r = bind(AGPU_VM_BIND_OP_MAP, 0, sys.i.handle, FROM_VA, 0, BIG); n += !r; }
+    if (!r) { r = bind(AGPU_VM_BIND_OP_MAP, 0, one.i.handle, ONE_VA, 0, BIG); n += !r; }
+    if (!r) { r = bind(AGPU_VM_BIND_OP_MAP, 0, two.i.handle, TWO_VA, 0, BIG); n += !r; }
+    if (sys.cpu) fill(&sys, BIG, 77);
+    for (k = 0; !r && go && k < sizeof t / sizeof t[0]; k++) {
+        uint64_t t0, now, last, first = 0, at[2] = { 0, 0 }, done = 0, mark = 0;
+        char l[200] = "";
+        int used = 0;
+        usleep(k == 0 || k == 4 ? SPEED_REST : 1000);           /* long enough for the card to go back to its slow clocks */
+        if (k == 2) memset((void *)(uintptr_t)sys.cpu, 0, BIG);    /* the pattern has to come back from video memory */
+        t0 = last = mach_absolute_time();
+        do {
+            if (t[k].from) for (i = 0; i < 4; i++) copy(t[k].from + i * (uint64_t)QUARTER, t[k].to + i * (uint64_t)QUARTER, QUARTER);
+            else clear(t[k].to, 16384, (uint32_t)(BIG / 16384), 0, 0, 4096, (uint32_t)(BIG / 16384), 0xc1ea0000 + (uint32_t)done);
+            r = exec(ch, 0, 0, s, ++point);
+            at[0] = at[1]; at[1] = point;
+            r2 = r ? r : at[0] ? syncWait(s, at[0], 5 * SEC, 0) : 0;
+            go = !r && !r2;
+            now = mach_absolute_time();
+            if (at[0] && go) {
+                done++;
+                if (!first) first = now - t0;
+                if (now - last >= SPEED_MS * (SEC / 1000) / 6) {
+                    used += snprintf(l + used, sizeof l - (size_t)used, " %llu", (unsigned long long)((done - mark) * BIG * 1000 / (now - last)));
+                    last = now; mark = done;
+                }
+            }
+        } while (go && now - t0 < SPEED_MS * (SEC / 1000) && used < 180);
+        if (go) { r2 = syncWait(s, at[1], 5 * SEC, 0); go = !r2; done++; now = mach_absolute_time(); }
+        say("     speed: %-20s %6llu MB/s (the first push %llu us); as it went:%s", t[k].name, (unsigned long long)(done * BIG * 1000 / (now - t0)),
+            (unsigned long long)US(first), l);
+    }
+    /* the pattern went RAM - video - video - RAM */
+    step(!r && !r2 && go && sys.cpu && !wrong(&sys, BIG, 77), "speed", "0x%x 0x%x, %u of %u kinds", r, r2, k, (uint32_t)(sizeof t / sizeof t[0]));
+    if (go) {
+        for (i = 0; i < n; i++) bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, i == 0 ? FROM_VA : i == 1 ? ONE_VA : TWO_VA, 0, BIG);
+        unmap(&sys);
+        if (sys.i.handle) in1(AGPU_BO_CLOSE, sys.i.handle);
+        if (one.i.handle) in1(AGPU_BO_CLOSE, one.i.handle);
+        if (two.i.handle) in1(AGPU_BO_CLOSE, two.i.handle);
+    }
+    return go;
+}
+
 static void gpu(int more, int race, int fault)
 {
     static uint64_t lat[200];
@@ -1029,6 +1226,10 @@ static void gpu(int more, int race, int fault)
 
     if (more) go = engines(&sys, &ch, s, k3d, kc, kce, go && vidOn);
 
+    if (doLimits) limits(di.vram_size, k3d, kc, kce, chOn);
+    if (doSpeed && go && vidOn) go = speed(ch, s);
+    else if (doSpeed) skip("speed", "no working channel");
+
     if (race && go) { const uint32_t k[3] = { k3d, kc, kce }; go = races(&sys, ch, s, k); }
     else if (race) skip("race", "no working channel");
 
@@ -1081,7 +1282,7 @@ static io_object_t service(int *abi, int talk)
     for (i = 0; i < 2 && !num; i++) {
         if (!(svc = IOServiceGetMatchingService(0, IOServiceMatching(names[i])))) continue;
         num = IORegistryEntryCreateCFProperty(svc, key, 0, 0);
-        if (talk) printf("%s: %s\n", names[i], num ? "offers the GPU interface" : "there, but without the " AGPU_SERVICE_PROPERTY " property");
+        if (talk) say("%s: %s", names[i], num ? "offers the GPU interface" : "there, but without the " AGPU_SERVICE_PROPERTY " property");
         if (!num) IOObjectRelease(svc);
     }
     CFRelease(key);
@@ -1109,14 +1310,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--fault")) fault = 1;
         else if (!strcmp(argv[i], "--race")) race = 1;
         else if (!strcmp(argv[i], "--ranges")) tellRanges = 1;
+        else if (!strcmp(argv[i], "--limits")) doLimits = 1;
+        else if (!strcmp(argv[i], "--speed")) doSpeed = 1;
+        else if (!strcmp(argv[i], "--log") && i + 1 < argc) logFile = open(argv[++i], O_WRONLY | O_CREAT | O_APPEND, 0644);
         else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
         else if (!strcmp(argv[i], "--worker")) return worker();
-        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--race] [--ranges] [--console]\n"); return 2; }
+        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--limits] [--speed] [--fault] [--race] [--ranges] [--console] [--log FILE]\n"); return 2; }
     }
-    if (!(svc = service(&abi, 1))) { printf("no GPU with this interface is up\n"); return 2; }
+    if (!(svc = service(&abi, 1))) { say("no GPU with this interface is up"); return 2; }
     r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C);
     IOObjectRelease(svc);
-    if (r) { printf("IOServiceOpen: 0x%x\n", r); return 2; }
+    if (r) { say("IOServiceOpen: 0x%x", r); return 2; }
     ver = param(AGPU_PARAM_ABI_VERSION, &r); feat = param(AGPU_PARAM_FEATURES, 0);
     step(!r && abi == AGPU_ABI_MAJOR && ver >> 16 == AGPU_ABI_MAJOR, "ABI", "property %d, version %u.%u, features 0x%llx, driver %llu", abi,
          (unsigned)(ver >> 16), (unsigned)(ver & 0xffff), (unsigned long long)feat, (unsigned long long)param(AGPU_PARAM_DRIVER, 0));

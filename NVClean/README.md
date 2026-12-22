@@ -280,4 +280,23 @@ not empty: new video memory 0, freed and taken again 0 of 4194304 words
   and took again. RM clears freed video memory by default on Turing. A second number that is not 0 means that it did not, and that one program could read what another
   one left.
 
+## agpu-smoke on a card
+
+`tools/agpu-smoke.c` uses the GPU as a program does, through the user client. `tools/build_smoke.sh` builds it for macOS; `tools/run-smoke.sh` runs it from a FAT32 stick and
+keeps the results there. Put both into the stick's top folder, the script with the name `t`. On the desktop, once the display is up:
+
+    sudo sh /Volumes/NAME/t
+
+| Part | Time | What it does |
+|---|---|---|
+| `basics` | up to 90 s | memory, copies, compute, 3D clear, tiled copies, full ring, two channels, a second program |
+| `limits` | up to 60 s | shows the limits the driver worked out and compares them with the card's memory; then takes video memory, channels and connections up to their limits: one more must be refused, and work again once something is given back. System memory: 512 MiB are really taken, and a request above the limit must be refused |
+| `speed` | 20 s | copies and clears for 1.5 s each, with the speed as it goes ([docs/COPY-SPEED.md](docs/COPY-SPEED.md)) |
+| `race` | up to 60 s | frees things in one thread while others use them |
+| `fault` | up to 60 s | only when asked for (`t fault`): a bad address, which must end the channel (Xid 31) and nothing else |
+
+`t limits` runs one part alone. The output ends with `RESULT PASS` or `RESULT FAIL` and a line for each part, short enough for a photo. Everything is in `nvclean-MMDD-HHMMSS.txt` on the stick, each line
+written out before the next step starts. A part that fails or takes too long stops the parts after it, and the driver's last messages are added to the file.
+If the stick cannot be written, the results go to `/private/var/root`.
+
 See [docs/DESIGN.md](docs/DESIGN.md) for how it is put together.

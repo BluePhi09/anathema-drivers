@@ -223,6 +223,17 @@ void CFRelease(const void *) {}
 
 static IOUserClient *clients[256];      // never moves: two threads of the smoke test each have a connection
 static std::atomic<unsigned> clientCount{0};
+// as IOKit does it: a call holds a reference on its connection from start to end, and a closed connection takes no more calls
+static bool portGone[256];
+static pthread_mutex_t portLock = PTHREAD_MUTEX_INITIALIZER;
+static IOUserClient *hold(unsigned c)
+{
+    pthread_mutex_lock(&portLock);
+    IOUserClient *u = portGone[c - 1] ? nullptr : clients[c - 1];
+    if (u) u->retain();
+    pthread_mutex_unlock(&portLock);
+    return u;
+}
 struct Map { unsigned c; void *at; IOMemoryDescriptor *md; };
 static std::vector<Map> maps;           // as IOKit keeps them: with the connection's port, each with a reference on its descriptor
 static pthread_mutex_t mapsLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -248,6 +259,7 @@ int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
 }
 static void closeOnly(unsigned c)
 {
+    pthread_mutex_lock(&portLock); portGone[c - 1] = true; pthread_mutex_unlock(&portLock);
     onKernelStack("IOServiceClose", [](void *p) { IOUserClient *u = (IOUserClient *)p; u->clientClose(); u->release(); }, clients[c - 1]);
 }
 // the library's call also drops the port, and the mappings go with it
@@ -255,7 +267,8 @@ int IOServiceClose(unsigned c) { closeOnly(c); dropPort(c); return 0; }
 int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t *nout,
                         void *so, size_t *sol)
 {
-    struct A { IOUserClient *uc; uint32_t sel; IOExternalMethodArguments a; IOReturn rc; } a = { clients[c - 1], sel, {}, 0 };
+    struct A { IOUserClient *uc; uint32_t sel; IOExternalMethodArguments a; IOReturn rc; } a = { hold(c), sel, {}, 0 };
+    if (!a.uc) return kIOReturnNotAttached;
     char name[32], inl[4096];
     snprintf(name, sizeof name, "selector 0x%x", sel);
     CHECK(!sol || *sol <= 4096);
@@ -264,7 +277,7 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
     a.a.structureOutput = so; a.a.structureOutputSize = sol ? (uint32_t)*sol : 0;
     if (sil > 4096) a.a.structureInputDescriptor = IOMemoryDescriptor::forUser(si, sil);     // as IOKit passes it: not in the message
     else if (sil) { memcpy(inl, si, sil); a.a.structureInput = inl; a.a.structureInputSize = (uint32_t)sil; }
-    onKernelStack(name, [](void *p) { A *a = (A *)p; a->rc = a->uc->externalMethod(a->sel, &a->a, nullptr, nullptr, nullptr); }, &a);
+    onKernelStack(name, [](void *p) { A *a = (A *)p; a->rc = a->uc->externalMethod(a->sel, &a->a, nullptr, nullptr, nullptr); a->uc->release(); }, &a);
     if (a.a.structureInputDescriptor) a.a.structureInputDescriptor->release();
     if (sol) *sol = a.a.structureOutputSize;
     CHECK(!held);
@@ -929,7 +942,8 @@ static void edges(int)
     CHECK(!bindAt(h, VA, K4) && !unbindAt(VA, K4));
     h = (uint32_t)newBo(AGPU_BO_DOMAIN_VRAM, M);
     CHECK(h && !bindAt(h, VA, M));
-    base = glimit_used(GL_SYSTEM);
+    // the connection closed above may still be giving back its last memory
+    for (int i = 0; i < 100; i++) { if (base != glimit_used(GL_SYSTEM)) { base = glimit_used(GL_SYSTEM); i = 0; } usleep(1000); }
     glimit_set(GL_SYSTEM, base, huge);
     CHECK(unbindAt(VA + K4, K4) == (uint32_t)kIOReturnNoResources && glimit_used(GL_SYSTEM) == base);
     CHECK(bindAt(h, VA + K4, K4) == (uint32_t)kIOReturnExclusiveAccess);
@@ -980,8 +994,8 @@ int main(int argc, char **argv)
         return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
     }
     int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", *av[] = { a0, a1, a2, a3, nullptr };
-        smoke_main(4, av);
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
+        smoke_main(6, av);
         CHECK(model_interrupts > 200);
         sh[1] = smokeSteps; sh[2] = (int)least.load();
     }, 0);
