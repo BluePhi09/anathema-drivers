@@ -44,25 +44,27 @@ static SInt64 done;
 int sa_copyin(uint64_t from, void *to, unsigned n) { return copyin((user_addr_t)from, to, n); }
 int sa_copyout(const void *from, uint64_t to, unsigned n) { return copyout(from, (user_addr_t)to, n); }
 
-/* one line for a process that wasn't the last one named in its slot, and at most one line per second */
+/* names each process once (two that share a slot of pids[] take turns), at most one line per second, after 32 lines one per
+ * minute: a program can't fill the log with it */
 static void note(uint64_t rip)
 {
 	static int pids[64];
 	static uint64_t next;
-	static unsigned quiet;
+	static unsigned quiet, lines;
 	char name[33] = "";
 	int pid = proc_selfpid();
-	uint64_t now, was = next, second;
+	uint64_t now, was = next, wait;
 	if (pids[pid & 63] == pid) return;
 	clock_get_uptime(&now);
-	nanoseconds_to_absolutetime(1000000000ull, &second);
-	if (now < was || !OSCompareAndSwap64(was, now + second, (volatile UInt64 *)&next)) {
+	nanoseconds_to_absolutetime((lines < 32 ? 1 : 60) * 1000000000ull, &wait);
+	if (now < was || !OSCompareAndSwap64(was, now + wait, (volatile UInt64 *)&next)) {
 		quiet++;
 		return;
 	}
 	pids[pid & 63] = pid;
+	lines++;
 	proc_selfname(name, sizeof name);
-	printf("AnathemaSSE: %s[%d] uses misaligned SSE operands (first seen at 0x%llx), carried out (%lld so far, %u lines left out)\n",
+	printf("AnathemaSSE: %s[%d] uses misaligned SSE operands (first seen at 0x%llx), carried out (%lld so far, %u by processes not named yet)\n",
 	    name, pid, rip, (long long)done, quiet);
 }
 
