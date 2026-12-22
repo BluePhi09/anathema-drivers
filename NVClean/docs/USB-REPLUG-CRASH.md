@@ -71,7 +71,8 @@ NVClean, where present, is loaded but drives nothing.
 - The fix below was tried on a small library of its own in the same VM (one that registers a clean-up function, is closed, and then sees its thread end): crash without it, 2 of 2; "still
   mapped" and no crash with it, 2 of 2.
 - With the fix, all 19 plug-ins are still loaded after 6 swaps with both agents running.
-- **Not tested:** anything of this on the real card; a crash report from the test PC; another build of macOS.
+- On the test PC (GTX 1650, 26C5056a) the seven new plug-ins have been installed since 22 December, and swapping keyboard and mouse appears to work. The swaps weren't counted.
+- **Not tested:** a crash report from the test PC; another build of macOS.
 
 ### The virtual machine
 

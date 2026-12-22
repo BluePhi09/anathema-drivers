@@ -22,7 +22,7 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
 a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use), one boot:** `agpu-smoke`'s basics,
-limits and speed. Not run on it: `race`, `fault`, 3D beyond a clear, Vulkan.
+limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `race`, `fault`, anything longer than these tests, Metal.
 
 ## This branch: the first GPU work on Turing (21 December 2026)
 
@@ -104,7 +104,7 @@ Build `0115a4f4c01d` without the override (SHA-256 `46ada2fc…`), normal boot l
 
 **The panic** is summythq/anathema#430, with what was found. In short: for 70 ms one CPU, on which another thread of `corespotlightd` was, didn't finish an interrupt that the kernel had sent it. None of NVClean's
 threads can have been on that CPU; NVClean never switches interrupts off, handled no GPU interrupt, wrote nothing and printed nothing in the 34 s before. That is from the sources, not measured, and the cause is
-unknown. The limit (`lock_panic_timeout`) was left alone: a higher one would hide a CPU that takes no interrupts, and would slow down the report of a real deadlock. If it comes back: the whole
+unknown. The PC's BIOS is 5.17 of August 2024, and Windows shows a working TPM 2.0, so AMD's firmware TPM is probably on: it stays a suspect, no more. The limit (`lock_panic_timeout`) was left alone: a higher one would hide a CPU that takes no interrupts, and would slow down the report of a real deadlock. If it comes back: the whole
 screen as a photo, then the same line with `nvc=0`.
 
 Its yellow line said "while the NVIDIA card was starting", though the start had long finished. It now says for how many seconds the start had been over (`panic_watch_over` in `src/kext/panic.cpp`). Tested in QEMU with a
@@ -119,7 +119,7 @@ m1guelkx saw it on several boots. In QEMU it happens **without NVClean too** (4 
 pointers into every translated library behind when macOS unloads it, here the mouse plug-in `IOHIDPointerScrollFilter`.
 
 **The fix is pull request #436** (`agent/aot-keep-loaded`, from `main`): a translated library stays loaded. Its test crashes without it. With the seven HID plug-ins translated again: 0 of 4 trials in QEMU, 48 swaps; the
-installed ones on the same day: 2 of 2, both at swap 3. **Open: review and merge, and the plug-ins on m1guelkx's disk.** The files and a script that installs them, with a backup and a way back, are on the test PC only (they are made from
+installed ones on the same day: 2 of 2, both at swap 3. **On the test PC they have been installed since 22 December; swapping keyboard and mouse appears to work there (m1guelkx's words; swaps not counted).** Open: review and merge. The files and a script that installs them, with a backup and a way back, are on the test PC only (they are made from
 macOS); install, keep, undo and the automatic way back were tested in QEMU. When a plug-in is unloaded and when not, and the QEMU command line: [docs/USB-REPLUG-CRASH.md](docs/USB-REPLUG-CRASH.md).
 
 ### Why copies inside video memory are no faster than over PCIe
@@ -141,9 +141,11 @@ README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `t
 
 ### Vulkan
 
-**Ready for the card, not run there.** `tools/nvk/build.sh` builds NVK with destinal's port, `nvkprobe` and `nvkwork` for macOS on Linux, from pinned public sources and without Apple's SDK; two builds gave the same bytes.
-`tools/nvk/run.sh` runs `nvkprobe` and `nvkwork copy` from a FAT32 stick (then `next` for the other parts). In QEMU, macOS 27.3, faked TU116: the library loads, the probe passes, every submission of all seven parts is accepted; the
-faked card computes nothing, so results are untested. **Next: that script on the GTX 1650, with the normal build `0115a4f4c01d`.** Order and details: [docs/VULKAN-TU116.md](docs/VULKAN-TU116.md).
+**Vulkan works on the GTX 1650.** 22 December, one boot of `0115a4f4c01d` (lit at 7.619 s): NVK names it `NVIDIA GeForce GTX 1650 (NVK TU116)`, Vulkan 1.4.370, and `nvkprobe` and all seven parts of `nvkwork` pass, each with its
+data read back: copy 4/4, sync 5/5, fill 4/4, sparse 5/5, image 5/5, compute 5/5, draw 5/5, no wrong word and no wrong pixel. These are small tests by one program at a time. Not run: `fault`, longer loads, two programs, the conformance cases.
+
+`tools/nvk/build.sh` builds NVK with destinal's port, `nvkprobe` and `nvkwork` for macOS on Linux, from pinned public sources and without Apple's SDK; two builds gave the same bytes. `tools/nvk/run.sh` runs them from a FAT32 stick.
+Order and details: [docs/VULKAN-TU116.md](docs/VULKAN-TU116.md).
 
 ### How those two builds were tested before their boots
 

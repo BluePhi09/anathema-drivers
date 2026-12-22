@@ -8,7 +8,8 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
 | Part | State |
 |---|---|
 | NVK port: a patch for Mesa `41b693e` with a backend for `AnathemaGPU` | builds for x86_64 macOS from Linux, since 22 December repeatably with `tools/nvk/build.sh` |
-| The same port on a card | RTX 5060 Ti (GB206) in a VM, 19 December, NVClean `326bdddb99c2`: copies, semaphores, fills, sparse, images, a compute shader and a draw passed. **Never on Turing** |
+| The same port on a card | RTX 5060 Ti (GB206) in a VM, 19 December, NVClean `326bdddb99c2`: copies, semaphores, fills, sparse, images, a compute shader and a draw passed |
+| **The same port on the GTX 1650 (TU116)** | 22 December, one boot, NVClean `0115a4f4c01d`: **all of these passed** (below) |
 | `probe/nvkprobe` | loads the driver without a loader, makes an instance, lists the GPUs, makes a device |
 | `work/nvkwork` | the parts copy, sync, fill, sparse, image, compute, draw and more, each result read back and checked |
 | `test/nvktest` | NVK on Linux over the user client's real code and the model of RM. Copies and semaphores, no shaders |
@@ -18,7 +19,7 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
 ## What is missing
 
 1. ~~The user client on the card.~~ Done on 22 December: basics, limits and speed passed on the GTX 1650. Its `race` and `fault` parts have not run there.
-2. **NVK's shaders on a Turing card.** On the model, NVK runs as a Turing card since 22 December (below), but the model runs no shaders. NVK takes other paths on Turing for them:
+2. ~~NVK's shaders on a Turing card.~~ Done on 22 December. On the model, NVK runs as a Turing card since 22 December (below), but the model runs no shaders. NVK takes other paths on Turing for them:
    a different launch descriptor for compute, other tiling layouts.
 3. ~~A macOS build of NVK that others can repeat.~~ Done on 22 December: `tools/nvk/build.sh` (below).
 4. **A place on the user's disk.** `nvkprobe` and `nvkwork` need the driver library next to them. A FAT32 stick is enough: `tools/nvk/run.sh` copies them to the disk first.
@@ -65,7 +66,20 @@ TU116: it takes work and finishes it, but computes nothing.
 - `nvkwork` copy, sync, fill, sparse, image, compute, draw: every submission is accepted and finishes with result 0. Their data checks fail, as they must with this card.
 - The script saved its file, stopped after the first failure and left the desktop alone.
 
-**Not tested:** any of it on a real card with this build.
+**On the GTX 1650, 22 December, one boot**, build `0115a4f4c01d`, 1920x1080 at 144 Hz, these files (`v`, then `v next`), as root:
+
+| Part | Result |
+|---|---|
+| `nvkprobe` | pass: `NVIDIA GeForce GTX 1650 (NVK TU116)`, 10de:2188, Vulkan 1.4.370, a device |
+| copy | 4 of 4: to video memory and back, 0 wrong words |
+| sync | 5 of 5: 100 rounds with a binary semaphore in 60 ms, a timeline semaphore |
+| fill | 4 of 4 |
+| sparse | 5 of 5: a buffer bound again and again, unbound parts read 0 |
+| image | 5 of 5: into a tiled image and back, a clear, 0 wrong pixels |
+| compute | 5 of 5: 16384 invocations, the pipeline made in 2.2 ms |
+| draw | 5 of 5: two triangles of 128x96, 0 wrong pixels, the pipeline made in 1.8 ms |
+
+Making a device takes 32 to 34 ms. No Xid and no error in the driver's messages. **Not tested there:** `fault`, `big`, `burn`, `pair`, `swap`, a program without root.
 
 ## The smallest first program
 
@@ -97,8 +111,8 @@ newer is needed), and `mesa_clc` and `vtn_bindgen2` have to be built first from 
 |---|---|---|
 | 1 | GTX 1650, `run-smoke.sh` | all parts say PASS. **basics, limits, speed done, 22 December; race and fault not run** |
 | 2 | Linux, no card: `nvktest` with the model as a Turing card | copies and semaphores right, nothing left over. **Done, 22 December** |
-| 3 | GTX 1650, one boot: `run.sh` (`nvkprobe`, `nvkwork copy`) | both PASS, results on the stick. **Ready, not run yet** |
-| 4 | GTX 1650: `run.sh next` (`sync`, `fill`, `sparse`, `image`, `compute`, `draw`) | the picture is the same as lavapipe's |
+| 3 | GTX 1650, one boot: `run.sh` (`nvkprobe`, `nvkwork copy`) | both PASS, results on the stick. **Done, 22 December** |
+| 4 | GTX 1650: `run.sh next` (`sync`, `fill`, `sparse`, `image`, `compute`, `draw`) | the picture is the same as lavapipe's. **Passed, 22 December; the picture was checked by the test itself, not against lavapipe** |
 | 5 | GTX 1650: `fault` last | the program loses its device, the desktop does not notice |
 | 6 | 164 cases of Khronos' conformance tests (`cts/`) | the results the list expects |
 
