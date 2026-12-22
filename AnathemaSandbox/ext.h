@@ -211,21 +211,51 @@ static inline int anx_token_bound_ok(const struct anx_token *k, uint32_t pid, ui
     return 0;
 }
 
-/* ---- a process's extension set (§3.3) ---- */
+/* ---- a process's extension set (§3.3) ----
+ * Any process may consume extensions without end, a fork child gets its parent's, and the filters below run at every
+ * file operation, all under the process table's lock. So the set has a size limit (as on a Mac, where Apple documents
+ * that a process that keeps too many can add no more), fork children share it until one of them changes it, and every
+ * lookup goes through an index: a table by hash of (type, class, target), handle and signature, and the file
+ * extensions in path order for the questions that name no class. */
+#define ANX_EXT_MAX 4096u            /* per process */
+#define ANX_EXT_BYTES_MAX 0x200000u  /* per process, with the index */
+#define ANX_EXT_TOTAL_MAX 0x4000000u /* all processes: past it only a set below ANX_EXT_SMALL grows */
+#define ANX_EXT_SMALL 0x10000u
+enum { ANX_EL_TARGET = 0, ANX_EL_HANDLE, ANX_EL_SIG, ANX_EL_N };
+struct anx_ext;
+struct anx_elink {
+    struct anx_elink *next;
+    struct anx_ext *e;
+    uint64_t h;
+    int kind;
+};
 struct anx_ext {
-    struct anx_ext *next;
+    struct anx_elink ln[ANX_EL_N];
     uint64_t handle;
-    int refs;
+    uint32_t refs;
     int type;
     uint32_t flags; /* the token's */
     uint8_t sig[32];
     uint32_t cl, dl; /* s = class, NUL, data (a file's path folded as subject paths are), NUL */
     char s[];
 };
-struct anx_exts {
-    struct anx_ext *head;
+struct anx_eset {
+    uint32_t refs;        /* the processes that share it */
+    uint32_t n, nprefix;  /* extensions; those issued with the prefix flag */
+    uint32_t nfile, nintent; /* file extensions; those with the user intent flag */
+    uint32_t nb, npath;   /* the table's size (a power of two), room in byhandle and bypath */
     uint64_t last_handle; /* handles count up per set; 0 is never one */
+    size_t bytes;
+    struct anx_elink **b;
+    struct anx_ext **byhandle; /* n, oldest first */
+    struct anx_ext **bypath;   /* nfile, in anx_path_cmp order, equal paths oldest first */
 };
+struct anx_exts {
+    struct anx_eset *s; /* NULL: none */
+};
+static size_t anx_ext_total;                            /* the bytes of all sets */
+static uint64_t anx_ext_seed = 0x9e3779b97f4a7c1ull;    /* the kext draws one per boot (anx_ext_seed_set) */
+
 static inline const char *anx_ext_data(const struct anx_ext *e) { return e->s + e->cl + 1; }
 static inline size_t anx_ext_size(uint32_t cl, uint32_t dl) { return sizeof(struct anx_ext) + cl + dl + 2; }
 
@@ -236,128 +266,337 @@ static inline int anx_ext_eq(const char *a, uint32_t al, const char *b, uint32_t
     return 1;
 }
 
+/* The table's hash: a polynomial over the bytes modulo 2^61 - 1 at a point nobody outside the kernel knows, so that a
+ * process cannot choose paths that land in one chain; it grows byte by byte, so one pass over a subject path has the
+ * hash of each of its ancestors. */
+#define ANX_EH_P ((1ull << 61) - 1)
+static inline void anx_ext_seed_set(uint64_t r) { anx_ext_seed = r % (ANX_EH_P - 512) + 256; }
+static inline uint64_t anx_eh_add(uint64_t h, uint8_t c) {
+    unsigned __int128 v = (unsigned __int128)h * anx_ext_seed + c + 1;
+    uint64_t r = (uint64_t)(v & ANX_EH_P) + (uint64_t)(v >> 61);
+    return r >= ANX_EH_P ? r - ANX_EH_P : r;
+}
+static inline uint64_t anx_eh_class(int type, const char *cls, uint32_t cl) {
+    uint64_t h = anx_eh_add(1, (uint8_t)type);
+    for (uint32_t i = 0; i < cl; i++) h = anx_eh_add(h, (uint8_t)cls[i]);
+    return anx_eh_add(h, 0);
+}
+static inline uint64_t anx_eh_u64(uint64_t v) {
+    uint64_t h = 2;
+    for (int i = 0; i < 8; i++) h = anx_eh_add(h, (uint8_t)(v >> 8 * i));
+    return h;
+}
+/* a file extension covers what is below its path with or without '/' at the end: indexed without */
+static inline uint32_t anx_ext_trim(const char *p, uint32_t n) {
+    while (n > 1 && p[n - 1] == '/') n--;
+    return n;
+}
+static inline uint32_t anx_ext_keylen(const struct anx_ext *e) {
+    return e->type == ANX_EXT_FILE ? anx_ext_trim(anx_ext_data(e), e->dl) : e->dl;
+}
+/* path order: '/' before every other byte, so that a directory is directly followed by what is below it */
+static inline int anx_path_cmp(const char *a, uint32_t al, const char *b, uint32_t bl) {
+    for (uint32_t i = 0; i < al && i < bl; i++)
+        if (a[i] != b[i]) {
+            int x = a[i] == '/' ? 0 : 1 + (uint8_t)a[i], y = b[i] == '/' ? 0 : 1 + (uint8_t)b[i];
+            return x < y ? -1 : 1;
+        }
+    return al < bl ? -1 : al > bl;
+}
+/* the first file extension whose path is not before p (after: and not p either) */
+static inline uint32_t anx_ext_path_at(const struct anx_eset *s, const char *p, uint32_t pl, int after) {
+    uint32_t lo = 0, hi = s->nfile;
+    while (lo < hi) {
+        uint32_t m = lo + (hi - lo) / 2;
+        int c = anx_path_cmp(anx_ext_data(s->bypath[m]), s->bypath[m]->dl, p, pl);
+        if (c < 0 || (after && !c)) lo = m + 1;
+        else hi = m;
+    }
+    return lo;
+}
+
+/* all memory of a set goes through these two: NULL past the limits as well */
+static inline void *anx_eset_alloc(struct anx_eset *s, size_t n) {
+    if (n > ANX_EXT_BYTES_MAX || s->bytes + n > ANX_EXT_BYTES_MAX) return 0;
+    if (anx_ext_total + n > ANX_EXT_TOTAL_MAX && s->bytes + n > ANX_EXT_SMALL) return 0;
+    void *p = anx_mem_alloc(n);
+    if (p) s->bytes += n, anx_ext_total += n;
+    return p;
+}
+static inline void anx_eset_free(struct anx_eset *s, void *p, size_t n) {
+    if (!p) return;
+    s->bytes -= n, anx_ext_total -= n;
+    anx_mem_free(p, n);
+}
+
+static inline void anx_eset_link(struct anx_eset *s, struct anx_elink *l) {
+    struct anx_elink **at = &s->b[l->h & (s->nb - 1)];
+    l->next = *at;
+    *at = l;
+}
+static inline void anx_eset_unlink(struct anx_eset *s, struct anx_elink *l) {
+    for (struct anx_elink **at = &s->b[l->h & (s->nb - 1)]; *at; at = &(*at)->next)
+        if (*at == l) {
+            *at = l->next;
+            return;
+        }
+}
+/* room for n extensions: 0, -1 */
+static inline int anx_eset_room(struct anx_eset *s, uint32_t n) {
+    uint32_t nb = s->nb ? s->nb : 16, np = s->npath ? s->npath : 4;
+    while (nb < 2 * n) nb *= 2;
+    while (np < n) np *= 2;
+    if (np != s->npath) {
+        struct anx_ext **h = anx_eset_alloc(s, 2 * np * sizeof *h);
+        if (!h) return -1;
+        for (uint32_t i = 0; i < s->n; i++) h[i] = s->byhandle[i];
+        for (uint32_t i = 0; i < s->nfile; i++) h[np + i] = s->bypath[i];
+        anx_eset_free(s, s->byhandle, 2 * s->npath * sizeof *h);
+        s->byhandle = h, s->bypath = h + np, s->npath = np;
+    }
+    if (nb != s->nb) {
+        struct anx_elink **b = anx_eset_alloc(s, nb * sizeof *b), **old = s->b;
+        uint32_t onb = s->nb;
+        if (!b) return -1;
+        s->b = b, s->nb = nb;
+        for (uint32_t i = 0; i < s->n; i++)
+            for (int k = 0; k < ANX_EL_N; k++) anx_eset_link(s, &s->byhandle[i]->ln[k]);
+        anx_eset_free(s, old, onb * sizeof *b);
+    }
+    return 0;
+}
+/* a filled-in extension joins the set (anx_eset_room was called); its handle is above every other */
+static inline void anx_eset_put(struct anx_eset *s, struct anx_ext *e) {
+    const char *d = anx_ext_data(e);
+    uint64_t h = anx_eh_class(e->type, e->s, e->cl);
+    for (uint32_t i = 0, l = anx_ext_keylen(e); i < l; i++) h = anx_eh_add(h, (uint8_t)d[i]);
+    e->ln[ANX_EL_TARGET].h = h;
+    e->ln[ANX_EL_HANDLE].h = anx_eh_u64(e->handle);
+    h = 0;
+    for (int i = 0; i < 8; i++) h = h << 8 | e->sig[i]; /* an HMAC: as good as random */
+    e->ln[ANX_EL_SIG].h = h;
+    for (int k = 0; k < ANX_EL_N; k++) {
+        e->ln[k].e = e, e->ln[k].kind = k;
+        anx_eset_link(s, &e->ln[k]);
+    }
+    if (e->type == ANX_EXT_FILE) {
+        uint32_t at = anx_ext_path_at(s, d, e->dl, 1);
+        for (uint32_t i = s->nfile; i > at; i--) s->bypath[i] = s->bypath[i - 1];
+        s->bypath[at] = e;
+        s->nfile++;
+        s->nintent += !!(e->flags & ANX_XI_INTENT);
+    }
+    s->nprefix += !!(e->flags & ANX_XI_PREFIX);
+    s->byhandle[s->n++] = e;
+}
+static inline void anx_eset_del(struct anx_eset *s, struct anx_ext *e) {
+    for (int k = 0; k < ANX_EL_N; k++) anx_eset_unlink(s, &e->ln[k]);
+    if (e->type == ANX_EXT_FILE) {
+        uint32_t at = anx_ext_path_at(s, anx_ext_data(e), e->dl, 0);
+        while (s->bypath[at] != e) at++;
+        for (s->nfile--; at < s->nfile; at++) s->bypath[at] = s->bypath[at + 1];
+        s->nintent -= !!(e->flags & ANX_XI_INTENT);
+    }
+    s->nprefix -= !!(e->flags & ANX_XI_PREFIX);
+    uint32_t lo = 0, hi = s->n;
+    while (lo < hi) {
+        uint32_t m = lo + (hi - lo) / 2;
+        if (s->byhandle[m]->handle < e->handle) lo = m + 1;
+        else hi = m;
+    }
+    for (s->n--; lo < s->n; lo++) s->byhandle[lo] = s->byhandle[lo + 1];
+    anx_eset_free(s, e, anx_ext_size(e->cl, e->dl));
+}
+static inline void anx_eset_drop(struct anx_eset *s) {
+    if (!s || --s->refs) return;
+    for (uint32_t i = 0; i < s->n; i++) anx_eset_free(s, s->byhandle[i], anx_ext_size(s->byhandle[i]->cl, s->byhandle[i]->dl));
+    anx_eset_free(s, s->byhandle, 2 * s->npath * sizeof *s->byhandle);
+    anx_eset_free(s, s->b, s->nb * sizeof *s->b);
+    anx_ext_total -= s->bytes;
+    anx_mem_free(s, sizeof *s);
+}
+/* the process's set to change: a new one when it has none, its own copy when it shares one (same handles, same
+ * references). NULL: no memory, or past the limits (the process then keeps what it had) */
+static inline struct anx_eset *anx_ext_own(struct anx_exts *x) {
+    struct anx_eset *o = x->s, *s;
+    if (o && o->refs == 1) return o;
+    if (!(s = anx_mem_alloc(sizeof *s))) return 0;
+    s->refs = 1, s->bytes = sizeof *s;
+    anx_ext_total += s->bytes;
+    if (o) {
+        s->last_handle = o->last_handle;
+        if (o->n && anx_eset_room(s, o->n)) goto fail;
+        for (uint32_t i = 0; i < o->n; i++) {
+            const struct anx_ext *e = o->byhandle[i];
+            size_t sz = anx_ext_size(e->cl, e->dl);
+            struct anx_ext *c = anx_eset_alloc(s, sz);
+            if (!c) goto fail;
+            for (size_t k = 0; k < sz; k++) ((uint8_t *)c)[k] = ((const uint8_t *)e)[k];
+            anx_eset_put(s, c);
+        }
+        anx_eset_drop(o);
+    }
+    return x->s = s;
+fail:
+    anx_eset_drop(s);
+    return 0;
+}
+static inline int anx_ext_none(const struct anx_exts *x) { return !x->s || !x->s->n; }
+
+/* a handle that names no extension (report mode, for a token that does not check out); 0: no memory */
+static inline uint64_t anx_ext_handle(struct anx_exts *x) {
+    struct anx_eset *s = anx_ext_own(x);
+    return s ? ++s->last_handle : 0;
+}
+
 /* installs an extension; one of the same type, class, target and match kind gains a reference and keeps its handle.
- * The handle, 0 when out of memory. */
+ * The handle, 0 when out of memory or past the limits. */
 static inline uint64_t anx_ext_add(struct anx_exts *x, int type, uint32_t flags, const uint8_t sig[32], const char *cls,
                             uint32_t cl, const char *data, uint32_t dl) {
     const uint32_t kind = ANX_XI_PREFIX | ANX_XI_LITERAL;
-    for (struct anx_ext *e = x->head; e; e = e->next)
-        if (e->type == type && (e->flags & kind) == (flags & kind) && anx_ext_eq(e->s, e->cl, cls, cl) &&
-            anx_ext_eq(anx_ext_data(e), e->dl, data, dl)) {
-            e->refs++;
-            return e->handle;
+    struct anx_eset *s = anx_ext_own(x);
+    if (!s) return 0;
+    if (s->n) {
+        uint64_t h = anx_eh_class(type, cls, cl);
+        for (uint32_t i = 0, l = type == ANX_EXT_FILE ? anx_ext_trim(data, dl) : dl; i < l; i++) h = anx_eh_add(h, (uint8_t)data[i]);
+        for (struct anx_elink *l = s->b[h & (s->nb - 1)]; l; l = l->next) {
+            struct anx_ext *e = l->e;
+            if (l->h == h && l->kind == ANX_EL_TARGET && e->type == type && (e->flags & kind) == (flags & kind) &&
+                anx_ext_eq(e->s, e->cl, cls, cl) && anx_ext_eq(anx_ext_data(e), e->dl, data, dl)) {
+                if (e->refs == ~0u) return 0;
+                e->refs++;
+                return e->handle;
+            }
         }
-    struct anx_ext *e = anx_mem_alloc(anx_ext_size(cl, dl));
+    }
+    if (s->n >= ANX_EXT_MAX || anx_eset_room(s, s->n + 1)) return 0;
+    struct anx_ext *e = anx_eset_alloc(s, anx_ext_size(cl, dl));
     if (!e) return 0;
-    e->handle = ++x->last_handle;
+    e->handle = ++s->last_handle;
     e->refs = 1, e->type = type, e->flags = flags, e->cl = cl, e->dl = dl;
     for (int i = 0; i < 32; i++) e->sig[i] = sig[i];
     for (uint32_t i = 0; i < cl; i++) e->s[i] = cls[i];
     for (uint32_t i = 0; i < dl; i++) e->s[cl + 1 + i] = data[i];
-    e->next = x->head;
-    x->head = e;
+    anx_eset_put(s, e);
     return e->handle;
 }
 
-/* §3.5: drops one reference of the extension named by handle (non-zero), else by signature, else by (folded) file path;
- * *last = 1 when that was the last. 0, EINVAL (none named) or ENOENT (no such extension). */
+/* the extension named by handle (non-zero), else by signature, else by (folded) file path, the newest of several */
+static inline struct anx_ext *anx_ext_find(const struct anx_eset *s, uint64_t handle, const uint8_t *sig, const char *path, uint32_t pl) {
+    if (!s || !s->n) return 0;
+    if (!handle && !sig) {
+        uint32_t at = anx_ext_path_at(s, path, pl, 1);
+        struct anx_ext *e = at ? s->bypath[at - 1] : 0;
+        return e && anx_ext_eq(anx_ext_data(e), e->dl, path, pl) ? e : 0;
+    }
+    uint64_t h = 0;
+    if (handle) h = anx_eh_u64(handle);
+    else
+        for (int i = 0; i < 8; i++) h = h << 8 | sig[i];
+    struct anx_ext *f = 0;
+    for (struct anx_elink *l = s->b[h & (s->nb - 1)]; l; l = l->next) {
+        if (l->h != h || l->kind != (handle ? ANX_EL_HANDLE : ANX_EL_SIG)) continue;
+        int hit = 1;
+        if (handle) hit = l->e->handle == handle;
+        else
+            for (int i = 0; i < 32; i++) hit &= l->e->sig[i] == sig[i];
+        if (hit && (!f || l->e->handle > f->handle)) f = l->e;
+    }
+    return f;
+}
+
+/* §3.5: drops one reference of the extension anx_ext_find names; *last = 1 when that was the last. 0, EINVAL (none
+ * named), ENOENT (no such extension) or ENOMEM (a shared set could not be copied). */
 static inline int anx_ext_release(struct anx_exts *x, uint64_t handle, const uint8_t *sig, const char *path, uint32_t pl,
                            int *last) {
     if (last) *last = 0;
     if (!handle && !sig && !path) return 22;
-    for (struct anx_ext **at = &x->head; *at; at = &(*at)->next) {
-        struct anx_ext *e = *at;
-        int hit;
-        if (handle) hit = e->handle == handle;
-        else if (sig) {
-            hit = 1;
-            for (int i = 0; i < 32; i++) hit &= e->sig[i] == sig[i];
-        } else hit = e->type == ANX_EXT_FILE && anx_ext_eq(anx_ext_data(e), e->dl, path, pl);
-        if (!hit) continue;
-        if (--e->refs) return 0;
-        *at = e->next;
-        anx_mem_free(e, anx_ext_size(e->cl, e->dl));
-        if (last) *last = 1;
-        return 0;
-    }
-    return 2;
-}
-
-static inline void anx_ext_free_all(struct anx_exts *x) {
-    while (x->head) {
-        struct anx_ext *e = x->head;
-        x->head = e->next;
-        anx_mem_free(e, anx_ext_size(e->cl, e->dl));
-    }
-}
-
-/* a fork child gets its own copy of the parent's set (same handles); -1: no memory (dst then holds what was copied) */
-static inline int anx_ext_copy(struct anx_exts *dst, const struct anx_exts *src) {
-    struct anx_ext **tail = &dst->head;
-    while (*tail) tail = &(*tail)->next;
-    for (const struct anx_ext *e = src->head; e; e = e->next) {
-        struct anx_ext *c = anx_mem_alloc(anx_ext_size(e->cl, e->dl));
-        if (!c) return -1;
-        size_t sz = anx_ext_size(e->cl, e->dl);
-        for (size_t i = 0; i < sz; i++) ((uint8_t *)c)[i] = ((const uint8_t *)e)[i];
-        c->next = 0;
-        *tail = c, tail = &c->next;
-    }
-    if (src->last_handle > dst->last_handle) dst->last_handle = src->last_handle;
+    if (!anx_ext_find(x->s, handle, sig, path, pl)) return 2;
+    struct anx_eset *s = anx_ext_own(x);
+    if (!s) return 12;
+    struct anx_ext *e = anx_ext_find(s, handle, sig, path, pl);
+    if (--e->refs) return 0;
+    anx_eset_del(s, e);
+    if (last) *last = 1;
     return 0;
 }
 
-/* §3.4: does a file extension on path ep (el bytes) cover subject path s? Its subtree ('/' after it), itself, and the
- * atomic-save temp files beside it (".sb-" and 8 more characters after it); "/" covers everything. A literal one only
- * itself. */
-static inline int anx_ext_file_covers(const char *ep, uint32_t el, int literal, const char *s, uint32_t sl) {
-    while (el > 1 && ep[el - 1] == '/') el--;
-    if (literal) return anx_ext_eq(ep, el, s, sl);
-    if (el == 1 && ep[0] == '/') return sl > 0 && s[0] == '/';
-    if (el > sl) return 0;
-    for (uint32_t i = 0; i < el; i++)
-        if (ep[i] != s[i]) return 0;
-    if (el == sl || s[el] == '/') return 1;
-    return sl - el >= 12 && s[el] == '.' && s[el + 1] == 's' && s[el + 2] == 'b' && s[el + 3] == '-';
+static inline void anx_ext_free_all(struct anx_exts *x) {
+    anx_eset_drop(x->s);
+    x->s = 0;
 }
 
-/* filter 0x17 (extension, class cls): a file subject (path s) is tested against the class's file extensions; a name
- * subject against extensions of type `type`: exactly, or by prefix when issued with the prefix flag. No subject at all
- * (s NULL): an extension of the class that carries no target. */
-static inline int anx_ext_match(const struct anx_exts *x, const char *cls, uint32_t cl, int type, const char *s, uint32_t sl) {
-    for (const struct anx_ext *e = x->head; e; e = e->next) {
-        if (!anx_ext_eq(e->s, e->cl, cls, cl)) continue;
-        const char *d = anx_ext_data(e);
-        if (!s) {
-            if (!e->dl) return 1;
-            continue;
-        }
-        if (e->type != type) continue;
-        if (type == ANX_EXT_FILE) {
-            if (anx_ext_file_covers(d, e->dl, !!(e->flags & ANX_XI_LITERAL), s, sl)) return 1;
-        } else if ((e->flags & ANX_XI_PREFIX) ? e->dl <= sl && anx_ext_eq(d, e->dl, s, e->dl) : anx_ext_eq(d, e->dl, s, sl))
+/* a fork child has the parent's set (same handles); the first of the two that changes it gets its own copy */
+static inline void anx_ext_share(struct anx_exts *dst, const struct anx_exts *src) {
+    if (!src->s) return;
+    src->s->refs++;
+    anx_eset_drop(dst->s);
+    dst->s = src->s;
+}
+
+/* is an extension with target hash h and target t (n bytes) there that has all of `with` and none of `without`? */
+static inline int anx_ext_has(const struct anx_eset *s, uint64_t h, int type, const char *cls, uint32_t cl, const char *t,
+                              uint32_t n, uint32_t with, uint32_t without) {
+    for (const struct anx_elink *l = s->b[h & (s->nb - 1)]; l; l = l->next) {
+        const struct anx_ext *e = l->e;
+        if (l->h == h && l->kind == ANX_EL_TARGET && e->type == type && (e->flags & with) == with && !(e->flags & without) &&
+            anx_ext_eq(e->s, e->cl, cls, cl) && anx_ext_eq(anx_ext_data(e), anx_ext_keylen(e), t, n))
             return 1;
     }
     return 0;
 }
 
-/* filter 0x38 (extension-path-ancestor, spec/14 F.8): the subject path is a file extension's path or one of its
- * ancestor directories (any class) */
-static inline int anx_ext_ancestor(const struct anx_exts *x, const char *s, uint32_t sl) {
-    while (sl > 1 && s[sl - 1] == '/') sl--;
-    for (const struct anx_ext *e = x->head; e; e = e->next) {
-        if (e->type != ANX_EXT_FILE || sl > e->dl) continue;
-        const char *d = anx_ext_data(e);
-        if (!anx_ext_eq(d, sl, s, sl)) continue;
-        if (sl == e->dl || d[sl] == '/' || (sl == 1 && s[0] == '/')) return 1;
+/* §3.4: does a file extension of class cls cover subject path s? One covers its subtree ('/' after its path), itself,
+ * and the atomic-save temp files beside it (".sb-" and 8 more characters after it); "/" covers everything. A literal
+ * one only itself. */
+static inline int anx_ext_match_file(const struct anx_eset *x, const char *cls, uint32_t cl, const char *s, uint32_t sl) {
+    uint64_t h = anx_eh_class(ANX_EXT_FILE, cls, cl);
+    if (!x->nfile) return 0;
+    for (uint32_t i = 0; i < sl; i++) {
+        h = anx_eh_add(h, (uint8_t)s[i]);
+        uint32_t n = i + 1; /* the ancestor s[0..n) */
+        if (n == sl) return anx_ext_has(x, h, ANX_EXT_FILE, cls, cl, s, n, 0, 0);
+        if (s[n] == '/' || (n == 1 && s[0] == '/') ||
+            (sl - n >= 12 && s[n] == '.' && s[n + 1] == 's' && s[n + 2] == 'b' && s[n + 3] == '-'))
+            if (anx_ext_has(x, h, ANX_EXT_FILE, cls, cl, s, n, 0, ANX_XI_LITERAL)) return 1;
     }
     return 0;
 }
 
-/* any file extension carrying all of these token flags (0: any file extension) */
-static inline int anx_ext_any_file(const struct anx_exts *x, uint32_t flags) {
-    for (const struct anx_ext *e = x->head; e; e = e->next)
-        if (e->type == ANX_EXT_FILE && (e->flags & flags) == flags) return 1;
-    return 0;
+/* filter 0x17 (extension, class cls): a file subject (path s) is tested against the class's file extensions; a name
+ * subject against extensions of type `type`: exactly, or by prefix when issued with the prefix flag. No subject at all
+ * (s NULL): an extension of the class that carries no target. */
+static inline int anx_ext_match(const struct anx_exts *xs, const char *cls, uint32_t cl, int type, const char *s, uint32_t sl) {
+    const struct anx_eset *x = xs->s;
+    if (!x || !x->n) return 0;
+    if (!s) {
+        for (int t = 0; t <= ANX_EXT_GENERIC; t++)
+            if (anx_ext_has(x, anx_eh_class(t, cls, cl), t, cls, cl, "", 0, 0, 0)) return 1;
+        return 0;
+    }
+    if (type == ANX_EXT_FILE) return anx_ext_match_file(x, cls, cl, s, sl);
+    uint64_t h = anx_eh_class(type, cls, cl);
+    for (uint32_t i = 0;; i++) { /* s[0..i) */
+        if (x->nprefix && anx_ext_has(x, h, type, cls, cl, s, i, ANX_XI_PREFIX, 0)) return 1;
+        if (i == sl) return anx_ext_has(x, h, type, cls, cl, s, i, 0, ANX_XI_PREFIX);
+        h = anx_eh_add(h, (uint8_t)s[i]);
+    }
+}
+
+/* filter 0x38 (extension-path-ancestor, spec/14 F.8): the subject path is a file extension's path or one of its
+ * ancestor directories (any class) */
+static inline int anx_ext_ancestor(const struct anx_exts *x, const char *s, uint32_t sl) {
+    if (!x->s || !x->s->nfile) return 0;
+    sl = anx_ext_trim(s, sl);
+    uint32_t at = anx_ext_path_at(x->s, s, sl, 0);
+    if (at == x->s->nfile) return 0;
+    const struct anx_ext *e = x->s->bypath[at]; /* s itself, else the first one below it, if there is any */
+    const char *d = anx_ext_data(e);
+    return sl <= e->dl && anx_ext_eq(d, sl, s, sl) && (sl == e->dl || d[sl] == '/' || (sl == 1 && s[0] == '/'));
+}
+
+/* any file extension (intent: with the user intent flag) */
+static inline int anx_ext_any_file(const struct anx_exts *x, int intent) {
+    return x->s && (intent ? x->s->nintent : x->s->nfile);
 }
 #endif

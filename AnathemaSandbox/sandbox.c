@@ -225,7 +225,7 @@ static int anx_eval_on = 1;     /* ansb_eval=0: no profile is parsed or asked */
 static int anx_enforce;         /* ansb_enforce=1: denials are returned */
 static char anx_enforce_proc[20]; /* ansb_enforce_proc=NAME: ... only to processes of that name */
 static struct {
-    uint32_t profiles, parse_failed, applied, same, reinit, evals, would_deny, denied, unsure, no_path, call2;
+    uint32_t profiles, parse_failed, applied, same, reinit, evals, would_deny, denied, unsure, no_path, call2, ext_full;
 } anx_st;
 static struct anx_log anx_D; /* one entry per (process name, operation, subject): sysctl security.mac.sandbox.denies */
 #define anx_inc(f) __atomic_fetch_add(&anx_st.f, 1, __ATOMIC_RELAXED)
@@ -511,6 +511,10 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
             subj = cx->name, sl = cx->nlen;
             type = cx->name_id == 6 || cx->name_id == 7 ? ANX_EXT_MACH : cx->name_id == 0x11 || cx->name_id == 0x13 ? ANX_EXT_IOKIT : ANX_EXT_GENERIC;
         }
+        if (!anx_sb_spend(cx->work, n + (subj ? sl : 0))) { /* the lookup reads the subject once */
+            *unsure |= ANX_UNSURE_WORK;
+            return ANX_FERR(ENOMEM);
+        }
         lck_mtx_lock(anx_Pl);
         struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(cx->p));
         int m = e ? anx_ext_match(&e->ext, s, n, type, subj, sl) : 0;
@@ -526,7 +530,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         lck_mtx_lock(anx_Pl);
         struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(cx->p));
         int m = !e ? 0 : id == 0x38 ? anx_ext_ancestor(&e->ext, cx->path, cx->plen)
-                   : anx_ext_any_file(&e->ext, id == 0x44 ? ANX_XI_INTENT : 0) ? -1 : 0;
+                   : anx_ext_any_file(&e->ext, id == 0x44) ? -1 : 0;
         lck_mtx_unlock(anx_Pl);
         return m;
     }
@@ -1375,7 +1379,8 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
         e = 0;
         lck_mtx_lock(anx_Pl);
         x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
-        h = x ? ++x->ext.last_handle : 1;
+        h = x ? anx_ext_handle(&x->ext) : 0;
+        if (!h) h = 1;
         lck_mtx_unlock(anx_Pl);
         goto out;
     }
@@ -1420,7 +1425,7 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
     x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
     h = x ? anx_ext_add(&x->ext, k.type, k.flags, k.sig, cls, k.cl, data ? data : "", data ? dl : 0) : 0;
     lck_mtx_unlock(anx_Pl);
-    if (!h) e = ENOMEM;
+    if (!h) e = ENOMEM, anx_inc(ext_full); /* or more than a process may hold (ext.h) */
     anx_ext_note(6, who, cls, k.type, "extension_consume", data, e);
 out:
     if (e) anx_xlog("AnathemaSandbox: %d %s: extension consume failed %d\n", pid0, who, e);
@@ -1435,7 +1440,7 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
     proc_selfname(who, sizeof who);
     lck_mtx_lock(anx_Pl);
     struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
-    int has = x && x->ext.head;
+    int has = x && !anx_ext_none(&x->ext);
     lck_mtx_unlock(anx_Pl);
     if (!has) return 0; /* nothing consumed: nothing to release (as before) */
     uint8_t sig[32], *sp = 0;
@@ -1803,7 +1808,7 @@ static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
     char b[400];
     const uint32_t *v = &anx_st.profiles;
     static const char *const names[] = { "profiles", "parse_failed", "applied", "same", "reinit", "evals", "would_deny",
-                                         "denied", "unsure", "no_path", "call2" };
+                                         "denied", "unsure", "no_path", "call2", "ext_full" };
     size_t at = anx_strlcpy(b, anx_eval_on ? (anx_enforce ? "enforce" : "report") : "off", sizeof b);
     if (anx_enforce_proc[0]) {
         at = anx_cat(b, sizeof b, at, " (only ");
@@ -1918,6 +1923,9 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     anx_enforce_self = anx_eval_on && anx_enforce_self;
     /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
     read_random(anx_ext_key, sizeof anx_ext_key);
+    uint64_t seed;
+    read_random(&seed, sizeof seed);
+    anx_ext_seed_set(seed);
     lck_grp_t *g = lck_grp_alloc_init("AnathemaSandbox", LCK_GRP_ATTR_NULL);
     anx_Pl = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
     for (int i = 0; i < ANX_WS_BIG; i++) anx_Wl[i] = lck_mtx_alloc_init(g, LCK_ATTR_NULL);

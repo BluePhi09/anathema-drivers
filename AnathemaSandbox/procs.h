@@ -34,7 +34,7 @@ struct anx_proc {
     struct anx_ctr *ctr; /* NULL: no container */
     struct anx_prof *prof; /* the profile it runs (call 0), NULL: none evaluated */
     uint8_t sbx;           /* it has a sandbox: call 0 or 1, or a sandboxed parent */
-    struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): its own copy after a fork, kept over exec */
+    struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): shared after a fork until one changes, kept over exec */
     /* the exec's "Sandbox" attribute for an app-sandboxed process (spec/17 §1.3 c): the profile name and container id
      * secinitd reads with call 51. NULL: none. Not inherited by a fork child; the next exec with an attribute replaces it. */
     char *sa_name, *sa_ctr;
@@ -205,7 +205,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
         t->with_prof++;
     }
     c->sbx |= p->sbx;
-    if (!c->ext.head && anx_ext_copy(&c->ext, &p->ext)) return -1;
+    if (!c->ext.s) anx_ext_share(&c->ext, &p->ext);
     return 0;
 }
 

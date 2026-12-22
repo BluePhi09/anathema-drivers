@@ -47,7 +47,164 @@ static uint64_t consume(struct anx_exts *x, const char *t, size_t n, uint32_t pi
 }
 #define FM(x, cls, s) anx_ext_match(x, cls, strlen(cls), ANX_EXT_FILE, s, strlen(s))
 
+/* the set as a plain list, the way the filters are written down (spec/14 §3.3-3.5): what the index must answer */
+struct lm { int on, type; uint32_t flags, refs, cl, dl; uint64_t handle; uint8_t sig[32]; char cls[8], d[40]; };
+static struct lm L[4096];
+static int ln;
+static uint64_t llast;
+static int kind_eq(uint32_t a, uint32_t b) { return !((a ^ b) & (ANX_XI_PREFIX | ANX_XI_LITERAL)); }
+static uint64_t l_add(int type, uint32_t fl, const uint8_t *sig, const char *c, const char *d) {
+    for (int i = 0; i < ln; i++)
+        if (L[i].on && L[i].type == type && kind_eq(L[i].flags, fl) && !strcmp(L[i].cls, c) && !strcmp(L[i].d, d)) return L[i].refs++, L[i].handle;
+    struct lm *e = &L[ln++];
+    assert(ln <= 4096);
+    e->on = 1, e->type = type, e->flags = fl, e->refs = 1, e->handle = ++llast, memcpy(e->sig, sig, 32);
+    strcpy(e->cls, c), strcpy(e->d, d), e->cl = strlen(c), e->dl = strlen(d);
+    return e->handle;
+}
+static int l_release(uint64_t h, const uint8_t *sig, const char *p) {
+    for (int i = ln; i-- > 0;)
+        if (L[i].on && (h ? L[i].handle == h : sig ? !memcmp(L[i].sig, sig, 32) : L[i].type == ANX_EXT_FILE && !strcmp(L[i].d, p))) {
+            if (!--L[i].refs) L[i].on = 0;
+            return 0;
+        }
+    return 2;
+}
+static int l_covers(const char *p, int literal, const char *s) {
+    size_t el = strlen(p), sl = strlen(s);
+    while (el > 1 && p[el - 1] == '/') el--;
+    if (literal) return el == sl && !memcmp(p, s, el);
+    if (el == 1 && *p == '/') return *s == '/';
+    if (el > sl || memcmp(p, s, el)) return 0;
+    return el == sl || s[el] == '/' || (sl - el >= 12 && !memcmp(s + el, ".sb-", 4));
+}
+static int l_match(const char *c, int type, const char *s) {
+    for (int i = 0; i < ln; i++) {
+        if (!L[i].on || strcmp(L[i].cls, c)) continue;
+        if (!s) {
+            if (!L[i].dl) return 1;
+        } else if (L[i].type == type && (type == ANX_EXT_FILE ? l_covers(L[i].d, !!(L[i].flags & ANX_XI_LITERAL), s)
+                                         : L[i].flags & ANX_XI_PREFIX ? !strncmp(L[i].d, s, L[i].dl) : !strcmp(L[i].d, s)))
+            return 1;
+    }
+    return 0;
+}
+static int l_ancestor(const char *s) {
+    size_t sl = strlen(s);
+    while (sl > 1 && s[sl - 1] == '/') sl--;
+    for (int i = 0; i < ln; i++)
+        if (L[i].on && L[i].type == ANX_EXT_FILE && sl <= L[i].dl && !memcmp(L[i].d, s, sl) &&
+            (sl == L[i].dl || L[i].d[sl] == '/' || (sl == 1 && *s == '/')))
+            return 1;
+    return 0;
+}
+static void rnd_path(char *o, int file) {
+    static const char *const seg[] = { "a", "b", "a.sb-12345678", "a!", "ab", "", "b.sb-1", "a\x01" };
+    int n = rand() % 5;
+    *o = 0;
+    if (!file && rand() % 4 == 0) return;
+    if (!n && rand() % 8 == 0) strcpy(o, "/");
+    n += !n;
+    while (n--) sprintf(o + strlen(o), "%s%s", file || rand() % 2 ? "/" : ".", seg[rand() % 8]);
+    if (!*o && file) strcpy(o, "/");
+}
+static void against_the_list(void) {
+    static struct anx_exts x, held;
+    static const char *const C[] = { "r", "rw", "x" };
+    char d[80], s[80];
+    int yes = 0, no = 0, last;
+    srand(1);
+    for (int i = 0; i < 6000; i++) {
+        int type = rand() % 4, op = rand() % 10;
+        uint32_t fl = type == ANX_EXT_FILE ? (rand() % 4 ? 0 : ANX_XI_LITERAL) | (rand() % 8 ? 0 : ANX_XI_INTENT) : rand() % 3 ? 0 : ANX_XI_PREFIX;
+        const char *c = C[rand() % 3];
+        uint8_t sig[32];
+        for (int k = 0; k < 32; k++) sig[k] = (uint8_t)rand();
+        rnd_path(d, type == ANX_EXT_FILE);
+        if (i % 97 == 0) anx_ext_share(&held, &x); /* a fork child holds the set as it is: the next change copies */
+        if (i % 97 == 50) anx_ext_free_all(&held);
+        if (i % 300 == 299) anx_ext_free_all(&x), ln = 0, llast = 0; /* small sets too: a full one says yes to all */
+        if (op < 5) assert(anx_ext_add(&x, type, fl, sig, c, strlen(c), d, strlen(d)) == l_add(type, fl, sig, c, d));
+        else if (op == 5 && ln) {
+            int k = rand() % ln;
+            assert(anx_ext_release(&x, L[k].handle, 0, 0, 0, &last) == l_release(L[k].handle, 0, 0));
+        } else if (op == 6 && ln) {
+            int k = rand() % ln;
+            assert(anx_ext_release(&x, 0, L[k].sig, 0, 0, &last) == l_release(0, L[k].sig, 0));
+        } else if (op == 7) {
+            rnd_path(d, 1);
+            assert(anx_ext_release(&x, 0, 0, d, strlen(d), &last) == l_release(0, 0, d));
+        }
+        for (int k = 0; k < 6; k++) {
+            type = rand() % 4, rnd_path(s, type == ANX_EXT_FILE), c = C[rand() % 3];
+            int m = anx_ext_match(&x, c, strlen(c), type, s, strlen(s)), a = anx_ext_ancestor(&x, s, strlen(s));
+            assert(m == l_match(c, type, s) && a == l_ancestor(s));
+            assert(anx_ext_match(&x, c, strlen(c), type, 0, 0) == l_match(c, type, 0));
+            m || a ? yes++ : no++;
+        }
+        int f = 0, u = 0;
+        for (int k = 0; k < ln; k++) f |= L[k].on && !L[k].type, u |= L[k].on && !L[k].type && (L[k].flags & ANX_XI_INTENT);
+        assert(!!anx_ext_any_file(&x, 0) == f && !!anx_ext_any_file(&x, 1) == u);
+    }
+    printf("ext_test: %d questions answered as the list does, %d yes\n", yes + no, yes);
+    assert(yes > 5000 && no > 5000);
+    anx_ext_free_all(&x);
+    anx_ext_free_all(&held);
+    assert(!anx_ext_total);
+}
+#include <time.h>
+/* a process that never stops consuming, and its fork children */
+static void limits(void) {
+    static struct anx_exts x, kid[400];
+    uint8_t sig[32] = { 0 };
+    char d[1100];
+    uint32_t i;
+    uint64_t h = 1, h1 = 0;
+    for (i = 0; h; i++) {
+        memcpy(sig, &i, 4);
+        int n = sprintf(d, "/users/ada/a directory/file number %u", i);
+        h = anx_ext_add(&x, ANX_EXT_FILE, 0, sig, "r", 1, d, n);
+        if (!i) h1 = h;
+    }
+    assert(i == ANX_EXT_MAX + 1 && x.s->n == ANX_EXT_MAX);
+    /* full: what is there still answers, a second reference is fine, and a release makes room */
+    assert(anx_ext_match(&x, "r", 1, ANX_EXT_FILE, "/users/ada/a directory/file number 0/x", 38));
+    assert(anx_ext_add(&x, ANX_EXT_FILE, 0, sig, "r", 1, "/users/ada/a directory/file number 0", 36) == h1);
+    assert(!anx_ext_release(&x, h1 + 1, 0, 0, 0, 0) && anx_ext_add(&x, ANX_EXT_FILE, 0, sig, "r", 1, "/z", 2));
+    /* the lookup does not read the list: a hundred thousand questions about a long path */
+    memset(d, 'q', 1024), d[0] = '/';
+    for (int k = 2; k < 1024; k += 2) d[k] = '/';
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int k = 0; k < 100000; k++) assert(!anx_ext_match(&x, "r", 1, ANX_EXT_FILE, d, 1024));
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("ext_test: %u extensions, %zu bytes, 100000 lookups of 512 ancestors in %.2f s\n", x.s->n, x.s->bytes,
+           (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9);
+    /* fork children cost nothing until they change the set; then all of them together stay under the total */
+    size_t one = anx_ext_total;
+    int full = 0;
+    for (int k = 0; k < 400; k++) anx_ext_share(&kid[k], &x);
+    assert(anx_ext_total == one && x.s->refs == 401);
+    for (int k = 0; k < 400; k++) full += !anx_ext_add(&kid[k], ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4);
+    assert(full && anx_ext_total <= ANX_EXT_TOTAL_MAX);
+    /* past it a process with few extensions still gets its own */
+    static struct anx_exts small;
+    assert(anx_ext_add(&small, ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4) == 1);
+    /* long targets: the bytes are limited, not only the count */
+    static struct anx_exts big;
+    for (int k = 0; k < 400; k++) anx_ext_free_all(&kid[k]);
+    for (i = 0, h = 1; h; i++) {
+        memset(d, 'y', 1000), d[0] = '/', memcpy(d + 1, &(uint32_t){ i | 0x40404040 }, 4);
+        h = anx_ext_add(&big, ANX_EXT_FILE, 0, sig, "r", 1, d, 1000);
+    }
+    assert(i > 1000 && i < ANX_EXT_MAX && big.s->bytes <= ANX_EXT_BYTES_MAX);
+    anx_ext_free_all(&big), anx_ext_free_all(&small), anx_ext_free_all(&x);
+    assert(!anx_ext_total);
+}
+
 int main(void) {
+    against_the_list();
+    limits();
     /* FIPS 180-4 / RFC 4231 vectors */
     assert(sha_is("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     assert(sha_is("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
