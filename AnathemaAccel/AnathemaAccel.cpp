@@ -31,8 +31,12 @@ bool AnathemaAccel::start(IOService *provider)
 // ---- stage 2: an AGDC service for the GPU, so IOPresentment's device map finds one. The vendor hook logs
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
 #include "AGDC.h"
-bool anathemaDisplayPipesOn();
+#include "AnaScanout.h"
 #include <IOKit/graphics/IOFramebuffer.h>
+// AnathemaGA.cpp
+bool anathemaDisplayPipesOn(IOService *pci);
+bool anathemaNouveauCard(IOService *pci, uint32_t waitMs);
+bool anathemaScanoutTiming(IOService *fb, AnaScanoutTiming *t);
 
 class AnathemaAGDC : public AppleGraphicsDeviceControl {
 	OSDeclareDefaultStructors(AnathemaAGDC)
@@ -46,20 +50,26 @@ OSDefineMetaClassAndStructors(AnathemaAGDC, AppleGraphicsDeviceControl)
 
 bool AnathemaAGDC::start(IOService *provider)
 {
-	// the Zenbook's Radeon (1002:150e): only with the display path opted in, as AnathemaGA.cpp does
-	if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
-		uint32_t anametal = 0;
-		if (pci->configRead32(kIOPCIConfigVendorID) == 0x150e1002 &&
-		    (!PE_parse_boot_argn("anametal", &anametal, sizeof anametal) || anametal != 1))
-			return false;
+	// NVIDIA: only a card AnathemaNouveau drives, once all its heads exist (0x980 lists them when this start asks, and
+	// IOPresentment never asks again; gpu-cleanroom spec 19 section 8). NVClean's cards and IONDRV's: not ours.
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (pci && pci->configRead16(kIOPCIConfigVendorID) == 0x10de && !anathemaNouveauCard(provider, 60000)) {
+		IOLog("anathema-agdc: NVIDIA card on %s is not AnathemaNouveau's: no AGDC from us\n", provider->getName());
+		return false;
 	}
+	// the Zenbook's Radeon (1002:150e): only with the display path opted in, as AnathemaGA.cpp does
+	uint32_t anametal = 0;
+	if (pci && pci->configRead32(kIOPCIConfigVendorID) == 0x150e1002 &&
+	    (!PE_parse_boot_argn("anametal", &anametal, sizeof anametal) || anametal != 1))
+		return false;
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;
 }
 
-// the framebuffers on the same PCI device (IONDRVFramebuffer's one, or AnathemaFB's, one per output on virtio-gpu),
-// ordered by their AnathemaFBHead property (output 0 has none)
+// the framebuffers on the same PCI device (IONDRVFramebuffer's one, AnathemaFB's, one per output on virtio-gpu, or
+// AnathemaNouveau's, one per head), ordered by their AnathemaFBHead property (AnathemaFB's output 0 has none). The
+// order is fixed for the driver's life: a position is the stream id and the display-pipe index (spec 19 4.2).
 static uint32_t siblingFramebuffers(IOService *pci, IOService **out, uint32_t max)
 {
 	uint32_t n = 0;
@@ -89,16 +99,35 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	IOLog("anathema-agdc: attribute 0x%x in %p/%lu (first %lx) out %p/%lu\n", attribute, in, inSize,
 	      (in && inSize >= 8) ? in[0] : 0UL, out, osz);
 	uint8_t *o = (uint8_t *)out;
+	// An NVIDIA card (AnathemaNouveau's: start let no other through) gets spec 19's answers in full. virtio-gpu and Bochs
+	// keep the ones their boot tests were made with (vendor 0x8086; 0x3, 0x5 and 0x713 unsupported) until someone
+	// boots them with the full set.
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider());
+	const bool nvidia = pci && pci->configRead16(kIOPCIConfigVendorID) == 0x10de;
 	switch (attribute) {
 	case 0x1: // kAGDCVendorInfo: {u32 version; char vendor[32]; u32 id @0x24; u32 type @0x28}. type 2: no platform-ID check
 		if (!o || osz < 44) return kIOReturnBadArgument;
 		bzero(o, osz);
-		*(uint32_t *)(o + 0x0) = 1;
+		*(uint32_t *)(o + 0x0) = 1;     // never 0x10000 with type 1: CoreDisplay's "integrated Intel" (spec 19 4.1)
 		strlcpy((char *)o + 4, "Anathema", 32);
-		*(uint32_t *)(o + 0x24) = 0x8086;	// IOPresentment special-cases Intel (0x8086) and Apple (0x106b)
+		// only 0x106B (Apple) is checked by IOPresentment; any other id is just logged (spec 19 4.1)
+		*(uint32_t *)(o + 0x24) = nvidia ? 0x10de : 0x8086;
 		*(uint32_t *)(o + 0x28) = 2;
 		*outSize = 44;
 		return kIOReturnSuccess;
+	case 0x3: // GPU state flags (spec 19 4.6): get = bits 0 and 1, so AppleGPUWrangler adopts this AGDC; set (its init
+	          // flags, normally 7) accepted
+		if (!nvidia) return kIOReturnUnsupported;
+		if (o && osz >= 4) {
+			*(uint32_t *)o = 3;
+			*outSize = 4;
+		} else if (in && inSize >= 4) {
+			IOLog("anathema-agdc: GPUWrangler init flags 0x%x\n", *(uint32_t *)in);
+		}
+		return kIOReturnSuccess;
+	case 0x5:   // set, no data, from AppleGPUWrangler for an adopted AGDC (spec 19 4.7)
+	case 0x713: // SDP / HDR metadata packet (spec 19 4.5): its result is ignored; nothing to send it to yet
+		return nvidia ? kIOReturnSuccess : kIOReturnUnsupported;
 	case 0x980: { // kAGDCGPUCapability: framebuffer count @0x30, then the framebuffers from @0x3c as IOService
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
 		IOService *fbs[8];
@@ -132,7 +161,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint64_t *)(plane + 0x1c) = 1;
 			*(uint32_t *)(plane + 0x24 + 0x10) = 0x1;
 		}
-		if (q[1] == 0x02 && osz >= 0xc + 0x32c && anathemaDisplayPipesOn()) {
+		if (q[1] == 0x02 && osz >= 0xc + 0x32c && anathemaDisplayPipesOn(getProvider())) {
 			// table 0x02 is gamma (gpu-cleanroom spec 15): one linear table for plane 0 (plane mask @4), type
 			// 0x200 @0x10, values 0.0..1.0 @0x20/@0x24 (floats, as bits), 256 points @0x28. With no entry for plane
 			// 0, CoreDisplay logged "Attempting to get capabilities from plane with no gamma"; the tables it now
@@ -168,7 +197,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
 		bzero(o, 0xb0);
 		*(uint32_t *)o = id;
-		if (!anathemaDisplayPipesOn()) {    // no display pipes (std VGA, IONDRV, switches off): the id only, as before
+		if (!anathemaDisplayPipesOn(getProvider())) {    // no display pipes (std VGA, IONDRV, switches off): the id only, as before
 			*outSize = 0xb0;
 			return kIOReturnSuccess;
 		}
@@ -189,7 +218,25 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		bool havePixels = haveMode && fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &px) == kIOReturnSuccess;
 		const IODetailedTimingInformationV2 &d = t.detailedInfo.v2;
 		uint32_t w = 0, h = 0;
-		if (haveTiming) {
+		// the head's live timing from its framebuffer's contract where it has one (AnathemaNouveau), read in one go
+		// with its mode (spec 14: answered again with the current mode at every capability refresh)
+		AnaScanoutTiming st;
+		const bool haveOp = fb && anathemaScanoutTiming(fb, &st);
+		if (haveOp) {
+			w = st.width;
+			h = st.height;
+			if (st.pixelClock && w && h) {
+				*(uint64_t *)(o + 0x2c) = st.pixelClock;
+				*(uint64_t *)(o + 0x34) = st.pixelClock;
+				*(uint64_t *)(o + 0x3c) = st.pixelClock;
+				*(uint32_t *)(o + 0x48) = st.hBlank;
+				*(uint32_t *)(o + 0x4c) = st.hSyncOffset;
+				*(uint32_t *)(o + 0x50) = st.hSyncWidth;
+				*(uint32_t *)(o + 0x58) = st.vBlank;
+				*(uint32_t *)(o + 0x5c) = st.vSyncOffset;
+				*(uint32_t *)(o + 0x60) = st.vSyncWidth;
+			}
+		} else if (haveTiming) {
 			// a full timing: clock, active and blanking together, so the derived refresh is the real one
 			w = d.horizontalActive;
 			h = d.verticalActive;
@@ -215,8 +262,10 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		if (logged++ < 8)
 			IOLog("anathema-agdc: logical device %u: %s mode %d: endpoint %ux%u, %s, clock %llu Hz, blanking %u/%u\n", id,
 			      fb ? fb->getName() : "no framebuffer", (int)mode, w, h,
-			      haveTiming ? "timing" : havePixels ? "active size only" : "nothing", haveTiming ? d.pixelClock : 0ull,
-			      haveTiming ? d.horizontalBlanking : 0, haveTiming ? d.verticalBlanking : 0);
+			      haveOp ? (st.flags & kAnaTimingOnline ? "head timing" : "head timing (offline)")
+			             : haveTiming ? "timing" : havePixels ? "active size only" : "nothing",
+			      haveOp ? st.pixelClock : haveTiming ? d.pixelClock : 0ull,
+			      haveOp ? st.hBlank : haveTiming ? d.horizontalBlanking : 0, haveOp ? st.vBlank : haveTiming ? d.verticalBlanking : 0);
 		return kIOReturnSuccess;
 	}
 	default:

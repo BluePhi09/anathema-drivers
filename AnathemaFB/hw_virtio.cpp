@@ -28,12 +28,21 @@
 // sleeps on a short deadline as well, so a lost interrupt costs time, never a hang. Flushes and 2D transfers are
 // queued without waiting; setup and mode changes wait for their own command. Nothing spins a vCPU on a refresh.
 #include "virtio_gpu.h"
+#include "probe_policy.h"
 #include <pexpert/pexpert.h>
 
-bool anvgpu3dOn()
+bool anvgpu3dOn(bool offered)
 {
 	uint32_t v = 0;
-	return PE_parse_boot_argn("anvgpu3d", &v, sizeof(v)) && v == 1;
+	bool hasArg = PE_parse_boot_argn("anvgpu3d", &v, sizeof(v));
+	FB3DWay way = fb3DWay(hasArg, v, offered);
+	switch (way) {
+	case kFB3DDefault: FB_LOG("virtio: 3D on by default (the device offers VIRGL; anvgpu3d=0 turns it off)"); break;
+	case kFB3DArg: FB_LOG("virtio: 3D on (anvgpu3d=%u)", v); break;
+	case kFB3DOff: FB_LOG("virtio: 3D off by anvgpu3d=0: display only"); break;
+	case kFB3DNone: FB_LOG("virtio: the device offers no VIRGL: display only"); break;
+	}
+	return fb3DOn(way);
 }
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -707,8 +716,9 @@ static bool headAlloc(FBHW *h, uint32_t index)
 	return v->modeLock != nullptr;
 }
 
-// reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered when anvgpu3d=1.
-static bool bringUp(VGPU *g, bool want3d)
+// reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered unless anvgpu3d=0; after a
+// wake (again) only if it was taken at the first bring-up, so the decision and its log line are made once.
+static bool bringUp(VGPU *g, bool again)
 {
 	w8(g, C_STATUS, 0);
 	for (int i = 0; i < 1000 && c8(g, C_STATUS); i++) IODelay(10);
@@ -731,7 +741,8 @@ static bool bringUp(VGPU *g, bool want3d)
 	// test only: number the flips' fences past 2^32, which older GL devices leave unanswered (vgPipeDone's time limit)
 	uint32_t lost = 0;
 	g->testLostFence = PE_parse_boot_argn("anfb_lostfence", &lost, sizeof lost) && lost == 1;
-	g->virgl = want3d && (f0 & (1u << F_VIRGL));
+	bool offered = f0 & (1u << F_VIRGL);
+	g->virgl = again ? g->virgl && offered : anvgpu3dOn(offered);
 	g->indirect = f0 & (1u << F_INDIRECT_DESC);
 	g->ctxInit = g->virgl && (f0 & (1u << F_CONTEXT_INIT));
 	uint32_t take = (g->edid ? (1u << F_EDID) : 0) | (g->blob ? (1u << F_BLOB) : 0) |
@@ -777,7 +788,7 @@ bool virtioProbe(FBHW *h)
 	g->wakeLock = IOLockAlloc();
 	if (!g->lock || !g->wakeLock) return false;
 	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
-	if (!bringUp(g, anvgpu3dOn())) return false;
+	if (!bringUp(g, false)) return false;
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
 	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
 	if (!displayInfo(g)) return false;
@@ -1206,6 +1217,10 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return kIOReturnBadArgument;
 	if (g->asleep) return kIOReturnNotReady;
+	VScanout tw = {};
+	const int twin = vgTwinLookup(g, f, &tw);
+	// the pages do not hold the picture: the last one stays on the screen until the display server has written them
+	if (twin == TWIN_STALE || (g->flipsOff && twin == TWIN_SHOW)) { f.seq = 0; return kIOReturnSuccess; }
 	if (g->flipsOff || !(g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown))) return kIOReturnUnsupported;
 	IOLockLock(v->modeLock);
 	IOReturn rc = kIOReturnUnsupported;
@@ -1216,7 +1231,9 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 	s.stride = f.stride;
 	bool refused = false, guestBlob = false;
 	bool fits = !g->scanoutOwner[index] && f.w == v->modeW && f.h == v->modeH;
-	bool found = fits && vgPipeLookup(g, f, &s);
+	const bool useTwin = fits && twin == TWIN_SHOW;
+	if (useTwin) { s.res = tw.res; s.offset = tw.offset; s.stride = tw.stride; }
+	bool found = useTwin || (fits && vgPipeLookup(g, f, &s));
 	if (fits && !found) found = guestBlob = vgSurfaceBlob(g, f, &s);     // the surface's own pages, in place
 	if (found) {
 		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
@@ -1235,6 +1252,10 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 				f.seq = seq;
 				v->pipeShown = true;
 				v->pipeAt = mach_absolute_time();
+			} else if (rc == kIOReturnUnsupported && useTwin) {
+				vgTwinRefused(g, f.sid);
+				f.seq = 0;
+				rc = kIOReturnSuccess;           // nothing new shown: the pages are stale
 			} else if (rc == kIOReturnUnsupported && guestBlob) {
 				vgSurfaceBlobRefused(g, s.res);
 			} else if (rc == kIOReturnUnsupported) {
@@ -1266,6 +1287,21 @@ void vgPipeRelease(VGPU *g, uint32_t index)
 	}
 	IOLockUnlock(v->modeLock);
 	if (was) refreshHead(g, v);
+}
+
+void virtioServer(FBHW *h, const void *task)
+{
+	if (!h->virt) return;
+	VGPU *g = (VGPU *)h->virt;
+	IOLockLock(g->lock);
+	g->busy.reset();      // a new server: the old one's marks mean nothing
+	g->server = task;
+	IOLockUnlock(g->lock);
+}
+
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark)
+{
+	return h->virt && vgSurfaceBusy((VGPU *)h->virt, sid, mark);
 }
 
 IOReturn virtioPipeShow(FBHW *h, void *frame)
@@ -1547,7 +1583,7 @@ bool virtioWake(FBHW *h)
 		g->generation++;
 		vg3dDeviceLost(g);
 		IOLockUnlock(g->lock);
-		ok = bringUp(g, g->virgl);
+		ok = bringUp(g, true);
 		if (ok && g->virgl) vg3dDeviceUp(g);
 		g->asleep = !ok;
 	}
