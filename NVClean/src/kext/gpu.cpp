@@ -272,6 +272,7 @@ void NVCleanGPU::interrupt(OSObject *owner, IOInterruptEventSource *src, int)
 {
     static const uint32_t kStormLimit = 2000;
     NVCleanGPU *g = (NVCleanGPU *)owner;
+    mk_stack_probe("interrupt");
     int ours = nvc_gpu_interrupt();
     uint64_t now = mk_now_ns();
     if (ours) g->irqOurs++; else { g->irqNotOurs++; g->irqWindowNotOurs++; }
@@ -311,7 +312,9 @@ void NVCleanGPU::thread(void *arg)
     uint64_t t0 = mk_now_ns();
     bool ok = false;
     // the record across resets needs the Data volume; the boot screen shows meanwhile
-    if (persist_open(30000) != 0) {
+    const int opened = persist_open(30000);
+    mk_stack_report("state file");     // the Data volume's open and read on this thread
+    if (opened != 0) {
         mk_console("nvclean: the card did not finish starting in the last boots: not starting it this time. "
                    "Boot with nvc_force=1 to try again, or delete /private/var/db/nvclean.state.");
     } else if (!g->desc.bars_ok) {

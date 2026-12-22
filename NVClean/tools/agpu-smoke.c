@@ -54,6 +54,7 @@ extern kern_return_t mach_vm_deallocate(mach_port_t task, uint64_t address, uint
 #define kCFStringEncodingUTF8 0x08000100u
 #define kCFNumberSInt32Type 3
 #define kIOMapAnywhere 1u
+#define kIOMapUnique 0x400u     /* IOTypes.h: a mapping of its own, not one another thread of this task already has */
 
 #define R_NODEVICE   0xe00002c0u
 #define R_BADARG     0xe00002c2u
@@ -730,7 +731,9 @@ static void *raceUser(void *p)
             break;
         case 11:
             at = len = 0;
-            if (!IOConnectMapMemory64(r->c, x, mach_task_self(), &at, &len, kIOMapAnywhere)) {
+            /* unique: two threads mapping the same buffer would otherwise get one shared mapping, and the first unmap
+             * takes it from under the other (SIGSEGV in the program on the 5060 Ti, land4-race) */
+            if (!IOConnectMapMemory64(r->c, x, mach_task_self(), &at, &len, kIOMapAnywhere | kIOMapUnique)) {
                 volatile uint32_t *q = (volatile uint32_t *)(uintptr_t)at;
                 q[word] = i; q[len / 4 - 1 - word] = i;
                 e = q[word] != i;          /* the pages are this program's for as long as it has them mapped */

@@ -286,6 +286,7 @@ static void threadMain(void *p, wait_result_t)
 {
     ThreadStart s = *(ThreadStart *)p;
     IOFree(p, sizeof(ThreadStart));
+    mk_stack_probe("thread");       // our threads are watched from their start
     s.fn(s.arg);
     thread_terminate(current_thread());
 }
@@ -346,7 +347,7 @@ struct StackRec {
     uint32_t nbt;
     void *bt[20];
 };
-const int kStackRecs = 48;
+const int kStackRecs = 128;
 StackRec stackRec[kStackRecs];
 uint32_t stackSize;                     // 0: not watching
 }
@@ -383,6 +384,9 @@ static void stackScan(StackRec *r)
     const volatile uint64_t *p = (const volatile uint64_t *)((r->base + 256 + 7) & ~(uintptr_t)7), *end;
     uintptr_t sp;
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+    // a thread that blocked with a continuation may run on another stack now: that one is filled, the old one not read
+    uint32_t left = (uint32_t)OSKernelStackRemaining();
+    if (sp - left != r->base) { stackFill(r, sp, left); return; }
     end = (const volatile uint64_t *)(sp - 512);
     while (p < end && *p == 0xA5A5A5A5A5A5A5A5ULL) p++;
     uint32_t u = stackSize - (uint32_t)((uintptr_t)p - r->base);
@@ -397,13 +401,14 @@ __attribute__((noinline)) void mk_stack_probe(const char *where)
     uint32_t left = (uint32_t)OSKernelStackRemaining();
     if (left >= stackSize) return;
     uint32_t used = stackSize - left;
-    if (used < 3072) return;            // shallow callers would only take the slots
     uint64_t tid = thread_tid(current_thread());
     StackRec *r = stackRecOf(tid, true);
     if (!r) return;
     if (!r->base) { stackFill(r, sp, left); r->calls = 0; }
     else if ((++r->calls & 255) == 0) stackScan(r);
-    if (used < r->used + 128) return;
+    if (used < 3072 || used < r->used + 128) return;     // shallow points take no backtrace
+    // past three quarters of the stack: said at once on the console (serial), before an overflow takes the log along
+    if (used > stackSize / 4 * 3 && r->used <= stackSize / 4 * 3) printf("nvclean: stack: thread %llu %u of %u bytes in %s\n", (unsigned long long)tid, used, stackSize, where);
     r->where = where;
     r->nbt = OSBacktrace(r->bt, 20);
     r->used = used;
