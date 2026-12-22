@@ -22,7 +22,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
 #include "probe_policy.h"
-#include "../AnathemaAccel/AnaScanout.h"
+#include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
 static_assert(offsetof(VPipeFrame, seq) == offsetof(AnaScanoutFrame, seq) && sizeof(VPipeFrame) <= sizeof(AnaScanoutFrame),
@@ -135,7 +135,7 @@ public:
 	bool isConsoleDevice() override;
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 
-	// the display pipe's contract (../AnathemaAccel/AnaScanout.h); the "AnathemaFB*" platform functions run the same code
+	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
 	static const AnaScanoutOps scanoutOps;
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);

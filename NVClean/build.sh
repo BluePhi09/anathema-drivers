@@ -63,6 +63,9 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" "-I$HERE/
    -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$HERE=nvclean")
 # MacKernelSDK has no i386/trap.h: the fix for its trap macro (an LLVM clang need) applies only where the header exists
 [ -f "$S/i386/trap.h" ] && F+=(-include "$HERE/build/xnu_trap.h")
+# AnathemaFB keeps a copy of the display pipe's contract (the stick builds its folder alone): the two must not drift
+cmp -s "$HERE/../AnathemaAccel/AnaScanout.h" "$HERE/../AnathemaFB/AnaScanout.h" ||
+	{ echo "AnathemaFB/AnaScanout.h differs from AnathemaAccel/AnaScanout.h: copy it over" >&2; exit 1; }
 # the build's identity in the record: unfinished starts are counted per build (a hash of the sources)
 BID=$(cd "$HERE" && find src build build.sh ../AnathemaAccel/AnaScanout.h -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
