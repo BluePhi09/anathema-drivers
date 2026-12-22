@@ -98,7 +98,7 @@ held while EXEC uses it, and three more faults found by reading. The GPU test in
 **a boot with it shows that nothing else broke, not that the user client works on Turing.**
 
 - **Host:** all five checks, clientcheck also with the sanitizers, as Turing and as Blackwell. `agpu-smoke` runs in it through the real user client, 52 steps with the
-  new `--race`. The tests were also run against the driver from before: channel, binding hole, rings and chains of transfers and mapping while closing fail there. Each limit, the access rule and
+  new `--race`. The tests were also run against the driver from before: channel, binding hole, rings and chains of transfers fail there, and mapping while closing in 5 of 12 runs (a race; 0 of 12 now). Each limit, the access rule and
   the accounting were taken out one at a time, and the test for it failed each time. The report on a wait that timed out was already safe against `CHANNEL_FREE`.
 - **QEMU, a faked card behind the real user client in the real kernel** (private variant, called from kernel threads, because no program can be added to the test volume):
   two boots, 220 checks each, all passed: who may open (WindowServer's real task and user), each limit for one program and in total, a buffer that is closed while mapped, transfer chains
