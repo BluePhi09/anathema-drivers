@@ -109,11 +109,13 @@ README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `t
 
 - **Host:** all five checks, clientcheck also with the sanitizers, as Turing and as Blackwell, 58 smoke steps, 60 repeats. A rare failure of clientcheck itself was found on the way: its stand-in for
   IOKit freed a connection that a call was still using. IOKit holds a reference during a call; now the stand-in does too (18 of 32 provoked runs failed before, 0 of 32 after). The driver was not at fault.
-- **QEMU, macOS 27.3, a private variant with a faked card: the first real program on this driver's user client in macOS.** From a FAT32 stick, which mounts by itself, and from the disk. Every step passes up to the first
+- **QEMU, macOS 27.3, a private variant with a faked card: a real program on this branch's user client in macOS for the first time.** From a FAT32 stick, which mounts by itself, and from the disk. Every step passes up to the first
   one that needs a GPU to do something (`EXEC value`), then the limits: 3072 / 3584 MiB of video memory for a 4096 MiB card (512 MiB always left over), 2047 / 4094 MiB of system memory of 8189, 16 channels, 32
   connections, each reached, refused beyond, and given back. **`speed`, `race`, `fault` and the engines have not run in macOS**, only on the host.
 - **QEMU, the script:** all parts passing, a part that hangs (killed after its time), a stick that cannot be written, no GPU. All parts passing and the hang with a stand-in program.
-- **Card:** nothing yet.
+- **Card:** nothing yet. The next boot is `0115a4f4c01d` without the override (SHA-256 `46ada2fc…`), the normal boot line, and `run-smoke.sh` by hand. The staged program, made with
+  `tools/build_smoke.sh` from commit `d546d7f`: SHA-256 `04169774ec2d5232124a594bd6633b0b9e19c6e245e89bdb30552305ff2da030`. The test PC has two working USB ports, so the files go to its disk first
+  (`/Users/Shared`), and keyboard and mouse back in before the test.
 
 ### Vulkan
 
