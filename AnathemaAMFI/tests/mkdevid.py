@@ -174,11 +174,12 @@ def xml_ents(keys):
 
 
 def superblob(chain, signer, skey, team=TEAM, ents=(), two_cds=False, use_alt=False, v1=True, v2=True, tamper_cd=False,
-              tamper_sig=False, digest="sha256", empty_cms=False, ident="net.summyt.anathema.devidtest", xml_extra=()):
+              tamper_sig=False, digest="sha256", empty_cms=False, ident="net.summyt.anathema.devidtest", xml_extra=(),
+              xml_raw=None):
     slots = []
     special = {}
     if ents:
-        xe, de = blob(0xFADE7171, xml_ents(list(ents) + list(xml_extra))), blob(0xFADE7172, der_ents(ents))
+        xe, de = blob(0xFADE7171, xml_raw or xml_ents(list(ents) + list(xml_extra))), blob(0xFADE7172, der_ents(ents))
         special = {5: xe, 7: de}
         slots += [(5, xe), (7, de)]
     cd0 = codedirectory(ident, team, 1 if two_cds else 2, special)
@@ -455,6 +456,14 @@ def main():
         ("mas_private", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
          "ENT_PLATFORM", 0, 0, TEAM),
     ]
+    # a platform-only key only in the XML blob, written the ways a plist parser reads it and a tag scan did not: white
+    # space inside the tag, a character reference, a comment holding markup
+    head = b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n'
+    for nm, body in [("xml_key_tag_space", b"<key >com.apple.private.tcc.allow</key ><true/>"),
+                     ("xml_key_char_ref", b"<key>com.apple.&#112;rivate.tcc.allow</key><true/>"),
+                     ("xml_key_in_comments", b"<!-- x><array> --><key>com.apple.private.tcc.allow</key><true/><!-- x></array> -->")]:
+        cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres,
+                               xml_raw=head + body + b"\n</dict>\n</plist>\n"), "ENT_PLATFORM", 0, 0, TEAM))
     with open(os.path.join(OUT, "cases.txt"), "w") as f:
         for nm, kw, st, cat, add, team in cases:
             if kw.get("signer") is None:

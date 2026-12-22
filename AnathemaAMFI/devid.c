@@ -871,32 +871,19 @@ static int ents_der(struct ents *s, const u8 *d, size_t n) {
     return 0;
 }
 
-/* XML entitlements: the keys of the top-level <dict> (nested dicts and arrays are skipped by depth) */
-static int ents_xml(struct ents *s, const u8 *x, size_t n) {
-    size_t i = 0;
-    int depth = 0, seen = 0;
-    while (i < n) {
-        size_t j;
-        if (x[i] != '<') { i++; continue; }
-        for (j = i; j < n && x[j] != '>'; j++) {}
-        if (j == n) return -1;
-        if (is(x + i, j + 1 - i, "<dict>") || is(x + i, j + 1 - i, "<array>")) depth++, seen = 1;
-        else if (is(x + i, j + 1 - i, "<dict/>") && depth == 0) seen = 1;
-        else if (is(x + i, j + 1 - i, "</dict>") || is(x + i, j + 1 - i, "</array>")) {
-            if (--depth < 0) return -1;
-        } else if (is(x + i, j + 1 - i, "<key>")) {
-            size_t ks = j + 1, ke = ks, m;
-            while (ke < n && x[ke] != '<') ke++;
-            if (ke + 6 > n || !eq(x + ke, 6, (const u8 *)"</key>", 6)) return -1;
-            if (depth == 1) {
-                for (m = ke + 6; m < n && (x[m] == ' ' || x[m] == '\n' || x[m] == '\t' || x[m] == '\r'); m++) {}
-                ent_key(s, x + ks, ke - ks, m + 7 <= n && eq(x + m, 7, (const u8 *)"<true/>", 7));
-            }
-            j = ke + 5;
-        }
-        i = j + 1;
+/* XML entitlements: the keys of the top-level <dict>, read by the same plist parser as the profile check (comments,
+ * white space inside tags and character references in keys are what CoreFoundation reads too: a scan that missed
+ * them let a key it could not see go unjudged) */
+static int xml_plist(struct ptree *t, const u8 *d, size_t n);
+static int ents_xml(struct ents *s, struct ptree *t, const u8 *x, size_t n) {
+    int r = xml_plist(t, x, n), k;
+    if (r < 0 || t->v[r].type != PV_DICT) return -1;
+    for (k = t->v[r].child; k >= 0; k = t->v[t->v[k].next].next) {
+        int v = t->v[k].next;
+        if (v < 0) return -1;
+        ent_key(s, t->v[k].s, t->v[k].n, t->v[v].type == PV_TRUE);
     }
-    return depth == 0 && seen ? 0 : -1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------ property lists */
@@ -1655,7 +1642,7 @@ int anx_devid_check_profile(const u8 *sb, size_t len, const u8 *cd, const struct
         const u8 *x = sb_slot(sb, len, CSSLOT_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, &n);
         if (x && ents_der(&ents, x + 8, n - 8)) return fin(out, ANX_DV_ENT_FORMAT);
         x = sb_slot(sb, len, CSSLOT_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, &n);
-        if (x && ents_xml(&ents, x + 8, n - 8)) return fin(out, ANX_DV_ENT_FORMAT);
+        if (x && ents_xml(&ents, &w->cxml, x + 8, n - 8)) return fin(out, ANX_DV_ENT_FORMAT);
     }
     s = out->kind == ANX_DEVID_APP_STORE ? ents.worst_mas : ents.worst_dev;
     /* Developer ID: platform-only keys no profile allows, so a Mac refuses the exec (spec 15, 2 and 3) */
