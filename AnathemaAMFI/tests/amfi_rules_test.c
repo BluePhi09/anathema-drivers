@@ -129,6 +129,14 @@ static void entitlements(void)
 		CHECK(anx_ent_object(P(p), kb[i], &out) == 1, "%s object", kb[i]);
 	}
 	CHECK(anx_ent_bool(P(p), "com.apple.keystoreish") == 0, "only the key bag families");
+	/* without the mark (damaged list, an update onto an install without one) nobody holds the key bag's keys: an
+	 * ad-hoc program could otherwise unlock or replace bags through AppleKeyStore */
+	anx_rules_platform_mark = 0;
+	for (int i = 0; i < 2; i++)
+		CHECK(anx_ent_bool(P(p), kb[i]) == 1 && anx_ent_bool(P(plat), kb[i]) == 1 && anx_ent_object(P(p), kb[i], &out) == 1,
+		      "%s without the mark", kb[i]);
+	CHECK(anx_ent_bool(P(p), "com.apple.keystoreish") == 0, "without the mark: only the key bag families");
+	anx_rules_platform_mark = 1;
 	done(p);
 	done(plat);
 

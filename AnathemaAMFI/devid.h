@@ -134,6 +134,9 @@ size_t anx_devid_work_size(void);
 /* 1 when the superblob of `len` bytes at `sb` has a CMS blob of content in slot 0x10000, else 0 (cheap; nothing else
  * needs checking without one). */
 int anx_devid_has_cms(const uint8_t *sb, size_t len);
+/* 1 if the signature's CMS names an Apple certificate extension (OID 1.2.840.113635.100.*): what could be Developer ID
+ * or App Store code. Needs no memory, for deciding what to do when the full check cannot run. */
+int anx_devid_cms_names_apple(const uint8_t *sb, size_t len);
 
 /* Checks the signature: `sb` the superblob (`len` bytes), `cd` the CodeDirectory the kernel uses (inside sb), `roots`
  * the anchors, `work` anx_devid_work_size() bytes. Fills `out`; returns out->status. kind is set only when the chain is

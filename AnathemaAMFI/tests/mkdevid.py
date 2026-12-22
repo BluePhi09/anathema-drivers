@@ -464,6 +464,17 @@ def main():
                      ("xml_key_in_comments", b"<!-- x><array> --><key>com.apple.private.tcc.allow</key><true/><!-- x></array> -->")]:
         cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres,
                                xml_raw=head + body + b"\n</dict>\n</plist>\n"), "ENT_PLATFORM", 0, 0, TEAM))
+    # XML entitlements as other signers write them: a byte order mark, a bare dict without <plist>, the integer limits
+    plain = xml_ents(unres)
+    bare = plain[plain.index(b"<dict>"):plain.rindex(b"</dict>") + 7]
+    for nm, raw, st, cat, add in [("xml_bom", b"\xef\xbb\xbf" + plain, "OK", 6, S), ("xml_bare_dict", bare, "OK", 6, S),
+                                  ("xml_bare_dict_private", bare.replace(b"<dict>", b"<dict><key>com.apple.private.tcc.allow</key><true/>"),
+                                   "ENT_PLATFORM", 0, 0),
+                                  ("xml_int64_min", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>-9223372036854775808</integer>"),
+                                   "ENT_PROFILE", 0, 0),
+                                  ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
+                                   "ENT_FORMAT", 0, 0)]:
+        cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
     with open(os.path.join(OUT, "cases.txt"), "w") as f:
         for nm, kw, st, cat, add, team in cases:
             if kw.get("signer") is None:

@@ -66,7 +66,7 @@ static uint8_t *table(const uint8_t (*h)[20], uint32_t n, size_t *len) {
     return b;
 }
 
-static void hexs(const uint8_t *d, size_t n, char *o) { for (size_t i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", d[i]); }
+static void hexs(const uint8_t *d, size_t n, char *o) { for (size_t i = 0; i < n; i++) snprintf(o + 2 * i, 3, "%02x", d[i]); }
 
 static void test_sha256(void) {
     uint8_t d[32];

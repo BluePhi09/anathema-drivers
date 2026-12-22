@@ -735,6 +735,15 @@ int anx_devid_has_cms(const u8 *sb, size_t len) {
     return sb && sb_slot(sb, len, CSSLOT_SIGNATURESLOT, CSMAGIC_BLOBWRAPPER, &n) && n > 8;
 }
 
+int anx_devid_cms_names_apple(const u8 *sb, size_t len) {
+    size_t n;
+    const u8 *c = sb ? sb_slot(sb, len, CSSLOT_SIGNATURESLOT, CSMAGIC_BLOBWRAPPER, &n) : 0;
+    if (!c || n <= 8) return 0;
+    for (const u8 *p = c + 8, *e = c + n; (size_t)(e - p) > sizeof OID_APPLE; p++)
+        if (p[0] == 0x06 && p[1] > sizeof OID_APPLE && eq(p + 2, sizeof OID_APPLE, OID_APPLE, sizeof OID_APPLE)) return 1;
+    return 0;
+}
+
 /* hash type of a CodeDirectory (cs_blobs.h CS_HASHTYPE_*) -> ANX_H_* and the digest length it keeps */
 static int cd_hash(const u8 *cd, size_t *keep) {
     switch (cd[37]) {
@@ -1101,19 +1110,29 @@ static int xval(struct xp *x, int depth) {
             if (s[k] < '0' || s[k] > '9') return -1;
             m = m * 10 + (u64)(s[k] - '0');
         }
-        x->t->v[v].i = neg ? -(int64_t)m : (int64_t)m;
+        /* outside int64 is refused; INT64_MIN is made without negating a value that has no positive form */
+        if (m > (neg ? 0x8000000000000000ull : 0x7fffffffffffffffull)) return -1;
+        x->t->v[v].i = neg ? -(int64_t)(m - 1) - 1 : (int64_t)m;
     }
     return v;
 }
 /* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed */
 static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
-    struct xp x = {d, d + n, t};
+    struct xp x = {d, d + n, t}, root;
     const u8 *nm;
     size_t nl;
     int kind, v;
     t->nv = 0, t->na = 0;
-    if (xtag(&x, &nm, &nl, &kind) || kind != 0 || !is(nm, nl, "plist") || (v = xval(&x, 0)) < 0) return -1;
-    if (xtag(&x, &nm, &nl, &kind) || kind != 1 || !is(nm, nl, "plist") || xskip(&x)) return -1;
+    /* a UTF-8 byte order mark, and a root value without the <plist> element, are read as the kernel's and Security's
+     * parsers read them: left out, a Developer ID program signed that way was not verified at all */
+    if (n >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf) x.p += 3;
+    root = x;
+    if (xtag(&x, &nm, &nl, &kind)) return -1;
+    if (kind == 0 && is(nm, nl, "plist")) {
+        if ((v = xval(&x, 0)) < 0) return -1;
+        if (xtag(&x, &nm, &nl, &kind) || kind != 1 || !is(nm, nl, "plist") || xskip(&x)) return -1;
+    } else if (x = root, (v = xval(&x, 0)) < 0 || xskip(&x))
+        return -1;
     while (x.p < x.end && (!*x.p || xws(*x.p))) x.p++;
     return x.p == x.end ? v : -1;
 }

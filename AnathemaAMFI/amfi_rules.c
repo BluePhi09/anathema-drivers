@@ -128,27 +128,37 @@ static const char gated[] =
 	/* security */
 	/* reserved storage, raw devices, containers, kext and nvram management (storage.*, container-manager, ...) */
 	"com.apple.private.security.\0"
-	/* key bag */
-	/* AppleKeyStore's user client gates (lock/unlock, keybag create/load, its configuration): unlock or replace the
-	 * keys that protect every user's data */
+	"";
+
+/* key bag: AppleKeyStore's user client gates (lock/unlock, keybag create/load, its configuration) unlock or replace the
+ * keys that protect every user's data. Gated like the table above with the mark; without it no process can be told
+ * apart as platform, so nobody holds them (main, before the key bag, never answered them for anyone either). */
+static const char keybag[] =
 	"com.apple.keystore.\0"
 	"com.apple.applekeystore.\0"
 	"";
+
+static int in_families(const char *t, const char *key)
+{
+	for (const char *g = t; *g;) {
+		const char *k = key;
+		while (*g && *g == *k)
+			g++, k++;
+		if (!*g)
+			return 1;
+		while (*g++)
+			;
+	}
+	return 0;
+}
 
 /* a gated key asked about a process that is not platform code: not held, whatever its signature says */
 static int withheld(struct proc *proc, const char *key)
 {
 	if (!anx_rules_platform_mark)
-		return 0;
-	for (const char *g = gated; *g;) {
-		const char *k = key;
-		while (*g && *g == *k)
-			g++, k++;
-		if (!*g)
-			return !proc || !csproc_get_platform_binary(proc);
-		while (*g++)
-			;
-	}
+		return in_families(keybag, key);
+	if (in_families(gated, key) || in_families(keybag, key))
+		return !proc || !csproc_get_platform_binary(proc);
 	return 0;
 }
 

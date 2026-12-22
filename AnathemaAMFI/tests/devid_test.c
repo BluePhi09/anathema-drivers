@@ -132,7 +132,7 @@ static int profile_cases(const char *dir, const struct anx_roots *roots, void *w
 
 static void hex_is(const unsigned char *h, size_t n, const char *want, const char *what) {
     char got[257];
-    for (size_t i = 0; i < n; i++) sprintf(got + 2 * i, "%02x", h[i]);
+    for (size_t i = 0; i < n; i++) snprintf(got + 2 * i, 3, "%02x", h[i]);
     CHECK(!strcmp(got, want), "%s: %s", what, got);
 }
 
@@ -199,7 +199,18 @@ int main(int argc, char **argv) {
         if (want == ANX_DV_OK) CHECK(!strcmp(r.team, team), "%s: team '%s'", name, r.team);
         CHECK(r.signer_type == (cat == 4 ? 6u : 0u), "%s: signer type %u", name, r.signer_type);
         CHECK(anx_devid_has_cms(sb, n) == (want != ANX_DV_NO_CMS), "%s: has_cms", name);
-        if (want != ANX_DV_OK && want >= ANX_DV_ENT_FORMAT) CHECK(r.key[0], "%s: no key named", name);
+        if (want != ANX_DV_OK && want > ANX_DV_ENT_FORMAT) CHECK(r.key[0], "%s: no key named", name);
+        /* what the exec hook refuses when it has no memory for the check: Apple extensions named in the CMS */
+        if (want == ANX_DV_NO_CMS) CHECK(!anx_devid_cms_names_apple(sb, n), "%s: names apple without a cms", name);
+        if (want == ANX_DV_OK) {
+            unsigned char *c = malloc(n);
+            memcpy(c, sb, n);
+            CHECK(anx_devid_cms_names_apple(c, n), "%s: apple extensions not seen", name);
+            for (size_t i = 0; i + 7 <= n; i++)
+                if (!memcmp(c + i, "\x2a\x86\x48\x86\xf7\x63\x64", 7)) c[i + 6] = 0x65;
+            CHECK(!anx_devid_cms_names_apple(c, n), "%s: no apple extension left, still seen", name);
+            free(c);
+        }
         /* the same signature with no roots never verifies */
         if (want == ANX_DV_OK) {
             got = anx_devid_check(sb, n, sb + cd_at, &none, work, &r);
