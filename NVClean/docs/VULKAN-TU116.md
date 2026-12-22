@@ -1,13 +1,13 @@
 # Vulkan on TU116 (GTX 1650): what there is, what is missing, the first program
 
 Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's user client. The port is destinal's, branch `agent/nvk-darwin` (`17e725d`), folder
-`tools/m27/nvk`. That folder isn't on this branch: use it from there.
+`tools/m27/nvk`. That folder isn't on this branch; `tools/nvk/build.sh` fetches it.
 
 ## What exists
 
 | Part | State |
 |---|---|
-| NVK port: a patch for Mesa `41b693e` with a backend for `AnathemaGPU` | builds for x86_64 macOS from Linux |
+| NVK port: a patch for Mesa `41b693e` with a backend for `AnathemaGPU` | builds for x86_64 macOS from Linux, since 22 December repeatably with `tools/nvk/build.sh` |
 | The same port on a card | RTX 5060 Ti (GB206) in a VM, 19 December, NVClean `326bdddb99c2`: copies, semaphores, fills, sparse, images, a compute shader and a draw passed. **Never on Turing** |
 | `probe/nvkprobe` | loads the driver without a loader, makes an instance, lists the GPUs, makes a device |
 | `work/nvkwork` | the parts copy, sync, fill, sparse, image, compute, draw and more, each result read back and checked |
@@ -20,13 +20,52 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
 1. ~~The user client on the card.~~ Done on 22 December: basics, limits and speed passed on the GTX 1650. Its `race` and `fault` parts have not run there.
 2. **NVK's shaders on a Turing card.** On the model, NVK runs as a Turing card since 22 December (below), but the model runs no shaders. NVK takes other paths on Turing for them:
    a different launch descriptor for compute, other tiling layouts.
-3. **A macOS build of NVK that others can repeat.** The scripts expect a work folder with Apple's SDK and a Rust standard library for macOS. Neither can be in the
-   repository. Until that is solved, the library has to come from destinal's build.
-4. **A place on the user's disk.** `nvkprobe` and `nvkwork` need the driver library next to them. A FAT32 stick is enough, if they are copied to the disk first, as `run-smoke.sh` does.
+3. ~~A macOS build of NVK that others can repeat.~~ Done on 22 December: `tools/nvk/build.sh` (below).
+4. **A place on the user's disk.** `nvkprobe` and `nvkwork` need the driver library next to them. A FAT32 stick is enough: `tools/nvk/run.sh` copies them to the disk first.
 5. **Who may use it.** The interface opens for root and WindowServer only. The first programs run with `sudo`. For ordinary programs, `nvc_gpuclient=1` lets the user at the machine in; it is
    meant for tests.
 6. **Showing a picture.** There is no window support: `VK_EXT_headless_surface` presents into memory. For Metal and WindowServer more is needed (IOSurface import exists in the interface).
    That comes after the parts below.
+
+## The macOS build
+
+    tools/nvk/build.sh DIR
+
+makes `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` for x86_64 macOS 13 and later, on Linux, without Apple's SDK. Everything it fetches is pinned by commit, checksum or version, and stays in DIR
+(about 3 GB; the first run took 7 minutes on four cores). The list of Debian packages is on top of the script.
+
+| Needed for macOS | Where it comes from |
+|---|---|
+| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `17e725d6` |
+| C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases |
+| C++ headers | LLVM's, from the same archive, with a configuration of our own |
+| IOKit and CoreFoundation | `tools/nvk/sdk`: own headers with the 19 names the port uses, written from the public documentation |
+| Rust's library for macOS | Rust 1.100.1, from rustup |
+
+The script stops if the library imports a name that no library of macOS is known to have (Mesa's own entry points excepted: they are weak, and null when nothing implements them), or if the name of the
+build folder is in the result.
+
+**Repeatable:** two builds in different folders, one of them from nothing, gave the same bytes on 22 December (Debian 13, clang 19):
+
+    d2243134706b272a3a2f645ff8be4ed5aac799409bd62d1295207ba8b603c22c  libvulkan_nouveau.dylib
+    a1a04847dad8cfaf8924ffb63ed22a290ef63bf223bf14aea2b4fe2ece9435b7  nvkprobe
+    cba71a120279ce67dddfcc06b9835a324724f76805cff162a635e0b7684a3fbe  nvkwork
+
+**Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
+
+    sudo sh /Volumes/NAME/v          nvkprobe, then nvkwork copy
+    sudo sh /Volumes/NAME/v next     then sync, fill, sparse, image, compute, draw
+
+It writes every step to a file on the stick before the step runs, gives each part 60 s, and stops at the first that fails. `fault` runs only when asked for by name.
+
+**Tested in QEMU, 22 December:** macOS 27.3 (26C5056a), these files, from a FAT32 stick, over the real user client in the real kernel, with a private variant of NVClean whose card is faked as a
+TU116: it takes work and finishes it, but computes nothing.
+
+- `nvkprobe` passes: the library loads, finds the GPU as `NVIDIA GeForce GTX 1650`, Vulkan 1.4.370, and makes a device.
+- `nvkwork` copy, sync, fill, sparse, image, compute, draw: every submission is accepted and finishes with result 0. Their data checks fail, as they must with this card.
+- The script saved its file, stopped after the first failure and left the desktop alone.
+
+**Not tested:** any of it on a real card with this build.
 
 ## The smallest first program
 
@@ -58,8 +97,8 @@ newer is needed), and `mesa_clc` and `vtn_bindgen2` have to be built first from 
 |---|---|---|
 | 1 | GTX 1650, `run-smoke.sh` | all parts say PASS. **basics, limits, speed done, 22 December; race and fault not run** |
 | 2 | Linux, no card: `nvktest` with the model as a Turing card | copies and semaphores right, nothing left over. **Done, 22 December** |
-| 3 | GTX 1650, one boot: `nvkprobe`, `nvkwork copy`, `sync`, `fill` | as step 1, results on the stick |
-| 4 | GTX 1650: `sparse`, `image`, `compute`, `draw` | the picture is the same as lavapipe's |
+| 3 | GTX 1650, one boot: `run.sh` (`nvkprobe`, `nvkwork copy`) | both PASS, results on the stick. **Ready, not run yet** |
+| 4 | GTX 1650: `run.sh next` (`sync`, `fill`, `sparse`, `image`, `compute`, `draw`) | the picture is the same as lavapipe's |
 | 5 | GTX 1650: `fault` last | the program loses its device, the desktop does not notice |
 | 6 | 164 cases of Khronos' conformance tests (`cts/`) | the results the list expects |
 

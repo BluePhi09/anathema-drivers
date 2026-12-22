@@ -63,3 +63,12 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 | Video memory comes in pages of 2 MiB from 2 MiB on, else of 64 KiB, when no page size is asked for | `kernel/gpu/mem_mgr/mem_mgr.c:1870` (`memmgrDeterminePageSize_IMPL`) |
 | Freed video memory is cleared by default on TU116 | `src/nvidia/generated/g_mem_mgr_nvoc.c:343-353` (`bScrubOnFreeEnabled`); switched off only in the cases of `kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c:1395` |
 | The compute program and its launch descriptor (QMD 2.2 for 0xC5C0) | made by Mesa's compiler, `tools/agpu-shader-gen.c`; every set bit compared with Mesa's `src/nouveau/headers/nvidia/classes/clc5c0qmd.h` |
+
+## The macOS build of NVK (`tools/nvk`)
+
+| What | Source |
+|---|---|
+| `sdk/IOKit`, `sdk/CoreFoundation`: names, types, constants | Apple's public developer documentation and open source IOKit headers; only what the port calls, written here |
+| `sdk/c++/__config_site` | the options LLVM documents for libc++ |
+| macOS's C headers and the names in libSystem | not in the repository: fetched by checksum from Zig 0.17.1, which takes them from Apple's open source releases |
+| NVK, `nvkprobe`, `nvkwork` | not in the repository's branch: Mesa by commit, the port from `agent/nvk-darwin` |

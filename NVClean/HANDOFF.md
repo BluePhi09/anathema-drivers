@@ -102,14 +102,25 @@ Build `0115a4f4c01d` without the override (SHA-256 `46ada2fc…`), normal boot l
    70 ms), value 0x00010000, `@locks.c`, pid 643 `corespotlightd`, CPU 6, in `task_restartable_ranges_synchronize`. The driver had been up since 6.8 s; its last line was `rm control 0x730288` at 8.498 s.
 2. **Second boot, the same file and line: fine.** `agpu-smoke` as root: basics 46 of 46, limits 44 of 44, speed 38 of 38. `race` and `fault` not run.
 
+**The panic** is summythq/anathema#430, with what was found. In short: for 70 ms one CPU, on which another thread of `corespotlightd` was, didn't finish an interrupt that the kernel had sent it. None of NVClean's
+threads can have been on that CPU; NVClean never switches interrupts off, handled no GPU interrupt, wrote nothing and printed nothing in the 34 s before. That is from the sources, not measured, and the cause is
+unknown. The limit (`lock_panic_timeout`) was left alone: a higher one would hide a CPU that takes no interrupts, and would slow down the report of a real deadlock. If it comes back: the whole
+screen as a photo, then the same line with `nvc=0`.
+
+Its yellow line said "while the NVIDIA card was starting", though the start had long finished. It now says for how many seconds the start had been over (`panic_watch_over` in `src/kext/panic.cpp`). Tested in QEMU with a
+faked card, a panic during the start and one 20 s after it (that text was read from video memory: the faked start has no surface it could show on). Not in a build for the card yet.
+
 Limits and speeds: README, "agpu-smoke on a card". The copies start at 3055 MB/s and reach 13380 between RAM and card, 49368 inside video memory: the 2570 MB/s of the GPU test were
 the clocks of an idle card ([docs/COPY-SPEED.md](docs/COPY-SPEED.md)).
 
 ### Back at the login screen after swapping keyboard and mouse: found, not NVClean's
 
 m1guelkx saw it on several boots. In QEMU it happens **without NVClean too** (4 of 4 trials). WindowServer dies first: Anathema's translation runtime (`tools/m27/aot/rt/aot_rt.c`) leaves two
-pointers into every translated library behind when macOS unloads it, here the mouse plug-in. With both taken out: 48 swaps, no crash. **Open: the fix belongs in the translator, which `main` owns, and
-the seven HID plug-ins have to be translated again.** Cause, proposed change, tests, and why no crash reports were written: [docs/USB-REPLUG-CRASH.md](docs/USB-REPLUG-CRASH.md).
+pointers into every translated library behind when macOS unloads it, here the mouse plug-in `IOHIDPointerScrollFilter`.
+
+**The fix is pull request #436** (`agent/aot-keep-loaded`, from `main`): a translated library stays loaded. Its test crashes without it. With the seven HID plug-ins translated again: 0 of 4 trials in QEMU, 48 swaps; the
+installed ones on the same day: 2 of 2, both at swap 3. **Open: review and merge, and the plug-ins on m1guelkx's disk.** The files and a script that installs them, with a backup and a way back, are on the test PC only (they are made from
+macOS); install, keep, undo and the automatic way back were tested in QEMU. When a plug-in is unloaded and when not, and the QEMU command line: [docs/USB-REPLUG-CRASH.md](docs/USB-REPLUG-CRASH.md).
 
 ### Why copies inside video memory are no faster than over PCIe
 
@@ -130,8 +141,9 @@ README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `t
 
 ### Vulkan
 
-[docs/VULKAN-TU116.md](docs/VULKAN-TU116.md): what destinal's `agent/nvk-darwin` has, what is missing for TU116, and the first program. NVK runs on this branch's user client over the model as a TU116
-(host only; the model runs no shaders).
+**Ready for the card, not run there.** `tools/nvk/build.sh` builds NVK with destinal's port, `nvkprobe` and `nvkwork` for macOS on Linux, from pinned public sources and without Apple's SDK; two builds gave the same bytes.
+`tools/nvk/run.sh` runs `nvkprobe` and `nvkwork copy` from a FAT32 stick (then `next` for the other parts). In QEMU, macOS 27.3, faked TU116: the library loads, the probe passes, every submission of all seven parts is accepted; the
+faked card computes nothing, so results are untested. **Next: that script on the GTX 1650, with the normal build `0115a4f4c01d`.** Order and details: [docs/VULKAN-TU116.md](docs/VULKAN-TU116.md).
 
 ### How those two builds were tested before their boots
 
@@ -408,9 +420,8 @@ Each of these cost at least one boot, so check them first if you see something s
 **Needs no NVIDIA card to start**
 
 6. Add NVClean to `anathema-core` as described above, off by default.
-7. Design the user-space interface: an `IOUserClient` on `NVCleanGPU` for memory, channels, submission and waits. Agree on
-   it with whoever ports NVK and with destinal's AnathemaMetal work before writing it.
-8. Port NVK (Mesa's Vulkan driver) to build on macOS against that interface. Metal would sit on top of Vulkan.
+7. Vulkan: the interface and NVK's port exist ("Vulkan" above). Next are its first run on a Turing card, then a loader and a place on
+   the disk for the driver, then showing pictures. Metal would sit on top of Vulkan.
 
 **Don't publish an accelerator until a Metal driver stands behind it.** WindowServer aborts at start if the framebuffer
 claims one and Metal can't create a device.

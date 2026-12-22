@@ -210,8 +210,9 @@ had: that boot has no line, and an unfinished one is not counted. A damaged line
 the last 100 boots.
 
 A panic during the start draws its text on the boot screen (and on the new surface once there is one) and waits
-`nvc_panicwait` seconds. Two yellow lines on top say what state the card's BAR1 was in; below them are the stage and the last
-lines of the trace. Its backtrace names this
+`nvc_panicwait` seconds. So does a panic in the two minutes after the start, while the record is still open. Two yellow lines are on
+top: the first says whether the card was still starting or for how long it had been done, the second what state its BAR1 was in.
+Below them are the stage and the last lines of the trace. Its backtrace names this
 driver's functions by offset (`net.summyt.anathema.nvclean + N`); `tools/whereis.py <NVClean binary> N` names them.
 
 ## The GPU test
@@ -283,6 +284,9 @@ not empty: new video memory 0, freed and taken again 0 of 4194304 words
   one left.
 
 ## agpu-smoke on a card
+
+`tools/nvk/build.sh` builds NVK, Mesa's Vulkan driver, for macOS on Linux, and `tools/nvk/run.sh` runs its first tests from a FAT32 stick
+([docs/VULKAN-TU116.md](docs/VULKAN-TU116.md)). It has not run on a Turing card yet.
 
 `tools/agpu-smoke.c` uses the GPU as a program does, through the user client. `tools/build_smoke.sh` builds it for macOS; `tools/run-smoke.sh` runs it from a FAT32 stick and
 keeps the results there. Put both into the stick's top folder, the script with the name `t`. On the desktop, once the display is up:
