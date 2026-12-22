@@ -10,6 +10,7 @@
 #include "../trustcache.h"
 
 static int fails;
+static void be32_put(unsigned char *p, unsigned v) { p[0] = v >> 24, p[1] = v >> 16, p[2] = v >> 8, p[3] = v; }
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static unsigned char *slurp(const char *dir, const char *name, size_t *n) {
@@ -161,6 +162,23 @@ int main(int argc, char **argv) {
         anx_sha512_family(m, sizeof m, h, 0);
         hex_is(h, 8, "c01d080efd492776", "sha512 of 112 a");
     }
+
+    /* superblobs whose own length field says less than their 12-byte header, in buffers of exactly their size (with the
+     * sanitizers, a slot table read past the end fails the run): none has a CMS slot, none verifies */
+    for (size_t sz = 12; sz <= 44; sz += 4)
+        for (unsigned bl = 0; bl < 12; bl++)
+            for (unsigned ci = 0; ci < 4; ci++) {
+                static const unsigned counts[] = { 1, 2, 0x1000, 0x1fffffffu };
+                unsigned cnt = counts[ci];
+                unsigned char *b = malloc(sz);
+                memset(b, 0, sz);
+                be32_put(b, 0xfade0cc0u), be32_put(b + 4, bl), be32_put(b + 8, cnt);
+                /* a slot table entry, where one fits: the CMS slot at offset 0 */
+                if (sz >= 20) be32_put(b + 12, 0x10000u), be32_put(b + 16, 0);
+                CHECK(!anx_devid_has_cms(b, sz), "superblob length %u in %zu bytes: has a CMS", bl, sz);
+                CHECK(anx_devid_check(b, sz, b, &roots, work, &r) != ANX_DV_OK, "superblob length %u verifies", bl);
+                free(b);
+            }
 
     CHECK(anx_roots_load(&roots, rootsder, rn) == 1, "roots: %d", roots.count);
     CHECK(anx_roots_load(&none, rootsder, rn - 1) == -1 && none.count == 0, "a cut root loads");

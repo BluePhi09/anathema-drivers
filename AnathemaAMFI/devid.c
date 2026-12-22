@@ -713,6 +713,8 @@ static const u8 *sb_slot(const u8 *sb, size_t len, u32 slot, u32 magic, size_t *
     *n = 0;
     if (len < 12 || be32(sb) != CSMAGIC_EMBEDDED_SIGNATURE || be32(sb + 4) > len) return 0;
     len = be32(sb + 4);
+    /* the blob's own length is checked again: under 12, len - 12 below wraps and the slot table is read past the end */
+    if (len < 12) return 0;
     count = be32(sb + 8);
     if (count > (len - 12) / 8) return 0;
     for (i = 0; i < count; i++) {
