@@ -150,7 +150,7 @@ static int withheld(struct proc *proc, const char *key)
 
 int anx_ent_bool(struct proc *proc, const char *key)
 {
-	u64 n;
+	u64 n = 0;
 	const u8 *x = key && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
 	const u8 *v = x ? find(x, x + n, key) : 0;
 	return !(v && at(v, x + n, "true"));
@@ -159,7 +159,7 @@ int anx_ent_bool(struct proc *proc, const char *key)
 /* a string equal to value, or an array that has it */
 int anx_ent_string(struct proc *proc, const char *key, const char *value)
 {
-	u64 n;
+	u64 n = 0;
 	const u8 *x = key && value && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
 	const u8 *v = x ? find(x, x + n, key) : 0, *e = x + n;
 	if (!v)
@@ -179,7 +179,7 @@ int anx_ent_object(struct proc *proc, const char *key, void **out)
 	if (!out)
 		return 1;
 	*out = 0;
-	u64 n;
+	u64 n = 0;
 	const u8 *x = key && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
 	if (!x || !find(x, x + n, key))
 		return 1;
