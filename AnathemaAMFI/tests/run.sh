@@ -10,18 +10,22 @@ ${CC:-cc} -Wall -Werror -Wno-unused-function -I"$T" -o "$T/t" "$H/quarantine_tes
 "$T/t"
 cc=${CC:-cc}
 flags="-std=c11 -O1 -g -Wall -Wextra -Werror"
-if ! $cc $flags -fsanitize=address,undefined -o "$T/tc" "$H/trustcache_test.c" "$H/../trustcache.c" 2>/dev/null; then
-	$cc $flags -o "$T/tc" "$H/trustcache_test.c" "$H/../trustcache.c"
-fi
+# with AddressSanitizer and UBSan where the compiler has them (Apple's clang has no -fsanitize=address for every
+# target, e.g. some macOS setups): then the build goes on without them and says so. ANX_SANITIZE=1 (CI) makes that an
+# error instead.
+build() {
+	local out=$1; shift
+	if $cc $flags -fsanitize=address,undefined -o "$out" "$@" 2>/dev/null; then return; fi
+	[ "${ANX_SANITIZE:-}" != 1 ] || { echo "tests/run.sh: $cc cannot build $(basename "$out") with the sanitizers" >&2; exit 1; }
+	echo "tests/run.sh: WARNING: $(basename "$out") built WITHOUT the sanitizers ($cc has no -fsanitize=address,undefined here)" >&2
+	$cc $flags -o "$out" "$@"
+}
+build "$T/tc" "$H/trustcache_test.c" "$H/../trustcache.c"
 "$T/tc" "$@"
 # Developer ID / App Store check (devid.c) on signatures made with our own throwaway root (mkdevid.py, needs `cryptography`)
 python3 -I "$H/mkdevid.py" "$T/devid"
-if ! $cc $flags -fsanitize=address,undefined -o "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c" 2>/dev/null; then
-	$cc $flags -o "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c"
-fi
+build "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c"
 "$T/dv" "$T/devid"
 # the AMFI interface's answers (amfi_rules.c) against a made-up kernel
-if ! $cc $flags -fsanitize=address,undefined -o "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c" 2>/dev/null; then
-	$cc $flags -o "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
-fi
+build "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
 "$T/ar"
