@@ -94,9 +94,9 @@ extern bool extended_research_mode_state(void);
 extern int restricted_execution_mode_state(void);
 extern int vnode_getfromfd(vfs_context_t ctx, int fd, struct vnode **vpp);
 extern void read_random(void *buffer, unsigned int numBytes);
-extern boolean_t IOVnodeHasEntitlement(struct vnode *vnode, int64_t off, const char *entitlement);
-extern boolean_t IOVnodeIsEntitlementPresentWithAnyValue(struct vnode *vnode, int64_t off, const char *entitlement);
-extern char *IOVnodeGetEntitlement(struct vnode *vnode, int64_t offset, const char *entitlement);
+struct cs_blob;
+extern struct cs_blob *csvnode_get_blob(struct vnode *vp, off_t offset);
+extern int csblob_get_entitlements(struct cs_blob *csblob, void **out_start, size_t *out_length);
 extern int copyoutstr(const void *from, user_addr_t to, size_t maxlen, size_t *lencopied);
 
 /* struct mac_policy_conf, the part every xnu has had since 10.5 (as AnathemaAMFI's policy.c) */
@@ -708,11 +708,11 @@ static void anx_exec_line(struct proc *p, struct vnode *vp, const struct anx_spa
     anx_scopy(an, sizeof an, a ? a->name : "", a ? a->nlen : 0);
     anx_scopy(ac, sizeof ac, a ? a->ctr : "", a ? a->clen : 0);
     anx_scopy(pn, sizeof pn, name ? name : "", name ? nlen : 0);
-    printf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s, app-sandbox %d, platform %d -> %s%s\n",
-           proc_pid(p), tail, an, ac, pn, ent ? " (entitlement)" : "", app, plat, what,
+    printf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
+           proc_pid(p), tail, an, ac, pn, ent ? " (" : "", ent ? ent : "", ent ? ")" : "", app, plat, what,
            e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
-    kprintf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s, app-sandbox %d, platform %d -> %s%s\n",
-            proc_pid(p), tail, an, ac, pn, ent ? " (entitlement)" : "", app, plat, what,
+    kprintf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
+            proc_pid(p), tail, an, ac, pn, ent ? " (" : "", ent ? ent : "", ent ? ")" : "", app, plat, what,
             e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
 }
 
@@ -739,16 +739,24 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     }
     struct anx_exec_in in = { 0 };
     in.sa = &a;
-    const char *ename = anx_ent_prof_macos;
-    char *ent = IOVnodeGetEntitlement(vp, off, ename);
-    if (!ent && !(in.ent_bad = !!IOVnodeIsEntitlementPresentWithAnyValue(vp, off, ename))) {
+    /* the new image's XML entitlements, from its code signature (calls.h anx_xml_ent says why not the task's) */
+    struct cs_blob *csb = vp ? csvnode_get_blob(vp, off) : 0;
+    void *eb = 0;
+    size_t elen = 0;
+    const char *x = 0, *ev = 0;
+    uint32_t evl = 0;
+    if (csb && !csblob_get_entitlements(csb, &eb, &elen) && eb && elen > 8) x = (const char *)eb + 8, elen -= 8;
+    else elen = 0;
+    const char *ename = anx_ent_prof_macos, *ent = 0;
+    int t = x ? anx_xml_ent(x, elen, ename, &ev, &evl) : ANX_XE_ABSENT;
+    if (t == ANX_XE_ABSENT) {
         ename = anx_ent_prof;
-        ent = IOVnodeGetEntitlement(vp, off, ename);
-        if (!ent) in.ent_bad = !!IOVnodeIsEntitlementPresentWithAnyValue(vp, off, ename);
+        t = x ? anx_xml_ent(x, elen, ename, &ev, &evl) : ANX_XE_ABSENT;
     }
-    in.ent_name = ent;
-    in.app_sandbox = !!IOVnodeHasEntitlement(vp, off, "com.apple.security.app-sandbox");
-    in.no_sandbox = !!IOVnodeHasEntitlement(vp, off, "com.apple.private.security.no-sandbox");
+    if (t == ANX_XE_STRING) in.ent_name = ent = ev, in.ent_len = evl;
+    else if (t != ANX_XE_ABSENT) in.ent_bad = 1;
+    in.app_sandbox = x && anx_xml_ent(x, elen, "com.apple.security.app-sandbox", &ev, &evl) == ANX_XE_TRUE;
+    in.no_sandbox = x && anx_xml_ent(x, elen, "com.apple.private.security.no-sandbox", &ev, &evl) == ANX_XE_TRUE;
     in.platform = proc_platform(p);
     const char *name;
     uint32_t nlen;
@@ -765,9 +773,8 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     /* a built-in is recorded like call 1 (its compiled profile is Apple's and not here); its container id is not a
      * path, and call 4 answers paths, so it is not kept as the container. A runtime profile (call 59) is not kept
      * here either: nothing is applied. */
-    anx_exec_line(p, vp, &a, name, nlen, ent ? ename : 0, in.app_sandbox, in.platform,
+    anx_exec_line(p, vp, &a, name, nlen, ent ? ename : x ? 0 : "no entitlements", in.app_sandbox, in.platform,
                   e == ENOMEM ? "no memory" : in.ent_bad ? "entitlement is not a string" : anx_exec_what(d), d == ANX_SX_EINVAL);
-    if (ent) kfree_data_external(ent, strlen(ent) + 1);
     if (e) return e;
     return d == ANX_SX_EINVAL && anx_spawnattr_on ? EINVAL : 0;
 }

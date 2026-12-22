@@ -47,7 +47,9 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
 - the posix_spawn "Sandbox" attribute (spec/17 §1): xpcproxy passes it when it starts a launchd job with a sandbox
   profile or container (app extensions: "application", "plugin", an extension point's name; the container id is a
   bundle id). At exec (`cred_label_update_execve`, entered only for execs that carry it) the kext checks its layout
-  (0x450 bytes, EINVAL otherwise) and takes the profile name from the entitlement
+  (0x450 bytes, EINVAL otherwise), reads the new image's entitlements from its code signature's XML (the process
+  still answers for the old image there, and the vnode entitlement dictionary is filled only by Apple's AMFI: with
+  it every extension looked unsandboxed and was killed) and takes the profile name from the entitlement
   com.apple.private.sandbox.profile(:macos) first, then from the attribute. An app-sandboxed process (or an iOS app)
   gets nothing applied: name and container id are kept for secinitd, which reads the name with call 51 (selector 0;
   1 = container id; ENODATA when there is none) and picks its .sb. Any other process gets the built-in of that name

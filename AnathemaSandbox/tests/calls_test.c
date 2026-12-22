@@ -106,10 +106,27 @@ int main(void) {
         /* the entitlement comes first (a built-in there wins over an unknown attribute name); not a string: EINVAL */
         memcpy(b + 0x10, "application", 11), b[8] = 11;
         assert(!anx_spawnattr_parse(b, ANX_SA_LEN, &a) && anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
-        in.ent_name = "com.apple.sandboxd";
+        in.ent_name = "com.apple.sandboxd", in.ent_len = 18;
         assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_BUILTIN && nl == 18);
         in.ent_name = 0, in.ent_bad = 1;
         assert(anx_exec_decide(&in, &n, &nl) == ANX_SX_EINVAL);
+        /* the new image's entitlements come from its signature's XML (the vnode dictionary is Apple AMFI's) */
+        static const char ents[] = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n"
+                                   "\t<key>com.apple.security.app-sandbox</key>\n\t<true/>\n"
+                                   "\t<key>com.apple.security.app-sandbox.x</key><false/>\n"
+                                   "\t<key>com.apple.private.sandbox.profile</key>\t<string>com.apple.sandboxd</string>\n"
+                                   "\t<key>com.apple.private.sandbox.profile:macos</key><array/>\n"
+                                   "\t<key>e</key><string/>\n</dict></plist>";
+        const char *v;
+        uint32_t vl;
+        unsigned long el = sizeof ents - 1;
+        assert(anx_xml_ent(ents, el, "com.apple.security.app-sandbox", &v, &vl) == ANX_XE_TRUE);
+        assert(anx_xml_ent(ents, el, "com.apple.security.app-sandbox.x", &v, &vl) == ANX_XE_FALSE);
+        assert(anx_xml_ent(ents, el, "com.apple.security.app", &v, &vl) == ANX_XE_ABSENT);
+        assert(anx_xml_ent(ents, el, "com.apple.private.sandbox.profile", &v, &vl) == ANX_XE_STRING && vl == 18 && !memcmp(v, "com.apple.sandboxd", 18));
+        assert(anx_xml_ent(ents, el, "com.apple.private.sandbox.profile:macos", &v, &vl) == ANX_XE_OTHER);
+        assert(anx_xml_ent(ents, el, "e", &v, &vl) == ANX_XE_STRING && vl == 0);
+        assert(anx_xml_ent(ents, 60, "com.apple.security.app-sandbox", &v, &vl) == ANX_XE_ABSENT); /* cut short */
         /* call 75's descriptor must fit in an int */
         int fd;
         assert(!anx_call75_fd(3, &fd) && fd == 3 && anx_call75_fd(1ll << 31, &fd) == ANX_EINVAL);

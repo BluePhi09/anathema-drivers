@@ -169,6 +169,42 @@ static inline int anx_spawnattr_parse(const void *attr, unsigned long len, struc
     return 0;
 }
 
+/* One entitlement in a program's XML entitlements (the code signature's entitlement blob without its 8-byte header).
+ * At exec the new image's entitlements can only come from its file: the process still answers for the old image
+ * (p_textvp changes after the label hooks), and the vnode dictionary (IOVnodeGetEntitlement) is filled by Apple's
+ * AMFI only. Keys are looked up wherever they are; values: absent, true, false, a string (*v, *vlen), other. */
+enum { ANX_XE_ABSENT = 0, ANX_XE_TRUE, ANX_XE_FALSE, ANX_XE_STRING, ANX_XE_OTHER };
+static inline int anx_xml_at(const char *s, const char *e, const char *w) {
+    for (; *w; s++, w++)
+        if (s >= e || *s != *w) return 0;
+    return 1;
+}
+static inline int anx_xml_ent(const char *x, unsigned long n, const char *key, const char **v, uint32_t *vlen) {
+    const char *e = x + n;
+    uint32_t kl = 0;
+    while (key[kl]) kl++;
+    for (const char *s = x; s + 5 + kl + 6 <= e; s++) {
+        if (!anx_xml_at(s, e, "<key>") || !anx_xml_at(s + 5, e, key) || !anx_xml_at(s + 5 + kl, e, "</key>")) continue;
+        const char *t = s + 5 + kl + 6;
+        while (t < e && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r')) t++;
+        if (anx_xml_at(t, e, "<true/>")) return ANX_XE_TRUE;
+        if (anx_xml_at(t, e, "<false/>")) return ANX_XE_FALSE;
+        if (anx_xml_at(t, e, "<string/>")) {
+            *v = t, *vlen = 0;
+            return ANX_XE_STRING;
+        }
+        if (anx_xml_at(t, e, "<string>")) {
+            const char *a = t + 8, *b = a;
+            while (b < e && *b != '<') b++;
+            if (!anx_xml_at(b, e, "</string>")) return ANX_XE_OTHER;
+            *v = a, *vlen = (uint32_t)(b - a);
+            return ANX_XE_STRING;
+        }
+        return ANX_XE_OTHER;
+    }
+    return ANX_XE_ABSENT;
+}
+
 /* What the exec does with a profile name (spec/17 §1.3 b-d). The name: the entitlement
  * com.apple.private.sandbox.profile:macos, else com.apple.private.sandbox.profile (a value that is not a string kills
  * the exec), else the attribute's name when its length is not 0. */
@@ -184,6 +220,7 @@ enum {
 #define ANX_PLATFORM_DRIVERKIT 10
 struct anx_exec_in {
     const char *ent_name; /* the entitlement's string (macos one first), NULL: none */
+    uint32_t ent_len;
     int ent_bad;          /* the entitlement is there but not a string */
     const struct anx_spawnattr *sa; /* NULL: no attribute */
     int app_sandbox;      /* com.apple.security.app-sandbox = true */
@@ -194,8 +231,7 @@ static inline int anx_exec_decide(const struct anx_exec_in *in, const char **nam
     *name = 0, *nlen = 0;
     if (in->ent_bad) return ANX_SX_EINVAL;
     if (in->ent_name) {
-        *name = in->ent_name;
-        while ((*name)[*nlen]) (*nlen)++;
+        *name = in->ent_name, *nlen = in->ent_len;
     } else if (in->sa && in->sa->nlen) {
         *name = in->sa->name, *nlen = in->sa->nlen;
     }
