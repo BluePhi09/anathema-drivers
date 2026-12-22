@@ -825,7 +825,11 @@ static struct proc *anx_find(int pid, uint64_t id, int check_id) {
     return q;
 }
 
-static const char anx_sentinel[] = "anathema-sandbox-sentinel-0001";
+/* The per-boot sentinel (spec/14 §3.2). Foundation names its atomic-save temp files "<file><sentinel>-XXXXXX" (seen in
+ * the boot proof), and §3.4 lets a file extension cover "<file>.sb-" plus 8 characters: so it is ".sb-" and 8 hex
+ * digits drawn at start. The old fixed string made those temp files fall outside the extension. */
+static const char anx_sentinel[] = ".sb-00000000";
+static const char anx_sentinel_off[] = "anathema-sandbox-sentinel-0001"; /* evaluator off: the placeholder, as before */
 static const char anx_embedded[] = "com.apple.private.sandbox.profile:embedded";
 static const char anx_ent_manager[] = "com.apple.private.security.container-manager";
 static const char anx_ent_query_all[] = "com.apple.private.sandbox.container-query.all-users";
@@ -1117,31 +1121,45 @@ static int anx_ext_resolve(char *path, char *out, struct vnode **vpp, int *paren
     return 0;
 }
 
+/* Every refused extension call is printed on serial (the log table's per-second limit hid them in a boot burst), up to
+ * a cap. In report mode a refusal is only reported ("would"): the call goes on as it did before extensions were real
+ * (issue: a token anyway; consume: installed or a handle; release: 0), so report mode changes no process's behaviour. */
+static int anx_xlog_left = 600;
+/* ansb_ext_bind=1 enforces pid binding (spec/14 §3.1, §3.3). Off by default: our recompiled libsandbox passes the
+ * target of the *_to_process issue calls wrongly (pid 0 or 32764 where an audit_token_t goes by value, the m27aot bridge
+ * spec/07 §4 describes), so secinitd's container token would bind every app to a process that does not exist. A
+ * mismatch is still logged. THIS LEAVES A SPEC CHECK OFF (binding); unsigned, edited and other-boot tokens are refused. */
+static int anx_ext_bind;
+#define anx_xlog(...) do { if (__atomic_fetch_sub(&anx_xlog_left, 1, __ATOMIC_RELAXED) > 0) kprintf(__VA_ARGS__); } while (0)
+
 /* call 5: copyin 0x38 = {+0 class, +8 type, +0x10 path / name, +0x18 flags, +0x20 token buffer (0x3ff0 bytes,
  * libsandbox 27.3), +0x28 pid, +0x30 pid version} */
 static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     char who[20], cls[ANX_EXT_CLASS_MAX + 1];
     size_t done = 0;
     proc_selfname(who, sizeof who);
-    if (!a[4] || !a[0] || copyinstr(a[0], cls, sizeof cls, &done) || done < 2) return EINVAL;
-    int type = (int)a[1], e = anx_ext_issue_check(a[1], a[3]);
-    if (e) {
-        anx_ext_note(5, who, cls, (int)a[1], "extension_issue_refused", 0, e);
-        return e;
-    }
-    if ((a[3] & ANX_XI_INTENT) && (!(a[3] & ANX_XI_PID) || !IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt))) e = EPERM;
-    if ((a[3] & ANX_XI_LEARN) && !IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning)) e = EPERM;
-    if (e) {
-        anx_ext_note(5, who, cls, type, "extension_issue_forbidden_flag", 0, e);
-        return e;
-    }
+    int enf = anx_enforcing(who), pid0 = proc_pid(p);
+    if (!a[4]) return EINVAL;
+    if (!a[0] || copyinstr(a[0], cls, sizeof cls, &done) || done < 2) anx_strlcpy(cls, "?", sizeof cls);
+    uint64_t fl = a[3];
+    int type = (int)a[1], e = cls[0] == '?' ? EINVAL : anx_ext_issue_check(a[1], fl), why = 0;
+    if (!e && (fl & ANX_XI_INTENT) && (!(fl & ANX_XI_PID) || !IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt))) e = EPERM, why = 1;
+    if (!e && (fl & ANX_XI_LEARN) && !IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning)) e = EPERM, why = 2;
     uint32_t pid = 0, pv = 0;
-    if (a[3] & ANX_XI_PID) {
+    if (!e && (fl & ANX_XI_PID)) {
         struct proc *t = proc_find((int)a[5]);
-        if (!t) return ESRCH;
-        proc_rele(t);
+        if (!t && anx_ext_bind) e = ESRCH, why = 3;
+        else if (!t) anx_xlog("AnathemaSandbox: %d %s: extension issue bound to pid %llu, no such process (binding off)\n", pid0, who, a[5]);
+        if (t) proc_rele(t);
         pid = (uint32_t)a[5];
-        if (a[3] & ANX_XI_PIDVER) pv = (uint32_t)a[6];
+        if (fl & ANX_XI_PIDVER) pv = (uint32_t)a[6];
+    }
+    if (e) {
+        anx_xlog("AnathemaSandbox: %s %d %s: extension issue refused %d (type %llu flags 0x%llx class %s why %d pid %llu)\n",
+                 enf ? "" : "would:", pid0, who, e, a[1], fl, cls, why, a[5]);
+        if (enf || type < 0 || type > ANX_EXT_GENERIC) return e;
+        e = 0;
+        fl &= ANX_XI_KNOWN;
     }
     /* data: path (file) or name; a generic one may have none */
     size_t dcap = type == ANX_EXT_FILE ? ANX_TOKEN_MAX : 0x400;
@@ -1156,10 +1174,13 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     else if (a[2]) dp = data;
     if (!e && type == ANX_EXT_FILE) {
         /* file tokens name the resolved path (§3.1); tok is free until the token is made */
-        if (!(e = anx_ext_resolve(data, tok, &vp, &parent))) {
-            anx_strlcpy(data, tok, ANX_TOKEN_MAX);
-            dp = data;
+        int le = anx_ext_resolve(data, tok, &vp, &parent);
+        if (!le) anx_strlcpy(data, tok, ANX_TOKEN_MAX);
+        else {
+            anx_xlog("AnathemaSandbox: %s %d %s: extension issue for %s: lookup %d\n", enf ? "" : "would:", pid0, who, data, le);
+            if (enf) e = le;
         }
+        dp = data;
     }
     /* the issuer must be allowed by its own sandbox (file-issue / mach-issue / iokit-issue / generic-issue) */
     struct anx_ctr *c;
@@ -1183,11 +1204,12 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     if (vp) vnode_put(vp);
     size_t n = 0;
     if (!e) {
-        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(a[3]), pid, pv, cls, strlen(cls),
+        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(fl), pid, pv, cls, strlen(cls),
                            dp, dp ? strlen(dp) : 0);
         if (!n) e = ENAMETOOLONG;
         else if (copyout(tok, a[4], n + 1)) e = EFAULT;
     }
+    if (e) anx_xlog("AnathemaSandbox: %d %s: extension issue failed %d (class %s)\n", pid0, who, e, cls);
     anx_ext_note(5, who, cls, type, "extension_issue", dp, e);
     IOFreeData(b, 2 * ANX_TOKEN_MAX + ANX_DPATH_MAX);
     return e;
@@ -1197,32 +1219,42 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
 static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
     char who[20];
     proc_selfname(who, sizeof who);
+    int enf = anx_enforcing(who), pid0 = proc_pid(p);
     if (!a[1]) return 0;
-    if (!a[0] || a[1] >= ANX_TOKEN_MAX) return EINVAL;
     char *b = IOMallocZeroData_external(ANX_TOKEN_MAX + ANX_DPATH_MAX);
     if (!b) return ENOMEM;
     size_t done = 0;
     struct anx_token k;
     uint64_t h = 0;
-    int e = copyinstr(a[0], b, (size_t)a[1] + 1, &done) ? EINVAL : 0;
+    struct anx_proc *x;
+    int e = !a[0] || a[1] >= ANX_TOKEN_MAX || copyinstr(a[0], b, (size_t)a[1] + 1, &done) ? EINVAL : 0;
     if (!e) e = anx_token_parse(anx_ext_key, b, strlen(b), &k);
     if (e) {
+        anx_xlog("AnathemaSandbox: %s %d %s: extension consume refused %d: invalid token (length %llu: %.100s)\n",
+                 enf ? "" : "would:", pid0, who, e, a[1], b);
         anx_ext_note(6, who, "?", -1, "extension_consume_invalid", 0, e);
+        if (enf) goto out;
+        /* report mode: a handle that names nothing, as the placeholder gave */
+        e = 0;
+        lck_mtx_lock(anx_Pl);
+        x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
+        h = x ? ++x->ext.last_handle : 1;
+        lck_mtx_unlock(anx_Pl);
         goto out;
     }
     char cls[ANX_EXT_CLASS_MAX + 1];
     for (uint32_t i = 0; i < k.cl; i++) cls[i] = k.cls[i];
     cls[k.cl] = 0;
     if ((e = anx_token_bound_ok(&k, (uint32_t)proc_pid(p), (uint32_t)proc_pidversion(p)))) {
-        printf("AnathemaSandbox: pid %d %s: forbidden-extension-process-mismatch (%s; token pid %u version %u flags 0x%x, "
-               "own version %d)\n", proc_pid(p), who, cls, k.pid, k.pidver, k.flags, proc_pidversion(p));
+        anx_xlog("AnathemaSandbox: %s %d %s: forbidden-extension-process-mismatch (%s; token pid %u version %u flags 0x%x, "
+                 "own version %d)%s\n", enf && anx_ext_bind ? "" : "would:", pid0, who, cls, k.pid, k.pidver, k.flags,
+                 proc_pidversion(p), anx_ext_bind ? "" : " binding off");
         anx_ext_note(6, who, cls, k.type, "extension_consume_mismatch", 0, e);
-        goto out;
+        if (enf && anx_ext_bind) goto out;
+        e = 0;
     }
-    /* An unsandboxed consumer gets a real handle too (spec/14 §3.3 says handle 0, but with that the boot proof lost
-     * every app's call 0: secinitd and libsecinit consume before a profile is applied and treat 0 as a failure).
-     * Its set only matters once it enters a sandbox, and then it holds exactly the tokens it was given. */
-    struct anx_proc *x;
+    /* An unsandboxed consumer gets a real handle too (spec/14 §3.3 says handle 0; nothing here shows 0 is right, and
+     * the process may enter a sandbox later). Its set only matters once it runs a profile. */
     struct anx_ctr *c;
     struct anx_prof *f = anx_prof_get(p, &c);
     if (f) {
@@ -1254,6 +1286,7 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
     if (!h) e = ENOMEM;
     anx_ext_note(6, who, cls, k.type, "extension_consume", data, e);
 out:
+    if (e) anx_xlog("AnathemaSandbox: %d %s: extension consume failed %d\n", pid0, who, e);
     if (!e && a[2] && copyout(&h, a[2], 8)) e = EFAULT;
     IOFreeData(b, ANX_TOKEN_MAX + ANX_DPATH_MAX);
     return e;
@@ -1276,8 +1309,8 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
         char hex[0x40];
         uint64_t v;
         if (copyin(a[1], hex, sizeof hex)) return EFAULT;
-        for (int i = 0; i < 32; i++) {
-            if (anx_unhex(hex + 2 * i, 2, &v)) return EINVAL;
+        for (int i = 0; i < 32 && !e; i++) {
+            if (anx_unhex(hex + 2 * i, 2, &v)) e = EINVAL;
             sig[i] = (uint8_t)v;
         }
         sp = sig;
@@ -1305,6 +1338,11 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
     }
     if (b) IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_ext_note(call, who, a[0] ? "by handle" : sp ? "by signature" : "by path", 0, "extension_release", 0, e);
+    if (e) {
+        /* an extension we do not hold (a report-mode handle that names nothing, or one released already) */
+        anx_xlog("AnathemaSandbox: %d %s: extension release %llu: %d\n", proc_pid(p), who, a[0], e);
+        if (!anx_enforcing(who)) e = 0;
+    }
     return e;
 }
 
@@ -1365,7 +1403,7 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
      * (27.3) always passes at +0x20; consume (6): handle 1 at +0x10. Nothing is enforced, so the access an extension
      * would grant is already there. An unwritable buffer is EFAULT, a NULL one EINVAL, so libsandbox reports it. */
     if (call == 5) {
-        e = !a[4] ? EINVAL : copyout(anx_sentinel, a[4], sizeof anx_sentinel) ? EFAULT : 0;
+        e = !a[4] ? EINVAL : copyout(anx_sentinel_off, a[4], sizeof anx_sentinel_off) ? EFAULT : 0;
         anx_note(ANX_EXTENSION, 5, 0, "extension_issue", "", e, e ? "error" : "0 placeholder token");
         return e;
     }
@@ -1488,7 +1526,7 @@ __attribute__((visibility("default"))) void sandbox_responsibility_label_free(vo
 /* ---- sysctls: security.mac.sandbox.{sentinel, unimpl, unimpl_serial} ---- */
 SYSCTL_DECL(_security_mac);
 SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AnathemaSandbox");
-static char anx_sentinel_val[sizeof anx_sentinel];
+static char anx_sentinel_val[sizeof anx_sentinel_off];
 /* libsandbox reads it to build extension tokens (cfprefsd exits 254 without it) */
 SYSCTL_STRING(_security_mac_sandbox, OID_AUTO, sentinel, CTLFLAG_RD | CTLFLAG_LOCKED, anx_sentinel_val, sizeof anx_sentinel_val, "");
 SYSCTL_INT(_security_mac_sandbox, OID_AUTO, unimpl_serial, CTLFLAG_RW | CTLFLAG_LOCKED, &anx_L.serial, 0,
@@ -1621,6 +1659,14 @@ extern int amfi_register_mac_policy(void);
 kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     int e;
     anx_strlcpy(anx_sentinel_val, anx_sentinel, sizeof anx_sentinel_val);
+    PE_parse_boot_argn("ansb_eval", &anx_eval_on, sizeof anx_eval_on);
+    if (!anx_eval_on) anx_strlcpy(anx_sentinel_val, anx_sentinel_off, sizeof anx_sentinel_val);
+    else {
+        uint32_t r;
+        read_random(&r, sizeof r);
+        anx_xhex(anx_sentinel_val + 4, r, 8);
+    }
+    PE_parse_boot_argn("ansb_ext_bind", &anx_ext_bind, sizeof anx_ext_bind);
     anx_L.serial = 1;
     PE_parse_boot_argn("anx_sbx_serial", &anx_L.serial, sizeof anx_L.serial);
     anx_D.serial = 1;
