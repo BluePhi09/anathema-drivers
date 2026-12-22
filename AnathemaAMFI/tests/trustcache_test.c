@@ -240,7 +240,7 @@ static void test_platform_mark(void) {
         uint32_t f = before;
         assert(anx_tc_flags(&t, H[i]) == kinds[i]);
         assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[i], &f) == marks[i]);
-        assert(f == (marks[i] ? (before | ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED) : before));
+        assert(f == (marks[i] ? (before | ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED | ANX_CS_HARD | ANX_CS_KILL) : before));
         /* a mapping without an exec (CPU_TYPE_ANY) is decided the same way */
         f = before;
         assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_ANY, H[i], &f) == marks[i]);
@@ -250,7 +250,12 @@ static void test_platform_mark(void) {
         assert(anx_tc_platform_mark(&t, 7, H[i], &f) == 0 && f == before);
     }
     /* already platform stays platform, nothing is cleared */
-    uint32_t f = ANX_CS_PLATFORM_BINARY | 1;
+    /* a marked program is killed on its first page that does not match the signature (CS_KILL) and never gets that
+     * page (CS_HARD): a changed copy that keeps the original signature keeps the cdhash, so the mark alone would let
+     * it run on as a platform binary after cs_invalid_page took only CS_VALID away */
+    uint32_t f = 0x1;
+    assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[0], &f) == 1 && (f & ANX_CS_KILL) && (f & ANX_CS_HARD));
+    f = ANX_CS_PLATFORM_BINARY | 1;
     assert(anx_tc_platform_mark(&t, ANX_CPU_TYPE_X86_64, H[3], &f) == 0 && f == (ANX_CS_PLATFORM_BINARY | 1));
     /* not listed: a near miss of a marked entry (a tampered and re-signed copy has another cdhash) */
     uint8_t x[20];

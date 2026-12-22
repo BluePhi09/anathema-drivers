@@ -165,8 +165,9 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
- * security/mac_vfs.c). The hook never writes a fatal description (that panics with error 0) and only adds those two
- * bits (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies). It refuses
+ * security/mac_vfs.c). The hook never writes a fatal description (that panics with error 0) and only adds those bits
+ * and CS_HARD | CS_KILL, so a changed copy that keeps the signature dies on its first changed page (anx_devid_attach
+ * above adds Developer ID / App Store bits and the category for code it verifies). It refuses
  * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
  * profile allows (EPERM: ubc_cs_blob_add fails, so the exec does; anx_devid_refuse=0 lets it run unverified instead).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at

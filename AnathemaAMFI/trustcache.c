@@ -154,7 +154,10 @@ int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *h,
     if (f < 0 || (f & ANX_TC_FLAG_NO_PLATFORM) ||
         !(f & (ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE | ANX_TC_FLAG_APPLE_PATCHED)))
         return 0;
-    *cs_flags |= ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED;
+    /* CS_HARD | CS_KILL: the mark is given for the cdhash, which covers the CodeDirectory, not the file's pages. A copy
+     * changed after signing keeps that cdhash; without these, cs_invalid_page only clears CS_VALID on its first
+     * changed page and the process runs on as a platform binary (csb_platform_binary stays). With them it is killed. */
+    *cs_flags |= ANX_CS_PLATFORM_BINARY | ANX_CS_SIGNED | ANX_CS_HARD | ANX_CS_KILL;
     return 1;
 }
 
