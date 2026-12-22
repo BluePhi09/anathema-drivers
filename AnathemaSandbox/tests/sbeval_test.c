@@ -1,0 +1,393 @@
+/* host test for sbeval.h (the profile parser and evaluator) and the profile part of procs.h. The profiles are built
+ * here by hand in spec/14 §1's format (no compiler, no Apple bytes): allow, deny, default, literal / prefix / subpath
+ * patterns, a variable, repeat-seek, a regex (through the callback), vnode type, a name subject (call 2), modifiers,
+ * the base chain, the platform profile, invalid nodes, and refused headers. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int live;
+static void *anx_mem_alloc(size_t n) { live++; return calloc(1, n); }
+static void anx_mem_free(void *p, size_t n) { (void)n; live--; free(p); }
+#include "../procs.h"
+
+/* ---- a tiny profile assembler ---- */
+struct pb {
+    uint16_t flags;
+    uint8_t nodes[512][8];
+    int nnodes;
+    uint16_t ops[ANX_SB_OPS];
+    uint16_t regex[8], vars[8];
+    int nregex, nvars;
+    uint16_t base; /* data address of the base name, flags bit2 */
+    uint8_t data[4096];
+    int dlen;
+    uint8_t opcount;
+};
+static void pb_init(struct pb *p, int default_node) {
+    memset(p, 0, sizeof *p);
+    p->opcount = ANX_SB_OPS;
+    for (int i = 0; i < ANX_SB_OPS; i++) p->ops[i] = (uint16_t)default_node;
+}
+static uint16_t pb_obj(struct pb *p, const void *bytes, int n, int prefix) {
+    int at = (p->dlen + 7) & ~7;
+    uint8_t *d = p->data + at;
+    if (prefix) d[0] = (uint8_t)n, d[1] = (uint8_t)(n >> 8), d += 2;
+    memcpy(d, bytes, (size_t)n);
+    p->dlen = at + n + (prefix ? 2 : 0);
+    return (uint16_t)(at / 8);
+}
+static uint16_t pb_str(struct pb *p, const char *s) { return pb_obj(p, s, (int)strlen(s) + 1, 1); }
+static void pb_ret(struct pb *p, int i, uint32_t flags, const uint8_t *mod4) {
+    uint8_t *n = p->nodes[i];
+    n[0] = 1, n[1] = (uint8_t)flags, n[2] = (uint8_t)(flags >> 8), n[3] = (uint8_t)(flags >> 16);
+    if (mod4) memcpy(n + 4, mod4, 4);
+    if (i >= p->nnodes) p->nnodes = i + 1;
+}
+static void pb_filter(struct pb *p, int i, int id, uint16_t arg, int match, int nomatch) {
+    uint8_t *n = p->nodes[i];
+    n[0] = 0, n[1] = (uint8_t)id, n[2] = (uint8_t)arg, n[3] = (uint8_t)(arg >> 8);
+    n[4] = (uint8_t)match, n[5] = (uint8_t)(match >> 8), n[6] = (uint8_t)nomatch, n[7] = (uint8_t)(nomatch >> 8);
+    if (i >= p->nnodes) p->nnodes = i + 1;
+}
+static uint8_t *pb_link(struct pb *p, uint32_t *len) {
+    static uint8_t out[16384];
+    memset(out, 0, sizeof out);
+    out[0] = (uint8_t)p->flags, out[1] = (uint8_t)(p->flags >> 8);
+    out[2] = (uint8_t)p->nnodes, out[3] = (uint8_t)(p->nnodes >> 8);
+    out[4] = p->opcount, out[5] = (uint8_t)p->nvars;
+    out[0x0a] = (uint8_t)p->base, out[0x0b] = (uint8_t)(p->base >> 8);
+    out[0x0c] = (uint8_t)p->nregex;
+    uint32_t t = 16;
+#define PUT16(v) (out[t] = (uint8_t)(v), out[t + 1] = (uint8_t)((v) >> 8), t += 2)
+    for (int i = 0; i < p->nregex; i++) PUT16(p->regex[i]);
+    for (int i = 0; i < p->nvars; i++) PUT16(p->vars[i]);
+    for (int i = 0; i < ANX_SB_OPS; i++) PUT16(p->ops[i]);
+    t = (t + 7) & ~7u;
+    memcpy(out + t, p->nodes, 8u * (unsigned)p->nnodes);
+    t += 8u * (unsigned)p->nnodes;
+    memcpy(out + t, p->data, (size_t)p->dlen);
+    *len = t + (uint32_t)p->dlen;
+    return out;
+}
+
+/* test regex: the AppleMatch blob's instruction bytes are the literal suffix the subject must end with (a stand-in
+ * for AppleMatch, which this kext cannot run yet; only the plumbing is under test) */
+static int test_regex(void *cx, const uint8_t *re, uint32_t n, const char *s, uint32_t slen) {
+    (void)cx;
+    uint32_t k = anx_le16(re + 4);
+    return slen >= k && !memcmp(s + slen - k, re + 6, k);
+}
+static uint16_t pb_regex_suffix(struct pb *p, const char *suffix) {
+    /* opcode 0x?9 instructions are 1 byte each (spec/03): the suffix letters ending in 9 keep it a valid blob */
+    uint8_t b[64] = { 0, 0, 0, 3 };
+    int k = (int)strlen(suffix);
+    b[4] = (uint8_t)k;
+    memcpy(b + 6, suffix, (size_t)k);
+    p->regex[p->nregex++] = pb_obj(p, b, 6 + k, 1);
+    return (uint16_t)(p->nregex - 1);
+}
+
+static struct anx_sbp P;
+static struct anx_sbr R;
+static int ask(const struct anx_sbp *plat, const struct anx_sbp *own, int op, const char *path, int vt,
+               int (*rx)(void *, const uint8_t *, uint32_t, const char *, uint32_t)) {
+    struct anx_sbq q = { 0 };
+    q.op = op;
+    q.path = path;
+    q.plen = path ? (uint32_t)strlen(path) : 0;
+    q.vtype = vt;
+    q.regex = rx;
+    return anx_sb_check(plat, own, &q, &R);
+}
+static int parse(struct pb *b, struct anx_sbp *p, const char **why) {
+    uint32_t len;
+    uint8_t *blob = pb_link(b, &len);
+    static uint8_t keep[4][16384];
+    static int k;
+    uint8_t *mine = keep[k++ & 3];
+    memcpy(mine, blob, len);
+    struct anx_sbp_why w = { 0, 0 };
+    int e = anx_sbp_parse(p, mine, len, &w);
+    if (why) *why = w.msg;
+    return e;
+}
+
+enum { N_ALLOW = 100, N_DENY = 101, N_DENY13 = 102, N_DELEGATE = 103 };
+
+int main(void) {
+    static struct pb b;
+    const char *why;
+    /* ---- profile A ---- */
+    pb_init(&b, N_DENY);
+    uint8_t lit[] = { 0x49, '/', 'e', 't', 'c', '/', 'h', 'o', 's', 't', 's', 0x00, 0x0a };
+    const char *sp = "/Users/a/Container";
+    uint8_t sub[32] = { 0x51 };
+    memcpy(sub + 1, sp, 18);
+    sub[19] = 0x00, sub[20] = 0x80 /* +2 from here, if the end test failed */, sub[21] = 0x0a, sub[22] = 0x40, sub[23] = '/', sub[24] = 0x0a;
+    uint8_t pre[] = { 0x44, '/', 't', 'm', 'p', '/', 0x0a };
+    uint16_t re = pb_regex_suffix(&b, "Yiy9");
+    b.ops[ANX_OP_FILE_READ_DATA] = 0;
+    pb_filter(&b, 0, ANX_F_PATH, pb_obj(&b, lit, sizeof lit, 1), N_ALLOW, 1);
+    pb_filter(&b, 1, ANX_F_PATH, pb_obj(&b, sub, 25, 1), N_ALLOW, 2);
+    pb_filter(&b, 2, ANX_F_VNODE_TYPE, 2 /* DIRECTORY */, N_ALLOW, N_DENY);
+    b.ops[ANX_OP_FILE_WRITE_CREATE] = 3;
+    pb_filter(&b, 3, ANX_F_PATH, pb_obj(&b, pre, sizeof pre, 1), N_ALLOW, 4);
+    pb_filter(&b, 4, ANX_F_PATH | 0x80, re, N_ALLOW, N_DENY13);
+    /* mach-lookup (call 2): global-name literal */
+    uint8_t gn[] = { 0x4b, 'c', 'o', 'm', '.', 'e', 'x', '.', 'a', 'g', 'e', 'n', 't', 0x00, 0x0a };
+    b.ops[ANX_OP_MACH_LOOKUP] = 5;
+    pb_filter(&b, 5, 0x06, pb_obj(&b, gn, sizeof gn, 1), N_ALLOW, N_DENY);
+    /* an unknown filter (process-path) on the way to allow: no match, and said so */
+    b.ops[ANX_OP_PROCESS_EXEC] = 6;
+    pb_filter(&b, 6, 0x27, pb_obj(&b, pre, sizeof pre, 1), N_ALLOW, N_DENY);
+    pb_ret(&b, N_ALLOW, 0, 0);
+    pb_ret(&b, N_DENY, 5, 0);
+    pb_ret(&b, N_DENY13, 5 | ANX_A_INLINE_MOD, (const uint8_t[]){ 2, 0, 13, 0 });
+    assert(!parse(&b, &P, &why));
+    assert(P.nodes == 103 && P.nregex == 1);
+
+    /* allow / deny / default */
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/etc/hosts", 1, 0) == 0 && R.node == N_ALLOW && R.which == 1);
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/etc/hostsx", 1, 0) == 1 && R.node == N_DENY && (R.flags & ANX_A_REPORT));
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/etc/host", 1, 0) == 1);
+    assert(ask(0, &P, ANX_OP_DEFAULT, 0, 0, 0) == 1 && R.node == N_DENY);
+    assert(ask(0, &P, 150, "/etc/hosts", 1, 0) == 1); /* an operation with no rule: the default's node */
+    /* subpath: the path itself and below it, not a sibling with the same prefix */
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/Users/a/Container", 1, 0) == 0);
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/Users/a/Container/Data/x.txt", 1, 0) == 0);
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/Users/a/Containerx", 1, 0) == 1);
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/Users/a/Contain", 1, 0) == 1);
+    /* vnode type: any directory, not knowing the type is no match */
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/var", 2, 0) == 0);
+    assert(ask(0, &P, ANX_OP_FILE_READ_DATA, "/var", 0, 0) == 1);
+    /* prefix, then a regex with an errno modifier on the deny */
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, "/tmp/x", 1, 0) == 0);
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, "/var/xYiy9", 1, test_regex) == 0);
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, "/var/x.txt", 1, test_regex) == 13 && R.node == N_DENY13);
+    /* no regex engine: no match, deny, marked unsure */
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, "/var/xYiy9", 1, 0) == 13 && (R.unsure & ANX_UNSURE_REGEX));
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, "/tmp/y", 1, 0) == 0 && !R.unsure);
+    /* a path filter asked without a path */
+    assert(ask(0, &P, ANX_OP_FILE_WRITE_CREATE, 0, 0, 0) == 13 && (R.unsure & ANX_UNSURE_CTX));
+    assert(ask(0, &P, ANX_OP_PROCESS_EXEC, "/tmp/x", 1, 0) == 1 && (R.unsure & ANX_UNSURE_FILTER) && R.unknown_filter == 0x27);
+    /* name subject (call 2's mach-lookup) */
+    {
+        struct anx_sbq q = { 0 };
+        q.op = ANX_OP_MACH_LOOKUP;
+        q.name = "com.ex.agent", q.nlen = 12, q.name_id = 6;
+        assert(anx_sb_check(0, &P, &q, &R) == 0);
+        q.name = "com.ex.agent2", q.nlen = 13;
+        assert(anx_sb_check(0, &P, &q, &R) == 1);
+        q.name = "com.ex.agent", q.nlen = 12, q.name_id = 7; /* local-name: a different filter */
+        assert(anx_sb_check(0, &P, &q, &R) == 1);
+    }
+    /* not sandboxed: allow without a walk */
+    assert(ask(0, 0, ANX_OP_FILE_READ_DATA, "/etc/hostsx", 1, 0) == 0 && R.node == -1);
+
+    /* ---- the platform profile comes first; its authority skips the process's profile; masks ---- */
+    struct anx_sbp plat, own;
+    {
+        static struct pb pl;
+        pb_init(&pl, 0);
+        pb_ret(&pl, 0, 0, 0);
+        pl.ops[ANX_OP_FILE_READ_DATA] = 1;
+        pb_ret(&pl, 1, 5, 0);
+        pl.ops[ANX_OP_FILE_WRITE_DATA] = 2;
+        pb_ret(&pl, 2, ANX_A_AUTHORITY, 0);
+        assert(!parse(&pl, &plat, 0));
+        plat.platform = 1;
+        assert(ask(&plat, &P, ANX_OP_FILE_READ_DATA, "/etc/hosts", 1, 0) == 1 && R.which == 0);
+        assert(ask(&plat, &P, ANX_OP_FILE_WRITE_DATA, "/x", 1, 0) == 0 && R.which == 0);
+        assert(ask(&plat, &P, ANX_OP_FILE_WRITE_CREATE, "/tmp/x", 1, 0) == 0 && R.which == 1);
+        /* the same authority in a process's profile is masked away (0xfff7ad) */
+        struct anx_sbp user = plat;
+        user.platform = 0;
+        assert(ask(0, &user, ANX_OP_FILE_WRITE_DATA, "/x", 1, 0) == 0 && !(R.flags & ANX_A_AUTHORITY));
+        assert(ask(0, &plat, ANX_OP_FILE_WRITE_DATA, "/x", 1, 0) == 0 && (R.flags & ANX_A_AUTHORITY));
+    }
+
+    /* ---- base chain: delegate goes to the base; without one it is a deny, said so ---- */
+    {
+        static struct pb ob, bb;
+        pb_init(&ob, 1);
+        ob.flags = 4;
+        ob.base = pb_str(&ob, "no-network");
+        ob.ops[ANX_OP_FILE_READ_DATA] = 0;
+        pb_ret(&ob, 0, ANX_A_DELEGATE, 0);
+        pb_ret(&ob, 1, 5, 0);
+        assert(!parse(&ob, &own, 0));
+        assert(!strcmp(anx_sbp_base_name(&own), "no-network"));
+        assert(ask(0, &own, ANX_OP_FILE_READ_DATA, "/a", 1, 0) == 1 && (R.unsure & ANX_UNSURE_BASE));
+        pb_init(&bb, 0);
+        pb_ret(&bb, 0, 0, 0);
+        static struct anx_sbp base;
+        assert(!parse(&bb, &base, 0));
+        own.base = &base;
+        assert(ask(0, &own, ANX_OP_FILE_READ_DATA, "/a", 1, 0) == 0 && R.which == 2 && !R.unsure);
+        assert(ask(0, &own, ANX_OP_DEFAULT, "/a", 1, 0) == 1 && R.which == 1); /* own's deny is not delegated */
+    }
+
+    /* ---- patterns: a variable, a long literal (0x04), repeat-seek + retry, a long jump ---- */
+    {
+        static struct pb vb;
+        static struct anx_sbp v;
+        pb_init(&vb, 4);
+        vb.vars[vb.nvars++] = pb_str(&vb, "ANY_PATH_COMPONENT");
+        uint8_t var[] = { 0x46, '/', 'U', 's', 'e', 'r', 's', '/', 0x10, 0x47, '/', 'L', 'i', 'b', 'r', 'a', 'r', 'y', 0x00, 0x0a };
+        uint8_t seek[] = { 0x42, '/', 'a', '/', 0x03, '.', 0x43, '.', 't', 'x', 't', 0x00, 0x0a };
+        uint8_t longlit[2 + 70 + 2];
+        char lp[71];
+        for (int i = 0; i < 70; i++) lp[i] = (char)('a' + i % 26);
+        lp[0] = '/', lp[70] = 0;
+        longlit[0] = 0x04, longlit[1] = 70 - 0x41;
+        memcpy(longlit + 2, lp, 70);
+        longlit[72] = 0x00, longlit[73] = 0x0a;
+        /* end test; on failure a long jump (0x08) over 200 filler bytes to a '/' test */
+        static uint8_t lj[300];
+        int k = 0;
+        lj[k++] = 0x41, lj[k++] = '/', lj[k++] = 'q', lj[k++] = 0x00;
+        int jat = k;
+        lj[k++] = 0x08, lj[k++] = 0, lj[k++] = 0;
+        lj[k++] = 0x0a;
+        for (int i = 0; i < 200; i++) lj[k++] = 0x07; /* never reached */
+        int target = k;
+        lj[k++] = 0x40, lj[k++] = '/', lj[k++] = 0x0a;
+        lj[jat + 1] = (uint8_t)(target - jat - 0x84), lj[jat + 2] = 0;
+        vb.ops[ANX_OP_FILE_READ_DATA] = 0;
+        pb_filter(&vb, 0, ANX_F_PATH, pb_obj(&vb, var, sizeof var, 1), 5, 4);
+        vb.ops[ANX_OP_FILE_WRITE_DATA] = 1;
+        pb_filter(&vb, 1, ANX_F_PATH, pb_obj(&vb, seek, sizeof seek, 1), 5, 2);
+        pb_filter(&vb, 2, ANX_F_PATH, pb_obj(&vb, longlit, sizeof longlit, 1), 5, 3);
+        pb_filter(&vb, 3, ANX_F_PATH, pb_obj(&vb, lj, k, 1), 5, 4);
+        pb_ret(&vb, 4, 5, 0);
+        pb_ret(&vb, 5, 0, 0);
+        assert(!parse(&vb, &v, 0));
+        assert(ask(0, &v, ANX_OP_FILE_READ_DATA, "/Users/bob/Library", 1, 0) == 0);
+        assert(ask(0, &v, ANX_OP_FILE_READ_DATA, "/Users//Library", 1, 0) == 1);
+        assert(ask(0, &v, ANX_OP_FILE_READ_DATA, "/Users/bob/x/Library", 1, 0) == 1);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, "/a/b.c.txt", 1, 0) == 0);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, "/a/b.c", 1, 0) == 1);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, lp, 1, 0) == 0);
+        lp[69] = '#';
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, lp, 1, 0) == 1);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, "/q", 1, 0) == 0);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, "/q/r", 1, 0) == 0);
+        assert(ask(0, &v, ANX_OP_FILE_WRITE_DATA, "/qr", 1, 0) == 1);
+    }
+
+    /* ---- modifiers: errno out of the accepted set is EPERM; the array form; an invalid node denies ---- */
+    {
+        static struct pb mb;
+        static struct anx_sbp m;
+        pb_init(&mb, 0);
+        pb_ret(&mb, 0, 5 | ANX_A_INLINE_MOD, (const uint8_t[]){ 2, 0, 99, 0 });
+        mb.ops[ANX_OP_FILE_READ_DATA] = 1;
+        uint8_t arr[8] = { 3, 0, 0, 0, 2, 0, 2, 0 }; /* report, errno 2 */
+        uint16_t a = pb_obj(&mb, arr, 8, 0);
+        pb_ret(&mb, 1, 5, (const uint8_t[]){ 2, 0, (uint8_t)a, (uint8_t)(a >> 8) });
+        mb.ops[ANX_OP_FILE_WRITE_DATA] = 2;
+        mb.nodes[2][0] = 7; /* bad opcode */
+        mb.nnodes = 3;
+        mb.ops[ANX_OP_FILE_WRITE_CREATE] = 3;
+        pb_ret(&mb, 3, 0x4 /* allow with report */, 0);
+        assert(!parse(&mb, &m, 0));
+        assert(ask(0, &m, ANX_OP_DEFAULT, 0, 0, 0) == 1);
+        assert(ask(0, &m, ANX_OP_FILE_READ_DATA, "/a", 1, 0) == 2);
+        assert(ask(0, &m, ANX_OP_FILE_WRITE_DATA, "/a", 1, 0) == 1 && (R.unsure & ANX_UNSURE_INVALID));
+        assert(ask(0, &m, ANX_OP_FILE_WRITE_CREATE, "/a", 1, 0) == 0);
+    }
+
+    /* ---- refused at load ---- */
+    {
+        static struct pb x;
+        static struct anx_sbp y;
+        uint32_t len;
+        pb_init(&x, 0);
+        pb_ret(&x, 0, 0, 0);
+        x.opcount = 0xcb;
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "operation count mismatch"));
+        x.opcount = ANX_SB_OPS;
+        x.flags = 0x8000;
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "wrong flags"));
+        x.flags = 0;
+        uint8_t *blob = pb_link(&x, &len);
+        struct anx_sbp_why w;
+        assert(anx_sbp_parse(&y, blob, 10, &w) == ANX_SB_EINVAL && !strcmp(w.msg, "truncated"));
+        assert(anx_sbp_parse(&y, blob, len - 1, &w) == ANX_SB_EINVAL && !strcmp(w.msg, "truncated"));
+        assert(!parse(&x, &y, 0));
+        pb_filter(&x, 1, ANX_F_PATH, 0, 0, 2); /* back to node 0 */
+        pb_ret(&x, 2, 0, 0);
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "backward reference"));
+        pb_filter(&x, 1, ANX_F_PATH, 0, 9, 2); /* past the last node */
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "out-of-range address"));
+        pb_filter(&x, 1, 0x17 /* extension: a string */, pb_obj(&x, "abc", 3, 1) /* no NUL */, 2, 2);
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "bad string"));
+        pb_filter(&x, 1, ANX_F_PATH, 0x7000, 2, 2); /* a pattern far past the end */
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "bad address (pattern)"));
+        pb_filter(&x, 1, ANX_F_PATH | 0x80, 0, 2, 2); /* regex index 0 of none */
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "invalid regex index"));
+        pb_filter(&x, 1, ANX_F_PATH, pb_obj(&x, (const uint8_t[]){ 0x0a }, 1, 1), 2, 2);
+        x.ops[5] = 7;
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "out-of-range address (operation)"));
+        x.ops[5] = 0;
+        x.regex[x.nregex++] = pb_obj(&x, (const uint8_t[]){ 0, 0, 0, 2, 0, 0 }, 6, 1); /* wrong magic */
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "invalid regex"));
+        x.nregex = 0;
+        x.flags = 4;
+        x.base = 0x7000;
+        assert(parse(&x, &y, &why) == ANX_SB_EINVAL && !strcmp(why, "bad string (base profile name)"));
+        x.flags = 0;
+        assert(!parse(&x, &y, 0));
+    }
+    /* AppleMatch blob layout (spec/03): lengths by low nibble must add up to N exactly */
+    {
+        const uint8_t ok[] = { 0, 0, 0, 3, 6, 0, 0x09, 0x02, 0x00, 0x10, 0x20, 0x30 }; /* 1 + 2 + 3 */
+        const uint8_t odd[] = { 0, 0, 0, 3, 5, 0, 0x09, 0x02, 0x00, 0x10, 0x20 };
+        const uint8_t bad[] = { 0, 0, 0, 3, 1, 0, 0x01 };
+        assert(anx_re_valid(ok, sizeof ok) && !anx_re_valid(odd, sizeof odd) && !anx_re_valid(bad, sizeof bad));
+    }
+
+    /* ---- procs.h: one profile per process, same again = 0, another = EPERM when enforcing, kept over fork ---- */
+    {
+        static struct anx_procs t;
+        uint32_t len;
+        int what;
+        static struct pb x;
+        pb_init(&x, 0);
+        pb_ret(&x, 0, 0, 0);
+        uint8_t *blob = pb_link(&x, &len);
+        struct anx_prof *f = anx_mem_alloc(sizeof *f + len), *g;
+        memcpy(f->blob, blob, len);
+        f->len = len, f->refs = 1, f->hash = anx_prof_hash(f->blob, len);
+        struct anx_sbp_why w;
+        assert(!anx_sbp_parse(&f->sbp, f->blob, len, &w));
+        anx_prof_insert(&t, f);
+        assert(anx_prof_find(&t, blob, len, anx_prof_hash(blob, len)) == f && f->refs == 2);
+        anx_prof_drop(&t, f);
+        assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_NEW && f->refs == 2 && t.with_prof == 1);
+        assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_SAME && f->refs == 2);
+        g = anx_mem_alloc(sizeof *g + len);
+        memcpy(g, f, sizeof *g + len);
+        g->refs = 1;
+        anx_prof_insert(&t, g);
+        assert(anx_proc_apply(&t, 10, 5, g, 1, &what) == 1 && what == ANX_APPLY_REINIT);
+        assert(!anx_proc_apply(&t, 10, 5, g, 0, &what) && what == ANX_APPLY_REINIT && anx_proc_get(&t, 10)->prof == f);
+        anx_prof_drop(&t, g);
+        assert(!anx_proc_fork(&t, 10, 11, 6) && anx_proc_get(&t, 11)->prof == f && f->refs == 3 && t.with_prof == 2);
+        assert(anx_proc_get(&t, 11)->sbx);
+        anx_proc_del(&t, 10);
+        anx_proc_del(&t, 11);
+        assert(f->refs == 1 && !t.with_prof);
+        anx_prof_drop(&t, f);
+        assert(!t.profs && live == 0);
+        /* a container-only entry (call 66 before call 0) is not a sandbox yet */
+        struct anx_proc *e = anx_proc_add(&t, 20, 9);
+        assert(e && !e->sbx && (e->ctr = anx_ctr_new("/c", 2)));
+        assert(!anx_proc_apply(&t, 20, 9, 0, 1, &what) && what == ANX_APPLY_NEW && e->sbx);
+        anx_proc_del(&t, 20);
+        assert(live == 0);
+    }
+    printf("sbeval_test: ok\n");
+    return 0;
+}
