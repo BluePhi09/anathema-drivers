@@ -20,6 +20,9 @@ int main()
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
 	assert(anaPipesOn(true, true, false, 0) && anaPipesOn(true, true, true, 1));
 	assert(!anaPipesOn(true, true, true, 0) && !anaPipesOn(false, true, true, 1) && !anaPipesOn(true, false, false, 0));
+	// pipe clients: refused once pipes are no longer offered (the gate's CPU turn-off), other types untouched
+	assert(anaPipeClientRefused(4, false) && !anaPipeClientRefused(4, true));
+	assert(!anaPipeClientRefused(0, false) && !anaPipeClientRefused(2, false));
 	puts("metal policy: ok");
 	return 0;
 }

@@ -52,3 +52,10 @@ static inline const char *anaMetalWhy(AnaMetalWay w)
 	}
 	return "?";
 }
+
+// Display-pipe user clients (type 4) are opened only where pipes are offered now. The family checks the accelerator's
+// config byte, set once at start; after the gate turned Metal off (ANVGPU_METAL_CPU) a pipe made at start is still
+// there, and a WindowServer that opened it while the software compositor draws shows nothing. So a new client is
+// refused here too, as where pipes were never offered (kIOReturnUnsupported): CoreDisplay then finds no pipes and
+// draws to the framebuffer.
+static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { return type == 4 && !pipesOffered; }

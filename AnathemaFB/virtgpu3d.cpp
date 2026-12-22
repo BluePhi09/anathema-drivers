@@ -1054,7 +1054,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint32_t exports;                // syncs this connection exported
 	uint32_t badImports;             // imports of unknown tokens (MAX_BAD_IMPORTS, then no more imports)
 	IOReturn dispatch(uint32_t selector, IOExternalMethodArguments *a);
-	IOReturn metalCPU();
+	IOReturn metalCPU(bool *turnedOff);
 
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
@@ -2066,10 +2066,14 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 // (lavapipe), which nothing here can see. AnathemaGA offers Metal and display pipes by default on this 3D side
 // (AnathemaAccel/metal_policy.h); a WindowServer that is then turned away by the gate, with pipes present, never draws
 // (seen: 14 restarts, black screen). So they go off for the rest of the boot: the PCI device is marked (AnathemaGA and
-// AnathemaFB read the mark), and the accelerator loses the plugin's name and the pipe capabilities, so the next
-// WindowServer (and every app) finds no Metal device and composites in software, as with anametal=0.
-IOReturn AnathemaVirtGPUUserClient::metalCPU()
+// AnathemaFB read the mark), and the accelerator loses the plugin's name and the pipe capabilities and refuses new
+// display-pipe clients, so the next WindowServer (and every app) finds no Metal device and no pipes and composites
+// in software, as with anametal=0. The WindowServer that asked opened its pipes before it could ask (CoreDisplay
+// opens them before it makes a Metal device), so the gate restarts it once.
+// *turnedOff says whether this call did it: WindowServer restarts once on it (gate.m), never again.
+IOReturn AnathemaVirtGPUUserClient::metalCPU(bool *turnedOff)
 {
+	*turnedOff = false;
 	uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (uid != 0 && uid != 88) return kIOReturnNotPrivileged;
 	IOService *pci = getProvider();                                     // AnathemaVirtGPU
@@ -2079,6 +2083,7 @@ IOReturn AnathemaVirtGPUUserClient::metalCPU()
 	if (pci->getProperty("AnathemaMetalOff")) return kIOReturnSuccess;
 	pci->setProperty("AnathemaMetalOff", true);
 	pci->setProperty("AnathemaMetal", false);
+	*turnedOff = true;
 	int n = 0;
 	if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
 		while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
@@ -2129,9 +2134,13 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 			return kIOReturnBadArgument;
 		a->structureOutputSize = sizeof(anvgpu_create_blob_out);
 		return blobFromMemory((const anvgpu_blob_from_memory *)sin, (anvgpu_create_blob_out *)a->structureOutput);
-	case ANVGPU_METAL_CPU:
-		if (nin || nout) return kIOReturnBadArgument;
-		return metalCPU();
+	case ANVGPU_METAL_CPU: {
+		if (nin || nout > 1) return kIOReturnBadArgument;
+		bool now = false;
+		IOReturn r = metalCPU(&now);
+		if (nout) out[0] = now;
+		return r;
+	}
 	case ANVGPU_MAP:
 		if (nin != 1 || nout != 2 || in[0] > 0xffffffffull) return kIOReturnBadArgument;
 		return mapRes((uint32_t)in[0], &out[0], &out[1]);

@@ -303,7 +303,10 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
 static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uintptr_t type, uintptr_t handler, uintptr_t)
 {
-	IOReturn r = ((ga_nuc_fn)gaVT.family[2 + 239])(self, (task_t)task, (void *)sec, (UInt32)type, (IOUserClient **)handler);
+	// populateAccelConfig let type 4 in at start; after the CPU turn-off the family would still open it (metal_policy.h)
+	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered())
+	                 ? kIOReturnUnsupported
+	                 : ((ga_nuc_fn)gaVT.family[2 + 239])(self, (task_t)task, (void *)sec, (UInt32)type, (IOUserClient **)handler);
 	static int calls;
 	if (calls++ < 40 || r)
 		IOLog("anathema-ga: newUserClient(type %lu) -> 0x%x %s\n", type, r,
