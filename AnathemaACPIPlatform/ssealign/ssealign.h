@@ -4,13 +4,14 @@
 #include <stdint.h>
 
 enum { SA_LOAD, SA_STORE, SA_OP };
+enum { SA_RSP = 4, SA_RBP = 5, SA_NO_BASE = 255 };
 enum { SA_FP = 1, SA_IMM = 2, SA_FL = 4 };
 enum { SA_SSE2 = 1, SA_SSE3 = 2, SA_SSSE3 = 4, SA_SSE41 = 8, SA_SSE42 = 16, SA_AES = 32, SA_PCLMUL = 64, SA_SHA = 128, SA_GFNI = 256 };
 
 struct sa_insn {
 	uint64_t ea;            /* address of the 16-byte operand, not checked in any way */
 	const void *stub;       /* SA_OP: the same instruction on registers, `op %xmm2, %xmm1; ret` */
-	uint8_t len, kind, reg, flags;
+	uint8_t len, kind, reg, flags, base;    /* base: the address register, SA_NO_BASE if there is none */
 };
 
 struct sa_regs {                /* a thread's registers; the SSE registers and MXCSR are the live ones */
@@ -26,9 +27,15 @@ unsigned sa_cpu_features(void);
  * 0: not ours or not possible, nothing changed (a store whose second page fails may have written its first part). */
 int sa_step(struct sa_regs *r, unsigned features);
 
-/* step.c needs these: copy from and to the thread's memory, 0 on success */
+/* step.c needs these. asked before anything is done for a misaligned access: 0 leaves it alone */
+int sa_wanted(const struct sa_regs *r, const struct sa_insn *in);
+/* copy from and to the thread's memory, 0 on success */
 int sa_copyin(uint64_t from, void *to, unsigned n);
 int sa_copyout(const void *from, uint64_t to, unsigned n);
+
+struct sa_image { uint64_t offset; char name[48]; };
+/* the image `pc` is in, from dyld's list at `infos`. 0, or -1 if that can't be told */
+int sa_image_of(uint64_t infos, uint64_t pc, struct sa_image *out);
 
 /* run.S */
 void sa_xmm_read(void *to, unsigned reg);               /* movups %xmmN, (to) */

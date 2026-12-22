@@ -9,11 +9,17 @@
 static const uint8_t *src;
 static size_t left;
 static uint64_t rip;
-static unsigned copies, outs;
+static unsigned copies, outs, list;
 static int get(void) { if (!left) return 0; left--; return *src++; }
 
 int sa_copyin(uint64_t from, void *to, unsigned n)
 {
+	if (list) {
+		CHECK(n && n <= 384);
+		if (!left) return 14;
+		for (unsigned i = 0; i < n; i++) ((uint8_t *)to)[i] = (uint8_t)get();
+		return 0;
+	}
 	CHECK(n && n <= 16);
 	int avail = copies++ && from != rip ? 16 : get() & 31;  /* the code may end anywhere, or at a page's end */
 	if ((unsigned)avail < n) return 14;
@@ -28,6 +34,9 @@ int sa_copyout(const void *from, uint64_t to, unsigned n)
 	outs++;
 	return get() & 1;
 }
+
+static int wanted;
+int sa_wanted(const struct sa_regs *r, const struct sa_insn *in) { (void)r; CHECK(in->ea & 15 && (in->base < 16 || in->base == SA_NO_BASE)); return wanted; }
 
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t size)
 {
@@ -61,13 +70,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t size)
 	/* the whole step, with the features this processor has: a stub it lacks must never run */
 	struct sa_regs before = r;
 	src = d + 1, left = size - 1, rip = r.rip, copies = outs = 0;
+	wanted = *d & 7;
 	uint32_t mx = sa_mxcsr_read();
 	sa_mxcsr_write((features << 7 & 0x1f80) | (features << 13 & 0x6000) | 0x1000);
 	int ok = sa_step(&r, features & sa_cpu_features());
 	sa_mxcsr_write(mx);
 	CHECK(!memcmp(before.gpr, r.gpr, sizeof r.gpr));
+	if (!wanted) CHECK(!ok && !outs);
 	if (!ok) CHECK(r.rip == before.rip && r.rflags == before.rflags);
 	else CHECK(r.rip - before.rip >= 3 && r.rip - before.rip <= 15 && !((r.rflags ^ before.rflags) & ~0x108d5ull));
+
+	/* dyld's image list, just as free to lie */
+	struct sa_image im;
+	src = d + 1, left = size - 1, rip = 1, list = 1;
+	if (!sa_image_of(r.gpr[0], r.gpr[1], &im)) {
+		CHECK(im.name[0] && strnlen(im.name, sizeof im.name) < sizeof im.name && im.offset <= r.gpr[1]);
+		for (const char *c = im.name; *c; c++) CHECK(*c > ' ' && *c < 127 && *c != '/');
+	}
+	list = 0;
 	return 0;
 }
 

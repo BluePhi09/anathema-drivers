@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 CC=${CC:-clang}; out=${OUT:-$(mktemp -d)}
-src="../decode.c ../step.c ../run.S"
+src="../decode.c ../step.c ../image.c ../run.S"
 $CC -O2 -Wall -Wextra -Wno-missing-field-initializers -mno-mmx -mno-sse -no-pie -fno-pie cpu_test.c $src -o "$out/cpu_test"
 "$out/cpu_test" "${1:-20000}"
 $CC -g -O1 -Wall -Wextra -DSTANDALONE -fsanitize=address,undefined -fno-sanitize-recover=all fuzz.c $src -o "$out/fuzz_loop"

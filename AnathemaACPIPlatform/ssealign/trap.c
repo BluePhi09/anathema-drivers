@@ -10,9 +10,18 @@
  * a plain move and its operand is misaligned, the access is made with copyin/copyout, so with exactly the rights the
  * program itself has, and the program goes on behind it. For anything else user_trap() runs as if nothing had been there.
  *
- * boot-arg anssealign=0 turns it off, so does `sysctl kern.anssealign=0` (root). kern.anssealign_count counts. */
+ * An operand on the thread's stack is a case of its own: a compiler lays out its frames for aligned accesses, so there it
+ * mostly means that the whole stack is 8 bytes off, a bug in code m27aot made (or in what it calls). Such an access is
+ * counted and logged separately, with the image and offset, and can be left to crash.
+ *
+ * boot-arg anssealign, or `sysctl kern.anssealign` as root: 1 (default) carries out all, 2 all but those on the stack (for
+ * test runs, which should see such bugs as crashes), 0 none. kern.anssealign_count and kern.anssealign_stack count. */
 #include <mach/mach_types.h>
 #include <mach/boolean.h>
+#include <mach/mach_vm.h>
+#include <mach/task.h>
+#include <mach/task_info.h>
+#include <mach/vm_region.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -37,35 +46,92 @@ struct saved_state {
 _Static_assert(__builtin_offsetof(struct saved_state, trapno) == 0xa0, "the loader's jump reads it there");
 enum { SAVED_STATE64 = 2, USER64_CS_ = 0x2b, RFLAGS_TF = 1 << 8 };
 
-static int enabled = -1;        /* -1: the boot-arg has not been read yet */
+extern vm_map_t get_task_map(task_t);
+extern task_t current_task(void);
+
+enum { OFF, ALL, NOT_STACK };
+static int enabled = -1;        /* one of these; -1: the boot-arg has not been read yet */
 static unsigned features;
-static SInt64 done;
+static SInt64 done, stack;
 
 int sa_copyin(uint64_t from, void *to, unsigned n) { return copyin((user_addr_t)from, to, n); }
 int sa_copyout(const void *from, uint64_t to, unsigned n) { return copyout(from, (user_addr_t)to, n); }
 
-/* names each process once (two that share a slot of pids[] take turns), at most one line per second, after 32 lines one per
- * minute: a program can't fill the log with it */
+/* 32 lines at once, then one per minute: a program can't fill the log */
+struct limit { uint64_t next; unsigned lines, quiet; };
+static int may_log(struct limit *l)
+{
+	uint64_t now, was = l->next, wait;
+	clock_get_uptime(&now);
+	nanoseconds_to_absolutetime(60 * 1000000000ull, &wait);
+	if (l->lines >= 32 && (now < was || !OSCompareAndSwap64(was, now + wait, (volatile UInt64 *)&l->next))) {
+		l->quiet++;
+		return 0;
+	}
+	l->lines++;
+	return 1;
+}
+
+/* names each process once (two that share a slot take turns) */
 static void note(uint64_t rip)
 {
 	static int pids[64];
-	static uint64_t next;
-	static unsigned quiet, lines;
+	static struct limit l;
 	char name[33] = "";
 	int pid = proc_selfpid();
-	uint64_t now, was = next, wait;
-	if (pids[pid & 63] == pid) return;
-	clock_get_uptime(&now);
-	nanoseconds_to_absolutetime((lines < 32 ? 1 : 60) * 1000000000ull, &wait);
-	if (now < was || !OSCompareAndSwap64(was, now + wait, (volatile UInt64 *)&next)) {
-		quiet++;
-		return;
-	}
+	if (pids[pid & 63] == pid || !may_log(&l)) return;
 	pids[pid & 63] = pid;
-	lines++;
 	proc_selfname(name, sizeof name);
 	printf("AnathemaSSE: %s[%d] uses misaligned SSE operands (first seen at 0x%llx), carried out (%lld so far, %u by processes not named yet)\n",
-	    name, pid, rip, (long long)done, quiet);
+	    name, pid, rip, (long long)done, l.quiet);
+}
+
+/* names each place once per process */
+static void note_stack(const struct sa_regs *r, const struct sa_insn *in, int left)
+{
+	static uint64_t places[64];
+	static struct limit l;
+	char name[33] = "";
+	int pid = proc_selfpid();
+	uint64_t place = r->rip ^ (uint64_t)pid << 47;
+	unsigned slot = (unsigned)((r->rip >> 2 ^ (unsigned)pid) & 63);
+	struct task_dyld_info d = {0};
+	mach_msg_type_number_t n = TASK_DYLD_INFO_COUNT;
+	struct sa_image i;
+	if (places[slot] == place || !may_log(&l)) return;
+	places[slot] = place;
+	if (task_info(current_task(), TASK_DYLD_INFO, (task_info_t)&d, &n) || sa_image_of(d.all_image_info_addr, r->rip, &i)) {
+		strlcpy(i.name, "(no image)", sizeof i.name);
+		i.offset = r->rip;
+	}
+	proc_selfname(name, sizeof name);
+	printf("AnathemaSSE: stack off by 8, likely a translator bug: %s[%d] at %s+0x%llx, operand %s, rsp ends in %x, rbp in %x, %s\n", name, pid, i.name,
+	    i.offset, in->base == SA_RSP ? "rsp-based" : in->base == SA_RBP ? "rbp-based" : "on the stack through a pointer",
+	    (unsigned)r->gpr[SA_RSP] & 15, (unsigned)r->gpr[SA_RBP] & 15, left ? "left to crash" : "carried out");
+}
+
+/* in the memory region the stack pointer is in? rbp alone says nothing: code without frame pointers keeps data in it */
+static int on_stack(const struct sa_regs *r, const struct sa_insn *in)
+{
+	uint64_t rsp = r->gpr[SA_RSP];
+	mach_vm_address_t at = rsp;
+	mach_vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t name = MACH_PORT_NULL;
+	if (in->base == SA_RSP) return 1;
+	if (in->ea - rsp + (64ull << 20) >= 128ull << 20) return 0;     /* no stack is larger: saves the lookup */
+	if (mach_vm_region(get_task_map(current_task()), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &name)) return 0;
+	return at <= rsp && in->ea >= at && in->ea - at < size;
+}
+
+int sa_wanted(const struct sa_regs *r, const struct sa_insn *in)
+{
+	int left = enabled == NOT_STACK;
+	if (!on_stack(r, in)) return 1;
+	OSIncrementAtomic64(&stack);
+	note_stack(r, in, left);
+	return !left;
 }
 
 /* 1: the instruction is done, back to the program. 0: on to user_trap(). Called on the thread's kernel stack, interrupts
@@ -84,8 +150,8 @@ __attribute__((used, noinline)) int anathema_sse_trap(struct saved_state *s)
 		PE_parse_boot_argn("anssealign", &v, sizeof v);
 		features = sa_cpu_features();
 		__asm__ volatile("" ::: "memory");      /* features before enabled */
-		enabled = v != 0;
-		if (!v) return 0;
+		enabled = v == OFF || v == NOT_STACK ? v : ALL;
+		if (!enabled) return 0;
 	}
 	r = (struct sa_regs){{s->rax, s->rcx, s->rdx, s->rbx, s->rsp, s->rbp, s->rsi, s->rdi, s->r8, s->r9, s->r10, s->r11, s->r12, s->r13, s->r14, s->r15}, s->rip, s->rflags};
 	rip = s->rip;
@@ -118,20 +184,22 @@ __attribute__((used)) const struct { char magic[16]; int (*handler)(struct saved
 
 static int count_sysctl SYSCTL_HANDLER_ARGS
 {
-	SInt64 v = done;
+	SInt64 v = arg2 ? stack : done;
 	return SYSCTL_OUT(req, &v, sizeof v);
 }
-SYSCTL_INT(_kern, OID_AUTO, anssealign, CTLFLAG_RW | CTLFLAG_LOCKED, &enabled, 0, "carry out misaligned SSE accesses of programs");
-SYSCTL_PROC(_kern, OID_AUTO, anssealign_count, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, count_sysctl, "Q", "how many so far");
+SYSCTL_INT(_kern, OID_AUTO, anssealign, CTLFLAG_RW | CTLFLAG_LOCKED, &enabled, 0, "misaligned SSE accesses of programs: 1 carry out, 2 all but those on the stack, 0 none");
+SYSCTL_PROC(_kern, OID_AUTO, anssealign_count, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, count_sysctl, "Q", "carried out so far");
+SYSCTL_PROC(_kern, OID_AUTO, anssealign_stack, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, count_sysctl, "Q", "on the stack so far, carried out or not");
 
 void anathema_sse_start(void)
 {
-	int v = 1;
+	int v = ALL;
 	PE_parse_boot_argn("anssealign", &v, sizeof v);
 	features = sa_cpu_features();
 	__asm__ volatile("" ::: "memory");
-	enabled = v != 0;
+	enabled = v == OFF || v == NOT_STACK ? v : ALL;
 	sysctl_register_oid(&sysctl__kern_anssealign);
 	sysctl_register_oid(&sysctl__kern_anssealign_count);
-	printf("AnathemaSSE: misaligned SSE accesses of programs are %s\n", v ? "carried out" : "refused (anssealign=0)");
+	sysctl_register_oid(&sysctl__kern_anssealign_stack);
+	printf("AnathemaSSE: misaligned SSE accesses of programs are %s\n", !enabled ? "refused (anssealign=0)" : enabled == ALL ? "carried out" : "carried out, except on the stack (anssealign=2)");
 }

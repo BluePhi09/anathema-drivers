@@ -78,18 +78,18 @@ int sa_decode(const uint8_t *code, unsigned n, const struct sa_regs *r, unsigned
 	}
 
 	uint64_t ea = 0;
-	unsigned disp = mod == 1 ? 1 : mod == 2 ? 4 : 0, riprel = 0;
+	unsigned disp = mod == 1 ? 1 : mod == 2 ? 4 : 0, riprel = 0, reg = SA_NO_BASE;
 	if (rm == 4) {
 		if (i >= n) return -1;
 		uint8_t sib = code[i++];
 		unsigned index = ((sib >> 3) & 7) | (rex & 2) << 2, base = sib & 7;
 		if (index != 4) ea = r->gpr[index] << (sib >> 6);
 		if (base == 5 && mod == 0) disp = 4;
-		else ea += r->gpr[base | (rex & 1) << 3];
+		else reg = base | (rex & 1) << 3, ea += r->gpr[reg];
 	} else if (rm == 5 && mod == 0) {
 		disp = 4;
 		riprel = 1;
-	} else ea = r->gpr[rm | (rex & 1) << 3];
+	} else reg = rm | (rex & 1) << 3, ea = r->gpr[reg];
 	if (n - i < disp + !!(flags & SA_IMM)) return -1;
 	if (disp == 1) ea += (uint64_t)(int64_t)(int8_t)code[i];
 	else if (disp == 4)
@@ -100,6 +100,7 @@ int sa_decode(const uint8_t *code, unsigned n, const struct sa_regs *r, unsigned
 	if (a32) ea = (uint32_t)ea;
 
 	out->ea = ea;
+	out->base = (uint8_t)reg;
 	out->len = (uint8_t)i;
 	out->kind = (uint8_t)kind;
 	out->reg = (uint8_t)(((modrm >> 3) & 7) | (rex & 4) << 1);

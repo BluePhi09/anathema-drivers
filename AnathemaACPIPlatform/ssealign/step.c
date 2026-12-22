@@ -14,7 +14,7 @@ int sa_step(struct sa_regs *r, unsigned features)
 		n = 4096 - (r->rip & 4095);     /* the next page may not be there: the instruction can end before it */
 		if (n >= sizeof code || sa_copyin(r->rip, code, n)) return 0;
 	}
-	if (sa_decode(code, n, r, features, &in) || !(in.ea & 15)) return 0;
+	if (sa_decode(code, n, r, features, &in) || !(in.ea & 15) || !sa_wanted(r, &in)) return 0;
 
 	if (in.kind == SA_STORE) {
 		sa_xmm_read(d, in.reg);

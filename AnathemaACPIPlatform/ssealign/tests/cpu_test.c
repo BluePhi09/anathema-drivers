@@ -40,6 +40,8 @@ static int emulate, steps, sig, trap;   /* sig: the instruction ended in this si
 int sa_copyin(uint64_t from, void *to, unsigned n) { for (unsigned i = 0; i < n; i++) ((volatile uint8_t *)to)[i] = ((uint8_t *)from)[i]; return 0; }
 int sa_copyout(const void *from, uint64_t to, unsigned n) { for (unsigned i = 0; i < n; i++) ((volatile uint8_t *)to)[i] = ((const uint8_t *)from)[i]; return 0; }
 
+int sa_wanted(const struct sa_regs *r, const struct sa_insn *in) { (void)r, (void)in; return 1; }
+
 static const int greg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
 static void handler(int s, siginfo_t *si, void *u)
 {
