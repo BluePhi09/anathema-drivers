@@ -38,6 +38,8 @@
 #include <kern/locks.h>
 #include <sys/kauth.h>
 #include <sys/vnode.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include "unimpl.h"
 #include "calls.h"
 #include "sbops.h"
@@ -227,6 +229,8 @@ struct anx_cx {
     const struct anx_ctr *ctr;
     const char *path;
     uint32_t plen;
+    struct vnode *vp; /* the file, or (parent) the directory it is created in; NULL: no file */
+    int parent;
 };
 static const char anx_ext_container[] = "com.apple.sandbox.container";
 
@@ -251,6 +255,39 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         if (!v) return -1;
         kfree_data_external(v, strlen(v) + 1);
         return 1;
+    }
+    case 0x39: /* file-attribute: local-filesystem (4), root-filesystem (5) from the mount, sip-protected (0) from the
+                * file's restricted flag; the other 33 are not known */
+        if (rx || !cx->vp) return -1;
+        if (arg == 4 || arg == 5) {
+            mount_t mp = vnode_mount(cx->vp);
+            uint64_t fl = mp ? vfs_flags(mp) : 0;
+            return mp ? !!(fl & (arg == 4 ? MNT_LOCAL : MNT_ROOTFS)) : -1;
+        }
+        if (arg == 0 && !cx->parent) {
+            struct vnode_attr va;
+            VATTR_INIT(&va);
+            VATTR_WANTED(&va, va_flags);
+            if (vnode_getattr(cx->vp, &va, vfs_context_current()) || !VATTR_IS_SUPPORTED(&va, va_flags)) return -1;
+            return !!(va.va_flags & SF_RESTRICTED);
+        }
+        return -1;
+    case 0x02: { /* mount-relative-path: the path below the file's mount point */
+        mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
+        struct vfsstatfs *st = mp ? vfs_statfs(mp) : 0;
+        const uint8_t *g;
+        if (rx || !st || !cx->path || !(g = anx_sbp_obj(p, arg, &n))) return -1;
+        const char *on = st->f_mntonname, *rel = cx->path;
+        uint32_t ol = (uint32_t)strlen(on), rl = cx->plen;
+        if (ol > 1) {
+            if (ol > rl) return -1;
+            for (uint32_t i = 0; i < ol; i++)
+                if (on[i] != rel[i]) return -1;
+            if (ol < rl && rel[ol] != '/') return -1;
+            rel += ol, rl -= ol;
+            if (!rl) rel = "/", rl = 1;
+        }
+        return anx_pat_match(p, g, n, rel, rl, unsure);
     }
     case 0x2b: /* process-attribute: is-sandboxed (5) holds for a process that runs this profile */
         return !rx && arg == 5 ? 1 : -1;
@@ -282,7 +319,13 @@ static size_t anx_unsure_text(char *b, size_t cap, const struct anx_sbr *r) {
         if (r->unsure & (1u << i)) {
             if (at) at += anx_strlcpy(b + at, ",", cap - at);
             at += anx_strlcpy(b + at, names[i], cap - at);
-            if (i == 2 && r->unknown_filter) at += anx_fmt_x(b + at, cap - at, r->unknown_filter);
+            if (i == 2 && r->unknown_filter) {
+                at += anx_fmt_x(b + at, cap - at, r->unknown_filter);
+                if (r->unknown_arg != 0xffff) {
+                    at += anx_strlcpy(b + at, "=", cap - at);
+                    at += anx_fmt_u(b + at, cap - at, r->unknown_arg);
+                }
+            }
         }
     return at;
 }
@@ -319,8 +362,8 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
 /* asks f (process p's profile) question q about subject subj; who is p's name. The errno to return: 0 unless
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
-                      const char *subj, const char *asker) {
-    struct anx_cx cx = { p, c, q->path, q->plen };
+                      const char *subj, const char *asker, struct vnode *vp, int parent) {
+    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent };
     struct anx_sbr r;
     q->filter = anx_cx_filter;
     q->regex = 0; /* AppleMatch's matching is not known (QUESTIONS.md Q22): every regex is "not known" */
@@ -373,7 +416,7 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
         q.vtype = name ? vtype : anx_vtype(vp);
         for (int k = 0; k < nops && !e; k++) {
             q.op = ops[k];
-            e = anx_decide(p, who, f, c, &q, buf, 0);
+            e = anx_decide(p, who, f, c, &q, buf, 0, vp, name != 0);
         }
     }
     if (buf) IOFreeData(buf, ANX_PATH_MAX);
@@ -785,7 +828,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     proc_name(proc_pid(t), who, sizeof who);
     if (!e) {
         proc_selfname(asker, sizeof asker);
-        int d = anx_decide(t, who, f, c, &q, subj, asker);
+        int d = anx_decide(t, who, f, c, &q, subj, asker, 0, 0);
         uint64_t one = 1;
         if (d) e = copyout(&one, a[0], 8);
     }

@@ -102,6 +102,7 @@ struct anx_sbr {
     int which;            /* 0 platform, 1 the process's own, 2.. its base chain */
     uint32_t unsure;      /* ANX_UNSURE_* seen on the walks that decided */
     uint8_t unknown_filter;
+    uint16_t unknown_arg; /* its argument */
 };
 
 static inline uint16_t anx_le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -534,7 +535,7 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
     if (q->num_id && q->num_id == id && t == 3) return rx ? anx_sbp_bitmask(p, arg, q->num) : arg == q->num;
     int m = q->filter ? q->filter(q->cx, p, id, rx, arg, &r->unsure) : -1;
     if (m < 0) {
-        if (!r->unknown_filter) r->unknown_filter = (uint8_t)id;
+        if (!r->unknown_filter) r->unknown_filter = (uint8_t)id, r->unknown_arg = rx ? 0xffff : arg;
         r->unsure |= ANX_UNSURE_FILTER;
         return 0;
     }
@@ -602,7 +603,7 @@ static inline void anx_sb_walk(const struct anx_sbp *p, const struct anx_sbq *q,
  * then own (NULL: not sandboxed) and its base chain while the answer is delegate. Returns r->err. */
 static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_sbp *own, const struct anx_sbq *q,
                                struct anx_sbr *r) {
-    *r = (struct anx_sbr){ 0, 0, -1, 0, 0, 0 };
+    *r = (struct anx_sbr){ 0, 0, -1, 0, 0, 0, 0 };
     if (platform) {
         anx_sb_walk(platform, q, r);
         if (r->flags & ANX_A_DELEGATE) { /* unresolved delegation in the platform profile: deny + report */
@@ -612,7 +613,7 @@ static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_
         if (r->err || (r->flags & ANX_A_AUTHORITY)) return r->err;
     }
     if (!own) return r->err;
-    struct anx_sbr o = { 0, 0, -1, 1, r->unsure, 0 };
+    struct anx_sbr o = { 0, 0, -1, 1, r->unsure, 0, 0 };
     const struct anx_sbp *at = own;
     anx_sb_walk(at, q, &o);
     for (int d = 2; (o.flags & ANX_A_DELEGATE) && at->base && d < 2 + ANX_SB_CHAIN_MAX; d++) {
