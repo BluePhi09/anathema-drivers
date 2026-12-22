@@ -1029,6 +1029,7 @@ SYSCTL_INT(_security_mac_sandbox, OID_AUTO, profile_pid, CTLFLAG_RW | CTLFLAG_LO
 static int anx_sysctl_profile SYSCTL_HANDLER_ARGS {
     struct anx_prof *f = 0;
     struct anx_ctr *c = 0;
+    if (proc_suser(current_proc())) return EPERM; /* it holds other users' container paths */
     if (anx_profile_pid) {
         struct proc *q = proc_find(anx_profile_pid);
         if (!q) return ESRCH;
