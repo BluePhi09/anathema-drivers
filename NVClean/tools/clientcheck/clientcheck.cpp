@@ -642,6 +642,27 @@ static int inChild(void (*fn)(int), int arg)
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
 
+static int32_t raceCh; static uint32_t raceRc = 0xffffffff;
+static void *raceExec(void *) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; raceRc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
+// a thread's EXEC waits for a sync object while another thread frees its channel
+static void execAndFree(void)
+{
+    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
+    uint64_t zero = 0, h = 0;
+    pthread_t th;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &C) && !call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi) && !chanNew(&raceCh));
+    CHECK(!call(AGPU_SYNC_CREATE, &zero, 1, nullptr, 0, &h, 1) && h == 1);
+    pthread_create(&th, nullptr, raceExec, nullptr);
+    usleep(100000);
+    h = (uint64_t)raceCh;
+    CHECK(!call(AGPU_CHANNEL_FREE, &h, 1, nullptr, 0));
+    agpu_sync_point pt = { 1, 0, 1 };
+    call(AGPU_SYNC_SIGNAL, nullptr, 0, &pt, sizeof pt);
+    pthread_join(th, nullptr);
+    CHECK(raceRc == (uint32_t)kIOReturnNoDevice);
+    printf("race: EXEC came back with 0x%x\n", raceRc);
+    IOServiceClose(C);
+}
 int main(int argc, char **argv)
 {
     struct sigaction sa = {};
@@ -651,6 +672,7 @@ int main(int argc, char **argv)
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
     model_turing = family && !strcmp(family, "turing");
 
+    if (argc > 1 && !strcmp(argv[1], "race")) return result(inChild([](int) { execAndFree(); }, 0)) ? 1 : 0;
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
     // each part in a process of its own, side by side: what it prints is whole lines
