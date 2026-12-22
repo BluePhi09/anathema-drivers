@@ -1,10 +1,11 @@
 // AnathemaFB: Anathema's own IOFramebuffer for real PCs, replacing IONDRVFramebuffer's firmware framebuffer.
-// Off unless boot-arg `anfb` has bit 0: then this driver outbids IONDRV on the display's PCI device.
+// QEMU's virtio-gpu: taken by default, anfb=0 turns it off. Any other display only with boot-arg `anfb` bit 0: then
+// this driver outbids IONDRV on the display's PCI device (probe_policy.h).
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
-// virtio-gpu (QEMU): the display with anfb; its 3D user client (Vulkan through Venus) also needs boot-arg anvgpu3d=1.
+// virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -20,6 +21,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
+#include "probe_policy.h"
 #include "../AnathemaAccel/AnaScanout.h"
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
@@ -63,7 +65,10 @@ class AnathemaFB : public IOFramebuffer {
 	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
-	bool wsaaTaken;                // WindowServer's accelerated/unaccelerated state ('wsrv') is accepted (anametal set)
+	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
+	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
+	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
+	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -148,16 +153,25 @@ static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
-	uint32_t flags = 0;
-	if (!PE_parse_boot_argn("anfb", &flags, sizeof(flags)) || !(flags & kANFBEnable)) return nullptr;
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
+	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID), device = pci->configRead16(kIOPCIConfigDeviceID);
+	uint32_t flags = 0;
+	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
+	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
+	switch (way) {
+	case kFBWayDefault: FB_LOG("%04x:%04x taken by default (virtio-gpu, no anfb boot-arg; anfb=0 turns it off)", vendor, device); break;
+	case kFBWayArg: FB_LOG("%04x:%04x taken (anfb=%u)", vendor, device, flags); break;
+	case kFBWayOff: FB_LOG("%04x:%04x off by anfb=%u: left to IONDRV", vendor, device, flags); break;
+	case kFBWayOptIn: FB_LOG("%04x:%04x opt-in, no anfb bit 0: left to IONDRV", vendor, device); break;
+	}
+	if (!fbProbeTakes(way)) return nullptr;
+	if (way == kFBWayDefault) flags = kANFBEnable;
 	if (!IOFramebuffer::probe(provider, score)) return nullptr;
 	bzero(&hw, sizeof(hw));
 	hw.pci = pci;
 	hw.flags = flags;
-	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
-	hw.deviceID = pci->configRead16(kIOPCIConfigDeviceID);
+	hw.deviceID = device;
 	pci->setMemoryEnable(true);
 	bool ok = false;
 	if (vendor == 0x1234 && hw.deviceID == 0x1111) {
@@ -165,7 +179,7 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 		ok = bochsProbe(&hw);
 	} else if (vendor == 0x8086 && (hw.kind = intelKind(hw.deviceID)) != kFBNone) {
 		ok = intelProbe(&hw);
-	} else if (vendor == 0x1af4 && hw.deviceID == 0x1050) {
+	} else if (fbIsVirtioGPU(vendor, hw.deviceID)) {
 		hw.kind = kFBVirtio;
 		ok = virtioProbe(&hw);
 	}
@@ -205,9 +219,6 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
-	// WindowServer's accelerated state only where the Metal display path exists: virtio-gpu (as AnathemaGA)
-	uint32_t anametal = 0;
-	wsaaTaken = hw.kind == kFBVirtio && PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -341,11 +352,11 @@ IODeviceMemory *AnathemaFB::getVRAMRange()
 }
 
 // What CoreDisplay asks about the mode while it sets up the display pipe ("Invalid end point size", spec 14): only
-// with anametal (wsaaTaken), only the first few calls of each kind.
+// with Metal on (metalOn()), only the first few calls of each kind.
 #define MODE_QUERY_LOG(kind, fmt, ...)                                                             \
 	do {                                                                                           \
 		static int n_;                                                                             \
-		if (wsaaTaken && n_++ < 6) FB_LOG("output %u: %s: " fmt, hw.head, kind, ##__VA_ARGS__);    \
+		if (metalOn() && n_++ < 6) FB_LOG("output %u: %s: " fmt, hw.head, kind, ##__VA_ARGS__);    \
 	} while (0)
 
 IOReturn AnathemaFB::getDisplayModes(IODisplayModeID *ids)
@@ -464,7 +475,7 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 	}
 	IOReturn r = IOFramebuffer::getAttribute(attribute, value);
 	static int n;
-	if (wsaaTaken && n++ < 24)
+	if (metalOn() && n++ < 24)
 		FB_LOG("output %u: getAttribute('%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (char)(attribute >> 24),
 		       (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
 		       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
@@ -507,15 +518,15 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		// WindowServer says whether it draws this display with the CPU (unaccelerated) or the GPU (accelerated, frames
 		// flipped in by the accelerator's display pipe), and when it moves between the two. IOFramebuffer keeps the
 		// state only when the driver accepts it; its own answer is "unsupported", which left WindowServer on the
-		// CPU path. Accepted where the Metal layer is set up (anametal); the frame still reaches the host the same
+		// CPU path. Accepted where the Metal layer is set up (metalOn); the frame still reaches the host the same
 		// way in both: the display pipe copies it into this framebuffer, which the refresh sends on.
 		static const char *const names[] = {"unaccelerated", "accelerated", "from accelerated", "to accelerated",
 		                                    "sleep", "driver open"};
 		uint32_t v = (uint32_t)value, st = v & kIOWSAA_StateMask;
-		bool take = wsaaTaken && st <= kIOWSAA_Sleep;
+		bool take = metalOn() && st <= kIOWSAA_Sleep;
 		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
 		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
-		       take ? "accepted" : "left to IOFramebuffer (anametal=0)");
+		       take ? "accepted" : "left to IOFramebuffer (Metal off)");
 		if (!take) return IOFramebuffer::setAttribute(attribute, value);
 		wsaa = v;
 		setProperty("AnathemaWSAA", (unsigned long long)v, 32);
@@ -581,7 +592,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	default: {
 		IOReturn r = IOFramebuffer::getAttributeForConnection(index, attribute, value);
 		static int n;
-		if (wsaaTaken && n++ < 24)
+		if (metalOn() && n++ < 24)
 			FB_LOG("output %u: getAttributeForConnection(%d, '%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (int)index,
 			       (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
 			       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
@@ -772,7 +783,7 @@ IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 	return kIOReturnSuccess;
 }
 
-// "AnathemaFBAnnounceMode" / announceMode (from AnathemaGA, anametal only): the current mode announced again as a
+// "AnathemaFBAnnounceMode" / announceMode (from AnathemaGA, Metal on only): the current mode announced again as a
 // mode-change pair. The accelerator's display pipe becomes usable only inside a WillChange/DidChange pair it sees after
 // it exists (gpu-cleanroom spec 07, section 1); ours finished its mode set before the accelerator started, and without
 // WindowServer (or before it sets a mode) none follows.
@@ -781,8 +792,8 @@ IOReturn AnathemaFB::opAnnounceMode(IOService *s)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (!fb) return kIOReturnBadArgument;
 	IOWorkLoop *wl = fb->getWorkLoop();
-	FB_LOG("output %u: mode announce asked (anametal %d, work loop %p)", fb->hw.head, fb->wsaaTaken, wl);
-	if (!fb->wsaaTaken) return kIOReturnNotPermitted;
+	FB_LOG("output %u: mode announce asked (Metal %d, work loop %p)", fb->hw.head, fb->metalOn(), wl);
+	if (!fb->metalOn()) return kIOReturnNotPermitted;
 	if (!wl) return kIOReturnNotReady;
 	return wl->runAction(
 	    [](OSObject *o, void *, void *, void *, void *) -> IOReturn {
