@@ -1112,14 +1112,15 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     printf("AnathemaSandbox: AMFI registration not called (AMFI is linked codeless; AnathemaAMFI holds \"AMFI\")\n");
 #endif
     e = mac_policy_register(&anx_conf, &anx_handle, 0);
-    printf("AnathemaSandbox: policy \"Sandbox\" %s (%d), %d hook stubs; containers kept, profile evaluator %s%s%s, "
-           "unimplemented calls logged (sysctl security.mac.sandbox.unimpl)\n",
-           e ? "NOT registered" : "registered", e, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
-           anx_enforce_proc[0] ? " for " : "", anx_enforce_proc, 0
+    static const int stubs = 0
 #define H(slot, name, desc) +1
 #include "hooks.h"
 #undef H
-    );
+        ;
+    printf("AnathemaSandbox: policy \"Sandbox\" %s (%d), %d hook stubs; containers kept, profile evaluator %s%s%s, "
+           "unimplemented calls logged (sysctl security.mac.sandbox.unimpl)\n",
+           e ? "NOT registered" : "registered", e, stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
+           anx_enforce_proc[0] ? " for " : "", anx_enforce_proc);
     /* a registered policy must never be unloaded, and Quarantine cannot work without one */
     return e ? KERN_FAILURE : KERN_SUCCESS;
 }
