@@ -1,0 +1,132 @@
+/* Host test of devid.c on the signatures tests/mkdevid.py makes with its own throwaway root (no Apple certificate).
+ *   devid_test DIR      (DIR = mkdevid.py's output)
+ * Every case must give the status, category, CS flags and team mkdevid.py expects; then the valid signature is cut
+ * short and has each byte changed in turn (with the sanitizers in tests/run.sh, any read outside it fails the run), and
+ * no change inside the CodeDirectory may still verify. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../devid.h"
+#include "../trustcache.h"
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static unsigned char *slurp(const char *dir, const char *name, size_t *n) {
+    char path[1024];
+    FILE *f;
+    unsigned char *b;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    if (!(f = fopen(path, "rb"))) { printf("cannot open %s\n", path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    *n = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    b = malloc(*n ? *n : 1);
+    if (fread(b, 1, *n, f) != *n) exit(2);
+    fclose(f);
+    return b;
+}
+
+static const struct { const char *name; int st; } ST[] = {
+    {"OK", ANX_DV_OK}, {"NO_CMS", ANX_DV_NO_CMS}, {"SUPERBLOB", ANX_DV_SUPERBLOB}, {"CMS", ANX_DV_CMS},
+    {"DIGEST", ANX_DV_DIGEST}, {"AGILITY", ANX_DV_AGILITY}, {"SIGNATURE", ANX_DV_SIGNATURE},
+    {"ALGORITHM", ANX_DV_ALGORITHM}, {"CHAIN", ANX_DV_CHAIN}, {"ANCHOR", ANX_DV_ANCHOR}, {"LINK", ANX_DV_LINK},
+    {"CA", ANX_DV_CA}, {"EXTENSION", ANX_DV_EXTENSION}, {"POLICY", ANX_DV_POLICY}, {"KIND", ANX_DV_KIND},
+    {"TEAM", ANX_DV_TEAM}, {"ENT_FORMAT", ANX_DV_ENT_FORMAT}, {"ENT_PLATFORM", ANX_DV_ENT_PLATFORM},
+    {"ENT_PROFILE", ANX_DV_ENT_PROFILE},
+};
+static int status_of(const char *s) {
+    for (size_t i = 0; i < sizeof ST / sizeof ST[0]; i++)
+        if (!strcmp(ST[i].name, s)) return ST[i].st;
+    printf("unknown status %s\n", s);
+    exit(2);
+}
+
+static void hex_is(const unsigned char *h, size_t n, const char *want, const char *what) {
+    char got[257];
+    for (size_t i = 0; i < n; i++) sprintf(got + 2 * i, "%02x", h[i]);
+    CHECK(!strcmp(got, want), "%s: %s", what, got);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : ".";
+    size_t rn, n;
+    unsigned char *rootsder = slurp(dir, "roots.der", &rn), h[64];
+    static struct anx_roots roots, none;
+    void *work = malloc(anx_devid_work_size());
+    struct anx_devid_result r;
+    char path[1024], name[128], st[32], team[64];
+    unsigned long cd_at, cat, add;
+    int cases = 0;
+    FILE *f;
+
+    /* the hashes the CMS and certificates use, on FIPS 180-4's "abc" */
+    anx_sha1((const unsigned char *)"abc", 3, h);
+    hex_is(h, 20, "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1");
+    anx_sha512_family((const unsigned char *)"abc", 3, h, 1);
+    hex_is(h, 48, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7", "sha384");
+    anx_sha512_family((const unsigned char *)"abc", 3, h, 0);
+    hex_is(h, 64, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "sha512");
+    /* 112 bytes: the padding block of its own */
+    {
+        unsigned char m[112];
+        memset(m, 'a', sizeof m);
+        anx_sha512_family(m, sizeof m, h, 0);
+        hex_is(h, 8, "c01d080efd492776", "sha512 of 112 a");
+    }
+
+    CHECK(anx_roots_load(&roots, rootsder, rn) == 1, "roots: %d", roots.count);
+    CHECK(anx_roots_load(&none, rootsder, rn - 1) == -1 && none.count == 0, "a cut root loads");
+    none.count = 0;
+
+    snprintf(path, sizeof path, "%s/cases.txt", dir);
+    if (!(f = fopen(path, "r"))) return 2;
+    while (fscanf(f, "%127s %lu %31s %lu %lx %63s", name, &cd_at, st, &cat, &add, team) == 6) {
+        char file[160];
+        unsigned char *sb;
+        int want = status_of(st), got;
+        snprintf(file, sizeof file, "%s.sig", name);
+        sb = slurp(dir, file, &n);
+        got = anx_devid_check(sb, n, sb + cd_at, &roots, work, &r);
+        CHECK(got == want, "%s: status %s (%d), want %s", name, anx_devid_reason(got), got, st);
+        CHECK(r.category == cat && r.cs_add == add, "%s: category %u cs_add %#x, want %lu %#lx", name, r.category, r.cs_add, cat, add);
+        CHECK((r.kind != ANX_DEVID_NONE) == (want == ANX_DV_OK), "%s: kind %d", name, r.kind);
+        if (want == ANX_DV_OK) CHECK(!strcmp(r.team, team), "%s: team '%s'", name, r.team);
+        CHECK(r.signer_type == (cat == 4 ? 6u : 0u), "%s: signer type %u", name, r.signer_type);
+        CHECK(anx_devid_has_cms(sb, n) == (want != ANX_DV_NO_CMS), "%s: has_cms", name);
+        if (want != ANX_DV_OK && want >= ANX_DV_ENT_FORMAT) CHECK(r.key[0], "%s: no key named", name);
+        /* the same signature with no roots never verifies */
+        if (want == ANX_DV_OK) {
+            got = anx_devid_check(sb, n, sb + cd_at, &none, work, &r);
+            CHECK(got == ANX_DV_ANCHOR && r.kind == ANX_DEVID_NONE, "%s without roots: %s", name, anx_devid_reason(got));
+        }
+        if (!strcmp(name, "devid_ok")) {
+            /* cut short anywhere, and every byte changed */
+            unsigned char *c = malloc(n);
+            size_t cd_len = (size_t)sb[cd_at + 4] << 24 | sb[cd_at + 5] << 16 | sb[cd_at + 6] << 8 | sb[cd_at + 7], k;
+            int ok_flips = 0;
+            for (k = 0; k < n; k++) {
+                memcpy(c, sb, k);
+                got = anx_devid_check(c, k, c + (cd_at < k ? cd_at : 0), &roots, work, &r);
+                CHECK(got != ANX_DV_OK, "devid_ok cut to %zu still verifies", k);
+            }
+            for (k = 0; k < n; k++) {
+                memcpy(c, sb, n);
+                c[k] ^= 0xff;
+                got = anx_devid_check(c, n, c + cd_at, &roots, work, &r);
+                if (k >= cd_at && k < cd_at + cd_len) CHECK(got != ANX_DV_OK, "CodeDirectory byte %zu changed still verifies", k);
+                ok_flips += got == ANX_DV_OK;
+            }
+            printf("devid_ok: %zu bytes; %d one-byte changes still verify (none inside the CodeDirectory)\n", n, ok_flips);
+            free(c);
+        }
+        free(sb);
+        cases++;
+    }
+    fclose(f);
+    CHECK(cases >= 29, "only %d cases", cases);
+    printf("devid: %d cases, %d failures\n", cases, fails);
+    free(work);
+    free(rootsder);
+    return fails != 0;
+}

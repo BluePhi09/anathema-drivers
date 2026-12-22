@@ -28,6 +28,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "trustcache.h"
+#include "devid.h"
 
 struct proc;
 extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
@@ -166,7 +167,7 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
  * security/mac_vfs.c). The hook never
  * refuses a signature (always returns 0), never writes a fatal description (that panics with error 0) and only adds
- * those two bits. The validation category stays as the loader's AMFI interface stand-in sets it (design P5, not done).
+ * those two bits (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
  * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
  * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
@@ -180,6 +181,56 @@ SYSCTL_INT(_kern, OID_AUTO, anx_tc_platform, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_t
 SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_calls, "vnode_check_signature calls");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_marked, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_marked, "signatures marked platform");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_odd, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_sig_odd, "calls not of the expected shape, left alone");
+
+/* Developer ID and Mac App Store code (devid.c, sec-cleanroom spec 13): when the CMS signs this CodeDirectory under one
+ * of Apple's roots, the chain is Developer ID (0x20) or Mac App Store (0x40), the CodeDirectory's team id is the leaf's OU
+ * and the entitlements are ones such code holds without a provisioning profile, the signature gets what AMFI gives it on
+ * a Mac: CS_SIGNED (so csops answers its team id, identity and, with #415's gate, its entitlements), the entitlement
+ * bits (CS_KILL, CS_RESTRICT), validation category 6 or 4 (kept by the loader's setter) and, for the App Store, signer
+ * type 6. Everything else stays exactly as before: no CS_SIGNED, category NONE, no team id from csops. Only adds bits.
+ * The roots are Apple's public ones, fetched and pinned by SHA-256 at build time (build.sh, roots_data.c); a build
+ * without them verifies nothing. anx_devid=0 turns it off. */
+extern const unsigned char anx_apple_roots[];
+extern const unsigned int anx_apple_roots_len;
+extern int csblob_set_validation_category(struct cs_blob *blob, unsigned int category);
+extern const uint8_t *csblob_get_addr(struct cs_blob *blob);
+extern unsigned long csblob_get_size(struct cs_blob *blob);
+extern const uint8_t *csblob_get_code_directory(struct cs_blob *blob);
+extern void *IOMallocData(unsigned long size);
+extern void IOFreeData(void *p, unsigned long size);
+static struct anx_roots anx_roots;
+static int anx_devid = 1;
+static uint64_t anx_devid_verified, anx_devid_refused;
+SYSCTL_INT(_kern, OID_AUTO, anx_devid, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid, 0, "Developer ID / App Store check, boot argument anx_devid");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_verified, "signatures verified as Developer ID or App Store");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_refused, "CMS signatures left unverified");
+
+static void anx_devid_attach(struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type) {
+    static int said;
+    const uint8_t *sb = csblob_get_addr(blob);
+    unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
+    struct anx_devid_result r;
+    const char *id;
+    void *w;
+    if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return;
+    if (!(w = IOMallocData(wn))) return;
+    anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
+    IOFreeData(w, wn);
+    id = csblob_get_identity(blob);
+    if (r.kind != ANX_DEVID_NONE) {
+        *cs_flags |= r.cs_add;
+        if (r.signer_type && signer_type) *signer_type = r.signer_type;
+        csblob_set_validation_category(blob, r.category);
+        __atomic_fetch_add(&anx_devid_verified, 1, __ATOMIC_RELAXED);
+    } else
+        __atomic_fetch_add(&anx_devid_refused, 1, __ATOMIC_RELAXED);
+    if (said < 48) {
+        said++;
+        printf("AnathemaAMFI: %s %s: %s%s%s, team %s, category %u, adds %x\n", r.kind == ANX_DEVID_APP_STORE ? "App Store" :
+               r.kind ? "Developer ID" : "CMS signature", id ? id : "(no identifier)", anx_devid_reason(r.status),
+               r.key[0] ? " " : "", r.key, r.team[0] ? r.team : "-", r.category, r.cs_add);
+    }
+}
 
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
                                      unsigned int *signer_type, int flags, unsigned int platform, char **fatal_desc,
@@ -201,7 +252,10 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     }
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
-    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) return 0;
+    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
+        anx_devid_attach(blob, cs_flags, signer_type);
+        return 0;
+    }
     *cs_flags = f;
     __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);
     if (said < 16) {
@@ -259,6 +313,21 @@ int anx_amfi_register(void) {
                "turns it off); relaxes a security check\n", anx_tc.count);
     } else
         printf("AnathemaAMFI: anx_tc_platform=0: no platform marking\n");
+    {
+        int v = 1;
+        PE_parse_boot_argn("anx_devid", &v, sizeof v);
+        anx_devid = v != 0;
+        if (anx_roots_load(&anx_roots, anx_apple_roots, anx_apple_roots_len) < 0 || !anx_roots.count)
+            printf("AnathemaAMFI: no Apple roots built in: Developer ID and App Store code stays unverified\n");
+        else if (!anx_tc_platform)
+            printf("AnathemaAMFI: anx_tc_platform=0: Developer ID and App Store code stays unverified\n");
+        else
+            printf("AnathemaAMFI: Developer ID / App Store check %s, %d Apple roots (anx_devid=0 turns it off)\n",
+                   anx_devid ? "on" : "off", anx_roots.count);
+    }
+    sysctl_register_oid(&sysctl__kern_anx_devid);
+    sysctl_register_oid(&sysctl__kern_anx_devid_verified);
+    sysctl_register_oid(&sysctl__kern_anx_devid_refused);
     sysctl_register_oid(&sysctl__kern_anx_tc_platform);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);

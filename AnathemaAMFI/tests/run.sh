@@ -14,3 +14,9 @@ if ! $cc $flags -fsanitize=address,undefined -o "$T/tc" "$H/trustcache_test.c" "
 	$cc $flags -o "$T/tc" "$H/trustcache_test.c" "$H/../trustcache.c"
 fi
 "$T/tc" "$@"
+# Developer ID / App Store check (devid.c) on signatures made with our own throwaway root (mkdevid.py, needs `cryptography`)
+python3 -I "$H/mkdevid.py" "$T/devid"
+if ! $cc $flags -fsanitize=address,undefined -o "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c" 2>/dev/null; then
+	$cc $flags -o "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c"
+fi
+"$T/dv" "$T/devid"
