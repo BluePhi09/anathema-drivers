@@ -92,6 +92,7 @@ extern bool research_mode_state(void);
 extern bool extended_research_mode_state(void);
 extern int restricted_execution_mode_state(void);
 extern int vnode_getfromfd(vfs_context_t ctx, int fd, struct vnode **vpp);
+extern void read_random(void *buffer, unsigned int numBytes);
 
 /* struct mac_policy_conf, the part every xnu has had since 10.5 (as AnathemaAMFI's policy.c) */
 struct anx_policy_conf {
@@ -249,11 +250,12 @@ struct anx_cx {
     uint32_t plen;
     struct vnode *vp; /* the file, or (parent) the directory it is created in; NULL: no file */
     int parent;
-    char *cfold;      /* the container path folded like a subject path, made on first use */
-    int cfl;
+    const char *name; /* the name subject (q->name), its filter id */
+    uint32_t nlen;
+    int name_id;
+    const char *iclass; /* issue / consume checks: the extension class asked for (0x18), else NULL */
     const char *ent;  /* the entitlement %entitlement-load named last (0x1e) */
 };
-static const char anx_ext_container[] = "com.apple.sandbox.container";
 #define ANX_PATH_MAX 1024
 #define ANX_DPATH_MAX (3 * ANX_PATH_MAX) /* a folded path: NFD may be longer than its input */
 
@@ -485,30 +487,34 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
         return m;
     }
-    case ANX_F_EXTENSION:
-        /* Extensions are not issued for real yet (calls 5/6 are placeholders). One is known anyway: the container
-         * extension libsecinit consumes right after call 0 names the same container root (spec/14 §5), so the
-         * container path stands for it, with §3.4's subtree rule. Every other class: not known. */
-        if (!rx && (s = anx_sbp_str(p, arg, &n)) && anx_streq0(s, anx_ext_container) && cx->ctr && cx->path) {
-            if (!cx->cfold) {
-                char *b = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
-                if (!b) return ANX_FERR(ENOMEM);
-                anx_strlcpy(b, cx->ctr->path, ANX_PATH_MAX);
-                cx->cfl = (int)anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
-                cx->cfold = b;
-            }
-            const char *c = cx->cfold + ANX_PATH_MAX;
-            uint32_t l = (uint32_t)cx->cfl;
-            while (l > 1 && c[l - 1] == '/') l--;
-            if (l > cx->plen) return 0;
-            for (uint32_t i = 0; i < l; i++)
-                if (c[i] != cx->path[i]) return 0;
-            if (l == cx->plen || cx->path[l] == '/' || (l == 1 && c[0] == '/')) return 1;
-            return cx->plen - l == 12 && cx->path[l] == '.' && cx->path[l + 1] == 's' && cx->path[l + 2] == 'b' &&
-                   cx->path[l + 3] == '-';
+    case ANX_F_EXTENSION: { /* the process's consumed extensions of the class (spec/14 §3.4) */
+        if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
+        int type = ANX_EXT_FILE;
+        const char *subj = cx->path;
+        uint32_t sl = cx->plen;
+        if (!subj && cx->name) {
+            subj = cx->name, sl = cx->nlen;
+            type = cx->name_id == 6 || cx->name_id == 7 ? ANX_EXT_MACH : cx->name_id == 0x11 || cx->name_id == 0x13 ? ANX_EXT_IOKIT : ANX_EXT_GENERIC;
         }
-        *unsure |= ANX_UNSURE_EXT;
-        return 0;
+        lck_mtx_lock(anx_Pl);
+        struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(cx->p));
+        int m = e ? anx_ext_match(&e->ext, s, n, type, subj, sl) : 0;
+        lck_mtx_unlock(anx_Pl);
+        return m;
+    }
+    case 0x18: /* extension-class: the class an issue / consume check is about (F.0: false elsewhere) */
+        return cx->iclass ? anx_cx_str(p, rx, arg, cx->iclass, (uint32_t)strlen(cx->iclass), unsure) : 0;
+    case 0x38: case 0x3b: case 0x44: {
+        /* extension-path-ancestor (F.8); storage-class-extension and user-intent-extension: we keep no storage
+         * classes, so they are a certain no only while no extension could carry one */
+        if (id == 0x38 && !cx->path) return 0;
+        lck_mtx_lock(anx_Pl);
+        struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(cx->p));
+        int m = !e ? 0 : id == 0x38 ? anx_ext_ancestor(&e->ext, cx->path, cx->plen)
+                   : anx_ext_any_file(&e->ext, id == 0x44 ? ANX_XI_INTENT : 0) ? -1 : 0;
+        lck_mtx_unlock(anx_Pl);
+        return m;
+    }
     default: return -1;
     }
 }
@@ -561,8 +567,8 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
 /* asks f (process p's profile) question q about subject subj; who is p's name. The errno to return: 0 unless
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
-                      const char *subj, const char *asker, struct vnode *vp, int parent) {
-    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, 0, 0, 0 };
+                      const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
+    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0 };
     struct anx_sbr r;
     uint32_t need = 0;
     for (const struct anx_sbp *b = &f->sbp; b; b = b->base)
@@ -574,7 +580,6 @@ static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const
     anx_inc(evals);
     int d = anx_sb_check(0, &f->sbp, q, &r);
     if (q->re_ws) IOFreeData(q->re_ws, need * 4);
-    if (cx.cfold) IOFreeData(cx.cfold, ANX_PATH_MAX + ANX_DPATH_MAX);
     if (!d) return 0;
     int enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
@@ -624,7 +629,7 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     }
     for (int k = 0; k < nops && !e; k++) {
         q.op = ops[k];
-        e = anx_decide(p, who, f, c, &q, q.path ? q.path : "(no path)", 0, vp, name != 0);
+        e = anx_decide(p, who, f, c, &q, q.path ? q.path : "(no path)", 0, vp, name != 0, 0);
     }
     if (buf) IOFreeData(buf, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
@@ -1052,7 +1057,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
         uint64_t rv = (uint64_t)le;
         if (enf) e = copyout(&rv, a[0], 8);
     } else if (!e) {
-        int d = anx_decide(t, who, f, c, &q, subj, asker, vp, 0);
+        int d = anx_decide(t, who, f, c, &q, subj, asker, vp, 0, 0);
         uint64_t one = 1;
         if (d) e = copyout(&one, a[0], 8);
     }
@@ -1062,6 +1067,244 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     proc_rele(t);
     /* report mode answers as before: 0, the answer left "allowed" */
     return e > 0 && anx_enforcing(who) ? e : 0;
+}
+
+/* ---- extensions (spec/14 §3): calls 5, 6, 7 / 80 with the evaluator on ---- */
+static uint8_t anx_ext_key[ANX_EXT_KEY]; /* drawn from the kernel's random source once per boot, at start */
+static const char anx_ent_storage_exempt[] = "com.apple.private.security.storage-exempt";
+static const char anx_ent_access_learning[] = "com.apple.private.security.access-learning";
+
+static void anx_ext_note(int call, const char *who, const char *cls, int type, const char *what, const char *data, int e) {
+    char args[72];
+    size_t at = anx_strlcpy(args, cls, sizeof args);
+    if (data) {
+        size_t dl = strlen(data);
+        at = anx_cat(args, sizeof args, at, " ");
+        anx_cat(args, sizeof args, at, dl > 40 ? data + dl - 40 : data);
+    }
+    char ans[24];
+    anx_strlcpy(ans, e ? "error " : "0", sizeof ans);
+    if (e) anx_fmt_i(ans + 6, sizeof ans - 6, e);
+    anx_note(ANX_EXTENSION, call, anx_log_key(cls, type, e, (uint64_t)(uintptr_t)what[0]), what, args, e, ans);
+    (void)who;
+}
+
+/* the resolved (real) path of a file to issue for into out (ANX_PATH_MAX): an existing file's vnode path; a file not
+ * there yet: its directory's real path and the last name (a save panel issues before the file exists). vpp gets the
+ * file's vnode (or the directory's) with a reference. 0 or an errno. */
+static int anx_ext_resolve(char *path, char *out, struct vnode **vpp, int *parent) {
+    vfs_context_t ctx = vfs_context_current();
+    int len = ANX_PATH_MAX, e = vnode_lookup(path, 0, vpp, ctx);
+    *parent = 0;
+    if (!e) {
+        if (vn_getpath(*vpp, out, &len)) e = ENOENT, vnode_put(*vpp), *vpp = 0;
+        return e;
+    }
+    *vpp = 0;
+    size_t n = strlen(path), k = n;
+    while (k > 0 && path[k - 1] != '/') k--;
+    if (e != ENOENT || k == 0 || k == n) return e;
+    const char *last = path + k;
+    path[k > 1 ? k - 1 : 1] = 0;
+    if ((e = vnode_lookup(path, 0, vpp, ctx))) return *vpp = 0, e;
+    if (vn_getpath(*vpp, out, &len)) return vnode_put(*vpp), *vpp = 0, ENOENT;
+    size_t ol = strlen(out), ll = strlen(last);
+    if (ol + 1 + ll >= ANX_PATH_MAX) return vnode_put(*vpp), *vpp = 0, ENAMETOOLONG;
+    if (ol != 1) out[ol++] = '/';
+    for (size_t i = 0; i <= ll; i++) out[ol + i] = last[i];
+    *parent = 1;
+    return 0;
+}
+
+/* call 5: copyin 0x38 = {+0 class, +8 type, +0x10 path / name, +0x18 flags, +0x20 token buffer (0x3ff0 bytes,
+ * libsandbox 27.3), +0x28 pid, +0x30 pid version} */
+static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
+    char who[20], cls[ANX_EXT_CLASS_MAX + 1];
+    size_t done = 0;
+    proc_selfname(who, sizeof who);
+    if (!a[4] || !a[0] || copyinstr(a[0], cls, sizeof cls, &done) || done < 2) return EINVAL;
+    int type = (int)a[1], e = anx_ext_issue_check(a[1], a[3]);
+    if (e) {
+        anx_ext_note(5, who, cls, (int)a[1], "extension_issue_refused", 0, e);
+        return e;
+    }
+    if ((a[3] & ANX_XI_INTENT) && (!(a[3] & ANX_XI_PID) || !IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt))) e = EPERM;
+    if ((a[3] & ANX_XI_LEARN) && !IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning)) e = EPERM;
+    if (e) {
+        anx_ext_note(5, who, cls, type, "extension_issue_forbidden_flag", 0, e);
+        return e;
+    }
+    uint32_t pid = 0, pv = 0;
+    if (a[3] & ANX_XI_PID) {
+        struct proc *t = proc_find((int)a[5]);
+        if (!t) return ESRCH;
+        proc_rele(t);
+        pid = (uint32_t)a[5];
+        if (a[3] & ANX_XI_PIDVER) pv = (uint32_t)a[6];
+    }
+    /* data: path (file) or name; a generic one may have none */
+    size_t dcap = type == ANX_EXT_FILE ? ANX_TOKEN_MAX : 0x400;
+    char *b = IOMallocZeroData_external(2 * ANX_TOKEN_MAX + ANX_DPATH_MAX);
+    if (!b) return ENOMEM;
+    char *data = b, *tok = b + ANX_TOKEN_MAX, *fold = tok + ANX_TOKEN_MAX;
+    const char *dp = 0;
+    struct vnode *vp = 0;
+    int parent = 0;
+    if (a[2] && copyinstr(a[2], data, dcap, &done)) e = EINVAL;
+    else if (!a[2] && type != ANX_EXT_GENERIC) e = EINVAL;
+    else if (a[2]) dp = data;
+    if (!e && type == ANX_EXT_FILE) {
+        /* file tokens name the resolved path (§3.1); tok is free until the token is made */
+        if (!(e = anx_ext_resolve(data, tok, &vp, &parent))) {
+            anx_strlcpy(data, tok, ANX_TOKEN_MAX);
+            dp = data;
+        }
+    }
+    /* the issuer must be allowed by its own sandbox (file-issue / mach-issue / iokit-issue / generic-issue) */
+    struct anx_ctr *c;
+    struct anx_prof *f = e ? 0 : anx_prof_get(p, &c);
+    if (f) {
+        static const int ops[4] = { 18, 99, 66, 62 };
+        struct anx_sbq q = { 0 };
+        q.op = ops[type];
+        if (type == ANX_EXT_FILE) {
+            anx_strlcpy(fold, dp, ANX_PATH_MAX);
+            q.file = 1;
+            q.vtype = parent ? 1 : anx_vtype(vp);
+            q.plen = anx_fold(fold, (uint32_t)strlen(fold), tok);
+            q.path = tok;
+        } else if (dp) {
+            q.name = dp, q.nlen = (uint32_t)strlen(dp), q.name_id = type == ANX_EXT_MACH ? 6 : type == ANX_EXT_IOKIT ? 0x11 : 0;
+        }
+        e = anx_decide(p, who, f, c, &q, q.path ? q.path : dp ? dp : cls, 0, vp, parent, cls);
+        anx_prof_put(f, c);
+    }
+    if (vp) vnode_put(vp);
+    size_t n = 0;
+    if (!e) {
+        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(a[3]), pid, pv, cls, strlen(cls),
+                           dp, dp ? strlen(dp) : 0);
+        if (!n) e = ENAMETOOLONG;
+        else if (copyout(tok, a[4], n + 1)) e = EFAULT;
+    }
+    anx_ext_note(5, who, cls, type, "extension_issue", dp, e);
+    IOFreeData(b, 2 * ANX_TOKEN_MAX + ANX_DPATH_MAX);
+    return e;
+}
+
+/* call 6: copyin 0x18 = {+0 token, +8 its length (0: nothing to do), +0x10 where the handle goes} */
+static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
+    char who[20];
+    proc_selfname(who, sizeof who);
+    if (!a[1]) return 0;
+    if (!a[0] || a[1] >= ANX_TOKEN_MAX) return EINVAL;
+    char *b = IOMallocZeroData_external(ANX_TOKEN_MAX + ANX_DPATH_MAX);
+    if (!b) return ENOMEM;
+    size_t done = 0;
+    struct anx_token k;
+    uint64_t h = 0;
+    int e = copyinstr(a[0], b, (size_t)a[1] + 1, &done) ? EINVAL : 0;
+    if (!e) e = anx_token_parse(anx_ext_key, b, strlen(b), &k);
+    if (e) {
+        anx_ext_note(6, who, "?", -1, "extension_consume_invalid", 0, e);
+        goto out;
+    }
+    char cls[ANX_EXT_CLASS_MAX + 1];
+    for (uint32_t i = 0; i < k.cl; i++) cls[i] = k.cls[i];
+    cls[k.cl] = 0;
+    if ((e = anx_token_bound_ok(&k, (uint32_t)proc_pid(p), (uint32_t)proc_pidversion(p)))) {
+        printf("AnathemaSandbox: pid %d %s: forbidden-extension-process-mismatch (%s)\n", proc_pid(p), who, cls);
+        anx_ext_note(6, who, cls, k.type, "extension_consume_mismatch", 0, e);
+        goto out;
+    }
+    lck_mtx_lock(anx_Pl);
+    struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
+    int sbx = x && x->sbx;
+    lck_mtx_unlock(anx_Pl);
+    if (!sbx) goto out; /* an unsandboxed consumer installs nothing: handle 0 */
+    struct anx_ctr *c;
+    struct anx_prof *f = anx_prof_get(p, &c);
+    if (f) {
+        struct anx_sbq q = { 0 };
+        q.op = 6; /* consume-extension */
+        e = anx_decide(p, who, f, c, &q, cls, 0, 0, 0, cls);
+        anx_prof_put(f, c);
+        if (e) goto out;
+    }
+    /* a file's path is kept folded like the subject paths it is compared with */
+    char *d = b + ANX_TOKEN_MAX;
+    const char *data = k.data;
+    uint32_t dl = k.dl;
+    if (k.type == ANX_EXT_FILE) {
+        char tmp[ANX_PATH_MAX];
+        if (dl >= sizeof tmp) {
+            e = ENAMETOOLONG;
+            goto out;
+        }
+        for (uint32_t i = 0; i < dl; i++) tmp[i] = k.data[i];
+        tmp[dl] = 0;
+        dl = anx_fold(tmp, dl, d);
+        data = d;
+    }
+    lck_mtx_lock(anx_Pl);
+    x = anx_proc_get(&anx_P, proc_uniqueid(p));
+    h = x ? anx_ext_add(&x->ext, k.type, k.flags, k.sig, cls, k.cl, data ? data : "", data ? dl : 0) : 0;
+    lck_mtx_unlock(anx_Pl);
+    if (!h) e = ENOMEM;
+    anx_ext_note(6, who, cls, k.type, "extension_consume", data, e);
+out:
+    if (!e && a[2] && copyout(&h, a[2], 8)) e = EFAULT;
+    IOFreeData(b, ANX_TOKEN_MAX + ANX_DPATH_MAX);
+    return e;
+}
+
+/* calls 7 / 80: copyin 0x18 = {+0 handle, +8 a 0x40-byte descriptor (the token's hex signature), +0x10 a path} */
+static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
+    char who[20];
+    proc_selfname(who, sizeof who);
+    lck_mtx_lock(anx_Pl);
+    struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
+    int sbx = x && x->sbx;
+    lck_mtx_unlock(anx_Pl);
+    if (!sbx) return 0;
+    uint8_t sig[32], *sp = 0;
+    char *b = 0, *path = 0;
+    uint32_t pl = 0;
+    int e = 0, last = 0;
+    if (!a[0] && a[1]) {
+        char hex[0x40];
+        uint64_t v;
+        if (copyin(a[1], hex, sizeof hex)) return EFAULT;
+        for (int i = 0; i < 32; i++) {
+            if (anx_unhex(hex + 2 * i, 2, &v)) return EINVAL;
+            sig[i] = (uint8_t)v;
+        }
+        sp = sig;
+    } else if (!a[0] && a[2]) {
+        size_t done = 0;
+        struct vnode *vp = 0;
+        if (!(b = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX))) return ENOMEM;
+        if (copyinstr(a[2], b, ANX_PATH_MAX, &done)) e = EINVAL;
+        else if (!vnode_lookup(b, 0, &vp, vfs_context_current())) {
+            int len = ANX_PATH_MAX;
+            char tmp[ANX_PATH_MAX];
+            if (!vn_getpath(vp, tmp, &len)) anx_strlcpy(b, tmp, ANX_PATH_MAX);
+            vnode_put(vp);
+        }
+        if (!e) {
+            pl = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
+            path = b + ANX_PATH_MAX;
+        }
+    }
+    if (!e) {
+        lck_mtx_lock(anx_Pl);
+        x = anx_proc_get(&anx_P, proc_uniqueid(p));
+        e = x ? anx_ext_release(&x->ext, a[0], sp, path, pl, &last) : 0;
+        lck_mtx_unlock(anx_Pl);
+    }
+    if (b) IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
+    anx_ext_note(call, who, a[0] ? "by handle" : sp ? "by signature" : "by path", 0, "extension_release", 0, e);
+    return e;
 }
 
 int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
@@ -1101,8 +1344,9 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         anx_sys_note(call, 0, "call", args, ANX_ENOTSUP, 0);
         return ANX_ENOTSUP;
     }
-    /* calls 2 and 5 pass 0x38 bytes, call 6 only 0x18: copy in no more than was passed */
-    if (call != 2 && call != 5 && call != 6) {
+    /* calls 2 and 5 pass 0x38 bytes, 6, 7 and 80 only 0x18: copy in no more than was passed */
+    int ext = anx_eval_on && (call == 5 || call == 6 || call == 7 || call == 80);
+    if (call != 2 && call != 5 && call != 6 && !ext) {
         at = anx_strlcpy(args, "n ", sizeof args);
         at += anx_fmt_i(args + at, sizeof args - at, call);
         anx_fmt_x(t, sizeof t, arg);
@@ -1111,11 +1355,12 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         anx_sys_note(call, 0, "call", args, 0, 0);
         return 0;
     }
-    if ((e = copyin(arg, a, call == 6 ? 0x18 : sizeof a))) {
+    if ((e = copyin(arg, a, call == 6 || call == 7 || call == 80 ? 0x18 : sizeof a))) {
         anx_sys_note(call, 0, "copyin_failed", "", 0, "0 (as the stand-in)");
         return 0;
     }
-    /* extension issue (5): the sentinel string serves as the token, written to the 0x3ff0-byte buffer libsandbox
+    if (ext) return call == 5 ? anx_ext_issue_call(p, a) : call == 6 ? anx_ext_consume_call(p, a) : anx_ext_release_call(p, a, call);
+    /* evaluator off (ansb_eval=0), as before it: extension issue (5): the sentinel string serves as the token, written to the 0x3ff0-byte buffer libsandbox
      * (27.3) always passes at +0x20; consume (6): handle 1 at +0x10. Nothing is enforced, so the access an extension
      * would grant is already there. An unwritable buffer is EFAULT, a NULL one EINVAL, so libsandbox reports it. */
     if (call == 5) {
@@ -1382,6 +1627,8 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     anx_enforce = anx_eval_on && anx_enforce;
+    /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
+    read_random(anx_ext_key, sizeof anx_ext_key);
     lck_grp_t *g = lck_grp_alloc_init("AnathemaSandbox", LCK_GRP_ATTR_NULL);
     anx_Pl = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
     anx_lock = lck_spin_alloc_init(g, LCK_ATTR_NULL);

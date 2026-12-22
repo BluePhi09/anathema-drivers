@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "sbeval.h"
+#include "ext.h"
 
 /* A parsed profile and its bytes. Byte-identical profiles share one (spec/14 §1.8); it lives while a process uses it. */
 struct anx_prof {
@@ -33,6 +34,7 @@ struct anx_proc {
     struct anx_ctr *ctr; /* NULL: no container */
     struct anx_prof *prof; /* the profile it runs (call 0), NULL: none evaluated */
     uint8_t sbx;           /* it has a sandbox: call 0 or 1, or a sandboxed parent */
+    struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): its own copy after a fork, kept over exec */
 };
 #define ANX_PROC_BUCKETS 64
 struct anx_procs {
@@ -115,6 +117,7 @@ static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
         *at = e->next;
         t->count--;
         anx_ctr_drop(e->ctr);
+        anx_ext_free_all(&e->ext);
         if (e->prof) t->with_prof--;
         anx_prof_drop(t, e->prof);
         anx_mem_free(e, sizeof *e);
@@ -137,6 +140,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
         t->with_prof++;
     }
     c->sbx |= p->sbx;
+    if (!c->ext.head && anx_ext_copy(&c->ext, &p->ext)) return -1;
     return 0;
 }
 
