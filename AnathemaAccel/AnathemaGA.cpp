@@ -13,6 +13,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
+#include <sys/vnode.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
@@ -89,6 +90,7 @@ struct GAState {
 	bool legacyPipes;
 	bool nouveau;                   // an NVIDIA card AnathemaNouveau drives
 	bool metalOff;                  // "AnathemaMetalOff" seen on the PCI device: metal and pipes off from then on
+	bool layerLooked;               // the Metal layer was looked for (metal_policy.h anaPipeOpenLooksForLayer)
 	IOBufferMemoryDescriptor *stamps;
 	// the software VBL (framebuffers without a hardware 'vbl ') and the pipes' flip polls run on this loop
 	IOWorkLoop *loop;
@@ -154,7 +156,8 @@ typedef bool (*start_fn)(void *, IOService *);
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
 // Until the Metal layer finds that the Vulkan device behind this GPU is the host's CPU (lavapipe through Venus), which
-// the kernel cannot see: then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
+// the kernel cannot see, or the first pipe client finds no Metal layer installed (metalOffWithoutLayer, AnathemaGA
+// marks the same itself): then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
 // the PCI device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on
 // it is as with anametal=0: WindowServer composites in software from its next start.
 static bool metalTurnedOff(AnathemaGA *ga)
@@ -162,7 +165,7 @@ static bool metalTurnedOff(AnathemaGA *ga)
 	if (!ga) return false;
 	if (!ga->st.metalOff && ga->st.pci && ga->st.pci->getProperty("AnathemaMetalOff")) {
 		ga->st.metalOff = true;
-		IOLog("anathema-ga: Metal and display pipes off from now on: no hardware Vulkan device behind this GPU\n");
+		IOLog("anathema-ga: Metal and display pipes off from now on: no Metal layer or no hardware Vulkan device\n");
 	}
 	return ga->st.metalOff;
 }
@@ -484,9 +487,39 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 	IOLog("anathema-ga: newDisplayPipe -> %p\n", pipe);
 	return (uintptr_t)pipe;
 }
+// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): Metal and pipes off for the boot, marked as the
+// gate's CPU turn-off marks them (AnathemaVirtGPU ANVGPU_METAL_CPU), so AnathemaFB, the AGDC service and a later
+// WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
+static void metalOffWithoutLayer(AnathemaGA *ga)
+{
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = NULLVP;
+	const int err = ctx ? vnode_lookup(kAnaMetalLayerPath, 0, &vp, ctx) : ENOMEM;
+	if (!err) vnode_put(vp);
+	if (ctx) vfs_context_rele(ctx);
+	if (!err) {
+		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
+		return;
+	}
+	if (IOService *pci = ga->st.pci) {
+		if (!pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOff", true);
+		pci->setProperty("AnathemaMetal", false);
+	}
+	IOService *svc = (IOService *)ga;
+	svc->removeProperty("MetalPluginName");
+	svc->removeProperty("MetalPluginClassName");
+	svc->removeProperty("IOAccelDisplayPipeCapabilities");
+	IOLog("anathema-ga: no Metal layer installed (%s: errno %d): Metal and display pipes off for this boot, "
+	      "WindowServer composites in software\n", kAnaMetalLayerPath, err);
+}
+
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
 static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uintptr_t type, uintptr_t handler, uintptr_t)
 {
+	if (anaPipeOpenLooksForLayer((uint32_t)type, pipesOn((AnathemaGA *)self), ((AnathemaGA *)self)->st.layerLooked)) {
+		((AnathemaGA *)self)->st.layerLooked = true;
+		metalOffWithoutLayer((AnathemaGA *)self);
+	}
 	// populateAccelConfig let type 4 in at start; after the CPU turn-off the family would still open it (metal_policy.h)
 	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered((AnathemaGA *)self))
 	                 ? kIOReturnUnsupported

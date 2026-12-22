@@ -59,3 +59,17 @@ static inline const char *anaMetalWhy(AnaMetalWay w)
 // refused here too, as where pipes were never offered (kIOReturnUnsupported): CoreDisplay then finds no pipes and
 // draws to the framebuffer.
 static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { return type == 4 && !pipesOffered; }
+
+// Where the Metal layer is installed: Metal loads the plugin AnathemaGA names (MetalPluginName) from here, and its gate
+// is the only code of ours in WindowServer. Installs that do not carry it (the installer's, a pipeline build without
+// tools/m27/metal) still get Metal and pipes on by default from a 3D side; CoreDisplay then opens the pipes, finds no
+// Metal device, and nothing in user space turns them off: the screen stays dark. So the first pipe client is the
+// kernel's cue to look for the layer (the root volume is mounted by then, at start it is not), and without it Metal and
+// pipes go off as on a CPU Vulkan device, before WindowServer holds a pipe (no restart needed).
+#define kAnaMetalLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal"
+// whether this user client open is the one to look for the layer at: a pipe client where our pipes are on (not the
+// legacy pipes of std VGA or IONDRV, which CoreDisplay does not use), once per accelerator
+static inline bool anaPipeOpenLooksForLayer(uint32_t type, bool pipesOnNow, bool lookedAlready)
+{
+	return type == 4 && pipesOnNow && !lookedAlready;
+}
