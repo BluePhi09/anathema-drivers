@@ -44,6 +44,8 @@ unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic con
 // decodes them. Fills the BARs and ids of desc; false (with a log line saying why) when the card must be left alone.
 bool nvc_check_device(IOPCIDevice *pci, nvc_gpu_desc *desc);
 
+bool gpuclient_init(void);              // gpuclient.cpp, before the GPU's service can be found
+
 // NVCleanGPU: the running card, apart from any display. It starts the GPU (resource manager and GSP firmware) on its
 // own thread, delivers its interrupts on a thread, and is published (registerService) once the GPU is up so that
 // other clients can find it. The display part (NVCleanFB) is one client; a user-space interface for a Vulkan driver

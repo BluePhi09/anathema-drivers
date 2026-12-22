@@ -23,6 +23,11 @@ struct GSync {
     GSync *nextExported;
     bool exported;
     uint8_t token[16];
+    uint32_t nxfers;
+    GSync *work;            // the list of a walk through transfers: signalLocked, unrefLocked, reaches
+    bool onWork, seen;
+    void (*freed)(void *);  // for whoever counts the memory
+    void *freedArg;
 };
 
 struct GFenceCtx {
@@ -43,20 +48,56 @@ bool gsync_init(void)
 
 static void wakeAll(void) { IOLockWakeup(gs, &gsEvent, false); }
 
-static void unrefLocked(GSync *s);
+// Transfers make chains of any length, which a program chooses: every walk through them uses a list, never the stack (16 KiB).
+// Drops references, and the objects whose last one that was.
+static void unrefLocked(GSync *s)
+{
+    if (--s->refs > 0) return;
+    s->work = nullptr;
+    for (GSync *dying = s; dying;) {
+        s = dying;
+        dying = s->work;
+        if (s->exported) {
+            for (GSync **pp = &exportedList; *pp; pp = &(*pp)->nextExported)
+                if (*pp == s) { *pp = s->nextExported; break; }
+        }
+        while (GXfer *x = s->xfers) {
+            s->xfers = x->next;
+            if (--x->dst->refs <= 0) { x->dst->work = dying; dying = x->dst; }
+            IOFree(x, sizeof(*x));
+        }
+        if (s->freed) s->freed(s->freedArg);
+        IOFree(s, sizeof(*s));
+    }
+}
+
+static bool raiseTo(GSync *s, uint64_t v)
+{
+    if (v <= s->value) return false;
+    s->value = v;
+    if (v > s->submitted) s->submitted = v;
+    return true;
+}
 
 static void signalLocked(GSync *s, uint64_t v)
 {
-    if (v <= s->value) return;
-    s->value = v;
-    if (v > s->submitted) s->submitted = v;
-    for (GXfer **pp = &s->xfers; *pp;) {
-        GXfer *x = *pp;
-        if (x->srcPoint > v) { pp = &x->next; continue; }
-        *pp = x->next;
-        signalLocked(x->dst, x->dstPoint);
-        unrefLocked(x->dst);
-        IOFree(x, sizeof(*x));
+    if (!raiseTo(s, v)) return;
+    s->refs++;                                          // the list holds a reference on each object in it
+    s->work = nullptr; s->onWork = true;
+    for (GSync *todo = s; todo;) {
+        s = todo;
+        todo = s->work;
+        s->onWork = false;
+        for (GXfer **pp = &s->xfers; *pp;) {
+            GXfer *x = *pp;
+            if (x->srcPoint > s->value) { pp = &x->next; continue; }
+            *pp = x->next;
+            s->nxfers--;
+            if (raiseTo(x->dst, x->dstPoint) && !x->dst->onWork) { x->dst->work = todo; x->dst->onWork = true; todo = x->dst; }    // with the transfer's reference
+            else unrefLocked(x->dst);
+            IOFree(x, sizeof(*x));
+        }
+        unrefLocked(s);
     }
 }
 
@@ -67,25 +108,39 @@ static void dropXfers(GSync *s)
         unrefLocked(x->dst);
         IOFree(x, sizeof(*x));
     }
+    s->nxfers = 0;
 }
 
-static void unrefLocked(GSync *s)
+// Does a signal on from reach to through transfers? A ring of them would keep its own objects alive for ever. More than
+// kReachMax objects on the way count as yes.
+static bool reaches(GSync *from, GSync *to)
 {
-    if (--s->refs > 0) return;
-    if (s->exported) {
-        for (GSync **pp = &exportedList; *pp; pp = &(*pp)->nextExported)
-            if (*pp == s) { *pp = s->nextExported; break; }
+    const uint32_t kReachMax = 1024;
+    GSync *all = from, *last = from;
+    uint32_t n = 1;
+    bool yes = false;
+    from->work = nullptr; from->seen = true;
+    for (GSync *s = from; s && !yes; s = s->work) {
+        if (s == to) yes = true;
+        for (GXfer *x = s->xfers; x && !yes; x = x->next) {
+            if (x->dst->seen) continue;
+            if (n++ == kReachMax) { yes = true; break; }
+            x->dst->seen = true; x->dst->work = nullptr;
+            last->work = x->dst;
+            last = x->dst;
+        }
     }
-    dropXfers(s);
-    IOFree(s, sizeof(*s));
+    for (GSync *s = all; s; s = s->work) s->seen = false;
+    return yes;
 }
 
-GSync *gsync_create(uint64_t initial)
+GSync *gsync_create(uint64_t initial, void (*freed)(void *), void *arg)
 {
     GSync *s = (GSync *)IOMallocZero(sizeof(GSync));
     if (!s) return nullptr;
     s->refs = 1;
     s->value = s->submitted = initial;
+    s->freed = freed; s->freedArg = arg;
     return s;
 }
 
@@ -118,13 +173,19 @@ void gsync_reset(GSync *s)
     IOLockUnlock(gs);
 }
 
-void gsync_transfer(GSync *dst, uint64_t dstPoint, GSync *src, uint64_t srcPoint)
+IOReturn gsync_transfer(GSync *dst, uint64_t dstPoint, GSync *src, uint64_t srcPoint)
 {
     GXfer *x = (GXfer *)IOMallocZero(sizeof(GXfer));
+    IOReturn rc = kIOReturnSuccess;
     IOLockLock(gs);
     if (src->value >= srcPoint) {
         signalLocked(dst, dstPoint);
-    } else if (x) {
+    } else if (!x) {
+        rc = kIOReturnNoMemory;
+    } else if (src->nxfers >= kGSyncTransfersMax || reaches(dst, src)) {
+        rc = kIOReturnNoResources;
+    } else {
+        src->nxfers++;
         x->dst = dst; x->dstPoint = dstPoint; x->srcPoint = srcPoint;
         dst->refs++;
         x->next = src->xfers;
@@ -135,6 +196,7 @@ void gsync_transfer(GSync *dst, uint64_t dstPoint, GSync *src, uint64_t srcPoint
     wakeAll();
     IOLockUnlock(gs);
     if (x) IOFree(x, sizeof(*x));
+    return rc;
 }
 
 GFenceCtx *gsync_fence_ctx_create(void) { return (GFenceCtx *)IOMallocZero(sizeof(GFenceCtx)); }

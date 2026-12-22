@@ -58,7 +58,7 @@ static struct chan {
     NvU64 gpfifo;
 } chans[8];
 static NvU32 tokensGiven;              /* bit i: channel slot i has had its token */
-static struct { NvHandle h; int kernel; } clients[NMEM];
+static struct { NvHandle h; int kernel; } clients[4096];       /* never used again */
 static int nclient, channelPriv = -1, eventArmed;
 static NvU32 failDup, failMap;
 static nvc_dev dev;
@@ -248,7 +248,7 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
     struct obj *x;
     int m = 0;
     if (cls == NV01_ROOT) {
-        CHECK(nclient < NMEM);
+        CHECK(nclient < 4096);
         c = 0xc1d00000u + (NvU32)nclient;
         clients[nclient].h = c; clients[nclient++].kernel = kernel;
         add(c, c, 0, cls, 0);

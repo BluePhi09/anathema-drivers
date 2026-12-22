@@ -67,8 +67,8 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL 
 BID=$(cd "$HERE" && find src build build.sh -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
 # the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
-for f in mk persist panic gpu fb gpusync surffence gpuclient; do
-	case $f in gpusync | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
+for f in mk persist panic gpu fb gpusync gpulimit surffence gpuclient; do
+	case $f in gpusync | gpulimit | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
 	clang++ "${F[@]}" -Wframe-larger-than=$FL -Werror=frame-larger-than= -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done

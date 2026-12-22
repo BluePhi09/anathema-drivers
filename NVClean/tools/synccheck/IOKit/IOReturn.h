@@ -5,3 +5,5 @@ typedef int IOReturn;
 #define kIOReturnTimeout     ((IOReturn)0xe00002d6)
 #define kIOReturnAborted     ((IOReturn)0xe00002eb)
 #define kIOReturnNotAttached ((IOReturn)0xe00002d9)
+#define kIOReturnNoMemory ((IOReturn)0xe00002bd)
+#define kIOReturnNoResources ((IOReturn)0xe00002be)

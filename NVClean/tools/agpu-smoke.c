@@ -4,11 +4,13 @@
  * The CPU never maps video memory: the driver must refuse that, and the test says so if it does not. For a macOS
  * guest or PC with NVClean (or AnathemaNouveau) up; run as root. Built without Apple's SDK by build_smoke.sh (the IOKit and CoreFoundation calls it needs are declared here from their documentation).
  *
- *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--ranges] [--console]
+ *   agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--race] [--ranges] [--console]
  *     --sync   only parameters and sync objects (all that works under nvc_mock=1); with --engines also that a second program starts
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
  *     --engine NAME  one of those only: inline, compute, clear, tiled (2 steps), ring, channels, programs, memory (2 steps)
+ *     --race   last but the fault: channels, buffers and sync objects freed by one thread while others use them, half a second each.
+ *              A driver that gets this wrong uses freed memory in the kernel: run it where a panic does no harm
  *     --console  every line also to /dev/console (the serial port with serial=3): a panic takes this program's own output along
  *     --fault  last, a push that copies from an address nothing is mapped at: the channel must die, the rest not
  *
@@ -665,6 +667,164 @@ static int engines(const struct bo *sys, int32_t *chan, uint32_t s, uint32_t k3d
 #undef REFUSED
 }
 
+/* ---- freed while in use ---------------------------------------------------------------------------------------------------
+ * One thread makes an object, shows its handle to the others and frees it a moment later, again and again. The others use
+ * whatever handle they see: a call may work or be refused, and what it says has to be one of the two. Nothing here uses the
+ * program's static push state, which has one owner. */
+struct race {
+    io_object_t c;
+    volatile uint32_t h;                /* the object that comes and goes */
+    volatile int stop;
+    uint32_t gate; volatile uint64_t at;        /* a sync object that the freeing thread signals after each free */
+    uint32_t mine, handle; int32_t ch;  /* the caller's sync object, buffer and channel, which stay */
+    uint32_t classes[3];
+    uint32_t good, refused, odd, oddRc;
+};
+struct racer { struct race *r; int kind; uint32_t word; };      /* word: of a buffer, its own */
+static uint32_t rcall(struct race *r, uint32_t sel, const void *si, size_t sil, const uint64_t *in, uint64_t *out, void *so, size_t sol)
+{
+    uint32_t n = 1;
+    return (uint32_t)IOConnectCallMethod(r->c, sel, in, in ? 1 : 0, si, sil, out, out ? &n : 0, so, so ? &sol : 0);
+}
+static void rnote(struct race *r, uint32_t rc, uint32_t also)
+{
+    if (!rc) __atomic_add_fetch(&r->good, 1, __ATOMIC_RELAXED);
+    else if (rc == R_NOTFOUND || rc == R_NODEVICE || rc == also) __atomic_add_fetch(&r->refused, 1, __ATOMIC_RELAXED);
+    else { __atomic_add_fetch(&r->odd, 1, __ATOMIC_RELAXED); r->oddRc = rc; }
+}
+#define RACE_VA 0x7a000000ull
+#define RACE_PUSH (PUSH_VA + (1u << 18) - 256)          /* the end of the push buffer: a release of a word of its own */
+#define RACE_WORD (SZ - 64)
+static uint32_t rexec(struct race *r, uint32_t ch, uint32_t waitH, uint64_t waitV, uint32_t sigH, uint64_t sigV)
+{
+    struct agpu_exec_push p = { RACE_PUSH, 24, 0 };
+    struct agpu_sync w = { AGPU_SYNC_TIMELINE, waitH, waitV }, s = { AGPU_SYNC_TIMELINE, sigH, sigV };
+    struct agpu_exec e;
+    memset(&e, 0, sizeof e);
+    e.channel = ch; e.push_count = 1; e.wait_count = waitH ? 1 : 0; e.sig_count = sigH ? 1 : 0;
+    e.wait_ptr = (uint64_t)(uintptr_t)&w; e.sig_ptr = (uint64_t)(uintptr_t)&s; e.push_ptr = (uint64_t)(uintptr_t)&p;
+    return rcall(r, AGPU_EXEC, &e, sizeof e, 0, 0, 0, 0);
+}
+static uint32_t rbind(struct race *r, uint32_t op, uint32_t h, uint64_t va)
+{
+    struct agpu_vm_bind_op o = { op, 0, h, 0, va, 0, 16384 };
+    struct agpu_vm_bind b = { 1, 0, 0, 0, 0, 0, (uint64_t)(uintptr_t)&o };
+    return rcall(r, AGPU_VM_BIND, &b, sizeof b, 0, 0, 0, 0);
+}
+static void *raceUser(void *p)
+{
+    struct race *r = ((struct racer *)p)->r;
+    const int kind = ((struct racer *)p)->kind;
+    const uint32_t word = ((struct racer *)p)->word;
+    uint64_t own = 0, h, v, at, len;
+    uint32_t i, e;
+    for (i = 0; !r->stop; i++) {
+        const uint32_t x = r->h;
+        if (!x) { usleep(20); continue; }
+        h = x;
+        switch (kind) {
+        case 0: rnote(r, rexec(r, x, 0, 0, 0, 0), 0); break;
+        case 1: rnote(r, rexec(r, x, r->gate, r->at + 1, 0, 0), 0); break;            /* asleep in it while the channel goes */
+        case 10:        /* bound, read by the GPU's front end as it is, unbound: the last of it goes with the binding */
+            e = rbind(r, AGPU_VM_BIND_OP_MAP, x, RACE_VA);
+            rnote(r, e, 0);
+            if (!e && (e = rbind(r, AGPU_VM_BIND_OP_UNMAP, 0, RACE_VA))) rnote(r, e, 0);
+            break;
+        case 11:
+            at = len = 0;
+            if (!IOConnectMapMemory64(r->c, x, mach_task_self(), &at, &len, kIOMapAnywhere)) {
+                volatile uint32_t *q = (volatile uint32_t *)(uintptr_t)at;
+                q[word] = i; q[len / 4 - 1 - word] = i;
+                e = q[word] != i;          /* the pages are this program's for as long as it has them mapped */
+                rnote(r, e ? 1 : 0, 0);
+                IOConnectUnmapMemory64(r->c, x, mach_task_self(), at);
+            }
+            break;
+        case 12: { struct agpu_bo_info b; rnote(r, rcall(r, AGPU_BO_INFO, 0, 0, &h, 0, &b, sizeof b), 0); break; }
+        case 20: {
+            struct { struct agpu_sync_wait w; struct agpu_sync_point p; } w = { { 200000, 0, 1 }, { x, 0, 5 } };
+            rnote(r, rcall(r, AGPU_SYNC_WAIT, &w, sizeof w, 0, &v, 0, 0), R_TIMEOUT);
+            break; }
+        case 21: {
+            struct agpu_sync_point s = { x, 0, 1 };
+            struct agpu_sync_transfer t = { r->mine, x, ~0ull, 1, 0, 0 }, u = { x, r->mine, 3, ++own, 0, 0 };
+            struct agpu_token k;
+            rnote(r, rcall(r, AGPU_SYNC_TRANSFER, &t, sizeof t, 0, 0, 0, 0), 0xe00002beu);    /* only so many pending on one object */
+            rnote(r, rcall(r, AGPU_SYNC_TRANSFER, &u, sizeof u, 0, 0, 0, 0), 0xe00002beu);
+            rnote(r, rcall(r, AGPU_SYNC_SIGNAL, &s, sizeof s, 0, 0, 0, 0), 0);
+            if (!rcall(r, AGPU_SYNC_EXPORT, 0, 0, &h, 0, &k, sizeof k) && !rcall(r, AGPU_SYNC_IMPORT, &k, sizeof k, 0, &v, 0, 0))
+                rnote(r, rcall(r, AGPU_SYNC_DESTROY, 0, 0, &v, 0, 0, 0), 0);
+            break; }
+        case 22: rnote(r, rexec(r, (uint32_t)r->ch, 0, 0, x, 2), R_BADARG); usleep(50); break;   /* EXEC calls a handle that is gone a bad argument */
+        }
+    }
+    return 0;
+}
+static uint32_t raceMake(struct race *r, int what)
+{
+    uint64_t v = 0;
+    if (what == 0) {
+        struct agpu_channel_alloc a;
+        static const uint32_t sub[3] = { 0, 1, 4 };
+        int i;
+        memset(&a, 0, sizeof a);
+        a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; a.nr_subchan = 3;
+        for (i = 0; i < 3; i++) { a.subchan[i].handle = sub[i]; a.subchan[i].grclass = r->classes[i]; }
+        return rcall(r, AGPU_CHANNEL_ALLOC, &a, sizeof a, 0, 0, &a, sizeof a) ? 0 : (uint32_t)a.channel;
+    }
+    if (what == 1) {
+        struct agpu_bo_new n;
+        memset(&n, 0, sizeof n);
+        n.info.domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = 16384;
+        return rcall(r, AGPU_BO_NEW, &n, sizeof n, 0, 0, &n, sizeof n) ? 0 : n.info.handle;
+    }
+    return rcall(r, AGPU_SYNC_CREATE, 0, 0, &v, &v, 0, 0) ? 0 : (uint32_t)v;
+}
+static int races(const struct bo *sys, int32_t ch, uint32_t s, const uint32_t *classes)
+{
+    static const struct { const char *name; uint32_t end; int kinds[4]; } t[] = {
+        { "race: channels", AGPU_CHANNEL_FREE, { 0, 0, 1, 1 } }, { "race: buffers", AGPU_BO_CLOSE, { 10, 11, 11, 12 } },
+        { "race: sync objects", AGPU_SYNC_DESTROY, { 20, 20, 21, 22 } } };
+    uint32_t i, k, n, r, r2 = 0, bad;
+    int go = 1;
+    release(SYS_VA + RACE_WORD, 0x0ace0ace);
+    for (i = 0; i < pn; i++) pushBo.cpu[(RACE_PUSH - PUSH_VA) / 4 + i] = P[i];
+    pn = 0;
+    __asm__ volatile("mfence" ::: "memory");
+    for (k = 0; k < 3 && go; k++) {
+        struct race x;
+        struct racer who[4];
+        pthread_t th[4];
+        uint64_t t0 = mach_absolute_time(), h;
+        memset(&x, 0, sizeof x);
+        x.c = C; x.ch = ch; memcpy(x.classes, classes, sizeof x.classes);
+        x.gate = syncNew(0); x.mine = syncNew(0);
+        bad = !x.gate || !x.mine;
+        for (i = 0; i < 4; i++) { who[i].r = &x; who[i].kind = t[k].kinds[i]; who[i].word = i; pthread_create(&th[i], 0, raceUser, &who[i]); }
+        for (n = 0; !bad && n < 3000 && mach_absolute_time() - t0 < SEC / 2; n++) {
+            if (!(h = raceMake(&x, (int)k))) { bad = 1; break; }
+            x.h = (uint32_t)h;
+            usleep(n * 37 % 300);
+            r = rcall(&x, t[k].end, 0, 0, &h, 0, 0, 0);
+            if (r) bad = 1;
+            x.at++; syncSignal(x.gate, x.at);
+        }
+        x.h = 0; x.stop = 1;
+        syncSignal(x.gate, ~0ull >> 1);
+        for (i = 0; i < 4; i++) pthread_join(th[i], 0);
+        syncSignal(x.mine, ~0ull);
+        in1(AGPU_SYNC_DESTROY, x.gate); in1(AGPU_SYNC_DESTROY, x.mine);
+        /* the channel that stayed has to work as before */
+        sys->cpu[0] = 0;
+        release(SYS_VA, 0x5afe0000 + k);
+        r = run(ch, s, &r2);
+        go = !r && !r2;
+        step(!bad && !x.odd && x.good && x.refused && go && sys->cpu[0] == 0x5afe0000 + k, t[k].name,
+             "%u made and freed, uses: %u worked, %u refused, %u with another answer (0x%x); afterwards 0x%x 0x%x", n, x.good, x.refused, x.odd, x.oddRc, r, r2);
+    }
+    return go;
+}
+
 /* Addresses, offsets and sizes in 4 KiB steps, as the interface promises, next to each other and off RM's page sizes of 64 KiB and
  * 2 MiB; what goes through them is checked through the aligned mappings. Returns 0 if the channel no longer works. */
 #define SMALL_VA 0x70000000ull
@@ -736,7 +896,7 @@ static void ranges(void)
     step(!e, "ranges", "%u of %u taken, making and clearing up 0x%x", took, n, e);
 }
 
-static void gpu(int more, int fault)
+static void gpu(int more, int race, int fault)
 {
     static uint64_t lat[200];
     struct agpu_device_info di;
@@ -869,6 +1029,9 @@ static void gpu(int more, int fault)
 
     if (more) go = engines(&sys, &ch, s, k3d, kc, kce, go && vidOn);
 
+    if (race && go) { const uint32_t k[3] = { k3d, kc, kce }; go = races(&sys, ch, s, k); }
+    else if (race) skip("race", "no working channel");
+
     /* not under a push that may still run */
     if (go || !chOn) {
         r = vidOn ? bind(AGPU_VM_BIND_OP_UNMAP, 0, 0, VID_VA, 0, SZ) : 0;
@@ -930,7 +1093,7 @@ static io_object_t service(int *abi, int talk)
 
 int main(int argc, char **argv)
 {
-    int i, only = 0, more = 0, fault = 0, abi = 0;
+    int i, only = 0, more = 0, race = 0, fault = 0, abi = 0;
     uint32_t r;
     uint64_t ver, feat;
     io_object_t svc;
@@ -944,10 +1107,11 @@ int main(int argc, char **argv)
             want = parts[k].steps; more = 1; i++;
         }
         else if (!strcmp(argv[i], "--fault")) fault = 1;
+        else if (!strcmp(argv[i], "--race")) race = 1;
         else if (!strcmp(argv[i], "--ranges")) tellRanges = 1;
         else if (!strcmp(argv[i], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY);
         else if (!strcmp(argv[i], "--worker")) return worker();
-        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--ranges] [--console]\n"); return 2; }
+        else { printf("usage: agpu-smoke [--sync] [--engines | --engine NAME] [--fault] [--race] [--ranges] [--console]\n"); return 2; }
     }
     if (!(svc = service(&abi, 1))) { printf("no GPU with this interface is up\n"); return 2; }
     r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &C);
@@ -959,7 +1123,7 @@ int main(int argc, char **argv)
     param(0xfff, &r);
     step(r == R_BADARG, "unknown parameter", "0x%x (want 0x%x)", r, R_BADARG);
     syncs();
-    if (!only) gpu(more, fault);
+    if (!only) gpu(more, race, fault);
     else if (more) {        /* no GPU work here: the second program must start, and end at VM_INIT (3) */
         int rc = -1, k = 0;
         if (peerStart()) while (!peerDone(&rc) && ++k < 10000) usleep(1000);

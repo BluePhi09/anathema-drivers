@@ -632,6 +632,15 @@ int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t
     return AGPU_OK;
 }
 
+/* memmgrDeterminePageSize without a size asked for: pages of 2 MiB from 2 MiB on, else of 64 KiB */
+uint64_t nvc_accel_vram_takes(uint64_t size)
+{
+    const NvU64 page = size >= 0x200000 ? 0x200000 : 0x10000;
+    return (size + page - 1) & ~(page - 1);
+}
+
+int nvc_accel_heap_size(nvc_accel_conn *c, uint64_t *bytes) { return fbInfo(c, NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE, bytes); }
+
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out)
 {
     NV_OS_DESC_MEMORY_ALLOCATION_PARAMS m;
@@ -847,6 +856,7 @@ static int doorbellCheck(nvc_accel_chan *ch)
     return ok;
 }
 
+_Static_assert(NVC_ACCEL_CHAN_SYSTEM == CHAN_BLOCK + 0x1000, "what gpuclient.cpp counts for a channel");
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subch, uint32_t n,
                          nvc_accel_chan **out)
 {
