@@ -144,6 +144,7 @@ public:
     static IOReturn clientHasPrivilege(task_t, const char *) { return kIOReturnSuccess; }
 };
 static inline void task_reference(task_t) {}
+extern uint64_t max_mem;
 static inline void task_deallocate(task_t) {}
 static inline int kauth_cred_get(void) { return 0; }
 static inline uid_t kauth_cred_getuid(int) { return 0; }

@@ -16,6 +16,7 @@
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <mach/vm_param.h>
 #include "kext.h"
 #include "gpusync.h"
 #include "surffence.h"
@@ -90,11 +91,21 @@ static void chanTell(Chan *c, uint64_t done, const char *end)
     c->toldAt = now;
 }
 
+static bool orphansLeft(void);
+static void orphansSweep(void);
 static void pollThread(void *)
 {
-    uint64_t nextTell = 0;
+    uint64_t nextTell = 0, nextSweep = 0;
     IOLockLock(pollLock);
     for (;;) {
+        // closed buffers that a program still mapped: their pages go (and stop counting) once a sweep finds them unmapped
+        const bool orphan = orphansLeft();
+        if (orphan && mach_absolute_time() >= nextSweep) {
+            IOLockUnlock(pollLock);
+            orphansSweep();
+            IOLockLock(pollLock);
+            clock_interval_to_deadline(1, kSecondScale, &nextSweep);
+        }
         bool busy = false, untold = false;
         bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
@@ -113,7 +124,9 @@ static void pollThread(void *)
             clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else if (untold && workLog()) {
-            IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
+            IOLockSleepDeadline(pollLock, &pollEvent, orphan && nextSweep < nextTell ? nextSweep : nextTell, THREAD_UNINT);
+        } else if (orphan) {
+            IOLockSleepDeadline(pollLock, &pollEvent, nextSweep, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
         }
@@ -169,6 +182,127 @@ static void pollKick(Chan *c, uint64_t from, uint64_t held)
     IOLockUnlock(pollLock);
 }
 
+// ---- limits, per process and in total ---------------------------------------------------------------------------------
+// Any program of the console user may open this interface, and the system memory it asks for is wired, so without a bound
+// one program could pin most of the machine's memory, or take every channel and all of VRAM from WindowServer. Each kind
+// has a limit per process (all its connections together) and one for all processes together; past either the call fails
+// with kIOReturnNoResources, as a full VRAM does, and the log says which limit it was. Boot args, 0 = the default:
+// nvc_lim_sys, nvc_lim_vram (MiB) and nvc_lim_chan per process; nvc_lim_sys_all, nvc_lim_vram_all, nvc_lim_chan_all in total.
+// System memory stays counted for as long as its pages are: a mapping the program keeps after BO_CLOSE keeps them
+// (see Bo below), so a closed buffer that is still mapped waits in the orphan list until its last mapping is gone.
+enum { kSys, kVram, kChan, kKinds };
+struct Use {
+    const void *task;               // the process: every connection of the same task shares this
+    int pid;
+    uint32_t conns, refused;        // refused: log lines so far, a few a process
+    uint64_t n[kKinds];
+    Use *next;
+    char name[32];
+};
+struct Bo;
+static IOLock *useLock;             // a leaf: nothing else is locked while it is held
+static Use *uses;
+static Bo *orphans;
+static bool limitsSet;
+static uint64_t useAll[kKinds], limOne[kKinds], limAll[kKinds];
+static const char *const kKindName[kKinds] = { "system memory", "video memory", "channels" };
+static const char *const kArgOne[kKinds] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan" };
+static const char *const kArgAll[kKinds] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all" };
+
+// Defaults: a quarter of the memory per process and half in all (AnathemaVirtGPU wires at most a quarter for its guest
+// blobs), three quarters of VRAM per process so that WindowServer always finds some, 32 channels a process (a Metal
+// device makes a few) and 256 in all.
+static void limitsInit(uint64_t vram)
+{
+    if (!vram) vram = ~0ull;        // unknown: the card itself refuses what does not fit
+    const uint64_t one[kKinds] = { max_mem / 4, vram / 4 * 3, 32 }, all[kKinds] = { max_mem / 2, vram, 256 };
+    uint64_t o[kKinds], a[kKinds];
+    for (int k = 0; k < kKinds; k++) {
+        const uint64_t unit = k == kChan ? 1 : 1ull << 20;
+        o[k] = mk_boot_arg(kArgOne[k], 0) * unit; if (!o[k]) o[k] = one[k];
+        a[k] = mk_boot_arg(kArgAll[k], 0) * unit; if (!a[k]) a[k] = all[k];
+    }
+    IOLockLock(useLock);
+    bool first = !limitsSet;
+    if (first) { memcpy(limOne, o, sizeof o); memcpy(limAll, a, sizeof a); limitsSet = true; }
+    IOLockUnlock(useLock);
+    if (first)
+        mk_log("client: limits per process / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels %llu / %llu",
+               (unsigned long long)(o[kSys] >> 20), (unsigned long long)(a[kSys] >> 20), (unsigned long long)(o[kVram] >> 20),
+               (unsigned long long)(a[kVram] >> 20), (unsigned long long)o[kChan], (unsigned long long)a[kChan]);
+}
+
+static Use *useJoin(const void *task)
+{
+    Use *spare = (Use *)IOMallocZero(sizeof(Use)), *u;
+    if (!spare) return nullptr;
+    IOLockLock(useLock);
+    for (u = uses; u && u->task != task; u = u->next) {}
+    if (!u) {
+        u = spare; spare = nullptr;
+        u->task = task; u->pid = proc_selfpid(); proc_selfname(u->name, sizeof(u->name));
+        u->next = uses; uses = u;
+    }
+    u->conns++;
+    IOLockUnlock(useLock);
+    if (spare) IOFree(spare, sizeof(Use));
+    return u;
+}
+
+// useLock held: a process with no connection and nothing counted goes
+static Use *useUnlinkIfIdle(Use *u)
+{
+    if (u->conns || u->n[kSys] || u->n[kVram] || u->n[kChan]) return nullptr;
+    for (Use **pp = &uses; *pp; pp = &(*pp)->next) if (*pp == u) { *pp = u->next; break; }
+    return u;
+}
+
+// useLock held; the process to free, if it went
+static Use *useRefundLocked(Use *u, int k, uint64_t n)
+{
+    u->n[k] -= n; useAll[k] -= n;
+    return useUnlinkIfIdle(u);
+}
+
+static void useRefund(Use *u, int k, uint64_t n)
+{
+    IOLockLock(useLock);
+    Use *gone = useRefundLocked(u, k, n);
+    IOLockUnlock(useLock);
+    if (gone) IOFree(gone, sizeof(Use));
+}
+
+static void orphansSweep(void);
+// false: refused, and said so in the log (the first few times a process)
+static bool useCharge(Use *u, int k, uint64_t n)
+{
+    if (k == kSys) orphansSweep();          // closed buffers whose last mapping is gone count no more
+    IOLockLock(useLock);
+    const bool one = u->n[k] + n > limOne[k], ok = !one && useAll[k] + n <= limAll[k];
+    if (ok) { u->n[k] += n; useAll[k] += n; }
+    const bool tell = !ok && u->refused < 8 && ++u->refused;
+    const uint64_t had = one ? u->n[k] : useAll[k], lim = one ? limOne[k] : limAll[k];
+    IOLockUnlock(useLock);
+    if (tell) {
+        const bool mib = k != kChan;
+        mk_log("client: %s[%d]: %s refused: %llu%s more would pass the limit %s of %llu%s (%llu in use; boot arg %s)",
+               u->name, u->pid, kKindName[k], (unsigned long long)(mib ? (n + (1 << 20) - 1) >> 20 : n), mib ? " MiB" : "",
+               one ? "per process" : "for all processes", (unsigned long long)(mib ? lim >> 20 : lim), mib ? " MiB" : "",
+               (unsigned long long)(mib ? had >> 20 : had), one ? kArgOne[k] : kArgAll[k]);
+    }
+    return ok;
+}
+
+static void useLeave(Use *u)
+{
+    orphansSweep();
+    IOLockLock(useLock);
+    u->conns--;
+    Use *gone = useUnlinkIfIdle(u);
+    IOLockUnlock(useLock);
+    if (gone) IOFree(gone, sizeof(Use));
+}
+
 // ---- per-connection objects ------------------------------------------------------------------------------------------
 struct Bo {
     nvc_accel_bo *nv;
@@ -180,13 +314,57 @@ struct Bo {
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
     bool closed;
+    Use *use;                       // its process, which it counts in (kSys if buf, else kVram)
+    Bo *nextOrphan;                 // useLock: freed, but a mapping still holds buf
 };
 
+static void boRelease(Bo *b, bool counted = true)
+{
+    const uint64_t size = b->size;
+    Use *u = counted ? b->use : nullptr;
+    const int k = b->buf ? kSys : kVram;
+    if (b->buf) { b->buf->complete(); b->buf->release(); }
+    IOFree(b, sizeof(*b));
+    if (u) useRefund(u, k, size);
+}
+
+// The RM side goes now; the pages go with the last mapping. Once a buffer is closed nothing can map it again (no handle),
+// so a reference count of 1 is ours alone and stays so.
 static void boFree(nvc_accel_conn *conn, Bo *b)
 {
     nvc_accel_bo_free(conn, b->nv);
-    if (b->buf) { b->buf->complete(); b->buf->release(); }
-    IOFree(b, sizeof(*b));
+    b->nv = nullptr;
+    if (b->buf && b->buf->getRetainCount() > 1) {
+        IOLockLock(useLock);
+        b->nextOrphan = orphans; orphans = b;
+        IOLockUnlock(useLock);
+        IOLockLock(pollLock);           // the poller looks for it under this lock before it sleeps
+        IOLockWakeup(pollLock, &pollEvent, false);
+        IOLockUnlock(pollLock);
+        return;
+    }
+    boRelease(b);
+}
+
+static bool orphansLeft(void) { return __atomic_load_n(&orphans, __ATOMIC_RELAXED) != nullptr; }
+
+static void orphansSweep(void)
+{
+    Bo *done = nullptr;
+    Use *gone[8];
+    uint32_t ngone = 0;
+    IOLockLock(useLock);
+    // counted off here, under the lock, so that a charge in another thread never sees pages that are on their way out
+    for (Bo **pp = &orphans; *pp;) {
+        Bo *b = *pp;
+        if (b->buf->getRetainCount() > 1 || (b->use && ngone == 8)) { pp = &b->nextOrphan; continue; }
+        *pp = b->nextOrphan;
+        b->nextOrphan = done; done = b;
+        if (b->use) if (Use *u = useRefundLocked(b->use, kSys, b->size)) gone[ngone++] = u;
+    }
+    IOLockUnlock(useLock);
+    while (Bo *b = done) { done = b->nextOrphan; boRelease(b, false); }
+    while (ngone) IOFree(gone[--ngone], sizeof(Use));
 }
 
 struct Bind { uint64_t va, size, boOffset; Bo *bo; uint32_t kind; };
@@ -260,6 +438,7 @@ class NVCleanGPUClient : public IOUserClient {
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
     NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
+    Use *use;                       // what its process has, with all its connections
     bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
@@ -310,10 +489,12 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess)
         return kIOReturnNotPrivileged;
     if (!gsync_init() || !sfr_init() || !pollInit()) return kIOReturnNoMemory;
-    if (!clientsLock) {
+    IOLock **globals[] = { &clientsLock, &useLock };
+    for (IOLock **g : globals) {
+        if (*g) continue;
         IOLock *l = IOLockAlloc();
-        if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
-        if (!clientsLock) return kIOReturnNoMemory;
+        if (l && !__sync_bool_compare_and_swap(g, (IOLock *)nullptr, l)) IOLockFree(l);
+        if (!*g) return kIOReturnNoMemory;
     }
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
@@ -333,6 +514,11 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     sfrOwner = sfr_owner_new();
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
     if (nvc_accel_open(&conn) != AGPU_OK) return false;
+    if (!limitsSet) {
+        agpu_device_info di = {};
+        limitsInit(nvc_accel_device_info(conn, &di) ? 0 : di.vram_size);
+    }
+    if (!(use = useJoin(task))) return false;
     IOLockLock(clientsLock);
     nextClient = openClients;
     openClients = this;
@@ -378,7 +564,7 @@ IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_poi
     r.drop();
     // nvc_clientlog: a program waited a second and more for work that is still out
     if (rc == kIOReturnTimeout && clientLog() && w->timeout_ns >= 1000000000ull) {
-        IOLockLock(lock);       // keeps every channel in the table alive
+        IOLockLock(lock);       // keeps every channel in the table alive: CHANNEL_FREE takes one out under it, before it goes
         for (uint32_t i = 0; i < chans.cap; i++)
             if (Chan *c = chans.get(i + 1); c && nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "a wait timed out");
         IOLockUnlock(lock);
@@ -461,7 +647,7 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     uint64_t size = (i->size + 4095) & ~4095ULL, align = a->align ? a->align : 4096;
     uint32_t kind = (i->tile_flags >> 8) & 0xff;
     Bo *b;
-    int e;
+    int e, charged = -1;            // the kind it counts in, once counted
     if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
         return kIOReturnBadArgument;
     if (!vmReady) return kIOReturnNotReady;
@@ -471,8 +657,12 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     if (!b) return kIOReturnNoMemory;
     b->size = size; b->tileMode = i->tile_mode; b->tileFlags = i->tile_flags;
     if ((i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE)) == AGPU_BO_DOMAIN_VRAM) {
-        // VRAM first, as nouveau's VRAM|GART: system memory only when VRAM is full
-        e = nvc_accel_bo_vram(conn, size, align, kind, &b->nv);
+        // VRAM first, as nouveau's VRAM|GART: system memory only when VRAM is full (or this process's share of it)
+        e = AGPU_ENOSPC;
+        if (useCharge(use, kVram, size)) {
+            charged = kVram;
+            if ((e = nvc_accel_bo_vram(conn, size, align, kind, &b->nv))) { useRefund(use, kVram, size); charged = -1; }
+        }
         b->domain = AGPU_BO_DOMAIN_VRAM;
         if (e == AGPU_ENOSPC && (i->domain & AGPU_BO_DOMAIN_GART)) e = AGPU_ENOSPC + 100;   // fall through below
     } else {
@@ -480,6 +670,8 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     }
     if (e == AGPU_ENOSPC + 100) {
         // System memory: wired pages of our own, described to RM page by page; the same pages are the CPU view
+        if (!useCharge(use, kSys, size)) { e = AGPU_ENOSPC; goto failed; }
+        charged = kSys;
         b->buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                      kIODirectionInOut | kIOMemoryKernelUserShared, size, 0xFFFFFFFFFFFFF000ULL);
         e = AGPU_ENOMEM;
@@ -494,11 +686,14 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
         }
         b->domain = AGPU_BO_DOMAIN_GART;
     }
+failed:
     if (e) {
         if (b->buf) { b->buf->complete(); b->buf->release(); }
         IOFree(b, sizeof(*b));
+        if (charged >= 0) useRefund(use, charged, size);
         return toIOReturn(e);
     }
+    b->use = use;
     uint32_t domain = b->domain;
     bool map = b->buf != nullptr;
     IOLockLock(lock);
@@ -728,8 +923,9 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
     if (!vmReady) return kIOReturnNotReady;
     if (n > 8) return kIOReturnBadArgument;
     for (uint32_t i = 0; i < n; i++) { classes[i] = a->subchan[i].grclass; subch[i] = a->subchan[i].handle; }
+    if (!useCharge(use, kChan, 1)) return kIOReturnNoResources;
     Chan *c = (Chan *)IOMallocZero(sizeof(Chan));
-    if (!c) return kIOReturnNoMemory;
+    if (!c) { useRefund(use, kChan, 1); return kIOReturnNoMemory; }
     c->lock = IOLockAlloc();
     c->fence = gsync_fence_ctx_create();
     IOLockLock(lock);           // a channel's block is mapped in the connection's VA space, as VM_BIND maps buffers
@@ -739,6 +935,7 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
         if (c->fence) gsync_fence_ctx_destroy(c->fence);
         if (c->lock) IOLockFree(c->lock);
         IOFree(c, sizeof(*c));
+        useRefund(use, kChan, 1);
         return toIOReturn(e);
     }
     pollAdd(c);                 // before it has a handle: from there on another thread can free it
@@ -768,6 +965,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     gsync_fence_ctx_destroy(c->fence);
     IOLockFree(c->lock);
     IOFree(c, sizeof(*c));
+    useRefund(use, kChan, 1);
 }
 
 IOReturn NVCleanGPUClient::chanFree(uint64_t h)
@@ -1077,6 +1275,7 @@ void NVCleanGPUClient::teardown()
     sfr_drop_owner(sfrOwner);
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { nvc_accel_close(conn); conn = nullptr; }
+    if (use) { useLeave(use); use = nullptr; }
     if (clientLog()) mk_log("client: closed");
 }
 
