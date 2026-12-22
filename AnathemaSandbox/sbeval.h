@@ -8,9 +8,11 @@
  * (operation number + subject) for a process: the platform profile first, then the process's own, then its base chain
  * while the answer is "delegate" (§2.1).
  *
- * What this evaluator does not know is never guessed silently: every filter it cannot compute takes the no-match
- * branch (§6.3) and sets a bit in the result's `unsure`, so a caller can log it. Points where spec/14 leaves the
- * meaning open and a choice was made are marked "choice:" and are in clean/QUESTIONS.md (Q22). */
+ * Regexes run as appendix R says (AppleMatch v3 blobs, every branch in parallel, anchored at the start only), pattern
+ * programs as R.7 a. A filter about a subject the question does not carry is false; a filter whose data cannot be
+ * fetched denies with that errno (F.0). What this evaluator does not know is never guessed silently: such a filter
+ * takes the no-match branch and sets a bit in the result's `unsure`, so a caller can log it. Points where spec/14
+ * leaves the meaning open and a choice was made are marked "choice:" and are in clean/QUESTIONS.md. */
 #ifndef ANX_SBEVAL_H
 #define ANX_SBEVAL_H
 #include <stdint.h>
@@ -55,7 +57,7 @@ enum {
 #define ANX_A_USER_MASK 0xfff7adu /* every profile but the platform one: grant, sip-override, authority, no-storage-class off */
 
 /* why a result may not be what Apple's kernel answers */
-#define ANX_UNSURE_REGEX 0x01   /* a regex filter: AppleMatch's matching is not known (Q22) */
+#define ANX_UNSURE_REGEX 0x01   /* (unused since appendix R: regexes are matched) */
 #define ANX_UNSURE_EXT 0x02     /* an extension filter this kext cannot answer yet */
 #define ANX_UNSURE_FILTER 0x04  /* a filter the evaluator does not compute (first one in unknown_filter) */
 #define ANX_UNSURE_CTX 0x08     /* a filter about a subject this question does not carry */
@@ -72,8 +74,7 @@ struct anx_sbp {
     uint16_t flags, nodes, nregex, nidx;
     uint8_t nvars, nstate, nen, ntest;
     uint8_t platform;            /* 1: the platform profile, whose flags are not masked */
-    uint16_t odd_regex;          /* regex objects that do not look like spec/03's AppleMatch blob (Q22 f) */
-    uint32_t odd_regex_at;       /* the first one's byte offset */
+    uint32_t re_ws;              /* the u32 workspace its largest regex needs (anx_re_exec) */
     const struct anx_sbp *base;  /* header bit2: the named base profile, set by whoever resolves the name */
 };
 
@@ -83,6 +84,8 @@ struct anx_sbq {
     const char *path; /* file subject: the normalized path (NULL: none) */
     uint32_t plen;
     int vtype;        /* vnode type 1..7 as §1.7's constants (= xnu's enum vtype), 0: not known */
+    int file;         /* the question is about a file (a path alone implies it) */
+    int path_err;     /* a file whose path could not be derived: path filters deny with this errno (F.0) */
     int name_id;      /* name subject: the filter id it answers (global-name 6, preference-domain 0x1c, ...) */
     const char *name;
     uint32_t nlen;
@@ -90,8 +93,9 @@ struct anx_sbq {
     uint64_t num;
     /* anything else about the subject or the process: 1 match, 0 no match, -1 not known (then: no match, logged) */
     int (*filter)(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t arg, uint32_t *unsure);
-    /* a regex (AppleMatch blob re, n bytes) over the whole subject: 1, 0, or -1 not known */
-    int (*regex)(void *cx, const uint8_t *re, uint32_t n, const char *s, uint32_t slen);
+    /* the regex matcher's workspace: at least the profiles' re_ws u32s (too small: deny with ENOMEM, as R.3) */
+    uint32_t *re_ws;
+    uint32_t re_wsn;
     void *cx;
 };
 
@@ -103,7 +107,13 @@ struct anx_sbr {
     uint32_t unsure;      /* ANX_UNSURE_* seen on the walks that decided */
     uint8_t unknown_filter;
     uint16_t unknown_arg; /* its argument */
+    uint8_t ferr_filter;  /* the filter whose data could not be fetched (err is its errno), 0 none */
 };
+
+/* A filter answer that is neither match nor no match: fetching the subject data failed with errno e. The walk then
+ * stops with deny (flags 5) and that errno, taking neither branch (spec/14 F.0). */
+#define ANX_FERR(e) (-1 - (int)(e))
+#define ANX_FERR_OF(m) (-1 - (m))
 
 static inline uint16_t anx_le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -157,29 +167,202 @@ static inline const char *anx_sbp_base_name(const struct anx_sbp *p) {
     return (p->flags & 4) ? anx_sbp_str(p, anx_le16(p->b + 0x0a), &n) : 0;
 }
 
-/* an AppleMatch compiled blob as spec/03 describes matchUnpack's checks: magic 0x03000000, u16 N, N bytes of
- * instructions whose lengths (by the opcode's low nibble) add up to exactly N */
-static inline int anx_re_valid(const uint8_t *r, uint32_t n) {
-    if (n < 6 || (r[0] | r[1] << 8 | r[2] << 16 | (uint32_t)r[3] << 24) != 0x03000000u) return 0;
-    uint32_t N = anx_le16(r + 4), at = 0;
-    if (N + 6 > n) return 0;
-    const uint8_t *s = r + 6;
-    while (at < N) {
-        unsigned lo = s[at] & 0xf, hi = s[at] >> 4;
-        int l;
-        switch (lo) {
-        case 0: case 4: case 8: case 0xa: case 0xc: l = 3; break;
-        case 2: case 5: case 6: case 7: l = 2; break;
-        case 9: l = 1; break;
-        case 3: l = (int)hi * 3 + 1; break;
-        case 0xb: case 0xd: l = (int)((hi >> 3) | 1); break;
-        case 0xf: l = (int)hi * 2 - 1; break;
-        default: return 0;
-        }
-        if (l < 1) return 0;
-        at += (uint32_t)l;
+/* ---- regexes: AppleMatch's packed program, version 3 (spec/14 appendix R.2, R.3) ----
+ * blob = u32 0x03000000 | u16 N | N bytes of instructions | literal text. An instruction's kind is its first byte's
+ * low nibble. The kernel never compiles regex text; it only runs these blobs. */
+#define ANX_RE_NOMEM (-4)
+
+/* the length of the instruction starting with byte b, 0 when the kind is rejected */
+static inline uint32_t anx_re_ilen(uint8_t b) {
+    unsigned hi = b >> 4;
+    switch (b & 0xf) {
+    case 0: case 4: case 8: case 0xc: return 3;                /* string */
+    case 2: case 5: case 6: case 7: return 2;                  /* byte, accept, capture start/end */
+    case 3: return hi >= 2 ? 1 + 3 * hi : 0;                   /* switch */
+    case 9: return (hi & 7) <= 4 ? 1 : 0;                      /* assertion */
+    case 0xa: return 3;                                        /* jump */
+    case 0xb: case 0xd: return hi >= 1 ? 1 + 2 * hi : 0;       /* class, class-star */
+    case 0xf: return hi >= 1 ? 2 * hi - 1 : 0;                 /* fork */
+    default: return 0;
     }
-    return at == N;
+}
+
+/* t is the offset of an instruction in stream s (N bytes, lengths already checked) */
+static inline int anx_re_is_start(const uint8_t *s, uint32_t N, uint32_t t) {
+    uint32_t at = 0;
+    while (at < t) at += anx_re_ilen(s[at]);
+    return at == t && t < N;
+}
+
+/* matchUnpack's checks, all or nothing (R.2). The number of thread states the matcher may need (instructions plus
+ * every string's inner positions) in *states. 1 valid, 0 rejected. */
+static inline int anx_re_valid(const uint8_t *r, uint32_t n, uint32_t *states) {
+    if (n < 6 || (r[0] | r[1] << 8 | r[2] << 16 | (uint32_t)r[3] << 24) != 0x03000000u) return 0;
+    uint32_t N = anx_le16(r + 4), at = 0, last = 0, st = 0;
+    if (!N || 6 + N > n) return 0;
+    const uint8_t *s = r + 6;
+    uint32_t litn = n - 6 - N;
+    while (at < N) {
+        uint32_t l = anx_re_ilen(s[at]);
+        if (!l || at + l > N) return 0;
+        last = at;
+        st++;
+        at += l;
+    }
+    uint8_t lk = s[last] & 0xf;
+    if (!(lk == 5 || lk == 0xa || lk == 3 || (lk == 9 && ((s[last] >> 4) & 7) == 4))) return 0;
+    for (at = 0; at < N; at += anx_re_ilen(s[at])) {
+        uint8_t b = s[at];
+        unsigned k = b >> 4;
+        switch (b & 0xf) {
+        case 0: case 4: case 8: case 0xc:
+            if ((uint32_t)anx_le16(s + at + 1) + (b >> 2) > litn) return 0;
+            st += b >> 2;
+            break;
+        case 3:
+            for (unsigned j = 0; j < k; j++)
+                if (!anx_re_is_start(s, N, anx_le16(s + at + 1 + 3 * j))) return 0;
+            break;
+        case 0xa:
+            if (!anx_re_is_start(s, N, anx_le16(s + at + 1))) return 0;
+            break;
+        case 0xf:
+            for (unsigned j = 0; j + 1 < k; j++)
+                if (!anx_re_is_start(s, N, anx_le16(s + at + 1 + 2 * j))) return 0;
+            break;
+        }
+    }
+    if (states) *states = st;
+    return 1;
+}
+
+/* the thread states of a blob anx_re_valid accepted (one pass, no checks) */
+static inline uint32_t anx_re_states(const uint8_t *r) {
+    uint32_t N = anx_le16(r + 4), st = 0;
+    for (uint32_t at = 0; at < N; at += anx_re_ilen(r[6 + at])) st += 1 + ((r[6 + at] & 3) ? 0 : r[6 + at] >> 2);
+    return st;
+}
+
+/* the u32 workspace anx_re_exec needs for a blob with N instruction bytes and `states` thread states */
+static inline uint32_t anx_re_ws_need(uint32_t N, uint32_t states) { return 2 * N + 2 * states; }
+
+static inline int anx_re_class(const uint8_t *c, unsigned k, uint8_t b) {
+    for (unsigned i = 0; i < k; i++)
+        if ((uint8_t)(b - c[2 * i]) <= (uint8_t)(c[2 * i + 1] - c[2 * i])) return 1; /* lo > hi wraps (R.2) */
+    return 0;
+}
+
+struct anx_re_run {
+    const uint8_t *s, *lit;
+    const char *subj;
+    uint32_t N, n, *mark, *stk;
+    int fail_all;
+};
+
+/* adds pc's epsilon closure at subject position pos (generation gen) to list l: the states that consume a byte go on
+ * it, an ACCEPT reached returns its value + 1 (so 0 = none). FORK order is kept: next instruction first (R.3). */
+static inline uint32_t anx_re_add(struct anx_re_run *m, uint32_t *l, uint32_t *ln, uint32_t pc, uint32_t pos, uint32_t gen) {
+    uint32_t sp = 0;
+#define ANX_RE_PUSH(t) do { uint32_t t_ = (t); if (m->mark[t_] != gen) { m->mark[t_] = gen; m->stk[sp++] = t_; } } while (0)
+    ANX_RE_PUSH(pc);
+    while (sp) {
+        pc = m->stk[--sp];
+        uint8_t b = m->s[pc];
+        uint32_t len = anx_re_ilen(b);
+        switch (b & 0xf) {
+        case 0: case 4: case 8: case 0xc:
+            if (b >> 2) l[(*ln)++] = pc;
+            else ANX_RE_PUSH(pc + 3);
+            break;
+        case 2: case 3: case 0xb: l[(*ln)++] = pc; break;
+        case 5: return (uint32_t)(anx_le16(m->s + pc) >> 4) + 1;
+        case 6: case 7: ANX_RE_PUSH(pc + 2); break;
+        case 9:
+            switch ((b >> 4) & 7) {
+            case 0: l[(*ln)++] = pc; break;
+            case 1: if (pos == 0) ANX_RE_PUSH(pc + 1); break;
+            case 2: if (pos == m->n) ANX_RE_PUSH(pc + 1); break;
+            case 3: { /* FIND: the next instruction at this position and at every later one */
+                uint8_t nk = m->s[pc + 1] & 0xf;
+                if (!(nk == 2 || nk == 3 || nk == 0xb || (nk & 3) == 0)) {
+                    m->fail_all = 1;
+                    return 0;
+                }
+                l[(*ln)++] = pc;
+                ANX_RE_PUSH(pc + 1);
+                break;
+            }
+            default: break; /* FAIL */
+            }
+            break;
+        case 0xa: ANX_RE_PUSH(anx_le16(m->s + pc + 1)); break;
+        case 0xd:
+            if (pos < m->n && anx_re_class(m->s + pc + 1, b >> 4, (uint8_t)m->subj[pos])) l[(*ln)++] = pc;
+            else ANX_RE_PUSH(pc + len);
+            break;
+        case 0xf: {
+            unsigned k = b >> 4;
+            for (unsigned j = k - 1; j-- > 0;) ANX_RE_PUSH(anx_le16(m->s + pc + 1 + 2 * j));
+            ANX_RE_PUSH(pc + len);
+            break;
+        }
+        }
+    }
+#undef ANX_RE_PUSH
+    return 0;
+}
+
+/* matchExec over subj (n bytes, NUL is an ordinary byte): every branch in parallel, anchored at the start only, a
+ * match as soon as any thread reaches ACCEPT. 1 match, 0 no match, ANX_RE_NOMEM when ws (wsn u32s) is too small,
+ * The blob must have passed anx_re_valid (at profile load). */
+static inline int anx_re_exec(const uint8_t *r, const char *subj, uint32_t n, uint32_t *ws, uint32_t wsn) {
+    uint32_t states = anx_re_states(r);
+    struct anx_re_run m = { 0 };
+    m.N = anx_le16(r + 4);
+    m.s = r + 6;
+    m.lit = m.s + m.N;
+    m.subj = subj;
+    m.n = n;
+    if (wsn < anx_re_ws_need(m.N, states)) return ANX_RE_NOMEM;
+    m.mark = ws;
+    m.stk = ws + m.N;
+    uint32_t *cl = ws + 2 * m.N, *nl = cl + states, ncl = 0, nnl;
+    for (uint32_t i = 0; i < m.N; i++) m.mark[i] = 0;
+    uint32_t acc = anx_re_add(&m, cl, &ncl, 0, 0, 1);
+    for (uint32_t pos = 0; !acc && !m.fail_all && pos < n && ncl; pos++) {
+        uint8_t c = (uint8_t)subj[pos];
+        uint32_t gen = pos + 2;
+        nnl = 0;
+        for (uint32_t i = 0; i < ncl && !acc && !m.fail_all; i++) {
+            uint32_t pc = cl[i] & 0xffff, k = cl[i] >> 16;
+            uint8_t b = m.s[pc];
+            switch (b & 0xf) {
+            case 0: case 4: case 8: case 0xc:
+                if (m.lit[anx_le16(m.s + pc + 1) + k] != c) break;
+                if (k + 1 < (uint32_t)(b >> 2)) nl[nnl++] = pc | (k + 1) << 16; /* one state per (pc, k): by induction */
+                else acc = anx_re_add(&m, nl, &nnl, pc + 3, pos + 1, gen);
+                break;
+            case 2:
+                if (m.s[pc + 1] == c) acc = anx_re_add(&m, nl, &nnl, pc + 2, pos + 1, gen);
+                break;
+            case 3:
+                for (unsigned j = 0; j < (unsigned)(b >> 4) && !acc; j++)
+                    if (m.s[pc + 3 + 3 * j] == c) acc = anx_re_add(&m, nl, &nnl, anx_le16(m.s + pc + 1 + 3 * j), pos + 1, gen);
+                break;
+            case 9: /* ANY, or FIND staying where it is */
+                acc = anx_re_add(&m, nl, &nnl, ((b >> 4) & 7) == 3 ? pc : pc + 1, pos + 1, gen);
+                break;
+            case 0xb:
+                if (anx_re_class(m.s + pc + 1, b >> 4, c)) acc = anx_re_add(&m, nl, &nnl, pc + anx_re_ilen(b), pos + 1, gen);
+                break;
+            case 0xd: acc = anx_re_add(&m, nl, &nnl, pc, pos + 1, gen); break;
+            }
+        }
+        uint32_t *t = cl;
+        cl = nl, nl = t, ncl = nnl;
+    }
+    if (m.fail_all) return 0;
+    return acc > 1; /* ACCEPT value != 0 */
 }
 
 struct anx_sbp_why {
@@ -254,13 +437,10 @@ static inline int anx_sbp_parse(struct anx_sbp *p, const uint8_t *b, uint32_t le
     for (unsigned i = 0; i < p->nregex; i++) {
         uint32_t n;
         uint16_t a = anx_le16(b + p->t_regex + 2 * i);
-        uint32_t o = anx_sbp_data(p, a, 6);
-        if (!o) ANX_BAD("invalid regex", p->t_regex + 2 * i);
-        /* Every profile libsandbox made on 27.3 failed spec/03's blob check as we read it, so a regex that fails
-         * it (or whose object is not {u16 count, bytes}) is counted, not refused: no regex is matched yet anyway
-         * (every regex filter is "not known"). */
-        z = anx_sbp_obj(p, a, &n);
-        if ((!z || !anx_re_valid(z, n)) && !p->odd_regex++) p->odd_regex_at = o + 2;
+        uint32_t o = anx_sbp_data(p, a, 6), st;
+        /* every blob goes through matchUnpack at load; one it rejects makes the profile invalid (R.1) */
+        if (!o || !(z = anx_sbp_obj(p, a, &n)) || !anx_re_valid(z, n, &st)) ANX_BAD("invalid regex", o ? o : p->t_regex + 2 * i);
+        if (anx_re_ws_need(anx_le16(z + 4), st) > p->re_ws) p->re_ws = anx_re_ws_need(anx_le16(z + 4), st);
     }
     const uint32_t tabs[4] = { p->t_vars, p->t_state, p->t_en, p->t_test };
     const unsigned counts[4] = { p->nvars, p->nstate, p->nen, p->ntest };
@@ -296,7 +476,17 @@ static inline int anx_sbp_parse(struct anx_sbp *p, const uint8_t *b, uint32_t le
 #undef ANX_BAD
 }
 
-/* ---- pattern programs (§1.7) ---- */
+/* ---- pattern programs (§1.7, corrected by appendix R.7 a) ---- */
+
+static inline char anx_lc(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+
+/* name (nl bytes) equals the NUL-terminated b, ASCII case ignored (variable names, R.5) */
+static inline int anx_streq_ci(const char *a, uint32_t an, const char *b) {
+    uint32_t i = 0;
+    for (; i < an && b[i]; i++)
+        if (anx_lc(a[i]) != anx_lc(b[i])) return 0;
+    return i == an && !b[i];
+}
 
 static inline int anx_streq(const char *a, uint32_t an, const char *b) {
     uint32_t i = 0;
@@ -313,7 +503,7 @@ static inline int anx_pat_var(const struct anx_sbp *p, unsigned ord, const char 
     uint32_t nl, c = *cur;
     const char *name = ord < p->nvars ? anx_sbp_tab_str(p, p->t_vars, ord, &nl) : 0;
     if (!name) return 0;
-    if (anx_streq(name, nl, "ANY_UUID")) {
+    if (anx_streq_ci(name, nl, "ANY_UUID")) {
         if (n - c < 36) return 0;
         for (int i = 0; i < 36; i++) {
             int dash = i == 8 || i == 13 || i == 18 || i == 23;
@@ -322,27 +512,16 @@ static inline int anx_pat_var(const struct anx_sbp *p, unsigned ord, const char 
         *cur = c + 36;
         return 1;
     }
-    if (anx_streq(name, nl, "ANY_PATH_COMPONENT")) {
+    if (anx_streq_ci(name, nl, "ANY_PATH_COMPONENT")) {
         while (c < n && s[c] != '/') c++;
-    } else if (anx_streq(name, nl, "DIGITS")) {
+    } else if (anx_streq_ci(name, nl, "DIGITS")) {
         while (c < n && s[c] >= '0' && s[c] <= '9') c++;
-    } else if (anx_streq(name, nl, "ANY_USER_HOME")) {
-        /* choice: a home is /Users/<one component>, /var/root or /private/var/root (Q22) */
-        static const char *const roots[] = { "/private/var/root", "/var/root" };
-        for (int k = 0; k < 2 && c == *cur; k++) {
-            uint32_t i = 0;
-            while (roots[k][i] && c + i < n && s[c + i] == roots[k][i]) i++;
-            if (!roots[k][i] && (c + i == n || s[c + i] == '/')) c += i;
-        }
-        uint32_t u = 0;
-        while (c == *cur && u < 7 && c + u < n && s[c + u] == "/Users/"[u]) u++;
-        if (u == 7) {
-            uint32_t e = c + 7;
-            while (e < n && s[e] != '/') e++;
-            if (e > c + 7) c = e;
-        }
+    } else if (anx_streq_ci(name, nl, "ANY_USER_HOME")) {
+        /* R.5: what the sandcastle home-directory pattern (Sandbox call 31) matches. Nobody installs one here, so
+         * it matches nothing, as on a Mac with none installed. */
+        return 0;
     } else {
-        *unsure |= ANX_UNSURE_VAR;
+        *unsure |= ANX_UNSURE_VAR; /* "unsupported pattern variable": never matches (R.5) */
         return 0;
     }
     if (c == *cur) return 0; /* zero consumed = failed */
@@ -369,41 +548,22 @@ static inline uint32_t anx_pat_len(const uint8_t *g, uint32_t pc, uint32_t gl) {
 #define ANX_PAT_BT 32
 #define ANX_PAT_STEPS 20000
 
-/* Runs pattern program g (gl bytes) over subject s (n bytes). 1 match (ACCEPT), 0 no match.
- * choice (Q22): a conditional jump looks at the test right before it; a failed test that is not followed by one
- * fails the match, which then resumes at the most recent backtrack point (repeat-seek, at its next X) or is no match.
- * retry (0x0f) does the same on purpose. Jump distances count from the jump's own first byte (the short and long
- * forms then cover every distance with no gap). seek leaves the cursor ON the byte found. */
+/* Runs pattern program g (gl bytes) over subject s (n bytes). 1 match (ACCEPT reached), 0 no match (R.7 a): a test
+ * only sets or clears the flag; RETRY (0x0f) with the flag clear resumes at the one repeat-seek retry point (seeking
+ * its byte again from just after the last find) or is no match; conditional jumps jump when the flag is clear,
+ * counted from the jump's own first byte; seeks leave the cursor just after the byte found. */
 static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint32_t gl, const char *s, uint32_t n,
                                 uint32_t *unsure) {
-    struct { uint32_t pc, cur; uint8_t x; } bt[ANX_PAT_BT];
-    uint32_t alt[ANX_PAT_BT];
-    int nbt = 0, nalt = 0, failed = 0, steps = ANX_PAT_STEPS;
-    uint32_t pc = 0, cur = 0;
+    uint32_t stk[ANX_PAT_BT];
+    int sp = 0, flag = 1, steps = ANX_PAT_STEPS, rs = 0;
+    uint32_t pc = 0, cur = 0, rs_pc = 0, rs_at = 0;
+    uint8_t rs_x = 0;
     for (;;) {
         if (--steps < 0) {
             *unsure |= ANX_UNSURE_PATTERN;
             return 0;
         }
-        if (pc >= gl ? failed : (failed && !(g[pc] >= 0x80 || g[pc] == 0x08)) || g[pc] == 0x0f) {
-            /* retry: the most recent backtrack point, at its next X */
-            int found = 0;
-            while (nbt && !found) {
-                uint32_t c = bt[nbt - 1].cur + 1;
-                while (c < n && (uint8_t)s[c] != bt[nbt - 1].x) c++;
-                if (c < n) {
-                    bt[nbt - 1].cur = cur = c;
-                    pc = bt[nbt - 1].pc;
-                    failed = 0;
-                    found = 1;
-                } else {
-                    nbt--;
-                }
-            }
-            if (!found) return 0;
-            continue;
-        }
-        if (pc >= gl) return 0;
+        if (pc >= gl) return 0; /* off the end */
         uint8_t c = g[pc];
         uint32_t l = anx_pat_len(g, pc, gl);
         if (!l) {
@@ -412,76 +572,70 @@ static inline int anx_pat_match(const struct anx_sbp *p, const uint8_t *g, uint3
         }
         if (pc + l > gl) return 0;
         if (c >= 0x80 || c == 0x08) {
-            if (failed) {
-                pc += c >= 0x80 ? (uint32_t)(c & 0x7f) + 2 : (uint32_t)anx_le16(g + pc + 1) + 0x84;
-                failed = 0;
-            } else {
-                pc += l;
-            }
+            pc += flag ? l : c >= 0x80 ? (uint32_t)(c & 0x7f) + 2 : (uint32_t)anx_le16(g + pc + 1) + 0x84;
             continue;
         }
         if (c >= 0x40 || c == 0x04) {
             uint32_t k = c == 0x04 ? (uint32_t)g[pc + 1] + 0x41 : (uint32_t)(c & 0x3f) + 1;
             const uint8_t *lit = g + pc + (c == 0x04 ? 2 : 1);
-            if (n - cur < k) failed = 1;
-            else {
-                for (uint32_t i = 0; i < k && !failed; i++)
-                    if ((uint8_t)s[cur + i] != lit[i]) failed = 1;
-                if (!failed) cur += k;
-            }
+            flag = n - cur >= k;
+            for (uint32_t i = 0; i < k && flag; i++)
+                if ((uint8_t)s[cur + i] != lit[i]) flag = 0;
+            if (flag) cur += k;
         } else if (c >= 0x10 && c <= 0x1f) {
-            failed = !anx_pat_var(p, c & 0xf, s, n, &cur, unsure);
+            flag = anx_pat_var(p, c & 0xf, s, n, &cur, unsure);
         } else {
             switch (c) {
-            case 0x00: failed = cur != n; break;
-            case 0x01: failed = !anx_pat_var(p, anx_le16(g + pc + 1), s, n, &cur, unsure); break;
+            case 0x00: flag = cur == n; break;
+            case 0x01: flag = anx_pat_var(p, anx_le16(g + pc + 1), s, n, &cur, unsure); break;
             case 0x02:
             case 0x03: {
                 uint32_t k = cur;
                 while (k < n && (uint8_t)s[k] != g[pc + 1]) k++;
-                if (k >= n) {
-                    failed = 1;
-                    break;
-                }
+                flag = k < n;
+                if (!flag) break;
                 if (c == 0x03) {
-                    if (nbt == ANX_PAT_BT) return 0; /* more than 32 backtrack points: no match */
-                    bt[nbt].pc = pc + l;
-                    bt[nbt].cur = k;
-                    bt[nbt].x = g[pc + 1];
-                    nbt++;
+                    if (rs || sp >= ANX_PAT_BT) return 0; /* one retry point only (R.7 a) */
+                    rs = 1, rs_pc = pc + l, rs_at = k, rs_x = g[pc + 1];
                 }
-                cur = k;
+                cur = k + 1;
                 break;
             }
             case 0x05:
-                if (!nalt) return 0;
-                cur = alt[nalt - 1];
+                if (!sp) return 0;
+                cur = stk[sp - 1];
                 break;
             case 0x06:
-                if (nalt == ANX_PAT_BT) return 0;
-                alt[nalt++] = cur;
+                if (sp + rs >= ANX_PAT_BT) return 0;
+                stk[sp++] = cur;
                 break;
             case 0x07:
-                if (!nalt) return 0;
-                nalt--;
+                if (!sp) return 0;
+                sp--;
                 break;
             case 0x0a: return 1;
             case 0x0b: {
-                unsigned r = (g[pc + 1] & 0x7f) + 1u, rep = g[pc + 1] & 0x80, hit = 0;
-                /* choice: the repeating form needs at least one byte too */
+                unsigned r = (g[pc + 1] & 0x7f) + 1u, rep = g[pc + 1] & 0x80, in;
                 do {
-                    unsigned in = 0;
+                    in = 0;
                     if (cur < n)
                         for (unsigned i = 0; i < r && !in; i++)
                             in = (uint8_t)s[cur] >= g[pc + 2 + 2 * i] && (uint8_t)s[cur] <= g[pc + 3 + 2 * i];
-                    if (!in) break;
-                    cur++;
-                    hit++;
-                } while (rep);
-                failed = !hit;
+                    if (in) cur++;
+                } while (rep && in);
+                flag = rep ? 0 : (int)in; /* the repeating form always leaves the flag clear */
                 break;
             }
-            default: /* 0x0f handled above */ break;
+            case 0x0f:
+                if (flag) break;
+                if (!rs) return 0;
+                {
+                    uint32_t k = rs_at + 1;
+                    while (k < n && (uint8_t)s[k] != rs_x) k++;
+                    if (k >= n) return 0;
+                    rs_at = k, cur = k + 1, flag = 1, pc = rs_pc;
+                }
+                continue;
             }
         }
         pc += l;
@@ -498,14 +652,30 @@ static inline int anx_sbp_bitmask(const struct anx_sbp *p, uint16_t a, uint64_t 
     return v / 8 < nb && (p->b[o + 4 + v / 8] >> (v % 8) & 1);
 }
 
+/* which subject a filter asks about (§2.7, F.8): V the file (vnode), N a name, U a number, S a socket, T a target
+ * process, P the acting process, G global state, E the process's extensions, F its state/profile flags */
+static inline char anx_sb_subject(int id) {
+    static const char t[ANX_SB_FILTER_MAX + 2] =
+        "?"
+        "VVNVNNNSSNSSSTUU"  /* 0x01-0x10 */
+        "NNNVVVEENGNNVPPP"  /* 0x11-0x20 */
+        "NNNNUNPVVUPPNGUV"  /* 0x21-0x30 */
+        "NNPUTUVVVVVUUPPP"  /* 0x31-0x40 */
+        "UTUVNNUNUUUUUUUU"  /* 0x41-0x50 */
+        "NUUUFPPPUVVUFUUU"  /* 0x51-0x60 */
+        "NEEUUUTNNUVVEUNU"; /* 0x61-0x70 */
+    return id >= 1 && id <= ANX_SB_FILTER_MAX ? t[id] : '?';
+}
+
+/* string / pattern / regex filter over s: 1, 0, or ANX_FERR */
 static inline int anx_sb_string_filter(const struct anx_sbp *p, const struct anx_sbq *q, int rx, uint16_t arg,
                                        const char *s, uint32_t n, int t, uint32_t *unsure) {
     uint32_t l;
     if (rx) {
         const uint8_t *re = arg < p->nregex ? anx_sbp_obj(p, anx_le16(p->b + p->t_regex + 2 * arg), &l) : 0;
-        int m = re && q->regex ? q->regex(q->cx, re, l, s, n) : -1;
-        if (m < 0) *unsure |= ANX_UNSURE_REGEX;
-        return m > 0;
+        if (!re) return ANX_FERR(1); /* checked at load */
+        int m = anx_re_exec(re, s, n, q->re_ws, q->re_wsn);
+        return m == ANX_RE_NOMEM ? ANX_FERR(12) : m;
     }
     if (t == 4) { /* a plain string: exact, case-sensitive */
         const char *str = anx_sbp_str(p, arg, &l);
@@ -518,23 +688,51 @@ static inline int anx_sb_string_filter(const struct anx_sbp *p, const struct anx
     return g && anx_pat_match(p, g, l, s, n, unsure);
 }
 
-/* one filter node: 1 match, 0 not */
+/* profile-flag (0x5d, R.7 e): the tested name is in the enabled table of the profile or one of its bases */
+static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg) {
+    uint32_t tl, el;
+    const char *t = arg < p->ntest ? anx_sbp_tab_str(p, p->t_test, arg, &tl) : 0;
+    if (!t) return 0;
+    for (const struct anx_sbp *b = p; b; b = b->base)
+        for (unsigned i = 0; i < b->nen; i++) {
+            const char *e = anx_sbp_tab_str(b, b->t_en, i, &el);
+            uint32_t k = 0;
+            if (!e || el != tl) continue;
+            while (k < tl && e[k] == t[k]) k++;
+            if (k == tl) return 1;
+        }
+    return 0;
+}
+
+/* one filter node: 1 match, 0 not, or ANX_FERR (deny with that errno) */
 static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q, int id, int rx, uint16_t arg,
                                 struct anx_sbr *r) {
     int t = anx_sb_type(id);
-    if (id == ANX_F_PATH) {
-        if (!q->path) {
-            r->unsure |= ANX_UNSURE_CTX;
-            return 0;
-        }
-        return anx_sb_string_filter(p, q, rx, arg, q->path, q->plen, t, &r->unsure);
+    char k = anx_sb_subject(id);
+    /* a filter about a subject this question does not carry answers false (F.0) */
+    if (k == 'V' && !q->path && !q->file) return 0;
+    if (k == 'V' && !q->path && (id == 1 || id == 2 || id == 0x38 || id == 0x5b))
+        return ANX_FERR(q->path_err ? q->path_err : 2);
+    if (k == 'S' || k == 'T') return 0; /* no socket or target-process questions are asked yet */
+    if (id == ANX_F_PATH) return anx_sb_string_filter(p, q, rx, arg, q->path, q->plen, t, &r->unsure);
+    if (id == ANX_F_VNODE_TYPE) {
+        if (!q->vtype) goto ask;
+        return rx ? anx_sbp_bitmask(p, arg, (uint64_t)q->vtype) : arg == q->vtype;
     }
-    if (id == ANX_F_VNODE_TYPE && q->vtype) return rx ? anx_sbp_bitmask(p, arg, (uint64_t)q->vtype) : arg == q->vtype;
-    if (q->name && q->name_id == id && (t == 4 || t == 5 || t == 6))
-        return anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
-    if (q->num_id && q->num_id == id && t == 3) return rx ? anx_sbp_bitmask(p, arg, q->num) : arg == q->num;
+    if (k == 'N') {
+        if (!q->name || q->name_id != id) return 0;
+        if (t == 4 || t == 5 || t == 6 || t == 7) return anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
+        goto ask;
+    }
+    if (k == 'U') {
+        if (!q->num_id || q->num_id != id) return 0;
+        return rx ? anx_sbp_bitmask(p, arg, q->num) : arg == q->num;
+    }
+    if (id == ANX_F_PROFILE_FLAG) return anx_sb_profile_flag(p, arg);
+    if (id == ANX_F_STATE_FLAG) return 0; /* bits are set only by call 65 or an enable-state-flag modifier: neither here */
+ask:;
     int m = q->filter ? q->filter(q->cx, p, id, rx, arg, &r->unsure) : -1;
-    if (m < 0) {
+    if (m == -1) {
         if (!r->unknown_filter) r->unknown_filter = (uint8_t)id, r->unknown_arg = rx ? 0xffff : arg;
         r->unsure |= ANX_UNSURE_FILTER;
         return 0;
@@ -591,7 +789,15 @@ static inline void anx_sb_walk(const struct anx_sbp *p, const struct anx_sbq *q,
             }
             return;
         }
-        uint32_t next = anx_sb_filter(p, q, n[1] & 0x7f, n[1] & 0x80, anx_le16(n + 2), r) ? anx_le16(n + 4) : anx_le16(n + 6);
+        int m = anx_sb_filter(p, q, n[1] & 0x7f, n[1] & 0x80, anx_le16(n + 2), r);
+        if (m < 0) { /* the subject data could not be fetched: deny with its errno, neither branch (F.0) */
+            r->flags = ANX_A_DENY | ANX_A_REPORT;
+            r->err = ANX_FERR_OF(m);
+            r->node = (int)i;
+            r->ferr_filter = (uint8_t)(n[1] & 0x7f);
+            return;
+        }
+        uint32_t next = m ? anx_le16(n + 4) : anx_le16(n + 6);
         if (next <= i) next = p->nodes; /* checked at load; an invalid node if it ever happens */
         i = next;
     }
@@ -603,7 +809,7 @@ static inline void anx_sb_walk(const struct anx_sbp *p, const struct anx_sbq *q,
  * then own (NULL: not sandboxed) and its base chain while the answer is delegate. Returns r->err. */
 static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_sbp *own, const struct anx_sbq *q,
                                struct anx_sbr *r) {
-    *r = (struct anx_sbr){ 0, 0, -1, 0, 0, 0, 0 };
+    *r = (struct anx_sbr){ 0, 0, -1, 0, 0, 0, 0, 0 };
     if (platform) {
         anx_sb_walk(platform, q, r);
         if (r->flags & ANX_A_DELEGATE) { /* unresolved delegation in the platform profile: deny + report */
@@ -613,7 +819,7 @@ static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_
         if (r->err || (r->flags & ANX_A_AUTHORITY)) return r->err;
     }
     if (!own) return r->err;
-    struct anx_sbr o = { 0, 0, -1, 1, r->unsure, 0, 0 };
+    struct anx_sbr o = { 0, 0, -1, 1, r->unsure, 0, 0, 0 };
     const struct anx_sbp *at = own;
     anx_sb_walk(at, q, &o);
     for (int d = 2; (o.flags & ANX_A_DELEGATE) && at->base && d < 2 + ANX_SB_CHAIN_MAX; d++) {
@@ -624,5 +830,52 @@ static inline int anx_sb_check(const struct anx_sbp *platform, const struct anx_
     if (o.flags & ANX_A_DELEGATE) o.unsure |= ANX_UNSURE_BASE; /* deny (0x400 is not allowed), as an invalid answer */
     *r = o;
     return r->err;
+}
+/* ---- the subject path (R.4 steps 2 and 3; step 4, the case fold, is the kernel's utf8 function) ---- */
+#define ANX_ENOTSUP 45
+
+/* _path_simplify for a string path: must start with '/', runs of '/' collapsed, "/./" removed, "/x/.." drops x,
+ * trailing '/' removed ("/" stays). Writes out (cap bytes, NUL-terminated); its length, or -45 (not absolute) or
+ * -63 (too long). *dotdot set when a ".." was traversed. */
+static inline int anx_path_simplify(const char *in, uint32_t n, char *out, uint32_t cap, int *dotdot) {
+    uint32_t o = 0, i = 0;
+    if (!n || in[0] != '/') return -ANX_ENOTSUP;
+    if (cap < 2) return -63;
+    while (i < n) {
+        while (i < n && in[i] == '/') i++;
+        uint32_t b = i;
+        while (i < n && in[i] != '/') i++;
+        uint32_t l = i - b;
+        if (!l || (l == 1 && in[b] == '.')) continue;
+        if (l == 2 && in[b] == '.' && in[b + 1] == '.') {
+            if (dotdot) *dotdot = 1;
+            while (o > 0 && out[o - 1] != '/') o--;
+            if (o > 0) o--; /* the '/' before it */
+            continue;
+        }
+        if (o + 1 + l + 1 > cap) return -63;
+        out[o++] = '/';
+        for (uint32_t k = 0; k < l; k++) out[o++] = in[b + k];
+    }
+    if (!o) out[o++] = '/';
+    out[o] = 0;
+    return (int)o;
+}
+
+/* root translation: a leading /System/Volumes/Data (any case) is removed, in place; the bare prefix becomes "/".
+ * The new length. */
+static inline uint32_t anx_path_strip_data(char *s, uint32_t n) {
+    static const char pre[] = "/system/volumes/data";
+    const uint32_t pl = sizeof pre - 1;
+    if (n < pl) return n;
+    for (uint32_t i = 0; i < pl; i++)
+        if (anx_lc(s[i]) != pre[i]) return n;
+    if (n == pl) {
+        s[0] = '/', s[1] = 0;
+        return 1;
+    }
+    if (s[pl] != '/') return n;
+    for (uint32_t i = pl; i <= n; i++) s[i - pl] = s[i];
+    return n - pl;
 }
 #endif

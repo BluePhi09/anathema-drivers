@@ -74,6 +74,24 @@ extern int printf(const char *, ...);
 extern void kprintf(const char *, ...);
 extern boolean_t PE_parse_boot_argn(const char *arg, void *ptr, int size);
 extern unsigned long strlen(const char *);
+/* for the filters (spec/14 appendix F; public xnu-12377 headers, exported in Private / BSDKernel / Unsupported) */
+extern int utf8_normalizeOptCaseFoldToUTF8ForPath(const char *str, size_t str_len, bool case_sens, char *ustr,
+                                                  size_t ustr_size, size_t *ustr_len);
+extern uint32_t cs_entitlement_flags(struct proc *p);
+extern int cs_restricted(struct proc *p);
+extern int proc_isinitproc(struct proc *p);
+extern int csproc_get_platform_binary(struct proc *p);
+extern boolean_t proc_is_translated(struct proc *p);
+extern bool proc_is_rsr(struct proc *p);
+extern const char *cs_identity_get(struct proc *p);
+extern struct vnode *proc_getexecutablevnode(struct proc *p);
+extern boolean_t vnode_is_rsr(struct vnode *vp);
+extern int csr_check(uint32_t mask);
+extern bool developer_mode_state(void);
+extern bool research_mode_state(void);
+extern bool extended_research_mode_state(void);
+extern int restricted_execution_mode_state(void);
+extern int vnode_getfromfd(vfs_context_t ctx, int fd, struct vnode **vpp);
 
 /* struct mac_policy_conf, the part every xnu has had since 10.5 (as AnathemaAMFI's policy.c) */
 struct anx_policy_conf {
@@ -223,16 +241,122 @@ static void anx_prof_put(struct anx_prof *f, struct anx_ctr *c) {
     lck_mtx_unlock(anx_Pl);
 }
 
-/* what the evaluator asks the kext about the process: the filters sbeval.h does not compute itself */
+/* what the evaluator asks the kext about the process and the file: the filters sbeval.h does not compute itself */
 struct anx_cx {
     struct proc *p;
     const struct anx_ctr *ctr;
-    const char *path;
+    const char *path; /* the derived subject path (R.4), or NULL */
     uint32_t plen;
     struct vnode *vp; /* the file, or (parent) the directory it is created in; NULL: no file */
     int parent;
+    char *cfold;      /* the container path folded like a subject path, made on first use */
+    int cfl;
+    const char *ent;  /* the entitlement %entitlement-load named last (0x1e) */
 };
 static const char anx_ext_container[] = "com.apple.sandbox.container";
+#define ANX_PATH_MAX 1024
+#define ANX_DPATH_MAX (3 * ANX_PATH_MAX) /* a folded path: NFD may be longer than its input */
+
+/* entitlement name's string value into buf (cap bytes; buf NULL: only asked): its length, -1 when it is not a string */
+static int anx_ent_string(struct proc *p, const char *name, char *buf, size_t cap) {
+    char *v = IOTaskGetEntitlement(proc_task(p), name);
+    if (!v) return -1;
+    size_t l = strlen(v);
+    if (buf) anx_strlcpy(buf, v, cap);
+    kfree_data_external(v, l + 1);
+    return (int)(buf && l >= cap ? cap - 1 : l);
+}
+
+/* the R.4 subject of string s (n bytes, may be changed): data volume prefix removed, case-folded NFD (EILSEQ: as is).
+ * out holds ANX_DPATH_MAX bytes. Its length. */
+static uint32_t anx_fold(char *s, uint32_t n, char *out) {
+    size_t ol = 0;
+    n = anx_path_strip_data(s, n);
+    if (utf8_normalizeOptCaseFoldToUTF8ForPath(s, n, 0, out, ANX_DPATH_MAX - 1, &ol) || ol >= ANX_DPATH_MAX) {
+        for (uint32_t i = 0; i < n; i++) out[i] = s[i];
+        ol = n;
+    }
+    out[ol] = 0;
+    return (uint32_t)ol;
+}
+
+/* string s against a filter's pattern program or regex (types 5-7): 1, 0, ANX_FERR */
+static int anx_cx_str(const struct anx_sbp *p, int rx, uint16_t arg, const char *s, uint32_t n, uint32_t *unsure) {
+    struct anx_sbq q = { 0 };
+    uint32_t ws[1]; /* regex: the caller's workspace is not passed down here, so regexes get one of their own */
+    if (!rx) return anx_sb_string_filter(p, &q, 0, arg, s, n, 5, unsure);
+    uint32_t need = p->re_ws ? p->re_ws : 1;
+    uint32_t *w = need > 1 ? IOMallocZeroData_external(need * 4) : ws;
+    if (!w) return ANX_FERR(ENOMEM);
+    q.re_ws = w, q.re_wsn = need;
+    int m = anx_sb_string_filter(p, &q, 1, arg, s, n, 5, unsure);
+    if (w != ws) IOFreeData(w, need * 4);
+    return m;
+}
+
+static int anx_cx_getattr(struct vnode *vp, struct vnode_attr *va) {
+    VATTR_INIT(va);
+    VATTR_WANTED(va, va_flags);
+    VATTR_WANTED(va, va_mode);
+    VATTR_WANTED(va, va_nlink);
+    VATTR_WANTED(va, va_dirlinkcount);
+    VATTR_WANTED(va, va_extflags);
+    return vnode_getattr(vp, va, vfs_context_current());
+}
+
+static int anx_hv_present(void) { /* CPUID.1:ECX bit 31, what kern.hv_vmm_present reports */
+    uint32_t a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (int)(c >> 31);
+}
+
+/* file-attribute (F.1-F.3) of cx's vnode: 1, 0, -1 not known, ANX_FERR */
+static int anx_file_attr(struct anx_cx *cx, uint16_t v) {
+    struct vnode *vp = cx->vp;
+    mount_t mp = vnode_mount(vp);
+    if (!mp) return ANX_FERR(ENOENT); /* recycled */
+    uint64_t mf = vfs_flags(mp);
+    int dev = vnode_vtype(vp) == VBLK || vnode_vtype(vp) == VCHR;
+    struct vnode_attr va;
+    int e;
+    switch (v) {
+    case 0: case 1: { /* sip-protected / datavault (F.2): the root filesystem is the one protected mount here */
+        uint32_t ef = cs_entitlement_flags(cx->p);
+        if ((ef & 0x8) || (v == 1 && (ef & 0x80000000u))) return 0; /* CS_INSTALLER, CS_DATAVAULT_CONTROLLER */
+        if (!(mf & MNT_ROOTFS) || cx->parent) return 0;
+        if (v == 0 && (mf & MNT_SNAPSHOT)) return 1; /* the sealed system snapshot: every file is restricted */
+        if ((e = anx_cx_getattr(vp, &va))) return ANX_FERR(e);
+        if (!VATTR_IS_SUPPORTED(&va, va_flags)) return 0;
+        return v == 1 ? !!(va.va_flags & UF_DATAVAULT) : !!(va.va_flags & (SF_RESTRICTED | SF_NOUNLINK));
+    }
+    case 4: return !!(mf & MNT_LOCAL);
+    case 5: return !!(mf & MNT_ROOTFS);
+    case 6: return !!(mf & MNT_SNAPSHOT);
+    case 7: return !!(mf & MNT_REMOVABLE);
+    case 8: return (mf & MNT_REMOVABLE) ? -1 : 0; /* disk-image: no disk-image device set is kept here */
+    case 9: return !!(mf & MNT_ROOTFS);           /* the mount's protect state is not 0 */
+    case 10: case 11: case 12: return dev ? -1 : 0;
+    case 13: case 19:
+        if (cx->parent) return 0;
+        if ((e = anx_cx_getattr(vp, &va))) return ANX_FERR(e);
+        if (v == 13) return VATTR_IS_SUPPORTED(&va, va_extflags) && (va.va_extflags & 0x20); /* EF_IS_SYNTHETIC */
+        if (vnode_vtype(vp) == VDIR) return VATTR_IS_SUPPORTED(&va, va_dirlinkcount) && va.va_dirlinkcount >= 2;
+        return VATTR_IS_SUPPORTED(&va, va_nlink) && va.va_nlink >= 2;
+    case 14: case 15: case 16: { /* APFS volume role (ioctl 0x40024a6c) */
+        char fs[MFSNAMELEN];
+        uint16_t role = 0;
+        vfs_name(mp, fs);
+        if (!anx_streq0(fs, "apfs")) return 0;
+        if ((e = VNOP_IOCTL(vp, 0x40024a6c, (caddr_t)&role, 0, vfs_context_current()))) return ANX_FERR(e);
+        return !!(role & (v == 14 ? 0x10 : v == 15 ? 0x04 : 0x240));
+    }
+    case 17: return !!(mf & MNT_UNION);
+    case 18: return cx->parent ? 0 : !!vnode_is_rsr(vp);
+    case 24: return -1; /* sealed volume: is_volume_authenticated is not exported */
+    default: return 0; /* 2/3/23 Time Machine and disk images, 20-22 sync roots, 224-234 sandcastle: every registry is
+                        * empty here (nobody registers through calls 0x45 / 31), and values outside the table */
+    }
+}
 
 static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint16_t arg, uint32_t *unsure) {
     struct anx_cx *cx = v;
@@ -245,63 +369,141 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         kauth_cred_unref(&c);
         return rx ? anx_sbp_bitmask(p, arg, u) : arg == u;
     }
+    case 0x1e: /* %entitlement-load: later 0x1f / 0x20 test what it loaded */
+        if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
+        cx->ent = s;
+        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx->p, s, 0, 0) >= 0;
+    case 0x1f: /* %entitlement-boolean: the loaded value is true (arg 1) or not (arg 0) */
+        if (!cx->ent) return 0;
+        return (IOTaskHasEntitlement(proc_task(cx->p), cx->ent) ? 1 : 0) == (arg ? 1 : 0);
+    case 0x20: { /* %entitlement-string: the loaded string value against the pattern */
+        char val[256];
+        int l = cx->ent ? anx_ent_string(cx->p, cx->ent, val, sizeof val) : -1;
+        return l < 0 ? 0 : anx_cx_str(p, rx, arg, val, (uint32_t)l, unsure);
+    }
     case 0x57: /* %entitlement-is-bool-true */
         if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
         return IOTaskHasEntitlement(proc_task(cx->p), s) ? 1 : 0;
-    case 0x58: { /* %entitlement-is-present: true or a string are seen; false, arrays and dictionaries are not */
+    case 0x58: /* %entitlement-is-present */
         if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
-        if (IOTaskHasEntitlement(proc_task(cx->p), s)) return 1;
-        char *v = IOTaskGetEntitlement(proc_task(cx->p), s);
-        if (!v) return -1;
-        kfree_data_external(v, strlen(v) + 1);
-        return 1;
+        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx->p, s, 0, 0) >= 0;
+    case 0x1a: /* system-attribute (F.4) */
+        if (rx) return -1;
+        switch (arg) {
+        case 6: return !!developer_mode_state();
+        case 7: return anx_hv_present();
+        case 10: return restricted_execution_mode_state() == 0;
+        case 12: return !!research_mode_state();
+        case 13: return !!extended_research_mode_state();
+        case 14: return 1;
+        default: return 0; /* apple-internal 0 and debug 1 are constant false; no release-type bit is set */
+        }
+    case 0x2e: return rx ? -1 : csr_check(arg) == 0; /* csr: that CSR_ALLOW bit is allowed */
+    case 0x2b: /* process-attribute (F.5) of the acting process */
+        if (rx) return -1;
+        switch (arg) {
+        case 1: return !!(cs_entitlement_flags(cx->p) & 0x8);
+        case 2: return !!cs_restricted(cx->p);
+        case 3: return !!proc_isinitproc(cx->p);
+        case 4: case 9: return csproc_get_platform_binary(cx->p) != 0;
+        case 5: return 1; /* it runs this profile */
+        case 6: return !!(cs_entitlement_flags(cx->p) & 0x8000);
+        case 8: return !!(cs_entitlement_flags(cx->p) & 0x80000000u);
+        case 10: return proc_platform(cx->p) == 6;
+        case 11: return !!proc_is_translated(cx->p);
+        case 13: return !!proc_is_rsr(cx->p);
+        case 16: case 17: return -1; /* csflags: no exported reader */
+        default: return 0; /* plugin, sandcastle, protobox, autobox, persona, sanitizers: none here */
+        }
+    case 0x33: /* signing-identifier (not normalized) */
+        s = cs_identity_get(cx->p);
+        return s ? anx_cx_str(p, rx, arg, s, (uint32_t)strlen(s), unsure) : 0;
+    case 0x27: { /* process-path: the executable's derived path */
+        struct vnode *ev = proc_getexecutablevnode(cx->p);
+        char *b = ev ? IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX) : 0;
+        int len = ANX_PATH_MAX, m;
+        if (!ev) return ANX_FERR(ENOENT);
+        if (!b) m = ANX_FERR(ENOMEM);
+        else if (vn_getpath(ev, b, &len)) m = ANX_FERR(ENOENT);
+        else {
+            uint32_t fl = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
+            m = anx_cx_str(p, rx, arg, b + ANX_PATH_MAX, fl, unsure);
+        }
+        if (b) IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
+        vnode_put(ev);
+        return m;
     }
-    case 0x39: /* file-attribute: local-filesystem (4), root-filesystem (5) from the mount, sip-protected (0) from the
-                * file's restricted flag; the other 33 are not known */
-        if (rx || !cx->vp) return -1;
-        if (arg == 4 || arg == 5) {
-            mount_t mp = vnode_mount(cx->vp);
-            uint64_t fl = mp ? vfs_flags(mp) : 0;
-            return mp ? !!(fl & (arg == 4 ? MNT_LOCAL : MNT_ROOTFS)) : -1;
-        }
-        if (arg == 0 && !cx->parent) {
-            struct vnode_attr va;
-            VATTR_INIT(&va);
-            VATTR_WANTED(&va, va_flags);
-            if (vnode_getattr(cx->vp, &va, vfs_context_current()) || !VATTR_IS_SUPPORTED(&va, va_flags)) return -1;
-            return !!(va.va_flags & SF_RESTRICTED);
-        }
-        return -1;
-    case 0x02: { /* mount-relative-path: the path below the file's mount point */
+    /* ---- the file ---- */
+    case 0x39: return rx || !cx->vp ? -1 : anx_file_attr(cx, arg);
+    case 0x30: { /* filesystem-name: the type name of the vnode's own mount (F.6) */
+        char fs[MFSNAMELEN];
+        mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
+        if (!mp) return cx->vp ? ANX_FERR(ENOENT) : -1;
+        vfs_name(mp, fs);
+        return anx_cx_str(p, rx, arg, fs, (uint32_t)strlen(fs), unsure);
+    }
+    case 0x6b: { /* mount-flag: arg is the MNT_* bit number */
+        mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
+        if (!mp) return cx->vp ? ANX_FERR(ENOENT) : -1;
+        return !rx && arg < 64 && ((vfs_flags(mp) >> arg) & 1);
+    }
+    case 0x04: { /* file-mode: every bit of arg set in the mode (choice: Q24) */
+        struct vnode_attr va;
+        int e;
+        if (rx || !cx->vp || cx->parent) return -1;
+        if ((e = anx_cx_getattr(cx->vp, &va))) return ANX_FERR(e);
+        return VATTR_IS_SUPPORTED(&va, va_mode) && (va.va_mode & arg) == arg;
+    }
+    case 0x14: case 0x15: case 0x16: case 0x28: case 0x29: case 0x37: {
+        int dev = cx->vp && !cx->parent && (vnode_vtype(cx->vp) == VBLK || vnode_vtype(cx->vp) == VCHR);
+        if (!dev) return 0; /* device filters on a file that is not a device */
+        if (id > 0x15 || rx) return -1;
+        dev_t r = vnode_specrdev(cx->vp);
+        return arg == (id == 0x14 ? major(r) : minor(r));
+    }
+    case 0x5a: case 0x6c: return 0; /* no sync roots registered; a vnode path traverses no ".." */
+    case 0x02: case 0x5b: { /* mount-relative-path / mount-root-path */
         mount_t mp = cx->vp ? vnode_mount(cx->vp) : 0;
         struct vfsstatfs *st = mp ? vfs_statfs(mp) : 0;
-        const uint8_t *g;
-        if (rx || !st || !cx->path || !(g = anx_sbp_obj(p, arg, &n))) return -1;
-        const char *on = st->f_mntonname, *rel = cx->path;
-        uint32_t ol = (uint32_t)strlen(on), rl = cx->plen;
-        if (ol > 1) {
-            if (ol > rl) return -1;
-            for (uint32_t i = 0; i < ol; i++)
-                if (on[i] != rel[i]) return -1;
-            if (ol < rl && rel[ol] != '/') return -1;
-            rel += ol, rl -= ol;
+        if (!st || !cx->path) return cx->vp ? ANX_FERR(ENOENT) : -1;
+        char *b = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
+        if (!b) return ANX_FERR(ENOMEM);
+        anx_strlcpy(b, st->f_mntonname, ANX_PATH_MAX);
+        uint32_t ol = anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX), rl = cx->plen;
+        const char *on = b + ANX_PATH_MAX, *rel = cx->path;
+        int m;
+        if (id == 0x5b) m = anx_cx_str(p, rx, arg, on, ol, unsure);
+        else {
+            if (ol > 1 && ol <= rl && (ol == rl || rel[ol] == '/')) {
+                uint32_t i = 0;
+                while (i < ol && on[i] == rel[i]) i++;
+                if (i == ol) rel += ol, rl -= ol;
+            }
             if (!rl) rel = "/", rl = 1;
+            m = anx_cx_str(p, rx, arg, rel, rl, unsure);
         }
-        return anx_pat_match(p, g, n, rel, rl, unsure);
+        IOFreeData(b, ANX_PATH_MAX + ANX_DPATH_MAX);
+        return m;
     }
-    case 0x2b: /* process-attribute: is-sandboxed (5) holds for a process that runs this profile */
-        return !rx && arg == 5 ? 1 : -1;
     case ANX_F_EXTENSION:
         /* Extensions are not issued for real yet (calls 5/6 are placeholders). One is known anyway: the container
          * extension libsecinit consumes right after call 0 names the same container root (spec/14 §5), so the
          * container path stands for it, with §3.4's subtree rule. Every other class: not known. */
         if (!rx && (s = anx_sbp_str(p, arg, &n)) && anx_streq0(s, anx_ext_container) && cx->ctr && cx->path) {
-            uint32_t l = cx->ctr->len;
-            while (l > 1 && cx->ctr->path[l - 1] == '/') l--;
+            if (!cx->cfold) {
+                char *b = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
+                if (!b) return ANX_FERR(ENOMEM);
+                anx_strlcpy(b, cx->ctr->path, ANX_PATH_MAX);
+                cx->cfl = (int)anx_fold(b, (uint32_t)strlen(b), b + ANX_PATH_MAX);
+                cx->cfold = b;
+            }
+            const char *c = cx->cfold + ANX_PATH_MAX;
+            uint32_t l = (uint32_t)cx->cfl;
+            while (l > 1 && c[l - 1] == '/') l--;
             if (l > cx->plen) return 0;
             for (uint32_t i = 0; i < l; i++)
-                if (cx->ctr->path[i] != cx->path[i]) return 0;
-            if (l == cx->plen || cx->path[l] == '/' || (l == 1 && cx->ctr->path[0] == '/')) return 1;
+                if (c[i] != cx->path[i]) return 0;
+            if (l == cx->plen || cx->path[l] == '/' || (l == 1 && c[0] == '/')) return 1;
             return cx->plen - l == 12 && cx->path[l] == '.' && cx->path[l + 1] == 's' && cx->path[l + 2] == 'b' &&
                    cx->path[l + 3] == '-';
         }
@@ -330,7 +532,8 @@ static size_t anx_unsure_text(char *b, size_t cap, const struct anx_sbr *r) {
     return at;
 }
 
-/* a denial: counted, and the first of each (process name, operation, subject) logged, rate-limited */
+/* a denial: counted, and the first of each (process name, operation, deciding rule) logged once, on serial only
+ * through kprintf (printf's console copy interleaved with it), so the table does not fill and late denials show */
 static void anx_report(const char *who, int pid, int op, const char *subj, const struct anx_sbr *r, int enf,
                        const char *asker) {
     char ans[32], uns[64], tail[72];
@@ -338,7 +541,7 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
     else anx_inc(would_deny);
     if (r->unsure) anx_inc(unsure);
     size_t sl = strlen(subj);
-    uint64_t key = anx_log_key(who, ANX_EVAL, op, anx_prof_hash((const uint8_t *)subj, (uint32_t)sl));
+    uint64_t key = anx_log_key(who, ANX_EVAL, op, (uint64_t)(uint32_t)r->node << 8 | (uint64_t)r->which << 1 | (r->unsure != 0));
     if (anx_log_seen(&anx_D, key) || !anx_lock) return;
     size_t at = anx_strlcpy(ans, enf ? "deny " : "would deny ", sizeof ans);
     at += anx_fmt_i(ans + at, sizeof ans - at, r->err);
@@ -349,10 +552,6 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
     int print = anx_log_add(&anx_D, key, ANX_EVAL, op, who, pid, anx_sb_op_names[op], tail, r->err, ans, anx_now());
     lck_spin_unlock(anx_lock);
     if (!print) return;
-    printf("AnathemaSandbox: %s(%d) %s(%d) %s %s | node %d of %s flags 0x%x%s%s%s%s%s\n", enf ? "deny" : "would deny",
-           r->err, who, pid, anx_sb_op_names[op], subj, r->node, r->which == 1 ? "own" : r->which ? "base" : "platform",
-           r->flags, (r->flags & ANX_A_REPORT) ? "" : " silent", uns[0] ? " unsure " : "", uns,
-           asker ? " asked by " : "", asker ? asker : "");
     kprintf("AnathemaSandbox: %s(%d) %s(%d) %s %s | node %d of %s flags 0x%x%s%s%s%s%s\n", enf ? "deny" : "would deny",
             r->err, who, pid, anx_sb_op_names[op], subj, r->node, r->which == 1 ? "own" : r->which ? "base" : "platform",
             r->flags, (r->flags & ANX_A_REPORT) ? "" : " silent", uns[0] ? " unsure " : "", uns,
@@ -363,19 +562,25 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
                       const char *subj, const char *asker, struct vnode *vp, int parent) {
-    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent };
+    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, 0, 0, 0 };
     struct anx_sbr r;
+    uint32_t need = 0;
+    for (const struct anx_sbp *b = &f->sbp; b; b = b->base)
+        if (b->re_ws > need) need = b->re_ws;
     q->filter = anx_cx_filter;
-    q->regex = 0; /* AppleMatch's matching is not known (QUESTIONS.md Q22): every regex is "not known" */
     q->cx = &cx;
+    q->re_ws = need ? IOMallocZeroData_external(need * 4) : 0;
+    q->re_wsn = q->re_ws ? need : 0; /* none: a regex denies with ENOMEM, as the kernel's matcher out of memory */
     anx_inc(evals);
-    if (!anx_sb_check(0, &f->sbp, q, &r)) return 0;
+    int d = anx_sb_check(0, &f->sbp, q, &r);
+    if (q->re_ws) IOFreeData(q->re_ws, need * 4);
+    if (cx.cfold) IOFreeData(cx.cfold, ANX_PATH_MAX + ANX_DPATH_MAX);
+    if (!d) return 0;
     int enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
     return enf ? r.err : 0;
 }
 
-#define ANX_PATH_MAX 1024
 /* vp's path, and "/name" after it when name is given; its length, or -1 */
 static int anx_path_of(struct vnode *vp, char *buf, const char *name, int nlen) {
     int len = ANX_PATH_MAX;
@@ -404,22 +609,24 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     int e = 0;
     char who[20];
     proc_selfname(who, sizeof who);
-    char *buf = IOMallocZeroData_external(ANX_PATH_MAX);
+    char *buf = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
     int n = buf ? anx_path_of(vp, buf, name, nlen) : -1;
+    struct anx_sbq q = { 0 };
+    q.file = 1;
+    q.vtype = name ? vtype : anx_vtype(vp);
     if (n < 0) {
+        /* a path filter on the walk then denies with this errno (F.0) */
         anx_inc(no_path);
-        anx_note(ANX_EVAL, 1, (uint64_t)ops[0], "file_path", "path not known: not evaluated", 0, "0 allow");
+        q.path_err = buf ? ENOENT : ENOMEM;
     } else {
-        struct anx_sbq q = { 0 };
-        q.path = buf;
-        q.plen = (uint32_t)n;
-        q.vtype = name ? vtype : anx_vtype(vp);
-        for (int k = 0; k < nops && !e; k++) {
-            q.op = ops[k];
-            e = anx_decide(p, who, f, c, &q, buf, 0, vp, name != 0);
-        }
+        q.plen = anx_fold(buf, (uint32_t)n, buf + ANX_PATH_MAX);
+        q.path = buf + ANX_PATH_MAX;
     }
-    if (buf) IOFreeData(buf, ANX_PATH_MAX);
+    for (int k = 0; k < nops && !e; k++) {
+        q.op = ops[k];
+        e = anx_decide(p, who, f, c, &q, q.path ? q.path : "(no path)", 0, vp, name != 0);
+    }
+    if (buf) IOFreeData(buf, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
     return e;
 }
@@ -512,18 +719,6 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
         return old;
     }
     anx_inc(profiles);
-    if (f->sbp.odd_regex) {
-        char hx[64];
-        size_t at = 0;
-        for (uint32_t i = f->sbp.odd_regex_at - 2; i < f->sbp.odd_regex_at + 14 && i < len && at + 4 < sizeof hx; i++) {
-            hx[at++] = "0123456789abcdef"[f->blob[i] >> 4];
-            hx[at++] = "0123456789abcdef"[f->blob[i] & 15];
-            hx[at++] = ' ';
-        }
-        hx[at] = 0;
-        printf("AnathemaSandbox: profile %llx: %u of %u regex objects are not spec/03's AppleMatch blob (first at 0x%x: %s)\n",
-               f->hash, f->sbp.odd_regex, f->sbp.nregex, f->sbp.odd_regex_at, hx);
-    }
     const char *base = anx_sbp_base_name(&f->sbp);
     printf("AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex, flags 0x%x%s%s%s\n", f->hash, len,
            f->sbp.nodes, f->sbp.nregex, f->sbp.flags, base ? ", base " : "", base ? base : "",
@@ -801,16 +996,38 @@ static int anx_check_op(const uint64_t *a, const char *op) {
         return 0;
     }
     anx_inc(call2);
-    int ft = (int)(a[3] & 0xff), ty = anx_sb_type(ft), e = 0;
-    char *val = IOMallocZeroData_external(ANX_PATH_MAX);
+    int ft = (int)(a[3] & 0xff), ty = anx_sb_type(ft), e = 0, le = 0;
+    struct vnode *vp = 0;
+    char *val = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
     struct anx_sbq q = { 0 };
     q.op = opn;
     const char *subj = op;
     if (!val) e = ENOMEM;
-    else if (ft && ft <= ANX_SB_FILTER_MAX && (ty == 4 || ty == 5 || ty == 6 || ty == 7)) {
+    else if (ft == ANX_F_PATH || ft == 0xf0) {
+        /* a path (or fd) is looked up to a vnode and the subject derived from that vnode, like a hook's (F.9):
+         * symlinks followed unless flags bit 3; a failed lookup is no evaluation, the answer is its errno */
+        size_t done = 0;
+        vfs_context_t ctx = vfs_context_current();
+        if (ft == 0xf0) le = vnode_getfromfd(ctx, (int)a[4], &vp);
+        else if (!a[4] || copyinstr(a[4], val, ANX_PATH_MAX, &done)) e = EINVAL;
+        else le = vnode_lookup(val, (a[5] & 0x8) ? VNODE_LOOKUP_NOFOLLOW : 0, &vp, ctx);
+        subj = val;
+        if (!e && !le) {
+            int len = ANX_PATH_MAX;
+            q.file = 1;
+            q.vtype = anx_vtype(vp);
+            if (vn_getpath(vp, val, &len)) q.path_err = ENOENT;
+            else {
+                q.plen = anx_fold(val, (uint32_t)strlen(val), val + ANX_PATH_MAX);
+                q.path = subj = val + ANX_PATH_MAX;
+            }
+        } else if (!e) {
+            vp = 0;
+            if (ft == 0xf0) anx_fmt_i(val, ANX_PATH_MAX, (int64_t)a[4]);
+        }
+    } else if (ft && ft <= ANX_SB_FILTER_MAX && (ty == 4 || ty == 5 || ty == 6 || ty == 7)) {
         size_t done = 0;
         if (!a[4] || copyinstr(a[4], val, ANX_PATH_MAX, &done)) e = EINVAL;
-        else if (ft == ANX_F_PATH) q.path = val, q.plen = (uint32_t)strlen(val);
         else q.name = val, q.name_id = ft, q.nlen = (uint32_t)strlen(val);
         subj = val;
     } else if (ft && ty == 3) {
@@ -826,13 +1043,21 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     }
     char who[20], asker[20];
     proc_name(proc_pid(t), who, sizeof who);
-    if (!e) {
-        proc_selfname(asker, sizeof asker);
-        int d = anx_decide(t, who, f, c, &q, subj, asker, 0, 0);
+    proc_selfname(asker, sizeof asker);
+    if (!e && le) {
+        /* lookup failed: denied with that errno, logged once per (target, operation) like a rule */
+        struct anx_sbr r = { ANX_A_DENY | ANX_A_REPORT, le, -2, 1, 0, 0, 0, 0 };
+        int enf = anx_enforcing(who);
+        anx_report(who, proc_pid(t), opn, subj, &r, enf, asker);
+        uint64_t rv = (uint64_t)le;
+        if (enf) e = copyout(&rv, a[0], 8);
+    } else if (!e) {
+        int d = anx_decide(t, who, f, c, &q, subj, asker, vp, 0);
         uint64_t one = 1;
         if (d) e = copyout(&one, a[0], 8);
     }
-    if (val) IOFreeData(val, ANX_PATH_MAX);
+    if (vp) vnode_put(vp);
+    if (val) IOFreeData(val, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
     proc_rele(t);
     /* report mode answers as before: 0, the answer left "allowed" */
