@@ -42,6 +42,93 @@ static int status_of(const char *s) {
     exit(2);
 }
 
+static const struct { const char *name; int st; } PF[] = {
+    {"OK", ANX_PF_OK}, {"NOT_ASKED", ANX_PF_NOT_ASKED}, {"NONE", ANX_PF_NONE}, {"CMS", ANX_PF_CMS},
+    {"SIGNATURE", ANX_PF_SIGNATURE}, {"CHAIN", ANX_PF_CHAIN}, {"TIME", ANX_PF_TIME}, {"PLIST", ANX_PF_PLIST},
+    {"NO_APPID", ANX_PF_NO_APPID}, {"EXPIRED", ANX_PF_EXPIRED}, {"DEVICE", ANX_PF_DEVICE},
+    {"NO_DEVICES", ANX_PF_NO_DEVICES}, {"LEAF", ANX_PF_LEAF}, {"ENTITLEMENT", ANX_PF_ENTITLEMENT},
+};
+static int pf_of(const char *s) {
+    for (size_t i = 0; i < sizeof PF / sizeof PF[0]; i++)
+        if (!strcmp(PF[i].name, s)) return PF[i].st;
+    printf("unknown profile status %s\n", s);
+    exit(2);
+}
+
+/* profiles.txt (mkdevid.py): each code signature judged with its profile (spec 15). Then the valid profile is cut
+ * short and has each byte changed: nothing may crash, and no change inside its plist may still validate. */
+static int profile_cases(const char *dir, const struct anx_roots *roots, void *work) {
+    char path[1024], name[128], code[64], prof[96], dev[64], st[32], pst[32], key[96];
+    long long now;
+    int refuse, cases = 0;
+    unsigned long add;
+    FILE *f;
+    snprintf(path, sizeof path, "%s/profiles.txt", dir);
+    if (!(f = fopen(path, "r"))) { printf("no %s\n", path); exit(2); }
+    while (fscanf(f, "%127s %63s %95s %lld %63s %31s %d %31s %lx %95s", name, code, prof, &now, dev, st, &refuse, pst,
+                  &add, key) == 10) {
+        char file[160];
+        size_t n, pn = 0, at_n;
+        unsigned char *sb, *pd = 0, *at;
+        unsigned long cd_at;
+        struct anx_devid_result r;
+        struct anx_devid_profile pf;
+        int want = status_of(st), wpf = pf_of(pst), got;
+        snprintf(file, sizeof file, "%s.sig", code);
+        sb = slurp(dir, file, &n);
+        snprintf(file, sizeof file, "%s.at", code);
+        at = slurp(dir, file, &at_n);
+        cd_at = strtoul((char *)at, 0, 10);
+        if (strcmp(prof, "-")) pd = slurp(dir, prof, &pn);
+        pf.data = pd, pf.len = pn, pf.now = now, pf.device = strcmp(dev, "-") ? dev : 0;
+        /* without a profile to look at, the kernel is told to find one */
+        got = anx_devid_check(sb, n, sb + cd_at, roots, work, &r);
+        CHECK(r.want_profile == (wpf != ANX_PF_NOT_ASKED) && r.kind == ANX_DEVID_NONE, "%s: unasked: want %d kind %d (%s)",
+              name, r.want_profile, r.kind, anx_devid_reason(got));
+        got = anx_devid_check_profile(sb, n, sb + cd_at, roots, work, &pf, &r);
+        CHECK(got == want, "%s: status %s, want %s", name, anx_devid_reason(got), st);
+        CHECK(r.profile == wpf, "%s: profile '%s', want %s", name, anx_pf_reason(r.profile), pst);
+        CHECK(r.refuse == refuse, "%s: refuse %d key %s", name, r.refuse, r.key);
+        CHECK(r.cs_add == add, "%s: cs_add %#x, want %#lx", name, r.cs_add, add);
+        CHECK((r.kind == ANX_DEVID_DEVELOPER_ID) == (want == ANX_DV_OK) && r.category == (want == ANX_DV_OK ? 6u : 0u),
+              "%s: kind %d category %u", name, r.kind, r.category);
+        if (strcmp(key, "-")) CHECK(!strcmp(r.key, key), "%s: key '%s', want %s", name, r.key, key);
+        if (!strcmp(name, "ff_valid")) {
+            /* the validated bits come only from the profile: the same code under no roots, or a profile of no use */
+            static struct anx_roots none;
+            got = anx_devid_check_profile(sb, n, sb + cd_at, &none, work, &pf, &r);
+            CHECK(got == ANX_DV_ANCHOR && !r.cs_add && !r.refuse, "ff_valid without roots: %s", anx_devid_reason(got));
+            unsigned char *c = malloc(pn);
+            size_t k, plist_at = 0, plist_end = 0;
+            int ok = 0;
+            for (k = 0; k + 6 < pn; k++)
+                if (!memcmp(pd + k, "<?xml ", 6)) { plist_at = k; break; }
+            for (k = plist_at; k + 8 <= pn; k++)
+                if (!memcmp(pd + k, "</plist>", 8)) { plist_end = k + 8; break; }
+            CHECK(plist_at && plist_end, "ff_valid: plist not found in the profile");
+            for (k = 0; k < pn; k++) {
+                pf.data = pd, pf.len = k;
+                got = anx_devid_check_profile(sb, n, sb + cd_at, roots, work, &pf, &r);
+                CHECK(r.profile != ANX_PF_OK && !(r.cs_add & ANX_DV_CS_ENTITLEMENTS_VALIDATED), "profile cut to %zu still validates", k);
+            }
+            for (k = 0; k < pn; k++) {
+                memcpy(c, pd, pn);
+                c[k] ^= 0xff;
+                pf.data = c, pf.len = pn;
+                got = anx_devid_check_profile(sb, n, sb + cd_at, roots, work, &pf, &r);
+                if (k >= plist_at && k < plist_end) CHECK(r.profile != ANX_PF_OK, "profile plist byte %zu changed still validates", k);
+                ok += r.profile == ANX_PF_OK;
+            }
+            printf("ff_valid profile: %zu bytes; %d one-byte changes still validate (none inside its plist)\n", pn, ok);
+            free(c);
+        }
+        free(sb), free(at), free(pd);
+        cases++;
+    }
+    fclose(f);
+    return cases;
+}
+
 static void hex_is(const unsigned char *h, size_t n, const char *want, const char *what) {
     char got[257];
     for (size_t i = 0; i < n; i++) sprintf(got + 2 * i, "%02x", h[i]);
@@ -126,6 +213,9 @@ int main(int argc, char **argv) {
     fclose(f);
     CHECK(cases >= 29, "only %d cases", cases);
     printf("devid: %d cases, %d failures\n", cases, fails);
+    cases = profile_cases(dir, &roots, work);
+    CHECK(cases >= 40, "only %d profile cases", cases);
+    printf("profiles: %d cases, %d failures\n", cases, fails);
     free(work);
     free(rootsder);
     return fails != 0;

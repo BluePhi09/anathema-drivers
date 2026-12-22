@@ -165,9 +165,10 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
- * security/mac_vfs.c). The hook never
- * refuses a signature (always returns 0), never writes a fatal description (that panics with error 0) and only adds
- * those two bits (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies).
+ * security/mac_vfs.c). The hook never writes a fatal description (that panics with error 0) and only adds those two
+ * bits (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies). It refuses
+ * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
+ * profile allows (EPERM: ubc_cs_blob_add fails, so the exec does; anx_devid_refuse=0 lets it run unverified instead).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
  * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
  * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
@@ -184,7 +185,8 @@ SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_odd, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_t
 
 /* Developer ID and Mac App Store code (devid.c, sec-cleanroom spec 13): when the CMS signs this CodeDirectory under one
  * of Apple's roots, the chain is Developer ID (0x20) or Mac App Store (0x40), the CodeDirectory's team id is the leaf's OU
- * and the entitlements are ones such code holds without a provisioning profile, the signature gets what AMFI gives it on
+ * and the entitlements are ones such code holds without a provisioning profile, or that its bundle's profile allows
+ * (anx_devid_profile below; then also CS_ENTITLEMENTS_VALIDATED | CS_KILL), the signature gets what AMFI gives it on
  * a Mac: CS_SIGNED (so csops answers its team id, identity and, with #415's gate, its entitlements), the entitlement
  * bits (CS_KILL, CS_RESTRICT), validation category 6 or 4 (kept by the loader's setter) and, for the App Store, signer
  * type 6. Everything else stays exactly as before: no CS_SIGNED, category NONE, no team id from csops. Only adds bits.
@@ -199,22 +201,114 @@ extern const uint8_t *csblob_get_code_directory(struct cs_blob *blob);
 extern void *IOMallocData(unsigned long size);
 extern void IOFreeData(void *p, unsigned long size);
 static struct anx_roots anx_roots;
-static int anx_devid = 1;
-static uint64_t anx_devid_verified, anx_devid_refused;
+static int anx_devid = 1, anx_devid_refuse = 1;
+static uint64_t anx_devid_verified, anx_devid_refused, anx_devid_profiled, anx_devid_denied;
 SYSCTL_INT(_kern, OID_AUTO, anx_devid, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid, 0, "Developer ID / App Store check, boot argument anx_devid");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_verified, "signatures verified as Developer ID or App Store");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_refused, "CMS signatures left unverified");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_profiled, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_profiled, "Developer ID code whose entitlements a provisioning profile validated");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_devid_denied, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_devid_denied, "Developer ID code refused: restricted entitlements no profile allows");
 
-static void anx_devid_attach(struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type) {
+/* Provisioning profiles (sec-cleanroom spec 15). On a Mac amfid asks taskgated-helper, which reads
+ * <bundle>/Contents/embedded.provisionprofile, then <bundle>/embedded.provisionprofile, with the bundle being the code's
+ * path. Here the kernel reads it, in this hook: the verdict then lives on the cs_blob as a Mac's does (spec 15, 1.8),
+ * nothing in userspace has to be trusted or kept running, and our amfid is Apple's (translated), which we do not change.
+ * The bundle is the one whose Contents/MacOS holds the executable; anything else has no profile. The read uses the
+ * kernel's context with IO_NOAUTH, so the exec'ing process's sandbox does not decide whether its profile is seen.
+ * Installed profiles (ConfigurationProfiles' flag file) are not looked at: the device has no profile store. */
+struct vnode;
+struct vfs_context;
+struct ucred;
+extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+extern int vnode_lookup(const char *path, int flags, struct vnode **vpp, struct vfs_context *ctx);
+extern int vnode_put(struct vnode *vp);
+extern int vnode_isreg(struct vnode *vp);
+extern struct vfs_context *vfs_context_kernel(void);
+extern struct ucred *vfs_context_ucred(struct vfs_context *ctx);
+extern struct proc *vfs_context_proc(struct vfs_context *ctx);
+extern int vn_rdwr(int rw, struct vnode *vp, char *base, int len, long long offset, int segflg, int ioflg,
+                   struct ucred *cred, int *aresid, struct proc *p);
+extern void clock_get_calendar_microtime(unsigned long *secs, unsigned int *microsecs);
+#define ANX_UIO_READ 0
+#define ANX_UIO_SYSSPACE 2
+#define ANX_IO_NOAUTH 0x8000
+#define ANX_PATH_MAX 1024
+#define ANX_PROFILE_MAX (256 * 1024)
+
+/* the whole regular file at path into buf (at most max bytes; a bigger one is refused), or 0 */
+static size_t anx_read_file(const char *path, char *buf, size_t max) {
+    struct vfs_context *ctx = vfs_context_kernel();
+    struct vnode *vp;
+    int resid = 0, e;
+    if (vnode_lookup(path, 0, &vp, ctx)) return 0;
+    e = !vnode_isreg(vp) || vn_rdwr(ANX_UIO_READ, vp, buf, (int)max, 0, ANX_UIO_SYSSPACE, ANX_IO_NOAUTH,
+                                    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+    vnode_put(vp);
+    return e || resid <= 0 ? 0 : max - (size_t)resid;
+}
+
+/* judges the code by its bundle's profile: r is anx_devid_check's result with want_profile set */
+static void anx_devid_profile(struct vnode *vp, struct cs_blob *blob, void *w, struct anx_devid_result *r) {
+    static const char *const where[] = {"Contents/embedded.provisionprofile", "embedded.provisionprofile"};
+    struct anx_devid_profile pf = {0, 0, 0, 0};
+    unsigned long secs = 0;
+    unsigned int usecs = 0;
+    char *path = IOMallocData(ANX_PATH_MAX), *buf = 0;
+    int len = ANX_PATH_MAX, i, cut = -1, tried = 0;
+    clock_get_calendar_microtime(&secs, &usecs);
+    pf.now = (int64_t)secs;
+    if (path && vp && !vn_getpath(vp, path, &len)) {
+        /* .../X.app/Contents/MacOS/exe -> .../X.app/ (the last such, with no / in exe) */
+        static const char mac[] = "/Contents/MacOS/";
+        int n = 0, k;
+        while (n < ANX_PATH_MAX && path[n]) n++;
+        for (k = n - (int)sizeof mac + 1; k >= 0 && cut < 0; k--) {
+            int j, m = 1;
+            for (j = 0; mac[j] && m; j++) m = path[k + j] == mac[j];
+            if (m) {
+                for (j = k + (int)sizeof mac - 1; j < n && path[j] != '/'; j++) {}
+                if (j == n && k + (int)sizeof mac - 1 < n) cut = k + 1;
+                else break; /* a deeper path: not the bundle's executable */
+            }
+        }
+    }
+    if (cut > 0 && (buf = IOMallocData(ANX_PROFILE_MAX))) {
+        for (i = 0; i < 2; i++) {
+            const char *s = where[i];
+            int k = cut, j;
+            for (j = 0; s[j] && k < ANX_PATH_MAX - 1; j++) path[k++] = s[j];
+            if (s[j]) break;
+            path[k] = 0;
+            size_t got = anx_read_file(path, buf, ANX_PROFILE_MAX);
+            if (!got) continue;
+            pf.data = (const uint8_t *)buf, pf.len = got, tried = 1;
+            anx_devid_check_profile(csblob_get_addr(blob), csblob_get_size(blob), csblob_get_code_directory(blob),
+                                    &anx_roots, w, &pf, r);
+            /* a profile refused for what it is lets the next place be looked at (spec 15, 1.3) */
+            if (r->profile >= ANX_PF_LEAF || r->profile == ANX_PF_OK) break;
+        }
+    }
+    if (!tried) {
+        pf.data = 0, pf.len = 0;
+        anx_devid_check_profile(csblob_get_addr(blob), csblob_get_size(blob), csblob_get_code_directory(blob), &anx_roots,
+                                w, &pf, r);
+    }
+    if (buf) IOFreeData(buf, ANX_PROFILE_MAX);
+    if (path) IOFreeData(path, ANX_PATH_MAX);
+}
+
+/* 0, or EPERM when a Mac would refuse the exec (Developer ID code whose restricted entitlements no profile allows) */
+static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type) {
     static int said;
     const uint8_t *sb = csblob_get_addr(blob);
     unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
     struct anx_devid_result r;
     const char *id;
     void *w;
-    if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return;
-    if (!(w = IOMallocData(wn))) return;
+    if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return 0;
+    if (!(w = IOMallocData(wn))) return 0;
     anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
+    if (r.want_profile) anx_devid_profile(vp, blob, w, &r);
     IOFreeData(w, wn);
     id = csblob_get_identity(blob);
     if (r.kind != ANX_DEVID_NONE) {
@@ -222,14 +316,22 @@ static void anx_devid_attach(struct cs_blob *blob, unsigned int *cs_flags, unsig
         if (r.signer_type && signer_type) *signer_type = r.signer_type;
         csblob_set_validation_category(blob, r.category);
         __atomic_fetch_add(&anx_devid_verified, 1, __ATOMIC_RELAXED);
+        if (r.cs_add & ANX_DV_CS_ENTITLEMENTS_VALIDATED) __atomic_fetch_add(&anx_devid_profiled, 1, __ATOMIC_RELAXED);
     } else
         __atomic_fetch_add(&anx_devid_refused, 1, __ATOMIC_RELAXED);
-    if (said < 48) {
+    if (said < 48 || (r.refuse && anx_devid_refuse)) {
         said++;
-        printf("AnathemaAMFI: %s %s: %s%s%s, team %s, category %u, adds %x\n", r.kind == ANX_DEVID_APP_STORE ? "App Store" :
+        printf("AnathemaAMFI: %s %s: %s%s%s, team %s, category %u, adds %x%s%s%s\n", r.kind == ANX_DEVID_APP_STORE ? "App Store" :
                r.kind ? "Developer ID" : "CMS signature", id ? id : "(no identifier)", anx_devid_reason(r.status),
-               r.key[0] ? " " : "", r.key, r.team[0] ? r.team : "-", r.category, r.cs_add);
+               r.key[0] ? " " : "", r.key, r.team[0] ? r.team : "-", r.category, r.cs_add,
+               r.want_profile ? ", provisioning profile: " : "", r.want_profile ? anx_pf_reason(r.profile) : "",
+               r.refuse ? (anx_devid_refuse ? ", EXEC REFUSED" : ", would be refused (anx_devid_refuse=0)") : "");
     }
+    if (r.refuse && anx_devid_refuse) {
+        __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
+        return EPERM;
+    }
+    return 0;
 }
 
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
@@ -252,10 +354,8 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     }
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
-    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
-        anx_devid_attach(blob, cs_flags, signer_type);
-        return 0;
-    }
+    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f))
+        return anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type);
     *cs_flags = f;
     __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);
     if (said < 16) {
@@ -317,6 +417,9 @@ int anx_amfi_register(void) {
         int v = 1;
         PE_parse_boot_argn("anx_devid", &v, sizeof v);
         anx_devid = v != 0;
+        v = 1;
+        PE_parse_boot_argn("anx_devid_refuse", &v, sizeof v);
+        anx_devid_refuse = v != 0;
         if (anx_roots_load(&anx_roots, anx_apple_roots, anx_apple_roots_len) < 0 || !anx_roots.count)
             printf("AnathemaAMFI: no Apple roots built in: Developer ID and App Store code stays unverified\n");
         else if (!anx_tc_platform)
@@ -328,6 +431,8 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_devid);
     sysctl_register_oid(&sysctl__kern_anx_devid_verified);
     sysctl_register_oid(&sysctl__kern_anx_devid_refused);
+    sysctl_register_oid(&sysctl__kern_anx_devid_profiled);
+    sysctl_register_oid(&sysctl__kern_anx_devid_denied);
     sysctl_register_oid(&sysctl__kern_anx_tc_platform);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);

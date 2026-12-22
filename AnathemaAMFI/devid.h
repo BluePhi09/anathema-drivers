@@ -6,6 +6,8 @@
  * OU to equal the CodeDirectory's team id. This file does those checks, and classifies the entitlements the signature
  * carries with spec 13's lists (3.1), so that only code a Mac would run with its entitlements gets CS_SIGNED, a category
  * and its team id. No time and no revocation check: 27.3 makes none offline either (spec 13, 1.1 and 5.2).
+ * Developer ID code with restricted entitlements needs the provisioning profile its bundle carries (spec 15):
+ * anx_devid_check_profile judges it as ConfigurationProfiles does on a Mac, offline.
  *
  * Plain C with no kernel headers and no libc, like trustcache.c: the kext and the host test (tests/devid_test.c) build
  * the same file. All input is untrusted (it comes from the file being executed): every read is bounds-checked.
@@ -19,16 +21,24 @@
 
 /* a parsed certificate: pointers into the DER it was parsed from, which must outlive it */
 struct anx_cert {
-    const uint8_t *tbs, *issuer, *subject, *serial, *spki, *n, *sig, *skid, *akid, *ou, *cn;
-    size_t tbs_len, issuer_len, subject_len, serial_len, spki_len, n_len, sig_len, skid_len, akid_len, ou_len, cn_len;
+    const uint8_t *der, *tbs, *issuer, *subject, *serial, *spki, *n, *sig, *skid, *akid, *ou, *cn;
+    size_t der_len, tbs_len, issuer_len, subject_len, serial_len, spki_len, n_len, sig_len, skid_len, akid_len, ou_len,
+        cn_len;
     uint64_t e;         /* RSA public exponent */
     int rsa;            /* the key is RSA (the only kind checked; any other fails closed) */
     int sig_hash;       /* ANX_H_* of its signature algorithm, 0 if not one we check */
     int ca, path_len;   /* basicConstraints (path_len -1: none) */
     int key_cert_sign;  /* keyUsage has keyCertSign */
+    int digital_sig;    /* keyUsage has digitalSignature */
+    int marks;          /* ANX_MARK_*: Apple markers the profile signer's policy asks for */
+    int dates;          /* not_before / not_after parsed */
+    int64_t not_before, not_after; /* seconds since 1970, UTC (only the profile check looks at them) */
     int apple_ext;      /* it carries an Apple policy extension */
     uint64_t flags;     /* the policy flags of its Apple extensions (spec 13, table 1.3) */
 };
+
+#define ANX_MARK_PROFILE_SIGNER 1 /* 1.2.840.113635.100.4.11 */
+#define ANX_MARK_WWDR 2           /* 1.2.840.113635.100.6.2.1 */
 
 struct anx_roots {
     struct anx_cert cert[ANX_DEVID_MAX_ROOTS];
@@ -60,13 +70,34 @@ enum anx_devid_status {
     ANX_DV_TEAM,            /* the CodeDirectory's team id is not the leaf's OU */
     ANX_DV_ENT_FORMAT,      /* the entitlements do not parse */
     ANX_DV_ENT_PLATFORM,    /* an entitlement only platform code may hold */
-    ANX_DV_ENT_PROFILE,     /* a restricted entitlement that needs a provisioning profile (not checked here) */
+    ANX_DV_ENT_PROFILE,     /* a restricted entitlement that no provisioning profile allows */
 };
+
+/* What became of the provisioning profile (spec 15), in anx_devid_result.profile. Below ANX_PF_LEAF the profile itself
+ * was refused, so the next place it may be is worth a look; from ANX_PF_LEAF on it was valid but does not cover this code. */
+enum anx_pf_status {
+    ANX_PF_OK = 0,
+    ANX_PF_NOT_ASKED,       /* no restricted or soft-restricted entitlement: no profile needed */
+    ANX_PF_NONE,            /* none in the bundle */
+    ANX_PF_CMS,             /* not a SignedData with the plist attached, one signer, its messageDigest right */
+    ANX_PF_SIGNATURE,       /* the signer's signature does not verify */
+    ANX_PF_CHAIN,           /* not profile signer (4.11, digitalSignature) <- WWDR (6.2.1) <- an Apple root */
+    ANX_PF_TIME,            /* a certificate of that chain was not valid at the profile's signing time */
+    ANX_PF_PLIST,           /* the content is not a plist dict we read, or a key has the wrong type */
+    ANX_PF_NO_APPID,        /* no Entitlements dict with com.apple.application-identifier */
+    ANX_PF_EXPIRED,         /* ExpirationDate not after now */
+    ANX_PF_DEVICE,          /* ProvisionedDevices does not list this machine */
+    ANX_PF_NO_DEVICES,      /* no device list and ProvisionsAllDevices not true */
+    ANX_PF_LEAF,            /* DeveloperCertificates does not hold the code's leaf certificate */
+    ANX_PF_ENTITLEMENT,     /* an entitlement of the code that the profile does not allow (key in out->key) */
+};
+const char *anx_pf_reason(int status);
 const char *anx_devid_reason(int status);
 
 /* CS flags (xnu osfmk/kern/cs_blobs.h) */
 #define ANX_DV_CS_GET_TASK_ALLOW 0x00000004u
 #define ANX_DV_CS_KILL 0x00000200u
+#define ANX_DV_CS_ENTITLEMENTS_VALIDATED 0x00004000u
 #define ANX_DV_CS_RESTRICT 0x00000800u
 #define ANX_DV_CS_SIGNED 0x20000000u
 #define ANX_DV_CATEGORY_APP_STORE 4u
@@ -82,6 +113,19 @@ struct anx_devid_result {
     uint32_t signer_type;   /* 0 = leave it */
     char team[32];          /* the leaf's OU, NUL-terminated (empty if none or too long) */
     char key[64];           /* the entitlement that stopped it, for the log */
+    int want_profile;       /* Developer ID with restricted or soft-restricted keys: call anx_devid_check_profile */
+    int profile;            /* enum anx_pf_status */
+    int refuse;             /* restricted keys no profile allows: a Mac refuses the exec (spec 15, 2) */
+};
+
+/* A provisioning profile to judge the code by: `data`/`len` the file (data 0: there is none), `now` the local clock
+ * (seconds since 1970, UTC, for ExpirationDate), `device` this machine's provisioning id or 0 (then a profile with a
+ * device list is refused: we have no source for that id yet). */
+struct anx_devid_profile {
+    const uint8_t *data;
+    size_t len;
+    int64_t now;
+    const char *device;
 };
 
 /* Bytes of scratch memory anx_devid_check needs (the caller allocates it: the kernel stack is too small for it). */
@@ -94,9 +138,20 @@ int anx_devid_has_cms(const uint8_t *sb, size_t len);
 /* Checks the signature: `sb` the superblob (`len` bytes), `cd` the CodeDirectory the kernel uses (inside sb), `roots`
  * the anchors, `work` anx_devid_work_size() bytes. Fills `out`; returns out->status. kind is set only when the chain is
  * Developer ID or Mac App Store, the team id matches and the entitlements are ones such code may hold without a
- * provisioning profile (Developer ID: unrestricted and app-sandbox keys only; App Store: also restricted ones). */
+ * provisioning profile (Developer ID: unrestricted and app-sandbox keys only; App Store: also restricted ones). When
+ * only a profile could allow its keys, want_profile is set (see anx_devid_check_profile). */
 int anx_devid_check(const uint8_t *sb, size_t len, const uint8_t *cd, const struct anx_roots *roots, void *work,
                     struct anx_devid_result *out);
+
+/* The same check, then for Developer ID code that carries restricted or soft-restricted keys the profile `pf`
+ * (spec 15, 5): it must verify, chain to an Apple root through the profile signer and WWDR (dates at its signing time),
+ * be unexpired with a device rule that holds, list the code's leaf certificate, and allow every such key. Then kind is
+ * set and cs_add has CS_ENTITLEMENTS_VALIDATED | CS_KILL too. When it allows the restricted keys but not every
+ * soft-restricted one (or there are only soft ones and no profile allows them): kind set, no CS_ENTITLEMENTS_VALIDATED.
+ * When a restricted key stays unallowed: status ANX_DV_ENT_PROFILE and refuse = 1. Platform-only keys are never
+ * allowed by a profile. With pf 0 this is anx_devid_check. */
+int anx_devid_check_profile(const uint8_t *sb, size_t len, const uint8_t *cd, const struct anx_roots *roots, void *work,
+                            const struct anx_devid_profile *pf, struct anx_devid_result *out);
 
 /* hashes (SHA-256 is trustcache.c's anx_sha256) */
 enum { ANX_H_SHA1 = 1, ANX_H_SHA256, ANX_H_SHA384, ANX_H_SHA512 };

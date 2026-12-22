@@ -144,11 +144,34 @@ static size_t hash(int alg, const u8 *d, size_t n, u8 *out) {
 #define LIMBS 128         /* 4096-bit moduli at most */
 #define ATTRS_MAX 16384   /* signed attributes, re-tagged as a SET for hashing */
 
+enum { PV_DICT = 1, PV_ARRAY, PV_STRING, PV_TRUE, PV_FALSE, PV_INT, PV_DATA, PV_DATE, PV_REAL };
+#define PV_MAX 1024
+#define PV_ARENA 8192
+#define PV_DEPTH 16
+#define DATA_MAX 8192
+struct pv {
+    const u8 *s;
+    size_t n;
+    int64_t i;
+    int child, next, count; /* first child, next sibling (-1: none), number of children (a dict counts keys and values) */
+    u8 type, b64;
+};
+struct ptree {
+    struct pv v[PV_MAX];
+    int nv;
+    size_t na;
+    u8 arena[PV_ARENA];
+};
+
 struct work {
     u32 n[LIMBS], r2[LIMBS], a[LIMBS], x[LIMBS], y[LIMBS], t[LIMBS + 2];
     u8 em[LIMBS * 4];
     u8 attrs[ATTRS_MAX];
     struct anx_cert certs[8];
+    /* the provisioning profile: its certificates, its plist, the code's two entitlement blobs, base64 scratch */
+    struct anx_cert pcerts[6];
+    struct ptree prof, cder, cxml;
+    u8 t0[DATA_MAX], t1[DATA_MAX];
 };
 size_t anx_devid_work_size(void) { return sizeof(struct work); }
 
@@ -351,6 +374,56 @@ static const u8 OID_SHA1[] = {0x2b, 0x0e, 0x03, 0x02, 0x1a};
 static const u8 OID_SHA2_PFX[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02}; /* + 1/2/3: sha256/384/512 */
 static const u8 OID_APPLE[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64};         /* 1.2.840.113635.100 */
 static const u8 ATTR_AGILITY_V1[] = {0x09, 0x01}, ATTR_AGILITY_V2[] = {0x09, 0x02};
+static const u8 OID_SIGNING_TIME[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05};
+static const u8 OID_PROFILE_SIGNER[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x04, 0x0b}; /* ...100.4.11 */
+static const u8 OID_WWDR[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x02, 0x01};    /* ...100.6.2.1 */
+
+/* ------------------------------------------------------------------------------------------------ time */
+
+/* days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's days_from_civil) */
+static int64_t days_from_civil(int64_t y, int m, int d) {
+    int64_t era;
+    int yoe, doy;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (int)(y - era * 400);
+    doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + (int64_t)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+static int num(const u8 *s, int n, int *v) {
+    int i;
+    *v = 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        *v = *v * 10 + (s[i] - '0');
+    }
+    return 0;
+}
+static int utc(int y, int mo, int d, int h, int mi, int sec, int64_t *out) {
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 60) return -1;
+    *out = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec;
+    return 0;
+}
+/* X.509 / CMS Time: UTCTime YYMMDDHHMMSSZ (YY < 50 is 20YY, RFC 5280) or GeneralizedTime YYYYMMDDHHMMSSZ */
+static int asn1_time(const struct tlv *t, int64_t *out) {
+    int y, mo, d, h, mi, sec, yl = t->tag == 0x17 ? 2 : t->tag == 0x18 ? 4 : 0;
+    const u8 *s = t->v;
+    if (!yl || t->len != (size_t)yl + 11 || s[yl + 10] != 'Z') return -1;
+    if (num(s, yl, &y) || num(s + yl, 2, &mo) || num(s + yl + 2, 2, &d) || num(s + yl + 4, 2, &h) ||
+        num(s + yl + 6, 2, &mi) || num(s + yl + 8, 2, &sec))
+        return -1;
+    if (yl == 2) y += y < 50 ? 2000 : 1900;
+    return utc(y, mo, d, h, mi, sec, out);
+}
+/* plist <date>: YYYY-MM-DDTHH:MM:SSZ */
+static int plist_date(const u8 *s, size_t n, int64_t *out) {
+    int y, mo, d, h, mi, sec;
+    if (n != 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != 'Z') return -1;
+    if (num(s, 4, &y) || num(s + 5, 2, &mo) || num(s + 8, 2, &d) || num(s + 11, 2, &h) || num(s + 14, 2, &mi) ||
+        num(s + 17, 2, &sec))
+        return -1;
+    return utc(y, mo, d, h, mi, sec, out);
+}
 
 /* AlgorithmIdentifier -> ANX_H_*: a digest OID, or `*rsa` = 1 for an RSA signature OID (rsaEncryption gives 0: the
  * hash then comes from elsewhere) */
@@ -453,6 +526,8 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
     zero(c, sizeof *c);
     c->path_len = -1;
     if (rd_tag(p, end, &cert, 0x30)) return bad(c);
+    c->der = cert.start;
+    c->der_len = cert.size;
     q = cert.v;
     if (rd_tag(&q, END(cert), &tbs, 0x30) || rd_tag(&q, END(cert), &alg, 0x30) || rd_tag(&q, END(cert), &sig, 0x03))
         return bad(c);
@@ -473,7 +548,13 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
     if (rd_tag(&r, END(tbs), &t, 0x30)) return bad(c);
     c->issuer = t.start;
     c->issuer_len = t.size;
-    if (rd_tag(&r, END(tbs), &t, 0x30)) return bad(c); /* validity: not checked, as CoreTrust does not */
+    if (rd_tag(&r, END(tbs), &t, 0x30)) return bad(c);
+    {   /* validity: CoreTrust does not check it for code; the profile signer's policy does (spec 15, 1.5) */
+        const u8 *z = t.v;
+        struct tlv nb, na;
+        c->dates = !rd(&z, END(t), &nb) && !rd(&z, END(t), &na) && !asn1_time(&nb, &c->not_before) &&
+                   !asn1_time(&na, &c->not_after);
+    }
     if (rd_tag(&r, END(tbs), &t, 0x30)) return bad(c);
     c->subject = t.start;
     c->subject_len = t.size;
@@ -528,9 +609,10 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
                                 c->path_len = f.len == 1 ? f.v[0] : f.v[0] << 8 | f.v[1];
                         }
                         continue;
-                    case 0x0f: /* keyUsage: bit 5 keyCertSign */
+                    case 0x0f: /* keyUsage: bit 0 digitalSignature, bit 5 keyCertSign */
                         if (rd_tag(&z, END(val), &in, 0x03)) return bad(c);
                         c->key_cert_sign = in.len >= 2 && (in.v[1] & 0x04);
+                        c->digital_sig = in.len >= 2 && (in.v[1] & 0x80);
                         continue;
                     case 0x0e: /* subjectKeyIdentifier */
                         if (rd_tag(&z, END(val), &in, 0x04)) return bad(c);
@@ -550,6 +632,8 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
                     }
                 }
                 i = apple_ext(&o);
+                if (oid_is(&o, OID_PROFILE_SIGNER, sizeof OID_PROFILE_SIGNER)) c->marks |= ANX_MARK_PROFILE_SIGNER;
+                if (oid_is(&o, OID_WWDR, sizeof OID_WWDR)) c->marks |= ANX_MARK_WWDR;
                 if (i >= 0) {
                     if (seen[i]++) return bad(c); /* only one copy of each Apple extension */
                     c->flags |= APPLE_EXT[i].flags;
@@ -558,7 +642,8 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
                 }
                 if (i == -1) {
                     c->apple_ext = 1; /* an Apple extension without flags of its own (e.g. 6.2.x of another CA) */
-                    if (critical) unknown_critical = 1;
+                    /* the profile signer's marker is one its policy knows, critical or not */
+                    if (critical && !oid_is(&o, OID_PROFILE_SIGNER, sizeof OID_PROFILE_SIGNER)) unknown_critical = 1;
                     continue;
                 }
                 if (critical) unknown_critical = 1;
@@ -738,6 +823,8 @@ static int ent_class(const u8 *k, size_t n) {
 
 struct ents {
     int worst_dev, worst_mas; /* ANX_DV_OK or the status that stops it */
+    int hard, soft, platform; /* how many restricted (exempt ones included), soft-restricted, platform-only keys */
+    int key_soft;             /* the key named is soft-restricted (a restricted one is named in preference) */
     uint32_t cs_dev, cs_mas;
     const u8 *key;
     size_t key_len;
@@ -745,11 +832,16 @@ struct ents {
 
 static void ent_key(struct ents *s, const u8 *k, size_t n, int value_true) {
     int c = ent_class(k, n);
+    s->hard += c == ENT_RESTRICTED || c == ENT_EXEMPT;
+    s->soft += c == ENT_SOFT;
+    s->platform += c == ENT_PLATFORM;
     if (c == ENT_PLATFORM || c == ENT_RESTRICTED || c == ENT_SOFT || c == ENT_EXEMPT) {
         int st = c == ENT_PLATFORM ? ANX_DV_ENT_PLATFORM : ANX_DV_ENT_PROFILE;
-        if (s->worst_dev == ANX_DV_OK || (st == ANX_DV_ENT_PLATFORM && s->worst_dev != ANX_DV_ENT_PLATFORM)) {
+        if (s->worst_dev == ANX_DV_OK || (st == ANX_DV_ENT_PLATFORM && s->worst_dev != ANX_DV_ENT_PLATFORM) ||
+            (s->worst_dev == st && s->key_soft && c != ENT_SOFT)) {
             s->worst_dev = st;
             s->key = k, s->key_len = n;
+            s->key_soft = c == ENT_SOFT;
         }
         if (c == ENT_PLATFORM && s->worst_mas == ANX_DV_OK) s->worst_mas = st;
         /* restricted keys kill on invalidation; those outside the exemptions also restrict (spec 13, 3.1). The
@@ -805,6 +897,549 @@ static int ents_xml(struct ents *s, const u8 *x, size_t n) {
     return depth == 0 && seen ? 0 : -1;
 }
 
+/* ------------------------------------------------------------------------------------------------ property lists */
+
+/* A parsed property list (an XML plist, or DER entitlements) for comparing entitlement values: nodes in an array,
+ * linked by index. A dict's children alternate key (a string) and value, and a dict never holds a key twice (refused
+ * when parsed, so a lookup has one answer). Strings point into the input, or into the arena when an XML entity had to
+ * be decoded; XML <data> keeps its base64 text (b64 = 1) and is decoded only to compare. */
+static int pv_new(struct ptree *t, int type) {
+    struct pv *v;
+    if (t->nv == PV_MAX) return -1;
+    v = &t->v[t->nv];
+    zero(v, sizeof *v);
+    v->type = (u8)type;
+    v->child = v->next = -1;
+    return t->nv++;
+}
+/* the value of key (k, n) in dict d, or -1 */
+static int pv_get_n(const struct ptree *t, int d, const u8 *k, size_t n) {
+    int i;
+    for (i = t->v[d].child; i >= 0 && t->v[i].next >= 0; i = t->v[t->v[i].next].next)
+        if (eq(t->v[i].s, t->v[i].n, k, n)) return t->v[i].next;
+    return -1;
+}
+static int pv_get(const struct ptree *t, int d, const char *k) {
+    size_t n = 0;
+    while (k[n]) n++;
+    return pv_get_n(t, d, (const u8 *)k, n);
+}
+/* appends c to p (*last: p's last child so far, -1 if none); a key already in the dict p is refused */
+static int pv_add(struct ptree *t, int p, int *last, int c, int is_key) {
+    if (is_key && pv_get_n(t, p, t->v[c].s, t->v[c].n) >= 0) return -1;
+    if (*last < 0) t->v[p].child = c;
+    else t->v[*last].next = c;
+    *last = c;
+    t->v[p].count++;
+    return 0;
+}
+/* the bytes of a data node: as they are (DER), or decoded from base64 into buf (DATA_MAX bytes) */
+static int pv_bytes(const struct ptree *t, int v, u8 *buf, const u8 **out, size_t *n) {
+    int r;
+    if (!t->v[v].b64) {
+        *out = t->v[v].s, *n = t->v[v].n;
+        return 0;
+    }
+    if ((r = b64(t->v[v].s, t->v[v].n, buf, DATA_MAX)) < 0) return -1;
+    *out = buf, *n = (size_t)r;
+    return 0;
+}
+
+/* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset) */
+struct xp {
+    const u8 *p, *end;
+    struct ptree *t;
+};
+static int xws(u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static const u8 *xfind(const u8 *p, const u8 *end, const char *s, size_t n) {
+    for (; (size_t)(end - p) >= n; p++)
+        if (eq(p, n, (const u8 *)s, n)) return p;
+    return 0;
+}
+/* white space, comments, the XML declaration and the DOCTYPE */
+static int xskip(struct xp *x) {
+    for (;;) {
+        const u8 *e;
+        while (x->p < x->end && xws(*x->p)) x->p++;
+        if (x->end - x->p >= 4 && eq(x->p, 4, (const u8 *)"<!--", 4)) {
+            if (!(e = xfind(x->p + 4, x->end, "-->", 3))) return -1;
+            x->p = e + 3;
+        } else if (x->end - x->p >= 2 && x->p[0] == '<' && (x->p[1] == '?' || x->p[1] == '!')) {
+            for (e = x->p; e < x->end && *e != '>'; e++)
+                if (*e == '[') return -1;
+            if (e == x->end) return -1;
+            x->p = e + 1;
+        } else
+            return 0;
+    }
+}
+/* the next tag: kind 0 <name ...>, 1 </name>, 2 <name/> */
+static int xtag(struct xp *x, const u8 **name, size_t *nl, int *kind) {
+    const u8 *q;
+    if (xskip(x)) return -1;
+    q = x->p;
+    if (q == x->end || *q++ != '<') return -1;
+    *kind = 0;
+    if (q < x->end && *q == '/') *kind = 1, q++;
+    *name = q;
+    while (q < x->end && *q != '>' && *q != '/' && !xws(*q)) q++;
+    *nl = (size_t)(q - *name);
+    while (q < x->end && *q != '>') q++; /* attributes: only <plist version="1.0"> has any */
+    if (q == x->end || !*nl) return -1;
+    if (q[-1] == '/') {
+        if (*kind) return -1;
+        *kind = 2;
+    }
+    x->p = q + 1;
+    return 0;
+}
+/* &lt; &gt; &amp; &quot; &apos; &#N; &#xH; of (*s, *n) decoded into the arena */
+static int xdecode(struct ptree *t, const u8 **s, size_t *n) {
+    const u8 *in = *s;
+    size_t i = 0, start = t->na;
+    while (i < *n) {
+        u32 cp = in[i];
+        size_t j = i + 1;
+        if (in[i] == '&') {
+            const u8 *e = in + i + 1;
+            size_t el;
+            while (j < *n && in[j] != ';' && j - i < 12) j++;
+            if (j == *n || in[j] != ';') return -1;
+            el = j - i - 1;
+            if (is(e, el, "lt")) cp = '<';
+            else if (is(e, el, "gt")) cp = '>';
+            else if (is(e, el, "amp")) cp = '&';
+            else if (is(e, el, "quot")) cp = '"';
+            else if (is(e, el, "apos")) cp = '\'';
+            else if (el >= 2 && e[0] == '#') {
+                size_t k = 1;
+                int hex = e[1] == 'x';
+                cp = 0;
+                if (hex) k++;
+                if (k == el) return -1;
+                for (; k < el; k++) {
+                    u8 c = e[k];
+                    u32 d = c >= '0' && c <= '9' ? (u32)(c - '0') : hex && c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10) :
+                            hex && c >= 'A' && c <= 'F' ? (u32)(c - 'A' + 10) : 99;
+                    if (d >= (hex ? 16u : 10u) || cp > 0x10ffff) return -1;
+                    cp = cp * (hex ? 16 : 10) + d;
+                }
+                if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000)) return -1;
+            } else
+                return -1;
+            j++;
+        }
+        if (PV_ARENA - t->na < 4) return -1;
+        if (cp < 0x80) t->arena[t->na++] = (u8)cp;
+        else if (cp < 0x800) {
+            t->arena[t->na++] = (u8)(0xc0 | cp >> 6);
+            t->arena[t->na++] = (u8)(0x80 | (cp & 0x3f));
+        } else if (cp < 0x10000) {
+            t->arena[t->na++] = (u8)(0xe0 | cp >> 12);
+            t->arena[t->na++] = (u8)(0x80 | (cp >> 6 & 0x3f));
+            t->arena[t->na++] = (u8)(0x80 | (cp & 0x3f));
+        } else {
+            t->arena[t->na++] = (u8)(0xf0 | cp >> 18);
+            t->arena[t->na++] = (u8)(0x80 | (cp >> 12 & 0x3f));
+            t->arena[t->na++] = (u8)(0x80 | (cp >> 6 & 0x3f));
+            t->arena[t->na++] = (u8)(0x80 | (cp & 0x3f));
+        }
+        i = j;
+    }
+    *s = t->arena + start;
+    *n = t->na - start;
+    return 0;
+}
+/* the text of an element whose open tag was just read, up to its </name> right after (no markup inside) */
+static int xtext(struct xp *x, const char *name, int decode, const u8 **s, size_t *n) {
+    const u8 *b = x->p, *e = b, *nm;
+    size_t nl, i;
+    int kind;
+    while (e < x->end && *e != '<') e++;
+    if (x->end - e < 2 || e[1] != '/') return -1;
+    x->p = e;
+    if (xtag(x, &nm, &nl, &kind) || kind != 1 || !is(nm, nl, name)) return -1;
+    *s = b, *n = (size_t)(e - b);
+    if (!decode) return 0;
+    for (i = 0; i < *n && b[i] != '&'; i++) {}
+    return i == *n ? 0 : xdecode(x->t, s, n);
+}
+static int xval(struct xp *x, int depth) {
+    const u8 *nm, *s;
+    size_t nl, n = 0;
+    int kind, v, type, last = -1;
+    if (depth > PV_DEPTH || xtag(x, &nm, &nl, &kind) || kind == 1) return -1;
+    if (is(nm, nl, "dict") || is(nm, nl, "array")) {
+        int dict = nm[0] == 'd';
+        if ((v = pv_new(x->t, dict ? PV_DICT : PV_ARRAY)) < 0) return -1;
+        if (kind == 2) return v;
+        for (;;) {
+            int c;
+            if (xskip(x)) return -1;
+            if (x->end - x->p >= 2 && x->p[0] == '<' && x->p[1] == '/') {
+                if (xtag(x, &nm, &nl, &kind) || !is(nm, nl, dict ? "dict" : "array")) return -1;
+                return v;
+            }
+            if (dict) {
+                if (xtag(x, &nm, &nl, &kind) || kind != 0 || !is(nm, nl, "key") || xtext(x, "key", 1, &s, &n) ||
+                    (c = pv_new(x->t, PV_STRING)) < 0)
+                    return -1;
+                x->t->v[c].s = s, x->t->v[c].n = n;
+                if (pv_add(x->t, v, &last, c, 1)) return -1;
+            }
+            if ((c = xval(x, depth + 1)) < 0 || pv_add(x->t, v, &last, c, 0)) return -1;
+        }
+    }
+    if (is(nm, nl, "true") || is(nm, nl, "false")) {
+        if (kind == 0 && (xtext(x, nm[0] == 't' ? "true" : "false", 0, &s, &n) || n)) return -1;
+        return pv_new(x->t, nm[0] == 't' ? PV_TRUE : PV_FALSE);
+    }
+    type = is(nm, nl, "string") ? PV_STRING : is(nm, nl, "data") ? PV_DATA : is(nm, nl, "date") ? PV_DATE :
+           is(nm, nl, "integer") ? PV_INT : is(nm, nl, "real") ? PV_REAL : 0;
+    if (!type || (v = pv_new(x->t, type)) < 0) return -1;
+    s = x->p;
+    if (kind == 0 && xtext(x, (const char *)(type == PV_STRING ? "string" : type == PV_DATA ? "data" : type == PV_DATE ?
+                                             "date" : type == PV_INT ? "integer" : "real"), type == PV_STRING, &s, &n))
+        return -1;
+    x->t->v[v].s = s, x->t->v[v].n = n, x->t->v[v].b64 = type == PV_DATA;
+    if (type == PV_INT) {
+        size_t k = 0;
+        u64 m = 0;
+        int neg = n && s[0] == '-';
+        if (neg) k++;
+        if (k == n || n - k > 19) return -1;
+        for (; k < n; k++) {
+            if (s[k] < '0' || s[k] > '9') return -1;
+            m = m * 10 + (u64)(s[k] - '0');
+        }
+        x->t->v[v].i = neg ? -(int64_t)m : (int64_t)m;
+    }
+    return v;
+}
+/* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed */
+static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
+    struct xp x = {d, d + n, t};
+    const u8 *nm;
+    size_t nl;
+    int kind, v;
+    t->nv = 0, t->na = 0;
+    if (xtag(&x, &nm, &nl, &kind) || kind != 0 || !is(nm, nl, "plist") || (v = xval(&x, 0)) < 0) return -1;
+    if (xtag(&x, &nm, &nl, &kind) || kind != 1 || !is(nm, nl, "plist") || xskip(&x)) return -1;
+    while (x.p < x.end && (!*x.p || xws(*x.p))) x.p++;
+    return x.p == x.end ? v : -1;
+}
+
+/* DER entitlements: UTF8String, BOOLEAN, INTEGER, OCTET STRING (data), GeneralizedTime (date), SEQUENCE (array),
+ * [CONTEXT 16] of SEQUENCE { key, value } (dict) */
+static int dval(struct ptree *t, const u8 **p, const u8 *end, int depth) {
+    struct tlv e;
+    int v, last = -1;
+    size_t k;
+    if (depth > PV_DEPTH || rd(p, end, &e)) return -1;
+    switch (e.tag) {
+    case 0x0c: case 0x04: case 0x18:
+        if ((v = pv_new(t, e.tag == 0x0c ? PV_STRING : e.tag == 0x04 ? PV_DATA : PV_DATE)) >= 0) t->v[v].s = e.v, t->v[v].n = e.len;
+        return v;
+    case 0x01:
+        return e.len == 1 ? pv_new(t, e.v[0] ? PV_TRUE : PV_FALSE) : -1;
+    case 0x02: {
+        u64 m = e.len && (e.v[0] & 0x80) ? ~0ull : 0;
+        if (e.len < 1 || e.len > 8 || (v = pv_new(t, PV_INT)) < 0) return -1;
+        for (k = 0; k < e.len; k++) m = m << 8 | e.v[k];
+        t->v[v].i = (int64_t)m;
+        return v;
+    }
+    case 0x30: case 0xb0: {
+        const u8 *q = e.v;
+        if ((v = pv_new(t, e.tag == 0x30 ? PV_ARRAY : PV_DICT)) < 0) return -1;
+        while (q < END(e)) {
+            int c;
+            if (e.tag == 0xb0) {
+                struct tlv kv;
+                const u8 *r;
+                int key;
+                if (rd_tag(&q, END(e), &kv, 0x30)) return -1;
+                r = kv.v;
+                if ((key = dval(t, &r, END(kv), depth + 1)) < 0 || t->v[key].type != PV_STRING ||
+                    (c = dval(t, &r, END(kv), depth + 1)) < 0 || r != END(kv) || pv_add(t, v, &last, key, 1))
+                    return -1;
+            } else if ((c = dval(t, &q, END(e), depth + 1)) < 0)
+                return -1;
+            if (pv_add(t, v, &last, c, 0)) return -1;
+        }
+        return v;
+    }
+    }
+    return -1;
+}
+static int der_ents(struct ptree *t, const u8 *d, size_t n) {
+    const u8 *p = d;
+    struct tlv app, ver;
+    int v;
+    t->nv = 0, t->na = 0;
+    if (rd_tag(&p, d + n, &app, 0x70)) return -1;
+    p = app.v;
+    if (rd_tag(&p, END(app), &ver, 0x02) || (v = dval(t, &p, END(app), 0)) < 0 || t->v[v].type != PV_DICT || p != END(app))
+        return -1;
+    return v;
+}
+
+static int pv_eq(const struct ptree *a, int x, const struct ptree *b, int y, u8 *t0, u8 *t1, int depth) {
+    const struct pv *p = &a->v[x], *q = &b->v[y];
+    int i, j;
+    if (depth > PV_DEPTH || p->type != q->type) return 0;
+    switch (p->type) {
+    case PV_TRUE: case PV_FALSE: return 1;
+    case PV_INT: return p->i == q->i;
+    case PV_STRING: case PV_DATE: case PV_REAL: return eq(p->s, p->n, q->s, q->n);
+    case PV_DATA: {
+        const u8 *u, *w;
+        size_t un, wn;
+        return !pv_bytes(a, x, t0, &u, &un) && !pv_bytes(b, y, t1, &w, &wn) && eq(u, un, w, wn);
+    }
+    case PV_ARRAY:
+        if (p->count != q->count) return 0;
+        for (i = p->child, j = q->child; i >= 0 && j >= 0; i = a->v[i].next, j = b->v[j].next)
+            if (!pv_eq(a, i, b, j, t0, t1, depth + 1)) return 0;
+        return 1;
+    case PV_DICT:
+        if (p->count != q->count) return 0;
+        for (i = p->child; i >= 0 && a->v[i].next >= 0; i = a->v[a->v[i].next].next) {
+            int k = pv_get_n(b, y, a->v[i].s, a->v[i].n);
+            if (k < 0 || !pv_eq(a, a->v[i].next, b, k, t0, t1, depth + 1)) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+/* does the profile value (p, y) allow the code value (c, x)? spec 15, 1.7 step 3 */
+static int pv_match(const struct ptree *c, int x, const struct ptree *p, int y, u8 *t0, u8 *t1, int depth) {
+    const struct pv *cv = &c->v[x], *pv = &p->v[y];
+    int i, j;
+    if (depth > PV_DEPTH) return 0;
+    if (pv_eq(c, x, p, y, t0, t1, 0)) return 1;
+    if (pv->type == PV_STRING) {
+        if (pv->n == 1 && pv->s[0] == '*') return 1;
+        return cv->type == PV_STRING && pv->n >= 2 && pv->s[pv->n - 2] == '.' && pv->s[pv->n - 1] == '*' &&
+               cv->n >= pv->n - 1 && eq(cv->s, pv->n - 1, pv->s, pv->n - 1);
+    }
+    if (pv->type != PV_ARRAY) return 0;
+    if (cv->type == PV_STRING) {
+        for (j = pv->child; j >= 0; j = p->v[j].next)
+            if (pv_match(c, x, p, j, t0, t1, depth + 1)) return 1;
+        return 0;
+    }
+    if (cv->type != PV_ARRAY || (cv->count && !pv->count)) return 0;
+    for (i = cv->child; i >= 0; i = c->v[i].next) {
+        int ok = 0;
+        for (j = pv->child; j >= 0 && !ok; j = p->v[j].next) ok = pv_match(c, i, p, j, t0, t1, depth + 1);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------------------------------ provisioning profile */
+
+/* the signer of a SignedData among its certificates (by issuer and serial, or subject key id), or -1 */
+static int signer_cert(const struct tlv *sid, const struct anx_cert *certs, size_t ncerts) {
+    size_t i;
+    for (i = 0; i < ncerts; i++) {
+        const struct anx_cert *c = &certs[i];
+        if (sid->tag == 0x30) {
+            const u8 *r = sid->v;
+            struct tlv iss, ser;
+            if (rd_tag(&r, END(*sid), &iss, 0x30) || rd_tag(&r, END(*sid), &ser, 0x02)) return -1;
+            if (eq(iss.start, iss.size, c->issuer, c->issuer_len) && eq(ser.v, ser.len, c->serial, c->serial_len)) return (int)i;
+        } else if (sid->tag == 0x80 && c->skid && eq(sid->v, sid->len, c->skid, c->skid_len))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int valid_at(const struct anx_cert *c, int64_t t) { return c->dates && c->not_before <= t && t <= c->not_after; }
+
+/* The profile's CMS (spec 15, 1.4-1.5): SignedData with the plist attached, one signer whose messageDigest is the
+ * plist's hash and whose signature verifies, signer = profile signer (4.11, digitalSignature) issued by a WWDR
+ * intermediate (6.2.1) from the CMS issued by a built-in Apple root, every link checked as for code, all three valid at
+ * the signingTime attribute (now without one; a countersignature timestamp is not looked at). OCSP is not asked: the
+ * policy does not require a response and this runs offline. */
+static int profile_cms(const u8 *d, size_t n, const struct anx_roots *roots, struct work *w, int64_t now,
+                       const u8 **content, size_t *content_n) {
+    struct tlv ci, o, wrap, sd, t, eci, ec, oct, certs, signers, si, sid, dalg, attrs, salg, sig;
+    const u8 *p, *q, *msg_digest = 0;
+    size_t md_n = 0, ncerts = 0, i;
+    int dh, sh, rsa, leaf, s, timed = 0;
+    int64_t when = now;
+    const struct anx_cert *L, *I = 0, *root = 0;
+    u8 md[64], h[64];
+    p = d;
+    if (rd_tag(&p, d + n, &ci, 0x30)) return ANX_PF_CMS;
+    p = ci.v;
+    if (rd_tag(&p, END(ci), &o, 0x06) || !oid_is(&o, OID_SIGNED_DATA, sizeof OID_SIGNED_DATA) ||
+        rd_tag(&p, END(ci), &wrap, 0xa0))
+        return ANX_PF_CMS;
+    p = wrap.v;
+    if (rd_tag(&p, END(wrap), &sd, 0x30)) return ANX_PF_CMS;
+    p = sd.v;
+    if (rd_tag(&p, END(sd), &t, 0x02) || rd_tag(&p, END(sd), &t, 0x31) || rd_tag(&p, END(sd), &eci, 0x30)) return ANX_PF_CMS;
+    /* attached: eContentType data, [0] { OCTET STRING } (a constructed OCTET STRING is refused: profiles are DER) */
+    q = eci.v;
+    if (rd_tag(&q, END(eci), &o, 0x06) || !oid_is(&o, OID_DATA, sizeof OID_DATA) || rd_tag(&q, END(eci), &ec, 0xa0) ||
+        q != END(eci))
+        return ANX_PF_CMS;
+    q = ec.v;
+    if (rd_tag(&q, END(ec), &oct, 0x04) || q != END(ec)) return ANX_PF_CMS;
+    certs.len = 0;
+    certs.v = p;
+    for (;;) {
+        if (rd(&p, END(sd), &t)) return ANX_PF_CMS;
+        if (t.tag == 0xa0) certs = t;
+        else if (t.tag != 0xa1) break;
+    }
+    if (t.tag != 0x31 || p != END(sd)) return ANX_PF_CMS;
+    signers = t;
+    p = signers.v;
+    if (rd_tag(&p, END(signers), &si, 0x30) || p != END(signers)) return ANX_PF_CMS;
+    for (q = certs.v; q < END(certs);) {
+        if (ncerts == sizeof w->pcerts / sizeof w->pcerts[0] || cert_parse(&q, END(certs), &w->pcerts[ncerts])) return ANX_PF_CHAIN;
+        ncerts++;
+    }
+    p = si.v;
+    if (rd_tag(&p, END(si), &t, 0x02) || rd(&p, END(si), &sid) || rd_tag(&p, END(si), &dalg, 0x30) ||
+        rd_tag(&p, END(si), &attrs, 0xa0) || rd_tag(&p, END(si), &salg, 0x30) || rd_tag(&p, END(si), &sig, 0x04))
+        return ANX_PF_CMS;
+    dh = alg_hash(&dalg, 0);
+    sh = alg_hash(&salg, &rsa);
+    if (dh <= 0 || sh < 0 || !rsa) return ANX_PF_SIGNATURE;
+    if (sh == 0) sh = dh;
+    if ((leaf = signer_cert(&sid, w->pcerts, ncerts)) < 0) return ANX_PF_CHAIN;
+    for (q = attrs.v; q < END(attrs);) {
+        const u8 *r;
+        struct tlv a, vals, val;
+        if (rd_tag(&q, END(attrs), &a, 0x30)) return ANX_PF_CMS;
+        r = a.v;
+        if (rd_tag(&r, END(a), &o, 0x06) || rd_tag(&r, END(a), &vals, 0x31)) return ANX_PF_CMS;
+        r = vals.v;
+        if (rd(&r, END(vals), &val)) return ANX_PF_CMS;
+        if (oid_is(&o, OID_CONTENT_TYPE, sizeof OID_CONTENT_TYPE)) {
+            if (!oid_is(&val, OID_DATA, sizeof OID_DATA)) return ANX_PF_CMS;
+        } else if (oid_is(&o, OID_MESSAGE_DIGEST, sizeof OID_MESSAGE_DIGEST)) {
+            if (val.tag != 0x04 || msg_digest) return ANX_PF_CMS;
+            msg_digest = val.v, md_n = val.len;
+        } else if (oid_is(&o, OID_SIGNING_TIME, sizeof OID_SIGNING_TIME)) {
+            if (timed++ || asn1_time(&val, &when)) return ANX_PF_CMS;
+        }
+    }
+    if (!msg_digest || md_n != hash_len(dh) || !eq(msg_digest, md_n, md, hash(dh, oct.v, oct.len, md))) return ANX_PF_CMS;
+    if (attrs.size > ATTRS_MAX || attrs.v - attrs.start > 6 || attrs.start[1] == 0x80) return ANX_PF_CMS;
+    cpy(w->attrs, attrs.start, attrs.size);
+    w->attrs[0] = 0x31;
+    hash(sh, w->attrs, attrs.size, h);
+    L = &w->pcerts[leaf];
+    if (!L->rsa || !anx_rsa_verify(L->n, L->n_len, L->e, sig.v, sig.len, sh, h, w)) return ANX_PF_SIGNATURE;
+
+    if (!(L->marks & ANX_MARK_PROFILE_SIGNER) || !L->digital_sig) return ANX_PF_CHAIN;
+    for (i = 0; i < ncerts && !I; i++)
+        if ((int)i != leaf && eq(w->pcerts[i].subject, w->pcerts[i].subject_len, L->issuer, L->issuer_len))
+            I = &w->pcerts[i];
+    if (!I || !(I->marks & ANX_MARK_WWDR) || eq(I->subject, I->subject_len, I->issuer, I->issuer_len)) return ANX_PF_CHAIN;
+    for (i = 0; i < (size_t)roots->count && !root; i++)
+        if (eq(roots->cert[i].subject, roots->cert[i].subject_len, I->issuer, I->issuer_len)) root = &roots->cert[i];
+    if (!root || !link_ok(L, I, w, &s) || !link_ok(I, root, w, &s) || (root->path_len >= 0 && root->path_len < 1))
+        return ANX_PF_CHAIN;
+    if (!valid_at(L, when) || !valid_at(I, when) || !valid_at(root, when)) return ANX_PF_TIME;
+    *content = oct.v;
+    *content_n = oct.len;
+    return ANX_PF_OK;
+}
+
+/* Judges profile `pf` for the code whose leaf certificate is `leaf` and whose entitlements are in the superblob
+ * (spec 15, 1.6-1.7 and 5). *hard / *soft: every restricted / soft-restricted key of the code is allowed. */
+static int profile_eval(const struct anx_devid_profile *pf, const struct anx_roots *roots, struct work *w,
+                        const struct anx_cert *leaf, const u8 *sb, size_t len, int *hard, int *soft, const u8 **key,
+                        size_t *key_len) {
+    const u8 *content, *x;
+    size_t cn, n;
+    int top, ents, k, i, s, pass;
+    struct ptree *trees[2];
+    int roots_of[2];
+    *hard = *soft = 0;
+    if (!pf->data) return ANX_PF_NONE;
+    if ((s = profile_cms(pf->data, pf->len, roots, w, pf->now, &content, &cn))) return s;
+    if ((top = xml_plist(&w->prof, content, cn)) < 0 || w->prof.v[top].type != PV_DICT) return ANX_PF_PLIST;
+    ents = pv_get(&w->prof, top, "Entitlements");
+    if (ents < 0 || w->prof.v[ents].type != PV_DICT || pv_get(&w->prof, ents, "com.apple.application-identifier") < 0)
+        return ANX_PF_NO_APPID;
+    if ((k = pv_get(&w->prof, top, "ExpirationDate")) >= 0) {
+        int64_t t;
+        if (w->prof.v[k].type != PV_DATE || plist_date(w->prof.v[k].s, w->prof.v[k].n, &t)) return ANX_PF_PLIST;
+        if (t <= pf->now) return ANX_PF_EXPIRED;
+    }
+    if ((k = pv_get(&w->prof, top, "ProvisionedDevices")) >= 0 && w->prof.v[k].type != PV_ARRAY) return ANX_PF_PLIST;
+    if (k >= 0 && w->prof.v[k].count) {
+        size_t dn = 0;
+        int found = 0;
+        while (pf->device && pf->device[dn]) dn++;
+        for (i = w->prof.v[k].child; i >= 0 && !found; i = w->prof.v[i].next)
+            found = pf->device && w->prof.v[i].type == PV_STRING && eq(w->prof.v[i].s, w->prof.v[i].n, (const u8 *)pf->device, dn);
+        if (!found) return ANX_PF_DEVICE;
+    } else if ((k = pv_get(&w->prof, top, "ProvisionsAllDevices")) < 0 || w->prof.v[k].type != PV_TRUE)
+        return ANX_PF_NO_DEVICES;
+    /* the team binding: the code's own leaf, byte for byte */
+    if ((k = pv_get(&w->prof, top, "DeveloperCertificates")) < 0 || w->prof.v[k].type != PV_ARRAY) return ANX_PF_LEAF;
+    for (i = w->prof.v[k].child, s = 0; i >= 0 && !s; i = w->prof.v[i].next) {
+        const u8 *b;
+        size_t bn;
+        s = w->prof.v[i].type == PV_DATA && !pv_bytes(&w->prof, i, w->t0, &b, &bn) && eq(b, bn, leaf->der, leaf->der_len);
+    }
+    if (!s) return ANX_PF_LEAF;
+    /* every restricted and soft-restricted key, from both entitlement blobs (the kernel hashed both) */
+    roots_of[0] = roots_of[1] = -1;
+    trees[0] = &w->cder, trees[1] = &w->cxml;
+    if ((x = sb_slot(sb, len, CSSLOT_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, &n)) &&
+        (roots_of[0] = der_ents(&w->cder, x + 8, n - 8)) < 0)
+        return ANX_PF_ENTITLEMENT;
+    if ((x = sb_slot(sb, len, CSSLOT_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, &n)) &&
+        ((roots_of[1] = xml_plist(&w->cxml, x + 8, n - 8)) < 0 || w->cxml.v[roots_of[1]].type != PV_DICT))
+        return ANX_PF_ENTITLEMENT;
+    *hard = *soft = 1;
+    for (pass = 0; pass < 2; pass++) {
+        const struct ptree *t = trees[pass];
+        if (roots_of[pass] < 0) continue;
+        for (i = t->v[roots_of[pass]].child; i >= 0 && t->v[i].next >= 0; i = t->v[t->v[i].next].next) {
+            int c = ent_class(t->v[i].s, t->v[i].n), pk, ok;
+            if (c != ENT_RESTRICTED && c != ENT_EXEMPT && c != ENT_SOFT) continue;
+            pk = pv_get_n(&w->prof, ents, t->v[i].s, t->v[i].n);
+            ok = pk >= 0 && pv_match(t, t->v[i].next, &w->prof, pk, w->t0, w->t1, 0);
+            if (ok) continue;
+            if (c != ENT_SOFT && *hard) *key = t->v[i].s, *key_len = t->v[i].n;
+            else if (c == ENT_SOFT && *hard && *soft) *key = t->v[i].s, *key_len = t->v[i].n;
+            *(c == ENT_SOFT ? soft : hard) = 0;
+        }
+    }
+    return *hard && *soft ? ANX_PF_OK : ANX_PF_ENTITLEMENT;
+}
+
+const char *anx_pf_reason(int s) {
+    switch (s) {
+    case ANX_PF_OK: return "profile allows them";
+    case ANX_PF_NOT_ASKED: return "no profile needed";
+    case ANX_PF_NONE: return "no embedded.provisionprofile";
+    case ANX_PF_CMS: return "profile is not a signed plist";
+    case ANX_PF_SIGNATURE: return "profile signature does not verify";
+    case ANX_PF_CHAIN: return "profile not signed by Apple's profile signer";
+    case ANX_PF_TIME: return "profile signer chain not valid at its signing time";
+    case ANX_PF_PLIST: return "profile plist not readable";
+    case ANX_PF_NO_APPID: return "profile has no application identifier";
+    case ANX_PF_EXPIRED: return "profile expired";
+    case ANX_PF_DEVICE: return "profile does not list this machine";
+    case ANX_PF_NO_DEVICES: return "profile neither lists devices nor provisions all";
+    case ANX_PF_LEAF: return "profile does not list the signing certificate";
+    case ANX_PF_ENTITLEMENT: return "profile does not allow";
+    }
+    return "?";
+}
+
 /* ------------------------------------------------------------------------------------------------ the check */
 
 const char *anx_devid_reason(int s) {
@@ -827,7 +1462,7 @@ const char *anx_devid_reason(int s) {
     case ANX_DV_TEAM: return "team id differs from the certificate's";
     case ANX_DV_ENT_FORMAT: return "entitlements do not parse";
     case ANX_DV_ENT_PLATFORM: return "entitlement for platform code only";
-    case ANX_DV_ENT_PROFILE: return "restricted entitlement needs a provisioning profile (not checked)";
+    case ANX_DV_ENT_PROFILE: return "restricted entitlement no provisioning profile allows";
     }
     return "?";
 }
@@ -840,6 +1475,11 @@ static int fin(struct anx_devid_result *o, int s) {
 
 int anx_devid_check(const u8 *sb, size_t len, const u8 *cd, const struct anx_roots *roots, void *work,
                     struct anx_devid_result *out) {
+    return anx_devid_check_profile(sb, len, cd, roots, work, 0, out);
+}
+
+int anx_devid_check_profile(const u8 *sb, size_t len, const u8 *cd, const struct anx_roots *roots, void *work,
+                            const struct anx_devid_profile *pf, struct anx_devid_result *out) {
     struct work *w = work;
     const u8 *cms, *cd0, *p, *q;
     size_t cms_n, cd0_n, cd_n, keep, ncerts = 0, i;
@@ -853,6 +1493,7 @@ int anx_devid_check(const u8 *sb, size_t len, const u8 *cd, const struct anx_roo
     struct ents ents;
 
     zero(out, sizeof *out);
+    out->profile = ANX_PF_NOT_ASKED;
     if (!sb || !cd || !roots || !work) return fin(out, ANX_DV_SUPERBLOB);
     if (!anx_devid_has_cms(sb, len)) return fin(out, ANX_DV_NO_CMS);
     cms = sb_slot(sb, len, CSSLOT_SIGNATURESLOT, CSMAGIC_BLOBWRAPPER, &cms_n);
@@ -903,17 +1544,7 @@ int anx_devid_check(const u8 *sb, size_t len, const u8 *cd, const struct anx_roo
     sh = alg_hash(&salg, &rsa);
     if (dh <= 0 || sh < 0 || !rsa) return fin(out, ANX_DV_ALGORITHM);
     if (sh == 0) sh = dh; /* rsaEncryption: the digest algorithm's hash */
-    for (i = 0; i < ncerts && leaf < 0; i++) {
-        const struct anx_cert *c = &w->certs[i];
-        if (sid.tag == 0x30) {
-            const u8 *r = sid.v;
-            struct tlv iss, ser;
-            if (rd_tag(&r, END(sid), &iss, 0x30) || rd_tag(&r, END(sid), &ser, 0x02)) return fin(out, ANX_DV_CMS);
-            if (eq(iss.start, iss.size, c->issuer, c->issuer_len) && eq(ser.v, ser.len, c->serial, c->serial_len)) leaf = (int)i;
-        } else if (sid.tag == 0x80 && c->skid && eq(sid.v, sid.len, c->skid, c->skid_len))
-            leaf = (int)i;
-    }
-    if (leaf < 0) return fin(out, ANX_DV_CHAIN);
+    if ((leaf = signer_cert(&sid, w->certs, ncerts)) < 0) return fin(out, ANX_DV_CHAIN);
 
     /* signed attributes: contentType data, messageDigest, hash agility */
     for (q = attrs.v; q < END(attrs);) {
@@ -1025,6 +1656,30 @@ int anx_devid_check(const u8 *sb, size_t len, const u8 *cd, const struct anx_roo
         if (x && ents_xml(&ents, x + 8, n - 8)) return fin(out, ANX_DV_ENT_FORMAT);
     }
     s = out->kind == ANX_DEVID_APP_STORE ? ents.worst_mas : ents.worst_dev;
+    /* Developer ID: platform-only keys no profile allows, so a Mac refuses the exec (spec 15, 2 and 3) */
+    if (out->kind == ANX_DEVID_DEVELOPER_ID && s == ANX_DV_ENT_PLATFORM) out->refuse = 1;
+    /* Developer ID with restricted or soft-restricted keys: what the bundle's profile allows (spec 15, 5) */
+    if (out->kind == ANX_DEVID_DEVELOPER_ID && s == ANX_DV_ENT_PROFILE) {
+        int hard, soft;
+        out->want_profile = 1;
+        if (pf) {
+            out->profile = profile_eval(pf, roots, w, &w->certs[leaf], sb, len, &hard, &soft, &ents.key, &ents.key_len);
+            if (!ents.hard || hard) {
+                /* restricted keys allowed (or none): it runs with its entitlements; validated only if all are allowed.
+                 * CS_KILL and CS_RESTRICT as for any restricted key (spec 13, 3.1); shouldUnrestrict is never given */
+                out->cs_add = ANX_DV_CS_SIGNED | ents.cs_mas |
+                              (hard && soft ? ANX_DV_CS_ENTITLEMENTS_VALIDATED | ANX_DV_CS_KILL : 0);
+                out->category = ANX_DV_CATEGORY_DEVELOPER_ID;
+                if (out->profile == ANX_PF_ENTITLEMENT && ents.key) {
+                    size_t kn = ents.key_len < sizeof out->key - 1 ? ents.key_len : sizeof out->key - 1;
+                    cpy((u8 *)out->key, ents.key, kn);
+                    out->key[kn] = 0;
+                }
+                return fin(out, ANX_DV_OK);
+            }
+            out->refuse = 1;
+        }
+    }
     if (s != ANX_DV_OK) {
         size_t kn = ents.key_len < sizeof out->key - 1 ? ents.key_len : sizeof out->key - 1;
         if (ents.key) cpy((u8 *)out->key, ents.key, kn);
