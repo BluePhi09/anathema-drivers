@@ -392,8 +392,11 @@ static void anx_register_thread(void *arg, int wr) {
     anx_qtn_register();
 }
 
+extern void anx_amfi_trace_started(void);
+
 int anx_amfi_register(void) {
     thread_t t;
+    anx_amfi_trace_started();
     PE_parse_boot_argn("anx_dyld_flags", &anx_dyld_flags, sizeof anx_dyld_flags);
     sysctl_register_oid(&sysctl__kern_anx_dyld_flags);
     /* before the policy exists: no query is ever answered from a table that was not checked */
