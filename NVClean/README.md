@@ -5,6 +5,14 @@ Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
 
+## Authors
+
+- **[m1guelkx](https://github.com/miguelo96)**: original author. Started NVClean and wrote the first version, for Turing cards, which
+  reached the macOS desktop at native resolution on a GTX 1650 on 18 December 2026. Turing support, reliability and hardware tests.
+- **[destinal](https://github.com/destinal)**: Blackwell support, the mock device, the GPU interface, and the display and Metal work on Blackwell.
+
+## Status
+
 **Status: one native boot to the desktop on a GTX 1650 at 1920x1080, 144 Hz (18 December 2026).** On
 Blackwell only an RTX 5060 Ti in a VM has run it (19 December 2026): GSP starts, the GPU user client's smoke test passes, and in one
 start the display was lit at 2560x1440, 60 Hz over DisplayPort with the driver's own test pattern, seen on the monitor. That is a
