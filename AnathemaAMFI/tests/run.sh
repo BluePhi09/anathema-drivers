@@ -20,3 +20,8 @@ if ! $cc $flags -fsanitize=address,undefined -o "$T/dv" "$H/devid_test.c" "$H/..
 	$cc $flags -o "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c"
 fi
 "$T/dv" "$T/devid"
+# the AMFI interface's answers (amfi_rules.c) against a made-up kernel
+if ! $cc $flags -fsanitize=address,undefined -o "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c" 2>/dev/null; then
+	$cc $flags -o "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
+fi
+"$T/ar"

@@ -392,11 +392,11 @@ static void anx_register_thread(void *arg, int wr) {
     anx_qtn_register();
 }
 
-extern void anx_amfi_trace_started(void);
+extern int anx_amfi_take_over(void);
+extern int anx_rules_platform_mark;
 
 int anx_amfi_register(void) {
     thread_t t;
-    anx_amfi_trace_started();
     PE_parse_boot_argn("anx_dyld_flags", &anx_dyld_flags, sizeof anx_dyld_flags);
     sysctl_register_oid(&sysctl__kern_anx_dyld_flags);
     /* before the policy exists: no query is ever answered from a table that was not checked */
@@ -416,6 +416,10 @@ int anx_amfi_register(void) {
                "turns it off); relaxes a security check\n", anx_tc.count);
     } else
         printf("AnathemaAMFI: anx_tc_platform=0: no platform marking\n");
+    /* the AMFI interface's answers (amfi_rules.c), before any program runs: the category and team id rules follow the
+     * mark; with no list loaded nothing is marked, so they keep every signature as it is, as with the mark off */
+    anx_rules_platform_mark = anx_tc_platform && anx_tc.count > 0;
+    anx_amfi_take_over();
     {
         int v = 1;
         PE_parse_boot_argn("anx_devid", &v, sizeof v);

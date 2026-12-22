@@ -52,6 +52,7 @@ clang $F -c tc_data.c -o d.o
 clang $F -c info.c -o i.o
 clang $F -c kmod_glue.c -o k.o
 clang $F -c amfi_iface.c -o a.o
-clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic m.o p.o q.o t.o d.o i.o k.o v.o r.o a.o -o AnathemaAMFI
+clang $F -c amfi_rules.c -o e.o
+clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic m.o p.o q.o t.o d.o i.o k.o v.o r.o a.o e.o -o AnathemaAMFI
 rm -rf AnathemaAMFI.kext && mkdir -p AnathemaAMFI.kext/Contents/MacOS
 cp Info.plist AnathemaAMFI.kext/Contents/ && cp AnathemaAMFI AnathemaAMFI.kext/Contents/MacOS/

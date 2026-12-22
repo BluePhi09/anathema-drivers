@@ -165,6 +165,24 @@ ordinary app cannot load its own frameworks.
   in `mpo_proc_notify_exec_complete`), their descendants inherit it in the kernel. Calls 4, 5 and 6 are refused.
   Approximate: a spawn cannot disclaim its child; app extensions and XPC services are responsible for themselves.
 
+## The kernel's AMFI interface (amfi_iface.c, amfi_rules.c)
+
+The kernel asks AMFI through a table its `amfi` global points at (xnu libkern/libkern/amfi/amfi.h), not through a MAC
+policy, and calls it without a NULL check. The loader points `amfi` at a table that refuses everything (no entitlement
+held, validation category NONE); AnathemaAMFI, when it starts, copies that table, puts its four answers in and switches
+`amfi` to the copy with one 8-byte store (amfi_interface_register panics once `amfi` is set). The loader's call log
+(boot arg `anx_amfi_trace=1`, tools/amfi_trace.c) found nothing calling before AnathemaAMFI starts (the first call
+came about 0.3 s later) and only four slots called at all:
+
+- 0x1c8 / 0x1d8 / 0x1e8, the entitlement queries (`IOTaskHasEntitlement`, `IOTaskHasStringEntitlement`,
+  `copyClientEntitlement` / `IOTaskGetEntitlement`): answered from the XML entitlements in the program's own signature
+  (not verified). The responsibility, task port, `com.apple.private.amfi.`, `com.apple.rootless.`,
+  `com.apple.private.security.` and key bag families count only for platform code (the trust cache mark).
+- 0x1a8, called by `_ubc_cs_blob_add`: validation category PLATFORM only for platform code while the mark is on, NONE
+  for the rest (a category devid.c gave stays), and no team id for a signature no CMS backs.
+- `tests/amfi_rules_test.c` (in `tests/run.sh`) runs them against a made-up kernel. These rules were the loader's
+  until 2026-12 (tools/amfi_entitlement.c, tools/amfi_teamid.c).
+
 ## The build-time trust cache (AMFI call 0x5f)
 
 `anchor apple` is decided in the asking process by Security.framework, and its first step asks the policy named "AMFI"
@@ -227,7 +245,7 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   keychain's "*" access group. Limits: only cdhashes of the build-time list (never a path, name or identifier), the
   hook never refuses a signature, never clears a bit, never sets `CS_PLATFORM_PATH`, and leaves calls alone whose
   CPU type is not x86_64/any or whose flags argument is not the blob's own flags (a different hook layout). The
-  validation category stays what the loader's AMFI stand-in sets (P5 not done). Sysctls: `kern.anx_tc_platform`,
+  validation category is set by `amfi_rules.c` (interface slot 0x1a8: PLATFORM only for marked code). Sysctls: `kern.anx_tc_platform`,
   `kern.anx_tc_sig_calls`, `kern.anx_tc_sig_marked`, `kern.anx_tc_sig_odd`; the first 16 marks are logged with the
   signing identifier. Side effects to expect on marked programs (xnu-12377): the strict IPC policy and EXC_GUARD
   defaults of platform restrictions version 3, the dyld answer for platform programs (no `DYLD_` variables).

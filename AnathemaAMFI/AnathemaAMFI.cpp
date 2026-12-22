@@ -5,6 +5,8 @@
 #include <IOKit/IOUserClient.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <libkern/c++/OSDictionary.h>
 
 extern "C" int anx_amfi_register(void);
 
@@ -33,7 +35,7 @@ bool AnathemaAMFI::start(IOService *provider) {
 // Apple's AMFI kext. AMFI is codeless in our collection, so without a definition the link sends the call to the
 // "xor eax, eax; ret" stub, nothing is ever held, and every privileged selector answers 0xe00002c1
 // (kIOReturnNotPrivileged): no keybag, no unlock at login. The answer here is the kernel's own entitlement query for
-// the calling task, so it is exactly what the loader's AMFI interface answers (tools/amfi_entitlement.c): what the
+// the calling task, so it is exactly what our AMFI interface answers (amfi_rules.c): what the
 // program declares, and the key bag keys only for platform code (our trust cache). A credential that is not the
 // calling thread's is never answered yes: there is no process to ask about.
 class AppleMobileFileIntegrity {
@@ -65,4 +67,27 @@ int AppleMobileFileIntegrity::AMFIEntitlementGetBool(struct ucred *cred, const c
               !caller ? "not the caller's credential: no" : *out ? "held" : "not held");
     }
     return 0;
+}
+
+// amfi_rules.c's entitlement object query (interface slot 0x1e8): the value of `key` in the program's XML entitlements
+// (n bytes, not terminated), as the object OSUnserializeXML makes of it, retained for the caller; 0 if there is none.
+extern "C" void *anx_xml_copy_value(const char *xml, size_t n, const char *key) {
+    char *buf = (char *)IOMallocData(n + 1);
+    if (!buf) {
+        return nullptr;
+    }
+    memcpy(buf, xml, n);
+    buf[n] = 0;
+    OSObject *obj = OSUnserializeXML(buf, n + 1);
+    IOFreeData(buf, n + 1);
+    if (!obj) {
+        return nullptr;
+    }
+    OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
+    OSObject *v = dict ? dict->getObject(key) : nullptr;
+    if (v) {
+        v->retain();
+    }
+    obj->release();
+    return v;
 }
