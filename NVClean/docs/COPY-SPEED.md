@@ -1,4 +1,25 @@
-# Why every copy on the GTX 1650 runs at 2570 MB/s
+# Why every copy in the GPU test on the GTX 1650 ran at 2570 MB/s
+
+**Answered on the card, 22 December 2026: the clocks.** The card was idle, and the test was over before it woke up. `agpu-smoke --speed` (build `0115a4f4c01d`, one boot) keeps each kind
+of work going for 1.5 s:
+
+| Work | MB/s |
+|---|---|
+| RAM to video memory, first, from idle | 3055, then 11858, 13380, 13380, 13380; 11316 on average |
+| Inside video memory | 49368 |
+| Video memory to RAM | 13171 |
+| 3D clear | 71375 |
+| RAM to video memory, again at the end | 13374 |
+
+- The first copy starts near the GPU test's 2570 MB/s and is more than four times as fast within the 1.5 s. The card raises its clocks by itself once it has work; NVClean asks for nothing.
+- Awake, the same copy engine moves 49 GB/s inside video memory. So it was never the limit, and it needs no second look at how many units it has.
+- 13.4 GB/s between RAM and the card is about what PCIe 3.0 x16 gives in practice (15.75 GB/s before the protocol's own share). There PCIe is the limit now.
+- What stays true: short work on an idle card is slow. `NV2080_CTRL_CMD_PERF_BOOST` could shorten that, if it ever shows in a real program.
+- Not read: the clocks themselves. That they rose is concluded from the speeds.
+
+What follows was written before that boot. Its guess about the clocks was right; the one about the engine as a second cause was not.
+
+## Written before the measurement
 
 `nvc_gputest=3` copied 64 MiB each way on 21 December 2026: 2571 MB/s from system to video memory, 2570 inside video memory, 2573 back. A copy
 inside video memory should be far faster than one over PCIe. It isn't. The likely reason: **neither memory nor PCIe was the limit, but the one copy engine all three
@@ -23,7 +44,7 @@ used, probably at idle clocks.** How much is the engine and how much its clock i
 - **Not video memory.** A copy reads and writes, so 2570 MB/s is about 5 GB/s of traffic. That alone is unlikely to be the limit, and then a copy over PCIe, which uses video memory only once, would be faster than one inside it.
 - **Not the CPU.** It only writes a few commands and waits.
 
-## What is still open, and how the next boot settles it
+## What was still open, and how the boot was to settle it
 
 `agpu-smoke --speed` (part `speed` of `tools/run-smoke.sh`) keeps the card busy for 1.5 s with each kind of work, always with the next push queued, and prints the
 speed of the first push and then six values over time. Before the first and the last kind it waits 3 s, so that the card can go back to idle.
@@ -40,7 +61,7 @@ The clear is in there because it uses the graphics part and video memory, not th
 
 - **A channel on a copy engine's own queue** (`AGPU_ENGINE_RUNLIST_CE`, in the interface but answered with "unsupported" so far). It lets copies run beside
   graphics, and another engine may have more units.
-- **Large copies inside video memory with the 3D or compute engine.** They use the whole card.
+- **Large copies inside video memory with the 3D or compute engine.** The clear reached 71 GB/s, the copy engine 49.
 - **The boost call**, for as long as a program has work queued.
 
 None of this is needed before Vulkan runs. It matters once windows are drawn by the GPU.

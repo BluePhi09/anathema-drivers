@@ -320,7 +320,7 @@ kernel completion release, doorbell.
   (GB20x: BLACKWELL_B 0xce97, BLACKWELL_COMPUTE_B 0xcec0, BLACKWELL_DMA_COPY_B 0xcab5, FERMI_TWOD_A). Ampere/Ada:
   no user channels yet (EXEC bit clear). Blackwell's USERD has no GP_GET: how far the ring was read follows
   from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; seen on GB206.
-- **Turing's channels have run in one boot** (TU116, build a5ccea33a663, `nvc_gputest=1`: semaphore, copies, compute), not yet through the user client. Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
+- **Turing's channels have run in one boot** (TU116, build a5ccea33a663, `nvc_gputest=1`: semaphore, copies, compute), and through the user client in another (build 0115a4f4c01d, `agpu-smoke` basics, limits, speed). Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on every family. Each Turing value has its public source in
   [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`src/uapi/agpu-shader.h`).

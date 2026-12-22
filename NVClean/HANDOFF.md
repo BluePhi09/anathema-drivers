@@ -17,11 +17,12 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 | `a5ccea33a663` | `1be76ca`, this branch | desktop, and **the first GPU work on a Turing card**: `nvc_gputest=1` passed 9 of 9 steps, 21 December (below) |
 | `a5ccea33a663`, linked without the IOHIDFamily override | the same | desktop, lit at 7.644 s, 21 December; keyboard and mouse work, also after unplugging them and plugging them in again |
 | `0115a4f4c01d`, linked without the IOHIDFamily override | `884a5a2`, this branch | desktop, and **the second GPU test with the fault step passed 11 of 11**, 21 December (below) |
+| `0115a4f4c01d`, the same file | the same | **a program's own GPU work, through the user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38**, 22 December. The boot before it panicked after 42.7 s (below) |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
-a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **The user client (what programs use) has not run on a
-Turing card**, and neither has 3D beyond a clear.
+a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use), one boot:** `agpu-smoke`'s basics,
+limits and speed. Not run on it: `race`, `fault`, 3D beyond a clear, Vulkan.
 
 ## This branch: the first GPU work on Turing (21 December 2026)
 
@@ -93,6 +94,17 @@ Both collections are linked without the IOHIDFamily override. m1guelkx booted ea
 
 `f139e9364ada`, the build before with the same GPU test, was not booted and need not be. The GPU test does not go through the user client.
 
+### On the card, 22 December 2026: agpu-smoke, and a panic
+
+Build `0115a4f4c01d` without the override (SHA-256 `46ada2fc…`), normal boot line, two boots by m1guelkx.
+
+1. **First boot: panic 42.7 s after the start**, while m1guelkx typed in Terminal; nothing was plugged in or out. `wait_while_equals32` gave up after 251688420 ticks (limit 251658240,
+   70 ms), value 0x00010000, `@locks.c`, pid 643 `corespotlightd`, CPU 6, in `task_restartable_ranges_synchronize`. The driver had been up since 6.8 s; its last line was `rm control 0x730288` at 8.498 s.
+2. **Second boot, the same file and line: fine.** `agpu-smoke` as root: basics 46 of 46, limits 44 of 44, speed 38 of 38. `race` and `fault` not run.
+
+Limits and speeds: README, "agpu-smoke on a card". The copies start at 3055 MB/s and reach 13380 between RAM and card, 49368 inside video memory: the 2570 MB/s of the GPU test were
+the clocks of an idle card ([docs/COPY-SPEED.md](docs/COPY-SPEED.md)).
+
 ### Back at the login screen after swapping keyboard and mouse: found, not NVClean's
 
 m1guelkx saw it on several boots. In QEMU it happens **without NVClean too** (4 of 4 trials). WindowServer dies first: Anathema's translation runtime (`tools/m27/aot/rt/aot_rt.c`) leaves two
@@ -101,9 +113,9 @@ the seven HID plug-ins have to be translated again.** Cause, proposed change, te
 
 ### Why copies inside video memory are no faster than over PCIe
 
-[docs/COPY-SPEED.md](docs/COPY-SPEED.md): all three use the graphics queue's copy engine, probably at idle clocks. `agpu-smoke --speed` is there to tell the two apart; it has not run on the card.
+They are: 49368 MB/s against 13380, once the card is awake. The GPU test was too short for that. Measured on 22 December: [docs/COPY-SPEED.md](docs/COPY-SPEED.md).
 
-### agpu-smoke, ready for the card
+### agpu-smoke, how it was tested before the card
 
 README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `tools/run-smoke.sh`. The driver in it is `0115a4f4c01d`, unchanged. Tested on 22 December:
 
@@ -113,9 +125,8 @@ README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `t
   one that needs a GPU to do something (`EXEC value`), then the limits: 3072 / 3584 MiB of video memory for a 4096 MiB card (512 MiB always left over), 2047 / 4094 MiB of system memory of 8189, 16 channels, 32
   connections, each reached, refused beyond, and given back. **`speed`, `race`, `fault` and the engines have not run in macOS**, only on the host.
 - **QEMU, the script:** all parts passing, a part that hangs (killed after its time), a stick that cannot be written, no GPU. All parts passing and the hang with a stand-in program.
-- **Card:** nothing yet. The next boot is `0115a4f4c01d` without the override (SHA-256 `46ada2fc…`), the normal boot line, and `run-smoke.sh` by hand. The staged program, made with
-  `tools/build_smoke.sh` from commit `d546d7f`: SHA-256 `04169774ec2d5232124a594bd6633b0b9e19c6e245e89bdb30552305ff2da030`. The test PC has two working USB ports, so the files go to its disk first
-  (`/Users/Shared`), and keyboard and mouse back in before the test.
+- **Card:** 22 December, above. The program was made with `tools/build_smoke.sh` from commit `d546d7f` (SHA-256 `04169774…`). The test PC has two working USB ports, so the files go to its
+  disk first (`/Users/Shared`), and keyboard and mouse back in before the test.
 
 ### Vulkan
 
@@ -168,7 +179,7 @@ held while EXEC uses it, and three more faults found by reading. The GPU test in
 Known gaps: nothing is kept back for WindowServer within the totals; RM's own memory for a channel or a connection is only bounded by their number; class numbers and page kinds
 go to RM as the program gave them. `tools/build_smoke.sh` makes `agpu-smoke` for macOS and needs `ld64.lld`.
 
-Next step: the user client on the card with `tools/agpu-smoke.c` as root (`--race` last, where a panic does no harm).
+Next step after that: the user client on the card. Done on 22 December, without `--race` and `--fault` (above).
 
 ## The display, in detail
 
