@@ -931,6 +931,8 @@ void vg3dPublish(IOService *fb, VGPU *g)
 	// Whether the host shows a blob put on the scanout depends on the host's display (QEMU's egl-headless showed
 	// Venus blobs black; Anthem's own window shows them): only the VM's launcher knows, and says so per run.
 	s->setProperty("AnathemaScanoutShown", g->scanoutShown);
+	// the working 3D side AnathemaGA turns the Metal layer on for by default (kAnaGPU3DKey, AnathemaAccel/metal_policy.h)
+	s->setProperty("AnathemaGPU3D", true);
 	if (!g->blobAt) g->blobAt = IONew(VGPU::VBlobAt, MAX_BLOBS_AT);
 	g->service = s;
 	s->registerService();

@@ -60,7 +60,10 @@ class AnathemaFB : public IOFramebuffer {
 	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
-	bool wsaaTaken;                // WindowServer's accelerated/unaccelerated state ('wsrv') is accepted (anametal set)
+	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
+	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
+	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
+	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -200,9 +203,6 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
-	// WindowServer's accelerated state only where the Metal display path exists: virtio-gpu (as AnathemaGA)
-	uint32_t anametal = 0;
-	wsaaTaken = hw.kind == kFBVirtio && PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -335,11 +335,11 @@ IODeviceMemory *AnathemaFB::getVRAMRange()
 }
 
 // What CoreDisplay asks about the mode while it sets up the display pipe ("Invalid end point size", spec 14): only
-// with anametal (wsaaTaken), only the first few calls of each kind.
+// with Metal on (metalOn()), only the first few calls of each kind.
 #define MODE_QUERY_LOG(kind, fmt, ...)                                                             \
 	do {                                                                                           \
 		static int n_;                                                                             \
-		if (wsaaTaken && n_++ < 6) FB_LOG("output %u: %s: " fmt, hw.head, kind, ##__VA_ARGS__);    \
+		if (metalOn() && n_++ < 6) FB_LOG("output %u: %s: " fmt, hw.head, kind, ##__VA_ARGS__);    \
 	} while (0)
 
 IOReturn AnathemaFB::getDisplayModes(IODisplayModeID *ids)
@@ -458,7 +458,7 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 	}
 	IOReturn r = IOFramebuffer::getAttribute(attribute, value);
 	static int n;
-	if (wsaaTaken && n++ < 24)
+	if (metalOn() && n++ < 24)
 		FB_LOG("output %u: getAttribute('%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (char)(attribute >> 24),
 		       (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
 		       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
@@ -501,15 +501,15 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		// WindowServer says whether it draws this display with the CPU (unaccelerated) or the GPU (accelerated, frames
 		// flipped in by the accelerator's display pipe), and when it moves between the two. IOFramebuffer keeps the
 		// state only when the driver accepts it; its own answer is "unsupported", which left WindowServer on the
-		// CPU path. Accepted where the Metal layer is set up (anametal); the frame still reaches the host the same
+		// CPU path. Accepted where the Metal layer is set up (metalOn); the frame still reaches the host the same
 		// way in both: the display pipe copies it into this framebuffer, which the refresh sends on.
 		static const char *const names[] = {"unaccelerated", "accelerated", "from accelerated", "to accelerated",
 		                                    "sleep", "driver open"};
 		uint32_t v = (uint32_t)value, st = v & kIOWSAA_StateMask;
-		bool take = wsaaTaken && st <= kIOWSAA_Sleep;
+		bool take = metalOn() && st <= kIOWSAA_Sleep;
 		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
 		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
-		       take ? "accepted" : "left to IOFramebuffer (anametal=0)");
+		       take ? "accepted" : "left to IOFramebuffer (Metal off)");
 		if (!take) return IOFramebuffer::setAttribute(attribute, value);
 		wsaa = v;
 		setProperty("AnathemaWSAA", (unsigned long long)v, 32);
@@ -575,7 +575,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	default: {
 		IOReturn r = IOFramebuffer::getAttributeForConnection(index, attribute, value);
 		static int n;
-		if (wsaaTaken && n++ < 24)
+		if (metalOn() && n++ < 24)
 			FB_LOG("output %u: getAttributeForConnection(%d, '%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (int)index,
 			       (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
 			       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
@@ -739,14 +739,14 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		*(IOMemoryDescriptor **)p1 = md;
 		return kIOReturnSuccess;
 	}
-	// "AnathemaFBAnnounceMode" (from AnathemaGA, anametal only): the current mode announced again as a mode-change
+	// "AnathemaFBAnnounceMode" (from AnathemaGA, Metal on only): the current mode announced again as a mode-change
 	// pair. The accelerator's display pipe becomes usable only inside a WillChange/DidChange pair it sees after it
 	// exists (gpu-cleanroom spec 07, section 1); ours finished its mode set before the accelerator started, and
 	// without WindowServer (or before it sets a mode) none follows.
 	if (name && name->isEqualTo("AnathemaFBAnnounceMode")) {
 		IOWorkLoop *wl = getWorkLoop();
-		FB_LOG("output %u: mode announce asked (anametal %d, work loop %p)", hw.head, wsaaTaken, wl);
-		if (!wsaaTaken) return kIOReturnNotPermitted;
+		FB_LOG("output %u: mode announce asked (Metal %d, work loop %p)", hw.head, metalOn(), wl);
+		if (!metalOn()) return kIOReturnNotPermitted;
 		if (!wl) return kIOReturnNotReady;
 		return wl->runAction(
 		    [](OSObject *o, void *, void *, void *, void *) -> IOReturn {
