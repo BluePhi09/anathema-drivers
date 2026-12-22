@@ -1275,11 +1275,10 @@ static int anx_ext_resolve(char *path, char *out, struct vnode **vpp, int *paren
  * a cap. In report mode a refusal is only reported ("would"): the call goes on as it did before extensions were real
  * (issue: a token anyway; consume: installed or a handle; release: 0), so report mode changes no process's behaviour. */
 static int anx_xlog_left = 600;
-/* ansb_ext_bind=1 enforces pid binding (spec/14 §3.1, §3.3). Off by default: our recompiled libsandbox passes the
- * target of the *_to_process issue calls wrongly (pid 0 or 32764 where an audit_token_t goes by value, the m27aot bridge
- * spec/07 §4 describes), so secinitd's container token would bind every app to a process that does not exist. A
- * mismatch is still logged. THIS LEAVES A SPEC CHECK OFF (binding); unsigned, edited and other-boot tokens are refused. */
-static int anx_ext_bind;
+/* pid binding (spec/14 §3.1, §3.3): a token issued for a process is refused by every other one, and none is issued for a
+ * process that does not exist. This needs m27aot to pass an audit_token_t by value (#432): without it secinitd names pid
+ * 32764 for every app's container. ansb_ext_bind=0 leaves the check out and only logs. */
+static int anx_ext_bind = 1;
 #define anx_xlog(...) do { if (__atomic_fetch_sub(&anx_xlog_left, 1, __ATOMIC_RELAXED) > 0) kprintf(__VA_ARGS__); } while (0)
 
 /* call 5: copyin 0x38 = {+0 class, +8 type, +0x10 path / name, +0x18 flags, +0x20 token buffer (0x3ff0 bytes,

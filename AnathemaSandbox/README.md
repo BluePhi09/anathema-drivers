@@ -25,7 +25,8 @@ apply. Everything is written from the security clean room's specs and public xnu
   pid binding and adds the extension to the consumer's set (shared with a fork child until one of them changes it, kept over exec), calls 7 / 80
   release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. A process holds at
   most 4096 of them and 2 MB (then call 6 is ENOMEM; "ext_full" in the eval sysctl counts it); every lookup goes
-  through an index. With
+  through an index. A token bound to a process is refused by every other one; `ansb_ext_bind=0` only logs that (for a
+  userspace translated before m27aot passed audit tokens by value). With
   `ansb_eval=0` calls 5 / 6 hand out the old placeholders.
 - `unsure` in a line says the answer may differ from Apple's kernel: filter 0xNN (a filter the evaluator does not
   compute), base (a delegation with no base profile), and the other bits in `sbeval.h`.
