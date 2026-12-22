@@ -31,6 +31,18 @@
 #define GPUCLIENT "../../src/kext/gpuclient.cpp"
 #endif
 #include GPUCLIENT
+#ifdef NVCLEAN_GPULIMIT_H
+#define LIMITS 1
+#else
+#define LIMITS 0        /* a driver from before the limits: only the parts that need none */
+#endif
+
+uid_t test_uid;
+bool test_console = true;
+int test_tasks;
+static uint64_t clientArg;          // nvc_gpuclient
+static task_t program = (task_t)2;  // who opens connections
+IOReturn IOUserClient::clientHasPrivilege(task_t, const char *) { return test_console ? kIOReturnSuccess : kIOReturnNotPrivileged; }
 
 extern "C" {
 void clientcheck_rm_init(void);
@@ -161,8 +173,14 @@ uint64_t mk_now_ns(void) { return now(); }
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
-void mk_random(void *p, size_t n) { static std::atomic<uint8_t> x{1}; for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = x++; }
-uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }
+void mk_random(void *p, size_t n)       // never the same twice: the driver tries again until a token is new
+{
+    static std::atomic<uint64_t> x{1};
+    uint64_t v[2] = { x++, 0x6e6f742072616e64ull };
+    for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = ((uint8_t *)v)[i % 16];
+}
+uint64_t mk_boot_arg(const char *name, uint64_t def) { return !strcmp(name, "nvc_gpuclient") ? clientArg : strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }
+uint64_t mk_memory_size(void) { return 32ull << 30; }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 void mk_log(const char *fmt, ...) { va_list ap; if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap); }
@@ -223,7 +241,7 @@ static void dropPort(unsigned c) { MapsLocked l; for (size_t i = maps.size(); i-
 int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
 {
     struct A { uint32_t type; IOUserClient *uc; IOReturn rc; } a = { type, nullptr, 0 };
-    onKernelStack("IOServiceOpen", [](void *p) { A *a = (A *)p; a->rc = gpu.newUserClient((task_t)2, nullptr, a->type, nullptr, &a->uc); }, &a);
+    onKernelStack("IOServiceOpen", [](void *p) { A *a = (A *)p; a->rc = gpu.newUserClient(program, nullptr, a->type, nullptr, &a->uc); }, &a);
     if (a.rc) return a.rc;
     unsigned n = clientCount++;
     if (n == 256) { fail("too many connections", __LINE__); _exit(3); }
@@ -536,7 +554,14 @@ static void limits(bool strict, bool hang)
 }
 
 static bool within(bool (*ok)(void)) { for (int i = 0; i < 2000; i++) { if (ok()) return true; usleep(1000); } return false; }
-static bool clean(void) { model_enter(); bool c = model_clean(); model_leave(); return c && !allocs; }
+static bool nothingTaken(void)
+{
+#if LIMITS
+    for (int k = 0; k < GL_KINDS; k++) if (glimit_used((GLimit)k)) return false;
+#endif
+    return !test_tasks;
+}
+static bool clean(void) { model_enter(); bool c = model_clean(); model_leave(); return c && !allocs && nothingTaken(); }
 // What the CPU can map (no AGPU_FEATURE_VRAM_MAP): system memory, which stays the program's own for as long as it maps it,
 // after BO_CLOSE, after the last binding and after the connection is closed. Video memory never, however it is asked for.
 static void mappings(int)
@@ -630,6 +655,9 @@ static void start(void)
 {
     pthread_t t;
     clientcheck_rm_init();
+#if LIMITS
+    CHECK(gpuclient_init());
+#endif
     gpu.up = true;
     pthread_create(&t, nullptr, gpuThread, nullptr);
 }
@@ -641,6 +669,294 @@ static int inChild(void (*fn)(int), int arg)
     return (int)p;
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
+
+// ---- found by reading: each of these broke the driver before 22 December 2026 --------------------------------------------
+static unsigned openVm(void)
+{
+    agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
+    unsigned c = 0;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c));
+    C = c;
+    CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
+    return c;
+}
+static uint32_t syncNew(uint32_t *h) { uint64_t zero = 0, o = 0; uint32_t rc = call(AGPU_SYNC_CREATE, &zero, 1, nullptr, 0, &o, 1); *h = (uint32_t)o; return rc; }
+static uint32_t syncEnd(uint64_t h) { return call(AGPU_SYNC_DESTROY, &h, 1, nullptr, 0); }
+static uint32_t transfer(uint32_t from, uint32_t to) { agpu_sync_transfer t = { from, to, 1, 1, 0, 0 }; return call(AGPU_SYNC_TRANSFER, nullptr, 0, &t, sizeof t); }
+static uint64_t syncValue(uint32_t h) { uint64_t v = ~0ull; call(AGPU_SYNC_QUERY, nullptr, 0, &h, 4, nullptr, 0, &v, 8); return v; }
+static uint32_t boEnd(uint64_t h) { return call(AGPU_BO_CLOSE, &h, 1, nullptr, 0); }
+static uint32_t chanEnd(uint64_t h) { return call(AGPU_CHANNEL_FREE, &h, 1, nullptr, 0); }
+static uint32_t bindAt(uint32_t h, uint64_t va, uint64_t size) { agpu_vm_bind_op o = { AGPU_VM_BIND_OP_MAP, 0, h, 0, va, 0, size }; return bindOps(&o, 1); }
+static uint32_t unbindAt(uint64_t va, uint64_t size) { agpu_vm_bind_op o = { AGPU_VM_BIND_OP_UNMAP, 0, 0, 0, va, 0, size }; return bindOps(&o, 1); }
+
+// a chain of transfers as long as a program likes: signalled at its head, and dropped unsignalled
+static void chains(int)
+{
+    enum { LEN = 5000 };
+    static uint32_t h[LEN];
+    openVm();
+    for (int pass = 0; pass < 2; pass++) {
+        for (auto &x : h) CHECK(!syncNew(&x));
+        for (int i = 0; i + 1 < LEN; i++) CHECK(!transfer(h[i], h[i + 1]));
+        if (!pass) {
+            agpu_sync_point p = { h[0], 0, 1 };
+            CHECK(!call(AGPU_SYNC_SIGNAL, nullptr, 0, &p, sizeof p));
+            CHECK(syncValue(h[LEN - 1]) == 1);
+        }
+        for (int i = LEN; i-- > 0;) CHECK(!syncEnd(h[i]));      // the head last: it alone keeps the others
+    }
+    CHECK(!IOServiceClose(C));
+}
+// objects that a ring of transfers keeps alive after their handles and the connection are gone
+static void rings(int)
+{
+    uint32_t a = 0, b = 0, c = 0;
+    openVm();
+    CHECK(!syncNew(&a) && !syncNew(&b) && !syncNew(&c));
+    transfer(a, a); transfer(a, b); transfer(b, c); transfer(c, a);
+    CHECK(!IOServiceClose(C));
+}
+// pages out of the middle of a binding when the table of bindings is full: every piece has to be known
+static void splits(int)
+{
+    const uint64_t at = 0x60000000, K4 = 4096;
+    uint32_t *none, a, b;
+    openVm();
+    a = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &none); b = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &none);
+    CHECK(a && b && !bindAt(b, at, 1 << 20));
+    for (uint32_t i = 0; i < 253; i++) CHECK(!bindAt(a, at + 0x1000000 + i * K4, K4));
+    for (uint32_t i = 0; i < 8; i++) CHECK(!unbindAt(at + (2 * i + 1) * K4, K4));
+    CHECK(!boEnd(b) && !unbindAt(at, 1 << 20));       // the model: freed under a GPU mapping
+    CHECK(!IOServiceClose(C));
+}
+// buffers mapped by one thread while another closes the connection
+static std::atomic<bool> stopMaps;
+static void *mapAll(void *c)
+{
+    for (uint32_t i = 0; !stopMaps; i++) { MapCall a = memoryFor((unsigned)(uintptr_t)c, 1 + i % 32); if (!a.rc) a.md->release(); }
+    return nullptr;
+}
+static void mapAndClose(int)
+{
+    for (int k = 0; k < 150; k++) {
+        pthread_t th[4];
+        unsigned c = openVm();
+        for (int i = 0; i < 32; i++) {
+            agpu_bo_new n = {};
+            n.info.domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = 4096;
+            CHECK(!call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n));
+        }
+        clients[c - 1]->retain();       // as IOKit does for a call
+        stopMaps = false;
+        for (auto &t : th) CHECK(!pthread_create(&t, nullptr, mapAll, (void *)(uintptr_t)c));
+        usleep(200);
+        CHECK(!IOServiceClose(c));
+        stopMaps = true;
+        for (auto &t : th) pthread_join(t, nullptr);
+        clients[c - 1]->release();
+    }
+}
+// EXEC asleep in a wait while another thread frees the channel
+static int32_t raceCh;
+static void *execWaits(void *rc) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
+static void execAndFree(int)
+{
+    uint32_t h = 0, rc = 0;
+    int32_t next = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!chanNew(&raceCh) && !syncNew(&h) && h == 1);
+    CHECK(!pthread_create(&th, nullptr, execWaits, &rc));
+    usleep(50000);
+    CHECK(!chanEnd((uint64_t)raceCh));
+    CHECK(chanEnd((uint64_t)raceCh) == (uint32_t)kIOReturnNotFound);
+    CHECK(!chanNew(&next) && next == raceCh);       // the handle is free for another one, which EXEC must not touch
+    agpu_sync_point pt = { h, 0, 1 };
+    CHECK(!call(AGPU_SYNC_SIGNAL, nullptr, 0, &pt, sizeof pt));
+    pthread_join(th, nullptr);
+    CHECK(rc == (uint32_t)kIOReturnNoDevice);
+    CHECK(!chanEnd((uint64_t)next) && !IOServiceClose(C));
+}
+// a wait of a second that times out with work still out reports every channel (nvc_clientlog): while they are being freed
+static void *waitOut(void *h) { agpu_sync_point p = { (uint32_t)(uintptr_t)h, 0, 9 }; CHECK(waitPoints(&p, 1, 1000000000ull) == (uint32_t)kIOReturnTimeout); return nullptr; }
+static void dumpAndFree(int)
+{
+    uint32_t h = 0;
+    int32_t ch[6];
+    pthread_t th[4];
+    openVm();
+    CHECK(!syncNew(&h));
+    model_hang = 1; slowRm = true;
+    for (auto &c : ch) CHECK(!chanNew(&c) && !execN((uint32_t)c, nullptr, 0, nullptr, 0, nullptr, 0));
+    for (auto &t : th) { CHECK(!pthread_create(&t, nullptr, waitOut, (void *)(uintptr_t)h)); usleep(1500); }
+    usleep(780000);         // a free takes 100 ms and more here: the first ones start before the waits end, the others after
+    for (auto &c : ch) CHECK(!chanEnd((uint64_t)c));
+    for (auto &t : th) pthread_join(t, nullptr);
+    CHECK(model_dumps == 6);        // each channel once, whoever came first
+    model_hang = 0; slowRm = false;
+    CHECK(!IOServiceClose(C));
+}
+
+#if LIMITS
+// ---- who may open it --------------------------------------------------------------------------------------------------------
+static void access(int)
+{
+    const struct { uid_t uid; bool console; uint64_t arg; bool may; } t[] = {
+        { 0, false, 0, true }, { 88, false, 0, true }, { 0, true, 1, true }, { 88, false, 1, true },
+        { 501, true, 0, false }, { 501, false, 0, false }, { 89, true, 0, false },
+        { 501, true, 1, true }, { 501, false, 1, false }, { 501, true, 2, false } };
+    for (auto &x : t) {
+        unsigned c = 0;
+        test_uid = x.uid; test_console = x.console; clientArg = x.arg;
+        int rc = IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c);
+        CHECK(rc == (x.may ? 0 : (int)kIOReturnNotPrivileged));
+        if (rc) CHECK(nothingTaken()); else CHECK(!IOServiceClose(c));
+    }
+    test_uid = 0; test_console = true; clientArg = 0;
+    // the limits a 32 GiB machine and the model's 16 GiB card get
+    const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 64 }, { 32, 256 } };
+    for (int k = 0; k < GL_KINDS; k++) { uint64_t p, all; glimit_get((GLimit)k, &p, &all); CHECK(p == want[k][0] && all == want[k][1]); }
+}
+
+// ---- the limits ---------------------------------------------------------------------------------------------------------------
+// Two programs, the first with two connections. make and end one object on connection C; cost: what it takes of the kind.
+struct Thing { const char *name; GLimit kind; uint64_t (*make)(void); void (*end)(uint64_t h); int program, total; };
+static uint32_t refusedWith;
+static uint64_t newBo(uint32_t domain, uint64_t size)
+{
+    agpu_bo_new n = {};
+    n.info.domain = domain; n.info.size = size;
+    refusedWith = call(AGPU_BO_NEW, nullptr, 0, &n, sizeof n, nullptr, 0, &n, sizeof n);
+    return refusedWith ? 0 : n.info.handle;
+}
+static void endBo(uint64_t h) { CHECK(!boEnd(h)); }
+static bool settles(uint64_t want, GLimit k) { for (int i = 0; i < 2000; i++) { if (glimit_used(k) == want) return true; usleep(1000); } return false; }
+static uint64_t bindVa;
+static uint32_t bindBo[8];              // by connection
+static void quota(const Thing &t)
+{
+    const uint64_t huge = 1ull << 50;
+    unsigned c[3];
+    std::vector<std::pair<unsigned, uint64_t>> mine, other;
+    for (int k = 0; k < GL_KINDS; k++) glimit_set((GLimit)k, huge, huge);
+    for (int i = 0; i < 3; i++) { program = (task_t)(uintptr_t)(i < 2 ? 2 : 3); c[i] = openVm(); }
+    // the first of each kind also makes the tables: not counted here
+    for (int i = 0; i < 3; i++) { C = c[i]; uint32_t *none; bindBo[C] = boNew(AGPU_BO_DOMAIN_VRAM, 4096, &none); CHECK(bindBo[C]); uint64_t h = t.make(); CHECK(h); t.end(h); }
+    settles(glimit_used(t.kind), t.kind);
+    uint64_t base = glimit_used(t.kind), one, p2;
+    C = c[2]; uint64_t h = t.make(); one = glimit_used(t.kind) - base; t.end(h); CHECK(one && settles(base, t.kind));
+    C = c[2]; CHECK(!IOServiceClose(C)); settles(glimit_used(t.kind), t.kind);
+    p2 = base - glimit_used(t.kind);        // what the second program has without any
+    program = (task_t)3; c[2] = openVm(); { uint32_t *none; bindBo[C] = boNew(AGPU_BO_DOMAIN_VRAM, 4096, &none); h = t.make(); t.end(h); } CHECK(settles(base, t.kind));
+    glimit_set(t.kind, base - p2 + (uint64_t)t.program * one, base + (uint64_t)t.total * one);
+    auto add = [&](int i, std::vector<std::pair<unsigned, uint64_t>> &v) { C = c[i]; uint64_t h = t.make(); if (h) v.push_back({ C, h }); return h != 0; };
+    auto drop = [&](std::vector<std::pair<unsigned, uint64_t>> &v) { C = v.back().first; t.end(v.back().second); v.pop_back(); };
+    auto refused = [&](int i, std::vector<std::pair<unsigned, uint64_t>> &v) {      // before RM is asked, and with nothing kept
+        int ops = model_ops; uint64_t was = glimit_used(t.kind), sys = glimit_used(GL_SYSTEM), vid = glimit_used(GL_VIDEO);
+        bool made = add(i, v);
+        return !made && refusedWith == (uint32_t)kIOReturnNoResources && model_ops == ops && glimit_used(t.kind) == was && glimit_used(GL_SYSTEM) == sys && glimit_used(GL_VIDEO) == vid;
+    };
+    // the first program up to its limit, over both of its connections
+    for (int i = 0; i < t.program; i++) CHECK(add(i & 1, mine));
+    CHECK(refused(0, mine) && refused(1, mine));
+    // the other one is not held up by that, only by the total
+    for (int i = t.program; i < t.total; i++) CHECK(add(2, other));
+    CHECK(refused(2, other) && refused(0, mine));
+    // one given back by the first goes to the second, and then the first has to wait although it is below its own limit
+    drop(mine); CHECK(settles(base + (uint64_t)(t.total - 1) * one, t.kind) && add(2, other) && refused(1, mine));
+    // a program that goes gives everything back
+    other.clear(); C = c[2]; CHECK(!IOServiceClose(C));
+    CHECK(settles(base - p2 + (uint64_t)(t.program - 1) * one, t.kind));
+    CHECK(add(0, mine) && refused(0, mine));
+    while (!mine.empty()) drop(mine);
+    CHECK(settles(base - p2, t.kind));
+    CHECK(!IOServiceClose(c[0]) && !IOServiceClose(c[1]));
+    if (fails) printf("clientcheck: that was the limit on %s\n", t.name);
+}
+static const Thing things[] = {
+    { "system memory", GL_SYSTEM, [] { return newBo(AGPU_BO_DOMAIN_GART, 300000); }, endBo, 5, 8 },
+    { "video memory", GL_VIDEO, [] { return newBo(AGPU_BO_DOMAIN_VRAM, 4096); }, endBo, 5, 8 },
+    { "large video memory", GL_VIDEO, [] { return newBo(AGPU_BO_DOMAIN_VRAM, (3 << 20) + 4096); }, endBo, 3, 5 },
+    { "channels", GL_CHANNELS, [] { int32_t ch = 0; refusedWith = chanNew(&ch); return refusedWith ? 0 : (uint64_t)ch; }, [](uint64_t h) { CHECK(!chanEnd(h)); }, 3, 5 },
+    { "channels' system memory", GL_SYSTEM, [] { int32_t ch = 0; refusedWith = chanNew(&ch); return refusedWith ? 0 : (uint64_t)ch; }, [](uint64_t h) { CHECK(!chanEnd(h)); }, 3, 5 },
+    { "sync objects", GL_SYSTEM, [] { uint32_t h = 0; refusedWith = syncNew(&h); return (uint64_t)h; }, [](uint64_t h) { CHECK(!syncEnd(h)); }, 20, 30 },
+    { "page tables", GL_VIDEO, [] { uint64_t va = bindVa += 4 << 20; refusedWith = bindAt(bindBo[C], va, 4096); return refusedWith ? 0 : va; }, [](uint64_t va) { CHECK(!unbindAt(va, 4096)); }, 20, 30 },
+    { "sparse ranges", GL_VIDEO, [] { uint64_t va = bindVa += 16 << 20; agpu_vm_bind_op o = { AGPU_VM_BIND_OP_MAP, AGPU_VM_BIND_SPARSE, 0, 0, va, 0, 8 << 20 }; refusedWith = bindOps(&o, 1); return refusedWith ? 0 : va; },
+      [](uint64_t va) { agpu_vm_bind_op o = { AGPU_VM_BIND_OP_UNMAP, AGPU_VM_BIND_SPARSE, 0, 0, va, 0, 8 << 20 }; CHECK(!bindOps(&o, 1)); }, 6, 9 },
+};
+static void quotas(int i) { bindVa = 0x100000000ull; quota(things[i]); program = (task_t)2; }
+// connections, and what is left of the limits' edges
+static void edges(int)
+{
+    const uint64_t huge = 1ull << 50, K4 = 4096, M = 1 << 20;
+    unsigned c[8], n = 0, x;
+    uint32_t *cpu, h = 0;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c[0]));
+    glimit_set(GL_CLIENTS, 3, 5);
+    for (n = 1; n < 3; n++) CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c[n]));
+    int ops = model_ops;
+    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &x) == (int)kIOReturnNoResources && model_ops == ops);
+    program = (task_t)3;
+    for (; n < 5; n++) CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c[n]));
+    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &x) == (int)kIOReturnNoResources);
+    CHECK(!IOServiceClose(c[0]) && !IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c[0]));
+    while (n-- > 0) CHECK(!IOServiceClose(c[n]));
+    program = (task_t)2;
+    CHECK(within(nothingTaken));
+
+    // "allocate, map, close" does not get round the limit on system memory: the pages are still the program's
+    openVm();
+    CHECK((h = boNew(AGPU_BO_DOMAIN_GART, M, &cpu)) && cpu && !IOConnectUnmapMemory64(C, h, 1, (uint64_t)cpu) && !boEnd(h));
+    uint64_t base = glimit_used(GL_SYSTEM);
+    glimit_set(GL_SYSTEM, base + 4 * (M + K4), huge);
+    for (int i = 0; i < 4; i++) CHECK((h = boNew(AGPU_BO_DOMAIN_GART, M, &cpu)) && cpu && !boEnd(h));
+    usleep(150000);
+    CHECK(!newBo(AGPU_BO_DOMAIN_GART, M) && refusedWith == (uint32_t)kIOReturnNoResources && glimit_used(GL_SYSTEM) == base + 4 * (M + K4));
+    closeOnly(C);           // nor does closing the connection and opening another, while the mappings are there
+    unsigned old = C;
+    openVm();
+    CHECK(!newBo(AGPU_BO_DOMAIN_GART, M) && refusedWith == (uint32_t)kIOReturnNoResources);
+    dropPort(old);
+    CHECK(settles(glimit_used(GL_SYSTEM), GL_SYSTEM) && within([] { uint64_t h = newBo(AGPU_BO_DOMAIN_GART, M); return h && !boEnd(h); }));
+
+    // video memory full: a buffer that may be in system memory goes there, one that may not is refused
+    glimit_set(GL_SYSTEM, huge, huge);
+    glimit_set(GL_VIDEO, glimit_used(GL_VIDEO) + 65536, huge);
+    CHECK((h = (uint32_t)newBo(AGPU_BO_DOMAIN_VRAM, K4)) && !newBo(AGPU_BO_DOMAIN_VRAM, K4));
+    agpu_bo_new b = {};
+    b.info.domain = AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART; b.info.size = K4;
+    CHECK(!call(AGPU_BO_NEW, nullptr, 0, &b, sizeof b, nullptr, 0, &b, sizeof b) && (b.info.domain & 6) == AGPU_BO_DOMAIN_GART);
+    glimit_set(GL_VIDEO, huge, huge);
+
+    // a hole that would need more than is left: refused, and the binding is as it was
+    CHECK(!bindAt(h, VA, K4) && !unbindAt(VA, K4));
+    h = (uint32_t)newBo(AGPU_BO_DOMAIN_VRAM, M);
+    CHECK(h && !bindAt(h, VA, M));
+    base = glimit_used(GL_SYSTEM);
+    glimit_set(GL_SYSTEM, base, huge);
+    CHECK(unbindAt(VA + K4, K4) == (uint32_t)kIOReturnNoResources && glimit_used(GL_SYSTEM) == base);
+    CHECK(bindAt(h, VA + K4, K4) == (uint32_t)kIOReturnExclusiveAccess);
+    CHECK(!unbindAt(VA, K4) && !unbindAt(VA + K4, M));          // from the end there is no second piece
+    glimit_set(GL_SYSTEM, huge, huge);
+
+    // transfers: 64 from one object, none that leads back, none behind more than 1024 objects
+    uint32_t s[70], from = 0;
+    CHECK(!syncNew(&from));
+    for (auto &y : s) CHECK(!syncNew(&y));
+    for (int i = 0; i < 64; i++) CHECK(!transfer(from, s[i]));
+    CHECK(transfer(from, s[64]) == (uint32_t)kIOReturnNoResources);
+    CHECK(transfer(s[3], s[3]) == (uint32_t)kIOReturnNoResources && transfer(s[3], from) == (uint32_t)kIOReturnNoResources);
+    CHECK(!transfer(s[3], s[65]) && transfer(s[65], from) == (uint32_t)kIOReturnNoResources && !transfer(s[4], s[65]));
+    agpu_sync_point p = { from, 0, 1 };
+    CHECK(!call(AGPU_SYNC_SIGNAL, nullptr, 0, &p, sizeof p) && syncValue(s[63]) == 1 && syncValue(s[65]) == 1 && !syncValue(s[64]));
+    uint32_t tail = 0, next = 0;
+    int len = 0;
+    CHECK(!syncNew(&tail));
+    for (; len < 3000 && !syncNew(&next) && !transfer(next, tail); len++) tail = next;
+    CHECK(len == 1024);
+    CHECK(!IOServiceClose(C));
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -667,8 +983,8 @@ int main(int argc, char **argv)
         return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
     }
     int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", *av[] = { a0, a1, a2, nullptr };
-        smoke_main(3, av);
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", *av[] = { a0, a1, a2, a3, nullptr };
+        smoke_main(4, av);
         CHECK(model_interrupts > 200);
         sh[1] = smokeSteps; sh[2] = (int)least.load();
     }, 0);
@@ -676,12 +992,28 @@ int main(int argc, char **argv)
     int hang = inChild([](int) { limits(true, true); }, 0);
     int maps_ = inChild(mappings, 0);
     int ask = inChild(twoAsk, 0);
+    static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
+        { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 },
+        { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
+#if LIMITS
+        { "who may open", access, 0 }, { "the limits' edges", edges, 0 },
+        { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
+        { "limit 6", quotas, 6 }, { "limit 7", quotas, 7 },
+#endif
+    };
+    int part[32], np = 0;
+    if (const char *only = getenv("PART")) {        // one of them alone
+        for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
+        return 2;
+    }
+    for (auto &p : parts) part[np++] = inChild(p.fn, p.arg);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
     if (result(lim)) { printf("clientcheck: the limits part failed\n"); bad++; }
     if (result(hang)) { printf("clientcheck: the hung GPU part failed\n"); bad++; }
     if (result(maps_)) { printf("clientcheck: the mappings part failed\n"); bad++; }
     if (result(ask)) { printf("clientcheck: the class list part failed\n"); bad++; }
+    for (int k = 0; k < np; k++) if (result(part[k])) { printf("clientcheck: failed: %s\n", parts[k].name); bad++; }
     if (result(probe)) { printf("clientcheck: the short run failed\n"); bad++; }
     // RM refuses its first call, its second, ...: nothing may break or be left over
     if (!bad) for (n = 1; n <= shared[0]; n += 8) {

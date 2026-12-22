@@ -5,6 +5,11 @@
 // owns the sync objects (gpusync.cpp) and the CPU mappings; the RM work is behind accel.h.
 //
 // Locks: one per connection (tables), none device-wide on the submit path. Waits never hold a connection's lock.
+// Order: a channel's lock, the connection's, pollLock, then gpusync.cpp's and gpulimit.cpp's.
+//
+// Handles: IOKit runs a program's calls side by side, so any object can lose its handle in the middle of another call that uses
+// it. What a call keeps after it lets go of the connection's lock it holds: sync objects by reference, channels by Chan::users,
+// buffers' pages by the descriptor's reference. Everything else about them is done under that lock.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
@@ -18,6 +23,7 @@
 #include <mach/mach_time.h>
 #include "kext.h"
 #include "gpusync.h"
+#include "gpulimit.h"
 #include "surffence.h"
 #include "scantwin.h"
 #include "../accel.h"
@@ -27,6 +33,28 @@ static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 
 
 static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wait per frame (AnathemaNouveau's)
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
+
+// What one object costs the kernel besides its pages, RM's own objects for it included: an estimate that errs upwards. It is what
+// keeps small objects from being free of charge.
+static const uint64_t kObjectCost = 4096;
+
+struct Cost { uint64_t system, video; };
+static bool takeCost(GAccount *a, Cost c)
+{
+    if (!glimit_take(a, GL_SYSTEM, c.system)) return false;
+    if (glimit_take(a, GL_VIDEO, c.video)) return true;
+    glimit_give(a, GL_SYSTEM, c.system);
+    return false;
+}
+static void giveCost(GAccount *a, Cost c) { glimit_give(a, GL_SYSTEM, c.system); glimit_give(a, GL_VIDEO, c.video); }
+// A range of addresses. RM reserves its page tables in video memory when the range is made (gvaspaceAlloc): for every 2 MiB of it
+// 4 KiB of small pages' entries and 256 bytes of big pages', and up to three levels above. A sparse range has none for its middle.
+static Cost rangeCost(uint64_t va, uint64_t size, bool sparse)
+{
+    uint64_t n = ((va + size - 1) >> 21) - (va >> 21) + 1;
+    if (sparse && n > 2) n = 2;
+    return { kObjectCost, n * 8192 + 3 * 4096 };
+}
 
 static bool clientLog(void) { static int on = -1; if (on < 0) on = mk_boot_arg("nvc_clientlog", 0) != 0; return on; }
 // nvc_worklog=S: every S seconds, for each channel with news, whose it is and how much of its work the card has finished.
@@ -54,6 +82,8 @@ static IOReturn toIOReturn(int e)
 // work is out it also wakes every 2 ms on its own, which bounds a wakeup lost between its check and its sleep (the
 // event comes from the interrupt thread, which may not take this lock) and covers a GPU that never interrupts.
 struct Chan {
+    uint32_t users;             // EXEC calls that hold it (the connection's lock)
+    volatile bool gone;         // CHANNEL_FREE took its handle: the last EXEC that holds it frees it
     nvc_accel_chan *nv;
     GFenceCtx *fence;
     uint64_t submitted;     // last completion value pushed
@@ -70,6 +100,9 @@ struct Chan {
 
 static IOLock *pollLock;
 static Chan *liveChans;
+struct Bo;
+static Bo *leftBos;             // freed, but a program still has their pages mapped (boFree)
+static bool reapBos(void);
 static bool pollRunning;
 static int pollEvent;
 static uint32_t chanIds;
@@ -106,9 +139,10 @@ static void pollThread(void *)
             else untold = true;
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
-        if (busy) {
+        bool left = reapBos();
+        if (busy || left) {
             uint64_t deadline;
-            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else if (untold && workLog()) {
             IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
@@ -123,8 +157,6 @@ static void pollNotify(void) { if (pollLock) IOLockWakeup(pollLock, &pollEvent, 
 
 static bool pollInit(void)
 {
-    if (!pollLock) pollLock = IOLockAlloc();
-    if (!pollLock) return false;
     nvc_accel_set_notify(pollNotify);
     IOLockLock(pollLock);
     bool start = !pollRunning;
@@ -178,13 +210,49 @@ struct Bo {
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
     bool closed;
+    GAccount *account;
+    Cost cost;                      // taken from it
+    int refs;                       // the descriptor's when nobody has it mapped
+    Bo *next;                       // leftBos
 };
 
+static void boGone(Bo *b)
+{
+    if (b->buf) { b->buf->complete(); b->buf->release(); }
+    giveCost(b->account, b->cost);
+    IOFree(b, sizeof(*b));
+}
+
+static bool boMapped(Bo *b) { return b->buf && b->buf->getRetainCount() > b->refs; }
+
+// Nothing but the caller reaches b any more. Its pages stay wired for as long as the program has them mapped, so for that long
+// they also stay in the account: else "allocate, map, close" would get round every limit.
 static void boFree(nvc_accel_conn *conn, Bo *b)
 {
     nvc_accel_bo_free(conn, b->nv);
-    if (b->buf) { b->buf->complete(); b->buf->release(); }
-    IOFree(b, sizeof(*b));
+    b->nv = nullptr;
+    if (!boMapped(b)) { boGone(b); return; }
+    IOLockLock(pollLock);
+    b->next = leftBos;
+    leftBos = b;
+    IOLockWakeup(pollLock, &pollEvent, false);
+    IOLockUnlock(pollLock);
+}
+
+// On the completion thread, which holds pollLock: frees those that nobody maps any more. Is anything left?
+static bool reapBos(void)
+{
+    static uint64_t next;
+    const uint64_t now = mk_now_ns();
+    if (!leftBos || now < next) return leftBos != nullptr;      // this thread wakes every 2 ms while work is out
+    next = now + 50000000;
+    for (Bo **pp = &leftBos; *pp;) {
+        Bo *b = *pp;
+        if (boMapped(b)) { pp = &b->next; continue; }
+        *pp = b->next;
+        boGone(b);
+    }
+    return leftBos != nullptr;
 }
 
 struct Bind { uint64_t va, size, boOffset; Bo *bo; uint32_t kind; };
@@ -193,13 +261,13 @@ template <typename T> struct Table {
     T **v = nullptr;
     uint32_t cap = 0;
     T *get(uint64_t h) const { return h && h <= cap ? v[h - 1] : nullptr; }
-    uint32_t put(T *p)
+    uint32_t put(T *p, GAccount *a)
     {
         for (uint32_t i = 0; i < cap; i++) if (!v[i]) { v[i] = p; return i + 1; }
         uint32_t ncap = cap ? cap * 2 : 64;
-        if (ncap > kHandlesMax) return 0;
+        if (ncap > kHandlesMax || !glimit_take(a, GL_SYSTEM, (ncap - cap) * sizeof(T *))) return 0;
         T **n = IONew(T *, ncap);
-        if (!n) return 0;
+        if (!n) { glimit_give(a, GL_SYSTEM, (ncap - cap) * sizeof(T *)); return 0; }
         bzero(n, ncap * sizeof(T *));
         if (v) { memcpy(n, v, cap * sizeof(T *)); IODelete(v, T *, cap); }
         v = n;
@@ -209,7 +277,7 @@ template <typename T> struct Table {
         return h;
     }
     T *take(uint64_t h) { T *p = get(h); if (p) v[h - 1] = nullptr; return p; }
-    void destroy() { if (v) IODelete(v, T *, cap); v = nullptr; cap = 0; }
+    void destroy(GAccount *a) { if (v) { IODelete(v, T *, cap); glimit_give(a, GL_SYSTEM, cap * sizeof(T *)); } v = nullptr; cap = 0; }
 };
 
 // The syncs a call names, up to kSyncMax of them: on the heap, as everything here that grows with a count. The kernel
@@ -243,17 +311,21 @@ static IOLock *clientsLock;
 class NVCleanGPUClient;
 static NVCleanGPUClient *openClients;
 
+static bool limitsKnown(void);
+
 class NVCleanGPUClient : public IOUserClient {
     OSDeclareDefaultStructors(NVCleanGPUClient)
     task_t task;
     IOLock *lock;
     nvc_accel_conn *conn;
+    GAccount *account;              // the program's
     bool vmReady;
     Table<GSync> syncs;
     Table<Bo> bos;
     Table<Chan> chans;
     Bind *binds;
     uint32_t nbinds, bindCap;
+    Cost sparse;                    // of its sparse ranges, which go with the VA space
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
@@ -261,6 +333,8 @@ class NVCleanGPUClient : public IOUserClient {
     bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
+    GSync *newSync(uint64_t initial);
+    bool growBinds(void);
     IOReturn dispatch(uint32_t sel, IOExternalMethodArguments *a);
     IOReturn dispatchLarge(uint32_t sel, IOExternalMethodArguments *a);
     IOReturn getParam(uint64_t p, uint64_t *v);
@@ -279,6 +353,8 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
+    void chanDrop(Chan *c);
+    IOReturn execOn(Chan *c, const agpu_exec *e);
     void chanDestroy(Chan *c);
     static void dump(Chan *c, const char *why) { if (!c->dumped) { c->dumped = true; nvc_accel_chan_dump(c->nv, why); } }
     IOReturn exec(const agpu_exec *e);
@@ -287,6 +363,7 @@ class NVCleanGPUClient : public IOUserClient {
     void teardown();
 
 public:
+    bool overLimit() const { return lock && limitsKnown() && !account; }
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
     IOReturn clientClose() override;
     void free() override;
@@ -296,16 +373,47 @@ public:
 };
 OSDefineMetaClassAndStructors(NVCleanGPUClient, IOUserClient)
 
-// Root, WindowServer's user (88) and the console user's tasks, as AnathemaVirtGPU decides it.
+// The locks of everything here. From the driver's start, before the service can be found, and so from one thread only: two
+// programs may open at once.
+static bool ready;
+bool gpuclient_init(void)
+{
+    if (!pollLock) pollLock = IOLockAlloc();
+    return ready = pollLock && gsync_init() && sfr_init() && glimit_init();
+}
+
+// The limits, from the machine and the card, at the first connection that can ask RM. Video memory is RM's heap: what is left
+// of it above the total is for the driver and RM (the screen, channels' own state). Counts: RM's own memory for a channel or a
+// connection is in no account, so their number is what bounds it.
+static bool limitsKnown(void) { uint64_t program, total; glimit_get(GL_CLIENTS, &program, &total); return total != 0; }
+static bool setLimits(nvc_accel_conn *conn)
+{
+    uint64_t heap = 0, ram = mk_memory_size();
+    if (conn && nvc_accel_heap_size(conn, &heap)) return false;
+    glimit_set(GL_SYSTEM, ram / 4, ram / 2);
+    glimit_set(GL_VIDEO, heap / 4 * 3, heap / 8 * 7);
+    glimit_set(GL_CHANNELS, 16, 64);
+    glimit_set(GL_CLIENTS, 32, 256);
+    mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels 16 / 64, connections 32 / 256",
+           (unsigned long long)(ram >> 22), (unsigned long long)(ram >> 21), (unsigned long long)(heap / 4 * 3 >> 20), (unsigned long long)(heap / 8 * 7 >> 20));
+    return true;
+}
+
+// Root and WindowServer's user (88). nvc_gpuclient=1, for tests: also every program of a user who is logged in at the machine.
+static bool mayOpen(task_t task)
+{
+    uid_t uid = kauth_cred_getuid(kauth_cred_get());
+    if (uid == 0 || uid == 88) return true;
+    return mk_boot_arg("nvc_gpuclient", 0) == 1 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+}
+
 IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                                    IOUserClient **handler)
 {
     if (type != AGPU_CLIENT_TYPE) return IOService::newUserClient(owningTask, securityID, type, properties, handler);
-    if (!up || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
-    uid_t uid = kauth_cred_getuid(kauth_cred_get());
-    if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess)
-        return kIOReturnNotPrivileged;
-    if (!gsync_init() || !sfr_init() || !pollInit()) return kIOReturnNoMemory;
+    if (!up || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
+    if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
+    if (!pollInit()) return kIOReturnNoMemory;
     if (!clientsLock) {
         IOLock *l = IOLockAlloc();
         if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
@@ -313,7 +421,11 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     }
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
-    if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) { c->release(); return kIOReturnError; }
+    if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
+        IOReturn rc = c->overLimit() ? kIOReturnNoResources : kIOReturnError;
+        c->release();
+        return rc;
+    }
     if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnError; }
     *handler = c;
     return kIOReturnSuccess;
@@ -327,8 +439,16 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     lock = IOLockAlloc();
     if (!lock) return false;
     sfrOwner = sfr_owner_new();
+    // the account before RM is asked for anything; the first connection of all, which finds the limits, is the exception
+    bool first = !limitsKnown();
+    if (first) {
+        if (!nvc_accel_mock() && nvc_accel_open(&conn) != AGPU_OK) return false;
+        if (!setLimits(conn)) return false;
+    }
+    account = glimit_open(owningTask);
+    if (!account) return false;
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
-    if (nvc_accel_open(&conn) != AGPU_OK) return false;
+    if (!first && nvc_accel_open(&conn) != AGPU_OK) return false;
     IOLockLock(clientsLock);
     nextClient = openClients;
     openClients = this;
@@ -375,7 +495,7 @@ IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_poi
     // nvc_clientlog: a program waited a second and more for work that is still out
     if (rc == kIOReturnTimeout && clientLog() && w->timeout_ns >= 1000000000ull) {
         IOLockLock(lock);       // keeps every channel in the table alive
-        for (uint32_t i = 0; i < chans.cap; i++)
+        for (uint32_t i = 0; i < chans.cap; i++)    // CHANNEL_FREE takes one out of it first and frees it later
             if (Chan *c = chans.get(i + 1); c && nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "a wait timed out");
         IOLockUnlock(lock);
     }
@@ -414,9 +534,20 @@ IOReturn NVCleanGPUClient::syncTransfer(const agpu_sync_transfer *t)
     IOLockUnlock(lock);
     uint64_t dp = t->dst_point ? t->dst_point : 1, sp = t->src_point ? t->src_point : 1;
     if (!t->dst_point) gsync_reset(dst);        // a binary destination takes the new payload alone
-    gsync_transfer(dst, dp, src, sp);
+    IOReturn rc = gsync_transfer(dst, dp, src, sp);
     gsync_unref(src); gsync_unref(dst);
-    return kIOReturnSuccess;
+    return rc;
+}
+
+// A sync object lives on in transfers, surface fences and other programs after its handle is gone: its cost is given back with
+// its last reference. What else hangs on it is bounded: kGSyncTransfersMax.
+static void syncFreed(void *a) { glimit_give((GAccount *)a, GL_SYSTEM, kObjectCost); }
+GSync *NVCleanGPUClient::newSync(uint64_t initial)
+{
+    if (!glimit_take(account, GL_SYSTEM, kObjectCost)) return nullptr;
+    GSync *s = gsync_create(initial, syncFreed, account);
+    if (!s) syncFreed(account);
+    return s;
 }
 
 IOReturn NVCleanGPUClient::syncExport(uint64_t h, agpu_token *out)
@@ -433,9 +564,9 @@ IOReturn NVCleanGPUClient::syncImport(const agpu_token *t, uint64_t *h)
     GSync *s = gsync_import(t->bytes);
     if (!s) return kIOReturnNotFound;
     IOLockLock(lock);
-    uint32_t n = syncs.put(s);
+    uint32_t n = syncs.put(s, account);
     IOLockUnlock(lock);
-    if (!n) { gsync_unref(s); return kIOReturnNoMemory; }
+    if (!n) { gsync_unref(s); return kIOReturnNoResources; }
     *h = n;
     return kIOReturnSuccess;
 }
@@ -466,19 +597,30 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     b = (Bo *)IOMallocZero(sizeof(Bo));
     if (!b) return kIOReturnNoMemory;
     b->size = size; b->tileMode = i->tile_mode; b->tileFlags = i->tile_flags;
+    b->account = account;
+    if (!glimit_take(account, GL_SYSTEM, kObjectCost)) { IOFree(b, sizeof(*b)); return kIOReturnNoResources; }
+    b->cost.system = kObjectCost;
     if ((i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE)) == AGPU_BO_DOMAIN_VRAM) {
         // VRAM first, as nouveau's VRAM|GART: system memory only when VRAM is full
-        e = nvc_accel_bo_vram(conn, size, align, kind, &b->nv);
+        const uint64_t takes = nvc_accel_vram_takes(size);
+        e = glimit_take(account, GL_VIDEO, takes) ? AGPU_OK : AGPU_ENOSPC;
+        if (!e) {
+            b->cost.video = takes;
+            if ((e = nvc_accel_bo_vram(conn, size, align, kind, &b->nv))) { glimit_give(account, GL_VIDEO, takes); b->cost.video = 0; }
+        }
         b->domain = AGPU_BO_DOMAIN_VRAM;
         if (e == AGPU_ENOSPC && (i->domain & AGPU_BO_DOMAIN_GART)) e = AGPU_ENOSPC + 100;   // fall through below
     } else {
         e = AGPU_ENOSPC + 100;
     }
+    if (e == AGPU_ENOSPC + 100 && !glimit_take(account, GL_SYSTEM, size)) e = AGPU_ENOSPC;
     if (e == AGPU_ENOSPC + 100) {
+        b->cost.system += size;
         // System memory: wired pages of our own, described to RM page by page; the same pages are the CPU view
         b->buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                      kIODirectionInOut | kIOMemoryKernelUserShared, size, 0xFFFFFFFFFFFFF000ULL);
         e = AGPU_ENOMEM;
+        b->refs = b->buf ? b->buf->getRetainCount() : 0;
         if (b->buf && b->buf->prepare() == kIOReturnSuccess) {
             uint64_t n = size / 4096, *pages = IONew(uint64_t, n);
             if (pages) {
@@ -490,17 +632,13 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
         }
         b->domain = AGPU_BO_DOMAIN_GART;
     }
-    if (e) {
-        if (b->buf) { b->buf->complete(); b->buf->release(); }
-        IOFree(b, sizeof(*b));
-        return toIOReturn(e);
-    }
+    if (e) { boGone(b); return toIOReturn(e); }
     uint32_t domain = b->domain;
     bool map = b->buf != nullptr;
     IOLockLock(lock);
-    uint32_t h = bos.put(b);
+    uint32_t h = bos.put(b, account);
     IOLockUnlock(lock);             // from here another thread of the program can close it
-    if (!h) { boFree(conn, b); return kIOReturnNoMemory; }
+    if (!h) { boFree(conn, b); return kIOReturnNoResources; }
     i->handle = h;
     i->domain = domain | (i->domain & (AGPU_BO_DOMAIN_MAPPABLE | AGPU_BO_DOMAIN_NO_SHARE));
     i->size = size;
@@ -538,6 +676,7 @@ IOReturn NVCleanGPUClient::boClose(uint64_t h)
 IOReturn NVCleanGPUClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     IOLockLock(lock);
+    if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }      // not among the active calls that teardown waits for
     Bo *b = bos.get(type);
     IOMemoryDescriptor *md = b ? b->buf : nullptr;
     if (md) md->retain();
@@ -552,6 +691,17 @@ IOReturn NVCleanGPUClient::clientMemoryForType(UInt32 type, IOOptionBits *option
 // ---- VM_BIND ---------------------------------------------------------------------------------------------------------
 // Bindings are kept so that unmaps of part of one work (RM maps whole ranges: the rest is mapped again), overlaps are
 // refused, and a closed BO is freed by its last unmap.
+bool NVCleanGPUClient::growBinds(void)
+{
+    uint32_t ncap = bindCap ? bindCap * 2 : 256;
+    Bind *n = IONew(Bind, ncap);
+    if (!n) return false;
+    if (binds) { memcpy(n, binds, nbinds * sizeof(Bind)); IODelete(binds, Bind, bindCap); }
+    binds = n;
+    bindCap = ncap;
+    return true;
+}
+
 IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
 {
     uint64_t end = va + size;
@@ -559,14 +709,29 @@ IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
         Bind b = binds[i];
         uint64_t bend = b.va + b.size;
         if (bend <= va || b.va >= end) { i++; continue; }
+        // What is left of it on either side is mapped again. Room and cost of both first: a piece that is mapped but not
+        // recorded would let the GPU reach the buffer after it is freed.
+        const Bind part[2] = { { b.va, va - b.va, b.boOffset, b.bo, b.kind }, { end, bend - end, b.boOffset + (end - b.va), b.bo, b.kind } };
+        const bool want[2] = { b.va < va, bend > end };
+        if (want[0] && want[1] && nbinds == bindCap && !growBinds()) return kIOReturnNoMemory;
+        const Cost whole = rangeCost(b.va, b.size, false);
+        Cost need = { 0, 0 }, more = { 0, 0 };
+        for (uint32_t k = 0; k < 2; k++) if (want[k]) { Cost c = rangeCost(part[k].va, part[k].size, false); need.system += c.system; need.video += c.video; }
+        if (need.system > whole.system) more.system = need.system - whole.system;
+        if (need.video > whole.video) more.video = need.video - whole.video;
+        if (!takeCost(account, more)) return kIOReturnNoResources;
         int e = nvc_accel_unmap(conn, b.va, b.size);
-        if (e) return toIOReturn(e);
+        if (e) { giveCost(account, more); return toIOReturn(e); }
         binds[i] = binds[--nbinds];
-        // what is left of it on either side is mapped again
-        if (b.va < va && !nvc_accel_map(conn, b.bo->nv, b.boOffset, b.va, va - b.va, b.kind) && nbinds < bindCap)
-            binds[nbinds++] = { b.va, va - b.va, b.boOffset, b.bo, b.kind }, b.bo->binds++;
-        if (bend > end && !nvc_accel_map(conn, b.bo->nv, b.boOffset + (end - b.va), end, bend - end, b.kind) && nbinds < bindCap)
-            binds[nbinds++] = { end, bend - end, b.boOffset + (end - b.va), b.bo, b.kind }, b.bo->binds++;
+        Cost back = { whole.system + more.system, whole.video + more.video };
+        for (uint32_t k = 0; k < 2; k++) {
+            if (!want[k] || nvc_accel_map(conn, b.bo->nv, part[k].boOffset, part[k].va, part[k].size, b.kind)) continue;
+            Cost c = rangeCost(part[k].va, part[k].size, false);
+            binds[nbinds++] = part[k];
+            b.bo->binds++;
+            back.system -= c.system; back.video -= c.video;
+        }
+        giveCost(account, back);
         if (!--b.bo->binds && b.bo->closed) boFree(conn, b.bo);
     }
     return kIOReturnSuccess;
@@ -577,27 +742,31 @@ IOReturn NVCleanGPUClient::bindOne(const agpu_vm_bind_op *op)
     if ((op->addr | op->range | op->bo_offset) & 4095 || !op->range || op->addr + op->range < op->addr) return kIOReturnBadArgument;
     if (op->op == AGPU_VM_BIND_OP_UNMAP) {
         IOReturn rc = unmapRange(op->addr, op->range);
-        if (!rc && (op->flags & AGPU_VM_BIND_SPARSE)) rc = toIOReturn(nvc_accel_sparse(conn, op->addr, op->range, 0));
+        if (!rc && (op->flags & AGPU_VM_BIND_SPARSE) && !(rc = toIOReturn(nvc_accel_sparse(conn, op->addr, op->range, 0)))) {
+            Cost c = rangeCost(op->addr, op->range, true);
+            sparse.system -= c.system; sparse.video -= c.video;
+            giveCost(account, c);
+        }
         return rc;
     }
     if (op->op != AGPU_VM_BIND_OP_MAP) return kIOReturnBadArgument;
-    if (op->flags & AGPU_VM_BIND_SPARSE) return toIOReturn(nvc_accel_sparse(conn, op->addr, op->range, 1));
+    const Cost cost = rangeCost(op->addr, op->range, op->flags & AGPU_VM_BIND_SPARSE);
+    if (op->flags & AGPU_VM_BIND_SPARSE) {
+        if (!takeCost(account, cost)) return kIOReturnNoResources;
+        int e = nvc_accel_sparse(conn, op->addr, op->range, 1);
+        if (e) giveCost(account, cost); else { sparse.system += cost.system; sparse.video += cost.video; }
+        return toIOReturn(e);
+    }
     Bo *b = bos.get(op->handle);
     if (!b) return kIOReturnNotFound;
     if (op->bo_offset + op->range > b->size || op->bo_offset + op->range < op->bo_offset) return kIOReturnBadArgument;
     for (uint32_t i = 0; i < nbinds; i++)
         if (binds[i].va < op->addr + op->range && op->addr < binds[i].va + binds[i].size) return kIOReturnExclusiveAccess;
-    if (nbinds + 2 > bindCap) {         // +2: an unmap in the middle of a binding makes two
-        uint32_t ncap = bindCap ? bindCap * 2 : 256;
-        Bind *n = IONew(Bind, ncap);
-        if (!n) return kIOReturnNoMemory;
-        if (binds) { memcpy(n, binds, nbinds * sizeof(Bind)); IODelete(binds, Bind, bindCap); }
-        binds = n;
-        bindCap = ncap;
-    }
+    if (nbinds == bindCap && !growBinds()) return kIOReturnNoMemory;
+    if (!takeCost(account, cost)) return kIOReturnNoResources;
     uint32_t kind = op->flags & AGPU_VM_BIND_KIND_MASK;
     int e = nvc_accel_map(conn, b->nv, op->bo_offset, op->addr, op->range, kind);
-    if (e) return toIOReturn(e);
+    if (e) { giveCost(account, cost); return toIOReturn(e); }
     binds[nbinds++] = { op->addr, op->range, op->bo_offset, b, kind };
     b->binds++;
     return kIOReturnSuccess;
@@ -718,14 +887,18 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
 }
 
 // ---- channels and EXEC -------------------------------------------------------------------------------------------------
+static void chanCostBack(GAccount *a) { glimit_give(a, GL_SYSTEM, NVC_ACCEL_CHAN_SYSTEM + kObjectCost); glimit_give(a, GL_CHANNELS, 1); }
+
 IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
 {
     uint32_t classes[8], subch[8], n = a->nr_subchan;
     if (!vmReady) return kIOReturnNotReady;
     if (n > 8) return kIOReturnBadArgument;
     for (uint32_t i = 0; i < n; i++) { classes[i] = a->subchan[i].grclass; subch[i] = a->subchan[i].handle; }
+    if (!glimit_take(account, GL_CHANNELS, 1)) return kIOReturnNoResources;
+    if (!glimit_take(account, GL_SYSTEM, NVC_ACCEL_CHAN_SYSTEM + kObjectCost)) { glimit_give(account, GL_CHANNELS, 1); return kIOReturnNoResources; }
     Chan *c = (Chan *)IOMallocZero(sizeof(Chan));
-    if (!c) return kIOReturnNoMemory;
+    if (!c) { chanCostBack(account); return kIOReturnNoMemory; }
     c->lock = IOLockAlloc();
     c->fence = gsync_fence_ctx_create();
     IOLockLock(lock);           // a channel's block is mapped in the connection's VA space, as VM_BIND maps buffers
@@ -735,13 +908,14 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
         if (c->fence) gsync_fence_ctx_destroy(c->fence);
         if (c->lock) IOLockFree(c->lock);
         IOFree(c, sizeof(*c));
+        chanCostBack(account);
         return toIOReturn(e);
     }
+    pollAdd(c);                 // before it has a handle: from there on another thread can free it
     IOLockLock(lock);
-    uint32_t h = chans.put(c);
+    uint32_t h = chans.put(c, account);
     IOLockUnlock(lock);
-    if (!h) { chanDestroy(c); return kIOReturnNoMemory; }
-    pollAdd(c);
+    if (!h) { chanDestroy(c); return kIOReturnNoResources; }
     a->channel = (int32_t)h;
     return kIOReturnSuccess;
 }
@@ -764,30 +938,50 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     gsync_fence_ctx_destroy(c->fence);
     IOLockFree(c->lock);
     IOFree(c, sizeof(*c));
+    chanCostBack(account);
 }
 
 IOReturn NVCleanGPUClient::chanFree(uint64_t h)
 {
     IOLockLock(lock);
     Chan *c = chans.take(h);
+    bool now = c && !c->users;
+    if (c) c->gone = true;
     IOLockUnlock(lock);
     if (!c) return kIOReturnNotFound;
-    chanDestroy(c);
+    if (now) chanDestroy(c);    // else another thread is in EXEC on it, maybe asleep in a wait: chanDrop frees it
     return kIOReturnSuccess;
+}
+
+// the end of an EXEC's hold on its channel
+void NVCleanGPUClient::chanDrop(Chan *c)
+{
+    IOLockLock(lock);
+    bool last = !--c->users && c->gone;
+    IOLockUnlock(lock);
+    if (last) chanDestroy(c);
 }
 
 IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
 {
     if (e->push_count > kPushMax || e->wait_count > kSyncMax || e->sig_count > kSyncMax) return kIOReturnBadArgument;
+    IOReturn rc;
+    IOLockLock(lock);
+    Chan *c = chans.get(e->channel);
+    if (c) c->users++;
+    IOLockUnlock(lock);         // another thread's CHANNEL_FREE leaves it to chanDrop
+    if (!c) return kIOReturnNotFound;
+    rc = execOn(c, e);
+    chanDrop(c);
+    return rc;
+}
+
+IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
+{
     SyncRefs wait, sig;
     agpu_exec_push *push = nullptr;
     IOReturn rc = kIOReturnSuccess;
     uint64_t seq = 0;
-
-    IOLockLock(lock);
-    Chan *c = chans.get(e->channel);
-    IOLockUnlock(lock);         // a channel is freed only by CHANNEL_FREE or close, never during this call (active)
-    if (!c) return kIOReturnNotFound;
     if (c->lost || nvc_accel_chan_error(c->nv)) return kIOReturnNoDevice;
     if (e->push_count) {
         push = IONew(agpu_exec_push, e->push_count);
@@ -805,11 +999,12 @@ IOReturn NVCleanGPUClient::exec(const agpu_exec *e)
     const uint64_t t0 = mk_now_ns();
     if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
     const uint64_t t1 = mk_now_ns();
+    if (!rc && c->gone) rc = kIOReturnNoDevice;
     if (!rc) {
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the kernel's completion entry
         while (!rc && nvc_accel_chan_room(c->nv) < e->push_count + 2) {
-            if (nvc_accel_chan_error(c->nv) || closing) rc = kIOReturnNoDevice;
+            if (nvc_accel_chan_error(c->nv) || closing || c->gone) rc = kIOReturnNoDevice;
             else IOSleep(1);
         }
         if (!rc) {
@@ -868,12 +1063,12 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         return toIOReturn(nvc_accel_zcull_info(conn, (agpu_zcull_info *)sout));
     case AGPU_SYNC_CREATE: {
         if (nin != 1 || nout != 1) return kIOReturnBadArgument;
-        GSync *s = gsync_create(in[0]);
-        if (!s) return kIOReturnNoMemory;
+        GSync *s = newSync(in[0]);
+        if (!s) return kIOReturnNoResources;
         IOLockLock(lock);
-        uint32_t h = syncs.put(s);
+        uint32_t h = syncs.put(s, account);
         IOLockUnlock(lock);
-        if (!h) { gsync_unref(s); return kIOReturnNoMemory; }
+        if (!h) { gsync_unref(s); return kIOReturnNoResources; }
         out[0] = h;
         return kIOReturnSuccess;
     }
@@ -1047,12 +1242,14 @@ void NVCleanGPUClient::teardown()
     while (nbinds) {
         Bind b = binds[--nbinds];
         nvc_accel_unmap(conn, b.va, b.size);
+        giveCost(account, rangeCost(b.va, b.size, false));
         if (!--b.bo->binds && b.bo->closed) boFree(conn, b.bo);
     }
     for (uint32_t i = 0; i < bos.cap; i++) if (Bo *b = bos.take(i + 1)) boFree(conn, b);
     sfr_drop_owner(sfrOwner);
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { nvc_accel_close(conn); conn = nullptr; }
+    if (account) giveCost(account, sparse);
     if (clientLog()) mk_log("client: closed");
 }
 
@@ -1066,8 +1263,9 @@ IOReturn NVCleanGPUClient::clientClose()
 void NVCleanGPUClient::free()
 {
     if (lock && !closing) teardown();
-    chans.destroy(); bos.destroy(); syncs.destroy();
+    chans.destroy(account); bos.destroy(account); syncs.destroy(account);
     if (binds) IODelete(binds, Bind, bindCap);
+    if (account) glimit_close(account);
     if (lock) IOLockFree(lock);
     if (task) task_deallocate(task);
     IOUserClient::free();

@@ -141,11 +141,15 @@ public:
     virtual IOReturn clientClose() { return kIOReturnUnsupported; }
     virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return kIOReturnUnsupported; }
     virtual IOReturn clientMemoryForType(UInt32, IOOptionBits *, IOMemoryDescriptor **) { return kIOReturnUnsupported; }
-    static IOReturn clientHasPrivilege(task_t, const char *) { return kIOReturnSuccess; }
+    static IOReturn clientHasPrivilege(task_t, const char *);
 };
-static inline void task_reference(task_t) {}
-static inline void task_deallocate(task_t) {}
+/* who calls (clientcheck.cpp sets it), and how many references on tasks are out */
+extern uid_t test_uid;
+extern bool test_console;
+extern int test_tasks;
+static inline void task_reference(task_t) { __atomic_add_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
+static inline void task_deallocate(task_t) { __atomic_sub_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
 static inline int kauth_cred_get(void) { return 0; }
-static inline uid_t kauth_cred_getuid(int) { return 0; }
+static inline uid_t kauth_cred_getuid(int) { return test_uid; }
 static inline int proc_selfpid(void) { return 1; }
 static inline void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "check"); }

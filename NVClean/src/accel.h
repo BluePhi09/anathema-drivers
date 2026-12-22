@@ -53,6 +53,8 @@ int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kernel_addr, uint64_t kernel_s
 /* Memory. VRAM: RM allocates it. System memory: the user client supplies wired pages (its own buffer, an IOSurface's
  * or a user range) as a list of physical addresses, and RM describes them (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR). */
 int nvc_accel_bo_vram(nvc_accel_conn *c, uint64_t size, uint64_t align, uint32_t kind, nvc_accel_bo **out);
+uint64_t nvc_accel_vram_takes(uint64_t size);  /* what RM takes of video memory for that size: whole pages of its own */
+int nvc_accel_heap_size(nvc_accel_conn *c, uint64_t *bytes);   /* video memory RM hands out, used or not */
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out);
 /* the lit surface (kms.c), for the kernel's own connection only: a duplicate of the display's memory object */
 int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size);
@@ -69,6 +71,7 @@ int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on);
 /* Channels: a GPFIFO channel on a runlist with the engine objects asked for; the kernel writes GPFIFO entries for
  * EXEC and a semaphore release after them. push returns the completion value that release writes; completed reads
  * the last value the GPU wrote. */
+#define NVC_ACCEL_CHAN_SYSTEM 0x11000  /* system memory of a channel: its block and its error notifier */
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subchannels,
                          uint32_t n, nvc_accel_chan **out);
 void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch);

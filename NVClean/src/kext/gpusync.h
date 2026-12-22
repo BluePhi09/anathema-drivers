@@ -16,7 +16,8 @@ struct GFenceCtx;       // one source of fences (a channel, or a VM bind queue)
 
 bool gsync_init(void);
 
-GSync *gsync_create(uint64_t initial);
+// freed(arg) runs when the last reference is gone, under this module's lock: for whoever counts the memory.
+GSync *gsync_create(uint64_t initial, void (*freed)(void *) = nullptr, void *arg = nullptr);
 void gsync_ref(GSync *s);
 void gsync_unref(GSync *s);
 
@@ -30,8 +31,10 @@ void gsync_reset(GSync *s);
 uint64_t gsync_submitted(GSync *s);
 void gsync_note_submitted(GSync *s, uint64_t value);
 
-// When src reaches src_point, dst goes to dst_point (at once if it already has).
-void gsync_transfer(GSync *dst, uint64_t dst_point, GSync *src, uint64_t src_point);
+// When src reaches src_point, dst goes to dst_point (at once if it already has). kIOReturnNoResources: src has
+// kGSyncTransfersMax of them pending already, or dst leads back to src (an object to itself included).
+enum { kGSyncTransfersMax = 64 };
+IOReturn gsync_transfer(GSync *dst, uint64_t dst_point, GSync *src, uint64_t src_point);
 
 // Fences. A context counts what its producer has submitted (gsync_fence_next) and completed
 // (gsync_fence_complete, from the driver's completion interrupt or worker). Points bound to a sequence number are

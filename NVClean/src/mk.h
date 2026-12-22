@@ -74,6 +74,7 @@ int mk_thread_start(mk_thread_fn *fn, void *arg);   /* detached kernel thread; 0
 uint64_t mk_thread_id(void);
 uint32_t mk_cpu_number(void);
 uint32_t mk_cpu_count(void);
+uint64_t mk_memory_size(void);          /* the machine's, in bytes */
 /* The kernel stack is 16 KiB and NVIDIA's calls nest deeply. mark fills the unused part of this thread's stack with a
  * pattern; low returns how many bytes never got used since (0: marked by another thread, or not at all). */
 void mk_stack_mark(void);

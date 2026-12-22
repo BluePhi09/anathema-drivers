@@ -325,11 +325,12 @@ void NVCleanGPU::thread(void *arg)
         ok = nvc_gpu_start(&g->desc, progress, g) == 0;
         if (!ok) persist_result("failed");
     }
+    const bool clients = ok && gpuclient_init();
     g->up = ok;
     if (ok) {
         g->setProperty("NVCleanGPUUp", true);
         // user space finds the GPU interface by this property (AnathemaGPU.h): only when RM can take its clients
-        if (nvc_accel_ready() || nvc_accel_mock()) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
+        if (clients && (nvc_accel_ready() || nvc_accel_mock())) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
         g->registerService();
     }
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));

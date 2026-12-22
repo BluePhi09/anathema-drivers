@@ -341,6 +341,13 @@ uint32_t mk_cpu_count(void)
     return n;
 }
 
+uint64_t mk_memory_size(void)
+{
+    uint64_t v = 0;
+    size_t len = sizeof(v);
+    return sysctlbyname("hw.memsize", &v, &len, nullptr, 0) == 0 ? v : 0;
+}
+
 mk_mutex *mk_mutex_alloc(void) { return (mk_mutex *)lck_mtx_alloc_init(grp, LCK_ATTR_NULL); }
 void mk_mutex_free(mk_mutex *m) { if (m) lck_mtx_free((lck_mtx_t *)m, grp); }
 void mk_mutex_lock(mk_mutex *m) { lck_mtx_lock((lck_mtx_t *)m); }
