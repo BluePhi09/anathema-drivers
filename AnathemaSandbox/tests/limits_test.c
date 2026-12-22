@@ -7,7 +7,27 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "../sbeval.h"
+static size_t ws_now, ws_most; /* words */
+static pthread_mutex_t ws_m = PTHREAD_MUTEX_INITIALIZER, ws_l[2] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER };
+static uint32_t *anx_ws_alloc(uint32_t n) {
+    pthread_mutex_lock(&ws_m);
+    if ((ws_now += n) > ws_most) ws_most = ws_now;
+    pthread_mutex_unlock(&ws_m);
+    uint32_t *p = malloc(4 * (size_t)n);
+    memset(p, 0xa5, 4 * (size_t)n); /* what it holds before does not matter */
+    return p;
+}
+static void anx_ws_free(uint32_t *p, uint32_t n) {
+    pthread_mutex_lock(&ws_m);
+    ws_now -= n;
+    pthread_mutex_unlock(&ws_m);
+    free(p);
+}
+#define anx_ws_lock(i) pthread_mutex_lock(&ws_l[i])
+#define anx_ws_unlock(i) pthread_mutex_unlock(&ws_l[i])
+#include "../rews.h"
 
 static double now(void) {
     struct timespec t;
@@ -59,6 +79,32 @@ static void ask(const uint8_t *b, uint32_t len, int spent, const char *what) {
     assert(e == (spent ? 12 : 0) && !!(r.unsure & ANX_UNSURE_WORK) == spent);
 }
 
+/* the regex "^/a*$"-like program after `pad` bytes of string instructions nothing reaches: N + states grow with pad */
+static uint8_t *padded(uint32_t pad, uint32_t slen, uint32_t *n) {
+    uint32_t N = 6 + 3 * pad + 5;
+    uint8_t *r = blob(N, n), *s = r + 6;
+    r = realloc(r, *n + 64), s = r + 6, memset(s + N, 'x', 64), *n += 64;
+    s[0] = 0x02, s[1] = '/', s[2] = 0x0a, p16(s + 3, 6 + 3 * pad), s[5] = 0x49; /* '/', to the end; (FAIL) */
+    for (uint32_t i = 0; i < pad; i++) s[6 + 3 * i] = (uint8_t)(slen << 2);
+    s += 6 + 3 * pad;
+    s[0] = 0x1d, s[1] = s[2] = 'a', s[3] = 0x29, s[4] = 0x49; /* [a]*, end of subject, then */
+    return r;
+}
+struct job { struct anx_sbp *p; char s[40]; int want, bad; };
+static void *questions(void *v) {
+    struct job *j = v;
+    for (int i = 0; i < 40; i++) {
+        struct anx_rews ws = { 0 };
+        struct anx_sbq q = { 0 };
+        struct anx_sbr r;
+        q.path = j->s, q.plen = (uint32_t)strlen(j->s), q.vtype = 1;
+        q.ws = &ws, q.ws_get = anx_ws_get, q.ws_put = anx_ws_put;
+        j->bad |= anx_sb_check(0, j->p, &q, &r) != j->want || r.err != j->want;
+        anx_ws_end(&ws);
+    }
+    return 0;
+}
+
 int main(void) {
     struct anx_sbp p;
     struct anx_sbp_why w = { 0, 0 };
@@ -103,6 +149,40 @@ int main(void) {
         /* a few indexes of the same blob are fine */
         b = profile(8, 1, 1, 1, 0, r, n, &len);
         assert(!anx_sbp_parse(&p, b, len, &w));
+        free(b), free(r);
+    }
+    /* regexes that would ask for megabytes: strings that share their text */
+    {
+        uint8_t *r = padded(21000, 60, &n);
+        assert(anx_re_valid(r, n, &st) && st > 1200000);
+        uint8_t *b = profile(1, 1, 1, 1, 0, r, n, &len);
+        assert(anx_sbp_parse(&p, b, len, &w) == ANX_SB_EINVAL && !strcmp(w.msg, "regex with too many states"));
+        free(b), free(r);
+    }
+    /* many questions at once: small regexes in their own buffer, large ones in the shared ones, right answers in both */
+    for (int big = 0; big < 2; big++) {
+        uint32_t pad = big ? 1000 : 20;
+        uint8_t *r = padded(pad, 60, &n);
+        r[6 + 6 + 3 * pad + 4] = 0x15; /* accept 1 */
+        n -= 64, r = realloc(r, n + 1 + 64), memset(r + n, 'x', 65), n += 65, p16(r + 4, 6 + 3 * pad + 6);
+        assert(anx_re_valid(r, n, &st));
+        uint8_t *b = profile(1, 200, 1, 1, 0, r, n, &len);
+        assert(!anx_sbp_parse(&p, b, len, &w) && (p.re_ws > ANX_WS_KEEP) == big);
+        for (uint32_t i = 0; i < 199; i++) b[((ANX_SB_HDR + 2 + 2 * ANX_SB_OPS + 7) & ~7u) + 8 * i + 6] = 199, b[((ANX_SB_HDR + 2 + 2 * ANX_SB_OPS + 7) & ~7u) + 8 * i + 7] = 0;
+        ws_most = ws_now;
+        size_t before = ws_now;
+        enum { T = 24 };
+        pthread_t t[T];
+        static struct job j[T];
+        for (int i = 0; i < T; i++) {
+            j[i] = (struct job){ &p, "/", 0, 0 };
+            memset(j[i].s + 1, 'a', (size_t)i);
+            pthread_create(&t[i], 0, questions, &j[i]);
+        }
+        for (int i = 0; i < T; i++) pthread_join(t[i], 0), assert(!j[i].bad);
+        printf("%s regexes: %u words each, %d threads held at most %zu\n", big ? "large" : "small", p.re_ws, T, ws_most - before);
+        assert(ws_most - before <= (big ? 2 * 2 * (size_t)p.re_ws + p.re_ws * 2 : T * 2 * (size_t)p.re_ws));
+        assert(big ? ws_now > before : ws_now == before); /* the shared ones stay */
         free(b), free(r);
     }
     /* a question's steps (ANX_SB_WORK): 60000 filters that each cost as much as they can */

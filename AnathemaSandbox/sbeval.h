@@ -98,6 +98,12 @@ static inline int anx_sb_spend(uint32_t *work, uint32_t n) {
     return 1;
 }
 
+/* one question's regex workspace (rews.h) */
+struct anx_rews {
+    uint32_t *p, n; /* its own buffer */
+    uint32_t big;   /* the shared one it holds, + 1 */
+};
+
 /* one question */
 struct anx_sbq {
     int op;
@@ -116,7 +122,11 @@ struct anx_sbq {
     uint8_t target_rel;
     /* anything else about the subject or the process: 1 match, 0 no match, -1 not known (then: no match, logged) */
     int (*filter)(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t arg, uint32_t *unsure);
-    /* the regex matcher's workspace: at least the profiles' re_ws u32s (too small: deny with ENOMEM, as R.3) */
+    /* the regex matcher's workspace: from ws_get(ws, words) for each match, given back with ws_put (rews.h), or, with no
+     * ws, re_ws of re_wsn u32s. None or too small: deny with ENOMEM, as R.3 */
+    struct anx_rews *ws;
+    uint32_t *(*ws_get)(struct anx_rews *ws, uint32_t need);
+    void (*ws_put)(struct anx_rews *ws);
     uint32_t *re_ws;
     uint32_t re_wsn;
     uint32_t *work; /* the steps left for this question; anx_sb_check brings its own when NULL */
@@ -277,7 +287,10 @@ static inline uint32_t anx_re_states(const uint8_t *r) {
     return st;
 }
 
-/* the u32 workspace anx_re_exec needs for a blob with N instruction bytes and `states` thread states */
+/* The u32 workspace anx_re_exec needs for a blob with N instruction bytes and `states` thread states. Strings may share
+ * their text, so 64 KB of program could ask for 11 MB: a regex over ANX_RE_WS_MAX (1 MB, about 64K states; the
+ * system's profiles stay under a hundredth of it) is refused when the profile is loaded. */
+#define ANX_RE_WS_MAX 0x40000u
 static inline uint32_t anx_re_ws_need(uint32_t N, uint32_t states) { return 2 * N + 2 * states; }
 
 static inline int anx_re_class(const uint8_t *c, unsigned k, uint8_t b) {
@@ -489,6 +502,7 @@ static inline int anx_sbp_parse(struct anx_sbp *p, const uint8_t *b, uint32_t le
         if (n > rework) ANX_BAD("too many regex bytes", o); /* only blobs that share bytes get here */
         rework -= n;
         if (!anx_re_valid(z, n, &st)) ANX_BAD("invalid regex", o);
+        if (anx_re_ws_need(anx_le16(z + 4), st) > ANX_RE_WS_MAX) ANX_BAD("regex with too many states", o);
         if (anx_re_ws_need(anx_le16(z + 4), st) > p->re_ws) p->re_ws = anx_re_ws_need(anx_le16(z + 4), st);
     }
     const uint32_t tabs[4] = { p->t_vars, p->t_state, p->t_en, p->t_test };
@@ -731,7 +745,14 @@ static inline int anx_sb_string_filter(const struct anx_sbp *p, const struct anx
     if (rx) {
         const uint8_t *re = arg < p->nregex ? anx_sbp_obj(p, anx_le16(p->b + p->t_regex + 2 * arg), &l) : 0;
         if (!re) return ANX_FERR(1); /* checked at load */
-        int m = anx_re_exec(re, s, n, q->re_ws, q->re_wsn, q->work);
+        int m;
+        if (q->ws) {
+            uint32_t need = anx_sb_spend(q->work, 1 + anx_le16(re + 4) / 4u) ? anx_re_ws_need(anx_le16(re + 4), anx_re_states(re)) : 0;
+            uint32_t *ws = need ? q->ws_get(q->ws, need) : 0;
+            m = ws ? anx_re_exec(re, s, n, ws, need, q->work) : need ? ANX_RE_NOMEM : ANX_RE_WORK;
+            if (ws) q->ws_put(q->ws);
+        } else
+            m = anx_re_exec(re, s, n, q->re_ws, q->re_wsn, q->work);
         if (m == ANX_RE_WORK) *unsure |= ANX_UNSURE_WORK;
         return m < 0 ? ANX_FERR(12) : m;
     }

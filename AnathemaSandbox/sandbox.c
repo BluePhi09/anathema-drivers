@@ -69,6 +69,7 @@ extern task_t proc_task(struct proc *p);
 extern char *IOTaskGetEntitlement(task_t task, const char *entitlement);
 extern void kfree_data_external(void *ptr, vm_size_t size);
 extern void *IOMallocZeroData_external(vm_size_t size);
+extern void *IOMallocData_external(vm_size_t size);
 extern void IOFreeData(void *ptr, vm_size_t size);
 extern uint64_t mach_absolute_time(void);
 extern int printf(const char *, ...);
@@ -206,6 +207,13 @@ static int anx_hook(int slot, const char *name, const char *desc, const uint64_t
 #include "procs.h"
 static struct anx_procs anx_P;
 static lck_mtx_t *anx_Pl;
+static lck_mtx_t *anx_Wl[2];
+#define anx_ws_alloc(n) IOMallocData_external((n) * 4ul)
+#define anx_ws_free(p, n) IOFreeData(p, (n) * 4ul)
+#define anx_ws_lock(i) lck_mtx_lock(anx_Wl[i])
+#define anx_ws_unlock(i) lck_mtx_unlock(anx_Wl[i])
+#include "rews.h"
+_Static_assert(sizeof anx_Wl / sizeof anx_Wl[0] == ANX_WS_BIG, "a lock per shared workspace");
 
 static void anx_sys_note(int call, uint64_t sub, const char *what, const char *args, int e, const char *ans);
 static int anx_profile_container(struct proc *p, user_addr_t upath, uint64_t len, int new);
@@ -265,7 +273,8 @@ struct anx_cx {
     int name_id;
     const char *iclass; /* issue / consume checks: the extension class asked for (0x18), else NULL */
     const char *ent;  /* the entitlement %entitlement-load named last (0x1e) */
-    uint32_t *re_ws, re_wsn, *work; /* the question's (struct anx_sbq) */
+    struct anx_rews *ws; /* the question's (struct anx_sbq) */
+    uint32_t *work;
 };
 #define ANX_PATH_MAX 1024
 #define ANX_DPATH_MAX (3 * ANX_PATH_MAX) /* a folded path: NFD may be longer than its input */
@@ -298,7 +307,7 @@ static uint32_t anx_fold(char *s, uint32_t n, char *out) {
 static int anx_cx_str(const struct anx_cx *cx, const struct anx_sbp *p, int rx, uint16_t arg, const char *s, uint32_t n,
                       uint32_t *unsure) {
     struct anx_sbq q = { 0 };
-    q.re_ws = cx->re_ws, q.re_wsn = cx->re_wsn, q.work = cx->work;
+    q.ws = cx->ws, q.ws_get = anx_ws_get, q.ws_put = anx_ws_put, q.work = cx->work;
     return anx_sb_string_filter(p, &q, rx, arg, s, n, 5, unsure);
 }
 
@@ -574,20 +583,18 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
                       const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
-    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0, 0, 0, 0 };
+    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0, 0, 0 };
     struct anx_sbr r;
-    uint32_t need = 0, work = ANX_SB_WORK;
-    for (const struct anx_sbp *b = &f->sbp; b; b = b->base)
-        if (b->re_ws > need) need = b->re_ws;
+    struct anx_rews ws = { 0 };
+    uint32_t work = ANX_SB_WORK;
     q->filter = anx_cx_filter;
     q->cx = &cx;
-    q->re_ws = need ? IOMallocZeroData_external(need * 4) : 0;
+    q->ws = &ws, q->ws_get = anx_ws_get, q->ws_put = anx_ws_put; /* no memory: a regex denies with ENOMEM, as the kernel's */
     q->work = &work;
-    q->re_wsn = q->re_ws ? need : 0; /* none: a regex denies with ENOMEM, as the kernel's matcher out of memory */
-    cx.re_ws = q->re_ws, cx.re_wsn = q->re_wsn, cx.work = &work;
+    cx.ws = &ws, cx.work = &work;
     anx_inc(evals);
     int d = anx_sb_check(0, &f->sbp, q, &r);
-    if (q->re_ws) IOFreeData(q->re_ws, need * 4);
+    anx_ws_end(&ws);
     if (!d) return 0;
     int enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
@@ -843,8 +850,8 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
     }
     anx_inc(profiles);
     const char *base = anx_sbp_base_name(&f->sbp);
-    printf("AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex, flags 0x%x%s%s%s\n", f->hash, len,
-           f->sbp.nodes, f->sbp.nregex, f->sbp.flags, base ? ", base " : "", base ? base : "",
+    printf("AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex (workspace %u), flags 0x%x%s%s%s\n", f->hash, len,
+           f->sbp.nodes, f->sbp.nregex, f->sbp.re_ws, f->sbp.flags, base ? ", base " : "", base ? base : "",
            base ? " (not available: no built-in profiles yet; its delegations deny, unsure base)" : "");
     return f;
 }
@@ -1913,6 +1920,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     read_random(anx_ext_key, sizeof anx_ext_key);
     lck_grp_t *g = lck_grp_alloc_init("AnathemaSandbox", LCK_GRP_ATTR_NULL);
     anx_Pl = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
+    for (int i = 0; i < ANX_WS_BIG; i++) anx_Wl[i] = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
     anx_lock = lck_spin_alloc_init(g, LCK_ATTR_NULL);
 #ifdef ANX_SBX_REAL_AMFI
     e = amfi_register_mac_policy();

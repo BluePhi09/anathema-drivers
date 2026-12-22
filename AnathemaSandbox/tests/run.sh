@@ -11,6 +11,6 @@ if ! ${CC:-cc} $san -o "$T/probe" "$T/probe.c" 2>/dev/null; then
   san=
 fi
 for t in unimpl_test calls_test procs_test sbeval_test ext_test limits_test; do
-  ${CC:-cc} -Wall -Werror $san -o "$T/$t" "$H/$t.c"
+  ${CC:-cc} -Wall -Werror $san -pthread -o "$T/$t" "$H/$t.c"
   "$T/$t"
 done
