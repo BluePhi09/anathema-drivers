@@ -13,8 +13,8 @@ no accelerator yet.
 
 ## Status
 
-**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). A channel, copies and a
-compute program have run on it in one boot, by the driver's own test (`nvc_gputest=1`).** See
+**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). Both of the driver's own
+GPU tests have passed on it, one boot each: channels, copies, a compute program, a 3D clear, a full ring and recovery from a fault.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 On Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test passed ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)).
 
@@ -24,7 +24,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channel, copy and compute: one boot, by the driver's own test; GPU user client: never run |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: never run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
@@ -32,7 +32,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 **No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
 release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
-starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card; the backend under it has, once, in the driver's own test (build a5ccea33a663).
+starts on one RTX 5060 Ti in a VM. Turing's user client has never run on a Turing card; the backend under it has, in the driver's own tests (builds a5ccea33a663 and 0115a4f4c01d).
 That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
 have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
@@ -64,7 +64,7 @@ limits, and have the faults listed below: **none of them may be handed out**). T
 - It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
   address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can
   break its own channel and its own fences, and the fences it shared with others.
-- Data another program left in video memory: RM clears it when it is freed. Seen on a GB206; on Turing `nvc_gputest=3` looks.
+- Data another program left in video memory: RM clears it when it is freed. Seen on a GB206, and on a GTX 1650 (0 of 16777216 words left, `nvc_gputest=3`).
 
 It used to map video memory into programs, as a range of BAR1. Such a mapping outlives its buffer, and the range then shows the
 next buffer, maybe another program's:
@@ -243,7 +243,8 @@ word are written below the steps. The GPU gets 5 s for each piece of work. A ste
 stays allocated until the restart. If the PC went down in the test, the next boot with `nvc_gputest=1` says `SKIPPED`, marks the step as `DIED`
 and does not run it; `nvc_gputest=2` does.
 
-**The second test** (`nvc_gputest=3`) writes the same file, by the same rules. This one is from the host model too, so its times and speeds mean nothing:
+**The second test** (`nvc_gputest=3`) writes the same file, by the same rules. This one is from the host model too, so its times and speeds mean nothing. On the GTX 1650
+(build `0115a4f4c01d`, with the fault step) it passed 11 of 11: clear 889 us, ring full at 512, two channels 87 us, copies 2571/2570/2573 MB/s, 100 rounds +0 KiB, Xid 31 in 2146 us:
 
 ```
 nvclean GPU test (nvc_gputest=3)  build 0123456789ab  2026-12-21 18:00:00 UTC

@@ -15,10 +15,13 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 | `adcb408f3ee3` | `ee655af` | desktop, 20 December |
 | `01723934c806` | `2e0c968`, `agent/nvclean-turing` | desktop, lit at 7.9 s; the test PC's normal build since. Linked again without the `lifs` shim: lit at 7.805 s |
 | `a5ccea33a663` | `1be76ca`, this branch | desktop, and **the first GPU work on a Turing card**: `nvc_gputest=1` passed 9 of 9 steps, 21 December (below) |
+| `a5ccea33a663`, linked without the IOHIDFamily override | the same | desktop, lit at 7.644 s, 21 December; keyboard and mouse work, also after unplugging them and plugging them in again |
+| `0115a4f4c01d`, linked without the IOHIDFamily override | `884a5a2`, this branch | desktop, and **the second GPU test with the fault step passed 11 of 11**, 21 December (below) |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
-**A channel, a semaphore, copies and a compute program have run on the GTX 1650, each with its data checked, in one boot.** 3D, tiled copies, a full ring, several
-channels, the user client and the fault path have not run on a Turing card.
+**On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
+a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **The user client (what programs use) has not run on a
+Turing card**, and neither has 3D beyond a clear.
 
 ## This branch: the first GPU work on Turing (21 December 2026)
 
@@ -68,13 +71,33 @@ Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, 
 but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
 
 Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only when m1guelkx has said yes and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
-`com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU.
+`com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU. **That boot has passed: no collection has the
+override from now on.**
 
-### Prepared, not yet on the card
+### On the card, 21 December 2026 (22 December UTC): the relink and the second GPU test
+
+Both collections are linked without the IOHIDFamily override. m1guelkx booted each once.
+
+- `a5ccea33a663`: desktop, lit at 7.644 s, keyboard and mouse work, also after replugging.
+- `0115a4f4c01d` with `nvc_gputest=3 nvc_gputest_fault=1`: `RESULT PASS  11 of 11 steps`.
+
+| Step | Result on the GTX 1650 |
+|---|---|
+| 3D clear | right, 889 us |
+| Full ring | full at 512 |
+| Two channels | 87 us |
+| Large copies | 2571 MB/s in, 2570 inside video memory, 2573 out |
+| First test again | 100 rounds, video memory +0 KiB |
+| Fault | Xid 31 in 2146 us, a new channel works |
+| Not empty | new video memory 0, freed and taken again 0 of 16777216 words: **RM cleared what was freed**, so nothing was left for the next program |
+
+`f139e9364ada`, the build before with the same GPU test, was not booted and need not be. The GPU test does not go through the user client.
+
+### How those two builds were tested before their boots
 
 **1. The kext that passed (`a5ccea33a663`), linked without the IOHIDFamily override.** Same kext, 45 bytes of the collection differ, the same three unresolved AMFI symbols as
 before. QEMU, two boots: login screen, the keyboard types and erases, a USB tablet moves the pointer. A relative USB mouse did not move the pointer, and it did not in the
-control boot with the override either, so that is not the relink, but **a normal mouse is not proven without the override**. IOHIDFamily asks the loader's AMFI stand-in for each
+control boot with the override either, so that is not the relink; on the card a normal mouse works. IOHIDFamily asks the loader's AMFI stand-in for each
 program's entitlements; whether the loader on the real stick answers as the one in the test copy does is not known.
 
 **2. The second GPU test, build `f139e9364ada`** (README, "The GPU test"): `nvc_gputest=3`, and `nvc_gputest_fault=1` with it for the fault step. `4` runs it again after a boot
@@ -113,13 +136,10 @@ held while EXEC uses it, and three more faults found by reading. The GPU test in
 | without the override | `46ada2fc0f3133a16ccfa949e0a66c88b443306e5b4377007c87a2998f280007` | if the relink (1.) passes on the card |
 | with it | `5b4d9bab96c39475944200c3f96a12fe69c8e2cc8b4ffc736d644125197cc5a9` | if it does not |
 
-**Boots, decided by m1guelkx on 21 December 2026:** the relink (1.) first, then the second GPU test with the fault step (2.); it is not run without the fault step first. If the relink
-passes, no later build has the IOHIDFamily override.
-
 Known gaps: nothing is kept back for WindowServer within the totals; RM's own memory for a channel or a connection is only bounded by their number; class numbers and page kinds
 go to RM as the program gave them. `tools/build_smoke.sh` makes `agpu-smoke` for macOS and needs `ld64.lld`.
 
-Next steps: those boots, then the user client on the card with `tools/agpu-smoke.c` as root (`--race` last, where a panic does no harm).
+Next step: the user client on the card with `tools/agpu-smoke.c` as root (`--race` last, where a panic does no harm).
 
 ## The display, in detail
 
