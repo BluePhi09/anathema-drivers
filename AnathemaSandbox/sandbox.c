@@ -21,8 +21,9 @@
  * rename, exec, truncate) and call 2's queries (mach-lookup, preferences, notifications: the daemons that own them
  * ask) ask the process's profile. THIS TIGHTENS CHECKS, but by default only in words: REPORT-ONLY, a denial is logged
  * ("would deny", sysctl security.mac.sandbox.denies) and allowed. Boot args: ansb_enforce=1 returns the denials
- * (ansb_enforce_proc=NAME: only for processes of that name); ansb_eval=0 turns the evaluator off (the behaviour before
- * it). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
+ * (ansb_enforce_proc=NAME: only for processes of that name); programs that test their own sandbox and exit without it
+ * (siriactionsd, calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
+ * ansb_eval=0 turns the evaluator off (the behaviour before it). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
  * logging stubs for (hooks.h; each returns 0, what the kernel computes when no policy has the hook) and the five
  * functions Quarantine imports (real signatures, spec/05 Q1/Q2; the responsibility label carries Quarantine's
@@ -219,7 +220,10 @@ static int anx_streq0(const char *a, const char *b) {
     while (*a && *a == *b) a++, b++;
     return *a == *b;
 }
-static int anx_enforcing(const char *who) { return anx_enforce && (!anx_enforce_proc[0] || anx_streq0(who, anx_enforce_proc)); }
+static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test their own sandbox stay in report mode */
+static int anx_enforcing(const char *who) {
+    return (anx_enforce && (!anx_enforce_proc[0] || anx_streq0(who, anx_enforce_proc))) || (anx_enforce_self && anx_self_checker(who));
+}
 
 /* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL */
 static struct anx_prof *anx_prof_get(struct proc *p, struct anx_ctr **ctr) {
@@ -670,8 +674,31 @@ static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
     if (!e && tcnp) e = anx_file(dst, tvp ? 2 : 1, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, anx_vtype(vp));
     return e;
 }
+/* A posix_spawn "Sandbox" policy attribute. launchd passes one when it starts an app extension (26C62: 1104 bytes,
+ * +0x00 u32 0, +0x04 u32 its length, +0x08 u32 the profile name's length, +0x0c u32 a second length, the name from
+ * +0x10: "application", or "plugin" for Spotlight index extensions). spec/14 §4 says an exec's profile can come from
+ * it, but not its layout nor what "application" / "plugin" make the kernel do: nothing is applied from it here
+ * (clean/QUESTIONS.md Q-SB1), it is only logged, once per executable. */
+static void anx_spawn_attr_note(struct vnode *vp, const void *attr, size_t attrlen) {
+    const uint8_t *b = attr;
+    uint32_t nl = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
+    char path[160], args[72], name[24];
+    int pl = sizeof path;
+    if (vn_getpath(vp, path, &pl)) anx_strlcpy(path, "?", sizeof path);
+    const char *base = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '/') base = c + 1;
+    size_t i = 0;
+    for (; i < nl && i + 1 < sizeof name && 0x10 + i < attrlen && b[0x10 + i] >= 0x20 && b[0x10 + i] < 0x7f; i++) name[i] = (char)b[0x10 + i];
+    name[i] = 0;
+    size_t at = anx_strlcpy(args, i ? name : "?", sizeof args);
+    at = anx_cat(args, sizeof args, at, " for ");
+    anx_cat(args, sizeof args, at, base);
+    anx_note(ANX_HOOK, 258, anx_log_key(path, 0, 0, 0x5a), "exec_spawn_sandbox_attr", args, 0, "0 (not applied)");
+}
 static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptvp, void *vl, void *sl, void *el,
                       void *cnp, void *csflags, void *attr, size_t attrlen) {
+    if (attr && attrlen >= 0x10) anx_spawn_attr_note(vp, attr, attrlen);
     if (!anx_eval_on) return anx_h_vnode_check_exec((uint64_t)cred, (uint64_t)vp, (uint64_t)scriptvp, (uint64_t)vl, (uint64_t)sl, (uint64_t)el);
     static const int ops[] = { ANX_OP_PROCESS_EXEC };
     return anx_file(ops, 1, vp, 0, 0, 0);
@@ -884,7 +911,12 @@ static int anx_container_path(struct proc *p, user_addr_t arg) {
     if (ent && (c = ent->ctr)) c->refs++;
     lck_mtx_unlock(anx_Pl);
     proc_rele(q);
-    if (!c) return ANX_ENOTSUP;
+    if (!c) {
+        size_t at = anx_strlcpy(args, q == p ? "own, none" : "pid ", sizeof args);
+        if (q != p) anx_fmt_i(args + at, sizeof args - at, (int)r.pid);
+        anx_sys_note(4, 3 + (q == p), "container_path", args, ANX_ENOTSUP, "ENOTSUP (no container)");
+        return ANX_ENOTSUP;
+    }
     e = anx_call4_answer(&r, c->path, c->len, copyout);
     lck_mtx_lock(anx_Pl);
     anx_ctr_drop(c);
@@ -1002,7 +1034,10 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     struct anx_prof *f = anx_prof_get(t, &c);
     if (!f) {
         proc_rele(t);
-        anx_sys_note(2, anx_log_key(op, 0, 0, 3), "check", "target runs no evaluated profile", 0, "0 allow");
+        char nb[72];
+        size_t at = anx_strlcpy(nb, op, 40);
+        anx_cat(nb, sizeof nb, at, ": target runs no profile");
+        anx_sys_note(2, anx_log_key(op, 0, 0, 3), "check", nb, 0, "0 allow");
         return 0;
     }
     anx_inc(call2);
@@ -1351,6 +1386,25 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
     char args[72], t[24];
     size_t at;
     int e;
+    if (call == 22 || call == 1) {
+        /* a built-in by name (spec/14 §4): +0x00 of the request is the name */
+        uint64_t np = 0;
+        char name[ANX_BUILTIN_NAME_MAX];
+        size_t done = 0;
+        if ((e = copyin(arg, &np, sizeof np))) return e;
+        if ((e = copyinstr(np, name, sizeof name, &done))) return e == ENAMETOOLONG ? EINVAL : e;
+        int known = anx_builtin_known(name);
+        if (call == 22) {
+            e = anx_eval_on ? anx_call22_answer(name) : 0;
+            anx_sys_note(22, anx_log_key(name, 0, 0, 22), "builtin_query", name, e,
+                         known ? "0 (a 27.3 built-in)" : e ? "ENOENT (not a 27.3 built-in)" : "0 (evaluator off)");
+            return e;
+        }
+        if (!known && anx_eval_on) {
+            anx_sys_note(1, anx_log_key(name, 0, 0, 1), "set_builtin_profile", name, EINVAL, "EINVAL (not a 27.3 built-in)");
+            return EINVAL;
+        }
+    }
     if (call == 0 || call == 1) {
         /* set userland profile (0) / kext built-in profile (1): nothing is applied, the process is only recorded */
         uint64_t r[4] = { 0, 0, 0, 0 };
@@ -1673,7 +1727,9 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     PE_parse_boot_argn("ansb_eval", &anx_eval_on, sizeof anx_eval_on);
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
+    PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
     anx_enforce = anx_eval_on && anx_enforce;
+    anx_enforce_self = anx_eval_on && anx_enforce_self;
     /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
     read_random(anx_ext_key, sizeof anx_ext_key);
     lck_grp_t *g = lck_grp_alloc_init("AnathemaSandbox", LCK_GRP_ATTR_NULL);
@@ -1691,10 +1747,11 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
 #include "hooks.h"
 #undef H
         ;
-    printf("AnathemaSandbox: policy \"Sandbox\" %s (%d), %d hook stubs; containers kept, profile evaluator %s%s%s, "
+    printf("AnathemaSandbox: policy \"Sandbox\" %s (%d), %d hook stubs; containers kept, profile evaluator %s%s%s%s, "
            "unimplemented calls logged (sysctl security.mac.sandbox.unimpl)\n",
            e ? "NOT registered" : "registered", e, stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
-           anx_enforce_proc[0] ? " for " : "", anx_enforce_proc);
+           anx_enforce_proc[0] ? " for " : "", anx_enforce_proc,
+           anx_enforce_self ? ", enforcing for programs that test their own sandbox (siriactionsd)" : "");
     /* a registered policy must never be unloaded, and Quarantine cannot work without one */
     return e ? KERN_FAILURE : KERN_SUCCESS;
 }

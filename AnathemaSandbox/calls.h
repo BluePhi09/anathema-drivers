@@ -78,6 +78,48 @@ static inline int anx_call2_approval_unrestricted(const uint64_t *req,
     return e ? e : out(&zero, req[ANX_CALL2_LEN_PTR_WORD], 8);
 }
 
+/* ---- built-in profiles by name (spec/14 §4) ----
+ * Call 22 asks whether a built-in exists: 0 or ENOENT. Call 1 applies one by name; a name that is not a built-in is
+ * EINVAL. Both pass a pointer to a request whose first word is the name (seen on 26C62: call 22 {name, name, ptr,
+ * ptr}, call 1 {name, 0, 0, 0xd}). The names are 27.3's built-in collection; the compiled profiles are Apple's and
+ * are not here, so a built-in is still only recorded. Answering 0 for every name, as before, made libsandbox take
+ * a profile it should compile itself (siriactionsd's com.apple.siriactionsd.sb) for a built-in that applies nothing. */
+#define ANX_ENOENT 2
+#define ANX_EINVAL 22
+#define ANX_BUILTIN_NAME_MAX 128
+static const char *const anx_builtins[] = {
+    "com.apple.corebrightnessd", "com.apple.dext", "com.apple.endpointsecurity.endpointsecurityd",
+    "com.apple.oahd-helper", "com.apple.oahd-root-helper", "com.apple.oahd", "com.apple.opendirectoryd",
+    "com.apple.sandboxd", "com.openssh.sshd", "no-internet", "no-network", "no-write-except-temporary", "no-write",
+    "pure-computation",
+};
+#define ANX_BUILTINS (sizeof anx_builtins / sizeof *anx_builtins)
+static inline int anx_builtin_known(const char *name) {
+    for (unsigned i = 0; i < ANX_BUILTINS; i++) {
+        const char *a = anx_builtins[i], *b = name;
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+/* call 22's answer for a name */
+static inline int anx_call22_answer(const char *name) { return anx_builtin_known(name) ? 0 : ANX_ENOENT; }
+
+/* Programs that test their own sandbox and exit when it lets through what their profile denies. siriactionsd (the
+ * Shortcuts service) applies com.apple.siriactionsd.sb with call 0, then opens its compiled-profile cache directory
+ * and exits 1 when that works ("sandbox not properly applied"; launchd restarts it every 10 s and Control Center's
+ * controls crash without its VoiceShortcuts service). Report mode cannot serve them, so the evaluator enforces their
+ * own profile from the start (ansb_enforce_self=0: report mode for them too). */
+static inline int anx_self_checker(const char *who) {
+    static const char *const names[] = { "siriactionsd" };
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+        const char *a = names[i], *b = who;
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+
 /* ---- containers (spec/10) ---- */
 #define ANX_PROFILE_MAX 0x80000u  /* call 0: a longer profile is EINVAL */
 #define ANX_CTR_PATH_MAX 0x3ff0ul /* call 66: the path with its NUL */

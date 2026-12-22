@@ -42,6 +42,18 @@ int main(void) {
     assert(q_flag == 0 && q_len == 0);
     req[ANX_CALL2_FLAGS_WORD] = 0xc0000000;
     assert(!anx_call2_is_approval(req));
+    /* call 22 (spec/14 §4): only 27.3's 14 built-ins exist; siriactionsd's own profile is not one of them, so
+     * libsandbox compiles com.apple.siriactionsd.sb and applies it with call 0 instead of naming it in call 1 */
+    assert(ANX_BUILTINS == 14);
+    assert(anx_call22_answer("com.apple.siriactionsd") == ANX_ENOENT);
+    assert(anx_call22_answer("com.apple.sandboxd") == 0 && anx_call22_answer("com.openssh.sshd") == 0);
+    assert(anx_call22_answer("no-write") == 0 && anx_call22_answer("no-write-except-temporary") == 0);
+    assert(anx_call22_answer("no-writ") == ANX_ENOENT && anx_call22_answer("no-write-") == ANX_ENOENT);
+    assert(anx_call22_answer("com.apple.oahd-") == ANX_ENOENT && anx_call22_answer("") == ANX_ENOENT);
+    assert(anx_call22_answer("application") == ANX_ENOENT && anx_call22_answer("plugin") == ANX_ENOENT);
+    /* siriactionsd exits unless its own profile denies its cache directory: it is enforced even in report mode */
+    assert(anx_self_checker("siriactionsd") && !anx_self_checker("siriactionsd2") && !anx_self_checker("siri"));
+    assert(!anx_self_checker("TextEdit") && !anx_self_checker(""));
     puts("calls_test: ok");
     return 0;
 }
