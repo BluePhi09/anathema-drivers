@@ -103,9 +103,22 @@ the seven HID plug-ins have to be translated again.** Cause, proposed change, te
 
 [docs/COPY-SPEED.md](docs/COPY-SPEED.md): all three use the graphics queue's copy engine, probably at idle clocks. `agpu-smoke --speed` is there to tell the two apart; it has not run on the card.
 
+### agpu-smoke, ready for the card
+
+README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `tools/run-smoke.sh`. The driver in it is `0115a4f4c01d`, unchanged. Tested on 22 December:
+
+- **Host:** all five checks, clientcheck also with the sanitizers, as Turing and as Blackwell, 58 smoke steps, 60 repeats. A rare failure of clientcheck itself was found on the way: its stand-in for
+  IOKit freed a connection that a call was still using. IOKit holds a reference during a call; now the stand-in does too (18 of 32 provoked runs failed before, 0 of 32 after). The driver was not at fault.
+- **QEMU, macOS 27.3, a private variant with a faked card: the first real program on this driver's user client in macOS.** From a FAT32 stick, which mounts by itself, and from the disk. Every step passes up to the first
+  one that needs a GPU to do something (`EXEC value`), then the limits: 3072 / 3584 MiB of video memory for a 4096 MiB card (512 MiB always left over), 2047 / 4094 MiB of system memory of 8189, 16 channels, 32
+  connections, each reached, refused beyond, and given back. **`speed`, `race`, `fault` and the engines have not run in macOS**, only on the host.
+- **QEMU, the script:** all parts passing, a part that hangs (killed after its time), a stick that cannot be written, no GPU. All parts passing and the hang with a stand-in program.
+- **Card:** nothing yet.
+
 ### Vulkan
 
-[docs/VULKAN-TU116.md](docs/VULKAN-TU116.md): what destinal's `agent/nvk-darwin` has, what is missing for TU116, and the first program.
+[docs/VULKAN-TU116.md](docs/VULKAN-TU116.md): what destinal's `agent/nvk-darwin` has, what is missing for TU116, and the first program. NVK runs on this branch's user client over the model as a TU116
+(host only; the model runs no shaders).
 
 ### How those two builds were tested before their boots
 

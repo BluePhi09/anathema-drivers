@@ -33,7 +33,7 @@ $(printf '%-8s not run' "$1")"; return; }
 		case $e in
 		0) w="PASS  $(tail -1 "$T/out" | sed 's/^agpu-smoke: //')";;
 		2) w="FAIL  $(tail -1 "$T/out")"; BAD=1;;
-		*) w="FAIL  ended with $e, $(grep -c ^FAIL "$T/out") failed: $(grep ^FAIL "$T/out" | head -2 | cut -c6-28 | tr '\n' ',')"; BAD=1;;
+		*) w="FAIL  ended with $e, $(grep -c ^FAIL "$T/out") failed: $(grep ^FAIL "$T/out" | head -2 | cut -c6-27 | sed 's/ *$//' | paste -sd, -)"; BAD=1;;
 		esac
 	fi
 	echo "$w"; save "===== $n: $w"; [ -n "$BAD" ] && kernel 60

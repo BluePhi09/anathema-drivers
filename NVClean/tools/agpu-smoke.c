@@ -9,7 +9,7 @@
  *     --engines  also compute, 3D and tiled copies, a full ring, two channels, a second program (this one again, with
  *              --worker), and whether new video memory shows what was in it before
  *     --engine NAME  one of those only: inline, compute, clear, tiled (2 steps), ring, channels, programs, memory (2 steps)
- *     --limits  the limits the driver worked out, from the kernel's message buffer, against the card's memory; then video memory, system
+ *     --limits  the limits the driver worked out, from the kernel's message buffer (root), against the card's memory; then video memory, system
  *              memory, channels and connections taken up to them: one more must be refused, and work again once something is given back
  *     --speed  copies between system and video memory and 3D clears for a while each, with the speed as it goes: a card that is slow
  *              only at first was saving power. Takes 20 s
@@ -54,6 +54,7 @@ extern unsigned char CFNumberGetValue(CFTypeRef number, long type, void *value);
 extern void CFRelease(CFTypeRef cf);
 /* <sys/sysctl.h>, <mach/mach_vm.h> */
 extern int fsync(int fd);
+extern int proc_kmsgbuf(void *buffer, uint32_t size);           /* <libproc.h>: what dmesg shows */
 extern int sysctlbyname(const char *name, void *old, size_t *oldLen, void *new_, size_t newLen);
 extern kern_return_t mach_vm_remap(mach_port_t task, uint64_t *address, uint64_t size, uint64_t mask, int flags, mach_port_t from,
                                    uint64_t fromAddress, int copy, int *cur, int *max, unsigned inherit);
@@ -913,16 +914,21 @@ static void ranges(void)
 static int told(unsigned long long v[4])
 {
 #ifndef SMOKE_THREADS
-    static char b[1 << 20];
-    size_t n = sizeof b - 1;
-    char *at = 0, *q = b;
-    if (sysctlbyname("kern.msgbuf", b, &n, 0, 0)) return 0;
-    b[n < sizeof b ? n : sizeof b - 1] = 0;
-    while ((q = strstr(q, "limits of a program"))) at = q++;
-    if (!at) return 0;
+    int size = 0, n, k;         /* the buffer's size, in bytes */
+    size_t len = sizeof size;
+    char *b, *at = 0, *q;
+    if (sysctlbyname("kern.msgbuf", &size, &len, 0, 0) || size <= 0 || !(b = malloc((size_t)size + 1))) return 0;
+    if ((n = proc_kmsgbuf(b, (uint32_t)size)) <= 0) { free(b); return 0; }      /* root only */
+    if (n > size) n = size;
+    for (k = 0; k < n; k++) if (!b[k]) b[k] = '\n';
+    b[n] = 0;
+    for (q = b; (q = strstr(q, "limits of a program")); ) at = q++;
+    if (!at) { free(b); return 0; }
     if ((q = strchr(at, '\n'))) *q = 0;
     say("     the driver: %.200s", at);
-    return sscanf(at, "limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB", &v[0], &v[1], &v[2], &v[3]) == 4;
+    k = sscanf(at, "limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB", &v[0], &v[1], &v[2], &v[3]) == 4;
+    free(b);
+    return k;
 #else
     (void)v;
     return 0;
@@ -982,7 +988,7 @@ static void limits(uint64_t card, uint32_t k3d, uint32_t kc, uint32_t kce, int h
     step(!r && !e && u2 <= u0 + 16 * MIB, "limits: video back", "after one was given back 0x%x, all given back 0x%x, in use %llu MiB", r, e, (unsigned long long)(u2 / MIB));
 
     /* system memory is taken from the computer for real, so only half a GiB of it; what is refused is refused before anything is taken */
-    if (ram >= 8ull << 30 || known) {
+    if (ram >= 6ull << 30 || known) {      /* 8 GiB machines say a little less */
         const uint64_t lim = ram / 4, one = 64 * MIB;
         uint32_t x;
         r = gart(lim + 4096, &x); if (!r) in1(AGPU_BO_CLOSE, x);
@@ -992,7 +998,7 @@ static void limits(uint64_t card, uint32_t k3d, uint32_t kc, uint32_t kce, int h
         r3 = gart(one, &x); if (!r3) e |= in1(AGPU_BO_CLOSE, x);
         step(r == R_NORESOURCES && r2 == R_NORESOURCES && !e && !r3, "limits: system memory", "%llu MiB and a page: 0x%x; the rest and a page with 512 MiB held: 0x%x; "
              "held 0x%x, again 0x%x", (unsigned long long)(lim / MIB), r, r2, e, r3);
-    } else skip("limits: system memory", "less than 8 GiB of memory");
+    } else skip("limits: system memory", "less than 6 GiB of memory");
 
     if (haveChannel) {
         int32_t c[32];
