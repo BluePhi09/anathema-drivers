@@ -16,12 +16,14 @@
 //
 // While the GPU starts, a flusher thread rewrites the record every 250 ms. How much more is done depends on nvc_sync:
 //
-//   not given  A new stage is on the drive (F_FULLFSYNC) before the start goes on. In the window from the end of
-//              rm_init_adapter to the end of the display start, a writer thread also keeps the file up with the trace:
+//   not given  A new stage or an error line is on the drive (F_FULLFSYNC) before the start goes on. In the window from the end
+//              of rm_init_adapter to the end of the display start, a writer thread also keeps the file up with the trace:
 //              it writes whenever there are new lines, one write after the other, and nobody waits for it. A hard reset
 //              can lose the lines of the last write or two (about 10 ms on an SSD), never the stage.
+//              When the last boot died in the start, or with nvc_pause, as with 1: then the exact step is wanted.
 //   1          In that window every new line is on the drive before the thread that traced it goes on, so after a reset
-//              the last line is the last step. On the test PC that was 9 of the 15.7 s until the picture.
+//              the last line is the last step. On the test PC that was 9 of the 15.7 s until the picture; on a Blackwell
+//              card 15 of 15.9 s.
 //   2          The same for the whole start.
 //   0          Nobody waits for the drive; stages and the flusher only.
 //
@@ -99,7 +101,8 @@ static char pinned[kPinned][168];
 static unsigned nPinned, nPinDropped;
 static volatile bool dirty;             // anything new since the last write; fresh: a whole new line
 static volatile bool fresh;
-static volatile bool syncOn, flushDrive;
+static volatile int syncLines;          // MK_SYNC_*: which lines the tracing thread waits for
+static volatile bool flushDrive;
 static volatile bool follow;            // the writer keeps up with the trace by itself
 static const uint64_t kFlushBudgetNs = 15000000000ULL;     // a slow drive must not use up the start's time limit
 static uint64_t flushNs;
@@ -170,7 +173,8 @@ static void tooSlow(const char *why)
 {
     if (slow) return;
     slow = true;
-    syncOn = follow = flushDrive = false;       // first: the line below must not wait again
+    syncLines = MK_SYNC_NONE;                   // first: the line below must not wait again
+    follow = flushDrive = false;
     mk_trace_pin_error("record: %s (%u waits, %llu ms so far): not waiting for the disk any more", why, syncWrites,
                        syncNs / 1000000);
 }
@@ -179,7 +183,7 @@ static void waited(uint64_t t0)
 {
     syncWrites++;
     syncNs += mk_now_ns() - t0;
-    if ((syncOn || mode == LOG_STAGES) && syncNs > mk_start_limit_s() * 1000000000ULL / 3) tooSlow("the disk is slow");
+    if ((syncLines || mode == LOG_STAGES) && syncNs > mk_start_limit_s() * 1000000000ULL / 3) tooSlow("the disk is slow");
 }
 
 static void syncWrite(void)
@@ -212,6 +216,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
 {
     char text[160];
     bool added = true;
+    mk_stack_probe("trace");
     if (!traceLock) return;
     vsnprintf(text, sizeof(text), fmt, ap);
     uint64_t us = mk_load_ns() / 1000;
@@ -262,7 +267,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
     dirty = true;
     if (added) fresh = true;
     IOSimpleLockUnlock(traceLock);
-    if (added && syncOn) syncWrite();
+    if (added && (syncLines == MK_SYNC_ALL || (syncLines == MK_SYNC_ERRORS && (how & kError)))) syncWrite();
 }
 
 void mk_trace(const char *fmt, ...)
@@ -305,13 +310,16 @@ void mk_trace_pin_error(const char *fmt, ...)
     va_end(ap);
 }
 
-void mk_trace_sync(int on)
+void mk_trace_sync(int lines, int drive)
 {
-    if (mode == LOG_NONE || slow) on = 0;
-    flushDrive = on == 2;
-    follow = on && mode == LOG_STAGES;
-    syncOn = on && mode != LOG_STAGES;
-    if (on) syncWrite();                // and wakes the writer, which sees `follow`
+    if (mode == LOG_NONE || slow) lines = MK_SYNC_NONE, drive = 0;
+    const bool was = syncLines != MK_SYNC_NONE;
+    follow = lines == MK_SYNC_ERRORS;
+    syncLines = lines;
+    // what was traced so far goes out under the stricter of the old and the new setting; it also wakes the writer (`follow`)
+    flushDrive = flushDrive || drive;
+    if (was || lines) syncWrite();
+    if (!slow) flushDrive = drive != 0;
 }
 
 // For the panic screen: the stage and the newest lines, oldest first. The other CPUs are stopped, perhaps with traceLock
@@ -330,6 +338,8 @@ unsigned trace_panic_lines(char (*out)[200], unsigned max)
     }
     return n;
 }
+
+int mk_start_died(void) { return attempts != 0; }
 
 // The newest trace line as text, for the console progress line.
 static void lastTrace(char *out, size_t size)
@@ -739,7 +749,7 @@ void persist_result(const char *r)
     if (!lock) return;
     mk_trace("result: %s", r);
     mk_trace_pin("record: waited for %u times, %llu ms; %u drive flushes, %llu ms%s", syncWrites, syncNs / 1000000, flushes,
-                 flushNs / 1000000, mode == LOG_STAGES ? "" : mode == LOG_NONE ? " (nvc_sync=0)" : " (every line)");
+                 flushNs / 1000000, mode == LOG_NONE ? " (nvc_sync=0)" : syncLines == MK_SYNC_ALL ? " (every line)" : "");
     lockRec();
     strlcpy(result, r, sizeof(result));
     if (strcmp(r, "running")) attempts = 0;      // the start finished, whichever way

@@ -183,7 +183,7 @@ void NV_API_CALL os_delete_record_for_crashLog(void *p) {}
 
 /* ---- time -------------------------------------------------------------------------------------------------- */
 NV_STATUS NV_API_CALL os_get_system_time(NvU32 *sec, NvU32 *usec) { mk_wall_time(sec, usec); return NV_OK; }
-NvU64 NV_API_CALL os_get_monotonic_time_ns(void) { return mk_now_ns(); }
+NvU64 NV_API_CALL os_get_monotonic_time_ns(void) { mk_stack_probe("time"); return mk_now_ns(); }
 NvU64 NV_API_CALL os_get_monotonic_time_ns_hr(void) { return mk_now_ns(); }
 NvU64 NV_API_CALL os_get_monotonic_tick_resolution_ns(void) { return 1; }
 NvU64 NV_API_CALL os_get_cpu_frequency(void) { return 0; }  /* RM measures it itself when 0 is not usable */

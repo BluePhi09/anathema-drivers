@@ -54,7 +54,7 @@ int copyin(user_addr_t from, void *to, size_t n);
 /* locks and time */
 struct IOLock;
 enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2, THREAD_UNINT = 0, THREAD_ABORTSAFE = 2 };
-enum { kMillisecondScale = 1000000, kMicrosecondScale = 1000, kNanosecondScale = 1 };
+enum { kSecondScale = 1000000000, kMillisecondScale = 1000000, kMicrosecondScale = 1000, kNanosecondScale = 1 };
 IOLock *IOLockAlloc(void);
 void IOLockFree(IOLock *l);
 void IOLockLock(IOLock *l);
@@ -89,6 +89,7 @@ public:
     uint64_t phys = 0, length = 0;
     uint8_t *bytes = nullptr;
     int prepared = 0;
+    int fd = -1;                    /* an IOBufferMemoryDescriptor's pages: a memory file, which every mapping of it maps again */
     static IOMemoryDescriptor *withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t);
     static IOMemoryDescriptor *forUser(const void *p, uint64_t n);
     void free() override;
@@ -151,3 +152,5 @@ static inline void task_reference(task_t) { __atomic_add_fetch(&test_tasks, 1, _
 static inline void task_deallocate(task_t) { __atomic_sub_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
 static inline int kauth_cred_get(void) { return 0; }
 static inline uid_t kauth_cred_getuid(int) { return test_uid; }
+static inline int proc_selfpid(void) { return 1; }
+static inline void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "check"); }

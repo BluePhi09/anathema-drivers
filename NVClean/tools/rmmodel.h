@@ -496,6 +496,8 @@ int model_gpu(void)
 /* ---- stand-ins for the kext --------------------------------------------------------------------------------------------- */
 int nvc_mock(void) { return 0; }
 int nvc_bar1_taken(void) { return 0; }
+/* kms.c is not part of this model: nothing is lit */
+int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size) { (void)hClient; (void)hMem; (void)size; return 0; }
 NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool ramfc, nvc_chan_state *s)
 {
     struct chan *ch;

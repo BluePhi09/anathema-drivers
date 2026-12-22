@@ -41,6 +41,8 @@ cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
 	"$HERE/src/kext/gpusync.cpp"
 "$W/synccheck"
+c++ -std=gnu++17 -O1 -Wall -Wno-multichar -o "$W/scancheck" "$HERE/tools/scancheck.cpp"
+"$W/scancheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
@@ -59,15 +61,18 @@ make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$O/nvos" -j"$J"
 S=$W/MacKernelSDK/Headers
 K=$O/kext
 mkdir -p "$K"
-F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -O2
+F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" "-I$HERE/../AnathemaAccel" -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -O2
    -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$HERE=nvclean")
 # MacKernelSDK has no i386/trap.h: the fix for its trap macro (an LLVM clang need) applies only where the header exists
 [ -f "$S/i386/trap.h" ] && F+=(-include "$HERE/build/xnu_trap.h")
+# AnathemaFB keeps a copy of the display pipe's contract (the stick builds its folder alone): the two must not drift
+cmp -s "$HERE/../AnathemaAccel/AnaScanout.h" "$HERE/../AnathemaFB/AnaScanout.h" ||
+	{ echo "AnathemaFB/AnaScanout.h differs from AnathemaAccel/AnaScanout.h: copy it over" >&2; exit 1; }
 # the build's identity in the record: unfinished starts are counted per build (a hash of the sources)
-BID=$(cd "$HERE" && find src build build.sh -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
+BID=$(cd "$HERE" && find src build build.sh ../AnathemaAccel/AnaScanout.h -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
 # the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
-for f in mk persist panic gpu fb gpusync gpulimit surffence gpuclient; do
+for f in mk persist panic gpu fb gpusync gpulimit surffence scanpipe cardcopy gpuclient; do
 	case $f in gpusync | gpulimit | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
 	clang++ "${F[@]}" -Wframe-larger-than=$FL -Werror=frame-larger-than= -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
@@ -81,7 +86,7 @@ clang -target x86_64-apple-macos12 -mkernel -ffreestanding -nostdinc "-I$S" "-I$
 	-o "$O/fw/firmware_table.o"
 
 # ---- link and bundle -------------------------------------------------------------------------------------------------
-OBJS=("$O/rm/nv-kernel.o" "$O/kms/nv-modeset-kernel.o" "$O/kms/shaders.o" "$O"/nvos/*.o "$K"/*.o "$O/fw/firmware.o"
+OBJS=("$O/rm/nv-kernel.o" "$O/kms/nv-modeset-kernel.o" "$O/kms/shaders.o" "$O/kms/kapi_mem.o" "$O"/nvos/*.o "$K"/*.o "$O/fw/firmware.o"
       "$O/fw/firmware_table.o")
 "$KEXTLD" -o "$O/NVClean" "${OBJS[@]}"
 B=$W/NVClean.kext

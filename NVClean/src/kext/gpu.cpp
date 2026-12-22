@@ -272,6 +272,7 @@ void NVCleanGPU::interrupt(OSObject *owner, IOInterruptEventSource *src, int)
 {
     static const uint32_t kStormLimit = 2000;
     NVCleanGPU *g = (NVCleanGPU *)owner;
+    mk_stack_probe("interrupt");
     int ours = nvc_gpu_interrupt();
     uint64_t now = mk_now_ns();
     if (ours) g->irqOurs++; else { g->irqNotOurs++; g->irqWindowNotOurs++; }
@@ -311,7 +312,8 @@ void NVCleanGPU::thread(void *arg)
     uint64_t t0 = mk_now_ns();
     bool ok = false;
     // the record across resets needs the Data volume; the boot screen shows meanwhile
-    int opened = persist_open(30000);
+    const int opened = persist_open(30000);
+    mk_stack_report("state file");     // the Data volume's open and read on this thread
     reset_reason_note();
     if (opened != 0) {
         mk_console("nvclean: the card did not finish starting in the last boots: leaving it alone for this boot. The next "
@@ -335,6 +337,7 @@ void NVCleanGPU::thread(void *arg)
         if (clients && (nvc_accel_ready() || nvc_accel_mock())) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
         g->registerService();
     }
+    mk_stack_report(ok ? "GPU up" : "GPU not started");
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
     if (ok) nvc_stack_report("at the start");
     if (g->upFn) g->upFn(g->upCtx, ok);
@@ -344,11 +347,12 @@ void NVCleanGPU::thread(void *arg)
     uint64_t linger = mk_boot_arg("nvc_linger", 120);
     if (ok && linger) {
         mk_trace("start finished; the record stays open for %llu s", linger);
-        IOSleep((uint32_t)(linger > 3600 ? 3600 : linger) * 1000);
+        // in 5 s steps: the deepest stack use of the display, interrupt and client threads meanwhile
+        for (uint64_t s = 0; s < (linger > 3600 ? 3600 : linger); s += 5) { IOSleep(5000); mk_stack_report("open"); }
         nvc_stack_report("after that");
     }
     for (unsigned s = 0; nvc_gputest_busy() && s < 1200; s++) IOSleep(1000);     // its file needs the record's context
-    mk_trace_sync(0);
+    mk_trace_sync(MK_SYNC_NONE, 0);
     panic_watch_end();
     persist_close();
     g->release();

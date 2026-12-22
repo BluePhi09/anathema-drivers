@@ -28,7 +28,7 @@ of nouveau semantics instead of that document's RM-passthrough recommendation, s
 - The driver publishes the property `AnathemaGPUInterface` (the ABI major, a number) on the service that takes the user
   client: NVClean's `NVCleanGPU`, AnathemaNouveau's `AnathemaNouveauGPU`. It appears only once the GPU can take clients.
 - User space matches on that property, `IOServiceOpen(type = AGPU_CLIENT_TYPE = 0x4e564b00)`. Allowed: root,
-  WindowServer's user (88). NVClean lets the console user's tasks (every program of every logged-in user) in only with the boot argument `nvc_gpuclient=1`. Others get `kIOReturnNotPrivileged`.
+  WindowServer's user (88) and the console user's tasks (as AnathemaVirtGPU). Others get `kIOReturnNotPrivileged`.
 - The driver may limit connections, and what a program takes through all of its connections: `kIOReturnNoResources` (NVClean's limits: README, "Before anyone else runs it").
 - First calls, always: `GETPARAM(ABI_VERSION)` and `GETPARAM(FEATURES)`.
   - `ABI_VERSION` = major 31:16, minor 15:0. A different **major** is incompatible: user space must not go on.
@@ -101,12 +101,15 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
   `tile_flags` with the PTE kind in 15:8; `align` (power of two). VRAM|GART takes VRAM and falls back to system memory
   only when VRAM is full, as nouveau. With MAPPABLE and no VRAM_MAP bit the buffer is in system memory, and VRAM|MAPPABLE
   without GART is refused (`kIOReturnUnsupported`). Out: `handle`, final `domain` (read it: it says where the buffer
-  is), `size` (page-rounded), `map_handle` (= the handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`). "Full" is
+  is), `size` (page-rounded), `map_handle` (a number of its own, never that of a later buffer under the same handle; 0 if not mappable). There is no eviction: VRAM is allocated or refused (`kIOReturnNoResources`). "Full" is
   also the caller's limit, so VRAM|GART then falls back too.
 - **CPU mapping**: `IOConnectMapMemory64(connection, map_handle, task, &addr, &size, options)`. System memory is
   mapped cached. VRAM is mapped (through BAR1, write-combined) only if the feature bit VRAM_MAP is set; otherwise its
   `map_handle` is 0, VRAM_BAR_SIZE and `vram_bar_size` are 0, and the CPU reaches it through copies by the GPU. With MAP_FIXED, `kIOMapFixedAddress` places it (`VK_EXT_map_memory_placed`). Overmap (replacing a
   mapping with PROT_NONE) is not offered in 1.0. Unmap with `IOConnectUnmapMemory64`.
+  One mapping per buffer per program: IOKit gives every map of a buffer in one task the same mapping (`kIOMapUnique` is not
+  among the options a program may pass), and `IOConnectUnmapMemory64` takes it whatever address it is given, also from under
+  another thread. Map a buffer once and share the address between threads, as libdrm's `bo->map`.
 - **BO_CLOSE** drops the handle. The memory is freed when no VA mapping and no CPU mapping of it remains (as GEM with
   VM_BIND). Unmap before closing: `IOConnectUnmapMemory64` finds a mapping by its handle, so one left over stays, with its
   memory, until the connection's port is gone.
@@ -229,7 +232,7 @@ same registry.
 | `kIOReturnTimeout` | a wait ran out | ETIME |
 | `kIOReturnAborted` | interrupted wait | EINTR |
 | `kIOReturnBusy` | BO_CPU_PREP with NOWAIT on a busy BO | EBUSY |
-| `kIOReturnNotPrivileged` | not root or 88 (NVClean with `nvc_gpuclient=1`: nor the console user) | EACCES |
+| `kIOReturnNotPrivileged` | not root, 88 or the console user (NVClean with `nvc_gpuclient=0`: not root or 88) | EACCES |
 | `kIOReturnIOError` | the driver's lower layer refused (logged with its status) | EIO |
 
 A failed call changes nothing it did not report (VM_BIND: ops before the failing one stay done, as nouveau).
@@ -323,7 +326,7 @@ kernel completion release, doorbell.
 - **Turing's channels have run in one boot** (TU116, build a5ccea33a663, `nvc_gputest=1`: semaphore, copies, compute), and through the user client in another (build 0115a4f4c01d, `agpu-smoke` basics, limits, speed). Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
   The comparison with RM's doorbell in CHANNEL_ALLOC is made on every family. Each Turing value has its public source in
-  [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`src/uapi/agpu-shader.h`).
+  [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`tools/agpu-shader.h`).
 - **The driver's own test** (`nvc_gputest=1`, `src/nvos/gputest.c`, README "The GPU test") uses this backend without the user client:
   channel, semaphore, copies, compute. `nvc_gputest=3` adds a 3D clear, copies in blocks, a full ring, two channels, large copies and
   100 repeats, and with `nvc_gputest_fault=1` an MMU fault. `tools/gputestcheck.c` runs both over the host model.

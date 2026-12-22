@@ -12,4 +12,5 @@ kern/clock.h
 libkern/libkern.h
 libkern/OSAtomic.h
 sys/kauth.h
+sys/proc.h
 sys/systm.h

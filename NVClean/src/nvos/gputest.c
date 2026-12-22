@@ -27,7 +27,7 @@
 #include <stdarg.h>
 #include "../mk.h"
 #include "../accel.h"
-#include "../uapi/agpu-shader.h"
+#include "../../tools/agpu-shader.h"
 
 #define COLS 80
 #define ROWS 24

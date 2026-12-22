@@ -23,8 +23,7 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
    a different launch descriptor for compute, other tiling layouts.
 3. ~~A macOS build of NVK that others can repeat.~~ Done on 22 December: `tools/nvk/build.sh` (below).
 4. **A place on the user's disk.** `nvkprobe` and `nvkwork` need the driver library next to them. A FAT32 stick is enough: `tools/nvk/run.sh` copies them to the disk first.
-5. **Who may use it.** The interface opens for root and WindowServer only. The first programs run with `sudo`. For ordinary programs, `nvc_gpuclient=1` lets the user at the machine in; it is
-   meant for tests.
+5. ~~Who may use it.~~ Since the merge of `main` the interface opens for root, WindowServer and the user who is logged in, so a program needs no `sudo`. Up to build `0115a4f4c01d` it was root and WindowServer only.
 6. **Showing a picture.** There is no window support: `VK_EXT_headless_surface` presents into memory. For Metal and WindowServer more is needed (IOSurface import exists in the interface).
    That comes after the parts below.
 

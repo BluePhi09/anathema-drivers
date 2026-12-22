@@ -45,6 +45,8 @@ int mk_memcmp(const void *a, const void *b, size_t n);
 enum { MK_CACHE_DEFAULT = 0, MK_CACHE_UNCACHED = 1, MK_CACHE_WC = 2 };
 typedef struct mk_dma mk_dma;
 mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits);
+/* One physical range that starts on a multiple of align (a power of two, 4096 or more). Says nothing when there is none. */
+mk_dma *mk_dma_alloc_aligned(uint64_t size, uint64_t align, int cache, unsigned addr_bits);
 void mk_dma_free(mk_dma *d);
 void *mk_dma_va(mk_dma *d);
 uint64_t mk_dma_page(mk_dma *d, uint64_t index);   /* physical address of 4 KiB page index */
@@ -83,6 +85,12 @@ void mk_stack_run(int kind, mk_thread_fn *fn, void *arg);
 uint32_t mk_stack_least(int kind, uint32_t *calls);     /* 0: never ran */
 /* Bytes left below the caller; a large number where that means nothing (an interrupt's own stack). */
 uint32_t mk_stack_left(void);
+/* Deepest use per thread (nvc_stackwatch, on by default): probe in the callbacks RM calls most, check from a thread
+ * that reads its own fill, report (any thread) logs what is deeper than before, with a backtrace. */
+void mk_stack_watch_init(void);
+void mk_stack_probe(const char *where);
+void mk_stack_check(const char *where);
+void mk_stack_report(const char *when);
 
 typedef struct mk_mutex mk_mutex;       /* sleeping mutex */
 mk_mutex *mk_mutex_alloc(void);
@@ -162,10 +170,13 @@ void mk_trace_watch(int on);
 /* Kept in the record's "pinned" section, which the trace cannot push out (BARs, windows, MCFG, state after start). */
 void mk_trace_pin(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void mk_trace_pin_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* 1: every new trace line is in the record before the thread that made it goes on (a writer thread writes it, so the
- * file system does not run on that thread's stack). 2: the drive has also been told to flush it (F_FULLFSYNC), so it
- * survives a reset. 0: the flusher alone. */
-void mk_trace_sync(int on);
+/* Which new trace lines are in the record before the thread that made them goes on (a writer thread writes them, so the
+ * file system does not run on that thread's stack); the others wait for the flusher or the next stage. With drive set
+ * every write also has the drive flush its cache (F_FULLFSYNC), so that it survives a reset. */
+enum { MK_SYNC_NONE, MK_SYNC_ERRORS, MK_SYNC_ALL };
+void mk_trace_sync(int lines, int drive);
+/* 1: the boot before this one ended inside the start (a hang, a reset, a panic) */
+int mk_start_died(void);
 
 /* ---- embedded firmware --------------------------------------------------------------------------------------- */
 /* The xz-compressed images linked into the kext by the build (see tools/embed_firmware.sh). */
@@ -264,6 +275,10 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
+int nvc_display_flip(int second);
+int nvc_display_flip_pending(void);
+int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
 
 /* The GPU tests (gputest.c): start their own threads if nvc_gputest is 1 to 4, once the display is up. */
 void nvc_gputest_start(void);

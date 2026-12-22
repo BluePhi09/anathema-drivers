@@ -15,14 +15,17 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <sys/systm.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include "kext.h"
 #include "gpusync.h"
 #include "gpulimit.h"
 #include "surffence.h"
+#include "scantwin.h"
 #include "../accel.h"
 
 
@@ -54,6 +57,10 @@ static Cost rangeCost(uint64_t va, uint64_t size, bool sparse)
 }
 
 static bool clientLog(void) { static int on = -1; if (on < 0) on = mk_boot_arg("nvc_clientlog", 0) != 0; return on; }
+// nvc_worklog=S: every S seconds, for each channel with news, whose it is and how much of its work the card has finished.
+// The number is the one the card itself writes at the end of each EXEC, so it tells who draws: a desktop drawn by the
+// processor leaves WindowServer's channels at 0.
+static uint32_t workLog(void) { static int s = -1; if (s < 0) s = (int)(mk_boot_arg("nvc_worklog", 0) & 0xfff); return (uint32_t)s; }
 static IOReturn toIOReturn(int e)
 {
     switch (e) {
@@ -83,6 +90,12 @@ struct Chan {
     IOLock *lock;           // pushes are in order per channel
     Chan *nextLive;         // the poller's list
     bool lost, dumped;      // dumped: nvc_accel_chan_dump ran, once a channel
+    uint64_t told;          // nvc_worklog: the finished value last logged
+    uint32_t id;            // and whose channel this is
+    int pid;
+    char name[32];
+    // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
+    uint64_t busyFrom, busyNs, toldAt, heldNs;
 };
 
 static IOLock *pollLock;
@@ -92,23 +105,47 @@ static Bo *leftBos;             // freed, but a program still has their pages ma
 static bool reapBos(void);
 static bool pollRunning;
 static int pollEvent;
+static uint32_t chanIds;
+
+// busy: the time with work of this channel out, from the EXEC to the moment the kernel sees it finished. held: the time
+// its EXECs waited in the kernel for earlier work.
+static void chanTell(Chan *c, uint64_t done, const char *end)
+{
+    const uint64_t now = mk_now_ns(), busy = c->busyNs + (c->busyFrom ? now - c->busyFrom : 0);
+    mk_log("work: %s[%d] channel %u: the card finished %llu of %llu%s; %llu in %llu ms, busy %llu us, held %llu us",
+           c->name, c->pid, c->id, (unsigned long long)done, (unsigned long long)c->submitted, end,
+           (unsigned long long)(done - c->told), (unsigned long long)(c->toldAt ? (now - c->toldAt) / 1000000 : 0),
+           (unsigned long long)(busy / 1000), (unsigned long long)(c->heldNs / 1000));
+    if (c->busyFrom) c->busyFrom = now;
+    c->busyNs = c->heldNs = 0;
+    c->toldAt = now;
+}
 
 static void pollThread(void *)
 {
+    uint64_t nextTell = 0;
     IOLockLock(pollLock);
     for (;;) {
-        bool busy = false;
+        bool busy = false, untold = false;
+        bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             gsync_fence_complete(c->fence, done);
             if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
             if (!c->lost && done < c->submitted) busy = true;
+            else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
+            if (done == c->told) continue;
+            if (tell) { chanTell(c, done, ""); c->told = done; }
+            else untold = true;
         }
+        if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
         bool left = reapBos();
         if (busy || left) {
             uint64_t deadline;
             clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
+        } else if (untold && workLog()) {
+            IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
         } else {
             IOLockSleep(pollLock, &pollEvent, THREAD_UNINT);
         }
@@ -136,7 +173,10 @@ static bool pollInit(void)
 
 static void pollAdd(Chan *c)
 {
+    c->pid = proc_selfpid();
+    proc_selfname(c->name, sizeof(c->name));
     IOLockLock(pollLock);
+    c->id = ++chanIds;
     c->nextLive = liveChans;
     liveChans = c;
     IOLockUnlock(pollLock);
@@ -150,9 +190,11 @@ static void pollRemove(Chan *c)
     IOLockUnlock(pollLock);
 }
 
-static void pollKick(void)
+static void pollKick(Chan *c, uint64_t from, uint64_t held)
 {
     IOLockLock(pollLock);
+    if (!c->busyFrom) c->busyFrom = from;       // finished already: the poller, woken here, closes it at once
+    c->heldNs += held;
     IOLockWakeup(pollLock, &pollEvent, false);
     IOLockUnlock(pollLock);
 }
@@ -168,6 +210,7 @@ struct Bo {
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
     bool closed;
+    uint32_t mapId;                 // its map handle (mapIdFor)
     GAccount *account;
     Cost cost;                      // taken from it
     int refs;                       // the descriptor's when nobody has it mapped
@@ -212,6 +255,14 @@ static bool reapBos(void)
     }
     return leftBos != nullptr;
 }
+
+// A buffer's map handle (the memory type of IOConnectMapMemory64) is its handle's slot with a number of its own, never that of
+// a later buffer in the same slot: IOConnectUnmapMemory64 asks the client for the memory of that type again and takes a mapping
+// of it at whatever address, so an unmap that comes after the close would take a new buffer's mapping from under the program.
+static const uint32_t kMapSlotBits = 20;            // kHandlesMax
+static_assert(kHandlesMax <= 1u << kMapSlotBits, "map handles hold the slot");
+static uint32_t mapIdFor(uint32_t h, uint32_t gen) { return (h - 1) | gen << kMapSlotBits; }
+static uint32_t mapSlot(uint32_t id) { return (id & ((1u << kMapSlotBits) - 1)) + 1; }
 
 struct Bind { uint64_t va, size, boOffset; Bo *bo; uint32_t kind; };
 
@@ -265,6 +316,10 @@ private:
     uint32_t cap;
 };
 
+static IOLock *clientsLock;
+class NVCleanGPUClient;
+static NVCleanGPUClient *openClients;
+
 static bool limitsKnown(void);
 
 class NVCleanGPUClient : public IOUserClient {
@@ -276,6 +331,7 @@ class NVCleanGPUClient : public IOUserClient {
     bool vmReady;
     Table<GSync> syncs;
     Table<Bo> bos;
+    uint32_t mapGen;                // lock
     Table<Chan> chans;
     Bind *binds;
     uint32_t nbinds, bindCap;
@@ -283,6 +339,8 @@ class NVCleanGPUClient : public IOUserClient {
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
+    NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
+    bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
     GSync *newSync(uint64_t initial);
@@ -302,6 +360,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn bindOne(const agpu_vm_bind_op *op);
     IOReturn unmapRange(uint64_t va, uint64_t size);
     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
+    IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDrop(Chan *c);
@@ -341,21 +400,33 @@ static bool setLimits(nvc_accel_conn *conn)
 {
     uint64_t heap = 0, ram = mk_memory_size();
     if (conn && nvc_accel_heap_size(conn, &heap)) return false;
-    glimit_set(GL_SYSTEM, ram / 4, ram / 2);
-    glimit_set(GL_VIDEO, heap / 4 * 3, heap / 8 * 7);
-    glimit_set(GL_CHANNELS, 16, 64);
-    glimit_set(GL_CLIENTS, 32, 256);
-    mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels 16 / 64, connections 32 / 256",
-           (unsigned long long)(ram >> 22), (unsigned long long)(ram >> 21), (unsigned long long)(heap / 4 * 3 >> 20), (unsigned long long)(heap / 8 * 7 >> 20));
+    // Channels: WindowServer has 3 and each app with our Metal device 2 (card rounds land-c-3, d30), so 64 in all would stop the
+    // desktop at about 30 apps; 256 is a few MiB of RM's own state each at most. Boot args (MiB for memory, 0 = the default):
+    // nvc_lim_sys, nvc_lim_vram, nvc_lim_chan, nvc_lim_conn for one program, the same with _all for all programs.
+    static const char *const one[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
+    static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all" };
+    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { 32, 256 } };
+    uint64_t lim[GL_KINDS][2];
+    for (int k = 0; k < GL_KINDS; k++) {
+        const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;
+        lim[k][0] = mk_boot_arg(one[k], 0) * unit; if (!lim[k][0]) lim[k][0] = def[k][0];
+        lim[k][1] = mk_boot_arg(all[k], 0) * unit; if (!lim[k][1]) lim[k][1] = def[k][1];
+        glimit_set((GLimit)k, lim[k][0], lim[k][1]);
+    }
+    mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels %llu / %llu, connections %llu / %llu",
+           (unsigned long long)(lim[0][0] >> 20), (unsigned long long)(lim[0][1] >> 20), (unsigned long long)(lim[1][0] >> 20),
+           (unsigned long long)(lim[1][1] >> 20), (unsigned long long)lim[2][0], (unsigned long long)lim[2][1],
+           (unsigned long long)lim[3][0], (unsigned long long)lim[3][1]);
     return true;
 }
 
-// Root and WindowServer's user (88). nvc_gpuclient=1, for tests: also every program of a user who is logged in at the machine.
+// Root, WindowServer's user (88) and every program of a user who is logged in at the machine, as AnathemaVirtGPU: AnathemaMetal
+// opens this inside each app (owner's decision, 2026-12-21). nvc_gpuclient=0: root and WindowServer only.
 static bool mayOpen(task_t task)
 {
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (uid == 0 || uid == 88) return true;
-    return mk_boot_arg("nvc_gpuclient", 0) == 1 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+    return mk_boot_arg("nvc_gpuclient", 1) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
 }
 
 IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -365,6 +436,11 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (!up || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
     if (!pollInit()) return kIOReturnNoMemory;
+    if (!clientsLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
+        if (!clientsLock) return kIOReturnNoMemory;
+    }
     NVCleanGPUClient *c = OSTypeAlloc(NVCleanGPUClient);
     if (!c) return kIOReturnNoMemory;
     if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
@@ -393,8 +469,13 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
     }
     account = glimit_open(owningTask);
     if (!account) return false;
-    if (first || nvc_accel_mock()) return true;     // mock: no RM, conn stays null, only parameters and syncs work
-    return nvc_accel_open(&conn) == AGPU_OK;
+    if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
+    if (!first && nvc_accel_open(&conn) != AGPU_OK) return false;
+    IOLockLock(clientsLock);
+    nextClient = openClients;
+    openClients = this;
+    IOLockUnlock(clientsLock);
+    return true;
 }
 
 IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
@@ -518,7 +599,7 @@ IOReturn NVCleanGPUClient::vmInit(const agpu_vm_init *a)
     IOLockLock(lock);
     if (vmReady) { IOLockUnlock(lock); return kIOReturnBadArgument; }
     int e = nvc_accel_vm_init(conn, a->kernel_managed_addr, a->kernel_managed_size);
-    if (!e) vmReady = true;
+    if (!e) vmReady = drew = true;
     IOLockUnlock(lock);
     return toIOReturn(e);
 }
@@ -578,13 +659,15 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     bool map = b->buf != nullptr;
     IOLockLock(lock);
     uint32_t h = bos.put(b, account);
+    if (h) { mapGen = mapGen % ((1u << (32 - kMapSlotBits)) - 1) + 1; b->mapId = mapIdFor(h, mapGen); }
+    const uint32_t mapId = b->mapId;
     IOLockUnlock(lock);             // from here another thread of the program can close it
     if (!h) { boFree(conn, b); return kIOReturnNoResources; }
     i->handle = h;
     i->domain = domain | (i->domain & (AGPU_BO_DOMAIN_MAPPABLE | AGPU_BO_DOMAIN_NO_SHARE));
     i->size = size;
     i->offset = 0;
-    i->map_handle = map ? h : 0;
+    i->map_handle = map ? mapId : 0;
     return kIOReturnSuccess;
 }
 
@@ -594,7 +677,7 @@ IOReturn NVCleanGPUClient::boInfo(uint64_t h, agpu_bo_info *out)
     Bo *b = bos.get(h);
     if (b) {
         bzero(out, sizeof(*out));
-        out->handle = (uint32_t)h; out->domain = b->domain; out->size = b->size; out->map_handle = b->buf ? h : 0;
+        out->handle = (uint32_t)h; out->domain = b->domain; out->size = b->size; out->map_handle = b->buf ? b->mapId : 0;
         out->tile_mode = b->tileMode; out->tile_flags = b->tileFlags;
     }
     IOLockUnlock(lock);
@@ -618,7 +701,8 @@ IOReturn NVCleanGPUClient::clientMemoryForType(UInt32 type, IOOptionBits *option
 {
     IOLockLock(lock);
     if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }      // not among the active calls that teardown waits for
-    Bo *b = bos.get(type);
+    Bo *b = bos.get(mapSlot(type));
+    if (b && b->mapId != type) b = nullptr;
     IOMemoryDescriptor *md = b ? b->buf : nullptr;
     if (md) md->retain();
     IOLockUnlock(lock);
@@ -772,6 +856,25 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 // ---- surface write fences (1.1) --------------------------------------------------------------------------------------
 // NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
+// The memory is found by its address in the connections of the same task: the one that asks is seldom the one that draws.
+IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
+{
+    *state = 0;
+    if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+    if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
+    IOReturn rc = kIOReturnNotFound;
+    IOLockLock(clientsLock);
+    for (NVCleanGPUClient *c = openClients; c && rc == kIOReturnNotFound; c = c->nextClient) {
+        if (c->task != task || !c->drew) continue;
+        IOLockLock(c->lock);        // its mappings stay as they are
+        if (!c->closing && nvc_accel_mapped(c->conn, t->va, t->size))
+            rc = scan_twin(task, t->surface_id, t->op, c->conn, t->va, t->size, t->pitch, state);
+        IOLockUnlock(c->lock);
+    }
+    IOLockUnlock(clientsLock);
+    return rc;
+}
+
 IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
 {
     uint32_t i, sets = 0;
@@ -851,6 +954,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         for (int i = 0; i < 5000 && nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv); i++)
             IOSleep(1);
     }
+    if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
     IOLockLock(lock);
     if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
@@ -917,7 +1021,9 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     // Waits: every fence a wait names exists already (NVK's submit thread holds back waits for unsubmitted points),
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
+    const uint64_t t0 = mk_now_ns();
     if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    const uint64_t t1 = mk_now_ns();
     if (!rc && c->gone) rc = kIOReturnNoDevice;
     if (!rc) {
         IOLockLock(c->lock);
@@ -935,7 +1041,7 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     }
     if (!rc) {
         for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
-        pollKick();
+        pollKick(c, t1, t1 - t0);
     }
     wait.drop();
     sig.drop();
@@ -1063,6 +1169,9 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         if (!sinLen || sinLen % sizeof(agpu_surface_write_fence) || sinLen / sizeof(agpu_surface_write_fence) > kSyncMax)
             return kIOReturnBadArgument;
         return surfaceWriteFence((const agpu_surface_write_fence *)sin, sinLen / sizeof(agpu_surface_write_fence));
+    case AGPU_SURFACE_TWIN:
+        if (!fits<agpu_surface_twin>(sinLen) || nout != 1) return kIOReturnBadArgument;
+        return surfaceTwin((const agpu_surface_twin *)sin, &out[0]);
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:
@@ -1145,6 +1254,11 @@ void NVCleanGPUClient::teardown()
     closing = true;
     IOLockUnlock(lock);
     if (clientLog()) mk_log("client: closing");
+    IOLockLock(clientsLock);        // from here no twin call finds this connection
+    for (NVCleanGPUClient **pp = &openClients; *pp; pp = &(*pp)->nextClient)
+        if (*pp == this) { *pp = nextClient; break; }
+    IOLockUnlock(clientsLock);
+    if (drew) scan_twin_gone(task);
     gsync_kick();
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);

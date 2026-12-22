@@ -1,5 +1,5 @@
 /*
- * agpu-shader-gen: makes src/uapi/agpu-shader.h, the compute program and its launch descriptor (QMD) that agpu-smoke
+ * agpu-shader-gen: makes agpu-shader.h, the compute program and its launch descriptor (QMD) that agpu-smoke
  * --engines and the driver's own test (src/nvos/gputest.c) run, with Mesa's compiler for NVIDIA GPUs (NAK, MIT licence).
  * One program for each compute class, because the instruction encoding, the descriptor's layout and the method that
  * starts it differ. Only needed to change the program or to add a class. The words of 0xcec0 in the header are from an

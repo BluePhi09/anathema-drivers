@@ -227,11 +227,13 @@ and waits on top of the resource manager's objects (`nvc_rmapi_op`).
 - A writer thread does all the writing the start waits for: the file system needs 4 KiB of stack, and NVIDIA's calls nest
   deeply on a 16 KiB one. `IO_SYNC` writes go to the drive but do not empty its cache, so the ones that matter end with
   `F_FULLFSYNC`.
-- The start waits for each new stage to be on the drive, and for nothing else. From the end of `rm_init_adapter` to the end of
+- The start waits for each new stage and each error line to be on the drive, and for nothing else. From the end of `rm_init_adapter` to the end of
   the display start the writer also follows the trace: whenever there is a new line it writes the record and has the drive empty
   its cache, rests 2 ms, and looks again. The thread that traces does not wait, take the writer's lock or wake it.
 - With `nvc_sync=1` every new trace line in that window is on the drive before the thread that made it goes on. This was the
-  default up to `adcb408f3ee3`, when the driver kept dying in places nobody knew. It cost 9 of 15.7 s.
+  default up to `adcb408f3ee3`, when the driver kept dying in places nobody knew. It cost 9 of 15.7 s on the test PC, and on
+  an RTX 5060 Ti 15.0 of the 15.9 s of the display start (964 flushes). `nvc_pause`, and a start after a boot that died in one,
+  still go line by line.
 - Every RM call of the modesetting core is traced before it is made. Waiting has limits (5 s for one write, a third of the
   start's time limit for all, 15 s for the flushes of the trace): past them the flusher writes alone, so a slow disk cannot use
   up the time limit. A write is skipped where the thread could not block (interrupts off, interrupt context).

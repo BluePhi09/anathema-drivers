@@ -1,7 +1,8 @@
 // AnathemaFB hardware layer: what the IOFramebuffer side (AnathemaFB.cpp) needs from a display engine.
-// Two backends: Intel Gen7.5 (Haswell) and Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) in hw_intel.cpp,
-// and QEMU's stdvga (Bochs DISPI) in hw_bochs.cpp, which exists so the framework can be exercised in a VM.
-// Written from Intel's public PRMs and QEMU's documented stdvga interface. No GPL code.
+// Three backends: Intel Gen7.5 (Haswell) and Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) in hw_intel.cpp,
+// QEMU's stdvga (Bochs DISPI) in hw_bochs.cpp, which exists so the framework can be exercised in a VM, and
+// virtio-gpu in hw_virtio.cpp (VMs: mode changes, later display-change events and more displays).
+// Written from Intel's public PRMs, QEMU's documented stdvga interface and the VIRTIO 1.2 specification. No GPL code.
 #pragma once
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -10,7 +11,7 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9 };
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
 
 // a display mode: the timing the link runs at, plus the source size scanned out of memory. For a scaled mode
 // (src smaller than active) the pipe's panel fitter / scaler stretches the source to the native timing.
@@ -75,9 +76,16 @@ struct FBHW {
 	bool curVisible;
 
 	uint32_t flags;                // anfb boot-arg bits
+	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
+	void *vhead;                   // virtio: this output's state
+	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16 };
+
+// virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
+// boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
+bool anvgpu3dOn(bool offered);
 
 static inline uint32_t rd32(FBHW *h, uint32_t off) { return *(volatile uint32_t *)(h->mmio + off); }
 static inline void wr32(FBHW *h, uint32_t off, uint32_t v) { *(volatile uint32_t *)(h->mmio + off) = v; }
@@ -94,6 +102,33 @@ bool bochsProbe(FBHW *h);
 bool bochsStart(FBHW *h);
 bool bochsSetMode(FBHW *h, uint32_t idx);
 bool bochsWake(FBHW *h);
+
+// hw_virtio.cpp
+bool virtioProbe(FBHW *h);
+uint32_t virtioScanouts(FBHW *h);
+bool virtioAttachHead(FBHW *h, FBHW *primary, uint32_t index);
+bool virtioStart(FBHW *h);
+bool virtioSetMode(FBHW *h, uint32_t idx);
+uint32_t virtioStride(uint32_t width);
+bool virtioFlush(FBHW *h);
+bool virtioRefresh(FBHW *h);
+bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
+IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
+void virtioServer(FBHW *h, const void *task);                      // the task that has the framebuffer open
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);      // "AnathemaFBSurfaceBusy" (ANVGPU_TWIN_BUSY marks, AnaBusyMarks.h)
+IOReturn virtioPipeShow(FBHW *h, void *frame);                     // a VPipeFrame from the display pipe: flip to it
+void virtioPipeCopy(FBHW *h);
+bool virtioPipeDone(FBHW *h, uint64_t seq);                         // the host has taken that flip
+void virtioCollect(FBHW *h);                                        // surface blobs idle for 1 s let go
+void virtioPipeRelease(FBHW *h);                                    // the pipe stopped: the framebuffer again
+void virtioHostVisible(FBHW *h, uint64_t *base, uint64_t *len);     // the host-visible region (physical)
+bool virtioCursorImage(FBHW *h, const uint32_t *argb64x64, uint32_t hotX, uint32_t hotY);   // spin-lock safe
+void virtioCursorHide(FBHW *h);                                                          // spin-lock safe
+void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible);                     // spin-lock safe
+void virtioStop(FBHW *h);
+void virtioSleep(FBHW *h);
+bool virtioWake(FBHW *h);
+void virtioFree(FBHW *h);
 
 // hw_intel.cpp
 FBKind intelKind(uint16_t did);

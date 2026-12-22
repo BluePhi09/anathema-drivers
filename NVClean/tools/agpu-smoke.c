@@ -26,13 +26,14 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "../src/uapi/AnathemaGPU.h"
-#include "../src/uapi/agpu-shader.h"
+#include "agpu-shader.h"
 
 /* IOKit and CoreFoundation, the parts used */
 typedef mach_port_t io_object_t;
@@ -722,11 +723,22 @@ static uint32_t rbind(struct race *r, uint32_t op, uint32_t h, uint64_t va)
     struct agpu_vm_bind b = { 1, 0, 0, 0, 0, 0, (uint64_t)(uintptr_t)&o };
     return rcall(r, AGPU_VM_BIND, &b, sizeof b, 0, 0, 0, 0);
 }
+/* a fault in this program: where, and which racing thread (kind) was in it */
+static __thread int raceKind = -1;
+static void faulted(int sig, siginfo_t *si, void *uc)
+{
+    char l[160];
+    int n = snprintf(l, sizeof l, "FAIL fault                   signal %d at %p, racing thread kind %d\n", sig, si ? si->si_addr : 0, raceKind);
+    (void)uc;
+    if (write(1, l, (size_t)n) < 0 || (console >= 0 && write(console, l, (size_t)n) < 0)) {}
+    _exit(3);
+}
 static void *raceUser(void *p)
 {
     struct race *r = ((struct racer *)p)->r;
     const int kind = ((struct racer *)p)->kind;
     const uint32_t word = ((struct racer *)p)->word;
+    raceKind = kind;
     uint64_t own = 0, h, v, at, len;
     uint32_t i, e;
     for (i = 0; !r->stop; i++) {
@@ -741,16 +753,18 @@ static void *raceUser(void *p)
             rnote(r, e, 0);
             if (!e && (e = rbind(r, AGPU_VM_BIND_OP_UNMAP, 0, RACE_VA))) rnote(r, e, 0);
             break;
-        case 11:
+        case 11: {      /* mapped, written, unmapped, by its map handle, while the buffer is closed */
+            struct agpu_bo_info b;
             at = len = 0;
-            if (!IOConnectMapMemory64(r->c, x, mach_task_self(), &at, &len, kIOMapAnywhere)) {
+            if (rcall(r, AGPU_BO_INFO, 0, 0, &h, 0, &b, sizeof b) || !b.map_handle) { rnote(r, R_NOTFOUND, 0); break; }
+            if (!IOConnectMapMemory64(r->c, (uint32_t)b.map_handle, mach_task_self(), &at, &len, kIOMapAnywhere)) {
                 volatile uint32_t *q = (volatile uint32_t *)(uintptr_t)at;
                 q[word] = i; q[len / 4 - 1 - word] = i;
                 e = q[word] != i;          /* the pages are this program's for as long as it has them mapped */
                 rnote(r, e ? 1 : 0, 0);
-                IOConnectUnmapMemory64(r->c, x, mach_task_self(), at);
+                IOConnectUnmapMemory64(r->c, (uint32_t)b.map_handle, mach_task_self(), at);
             }
-            break;
+            break; }
         case 12: { struct agpu_bo_info b; rnote(r, rcall(r, AGPU_BO_INFO, 0, 0, &h, 0, &b, sizeof b), 0); break; }
         case 20: {
             struct { struct agpu_sync_wait w; struct agpu_sync_point p; } w = { { 200000, 0, 1 }, { x, 0, 5 } };
@@ -791,10 +805,13 @@ static uint32_t raceMake(struct race *r, int what)
     }
     return rcall(r, AGPU_SYNC_CREATE, 0, 0, &v, &v, 0, 0) ? 0 : (uint32_t)v;
 }
+/* One thread maps the buffers: IOKit gives every map of one buffer in a task the same mapping (kIOMapUnique is not among the
+ * options a program may pass) and IOConnectUnmapMemory64 takes it, whatever the address, from under any other thread that
+ * has it (SIGSEGV on the 5060 Ti in land4-race and land5-race; xnu IOUserClient.cpp, is_io_connect_unmap_memory_from_task). */
 static int races(const struct bo *sys, int32_t ch, uint32_t s, const uint32_t *classes)
 {
     static const struct { const char *name; uint32_t end; int kinds[4]; } t[] = {
-        { "race: channels", AGPU_CHANNEL_FREE, { 0, 0, 1, 1 } }, { "race: buffers", AGPU_BO_CLOSE, { 10, 11, 11, 12 } },
+        { "race: channels", AGPU_CHANNEL_FREE, { 0, 0, 1, 1 } }, { "race: buffers", AGPU_BO_CLOSE, { 10, 11, 12, 12 } },
         { "race: sync objects", AGPU_SYNC_DESTROY, { 20, 20, 21, 22 } } };
     uint32_t i, k, n, r, r2 = 0, bad;
     int go = 1;
@@ -1303,6 +1320,10 @@ int main(int argc, char **argv)
     int i, only = 0, more = 0, race = 0, fault = 0, abi = 0;
     uint32_t r;
     uint64_t ver, feat;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = faulted; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0);
     io_object_t svc;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sync")) only = 1;

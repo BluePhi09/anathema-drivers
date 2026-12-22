@@ -24,9 +24,36 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use), one boot:** `agpu-smoke`'s basics,
 limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `race`, `fault`, anything longer than these tests, Metal.
 
-## This branch: the first GPU work on Turing (21 December 2026)
+## `main` merged into this branch (22 December 2026)
 
-It is `agent/nvclean` (`e443c6ee`, with PR #334) + `agent/nvclean-turing` (`2e0c968`) + destinal's `agent/nvclean-sysmem-maps` (`d32b65a3`) and his
+`main` has had NVClean since PR #421, without this branch. `90070036` of it is merged here. **The merged code has not booted on a card.** Both sides are in it:
+
+- **From here:** the early hold of the screen, the record with its writer thread, time budget and history, the skip rule, the panic screen, the orderly end of a failed start, the
+  driver's GPU tests, Turing's compute program, the checks and refusals that say what RM refused, `agpu-smoke --limits/--speed/--log`.
+- **From `main`:** the display pipe for WindowServer on Blackwell (`nvc_pipe`, `scanpipe.cpp`, `cardcopy.cpp`; off unless asked for), interface 1.3 with surface twins, large RM buffers in one
+  piece, the stack watch, map handles that are never used again (they end the crash of `agpu-smoke --race`, which was the program's: IOKit gives a program one mapping per buffer).
+- **Who may open the GPU interface is as on `main`:** root, WindowServer and the user who is logged in. `nvc_gpuclient=0` narrows it. Channels in total: 256.
+- **One rule made of two, the record:** a stage or an error line is on the drive before the start goes on, a writer thread follows with the rest, and after a boot that died in the start every line waits.
+- **An open that comes too early** waits under our lock, also `main`'s new wait in `newUserClient`.
+
+**For whoever rebases on this (destinal's GA10x work):** `regs.h`, `nv.c`, `gpuclient.cpp` and `gpulimit.cpp` are exactly `main`'s, and so is the race test in `agpu-smoke.c`. What differs from
+`main` in the other files of that work, and why it has to:
+
+| File | Lines +/- | What |
+|---|---|---|
+| `src/nvos/gpu.c` | 72/10 | **rewritten: `nvc_gpu_stop`, `nvc_gpu_interrupt`.** A failed start ends in the order Linux uses, with no interrupt, timer or work item left over; before, one could use freed memory. `mk_screen_hold` can say no: WindowServer has the screen already |
+| `src/nvos/accel.c` | 31/6 | additions: `noteFailure`, `nvc_accel_chan_info`. **`doorbellCheck` runs on every family, not only with `mmu_ver == 3`**; the saved context's GP words are printed for that one only |
+| `src/nvos/check.c` | 13/9 | what `nvc_sync` means when it is not given; `times_seen` can be called by two threads |
+| `src/rm/accel_rm.c` | 6/2 | channel RAM is read only where RM says that it exists: on Turing the offsets are other registers |
+| `src/mk.h` | 18/2 | declarations; `mk_screen_hold` returns an int |
+| `src/nvos/family.c` | 1/1 | a comment |
+| `tools/agpu-shader.h`, `agpu-shader-gen.c` | new layout | one row for each compute class instead of one program: a new family adds a device to the generator and gets a row (`agpu_shader_for(class)`) |
+| `tools/gpumodel.h`, `rmmodel.h` | 15/10, 13/11 | the model takes the program of the class it is asked for; 20 channels instead of 8, for `--limits` |
+| `tools/clientcheck/clientcheck.cpp` | 4/3 | runs `--limits` and `--speed` too; waits for a closed connection's memory |
+
+## The first GPU work on Turing (21 December 2026)
+
+It is `agent/nvclean` (`e443c6ee`, with PR #334) + `agent/nvclean-turing` (`2e0c968`) + destinal's `agent/nvclean-sysmem-maps` (`d32b65a3`) and their
 test fix `c71ba0bf`. Build `a5ccea33a663` of it has had one boot on the GTX 1650, with the GPU test. destinal is preparing one PR to `main` that includes this branch;
 nobody merges it on their own.
 
@@ -35,7 +62,7 @@ New here:
 - **`nvc_gputest=1`**: the driver tests the GPU by itself, once the desktop is there, and writes `/private/var/db/nvclean.gpu` (README, "The GPU test";
   `src/nvos/gputest.c`). It is in the driver because it then needs no program on a volume that mounts, no login and no second boot.
 - **A compute program for Turing** (class 0xC5C0): `tools/agpu-shader-gen.c` makes one for each class with Mesa's compiler, into
-  `src/uapi/agpu-shader.h`. The Blackwell one is unchanged.
+  `tools/agpu-shader.h`. The Blackwell one is unchanged.
 - **Every Turing value of the GPU path has a public source**: [docs/SOURCES.md](docs/SOURCES.md).
 - The doorbell is compared with RM's on Turing too; registers that only Ampere and later have are not read on Turing.
 
@@ -68,10 +95,11 @@ Results for build `a5ccea33a663` (the sources of commit `1be76ca`; later commits
 The FAT32 stick did not mount by itself in macOS, although the collection was linked without the `lifs` shim. Its first partition has the EFI type, which macOS does not
 normally mount on its own. `diskutil mount` has not been tried, so whether the relink fixed mounting is still open on the PC.
 
-Not taken: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
+Not taken then, in since the merge of `main`: destinal's `763598fe` and `3f64c21b` (large RM buffers in one piece, against running out of kernel mapping entries). They apply cleanly,
 but they change the early start, which has worked in every boot on this card. Take them if a panic about mapping entries ever shows up.
 
-Decided on 21 December 2026: those two stay out unless such a panic appears. This branch merges only when m1guelkx has said yes and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
+Decided on 21 December 2026: those two stay out unless such a panic appears. (Since 22 December they are in with the merge of `main`, m1guelkx's decision, so the early start
+has a part that no boot on this card has seen.) This branch merges only when m1guelkx has said yes and destinal's open conditions for the GPU interface are settled. After the two boots, the test collection is linked once more without the
 `com.apple.iokit.IOHIDFamily` override (`main` dropped it in #173), once keyboard and mouse have been seen working without it in QEMU. **That boot has passed: no collection has the
 override from now on.**
 
@@ -181,7 +209,7 @@ held while EXEC uses it, and three more faults found by reading. The GPU test in
   two boots, 220 checks each, all passed: who may open (WindowServer's real task and user), each limit for one program and in total, a buffer that is closed while mapped, transfer chains
   of 5000 on a 16 KiB stack, channels, buffers and sync objects freed while four threads use them (3 s each, about 16,000 objects), the report on hung channels while they are
   freed, 40 connections closed under calls. Nothing was left over. The same test with the channel hold taken out panicked the kernel in the channel race. Not shown there: a console
-  user let in by `nvc_gpuclient=1`, because nobody is logged in on the test volume (host only).
+  user who is logged in (then only with `nvc_gpuclient=1`), because nobody is logged in on the test volume (host only).
 - **QEMU, faked card, `nvc_gputest=3` with the fault step:** 11 of 11 steps, then the login screen. The failure cases (resets, wrong data, a hang) were not repeated; the test and the record are unchanged since `f139e9364ada`.
 - **QEMU, this build:** login screen with either collection; without the override the keyboard types and erases and a USB tablet moves the pointer.
 

@@ -32,6 +32,7 @@ void mk_init(void)
     if (!screenLock) screenLock = IOLockAlloc();
     mk_maps_init();
     trace_init();
+    mk_stack_watch_init();
 }
 
 uint64_t mk_load_ns(void) { return t_start ? mk_now_ns() - t_start : 0; }
@@ -45,6 +46,7 @@ static const uint32_t kLogStack = 4096;
 static void __attribute__((noinline)) vlogNow(const char *fmt, va_list ap)
 {
     char buf[512];
+    mk_stack_probe("log");
     uint64_t ms = (mk_now_ns() - t_start) / 1000000;
     vsnprintf(buf, sizeof(buf), fmt, ap);
     size_t n = strlen(buf);
@@ -91,8 +93,8 @@ int mk_boot_arg_str(const char *name, char *buf, size_t size)
 }
 
 // ---- memory ----------------------------------------------------------------------------------------------------
-void *mk_alloc(size_t size) { return IOMallocZero(size); }
-void mk_free(void *p, size_t size) { if (p) IOFree(p, size); }
+void *mk_alloc(size_t size) { mk_stack_probe("alloc"); return IOMallocZero(size); }
+void mk_free(void *p, size_t size) { mk_stack_probe("free"); if (p) IOFree(p, size); }
 void *mk_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 void *mk_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 void *mk_memset(void *d, int c, size_t n) { return memset(d, c, n); }
@@ -108,19 +110,20 @@ static IOOptionBits cacheBits(int cache)
 
 struct mk_dma { IOBufferMemoryDescriptor *md; };
 
-mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits)
+static mk_dma *dmaAlloc(uint64_t size, int contiguous, int cache, unsigned addr_bits, uint64_t align, bool quiet)
 {
     mk_dma *d = (mk_dma *)IOMallocZero(sizeof(*d));
     if (!d) return nullptr;
     size = round_page(size ? size : 1);
-    mach_vm_address_t mask = addr_bits >= 64 ? ~(mach_vm_address_t)PAGE_MASK
-                                             : (((mach_vm_address_t)1 << addr_bits) - 1) & ~(mach_vm_address_t)PAGE_MASK;
+    mach_vm_address_t mask = addr_bits >= 64 ? ~(mach_vm_address_t)(align - 1)
+                                             : (((mach_vm_address_t)1 << addr_bits) - 1) & ~(mach_vm_address_t)(align - 1);
     IOOptionBits opt = kIODirectionInOut | cacheBits(cache) | (contiguous ? kIOMemoryPhysicallyContiguous : 0);
     mk_trace("dma alloc %llu KiB %s cache %d %u-bit", size >> 10, contiguous ? "contig" : "scattered", cache, addr_bits);
     d->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opt, size, mask);
     if (!d->md || d->md->prepare() != kIOReturnSuccess) {
         if (d->md) d->md->release();
         IOFree(d, sizeof(*d));
+        if (quiet) return nullptr;
         mk_log("DMA allocation of %llu bytes (%s, %u address bits) failed", size, contiguous ? "contiguous" : "scattered",
                addr_bits);
         mk_trace_error("dma alloc %llu KiB FAILED", size >> 10);
@@ -128,6 +131,16 @@ mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bit
     }
     bzero(d->md->getBytesNoCopy(), (size_t)size);
     return d;
+}
+
+mk_dma *mk_dma_alloc(uint64_t size, int contiguous, int cache, unsigned addr_bits)
+{
+    return dmaAlloc(size, contiguous, cache, addr_bits, PAGE_SIZE, false);
+}
+
+mk_dma *mk_dma_alloc_aligned(uint64_t size, uint64_t align, int cache, unsigned addr_bits)
+{
+    return dmaAlloc(size, 1, cache, addr_bits, align, true);
 }
 
 void mk_dma_free(mk_dma *d)
@@ -260,6 +273,7 @@ int mk_can_block(void) { return ml_get_interrupts_enabled() && !ml_at_interrupt_
 // IODelay blocks the thread (other threads run) when it is preemptible and the wait is not tiny; otherwise it spins.
 void mk_delay_us(uint64_t us)
 {
+    mk_stack_probe("delay");
     if (us >= 2000 && mk_can_block()) { IOSleep((unsigned)((us + 999) / 1000)); return; }
     while (us) {
         unsigned n = us > 1000000 ? 1000000 : (unsigned)us;
@@ -278,6 +292,7 @@ static void threadMain(void *p, wait_result_t)
 {
     ThreadStart s = *(ThreadStart *)p;
     IOFree(p, sizeof(ThreadStart));
+    mk_stack_probe("thread");       // our threads are watched from their start
     s.fn(s.arg);
     thread_terminate(current_thread());
 }
@@ -303,6 +318,7 @@ static volatile uint8_t *markLow, *markHigh;
 // Fills the caller's unused stack; false if its size makes no sense. Inline: the callers' own frames stay out of it.
 static inline __attribute__((always_inline)) bool stackFill(volatile uint8_t **low, volatile uint8_t **high)
 {
+    mk_stack_check("mark");     // the deepest use so far is read before the marking fills the stack again
     volatile uint8_t *sp;
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
     uintptr_t left = OSKernelStackRemaining();
@@ -351,6 +367,122 @@ uint32_t mk_stack_left(void)
     return left > 65536 ? 65536 : (uint32_t)left;
 }
 
+// ---- deepest stack use per thread (nvc_stackwatch=0 turns it off) --------------------------------------------------
+// The callbacks RM and the modesetting core call most (memory, locks, delays, time, logging) note how deep the
+// calling thread is in its kernel stack; a new deepest point keeps a backtrace. The first time a thread is seen, the
+// unused part of its stack is filled; the thread itself reads later how far the fill was overwritten, which counts
+// what the kernel's own functions under ours took. mk_stack_report logs what is new: which path does not fit 16 KiB.
+namespace {
+struct StackRec {
+    volatile uint64_t tid;
+    uintptr_t base;                     // lowest address of the thread's stack
+    volatile uint32_t used, told;       // deepest callback seen; how much of it is logged
+    volatile uint32_t fillUsed, fillTold, calls;
+    const char *where;
+    uint32_t nbt;
+    void *bt[20];
+};
+const int kStackRecs = 128;
+StackRec stackRec[kStackRecs];
+uint32_t stackSize;                     // 0: not watching
+}
+
+void mk_stack_watch_init(void)
+{
+    if (!mk_boot_arg("nvc_stackwatch", 1)) return;
+    uint64_t pages = mk_boot_arg("kernel_stack_pages", 4);
+    stackSize = (uint32_t)((pages >= 4 && pages <= 64 ? pages : 4) * 4096);
+    mk_log("stack watch: %u-byte kernel stacks; backtrace addresses below are relative to mk_stack_probe at %p",
+           stackSize, (void *)&mk_stack_probe);
+}
+
+static StackRec *stackRecOf(uint64_t tid, bool claim)
+{
+    for (int i = 0; i < kStackRecs; i++) {
+        uint64_t t = stackRec[i].tid;
+        if (t == tid) return &stackRec[i];
+        if (!t && claim && OSCompareAndSwap64(0, tid, (volatile UInt64 *)&stackRec[i].tid)) return &stackRec[i];
+        if (!t && !claim) return nullptr;
+    }
+    return nullptr;
+}
+
+static void stackFill(StackRec *r, uintptr_t sp, uint32_t left)
+{
+    r->base = sp - left;
+    for (volatile uint64_t *p = (volatile uint64_t *)((r->base + 256 + 7) & ~(uintptr_t)7); (uintptr_t)p < sp - 512; p++)
+        *p = 0xA5A5A5A5A5A5A5A5ULL;
+}
+
+static void stackScan(StackRec *r)
+{
+    const volatile uint64_t *p = (const volatile uint64_t *)((r->base + 256 + 7) & ~(uintptr_t)7), *end;
+    uintptr_t sp;
+    __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+    // a thread that blocked with a continuation may run on another stack now: that one is filled, the old one not read
+    uint32_t left = (uint32_t)OSKernelStackRemaining();
+    if (sp - left != r->base) { stackFill(r, sp, left); return; }
+    end = (const volatile uint64_t *)(sp - 512);
+    while (p < end && *p == 0xA5A5A5A5A5A5A5A5ULL) p++;
+    uint32_t u = stackSize - (uint32_t)((uintptr_t)p - r->base);
+    if (u > r->fillUsed) r->fillUsed = u;
+}
+
+__attribute__((noinline)) void mk_stack_probe(const char *where)
+{
+    if (!stackSize || ml_at_interrupt_context()) return;
+    uintptr_t sp;
+    __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+    uint32_t left = (uint32_t)OSKernelStackRemaining();
+    if (left >= stackSize) return;
+    uint32_t used = stackSize - left;
+    uint64_t tid = thread_tid(current_thread());
+    StackRec *r = stackRecOf(tid, true);
+    if (!r) return;
+    if (!r->base) { stackFill(r, sp, left); r->calls = 0; }
+    else if ((++r->calls & 255) == 0) stackScan(r);
+    if (used < 3072 || used < r->used + 128) return;     // shallow points take no backtrace
+    // past three quarters of the stack: said at once on the console (serial), before an overflow takes the log along
+    if (used > stackSize / 4 * 3 && r->used <= stackSize / 4 * 3) printf("nvclean: stack: thread %llu %u of %u bytes in %s\n", (unsigned long long)tid, used, stackSize, where);
+    r->where = where;
+    r->nbt = OSBacktrace(r->bt, 20);
+    r->used = used;
+}
+
+void mk_stack_check(const char *where)
+{
+    if (!stackSize || ml_at_interrupt_context()) return;
+    StackRec *r = stackRecOf(thread_tid(current_thread()), false);
+    if (r && r->base) stackScan(r);
+    (void)where;
+}
+
+void mk_stack_report(const char *when)
+{
+    if (!stackSize) return;
+    mk_stack_check(when);
+    for (int i = 0; i < kStackRecs; i++) {
+        StackRec *r = &stackRec[i];
+        if (!r->tid) break;
+        uint32_t used = r->used, fill = r->fillUsed;
+        if (used <= r->told && fill <= r->fillTold) continue;
+        r->told = used; r->fillTold = fill;
+        char bt[20 * 12 + 1];
+        size_t n = 0;
+        uintptr_t ref = (uintptr_t)&mk_stack_probe;
+        for (uint32_t k = 1; k < r->nbt && n + 13 < sizeof(bt); k++)   // frame 0 is mk_stack_probe itself
+        {
+            uintptr_t a = (uintptr_t)r->bt[k];
+            n += snprintf(bt + n, sizeof(bt) - n, a >= ref ? " +%llx" : " -%llx", (unsigned long long)(a >= ref ? a - ref : ref - a));
+        }
+        bt[n] = 0;
+        mk_log("stack (%s): thread %llu at most %u of %u bytes in a callback (%s), %u counting the kernel's under it;%s",
+               when, (unsigned long long)r->tid, used, stackSize, r->where ? r->where : "?", fill, bt);
+        mk_trace_pin("stack: thread %llu %u/%u (%s), filled %u", (unsigned long long)r->tid, used, stackSize,
+                     r->where ? r->where : "?", fill);
+    }
+}
+
 uint64_t mk_thread_id(void) { return thread_tid(current_thread()); }
 uint32_t mk_cpu_number(void) { return 0; }
 
@@ -374,7 +506,7 @@ uint64_t mk_memory_size(void)
 
 mk_mutex *mk_mutex_alloc(void) { return (mk_mutex *)lck_mtx_alloc_init(grp, LCK_ATTR_NULL); }
 void mk_mutex_free(mk_mutex *m) { if (m) lck_mtx_free((lck_mtx_t *)m, grp); }
-void mk_mutex_lock(mk_mutex *m) { lck_mtx_lock((lck_mtx_t *)m); }
+void mk_mutex_lock(mk_mutex *m) { mk_stack_probe("lock"); lck_mtx_lock((lck_mtx_t *)m); }
 int mk_mutex_trylock(mk_mutex *m) { return lck_mtx_try_lock((lck_mtx_t *)m) ? 1 : 0; }
 void mk_mutex_unlock(mk_mutex *m) { lck_mtx_unlock((lck_mtx_t *)m); }
 
@@ -628,13 +760,47 @@ void screen_start_pending(bool on)
     IOLockUnlock(screenLock);
 }
 
-// The start ends by itself: once drawing is stopped, by its time limit. Before that it waits for the Data volume, at most
-// 30 s, and sets the resource manager up. The two limits here only back that up. An open that goes on without the start
-// makes mk_screen_hold refuse, so the start cannot begin under a WindowServer that draws.
+// With screenLock held: waits until the start is over; is it? It ends by itself: once drawing is stopped, by its time limit.
+// Before that it waits for the Data volume, at most 30 s, and sets the resource manager up. The two limits here only back that up.
+static bool screenWaitStart(uint64_t t0)
+{
+    uint64_t deadline;
+    while (screenPending) {
+        uint64_t since = screenHolds ? screenHeldNs : t0, max = screenHolds ? mk_start_limit_s() + 15 : 90;
+        if (mk_now_ns() - since > max * 1000000000ULL) break;
+        clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+        IOLockSleepDeadline(screenLock, &screenPending, deadline, THREAD_UNINT);
+    }
+    return !screenPending;
+}
+
+// Nothing is open or being opened yet, so the text console may still take the new screen: IOFramebuffer makes it give that up
+// when the open comes.
+void screen_client_wait(void)
+{
+    if (!screenLock) return;
+    uint64_t t0 = mk_now_ns();
+    IOLockLock(screenLock);
+    bool waits = screenPending && !screenOpened, over = true;
+    if (waits) {
+        IOLockUnlock(screenLock);
+        mk_trace_pin("framebuffer client: waiting for the GPU start");
+        IOLockLock(screenLock);
+        over = screenWaitStart(t0);
+    }
+    IOLockUnlock(screenLock);
+    if (!waits) return;
+    uint64_t ms = (mk_now_ns() - t0) / 1000000;
+    if (over) mk_trace_pin("framebuffer client: went on after %llu ms", ms);
+    else mk_trace_pin_error("framebuffer client: the GPU start is not over after %llu ms, going on", ms);
+    mk_log("framebuffer client: came before the display, waited %llu ms", ms);
+}
+
+// An open that goes on without the start makes mk_screen_hold refuse, so the start cannot begin under a WindowServer that draws.
 void screen_opening(void)
 {
     if (!screenLock) return;
-    uint64_t t0 = mk_now_ns(), deadline;
+    uint64_t t0 = mk_now_ns();
     IOLockLock(screenLock);
     bool waits = screenWaiting = screenPending;
     if (waits) {
@@ -642,13 +808,7 @@ void screen_opening(void)
         mk_trace_pin("framebuffer open: waiting for the GPU start");
         IOLockLock(screenLock);
     }
-    while (screenPending) {
-        uint64_t since = screenHolds ? screenHeldNs : t0, max = screenHolds ? mk_start_limit_s() + 15 : 90;
-        if (mk_now_ns() - since > max * 1000000000ULL) break;
-        clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
-        IOLockSleepDeadline(screenLock, &screenPending, deadline, THREAD_UNINT);
-    }
-    bool over = !screenPending, taken = screenTaken;
+    bool over = screenWaitStart(t0), taken = screenTaken;
     screenOpened = true;
     screenWaiting = screenTaken = false;
     // IOFramebuffer gave the text console up before it came here (newUserClient). If the new screen was handed over in

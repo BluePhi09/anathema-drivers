@@ -9,7 +9,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
-#include "../src/uapi/agpu-shader.h"
+#include "agpu-shader.h"
 
 struct gm { void *who; uint32_t cls[8], r[8][4096], inl; struct { uint32_t n, m, op, s; } rest; };      /* rest: of a method whose data goes on in the next push */
 enum { GM_ON, GM_FAULT, GM_WAIT, GM_REFUSED };

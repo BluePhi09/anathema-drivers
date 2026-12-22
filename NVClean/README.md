@@ -1,6 +1,6 @@
 # nvclean
 
-A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and, with its display untested,
+A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and
 Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
 mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
 no accelerator yet.
@@ -15,9 +15,11 @@ no accelerator yet.
 
 **Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). Both of the driver's own
 GPU tests have passed on it, one boot each: channels, copies, a compute program, a 3D clear, a full ring and recovery from a fault.
-A normal program has used it too: `agpu-smoke` passed `basics`, `limits` and `speed` through the user client (22 December, one boot; `race` and `fault` not run).** See
+A normal program has used it too: `agpu-smoke` passed `basics`, `limits` and `speed` through the user client (22 December, one boot; `race` and `fault` not run), and NVK, Mesa's Vulkan driver, passed its small tests down to a draw. These boots were of builds
+from before `main` was merged into this branch.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
-On Blackwell only an RTX 5060 Ti in a VM has run it, without the display: GSP starts, and the GPU user client's smoke test passed ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md)).
+On Blackwell only an RTX 5060 Ti in a VM has run it: GSP starts, the GPU user client's smoke test passes, and the display was lit at 2560x1440, 60 Hz over
+DisplayPort ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md); 19 December, and later rounds there).
 
 **Provenance:** destinal's branches (this one, PR #334, and later) used facts-only notes from a separate team that had
 read another driver. Each fact used now names its public source ([docs/SOURCES.md](docs/SOURCES.md)), and the design
@@ -25,8 +27,8 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38, one boot; race and fault not run |
-| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work, the display has not been run |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38, and Vulkan through NVK, one boot each; race and fault not run |
+| Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
 | Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 ## Before anyone else runs it
@@ -38,22 +40,25 @@ starts on one RTX 5060 Ti in a VM. On Turing, build 0115a4f4c01d (GTX 1650, 22 D
 That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
 have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
-this section. Programs that can open it: root's and WindowServer's, unless a boot argument lets more in.
+this section. Programs that can open it: root's, WindowServer's and those of the user who is logged in, unless a boot argument narrows it.
 
 **Who can open it, and what they can do** (since 21 December 2026; builds up to f139e9364ada are open to every program of every user who is logged in, have no
 limits, and have the faults listed below: **none of them may be handed out**). The interface is there once the display is up.
 
-- **Root and WindowServer (user 88), nobody else.** `nvc_gpuclient=1` in the boot line, for tests, also lets in the console user's programs: every program of every user who
-  is logged in at the machine (`kIOClientPrivilegeLocalUser`), with no question to the user.
+- **Root, WindowServer (user 88) and the console user's programs**, as AnathemaVirtGPU: every program of every user who is logged in at the machine
+  (`kIOClientPrivilegeLocalUser`), with no question to the user. AnathemaMetal opens it inside each app, so Metal in apps needs it. `nvc_gpuclient=0`
+  narrows it to root and WindowServer.
 - **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
 
   | | One program | All together |
   |---|---|---|
   | System memory: buffers' pages, and 4 KiB for each object | a quarter of the RAM | half of the RAM |
   | Video memory as RM hands it out: buffers and page tables | 3/4 of the card's | 7/8 of the card's |
-  | Channels | 16 | 64 |
+  | Channels | 16 | 256 |
   | Connections | 32 | 256 |
 
+  Boot arguments change them (0 = the default): `nvc_lim_sys`, `nvc_lim_vram` (MiB), `nvc_lim_chan`, `nvc_lim_conn` for one program, the same with `_all` for all
+  programs. A refusal is in the kernel log ("client: ... refused ..."), with the limit and its boot argument, the first 16 times a boot.
   A buffer that was closed while the program still has it mapped stays counted. Not counted: what RM keeps for itself for a channel or a connection (their number bounds it),
   and pages kept alive only by a copy of a mapping (`mach_vm_remap`) after the mapping itself is gone. Nothing is set aside for WindowServer, so programs of root's can still
   leave it without.
@@ -62,6 +67,9 @@ limits, and have the faults listed below: **none of them may be handed out**). T
   - A mapping made (`IOConnectMapMemory64`) while the connection closes could use a freed buffer.
   - `VM_BIND` that takes a hole out of a binding could leave a piece mapped without a record of it, so the GPU still reached the buffer after it was freed.
   - Long chains of `SYNC_TRANSFER` overflowed the kernel's stack, and rings of them were never freed.
+  - A buffer's map handle was its handle, so an unmap that came after the close took the mapping of the next buffer under that
+    handle (IOKit unmaps any mapping of the memory it is given, at any address): a fault in the program, not freed memory. Found on
+    the 5060 Ti by agpu-smoke --race (land5-race); map handles are now never reused.
 - A program can keep the GPU busy or hang its own channel. The picture is drawn by the CPU, so it should stay; not tried.
 - It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
   address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can
@@ -120,6 +128,20 @@ Copy them once, after a normal boot (Apple's boot framebuffer works without the 
 them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED="gsp_ga10x.bin ucodes_ga10x.bin"
 ./build.sh` would embed them instead, for a collection that has the room.
 
+### A disk for the desktop on the card (experimental, `nvc_pipe=1`)
+
+What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
+
+| What | Where, owner and mode |
+|---|---|
+| both firmware files of the card's generation (above) | `/private/var/db/nvclean/`, root:wheel, 644; the kernel reads them, and without them the card is not started |
+| the Vulkan loader and NVK with its ICD file | `/Library/Anathema/Vulkan/`, root:wheel, readable by `_windowserver` |
+| the Metal layer, `AnathemaMetal.bundle` | `/System/Library/Extensions/` |
+| the CoreDisplay vendor patch | in the shared cache, which is signed again ad hoc and **no longer carries Apple's signature**: a relaxed check, only for test disks |
+
+Boot arguments: `nvc_pipe=1 anametal=1 anaiop=1 kernel_stack_pages=8`; AnathemaAccel has to be in the kext collection.
+The mock card needs no firmware files, so a run on the mock does not notice when they are missing.
+
 ## Boot arguments
 
 | | |
@@ -127,7 +149,7 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
 | `nvc_untested=1` | also take Ampere (RTX 30) and Ada (RTX 40) cards. They would run with Blackwell's firmware and Turing's registers, and have never been tried |
-| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang. Off by default |
+| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |
 | `nvc_dbg=N` | NVIDIA resource manager log level (0 everything, 4 errors only; default 3, warnings) |
@@ -136,10 +158,16 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
-| `nvc_gpuclient=1` | for tests: the GPU interface also opens for the console user's programs, not only for root and WindowServer |
+| `nvc_gpuclient=0` | the GPU interface opens only for root and WindowServer, not for the console user's programs (the default lets them in: Metal in apps) |
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
+| `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
+| `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |
+| `nvc_early=0` | with `nvc_pipe=1`: offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
+| `nvc_pipecopy=1` | with `nvc_pipe=1`: the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again. With a Metal layer that knows surface twins the frames never leave video memory: on a GB206 at 2560x1440, 59.95 Hz, scrolling went from 28 to 59 frames a second |
+| `nvc_pipecopy_fail=N` | a test: the N-th copy by the card fails. Pictures the display shows from video memory are then older in their pages: the last one stays on the screen until the Metal layer has written the pages again |
+| `nvc_pipeflip=1` | with `nvc_pipecopy=1`: the card makes each picture in a second surface and the display switches to it at the vertical blank, so no half-drawn picture is shown. Takes the video memory of one more picture |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
-| `nvc_sync=N` | how much the start waits for the record. Not given: for each stage only (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
+| `nvc_sync=N` | how much the start waits for the record. Not given: for each stage and each error line (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. `nvc_pause`, and a start after a boot that died in one, go line by line by themselves. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
@@ -193,11 +221,12 @@ is kept when the PC stops dead depends on `nvc_sync`:
 
 | What happened | Default | `nvc_sync=1` |
 |---|---|---|
-| Hard reset or power loss | The stage is always right: it is on the drive before the stage begins. From the end of `rm_init_adapter` on, a separate thread writes new lines as fast as the drive takes them, and nobody waits for it, so the lines of the last write or two can be missing | the last line is the last step |
+| Hard reset or power loss | The stage is always right: it is on the drive before the stage begins, and so is each error line. From the end of `rm_init_adapter` on, a separate thread writes new lines as fast as the drive takes them, and nobody waits for it, so the lines of the last write or two can be missing | the last line is the last step |
 | Hang with the rest of macOS alive | nothing is missing | nothing is missing |
 | Panic | the last write or two can be missing from the file, but the panic screen shows the stage and the last twelve lines from memory | nothing is missing |
 
-To find the exact call that resets the PC, boot once more with `nvc_sync=1`.
+The start after a boot that died in one writes line by line by itself, so its last line is the last step; `nvc_sync=1` asks for that
+from the first boot on.
 
 The previous boot's record is copied to `/private/var/db/nvclean.prev.state` before the next start overwrites it. When
 `result` still says `running` at the next boot, that boot stopped during the start. After two such boots in a row with the

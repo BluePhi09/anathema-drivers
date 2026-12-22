@@ -56,7 +56,7 @@ int nvkms_memcmp(const void *a, const void *b, size_t n) { return mk_memcmp(a, b
 size_t nvkms_strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 int nvkms_strcmp(const char *a, const char *b) { return os_string_compare(a, b); }
 void nvkms_usleep(NvU64 us) { mk_delay_us(us); }
-NvU64 nvkms_get_usec(void) { return mk_now_ns() / 1000; }
+NvU64 nvkms_get_usec(void) { mk_stack_probe("kms time"); return mk_now_ns() / 1000; }
 void nvkms_yield(void) { mk_yield(); }
 void nvkms_dump_stack(void) { mk_backtrace(); }
 /* kernel clients only: "user" addresses are kernel addresses */
@@ -251,6 +251,10 @@ static struct NvKmsKapiFunctionsTable kapi = { .versionString = NV_VERSION_STRIN
 static struct NvKmsKapiDevice *kdev;
 static struct NvKmsKapiMemory *kmem;
 static struct NvKmsKapiSurface *ksurf;
+static struct NvKmsKapiSurface *ksurf2;             /* nvc_pipeflip: in the same memory, surf2_off further */
+static NvU64 surf2_off;
+static struct NvKmsKapiRequestedModeSetConfig *flip_req;
+static NvU32 flip_head;
 static void *kmem_va;
 static NvU32 khead;
 static NvKmsKapiDisplay kdisplay;
@@ -258,7 +262,16 @@ static struct NvKmsKapiGpuInfo kgpu;
 static int kgpus;
 
 static void gpu_cb(const struct NvKmsKapiGpuInfo *info) { if (!kgpus++) kgpu = *info; }
-static void event_cb(const struct NvKmsKapiEvent *e) { mk_log("nvkms event %d", (int)e->type); }
+/* flips asked for and flips that have happened; NVKMS reports each at the blank (kapi.getFlipPendingStatus is declared, but
+ * this release never fills it in) */
+static volatile NvU32 flips_asked, flips_done;
+static void event_cb(const struct NvKmsKapiEvent *e)
+{
+    if (e->type != NVKMS_EVENT_TYPE_FLIP_OCCURRED) mk_log("nvkms event %d", (int)e->type);
+    else if (e->u.flipOccurred.head == flip_head && e->u.flipOccurred.layer == NVKMS_KAPI_LAYER_PRIMARY_IDX &&
+             flips_done != flips_asked)
+        __sync_fetch_and_add(&flips_done, 1);
+}
 
 static int kms_start(void)
 {
@@ -331,6 +344,8 @@ int nvc_mock_display_start(nvc_display *out)
     mk_memset(out, 0, sizeof(*out));
     mk_stack_mark();
     if (!d) goto done;
+    /* the drive flushes with each write, as nvc_steps_begin has it in a real display start */
+    mk_trace_sync(nvc_sync_lines(), nvc_sync_lines() != MK_SYNC_NONE);
     if (!d->bar1_ok && mk_boot_arg("nvc_bar1check", 1)) {
         if (nvc_mock_injected("bar1test")) DFAIL("display: not started: injected failure at stage bar1test");
         else DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
@@ -355,6 +370,15 @@ int nvc_mock_display_start(nvc_display *out)
     mock_va = mk_map_phys(bar1 + off, size, MK_CACHE_WC);
     if (!mock_va) { DFAIL("display: mock: mapping the surface failed"); goto done; }
     out->phys = bar1 + off;
+
+    /* nvc_mock_lines=N: as many trace lines as the modesetting core's RM calls make on a card (1900), and no calls */
+    if (mk_boot_arg("nvc_mock_lines", 0)) {
+        NvU32 k, n = (NvU32)mk_boot_arg("nvc_mock_lines", 0);
+        NvU64 t = mk_now_ns();
+        STEP("mock: trace lines");
+        for (k = 0; k < n && k < 100000; k++) mk_trace_all("mock: line %u of %u, as long as an RM call's", k + 1, n);
+        DLOG("display: mock: %u trace lines in %llu ms", k, (unsigned long long)ms_since(t));
+    }
 
     STEP("mock: test writes to the surface");
     {
@@ -420,7 +444,7 @@ int nvc_display_start(nvc_display *out)
     struct NvKmsKapiModeSetReplyConfig *reply = NULL;
     NvKmsKapiDisplay displays[16];
     NvU32 ndisp = 16, i, pitch, align;
-    NvU64 size, t0 = mk_now_ns();
+    NvU64 size, total, t0 = mk_now_ns();
     NvU8 compressible = 0;                  /* in: no compression wanted; out: what RM gave. Never NULL. */
     int found = 0, rc = -1, want60 = mk_boot_arg("nvc_60hz", 0) != 0;
 
@@ -432,8 +456,8 @@ int nvc_display_start(nvc_display *out)
         DFAIL("display: not started: CPU writes to video memory through BAR1 did not read back");
         goto done;
     }
-    /* Each step is a breadcrumb (a synchronous record write); every RM call the modesetting core makes is traced
-     * in check.c, and in the synchronous window written before it is made. */
+    /* Each step is a breadcrumb (a record write that the drive has flushed); every RM call the modesetting core makes
+     * is traced in check.c. */
     STEP("modesetting core (nvKmsModuleLoad)");
     if (!kms_start()) goto done;
     STEP("enumerate GPUs");
@@ -514,16 +538,18 @@ int nvc_display_start(nvc_display *out)
     align = res->caps.pitchAlignment ? res->caps.pitchAlignment : 256;
     pitch = (best.timings.hVisible * 4 + align - 1) / align * align;
     size = ((NvU64)pitch * best.timings.vVisible + 0xffff) & ~0xffffULL;
+    /* nvc_pipeflip: a second surface behind the first, for pictures made while the other is shown */
+    total = mk_boot_arg("nvc_pipeflip", 0) == 1 ? 2 * size : size;
     mk_memset(&mp, 0, sizeof(mp));
     mp.layout = NvKmsSurfaceMemoryLayoutPitch;
     mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-    mp.size = size;
+    mp.size = total;
     mp.useVideoMemory = NV_TRUE;
     mp.noDisplayCaching = NV_TRUE;          /* the CPU draws into it while it is shown */
     mp.compressible = &compressible;        /* written without a check (nvKmsKapiAllocateVideoMemory) */
     kmem = kapi.allocateMemory(kdev, &mp);
-    if (!kmem) { DFAIL("display: allocateMemory (%llu bytes) failed", (unsigned long long)size); goto done; }
-    DLOG("display: surface memory allocated: %llu bytes, pitch %u, compressible %u", (unsigned long long)size, pitch,
+    if (!kmem) { DFAIL("display: allocateMemory (%llu bytes) failed", (unsigned long long)total); goto done; }
+    DLOG("display: surface memory allocated: %llu bytes, pitch %u, compressible %u", (unsigned long long)total, pitch,
          compressible);
     STEP("mapping the surface");
     if (!kapi.mapMemory(kdev, kmem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &kmem_va) || !kmem_va) {
@@ -538,7 +564,7 @@ int nvc_display_start(nvc_display *out)
      * (on another PC, writes far into a large BAR1 were lost). Then clear to black. */
     {
         volatile NvU32 *p = kmem_va;
-        NvU64 n = size / 4, k, bad = 0;
+        NvU64 n = total / 4, k, bad = 0;
         NvU64 probe[4] = { 0, n / 3, (2 * n) / 3, n - 1 };
         for (k = 0; k < 4; k++) p[probe[k]] = 0x5a000000u | (NvU32)k;
         __asm__ volatile("sfence" ::: "memory");
@@ -550,7 +576,7 @@ int nvc_display_start(nvc_display *out)
         }
         DLOG("display: 4 of 4 test writes read back");
         STEP("clearing the surface");
-        mk_memset(kmem_va, 0, size);
+        mk_memset(kmem_va, 0, total);
         __asm__ volatile("sfence" ::: "memory");
         DLOG("display: surface cleared (last word reads 0x%08x)", p[n - 1]);
         panic_surf.pitch = pitch; panic_surf.width = best.timings.hVisible; panic_surf.height = best.timings.vVisible;
@@ -568,6 +594,18 @@ int nvc_display_start(nvc_display *out)
     ksurf = kapi.createSurface(kdev, &sp);
     if (!ksurf) { DFAIL("display: createSurface failed"); goto done; }
     DLOG("display: surface object made");
+    if (total > size) {
+        sp.planes[0].offset = size;
+        ksurf2 = kapi.createSurface(kdev, &sp);
+        surf2_off = size;
+        /* asked for before the mode set, which arms the display's completion notice */
+        if (ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, 1u << NVKMS_EVENT_TYPE_FLIP_OCCURRED))) {
+            DLOG("display: no flip events");
+            kapi.destroySurface(kdev, ksurf2);
+            ksurf2 = NULL;
+        }
+        DLOG("display: second surface %s", ksurf2 ? "made" : "refused: pictures go into the one that is shown");
+    }
 
     /* light the head */
     STEP("mode set");
@@ -604,6 +642,19 @@ int nvc_display_start(nvc_display *out)
     if (!kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) || reply->flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
         DFAIL("display: mode set failed (flip result %d)", (int)reply->flipResult);
         goto done;
+    }
+
+    /* a flip is the same request with nothing changed but the primary layer's surface */
+    if (ksurf2 && (flip_req = mk_alloc(sizeof(*flip_req)))) {
+        struct NvKmsKapiHeadRequestedConfig *h = &flip_req->headRequestedConfig[khead];
+        *flip_req = *req;
+        mk_memset(&h->flags, 0, sizeof(h->flags));
+        mk_memset(&h->cursorRequestedConfig, 0, sizeof(h->cursorRequestedConfig));
+        for (i = 0; i < NVKMS_KAPI_LAYER_MAX; i++)
+            mk_memset(&h->layerRequestedConfig[i].flags, 0, sizeof(h->layerRequestedConfig[i].flags));
+        h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_TRUE;
+        flip_head = khead;
+        flips_asked = flips_done = 0;
     }
 
     out->mode.width = best.timings.hVisible;
@@ -644,11 +695,50 @@ done:
     return rc;
 }
 
+/* src/rm/kapi_mem.c */
+void nvc_kapi_memory(const struct NvKmsKapiDevice *dev, const struct NvKmsKapiMemory *mem, NvU32 *hClient, NvU32 *hMem, NvU64 *size);
+
+/* The lit surface's memory object, to be duplicated (accel.c). 0: nothing is lit. */
+int nvc_display_memory(NvU32 *hClient, NvU32 *hMem, uint64_t *size)
+{
+    if (!kdev || !kmem || !ksurf) return 0;
+    NvU64 bytes = 0;
+    nvc_kapi_memory(kdev, kmem, hClient, hMem, &bytes);
+    *size = bytes;
+    return 1;
+}
+
+/* The second surface's offset from the first, in the memory and in the mapping. 0: there is none. */
+uint64_t nvc_display_second(void) { return kdev && ksurf2 && flip_req ? surf2_off : 0; }
+
+/* Shows the first (0) or second (1) surface from the next vertical blank on. Returns before that. 0: accepted. */
+int nvc_display_flip(int second)
+{
+    struct NvKmsKapiModeSetReplyConfig *reply;
+    int ok;
+    if (!nvc_display_second() || !(reply = mk_alloc(sizeof(*reply)))) return -1;
+    mk_memset(reply, 0, sizeof(*reply));
+    flip_req->headRequestedConfig[flip_head].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface = second ? ksurf2 : ksurf;
+    __sync_fetch_and_add(&flips_asked, 1);              /* before the request: the event may come at once */
+    ok = kapi.applyModeSetConfig(kdev, flip_req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    mk_free(reply, sizeof(*reply));
+    if (ok) panic_surf.va = (NvU8 *)kmem_va + (second ? surf2_off : 0);
+    return ok ? 0 : -1;
+}
+
+/* 1: the last flip has not happened yet, 0: it has, -1: there is no second surface */
+int nvc_display_flip_pending(void)
+{
+    return !nvc_display_second() ? -1 : flips_done != flips_asked;
+}
+
 void nvc_display_stop(void)
 {
     panic_surf.va = NULL;
     if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
+    if (flip_req) { mk_free(flip_req, sizeof(*flip_req)); flip_req = NULL; }
+    if (ksurf2) { kapi.destroySurface(kdev, ksurf2); ksurf2 = NULL; }
     if (ksurf) { kapi.destroySurface(kdev, ksurf); ksurf = NULL; }
     if (kmem) {
         if (kmem_va) kapi.unmapMemory(kdev, kmem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kmem_va);
