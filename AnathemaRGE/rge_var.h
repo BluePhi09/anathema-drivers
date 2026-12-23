@@ -47,10 +47,13 @@
 #include "if_rgereg.h"
 
 /* Ring sizes and buffers: OpenBSD uses 1024-entry rings with an mbuf cluster per RX slot; here every slot owns a
- * fixed 2 KB DMA buffer that frames are copied through. */
+ * fixed 2 KB DMA buffer that frames are copied through. 1024 receive slots hold 5 ms of full frames at 2.5 Gbit/s
+ * (256 held 1.2 ms, less than the work loop can be kept waiting on a busy machine); transmit has the output queue
+ * behind it. */
 #define RGE_TX_CNT		256
-#define RGE_RX_CNT		256
+#define RGE_RX_CNT		1024
 #define RGE_BUF_SIZE		2048
+#define RGE_RX_PAGES		(RGE_RX_CNT * RGE_BUF_SIZE / 4096)
 #define RGE_MAX_FRAME		(ETHERMTU + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN)
 #define RGE_MAX_MCAST		64
 
@@ -99,6 +102,8 @@ struct rge_softc {
 	int			sc_promisc;	/* IFF_PROMISC */
 	int			sc_allmulti;	/* IFF_ALLMULTI */
 	int			sc_timer;	/* if_timer, the TX watchdog */
+	volatile int		sc_masked;	/* the filter has masked the interrupts for this pass */
+	int			sc_linkchg;	/* rge_intr saw a link change: the IOKit side reads the link and clears it */
 	int			sc_link;	/* link state as rge_link_state last saw it */
 	enum rge_media		sc_media;	/* the selected medium */
 	int			sc_media_fdx;
@@ -113,7 +118,7 @@ struct rge_softc {
 	uint8_t			*rge_tx_buf;
 	uint64_t		rge_tx_buf_pa;
 	uint8_t			*rge_rx_buf;
-	uint64_t		rge_rx_buf_pa;
+	uint64_t		rge_rx_page_pa[RGE_RX_PAGES];	/* 2 MB in one physical piece may not exist */
 	int			rge_txq_prodidx;
 	int			rge_txq_considx;
 	int			rge_rxq_considx;
@@ -144,6 +149,10 @@ struct rge_lostintr {
 };
 #define RGE_LOSTINTR_MAX	3
 static inline int rge_polling(const struct rge_lostintr *l) { return l->missed >= RGE_LOSTINTR_MAX; }
+
+static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
+	return sc->rge_rx_page_pa[i / 2] + (uint64_t)(i & 1) * RGE_BUF_SIZE;
+}
 
 /* rge.cpp */
 int	rge_known(uint32_t hwrev);

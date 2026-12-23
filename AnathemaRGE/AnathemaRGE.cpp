@@ -4,7 +4,7 @@
  * AnathemaGbE and the rtl8111 port's AnathemaRE.cpp (same structure); the chip is handled by the port of OpenBSD's
  * rge(4) in rge.cpp and rge_r26.cpp (ISC licence, see their headers).
  *
- * Design: one TX and one RX ring of 256 32-byte descriptors (16-byte ones on the RTL8126), each slot with a fixed
+ * Design: one TX ring of 256 and one RX ring of 1024 32-byte descriptors (16-byte ones on the RTL8126), each slot with a fixed
  * 2 KB DMA buffer that frames are copied through, so no mbuf is ever handed to the chip. Receive checksums are reported; transmit checksums are left
  * to the stack. No TSO, no jumbo frames, no hardware VLAN tagging, no wake-on-LAN.
  *
@@ -73,7 +73,7 @@ public:
     /* called from the rge(4) port through struct rge_softc */
     void input(const uint8_t *data, int len, int csum, int vtag);
     void txDone();
-    void inputError() { if (stats) stats->inputErrors++; }
+    void inputError() { inErrors++; }
     void outputError(int collision) {
         if (!stats) return;
         if (collision) stats->collisions++;
@@ -87,6 +87,7 @@ private:
 
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *irq;
+    IOInterruptEventSource *kick;
     IOTimerEventSource *timer;
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
@@ -97,7 +98,9 @@ private:
         *medium5000;
 
     DmaBlock txRing, rxRing, txBuf, rxBuf, statsBlock;
-    uint32_t queued;
+    uint32_t queued, inBytes, inErrors;   /* of one pass over the chip */
+    uint32_t txUnkicked;   /* frames in the ring the chip has not been told about */
+    bool kickPending;
     bool enabled;
     bool attached;       /* the chip is set up: power changes before that have nothing to do */
     bool asleep;
@@ -107,11 +110,14 @@ private:
     int linkFdx;
 
     bool allocDma(DmaBlock &b, size_t bytes);
+    bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
     void freeDma(DmaBlock &b);
+    void serve();
     void updateLink();
     void updateStats();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
+    void kickTx(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
     IOReturn powerGated(void *up, void *, void *, void *);
 };
@@ -141,13 +147,13 @@ static void powerUp(IOPCIDevice *dev) {
 
 void AnathemaRGE::input(const uint8_t *data, int len, int csum, int vtag) {
     if (len < 14 || len > RGE_MAX_FRAME) {
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     mbuf_t m = allocatePacket(len);
     if (!m || mbuf_copyback(m, 0, len, data, MBUF_DONTWAIT) != 0) {
         if (m) freePacket(m);
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     /* IOKit's TCP/IP checksum flags cover IPv4 only */
@@ -162,7 +168,18 @@ void AnathemaRGE::input(const uint8_t *data, int len, int csum, int vtag) {
     }
     netif->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
     queued++;
-    if (stats) stats->inputPackets++;
+    inBytes += len;
+}
+
+/* serve the chip: hand up what it received and count it */
+void AnathemaRGE::serve() {
+    queued = inBytes = inErrors = 0;
+    rge_intr(&sc);
+    if (queued) netif->flushInputQueue();
+    if (stats) { stats->inputPackets += queued; stats->inputErrors += inErrors; }
+    /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
+     * output is counted by the stack itself */
+    if (queued || inErrors) ifnet_stat_increment_in(netif->getIfnet(), queued, inBytes, inErrors);
 }
 
 void AnathemaRGE::txDone() {
@@ -184,6 +201,26 @@ bool AnathemaRGE::allocDma(DmaBlock &b, size_t bytes) {
     b.va = (uint8_t *)b.md->getBytesNoCopy();
     b.pa = seg.fIOVMAddr;
     bzero(b.va, bytes);
+    return true;
+}
+
+/* pages that need not lie together: pa[] gets each one's address for the chip */
+bool AnathemaRGE::allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages) {
+    b.md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
+        (vm_size_t)pages * 4096, 4096);
+    if (!b.md || b.md->prepare() != kIOReturnSuccess) return false;
+    b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 4096, IODMACommand::kMapped, 0, 4096);
+    if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess) return false;
+    for (uint32_t i = 0; i < pages; i++) {
+        UInt64 offset = (UInt64)i * 4096;
+        IODMACommand::Segment64 seg;
+        UInt32 n = 1;
+        if (b.cmd->gen64IOVMSegments(&offset, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < 4096 ||
+            (seg.fIOVMAddr & 4095)) return false;
+        pa[i] = seg.fIOVMAddr;
+    }
+    b.va = (uint8_t *)b.md->getBytesNoCopy();
+    bzero(b.va, (size_t)pages * 4096);
     return true;
 }
 
@@ -226,31 +263,44 @@ void AnathemaRGE::updateStats() {
 
 bool AnathemaRGE::interruptFilter(IOFilterInterruptEventSource *) {
     if (!sc.sc_running) return false;
+    if (sc.rge_flags & RGE_FLAG_MSI) {                                    /* never shared: rge_intr reads the status */
+        RGE_WRITE_4(&sc, RGE_IMR, 0);
+        sc.sc_masked = 1;
+        return true;
+    }
     uint32_t status = RGE_READ_4(&sc, RGE_ISR);
     if (status == 0xffffffff || !(status & sc.rge_intrs)) return false;   /* gone, or a shared line not ours */
     RGE_WRITE_4(&sc, RGE_IMR, 0);                                         /* rge_intr turns it back on */
+    sc.sc_masked = 1;
     return true;
 }
 
 void AnathemaRGE::interrupt(IOInterruptEventSource *, int) {
     if (!enabled || asleep) return;
     lost.seen++;
-    queued = 0;
-    rge_intr(&sc);
-    if (queued) netif->flushInputQueue();
-    if (RGE_READ_4(&sc, RGE_ISR) & RGE_ISR_LINKCHG) {
-        RGE_WRITE_4(&sc, RGE_ISR, RGE_ISR_LINKCHG);
+    serve();
+    if (sc.sc_linkchg) {
+        sc.sc_linkchg = 0;
+        updateLink();
     }
-    updateLink();
+}
+
+/* rge_start rings the doorbell once for all the frames it takes off the queue. The output queue gives no sign of where a
+ * run of frames ends, so a work-loop event rings it once the caller lets go of the work loop (AnathemaEM does the same),
+ * and outputPacket every RGE_TX_KICK frames in a long run so the chip is never idle. */
+#define RGE_TX_KICK 32
+void AnathemaRGE::kickTx(IOInterruptEventSource *, int) {
+    kickPending = false;
+    if (!txUnkicked) return;
+    txUnkicked = 0;
+    if (enabled && !asleep && sc.sc_running) rge_txstart(&sc);
 }
 
 void AnathemaRGE::tick(IOTimerEventSource *src) {
     if (!enabled || asleep) return;
     /* A board whose MSI never arrives would otherwise look like a dead network: serve the chip from here instead */
     if (rge_lost_intr(&sc, &lost)) {
-        queued = 0;
-        rge_intr(&sc);
-        if (queued) netif->flushInputQueue();
+        serve();
         if (lost.missed == RGE_LOSTINTR_MAX) {
             LOG("no %s arrives, polling the chip every 10 ms (slow; please report this board)",
                 (sc.rge_flags & RGE_FLAG_MSI) ? "MSI" : "interrupt");
@@ -337,7 +387,7 @@ bool AnathemaRGE::start(IOService *provider) {
 
     if (!allocDma(txRing, RGE_TX_CNT * sizeof(struct rge_tx_desc)) ||
         !allocDma(rxRing, RGE_RX_CNT * sizeof(struct rge_rx_desc)) ||
-        !allocDma(txBuf, RGE_TX_CNT * RGE_BUF_SIZE) || !allocDma(rxBuf, RGE_RX_CNT * RGE_BUF_SIZE) ||
+        !allocDma(txBuf, RGE_TX_CNT * RGE_BUF_SIZE) || !allocPages(rxBuf, sc.rge_rx_page_pa, RGE_RX_PAGES) ||
         !allocDma(statsBlock, 4096)) {
         LOG("cannot allocate DMA memory");
         goto fail;
@@ -349,7 +399,6 @@ bool AnathemaRGE::start(IOService *provider) {
     sc.rge_tx_buf = txBuf.va;
     sc.rge_tx_buf_pa = txBuf.pa;
     sc.rge_rx_buf = rxBuf.va;
-    sc.rge_rx_buf_pa = rxBuf.pa;
     sc.rge_stats = (struct rge_stats *)statsBlock.va;
     sc.rge_stats_pa = statsBlock.pa;
 
@@ -371,6 +420,10 @@ bool AnathemaRGE::start(IOService *provider) {
     if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
     attached = true;
     irq->enable();
+
+    kick = IOInterruptEventSource::interruptEventSource(this,
+        OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::kickTx));
+    if (!kick || workLoop->addEventSource(kick) != kIOReturnSuccess) { LOG("cannot create the doorbell source"); goto fail; }
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaRGE::tick));
@@ -427,6 +480,7 @@ void AnathemaRGE::stop(IOService *provider) {
     if (sc.rge_regs && attached && !asleep) rge_stop(&sc);
     enabled = attached = false;
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (irq) { workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (pci) pci->close(this);
     super::stop(provider);
@@ -505,6 +559,7 @@ IOReturn AnathemaRGE::enable(IONetworkInterface *) {
     if (enabled) return kIOReturnSuccess;
     enabled = true;
     linkSpeed = 0;
+    txUnkicked = 0;
     bzero(&lost, sizeof lost);
     if (rge_init(&sc) != 0) LOG("init failed");
     LOG("enabled");
@@ -539,7 +594,10 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     }
     if (rge_tx_free(&sc) < 2) {
         rge_txeof(&sc);
-        if (rge_tx_free(&sc) < 2) return kIOReturnOutputStall;
+        if (rge_tx_free(&sc) < 2) {
+            kickTx(NULL, 0);
+            return kIOReturnOutputStall;
+        }
     }
     int idx = sc.rge_txq_prodidx;
     if (mbuf_copydata(m, 0, len, sc.rge_tx_buf + (size_t)idx * RGE_BUF_SIZE) != 0) {
@@ -552,7 +610,13 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     int used = rge_encap(&sc, idx, (int)len);
     sc.rge_txq_prodidx = (idx + used) % RGE_TX_CNT;
     sc.sc_timer = 5;
-    rge_txstart(&sc);
+    if (++txUnkicked >= RGE_TX_KICK) {
+        txUnkicked = 0;
+        rge_txstart(&sc);
+    } else if (!kickPending) {
+        kickPending = true;
+        kick->interruptOccurred(NULL, NULL, 0);
+    }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
 }

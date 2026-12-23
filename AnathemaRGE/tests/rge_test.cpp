@@ -100,7 +100,8 @@ static int bring(uint32_t rev) {
 	sc.sc_dev.dv_xname = "test"; sc.sc_input = in; sc.sc_ierror = ierr; sc.sc_oerror = oerr; sc.sc_txdone = txdone;
 	sc.sc_cfg_read32 = cfg; sc.sc_cfg_write32 = setcfg;
 	sc.rge_tx_list = (struct rge_tx_desc *)txring; sc.rge_rx_list = (struct rge_rx_desc *)rxring;
-	sc.rge_tx_buf = txbuf; sc.rge_rx_buf = rxbuf; sc.rge_tx_buf_pa = 0x10000000; sc.rge_rx_buf_pa = 0x20000000;
+	sc.rge_tx_buf = txbuf; sc.rge_rx_buf = rxbuf; sc.rge_tx_buf_pa = 0x10000000;
+	for (int i = 0; i < RGE_RX_PAGES; i++) sc.rge_rx_page_pa[i] = 0x200000000ull + (RGE_RX_PAGES - i) * 0x3000ull;	/* scattered */
 	sc.rge_flags = RGE_FLAG_MSI; sc.sc_random = rnd;
 	return rge_attach(&sc);
 }
@@ -163,6 +164,12 @@ int main() {
 		CHECK(inputs == 3 && errors == 1);
 		for (int i = 5; i < RGE_RX_CNT + 5; i++) { deliver(i % RGE_RX_CNT, 1518, 1, 3); rge_rxeof(&sc); }
 		CHECK(inputs == 3 + RGE_RX_CNT && sc.rge_rxq_considx == 5);
+		for (int i = 0; i < RGE_RX_CNT; i++) {			/* every slot back with the chip, at its own buffer */
+			uint64_t pa = c.rxv2 ? ((struct rge_rx_desc_v2 *)rxring)[i].qword0.rge_addr : ((struct rge_rx_desc *)rxring)[i].hi_qword0.rge_addr;
+			uint32_t st = c.rxv2 ? ((struct rge_rx_desc_v2 *)rxring)[i].rx_qword0.rge_cmdsts : ((struct rge_rx_desc *)rxring)[i].hi_qword1.rx_qword4.rge_cmdsts;
+			CHECK(pa == 0x200000000ull + (RGE_RX_PAGES - i / 2) * 0x3000ull + (i & 1) * 2048 && (st & RGE_RDCMDSTS_OWN));
+			CHECK(!(st & RGE_RDCMDSTS_EOR) == (i != RGE_RX_CNT - 1));
+		}
 
 		/* transmit: short frames are padded, the 8125 and 8125B also for the PTP ports */
 		bool ptp = c.rev == 0x60900000 || c.rev == 0x64100000;
@@ -173,6 +180,17 @@ int main() {
 		CHECK(sent(1514, 319) == 1514);
 		rge_encap(&sc, RGE_TX_CNT - 1, 100);
 		CHECK(txcmd(RGE_TX_CNT - 1) & RGE_TDCMDSTS_EOR);
+
+		/* frames the chip still owns get another doorbell, a drained ring none and no watchdog */
+		sc.rge_txq_considx = 0; sc.rge_txq_prodidx = 2; sc.sc_timer = 5;
+		rge_encap(&sc, 0, 100); rge_encap(&sc, 1, 100);
+		if (c.txv2) ((struct rge_tx_desc_v2 *)txring)[0].rge_cmdsts = 0; else ((struct rge_tx_desc *)txring)[0].rge_cmdsts = 0;
+		memset(R + RGE_TXSTART, 0, 2);
+		CHECK(rge_txeof(&sc) && sc.rge_txq_considx == 1 && (R[RGE_TXSTART] & RGE_TXSTART_START) && sc.sc_timer == 5);
+		if (c.txv2) ((struct rge_tx_desc_v2 *)txring)[1].rge_cmdsts = 0; else ((struct rge_tx_desc *)txring)[1].rge_cmdsts = 0;
+		memset(R + RGE_TXSTART, 0, 2);
+		CHECK(rge_txeof(&sc) && sc.rge_txq_considx == 2 && !R[RGE_TXSTART] && sc.sc_timer == 0);
+		CHECK(!rge_txeof(&sc));
 
 		/* interrupts that never arrive */
 		struct rge_lostintr l = {0, 0, 0};
@@ -190,6 +208,16 @@ int main() {
 		CHECK(rge_polling(&l));
 		memcpy(R + RGE_ISR, &all, 4);
 		CHECK(!rge_lost_intr(&sc, &l));				/* the card is gone */
+
+		/* interrupts: all ones is a card that is gone, not a system error to reset it for; a link change is passed on */
+		macwrites = 0; memcpy(R + RGE_ISR, &all, 4);
+		CHECK(rge_intr(&sc) == 0 && macwrites == 0 && !sc.sc_linkchg);
+		st = RGE_ISR_LINKCHG; memcpy(R + RGE_ISR, &st, 4); sc.sc_masked = 1;
+		rge_intr(&sc);
+		memcpy(&st, R + RGE_ISR, 4);
+		CHECK(sc.sc_linkchg && !sc.sc_masked && !st);
+		memcpy(&st, R + RGE_IMR, 4);
+		CHECK(st == sc.rge_intrs && (st & RGE_ISR_LINKCHG));		/* back on, in either mode */
 
 		memset(R + RGE_ISR, 0, 4);
 		rge_stop(&sc);

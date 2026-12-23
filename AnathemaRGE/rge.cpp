@@ -1519,13 +1519,13 @@ rge_rx_list_init(struct rge_softc *sc)
 			cmdsts |= RGE_RDCMDSTS_EOR;
 		if (sc->rge_flags & RGE_FLAG_RXDESCV2) {
 			rv2->rx_qword0.rge_extsts = 0;
-			rv2->qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+			rv2->qword0.rge_addr = htole64(rge_rx_slot_pa(sc, i));
 			__asm__ volatile("" ::: "memory");
 			rv2->rx_qword0.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
 			continue;
 		}
 		r->hi_qword1.rx_qword4.rge_extsts = 0;
-		r->hi_qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+		r->hi_qword0.rge_addr = htole64(rge_rx_slot_pa(sc, i));
 		__asm__ volatile("" ::: "memory");
 		r->hi_qword1.rx_qword4.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
 	}
@@ -2035,14 +2035,14 @@ rge_rxeof(struct rge_softc *sc)
 		if (v2) {
 			/* the chip writes RSS information over the address: put it back every time */
 			cur_rx_v2->rx_qword0.rge_extsts = 0;
-			cur_rx_v2->qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+			cur_rx_v2->qword0.rge_addr = htole64(rge_rx_slot_pa(sc, i));
 			__asm__ volatile("" ::: "memory");
 			cur_rx_v2->rx_qword0.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
 			i = (i + 1) % RGE_RX_CNT;
 			continue;
 		}
 		cur_rx->hi_qword1.rx_qword4.rge_extsts = 0;
-		cur_rx->hi_qword0.rge_addr = htole64(sc->rge_rx_buf_pa + (uint64_t)i * RGE_BUF_SIZE);
+		cur_rx->hi_qword0.rge_addr = htole64(rge_rx_slot_pa(sc, i));
 		__asm__ volatile("" ::: "memory");
 		cur_rx->hi_qword1.rx_qword4.rge_cmdsts = htole32(cmdsts | RGE_RDCMDSTS_OWN);
 
@@ -2097,6 +2097,8 @@ rge_txeof(struct rge_softc *sc)
 	sc->rge_txq_considx = idx;
 	if (free == 1)
 		sc->sc_timer = 0;
+	else
+		rge_txstart(sc);	/* frames left: ring again (rge(4)'s ifq_serialize), a doorbell can get lost while the chip finishes */
 	sc->sc_txdone(sc->sc_ctx);
 	return (1);
 }
@@ -2173,7 +2175,8 @@ rge_txstart(struct rge_softc *sc)
 	RGE_WRITE_2(sc, RGE_TXSTART, RGE_TXSTART_START);
 }
 
-/* rge_intr, called on the work loop after the filter masked IMR */
+/* rge_intr, called on the work loop; sc_masked says the filter wrote 0 to IMR already (each access is slow over PCIe, and
+ * a trap in a VM) */
 int
 rge_intr(struct rge_softc *sc)
 {
@@ -2184,7 +2187,9 @@ rge_intr(struct rge_softc *sc)
 		return (0);
 
 	/* Disable interrupts. */
-	RGE_WRITE_4(sc, RGE_IMR, 0);
+	if (!sc->sc_masked)
+		RGE_WRITE_4(sc, RGE_IMR, 0);
+	sc->sc_masked = 0;
 
 	if (!(sc->rge_flags & RGE_FLAG_MSI)) {
 		if ((RGE_READ_4(sc, RGE_ISR) & sc->rge_intrs) == 0) {
@@ -2194,8 +2199,12 @@ rge_intr(struct rge_softc *sc)
 	}
 
 	status = RGE_READ_4(sc, RGE_ISR);
+	if (status == 0xffffffff)
+		return (0);	/* the card is gone or asleep: not a system error to answer with rge_init */
 	if (status)
 		RGE_WRITE_4(sc, RGE_ISR, status);
+	if (status & RGE_ISR_LINKCHG)
+		sc->sc_linkchg = 1;
 
 	if (status & RGE_ISR_PCS_TIMEOUT)
 		claimed = 1;
