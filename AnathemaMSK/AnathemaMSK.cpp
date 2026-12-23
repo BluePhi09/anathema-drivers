@@ -21,6 +21,7 @@
 #include <net/kpi_interface.h>
 #include <sys/kpi_mbuf.h>
 #include "msk_var.h"
+#include "../shared/anx_off.h"
 
 #undef printf
 #define LOG(fmt, ...) IOLog("AnathemaMSK: " fmt "\n", ##__VA_ARGS__)
@@ -231,6 +232,7 @@ IOWorkLoop *AnathemaMSK::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaMSK::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaMSK::start(IOService *provider) {
+    if (anxOff("msk")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */

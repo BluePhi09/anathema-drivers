@@ -63,6 +63,7 @@
 
 extern "C" {
 #include "ixgbe.h"
+#include "../shared/anx_off.h"
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaIX: " fmt "\n", ##__VA_ARGS__)
@@ -988,6 +989,7 @@ void AnathemaIX::addMedia() {
 bool AnathemaIX::start(IOService *provider) {
     int32_t error;
     uint16_t csum;
+    if (anxOff("ix")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */
