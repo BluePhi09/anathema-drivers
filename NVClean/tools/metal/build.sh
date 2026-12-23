@@ -72,7 +72,7 @@ Y
 
 [ -f "$W/loader.ok" ] || { say "the Vulkan loader"; cmake -S "$W/vkh" -B "$W/vkh-b" -G Ninja -DCMAKE_INSTALL_PREFIX="$W/hdr" > "$W/log/vkh" 2>&1; cmake --install "$W/vkh-b" >> "$W/log/vkh"; mac > "$W/mac2.cmake"
 	cmake -S "$W/vkl" -B "$W/vkl-b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$W/mac2.cmake" -DCMAKE_BUILD_TYPE=Release -DVULKAN_HEADERS_INSTALL_DIR="$W/hdr" -DCMAKE_PREFIX_PATH="$W/hdr" -DCMAKE_INSTALL_PREFIX=$P -DBUILD_TESTS=OFF \
-		-DAPPLE_STATIC_LOADER=OFF -DCMAKE_C_FLAGS="-ffile-prefix-map=$W=." > "$W/log/vkl" 2>&1 && nice ninja -C "$W/vkl-b" -j "$J" >> "$W/log/vkl" 2>&1 || die "see log/vkl"
+		-DAPPLE_STATIC_LOADER=OFF -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON -DCMAKE_INSTALL_NAME_DIR=$P/lib -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -Wl,-adhoc_codesign" -DCMAKE_C_FLAGS="-ffile-prefix-map=$W=." > "$W/log/vkl" 2>&1 && nice ninja -C "$W/vkl-b" -j "$J" >> "$W/log/vkl" 2>&1 || die "see log/vkl"
 	DESTDIR=$W/vkl-i cmake --install "$W/vkl-b" >> "$W/log/vkl"; touch "$W/loader.ok"; }
 
 say "the Metal layer"
@@ -86,7 +86,7 @@ X
 chmod +x "$W/shim/glslc"
 # LLVM's headers name themselves in their messages: without the folder
 CCC_OVERRIDE_OPTIONS="# +-ffile-prefix-map=$W=." PATH=$W/shim:$PATH LLVM_MACOS=$W/pfx SPIRV_HEADERS=$W/spv/include SPIRV_LICENSE=$W/spv/LICENSE VULKAN_HEADERS=$W/hdr/include OUT=$W/metal JOBS=$J bash "$m27/metal/build-macos.sh" > "$W/log/metal" 2>&1 || { grep -m9 "error" "$W/log/metal"; die "see log/metal"; }
-for p in mtlbench mtlpic; do clang -target x86_64-apple-macos15 -isysroot "$SDK" -fuse-ld=lld -O2 -fobjc-arc "$m27/kext/AnathemaMetalNub/tools/$p.m" -o "$W/metal/$p" -framework Foundation -framework Metal -framework CoreText -framework CoreGraphics -framework ImageIO; done
+for p in mtlbench mtlpic; do clang -target x86_64-apple-macos15 -isysroot "$SDK" -fuse-ld=lld -Wl,-adhoc_codesign -O2 -fobjc-arc "$m27/kext/AnathemaMetalNub/tools/$p.m" -o "$W/metal/$p" -framework Foundation -framework Metal -framework CoreText -framework CoreGraphics -framework ImageIO; done
 rm -rf "${W:?}/nub" "${W:?}/AnathemaMetalNub.kext"; bash "$m27/kext/AnathemaMetalNub/build.sh" "$W/nub" > "$W/log/nub"; mv "$W/nub/AnathemaMetalNub.kext" "$W/"
 
 say "the folder for the stick"
@@ -94,7 +94,8 @@ O=$W/stick/metal; rm -rf "${W:?}/stick" "${W:?}/cases"; mkdir -p "$O"/{files,bin
 add() { cp "$1" "$O/files/$2"; printf '%s  files/%s %s\n' "$(sha256sum < "$1" | cut -c1-64)" "$2" "$3" >> "$O/sums"; }     # FILE NAME-ON-THE-STICK PLACE
 B=$W/metal/AnathemaMetal.bundle; X=/System/Library/Extensions/AnathemaMetal.bundle/Contents
 # the plug-in's own program last: without it nothing of the rest is used
-add "$W/vkl-i$P/lib/libvulkan.1.4.363.dylib" libvulkan.1.4.363.dylib $P/lib/libvulkan.1.4.363.dylib
+# as the linker wrote it: the installed one went through llvm-install-name-tool, which leaves the names at an address dyld refuses
+add "$W/vkl-b/loader/libvulkan.1.4.363.dylib" libvulkan.1.4.363.dylib $P/lib/libvulkan.1.4.363.dylib
 add "$NVK/libvulkan_nouveau.dylib" libvulkan_nouveau.dylib $P/lib/libvulkan_nouveau.dylib
 printf '{\n    "ICD": {\n        "api_version": "1.4.370",\n        "library_arch": "64",\n        "library_path": "%s/lib/libvulkan_nouveau.dylib"\n    },\n    "file_format_version": "1.0.1"\n}\n' $P > "$W/icd.json"
 add "$W/icd.json" nvk-icd.json /usr/local/share/vulkan/icd.d/anathema_nvk_icd.x86_64.json
@@ -107,6 +108,9 @@ add "$B/Contents/Frameworks/libanametal.dylib" libanametal.dylib $X/Frameworks/l
 add "$B/Contents/MacOS/AnathemaMetal" AnathemaMetal $X/MacOS/AnathemaMetal
 cp "$here/install.sh" "$O/i"; cp "$here/run.sh" "$O/m"; for p in mtldevs mtltest rttest r2test mtlwin mtlbench mtlpic; do cp "$W/metal/$p" "$O/bin/"; done
 python3 "$m27/metal/tests/gen.py" "$W/cases" > "$W/log/cases"; tar czf "$O/cases.tgz" --owner=0 --group=0 --numeric-owner -C "$W" cases
+# macOS opens nothing that has no signature (one made by the linker, ad hoc, is enough), and 27.3's dyld nothing whose names don't start at a multiple of 8
+for f in "$O"/bin/* "$O"/files/*.dylib "$O/files/AnathemaMetal"; do h=$(llvm-objdump --macho --private-headers "$f"); grep -q LC_CODE_SIGNATURE <<< "$h" || die "$(basename "$f") is not signed"
+	n=$(awk '$1 == "stroff" { print $2; exit }' <<< "$h"); [ -n "$n" ] && [ $((n % 8)) = 0 ] || die "$(basename "$f"): dyld would refuse it, the names are at $n"; done
 ! grep -rlF -e "$W" -e "$HOME" "$O" || die "a private path is in these files"
 (cd "$O" && find . -type f ! -name SHA256 | sort | xargs sha256sum > SHA256 && ls -l . bin files)
 sha256sum "$W/AnathemaMetalNub.kext/Contents/MacOS/AnathemaMetalNub"

@@ -23,7 +23,7 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
 a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use):** `agpu-smoke`'s basics,
-limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two boots:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `fault`, anything longer than these tests, Metal.
+limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two boots:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `fault`, anything longer than these tests, Metal (prepared, below).
 
 ## `main` merged into this branch (22 December 2026)
 
@@ -61,7 +61,17 @@ Copies in that boot: RAM to video 13.4 GB/s once warm, video to RAM 13.2, video 
 New in the start for this card: RM's large buffers are one piece of memory (`3f64c21b`), and the record waits less (`be0f2eb7`). If the kernel has no free piece that large, not even an unaligned one, the buffer is made
 in pieces, RM gets no mapping for it, and the start ends with the boot screen's picture; the builds before would have gone on.
 
-**Next, in this order:** Metal for single programs on TU116 (`tools/m27/metal` on NVK, `AnathemaMetalNub`, `anametal=1`), in work; then the plan for a desktop drawn by the card.
+## Metal for single programs on TU116 (22 December 2026)
+
+**Ready for its first boot on the GTX 1650; it has not run there yet.** Only programs that ask for it get a Metal device; the desktop stays drawn by the processor. Everything is in
+[docs/METAL-TU116.md](docs/METAL-TU116.md): why `AnathemaMetalNub` publishes it, how to build, install, undo and test, what passed in QEMU, and what the installation does to the system's protection.
+
+- `tools/nvk/build.sh`, then `tools/metal/build.sh`: the folder `metal` for the stick (`i` installs, `m` tests) and the kext for the collection.
+- The boot is the tested driver `e8c5e9b21160` plus that kext, with ` anametal=1` added to the boot line. Way back: the collection and line without them. The installed files do nothing there.
+- **When the results come:** `metal/metal-*.txt` on the stick. Wrong data in `compute` with the right result in QEMU means NVK or the driver on Turing, not the Metal layer: the layer passed everything on lavapipe. Compare with
+  `nvkwork`, which passed on the card.
+
+**Next, in this order:** that boot; then the plan for a desktop drawn by the card.
 
 **For whoever rebases on this (destinal's GA10x work):** `regs.h`, `nv.c`, `gpuclient.cpp` and `gpulimit.cpp` are exactly `main`'s, and so is the race test in `agpu-smoke.c`. What differs from
 `main` in the other files of that work, and why it has to:

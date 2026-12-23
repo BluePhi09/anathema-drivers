@@ -14,8 +14,9 @@ sum() { shasum -a 256 "$1" 2>/dev/null | cut -c1-64; }
 writable() { mount -uw / 2>/dev/null; touch /System/Library/Extensions/.w 2>/dev/null && rm -f /System/Library/Extensions/.w && return; echo "The system volume cannot be written; nothing changed."; exit 1; }
 # next to the old file, then over it: a library written in place keeps the signature the kernel remembers, and is refused
 put() { cp -X "$1" "$2.new" && chown root:wheel "$2.new" && chmod "$3" "$2.new" && [ "$(sum "$2.new")" = "$(sum "$1")" ] && mv -f "$2.new" "$2" && return; rm -f "$2.new"; return 1; }
-dirs() { # makes the folders above $1 and writes down the new ones, deepest last
-	p=$(dirname "$1"); [ -d "$p" ] && return; dirs "$p"; mkdir "$p" && chown root:wheel "$p" && chmod 755 "$p" && echo "$p" >> $K/dirs; }
+dirs() { # makes the folders above $1 and writes the new ones down
+	p=$(dirname "$1"); new=; while [ ! -d "$p" ]; do new="$p $new"; p=$(dirname "$p"); done
+	for d in $new; do mkdir "$d" && chown root:wheel "$d" && chmod 755 "$d" && echo "$d" >> $K/dirs || return 1; done; }
 back() { # everything as it was; says what it leaves alone
 	bad=0; exec 3< $K/sums
 	while read -r s f t <&3; do n=$(echo "$t" | tr / _)
@@ -40,7 +41,7 @@ install)
 	readlink $LINK > $K/link 2>/dev/null || : > $K/link
 	mv $K/part $K/old && sync
 	exec 3< $K/sums; while read -r s f t <&3; do m=644; case "$t" in *.dylib|*/MacOS/*) m=755;; esac
-		dirs "$t"; put "$D/$f" "$t" $m || { echo "$t could not be written; taking everything back."; exec 3<&-; back && rm -rf $K && echo "Nothing is left of it."; exit 1; }; done; exec 3<&-
+		dirs "$t" && put "$D/$f" "$t" $m || { echo "$t could not be written; taking everything back."; exec 3<&-; back && rm -rf $K && echo "Nothing is left of it."; exit 1; }; done; exec 3<&-
 	ln -s libvulkan.1.4.363.dylib $LINK.new && mv -f $LINK.new $LINK; sync
 	check $K/sums || { echo "The files on the disk are not right; taking everything back."; back && rm -rf $K; exit 1; }
 	echo "INSTALLED, $n files. What was there before: $(ls $K/old | wc -l | tr -d ' ') files, kept in $K/old."
