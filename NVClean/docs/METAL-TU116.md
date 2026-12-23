@@ -79,8 +79,8 @@ wrong results, and the parts after a failed one are left out (`METAL_GO_ON=1` li
 - **The whole test command with lavapipe** (Mesa's Vulkan on the processor, only in the VM), after installing and restarting: compute 39 of 39, runtime 45 of 45 (two of them in `ending`), render 54 of 54, picture, window, speed, desktop.
 - The installer: install, install twice, check, undo, undo with older files there before (they come back), undo from the disk, another macOS build refused, a damaged file refused, a failure in the middle, the installer killed in the middle (`undo` cleans up).
 
-- **Crash reports in the VM:** NotificationCenter and AXVisualSupportAgent crash there now and then, with and without Metal. Six idle boots of about three minutes compared: the number follows the VM's disk (4 and 7 on one, 16 and 13 or 14 on
-  another), not the service or the files; after `undo` it is the same. No other process of the desktop crashed.
+- **Crash reports in the VM:** NotificationCenter, AXVisualSupportAgent and a few small services (`IOMFB_bics_daemon`, `mobilerepaird`, smart card extensions) crash there, with and without Metal. Eight idle boots of about three
+  minutes compared: the number follows the VM's disk (NotificationCenter 3 or 4 times on two of them, 16 on a third), not the service or the files; on the third it is 16 after `undo` too. Never WindowServer, Dock or Finder.
 - One screenshot of the test window had a cut across the triangle, as if it showed two frames. Not looked into; the test plan asks to watch for it on the card.
 
 **QEMU, a private variant with a faked GTX 1650.** It takes work and finishes it but computes nothing. Metal names the card, NVK compiles all 39 compute programs for TU116, and no program crashes or
