@@ -406,6 +406,13 @@ def main():
     inter_noca = cert(inter_n, ik, root_n, rk, True, apple=["6.2.6"], cert_sign=False)
     leaf_crit = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk, inter_n, ik, False,
                      apple=["6.1.13"], critical_apple=True, extra=[("1.3.6.1.4.1.99999.1", True)])
+    # a real kind of Developer ID certificate: may sign kexts too, 6.1.18 critical; and one with an Apple extension nobody knows
+    dn = name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM)
+    leaf_kext = cert(dn, lk, inter_n, ik, False, apple=["6.1.13"], critical_apple=True,
+                     extra=[("1.2.840.113635.100.6.1.33", False), ("1.2.840.113635.100.6.1.18", True)])
+    leaf_kext_only = cert(dn, lk, inter_n, ik, False, extra=[("1.2.840.113635.100.6.1.18", True)])
+    leaf_apple_crit = cert(dn, lk, inter_n, ik, False, apple=["6.1.13"], critical_apple=True,
+                           extra=[("1.2.840.113635.100.6.1.199", True)])
     eck = ec.generate_private_key(ec.SECP256R1())
     leaf_ec = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), eck, inter_n, ik, False,
                    apple=["6.1.13"], critical_apple=True)
@@ -440,6 +447,9 @@ def main():
                                              apple=["6.1.13"]), root],
                                  signer=None, skey=lk), "CHAIN", 0, 0, TEAM),
         ("unknown_critical_ext", dict(chain=[leaf_crit, inter, root], signer=leaf_crit, skey=lk), "EXTENSION", 0, 0, TEAM),
+        ("devid_kext_leaf", dict(chain=[leaf_kext, inter, root], signer=leaf_kext, skey=lk), "OK", 6, S, TEAM),
+        ("kext_marker_alone", dict(chain=[leaf_kext_only, inter, root], signer=leaf_kext_only, skey=lk), "POLICY", 0, 0, TEAM),
+        ("unknown_critical_apple_ext", dict(chain=[leaf_apple_crit, inter, root], signer=leaf_apple_crit, skey=lk), "EXTENSION", 0, 0, TEAM),
         ("ec_leaf", dict(chain=[leaf_ec, inter, root], signer=leaf_ec, skey=eck), "ALGORITHM", 0, 0, TEAM),
         ("tampered_cd", dict(chain=dev, signer=leaf, skey=lk, tamper_cd=True), "DIGEST", 0, 0, TEAM),
         ("tampered_cms_signature", dict(chain=dev, signer=leaf, skey=lk, tamper_sig=True), "SIGNATURE", 0, 0, TEAM),

@@ -377,6 +377,11 @@ static const u8 ATTR_AGILITY_V1[] = {0x09, 0x01}, ATTR_AGILITY_V2[] = {0x09, 0x0
 static const u8 OID_SIGNING_TIME[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05};
 static const u8 OID_PROFILE_SIGNER[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x04, 0x0b}; /* ...100.4.11 */
 static const u8 OID_WWDR[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x02, 0x01};    /* ...100.6.2.1 */
+/* Extensions follow RFC 5280: an unknown one is ignored unless it is critical, then the certificate is refused. Apple's Developer ID
+ * CPS (4.0, sections 4.11.2 and 4.11.3) lists what a Developer ID application certificate may carry as critical: 6.1.13, and for
+ * makers who may sign kexts as well also 6.1.18, always both. Chrome, Dropbox, VirtualBox, macFUSE and Microsoft's apps have the second
+ * kind. 6.1.18 gives no flag here: alone it makes nothing Developer ID, and it does not let a kext in. */
+static const u8 OID_DEVID_KEXT[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x01, 0x12}; /* ...100.6.1.18 */
 
 /* ------------------------------------------------------------------------------------------------ time */
 
@@ -643,7 +648,8 @@ static int cert_parse(const u8 **p, const u8 *end, struct anx_cert *c) {
                 if (i == -1) {
                     c->apple_ext = 1; /* an Apple extension without flags of its own (e.g. 6.2.x of another CA) */
                     /* the profile signer's marker is one its policy knows, critical or not */
-                    if (critical && !oid_is(&o, OID_PROFILE_SIGNER, sizeof OID_PROFILE_SIGNER)) unknown_critical = 1;
+                    if (critical && !oid_is(&o, OID_PROFILE_SIGNER, sizeof OID_PROFILE_SIGNER) &&
+                        !oid_is(&o, OID_DEVID_KEXT, sizeof OID_DEVID_KEXT)) unknown_critical = 1;
                     continue;
                 }
                 if (critical) unknown_critical = 1;
