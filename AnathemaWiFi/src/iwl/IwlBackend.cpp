@@ -1477,8 +1477,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		IOLockUnlock(evLock);
 	} else if (sub == 0xc0 || sub == 0xa0) {           /* deauthentication, disassociation */
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	} else if (sub == 0xd0 && len >= 26 + 5 && f[24] == 0 && f[25] == 4) {  /* spectrum management: channel switch */
 		anx_bss_params p;
@@ -2635,7 +2634,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
 	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
@@ -2672,8 +2671,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
+	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	setLink(kLinkAssociating, 0);
 
@@ -3139,8 +3137,7 @@ void IwlBackend::ctlLoop()
 		/* no beacon from our AP for a while (the AP is gone or out of range): drop the link so the front end
 		 * rejoins (or the IO80211 side roams) instead of sending into the void */
 		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from %02x:%02x:%02x:%02x:%02x:%02x for %llu ms: link lost", cur.r.bssid[0], cur.r.bssid[1],
-			    cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], nowMs() - lastBeaconMs);
+			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
