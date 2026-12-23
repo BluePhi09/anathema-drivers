@@ -1280,6 +1280,17 @@ re_init(struct rl_softc *sc)
 	re_iff(sc);
 
 	/*
+	 * Running from here on, before interrupts are enabled (OpenBSD sets it
+	 * last and holds its handler off with splnet; our filter runs at once).
+	 * re_setup_intr starts the moderation timer, 120 us here.  When it ran
+	 * out before sc_running was set, the filter turned the message away
+	 * with its cause still pending, and the chip sends no other until IMR
+	 * is written again: a card with link and no traffic.
+	 */
+	sc->sc_running = 1;
+	__sync_synchronize();
+
+	/*
 	 * Enable interrupts.
 	 */
 	re_setup_intr(sc, 1, sc->rl_imtype);
@@ -1302,8 +1313,6 @@ re_init(struct rl_softc *sc)
 
 	CSR_WRITE_1(sc, sc->rl_cfg1, CSR_READ_1(sc, sc->rl_cfg1) |
 	    RL_CFG1_DRVLOAD);
-
-	sc->sc_running = 1;
 
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	rgephy_service(sc, MII_MEDIACHG);
