@@ -20,6 +20,7 @@
 #include <mach/boolean.h>
 #include <mach/mach_vm.h>
 #include <mach/task.h>
+#include <mach/thread_status.h>
 #include <mach/task_info.h>
 #include <mach/vm_region.h>
 #include <sys/systm.h>
@@ -44,7 +45,7 @@ struct saved_state {
 	uint64_t trapfn, err, rip, cs, rflags, rsp, ss;
 };
 _Static_assert(__builtin_offsetof(struct saved_state, trapno) == 0xa0, "the loader's jump reads it there");
-enum { SAVED_STATE64 = 2, USER64_CS_ = 0x2b, RFLAGS_TF = 1 << 8 };
+enum { SAVED_STATE64 = THREAD_STATE_NONE + 2 /* 15 */, USER64_CS_ = 0x2b, RFLAGS_TF = 1 << 8 };
 
 extern vm_map_t get_task_map(task_t);
 extern task_t current_task(void);
