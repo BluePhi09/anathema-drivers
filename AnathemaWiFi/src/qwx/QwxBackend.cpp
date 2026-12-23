@@ -428,12 +428,12 @@ int qwx_os_firmware(const char *name, const uint8_t **data, size_t *len)
 			return 0;
 		}
 	}
-	/* "wcn6855-hw2.0/amss.bin" on the disk is wcn6855-amss.bin (hw2.1 has the same files; shared/fw_file.h) */
+	/* the chip's "wcn6855-hw2.0/amss" is wcn6855-amss.bin on the disk (hw2.1 has the same files; shared/fw_file.h) */
 	const char *slash = strchr(name, '/');
 	char file[48];
 	if (!slash || strncmp(name + 7, "-hw", 3))
 		return ENOENT;
-	snprintf(file, sizeof file, "%.7s-%s", name, slash + 1);
+	snprintf(file, sizeof file, "%.7s-%s.bin", name, slash + 1);
 	return anx_fw_get(file, data, len) ? 0 : ENOENT;
 }
 

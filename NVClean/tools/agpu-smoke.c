@@ -156,6 +156,55 @@ static uint32_t syncWait(uint32_t h, uint64_t v, uint64_t ns, uint32_t flags)
 struct later { uint32_t h; uint64_t v; uint32_t us; uint64_t at; io_object_t c; };
 static void *signalLater(void *p) { struct later *l = p; C = l->c; usleep(l->us); l->at = mach_absolute_time(); syncSignal(l->h, l->v); return 0; }
 
+/* One thread sleeps in a wait; meanwhile another asks for a mapping, signals, or closes the connection. None of that may have to
+ * wait for the sleeper: with IOKit's own lock around the calls (IOUserClientDefaultLocking) the map stood until the wait was over,
+ * and the signal behind the map. Every wait here ends by itself after 3 s, so a driver that gets it wrong fails and does not hang. */
+static io_object_t service(int *abi, int talk);
+struct sleeper { io_object_t c; uint32_t h, rc; };
+static void *sleepOn(void *p)
+{
+    struct sleeper *s = p;
+    struct { struct agpu_sync_wait w; struct agpu_sync_point p; } a = { { 3000000000ull, 0, 1 }, { s->h, 0, 1 } };
+    uint64_t i;
+    uint32_t n = 1;
+    s->rc = (uint32_t)IOConnectCallMethod(s->c, AGPU_SYNC_WAIT, 0, 0, &a, sizeof a, &i, &n, 0, 0);
+    return 0;
+}
+static void whileAsleep(void)
+{
+    struct sleeper s = { C, syncNew(0), 0 };
+    const io_object_t mine = C;
+    io_object_t svc;
+    uint64_t t0, t1, t2, at = 0, len = 0;
+    int abi = 0;
+    pthread_t th;
+    uint32_t r;
+    pthread_create(&th, 0, sleepOn, &s);
+    usleep(50000);
+    t0 = mach_absolute_time();
+    r = (uint32_t)IOConnectMapMemory64(C, 0x7fffffff, mach_task_self(), &at, &len, kIOMapAnywhere);       /* no such buffer: only the way there counts */
+    t1 = mach_absolute_time();
+    syncSignal(s.h, 1);
+    t2 = mach_absolute_time();
+    pthread_join(th, 0);
+    step(r && !s.rc && US(t1 - t0) < 1000000 && US(t2 - t1) < 1000000, "map while one waits", "the map 0x%x after %llu us, the signal %llu us, the wait 0x%x",
+         r, (unsigned long long)US(t1 - t0), (unsigned long long)US(t2 - t1), s.rc);
+    in1(AGPU_SYNC_DESTROY, s.h);
+    if (!(svc = service(&abi, 0))) { step(0, "close while one waits", "no service"); return; }
+    r = (uint32_t)IOServiceOpen(svc, mach_task_self(), AGPU_CLIENT_TYPE, &s.c);
+    IOObjectRelease(svc);
+    if (r) { step(0, "close while one waits", "IOServiceOpen: 0x%x", r); return; }
+    C = s.c; s.h = syncNew(0); C = mine;        /* no other thread runs here */
+    pthread_create(&th, 0, sleepOn, &s);
+    usleep(50000);
+    t0 = mach_absolute_time();
+    r = (uint32_t)IOServiceClose(s.c);
+    t1 = mach_absolute_time();
+    pthread_join(th, 0);
+    step(!r && s.rc && s.rc != R_TIMEOUT && US(t1 - t0) < 1000000, "close while one waits", "0x%x after %llu us, the wait 0x%x", r,
+         (unsigned long long)US(t1 - t0), s.rc);
+}
+
 static void syncs(void)
 {
     uint32_t a = syncNew(5), b = syncNew(0), r, r2;
@@ -477,7 +526,6 @@ static uint32_t marks(const struct bo *sys, int32_t ch, uint32_t s, uint32_t n, 
 }
 
 /* the second program (agpu-smoke --worker): its own connection, channel and memory. It ends without giving anything back. */
-static io_object_t service(int *abi, int talk);
 static int worker(void)
 {
     struct agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
@@ -1354,6 +1402,7 @@ int main(int argc, char **argv)
     param(0xfff, &r);
     step(r == R_BADARG, "unknown parameter", "0x%x (want 0x%x)", r, R_BADARG);
     syncs();
+    whileAsleep();
     if (!only) gpu(more, race, fault);
     else if (more) {        /* no GPU work here: the second program must start, and end at VM_INIT (3) */
         int rc = -1, k = 0;

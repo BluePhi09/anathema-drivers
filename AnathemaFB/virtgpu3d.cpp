@@ -1234,6 +1234,9 @@ IOReturn AnathemaVirtGPU::newUserClient(task_t owningTask, void *securityID, UIn
 bool AnathemaVirtGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
 {
 	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+	// IOKit's own lock around the calls (xnu IOUserClient.cpp, defaultLocking) makes IOServiceClose wait for a thread that sleeps
+	// in SYNC_WAIT, and every later call wait behind the close. The calls lock what they touch, teardown waits for those still out.
+	setProperty("IOUserClientDefaultLocking", false);
 	task = owningTask;
 	if (task) task_reference(task);    // its map is looked at when host blob mappings go (mappingPrivate)
 	// the screen is the console user's: only their tasks may put a blob on it (as only they can show windows)
