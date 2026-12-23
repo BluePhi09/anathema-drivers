@@ -83,6 +83,8 @@ static int l_match(const char *c, int type, const char *s) {
         if (!L[i].on || strcmp(L[i].cls, c)) continue;
         if (!s) {
             if (!L[i].dl) return 1;
+        } else if (L[i].type == ANX_EXT_GENERIC && !L[i].dl) {
+            return 1;
         } else if (L[i].type == type && (type == ANX_EXT_FILE ? l_covers(L[i].d, !!(L[i].flags & ANX_XI_LITERAL), s)
                                          : L[i].flags & ANX_XI_PREFIX ? !strncmp(L[i].d, s, L[i].dl) : !strcmp(L[i].d, s)))
             return 1;
@@ -318,7 +320,14 @@ int main(void) {
     assert(anx_ext_match(&y, mc, strlen(mc), ANX_EXT_MACH, "com.example.p.any", 17));
     assert(!anx_ext_match(&y, mc, strlen(mc), ANX_EXT_FILE, "com.example.svc", 15));
     n = mk(t, ANX_EXT_GENERIC, 0, 0, 0, "com.example.flag", 0);
+    assert(!anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_MACH, "com.example.any", 15));
     assert(consume(&y, t, n, 99, 1, &err) == 6 && anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_GENERIC, 0, 0));
+    /* it says yes about any subject, for its own class only; a mach extension says nothing about other kinds */
+    for (int ty = 0; ty <= ANX_EXT_GENERIC; ty++) {
+        assert(anx_ext_match(&y, "com.example.flag", 16, ty, "com.example.any", 15) && FM(&y, "com.example.flag", "/any/file"));
+        assert(!anx_ext_match(&y, "com.example.flux", 16, ty, "com.example.any", 15));
+        assert(anx_ext_match(&y, mc, strlen(mc), ty, "com.example.svc", 15) == (ty == ANX_EXT_MACH));
+    }
 
     /* release: by handle, by signature, by path; a released extension no longer matches */
     int last;

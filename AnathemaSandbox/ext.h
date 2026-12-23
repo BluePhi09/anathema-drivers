@@ -586,7 +586,9 @@ static inline int anx_ext_match_file(const struct anx_eset *x, const char *cls, 
 
 /* filter 0x17 (extension, class cls): a file subject (path s) is tested against the class's file extensions; a name
  * subject against extensions of type `type`: exactly, or by prefix when issued with the prefix flag. No subject at all
- * (s NULL): an extension of the class that carries no target. */
+ * (s NULL): an extension of the class that carries no target. A generic extension without a target stands for its class
+ * whatever the question is about, a service name or a file too (27.3; tccd gives an app allowed to read the contacts such
+ * a one, and rules let its holder look up the contacts services). */
 static inline int anx_ext_match(const struct anx_exts *xs, const char *cls, uint32_t cl, int type, const char *s, uint32_t sl) {
     const struct anx_eset *x = xs->s;
     if (!x || !x->n) return 0;
@@ -595,6 +597,7 @@ static inline int anx_ext_match(const struct anx_exts *xs, const char *cls, uint
             if (anx_ext_has(x, anx_eh_class(t, cls, cl), t, cls, cl, "", 0, 0, 0)) return 1;
         return 0;
     }
+    if (anx_ext_has(x, anx_eh_class(ANX_EXT_GENERIC, cls, cl), ANX_EXT_GENERIC, cls, cl, "", 0, 0, 0)) return 1;
     if (type == ANX_EXT_FILE) return anx_ext_match_file(x, cls, cl, s, sl);
     uint64_t h = anx_eh_class(type, cls, cl);
     for (uint32_t i = 0;; i++) { /* s[0..i) */

@@ -23,7 +23,8 @@ apply. Everything is written from the security clean room's specs and public xnu
 - Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
   (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the
   pid binding and adds the extension to the consumer's set (shared with a fork child until one of them changes it, kept over exec), calls 7 / 80
-  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. A process holds at
+  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. A generic one covers
+  every question of a rule that asks for its class. A process holds at
   most 4096 of them and 2 MB (then call 6 is ENOMEM; "ext_full" in the eval sysctl counts it); every lookup goes
   through an index. A token bound to a process is refused by every other one; `ansb_ext_bind=0` only logs that (for a
   userspace translated before m27aot passed audit tokens by value). With
