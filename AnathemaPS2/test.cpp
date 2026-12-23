@@ -1,6 +1,8 @@
 // host test for ps2_decode.h: clang++ -o /tmp/t test.cpp && /tmp/t
 #include "ps2_decode.h"
+#include "../shared/input_watch.h"
 #include <assert.h>
+#include <vector>
 #include <stdio.h>
 
 static void checkProbe(int first, int second, PS2MouseID expected, int nack = -1) {
@@ -40,7 +42,56 @@ static void checkExplorer() {
     packet(0, 0, 0);                              // both released
 }
 
+static PS2Kept kept;
+static bool acknowledged(std::vector<int> answers, int *sent) {
+    size_t at = 0;
+    *sent = kept.n = 0;
+    return ps2_acknowledged([&] { ++*sent; return true; }, [&] { return at < answers.size() ? answers[at++] : -1; },
+                            [](uint8_t b) { ps2_keep(&kept, b, 0); });
+}
+static void checkAcknowledge() {
+    int sent;
+    assert(acknowledged({0xfa}, &sent) && sent == 1);
+    assert(acknowledged({0x1e, 0xba, 0xfa}, &sent) && sent == 1);              // keys were on their way: caps lock goes up
+    assert(kept.n == 2 && kept.byte[0] == 0x1e && kept.byte[1] == 0xba);       // while its led is being switched
+    assert(acknowledged({0xfe, 0xfa}, &sent) && sent == 2);                    // once more, please
+    assert(!acknowledged({0xfe, 0xfe, 0xfe, 0xfa}, &sent) && sent == 3);
+    assert(!acknowledged({}, &sent) && sent == 1);                             // nobody there: one wait, not three
+}
+
+/* a line whose interrupt is what the firmware says, never comes, comes for ever, or comes at the wrong edge */
+static void checkWatch() {
+    InputWatch right = {};
+    assert(watch_ms(&right) == kWatchNewMs && !watch_clock(&right, false) && !watch_interrupt(&right, true));
+    assert(right.proven && watch_ms(&right) == kWatchMs);
+    for (int i = 0; i < 1000; i++)                                             // now and then the clock is first, or one is lost
+        assert(!watch_clock(&right, true) && !watch_clock(&right, true) && !watch_interrupt(&right, true));
+    for (int i = 0; i < 5000; i++) assert(!watch_interrupt(&right, i % 2));    // two lines, one buffer: every other finds nothing
+
+    InputWatch dead = {};
+    int reads = 0;
+    for (int i = 0; i < 100; i++) assert(!watch_clock(&dead, false));          // nobody types
+    while (!watch_clock(&dead, true)) reads++;
+    assert(reads == kWatchLate - 1);
+
+    InputWatch dies = {};                                                       // worked, and stops
+    for (int i = 0; i < 50; i++) assert(!watch_interrupt(&dies, true));
+    assert(!watch_clock(&dies, true) && !watch_clock(&dies, false) && !watch_clock(&dies, true) && watch_clock(&dies, true));
+
+    InputWatch storm = {};
+    int n = 1;
+    while (!watch_interrupt(&storm, false)) n++;
+    assert(n == kWatchEmpty);
+
+    InputWatch falling = {};                                                    // the edge comes when the clock has read
+    bool polled = false;
+    for (int i = 0; i < kWatchLate; i++) { polled = watch_clock(&falling, true); if (!polled) assert(!watch_interrupt(&falling, false)); }
+    assert(polled);
+}
+
 int main() {
+    checkAcknowledge();
+    checkWatch();
     PS2Keyboard k = {};
     assert(ps2_key_byte(&k, 0x1e) == PS2_KEYS && k.keys[0] == 0x04);          // A down
     assert(ps2_key_byte(&k, 0x1e) == PS2_NOTHING);                            // repeat

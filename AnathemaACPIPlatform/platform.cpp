@@ -1,5 +1,6 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
+#include "irq.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -98,6 +99,7 @@ void AnathemaPlatform::parseMADT(UInt32 *lapics, UInt32 *ncpus) {
     lapics[0] = bootLapic;
     *ncpus = 1;
     for (int i = 0; i < 16; i++) { overrideGSI[i] = i; overrideFlags[i] = 0; }
+    overridden = 0;
 
     ACPI_TABLE_HEADER *h;
     if (ACPI_FAILURE(AcpiGetTable((char *)"APIC", 1, &h))) return;
@@ -118,7 +120,8 @@ void AnathemaPlatform::parseMADT(UInt32 *lapics, UInt32 *ncpus) {
         } else if (p[0] == 2 && p[3] < 16) {    // ISA interrupt override
             memcpy(&v, p + 4, 4); memcpy(&f, p + 8, 2);
             overrideGSI[p[3]] = v;
-            overrideFlags[p[3]] = (((f >> 2) & 3) == 3 ? 1 : 0) | ((f & 3) == 3 ? 2 : 0);
+            overrideFlags[p[3]] = anOverrideFlags(f);
+            overridden |= 1 << p[3];
         }
     }
 }
@@ -224,7 +227,12 @@ static void addRange(OSArray *memory, uint64_t base, uint64_t len, bool io = fal
 
 static void addIRQ(Resources *r, uint32_t irq, bool isa, uint32_t flags) {
     uint32_t gsi = irq;
-    if (isa && irq < 16) { gsi = r->platform->overrideGSI[irq]; if (r->platform->overrideFlags[irq]) flags = r->platform->overrideFlags[irq]; }
+    if (isa) {
+        AnathemaPlatform *p = r->platform;
+        AnInterrupt i = anISAInterrupt(irq, (uint8_t)flags, p->overridden, p->overrideGSI, p->overrideFlags);
+        gsi = i.gsi;
+        flags = i.flags;
+    }
     if (!r->platform->ioapic || gsi >= kAnIOAPICMaxGSI) return;
     r->platform->ioapic->flags[gsi] = flags;
     addInterrupt(r->controllers, r->specifiers, r->platform->ioapicName, gsi, flags);
