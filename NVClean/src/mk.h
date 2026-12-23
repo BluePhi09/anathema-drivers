@@ -209,7 +209,7 @@ enum {
     NVC_FAMILY_NONE = 0,
     NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
     NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
-    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA107 ran, the rest opt-in */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
 };
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
