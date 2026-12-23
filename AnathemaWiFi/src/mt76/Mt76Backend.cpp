@@ -1881,8 +1881,12 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 		uint64_t oldest = ~0ull;
 		for (int i = 0; i < kMaxScan; i++) {
 			if (bss[i].valid && !memcmp(bss[i].r.bssid, r.bssid, 6)) { slot = i; break; }
-			if (!bss[i].valid) { if (oldest) { slot = i; oldest = 0; } }
-			else if (oldest && bss[i].seenAt < oldest) { slot = i; oldest = bss[i].seenAt; }
+			if (!bss[i].valid) { if (oldest) { slot = i; oldest = 0; } continue; }
+			/* full: the one longest unseen goes, of the network we are asked to join only when there is no other */
+			uint64_t age = bss[i].seenAt;
+			if (joinReq.ssidLen && bss[i].r.ssidLen == joinReq.ssidLen && !memcmp(bss[i].r.ssid, joinReq.ssid, joinReq.ssidLen))
+				age |= 1ull << 62;
+			if (oldest && age < oldest) { slot = i; oldest = age; }
 		}
 		Bss &b = bss[slot];
 		bool known = b.valid && !memcmp(b.r.bssid, r.bssid, 6);
