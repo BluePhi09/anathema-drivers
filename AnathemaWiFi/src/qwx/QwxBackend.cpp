@@ -251,6 +251,8 @@ public:
 	}
 
 	int doScan(const WiFiScanRequest &q);
+	int scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n);
+	volatile bool scanStop = false;
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
@@ -1262,20 +1264,36 @@ int QwxBackend::restartIfNeeded()
 
 /* ---- scan, join, leave (the control thread) -------------------------------------------------------------- */
 
+/* one band at a time: the probe requests' rates are the band's */
 int QwxBackend::doScan(const WiFiScanRequest &q)
 {
-	uint8_t chans[kWiFiMaxScanChannels];
-	int n = 0;
 	int r = restartIfNeeded();
 	if (r)
 		return r;
-	lock();
-	for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
-		if (qwx_card_channel_ok(card, q.channels[i]))
-			chans[n++] = q.channels[i];
-	unlock();
-	if (q.nChannels && n == 0)
-		return kWiFiOK;                 /* only channels that are not allowed here */
+	scanStop = false;
+	for (int band = 0; band < 2 && r == kWiFiOK && up && !scanStop; band++) {
+		uint8_t chans[kWiFiMaxScanChannels];
+		int n = 0;
+		lock();
+		if (q.nChannels) {
+			for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
+				if ((q.channels[i] > 14) == band && qwx_card_channel_ok(card, q.channels[i]))
+					chans[n++] = q.channels[i];
+		} else {
+			for (int c = band ? 15 : 1; c <= (band ? 177 : 14) && n < kWiFiMaxScanChannels; c++)
+				if (qwx_card_channel_ok(card, (uint8_t)c))
+					chans[n++] = (uint8_t)c;
+		}
+		unlock();
+		if (n)                                  /* (none: only channels that are not allowed here) */
+			r = scanBand(q, chans, n);
+	}
+	return r;
+}
+
+int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
+{
+	int r;
 	clearEvents(EV_SCAN_DONE);
 	scanning = true;
 	lock();
@@ -1817,6 +1835,7 @@ int QwxBackend::startScan(const WiFiScanRequest &q)
 
 int QwxBackend::abortScan()
 {
+	scanStop = true;                                /* (nor the other band) */
 	if (!up || !scanning) return kWiFiOK;
 	lock();
 	qwx_card_scan_abort(card);

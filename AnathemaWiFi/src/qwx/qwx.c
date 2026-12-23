@@ -23515,7 +23515,7 @@ qwx_mac_op_add_interface(struct qwx_pdev *pdev)
 		goto err;
 	}
 
-	arvif->txpower = 40;	/* (qwx_auth() sets the channel's) */
+	arvif->txpower = 0;	/* no limit is sent before qwx_auth() sets the channel's, as ath11k */
 	ret = qwx_mac_txpower_recalc(sc, pdev);
 	if (ret)
 		goto err_peer_del;
@@ -25324,6 +25324,10 @@ qwx_scan(struct qwx_softc *sc, int bgscan)
 	qwx_wmi_start_scan_init(sc, arg);
 	arg->vdev_id = arvif->vdev_id;
 	arg->scan_id = ATH11K_SCAN_ID;
+
+	/* what a probe request says of us: qwx_card_scan() */
+	arg->extraie.ptr = sc->scan_ie;
+	arg->extraie.len = sc->scan_ie_len;
 
 	/* (as ath11k: others' probe requests are not for us) */
 	if (sc->hw_params.single_pdev_only)

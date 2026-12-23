@@ -606,6 +606,24 @@ qwx_card_scan(struct qwx_softc *sc, const uint8_t *ssid, uint8_t ssid_len, const
 	memset(sc->scan_chans, 0, sizeof(sc->scan_chans));
 	for (i = 0; i < nchans; i++)
 		setbit(sc->scan_chans, chans[i]);
+	/*
+	 * The supported rates, which every probe request has to have (IEEE 802.11 9.3.3.9) and an access point may ignore
+	 * one without. Whether the firmware adds them is not known: ath11k hands it the band's, so the caller scans one band at
+	 * a time.
+	 */
+	sc->scan_ie_len = 0;
+	if (!passive && nchans > 0) {
+		static const uint8_t ghz2[] = { 1, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108 };
+		static const uint8_t ghz5[] = { 1, 8, 12, 18, 24, 36, 48, 72, 96, 108 };
+
+		if (chans[0] <= 14) {
+			memcpy(sc->scan_ie, ghz2, sizeof(ghz2));
+			sc->scan_ie_len = sizeof(ghz2);
+		} else {
+			memcpy(sc->scan_ie, ghz5, sizeof(ghz5));
+			sc->scan_ie_len = sizeof(ghz5);
+		}
+	}
 	return qwx_scan(sc, 0);
 }
 
