@@ -99,7 +99,7 @@ if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
     mkdir -p "$w/cache/kdk"
     ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
     cp "$here/anathema-core" "$w/anathema-core" && chmod 755 "$w/anathema-core"
-    "$w/anathema-core" collection --installed "$w/installed.bin" --cache "$w/cache" --assets "$here/assets" --out "$w" >"$w/log" 2>&1 ||
+    "$w/anathema-core" collection --installed-xkc "$w/installed.bin" --cache "$w/cache" --assets "$here/assets" --out "$w" >"$w/log" 2>&1 ||
         { tail -15 "$w/log"; say "that did not work; nothing was changed. Please send us the lines above"; exit 1; }
     new=$w/xkc-try.bin
 fi
