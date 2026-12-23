@@ -14,11 +14,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <new>
 
 typedef int IOReturn;
 typedef uint32_t UInt32, IOOptionBits;
+typedef int32_t SInt32;
 typedef uint64_t user_addr_t;
 typedef struct task *task_t;
 #define kernel_task ((task_t)1)
@@ -122,6 +124,8 @@ class IOUserClient;
 class IOService : public OSObject {
     int inactive = 0;
 public:
+    virtual IOService *probe(IOService *, SInt32 *) { return this; }
+    virtual void stop(IOService *) {}
     virtual bool start(IOService *) { return true; }
     virtual bool attach(IOService *) { return true; }
     virtual void detach(IOService *) {}
@@ -148,8 +152,13 @@ struct IOExternalMethodArguments {
 };
 #define kIOClientPrivilegeLocalUser "local"
 class IOUserClient : public IOService {
-    uint8_t pad[0xd8 - sizeof(IOService)];      /* the KDK's size: gpuclient.cpp checks it */
+    uint8_t pad[0xd8 - sizeof(IOService) - sizeof(pthread_rwlock_t) - 8];      /* the KDK's size: gpuclient.cpp checks it */
 public:
+    /* IOKit's own lock around the calls of a client that does not turn it off (xnu IOUserClient.cpp, ipcEnter and defaultLocking):
+     * who wants it alone goes before those who come later to share it */
+    uint64_t defaultLocking = 1;
+    pthread_rwlock_t ipc = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+    bool setProperty(const char *key, bool v) { if (!strcmp(key, "IOUserClientDefaultLocking")) defaultLocking = v; return true; }
     virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
     virtual IOReturn clientClose() { return kIOReturnUnsupported; }
     virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return kIOReturnUnsupported; }

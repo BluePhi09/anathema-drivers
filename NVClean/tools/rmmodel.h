@@ -65,8 +65,8 @@ static NvU32 failDup, failMap;
 static nvc_dev dev;
 nvc_dev *nvc_the_dev = &dev;
 #define DOORBELL (DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL)
-int model_turing;
-#define CHAN_CLASS (model_turing ? 0xc46fu : 0xca6fu)
+int model_turing;                       /* 2: Ampere, which differs from Turing in its classes only */
+#define CHAN_CLASS (model_turing == 2 ? 0xc56fu : model_turing ? 0xc46fu : 0xca6fu)
 #define PARTNER NV2080_ENGINE_TYPE_COPY2     /* not COPY0: a fallback shows */
 static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
@@ -79,11 +79,11 @@ int model_refuse;       /* the method that starts an engine: the card refuses it
 static void model_init(void)
 {
     dev.started = 1;
-    dev.desc.vendor = 0x10de; dev.desc.device = model_turing ? 0x2188 : 0x2d04;
-    if (model_turing) boot0Reg = 0x168000a1;
+    dev.desc.vendor = 0x10de; dev.desc.device = model_turing == 2 ? 0x25a0 : model_turing ? 0x2188 : 0x2d04;
+    if (model_turing) boot0Reg = model_turing == 2 ? 0x177000a1 : 0x168000a1;
     dev.desc.bar[0].phys = BAR0; dev.desc.bar[0].size = 0x4000000;
     dev.desc.bar[1].phys = BAR1; dev.desc.bar[1].size = 0x10000000;
-    nvc_r = nvc_regs_for(model_turing ? NVC_FAMILY_TURING : NVC_FAMILY_GB20X);
+    nvc_r = nvc_regs_for(model_turing == 2 ? NVC_FAMILY_GA10X_AD10X : model_turing ? NVC_FAMILY_TURING : NVC_FAMILY_GB20X);
 }
 
 static int kernelClient(NvHandle h) { for (int i = 0; i < nclient; i++) if (clients[i].h == h) return clients[i].kernel; return -1; }
@@ -317,7 +317,8 @@ static NvU32 control(NvHandle c, NvHandle h, NvU32 cmd, void *p)
     case NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: {
         static const NvU32 gb[8] = { 0xca6f, 0xce97, 0xcec0, 0xcab5, 0xc9b5, 0x902d, 0xa140, 0xcb97 };
         static const NvU32 tu[8] = { 0xc46f, 0xc597, 0xc5c0, 0xc5b5, 0xc3b5, 0x902d, 0xa140, 0xb197 };
-        const NvU32 *k = model_turing ? tu : gb;
+        static const NvU32 ga[8] = { 0xc56f, 0xc797, 0xc7c0, 0xc7b5, 0xc6b5, 0x902d, 0xa140, 0xc597 };
+        const NvU32 *k = model_turing == 2 ? ga : model_turing ? tu : gb;
         NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *l = p;
         for (l->numClasses = 0; l->numClasses < 8; l->numClasses++) l->classList[l->numClasses] = k[l->numClasses];
         break; }

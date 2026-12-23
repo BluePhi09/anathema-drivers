@@ -863,6 +863,22 @@ void mk_boot_screen_rebase(uint64_t bar1, uint64_t size)
     }
 }
 
+// IOPMPowerSource (AppleSmartBattery and other battery drivers): "ExternalConnected". No such service: no battery.
+int mk_on_mains(void)
+{
+    int mains = 1;
+    OSDictionary *m = IOService::serviceMatching("IOPMPowerSource");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *s = OSDynamicCast(IOService, o);
+        OSBoolean *b = s ? OSDynamicCast(OSBoolean, s->getProperty("ExternalConnected")) : nullptr;
+        if (b && b->isFalse()) mains = 0;
+    }
+    OSSafeReleaseNULL(it);
+    OSSafeReleaseNULL(m);
+    return mains;
+}
+
 void mk_random(void *buf, size_t n) { read_random(buf, (u_int)n); }
 
 void mk_os_version(uint32_t *major, uint32_t *minor, uint32_t *build)

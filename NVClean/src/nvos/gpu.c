@@ -458,8 +458,8 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nv->fb = &nv->bars[NV_GPU_BAR_INDEX_FB];
     nv->interrupt_line = 0;
     if (desc->msi) nv->flags |= NV_FLAG_USES_MSI;
-    nv->primary_vga = NV_TRUE;
-    nv->console_device = NV_TRUE;
+    /* a card without outputs (NVCleanRender) shows no console: RM must not look for one behind its BAR1 */
+    nv->primary_vga = nv->console_device = desc->headless ? NV_FALSE : NV_TRUE;
     nv->cpu_numa_node_id = -1;
     nv->dma_mask = ~0ULL;
     mk_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
@@ -503,18 +503,21 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     if (!bar1_window(d)) goto fail;
 
     note_watchdog();
-    mk_console("nvclean: starting the NVIDIA card (GSP firmware): the screen stands still meanwhile, at most %u s",
-               (unsigned)mk_start_limit_s());
+    if (desc->headless) mk_console("nvclean: starting the NVIDIA card (GSP firmware); it has no outputs, the screen is another card's");
+    else mk_console("nvclean: starting the NVIDIA card (GSP firmware): the screen stands still meanwhile, at most %u s",
+                    (unsigned)mk_start_limit_s());
     /* Nothing draws through BAR1 from here until the new surface is lit and the console points at it, or BAR1 is back
      * in physical mode. RM asks for a quiet console only around its own call (os_disable_console_access), but after it
      * BAR1 offset 0 is video memory 0x10000, not the 0 the card shows. */
-    if (mk_screen_hold()) {
-        mk_trace_pin_error("the framebuffer is open already, so WindowServer may be drawing: the card is left alone");
-        mk_console("nvclean: the display was opened before the card could start; keeping the boot screen");
-        goto fail;
+    if (!desc->headless) {      /* the time limit is there to give the screen back: nothing to give back here */
+        if (mk_screen_hold()) {
+            mk_trace_pin_error("the framebuffer is open already, so WindowServer may be drawing: the card is left alone");
+            mk_console("nvclean: the display was opened before the card could start; keeping the boot screen");
+            goto fail;
+        }
+        held = 1;
+        guard_arm(desc);
     }
-    held = 1;
-    guard_arm(desc);
     nvc_check_before_start(d);
     adapter_entered = 1;
     /* the references nv_start_device holds around it; with power management off they count nothing */
@@ -538,7 +541,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nvc_stage("GPU UUID");
     rm_get_gpu_uuid_raw(NULL, nv);
     nvc_check_after_start(d);
-    if (mk_boot_arg("nvc_gsponly", 0) == 2 && d->bar1_ok && !nvc_start_late() && nvc_boot_screen_mapped(d)) {
+    if (desc->headless) {
+        mk_trace_pin("no outputs: BAR1 stays RM's, GPU clients can run");
+    } else if (mk_boot_arg("nvc_gsponly", 0) == 2 && d->bar1_ok && !nvc_start_late() && nvc_boot_screen_mapped(d)) {
         /* BAR1 stays RM's, so that GPU clients work without the display; if the limit fires first it wins, as below */
         undo_screen(&d->desc, 0);
         mk_screen_release();
@@ -556,9 +561,9 @@ fail:
     if (adapter_entered) nvc_card_gone(desc);
     nvc_gpu_stop();
     if (adapter_entered) mk_trace_pin("stack: GPU init and its undoing left at least %u bytes never used", mk_stack_low());
-    if (adapter_entered) restore_bar1(desc);
+    if (adapter_entered && !desc->headless) restore_bar1(desc);
     if (held) undo_screen(desc, adapter_entered);
-    else if (adapter_entered && !nvc_start_late() && !nvc_card_gone(desc)) clear_screen();
+    else if (adapter_entered && !desc->headless && !nvc_start_late() && !nvc_card_gone(desc)) clear_screen();
     if (held) {
         mk_screen_release();
         mk_console("nvclean: the NVIDIA card did not start; going on with the firmware's display (its picture may be cleared)");
