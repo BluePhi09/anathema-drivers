@@ -110,8 +110,13 @@ static int	rge_good_macaddr(const uint8_t *);
 
 /* MII registers rge(4) touches (OpenBSD dev/mii/mii.h) */
 #define MII_BMCR		0x00
+#define MII_BMSR		0x01
+#define MII_PHYIDR1		0x02
+#define MII_PHYIDR2		0x03
 #define MII_ANAR		0x04
+#define MII_ANLPAR		0x05
 #define MII_100T2CR		0x09
+#define MII_100T2SR		0x0a
 #define BMCR_RESET		0x8000
 #define BMCR_AUTOEN		0x1000
 #define BMCR_PDOWN		0x0800
@@ -307,6 +312,8 @@ rge_phy_config(struct rge_softc *sc)
 	/* Read ram code version. */
 	rge_write_phy_ocp(sc, 0xa436, 0x801e);
 	sc->rge_rcodever = rge_read_phy_ocp(sc, 0xa438);
+	if (sc->rge_rcodefound < 0)
+		sc->rge_rcodefound = sc->rge_rcodever;
 
 	switch (sc->rge_type) {
 	case MAC_R25:
@@ -771,6 +778,7 @@ rge_phy_config_mcu(struct rge_softc *sc, uint16_t rcodever)
 {
 	const struct rge_pair *phyp = sc->rge_phyp;
 
+	sc->rge_rcodewant = rcodever;
 	if (sc->rge_rcodever != rcodever) {
 		int i;
 
@@ -1425,6 +1433,7 @@ rge_attach(struct rge_softc *sc)
 	/* Determine hardware revision */
 	hwrev = RGE_READ_4(sc, RGE_TXCFG) & RGE_TXCFG_HWREV;
 	sc->rge_hwrev = hwrev;
+	sc->rge_rcodefound = -1;
 	switch (hwrev) {
 	case 0x60900000:
 		sc->rge_type = MAC_R25;
@@ -1572,6 +1581,10 @@ rge_init(struct rge_softc *sc)
 
 	if (rge_phy_config(sc))
 		return (ETIMEDOUT);
+
+	/* what the PHY says its microcode is now: a load that did not take shows here */
+	rge_write_phy_ocp(sc, 0xa436, 0x801e);
+	sc->rge_rcodenow = rge_read_phy_ocp(sc, 0xa438);
 
 	RGE_SETBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
 
@@ -2211,8 +2224,10 @@ rge_intr(struct rge_softc *sc)
 		return (0);	/* the card is gone or asleep: not a system error to answer with rge_init */
 	if (status)
 		RGE_WRITE_4(sc, RGE_ISR, status);
-	if (status & RGE_ISR_LINKCHG)
+	if (status & RGE_ISR_LINKCHG) {
 		sc->sc_linkchg = 1;
+		sc->sc_linkintrs++;
+	}
 
 	if (status & RGE_ISR_PCS_TIMEOUT)
 		claimed = 1;
@@ -2258,6 +2273,21 @@ rge_intr(struct rge_softc *sc)
 	RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
 
 	return (claimed);
+}
+
+/*
+ * For the log line of a port that finds no link and for the user's report: enough to tell a missing cable (nobody
+ * answers) from a PHY that is not set up. The link bit latches a loss, so basic status is read twice.
+ */
+void
+rge_phy_state(struct rge_softc *sc, struct rge_phystate *p)
+{
+	p->id = (uint32_t)rge_read_phy(sc, 0, MII_PHYIDR1) << 16 | rge_read_phy(sc, 0, MII_PHYIDR2);
+	p->physt = RGE_READ_2(sc, RGE_PHYSTAT);
+	rge_read_phy(sc, 0, MII_BMSR);
+	p->bmsr = rge_read_phy(sc, 0, MII_BMSR);
+	p->partner = rge_read_phy(sc, 0, MII_ANLPAR);
+	p->partner1g = rge_read_phy(sc, 0, MII_100T2SR);
 }
 
 /* rge_tick's link check; the IOKit side polls rge_link_speed after it */

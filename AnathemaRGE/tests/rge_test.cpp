@@ -7,6 +7,7 @@
 #include "../rge_var.h"
 
 static uint8_t R[0x10000];
+static uint16_t sram[0x10000];			/* the PHY's memory behind 0xa436 (address) and 0xa438 (data) */
 static uint16_t mac[3][0x8000], phy[0x8000];	/* the MAC's microcode RAM has pages, picked by 0xe446 */
 static uint32_t macocp, phyocp, ephyar, csiar, hwrev;
 static unsigned long macwrites, badmac;
@@ -45,10 +46,11 @@ void fake_write(uint32_t reg, uint32_t val, int size) {
 		uint32_t r = (val >> 16 & 0x7fff) << 1;
 		if (val & RGE_PHYOCP_BUSY) {
 			phy[r >> 1] = val; phyocp = 0;
+			if (r == 0xa438) sram[phy[0xa436 >> 1]] = val;
 			if (r == 0xb820) phy[0xb800 >> 1] = val & 0x10 ? 0x40 : 0;
 			if (r == 0xa400) phy[r >> 1] &= ~0x8000;
 		} else {
-			phyocp = RGE_PHYOCP_BUSY | (r == 0xa420 ? 3 : phy[r >> 1]);
+			phyocp = RGE_PHYOCP_BUSY | (r == 0xa420 ? 3 : r == 0xa438 ? sram[phy[0xa436 >> 1]] : phy[r >> 1]);
 		}
 		return;
 	}
@@ -149,7 +151,17 @@ int main() {
 		CHECK(mac[2][0xf9f8 >> 1] != 0);
 		macwrites = 0;
 		R[RGE_INT_CFG0] |= RGE_INT_CFG0_EN;	/* another system left one interrupt per MSI-X vector on */
+		sram[0x801e] = 0x0123;						/* an older microcode, left by the firmware */
+		phy[(0xa400 + 2 * 2) >> 1] = 0x001c; phy[(0xa400 + 3 * 2) >> 1] = 0xc849;
 		CHECK(rge_init(&sc) == 0);
+		CHECK(sc.rge_rcodefound == 0x0123);
+		CHECK(!sc.rge_rcodewant || sc.rge_rcodenow == sc.rge_rcodewant);	/* the load took */
+		CHECK(sc.rge_rcodewant || sc.rge_type == MAC_R25BP);
+		struct rge_phystate ps;
+		phy[(0xa400 + 5 * 2) >> 1] = 0; rge_phy_state(&sc, &ps);
+		CHECK(ps.id == 0x001cc849 && !ps.partner);
+		phy[(0xa400 + 5 * 2) >> 1] = 0x4de1; rge_phy_state(&sc, &ps);
+		CHECK(ps.partner == 0x4de1);
 		CHECK(!(R[RGE_INT_CFG0] & RGE_INT_CFG0_EN));
 		CHECK(macwrites < 400);
 		CHECK(sc.sc_running && (R[RGE_CMD] & (RGE_CMD_TXENB | RGE_CMD_RXENB)) == (RGE_CMD_TXENB | RGE_CMD_RXENB));
@@ -224,10 +236,11 @@ int main() {
 		/* interrupts: all ones is a card that is gone, not a system error to reset it for; a link change is passed on */
 		macwrites = 0; memcpy(R + RGE_ISR, &all, 4);
 		CHECK(rge_intr(&sc) == 0 && macwrites == 0 && !sc.sc_linkchg);
+		uint32_t linkBefore = sc.sc_linkintrs;
 		st = RGE_ISR_LINKCHG; memcpy(R + RGE_ISR, &st, 4); sc.sc_masked = 1;
 		rge_intr(&sc);
 		memcpy(&st, R + RGE_ISR, 4);
-		CHECK(sc.sc_linkchg && !sc.sc_masked && !st);
+		CHECK(sc.sc_linkchg && !sc.sc_masked && !st && sc.sc_linkintrs == linkBefore + 1);
 		memcpy(&st, R + RGE_IMR, 4);
 		CHECK(st == sc.rge_intrs && (st & RGE_ISR_LINKCHG));		/* back on, in either mode */
 
@@ -237,6 +250,7 @@ int main() {
 		/* sleep: the microcode RAM is lost, the next init must load it again */
 		memset(mac, 0, sizeof mac);
 		CHECK(rge_init(&sc) == 0 && mac[0][0xfc48 >> 1] != 0 && mac[2][0xf9f8 >> 1] != 0);
+		CHECK(sc.rge_rcodefound == 0x0123);			/* the first find stays */
 	}
 	/* the address: the permanent one, else the one the firmware set, else a made-up one */
 	static const uint8_t none[6] = {0}, other[6] = {0x02, 9, 8, 7, 6, 5}, made[6] = {0xfe, 0xff, 0xff, 0xff, 0xff, 0xff};

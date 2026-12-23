@@ -89,6 +89,9 @@ struct rge_softc {
 	int			rge_nmac;
 	int			rge_nphy;
 	uint16_t		rge_rcodever;
+	int			rge_rcodefound;	/* that version as the driver first found it, -1 before */
+	uint16_t		rge_rcodewant;	/* the one this driver loads, 0: it loads none for this chip */
+	uint16_t		rge_rcodenow;	/* and as read back after the setup */
 	uint64_t		rge_mcodever;	/* MAC microcode version (rge_mac_config_mcu) */
 
 	uint32_t		rge_intrs;
@@ -104,6 +107,7 @@ struct rge_softc {
 	int			sc_timer;	/* if_timer, the TX watchdog */
 	volatile int		sc_masked;	/* the filter has masked the interrupts for this pass */
 	int			sc_linkchg;	/* rge_intr saw a link change: the IOKit side reads the link and clears it */
+	uint32_t		sc_linkintrs;	/* how many times it saw one */
 	int			sc_link;	/* link state as rge_link_state last saw it */
 	enum rge_media		sc_media;	/* the selected medium */
 	int			sc_media_fdx;
@@ -141,6 +145,15 @@ struct rge_softc {
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
 
+/* the PHY as it is now, for the log and the report (standard registers only): see rge_phy_state */
+struct rge_phystate {
+	uint32_t	id;		/* PHY identifier, registers 2 and 3 */
+	uint16_t	physt;		/* the MAC's view of the link, RGE_PHYSTAT */
+	uint16_t	bmsr;		/* basic status: 0x0004 link, 0x0020 negotiation finished */
+	uint16_t	partner;	/* what the other end offers, 0: nobody answered */
+	uint16_t	partner1g;	/* the same for gigabit */
+};
+
 /* interrupts that never arrive (AnathemaRGE.cpp's timer): see rge_lost_intr */
 struct rge_lostintr {
 	uint32_t	seen;		/* interrupts handled */
@@ -176,6 +189,7 @@ int	rge_tx_free(struct rge_softc *);
 int	rge_ifmedia_upd(struct rge_softc *);
 int	rge_get_link_status(struct rge_softc *);
 int	rge_link_speed(struct rge_softc *, int *fdx);
+void	rge_phy_state(struct rge_softc *, struct rge_phystate *);
 void	rge_tick(struct rge_softc *);
 int	rge_stats_read(struct rge_softc *);
 

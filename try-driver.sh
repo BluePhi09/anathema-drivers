@@ -63,7 +63,7 @@ if [ "${1:-}" = report ]; then
           *) echo "revision $x: our driver does not know this chip and leaves it to Apple's. Please tell us" ;;
           esac
       done
-      echo "== our driver"; ioreg -r -c AnathemaRGE -l -w0 | grep -E '\+-o |"(IOModel|IOLinkSpeed|IOLinkStatus|IOActiveMedium|BSD Name)"' | cut -c1-160
+      echo "== our driver"; ioreg -r -c AnathemaRGE -l -w0 | grep -E '\+-o |"(IOModel|IOLinkSpeed|IOLinkStatus|IOActiveMedium|BSD Name|AnathemaRGE state)"' | cut -c1-460
       echo "== Apple's driver"; ioreg -r -c AppleEthernetRL -w0 | head -5 | cut -c1-160
       echo "== loaded"; kmutil showloaded 2>/dev/null | grep -iE 'rge|EthernetRL' | cut -c1-160
       echo "== lines"; dmesg | grep -oE '(\[[ 0-9.]*\]: )?(AnathemaRGE:|rl::).*' | head -60 | cut -c1-160   # lines of others can run into ours

@@ -110,6 +110,10 @@ private:
     uint32_t pollTicks;
     int linkSpeed;
     int linkFdx;
+    struct rge_phystate phyState;
+    uint32_t interrupts, linkUps, linkDowns, framesIn, framesOut, watchdogs, lostSeen;   /* since start, for the report */
+    uint32_t stateTicks;
+    uint32_t noLinkFor;   /* seconds since enable() without any link, stops at the first one */
 
     bool allocDma(DmaBlock &b, size_t bytes);
     bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
@@ -118,6 +122,7 @@ private:
     void quiesce();
     void updateLink();
     void updateStats();
+    void publishState(bool readPhy);
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void kickTx(IOInterruptEventSource *src, int count);
@@ -179,6 +184,7 @@ void AnathemaRGE::serve() {
     queued = inBytes = inErrors = 0;
     rge_intr(&sc);
     if (queued) netif->flushInputQueue();
+    framesIn += queued;
     if (stats) { stats->inputPackets += queued; stats->inputErrors += inErrors; }
     /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
      * output is counted by the stack itself */
@@ -241,14 +247,32 @@ void AnathemaRGE::updateLink() {
     linkFdx = fdx;
     if (!speed) {
         setLinkStatus(kIONetworkLinkValid);
+        linkDowns++;
         LOG("link down");
+        publishState(true);
         return;
     }
     const IONetworkMedium *m = speed == 5000 ? medium5000 : speed == 2500 ? medium2500 : speed == 1000 ? medium1000 :
                                speed == 100 ? (fdx ? medium100f : medium100h) : (fdx ? medium10f : medium10h);
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, m, (uint64_t)speed * 1000000);
+    linkUps++;
     LOG("link up, %d Mbit/s %s duplex", speed, fdx ? "full" : "half");
+    publishState(true);
     if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+}
+
+/* One line on the driver's registry entry with what a report needs when the boot lines are gone (try-driver.sh report,
+ * ioreg -c AnathemaRGE). Runs on the work loop. The PHY is not read while there is a link, so not under traffic. */
+void AnathemaRGE::publishState(bool readPhy) {
+    char s[400];
+    if (readPhy && enabled && !asleep) rge_phy_state(&sc, &phyState);
+    snprintf(s, sizeof s, "link %d %s, ups %u, downs %u; in %u, out %u, missed by the chip %u, watchdog %u; interrupts %u, "
+        "of the link %u, lost %u, polling %s; PHY %04x:%04x, microcode 0x%04x (found 0x%04x), status %04x/%04x, partner %04x/%04x",
+        linkSpeed, !linkSpeed ? "none" : linkFdx ? "full" : "half", linkUps, linkDowns, framesIn, framesOut,
+        sc.rge_stats ? OSSwapLittleToHostInt16(sc.rge_stats->rge_miss_pkt) : 0, watchdogs, interrupts, sc.sc_linkintrs,
+        lostSeen, rge_polling(&lost) ? "yes" : "no", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+        sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, phyState.physt, phyState.bmsr, phyState.partner, phyState.partner1g);
+    setProperty("AnathemaRGE state", s);
 }
 
 /* the chip's tally counters, for the Ethernet-specific statistics */
@@ -281,6 +305,7 @@ bool AnathemaRGE::interruptFilter(IOFilterInterruptEventSource *) {
 void AnathemaRGE::interrupt(IOInterruptEventSource *, int) {
     if (!enabled || asleep) return;
     lost.seen++;
+    interrupts++;
     serve();
     if (sc.sc_linkchg) {
         sc.sc_linkchg = 0;
@@ -303,6 +328,7 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
     if (!enabled || asleep) return;
     /* A board whose MSI never arrives would otherwise look like a dead network: serve the chip from here instead */
     if (rge_lost_intr(&sc, &lost)) {
+        lostSeen++;
         serve();
         if (lost.missed == RGE_LOSTINTR_MAX) {
             LOG("no %s arrives, polling the chip every 10 ms (slow; please report this board)",
@@ -323,11 +349,24 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
     /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
         LOG("watchdog timeout");
+        watchdogs++;
         if (stats) stats->outputErrors++;
         rge_init(&sc);
     }
     updateLink();
     updateStats();
+    if (noLinkFor < 1000) {
+        if (linkSpeed) noLinkFor = 1000;
+        else if (++noLinkFor == 10) {
+            rge_phy_state(&sc, &phyState);
+            LOG("no link for 10 s: PHY %04x:%04x, microcode 0x%04x (found 0x%04x), status 0x%04x/0x%04x, partner 0x%04x/0x%04x, "
+                "%u link interrupts%s", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+                sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, phyState.physt, phyState.bmsr, phyState.partner,
+                phyState.partner1g, sc.sc_linkintrs,
+                phyState.partner ? ": the other end answers" : ": nobody answers (cable?)");
+        }
+    }
+    if (++stateTicks % 5 == 0) publishState(!linkSpeed);
     src->setTimeoutMS(rge_polling(&lost) ? 10 : 1000);
 }
 
@@ -564,6 +603,7 @@ IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
     if (enabled) {
         bzero(&lost, sizeof lost);
         if (rge_init(&sc) != 0) LOG("init failed after sleep");
+        noLinkFor = 0;
         timer->setTimeoutMS(1000);
         updateLink();
     }
@@ -591,6 +631,10 @@ IOReturn AnathemaRGE::enable(IONetworkInterface *) {
     bzero(&lost, sizeof lost);
     if (rge_init(&sc) != 0) LOG("init failed");
     LOG("enabled");
+    rge_phy_state(&sc, &phyState);
+    LOG("PHY %04x:%04x, microcode 0x%04x (found 0x%04x)%s", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+        sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, !sc.rge_rcodewant || sc.rge_rcodenow == sc.rge_rcodewant ? "" : ": the load did not take");
+    noLinkFor = 0;
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -636,6 +680,7 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     freePacket(m);
 
     int used = rge_encap(&sc, idx, (int)len);
+    framesOut++;
     sc.rge_txq_prodidx = (idx + used) % RGE_TX_CNT;
     sc.sc_timer = 5;
     if (++txUnkicked >= RGE_TX_KICK) {
