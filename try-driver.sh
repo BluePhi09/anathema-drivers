@@ -83,6 +83,10 @@ if [ "${1:-}" = report ]; then
     sync; say "wrote $r"; exit 0
 fi
 new=$here/xkc-try.bin
+if [ "${1:-try}" = try ] && [ -f "$here/SHA256SUMS" ]; then
+    (cd "$here" && shasum -a 256 -c SHA256SUMS >"$w/sums" 2>&1) ||
+        { grep -v ': OK$' "$w/sums"; say "a file in this folder is damaged or missing. Copy the folder to the drive again; nothing was changed"; exit 1; }
+fi
 if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
     kdk=
     for f in "$here"/Kernel_Debug_Kit_27.3_build_26C60*.dmg "$here"/../Kernel_Debug_Kit_27.3_build_26C60*.dmg; do [ -f "$f" ] && kdk=$f; done
