@@ -640,6 +640,30 @@ int main(void) {
         assert(ANX_TGT_SELF(1) & (1u << 6) && !(ANX_TGT_SELF(0) & (1u << 6)) && (ANX_TGT_SELF(0) & (1u << 5)) && (ANX_TGT_SELF(0) & (1u << 2)));
         assert(!(ANX_TGT_SELF(0) & (1u << 3)) && !(ANX_TGT_SELF(0) & (1u << 4)));
     }
+    /* spec/19 §3: the user-intent flag and its entitlement don't widen what an issuer may issue. Its profile allows
+     * file-issue-extension for /tmp/... only: what it can't issue without the flag it can't issue with it either */
+    {
+        static struct pb ib;
+        static struct anx_sbp I;
+        uint8_t tmp[] = { 0x44, '/', 't', 'm', 'p', '/', 0x0f, 0x0a };
+        const uint64_t bind = ANX_XI_RW | ANX_XI_PID | ANX_XI_PIDVER;
+        const char *path[] = { "/tmp/mine", "/users/ada/documents/two.txt" };
+        pb_init(&ib, 2);
+        ib.ops[18] = 0;
+        pb_filter(&ib, 0, ANX_F_PATH, pb_obj(&ib, tmp, sizeof tmp, 1), 1, 2);
+        pb_ret(&ib, 1, 0, 0);
+        pb_ret(&ib, 2, 1, 0);
+        assert(!parse(&ib, &I, 0));
+        for (int intent = 0; intent < 2; intent++)
+            for (int holds = 0; holds < 2; holds++)
+                for (int k = 0; k < 2; k++) {
+                    struct anx_xreq r = anx_ext_issue_request(ANX_EXT_FILE, bind | (intent ? ANX_XI_INTENT : 0), 1674, 4169, holds, 0);
+                    struct anx_sbq q = { 0 };
+                    q.re_ws = WS, q.re_wsn = sizeof WS / 4;
+                    anx_ext_issue_question(&q, ANX_EXT_FILE, path[k], (uint32_t)strlen(path[k]), 1, 0);
+                    assert(!r.e && q.op == 18 && anx_sb_check(0, &I, &q, &R) == k); /* 0 allowed, 1 EPERM */
+                }
+    }
     printf("sbeval_test: ok\n");
     return 0;
 }

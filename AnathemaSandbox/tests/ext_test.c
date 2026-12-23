@@ -230,21 +230,26 @@ int main(void) {
         static char tt[ANX_TOKEN_MAX];
         struct anx_exts x = { 0 };
         const uint64_t fl = ANX_XI_RW | ANX_XI_INTENT | ANX_XI_PID | ANX_XI_PIDVER;
+        /* flags, holds user-intent-authority, holds access-learning */
         const uint64_t bad[][3] = { { fl, 0, 0 }, { fl, 1, 0 }, { fl | ANX_XI_LEARN, 1, 0 }, { fl | ANX_XI_LEARN, 1, 1 } };
-        const int e[] = { 1, 0, 1, 0 }, why[] = { 1, 0, 2, 0 };
+        const int e[] = { 0, 0, 1, 0 }, why[] = { 0, 0, 2, 0 };
         for (int i = 0; i < 4; i++) {
             struct anx_xreq r = anx_ext_issue_request(ANX_EXT_FILE, bad[i][0], 1674, 4169, (int)bad[i][1], (int)bad[i][2]);
             int err;
             assert(r.e == e[i] && r.why == why[i] && r.pid == 1674 && r.pidver == 4169);
-            size_t k = anx_token_make(K1, tt, ANX_TOKEN_MAX, ANX_EXT_FILE, anx_ext_token_flags(bad[i][0]), r.pid, r.pidver, cls_rw,
+            /* without the entitlement: no error, but no user-intent mark either */
+            assert(r.unmarked == !bad[i][1] && r.flags == (bad[i][1] ? bad[i][0] : bad[i][0] & ~(uint64_t)ANX_XI_INTENT));
+            size_t k = anx_token_make(K1, tt, ANX_TOKEN_MAX, ANX_EXT_FILE, anx_ext_token_flags(r.flags), r.pid, r.pidver, cls_rw,
                                       strlen(cls_rw), "/users/ada/two", 14);
             assert(consume(&x, tt, k, 1674, 4169, &err) && !err);
+            assert(anx_ext_any_file(&x, 1) == (bad[i][1] != 0));
             assert(!consume(&x, tt, k, 1675, 4169, &err) && err);
             assert(!consume(&x, tt, k, 1674, 4170, &err) && err);
             assert(!consume(&x, tt, k, 0, 0, &err) && err);
+            anx_ext_free_all(&x), memset(&x, 0, sizeof x);
         }
         struct anx_xreq r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_RW | ANX_XI_INTENT, 1674, 4169, 1, 1);
-        assert(r.e == 1 && r.why == 1 && !r.pid && !r.pidver); /* user intent without a process */
+        assert(r.e == 22 && r.why == 1 && !r.pid && !r.pidver); /* user intent without a process */
         r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_RW, 1674, 4169, 0, 0);
         assert(!r.e && !r.pid && !r.pidver);
         r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_PID, 1674, 4169, 0, 0);

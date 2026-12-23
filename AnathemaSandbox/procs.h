@@ -10,6 +10,15 @@
 #include "sbeval.h"
 #include "ext.h"
 
+/* what the issuer's own sandbox is asked before a token is made (spec/14 §3.1, spec/19 §3): file-, mach-, iokit- or
+ * generic-issue-extension for that path or name. The request's flags and the issuer's entitlements are no part of it. */
+static inline void anx_ext_issue_question(struct anx_sbq *q, int type, const char *path, uint32_t plen, int vtype, const char *name) {
+    static const int ops[4] = { 18, 99, 66, 62 };
+    q->op = ops[type & 3];
+    if (type == ANX_EXT_FILE) q->file = 1, q->path = path, q->plen = plen, q->vtype = vtype;
+    else if (name) q->name = name, q->nlen = (uint32_t)strlen(name), q->name_id = type == ANX_EXT_MACH ? 6 : type == ANX_EXT_IOKIT ? 0x11 : 0;
+}
+
 /* A parsed profile and its bytes. Byte-identical profiles share one (spec/14 §1.8); it lives while a process uses it. */
 struct anx_prof {
     struct anx_prof *next;

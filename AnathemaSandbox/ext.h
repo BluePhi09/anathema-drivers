@@ -88,7 +88,7 @@ static inline void anx_hmac(const uint8_t key[ANX_EXT_KEY], const void *m, size_
 #define ANX_XI_PREFIX 0x4     /* non-file classes only (correction in spec/14 §3.1) */
 #define ANX_XI_LITERAL 0x8    /* file only */
 #define ANX_XI_NOSC 0x40      /* no storage class */
-#define ANX_XI_INTENT 0x4000  /* user intent: needs binding and com.apple.private.security.storage-exempt */
+#define ANX_XI_INTENT 0x4000  /* user intent: needs binding and com.apple.private.security.user-intent-authority */
 #define ANX_XI_LEARN 0x8000   /* access learning: needs com.apple.private.security.access-learning */
 #define ANX_XI_PID 0x10000    /* bind to the pid at +0x28 */
 #define ANX_XI_PIDVER 0x20000 /* also to its pid version at +0x30 */
@@ -109,19 +109,25 @@ static inline int anx_ext_issue_check(uint64_t type, uint64_t flags) {
     if ((flags & ANX_XI_PIDVER) && !(flags & ANX_XI_PID)) return 22;
     return 0;
 }
-/* a whole issue request, checked: e / why (1 user intent, 2 access learning) and the process the token names. `exempt`
- * and `learning`: the issuer holds the entitlement that flag needs. pid and pidver are the ones asked for also when the
- * request is refused: report mode issues a token all the same, and one that named pid 0 was refused by the process it was
- * for (a file picked in the Open panel: the panel's service asks with the user-intent flag). */
-struct anx_xreq { int e, why; uint32_t pid, pidver; };
-static inline struct anx_xreq anx_ext_issue_request(uint64_t type, uint64_t flags, uint64_t pid, uint64_t pidver, int exempt, int learning) {
-    struct anx_xreq r = { anx_ext_issue_check(type, flags), 0, 0, 0 };
+/* a whole issue request, checked (spec/19): e / why (1 user intent without a process, 2 access learning), the flags it is
+ * issued with and the process the token names. pid and pidver are the ones asked for also when the request is refused:
+ * report mode issues a token all the same, and one that named pid 0 was refused by the process it was for (a file picked
+ * in the Open panel: the panel's service asks with the user-intent flag).
+ * `authority`: the issuer holds com.apple.private.security.user-intent-authority. Without it the extension is issued
+ * without the user-intent mark (`unmarked`), which is no error. A Mac has one more way to the mark, a profile question
+ * for issuers that are no platform programs; which question is not known, so those never get it here.
+ * `learning`: it holds com.apple.private.security.access-learning.
+ * None of this says what may be issued: that is the issuer's own sandbox (anx_ext_issue_question). */
+struct anx_xreq { int e, why, unmarked; uint64_t flags; uint32_t pid, pidver; };
+static inline struct anx_xreq anx_ext_issue_request(uint64_t type, uint64_t flags, uint64_t pid, uint64_t pidver, int authority, int learning) {
+    struct anx_xreq r = { anx_ext_issue_check(type, flags), 0, 0, flags, 0, 0 };
     if (flags & ANX_XI_PID) {
         r.pid = (uint32_t)pid;
         if (flags & ANX_XI_PIDVER) r.pidver = (uint32_t)pidver;
     }
-    if (!r.e && (flags & ANX_XI_INTENT) && (!(flags & ANX_XI_PID) || !exempt)) r.e = 1, r.why = 1; /* EPERM */
-    if (!r.e && (flags & ANX_XI_LEARN) && !learning) r.e = 1, r.why = 2;
+    if (!r.e && (flags & ANX_XI_INTENT) && !(flags & ANX_XI_PID)) r.e = 22, r.why = 1; /* EINVAL */
+    if (!r.e && (flags & ANX_XI_LEARN) && !learning) r.e = 1, r.why = 2; /* EPERM */
+    if ((flags & ANX_XI_INTENT) && !authority) r.unmarked = 1, r.flags &= ~(uint64_t)ANX_XI_INTENT;
     return r;
 }
 /* the flags field the token carries: the issue flags without the bind requests, with the bound bits */

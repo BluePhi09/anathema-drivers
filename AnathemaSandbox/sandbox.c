@@ -1226,7 +1226,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
 
 /* ---- extensions (spec/14 §3): calls 5, 6, 7 / 80 with the evaluator on ---- */
 static uint8_t anx_ext_key[ANX_EXT_KEY]; /* drawn from the kernel's random source once per boot, at start */
-static const char anx_ent_storage_exempt[] = "com.apple.private.security.storage-exempt";
+static const char anx_ent_user_intent[] = "com.apple.private.security.user-intent-authority";
 static const char anx_ent_access_learning[] = "com.apple.private.security.access-learning";
 
 static void anx_ext_note(int call, const char *who, const char *cls, int type, const char *what, const char *data, int e) {
@@ -1293,12 +1293,16 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     uint64_t fl = a[3];
     int type = (int)a[1];
     struct anx_xreq r = anx_ext_issue_request(a[1], fl, a[5], a[6],
-                                              (fl & ANX_XI_INTENT) && IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt),
+                                              (fl & ANX_XI_INTENT) && IOTaskHasEntitlement(proc_task(p), anx_ent_user_intent),
                                               (fl & ANX_XI_LEARN) && IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning));
     int e = cls[0] == '?' ? EINVAL : r.e, why = cls[0] == '?' ? 0 : r.why;
     if (!e && (fl & ANX_XI_PID)) {
         struct proc *t = proc_find((int)a[5]);
         if (!t && anx_ext_bind) e = ESRCH, why = 3;
+        else if (t && (fl & ANX_XI_PIDVER) && (uint32_t)proc_pidversion(t) != r.pidver) {
+            if (anx_ext_bind) e = ESRCH, why = 4;
+            else anx_xlog("AnathemaSandbox: %d %s: extension issue bound to pid %llu version %llu, which has version %d (binding off)\n", pid0, who, a[5], a[6], proc_pidversion(t));
+        }
         else if (!t) anx_xlog("AnathemaSandbox: %d %s: extension issue bound to pid %llu, no such process (binding off)\n", pid0, who, a[5]);
         if (t) proc_rele(t);
     }
@@ -1307,8 +1311,9 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
                  enf ? "" : "would:", pid0, who, e, a[1], fl, cls, why, a[5]);
         if (enf || type < 0 || type > ANX_EXT_GENERIC) return e;
         e = 0;
-        fl &= ANX_XI_KNOWN;
+        r.flags &= ANX_XI_KNOWN;
     }
+    if (r.unmarked) anx_xlog("AnathemaSandbox: %d %s: ignoring user intent of an issuer without the entitlement (pid %llu)\n", pid0, who, a[5]);
     /* data: path (file) or name; a generic one may have none */
     size_t dcap = type == ANX_EXT_FILE ? ANX_TOKEN_MAX : 0x400;
     char *b = IOMallocZeroData_external(2 * ANX_TOKEN_MAX + ANX_DPATH_MAX);
@@ -1334,25 +1339,20 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     struct anx_ctr *c;
     struct anx_prof *f = e ? 0 : anx_prof_get(p, &c);
     if (f) {
-        static const int ops[4] = { 18, 99, 66, 62 };
         struct anx_sbq q = { 0 };
-        q.op = ops[type];
+        uint32_t plen = 0;
         if (type == ANX_EXT_FILE) {
             anx_strlcpy(fold, dp, ANX_PATH_MAX);
-            q.file = 1;
-            q.vtype = parent ? 1 : anx_vtype(vp);
-            q.plen = anx_fold(fold, (uint32_t)strlen(fold), tok);
-            q.path = tok;
-        } else if (dp) {
-            q.name = dp, q.nlen = (uint32_t)strlen(dp), q.name_id = type == ANX_EXT_MACH ? 6 : type == ANX_EXT_IOKIT ? 0x11 : 0;
+            plen = anx_fold(fold, (uint32_t)strlen(fold), tok);
         }
+        anx_ext_issue_question(&q, type, tok, plen, type != ANX_EXT_FILE ? 0 : parent ? 1 : anx_vtype(vp), dp);
         e = anx_decide(p, who, f, c, &q, q.path ? q.path : dp ? dp : cls, 0, vp, parent, cls);
         anx_prof_put(f, c);
     }
     if (vp) vnode_put(vp);
     size_t n = 0;
     if (!e) {
-        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(fl), r.pid, r.pidver, cls, strlen(cls),
+        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(r.flags), r.pid, r.pidver, cls, strlen(cls),
                            dp, dp ? strlen(dp) : 0);
         if (!n) e = ENAMETOOLONG;
         else if (copyout(tok, a[4], n + 1)) e = EFAULT;
