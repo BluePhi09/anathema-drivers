@@ -1339,12 +1339,12 @@ int Mt76Backend::startMac()
 	if ((r = mcu(MCU_EXT_CMD(MCU_EXT_CMD_MAC_INIT_CTRL), &me, sizeof me, true)) || (r = setRegulatory()))
 		return r;
 	bzero(&rxp, sizeof rxp);
-	rxp.control_ch = rxp.center_ch = 1;
+	rxp.control_ch = rxp.center_ch = 36;            /* where Linux starts, always */
 	rxp.bw = CMD_CBW_20MHZ;
 	rxp.tx_streams_num = phyCap.nss ? phyCap.nss : 1;
 	rxp.rx_streams = (uint8_t)((1u << rxp.tx_streams_num) - 1);
 	rxp.switch_reason = CH_SWITCH_NORMAL;
-	rxp.channel_band = MT_CHAN_BAND_2G;
+	rxp.channel_band = MT_CHAN_BAND_5G;
 	if ((r = mcu(MCU_EXT_CMD(MCU_EXT_CMD_SET_RX_PATH), &rxp, sizeof rxp, true)))
 		return r;
 	setTiming(false, false);
@@ -1383,7 +1383,7 @@ int Mt76Backend::addDev(bool on)
 	b.basic.wmm_idx = kWmmIdx;
 	b.basic.conn_type = CONNECTION_INFRA_STA;
 	b.basic.conn_state = 1;
-	b.basic.bmc_tx_wlan_idx = b.basic.sta_idx = kBmcWcid;
+	b.basic.bmc_tx_wlan_idx = b.basic.sta_idx = on ? 0 : kBmcWcid;       /* as Linux: no station record exists yet */
 	int r, r2;
 	if (on) {
 		r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_DEV_INFO_UPDATE), &d, sizeof d, true);
@@ -2540,16 +2540,19 @@ int Mt76Backend::doScan(const WiFiScanRequest &q)
 	scanning = false;
 	if (!ok)
 		return kWiFiErrTimeout;
-	int found = 0;
-	for (auto &b : bss)
-		if (b.valid && b.seenAt >= start) found++;
-	LOG("scan %u done: %d networks seen", scanSeq, found);
-	for (auto &b : bss)
-		if (b.valid && b.seenAt >= start)
-			LOG("  %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm sec 0x%x, %u bytes of elements%s, \"%.*s\"", b.r.bssid[0], b.r.bssid[1],
-			    b.r.bssid[2], b.r.bssid[3], b.r.bssid[4], b.r.bssid[5], b.r.channel, b.r.rssi, b.r.security,
-			    b.r.iesLen, b.moving ? " (changing channel)" : "",
-			    b.r.ssidLen, (const char *)b.r.ssid);
+	/* the neighbours' names and addresses stay out of the log: net.anxwifi.scan and macOS list them for whoever may see them */
+	int found = 0, on5 = 0, best = -128;
+	for (auto &b : bss) {
+		if (!b.valid || b.seenAt < start)
+			continue;
+		found++;
+		on5 += b.r.channel > 14;
+		best = b.r.rssi > best ? b.r.rssi : best;
+	}
+	if (found)
+		LOG("scan %u done: %d networks seen, %d of them on 5 GHz, strongest %d dBm", scanSeq, found, on5, best);
+	else
+		LOG("scan %u done: 0 networks seen", scanSeq);
 	return kWiFiOK;
 }
 

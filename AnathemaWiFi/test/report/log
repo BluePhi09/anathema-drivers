@@ -15,3 +15,7 @@
 2026-12-23 12:02:09.1 Df kernel[0:1] AnathemaWiFi: the firmware saw 3c:84:6a:aa:bb:cc go
 2026-12-23 12:03:08.1 Df kernel[0:1] AnathemaWiFi: station address set to 02:11:22:33:44:55
 2026-12-23 12:03:09.1 Df kernel[0:1] AnathemaWiFi: firmware command 0x20003 (seq 4) timed out
+2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: scan 3 done: 16 networks seen, 4 of them on 5 GHz, strongest -22 dBm
+2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: firmware ALIVE (status 0xcafe, lmac 77.1020930604, umac 25.0)
+2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: LAR: regulatory domain "US" (status 0, source 0x5), 51 channels
+2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: power on: -5

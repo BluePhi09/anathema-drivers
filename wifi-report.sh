@@ -22,18 +22,20 @@ facts() { awk '
 /^MAC .*, [0-9]+ streams, /     { sub(/^MAC [^ ]*( \([^)]*\))?, */, ""); if ($0 ~ /^[0-9]+ streams, paths 0x[0-9a-f]+, widest channel [0-9]+$/) say("antennas: " $0); next }
 /^regulatory: country [A-Z0-9][A-Z0-9] \(/                { if ($0 ~ /^[a-zA-Z0-9:(), -]+$/) say($0); next }
 /^transmit power on channel [0-9]+: [-a-zA-Z0-9.(), ]+$/  { say($0); next }
-/^scan [0-9]+ done: [0-9]+ networks seen$/                { scans++; if ($4 + 0 > most) most = $4 + 0; last = $4 + 0; next }
+/^scan [0-9]+ done: [0-9]+ networks seen(, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm)?$/                { scans++; if ($4 + 0 > most) most = $4 + 0; last = $4 + 0; if ($0 ~ /strongest/) strong = " (" $7 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
 /^joining "/                                              { joins++; if (match($0, /on channel [0-9]+/)) ch = substr($0, RSTART + 11, RLENGTH - 11); next }
 /^link up \((open network|WPA2-PSK, CCMP keys in the chip)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^join: ".*" not found$/                                  { say("join failed: the network was not found"); next }
 /^join: ".*" is on channel [0-9]+, which this driver does not use$/ { say("join failed: a channel this driver does not use"); next }
 /^(deauthenticated|disassociated) by .*, reason [0-9]+$/  { say("sent away by the access point, reason " $NF); next }
 /^the firmware lost the access point.s beacons /          { say("the firmware reported lost beacons: " ($0 ~ /leaving$/ ? "left" : "ignored")); next }
+/^LAR: regulatory domain "[A-Z0-9][A-Z0-9]" \([a-z0-9 ,]+\), [0-9]+ channels$/ { say($0); next }
+/^(firmware ALIVE|no ALIVE from the firmware|firmware error|power on: |[0-9]+ channels may be used|scan done)[^"]*$/ { say(substr($0, 1, 170)); next }
 /^(no answer|firmware command|firmware refused|firmware download|firmware start|the firmware|the host|power on|power off|regulatory|transmit power|scan [0-9]+: no|join: the|join: firmware|no frame|an MT7920|this is|DMA|the machine|reset|(pairwise|group) key)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); if ($0 ~ /^firmware assert/) $0 = "firmware assert"; say(substr($0, 1, 170)); next }
 { other++ }
 function say(s) { if (seen[s]++) return; if (++k <= 60) print s }
-END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last, " most + 0 " at most"
+END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last" strong ", " most + 0 " at most"
       print "joins tried: " joins + 0 ", worked: " ups + 0; print "driver lines: " n + 0 ", of them not shown: " other + 0
       for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit)/) print seen[s] " times: " s }'; }
 {
