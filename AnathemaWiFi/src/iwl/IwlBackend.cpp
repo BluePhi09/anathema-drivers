@@ -63,7 +63,7 @@ enum {
 	kDataQueueSize = 256,     /* TFDs in the data queue */
 	kWritePtrMod = 256,       /* where the device's TX write pointers wrap (22000 family) */
 	kTxBufSize = 2048,        /* per data slot: command header, TX command, MAC header, payload */
-	kMaxScan = 32,            /* scan results kept */
+	kMaxScan = 128,           /* scan results kept; a flat among neighbours has more than 50 access points */
 	kStaId = 0,               /* the AP station */
 	kMacId = 0, kPhyId = 0,
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
@@ -882,8 +882,8 @@ bool IwlBackend::transInit()
 }
 
 /* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
- * A reset clears the table and the masks, but not the causes: what a firmware that crashed has left there would be
- * taken for a crash of the next one while it loads, so it goes first */
+ * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
+ * ever left over on the real card so far (it would be logged) */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
