@@ -346,12 +346,14 @@ class AnathemaPS2 : public IOService {
         setProperty("AnathemaPS2 state", s);
         for (IOACPIPlatformDevice *d : node) if (d) d->setProperty("AnathemaPS2 state", s);
     }
-    bool fail(const char *reason) {
+    /* Nothing to drive. The driver stays attached all the same, doing nothing: when a start on IOResources fails, IOKit
+     * tries it again with every resource somebody publishes, a dozen times in one boot, and would look at the ports each time. */
+    bool idle(const char *reason) {
         why = reason;
         report();
         IOLog("AnathemaPS2: %s\n", reason);
         for (IOACPIPlatformDevice *&d : node) OSSafeReleaseNULL(d);
-        return false;
+        return true;
     }
 
 public:
@@ -363,15 +365,16 @@ public:
     bool start(IOService *provider) override {
         int32_t arg = -1;
         PE_parse_boot_argn("anps2", &arg, sizeof(arg));
-        if (!arg || !IOService::start(provider)) return false;
+        if (!IOService::start(provider)) return false;
+        if (!arg) return idle("switched off (anps2=0)");
         node[0] = find(ps2_keyboard_ids, PS2_KEYBOARD_IDS);
         node[1] = find(ps2_mouse_ids, PS2_MOUSE_IDS);
-        if (!node[0] && !node[1] && arg != 1) return fail("no PS/2 keyboard or mouse in ACPI, ports not touched");
-        if (inb_(kStatus) == 0xff) return fail("no controller at port 0x64");       // reads as all ones
+        if (!node[0] && !node[1] && arg != 1) return idle("no PS/2 keyboard or mouse in ACPI, ports not touched");
+        if (inb_(kStatus) == 0xff) return idle("no controller at port 0x64");       // reads as all ones
         if (!portLock && !(portLock = IOLockAlloc())) return false;
         bool kbd = node[0] || arg == 1, mouse = node[1] || arg == 1;
-        if (!configure(&kbd, &mouse)) return fail("the controller does not answer");
-        if (!kbd && !mouse) return fail("nothing plugged in");
+        if (!configure(&kbd, &mouse)) return idle("the controller does not answer");
+        if (!kbd && !mouse) return idle("nothing plugged in");
         if (kbd) keyboard = publish(false);
         if (mouse) pointer = publish(true);
         loop = IOWorkLoop::workLoop();
