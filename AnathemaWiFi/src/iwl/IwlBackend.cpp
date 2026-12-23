@@ -46,6 +46,7 @@
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
+#include "../../../shared/fw_file.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -698,6 +699,18 @@ void IwlBackend::freeDma(DmaBlock &b)
 
 /* ---- attach: map, interrupts, threads ------------------------------------------------------------------- */
 
+/* a firmware file: embedded in this build, or read from the disk (shared/fw_file.h) */
+static bool iwlFile(const char *name, const uint8_t **data, size_t *len)
+{
+	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
+		if (!strcmp(anx_iwl_fw_images[i].name, name)) {
+			*data = anx_iwl_fw_images[i].data;
+			*len = anx_iwl_fw_images[i].len;
+			return true;
+		}
+	return anx_fw_get(name, data, len);
+}
+
 bool IwlBackend::attach()
 {
 	cmdLock = IOLockAlloc();
@@ -727,23 +740,26 @@ bool IwlBackend::attach()
 		    IWL_HW_REV_STEP(hwRev), IWL_HW_RFID_TYPE(rfId));
 		return false;
 	}
-	const anx_iwl_fw_image *img = nullptr;
-	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-		if (!strcmp(anx_iwl_fw_images[i].name, fwName))
-			img = &anx_iwl_fw_images[i];
-	if (!img) {
-		LOG("%s needs %s, which is not in this build (%u firmware files embedded)", chipName, fwName,
-		    anx_iwl_fw_count);
+	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
+		pnvmName[0] = 0;
+	const uint8_t *img;
+	size_t imgLen;
+	/* a build with firmware in it may have been given one file only: there the platform NVM is asked for, not required */
+	if (!iwlFile(fwName, &img, &imgLen) || (!anx_iwl_fw_count && pnvmName[0] && !iwlFile(pnvmName, &img, &imgLen))) {
+		/* both at once, so that the card starts once, with everything it wants */
+		const char *need[] = { fwName, pnvmName };
+		anx_fw_need(need, pnvmName[0] ? 2 : 1);
+		LOG("%s needs %s%s%s, not in this build (%u firmware files embedded) and not read from the disk yet", chipName,
+		    fwName, pnvmName[0] ? " and " : "", pnvmName, anx_iwl_fw_count);
 		return false;
 	}
-	int r = iwl_fw_parse(img->data, img->len, &fw);
+	iwlFile(fwName, &img, &imgLen);
+	int r = iwl_fw_parse(img, imgLen, &fw);
 	if (r != IWL_FW_OK || fw.n_rt == 0) {
 		LOG("firmware %s: parse error %d", fwName, r);
 		return false;
 	}
 	fwParsed = true;
-	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
-		pnvmName[0] = 0;
 	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)%s%s", fwName, fw.name, fw.n_rt,
 	    fw.n_lmac, fw.n_umac, fw.n_paging, pnvmName[0] ? ", platform NVM " : "", pnvmName);
 

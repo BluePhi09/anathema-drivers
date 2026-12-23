@@ -176,14 +176,13 @@ int IwlBackend::gen3LoadPnvm()
 		return kWiFiOK;
 	}
 	if (pnvmName[0] && !pnvmBuf.va && !pnvmSeg[0].va) {
-		const anx_iwl_fw_image *img = nullptr;
-		for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-			if (!strcmp(anx_iwl_fw_images[i].name, pnvmName))
-				img = &anx_iwl_fw_images[i];
+		const uint8_t *img = nullptr;
+		size_t imgLen = 0;
+		iwlFile(pnvmName, &img, &imgLen);
 		iwl_pnvm *p = img ? (iwl_pnvm *)IOMalloc(sizeof(iwl_pnvm)) : nullptr;
 		if (!img)
-			LOG("PNVM: %s is not in this build: the firmware goes on without it", pnvmName);
-		int r = p ? iwl_pnvm_find(img->data, img->len, skuId, (uint16_t)IWL_HW_REV_TYPE(hwRev),
+			LOG("PNVM: no %s: the firmware goes on without it", pnvmName);
+		int r = p ? iwl_pnvm_find(img, imgLen, skuId, (uint16_t)IWL_HW_REV_TYPE(hwRev),
 		    (uint16_t)IWL_HW_RFID_TYPE(rfId), p) : IWL_PNVM_NONE;
 		if (p && r != IWL_PNVM_OK)
 			LOG("PNVM: no section in %s for SKU 0x%x 0x%x 0x%x (%d)", pnvmName, skuId[0], skuId[1], skuId[2], r);

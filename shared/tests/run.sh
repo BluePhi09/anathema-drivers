@@ -1,0 +1,25 @@
+#!/bin/bash
+# host tests of what the kexts share
+set -e
+cd "$(dirname "$0")"
+t=$(mktemp -d); trap 'rm -r "$t"' EXIT
+python3 -I ../fw_pins.py "$t/pins.c"
+${CC:-cc} -Wall -Wextra -Werror -fsanitize=address,undefined -I.. fw_check_test.c ../fw_check.c "$t/pins.c" -o "$t/fw"
+"$t/fw" $(python3 -I -c '
+import hashlib
+for n in (1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255): print(n, hashlib.sha256(bytes(range(256))[:n]).hexdigest())')
+# the list: every card the Wi-Fi drivers take has files, and every file has a card and a licence
+python3 -I - <<'P'
+import json, plistlib
+d = json.load(open("../../../../../crates/anathema-core/data/firmware.json"))
+files = {f["file"] for f in d["files"]}
+have = [i for c in d["cards"] for i in c["pci"]]
+assert len(have) == len(set(have)), "a card twice"
+assert files == {f for c in d["cards"] for f in c["files"]}, "a file without a card, or a card with an unknown file"
+assert {f["licence"] for f in d["files"]} == {l["name"] for l in d["licences"]}
+for k in ("AnathemaWiFi", "AnxWiFi80211"):
+    p = plistlib.load(open(f"../../{k}/Info.plist", "rb"))
+    ids = {f"{int(m, 16) & 0xffff:04x}:{int(m, 16) >> 16:04x}" for q in p["IOKitPersonalities"].values() for m in q.get("IOPCIMatch", "").split()}
+    assert ids == set(have), (k, ids ^ set(have))
+print("ok,", len(have), "cards,", len(files), "files")
+P

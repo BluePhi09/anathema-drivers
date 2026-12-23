@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 #include "include/wifi_backend.h"
 #include "src/wpa/wpa.h"
+#include "../shared/fw_file.h"
 #include <sys/random.h>
 
 extern "C" {
@@ -340,6 +341,7 @@ fail:
 	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
 	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
+	anxFwAwait(provider, "AnathemaWiFi");   /* if only its firmware was missing, the card is matched again with it */
 	return false;
 }
 

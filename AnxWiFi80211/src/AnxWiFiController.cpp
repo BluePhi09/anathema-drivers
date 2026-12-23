@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include "AnxWiFiController.h"
 #include "AnxStaInterface.h"
+#include "../../shared/fw_file.h"
 
 using namespace anxwifi;
 
@@ -305,6 +306,7 @@ bool AnxWiFiController::start(IOService *provider)
 fail:
 	ALOG("start failed: undoing the setup");
 	teardown(provider);
+	anxFwAwait(provider, "AnxWiFi80211");   /* if only its firmware was missing, it is matched again with it */
 	return false;
 }
 

@@ -33,6 +33,7 @@
 
 #include "../../include/wifi_backend.h"
 #include "qwx_glue.h"
+#include "../../../shared/fw_file.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -427,7 +428,13 @@ int qwx_os_firmware(const char *name, const uint8_t **data, size_t *len)
 			return 0;
 		}
 	}
-	return ENOENT;
+	/* "wcn6855-hw2.0/amss.bin" on the disk is wcn6855-amss.bin (hw2.1 has the same files; shared/fw_file.h) */
+	const char *slash = strchr(name, '/');
+	char file[48];
+	if (!slash || strncmp(name + 7, "-hw", 3))
+		return ENOENT;
+	snprintf(file, sizeof file, "%.7s-%s", name, slash + 1);
+	return anx_fw_get(file, data, len) ? 0 : ENOENT;
 }
 
 /* LEN bytes of physical memory; CALL gets them (mapped only for that time) */
@@ -1873,6 +1880,15 @@ anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pciv, anxwifi::
 	if (dev != 0x1103 && dev != 0x1101) {
 		IOLog("AnathemaWiFi: 17cb:%04x is not supported (WCN6855 and QCA6390 only)\n", dev);
 		return nullptr;
+	}
+	if (!qwx_fw_images[0].name) {
+		/* a build without firmware: everything the chip loads has to be in memory before it is started */
+		static const char *const wcn6855[] = { "wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin" };
+		static const char *const qca6390[] = { "qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin" };
+		if (!(dev == 0x1103 ? anx_fw_need(wcn6855, 4) : anx_fw_need(qca6390, 3))) {
+			IOLog("AnathemaWiFi: no Qualcomm firmware for 17cb:%04x in this build, nor read from the disk yet\n", dev);
+			return nullptr;
+		}
 	}
 	QwxBackend *b = new QwxBackend(owner, pci, client);
 	if (b && !b->attach()) {

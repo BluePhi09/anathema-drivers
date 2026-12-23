@@ -42,6 +42,7 @@
 #include "mt76_mcu.h"
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
+#include "../../../shared/fw_file.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../wpa/wpa.h"
@@ -3105,6 +3106,21 @@ static const struct anx_mt76_fw_image *fwImage(const char *name)
 	for (unsigned i = 0; i < anx_mt76_fw_image_count; i++)
 		if (!strcmp(anx_mt76_fw_images[i].name, name) && anx_mt76_fw_images[i].len)
 			return &anx_mt76_fw_images[i];
+	/* or read from the disk (shared/fw_file.h); they stay where they are, so do these */
+	static struct anx_mt76_fw_image files[4];
+	int pin = anx_fw_pin_index(name);
+	const uint8_t *data;
+	size_t len;
+	if (pin < 0 || !anx_fw_get(name, &data, &len))
+		return nullptr;
+	for (auto &f : files) {
+		if (f.name && f.name != anx_fw_pins[pin].name)
+			continue;
+		f.data = data;
+		f.len = (unsigned)len;
+		f.name = anx_fw_pins[pin].name;
+		return &f;
+	}
 	return nullptr;
 }
 
@@ -3126,10 +3142,13 @@ anxwifi::WiFiBackend *anxwifi_mt76_create(IOService *owner, void *pciv, anxwifi:
 	Mt76Backend *b = new Mt76Backend(owner, pci, client, dev);
 	if (!b)
 		return nullptr;
-	b->patchFile = fwImage(m22 ? "WIFI_MT7922_patch_mcu_1_1_hdr.bin" : "WIFI_MT7961_patch_mcu_1_2_hdr.bin");
-	b->ramFile = fwImage(m22 ? "WIFI_RAM_CODE_MT7922_1.bin" : "WIFI_RAM_CODE_MT7961_1.bin");
+	const char *names[] = { m22 ? "WIFI_MT7922_patch_mcu_1_1_hdr.bin" : "WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+		m22 ? "WIFI_RAM_CODE_MT7922_1.bin" : "WIFI_RAM_CODE_MT7961_1.bin" };
+	b->patchFile = fwImage(names[0]);
+	b->ramFile = fwImage(names[1]);
 	if (!b->patchFile || !b->ramFile) {
-		IOLog("AnathemaWiFi: this build has no MediaTek firmware for 14c3:%04x (build with MT76_FW_DIR)\n", dev);
+		anx_fw_need(names, 2);
+		IOLog("AnathemaWiFi: no MediaTek firmware for 14c3:%04x in this build, nor read from the disk yet\n", dev);
 		delete b;
 		return nullptr;
 	}
