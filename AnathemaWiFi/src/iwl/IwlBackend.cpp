@@ -942,16 +942,8 @@ bool IwlBackend::loadFirmware()
 	ci->cmd_queue_addr = cmdTfd.pa;
 	ci->cmd_queue_size = 2;   /* TFD_QUEUE_CB_SIZE(32) = log2(32) - 3 */
 
-	if (nFwSec == 0) {
-		for (unsigned i = 0; i < fw.n_rt; i++) {
-			if (!allocDma(fwSec[i], fw.rt[i].len)) {
-				LOG("cannot allocate %u bytes for firmware section %u", fw.rt[i].len, i);
-				return false;
-			}
-			memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
-			nFwSec++;
-		}
-	}
+	if (!allocFwSections())
+		return false;
 	unsigned s = 0;
 	for (unsigned i = 0; i < fw.n_lmac; i++) ci->lmac_img[i] = fwSec[s++].pa;
 	for (unsigned i = 0; i < fw.n_umac; i++) ci->umac_img[i] = fwSec[s++].pa;
@@ -1338,7 +1330,8 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 		return;
 	uint16_t mpduLen = le16(p + RX_MPDU_LEN_OFF);
 	uint32_t status = le32(p + RX_MPDU_STATUS_OFF);
-	int8_t rssi = -(int8_t)p[gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF];
+	const uint8_t *energy = p + (gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF);
+	int8_t rssi = anx_rx_rssi(energy[0], energy[1]);
 	uint8_t chan = p[gen3 ? RX_MPDU_V3_CHANNEL_OFF : RX_MPDU_CHANNEL_OFF];
 	rxGp2 = le32(p + (gen3 ? RX_MPDU_V3_GP2_OFF : RX_MPDU_GP2_OFF));
 	const uint8_t *f = p + descLen;
@@ -2081,11 +2074,20 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	scanUid = (scanUid + 1) & 0xff;
 	s.uid = scanUid;
 	s.ooc_priority = 2;                  /* IWL_SCAN_PRIORITY_EXT_6 */
-	s.general_params.flags = IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL | IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE |
-	    (q.passive ? IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE : 0);
+	/* adaptive dwell, as iwlmvm always asks for (iwl_mvm_scan_umac_dwell_v11): the firmware stays longer on a channel
+	 * where it hears access points, up to so many TU more in the whole scan. A real AX201 missed a third of them without */
+	s.general_params.flags = IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL | IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL |
+	    (q.passive ? IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE : 0) |
+	    (q.ssidLen ? IWL_UMAC_SCAN_GEN_FLAGS_V2_USE_ALL_RX_CHAINS : 0);
+	s.general_params.adwell_default_2g = 2;
+	s.general_params.adwell_default_5g = 8;
+	s.general_params.adwell_default_social_chn = 10;
+	s.general_params.adwell_max_budget = q.ssidLen ? 100 : 300;
+	s.channel_params.flags = IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
+	s.channel_params.n_aps_override[0] = 10;
+	s.channel_params.n_aps_override[1] = 2;
 	s.general_params.active_dwell[0] = s.general_params.active_dwell[1] = 10;
 	s.general_params.passive_dwell[0] = s.general_params.passive_dwell[1] = 110;
-	s.general_params.num_of_fragments[0] = s.general_params.num_of_fragments[1] = 1;
 	s.general_params.scan_start_mac_or_link_id = kMacId;
 	bool linked = linkState >= kLinkKeying;
 	if (linked) {
@@ -2164,15 +2166,17 @@ int IwlBackend::finishScan(uint64_t scanStart)
 		sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
 		return kWiFiErrTimeout;
 	}
-	int found = 0;
-	for (int i = 0; i < kMaxScan; i++)
-		if (bss[i].valid && bss[i].seenAt >= scanStart) found++;
-	LOG("scan %u done: %d networks seen", scanUid, found);
-	for (int i = 0; i < kMaxScan; i++)
-		if (bss[i].valid && bss[i].seenAt >= scanStart)
-			LOG("  %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm sec 0x%x \"%.*s\"", bss[i].r.bssid[0],
-			    bss[i].r.bssid[1], bss[i].r.bssid[2], bss[i].r.bssid[3], bss[i].r.bssid[4], bss[i].r.bssid[5],
-			    bss[i].r.channel, bss[i].r.rssi, bss[i].r.security, bss[i].r.ssidLen, (const char *)bss[i].r.ssid);
+	/* no names or addresses here: the kernel log goes into bug reports, and these are the neighbours' */
+	int found = 0, on5 = 0, best = -128;
+	for (int i = 0; i < kMaxScan; i++) {
+		if (!bss[i].valid || bss[i].seenAt < scanStart)
+			continue;
+		found++;
+		on5 += bss[i].r.channel > 14;
+		if (bss[i].r.rssi > best)
+			best = bss[i].r.rssi;
+	}
+	LOG("scan %u done: %d networks seen, %d of them on 5 GHz, strongest %d dBm", scanUid, found, on5, best);
 	return kWiFiOK;
 }
 
