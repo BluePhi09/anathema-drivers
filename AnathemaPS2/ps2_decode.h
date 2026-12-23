@@ -14,13 +14,19 @@ static const char *const ps2_mouse_ids[] = {
 enum { PS2_KEYBOARD_IDS = sizeof(ps2_keyboard_ids) / sizeof(ps2_keyboard_ids[0]),
        PS2_MOUSE_IDS = sizeof(ps2_mouse_ids) / sizeof(ps2_mouse_ids[0]) };
 
-/* sends a byte to a device and waits for its acknowledge. Bytes that were on their way (a key held down) come first and
- * are dropped; a device that asks for it (0xfe) gets the byte again. next: the next byte or -1 after a while */
-template <typename Send, typename Next> static inline bool ps2_acknowledged(Send send, Next next) {
+/* bytes that came at the wrong moment, with the controller's status for each */
+struct PS2Kept { uint8_t byte[16], status[16]; int n; };
+static inline void ps2_keep(PS2Kept *k, uint8_t b, uint8_t status) {
+    if (k->n < 16) { k->byte[k->n] = b; k->status[k->n++] = status; }
+}
+
+/* sends a byte to a device and waits for its acknowledge. Bytes that were on their way (a key going up) come first and
+ * are kept; a device that asks for it (0xfe) gets the byte again. next: the device's next byte, or -1 after a while */
+template <typename Send, typename Next, typename Keep> static inline bool ps2_acknowledged(Send send, Next next, Keep keep) {
     for (int tries = 0; tries < 3; tries++) {
         if (!send()) return false;
         int b = -1;
-        for (int i = 0; i < 16 && (b = next()) >= 0 && b != 0xfa && b != 0xfe; i++) {}
+        for (int i = 0; i < 16 && (b = next()) >= 0 && b != 0xfa && b != 0xfe; i++) keep((uint8_t)b);
         if (b != 0xfe) return b == 0xfa;
     }
     return false;

@@ -42,15 +42,18 @@ static void checkExplorer() {
     packet(0, 0, 0);                              // both released
 }
 
+static PS2Kept kept;
 static bool acknowledged(std::vector<int> answers, int *sent) {
     size_t at = 0;
-    *sent = 0;
-    return ps2_acknowledged([&] { ++*sent; return true; }, [&] { return at < answers.size() ? answers[at++] : -1; });
+    *sent = kept.n = 0;
+    return ps2_acknowledged([&] { ++*sent; return true; }, [&] { return at < answers.size() ? answers[at++] : -1; },
+                            [](uint8_t b) { ps2_keep(&kept, b, 0); });
 }
 static void checkAcknowledge() {
     int sent;
     assert(acknowledged({0xfa}, &sent) && sent == 1);
-    assert(acknowledged({0x1e, 0x9e, 0xfa}, &sent) && sent == 1);              // a key was on its way
+    assert(acknowledged({0x1e, 0xba, 0xfa}, &sent) && sent == 1);              // keys were on their way: caps lock goes up
+    assert(kept.n == 2 && kept.byte[0] == 0x1e && kept.byte[1] == 0xba);       // while its led is being switched
     assert(acknowledged({0xfe, 0xfa}, &sent) && sent == 2);                    // once more, please
     assert(!acknowledged({0xfe, 0xfe, 0xfe, 0xfa}, &sent) && sent == 3);
     assert(!acknowledged({}, &sent) && sent == 1);                             // nobody there: one wait, not three

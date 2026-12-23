@@ -32,23 +32,35 @@ static bool waitInput() {
         if (!(inb_(kStatus) & kInputFull)) return true;
     return false;
 }
-static int waitData(int ms = 50) {
+static int waitData(int ms = 50, uint8_t *status = nullptr) {
+    uint8_t s;
+    if (!status) status = &s;
     for (int i = 0; i < 100; i++, IODelay(10))
-        if (inb_(kStatus) & kOutputFull) return inb_(kData);
+        if ((*status = inb_(kStatus)) & kOutputFull) return inb_(kData);
     for (int i = 0; i < ms; i++, IOSleep(1))                    // a device that isn't there must not cost a processor
-        if (inb_(kStatus) & kOutputFull) return inb_(kData);
+        if ((*status = inb_(kStatus)) & kOutputFull) return inb_(kData);
     return -1;
 }
 static bool command(uint8_t c) { if (!waitInput()) return false; outb_(kStatus, c); return true; }
 static bool data(uint8_t d) { if (!waitInput()) return false; outb_(kData, d); return true; }
 static void flush() { for (int i = 0; i < 64 && (inb_(kStatus) & kOutputFull); i++) { (void)inb_(kData); IODelay(50); } }
-/* sends a byte to the keyboard or (mouse) the auxiliary device and waits for its acknowledge */
-static bool device(bool mouse, uint8_t byte) {
-    return ps2_acknowledged([=] { return (!mouse || command(0xd4)) && data(byte); }, [] { return waitData(500); });
-}
-
 /* the poll and the led write share the data port: without this the poll can take the led write's acknowledge */
 static IOLock *portLock;
+/* what the devices sent while one was being written to (a key going up, the pointer moving), for the next poll */
+static PS2Kept kept;
+
+/* sends a byte to the keyboard or (mouse) the auxiliary device and waits for its acknowledge */
+static bool device(bool mouse, uint8_t byte) {
+    return ps2_acknowledged([=] { return (!mouse || command(0xd4)) && data(byte); }, [=] {
+        for (int i = 0; i < 16; i++) {
+            uint8_t status;
+            int b = waitData(500, &status);
+            if (b < 0 || ((status & kFromMouse) != 0) == mouse) return b;
+            ps2_keep(&kept, (uint8_t)b, status);                // of the other device
+        }
+        return -1;
+    }, [=](uint8_t b) { ps2_keep(&kept, b, mouse ? kFromMouse : 0); });
+}
 
 static const uint8_t kKeyboardDescriptor[] = {
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,                     // generic desktop, keyboard, report 1
@@ -77,6 +89,7 @@ class AnathemaPS2HID : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaPS2HID)
 public:
     bool mouse;
+    void wake();                // there is something to read that no interrupt will tell of
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         const uint8_t *bytes = mouse ? kMouseDescriptor : kKeyboardDescriptor;
         size_t n = mouse ? sizeof(kMouseDescriptor) : sizeof(kKeyboardDescriptor);
@@ -105,7 +118,9 @@ public:
         uint8_t leds = (uint8_t)(((b[1] & 1) << 1) | ((b[1] & 2) << 1) | ((b[1] & 4) >> 2));
         IOLockLock(portLock);
         bool ok = device(false, 0xed) && device(false, leds);
+        bool more = kept.n != 0;
         IOLockUnlock(portLock);
+        if (more) wake();
         return ok ? kIOReturnSuccess : kIOReturnIOError;
     }
     void send(const void *bytes, size_t n) {
@@ -124,7 +139,7 @@ class AnathemaPS2 : public IOService {
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
-    bool polled, asleep;
+    bool polled, asleep, full;
     uint8_t config;         // the controller's configuration byte, without
     uint8_t lines;          // the interrupts to have on, as bits of it
     IOACPIPlatformDevice *node[2];          // the keyboard's and the mouse's in ACPI, if it has them
@@ -152,12 +167,15 @@ class AnathemaPS2 : public IOService {
         int n = 0, from = 0;
         IOLockLock(portLock);
         if (asleep) { IOLockUnlock(portLock); return 0; }
+        for (; n < kept.n; n++) { got[n] = kept.byte[n]; status[n] = kept.status[n]; }
+        int before = kept.n;
+        kept.n = 0;
         for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) got[n] = inb_(kData);
         IOLockUnlock(portLock);
         for (int i = 0; i < n; i++) {
             uint8_t b = got[i];
             int mouse = (status[i] & kFromMouse) != 0;
-            from |= 1 << mouse;
+            if (i >= before) from |= 1 << mouse;            // the kept ones say nothing about the interrupt
             bytes[mouse]++;
             if (mouse) {
                 uint8_t r[4];
@@ -174,7 +192,8 @@ class AnathemaPS2 : public IOService {
                 keyboard->send(r, sizeof(r));
             }
         }
-        if (n == 32) timer->setTimeoutMS(1);    // an edge interrupt does not come again for what is left
+        full = n == 32;                         // an edge interrupt does not come again for what is left
+        if (full) timer->setTimeoutMS(1);
         return from;
     }
     /* the timer: every 8 ms when polled, else to watch the interrupts */
@@ -188,7 +207,7 @@ class AnathemaPS2 : public IOService {
                 if (watch_clock(&watch[i], from >> i & 1)) { giveUp(i, "its interrupt does not come"); break; }
                 if (watch_ms(&watch[i]) < next) next = watch_ms(&watch[i]);
             }
-            if (!polled) timer->setTimeoutMS(next);
+            if (!polled) timer->setTimeoutMS(full ? 1 : next);
         }
         if (polled) timer->setTimeoutMS(kPollMs);
     }
@@ -279,6 +298,7 @@ class AnathemaPS2 : public IOService {
         if (found < 0) return false;
         // scancode translation on, the clocks on, no interrupts while the devices answer
         config = (uint8_t)((found | 0x40) & (aux ? ~0x33 : ~0x13));
+        kept.n = 0;
         if (!command(0x60) || !data(config)) return false;
         command(0xae);
         if (aux) command(0xa8);
@@ -298,6 +318,7 @@ class AnathemaPS2 : public IOService {
             if (command(0x60)) data((uint8_t)found);
             return true;
         }
+        kept.n = 0;                                           // nothing typed before now means anything
         return !lines || enableLines();
     }
 
@@ -334,6 +355,7 @@ class AnathemaPS2 : public IOService {
     }
 
 public:
+    void look() { if (timer) timer->setTimeoutMS(1); }
     bool serializeProperties(OSSerialize *s) const override {      // the counts as they are now
         if (timer) const_cast<AnathemaPS2 *>(this)->report();
         return IOService::serializeProperties(s);
@@ -395,3 +417,5 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaPS2, IOService)
+
+void AnathemaPS2HID::wake() { ((AnathemaPS2 *)getProvider())->look(); }
