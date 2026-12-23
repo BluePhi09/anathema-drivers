@@ -509,7 +509,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         uint32_t sl = cx->plen;
         if (!subj && cx->name) {
             subj = cx->name, sl = cx->nlen;
-            type = cx->name_id == 6 || cx->name_id == 7 ? ANX_EXT_MACH : cx->name_id == 0x11 || cx->name_id == 0x13 ? ANX_EXT_IOKIT : ANX_EXT_GENERIC;
+            type = anx_ext_kind_of(cx->name_id);
         }
         if (!anx_sb_spend(cx->work, n + (subj ? sl : 0))) { /* the lookup reads the subject once */
             *unsure |= ANX_UNSURE_WORK;

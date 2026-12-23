@@ -40,6 +40,9 @@ enum {
 /* filter ids the evaluator itself computes (§1.6) */
 enum {
     ANX_F_PATH = 0x01,
+    ANX_F_GLOBAL_NAME = 0x06,
+    ANX_F_LOCAL_NAME = 0x07,
+    ANX_F_XPC_SERVICE_NAME = 0x32,
     ANX_F_EXTENSION = 0x17,
     ANX_F_VNODE_TYPE = 0x1d,
     ANX_F_TARGET = 0x0e,
@@ -799,6 +802,11 @@ static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg, uin
     return 0;
 }
 
+/* a name asked about as filter id `asked` is what filter id tests: its own kind, and the name of an XPC service is a
+ * global name too, not the other way round (27.3: (global-name "x") decides about XPC service x; launchd asks so for the
+ * services inside a framework) */
+static inline int anx_sb_names(int asked, int id) { return asked == id || (asked == ANX_F_XPC_SERVICE_NAME && id == ANX_F_GLOBAL_NAME); }
+
 /* one filter node: 1 match, 0 not, or ANX_FERR (deny with that errno) */
 static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q, int id, int rx, uint16_t arg,
                                 struct anx_sbr *r) {
@@ -821,7 +829,7 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
         return rx ? anx_sbp_bitmask(p, arg, (uint64_t)q->vtype) : arg == q->vtype;
     }
     if (k == 'N') {
-        if (!q->name || q->name_id != id) return 0;
+        if (!q->name || !anx_sb_names(q->name_id, id)) return 0;
         if (t == 4 || t == 5 || t == 6 || t == 7) return anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
         goto ask;
     }

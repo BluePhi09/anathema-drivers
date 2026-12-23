@@ -273,6 +273,9 @@ int main(void) {
         assert(anx_sb_check(0, &P, &q, &R) == 1);
         q.name = "com.ex.agent", q.nlen = 12, q.name_id = 7; /* local-name: a different filter */
         assert(anx_sb_check(0, &P, &q, &R) == 1);
+        q.name_id = 0x32; /* an XPC service's name is a global name too, but a global name is no XPC service's */
+        assert(anx_sb_check(0, &P, &q, &R) == 0);
+        assert(anx_sb_names(0x32, 0x32) && !anx_sb_names(6, 0x32) && !anx_sb_names(7, 0x32) && !anx_sb_names(0x32, 7));
     }
     /* not sandboxed: allow without a walk */
     assert(ask(0, 0, ANX_OP_FILE_READ_DATA, "/etc/hostsx", 1, 0) == 0 && R.node == -1);

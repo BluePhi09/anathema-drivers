@@ -319,6 +319,9 @@ int main(void) {
     assert(!anx_ext_match(&y, mc, strlen(mc), ANX_EXT_MACH, "com.example.svc2", 16));
     assert(anx_ext_match(&y, mc, strlen(mc), ANX_EXT_MACH, "com.example.p.any", 17));
     assert(!anx_ext_match(&y, mc, strlen(mc), ANX_EXT_FILE, "com.example.svc", 15));
+    /* a mach extension names a service whichever way it is looked up: global, local or XPC service name */
+    assert(anx_ext_kind_of(6) == ANX_EXT_MACH && anx_ext_kind_of(7) == ANX_EXT_MACH && anx_ext_kind_of(0x32) == ANX_EXT_MACH);
+    assert(anx_ext_kind_of(0x11) == ANX_EXT_IOKIT && anx_ext_kind_of(0x1c) == ANX_EXT_GENERIC);
     n = mk(t, ANX_EXT_GENERIC, 0, 0, 0, "com.example.flag", 0);
     assert(!anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_MACH, "com.example.any", 15));
     assert(consume(&y, t, n, 99, 1, &err) == 6 && anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_GENERIC, 0, 0));

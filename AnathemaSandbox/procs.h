@@ -10,6 +10,15 @@
 #include "sbeval.h"
 #include "ext.h"
 
+/* the kind of extension that can name a subject of filter id name_id */
+static inline int anx_ext_kind_of(int name_id) {
+    switch (name_id) {
+    case ANX_F_GLOBAL_NAME: case ANX_F_LOCAL_NAME: case ANX_F_XPC_SERVICE_NAME: return ANX_EXT_MACH;
+    case 0x11: case 0x13: return ANX_EXT_IOKIT;
+    default: return ANX_EXT_GENERIC;
+    }
+}
+
 /* what the issuer's own sandbox is asked before a token is made (spec/14 §3.1, spec/19 §3): file-, mach-, iokit- or
  * generic-issue-extension for that path or name. The request's flags and the issuer's entitlements are no part of it. */
 static inline void anx_ext_issue_question(struct anx_sbq *q, int type, const char *path, uint32_t plen, int vtype, const char *name) {
