@@ -323,8 +323,10 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	// NVIDIA: only a card AnathemaNouveau drives, and only once every head's framebuffer exists (the display machine
 	// walks the framebuffers there are when this start runs). NVClean's cards and IONDRV's get nothing from us.
 	const bool nvidia = (pciID & 0xffff) == 0x10de;
-	const bool nouveau = nvidia && anathemaNouveauCard((IOService *)provider, 60000);
-	if (nvidia && !nouveau) {
+	// ... except a card without outputs that NVClean runs for GPU work only (NVCleanRender): the Metal layer, no pipes
+	const bool render = nvidia && pci->getProperty(kAnaRenderKey);
+	const bool nouveau = nvidia && !render && anathemaNouveauCard((IOService *)provider, 60000);
+	if (nvidia && !nouveau && !render) {
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
@@ -334,13 +336,13 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
-	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, virtio && !(has3DArg && anvgpu3d == 0));
+	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || (virtio && !(has3DArg && anvgpu3d == 0)));
 	// anametal works on every display-path GPU without a 3D check, as it did on virtio-gpu before metal_policy.h
 	const AnaMetalWay way = anaMetalWay(hasMetal, anametal, has3D, path);
 	const bool metal = anaMetalOn(way);
 	IOLog("anathema-ga: Metal %s (PCI %08x%s, 3D side %s, anametal %s%u)\n", anaMetalWhy(way), pciID,
 	      nouveau ? ", AnathemaNouveau" : "", has3D ? "yes" : "no", hasMetal ? "" : "unset ", anametal);
-	if (way == kAnaMetalNoAccel) return false;
+	if (way == kAnaMetalNoAccel || (render && !metal)) return false;     // nothing to accelerate but Metal's work
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
 	st.pci = pci;
@@ -349,7 +351,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	st.metal = metal;
 	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
 	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
-	st.legacyPipes = !metal && !path;
+	st.legacyPipes = !metal && !path && !render;
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",

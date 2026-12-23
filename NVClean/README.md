@@ -29,7 +29,21 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 |---|---|---|---|
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38 and Vulkan through NVK, two boots; race 40/40, one boot; fault not run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
-| Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+| Ampere GA107 | RTX 3050 Ti Laptop (`10de:25a0`) | as Blackwell | in a VM (22 December 2026), a card without outputs: GPU work, Vulkan and Metal run (below); no native boot |
+| other Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+
+### Cards without outputs (`NVCleanRender`)
+
+The second GPU of most laptops (PCI class 3D controller) shows no picture: every connector hangs on the processor's graphics. The boot
+screen is not on such a card, so there is no framebuffer and the console is left alone. NVClean starts GSP and offers the GPU user client,
+and AnathemaAccel gives the card an accelerator of its own for Metal, without display pipes (`anametal=0`: none). Taken by default on GA107 only;
+`nvc_render=1` tries it on a Turing or Blackwell card, which has never been done.
+
+Run on an RTX 3050 Ti Laptop (ROG Flow X13) in a VM with macOS 27.3: `agpu-smoke` 37 of 37, `--race` and `--fault` 40 of 40; NVK's 163 conformance
+cases: 151 passed, 12 not supported; the Metal layer's tests 39, 45 and 51, none failed. Copies through Metal: 1.7 GB/s to the card, 82 inside, 6.7 back, as in
+Linux on the same card. Not tried: a native boot, sleep, turning the card off when idle, a desktop session with apps on it.
+
+A laptop's card is told whether it runs on mains power, at start and when that changes. In the VM (always mains) the speeds were the same as before.
 
 ## Before anyone else runs it
 
@@ -148,7 +162,8 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 |---|---|
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
-| `nvc_untested=1` | also take Ampere (RTX 30) and Ada (RTX 40) cards. They would run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_perflog=S` | card without outputs: performance level, power source and temperature to the log every S seconds, when they changed |
 | `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |

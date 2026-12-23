@@ -19,6 +19,7 @@
 
 typedef int IOReturn;
 typedef uint32_t UInt32, IOOptionBits;
+typedef int32_t SInt32;
 typedef uint64_t user_addr_t;
 typedef struct task *task_t;
 #define kernel_task ((task_t)1)
@@ -110,6 +111,8 @@ class IOUserClient;
 class IOService : public OSObject {
     int inactive = 0;
 public:
+    virtual IOService *probe(IOService *, SInt32 *) { return this; }
+    virtual void stop(IOService *) {}
     virtual bool start(IOService *) { return true; }
     virtual bool attach(IOService *) { return true; }
     virtual void detach(IOService *) {}

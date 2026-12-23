@@ -244,7 +244,7 @@ The last step cannot prove more than it sees: RM decides which memory it hands o
 is scrubbed by default on this chip (`bScrubOnFreeEnabled`, `memmgrScrubRegistryOverrides_GA100`).
 
 The compute program and its launch descriptor are in `tools/agpu-shader.h`, made by `tools/agpu-shader-gen.c` with Mesa's compiler
-for class 0xcec0. Another class skips that step. `tools/gpumodel.h` is the model of the engines for the build machine: it is written
+for the classes 0xc5c0, 0xc7c0 and 0xcec0. Another class skips that step. `tools/gpumodel.h` is the model of the engines for the build machine: it is written
 from the same headers as the test, so it finds mistakes in the test and the driver, not in our reading of the headers.
 
 Each run keeps: build id, macOS build, boot args, host kernel, QEMU version, the reset used before it, the record
