@@ -7,7 +7,8 @@
 #   sudo sh try-driver.sh report  writes report.txt next to this script: the wired cards, their driver, address and speed.
 #                                 Card addresses (MAC) and IP addresses are cut to their first half, user names taken out.
 # Next to this script: anathema-core (x86_64 macOS), assets/ and Apple's Kernel Debug Kit dmg (or that in the folder above),
-# or a finished xkc-try.bin from `anathema-core collection` on another computer.
+# or anathema-core and a finished xkc-try.bin from `anathema-core collection` on another computer.
+# A driver set or file that doesn't fit the installed system (it lacks kexts that system uses) is refused.
 # On the boot partition only anathema/xkc*.bin are touched, never macOS or your files.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -87,21 +88,31 @@ if [ "${1:-try}" = try ] && [ -f "$here/SHA256SUMS" ]; then
     (cd "$here" && shasum -a 256 -c SHA256SUMS >"$w/sums" 2>&1) ||
         { grep -v ': OK$' "$w/sums"; say "a file in this folder is damaged or missing. Copy the folder to the drive again; nothing was changed"; exit 1; }
 fi
-if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
-    kdk=
-    for f in "$here"/Kernel_Debug_Kit_27.3_build_26C60*.dmg "$here"/../Kernel_Debug_Kit_27.3_build_26C60*.dmg; do [ -f "$f" ] && kdk=$f; done
-    [ -n "$kdk" ] || { say "Kernel_Debug_Kit_27.3_build_26C60.dmg is not on the drive; nothing was changed"; exit 1; }
-    [ "$(stat -f %z "$kdk")" = 1258773035 ] || { say "$(basename "$kdk") is not complete (it must be 1258773035 bytes). Download it again; nothing was changed"; exit 1; }
-    [ "$(df -m "$w" | awk 'NR == 2 {print $4}')" -ge 6000 ] || { say "this needs 6 GB of free space on the macOS drive; nothing was changed"; exit 1; }
-    # before the long wait; the new collection takes over the installed one's list of system programs
+if [ "${1:-try}" = try ]; then
+    [ -f "$here/anathema-core" ] || { say "anathema-core is not next to this script; nothing was changed"; exit 1; }
+    if [ ! -s "$new" ]; then
+        kdk=
+        for f in "$here"/Kernel_Debug_Kit_27.3_build_26C60*.dmg "$here"/../Kernel_Debug_Kit_27.3_build_26C60*.dmg; do [ -f "$f" ] && kdk=$f; done
+        [ -n "$kdk" ] || { say "Kernel_Debug_Kit_27.3_build_26C60.dmg is not on the drive; nothing was changed"; exit 1; }
+        [ "$(stat -f %z "$kdk")" = 1258773035 ] || { say "$(basename "$kdk") is not complete (it must be 1258773035 bytes). Download it again; nothing was changed"; exit 1; }
+        [ "$(df -m "$w" | awk 'NR == 2 {print $4}')" -ge 6000 ] || { say "this needs 6 GB of free space on the macOS drive; nothing was changed"; exit 1; }
+    fi
+    # before the long wait; the new collection takes over the installed one's list of system programs and has to have its kexts
     mountesp -r && cp "$a/xkc.bin" "$w/installed.bin" && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }
-    say "making the kernel collection. This takes 2 to 10 minutes and shows nothing meanwhile"
-    mkdir -p "$w/cache/kdk"
-    ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
     cp "$here/anathema-core" "$w/anathema-core" && chmod 755 "$w/anathema-core"
-    "$w/anathema-core" collection --installed-xkc "$w/installed.bin" --cache "$w/cache" --assets "$here/assets" --out "$w" >"$w/log" 2>&1 ||
-        { tail -15 "$w/log"; say "that did not work; nothing was changed. Please send us the lines above"; exit 1; }
-    new=$w/xkc-try.bin
+    if [ -s "$new" ]; then set -- --made "$new"; else
+        say "making the kernel collection. This takes 2 to 10 minutes and shows nothing meanwhile"
+        mkdir -p "$w/cache/kdk"
+        ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
+        new=$w/xkc-try.bin
+        set -- --cache "$w/cache" --assets "$here/assets" --out "$w"
+    fi
+    "$w/anathema-core" collection --installed-xkc "$w/installed.bin" "$@" >"$w/log" 2>&1 || {
+        no=$(sed -n '/"code":"other-system"/s/.*"text":"\([^"]*\)".*/\1/p' "$w/log")
+        [ -z "$no" ] || { say "$no. Nothing was changed"; exit 1; }
+        tail -15 "$w/log"; say "that did not work; nothing was changed. Please send us the lines above"; exit 1
+    }
+    set -- try
 fi
 mountesp || { say "$why; nothing was changed"; exit 1; }
 # an update or a new installation since "keep" brought its own collection: the one from before "keep" is too old then
