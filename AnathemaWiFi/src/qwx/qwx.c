@@ -8593,14 +8593,14 @@ qwx_qmi_event_load_bdf(struct qwx_softc *sc)
 	int ret;
 
 	ret = qwx_qmi_request_target_cap(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to request qmi target capabilities: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
 	ret = qwx_qmi_request_device_info(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to request qmi device info: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -8609,8 +8609,9 @@ qwx_qmi_event_load_bdf(struct qwx_softc *sc)
 	if (sc->hw_params.supports_regdb)
 		qwx_qmi_load_bdf_qmi(sc, 1);
 
+	/* (its errors are positive ones: a card without its calibration must not start) */
 	ret = qwx_qmi_load_bdf_qmi(sc, 0);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to load board data file: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -10501,7 +10502,7 @@ qwx_qmi_firmware_start(struct qwx_softc *sc, enum ath11k_firmware_mode mode)
 
 	if (sc->hw_params.fw_wmi_diag_event) {
 		ret = qwx_qmi_wlanfw_wlan_ini_send(sc, 1);
-		if (ret < 0) {
+		if (ret) {
 			printf("%s: qmi failed to send wlan fw ini: %d\n",
 			    sc->sc_dev.dv_xname, ret);
 			return ret;
@@ -20328,9 +20329,8 @@ qwx_core_qmi_firmware_ready(struct qwx_softc *sc)
 	}
 
 	if (!sc->attached) {
-		printf("%s: %s fw 0x%x address %s\n", sc->sc_dev.dv_xname,
-		    sc->hw_params.name, sc->qmi_target.fw_version,
-		    ether_sprintf(sc->mac_addr));
+		printf("%s: %s fw 0x%x\n", sc->sc_dev.dv_xname,
+		    sc->hw_params.name, sc->qmi_target.fw_version);
 	}
 
 	ret = qwx_core_pdev_create(sc);
@@ -20395,7 +20395,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	sc->expect_fwmem_req = 1;
 
 	ret = qwx_qmi_fw_ind_register_send(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to send qmi firmware indication: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		sc->expect_fwmem_req = 0;
@@ -20403,7 +20403,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	}
 
 	ret = qwx_qmi_host_cap_send(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to send qmi host cap: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		sc->expect_fwmem_req = 0;
@@ -20421,7 +20421,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	}
 
 	ret = qwx_qmi_event_load_bdf(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: qmi failed to download BDF:%d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;

@@ -40,7 +40,8 @@
 #include "../wpa/ccmp_replay.h"
 #include "../iwl/bss_params.h"
 
-#define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+extern "C" void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define LOG(fmt, ...) qwx_os_printf("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
 using namespace anxwifi;
 
@@ -130,6 +131,7 @@ namespace {
 
 /* the chip code's buffer pool is shared by all cards and outlives them */
 static IOSimpleLock *volatile poolLock;
+static void showNotes(IOPCIDevice *pci);
 
 class QwxBackend : public WiFiBackend {
 public:
@@ -293,13 +295,39 @@ struct DmaMem {
 
 extern "C" {
 
-void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/*
+ * Every line also goes into a buffer that report() below shows in the device tree: neither the message buffer nor
+ * macOS's log keeps the lines of a driver that starts early in the boot (seen on 27.3), and a tester's report lives on
+ * them. The first lines stay, and the latest. Nothing in them names a network or an address.
+ */
+static char noteFirst[6144], noteLast[6144];
+static uint32_t noteFirstLen, noteLastLen;          /* noteLastLen counts on: the place is what is left over */
+static volatile bool noteNew;
+
 void qwx_os_printf(const char *fmt, ...)
 {
+	char line[200];
 	va_list ap;
 	va_start(ap, fmt);
-	IOLogv(fmt, ap);
+	int n = vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
+	IOLog("%s", line);
+	if (n <= 0 || !poolLock)
+		return;
+	if (n >= (int)sizeof line) {
+		n = sizeof line - 1;
+		line[n - 1] = '\n';
+	}
+	IOSimpleLockLock(poolLock);
+	if (noteFirstLen + n <= sizeof noteFirst && noteLastLen == 0) {
+		memcpy(noteFirst + noteFirstLen, line, n);
+		noteFirstLen += n;
+	} else {
+		for (int i = 0; i < n; i++)
+			noteLast[noteLastLen++ % sizeof noteLast] = line[i];
+	}
+	noteNew = true;
+	IOSimpleLockUnlock(poolLock);
 }
 
 /* sizes are kept in front: the OpenBSD code gives 0 or a different size to free() in places */
@@ -634,6 +662,7 @@ bool QwxBackend::attach()
 	card = qwx_card_attach(this, (volatile void *)map->getVirtualAddress(), map->getLength(),
 	    map->getPhysicalAddress());
 	unlock();
+	showNotes(pci);
 	if (!card)
 		return false;
 	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
@@ -703,6 +732,30 @@ QwxBackend::~QwxBackend()
 	OSSafeReleaseNULL(map);
 	if (cardLock) IOLockFree(cardLock);
 	if (evLock) IOLockFree(evLock);
+}
+
+/* the driver's lines as one property of the card, with | between them ("AnathemaWiFi log") */
+static void showNotes(IOPCIDevice *pci)
+{
+	if (!noteNew || !poolLock)
+		return;
+	uint32_t size = sizeof noteFirst + sizeof noteLast + 1, n;
+	char *t = (char *)IOMalloc(size);
+	if (!t)
+		return;
+	IOSimpleLockLock(poolLock);
+	noteNew = false;
+	memcpy(t, noteFirst, n = noteFirstLen);
+	uint32_t from = noteLastLen > sizeof noteLast ? noteLastLen - (uint32_t)sizeof noteLast : 0;
+	while (from < noteLastLen)
+		t[n++] = noteLast[from++ % sizeof noteLast];
+	IOSimpleLockUnlock(poolLock);
+	t[n] = 0;
+	for (uint32_t i = 0; i < n; i++)
+		if (t[i] == '\n' || (uint8_t)t[i] < ' ')
+			t[i] = '|';
+	pci->setProperty("AnathemaWiFi log", t);
+	IOFree(t, size);
 }
 
 /* ---- the interrupt and the timer (the work loop's thread) ------------------------------------------------ */
@@ -1197,6 +1250,7 @@ int QwxBackend::powerOn()
 	if (r) {
 		pci->setBusMasterEnable(false);
 		LOG("the Qualcomm card did not start (%d)", r);
+		showNotes(pci);
 		return r == EWOULDBLOCK ? kWiFiErrTimeout : kWiFiErrIO;
 	}
 	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
@@ -1720,6 +1774,7 @@ void QwxBackend::ctlLoop()
 		uint64_t sw = csaAt, t = nowMs();
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
 		    EV_BSS | EV_WOKE, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
+		showNotes(pci);
 		if (quitting || (got & EV_QUIT))
 			break;
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
