@@ -57,6 +57,88 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
+		<key>AnathemaAGDCVirtio</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaAGDC</string>
+			<key>IOMatchCategory</key>
+			<string>AppleGraphicsDeviceControl</string>
+			<key>IOPCIMatch</key>
+			<string>0x10501af4&amp;0xffffffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAccelVirtio</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOAccelDisplayPipeCapabilities</key>
+			<dict>
+				<key>DisplayPipeSupported</key>
+				<true/>
+				<key>TransactionsSupported</key>
+				<true/>
+			</dict>
+			<key>IOClass</key>
+			<string>AnathemaGA</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOPCIMatch</key>
+			<string>0x10501af4&amp;0xffffffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAGDCNouveau</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaAGDC</string>
+			<key>IOMatchCategory</key>
+			<string>AppleGraphicsDeviceControl</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x000010de&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaHeads</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAccelNouveau</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOAccelDisplayPipeCapabilities</key>
+			<dict>
+				<key>DisplayPipeSupported</key>
+				<true/>
+				<key>TransactionsSupported</key>
+				<true/>
+			</dict>
+			<key>IOClass</key>
+			<string>AnathemaGA</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x000010de&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaHeads</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
@@ -72,6 +154,8 @@
 		<string>1.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>2.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>9.0</string>
 		<key>com.apple.kpi.iokit</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.libkern</key>

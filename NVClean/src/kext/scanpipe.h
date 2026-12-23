@@ -1,0 +1,17 @@
+// scanpipe.h: frames from the accelerator's display pipe (AnathemaGA, AnaScanout.h) onto the lit surface.
+// SPDX-License-Identifier: MIT
+#ifndef NVCLEAN_SCANPIPE_H
+#define NVCLEAN_SCANPIPE_H
+#include "AnaScanout.h"
+#include "scantwin.h"
+
+struct ScanPipe;
+// va: the lit surface's kernel mapping, 32-bit pixels, pitch bytes a row. NULL when there is no memory or no thread.
+ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch);
+void scan_destroy(ScanPipe *p);                     // ends the thread; no frame is touched after it returns
+// These follow AnaScanoutOps' rules of the same names. p may be NULL.
+IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f);
+bool scan_done(ScanPipe *p, uint64_t seq);
+void scan_release(ScanPipe *p);
+IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
+#endif

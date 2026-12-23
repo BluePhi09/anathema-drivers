@@ -19,7 +19,7 @@ struct BatteryState {
 
 /* mWh (or mW) to mAh (or mA) at the design voltage */
 static inline uint32_t to_ma(uint64_t v, const BatteryInfo *i) {
-    if (v == ACPI_UNKNOWN) return 0;
+    if (v >= ACPI_UNKNOWN) return 0;
     if (!i->power_unit_mw) return (uint32_t)v;
     return i->voltage_mv ? (uint32_t)(v * 1000 / i->voltage_mv) : 0;
 }
@@ -29,27 +29,27 @@ static inline int battery_info(const uint64_t *n, size_t count, int extended, Ba
     size_t base = extended ? 1 : 0;
     if (count < base + 5) return 0;
     i->power_unit_mw = n[base] == 0;
-    i->voltage_mv = n[base + 4] == ACPI_UNKNOWN ? 11400 : (uint32_t)n[base + 4];
+    i->voltage_mv = n[base + 4] >= ACPI_UNKNOWN ? 11400 : (uint32_t)n[base + 4];
     i->design_mah = to_ma(n[base + 1], i);
     i->full_mah = to_ma(n[base + 2], i);
     if (!i->full_mah) i->full_mah = i->design_mah;
-    i->cycles = extended && count > 8 && n[8] != ACPI_UNKNOWN ? (uint32_t)n[8] : 0;
+    i->cycles = extended && count > 8 && n[8] < ACPI_UNKNOWN ? (uint32_t)n[8] : 0;
     return i->full_mah != 0;
 }
 
 /* _BST: state, present rate, remaining capacity, present voltage. online: the AC adapter is connected */
 static inline int battery_state(const uint64_t *n, size_t count, const BatteryInfo *i, int online, BatteryState *s) {
-    if (count < 4 || n[2] == ACPI_UNKNOWN || !i->full_mah) return 0;
+    if (count < 4 || n[2] >= ACPI_UNKNOWN || !i->full_mah) return 0;
     s->discharging = (n[0] & 1) != 0;
     s->charging = !s->discharging && (n[0] & 2) != 0;
     s->critical = (n[0] & 4) != 0;
-    s->voltage_mv = n[3] == ACPI_UNKNOWN ? i->voltage_mv : (uint32_t)n[3];
+    s->voltage_mv = n[3] >= ACPI_UNKNOWN ? i->voltage_mv : (uint32_t)n[3];
     uint32_t rate = to_ma(n[1], i);
     s->amperage_ma = s->discharging ? -(int32_t)rate : (int32_t)rate;
     s->current_mah = to_ma(n[2], i);
     if (s->current_mah > i->full_mah) s->current_mah = i->full_mah;
     s->percent = (uint32_t)(((uint64_t)s->current_mah * 100 + i->full_mah / 2) / i->full_mah);
-    s->full = online && !s->discharging && s->percent >= 99;
+    s->full = online && !s->charging && !s->discharging && s->percent >= 99;
     s->minutes = -1;
     if (rate && s->discharging) s->minutes = (int32_t)((uint64_t)s->current_mah * 60 / rate);
     if (rate && s->charging) s->minutes = (int32_t)((uint64_t)(i->full_mah - s->current_mah) * 60 / rate);
@@ -78,4 +78,20 @@ static inline void ec_ports(const uint8_t *crs, size_t len, uint16_t *data, uint
         i += size;
     }
     if (n == 2) { *data = found[0]; *command = found[1]; }
+}
+
+// With no _BQC, initialize the logical slider from the relevant _BCL
+// default only if it is a real step. This does not set the panel.
+static inline uint32_t initial_brightness(const uint64_t *levels, size_t count, bool on_ac, uint32_t range) {
+    if (!levels || count < 4) return range;
+    uint64_t low = levels[2], high = low, target = levels[on_ac ? 0 : 1];
+    bool present = false;
+    for (size_t i = 2; i < count; ++i) {
+        if (levels[i] >= ACPI_UNKNOWN) return range;
+        if (levels[i] < low) low = levels[i];
+        if (levels[i] > high) high = levels[i];
+        if (levels[i] == target) present = true;
+    }
+    if (!present || high == low) return range;
+    return (uint32_t)(((target - low) * range + (high - low) / 2) / (high - low));
 }

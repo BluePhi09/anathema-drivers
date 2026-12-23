@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT
+// AnaBusyMarks: which IOSurfaces the display server's GPU still draws for a frame. Its Metal reports a command buffer
+// "scheduled" at submission, as on a Mac, and marks each surface it writes with the command buffer's submission number
+// until the work is done (ANVGPU_TWIN_BUSY / IDLE). The display pipe (AnathemaGA) holds a frame of a busy surface back
+// (bounded) instead of showing a half-drawn or old picture, and waits only for the work submitted before the frame:
+// later frames' work into the same surface does not hold this one (a count per surface never reached 0 while the GPU
+// was behind). The framebuffer answers through "AnathemaFBSurfaceBusy".
+#pragma once
+#include <stdint.h>
+
+// One mark per (surface, submission number) outstanding. Not locked: the provider holds its own lock around every
+// call. `now` and `stale` are mach_absolute_time units; a mark older than `stale` (a server that died or lost an IDLE)
+// counts as gone, so it cannot hold the display back for good.
+struct AnaBusyMarks {
+	enum : uint32_t { kN = 64 };
+	struct { uint32_t sid; uint64_t seq, at; } m[kN];
+	void reset() { for (auto &e : m) e = {}; }
+	bool live(uint32_t i, uint64_t now, uint64_t stale) const { return m[i].sid && now - m[i].at < stale; }
+	// false: no room (the caller waits for its GPU instead)
+	bool add(uint32_t sid, uint64_t seq, uint64_t now, uint64_t stale)
+	{
+		for (uint32_t i = 0; i < kN; i++)
+			if (!live(i, now, stale)) {
+				m[i] = {sid, seq, now};
+				return true;
+			}
+		return false;
+	}
+	void remove(uint32_t sid, uint64_t seq)
+	{
+		for (auto &e : m)
+			if (e.sid == sid && e.seq == seq) {
+				e = {};
+				return;
+			}
+	}
+	// *mark 0 in: takes a mark (the newest number outstanding for sid, 0 if none) and says whether there is one;
+	// *mark not 0 in: whether a number <= *mark is still outstanding.
+	bool busy(uint32_t sid, uint64_t *mark, uint64_t now, uint64_t stale) const
+	{
+		const uint64_t before = *mark;
+		bool any = false;
+		for (uint32_t i = 0; sid && i < kN; i++) {
+			if (m[i].sid != sid || !live(i, now, stale)) continue;
+			if (!before) {
+				any = true;
+				if (m[i].seq > *mark) *mark = m[i].seq;
+			} else if (m[i].seq <= before)
+				return true;
+		}
+		return any;
+	}
+};

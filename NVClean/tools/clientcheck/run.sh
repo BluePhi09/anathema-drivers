@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# run.sh NVC_WORK [-v]: builds and runs clientcheck (clientcheck.cpp). GPUCLIENT=file tests another gpuclient.cpp. SAN=1: with
+# the address and undefined-behaviour sanitizers, on larger stacks. FAMILY=turing: the model is a Turing card.
+set -euo pipefail
+T=$(cd "$(dirname "$0")" && pwd); W=$1; O=${OUT:-$W/out/clientcheck${SAN:+-san}}; mkdir -p "$O/inc/mach"
+while read -r h; do mkdir -p "$O/inc/${h%/*}"; echo '#include "kern.h"' > "$O/inc/$h"; done < "$T/headers"
+for h in mach mach_time; do echo '#include "machshim.h"' > "$O/inc/mach/$h.h"; done
+make -s -f "$T/../../build/nvos.mk" NV="$W/ogkm" OUT="$O" "$O/rm.o"
+F=(-O2 -g -Wall -Wno-unused-parameter -Wno-unknown-warning-option -I"$O/inc" -I"$T" -DSTACK=${SAN:+16*}16384 ${SAN:+-fsanitize=address,undefined -fno-sanitize-recover=undefined})
+clang "${F[@]}" -D_GNU_SOURCE -DSMOKE_THREADS -Dmain=smoke_main -Dprintf=smoke_printf -c "$T/../agpu-smoke.c" -o "$O/smoke.o" &
+HAVE=; for f in gpusync gpulimit surffence; do [ -f "$T/../../src/kext/$f.cpp" ] || continue; HAVE="$HAVE $O/$f.o"; clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -c "$T/../../src/kext/$f.cpp" -o "$O/$f.o" & done
+clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -Wno-keyword-macro -Wno-inconsistent-missing-override ${GPUCLIENT:+-DGPUCLIENT="\"$GPUCLIENT\""} \
+	-c "$T/clientcheck.cpp" -o "$O/clientcheck.o"
+wait
+clang++ ${SAN:+-fsanitize=address,undefined} -o "$O/clientcheck" "$O"/{clientcheck,smoke,rm}.o $HAVE -lpthread
+"$O/clientcheck" "${@:2}"
