@@ -18,6 +18,7 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 | `a5ccea33a663`, linked without the IOHIDFamily override | the same | desktop, lit at 7.644 s, 21 December; keyboard and mouse work, also after unplugging them and plugging them in again |
 | `0115a4f4c01d`, linked without the IOHIDFamily override | `884a5a2`, this branch | desktop, and **the second GPU test with the fault step passed 11 of 11**, 21 December (below) |
 | `0115a4f4c01d`, the same file | the same | **a program's own GPU work, through the user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38**, 22 December. The boot before it panicked after 42.7 s (below) |
+| `e8c5e9b21160`, linked without the IOHIDFamily override | `e239e358`, this branch with `main` | **not booted yet.** Pull request #440 waits for it |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
@@ -35,6 +36,23 @@ limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, 
 - **Who may open the GPU interface is as on `main`:** root, WindowServer and the user who is logged in. `nvc_gpuclient=0` narrows it. Channels in total: 256.
 - **One rule made of two, the record:** a stage or an error line is on the drive before the start goes on, a writer thread follows with the rest, and after a boot that died in the start every line waits.
 - **An open that comes too early** waits under our lock, also `main`'s new wait in `newUserClient`.
+
+**Pull request #440** (draft) brings this to `main`. **It must not be merged before build `e8c5e9b21160` has reached the desktop on m1guelkx's GTX 1650.** m1guelkx boots it with the normal line, then runs
+`agpu-smoke` with `race` for the first time, then NVK again. What was tested before that boot:
+
+- **Host:** all six checks, clientcheck as both card families; clientcheck with the address and undefined-behaviour sanitizers, four runs for each family; AnathemaAccel's policy test.
+- **QEMU, this file:** login screen with the normal line. No card, so the driver does nothing there.
+- **QEMU, a private variant with a faked card** (the same sources): 144 Hz hand-over, undo, WindowServer opening before, during and after the start, an open that gives up, a failed start, `nvc_stop`, a panic in the
+  mode set, a start that hangs; a panic during the start and one 20 s after it, each with the right first line; a reset during the start and the record of the next boot; the GPU test, 11 of 11, and the boot that
+  skips it after a reset in it. The user client in the kernel, 220 of 220 checks, with channels, buffers (mapped through IOKit) and sync objects freed while four
+  threads use them. In a logged-in macOS: every limit of `agpu-smoke --limits`; `--sync` passes for the logged-in user without root, another user is refused; NVK loads and sees the card. That faked card computes nothing, so
+  everything that checks computed data fails there by design, and **`agpu-smoke --race` skips itself: it hasn't run in macOS with this build.**
+- **Card:** nothing.
+
+New in the start for this card: RM's large buffers are one piece of memory (`3f64c21b`), and the record waits less (`be0f2eb7`). If the kernel has no free piece that large, not even an unaligned one, the buffer is made
+in pieces, RM gets no mapping for it, and the start ends with the boot screen's picture; the builds before would have gone on.
+
+**Next, in this order:** the boot; then Metal for single programs on TU116 (`tools/m27/metal` on NVK, `AnathemaMetalNub`, `anametal=1`), not begun; then the plan for a desktop drawn by the card.
 
 **For whoever rebases on this (destinal's GA10x work):** `regs.h`, `nv.c`, `gpuclient.cpp` and `gpulimit.cpp` are exactly `main`'s, and so is the race test in `agpu-smoke.c`. What differs from
 `main` in the other files of that work, and why it has to:
