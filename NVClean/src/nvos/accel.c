@@ -357,7 +357,7 @@ uint64_t nvc_accel_features(void)
     uint64_t f = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
                  AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_SPARSE | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_TILED |
                  AGPU_FEATURE_VRAM_USED | AGPU_FEATURE_ZCULL;
-    /* channels where family.c knows the channel class and doorbell: Turing, Blackwell GB20x */
+    /* channels where family.c knows the channel class and doorbell: Turing, Ampere and Ada, Blackwell GB20x */
     if (nvc_the_dev && nvc_r->chan_class) f |= AGPU_FEATURE_EXEC;
     return f;
 }
@@ -454,7 +454,7 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
     nvc_dev *d = nvc_the_dev;
     NvU32 b0 = boot0(), chip = (b0 >> 20) & 0x1ff;
     static const struct { NvU32 chip; const char *name; } names[] = {
-        { 0x162, "TU102" }, { 0x164, "TU104" }, { 0x166, "TU106" }, { 0x168, "TU116" }, { 0x167, "TU117" },
+        { 0x162, "TU102" }, { 0x164, "TU104" }, { 0x166, "TU106" }, { 0x168, "TU116" }, { 0x167, "TU117" }, { 0x177, "GA107" },
         { 0x1b2, "GB202" }, { 0x1b3, "GB203" }, { 0x1b5, "GB205" }, { 0x1b6, "GB206" }, { 0x1b7, "GB207" },
     };
     unsigned i;
