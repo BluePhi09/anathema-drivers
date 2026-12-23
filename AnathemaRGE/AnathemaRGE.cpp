@@ -354,6 +354,8 @@ IOService *AnathemaRGE::probe(IOService *provider, SInt32 *score) {
         dev->configRead16(kIOPCIConfigDeviceID), dev->configRead8(kIOPCIConfigRevisionID),
         dev->configRead16(kIOPCIConfigSubSystemVendorID), dev->configRead16(kIOPCIConfigSubSystemID), hwrev,
         !m ? "cannot map the registers" : ours ? "supported" : "not one this driver knows, left to the next driver");
+    /* on the card itself, so that ioreg tells it when the boot lines are gone, and for a chip this driver leaves alone */
+    if (m) dev->setProperty("AnathemaRGE chip revision", hwrev, 32);
     return ours ? this : NULL;
 }
 
