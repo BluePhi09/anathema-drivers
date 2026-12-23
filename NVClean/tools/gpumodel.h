@@ -84,20 +84,25 @@ static int gm_copy(struct gm *g, const uint32_t *r, uint32_t how)
     return GM_ON;
 }
 
-static int gm_dispatch(struct gm *g, const uint32_t *r, uint32_t action)
+/* the start method, the descriptor's length and where its fields are belong to the class: another class's are refused */
+static int gm_dispatch(struct gm *g, const uint32_t *r, uint32_t cls, uint32_t method, uint32_t action)
 {
-    uint32_t q[sizeof shader_qmd / 4], code[sizeof shader_code / 4], i, v;
+    const struct agpu_shader *p = agpu_shader_for(cls);
+    uint32_t q[96], code[64], i, v;
     uint64_t cb, data;
     if (model_lenient) { model_ignored++; return GM_ON; }
-    GM_CHECK(action == 3 && r[0x2a0 / 4] && !r[0x2a4 / 4] && r[0x7b4 / 4]);    /* both memory windows set, the shared one 4 GiB aligned */
-    if (!gm_rd(g->who, (uint64_t)r[0x2b4 / 4] << 8, q, sizeof q)) return GM_FAULT;
-    if (!gm_rd(g->who, (uint64_t)q[32] << 4, code, sizeof code)) return GM_FAULT;      /* PROGRAM_ADDRESS_LOWER_SHIFTED4 */
-    GM_CHECK(!__builtin_memcmp(code, shader_code, sizeof code));
-    cb = GM_V64(gm_bits(q, QMD_CB0_HI), gm_bits(q, QMD_CB0_LO)) << QMD_CB0_SHIFT;
+    GM_CHECK(p && method == p->start && action == p->start_v && p->qmd_n <= 96 && p->code_n <= 64);
+    if (!p) return GM_FAULT;
+    GM_CHECK((GM_V64(r[0x2a0 / 4], r[0x2a4 / 4]) & (cls >= 0xcbc0 ? 0xffffffffu : 0xffffffu)) == 0 && r[0x7b4 / 4]);  /* both windows set, aligned */
+    GM_CHECK(GM_V64(r[0x2a0 / 4], r[0x2a4 / 4]) != GM_V64(r[0x7b0 / 4], r[0x7b4 / 4]));
+    if (!gm_rd(g->who, (uint64_t)r[0x2b4 / 4] << 8, q, p->qmd_n * 4)) return GM_FAULT;
+    if (!gm_rd(g->who, (uint64_t)q[p->prog[0]] << p->prog[1], code, p->code_n * 4)) return GM_FAULT;
+    GM_CHECK(!__builtin_memcmp(code, p->code, p->code_n * 4));
+    cb = GM_V64(gm_bits(q, p->cb0[3], p->cb0[4]), gm_bits(q, p->cb0[1], p->cb0[2])) << p->cb0[0];
     if (!gm_rd(g->who, cb, &data, 8)) return GM_FAULT;
-    for (i = 0; i < gm_bits(q, QMD_GROUPS) * 32; i++) {
+    for (i = 0; i < gm_bits(q, p->groups[0], p->groups[1]) * 32; i++) {
         if (!gm_rd(g->who, data + i * 4, &v, 4)) return GM_FAULT;
-        v = v * SHADER_MUL + i;
+        v = v * SHADER_MUL + i + (model_bad_program && i == 77);
         if (!gm_wr(g->who, data + i * 4, &v, 4)) return GM_FAULT;
     }
     return GM_ON;
@@ -137,7 +142,7 @@ static int gm_method(struct gm *g, unsigned s, unsigned m, uint32_t v)
     if (m >= 0x5c && m < 0x6c) return GM_ON;
     if (cls == 0xb5 && m == 0x300) return gm_copy(g, r, v);
     if (cls == 0x97 && m == 0x19d0) return gm_clear(g, r, v);
-    if (cls == 0xc0 && m == 0x2c0) return gm_dispatch(g, r, v);
+    if (cls == 0xc0 && (m == 0x2bc || m == 0x2c0)) return gm_dispatch(g, r, g->cls[s], m, v);
     if (cls == 0xc0 && m == 0x1b0) { GM_CHECK((v & ~0x10u) == 1 && r[0x184 / 4] == 1); g->inl = 0; return GM_ON; }
     if (cls == 0xc0 && m == 0x1b4) {
         GM_CHECK(g->inl + 4 <= r[0x180 / 4]);
