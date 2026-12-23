@@ -18,16 +18,17 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 | `a5ccea33a663`, linked without the IOHIDFamily override | the same | desktop, lit at 7.644 s, 21 December; keyboard and mouse work, also after unplugging them and plugging them in again |
 | `0115a4f4c01d`, linked without the IOHIDFamily override | `884a5a2`, this branch | desktop, and **the second GPU test with the fault step passed 11 of 11**, 21 December (below) |
 | `0115a4f4c01d`, the same file | the same | **a program's own GPU work, through the user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38**, 22 December. The boot before it panicked after 42.7 s (below) |
-| `e8c5e9b21160`, linked without the IOHIDFamily override | `e239e358`, this branch with `main` | **not booted yet.** Pull request #440 waits for it |
+| `e8c5e9b21160`, linked without the IOHIDFamily override | `e239e358`, `agent/nvclean-turing-gpu` with `main` | desktop, lit at 7.713 s, and **every part of `agpu-smoke` but `fault`, 168 of 168, `race` for the first time; NVK 33 of 33**, 22 December (below) |
+| `e8c5e9b21160` with `AnathemaMetalNub`, `anametal=1` | the same, `agent/nvclean-turing-metal` | desktop, lit at 7.440 s, and **Metal for single programs, 150 of 150**, 23 December (03:01 UTC), first try (below) |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
-a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use), one boot:** `agpu-smoke`'s basics,
-limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `race`, `fault`, anything longer than these tests, Metal.
+a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use):** `agpu-smoke`'s basics,
+limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two boots:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `fault`, anything longer than these tests. **Metal, one boot:** 150 checks (below).
 
 ## `main` merged into this branch (22 December 2026)
 
-`main` has had NVClean since PR #421, without this branch. `90070036` of it is merged here. **The merged code has not booted on a card.** Both sides are in it:
+`main` has had NVClean since PR #421, without this branch. `90070036` of it is merged here. **The merged code has booted on the GTX 1650 and passed there** (below). Both sides are in it:
 
 - **From here:** the early hold of the screen, the record with its writer thread, time budget and history, the skip rule, the panic screen, the orderly end of a failed start, the
   driver's GPU tests, Turing's compute program, the checks and refusals that say what RM refused, `agpu-smoke --limits/--speed/--log`.
@@ -37,8 +38,18 @@ limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, 
 - **One rule made of two, the record:** a stage or an error line is on the drive before the start goes on, a writer thread follows with the rest, and after a boot that died in the start every line waits.
 - **An open that comes too early** waits under our lock, also `main`'s new wait in `newUserClient`.
 
-**Pull request #440** (draft) brings this to `main`. **It must not be merged before build `e8c5e9b21160` has reached the desktop on m1guelkx's GTX 1650.** m1guelkx boots it with the normal line, then runs
-`agpu-smoke` with `race` for the first time, then NVK again. What was tested before that boot:
+**Pull request #440** brought this to `main` on 23 December 2026. Work went on in `agent/nvclean-turing-metal`, from `b5e73611`.
+
+**On the card, one boot, 22 December (build `e8c5e9b21160`, the normal line):** desktop, lit at 7.713 s, 1920x1080 at 143.981 Hz. `agpu-smoke` **168 of 168**: basics 46, limits 44, speed 38, and for the
+first time on Turing `race` 40. NVK's probe and 33 of 33 checks. `fault` was not run, and nothing ran longer than these tests.
+
+| `race`, on the GTX 1650 | Made and freed | Uses that worked | Refused | Any other answer |
+|---|---|---|---|---|
+| channels | 79 | 2063 | 10902 | 0 |
+| buffers | 1194 | 6965 | 50499 | 0 |
+| sync objects | 2833 | 107468 | 40347 | 0 |
+
+Copies in that boot: RAM to video 13.4 GB/s once warm, video to RAM 13.2, video to video 49.4, 3D clear 71.4. The most stack a thread had in use was 10488 of 16384 bytes, counting the kernel's part. Tested before the boot:
 
 - **Host:** all six checks, clientcheck as both card families; clientcheck with the address and undefined-behaviour sanitizers, four runs for each family; AnathemaAccel's policy test.
 - **QEMU, this file:** login screen with the normal line. No card, so the driver does nothing there.
@@ -46,13 +57,22 @@ limits and speed. **Vulkan, through NVK, one boot:** copies, semaphores, fills, 
   mode set, a start that hangs; a panic during the start and one 20 s after it, each with the right first line; a reset during the start and the record of the next boot; the GPU test, 11 of 11, and the boot that
   skips it after a reset in it. The user client in the kernel, 220 of 220 checks, with channels, buffers (mapped through IOKit) and sync objects freed while four
   threads use them. In a logged-in macOS: every limit of `agpu-smoke --limits`; `--sync` passes for the logged-in user without root, another user is refused; NVK loads and sees the card. That faked card computes nothing, so
-  everything that checks computed data fails there by design, and **`agpu-smoke --race` skips itself: it hasn't run in macOS with this build.**
-- **Card:** nothing.
+  everything that checks computed data fails there by design, and `agpu-smoke --race` skips itself.
 
 New in the start for this card: RM's large buffers are one piece of memory (`3f64c21b`), and the record waits less (`be0f2eb7`). If the kernel has no free piece that large, not even an unaligned one, the buffer is made
 in pieces, RM gets no mapping for it, and the start ends with the boot screen's picture; the builds before would have gone on.
 
-**Next, in this order:** the boot; then Metal for single programs on TU116 (`tools/m27/metal` on NVK, `AnathemaMetalNub`, `anametal=1`), not begun; then the plan for a desktop drawn by the card.
+## Metal for single programs on TU116 (22 and 23 December 2026)
+
+**It passed on the GTX 1650 on the first try, one boot, 23 December, 150 of 150:** state 4, gate 2, compute 39, runtime 43, render 54, picture 1, window 1, speed 2, ending 2, desktop 2. Installed and tested in the same boot. Only programs that ask for it get a Metal device; the desktop stays drawn by the processor. Everything is in
+[docs/METAL-TU116.md](docs/METAL-TU116.md): why `AnathemaMetalNub` publishes it, how to build, install, undo and test, what passed in QEMU, and what the installation does to the system's protection.
+
+- `tools/nvk/build.sh`, then `tools/metal/build.sh`: the folder `metal` for the stick (`i` installs, `m` tests) and the kext for the collection.
+- The boot is the tested driver `e8c5e9b21160` plus that kext, with ` anametal=1` added to the boot line. Way back: the collection and line without them. The installed files do nothing there.
+- **The test window ran at 15.6 frames a second**, with 63.7 ms of each frame spent waiting for a free picture (`nextDrawable`), while the card draws the same size offscreen in 0.73 ms. The card waits; the desktop's
+  processor-drawn compositor is the likely reason, to be measured.
+
+**Next:** a desktop drawn by the card.
 
 **For whoever rebases on this (destinal's GA10x work):** `regs.h`, `nv.c`, `gpuclient.cpp` and `gpulimit.cpp` are exactly `main`'s, and so is the race test in `agpu-smoke.c`. What differs from
 `main` in the other files of that work, and why it has to:
@@ -373,6 +393,11 @@ in. Nobody who wrote NVClean code has read it, but facts-only notes from a team 
 destinal's branches (see "Provenance" above); each such fact now has a public source of record.
 **If you have read NullMoth's source, please don't write code here.** You can still test and report. Don't copy its code,
 names or details into issues, commits or prompts for an AI agent.
+
+**No hub (m1guelkx, 22 December 2026).** Whoever writes code here, person or AI agent, doesn't read the Anathema hub, not directly and not through a helper: others discuss NullMoth there. The facts-only notes
+(`nv-cleanroom/spec`) and anything else that comes from NullMoth stay closed too. This goes before the line in AGENTS.md that says to search and post on the hub. If something from there is needed, ask m1guelkx, who has it
+looked up. One post was read before this rule, at m1guelkx's request, through a helper of the agent on this branch: #2096, on Metal on a card without outputs. It had nothing about NullMoth in it. The helper also got a list of
+unrelated mentions, and didn't pass their text on.
 
 Allowed sources: NVIDIA's open kernel modules (MIT), Mesa's NVK and nouveau, Apple's open source (xnu, IOGraphics),
 MacKernelSDK, this repository, and your own test results. [docs/DESCRIPTION.md](docs/DESCRIPTION.md) is the brief the
