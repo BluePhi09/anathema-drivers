@@ -74,6 +74,7 @@ private:
     UpFn upFn;
     void *upCtx;
     bool up;
+    volatile bool ended;
     bool setUpInterrupt();
     static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
     // interrupt-storm guard (on the interrupt thread only)

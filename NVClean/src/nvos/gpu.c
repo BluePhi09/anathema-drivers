@@ -401,6 +401,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
         if (!m) return -1;
         __atomic_store_n(&irq_lock, m, __ATOMIC_RELEASE);
     }
+    /* RM is not stopped once it runs: connections, the modesetting core and the completion thread go on using it. So a driver
+     * that starts a second time on the card must not put another nvc_dev in its place, nor free it when that start fails. */
+    if (nvc_the_dev) { mk_trace_error("nvc_gpu_start: the card was started before in this boot, refused"); return -1; }
     progress = cb; progress_ctx = ctx;
     if (!desc->bars_ok) { mk_trace_error("nvc_gpu_start: BARs not usable, refused"); return -1; }
     if (!nvc_regs_for(desc->family)) { mk_trace_error("nvc_gpu_start: card family %d unknown, refused", desc->family); return -1; }
