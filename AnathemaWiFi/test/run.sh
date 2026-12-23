@@ -9,6 +9,8 @@ clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wp
 "$t/test_wpa"
 clang $CF test/test_ccmp_replay.c -o "$t/test_ccmp_replay"
 "$t/test_ccmp_replay"
+clang $CF test/test_rx_rules.c -o "$t/test_rx_rules"
+"$t/test_rx_rules"
 clang $CF src/iwl/fw.c src/iwl/test_fw.c -o "$t/test_fw"
 "$t/test_fw" "$@"
 clang $CF src/iwl/iwl_devices.c test/test_devices.c -o "$t/test_devices"
