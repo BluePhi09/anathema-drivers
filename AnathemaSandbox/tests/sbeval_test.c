@@ -194,7 +194,18 @@ static int answer_no(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t
 
 enum { N_ALLOW = 100, N_DENY = 101, N_DENY13 = 102, N_DELEGATE = 103 };
 
+/* names compared whatever their case */
+static void fold_test(void) {
+    static const struct { int id; const char *want; } c[] = { { 0x1c, "com.apple.hitoolbox" }, { 0x19, "com.apple.hitoolbox" }, { 0x2d, "com.apple.hitoolbox" }, { 6, "com.apple.HIToolbox" }, { 0x1b, "com.apple.HIToolbox" }, { 0x23, "com.apple.HIToolbox" } };
+    for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+        char s[] = "com.apple.HIToolbox";
+        anx_sb_fold_name(c[k].id, s);
+        assert(!strcmp(s, c[k].want));
+    }
+}
+
 int main(void) {
+    fold_test();
     static struct pb b;
     const char *why;
     /* ---- profile A ---- */

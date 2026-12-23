@@ -1189,7 +1189,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     } else if (ft && ft <= ANX_SB_FILTER_MAX && (ty == 4 || ty == 5 || ty == 6 || ty == 7)) {
         size_t done = 0;
         if (!a[4] || copyinstr(a[4], val, ANX_PATH_MAX, &done)) e = EINVAL;
-        else q.name = val, q.name_id = ft, q.nlen = (uint32_t)strlen(val);
+        else anx_sb_fold_name(ft, val), q.name = val, q.name_id = ft, q.nlen = (uint32_t)strlen(val);
         subj = val;
     } else if (ft && ty == 3) {
         q.num_id = ft;

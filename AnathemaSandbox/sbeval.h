@@ -738,6 +738,15 @@ static inline char anx_sb_subject(int id) {
     return id >= 1 && id <= ANX_SB_FILTER_MAX ? t[id] : '?';
 }
 
+/* the subject of a type 6 filter (preference-domain, appleevent-destination, nvram-variable, asr-parser-name) in lower
+ * case: the compiler stores those patterns in lower case and 27.3 matches them whatever the case. The other name filters
+ * (global-name, right-name, ...) are exact. */
+static inline void anx_sb_fold_name(int id, char *s) {
+    if (anx_sb_type(id) != 6) return;
+    for (; *s; s++)
+        if (*s >= 'A' && *s <= 'Z') *s = (char)(*s + 32);
+}
+
 /* string / pattern / regex filter over s: 1, 0, or ANX_FERR */
 static inline int anx_sb_string_filter(const struct anx_sbp *p, const struct anx_sbq *q, int rx, uint16_t arg,
                                        const char *s, uint32_t n, int t, uint32_t *unsure) {
