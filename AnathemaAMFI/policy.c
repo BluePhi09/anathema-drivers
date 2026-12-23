@@ -80,8 +80,7 @@ extern boolean_t PE_parse_boot_argn(const char *arg, void *ptr, int size);
 
 /* the build-time trust cache: tc_data.c (build.sh) holds the list, or room for the installer to put one in; checked
  * once at start */
-extern const unsigned char anx_tc_slot[];
-extern const unsigned int anx_tc_slot_size;
+extern const struct anx_tc_room anx_tc_room;
 static struct anx_tc anx_tc;
 static int anx_tc_entries, anx_tc_status_code;
 static char anx_tc_uuid[37];
@@ -98,7 +97,7 @@ static int anx_copyout(const void *k, uint64_t u, size_t n, void *ctx) { return 
 static void anx_tc_init(void) {
     static const char hx[] = "0123456789ABCDEF";
     int i, j = 0;
-    anx_tc_load_slot(&anx_tc, anx_tc_slot, anx_tc_slot_size);
+    anx_tc_load_slot(&anx_tc, anx_tc_room.slot, anx_tc_room.size);
     anx_tc_entries = (int)anx_tc.count;
     anx_tc_status_code = anx_tc.status;
     for (i = 0; i < 16; i++) {
