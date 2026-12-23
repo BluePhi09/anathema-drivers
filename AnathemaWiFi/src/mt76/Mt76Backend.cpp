@@ -1268,7 +1268,7 @@ int Mt76Backend::checkTxPower()
 		bzero(&q, sizeof q);
 		bzero(&e, sizeof e);
 		n = sizeof e;
-		r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n);
+		r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n, 150);    /* the radio stays kJoinRocMs on the channel */
 		if (!r && n >= sizeof e)
 			break;
 	}
