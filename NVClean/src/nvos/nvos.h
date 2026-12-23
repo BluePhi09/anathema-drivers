@@ -67,6 +67,8 @@ int nvc_mock_display_start(nvc_display *out);       /* kms.c */
 int nvc_card_gone(const nvc_gpu_desc *desc);       /* PMC_BOOT_0 reads all-ones: recorded once */
 int nvc_sync_lines(void);                           /* MK_SYNC_*: which trace lines the start waits for */
 int nvc_start_late(void);                           /* 1: the limit passed; drawing was released without us */
+/* perf.c: 1 on mains power, 0 on battery; notes that RM wants to know, so that nvc_power_watch follows it */
+NvU32 nvc_power_asked(void);
 int nvc_bar1_taken(void);                           /* 1: BAR1 went back to physical mode under a running RM */
 int nvc_start_done(void);                           /* stops the limit; 0 if it already passed */
 void nvc_display_failed(void);                      /* after nvc_display_stop: BAR1 physical, drawing released */

@@ -48,6 +48,7 @@ IOReturn IOUserClient::clientHasPrivilege(task_t, const char *) { return test_co
 extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
+#define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
 extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse;
 }
 
@@ -364,8 +365,7 @@ int smoke_printf(const char *fmt, ...)
     if (verbose) fputs(line, stdout);
     if (!strncmp(line, "ok ", 3)) smokeSteps++;
     // this one measures the machine: here it counts if the interrupts came (checked after the run)
-    // and there is no compute program for Turing
-    else if (!strncmp(line, "FAIL", 4) ? !strstr(line, "completion event") : !strncmp(line, "skip", 4) && !(model_turing && strstr(line, "this compute class"))) { printf("%s", line); fail("a smoke test step", __LINE__); }
+    else if (!strncmp(line, "FAIL", 4) ? !strstr(line, "completion event") : !strncmp(line, "skip", 4)) { printf("%s", line); fail("a smoke test step", __LINE__); }
     return 0;
 }
 }
@@ -417,8 +417,8 @@ static uint32_t chanNew(int32_t *ch)
 {
     agpu_channel_alloc a = {};
     a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR;
-    a.subchan[0] = { 0, model_turing ? 0xc597u : 0xce97u }; a.subchan[1] = { 1, model_turing ? 0xc5c0u : 0xcec0u };
-    a.subchan[2] = { 4, model_turing ? 0xc5b5u : 0xcab5u };
+    a.subchan[0] = { 0, FAM(0xce97u, 0xc597u, 0xc797u) }; a.subchan[1] = { 1, FAM(0xcec0u, 0xc5c0u, 0xc7c0u) };
+    a.subchan[2] = { 4, FAM(0xcab5u, 0xc5b5u, 0xc7b5u) };
     a.nr_subchan = 3;
     uint32_t rc = call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a);
     *ch = a.channel;
@@ -1052,7 +1052,7 @@ int main(int argc, char **argv)
     sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
-    model_turing = family && !strcmp(family, "turing");
+    model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : 0;
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
@@ -1109,7 +1109,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 8; k++) if (result(pid[k])) { printf("clientcheck: failed with RM call %d refused\n", n + k); bad++; }
     }
     if (bad) return 1;
-    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", model_turing ? "Turing" : "GB20x", shared[1], shared[0],
+    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM("GB20x", "Turing", "Ampere"), shared[1], shared[0],
            shared[2] < shared[3] ? shared[2] : shared[3]);
     return 0;
 }

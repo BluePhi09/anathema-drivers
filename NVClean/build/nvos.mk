@@ -44,7 +44,7 @@ $(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel gputest
+OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)

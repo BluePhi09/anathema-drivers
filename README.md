@@ -211,6 +211,10 @@ binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
   signatures only for builds that make a trust cache (`M27AOT_KEEP_REQS=1`, set by `r273/pipeline/config.sh` for
   Linux builds with `M27_TRUST_CACHE=1`, and always by `anathema-core`): without the list our ad-hoc code could not satisfy it. The CodeDirectory
   platform byte (27) is always copied; it feeds only `platform N` requirements and reporting.
+- The loader (`crates/anathema-xboot/src/trustlist.rs`) starts a collection whose AnathemaAMFI reads a list only when the
+  list is whole: the login window hangs when a list the system ran with is gone. A build without one
+  (`M27_TRUST_CACHE=0`) starts with `anx_no_trust_list=1` in `xargs.txt`, which step 70 puts there; it does not let a
+  damaged list through.
 - Where the list comes from: `r273/pipeline/81-install-host.sh` runs `anathema-media m27-trust-cache` on the finished
   tree, after `m27-apply` and before `apfs-mkfs`, and writes `$WORK/trustcache.bin` (stamped with the new volume's UUID)
   and `$WORK/trustcache.tsv` (per slice: path, class or the reason it is out, cdhashes). The walk is sorted, so the same

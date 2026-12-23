@@ -15,8 +15,8 @@ no accelerator yet.
 
 **Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). Both of the driver's own
 GPU tests have passed on it, one boot each: channels, copies, a compute program, a 3D clear, a full ring and recovery from a fault.
-A normal program has used it too: `agpu-smoke` passed `basics`, `limits` and `speed` through the user client (22 December, one boot; `race` and `fault` not run), and NVK, Mesa's Vulkan driver, passed its small tests down to a draw. These boots were of builds
-from before `main` was merged into this branch.** See
+A normal program has used it too: `agpu-smoke` passed `basics`, `limits` and `speed` through the user client (22 December, two boots) and `race` (one boot; `fault` not run), and NVK, Mesa's Vulkan driver, passed its small tests
+down to a draw. The last of these boots was of the code with `main` merged in, build `e8c5e9b21160`.** See
 [HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
 On Blackwell only an RTX 5060 Ti in a VM has run it: GSP starts, the GPU user client's smoke test passes, and the display was lit at 2560x1440, 60 Hz over
 DisplayPort ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md); 19 December, and later rounds there).
@@ -27,16 +27,30 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38, and Vulkan through NVK, one boot each; race and fault not run |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38 and Vulkan through NVK, two boots; race 40/40, one boot; fault not run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
-| Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+| Ampere GA107 | RTX 3050 Ti Laptop (`10de:25a0`) | as Blackwell | in a VM (22 December 2026), a card without outputs: GPU work, Vulkan and Metal run (below); no native boot |
+| other Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+
+### Cards without outputs (`NVCleanRender`)
+
+The second GPU of most laptops (PCI class 3D controller) shows no picture: every connector hangs on the processor's graphics. The boot
+screen is not on such a card, so there is no framebuffer and the console is left alone. NVClean starts GSP and offers the GPU user client,
+and AnathemaAccel gives the card an accelerator of its own for Metal, without display pipes (`anametal=0`: none). Taken by default on GA107 only;
+`nvc_render=1` tries it on a Turing or Blackwell card, which has never been done.
+
+Run on an RTX 3050 Ti Laptop (ROG Flow X13) in a VM with macOS 27.3: `agpu-smoke` 37 of 37, `--race` and `--fault` 40 of 40; NVK's 163 conformance
+cases: 151 passed, 12 not supported; the Metal layer's tests 39, 45 and 51, none failed. Copies through Metal: 1.7 GB/s to the card, 82 inside, 6.7 back, as in
+Linux on the same card. Not tried: a native boot, sleep, turning the card off when idle, a desktop session with apps on it.
+
+A laptop's card is told whether it runs on mains power, at start and when that changes. In the VM (always mains) the speeds were the same as before.
 
 ## Before anyone else runs it
 
 **No build with a GPU user client (`AnathemaGPU`, used by `tools/agpu-smoke.c`) older than interface 1.2 may reach another user: no
 release, no build handed out.** The condition for 1.2, that `agpu-smoke` passes on a card, has been met once: build 326bdddb99c2, nine
 starts on one RTX 5060 Ti in a VM. On Turing, build 0115a4f4c01d (GTX 1650, 22 December 2026, one boot) passed
-`basics`, `limits` and `speed`; **`race` and `fault` have not run there.**
+`basics`, `limits` and `speed`, and build e8c5e9b21160 (the same day, one boot) those and `race`; **`fault` has not run there.**
 That includes the mapping of memory in 4 KiB steps, which also changes the page size flags RM gets for Turing. Build 326bdddb99c2 does not
 have it. The first try (8741e32a) failed on the RTX 5060 Ti on 2026-12-19: RM refused 4 KiB at 0x70001000. The second one (03d938fc, RM's
 alignment forced) has run only on the model. Any pull request that contains the user client must quote
@@ -148,7 +162,8 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 |---|---|
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
-| `nvc_untested=1` | also take Ampere (RTX 30) and Ada (RTX 40) cards. They would run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_perflog=S` | card without outputs: performance level, power source and temperature to the log every S seconds, when they changed |
 | `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |
@@ -316,6 +331,7 @@ not empty: new video memory 0, freed and taken again 0 of 4194304 words
 
 `tools/nvk/build.sh` builds NVK, Mesa's Vulkan driver, for macOS on Linux, and `tools/nvk/run.sh` runs its first tests from a FAT32 stick
 ([docs/VULKAN-TU116.md](docs/VULKAN-TU116.md)). On the GTX 1650 all of them pass (22 December, build `0115a4f4c01d`): copies, semaphores, fills, sparse, images, a compute shader and a draw.
+Metal for single programs on top of it: `tools/metal`, [docs/METAL-TU116.md](docs/METAL-TU116.md); on the GTX 1650 150 of 150 checks pass (23 December, one boot).
 
 `tools/agpu-smoke.c` uses the GPU as a program does, through the user client. `tools/build_smoke.sh` builds it for macOS; `tools/run-smoke.sh` runs it from a FAT32 stick and
 keeps the results there. Put both into the stick's top folder, the script with the name `t`. On the desktop, once the display is up:
@@ -334,13 +350,13 @@ keeps the results there. Put both into the stick's top folder, the script with t
 written out before the next step starts. A part that fails or takes too long stops the parts after it, and the driver's last messages are added to the file.
 If the stick cannot be written, the results go to `/private/var/root`.
 
-**On the GTX 1650** (build `0115a4f4c01d`, 22 December 2026, one boot): basics 46 of 46 steps, limits 44 of 44, speed 38 of 38. `race` and `fault` were not run.
+**On the GTX 1650** (build `0115a4f4c01d`, 22 December 2026, one boot): basics 46 of 46 steps, limits 44 of 44, speed 38 of 38. With `main` merged in (build `e8c5e9b21160`, the same day, one boot) the same, and `race` 40 of 40. `fault` was not run.
 
 | Limit, 4096 MiB card and 32 GiB of RAM | A program | In total |
 |---|---|---|
 | System memory | 8167 MiB | 16335 MiB |
 | Video memory | 2794 MiB | 3260 MiB; 836 MiB of the card are always left over |
-| Channels | 16 | 64 |
+| Channels | 16 | 64; 256 since `e8c5e9b21160` |
 | Connections | 32 | 256 |
 
 | Speed, MB/s | |

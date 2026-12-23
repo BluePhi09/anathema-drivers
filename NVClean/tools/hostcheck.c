@@ -86,10 +86,11 @@ int main(void)
     CHECK((0x80012345u & t->phys_keep) == 0);
     /* its channels, which have never run: RM's doorbell (gpuGetRegBaseOffset_TU102), not NV_USERMODE's 0x810090 */
     CHECK(t->doorbell == 0xBB0090 && t->chan_class == 0xc46f && t->sem64 && t->gp_get && t->snoop && t->ce_partner);
-    {   /* Ampere/Ada: Turing's display registers, no user channels yet */
+    {   /* Ampere/Ada: Turing's registers, their own channel class (clc56f.h) */
         const nvc_regs *g = nvc_regs_for(NVC_FAMILY_GA10X_AD10X);
         CHECK(g && g != t && g->bar1_block == t->bar1_block && g->bar0_window == t->bar0_window && g->mmu_ver == 2 &&
-              g->chan_class == 0);
+              g->bar2_block == t->bar2_block && g->bind_status == t->bind_status && g->mode_mask == t->mode_mask &&
+              g->doorbell == 0xBB0090 && g->chan_class == 0xc56f && g->sem64 && g->gp_get);
     }
 
     /* GB20x: gh100/dev_vm.h FUNC_BAR1_BLOCK_LOW_ADDR 0xF60 (+0xB80000), HIGH 0xF64, BAR2 0xF70/0xF74, mode 9:9,
@@ -123,6 +124,9 @@ int main(void)
     CHECK(family(0x2c34, 0xffffffffu, 0) == -1);                      /* BAR0 does not answer */
     CHECK(family(0x2484, 0x174000a1u, 0) == -1);                      /* RTX 3070: refused ... */
     CHECK(family(0x2484, 0x174000a1u, 1) == NVC_FAMILY_GA10X_AD10X);  /* ... unless nvc_untested=1 */
+    CHECK(family(0x25a0, 0x177000a1u, 0) == NVC_FAMILY_GA10X_AD10X);  /* RTX 3050 Ti Laptop (GA107): has run */
+    CHECK(family(0x2560, 0x176000a1u, 0) == -1 && family(0x2204, 0x172000a1u, 0) == -1);  /* GA106, GA102: not yet */
+    CHECK(family(0x28a0, 0x197000a1u, 0) == -1);                      /* AD107: Ada, not yet */
     CHECK(family(0x1c03, 0, 1) == -1);                                /* Pascal */
     CHECK(family(0x3000, 0x1b6000a1u, 1) == -1);                      /* outside the ranges looked at */
 

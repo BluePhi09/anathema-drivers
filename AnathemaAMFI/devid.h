@@ -178,6 +178,17 @@ int anx_devid_check(const uint8_t *sb, size_t len, const uint8_t *cd, const stru
 int anx_devid_check_profile(const uint8_t *sb, size_t len, const uint8_t *cd, const struct anx_roots *roots, void *work,
                             const struct anx_devid_profile *pf, struct anx_devid_result *out);
 
+/* Platform-only entitlements on code that is not platform code (sec-cleanroom spec 13, 3.1, and the families devid.c's
+ * classes keep for platform code: com.apple.private.*, com.apple.rootless.*, task ports, the key bag). On a Mac AMFI kills
+ * a program whose signature fails validation while it claims restricted entitlements (spec 13, 3.1; spec 12, 1.2); the
+ * platform-only ones pass only under Apple's own signature, so no ad-hoc, linker-signed, self-signed or Developer ID
+ * program may hold one. anx_devid_has_ents: the superblob has an entitlements slot at all (cheap, no memory).
+ * anx_ents_platform_check: reads every XML and DER entitlements blob of the superblob (`len` bytes at `sb`) with
+ * anx_devid_work_size() bytes of `work`; ANX_DV_OK when none holds a platform-only key, ANX_DV_ENT_PLATFORM (the key in
+ * `key`, NUL-terminated) when one does, ANX_DV_ENT_FORMAT when a blob does not parse, ANX_DV_SUPERBLOB when the
+ * superblob is not of the shape the kernel accepts. Anything but ANX_DV_OK: the caller refuses the exec. */
+int anx_devid_has_ents(const uint8_t *sb, size_t len);
+int anx_ents_platform_check(const uint8_t *sb, size_t len, void *work, char key[64]);
 /* hashes (SHA-256 is trustcache.c's anx_sha256) */
 enum { ANX_H_SHA1 = 1, ANX_H_SHA256, ANX_H_SHA384, ANX_H_SHA512 };
 void anx_sha1(const uint8_t *data, size_t len, uint8_t out[20]);
