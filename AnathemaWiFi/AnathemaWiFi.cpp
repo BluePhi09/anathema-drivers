@@ -277,7 +277,7 @@ bool AnathemaWiFi::start(IOService *provider)
 			int es = 0;
 			extSup = PE_parse_boot_argn("anxwifi_extsup", &es, sizeof es) && es;
 			setupExtSup();
-			LOG("will join \"%s\" (%s%s)", ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
+			LOG("will join the network of the boot-arg (%s%s)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
 			    (joinParams.flags & kJoinExternalSupplicant) ? ", external supplicant" : "");
 		} else {
 			LOG("no anxwifi_ssid boot-arg: not joining any network");
@@ -449,7 +449,7 @@ void AnathemaWiFi::linkChanged(uint32_t state, int reason)
 		linkUp = true;
 		joining = false;
 		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 54000000);
-		LOG("en link up: \"%.*s\" channel %u, %d dBm", li.ssidLen, (const char *)li.ssid, li.channel, li.rssi);
+		LOG("en link up: channel %u, %d dBm", li.channel, li.rssi);
 		if (queue)
 			queue->service(IOBasicOutputQueue::kServiceAsync);
 	} else if (state == kLinkKeying && (joinParams.flags & kJoinExternalSupplicant)) {
@@ -808,7 +808,7 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	setupExtSup();
 	haveJoin = true;
 	joinAttempts = 0;
-	LOG("will join \"%s\" (%s, sysctl)", joinParams.ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	/* join now; if the backend is busy, the join timer retries */
 	joining = true;
 	clock_get_uptime(&joinStarted);
