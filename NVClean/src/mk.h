@@ -289,6 +289,7 @@ int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be draw
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 int nvc_display_flip_pending(void);
+void nvc_display_flip_forget(void);
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */

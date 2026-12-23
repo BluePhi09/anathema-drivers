@@ -13,6 +13,7 @@
 #include "kext.h"
 #include "scanpipe.h"
 #include "scanq.h"
+#include "scanflip.h"
 #include "cardcopy.h"
 #include "surffence.h"
 #include "bootpic.h"
@@ -50,7 +51,8 @@ struct ScanPipe {
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
     bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
-    bool atSecond, flipping;            // which is shown; pictures are made in the other one
+    bool atSecond;                      // which is shown; pictures are made in the other one
+    ScanFlip flip;
     uint64_t flips, blankNs, blankMaxNs;
     // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
     // they are made, counted and answered as ever, but the surface with the picture from the start stays on the screen
@@ -95,22 +97,33 @@ static void tell(ScanPipe *p, uint64_t seq)
     IOLockUnlock(p->lock);
 }
 
-static void noFlips(ScanPipe *p, const char *why)
-{
-    mk_log("display pipe: flip %s: from here the pictures go into the surface that is shown", why);
-    p->flipping = false;
-}
-
-// Waits until the last flip has happened: only then is the other surface free. false: no more flips.
-static bool blank(ScanPipe *p, uint64_t *took)
+// Waits until the last flip has happened, 100 ms at most. 1: it has not, 0: it has, -1: there is no second surface.
+static int blank(ScanPipe *p, uint64_t *took)
 {
     const uint64_t t0 = mk_now_ns();
     int pending;
-    while ((pending = nvc_display_flip_pending()) == 1 && mk_now_ns() - t0 < 100000000ULL) IOSleep(1);
+    while ((pending = nvc_display_flip_pending()) == 1 && mk_now_ns() - t0 < kFlipWaitNs) IOSleep(1);
     const uint64_t t = *took = mk_now_ns() - t0;
     p->blankNs += t;
     if (t > p->blankMaxNs) p->blankMaxNs = t;
-    if (pending) noFlips(p, pending == 1 ? "did not happen in 100 ms" : "state unknown");
+    return pending;
+}
+
+// The other surface is free as soon as the last flip has happened. true: make the picture there.
+static bool hiddenFree(ScanPipe *p, uint64_t *took)
+{
+    const uint64_t t0 = mk_now_ns();
+    const bool rested = p->flip.resting;
+    bool forget;
+    if (!p->flip.use(t0, nvc_display_flip_pending(), &forget)) return false;
+    if (forget) nvc_display_flip_forget();
+    if (rested && p->flip.resumed == 1)
+        mk_log("display pipe: pictures are made in the surface that is not shown again after %llu ms%s", (t0 - p->flip.since) / 1000000, forget ? " (the late flip was never reported)" : "");
+    const int pending = blank(p, took);
+    if (pending == 1) {
+        p->flip.hold(mk_now_ns(), false);
+        if (p->flip.late == 1) mk_log("display pipe: flip did not happen in %llu ms: the pictures go into the surface it shows for a while (counted from now on)", kFlipWaitNs / 1000000);
+    }
     return !pending;
 }
 
@@ -164,7 +177,8 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
            "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
            p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
-    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu)", p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000);
+    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed",
+                         p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed);
     p->flips = p->blankNs = p->blankMaxNs = 0;
     p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
@@ -179,9 +193,9 @@ static void worker(void *ctx)
         if (p->goHome && !p->home) {
             IOLockUnlock(p->lock);
             uint64_t t;
-            if (p->atSecond && p->flipping) blank(p, &t);
+            if (p->atSecond && p->flip.on) blank(p, &t);
             if (p->atSecond && nvc_display_flip(0) == 0) p->atSecond = false;
-            p->flipping = false;
+            p->flip.on = false;
             IOLockLock(p->lock);
             p->home = true;
             IOLockWakeup(p->lock, &p->home, false);
@@ -203,8 +217,8 @@ static void worker(void *ctx)
             if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
                 CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
                 p->second = cc ? nvc_display_second() : 0;
-                p->flipping = p->second != 0;
-                if (p->flipping) mk_log("display pipe: pictures are made in the surface that is not shown");
+                p->flip.on = p->second != 0;
+                if (p->flip.on) mk_log("display pipe: pictures are made in the surface that is not shown");
                 IOLockLock(p->lock);
                 p->card = cc;
                 IOLockUnlock(p->lock);
@@ -214,7 +228,7 @@ static void worker(void *ctx)
         uint64_t blanked = 0;
         bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
         if (card) {
-            const bool hidden = p->flipping && blank(p, &blanked);
+            const bool hidden = hiddenFree(p, &blanked);
             card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden != p->atSecond ? p->second : 0, &twin);
             const PicScreen made = { (volatile uint32_t *)(p->va + (p->atSecond ? 0 : p->second)), p->pitch, p->w, p->h };
             if (card && hidden && !p->begun && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
@@ -225,7 +239,8 @@ static void worker(void *ctx)
                     p->atSecond = !p->atSecond;
                     p->flips++;
                 } else {
-                    noFlips(p, "refused");
+                    p->flip.hold(mk_now_ns(), true);
+                    if (p->flip.refused == 1) mk_log("display pipe: flip refused: the pictures go into the surface that is shown for a while (counted from now on)");
                     card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, p->atSecond ? p->second : 0, &twin);
                 }
             }

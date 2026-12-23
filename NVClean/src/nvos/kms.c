@@ -265,6 +265,15 @@ static void gpu_cb(const struct NvKmsKapiGpuInfo *info) { if (!kgpus++) kgpu = *
 /* flips asked for and flips that have happened; NVKMS reports each at the blank (kapi.getFlipPendingStatus is declared, but
  * this release never fills it in) */
 static volatile NvU32 flips_asked, flips_done;
+/* tests: nvc_flip_late=N: every Nth flip is reported 300 ms late, nvc_flip_lost=N: every Nth never */
+static NvU32 flips_made;
+static NvU64 flip_held;
+static void flip_test(void)
+{
+    NvU32 late = (NvU32)mk_boot_arg("nvc_flip_late", 0), lost = (NvU32)mk_boot_arg("nvc_flip_lost", 0);
+    flips_made++;
+    flip_held = lost && !(flips_made % lost) ? ~0ULL : late && !(flips_made % late) ? mk_now_ns() + 300000000ULL : 0;
+}
 static void event_cb(const struct NvKmsKapiEvent *e)
 {
     if (e->type != NVKMS_EVENT_TYPE_FLIP_OCCURRED) mk_log("nvkms event %d", (int)e->type);
@@ -332,6 +341,7 @@ static NvU64 ms_since(NvU64 t0) { return (mk_now_ns() - t0) / 1000000; }
  * has no display engine: the harness shows the surface from the line logged here. The numbering began in the GPU
  * start (mock_gpu_start), so nvc_stop=N counts across both. */
 static void *mock_va;
+static NvU64 mock_second, mock_flip_at;            /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
 
 int nvc_mock_display_start(nvc_display *out)
 {
@@ -359,6 +369,8 @@ int nvc_mock_display_start(nvc_display *out)
     w = sc.width; h = sc.height;
     pitch = (w * 4 + 255) & ~255u;
     size = ((NvU64)pitch * h + 0xffff) & ~0xffffULL;
+    mock_second = mk_boot_arg("nvc_pipeflip", 0) == 1 ? size : 0;
+    size += mock_second;
     off = mk_boot_arg("nvc_mock_surface", 0);
     if (!off) off = (sc.base - bar1 + (NvU64)sc.pitch * sc.height + 0xffff) & ~0xffffULL;
     if (nvc_mock_at("surface")) { DFAIL("display: mock: injected failure at stage surface"); goto done; }
@@ -711,27 +723,40 @@ int nvc_display_memory(NvU32 *hClient, NvU32 *hMem, uint64_t *size)
 }
 
 /* The second surface's offset from the first, in the memory and in the mapping. 0: there is none. */
-uint64_t nvc_display_second(void) { return kdev && ksurf2 && flip_req ? surf2_off : 0; }
+uint64_t nvc_display_second(void) { return mock_va ? mock_second : kdev && ksurf2 && flip_req ? surf2_off : 0; }
 
 /* Shows the first (0) or second (1) surface from the next vertical blank on. Returns before that. 0: accepted. */
 int nvc_display_flip(int second)
 {
     struct NvKmsKapiModeSetReplyConfig *reply;
     int ok;
+    if (mock_va) { flip_test(); mock_flip_at = mk_now_ns(); return 0; }
     if (!nvc_display_second() || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
     flip_req->headRequestedConfig[flip_head].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface = second ? ksurf2 : ksurf;
+    flip_test();
     __sync_fetch_and_add(&flips_asked, 1);              /* before the request: the event may come at once */
     ok = kapi.applyModeSetConfig(kdev, flip_req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     mk_free(reply, sizeof(*reply));
     if (ok) panic_surf.va = (NvU8 *)kmem_va + (second ? surf2_off : 0);
+    else __sync_fetch_and_sub(&flips_asked, 1);         /* refused: no report will come for it */
     return ok ? 0 : -1;
 }
 
 /* 1: the last flip has not happened yet, 0: it has, -1: there is no second surface */
 int nvc_display_flip_pending(void)
 {
-    return !nvc_display_second() ? -1 : flips_done != flips_asked;
+    if (!nvc_display_second()) return -1;
+    if (flip_held && mk_now_ns() < flip_held) return 1;
+    return mock_va ? mk_now_ns() - mock_flip_at < 16000000ULL : flips_done != flips_asked;
+}
+
+/* The last flip's report counts as lost. Should it come after all, the next flip counts as happened too early: one picture
+ * may tear. */
+void nvc_display_flip_forget(void)
+{
+    flip_held = 0;
+    flips_done = flips_asked;
 }
 
 void nvc_display_stop(void)

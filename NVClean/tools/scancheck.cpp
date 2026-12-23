@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <initializer_list>
 #include "../src/kext/scanq.h"
+#include "../src/kext/scanflip.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "scancheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
@@ -62,6 +63,28 @@ int main()
     CHECK(out[0] == in[0] && out[1] == 0xff00ffffu);
     CHECK(scan_format('BGRA') && scan_format('BGRX') && scan_format(0) && scan_format('l10r') && scan_format('w30r'));
     CHECK(!scan_format('RGhA') && scan_ten('l10r') && !scan_ten('BGRA'));
+
+    // flips: one late one holds them up for a rest, then they go on; not before the late one has happened, unless its
+    // report is lost; soon again: longer rests, up to a limit; a quiet time: the short rest again
+    const uint64_t ms = 1000000;
+    ScanFlip v = {};
+    bool forget;
+    CHECK(!v.use(0, 0, &forget));
+    v.on = true;
+    CHECK(v.use(1, 0, &forget) && v.use(2, 1, &forget) && !forget);
+    v.hold(1000 * ms, false);
+    CHECK(v.late == 1 && !v.refused && !v.use(1000 * ms, 1, &forget) && !v.use(1249 * ms, 0, &forget));
+    CHECK(!v.use(1250 * ms, 1, &forget) && !forget && !v.use(2999 * ms, 1, &forget));
+    CHECK(v.use(1250 * ms, 0, &forget) && !forget && v.resumed == 1 && v.use(1251 * ms, 0, &forget));
+    v.hold(2000 * ms, true);
+    CHECK(v.refused == 1 && !v.use(2499 * ms, 0, &forget) && !v.use(3999 * ms, 1, &forget));
+    CHECK(v.use(4000 * ms, 1, &forget) && forget && v.lost == 1 && v.resumed == 2 && v.use(4001 * ms, 0, &forget) && !forget);
+    uint64_t at = 4001 * ms;
+    for (int k = 0; k < 20; k++) { v.hold(at, false); at += v.rest; CHECK(v.rest <= kFlipRestMaxNs && v.use(at, 0, &forget)); at += ms; }
+    CHECK(v.rest == kFlipRestMaxNs);
+    v.hold(at + kFlipSoonNs, false);
+    CHECK(v.rest == kFlipRestNs);
+    CHECK(!v.use(at + 2 * kFlipSoonNs, -1, &forget) && !v.on);
 
     if (!fails) puts("scancheck: ok");
     return fails != 0;

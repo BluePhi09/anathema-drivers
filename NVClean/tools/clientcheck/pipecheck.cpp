@@ -72,8 +72,27 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     return e;
 }
 uint64_t nvc_display_second(void) { return cardSecond; }
-int nvc_display_flip(int second) { if (flipRefused || !cardSecond) return -1; flips++; shownSecond = second; return 0; }
-int nvc_display_flip_pending(void) { return cardSecond ? 0 : -1; }
+/* the next flip: LATE = after 150 ms, UNSAID = in time, but never reported, NEVER = it does not happen at all */
+static enum { INTIME, LATE, UNSAID, NEVER } nextFlip;
+static uint64_t flipAt;
+static int flipTo;
+static bool unreported;
+int nvc_display_flip(int second)
+{
+    if (flipRefused || !cardSecond) return -1;
+    flips++;
+    if (nextFlip == LATE) { flipTo = second; flipAt = mk_now_ns() + 150000000ull; } else if (nextFlip != NEVER) shownSecond = second;
+    unreported = nextFlip == UNSAID || nextFlip == NEVER;
+    nextFlip = INTIME;
+    return 0;
+}
+int nvc_display_flip_pending(void)
+{
+    if (!cardSecond) return -1;
+    if (flipAt && mk_now_ns() >= flipAt) { shownSecond = flipTo; flipAt = 0; }
+    return flipAt || unreported;
+}
+void nvc_display_flip_forget(void) { unreported = false; }
 }
 
 static std::atomic<bool> over;
@@ -191,6 +210,36 @@ int main()
         scan_destroy(p);
     }
     CHECK(scan_home(nullptr));
+
+    /* a flip that comes late, is never reported, or never happens: within 3 s the screen shows the newest picture again, made in the surface that is not shown */
+    for (int how = LATE; how <= NEVER; how++) {
+        p = scan_create(two, 128, 128, 512);
+        shownSecond = 0;
+        uint8_t v = 0x40;
+        const auto show = [&] {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, ++v, md->length);
+            AnaScanoutFrame f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            const uint64_t t0 = mk_now_ns();
+            while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            while (md->getRetainCount() != 1 && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            md->release();
+        };
+        const auto seen = [&] { nvc_display_flip_pending(); return ((uint8_t *)two[shownSecond])[5000] == v; };
+        for (int i = 0; i < 3; i++) { show(); CHECK(seen()); }
+        nextFlip = (decltype(nextFlip))how;
+        show();
+        const int before = flips;
+        for (int i = 0; i < 60; i++) { usleep(50000); show(); }
+        if (!seen()) { fails++; printf("pipecheck: FAILED: the screen stands still after a flip that %s\n", how == LATE ? "came late" : how == UNSAID ? "was never reported" : "never happened"); }
+        if (flips < before + 5) { fails++; printf("pipecheck: FAILED: no more flips after one that %s\n", how == LATE ? "came late" : how == UNSAID ? "was never reported" : "never happened"); }
+        unreported = false;
+        scan_destroy(p);
+    }
 
     /* a copy that is still waiting behind a program's long draw is no dead card: the way back waits for it */
     {
