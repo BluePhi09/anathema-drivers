@@ -1,5 +1,5 @@
 2026-12-23 12:00:00.9 Df kernel[0:1] AnathemaWiFi: MediaTek 14c3:0616, BAR0 1024 KiB, interrupt MSI
-2026-12-23 12:00:01.1 Df kernel[0:1] AnathemaWiFi: firmware ____010000-20260106153012 running
+2026-12-23 12:00:01.1 Df kernel[0:1] AnathemaWiFi: firmware ____010000-20260224110949 (patch 8a108a10) running
 2026-12-23 12:00:01.2 Df kernel[0:1] AnathemaWiFi: MAC a4:c3:f0:11:22:33, 2 streams, paths 0x3, widest channel 80
 2026-12-23 12:00:01.3 Df kernel[0:1] AnathemaWiFi: regulatory: country 00 (4 records), 38 channels, 9 power tables (2 chains)
 2026-12-23 12:00:01.4 Df kernel[0:1] AnathemaWiFi: MT7922 ready (chip 0x7922 rev 0x10)

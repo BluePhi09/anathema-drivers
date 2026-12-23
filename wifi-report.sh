@@ -18,7 +18,7 @@ facts() { awk '
 { if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
 /^MT792[0-9] ready \(chip 0x[0-9a-f]+ rev 0x[0-9a-f]+\)$/ { say("card started: " $0); next }
 /^MediaTek 14c3:[0-9a-f]+, BAR0 [0-9]+ KiB, interrupt [A-Za-z ()]+$/ { say("card found: " $0); next }
-/^firmware [0-9A-Za-z._-]+ running$/                      { say($0); next }
+/^firmware [0-9A-Za-z._ ()-]+ running$/                      { say($0); next }
 /^MAC .*, [0-9]+ streams, /     { sub(/^MAC [^ ]*( \([^)]*\))?, */, ""); if ($0 ~ /^[0-9]+ streams, paths 0x[0-9a-f]+, widest channel [0-9]+$/) say("antennas: " $0); next }
 /^regulatory: country [A-Z0-9][A-Z0-9] \(/                { if ($0 ~ /^[a-zA-Z0-9:(), -]+$/) say($0); next }
 /^transmit power on channel [0-9]+: [-a-zA-Z0-9.(), ]+$/  { say($0); next }
