@@ -279,6 +279,9 @@ static bool familySizesFit()
 static bool gpu3DUnder(IOService *pci, bool expected)
 {
 	if (!pci) return false;
+	// NVClean says it on the device itself, before the card is up: WindowServer waits for the start's end, and what does not
+	// work out is taken back (AnathemaMetalOff). The search below finds only services published under the device.
+	if (pci->getProperty(kAnaGPU3DKey) == kOSBooleanTrue) return true;
 	const OSSymbol *key = OSSymbol::withCString(kAnaGPU3DKey);
 	OSDictionary *m = key ? IOService::propertyMatching(key, kOSBooleanTrue) : nullptr;
 	OSSafeReleaseNULL(key);
