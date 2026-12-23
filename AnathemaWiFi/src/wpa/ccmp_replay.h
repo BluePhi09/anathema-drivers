@@ -2,11 +2,14 @@
  * CCMP receive replay detection (IEEE 802.11-2016 12.5.3.4.4), written from the standard.
  *
  * A receiver keeps, for every key, one packet-number counter per QoS TID, one more for data frames without a QoS
- * control field, and one for protected management frames. Behind each counter is a window of 64 packet numbers: aggregated
- * frames arrive out of order when some of them are sent again, and one that is late but was never seen is not a replay. A
- * frame is a replay when its PN was seen, or lies below the window or at or below where the key started. A sender numbers all frames of a key from one PN sequence but queues and retries them per
- * access category, so frames of different TIDs can arrive with their PNs out of order: with a single counter the
- * late ones, though genuine, are dropped.
+ * control field, and one for protected management frames. A sender numbers all frames of a key from one PN sequence but
+ * queues and retries them per access category, so frames of different TIDs can arrive with their PNs out of order: with
+ * a single counter the late ones, though genuine, are dropped.
+ *
+ * Within one counter a frame is a replay when its PN is not above it. A driver that has agreed to block ack for a TID and
+ * hands on frames in the order they arrive must allow late ones (anx_ccmp_replay_late): aggregated frames that are sent
+ * again come behind later ones. Then a frame is a replay when its PN was seen, or lies 64 or more behind the highest, or
+ * at or below where the key started. Only for that TID of a pairwise key: group frames are never aggregated.
  *
  * Plain C, no allocation and no locking (the caller serialises), so the kext and the host test build the same file.
  *
@@ -29,7 +32,19 @@ struct anx_ccmp_replay {
 	uint64_t last[ANX_CCMP_NCTR];   /* the highest PN seen */
 	uint64_t floor[ANX_CCMP_NCTR];  /* strict minimum allowed PN (0 for PTK, RSC for GTK) */
 	uint64_t mask[ANX_CCMP_NCTR];   /* bit d = 1 if (last - d) has been seen, d in 0..63 */
+	uint32_t late;                  /* bit c = 1: counter c takes a late PN it has not seen */
 };
+
+/* block ack for TID starts (ON) or ends. Holds over a rekey, as the block ack agreement does; the driver ends it with the link */
+static inline void anx_ccmp_replay_late(struct anx_ccmp_replay *r, int tid, int on)
+{
+	if (tid < 0 || tid >= ANX_CCMP_TIDS)
+		return;
+	if (on)
+		r->late |= 1u << tid;
+	else
+		r->late &= ~(1u << tid);
+}
 
 /* a key was installed: every counter starts from START (0 for a pairwise key, the RSC of the key agreement for a
  * group key) */
@@ -92,7 +107,7 @@ static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, 
 		return 1;
 	}
 	uint64_t diff = last - pn;
-	if (diff >= 64 || (r->mask[counter] & (1ULL << diff)))
+	if (!(r->late >> counter & 1) || diff >= 64 || (r->mask[counter] & (1ULL << diff)))
 		return 0;
 	r->mask[counter] |= (1ULL << diff);
 	return 1;

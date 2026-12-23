@@ -38,7 +38,7 @@ static int rx(struct anx_ccmp_replay *r, int tid, uint64_t pn)
 
 int main(void)
 {
-	struct anx_ccmp_replay r, g;
+	static struct anx_ccmp_replay r, g;
 	uint8_t h[32];
 	size_t n;
 
@@ -86,6 +86,19 @@ int main(void)
 	check("PN 0 is never accepted after a reset to 0", (anx_ccmp_replay_reset(&r, 0), !rx(&r, 2, 0)));
 	check("48-bit packet numbers compare in full", rx(&r, 2, 0xffffffffff00ull) && !rx(&r, 2, 0x0000ffffffffull) &&
 	    rx(&r, 2, 0xffffffffffffull));
+
+	/* without block ack nothing may be late, seen before or not */
+	anx_ccmp_replay_reset(&r, 0);
+	check("no block ack: a PN skipped before is refused", rx(&r, 0, 1) && rx(&r, 0, 5) && !rx(&r, 0, 3) && rx(&r, 0, 6));
+	anx_ccmp_replay_late(&r, 0, 1);
+	check("block ack on one TID leaves the others strict", rx(&r, 0, 4) && rx(&r, 3, 9) && !rx(&r, 3, 8));
+	anx_ccmp_replay_late(&r, 0, 0);
+	check("block ack ended: strict again", rx(&r, 0, 20) && !rx(&r, 0, 19));
+	anx_ccmp_replay_late(&r, ANX_CCMP_CTR_NONQOS, 1);
+	anx_ccmp_replay_late(&r, -1, 1);
+	check("only a TID can be made to take late frames", !r.late);
+	anx_ccmp_replay_late(&r, 0, 1);
+	anx_ccmp_replay_late(&g, 0, 1);
 
 	/* aggregation: frames sent again arrive behind later ones, within the window */
 	anx_ccmp_replay_reset(&r, 0);
