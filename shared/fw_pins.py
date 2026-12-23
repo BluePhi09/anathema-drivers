@@ -13,6 +13,8 @@ def main():
     d = json.load(open(LIST, encoding="utf-8"))
     rows = []
     for f in d["files"]:
+        if "package" in f:              # NVIDIA's: NVClean has pins of its own
+            continue
         if not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", f["file"]) and re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
                 and isinstance(f["size"], int) and 0 < f["size"] <= 64 << 20):
             sys.exit(f"fw_pins.py: bad entry {f}")

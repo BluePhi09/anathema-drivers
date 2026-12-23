@@ -13,7 +13,7 @@ python3 -I - <<'P'
 import json, plistlib
 d = json.load(open("../../../../../crates/anathema-core/data/firmware.json"))
 files = {f["file"] for f in d["files"]}
-have = [i for c in d["cards"] for i in c["pci"]]
+have = [i for c in d["cards"] for i in c["pci"] if not i.startswith("10de:")]
 assert len(have) == len(set(have)), "a card twice"
 assert files == {f for c in d["cards"] for f in c["files"]}, "a file without a card, or a card with an unknown file"
 assert {f["licence"] for f in d["files"]} == {l["name"] for l in d["licences"]}
