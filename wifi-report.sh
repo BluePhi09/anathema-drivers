@@ -23,10 +23,10 @@ facts() { awk '
 /^regulatory: country [A-Z0-9][A-Z0-9] \(/                { if ($0 ~ /^[a-zA-Z0-9:(), -]+$/) say($0); next }
 /^transmit power on channel [0-9]+: [-a-zA-Z0-9.(), ]+$/  { say($0); next }
 /^scan [0-9]+ done: [0-9]+ networks seen(, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm)?$/                { scans++; if ($4 + 0 > most) most = $4 + 0; last = $4 + 0; if ($0 ~ /strongest/) strong = " (" $7 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
-/^joining "/                                              { joins++; if (match($0, /on channel [0-9]+/)) ch = substr($0, RSTART + 11, RLENGTH - 11); next }
+/^joining ("|a network|on channel)/                                              { joins++; if (match($0, /on channel [0-9]+/)) ch = substr($0, RSTART + 11, RLENGTH - 11); next }
 /^link up \((open network|WPA2-PSK, CCMP keys in the chip)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
-/^join: ".*" not found$/                                  { say("join failed: the network was not found"); next }
-/^join: ".*" is on channel [0-9]+, which this driver does not use$/ { say("join failed: a channel this driver does not use"); next }
+/^join: (".*"|the network \(a name of [0-9]+ bytes\) was) not found$/                                  { say("join failed: the network was not found"); next }
+/^join: (".*"|the network) is on channel [0-9]+, which this driver does not use$/ { say("join failed: a channel this driver does not use"); next }
 /^(deauthenticated|disassociated) by .*, reason [0-9]+$/  { say("sent away by the access point, reason " $NF); next }
 /^the firmware lost the access point.s beacons /          { say("the firmware reported lost beacons: " ($0 ~ /leaving$/ ? "left" : "ignored")); next }
 /^LAR: regulatory domain "[A-Z0-9][A-Z0-9]" \([a-z0-9 ,]+\), [0-9]+ channels$/ { say($0); next }

@@ -1932,8 +1932,7 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 		IOLockUnlock(evLock);
 	} else if (bye) {                                           /* deauthentication, disassociation */
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s by %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	}
 }
@@ -2614,11 +2613,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
 	if (!mt76_air_chan(b->r.channel)) {
-		LOG("join: \"%.*s\" is on channel %u, which this driver does not use", p.ssidLen, (const char *)p.ssid, b->r.channel);
+		LOG("join: the network is on channel %u, which this driver does not use", b->r.channel);
 		return kWiFiErrUnsupported;
 	}
 	cur = *b;
@@ -2643,8 +2642,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
+	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	IOLockLock(evLock);
 	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);

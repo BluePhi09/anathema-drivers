@@ -19,3 +19,7 @@
 2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: firmware ALIVE (status 0xcafe, lmac 77.1020930604, umac 25.0)
 2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: LAR: regulatory domain "US" (status 0, source 0x5), 51 channels
 2026-12-23 12:04:01.1 Df kernel[0:1] AnathemaWiFi: power on: -5
+2026-12-23 12:05:01.1 Df kernel[0:1] AnathemaWiFi: joining a network (a name of 16 bytes) on channel 44, -40 dBm (WPA2-PSK)
+2026-12-23 12:05:01.1 Df kernel[0:1] AnathemaWiFi: link up (WPA2-PSK, CCMP keys in the chip)
+2026-12-23 12:05:01.1 Df kernel[0:1] AnathemaWiFi: join: the network (a name of 16 bytes) was not found
+2026-12-23 12:05:01.1 Df kernel[0:1] AnathemaWiFi: disassociated by the access point, reason 8
