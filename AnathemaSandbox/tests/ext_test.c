@@ -224,6 +224,34 @@ int main(void) {
     assert(anx_ext_issue_check(ANX_EXT_FILE, 0x100) == 22 && anx_ext_issue_check(7, 0) == 22);
     assert(anx_ext_issue_check(ANX_EXT_FILE, ANX_XI_PIDVER) == 22);
 
+    /* a refused request still names its process: the Open panel's service asks for TextEdit (pid 1674, version 4169) with
+     * the user-intent flag; the token report mode issues then is good for TextEdit and for nobody else */
+    {
+        static char tt[ANX_TOKEN_MAX];
+        struct anx_exts x = { 0 };
+        const uint64_t fl = ANX_XI_RW | ANX_XI_INTENT | ANX_XI_PID | ANX_XI_PIDVER;
+        const uint64_t bad[][3] = { { fl, 0, 0 }, { fl, 1, 0 }, { fl | ANX_XI_LEARN, 1, 0 }, { fl | ANX_XI_LEARN, 1, 1 } };
+        const int e[] = { 1, 0, 1, 0 }, why[] = { 1, 0, 2, 0 };
+        for (int i = 0; i < 4; i++) {
+            struct anx_xreq r = anx_ext_issue_request(ANX_EXT_FILE, bad[i][0], 1674, 4169, (int)bad[i][1], (int)bad[i][2]);
+            int err;
+            assert(r.e == e[i] && r.why == why[i] && r.pid == 1674 && r.pidver == 4169);
+            size_t k = anx_token_make(K1, tt, ANX_TOKEN_MAX, ANX_EXT_FILE, anx_ext_token_flags(bad[i][0]), r.pid, r.pidver, cls_rw,
+                                      strlen(cls_rw), "/users/ada/two", 14);
+            assert(consume(&x, tt, k, 1674, 4169, &err) && !err);
+            assert(!consume(&x, tt, k, 1675, 4169, &err) && err);
+            assert(!consume(&x, tt, k, 1674, 4170, &err) && err);
+            assert(!consume(&x, tt, k, 0, 0, &err) && err);
+        }
+        struct anx_xreq r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_RW | ANX_XI_INTENT, 1674, 4169, 1, 1);
+        assert(r.e == 1 && r.why == 1 && !r.pid && !r.pidver); /* user intent without a process */
+        r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_RW, 1674, 4169, 0, 0);
+        assert(!r.e && !r.pid && !r.pidver);
+        r = anx_ext_issue_request(ANX_EXT_FILE, ANX_XI_PID, 1674, 4169, 0, 0);
+        assert(!r.e && r.pid == 1674 && !r.pidver);
+        anx_ext_free_all(&x);
+    }
+
     /* format: field offsets of §3.2 */
     static char t[ANX_TOKEN_MAX], u[ANX_TOKEN_MAX];
     size_t n = mk(t, ANX_EXT_FILE, ANX_XI_PID | ANX_XI_PIDVER, 0x1234, 7, cls_rw, "/users/ada/pick");

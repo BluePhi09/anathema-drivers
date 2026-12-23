@@ -1291,17 +1291,16 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     if (!a[4]) return EINVAL;
     if (!a[0] || copyinstr(a[0], cls, sizeof cls, &done) || done < 2) anx_strlcpy(cls, "?", sizeof cls);
     uint64_t fl = a[3];
-    int type = (int)a[1], e = cls[0] == '?' ? EINVAL : anx_ext_issue_check(a[1], fl), why = 0;
-    if (!e && (fl & ANX_XI_INTENT) && (!(fl & ANX_XI_PID) || !IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt))) e = EPERM, why = 1;
-    if (!e && (fl & ANX_XI_LEARN) && !IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning)) e = EPERM, why = 2;
-    uint32_t pid = 0, pv = 0;
+    int type = (int)a[1];
+    struct anx_xreq r = anx_ext_issue_request(a[1], fl, a[5], a[6],
+                                              (fl & ANX_XI_INTENT) && IOTaskHasEntitlement(proc_task(p), anx_ent_storage_exempt),
+                                              (fl & ANX_XI_LEARN) && IOTaskHasEntitlement(proc_task(p), anx_ent_access_learning));
+    int e = cls[0] == '?' ? EINVAL : r.e, why = cls[0] == '?' ? 0 : r.why;
     if (!e && (fl & ANX_XI_PID)) {
         struct proc *t = proc_find((int)a[5]);
         if (!t && anx_ext_bind) e = ESRCH, why = 3;
         else if (!t) anx_xlog("AnathemaSandbox: %d %s: extension issue bound to pid %llu, no such process (binding off)\n", pid0, who, a[5]);
         if (t) proc_rele(t);
-        pid = (uint32_t)a[5];
-        if (fl & ANX_XI_PIDVER) pv = (uint32_t)a[6];
     }
     if (e) {
         anx_xlog("AnathemaSandbox: %s %d %s: extension issue refused %d (type %llu flags 0x%llx class %s why %d pid %llu)\n",
@@ -1353,7 +1352,7 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     if (vp) vnode_put(vp);
     size_t n = 0;
     if (!e) {
-        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(fl), pid, pv, cls, strlen(cls),
+        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(fl), r.pid, r.pidver, cls, strlen(cls),
                            dp, dp ? strlen(dp) : 0);
         if (!n) e = ENAMETOOLONG;
         else if (copyout(tok, a[4], n + 1)) e = EFAULT;

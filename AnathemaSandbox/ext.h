@@ -109,6 +109,21 @@ static inline int anx_ext_issue_check(uint64_t type, uint64_t flags) {
     if ((flags & ANX_XI_PIDVER) && !(flags & ANX_XI_PID)) return 22;
     return 0;
 }
+/* a whole issue request, checked: e / why (1 user intent, 2 access learning) and the process the token names. `exempt`
+ * and `learning`: the issuer holds the entitlement that flag needs. pid and pidver are the ones asked for also when the
+ * request is refused: report mode issues a token all the same, and one that named pid 0 was refused by the process it was
+ * for (a file picked in the Open panel: the panel's service asks with the user-intent flag). */
+struct anx_xreq { int e, why; uint32_t pid, pidver; };
+static inline struct anx_xreq anx_ext_issue_request(uint64_t type, uint64_t flags, uint64_t pid, uint64_t pidver, int exempt, int learning) {
+    struct anx_xreq r = { anx_ext_issue_check(type, flags), 0, 0, 0 };
+    if (flags & ANX_XI_PID) {
+        r.pid = (uint32_t)pid;
+        if (flags & ANX_XI_PIDVER) r.pidver = (uint32_t)pidver;
+    }
+    if (!r.e && (flags & ANX_XI_INTENT) && (!(flags & ANX_XI_PID) || !exempt)) r.e = 1, r.why = 1; /* EPERM */
+    if (!r.e && (flags & ANX_XI_LEARN) && !learning) r.e = 1, r.why = 2;
+    return r;
+}
 /* the flags field the token carries: the issue flags without the bind requests, with the bound bits */
 static inline uint32_t anx_ext_token_flags(uint64_t flags) {
     uint32_t t = (uint32_t)flags & ~(uint32_t)(ANX_XI_PID | ANX_XI_PIDVER);
