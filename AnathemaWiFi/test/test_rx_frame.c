@@ -22,6 +22,10 @@ int main(void)
 {
 	uint16_t last[ANX_RX_SEQ_COUNTS];
 
+	check(anx_rx_rssi(37, 45) == -37 && anx_rx_rssi(45, 37) == -37, "signal: the stronger antenna");
+	check(anx_rx_rssi(127, 45) == -45 && anx_rx_rssi(0, 45) == -45, "signal: antenna A was not listening");
+	check(anx_rx_rssi(45, 127) == -45 && anx_rx_rssi(45, 0) == -45, "signal: antenna B was not listening");
+	check(anx_rx_rssi(127, 127) == -127 && anx_rx_rssi(0, 0) == -127, "signal: neither knows");
 	check(anx_rx_pad_at(frame(0x08, 0x02, 1, 0, 0), 0) == 24, "plain data: after the header");
 	check(anx_rx_pad_at(frame(0x88, 0x02, 1, 0, 0), 0) == 26, "QoS data: after the longer header");
 	check(anx_rx_pad_at(frame(0x88, 0x42, 1, 0, 0), 1) == 34, "decrypted QoS data: after the CCMP header");
