@@ -21,7 +21,7 @@
  * rename, exec, truncate) and call 2's queries (mach-lookup, preferences, notifications: the daemons that own them
  * ask) ask the process's profile. THIS TIGHTENS CHECKS, but by default only in words: REPORT-ONLY, a denial is logged
  * ("would deny", sysctl security.mac.sandbox.denies) and allowed. Boot args: ansb_enforce=1 returns the denials
- * (ansb_enforce_proc=NAME: only for processes of that name); programs that test their own sandbox and exit without it
+ * (ansb_enforce_proc=NAME[,NAME...]: only for processes of these names); programs that test their own sandbox and exit without it
  * (siriactionsd, calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
  * ansb_eval=0 turns the evaluator off (the behaviour before it). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
@@ -223,7 +223,7 @@ static int anx_sbx_is_sandboxed(struct proc *q);
 /* ---- the evaluator's settings, counters and its log ---- */
 static int anx_eval_on = 1;     /* ansb_eval=0: no profile is parsed or asked */
 static int anx_enforce;         /* ansb_enforce=1: denials are returned */
-static char anx_enforce_proc[20]; /* ansb_enforce_proc=NAME: ... only to processes of that name */
+static char anx_enforce_proc[64]; /* ansb_enforce_proc=NAME[,NAME...]: ... only to processes of these names */
 static struct {
     uint32_t profiles, parse_failed, applied, same, reinit, evals, would_deny, denied, unsure, no_path, call2, ext_full;
 } anx_st;
@@ -236,7 +236,7 @@ static int anx_streq0(const char *a, const char *b) {
 }
 static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test their own sandbox stay in report mode */
 static int anx_enforcing(const char *who) {
-    return (anx_enforce && (!anx_enforce_proc[0] || anx_streq0(who, anx_enforce_proc))) || (anx_enforce_self && anx_self_checker(who));
+    return (anx_enforce && (!anx_enforce_proc[0] || anx_in_names(anx_enforce_proc, who))) || (anx_enforce_self && anx_self_checker(who));
 }
 
 /* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL */

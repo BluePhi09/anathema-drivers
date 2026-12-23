@@ -16,7 +16,7 @@ apply. Everything is written from the security clean room's specs and public xnu
 - Report-only by default: a denial is logged and allowed. Each first (process name, operation, path) prints
   `AnathemaSandbox: would deny(errno) proc(pid) operation path | node N of own flags ... unsure ...`, rate-limited;
   all of them, with counts, are in `sysctl security.mac.sandbox.denies`; counters in `sysctl security.mac.sandbox.eval`.
-- Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME` limits that to processes named NAME);
+- Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME[,NAME...]` limits that to processes of these names);
   siriactionsd, which exits unless its own sandbox denies its profile cache, is enforced anyway (`ansb_enforce_self=0`
   leaves it in report mode);
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).

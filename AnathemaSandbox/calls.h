@@ -124,6 +124,18 @@ static inline int anx_self_checker(const char *who) {
     return 0;
 }
 
+/* ansb_enforce_proc: is `who` one of the names in a comma list (an empty name matches nobody) */
+static inline int anx_in_names(const char *list, const char *who) {
+    while (*list) {
+        const char *b = who;
+        while (*b && *list == *b) list++, b++;
+        if (!*b && b != who && (!*list || *list == ',')) return 1;
+        while (*list && *list != ',') list++;
+        if (*list) list++;
+    }
+    return 0;
+}
+
 /* ---- containers (spec/10) ---- */
 #define ANX_PROFILE_MAX 0x80000u  /* call 0: a longer profile is EINVAL */
 #define ANX_CTR_PATH_MAX 0x3ff0ul /* call 66: the path with its NUL */
