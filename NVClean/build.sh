@@ -45,6 +45,8 @@ c++ -std=gnu++17 -O1 -Wall -Wno-multichar -o "$W/scancheck" "$HERE/tools/scanche
 "$W/scancheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
+make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
+"$W/out/nvos/gputestcheck"
 "$HERE/tools/clientcheck/run.sh" "$W"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }

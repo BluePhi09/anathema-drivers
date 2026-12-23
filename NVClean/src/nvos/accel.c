@@ -218,6 +218,10 @@ static void eventInit(void)
 /* ---- RM calls ------------------------------------------------------------------------------------------------------- */
 static NvHandle newHandle(nvc_accel_conn *c) { return 0x4e560000u + __atomic_add_fetch(&c->nextHandle, 1, __ATOMIC_ACQ_REL); }
 
+static NvU32 failWhat, failStatus;                /* nvc_accel_last_failure; two at once may mix: it is for a report */
+static void noteFailure(NvU32 what, NvU32 status) { failWhat = what; failStatus = status; }
+void nvc_accel_last_failure(uint32_t *what, uint32_t *status) { *what = failWhat; *status = failStatus; }
+
 static NvU32 uAlloc(nvc_accel_conn *c, NvHandle parent, NvHandle h, NvU32 cls, void *params)
 {
     nvidia_kernel_rmapi_ops_t o;
@@ -229,7 +233,10 @@ static NvU32 uAlloc(nvc_accel_conn *c, NvHandle parent, NvHandle h, NvU32 cls, v
     o.params.alloc.hClass = cls;
     o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(params);
     nvc_rm_user_op(&o);
-    if (o.params.alloc.status) mk_log("accel: alloc class 0x%x -> 0x%x", cls, o.params.alloc.status);
+    if (o.params.alloc.status) {
+        noteFailure(cls, o.params.alloc.status);
+        mk_log("accel: alloc class 0x%x -> 0x%x", cls, o.params.alloc.status);
+    }
     return o.params.alloc.status;
 }
 
@@ -244,7 +251,10 @@ static NvU32 uControl(nvc_accel_conn *c, NvHandle h, NvU32 cmd, void *params, Nv
     o.params.control.params = NV_PTR_TO_NvP64(params);
     o.params.control.paramsSize = size;
     nvc_rm_user_op(&o);
-    if (o.params.control.status) mk_log("accel: control 0x%x -> 0x%x", cmd, o.params.control.status);
+    if (o.params.control.status) {
+        noteFailure(cmd, o.params.control.status);
+        mk_log("accel: control 0x%x -> 0x%x", cmd, o.params.control.status);
+    }
     return o.params.control.status;
 }
 
@@ -279,6 +289,7 @@ static NvU32 kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size, c
     o.params.dupObject.hObjectSrc = hMem;
     rm_kernel_rmapi_op(NULL, &o);
     if ((st = o.params.dupObject.status)) {
+        noteFailure(NV04_DUP_OBJECT, st);
         mk_log("accel: CPU mapping of %s: duplicate -> 0x%x", what, st);
         return st;
     }
@@ -292,6 +303,7 @@ static NvU32 kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size, c
     st = o.params.mapMemory.status;
     if (!st && !NvP64_VALUE(o.params.mapMemory.pLinearAddress)) st = NV_ERR_INVALID_ADDRESS;
     if (st) {
+        noteFailure(NV04_MAP_MEMORY, st);
         mk_log("accel: CPU mapping of %s, 0x%llx bytes: map -> 0x%x", what, (unsigned long long)size, st);
         kFree(c->hKern, K_DEVICE, dup);
         return st;
@@ -796,6 +808,7 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va
     o.params.mapMemoryDma.dmaOffset = va;
     nvc_rm_user_op(&o);
     if (o.params.mapMemoryDma.status) {
+        noteFailure(NV04_MAP_MEMORY_DMA, o.params.mapMemoryDma.status);
         mk_log("accel: map 0x%llx +0x%llx kind 0x%x -> 0x%x", (unsigned long long)va, (unsigned long long)size, kind,
                o.params.mapMemoryDma.status);
         if (!s) uFree(c, c->hDevice, hDma);
@@ -978,7 +991,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     mk_memset(&tok, 0, sizeof(tok));
     if (uControl(c, ch->hChan, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tok, sizeof(tok))) goto fail;
     ch->token = tok.workSubmitToken;
-    if (nvc_r->mmu_ver == 3 && !doorbellCheck(ch)) goto fail;
+    if (!doorbellCheck(ch)) goto fail;
 
     /* the prologue binds the engine objects to their subchannels (SET_OBJECT takes the class on Volta and later) */
     pro = (NvU32 *)(ch->cpu + CHAN_PROLOGUE);
@@ -1056,6 +1069,17 @@ int nvc_accel_chan_error(nvc_accel_chan *ch)
         mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
     }
     return ch->dead;
+}
+
+void nvc_accel_chan_info(nvc_accel_chan *ch, struct nvc_accel_chan_info *o)
+{
+    const volatile NvU32 *userd = (const volatile NvU32 *)(ch->cpu + CHAN_USERD);
+    o->completed = nvc_accel_chan_completed(ch); o->seq = ch->seq;
+    o->put = ch->put; o->userd_put = userd[USERD_GP_PUT / 4]; o->userd_get = userd[USERD_GP_GET / 4];
+    o->token = ch->token; o->doorbell = nvc_r->doorbell;
+    o->xid = ch->err ? *(volatile NvU32 *)(ch->err + 8) : 0;
+    o->err_info16 = ch->err ? *(volatile NvU16 *)(ch->err + 12) : 0;
+    o->err_status = ch->err ? *(volatile NvU16 *)(ch->err + 14) : 0;
 }
 
 static void gpEntry(nvc_accel_chan *ch, NvU64 va, NvU32 bytes, int noPrefetch)
@@ -1139,7 +1163,7 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
         v = u->s.chram;
         mk_log("stuck: RM: channel %u, runlist %u, doorbell BAR0 0x%x (time 0x%x, 0x%x)", u->s.chid, u->s.runlist, u->s.doorbell,
                u->s.time[0], u->s.time[1]);
-        /* NV_CHRAM_CHANNEL, gb202/dev_runlist.h. The doorbell makes a channel PENDING or BUSY */
+        /* NV_CHRAM_CHANNEL, gb202/dev_runlist.h. The doorbell makes a channel PENDING or BUSY. Turing has none (0) */
         mk_log("stuck: CHRAM 0x%x: 0x%08x%s%s%s%s%s%s%s%s%s%s%s%s", u->s.chram_at, v, v & 1u << 1 ? " enabled" : " NOT-ENABLED",
                v & 1u << 2 ? " next" : "", v & 1u << 3 ? " busy" : "", v & 1u << 4 ? " PBDMA-FAULTED" : "",
                v & 1u << 5 ? " ENGINE-FAULTED" : "", v & 1u << 6 ? " on-pbdma" : "", v & 1u << 7 ? " on-engine" : "",
@@ -1150,8 +1174,9 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
                u->s.fault[3], u->s.fault[2], u->s.fault[4], u->s.fault[5]);
         if (u->s.ramfc) {
             /* gb100/dev_ram.h: GP_BASE words 36 and 37, GP_GET 38. Current while the channel is off its PBDMA */
-            mk_log("stuck: saved host context at 0x%llx: GP_GET %u, GP_BASE 0x%08x 0x%08x", (unsigned long long)u->s.ramfc, u->s.fc[38],
-                   u->s.fc[37], u->s.fc[36]);
+            if (nvc_r->mmu_ver == 3)
+                mk_log("stuck: saved host context at 0x%llx: GP_GET %u, GP_BASE 0x%08x 0x%08x", (unsigned long long)u->s.ramfc, u->s.fc[38],
+                       u->s.fc[37], u->s.fc[36]);
             dumpWords("RAMFC", u->s.fc, 64);
         } else mk_log("stuck: saved host context not read");
     }

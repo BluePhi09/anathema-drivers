@@ -96,14 +96,14 @@ static NvU64 pause_until;
 static struct { NvU32 op, what, n; } seen[kSeen];
 static unsigned nseen;
 
-/* nvc_sync: 0 no waiting, 1 stages and errors, 2 every line. Every line too with nvc_pause, whose point is that the
- * step is on the drive before it runs, and when the last boot died in the start: then the exact step is wanted, and the
- * start may take the time. */
+/* nvc_sync: 0 no waiting, 1 every line from the end of GPU init on, 2 every line of the whole start; not given: stages and
+ * errors. Every line too with nvc_pause, whose point is that the step is on the drive before it runs, and when the last boot
+ * died in the start: then the exact step is wanted, and the start may take the time (persist.cpp bounds it). */
 int nvc_sync_lines(void)
 {
-    int n = (int)mk_boot_arg("nvc_sync", 1);
+    NvU64 n = mk_boot_arg("nvc_sync", 3);
     if (!n) return MK_SYNC_NONE;
-    return n == 2 || mk_boot_arg("nvc_pause", 0) || mk_start_died() ? MK_SYNC_ALL : MK_SYNC_ERRORS;
+    return n == 1 || n == 2 || mk_boot_arg("nvc_pause", 0) || mk_start_died() ? MK_SYNC_ALL : MK_SYNC_ERRORS;
 }
 
 void nvc_steps_begin(void)
@@ -117,7 +117,7 @@ void nvc_steps_begin(void)
     mk_trace_pin("display steps: pause %u ms from RM control 0x%x on, stop at %s0x%x", pause_ms,
                  NV0080_CTRL_CMD_OS_UNIX_VT_SWITCH, stop_at ? "" : "(none) ", stop_at);
     mk_trace_pin("record: %s", lines == MK_SYNC_ALL ? "every line before going on (slow)" :
-                 lines == MK_SYNC_ERRORS ? "stages and errors before going on, the rest every 250 ms" : "every 250 ms");
+                 lines == MK_SYNC_ERRORS ? "stages and errors before going on, the rest right after them" : "every 250 ms");
     mk_trace_sync(lines, lines != MK_SYNC_NONE);
     steps = STEPS_WAIT;
 }
@@ -134,9 +134,13 @@ void nvc_steps_end(void)
 
 static unsigned times_seen(NvU32 op, NvU32 what)
 {
-    unsigned i;
-    for (i = 0; i < nseen; i++) if (seen[i].op == op && seen[i].what == what) return seen[i].n++;
-    if (nseen < kSeen) { seen[nseen].op = op; seen[nseen].what = what; seen[nseen++].n = 1; }
+    /* nvkms calls RM from its timers too: a slot is taken with one atomic step. Two threads may both add a new entry,
+     * which then only counts twice. */
+    unsigned i, have = __atomic_load_n(&nseen, __ATOMIC_ACQUIRE);
+    for (i = 0; i < have && i < kSeen; i++) if (seen[i].op == op && seen[i].what == what) return seen[i].n++;
+    if (have < kSeen && (i = __atomic_fetch_add(&nseen, 1, __ATOMIC_ACQ_REL)) < kSeen) {
+        seen[i].op = op; seen[i].what = what; seen[i].n = 1;
+    }
     return 0;
 }
 
