@@ -179,6 +179,8 @@ uint64_t mk_now_ns(void) { return now(); }
 // the display pipe is not part of this check
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
+static bool desktopCard;                // the card draws the desktop
+extern "C++" bool nvc_desktop_card(void) { return desktopCard; }
 extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
 void mk_random(void *p, size_t n)       // never the same twice: the driver tries again until a token is new
@@ -902,20 +904,22 @@ static void limitArgs(int)
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
-    // the console user's programs by default (AnathemaMetal opens it in apps); nvc_gpuclient=0: root and WindowServer only
+    // the console user's programs by default (AnathemaMetal opens it in apps), but not on a card that draws the desktop;
+    // nvc_gpuclient=0: root and WindowServer only, 1: the console user's everywhere
     const int64_t U = -1;
-    const struct { uid_t uid; bool console; int64_t arg; bool may; } t[] = {
+    const struct { uid_t uid; bool console; int64_t arg; bool may; bool desk; } t[] = {
         { 0, false, U, true }, { 88, false, U, true }, { 0, true, 0, true }, { 88, false, 0, true },
         { 501, true, U, true }, { 501, false, U, false }, { 89, true, U, true },
-        { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true } };
+        { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true },
+        { 501, true, U, false, true }, { 88, false, U, true, true }, { 0, true, U, true, true }, { 501, true, 1, true, true } };
     for (auto &x : t) {
         unsigned c = 0;
-        test_uid = x.uid; test_console = x.console; clientArg = x.arg;
+        test_uid = x.uid; test_console = x.console; clientArg = x.arg; desktopCard = x.desk;
         int rc = IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c);
         CHECK(rc == (x.may ? 0 : (int)kIOReturnNotPrivileged));
         if (rc) CHECK(nothingTaken()); else CHECK(!IOServiceClose(c));
     }
-    test_uid = 0; test_console = true; clientArg = -1;
+    test_uid = 0; test_console = true; clientArg = -1; desktopCard = false;
     // the limits a 32 GiB machine and the model's 16 GiB card get
     const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 256 }, { 32, 256 } };
     for (int k = 0; k < GL_KINDS; k++) { uint64_t p, all; glimit_get((GLimit)k, &p, &all); CHECK(p == want[k][0] && all == want[k][1]); }
