@@ -54,7 +54,7 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 |---|---|
 | Copy: LAUNCH_DMA 0x300 (type 1:0, flush 2, pitch 7 and 8), OFFSET_IN_UPPER 0x400 .. LINE_COUNT 0x41C, tiled 0x70C-0x750 | `class/clc5b5.h:68-108`, `:139-153`, `:207-273` |
 | Compute, inline data: LINE_LENGTH_IN 0x180, LAUNCH_DMA 0x1B0, LOAD_INLINE_DATA 0x1B4 | `class/clc5c0.h:90`, `:141`, `:174` |
-| Compute, a program: INVALIDATE_SKED_CACHES 0x298, shared window 0x2A0, SEND_PCAS_A 0x2B4, **SEND_SIGNALING_PCAS_B 0x2BC**, local window 0x7B0. Blackwell starts a program with 0x2C0 instead | `class/clc5c0.h:319`, `:340`, `:357`, `:364`, `:501` |
+| Compute, a program: INVALIDATE_SKED_CACHES 0x298, shared window 0x2A0, SEND_PCAS_A 0x2B4, **SEND_SIGNALING_PCAS_B 0x2BC**, local window 0x7B0. Ampere and Blackwell start a program with 0x2C0 instead (`class/clc7c0.h:456`) | `class/clc5c0.h:319`, `:340`, `:357`, `:364`, `:501` |
 | Values of the two windows | Mesa 26.3.2 (959338a) `src/nouveau/vulkan/nvk_cmd_dispatch.c:72-85` |
 | 3D clear | `class/clc597.h`, compared method by method: same offsets as Blackwell's. SET_COLOR_TARGET_A 0x800 .. LAYER 0x820 `:836-950` (RU32 `:883`, stored in lines `:939`), SET_CLEAR_RECT 0xD6C, 0xD70 `:1115`, `:1119`, SET_COLOR_CLEAR_VALUE 0xD80 `:1134`, SET_SURFACE_CLIP 0xFF4 `:1554`, SET_CLEAR_SURFACE_CONTROL 0x10F8 `:1723-1729`, SET_CT_SELECT 0x121C `:2158`, SET_ZT_SELECT 0x1538 `:2922`, SET_RENDER_ENABLE_C 0x1558 `:2939`, SET_RT_LAYER 0x15CC `:3081`, CLEAR_SURFACE 0x19D0 `:3726`, SET_COLOR_COMPRESSION 0x19E0 `:3751`, WAIT_FOR_IDLE 0x110 `:52` |
 | Waiting for a value (two channels, the full ring): SEM_EXECUTE ACQ_CIRC_GEQ 3, SWITCH_TSG bit 12 | `class/clc46f.h:214`, `:220` |
@@ -63,6 +63,7 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 | Video memory comes in pages of 2 MiB from 2 MiB on, else of 64 KiB, when no page size is asked for | `kernel/gpu/mem_mgr/mem_mgr.c:1870` (`memmgrDeterminePageSize_IMPL`) |
 | Freed video memory is cleared by default on TU116 | `src/nvidia/generated/g_mem_mgr_nvoc.c:343-353` (`bScrubOnFreeEnabled`); switched off only in the cases of `kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c:1395` |
 | The compute program and its launch descriptor (QMD 2.2 for 0xC5C0) | made by Mesa's compiler, `tools/agpu-shader-gen.c`; every set bit compared with Mesa's `src/nouveau/headers/nvidia/classes/clc5c0qmd.h` |
+| The same for 0xC7C0 (QMD 3.0) | Mesa 41b693e, `src/nouveau/headers/nvidia/classes/clc6c0qmd.h:693` (constant buffer), `:702` (program address) |
 
 ## The macOS build of NVK (`tools/nvk`)
 

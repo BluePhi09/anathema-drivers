@@ -13,6 +13,8 @@
 
 // the registry property (OSBoolean true) a 3D service sets for this policy
 #define kAnaGPU3DKey "AnathemaGPU3D"
+// on the PCI device of a GPU without outputs whose driver runs it for GPU work only (NVClean's NVCleanRender)
+#define kAnaRenderKey "AnathemaRender"
 
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on

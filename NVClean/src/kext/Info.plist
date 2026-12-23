@@ -37,6 +37,23 @@
 			<key>IOProbeScore</key>
 			<integer>61000</integer>
 		</dict>
+		<key>NVCleanRender</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.nvclean</string>
+			<key>IOClass</key>
+			<string>NVCleanRender</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03020000&amp;0xffff0000</string>
+			<key>IOPCIMatch</key>
+			<string>0x000010de&amp;0x0000ffff</string>
+			<key>IOMatchCategory</key>
+			<string>NVCleanRender</string>
+			<key>IOProbeScore</key>
+			<integer>61000</integer>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

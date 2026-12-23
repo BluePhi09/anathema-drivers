@@ -79,7 +79,8 @@ static void chanState(OBJGPU *pGpu, KernelChannel *pKernelChannel, NvBool bRamfc
     if (kfifoIsPerRunlistChramEnabled(pKernelFifo) &&
         kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, s->runlist,
                                  ENGINE_INFO_TYPE_RUNLIST_PRI_BASE, &s->runlist_at) == NV_OK)
-        s->preempt = GPU_REG_RD32(pGpu, s->runlist_at + NV_RUNLIST_PREEMPT);
+        /* Ampere and Ada have it at 0x98 (ampere/ga100/dev_runlist.h), Blackwell GB20x at 0x14 */
+        s->preempt = GPU_REG_RD32(pGpu, s->runlist_at + (IsAMPERE(pGpu) || IsADA(pGpu) ? 0x98 : NV_RUNLIST_PREEMPT));
 
     if (bRamfc &&
         kfifoChannelGetFifoContextMemDesc_HAL(pGpu, pKernelFifo, pKernelChannel, FIFO_CTX_RAMFC, &pRamfc) == NV_OK &&
