@@ -41,6 +41,9 @@ struct anx_log {
 uint64_t anx_log_key(const char *who, int kind, int id, uint64_t sub);
 /* Counts one more call under key. 1 if the entry existed (counted), 0 if the caller has to add it. Lock-free. */
 int anx_log_seen(struct anx_log *l, uint64_t key);
+/* No room for another entry of this kind: the call was counted in `overflow`, and the caller spares itself making the
+ * entry's texts (a path lookup) and the insertion lock. Lock-free. */
+int anx_log_full(struct anx_log *l, int kind);
 /* Adds (or, if another CPU won the race, counts) the entry. Returns 1 when the entry is new and should be printed,
  * which the rate limit may have turned into 0 (then `suppressed` grew). `now` is in seconds. Call with the
  * insertion lock held. */

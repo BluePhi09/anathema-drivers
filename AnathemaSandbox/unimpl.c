@@ -86,16 +86,19 @@ int anx_log_seen(struct anx_log *l, uint64_t key) {
     return 0;
 }
 
+int anx_log_full(struct anx_log *l, int kind) {
+    if (__atomic_load_n(&l->used, __ATOMIC_RELAXED) < (kind == ANX_HOOK ? ANX_LOG_HOOK_MAX : ANX_LOG_SLOTS)) return 0;
+    __atomic_fetch_add(&l->overflow, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
 int anx_log_add(struct anx_log *l, uint64_t key, int kind, int id, const char *who, int pid, const char *what,
                 const char *args, int answer, const char *ans, uint64_t now) {
     uint32_t i = (uint32_t)(key % ANX_LOG_SLOTS);
     struct anx_log_ent *e = 0;
     /* hooks (about 100 per process name) filled the whole table in one boot, and the syscalls of processes started
      * later (CoreServicesUIAgent) went unnamed: a quarter of the table is kept for everything but hooks */
-    if (kind == ANX_HOOK && l->used >= ANX_LOG_HOOK_MAX) {
-        __atomic_fetch_add(&l->overflow, 1, __ATOMIC_RELAXED);
-        return 0;
-    }
+    if (anx_log_full(l, kind)) return 0;
     for (int n = 0; n < ANX_LOG_PROBE; n++, i = (i + 1) % ANX_LOG_SLOTS) {
         uint64_t k = __atomic_load_n(&l->ent[i].key, __ATOMIC_ACQUIRE);
         if (k == key) {
@@ -123,7 +126,7 @@ int anx_log_add(struct anx_log *l, uint64_t key, int kind, int id, const char *w
     anx_strlcpy(e->args, args, sizeof e->args);
     anx_strlcpy(e->ans, ans, sizeof e->ans);
     __atomic_store_n(&e->key, key, __ATOMIC_RELEASE);
-    l->used++;
+    __atomic_store_n(&l->used, l->used + 1, __ATOMIC_RELAXED);
     if (!l->serial) return 0;
     if (now != l->window) {
         l->window = now;

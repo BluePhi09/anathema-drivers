@@ -48,14 +48,14 @@ static uint64_t consume(struct anx_exts *x, const char *t, size_t n, uint32_t pi
 #define FM(x, cls, s) anx_ext_match(x, cls, strlen(cls), ANX_EXT_FILE, s, strlen(s))
 
 /* the set as a plain list, the way the filters are written down (spec/14 §3.3-3.5): what the index must answer */
-struct lm { int on, type; uint32_t flags, refs, cl, dl; uint64_t handle; uint8_t sig[32]; char cls[8], d[40]; };
+struct lm { int on, type; uint32_t flags, refs, cl, dl; uint64_t handle; uint8_t sig[32]; char cls[8], d[80]; };
 static struct lm L[4096];
 static int ln;
 static uint64_t llast;
 static int kind_eq(uint32_t a, uint32_t b) { return !((a ^ b) & (ANX_XI_PREFIX | ANX_XI_LITERAL)); }
 static uint64_t l_add(int type, uint32_t fl, const uint8_t *sig, const char *c, const char *d) {
     for (int i = 0; i < ln; i++)
-        if (L[i].on && L[i].type == type && kind_eq(L[i].flags, fl) && !strcmp(L[i].cls, c) && !strcmp(L[i].d, d)) return L[i].refs++, L[i].handle;
+        if (L[i].on && L[i].type == type && kind_eq(L[i].flags, fl) && !strcmp(L[i].cls, c) && !strcmp(L[i].d, d)) return L[i].refs++, L[i].flags |= fl & ANX_XI_INTENT, L[i].handle;
     struct lm *e = &L[ln++];
     assert(ln <= 4096);
     e->on = 1, e->type = type, e->flags = fl, e->refs = 1, e->handle = ++llast, memcpy(e->sig, sig, 32);
@@ -70,13 +70,14 @@ static int l_release(uint64_t h, const uint8_t *sig, const char *p) {
         }
     return 2;
 }
+#define SENT ".sb-12345678" /* this "boot's" sentinel */
 static int l_covers(const char *p, int literal, const char *s) {
     size_t el = strlen(p), sl = strlen(s);
     while (el > 1 && p[el - 1] == '/') el--;
     if (literal) return el == sl && !memcmp(p, s, el);
     if (el == 1 && *p == '/') return *s == '/';
     if (el > sl || memcmp(p, s, el)) return 0;
-    return el == sl || s[el] == '/' || (sl - el >= 12 && !memcmp(s + el, ".sb-", 4));
+    return el == sl || s[el] == '/' || (sl - el >= 12 && !memcmp(s + el, SENT, 12));
 }
 static int l_match(const char *c, int type, const char *s) {
     for (int i = 0; i < ln; i++) {
@@ -101,7 +102,7 @@ static int l_ancestor(const char *s) {
     return 0;
 }
 static void rnd_path(char *o, int file) {
-    static const char *const seg[] = { "a", "b", "a.sb-12345678", "a!", "ab", "", "b.sb-1", "a\x01" };
+    static const char *const seg[] = { "a", "b", "a.sb-12345678", "a!", "ab", "", "a.sb-87654321", "a\x01" };
     int n = rand() % 5;
     *o = 0;
     if (!file && rand() % 4 == 0) return;
@@ -205,6 +206,7 @@ static void limits(void) {
 }
 
 int main(void) {
+    strcpy(anx_ext_sentinel, SENT);
     against_the_list();
     limits();
     /* FIPS 180-4 / RFC 4231 vectors */
@@ -298,9 +300,11 @@ int main(void) {
     n = mk(t, ANX_EXT_FILE, 0, 0, 0, cls_rw, "/users/ada/project/");
     assert(consume(&y, t, n, 99, 1, &err) && !err); /* unbound: any process */
     assert(FM(&y, cls_rw, "/users/ada/project") && FM(&y, cls_rw, "/users/ada/project/a/b.txt"));
-    assert(FM(&y, cls_rw, "/users/ada/project.sb-1a2b3c4d-xyz12"));
+    assert(FM(&y, cls_rw, "/users/ada/project" SENT "-xyz12") && FM(&y, cls_rw, "/users/ada/project" SENT "/in"));
     assert(!FM(&y, cls_rw, "/users/ada/projectx") && !FM(&y, cls_rw, "/users/ada/proj") && !FM(&y, cls_rw, "/users/ada"));
-    assert(!FM(&y, cls_rw, "/users/ada/project.sb-1a2b"));
+    /* only this boot's sentinel makes a temp file: any other name of that form is some other file (27.3) */
+    assert(!FM(&y, cls_rw, "/users/ada/project.sb-1234567") && !FM(&y, cls_rw, "/users/ada/project.sb-1a2b3c4d-xyz12") &&
+           !FM(&y, cls_rw, "/users/ada/project.sb-1a2b3c4d/in"));
     assert(!FM(&y, "com.apple.app-sandbox.read", "/users/ada/project/a")); /* another class */
     assert(anx_ext_ancestor(&y, "/users/ada", 10) && anx_ext_ancestor(&y, "/", 1) && !anx_ext_ancestor(&y, "/users/ad", 9));
     n = mk(t, ANX_EXT_FILE, ANX_XI_LITERAL, 0, 0, "com.apple.app-sandbox.read", "/etc/hosts");
@@ -339,6 +343,22 @@ int main(void) {
     assert(anx_ext_release(&x, 1, 0, 0, 0, &last) == 2 && anx_ext_release(&x, 0, 0, 0, 0, &last) == 22);
     assert(!anx_token_parse(K1, t, n, &k) && !anx_ext_release(&y, 0, k.sig, 0, 0, &last) && last);
     assert(!anx_ext_release(&y, 0, 0, "/etc/hosts", 10, &last) && last && !FM(&y, "com.apple.app-sandbox.read", "/etc/hosts"));
+
+    /* the same file twice, by two tokens: one extension under the first one's handle and signature (27.3: a release by the
+     * second one's is an error). The user intent mark is kept, whichever brought it */
+    {
+        static struct anx_exts z;
+        struct anx_token k2;
+        n = mk(t, ANX_EXT_FILE, 0, 0, 0, cls_rw, "/a");
+        assert(!anx_token_parse(K1, t, n, &k) && consume(&z, t, n, 7, 1, &err) == 1 && !anx_ext_any_file(&z, 1));
+        n = mk(t, ANX_EXT_FILE, ANX_XI_INTENT | ANX_XI_PID, 7, 0, cls_rw, "/a");
+        assert(!anx_token_parse(K1, t, n, &k2) && consume(&z, t, n, 7, 1, &err) == 1 && anx_ext_any_file(&z, 1));
+        assert(consume(&z, t, n, 7, 1, &err) == 1 && z.s->nintent == 1);
+        assert(anx_ext_release(&z, 0, k2.sig, 0, 0, &last) == 2);
+        for (int i = 0; i < 3; i++) assert(!anx_ext_release(&z, 0, k.sig, 0, 0, &last) && last == (i == 2));
+        assert(!z.s->nintent && !anx_ext_any_file(&z, 0));
+        anx_ext_free_all(&z);
+    }
 
     /* the set across fork (a copy of its own), exec (same id: kept) and exit (freed) */
     static struct anx_procs pt;

@@ -15,19 +15,30 @@ apply. Everything is written from the security clean room's specs and public xnu
   cfprefsd, notifications for notifyd: those daemons enforce the answer).
 - Report-only by default: a denial is logged and allowed. Each first (process name, operation, path) prints
   `AnathemaSandbox: would deny(errno) proc(pid) operation path | node N of own flags ... unsure ...`, rate-limited;
-  all of them, with counts, are in `sysctl security.mac.sandbox.denies`; counters in `sysctl security.mac.sandbox.eval`.
+  all of them, with counts, are in `sudo sysctl security.mac.sandbox.denies` (root only, like
+  `unimpl`); counters in `sysctl security.mac.sandbox.eval`.
 - Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME[,NAME...]` limits that to processes of these names);
   siriactionsd, which exits unless its own sandbox denies its profile cache, is enforced anyway (`ansb_enforce_self=0`
   leaves it in report mode);
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
+- **`ansb_off=1` is for a PC that does not start or runs badly, and it TURNS THE PROTECTION OFF**: only the sysctls and
+  the Sandbox calls are registered, no hook at all. No profile is applied, checked or reported, children do not inherit
+  containers, and siriactionsd exits and is started again every ten seconds. Take it out again once the PC starts.
+- What one question may cost is limited (`ANX_SB_WORK`): the filters this kext answers itself count too, an entitlement
+  filter by the length of the program's entitlements, one that needs a path as much as making the path costs, and a
+  file's attributes are fetched once a question. Used up: denied with ENOMEM.
 - Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
   (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the
   pid binding and adds the extension to the consumer's set (shared with a fork child until one of them changes it, kept over exec), calls 7 / 80
-  release it. A file extension covers its path, its subtree and the ".sb-" atomic-save files beside it. A generic one covers
+  release it. A file extension covers its path, its subtree and the atomic-save files beside it (this boot's
+  sentinel after its path, with any end, as on 27.3). A generic one covers
   every question of a rule that asks for its class. A process holds at
   most 4096 of them and 2 MB (then call 6 is ENOMEM; "ext_full" in the eval sysctl counts it); every lookup goes
-  through an index. A token bound to a process is refused by every other one; `ansb_ext_bind=0` only logs that (for a
-  userspace translated before m27aot passed audit tokens by value). With
+  through an index. Report mode does not loosen the tokens themselves: a token bound to a process is refused by every other one
+  (EPERM), none is made for a process that is not there (ESRCH) or a file whose folder is not there (ENOENT), one that is
+  not from this boot is EINVAL, and a process without a sandbox keeps nothing, all as 27.3 does for
+  every process. `ansb_ext_bind=0` TURNS THE BINDING OFF and only logs it (for a userspace translated before m27aot passed
+  audit tokens by value). With
   `ansb_eval=0` calls 5 / 6 hand out the old placeholders.
 - `unsure` in a line says the answer may differ from Apple's kernel: filter 0xNN (a filter the evaluator does not
   compute), base (a delegation with no base profile), and the other bits in `sbeval.h`.
@@ -75,3 +86,16 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
 `tests/run.sh` builds and runs the host tests; `tests/sbeval_test.c` builds small profiles by hand in the spec's
 format (allow, deny, default, literal, prefix, subpath, variables, repeat-seek, regex through a test callback, base
 chain, platform profile, modifiers, invalid nodes, refused headers).
+
+## Which installs
+
+The kext needs a system volume made for it (the app sandbox half of the cache patches gone, siriactionsd on). Installs
+before system version 0.3.0 have one made for the stand-ins, so updates with a new loader, kernel, collection or `xcp3.bin`
+are not offered to them for now (`BOOT_FROM` in `tools/release/system-update.sh`). An updater that also brings the volume up
+to date could lift that. A new `xcp3.bin` copied by hand beside an older `xkc.bin`
+would leave no sandbox policy at all: the loader stops and says which file to put back (`sandbox_pairing`).
+
+## Tests
+
+`tests/run.sh` (host, address and undefined behaviour sanitizers): the parts on their own, and `kext_test.c`, which runs
+sandbox.c itself on a small fake kernel (`tests/fake`). It stops on a free with another size than was allocated.

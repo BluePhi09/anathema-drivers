@@ -38,6 +38,12 @@ struct anx_prof {
     uint8_t blob[];
 };
 
+/* a string and its length */
+struct anx_str {
+    char *s; /* NUL-terminated; NULL: none */
+    uint32_t n; /* without the NUL */
+};
+
 /* a container path, shared by a process and its fork children */
 struct anx_ctr {
     int refs;
@@ -55,7 +61,9 @@ struct anx_proc {
     struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): shared after a fork until one changes, kept over exec */
     /* the exec's "Sandbox" attribute for an app-sandboxed process (spec/17 §1.3 c): the profile name and container id
      * secinitd reads with call 51. NULL: none. Not inherited by a fork child; the next exec with an attribute replaces it. */
-    char *sa_name, *sa_ctr;
+    struct anx_str sa_name, sa_ctr;
+    /* the length of its XML entitlements, what one entitlement filter has to read (sandbox.c), for pid version ents_ver - 1 */
+    uint32_t ents_len, ents_ver;
 };
 #define ANX_PROC_BUCKETS 64
 struct anx_procs {
@@ -63,7 +71,10 @@ struct anx_procs {
     int count;
     struct anx_prof *profs; /* every profile some process runs */
     int with_prof;          /* processes that run one: 0 = no hook has anything to evaluate */
+    struct anx_proc *spare; /* empty entries for fork children (anx_proc_reserve) */
+    int nspare;
 };
+#define ANX_SPARE_MAX 1024 /* forks under way at once; one that fails leaves its entry to the next */
 
 static inline uint64_t anx_prof_hash(const uint8_t *b, uint32_t len) {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -107,15 +118,32 @@ static struct anx_proc *anx_proc_get(struct anx_procs *t, uint64_t uid) {
     return 0;
 }
 
-static struct anx_proc *anx_proc_add(struct anx_procs *t, uint64_t uid, int pid) {
-    struct anx_proc *e = anx_proc_get(t, uid);
-    if (e || !(e = anx_mem_alloc(sizeof *e))) return e;
+static struct anx_proc *anx_proc_put(struct anx_procs *t, struct anx_proc *e, uint64_t uid, int pid) {
     e->uid = uid;
     e->pid = pid;
     e->next = t->b[uid % ANX_PROC_BUCKETS];
     t->b[uid % ANX_PROC_BUCKETS] = e;
     t->count++;
     return e;
+}
+static struct anx_proc *anx_proc_add(struct anx_procs *t, uint64_t uid, int pid) {
+    struct anx_proc *e = anx_proc_get(t, uid);
+    return e || !(e = anx_mem_alloc(sizeof *e)) ? e : anx_proc_put(t, e, uid, pid);
+}
+
+/* does a fork child of e inherit anything? An entry that only holds extensions or a stash: no, the child starts clean */
+static inline int anx_proc_inherits(const struct anx_proc *e) { return e && (e->sbx || e->ctr || e->prof); }
+
+/* Before process uid forks: an entry is put by for the child, because the hook that gives the child its sandbox cannot
+ * refuse the fork any more. 0, or ENOMEM (12): then the fork has to be refused. */
+static inline int anx_proc_reserve(struct anx_procs *t, uint64_t uid) {
+    if (!anx_proc_inherits(anx_proc_get(t, uid)) || t->nspare >= ANX_SPARE_MAX) return 0;
+    struct anx_proc *e = anx_mem_alloc(sizeof *e);
+    if (!e) return 12;
+    e->next = t->spare;
+    t->spare = e;
+    t->nspare++;
+    return 0;
 }
 
 static struct anx_ctr *anx_ctr_new(const char *path, uint32_t len) {
@@ -131,29 +159,28 @@ static void anx_ctr_drop(struct anx_ctr *c) {
     if (c && !--c->refs) anx_mem_free(c, sizeof *c + c->len + 1);
 }
 
-static inline char *anx_strndup(const char *s, uint32_t n) {
-    char *d = anx_mem_alloc(n + 1);
-    if (d)
-        for (uint32_t i = 0; i < n; i++) d[i] = s[i];
-    return d;
+/* n bytes of s; n 0: none. 0, or ENOMEM (12) */
+static inline int anx_str_set(struct anx_str *d, const char *s, uint32_t n) {
+    if (!n) return 0;
+    if (!(d->s = anx_mem_alloc((size_t)n + 1))) return 12;
+    for (uint32_t i = 0; i < n; i++) d->s[i] = s[i];
+    d->n = n;
+    return 0;
 }
-static inline void anx_str_free(char *s) {
-    if (!s) return;
-    size_t n = 0;
-    while (s[n]) n++;
-    anx_mem_free(s, n + 1);
+static inline void anx_str_free(struct anx_str *d) {
+    if (d->s) anx_mem_free(d->s, (size_t)d->n + 1);
+    d->s = 0, d->n = 0;
 }
 static inline void anx_proc_unstash(struct anx_proc *e) {
-    anx_str_free(e->sa_name);
-    anx_str_free(e->sa_ctr);
-    e->sa_name = e->sa_ctr = 0;
+    anx_str_free(&e->sa_name);
+    anx_str_free(&e->sa_ctr);
 }
 /* keeps an exec's name and container id (either may be empty) for call 51: 0 or ENOMEM (12); the old stash goes */
 static inline int anx_proc_stash(struct anx_procs *t, uint64_t uid, int pid, const char *name, uint32_t nlen, const char *ctr, uint32_t clen) {
     struct anx_proc *e = anx_proc_add(t, uid, pid);
     if (!e) return 12;
     anx_proc_unstash(e);
-    if ((nlen && !(e->sa_name = anx_strndup(name, nlen))) || (clen && !(e->sa_ctr = anx_strndup(ctr, clen)))) {
+    if (anx_str_set(&e->sa_name, name, nlen) || anx_str_set(&e->sa_ctr, ctr, clen)) {
         anx_proc_unstash(e);
         return 12;
     }
@@ -162,7 +189,7 @@ static inline int anx_proc_stash(struct anx_procs *t, uint64_t uid, int pid, con
 /* call 51's string for selector sel: 0 with *s, EINVAL (22) for another selector, ENODATA (96) for none */
 static inline int anx_call51_pick(const struct anx_proc *e, uint64_t sel, const char **s) {
     if (sel > 1) return 22;
-    *s = !e ? 0 : sel ? e->sa_ctr : e->sa_name;
+    *s = !e ? 0 : sel ? e->sa_ctr.s : e->sa_name.s;
     return *s && **s ? 0 : 96;
 }
 
@@ -207,12 +234,16 @@ static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
     }
 }
 
-/* the child of a sandboxed process is in the same sandbox and container; -1: no memory */
+/* the child of a sandboxed process is in the same sandbox and container; -1: no memory (and nothing put by) */
 static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, int child_pid) {
     struct anx_proc *p = anx_proc_get(t, parent), *c;
     if (!p || parent == child) return 0;
-    if (!p->sbx && !p->ctr && !p->prof) return 0; /* an entry that only holds extensions: the child starts clean */
-    if (!(c = anx_proc_add(t, child, child_pid))) return -1;
+    if (!anx_proc_inherits(p)) return 0;
+    if (!(c = anx_proc_get(t, child))) {
+        if ((c = t->spare)) t->spare = c->next, t->nspare--;
+        else if (!(c = anx_mem_alloc(sizeof *c))) return -1;
+        anx_proc_put(t, c, child, child_pid);
+    }
     if (!c->ctr && p->ctr) {
         c->ctr = p->ctr;
         c->ctr->refs++;

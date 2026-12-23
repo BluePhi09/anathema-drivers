@@ -206,6 +206,14 @@ static inline int anx_ent_get(const struct ptree *t, int root, const char *key, 
     *v = (const char *)t->v[i].s, *vlen = (uint32_t)t->v[i].n;
     return ANX_XE_STRING;
 }
+/* May the profile name a program's entitlements give (n bytes) be used? It has to be a C string that
+ * fits call 51's answer. Anything else is refused like a value of a wrong type. */
+static inline int anx_ent_name_ok(const char *s, uint32_t n) {
+    if (n >= ANX_SA_CTR_MAX) return 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (!s[i]) return 0;
+    return 1;
+}
 
 /* What the exec does with a profile name (spec/17 §1.3 b-d). The name: the entitlement
  * com.apple.private.sandbox.profile:macos, else com.apple.private.sandbox.profile (a value that is not a string kills
@@ -223,7 +231,7 @@ enum {
 struct anx_exec_in {
     const char *ent_name; /* the entitlement's string (macos one first), NULL: none */
     uint32_t ent_len;
-    int ent_bad;          /* the entitlement is there but not a string */
+    int ent_bad;          /* the entitlement is there but not a string, or none that can be a name */
     const struct anx_spawnattr *sa; /* NULL: no attribute */
     int app_sandbox;      /* com.apple.security.app-sandbox = true */
     int no_sandbox;       /* com.apple.private.security.no-sandbox = true */
@@ -231,7 +239,7 @@ struct anx_exec_in {
 };
 static inline int anx_exec_decide(const struct anx_exec_in *in, const char **name, uint32_t *nlen) {
     *name = 0, *nlen = 0;
-    if (in->ent_bad) return ANX_SX_EINVAL;
+    if (in->ent_bad || (in->ent_name && !anx_ent_name_ok(in->ent_name, in->ent_len))) return ANX_SX_EINVAL;
     if (in->ent_name) {
         *name = in->ent_name, *nlen = in->ent_len;
     } else if (in->sa && in->sa->nlen) {
@@ -254,7 +262,8 @@ static inline const char *anx_exec_what(int d) {
 }
 
 /* Call 51 (spawnattrs query, spec/17 §2.1): copyin 0x28 bytes. Selector 0 = the stashed profile name, 1 = the container
- * id; other selectors EINVAL. The target by pid + pid version (none: ESRCH). No stash or an empty field: ENODATA. */
+ * id; other selectors EINVAL. The target by pid + pid version (none: ESRCH). No stash or an empty field: ENODATA. Who
+ * asks does not matter, as on 27.3 (tried there). */
 struct anx_call51 {
     uint64_t selector, pid, pidversion, buf /* OUT */, size /* pointer to a u64: in room, out bytes with the NUL */;
 };

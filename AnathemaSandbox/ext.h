@@ -464,13 +464,9 @@ fail:
 }
 static inline int anx_ext_none(const struct anx_exts *x) { return !x->s || !x->s->n; }
 
-/* a handle that names no extension (report mode, for a token that does not check out); 0: no memory */
-static inline uint64_t anx_ext_handle(struct anx_exts *x) {
-    struct anx_eset *s = anx_ext_own(x);
-    return s ? ++s->last_handle : 0;
-}
-
-/* installs an extension; one of the same type, class, target and match kind gains a reference and keeps its handle.
+/* installs an extension; one of the same type, class, target and match kind gains a reference and keeps its handle and its
+ * signature: the second token's signature names nothing, as on 27.3 (tried there: a release by it is an error, the first
+ * one's releases all). The user intent mark is kept when either has it.
  * The handle, 0 when out of memory or past the limits. */
 static inline uint64_t anx_ext_add(struct anx_exts *x, int type, uint32_t flags, const uint8_t sig[32], const char *cls,
                             uint32_t cl, const char *data, uint32_t dl) {
@@ -486,6 +482,7 @@ static inline uint64_t anx_ext_add(struct anx_exts *x, int type, uint32_t flags,
                 anx_ext_eq(e->s, e->cl, cls, cl) && anx_ext_eq(anx_ext_data(e), e->dl, data, dl)) {
                 if (e->refs == ~0u) return 0;
                 e->refs++;
+                if (type == ANX_EXT_FILE && (flags & ~e->flags & ANX_XI_INTENT)) e->flags |= ANX_XI_INTENT, s->nintent++;
                 return e->handle;
             }
         }
@@ -568,8 +565,17 @@ static inline int anx_ext_has(const struct anx_eset *s, uint64_t h, int type, co
 }
 
 /* §3.4: does a file extension of class cls cover subject path s? One covers its subtree ('/' after its path), itself,
- * and the atomic-save temp files beside it (".sb-" and 8 more characters after it); "/" covers everything. A literal
- * one only itself. */
+ * and the atomic-save temp files beside it, whose names go on with this boot's sentinel; "/" covers everything. A literal
+ * one only itself. Tried on 27.3: with sentinel .sb-2a7b9288 an extension for f covers f.sb-2a7b9288 with any end, a
+ * directory of that name with what is in it too (saving a document that is a folder), and not f.sb-00000000-ABCDEF. */
+#define ANX_SENTINEL_LEN 12 /* ".sb-" and 8 lower-case hex digits; the subject path is folded, that changes nothing here */
+static char anx_ext_sentinel[ANX_SENTINEL_LEN + 1]; /* the kext draws one per boot; empty: no temp files are covered */
+static inline int anx_ext_temp(const char *s, uint32_t n) {
+    if (!anx_ext_sentinel[0] || n < ANX_SENTINEL_LEN) return 0;
+    for (int i = 0; i < ANX_SENTINEL_LEN; i++)
+        if (s[i] != anx_ext_sentinel[i]) return 0;
+    return 1;
+}
 static inline int anx_ext_match_file(const struct anx_eset *x, const char *cls, uint32_t cl, const char *s, uint32_t sl) {
     uint64_t h = anx_eh_class(ANX_EXT_FILE, cls, cl);
     if (!x->nfile) return 0;
@@ -577,8 +583,7 @@ static inline int anx_ext_match_file(const struct anx_eset *x, const char *cls, 
         h = anx_eh_add(h, (uint8_t)s[i]);
         uint32_t n = i + 1; /* the ancestor s[0..n) */
         if (n == sl) return anx_ext_has(x, h, ANX_EXT_FILE, cls, cl, s, n, 0, 0);
-        if (s[n] == '/' || (n == 1 && s[0] == '/') ||
-            (sl - n >= 12 && s[n] == '.' && s[n + 1] == 's' && s[n + 2] == 'b' && s[n + 3] == '-'))
+        if (s[n] == '/' || (n == 1 && s[0] == '/') || (s[n] == '.' && anx_ext_temp(s + n, sl - n)))
             if (anx_ext_has(x, h, ANX_EXT_FILE, cls, cl, s, n, 0, ANX_XI_LITERAL)) return 1;
     }
     return 0;

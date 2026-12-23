@@ -23,7 +23,8 @@
  * ("would deny", sysctl security.mac.sandbox.denies) and allowed. Boot args: ansb_enforce=1 returns the denials
  * (ansb_enforce_proc=NAME[,NAME...]: only for processes of these names); programs that test their own sandbox and exit without it
  * (siriactionsd, calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
- * ansb_eval=0 turns the evaluator off (the behaviour before it). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
+ * ansb_eval=0 turns the evaluator off (the behaviour before it); ansb_off=1 also leaves out every hook, for a PC that does
+ * not start (NO PROTECTION, see anx_ops_off). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
  * logging stubs for (hooks.h; each returns 0, what the kernel computes when no policy has the hook) and the five
  * functions Quarantine imports (real signatures, spec/05 Q1/Q2; the responsibility label carries Quarantine's
@@ -98,6 +99,9 @@ extern void read_random(void *buffer, unsigned int numBytes);
 struct cs_blob;
 extern struct cs_blob *csvnode_get_blob(struct vnode *vp, off_t offset);
 extern int csblob_get_entitlements(struct cs_blob *csblob, void **out_start, size_t *out_length);
+extern unsigned int csblob_get_size(struct cs_blob *csblob);
+extern off_t proc_getexecutableoffset(struct proc *p);
+extern char *proc_best_name(struct proc *p);
 extern int copyoutstr(const void *from, user_addr_t to, size_t maxlen, size_t *lencopied);
 
 /* struct mac_policy_conf, the part every xnu has had since 10.5 (as AnathemaAMFI's policy.c) */
@@ -116,6 +120,10 @@ extern int mac_policy_register(struct anx_policy_conf *conf, unsigned int *handl
 /* ---- the log ---- */
 static struct anx_log anx_L;
 static lck_spin_t *anx_lock;
+
+/* a process name as proc_selfname gives it (p_name, 2 * MAXCOMLEN + 1). The name decides who is enforced, so it is never
+ * cut; the log's column is shorter */
+#define ANX_WHO 33
 
 static uint64_t anx_now(void) { return mach_absolute_time() / 1000000000ull; /* x86 timebase is 1 ns */ }
 
@@ -137,10 +145,10 @@ static void anx_new(uint64_t key, int kind, int id, const char *who, const char 
 }
 
 static void anx_note(int kind, int id, uint64_t sub, const char *what, const char *args, int answer, const char *ans) {
-    char who[20];
+    char who[ANX_WHO];
     proc_selfname(who, sizeof who);
     uint64_t key = anx_log_key(who, kind, id, sub);
-    if (!anx_log_seen(&anx_L, key)) anx_new(key, kind, id, who, what, args, answer, ans);
+    if (!anx_log_seen(&anx_L, key) && !anx_log_full(&anx_L, kind)) anx_new(key, kind, id, who, what, args, answer, ans);
 }
 
 /* appends " name=value" pieces to a summary */
@@ -179,10 +187,10 @@ static void anx_hook_args(const char *desc, const uint64_t *a, char *out, size_t
 }
 
 static int anx_hook(int slot, const char *name, const char *desc, const uint64_t *a) {
-    char who[20], args[72];
+    char who[ANX_WHO], args[72];
     proc_selfname(who, sizeof who);
     uint64_t key = anx_log_key(who, ANX_HOOK, slot, 0);
-    if (anx_log_seen(&anx_L, key)) return 0;
+    if (anx_log_seen(&anx_L, key) || anx_log_full(&anx_L, ANX_HOOK)) return 0;
     anx_hook_args(desc, a, args, sizeof args);
     anx_new(key, ANX_HOOK, slot, who, name, args, 0, "0 allow (no profile)");
     return 0;
@@ -275,14 +283,22 @@ struct anx_cx {
     const char *ent;  /* the entitlement %entitlement-load named last (0x1e) */
     struct anx_rews *ws; /* the question's (struct anx_sbq) */
     uint32_t *work;
+    /* asked from the file system at most once a question */
+    int attr_got, attr_e, role_got, role_e;
+    struct { uint64_t nlink, dirlinkcount, extflags; uint32_t flags, mode; uint8_t has_flags, has_mode, has_nlink, has_dirlinkcount, has_extflags; } at;
+    uint16_t role;
+    uint32_t ents; /* the size of the process's XML entitlements + 1, 0: not looked up yet */
 };
+#define ANX_COST_ENT_PARSE 16 /* steps a byte when a string entitlement is held: the whole XML is parsed for its value */
 #define ANX_PATH_MAX 1024
 #define ANX_DPATH_MAX (3 * ANX_PATH_MAX) /* a folded path: NFD may be longer than its input */
 
 /* entitlement name's string value into buf (cap bytes; buf NULL: only asked): its length, -1 when it is not a string */
-static int anx_ent_string(struct proc *p, const char *name, char *buf, size_t cap) {
-    char *v = IOTaskGetEntitlement(proc_task(p), name);
+static int anx_ent_string(struct anx_cx *cx, const char *name, char *buf, size_t cap) {
+    char *v = IOTaskGetEntitlement(proc_task(cx->p), name);
     if (!v) return -1;
+    uint64_t c = (uint64_t)cx->ents * ANX_COST_ENT_PARSE; /* it was there */
+    anx_sb_spend(cx->work, c > ~0u ? ~0u : (uint32_t)c);
     size_t l = strlen(v);
     if (buf) anx_strlcpy(buf, v, cap);
     kfree_data_external(v, l + 1);
@@ -311,20 +327,71 @@ static int anx_cx_str(const struct anx_cx *cx, const struct anx_sbp *p, int rx, 
     return anx_sb_string_filter(p, &q, rx, arg, s, n, 5, unsure);
 }
 
-static int anx_cx_getattr(struct vnode *vp, struct vnode_attr *va) {
-    VATTR_INIT(va);
-    VATTR_WANTED(va, va_flags);
-    VATTR_WANTED(va, va_mode);
-    VATTR_WANTED(va, va_nlink);
-    VATTR_WANTED(va, va_dirlinkcount);
-    VATTR_WANTED(va, va_extflags);
-    return vnode_getattr(vp, va, vfs_context_current());
+/* cx's vnode's attributes into cx->at: 0 or an errno. Its own function: struct vnode_attr is large */
+static __attribute__((noinline)) int anx_cx_getattr(struct anx_cx *cx) {
+    if (cx->attr_got) return cx->attr_e;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_flags);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_nlink);
+    VATTR_WANTED(&va, va_dirlinkcount);
+    VATTR_WANTED(&va, va_extflags);
+    cx->attr_got = 1;
+    if ((cx->attr_e = vnode_getattr(cx->vp, &va, vfs_context_current()))) return cx->attr_e;
+#define ANX_AT(f) if ((cx->at.has_##f = !!VATTR_IS_SUPPORTED(&va, va_##f))) cx->at.f = va.va_##f
+    ANX_AT(flags);
+    ANX_AT(mode);
+    ANX_AT(nlink);
+    ANX_AT(dirlinkcount);
+    ANX_AT(extflags);
+#undef ANX_AT
+    return 0;
+}
+
+/* What a filter costs beyond ANX_SB_ASK_COST, in the question's steps (about 3 ns each). Measured in a VM: making a
+ * path 0.3 to 1.3 us; an entitlement 1 ns a byte of the program's XML (AnathemaAMFI reads it from the start); everything
+ * else below 0.4 us. */
+#define ANX_COST_PATH 400 /* a vnode's or a mount's path, folded */
+static uint32_t anx_ents_size(struct proc *p) {
+    const uint32_t ver = (uint32_t)proc_pidversion(p) + 1;
+    uint32_t n = 0;
+    lck_mtx_lock(anx_Pl);
+    struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(p));
+    int known = e && ver && e->ents_ver == ver;
+    if (known) n = e->ents_len;
+    lck_mtx_unlock(anx_Pl);
+    if (known) return n;
+    struct vnode *vp = proc_getexecutablevnode(p);
+    struct cs_blob *csb = vp ? csvnode_get_blob(vp, proc_getexecutableoffset(p)) : 0;
+    void *b = 0;
+    size_t l = 0;
+    if (csb && csblob_get_entitlements(csb, &b, &l)) l = csblob_get_size(csb); /* no more than that */
+    if (vp) vnode_put(vp);
+    n = l > 0x100000 ? 0x100000 : (uint32_t)l;
+    lck_mtx_lock(anx_Pl);
+    if ((e = anx_proc_get(&anx_P, proc_uniqueid(p)))) e->ents_len = n, e->ents_ver = ver;
+    lck_mtx_unlock(anx_Pl);
+    return n;
+}
+static uint32_t anx_cx_cost(struct anx_cx *cx, int id) {
+    switch (id) {
+    case 0x1e: case 0x1f: case 0x20: case 0x57: case 0x58:
+        if (!cx->ents) cx->ents = anx_ents_size(cx->p) + 1;
+        return id == 0x1e || id == 0x58 ? cx->ents : cx->ents / 2; /* those two: asked as a boolean, then as a string */
+    case 0x27: case 0x02: case 0x5b: return ANX_COST_PATH;
+    default: return 0;
+    }
 }
 
 static int anx_hv_present(void) { /* CPUID.1:ECX bit 31, what kern.hv_vmm_present reports */
+#ifdef __x86_64__
     uint32_t a = 1, b, c = 0, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     return (int)(c >> 31);
+#else
+    return 0; /* the host test on another machine */
+#endif
 }
 
 /* file-attribute (F.1-F.3) of cx's vnode: 1, 0, -1 not known, ANX_FERR */
@@ -334,7 +401,6 @@ static int anx_file_attr(struct anx_cx *cx, uint16_t v) {
     if (!mp) return ANX_FERR(ENOENT); /* recycled */
     uint64_t mf = vfs_flags(mp);
     int dev = vnode_vtype(vp) == VBLK || vnode_vtype(vp) == VCHR;
-    struct vnode_attr va;
     int e;
     switch (v) {
     case 0: case 1: { /* sip-protected / datavault (F.2): the root filesystem is the one protected mount here */
@@ -342,9 +408,9 @@ static int anx_file_attr(struct anx_cx *cx, uint16_t v) {
         if ((ef & 0x8) || (v == 1 && (ef & 0x80000000u))) return 0; /* CS_INSTALLER, CS_DATAVAULT_CONTROLLER */
         if (!(mf & MNT_ROOTFS) || cx->parent) return 0;
         if (v == 0 && (mf & MNT_SNAPSHOT)) return 1; /* the sealed system snapshot: every file is restricted */
-        if ((e = anx_cx_getattr(vp, &va))) return ANX_FERR(e);
-        if (!VATTR_IS_SUPPORTED(&va, va_flags)) return 0;
-        return v == 1 ? !!(va.va_flags & UF_DATAVAULT) : !!(va.va_flags & (SF_RESTRICTED | SF_NOUNLINK));
+        if ((e = anx_cx_getattr(cx))) return ANX_FERR(e);
+        if (!cx->at.has_flags) return 0;
+        return v == 1 ? !!(cx->at.flags & UF_DATAVAULT) : !!(cx->at.flags & (SF_RESTRICTED | SF_NOUNLINK));
     }
     case 4: return !!(mf & MNT_LOCAL);
     case 5: return !!(mf & MNT_ROOTFS);
@@ -355,17 +421,17 @@ static int anx_file_attr(struct anx_cx *cx, uint16_t v) {
     case 10: case 11: case 12: return dev ? -1 : 0;
     case 13: case 19:
         if (cx->parent) return 0;
-        if ((e = anx_cx_getattr(vp, &va))) return ANX_FERR(e);
-        if (v == 13) return VATTR_IS_SUPPORTED(&va, va_extflags) && (va.va_extflags & 0x20); /* EF_IS_SYNTHETIC */
-        if (vnode_vtype(vp) == VDIR) return VATTR_IS_SUPPORTED(&va, va_dirlinkcount) && va.va_dirlinkcount >= 2;
-        return VATTR_IS_SUPPORTED(&va, va_nlink) && va.va_nlink >= 2;
+        if ((e = anx_cx_getattr(cx))) return ANX_FERR(e);
+        if (v == 13) return cx->at.has_extflags && (cx->at.extflags & 0x20); /* EF_IS_SYNTHETIC */
+        if (vnode_vtype(vp) == VDIR) return cx->at.has_dirlinkcount && cx->at.dirlinkcount >= 2;
+        return cx->at.has_nlink && cx->at.nlink >= 2;
     case 14: case 15: case 16: { /* APFS volume role (ioctl 0x40024a6c) */
         char fs[MFSNAMELEN];
-        uint16_t role = 0;
         vfs_name(mp, fs);
         if (!anx_streq0(fs, "apfs")) return 0;
-        if ((e = VNOP_IOCTL(vp, 0x40024a6c, (caddr_t)&role, 0, vfs_context_current()))) return ANX_FERR(e);
-        return !!(role & (v == 14 ? 0x10 : v == 15 ? 0x04 : 0x240));
+        if (!cx->role_got) cx->role_got = 1, cx->role_e = VNOP_IOCTL(vp, 0x40024a6c, (caddr_t)&cx->role, 0, vfs_context_current());
+        if (cx->role_e) return ANX_FERR(cx->role_e);
+        return !!(cx->role & (v == 14 ? 0x10 : v == 15 ? 0x04 : 0x240));
     }
     case 17: return !!(mf & MNT_UNION);
     case 18: return cx->parent ? 0 : !!vnode_is_rsr(vp);
@@ -379,6 +445,10 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
     struct anx_cx *cx = v;
     uint32_t n;
     const char *s;
+    if (!anx_sb_spend(cx->work, anx_cx_cost(cx, id))) {
+        *unsure |= ANX_UNSURE_WORK;
+        return ANX_FERR(ENOMEM);
+    }
     switch (id) {
     case 0x2c: { /* uid */
         kauth_cred_t c = kauth_cred_proc_ref(cx->p);
@@ -389,13 +459,13 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
     case 0x1e: /* %entitlement-load: later 0x1f / 0x20 test what it loaded */
         if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
         cx->ent = s;
-        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx->p, s, 0, 0) >= 0;
+        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx, s, 0, 0) >= 0;
     case 0x1f: /* %entitlement-boolean: the loaded value is true (arg 1) or not (arg 0) */
         if (!cx->ent) return 0;
         return (IOTaskHasEntitlement(proc_task(cx->p), cx->ent) ? 1 : 0) == (arg ? 1 : 0);
     case 0x20: { /* %entitlement-string: the loaded string value against the pattern */
         char val[256];
-        int l = cx->ent ? anx_ent_string(cx->p, cx->ent, val, sizeof val) : -1;
+        int l = cx->ent ? anx_ent_string(cx, cx->ent, val, sizeof val) : -1;
         return l < 0 ? 0 : anx_cx_str(cx, p, rx, arg, val, (uint32_t)l, unsure);
     }
     case 0x57: /* %entitlement-is-bool-true */
@@ -403,7 +473,7 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         return IOTaskHasEntitlement(proc_task(cx->p), s) ? 1 : 0;
     case 0x58: /* %entitlement-is-present */
         if (rx || !(s = anx_sbp_str(p, arg, &n))) return -1;
-        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx->p, s, 0, 0) >= 0;
+        return IOTaskHasEntitlement(proc_task(cx->p), s) || anx_ent_string(cx, s, 0, 0) >= 0;
     case 0x1a: /* system-attribute (F.4) */
         if (rx) return -1;
         switch (arg) {
@@ -465,11 +535,10 @@ static int anx_cx_filter(void *v, const struct anx_sbp *p, int id, int rx, uint1
         return !rx && arg < 64 && ((vfs_flags(mp) >> arg) & 1);
     }
     case 0x04: { /* file-mode: every bit of arg set in the mode (choice: Q24) */
-        struct vnode_attr va;
         int e;
         if (rx || !cx->vp || cx->parent) return -1;
-        if ((e = anx_cx_getattr(cx->vp, &va))) return ANX_FERR(e);
-        return VATTR_IS_SUPPORTED(&va, va_mode) && (va.va_mode & arg) == arg;
+        if ((e = anx_cx_getattr(cx))) return ANX_FERR(e);
+        return cx->at.has_mode && (cx->at.mode & arg) == arg;
     }
     case 0x14: case 0x15: case 0x16: case 0x28: case 0x29: case 0x37: {
         int dev = cx->vp && !cx->parent && (vnode_vtype(cx->vp) == VBLK || vnode_vtype(cx->vp) == VCHR);
@@ -567,7 +636,7 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
     if (r->unsure) anx_inc(unsure);
     size_t sl = strlen(subj);
     uint64_t key = anx_log_key(who, ANX_EVAL, op, (uint64_t)(uint32_t)r->node << 8 | (uint64_t)r->which << 1 | (r->unsure != 0));
-    if (anx_log_seen(&anx_D, key) || !anx_lock) return;
+    if (anx_log_seen(&anx_D, key) || !anx_lock || anx_log_full(&anx_D, ANX_EVAL)) return;
     size_t at = anx_strlcpy(ans, enf ? "deny " : "would deny ", sizeof ans);
     at += anx_fmt_i(ans + at, sizeof ans - at, r->err);
     at += anx_strlcpy(ans + at, r->unsure ? " ?" : "", sizeof ans - at);
@@ -587,7 +656,8 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
  * enforcing. */
 static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
                       const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
-    struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0, 0, 0 };
+    struct anx_cx cx = { .p = p, .ctr = c, .path = q->path, .plen = q->plen, .vp = vp, .parent = parent, .name = q->name,
+                         .nlen = q->nlen, .name_id = q->name_id, .iclass = iclass };
     struct anx_sbr r;
     struct anx_rews ws = { 0 };
     uint32_t work = ANX_SB_WORK;
@@ -631,7 +701,7 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     struct anx_prof *f = anx_prof_get(p, &c);
     if (!f) return 0;
     int e = 0;
-    char who[20];
+    char who[ANX_WHO];
     proc_selfname(who, sizeof who);
     char *buf = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX);
     int n = buf ? anx_path_of(vp, buf, name, nlen) : -1;
@@ -754,7 +824,9 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     size_t elen = 0;
     const char *x = 0, *ev = 0;
     uint32_t evl = 0;
-    if (csb && !csblob_get_entitlements(csb, &eb, &elen) && eb && elen > 8) x = (const char *)eb + 8, elen -= 8;
+    /* an error is no "none": the blob is there and its hash is not the signed one, or the other way round */
+    int unread = csb && csblob_get_entitlements(csb, &eb, &elen);
+    if (!unread && eb && elen > 8) x = (const char *)eb + 8, elen -= 8;
     else elen = 0;
     struct ptree *tr = 0;
     int root = -1;
@@ -768,11 +840,11 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
         ename = anx_ent_prof;
         t = root >= 0 ? anx_ent_get(tr, root, ename, &ev, &evl) : ANX_XE_ABSENT;
     }
-    if (t == ANX_XE_STRING) in.ent_name = ent = ev, in.ent_len = evl;
+    if (t == ANX_XE_STRING && anx_ent_name_ok(ev, evl)) in.ent_name = ent = ev, in.ent_len = evl;
     else if (t != ANX_XE_ABSENT) in.ent_bad = 1;
     in.app_sandbox = root >= 0 && anx_ent_get(tr, root, "com.apple.security.app-sandbox", &ev, &evl) == ANX_XE_TRUE;
     in.no_sandbox = root >= 0 && anx_ent_get(tr, root, "com.apple.private.security.no-sandbox", &ev, &evl) == ANX_XE_TRUE;
-    int unread = x && root < 0;
+    if (x && root < 0) unread = 1;
     if (unread) in.ent_bad = 1;
     in.platform = proc_platform(p);
     const char *name;
@@ -791,7 +863,7 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
      * path, and call 4 answers paths, so it is not kept as the container. A runtime profile (call 59) is not kept
      * here either: nothing is applied. */
     anx_exec_line(p, vp, &a, name, nlen, ent ? ename : x ? 0 : "no entitlements", in.app_sandbox, in.platform,
-                  e == ENOMEM ? "no memory" : unread ? "entitlements do not parse" : in.ent_bad ? "entitlement is not a string" : anx_exec_what(d), d == ANX_SX_EINVAL);
+                  e == ENOMEM ? "no memory" : unread ? "entitlements cannot be read" : in.ent_bad ? "entitlement is no profile name" : anx_exec_what(d), d == ANX_SX_EINVAL);
     if (tr) IOFreeData(tr, sizeof *tr); /* name may point into it */
     if (e) return e;
     return d == ANX_SX_EINVAL && anx_spawnattr_on ? EINVAL : 0;
@@ -803,7 +875,7 @@ static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptv
         /* a sandboxed spawner may pass the attribute only with the entitlement (spec/17 §1.3 1) */
         struct proc *sp = current_proc();
         if (anx_sbx_is_sandboxed(sp) && !IOTaskHasEntitlement(proc_task(sp), anx_ent_spawnattrs)) {
-            char who[20];
+            char who[ANX_WHO];
             proc_selfname(who, sizeof who);
             printf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
             kprintf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
@@ -872,7 +944,7 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
 
 /* call 0 with the evaluator on (spec/14 §1.8). r = the 0x20-byte request. */
 static int anx_set_profile(struct proc *p, const uint64_t *r) {
-    char who[20], args[72];
+    char who[ANX_WHO], args[72];
     struct anx_sbp_why why = { 0, 0 };
     int e = 0, what = ANX_APPLY_NEW;
     proc_selfname(who, sizeof who);
@@ -905,9 +977,12 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
             }
         }
     }
+    const int evaluated = f != 0;
+    const uint64_t hash = f ? f->hash : 0;
     lck_mtx_lock(anx_Pl);
     e = anx_proc_apply(&anx_P, proc_uniqueid(p), proc_pid(p), f, enf, &what);
     anx_prof_drop(&anx_P, f);
+    f = 0; /* gone by now when the process kept another profile */
     lck_mtx_unlock(anx_Pl);
     if (what == ANX_APPLY_SAME) {
         anx_inc(same);
@@ -916,14 +991,14 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     if (what == ANX_APPLY_REINIT) {
         anx_inc(reinit);
         printf("AnathemaSandbox: pid %d %s: forbidden-sandbox-reinit%s\n", proc_pid(p), who, e ? " (EPERM)" : ", report mode: first profile kept");
-    } else if (f) {
+    } else if (evaluated) {
         anx_inc(applied);
     }
     if (e) return e;
     if ((e = anx_profile_container(p, r[2], r[3], what == ANX_APPLY_NEW))) return e;
     size_t at = anx_strlcpy(args, what == ANX_APPLY_NEW ? "applied" : "reinit", sizeof args);
-    at = anx_cat(args, sizeof args, at, f ? ", profile " : ", not evaluated");
-    if (f) anx_fmt_x(args + at, sizeof args - at, f->hash);
+    at = anx_cat(args, sizeof args, at, evaluated ? ", profile " : ", not evaluated");
+    if (evaluated) anx_fmt_x(args + at, sizeof args - at, hash);
     anx_sys_note(0, what == ANX_APPLY_NEW ? 5 : 6, "set_profile", args, 0, "0");
     return 0;
 }
@@ -936,6 +1011,16 @@ static int anx_sbx_record(struct proc *p) {
     if (e) e->sbx = 1;
     lck_mtx_unlock(anx_Pl);
     return r;
+}
+
+/* mpo_proc_check_fork: every fork and posix_spawn asks it first and it may refuse, so the child's entry is made here */
+static int anx_fork_check(kauth_cred_t cred, struct proc *p) {
+    if (!anx_eval_on) return anx_h_proc_check_fork((uint64_t)cred, (uint64_t)p, 0, 0, 0, 0);
+    lck_mtx_lock(anx_Pl);
+    int e = anx_proc_reserve(&anx_P, proc_uniqueid(p));
+    lck_mtx_unlock(anx_Pl);
+    if (e) printf("AnathemaSandbox: no memory, pid %d may not fork (its child would lose the sandbox)\n", proc_pid(p));
+    return e;
 }
 
 /* MAC hooks. The fork one runs in the parent, after the child has its pid and unique id (also for posix_spawn and, with
@@ -965,8 +1050,8 @@ static struct proc *anx_find(int pid, uint64_t id, int check_id) {
 }
 
 /* The per-boot sentinel (spec/14 §3.2). Foundation names its atomic-save temp files "<file><sentinel>-XXXXXX" (seen in
- * the boot proof), and §3.4 lets a file extension cover "<file>.sb-" plus 8 characters: so it is ".sb-" and 8 hex
- * digits drawn at start. The old fixed string made those temp files fall outside the extension. */
+ * the boot proof), and §3.4 lets a file extension cover them: so it is ".sb-" and 8 hex digits drawn at start (ext.h,
+ * anx_ext_temp). The old fixed string made those temp files fall outside the extension. */
 static const char anx_sentinel[] = ".sb-00000000";
 static const char anx_sentinel_off[] = "anathema-sandbox-sentinel-0001"; /* evaluator off: the placeholder, as before */
 static const char anx_embedded[] = "com.apple.private.sandbox.profile:embedded";
@@ -1074,7 +1159,7 @@ static int anx_set_container(struct proc *p, user_addr_t arg) {
     size_t done = 0;
     char *path = IOMallocZeroData_external(ANX_CTR_PATH_MAX);
     if (!path) e = ENOMEM;
-    else e = copyinstr(r.path, path, ANX_CTR_PATH_MAX, &done);
+    else if ((e = copyinstr(r.path, path, ANX_CTR_PATH_MAX, &done))) path[0] = 0;
     const char *why = "";
     if (!e && !anx_sbx_is_sandboxed(q)) e = ANX_ENOTSUP, why = " (not sandboxed)";
     if (!e && (e = anx_give_container(q, path)) == EEXIST) e = ANX_ENOTSUP, why = " (container already set)";
@@ -1202,8 +1287,8 @@ static int anx_check_op(const uint64_t *a, const char *op) {
         anx_sys_note(2, anx_log_key(op, 0, ft, 4), "check_filter_not_built", val, 0, "0 allow (not evaluated)");
         e = -1;
     }
-    char who[20], asker[20];
-    proc_name(proc_pid(t), who, sizeof who);
+    char who[ANX_WHO], asker[ANX_WHO];
+    anx_strlcpy(who, proc_best_name(t), sizeof who); /* the name the hooks go by, not the shorter p_comm of proc_name */
     proc_selfname(asker, sizeof asker);
     if (!e && le) {
         /* lookup failed: denied with that errno, logged once per (target, operation) like a rule */
@@ -1259,10 +1344,14 @@ static int anx_ext_resolve(char *path, char *out, struct vnode **vpp, int *paren
     *vpp = 0;
     size_t n = strlen(path), k = n;
     while (k > 0 && path[k - 1] != '/') k--;
-    if (e != ENOENT || k == 0 || k == n) return e;
-    const char *last = path + k;
-    path[k > 1 ? k - 1 : 1] = 0;
-    if ((e = vnode_lookup(path, 0, vpp, ctx))) return *vpp = 0, e;
+    const char *last = path + k; /* never empty, "." or "..": what is issued for lies below the directory */
+    if (e != ENOENT || k == 0 || k == n || anx_streq0(last, ".") || anx_streq0(last, "..")) return e;
+    /* the directory with its '/', which is "/" itself for a name right under it; the path is whole again afterwards */
+    char c0 = path[k];
+    path[k] = 0;
+    e = vnode_lookup(path, 0, vpp, ctx);
+    path[k] = c0;
+    if (e) return *vpp = 0, e;
     if (vn_getpath(*vpp, out, &len)) return vnode_put(*vpp), *vpp = 0, ENOENT;
     size_t ol = strlen(out), ll = strlen(last);
     if (ol + 1 + ll >= ANX_PATH_MAX) return vnode_put(*vpp), *vpp = 0, ENAMETOOLONG;
@@ -1273,19 +1362,22 @@ static int anx_ext_resolve(char *path, char *out, struct vnode **vpp, int *paren
 }
 
 /* Every refused extension call is printed on serial (the log table's per-second limit hid them in a boot burst), up to
- * a cap. In report mode a refusal is only reported ("would"): the call goes on as it did before extensions were real
- * (issue: a token anyway; consume: installed or a handle; release: 0), so report mode changes no process's behaviour. */
+ * a cap. What 27.3 refuses every process, sandboxed or not (tried there), is refused in report mode too: a token for a process that does not exist or
+ * has another pid version (ESRCH), one for a file whose directory is not there (ENOENT), consuming a token that is no
+ * token of this boot (EINVAL) or another process's (EPERM). The rest (flags whose meaning is not settled, the issuer's own
+ * profile) is only reported there ("would"). */
 static int anx_xlog_left = 600;
 /* pid binding (spec/14 §3.1, §3.3): a token issued for a process is refused by every other one, and none is issued for a
- * process that does not exist. This needs m27aot to pass an audit_token_t by value (#432): without it secinitd names pid
- * 32764 for every app's container. ansb_ext_bind=0 leaves the check out and only logs. */
+ * process that does not exist, whether the processes are enforced or not. This needs m27aot to pass an audit_token_t by
+ * value (#432): without it secinitd names pid 32764 for every app's container. ansb_ext_bind=0 TURNS THE CHECK OFF (it
+ * only logs): for a system volume translated before #432. */
 static int anx_ext_bind = 1;
 #define anx_xlog(...) do { if (__atomic_fetch_sub(&anx_xlog_left, 1, __ATOMIC_RELAXED) > 0) kprintf(__VA_ARGS__); } while (0)
 
 /* call 5: copyin 0x38 = {+0 class, +8 type, +0x10 path / name, +0x18 flags, +0x20 token buffer (0x3ff0 bytes,
  * libsandbox 27.3), +0x28 pid, +0x30 pid version} */
 static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
-    char who[20], cls[ANX_EXT_CLASS_MAX + 1];
+    char who[ANX_WHO], cls[ANX_EXT_CLASS_MAX + 1];
     size_t done = 0;
     proc_selfname(who, sizeof who);
     int enf = anx_enforcing(who), pid0 = proc_pid(p);
@@ -1308,9 +1400,10 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
         if (t) proc_rele(t);
     }
     if (e) {
+        int refuse = enf || e == ESRCH || type < 0 || type > ANX_EXT_GENERIC;
         anx_xlog("AnathemaSandbox: %s %d %s: extension issue refused %d (type %llu flags 0x%llx class %s why %d pid %llu)\n",
-                 enf ? "" : "would:", pid0, who, e, a[1], fl, cls, why, a[5]);
-        if (enf || type < 0 || type > ANX_EXT_GENERIC) return e;
+                 refuse ? "" : "would:", pid0, who, e, a[1], fl, cls, why, a[5]);
+        if (refuse) return e;
         e = 0;
         r.flags &= ANX_XI_KNOWN;
     }
@@ -1331,8 +1424,8 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
         int le = anx_ext_resolve(data, tok, &vp, &parent);
         if (!le) anx_strlcpy(data, tok, ANX_TOKEN_MAX);
         else {
-            anx_xlog("AnathemaSandbox: %s %d %s: extension issue for %s: lookup %d\n", enf ? "" : "would:", pid0, who, data, le);
-            if (enf) e = le;
+            anx_xlog("AnathemaSandbox: %d %s: extension issue for %s: lookup %d\n", pid0, who, data, le);
+            e = le;
         }
         dp = data;
     }
@@ -1364,11 +1457,12 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     return e;
 }
 
+#define ANX_EXT_HANDLE_NONE 0x7fffffffull
 /* call 6: copyin 0x18 = {+0 token, +8 its length (0: nothing to do), +0x10 where the handle goes} */
 static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
-    char who[20];
+    char who[ANX_WHO];
     proc_selfname(who, sizeof who);
-    int enf = anx_enforcing(who), pid0 = proc_pid(p);
+    int pid0 = proc_pid(p);
     if (!a[1]) return 0;
     char *b = IOMallocZeroData_external(ANX_TOKEN_MAX + ANX_DPATH_MAX);
     if (!b) return ENOMEM;
@@ -1379,32 +1473,32 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
     int e = !a[0] || a[1] >= ANX_TOKEN_MAX || copyinstr(a[0], b, (size_t)a[1] + 1, &done) ? EINVAL : 0;
     if (!e) e = anx_token_parse(anx_ext_key, b, strlen(b), &k);
     if (e) {
-        anx_xlog("AnathemaSandbox: %s %d %s: extension consume refused %d: invalid token (length %llu: %.100s)\n",
-                 enf ? "" : "would:", pid0, who, e, a[1], b);
+        anx_xlog("AnathemaSandbox: %d %s: extension consume refused %d: invalid token (length %llu: %.100s)\n", pid0, who, e, a[1], b);
         anx_ext_note(6, who, "?", -1, "extension_consume_invalid", 0, e);
-        if (enf) goto out;
-        /* report mode: a handle that names nothing, as the placeholder gave */
-        e = 0;
-        lck_mtx_lock(anx_Pl);
-        x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
-        h = x ? anx_ext_handle(&x->ext) : 0;
-        if (!h) h = 1;
-        lck_mtx_unlock(anx_Pl);
         goto out;
     }
     char cls[ANX_EXT_CLASS_MAX + 1];
     for (uint32_t i = 0; i < k.cl; i++) cls[i] = k.cls[i];
     cls[k.cl] = 0;
+    /* A process without a sandbox keeps nothing (27.3, tried there). Only a file's token is checked for its process first. */
+    const int boxed = anx_sbx_is_sandboxed(p);
+    if (!boxed && k.type != ANX_EXT_FILE) goto unboxed;
     if ((e = anx_token_bound_ok(&k, (uint32_t)proc_pid(p), (uint32_t)proc_pidversion(p)))) {
         anx_xlog("AnathemaSandbox: %s %d %s: forbidden-extension-process-mismatch (%s; token pid %u version %u flags 0x%x, "
-                 "own version %d)%s\n", enf && anx_ext_bind ? "" : "would:", pid0, who, cls, k.pid, k.pidver, k.flags,
+                 "own version %d)%s\n", anx_ext_bind ? "" : "would:", pid0, who, cls, k.pid, k.pidver, k.flags,
                  proc_pidversion(p), anx_ext_bind ? "" : " binding off");
         anx_ext_note(6, who, cls, k.type, "extension_consume_mismatch", 0, e);
-        if (enf && anx_ext_bind) goto out;
+        if (anx_ext_bind) goto out;
         e = 0;
     }
-    /* An unsandboxed consumer gets a real handle too (spec/14 §3.3 says handle 0; nothing here shows 0 is right, and
-     * the process may enter a sandbox later). Its set only matters once it runs a profile. */
+    if (!boxed) {
+    unboxed:
+        /* 27.3 says handle 0 here. Some programs take 0 for a failure (sharingd asks again and again): they get a handle
+         * that names nothing instead. No set counts up to it */
+        h = ANX_EXT_HANDLE_NONE;
+        anx_ext_note(6, who, cls, k.type, "extension_consume", "no sandbox, nothing kept", 0);
+        goto out;
+    }
     struct anx_ctr *c;
     struct anx_prof *f = anx_prof_get(p, &c);
     if (f) {
@@ -1444,7 +1538,7 @@ out:
 
 /* calls 7 / 80: copyin 0x18 = {+0 handle, +8 a 0x40-byte descriptor (the token's hex signature), +0x10 a path} */
 static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
-    char who[20];
+    char who[ANX_WHO];
     proc_selfname(who, sizeof who);
     lck_mtx_lock(anx_Pl);
     struct anx_proc *x = anx_proc_get(&anx_P, proc_uniqueid(p));
@@ -1782,7 +1876,9 @@ SYSCTL_STRING(_security_mac_sandbox, OID_AUTO, sentinel, CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_INT(_security_mac_sandbox, OID_AUTO, unimpl_serial, CTLFLAG_RW | CTLFLAG_LOCKED, &anx_L.serial, 0,
            "print new unimplemented-call entries to the kernel log");
 
+/* both logs are for root only (EPERM), like the profile below */
 static int anx_sysctl_unimpl SYSCTL_HANDLER_ARGS {
+    if (proc_suser(current_proc())) return EPERM;
     char line[320];
     size_t len = anx_log_header(&anx_L, line, sizeof line);
     int e = SYSCTL_OUT(req, line, len);
@@ -1798,6 +1894,7 @@ SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, unimpl, CTLTYPE_STRING | CTLFLAG_RD
             anx_sysctl_unimpl, "A", "AnathemaSandbox: everything answered without being implemented");
 
 static int anx_sysctl_denies SYSCTL_HANDLER_ARGS {
+    if (proc_suser(current_proc())) return EPERM;
     char line[320];
     size_t len = anx_log_header(&anx_D, line, sizeof line);
     int e = SYSCTL_OUT(req, line, len);
@@ -1898,7 +1995,18 @@ static const void *const anx_ops[512] = {
     [6] = (const void *)anx_c_check_execve,
     [18] = (const void *)anx_c_update_execve,
     [282] = (const void *)anx_v_truncate,
+    [158] = (const void *)anx_fork_check,
 #pragma clang diagnostic pop
+};
+/* ansb_off=1, for a PC that does not start or runs badly: the least a boot needs, and NO PROTECTION. Only the sysctls (the
+ * sentinel cfprefsd waits for) and the Sandbox calls (secinitd, containermanagerd and libsandbox ask them) are registered,
+ * and the calls answer as with ansb_eval=0. No hook runs at any file, exec, fork or exit: no profile, no extension and no
+ * report, a child does not inherit its parent's container, and what is noted of a process is kept until the restart.
+ * Programs that end themselves when their sandbox does not hold (siriactionsd) are started again and again. */
+static int anx_off;
+static const void *const anx_ops_off[512] = {
+    [ANX_SLOT_POLICY_INITBSD] = (const void *)anx_initbsd,
+    [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_sbx_syscall,
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,
                                            anx_ops, 0, 0, 0, 0, 0 };
@@ -1912,17 +2020,19 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     int e;
     anx_strlcpy(anx_sentinel_val, anx_sentinel, sizeof anx_sentinel_val);
     PE_parse_boot_argn("ansb_eval", &anx_eval_on, sizeof anx_eval_on);
+    PE_parse_boot_argn("ansb_off", &anx_off, sizeof anx_off);
+    if (anx_off) anx_eval_on = 0, anx_conf.ops = anx_ops_off;
     if (!anx_eval_on) anx_strlcpy(anx_sentinel_val, anx_sentinel_off, sizeof anx_sentinel_val);
     else {
         uint32_t r;
         read_random(&r, sizeof r);
         anx_xhex(anx_sentinel_val + 4, r, 8);
+        anx_strlcpy(anx_ext_sentinel, anx_sentinel_val, sizeof anx_ext_sentinel);
     }
     PE_parse_boot_argn("ansb_ext_bind", &anx_ext_bind, sizeof anx_ext_bind);
     anx_L.serial = 1;
     PE_parse_boot_argn("anx_sbx_serial", &anx_L.serial, sizeof anx_L.serial);
     anx_D.serial = 1;
-    PE_parse_boot_argn("ansb_eval", &anx_eval_on, sizeof anx_eval_on);
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
@@ -1944,6 +2054,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
 #else
     printf("AnathemaSandbox: AMFI registration not called (AMFI is linked codeless; AnathemaAMFI holds \"AMFI\")\n");
 #endif
+    if (anx_off) printf("AnathemaSandbox: ansb_off=1: SANDBOX PROTECTION IS OFF, only the sysctls and the Sandbox calls are registered\n");
     e = mac_policy_register(&anx_conf, &anx_handle, 0);
     static const int stubs = 0
 #define H(slot, name, desc) +1
@@ -1952,7 +2063,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
         ;
     printf("AnathemaSandbox: policy \"Sandbox\" %s (%d), %d hook stubs; containers kept, profile evaluator %s%s%s%s, "
            "unimplemented calls logged (sysctl security.mac.sandbox.unimpl)\n",
-           e ? "NOT registered" : "registered", e, stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
+           e ? "NOT registered" : "registered", e, anx_off ? 0 : stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
            anx_enforce_proc[0] ? " for " : "", anx_enforce_proc,
            anx_enforce_self ? ", enforcing for programs that test their own sandbox (siriactionsd)" : "");
     printf("AnathemaSandbox: exec spawn attribute %s\n", !anx_eval_on ? "ignored (evaluator off)" : anx_spawnattr_on ?
