@@ -66,20 +66,20 @@ if [ "${1:-}" = report ]; then
       echo "== our driver"; ioreg -r -c AnathemaRGE -l -w0 | grep -E '\+-o |"(IOModel|IOLinkSpeed|IOLinkStatus|IOActiveMedium|BSD Name)"' | cut -c1-160
       echo "== Apple's driver"; ioreg -r -c AppleEthernetRL -w0 | head -5 | cut -c1-160
       echo "== loaded"; kmutil showloaded 2>/dev/null | grep -iE 'rge|EthernetRL' | cut -c1-160
-      echo "== lines"; dmesg | grep -E 'AnathemaRGE|rl::' | head -60 | cut -c1-200
+      echo "== lines"; dmesg | grep -oE '(\[[ 0-9.]*\]: )?(AnathemaRGE:|rl::).*' | head -60 | cut -c1-160   # lines of others can run into ours
       echo "== interfaces"; ifconfig -a | grep -E '^[a-z]|ether|inet |media|status'
       echo "== counters"; netstat -ib | grep -E 'Name|en[0-9].*Link'
       echo "== internet"; ping -c 5 -t 10 1.1.1.1 | tail -3
       echo "== boot files"
       if [ -n "$on" ]; then
-          ls -l "$a" | awk '/xkc|boot/ {print $5, $6, $7, $8, $NF}'
+          ls -lT "$a" | awk '/xkc|boot/ {print $5, $6, $7, $8, $9, $NF}'
           if trial; then echo "this start: the new collection"; else
               echo "this start: the usual collection"
               [ ! -f "$a/report.txt" ] || { echo "== the start before this one, as the loader found it in memory"; tail -250 "$a/report.txt" | cut -c1-200; }
           fi
       else echo "$why"; fi
     } 2>&1 | sed -E -e 's/(([0-9a-f]{2}:){3})([0-9a-f]{2}:){2}[0-9a-f]{2}/\1xx:xx:xx/g' \
-        -e 's/(inet |broadcast )([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/\1\2.x.x/g' -e 's#/Users/[^/ ]+#/Users/xx#g' >"$r"
+        -e 's/([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/\1.x.x/g' -e 's/[0-9a-f]{1,4}(:[0-9a-f]{0,4}){4,}/(ipv6)/g' -e 's#/Users/[^/ ]+#/Users/xx#g' >"$r"
     sync; say "wrote $r"; exit 0
 fi
 new=$here/xkc-try.bin
