@@ -33,6 +33,12 @@ bool AnathemaMetalNub::start(IOService *provider)
 	uint32_t metal = 0;
 	// only 1: 2 (a device for every program) is for images whose display path composites with Metal
 	if (!PE_parse_boot_argn("anametal", &metal, sizeof metal) || metal != 1) return false;
+	// built against MacKernelSDK's headers, not this kernel's: with other sizes our fields would lie in the family's
+	if (IOAccelerator::metaClass->getClassSize() != sizeof(IOAccelerator) || IOService::metaClass->getClassSize() != sizeof(IOService)) {
+		IOLog("anathema-mnub: IOAccelerator is 0x%x bytes in this kernel, 0x%x in our headers: not starting\n",
+		      IOAccelerator::metaClass->getClassSize(), (unsigned)sizeof(IOAccelerator));
+		return false;
+	}
 	bool there = false;
 	if (OSIterator *it = getMatchingServices(serviceMatching("AnathemaGA"))) {
 		while (IOService *ga = OSDynamicCast(IOService, it->getNextObject())) there = there || namesPlugin(ga);

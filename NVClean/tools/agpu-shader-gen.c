@@ -3,7 +3,8 @@
  * --engines and the driver's own test (src/nvos/gputest.c) run, with Mesa's compiler for NVIDIA GPUs (NAK, MIT licence).
  * One program for each compute class, because the instruction encoding, the descriptor's layout and the method that
  * starts it differ. Only needed to change the program or to add a class. The words of 0xcec0 in the header are from an
- * older Mesa and have run on a card: this one numbers two registers differently and is otherwise the same.
+ * older Mesa and have run on a card: this one numbers two registers differently and is otherwise the same. Those of 0xc7c0
+ * are from Mesa 41b693e.
  *
  * Built on Linux against a Mesa tree (26.3.2, 959338a) configured with -Dvulkan-drivers=nouveau: compile this file with
  * the flags of src/nouveau/compiler/nak_nir.c and link it against libnak.a and what that needs (libnak_rs, libnir,
@@ -36,6 +37,11 @@ static const struct nv_device_info devs[] = {
       .type = NV_DEVICE_TYPE_DIS, .device_id = 0x2188, .chipset = 0x168, .sm = 75, .gpc_count = 2, .tpc_count = 7,
       .mp_per_tpc = 2, .max_warps_per_mp = 32, .cls_copy = 0xc5b5, .cls_eng3d = 0xc597, .cls_compute = 0xc5c0,
       .max_smem_per_wg_kB = 64, .sm_smem_sizes_kB = { 32, 64 }, .sm_smem_size_count = 2,
+   },
+   {  /* GA107 */
+      .type = NV_DEVICE_TYPE_DIS, .device_id = 0x25a0, .chipset = 0x177, .sm = 86, .gpc_count = 2, .tpc_count = 10,
+      .mp_per_tpc = 2, .max_warps_per_mp = 32, .cls_copy = 0xc7b5, .cls_eng3d = 0xc797, .cls_compute = 0xc7c0,
+      .max_smem_per_wg_kB = 100, .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 }, .sm_smem_size_count = 6,
    },
    {  /* GB206 */
       .type = NV_DEVICE_TYPE_DIS, .device_id = 0x2d04, .chipset = 0x1b6, .sm = 120, .gpc_count = 3, .tpc_count = 18,

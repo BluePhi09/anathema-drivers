@@ -151,7 +151,7 @@ void AnathemaPlatform::startCPUs() {
 
     // then start them one at a time, boot CPU first
     for (UInt32 i = 0; i < ncpus; i++) {
-        IOPlatformDevice *nub = new IOPlatformDevice;
+        IOPlatformDevice *nub = OSTypeAlloc(IOPlatformDevice);  // its constructor is in no KPI set
         AnathemaCPU *cpu = new AnathemaCPU;
         if (!nub || !nub->init() || !cpu || !cpu->init()) panic("AnathemaACPI: no memory for CPUs");
         nub->setName("cpu");

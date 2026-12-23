@@ -1,4 +1,5 @@
 #include "AnathemaHDA.h"
+#include "../shared/dma_low.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
@@ -51,8 +52,7 @@ extern "C" int azalia_comresp(const codec_t *codec, nid_t nid, uint32_t control,
 
 IOBufferMemoryDescriptor *AnathemaHDADevice::allocDMA(UInt32 size, UInt64 *phys)
 {
-	IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0x00000000FFFFF000ULL);
+	IOBufferMemoryDescriptor *m = anaDmaBelow(ANA_DMA_4G, size);
 	if (!m)
 		return nullptr;
 	if (m->prepare() != kIOReturnSuccess) {
@@ -62,6 +62,12 @@ IOBufferMemoryDescriptor *AnathemaHDADevice::allocDMA(UInt32 size, UInt64 *phys)
 	bzero(m->getBytesNoCopy(), size);
 	IOByteCount len = 0;
 	*phys = m->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+	if (!anaDmaIsBelow(ANA_DMA_4G, *phys, size)) {
+		LOG("DMA memory out of the controller's reach: 0x%llx", *phys);
+		m->complete();
+		m->release();
+		return nullptr;
+	}
 	return m;
 }
 

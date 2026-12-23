@@ -46,6 +46,7 @@ unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic con
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge
 // decodes them. Fills the BARs and ids of desc; false (with a log line saying why) when the card must be left alone.
 bool nvc_check_device(IOPCIDevice *pci, nvc_gpu_desc *desc);
+bool nvc_kernel_ok(void);               // the kernel this driver is built for (else a log line, and the card is left alone)
 
 bool gpuclient_init(void);              // gpuclient.cpp, before the GPU's service can be found
 
@@ -84,6 +85,21 @@ private:
     static void progress(void *ctx, const char *stage, int done, int ok);
 };
 
+
+// NVCleanRender: a card without outputs (PCI class 0x0302, the second GPU of most laptops), which the framebuffer
+// NVCleanFB leaves alone because the boot screen is not on it. Only the GPU core: no framebuffer, no console.
+class NVCleanRender : public IOService {
+    OSDeclareDefaultStructors(NVCleanRender)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+private:
+    NVCleanGPU *gpu;
+    static void gpuUp(void *ctx, bool up);
+};
 
 // Called by the kernel during a panic (property IOPlatformPanicAction).
 class NVCleanPanic : public IOService {

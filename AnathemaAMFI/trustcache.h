@@ -55,6 +55,13 @@ int anx_tc_load(struct anx_tc *t, const uint8_t *blob, size_t len);
 #define ANX_TC_SLOT_HEADER 24
 int anx_tc_load_slot(struct anx_tc *t, const uint8_t *slot, size_t size);
 
+/* What build.sh generates (tc_data.c). `size` = that of `slot`, right before it: the loader (trustlist.rs in
+ * crates/anathema-xboot) compares it with the slot's own `room`, so a damaged one is found before the kernel starts. */
+struct anx_tc_room {
+    uint32_t size, zero[3];
+    uint8_t slot[];
+};
+
 /* 1 if `cdhash` (20 bytes) is in the table, else 0 (binary search) */
 int anx_tc_contains(const struct anx_tc *t, const uint8_t *cdhash);
 

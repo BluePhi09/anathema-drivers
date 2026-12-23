@@ -590,9 +590,10 @@ void nvc_check_adapter_done(nvc_dev *d)
 void nvc_console_access(int on)
 {
     nvc_dev *d = nvc_the_dev;
-    if (!on) mk_screen_hold();
+    int screen = !d || !d->desc.headless;       /* a card without outputs: the screen is another card's */
+    if (!on && screen) mk_screen_hold();
     if (d) faults(on ? "RM enables console access" : "RM disabled console access", &d->desc);
-    if (on) mk_screen_release();
+    if (on && screen) mk_screen_release();
 }
 
 /* ---- the BAR1 test ---------------------------------------------------------------------------------------------- */

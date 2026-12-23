@@ -77,6 +77,7 @@
 #define BIT(n) (1u << (n))
 #endif
 #include "alc/if_alcreg.h"
+#include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaALC: " fmt "\n", ##__VA_ARGS__)
 
@@ -1105,8 +1106,7 @@ OSDefineMetaClassAndStructors(AnathemaALC, IOEthernetController)
 bool AnathemaALC::allocDma(DmaBlock &b, size_t bytes) {
     /* below 4 GiB: the rings share one high-address register (alc_check_boundary), and buffers can then never
      * cross a 4 GiB line either */
-    b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000FFFFF000ULL);
+    b.md = anaDmaBelow(ANA_DMA_4G, bytes);
     if (!b.md || b.md->prepare() != kIOReturnSuccess) return false;
     b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
     if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess) return false;
@@ -1116,6 +1116,10 @@ bool AnathemaALC::allocDma(DmaBlock &b, size_t bytes) {
     if (b.cmd->gen64IOVMSegments(&offset, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < bytes) return false;
     b.va = (uint8_t *)b.md->getBytesNoCopy();
     b.pa = seg.fIOVMAddr;
+    if (!anaDmaIsBelow(ANA_DMA_4G, b.pa, bytes)) {
+        LOG("DMA memory out of the chip's reach: 0x%llx", (unsigned long long)b.pa);
+        return false;
+    }
     bzero(b.va, bytes);
     return true;
 }

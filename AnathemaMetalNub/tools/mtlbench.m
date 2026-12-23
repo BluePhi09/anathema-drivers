@@ -49,7 +49,7 @@ static double measure(id<MTLCommandQueue> q, double want, uint32_t n, uint32_t m
 		if (cb.status != MTLCommandBufferStatusCompleted) { bad([NSString stringWithFormat:@"command buffer: %@", cb.error]); return 0; }
 		if (t >= want || n >= max) { *used = n; return t / n; }
 		double f = t > 1e-4 ? want * 1.3 / t : 16;
-		n = (uint32_t)MIN((double)max, n * MAX(1.5, MIN(16, f)));
+		n = MAX(n + 1, (uint32_t)MIN((double)max, n * MAX(1.5, MIN(16, f))));     // 1 * 1.5 is 1 again: it never ended when one repeat took nearly `want`
 	}
 }
 

@@ -87,7 +87,7 @@ void AnathemaPlatform::startEvents() {
     if (gsi >= ioapic->count) { IOLog("AnathemaACPI: SCI on GSI %u, which no I/O APIC has\n", (unsigned)gsi); return; }
     ioapic->flags[gsi] = flags;
 
-    IOPlatformDevice *nub = new IOPlatformDevice;
+    IOPlatformDevice *nub = OSTypeAlloc(IOPlatformDevice);
     uint32_t spec[2] = { gsi, flags };
     OSData *d = OSData::withBytes(spec, sizeof(spec));
     const OSObject *one = d, *name = ioapicName;

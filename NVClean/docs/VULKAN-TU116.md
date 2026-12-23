@@ -9,16 +9,16 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
 |---|---|
 | NVK port: a patch for Mesa `41b693e` with a backend for `AnathemaGPU` | builds for x86_64 macOS from Linux, since 22 December repeatably with `tools/nvk/build.sh` |
 | The same port on a card | RTX 5060 Ti (GB206) in a VM, 19 December, NVClean `326bdddb99c2`: copies, semaphores, fills, sparse, images, a compute shader and a draw passed |
-| **The same port on the GTX 1650 (TU116)** | 22 December, one boot, NVClean `0115a4f4c01d`: **all of these passed** (below) |
+| **The same port on the GTX 1650 (TU116)** | 22 December, one boot each with NVClean `0115a4f4c01d` and `e8c5e9b21160`: **all of these passed** (below) |
 | `probe/nvkprobe` | loads the driver without a loader, makes an instance, lists the GPUs, makes a device |
 | `work/nvkwork` | the parts copy, sync, fill, sparse, image, compute, draw and more, each result read back and checked |
 | `test/nvktest` | NVK on Linux over the user client's real code and the model of RM. Copies and semaphores, no shaders |
 | Turing in NVK | supported by Mesa on Linux, with the same classes RM gives us: 3D C597, compute C5C0, copy C5B5 |
-| NVClean below it, on the GTX 1650 | the driver's own tests passed: channel, semaphores, copies, compute, 3D clear, copies in blocks, two channels, a fault. The user client too, 22 December, one boot: `agpu-smoke` basics, limits and speed; race and fault not run |
+| NVClean below it, on the GTX 1650 | the driver's own tests passed: channel, semaphores, copies, compute, 3D clear, copies in blocks, two channels, a fault. The user client too, 22 December, one boot: `agpu-smoke` basics, limits and speed, and in a second boot also race; fault not run |
 
 ## What is missing
 
-1. ~~The user client on the card.~~ Done on 22 December: basics, limits and speed passed on the GTX 1650. Its `race` and `fault` parts have not run there.
+1. ~~The user client on the card.~~ Done on 22 December: basics, limits and speed passed on the GTX 1650. `race` passed in the next boot, 40 of 40. `fault` has not run there.
 2. ~~NVK's shaders on a Turing card.~~ Done on 22 December. On the model, NVK runs as a Turing card since 22 December (below), but the model runs no shaders. NVK takes other paths on Turing for them:
    a different launch descriptor for compute, other tiling layouts.
 3. ~~A macOS build of NVK that others can repeat.~~ Done on 22 December: `tools/nvk/build.sh` (below).
@@ -36,7 +36,7 @@ makes `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` for x86_64 macOS 13 an
 
 | Needed for macOS | Where it comes from |
 |---|---|
-| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `17e725d6` |
+| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `6ccd8ffe` in destinal's fork (`17e725d6` until 22 December: it stops under Metal, [METAL-TU116.md](METAL-TU116.md)) |
 | C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases |
 | C++ headers | LLVM's, from the same archive, with a configuration of our own |
 | IOKit and CoreFoundation | `tools/nvk/sdk`: own headers with the 19 names the port uses, written from the public documentation |
@@ -108,7 +108,7 @@ newer is needed), and `mesa_clc` and `vtn_bindgen2` have to be built first from 
 
 | Step | Where | Passes when |
 |---|---|---|
-| 1 | GTX 1650, `run-smoke.sh` | all parts say PASS. **basics, limits, speed done, 22 December; race and fault not run** |
+| 1 | GTX 1650, `run-smoke.sh` | all parts say PASS. **basics, limits, speed, race done, 22 December; fault not run** |
 | 2 | Linux, no card: `nvktest` with the model as a Turing card | copies and semaphores right, nothing left over. **Done, 22 December** |
 | 3 | GTX 1650, one boot: `run.sh` (`nvkprobe`, `nvkwork copy`) | both PASS, results on the stick. **Done, 22 December** |
 | 4 | GTX 1650: `run.sh next` (`sync`, `fill`, `sparse`, `image`, `compute`, `draw`) | the picture is the same as lavapipe's. **Passed, 22 December; the picture was checked by the test itself, not against lavapipe** |

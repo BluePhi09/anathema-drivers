@@ -232,6 +232,7 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *phys, NvU32 *w, NvU32
 {
     mk_screen s;
     *phys = 0; *w = *h = *depth = *pitch = 0; *size = 0;
+    if (nvc_the_dev && nvc_the_dev->desc.headless) return;     /* the boot screen is another card's */
     if (!mk_boot_screen(&s)) return;
     if (!NV_IS_CONSOLE_MAPPED(nv, s.base)) {
         mk_log("boot screen at 0x%llx is not at the start of BAR1 (0x%llx): RM is not told about it",
@@ -372,7 +373,9 @@ NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *a, NvU32 *b, NvBo
 NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *a, NvU32 *b) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *nv, NvU32 *a, NvU32 *b) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL nv_acpi_mux_method(nv_state_t *nv, NvU32 *a, NvU32 b, const char *c) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL nv_acpi_get_powersource(NvU32 *a) { return NV_ERR_NOT_SUPPORTED; }
+/* RM asks this at its start, and only on a laptop's card (osinit.c, b_mobile_config_enabled). Without an answer such a card
+ * runs as on battery (seen on an RTX 3050 Ti Laptop). perf.c tells RM when it changes, as NVIDIA's nv-acpi.c does. */
+NV_STATUS NV_API_CALL nv_acpi_get_powersource(NvU32 *a) { *a = nvc_power_asked(); return NV_OK; }
 NvBool NV_API_CALL nv_acpi_is_battery_present(void) { return NV_FALSE; }
 NV_STATUS NV_API_CALL nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 *a, NvU32 b, NvU32 c, NvU32 *d) { return NV_ERR_NOT_SUPPORTED; }
 

@@ -120,7 +120,7 @@ OS layer has almost nothing per family. What it has (`src/nvos/family.c`, `regs.
 
 - **Which card.** Turing by device ID (0x1E00-0x21FF), exactly as before. Any other card in 0x2200-0x2FFF by
   `NV_PMC_BOOT_42` (BAR0 0xA00), read in `nvc_check_device` once BAR0 passed the window checks: architecture 0x1B with
-  implementation 2-7 is Blackwell GB20x; Ampere (0x17, not GA100) and Ada (0x19) only with `nvc_untested=1`.
+  implementation 2-7 is Blackwell GB20x; Ampere GA107 (0x177) has run; other Ampere (0x17, not GA100) and Ada (0x19) only with `nvc_untested=1`.
 - **Which firmware.** RM derives its chip family from the same register (`nv_firmware_get_chip_family`) and asks
   `nv_get_firmware` for it: TU10X/TU11X get `gsp_tu10x` + `ucodes_tu10x`; GB20X (and GA10X, AD10X) get `gsp_ga10x` +
   `ucodes_ga10x`. The family must match the one the card was taken as. Blackwell's images do not fit in the kext

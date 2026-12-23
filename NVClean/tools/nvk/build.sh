@@ -4,7 +4,8 @@
 #
 # Everything fetched is pinned: Mesa and the port by commit, the rest by checksum or version.
 #   Mesa         41b693e0d018 (a git commit names its content, so any mirror will do: MESA_URL)
-#   the port     agent/nvk-darwin 17e725d6, tools/m27/nvk of this repository (patch, nvkprobe, nvkwork): PORT_REF, or PORT for a folder
+#   the port     agent/nvk-darwin 6ccd8ffe, tools/m27/nvk, from destinal's fork (patch, nvkprobe, nvkwork): PORT_REF, or PORT for a folder. Not older: 17e725d6 stops under
+#                Metal at an assertion in nvkmd_va_bind_mem, an image of 2 MiB or more was bound beyond its memory
 #   macOS's C headers and libSystem's list of symbols: Zig 0.17.1, which has them from Apple's open source releases (APSL)
 #   Rust 1.100.1 with its library for x86_64-apple-darwin: rustup, into DIR
 #   cbindgen 0.29.0 (Debian 13's is too old)
@@ -16,7 +17,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); [ $# = 1 ] || { sed -n '2,3p' "$0"; exit 2; }
 mkdir -p "$1"; W=$(cd "$1" && pwd); J=${JOBS:-$(nproc)}; LLVM=${LLVM:-/usr/lib/llvm-19/bin}; export PATH=$W/bin:$PATH:$LLVM
 MESA=41b693e0d018946032c0e8f1d2a17367264eb883; MESA_URL=${MESA_URL:-https://gitlab.freedesktop.org/mesa/mesa.git https://github.com/chaotic-cx/mesa-mirror.git}
-PORT_REF=${PORT_REF:-17e725d6}; RUST=1.100.1; T=x86_64-apple-macos13
+PORT_REF=${PORT_REF:-6ccd8ffe}; PORT_URL=${PORT_URL:-https://github.com/destinal/anathema.git}; RUST=1.100.1; T=x86_64-apple-macos13
 ZIG=https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz; ZIG_SHA=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 CXX_NAMES='__ZSt9terminatev, ___cxa_begin_catch, ___gxx_personality_v0'
 say() { echo "== $*"; }; die() { echo "build.sh: $*" >&2; exit 1; }
@@ -25,7 +26,7 @@ mkdir -p "$W"/{bin,dl,log}
 
 [ -e "$W/port.ok" ] || { say "the port"; rm -rf "$W/port"; mkdir "$W/port"
 	if [ -n "${PORT:-}" ]; then cp -r "$PORT/." "$W/port/"; else
-		git -C "$here" cat-file -e "$PORT_REF^{commit}" 2> /dev/null || git -C "$here" fetch -q origin agent/nvk-darwin
+		git -C "$here" cat-file -e "$PORT_REF^{commit}" 2> /dev/null || git -C "$here" fetch -q "$PORT_URL" agent/nvk-darwin
 		r=$(git -C "$here" rev-parse --show-toplevel); git -C "$r" archive "$PORT_REF" tools/m27/nvk | tar x -C "$W/port" --strip-components=3; fi
 	touch "$W/port.ok"; }
 [ -e "$W/mesa.ok" ] || { say "Mesa $MESA"; rm -rf "$W/mesa"; git init -q "$W/mesa"
