@@ -102,6 +102,7 @@ private:
     uint32_t txUnkicked;   /* frames in the ring the chip has not been told about */
     bool kickPending;
     bool enabled;
+    bool touched;        /* rge_attach has written to the chip */
     bool attached;       /* the chip is set up: power changes before that have nothing to do */
     bool asleep;
     struct rge_lostintr lost;
@@ -113,6 +114,7 @@ private:
     bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
     void freeDma(DmaBlock &b);
     void serve();
+    void quiesce();
     void updateLink();
     void updateStats();
     bool interruptFilter(IOFilterInterruptEventSource *src);
@@ -374,7 +376,9 @@ bool AnathemaRGE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    /* bus mastering stays off until rge_attach has reset the chip: firmware or Windows may have left its receiver on
+     * with ring addresses that now belong to somebody else */
+    pci->setBusMasterEnable(false);
 
     sc.sc_dev.dv_xname = "AnathemaRGE";
     sc.sc_ctx = this;
@@ -419,7 +423,9 @@ bool AnathemaRGE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
 
+    touched = true;
     if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
+    pci->setBusMasterEnable(true);
     attached = true;
     irq->enable();
 
@@ -472,6 +478,19 @@ fail:
     return false;
 }
 
+/* The card must not write to memory after this: receiver and transmitter off, FIFOs drained and the chip reset (rge_stop
+ * waits for both), then bus mastering off, read back so that the write has arrived, and what the card still had on the bus
+ * finished (Transactions Pending in the PCI Express device status). The rings and buffers may go only after it. */
+void AnathemaRGE::quiesce() {
+    if (sc.rge_regs && touched && !asleep) rge_stop(&sc);
+    pci->setBusMasterEnable(false);
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand), st = 0;
+    if (sc.sc_pcie_off)
+        for (int i = 0; i < 100 && cmd != 0xffff && ((st = pci->configRead16(sc.sc_pcie_off + 0x0a)) & 0x20); i++) IOSleep(1);
+    if (cmd != 0xffff && ((cmd & kIOPCICommandBusLead) || (st & 0x20)))
+        LOG("the card is still using the bus (command 0x%04x, status 0x%04x)", cmd, st);
+}
+
 void AnathemaRGE::stop(IOService *provider) {
     if (netif) {
         detachInterface(netif, true);
@@ -479,9 +498,10 @@ void AnathemaRGE::stop(IOService *provider) {
         netif = NULL;
     }
     if (irq) irq->disable();
-    if (sc.rge_regs && attached && !asleep) rge_stop(&sc);
     enabled = attached = false;
-    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    if (timer) timer->cancelTimeout();
+    if (pci) quiesce();
+    if (timer) { workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (irq) { workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (pci) pci->close(this);
@@ -524,7 +544,7 @@ IOReturn AnathemaRGE::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
     if (!attached || asleep == !up) return kIOReturnSuccess;
     if (!up) {
-        rge_stop(&sc);
+        quiesce();
         asleep = true;
         linkSpeed = 0;
         setLinkStatus(kIONetworkLinkValid);
