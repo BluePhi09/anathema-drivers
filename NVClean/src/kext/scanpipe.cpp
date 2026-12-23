@@ -103,14 +103,20 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
     uint32_t rows = f.mdOffset < size ? scan_rows(px, f.h, f.stride, size - f.mdOffset) : 0;
     if (rows > p->h) rows = p->h;
     if (!rows) return false;
-    const bool ten = scan_ten(f.format);
+    const bool ten = scan_ten(f.format), wired = f.md->prepare() == kIOReturnSuccess;
     for (uint32_t y = 0; y < rows;) {
         uint64_t start, len;
         const uint64_t off = f.mdOffset + (uint64_t)y * f.stride;
         const uint32_t n = scan_window(off, px, f.stride, rows - y, max, &start, &len);
         const uint64_t t0 = mk_now_ns();
-        IOMemoryMap *map = f.md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique, start, len);
-        if (!map) return false;
+        // kIOMapPrefault: the pages (wired for it) are entered with the mapping, not one by one by a page fault in the copy
+        const IOOptionBits opt = kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique;
+        IOMemoryMap *map = wired ? f.md->createMappingInTask(kernel_task, 0, opt | kIOMapPrefault, start, len) : nullptr;
+        if (!map) map = f.md->createMappingInTask(kernel_task, 0, opt, start, len);
+        if (!map) {
+            if (wired) f.md->complete();
+            return false;
+        }
         const uint64_t t1 = mk_now_ns();
         const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
         for (uint32_t k = 0; k < n; k++, y++) {
@@ -122,6 +128,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         map->release();
         p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
+    if (wired) f.md->complete();
     for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
     return true;
