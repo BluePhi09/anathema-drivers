@@ -1545,6 +1545,8 @@ qwx_pci_power_up(struct qwx_softc *sc)
 	 */
 	qwx_pci_aspm_disable(sc);
 
+	/* (the system may have set up the message anew, after a sleep) */
+	qwx_pci_alloc_msi(sc);
 	qwx_pci_msi_enable(sc);
 
 	error = qwx_mhi_start(psc);
@@ -3619,6 +3621,10 @@ qwx_card_attach(void *os, volatile void *bar0, size_t bar0_len, uint64_t bar0_ph
 			case 0x1019c0e1:
 			case 0x1019d0e1:
 				printf("%s: this is a QCA2066, whose firmware "
+				    "is not included\n", sc->sc_dev.dv_xname);
+				goto fail;
+			case 0x001e60e1:	/* as ath11k */
+				printf("%s: this is a QCA6698AQ, whose firmware "
 				    "is not included\n", sc->sc_dev.dv_xname);
 				goto fail;
 			default:

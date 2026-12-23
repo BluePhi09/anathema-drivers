@@ -7936,12 +7936,13 @@ qwx_qmi_request_target_cap(struct qwx_softc *sc)
 	if (!strncmp(fw_build_id, QWX_FW_BUILD_ID_MASK, fw_build_id_mask_len))
 		fw_build_id = fw_build_id + fw_build_id_mask_len;
 
-	DPRINTF("%s: chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x\n",
+	/* (what a tester's report must say: the board data is chosen by the first and third) */
+	printf("%s: chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x\n",
 	    sc->sc_dev.dv_xname,
 	    sc->qmi_target.chip_id, sc->qmi_target.chip_family,
 	    sc->qmi_target.board_id, sc->qmi_target.soc_id);
 
-	DPRINTF("%s: fw_version 0x%x fw_build_timestamp %s fw_build_id %s\n",
+	printf("%s: fw_version 0x%x fw_build_timestamp %s fw_build_id %s\n",
 	    sc->sc_dev.dv_xname, sc->qmi_target.fw_version,
 	    sc->qmi_target.fw_build_timestamp, fw_build_id);
 
@@ -8308,8 +8309,9 @@ qwx_core_fetch_bdf(struct qwx_softc *sc, const u_char **boardfw,
 	if (!ret)
 		return 0;
 
-	DPRINTF("%s: failed to fetch board data for %s from %s\n",
-	    sc->sc_dev.dv_xname, boardname, ATH11K_BOARD_API2_FILE);
+	printf("%s: no board data for %s, for the same without a variant, or "
+	    "for %s in %s\n", sc->sc_dev.dv_xname, boardname,
+	    chip_id_boardname, ATH11K_BOARD_API2_FILE);
 	return ret;
 }
 
@@ -25322,6 +25324,10 @@ qwx_scan(struct qwx_softc *sc, int bgscan)
 	qwx_wmi_start_scan_init(sc, arg);
 	arg->vdev_id = arvif->vdev_id;
 	arg->scan_id = ATH11K_SCAN_ID;
+
+	/* (as ath11k: others' probe requests are not for us) */
+	if (sc->hw_params.single_pdev_only)
+		arg->scan_f_filter_prb_req = 1;
 
 	/* (no name asked for, but not a passive scan: one empty name, which
 	 * makes the firmware send wildcard probe requests) */
