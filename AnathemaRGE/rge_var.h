@@ -146,9 +146,14 @@ struct rge_lostintr {
 	uint32_t	seen;		/* interrupts handled */
 	uint32_t	last;		/* seen at the last check */
 	uint32_t	missed;		/* checks in a row that found work nobody signalled */
+	uint32_t	lossy;		/* the same, not in a row: RGE_LOSTINTR_COST each, less one per good check */
 };
 #define RGE_LOSTINTR_MAX	3
-static inline int rge_polling(const struct rge_lostintr *l) { return l->missed >= RGE_LOSTINTR_MAX; }
+#define RGE_LOSTINTR_COST	16
+#define RGE_LOSTINTR_LOSSY	64
+static inline int rge_polling(const struct rge_lostintr *l) {
+	return l->missed >= RGE_LOSTINTR_MAX || l->lossy >= RGE_LOSTINTR_LOSSY;
+}
 
 static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
 	return sc->rge_rx_page_pa[i / 2] + (uint64_t)(i & 1) * RGE_BUF_SIZE;

@@ -193,7 +193,7 @@ int main() {
 		CHECK(!rge_txeof(&sc));
 
 		/* interrupts that never arrive */
-		struct rge_lostintr l = {0, 0, 0};
+		struct rge_lostintr l = {0, 0, 0, 0};
 		uint32_t st, all = 0xffffffff, zero = 0;
 		memcpy(R + RGE_IMR, &sc.rge_intrs, 4); memcpy(R + RGE_ISR, &zero, 4);
 		CHECK(!rge_lost_intr(&sc, &l) && !rge_polling(&l));		/* an idle link */
@@ -208,6 +208,16 @@ int main() {
 		CHECK(rge_polling(&l));
 		memcpy(R + RGE_ISR, &all, 4);
 		CHECK(!rge_lost_intr(&sc, &l));				/* the card is gone */
+
+		/* only some get lost: a good second after every loss must not hide it; a loss now and then is not worth polling */
+		memcpy(R + RGE_ISR, &st, 4); l = {0, 0, 0, 0};
+		for (int i = 0; i < 8; i++) { rge_lost_intr(&sc, &l); l.seen++; rge_lost_intr(&sc, &l); }
+		CHECK(rge_polling(&l) && l.missed == 0);
+		for (int i = 0; i < 1000; i++) { l.seen++; rge_lost_intr(&sc, &l); }
+		CHECK(rge_polling(&l));					/* stays: polling itself makes the checks good */
+		l = {0, 0, 0, 0};
+		for (int i = 0; i < 20; i++) { rge_lost_intr(&sc, &l); for (int k = 0; k < RGE_LOSTINTR_COST; k++) { l.seen++; rge_lost_intr(&sc, &l); } }
+		CHECK(!rge_polling(&l));
 
 		/* interrupts: all ones is a card that is gone, not a system error to reset it for; a link change is passed on */
 		macwrites = 0; memcpy(R + RGE_ISR, &all, 4);

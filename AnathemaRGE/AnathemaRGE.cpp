@@ -106,6 +106,7 @@ private:
     bool attached;       /* the chip is set up: power changes before that have nothing to do */
     bool asleep;
     struct rge_lostintr lost;
+    bool lossyLogged;
     uint32_t pollTicks;
     int linkSpeed;
     int linkFdx;
@@ -308,6 +309,11 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
                 (sc.rge_flags & RGE_FLAG_MSI) ? "MSI" : "interrupt");
             lost.missed++;
         }
+    }
+    if (rge_polling(&lost) && !lossyLogged && lost.missed < RGE_LOSTINTR_MAX) {
+        lossyLogged = true;
+        LOG("some %s get lost, also looking at the chip every 10 ms (please report this board)",
+            (sc.rge_flags & RGE_FLAG_MSI) ? "MSIs" : "interrupts");
     }
     if (rge_polling(&lost) && ++pollTicks % 100 != 0) {
         src->setTimeoutMS(10);

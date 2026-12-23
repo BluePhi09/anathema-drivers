@@ -1384,7 +1384,9 @@ rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), voi
 
 /*
  * Called by the timer: the chip has unmasked work pending, the filter did not mask it, and no interrupt was handled
- * since the last check. One such check can be an interrupt on its way; RGE_LOSTINTR_MAX in a row are not.
+ * since the last check. One such check can be an interrupt on its way; RGE_LOSTINTR_MAX in a row are not. When only some
+ * get lost, the next frame's interrupt ends the row, but every loss holds the card up for a second or two: lossy
+ * counts those too, forgets one in RGE_LOSTINTR_COST good checks, and stays once it has reached RGE_LOSTINTR_LOSSY.
  */
 int
 rge_lost_intr(struct rge_softc *sc, struct rge_lostintr *l)
@@ -1393,14 +1395,19 @@ rge_lost_intr(struct rge_softc *sc, struct rge_lostintr *l)
 	int quiet = l->seen == l->last;
 
 	l->last = l->seen;
-	if (!quiet) {
+	if (!quiet)
 		l->missed = 0;
+	if (!quiet || status == 0xffffffff || !(status & mask)) {
+		if (l->lossy > 0 && l->lossy < RGE_LOSTINTR_LOSSY)
+			l->lossy--;
 		return (0);
 	}
-	if (status == 0xffffffff || !(status & mask))
-		return (0);
 	if (l->missed < RGE_LOSTINTR_MAX)
 		l->missed++;
+	if (l->lossy < RGE_LOSTINTR_LOSSY)
+		l->lossy += RGE_LOSTINTR_COST;
+	if (l->lossy > RGE_LOSTINTR_LOSSY)
+		l->lossy = RGE_LOSTINTR_LOSSY;
 	return (1);
 }
 
