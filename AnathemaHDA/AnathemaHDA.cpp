@@ -408,7 +408,8 @@ void AnathemaHDADevice::setUpRouting()
 		const widget_t *w = &codec.w[pin];
 		if (nInputs >= ANA_HDA_INPUTS || azalia_codec_fnode(&codec, pin, adc, 0) < 0)
 			return;
-		bool mic = w->d.pin.device == CORB_CD_MICIN, front = CORB_CD_LOC_GEO(w->d.pin.config) == CORB_CD_FRONT;
+		int side = CORB_CD_LOC_GEO(w->d.pin.config);
+		bool mic = w->d.pin.device == CORB_CD_MICIN;
 		Input &in = inputs[nInputs];
 		in.pin = pin;
 		in.gain = COP_AMPCAP_OFFSET(adcCaps);
@@ -418,13 +419,13 @@ void AnathemaHDADevice::setUpRouting()
 		} else if (!mic) {
 			in.code = kIOAudioSelectorControlSelectionValueLine;
 			in.name = "Line In";
-		} else if (!front && !rearMic) {
+		} else if (side == CORB_CD_REAR && !rearMic) {
 			in.code = kIOAudioSelectorControlSelectionValueExternalMicrophone;
 			in.name = "Microphone (rear)";
 			rearMic = true;
 		} else {
 			in.code = kIOAudioSelectorControlSelectionValueExternalMicrophone;
-			in.name = front ? "Microphone (front)" : "Microphone";
+			in.name = side == CORB_CD_FRONT ? "Microphone (front)" : "Microphone";
 		}
 		LOG("input pin %02x (%s, %08x): %s", pin, w->name, w->d.pin.config, in.name);
 		nInputs++;
@@ -599,6 +600,15 @@ bool AnathemaHDADevice::headphonesIn()
 	return false;
 }
 
+// a laptop: nothing but its own speakers to play besides the headphones
+bool AnathemaHDADevice::onlySpeakers() const
+{
+	for (int i = 0; i < nMain; i++)
+		if (codec.w[mainPins[i]].d.pin.device != CORB_CD_SPEAKER)
+			return false;
+	return nMain > 0;
+}
+
 void AnathemaHDADevice::jacksChanged(bool first)
 {
 	static const char *const in[] = { "out", "in" };
@@ -606,7 +616,7 @@ void AnathemaHDADevice::jacksChanged(bool first)
 
 	if (first || want != useHP) {
 		if (nHP)
-			LOG("headphones %s: the %s", in[hp], want ? "headphones play" : "line outs play");
+			LOG("headphones %s: the %s", in[hp], want ? "headphones play" : onlySpeakers() ? "speakers play" : "line outs play");
 		// silent in between, and at the other one's own volume before it is heard
 		bool m = muted;
 		muted = true;
@@ -720,7 +730,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		publish(kAnaHDAInput, i);
 	if (codec.dacs.ngroups > 1)
 		publish(kAnaHDADigital, 0);
-	LOG("ready: %d line outs, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
+	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
 	return true;
 }
 
@@ -772,12 +782,12 @@ const char *AnathemaHDAEngine::name() const
 UInt32 AnathemaHDAEngine::sourceCode() const
 {
 	return input() ? hda->inputs[jack].code : hda->useHP ? kIOAudioSelectorControlSelectionValueHeadphones :
-	       kIOAudioSelectorControlSelectionValueLine;
+	       hda->onlySpeakers() ? kIOAudioSelectorControlSelectionValueInternalSpeaker : kIOAudioSelectorControlSelectionValueLine;
 }
 
 const char *AnathemaHDAEngine::sourceName() const
 {
-	return kind != kAnaHDAOutput ? name() : hda->useHP ? "Headphones" : "Line Out";
+	return kind != kAnaHDAOutput ? name() : hda->useHP ? "Headphones" : hda->onlySpeakers() ? "Internal Speakers" : "Line Out";
 }
 
 // every rate and size all converters of the group have: stereo, and 5.1 where there are the jacks for it
