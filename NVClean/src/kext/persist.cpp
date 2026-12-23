@@ -761,58 +761,116 @@ void persist_result(const char *r)
 
 // ---- nvclean.accel: whether the desktop may be drawn on the card (accelstate.h) ---------------------------------------
 // Text of a fixed size in one sector, on the drive before anything is tried. The companion app reads it for its message.
+// One thread writes it as long as the system runs: a failure may come hours after persist_close, and on WindowServer's own
+// thread, whose user may not write there.
 static const char kAccelPath[] = "/private/var/db/nvclean.accel";
 static const unsigned kAccelSize = 512;
-static AccelRecord accel;               // under lock
+static IOLock *accelLock;
+static AccelRecord accel;               // under accelLock, as the rest here
+static char accelWhy[160];
+static uint32_t accelAsked, accelDone;
+static bool accelKept;
 
-static bool accelWrite(const char *why)
+static int accelFile(vfs_context_t c, char *t, bool write)
 {
-    char *t = (char *)IOMallocZero(kAccelSize);
-    RecFile f = {};
-    bool ok = false;
-    if (t && ctx && !openFile(&f, kAccelPath, O_CREAT)) {
-        snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\nstate %s\nbad %u\nwhy %s\n", NVC_BUILD_ID, kAccelName[accel.state],
-                 accel.bad, why && *why ? why : "-");
-        for (size_t n = strlen(t); n < kAccelSize; n++) t[n] = '\n';
-        ok = !writeAt(&f, "acceleration record", t, kAccelSize, 0);
-        flushFile(&f);
-        closeFile(&f);
+    vnode_t v = nullptr;
+    int e = vnode_open(kAccelPath, O_CREAT | FREAD | FWRITE, 0644, 0, &v, c);
+    if (e) return e;
+    uio_t u = vnode_isreg(v) ? uio_create(1, 0, UIO_SYSSPACE, write ? UIO_WRITE : UIO_READ) : nullptr;
+    if (!u) {
+        e = EINVAL;
+    } else {
+        uio_addiov(u, CAST_USER_ADDR_T(t), kAccelSize);
+        e = write ? VNOP_WRITE(v, u, IO_SYNC, c) : VNOP_READ(v, u, 0, c);
+        if (write && !e && uio_resid(u)) e = ENOSPC;
+        uio_free(u);
+        if (write && !e) VNOP_IOCTL(v, F_FULLFSYNC, nullptr, 0, c);
     }
-    if (t) IOFree(t, kAccelSize);
-    return ok;
+    vnode_close(v, FREAD | FWRITE, c);
+    return e;
 }
 
-// After persist_open, before the card is touched.
+static void accelKeeper(void *)
+{
+    vfs_context_t c = vfs_context_create(nullptr);
+    char *t = (char *)IOMallocZero(kAccelSize);
+    IOLockLock(accelLock);
+    for (;;) {
+        while (accelAsked == accelDone) IOLockSleep(accelLock, &accelAsked, THREAD_UNINT);
+        const uint32_t n = accelAsked;
+        int e = ENOMEM;
+        if (c && t) {
+            memset(t, '\n', kAccelSize);
+            const int len = snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\nstate %s\nbad %u\nwhy %s\n", NVC_BUILD_ID,
+                                     kAccelName[accel.state], accel.bad, accelWhy[0] ? accelWhy : "-");
+            if (len > 0 && len < (int)kAccelSize) t[len] = '\n';
+            IOLockUnlock(accelLock);
+            e = accelFile(c, t, true);
+            IOLockLock(accelLock);
+        }
+        if (e) mk_log("acceleration record: write failed (%d)", e);
+        accelKept = !e;
+        accelDone = n;
+        IOLockWakeup(accelLock, &accelDone, false);
+    }
+}
+
+// accelLock held. Written when it returns true; a disk that takes longer than five seconds is not waited for.
+static bool accelKeep(const char *why)
+{
+    AbsoluteTime until;
+    strlcpy(accelWhy, why ? why : "", sizeof(accelWhy));
+    const uint32_t mine = ++accelAsked;
+    IOLockWakeup(accelLock, &accelAsked, false);
+    clock_interval_to_deadline(5, NSEC_PER_SEC, &until);
+    while ((int32_t)(accelDone - mine) < 0)
+        if (IOLockSleepDeadline(accelLock, &accelDone, until, THREAD_UNINT) == THREAD_TIMED_OUT) return false;
+    return accelKept;
+}
+
+// On the start-up thread after persist_open, before the card is touched.
 int persist_accel_start(bool force, char *why, size_t size)
 {
-    char *t = (char *)IOMallocZero(kAccelSize + 1), b[32] = {}, st[16] = {}, bad[8] = {};
-    if (!lock || !t) { if (t) IOFree(t, kAccelSize + 1); return kAccelNoRecord; }
-    lockRec();
-    RecFile f = {};
-    if (ctx && !openFile(&f, kAccelPath, O_CREAT)) { readFile(&f, t, kAccelSize); closeFile(&f); }
+    char b[32] = {}, st[16] = {}, bad[8] = {};
+    if (!ctx || accelLock) return kAccelNoRecord;       // no Data volume to write to; a second card has no record of its own
+    char *t = (char *)IOMallocZero(kAccelSize + 1);
+    if (!t || !(accelLock = IOLockAlloc()) || mk_thread_start(accelKeeper, nullptr)) {
+        if (t) IOFree(t, kAccelSize + 1);
+        return kAccelNoRecord;
+    }
+    accelFile(ctx, t, false);
     field(t, "build", b, sizeof(b));
     field(t, "state", st, sizeof(st));
     field(t, "bad", bad, sizeof(bad));
     field(t, "why", why, size);
+    IOFree(t, kAccelSize + 1);
+    IOLockLock(accelLock);
     accel.state = accelStateOf(st);
     accel.bad = bad[0] >= '0' && bad[0] <= '9' ? (uint32_t)(bad[0] - '0') : 0;
     const bool hung = accel.state == kAccelTrying;
     const bool use = accelAtStart(accel, !strcmp(b, NVC_BUILD_ID), force);
     if (!use && hung) strlcpy(why, "the last start stopped before the desktop had run for a while", size);
-    const bool kept = accelWrite(use ? "" : why);
+    const bool kept = accelKeep(use ? "" : why);
     const int rc = !kept ? kAccelNoRecord : use ? kAccelUse : accel.state == kAccelOff ? kAccelStaysOff : kAccelRests;
-    unlockRec();
-    IOFree(t, kAccelSize + 1);
+    IOLockUnlock(accelLock);
     return rc;
 }
 
 void persist_accel_result(bool good, const char *why)
 {
-    if (!lock) return;
-    lockRec();
+    if (!accelLock) return;
+    IOLockLock(accelLock);
     if (good) accelGood(accel); else accelFailed(accel);
-    accelWrite(why);
-    unlockRec();
+    accelKeep(why);
+    IOLockUnlock(accelLock);
+}
+
+void persist_accel_server(bool there)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    if (accelServerThere(accel, there)) accelKeep("");
+    IOLockUnlock(accelLock);
 }
 
 void persist_close(void)
@@ -832,9 +890,9 @@ void persist_close(void)
         writeLocked(false, false);
         closeFile(&hist);
         closeFile(&state);
-        if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }      // under the lock: accelWrite looks at it
         unlockRec();
     }
+    if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }
 }
 
 // ---- the GPU test's file (src/nvos/gputest.c) -------------------------------------------------------------------

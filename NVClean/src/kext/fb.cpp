@@ -39,7 +39,9 @@ static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27
 
 enum { kBootMode = 1, kNativeMode = 2 };
 static volatile bool desktopOffered;     // offerPipe, until accelOff
+static bool desktopCard;                 // offerPipe, for the whole start
 int mk_desktop_offered(void) { return desktopOffered; }
+bool nvc_desktop_card(void) { return desktopCard; }
 static IOPCIDevice *desktopPci;         // retained for good: a connection may ask at any time
 extern "C" int nvc_fw_needs_files(int family);
 extern "C" int nvc_fw_preload(int family);
@@ -66,8 +68,9 @@ class NVCleanFB : public IOFramebuffer {
         bool forced;                    // asked for by hand: nvc_accel=1 or nvc_pipe=1
         volatile UInt32 accelIsOff;     // taken back in this start (accelOff)
         volatile bool stopped;
-        int serverPid;                  // WindowServer's, and when it opened the display (accelWatch)
-        volatile uint64_t serverAt;
+        int serverPid;                  // the last WindowServer's, and when it opened the display
+        uint64_t serverAt;
+        volatile uint64_t serverHere;   // the same time while it has the display, 0 when it is gone (accelWatch)
         uint32_t shortLives, pipesAtOpen;
         bool offered;                   // the accelerator has been asked for (offerCard)
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
@@ -108,6 +111,7 @@ public:
 
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
     IOReturn enableController() override;
+    void close() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -239,7 +243,7 @@ bool NVCleanFB::start(IOService *provider)
                    s->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", s->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     persist_init(this);
-    desktopOffered = s->offerPipe;
+    desktopOffered = desktopCard = s->offerPipe;
     if (s->offerPipe) nameAccelerator();
 
     // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
@@ -490,8 +494,17 @@ void NVCleanFB::serverOpens()
         accelOff("WindowServer ended twice within seconds", true);
     s->pipesAtOpen = pipeOpens();
     s->serverPid = pid;
-    __sync_synchronize();
     s->serverAt = now;
+    __sync_synchronize();
+    s->serverHere = now;
+    if (!s->accelIsOff && !s->forced) persist_accel_server(true);
+}
+
+// IOFramebuffer's: WindowServer's connection is closed, by itself or because it ended.
+void NVCleanFB::close()
+{
+    if (s) s->serverHere = 0;       // the watch writes it down: the caller may be a program that is being taken down
+    IOFramebuffer::close();
 }
 
 // Its own thread, from the lit display on.
@@ -500,9 +513,9 @@ void NVCleanFB::accelWatch(void *ctx)
     NVCleanFB *fb = (NVCleanFB *)ctx;
     State *s = fb->s;
     uint64_t seen = 0, base = 0, waits = 0, first = 0;
-    bool good = false;
+    bool good = false, here = false, unused = false;
     while (!s->stopped && !s->accelIsOff) {
-        IOSleep(1000);
+        IOSleep(good ? 1000 : 200);
         if (s->pci->getProperty("AnathemaMetalOff")) {  // the gate, or AnathemaGA without a Metal layer on the disk
             char why[128] = {};
             OSObject *p = s->pci->copyProperty("AnathemaMetalOffWhy");
@@ -511,8 +524,13 @@ void NVCleanFB::accelWatch(void *ctx)
             fb->accelOff(why[0] ? why : "no Metal layer or no Vulkan driver for the card is installed", why[0] != 0);
             break;
         }
-        const uint64_t at = s->serverAt, now = mk_now_ns(), frames = scan_shown(s->pipe);
-        if (!at) continue;
+        const uint64_t at = s->serverHere, now = mk_now_ns(), frames = scan_shown(s->pipe);
+        if (!at) {
+            if (here && !s->forced) persist_accel_server(false);
+            here = false;
+            continue;
+        }
+        here = true;
         if (at != seen) { seen = at; base = frames; waits = first = 0; }
         if (frames != base) {
             if (!first) first = now;
@@ -529,6 +547,11 @@ void NVCleanFB::accelWatch(void *ctx)
             char name[MAXCOMLEN + 1] = {};
             proc_name(pid, name, sizeof(name));
             if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // launchd starts another, which finds a plain display
+        } else if (!unused && !good && now - at >= kAccelNoPipeNs) {
+            unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
+            if (!s->forced) persist_accel_server(false);
+            mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "
+                   "com.apple.CoreDisplay.plist decide that)");
         }
     }
     fb->release();
@@ -683,6 +706,7 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
     }
     if (s && s->offerPipe && type == kIOFBServerConnectType) serverOpens();
     const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
+    if (s && rc != kIOReturnSuccess && type == kIOFBServerConnectType) s->serverHere = 0;
     if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) scan_server(task);
     return rc;
 }

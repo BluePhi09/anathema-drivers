@@ -30,8 +30,26 @@ int main()
     r = { kAccelTrying, 0 };
     CHECK(!accelAtStart(r, true, false) && accelAtStart(r, true, false)); accelFailed(r);
     CHECK(r.state == kAccelOff);
-    accelGood(r); accelFailed(r);
-    CHECK(r.state == kAccelFailed && r.bad == 1);                   // late in a good start
+    // late in a good start: counted, and the second such start in a row is the last
+    r = { kAccelNew, 0 };
+    CHECK(accelAtStart(r, true, false)); accelGood(r); accelFailed(r);
+    CHECK(r.state == kAccelFailed && r.bad == 1);
+    CHECK(accelAtStart(r, true, false)); accelGood(r); accelFailed(r);
+    CHECK(r.state == kAccelOff && !accelAtStart(r, true, false));
+    // shut down in order before it was good: no verdict, and what was counted before stays
+    r = { kAccelNew, 0 };
+    for (int i = 0; i < 5; i++) CHECK(accelAtStart(r, true, false) && accelServerThere(r, false) && r.bad == 0);
+    r = { kAccelFailed, 1 };
+    CHECK(accelAtStart(r, true, false) && accelServerThere(r, false) && r.bad == 1);
+    // WindowServer came back, and then the machine stopped
+    CHECK(accelAtStart(r, true, false) && accelServerThere(r, false) && accelServerThere(r, true) && !accelAtStart(r, true, false));
+    CHECK(r.state == kAccelOff);
+    for (int st = 0; st < kAccelStates; st++) {                     // it never touches a verdict
+        AccelRecord x = { (AccelState)st, 1 };
+        CHECK(accelServerThere(x, false) == (st == kAccelTrying) && x.bad == 1);
+        x = { (AccelState)st, 1 };
+        CHECK(accelServerThere(x, true) == (st == kAccelEnded) && x.bad == 1);
+    }
     // whatever happens, no more than two bad starts between two good ones with the same build
     srand(1);
     for (int run = 0; run < 100000; run++) {
