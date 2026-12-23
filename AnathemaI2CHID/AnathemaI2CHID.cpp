@@ -442,7 +442,7 @@ class AnathemaI2CHID : public IOService {
             OSString *hid = root ? OSDynamicCast(OSString, root->getProperty("_HID")) : nullptr;
             if (hid && (hid->isEqualTo("PNP0A08") || hid->isEqualTo("PNP0A03"))) {
                 // 11th gen Intel and later have _ADR as a method. An HP with Raptor Lake had no such property on the
-                // node (found by Knaphixis), so it is asked for then
+                // node (found by Knaphixis), so it is asked for then. In QEMU the platform driver sets it from a method too
                 OSObject *o = e->getProperty("_ADR") ? nullptr : evaluate(e, "_ADR");
                 OSNumber *adr = OSDynamicCast(OSNumber, o ? o : e->getProperty("_ADR"));
                 if (adr && adr->unsigned64BitValue() == address) { e->retain(); found = e; }
