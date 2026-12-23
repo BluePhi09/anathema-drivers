@@ -13,6 +13,8 @@
 
 nvc_dev *nvc_the_dev;
 static int rm_ready;
+static mk_mutex *irq_lock;      /* held while RM handles an interrupt; irq_on and the device change under it */
+static int irq_on;
 static int adapter_entered;     /* rm_init_adapter was called: RM may have changed how BAR1 reaches VRAM */
 static nvc_progress_fn *progress;
 static void *progress_ctx;
@@ -352,7 +354,11 @@ static int mock_gpu_start(const nvc_gpu_desc *desc, NvU64 t0)
     d->nv.os_state = d;
     mk_trace_pin("nvc_mock=1: none of NVIDIA's code runs; NVClean's own BAR1 test and display start only (test hook)");
     mk_console("nvclean: nvc_mock=1: test hook, the NVIDIA resource manager is not started");
-    mk_screen_hold();
+    if (mk_screen_hold()) {     /* as in nvc_gpu_start */
+        mk_trace_pin_error("the framebuffer is open already, so WindowServer may be drawing: the card is left alone");
+        nvc_gpu_stop();
+        return -1;
+    }
     guard_arm(desc);
     nvc_check_before_start(d);
     adapter_entered = 1;
@@ -390,6 +396,11 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     NvU64 t0 = mk_now_ns();
     int held = 0;
 
+    if (!irq_lock) {
+        mk_mutex *m = mk_mutex_alloc();
+        if (!m) return -1;
+        __atomic_store_n(&irq_lock, m, __ATOMIC_RELEASE);
+    }
     progress = cb; progress_ctx = ctx;
     if (!desc->bars_ok) { mk_trace_error("nvc_gpu_start: BARs not usable, refused"); return -1; }
     if (!nvc_regs_for(desc->family)) { mk_trace_error("nvc_gpu_start: card family %d unknown, refused", desc->family); return -1; }
@@ -464,6 +475,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     }
     if (!timed("RM private state", rm_init_private_state, nv)) goto fail;
     d->private_state = 1;
+    mk_mutex_lock(irq_lock); irq_on = 1; mk_mutex_unlock(irq_lock);
     /* NVIDIA's probe does this right after the private state. Among other things it creates the dynamic-power mutex,
      * which RM takes without a check when the card drives the console: the modesetting core's first VT-switch control
      * (0x801e01) is the first call to get there (RmUpdateGc6ConsoleRefCount), and without this it locks a NULL mutex. */
@@ -493,7 +505,11 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     /* Nothing draws through BAR1 from here until the new surface is lit and the console points at it, or BAR1 is back
      * in physical mode. RM asks for a quiet console only around its own call (os_disable_console_access), but after it
      * BAR1 offset 0 is video memory 0x10000, not the 0 the card shows. */
-    mk_screen_hold();
+    if (mk_screen_hold()) {
+        mk_trace_pin_error("the framebuffer is open already, so WindowServer may be drawing: the card is left alone");
+        mk_console("nvclean: the display was opened before the card could start; keeping the boot screen");
+        goto fail;
+    }
     held = 1;
     guard_arm(desc);
     nvc_check_before_start(d);
@@ -536,6 +552,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 fail:
     if (adapter_entered) nvc_card_gone(desc);
     nvc_gpu_stop();
+    if (adapter_entered) mk_trace_pin("stack: GPU init and its undoing left at least %u bytes never used", mk_stack_low());
     if (adapter_entered) restore_bar1(desc);
     if (held) undo_screen(desc, adapter_entered);
     else if (adapter_entered && !nvc_start_late() && !nvc_card_gone(desc)) clear_screen();
@@ -546,14 +563,38 @@ fail:
     return -1;
 }
 
+/* Nothing of ours calls into RM for this GPU any more: no interrupt (one being handled is waited for), no work item.
+ * Linux does both between rm_disable_adapter and rm_shutdown_adapter (nv_shutdown_adapter). */
+static void quiet(nvc_dev *d)
+{
+    struct os_work_queue *q = d->queue;
+    mk_mutex_lock(irq_lock);
+    irq_on = 0;
+    mk_mutex_unlock(irq_lock);
+    d->nv.queue = d->queue = NULL;
+    if (q) nvc_work_queue_destroy(q);       /* runs what is queued first */
+}
+
+/* The once-a-second timer arms itself again: the first wait lets a callback finish, the second takes back what it armed. */
+static void rc_timer_end(nvc_dev *d)
+{
+    nv_stop_rc_timer(&d->nv);
+    if (!d->rc_timer) return;
+    mk_timer_cancel_wait(d->rc_timer);
+    mk_timer_cancel_wait(d->rc_timer);
+}
+
 void nvc_gpu_stop(void)
 {
     nvc_dev *d = nvc_the_dev;
     if (!d) return;
-    if (d->rc_running) nv_stop_rc_timer(&d->nv);
+    rc_timer_end(d);
     if (d->started) {
         nvc_stage("GPU stop");
         rm_disable_adapter(NULL, &d->nv);
+    }
+    quiet(d);
+    if (d->started) {
         rm_shutdown_adapter(NULL, &d->nv);
         d->started = 0;
         d->nv.flags &= ~NV_FLAG_INITIALIZED;
@@ -561,22 +602,43 @@ void nvc_gpu_stop(void)
     if (d->dynamic_power) { rm_cleanup_dynamic_power_management(NULL, &d->nv); d->dynamic_power = 0; }
     if (d->private_state) { rm_free_private_state(NULL, &d->nv); d->private_state = 0; }
     if (d->event_locks) { rm_destroy_event_locks(NULL, &d->nv); d->event_locks = 0; }
-    if (d->queue) { os_flush_work_queue(d->queue, NV_TRUE); nvc_work_queue_destroy(d->queue); d->queue = NULL; }
+    rc_timer_end(d);                        /* RM may have started it again meanwhile */
     if (d->rc_timer) { mk_timer_free(d->rc_timer); d->rc_timer = NULL; }
+    os_flush_work_queue(nvc_global_queue, NV_TRUE);     /* where items went after quiet() */
     nvc_the_dev = NULL;
     mk_free(d, sizeof(*d));
     /* rm_init_rm stays: RM's global state is kept for a later start, as Linux keeps it while the module is loaded */
 }
 
 /* The kext's interrupt thread: RM's top half, then its locked bottom half when it asks for one. */
+static void handle_irq(void *ours)
+{
+    NvU32 need_bh = 0;
+    if (!rm_isr(NULL, &nvc_the_dev->nv, &need_bh)) return;
+    *(int *)ours = 1;
+    if (need_bh) rm_isr_bh(NULL, &nvc_the_dev->nv);
+}
+
 int nvc_gpu_interrupt(void)
 {
-    nvc_dev *d = nvc_the_dev;
-    NvU32 need_bh = 0;
-    if (!d || !d->private_state) return 0;
-    if (!rm_isr(NULL, &d->nv, &need_bh)) return 0;
-    if (need_bh) rm_isr_bh(NULL, &d->nv);
-    return 1;
+    mk_mutex *l = __atomic_load_n(&irq_lock, __ATOMIC_ACQUIRE);
+    int ours = 0;
+    if (!l) return 0;
+    mk_mutex_lock(l);
+    if (irq_on && nvc_the_dev) mk_stack_run(MK_STACK_IRQ, handle_irq, &ours);
+    mk_mutex_unlock(l);
+    return ours;
+}
+
+/* How close each kind of thread came to the end of its 16 KiB stack. 0 of 0 calls: it never ran. */
+void nvc_stack_report(const char *when)
+{
+    NvU32 n[MK_STACK_KINDS], least[MK_STACK_KINDS];
+    int i;
+    for (i = 0; i < MK_STACK_KINDS; i++) least[i] = mk_stack_least(i, &n[i]);
+    mk_trace_pin("stack %s, least bytes never used: interrupts %u of %u calls, work items %u of %u, timers %u of %u", when,
+                 least[MK_STACK_IRQ], n[MK_STACK_IRQ], least[MK_STACK_WORK], n[MK_STACK_WORK], least[MK_STACK_TIMER],
+                 n[MK_STACK_TIMER]);
 }
 
 /* ---- what the modesetting core asks of the RM side (Linux: nvidia_get_rm_ops) ---------------------------------- */

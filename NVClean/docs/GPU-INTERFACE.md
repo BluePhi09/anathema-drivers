@@ -318,14 +318,17 @@ wait-submitted (`src/kext/gpusync.cpp`, driver-neutral), RM backend (`src/nvos/a
 VA space, VRAM and system-memory BOs, CPU maps of system memory, VM_BIND incl. sparse, GR channels with engine objects, EXEC with a
 kernel completion release, doorbell.
 - **Families** (`family.c`, checked by `tools/hostcheck.c`): Turing (TURING_CHANNEL_GPFIFO_A 0xc46f, doorbell BAR0
-  0xBB0090, 64-bit release; **never run on a card**) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
+  0xBB0090, 64-bit release; one boot on a GTX 1650) and Blackwell GB20x (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, doorbell BAR0 0xBB0090, 32-bit release
   widened by the kernel because clca6f.h publishes only the 32-bit payload). Engine classes come from RM's class list
   (GB20x: BLACKWELL_B 0xce97, BLACKWELL_COMPUTE_B 0xcec0, BLACKWELL_DMA_COPY_B 0xcab5, FERMI_TWOD_A). Ampere/Ada:
   no user channels yet (EXEC bit clear). Blackwell's USERD has no GP_GET: how far the ring was read follows
   from completions. Host NON_STALL_INTERRUPT at 0x20, as nvidia-push uses it on Blackwell; seen on GB206.
-- **Turing's channels have never run.** Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
+- **Turing's channels have run in one boot** (TU116, build a5ccea33a663, `nvc_gputest=1`: semaphore, copies, compute), and through the user client in another (build 0115a4f4c01d, `agpu-smoke` basics, limits, speed). Their doorbell (RM rings 0xBB0090 there too, `gpuGetRegBaseOffset_TU102`), `snoop` and
   `ce_partner` follow the rules GB206 confirmed; `FAMILY=turing` runs the host test over a model of a Turing card.
-  The comparison with RM's doorbell in CHANNEL_ALLOC is made on Blackwell only.
+  The comparison with RM's doorbell in CHANNEL_ALLOC is made on every family. Each Turing value has its public source in
+  [SOURCES.md](SOURCES.md). The compute program exists for 0xc5c0 and 0xcec0 (`tools/agpu-shader.h`).
+- **The driver's own test** (`nvc_gputest=1`, `src/nvos/gputest.c`, README "The GPU test") uses this backend without the user client:
+  channel, semaphore, copies, compute. `nvc_gputest=3` adds a 3D clear, copies in blocks, a full ring, two channels, large copies and
   100 repeats, and with `nvc_gputest_fault=1` an MMU fault. `tools/gputestcheck.c` runs both over the host model.
 - **Handles and threads.** Any object may lose its handle while another thread's call uses it. That call works or is refused (`kIOReturnNotFound`, and for an EXEC on a channel
   freed under it `kIOReturnNoDevice`); the object goes with its last user. `agpu-smoke --race` tries it for channels, buffers and sync objects.

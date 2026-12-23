@@ -314,16 +314,17 @@ void NVCleanGPU::thread(void *arg)
     // the record across resets needs the Data volume; the boot screen shows meanwhile
     const int opened = persist_open(30000);
     mk_stack_report("state file");     // the Data volume's open and read on this thread
+    reset_reason_note();
     if (opened != 0) {
-        mk_console("nvclean: the card did not finish starting in the last boots: not starting it this time. "
-                   "Boot with nvc_force=1 to try again, or delete /private/var/db/nvclean.state.");
+        mk_console("nvclean: the card did not finish starting in the last boots: leaving it alone for this boot. The next "
+                   "boot tries once more; nvc_force=1 always starts it, nvc=0 never.");
+        mk_trace_pin("the card did not finish starting in the last boots: left alone for this boot");
     } else if (!g->desc.bars_ok) {
         mk_console("nvclean: the card's memory windows are not usable where they are; not starting the GPU");
         mk_breadcrumb("BAR check");
         persist_result("failed");
     } else {
         mk_trace_watch(1);
-        reset_reason_note();
         panic_watch_start(g);
         ok = nvc_gpu_start(&g->desc, progress, g) == 0;
         if (!ok) persist_result("failed");
@@ -338,7 +339,9 @@ void NVCleanGPU::thread(void *arg)
     }
     mk_stack_report(ok ? "GPU up" : "GPU not started");
     mk_log("GPU %s after %llu ms", ok ? "up" : "not started", (unsigned long long)((mk_now_ns() - t0) / 1000000));
+    if (ok) nvc_stack_report("at the start");
     if (g->upFn) g->upFn(g->upCtx, ok);
+    panic_watch_over(ok);
     mk_trace_watch(0);
     // the record stays open a while: what RM reports after the start (watchdog, Xid errors) is still written
     uint64_t linger = mk_boot_arg("nvc_linger", 120);
@@ -346,7 +349,9 @@ void NVCleanGPU::thread(void *arg)
         mk_trace("start finished; the record stays open for %llu s", linger);
         // in 5 s steps: the deepest stack use of the display, interrupt and client threads meanwhile
         for (uint64_t s = 0; s < (linger > 3600 ? 3600 : linger); s += 5) { IOSleep(5000); mk_stack_report("open"); }
+        nvc_stack_report("after that");
     }
+    for (unsigned s = 0; nvc_gputest_busy() && s < 1200; s++) IOSleep(1000);     // its file needs the record's context
     mk_trace_sync(MK_SYNC_NONE, 0);
     panic_watch_end();
     persist_close();

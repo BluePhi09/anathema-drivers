@@ -217,18 +217,24 @@ bool NVCleanFB::start(IOService *provider)
     persist_init(this);
     if (s->offerPipe) nameAccelerator();
 
-    if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
+    screen_start_pending(true);
+    if (!IOFramebuffer::start(provider)) {
+        screen_start_pending(false);
+        mk_log("IOFramebuffer::start failed");
+        return false;
+    }
     if (s->offerPipe && mk_boot_arg("nvc_early", 1)) offerCard("before the card's start");
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     s->gpu = NVCleanGPU::create(pci, &s->desc);
     if (!s->gpu || !s->gpu->attach(pci)) {
+        screen_start_pending(false);
         mk_log("no GPU service: staying on the boot framebuffer");
         OSSafeReleaseNULL(s->gpu);
         return true;
     }
     retain();       // for gpuUp
-    screen_start_pending(true);
     if (!s->gpu->begin(gpuUp, this)) {
         screen_start_pending(false);
         release();
@@ -277,6 +283,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         mk_console("nvclean: nvc_gsponly: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
     } else if (nvc_display_start(&d) == 0) {
+        persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
         // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
         // a waiting open goes on only then.
         bool wasOpen = screen_is_open();
@@ -288,6 +295,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
+        nvc_gputest_start();        // nothing without nvc_gputest=1; waits by itself until the desktop is there
         if (uint32_t s = (uint32_t)mk_boot_arg("nvc_pattern", 0)) {
             mk_trace_watch(0);      // the start is over: no progress lines meanwhile
             show_pattern(d, s > 600 ? 600 : s);
@@ -488,7 +496,7 @@ void NVCleanFB::free()
 IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
     if (s && s->offerPipe && type == kIOFBServerConnectType) {
-        screen_client_wait(mk_start_limit_s() + 15);
+        screen_client_wait();
         // nvc_settle=MS, to look for what else has to be ready: a pause after the display is lit, before the first open
         static bool settled;
         const uint32_t ms = settled ? 0 : (uint32_t)mk_boot_arg("nvc_settle", 0);
@@ -504,8 +512,7 @@ IOReturn NVCleanFB::enableController()
 {
     // IOFramebuffer::open calls this before anyone gets a mapping of the framebuffer. Nothing may write through BAR1
     // while the GPU starts (mk_screen_hold), so the open waits for it.
-    // The start has its own time limit (gpu.c, 45 s) after at most 30 s for the Data volume; this one only backs it up.
-    screen_opening(mk_start_limit_s() + 15);
+    screen_opening();
     // As IONDRVFramebuffer does for a boot display: off, doze, on. The card is not brought back after a system sleep
     // yet, so it keeps the machine from sleeping.
     static IOPMPowerState states[3] = {

@@ -18,11 +18,11 @@ void trace_init(void);
 void mk_boot_screen_rebase(uint64_t bar1, uint64_t size);
 
 // The GPU start is coming or running (on) or over (off). Until it is over, screen_opening (called when the framebuffer
-// is opened, before WindowServer gets its mapping) waits, at most max_s seconds.
+// is opened, before WindowServer gets its mapping) waits.
 void screen_start_pending(bool on);
-void screen_opening(uint32_t max_s);
+void screen_opening(void);
 // The same wait for a client that is about to open it, with no lock of the graphics family held.
-void screen_client_wait(uint32_t max_s);
+void screen_client_wait(void);
 bool screen_is_open(void);
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);
@@ -30,6 +30,7 @@ void screen_move(const PE_Video *v);
 // Panics during the start (panic.cpp): without it the panic text stays invisible while drawing is held, and this PC
 // reboots a few seconds later.
 void panic_watch_start(IOService *owner);
+void panic_watch_over(bool ok);          // the start is over, and the card up or not: the panic text says so
 void panic_watch_end(void);
 // Why the machine last restarted, from the AMD chipset's own register, to the record.
 void reset_reason_note(void);
@@ -37,7 +38,10 @@ void reset_reason_note(void);
 void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 void persist_result(const char *result);
+void persist_restart_reason(const char *why);                       // both for the history line
+void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
+unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic context
 
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge
 // decodes them. Fills the BARs and ids of desc; false (with a log line saying why) when the card must be left alone.

@@ -1018,7 +1018,8 @@ static void edges(int)
     CHECK(!bindAt(h, VA, K4) && !unbindAt(VA, K4));
     h = (uint32_t)newBo(AGPU_BO_DOMAIN_VRAM, M);
     CHECK(h && !bindAt(h, VA, M));
-    base = glimit_used(GL_SYSTEM);
+    // the connection closed above may still be giving back its last memory
+    for (int i = 0; i < 100; i++) { if (base != glimit_used(GL_SYSTEM)) { base = glimit_used(GL_SYSTEM); i = 0; } usleep(1000); }
     glimit_set(GL_SYSTEM, base, huge);
     CHECK(unbindAt(VA + K4, K4) == (uint32_t)kIOReturnNoResources && glimit_used(GL_SYSTEM) == base);
     CHECK(bindAt(h, VA + K4, K4) == (uint32_t)kIOReturnExclusiveAccess);
@@ -1069,8 +1070,8 @@ int main(int argc, char **argv)
         return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
     }
     int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", *av[] = { a0, a1, a2, a3, nullptr };
-        smoke_main(4, av);
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
+        smoke_main(6, av);
         CHECK(model_interrupts > 200);
         sh[1] = smokeSteps; sh[2] = (int)least.load();
     }, 0);
