@@ -49,7 +49,8 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
-extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse;
+extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern "C" int model_channels(int level);
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -880,6 +881,102 @@ static void dumpAndFree(int)
     CHECK(!IOServiceClose(C));
 }
 
+// ---- whose turn it is, and what is left for WindowServer (accel.c, losttime.h). RULES=MASK takes rules out: then the part must fail ---
+static uint64_t msNow(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static void ruleArg(void) { if (const char *r = getenv("RULES")) bootArgs[3] = { "nvc_rules", strtoull(r, nullptr, 0) }; }
+// one empty job on ch of connection c, and how long until it's finished; ~0: not within ms
+static uint64_t turn(unsigned c, int32_t ch, uint32_t sync, uint64_t point, uint64_t ms)
+{
+    const uint64_t t0 = msNow();
+    agpu_sync s = { AGPU_SYNC_TIMELINE, sync, point };
+    agpu_sync_point p = { sync, 0, point };
+    C = c;
+    if (execN((uint32_t)ch, nullptr, 0, nullptr, 0, &s, 1) || waitPoints(&p, 1, ms * 1000000ull)) return ~0ull;
+    return msNow() - t0;
+}
+struct Party { unsigned c; int32_t ch; uint32_t sync; uint64_t n; };
+static Party party(uid_t uid, task_t t)
+{
+    Party p = {};
+    test_uid = uid; program = t;
+    p.c = openVm();
+    CHECK(!chanNew(&p.ch) && !syncNew(&p.sync));
+    return p;
+}
+static uint64_t turn(Party &p, uint64_t ms) { return turn(p.c, p.ch, p.sync, ++p.n, ms); }
+static void levels(int)
+{
+    ruleArg();
+    Party ws = party(88, (task_t)8), a = party(501, (task_t)2), b = party(0, (task_t)3);
+    CHECK(model_interleaved == 1 && model_channels(2) == 1 && model_channels(0) == 2);
+    for (Party *p : { &ws, &a, &b }) { CHECK(turn(*p, 1000) < 1000); CHECK(!IOServiceClose(p->c)); }
+}
+static void endlessDraw(int)
+{
+    ruleArg();
+    Party ws = party(88, (task_t)8), good = party(501, (task_t)3);
+    uint64_t each[5];
+    for (int i = 0; i < 5; i++) {
+        Party bad = party(501, (task_t)2);
+        model_endless = 1;
+        C = bad.c;
+        CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+        usleep(20000);
+        each[i] = turn(ws, 6000);
+        CHECK(each[i] < 1300);                                  // LIMIT
+        CHECK(turn(good, 1000) < 1000);                         // only the culprit is lost
+        C = bad.c;
+        CHECK(within([] { return execN(1, nullptr, 0, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnNoDevice; }));
+        CHECK(!IOServiceClose(bad.c));
+        usleep(20000);
+    }
+    CHECK(each[0] >= 900 && each[4] < 400);                     // ACCOUNT: the fourth is over three seconds
+    CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
+}
+static void reserve(int)
+{
+    bootArgs[0] = { "nvc_lim_chan_all", 8 };
+    ruleArg();
+    test_uid = 501; program = (task_t)2;
+    unsigned c = openVm();
+    int32_t ch[9];
+    int n = 0;
+    while (n < 9 && !chanNew(&ch[n])) n++;
+    Party ws = party(88, (task_t)8);                            // RESERVE: there is one left for it
+    CHECK(n == 7 && turn(ws, 1000) < 1000);
+    CHECK(!IOServiceClose(ws.c) && !IOServiceClose(c));
+}
+static void closing(int)
+{
+    ruleArg();
+    test_uid = 501;
+    openVm();
+    int32_t ch[3];
+    model_hang = 1;
+    for (auto &c : ch) CHECK(!chanNew(&c) && !execN((uint32_t)c, nullptr, 0, nullptr, 0, nullptr, 0));
+    const uint64_t t0 = msNow();
+    CHECK(!IOServiceClose(C));
+    CHECK(msNow() - t0 < 1500);                                 // CLOSE
+    model_hang = 0;
+}
+// losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
+static void account(int)
+{
+    const uint64_t s = 1000000000ull;
+    LostTime t;
+    uint64_t now = 100 * s;
+    for (int i = 0; i < 3; i++) t.add(501, s, now);
+    CHECK(!t.over(now));
+    t.add(501, s, now); CHECK(t.over(now) && t.over(now + 29 * s) && !t.over(now + 31 * s));
+    for (int i = 0; i < 99; i++) t.add(501, s, now);
+    CHECK(t.over(now + 59 * s) && !t.over(now + 61 * s));
+    for (uint32_t u = 0; u < 40; u++) t.add(600 + u, s, now);
+    CHECK(t.over(now + 59 * s));
+    LostTime two;
+    for (uint32_t u = 0; u < 2; u++) for (int i = 0; i < 2; i++) two.add(u, s, now);
+    CHECK(!two.over(now));                                      // each user pays for his own
+}
+
 #if LIMITS
 // ---- the limits from the boot line: in MiB for memory, counts for the rest; past one, kIOReturnNoResources
 static void limitArgs(int)
@@ -1098,6 +1195,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },

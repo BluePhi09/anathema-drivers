@@ -44,6 +44,8 @@
 #include "ctrl/ctrl2080/ctrl2080gr.h"
 #include "ctrl/ctrl2080/ctrl2080fb.h"
 #include "ctrl/ctrl2080/ctrl2080tmr.h"
+#include "ctrl/ctrl2080/ctrl2080fifo.h"
+#include "ctrl/ctrla06c.h"
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
 #include "ctrl/ctrlc36f.h"
@@ -213,6 +215,82 @@ static void eventInit(void)
     if ((st = kControl(c, K_SUBDEVICE, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &set, sizeof(set))))
         mk_log("accel: completion event not armed (0x%x): completions are polled", st);
     evClient = c;
+}
+
+#define XID_CTXSW_TIMEOUT 109           /* NVIDIA's public list of Xids: "Context Switch Timeout Error" */
+
+/* ---- whose turn ----------------------------------------------------------------------------------------------------------
+ * RM's defaults give every channel the same slice of 1 ms, in a ring: ten programs with 16 channels each are 160 ms before
+ * WindowServer draws again, and a job that cannot be interrupted keeps the card for 4.3 s. The rules:
+ *   FIRST: the runlist is built by interleave level, WindowServer's channels are HIGH: one of them is tried after every other
+ *   channel's slice. Without work it costs next to nothing.
+ *   PREEMPT: every channel may be interrupted inside a compute job (CILP) and inside a triangle (GfxP), so a long one costs only
+ *   its slices. RM allocates the buffers for it. A shader of a draw that never ends still cannot be left:
+ *   LIMIT: the card ends what does not leave within NVC_LIMIT_MS (Xid 109), and only that channel is lost.
+ * A rule that RM refuses is said in the log and left out: the card works without it as it did before. */
+int nvc_accel_rule(uint32_t rule) { static int r = -1; if (r < 0) r = (int)mk_boot_arg("nvc_rules", 0xff); return !!(r & rule); }
+uint32_t nvc_accel_limit_ms(void)
+{
+    static NvU32 ms;
+    if (!ms) { NvU32 v = (NvU32)mk_boot_arg("nvc_joblimit", NVC_LIMIT_MS); ms = v < 50 || v > 60000 ? NVC_LIMIT_MS : v; }
+    return ms;
+}
+
+int nvc_accel_time_limit(uint32_t ms)
+{
+    NV2080_CTRL_FIFO_CONFIG_CTXSW_TIMEOUT_PARAMS t;
+    NvU32 st;
+    if (!evClient) return AGPU_ENODEV;
+    mk_memset(&t, 0, sizeof(t));
+    t.timeout = (NvU32)((NvU64)ms * 1000000 / 1024);        /* ticks of 1024 ns */
+    t.bEnable = NV_TRUE;
+    st = kControl(evClient, K_SUBDEVICE, NV2080_CTRL_CMD_FIFO_CONFIG_CTXSW_TIMEOUT, &t, sizeof(t));
+    mk_log("accel: a job may keep others off the card for %u ms%s (0x%x)", ms, st ? ": REFUSED" : "", st);
+    return st ? AGPU_EIO : AGPU_OK;
+}
+
+static void schedInit(void)
+{
+    static NvHandle doneFor;                    /* the policy goes with the client that set it */
+    NV2080_CTRL_FIFO_RUNLIST_SET_SCHED_POLICY_PARAMS s;
+    NvU32 st;
+    if (!evClient || __atomic_exchange_n(&doneFor, evClient, __ATOMIC_ACQ_REL) == evClient) return;
+    if (nvc_accel_rule(NVC_RULE_FIRST)) {
+        mk_memset(&s, 0, sizeof(s));
+        s.schedPolicy = NV2080_CTRL_FIFO_RUNLIST_SCHED_POLICY_CHANNEL_INTERLEAVED;
+        st = kControl(evClient, K_SUBDEVICE, NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY, &s, sizeof(s));
+        mk_log("accel: channels take turns by level%s (0x%x)", st ? ": REFUSED" : "", st);
+    }
+    if (nvc_accel_rule(NVC_RULE_LIMIT)) nvc_accel_time_limit(nvc_accel_limit_ms());
+}
+
+/* a new channel's level and how it may be interrupted: as the kernel, a program has no say in it */
+static void chanRules(nvc_accel_conn *c, NvHandle hChan, int first)
+{
+    static NvU32 told;
+    if (nvc_accel_rule(NVC_RULE_FIRST)) {
+        NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS l;
+        NvU32 st;
+        mk_memset(&l, 0, sizeof(l));
+        l.channelInterleaveLevel = first ? NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH : NVA06C_CTRL_INTERLEAVE_LEVEL_LOW;
+        st = kControl(c->hClient, hChan, NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL, &l, sizeof(l));
+        if (st || !(__atomic_fetch_or(&told, 1u << !!first, __ATOMIC_RELAXED) & 1u << !!first))
+            mk_log("accel: channel 0x%x: level %u%s (0x%x)", hChan, l.channelInterleaveLevel, st ? " REFUSED" : "", st);
+    }
+    if (nvc_accel_rule(NVC_RULE_PREEMPT)) {
+        NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS m;
+        NvU32 st, i;
+        /* one after the other: a card that has only the one still gets that */
+        for (i = 0; i < 2; i++) {
+            mk_memset(&m, 0, sizeof(m));
+            m.hChannel = hChan;
+            if (i) m.flags = DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _GFXP, _SET), m.gfxpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_GFXP;
+            else m.flags = DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _CILP, _SET), m.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CILP;
+            st = kControl(c->hClient, c->hSubdevice, NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, &m, sizeof(m));
+            if (!(__atomic_fetch_or(&told, 4u << i, __ATOMIC_RELAXED) & 4u << i))
+                mk_log("accel: channel 0x%x: interrupted inside a %s%s (0x%x)", hChan, i ? "triangle" : "compute job", st ? ": REFUSED" : "", st);
+        }
+    }
 }
 
 /* ---- RM calls ------------------------------------------------------------------------------------------------------- */
@@ -584,6 +662,7 @@ int nvc_accel_open(nvc_accel_conn **out)
         return AGPU_EIO;
     }
     eventInit();
+    schedInit();
     *out = c;
     return AGPU_OK;
 }
@@ -922,7 +1001,7 @@ static int doorbellCheck(nvc_accel_chan *ch)
 
 _Static_assert(NVC_ACCEL_CHAN_SYSTEM == CHAN_BLOCK + 0x1000, "what gpuclient.cpp counts for a channel");
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subch, uint32_t n,
-                         nvc_accel_chan **out)
+                         int first, nvc_accel_chan **out)
 {
     NV_MEMORY_ALLOCATION_PARAMS m;
     NV_CHANNEL_ALLOC_PARAMS cp;
@@ -995,6 +1074,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
         if (uAlloc(c, ch->hChan, ch->hObj[i], classes[i], params)) { ch->hObj[i] = 0; goto fail; }
         ch->nobj = i + 1;
     }
+    chanRules(c, ch->hChan, first);              /* before it runs */
     mk_memset(&sched, 0, sizeof(sched));
     sched.bEnable = NV_TRUE;
     if (uControl(c, ch->hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sched, sizeof(sched))) goto fail;
@@ -1080,6 +1160,8 @@ int nvc_accel_chan_error(nvc_accel_chan *ch)
     }
     return ch->dead;
 }
+
+int nvc_accel_chan_timed_out(nvc_accel_chan *ch) { return ch->dead && ch->err && *(volatile NvU32 *)(ch->err + 8) == XID_CTXSW_TIMEOUT; }
 
 void nvc_accel_chan_info(nvc_accel_chan *ch, struct nvc_accel_chan_info *o)
 {

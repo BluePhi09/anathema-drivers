@@ -23,6 +23,7 @@
 #include <mach/mach_time.h>
 #include "kext.h"
 #include "gpusync.h"
+#include "losttime.h"
 #include "gpulimit.h"
 #include "surffence.h"
 #include "scantwin.h"
@@ -93,6 +94,7 @@ struct Chan {
     uint64_t told;          // nvc_worklog: the finished value last logged
     uint32_t id;            // and whose channel this is
     int pid;
+    uint32_t uid;
     char name[32];
     // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
     uint64_t busyFrom, busyNs, toldAt, heldNs;
@@ -106,6 +108,18 @@ static bool reapBos(void);
 static bool pollRunning;
 static int pollEvent;
 static uint32_t chanIds;
+static const uint32_t kWindowServer = 88;
+static LostTime lostTime;       // pollLock, as limitNow
+static uint32_t limitNow;       // ms, what the card has; 0: the usual one, set by accel.c
+
+// a channel that the card ended because its job kept others off: its user pays (pollLock)
+static void chargeLocked(Chan *c, uint64_t ns)
+{
+    if (c->uid == kWindowServer || !ns) return;
+    lostTime.add(c->uid, ns, mk_now_ns());
+    mk_log("work: %s[%d] of user %u kept the card from others for %llu ms", c->name, c->pid, c->uid, (unsigned long long)(ns / 1000000));
+}
+static uint64_t limitNs(void) { return (limitNow ? limitNow : nvc_accel_limit_ms()) * 1000000ull; }
 
 // busy: the time with work of this channel out, from the EXEC to the moment the kernel sees it finished. held: the time
 // its EXECs waited in the kernel for earlier work.
@@ -131,7 +145,11 @@ static void pollThread(void *)
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             gsync_fence_complete(c->fence, done);
-            if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
+            if (!c->lost && nvc_accel_chan_error(c->nv)) {
+                c->lost = true;
+                gsync_fence_lost(c->fence);
+                if (nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
+            }
             if (!c->lost && done < c->submitted) busy = true;
             else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
             if (done == c->told) continue;
@@ -140,6 +158,16 @@ static void pollThread(void *)
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
         bool left = reapBos();
+        const bool shorter = nvc_accel_rule(NVC_RULE_ACCOUNT) && nvc_accel_rule(NVC_RULE_LIMIT) && lostTime.over(mk_now_ns());
+        const uint32_t want = shorter && NVC_LIMIT_SHORT_MS < nvc_accel_limit_ms() ? NVC_LIMIT_SHORT_MS : 0;
+        if (want != limitNow) {
+            limitNow = want;
+            IOLockUnlock(pollLock);     // RM may take its time
+            nvc_accel_time_limit(want ? want : nvc_accel_limit_ms());
+            IOLockLock(pollLock);
+            continue;
+        }
+        if (shorter) left = true;       // comes back to look whether it has worn off
         if (busy || left) {
             uint64_t deadline;
             clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
@@ -174,6 +202,7 @@ static bool pollInit(void)
 static void pollAdd(Chan *c)
 {
     c->pid = proc_selfpid();
+    c->uid = kauth_cred_getuid(kauth_cred_get());
     proc_selfname(c->name, sizeof(c->name));
     IOLockLock(pollLock);
     c->id = ++chanIds;
@@ -338,6 +367,7 @@ class NVCleanGPUClient : public IOUserClient {
     Cost sparse;                    // of its sparse ranges, which go with the VA space
     uint32_t active;
     volatile bool closing;
+    uint64_t closeBy;           // teardown: channels are waited for until then
     uint64_t sfrOwner;              // this connection in the surface fence registry
     NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
     bool drew;                      // it had a VA space: closing it takes the task's twins away
@@ -411,7 +441,9 @@ static bool setLimits(nvc_accel_conn *conn)
         const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;
         lim[k][0] = mk_boot_arg(one[k], 0) * unit; if (!lim[k][0]) lim[k][0] = def[k][0];
         lim[k][1] = mk_boot_arg(all[k], 0) * unit; if (!lim[k][1]) lim[k][1] = def[k][1];
-        glimit_set((GLimit)k, lim[k][0], lim[k][1]);
+        // the last part is WindowServer's alone: programs that take all they get must not keep it from drawing, or a login from starting
+        const uint64_t keep = k == GL_SYSTEM ? lim[k][1] / 16 : lim[k][1] / 8;
+        glimit_set((GLimit)k, lim[k][0], lim[k][1], nvc_accel_rule(NVC_RULE_RESERVE) ? lim[k][1] - keep : UINT64_MAX);
     }
     mk_log("client: limits of a program / in total: system memory %llu / %llu MiB, video memory %llu / %llu MiB, channels %llu / %llu, connections %llu / %llu",
            (unsigned long long)(lim[0][0] >> 20), (unsigned long long)(lim[0][1] >> 20), (unsigned long long)(lim[1][0] >> 20),
@@ -473,7 +505,7 @@ bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 
         if (!nvc_accel_mock() && nvc_accel_open(&conn) != AGPU_OK) return false;
         if (!setLimits(conn)) return false;
     }
-    account = glimit_open(owningTask);
+    account = glimit_open(owningTask, kauth_cred_getuid(kauth_cred_get()) == kWindowServer);
     if (!account) return false;
     if (nvc_accel_mock()) return true;     // no RM: conn stays null, only parameters and syncs work
     if (!first && nvc_accel_open(&conn) != AGPU_OK) return false;
@@ -933,7 +965,7 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
     c->lock = IOLockAlloc();
     c->fence = gsync_fence_ctx_create();
     IOLockLock(lock);           // a channel's block is mapped in the connection's VA space, as VM_BIND maps buffers
-    int e = c->lock && c->fence ? nvc_accel_chan_alloc(conn, a->tt_ctxdma_handle, classes, subch, n, &c->nv) : AGPU_ENOMEM;
+    int e = c->lock && c->fence ? nvc_accel_chan_alloc(conn, a->tt_ctxdma_handle, classes, subch, n, kauth_cred_getuid(kauth_cred_get()) == kWindowServer, &c->nv) : AGPU_ENOMEM;
     IOLockUnlock(lock);
     if (e) {
         if (c->fence) gsync_fence_ctx_destroy(c->fence);
@@ -957,8 +989,14 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     pollRemove(c);
     if (c->submitted && !c->lost) {
         gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));
-        for (int i = 0; i < 5000 && nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv); i++)
-            IOSleep(1);
+        // a program that ends: a second for all its channels, not five for each
+        const uint64_t until = closing && nvc_accel_rule(NVC_RULE_CLOSE) ? closeBy : mk_now_ns() + 5000000000ull;
+        while (nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv) && mk_now_ns() < until) IOSleep(1);
+        if (nvc_accel_chan_error(c->nv) && nvc_accel_chan_timed_out(c->nv)) {
+            IOLockLock(pollLock);
+            chargeLocked(c, limitNs());
+            IOLockUnlock(pollLock);
+        }
     }
     if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
     IOLockLock(lock);
@@ -1257,6 +1295,7 @@ void NVCleanGPUClient::teardown()
 {
     IOLockLock(lock);
     if (closing) { IOLockUnlock(lock); return; }
+    closeBy = mk_now_ns() + 1000000000ull;
     closing = true;
     IOLockUnlock(lock);
     if (clientLog()) mk_log("client: closing");

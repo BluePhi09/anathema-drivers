@@ -8,12 +8,13 @@
 struct GAccount {
     GAccount *next;
     task_t task;            // referenced: no other program gets its address while the account is there
+    bool windowServer;
     uint64_t used[GL_KINDS];
 };
 
 static IOLock *gl;
 static GAccount *accounts;
-static uint64_t perProgram[GL_KINDS], inTotal[GL_KINDS], used[GL_KINDS];
+static uint64_t perProgram[GL_KINDS], inTotal[GL_KINDS], forOthers[GL_KINDS], used[GL_KINDS], usedByOthers[GL_KINDS];
 
 bool glimit_init(void)
 {
@@ -21,10 +22,10 @@ bool glimit_init(void)
     return gl != nullptr;
 }
 
-void glimit_set(GLimit what, uint64_t program, uint64_t total)
+void glimit_set(GLimit what, uint64_t program, uint64_t total, uint64_t others)
 {
     IOLockLock(gl);
-    perProgram[what] = program; inTotal[what] = total;
+    perProgram[what] = program; inTotal[what] = total; forOthers[what] = others;
     IOLockUnlock(gl);
 }
 
@@ -59,9 +60,10 @@ static void tellRefused(GAccount *a, GLimit what, uint64_t n, bool program)
 static bool takeLocked(GAccount *a, GLimit what, uint64_t n)
 {
     const bool program = !room(a->used[what], perProgram[what], n);
-    if (program || !room(used[what], inTotal[what], n)) { tellRefused(a, what, n, program); return false; }
+    if (program || !room(used[what], inTotal[what], n) || (!a->windowServer && !room(usedByOthers[what], forOthers[what], n))) { tellRefused(a, what, n, program); return false; }
     a->used[what] += n;
     used[what] += n;
+    if (!a->windowServer) usedByOthers[what] += n;
     return true;
 }
 
@@ -81,11 +83,12 @@ static void freeAccount(GAccount *a)
     IOFree(a, sizeof(*a));
 }
 
-GAccount *glimit_open(task_t task)
+GAccount *glimit_open(task_t task, bool windowServer)
 {
     GAccount *fresh = (GAccount *)IOMallocZero(sizeof(GAccount)), *a, *gone = nullptr;
     if (!fresh) return nullptr;
     fresh->task = task;
+    fresh->windowServer = windowServer;
     if (task) task_reference(task);
     IOLockLock(gl);
     for (a = accounts; a && a->task != task; a = a->next) ;
@@ -110,7 +113,7 @@ void glimit_give(GAccount *a, GLimit what, uint64_t n)
     if (!n) return;             // the caller may have given back the last of it already: then a is gone
     IOLockLock(gl);
     bool sane = n <= a->used[what] && n <= used[what];
-    if (sane) { a->used[what] -= n; used[what] -= n; }
+    if (sane) { a->used[what] -= n; used[what] -= n; if (!a->windowServer) usedByOthers[what] -= n; }
     GAccount *gone = emptyLocked(a);
     IOLockUnlock(gl);
     if (!sane) mk_trace_error("gpulimit: more of kind %d given back than was taken", (int)what);

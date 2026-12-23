@@ -192,7 +192,7 @@ CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
             c->pushMapped = !(e = nvc_accel_map(c->conn, c->pushBo, 0, kPushVA, 4096, 0));
     }
     if (!e) { what = "copy class"; e = nvc_accel_class_list(c->conn, AGPU_ENGINE_COPY, &cls, 1, &n); if (!e && !n) e = AGPU_ENOSYS; }
-    if (!e) { what = "channel"; e = nvc_accel_chan_alloc(c->conn, AGPU_ENGINE_RUNLIST_GR, &cls, &sub, 1, &c->chan); }
+    if (!e) { what = "channel"; e = nvc_accel_chan_alloc(c->conn, AGPU_ENGINE_RUNLIST_GR, &cls, &sub, 1, 1, &c->chan); }
     if (e) {
         mk_log("card copy: no %s (%d): the processor copies the frames", what, e);
         card_copy_destroy(c);
