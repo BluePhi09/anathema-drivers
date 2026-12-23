@@ -68,6 +68,7 @@ class NVCleanFB : public IOFramebuffer {
         bool forced;                    // asked for by hand: nvc_accel=1 or nvc_pipe=1
         volatile UInt32 accelIsOff;     // taken back in this start (accelOff)
         volatile bool stopped;
+        volatile bool accelGood;        // this start's verdict is written
         int serverPid;                  // the last WindowServer's, and when it opened the display
         uint64_t serverAt;
         volatile uint64_t serverHere;   // the same time while it has the display, 0 when it is gone (accelWatch)
@@ -438,7 +439,9 @@ void NVCleanFB::accelOff(const char *why, bool failed)
     setProperty("NVCleanAcceleration", why);
     mk_console("nvclean: the desktop is drawn without the card in this start: %s", why);
     mk_trace_pin("acceleration off: %s", why);
-    if (failed && !s->forced) persist_accel_result(false, why);
+    if (s->forced) return;
+    if (failed) persist_accel_result(false, why);
+    else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
 }
 
 // On NVCleanGPU's start-up thread, before the card is touched. WindowServer waits for the end of the start (newUserClient).
@@ -497,7 +500,7 @@ void NVCleanFB::serverOpens()
     s->serverAt = now;
     __sync_synchronize();
     s->serverHere = now;
-    if (!s->accelIsOff && !s->forced) persist_accel_server(true);
+    if (!s->accelIsOff && !s->forced && !s->accelGood) persist_accel_server(true, false);
 }
 
 // IOFramebuffer's: WindowServer's connection is closed, by itself or because it ended.
@@ -513,9 +516,9 @@ void NVCleanFB::accelWatch(void *ctx)
     NVCleanFB *fb = (NVCleanFB *)ctx;
     State *s = fb->s;
     uint64_t seen = 0, base = 0, waits = 0, first = 0;
-    bool good = false, here = false, unused = false;
+    bool here = false, unused = false;
     while (!s->stopped && !s->accelIsOff) {
-        IOSleep(good ? 1000 : 200);
+        IOSleep(s->accelGood ? 1000 : 200);
         if (s->pci->getProperty("AnathemaMetalOff")) {  // the gate, or AnathemaGA without a Metal layer on the disk
             char why[128] = {};
             OSObject *p = s->pci->copyProperty("AnathemaMetalOffWhy");
@@ -526,18 +529,21 @@ void NVCleanFB::accelWatch(void *ctx)
         }
         const uint64_t at = s->serverHere, now = mk_now_ns(), frames = scan_shown(s->pipe);
         if (!at) {
-            if (here && !s->forced) persist_accel_server(false);
+            if (here && !s->forced && !s->accelGood) persist_accel_server(false, first && now - first >= kAccelSomeNs);
             here = false;
             continue;
         }
         here = true;
-        if (at != seen) { seen = at; base = frames; waits = first = 0; }
+        if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; }
         if (frames != base) {
-            if (!first) first = now;
-            if (!good && now - first >= kAccelGoodNs) {
-                good = true;
+            if (!first) {
+                first = now;
+                mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
+            }
+            if (!s->accelGood && now - first >= kAccelGoodNs) {
+                s->accelGood = true;
                 if (!s->forced) persist_accel_result(true, "");
-                mk_log("desktop on the card: good (first picture %llu ms after WindowServer's open)", (first - at) / 1000000);
+                mk_log("desktop on the card: good");
             }
         } else if (fb->pipeOpens() > s->pipesAtOpen) {  // it draws for the pipe: nothing reaches the screen another way
             if (!waits) waits = now;
@@ -547,9 +553,9 @@ void NVCleanFB::accelWatch(void *ctx)
             char name[MAXCOMLEN + 1] = {};
             proc_name(pid, name, sizeof(name));
             if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // launchd starts another, which finds a plain display
-        } else if (!unused && !good && now - at >= kAccelNoPipeNs) {
+        } else if (!unused && !s->accelGood && now - at >= kAccelNoPipeNs) {
             unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
-            if (!s->forced) persist_accel_server(false);
+            if (!s->forced) persist_accel_server(false, false);
             mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "
                    "com.apple.CoreDisplay.plist decide that)");
         }

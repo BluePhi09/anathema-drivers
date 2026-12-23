@@ -1,12 +1,15 @@
 // accelstate.h: may this start draw the desktop on the card? Kept from start to start (persist.cpp, nvclean.accel), so that a card,
 // a Vulkan driver or a Metal layer that fails costs two bad starts at most and never a loop:
 //
-//   a start that hung or was reset before the desktop had run a while   -> the next one is plain, the one after tries once more
-//   a start that ended in order before that (shut down at the login)    -> no verdict, the next one tries as this one did
+//   a start that hung or was reset within half an hour of pictures      -> the next one is plain, the one after tries once more
+//   a start that ended in order after some minutes of pictures          -> good
+//   one that ended in order before that (shut down at the login)        -> no verdict, the next one tries as this one did
 //   a start in which acceleration failed and was switched off by itself -> the next one tries once more
 //   the second bad one in a row                                         -> off, until the driver is another build or the file is deleted
-//   a desktop that has run a while, without a failure after it          -> all forgotten at the next start
+//   a good one, without a failure after it                              -> all forgotten at the next start
 //
+// What it does not see: a machine that hangs only after more than half an hour. A hang cannot be told from a power cut, and somebody who
+// always switches off at the plug must not lose the card for that.
 // Header-only and without the kernel, so that tools/hostcheck runs the same code.
 // SPDX-License-Identifier: MIT
 #ifndef NVCLEAN_ACCELSTATE_H
@@ -52,10 +55,11 @@ static inline void accelGood(AccelRecord &r) { r.state = kAccelGood; }
 
 // WindowServer is gone while the kernel is well (shut down, logged out, crashed: the last is accelServerGone's), or it is back:
 // only a machine that stops while it draws on the card says something against the card.
-static inline bool accelServerThere(AccelRecord &r, bool there)
+// some: it has shown pictures for some minutes. That makes the start good, and it is a try again when WindowServer comes back.
+static inline bool accelServerThere(AccelRecord &r, bool there, bool some)
 {
-    if (r.state != (there ? kAccelEnded : kAccelTrying)) return false;
-    r.state = there ? kAccelTrying : kAccelEnded;
+    if (there ? r.state != kAccelEnded && r.state != kAccelGood : r.state != kAccelTrying) return false;
+    r.state = there ? kAccelTrying : some ? kAccelGood : kAccelEnded;
     return true;
 }
 
@@ -69,7 +73,9 @@ static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs)
     return shortLives >= kAccelShortLives;
 }
 static const uint64_t kAccelFirstPictureNs = 25000000000ULL;    // from WindowServer's opening the display pipe to its first picture
-// From its first picture, which is the login screen's, until the start counts as good: the password and some work on the desktop.
-static const uint64_t kAccelGoodNs = 180000000000ULL;
+// From its first picture, which is the login screen's: long enough to say something when WindowServer then ends in order, and
+// long enough to say it while it still runs.
+static const uint64_t kAccelSomeNs = 180000000000ULL;
+static const uint64_t kAccelGoodNs = 1800000000000ULL;
 static const uint64_t kAccelNoPipeNs = 60000000000ULL;          // WindowServer has opened no pipe by then: it draws without the card
 #endif

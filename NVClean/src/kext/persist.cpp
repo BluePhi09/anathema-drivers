@@ -865,11 +865,11 @@ void persist_accel_result(bool good, const char *why)
     IOLockUnlock(accelLock);
 }
 
-void persist_accel_server(bool there)
+void persist_accel_server(bool there, bool some)
 {
     if (!accelLock) return;
     IOLockLock(accelLock);
-    if (accelServerThere(accel, there)) accelKeep("");
+    if (accelServerThere(accel, there, some)) accelKeep("");
     IOLockUnlock(accelLock);
 }
 

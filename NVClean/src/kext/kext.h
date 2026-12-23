@@ -45,7 +45,7 @@ void persist_close(void);
 enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord };
 int persist_accel_start(bool force, char *why, size_t size);
 void persist_accel_result(bool good, const char *why);
-void persist_accel_server(bool there);      // WindowServer draws on the card, or is gone
+void persist_accel_server(bool there, bool some);      // WindowServer draws on the card, or is gone (accelServerThere)
 // The desktop is drawn without the card from now on: marks the card's PCI device and takes Metal and the display pipes off its
 // accelerator. false: it was so already. failed: a reason that counts against the next start (NVCleanFB::accelWatch reads it).
 bool nvc_desktop_card(void);                        // a card the desktop is, or was to be, drawn on in this start
