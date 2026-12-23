@@ -107,7 +107,7 @@ add "$B/Contents/Info.plist" Info.plist $X/Info.plist
 add "$B/Contents/Frameworks/libanametal.dylib" libanametal.dylib $X/Frameworks/libanametal.dylib
 add "$B/Contents/MacOS/AnathemaMetal" AnathemaMetal $X/MacOS/AnathemaMetal
 cp "$here/install.sh" "$O/i"; cp "$here/run.sh" "$O/m"; for p in mtldevs mtltest rttest r2test mtlwin mtlbench mtlpic; do cp "$W/metal/$p" "$O/bin/"; done
-python3 "$m27/metal/tests/gen.py" "$W/cases" > "$W/log/cases"; tar czf "$O/cases.tgz" --owner=0 --group=0 --numeric-owner -C "$W" cases
+python3 "$m27/metal/tests/gen.py" "$W/cases" > "$W/log/cases"; tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -I "gzip -n" -cf "$O/cases.tgz" -C "$W" cases
 # macOS opens nothing that has no signature (one made by the linker, ad hoc, is enough), and 27.3's dyld nothing whose names don't start at a multiple of 8
 for f in "$O"/bin/* "$O"/files/*.dylib "$O/files/AnathemaMetal"; do h=$(llvm-objdump --macho --private-headers "$f"); grep -q LC_CODE_SIGNATURE <<< "$h" || die "$(basename "$f") is not signed"
 	n=$(awk '$1 == "stroff" { print $2; exit }' <<< "$h"); [ -n "$n" ] && [ $((n % 8)) = 0 ] || die "$(basename "$f"): dyld would refuse it, the names are at $n"; done

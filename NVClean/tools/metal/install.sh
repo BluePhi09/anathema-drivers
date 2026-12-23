@@ -19,7 +19,7 @@ dirs() { # makes the folders above $1 and writes the new ones down
 	for d in $new; do mkdir "$d" && chown root:wheel "$d" && chmod 755 "$d" && echo "$d" >> $K/dirs || return 1; done; }
 back() { # everything as it was; says what it leaves alone
 	bad=0; exec 3< $K/sums
-	while read -r s f t <&3; do n=$(echo "$t" | tr / _)
+	rm -f $LINK.new; while read -r s f t <&3; do n=$(echo "$t" | tr / _); rm -f "$t.new" # of an installation that was cut off
 		if [ -f "$K/old/$n" ]; then m=755; case "$t" in *.dylib|*/MacOS/*) ;; *) m=644;; esac; put "$K/old/$n" "$t" $m || { echo "NOT put back: $t"; bad=1; }
 		elif [ ! -e "$t" ]; then :
 		elif [ "$(sum "$t")" = "$s" ]; then rm -f "$t" || bad=1

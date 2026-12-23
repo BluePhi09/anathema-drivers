@@ -2,7 +2,7 @@
 # run.sh: Metal on a real card, from a FAT32 stick, with the results on the stick. In the stick's folder it is "m". On the desktop, once "i" has installed the
 # files and macOS was started with the collection and boot line of the test plan:
 #
-#     sudo sh /Volumes/NAME/metal/m            all parts: state gate compute runtime render picture window speed desktop
+#     sudo sh /Volumes/NAME/metal/m            all parts: state gate compute runtime render picture window speed ending desktop
 #     sudo sh /Volumes/NAME/metal/m PART...    only these
 #
 # The Metal programs run as the user who is logged in, not as root. Each case is a process of its own with a time limit, and its line is on the stick before the
@@ -10,7 +10,7 @@
 # only "desktop", which just looks, still runs. A case that does not end, a lost device or a new error of the card stops at once. A part in which the machine died
 # is left out the next time, unless it is named. METAL_GPU=llvmpipe tests the layer in a VM without a card, on the processor. MIT licence.
 D=$(cd "$(dirname "$0")" && pwd); [ "$(id -u)" = 0 ] || { echo "This needs sudo:  sudo sh $0"; exit 1; }
-ALL="state gate compute runtime render picture window speed desktop"; PARTS=${*:-$ALL}; GPU=${METAL_GPU:-NVIDIA}
+ALL="state gate compute runtime render picture window speed ending desktop"; PARTS=${*:-$ALL}; GPU=${METAL_GPU:-NVIDIA}
 for p in $PARTS; do case " $ALL " in *" $p "*) ;; *) echo "no part called $p; there are: $ALL"; exit 1;; esac; done
 GO=${METAL_GO_ON:-}; DIED=
 [ $# -gt 0 ] || for f in "$D"/metal-*.txt; do # a file without a RESULT: the machine died in its last part, or somebody stopped it
@@ -59,7 +59,7 @@ $(printf '%-8s not run, because a part before it failed' "$1")"; return; }
 		[ -z "$BAD" ] && { run 60 "asked for" as ANATHEMA_METAL_LOG=1 "$T/mtldevs"; cat "$T/out" >> "$R"; ! grep -q "^MTLCreateSystemDefaultDevice -> nil" "$T/out" && grep -q "Vulkan device: .*$GPU" "$T/out"; r=$?
 			more=$(sed -n "s/.*Vulkan device: \(.*\), subgroups.*/\1/p" "$T/out" | head -1); note $r "a program that asks gets: $more"; [ $r = 0 ] || BAD="no Metal device of the card"; };;
 	compute) for c in "$T"/cases/*/case.mf; do n=$(basename "$(dirname "$c")"); one 60 "$n" as "$T/mtltest" "$c" || break; done;;
-	runtime) for c in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 56; do one 90 "$c" as "$T/rttest" $c || break; done;;
+	runtime) for c in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 42 44 56; do one 90 "$c" as "$T/rttest" $c || break; done;;
 	render) for c in tri g1 stagein wind path tex t2 fconst linked selfread queuespi texperf surfperf perf; do # one name can be many cases
 			run 90 "$c" as "$T/r2test" -n 1000 $c; r=$?; save ""; grep -a "^PASS\|^FAIL\|^time" "$T/out" | cut -c1-240 >> "$R"
 			a=$(grep -a -c "^PASS" "$T/out"); b=$(grep -a -c "^FAIL" "$T/out"); ok=$((ok + a)); no=$((no + b)); [ "$b" = 0 ] || nos="$nos $c"
@@ -67,6 +67,7 @@ $(printf '%-8s not run, because a part before it failed' "$1")"; return; }
 	picture) run 60 mtlpic as "$T/mtlpic" "$T/pic.png" 1920 1080; r=$?; note $r "$(grep -a "^pic" "$T/out" | tail -1)"; [ -s "$T/pic.png" ] && cp -X "$T/pic.png" "$O/metal-$S.png" && more="metal-$S.png";;
 	window) run 60 mtlwin as "$T/mtlwin" --seconds 10 --size 1280x800; r=$?; cat "$T/out" >> "$R"; note $r "a window for 10 s"; more=$(grep -a -i "fps\|frames" "$T/out" | tail -1 | cut -c1-90);;
 	speed) for c in compute draw; do run 120 "$c" as "$T/mtlbench" $c; r=$?; save ""; grep -a "^bench" "$T/out" >> "$R"; note $r "mtlbench $c"; [ -z "$BAD" ] || break; done;;
+	ending) for c in 41 43; do one 90 "$c" as "$T/rttest" $c || break; done;; # late on purpose: a program too long for the watchdog, one that ends with work on the card
 	desktop) : > "$T/out"; n=windowserver; w=$(ws); [ -n "$w" ] && [ "$w" = "$WS" ]; note $? "WindowServer never restarted ($WS, now $w)"
 		n=software; ! lsof -p "$(echo $w | tr ' ' ,)" 2>/dev/null | grep -q "libanametal\|libvulkan"; note $? "the desktop is still drawn by the processor (no Metal layer in WindowServer)";;
 	esac

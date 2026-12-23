@@ -49,19 +49,20 @@ checksums. The gate is loaded into every program that asks for a Metal device, `
 
 ## Testing it
 
-    sudo sh /Volumes/SMOKE/metal/m            everything, about three minutes
-    sudo sh /Volumes/SMOKE/metal/m PART…      only these: state gate compute runtime render picture window speed desktop
+    sudo sh /Volumes/SMOKE/metal/m            everything, about four minutes
+    sudo sh /Volumes/SMOKE/metal/m PART…      only these: state gate compute runtime render picture window speed ending desktop
 
 | Part | What it asks |
 |---|---|
 | state | boot line, the service, NVClean, the installed files |
 | gate | a program that doesn't ask gets no device; one that asks gets the card |
 | compute | 39 compute programs, results compared |
-| runtime | 45 checks of the Metal interface: buffers, events, heaps, errors |
+| runtime | 43 checks of the Metal interface: buffers, events, heaps, errors |
 | render | 54 checks of drawing and textures |
 | picture | a picture drawn, read back and saved on the stick |
 | window | a window for 10 s; **look at it**, the script only counts frames |
 | speed | latency, copies, fill |
+| ending | the other two runtime checks, late on purpose: a shader too long for the watchdog, and a program that exits with work on the card |
 | desktop | WindowServer never restarted and has no Metal layer in it |
 
 The programs run as the logged-in user. Every case has a time limit and is written to the stick before it starts. A case that doesn't end, a lost device or an Xid stops everything. A part ends after five
@@ -75,11 +76,15 @@ wrong results, and the parts after a failed one are left out (`METAL_GO_ON=1` li
 
 - `anametal=1`, files installed, before and after a restart: desktop as before; WindowServer, Dock and Finder have neither the gate nor the layer open.
 - The normal collection and boot line with the files installed: desktop as before, no Metal device for anybody.
-- **The whole test command with lavapipe** (Mesa's Vulkan on the processor, only in the VM): compute 39 of 39, runtime 45 of 45, render 54 of 54, picture, window, speed, desktop.
-- The installer: install, install twice, check, undo, undo with older files there before (they come back), undo from the disk, another macOS build refused, a damaged file refused, a failure in the middle.
+- **The whole test command with lavapipe** (Mesa's Vulkan on the processor, only in the VM), after installing and restarting: compute 39 of 39, runtime 45 of 45 (two of them in `ending`), render 54 of 54, picture, window, speed, desktop.
+- The installer: install, install twice, check, undo, undo with older files there before (they come back), undo from the disk, another macOS build refused, a damaged file refused, a failure in the middle, the installer killed in the middle (`undo` cleans up).
 
-**QEMU, a private variant with a faked GTX 1650.** It takes work and finishes it but computes nothing. Metal names the card, NVK compiles all 39 compute programs for TU116, no program crashes or hangs in
-compute, render, picture and window. The data checks fail, as they must.
+- **Crash reports in the VM:** NotificationCenter and AXVisualSupportAgent crash there now and then, with and without Metal. Six idle boots of about three minutes compared: the number follows the VM's disk (4 and 7 on one, 16 and 13 or 14 on
+  another), not the service or the files; after `undo` it is the same. No other process of the desktop crashed.
+- One screenshot of the test window had a cut across the triangle, as if it showed two frames. Not looked into; the test plan asks to watch for it on the card.
+
+**QEMU, a private variant with a faked GTX 1650.** It takes work and finishes it but computes nothing. Metal names the card, NVK compiles all 39 compute programs for TU116, and no program crashes or
+hangs in compute, runtime, render, picture and window. The data checks fail, as they must.
 
 **Not tested:** anything on the GTX 1650. Normal apps, several Metal programs at once for long, sleep.
 
@@ -90,6 +95,7 @@ destinal ran the same suites on an RTX 3050 Ti in a VM with 26C62: 39, 45 and 51
 - **A library without a code signature is killed on 26C5056a**, and one whose string table is not at a multiple of 8 is refused by dyld ("mis-aligned LINKEDIT string pool"). `llvm-install-name-tool`, which CMake runs
   on install, causes the second. `build.sh` takes the loader from the build folder and checks every file for both.
 - **Replace a library by copying the new one next to it and moving it over** (destinal). Written in place, it keeps a stale signature, which shows up as "no Metal device" too.
+- **`rttest` could loop forever** on a card that computes nothing: a 32-bit counter that is multiplied by 4 went to 0. Fixed.
 - **`mtlbench` could loop forever** in its copy part; destinal's fix `0bd9ceac` is in.
 - **lavapipe on this macOS:** Mesa asks for `MAP_JIT` memory to see whether it may compile, and gets "invalid argument". Writing first and making the memory executable afterwards works, so for a test in a VM the answer of
   `os_probe_jit_allowed` can be overridden. It must never go to a real disk.
