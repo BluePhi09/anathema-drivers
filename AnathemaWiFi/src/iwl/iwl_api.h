@@ -632,6 +632,24 @@ struct iwl_scan_channel_cfg_umac {
 	uint8_t iter_count;
 	uint8_t iter_interval;
 } IWL_PACKED;
+/* One channel of a scan. Up to version 16 the band has a byte of its own and bits 30-31 of the flags must stay 0: a
+ * real AX201 (QuZ, firmware 77, version 15) stops with 0x20103607 when they say "2.4 GHz". From version 17 on it is
+ * the other way round: the byte is a power limit (0: none) and the band is in the flags.
+ * directed: bit 0, send the probe of direct_scan[0] here (iwl_mvm_umac_scan_cfg_channels_v7). Without it no directed
+ * probe goes out, so a hidden network is never found. Linux sets it for an active scan without a name, too. */
+static inline void iwl_scan_set_channel(struct iwl_scan_channel_cfg_umac *c, uint8_t ver, uint8_t channel, uint8_t band,
+    int directed)
+{
+	c->flags = directed ? 1u : 0;
+	c->channel_num = channel;
+	c->band = 0;
+	if (ver < 17)
+		c->band = band;
+	else
+		c->flags |= (uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS;
+	c->iter_count = 1;
+	c->iter_interval = 0;
+}
 struct iwl_scan_channel_params_v7 {
 	uint8_t flags;
 	uint8_t count;

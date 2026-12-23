@@ -405,6 +405,8 @@ public:
 	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
+	void watchErrors();
+	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
 	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
 	void fwFailed(const char *what);
 	void dropDevice(int reason);
@@ -849,8 +851,7 @@ bool IwlBackend::transInit()
 	}
 	fwDead = false;
 	confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_FH_ERR, MSIX_HW_INT_CAUSES_REG_ALIVE |
-	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_SW_ERR |
-	    MSIX_HW_INT_CAUSES_REG_HW_ERR | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
+	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
 	readMac();
 	if (radioOff()) {
 		/* loading firmware into a card whose radio is off leads nowhere (iwx_run_init_mvm_ucode refuses too) */
@@ -881,7 +882,8 @@ bool IwlBackend::transInit()
 }
 
 /* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
- * A reset clears the table and the masks */
+ * A reset clears the table and the masks, but not the causes: what a firmware that crashed has left there would be
+ * taken for a crash of the next one while it loads, so it goes first */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
@@ -889,8 +891,22 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	for (int i = 0; i < 48; i++)
 		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
+	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
+	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
+		LOG("causes from before the reset: hw 0x%08x, fh 0x%08x", hw, fh);
+	wr(CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_FH_ERR);
+	wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	hwErrOn = hwOn & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
 	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
 	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
+}
+
+/* the firmware is ALIVE: from now on its errors are its own. iwlwifi, too, unmasks only ALIVE while it loads
+ * (iwl_enable_fw_load_int_ctx_info) and the rest after it */
+void IwlBackend::watchErrors()
+{
+	hwErrOn = MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	wr(CSR_MSIX_HW_INT_MASK_AD, rd(CSR_MSIX_HW_INT_MASK_AD) & ~hwErrOn);
 }
 
 /* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
@@ -1042,7 +1058,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
 		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
-	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
+	if ((hw & hwErrOn) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
 		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
 		fwDead = true;
 		post(EV_FW_ERROR);
@@ -1782,6 +1798,7 @@ int IwlBackend::fwInit()
 		    rd(CSR_MSIX_HW_INT_CAUSES_AD));
 		return kWiFiErrIO;
 	}
+	watchErrors();
 	if (gen3 && gen3LoadPnvm() != kWiFiOK)
 		return kWiFiErrIO;
 	iwl_init_extended_cfg_cmd ext = { IWL_BIT(IWL_INIT_NVM) };
@@ -2081,17 +2098,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	auto addChan = [&](uint8_t ch) {
 		if (n >= SCAN_MAX_NUM_CHANS_V3 || !channelOk(ch))
 			return;                         /* (a channel this card may not use here) */
-		iwl_scan_channel_cfg_umac &c = s.channel_params.channel_config[n++];
-		c.channel_num = ch;
-		uint8_t band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
-		if (scanVer < 17)
-			c.band = band;          /* from v17 on this byte is the PSD limit, and the band is in the flags only */
-		/* bit 0: send the probe of direct_scan[0] here (the SSID bitmap iwlmvm puts in every channel's flags,
-		 * iwl_mvm_umac_scan_cfg_channels_v7). Without it no directed probe goes out, so a hidden network is
-		 * never found (the model checks this) */
-		c.flags = ((uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
-		c.iter_count = 1;
-		c.iter_interval = 0;
+		iwl_scan_set_channel(&s.channel_params.channel_config[n++], scanVer, ch, ch <= 14 ? PHY_BAND_24 : PHY_BAND_5, !q.passive);
 	};
 	if (q.nChannels) {
 		for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
