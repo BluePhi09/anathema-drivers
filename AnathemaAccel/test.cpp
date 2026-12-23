@@ -1,10 +1,39 @@
-// host test for metal_policy.h (Metal layer, display pipes): clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
+// host test for metal_policy.h (Metal layer, display pipes) and copywindow.h (the frame copy): clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
 #include "metal_policy.h"
+#include "copywindow.h"
 #include <assert.h>
 #include <stdio.h>
 
+// a frame copied window by window: every row that lies in the memory once and in order, never a byte mapped past the memory's
+// end, never more pages than max (and one for a start inside a page)
+static void copyWindows(uint64_t off, uint32_t px, uint32_t h, uint32_t bpr, uint64_t size, uint64_t max)
+{
+	uint32_t y = 0;
+	while (y < h) {
+		const uint64_t at = off + (uint64_t)y * bpr;
+		uint64_t start, len;
+		const uint32_t n = anaCopyWindow(at, (uint64_t)px * 4, bpr, h - y, size, max, &start, &len);
+		if (!n) break;
+		assert(n <= h - y && !(start & 4095) && start <= at && at - start < 4096);
+		assert(start + len == at + (uint64_t)(n - 1) * bpr + (uint64_t)px * 4 && start + len <= size);
+		assert(len <= max || n == 1);
+		assert(((len + 4095) >> 12) <= (max >> 12) || n == 1);
+		y += n;
+	}
+	assert(y == h || off + (uint64_t)y * bpr + (uint64_t)px * 4 > size);
+}
+
 int main()
 {
+	const uint64_t MiB = 1 << 20;
+	copyWindows(0, 1920, 1080, 7680, 1080ull * 7680, MiB);
+	copyWindows(0, 3840, 2160, 15360, 2160ull * 15360, MiB);
+	copyWindows(0, 2560, 1440, 10240 + 64, 1440ull * 10304, MiB);
+	copyWindows(100, 1001, 777, 4032, 100 + 776 * 4032 + 1001 * 4, MiB);     // ends with the last pixel, not with the row
+	copyWindows(0, 1920, 1080, 7680, 500 * 7680 + 5, MiB);                    // less memory than the frame says
+	copyWindows(9000, 1920, 1080, 7680, 100, MiB);                            // none of it
+	copyWindows(4095, 64, 40, 256, 4095 + 40 * 256, 8192);
+	copyWindows(0, 1920, 8, 7680, 8 * 7680, 4096);                            // a row larger than the window
 	// on by default with a 3D side, whatever the device; anametal=0 off; no 3D side and no arg: off, as before
 	assert(anaMetalWay(false, 0, true, true) == kAnaMetalDefault);
 	assert(anaMetalWay(false, 0, true, false) == kAnaMetalDefault);   // a later backend's 3D side (NVClean, Intel)
@@ -28,6 +57,6 @@ int main()
 	assert(anaPipeOpenLooksForLayer(4, true, false));
 	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
 	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
-	puts("metal policy: ok");
+	puts("metal policy, copy windows: ok");
 	return 0;
 }

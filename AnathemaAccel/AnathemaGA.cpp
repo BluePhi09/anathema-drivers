@@ -19,6 +19,7 @@
 #include <mach/mach_time.h>
 #include "RuntimeVT.h"
 #include "metal_policy.h"
+#include "copywindow.h"
 #include "AnaScanout.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
@@ -1037,6 +1038,7 @@ static void dp_logSummary()
 	}
 	if (gOutside) IOLog("anathema-dp: %u writes to the framebuffer by somebody else so far\n", gOutside);
 }
+static const uint64_t dpCopyWindow = 1024 * 1024;        // bytes of a frame mapped at a time (dp_show)
 static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart, gFlips, gFlipNs;
 
 // Zero copy: a plane-0 surface whose pixels are a virtio-gpu blob (made over a blob's mapping in the host-visible
@@ -1211,19 +1213,10 @@ static void dp_show(void *self, uintptr_t tx)
 		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
 		return;
 	}
-	uint64_t t0 = mach_absolute_time();
-	IOMemoryMap *map = md->map();
-	if (!map)
-		return;
-	if (off >= map->getLength()) {
-		map->release();
-		return;
-	}
-	uint64_t t1 = mach_absolute_time();
-	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
-	uint64_t srcLen = map->getLength();
-	uint32_t rows = h < sc->height ? h : sc->height;
-	uint32_t px = w < sc->width ? w : sc->width;
+	const uint64_t t0 = mach_absolute_time(), srcLen = md->getLength();
+	if (off >= srcLen) return;
+	const uint32_t rows = h < sc->height ? h : sc->height;
+	const uint32_t px = w < sc->width ? w : sc->width;
 	// the surface's pixels as the framebuffer's 32-bit xRGB: 8-bit BGRA copies as it is; 10-bit ARGB2101010
 	// ('l10r', 'w30r': CoreDisplay's BGR10A2 surfaces) keeps the top 8 bits of each channel; anything else (half
 	// float 'RGhA', 8- or 16-bit formats) is not shown rather than shown wrong
@@ -1237,31 +1230,52 @@ static void dp_show(void *self, uintptr_t tx)
 			IOLog("anathema-dp: surface format %08x (%u bytes/pixel) is not shown on this %u-byte framebuffer\n",
 			      fmt, spp, sc->depthBytes);
 		}
-		map->release();
 		return;
 	}
+	// The pages of a mapping are entered when it is made (kIOMapPrefault, which wants them wired). A plain mapping gets
+	// them one by one, by a page fault each in the copy, and that was most of its time: 18 to 21 ms for the 2025 pages of
+	// 1920x1080 in a VM on a Ryzen 5900HS, 4.4 on an i7-4790K; the same bytes again through the same mapping took 1.0
+	// and 1.4. A window at a time: a page WindowServer has mapped as well takes an entry from a small reserve of the
+	// kernel for every further mapping, and the kernel panics when that runs out (xnu, pmap_enter: "Mapping alias chain
+	// exhaustion"; at least 2000 entries, a 4K frame has 8100 pages).
+	const bool wired = md->prepare() == kIOReturnSuccess;
+	uint64_t mapping = 0;
 	// (AnathemaFB's own writes check must not take this copy for somebody else's)
 	if (p.ops->copyBegin) p.ops->copyBegin(fb);
-	for (uint32_t y = 0; y < rows; y++) {
-		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
-			break;
-		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
-		const uint8_t *line = src + (size_t)y * bpr;
-		if (!ten) {
-			memcpy(dst, line, (size_t)px * 4);
-			continue;
+	for (uint32_t y = 0; y < rows;) {
+		const uint64_t at = off + (uint64_t)y * bpr;
+		uint64_t start, len;
+		const uint32_t n = anaCopyWindow(at, (uint64_t)px * 4, bpr, rows - y, srcLen, dpCopyWindow, &start, &len);
+		if (!n) break;                                       // (rows past the end of the surface's memory are left out)
+		const uint64_t m0 = mach_absolute_time();
+		const IOOptionBits opt = kIOMapAnywhere | kIOMapReadOnly;
+		IOMemoryMap *map = wired ? md->createMappingInTask(kernel_task, 0, opt | kIOMapPrefault, start, len) : nullptr;
+		if (!map) map = md->createMappingInTask(kernel_task, 0, opt, start, len);
+		if (!map) break;
+		const uint64_t m1 = mach_absolute_time();
+		const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (at - start);
+		for (uint32_t k = 0; k < n; k++, y++) {
+			uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
+			const uint8_t *line = src + (size_t)k * bpr;
+			if (!ten) {
+				memcpy(dst, line, (size_t)px * 4);
+				continue;
+			}
+			const uint32_t *s32 = (const uint32_t *)line;
+			uint32_t *d32 = (uint32_t *)dst;
+			for (uint32_t x = 0; x < px; x++) {
+				uint32_t v = s32[x];
+				d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
+			}
 		}
-		const uint32_t *s32 = (const uint32_t *)line;
-		uint32_t *d32 = (uint32_t *)dst;
-		for (uint32_t x = 0; x < px; x++) {
-			uint32_t v = s32[x];
-			d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
-		}
+		const uint64_t m2 = mach_absolute_time();
+		map->release();
+		mapping += m1 - m0 + (mach_absolute_time() - m2);
 	}
-	uint64_t t2 = mach_absolute_time();
-	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
+	if (wired) md->complete();
+	const uint64_t t2 = mach_absolute_time(), t1 = t0 + mapping;
+	dp_noteSurface(sfc_getSurfaceID(sfc), px, rows, fmt, sc->base, sc->rowBytes, (uint64_t)sc->rowBytes * rows);
 	if (track) dp_logAfter(sc, sfc, false);
-	map->release();
 	// transactions per second as a property of the pipe (the display path's screen rate)
 	if (metalOn(p.ga)) {
 		uint64_t now = mach_absolute_time(), ns = 0;
