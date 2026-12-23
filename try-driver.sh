@@ -26,6 +26,18 @@ if [ "${1:-}" = report ]; then
       echo "== files: $(diskutil list | grep -c ' EFI ') boot partitions"; sysctl -n machdep.cpu.brand_string kern.boottime
       echo "== cards"; ioreg -r -c IOPCIDevice -l -w0 | grep -E '\+-o |"(IOName|vendor-id|device-id|revision-id|subsystem-vendor-id|subsystem-id|AnathemaRGE chip revision)"' |
           grep -A7 -E '\+-o (ethernet|pci10ec|pci8086|GBE|GLAN|RTL)' | cut -c1-160
+      echo "== chip"
+      revs=$(ioreg -r -c IOPCIDevice -l -w0 | sed -n 's/.*"AnathemaRGE chip revision" = \([0-9]*\).*/\1/p' | sort -u)
+      [ -n "$revs" ] || echo "no Realtek 2.5 or 5 gigabit card seen by our driver (or this start ran without it)"
+      for v in $revs; do
+          x=$(printf '0x%08x' "$v")
+          case $x in
+          0x609*|0x641*|0x681*|0x688*|0x689*|0x649*|0x64a*) echo "revision $x: this chip is handled by our driver (AnathemaRGE)" ;;
+          0x708*) echo "revision $x (RTL8125CP): this chip is handled by Apple's driver, as before. The new driver changes nothing on this PC" ;;
+          0x7cf*) echo "revision $x: the card did not answer. Please tell us" ;;
+          *) echo "revision $x: our driver does not know this chip and leaves it to Apple's. Please tell us" ;;
+          esac
+      done
       echo "== our driver"; ioreg -r -c AnathemaRGE -l -w0 | grep -E '\+-o |"(IOModel|IOLinkSpeed|IOLinkStatus|IOActiveMedium|BSD Name)"' | cut -c1-160
       echo "== Apple's driver"; ioreg -r -c AppleEthernetRL -w0 | head -5 | cut -c1-160
       echo "== loaded"; kmutil showloaded 2>/dev/null | grep -iE 'rge|EthernetRL' | cut -c1-160
