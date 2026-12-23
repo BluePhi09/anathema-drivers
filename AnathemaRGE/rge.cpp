@@ -1413,8 +1413,8 @@ rge_lost_intr(struct rge_softc *sc, struct rge_lostintr *l)
 
 /*
  * rge_attach: the revision probe and what the attach hook does before the interface exists. The firmware the
- * hook loads from disk comes from rge_fw.h instead; 8127 revisions are refused (AnathemaRGE matches 10ec:8125 and
- * 10ec:8126 only).
+ * hook loads from disk comes from rge_fw.h instead; 8127 revisions are refused (AnathemaRGE matches 10ec:8125,
+ * 10ec:8126 and 10ec:3000, the Killer E3000: an RTL8125 under another id, as in OpenBSD's rge_devices).
  */
 int
 rge_attach(struct rge_softc *sc)
