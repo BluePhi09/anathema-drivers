@@ -7,9 +7,11 @@
 set -u
 out=${1:-$(cd "$(dirname "$0")" && pwd)/wifi-report.txt}; t=${WIFI_REPORT_TEST:-}
 [ -n "$t" ] || [ "$(id -u)" = 0 ] || { echo "wifi-report: start it with sudo"; exit 1; }
-klog() { if [ -n "$t" ]; then cat "$t/log"; else
-    since=$(sysctl -n kern.boottime | sed 's/.*sec = \([0-9]*\),.*/\1/')
-    log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "AnathemaWiFi: "' 2>/dev/null
+klog() { if [ -n "$t" ]; then cat "$t/log"; else   # the system log goes back further, but is not written on every system: whichever has more of our lines
+    since=$(sysctl -n kern.boottime | sed 's/.*[{] sec = \([0-9]*\),.*/\1/')
+    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "AnathemaWiFi: "' 2>/dev/null | grep 'AnathemaWiFi: ')
+    b=$(dmesg 2>/dev/null | grep 'AnathemaWiFi: ')
+    if [ "$(echo "$a" | wc -l)" -gt "$(echo "$b" | wc -l)" ]; then echo "$a"; else echo "$b"; fi
 fi; }
 pci() { if [ -n "$t" ]; then cat "$t/pci"; else ioreg -r -c IOPCIDevice -d 1 -l -w0; fi; }
 airport() { if [ -n "$t" ]; then cat "$t/airport"; else system_profiler SPAirPortDataType 2>/dev/null; fi; }
@@ -50,12 +52,12 @@ END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the 
     [ -n "$t" ] || { echo "== our driver in this start"; kmutil showloaded 2>/dev/null | grep -oE 'net\.summyt\.anathema\.(wifi|io80211)' | sort -u | grep . || echo "not loaded"; }
     echo "== what the driver said"; klog | facts
     echo "== the network joined now, as macOS sees it"
-    airport | awk '/Current Network Information:/ { on = 1 } /Other Local Wi-Fi Networks:/ { on = 0; o = 1 }
+    airport | awk '/Current Network Information:/ { on = 1 } /^ *(Other )?Local Wi-Fi Networks:/ { on = 0; o = 1 }
 	on && /^ *PHY Mode: 802\.11[a-z\/]*$/ || on && /^ *Transmit Rate: [0-9]+$/ || on && /^ *Channel: [0-9]+ \([0-9]GHz, [0-9]+MHz\)$/ || on && /^ *Signal \/ Noise: -?[0-9]+ dBm \/ -?[0-9]+ dBm$/ || on && /^ *Security: [A-Za-z0-9 \/]+$/ { sub(/^ */, ""); print; k = 1 }
 	o && /^ *PHY Mode: / { others++ } END { if (!k) print "none"; print "other networks macOS lists: " others + 0 }'
     if [ -z "$t" ]; then
         g=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
-        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|[0-9./]+ ms$'; else echo "no router"; fi
+        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "no router"; fi
     fi
 } > "$out" 2>/dev/null
 echo "wifi-report: wrote $out. Nothing was sent; read it before you pass it on"
