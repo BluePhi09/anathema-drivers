@@ -791,7 +791,7 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		 * its later buffers hold is frame, not a packet's head */
 		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
 		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va + (size_t)i * kRxBuf,
-		    len <= kRxBuf ? len : kRxBuf, c3 ? 32 : 24);
+		    len <= kRxBuf ? len : kRxBuf, 24);
 		if (last && !r.skip && len >= 4 && len <= kRxBuf)
 			handlePacket(r.bufs.va + (size_t)i * kRxBuf, len);
 		else if (last)
@@ -835,7 +835,7 @@ uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 void Mt76Backend::logNoAnswer()
 {
 	LOG("no answer: command ring cpu %u dma %u; HOST_INT_STA 0x%08x ENA 0x%08x, MAC ENA 0x%08x, MCU_CMD 0x%08x",
-	    rd(MT_TX_RING(mcuRing) + 8), rd(MT_TX_RING(mcuRing) + 12), rd(MT_WFDMA0_HOST_INT_STA),
+	    rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 8), rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12), rd(MT_WFDMA0_HOST_INT_STA),
 	    rd(MT_WFDMA0_HOST_INT_ENA), rd(MT_PCIE_MAC_INT_ENABLE), rd(MT_MCU_CMD));
 	LOG("no answer: CONN_ON_MISC 0x%08x, LPCTL 0x%08x, GLO_CFG 0x%08x; %u interrupts, %u packets received",
 	    rd(MT_CONN_ON_MISC), rd(MT_CONN_ON_LPCTL), rd(MT_WFDMA0_GLO_CFG), (unsigned)irqCount, seen.total);
