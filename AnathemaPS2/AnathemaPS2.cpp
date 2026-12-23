@@ -139,7 +139,7 @@ class AnathemaPS2 : public IOService {
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
-    bool polled, asleep, full;
+    bool polled, asleep, full, forced;
     uint8_t config;         // the controller's configuration byte, without
     uint8_t lines;          // the interrupts to have on, as bits of it
     IOACPIPlatformDevice *node[2];          // the keyboard's and the mouse's in ACPI, if it has them
@@ -372,7 +372,22 @@ public:
         if (!node[0] && !node[1] && arg != 1) return idle("no PS/2 keyboard or mouse in ACPI, ports not touched");
         if (inb_(kStatus) == 0xff) return idle("no controller at port 0x64");       // reads as all ones
         if (!portLock && !(portLock = IOLockAlloc())) return false;
-        bool kbd = node[0] || arg == 1, mouse = node[1] || arg == 1;
+        forced = arg == 1;
+        // Not here: a port with nothing on it takes a second to say so, and matching on IOResources waits for this start,
+        // the root disk with it (10 s later in QEMU, when IOKit also tried again and again)
+        thread_t t;
+        retain();
+        if (kernel_thread_start(looking, this, &t) != KERN_SUCCESS) { release(); return idle("no thread"); }
+        thread_deallocate(t);
+        return true;
+    }
+    static void looking(void *self, wait_result_t) {
+        ((AnathemaPS2 *)self)->lookForDevices();
+        ((AnathemaPS2 *)self)->release();
+        thread_terminate(current_thread());
+    }
+    bool lookForDevices() {
+        bool kbd = node[0] || forced, mouse = node[1] || forced;
         if (!configure(&kbd, &mouse)) return idle("the controller does not answer");
         if (!kbd && !mouse) return idle("nothing plugged in");
         if (kbd) keyboard = publish(false);
@@ -390,7 +405,7 @@ public:
             {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
         };
         PMinit();
-        provider->joinPMtree(this);
+        getProvider()->joinPMtree(this);
         registerPowerDriver(this, states, 2);
         makeUsable();
         registerService();
