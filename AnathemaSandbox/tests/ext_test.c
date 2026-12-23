@@ -10,7 +10,7 @@ static void anx_mem_free(void *p, size_t n) { (void)n; live--; free(p); }
 #include "../procs.h"
 
 static void hexs(const uint8_t *d, int n, char *o) {
-    for (int i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", d[i]);
+    for (int i = 0; i < n; i++) snprintf(o + 2 * i, 3, "%02x", d[i]);
 }
 static int sha_is(const char *m, const char *want) {
     struct anx_sha s;
@@ -105,7 +105,7 @@ static void rnd_path(char *o, int file) {
     if (!file && rand() % 4 == 0) return;
     if (!n && rand() % 8 == 0) strcpy(o, "/");
     n += !n;
-    while (n--) sprintf(o + strlen(o), "%s%s", file || rand() % 2 ? "/" : ".", seg[rand() % 8]);
+    while (n--) snprintf(o + strlen(o), 16, "%s%s", file || rand() % 2 ? "/" : ".", seg[rand() % 8]);
     if (!*o && file) strcpy(o, "/");
 }
 static void against_the_list(void) {
@@ -162,7 +162,7 @@ static void limits(void) {
     uint64_t h = 1, h1 = 0;
     for (i = 0; h; i++) {
         memcpy(sig, &i, 4);
-        int n = sprintf(d, "/users/ada/a directory/file number %u", i);
+        int n = snprintf(d, sizeof d, "/users/ada/a directory/file number %u", i);
         h = anx_ext_add(&x, ANX_EXT_FILE, 0, sig, "r", 1, d, n);
         if (!i) h1 = h;
     }
