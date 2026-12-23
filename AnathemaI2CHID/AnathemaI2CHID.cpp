@@ -4,7 +4,9 @@
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
-// else it is polled every 8 ms. A precision touchpad stays in its mouse mode.
+// else it is polled every 8 ms, as is one whose interrupt never comes or never stops (input_watch.h). A precision
+// touchpad stays in its mouse mode. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
+// these controllers too. "AnathemaI2CHID state" in the registry, on the controller's nub, says how far it came.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -17,6 +19,7 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include "i2chid.h"
+#include "../shared/input_watch.h"
 
 enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
 
@@ -76,6 +79,10 @@ public:
     uint8_t address;
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
+    bool polled;
+    InputWatch watch;
+    uint32_t reports;
+    char wired[112];                // its interrupt in words
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
@@ -106,15 +113,18 @@ public:
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
     }
-    void poll() {
+    /* whether it had a report */
+    bool poll() {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
-        if (!transfer(controller, address, nullptr, 0, buffer, max)) return;
+        if (!transfer(controller, address, nullptr, 0, buffer, max)) return false;
         size_t n = hid_input(buffer, max);
-        if (!n) return;
+        if (!n) return false;
+        reports++;
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, n, kIODirectionOut);
-        if (!d) return;
+        if (!d) return true;
         handleReport(d, kIOHIDReportTypeInput, 0);
         d->release();
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CDevice, IOHIDDevice)
@@ -129,11 +139,20 @@ class AnathemaI2CHID : public IOService {
     IOTimerEventSource *timer;
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
-    bool polled, asleep;
+    bool asleep;
+    uint32_t ticks;
     IOPCIDevice *pci;
+    char stage[200];                // how far start came, for a report
     IORegistryEntry *node;          // the controller in the ACPI plane
 
+    static uint32_t cfgRead(void *d, int r) { return ((IOPCIDevice *)d)->configRead32((UInt8)r); }
+    static void cfgWrite(void *d, int r, uint32_t v) { ((IOPCIDevice *)d)->configWrite32((UInt8)r, v); }
+    static void cfgWait(void *, uint32_t us) { IOSleep(us / 1000); }
+
     void enablePCI() {
+        UInt8 pm = 0;
+        if (pci->findPCICapability(kIOPCICapabilityIDPowerManagement, &pm) && lpss_wake(cfgRead, cfgWrite, cfgWait, pci, pm))
+            IOLog("AnathemaI2CHID: %s was asleep (D3)\n", pci->getName());
         pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
         pci->setMemoryEnable(true);
         pci->setBusMasterEnable(true);
@@ -226,16 +245,24 @@ class AnathemaI2CHID : public IOService {
         OSSafeReleaseNULL(o);
         if (!address || count >= kMaxDevices) return;
         if (!descriptorRegister(child, &reg)) {
-            IOLog("AnathemaI2CHID: %s at 0x%x: no HID descriptor register (_DSM)\n", child->getName(), address);
+            say("%s at 0x%x: no HID descriptor register (_DSM)", child->getName(), address);
+            IOLog("AnathemaI2CHID: %s\n", stage);
             return;
         }
         run(child, "_PS0");
         IOSleep(60);
+        say("%s at 0x%x, register 0x%x: no HID descriptor", child->getName(), address, reg);
         AnathemaI2CDevice *h = OSTypeAlloc(AnathemaI2CDevice);
         if (!h) return;
         h->controller = &c;
         h->address = address;
-        if (!readRegister(&c, address, reg, raw, sizeof(raw)) || !hid_descriptor(raw, &h->hid)) {
+        // a sleeping pad may refuse the first access and wakes up on it
+        bool read = false;
+        for (int i = 0; i < 3 && !read; i++) {
+            if (i) IOSleep(20);
+            read = readRegister(&c, address, reg, raw, sizeof(raw)) && hid_descriptor(raw, &h->hid);
+        }
+        if (!read) {
             IOLog("AnathemaI2CHID: no HID descriptor at address 0x%x register 0x%x\n", address, reg);
             h->release();
             return;
@@ -249,6 +276,7 @@ class AnathemaI2CHID : public IOService {
         if (!h->attach(this)) failed = "attach";
         else if (!h->start(this)) { h->detach(this); failed = "start (report descriptor)"; }
         if (failed) {
+            say("%s at 0x%x: %04x:%04x: %s failed", child->getName(), address, h->hid.vendor, h->hid.product, failed);
             IOLog("AnathemaI2CHID: %04x:%04x at 0x%x: %s failed\n", h->hid.vendor, h->hid.product, address, failed);
             h->release();
             return;
@@ -257,12 +285,19 @@ class AnathemaI2CHID : public IOService {
         devices[count++] = h;
         child->retain();
         h->node = child;
+        strlcpy(h->wired, "no interrupt in ACPI", sizeof(h->wired));
         IOService *nub = OSDynamicCast(IOService, child);
-        if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
+        OSArray *specs = nub ? OSDynamicCast(OSArray, nub->getProperty(gIOInterruptSpecifiersKey)) : nullptr;
+        if (specs) {
+            OSData *spec = OSDynamicCast(OSData, specs->getObject(0));
+            const uint32_t *w = spec && spec->getLength() >= 8 ? (const uint32_t *)spec->getBytesNoCopy() : nullptr;
+            if (w) snprintf(h->wired, sizeof(h->wired), "irq %u %s %s", (unsigned)w[0], w[1] & 1 ? "level" : "edge",
+                            w[1] & 2 ? "low" : "high");
             h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
+        }
         if (!h->interrupt) h->interrupt = gpioInterrupt(h, child);
         if (h->interrupt && loop->addEventSource(h->interrupt) != kIOReturnSuccess) OSSafeReleaseNULL(h->interrupt);
-        if (h->interrupt) h->interrupt->enable(); else polled = true;
+        if (h->interrupt) h->interrupt->enable(); else h->polled = true;
         IOLog("AnathemaI2CHID: %04x:%04x at 0x%x, %s\n", h->hid.vendor, h->hid.product, address,
               h->interrupt ? "interrupt" : "polled");
     }
@@ -349,6 +384,8 @@ class AnathemaI2CHID : public IOService {
         IOService *gpio = OSDynamicCast(IOService, node);
         const OSSymbol *name = gpio ? gpioController(gpio) : nullptr;
         OSSafeReleaseNULL(node);
+        snprintf(h->wired, sizeof(h->wired), "GPIO %u of %s %s %s%s", pin, path, (flags & GPIO_INT_EDGE) ? "edge" : "level",
+                 (flags & GPIO_INT_POLARITY) == GPIO_INT_ACTIVE_LOW ? "low" : "high", name ? "" : ", which has no driver");
         if (!name) {
             IOLog("AnathemaI2CHID: GPIO %u of %s has no driver: polled\n", pin, path);
             return nullptr;
@@ -394,57 +431,133 @@ class AnathemaI2CHID : public IOService {
         IORegistryIterator *it = IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively);
         IORegistryEntry *found = nullptr;
         while (IORegistryEntry *e = it && !found ? it->getNextObject() : nullptr) {
-            OSNumber *adr = OSDynamicCast(OSNumber, e->getProperty("_ADR"));
-            if (!adr || adr->unsigned64BitValue() != address) continue;
             IORegistryEntry *parent = e->copyParentEntry(plane);
             IOACPIPlatformDevice *root = OSDynamicCast(IOACPIPlatformDevice, parent);
             OSString *hid = root ? OSDynamicCast(OSString, root->getProperty("_HID")) : nullptr;
-            if (hid && (hid->isEqualTo("PNP0A08") || hid->isEqualTo("PNP0A03"))) { e->retain(); found = e; }
+            if (hid && (hid->isEqualTo("PNP0A08") || hid->isEqualTo("PNP0A03"))) {
+                // 11th gen Intel and later have _ADR as a method. An HP with Raptor Lake had no such property on the
+                // node (found by Knaphixis), so it is asked for then
+                OSObject *o = e->getProperty("_ADR") ? nullptr : evaluate(e, "_ADR");
+                OSNumber *adr = OSDynamicCast(OSNumber, o ? o : e->getProperty("_ADR"));
+                if (adr && adr->unsigned64BitValue() == address) { e->retain(); found = e; }
+                OSSafeReleaseNULL(o);
+            }
             OSSafeReleaseNULL(parent);
         }
         OSSafeReleaseNULL(it);
         return found;
     }
 
+    /* polled devices every 8 ms; the others every 250 ms until their interrupt has shown that it works */
     void poll() {
         if (asleep) return;         // setPowerState starts the timer again
-        for (int i = 0; i < count; i++) if (!devices[i]->interrupt) devices[i]->poll();
-        timer->setTimeoutMS(kPollMs);
+        bool polled = false, open = false;
+        for (int i = 0; i < count; i++) polled |= devices[i]->polled;
+        bool slow = !polled || ++ticks % (kWatchMs / kPollMs) == 0;
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            if (d->polled) d->poll();
+            else if (slow && !d->watch.proven && watch_clock(&d->watch, d->poll())) giveUp(d, "its interrupt does not come");
+            polled |= d->polled;
+            open |= !d->polled && !d->watch.proven;
+        }
+        if (polled || open) timer->setTimeoutMS(polled ? kPollMs : kWatchMs);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
         AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
         if (self->asleep) return;
-        for (int i = 0; i < self->count; i++) if (self->devices[i]->interrupt == source) self->devices[i]->poll();
+        for (int i = 0; i < self->count; i++) {
+            AnathemaI2CDevice *d = self->devices[i];
+            if (d->interrupt == source && !d->polled && watch_interrupt(&d->watch, d->poll()))
+                self->giveUp(d, "its interrupt does not stop");
+        }
+    }
+    void giveUp(AnathemaI2CDevice *d, const char *reason) {
+        d->interrupt->disable();            // not released: this can run in its handler. Switched off here it stays off
+        d->polled = true;
+        timer->setTimeoutMS(kPollMs);
+        strlcat(d->wired, " (", sizeof(d->wired));
+        strlcat(d->wired, reason, sizeof(d->wired));
+        strlcat(d->wired, ")", sizeof(d->wired));
+        report();
+        IOLog("AnathemaI2CHID: %04x:%04x: %s, polled from now on\n", d->hid.vendor, d->hid.product, reason);
+    }
+
+    void say(const char *format, ...) __attribute__((format(printf, 2, 3))) {
+        va_list a;
+        va_start(a, format);
+        vsnprintf(stage, sizeof(stage), format, a);
+        va_end(a);
+    }
+    void report() {
+        char s[640];
+        size_t n = strlcpy(s, count ? "working" : stage, sizeof(s));
+        for (int i = 0; i < count && n < sizeof(s) - 200; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts",
+                          d->node->getName(), d->hid.vendor, d->hid.product, d->address, d->wired,
+                          d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts);
+        }
+        setProperty("AnathemaI2CHID state", s);
+        if (IOService *p = getProvider()) p->setProperty("AnathemaI2CHID state", s);
+    }
+    bool fail() {
+        report();
+        IOLog("AnathemaI2CHID: %s: %s\n", getProvider() ? getProvider()->getName() : "?", stage);
+        return false;
+    }
+
+    /* a HID-over-I2C device: its _HID is the maker's, the id of the protocol is among the compatible ones */
+    static bool isHID(IORegistryEntry *e) {
+        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+        static const char *const ids[] = {"PNP0C50", "ACPI0C50"};
+        bool match = false;
+        for (const char *id : ids) {
+            OSString *s = d && !match ? OSString::withCString(id) : nullptr;
+            if (s) match = d->compareName(s, nullptr);
+            OSSafeReleaseNULL(s);
+        }
+        return match;
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
 
 public:
+    bool serializeProperties(OSSerialize *s) const override {      // the counts as they are now
+        if (count) const_cast<AnathemaI2CHID *>(this)->report();
+        return IOService::serializeProperties(s);
+    }
     bool start(IOService *provider) override {
         waitForNamespace();
         if (!IOService::start(provider)) return false;
         node = acpiNode(provider);
         const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
-        if (!node || !plane) { OSSafeReleaseNULL(node); return false; }
+        if (!node || !plane) { say("this controller is not in ACPI"); return fail(); }
+        // nothing of the hardware is touched before this
+        unsigned pads = 0;
+        OSIterator *it = node->getChildIterator(plane);
+        while (IORegistryEntry *e = it ? OSDynamicCast(IORegistryEntry, it->getNextObject()) : nullptr) pads += isHID(e);
+        if (!pads) { OSSafeReleaseNULL(it); say("%s: no HID device in ACPI, left alone", node->getName()); return fail(); }
+        it->reset();
         run(node, "_PS0");
         c.bus = {mmioRead, mmioWrite, mmioDelay, &c};
         c.lock = IOLockAlloc();
         loop = IOWorkLoop::workLoop();
-        bool ready = c.lock && loop && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
-        OSIterator *it = ready ? node->getChildIterator(plane) : nullptr;
-        if (it) readTiming(node, it);
-        while (it) {
-            IORegistryEntry *child = OSDynamicCast(IORegistryEntry, it->getNextObject());
-            if (!child) break;
-            addDevice(child);
+        timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
+        say("%s: its registers can't be mapped", node->getName());
+        bool ready = c.lock && timer && loop->addEventSource(timer) == kIOReturnSuccess && mapRegisters(provider);
+        uint32_t type = ready ? mmioRead(&c, DW_COMP_TYPE) : 0;
+        if (ready && type != DW_MAGIC) say("%s: no DesignWare controller there, it reads 0x%08x", node->getName(), (unsigned)type);
+        if (type == DW_MAGIC) {
+            readTiming(node, it);
+            say("%s: %u HID device%s in ACPI, none with an address on this bus", node->getName(), pads, pads == 1 ? "" : "s");
+            while (IORegistryEntry *child = OSDynamicCast(IORegistryEntry, it->getNextObject()))
+                if (isHID(child)) addDevice(child);
         }
         OSSafeReleaseNULL(it);
-        if (!count) return false;
-        if (polled) {
-            timer = IOTimerEventSource::timerEventSource(this, fired);
-            if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
-            timer->setTimeoutMS(kPollMs);
-        }
+        if (!count) return fail();
+        report();
+        timer->setTimeoutMS(kPollMs);
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
             {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
@@ -462,8 +575,8 @@ public:
         if (asleep == (state == 0)) return IOPMAckImplied;
         if (!state) {
             asleep = true;
-            for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->disable();
-            if (timer) timer->cancelTimeout();
+            for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->disable();
+            timer->cancelTimeout();
             return IOPMAckImplied;
         }
         run(node, "_PS0");
@@ -473,8 +586,8 @@ public:
         IOSleep(60);
         for (int i = 0; i < count; i++) devices[i]->startUp();
         asleep = false;
-        for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->enable();
-        if (timer) timer->setTimeoutMS(kPollMs);
+        for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->enable();
+        timer->setTimeoutMS(kPollMs);
         IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
               mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
         return IOPMAckImplied;
