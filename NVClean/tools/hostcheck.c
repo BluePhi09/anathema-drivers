@@ -47,6 +47,7 @@ void mk_log(const char *fmt, ...) { (void)fmt; }
 void mk_trace_pin(const char *fmt, ...) { (void)fmt; }
 
 #define NVC_HOSTCHECK
+#include "../src/kext/irqguard.h"
 #include "../src/nvos/family.c"
 #include "../src/nvos/mock.c"
 
@@ -71,6 +72,42 @@ static int family(uint16_t device, NvU32 boot42, int allow)
     fake_boot42 = boot42;
     untested = allow;
     return nvc_gpu_family(&d) ? d.family : -1;
+}
+
+/* The interrupt's guard with a stand-in for RM: every rm_share-th message is claimed (0: none), one message in step ns. */
+static uint64_t irq_now, irq_step;
+static uint32_t rm_calls, rm_share;
+static int rm_stand_in(void) { rm_calls++; return rm_share && rm_calls % rm_share == 0; }
+static uint64_t irq_clock(void) { return irq_now; }
+static int irq_run(struct nvc_irq_guard *g, int msi, uint32_t n, uint32_t share, uint64_t step)      /* messages until it is stuck, else n */
+{
+    rm_calls = 0; rm_share = share; irq_step = step;
+    for (uint32_t i = 0; i < n; i++, irq_now += irq_step)
+        if (nvc_irq_message(g, msi, rm_stand_in, irq_clock) == NVC_IRQ_STUCK) return (int)i;
+    return (int)n;
+}
+static void irq_checks(void)
+{
+    struct nvc_irq_guard g = { 0 };
+    irq_now = 5000000000ull;
+    /* thousands of short jobs a second, two of three messages find nothing to do: busy, never stuck, every one reaches RM */
+    CHECK(irq_run(&g, 1, 30000, 3, 100000) == 30000 && !g.paused && rm_calls == 30000 && g.busy_said);
+    /* the same on a line, which stays asserted while nobody clears it: stuck */
+    memset(&g, 0, sizeof(g));
+    CHECK(irq_run(&g, 0, 6000, 3, 100000) < 6000 && g.paused);
+    memset(&g, 0, sizeof(g));
+    CHECK(irq_run(&g, 0, 6000, 0, 600000) == 6000 && !g.paused);        /* 1667 a second for seconds: never */
+    /* messages that nobody claims: stuck. macOS goes on delivering them after disable(): none may reach RM in the pause */
+    memset(&g, 0, sizeof(g));
+    CHECK(irq_run(&g, 1, 6000, 0, 100000) == 2000 && g.paused && g.pause_ms == 1000);
+    CHECK(irq_run(&g, 1, 6000, 0, 100000) == 6000 && rm_calls == 0);
+    /* it comes back, by itself, once; stuck again soon: twice as long, 64 s at most; after a quiet minute from the start */
+    CHECK(nvc_irq_resume(&g, irq_now) && !nvc_irq_resume(&g, irq_now) && !g.paused);
+    CHECK(irq_run(&g, 1, 100, 1, 100000) == 100 && rm_calls == 100);
+    for (int i = 0; i < 8; i++) { CHECK(irq_run(&g, 1, 9000, 0, 100000) < 9000); CHECK(nvc_irq_resume(&g, irq_now)); }
+    CHECK(g.pause_ms == 64000);
+    irq_now += 60000000000ull;
+    CHECK(irq_run(&g, 1, 9000, 0, 100000) < 9000 && g.pause_ms == 1000);
 }
 
 int main(void)
@@ -115,6 +152,8 @@ int main(void)
     CHECK(nvc_family_of_boot42(0x17000000u) == NVC_FAMILY_NONE);       /* GA100 */
     CHECK(nvc_family_of_boot42(0x17200000u) == NVC_FAMILY_GA10X_AD10X);
     CHECK(nvc_family_of_boot42(0x19400000u) == NVC_FAMILY_GA10X_AD10X);
+
+    irq_checks();
 
     /* the probe's decision */
     reads = 0;

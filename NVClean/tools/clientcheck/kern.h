@@ -138,6 +138,7 @@ public:
 struct IOPCIDevice;
 struct IOWorkLoop;
 struct IOInterruptEventSource;
+struct IOTimerEventSource;
 struct IOExternalMethodDispatch;
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput;

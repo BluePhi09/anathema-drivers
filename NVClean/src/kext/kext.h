@@ -5,8 +5,10 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
+#include "irqguard.h"
 #include "../mk.h"
 
 void mk_init(void);
@@ -93,6 +95,7 @@ private:
     nvc_gpu_desc desc;
     IOWorkLoop *irqLoop;
     IOInterruptEventSource *irq;
+    IOTimerEventSource *irqBack;        // switches a paused interrupt on again
     UpFn upFn;
     RecordFn recordFn;
     void *upCtx;
@@ -100,10 +103,10 @@ private:
     volatile bool ended;
     bool setUpInterrupt();
     static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
-    // interrupt-storm guard (on the interrupt thread only)
-    uint64_t irqWindowNs, irqTraceNs;
-    uint32_t irqOurs, irqNotOurs, irqWindowNotOurs;
-    bool irqStopped;
+    static void interruptBack(OSObject *owner, IOTimerEventSource *timer);
+    // interrupt-storm guard (on the interrupt's work loop only)
+    nvc_irq_guard irqGuard;
+    uint64_t irqTraceNs;
     static void thread(void *arg);
     static void progress(void *ctx, const char *stage, int done, int ok);
 };

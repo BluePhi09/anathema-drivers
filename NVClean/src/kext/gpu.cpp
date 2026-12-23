@@ -258,6 +258,8 @@ bool NVCleanGPU::setUpInterrupt()
     if (msi >= 0) index = msi;
     irqLoop = IOWorkLoop::workLoop();
     if (!irqLoop) return false;
+    irqBack = IOTimerEventSource::timerEventSource(this, interruptBack);
+    if (!irqBack || irqLoop->addEventSource(irqBack) != kIOReturnSuccess) { OSSafeReleaseNULL(irqBack); return false; }
     irq = IOInterruptEventSource::interruptEventSource(this, interrupt, pci, index);
     if (!irq || irqLoop->addEventSource(irq) != kIOReturnSuccess) { OSSafeReleaseNULL(irq); return false; }
     desc.msi = msi >= 0;
@@ -268,28 +270,39 @@ bool NVCleanGPU::setUpInterrupt()
 }
 
 // On the event source's work loop thread, never in the primary interrupt: the resource manager's handler takes
-// sleeping locks. A level-triggered line the GPU keeps asserting while RM is not ready to clear it would run this
-// thread without pause; past kStormLimit unclaimed interrupts in one second the source is switched off and RM goes on
-// by polling (its GSP message queue does not need the interrupt).
+// sleeping locks. An interrupt that never stops (irqguard.h) is left alone for a while and RM goes on by polling (its
+// GSP message queue does not need the interrupt).
 void NVCleanGPU::interrupt(OSObject *owner, IOInterruptEventSource *src, int)
 {
-    static const uint32_t kStormLimit = 2000;
     NVCleanGPU *g = (NVCleanGPU *)owner;
     mk_stack_probe("interrupt");
-    int ours = nvc_gpu_interrupt();
-    uint64_t now = mk_now_ns();
-    if (ours) g->irqOurs++; else { g->irqNotOurs++; g->irqWindowNotOurs++; }
-    if (now - g->irqWindowNs >= 1000000000ULL) { g->irqWindowNs = now; g->irqWindowNotOurs = 0; }
-    if (now - g->irqTraceNs >= 100000000ULL || g->irqOurs + g->irqNotOurs == 1) {
+    const int what = nvc_irq_message(&g->irqGuard, g->desc.msi, nvc_gpu_interrupt, mk_now_ns);
+    if (what == NVC_IRQ_PAUSED) return;
+    const uint64_t now = mk_now_ns();
+    if (now - g->irqTraceNs >= 100000000ULL) {
         g->irqTraceNs = now;
-        mk_trace("irq: %u from the GPU, %u not", g->irqOurs, g->irqNotOurs);
+        mk_trace("irq: %u from the GPU, %u not", g->irqGuard.all_ours, g->irqGuard.all_not_ours);
     }
-    if (g->irqWindowNotOurs > kStormLimit && !g->irqStopped) {
-        g->irqStopped = true;
-        src->disable();
-        mk_trace_error("irq: %u unclaimed interrupts in one second: interrupt source switched off", g->irqWindowNotOurs);
-        mk_console("nvclean: interrupt storm from the card; its interrupt is switched off");
+    if (what == NVC_IRQ_STUCK) {
+        src->disable();                 // stops a line; a message goes on coming (irqguard.h)
+        mk_trace_error("irq: %u unclaimed interrupts in one second, %u claimed: off for %u ms", g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms);
+        mk_console("nvclean: interrupt storm from the card (%u unclaimed, %u claimed in a second); its interrupt is off for %u s",
+                   g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms / 1000);
+        g->irqBack->setTimeoutMS(g->irqGuard.pause_ms);
+    } else if (what == NVC_IRQ_BUSY) {
+        mk_log("irq: busy: %u unclaimed among %u claimed interrupts within a second (messages of events cleared already)",
+               g->irqGuard.not_ours, g->irqGuard.ours);
     }
+}
+
+// Messages that came meanwhile are lost, and the card sends none for what is pending already: RM looks once.
+void NVCleanGPU::interruptBack(OSObject *owner, IOTimerEventSource *)
+{
+    NVCleanGPU *g = (NVCleanGPU *)owner;
+    if (!nvc_irq_resume(&g->irqGuard, mk_now_ns())) return;
+    g->irq->enable();
+    nvc_gpu_interrupt();
+    mk_console("nvclean: the card's interrupt is on again after %u ms", g->irqGuard.pause_ms);
 }
 
 void NVCleanGPU::progress(void *ctx, const char *stage, int done, int ok)
@@ -383,11 +396,13 @@ void NVCleanGPU::thread(void *arg)
 void NVCleanGPU::end()
 {
     ended = true;
+    if (irqBack) { irqBack->cancelTimeout(); if (irqLoop) irqLoop->removeEventSource(irqBack); }     // first: it switches irq on
     if (irq) { irq->disable(); if (irqLoop) irqLoop->removeEventSource(irq); }
 }
 
 void NVCleanGPU::free()
 {
+    OSSafeReleaseNULL(irqBack);
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(irqLoop);
     IOService::free();
