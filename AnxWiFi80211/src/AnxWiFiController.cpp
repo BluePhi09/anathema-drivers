@@ -587,8 +587,13 @@ void AnxWiFiController::onScanResult(const WiFiScanResult &r, const uint8_t *ies
 	if (!b) {
 		for (int i = 0; i < kMaxBss && !b; i++)
 			if (!bss[i].valid) b = &bss[i];
-		if (!b) b = &bss[0];
+		if (!b) {	/* full: the one longest unseen goes, never the one being joined or connected to */
+			for (int i = 0; i < kMaxBss; i++)
+				if (memcmp(bss[i].r.bssid, joinBssid, 6) && (!b || bss[i].seen < b->seen))
+					b = &bss[i];
+		}
 	}
+	b->seen = ++bssSeen;
 	b->valid = true;
 	b->r = r;
 	b->r.ies = nullptr;

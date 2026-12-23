@@ -1,0 +1,63 @@
+#!/bin/sh
+# Writes wifi-report.txt next to this script (or to the file named): did our Wi-Fi driver start its card, find networks and join one?
+#   sudo sh wifi-report.sh [FILE]      after joining a network the usual way, in System Settings
+# It copies nothing: every line is made here from the fields listed below. No network name, no address of an access point, of this computer or
+# of its card, no password and no user name can get in, also not hashed. Nothing is sent anywhere. Read the file before you give it to someone.
+# For a test: WIFI_REPORT_TEST=DIR takes DIR/log, DIR/pci and DIR/airport instead of the system.
+set -u
+out=${1:-$(cd "$(dirname "$0")" && pwd)/wifi-report.txt}; t=${WIFI_REPORT_TEST:-}
+[ -n "$t" ] || [ "$(id -u)" = 0 ] || { echo "wifi-report: start it with sudo"; exit 1; }
+klog() { if [ -n "$t" ]; then cat "$t/log"; else   # the system log goes back further, but is not written on every system: whichever has more of our lines
+    since=$(sysctl -n kern.boottime | sed 's/.*[{] sec = \([0-9]*\),.*/\1/')
+    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "AnathemaWiFi: "' 2>/dev/null | grep 'AnathemaWiFi: ')
+    b=$(dmesg 2>/dev/null | grep 'AnathemaWiFi: ')
+    if [ "$(echo "$a" | wc -l)" -gt "$(echo "$b" | wc -l)" ]; then echo "$a"; else echo "$b"; fi
+fi; }
+pci() { if [ -n "$t" ]; then cat "$t/pci"; else ioreg -r -c IOPCIDevice -d 1 -l -w0; fi; }
+airport() { if [ -n "$t" ]; then cat "$t/airport"; else system_profiler SPAirPortDataType 2>/dev/null; fi; }
+# our lines as fields; whatever is not recognised is only counted
+facts() { awk '
+{ if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
+/^MT792[0-9] ready \(chip 0x[0-9a-f]+ rev 0x[0-9a-f]+\)$/ { say("card started: " $0); next }
+/^MediaTek 14c3:[0-9a-f]+, BAR0 [0-9]+ KiB, interrupt [A-Za-z ()]+$/ { say("card found: " $0); next }
+/^firmware [0-9A-Za-z._ ()-]+ running$/                      { say($0); next }
+/^MAC .*, [0-9]+ streams, /     { sub(/^MAC [^ ]*( \([^)]*\))?, */, ""); if ($0 ~ /^[0-9]+ streams, paths 0x[0-9a-f]+, widest channel [0-9]+$/) say("antennas: " $0); next }
+/^regulatory: country [A-Z0-9][A-Z0-9] \(/                { if ($0 ~ /^[a-zA-Z0-9:(), -]+$/) say($0); next }
+/^transmit power on channel [0-9]+: [-a-zA-Z0-9.(), ]+$/  { say($0); next }
+/^scan [0-9]+ done: [0-9]+ networks seen(, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm)?$/                { scans++; if ($4 + 0 > most) most = $4 + 0; last = $4 + 0; if ($0 ~ /strongest/) strong = " (" $7 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
+/^joining ("|a network|on channel)/                                              { joins++; if (match($0, /on channel [0-9]+/)) ch = substr($0, RSTART + 11, RLENGTH - 11); next }
+/^link up \((open network|WPA2-PSK, CCMP keys in the chip)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
+/^join: (".*"|the network \(a name of [0-9]+ bytes\) was) not found$/                                  { say("join failed: the network was not found"); next }
+/^join: (".*"|the network) is on channel [0-9]+, which this driver does not use$/ { say("join failed: a channel this driver does not use"); next }
+/^(deauthenticated|disassociated) by .*, reason [0-9]+$/  { say("sent away by the access point, reason " $NF); next }
+/^the firmware lost the access point.s beacons /          { say("the firmware reported lost beacons: " ($0 ~ /leaving$/ ? "left" : "ignored")); next }
+/^LAR: regulatory domain "[A-Z0-9][A-Z0-9]" \([a-z0-9 ,]+\), [0-9]+ channels$/ { say($0); next }
+/^(firmware ALIVE|no ALIVE from the firmware|firmware error|power on: |[0-9]+ channels may be used|scan done)[^"]*$/ { say(substr($0, 1, 170)); next }
+/^(no answer|firmware command|firmware refused|firmware download|firmware start|the firmware|the host|power on|power off|regulatory|transmit power|scan [0-9]+: no|join: the|join: firmware|no frame|an MT7920|this is|DMA|the machine|reset|(pairwise|group) key)[^"]*$/ {
+	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); if ($0 ~ /^firmware assert/) $0 = "firmware assert"; say(substr($0, 1, 170)); next }
+{ other++ }
+function say(s) { if (seen[s]++) return; if (++k <= 60) print s }
+END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last" strong ", " most + 0 " at most"
+      print "joins tried: " joins + 0 ", worked: " ups + 0; print "driver lines: " n + 0 ", of them not shown: " other + 0
+      for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit)/) print seen[s] " times: " s }'; }
+{
+    echo "== system"; date -u '+%Y-%m-%d'; if [ -z "$t" ]; then sw_vers -buildVersion; sysctl -n machdep.cpu.brand_string; fi
+    echo "== Wi-Fi cards (class 0x028000)"
+    pci | awk '/\+-o / { flush() } { n = split($0, q, "\""); if (n < 3) next }
+	q[2] ~ /^(vendor-id|device-id|revision-id|subsystem-vendor-id|subsystem-id|class-code)$/ && match($0, /<[0-9a-f]+>/) { v[q[2]] = substr($0, RSTART + 1, 4) }
+	q[2] == "class-code" && match($0, /<[0-9a-f]+>/) { c = substr($0, RSTART + 1, 6) }
+	function le(x) { return substr(x, 3, 2) substr(x, 1, 2) }
+	function flush() { if (c == "008002") { print le(v["vendor-id"]) ":" le(v["device-id"]) " rev " substr(v["revision-id"], 1, 2) " subsystem " le(v["subsystem-vendor-id"]) ":" le(v["subsystem-id"]); any = 1 }; c = ""; split("", v) }
+	END { flush(); if (!any) print "none" }'
+    [ -n "$t" ] || { echo "== our driver in this start"; kmutil showloaded 2>/dev/null | grep -oE 'net\.summyt\.anathema\.(wifi|io80211)' | sort -u | grep . || echo "not loaded"; }
+    echo "== what the driver said"; klog | facts
+    echo "== the network joined now, as macOS sees it"
+    airport | awk '/Current Network Information:/ { on = 1 } /^ *(Other )?Local Wi-Fi Networks:/ { on = 0; o = 1 }
+	on && /^ *PHY Mode: 802\.11[a-z\/]*$/ || on && /^ *Transmit Rate: [0-9]+$/ || on && /^ *Channel: [0-9]+ \([0-9]GHz, [0-9]+MHz\)$/ || on && /^ *Signal \/ Noise: -?[0-9]+ dBm \/ -?[0-9]+ dBm$/ || on && /^ *Security: [A-Za-z0-9 \/]+$/ { sub(/^ */, ""); print; k = 1 }
+	o && /^ *PHY Mode: / { others++ } END { if (!k) print "none"; print "other networks macOS lists: " others + 0 }'
+    if [ -z "$t" ]; then
+        g=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "no router"; fi
+    fi
+} > "$out" 2>/dev/null
+echo "wifi-report: wrote $out. Nothing was sent; read it before you pass it on"
