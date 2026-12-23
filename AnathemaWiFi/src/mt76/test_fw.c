@@ -84,6 +84,9 @@ int main(int argc, char **argv)
 	assert(!mt76_air_chan(14) && !mt76_air_chan(169) && mt76_air_chan(165) && mt76_air_chan(1)->flags == 0);
 	assert(mt76_air_chan(12)->flags & MT76_CHAN_NO_IR && mt76_air_chan(36)->flags & MT76_CHAN_NO_IR);
 	assert(mt76_air_chan(52)->flags & MT76_CHAN_RADAR && !(mt76_air_chan(149)->flags & MT76_CHAN_RADAR));
+	/* 5 GHz goes first while it is usable, not at any price */
+	assert(mt76_air_score(36, -70) > mt76_air_score(6, -55) && mt76_air_score(36, -80) < mt76_air_score(6, -70));
+	assert(mt76_air_score(36, -70) < mt76_air_score(6, -45) && mt76_air_score(36, -50) > mt76_air_score(149, -60));
 	assert(mt76_air_limit(MT76_AIR_2G, 6, 2) == 34 && mt76_air_limit(MT76_AIR_2G, 6, 1) == 40);
 	assert(mt76_air_limit(MT76_AIR_2G, 14, 2) == MT76_AIR_UNUSED_LIMIT && mt76_air_limit(MT76_AIR_5G, 169, 2) == 2);
 	assert(mt76_air_limit(MT76_AIR_5G, 151, 2) == 20 && mt76_air_limit(MT76_AIR_5G, 144, 2) == 34);

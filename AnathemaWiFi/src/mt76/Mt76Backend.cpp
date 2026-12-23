@@ -46,6 +46,7 @@
 #include "mt76_clear.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/rx_rules.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -1259,9 +1260,18 @@ int Mt76Backend::checkTxPower()
 	struct mt7921_txpwr_event e;
 	uint32_t n = sizeof e;
 	bool g5 = cur.r.channel > 14;
-	bzero(&q, sizeof q);
-	bzero(&e, sizeof e);
-	int r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n);
+	int r = 0;
+	/* an MT7925 on a real laptop left the first question unanswered now and then: ask again before giving up the join */
+	for (int i = 0; i < 3; i++) {
+		if (i)
+			IOSleep(20);
+		bzero(&q, sizeof q);
+		bzero(&e, sizeof e);
+		n = sizeof e;
+		r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n);
+		if (!r && n >= sizeof e)
+			break;
+	}
 	if (r || n < sizeof e) {
 		LOG("transmit power: no answer from the firmware (%d, %u bytes)", r, n);
 		return kWiFiErrIO;
@@ -2008,7 +2018,7 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;
 			return;
 		}
-	} else if (keysSet && !eapol) {
+	} else if (keysSet && !anx_rx_clear_ok(eth, len, mac)) {
 		stats.rxDropped++;                          /* the port is protected */
 		return;
 	}
@@ -2566,7 +2576,7 @@ const Bss *Mt76Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zero, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		if (!best || b.r.rssi > best->r.rssi)
+		if (!best || mt76_air_score(b.r.channel, b.r.rssi) > mt76_air_score(best->r.channel, best->r.rssi))
 			best = &b;
 	}
 	return best;
