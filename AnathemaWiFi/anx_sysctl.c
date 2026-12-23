@@ -43,7 +43,7 @@ extern int anx_ctl_set_mac(const char *text);
 extern int anx_ctl_country(char *buf, size_t len);
 extern int anx_ctl_set_country(const char *text);
 
-enum { ANX_OUT_LEN = 4096 };    /* status and scan text: too big for the stack, so allocated per request */
+enum { ANX_OUT_LEN = 16384 };    /* status and scan text: too big for the stack, so allocated per request */
 
 static int anx_anybody;         /* set before the oids are registered, then only read */
 static IOLock *anx_lock;        /* guards anx_psk and anx_ssid; allocated before the oids exist, freed after */

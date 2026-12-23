@@ -170,7 +170,7 @@ private:
 	uint8_t txBuf[2048];
 	/* the networks seen (every scan result and beacon the backend reports), for net.anxwifi.scan */
 	struct Seen { WiFiScanResult r; uint64_t at; bool valid; uint8_t rsn[2 + 255]; uint16_t rsnLen; };
-	static constexpr int kMaxSeen = 32;
+	static constexpr int kMaxSeen = 128;
 	Seen seen[kMaxSeen] = {};
 	IOLock *seenLock = nullptr;
 	uint32_t scansDone = 0;
