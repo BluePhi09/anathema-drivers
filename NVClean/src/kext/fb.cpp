@@ -39,6 +39,10 @@ static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27
 
 enum { kBootMode = 1, kNativeMode = 2 };
 static volatile bool desktopOffered;     // offerPipe, until accelOff
+class NVCleanFB;
+static NVCleanFB *theFB;                 // the one whose card is being started, retained for good (ranLate)
+static volatile bool lateSeen;           // the card's start ran into its time limit
+static bool cardLeft;                    // it was not started at all
 static bool desktopCard;                 // offerPipe, for the whole start
 int mk_desktop_offered(void) { return desktopOffered; }
 bool nvc_desktop_card(void) { return desktopCard; }
@@ -111,6 +115,7 @@ public:
     void free() override;
 
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
+    static void ranLate();
     IOReturn enableController() override;
     void close() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
@@ -266,6 +271,7 @@ bool NVCleanFB::start(IOService *provider)
         return true;
     }
     retain();       // for gpuUp
+    if (!theFB) { retain(); theFB = this; }
     if (!s->gpu->begin(gpuUp, this, recordRead)) {
         accelOff("the start of the card did not begin", true);
         screen_start_pending(false);
@@ -307,6 +313,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     nvc_display d;
+    if (!lateSeen && !cardLeft) persist_accel_card(false, up || !fb->s->offerPipe);     // else accelOff writes it
     if (!up) {
         fb->accelOff("the card did not start", true);
         screen_start_pending(false);    // nvc_gpu_start put the boot screen back
@@ -444,19 +451,49 @@ void NVCleanFB::accelOff(const char *why, bool failed)
     else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
 }
 
+// The time limit of the card's start fired (src/nvos/gpu.c, on a timer's thread); the start itself may never come back. First the
+// marks, which WindowServer finds when it goes on; the record may wait for the disk and gets a thread.
+void mk_start_ran_late(void)
+{
+    if (!theFB || lateSeen) return;
+    lateSeen = true;
+    NVCleanFB::ranLate();
+}
+
+void NVCleanFB::ranLate()
+{
+    if (theFB->s->offerPipe) nvc_accel_mark_off(theFB->s->pci, "the card did not finish starting");
+    mk_thread_start([](void *) {
+        persist_accel_card(true, !theFB->s->offerPipe || theFB->s->forced);
+        theFB->accelOff("the card did not finish starting", true);
+    }, nullptr);
+}
+
 // On NVCleanGPU's start-up thread, before the card is touched. WindowServer waits for the end of the start (newUserClient).
 bool NVCleanFB::recordRead(void *ctx, bool mayStart)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     State *s = fb->s;
+    char why[128] = {}, text[200], id[32];
+    int card = kCardStart;
+    snprintf(id, sizeof(id), "%04x:%04x/%04x:%04x", s->desc.vendor, s->desc.device, s->desc.subvendor, s->desc.subdevice);
+    // before anything else is looked at: a card that hangs in its start is the machine's trouble whoever draws the desktop.
+    // The time limit begins after this and after the firmware files are read, so a slow disk does not use it up.
+    const int use = persist_accel_start(s->offerPipe, s->forced, id, &card, why, sizeof(why));
+    cardLeft = !mayStart;
+    if (card == kCardLeave && !mk_boot_arg("nvc_force", 0)) {
+        cardLeft = true;
+        fb->accelOff(why, false);
+        mk_console("nvclean: the card did not finish starting twice in a row: it is left alone, the firmware's picture stays (nvc_accel=1 tries it again)");
+        return false;
+    }
+    if (card == kCardShort) mk_start_limit(kAccelShortS);
     if (!s->offerPipe) return true;
     if (!mk_boot_arg("nvc_mock", 0) && nvc_fw_needs_files(s->desc.family) && !nvc_fw_preload(s->desc.family)) {
         fb->accelOff("NVIDIA's firmware files are not installed", false);
         return true;                                    // the start says which, and ends
     }
     if (s->forced) return true;
-    char why[128] = {}, text[200];
-    const int use = persist_accel_start(false, why, sizeof(why));
     if (use == kAccelUse) {
         if (!mayStart) fb->accelOff("the card is left alone", false);
         return true;
@@ -467,7 +504,8 @@ bool NVCleanFB::recordRead(void *ctx, bool mayStart)
     }
     snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "it failed twice (%s); off until the driver is updated", why);
     fb->accelOff(text, false);
-    return !mk_start_died();                            // hung in the card's own start: not even that
+    cardLeft = cardLeft || mk_boot_died();              // it hung in the card's own start: not even that
+    return !mk_boot_died();
 }
 
 // How often a display pipe of this card has been opened: AnathemaGA counts its clients, type 4 are the pipes.

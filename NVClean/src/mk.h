@@ -177,6 +177,7 @@ enum { MK_SYNC_NONE, MK_SYNC_ERRORS, MK_SYNC_ALL };
 void mk_trace_sync(int lines, int drive);
 /* 1: the boot before this one ended inside the start (a hang, a reset, a panic) */
 int mk_start_died(void);
+int mk_boot_died(void);                  /* the last boot stopped in the card's start; mk_start_died also counts the ones before it */
 
 /* ---- embedded firmware --------------------------------------------------------------------------------------- */
 /* The xz-compressed images linked into the kext by the build (see tools/embed_firmware.sh). */
@@ -253,6 +254,8 @@ typedef struct {
 
 /* The time limit for the whole start, seconds (boot-arg nvc_timeout, default 100, at least 10). */
 uint32_t mk_start_limit_s(void);
+void mk_start_limit(uint32_t seconds);  /* for this start, unless nvc_timeout is given */
+void mk_start_ran_late(void);           /* the time limit fired: before drawing is released (src/kext/fb.cpp) */
 
 /* progress, called from the start-up thread */
 typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);

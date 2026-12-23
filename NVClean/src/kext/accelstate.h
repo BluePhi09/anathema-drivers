@@ -5,7 +5,9 @@
 //   a start that ended in order after some minutes of pictures          -> good
 //   one that ended in order before that (shut down at the login)        -> no verdict, the next one tries as this one did
 //   a start in which acceleration failed and was switched off by itself -> the next one tries once more
-//   the second bad one in a row                                         -> off, until the driver is another build or the file is deleted
+//   the second bad one in a row                                         -> off, until the driver is another build, the card another one or the
+//                                                                          file is deleted (the companion app's "Try again")
+//   the card itself did not finish starting, twice in a row             -> it is not even started any more: nobody waits at every start
 //   a good one, without a failure after it                              -> all forgotten at the next start
 //
 // What it does not see: a machine that hangs only after more than half an hour. A hang cannot be told from a power cut, and somebody who
@@ -19,7 +21,12 @@
 
 enum AccelState { kAccelNew, kAccelTrying, kAccelGood, kAccelFailed, kAccelRest, kAccelOff, kAccelEnded, kAccelStates };
 static const char *const kAccelName[kAccelStates] = { "new", "trying", "good", "failed", "rest", "off", "ended" };
-struct AccelRecord { AccelState state; uint32_t bad; };
+struct AccelRecord {
+    AccelState state = kAccelNew;
+    uint32_t bad = 0;
+    uint32_t hung = 0;      // starts in a row in which the card did not finish starting: the time limit, or the machine stopped
+    bool late = false;  // the last one ran into the time limit
+};
 static const uint32_t kAccelBadMax = 2;
 
 static inline AccelState accelStateOf(const char *name)
@@ -28,10 +35,33 @@ static inline AccelState accelStateOf(const char *name)
     return kAccelNew;
 }
 
-// At a start, with the record the last one left: true when acceleration may be tried. r is what to write before it is.
-static inline bool accelAtStart(AccelRecord &r, bool sameBuild, bool force)
+// The card's own start, whoever draws the desktop. Before accelAtStart. died: the machine stopped while the card was being started.
+// kCardShort: the last one ran into the time limit, which gives the slowest machine many times what it needs; this one gets less.
+enum AccelCard { kCardStart, kCardShort, kCardLeave };
+static const uint32_t kAccelHungMax = 2;
+static const uint32_t kAccelShortS = 40;        // the slowest start of 64 on real cards took 13 s
+static inline AccelCard accelCardAtStart(AccelRecord &r, bool same, bool force, bool died)
 {
-    if (!sameBuild || force) r = { kAccelNew, 0 };
+    if (!same || force) r = {};
+    const bool late = r.late;
+    r.late = false;
+    if (died && !late && r.hung < kAccelHungMax) r.hung++;      // a late start that was then reset is one, not two
+    if (r.hung >= kAccelHungMax) { r.state = kAccelOff; return kCardLeave; }
+    return late ? kCardShort : kCardStart;
+}
+// True when the record has changed.
+static inline bool accelCardOver(AccelRecord &r, bool late)
+{
+    if (late) { r.late = true; if (r.hung < kAccelHungMax) r.hung++; return true; }
+    const bool was = r.hung != 0;
+    r.hung = 0;
+    return was;
+}
+
+// At a start, with the record the last one left: true when acceleration may be tried. r is what to write before it is.
+static inline bool accelAtStart(AccelRecord &r, bool same, bool force)
+{
+    if (!same || force) r = {};
     if (r.state == kAccelTrying) {                      // it never got to a working desktop, nor to switching itself off
         r.bad++;
         r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelRest;

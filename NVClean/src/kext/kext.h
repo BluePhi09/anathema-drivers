@@ -42,8 +42,10 @@ void persist_restart_reason(const char *why);                       // both for 
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
 // The desktop on the card, from start to start (accelstate.h). why: the reason the record has, or gets.
-enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord };
-int persist_accel_start(bool force, char *why, size_t size);
+enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord, kAccelNotWanted };
+// want: the desktop is to be drawn on the card. *card: what to do with the card itself (AccelCard).
+int persist_accel_start(bool want, bool force, const char *cardId, int *card, char *why, size_t size);
+void persist_accel_card(bool late, bool write);     // the card's start is over, or ran into the time limit
 void persist_accel_result(bool good, const char *why);
 void persist_accel_server(bool there, bool some);      // WindowServer draws on the card, or is gone (accelServerThere)
 // The desktop is drawn without the card from now on: marks the card's PCI device and takes Metal and the display pipes off its

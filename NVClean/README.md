@@ -160,7 +160,11 @@ What happened is kept in `/private/var/db/nvclean.accel` (`src/kext/accelstate.h
 - a start that stopped without WindowServer ending in order (a hang, a panic, a power cut) before the desktop had been there for half an hour: the next start is plain,
   the one after tries once more, and a second such end means off, as above. So a machine that hangs some minutes after each login does it twice and no more. One that hangs only after more than half an hour is
   not noticed: a hang looks the same as a power cut;
-- no record can be written: plain.
+- no record can be written: plain;
+- **the card itself does not finish starting** (nothing answers, or the machine stops during it): after 100 s the start is given up and the desktop comes without the card. The next start gives it 40 s.
+  When that fails too, the card is left alone at every start and the firmware's picture stays, so that nobody waits again. The slowest of 64 logged starts on real cards took 13 s. Waiting for the disk is not part of the limit.
+
+"Off" ends with another build of the driver, another card, `nvc_accel=1`, or "Try again" in the companion app, which removes the file.
 
 What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
 
@@ -203,7 +207,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_pipeflip=0` | frames are copied into the picture that is shown. By default, with the card's copies, the card makes each picture in a second surface and the display switches to it at the vertical blank, so no half-drawn picture is shown. Takes the video memory of one more picture |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
 | `nvc_sync=N` | how much the start waits for the record. Not given: for each stage and each error line (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. `nvc_pause`, and a start after a boot that died in one, go line by line by themselves. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
-| `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
+| `nvc_timeout=S` | time limit for the whole start (default 100 s, 40 s after a start that ran into it): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |

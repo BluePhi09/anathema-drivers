@@ -191,6 +191,7 @@ static void guard_fire(void *unused)
         }
         after[i] = *guard_reg[i];
     }
+    mk_start_ran_late();            /* WindowServer must find a plain display when it goes on */
     mk_screen_force_release();      /* before any trace: the start's thread may hold the record's lock */
     mk_console("nvclean: the NVIDIA card did not finish starting in %u s: back to the boot screen", guard_secs);
     mk_trace_pin_error("time limit (%u s): BAR1 block 0x%08x -> 0x%08x, vf 0x%08x -> 0x%08x, drawing released", guard_secs,
@@ -501,7 +502,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 
     note_watchdog();
     if (desc->headless) mk_console("nvclean: starting the NVIDIA card (GSP firmware); it has no outputs, the screen is another card's");
-    else mk_console("nvclean: starting the NVIDIA card (GSP firmware): the screen stands still meanwhile, at most %u s",
+    else mk_console("nvclean: Starting the graphics card ... The picture stands still meanwhile, usually for a few seconds, at most for %u.",
                     (unsigned)mk_start_limit_s());
     /* Nothing draws through BAR1 from here until the new surface is lit and the console points at it, or BAR1 is back
      * in physical mode. RM asks for a quiet console only around its own call (os_disable_console_access), but after it

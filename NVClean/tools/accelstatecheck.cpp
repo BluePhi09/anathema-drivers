@@ -56,6 +56,36 @@ int main()
     // an ordinary short day is a good one: a bad start before it is forgotten
     r = { kAccelFailed, 1 };
     CHECK(accelAtStart(r, true, false) && accelServerThere(r, false, true) && r.state == kAccelGood && accelAtStart(r, true, false) && r.bad == 0);
+    // the card hangs in its start: 100 s, then the short limit, then it is left alone at every start
+    r = {};
+    CHECK(accelCardAtStart(r, true, false, false) == kCardStart && accelAtStart(r, true, false));
+    CHECK(accelCardOver(r, true)); accelFailed(r);
+    CHECK(accelCardAtStart(r, true, false, false) == kCardShort && accelAtStart(r, true, false));
+    CHECK(accelCardOver(r, true)); accelFailed(r);
+    for (int i = 0; i < 5; i++) CHECK(accelCardAtStart(r, true, false, false) == kCardLeave && r.state == kAccelOff && !accelAtStart(r, true, false));
+    AccelRecord again = r;
+    CHECK(accelCardAtStart(again, false, false, false) == kCardStart && accelAtStart(again, true, false));      // another build or card
+    CHECK(accelCardAtStart(r, true, true, false) == kCardStart && r.hung == 0);                                 // by hand
+    // it hangs for good, and the user resets the machine after the limit: one hang, not two; before it: one as well
+    r = {};
+    accelCardAtStart(r, true, false, false); accelAtStart(r, true, false); accelCardOver(r, true); accelFailed(r);
+    CHECK(accelCardAtStart(r, true, false, true) == kCardShort && r.hung == 1);
+    CHECK(accelCardAtStart(r, true, false, true) == kCardLeave);
+    // the machine stops in the card's start each time: rest, try, never again
+    r = {};
+    accelCardAtStart(r, true, false, false); accelAtStart(r, true, false);
+    CHECK(accelCardAtStart(r, true, false, true) == kCardStart && !accelAtStart(r, true, false) && r.state == kAccelRest);
+    CHECK(accelCardAtStart(r, true, false, false) == kCardStart && accelAtStart(r, true, false));
+    CHECK(accelCardAtStart(r, true, false, true) == kCardLeave);
+    // one slow start and then good ones: forgotten, the full limit again; a card that says no at once does not hang
+    r = {};
+    accelCardOver(r, true);
+    CHECK(accelCardAtStart(r, true, false, false) == kCardShort && accelCardOver(r, false) && !accelCardOver(r, false));
+    CHECK(accelCardAtStart(r, true, false, false) == kCardStart && r.hung == 0);
+    // the desktop fails twice on a card that starts: off, but the card still lights the screen
+    r = {};
+    for (int i = 0; i < 2; i++) { CHECK(accelCardAtStart(r, true, false, false) == kCardStart && accelAtStart(r, true, false)); accelCardOver(r, false); accelFailed(r); }
+    CHECK(accelCardAtStart(r, true, false, false) == kCardStart && !accelAtStart(r, true, false) && r.state == kAccelOff);
     for (int st = 0; st < kAccelStates; st++) {                     // it never touches a verdict against the card
         AccelRecord x = { (AccelState)st, 1 };
         CHECK(accelServerThere(x, false, st & 1) == (st == kAccelTrying) && x.bad == 1);
