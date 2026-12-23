@@ -177,18 +177,18 @@ class AnathemaPS2 : public IOService {
         if (n == 32) timer->setTimeoutMS(1);    // an edge interrupt does not come again for what is left
         return from;
     }
-    /* the timer: every 8 ms when polled, else every 250 ms until each interrupt has shown that it works */
+    /* the timer: every 8 ms when polled, else to watch the interrupts */
     void tick() {
         int from = poll();
         if (asleep) return;                     // setPowerState starts it again
         if (!polled) {
-            bool open = false;
+            uint32_t next = kWatchMs;
             for (int i = 0; i < 2; i++) {
                 if (!source[i]) continue;
                 if (watch_clock(&watch[i], from >> i & 1)) { giveUp(i, "its interrupt does not come"); break; }
-                open |= !watch[i].proven;
+                if (watch_ms(&watch[i]) < next) next = watch_ms(&watch[i]);
             }
-            if (!polled && open) timer->setTimeoutMS(kWatchMs);
+            if (!polled) timer->setTimeoutMS(next);
         }
         if (polled) timer->setTimeoutMS(kPollMs);
     }

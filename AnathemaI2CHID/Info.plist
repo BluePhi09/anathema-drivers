@@ -48,6 +48,12 @@
 				<string>INT33C3</string>
 				<string>INT3432</string>
 				<string>INT3433</string>
+				<string>INT3442</string>
+				<string>INT3443</string>
+				<string>INT3444</string>
+				<string>INT3445</string>
+				<string>INT3446</string>
+				<string>INT3447</string>
 			</array>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>

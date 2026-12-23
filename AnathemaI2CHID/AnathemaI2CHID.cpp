@@ -1,6 +1,7 @@
 // AnathemaI2CHID: laptop touchpads and keyboards that sit on an I2C bus (ACPI PNP0C50, "HID over I2C").
-//   AnathemaI2CHID     drives one DesignWare controller: Intel LPSS (PCI, or ACPI INT33C2/3 on Haswell and
-//                      INT3432/3 on Broadwell) or AMD FCH (ACPI AMDI0010)
+//   AnathemaI2CHID     drives one DesignWare controller: Intel LPSS (PCI, or ACPI INT33C2/3 on Haswell, INT3432/3 on
+//                      Broadwell and INT3442 to 7 on 6th and 7th generation laptops whose firmware hides the PCI
+//                      function) or AMD FCH (ACPI AMDI0010)
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
@@ -81,6 +82,7 @@ public:
     IOInterruptEventSource *interrupt;      // none: polled
     bool polled;
     InputWatch watch;
+    uint32_t due;                   // the next read by the clock
     uint32_t reports;
     char wired[112];                // its interrupt in words
 
@@ -140,7 +142,7 @@ class AnathemaI2CHID : public IOService {
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
     bool asleep;
-    uint32_t ticks;
+    uint32_t now, slept;            // the timer's own clock, in ms
     IOPCIDevice *pci;
     char stage[200];                // how far start came, for a report
     IORegistryEntry *node;          // the controller in the ACPI plane
@@ -165,6 +167,19 @@ class AnathemaI2CHID : public IOService {
         mmioWrite(&c, 0x204, 7);
     }
 
+    static bool named(IORegistryEntry *e, const char *const *ids, int n) {
+        bool match = false;
+        for (int i = 0; i < n && !match; i++) {
+            OSString *s = OSString::withCString(ids[i]);
+            match = s && e->compareName(s);
+            OSSafeReleaseNULL(s);
+        }
+        return match;
+    }
+
+    /* The clock gate in the private registers at 0x800, of Haswell's and Broadwell's LPSS in ACPI mode: OpenBSD's
+     * dwiic_acpi opens it on Broadwell, where it can be shut after boot or S3; Linux's LPSS code does so on Haswell
+     * too, so here on all four. */
     bool mapRegisters(IOService *provider) {
         if ((pci = OSDynamicCast(IOPCIDevice, provider))) {
             enablePCI();
@@ -187,21 +202,12 @@ class AnathemaI2CHID : public IOService {
         d->release();
         if (!map) return false;
         c.base = (volatile uint8_t *)map->getVirtualAddress();
-        openClock(provider);
+        static const char *const gated[] = {"INT33C2", "INT33C3", "INT3432", "INT3433"};
+        static const char *const lpss[] = {"INT3442", "INT3443", "INT3444", "INT3445", "INT3446", "INT3447"};
+        if (named(provider, gated, 4)) mmioWrite(&c, 0x800, 1);
+        c.lpss = named(provider, lpss, 6);      // the same private registers as the PCI function's
+        leaveReset();
         return true;
-    }
-
-    /* Haswell's and Broadwell's LPSS in ACPI mode: the clock gate in the private registers at 0x800. OpenBSD's
-     * dwiic_acpi opens it on Broadwell, where it can be shut after boot or S3; Linux's LPSS code does so on Haswell
-     * too, so here on all four. */
-    void openClock(IOService *provider) {
-        static const char *const ids[] = {"INT33C2", "INT33C3", "INT3432", "INT3433"};
-        for (const char *id : ids) {
-            OSString *s = OSString::withCString(id);
-            bool match = s && provider->compareName(s);
-            OSSafeReleaseNULL(s);
-            if (match) { mmioWrite(&c, 0x800, 1); return; }
-        }
     }
 
     /* Bus timing from the firmware's SSCN and FMCN (high count, low count, SDA hold), as OpenBSD's dwiic_acpi, and
@@ -448,20 +454,23 @@ class AnathemaI2CHID : public IOService {
         return found;
     }
 
-    /* polled devices every 8 ms; the others every 250 ms until their interrupt has shown that it works */
+    /* polled devices every 8 ms, the others now and then to watch their interrupts */
     void poll() {
         if (asleep) return;         // setPowerState starts the timer again
-        bool polled = false, open = false;
-        for (int i = 0; i < count; i++) polled |= devices[i]->polled;
-        bool slow = !polled || ++ticks % (kWatchMs / kPollMs) == 0;
+        uint32_t next = kWatchMs;
+        now += slept;
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
-            if (d->polled) d->poll();
-            else if (slow && !d->watch.proven && watch_clock(&d->watch, d->poll())) giveUp(d, "its interrupt does not come");
-            polled |= d->polled;
-            open |= !d->polled && !d->watch.proven;
+            if (d->polled) {
+                d->poll();
+            } else if ((int32_t)(now - d->due) >= 0) {
+                if (watch_clock(&d->watch, d->poll())) giveUp(d, "its interrupt does not come");
+                d->due = now + watch_ms(&d->watch);
+            }
+            uint32_t wait = d->polled ? kPollMs : d->due - now;
+            if (wait < next) next = wait;
         }
-        if (polled || open) timer->setTimeoutMS(polled ? kPollMs : kWatchMs);
+        timer->setTimeoutMS(slept = next);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
@@ -510,15 +519,8 @@ class AnathemaI2CHID : public IOService {
 
     /* a HID-over-I2C device: its _HID is the maker's, the id of the protocol is among the compatible ones */
     static bool isHID(IORegistryEntry *e) {
-        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
         static const char *const ids[] = {"PNP0C50", "ACPI0C50"};
-        bool match = false;
-        for (const char *id : ids) {
-            OSString *s = d && !match ? OSString::withCString(id) : nullptr;
-            if (s) match = d->compareName(s, nullptr);
-            OSSafeReleaseNULL(s);
-        }
-        return match;
+        return e->metaCast("IOACPIPlatformDevice") && named(e, ids, 2);
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
 

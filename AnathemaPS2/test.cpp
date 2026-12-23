@@ -59,8 +59,10 @@ static void checkAcknowledge() {
 /* a line whose interrupt is what the firmware says, never comes, comes for ever, or comes at the wrong edge */
 static void checkWatch() {
     InputWatch right = {};
-    assert(!watch_clock(&right, false) && !watch_interrupt(&right, true) && right.proven);
-    for (int i = 0; i < 1000; i++) assert(!watch_clock(&right, true));         // proven: the clock has no say any more
+    assert(watch_ms(&right) == kWatchNewMs && !watch_clock(&right, false) && !watch_interrupt(&right, true));
+    assert(right.proven && watch_ms(&right) == kWatchMs);
+    for (int i = 0; i < 1000; i++)                                             // now and then the clock is first, or one is lost
+        assert(!watch_clock(&right, true) && !watch_clock(&right, true) && !watch_interrupt(&right, true));
     for (int i = 0; i < 5000; i++) assert(!watch_interrupt(&right, i % 2));    // two lines, one buffer: every other finds nothing
 
     InputWatch dead = {};
@@ -68,6 +70,10 @@ static void checkWatch() {
     for (int i = 0; i < 100; i++) assert(!watch_clock(&dead, false));          // nobody types
     while (!watch_clock(&dead, true)) reads++;
     assert(reads == kWatchLate - 1);
+
+    InputWatch dies = {};                                                       // worked, and stops
+    for (int i = 0; i < 50; i++) assert(!watch_interrupt(&dies, true));
+    assert(!watch_clock(&dies, true) && !watch_clock(&dies, false) && !watch_clock(&dies, true) && watch_clock(&dies, true));
 
     InputWatch storm = {};
     int n = 1;
