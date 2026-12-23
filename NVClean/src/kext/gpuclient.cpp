@@ -1071,9 +1071,9 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     void *sout = a->structureOutput;
     uint32_t soutLen = a->structureOutputSize;
     if (a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
-    // without an RM connection (nvc_mock) only parameters and sync objects
+    // without an RM connection (nvc_mock) only parameters, sync objects and taking the desktop off the card
     if (!conn && sel != AGPU_GETPARAM && !(sel >= AGPU_SYNC_CREATE && sel <= AGPU_SYNC_WAIT) &&
-        !(sel >= AGPU_SYNC_TRANSFER && sel <= AGPU_SYNC_IMPORT) && sel != AGPU_SURFACE_WRITE_FENCE)
+        !(sel >= AGPU_SYNC_TRANSFER && sel <= AGPU_SYNC_IMPORT) && sel != AGPU_SURFACE_WRITE_FENCE && sel != AGPU_METAL_OFF)
         return kIOReturnNoDevice;
 
     switch (sel) {
