@@ -2,6 +2,30 @@
 #pragma once
 #include <stdint.h>
 
+/* the ACPI ids of PS/2 keyboards and mice (the PNP ids of the "keyboards" and "mouse devices" classes, and what laptop
+ * makers use besides). Laptops often have an id of their own and one of these as the compatible id (ATK3001, PNP030B). */
+static const char *const ps2_keyboard_ids[] = {
+    "PNP0303", "PNP030B", "PNP0300", "PNP0301", "PNP0302", "PNP0304", "PNP0305", "PNP0306", "PNP0307", "PNP0308",
+    "PNP0309", "PNP030A", "PNP0320", "PNP0343", "PNP0344", "PNP0345", "MSFT0001", "ATK3001",
+};
+static const char *const ps2_mouse_ids[] = {
+    "PNP0F13", "PNP0F03", "PNP0F0B", "PNP0F0E", "PNP0F12", "PNP0F19", "PNP0F1C", "MSFT0003",
+};
+enum { PS2_KEYBOARD_IDS = sizeof(ps2_keyboard_ids) / sizeof(ps2_keyboard_ids[0]),
+       PS2_MOUSE_IDS = sizeof(ps2_mouse_ids) / sizeof(ps2_mouse_ids[0]) };
+
+/* sends a byte to a device and waits for its acknowledge. Bytes that were on their way (a key held down) come first and
+ * are dropped; a device that asks for it (0xfe) gets the byte again. next: the next byte or -1 after a while */
+template <typename Send, typename Next> static inline bool ps2_acknowledged(Send send, Next next) {
+    for (int tries = 0; tries < 3; tries++) {
+        if (!send()) return false;
+        int b = -1;
+        for (int i = 0; i < 16 && (b = next()) >= 0 && b != 0xfa && b != 0xfe; i++) {}
+        if (b != 0xfe) return b == 0xfa;
+    }
+    return false;
+}
+
 struct PS2Keyboard {
     uint8_t modifiers;
     uint8_t keys[6];
