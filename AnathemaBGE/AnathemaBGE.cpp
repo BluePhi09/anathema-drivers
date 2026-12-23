@@ -26,6 +26,7 @@
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "bge_var.h"
+#include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBGE: " fmt "\n", ##__VA_ARGS__)
 
@@ -152,8 +153,7 @@ void AnathemaBGE::txDone() {
 bool AnathemaBGE::allocDma(DmaBlock &b, size_t bytes) {
     /* below 2 GiB: bge(4) gives these chips 32-bit DMA only, and Linux's tg3 keeps the 57766's descriptor memory
      * under 2^31 as a hardware workaround; every block here is kept there, for the whole family */
-    b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x000000007FFFF000ULL);
+    b.md = anaDmaBelow(ANA_DMA_2G, bytes);
     if (!b.md || b.md->prepare() != kIOReturnSuccess) return false;
     b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
     if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess) return false;
@@ -163,6 +163,10 @@ bool AnathemaBGE::allocDma(DmaBlock &b, size_t bytes) {
     if (b.cmd->gen64IOVMSegments(&offset, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < bytes) return false;
     b.va = (uint8_t *)b.md->getBytesNoCopy();
     b.pa = seg.fIOVMAddr;
+    if (!anaDmaIsBelow(ANA_DMA_2G, b.pa, bytes)) {
+        LOG("DMA memory out of the chip's reach: 0x%llx", (unsigned long long)b.pa);
+        return false;
+    }
     bzero(b.va, bytes);
     return true;
 }
