@@ -106,6 +106,7 @@ uint16_t	rge_get_rx_fifo_full_r25(struct rge_softc *);
 uint16_t	rge_get_rx_fifo_full_r26(struct rge_softc *);
 void		rge_phy_config_mac_r26_1(struct rge_softc *);
 void		rge_phy_config_mac_r26_2(struct rge_softc *);
+static int	rge_good_macaddr(const uint8_t *);
 
 /* MII registers rge(4) touches (OpenBSD dev/mii/mii.h) */
 #define MII_BMCR		0x00
@@ -860,15 +861,38 @@ rge_set_macaddr(struct rge_softc *sc, const uint8_t *addr)
 void
 rge_get_macaddr(struct rge_softc *sc, uint8_t *addr)
 {
+	uint8_t live[ETHER_ADDR_LEN];
+	uint32_t lo;
+	uint16_t hi;
 	int i;
 
 	for (i = 0; i < ETHER_ADDR_LEN; i++)
-		addr[i] = RGE_READ_1(sc, RGE_MAC0 + i);
+		live[i] = RGE_READ_1(sc, RGE_MAC0 + i);
 
-	*(uint32_t *)&addr[0] = RGE_READ_4(sc, RGE_ADDR0);
-	*(uint16_t *)&addr[4] = RGE_READ_2(sc, RGE_ADDR1);
+	lo = RGE_READ_4(sc, RGE_ADDR0);
+	hi = RGE_READ_2(sc, RGE_ADDR1);
+	memcpy(addr, &lo, 4);
+	memcpy(addr + 4, &hi, 2);
+
+	/* not in rge(4): a board whose address was never burned in, or is lost, still gets a usable one */
+	if (!rge_good_macaddr(addr) && rge_good_macaddr(live)) {
+		printf("%s: no permanent address in the chip, using the one the firmware set\n",
+		    sc->sc_dev.dv_xname);
+		memcpy(addr, live, ETHER_ADDR_LEN);
+	} else if (!rge_good_macaddr(addr)) {
+		printf("%s: no address in the chip, using a random one (it changes at every start)\n",
+		    sc->sc_dev.dv_xname);
+		sc->sc_random(addr, ETHER_ADDR_LEN);
+		addr[0] = (addr[0] & 0xfe) | 0x02;	/* locally administered, not a group */
+	}
 
 	rge_set_macaddr(sc, addr);
+}
+
+static int
+rge_good_macaddr(const uint8_t *a)
+{
+	return (!(a[0] & 0x01) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0);
 }
 
 void
@@ -1332,6 +1356,30 @@ rge_known(uint32_t hwrev)
 		return (1);
 	}
 	return (0);
+}
+
+/*
+ * Put the card into D0 before its registers are read. Firmware, or Windows with fast startup, can leave it in D3, where
+ * every register reads as ones and the revision would look unknown. Leaving D3 may reset the configuration header
+ * (No_Soft_Reset clear), so that is saved and put back. pm: the power management capability. Returns whether it slept.
+ */
+int
+rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void *ctx, int pm)
+{
+	uint32_t csr, head[16];
+	int i;
+
+	if (!pm || ((csr = rd(ctx, pm + 4)) & 3) == 0 || csr == 0xffffffff)
+		return (0);
+	for (i = 1; i < 16; i++)
+		head[i] = rd(ctx, i * 4);
+	wr(ctx, pm + 4, csr & 0x00001e00);	/* D0; PME_En and the write-1-to-clear PME status stay out of it */
+	DELAY(10000);
+	for (i = 15; i > 1; i--)
+		if (i != 2 && rd(ctx, i * 4) != head[i])
+			wr(ctx, i * 4, head[i]);
+	wr(ctx, 4, head[1] & 0xffff);		/* the command last, once the BARs are back; the status half stays */
+	return (1);
 }
 
 /*
@@ -1959,6 +2007,8 @@ rge_rxeof(struct rge_softc *sc)
 		    letoh32(cur_rx->hi_qword1.rx_qword4.rge_cmdsts);
 		if (rxstat & RGE_RDCMDSTS_OWN)
 			break;
+		/* OWN first, the rest after it (rge(4): bus_dmamap_sync) */
+		__asm__ volatile("" ::: "memory");
 		extsts = v2 ? letoh32(cur_rx_v2->rx_qword0.rge_extsts) :
 		    letoh32(cur_rx->hi_qword1.rx_qword4.rge_extsts);
 		rx = 1;

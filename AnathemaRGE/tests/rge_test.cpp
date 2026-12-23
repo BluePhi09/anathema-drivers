@@ -67,16 +67,41 @@ static void ierr(void *) { errors++; }
 static void oerr(void *, int) { errors++; }
 static void txdone(void *) {}
 
+static void rnd(void *b, unsigned n) { memset(b, 0xff, n); }
+
+/* a card in D3 that loses its BARs on the way to D0 (No_Soft_Reset clear) */
+static uint32_t C[0x100 / 4], early;
+static uint32_t pciRead(void *, int off) { return C[off / 4]; }
+static void pciWrite(void *, int off, uint32_t v) {
+	if (off == 0x44) {
+		if ((C[0x11] & 3) == 3 && !(v & 3)) for (int i = 1; i < 16; i++) if (i != 2 && i != 11) C[i] = 0;
+		if (v & 0x8000) v &= ~0x8000;
+	}
+	if (off == 4 && (v & 6) && !C[6]) early++;	/* memory on before the BAR is back */
+	C[off / 4] = v;
+}
+static void powerTest() {
+	uint32_t want[16];
+	for (int i = 0; i < 16; i++) want[i] = C[i] = 0x01010101u * (i + 1);
+	want[1] = C[1] = 0x00100406; C[0x11] = 0x8103;
+	CHECK(rge_power_up(pciRead, pciWrite, NULL, 0x40) == 1);
+	CHECK((C[0x11] & 0x0103) == 0 && early == 0);
+	want[1] &= 0xffff;
+	CHECK(memcmp(want, C, sizeof want) == 0);
+	CHECK(rge_power_up(pciRead, pciWrite, NULL, 0x40) == 0);	/* awake already */
+	CHECK(rge_power_up(pciRead, pciWrite, NULL, 0) == 0);
+}
+
+static uint8_t perm[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, live[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static int bring(uint32_t rev) {
 	memset(R, 0, sizeof R); memset(mac, 0, sizeof mac); memset(phy, 0, sizeof phy); memset(&sc, 0, sizeof sc);
 	hwrev = rev; macwrites = badmac = 0;
-	uint8_t a[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
-	memcpy(R + 0x19e0, a, 6); memcpy(R, a, 6);
+	memcpy(R + 0x19e0, perm, 6); memcpy(R, live, 6);
 	sc.sc_dev.dv_xname = "test"; sc.sc_input = in; sc.sc_ierror = ierr; sc.sc_oerror = oerr; sc.sc_txdone = txdone;
 	sc.sc_cfg_read32 = cfg; sc.sc_cfg_write32 = setcfg;
 	sc.rge_tx_list = (struct rge_tx_desc *)txring; sc.rge_rx_list = (struct rge_rx_desc *)rxring;
 	sc.rge_tx_buf = txbuf; sc.rge_rx_buf = rxbuf; sc.rge_tx_buf_pa = 0x10000000; sc.rge_rx_buf_pa = 0x20000000;
-	sc.rge_flags = RGE_FLAG_MSI;
+	sc.rge_flags = RGE_FLAG_MSI; sc.sc_random = rnd;
 	return rge_attach(&sc);
 }
 
@@ -173,6 +198,17 @@ int main() {
 		memset(mac, 0, sizeof mac);
 		CHECK(rge_init(&sc) == 0 && mac[0][0xfc48 >> 1] != 0 && mac[2][0xf9f8 >> 1] != 0);
 	}
+	/* the address: the permanent one, else the one the firmware set, else a made-up one */
+	static const uint8_t none[6] = {0}, other[6] = {0x02, 9, 8, 7, 6, 5}, made[6] = {0xfe, 0xff, 0xff, 0xff, 0xff, 0xff};
+	memcpy(live, other, 6);
+	CHECK(bring(0x64100000) == 0 && !memcmp(sc.sc_enaddr, perm, 6) && !memcmp(R, perm, 6));
+	uint8_t good[6]; memcpy(good, perm, 6); memcpy(perm, none, 6);
+	CHECK(bring(0x64100000) == 0 && !memcmp(sc.sc_enaddr, other, 6));
+	memcpy(live, none, 6);
+	CHECK(bring(0x64100000) == 0 && !memcmp(sc.sc_enaddr, made, 6) && !memcmp(R, made, 6));
+	memcpy(perm, good, 6); memcpy(live, good, 6);
+	powerTest();
+
 	CHECK(!rge_known(0x70800000));	/* RTL8125CP: Apple's driver */
 	CHECK(!rge_known(0x54100000));	/* an RTL8168 */
 	CHECK(bring(0x70800000) != 0);

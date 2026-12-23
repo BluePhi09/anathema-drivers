@@ -129,6 +129,7 @@ struct rge_softc {
 	void			(*sc_txdone)(void *ctx);
 	void			(*sc_ierror)(void *ctx);
 	void			(*sc_oerror)(void *ctx, int collisions);
+	void			(*sc_random)(void *buf, unsigned len);
 	uint32_t		(*sc_cfg_read32)(void *ctx, int off);
 	void			(*sc_cfg_write32)(void *ctx, int off, uint32_t val);
 	void			*sc_cfg_ctx;
@@ -146,6 +147,7 @@ static inline int rge_polling(const struct rge_lostintr *l) { return l->missed >
 
 /* rge.cpp */
 int	rge_known(uint32_t hwrev);
+int	rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void *ctx, int pm);
 int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);
 int	rge_attach(struct rge_softc *);
 int	rge_init(struct rge_softc *);

@@ -25,6 +25,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/random.h>
 #include "rge_var.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRGE: " fmt "\n", ##__VA_ARGS__)
@@ -128,6 +129,15 @@ static void rgeInputError(void *ctx) { ((AnathemaRGE *)ctx)->inputError(); }
 static void rgeOutputError(void *ctx, int collision) { ((AnathemaRGE *)ctx)->outputError(collision); }
 static uint32_t cfgRead32(void *ctx, int off) { return ((IOPCIDevice *)ctx)->extendedConfigRead32((IOByteCount)off); }
 static void cfgWrite32(void *ctx, int off, uint32_t v) { ((IOPCIDevice *)ctx)->extendedConfigWrite32((IOByteCount)off, v); }
+
+static void rgeRandom(void *buf, unsigned len) { read_random(buf, len); }
+
+/* out of D3, in case the firmware or Windows left the card there */
+static void powerUp(IOPCIDevice *dev) {
+    UInt8 pm = 0;
+    if (dev->findPCICapability(kIOPCICapabilityIDPowerManagement, &pm) && rge_power_up(cfgRead32, cfgWrite32, dev, pm))
+        LOG("the card was asleep (D3), woken");
+}
 
 void AnathemaRGE::input(const uint8_t *data, int len, int csum, int vtag) {
     if (len < 14 || len > RGE_MAX_FRAME) {
@@ -278,6 +288,7 @@ IOOutputQueue *AnathemaRGE::createOutputQueue() { return IOGatedOutputQueue::wit
 IOService *AnathemaRGE::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!super::probe(provider, score) || !dev) return NULL;
+    powerUp(dev);
     uint16_t cmd = dev->configRead16(kIOPCIConfigCommand);
     dev->setMemoryEnable(true);
     IOMemoryMap *m = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -319,6 +330,7 @@ bool AnathemaRGE::start(IOService *provider) {
     sc.sc_txdone = rgeTxDone;
     sc.sc_ierror = rgeInputError;
     sc.sc_oerror = rgeOutputError;
+    sc.sc_random = rgeRandom;
     sc.sc_cfg_read32 = cfgRead32;
     sc.sc_cfg_write32 = cfgWrite32;
     sc.sc_cfg_ctx = pci;
