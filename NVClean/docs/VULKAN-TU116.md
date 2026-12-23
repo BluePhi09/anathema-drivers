@@ -36,7 +36,7 @@ makes `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` for x86_64 macOS 13 an
 
 | Needed for macOS | Where it comes from |
 |---|---|
-| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `17e725d6` |
+| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `6ccd8ffe` in destinal's fork (`17e725d6` until 22 December: it stops under Metal, [METAL-TU116.md](METAL-TU116.md)) |
 | C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases |
 | C++ headers | LLVM's, from the same archive, with a configuration of our own |
 | IOKit and CoreFoundation | `tools/nvk/sdk`: own headers with the 19 names the port uses, written from the public documentation |
