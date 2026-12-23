@@ -12,6 +12,7 @@ void scan_destroy(ScanPipe *p);                     // ends the thread; no frame
 // These follow AnaScanoutOps' rules of the same names. p may be NULL.
 IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f);
 bool scan_done(ScanPipe *p, uint64_t seq);
+uint64_t scan_shown(ScanPipe *p);                    // frames that have reached the screen since the start
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
 #endif

@@ -63,6 +63,7 @@
 #include <i386/machine_routines.h>
 #include "../mk.h"
 #include "kext.h"
+#include "accelstate.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 
@@ -758,6 +759,62 @@ void persist_result(const char *r)
     unlockRec();
 }
 
+// ---- nvclean.accel: whether the desktop may be drawn on the card (accelstate.h) ---------------------------------------
+// Text of a fixed size in one sector, on the drive before anything is tried. The companion app reads it for its message.
+static const char kAccelPath[] = "/private/var/db/nvclean.accel";
+static const unsigned kAccelSize = 512;
+static AccelRecord accel;               // under lock
+
+static bool accelWrite(const char *why)
+{
+    char *t = (char *)IOMallocZero(kAccelSize);
+    RecFile f = {};
+    bool ok = false;
+    if (t && ctx && !openFile(&f, kAccelPath, O_CREAT)) {
+        snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\nstate %s\nbad %u\nwhy %s\n", NVC_BUILD_ID, kAccelName[accel.state],
+                 accel.bad, why && *why ? why : "-");
+        for (size_t n = strlen(t); n < kAccelSize; n++) t[n] = '\n';
+        ok = !writeAt(&f, "acceleration record", t, kAccelSize, 0);
+        flushFile(&f);
+        closeFile(&f);
+    }
+    if (t) IOFree(t, kAccelSize);
+    return ok;
+}
+
+// After persist_open, before the card is touched.
+int persist_accel_start(bool force, char *why, size_t size)
+{
+    char *t = (char *)IOMallocZero(kAccelSize + 1), b[32] = {}, st[16] = {}, bad[8] = {};
+    if (!lock || !t) { if (t) IOFree(t, kAccelSize + 1); return kAccelNoRecord; }
+    lockRec();
+    RecFile f = {};
+    if (ctx && !openFile(&f, kAccelPath, O_CREAT)) { readFile(&f, t, kAccelSize); closeFile(&f); }
+    field(t, "build", b, sizeof(b));
+    field(t, "state", st, sizeof(st));
+    field(t, "bad", bad, sizeof(bad));
+    field(t, "why", why, size);
+    accel.state = accelStateOf(st);
+    accel.bad = bad[0] >= '0' && bad[0] <= '9' ? (uint32_t)(bad[0] - '0') : 0;
+    const bool hung = accel.state == kAccelTrying;
+    const bool use = accelAtStart(accel, !strcmp(b, NVC_BUILD_ID), force);
+    if (!use && hung) strlcpy(why, "the last start stopped before the desktop had run for a while", size);
+    const bool kept = accelWrite(use ? "" : why);
+    const int rc = !kept ? kAccelNoRecord : use ? kAccelUse : accel.state == kAccelOff ? kAccelStaysOff : kAccelRests;
+    unlockRec();
+    IOFree(t, kAccelSize + 1);
+    return rc;
+}
+
+void persist_accel_result(bool good, const char *why)
+{
+    if (!lock) return;
+    lockRec();
+    if (good) accelGood(accel); else accelFailed(accel);
+    accelWrite(why);
+    unlockRec();
+}
+
 void persist_close(void)
 {
     watching = false;
@@ -775,9 +832,9 @@ void persist_close(void)
         writeLocked(false, false);
         closeFile(&hist);
         closeFile(&state);
+        if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }      // under the lock: accelWrite looks at it
         unlockRec();
     }
-    if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }
 }
 
 // ---- the GPU test's file (src/nvos/gputest.c) -------------------------------------------------------------------

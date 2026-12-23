@@ -1178,6 +1178,15 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     case AGPU_SURFACE_TWIN:
         if (!fits<agpu_surface_twin>(sinLen) || nout != 1) return kIOReturnBadArgument;
         return surfaceTwin((const agpu_surface_twin *)sin, &out[0]);
+    case AGPU_METAL_OFF: {
+        const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+        if (nin != 1 || nout != 1 || in[0] > AGPU_METAL_NO_ANSWER) return kIOReturnBadArgument;
+        if (uid != 0 && uid != 88) return kIOReturnNotPrivileged;
+        bool did = false;
+        const IOReturn rc = nvc_metal_off(in[0] == AGPU_METAL_NO_ANSWER, &did);
+        out[0] = did;
+        return rc;
+    }
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:

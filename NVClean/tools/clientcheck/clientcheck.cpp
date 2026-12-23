@@ -179,6 +179,7 @@ uint64_t mk_now_ns(void) { return now(); }
 // the display pipe is not part of this check
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
+extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
 void mk_random(void *p, size_t n)       // never the same twice: the driver tries again until a token is new
 {

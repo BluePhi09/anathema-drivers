@@ -43,6 +43,8 @@ c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$
 "$W/synccheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-multichar -o "$W/scancheck" "$HERE/tools/scancheck.cpp"
 "$W/scancheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/accelstatecheck" "$HERE/tools/accelstatecheck.cpp"
+"$W/accelstatecheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"

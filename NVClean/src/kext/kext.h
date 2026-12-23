@@ -41,6 +41,14 @@ void persist_result(const char *result);
 void persist_restart_reason(const char *why);                       // both for the history line
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
+// The desktop on the card, from start to start (accelstate.h). why: the reason the record has, or gets.
+enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord };
+int persist_accel_start(bool force, char *why, size_t size);
+void persist_accel_result(bool good, const char *why);
+// The desktop is drawn without the card from now on: marks the card's PCI device and takes Metal and the display pipes off its
+// accelerator. false: it was so already. failed: a reason that counts against the next start (NVCleanFB::accelWatch reads it).
+bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed);
+IOReturn nvc_metal_off(bool noAnswer, bool *did);   // the same for the Metal layer's gate (AGPU_METAL_OFF); no desktop on this card: an error
 unsigned trace_panic_lines(char (*out)[200], unsigned max);         // panic context
 
 // Checks done before the driver takes the card (NVCleanFB::probe): which BARs, and whether the host bridge
@@ -58,8 +66,10 @@ class NVCleanGPU : public IOService {
     OSDeclareDefaultStructors(NVCleanGPU)
 public:
     typedef void (*UpFn)(void *ctx, bool up);
+    // The record of the last starts is there and the card not touched yet: false leaves it alone for this start.
+    typedef bool (*RecordFn)(void *ctx, bool mayStart);
     static NVCleanGPU *create(IOPCIDevice *pci, const nvc_gpu_desc *desc);
-    bool begin(UpFn fn, void *ctx);     // starts the start-up thread; fn runs on it when the GPU is up or failed
+    bool begin(UpFn fn, void *ctx, RecordFn record = nullptr);     // starts the start-up thread; fn runs on it when the GPU is up or failed
     void end();                         // before detach
     bool isUp() const { return up; }
     void free() override;
@@ -73,6 +83,7 @@ private:
     IOWorkLoop *irqLoop;
     IOInterruptEventSource *irq;
     UpFn upFn;
+    RecordFn recordFn;
     void *upCtx;
     bool up;
     bool setUpInterrupt();

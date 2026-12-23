@@ -40,7 +40,9 @@ struct ScanPipe {
     // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
     uint64_t mapNs, restNs, rests, finishedAt;
     uint64_t refused, late;
-    CardCopy *card;                                     // the copy thread's; nvc_pipecopy=1
+    CardCopy *card;                                     // the copy thread's; nvc_pipecopy
+    uint64_t shownAll;
+    bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
     bool atSecond, flipping;            // which is shown; pictures are made in the other one
@@ -160,7 +162,7 @@ static void worker(void *ctx)
         const uint64_t t1 = mk_now_ns();
         if (!p->cardAsked) {
             p->cardAsked = true;
-            if (mk_boot_arg("nvc_pipecopy", 0) == 1) {
+            if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
                 CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
                 p->second = cc ? nvc_display_second() : 0;
                 p->flipping = p->second != 0;
@@ -187,7 +189,7 @@ static void worker(void *ctx)
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = card || (!stale && copy(p, c.f));
+        const bool ok = !p->dark && (card || (!stale && copy(p, c.f)));
         const uint64_t t2 = mk_now_ns();
         drop(&c);
         IOLockLock(p->lock);
@@ -198,6 +200,7 @@ static void worker(void *ctx)
         if (ok) {
             first = true;
             p->copied++;
+            p->shownAll++;
             p->byCard += card;
             p->byTwin += card && twin;
             const uint64_t took = t2 - t1 - blanked;
@@ -232,6 +235,7 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
     p->w = width;
     p->h = height;
     p->pitch = pitch;
+    p->dark = mk_boot_arg("nvc_accel_fault", 0) == 1;
     p->saidAt = mk_now_ns();
     p->lock = IOLockAlloc();
     if (p->lock && mk_thread_start(worker, p) == 0) return thePipe = p;
@@ -290,6 +294,8 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
     if (oldSeq) drop(&old);
     return kIOReturnSuccess;
 }
+
+uint64_t scan_shown(ScanPipe *p) { return p ? __atomic_load_n(&p->shownAll, __ATOMIC_RELAXED) : 0; }
 
 bool scan_done(ScanPipe *p, uint64_t seq)
 {

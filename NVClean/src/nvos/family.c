@@ -135,6 +135,14 @@ int nvc_ampere_ran(NvU32 boot42)
     return chip == 0x174 || chip == 0x177;
 }
 
+/* WindowServer has drawn on a GA104 and a GB206 with their own displays. Turing's display path is the same code, but its desktop
+ * has only been drawn by the processor so far: there only with nvc_accel=1. The chips of a family this driver takes at all share
+ * their classes, and a chip that fails falls back by itself (accelstate.h). */
+int nvc_desktop_by_default(int family)
+{
+    return family == NVC_FAMILY_GA10X_AD10X || family == NVC_FAMILY_GB20X;
+}
+
 int nvc_gpu_family(nvc_gpu_desc *d)
 {
     volatile NvU32 *p;
