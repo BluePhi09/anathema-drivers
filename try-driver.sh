@@ -21,6 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 a=$m/anathema; why=
+closeesp() { umount "$m" 2>/dev/null || diskutil unmount force "$m" >/dev/null || return 1; on=; }
 # mounts the boot partition with Anathema's files at $m (-r: to read); every other one is only looked at (it may be Windows')
 mountesp() {
     local d found= opt=${1:-}
@@ -29,8 +30,7 @@ mountesp() {
         mount -r -t msdos "/dev/$d" "$m" 2>/dev/null || continue
         on=$d
         [ ! -f "$a/xkc.bin" ] || found="$found $d"
-        umount "$m" 2>/dev/null || diskutil unmount force "$m" >/dev/null || { why="the boot partition $d can't be closed"; return 1; }
-        on=
+        closeesp || { why="the boot partition $d can't be closed"; return 1; }
     done
     set -- $found
     [ $# -gt 0 ] || { why="no boot partition with Anathema's files found"; return 1; }
@@ -93,6 +93,7 @@ if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
     [ -n "$kdk" ] || { say "Kernel_Debug_Kit_27.3_build_26C60.dmg is not on the drive; nothing was changed"; exit 1; }
     [ "$(stat -f %z "$kdk")" = 1258773035 ] || { say "$(basename "$kdk") is not complete (it must be 1258773035 bytes). Download it again; nothing was changed"; exit 1; }
     [ "$(df -m "$w" | awk 'NR == 2 {print $4}')" -ge 6000 ] || { say "this needs 6 GB of free space on the macOS drive; nothing was changed"; exit 1; }
+    mountesp -r && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }   # before the long wait
     say "making the kernel collection. This takes 2 to 10 minutes and shows nothing meanwhile"
     mkdir -p "$w/cache/kdk"
     ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
