@@ -11,13 +11,13 @@ usage: fetch_firmware.py OUT_DIR      writes OUT_DIR/rge_fw.h and OUT_DIR/rge-li
 """
 import hashlib, os, re, sys, urllib.request
 
-REV = "7c8b5906ea1cedb3e953fbe3f171728afa3a263c"   # openbsd/src, rgemcode.h,v 1.2 2026/10/27
+REV = "fda6cca82e782b1ac2a3cd7866116a8b2bc4c96d"   # openbsd/src, rgemcode.h,v 1.3 2026/12/16
 BASE = f"https://raw.githubusercontent.com/openbsd/src/{REV}/sys/dev/microcode/rge/"
 FILES = {
-    "rgemcode.h": "5e8f53c4ed97263ae6ac932720cec33128ba6a320055fbfe8f955f21d108ce48",
+    "rgemcode.h": "935b98a44441fb8c0fc5c4c4df6268f3e14685b1b9ebc5228a867dedbd5c0311",
     "rge-license": None,   # filled below
 }
-KEEP = ["rtl8125_mac_bps", "rtl8125b_mac_bps", "rtl8125d_2_mac_bps",
+KEEP = ["rtl8125_mac_bps", "rtl8125b_mac_bps", "rtl8125bp_mac_bps", "rtl8125d_1_mac_bps", "rtl8125d_2_mac_bps",
         "mac_r25_mcu", "mac_r25b_mcu", "mac_r25d_1_mcu", "mac_r25d_2_mcu",
         "rtl8126_1_mac_bps", "rtl8126_2_mac_bps", "mac_r26_1_mcu", "mac_r26_2_mcu"]
 
