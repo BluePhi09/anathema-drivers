@@ -316,7 +316,7 @@ not empty: new video memory 0, freed and taken again 0 of 4194304 words
 
 `tools/nvk/build.sh` builds NVK, Mesa's Vulkan driver, for macOS on Linux, and `tools/nvk/run.sh` runs its first tests from a FAT32 stick
 ([docs/VULKAN-TU116.md](docs/VULKAN-TU116.md)). On the GTX 1650 all of them pass (22 December, build `0115a4f4c01d`): copies, semaphores, fills, sparse, images, a compute shader and a draw.
-Metal for single programs on top of it: `tools/metal`, [docs/METAL-TU116.md](docs/METAL-TU116.md); tested in QEMU, not on the card yet.
+Metal for single programs on top of it: `tools/metal`, [docs/METAL-TU116.md](docs/METAL-TU116.md); on the GTX 1650 150 of 150 checks pass (23 December, one boot).
 
 `tools/agpu-smoke.c` uses the GPU as a program does, through the user client. `tools/build_smoke.sh` builds it for macOS; `tools/run-smoke.sh` runs it from a FAT32 stick and
 keeps the results there. Put both into the stick's top folder, the script with the name `t`. On the desktop, once the display is up:

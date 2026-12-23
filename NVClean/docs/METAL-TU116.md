@@ -1,7 +1,7 @@
 # Metal for single programs on TU116 (GTX 1650)
 
-Written 22 December 2026. **Metal has not run on this card yet.** It has run in QEMU: the whole layer on 26C5056a with a Vulkan driver that computes on the processor, and NVK's side up to compiled
-shaders with a faked GTX 1650. Below: how it is put together, how to build, install and test it, and what was found on the way.
+Written 22 and 23 December 2026. **It runs on the GTX 1650: one boot, 23 December, 150 of 150 checks.** Before that it ran in QEMU: the whole layer on 26C5056a with a Vulkan driver that computes on the
+processor, and NVK's side up to compiled shaders with a faked GTX 1650. Below: how it is put together, how to build, install and test it, and what was found on the way.
 
     a program with ANATHEMA_METAL=1  ->  Metal.framework  ->  AnathemaMetal.bundle (gate)  ->  libanametal  ->  Vulkan loader  ->  NVK  ->  AnathemaGPU (NVClean)  ->  card
     everything else, the desktop too ->  no Metal device, drawn by the processor as before
@@ -86,7 +86,29 @@ wrong results, and the parts after a failed one are left out (`METAL_GO_ON=1` li
 **QEMU, a private variant with a faked GTX 1650.** It takes work and finishes it but computes nothing. Metal names the card, NVK compiles all 39 compute programs for TU116, and no program crashes or
 hangs in compute, runtime, render, picture and window. The data checks fail, as they must.
 
-**Not tested:** anything on the GTX 1650. Normal apps, several Metal programs at once for long, sleep.
+**On the GTX 1650, one boot, 23 December 2026 (03:01 UTC)**, installed and tested in the same boot, 26C5056a, 1920x1080 at 144 Hz, the driver lit after 7.440 s: every part passed, 150 of 150.
+
+| Part | Result |
+|---|---|
+| state, gate | 4, 2. The gate names `NVIDIA GeForce GTX 1650 (NVK TU116)` |
+| compute, runtime, render | 39, 43, 54 |
+| picture | 1: every shape, gradient and letter as in QEMU |
+| window | 1: 157 frames in 10.05 s, **15.6 a second, 63.7 ms per frame in `nextDrawable`**. m1guelkx saw the triangle turn and noticed nothing wrong with it |
+| speed | 2, below |
+| ending | 2: the watchdog ends a 2 s shader with an error after 500 ms and the next program works; a program that exits with 2 s of work on the card leaves no crash |
+| desktop | 2: WindowServer never restarted and stayed on the processor |
+
+| Speed on the card | |
+|---|---|
+| an empty compute job, there and back | 119.7 us median, 965.7 us worst of 300; with drawing 62.6 and 219.1 |
+| multiply-add | 3403 billion operations a second |
+| copies by shader / by copy engine | RAM to video 7.1 / 12.0 GB/s, video to video 85.3 / 38.6, video to RAM 13.2 / 12.3 |
+| blended fill | 32.96 billion pixels a second |
+| a 1280x800 IOSurface frame, offscreen | 0.73 ms |
+
+No Xid and no new error of the driver. Allocating until it fails stopped at the program's limit (2794 MiB of video memory), as it should.
+
+**Not tested:** normal apps, several Metal programs at once for long, sleep, a restart with the files installed on this card (in QEMU it passed).
 
 destinal ran the same suites on an RTX 3050 Ti in a VM with 26C62: 39, 45 and 51 passed.
 

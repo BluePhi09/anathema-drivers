@@ -19,11 +19,12 @@ m1guelkx started it on a GTX 1650. Anyone may continue on this branch.
 | `0115a4f4c01d`, linked without the IOHIDFamily override | `884a5a2`, this branch | desktop, and **the second GPU test with the fault step passed 11 of 11**, 21 December (below) |
 | `0115a4f4c01d`, the same file | the same | **a program's own GPU work, through the user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38**, 22 December. The boot before it panicked after 42.7 s (below) |
 | `e8c5e9b21160`, linked without the IOHIDFamily override | `e239e358`, `agent/nvclean-turing-gpu` with `main` | desktop, lit at 7.713 s, and **every part of `agpu-smoke` but `fault`, 168 of 168, `race` for the first time; NVK 33 of 33**, 22 December (below) |
+| `e8c5e9b21160` with `AnathemaMetalNub`, `anametal=1` | the same, `agent/nvclean-turing-metal` | desktop, lit at 7.440 s, and **Metal for single programs, 150 of 150**, 23 December (03:01 UTC), first try (below) |
 | `0d8fa2cccc49` | `8f003cdb`, PR #334 | all four boots of [docs/TU116-SMOKE.md](docs/TU116-SMOKE.md): GSP only with 0 of 4 words wrong in the BAR1 test, and the display at 15.2 and 15.4 s, the last one after 45 s without power |
 
 **On the GTX 1650, by the driver's own tests, each with its data checked, one boot each:** a channel, a semaphore, copies, a compute program; then a 3D clear, copies in blocks,
 a full ring, two channels that wait for each other, large copies, 100 rounds without a leak, and a bad address that the driver survives. **Through the user client (what programs use):** `agpu-smoke`'s basics,
-limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two boots:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `fault`, anything longer than these tests, Metal (prepared, below).
+limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two boots:** copies, semaphores, fills, sparse, images, a compute shader and a draw. Not run on it: `fault`, anything longer than these tests. **Metal, one boot:** 150 checks (below).
 
 ## `main` merged into this branch (22 December 2026)
 
@@ -37,7 +38,7 @@ limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two bo
 - **One rule made of two, the record:** a stage or an error line is on the drive before the start goes on, a writer thread follows with the rest, and after a boot that died in the start every line waits.
 - **An open that comes too early** waits under our lock, also `main`'s new wait in `newUserClient`.
 
-**Pull request #440** brings this to `main`; another session of m1guelkx's looks after it and after `agent/nvclean-turing-gpu`. Work goes on in `agent/nvclean-turing-metal`, from `b5e73611`.
+**Pull request #440** brought this to `main` on 23 December 2026. Work went on in `agent/nvclean-turing-metal`, from `b5e73611`.
 
 **On the card, one boot, 22 December (build `e8c5e9b21160`, the normal line):** desktop, lit at 7.713 s, 1920x1080 at 143.981 Hz. `agpu-smoke` **168 of 168**: basics 46, limits 44, speed 38, and for the
 first time on Turing `race` 40. NVK's probe and 33 of 33 checks. `fault` was not run, and nothing ran longer than these tests.
@@ -61,17 +62,17 @@ Copies in that boot: RAM to video 13.4 GB/s once warm, video to RAM 13.2, video 
 New in the start for this card: RM's large buffers are one piece of memory (`3f64c21b`), and the record waits less (`be0f2eb7`). If the kernel has no free piece that large, not even an unaligned one, the buffer is made
 in pieces, RM gets no mapping for it, and the start ends with the boot screen's picture; the builds before would have gone on.
 
-## Metal for single programs on TU116 (22 December 2026)
+## Metal for single programs on TU116 (22 and 23 December 2026)
 
-**Ready for its first boot on the GTX 1650; it has not run there yet.** Only programs that ask for it get a Metal device; the desktop stays drawn by the processor. Everything is in
+**It passed on the GTX 1650 on the first try, one boot, 23 December, 150 of 150:** state 4, gate 2, compute 39, runtime 43, render 54, picture 1, window 1, speed 2, ending 2, desktop 2. Installed and tested in the same boot. Only programs that ask for it get a Metal device; the desktop stays drawn by the processor. Everything is in
 [docs/METAL-TU116.md](docs/METAL-TU116.md): why `AnathemaMetalNub` publishes it, how to build, install, undo and test, what passed in QEMU, and what the installation does to the system's protection.
 
 - `tools/nvk/build.sh`, then `tools/metal/build.sh`: the folder `metal` for the stick (`i` installs, `m` tests) and the kext for the collection.
 - The boot is the tested driver `e8c5e9b21160` plus that kext, with ` anametal=1` added to the boot line. Way back: the collection and line without them. The installed files do nothing there.
-- **When the results come:** `metal/metal-*.txt` on the stick. Wrong data in `compute` with the right result in QEMU means NVK or the driver on Turing, not the Metal layer: the layer passed everything on lavapipe. Compare with
-  `nvkwork`, which passed on the card.
+- **The test window ran at 15.6 frames a second**, with 63.7 ms of each frame spent waiting for a free picture (`nextDrawable`), while the card draws the same size offscreen in 0.73 ms. The card waits; the desktop's
+  processor-drawn compositor is the likely reason, to be measured.
 
-**Next, in this order:** that boot; then the plan for a desktop drawn by the card.
+**Next:** a desktop drawn by the card.
 
 **For whoever rebases on this (destinal's GA10x work):** `regs.h`, `nv.c`, `gpuclient.cpp` and `gpulimit.cpp` are exactly `main`'s, and so is the race test in `agpu-smoke.c`. What differs from
 `main` in the other files of that work, and why it has to:
