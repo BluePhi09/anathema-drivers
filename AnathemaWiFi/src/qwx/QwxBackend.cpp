@@ -23,6 +23,8 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -50,7 +52,7 @@ enum {
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */
-	kScanMs = 20000,          /* a scan takes a few seconds; the firmware gives up by itself after 20 */
+	kScanMs = 21000,          /* a scan takes a few seconds; the firmware gives up by itself after 20, and says so */
 	kRxiHwDecrypted = 1,      /* IEEE80211_RXI_HWDEC */
 };
 
@@ -73,6 +75,7 @@ enum : uint32_t {
 	EV_AP_SEEN = 1u << 12,    /* a beacon or probe response from the AP we are with */
 	EV_REG = 1u << 13,        /* a country or radio rules to hand on */
 	EV_BSS = 1u << 14,        /* the AP's beacon asks for something new */
+	EV_WOKE = 1u << 15,       /* the machine was asleep, and the card in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -137,6 +140,7 @@ public:
 	}
 	~QwxBackend() override;
 	bool attach();
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 
 	int powerOn() override;
 	void powerOff() override;
@@ -169,6 +173,9 @@ public:
 	IOLock *evLock = nullptr;
 	struct qwx_softc *card = nullptr;
 	volatile bool up = false;
+	volatile bool asleep = false;
+	bool slept = false;                                     /* went to sleep with the card in use */
+	IONotifier *sleepWake = nullptr;
 
 	/* under cardLock */
 	struct mbuf *rxHead = nullptr, *rxTail = nullptr;       /* received, not handed on yet */
@@ -590,8 +597,7 @@ bool QwxBackend::attach()
 	if (!cardLock || !evLock || !wl || !target || !target->initTarget(this))
 		return false;
 
-	pci->setBusMasterEnable(true);
-	pci->setMemoryEnable(true);
+	pci->setMemoryEnable(true);                             /* (bus mastering: powerOn()) */
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x100000) {
 		LOG("no usable BAR0");
@@ -630,11 +636,46 @@ bool QwxBackend::attach()
 		return false;
 	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and wake: the card will not work after a sleep");
 	return true;
+}
+
+/* Asleep the card has no power: its firmware and its registers are gone, and what it was told of our memory with them. So it is
+ * stopped before, which is all Linux does for a card that is not to wake the machine; on waking the front end hears of a
+ * fatal error and answers with powerOn(), which begins with the card's reset, and joins again. Before a restart or shutdown the
+ * card is stopped too: nothing may write to memory that the next system owns. */
+IOReturn QwxBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	QwxBackend *b = (QwxBackend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->slept = b->up;
+		b->asleep = true;
+		__sync_synchronize();
+		b->powerOff();
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
 }
 
 QwxBackend::~QwxBackend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
@@ -864,8 +905,7 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 	} else if ((sub == 0xc0 || sub == 0xa0) &&         /* deauthentication, disassociation: for us, or for all */
 	    (!memcmp(f + 4, mac, 6) || (f[4] & 1))) {
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the AP, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	} else if (sub == 0xd0 && len >= 26 && !memcmp(f + 10, cur.r.bssid, 6)) {
 		/* action frames that announce a channel switch: spectrum management (its elements follow), and the public one
@@ -1129,6 +1169,11 @@ int QwxBackend::powerOn()
 		return kWiFiOK;
 	if (!card)
 		return kWiFiErrIO;
+	if (asleep) {                                   /* (the front end tries again after an error: not now) */
+		slept = true;
+		return kWiFiErrIO;
+	}
+	pci->setBusMasterEnable(true);
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -1148,6 +1193,7 @@ int QwxBackend::powerOn()
 	}
 	unlock();
 	if (r) {
+		pci->setBusMasterEnable(false);
 		LOG("the Qualcomm card did not start (%d)", r);
 		return r == EWOULDBLOCK ? kWiFiErrTimeout : kWiFiErrIO;
 	}
@@ -1178,6 +1224,7 @@ void QwxBackend::powerOff()
 	lock();
 	qwx_card_down(card);
 	unlock();
+	pci->setBusMasterEnable(false);
 	poller->cancelTimeout();
 	LOG("off: %u interrupts, %u times work found by polling", irqs, pollFinds);
 	scanning = keysSet = false;
@@ -1325,7 +1372,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network was not found");     /* (no names or addresses in the log: it goes into bug reports) */
 		return kWiFiErrNotFound;
 	}
 	cur = *b;
@@ -1343,9 +1390,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
-	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("joining on channel %u, %d dBm (%s)", cur.r.channel, cur.r.rssi, p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 
 	/* what the firmware wants to know of the AP: its legacy rates come from its two rates elements */
 	struct qwx_join j;
@@ -1656,7 +1701,7 @@ void QwxBackend::ctlLoop()
 	while (!quitting) {
 		uint64_t sw = csaAt, t = nowMs();
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
-		    EV_BSS, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
+		    EV_BSS | EV_WOKE, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
 		if (quitting || (got & EV_QUIT))
 			break;
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
@@ -1664,6 +1709,10 @@ void QwxBackend::ctlLoop()
 		__sync_synchronize();
 		if (!up) {
 			ctlBusy = false;
+			if (got & EV_WOKE) {
+				LOG("awake again: starting the card");
+				client->wifiFatalError(kWiFiErrIO);
+			}
 			continue;
 		}
 		if (got & EV_FW_ERROR) {
@@ -1805,8 +1854,7 @@ int QwxBackend::setMacAddress(const uint8_t m[6])
 		macDirty = up;                          /* the next scan or join restarts the firmware with it */
 	}
 	IOLockUnlock(evLock);
-	LOG("station address set to %02x:%02x:%02x:%02x:%02x:%02x%s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-	    revert ? " (the card's own)" : "");
+	LOG("station address set%s", revert ? " to the card's own" : "");
 	return kWiFiOK;
 }
 
