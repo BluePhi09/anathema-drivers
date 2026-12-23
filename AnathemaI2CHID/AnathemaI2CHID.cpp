@@ -85,6 +85,8 @@ public:
             d->release();
             return kIOReturnIOError;
         }
+        size_t n = hid_mouse_only((uint8_t *)d->getBytesNoCopy(), hid.report_desc_length);
+        if (n != hid.report_desc_length) d->setLength(n);
         *descriptor = d;
         return kIOReturnSuccess;
     }
