@@ -93,16 +93,19 @@ if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
     [ -n "$kdk" ] || { say "Kernel_Debug_Kit_27.3_build_26C60.dmg is not on the drive; nothing was changed"; exit 1; }
     [ "$(stat -f %z "$kdk")" = 1258773035 ] || { say "$(basename "$kdk") is not complete (it must be 1258773035 bytes). Download it again; nothing was changed"; exit 1; }
     [ "$(df -m "$w" | awk 'NR == 2 {print $4}')" -ge 6000 ] || { say "this needs 6 GB of free space on the macOS drive; nothing was changed"; exit 1; }
-    mountesp -r && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }   # before the long wait
+    # before the long wait; the new collection takes over the installed one's list of system programs
+    mountesp -r && cp "$a/xkc.bin" "$w/installed.bin" && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }
     say "making the kernel collection. This takes 2 to 10 minutes and shows nothing meanwhile"
     mkdir -p "$w/cache/kdk"
     ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
     cp "$here/anathema-core" "$w/anathema-core" && chmod 755 "$w/anathema-core"
-    "$w/anathema-core" collection --cache "$w/cache" --assets "$here/assets" --out "$w" >"$w/log" 2>&1 ||
+    "$w/anathema-core" collection --installed "$w/installed.bin" --cache "$w/cache" --assets "$here/assets" --out "$w" >"$w/log" 2>&1 ||
         { tail -15 "$w/log"; say "that did not work; nothing was changed. Please send us the lines above"; exit 1; }
     new=$w/xkc-try.bin
 fi
 mountesp || { say "$why; nothing was changed"; exit 1; }
+# an update or a new installation since "keep" brought its own collection: the one from before "keep" is too old then
+outdated() { [ -f "$a/xkc-before.bin" ] && [ -f "$a/xkc-kept.sum" ] && [ "$(shasum -a 256 <"$a/xkc.bin")" != "$(cat "$a/xkc-kept.sum")" ]; }
 same() { [ "$(shasum -a 256 <"$1")" = "$(shasum -a 256 <"$2")" ]; }
 case ${1:-try} in
 try)
@@ -115,16 +118,23 @@ try)
 keep)
     [ -s "$a/xkc-tried.bin" ] || { say "there was no start with a new driver yet; nothing was changed"; exit 1; }
     trial || { say "this start is not with the new driver, so nothing was changed. 'keep' only works in the start where you saw it work"; exit 1; }
+    ! outdated || rm -f "$a/xkc-before.bin"
     [ -f "$a/xkc-before.bin" ] || {
         cp "$a/xkc.bin" "$a/xkc-before.new" && sync && same "$a/xkc.bin" "$a/xkc-before.new" ||
             { rm -f "$a/xkc-before.new"; say "the copy failed (boot partition full?); nothing was changed"; exit 1; }
         mv "$a/xkc-before.new" "$a/xkc-before.bin"
     }
     mv -f "$a/xkc-tried.bin" "$a/xkc.bin"
+    shasum -a 256 <"$a/xkc.bin" >"$a/xkc-kept.sum"
     say "kept: every start uses the new driver from now on. 'undo' goes back." ;;
 undo)
     rm -f "$a/xkc-try.bin" "$a/xkc-tried.bin"
+    if outdated; then
+        rm -f "$a/xkc-before.bin" "$a/xkc-kept.sum"; sync
+        say "an update has replaced the drivers since 'keep', so there is nothing to go back to. The next start uses the update's."; exit 0
+    fi
     [ ! -f "$a/xkc-before.bin" ] || mv -f "$a/xkc-before.bin" "$a/xkc.bin"
+    rm -f "$a/xkc-kept.sum"
     say "back on the old driver from the next start." ;;
 *) say "use: try-driver.sh [keep|undo|report]"; exit 1 ;;
 esac
