@@ -30,21 +30,26 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \
   -Wno-incompatible-pointer-types    # uint64_t is long here, long long there
-$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+$(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(HERE)/../tools/agpu-shader.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
 
+# the driver's own GPU test over the same model
+$(OUT)/gputestcheck: $(HERE)/../tools/gputestcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(SRC)/gputest.c $(SRC)/accel.c $(SRC)/family.c $(SRC)/../mk.h $(SRC)/../accel.h $(HERE)/../tools/agpu-shader.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -g $< -o $@ -lpthread
+
 # the same model for the test of the whole user client (tools/clientcheck/run.sh)
-$(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
+$(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(HERE)/../tools/agpu-shader.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel
+OURS := os nv registry firmware gpu kms stubs check family mock accel gputest
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
 .DEFAULT_GOAL := all
-$(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h
+$(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h $(HERE)/../tools/agpu-shader.h
 	@mkdir -p $(OUT)
 	@echo CC $(notdir $<); $(CLANG) $(CFLAGS) -c $< -o $@
 $(OUT)/xz_%.o: $(C)/unix/xzminidec/src/%.c

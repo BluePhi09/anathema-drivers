@@ -80,6 +80,17 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch);
 int nvc_accel_chan_error(nvc_accel_chan *ch);                  /* nonzero: the channel is dead (device lost) */
 void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why); /* a stuck channel in the log, before it is freed */
+/* The channel's state as memory shows it, without asking RM: the ring, the completion value, the error notifier. */
+struct nvc_accel_chan_info {
+    uint64_t completed, seq;            /* the last completion value written, and the last one pushed */
+    uint32_t put, userd_put, userd_get; /* GPFIFO: ours; USERD's GP_PUT and GP_GET */
+    uint32_t token, doorbell;           /* and the doorbell's offset in BAR0 */
+    uint32_t xid;                       /* NvNotification: info32, info16, status (0xffff: RM killed the channel) */
+    uint16_t err_info16, err_status;
+};
+void nvc_accel_chan_info(nvc_accel_chan *ch, struct nvc_accel_chan_info *out);
+/* The last thing RM refused to anyone: a class or control command, and RM's status. Zeros: nothing yet */
+void nvc_accel_last_failure(uint32_t *what, uint32_t *status);
 /* fn runs on the GPU's interrupt thread at every non-stall interrupt (completions): it must only wake someone */
 void nvc_accel_set_notify(void (*fn)(void));
 

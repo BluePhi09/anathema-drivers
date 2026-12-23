@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Test signatures for devid_test.c: our own throwaway root stands in for Apple's (no Apple certificate here).
+
+usage: mkdevid.py OUTDIR
+Writes OUTDIR/roots.der (the anchors the test loads), one OUTDIR/NAME.sig per case (an embedded-signature superblob,
+the CodeDirectory the kernel would use named by its offset) and OUTDIR/cases.txt: NAME CD_OFFSET STATUS CATEGORY CS_ADD
+TEAM. The certificates are shaped as Apple's are (spec 13, 1.1 and 1.3): leaf + intermediate + root, the Apple policy
+extensions under 1.2.840.113635.100, the team id as the leaf's OU. Needs python3 with `cryptography`."""
+import datetime, hashlib, os, plistlib, struct, sys
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.x509.oid import NameOID
+
+OUT = sys.argv[1]
+APPLE = "1.2.840.113635.100."
+TEAM = "ANXTEAM001"
+NOW = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def key(bits=2048):
+    return rsa.generate_private_key(public_exponent=65537, key_size=bits)
+
+
+def name(cn, ou=None):
+    attrs = [x509.NameAttribute(NameOID.COMMON_NAME, cn)]
+    if ou:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou))
+    attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Anathema Test"))
+    return x509.Name(attrs)
+
+
+def cert(subject, subj_key, issuer, issuer_key, ca, apple=(), critical_apple=False, extra=(), alg=hashes.SHA256(),
+         path_len=None, cert_sign=True):
+    b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(subj_key.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(NOW)
+         .not_valid_after(NOW + datetime.timedelta(days=3650)))
+    b = b.add_extension(x509.BasicConstraints(ca=ca, path_length=path_len if ca else None), critical=True)
+    b = b.add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False, key_encipherment=False,
+                                      data_encipherment=False, key_agreement=False, key_cert_sign=ca and cert_sign,
+                                      crl_sign=ca, encipher_only=False, decipher_only=False), critical=True)
+    b = b.add_extension(x509.SubjectKeyIdentifier.from_public_key(subj_key.public_key()), critical=False)
+    b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), critical=False)
+    for arcs in apple:
+        b = b.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier(APPLE + arcs), b"\x05\x00"),
+                            critical=critical_apple)
+    for oid, crit in extra:
+        b = b.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier(oid), b"\x05\x00"), critical=crit)
+    return b.sign(issuer_key, alg)
+
+
+def der(c):
+    from cryptography.hazmat.primitives.serialization import Encoding
+    return c.public_bytes(Encoding.DER)
+
+
+# ---------------------------------------------------------------- DER/BER writing
+def tlv(tag, body, indefinite=False):
+    if indefinite:
+        return bytes([tag, 0x80]) + body + b"\0\0"
+    n = len(body)
+    if n < 0x80:
+        return bytes([tag, n]) + body
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(b)]) + b + body
+
+
+def oid(dotted):
+    a = [int(x) for x in dotted.split(".")]
+    out = bytes([40 * a[0] + a[1]])
+    for v in a[2:]:
+        enc = [v & 0x7F]
+        v >>= 7
+        while v:
+            enc.append(0x80 | (v & 0x7F))
+            v >>= 7
+        out += bytes(reversed(enc))
+    return tlv(0x06, out)
+
+
+SHA = {"sha1": ("1.3.14.3.2.26", hashes.SHA1(), hashlib.sha1), "sha256": ("2.16.840.1.101.3.4.2.1", hashes.SHA256(), hashlib.sha256),
+       "sha384": ("2.16.840.1.101.3.4.2.2", hashes.SHA384(), hashlib.sha384)}
+
+
+def cms(cd0, cds_for_agility, signer_cert, signer_key, chain, digest="sha256", v1=True, v2=True, content_type=True,
+        tamper_sig=False):
+    """codesign's detached CMS (BER, indefinite outer lengths as Apple's encoder writes them)"""
+    d_oid, d_hash, d_fn = SHA[digest]
+    alg = tlv(0x30, oid(d_oid) + b"\x05\x00")
+    attrs = []
+    if content_type:
+        attrs.append(tlv(0x30, oid("1.2.840.113549.1.9.3") + tlv(0x31, oid("1.2.840.113549.1.7.1"))))
+    attrs.append(tlv(0x30, oid("1.2.840.113549.1.9.4") + tlv(0x31, tlv(0x04, d_fn(cd0).digest()))))
+    if v1:
+        import base64
+        items = "".join("<data>%s</data>" % base64.b64encode(hashlib.new(h, c).digest()[:20]).decode()
+                        for c, h in cds_for_agility)
+        plist = ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>cdhashes</key><array>%s'
+                 '</array></dict></plist>\n' % items).encode()
+        attrs.append(tlv(0x30, oid(APPLE + "9.1") + tlv(0x31, tlv(0x04, plist))))
+    if v2:
+        vals = b"".join(tlv(0x30, oid(SHA[h][0]) + tlv(0x04, hashlib.new(h, c).digest())) for c, h in cds_for_agility)
+        attrs.append(tlv(0x30, oid(APPLE + "9.2") + tlv(0x31, vals)))
+    attrs.sort(key=lambda a: a)  # DER SET OF order
+    signed = tlv(0x31, b"".join(attrs))
+    if isinstance(signer_key, ec.EllipticCurvePrivateKey):
+        sig = signer_key.sign(signed, ec.ECDSA(d_hash))
+    else:
+        sig = signer_key.sign(signed, padding.PKCS1v15(), d_hash)
+    if tamper_sig:
+        sig = bytes([sig[0] ^ 1]) + sig[1:]
+    sid = tlv(0x30, der_name(signer_cert.issuer) + tlv(0x02, int_bytes(signer_cert.serial_number)))
+    si = tlv(0x30, tlv(0x02, b"\x01") + sid + alg + tlv(0xA0, signed[2 if signed[1] < 0x80 else 2 + (signed[1] & 0x7f):])
+             + tlv(0x30, oid("1.2.840.113549.1.1.1") + b"\x05\x00") + tlv(0x04, sig))
+    certs = tlv(0xA0, b"".join(der(c) for c in chain), indefinite=True)
+    sd = tlv(0x30, tlv(0x02, b"\x01") + tlv(0x31, alg) + tlv(0x30, oid("1.2.840.113549.1.7.1"), indefinite=True) + certs
+             + tlv(0x31, si), indefinite=True)
+    return tlv(0x30, oid("1.2.840.113549.1.7.2") + tlv(0xA0, sd, indefinite=True), indefinite=True)
+
+
+def int_bytes(n):
+    b = n.to_bytes((n.bit_length() + 8) // 8, "big")
+    return b
+
+
+def der_name(n):
+    return n.public_bytes()
+
+
+# ---------------------------------------------------------------- code signature
+def codedirectory(ident, team, hashtype, special):
+    """a CodeDirectory v0x20400 with no code pages and `special` special-slot hashes (slot 1..n, highest first)"""
+    hsize = {1: 20, 2: 32, 4: 48}[hashtype]
+    fn = {1: hashlib.sha1, 2: hashlib.sha256, 4: hashlib.sha384}[hashtype]
+    nspecial = max(special) if special else 0
+    hdr = 0x58
+    idb = ident.encode() + b"\0"
+    teamb = (team.encode() + b"\0") if team else b""
+    ident_off = hdr
+    team_off = hdr + len(idb) if team else 0
+    hash_off = hdr + len(idb) + len(teamb) + nspecial * hsize
+    slots = b""
+    for i in range(nspecial, 0, -1):
+        slots += fn(special[i]).digest() if i in special else bytes(hsize)
+    length = hash_off
+    cd = struct.pack(">IIIIIIIIIBBBBI", 0xFADE0C02, length, 0x20400, 0x10000, hash_off, ident_off, nspecial, 0, 0,
+                     hsize, hashtype, 0, 12, 0)
+    cd += struct.pack(">II", 0, team_off) + bytes(hdr - 0x34)  # scatterOffset, teamOffset, the rest of v0x20400
+    return cd + idb + teamb + slots
+
+
+def blob(magic, body):
+    return struct.pack(">II", magic, 8 + len(body)) + body
+
+
+def der_val(v):
+    if v is True or v is False:
+        return tlv(0x01, b"\xff" if v else b"\x00")
+    if isinstance(v, str):
+        return tlv(0x0C, v.encode())
+    if isinstance(v, int):
+        return tlv(0x02, v.to_bytes((v.bit_length() + 8) // 8, "big", signed=True))
+    if isinstance(v, list):
+        return tlv(0x30, b"".join(der_val(x) for x in v))
+    return tlv(0xB0, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val(x)) for k, x in v.items()))
+
+
+def der_ents(keys):
+    return tlv(0x70, tlv(0x02, b"\x01") + der_val(dict(keys)))
+
+
+def xml_ents(keys):
+    return plistlib.dumps(dict(keys), fmt=plistlib.FMT_XML)
+
+
+def superblob(chain, signer, skey, team=TEAM, ents=(), two_cds=False, use_alt=False, v1=True, v2=True, tamper_cd=False,
+              tamper_sig=False, digest="sha256", empty_cms=False, ident="net.summyt.anathema.devidtest", xml_extra=(),
+              xml_raw=None):
+    slots = []
+    special = {}
+    if ents:
+        xe, de = blob(0xFADE7171, xml_raw or xml_ents(list(ents) + list(xml_extra))), blob(0xFADE7172, der_ents(ents))
+        special = {5: xe, 7: de}
+        slots += [(5, xe), (7, de)]
+    cd0 = codedirectory(ident, team, 1 if two_cds else 2, special)
+    alt = codedirectory(ident, team, 2, special) if two_cds else None
+    agility = [(cd0, "sha1" if two_cds else "sha256")] + ([(alt, "sha256")] if alt else [])
+    if empty_cms:
+        c = b""
+    else:
+        c = cms(cd0, agility, signer, skey, chain, digest=digest, v1=v1, v2=v2, tamper_sig=tamper_sig)
+    if tamper_cd:
+        cd0 = cd0[:-1] + bytes([cd0[-1] ^ 1])
+    entries = [(0, cd0)] + slots + ([(0x1000, alt)] if alt else []) + [(0x10000, blob(0xFADE0B01, c))]
+    hdr = 12 + 8 * len(entries)
+    out, index, off = b"", b"", hdr
+    cd_at = None
+    for t, b in entries:
+        index += struct.pack(">II", t, off)
+        if (t == 0 and not use_alt) or (t == 0x1000 and use_alt):
+            cd_at = off
+        out += b
+        off += len(b)
+    return struct.pack(">III", 0xFADE0CC0, hdr + len(out), len(entries)) + index + out, cd_at
+
+
+# ---------------------------------------------------------------- provisioning profiles (spec 15, 1.4-1.5)
+def utctime(t):
+    return tlv(0x17, t.strftime("%y%m%d%H%M%SZ").encode())
+
+
+def profile(plist, signer, skey, chain, signed_at, tamper_sig=False, tamper_content=False, signing_time=True):
+    """a profile as spec 15 describes it: DER SignedData, the plist attached, one signer with signingTime"""
+    content = plistlib.dumps(plist, fmt=plistlib.FMT_XML)
+    alg = tlv(0x30, oid("2.16.840.1.101.3.4.2.1") + b"\x05\x00")
+    attrs = [tlv(0x30, oid("1.2.840.113549.1.9.3") + tlv(0x31, oid("1.2.840.113549.1.7.1"))),
+             tlv(0x30, oid("1.2.840.113549.1.9.4") + tlv(0x31, tlv(0x04, hashlib.sha256(content).digest())))]
+    if signing_time:
+        attrs.append(tlv(0x30, oid("1.2.840.113549.1.9.5") + tlv(0x31, utctime(signed_at))))
+    attrs.sort()
+    signed = tlv(0x31, b"".join(attrs))
+    sig = skey.sign(signed, padding.PKCS1v15(), hashes.SHA256())
+    if tamper_sig:
+        sig = bytes([sig[0] ^ 1]) + sig[1:]
+    if tamper_content:
+        content = content.replace(b"<true/>", b"<false/>", 1)
+    sid = tlv(0x30, der_name(signer.issuer) + tlv(0x02, int_bytes(signer.serial_number)))
+    hdr = 2 if signed[1] < 0x80 else 2 + (signed[1] & 0x7F)
+    si = tlv(0x30, tlv(0x02, b"\x01") + sid + alg + tlv(0xA0, signed[hdr:])
+             + tlv(0x30, oid("1.2.840.113549.1.1.1") + b"\x05\x00") + tlv(0x04, sig))
+    sd = tlv(0x30, tlv(0x02, b"\x01") + tlv(0x31, alg) + tlv(0x30, oid("1.2.840.113549.1.7.1") + tlv(0xA0, tlv(0x04, content)))
+             + tlv(0xA0, b"".join(der(c) for c in chain)) + tlv(0x31, si))
+    return tlv(0x30, oid("1.2.840.113549.1.7.2") + tlv(0xA0, sd))
+
+
+def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, lk, other_root, xk, dev, S, K, R):
+    """profiles.txt: NAME SIG PROFILE|- NOW DEVICE|- STATUS REFUSE PROFILE_STATUS CS_ADD KEY|-"""
+    D = datetime.timedelta
+    pk = key()
+    signer = cert(name("Mac OS X Provisioning Profile Signing"), pk, wwdr_n, mk, False, apple=["4.11"], critical_apple=True)
+    signer_nomark = cert(name("Mac OS X Provisioning Profile Signing"), pk, wwdr_n, mk, False)
+    devca_signer = cert(name("Mac OS X Provisioning Profile Signing"), pk, inter_n, ik, False, apple=["4.11"])
+    wwdr_untrusted = cert(wwdr_n, mk, root_n, xk, True, apple=["6.2.1"])
+    leaf2 = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), key(), inter_n, ik, False,
+                 apple=["6.1.13"], critical_apple=True)
+    chain = [signer, wwdr, root]
+    signed_at = NOW + D(days=30)
+    now = NOW + D(days=500)           # 2025-05: inside every certificate's validity
+    ff_id = TEAM + ".org.mozilla.firefox"
+    good_ents = {"com.apple.application-identifier": ff_id, "com.apple.developer.team-identifier": TEAM,
+                 "keychain-access-groups": [TEAM + ".*"], "com.apple.developer.web-browser.public-key-credential": True,
+                 "com.apple.developer.icloud-services": "*", "com.apple.developer.icloud-container-identifiers": [],
+                 "com.apple.security.application-groups": [TEAM + ".*"], "aps-environment": ["development", "production"],
+                 "com.apple.developer.ubiquity-kvstore-identifier": TEAM + ".*", "com.example.custom": True}
+
+    def plist(ents=None, certs=None, exp=NOW + D(days=365 * 18), all_devices=True, devices=None, drop=()):
+        p = {"AppIDName": "Test", "ApplicationIdentifierPrefix": [TEAM], "CreationDate": NOW, "Platform": ["OSX"],
+             "IsXcodeManaged": False, "DeveloperCertificates": [der(c) for c in (certs or [leaf])],
+             "Entitlements": dict(good_ents if ents is None else ents), "Name": "Test Developer ID", "TeamIdentifier": [TEAM],
+             "TeamName": "Anathema Test", "TimeToLive": 6570, "UUID": "00000000-0000-4000-8000-000000000001", "Version": 1}
+        if exp is not None:
+            p["ExpirationDate"] = exp
+        if all_devices is not None:
+            p["ProvisionsAllDevices"] = all_devices
+        if devices is not None:
+            p["ProvisionedDevices"] = devices
+        for k in drop:
+            p.pop(k, None)
+        return p
+
+    ff = [("com.apple.application-identifier", ff_id), ("com.apple.developer.web-browser.public-key-credential", True),
+          ("com.apple.security.cs.allow-jit", True)]
+    V = 0x4200
+    sigs = {
+        "p_ff": dict(ents=ff),
+        "p_kc": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + ".a", TEAM + ".b.c"])]),
+        "p_kc_nodot": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + "X.a"])]),
+        "p_star": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.developer.icloud-services", ["CloudKit"])]),
+        "p_vs_empty": dict(ents=[("com.apple.application-identifier", ff_id),
+                                 ("com.apple.developer.icloud-container-identifiers", ["iCloud.x"])]),
+        "p_empty_empty": dict(ents=[("com.apple.application-identifier", ff_id),
+                                    ("com.apple.developer.icloud-container-identifiers", [])]),
+        "p_str_in_array": dict(ents=[("com.apple.application-identifier", ff_id), ("aps-environment", "production")]),
+        "p_custom": dict(ents=[("com.apple.application-identifier", ff_id), ("com.example.custom", True)]),
+        "p_custom_false": dict(ents=[("com.apple.application-identifier", ff_id), ("com.example.custom", False)]),
+        "p_soft": dict(ents=[("com.apple.application-identifier", ff_id),
+                             ("com.apple.security.application-groups", [TEAM + ".group"])]),
+        "p_platform": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.private.tcc.allow", ["x"])]),
+        "p_xml_extra": dict(ents=[("com.apple.application-identifier", ff_id)], xml_extra=[("com.example.custom", True)]),
+        "p_amp": dict(ents=[("com.apple.application-identifier", TEAM + ".a&b<c")]),
+    }
+    profs = {
+        "good": profile(plist(), signer, pk, chain, signed_at),
+        "good_no_root": profile(plist(), signer, pk, [signer, wwdr], signed_at),
+        "expired": profile(plist(exp=now - D(days=1)), signer, pk, chain, signed_at),
+        "no_expiry": profile(plist(exp=None), signer, pk, chain, signed_at),
+        "wrong_leaf": profile(plist(certs=[leaf2]), signer, pk, chain, signed_at),
+        "two_leaves": profile(plist(certs=[leaf2, leaf]), signer, pk, chain, signed_at),
+        "no_webauthn": profile(plist(ents={k: v for k, v in good_ents.items()
+                                           if k != "com.apple.developer.web-browser.public-key-credential"}),
+                               signer, pk, chain, signed_at),
+        "other_appid": profile(plist(ents=dict(good_ents, **{"com.apple.application-identifier": TEAM + ".other"})),
+                               signer, pk, chain, signed_at),
+        "appid_wild": profile(plist(ents=dict(good_ents, **{"com.apple.application-identifier": TEAM + ".*"})),
+                              signer, pk, chain, signed_at),
+        "no_appid": profile(plist(ents={k: v for k, v in good_ents.items() if k != "com.apple.application-identifier"}),
+                            signer, pk, chain, signed_at),
+        "platform_listed": profile(plist(ents=dict(good_ents, **{"com.apple.private.tcc.allow": "*"})), signer, pk, chain, signed_at),
+        "amp": profile(plist(ents={"com.apple.application-identifier": TEAM + ".a&b<c"}), signer, pk, chain, signed_at),
+        "bad_sig": profile(plist(), signer, pk, chain, signed_at, tamper_sig=True),
+        "bad_content": profile(plist(), signer, pk, chain, signed_at, tamper_content=True),
+        "signer_no_mark": profile(plist(), signer_nomark, pk, [signer_nomark, wwdr, root], signed_at),
+        "signer_under_devid_ca": profile(plist(), devca_signer, pk, [devca_signer, inter, root], signed_at),
+        "untrusted_root": profile(plist(), signer, pk, [signer, wwdr_untrusted, other_root], signed_at),
+        "signed_after_expiry": profile(plist(), signer, pk, chain, NOW + D(days=3650 + 30)),
+        "signed_before_issue": profile(plist(), signer, pk, chain, NOW - D(days=30)),
+        "device_list": profile(plist(all_devices=None, devices=["ANX-DEVICE-1", "ANX-DEVICE-2"]), signer, pk, chain, signed_at),
+        "device_list_empty": profile(plist(all_devices=None, devices=[]), signer, pk, chain, signed_at),
+        "not_all_devices": profile(plist(all_devices=False), signer, pk, chain, signed_at),
+        "garbage": b"\x30\x03\x02\x01\x01",
+    }
+    later = NOW + D(days=3650 + 400)  # every certificate has expired by now; the profile itself has not
+    cases = [
+        # name, code, profile, now, device, status, refuse, profile status, cs_add, key
+        ("ff_valid", "p_ff", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_valid_no_root_in_cms", "p_ff", "good_no_root", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_no_profile", "p_ff", None, now, None, "ENT_PROFILE", 1, "NONE", 0, "com.apple.developer.web-browser.public-key-credential"),
+        ("ff_garbage", "p_ff", "garbage", now, None, "ENT_PROFILE", 1, "CMS", 0, None),
+        ("ff_expired", "p_ff", "expired", now, None, "ENT_PROFILE", 1, "EXPIRED", 0, None),
+        ("ff_no_expiry", "p_ff", "no_expiry", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_wrong_leaf", "p_ff", "wrong_leaf", now, None, "ENT_PROFILE", 1, "LEAF", 0, None),
+        ("ff_two_leaves", "p_ff", "two_leaves", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_not_allowed", "p_ff", "no_webauthn", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
+         "com.apple.developer.web-browser.public-key-credential"),
+        ("ff_soft_unsatisfied", "p_ff", "other_appid", now, None, "OK", 0, "ENTITLEMENT", S | K, "com.apple.application-identifier"),
+        ("ff_appid_wildcard", "p_ff", "appid_wild", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_no_appid", "p_ff", "no_appid", now, None, "ENT_PROFILE", 1, "NO_APPID", 0, None),
+        ("ff_bad_signature", "p_ff", "bad_sig", now, None, "ENT_PROFILE", 1, "SIGNATURE", 0, None),
+        ("ff_bad_content", "p_ff", "bad_content", now, None, "ENT_PROFILE", 1, "CMS", 0, None),
+        ("ff_signer_no_marker", "p_ff", "signer_no_mark", now, None, "ENT_PROFILE", 1, "CHAIN", 0, None),
+        ("ff_signer_under_devid_ca", "p_ff", "signer_under_devid_ca", now, None, "ENT_PROFILE", 1, "CHAIN", 0, None),
+        ("ff_untrusted_root", "p_ff", "untrusted_root", now, None, "ENT_PROFILE", 1, "CHAIN", 0, None),
+        ("ff_signed_after_expiry", "p_ff", "signed_after_expiry", now, None, "ENT_PROFILE", 1, "TIME", 0, None),
+        ("ff_signed_before_issue", "p_ff", "signed_before_issue", now, None, "ENT_PROFILE", 1, "TIME", 0, None),
+        ("ff_chain_judged_at_signing", "p_ff", "good", later, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_device_listed", "p_ff", "device_list", now, "ANX-DEVICE-2", "OK", 0, "OK", S | K | V, None),
+        ("ff_device_not_listed", "p_ff", "device_list", now, "ANX-DEVICE-3", "ENT_PROFILE", 1, "DEVICE", 0, None),
+        ("ff_device_unknown", "p_ff", "device_list", now, None, "ENT_PROFILE", 1, "DEVICE", 0, None),
+        ("ff_device_list_empty", "p_ff", "device_list_empty", now, None, "ENT_PROFILE", 1, "NO_DEVICES", 0, None),
+        ("ff_not_all_devices", "p_ff", "not_all_devices", now, None, "ENT_PROFILE", 1, "NO_DEVICES", 0, None),
+        ("kc_team_wildcard", "p_kc", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("kc_wildcard_needs_dot", "p_kc_nodot", "good", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "keychain-access-groups"),
+        ("star_any_type", "p_star", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("array_vs_empty", "p_vs_empty", "good", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
+         "com.apple.developer.icloud-container-identifiers"),
+        ("empty_vs_empty", "p_empty_empty", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("string_in_array", "p_str_in_array", "good", now, None, "OK", 0, "OK", S | K | R | V, None),
+        ("custom_restricted", "p_custom", "good", now, None, "OK", 0, "OK", S | K | R | V, None),
+        ("custom_bool_differs", "p_custom_false", "good", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
+        ("soft_only_no_profile", "p_soft", None, now, None, "OK", 0, "NONE", S | K, None),
+        ("soft_only_valid", "p_soft", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("soft_only_wrong_leaf", "p_soft", "wrong_leaf", now, None, "OK", 0, "LEAF", S | K, None),
+        ("platform_key_never", "p_platform", "platform_listed", now, None, "ENT_PLATFORM", 1, "NOT_ASKED", 0, "com.apple.private.tcc.allow"),
+        ("xml_only_key_checked", "p_xml_extra", "good", now, None, "OK", 0, "OK", S | K | R | V, None),
+        ("xml_only_key_unallowed", "p_xml_extra", "amp", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
+        ("entity_decoded", "p_amp", "amp", now, None, "OK", 0, "OK", S | K | V, None),
+    ]
+    with open(os.path.join(OUT, "profiles.txt"), "w") as f:
+        for nm, code, prof, t, device, st, refuse, pst, add, k in cases:
+            if not os.path.exists(os.path.join(OUT, code + ".sig")):
+                sb, cd_at = superblob(chain=dev, signer=leaf, skey=lk, **sigs[code])
+                with open(os.path.join(OUT, code + ".sig"), "wb") as g:
+                    g.write(sb)
+                with open(os.path.join(OUT, code + ".at"), "w") as g:
+                    g.write("%d\n" % cd_at)
+            if prof and not os.path.exists(os.path.join(OUT, prof + ".provisionprofile")):
+                with open(os.path.join(OUT, prof + ".provisionprofile"), "wb") as g:
+                    g.write(profs[prof])
+            f.write("%s %s %s %d %s %s %d %s %#x %s\n" % (nm, code, prof + ".provisionprofile" if prof else "-",
+                                                         int(t.timestamp()), device or "-", st, refuse, pst, add, k or "-"))
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    rk, ik, lk, mk, xk = key(), key(), key(), key(), key()
+    root_n = name("Anathema Test Root CA")
+    root = cert(root_n, rk, root_n, rk, True, alg=hashes.SHA384())
+    inter_n = name("Developer ID Certification Authority")
+    inter = cert(inter_n, ik, root_n, rk, True, apple=["6.2.6"], alg=hashes.SHA512())
+    leaf = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk, inter_n, ik, False,
+                apple=["6.1.13"], critical_apple=True)
+    wwdr_n = name("Apple Worldwide Developer Relations Certification Authority")
+    wwdr = cert(wwdr_n, mk, root_n, rk, True, apple=["6.2.1"], alg=hashes.SHA256())
+    mas = cert(name("Apple Mac OS Application Signing", TEAM), lk, wwdr_n, mk, False, apple=["6.1.9"], critical_apple=True)
+    # the same names under a root nobody trusts
+    other_root = cert(root_n, xk, root_n, xk, True)
+    fake_inter = cert(inter_n, ik, root_n, xk, True, apple=["6.2.6"])
+    # a Developer ID leaf under the WWDR CA: chain flags 0x20 & WWDR's = 0
+    leaf_wwdr = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk, wwdr_n, mk, False,
+                     apple=["6.1.13"], critical_apple=True)
+    self_leaf = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk,
+                     name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk, False, apple=["6.1.13"])
+    inter_noca = cert(inter_n, ik, root_n, rk, True, apple=["6.2.6"], cert_sign=False)
+    leaf_crit = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), lk, inter_n, ik, False,
+                     apple=["6.1.13"], critical_apple=True, extra=[("1.3.6.1.4.1.99999.1", True)])
+    eck = ec.generate_private_key(ec.SECP256R1())
+    leaf_ec = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), eck, inter_n, ik, False,
+                   apple=["6.1.13"], critical_apple=True)
+    with open(os.path.join(OUT, "roots.der"), "wb") as f:
+        f.write(der(root))
+
+    dev = [leaf, inter, root]
+    unres = [("com.apple.security.cs.allow-jit", True), ("com.apple.security.device.camera", True)]
+    S, K, R = 0x20000000, 0x200, 0x800
+    cases = [
+        # name, superblob args, expected status, category, cs_add, team
+        ("devid_ok", dict(chain=dev, signer=leaf, skey=lk, ents=unres), "OK", 6, S, TEAM),
+        ("devid_no_root_in_cms", dict(chain=[leaf, inter], signer=leaf, skey=lk), "OK", 6, S, TEAM),
+        ("devid_sha1_cd_alt_sha256", dict(chain=dev, signer=leaf, skey=lk, two_cds=True, use_alt=True), "OK", 6, S, TEAM),
+        ("devid_alt_v1_only", dict(chain=dev, signer=leaf, skey=lk, two_cds=True, use_alt=True, v2=False), "OK", 6, S, TEAM),
+        ("devid_alt_v2_only", dict(chain=dev, signer=leaf, skey=lk, two_cds=True, use_alt=True, v1=False), "OK", 6, S, TEAM),
+        ("devid_alt_no_agility", dict(chain=dev, signer=leaf, skey=lk, two_cds=True, use_alt=True, v1=False, v2=False),
+         "AGILITY", 0, 0, TEAM),
+        ("devid_sha384_digest", dict(chain=dev, signer=leaf, skey=lk, digest="sha384"), "OK", 6, S, TEAM),
+        ("devid_no_team_in_cd", dict(chain=dev, signer=leaf, skey=lk, team=None), "OK", 6, S, TEAM),
+        ("devid_sandbox", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.security.app-sandbox", True)]), "OK", 6,
+         S | K, TEAM),
+        # get-task-allow is on none of spec 13's unrestricted lists: a profile's business for Developer ID
+        ("devid_get_task_allow", dict(chain=dev, signer=leaf, skey=lk, ents=[("get-task-allow", True)]), "ENT_PROFILE", 0, 0, TEAM),
+        ("mas_get_task_allow", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("get-task-allow", True)]), "OK", 4,
+         S | K | R | 4, TEAM),
+        ("wrong_intermediate", dict(chain=[leaf, fake_inter, other_root], signer=leaf, skey=lk), "LINK", 0, 0, TEAM),
+        ("intermediate_not_devid", dict(chain=[leaf_wwdr, wwdr, root], signer=leaf_wwdr, skey=lk), "POLICY", 0, 0, TEAM),
+        ("intermediate_no_certsign", dict(chain=[leaf, inter_noca, root], signer=leaf, skey=lk), "CA", 0, 0, TEAM),
+        ("self_signed_leaf", dict(chain=[self_leaf], signer=self_leaf, skey=lk), "CHAIN", 0, 0, TEAM),
+        ("leaf_under_root", dict(chain=[cert(name("Developer ID Application: X", TEAM), lk, root_n, rk, False,
+                                             apple=["6.1.13"]), root],
+                                 signer=None, skey=lk), "CHAIN", 0, 0, TEAM),
+        ("unknown_critical_ext", dict(chain=[leaf_crit, inter, root], signer=leaf_crit, skey=lk), "EXTENSION", 0, 0, TEAM),
+        ("ec_leaf", dict(chain=[leaf_ec, inter, root], signer=leaf_ec, skey=eck), "ALGORITHM", 0, 0, TEAM),
+        ("tampered_cd", dict(chain=dev, signer=leaf, skey=lk, tamper_cd=True), "DIGEST", 0, 0, TEAM),
+        ("tampered_cms_signature", dict(chain=dev, signer=leaf, skey=lk, tamper_sig=True), "SIGNATURE", 0, 0, TEAM),
+        ("team_mismatch", dict(chain=dev, signer=leaf, skey=lk, team="OTHERTEAM1"), "TEAM", 0, 0, TEAM),
+        ("adhoc", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True), "NO_CMS", 0, 0, ""),
+        ("devid_restricted", dict(chain=dev, signer=leaf, skey=lk, ents=unres + [("com.apple.developer.web-browser.public-key-credential", True)]),
+         "ENT_PROFILE", 0, 0, TEAM),
+        ("devid_application_identifier", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.application-identifier", TEAM + ".x")]),
+         "ENT_PROFILE", 0, 0, TEAM),
+        ("devid_keychain_groups", dict(chain=dev, signer=leaf, skey=lk, ents=[("keychain-access-groups", "OTHER.x")]),
+         "ENT_PROFILE", 0, 0, TEAM),
+        ("devid_private", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.private.tcc.allow", "x")]), "ENT_PLATFORM", 0, 0, TEAM),
+        ("mas_ok", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=unres), "OK", 4, S, TEAM),
+        ("mas_restricted", dict(chain=[mas, wwdr, root], signer=mas, skey=lk,
+                                ents=[("com.apple.application-identifier", TEAM + ".x"), ("com.apple.developer.icloud-services", "x"),
+                                      ("com.example.other", True)]), "OK", 4, S | K | R, TEAM),
+        ("mas_private", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
+         "ENT_PLATFORM", 0, 0, TEAM),
+    ]
+    # a platform-only key only in the XML blob, written the ways a plist parser reads it and a tag scan did not: white
+    # space inside the tag, a character reference, a comment holding markup
+    head = b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n'
+    for nm, body in [("xml_key_tag_space", b"<key >com.apple.private.tcc.allow</key ><true/>"),
+                     ("xml_key_char_ref", b"<key>com.apple.&#112;rivate.tcc.allow</key><true/>"),
+                     ("xml_key_in_comments", b"<!-- x><array> --><key>com.apple.private.tcc.allow</key><true/><!-- x></array> -->")]:
+        cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres,
+                               xml_raw=head + body + b"\n</dict>\n</plist>\n"), "ENT_PLATFORM", 0, 0, TEAM))
+    # XML entitlements as other signers write them: a byte order mark, a bare dict without <plist>, the integer limits
+    plain = xml_ents(unres)
+    bare = plain[plain.index(b"<dict>"):plain.rindex(b"</dict>") + 7]
+    for nm, raw, st, cat, add in [("xml_bom", b"\xef\xbb\xbf" + plain, "OK", 6, S), ("xml_bare_dict", bare, "OK", 6, S),
+                                  ("xml_bare_dict_private", bare.replace(b"<dict>", b"<dict><key>com.apple.private.tcc.allow</key><true/>"),
+                                   "ENT_PLATFORM", 0, 0),
+                                  ("xml_int64_min", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>-9223372036854775808</integer>"),
+                                   "ENT_PROFILE", 0, 0),
+                                  ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
+                                   "ENT_FORMAT", 0, 0)]:
+        cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
+    with open(os.path.join(OUT, "cases.txt"), "w") as f:
+        for nm, kw, st, cat, add, team in cases:
+            if kw.get("signer") is None:
+                kw["signer"] = kw["chain"][0]
+            sb, cd_at = superblob(**kw)
+            with open(os.path.join(OUT, nm + ".sig"), "wb") as g:
+                g.write(sb)
+            f.write("%s %d %s %d %#x %s\n" % (nm, cd_at, st, cat, add, team or "-"))
+    profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, lk, other_root, xk, dev, S, K, R)
+
+
+main()
