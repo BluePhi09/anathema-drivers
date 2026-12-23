@@ -148,7 +148,9 @@ int main() {
 		/* the version at the end of page 2 is what the driver compares before loading: a second init must not load */
 		CHECK(mac[2][0xf9f8 >> 1] != 0);
 		macwrites = 0;
+		R[RGE_INT_CFG0] |= RGE_INT_CFG0_EN;	/* another system left one interrupt per MSI-X vector on */
 		CHECK(rge_init(&sc) == 0);
+		CHECK(!(R[RGE_INT_CFG0] & RGE_INT_CFG0_EN));
 		CHECK(macwrites < 400);
 		CHECK(sc.sc_running && (R[RGE_CMD] & (RGE_CMD_TXENB | RGE_CMD_RXENB)) == (RGE_CMD_TXENB | RGE_CMD_RXENB));
 		CHECK((mac[0][0xeb58 >> 1] & 3) == (c.txv2 ? 2 : 1));

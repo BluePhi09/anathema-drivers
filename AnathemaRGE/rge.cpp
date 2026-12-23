@@ -1700,14 +1700,15 @@ rge_init(struct rge_softc *sc)
 
 	RGE_CLRBIT_2(sc, 0x1880, 0x0030);
 
-	/* Config interrupt type. */
-	if (sc->rge_type != MAC_R25) {
-		val = RGE_READ_1(sc, RGE_INT_CFG0);
-		val &= ~RGE_INT_CFG0_EN;
-		if (sc->rge_type == MAC_R25BP || RGE_TYPE_R25D(sc))
-			val &= ~RGE_INT_CFG0_AUTO_CLEAR_IMR;
-		RGE_WRITE_1(sc, RGE_INT_CFG0, val);
-	}
+	/*
+	 * Config interrupt type. OpenBSD leaves the first RTL8125 out, but one that comes up with one interrupt per
+	 * MSI-X vector still on would never signal the vector this driver listens to.
+	 */
+	val = RGE_READ_1(sc, RGE_INT_CFG0);
+	val &= ~RGE_INT_CFG0_EN;
+	if (sc->rge_type == MAC_R25BP || RGE_TYPE_R25D(sc))
+		val &= ~RGE_INT_CFG0_AUTO_CLEAR_IMR;
+	RGE_WRITE_1(sc, RGE_INT_CFG0, val);
 
 	/* Clear timer interrupts. */
 	RGE_WRITE_4(sc, RGE_TIMERINT0, 0);
