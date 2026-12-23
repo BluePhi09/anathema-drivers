@@ -397,6 +397,7 @@ int	qwx_mhi_start_channel(struct qwx_pci_softc *,
 int	qwx_mhi_start_channels(struct qwx_pci_softc *);
 int	qwx_mhi_start(struct qwx_pci_softc *);
 void	qwx_mhi_stop(struct qwx_softc *);
+void	qwx_mhi_set_mhictrl_reset(struct qwx_softc *);
 int	qwx_mhi_reset_device(struct qwx_softc *, int);
 void	qwx_mhi_clear_vector(struct qwx_softc *);
 int	qwx_mhi_fw_load_handler(struct qwx_pci_softc *);
@@ -1272,6 +1273,7 @@ qwx_pci_soc_global_reset(struct qwx_softc *sc)
 	val |= PCIE_SOC_GLOBAL_RESET_V;
 
 	qwx_pcic_write32(sc, PCIE_SOC_GLOBAL_RESET, val);
+	qwx_pcic_read32(sc, PCIE_SOC_GLOBAL_RESET);	/* (it goes out now) */
 
 	/* TODO: exact time to sleep is uncertain */
 	msecs = 10;
@@ -1281,6 +1283,7 @@ qwx_pci_soc_global_reset(struct qwx_softc *sc)
 	val &= ~PCIE_SOC_GLOBAL_RESET_V;
 
 	qwx_pcic_write32(sc, PCIE_SOC_GLOBAL_RESET, val);
+	qwx_pcic_read32(sc, PCIE_SOC_GLOBAL_RESET);
 
 	DELAY(msecs * 1000);
 
@@ -1288,6 +1291,15 @@ qwx_pci_soc_global_reset(struct qwx_softc *sc)
 	if (val == 0xffffffff)
 		printf("%s: link down error during global reset\n",
 		    sc->sc_dev.dv_xname);
+
+	/*
+	 * The reset has cleared the window register, and qwx_pci_select_window()
+	 * writes it only when it differs from what was written last (ath11k).
+	 */
+	qwx_pci_write(sc, ATH11K_PCI_WINDOW_REG_ADDRESS,
+	    ATH11K_PCI_WINDOW_ENABLE_BIT |
+	    ((struct qwx_pci_softc *)sc)->register_window);
+	qwx_pci_read(sc, ATH11K_PCI_WINDOW_REG_ADDRESS);
 }
 
 void
@@ -1465,7 +1477,7 @@ qwx_pci_sw_reset(struct qwx_softc *sc, bool power_on)
 	qwx_mhi_clear_vector(sc);
 	qwx_pci_clear_dbg_registers(sc);
 	qwx_pci_soc_global_reset(sc);
-	qwx_mhi_reset_device(sc, 0);
+	qwx_mhi_set_mhictrl_reset(sc);
 }
 
 void
@@ -2387,6 +2399,14 @@ void
 qwx_mhi_stop(struct qwx_softc *sc)
 {
 	qwx_mhi_reset_device(sc, 1);
+}
+
+/* always, as ath11k: what ran before this driver may have left anything */
+void
+qwx_mhi_set_mhictrl_reset(struct qwx_softc *sc)
+{
+	qwx_pcic_write32(sc, MHI_CTRL, MHI_CTRL_RESET_MASK);
+	DELAY(10 * 1000);
 }
 
 int
