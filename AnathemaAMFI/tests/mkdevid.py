@@ -175,13 +175,16 @@ def xml_ents(keys):
 
 def superblob(chain, signer, skey, team=TEAM, ents=(), two_cds=False, use_alt=False, v1=True, v2=True, tamper_cd=False,
               tamper_sig=False, digest="sha256", empty_cms=False, ident="net.summyt.anathema.devidtest", xml_extra=(),
-              xml_raw=None):
+              xml_raw=None, der_raw=None, extra_slots=()):
     slots = []
     special = {}
     if ents:
-        xe, de = blob(0xFADE7171, xml_raw or xml_ents(list(ents) + list(xml_extra))), blob(0xFADE7172, der_ents(ents))
+        xe = blob(0xFADE7171, xml_raw or xml_ents(list(ents) + list(xml_extra)))
+        de = blob(0xFADE7172, der_raw if der_raw is not None else der_ents(ents))
         special = {5: xe, 7: de}
         slots += [(5, xe), (7, de)]
+    # more entries after the usual ones (a second entitlements slot, ...): not in the CodeDirectory's special slots
+    slots += list(extra_slots)
     cd0 = codedirectory(ident, team, 1 if two_cds else 2, special)
     alt = codedirectory(ident, team, 2, special) if two_cds else None
     agility = [(cd0, "sha1" if two_cds else "sha256")] + ([(alt, "sha256")] if alt else [])
@@ -442,12 +445,18 @@ def main():
         ("tampered_cms_signature", dict(chain=dev, signer=leaf, skey=lk, tamper_sig=True), "SIGNATURE", 0, 0, TEAM),
         ("team_mismatch", dict(chain=dev, signer=leaf, skey=lk, team="OTHERTEAM1"), "TEAM", 0, 0, TEAM),
         ("adhoc", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True), "NO_CMS", 0, 0, ""),
+        ("adhoc_private", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("com.apple.private.tcc.allow", "x")]), "NO_CMS", 0, 0, ""),
+        ("adhoc_unrestricted", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres), "NO_CMS", 0, 0, ""),
         ("devid_restricted", dict(chain=dev, signer=leaf, skey=lk, ents=unres + [("com.apple.developer.web-browser.public-key-credential", True)]),
          "ENT_PROFILE", 0, 0, TEAM),
         ("devid_application_identifier", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.application-identifier", TEAM + ".x")]),
          "ENT_PROFILE", 0, 0, TEAM),
         ("devid_keychain_groups", dict(chain=dev, signer=leaf, skey=lk, ents=[("keychain-access-groups", "OTHER.x")]),
          "ENT_PROFILE", 0, 0, TEAM),
+        ("devid_signing_identifier", dict(chain=dev, signer=leaf, skey=lk, ents=unres + [("com.apple.private.signing-identifier", "x")]),
+         "OK", 6, S, TEAM),
+        ("devid_signing_identifier_longer", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.private.signing-identifier.x", "x")]),
+         "ENT_PLATFORM", 0, 0, TEAM),
         ("devid_private", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.private.tcc.allow", "x")]), "ENT_PLATFORM", 0, 0, TEAM),
         ("mas_ok", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=unres), "OK", 4, S, TEAM),
         ("mas_restricted", dict(chain=[mas, wwdr, root], signer=mas, skey=lk,
@@ -475,6 +484,47 @@ def main():
                                   ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
                                    "ENT_FORMAT", 0, 0)]:
         cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
+    # the exec hook's platform-only check (anx_ents_platform_check) on every kind of signature: NAME, superblob args,
+    # expected status, the key it names ("-": none). Ad hoc first: what an attacker signs himself.
+    tcc = ("com.apple.private.tcc.allow", ["kTCCServiceAccessibility"])
+    ents_cases = [
+        ("e_adhoc_none", dict(empty_cms=True), "OK", "-"),
+        ("e_adhoc_sandbox", dict(empty_cms=True, ents=[("com.apple.security.app-sandbox", True)] + unres), "OK", "-"),
+        # restricted but not platform-only: a Mac refuses these on ad-hoc code too; this check leaves them (see policy.c)
+        ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "OK", "-"),
+        # the one private key a Mac lets any program hold; the exact name only
+        ("e_adhoc_signing_identifier", dict(empty_cms=True, ents=unres + [("com.apple.private.signing-identifier", "x")]), "OK", "-"),
+        ("e_adhoc_signing_identifier_longer", dict(empty_cms=True, ents=[("com.apple.private.signing-identifier.x", "x")]),
+         "ENT_PLATFORM", "com.apple.private.signing-identifier.x"),
+        ("e_adhoc_tcc", dict(empty_cms=True, ents=unres + [tcc]), "ENT_PLATFORM", tcc[0]),
+        ("e_adhoc_rootless", dict(empty_cms=True, ents=[("com.apple.rootless.install", True)]), "ENT_PLATFORM",
+         "com.apple.rootless.install"),
+        ("e_adhoc_task_ports", dict(empty_cms=True, ents=[("task_for_pid-allow", True)]), "ENT_PLATFORM", "task_for_pid-allow"),
+        ("e_adhoc_keybag", dict(empty_cms=True, ents=[("com.apple.keystore.device", True)]), "ENT_PLATFORM",
+         "com.apple.keystore.device"),
+        # only in the DER blob, which is what csops hands tccd: the XML one is clean
+        ("e_adhoc_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents(unres + [tcc])), "ENT_PLATFORM", tcc[0]),
+        # only in the XML blob, hidden from a tag scan
+        ("e_adhoc_xml_comment", dict(empty_cms=True, ents=unres, xml_raw=head + b"<!-- x><array> --><key>com.apple.private.tcc.allow</key><true/>\n</dict>\n</plist>\n"),
+         "ENT_PLATFORM", tcc[0]),
+        # a second XML blob in the same slot (the first is clean): every blob the kernel could take is read
+        ("e_adhoc_second_blob", dict(empty_cms=True, ents=unres,
+                                     extra_slots=[(5, blob(0xFADE7171, xml_ents(unres + [tcc])))]), "ENT_PLATFORM", tcc[0]),
+        ("e_adhoc_bad_der", dict(empty_cms=True, ents=unres, der_raw=b"\x70\x05\x02\x01\x01\xb0"), "ENT_FORMAT", "-"),
+        ("e_adhoc_bad_xml", dict(empty_cms=True, ents=unres, xml_raw=b"<plist><dict><key>a</key>"), "ENT_FORMAT", "-"),
+        # Developer ID: devid.c lets this one run unverified; the exec hook refuses it first
+        ("e_devid_tcc", dict(chain=dev, signer=leaf, skey=lk, ents=[tcc]), "ENT_PLATFORM", tcc[0]),
+        ("e_devid_ok", dict(chain=dev, signer=leaf, skey=lk, ents=unres), "OK", "-"),
+        ("e_mas_rootless", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
+         "ENT_PLATFORM", "com.apple.rootless.install"),
+    ]
+    with open(os.path.join(OUT, "ents.txt"), "w") as f:
+        for nm, kw, st, k in ents_cases:
+            kw.setdefault("chain", dev), kw.setdefault("signer", leaf), kw.setdefault("skey", lk)
+            sb, cd_at = superblob(**kw)
+            with open(os.path.join(OUT, nm + ".sig"), "wb") as g:
+                g.write(sb)
+            f.write("%s %s %s\n" % (nm, st, k))
     with open(os.path.join(OUT, "cases.txt"), "w") as f:
         for nm, kw, st, cat, add, team in cases:
             if kw.get("signer") is None:

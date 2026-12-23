@@ -816,6 +816,8 @@ static int is(const u8 *k, size_t n, const char *s) {
 
 /* spec 13, 3.1, plus the rule of #413 and the entitlement groups: private Apple families only for platform code */
 static int ent_class(const u8 *k, size_t n) {
+    /* the one private key AMFI lists as unrestricted: a Mac runs any program that has it */
+    if (is(k, n, "com.apple.private.signing-identifier")) return ENT_UNRESTRICTED;
     if (starts(k, n, "com.apple.private.") || starts(k, n, "com.apple.rootless.") ||
         starts(k, n, "com.apple.system-task-ports") || is(k, n, "task_for_pid-allow") ||
         starts(k, n, "com.apple.keystore.") || starts(k, n, "com.apple.applekeystore."))
@@ -1726,4 +1728,58 @@ int anx_devid_check_profile(const u8 *sb, size_t len, const u8 *cd, const struct
     out->category = out->kind == ANX_DEVID_APP_STORE ? ANX_DV_CATEGORY_APP_STORE : ANX_DV_CATEGORY_DEVELOPER_ID;
     out->signer_type = out->kind == ANX_DEVID_APP_STORE ? ANX_DV_SIGNER_TYPE_MAC_APP_STORE : 0;
     return fin(out, ANX_DV_OK);
+}
+
+/* ------------------------------------------------------------------------------------------------ platform-only keys */
+
+int anx_devid_has_ents(const u8 *sb, size_t len) {
+    u32 count, i;
+    if (!sb || len < 12 || be32(sb) != CSMAGIC_EMBEDDED_SIGNATURE || be32(sb + 4) > len || be32(sb + 4) < 12) return 0;
+    len = be32(sb + 4);
+    count = be32(sb + 8);
+    if (count > (len - 12) / 8) return 0;
+    for (i = 0; i < count; i++) {
+        u32 t = be32(sb + 12 + (size_t)i * 8);
+        if (t == CSSLOT_ENTITLEMENTS || t == CSSLOT_DER_ENTITLEMENTS) return 1;
+    }
+    return 0;
+}
+
+/* Every entitlement blob of the superblob is read, not just the first of each kind: sb_slot stops at the first entry of
+ * a slot, so a signature with two (the first of the wrong kind) could show the kernel one blob and this check another.
+ * Whatever the kernel would take as an entitlements blob (its slot and magic) is judged; a blob that does not parse is
+ * refused as it would be on a Mac (CoreEntitlements fails, so the exec does). */
+int anx_ents_platform_check(const u8 *sb, size_t len, void *work, char key[64]) {
+    struct work *w = work;
+    struct ents ents;
+    u32 count, i;
+    if (key) key[0] = 0;
+    if (!sb || !work || !key || len < 12 || be32(sb) != CSMAGIC_EMBEDDED_SIGNATURE || be32(sb + 4) > len ||
+        be32(sb + 4) < 12)
+        return ANX_DV_SUPERBLOB;
+    len = be32(sb + 4);
+    count = be32(sb + 8);
+    if (count > (len - 12) / 8) return ANX_DV_SUPERBLOB;
+    zero(&ents, sizeof ents);
+    for (i = 0; i < count; i++) {
+        const u8 *e = sb + 12 + (size_t)i * 8;
+        u32 t = be32(e), off = be32(e + 4), m, bl;
+        if (t != CSSLOT_ENTITLEMENTS && t != CSSLOT_DER_ENTITLEMENTS) continue;
+        if (off > len - 8) return ANX_DV_SUPERBLOB;
+        m = be32(sb + off), bl = be32(sb + off + 4);
+        if (m != (t == CSSLOT_ENTITLEMENTS ? CSMAGIC_EMBEDDED_ENTITLEMENTS : CSMAGIC_EMBEDDED_DER_ENTITLEMENTS)) continue;
+        if (bl < 8 || bl > len - off) return ANX_DV_SUPERBLOB;
+        if (bl == 8) continue; /* an empty blob declares nothing */
+        if (t == CSSLOT_DER_ENTITLEMENTS ? ents_der(&ents, sb + off + 8, bl - 8)
+                                         : ents_xml(&ents, &w->cxml, sb + off + 8, bl - 8))
+            return ANX_DV_ENT_FORMAT;
+    }
+    if (!ents.platform) return ANX_DV_OK;
+    /* ent_key names a platform-only key in preference to any other */
+    if (ents.key) {
+        size_t kn = ents.key_len < 63 ? ents.key_len : 63;
+        cpy((u8 *)key, ents.key, kn);
+        key[kn] = 0;
+    }
+    return ANX_DV_ENT_PLATFORM;
 }
