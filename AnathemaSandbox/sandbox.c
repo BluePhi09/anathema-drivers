@@ -816,6 +816,7 @@ static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptv
 }
 static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
     if (!anx_eval_on) return anx_h_vnode_check_truncate((uint64_t)active, (uint64_t)file, (uint64_t)vp, (uint64_t)label, 0, 0);
+    if (file) return 0; /* ftruncate: the open was asked. 27.3 lets a program that may only create files size the one it made */
     static const int ops[] = { ANX_OP_FILE_WRITE_DATA };
     return anx_file(ops, 1, vp, 0, 0, 0);
 }
