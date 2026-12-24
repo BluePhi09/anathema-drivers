@@ -24,6 +24,7 @@
 #include "kext.h"
 #include "gpusync.h"
 #include "losttime.h"
+#include "strikes.h"
 #include "gpulimit.h"
 #include "surffence.h"
 #include "scantwin.h"
@@ -97,6 +98,7 @@ struct Chan {
     uint32_t id;            // and whose channel this is
     int pid;
     uint32_t uid;
+    Program program;
     char name[32];
     // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
     uint64_t busyFrom, busyNs, toldAt, heldNs;
@@ -122,13 +124,26 @@ static uint32_t chanIds;
 static const uint32_t kWindowServer = 88;
 static LostTime lostTime;       // pollLock, as limitNow
 static uint32_t limitNow;       // ms, what the card has; 0: the usual one, set by accel.c
+static Strikes strikes;         // pollLock
+static volatile bool anyOut;    // some program is out: only then EXEC looks
 
 // a channel that the card ended because its job kept others off: its user pays (pollLock)
 static void chargeLocked(Chan *c, uint64_t ns)
 {
     if (c->uid == kWindowServer || !ns) return;
     lostTime.add(c->uid, ns, mk_now_ns());
-    mk_log("work: %s[%d] of user %u kept the card from others for %llu ms", c->name, c->pid, c->uid, (unsigned long long)(ns / 1000000));
+    const uint32_t n = strikes.add(c->program, mk_now_ns());
+    if (n >= Strikes::kMost) anyOut = true;
+    mk_log("work: %s[%d] of user %u kept the card from others for %llu ms%s", c->name, c->pid, c->uid, (unsigned long long)(ns / 1000000),
+           n >= Strikes::kMost ? ": the third time, it gets no more work onto the card until the next start" : "");
+}
+static bool programOut(const Program &p)
+{
+    if (!anyOut) return false;
+    IOLockLock(pollLock);
+    const bool out = strikes.out(p);
+    IOLockUnlock(pollLock);
+    return out;
 }
 static uint64_t limitNs(void) { return (limitNow ? limitNow : nvc_accel_limit_ms()) * 1000000ull; }
 
@@ -233,6 +248,7 @@ static void pollAdd(Chan *c)
     c->pid = proc_selfpid();
     c->uid = kauth_cred_getuid(kauth_cred_get());
     proc_selfname(c->name, sizeof(c->name));
+    program_id(c->program.id);
     IOLockLock(pollLock);
     c->id = ++chanIds;
     // WindowServer's jobs are short, and to interrupt it helps nobody
@@ -505,13 +521,13 @@ static bool setLimits(nvc_accel_conn *conn)
 }
 
 // Root, WindowServer's user (88) and every program of a user who is logged in at the machine, as AnathemaVirtGPU: AnathemaMetal
-// opens this inside each app (owner's decision, 2026-12-21). On a card that draws the desktop only root and WindowServer for now.
-// nvc_gpuclient=0: only they on every card, 1: all.
+// opens this inside each app (owner's decision, 2026-12-21). Only root and WindowServer: with nvc_gpuclient=0, with nvc_accel=0,
+// and in a start in which the desktop was taken back from the card (accelOff). nvc_gpuclient=1: the user's programs in any case.
 static bool mayOpen(task_t task)
 {
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (uid == 0 || uid == 88) return true;
-    return mk_boot_arg("nvc_gpuclient", nvc_desktop_card() ? 0 : 1) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+    return mk_boot_arg("nvc_gpuclient", (nvc_desktop_card() && !mk_desktop_offered()) || !mk_boot_arg("nvc_accel", 1) ? 0 : 1) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
 }
 
 IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -521,6 +537,11 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (!up || ended || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
     if (!pollInit()) return kIOReturnNoMemory;
+    if (anyOut && kauth_cred_getuid(kauth_cred_get()) != kWindowServer) {
+        Program p;
+        program_id(p.id);
+        if (programOut(p)) return kIOReturnNotPermitted;
+    }
     if (!clientsLock) {
         IOLock *l = IOLockAlloc();
         if (l && !__sync_bool_compare_and_swap(&clientsLock, (IOLock *)nullptr, l)) IOLockFree(l);
@@ -1174,6 +1195,7 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     IOReturn rc = kIOReturnSuccess;
     uint64_t seq = 0;
     if (c->lost || nvc_accel_chan_error(c->nv)) return kIOReturnNoDevice;
+    if (c->uid != kWindowServer && programOut(c->program)) return kIOReturnNoDevice;      // the channels it had left end here
     if (e->push_count) {
         push = IONew(agpu_exec_push, e->push_count);
         if (!push) return kIOReturnNoMemory;

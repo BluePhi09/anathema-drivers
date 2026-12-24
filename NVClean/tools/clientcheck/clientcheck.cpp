@@ -198,6 +198,10 @@ uint64_t mk_now_ns(void) { return now(); }
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
 static bool desktopCard;                // the card draws the desktop
+static bool desktopTaken;               // ... and it was taken back
+extern "C" int mk_desktop_offered(void) { return desktopCard && !desktopTaken; }
+static uint32_t programAdd;             // another program behind the same task
+extern "C++" void program_id(uint8_t id[20]) { memset(id, 0, 20); const uint64_t v = (uint64_t)(uintptr_t)program * 1000 + programAdd; memcpy(id, &v, 8); }
 extern "C++" bool nvc_desktop_card(void) { return desktopCard; }
 extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
@@ -1029,6 +1033,7 @@ static void endlessDraw(int)
     Party ws = party(88, (task_t)8), good = party(501, (task_t)3);
     uint64_t each[5];
     for (int i = 0; i < 5; i++) {
+        programAdd = (uint32_t)i;                               // five programs: one alone would be out after the third
         Party bad = party(501, (task_t)2);
         model_endless = 1;
         C = bad.c;
@@ -1044,6 +1049,37 @@ static void endlessDraw(int)
     }
     CHECK(each[0] >= 900 && each[4] < 400);                     // ACCOUNT: the fourth is over three seconds
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
+}
+// the third job that had to be ended is a program's last one: no connection, no channel's work; the user's other programs and WindowServer go on
+static void strikesOut(int)
+{
+    ruleArg();
+    Party ws = party(88, (task_t)8), good = party(501, (task_t)3), spare = party(501, (task_t)2);       // spare: the bad program's, idle until then
+    unsigned c = 0;
+    for (int i = 0; i < 3; i++) {
+        test_uid = 501; program = (task_t)2;
+        CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));                       // twice is not three times
+        Party bad = party(501, (task_t)2);
+        model_endless = 1;
+        C = bad.c;
+        CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+        usleep(20000);
+        CHECK(turn(ws, 6000) < 1300);
+        CHECK(!IOServiceClose(bad.c));
+        usleep(20000);
+    }
+    test_uid = 501; program = (task_t)2;
+    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) == (int)kIOReturnNotPermitted);
+    test_uid = 0;                                                                                       // nor for another user
+    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) == (int)kIOReturnNotPermitted);
+    test_uid = 501; C = spare.c;
+    CHECK(execN((uint32_t)spare.ch, nullptr, 0, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnNoDevice);
+    program = (task_t)3;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));
+    CHECK(turn(good, 1000) < 1000 && turn(ws, 1000) < 1000);
+    test_uid = 88; program = (task_t)2;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));
+    CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c) && !IOServiceClose(spare.c));
 }
 static void reserve(int)
 {
@@ -1193,22 +1229,23 @@ static void limitArgs(int)
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
-    // the console user's programs by default (AnathemaMetal opens it in apps), but not on a card that draws the desktop;
-    // nvc_gpuclient=0: root and WindowServer only, 1: the console user's everywhere
+    // the console user's programs by default (AnathemaMetal opens it in apps), but not when the desktop was taken back from the card;
+    // nvc_gpuclient=0: root and WindowServer only, 1: the console user's in any case
     const int64_t U = -1;
-    const struct { uid_t uid; bool console; int64_t arg; bool may; bool desk; } t[] = {
+    const struct { uid_t uid; bool console; int64_t arg; bool may; bool desk; bool taken; } t[] = {
         { 0, false, U, true }, { 88, false, U, true }, { 0, true, 0, true }, { 88, false, 0, true },
         { 501, true, U, true }, { 501, false, U, false }, { 89, true, U, true },
         { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true },
-        { 501, true, U, false, true }, { 88, false, U, true, true }, { 0, true, U, true, true }, { 501, true, 1, true, true } };
+        { 501, true, U, true, true }, { 501, true, 0, false, true }, { 88, false, U, true, true },
+        { 501, true, U, false, true, true }, { 88, false, U, true, true, true }, { 0, true, U, true, true, true }, { 501, true, 1, true, true, true } };
     for (auto &x : t) {
         unsigned c = 0;
-        test_uid = x.uid; test_console = x.console; clientArg = x.arg; desktopCard = x.desk;
+        test_uid = x.uid; test_console = x.console; clientArg = x.arg; desktopCard = x.desk; desktopTaken = x.taken;
         int rc = IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c);
         CHECK(rc == (x.may ? 0 : (int)kIOReturnNotPrivileged));
         if (rc) CHECK(nothingTaken()); else CHECK(!IOServiceClose(c));
     }
-    test_uid = 0; test_console = true; clientArg = -1; desktopCard = false;
+    test_uid = 0; test_console = true; clientArg = -1; desktopCard = desktopTaken = false;
     // the limits a 32 GiB machine and the model's 16 GiB card get
     const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 256 }, { 32, 256 } };
     for (int k = 0; k < GL_KINDS; k++) { uint64_t p, all; glimit_get((GLimit)k, &p, &all); CHECK(p == want[k][0] && all == want[k][1]); }
@@ -1392,7 +1429,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
@@ -1400,7 +1437,7 @@ int main(int argc, char **argv)
         { "limit 6", quotas, 6 }, { "limit 7", quotas, 7 },
 #endif
     };
-    int part[40], np = 0;
+    int part[48], np = 0;
     if (const char *only = getenv("PART")) {        // one of them alone
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;

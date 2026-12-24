@@ -762,6 +762,26 @@ void persist_result(const char *r)
     unlockRec();
 }
 
+// ---- which program is this (strikes.h) ---------------------------------------------------------------------------------
+extern "C" const uint8_t *cs_get_cdhash(struct proc *p);
+extern "C" vnode_t proc_getexecutablevnode(struct proc *p);         // with an iocount
+
+void program_id(uint8_t id[20])
+{
+    bzero(id, 20);
+    if (const uint8_t *h = cs_get_cdhash(current_proc())) { memcpy(id, h, 20); return; }
+    if (vnode_t v = proc_getexecutablevnode(current_proc())) {      // no signature: the file
+        struct vnode_attr a;
+        VATTR_INIT(&a);
+        VATTR_WANTED(&a, va_fsid); VATTR_WANTED(&a, va_fileid);
+        vfs_context_t c = vfs_context_create(nullptr);
+        if (c && !vnode_getattr(v, &a, c)) { memcpy(id, &a.va_fsid, 4); memcpy(id + 4, &a.va_fileid, 8); }
+        if (c) vfs_context_rele(c);
+        vnode_put(v);
+    }
+    id[19] = 1;
+}
+
 // ---- nvclean.accel: whether the desktop may be drawn on the card (accelstate.h) ---------------------------------------
 // Text of a fixed size in one sector, on the drive before anything is tried. The companion app reads it for its message.
 // One thread writes it as long as the system runs: a failure may come hours after persist_close, and on WindowServer's own
