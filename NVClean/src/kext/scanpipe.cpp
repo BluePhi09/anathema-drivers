@@ -170,7 +170,7 @@ static void worker(void *ctx)
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
-        const bool wait = c.fence.n != 0;
+        const bool wait = c.fence.n != 0, before = p->begun;
         bool gaveUp = false;
         if (wait && sfr_wait(&c.fence, kFenceWaitNs) != kIOReturnSuccess) {
             sfr_penalize(&c.fence, mk_now_ns());
@@ -238,8 +238,8 @@ static void worker(void *ctx)
         p->gaveUp += gaveUp;
         say(p, t2);
         IOLockUnlock(p->lock);
-        if (sayFirst) picture_over();
-        if (sayFirst && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
+        if (p->begun && !before) picture_over();
+        if (p->begun && !before && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
         if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
