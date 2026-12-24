@@ -191,6 +191,9 @@ int main()
 		{
 			Sending s(card);
 			for (int i = 0; i < 1000 && s.b->linkState == kLinkUp; i++) {
+#ifndef OLD_DRIVER
+				s.b->txMeter.limit = kDataQueueSize - 1;        /* (as if management and empty frames had taken the spare places) */
+#endif
 				s.offer(400);                   /* the queue is full when message 3 comes */
 				s.newKey();
 				IOSleep(1);
