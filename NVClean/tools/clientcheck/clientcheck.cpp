@@ -840,8 +840,8 @@ static void twinBlocks(int)
 static bool heldTooLong(const char *what)
 {
     const double ms = (double)longestHold.exchange(0) / 1e6;
-    if (ms > 3) printf("  %s: a lock was held for %.1f ms of processor time\n", what, ms);
-    return ms > 3;
+    if (ms > 8) printf("  %s: a lock was held for %.1f ms of processor time\n", what, ms);
+    return ms > 8;         // under 3 on a quiet machine, 19 to 56 without the steps
 }
 // a chain of 6,000 objects with 64 transfers from each to the next: one signal, then the end of the program
 static void longChain(int)
