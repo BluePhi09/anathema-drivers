@@ -28,6 +28,7 @@
 #include "scanpipe.h"
 #include "surffence.h"
 #include "accelstate.h"
+#include "cardlost.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
 #include "../../../shared/screen_rights.h"
@@ -80,6 +81,9 @@ class NVCleanFB : public IOFramebuffer {
         uint64_t serverAt;
         volatile uint64_t serverHere;   // the same time while it has the display, 0 when it is gone (accelWatch)
         uint32_t shortLives, pipesAtOpen;
+        uint32_t serversLost;           // WindowServers whose work on the card RM ended, and the last one ended for it
+        int serverEnded;
+        volatile UInt32 restarting;     // cardLost
         bool offered;                   // the accelerator has been asked for (offerCard)
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
@@ -98,6 +102,7 @@ class NVCleanFB : public IOFramebuffer {
     void nameAccelerator();
     static bool recordRead(void *ctx, bool mayStart);
     void accelOff(const char *why, bool failed);
+    void cardLost(const char *why);
     uint32_t pipeOpens();
     void serverOpens();
     static void accelWatch(void *ctx);
@@ -119,6 +124,7 @@ public:
 
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
     static void ranLate();
+    void systemWillShutdown(IOOptionBits spec) override;
     IOReturn enableController() override;
     void close() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
@@ -458,9 +464,30 @@ void NVCleanFB::accelOff(const char *why, bool failed)
     mk_trace_pin("acceleration off: %s", why);
     if (failed) picture_line(s->shortLives >= kAccelShortLives ? "The graphics card stopped working. Continuing without it."
                                                                : "The graphics card didn't start. Continuing without it.", true);
-    if (s->forced) return;
-    if (failed) persist_accel_result(false, why);
-    else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
+    if (!s->forced) {
+        if (failed) persist_accel_result(false, why);
+        else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
+    }
+    // a plain desktop is drawn into the first surface: it has to be the one that is shown
+    if (!scan_home(s->pipe)) cardLost("the card's display stopped answering");
+}
+
+// The card is gone from under the desktop. RM refuses it for the rest of this start, and what the display engine shows is out of reach, so
+// that not even a plain desktop could be seen: the picture stands still. The PC starts again, and the next start is a plain one (accelLost).
+void NVCleanFB::cardLost(const char *why)
+{
+    if (!OSCompareAndSwap(0, 1, &s->restarting)) return;
+    if (OSCompareAndSwap(0, 1, &s->accelIsOff)) {
+        desktopOffered = false;
+        nvc_accel_mark_off(s->pci, why);
+        setProperty("NVCleanAcceleration", why);
+    }
+    const int how = (int)mk_boot_arg("anxcardrestart", 1);
+    mk_console("nvclean: %s: %s, the next start draws the desktop without the card", why, how ? "the PC starts again" : "no restart (anxcardrestart=0)");
+    mk_trace_pin_error("the card was lost: %s", why);
+    if (!s->forced) persist_accel_lost(why, scan_begun(s->pipe));
+    if (!how) return;
+    if (mk_thread_start([](void *) { nvc_restart(); }, nullptr)) nvc_restart();
 }
 
 // The time limit of the card's start fired (src/nvos/gpu.c, on a timer's thread); the start itself may never come back. First the
@@ -514,7 +541,7 @@ bool NVCleanFB::recordRead(void *ctx, bool mayStart)
         fb->accelOff("no record of it can be kept on the disk", false);
         return true;
     }
-    snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "it failed twice (%s); off until the driver is updated", why);
+    snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "%s; it stays off", why);
     fb->accelOff(text, false);
     cardLeft = cardLeft || mk_boot_died();              // it hung in the card's own start: not even that
     return !mk_boot_died();
@@ -543,6 +570,8 @@ void NVCleanFB::serverOpens()
     const int pid = proc_selfpid();
     const uint64_t now = mk_now_ns();
     if (pid == s->serverPid) return;
+    // Plain from here on: it looks for display pipes for 30 s (CoreDisplay is set to use them, "no display pipes are present"), then it draws
+    // by the processor. The picture stands that long, with our line on it (seen on the mock card, 12-24).
     if (s->serverPid && !s->accelIsOff && accelServerGone(s->shortLives, now - s->serverAt))
         accelOff("WindowServer ended twice within seconds", true);
     s->pipesAtOpen = pipeOpens();
@@ -554,11 +583,24 @@ void NVCleanFB::serverOpens()
     if (!s->accelIsOff && !s->forced && !s->accelGood && !s->drawnPlain) persist_accel_server(true, false);
 }
 
+void NVCleanFB::systemWillShutdown(IOOptionBits spec)
+{
+    if (s) s->stopped = true;       // the watch must not take a card that is being switched off for a lost one
+    IOFramebuffer::systemWillShutdown(spec);
+}
+
 // IOFramebuffer's: WindowServer's connection is closed, by itself or because it ended.
 void NVCleanFB::close()
 {
     if (s) s->serverHere = 0;       // the watch writes it down: the caller may be a program that is being taken down
     IOFramebuffer::close();
+}
+
+static void endServer(int pid)
+{
+    char name[MAXCOMLEN + 1] = {};
+    proc_name(pid, name, sizeof(name));
+    if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);
 }
 
 // Its own thread, from the lit display on.
@@ -569,6 +611,7 @@ void NVCleanFB::accelWatch(void *ctx)
     uint64_t seen = 0, base = 0, waits = 0, first = 0, firstOpen = 0;
     bool here = false, unused = false;
     unsigned plain = 0;
+    CardWatch card;
     while (!s->stopped && !s->accelIsOff) {
         IOSleep(s->accelGood ? 1000 : 200);
         if (s->pci->getProperty("AnathemaMetalOff")) {  // the gate, or AnathemaGA without a Metal layer on the disk
@@ -580,6 +623,19 @@ void NVCleanFB::accelWatch(void *ctx)
             break;
         }
         const uint64_t at = s->serverHere, now = mk_now_ns(), frames = scan_shown(s->pipe);
+        // only under a WindowServer: without one nothing stands still, and at a shutdown the card may be switched off after it has gone
+        const CardWord word = !at || s->stopped ? kCardAnswers : cardWatch(card, now, nvc_card_given_up(), [s] { return nvc_card_look(&s->desc); });
+        if (word != kCardAnswers) {
+            fb->cardLost(word == kCardGivenUp ? "the card stopped answering (Xid 79)" : "the card stopped answering");
+            break;
+        }
+        if (const ServerWord w = at ? serverLost(s->serversLost, nvc_server_lost(), s->serverPid, s->serverEnded) : kServerWell) {
+            const int pid = s->serverPid;
+            mk_console("nvclean: WindowServer's work on the card was ended: it stands still, so it is started again");
+            if (w == kServerPlain) fb->accelOff("WindowServer lost its work on the card twice", true);
+            endServer(pid);                             // a new one gets a working device, or a plain display
+            continue;
+        }
         if (!at) {
             if (here && !s->forced && !s->accelGood) persist_accel_server(false, first && now - first >= kAccelSomeNs);
             here = false;
@@ -614,9 +670,7 @@ void NVCleanFB::accelWatch(void *ctx)
             if (now - waits < accelPictureLimitNs(firstOpen)) continue;
             const int pid = s->serverPid;
             fb->accelOff("no picture came from the card", true);
-            char name[MAXCOMLEN + 1] = {};
-            proc_name(pid, name, sizeof(name));
-            if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // macOS starts another, which finds a plain display
+            endServer(pid);                             // macOS starts another, which finds a plain display
         } else if (!unused && !s->drawnPlain && !s->accelGood && now - at >= kAccelNoPipeNs) {
             unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
             if (!s->forced) persist_accel_server(false, false);

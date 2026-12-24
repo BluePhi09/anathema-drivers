@@ -48,6 +48,7 @@ struct ScanPipe {
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
+    bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
     bool atSecond, flipping;            // which is shown; pictures are made in the other one
     uint64_t flips, blankNs, blankMaxNs;
     // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
@@ -166,6 +167,17 @@ static void worker(void *ctx)
     ScanPipe *p = (ScanPipe *)ctx;
     IOLockLock(p->lock);
     while (!p->quit) {
+        if (p->goHome && !p->home) {
+            IOLockUnlock(p->lock);
+            uint64_t t;
+            if (p->atSecond && p->flipping) blank(p, &t);
+            if (p->atSecond && nvc_display_flip(0) == 0) p->atSecond = false;
+            p->flipping = false;
+            IOLockLock(p->lock);
+            p->home = true;
+            IOLockWakeup(p->lock, &p->home, false);
+            continue;
+        }
         if (!p->q.take(&p->cur)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
@@ -191,7 +203,7 @@ static void worker(void *ctx)
         }
         bool twin = false;
         uint64_t blanked = 0;
-        bool card = p->card && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
         if (card) {
             const bool hidden = p->flipping && blank(p, &blanked);
             card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden != p->atSecond ? p->second : 0, &twin);
@@ -210,7 +222,7 @@ static void worker(void *ctx)
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = !p->dark && (card || (!stale && copy(p, c.f)));
+        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f)));
         const uint64_t t2 = mk_now_ns();
         const bool hold = card && !p->begun && p->held;
         if (ok && !hold && !p->begun) p->begun = true;
@@ -335,6 +347,30 @@ void scan_look(ScanPipe *p, uint32_t *points)
         const uint32_t x = (2 * (i % 32) + 1) * p->w / 64, y = (2 * (i / 32) + 1) * p->h / 36;
         points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * p->pitch + x * 4) & 0xffffff;
     }
+}
+
+bool scan_begun(ScanPipe *p)
+{
+    if (!p) return false;
+    IOLockLock(p->lock);
+    const bool begun = p->begun;
+    IOLockUnlock(p->lock);
+    return begun;
+}
+
+bool scan_home(ScanPipe *p)
+{
+    if (!p) return true;
+    uint64_t until;
+    clock_interval_to_deadline(3000, 1000000, &until);
+    IOLockLock(p->lock);
+    p->goHome = true;
+    IOLockWakeup(p->lock, &p->q, false);
+    while (!p->home && IOLockSleepDeadline(p->lock, &p->home, until, THREAD_UNINT) != THREAD_TIMED_OUT) { }
+    const bool ok = p->home && !p->atSecond;
+    IOLockUnlock(p->lock);
+    mk_log("display pipe: over; the framebuffer's own surface is %s", ok ? "on the screen" : "NOT on the screen");
+    return ok;
 }
 
 bool scan_done(ScanPipe *p, uint64_t seq)

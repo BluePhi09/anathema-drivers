@@ -155,6 +155,11 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 - the card did not do a small job (a 64 KB fill, 3 s) that WindowServer gives it before its first picture;
 - no picture came within 45 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
 - WindowServer ended twice, each time within 90 s.
+- NVIDIA's RM ended WindowServer's work on the card: WindowServer is started again, the second time in one start without the card.
+
+**A card that stops answering** under the desktop ("fallen off the bus", Xid 79, or three looks at it a second apart without an answer) can't be brought back in the same start, nor can another picture be
+shown on it. The driver restarts the PC: in order through launchd, and with a reset after 45 s if that hangs. The next start draws without the card, the one after tries it again. Lost before the login
+screen, or twice within a day: off until the user presses "Try again" in the companion app, over updates of the driver, too.
 
 The monitor has to be connected and switched on when the PC starts: without a boot screen from the firmware on the card (`no usable boot screen` in the log) the driver leaves
 a card with outputs alone for that start.
@@ -192,6 +197,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 |---|---|
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
 | `nvc_accel=0` | the processor draws the desktop, the card shows it. `1`: the card draws it, also on chips where that is not the default, and whatever the record says |
+| `anxcardrestart=0` | the PC is not restarted when the card stops answering under the desktop: the picture stands still. 2: only the reset after 45 s, not the orderly way (tests) |
 | `nvc_accel_fault=1` | a test: no picture of the desktop ever reaches the screen. `anametalfault=1`: the card's small job counts as not done |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
 | `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA104 and GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |

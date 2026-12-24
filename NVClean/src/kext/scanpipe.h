@@ -16,6 +16,10 @@ uint64_t scan_shown(ScanPipe *p);                    // frames that have reached
 // A look at the lit picture, a few hundred points of it: does somebody draw there without the pipe?
 enum { SCAN_POINTS = 32 * 18 };
 void scan_look(ScanPipe *p, uint32_t *points);
+// The pipe is over in this start: the first surface goes back onto the screen, the one the framebuffer's aperture shows and a plain desktop
+// draws into, and no frame is shown any more. false: the card does not do it, so what is drawn from here on would not be seen.
+bool scan_home(ScanPipe *p);
+bool scan_begun(ScanPipe *p);                       // a picture that is not just black has been shown: the login screen
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
 #endif

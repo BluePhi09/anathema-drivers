@@ -5,6 +5,8 @@
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include <libkern/version.h>
 #include "kext.h"
 #include "../accel.h"
@@ -471,4 +473,16 @@ void NVCleanRender::free()
 {
     OSSafeReleaseNULL(gpu);
     IOService::free();
+}
+
+// cardLost: launchd takes a SIGTERM from the kernel as a shutdown "initiated by kernel", ends the programs and the disks in order and starts the PC
+// again (27.3: 10 s to the restart in a headless one; no program can send it that signal). Nobody can be asked first, for nothing can be
+// seen any more. A program that waits for the card may hold it up: the picture has been gone for some seconds already, and it must not
+// stand still for more than a minute. anxcardrestart=2, a test: only the reset at the end of that time.
+void nvc_restart(void)
+{
+    if (mk_boot_arg("anxcardrestart", 1) != 2) proc_signal(1, SIGTERM);
+    IOSleep(45000);
+    mk_console("nvclean: macOS did not restart within 45 s: the machine is reset");
+    PEHaltRestart(kPERestartCPU);
 }

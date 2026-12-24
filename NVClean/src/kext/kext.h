@@ -59,6 +59,9 @@ void persist_accel_server(bool there, bool some);      // WindowServer draws on 
 // The desktop is drawn without the card from now on: marks the card's PCI device and takes Metal and the display pipes off its
 // accelerator. false: it was so already. failed: a reason that counts against the next start (NVCleanFB::accelWatch reads it).
 void program_id(uint8_t id[20], uint64_t *process); // the calling program: the hash of its code (strikes.h)
+void persist_accel_lost(const char *why, bool shown);   // the card stopped answering under the desktop: the next start is plain and says why
+void nvc_restart(void);                             // the whole PC, in order if launchd still can (gpu.cpp)
+int nvc_server_lost(void);                          // the WindowServer whose channel RM killed (gpuclient.cpp), 0: none
 bool nvc_desktop_card(void);                        // a card the desktop is, or was to be, drawn on in this start
 bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed);
 IOReturn nvc_metal_off(bool noAnswer, bool *did);   // the same for the Metal layer's gate (AGPU_METAL_OFF); no desktop on this card: an error

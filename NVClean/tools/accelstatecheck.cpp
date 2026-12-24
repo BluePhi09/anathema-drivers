@@ -1,6 +1,7 @@
 // accelstatecheck.cpp: host check of src/kext/accelstate.h (build.sh runs it): sequences of starts, never more than two bad ones.
 // SPDX-License-Identifier: MIT
 #include "../src/kext/accelstate.h"
+#include "../src/kext/cardlost.h"
 #include <stdio.h>
 #include <stdlib.h>
 static int fails;
@@ -92,6 +93,44 @@ int main()
         x = { (AccelState)st, 1 };
         CHECK(accelServerThere(x, true, false) == (st == kAccelEnded || st == kAccelGood) && x.bad == 1);
     }
+    // the card is lost under the desktop, after an hour as after a minute: a plain start, then one more try; the second time within a day off, for
+    // good, whatever was good in between; the same before the first picture
+    for (int good = 0; good < 3; good++) {
+        uint32_t at = 1800000000u;
+        r = {};
+        CHECK(accelAtStart(r, true, false)); if (good) accelGood(r); accelLost(r, at, true);
+        CHECK(r.state == kAccelLost && r.bad == 1 && !r.lostOff && !accelServerThere(r, false, good) && !accelServerThere(r, true, false));   // WindowServer ends in the restart
+        CHECK(!accelAtStart(r, true, false) && r.state == kAccelGone && r.bad == 1);
+        CHECK(accelAtStart(r, true, false));
+        if (good == 2) { accelGood(r); CHECK(accelAtStart(r, true, false) && r.bad == 0); }     // a whole good start between the two
+        if (good) accelGood(r);
+        accelLost(r, at + 86399, true);
+        CHECK(r.state == kAccelOff && r.lostOff && !accelAtStart(r, true, false) && !accelAtStart(r, true, false));
+        accelCardAtStart(r, false, false, false); CHECK(!r.lostOff && !r.lostAt && accelAtStart(r, true, false));      // another card, or the user
+    }
+    r = { kAccelTrying, 0 }; accelLost(r, 5, false);
+    CHECK(r.state == kAccelOff && r.lostOff && !accelAtStart(r, true, false));
+    r = { kAccelTrying, 0 }; r.lostAt = 1800000000u; accelLost(r, 1800086400u, true);       // the day after
+    CHECK(r.state == kAccelLost);
+    r = { kAccelTrying, 0 }; r.lostAt = 1800000000u; accelLost(r, 1000, true);              // the clock is wrong: careful
+    CHECK(r.state == kAccelOff);
+    r = {}; accelAtStart(r, true, false); accelFailed(r); accelLost(r, 7, true);     // switched off first, then the display did not answer: once
+    CHECK(r.state == kAccelLost && r.bad == 1);
+    // RM's word counts at once; its own look: one or two silent reads are nothing, three a second apart are the end, however often it asks
+    CardWatch w; uint64_t now = 5000000000ULL; int looks = 0; uint32_t says = 0xffffffffu;
+    const auto look = [&] { looks++; return says; };
+    CHECK(cardWatch(w, now, true, look) == kCardGivenUp && looks == 0);
+    for (int i = 0; i < 9; i++) CHECK(cardWatch(w, now + i * 200000000ULL, false, look) == kCardAnswers);
+    CHECK(looks == 2);
+    says = 0x172000a1; CHECK(cardWatch(w, now += 2000000000ULL, false, look) == kCardAnswers);
+    says = 0xffffffffu;
+    CHECK(cardWatch(w, now += 1000000000ULL, false, look) == kCardAnswers && cardWatch(w, now += 1000000000ULL, false, look) == kCardAnswers &&
+          cardWatch(w, now += 1000000000ULL, false, look) == kCardSilent && cardWatch(w, now + 1, false, look) == kCardSilent);
+    // a WindowServer that lost its channel is ended once; the next one's loss is the second; another process's channel is nobody's business
+    uint32_t times = 0; int ended = 0;
+    CHECK(serverLost(times, 0, 100, ended) == kServerWell && serverLost(times, 90, 100, ended) == kServerWell);
+    CHECK(serverLost(times, 100, 100, ended) == kServerAgain && serverLost(times, 100, 100, ended) == kServerWell);
+    CHECK(serverLost(times, 100, 200, ended) == kServerWell && serverLost(times, 200, 200, ended) == kServerPlain);
     // whatever happens, no more than two bad starts between two good ones with the same build
     srand(1);
     for (int run = 0; run < 100000; run++) {
@@ -99,8 +138,9 @@ int main()
         int bad = 0;
         for (int i = 0; i < 12; i++) {
             if (!accelAtStart(x, true, false)) continue;
-            switch (rand() % 3) {
+            switch (rand() % 4) {
             case 0: bad++; break;                                   // hang
+            case 2: bad++; accelLost(x, 1 + (uint32_t)i * 90000, true); break;
             case 1: bad++; accelFailed(x); break;
             default: bad = 0; accelGood(x);
             }

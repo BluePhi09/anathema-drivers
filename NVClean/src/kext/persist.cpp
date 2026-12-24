@@ -834,8 +834,8 @@ static void accelKeeper(void *)
         int e = ENOMEM;
         if (c && t) {
             memset(t, '\n', kAccelSize);
-            const int len = snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\ncard %s\nstate %s\nbad %u\nhung %u\nlate %u\nwhy %s\n",
-                                     NVC_BUILD_ID, accelCard, kAccelName[accel.state], accel.bad, accel.hung, accel.late, accelWhy[0] ? accelWhy : "-");
+            const int len = snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\ncard %s\nstate %s\nbad %u\nhung %u\nlate %u\nlost %u\nlostoff %u\nwhy %s\n",
+                                     NVC_BUILD_ID, accelCard, kAccelName[accel.state], accel.bad, accel.hung, accel.late, accel.lostAt, accel.lostOff, accelWhy[0] ? accelWhy : "-");
             if (len > 0 && len < (int)kAccelSize) t[len] = '\n';
             IOLockUnlock(accelLock);
             e = accelFile(c, t, true);
@@ -864,7 +864,7 @@ static bool accelKeep(const char *why)
 // On the start-up thread after persist_open, before the card is touched.
 int persist_accel_start(bool want, bool force, const char *cardId, int *card, char *why, size_t size)
 {
-    char b[32] = {}, c[32] = {}, st[16] = {}, bad[8] = {}, hung[8] = {}, late[8] = {};
+    char b[32] = {}, c[32] = {}, st[16] = {}, bad[8] = {}, hung[8] = {}, late[8] = {}, lost[16] = {}, lostOff[8] = {};
     *card = kCardStart;
     if (!ctx || accelLock) return kAccelNoRecord;       // no Data volume to write to; a second card has no record of its own
     char *t = (char *)IOMallocZero(kAccelSize + 1);
@@ -879,6 +879,8 @@ int persist_accel_start(bool want, bool force, const char *cardId, int *card, ch
     field(t, "bad", bad, sizeof(bad));
     field(t, "hung", hung, sizeof(hung));
     field(t, "late", late, sizeof(late));
+    field(t, "lost", lost, sizeof(lost));
+    field(t, "lostoff", lostOff, sizeof(lostOff));
     field(t, "why", why, size);
     IOFree(t, kAccelSize + 1);
     IOLockLock(accelLock);
@@ -886,8 +888,11 @@ int persist_accel_start(bool want, bool force, const char *cardId, int *card, ch
     accel.bad = bad[0] >= '0' && bad[0] <= '9' ? (uint32_t)(bad[0] - '0') : 0;
     accel.hung = hung[0] >= '0' && hung[0] <= '9' ? (uint32_t)(hung[0] - '0') : 0;
     accel.late = late[0] == '1';
+    accel.lostAt = 0;
+    for (const char *p = lost; *p >= '0' && *p <= '9'; p++) accel.lostAt = accel.lostAt * 10 + (uint32_t)(*p - '0');
+    accel.lostOff = lostOff[0] == '1';
     strlcpy(accelCard, cardId, sizeof(accelCard));
-    const bool same = !strcmp(b, NVC_BUILD_ID) && !strcmp(c, cardId), any = b[0] != 0;
+    const bool same = (!strcmp(b, NVC_BUILD_ID) || accel.lostOff) && !strcmp(c, cardId), any = b[0] != 0;
     const AccelRecord before = accel;
     *card = accelCardAtStart(accel, same, force, mk_boot_died());
     const bool stopped = same && accel.state == kAccelTrying;
@@ -909,6 +914,17 @@ void persist_accel_result(bool good, const char *why)
     if (!accelLock) return;
     IOLockLock(accelLock);
     if (good) accelGood(accel); else accelFailed(accel);
+    accelKeep(why);
+    IOLockUnlock(accelLock);
+}
+
+void persist_accel_lost(const char *why, bool shown)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    uint32_t sec, usec;
+    mk_wall_time(&sec, &usec);
+    accelLost(accel, sec, shown);
     accelKeep(why);
     IOLockUnlock(accelLock);
 }

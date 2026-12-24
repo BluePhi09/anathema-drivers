@@ -161,9 +161,12 @@ int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const 
 
 void NV_API_CALL out_string(const char *s) { mk_log("%s", s); mk_trace("RM: %.100s", s); }
 void NV_API_CALL os_log_error(const char *fmt, va_list ap) { log_lines(SEV_ERROR, "NVRM error: ", fmt, ap); }
+static volatile int given_up;
+int nvc_card_given_up(void) { return given_up; }
 NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 num, const char *fmt, va_list ap)
 {
     log_lines(SEV_ERROR, "NVRM Xid: ", fmt, ap);
+    if (num == 79) given_up = 1;            /* ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS: RM never asks this card again */
     return NV_OK;
 }
 

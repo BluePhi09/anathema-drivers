@@ -117,6 +117,8 @@ struct Chan {
 
 static IOLock *pollLock;
 static Chan *liveChans;
+static volatile int serverLostPid;
+int nvc_server_lost(void) { return serverLostPid; }
 static uint64_t cardAt;         // pollLock: when the card last finished a job of anyone
 void yieldThread(void *);
 static IOLock *leftLock;
@@ -225,6 +227,7 @@ static void pollThread(void *)
             if (gsync_fence_complete(c->fence, done)) more = true;
             if (!c->lost && nvc_accel_chan_error(c->nv)) {
                 c->lost = true;
+                if (c->uid == kWindowServer) serverLostPid = c->pid;
                 if (gsync_fence_lost(c->fence)) more = true;
                 if (nvc_accel_chan_timed_out(c->nv)) { c->paid = true; chargeLocked(c, limitNs()); }     // once, not again when it ends (pollRemove)
                 cardAt = killedAt = now;

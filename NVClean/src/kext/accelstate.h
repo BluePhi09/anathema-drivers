@@ -5,6 +5,9 @@
 //   a start that ended in order after some minutes of pictures          -> good
 //   one that ended in order before that (shut down at the login)        -> no verdict, the next one tries as this one did
 //   a start in which acceleration failed and was switched off by itself -> the next one tries once more
+//   the card stopped answering under the desktop (cardlost.h): the PC is
+//   started again by the driver, however long it had run                -> the next one is plain and says why, the one after tries once more
+//   the same before the first picture, or twice within a day            -> off, until the user turns it on again
 //   the second bad one in a row                                         -> off, until the driver is another build, the card another one or the
 //                                                                          file is deleted (the companion app's "Try again")
 //   the card itself did not finish starting, twice in a row             -> it is not even started any more: nobody waits at every start
@@ -19,13 +22,15 @@
 #include <stdint.h>
 #include <string.h>
 
-enum AccelState { kAccelNew, kAccelTrying, kAccelGood, kAccelFailed, kAccelRest, kAccelOff, kAccelEnded, kAccelStates };
-static const char *const kAccelName[kAccelStates] = { "new", "trying", "good", "failed", "rest", "off", "ended" };
+enum AccelState { kAccelNew, kAccelTrying, kAccelGood, kAccelFailed, kAccelRest, kAccelOff, kAccelEnded, kAccelLost, kAccelGone, kAccelStates };
+static const char *const kAccelName[kAccelStates] = { "new", "trying", "good", "failed", "rest", "off", "ended", "lost", "gone" };
 struct AccelRecord {
     AccelState state = kAccelNew;
     uint32_t bad = 0;
     uint32_t hung = 0;      // starts in a row in which the card did not finish starting: the time limit, or the machine stopped
     bool late = false;  // the last one ran into the time limit
+    uint32_t lostAt = 0;    // when the card was last lost under the desktop (accelLost), 0: never
+    bool lostOff = false;   // off because of that: not even another build of the driver tries it by itself
 };
 static const uint32_t kAccelBadMax = 2;
 
@@ -67,6 +72,7 @@ static inline bool accelAtStart(AccelRecord &r, bool same, bool force)
         r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelRest;
         return false;
     }
+    if (r.state == kAccelLost) { r.state = kAccelGone; return false; }      // counted when it was lost
     if (r.state == kAccelOff || r.bad >= kAccelBadMax) { r.state = kAccelOff; return false; }
     if (r.state == kAccelGood) r.bad = 0;
     r.state = kAccelTrying;
@@ -78,6 +84,20 @@ static inline void accelFailed(AccelRecord &r)
 {
     r.bad++;
     r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelFailed;
+}
+// The card is gone from under the desktop, and only a new start brings it back, if anything does. shown: this start had shown pictures by then.
+// now: seconds since 1970. Never a loop: lost before the first picture, or for the second time within a day, whatever was good in between, it
+// stays off until the user turns it on again, over updates of the driver, too. A clock that went back counts as the same day.
+static const uint32_t kAccelLostAgainS = 86400;
+static inline void accelLost(AccelRecord &r, uint32_t now, bool shown)
+{
+    if (!now) now = 1;
+    const bool again = r.lostAt && (now < r.lostAt || now - r.lostAt < kAccelLostAgainS);
+    if (r.state != kAccelFailed && r.state != kAccelOff) r.bad++;       // else accelFailed has counted this start already
+    r.lostAt = now;
+    r.lostOff = !shown || again || r.bad >= kAccelBadMax;
+    if (r.lostOff) r.bad = kAccelBadMax;
+    r.state = r.lostOff ? kAccelOff : kAccelLost;
 }
 // The desktop has run a while. The bad ones before it are forgotten at the next start only (accelAtStart): one that is good for
 // some minutes and then fails, start after start, would never be switched off otherwise.

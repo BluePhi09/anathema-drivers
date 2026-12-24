@@ -24,6 +24,14 @@ void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->m); }
 void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->m); }
 void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
 int IOLockSleep(IOLock *l, void *, int) { pthread_cond_wait(&l->c, &l->m); return THREAD_AWAKENED; }
+int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, int)
+{
+    struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+    const uint64_t left = until > mk_now_ns() ? until - mk_now_ns() : 0, at = t.tv_sec * 1000000000ull + t.tv_nsec + left;
+    t.tv_sec = at / 1000000000ull; t.tv_nsec = at % 1000000000ull;
+    return pthread_cond_timedwait(&l->c, &l->m, &t) ? THREAD_TIMED_OUT : THREAD_AWAKENED;
+}
+void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { *out = mk_now_ns() + (uint64_t)n * scale; }
 void IOSleep(unsigned ms) { usleep(ms * 1000); }
 void IOMemoryDescriptor::free() { ::free(bytes); this->~IOMemoryDescriptor(); ::free(this); }
 bool sfr_snapshot(uint32_t, uint64_t, uint64_t, SfrSnapshot *out) { out->n = 0; return false; }
@@ -38,7 +46,8 @@ void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
 bool card_copy_dead(const CardCopy *c) { return !c; }
 static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
 static uint64_t cardSecond;
-static int flips, pictureOver;
+static int flips, pictureOver, shownSecond;
+static bool flipRefused;
 bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; memcpy(cardTo + to, md->bytes, md->length); return true; }
 void picture_over(void) { pictureOver++; }
 int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
@@ -61,7 +70,7 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     return e;
 }
 uint64_t nvc_display_second(void) { return cardSecond; }
-int nvc_display_flip(int) { flips++; return cardSecond ? 0 : -1; }
+int nvc_display_flip(int second) { if (flipRefused || !cardSecond) return -1; flips++; shownSecond = second; return 0; }
 int nvc_display_flip_pending(void) { return cardSecond ? 0 : -1; }
 }
 
@@ -130,6 +139,38 @@ int main()
     }
     scan_destroy(p);
     CHECK(pictureOver == 1);
+
+    /* the desktop goes on without the card: whichever surface is shown, the framebuffer's own comes back, and nothing is shown after it. A card
+       that refuses (it is gone): said, not taken for done */
+    for (int refuse = 0; refuse < 2; refuse++) for (int frames = 0; frames < 4; frames++) {
+        p = scan_create(two, 128, 128, 512);
+        shownSecond = 0; flipRefused = false;
+        const auto show = [&] {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, 0x80, md->length);
+            AnaScanoutFrame f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            const uint64_t t0 = mk_now_ns();
+            while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            while (md->getRetainCount() != 1 && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            md->release();
+        };
+        for (int i = 0; i < frames; i++) show();
+        CHECK(shownSecond == frames % 2);
+        flipRefused = refuse;
+        CHECK(scan_home(p) == (!refuse || frames % 2 == 0));
+        CHECK(shownSecond == (refuse ? frames % 2 : 0));
+        flipRefused = false;
+        const int before = flips;
+        const uint64_t shown = scan_shown(p);
+        show();
+        CHECK(flips == before && scan_shown(p) == shown);
+        scan_destroy(p);
+    }
+    CHECK(scan_home(nullptr));
     if (!fails) puts("pipecheck: ok");
     return fails != 0;
 }

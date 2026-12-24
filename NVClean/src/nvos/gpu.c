@@ -140,6 +140,13 @@ int nvc_card_gone(const nvc_gpu_desc *desc)
     return 1;
 }
 
+uint32_t nvc_card_look(const nvc_gpu_desc *desc)
+{
+    static volatile NvU32 *p;               /* one card draws the desktop, one thread asks, once a second: mapped once and kept */
+    if (!p) p = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
+    return p ? *p : 0;                      /* no mapping says nothing about the card */
+}
+
 /* Stop the time limit first, so it cannot fire in the middle of the undo; skip the clear if it already fired (drawing
  * was released without us) or the card is gone. */
 static void undo_screen(const nvc_gpu_desc *desc, int clear)
