@@ -60,8 +60,12 @@ int main()
 	}
 	for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false));
 	assert(anaProcessorDevice(false, false, "Blender", true));
-	assert(anaPictureEvery(0, 9) < 0.04 && anaPictureEvery(10, 0.001) == 0.1 && anaPictureEvery(10, 0.03) == 0.3 && anaPictureEvery(10, 9) == 0.5);
-	assert(anaPictureEvery(60, 0.001) == 0.1 && anaPictureEvery(60, 0.3) == 3 && anaPictureEvery(60, 9) == 5);
+	for (bool alone : {false, true}) {
+		assert(anaPictureEvery(0, 9, alone) < 0.04 && anaPictureEvery(10, 0.001, alone) == 0.1);
+		assert(anaPictureEvery(10, 0.03, alone) == 0.3 && anaPictureEvery(10, 9, alone) == 0.5);
+	}
+	assert(anaPictureEvery(60, 9, false) == 0.5);                                               // Preview's slide show goes on
+	assert(anaPictureEvery(60, 0.25, true) == 30 && anaPictureEvery(60, 0.0001, true) == 0.1); // Weather's sky stands still
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
 	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
