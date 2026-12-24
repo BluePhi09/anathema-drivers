@@ -35,7 +35,14 @@ mapped), `gmc-hw` (all memory set-up done, MMHUB untouched), `ih-hw` (GART on, i
 The first `gmc` run reset the laptop; where is not known, because its log ended early. Reading the code found three faults that
 kept every stage below `sdma` from finishing, whatever caused the reset: no firmware size (amdgpu_ucode_create_bo fails the init with
 -ENOMEM), a NULL `buffer_funcs_ring`, and GFXHUB register writes in gmc's late_init with GC never brought up. `xkpi_trace.c`
-handles all three without changing drm-kmod. None of this has run on hardware.
+handles all three without changing drm-kmod.
+
+It also carries two later Linux fixes that 6.14 lacks: the HDP flush registers move from 0x7f000, an address of the video processing
+engine (VPE), to 0x44000, and the GART table is cleared before it is used (in two boots of the 860M 66178 and 1354 of the 131072 old entries looked valid).
+
+Every stage ends with an `interrupts:` line: how many XNU delivered, and how far the chip wrote its interrupt ring. In `gmc` nothing
+raises one; the first come with the ring tests of `gfx`. `RAISED BUT NOT DELIVERED`, or amdgpu's own `Fence fallback timer expired`,
+means they get lost.
 
 ## Combined boot options
 
