@@ -52,7 +52,7 @@ const struct anx_tc_room anx_tc_room;
 int anx_rules_platform_mark;
 int anx_amfi_take_over(void) { return 0; }
 static int screen_told, screen_error, told_first, expected_first, policy_error, thread_error;
-void anx_qtn_register(void) { told_first = screen_told; }
+void anx_launchd_go(void) { told_first = screen_told; }
 void anx_screen_expect_policy(void) { expected_first = !screen_told; }
 void anx_screen_policy(int e) { screen_told++, screen_error = e; }
 int copyin(const user_addr_t u, void *k, size_t n) { (void)u, (void)k, (void)n; return EFAULT; }
