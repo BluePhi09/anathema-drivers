@@ -292,6 +292,32 @@ static int anx_own_rule(struct proc *p, int container) {
     if (init) proc_rele(init);
     return marks && !IOTaskHasEntitlement(proc_task(p), "com.apple.security.app-sandbox");
 }
+/* One line for each program that puts a sandbox on itself, the first time it does in this boot: held to it, or only
+ * reported and why. The list of whom ansb_enforce_own reaches, and for a user whose program misbehaves the first look. */
+static uint64_t anx_own_seen[256];
+static int anx_own_first(uint64_t h) {
+    int first = 0;
+    lck_mtx_lock(anx_Pl);
+    for (unsigned i = 0; i < sizeof anx_own_seen / sizeof *anx_own_seen; i++) {
+        if (anx_own_seen[i] == h) break;
+        if (!anx_own_seen[i]) {
+            anx_own_seen[i] = h, first = 1;
+            break;
+        }
+    }
+    lck_mtx_unlock(anx_Pl);
+    return first; /* the table is full: silent */
+}
+static void anx_own_log(struct proc *p, const char *who, int own, int container) {
+    const char *id = cs_identity_get(p);
+    unsigned n = 0, m = 0;
+    while (who[n]) n++;
+    while (id && id[m]) m++;
+    uint64_t h = anx_prof_hash((const uint8_t *)who, n) * 31 + (m ? anx_prof_hash((const uint8_t *)id, m) : 0);
+    if (!anx_own_first((h << 1 | (uint64_t)own) ?: 1)) return;
+    printf("AnathemaSandbox: %s (%s) puts a sandbox on itself: %s\n", who, id ? id : "no identifier",
+           own ? "held to it" : csproc_get_platform_binary(p) ? "reported only, the system's" : container ? "reported only, app container" : "reported only");
+}
 static int anx_enforcing(struct proc *p, const char *who) {
     return anx_own(p) || (anx_enforce && (!anx_enforce_proc[0] || anx_in_names(anx_enforce_proc, who))) || (anx_enforce_self && anx_self_checker(who));
 }
@@ -1062,6 +1088,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     } else if (evaluated) {
         anx_inc(applied);
     }
+    if (what == ANX_APPLY_NEW) anx_own_log(p, who, own && !e, r[2] && r[3]);
     if (e) return e;
     if ((e = anx_profile_container(p, r[2], r[3], what == ANX_APPLY_NEW))) return e;
     size_t at = anx_strlcpy(args, what == ANX_APPLY_NEW ? "applied" : "reinit", sizeof args);

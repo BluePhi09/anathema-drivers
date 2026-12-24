@@ -634,6 +634,12 @@ static void test_own(void) {
     /* what already ran stays as it was; what applies one now is held, and so are its children and what they exec */
     assert(opens(late, f));
     assert(opens(app, f) && !apply(app, 0) && !opens(app, f));
+    /* and the log says so, once for each program */
+    const char *line = strstr(out_, "Browser Helper (no identifier) puts a sandbox on itself: held to it");
+    assert(line && !strstr(line + 1, "Browser Helper (no identifier) puts"));
+    struct proc *again = mkproc("Browser Helper", 501);
+    assert(!apply(again, 0) && !strstr(line + 1, "Browser Helper (no identifier) puts") && strstr(out_, "late (no identifier) puts a sandbox on itself: reported only\n"));
+    exits(again);
     assert(!forks(app, kid) && !opens(kid, f));
     exits(app);
     assert(!opens(kid, f));
