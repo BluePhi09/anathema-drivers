@@ -29,7 +29,6 @@
 #include <sys/sysctl.h>
 #include "trustcache.h"
 #include "devid.h"
-#include "screen.h"
 
 struct proc;
 extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
@@ -455,15 +454,19 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
 #define ANX_SLOT_VNODE_CHECK_SIGNATURE (0x980 / 8)
 
 /* Two tables, chosen once before registering: with anx_tc_platform=0 the signature hook is not even installed.
- * The open hook is screen.h's; slot 201 in the published mac_policy.h, whose order gives 27.3's slots 117, 122 and 304 too. */
+ * The two open hooks are screen.cpp's: slots 201 and 317 in the published mac_policy.h, whose order gives 27.3's slots 117, 122 and 304 too. */
 #define ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE (0x648 / 8)
+#define ANX_SLOT_IOKIT_CHECK_OPEN (0x9e8 / 8)
+extern int anx_screen_check_open_service(void *cred, void *service, unsigned int type), anx_screen_check_open(void *cred, void *client, unsigned int type);
 static const void *const anx_ops[512] = {
     [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
-    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open,
+    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open_service,
+    [ANX_SLOT_IOKIT_CHECK_OPEN] = (const void *)anx_screen_check_open,
 };
 static const void *const anx_ops_platform[512] = {
     [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
-    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open,
+    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open_service,
+    [ANX_SLOT_IOKIT_CHECK_OPEN] = (const void *)anx_screen_check_open,
     [ANX_SLOT_VNODE_CHECK_SIGNATURE] = (const void *)anx_vnode_check_signature,
 };
 static struct anx_policy_conf anx_conf = { "AMFI", "Anathema dyld policy and trust cache (AMFI stand-in)", 0, 0, anx_ops, 0, 0, 0, 0, 0 };

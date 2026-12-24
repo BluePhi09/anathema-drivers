@@ -13,8 +13,8 @@ static int sysctl_register_oid(int *oid) { return !oid; }
 
 /* ---- the kernel, as far as the hook goes */
 struct cs_blob { const uint8_t *sb, *cd; size_t len; unsigned int flags, category; };
-unsigned int kauth_cred_getuid(void *cred) { (void)cred; return 0; }
-void *anx_cast_by_name(const char *name, const void *object) { (void)name; (void)object; return 0; }      /* screen.h: screen_test.c */
+int anx_screen_check_open_service(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }      /* screen.cpp: screen_test.c has its rules */
+int anx_screen_check_open(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }
 static uint8_t no_hash[20];
 const uint8_t *csblob_get_cdhash(struct cs_blob *b) { (void)b; return no_hash; }
 unsigned int csblob_get_flags(struct cs_blob *b) { return b->flags; }
