@@ -15,9 +15,15 @@ print("\n".join(k["kext"] for k in json.load(open(sys.argv[1]))["kexts"] if k["s
 export WIFI_FW=files   # Wi-Fi: no firmware in the kext, the person's PC fetches it (data/firmware.json)
 for k in $names; do
 	[ ! -e "$out/$k.kext" ] || { echo "build-all.sh: $out/$k.kext is there already, give an empty folder" >&2; exit 1; }
-	if [ "$(uname)" = Darwin ]; then (cd "$here/$k" && bash ./build.sh); else bash "$here/portable/build.sh" "$here/$k"; fi > "$out/$k.log" 2>&1 ||
+	at=$here/$k
+	if [ "$k" = NVClean ]; then
+		# its own build script, for Linux only, with the plain clang: portable/clang puts a header of the SDK in front of every file, and most of
+		# NVIDIA's code is compiled without the SDK. NVC_NO_FIRMWARE: NVIDIA's firmware may not be handed on; the person's PC fetches it (data/firmware.json)
+		at=${NVC_WORK:-${WORK:-$HOME/m27}/nvclean}
+		NVC_NO_FIRMWARE=1 NVC_WORK=$at ANATHEMA_KEXTLD=${KEXTLD:-$here/../../../target/release/anathema-kextld} bash "$here/NVClean/build.sh"
+	elif [ "$(uname)" = Darwin ]; then (cd "$here/$k" && bash ./build.sh); else bash "$here/portable/build.sh" "$here/$k"; fi > "$out/$k.log" 2>&1 ||
 		{ tail -n 20 "$out/$k.log" >&2; echo "build-all.sh: $k failed (log: $out/$k.log)" >&2; exit 1; }
-	cp -R "$here/$k/$k.kext" "$out/"
+	cp -R "$at/$k.kext" "$out/"
 	rm -f "$here/$k/$k" # the program beside its kext would make the checkout count as changed (engine-bundle.sh)
 	echo "$k"
 done
