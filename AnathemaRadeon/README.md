@@ -16,8 +16,8 @@ add its id to `IOPCIMatch` in a kext of your own.
 | Mode | What it does | Status |
 |---|---|---|
 | `selftest` | layer self-tests on any AMD display function (QEMU's `-device ati-vga` will do) | QEMU: green |
-| `discovery` | IP discovery, VBIOS from ACPI VFCT, ATOM, early_init, then a deliberate stop (-EBUSY) | hardware: ran, 11 IP blocks as on Linux |
-| `gmc` | hw_init of COMMON, GMC and IH | hardware: run once on an 880M, the machine reset (see Steps) |
+| `discovery` | IP discovery, VBIOS from ACPI VFCT, ATOM, early_init of every block up to `sdma` (all of its firmware files are looked up), then a deliberate stop (-EBUSY) | hardware: ran, 11 IP blocks as on Linux |
+| `gmc` | hw_init of COMMON, GMC and IH | hardware: 860M ran through, picture unchanged; 880M: the first run reset the machine (see Steps) |
 | `psp`, `smu`, `gfx`, `sdma` | each adds hw_init of more blocks (`xkpi_amdgpu.c: stages[]`) | not run on hardware |
 
 `radeon_test_any=1 radeon_test_id=1114` lets a stage run on a device P1a does not support (QEMU's ati-vga), to test
