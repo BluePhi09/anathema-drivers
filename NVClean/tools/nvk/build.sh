@@ -138,8 +138,15 @@ inside() {
 			-Dprecomp-compiler=system -Dspirv-tools=disabled -Dzlib=disabled -Dshader-cache=disabled $off > log/mac.setup 2>&1 || { tail -5 log/mac.setup; die "see log/mac.setup"; }
 		touch mac.ok; }
 	say "NVK for macOS"
-	nice -n 39 ninja -C mac -j "$JOBS" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.x86_64.json > log/mac 2>&1 ||
-		{ grep -E '^FAILED|error|undefined|>>>' log/mac | cut -c1-220 | head -30; die "see log/mac"; }
+	build() { nice -n 39 ninja -C mac -j "$JOBS" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.x86_64.json > log/mac 2>&1 ||
+		{ grep -E '^FAILED|error|undefined|>>>' log/mac | cut -c1-220 | head -30; die "see log/mac"; }; }
+	[ ! -e nulls.ok ] || export VK_ENTRYPOINTS_MISSING=$W/nulls
+	build
+	# Mesa leaves the entry points nothing implements undefined and weak: null at run time. macOS finds that out by looking for each of the 1930 names in every library
+	# of the process, half a second of processor time in every program that starts Vulkan, card or not. So a second round with their list (patch 0004).
+	[ -e nulls.ok ] || { say "again without the names nothing implements"
+		llvm-nm -m -u mac/src/nouveau/vulkan/libvulkan_nouveau.dylib | sed -n 's/.*weak external _\([A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' > nulls; [ -s nulls ] || die "no names without an implementation: has Mesa changed?"
+		find mac -name '*entrypoints.c' -delete; touch nulls.ok; export VK_ENTRYPOINTS_MISSING=$W/nulls; build; }
 
 	say "test programs, package"; rm -rf out pkg; mkdir -p out pkg$PREFIX/lib pkg$PREFIX/LICENSES/nvk pkg/usr/local/share/vulkan/icd.d
 	local C=(clang -target $T -isysroot $W/sdk -fuse-ld=lld -Wl,-adhoc_codesign -Wl,-S -O1 -Wall -Wno-nullability-completeness -ffile-prefix-map=/nvk=. -I$W/mesa/include)
@@ -159,9 +166,8 @@ inside() {
 
 check() { # driver manifest: what would only be missed on a Mac, or by somebody else
 	local bad f
-	# What nothing here implements is null at run time, which Mesa expects of its own entry points (weak names).
 	llvm-nm -m -u "$1" > log/imports
-	bad=$(grep 'dynamically looked up' log/imports | grep -v 'weak external' || true); [ -z "$bad" ] || die "names without a library: $bad"
+	bad=$(grep 'dynamically looked up' log/imports || true); [ -z "$bad" ] || die "names without a library: $(head -5 <<< "$bad")"
 	bad=$(llvm-objdump --macho --dylibs-used "$1" | tail -n +2 | awk '{ print $1 }' |
 		grep -vxE '@rpath/libvulkan_nouveau.dylib|/usr/lib/(libSystem\.B|libc\+\+\.1)\.dylib|/System/Library/Frameworks/(IOKit|CoreFoundation)\.framework/Versions/A/(IOKit|CoreFoundation)' || true)
 	[ -z "$bad" ] || die "a library nobody said macOS has: $bad"

@@ -37,7 +37,7 @@ of each, from snapshot.debian.org), and run in a sandbox without network and wit
 
 | Needed for macOS | Where it comes from |
 |---|---|
-| Mesa | commit `41b693e0d018`, plus the three patches in `tools/nvk/patches` |
+| Mesa | commit `41b693e0d018`, plus the four patches in `tools/nvk/patches` |
 | `nvkprobe`, `nvkwork` | `tools/nvk/probe`, `tools/nvk/work` |
 | C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases (macOS 27.0's) |
 | C++ headers | LLVM's, from the same archive, with a configuration of our own |
@@ -51,12 +51,16 @@ The patches, all ours, MIT like the files they change:
 | 0001 run on macOS over the AnathemaGPU user client | macOS has no DRM: a backend for NVClean's interface, a build without libdrm and libelf, a pipeline cache id from the library's UUID |
 | 0002 headless surfaces present through host memory | no dma-bufs there; `nvkwork swap` and conformance tests use such surfaces |
 | 0003 bind the stencil copy plane with the memory's alignment | on Turing and Ampere the first depth and stencil texture ended the program (Maps) |
+| 0004 say NULL for entry points nothing implements | loading the driver took half a second of processor time in every program that uses Metal, also on PCs without the card |
 
 Left out of the port's branch: windows through IOSurface (not compiled here: this build has no window system) and `NVK_COPY=ce` (only to compare two ways of copying).
 
 It is a release build, without Mesa's assertions (`TYPE=debugoptimized` keeps them), and without Mesa's shader cache on disk: AnathemaMetal keeps a pipeline cache of its own.
 
-The script stops if the library imports a name that no library of macOS is known to have (Mesa's own entry points excepted: they are weak, and null when nothing implements them), needs another library than libSystem,
+The driver is linked twice. Mesa leaves the 1930 entry points that nothing implements undefined, and macOS looked for each of them in every library of the process: `dlopen` took 0.49 to 0.80 s in a small macOS VM
+without a card, 0.02 to 0.04 s since the second link gets their list (four runs each, by turns, 23 December).
+
+The script stops if the library imports a name that no library of macOS is known to have, needs another library than libSystem,
 libc++, IOKit and CoreFoundation, exports more than the Vulkan loader's three functions, or has a path or a home folder in it; and if a file that went into the driver has no licence we know, or only the GPL
 (`package.py licences`, from the compilers' own record of what they read).
 
@@ -68,13 +72,6 @@ the linker, as Venus and lavapipe are.
 **The same for hasvk (Haswell), later:** another Mesa commit (`6ba18dfd`) and series; `-Dvulkan-drivers=intel_hasvk`; no Rust, no bindgen or cbindgen, the same `mesa_clc` and `vtn_bindgen2`, built from the same tree;
 the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its own by-hand list in `package.py` (`include/drm-uapi/dma-buf.h` is GPL-2.0 WITH Linux-syscall-note, which is allowed).
 
-**Repeatable:** on 23 December two builds from nothing, on two PCs (CachyOS and Arch, neither of them Debian) in folders of different names, gave the same bytes:
-
-    6d9af96ce28f01b0c0a646fb8c408b253c2c8b2185c6c1101d3ae75ceba00f05  anathema-nvk-macos-x86_64.tar.gz
-    5eb41ad53046b7dc836dba19bb4079ac1b7959dde94f8d1aef0d7c220ddd11a2  libvulkan_nouveau.dylib
-    a1a04847dad8cfaf8924ffb63ed22a290ef63bf223bf14aea2b4fe2ece9435b7  nvkprobe
-    9e2e064e246a4d69a5ef58d24f35fcf6127feafa3f056ade9048a41eb1b31438  nvkwork
-**Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
 
     sudo sh /Volumes/NAME/v          nvkprobe, then nvkwork copy
     sudo sh /Volumes/NAME/v next     then sync, fill, sparse, image, compute, draw
