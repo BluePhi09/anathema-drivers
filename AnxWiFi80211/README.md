@@ -199,6 +199,14 @@ named in `mt76_air.c`: 2.4 GHz channels 1-11 at 20 dBm; 12, 13 and all of 5 GHz 
 **Tested only in QEMU, on our own model of the two chips, with MediaTek's real firmware files downloaded to it. No real
 card has run this yet.** See the pull request that added it for the list.
 
+An MT7925, the next generation, has run on a real laptop (#397). What that showed about code the MT7921 shares: the
+firmware may report lost beacons while they arrive (now ignored unless we hear none either), 24 or 48 networks are not enough in a
+block of flats (now 128, the one longest unseen goes first), and the first question for the transmit power can stay unanswered (now asked
+three times). The model does all three on request.
+
+**Trying it on a real card.** `tools/m27/kext/wifi-report.sh` (macOS, `sudo sh`) writes what a tester can send: chip, firmware, number of
+networks, joins, rate and errors, never a name, an address or a password. It works for every card these drivers support.
+
 Limits, besides those above for all cards:
 
 - 2.4 and 5 GHz, 20 MHz, no 6 GHz.
