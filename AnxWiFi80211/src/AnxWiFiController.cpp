@@ -13,6 +13,7 @@
 #include "AnxWiFiController.h"
 #include "AnxStaInterface.h"
 #include "../../shared/fw_file.h"
+#include "../../shared/anx_off.h"
 
 using namespace anxwifi;
 
@@ -20,6 +21,8 @@ OSDefineMetaClassAndStructors(AnxWiFiBus, IOService)
 
 bool AnxWiFiBus::start(IOService *provider)
 {
+	if (anxOff("io80211"))
+		return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci || !IOService::start(provider))
 		return false;

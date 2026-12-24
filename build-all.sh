@@ -12,6 +12,7 @@ names=$(python3 -I -c '
 import json, sys
 print("\n".join(k["kext"] for k in json.load(open(sys.argv[1]))["kexts"] if k["ship"] in ("required", "always")))
 ' "$here/../../../crates/anathema-core/data/kexts.json")
+export WIFI_FW=files   # Wi-Fi: no firmware in the kext, the person's PC fetches it (data/firmware.json)
 for k in $names; do
 	[ ! -e "$out/$k.kext" ] || { echo "build-all.sh: $out/$k.kext is there already, give an empty folder" >&2; exit 1; }
 	if [ "$(uname)" = Darwin ]; then (cd "$here/$k" && bash ./build.sh); else bash "$here/portable/build.sh" "$here/$k"; fi > "$out/$k.log" 2>&1 ||
