@@ -1,4 +1,4 @@
-/* For macOS on our kernel, not for the host tests: does a sandbox reach a child on every way to start a process, is it there
+/* For macOS on our kernel, not for the host tests: what sandbox_check_bulk says about a boxed program's files, and: does a sandbox reach a child on every way to start a process, is it there
  * before the child runs, does it stay over exec, and does its record go at exit? That depends on when the kernel calls the fork
  * and exit hooks, which a fake kernel can't tell.
  * clang -arch x86_64 -O1 in_macos.c -o in_macos -lsandbox && codesign -f -s - in_macos
@@ -6,6 +6,7 @@
  * (-arch arm64). Without the fork hook every child is outside; without the exit hook one record per child stays. */
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -108,6 +110,50 @@ static int in_the_box(void) {
     printf("%s 800 children from 8 threads: %d outside, %d not started\n", outside || unstarted ? "BAD " : "ok  ", outside, unstarted);
     return bad || outside || unstarted;
 }
+/* sandbox_check_bulk (call 21) as mds asks it: by file id and volume id, one byte per file, set to "refused" first */
+struct bulk_req { uint64_t pid, version, op, flags, count, items, reply; };
+struct bulk_item { uint64_t id; fsid_t volume; };
+static uint64_t version(int p) {
+    struct { uint8_t uuid[16]; uint64_t id, parent; int32_t version, original; uint64_t r[2]; } u = { { 0 } };
+    return proc_pidinfo(p, 17 /* PROC_PIDUNIQIDENTIFIERINFO */, 1, &u, sizeof u) > 0 ? (uint32_t)u.version : 0;
+}
+static struct bulk_item item(const char *path) {
+    struct stat s;
+    struct statfs f;
+    if (stat(path, &s) || statfs(path, &f)) perror(path), exit(9);
+    return (struct bulk_item){ s.st_ino, f.f_fsid };
+}
+static int bulk_is(const char *what, struct bulk_req r, uint8_t *b, int err, const char *want) {
+    memset(b, 1, 5);
+    int e = __sandbox_ms("Sandbox", 21, &r) ? errno : 0, wrong = e != err || b[4] != 1;
+    /* '?': no such file or volume; genuine says so about a program without a sandbox too, ours does not look */
+    for (int i = 0; i < 4; i++) wrong |= e ? b[i] != 1 : want[i] == '?' ? b[i] != 0 && b[i] != (i == 2 ? ENOENT : EINVAL) : b[i] != (want[i] == '0' ? 0 : want[i] == '1' ? 1 : i == 2 ? ENOENT : EINVAL);
+    printf("%s bulk, %-36s errno %d, answers %d %d %d %d\n", wrong ? "BAD " : "ok  ", what, e, b[0], b[1], b[2], b[3]);
+    return wrong;
+}
+static int in_bulk(void) {
+    static uint8_t b[5];
+    struct bulk_item it[4] = { item(FILE_IN), item(DIR "/script"), item(FILE_IN), item(FILE_IN) };
+    it[2].id = 0x7fffffffff11ull, it[3].volume.val[0] = 0x7777;
+    int up[2], stay[2], p, r = 0;
+    char x = 0;
+    if (pipe(up) || pipe(stay)) return 1;
+    if (!(p = fork())) { close(stay[1]), enter_box(), write(up[1], "x", 1), read(stay[0], &x, 1), _exit(0); }
+    close(stay[0]), close(up[1]), read(up[0], &x, 1);
+    struct bulk_req boxed = { (uint64_t)p, version(p), (uintptr_t)"file-read-data", 0, 4, (uintptr_t)it, (uintptr_t)b }, q = boxed;
+    r |= x != 'x' || bulk_is("a boxed program", q, b, 0, "10ee");
+    q.pid = (uint64_t)getpid(), q.version = version(getpid()), r |= bulk_is("a program without a sandbox", q, b, 0, "00??");
+    q = boxed, q.version++, r |= bulk_is("another version of the process", q, b, ESRCH, 0);
+    q = boxed, q.count = 0, r |= bulk_is("no files", q, b, EINVAL, 0);
+    q = boxed, q.count = 1ull << 40, r |= bulk_is("2^40 files", q, b, ENOMEM, 0);
+    q = boxed, q.count = ~0ull, r |= bulk_is("2^64 - 1 files", q, b, ERANGE, 0);
+    q = boxed, q.items = 8, r |= bulk_is("files at a bad address", q, b, EFAULT, 0);
+    q = boxed, q.reply = 8, r |= bulk_is("answers to a bad address", q, b, EFAULT, 0);
+    q = boxed, q.op = 8, r |= bulk_is("the operation at a bad address", q, b, EFAULT, 0);
+    q = boxed, q.op = (uintptr_t)"no-such-operation", r |= bulk_is("an unknown operation", q, b, EINVAL, 0);
+    close(stay[1]), ended(p);
+    return r | bulk_is("a process that has ended", boxed, b, ESRCH, 0);
+}
 static void put(const char *path, const char *text, int mode) { FILE *f = fopen(path, "w"); if (!f || fputs(text, f) < 0 || fclose(f) || chmod(path, mode)) perror(path), exit(9); }
 /* how many processes the kext knows a profile of; -1 on genuine macOS */
 static int records(void) {
@@ -142,6 +188,7 @@ test:;
     int r = ended(p);
     if (!(p = fork())) _exit(answer("a child of a program without a sandbox", 0));
     r |= ended(p);
+    r |= in_bulk();
     sleep(2);
     int after = records();
     /* other programs come and go in the meantime, a few are no fault */

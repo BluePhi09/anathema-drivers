@@ -3,6 +3,7 @@
 #ifndef FAKEKERN_H
 #define FAKEKERN_H
 #include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +19,15 @@ typedef uint64_t user_addr_t;
 typedef struct kmod_info { const char *name; } kmod_info_t;
 struct proc;
 struct vnode;
+typedef struct vnode *vnode_t;
+typedef uint64_t ino64_t;
+typedef struct { int32_t val[2]; } fk_fsid_t;
+#define fsid_t fk_fsid_t
+#define sigset_t uint32_t
+#undef SIGKILL
+#undef sigmask
+#define SIGKILL 9
+#define sigmask(n) (1u << ((n) - 1))
 
 typedef struct { int held; } lck_mtx_t, lck_spin_t;
 typedef struct { int x; } lck_grp_t;

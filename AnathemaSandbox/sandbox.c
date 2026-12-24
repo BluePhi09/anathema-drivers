@@ -25,6 +25,8 @@
  * (siriactionsd, calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
  * ansb_eval=0 turns the evaluator off (the behaviour before it); ansb_off=1 also leaves out every hook, for a PC that does
  * not start (NO PROTECTION, see anx_ops_off). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
+ * Call 21 (many files at once, for search hits; bulk.h) answers as opening the file would: by the target's profile where
+ * it is enforced, "allowed" where nothing is. It does not know the places a Mac closes to programs without Full Disk Access.
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
  * logging stubs for (hooks.h; each returns 0, what the kernel computes when no policy has the hook) and the five
  * functions Quarantine imports (real signatures, spec/05 Q1/Q2; the responsibility label carries Quarantine's
@@ -44,6 +46,7 @@
 #include <sys/stat.h>
 #include "unimpl.h"
 #include "calls.h"
+#include "bulk.h"
 #include "sbops.h"
 
 struct proc;
@@ -58,6 +61,10 @@ extern int proc_selfpid(void);
 extern void proc_selfname(char *buf, int size);
 extern uint64_t proc_uniqueid(struct proc *p);
 extern int proc_pidversion(struct proc *p);
+extern int proc_exiting(struct proc *p);
+extern int proc_issignal(int pid, sigset_t mask);
+extern int vfs_getbyid(fsid_t *fsid, ino64_t ino, vnode_t *vpp, vfs_context_t ctx);
+extern int vn_getpath_fsenter(struct vnode *vp, char *pathbuf, int *len);
 extern struct proc *current_proc(void);
 extern int proc_suser(struct proc *p);
 extern kauth_cred_t kauth_cred_proc_ref(struct proc *p);
@@ -234,6 +241,7 @@ static int anx_enforce;         /* ansb_enforce=1: denials are returned */
 static char anx_enforce_proc[64]; /* ansb_enforce_proc=NAME[,NAME...]: ... only to processes of these names */
 static struct {
     uint32_t profiles, parse_failed, applied, same, reinit, evals, would_deny, denied, unsure, no_path, call2, ext_full;
+    uint32_t bulk, bulk_files, bulk_refused; /* call 21: calls, files asked about, files refused */
 } anx_st;
 static struct anx_log anx_D; /* one entry per (process name, operation, subject): sysctl security.mac.sandbox.denies */
 #define anx_inc(f) __atomic_fetch_add(&anx_st.f, 1, __ATOMIC_RELAXED)
@@ -1211,14 +1219,18 @@ static int anx_container_expected(struct proc *p, user_addr_t arg) {
     return e;
 }
 
+static int anx_op_number(const char *op) {
+    for (int i = 0; i < ANX_SB_OPS; i++)
+        if (anx_streq0(op, anx_sb_op_names[i])) return i;
+    return -1;
+}
+
 /* Call 2 with an operation (spec/14 §2.7): the TARGET's profile is asked, as a hook would. a = the request's first
  * 0x38 bytes: +0x00 answer pointer, +0x08 pid, +0x18 filter type (a kernel filter id in the low byte), +0x20 filter
  * value (a string pointer for path and name filters, the number for integer filters), +0x28 flags, +0x30 id. In
  * report mode the answer stays "allowed", as before; when enforcing a denial writes 1. */
 static int anx_check_op(const uint64_t *a, const char *op) {
-    int opn = -1;
-    for (int i = 0; i < ANX_SB_OPS && opn < 0; i++)
-        if (anx_streq0(op, anx_sb_op_names[i])) opn = i;
+    int opn = anx_op_number(op);
     if (opn < 0) {
         anx_sys_note(2, anx_log_key(op, 0, 0, 2), "check_unknown_op", op, 0, "0 allow (not evaluated)");
         return 0;
@@ -1309,6 +1321,112 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     proc_rele(t);
     /* report mode answers as before: 0, the answer left "allowed" */
     return e > 0 && anx_enforcing(who) ? e : 0;
+}
+
+/* ---- call 21, sandbox_check_bulk (bulk.h) ----
+ * The answer for a file is what the target would get if it opened the file now: its own profile's where that is enforced
+ * (rules this kext can't ask are allowed, as in the hooks), "allowed" where nothing is. So a search hides neither more nor
+ * less than the file hooks. Unix rights and ACLs are not looked at, as on a Mac: mds does that itself. */
+struct anx_bulk_cx {
+    struct proc *t; /* the target, held */
+    uint32_t ver;
+    struct anx_prof *f; /* its profile and container as they were at the start, held; NULL: nothing is enforced for it */
+    struct anx_ctr *c;
+    char *buf; /* path, then the folded path */
+    uint32_t n, refused;
+    char who[ANX_WHO], asker[ANX_WHO];
+};
+
+static int anx_bulk_copyin(uint64_t u, void *k, unsigned long n) { return copyin(u, k, n); }
+static int anx_bulk_copyinstr(uint64_t u, char *k, unsigned long cap) {
+    size_t done = 0;
+    return copyinstr(u, k, cap, &done);
+}
+static int anx_bulk_copyout(const void *k, uint64_t u, unsigned long n) { return copyout(k, u, n); }
+static void *anx_bulk_alloc(unsigned long n) { return IOMallocZeroData_external(n); }
+static void anx_bulk_free(void *p, unsigned long n) { IOFreeData(p, n); }
+static int anx_bulk_stop(void *v) { return proc_issignal(proc_selfpid(), sigmask(SIGKILL)) != 0; }
+static int anx_bulk_enforced(void *v) { return ((struct anx_bulk_cx *)v)->f != 0; }
+
+static void anx_bulk_done(void *v) {
+    struct anx_bulk_cx *x = v;
+    if (x->f) anx_prof_put(x->f, x->c);
+    if (x->buf) IOFreeData(x->buf, ANX_PATH_MAX + ANX_DPATH_MAX);
+    proc_rele(x->t);
+}
+
+static int anx_bulk_target(void *v, int pid, uint32_t ver) {
+    struct anx_bulk_cx *x = v;
+    if (!(x->t = proc_find(pid))) return ESRCH;
+    if ((uint32_t)proc_pidversion(x->t) != ver) return proc_rele(x->t), ESRCH;
+    x->ver = ver;
+    anx_strlcpy(x->who, proc_best_name(x->t), sizeof x->who);
+    x->f = anx_prof_get(x->t, &x->c);
+    if (x->f && !anx_enforcing(x->who)) anx_prof_put(x->f, x->c), x->f = 0;
+    if (x->f && !(x->buf = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX))) return anx_bulk_done(x), ENOMEM;
+    return 0;
+}
+
+/* an exec changes the pid version, an exit takes the sandbox away */
+static int anx_bulk_still(void *v) {
+    struct anx_bulk_cx *x = v;
+    return !proc_exiting(x->t) && (uint32_t)proc_pidversion(x->t) == x->ver;
+}
+
+/* the caller's own sandbox is asked for "sandbox-check" (27.3: a profile that denies it makes the call fail with EPERM) */
+static int anx_bulk_may_ask(void *v) {
+    struct anx_bulk_cx *x = v;
+    struct proc *p = current_proc();
+    struct anx_ctr *c;
+    struct anx_prof *f = anx_prof_get(p, &c);
+    if (!f) return 0;
+    struct anx_sbq q = { 0 };
+    q.op = anx_op_number("sandbox-check");
+    int e = anx_decide(p, x->asker, f, c, &q, x->who, 0, 0, 0, 0);
+    anx_prof_put(f, c);
+    return e;
+}
+
+static int anx_bulk_item(void *v, int op, const struct anx_bulk_item *it) {
+    struct anx_bulk_cx *x = v;
+    x->n++;
+    if (!x->f) return 0;
+    struct vnode *vp = 0;
+    fsid_t fs;
+    fs.val[0] = it->fsid[0], fs.val[1] = it->fsid[1];
+    int len = ANX_PATH_MAX, e = vfs_getbyid(&fs, it->oid, &vp, vfs_context_current());
+    if (e || !vp) return x->refused++, e ? e : ENOENT;
+    struct anx_sbq q = { 0 };
+    q.op = op;
+    q.file = 1;
+    q.vtype = anx_vtype(vp);
+    /* vn_getpath only looks in the name cache, and a file just loaded by its number often has no parent there: that would
+     * be "no such file" about files that exist. This one asks the file system. Not for a hook inside a file operation (it
+     * can deadlock with a forced unmount); this call holds no other vnode. */
+    if (vn_getpath_fsenter(vp, x->buf, &len)) {
+        anx_inc(no_path);
+        q.path_err = ENOENT;
+    } else {
+        q.plen = anx_fold(x->buf, (uint32_t)strlen(x->buf), x->buf + ANX_PATH_MAX);
+        q.path = x->buf + ANX_PATH_MAX;
+    }
+    e = anx_decide(x->t, x->who, x->f, x->c, &q, q.path ? q.path : "(no path)", x->asker, vp, 0, 0);
+    vnode_put(vp);
+    if (e) x->refused++;
+    return e;
+}
+
+static int anx_check_bulk(user_addr_t arg) {
+    static const struct anx_bulk_io io = { anx_bulk_copyin, anx_bulk_copyinstr, anx_bulk_copyout, anx_bulk_alloc, anx_bulk_free,
+                                           anx_bulk_target, anx_bulk_still, anx_bulk_enforced, anx_op_number, anx_bulk_may_ask,
+                                           anx_bulk_item, anx_bulk_stop, anx_bulk_done };
+    struct anx_bulk_cx x = { 0 };
+    proc_selfname(x.asker, sizeof x.asker);
+    int e = anx_bulk_run(&io, &x, arg);
+    anx_inc(bulk);
+    __atomic_fetch_add(&anx_st.bulk_files, x.n, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&anx_st.bulk_refused, x.refused, __ATOMIC_RELAXED);
+    return e;
 }
 
 /* ---- extensions (spec/14 §3): calls 5, 6, 7 / 80 with the evaluator on ---- */
@@ -1718,6 +1836,7 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
     if (call == 75 && anx_eval_on) return anx_register_app_container(p, arg);
     if (call == 66) return anx_set_container(p, arg);
     if (call == 67) return anx_container_expected(p, arg);
+    if (call == 21) return anx_check_bulk(arg);
     /* the numbers the real dispatcher has no handler for answer ENOTSUP, as there (spec/05 Q5) */
     if (anx_call_unsupported(call)) {
         at = anx_strlcpy(args, "unsupported n ", sizeof args);
@@ -1911,10 +2030,10 @@ SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, denies, CTLTYPE_STRING | CTLFLAG_RD
             anx_sysctl_denies, "A", "AnathemaSandbox: what the profiles deny (count per process, operation, subject)");
 
 static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
-    char b[400];
+    char b[480];
     const uint32_t *v = &anx_st.profiles;
     static const char *const names[] = { "profiles", "parse_failed", "applied", "same", "reinit", "evals", "would_deny",
-                                         "denied", "unsure", "no_path", "call2", "ext_full" };
+                                         "denied", "unsure", "no_path", "call2", "ext_full", "bulk", "bulk_files", "bulk_refused" };
     size_t at = anx_strlcpy(b, anx_eval_on ? (anx_enforce ? "enforce" : "report") : "off", sizeof b);
     if (anx_enforce_proc[0]) {
         at = anx_cat(b, sizeof b, at, " (only ");

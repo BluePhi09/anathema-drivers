@@ -45,6 +45,16 @@ apply. Everything is written from the security clean room's specs and public xnu
 - `sysctl -b security.mac.sandbox.profile` returns the last profile loaded (or the one of `profile_pid`). It is built
   from Apple's SBPL: keep such dumps on the test machine, never commit one.
 
+## Many files at once (call 21, `bulk.h`)
+
+`mds` asks `sandbox_check_bulk` whether the program that searches (`mdfind`, an app) may read the files it found, one byte
+per file, and drops the refused ones. The answer is what opening the file would give: the program's own profile decides
+where it is enforced, everything is allowed where nothing is. `mds` checks Unix rights and ACLs itself.
+
+**What this does not hide and a Mac does:** in report mode, files a program's sandbox forbids; and in every mode, the places
+27.3 closes to programs without Full Disk Access or the user's permission (Mail, Messages, Safari, Desktop, Documents, ...).
+The kext does not know what the user allowed in System Settings. It does not stop such a program from opening those files either.
+
 ## Built-in and platform profiles
 
 Apple's built-in profiles and its platform profile are compiled blobs inside Apple's Sandbox.kext (spec/14 §4). They
@@ -101,4 +111,4 @@ would leave no sandbox policy at all: the loader stops and says which file to pu
 sandbox.c itself on a small fake kernel (`tests/fake`). It stops on a free with another size than was allocated.
 
 `tests/in_macos.c` runs inside macOS, by hand: every way to start a process, and whether the child is in its parent's sandbox
-before it runs, after an exec and with 8 threads starting at once. How to build and boot for it stands at its top.
+before it runs, after an exec and with 8 threads starting at once; and `sandbox_check_bulk`'s answers. How to build and boot for it stands at its top.

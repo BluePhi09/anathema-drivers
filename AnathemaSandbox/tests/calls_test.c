@@ -1,8 +1,10 @@
 /* host test for calls.h: the ENOTSUP set of the Sandbox dispatcher and the responsibility label layout */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../calls.h"
+#include "../bulk.h"
 
 static uint64_t q_flag, q_len;
 static int fake_copyout(const void *k, uint64_t u, unsigned long len) {
@@ -10,7 +12,155 @@ static int fake_copyout(const void *k, uint64_t u, unsigned long len) {
     return 0;
 }
 
+/* ---- call 21 (bulk.h) in a made-up kernel ---- */
+static struct {
+    int alive, sbx, may, held, stop, exits_at, allocs, asked;
+    uint64_t largest;
+    uint64_t bad; /* the byte at this address can't be read */
+    int change; /* the "program" rewrites what was read while the call runs */
+} B;
+#define BAD 8 /* an unreadable address */
+static int b_in(uint64_t u, void *k, unsigned long n) {
+    if (u <= BAD || (B.bad && u <= B.bad && u + n > B.bad)) return 14;
+    memcpy(k, (void *)(uintptr_t)u, n);
+    /* a thread of the caller writes over what was just read */
+    if (B.change && n == sizeof(struct anx_bulk_req)) memset((void *)(uintptr_t)u, 0xff, n);
+    else if (B.change) memset((void *)(uintptr_t)u, 0, n);
+    return 0;
+}
+static int b_instr(uint64_t u, char *k, unsigned long cap) {
+    if (u <= BAD) return 14;
+    const char *s = (const char *)(uintptr_t)u;
+    if (strlen(s) >= cap) return 63;
+    strcpy(k, s);
+    return 0;
+}
+static int b_out(const void *k, uint64_t u, unsigned long n) {
+    if (u <= BAD) return 14;
+    memcpy((void *)(uintptr_t)u, k, n);
+    return 0;
+}
+static void *b_alloc(unsigned long n) {
+    B.allocs++;
+    if (n > B.largest) B.largest = n;
+    return calloc(1, n);
+}
+static void b_free(void *p, unsigned long n) { (void)n, free(p), B.allocs--; }
+static int b_target(void *v, int pid, uint32_t ver) {
+    (void)v;
+    if (pid != 77 || ver != 5 || !B.alive) return 3;
+    B.held++;
+    return 0;
+}
+static int b_still(void *v) { return (void)v, B.alive; }
+static int b_enforced(void *v) { return (void)v, B.sbx; }
+static int b_op(const char *n) { return !strcmp(n, "file-read-data") ? 26 : -1; }
+static int b_may(void *v) { return (void)v, B.may; }
+static int b_item(void *v, int op, const struct anx_bulk_item *it) {
+    (void)v;
+    assert(op == 26);
+    if (++B.asked == B.exits_at) B.alive = 0;
+    if (it->fsid[0] != 9) return 22; /* no such volume */
+    return it->oid == 1 ? 0 : it->oid == 2 ? 1 : it->oid == 3 ? 0x100 : 2;
+}
+static int b_stop(void *v) { return (void)v, B.stop; }
+static void b_done(void *v) { (void)v, B.held--; }
+static const struct anx_bulk_io b_io = { b_in, b_instr, b_out, b_alloc, b_free, b_target, b_still, b_enforced, b_op, b_may, b_item, b_stop, b_done };
+/* one call: its errno; whatever happens nothing stays allocated or held */
+static int b_call(struct anx_bulk_req r) {
+    int e = anx_bulk_run(&b_io, 0, (uint64_t)(uintptr_t)&r);
+    assert(!B.allocs && !B.held);
+    return e;
+}
+static void test_bulk(void) {
+    struct anx_bulk_item it[5] = { { 1, { 9, 0 } }, { 2, { 9, 0 } }, { 7, { 9, 0 } }, { 1, { 8, 0 } }, { 3, { 9, 0 } } };
+    uint8_t a[6];
+#define U(p) ((uint64_t)(uintptr_t)(p))
+#define FRESH() (memset(&B, 0, sizeof B), B.alive = 1, memset(a, 0xee, sizeof a))
+#define UNTOUCHED() do { for (unsigned i = 0; i < sizeof a; i++) assert(a[i] == 0xee); } while (0)
+    struct anx_bulk_req g = { 77, 5, U("file-read-data"), 0, 5, U(it), U(a) }, r;
+    /* a byte per file: allowed, refused, no such file, no such volume; an errno with a zero low byte is a refusal */
+    FRESH();
+    static const uint8_t want[6] = { 0, 1, 2, 22, 1, 0xee };
+    assert(!b_call(g) && !memcmp(a, want, 6));
+    FRESH(), r = g, r.count = 1;
+    assert(!b_call(r) && a[0] == 0 && a[1] == 0xee);
+    /* genuine's errors in genuine's order (measured there), nothing written on any of them */
+#define FAIL(err, ...) do { FRESH(); r = g; __VA_ARGS__; assert(b_call(r) == (err)); UNTOUCHED(); } while (0)
+    FAIL(22, r.count = 0, r.pidversion++);
+    FAIL(22, r.op = 0);
+    FAIL(22, r.items = 0);
+    FAIL(22, r.reply = 0, r.count = 1ull << 60);
+    FAIL(34, r.count = 1ull << 60, r.pidversion++);
+    FAIL(34, r.count = ~0ull);
+    FAIL(3, r.pidversion++, r.op = BAD);
+    FAIL(3, r.pidversion = 0);
+    FAIL(3, r.pid |= 1ull << 32);
+    FAIL(3, r.pidversion |= 1ull << 32);
+    FAIL(3, r.pid = ~0ull);
+    FAIL(3, r.pidversion++, r.count = 1ull << 40);
+    FAIL(12, r.count = 1ull << 40, r.op = BAD);
+    FAIL(12, r.count = 1ull << 40, r.op = U("forbidden-x"));
+    FAIL(14, r.op = BAD, r.items = BAD);
+    FAIL(63, r.op = U("forbidden-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    FAIL(22, r.op = U("no-such-operation"), r.items = BAD);
+    FAIL(22, r.op = U("forbidden"));
+    FAIL(14, r.items = BAD, B.may = 1);
+    FAIL(1, B.may = 1, r.reply = BAD);
+    FAIL(14, r.reply = BAD);
+    FRESH();
+    assert(anx_bulk_run(&b_io, 0, 0) == 14 && anx_bulk_run(&b_io, 0, BAD) == 14 && !B.held);
+    /* huge counts: refused before any memory is taken for them, also where the byte count would wrap around */
+    for (int s = 23; s < 60; s++) {
+        FAIL(s < 27 ? 22 : 12, r.count = 1ull << s);
+        assert(!B.largest);
+    }
+    FAIL(12, r.count = (1ull << 59) + 1);
+    FAIL(22, r.count = ANX_BULK_MAX + 1ull);
+    FAIL(14, r.count = 1ull << 23, r.op = BAD);
+    /* "forbidden-...": every sandboxed target is refused, the items aren't read; it needs no right to ask */
+    FRESH(), r = g, r.op = U("forbidden-exec"), r.items = BAD, B.may = 1;
+    assert(!b_call(r) && !a[0] && !a[4] && a[5] == 0xee && !B.asked);
+    FRESH(), B.sbx = 1;
+    assert(!b_call(r) && a[0] == 1 && a[4] == 1 && a[5] == 0xee);
+    /* the target exits in the middle, or the caller is killed: no half answer */
+    for (int i = 1; i <= 5; i++) FAIL(3, B.exits_at = i);
+    FAIL(4, B.stop = 1);
+    /* another thread rewrites request and items during the call: only what was copied in at first counts */
+    FRESH(), B.change = 1, r = g;
+    assert(!b_call(r) && !memcmp(a, want, 6));
+
+    /* more than one part: every item answered in its place, each read once; a fault or an exit in a later part writes nothing */
+    enum { MANY = 2 * ANX_BULK_PART + 3 };
+    static struct anx_bulk_item big[MANY];
+    static uint8_t ba[MANY + 1];
+#define MANYSET() do { FRESH(), r = g, r.count = MANY, r.items = U(big), r.reply = U(ba), memset(ba, 0xee, sizeof ba); \
+        for (int i = 0; i < MANY; i++) big[i] = (struct anx_bulk_item){ 1 + i % 7 % 3, { i % 11 ? 9 : 8, 0 } }; } while (0)
+    for (int change = 0; change < 2; change++) {
+        MANYSET(); B.change = change;
+        assert(!b_call(r) && B.asked == MANY && ba[MANY] == 0xee && B.largest <= ANX_BULK_PART * sizeof *big);
+        for (int i = 0; i < MANY; i++) assert(ba[i] == (i % 11 ? i % 7 % 3 != 0 : 22));
+    }
+    /* counts around the parts, as #533 tried its stand-in: exactly that many bytes are written */
+    static const int counts[] = { 1, 1024, ANX_BULK_PART - 1, ANX_BULK_PART, ANX_BULK_PART + 1, 2 * ANX_BULK_PART, 4999 };
+    for (unsigned c = 0; c < sizeof counts / sizeof *counts; c++) {
+        MANYSET(); r.count = (uint64_t)counts[c];
+        assert(!b_call(r) && B.asked == counts[c]);
+        for (int i = 0; i < MANY; i++) assert(ba[i] == (i >= counts[c] ? 0xee : i % 11 ? i % 7 % 3 != 0 : 22));
+    }
+    MANYSET(); B.bad = U(big + MANY);
+    assert(!b_call(r));
+    MANYSET(); B.bad = U(big + MANY) - 1;
+    assert(b_call(r) == 14 && ba[0] == 0xee && ba[MANY - 1] == 0xee);
+    MANYSET(); B.exits_at = MANY - 1;
+    assert(b_call(r) == 3 && ba[0] == 0xee && ba[MANY - 1] == 0xee);
+    /* genuine's largest count is taken, with little memory */
+    MANYSET(); r.count = ANX_BULK_MAX, B.bad = U(big + MANY);
+    assert(b_call(r) == 14 && B.asked == 2 * ANX_BULK_PART && B.largest == ANX_BULK_MAX && ba[0] == 0xee);
+}
+
 int main(void) {
+    test_bulk();
     /* handled by the real dispatcher (or by us): not unsupported */
     int handled[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xa, 0xb, 0xc, 0x10, 0x28, 0x43, 0x57, 0x5c, 0x103, 0x108 };
     for (unsigned i = 0; i < sizeof handled / sizeof *handled; i++) assert(!anx_call_unsupported(handled[i]));

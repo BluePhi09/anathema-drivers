@@ -45,7 +45,7 @@ void kfree_data_external(void *p, vm_size_t n) { fk_free(p, n, "kfree_data"); }
 
 /* ---- processes and their signatures ---- */
 struct cs_blob { const char *xml; size_t len; int err; };
-struct vnode { char path[256]; int type, refs, getattrs; struct cs_blob *csb; };
+struct vnode { char path[256]; int type, refs, getattrs, nameless /* loaded by its number: its folder is not in memory */; struct cs_blob *csb; };
 struct proc { int pid, ver, uid, refs, platform; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
 static struct proc P[600];
 static int nproc_;
@@ -67,6 +67,10 @@ char *proc_best_name(struct proc *p) { return p->name; }
 void fk_proc_name(int pid, char *b, int n) { struct proc *p = proc_find(pid); snprintf(b, n > 17 ? 17 : (size_t)n, "%s", p ? p->name : ""); if (p) proc_rele(p); }
 uint64_t proc_uniqueid(struct proc *p) { return p->uniq; }
 int proc_pidversion(struct proc *p) { return p->ver; }
+static struct proc *exits_; /* a process that ends while the call runs */
+int proc_exiting(struct proc *p) { return p == exits_; }
+static int killed;
+int proc_issignal(int pid, sigset_t m) { return killed; }
 struct proc *current_proc(void) { return cur; }
 int proc_suser(struct proc *p) { return p->uid ? EPERM : 0; }
 uint32_t proc_platform(struct proc *p) { return (uint32_t)p->platform; }
@@ -148,7 +152,15 @@ dev_t vnode_specrdev(struct vnode *v) { return 0; }
 boolean_t vnode_is_rsr(struct vnode *v) { return 0; }
 int vnode_getattr(struct vnode *v, struct vnode_attr *a, vfs_context_t c) { v->getattrs++; a->supported = a->active; a->va_mode = 0644; a->va_nlink = 1; a->va_flags = 0; a->va_extflags = 0; a->va_dirlinkcount = 1; return 0; }
 int getpaths;
-int vn_getpath(struct vnode *v, char *b, int *n) { getpaths++; if ((size_t)*n <= strlen(v->path)) return ENOSPC; strcpy(b, v->path); *n = (int)strlen(b) + 1; return 0; }
+int vn_getpath(struct vnode *v, char *b, int *n) { getpaths++; if (v->nameless) return ENOENT; if ((size_t)*n <= strlen(v->path)) return ENOSPC; strcpy(b, v->path); *n = (int)strlen(b) + 1; return 0; }
+/* file ids: the place in V plus 10, all on volume 9 */
+int vfs_getbyid(fsid_t *fs, ino64_t id, vnode_t *vpp, vfs_context_t c) {
+    if (fs->val[0] != 9) return EINVAL;
+    if (id < 10 || id >= 10 + (uint64_t)nv || !V[id - 10].path[0]) return ENOENT;
+    return V[id - 10].refs++, V[id - 10].nameless = 1, *vpp = &V[id - 10], 0;
+}
+static int no_path_;
+int vn_getpath_fsenter(struct vnode *v, char *b, int *n) { if (no_path_) return ENOENT; v->nameless = 0; return vn_getpath(v, b, n); }
 int VNOP_IOCTL(struct vnode *v, unsigned long c, void *d, int f, vfs_context_t x) { v->getattrs++; return 0; }
 uint64_t vfs_flags(mount_t m) { return MNT_LOCAL | MNT_ROOTFS; }
 struct vfsstatfs *vfs_statfs(mount_t m) { return &MS; }
@@ -445,6 +457,76 @@ static size_t rd(struct proc *p, int (*f)(struct sysctl_oid *, void *, int, stru
     cur = o;
     return r.len;
 }
+/* call 21: a search hit is shown exactly when the program could open the file */
+static int bulk_ver(struct proc *t, int ver, const char *op, uint8_t *b) {
+    static struct anx_bulk_item it[4];
+    int ids[4] = { (int)(vfind("/etc/closed", 11) - V), (int)(vfind("/etc/open", 9) - V), 60, (int)(vfind("/etc/open", 9) - V) };
+    for (int i = 0; i < 4; i++) it[i].oid = 10 + (uint64_t)ids[i], it[i].fsid[0] = i == 3 ? 8 : 9;
+    struct anx_bulk_req r = { (uint64_t)t->pid, (uint64_t)ver, (uintptr_t)op, 0, 4, (uintptr_t)it, (uintptr_t)b };
+    static struct proc *mds;
+    if (!mds) mds = mkproc("mds_stores", 0);
+    memset(b, 1, 5);
+    int e = call(mds, 21, &r);
+    assert(b[4] == 1 && !t->refs);
+    for (int i = 0; i < nv; i++) assert(!V[i].refs);
+    return e;
+}
+static int bulk(struct proc *t, const char *op, uint8_t *b) { return bulk_ver(t, t->ver, op, b); }
+static int ans(const uint8_t *b, int c, int o, int none, int vol) { return b[0] == c && b[1] == o && b[2] == none && b[3] == vol; }
+/* everything allowed but the file operations on /etc/closed: a path is a packed pattern (sbeval_test.c), not a string */
+static void mkclosed(void) {
+    static const uint8_t lit[] = { 0x4a, '/', 'e', 't', 'c', '/', 'c', 'l', 'o', 's', 'e', 'd', 0x0f, 0x00, 0x0f, 0x0a };
+    mkprof(1, ANX_F_PATH, "0123456789abcdef", 0, 0, 5);
+    w16(prof_len - 19, sizeof lit), memcpy(prof + prof_len - 17, lit, sizeof lit);
+}
+static void test_bulk(void) {
+    struct proc *none = mkproc("plain", 501), *rep = mkproc("Reported", 501), *enf = mkproc("Enforced", 501);
+    struct vnode *closed = vfind("/etc/closed", 11), *open = mkfile("/etc/open", VREG);
+    uint8_t b[5];
+    /* no sandbox, and one that is only reported: every byte is written, nothing is refused or looked up */
+    mkclosed();
+    assert(!apply(rep, 0) && !apply(enf, 0));
+    int g = getpaths;
+    assert(!bulk(none, "file-read-data", b) && ans(b, 0, 0, 0, 0));
+    assert(!bulk(rep, "file-read-data", b) && ans(b, 0, 0, 0, 0) && opens(rep, closed) && !bulk(rep, "forbidden-x", b) && ans(b, 0, 0, 0, 0));
+    assert(getpaths == g + 1);
+    /* an enforced one: as opening them */
+    assert(!bulk(enf, "file-read-data", b) && ans(b, EPERM, 0, ENOENT, EINVAL));
+    assert(!opens(enf, closed) && opens(enf, open));
+    assert(!bulk(enf, "forbidden-x", b) && ans(b, EPERM, EPERM, EPERM, EPERM));
+    /* a path nobody knows is refused, as in the hooks */
+    no_path_ = 1;
+    assert(!bulk(enf, "file-read-data", b) && ans(b, ENOENT, ENOENT, ENOENT, EINVAL));
+    no_path_ = 0, closed->nameless = open->nameless = 0;
+    /* no answer at all rather than a wrong one */
+    assert(bulk(enf, "no-such-operation", b) == EINVAL && ans(b, 1, 1, 1, 1));
+    assert(bulk_ver(enf, enf->ver + 1, "file-read-data", b) == ESRCH && ans(b, 1, 1, 1, 1));
+    assert(bulk_ver(enf, enf->ver + 1, "no-such-operation", b) == ESRCH); /* found out before the rest is looked at */
+    exits_ = enf;
+    assert(bulk(enf, "file-read-data", b) == ESRCH && ans(b, 1, 1, 1, 1));
+    exits_ = 0, killed = 1;
+    assert(bulk(none, "file-read-data", b) == EINTR && ans(b, 1, 1, 1, 1));
+    killed = 0;
+    for (int i = 0; i < 3; i++) {
+        fail_at = i;
+        assert(bulk(enf, "file-read-data", b) == ENOMEM && ans(b, 1, 1, 1, 1));
+    }
+    fail_at = -1;
+    /* a caller whose own enforced sandbox forbids asking */
+    mkclosed();
+    w16(ANX_SB_HDR + 2 * (uint32_t)anx_op_number("sandbox-check"), 2);
+    struct proc *ask = mkproc("Enforced", 501);
+    assert(!apply(ask, 0));
+    struct anx_bulk_item it = { 10 + (uint64_t)(open - V), { 9, 0 } };
+    struct anx_bulk_req r = { (uint64_t)none->pid, (uint64_t)none->ver, (uintptr_t)"file-read-data", 0, 1, (uintptr_t)&it, (uintptr_t)b };
+    b[0] = 1;
+    assert(call(ask, 21, &r) == EPERM && b[0] == 1);
+    strcpy(ask->name, "Reported");
+    assert(!call(ask, 21, &r) && b[0] == 0);
+    open->path[0] = 0;
+    exits(ask), exits(none), exits(rep), exits(enf);
+}
+
 static void test_sysctls(void) {
     struct proc *u = mkproc("sysctl", 501), *r = mkproc("sysctl", 0);
     int e;
@@ -559,6 +641,7 @@ int main(void) {
     test_fork();
     test_long_name();
     test_budget();
+    test_bulk();
     test_sysctls();
     test_long_container();
     test_full_log();
