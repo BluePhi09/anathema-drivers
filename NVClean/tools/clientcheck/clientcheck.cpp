@@ -1051,6 +1051,7 @@ static void endlessDraw(int)
     CHECK(each[0] >= 900 && each[4] < 400);                     // ACCOUNT: the fourth is over three seconds
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
+static void onCard(void) { for (int i = 0; i < 2000 && __atomic_load_n(&model_endless, __ATOMIC_ACQUIRE); i++) usleep(1000); }       // the endless job has begun
 // The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
 // the program gets the card, until the program has had nine. The user's other programs and WindowServer go on all the time.
 static void endOne(Party ws)
@@ -1059,7 +1060,7 @@ static void endOne(Party ws)
     model_endless = 1;
     C = bad.c;
     CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
-    usleep(20000);
+    onCard();
     CHECK(turn(ws, 6000) < 1300);
     CHECK(!IOServiceClose(bad.c));
     usleep(20000);
@@ -1090,6 +1091,32 @@ static void strikesOut(int)
     CHECK(!opens(88, (task_t)2));
     test_uid = 501;
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c) && !IOServiceClose(spare.c));
+}
+// The same for a process that ends while its job is still on the card, before the card's own limit can end it: nine in a row are enough.
+// And one that ends in good order, its job done, pays nothing.
+static void quits(int)
+{
+    ruleArg();
+    bootArgs[0] = { "nvc_joblimit", 1500 };     // the second a program gets to end in is over first
+    Party ws = party(88, (task_t)8);
+    for (int i = 0; i < 12; i++) { Party p = party(501, (task_t)3); C = p.c; CHECK(!execN((uint32_t)p.ch, nullptr, 0, nullptr, 0, nullptr, 0) && !IOServiceClose(p.c)); }
+    CHECK(!opens(501, (task_t)3));
+    for (int i = 0; i < 9; i++) {
+        processAdd = 20 + i;
+        Party bad = party(501, (task_t)2);
+        model_endless = 1;
+        C = bad.c;
+        CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+        onCard();
+        C = ws.c;
+        CHECK(!execN((uint32_t)ws.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+        CHECK(!IOServiceClose(bad.c));
+        CHECK(turn(ws, 6000) < 6000);           // done, or the next endless job could be this one
+    }
+    processAdd = 40;
+    CHECK(opens(501, (task_t)2) == (int)kIOReturnNotPermitted);
+    CHECK(!opens(501, (task_t)3));
+    CHECK(turn(ws, 6000) < 6000 && !IOServiceClose(ws.c));
 }
 static void reserve(int)
 {
@@ -1482,7 +1509,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
