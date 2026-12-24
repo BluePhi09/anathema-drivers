@@ -36,7 +36,11 @@ struct CardCopy { int asked; };
 CardCopy *card_copy_create(uint32_t, uint32_t, uint32_t) { return (CardCopy *)kern_alloc(sizeof(CardCopy)); }
 void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
 bool card_copy_dead(const CardCopy *c) { return !c; }
-bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *, uint64_t, uint32_t, uint64_t, bool *) { return false; }
+static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
+static uint64_t cardSecond;
+static int flips, pictureOver;
+bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; memcpy(cardTo + to, md->bytes, md->length); return true; }
+void picture_over(void) { pictureOver++; }
 int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
 void card_twin_clear(CardCopy *c, const void *, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); }
 bool card_twin_is_set(CardCopy *c, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return true; }
@@ -56,9 +60,9 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     if (!e) pthread_detach(t);
     return e;
 }
-uint64_t nvc_display_second(void) { return 0; }
-int nvc_display_flip(int) { return -1; }
-int nvc_display_flip_pending(void) { return -1; }
+uint64_t nvc_display_second(void) { return cardSecond; }
+int nvc_display_flip(int) { flips++; return cardSecond ? 0 : -1; }
+int nvc_display_flip_pending(void) { return cardSecond ? 0 : -1; }
 }
 
 static std::atomic<bool> over;
@@ -101,6 +105,31 @@ int main()
     }
     over = true;
     for (pthread_t x : t) pthread_join(x, nullptr);
+
+    /* WindowServer's first frames are black: answered, but the picture from the start stays until one shows something */
+    static uint32_t two[2][128 * 128];
+    cardTo = (uint8_t *)two; cardSecond = sizeof two[0];
+    pictureOver = 0;
+    ScanPipe *p = scan_create(two, 128, 128, 512);
+    const int want[] = { 0, 0, 0, 1, 2 };       // flips after each frame; the fourth is lit, the fifth black again
+    for (int i = 0; i < 5; i++) {
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->length = sizeof two[0];
+        md->bytes = (uint8_t *)calloc(1, md->length);
+        if (i == 3) memset(md->bytes, 0x80, md->length);
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+        CHECK(p && scan_show(p, &f) == kIOReturnSuccess);
+        const uint64_t t0 = mk_now_ns();
+        while (scan_shown(p) != (uint64_t)i + 1 && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+        while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+        CHECK(scan_shown(p) == (uint64_t)i + 1 && flips == want[i]);
+        IOLockLock(p->lock); IOLockUnlock(p->lock);
+        if (i == 2) CHECK(!pictureOver && two[0][5000] == 0);
+        md->release();
+    }
+    scan_destroy(p);
+    CHECK(pictureOver == 1);
     if (!fails) puts("pipecheck: ok");
     return fails != 0;
 }
