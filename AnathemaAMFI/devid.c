@@ -872,7 +872,7 @@ static void ent_key(struct ents *s, const u8 *k, size_t n, int value_true) {
 }
 
 /* DER entitlements come in two layouts: today's, [APPLICATION 16] { INTEGER 1, dict } with every dict a [CONTEXT 16], and
- * the one codesign wrote from about mid-2020 to spring 2021, a dict alone with every dict a SET. Both hold SEQUENCE
+ * the one codesign wrote from mid-2020 on (Audacity had it until 2022), a dict alone with every dict a SET. Both hold SEQUENCE
  * { UTF8String key, value } in the dict. Genuine 27.3 reads and judges both, and refuses a blob that is neither (asked with 20
  * signatures, tests/mkdevid.py LAYOUTS). Gives the outermost dict, whose tag says which layout it is; *rest: how many
  * bytes follow it in its container */
@@ -909,9 +909,9 @@ static int ents_der(struct ents *s, const u8 *d, size_t n) {
 /* XML entitlements: the keys of the top-level <dict>, read by the same plist parser as the profile check (comments,
  * white space inside tags and character references in keys are what CoreFoundation reads too: a scan that missed
  * them let a key it could not see go unjudged) */
-static int xml_plist(struct ptree *t, const u8 *d, size_t n);
+static int xml_plist(struct ptree *t, const u8 *d, size_t n, int code);
 static int ents_xml(struct ents *s, struct ptree *t, const u8 *x, size_t n) {
-    int r = xml_plist(t, x, n), k;
+    int r = xml_plist(t, x, n, 1), k;
     if (r < 0 || t->v[r].type != PV_DICT) return -1;
     for (k = t->v[r].child; k >= 0; k = t->v[t->v[k].next].next) {
         int v = t->v[k].next;
@@ -973,6 +973,7 @@ static int pv_bytes(const struct ptree *t, int v, u8 *buf, const u8 **out, size_
 struct xp {
     const u8 *p, *end;
     struct ptree *t;
+    int code;
 };
 static int xws(u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 static const u8 *xfind(const u8 *p, const u8 *end, const char *s, size_t n) {
@@ -1109,7 +1110,7 @@ static int xval(struct xp *x, int depth) {
                     (c = pv_new(x->t, PV_STRING)) < 0)
                     return -1;
                 x->t->v[c].s = s, x->t->v[c].n = n;
-                if (pv_add(x->t, v, &last, c, 1)) return -1;
+                if (pv_add(x->t, v, &last, c, depth || !x->code)) return -1;
             }
             if ((c = xval(x, depth + 1)) < 0 || pv_add(x->t, v, &last, c, 0)) return -1;
         }
@@ -1143,8 +1144,10 @@ static int xval(struct xp *x, int depth) {
     return v;
 }
 /* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed */
-static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
-    struct xp x = {d, d + n, t}, root;
+/* code: these are a program's entitlements, whose outermost dict may name a key twice (KeePassXC 2.5 does; genuine 27.3
+ * runs such a program). Its readers here go through all entries and never look one up, so each is judged. */
+static int xml_plist(struct ptree *t, const u8 *d, size_t n, int code) {
+    struct xp x = {d, d + n, t, code}, root;
     const u8 *nm;
     size_t nl;
     int kind, v;
@@ -1399,7 +1402,7 @@ static int profile_eval(const struct anx_devid_profile *pf, const struct anx_roo
     *hard = *soft = 0;
     if (!pf->data) return ANX_PF_NONE;
     if ((s = profile_cms(pf->data, pf->len, roots, w, pf->now, &content, &cn))) return s;
-    if ((top = xml_plist(&w->prof, content, cn)) < 0 || w->prof.v[top].type != PV_DICT) return ANX_PF_PLIST;
+    if ((top = xml_plist(&w->prof, content, cn, 0)) < 0 || w->prof.v[top].type != PV_DICT) return ANX_PF_PLIST;
     ents = pv_get(&w->prof, top, "Entitlements");
     if (ents < 0 || w->prof.v[ents].type != PV_DICT || pv_get(&w->prof, ents, "com.apple.application-identifier") < 0)
         return ANX_PF_NO_APPID;
@@ -1433,7 +1436,7 @@ static int profile_eval(const struct anx_devid_profile *pf, const struct anx_roo
         (roots_of[0] = der_ents(&w->cder, x + 8, n - 8)) < 0)
         return ANX_PF_ENTITLEMENT;
     if ((x = sb_slot(sb, len, CSSLOT_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, &n)) &&
-        ((roots_of[1] = xml_plist(&w->cxml, x + 8, n - 8)) < 0 || w->cxml.v[roots_of[1]].type != PV_DICT))
+        ((roots_of[1] = xml_plist(&w->cxml, x + 8, n - 8, 1)) < 0 || w->cxml.v[roots_of[1]].type != PV_DICT))
         return ANX_PF_ENTITLEMENT;
     *hard = *soft = 1;
     for (pass = 0; pass < 2; pass++) {

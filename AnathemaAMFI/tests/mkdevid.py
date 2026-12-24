@@ -180,7 +180,7 @@ def der_val_old(v):
 
 
 def der_ents_old(keys):
-    """the layout codesign wrote from about mid-2020 to spring 2021: no version, every dict a SET"""
+    """the layout codesign wrote from mid-2020 on, until 2022 by some: no version, every dict a SET"""
     return der_val_old(dict(keys))
 
 
@@ -633,6 +633,7 @@ def main():
     # (asked with ad-hoc programs, 2026-12-24) but for e_old_tcc_xml_only: it runs that one, without the key
     o, claims = der_ents_old(unres), unres + [tcc]
     xml_slot, der_slot = lambda e: (5, blob(0xFADE7171, xml_ents(e))), lambda d: (7, blob(0xFADE7172, d))
+    xml_twice = lambda e, f: (5, blob(0xFADE7171, xml_ents(e).replace(b"</dict>\n</plist>", xml_ents(f).split(b"<dict>", 1)[1].strip())))
     ents_cases += [
         ("e_old_open", dict(empty_cms=True, ents=unres, der_raw=o), "OK", "-"),
         ("e_old_empty", dict(empty_cms=True, ents=unres, xml_raw=xml_ents([]), der_raw=der_ents_old([])), "OK", "-"),
@@ -648,6 +649,9 @@ def main():
         # both layouts in one signature: a Mac runs none of these; each blob is judged here
         ("e_both_layouts", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(o)]), "OK", "-"),
         ("e_both_layouts_tcc", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
+        # a key twice in the XML copy (KeePassXC 2.5): each entry is judged
+        ("e_xml_twice", dict(empty_cms=True, extra_slots=[xml_twice(unres, unres)]), "OK", "-"),
+        ("e_xml_twice_tcc", dict(empty_cms=True, extra_slots=[xml_twice([(tcc[0], False)], [tcc])]), "ENT_PLATFORM", tcc[0]),
         # one copy alone: XML (signatures before mid-2020), DER in either layout
         ("e_xml_alone", dict(empty_cms=True, extra_slots=[xml_slot(unres)]), "OK", "-"),
         ("e_xml_alone_tcc", dict(empty_cms=True, extra_slots=[xml_slot(claims)]), "ENT_PLATFORM", tcc[0]),
