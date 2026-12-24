@@ -242,6 +242,7 @@ private:
     void     startCPUs();
     void     publishNamespace();
     IOReturn resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector);
+    IOReturn routePCIInterrupt(void *bus, UInt32 device, UInt32 pin, UInt32 *vector);
 };
 
 // The PCI I/O port space, as AnathemaPCIRoot::ioDeviceMemory gives it to IOPCIFamily (see pci.cpp).
