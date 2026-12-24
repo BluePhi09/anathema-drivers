@@ -1039,6 +1039,7 @@ bool NVCleanGPUClient::growBinds(void)
 IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
 {
     uint64_t end = va + size;
+    IOReturn rc = kIOReturnSuccess;
     for (uint32_t i = 0; i < nbinds;) {
         Bind b = binds[i];
         uint64_t bend = b.va + b.size;
@@ -1059,7 +1060,17 @@ IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
         binds[i] = binds[--nbinds];
         Cost back = { whole.system + more.system, whole.video + more.video };
         for (uint32_t k = 0; k < 2; k++) {
-            if (!want[k] || nvc_accel_map(conn, b.bo->nv, part[k].boOffset, part[k].va, part[k].size, b.kind)) continue;
+            if (!want[k]) continue;
+            if (int e = nvc_accel_map(conn, b.bo->nv, part[k].boOffset, part[k].va, part[k].size, b.kind)) {
+                // The program still counts on this piece, and its next access to it ends its channel. So it has to hear of
+                // it; the rest of the range goes all the same. A program can bring this about as often as it likes.
+                static uint32_t told;
+                if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+                    mk_log("client: unmap: what is left of a mapping (0x%llx, %llu bytes) could not be mapped again (%d): lost",
+                           (unsigned long long)part[k].va, (unsigned long long)part[k].size, e);
+                if (!rc) rc = toIOReturn(e);
+                continue;
+            }
             Cost c = rangeCost(part[k].va, part[k].size, false);
             binds[nbinds++] = part[k];
             b.bo->binds++;
@@ -1068,7 +1079,7 @@ IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
         giveCost(account, back);
         if (!--b.bo->binds && b.bo->closed) boFree(conn, b.bo);
     }
-    return kIOReturnSuccess;
+    return rc;
 }
 
 IOReturn NVCleanGPUClient::bindOne(const agpu_vm_bind_op *op)

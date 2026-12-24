@@ -965,6 +965,30 @@ static void splits(int)
     CHECK(!boEnd(b) && !unbindAt(at, 1 << 20));       // the model: freed under a GPU mapping
     CHECK(!IOServiceClose(C));
 }
+// a hole in a binding, and the card's driver refuses to map what is left on one side: success only if both sides are still there
+static void lostPieces(int)
+{
+    const uint64_t at = 0x60000000, K4 = 4096, half = 512 << 10;
+    uint32_t *none, a, b, lost = 0, kept = 0;
+    openVm();
+    a = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &none); b = boNew(AGPU_BO_DOMAIN_VRAM, 1 << 20, &none);
+    CHECK(a && b);
+    const uint64_t vid = glimit_used(GL_VIDEO), sys = glimit_used(GL_SYSTEM);
+    for (int n = 0; n < 12; n++) {
+        CHECK(!bindAt(b, at, 1 << 20));
+        model_fail_op = n ? model_ops + n : 0;
+        const uint32_t rc = unbindAt(at + half, K4);
+        model_fail_op = 0;
+        const bool left = bindAt(a, at, K4) == (uint32_t)kIOReturnExclusiveAccess, right = bindAt(a, at + half + K4, K4) == (uint32_t)kIOReturnExclusiveAccess;
+        CHECK(left || right);
+        CHECK(!rc == (left && right));
+        if (left && right) kept++; else lost++;
+        CHECK(!unbindAt(at, 1 << 20));
+        CHECK(glimit_used(GL_VIDEO) == vid && glimit_used(GL_SYSTEM) == sys);
+    }
+    CHECK(lost && kept);
+    CHECK(!boEnd(a) && !boEnd(b) && !IOServiceClose(C));
+}
 // buffers mapped by one thread while another closes the connection
 static std::atomic<bool> stopMaps;
 static uint32_t closeMaps[32];
@@ -1716,7 +1740,7 @@ int main(int argc, char **argv)
     int maps_ = inChild(mappings, 0);
     int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
-        { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
+        { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
