@@ -76,6 +76,8 @@ enum {
 	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
+	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
+	                             * one that nothing has overtaken gets an empty frame sent behind it */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
 	kRadioSwitchMs = 5000,      /* as Linux polls it */
 	kNoTid = 16,                /* frames without a QoS field, beside the 16 TIDs */
@@ -211,6 +213,7 @@ public:
 	uint32_t txCpu = 0, fwdlCpu = 0, mcuCpu = 0;
 	uint16_t tokenFree[kTokens];
 	uint32_t tokenFreeN = 0;
+	enum : uint8_t { kFilling = 1, kGiven = 2 };    /* a frame is being written into it; the chip has it */
 	uint8_t tokenBusy[kTokens];
 	struct { uint64_t at; uint32_t nth; bool mgmt; } tokenSent[kTokens];    /* when, the how-many-eth frame, which queue */
 	uint32_t txNth = 0, txDoneNth[2] = {};  /* frames given to the chip; the latest one done on each queue */
@@ -316,6 +319,8 @@ public:
 	void logNoAnswer();
 	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
+	uint32_t takeBack(uint64_t now, uint64_t age);
+	void lostReports(uint32_t n);
 	bool pollRadioSwitch();
 	void park();
 	void stopDevice();
@@ -377,8 +382,11 @@ public:
 	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int removeGroupKey();
-	bool txDrained(uint32_t ms);
-	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	bool txDrained(uint32_t ms, bool mgmtToo);
+	int sendNull();
+	/* a full queue takes longer than a second at the lowest rates, and it is worth the wait while it gets shorter: the
+	 * alternative is to leave. An access point gives up on message 4 after about three seconds */
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(2500, false); }
 	int changePairwise(const uint8_t *key, uint32_t len);
 	void groupRekey();
 	const Bss *findBss(const WiFiJoinParams &p);
@@ -1574,7 +1582,7 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 			continue;                           /* says whose frames follow: there is one peer */
 		i++;
 		uint32_t t = MT_GET(MT_TX_FREE_MSDU_ID, info);
-		if (t < kTokens && tokenBusy[t]) {
+		if (t < kTokens && tokenBusy[t] == kGiven) {
 			uint32_t &done = txDoneNth[tokenSent[t].mgmt];
 			if ((int32_t)(tokenSent[t].nth - done) > 0)
 				done = tokenSent[t].nth;
@@ -1594,26 +1602,45 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 		client->wifiTxSpace();
 }
 
-/* the transmit watchdog, every second. The chip reports the frames of a queue as done in their order (they go to one
- * station), so a frame that later ones have overtaken is done too and only its report was lost: its buffer is free. When
- * nothing at all is reported any more, the chip hangs without saying so, and is started over as after an assert */
+/* The chip sends the frames of a queue in their order: they go to one station and have no QoS field, so there is no block
+ * ack that could let one be repeated behind later ones. A frame that a later one has overtaken, by AGE ms, is therefore
+ * done too, and only its report was lost: its buffer is free. How many there were; with txLock held */
+uint32_t Mt76Backend::takeBack(uint64_t now, uint64_t age)
+{
+	uint32_t lost = 0;
+	for (uint32_t t = 0; t < kTokens; t++) {
+		if (tokenBusy[t] != kGiven || now - tokenSent[t].at < age ||
+		    (int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) <= 0)
+			continue;
+		tokenBusy[t] = 0;
+		tokenFree[tokenFreeN++] = (uint16_t)t;
+		lost++;
+	}
+	return lost;
+}
+
+/* no spin lock held: this writes to the log, the first time */
+void Mt76Backend::lostReports(uint32_t n)
+{
+	if (n && !txLost)
+		LOG("%u sent frames were never reported done: their buffers are used again", n);
+	txLost += n;
+}
+
+/* the transmit watchdog, every second: frames whose report was lost. When nothing at all is reported any more, the chip
+ * hangs without saying so, and is started over as after an assert */
 void Mt76Backend::checkTx()
 {
-	uint32_t lost = 0, held = 0;
+	uint32_t held = 0;
 	bool wake = false;
 
 	IOSimpleLockLock(txLock);
 	/* read with the lock held: no frame can be younger than this, which would make its age enormous */
 	uint64_t now = nowMs(), oldest = now;
+	uint32_t lost = takeBack(now, kTxLostMs);
 	for (uint32_t t = 0; t < kTokens; t++) {
 		if (!tokenBusy[t])
 			continue;
-		if (now - tokenSent[t].at > kTxLostMs && (int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) > 0) {
-			tokenBusy[t] = 0;
-			tokenFree[tokenFreeN++] = (uint16_t)t;
-			lost++;
-			continue;
-		}
 		held++;
 		if (tokenSent[t].at < oldest)
 			oldest = tokenSent[t].at;
@@ -1625,11 +1652,7 @@ void Mt76Backend::checkTx()
 	/* a few frames, not one: a lost report on an idle link is no reason to start over */
 	bool stuck = held >= 4 && now - oldest > kTxStuckMs && now - txDoneAt > kTxStuckMs;
 	IOSimpleLockUnlock(txLock);
-	if (lost) {
-		if (!txLost)
-			LOG("%u sent frames were never reported done: their buffers are used again", lost);
-		txLost += lost;
-	}
+	lostReports(lost);
 	if (wake)
 		client->wifiTxSpace();
 	if (stuck && up) {
@@ -2092,9 +2115,8 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 		return kWiFiErrBusy;
 	}
 	uint32_t t = tokenFree[--tokenFreeN];
-	tokenBusy[t] = 1;
+	tokenBusy[t] = kFilling;
 	tokenSent[t].at = nowMs();
-	tokenSent[t].nth = ++txNth;
 	tokenSent[t].mgmt = kind == TX_MGMT;
 	uint16_t seq = (uint16_t)((txSeq++ & 0xfff) << 4);
 	IOSimpleLockUnlock(txLock);
@@ -2133,6 +2155,10 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	txp->ptr[0].len0 = (uint16_t)(len | MT_TXD_LEN_LAST);
 
 	IOSimpleLockLock(txLock);
+	/* its number says its place on the ring: two threads may come here in another order than above */
+	tokenSent[t].nth = ++txNth;
+	tokenSent[t].at = nowMs();
+	tokenBusy[t] = kGiven;
 	MtDesc *d = (MtDesc *)txDesc.va + txCpu;
 	d->buf0 = pa;
 	d->buf1 = 0;
@@ -2205,6 +2231,15 @@ int Mt76Backend::sendEapol(const uint8_t *eapol, size_t len)
 		buf[1] |= 0x40;
 	/* at the lowest rate, as the 4-way handshake decides the join; protected once a pairwise key is installed */
 	return sendFrame(buf, o + (uint32_t)len, 24, TX_EAPOL, keysSet, kApWcid);
+}
+
+/* a data frame without data, to the access point (never encrypted): behind the others on the data ring */
+int Mt76Backend::sendNull()
+{
+	uint8_t buf[30];
+	dataHeader(buf, cur.r.bssid, mac, cur.r.bssid);
+	buf[0] = 0x48;
+	return sendFrame(buf, 24, 24, TX_EAPOL, false, kApWcid);
 }
 
 int Mt76Backend::sendMgmt(uint8_t fc0, const uint8_t *body, uint32_t len)
@@ -2900,7 +2935,7 @@ void Mt76Backend::doDisconnect(uint16_t reason, bool sendDeauth)
 void Mt76Backend::leave()
 {
 	/* no frame may outlive the key it is to be sent under: a card that keeps some starts anew, which empties it */
-	if (dmaOn && !txDrained(1000)) {
+	if (dmaOn && !txDrained(1000, true)) {
 		LOG("frames left in the card on leaving");
 		bssSet = staAdded = false;
 		if (up)                         /* else powerOff() is about to stop it */
@@ -2921,15 +2956,33 @@ void Mt76Backend::leave()
 
 /* ---- the control thread ------------------------------------------------------------------------------------------ */
 
-/* the card has sent, or given up on, every frame it was given */
-bool Mt76Backend::txDrained(uint32_t ms)
+/* the card has sent, or given up on, every data frame it was given; a second without a report is the end of the wait, MS
+ * in all. MGMTTOO: wait for the management frames as well, but they carry no key, so one that is never reported decides
+ * nothing. Nothing new comes while this waits, and checkTx() can't run, so a frame whose report was lost has to be found
+ * here. Once the chip has been quiet: one that a later frame has overtaken is done; for the last one a frame without data
+ * is sent to overtake it. What no report speaks for stays: then this says no, for the frame may still be in the card */
+bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 {
-	for (uint32_t i = 0;; i += 2) {
+	uint64_t start = nowMs(), nullAt = 0;
+	unsigned nulls = 0;
+	for (;;) {
+		uint32_t mgmt = 0, data = 0;
 		IOSimpleLockLock(txLock);
-		bool idle = tokenFreeN == kTokens;
+		uint64_t now = nowMs(), still = now - (txDoneAt > start ? txDoneAt : start);
+		uint32_t lost = still >= kTxQuietMs ? takeBack(now, kTxQuietMs) : 0;
+		for (uint32_t t = 0; t < kTokens; t++)
+			if (tokenBusy[t])
+				(tokenSent[t].mgmt ? mgmt : data)++;
 		IOSimpleLockUnlock(txLock);
-		if (idle || i >= ms)
-			return idle;
+		lostReports(lost);
+		if (!data && (!mgmt || !mgmtToo || still >= kTxQuietMs))
+			return true;
+		if (still >= 1000 || now - start >= ms)
+			return !data;
+		if (data && staAdded && still >= kTxQuietMs && now - nullAt >= kTxQuietMs && nulls < 5 && sendNull() == kWiFiOK) {
+			nulls++;
+			nullAt = now;
+		}
 		IOSleep(2);
 	}
 }

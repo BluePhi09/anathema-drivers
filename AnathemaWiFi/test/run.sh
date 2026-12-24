@@ -74,3 +74,10 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
 OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh
+# the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt76/{mt76_fw,mt76_air}.c; do
+	clang $CF -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
+OBJS=$O INC=$t/rekey bash test/mutants_lost.sh

@@ -63,6 +63,7 @@ static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { re
 /* ---- locks ---- */
 struct IOLock { int held; };
 struct IOSimpleLock { int held; };
+typedef int IOInterruptState;
 static inline IOLock *IOLockAlloc() { return new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
 static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
