@@ -150,6 +150,8 @@ int xkpi_s_##fn(struct amdgpu_device *adev)		\
 	r = fn(adev);					\
 	if (r != 0 && xkpi_steps_on())			\
 		printf("AnathemaRadeon: step %s returned %d\n", step, r); \
+	if (r != 0)					\
+		xkpi_step_failed(step);			\
 	return (r);					\
 }
 
@@ -257,10 +259,10 @@ enter(struct amdgpu_ip_block *b, const char *what)
 	char name[24];
 
 	snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
+	if (strcmp(name, "psp-hw") == 0 && xkpi_steps_on())
+		list_firmware(b->adev);		/* before the step: radeonstop=psp-hw shows it too */
 	xkpi_step(name);
 	lines = cut = 0;
-	if (strcmp(name, "psp-hw") == 0 && xkpi_steps_on())
-		list_firmware(b->adev);
 	return (real[b - b->adev->ip_blocks]);
 }
 
@@ -269,6 +271,8 @@ extern int xkpi_keep_pages;	/* lkpi/lx_page.c */
 static int
 leave(struct amdgpu_ip_block *b, const char *what, int r)
 {
+	char name[24];
+
 	if (xkpi_steps_on())
 		printf("AnathemaRadeon: %s-%s done: %d\n", short_name(b->version->type), what, r);
 	/* a failed init unwinds with buffers still mapped: Linux frees their pages anyway, XNU panics on that */
@@ -276,6 +280,8 @@ leave(struct amdgpu_ip_block *b, const char *what, int r)
 		xkpi_keep_pages = 1;
 		printf("AnathemaRadeon: a step failed; page allocations are not freed from here on\n");
 		dump_state(b->adev);	/* the first failure only: the unwinding would repeat it */
+		snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
+		xkpi_step_failed(name);
 	}
 	if (r == 0 && !refuse_gc && b->version->type == AMD_IP_BLOCK_TYPE_SMC && strcmp(what, "hw") == 0)
 		gc_up = 1;

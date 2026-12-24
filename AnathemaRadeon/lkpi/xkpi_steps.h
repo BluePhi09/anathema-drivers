@@ -8,4 +8,5 @@ int xkpi_steps_on(void);
 int xkpi_step_known(const char *name);
 int xkpi_step_stops(const char *name);
 void xkpi_step(const char *name);	/* logs, and does not return at the stop point */
+void xkpi_step_failed(const char *name);	/* does not return when radeonstop= is given */
 #endif
