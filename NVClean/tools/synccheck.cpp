@@ -1,6 +1,7 @@
 /*
  * synccheck.cpp: host test of the GPU user client's sync module (src/kext/gpusync.cpp), built by build.sh with the
- * stand-ins in tools/synccheck/ for the few IOKit calls it makes (one thread: a wakeup is counted, a sleep times out).
+ * stand-ins in tools/synccheck/ for the few IOKit calls it makes (one thread: a wakeup is counted, a sleep times out
+ * or, in wakes(), lets "another thread" do one thing and must be woken by it).
  *
  * The rule tested throughout: whenever a point becomes reached, sleeping waiters are woken. The first case is the bug
  * AnathemaNouveau found: binding a point to a sequence number that had already completed signalled it without a wakeup.
@@ -10,7 +11,9 @@
 #include <stdio.h>
 #include "../src/kext/gpusync.h"
 
-int synccheck_wakeups, synccheck_sleeps;
+int synccheck_wakeups, synccheck_sleeps, synccheck_overslept;
+void (*synccheck_other)(void);
+void *synccheck_event;
 extern "C" void mk_random(void *buf, size_t n)       /* never the same twice: gsync_export tries again until a token is new */
 {
     static uint64_t x = 1;
@@ -25,9 +28,45 @@ static void countFreed(void *) { freedCount++; }
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "synccheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
 
+/* whoever sleeps is woken by everything that can end its wait, each place by itself */
+static GSync *wa, *wb;
+static GFenceCtx *wf;
+static volatile bool wClosing;
+static bool woken(uint32_t flags, uint64_t point, void (*other)(void), IOReturn want)
+{
+    GSyncWaitPoint p = { wa, point };
+    synccheck_overslept = 0; synccheck_other = other;
+    const IOReturn rc = gsync_wait(&p, 1, flags, UINT64_MAX, nullptr, &wClosing);
+    return rc == want && !synccheck_overslept && !synccheck_other;
+}
+static bool wokenFence(uint64_t seq, void (*other)(void), IOReturn want)
+{
+    synccheck_overslept = 0; synccheck_other = other;
+    return gsync_fence_wait(wf, seq, UINT64_MAX) == want && !synccheck_overslept && !synccheck_other;
+}
+static void wakes(void)
+{
+    wa = gsync_create(0); wb = gsync_create(0); wf = gsync_fence_ctx_create();
+    CHECK(woken(0, 1, [] { gsync_signal(wa, 1); }, kIOReturnSuccess));
+    CHECK(gsync_transfer(wa, 2, wb, 1) == kIOReturnSuccess);
+    CHECK(woken(0, 2, [] { gsync_signal(wb, 1); }, kIOReturnSuccess));
+    CHECK(woken(0, 3, [] { gsync_transfer(wa, 3, wb, 1); }, kIOReturnSuccess));         /* from a point reached before */
+    CHECK(woken(GSYNC_WAIT_SUBMITTED, 4, [] { gsync_note_submitted(wa, 4); }, kIOReturnSuccess));
+    CHECK(woken(GSYNC_WAIT_SUBMITTED, 5, [] { gsync_bind(wa, 5, wf, 1); }, kIOReturnSuccess));
+    CHECK(woken(0, 5, [] { gsync_fence_complete(wf, 1); }, kIOReturnSuccess));
+    CHECK(woken(0, 6, [] { gsync_bind(wa, 6, wf, 1); }, kIOReturnSuccess));             /* to a job that is done */
+    CHECK(wokenFence(2, [] { gsync_fence_complete(wf, 2); }, kIOReturnSuccess));
+    CHECK(gsync_bind(wa, 7, wf, 3));
+    CHECK(wokenFence(9, [] { gsync_fence_lost(wf); }, kIOReturnAborted));
+    CHECK(gsync_value(wa) == 7);
+    CHECK(woken(0, 99, [] { wClosing = true; gsync_kick(); }, kIOReturnNotAttached));   /* the connection closes */
+    wClosing = false;
+    gsync_fence_ctx_destroy(wf); gsync_unref(wa); gsync_unref(wb); settle();
+}
 int main()
 {
     CHECK(gsync_init());
+    wakes();
     GSync *s = gsync_create(0), *t = gsync_create(0);
     GFenceCtx *c = gsync_fence_ctx_create();
 
