@@ -60,6 +60,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "axen_hw.h"
+#include "../shared/anx_off.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaAXEN: " fmt "\n", ##__VA_ARGS__)
 
@@ -95,6 +96,10 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the adapter is gone: IOKit calls stop() only once nobody holds the interface open any more
+        if (provider == intf && intfOpen) { intf->close(this); intfOpen = false; }
+        return IOEthernetController::didTerminate(provider, options, defer);
+    }
 
     bool createWorkLoop() override;
     IOWorkLoop *getWorkLoop() const override;
@@ -608,6 +613,7 @@ IOWorkLoop *AnathemaAXEN::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaAXEN::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaAXEN::start(IOService *provider) {
+    if (anxOff("axen")) return false;
     intf = OSDynamicCast(IOUSBHostInterface, provider);
     if (!intf) return false;
     intf->retain();     /* released in free() */

@@ -3,6 +3,7 @@
 
 usage: fw_blob.py --names            the firmware files the backend can use, one per line
        fw_blob.py OUT.c FILE...      writes anx_iwl_fw_images[] (fw.h) with each FILE (.ucode, or .ucode.zst)
+       fw_blob.py OUT.c              an empty table: the kext reads its firmware from the disk (shared/fw_file.h)
 
 The backend picks the image whose name matches the file iwlwifi would load for the chip (iwl_devices.c), so a
 kext carries every file for the chips it should drive. Each blob is one string literal: compilers take that far
@@ -48,7 +49,7 @@ def main():
     if sys.argv[1:] == ["--names"]:
         print("\n".join(NAMES))
         return
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     out, files = sys.argv[1], sys.argv[2:]
     seen = set()
@@ -70,7 +71,7 @@ def main():
             f.write(";\n")
             entries.append('\t{ "%s", fw%d, %d },\n' % (name, i, len(d)))
             print("embedded %s (%d bytes)" % (name, len(d)), file=sys.stderr)
-        f.write("const struct anx_iwl_fw_image anx_iwl_fw_images[] = {\n%s};\n" % "".join(entries))
+        f.write("const struct anx_iwl_fw_image anx_iwl_fw_images[] = {\n%s};\n" % ("".join(entries) or "\t{ 0, 0, 0 },\n"))
         f.write("const unsigned int anx_iwl_fw_count = %d;\n" % len(entries))
 
 
