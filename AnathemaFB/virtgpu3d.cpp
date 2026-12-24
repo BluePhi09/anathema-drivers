@@ -2204,7 +2204,7 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 	return rc;
 }
 
-// ANVGPU_METAL_CPU: the Metal layer's gate (tools/m27/metal/runtime/gate.m) found that Venus forwards the host's CPU
+// ANVGPU_METAL_CPU: for Metal layers from before AnathemaGA had a switch of its own (AnathemaAccel/metal_switch.h). The Metal layer's gate (tools/m27/metal/runtime/gate.m) found that Venus forwards the host's CPU
 // (lavapipe), which nothing here can see. AnathemaGA offers Metal and display pipes by default on this 3D side
 // (AnathemaAccel/metal_policy.h); a WindowServer that is then turned away by the gate, with pipes present, never draws
 // (seen: 14 restarts, black screen). So they go off for the rest of the boot: the PCI device is marked (AnathemaGA and

@@ -28,6 +28,9 @@ int main()
 	assert(anaPipeOpenLooksForLayer(4, true, false));
 	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
 	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
+	// the switch: root and WindowServer only; a driver is given up after three WindowServers
+	assert(anaMetalSwitchAllowed(0) && anaMetalSwitchAllowed(88) && !anaMetalSwitchAllowed(501));
+	assert(!anaMetalGivenUp(0) && !anaMetalGivenUp(2) && anaMetalGivenUp(3));
 	puts("metal policy: ok");
 	return 0;
 }

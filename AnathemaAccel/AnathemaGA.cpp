@@ -17,6 +17,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <sys/kauth.h>
 #include "RuntimeVT.h"
 #include "metal_policy.h"
 #include "AnaScanout.h"
@@ -154,17 +155,17 @@ typedef bool (*start_fn)(void *, IOService *);
 
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
-// Until the Metal layer finds that the Vulkan device behind this GPU is the host's CPU (lavapipe through Venus), which
-// the kernel cannot see, or the first pipe client finds no Metal layer installed (metalOffWithoutLayer, AnathemaGA
-// marks the same itself): then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
-// the PCI device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on
-// it is as with anametal=0: WindowServer composites in software from its next start.
+// Until the first pipe client finds no Metal layer installed (metalOffWithoutLayer), or the layer's gate in WindowServer
+// finds that it can't draw: no driver may be used, none works, or the Vulkan device is the host's CPU, none of which the
+// kernel can see. The gate says so here (ga_setProperties, whatever the display's driver is). metalOffNow marks the PCI
+// device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on it is as
+// with anametal=0: WindowServer composites in software from its next start.
 static bool metalTurnedOff(AnathemaGA *ga)
 {
 	if (!ga) return false;
 	if (!ga->st.metalOff && ga->st.pci && ga->st.pci->getProperty("AnathemaMetalOff")) {
 		ga->st.metalOff = true;
-		IOLog("anathema-ga: Metal and display pipes off from now on: no Metal layer or no hardware Vulkan device\n");
+		IOLog("anathema-ga: Metal and display pipes off from now on: the Metal layer can't draw here\n");
 	}
 	return ga->st.metalOff;
 }
@@ -490,9 +491,53 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 	IOLog("anathema-ga: newDisplayPipe -> %p\n", pipe);
 	return (uintptr_t)pipe;
 }
-// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): Metal and pipes off for the boot, marked as the
-// gate's CPU turn-off marks them (AnathemaVirtGPU ANVGPU_METAL_CPU), so AnathemaFB, the AGDC service and a later
+// Metal and pipes off for the rest of the boot. The mark is on the PCI device, so AnathemaFB, the AGDC service and a later
 // WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
+static void metalOffNow(AnathemaGA *ga)
+{
+	if (IOService *pci = ga->st.pci) {
+		pci->setProperty("AnathemaMetalOff", true);
+		pci->setProperty("AnathemaMetal", false);
+	}
+	ga->st.metalOff = true;
+	IOService *svc = (IOService *)ga;
+	svc->removeProperty("MetalPluginName");
+	svc->removeProperty("MetalPluginClassName");
+	svc->removeProperty("IOAccelDisplayPipeCapabilities");
+}
+
+// What the Metal layer's gate (tools/m27/metal/runtime/gate.m) says from WindowServer, for every kind of display:
+//   kAnaMetalOffKey: true    no Metal here for the rest of the boot
+//   kAnaMetalTriesKey: n     WindowServers in a row that died soon after they took a Metal device
+// Only root and WindowServer's user may, and only these two; everything else is the family's.
+typedef IOReturn (*ga_setprops_fn)(void *, OSObject *);
+static int setPropertiesSlot()
+{
+	union { IOReturn (IORegistryEntry::*f)(OSObject *); uintptr_t p; } u;
+	u.f = &IORegistryEntry::setProperties;       // a virtual function's member pointer is 1 + its offset in the table
+	return (u.p & 1) ? (int)((u.p - 1) / sizeof(void *)) : -1;
+}
+static uintptr_t ga_setProperties(void *self, uintptr_t properties, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	AnathemaGA *ga = (AnathemaGA *)self;
+	OSDictionary *d = OSDynamicCast(OSDictionary, (OSObject *)properties);
+	OSObject *off = d ? d->getObject(kAnaMetalOffKey) : nullptr;
+	OSNumber *tries = d ? OSDynamicCast(OSNumber, d->getObject(kAnaMetalTriesKey)) : nullptr;
+	if (!off && !tries)
+		return ((ga_setprops_fn)gaVT.family[2 + setPropertiesSlot()])(self, (OSObject *)properties);
+	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (!anaMetalSwitchAllowed(uid)) return kIOReturnNotPrivileged;
+	if (tries) ((IOService *)self)->setProperty(kAnaMetalTriesKey, tries->unsigned32BitValue(), 32);
+	if (off == kOSBooleanTrue && !metalTurnedOff(ga)) {
+		metalOffNow(ga);
+		OSString *why = OSDynamicCast(OSString, d->getObject(kAnaMetalOffWhyKey));
+		if (why) ((IOService *)self)->setProperty(kAnaMetalOffWhyKey, why);
+		IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why ? why->getCStringNoCopy() : "the Metal layer can't draw");
+	}
+	return kIOReturnSuccess;
+}
+
+// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): off for the boot.
 static void metalOffWithoutLayer(AnathemaGA *ga)
 {
 	vfs_context_t ctx = vfs_context_create(nullptr);
@@ -504,14 +549,7 @@ static void metalOffWithoutLayer(AnathemaGA *ga)
 		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
 		return;
 	}
-	if (IOService *pci = ga->st.pci) {
-		if (!pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOff", true);
-		pci->setProperty("AnathemaMetal", false);
-	}
-	IOService *svc = (IOService *)ga;
-	svc->removeProperty("MetalPluginName");
-	svc->removeProperty("MetalPluginClassName");
-	svc->removeProperty("IOAccelDisplayPipeCapabilities");
+	metalOffNow(ga);
 	IOLog("anathema-ga: no Metal layer installed (%s: errno %d): Metal and display pipes off for this boot, "
 	      "WindowServer composites in software\n", kAnaMetalLayerPath, err);
 }
@@ -591,8 +629,8 @@ ANA_STUB(ga_newVidMemory, "newVidMemory", 0)
 void AnathemaGA::installVT()
 {
 	bzero(&st, sizeof st);
-	static const int slots[] = {239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
-	static void *const fns[] = {(void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
+	const int slots[] = {setPropertiesSlot(), 239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
+	static void *const fns[] = {(void *)ga_setProperties, (void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
 		(void *)ga_newTask, (void *)ga_populateAccelConfig, (void *)ga_configureDevice, (void *)ga_teardownDevice,
 		(void *)ga_newTask, (void *)ga_new<AnaDisplayMachine>, (void *)ga_newGLContext, (void *)ga_newCLContext,
 		(void *)ga_new<AnaSurface>, (void *)ga_new2DContext, (void *)ga_newVideoContext, (void *)ga_new<AnaSysMemory>,
