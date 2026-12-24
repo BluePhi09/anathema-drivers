@@ -1836,7 +1836,9 @@ qwx_pci_power_down(struct qwx_softc *sc)
 
 	qwx_pci_force_wake(sc);
 
-	qwx_mhi_stop_channels(psc);
+	/* (nobody answers after a crash) */
+	if (!(qwx_pci_read(sc, MHI_STATUS) & MHI_STATUS_SYSERR_MASK))
+		qwx_mhi_stop_channels(psc);
 	qwx_mhi_flush_mhi_event_rings(psc);
 
 	/*

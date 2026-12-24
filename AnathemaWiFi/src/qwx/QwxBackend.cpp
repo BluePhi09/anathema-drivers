@@ -48,7 +48,7 @@ using namespace anxwifi;
 namespace {
 
 enum {
-	kMaxScan = 48,            /* scan results kept */
+	kMaxScan = 128,           /* scan results kept */
 	kMaxIes = 2048,           /* elements kept of each: a whole frame's */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
@@ -255,6 +255,9 @@ public:
 	int doScan(const WiFiScanRequest &q);
 	int scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n);
 	volatile bool scanStop = false;
+	WiFiScanRequest wanted = {};                            /* the network last scanned for by name: kept in the list */
+	uint32_t scansShown = 0;
+	int slotFor(const WiFiScanResult &r) const;
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
@@ -924,12 +927,10 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			return;                             /* 6 GHz: not joined, so not shown */
 		r.band = r.channel <= 14 ? kWiFiBand2GHz : kWiFiBand5GHz;
 		r.security = parseSecurity(ies, n, r.capability);
-		int slot = 0;
-		uint64_t oldest = ~0ull;
-		for (int i = 0; i < kMaxScan; i++) {
-			if (bss[i].valid && !memcmp(bss[i].r.bssid, r.bssid, 6)) { slot = i; break; }
-			uint64_t at = bss[i].valid ? bss[i].seenAt : 0;
-			if (at < oldest) { slot = i; oldest = at; }
+		int slot = slotFor(r);
+		if (slot < 0) {
+			client->wifiScanResult((r.ies = ies, r.iesLen = (uint16_t)n, r));
+			return;
 		}
 		Bss &b = bss[slot];
 		b.valid = false;
@@ -972,6 +973,30 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			apSays(e, sizeof e, cur.r.capability);
 		}
 	}
+}
+
+/* Where a network goes in the list. In a full one (a crowded building) an entry not heard for half a minute makes room, or
+ * the weakest; but never the network we are with, nor the one asked for by name, or it could not be joined. -1: this one is
+ * the weakest. */
+int QwxBackend::slotFor(const WiFiScanResult &r) const
+{
+	int slot = -1, least = 1000;
+	uint64_t now = nowMs();
+	auto kept = [&](const WiFiScanResult &x) {
+		return (wanted.ssidLen && x.ssidLen == wanted.ssidLen && !memcmp(x.ssid, wanted.ssid, x.ssidLen)) ||
+		    (linkState != kLinkDown && !memcmp(x.bssid, cur.r.bssid, 6));
+	};
+	for (int i = 0; i < kMaxScan; i++) {
+		if (!bss[i].valid) {
+			if (least > -1000) { slot = i; least = -1000; }
+			continue;
+		}
+		if (!memcmp(bss[i].r.bssid, r.bssid, 6))
+			return i;
+		int worth = kept(bss[i].r) ? 500 : now - bss[i].seenAt > 30000 ? -500 : bss[i].r.rssi;
+		if (worth < least) { slot = i; least = worth; }
+	}
+	return least < (kept(r) ? 400 : r.rssi) || least <= -500 ? slot : -1;
 }
 
 /* a beacon, probe response or announcement of the AP we are with: what it wants of its stations may have changed */
@@ -1325,6 +1350,9 @@ int QwxBackend::doScan(const WiFiScanRequest &q)
 	if (r)
 		return r;
 	scanStop = false;
+	if (q.ssidLen)
+		wanted = q;
+	uint64_t from = nowMs();
 	for (int band = 0; band < 2 && r == kWiFiOK && up && !scanStop; band++) {
 		uint8_t chans[kWiFiMaxScanChannels];
 		int n = 0;
@@ -1341,6 +1369,18 @@ int QwxBackend::doScan(const WiFiScanRequest &q)
 		unlock();
 		if (n)                                  /* (none: only channels that are not allowed here) */
 			r = scanBand(q, chans, n);
+	}
+	if (scansShown < 12) {                          /* (for a tester's report: only the numbers) */
+		int n[2] = {}, best[2] = { -128, -128 };
+		for (int i = 0; i < kMaxScan; i++)
+			if (bss[i].valid && bss[i].seenAt >= from) {
+				int b = bss[i].r.band == kWiFiBand5GHz;
+				n[b]++;
+				if (bss[i].r.rssi > best[b])
+					best[b] = bss[i].r.rssi;
+			}
+		scansShown++;
+		LOG("scan (%d): %d networks on 2.4 GHz, strongest %d dBm, %d on 5 GHz, strongest %d dBm", r, n[0], best[0], n[1], best[1]);
 	}
 	return r;
 }

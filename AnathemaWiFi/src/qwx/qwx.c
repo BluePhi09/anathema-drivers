@@ -335,7 +335,7 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 	qwx_peer_frags_flush(sc, peer);
 
 	if (k->k_flags & IEEE80211_KEY_GROUP) {
-		flags |= WMI_KEY_GROUP | WMI_KEY_TX_USAGE;
+		flags |= WMI_KEY_GROUP;	/* (as ath11k: a station doesn't send with it) */
 		peer->sec_type_grp = qwx_dp_tx_get_encrypt_type(k->k_cipher);
 	} else {
 		flags |= WMI_KEY_PAIRWISE;
@@ -418,6 +418,7 @@ qwx_clear_hwkeys(struct qwx_softc *sc, struct ath11k_peer *peer)
 
 	for (k_id = 0; k_id <= WMI_MAX_KEY_INDEX; k_id++) {
 		arg.key_idx = k_id;
+		arg.key_flags = k_id ? WMI_KEY_GROUP : WMI_KEY_PAIRWISE;
 
 		sc->install_key_done = 0;
 		ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
@@ -22702,9 +22703,9 @@ qwx_reg_update_chan_list(struct qwx_softc *sc, uint8_t pdev_id)
 		ch->antennamax = channel->ic_antgain * 2;
 
 		if (IEEE80211_IS_CHAN_A(channel))
-			ch->phy_mode = MODE_11NA_HT20;
+			ch->phy_mode = MODE_11A;	/* (as ath11k) */
 		else
-			ch->phy_mode = MODE_11NG_HT20;
+			ch->phy_mode = MODE_11G;
 #ifdef notyet
 		if (channel->band == NL80211_BAND_6GHZ &&
 		    cfg80211_channel_is_psc(channel))
