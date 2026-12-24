@@ -192,7 +192,7 @@ def der_shapes():
            ("long_length", b"\x31\x83\x00\x00" + S(p(a + b"a", one))[1:]), ("indefinite", b"\x31\x80" + p(a + b"a", one) + b"\0\0"),
            ("key_not_utf8string", top(tlv(0x30, tlv(0x16, a + b"a") + t))), ("empty_key", top(p(b"", t))), ("nul_in_key", top(p(a + b"a\0x", t))),
            ("nul_in_string", val(s(b"a\0b"))), ("data", val(tlv(4, b"abc"))), ("date", val(tlv(0x18, b"20200101000000Z"))), ("null", val(tlv(5, b""))),
-           ("printable", val(tlv(0x13, b"x"))), ("int_9_bytes", val(tlv(2, b"\1" * 9))), ("int_long", val(tlv(2, b"\0\1"))), ("bool_2_bytes", val(tlv(1, b"\xff\xff"))),
+           ("printable", val(tlv(0x13, b"x"))), ("int_9_bytes", val(tlv(2, b"\1" * 9))), ("int_long", val(tlv(2, b"\0\1"))), ("bool_2_bytes", val(tlv(1, b"\xff\xff"))), ("bool_empty", val(tlv(1, b""))),
            ("array_mixed", val(tlv(0x30, t + s(b"a")))), ("array_cut", val(tlv(0x30, b"\x0c\x05ab"))), ("old_dict_in_new", val(S(p(b"a", t)))),
            ("old_dict_in_array", val(tlv(0x30, S(p(b"a", t))))), ("new_dict_in_old", S(p(a + b"x", N(p(b"a", one))))), ("deep_12", val(deep(12, N))),
            ("deep_12_old", S(p(a + b"x", deep(12, S)))), ("empty_blob", b"")]
@@ -336,6 +336,9 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
                              ("com.apple.security.application-groups", [TEAM + ".group"])]),
         "p_platform": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.private.tcc.allow", ["x"])]),
         "p_xml_extra": dict(ents=[("com.apple.application-identifier", ff_id)], xml_extra=[("com.example.custom", True)]),
+        # the key once more, with a value the profile does not allow, behind the one it allows: every entry is judged
+        "p_custom_twice": dict(ents=[("com.apple.application-identifier", ff_id), ("com.example.custom", True)],
+                               xml_extra=[("com.example.custom", False)]),
         "p_amp": dict(ents=[("com.apple.application-identifier", TEAM + ".a&b<c")]),
     }
     profs = {
@@ -415,6 +418,7 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
         ("platform_key_never", "p_platform", "platform_listed", now, None, "ENT_PLATFORM", 1, "NOT_ASKED", 0, "com.apple.private.tcc.allow"),
         ("xml_only_key_checked", "p_xml_extra", "good", now, None, "OK", 0, "OK", S | K | R | V, None),
         ("xml_only_key_unallowed", "p_xml_extra", "amp", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
+        ("xml_key_twice_second_unallowed", "p_custom_twice", "good", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
         ("entity_decoded", "p_amp", "amp", now, None, "OK", 0, "OK", S | K | V, None),
     ]
     with open(os.path.join(OUT, "profiles.txt"), "w") as f:

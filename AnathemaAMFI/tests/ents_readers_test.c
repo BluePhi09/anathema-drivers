@@ -67,6 +67,13 @@ int main(void)
 		{TOP O "<array ><dict\n>" YES "</dict></array>" END, RUNS},
 		{TOP O "<dict><!--> </dict> -->" YES "</dict>" END, RUNS},
 		{"\xef\xbb\xbf<dict>" O "<true/></dict>", RUNS | OPEN_HELD},
+		/* a key twice (KeePassXC 2.5): the kernel's questions get the first entry, at exec every entry is judged */
+		{TOP O "<true/>" O "<false/>" END, RUNS | OPEN_HELD},
+		{TOP O "<false/>" O "<true/>" END, RUNS},
+		{TOP O "<string>a</string>" O "<string>b</string>" END, RUNS | OPEN_HELD},
+		{TOP O "<string>b</string>" O "<string>a</string>" END, RUNS},
+		{TOP YES "<key>" CLAIM "</key><false/>" END, HELD},
+		{TOP O "<true/>" YES O "<false/>" END, HELD | OPEN_HELD},
 		/* never written by codesign: refused */
 		{TOP O "<dict a=\"\">" YES "</dict>" END, 0},
 		{TOP O "<dict ID=\"1\"/>" END, 0},

@@ -970,7 +970,7 @@ static int ents_der(struct ents *s, const u8 *d, size_t n) {
     for (q = dict.v; q < END(dict);) {
         if (rd_tag(&q, END(dict), &kv, 0x30)) return -1;
         r = kv.v;
-        if (rd_tag(&r, END(kv), &k, 0x0c) || rd(&r, END(kv), &v)) return -1;
+        if (rd_tag(&r, END(kv), &k, 0x0c) || rd(&r, END(kv), &v) || (v.tag == 0x01 && v.len != 1)) return -1;
         ent_key(s, k.v, k.len, v.tag == 0x01 && v.v[0] != 0);
     }
     return 0;
