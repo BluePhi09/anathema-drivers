@@ -18,6 +18,7 @@ int xkpi_steps_start(void (*park)(const char *));
 void xkpi_steps_end(void);
 int xkpi_step_stops(const char *name);
 void xkpi_step(const char *name);
+void xkpi_step_failed(const char *name);
 int xb_thread_start(void (*fn)(void *), void *arg, const char *name);
 
 static volatile int step_before, step_after, parked;
@@ -28,6 +29,15 @@ stepper(void *arg)
 	xkpi_step("gmc-sw");
 	step_before = 1;
 	xkpi_step("gmc-hw");
+	step_after = 1;
+}
+
+static void
+failer(void *arg)
+{
+	xkpi_step("psp-hw");
+	step_before = 1;
+	xkpi_step_failed("psp-hw");
 	step_after = 1;
 }
 
@@ -48,7 +58,22 @@ steps_test(void)
 	usleep(50000);
 	bad += !step_before || step_after || !parked;
 	xkpi_steps_end();
+	/* a failed step parks when a stop point was asked for, also when it is not that one; without radeonstop= it goes on */
+	setenv("radeonstop", "fail", 1);
+	step_before = step_after = parked = 0;
+	bad += xkpi_steps_start(on_park) != 0;
+	xb_thread_start(failer, NULL, "failer");
+	for (i = 0; i < 100 && !parked; i++)
+		usleep(10000);
+	usleep(50000);
+	bad += !step_before || step_after || !parked;
+	xkpi_steps_end();
 	unsetenv("radeonstop");
+	bad += xkpi_steps_start(on_park) != 0;
+	parked = 0;
+	xkpi_step_failed("psp-hw");
+	bad += parked;
+	xkpi_steps_end();
 	printf("host steps: %s\n", bad ? "FAILED" : "ok");
 	return bad;
 }

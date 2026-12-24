@@ -24,7 +24,8 @@ the error paths.
 
 Past `discovery`, every log line is written back to RAM (a machine reset otherwise loses the last lines), each step
 is logged before it runs, and so is each register access (`radeontrace=1`; without it steps only). `radeonstop=<step>` parks the GPU
-thread in front of that step: amdgpu does not return, so its error path runs no hardware code either. An unknown name
+thread in front of that step: amdgpu does not return, so its error path runs no hardware code either. With `radeonstop=` given, a
+step that fails parks as well, after the chip's state is logged; `radeonstop=fail` asks for only that. An unknown name
 starts nothing. The steps, in order, are in `lkpi/steps.c`. Useful first stops: `vram-map` (before the VRAM carve-out is
 mapped), `gmc-hw` (all memory set-up done, MMHUB untouched), `ih-hw` (GART on, interrupts not).
 
