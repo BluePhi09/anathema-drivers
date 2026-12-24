@@ -6,8 +6,10 @@
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
 // else it is polled every 8 ms, as is one whose interrupt never comes or never stops. A device that repeats its last
-// report when it has none does not move the pointer with it (input_watch.h, for both). A precision
-// touchpad stays in its mouse mode. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
+// report when it has none does not move the pointer with it (input_watch.h, for both).
+//   AnathemaTrackpad   beside a precision touchpad, what Apple's multitouch drivers take for a trackpad (apple_trackpad.h).
+// The pad starts as a mouse. When Apple's driver switches multitouch on it is asked for fingers, and they go there; without
+// that driver in the kext collection (M27_TRACKPAD), or with boot-arg anpadgesture=0, it stays a mouse. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
 // these controllers too. "AnathemaI2CHID state" in the registry, on the controller's nub, says how far it came.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
@@ -21,7 +23,9 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include "i2chid.h"
+#include "apple_trackpad.h"
 #include "../shared/input_watch.h"
 
 enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
@@ -71,6 +75,84 @@ static bool readRegister(Controller *c, uint8_t address, uint16_t reg, uint8_t *
     return transfer(c, address, w, 2, out, n);
 }
 
+// ---------------------------------------------------------------- a precision touchpad as an Apple trackpad
+
+static uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+
+class AnathemaTrackpad : public IOHIDDevice {
+    OSDeclareDefaultStructors(AnathemaTrackpad)
+public:
+    AppleTrackpad mt;
+    TouchAssembler assembler;
+    uint32_t location;
+    uint8_t asked;                          // what feature report 1 was last asked about
+    volatile bool on;                       // Apple's driver has switched multitouch on
+    void (*fingers)(void *pad, bool on);    // asks the pad for fingers or for a mouse
+    void *context;
+    uint64_t last;                          // when the pad last said something, ms
+    enum { kSilentMs = 500 };
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        *descriptor = IOBufferMemoryDescriptor::withBytes(AppleTrackpad::kDescriptor, sizeof(AppleTrackpad::kDescriptor), kIODirectionOut);
+        return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
+    OSString *newProductString() const override { return OSString::withCString("Trackpad"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("Anathema"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(AppleTrackpad::kVendor, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(AppleTrackpad::kProduct, 32); }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x804, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(location, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_GenericDesktop, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
+
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
+        uint8_t b[2] = {};
+        if (!report || report->prepare() != kIOReturnSuccess) return kIOReturnBadArgument;
+        const bool whole = report->readBytes(0, b, 2) == 2;
+        report->complete();
+        if (whole && (options & 0xff) == 1) asked = b[1];
+        if (whole && (options & 0xff) == 2 && type == kIOHIDReportTypeFeature && on != (b[1] != 0)) {
+            on = b[1] != 0;
+            IOLog("AnathemaI2CHID: trackpad: multitouch %s\n", on ? "on" : "off");
+            fingers(context, on);
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits options = 0) override {
+        const uint8_t id = options & 0xff;
+        uint8_t out[AppleTrackpad::kFeatureMax];
+        const size_t n = id == 1 ? mt.answer(asked, out) : mt.feature(id, out);
+        if (!n || !report) return kIOReturnUnsupported;
+        report->writeBytes(0, out, n);
+        return kIOReturnSuccess;
+    }
+    void emit(const AppleTrackpad::Reports &r) {
+        for (unsigned i = 0; on && i < r.count; ++i) {
+            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], r.length[i], kIODirectionOut);
+            if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
+        }
+    }
+    void feed(const uint8_t *p, size_t n) {
+        AppleTrackpad::Reports r;
+        last = nowMs();
+        if (!assembler.take(mt.pad, p, n, (uint16_t)(last * 10))) return;
+        mt.convert(assembler.frame, r);
+        emit(r);
+    }
+    // a click or a finger must not stay down when the report of its end was lost
+    void expire(bool now = false) {
+        AppleTrackpad::Reports r;
+        if ((now || nowMs() - last > kSilentMs) && mt.expire(r)) emit(r);
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaTrackpad, IOHIDDevice)
+
 // ---------------------------------------------------------------- one HID device
 
 class AnathemaI2CDevice : public IOHIDDevice {
@@ -89,6 +171,7 @@ public:
     uint32_t due;                   // the next read by the clock
     uint32_t reports, empty, bad;   // handed on, "nothing to report", failed or senseless
     char wired[112];                // its interrupt in words
+    AnathemaTrackpad *trackpad;     // a precision touchpad's second face
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
@@ -121,6 +204,48 @@ public:
         IOSleep(100);
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
+        if (trackpad) {             // it is a mouse again, with nothing on it
+            trackpad->expire(true);
+            if (trackpad->on) fingers(this, true);
+        }
+    }
+    static void fingers(void *device, bool on) {
+        AnathemaI2CDevice *d = (AnathemaI2CDevice *)device;
+        for (unsigned i = 0; i < Touchpad::kSettings; i++) {
+            uint8_t w[32];
+            const size_t n = touchpad_command(&d->trackpad->mt.pad, i, on, d->hid.command_register, d->hid.data_register, w, sizeof(w));
+            if (n && !transfer(d->controller, d->address, w, n, nullptr, 0))
+                IOLog("AnathemaI2CHID: %04x:%04x: did not take feature report %u\n", d->hid.vendor, d->hid.product, w[2] & 15);
+        }
+    }
+    /* beside the pad's own device, a trackpad for Apple's drivers, if it is a precision touchpad */
+    void addTrackpad() {
+        uint32_t want = 1;
+        PE_parse_boot_argn("anpadgesture", &want, sizeof(want));
+        const size_t n = hid.report_desc_length;
+        uint8_t *d = want ? (uint8_t *)IOMallocData(n) : nullptr;
+        if (!d) return;
+        Touchpad pad;
+        const bool is = readRegister(controller, address, hid.report_desc_register, d, n) && touchpad_parse(d, n, &pad);
+        IOFreeData(d, n);
+        AnathemaTrackpad *t = is ? OSTypeAlloc(AnathemaTrackpad) : nullptr;
+        if (!t) return;
+        t->mt.pad = pad;
+        t->location = 0x49330000u | address;
+        t->fingers = fingers;
+        t->context = this;
+        trackpad = t;                   // before it is there for Apple's driver
+        if (t->init() && t->attach(this)) {
+            if (t->start(this)) {
+                IOLog("AnathemaI2CHID: %04x:%04x: a touchpad of %u x %u mm, %u fingers a report\n", hid.vendor, hid.product,
+                      pad.width / 100, pad.height / 100, pad.slots);
+                t->registerService();
+                return;
+            }
+            t->detach(this);
+        }
+        trackpad = nullptr;
+        t->release();
     }
     /* true: its interrupt does not work */
     bool poll(InputHow how) {
@@ -134,7 +259,9 @@ public:
         int what = input_read(&repeat, polled ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
         if (what & kInputPass) {
             reports++;
-            if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
+            if (trackpad && buffer[2] == trackpad->mt.pad.report)
+                trackpad->feed(buffer + 2, (size_t)n);
+            else if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
                 handleReport(d, kIOHIDReportTypeInput, 0);
                 d->release();
             }
@@ -301,6 +428,7 @@ class AnathemaI2CHID : public IOService {
             return;
         }
         h->registerService();
+        h->addTrackpad();
         devices[count++] = h;
         child->retain();
         h->node = child;
@@ -474,6 +602,7 @@ class AnathemaI2CHID : public IOService {
         now += slept;
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
+            if (d->trackpad) d->trackpad->expire();
             if (d->polled) {
                 d->poll(kInputClock);
             } else if ((int32_t)(now - d->due) >= 0) {
