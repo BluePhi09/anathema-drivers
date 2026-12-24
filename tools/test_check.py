@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from check import LICENCES, check, check_all
+from make_list import make, tested
 
 GOOD = {"id": "org.example.wifi", "name": "Example Wi-Fi", "version": "0.4", "maker": "somebody", "about": "Connects to WPA2 networks.",
         "licence": "ISC", "macos": "26C62", "hardware": ["pci:14e4:4359", "usb:0bda:8153", "acpi:PNP0C50"]}
@@ -84,6 +85,34 @@ class Check(unittest.TestCase):
 
     def test_folder_names(self):
         self.fails("folder's name", self.make("My Driver"))
+
+    def review(self, level, names, pcs=0, folder=None):
+        folder = folder or self.one
+        (folder / "review.json").write_text(json.dumps({"level": level, "checkedBy": names}))
+        rows = "".join(f"| PC {i} | pci:14e4:4359 | works | |\n" for i in range(pcs))
+        (folder / "TESTED.md").write_text("| PC | Hardware id | What worked | What didn't |\n|---|---|---|---|\n" + rows)
+
+    def test_who_may_approve(self):
+        self.review("test", ["a"])
+        self.assertEqual(check(self.one), [])
+        self.review("approved", ["a", "b"], 2)
+        self.assertEqual(check(self.one), [])
+        for level, names, pcs, part in [("test", [], 0, "nobody"), ("test", ["somebody"], 0, "the maker"), ("approved", ["a"], 2, "two people"),
+                                        ("approved", ["a", "a"], 2, "two people"), ("approved", ["a", "b"], 1, "two PCs"), ("best", ["a"], 0, "needs a level")]:
+            self.review(level, names, pcs)
+            self.fails(part)
+
+    def test_the_list(self):
+        self.assertEqual(json.loads(make(self.root)), {"format": 1, "drivers": []}, "one nobody has read isn't in it")
+        self.review("approved", ["a", "b"], 2)
+        (one,) = json.loads(make(self.root))["drivers"]
+        self.assertEqual({k: one[k] for k in GOOD}, GOOD)
+        self.assertEqual((one["level"], one["checkedBy"], one["folder"]), ("approved", ["a", "b"], "drivers/example-wifi"))
+        self.assertEqual(one["tested"], [{"pc": "PC 0", "hardware": "pci:14e4:4359"}, {"pc": "PC 1", "hardware": "pci:14e4:4359"}])
+
+    def test_rows(self):
+        self.assertEqual(tested("Not tried on a real PC."), [])
+        self.assertEqual(tested("| PC | Hardware id |\n|---|---|\n| A | all of them |"), [])
 
     def test_no_gpl(self):
         self.assertFalse([one for one in LICENCES if "GPL" in one])

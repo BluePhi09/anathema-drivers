@@ -55,6 +55,33 @@ def check(folder: Path) -> list[str]:
                 faults.append(f"{where} isn't text, only source is taken")
     if (folder / "driver.json").is_file():
         faults += check_description(folder / "driver.json")
+    if (folder / "review.json").is_file():
+        faults += check_review(folder)
+    return faults
+
+
+def check_review(folder: Path) -> list[str]:
+    """Written by the Anathema developers, not by the maker."""
+    try:
+        said = json.loads((folder / "review.json").read_text("utf-8"))
+        maker = json.loads((folder / "driver.json").read_text("utf-8")).get("maker")
+        level, names = said["level"], said["checkedBy"]
+        rows = [c for line in (folder / "TESTED.md").read_text("utf-8").splitlines() if len(c := [x.strip() for x in line.strip().strip("|").split("|")]) >= 2]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return ["review.json can't be read"]
+    if set(said) != {"level", "checkedBy"} or level not in ("test", "approved") or not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        return ["review.json needs a level, test or approved, and the names of who checked it"]
+    faults = []
+    if maker in names:
+        faults.append("review.json: the maker can't check their own driver")
+    pcs = {row[0] for row in rows if row[0] and re.fullmatch(HARDWARE, row[1])}
+    readers = len(set(names))
+    if readers < 1:
+        faults.append("review.json: nobody has checked it")
+    if level == "approved" and readers < 2:
+        faults.append("review.json: approved needs two people who checked it")
+    if level == "approved" and len(pcs) < 2:
+        faults.append("review.json: approved needs two PCs in TESTED.md, each with its hardware id")
     return faults
 
 

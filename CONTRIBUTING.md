@@ -48,6 +48,9 @@ One line per PC. "Not tried on a real PC" is a fine answer, as long as it's true
 
 1. An automatic check looks at the folder. Run it yourself first: `python3 tools/check.py`
 2. An Anathema developer reads the source and builds it.
+   They write `review.json`, and `python3 tools/make_list.py` brings `list.json` up to date.
 3. After the merge it's a test driver. It's approved once a second developer has read it, they built the same thing from the same source, and it ran on two real PCs.
+
+`list.json` is what the website, the Anathema app and the installer read. Nobody edits it by hand.
 
 Not sure whether your idea fits? Ask in #dev-talk on the [Discord](https://discord.gg/ZSQxYC8RT7).

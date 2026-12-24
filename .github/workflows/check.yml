@@ -18,3 +18,5 @@ jobs:
         run: python3 -m unittest discover -s tools -v
       - name: Every driver
         run: python3 tools/check.py
+      - name: The list
+        run: python3 tools/make_list.py --check
