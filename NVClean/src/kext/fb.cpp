@@ -72,6 +72,8 @@ class NVCleanFB : public IOFramebuffer {
         bool forced;                    // asked for by hand: nvc_accel=1 or nvc_pipe=1
         volatile UInt32 accelIsOff;     // taken back in this start (accelOff)
         volatile bool stopped;
+        volatile bool drawnPlain;       // WindowServer draws into the lit surface itself (accelDrawnPlain)
+        uint32_t atOpen[SCAN_POINTS], points[SCAN_POINTS];      // the surface when it opened the display, and later
         volatile bool accelGood;        // this start's verdict is written
         int serverPid;                  // the last WindowServer's, and when it opened the display
         uint64_t serverAt;
@@ -540,11 +542,12 @@ void NVCleanFB::serverOpens()
     if (s->serverPid && !s->accelIsOff && accelServerGone(s->shortLives, now - s->serverAt))
         accelOff("WindowServer ended twice within seconds", true);
     s->pipesAtOpen = pipeOpens();
+    if (s->pipe) scan_look(s->pipe, s->atOpen);
     s->serverPid = pid;
     s->serverAt = now;
     __sync_synchronize();
     s->serverHere = now;
-    if (!s->accelIsOff && !s->forced && !s->accelGood) persist_accel_server(true, false);
+    if (!s->accelIsOff && !s->forced && !s->accelGood && !s->drawnPlain) persist_accel_server(true, false);
 }
 
 // IOFramebuffer's: WindowServer's connection is closed, by itself or because it ended.
@@ -561,6 +564,7 @@ void NVCleanFB::accelWatch(void *ctx)
     State *s = fb->s;
     uint64_t seen = 0, base = 0, waits = 0, first = 0;
     bool here = false, unused = false;
+    unsigned plain = 0;
     while (!s->stopped && !s->accelIsOff) {
         IOSleep(s->accelGood ? 1000 : 200);
         if (s->pci->getProperty("AnathemaMetalOff")) {  // the gate, or AnathemaGA without a Metal layer on the disk
@@ -578,7 +582,7 @@ void NVCleanFB::accelWatch(void *ctx)
             continue;
         }
         here = true;
-        if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; }
+        if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; plain = 0; }
         if (frames != base) {
             if (!first) {
                 first = now;
@@ -589,15 +593,25 @@ void NVCleanFB::accelWatch(void *ctx)
                 if (!s->forced) persist_accel_result(true, "");
                 mk_log("desktop on the card: good");
             }
-        } else if (fb->pipeOpens() > s->pipesAtOpen) {  // it draws for the pipe: nothing reaches the screen another way
+        } else if (!s->drawnPlain && fb->pipeOpens() > s->pipesAtOpen) {
             if (!waits) waits = now;
+            scan_look(s->pipe, s->points);
+            // three times in a row: the first picture that does come through the pipe is in the surface before it is counted
+            plain = accelDrawnPlain(s->atOpen, s->points, SCAN_POINTS) ? plain + 1 : 0;
+            if (plain >= 3) {
+                s->drawnPlain = true;
+                if (!s->forced && !s->accelGood) persist_accel_server(false, false);        // nothing to say about the card
+                mk_log("desktop on the card: WindowServer has a display pipe but draws without the card (the shared cache and "
+                       "com.apple.CoreDisplay.plist decide that)");
+                continue;
+            }
             if (now - waits < kAccelFirstPictureNs) continue;
             const int pid = s->serverPid;
             fb->accelOff("no picture came from the card", true);
             char name[MAXCOMLEN + 1] = {};
             proc_name(pid, name, sizeof(name));
             if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // macOS starts another, which finds a plain display
-        } else if (!unused && !s->accelGood && now - at >= kAccelNoPipeNs) {
+        } else if (!unused && !s->drawnPlain && !s->accelGood && now - at >= kAccelNoPipeNs) {
             unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
             if (!s->forced) persist_accel_server(false, false);
             mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "

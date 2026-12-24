@@ -13,6 +13,9 @@ void scan_destroy(ScanPipe *p);                     // ends the thread; no frame
 IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f);
 bool scan_done(ScanPipe *p, uint64_t seq);
 uint64_t scan_shown(ScanPipe *p);                    // frames that have reached the screen since the start
+// A look at the lit picture, a few hundred points of it: does somebody draw there without the pipe?
+enum { SCAN_POINTS = 32 * 18 };
+void scan_look(ScanPipe *p, uint32_t *points);
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
 #endif

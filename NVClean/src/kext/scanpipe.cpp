@@ -314,6 +314,14 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
 
 uint64_t scan_shown(ScanPipe *p) { return p ? __atomic_load_n(&p->shownAll, __ATOMIC_RELAXED) : 0; }
 
+void scan_look(ScanPipe *p, uint32_t *points)
+{
+    for (uint32_t i = 0; i < SCAN_POINTS; i++) {
+        const uint32_t x = (2 * (i % 32) + 1) * p->w / 64, y = (2 * (i / 32) + 1) * p->h / 36;
+        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * p->pitch + x * 4) & 0xffffff;
+    }
+}
+
 bool scan_done(ScanPipe *p, uint64_t seq)
 {
     if (!p) return true;

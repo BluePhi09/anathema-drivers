@@ -102,10 +102,25 @@ static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs)
     shortLives = lifeNs < kAccelShortLifeNs ? shortLives + 1 : 0;
     return shortLives >= kAccelShortLives;
 }
-static const uint64_t kAccelFirstPictureNs = 25000000000ULL;    // from WindowServer's opening the display pipe to its first picture
+// From WindowServer's opening the display pipe to its first picture. Seen: 9 s on an RTX 3070, up to 19 s on a busy machine with a CPU for a card.
+static const uint64_t kAccelFirstPictureNs = 45000000000ULL;
 // From its first picture, which is the login screen's: long enough to say something when WindowServer then ends in order, and
 // long enough to say it while it still runs.
 static const uint64_t kAccelSomeNs = 180000000000ULL;
+// While WindowServer has a pipe and no picture came through it: does it draw into the lit surface itself? Then the desktop is there, by the
+// processor, and nothing is wrong. It opens a pipe in any case, also where the shared cache or com.apple.CoreDisplay.plist make it
+// draw that way. A quarter of the points looked at must have changed, for the
+// kernel's own mouse pointer changes some as well, and to more than one colour: a screen that was only cleared shows nothing.
+static inline bool accelDrawnPlain(const uint32_t *before, const uint32_t *now, uint32_t points)
+{
+    uint32_t n = 0, other = 0, first = 0;
+    for (uint32_t i = 0; i < points; i++) {
+        if (before[i] == now[i]) continue;
+        if (!n++) first = now[i];
+        other += now[i] != first;
+    }
+    return n * 4 >= points && other * 8 >= n;
+}
 static const uint64_t kAccelGoodNs = 1800000000000ULL;
 static const uint64_t kAccelNoPipeNs = 60000000000ULL;          // WindowServer has opened no pipe by then: it draws without the card
 #endif

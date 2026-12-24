@@ -151,8 +151,11 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 
 - the card or its display did not start, or the firmware files or the Metal layer are missing;
 - the card did not do a small job (a 64 KB fill, 3 s) that WindowServer gives it before its first picture;
-- no picture came within 25 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
+- no picture came within 45 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
 - WindowServer ended twice, each time within 90 s.
+
+On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
+that in the lit surface, leaves it alone, and nothing counts against the card.
 
 What happened is kept in `/private/var/db/nvclean.accel` (`src/kext/accelstate.h`), and the companion app says it once:
 

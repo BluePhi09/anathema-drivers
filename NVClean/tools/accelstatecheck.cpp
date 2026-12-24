@@ -109,6 +109,15 @@ int main()
     }
     for (int i = 0; i < kAccelStates; i++) CHECK(accelStateOf(kAccelName[i]) == i);
     CHECK(accelStateOf("") == kAccelNew && accelStateOf("rubbish") == kAccelNew);
+    // who draws: a mouse pointer or a few lines are not a desktop, a login screen is; a black screen that stays black is nobody
+    uint32_t a[576] = {}, b[576] = {};
+    CHECK(!accelDrawnPlain(a, b, 576));
+    for (int i = 0; i < 143; i++) b[i] = 1 + i % 7;
+    CHECK(!accelDrawnPlain(a, b, 576));
+    b[143] = 1;
+    CHECK(accelDrawnPlain(a, b, 576));
+    for (int i = 0; i < 576; i++) { a[i] = 0xd1d1d1; b[i] = 0; }     // a grey boot screen that was cleared
+    CHECK(!accelDrawnPlain(a, b, 576));
     uint32_t lives = 0;
     CHECK(!accelServerGone(lives, 5000000000ULL) && accelServerGone(lives, 5000000000ULL));
     lives = 0;
