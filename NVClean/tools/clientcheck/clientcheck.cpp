@@ -51,7 +51,7 @@ int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int arg
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
 extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" int model_channels(int level), model_bound(void);
-extern "C" int model_slow_ms, model_solid;
+extern "C" int model_slow_ms, model_solid, model_next_any;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -221,7 +221,20 @@ uint64_t mk_boot_arg(const char *name, uint64_t def)
 uint64_t mk_memory_size(void) { return 32ull << 30; }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
-void mk_log(const char *fmt, ...) { va_list ap; if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap); }
+// what the driver holds against a user: ms of the card's time, and how often one of his programs was told to take turns
+static std::atomic<uint64_t> charged[2048];
+static std::atomic<int> turns[2048];
+void mk_log(const char *fmt, ...)
+{
+    va_list ap;
+    if (strstr(fmt, "of user %u ke")) {
+        va_start(ap, fmt); (void)va_arg(ap, const char *); (void)va_arg(ap, int);
+        const uint32_t u = va_arg(ap, uint32_t) & 2047;
+        if (strstr(fmt, "kept the card")) charged[u] += va_arg(ap, unsigned long long); else turns[u]++;
+        va_end(ap);
+    }
+    if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap);
+}
 void mk_trace_error(const char *, ...) {}
 void mk_trace_pin(const char *, ...) {}
 struct Start { mk_thread_fn *fn; void *arg; };
@@ -1301,6 +1314,41 @@ static void solidEnds(int)
     }
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
 }
+// A program that only waits, with a small job of its own, pays for nobody and gets nothing it didn't ask for: beside one whose draw never
+// ends, whichever of the two ends first, and beside one with long jobs. The card shows the waiting one as the next, so it claims the engine too
+static void waits(int how)
+{
+    ruleArg(); model_next_any = 1;
+    if (how == 2) bootArgs[0] = { "nvc_interrupt", 1 };
+    else bootArgs[0] = { "nvc_joblimit", 1500 };
+    Party ws = party(88, (task_t)99), bad = {}, good = party(502, (task_t)3);
+    if (how == 2) {
+        bad = slowParty(150, 10, false);
+        for (int i = 0; i < 100; i++) { agpu_sync s = { AGPU_SYNC_TIMELINE, good.sync, ++good.n }; C = good.c; CHECK(!execN((uint32_t)good.ch, nullptr, 0, nullptr, 0, &s, 1)); }
+        CHECK(!shown() || bound(1, 3000));
+        CHECK(finished(good, 5000) && model_bound() == shown() && finished(bad, 10000));
+        CHECK(!IOServiceClose(bad.c));
+        if (shown()) CHECK(!model_bound());                     // it was bad that had them
+    } else {
+        bad = party(501, (task_t)2);
+        model_endless = 1; C = bad.c;
+        CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+        onCard();
+        for (Party *p : { &good, &ws }) { C = p->c; CHECK(!execN((uint32_t)p->ch, nullptr, 0, nullptr, 0, nullptr, 0)); }
+        usleep(20000);
+        if (how) CHECK(!IOServiceClose(good.c));                // its job still waits after the second it gets
+        else CHECK(!IOServiceClose(bad.c));
+        CHECK(turn(ws, 6000) < 6000);
+        if (!how) CHECK(turn(good, 1000) < 1000);
+        if (how) CHECK(!IOServiceClose(bad.c));
+    }
+    CHECK(!charged[502] && !turns[502]);
+    if (getenv("PART")) printf("clientcheck: charged: the culprit %llu ms\n", (unsigned long long)charged[501]);
+    // the one that did it pays, where the card shows it or its limit ended it
+    if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
+    if (how != 1) CHECK(!IOServiceClose(good.c));
+    CHECK(!IOServiceClose(ws.c));
+}
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
 {
@@ -1564,7 +1612,8 @@ int main(int argc, char **argv)
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, { "the account of lost time", account, 0 },
+        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
+        { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },

@@ -96,6 +96,7 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch);
 #define NVC_LONG_JOB_MS 10
 uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch);
 int nvc_accel_chan_on_card(nvc_accel_chan *ch);
+int nvc_accel_shows_jobs(void);                                 /* 0: a card that never shows whose job it works on (Turing) */
 int nvc_accel_chan_run(nvc_accel_chan *ch, int on);
 int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem);
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch);              /* free GPFIFO entries */
