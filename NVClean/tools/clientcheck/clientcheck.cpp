@@ -1131,6 +1131,26 @@ static void quits(int)
     CHECK(!opens(501, (task_t)3));
     CHECK(turn(ws, 6000) < 6000 && !IOServiceClose(ws.c));
 }
+// A program ends while another of its threads frees a channel whose job is still on the card: that wait has the same second
+static void endsInFree(int)
+{
+    ruleArg();
+    bootArgs[0] = { "nvc_joblimit", 20000 };    // the card doesn't end the job meanwhile
+    Party p = party(501, (task_t)2);
+    model_endless = 1;
+    C = p.c;
+    CHECK(!execN((uint32_t)p.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+    onCard();
+    pthread_t th;
+    CHECK(!pthread_create(&th, nullptr, [](void *a) -> void * { C = ((Party *)a)->c; chanEnd(((Party *)a)->ch); return nullptr; }, &p));
+    usleep(200000);
+    const uint64_t t0 = msNow();
+    CHECK(!IOServiceClose(p.c));
+    const uint64_t t = msNow() - t0;
+    if (t >= 2000) printf("closing took %llu ms\n", (unsigned long long)t);
+    CHECK(t < 2000);
+    pthread_join(th, nullptr);
+}
 // A program that starts such a job and ends at once, before the card's own limit can end the job, pays all the same: after a few of them
 // the limit is the short one. One that ends with its job done pays nothing.
 static void quitsShort(int)
@@ -1613,7 +1633,7 @@ int main(int argc, char **argv)
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
-        { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
+        { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },

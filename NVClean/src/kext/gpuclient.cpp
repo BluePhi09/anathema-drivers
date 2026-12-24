@@ -1302,9 +1302,11 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     if (c->off && !closing) nvc_accel_chan_run(c->nv, 1);       // what it has queued still runs; a program that ends has no use for it
     if (c->submitted && !c->lost && !(c->off && closing)) {
         gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));
-        // a program that ends: a second for all its channels, not five for each
-        const uint64_t from = mk_now_ns(), until = closing && nvc_accel_rule(NVC_RULE_CLOSE) ? closeBy : from + 5000000000ull;
-        while (nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv) && mk_now_ns() < until) IOSleep(1);
+        // a program that ends: a second for all its channels, not five for each. Asked anew each time: teardown waits for a CHANNEL_FREE that
+        // began before it
+        const uint64_t from = mk_now_ns();
+        auto until = [&] { return closing && nvc_accel_rule(NVC_RULE_CLOSE) ? closeBy : from + 5000000000ull; };
+        while (nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv) && mk_now_ns() < until()) IOSleep(1);
         const bool failed = nvc_accel_chan_error(c->nv);
         stuck = !failed && nvc_accel_chan_completed(c->nv) < c->submitted;
         // stuck: a program that ends before the card's own limit is up pays too, or it could start such a job, end, and come back for
