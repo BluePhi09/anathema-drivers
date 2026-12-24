@@ -17,5 +17,6 @@ for k in $names; do
 	if [ "$(uname)" = Darwin ]; then (cd "$here/$k" && bash ./build.sh); else bash "$here/portable/build.sh" "$here/$k"; fi > "$out/$k.log" 2>&1 ||
 		{ tail -n 20 "$out/$k.log" >&2; echo "build-all.sh: $k failed (log: $out/$k.log)" >&2; exit 1; }
 	cp -R "$here/$k/$k.kext" "$out/"
+	rm -f "$here/$k/$k" # the program beside its kext would make the checkout count as changed (engine-bundle.sh)
 	echo "$k"
 done
