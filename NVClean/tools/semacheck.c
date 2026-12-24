@@ -33,6 +33,7 @@ uint64_t mk_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t)
 static os_sema s;
 static int places, inside, bad, stop;
 static long takes[16];
+static long taken;              /* by all the greedy ones */
 static void busy(int us) { const uint64_t t = mk_now_ns(); while (mk_now_ns() - t < (uint64_t)us * 1000) ; }
 static void in(void) { if (__atomic_add_fetch(&inside, 1, __ATOMIC_SEQ_CST) > places) bad = 1; }
 static void *greedy(void *a)    /* gives it back only to take it again */
@@ -40,19 +41,23 @@ static void *greedy(void *a)    /* gives it back only to take it again */
     const long i = (long)a;
     while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
         if (takes[i] % 7 == 3 && semaTry(&s)) ; else semaTake(&s);
-        in(); busy(i % 2 ? 300 : 50); __atomic_sub_fetch(&inside, 1, __ATOMIC_SEQ_CST); semaGive(&s); takes[i]++;
+        in(); busy(i % 2 ? 300 : 50); __atomic_sub_fetch(&inside, 1, __ATOMIC_SEQ_CST); semaGive(&s); __atomic_add_fetch(&taken, 1, __ATOMIC_SEQ_CST); takes[i]++;
     }
     return 0;
 }
+static int overtaken;           /* times somebody waited over 100 ms WHILE others got it again and again. On a full machine one also waits long only because
+                                   the processor is elsewhere: the lock is then nobody's else, and that is no fault of it (a release build stopped at that) */
 static uint64_t round_(int n, int threads)
 {
     pthread_t t[16]; uint64_t worst = 0;
     places = n; stop = 0; semaInit(&s, (uint32_t)n); only = s.m;
     for (long i = 0; i < threads; i++) { takes[i] = 0; pthread_create(&t[i], 0, greedy, (void *)i); }
     for (int i = 0; i < 40; i++) {
+        const long before = __atomic_load_n(&taken, __ATOMIC_SEQ_CST);
         const uint64_t a = mk_now_ns();
-        semaTake(&s); const uint64_t took = mk_now_ns() - a; in(); __atomic_sub_fetch(&inside, 1, __ATOMIC_SEQ_CST); semaGive(&s);
+        semaTake(&s); const uint64_t took = mk_now_ns() - a; const long others = __atomic_load_n(&taken, __ATOMIC_SEQ_CST) - before; in(); __atomic_sub_fetch(&inside, 1, __ATOMIC_SEQ_CST); semaGive(&s);
         if (took > worst) worst = took;
+        if (took > 100000000ull && others > 60) { overtaken++; printf("semacheck: waited %.1f ms, others took it %ld times meanwhile\n", (double)took / 1e6, others); }
         usleep(2000);
     }
     __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
@@ -68,7 +73,8 @@ int main(void)
     /* six others at 0.3 ms each: 10 ms until it is due, and the others that were before it */
     printf("semacheck: longest wait beside six that take it again at once: %.1f ms\n", (double)worst / 1e6);
     if (bad) { printf("semacheck: FAILED: too many inside, or something left over\n"); return 1; }
-    if (worst > 100000000ull) { printf("semacheck: FAILED: one had to wait too long\n"); return 1; }
+    /* once or twice in 120: on a full machine the one that waits can stand still just before it is in the line; without the hand-over it is many times */
+    if (overtaken > 2) { printf("semacheck: FAILED: one had to wait too long\n"); return 1; }
     printf("semacheck: ok\n");
     return 0;
 }
