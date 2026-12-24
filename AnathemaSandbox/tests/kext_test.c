@@ -211,6 +211,10 @@ static const void *const *reg;
 static int reg_error;
 int mac_policy_register(struct anx_policy_conf *c, unsigned *h, void *x) { if (!reg_error) reg = c->ops; return reg_error; }
 static jmp_buf panicked;
+static unsigned slept;
+static int on_screen;
+int switch_to_video_console(void) { assert(!slept); on_screen = 1; return 0; }
+void IOSleep(unsigned ms) { slept += ms; }
 static char panic_text[400];
 void panic(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(panic_text, sizeof panic_text, f, a); va_end(a); longjmp(panicked, 1); }
 void sysctl_register_oid(struct sysctl_oid *o) { (void)o; }
@@ -689,6 +693,8 @@ int main(void) {
     reg_error = EEXIST;
     if (!setjmp(panicked)) anx_sbx_start(0, 0), assert(!"no panic");
     assert(strstr(panic_text, "AnathemaSandbox") && strstr(panic_text, "error 17"));
+    /* it was on the screen first, long enough to read or photograph */
+    assert(on_screen && slept >= 30000 && strstr(out_, "app protection (AnathemaSandbox) did not start, error 17") && strstr(out_, "anathema.summyt.net/help"));
     reg_error = 0;
     /* the real one; two programs are enforced */
     bootargs = "ansb_enforce=1 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
