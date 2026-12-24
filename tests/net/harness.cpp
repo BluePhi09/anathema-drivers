@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT
+// One of our network drivers, its own source file compiled for Linux (fakekit.h), on a chip model in QEMU without a guest
+// (-accel qtest). The register window is mapped without rights, so every access traps, is noted, and is made on the model;
+// descriptors and buffers lie in memory shared with QEMU; time is QEMU's clock, moved on by us. run.py starts it.
+//   usage: harness CHIP QTEST-SOCKET QMP-SOCKET NET-DIR RAM-FILE [--trace FILE] [SCENARIO...]
+#include "fakekit.h"
+#include <stdarg.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+struct Range { uint32_t lo, hi; };
+struct Chip {
+	const char *name; uint16_t vendor;
+	Range ring[3];                       // low and high halves of the addresses the chip transfers from and to
+	uint32_t bell; uint32_t bellSize;    // the write that tells it about new frames
+	uint32_t rst; uint32_t rstMask;      // the write that resets it
+	uint32_t pause; uint32_t pauseMask;  // reads as "the other side told us to wait"
+	bool keeps;                          // must be able to transfer until its reset is done: bus mastering on from start() to stop() or shutdown
+};
+static const Chip chips[] = {
+	{"e1000", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
+	{"i219", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, true},
+	{"igb", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
+	{"igc", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 29, 8, 1u << 4},
+	{"ix", 0x8086, {{0x6000, 0x6004}, {0x1000, 0x1004}}, 0x6018, 4, 0, 1u << 26 | 1u << 3, 0xce00, 1},
+	{"aq", 0x1d6a, {{0x7c00, 0x7c04}, {0x5b00, 0x5b04}}, 0x7c10, 4, 0x7c08, 1u << 31, 0, 0},   // the ring switched on again: its reset differs per firmware
+	{"bge", 0x14e4, {{0x3c3c, 0x3c38}, {0x2454, 0x2450}}, 0x304, 4, 0x6804, 1, 0x46c, 1},
+	{"msk", 0x11ab, {{0x6d8, 0x6dc}, {0x458, 0x45c}}, 0x6e4, 2, 4, 1, 0, 0},
+	{"alc", 0x1969, {{0x1580, 0x1544}, {0x1550, 0x1540}, {0x1568, 0x1540}}, 0x15f2, 2, 0x1400, 1, 0, 0},
+	{"re", 0x10ec, {{0x20, 0x24}, {0xe4, 0xe8}}, 0x38, 1, 0x37, 0x10, 0, 0},
+	{"rge", 0x10ec, {{0x20, 0x24}, {0xe4, 0xe8}}, 0x90, 2, 0x37, 0x10, 0, 0},
+};
+static const Chip *chip;
+static int qs = -1, qmp = -1, net = -1, bad, checks;
+static uint8_t *ram; static const uint64_t ramSize = 256u << 20, msiPage = 0x8000, heapBase = 16u << 20;
+static uint64_t now, heap = heapBase; static const uint32_t barPA = 0xc0000000u;
+static FILE *trace; static std::string netDir;
+static uint8_t *bar[6]; static uint64_t barLen[6]; static uint32_t barAt[6]; static unsigned regs = 9;   // regs: the window with the registers
+static unsigned resets, bells, busOn, isrs; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
+static std::map<uint64_t, uint64_t> live;     // our drivers' memory: address, length
+static std::string phase = "start";
+
+static void check(bool ok, const char *fmt, ...) {
+	char b[300]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+	checks++; if (!ok) bad++;
+	if (!ok || verbose) printf("%s  %s: %s\n", ok ? "ok  " : "FAIL", phase.c_str(), b);
+	fflush(stdout);
+}
+static std::string line(int fd) { std::string s; char c; while (read(fd, &c, 1) == 1 && c != '\n') s += c; if (s.empty()) { printf("FAIL  QEMU went away\n"); _exit(3); } return s; }
+static uint64_t qt(const char *fmt, ...) {
+	char b[200]; va_list a; va_start(a, fmt); int n = vsnprintf(b, sizeof(b) - 1, fmt, a); va_end(a);
+	b[n] = '\n'; if (write(qs, b, n + 1) != n + 1) _exit(3);
+	for (;;) { std::string s = line(qs); if (s.compare(0, 2, "OK") == 0) return s.size() > 3 ? strtoull(s.c_str() + 3, 0, 0) : 0; if (s.compare(0, 3, "IRQ")) { printf("FAIL  qtest: %s\n", s.c_str()); _exit(3); } }
+}
+static void qmpDo(const char *cmd) { std::string s = std::string("{\"execute\":") + cmd + "}\n"; if (write(qmp, s.data(), s.size()) < 0) _exit(3); for (;;) { std::string r = line(qmp); if (r.find("\"return\"") != r.npos) return; if (r.find("\"error\"") != r.npos) { printf("FAIL  qmp %s\n", r.c_str()); _exit(3); } } }
+
+// ---- registers
+static const char rw[] = {'b', 'b', 'w', 'l', 'l', 'l', 'l', 'l', 'q'};
+static uint64_t mrd(uint32_t pa, int size) { return qt("read%c 0x%x", rw[size], pa); }
+static void mwr(uint32_t pa, uint64_t v, int size) { qt("write%c 0x%x 0x%llx", rw[size], pa, (unsigned long long)v); }
+static uint32_t ccfg(unsigned off, int size) { qt("outl 0xcf8 0x%x", 0x80002000u | (off & 0xfc)); return (uint32_t)qt("in%c 0x%x", rw[size], 0xcfc + (off & 3)); }
+static void ccfgw(unsigned off, uint32_t v, int size) { qt("outl 0xcf8 0x%x", 0x80002000u | (off & 0xfc)); qt("out%c 0x%x 0x%x", rw[size], 0xcfc + (off & 3), v); }
+static bool master() { return ccfg(4, 2) & 4; }
+static bool ours(uint64_t pa) { auto i = live.upper_bound(pa); return i != live.begin() && pa < std::prev(i)->first + std::prev(i)->second; }
+static void rule(const char *when, bool noneIsFine = false) {   // the one rule: may transfer only with our own addresses in
+	if (chip->keeps) return;
+	for (auto &r : chip->ring) if (r.lo) {
+		uint64_t a = mrd(barPA + r.lo, 4) | mrd(barPA + r.hi, 4) << 32;
+		if (noneIsFine && !a) continue;      // fresh from its reset: receiver and transmitter off, no address in
+		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
+	}
+}
+static void noteCfg(unsigned off, uint32_t v, int size) {
+	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
+	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
+}
+static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
+	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
+	if (b == regs) {
+		if (off == chip->rst && (v & chip->rstMask)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
+		if (off == chip->bell) { bells++; if (bellStuck || pausedNow) return; }
+	}
+	mwr(barAt[b] + off, v, size);
+}
+static uint64_t onRead(unsigned b, uint32_t off, int size) {
+	uint64_t v = mrd(barAt[b] + off, size);
+	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
+	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
+	return v;
+}
+static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
+static void segv(int, siginfo_t *si, void *u) {
+	auto *uc = (ucontext_t *)u; uint8_t *a = (uint8_t *)si->si_addr; unsigned b = 0;
+	while (b < 6 && !(bar[b] && a >= bar[b] && a < bar[b] + barLen[b])) b++;
+	if (b == 6) { printf("FAIL  %s: crash at %p, address %p\n", phase.c_str(), (void *)uc->uc_mcontext.gregs[REG_RIP], (void *)a); fflush(stdout); _exit(4); }
+	uint8_t *p = (uint8_t *)uc->uc_mcontext.gregs[REG_RIP]; bool op16 = false, rexw = false; int size;
+	for (;; p++) { if (*p == 0x66) op16 = true; else if (*p >= 0x40 && *p <= 0x4f) rexw = *p & 8; else if (*p != 0xf2 && *p != 0xf3 && *p != 0x2e && *p != 0x3e) break; }
+	bool plain = false;
+	if (*p == 0x0f) size = (p[1] == 0xb6 || p[1] == 0xbe) ? 1 : (p[1] == 0xb7 || p[1] == 0xbf) ? 2 : rexw ? 8 : op16 ? 2 : 4;
+	else { size = !(*p & 1) ? 1 : rexw ? 8 : op16 ? 2 : 4; plain = *p == 0x88 || *p == 0x89 || *p == 0xc6 || *p == 0xc7; }
+	step = {(uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, b, (uint32_t)(a - bar[b]), size, (uint8_t *)((uintptr_t)a & ~4095ul)};
+	mprotect(step.page, 4096, PROT_READ | PROT_WRITE);
+	if (!step.write || !plain) { uint64_t v = onRead(b, step.off, size); memcpy(a, &v, size); }
+	uc->uc_mcontext.gregs[REG_EFL] |= 0x100;
+}
+static void trap(int, siginfo_t *, void *u) {
+	((ucontext_t *)u)->uc_mcontext.gregs[REG_EFL] &= ~0x100ll;
+	uint64_t v = 0; memcpy(&v, bar[step.bar] + step.off, step.size); mprotect(step.page, 4096, PROT_NONE);
+	if (step.write) onWrite(step.bar, step.off, step.size, v);
+}
+
+// ---- the fake kernel
+void *kernel_task; static OSBoolean yes, no; OSBoolean *const kOSBooleanTrue = &yes, *const kOSBooleanFalse = &no;
+static void clockStep(uint64_t ns) { if (!ns) return; qt("clock_step %llu", (unsigned long long)ns); now += ns; }
+extern "C" {
+void IOSleep(unsigned ms) { clockStep(ms * 1000000ull); }
+void IODelay(unsigned us) { clockStep(us * 1000ull); }
+void IOLog(const char *fmt, ...) { va_list a; va_start(a, fmt); if (verbose) { printf("      [%8.3f] ", now / 1e9); vprintf(fmt, a); } va_end(a); }
+void *IOMalloc(size_t n) { return calloc(1, n); }
+void IOFree(void *p, size_t) { free(p); }
+#if !__GLIBC_PREREQ(2, 38)
+size_t strlcpy(char *d, const char *s, size_t n) { return snprintf(d, n, "%s", s); }
+#endif
+struct fake_mbuf { std::vector<uint8_t> d; };
+size_t mbuf_pkthdr_len(mbuf_t m) { return m->d.size(); }
+int mbuf_copydata(mbuf_t m, size_t o, size_t n, void *out) { if (o + n > m->d.size()) return 1; memcpy(out, &m->d[o], n); return 0; }
+int mbuf_copyback(mbuf_t m, size_t o, size_t n, const void *in, int) { if (o + n > m->d.size()) m->d.resize(o + n); memcpy(&m->d[o], in, n); return 0; }
+}
+static const uint8_t POISON = 0xa7;
+IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::make(uint64_t n, uint64_t align) {
+	auto *m = new IOBufferMemoryDescriptor; if (align < 4096) align = 4096;
+	heap = (heap + align - 1) & ~(align - 1); m->pa = heap; m->len = n; m->va = ram + heap; heap += (n + 8191) & ~4095ull;   // a page between two
+	if (heap > ramSize) { printf("FAIL  the test's memory is used up\n"); _exit(3); }
+	memset(m->va, 0, n); live[m->pa] = n; return m;
+}
+void IOBufferMemoryDescriptor::free() {
+	check(!master(), "memory at %#llx given back while the chip may still transfer", (unsigned long long)pa);
+	live.erase(pa); memset(va, POISON, len); delete this;
+}
+uint32_t IOPCIDevice::cfg(unsigned o, int s) { return ccfg(o, s); }
+void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { noteCfg(o, v, s); ccfgw(o, v, s); }
+bool IOPCIDevice::setBusMasterEnable(bool on) { uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
+bool IOPCIDevice::setMemoryEnable(bool on) { uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
+UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
+IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
+IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
+IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }
+IOReturn IOTimerEventSource::setTimeoutUS(UInt32 us) { due = now + us * 1000ull + 1; return 0; }
+void IOFilterInterruptEventSource::enable() { enabled = true; }
+
+// Seen in macOS 27.3 with AnathemaEM and AnathemaRE (command 0x2 before filterInterruptEventSource(), 0x406 after it): the system
+// itself switches bus mastering on for a message interrupt, whatever the driver had set. The driver can only see to it that
+// the chip was reset by then, and switch it off again.
+void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi) return; uint32_t c = ccfg(4, 2); if (trace) fprintf(trace, "== macOS registers the interrupt\n"); if (!(c & 4)) rule("by macOS, for the interrupt", true); ccfgw(4, c | 0x404, 2); busOn = true; }
+
+static IOPCIDevice *nub; static IOEthernetController *drv; static IONetworkInterface *nif;
+static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up;
+mbuf_t IOEthernetController::allocatePacket(UInt32 n) { auto *m = new fake_mbuf; m->d.resize(n); return m; }
+void IOEthernetController::freePacket(mbuf_t m, IOOptionBits) { delete m; }
+bool IOEthernetController::attachInterface(IONetworkInterface **i, bool) { auto *n = new IOEthernetInterface; if (!configureInterface(n)) return false; *i = nif = n; return true; }
+UInt32 IONetworkInterface::inputPacket(mbuf_t m, UInt32 n, IOOptionBits, void *) { if (n) m->d.resize(n); up.push_back(m->d); delete m; return 1; }
+UInt32 IOOutputQueue::flush() { unsigned n = waiting.size(); for (auto m : waiting) delete m; waiting.clear(); return n; }
+bool IOOutputQueue::service(IOOptionBits) { stalled = false; serviceAsked = true; return true; }
+UInt32 IOBasicOutputQueue::getSize() const { return waiting.size(); }
+static void drain() { serviceAsked = false; auto *q = drv->fq; while (q && q->running && !q->stalled && !waiting.empty()) { UInt32 r = drv->outputPacket(waiting.front(), NULL); if (r == kIOReturnOutputStall) { q->stalled = true; break; } waiting.pop_front(); } }
+
+static void pump() { uint8_t b[20000]; ssize_t n; while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > 0) wire.emplace_back(b, b + n); }
+static bool irqUp() {
+	if (irqMsi) { volatile uint32_t *p = (volatile uint32_t *)(ram + msiPage); if (!*p) return false; *p = 0; return true; }
+	uint32_t c = ccfg(4, 4); return (c & (1u << 19)) && !(c & 0x400);
+}
+static void sources(bool interrupts, bool timers) {
+	auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
+	for (unsigned i = 0; i < 16; i++) { auto *e = wl->src[i]; if (!e || !e->enabled) continue;
+		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; f->act(f->owner, f, 1); } }
+		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; k->act(k->owner, k, 1); } }
+		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; t->act(t->owner, t); } }
+	}
+}
+static void go(unsigned ms, bool interrupts = true, bool timers = true) { while (ms--) { clockStep(1000000); pump(); sources(interrupts, timers); if (serviceAsked && timers) drain(); } }
+
+static uint8_t mac[6]; static uint32_t serial;
+static std::vector<uint8_t> frame(bool out, uint32_t n) {
+	std::vector<uint8_t> f(60 + (n * 97) % 1450); static const uint8_t peer[6] = {2, 0, 0, 0, 0, 9};
+	for (size_t i = 14; i < f.size(); i++) f[i] = (uint8_t)(i * 7 + n * 13 + out);
+	memcpy(&f[0], out ? peer : mac, 6); memcpy(&f[6], out ? mac : peer, 6); f[12] = 0x88; f[13] = 0xb5; memcpy(&f[14], &n, 4); return f;
+}
+static void queueFrame(uint32_t n) { auto *m = new fake_mbuf; m->d = frame(true, n); waiting.push_back(m); drain(); }
+static unsigned countGood(std::vector<std::vector<uint8_t>> &v, bool out, uint32_t from, uint32_t to) { unsigned k = 0; for (uint32_t n = from; n < to; n++) { auto f = frame(out, n); for (auto &g : v) if (g.size() >= f.size() && !memcmp(&g[0], &f[0], f.size())) { k++; break; } } return k; }
+static bool linkWait(unsigned ms) { for (unsigned i = 0; i < ms; i += 50) { if (drv->link & kIONetworkLinkActive) return true; go(50); } return drv->link & kIONetworkLinkActive; }
+static struct sockaddr_un peerAddr;
+static void inject(uint32_t n) { auto f = frame(false, n); sendto(net, &f[0], f.size(), MSG_DONTWAIT, (sockaddr *)&peerAddr, sizeof(peerAddr)); }
+static void traffic(const char *what, unsigned n = 60) {
+	if (!linkWait(12000)) { check(false, "%s: no link", what); return; }
+	go(1200); wire.clear(); up.clear(); uint32_t a = serial; serial += n;
+	for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3); usleep(300); }
+	for (int i = 0; i < 40 && (countGood(wire, true, a, serial) < n || countGood(up, false, a, serial) < n); i++) { go(50); usleep(2000); }
+	unsigned o = countGood(wire, true, a, serial), in = countGood(up, false, a, serial);
+	check(o == n && in == n, "%s: %u of %u frames sent, %u of %u received", what, o, n, in, n);
+}
+static bool foreign(const char *what) {   // everything outside our drivers' memory is somebody else's
+	uint64_t p = 1u << 20; for (;; ) { auto i = live.lower_bound(p); uint64_t end = i == live.end() ? heap : i->first; if (end < p) end = p;
+		for (uint64_t x = p; x < end; x++) if (ram[x] != POISON && x >= heapBase) { bool stale = false; for (auto &l : live) if (x >= l.first && x < ((l.first + l.second + 4095) & ~4095ull)) stale = true; if (!stale) { check(false, "%s: the chip wrote into foreign memory at %#llx", what, (unsigned long long)x); return false; } }
+		if (i == live.end()) break; p = i->first + ((i->second + 4095) & ~4095ull); }
+	check(true, "%s: no foreign memory written", what); return true;
+}
+
+static void setupDevice(uint32_t command) {
+	static const uint32_t bars[6] = {0x10, 0x14, 0x18, 0x1c, 0x20, 0x24}; uint32_t at = barPA;
+	ccfgw(4, 0, 2);
+	for (int b = 0; b < 6; b++) { ccfgw(bars[b], 0xffffffff, 4); uint32_t v = ccfg(bars[b], 4); if (!v) continue; if (v & 1) { ccfgw(bars[b], 0xc000 + b * 0x100, 4); continue; }
+		uint64_t len = ~(v & ~15u) + 1u; at = (at + len - 1) & ~(uint32_t)(len - 1); ccfgw(bars[b], at, 4); barAt[b] = at; at += len; if (regs > b) regs = b;
+		if (!bar[b]) { barLen[b] = len; bar[b] = (uint8_t *)mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); } if ((v & 6) == 4) ccfgw(bars[++b], 0, 4); }
+	uint8_t c = 0; nub->findPCICapability(5, &c);
+	if (c) { bool w = ccfg(c + 2, 2) & 0x80; ccfgw(c + 4, msiPage, 4); if (w) ccfgw(c + 8, 0, 4); ccfgw(c + (w ? 12 : 8), 0x4141, 2); ccfgw(c + 2, (ccfg(c + 2, 2) & ~0x70) | 1, 2); irqMsi = true; }
+	ccfgw(4, command, 2); busOn = (command & 4) != 0;
+}
+static bool up1() { nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; if (!drv->probe(nub, &s)) { check(false, "probe refused the chip"); return false; }
+	bool ok = drv->start(nub); check(ok, "start()"); if (!ok) { drv->release(); drv = NULL; return false; }
+	drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
+static void enable() { check(drv->enable(nif) == kIOReturnSuccess, "enable()"); if (drv->fq) drv->fq->running = true; }
+static void quiet(const char *what, bool last = false) { if (last || !chip->keeps) check(!master(), "%s: bus mastering off", what); }
+static void down() { drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
+
+int main(int argc, char **argv) {
+	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
+	setvbuf(stdout, NULL, _IOLBF, 0); verbose = getenv("V") != NULL; netDir = argv[4];
+	auto conn = [](const char *p) { sockaddr_un a{}; a.sun_family = AF_UNIX; strlcpy(a.sun_path, p, sizeof(a.sun_path)); int s = socket(AF_UNIX, SOCK_STREAM, 0); for (int i = 0; i < 200; i++) { if (!connect(s, (sockaddr *)&a, sizeof(a))) return s; usleep(50000); } _exit(3); };
+	qs = conn(argv[2]); qmp = conn(argv[3]); line(qmp); qmpDo("\"qmp_capabilities\"");
+	net = socket(AF_UNIX, SOCK_DGRAM, 0); sockaddr_un me{}; me.sun_family = peerAddr.sun_family = AF_UNIX; snprintf(me.sun_path, sizeof(me.sun_path), "%s/us", argv[4]); snprintf(peerAddr.sun_path, sizeof(peerAddr.sun_path), "%s/qemu", argv[4]); if (bind(net, (sockaddr *)&me, sizeof(me))) return 3;
+	int fd = open(argv[5], O_RDWR); ram = (uint8_t *)mmap(NULL, ramSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); memset(ram + heapBase, POISON, ramSize - heapBase);
+	struct sigaction sa{}; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sa.sa_sigaction = segv; sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sa.sa_sigaction = trap; sigaction(SIGTRAP, &sa, NULL);
+	std::vector<std::string> want; for (int i = 6; i < argc; i++) if (!strcmp(argv[i], "--trace")) trace = fopen(argv[++i], "w"); else want.push_back(argv[i]);
+	auto on = [&](const char *s) { phase = s; if (want.empty()) return true; for (auto &w : want) if (w == s) return true; return false; };
+	nub = new IOPCIDevice; setupDevice(2);
+	auto T = [&](const char *m) { if (trace) fprintf(trace, "== %s\n", m); };
+
+	phase = "start"; T("start"); if (!up1()) return 1;
+	T("enable"); enable(); T("run"); traffic("first traffic");
+	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
+	if (on("down-up")) { drv->disable(nif); quiet("after disable()"); drv->disable(nif); quiet("after a second disable()"); enable(); traffic("after down, down, up"); }
+	if (on("idle")) { unsigned r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
+	if (on("sleep")) { bool pm = drv->registerWithPolicyMaker(drv) == kIOReturnSuccess; check(pm, "the driver takes part in sleep");
+		if (pm) { drv->disable(nif); drv->setPowerState(0, drv); } quiet("asleep"); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c);
+		if (pm) { drv->setPowerState(1, drv); enable(); } traffic("after waking"); }
+	if (on("sleep-down")) { drv->disable(nif); drv->setPowerState(0, drv); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c); drv->setPowerState(1, drv); quiet("awake with the interface down"); enable(); traffic("up after waking"); }
+	auto keepQueueing = [&](unsigned ms) { for (unsigned i = 0; i < ms; i += 100) { if (waiting.size() < 600) queueFrame(serial++); go(100); } };
+	if (on("stuck")) { unsigned r = resets; bellStuck = true; uint64_t t = now; while (now - t < 15000000000ull && resets == r) keepQueueing(100); double s = (now - t) / 1e9;
+		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }
+	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(21000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 21 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
+	if (on("paused") && chip->pauseMask) { unsigned r = resets; pausedNow = true; keepQueueing(12000); check(resets == r, "a paused link is no fault (%u resets)", resets - r); pausedNow = false; keepQueueing(200); go(7000); drv->fq->flush(); traffic("after the pause"); }
+	if (on("cable")) { bellStuck = true; for (int i = 0; i < 3; i++) queueFrame(serial++);   // frames are left in the ring when the link goes
+		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
+		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
+	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
+	if (on("restart")) { unsigned r = resets; drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); if (chip->keeps) check(resets > r, "told to restart: the chip is reset"); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
+		for (int i = 0; i < 8; i++) inject(900000 + i); go(100, false, false); usleep(20000); foreign("after the restart");
+		if (!up1()) return 1; enable(); traffic("the next system"); }
+	if (on("previous-owner") && !chip->keeps) {   // whoever had the card before us never stopped it, and its memory is somebody else's now
+		drv->disable(nif); enable(); linkWait(12000); go(1500); live.clear(); memset(ram + heapBase, POISON, heap - heapBase); drv = NULL; waiting.clear();
+		uint32_t c = ccfg(4, 2); ccfgw(4, c & ~4u, 2); busOn = 0; for (int i = 0; i < 4; i++) { inject(910000 + i); usleep(3000); }
+		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
+	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(); }
+	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
+}

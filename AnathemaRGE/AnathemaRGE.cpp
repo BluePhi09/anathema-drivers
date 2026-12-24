@@ -19,6 +19,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -72,6 +73,7 @@ public:
 
     /* called from the rge(4) port through struct rge_softc */
     void input(const uint8_t *data, int len, int csum, int vtag);
+    void busMaster(bool on) { anaPCIMaster(pci, on); }
     void txDone();
     void inputError() { inErrors++; }
     void outputError(int collision) {
@@ -138,6 +140,7 @@ OSDefineMetaClassAndStructors(AnathemaRGE, IOEthernetController)
 static void rgeInput(void *ctx, const uint8_t *data, int len, int csum, int vtag) {
     ((AnathemaRGE *)ctx)->input(data, len, csum, vtag);
 }
+static void rgeBusMaster(void *ctx, int on) { ((AnathemaRGE *)ctx)->busMaster(on != 0); }
 static void rgeTxDone(void *ctx) { ((AnathemaRGE *)ctx)->txDone(); }
 static void rgeInputError(void *ctx) { ((AnathemaRGE *)ctx)->inputError(); }
 static void rgeOutputError(void *ctx, int collision) { ((AnathemaRGE *)ctx)->outputError(collision); }
@@ -346,12 +349,17 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
         return;
     }
     rge_tick(&sc);
-    /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero */
+    /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero. Not without a link: the
+     * frames wait for it then. */
+    if (sc.sc_timer > 0 && linkSpeed == 0) sc.sc_timer = RGE_TX_TIMEOUT;
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        LOG("watchdog timeout");
+        LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
+            sc.rge_txq_prodidx, sc.rge_txq_considx, RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
         watchdogs++;
         if (stats) stats->outputErrors++;
         rge_init(&sc);
+        txUnkicked = 0;
+        txDone();   /* the ring is empty now, and no interrupt will tell a stalled queue */
     }
     updateLink();
     updateStats();
@@ -429,6 +437,7 @@ bool AnathemaRGE::start(IOService *provider) {
     sc.sc_ctx = this;
     sc.sc_input = rgeInput;
     sc.sc_txdone = rgeTxDone;
+    sc.sc_busmaster = rgeBusMaster;
     sc.sc_ierror = rgeInputError;
     sc.sc_oerror = rgeOutputError;
     sc.sc_random = rgeRandom;
@@ -461,6 +470,11 @@ bool AnathemaRGE::start(IOService *provider) {
         if (msiIndex >= 0) sc.rge_flags |= RGE_FLAG_MSI;
         UInt8 pcie = 0;
         if (pci->findPCICapability(kIOPCICapabilityIDPCIExpress, &pcie)) sc.sc_pcie_off = pcie;
+
+        /* Reset and our ring addresses in BEFORE the interrupt: macOS 27.3 switches bus mastering on by itself for it */
+        touched = true;
+        if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
+        attached = true;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRGE::interruptFilter),
@@ -468,11 +482,8 @@ bool AnathemaRGE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
 
-    touched = true;
-    if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
-    pci->setBusMasterEnable(true);
-    attached = true;
     irq->enable();
+    busMaster(false);                   /* macOS switched it on; ours comes with rge_init */
 
     kick = IOInterruptEventSource::interruptEventSource(this,
         OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::kickTx));
@@ -597,7 +608,6 @@ IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
         return kIOReturnSuccess;
     }
     pci->setMemoryEnable(true);
-    pci->setBusMasterEnable(true);
     asleep = false;
     LOG("awake");
     if (enabled) {
@@ -682,7 +692,6 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     int used = rge_encap(&sc, idx, (int)len);
     framesOut++;
     sc.rge_txq_prodidx = (idx + used) % RGE_TX_CNT;
-    sc.sc_timer = 5;
     if (++txUnkicked >= RGE_TX_KICK) {
         txUnkicked = 0;
         rge_txstart(&sc);
