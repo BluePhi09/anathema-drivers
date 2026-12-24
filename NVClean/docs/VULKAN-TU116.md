@@ -69,6 +69,9 @@ if the collection has NVClean. `nvk-files.json` lists the installed files with h
 `/private/var/db/nvclean.accel` in the same step**, or a card that was switched off after two failures stays off. The trust list doesn't need it: it holds Apple's programs only, and this library is signed ad hoc by
 the linker, as Venus and lavapipe are.
 
+The library's place and name are fixed: the Metal layer will open its drivers as `/Library/Anathema/Vulkan/lib/libvulkan_NAME.dylib`, a real file, root:wheel, 755, in folders only root can write to. The manifest in
+`/usr/local/share/vulkan/icd.d` is for programs that use Vulkan themselves.
+
 **The same for hasvk (Haswell), later:** another Mesa commit (`6ba18dfd`) and series; `-Dvulkan-drivers=intel_hasvk`; no Rust, no bindgen or cbindgen, the same `mesa_clc` and `vtn_bindgen2`, built from the same tree;
 the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its own by-hand list in `package.py` (`include/drm-uapi/dma-buf.h` is GPL-2.0 WITH Linux-syscall-note, which is allowed).
 
