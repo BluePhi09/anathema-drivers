@@ -1252,13 +1252,17 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     if (c->submitted && !c->lost && !(c->off && closing)) {
         gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));
         // a program that ends: a second for all its channels, not five for each
-        const uint64_t until = closing && nvc_accel_rule(NVC_RULE_CLOSE) ? closeBy : mk_now_ns() + 5000000000ull;
+        const uint64_t from = mk_now_ns(), until = closing && nvc_accel_rule(NVC_RULE_CLOSE) ? closeBy : from + 5000000000ull;
         while (nvc_accel_chan_completed(c->nv) < c->submitted && !nvc_accel_chan_error(c->nv) && mk_now_ns() < until) IOSleep(1);
-        if (nvc_accel_chan_error(c->nv) && nvc_accel_chan_timed_out(c->nv)) {
-            IOLockLock(pollLock);
-            chargeLocked(c, limitNs());
-            IOLockUnlock(pollLock);
-        }
+        const bool failed = nvc_accel_chan_error(c->nv), stuck = !failed && nvc_accel_chan_completed(c->nv) < c->submitted;
+        // stuck: a program that ends before the card's own limit is up pays too, or it could start such a job, end, and come back for
+        // ever. Only if it is the one on the card while WindowServer waits; where that can't be seen (-1), if the card has finished
+        // nobody's job meanwhile
+        const int on = stuck ? nvc_accel_chan_on_card(c->nv) : 0;
+        IOLockLock(pollLock);
+        if (failed && nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
+        else if (stuck && !c->paid && wsBusyAt > from && (on < 0 ? cardAt < from : on & 1)) chargeLocked(c, mk_now_ns() - from);
+        IOLockUnlock(pollLock);
     }
     if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
     IOLockLock(lock);
