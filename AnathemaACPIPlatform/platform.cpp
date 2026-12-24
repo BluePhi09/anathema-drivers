@@ -169,6 +169,8 @@ void AnathemaPlatform::startCPUs() {
     IOLog("AnathemaACPI: %u CPUs, %u I/O APIC inputs\n", (unsigned)ncpus, ioapic ? (unsigned)ioapic->count : 0);
 }
 
+extern "C" void anathema_sse_start(void);        // ssealign/trap.c
+
 bool AnathemaPlatform::start(IOService *provider) {
     ioapicName = OSSymbol::withCString("io-apic");
     nextMessagedVector = 0x70;
@@ -179,6 +181,7 @@ bool AnathemaPlatform::start(IOService *provider) {
     publishResource("IORTC", this);
     startNVRAM();
     startSleep();
+    anathema_sse_start();
     return true;
 }
 

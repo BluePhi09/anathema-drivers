@@ -50,8 +50,10 @@ bool IwlBackend::gen3RxSkip(uint32_t slot, uint32_t off)
 	bool more = ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags & IWL_RX_CD_FLAGS_FRAGMENTED;
 	bool skip = more || rxJoined;
 	rxJoined = more;
-	if (skip)
+	if (skip) {
 		stats.rxDropped++;
+		stats.dropPieces++;
+	}
 	return skip;
 }
 

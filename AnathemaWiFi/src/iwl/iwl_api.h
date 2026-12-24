@@ -229,6 +229,7 @@ struct iwl_cmd_header_wide {
 #define SCAN_ABORT_UMAC                 0xe
 #define SCAN_COMPLETE_UMAC              0xf
 #define ADD_STA                         0x18
+#define IWL_ADD_STA_SUCCESS             1       /* its answer, in the low byte; most others say 0 */
 #define REMOVE_STA                      0x19
 #define TX_CMD                          0x1c
 #define TXPATH_FLUSH                    0x1e
@@ -524,6 +525,12 @@ struct iwl_tx_queue_cfg_rsp {
 	uint16_t write_pointer;
 	uint16_t reserved;
 } IWL_PACKED;
+/* the queue the firmware made, or -1. flags repeat the queue's configuration: a real AX201 answers 1, "enabled", with
+ * every good queue. iwx and iwlwifi do not look at them either */
+static inline int iwl_scd_queue_made(const struct iwl_tx_queue_cfg_rsp *r, uint32_t len)
+{
+	return len == sizeof *r && r->queue_number != 0 && r->queue_number < 512 ? r->queue_number : -1;
+}
 #define IWL_SEC_KEY_FLAG_CIPHER_CCMP    0x02
 #define IWL_SEC_KEY_FLAG_MCAST_KEY      IWL_BIT(6)
 struct iwl_sec_key_cmd {
