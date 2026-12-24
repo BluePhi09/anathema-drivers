@@ -149,8 +149,8 @@ What the system drive needs besides macOS 27.3, for WindowServer to draw through
 | What | Where, owner and mode |
 |---|---|
 | both firmware files of the card's generation (above) | `/private/var/db/nvclean/`, root:wheel, 644; the kernel reads them, and without them the card is not started |
-| the Vulkan loader and NVK with its ICD file | `/Library/Anathema/Vulkan/`, root:wheel, readable by `_windowserver` |
-| the Metal layer, `AnathemaMetal.bundle` | `/System/Library/Extensions/` |
+| the Vulkan loader and NVK with its ICD file | `/Library/Anathema/Vulkan-MARK/` (`tools/m27/metal/mark.sh`), root:wheel, readable by `_windowserver` |
+| the Metal layer, `AnathemaMetal-MARK.bundle` | `/System/Library/Extensions/` |
 | the CoreDisplay vendor patch | in the shared cache, which is signed again ad hoc and **no longer carries Apple's signature**: a relaxed check, only for test disks |
 
 Boot arguments: `nvc_pipe=1 anametal=1 anaiop=1 kernel_stack_pages=8`; AnathemaAccel has to be in the kext collection.
