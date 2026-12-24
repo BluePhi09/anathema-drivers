@@ -71,17 +71,34 @@ int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t bo_offset, uint6
 int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size);
 int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on);
 
+/* Who gets the card, and for how long (accel.c, "whose turn"). nvc_rules=MASK: the rules in force, all of them by default. */
+enum { NVC_RULE_FIRST = 1, NVC_RULE_PREEMPT = 2, NVC_RULE_LIMIT = 4, NVC_RULE_ACCOUNT = 8, NVC_RULE_RESERVE = 16, NVC_RULE_CLOSE = 32 };
+int nvc_accel_rule(uint32_t rule);
+#define NVC_LIMIT_MS 1000               /* a job that keeps others off the card longer is ended with its channel (nvc_joblimit=ms) */
+#define NVC_LIMIT_SHORT_MS 200          /* the same while a user's account of lost time is over (losttime.h) */
+uint32_t nvc_accel_limit_ms(void);      /* the usual one */
+int nvc_accel_time_limit(uint32_t ms);  /* calls RM: no locks that EXEC takes */
+
 /* Channels: a GPFIFO channel on a runlist with the engine objects asked for; the kernel writes GPFIFO entries for
  * EXEC and a semaphore release after them. push returns the completion value that release writes; completed reads
  * the last value the GPU wrote. */
 #define NVC_ACCEL_CHAN_SYSTEM 0x11000  /* system memory of a channel: its block and its error notifier */
+/* first: WindowServer's channel, which gets its turn between any two others */
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subchannels,
-                         uint32_t n, nvc_accel_chan **out);
+                         uint32_t n, int first, nvc_accel_chan **out);
 void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch);
+/* Interrupting a channel inside a job (accel.c, "interrupting a job"): how much memory that takes (0: never for this one), whether the
+ * card works on it, off and on again, and the buffer itself, for a channel that is off the card. The memory outlives the channel. */
+#define NVC_LONG_JOB_MS 10
+uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch);
+int nvc_accel_chan_on_card(nvc_accel_chan *ch);
+int nvc_accel_chan_run(nvc_accel_chan *ch, int on);
+int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem);
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch);              /* free GPFIFO entries */
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq);
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch);
 int nvc_accel_chan_error(nvc_accel_chan *ch);                  /* nonzero: the channel is dead (device lost) */
+int nvc_accel_chan_timed_out(nvc_accel_chan *ch);              /* ... because its job kept others off the card */
 void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why); /* a stuck channel in the log, before it is freed */
 /* The channel's state as memory shows it, without asking RM: the ring, the completion value, the error notifier. */
 struct nvc_accel_chan_info {

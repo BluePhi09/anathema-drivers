@@ -21,6 +21,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <time.h>
 #include <sys/mman.h>
 #include "../src/nvos/accel.c"
 #include "../src/nvos/family.c"
@@ -50,15 +51,19 @@ static struct obj { NvHandle client, h, parent; NvU32 cls; int mem, maps, sparse
 static struct mem { int refs, vram; NvU64 size; NvU8 *va; NvU64 *pages; } mems[NMEM];
 static NvU8 vram[NMEM][0x200000] __attribute__((aligned(4096)));        /* memory i, at BUS_AT(i) */
 static struct dma { NvHandle client, hDma; int mem; NvU64 va, off, size; int snoop; NvU32 kind; } dmas[NOBJ];
-#define NCHAN 20                /* more than the 16 the driver lets a program have */
+#define NCHAN 48                /* more than the 16 the driver lets a program have, and than thirty programs with one each */
 static struct chan {
     NvHandle client, h;
     int sched, dead, userd, err;
     NvU32 token, get, entries, at;      /* at: where in the push at get it goes on */
     int waiting;
+    int level;                          /* interleave level, -1: never set */
+    int slow;                           /* each of its jobs takes so many ms */
+    NvU64 busyUntil;                    /* the one it is at */
+    NvU64 ctx, ctxSize;                 /* buffers for being interrupted inside a job: with them others go on meanwhile */
     NvU64 gpfifo;
 } chans[NCHAN];
-static NvU32 tokensGiven;              /* bit i: channel slot i has had its token */
+static NvU64 tokensGiven;              /* bit i: channel slot i has had its token */
 static struct { NvHandle h; int kernel; } clients[4096];       /* never used again */
 static int nclient, channelPriv = -1, eventArmed;
 static NvU32 failDup, failMap;
@@ -73,6 +78,12 @@ static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
 int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_bad_program, model_old_data;
 int model_lenient, model_ignored;       /* gpumodel.h */
+int model_slow_ms;      /* channels made from now on have jobs of that length */
+int model_endless;      /* 1: the next work that starts is a draw that never ends, and nothing else runs until the time limit ends it */
+int model_interleaved, model_limit_ms = 4295;   /* the policy; RM's own limit */
+static int stuckChan = -1, firstChan;
+static NvU64 stuckSince;
+static NvU64 modelMs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (NvU64)t.tv_sec * 1000 + (NvU64)t.tv_nsec / 1000000; }
 int model_refuse;       /* the method that starts an engine: the card refuses it and RM kills the channel (Xid 13) */
 #define CHECK(c) do { if (!(c)) model_failed(#c, __LINE__); } while (0)
 
@@ -296,9 +307,9 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
         for (i = 0; i < NCHAN && chans[i].h; i++) ;
         CHECK(i < NCHAN && userd && userd->mem && err && err->mem && find(c, cp->hVASpace) && !(cp->gpFifoEntries & (cp->gpFifoEntries - 1)));
         if (i == NCHAN || !userd || !err) return NV_ERR_INVALID_ARGUMENT;
-        tokensGiven |= 1u << i;
+        tokensGiven |= 1ull << i;
         chans[i] = (struct chan){ .client = c, .h = h, .userd = userd->mem, .err = err->mem, .token = 0x10000u + (NvU32)i + 1,
-                                  .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
+                                  .level = -1, .slow = model_slow_ms, .entries = cp->gpFifoEntries, .gpfifo = cp->gpFifoOffset };
         __builtin_memset(&engines[i], 0, sizeof(engines[i]));
         engines[i].who = &chans[i];
         channelPriv = kernelClient(c);
@@ -306,6 +317,37 @@ static NvU32 allocObject(nvidia_kernel_rmapi_ops_t *o, int kernel)
     if ((cls & 0xff) == 0xb5) CHECK(((NVB0B5_ALLOCATION_PARAMETERS *)p)->engineType == PARTNER || model_fail_op);
     if (!(x = add(c, h, parent, cls, m))) return NV_ERR_NO_MEMORY;
     if (cls == NV50_MEMORY_VIRTUAL) { x->va = mp->offset; x->size = mp->size; x->sparse = !!(mp->flags & NVOS32_ALLOC_FLAGS_SPARSE); x->pages = pages; }
+    return 0;
+}
+
+static NvU32 ctxSizeOf(NvU32 id)
+{
+    static const NvU32 graphics[6] = { 12058624, 1997824, 2150400, 131072, 6141056, 532480 };
+    return id >= 0xa && id <= 0xf ? graphics[id - 0xa] : 0;
+}
+static int covered(NvHandle c, NvU64 va, NvU64 size)
+{
+    for (int i = 0; i < NOBJ; i++) if (dmas[i].size && dmas[i].client == c && va >= dmas[i].va && va + size <= dmas[i].va + dmas[i].size) return 1;
+    return 0;
+}
+/* the card writes to these addresses whenever it interrupts the channel: each must be there, large enough and apart from the others */
+static NvU32 preemptBind(NvHandle c, NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS *b)
+{
+    struct chan *ch = chanOf(c, b->hChannel);
+    NvU64 need[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END] = { ctxSizeOf(0xa) }, lo = ~0ull, hi = 0;
+    CHECK(ch && b->hClient == c);
+    if (!ch) return NV_ERR_INVALID_OBJECT_HANDLE;
+    CHECK(!ch->sched && ch - chans != stuckChan && !ch->ctx);           /* only between two jobs, and once */
+    CHECK(b->flags && b->cilpPreemptMode != NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CILP);
+    if (b->flags & 2) for (NvU32 i = 1; i < 5; i++) need[i] = ctxSizeOf(0xb + i);
+    for (int i = 0; i < NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END; i++) if (need[i]) {
+        const NvU64 at = b->vMemPtrs[i];
+        CHECK(at && covered(c, at, need[i]));
+        for (int k = 0; k < i; k++) CHECK(!need[k] || at >= b->vMemPtrs[k] + need[k] || b->vMemPtrs[k] >= at + need[i]);
+        if (at < lo) lo = at;
+        if (at + need[i] > hi) hi = at + need[i];
+    }
+    ch->ctx = lo; ch->ctxSize = hi - lo;
     return 0;
 }
 
@@ -343,10 +385,29 @@ static NvU32 control(NvHandle c, NvHandle h, NvU32 cmd, void *p)
         model_dumps++;
         break;
     case NVA06F_CTRL_CMD_GPFIFO_SCHEDULE: CHECK(ch); if (ch) ch->sched = ((NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *)p)->bEnable; break;
+    case NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES: {   /* an RTX 3070's */
+        NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS *e = p;
+        CHECK(kernelClient(c) == 1);
+        e->size = ctxSizeOf(e->engineId); e->alignment = 4096;
+        break; }
     case NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN:
         CHECK(ch);
         if (ch) ((NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS *)p)->workSubmitToken = ch->token;
         break;
+    case NV2080_CTRL_CMD_FIFO_CONFIG_CTXSW_TIMEOUT:
+        CHECK(kernelClient(c) == 1 && ((NV2080_CTRL_FIFO_CONFIG_CTXSW_TIMEOUT_PARAMS *)p)->bEnable);
+        model_limit_ms = (int)((NvU64)((NV2080_CTRL_FIFO_CONFIG_CTXSW_TIMEOUT_PARAMS *)p)->timeout * 1024 / 1000000);
+        break;
+    case NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY:
+        CHECK(kernelClient(c) == 1);
+        model_interleaved = ((NV2080_CTRL_FIFO_RUNLIST_SET_SCHED_POLICY_PARAMS *)p)->schedPolicy == NV2080_CTRL_FIFO_RUNLIST_SCHED_POLICY_CHANNEL_INTERLEAVED;
+        break;
+    case NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL:
+        CHECK(ch && !ch->sched);
+        if (ch) ch->level = (int)((NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS *)p)->channelInterleaveLevel;
+        break;
+    case NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE: CHECK(!"the mode without buffers"); break;       /* RM takes it, and the card writes to nowhere */
+    case NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND: return preemptBind(c, p);
     case NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION: eventArmed = count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1; break;
     }
     return 0;
@@ -439,6 +500,9 @@ static void rm(nvidia_kernel_rmapi_ops_t *o, int kernel)
     case NV04_MAP_MEMORY_DMA: *st = mapDma(o); break;
     case NV04_UNMAP_MEMORY_DMA: {
         int i;
+        for (i = 0; i < NCHAN; i++)     /* a channel's buffers go after it */
+            CHECK(!chans[i].h || !chans[i].ctx || chans[i].client != o->params.unmapMemoryDma.hClient || o->params.unmapMemoryDma.dmaOffset >= chans[i].ctx + chans[i].ctxSize ||
+                  o->params.unmapMemoryDma.dmaOffset + 0x200000 <= chans[i].ctx);
         for (i = 0; i < NOBJ; i++)
             if (dmas[i].size && dmas[i].client == o->params.unmapMemoryDma.hClient && dmas[i].hDma == o->params.unmapMemoryDma.hDma &&
                 dmas[i].va == o->params.unmapMemoryDma.dmaOffset) break;
@@ -452,27 +516,60 @@ void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops) { rm(ops, 1);
 void NV_API_CALL nvc_rm_user_op(void *ops) { rm(ops, 0); }
 
 /* ---- the GPU ---------------------------------------------------------------------------------------------------------- */
+/* how many channels have this level */
+int model_channels(int level) { int n = 0; for (int i = 0; i < NCHAN; i++) n += chans[i].h && chans[i].level == level; return n; }
 /* one look at the doorbell and at the channels that wait; nonzero if there was something to do */
+int model_bound(void) { int n = 0; for (int i = 0; i < NCHAN; i++) n += chans[i].h && chans[i].ctx; return n; }
 int model_gpu(void)
 {
     NvU32 token = __atomic_exchange_n(&doorbellReg, 0, __ATOMIC_ACQ_REL);
     int waiting = 0, rung = 0;
     for (int i = 0; i < NCHAN; i++) waiting |= __atomic_load_n(&chans[i].waiting, __ATOMIC_RELAXED);
-    if (!token && !waiting) return 0;
+    if (!token && !waiting && stuckChan < 0) return 0;
     model_enter();
+    /* a draw that never ends has the engine: the limit runs while somebody else wants it, then that channel dies */
+    if (stuckChan >= 0) {
+        int others = 0;
+        struct chan *s = &chans[stuckChan];
+        if (!s->h) stuckChan = -1;              /* freed: RM takes it off the engine */
+        else if (s->busyUntil && modelMs() >= s->busyUntil) { firstChan = stuckChan + 1; stuckChan = -1; }     /* its job is done */
+        else {
+            for (int i = 0; i < NCHAN; i++)
+                if (chans[i].h && i != stuckChan && chans[i].sched && !chans[i].dead)
+                    others |= chans[i].get != ((volatile NvU32 *)memAt(chans[i].userd, CHAN_USERD))[USERD_GP_PUT / 4];
+            if (!others) stuckSince = modelMs();
+            else if (modelMs() - stuckSince >= (NvU64)model_limit_ms) {
+                NvU8 *n = memAt(s->err, 0);
+                *(NvU32 *)(n + 8) = 109;
+                __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
+                s->dead = 1;
+                stuckChan = -1;
+            }
+        }
+        for (int i = 0; i < NCHAN; i++) if (chans[i].h && !chans[i].dead) chans[i].waiting = 1;
+        if (stuckChan >= 0) { model_leave(); return 0; }
+    }
     /* one register stands for the doorbell: of two rings close together only the last is seen. So a ring with a token
      * that some channel has, or had, is a ring for all of them: the channel of the last ring may be gone by now, and the
      * one whose ring it covered still waits. */
     rung = token > 0x10000u && token <= 0x10000u + NCHAN && (tokensGiven >> (token - 0x10001u) & 1);
-    for (int i = 0; i < NCHAN; i++) {
+    for (int k = 0; k < NCHAN; k++) {
+        const int i = (firstChan + k) % NCHAN;
         struct chan *ch = &chans[i];
         volatile NvU32 *userd;
         int rc = GM_ON;
         if (!ch->h || (!rung && !ch->waiting) || !ch->sched || ch->dead || model_hang) continue;
         userd = (volatile NvU32 *)memAt(ch->userd, CHAN_USERD);
         ch->waiting = 0;
+        if (model_endless && ch->get != userd[USERD_GP_PUT / 4]) { model_endless = 0; stuckChan = i; stuckSince = modelMs(); break; }
         while (ch->get != userd[USERD_GP_PUT / 4]) {
             NvU32 e[2];
+            if (ch->slow && !ch->busyUntil) {
+                ch->busyUntil = modelMs() + (NvU64)ch->slow;
+                if (!ch->ctx) { stuckChan = i; stuckSince = modelMs(); break; }
+            }
+            if (ch->slow && modelMs() < ch->busyUntil) { ch->waiting = 1; break; }     /* it lets the others in meanwhile */
+            ch->busyUntil = 0;
             CHECK(userd[USERD_GP_PUT / 4] < ch->entries);
             if (!gpuRead(ch->client, ch->gpfifo + ch->get * 8, e, 8) ||
                 (rc = gm_push(&engines[i], (e[0] & ~3u) | (NvU64)(e[1] & 0xff) << 32, e[1] >> 10 & 0x1fffff, &ch->at)) == GM_FAULT || rc == GM_REFUSED) {
@@ -489,6 +586,7 @@ int model_gpu(void)
             ch->get = (ch->get + 1) % ch->entries;
             if (model_turing) userd[USERD_GP_GET / 4] = ch->get;
         }
+        if (stuckChan >= 0) break;
     }
     model_leave();
     return !!token;
@@ -506,6 +604,10 @@ NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool 
     __builtin_memset(s, 0, sizeof *s);
     CHECK((ch = chanOf(hClient, hChannel)));
     s->doorbell = DOORBELL;
+    if (ch && !(model_turing == 1)) {
+        s->chram_at = 0x1000;
+        s->chram = 1u << 1 | (ch - chans == stuckChan || (ch->busyUntil && ch->sched) ? 1u << 7 | 1u << 6 : 0);
+    }
     if (ramfc && ch) { s->ramfc = 0x1000; s->fc[38] = ch->get; }
     model_leave();
     return 0;
