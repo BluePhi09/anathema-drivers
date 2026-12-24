@@ -3,13 +3,16 @@
  * stand-ins in tools/synccheck/ for the few IOKit calls it makes (one thread: a wakeup is counted, a sleep times out
  * or, in wakes(), lets "another thread" do one thing and must be woken by it).
  *
- * The rule tested throughout: whenever a point becomes reached, sleeping waiters are woken. The first case is the bug
+ * The rule tested throughout: whenever a point becomes reached, those who sleep for it are woken, and nobody else is. The first case is the bug
  * AnathemaNouveau found: binding a point to a sequence number that had already completed signalled it without a wakeup.
  *
  * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
+#include <time.h>
+#include <initializer_list>
 #include "../src/kext/gpusync.h"
+#include <IOKit/IOLocks.h>
 
 int synccheck_wakeups, synccheck_sleeps, synccheck_overslept;
 void (*synccheck_other)(void);
@@ -59,7 +62,7 @@ static void wakes(void)
     CHECK(gsync_bind(wa, 7, wf, 3));
     CHECK(wokenFence(9, [] { gsync_fence_lost(wf); }, kIOReturnAborted));
     CHECK(gsync_value(wa) == 7);
-    CHECK(woken(0, 99, [] { wClosing = true; gsync_kick(); }, kIOReturnNotAttached));   /* the connection closes */
+    CHECK(woken(0, 99, [] { wClosing = true; gsync_kick(&wClosing); }, kIOReturnNotAttached));   /* the connection closes */
     wClosing = false;
     gsync_fence_ctx_destroy(wf); gsync_unref(wa); gsync_unref(wb); settle();
 }
@@ -70,20 +73,46 @@ int main()
     GSync *s = gsync_create(0), *t = gsync_create(0);
     GFenceCtx *c = gsync_fence_ctx_create();
 
+    /* how many are woken when others do something while one sleeps for a point? */
+    int w = 0;
+    IOReturn rc = 0;
+    auto during = [&](GSync *x, uint64_t v, uint32_t flags, std::function<void()> others) {
+        GSyncWaitPoint q[2] = { { x, v }, { x, v + 1000 } };
+        synccheck_asleep = others;
+        const int before = synccheck_wakeups;
+        rc = gsync_wait(q, 2, flags, 1000000, nullptr, nullptr);
+        return synccheck_wakeups - before;
+    };
+
     /* a bind to completed work: signalled at once, and waiters woken */
     gsync_fence_complete(c, 5);
-    int w = synccheck_wakeups;
-    CHECK(gsync_bind(s, 3, c, 4));
+    CHECK(during(s, 3, 0, [&] { CHECK(gsync_bind(s, 3, c, 4)); }) == 1 && !rc);
     CHECK(gsync_value(s) == 3);
-    CHECK(synccheck_wakeups > w);
 
     /* a bind to future work: submitted now (WAIT_SUBMITTED waiters woken), reached when it completes */
-    w = synccheck_wakeups;
-    CHECK(gsync_bind(s, 7, c, 9));
-    CHECK(gsync_value(s) == 3 && gsync_submitted(s) == 7 && synccheck_wakeups > w);
-    w = synccheck_wakeups;
-    gsync_fence_complete(c, 9);
-    CHECK(gsync_value(s) == 7 && synccheck_wakeups > w);
+    CHECK(during(s, 7, GSYNC_WAIT_SUBMITTED, [&] { CHECK(gsync_bind(s, 7, c, 9)); }) == 1 && !rc);
+    CHECK(gsync_value(s) == 3 && gsync_submitted(s) == 7);
+    { GSync *u = gsync_create(0); CHECK(during(u, 7, 0, [&] { CHECK(gsync_bind(u, 8, c, 12)); }) == 0 && rc == kIOReturnTimeout); gsync_unref(u); }       /* promised isn't reached */
+    CHECK(during(s, 7, 0, [&] { gsync_fence_complete(c, 9); }) == 2 && !rc);      /* and those in gsync_fence_wait */
+    CHECK(gsync_value(s) == 7);
+
+    /* nobody is woken for what doesn't concern him: another object, a point below his. All of two points: only with the last */
+    CHECK(during(s, 9, 0, [&] { gsync_signal(t, 0); GSync *o = gsync_create(0); gsync_signal(o, 50); gsync_unref(o); }) == 0 && rc == kIOReturnTimeout);
+    {
+        GSync *a = gsync_create(0), *b = gsync_create(0);
+        GSyncWaitPoint q[2] = { { a, 5 }, { b, 5 } };
+        bool one = false, two = false;
+        synccheck_asleep = [&] { w = synccheck_wakeups; gsync_signal(a, 4); CHECK(synccheck_wakeups == w); gsync_kick(&two); CHECK(synccheck_wakeups == w); gsync_signal(b, 5); gsync_signal(b, 6); CHECK(synccheck_wakeups == w + 1); gsync_signal(a, 5); };
+        CHECK(!gsync_wait(q, 2, GSYNC_WAIT_ALL, 1000000, nullptr, &one));
+        q[0].value = q[1].value = 9;
+        synccheck_asleep = [&] { one = true; w = synccheck_wakeups; gsync_kick(&one); CHECK(synccheck_wakeups == w + 1); };
+        CHECK(gsync_wait(q, 2, 0, 1000000, nullptr, &one) == kIOReturnNotAttached);
+        /* nothing of a sleeper stays behind: neither object nor list remembers it */
+        w = synccheck_wakeups; gsync_signal(a, 100); gsync_signal(b, 100); gsync_kick(&one); CHECK(synccheck_wakeups == w);
+        gsync_unref(a); gsync_unref(b);
+        synccheck_asleep = [&] { gsync_fence_complete(c, 10); };
+        CHECK(!gsync_fence_wait(c, 10, 1000000));
+    }
 
     /* waits: reached points return at once, others time out (one thread here) */
     GSyncWaitPoint p[2] = { { s, 7 }, { t, 1 } };
@@ -94,19 +123,16 @@ int main()
     /* transfer: later, and at once */
     gsync_transfer(t, 2, s, 8);
     CHECK(gsync_value(t) == 0 && gsync_submitted(t) == 0);
-    w = synccheck_wakeups;
-    gsync_signal(s, 8);
-    CHECK(gsync_value(t) == 2 && synccheck_wakeups > w);
+    CHECK(during(t, 2, 0, [&] { gsync_signal(s, 8); }) == 1 && !rc);
+    CHECK(gsync_value(t) == 2);
     gsync_transfer(t, 4, s, 8);
     CHECK(gsync_value(t) == 4);
 
     /* a lost channel signals what was bound to it, and later binds at once */
     CHECK(gsync_bind(t, 6, c, 20));
-    w = synccheck_wakeups;
-    gsync_fence_lost(c);
-    CHECK(gsync_value(t) == 6 && gsync_fence_is_lost(c) && synccheck_wakeups > w);
-    w = synccheck_wakeups;
-    CHECK(gsync_bind(t, 9, c, 30) && gsync_value(t) == 9 && synccheck_wakeups > w);
+    CHECK(during(t, 6, 0, [&] { gsync_fence_lost(c); }) == 2 && !rc);       /* and those in gsync_fence_wait */
+    CHECK(gsync_value(t) == 6 && gsync_fence_is_lost(c));
+    CHECK(during(t, 9, 0, [&] { CHECK(gsync_bind(t, 9, c, 30)); }) == 1 && !rc && gsync_value(t) == 9);
 
     /* tokens */
     uint8_t tok[16];
@@ -218,6 +244,54 @@ int main()
             CHECK(lost ? n > 15000 && gsync_value(a) == 1000000 : n > 7000 && gsync_value(a) == 500999);
             gsync_fence_ctx_destroy(f); gsync_unref(a); settle();
         }
+    }
+
+    /* waits before work: for a program's own objects as long as it takes; for another's a second if nobody has promised the point, ten else (here each time limit is one sleep) */
+    {
+        int me = 0, other = 0;
+        GFenceCtx *f = gsync_fence_ctx_create();
+        GSync *own = gsync_create(0, countFreed, &me), *theirs = gsync_create(0, countFreed, &other), *hears = gsync_create(0, countFreed, &me), *far = gsync_create(0, countFreed, &me);
+        auto wait = [&](GSync *x, uint64_t v, int *limited, int *forever) {
+            GSyncWaitPoint q[2] = { { x, v }, { own, 0 } };
+            const int n = synccheck_sleeps, e = synccheck_forever;
+            IOReturn rc = gsync_wait_work(q, 2, &me, nullptr);
+            *forever = synccheck_forever - e; *limited = synccheck_sleeps - n - *forever;
+            return rc;
+        };
+        int l, e;
+        CHECK(wait(theirs, 5, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        CHECK(gsync_bind(theirs, 5, f, 1) && wait(theirs, 5, &l, &e) == kIOReturnSuccess && l == 2 && !e);
+        CHECK(wait(theirs, 6, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        CHECK(wait(own, 1, &l, &e) == kIOReturnAborted && !l && e);
+        CHECK(!gsync_transfer(hears, 1, own, 1) && wait(hears, 1, &l, &e) == kIOReturnAborted && !l && e);
+        CHECK(!gsync_transfer(hears, 2, theirs, 9) && !gsync_transfer(far, 1, hears, 2) && wait(hears, 2, &l, &e) == kIOReturnSuccess && l == 1 && !e && wait(far, 1, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        /* it hears from another program only once it is waited for: no longer for ever */
+        synccheck_asleep = [&] { CHECK(!gsync_transfer(own, 1, theirs, 9)); };
+        CHECK(wait(own, 1, &l, &e) == kIOReturnSuccess && l == 2 && !e);        /* the sleep in which that came, and one with a limit */
+        gsync_fence_complete(f, 1);
+        CHECK(wait(theirs, 5, &l, &e) == kIOReturnSuccess && !l && !e);
+        gsync_fence_ctx_destroy(f);
+        freedCount = 0;
+        for (GSync *x : { far, hears, theirs, own }) gsync_unref(x);
+        CHECK(freedCount == 4);
+    }
+
+    /* tokens that nobody has: many exported objects don't make everybody wait for the lock */
+    {
+        enum { N = 100000 };
+        static GSync *all[N];
+        static uint8_t tok[N][16];
+        for (int k = 0; k < N; k++) { all[k] = gsync_create(0); gsync_export(all[k], tok[k]); }
+        timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int k = 0; k < 1000; k++) { uint8_t none[16] = { (uint8_t)k, (uint8_t)(k >> 8), 0, 0, 0, 0, 0, 0, 1 }; CHECK(!gsync_import(none)); }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double us = ((double)(b.tv_sec - a.tv_sec) * 1e9 + (double)(b.tv_nsec - a.tv_nsec)) / 1e6;
+        printf("synccheck: a token nobody has, among %d: %.2f us\n", N, us);
+        CHECK(us < 100);
+        for (int k = 0; k < N; k += 7) { GSync *x = gsync_import(tok[k]); CHECK(x == all[k]); gsync_unref(x); }
+        for (GSync *x : all) gsync_unref(x);
+        CHECK(!gsync_import(tok[5]));
     }
 
     gsync_fence_ctx_destroy(c);

@@ -19,6 +19,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
 #include "metal_policy.h"
+#include "../shared/intel_desk.h"
 
 class AnathemaMetalApps : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaMetalApps)
@@ -45,12 +46,18 @@ static void note(IOService *pci, bool named, bool decided) // with the lock
 			return;
 		}
 }
+static void lookAgain();
 static bool toCome()                                    // on any card: a second one with Metal is the one device there is then
 {
+	bool any = false;
 	for (auto &c : gAccel)
-		if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, c.pci))
-			if (anaAcceleratorToCome(pci->configRead32(kIOPCIConfigVendorID), c.named, c.decided)) return true;
-	return false;
+		if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, c.pci)) {
+			// in this order: the key is set before the wait ends
+			const bool waits = pci->getProperty(kIntelDeskWait) == kOSBooleanTrue, key = pci->getProperty(kAnaIntelKey) != nullptr;
+			any |= anaAcceleratorToCome(pci->configRead32(kIOPCIConfigVendorID), c.named, c.decided, waits, key);
+			if (waits) lookAgain();         // nobody calls when it is over
+		}
+	return any;
 }
 
 static IOService *onCard(IOService *pci) // with the lock
@@ -102,6 +109,19 @@ static void decide() // with the lock
 	if (want != gDisplay) want->registerService(); // only now: a PC that needs none of ours never sees one
 	IOLog("anathema-metalapps: no graphics card has Metal: " kAnaMetalPlugin " named for programs on %s, the desktop stays in software\n",
 	      want == gNub ? "a service without a display" : "the display's accelerator");
+}
+
+static void lookAgain() // with the lock
+{
+	static thread_call_t call;                      // for good
+	if (!call) call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+		IOLockLock(gLock);
+		decide();
+		IOLockUnlock(gLock);
+	}, nullptr);
+	uint64_t at;
+	clock_interval_to_deadline(500, kMillisecondScale, &at);
+	if (call) thread_call_enter_delayed(call, at);
 }
 
 void anathemaMetalCard(bool has)

@@ -428,6 +428,8 @@ int nvc_accel_ready(void)
 
 int nvc_accel_mock(void) { return nvc_mock(); }
 
+int nvc_accel_keep_pages(void) { return 0; }
+
 uint64_t nvc_accel_features(void)
 {
     if (nvc_mock()) return AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |

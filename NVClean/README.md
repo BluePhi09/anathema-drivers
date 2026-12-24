@@ -75,7 +75,7 @@ limits, and have the faults listed below: **none of them may be handed out**). T
   | Channels | 16 | 256 |
   | Connections | 32 | 256 |
 
-  Boot arguments change them (0 = the default): `nvc_lim_sys`, `nvc_lim_vram` (MiB), `nvc_lim_chan`, `nvc_lim_conn` for one program, the same with `_all` for all
+  Boot arguments change them (0 = the default): `nvc_lim_sys`, `nvc_lim_vram` (MiB), `nvc_lim_chan`, `nvc_lim_conn`, `nvc_lim_hook` (points that threads wait for) for one program, the same with `_all` for all
   programs. A refusal is in the kernel log ("client: ... refused ..."), with the limit and its boot argument, the first 16 times a boot.
   A buffer that was closed while the program still has it mapped stays counted. Not counted: what RM keeps for itself for a channel or a connection (their number bounds it),
   and pages kept alive only by a copy of a mapping (`mach_vm_remap`) after the mapping itself is gone. Nothing is set aside for WindowServer, so programs of root's can still

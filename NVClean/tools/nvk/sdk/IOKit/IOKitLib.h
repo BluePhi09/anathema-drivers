@@ -27,6 +27,7 @@ typedef mach_port_t io_object_t, io_service_t, io_iterator_t, io_connect_t, io_r
 #define kIOReturnTimeout AGPU_IORETURN(0x2d6)
 #define kIOReturnNotReady AGPU_IORETURN(0x2d8)
 #define kIOReturnNotAttached AGPU_IORETURN(0x2d9)
+#define kIOReturnNotPermitted AGPU_IORETURN(0x2e2)
 #define kIOReturnAborted AGPU_IORETURN(0x2eb)
 #define kIOReturnNotFound AGPU_IORETURN(0x2f0)
 CFMutableDictionaryRef IOServiceMatching(const char *);

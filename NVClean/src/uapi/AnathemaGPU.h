@@ -108,7 +108,7 @@ enum agpu_param {
     AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
 };
 
-enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
+enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2, AGPU_DRIVER_HASWELL = 3 /* AnathemaHSW: batches of Intel's Gen7.5 */ };
 
 /* Feature bits: a bit is set only when the call or behaviour works on this device and driver. User space checks
  * them instead of the driver or the ABI minor. Bits are never reused. */

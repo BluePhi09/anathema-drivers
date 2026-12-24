@@ -14,6 +14,7 @@
 #include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
 #include <sys/vnode.h>
+#include <sys/proc.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
@@ -89,6 +90,7 @@ struct GAState {
 	// back to the framebuffer by itself.
 	bool pipes;
 	bool nouveau;                   // an NVIDIA card AnathemaNouveau drives
+	bool intel;                     // an Intel GPU: AnathemaHSW's engine, AnathemaFB's screen
 	bool metalOff;                  // "AnathemaMetalOff" seen on the PCI device: metal and pipes off from then on
 	bool counted;                   // MetalApps counts this card as one with Metal
 	volatile UInt32 left;           // MetalApps knows that this card has no Metal any more (metalLeft)
@@ -330,6 +332,28 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 	return found;
 }
 
+// An Intel GPU is ours when AnathemaFB shows its picture: the pipe's frames go to the screen through it. Both start on the
+// same device at about the same time, so it is waited for, unless Apple's framebuffer has the device.
+static bool intelWithOurScreen(IOService *pci, uint32_t waitMs)
+{
+	for (uint32_t t = 0;; t += 50) {
+		bool ours = false, other = false;
+		if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+			while (OSObject *o = it->getNextObject())
+				if (IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o)) {
+					if (f->metaCast("AnathemaFB")) ours = f->getProperty(kAnaScanoutVersionKey) != nullptr;
+					else other = true;
+				}
+			it->release();
+		}
+		if (ours || other || t >= waitMs) {
+			if (!ours) IOLog("anathema-ga: Intel GPU, but its picture is not AnathemaFB's: no accelerator from us\n");
+			return ours;
+		}
+		IOSleep(50);
+	}
+}
+
 // MetalApps.cpp: an accelerator with Metal of its own came or went; a display whose accelerator has none; the layer is not on the disk
 static uintptr_t startOn(void *self, uintptr_t provider)
 {
@@ -360,28 +384,31 @@ static uintptr_t startOn(void *self, uintptr_t provider)
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
+	const bool intel = (pciID & 0xffff) == 0x8086;
+	if (intel && !(pci->getProperty(kAnaIntelKey) && intelWithOurScreen(pci, 10000))) return false;
 	const bool path = virtio || nouveau;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
-	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || (virtio && !(has3DArg && anvgpu3d == 0)));
+	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || intel || (virtio && !(has3DArg && anvgpu3d == 0)));
 	// anametal works on every display-path GPU without a 3D check, as it did on virtio-gpu before metal_policy.h
 	const AnaMetalWay way = anaMetalWay(hasMetal, anametal, has3D, path);
 	const bool metal = anaMetalOn(way);
 	IOLog("anathema-ga: Metal %s (PCI %08x%s, 3D side %s, anametal %s%u)\n", anaMetalWhy(way), pciID,
 	      nouveau ? ", AnathemaNouveau" : "", has3D ? "yes" : "no", hasMetal ? "" : "unset ", anametal);
-	if (way == kAnaMetalNoAccel || (render && !metal)) return false;     // nothing to accelerate but Metal's work
+	if (way == kAnaMetalNoAccel || ((render || intel) && !metal)) return false;     // nothing to accelerate but Metal's work
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
 	st.pci = pci;
 	st.pciID = pciID;
 	st.nouveau = nouveau;
+	st.intel = intel;
 	st.metal = metal;
-	// virtio-gpu, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
+	// virtio-gpu, Intel, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
 	// AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	st.pipes = anaPipesOn(metal, virtio || intel || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
@@ -544,6 +571,7 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 static void metalOffNow(AnathemaGA *ga, const char *why, bool layer = true)
 {
 	if (IOService *pci = ga->st.pci) {
+		if (layer && !pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOffWhy", why);      // a failure: AnathemaHSW writes it into its record
 		pci->setProperty("AnathemaMetalOff", true);
 		pci->setProperty("AnathemaMetal", false);
 	}

@@ -1,9 +1,9 @@
 // gpusync.cpp: timeline sync objects and fences (gpusync.h).
 //
-// One lock for the module and one wait channel: a signal wakes every sleeping waiter and each re-checks its own points.
-// Signals are rare compared with GPU work (one per submission at most), so this costs little and has no lost-wakeup
-// window: a waiter checks and sleeps under the same lock the signaller takes. If it ever shows up in a profile, waiters
-// can get their own channels without changing the interface.
+// One lock for the module. A thread that waits hangs on the objects whose points it still needs, and is woken when one of them is
+// reached, or when its connection closes: never for what others signal. (With one channel for all, a program with two thousand
+// waiting threads and one that signals kept everybody from the lock: each of them looked through its 256 points each time.) There is
+// no lost-wakeup window: a waiter checks, hangs itself up and sleeps under the lock that the signaller takes.
 //
 // What hangs on one signal is a program's choice and can be millions of transfers, while every EXEC, wait and finished job of
 // every program needs the lock. So nobody keeps it for more than kStep of them: a call does its own first, and what is left
@@ -19,13 +19,21 @@
 struct GXfer { GXfer *next; GSync *dst; uint64_t dstPoint, srcPoint; };
 struct GBind { GBind *next; GSync *s; uint64_t point, seq; };
 
+struct GSyncWaiter {        // a thread asleep, on its stack
+    GSyncWaiter *next, **at;
+    volatile bool *closing;
+    bool submitted, woken;  // GSYNC_WAIT_SUBMITTED; it has been woken: once is enough
+};
+
 struct GSync {
     int32_t refs;
     uint64_t value;         // reached
     uint64_t submitted;     // highest point a signal is known to come for
     GXfer *xfers;           // points of other syncs waiting for this one
+    GSyncWaitPoint *waiting;    // points of this one that threads sleep for
     GSync *nextExported, **atExported;      // its list, and what points to it there
     bool exported;
+    bool foreign;           // a transfer from another program's object leads here
     uint8_t token[16];
     uint32_t nxfers;
     GSync *work;            // the list it is on: signals to pass on (onWork), or objects to free
@@ -43,7 +51,11 @@ struct GFenceCtx {
 enum { kStep = 512, kStepFew = 64 };     // few: on the completion thread, for each channel
 
 static IOLock *gs;
-static int gsEvent;
+static GSyncWaiter *waiters;
+#ifndef GSYNC_FOREIGN_NS        // tests: shorter
+#define GSYNC_FOREIGN_NS 1000000000ull, 10000000000ull
+#endif
+static const uint64_t kForeign[2] = { GSYNC_FOREIGN_NS };       // gsync_wait_work
 // Exported objects by token. The list depends on a secret too: else a program could keep only those of its tokens that share a list,
 // and make everybody's lookup long.
 static const uint32_t kExportedLists = 4096;
@@ -72,7 +84,16 @@ bool gsync_init(void)
     return runs;
 }
 
-static void wakeAll(void) { IOLockWakeup(gs, &gsEvent, false); }
+// value or submitted has gone up: wakes those that sleep for a point which is reached now. all: whatever they sleep for
+static void tell(GSync *s, bool all = false)
+{
+    for (GSyncWaitPoint *p = s->waiting; p; p = p->next) {
+        if (p->w->woken || (!all && (p->w->submitted ? s->submitted : s->value) < p->value)) continue;
+        p->w->woken = true;
+        IOLockWakeup(gs, p->w, true);
+    }
+}
+
 
 static GSync **listOf(const uint8_t token[16])
 {
@@ -125,6 +146,7 @@ static bool raiseTo(GSync *s, uint64_t v)
     if (v <= s->value) return false;
     s->value = v;
     if (v > s->submitted) s->submitted = v;
+    tell(s);
     return true;
 }
 
@@ -186,7 +208,6 @@ static void finish(uint32_t left = kStep)
 {
     passOn(&left);
     freeSome(&left);
-    wakeAll();
     if (any(&now)) putAside();
     IOLockUnlock(gs);
 }
@@ -270,7 +291,7 @@ uint64_t gsync_submitted(GSync *s) { IOLockLock(gs); uint64_t v = s->submitted; 
 void gsync_note_submitted(GSync *s, uint64_t v)
 {
     IOLockLock(gs);
-    if (v > s->submitted) { s->submitted = v; wakeAll(); }
+    if (v > s->submitted) { s->submitted = v; tell(s); }
     IOLockUnlock(gs);
 }
 
@@ -303,12 +324,13 @@ IOReturn gsync_transfer(GSync *dst, uint64_t dstPoint, GSync *src, uint64_t srcP
         rc = kIOReturnNoResources;
     } else {
         src->nxfers++;
+        if (!dst->foreign && (src->foreign || src->freedArg != dst->freedArg)) { dst->foreign = true; tell(dst, true); }       // gsync_wait_work: from now on not for ever
         x->dst = dst; x->dstPoint = dstPoint; x->srcPoint = srcPoint;
         dst->refs++;
         x->next = src->xfers;
         src->xfers = x;
         x = nullptr;
-        if (src->submitted >= srcPoint && dstPoint > dst->submitted) dst->submitted = dstPoint;
+        if (src->submitted >= srcPoint && dstPoint > dst->submitted) { dst->submitted = dstPoint; tell(dst); }
     }
     finish();
     if (x) IOFree(x, sizeof(*x));
@@ -352,7 +374,7 @@ bool gsync_fence_is_lost(GFenceCtx *c) { IOLockLock(gs); bool v = c->lost; IOLoc
 bool gsync_fence_complete(GFenceCtx *c, uint64_t seq)
 {
     IOLockLock(gs);
-    if (seq > c->completed && !c->lost) c->completed = seq;
+    if (seq > c->completed && !c->lost) { c->completed = seq; IOLockWakeup(gs, c, false); }     // gsync_fence_wait
     else if (!c->binds || !(c->lost || c->binds->seq <= c->completed)) { IOLockUnlock(gs); return false; }      // nothing new
     const bool more = drain(c, kStepFew, false);
     finish(kStepFew);
@@ -363,6 +385,7 @@ bool gsync_fence_lost(GFenceCtx *c)
 {
     IOLockLock(gs);
     c->lost = true;
+    IOLockWakeup(gs, c, false);
     const bool more = drain(c, kStepFew, false);
     finish(kStepFew);
     return more;
@@ -382,12 +405,12 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
     }
     if (seq <= c->completed) {
         signalLocked(s, point);
-        finish();               // wakes: a waiter on s must see it (was missing; found by AnathemaNouveau, their 7f1348e)
+        finish();
         IOFree(b, sizeof(*b));
         return true;
     }
     s->refs++;
-    if (point > s->submitted) s->submitted = point;
+    if (point > s->submitted) { s->submitted = point; tell(s); }     // GSYNC_WAIT_SUBMITTED
     if (c->last && c->last->seq <= seq) { c->last->next = b; c->last = b; }     // as good as always: there can be a million before it
     else {                      // two threads' EXECs crossed on their way here
         GBind **pp = &c->binds;
@@ -396,15 +419,40 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
         *pp = b;
         if (!b->next) c->last = b;
     }
-    wakeAll();                  // WAIT_SUBMITTED waiters
     IOLockUnlock(gs);
     return true;
 }
 
-static int sleepUntil(uint64_t deadline)
+static int sleepUntil(void *event, uint64_t deadline)
 {
-    if (deadline == UINT64_MAX) return IOLockSleep(gs, &gsEvent, THREAD_ABORTSAFE);
-    return IOLockSleepDeadline(gs, &gsEvent, deadline, THREAD_ABORTSAFE);
+    if (deadline == UINT64_MAX) return IOLockSleep(gs, event, THREAD_ABORTSAFE);
+    return IOLockSleepDeadline(gs, event, deadline, THREAD_ABORTSAFE);
+}
+
+// Sleeps until one of the points that aren't reached yet is, closing is told to gsync_kick, or the time is over. The caller holds a reference on each object
+static int sleepFor(GSyncWaitPoint *p, uint32_t n, bool submitted, volatile bool *closing, uint64_t deadline)
+{
+    GSyncWaiter w = { waiters, &waiters, closing, submitted, false };
+    if (w.next) w.next->at = &w.next;
+    waiters = &w;
+    for (uint32_t i = 0; i < n; i++) {
+        GSync *s = p[i].s;
+        p[i].at = nullptr;
+        if ((submitted ? s->submitted : s->value) >= p[i].value) continue;
+        p[i].w = &w;
+        p[i].next = s->waiting;
+        p[i].at = &s->waiting;
+        if (p[i].next) p[i].next->at = &p[i].next;
+        s->waiting = &p[i];
+    }
+    const int rc = sleepUntil(&w, deadline);
+    for (uint32_t i = 0; i < n; i++) if (p[i].at) {
+        *p[i].at = p[i].next;
+        if (p[i].next) p[i].next->at = p[i].at;
+    }
+    *w.at = w.next;
+    if (w.next) w.next->at = w.at;
+    return rc;
 }
 
 static uint64_t deadlineOf(uint64_t timeout_ns)
@@ -424,7 +472,7 @@ IOReturn gsync_fence_wait(GFenceCtx *c, uint64_t seq, uint64_t timeout_ns)
     while (c->completed < seq) {
         if (c->lost) { rc = kIOReturnAborted; break; }
         if (!timeout_ns) { rc = kIOReturnTimeout; break; }
-        int w = sleepUntil(deadline);
+        int w = sleepUntil(c, deadline);
         if (w == THREAD_TIMED_OUT) { rc = c->completed >= seq ? kIOReturnSuccess : kIOReturnTimeout; break; }
         if (w == THREAD_INTERRUPTED) { rc = kIOReturnAborted; break; }
     }
@@ -432,7 +480,7 @@ IOReturn gsync_fence_wait(GFenceCtx *c, uint64_t seq, uint64_t timeout_ns)
     return rc;
 }
 
-IOReturn gsync_wait(const GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_t timeout_ns, uint32_t *first,
+IOReturn gsync_wait(GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_t timeout_ns, uint32_t *first,
                     volatile bool *closing)
 {
     uint64_t deadline = deadlineOf(timeout_ns);
@@ -451,7 +499,7 @@ IOReturn gsync_wait(const GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_
         }
         if (closing && *closing) { rc = kIOReturnNotAttached; break; }
         if (!timeout_ns) { rc = kIOReturnTimeout; break; }
-        int w = sleepUntil(deadline);
+        int w = sleepFor(p, n, flags & GSYNC_WAIT_SUBMITTED, closing, deadline);
         if (w == THREAD_TIMED_OUT) deadline = 0, timeout_ns = 0;     // one last check, then the timeout
         else if (w == THREAD_INTERRUPTED) { rc = kIOReturnAborted; break; }
     }
@@ -459,7 +507,37 @@ IOReturn gsync_wait(const GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_
     return rc;
 }
 
-void gsync_kick(void) { IOLockLock(gs); wakeAll(); IOLockUnlock(gs); }
+IOReturn gsync_wait_work(GSyncWaitPoint *p, uint32_t n, const void *mine, volatile bool *closing)
+{
+    const uint64_t until[2] = { deadlineOf(kForeign[0]), deadlineOf(kForeign[1]) };
+    uint32_t late = 0;          // how many of the two have passed
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(gs);
+    for (;;) {
+        bool own = false, foreign = false;
+        for (uint32_t i = 0; i < n; i++) {
+            GSync *s = p[i].s;
+            if (s->value >= p[i].value) continue;
+            if (!s->foreign && s->freedArg == mine) own = true;
+            else if (!late || (late == 1 && s->submitted >= p[i].value)) foreign = true;
+        }
+        if (!own && !foreign) break;
+        if (closing && *closing) { rc = kIOReturnNotAttached; break; }
+        int w = sleepFor(p, n, false, closing, foreign ? until[late] : UINT64_MAX);
+        if (w == THREAD_TIMED_OUT) late++;
+        else if (w == THREAD_INTERRUPTED) { rc = kIOReturnAborted; break; }
+    }
+    IOLockUnlock(gs);
+    return rc;
+}
+
+void gsync_kick(volatile bool *closing)
+{
+    IOLockLock(gs);
+    for (GSyncWaiter *w = waiters; w; w = w->next)
+        if (w->closing == closing && !w->woken) { w->woken = true; IOLockWakeup(gs, w, true); }
+    IOLockUnlock(gs);
+}
 
 void gsync_export(GSync *s, uint8_t token[16])
 {

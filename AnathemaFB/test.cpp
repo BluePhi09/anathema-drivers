@@ -38,6 +38,12 @@ int main()
 		assert(fbProbeWay(d[0], d[1], true, 1) == kFBWayArg);
 		assert(fbProbeWay(d[0], d[1], true, 5) == kFBWayArg);
 	}
+	// the Intel chip whose engine we drive by default; its relatives and other makers' devices of that number stay opt-in
+	assert(fbProbeWay(0x8086, 0x0412, false, 0) == kFBWayDefault && fbProbeWay(0x8086, 0x0412, true, 0) == kFBWayOff);
+	assert(fbProbeWay(0x8086, 0x0412, true, 33) == kFBWayArg);
+	const uint16_t relatives[] = {0x0416, 0x041a, 0x0a16, 0x0d12, 0x0402};
+	for (uint16_t d : relatives) assert(fbProbeWay(0x8086, d, false, 0) == kFBWayOptIn);
+	assert(fbProbeWay(0x10de, 0x0412, false, 0) == kFBWayOptIn);
 	assert(fbProbeTakes(kFBWayDefault) && fbProbeTakes(kFBWayArg));
 	assert(!fbProbeTakes(kFBWayOff) && !fbProbeTakes(kFBWayOptIn));
 	// virtio-gpu 3D: on where offered unless anvgpu3d=0; never where the device has no VIRGL
@@ -48,6 +54,11 @@ int main()
 	assert(fb3DWay(false, 0, false) == kFB3DNone);
 	assert(fb3DWay(true, 1, false) == kFB3DNone);
 	assert(fb3DOn(kFB3DDefault) && fb3DOn(kFB3DArg) && !fb3DOn(kFB3DOff) && !fb3DOn(kFB3DNone));
+	// an installation's own anfb=5 leaves the HD 4600 its default; any other value, and any other device, gets what was asked for
+	assert(fbFlagsOf(kFBWayDefault, 0x8086, 0x0412, 0) == 33 && fbFlagsOf(kFBWayArg, 0x8086, 0x0412, 5) == 33);
+	assert(fbFlagsOf(kFBWayArg, 0x8086, 0x0412, 1) == 1 && fbFlagsOf(kFBWayArg, 0x8086, 0x0412, 49) == 49);
+	assert(fbFlagsOf(kFBWayArg, 0x8086, 0x3e92, 5) == 5 && fbFlagsOf(kFBWayArg, 0x8086, 0x0416, 5) == 5);
+	assert(fbFlagsOf(kFBWayDefault, 0x1af4, 0x1050, 0) == 1 && fbFlagsOf(kFBWayArg, 0x1af4, 0x1050, 5) == 5);
 	puts("probe policy: ok");
 	return 0;
 }

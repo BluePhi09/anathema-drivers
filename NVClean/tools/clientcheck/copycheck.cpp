@@ -29,6 +29,8 @@ void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->m); }
 void IOSleep(unsigned ms) { usleep(ms * 1000); }
 void IOBufferMemoryDescriptor::free() {}
 void IOMemoryDescriptor::free() { ::free(bytes); this->~IOMemoryDescriptor(); ::free(this); }
+bool IOMemoryDescriptor::wireUser(int) { return true; }      // memory of a program (BO_FROM_USER): no copy goes there
+void IOMemoryDescriptor::unwireUser() {}
 
 /* the card: a copy pushed now is done `late` ms later (0: never), or its channel is lost after `lost` ms */
 static uint64_t pushed, seqs, late, lost;

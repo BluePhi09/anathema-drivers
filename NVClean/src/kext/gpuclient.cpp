@@ -6,6 +6,8 @@
 //
 // Locks: one per connection (tables), none device-wide on the submit path. Waits never hold a connection's lock.
 // Order: a channel's lock, the connection's, pollLock, then gpusync.cpp's and gpulimit.cpp's.
+// A connection's lock may be held for as long as its program's work runs (VM_BIND waits for it). So nobody waits for one while
+// holding a lock that other programs need, and clientsLock, which every open and close takes, is never held while taking another.
 //
 // Handles: IOKit runs a program's calls side by side, so any object can lose its handle in the middle of another call that uses
 // it. What a call keeps after it lets go of the connection's lock it holds: sync objects by reference, channels by Chan::users,
@@ -21,6 +23,9 @@
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#ifdef AGPU_USER_MEMORY
+#include <mach/vm_region.h>
+#endif
 #include "kext.h"
 #include "gpusync.h"
 #include "losttime.h"
@@ -30,6 +35,9 @@
 #include "surffence.h"
 #include "scantwin.h"
 #include "../accel.h"
+#ifndef AGPU_THIS_DRIVER            // AnathemaHSW builds this file too
+#define AGPU_THIS_DRIVER AGPU_DRIVER_NVCLEAN
+#endif
 
 
 static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 27.3 KDK");
@@ -39,6 +47,12 @@ static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandl
 
 // What one object costs the kernel besides its pages, RM's own objects for it included: an estimate that errs upwards. It is what
 // keeps small objects from being free of charge.
+// Whether a program may say that its work writes a surface: nobody checks yet that it has that surface. A driver whose display waits for nothing leaves it out
+#ifdef AGPU_NO_SURFACE_FENCES
+static const uint64_t kSurfaceFences = 0;
+#else
+static const uint64_t kSurfaceFences = AGPU_FEATURE_SURFACE_WRITE_FENCE;
+#endif
 static const uint64_t kObjectCost = 4096;
 
 struct Cost { uint64_t system, video; };
@@ -470,6 +484,10 @@ struct Bo {
     // (they are a VM object of their own), so they never become anyone else's. A range of BAR1 would: it shows whatever
     // buffer is there next, and IOKit does not tell a driver when the last copy of a mapping is gone. So VRAM has no CPU view.
     IOBufferMemoryDescriptor *buf;
+#ifdef AGPU_USER_MEMORY
+    IOMemoryDescriptor *user;       // BO_FROM_USER: the program's pages, wired from the import until nothing reaches them
+    bool import;                    // counted in GL_IMPORTS
+#endif
     uint64_t size;
     uint32_t domain, tileMode, tileFlags;
     uint32_t binds;                 // VA mappings of it: freed only when 0 and closed
@@ -483,7 +501,15 @@ struct Bo {
 
 static void boGone(Bo *b)
 {
-    if (b->buf) { b->buf->complete(); b->buf->release(); }
+    // A device that couldn't be stopped may still use them: they stay wired for good, and in the account, or a program could take more and more
+    const bool keep = nvc_accel_keep_pages();
+    if (b->buf && keep) b->cost.system = 0;
+    else if (b->buf) { b->buf->complete(); b->buf->release(); }
+#ifdef AGPU_USER_MEMORY
+    if (b->user && keep) b->cost.system = 0;
+    else if (b->user) { b->user->complete(); b->user->release(); }
+    if (b->import && !(b->user && keep)) glimit_give(b->account, GL_IMPORTS, 1);     // before the cost: with that the account can go
+#endif
     giveCost(b->account, b->cost);
     IOFree(b, sizeof(*b));
 }
@@ -634,6 +660,9 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn vmInit(const agpu_vm_init *a);
     int boMake(uint64_t size, uint64_t align, uint32_t kind, uint32_t domain, Bo **out);
     IOReturn boNew(agpu_bo_new *a);
+#ifdef AGPU_USER_MEMORY
+    IOReturn boFromUser(const agpu_bo_from_user *u, agpu_bo_info *i);
+#endif
     IOReturn boInfo(uint64_t h, agpu_bo_info *out);
     IOReturn boClose(uint64_t h);
     IOReturn vmBind(const agpu_vm_bind *a);
@@ -651,6 +680,7 @@ class NVCleanGPUClient : public IOUserClient {
     static void dump(Chan *c, const char *why) { if (!c->dumped) { c->dumped = true; nvc_accel_chan_dump(c->nv, why); } }
     IOReturn exec(const agpu_exec *e);
     IOReturn getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out);
+    IOReturn waitWork(SyncRefs *w);
     IOReturn syncMany(uint32_t sel, const void *in, uint32_t n, uint64_t *values);
     void teardown();
 
@@ -667,6 +697,9 @@ OSDefineMetaClassAndStructors(NVCleanGPUClient, IOUserClient)
 
 // The locks of everything here. From the driver's start, before the service can be found, and so from one thread only: two
 // programs may open at once.
+#ifdef AGPU_USER_MEMORY
+static IOLock *importLock;               // one import at a time is wired and looked at: see kImports
+#endif
 static bool ready;
 bool gpuclient_init(void)
 {
@@ -674,12 +707,27 @@ bool gpuclient_init(void)
     if (!pollLock) pollLock = IOLockAlloc();
     if (!leftLock) leftLock = IOLockAlloc();
     if (leftLock && !reaps) reaps = !mk_thread_start(reapThread, nullptr);
+#ifdef AGPU_USER_MEMORY
+    if (!importLock) importLock = IOLockAlloc();
+    if (!importLock) return ready = false;
+#endif
     return ready = reaps && pollLock && gsync_init() && sfr_init() && glimit_init();
 }
 
 // The limits, from the machine and the card, at the first connection that can ask RM. Video memory is RM's heap: what is left
 // of it above the total is for the driver and RM (the screen, channels' own state). Counts: RM's own memory for a channel or a
 // connection is in no account, so their number is what bounds it.
+#ifndef AGPU_CONNECTIONS                 // of one program, and of all
+#define AGPU_CONNECTIONS 32, 256
+#endif
+// Points that threads wait for: a few for each thread, 256 a call at most
+static const uint64_t kHooks[2] = { 4096, 16384 };
+// Buffers over programs' own memory, by all of them. xnu counts the wirings of a page in 16 bits and panics when they run over. Each
+// buffer has a page in it once (pageTwice), and one more, up to its largest size, is being wired while that is looked at.
+static const uint64_t kImports = 16384;
+#ifdef AGPU_USER_MEMORY
+static_assert(kImports + AGPU_USER_MEMORY / 4096 <= 49152, "a program could wire one page 65536 times");
+#endif
 static bool limitsKnown(void) { uint64_t program, total; glimit_get(GL_CLIENTS, &program, &total); return total != 0; }
 static bool setLimits(nvc_accel_conn *conn)
 {
@@ -687,15 +735,16 @@ static bool setLimits(nvc_accel_conn *conn)
     if (conn && nvc_accel_heap_size(conn, &heap)) return false;
     // Channels: WindowServer has 3 and each app with our Metal device 2 (card rounds land-c-3, d30), so 64 in all would stop the
     // desktop at about 30 apps; 256 is a few MiB of RM's own state each at most. Boot args (MiB for memory, 0 = the default):
-    // nvc_lim_sys, nvc_lim_vram, nvc_lim_chan, nvc_lim_conn for one program, the same with _all for all programs.
-    static const char *const one[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
-    static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all" };
-    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { 32, 256 } };
+    // nvc_lim_sys, nvc_lim_vram, nvc_lim_chan, nvc_lim_conn, nvc_lim_hook for one program, the same with _all for all programs.
+    static const char *const one[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn", "nvc_lim_hook", "nvc_lim_import" };
+    static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all", "nvc_lim_hook_all", "nvc_lim_import_all" };
+    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { AGPU_CONNECTIONS }, { kHooks[0], kHooks[1] }, { kImports / 4, kImports } };
     uint64_t lim[GL_KINDS][2];
     for (int k = 0; k < GL_KINDS; k++) {
         const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;
         lim[k][0] = mk_boot_arg(one[k], 0) * unit; if (!lim[k][0]) lim[k][0] = def[k][0];
         lim[k][1] = mk_boot_arg(all[k], 0) * unit; if (!lim[k][1]) lim[k][1] = def[k][1];
+        if (k == GL_IMPORTS && lim[k][1] > kImports) lim[k][1] = kImports;     // no boot arg goes over what the kernel stands
         // the last part is WindowServer's alone: programs that take all they get must not keep it from drawing, or a login from starting
         const uint64_t keep = k == GL_SYSTEM ? lim[k][1] / 16 : lim[k][1] / 8;
         glimit_set((GLimit)k, lim[k][0], lim[k][1], nvc_accel_rule(NVC_RULE_RESERVE) ? lim[k][1] - keep : UINT64_MAX);
@@ -749,12 +798,12 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
 bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
 {
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
-    // Without this IOKit puts a read/write lock of its own around the calls (xnu IOUserClient.cpp, defaultLocking): shared for
-    // externalMethod, exclusive for IOConnectMapMemory64, its unmap and IOServiceClose. A map then waits for a thread that sleeps
-    // in SYNC_WAIT, and every later call waits behind the map, also the SYNC_SIGNAL that would end the sleep: r2test newtex hung
-    // for good, and any program that maps a buffer while the card works stood still until the work was done. The locks here are
-    // enough: clientMemoryForType takes the connection's, and teardown waits for the calls that are out.
-    setProperty("IOUserClientDefaultLocking", false);      // kIOUserClientDefaultLockingKey, not in MacKernelSDK
+    // Without these the family holds one lock over every call, and maps a buffer only when no call runs: a program that waits in
+    // SYNC_WAIT for what its other thread signals after mapping a buffer would hang for good. This class has its own locks: `lock`
+    // for the tables, `active` for calls that run while the connection closes, `closing` in clientMemoryForType. (Public xnu, iokit/IOKit/IOKitKeys.h; not in the SDK's headers.)
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
     task = owningTask;
     if (task) task_reference(task);
     lock = IOLockAlloc();
@@ -781,14 +830,14 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
 {
     switch (p) {
     case AGPU_PARAM_ABI_VERSION: *v = AGPU_ABI_VERSION; return kIOReturnSuccess;
-    case AGPU_PARAM_DRIVER: *v = AGPU_DRIVER_NVCLEAN; return kIOReturnSuccess;
+    case AGPU_PARAM_DRIVER: *v = AGPU_THIS_DRIVER; return kIOReturnSuccess;
     case AGPU_PARAM_EXEC_PUSH_MAX: *v = kPushMax; return kIOReturnSuccess;
     case AGPU_PARAM_SYNC_MAX: *v = kSyncMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_OPS_MAX: *v = kBindOpsMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_ALIGN: *v = 4096; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
-    case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | AGPU_FEATURE_SURFACE_WRITE_FENCE; return kIOReturnSuccess;
+    case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | kSurfaceFences; return kIOReturnSuccess;
     default: return toIOReturn(nvc_accel_getparam(conn, p, v));
     }
 }
@@ -809,7 +858,9 @@ IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_poi
     if (!rc) {
         uint32_t f = (w->flags & AGPU_SYNC_WAIT_ALL ? GSYNC_WAIT_ALL : 0) |
                      (w->flags & AGPU_SYNC_WAIT_SUBMITTED ? GSYNC_WAIT_SUBMITTED : 0);
-        rc = gsync_wait(r.p, r.n, f, w->timeout_ns, &hit, &closing);
+        const uint32_t hooks = w->timeout_ns ? r.n : 0;
+        if (hooks && !glimit_take(account, GL_HOOKS, hooks)) rc = kIOReturnNoResources;
+        else { rc = gsync_wait(r.p, r.n, f, w->timeout_ns, &hit, &closing); glimit_give(account, GL_HOOKS, hooks); }
         *first = hit;
     }
     r.drop();
@@ -959,7 +1010,7 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     int e;
     if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
         return kIOReturnBadArgument;
-    if (!vmReady) return kIOReturnNotReady;
+    if (!vmReady || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     // no AGPU_FEATURE_VRAM_MAP: what the CPU maps is system memory
     if ((i->domain & AGPU_BO_DOMAIN_MAPPABLE) && !(i->domain & AGPU_BO_DOMAIN_GART)) return kIOReturnUnsupported;
     if ((e = boMake(size, align, kind, i->domain, &b))) return toIOReturn(e);
@@ -979,6 +1030,123 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     i->map_handle = map ? mapId : 0;
     return kIOReturnSuccess;
 }
+
+#ifdef AGPU_USER_MEMORY                  // the largest range, in bytes; a driver that defines it has agpu_is_ram, too
+bool agpu_is_ram(uint64_t phys);
+// Public xnu, osfmk/mach/mach_vm.defs and osfmk/kern/kern_types.h: not in the SDK's headers for the kernel
+extern "C" kern_return_t mach_vm_region(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t *, mach_port_t *);
+extern "C" vm_map_t kernel_map;
+
+// Is all of it memory that no pager stands behind? Pages of a file itself are not for the GPU (a private mapping of one passes once
+// the program has written every page of it: those are copies of its own by then): the kernel tells by the CPU's page tables
+// that a program's code was changed, and it lets nobody delete a file whose pages are held. Nor is what a driver shows by physical
+// address, whose owner can't release it then. Asked about the kernel's own mapping of md, as another thread of the program could
+// change what is at its addresses between this and prepare().
+static bool ownMemory(IOMemoryDescriptor *md)
+{
+    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    if (!map) return false;
+    mach_vm_address_t at = map->getAddress();
+    const mach_vm_address_t end = at + md->getLength();
+    bool own = true;
+    while (own && at < end) {
+        mach_vm_address_t from = at;
+        mach_vm_size_t size = 0;
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object;
+        own = !mach_vm_region(kernel_map, &from, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &count, &object) &&
+              from <= at && size && !info.external_pager && info.share_mode != SM_EMPTY;
+        at = from + size;
+    }
+    map->release();
+    return own;
+}
+
+// Is a page in there twice, as when the program has one page mapped at many addresses? Puts them in order (heap sort: no recursion,
+// no worst case that a program could choose).
+static bool pageTwice(uint64_t *p, uint64_t n)
+{
+    for (uint64_t top = n / 2, end = n; end > 1;) {
+        uint64_t v, i, c;
+        if (top) v = p[--top];
+        else { v = p[--end]; p[end] = p[0]; }
+        for (i = top; (c = 2 * i + 1) < end; i = c) {
+            if (c + 1 < end && p[c + 1] > p[c]) c++;
+            if (p[c] <= v) break;
+            p[i] = p[c];
+        }
+        p[i] = v;
+    }
+    for (uint64_t i = 1; i < n; i++) if (p[i] == p[i - 1]) return true;
+    return false;
+}
+
+// BO_FROM_USER: memory the program has already, among it the pages of an IOSurface it has mapped. What it may give the GPU is
+// what it could write itself: the range is looked up in its own address space, and prepare() fails for anything that isn't
+// there or that it may only read. So an IOSurface is never named: a program that holds none has no mapping of it. The pages stay
+// wired until the buffer is closed and unmapped (boFree comes after nvc_accel_unmap, which waits for the GPU), whatever the
+// program does with its mapping or the surface meanwhile. Pitch, format and tiling are nothing the kernel uses: the GPU reaches
+// these pages and no others, whatever a program says about them.
+IOReturn NVCleanGPUClient::boFromUser(const agpu_bo_from_user *u, agpu_bo_info *i)
+{
+    const uint64_t size = u->size, n = size / 4096;
+    if (!size || (size | u->address) & 4095 || size > AGPU_USER_MEMORY || u->address + size < u->address) return kIOReturnBadArgument;
+    if (!vmReady) return kIOReturnNotReady;
+    // The range is looked up in the memory of who opened the connection, so nobody else may ask. A second net: by the public source
+    // (IKOT_IOKIT_CONNECT without iko_op_movable_send) macOS lets no program hand its connection on, so this is tested on the build
+    // machine only.
+    if (current_task() != task) return kIOReturnNotPrivileged;
+    if (nvc_accel_keep_pages()) return kIOReturnNoDevice;       // they would be wired for good
+    Bo *b = (Bo *)IOMallocZero(sizeof(Bo));
+    if (!b) return kIOReturnNoMemory;
+    b->size = size;
+    b->domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_USER;
+    b->account = account;
+    // counted in full: the pages stay wired when the program has given them up
+    if (!glimit_take(account, GL_SYSTEM, kObjectCost + size)) { IOFree(b, sizeof(*b)); return kIOReturnNoResources; }
+    b->cost.system = kObjectCost + size;
+    if (!glimit_take(account, GL_IMPORTS, 1)) { boGone(b); return kIOReturnNoResources; }
+    b->import = true;
+    // Persistent: it takes a reference on the memory at once. So prepare() gets what ownMemory saw, and the memory still has an
+    // owner when the program has unmapped it: xnu has one thread for memory without one, and that waits for pages that are held.
+    IOAddressRange range = { u->address, size };
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(&range, 1, kIODirectionInOut | kIOMemoryPersistent, task);
+    // twice as many: once in the buffer's order, once to look for a page that is there twice
+    uint64_t *pages = md && ownMemory(md) ? IONew(uint64_t, 2 * n) : nullptr;
+    // Under the lock until no page is known to be wired twice by it: else many calls at once wire one page as often as they like
+    IOLockLock(importLock);
+    if (!pages || md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        IOLockUnlock(importLock);
+        if (pages) IODelete(pages, uint64_t, 2 * n);
+        if (md) md->release();
+        boGone(b);
+        return kIOReturnNotPermitted;
+    }
+    int e = AGPU_OK;
+    for (uint64_t k = 0; !e && k < n; k++) {
+        pages[k] = pages[n + k] = md->getPhysicalSegment(k * 4096, nullptr, kIOMemoryMapperNone);
+        // Memory only: a program can have a device's registers mapped, too
+        if (!pages[k] || pages[k] & 4095 || !agpu_is_ram(pages[k])) e = AGPU_EINVAL;
+    }
+    if (!e && pageTwice(pages + n, n)) e = AGPU_EINVAL;
+    if (e) { md->complete(); md->release(); }       // the chip never had them
+    else b->user = md;
+    IOLockUnlock(importLock);
+    if (!e) e = nvc_accel_bo_pages(conn, pages, n, 1, &b->nv);
+    IODelete(pages, uint64_t, 2 * n);
+    if (e) { boGone(b); return toIOReturn(e); }
+    IOLockLock(lock);
+    const uint32_t h = bos.put(b, account);
+    IOLockUnlock(lock);             // from here another thread of the program can close it
+    if (!h) { boFree(conn, b); return kIOReturnNoResources; }
+    bzero(i, sizeof(*i));           // no map handle: the program has its mapping
+    i->handle = h;
+    i->domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_USER;
+    i->size = size;
+    return kIOReturnSuccess;
+}
+#endif
 
 IOReturn NVCleanGPUClient::boInfo(uint64_t h, agpu_bo_info *out)
 {
@@ -1043,8 +1211,8 @@ IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
         Bind b = binds[i];
         uint64_t bend = b.va + b.size;
         if (bend <= va || b.va >= end) { i++; continue; }
-        // What is left of it on either side is mapped again. Room and cost of both first: a piece that is mapped but not
-        // recorded would let the GPU reach the buffer after it is freed.
+        // What is left of it on either side is mapped again (AGPU_UNMAP_PART: just stays, so that work which uses it goes on).
+        // Room and cost of both first: a piece that is mapped but not recorded would let the GPU reach the buffer after it is freed.
         const Bind part[2] = { { b.va, va - b.va, b.boOffset, b.bo, b.kind }, { end, bend - end, b.boOffset + (end - b.va), b.bo, b.kind } };
         const bool want[2] = { b.va < va, bend > end };
         if (want[0] && want[1] && nbinds == bindCap && !growBinds()) return kIOReturnNoMemory;
@@ -1054,12 +1222,20 @@ IOReturn NVCleanGPUClient::unmapRange(uint64_t va, uint64_t size)
         if (need.system > whole.system) more.system = need.system - whole.system;
         if (need.video > whole.video) more.video = need.video - whole.video;
         if (!takeCost(account, more)) return kIOReturnNoResources;
+#ifdef AGPU_UNMAP_PART               // RM unmaps only what was mapped as one
+        const uint64_t from = want[0] ? va : b.va;
+        int e = nvc_accel_unmap(conn, from, (want[1] ? end : bend) - from);
+#else
         int e = nvc_accel_unmap(conn, b.va, b.size);
+#endif
         if (e) { giveCost(account, more); return toIOReturn(e); }
         binds[i] = binds[--nbinds];
         Cost back = { whole.system + more.system, whole.video + more.video };
         for (uint32_t k = 0; k < 2; k++) {
-            if (!want[k] || nvc_accel_map(conn, b.bo->nv, part[k].boOffset, part[k].va, part[k].size, b.kind)) continue;
+            if (!want[k]) continue;
+#ifndef AGPU_UNMAP_PART
+            if (nvc_accel_map(conn, b.bo->nv, part[k].boOffset, part[k].va, part[k].size, b.kind)) continue;
+#endif
             Cost c = rangeCost(part[k].va, part[k].size, false);
             binds[nbinds++] = part[k];
             b.bo->binds++;
@@ -1122,18 +1298,26 @@ IOReturn NVCleanGPUClient::vmBind(const agpu_vm_bind *a)
     const uint32_t chunk = a->op_count < 64 ? a->op_count : 64;
     agpu_vm_bind_op *ops = chunk ? IONew(agpu_vm_bind_op, chunk) : nullptr;
     if (chunk && !ops) rc = kIOReturnNoMemory;
-    if (!rc && wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    if (!rc && wait.n) rc = waitWork(&wait);
     for (uint32_t i = 0; !rc && i < a->op_count; i += chunk) {
         uint32_t n = a->op_count - i < chunk ? a->op_count - i : chunk;
         if (copyin((user_addr_t)(a->op_ptr + i * sizeof(agpu_vm_bind_op)), ops, n * sizeof(agpu_vm_bind_op))) { rc = kIOReturnBadArgument; break; }
         IOLockLock(lock);
-        for (uint32_t k = 0; !rc && k < n; k++) rc = bindOne(&ops[k]);
+        for (uint32_t k = 0; !rc && k < n; k++) rc = closing ? kIOReturnNotAttached : bindOne(&ops[k]);      // teardown takes out what is there
         IOLockUnlock(lock);
     }
     if (ops) IODelete(ops, agpu_vm_bind_op, chunk);
     for (uint32_t i = 0; !rc && i < sig.n; i++) gsync_signal(sig.s[i], sig.p[i].value);
     wait.drop();
     sig.drop();
+    return rc;
+}
+
+IOReturn NVCleanGPUClient::waitWork(SyncRefs *w)
+{
+    if (!glimit_take(account, GL_HOOKS, w->n)) return kIOReturnNoResources;
+    IOReturn rc = gsync_wait_work(w->p, w->n, account, &closing);
+    glimit_give(account, GL_HOOKS, w->n);
     return rc;
 }
 
@@ -1171,6 +1355,7 @@ IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *sta
     *state = 0;
     if (!t->surface_id || t->op > AGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
     if (t->op == AGPU_TWIN_BUSY || t->op == AGPU_TWIN_IDLE) return scan_busy(task, t->surface_id, t->va, t->op == AGPU_TWIN_BUSY);
+    if (!kSurfaceFences) return kIOReturnUnsupported;
     if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
     // Every open and close of any program needs clientsLock, and a connection's own lock can be held for long (VM_BIND, a channel's
     // end): so never wait for the second with the first in hand. One connection after the other, from the newest to the oldest
@@ -1200,6 +1385,7 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
 {
     uint32_t i, sets = 0;
     IOReturn rc = kIOReturnSuccess;
+    if (!kSurfaceFences) return kIOReturnUnsupported;
     for (i = 0; i < n; i++) {
         uint32_t t = f[i].sync.flags & AGPU_SYNC_TYPE_MASK;
         if (!f[i].surface_id || f[i].plane || (f[i].sync.flags & ~AGPU_SYNC_TYPE_MASK) ||
@@ -1337,6 +1523,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         if (failed && !c->lost && nvc_accel_chan_timed_out(c->nv)) { c->lost = c->paid = true; chargeLocked(c, limitNs()); }      // else the poller has seen it
         else if (blind && !c->paid && wsBusyAt > from && cardAt < from) { c->paid = true; chargeLocked(c, mk_now_ns() - from); }
         IOLockUnlock(pollLock);
+        gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));      // what ended meanwhile is reached, whatever becomes of the rest
     }
     const bool held = pollRemove(c);
     if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
@@ -1417,7 +1604,7 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
     const uint64_t t0 = mk_now_ns();
-    if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    if (wait.n) rc = waitWork(&wait);
     const uint64_t t1 = mk_now_ns();
     if (!rc && c->gone) rc = kIOReturnNoDevice;
     if (!rc) {
@@ -1435,7 +1622,10 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
         IOLockUnlock(c->lock);
     }
     if (!rc) {
-        for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
+        for (uint32_t i = 0; i < sig.n; i++) if (!gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq)) {     // no memory: then this call waits for the work
+            gsync_fence_wait(c->fence, seq, UINT64_MAX);
+            gsync_signal(sig.s[i], sig.p[i].value);
+        }
         pollKick(c, t1, t1 - t0);
     }
     wait.drop();
@@ -1567,6 +1757,11 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     case AGPU_SURFACE_TWIN:
         if (!fits<agpu_surface_twin>(sinLen) || nout != 1) return kIOReturnBadArgument;
         return surfaceTwin((const agpu_surface_twin *)sin, &out[0]);
+#ifdef AGPU_USER_MEMORY
+    case AGPU_BO_FROM_USER:
+        if (!fits<agpu_bo_from_user>(sinLen) || !sout || !fits<agpu_bo_info>(soutLen)) return kIOReturnBadArgument;
+        return boFromUser((const agpu_bo_from_user *)sin, (agpu_bo_info *)sout);
+#endif
     case AGPU_METAL_OFF: {
         const uid_t uid = kauth_cred_getuid(kauth_cred_get());
         if (nin != 1 || nout != 1 || in[0] > AGPU_METAL_NO_ANSWER) return kIOReturnBadArgument;
@@ -1576,10 +1771,12 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
         out[0] = did;
         return rc;
     }
+#ifndef AGPU_USER_MEMORY
+    case AGPU_BO_FROM_USER:
+#endif
     case AGPU_BO_EXPORT:
     case AGPU_BO_IMPORT:
     case AGPU_BO_FROM_IOSURFACE:
-    case AGPU_BO_FROM_USER:
         return kIOReturnUnsupported;   // feature bits off in this driver
     default:
         return kIOReturnBadArgument;
@@ -1651,13 +1848,17 @@ IOReturn NVCleanGPUClient::externalMethod(uint32_t selector, IOExternalMethodArg
 }
 
 // Channels first (their work finishes or is killed), then the VA space's bindings, BOs and syncs, then the RM client.
+// Before anything else the driver hears that nobody waits for the results any more: a VM_BIND can hold the lock until the program's work has ended.
+// So `closing` is set without the lock. Whoever saw it false under the lock counts in `active` or is done when teardown has had the lock below;
+// conn and the tables go only after that.
 void NVCleanGPUClient::teardown()
 {
-    IOLockLock(lock);
-    if (closing) { IOLockUnlock(lock); return; }
+    if (closing) return;
     closeBy = mk_now_ns() + 1000000000ull;
-    closing = true;
-    IOLockUnlock(lock);
+    if (__atomic_exchange_n(&closing, true, __ATOMIC_SEQ_CST)) return;
+#ifdef AGPU_LEAVES
+    if (conn) nvc_accel_leave(conn);
+#endif
     if (clientLog()) mk_log("client: closing");
     IOLockLock(clientsLock);        // from here no twin call finds this connection
     for (NVCleanGPUClient **pp = &openClients; *pp; pp = &(*pp)->nextClient)
@@ -1665,7 +1866,7 @@ void NVCleanGPUClient::teardown()
     while (pins) IOLockSleep(clientsLock, &pins, THREAD_UNINT);
     IOLockUnlock(clientsLock);
     if (drew) scan_twin_gone(task);
-    gsync_kick();
+    gsync_kick(&closing);
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);
     IOLockUnlock(lock);

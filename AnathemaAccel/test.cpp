@@ -86,10 +86,14 @@ int main()
 	// nothing of ours on a card before its own accelerator has decided; at once where none will come
 	assert(anaAcceleratorNamed("IOService:/AnathemaPlatform/PCI0@0/display@0/AnathemaGA") && !anaAcceleratorNamed("IOService:/x/AnathemaGA2"));
 	assert(!anaAcceleratorNamed(nullptr) && !anaAcceleratorNamed("") && !anaAcceleratorNamed("AnathemaGA"));
-	assert(anaAcceleratorToCome(0x248410de, true, false) && !anaAcceleratorToCome(0x248410de, true, true));
-	assert(!anaAcceleratorToCome(0x248410de, false, false) && !anaAcceleratorToCome(0x3e928086, false, false));  // no driver: as fast as before
-	assert(anaAcceleratorToCome(0x11111234, false, false) && anaAcceleratorToCome(0x10501af4, false, false));
-	assert(!anaAcceleratorToCome(0x11111234, false, true) && !anaAcceleratorToCome(0x10501af4, false, true));
+	assert(anaAcceleratorToCome(0x248410de, true, false, false, false) && !anaAcceleratorToCome(0x248410de, true, true, false, false));
+	assert(!anaAcceleratorToCome(0x248410de, false, false, false, false) && !anaAcceleratorToCome(0x3e928086, false, false, false, false));  // no driver: as fast as before
+	assert(anaAcceleratorToCome(0x11111234, false, false, false, false) && anaAcceleratorToCome(0x10501af4, false, false, false, false));
+	// Intel: open while AnathemaHSW reads its record; yes: until AnathemaGA has decided, the wait being over or not; no: ours may come
+	assert(anaAcceleratorToCome(0x04128086, false, false, true, false) && anaAcceleratorToCome(0x04128086, false, false, true, true));
+	assert(anaAcceleratorToCome(0x04128086, false, false, false, true) && !anaAcceleratorToCome(0x04128086, false, true, false, true));
+	assert(!anaAcceleratorToCome(0x04128086, false, false, false, false));
+	assert(!anaAcceleratorToCome(0x11111234, false, true, false, false) && !anaAcceleratorToCome(0x10501af4, false, true, false, false));
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
 		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
@@ -123,6 +127,8 @@ int main()
 	assert(anaPipeOpenLooksForLayer(4, true, false));
 	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
 	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
+	// Intel without its 3D side: with anametal no accelerator, without it no Metal (ga_start then refuses the device)
+	assert(anaMetalWay(true, 2, true, false) == kAnaMetalArg && !anaMetalOn(anaMetalWay(false, 0, false, false)));
 	// only the layer of this kext's own build counts, bundle and drivers
 	assert(!strcmp(kAnaMetalPlugin, "AnathemaMetal-0123456789abcdef"));
 	assert(!strcmp(kAnaMetalLayerPath, "/System/Library/Extensions/AnathemaMetal-0123456789abcdef.bundle/Contents/MacOS/AnathemaMetalGate"));
