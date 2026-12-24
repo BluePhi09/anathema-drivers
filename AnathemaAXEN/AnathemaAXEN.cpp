@@ -96,6 +96,10 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the adapter is gone: IOKit calls stop() only once nobody holds the interface open any more
+        if (provider == intf && intfOpen) { intf->close(this); intfOpen = false; }
+        return IOEthernetController::didTerminate(provider, options, defer);
+    }
 
     bool createWorkLoop() override;
     IOWorkLoop *getWorkLoop() const override;
