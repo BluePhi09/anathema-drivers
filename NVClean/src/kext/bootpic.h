@@ -75,10 +75,13 @@ static inline bool picBarGrow(const PicScreen &s, uint32_t *px, uint32_t pitch, 
     uint32_t k, x0, y0;
     if (!picPlace(w, h, s.w, s.h, &k, &x0, &y0)) return false;
     const auto screen = [&](uint32_t x, uint32_t y) { return (volatile uint32_t *)((volatile uint8_t *)s.va + (uint64_t)(y0 + y) * s.pitch) + x0 + x; };
-    const uint32_t mx = bar->x + bar->w / 2, my = bar->y + bar->h / 2;
-    if ((*screen(mx * k, my * k) ^ *picAt(px, pitch, mx, my)) & 0xffffff) return false;
+    const uint32_t my = bar->y + bar->h / 2;
+    const auto same = [&](uint32_t x) { return !((*screen(x * k, my * k) ^ *picAt(px, pitch, x, my)) & 0xffffff); };
+    if (!same(bar->x + bar->w - 3)) return false;       // a part that never gets light: is it still our bar?
     if (to > bar->w - 4) to = bar->w - 4;
-    for (uint32_t x = bar->done ? bar->done : 1; x < to; x++)
+    // Whoever put an older copy of the screen back (IOFramebuffer at WindowServer's open) put a shorter bar back: all of it again.
+    const bool whole = bar->done > 1 && same(bar->x + bar->done - 1);
+    for (uint32_t x = whole ? bar->done : 1; x < to; x++)
         for (uint32_t y = bar->y; y < bar->y + bar->h; y++) {
             if (x == 1 && (y == bar->y || y + 1 == bar->y + bar->h)) continue;
             *picAt(px, pitch, bar->x + x, y) = 0xcccccc;

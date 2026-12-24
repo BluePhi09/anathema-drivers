@@ -91,6 +91,8 @@ int main()
         Mem again(z.w, z.h);                    // the picture has it too: put back later, it doesn't jump
         picDraw(again.s, px, pic.s.pitch, z.pw, z.ph);
         CHECK(again.m == o.m);
+        o.m = before;                           // somebody put an older screen back: no gap, nothing shorter for long
+        CHECK(picBarGrow(o.s, px, pic.s.pitch, z.pw, z.ph, &bar, done + 20) && o.m == again.m);
         CHECK(picBarGrow(o.s, px, pic.s.pitch, z.pw, z.ph, &bar, 5000) && bar.done <= 234 && o.guards() && pic.guards());
         for (uint32_t &v : again.m) if (v != 0xabcdef) v = 0;           // wiped: nothing is drawn on it
         std::vector<uint32_t> wiped = again.m;
