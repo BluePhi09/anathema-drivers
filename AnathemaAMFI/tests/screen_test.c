@@ -10,14 +10,17 @@ int main(void)
         {501, 1, 1}, {502, 1, 1}, {88, 1, 1}, {0, 1, 1},       /* the pointer's memory: every program's */
         {501, 4, 1},                                         /* no such connection in IOFramebuffer: a driver's own business */
     };
-    static const struct { unsigned int memory, uid; int may; } m[] = {
-        {110, 501, 0}, {110, 502, 0}, {110, 4294967294u, 0}, {110, 88, 1}, {110, 0, 1}, {100, 501, 1}, {100, 88, 1}, {0, 501, 1}, {111, 501, 1},
-    };
-    int bad = 0;
+    static const struct { unsigned int uid; int all; } who[] = {{501, 0}, {502, 0}, {89, 0}, {4294967294u, 0}, {4294967295u, 0}, {88, 1}, {0, 1}};
+    static const unsigned int far[] = {256, 100 + 256, 100 + 65536, 0x80000000u | 100, 4294967295u};      /* numbers whose low bits say 100 */
+    int bad = 0, maps = 0;
     for (unsigned i = 0; i < sizeof o / sizeof *o; i++)
         if (anx_screen_may_open(o[i].type, o[i].uid) != o[i].may) bad++, printf("FAIL open type %u uid %u\n", o[i].type, o[i].uid);
-    for (unsigned i = 0; i < sizeof m / sizeof *m; i++)
-        if (anx_screen_may_map(m[i].memory, m[i].uid) != m[i].may) bad++, printf("FAIL memory %u uid %u\n", m[i].memory, m[i].uid);
+    for (unsigned i = 0; i < sizeof who / sizeof *who; i++)
+        for (unsigned t = 0; t < 256 + sizeof far / sizeof *far; t++) {
+            const unsigned int memory = t < 256 ? t : far[t - 256];
+            maps++;
+            if (anx_screen_may_map(memory, who[i].uid) != (who[i].all || memory == 100)) bad++, printf("FAIL memory %u uid %u\n", memory, who[i].uid);
+        }
 
     uintptr_t cls[2 + 6] = {7, 8, 11, 12, 13, 14, 0, 99}, to[2 + 8], was = 0;      /* four functions, the end, the next class */
     memset(to, 0x55, sizeof to);
@@ -27,6 +30,6 @@ int main(void)
     if (to[7] == 99) bad++, puts("FAIL table: read behind its end");
     was = 5;
     if (anx_table_copy(cls + 2, to, 7, 4, 77, &was) || anx_table_copy(cls + 2, to, 4, 2, 77, &was) || was != 5) bad++, puts("FAIL table: a slot behind the end, or no room, must be refused");
-    if (!bad) printf("screen: %zu cases ok\n", sizeof o / sizeof *o + sizeof m / sizeof *m + 4);
+    if (!bad) printf("screen: %zu cases ok, %d of them memory numbers\n", sizeof o / sizeof *o + maps + 4, maps);
     return bad != 0;
 }
