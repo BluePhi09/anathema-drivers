@@ -100,6 +100,7 @@ struct RxRing {
 	uint32_t n, tail;
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
+	bool busy;                  /* being read */
 };
 
 struct Bss {
@@ -229,6 +230,8 @@ public:
 	uint32_t events = 0;
 	uint8_t mcuSeq = 0;
 	uint8_t mcuWaitSeq = 0;
+	const void *ptkCmd = nullptr;       /* the command that brings a new pairwise key (mcuLock) */
+	bool mcuNewPtk = false;             /* it is the one waited for: with its answer the packet numbers start anew. evLock */
 	bool mcuWaiting = false;
 	uint8_t mcuResp[1536];
 	uint32_t mcuRespLen = 0;
@@ -371,6 +374,7 @@ public:
 	int bssInfo(bool on);
 	int edca();
 	int roc(bool on);
+	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int removeGroupKey();
 	void groupRekey();
@@ -781,6 +785,9 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 	MtDesc *d = (MtDesc *)r.desc.va;
 	uint32_t n = 0;
 
+	if (r.busy)
+		return 0;
+	r.busy = true;
 	while (n < r.n) {
 		uint32_t i = r.tail;
 		uint32_t ctrl = d[i].ctrl;
@@ -806,6 +813,7 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		__sync_synchronize();
 		wr(r.reg + 8, (r.tail + r.n - 1) % r.n);
 	}
+	r.busy = false;
 	return n;
 }
 
@@ -926,6 +934,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 	events &= ~EV_MCU_DONE;
 	mcuWaitSeq = mcuSeq;
 	mcuWaiting = wait;
+	mcuNewPtk = wait && data && data == ptkCmd;
 	mcuRespLen = 0;
 	IOLockUnlock(evLock);
 
@@ -1704,6 +1713,14 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 	if (h->ext_eid == MCU_EXT_EVENT_RATE_REPORT || !h->seq)
 		return;
 	IOLockLock(evLock);
+	bool newPtk = mcuNewPtk && mcuWaiting && h->seq == mcuWaitSeq;
+	if (newPtk)
+		mcuNewPtk = false;
+	IOLockUnlock(evLock);
+	/* the status as mcu() reads it: a refused key changes nothing */
+	if (newPtk && len >= sizeof *h + 8 && !le32((const uint8_t *)h + sizeof *h + 4))
+		newPtkCounters();
+	IOLockLock(evLock);
 	if (mcuWaiting && h->seq == mcuWaitSeq) {
 		mcuRespLen = len < sizeof mcuResp ? len : sizeof mcuResp;
 		memcpy(mcuResp, p, mcuRespLen);
@@ -2420,6 +2437,17 @@ int Mt76Backend::roc(bool on)
 	return mcu(MCU_UNI_CMD(MCU_UNI_CMD_ROC), &a, sizeof a, false);
 }
 
+/* The chip has the new pairwise key (in the receive path, at its answer). What it decrypted with the old one came before
+ * and may still lie in the frames' ring: taken first, by the old numbers. Started anew any earlier, the numbers would be
+ * raised again by one of these frames, and every frame of the new key be a replay: a link without traffic. */
+void Mt76Backend::newPtkCounters()
+{
+	rxRing(rx[1]);
+	IOSimpleLockLock(pnLock);
+	anx_ccmp_replay_reset(&rxPtk, 0);
+	IOSimpleLockUnlock(pnLock);
+}
+
 /* a key in a station record (mt76_connac_mcu_add_key): the pairwise one with the access point, a group one with our
  * own record. The chip numbers what it sends; we check what it received (the RSC starts the group key's counter) */
 int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
@@ -2435,13 +2463,16 @@ int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint
 	s->key[0].key_id = idx;
 	s->key[0].key_len = 16;
 	memcpy(s->key[0].key, key, len > 16 ? 16 : len);
-	IOSimpleLockLock(pnLock);
-	if (pairwise)
-		anx_ccmp_replay_reset(&rxPtk, 0);
-	else
+	if (pairwise) {
+		ptkCmd = c.d;
+	} else {
+		IOSimpleLockLock(pnLock);
 		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
-	IOSimpleLockUnlock(pnLock);
+		IOSimpleLockUnlock(pnLock);
+	}
 	int r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
+	if (pairwise)
+		ptkCmd = nullptr;
 	bzero(c.d, sizeof c.d);
 	LOG("%s key %u installed in the chip (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	return r;
