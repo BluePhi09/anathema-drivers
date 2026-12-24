@@ -20,6 +20,8 @@ assert {f["licence"] for f in d["files"]} == {l["name"] for l in d["licences"]}
 for k in ("AnathemaWiFi", "AnxWiFi80211"):
     p = plistlib.load(open(f"../../{k}/Info.plist", "rb"))
     ids = {f"{int(m, 16) & 0xffff:04x}:{int(m, 16) >> 16:04x}" for q in p["IOKitPersonalities"].values() for m in q.get("IOPCIMatch", "").split()}
-    assert ids == set(have), (k, ids ^ set(have))
+    # AnxWiFi80211, which people get, takes the cards whose drivers are ready and no others
+    want = set(have) if k == "AnathemaWiFi" else {i for c in d["cards"] if c.get("on", True) for i in c["pci"] if i in have}
+    assert ids == want, (k, ids ^ want)
 print("ok,", len(have), "cards,", len(files), "files")
 P
