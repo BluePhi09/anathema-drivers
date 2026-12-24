@@ -5,6 +5,7 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include <functional>
 #include <vector>
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
@@ -33,6 +34,10 @@ struct Sending {
 	IwlBackend *b;
 	const FakeCard &fc;
 	bool key = true, busy = false, stuck = false, refuseKey = false, load = true, orphans = false;   /* orphans: the key went while the card kept frames */
+	std::function<bool(bool last)> lose = [](bool) { return false; };       /* is this report lost? last: nothing waits behind it */
+	unsigned slow = 0, per = 7; uint64_t slowAt = 0;        /* PER frames every SLOW ms */
+	uint32_t at = 0; bool atOk = false;             /* where the card is, when no report told the driver */
+	unsigned long lost = 0, nulls = 0, thrown = 0;
 	unsigned long offered = 0, taken = 0, clear = 0, keyless = 0, eapol = 0;
 
 	explicit Sending(const FakeCard &c) : fc(c)
@@ -94,6 +99,7 @@ struct Sending {
 			f = c + 4 + sizeof *t; encrypt = !(t->flags & IWL_TX_FLAGS_ENCRYPT_DIS);
 		}
 		if ((f[0] & 0x0c) != 0x08) return;
+		if (f[0] == 0x48) { nulls++; clear += encrypt || (f[1] & 0x40); return; }
 		uint32_t h = (f[0] & 0x80) ? 26 : 24;
 		h += (h & 3) ? 2 : 0;
 		if (gen1() && encrypt) h += 8;
@@ -104,9 +110,12 @@ struct Sending {
 	}
 	void sent(const Q &q, unsigned n)
 	{
-		uint32_t at = q.from;
+		if (!atOk || ((at - q.from) & (kDataQueueSize - 1)) > ((q.to - q.from) & (kDataQueueSize - 1))) at = q.from;
+		uint32_t was = at;
 		for (; n && at != q.to; n--, at = (at + 1) & (kDataQueueSize - 1)) look(q.buf + (size_t)at * kTxBufSize);
-		if (at == q.from) return;
+		if (at == was) return;
+		atOk = lose(at == q.to);
+		if (atOk) { lost++; return; }
 		uint8_t r[64] = {};
 		uint32_t so = gen1() ? TX_RESP_V3_SSN_OFF : TX_RESP_SSN_OFF;
 		memcpy(r + so, &at, 4);
@@ -141,18 +150,26 @@ struct Sending {
 			}
 			if (id == REMOVE_STA || id == WIDE_ID(LONG_GROUP, REMOVE_STA) || id == WIDE_ID(MAC_CONF_GROUP, 0xc)) key = false;
 			orphans |= !key && stuck;
-			if ((id & 0xff) == TXPATH_FLUSH && !stuck)
-				for (const Q &q : queues()) flushed(q);
-			b->wl->closeGate(); b->handlePacket(a, 8); b->wl->openGate();
+			orphans |= !key && waiting();
+			struct { uint8_t h[4]; uint16_t sta, n, tid, queue, before, after; } fl = { { c[0], c[1], c[2], c[3] }, 0, 1, 8 };
+			bool flush = (id & 0xff) == TXPATH_FLUSH;
+			if (flush) {
+				Q q = queues()[0];
+				fl.queue = (uint16_t)q.id; fl.before = (uint16_t)(atOk ? at : q.from); fl.after = stuck ? fl.before : (uint16_t)q.to;
+				if (!stuck && gen1()) flushed(q);
+				else if (!stuck) { thrown += (q.to - fl.before) & (kDataQueueSize - 1); atOk = false; }
+			}
+			b->wl->closeGate(); b->handlePacket(flush && !gen1() ? (uint8_t *)&fl : a, flush && !gen1() ? sizeof fl : 8); b->wl->openGate();
 		}
 		/* frames the card finds the moment after a command, and those offered meanwhile */
 		offer(30);
-		if (!stuck) for (const Q &q : queues()) if (q.id >= 0) sent(q, 7);
+		if (!stuck && (!slow || nowMs() >= slowAt)) for (const Q &q : queues()) if (q.id >= 0) { sent(q, per); slowAt = nowMs() + slow; }
 		busy = false;
 	}
 	void flushed(const Q &q)                        /* thrown away: not on the air */
 	{
 		unsigned long t = taken, c = clear, k = keyless, e = eapol;
+		thrown += (q.to - q.from) & (kDataQueueSize - 1);
 		sent(q, kDataQueueSize);
 		taken = t; clear = c; keyless = k; eapol = e;
 	}
@@ -204,19 +221,63 @@ int main()
 			T(!s.clear && !s.keyless, "leaving 200 times: %lu of the wrong kind, %lu at the wrong moment", s.clear, s.keyless);
 		}
 #ifndef OLD_DRIVER
-		if (!s_gen1(card)) {    /* the card answers commands but keeps its frames */
+		{       /* the card answers commands but keeps its frames */
 			Sending s(card);
 			s.offer(20); s.stuck = true;
 			s.b->doDisconnect(3, false);
 			T(!s.orphans, "the key is gone, frames are left");
 			T(s.b->fwDead, "a card that keeps frames is not started anew");
 		}
-		if (!s_gen1(card)) {
+		{
 			Sending s(card);
 			s.offer(20); s.stuck = true;
 			s.newKey();
 			T(!s.orphans, "the key was taken from under waiting frames");
 			T(s.b->linkState == kLinkDown, "still up after a key that could not be changed");
+		}
+#endif
+#ifndef OLD_DRIVER
+		/* reports that get lost, and a slow link. A report speaks for all before it, so only the last one can be missed;
+		 * what is thrown away was not on the air */
+		struct { const char *what; int lose; unsigned slow, per, frames; bool stays, thrown; uint64_t most; } odd[] = {
+			{ "the last report lost", 1, 0, 7, 100, true, false, 700 },
+			{ "half of all reports lost", 2, 0, 7, 100, true, false, 700 },
+			{ "all reports lost", 3, 0, 7, 100, !s_gen1(card), false, 2800 },
+			{ "a full queue, 5 ms a frame", 0, 5, 1, 400, true, false, 2800 },
+			{ "a full queue, 30 ms a frame", 0, 30, 1, 400, true, true, 4800 },
+		};
+		for (auto &o : odd) {
+			Sending s(card);
+			s.load = false; s.per = o.per; s.slow = o.slow;
+			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? rand() & 1 : o.lose == 3; };
+			for (int i = 0; i < 20 && s.b->linkState == kLinkUp; i++) {
+				s.nulls = s.taken = 0; s.lose = nullptr; s.lose = lose;
+				s.load = true; s.offer(o.frames); s.load = false;
+				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t;
+				T(t <= o.most, "%s: a new key took %llu ms", o.what, (unsigned long long)t);
+				T(o.stays == (s.b->linkState == kLinkUp), "%s: the link %s", o.what, o.stays ? "went" : "stays up without proof");
+				T((s.thrown != 0) == o.thrown || o.lose == 3, "%s: %lu frames thrown away", o.what, s.thrown);
+				if (!i) printf("%s, %s: %llu ms, %lu empty frames, %lu thrown away\n", card.name, o.what, (unsigned long long)t, s.nulls, s.thrown);
+			}
+			T(!s.clear && !s.keyless && !s.orphans, "%s: %lu, %lu of the wrong kind, orphans %d", o.what, s.clear, s.keyless, s.orphans);
+			if (!o.stays) continue;
+			s.lose = nullptr; s.lose = lose;
+			s.load = true; s.offer(o.frames); s.load = false; IOSleep(1);
+			uint64_t t = nowMs(); s.b->doDisconnect(3, false); t = nowMs() - t;
+			T(!s.b->fwDead && !s.orphans && t < 700, "%s: leaving took %llu ms, card anew %d, frames under no key %d", o.what, (unsigned long long)t, s.b->fwDead, s.orphans);
+		}
+		{       /* one frame on a quiet link, its report lost: no reason to start the card anew. A card that stands still is one */
+			Sending s(card);
+			s.lose = [&](bool) { return !s.lost; };
+			s.offer(1); s.load = false;
+			for (int i = 0; i < 11000; i++) IOSleep(1);
+			T(s.b->txPending(), "nothing waits");
+			s.b->periodic();
+			T(!s.b->fwDead && !s.b->txPending(), "one lost report starts the card anew");
+			s.load = true; s.offer(1); s.load = false; s.stuck = true;
+			for (int i = 0; i < 11000; i++) IOSleep(1);
+			s.b->periodic();
+			T(s.b->fwDead, "a card that stands still goes on");
 		}
 #endif
 		{       /* the firmware is gone, macOS goes on sending */

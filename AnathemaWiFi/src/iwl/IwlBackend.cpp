@@ -76,6 +76,7 @@ enum {
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */      /* scan results older than this are not joined without a fresh scan */
+	kTxQuietMs = 100,         /* waiting for an empty queue: no report for so long, then an empty frame goes behind the last */
 	kTxStuckMs = 10000,       /* frames in the ring and no TX response for this long: the firmware hangs */
 	kCoolDownMs = 60000,      /* after the firmware reported a critical temperature: try again then */
 	kMaxIes = 2304,           /* a beacon's elements: as long as a management frame can be */
@@ -439,7 +440,11 @@ public:
 	int sendAuth();
 	int sendAssoc(const WiFiJoinParams &p);
 	bool txDrained(uint32_t ms);
-	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	int sendNull();
+	bool txEmpty();
+	/* a full queue takes longer than a second at the lowest rates, and it is worth the wait while it gets shorter. An access
+	 * point gives up on message 4 after about three seconds, so what is still there then is thrown away */
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || txEmpty()); }
 	int changePairwise(const uint8_t *key, uint32_t len);
 	void groupRekey();
 	bool readMem(uint32_t addr, uint32_t *out, uint32_t dwords);
@@ -3043,10 +3048,9 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	closeTx(true);
 	txStop(kGateShut, [] { IOSleep(1); });
 	if (staAdded && dataQueue >= 0) {
-		flushStation();
 		/* no frame may outlive the key it is to be sent under: with a dead firmware nothing below reaches the card, and
 		 * the reset that follows empties the queue */
-		if (!fwDead && !txDrained(200))
+		if (!txEmpty() && !fwDead)
 			fwFailed("frames left in the queue on leaving");
 	}
 	if (macAdded && macAssoc)
@@ -3093,7 +3097,7 @@ void IwlBackend::flushStation()
 			dataRead = rsp.q[i].after & (kDataQueueSize - 1);
 			IOSimpleLockUnlock(txLock);
 			if (gone || left)
-				LOG("%u frames thrown away on leaving, %u left", gone, left);
+				LOG("%u frames thrown away or never reported, %u left", gone, left);
 		}
 	}
 	drain(false);
@@ -3170,12 +3174,47 @@ void IwlBackend::removePairwiseKey()
 	sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 }
 
-/* the card has sent, or given up on, every frame it was given */
+/* a data frame without data, to the access point (never encrypted), behind the others in the queue; marked as management,
+ * for on leaving the queue takes nothing else any more */
+int IwlBackend::sendNull()
+{
+	uint8_t h[24] = { 0x48, 0x01 };                 /* null, to the distribution system */
+	memcpy(h + 4, cur.r.bssid, 6);
+	memcpy(h + 10, mac, 6);
+	memcpy(h + 16, cur.r.bssid, 6);
+	return sendFrame(h, sizeof h, h, 0, false, true);
+}
+
+/* The card has sent, or given up on, every frame it was given. A second without a report is the end of the wait, MS in all.
+ * A report names the place that the card has reached in the queue, so it speaks for every frame before it as well: when
+ * the last one was lost, that of a frame without data behind it does */
 bool IwlBackend::txDrained(uint32_t ms)
 {
-	for (uint32_t i = 0; i < ms && txPending() && !fwDead; i += 2)
+	uint64_t start = nowMs(), nullAt = 0;
+	unsigned nulls = 0;
+	while (txPending() && !fwDead) {
+		IOSimpleLockLock(txLock);
+		uint64_t now = nowMs(), still = now - (txProgressMs > start ? txProgressMs : start);
+		IOSimpleLockUnlock(txLock);
+		if (still >= 1000 || now - start >= ms)
+			break;
+		if (still >= kTxQuietMs && now - nullAt >= kTxQuietMs && nulls < 5 && staAdded &&
+		    sendNull() == kWiFiOK) {
+			nulls++;
+			nullAt = now;
+		}
 		IOSleep(2);
+	}
 	return !txPending();
+}
+
+/* the card is told to throw away what it still has. The newer firmware's answer names the place in the queue, the older
+ * one reports each frame; the wait is for those reports, and for that of a frame behind them if the last one is lost */
+bool IwlBackend::txEmpty()
+{
+	if (txPending() && !fwDead)
+		flushStation();
+	return txDrained(300);
 }
 
 /* a new pairwise key while the link is up. Both keys have id 0, so the old one goes first, and in between
@@ -3218,8 +3257,11 @@ void IwlBackend::groupRekey()
 	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
 		LOG("message 3 again: answered, the pairwise key stays as it is");
 	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		holdTx();
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx()) {
+		LOG("pairwise rekey: the card does not let go of its frames, leaving");
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen, eapolProtected);
 	if (ev & ANX_WPA_EV_INSTALL_PTK) {
@@ -3271,7 +3313,12 @@ void IwlBackend::ctlMain(void *arg, wait_result_t)
 /* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */
 void IwlBackend::periodic()
 {
-	if (dataQueue >= 0 && txPending() && !txQuiet && nowMs() - txProgressMs > kTxStuckMs)
+	if (dataQueue < 0 || !txPending() || txQuiet || nowMs() - txProgressMs <= kTxStuckMs)
+		return;
+	/* one lost report on a quiet link looks the same: a card that is well reports the next frame */
+	if (txDrained(300))
+		LOG("sent frames were never reported done, the card goes on");
+	else
 		fwFailed("no TX response for 10 s");
 }
 

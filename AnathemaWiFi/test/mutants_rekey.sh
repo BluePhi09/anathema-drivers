@@ -15,14 +15,18 @@ try() {         # FILE, WHAT, the line, what it becomes
 	cp "$1" "$t/$1"
 }
 try $B 'the key changes without waiting' 'if (holdTx()) {' 'if (true) {'
-try $B 'frames go on while the queue empties' 'txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000)' 'txDrained(1000)'
+try $B 'frames go on while the queue empties' 'txStop(kGateHeld, [] { IOSleep(1); }) && (' '('
 try $H 'the gate does not hold' 'int g = txGate, r;' 'int g = txGate == kGateHeld ? kGateKeyed : txGate, r;'
 try $H 'up without a key is open' 'keyed ? kGateKeyed : kGateShut' 'keyed ? kGateKeyed : kGateKeyed'
 try $B 'after a new key nobody opens' 'txOpen(r ? kGateShut : kGateKeyed);' ''
-try $B 'leaving with frames in the queue' 'if (!fwDead && !txDrained(200))' 'if (false)'
-try $B 'the answer finds no room' '	if (ev & ANX_WPA_EV_INSTALL_PTK)
-' '	if (false)
-'
+try $B 'leaving with frames in the queue' 'if (!txEmpty() && !fwDead)' 'if (false)'
+try $B 'the answer finds no room' 'if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx())' 'if (false)'
+try $B 'no empty frame behind the last one' 'sendNull() == kWiFiOK' 'false'
+try $B 'a frame that stays is not thrown away' '(txDrained(2000) || txEmpty())' 'txDrained(2000)'
+try $B 'a second is all a new key gets' 'txDrained(2000)' 'txDrained(1000)'
+try $B 'what stays after that is taken as gone' 'return txDrained(300);' 'txDrained(300); return true;'
+try $B 'one lost report starts the card anew' 'if (txDrained(300))' 'if (false)'
+try $B 'a card that stands still goes on' 'if (txDrained(300))' 'if (true)'
 # the gate itself, with real threads: looked at before the frame is counted (some time between the two, so that it shows at once)
 python3 - "$H" "$t/$H" <<'P'
 import sys
