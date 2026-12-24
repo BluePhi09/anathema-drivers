@@ -1,0 +1,10 @@
+#!/bin/bash
+# Stand-in for xcrun with the two uses our kext build.sh files make of it:
+#   xcrun --sdk macosx --show-sdk-path   -> $ANATHEMA_SDK (from fetch_kernel_headers.py)
+#   xcrun clang ARGS                      -> the host clang (for -print-resource-dir)
+set -e
+case "$*" in
+"--sdk macosx --show-sdk-path"|"--show-sdk-path") echo "${ANATHEMA_SDK:?ANATHEMA_SDK not set (run through portable/build.sh)}" ;;
+clang\ *) shift; exec "${ANATHEMA_REAL_CLANG:-clang}" "$@" ;;
+*) echo "portable/xcrun: unsupported: xcrun $*" >&2; exit 1 ;;
+esac

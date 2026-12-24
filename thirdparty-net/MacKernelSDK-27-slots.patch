@@ -1,0 +1,18 @@
+diff --git a/Headers/IOKit/network/IONetworkController.h b/Headers/IOKit/network/IONetworkController.h
+index 21be744..2687077 100644
+--- a/Headers/IOKit/network/IONetworkController.h
++++ b/Headers/IOKit/network/IONetworkController.h
+@@ -1683,8 +1683,11 @@ public:
+     OSMetaClassDeclareReservedUnused( IONetworkController,  4);
+     OSMetaClassDeclareReservedUnused( IONetworkController,  5);
+ #endif  /* !__PRIVATE_SPI__ */
+-    OSMetaClassDeclareReservedUnused( IONetworkController,  6);
+-    OSMetaClassDeclareReservedUnused( IONetworkController,  7);
++    // macOS 27 IONetworkingFamily uses slots 6 and 7 (same order as Apple's SDK header)
++    virtual mbuf_t allocatePacketNoWait(UInt32 size);
++    OSMetaClassDeclareReservedUsed( IONetworkController,  6);
++    virtual IOReturn setHardwareAssists( UInt32 hardwareAssists, UInt32 hardwareAssistsMask );
++    OSMetaClassDeclareReservedUsed( IONetworkController,  7);
+     OSMetaClassDeclareReservedUnused( IONetworkController,  8);
+     OSMetaClassDeclareReservedUnused( IONetworkController,  9);
+     OSMetaClassDeclareReservedUnused( IONetworkController, 10);

@@ -1,0 +1,106 @@
+/*
+ * pipecheck.cpp: the display pipe (src/kext/scanpipe.cpp as it is) on the build machine, over threads and with the address
+ * sanitizer: frames are shown and the GPU's connections ask about twins while pipes are made and taken away.
+ * SPDX-License-Identifier: MIT
+ */
+#include "kern.h"
+#include <atomic>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#include "../../src/kext/scanpipe.cpp"
+
+int test_tasks;
+uid_t test_uid;
+static int fails;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "pipecheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
+
+void *kern_alloc(size_t n) { return calloc(1, n); }
+void kern_free(void *p, size_t) { free(p); }
+struct IOLock { pthread_mutex_t m; pthread_cond_t c; };
+IOLock *IOLockAlloc(void) { IOLock *l = (IOLock *)malloc(sizeof(IOLock)); pthread_mutex_init(&l->m, nullptr); pthread_cond_init(&l->c, nullptr); return l; }
+void IOLockFree(IOLock *l) { pthread_cond_destroy(&l->c); pthread_mutex_destroy(&l->m); free(l); }
+void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->m); }
+void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->m); }
+void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
+int IOLockSleep(IOLock *l, void *, int) { pthread_cond_wait(&l->c, &l->m); return THREAD_AWAKENED; }
+void IOSleep(unsigned ms) { usleep(ms * 1000); }
+void IOMemoryDescriptor::free() { ::free(bytes); this->~IOMemoryDescriptor(); ::free(this); }
+bool sfr_snapshot(uint32_t, uint64_t, uint64_t, SfrSnapshot *out) { out->n = 0; return false; }
+IOReturn sfr_wait(const SfrSnapshot *, uint64_t) { return kIOReturnSuccess; }
+uint32_t sfr_penalize(const SfrSnapshot *, uint64_t) { return 0; }
+void sfr_release(SfrSnapshot *) {}
+
+/* a card that copies nothing, but whose twins are asked for: its memory is touched, so that a use after the end shows */
+struct CardCopy { int asked; };
+CardCopy *card_copy_create(uint32_t, uint32_t, uint32_t) { return (CardCopy *)kern_alloc(sizeof(CardCopy)); }
+void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
+bool card_copy_dead(const CardCopy *c) { return !c; }
+bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *, uint64_t, uint32_t, uint64_t, bool *) { return false; }
+int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
+void card_twin_clear(CardCopy *c, const void *, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); }
+bool card_twin_is_set(CardCopy *c, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return true; }
+bool card_twin_stale(CardCopy *, uint32_t) { return false; }
+
+extern "C" {
+uint64_t mk_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+uint64_t mk_boot_arg(const char *n, uint64_t def) { return !strcmp(n, "nvc_pipecopy") ? 1 : def; }
+void mk_log(const char *, ...) {}
+void mk_console(const char *, ...) {}
+struct go { mk_thread_fn *fn; void *arg; };
+static void *run(void *p) { go g = *(go *)p; free(p); g.fn(g.arg); return nullptr; }
+int mk_thread_start(mk_thread_fn *fn, void *arg)
+{
+    go *g = (go *)malloc(sizeof(*g)); g->fn = fn; g->arg = arg;
+    pthread_t t; const int e = pthread_create(&t, nullptr, run, g);
+    if (!e) pthread_detach(t);
+    return e;
+}
+uint64_t nvc_display_second(void) { return 0; }
+int nvc_display_flip(int) { return -1; }
+int nvc_display_flip_pending(void) { return -1; }
+}
+
+static std::atomic<bool> over;
+static void *asks(void *task)
+{
+    uint64_t state;
+    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); }
+    return nullptr;
+}
+
+int main()
+{
+    void *const server = (void *)0x1000, *const other = (void *)0x2000;
+    static uint32_t lit[64 * 16];
+    uint64_t state = 9;
+
+    /* who may ask: the server that opened last, before any pipe too; one reference on it and none on those before */
+    CHECK(scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnNotPrivileged && !state);
+    scan_server(other);
+    scan_server(server);
+    CHECK(test_tasks == 1);
+    CHECK(scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnSuccess);
+    CHECK(scan_twin(other, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnNotPrivileged);
+
+    pthread_t t[2];
+    for (pthread_t &x : t) pthread_create(&x, nullptr, asks, server);
+    for (int i = 0; i < 3000; i++) {
+        ScanPipe *p = scan_create(lit, 64, 16, 256);
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->bytes = (uint8_t *)calloc(1, sizeof lit);
+        md->length = sizeof lit;
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 64; f.h = 16; f.stride = 256; f.format = 0x42475241; f.md = md; f.surface = md;
+        CHECK(p && scan_show(p, &f) == kIOReturnSuccess);
+        const uint64_t t0 = mk_now_ns();
+        while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(1);
+        scan_destroy(p);
+        CHECK(md->getRetainCount() == 1);
+        md->release();
+    }
+    over = true;
+    for (pthread_t x : t) pthread_join(x, nullptr);
+    if (!fails) puts("pipecheck: ok");
+    return fails != 0;
+}

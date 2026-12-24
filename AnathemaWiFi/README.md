@@ -1,0 +1,23 @@
+# AnathemaWiFi
+
+Intel Wi-Fi 6/6E driver (AX200, AX210; the integrated AX201/AX101/AX203 of 10th and 11th generation chipsets and the
+AX211/AX201/AX203/AX101 of 12th generation and later ones): the chip backend (`src/iwl`, `src/wpa`, `src/crypto`, interface in
+`include/wifi_backend.h`) and an Ethernet front end (`AnathemaWiFi.cpp`, `anx_sysctl.c`). The native macOS Wi-Fi
+front end on the same backend is `../AnxWiFi80211`; its [README](../AnxWiFi80211/README.md) covers both drivers:
+building, firmware, what was tested (one real AX201 passed through to a VM, the rest on emulated cards) and the limits. Licences: THIRD_PARTY.md.
+The backend also drives the Wi-Fi 5 generation, Wireless-AC 9260, 9560, 9462 and 9461 (`src/iwl/gen1`).
+
+Built with `QWX_FW_DIR`, it also drives the Qualcomm WCN6855 and QCA6390 (chip backend `src/qwx`).
+With `M27_WIFI_MT76=1` on the stick build (or `MT76_FW_DIR=dir` for `build.sh`) it also drives MediaTek's MT7921 and
+MT7922 (AMD RZ608 and RZ616), with the backend in `src/mt76`; see [MediaTek](../AnxWiFi80211/README.md#mediatek-mt7921-and-mt7922).
+
+This is the bring-up and fallback driver: no IO80211Family or airportd involved, so it is the first step on a new
+card, a way online when the native interface doesn't come up, and the smallest front end to copy when porting
+another chip to `include/wifi_backend.h`.
+
+Choosing a network: `sudo sysctl -w net.anxwifi.psk=PASSWORD net.anxwifi.ssid=NAME` after boot (`psk` is
+write-only; the driver wipes its copy once the join is accepted), or the boot-args `anxwifi_ssid=NAME
+anxwifi_psk=PASSWORD`. **Boot-args are plain text on the stick and readable by every local user (`sysctl
+kern.bootargs`), so `anxwifi_psk` exposes the Wi-Fi password**; the driver logs a warning when it is used.
+`anxwifi_ctl_anybody=1` lets any local user join, leave, power the card and change its MAC (writes otherwise need
+root). Both are opt-in; see the [boot-arg notes](../AnxWiFi80211/README.md#boot-args-that-carry-risk-both-opt-in).

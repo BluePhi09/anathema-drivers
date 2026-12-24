@@ -1,0 +1,53 @@
+# IOSkywalkPacketBufferPool vtable in IOSkywalkFamily 27.3 (x86_64, UUID 29A5F8A6-A92C-334E-A98E-688732ACE36F)
+# columns: slot	offset	symbol(mangled)	signature
+0	0x0000	__ZN25IOSkywalkPacketBufferPoolD1Ev	IOSkywalkPacketBufferPool::~IOSkywalkPacketBufferPool()
+1	0x0008	__ZN25IOSkywalkPacketBufferPoolD0Ev	IOSkywalkPacketBufferPool::~IOSkywalkPacketBufferPool()
+2	0x0010	__ZNK8OSObject7releaseEi	OSObject::release(int) const
+3	0x0018	__ZNK8OSObject14getRetainCountEv	OSObject::getRetainCount() const
+4	0x0020	__ZNK8OSObject6retainEv	OSObject::retain() const
+5	0x0028	__ZNK8OSObject7releaseEv	OSObject::release() const
+6	0x0030	__ZNK8OSObject9serializeEP11OSSerialize	OSObject::serialize(OSSerialize*) const
+7	0x0038	__ZNK25IOSkywalkPacketBufferPool12getMetaClassEv	IOSkywalkPacketBufferPool::getMetaClass() const
+8	0x0040	__ZNK15OSMetaClassBase9isEqualToEPKS_	OSMetaClassBase::isEqualTo(OSMetaClassBase const*) const
+9	0x0048	__ZNK8OSObject12taggedRetainEPKv	OSObject::taggedRetain(void const*) const
+10	0x0050	__ZNK25IOSkywalkPacketBufferPool13taggedReleaseEPKv	IOSkywalkPacketBufferPool::taggedRelease(void const*) const
+11	0x0058	__ZNK8OSObject13taggedReleaseEPKvi	OSObject::taggedRelease(void const*, int) const
+12	0x0060	__ZN8OSObject8DispatchE5IORPC	OSObject::Dispatch(IORPC)
+13	0x0068	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase4()
+14	0x0070	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase5()
+15	0x0078	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase6()
+16	0x0080	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase7()
+17	0x0088	__ZN8OSObject4initEv	OSObject::init()
+18	0x0090	__ZN25IOSkywalkPacketBufferPool4freeEv	IOSkywalkPacketBufferPool::free()
+19	0x0098	__ZN8OSObject18_RESERVEDOSObject0Ev	OSObject::_RESERVEDOSObject0()
+20	0x00a0	__ZN8OSObject18_RESERVEDOSObject1Ev	OSObject::_RESERVEDOSObject1()
+21	0x00a8	__ZN8OSObject18_RESERVEDOSObject2Ev	OSObject::_RESERVEDOSObject2()
+22	0x00b0	__ZN8OSObject18_RESERVEDOSObject3Ev	OSObject::_RESERVEDOSObject3()
+23	0x00b8	__ZN8OSObject18_RESERVEDOSObject4Ev	OSObject::_RESERVEDOSObject4()
+24	0x00c0	__ZN8OSObject18_RESERVEDOSObject5Ev	OSObject::_RESERVEDOSObject5()
+25	0x00c8	__ZN8OSObject18_RESERVEDOSObject6Ev	OSObject::_RESERVEDOSObject6()
+26	0x00d0	__ZN8OSObject18_RESERVEDOSObject7Ev	OSObject::_RESERVEDOSObject7()
+27	0x00d8	__ZN8OSObject18_RESERVEDOSObject8Ev	OSObject::_RESERVEDOSObject8()
+28	0x00e0	__ZN8OSObject18_RESERVEDOSObject9Ev	OSObject::_RESERVEDOSObject9()
+29	0x00e8	__ZN8OSObject19_RESERVEDOSObject10Ev	OSObject::_RESERVEDOSObject10()
+30	0x00f0	__ZN8OSObject19_RESERVEDOSObject11Ev	OSObject::_RESERVEDOSObject11()
+31	0x00f8	__ZN8OSObject19_RESERVEDOSObject12Ev	OSObject::_RESERVEDOSObject12()
+32	0x0100	__ZN8OSObject19_RESERVEDOSObject13Ev	OSObject::_RESERVEDOSObject13()
+33	0x0108	__ZN8OSObject19_RESERVEDOSObject14Ev	OSObject::_RESERVEDOSObject14()
+34	0x0110	__ZN8OSObject19_RESERVEDOSObject15Ev	OSObject::_RESERVEDOSObject15()
+35	0x0118	__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcPvjPKNS_11PoolOptionsE	IOSkywalkPacketBufferPool::initWithName(char const*, void*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)
+36	0x0120	__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcP8OSObjectjPKNS_11PoolOptionsE	IOSkywalkPacketBufferPool::initWithName(char const*, OSObject*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)
+37	0x0128	__ZN25IOSkywalkPacketBufferPool14allocatePacketEPP15IOSkywalkPacketj	IOSkywalkPacketBufferPool::allocatePacket(IOSkywalkPacket**, unsigned int)
+38	0x0130	__ZN25IOSkywalkPacketBufferPool14allocatePacketEjPP15IOSkywalkPacketj	IOSkywalkPacketBufferPool::allocatePacket(unsigned int, IOSkywalkPacket**, unsigned int)
+39	0x0138	__ZN25IOSkywalkPacketBufferPool15allocatePacketsEjPjPP15IOSkywalkPacketj	IOSkywalkPacketBufferPool::allocatePackets(unsigned int, unsigned int*, IOSkywalkPacket**, unsigned int)
+40	0x0140	__ZN25IOSkywalkPacketBufferPool16deallocatePacketEP15IOSkywalkPacket	IOSkywalkPacketBufferPool::deallocatePacket(IOSkywalkPacket*)
+41	0x0148	__ZN25IOSkywalkPacketBufferPool17deallocatePacketsEPP15IOSkywalkPacketj	IOSkywalkPacketBufferPool::deallocatePackets(IOSkywalkPacket**, unsigned int)
+42	0x0150	__ZN25IOSkywalkPacketBufferPool20deallocatePacketListEP15IOSkywalkPacket	IOSkywalkPacketBufferPool::deallocatePacketList(IOSkywalkPacket*)
+43	0x0158	__ZN25IOSkywalkPacketBufferPool21deallocatePacketChainEy	IOSkywalkPacketBufferPool::deallocatePacketChain(unsigned long long)
+44	0x0160	__ZN25IOSkywalkPacketBufferPool20allocatePacketBufferEPP21IOSkywalkPacketBufferj	IOSkywalkPacketBufferPool::allocatePacketBuffer(IOSkywalkPacketBuffer**, unsigned int)
+45	0x0168	__ZN25IOSkywalkPacketBufferPool21allocatePacketBuffersEPjPP21IOSkywalkPacketBufferj	IOSkywalkPacketBufferPool::allocatePacketBuffers(unsigned int*, IOSkywalkPacketBuffer**, unsigned int)
+46	0x0170	__ZN25IOSkywalkPacketBufferPool22deallocatePacketBufferEP21IOSkywalkPacketBuffer	IOSkywalkPacketBufferPool::deallocatePacketBuffer(IOSkywalkPacketBuffer*)
+47	0x0178	__ZN25IOSkywalkPacketBufferPool23deallocatePacketBuffersEPP21IOSkywalkPacketBufferj	IOSkywalkPacketBufferPool::deallocatePacketBuffers(IOSkywalkPacketBuffer**, unsigned int)
+48	0x0180	__ZN25IOSkywalkPacketBufferPool9newPacketEP25IOSkywalkPacketDescriptorPP15IOSkywalkPacket	IOSkywalkPacketBufferPool::newPacket(IOSkywalkPacketDescriptor*, IOSkywalkPacket**)
+49	0x0188	__ZN25IOSkywalkPacketBufferPool15newPacketBufferEP31IOSkywalkPacketBufferDescriptorPP21IOSkywalkPacketBuffer	IOSkywalkPacketBufferPool::newPacketBuffer(IOSkywalkPacketBufferDescriptor*, IOSkywalkPacketBuffer**)
+50	0x0190	__ZN25IOSkywalkPacketBufferPool16newMemorySegmentEP32IOSkywalkMemorySegmentDescriptorPP22IOSkywalkMemorySegment	IOSkywalkPacketBufferPool::newMemorySegment(IOSkywalkMemorySegmentDescriptor*, IOSkywalkMemorySegment**)

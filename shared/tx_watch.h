@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+// Transmit watchdog of our network drivers. Called once a second on the work loop, right AFTER the driver looked at its
+// transmit ring: frames the chip has sent but nobody has collected yet (a busy host, a lost interrupt) are no stall.
+//   queued  frames the chip still has to send?
+//   done    changes whenever one left (the ring's consumer index)
+//   held    the chip has a reason to wait: no link, or the other side told it to pause
+// true: nothing left for ANA_TX_TIMEOUT seconds. The driver sets the chip up again (the ring's frames are lost) and wakes
+// the output queue. It counts from the last frame SENT: a timer that starts anew with every frame queued never ends.
+#pragma once
+#include <stdint.h>
+
+#define ANA_TX_TIMEOUT 5
+
+struct AnaTxWatch {
+	uint32_t done, seconds, resets;
+
+	bool stalled(bool queued, uint32_t nowDone, bool held)
+	{
+		if (!queued || held || nowDone != done) { done = nowDone; seconds = 0; return false; }
+		if (++seconds < ANA_TX_TIMEOUT) return false;
+		seconds = 0;
+		resets++;
+		return true;
+	}
+};

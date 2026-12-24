@@ -1,2 +1,10 @@
 .DS_Store
 __pycache__/
+
+*.kext/
+*.o
+AnathemaPS2/AnathemaPS2
+AnathemaPlatform/AnathemaPlatform
+AnathemaI2CHID/AnathemaI2CHID
+AnathemaAMDGPIO/AnathemaAMDGPIO
+AnathemaCPPC/AnathemaCPPC

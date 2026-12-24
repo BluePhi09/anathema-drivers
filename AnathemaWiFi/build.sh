@@ -1,0 +1,47 @@
+#!/bin/bash
+# builds AnathemaWiFi.kext (x86_64): the Ethernet front end plus the Intel backend, the WPA2 logic and the OpenBSD
+# crypto, with the firmware embedded. Run through tools/m27/kext/portable/build.sh on Linux (clang + anathema-kextld).
+#   IWL_FW_DIR=dir with the firmware files (src/iwl/fw_blob.py --names; .ucode or .ucode.zst): every one found is
+#   embedded, and the backend picks the one for the chip it finds. Default /usr/lib/firmware.
+#   IWL_FW=path embeds that one file only (e.g. iwlwifi-cc-a0-77.ucode for an AX200-only build).
+# The firmware is Intel's (redistributable under its own licence, linux-firmware); it is embedded in the local build
+# only and is never committed.
+set -e
+cd "$(dirname "$0")"
+SRC=src
+B=build; rm -rf "$B"; mkdir -p "$B"
+FWS=()
+if [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
+else for n in $(python3 -I $SRC/iwl/fw_blob.py --names); do
+	for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
+done; fi
+[ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ] || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
+python3 -I $SRC/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
+SDK=$(xcrun --sdk macosx --show-sdk-path); H=$SDK/System/Library/Frameworks/Kernel.framework/Headers
+F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -mmacosx-version-min=12.0 -O2 -Wall -Wno-pointer-sign -Wno-unused-function"
+CXX="-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -Wno-unused-parameter -Wno-deprecated-declarations -Wno-inconsistent-missing-override -Wno-unused-private-field"
+O=
+cc1() { clang $F -I$SRC/crypto -I$SRC/iwl -c "$1" -o "$B/$2.o"; O="$O $B/$2.o"; }
+cxx1() { clang++ $F $CXX -I$SRC/crypto -I$SRC/iwl -c "$1" -o "$B/$2.o"; O="$O $B/$2.o"; }
+for c in sha1 hmac aes key_wrap pkcs5_pbkdf2; do cc1 $SRC/crypto/$c.c c_$c; done
+cc1 $SRC/wpa/wpa.c wpa
+cc1 $SRC/iwl/fw.c fw
+cc1 $SRC/iwl/iwl_devices.c devices
+cc1 $SRC/iwl/bss_params.c bssparams
+cc1 $SRC/iwl/gen3/pnvm.c pnvm
+cc1 $SRC/iwl/amrr.c amrr
+cc1 $B/fw_blob.c fw_blob
+cxx1 $SRC/iwl/IwlBackend.cpp backend
+# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there
+HAVE=
+[ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
+# MT76_FW_DIR=dir with fetch_firmware_mt76.py's files: MediaTek MT7921 and MT7922
+[ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
+CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
+cxx1 AnathemaWiFi.cpp frontend
+cc1 anx_sysctl.c sysctl
+cc1 info.c info
+cc1 kmod_glue.c glue
+clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic $O -o "$B/AnathemaWiFi"
+rm -rf AnathemaWiFi.kext && mkdir -p AnathemaWiFi.kext/Contents/MacOS
+cp Info.plist AnathemaWiFi.kext/Contents/ && cp "$B/AnathemaWiFi" AnathemaWiFi.kext/Contents/MacOS/

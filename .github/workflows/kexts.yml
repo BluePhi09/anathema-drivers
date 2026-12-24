@@ -1,0 +1,77 @@
+name: Anathema's own drivers
+
+# The drivers Anathema ships with are built and tested by scripts in the main repository (they need its loader, its
+# linker and its tools). So each job checks that out and puts this repository where it is mounted, at tools/m27/kext.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kexts-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-24.04
+    steps:
+      - &main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: summythq/anathema
+          path: main
+          persist-credentials: false
+      - &here
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: main/tools/m27/kext
+          persist-credentials: false
+      - run: main/tools/ci/kext-host-tests.sh
+      - name: Scripts parse
+        working-directory: main/tools/m27/kext
+        run: |
+          git ls-files -z '*.sh' | while IFS= read -r -d '' f; do
+            case "$(head -n 1 "$f")" in '#!/bin/sh'* | '#!/usr/bin/env sh'*) sh -n "$f" ;; *) bash -n "$f" ;; esac
+          done
+          git ls-files -z '*.py' | xargs -0 python3 -c 'import sys; [compile(open(p, "rb").read(), p, "exec") for p in sys.argv[1:]]'
+
+  nvclean:
+    name: NVClean and the Metal nub
+    runs-on: ubuntu-24.04
+    steps:
+      - *main
+      - *here
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - name: LLVM
+        run: |
+          [ -x /usr/lib/llvm-18/bin/llvm-link ] || { sudo apt-get update && sudo apt-get install -y clang-18 llvm-18; }
+          echo /usr/lib/llvm-18/bin >>"$GITHUB_PATH"
+      - run: cargo build --locked --release -p anathema-kc --bin anathema-kextld
+        working-directory: main
+      - name: NVClean
+        working-directory: main
+        env:
+          NVC_WORK: ${{ runner.temp }}/nvw
+          NVC_NO_FIRMWARE: "1"
+          ANATHEMA_KEXTLD: ${{ github.workspace }}/main/target/release/anathema-kextld
+        run: bash tools/m27/kext/NVClean/build.sh
+      - name: AnathemaMetalNub
+        working-directory: main
+        env:
+          SDK_HEADERS: ${{ runner.temp }}/nvw/MacKernelSDK/Headers
+          ANATHEMA_KEXTLD: ${{ github.workspace }}/main/target/release/anathema-kextld
+        run: bash tools/m27/kext/AnathemaMetalNub/build.sh "$RUNNER_TEMP/metalnub"
+
+  mac:
+    name: Every kext builds (cancelled means not run)
+    runs-on: macos-latest
+    steps:
+      - *main
+      - *here
+      - run: main/tools/ci/build-kexts.sh
