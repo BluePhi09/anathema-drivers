@@ -1065,20 +1065,20 @@ uint64_t NVCleanGPUClient::chanYield(Chan *c)
     const uint64_t kMs = 1000000ull, size = nvc_accel_chan_ctx_size(c->nv);
     if (!size) return ~0ull;
     int on = nvc_accel_chan_on_card(c->nv);
-    if (on >= 0 && !(on & 1)) return mk_now_ns() + 50 * kMs;           // it only waits for another's job
+    if (on < 0) return mk_now_ns() + 10000 * kMs;       // a card that doesn't show when it is safe (Turing): the time limit alone
+    if (!(on & 1)) return mk_now_ns() + 50 * kMs;       // it only waits for another's job
     Bo *b = nullptr;
     Cost tables = rangeCost(0, size, false);
     if (!takeCost(account, tables)) return mk_now_ns() + 10000 * kMs;
     if (boMake(size, 4096, 0, AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART, &b)) { giveCost(account, tables); return mk_now_ns() + 10000 * kMs; }
     b->cost.system += tables.system;
     b->cost.video += tables.video;
-    // Only between two jobs. Off the runlist its next one doesn't start; a card that doesn't show what runs must have finished them all
+    // Only between two jobs: off the runlist its next one doesn't start
     bool quiet = false;
     int e = nvc_accel_chan_run(c->nv, 0);
     const uint64_t until = mk_now_ns() + nvc_accel_limit_ms() * kMs;
     while (!e && !closing && !c->gone && !nvc_accel_chan_error(c->nv)) {
-        on = nvc_accel_chan_on_card(c->nv);
-        if ((quiet = on < 0 ? nvc_accel_chan_completed(c->nv) >= c->submitted : !on) || mk_now_ns() >= until) break;
+        if ((quiet = !nvc_accel_chan_on_card(c->nv)) || mk_now_ns() >= until) break;
         IOSleep(2);         // each look takes RM's locks
     }
     IOLockLock(lock);

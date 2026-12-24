@@ -242,7 +242,8 @@ void model_enter(void)
 }
 static std::atomic<bool> slowRm{false};         // RM takes a while, so that two threads' calls interleave
 static thread_local useconds_t myRmTakes;        // this thread's calls into RM take so long, without RM's lock
-void model_leave(void) { pthread_mutex_unlock(&rmLock); if (slowRm) usleep(10); if (myRmTakes) usleep(myRmTakes); }
+static std::atomic<useconds_t> threadsRmTakes{0};       // the same for the driver's own threads
+void model_leave(void) { pthread_mutex_unlock(&rmLock); if (threadsRmTakes && !strcmp(inCall, "a kernel thread")) usleep(threadsRmTakes); if (slowRm) usleep(10); if (myRmTakes) usleep(myRmTakes); }
 void model_failed(const char *what, int line) { char m[200]; snprintf(m, sizeof m, "RM model: %s, rmmodel.h:%d", what, line); fail(m, __LINE__); }
 
 // ---- IOKit as a program sees it
@@ -1080,6 +1081,8 @@ static Party slowParty(int ms, int jobs, bool first = true)
 }
 static bool finished(Party &p, uint64_t ms) { agpu_sync_point q = { p.sync, 0, p.n }; C = p.c; return !waitPoints(&q, 1, ms * 1000000ull); }
 static bool bound(int n, int ms) { while (ms-- > 0 && model_bound() != n) usleep(1000); return model_bound() == n; }
+// Turing doesn't show whether a channel is off the card: none gets buffers there, and the time limit has to do
+static bool shown(void) { return model_turing != 1; }
 static uint64_t worstTurn(Party &p, int n) { uint64_t w = 0; while (n--) { const uint64_t t = turn(p, 6000); if (t > w) w = t; usleep(5000); } return w; }
 static void longJob(int)
 {
@@ -1087,6 +1090,7 @@ static void longJob(int)
     Party ws = party(88, (task_t)8), good = party(501, (task_t)3);
     const uint64_t before = glimit_used(GL_VIDEO);
     Party bad = slowParty(150, 12);
+    if (!shown()) { CHECK(worstTurn(ws, 5) < 1000 && !model_bound() && finished(bad, 10000)); for (Party *p : { &ws, &good, &bad }) CHECK(!IOServiceClose(p->c)); return; }
     CHECK(bound(1, 3000));
     CHECK(glimit_used(GL_VIDEO) + glimit_used(GL_SYSTEM) >= 22u << 20 && before < 1u << 20);     // charged
     CHECK(worstTurn(ws, 20) < 100 && worstTurn(good, 20) < 100 && model_bound() == 1);
@@ -1097,6 +1101,7 @@ static void longJob(int)
 // no video memory left: system memory. No memory at all: never the mode alone (the model refuses that), the program goes on as before
 static void longJobPoor(int none)
 {
+    if (!shown()) return;
     ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[1] = { "nvc_lim_vram_all", 8 };
     if (none) bootArgs[2] = { "nvc_lim_sys", 8 };
     Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
@@ -1109,6 +1114,7 @@ static void longJobPoor(int none)
 static void longJobEnds(int)
 {
     ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    if (!shown()) return;
     int had = 0;
     for (int i = 0; i < 30; i++) {
         Party bad = slowParty(20, 5, false);
@@ -1119,6 +1125,14 @@ static void longJobEnds(int)
         CHECK(!IOServiceClose(bad.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
     }
     CHECK(had > 3 && had < 30);
+    // the job is done long before the driver's thread is: only the wait for that thread keeps the channel
+    threadsRmTakes = 5000;
+    for (int i = 0; i < 20; i++) {
+        Party bad = slowParty(20, 1, false);
+        usleep((useconds_t)(12000 + i * 2000));
+        CHECK(!IOServiceClose(bad.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+    }
+    threadsRmTakes = 0;
 }
 // thirty programs at once, one of them with long jobs: only that one gets buffers, though all have to wait for it
 static void longJobMany(int)
@@ -1131,9 +1145,9 @@ static void longJobMany(int)
         agpu_sync s = { AGPU_SYNC_TIMELINE, q.sync, ++q.n };
         C = q.c; CHECK(!execN((uint32_t)q.ch, nullptr, 0, nullptr, 0, &s, 1));
     }
-    CHECK(bound(1, 3000) && worstTurn(ws, 20) < 100);
+    CHECK(!shown() || (bound(1, 3000) && worstTurn(ws, 20) < 100));
     for (auto &q : p) CHECK(finished(q, 5000));
-    CHECK(model_bound() == 1 && finished(bad, 10000));
+    CHECK(model_bound() == shown() && finished(bad, 10000));
     for (auto &q : p) CHECK(!IOServiceClose(q.c));
     CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
 }
