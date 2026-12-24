@@ -205,6 +205,7 @@ SYSCTL_INT(_kern, OID_AUTO, anssealign, CTLFLAG_RW | CTLFLAG_LOCKED, &enabled, 0
 SYSCTL_PROC(_kern, OID_AUTO, anssealign_count, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, count_sysctl, "Q", "carried out so far");
 SYSCTL_PROC(_kern, OID_AUTO, anssealign_stack, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, count_sysctl, "Q", "on the stack so far, carried out or not");
 
+extern void user_trap(struct saved_state *);
 void anathema_sse_start(void)
 {
 	int v = ALL;
@@ -215,5 +216,12 @@ void anathema_sse_start(void)
 	sysctl_register_oid(&sysctl__kern_anssealign);
 	sysctl_register_oid(&sysctl__kern_anssealign_count);
 	sysctl_register_oid(&sysctl__kern_anssealign_stack);
+#ifndef SA_HOST
+	/* the loader's half (crates/anathema-xboot/src/ssealign.rs) is a jump at the start of user_trap: without it nobody calls us */
+	if (*(const volatile uint8_t *)user_trap != 0xe9) {
+		printf("AnathemaSSE: not in use, the loader is older than this kext collection: programs with misaligned SSE accesses (Maps) will crash; install the loader that belongs to it\n");
+		return;
+	}
+#endif
 	printf("AnathemaSSE: misaligned SSE accesses of programs are %s\n", !enabled ? "refused (anssealign=0)" : enabled == ALL ? "carried out" : "carried out, except on the stack (anssealign=2)");
 }
