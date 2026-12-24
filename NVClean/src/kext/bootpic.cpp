@@ -5,6 +5,8 @@
 // after IOFramebuffer's open, which wipes the screen when macOS was started with -v. A failed card is said in one plain line under
 // it. What the start is at is said only under -v's text: Apple's logo stands alone, as on a Mac. The picture goes away with
 // WindowServer's first one.
+// The kernel gives up its thin bar when the console moves to the new surface (kPEReleaseScreen), and a bar that stands still looks
+// like a hang: so it is drawn on from here.
 //
 // SPDX-License-Identifier: MIT
 #include "kext.h"
@@ -24,6 +26,9 @@ static void *bootVa;            // the firmware's, mapped by us
 static char line[80];
 // A line about a start that goes well.
 static const char *progress(const char *text) { return mk_boot_arg("-v", 0) ? text : ""; }
+static PicBar bar;              // w 0: the picture has none
+static uint32_t barAt;          // in 1/256 pixel
+static bool barRuns;            // under picLock
 static bool over;               // WindowServer has drawn: nothing of ours is put over it any more
 
 // 4 KiB from write-combined memory of the card. Plain loads there cost a trip over the bus for every 8 bytes; movntdqa (SSE4.1,
@@ -63,6 +68,8 @@ void picture_keep(void)
     for (; at < size && ((at & 0xffff) || mk_now_ns() - t0 < kKeepNs); at += 4096) readPage((uint8_t *)to + at, (const uint8_t *)bootVa + at);
     keptPitch = sc.pitch; keptW = sc.width; keptH = sc.height; keptSize = size;
     kept = to;
+    if (!picBar(kept, keptPitch, keptW, keptH, &bar)) bar.w = 0;
+    barAt = bar.done << 8;
     mk_log("boot picture: %ux%u, %llu of %llu KiB kept in %llu ms", sc.width, sc.height, (uint64_t)at >> 10, (uint64_t)size >> 10,
                  (mk_now_ns() - t0) / 1000000);
     picture_line(progress("Starting the graphics card..."), true);
@@ -83,6 +90,25 @@ static void put(bool picture)
     __asm__ volatile("sfence" ::: "memory");
 }
 
+// On by a hundredth of what is left to nine tenths every half second: quick at first, never at the end. The kernel's own does it by
+// the clock as well. Ten minutes at most.
+static void barThread(void *)
+{
+    for (int i = 0; i < 1200; i++) {
+        mk_sleep_ms(500);
+        IOLockLock(picLock);
+        const bool go = kept && !over;
+        if (go && now.va) {
+            const uint32_t end = (bar.w * 9 / 10) << 8, next = barAt < end ? barAt + (end - barAt) / 100 : barAt;
+            if (picBarGrow(now, kept, keptPitch, keptW, keptH, &bar, next >> 8)) barAt = next;
+            __asm__ volatile("sfence" ::: "memory");
+        }
+        if (!go) barRuns = false;
+        IOLockUnlock(picLock);
+        if (!go) return;
+    }
+}
+
 // A new surface, just cleared, is about to be shown (va null: the firmware's again, just cleared), with this line on it; text null:
 // all is well.
 void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char *text)
@@ -94,6 +120,11 @@ void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char 
     else if (bootVa && mk_boot_screen(&sc)) now = { (volatile uint32_t *)bootVa, sc.pitch, sc.width, sc.height };
     strlcpy(line, text ? text : progress("Starting macOS..."), sizeof(line));
     put(true);
+    if (kept && bar.w && !barRuns && !over) {
+        barRuns = true;
+        if (mk_thread_start(barThread, nullptr)) barRuns = false;
+        mk_log("boot picture: macOS' bar at %u of %u goes on from here", bar.done, bar.w);
+    }
     IOLockUnlock(picLock);
 }
 

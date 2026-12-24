@@ -31,6 +31,63 @@ static inline bool picDraw(const PicScreen &s, const uint32_t *px, uint32_t pitc
     return true;
 }
 
+// The thin bar the kernel draws while macOS starts without -v: where it is in a picture, and how far it has got (in pixels).
+struct PicBar { uint32_t x, y, w, h, done; };
+
+static inline uint32_t *picAt(uint32_t *px, uint32_t pitch, uint32_t x, uint32_t y) { return (uint32_t *)((uint8_t *)px + (uint64_t)y * pitch) + x; }
+
+// Looked for, not worked out: a band of grey in the middle of the lowest quarter with black on both sides, a few rows high, light on its left
+// side and dark on the rest. false: there is none (text, a picture, the bar's track full).
+static inline bool picBar(uint32_t *px, uint32_t pitch, uint32_t w, uint32_t h, PicBar *bar)
+{
+    const auto lum = [&](uint32_t x, uint32_t y) { const uint32_t p = *picAt(px, pitch, x, y); return (p >> 16 & 255) == (p & 255) && (p >> 8 & 255) == (p & 255) ? p & 255 : 256u; };
+    if (w < 320 || h < 200) return false;
+    for (uint32_t y = h - h / 4; y + 1 < h; y++) {
+        uint32_t a[2] = {}, rows = 0;
+        for (; y + rows < h && rows <= 32; rows++) {
+            uint32_t l = w / 2, r = w / 2;
+            const auto grey = [&](uint32_t x) { const uint32_t v = lum(x, y + rows); return v > 8 && v < 256; };
+            if (!grey(l)) break;
+            while (l > w / 4 && grey(l - 1)) l--;
+            while (r < w - w / 4 && grey(r + 1)) r++;
+            if (l == w / 4 || r == w - w / 4 || lum(l - 1, y + rows) > 8 || lum(r + 1, y + rows) > 8 || l + r + 2 < w || l + r > w) break;
+            if (!rows || l < a[0]) a[0] = l;
+            if (!rows || r > a[1]) a[1] = r;
+        }
+        if (!rows) continue;
+        const uint32_t mid = y + rows / 2, n = a[1] - a[0] + 1;
+        if (rows >= 4 && rows <= 32 && n >= 16 * rows) {
+            uint32_t done = 0;
+            while (done < n && lum(a[0] + done, mid) > 128) done++;
+            for (uint32_t i = done; i < n; i++) if (lum(a[0] + i, mid) > 96) return false;
+            *bar = { a[0], y, n, rows, done };
+            return done < n;
+        }
+        y += rows;
+    }
+    return false;
+}
+
+// The bar gets to `to` pixels, in the picture and on the screen the picture was put on. Its round ends stay. Not on a screen that has been wiped
+// since: false.
+static inline bool picBarGrow(const PicScreen &s, uint32_t *px, uint32_t pitch, uint32_t w, uint32_t h, PicBar *bar, uint32_t to)
+{
+    uint32_t k, x0, y0;
+    if (!picPlace(w, h, s.w, s.h, &k, &x0, &y0)) return false;
+    const auto screen = [&](uint32_t x, uint32_t y) { return (volatile uint32_t *)((volatile uint8_t *)s.va + (uint64_t)(y0 + y) * s.pitch) + x0 + x; };
+    const uint32_t mx = bar->x + bar->w / 2, my = bar->y + bar->h / 2;
+    if ((*screen(mx * k, my * k) ^ *picAt(px, pitch, mx, my)) & 0xffffff) return false;
+    if (to > bar->w - 4) to = bar->w - 4;
+    for (uint32_t x = bar->done ? bar->done : 1; x < to; x++)
+        for (uint32_t y = bar->y; y < bar->y + bar->h; y++) {
+            if (x == 1 && (y == bar->y || y + 1 == bar->y + bar->h)) continue;
+            *picAt(px, pitch, bar->x + x, y) = 0xcccccc;
+            for (uint32_t i = 0; i < k * k; i++) *screen((bar->x + x) * k + i % k, y * k + i / k) = 0xcccccc;
+        }
+    if (to > bar->done) bar->done = to;
+    return true;
+}
+
 // One line of text in the middle of the screen's lower part, on a black band as wide as the screen. font: 16 bytes a character,
 // bit 0 leftmost (xnu's). A line that is too long is cut. An empty one leaves only the band.
 static inline void picLine(const PicScreen &s, const unsigned char *font, const char *t)
