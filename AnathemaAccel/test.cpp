@@ -63,6 +63,10 @@ int main()
 		for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false, n));
 		assert(anaProcessorDevice(false, false, "Blender", true, n));
 	}
+	// only the icon agents leave, never while the driver works, and not before a minute without work
+	assert(anaLeaveIn("Maps", 1e6, false) < 0 && anaLeaveIn("WindowServer", 1e6, false) < 0);
+	assert(anaLeaveIn("iconservicesagent", 60, false) == 0 && anaLeaveIn("iconservicesagent", 1e6, true) == kLeaveAfter);
+	assert(anaLeaveIn("iconservicesagent", 59, false) == 1 && anaLeaveIn("iconservicesagent", 0, false) == kLeaveAfter);
 	for (bool alone : {false, true}) {
 		assert(anaPictureEvery(0, 9, alone) < 0.04 && anaPictureEvery(10, 0.001, alone) == 0.1);
 		assert(anaPictureEvery(10, 0.03, alone) == 0.3 && anaPictureEvery(10, 9, alone) == 0.5);
