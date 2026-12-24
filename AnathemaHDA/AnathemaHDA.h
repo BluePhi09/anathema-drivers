@@ -78,6 +78,7 @@ private:
 	bool routeInput(nid_t from, nid_t pin, int depth);
 	bool present(nid_t pin);
 	bool headphonesIn();
+	bool onlySpeakers() const;
 	void jacksChanged(bool first);
 	bool publish(AnaHDAKind kind, int jack);
 	bool setUpInterrupt();

@@ -11,12 +11,12 @@ Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamil
 What macOS gets:
 
 - **Built-in Output**: stereo, and 5.1 where the board has three line-out jacks; 16 and 24 bits at every rate from 44.1
-  to 192 kHz that the DACs have; volume in the DAC's own steps, mute. It is "Line Out" until headphones are plugged in,
-  then "Headphones", with the line outs silent; pulling them out switches back. Each has a volume of its own, which
-  starts at -20 dB.
-- **Microphone (rear)**, **Microphone (front)**, **Line In**: a device for every input jack, in the sizes and rates that
-  the ADCs have, as many at a time as there are ADCs (two on the ALC1220). Input volume is the ADC's amplifier;
-  microphone jacks have a fixed boost on top (two of the pin's steps, 20 dB on Realtek's).
+  to 192 kHz that the DACs have; volume in the DAC's own steps, mute. It is "Line Out", or "Internal Speakers" where
+  there are only those (a laptop), until headphones are plugged in, then "Headphones", with the others silent; pulling
+  them out switches back. Each has a volume of its own, which starts at -20 dB.
+- **Microphone (rear)**, **Microphone (front)**, **Microphone** (a jack at the side), **Line In**: a device for every
+  input jack, in the sizes and rates that the ADCs have, as many at a time as there are ADCs (two on the ALC1220). Input
+  volume is the ADC's amplifier; microphone jacks have a fixed boost on top (two of the pin's steps, 20 dB on Realtek's).
 - **S/PDIF Output** where the codec has one: PCM only.
 
 Logs the codec, every jack with its DAC or ADC, plugs going in and out, and each stream's format.
