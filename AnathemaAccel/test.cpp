@@ -60,7 +60,8 @@ int main()
 	}
 	for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false));
 	assert(anaProcessorDevice(false, false, "Blender", true));
-	assert(anaPictureEvery(true, 9) < 0.04 && anaPictureEvery(false, 0.001) == 0.1 && anaPictureEvery(false, 0.03) == 0.3 && anaPictureEvery(false, 9) == 0.5);
+	assert(anaPictureEvery(0, 9) < 0.04 && anaPictureEvery(10, 0.001) == 0.1 && anaPictureEvery(10, 0.03) == 0.3 && anaPictureEvery(10, 9) == 0.5);
+	assert(anaPictureEvery(60, 0.001) == 0.1 && anaPictureEvery(60, 0.3) == 3 && anaPictureEvery(60, 9) == 5);
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
 	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
