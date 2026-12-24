@@ -169,6 +169,21 @@ def der_ents(keys):
     return tlv(0x70, tlv(0x02, b"\x01") + der_val(dict(keys)))
 
 
+def der_val_old(v):
+    if v is True or v is False:
+        return tlv(0x01, b"\x01" if v else b"\x00")
+    if isinstance(v, list):
+        return tlv(0x30, b"".join(der_val_old(x) for x in v))
+    if isinstance(v, dict):
+        return tlv(0x31, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val_old(x)) for k, x in v.items()))
+    return der_val(v)
+
+
+def der_ents_old(keys):
+    """the layout codesign wrote from about mid-2020 to spring 2021: no version, every dict a SET"""
+    return der_val_old(dict(keys))
+
+
 def xml_ents(keys):
     return plistlib.dumps(dict(keys), fmt=plistlib.FMT_XML)
 
@@ -276,6 +291,7 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
     V = 0x4200
     sigs = {
         "p_ff": dict(ents=ff),
+        "p_ff_old": dict(ents=ff, der_raw=der_ents_old(ff)),
         "p_kc": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + ".a", TEAM + ".b.c"])]),
         "p_kc_nodot": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + "X.a"])]),
         "p_star": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.developer.icloud-services", ["CloudKit"])]),
@@ -333,6 +349,9 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
         ("ff_no_expiry", "p_ff", "no_expiry", now, None, "OK", 0, "OK", S | K | V, None),
         ("ff_wrong_leaf", "p_ff", "wrong_leaf", now, None, "ENT_PROFILE", 1, "LEAF", 0, None),
         ("ff_two_leaves", "p_ff", "two_leaves", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_old_layout", "p_ff_old", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_old_layout_not_allowed", "p_ff_old", "no_webauthn", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
+         "com.apple.developer.web-browser.public-key-credential"),
         ("ff_not_allowed", "p_ff", "no_webauthn", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
          "com.apple.developer.web-browser.public-key-credential"),
         ("ff_soft_unsatisfied", "p_ff", "other_appid", now, None, "OK", 0, "ENTITLEMENT", S | K, "com.apple.application-identifier"),
@@ -609,6 +628,42 @@ def main():
         ("e_devid_ok", dict(chain=dev, signer=leaf, skey=lk, ents=unres), "OK", "-"),
         ("e_mas_rootless", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
          "ENT_PLATFORM", "com.apple.rootless.install"),
+    ]
+    # LAYOUTS: the DER blob in the older layout, broken, or missing. Genuine 27.3 answers the same
+    # (asked with ad-hoc programs, 2026-12-24) but for e_old_tcc_xml_only: it runs that one, without the key
+    o, claims = der_ents_old(unres), unres + [tcc]
+    xml_slot, der_slot = lambda e: (5, blob(0xFADE7171, xml_ents(e))), lambda d: (7, blob(0xFADE7172, d))
+    ents_cases += [
+        ("e_old_open", dict(empty_cms=True, ents=unres, der_raw=o), "OK", "-"),
+        ("e_old_empty", dict(empty_cms=True, ents=unres, xml_raw=xml_ents([]), der_raw=der_ents_old([])), "OK", "-"),
+        ("e_old_trailing", dict(empty_cms=True, ents=unres, der_raw=o + b"\0\0"), "OK", "-"),
+        ("e_old_devid", dict(chain=dev, signer=leaf, skey=lk, ents=unres, der_raw=o), "OK", "-"),
+        ("e_old_tcc", dict(empty_cms=True, ents=claims, der_raw=der_ents_old(claims)), "ENT_PLATFORM", tcc[0]),
+        ("e_old_tcc_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents_old(claims)), "ENT_PLATFORM", tcc[0]),
+        ("e_old_tcc_xml_only", dict(empty_cms=True, ents=claims, der_raw=o), "ENT_PLATFORM", tcc[0]),
+        ("e_old_cut", dict(empty_cms=True, ents=unres, der_raw=o[:-3]), "ENT_FORMAT", "-"),
+        # today's dict without a version, and the older dict behind one: neither layout
+        ("e_bare_new_dict", dict(empty_cms=True, ents=unres, der_raw=der_val(dict(unres))), "ENT_FORMAT", "-"),
+        ("e_versioned_old_dict", dict(empty_cms=True, ents=unres, der_raw=tlv(0x70, tlv(2, b"\1") + o)), "ENT_FORMAT", "-"),
+        # both layouts in one signature: a Mac runs none of these; each blob is judged here
+        ("e_both_layouts", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(o)]), "OK", "-"),
+        ("e_both_layouts_tcc", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
+        # one copy alone: XML (signatures before mid-2020), DER in either layout
+        ("e_xml_alone", dict(empty_cms=True, extra_slots=[xml_slot(unres)]), "OK", "-"),
+        ("e_xml_alone_tcc", dict(empty_cms=True, extra_slots=[xml_slot(claims)]), "ENT_PLATFORM", tcc[0]),
+        ("e_der_alone_old", dict(empty_cms=True, extra_slots=[der_slot(o)]), "OK", "-"),
+        ("e_der_alone_old_tcc", dict(empty_cms=True, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
+        ("e_der_alone_new_tcc", dict(empty_cms=True, extra_slots=[der_slot(der_ents(claims))]), "ENT_PLATFORM", tcc[0]),
+    ]
+    hard = unres + [("keychain-access-groups", ["x"])]
+    ents_cases += [
+        ("e_old_hard", dict(empty_cms=True, ents=hard, der_raw=der_ents_old(hard)), "ENT_PROFILE", hard[-1][0]),
+        ("e_old_hard_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents_old(hard)), "ENT_PROFILE", hard[-1][0]),
+        ("e_xml_alone_hard", dict(empty_cms=True, extra_slots=[xml_slot(hard)]), "ENT_PROFILE", hard[-1][0]),
+        ("e_der_alone_old_hard", dict(empty_cms=True, extra_slots=[der_slot(der_ents_old(hard))]), "ENT_PROFILE", hard[-1][0]),
+        ("e_der_alone_new_hard", dict(empty_cms=True, extra_slots=[der_slot(der_ents(hard))]), "ENT_PROFILE", hard[-1][0]),
+        # a Mac goes by the DER copy alone and runs these without the key; codesign never writes them
+        ("e_old_hard_xml_only", dict(empty_cms=True, ents=hard, der_raw=o), "ENT_PROFILE", hard[-1][0]),
     ]
     for i, (k, v, runs) in enumerate(GENUINE):
         st = "OK" if runs else "ENT_PLATFORM" if k.startswith(PLATFORM_ONLY) else "ENT_PROFILE"
