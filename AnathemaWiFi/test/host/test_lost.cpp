@@ -1,7 +1,8 @@
 /*
  * The MediaTek driver's own source on kit.h: the pairwise key changes, or the link ends, while the card holds frames, and
  * some of the card's reports that a frame is done get lost. The card here takes frames from the ring in their order, one
- * after the other, and counts every frame it still holds when its key goes, and every buffer taken back too early.
+ * after the other, and counts every frame it still holds when its key goes, and every buffer taken back too early. It may
+ * hold one back and send later ones first, and it says in its registers whether it holds any.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -32,7 +33,10 @@ struct Card {
 	std::function<bool(const Held &, bool last)> lose = [](const Held &, bool) { return false; };
 	uint32_t rd = 0, usPerFrame = 200;
 	uint64_t freeAt = 0, seen = 0;
-	unsigned long sent = 0, lost = 0, nulls = 0, wrongKey = 0, early = 0, offered = 0;
+	std::deque<Held> late;          /* held back; later ones go first */
+	std::function<bool(const Held &)> hold = [](const Held &) { return false; };
+	uint32_t lateMs = 0; bool deadRegs = false; uint64_t lateAt = 0;
+	unsigned long overtaken = 0, sent = 0, lost = 0, nulls = 0, wrongKey = 0, early = 0, offered = 0;
 	bool stuck = false, load = false, busy = false;
 
 	Card()
@@ -69,20 +73,39 @@ struct Card {
 			if (f[0] == 0x08 && !(f[1] & 0x40)) wrongKey++;
 		}
 	}
+	uint32_t &reg(uint32_t a) { return *(uint32_t *)(regs + b->fixedOffset(a)); }
+	void say()      /* what the chip's registers tell */
+	{
+		reg(MT_TX_RING(MT7921_TXQ_BAND0) + 12) = rd;
+		for (unsigned n = 0; n < 4; n++)
+			reg(MT_PLE_AC_QEMPTY(n)) = deadRegs ? 0 : has.empty() && late.empty() ? ~0u : ~0u & ~(n == 1 ? 1u << kApWcid : 0);
+	}
+	void done(const Held &h)
+	{
+		struct { struct mt76_connac_tx_free f; uint32_t id; } MT_PACKED r = {};
+		r.f.ctrl = 1; r.id = (uint32_t)h.token << 16;
+		b->handleTxFree((const uint8_t *)&r, sizeof r);
+	}
 	void send()
 	{
+		for (auto h = has.begin(); h != has.end();)
+			if (hold(*h)) { if (late.empty()) lateAt = kitNs + lateMs * 1000000ull; late.push_back(*h); h = has.erase(h); } else ++h;
+		if (!late.empty() && lateAt <= kitNs) {
+			for (const Held &h : late) { sent++; if (!b->tokenBusy[h.token]) early++; done(h); }
+			late.clear();
+		}
 		while (!stuck && !has.empty() && freeAt <= kitNs) {
 			Held h = has.front(); has.pop_front();
 			freeAt = (freeAt ? freeAt : kitNs) + usPerFrame * 1000ull;
-			sent++;
+			sent++; overtaken += late.size();
 			if (!b->tokenBusy[h.token]) early++;
 			if (lose(h, has.empty())) { lost++; continue; }
-			struct { struct mt76_connac_tx_free f; uint32_t id; } MT_PACKED r = {};
-			r.f.ctrl = 1; r.id = (uint32_t)h.token << 16;
-			b->handleTxFree((const uint8_t *)&r, sizeof r);
+			done(h);
 		}
 		if (has.empty()) freeAt = 0;
 		for (const Held &h : has) if (!b->tokenBusy[h.token]) early++;
+		for (const Held &h : late) if (!b->tokenBusy[h.token]) early++;
+		say();
 	}
 	void tick()
 	{
@@ -93,6 +116,7 @@ struct Card {
 		uint32_t dma = b->mcuCpu;
 		if (b->rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12) != dma) {   /* a command: any of them ends what the frames rely on */
 			for (const Held &h : has) wrongKey += h.data && !h.null;
+			for (const Held &h : late) wrongKey += h.data && !h.null;
 			b->wr(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12, dma);
 			uint8_t a[sizeof(struct mt76_connac2_mcu_rxd) + 32] = {};
 			((struct mt76_connac2_mcu_rxd *)a)->seq = b->mcuSeq;
@@ -165,6 +189,30 @@ int main()
 		const char *name = "stuck"; Card c; const uint8_t key[16] = {};
 		c.offer(20); c.stuck = true;
 		T(c.b->changePairwise(key, 16) != 0, "a new key under waiting frames");
+		T(!c.wrongKey && !c.early, "%lu, %lu", c.wrongKey, c.early);
+	}
+	for (uint32_t ms : { 80, 400, 900 }) {  /* a frame that later ones have overtaken, and still in the card */
+		const char *name = "overtaken"; Card c; const uint8_t key[16] = { 2 };
+		c.hold = [n = 0](const Held &h) mutable { return h.nth == 10 && !n++; }; c.lateMs = ms;
+		c.offer(60);
+		uint64_t t = c.ms([&] { T(c.b->changePairwise(key, 16) == 0, "%u ms: a new key refused", ms); });
+		T(c.overtaken && !c.wrongKey && !c.early, "%u ms: overtaken by %lu; %lu in the card when their key went, %lu buffers early", ms, c.overtaken, c.wrongKey, c.early);
+		T(t >= ms && t < ms + 300, "%u ms: took %llu", ms, (unsigned long long)t);
+	}
+	{       /* the watchdog took a frame back that the card still has: the next key waits for the card's word */
+		const char *name = "taken back before"; Card c; const uint8_t key[16] = { 3 };
+		c.hold = [n = 0](const Held &h) mutable { return h.nth == 10 && !n++; }; c.lateMs = 3000;
+		c.offer(60);
+		for (int i = 0; i < 2400; i++) IOSleep(1);
+		c.b->checkTx();
+		T(c.b->tokenFreeN == kTokens, "the watchdog left it");
+		T(c.b->changePairwise(key, 16) == 0 && !c.wrongKey, "%lu frames in the card when their key went", c.wrongKey);
+	}
+	for (int lost = 0; lost < 2; lost++) {  /* registers that say nothing: no harm while no report is missing, no key when one is */
+		const char *name = "no word from the chip"; Card c; const uint8_t key[16] = { 4 };
+		c.deadRegs = true; if (lost) c.lose = [](const Held &h, bool) { return h.nth == 10; };
+		c.offer(60);
+		T((c.b->changePairwise(key, 16) != 0) == (lost == 1), "%d reports lost", lost);
 		T(!c.wrongKey && !c.early, "%lu, %lu", c.wrongKey, c.early);
 	}
 	printf(bad ? "%d FAILED\n" : "test_lost: ok\n", bad);

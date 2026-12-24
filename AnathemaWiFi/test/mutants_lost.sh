@@ -13,12 +13,16 @@ try() {         # WHAT, the text, what it becomes
 	    { echo "does not build: $1"; bad=1; return; }
 	! ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
 }
-try 'nobody takes lost ones back in the wait' 'takeBack(now, kTxQuietMs) : 0' '0 : 0'
+try 'nobody takes lost ones back in the wait' 'lost = takeBack(now, kTxQuietMs);' ';'
 try 'no frame is sent behind the last one' 'sendNull() == kWiFiOK' 'false'
 try 'the empty frame is marked encrypted' 'return sendFrame(buf, 24, 24, TX_EAPOL, false' 'buf[1] |= 0x40; return sendFrame(buf, 24, 24, TX_EAPOL, true'
 try 'taken back though nothing overtook it' '(int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) <= 0)' 'false)'
 try 'a second is all a new key gets' 'txDrained(2500, false)' 'txDrained(1000, false)'
-try 'the wait for a new key is taken as done' 'return !data;' 'return true;'
-try 'a lost management report is waited for' 'if (!data && (!mgmt || !mgmtToo || still >= kTxQuietMs))' 'if (!data && (!mgmt || !mgmtToo))'
+try 'the wait for a new key is taken as done' 'the chip keeps some");' 'the chip keeps some"); return true;'
+try 'a lost management report is waited for' ' || !mgmtToo || quiet)' ' || !mgmtToo)'
+try 'overtaken is enough, the chip is not asked' 'if (quiet && empty)' 'if (quiet)'
+try 'the stations are not looked at' 'if (!(rd(MT_PLE_AC_QEMPTY(n)) & 1u << kApWcid))' 'if (false)'
+try 'only one access class is looked at' 'n < 4; n++)' 'n < 1; n++)'
+try 'what the watchdog took back is forgotten' 'txDoubt |= lost != 0;' ''
 [ $bad = 0 ] && echo "mutants_lost: $n of $n caught"
 exit $bad

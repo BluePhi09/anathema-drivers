@@ -219,6 +219,7 @@ public:
 	uint32_t txNth = 0, txDoneNth[2] = {};  /* frames given to the chip; the latest one done on each queue */
 	uint64_t txDoneAt = 0;
 	uint32_t txLost = 0;
+	bool txDoubt = false;                   /* checkTx() took frames back since the chip was last seen empty */
 	IOSimpleLock *txLock = nullptr;
 	volatile bool txFull = false;
 	uint32_t irqMask = 0;
@@ -321,6 +322,7 @@ public:
 	void checkTx();
 	uint32_t takeBack(uint64_t now, uint64_t age);
 	void lostReports(uint32_t n);
+	bool chipEmpty();
 	bool pollRadioSwitch();
 	void park();
 	void stopDevice();
@@ -690,6 +692,7 @@ void Mt76Backend::resetRings()
 	txFull = false;
 	txDoneAt = nowMs();
 	txNth = txDoneNth[0] = txDoneNth[1] = 0;
+	txDoubt = false;
 	IOSimpleLockUnlock(txLock);
 	ringRegs(this, MT_TX_RING(MT7921_TXQ_BAND0), txDesc, kTxRingSize, 0);
 	ringRegs(this, MT_TX_RING(MT7921_TXQ_FWDL), fwdlDesc, kFwdlRingSize, 0);
@@ -1602,9 +1605,19 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 		client->wifiTxSpace();
 }
 
-/* The chip sends the frames of a queue in their order: they go to one station and have no QoS field, so there is no block
- * ack that could let one be repeated behind later ones. A frame that a later one has overtaken, by AGE ms, is therefore
- * done too, and only its report was lost: its buffer is free. How many there were; with txLock held */
+/* The chip keeps no frame for the access point. It says so itself: the order of its reports is not enough before a key
+ * goes, nothing promises that it reports the frames of a queue in their order. What it has not taken from the ring yet is
+ * not in this answer, but no report of a later frame speaks for that either */
+bool Mt76Backend::chipEmpty()
+{
+	for (unsigned n = 0; n < 4; n++)
+		if (!(rd(MT_PLE_AC_QEMPTY(n)) & 1u << kApWcid))
+			return false;
+	return true;
+}
+
+/* A frame that a later one of its queue has overtaken by AGE ms is taken as done: only its report was lost, and its buffer
+ * is free. Before a key goes this is half the proof, see txDrained(). How many there were; with txLock held */
 uint32_t Mt76Backend::takeBack(uint64_t now, uint64_t age)
 {
 	uint32_t lost = 0;
@@ -1638,6 +1651,7 @@ void Mt76Backend::checkTx()
 	/* read with the lock held: no frame can be younger than this, which would make its age enormous */
 	uint64_t now = nowMs(), oldest = now;
 	uint32_t lost = takeBack(now, kTxLostMs);
+	txDoubt |= lost != 0;
 	for (uint32_t t = 0; t < kTokens; t++) {
 		if (!tokenBusy[t])
 			continue;
@@ -2959,27 +2973,42 @@ void Mt76Backend::leave()
 /* the card has sent, or given up on, every data frame it was given; a second without a report is the end of the wait, MS
  * in all. MGMTTOO: wait for the management frames as well, but they carry no key, so one that is never reported decides
  * nothing. Nothing new comes while this waits, and checkTx() can't run, so a frame whose report was lost has to be found
- * here. Once the chip has been quiet: one that a later frame has overtaken is done; for the last one a frame without data
- * is sent to overtake it. What no report speaks for stays: then this says no, for the frame may still be in the card */
+ * here. It takes two proofs, both kTxQuietMs old: the chip says that it keeps nothing for the access point, and a later
+ * frame of the queue was reported done; for the last one a frame without data is sent to be that. Without them this says
+ * no, for the frame may still be in the card */
 bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 {
-	uint64_t start = nowMs(), nullAt = 0;
+	uint64_t start = nowMs(), nullAt = 0, emptyAt = 0;
 	unsigned nulls = 0;
 	for (;;) {
-		uint32_t mgmt = 0, data = 0;
+		uint32_t mgmt = 0, data = 0, lost = 0;
 		IOSimpleLockLock(txLock);
 		uint64_t now = nowMs(), still = now - (txDoneAt > start ? txDoneAt : start);
-		uint32_t lost = still >= kTxQuietMs ? takeBack(now, kTxQuietMs) : 0;
+		bool quiet = still >= kTxQuietMs;
+		IOSimpleLockUnlock(txLock);
+		/* asked only when a report is missing: a read of the chip costs a microsecond or two */
+		if (!(quiet || nulls || txDoubt) || !chipEmpty())
+			emptyAt = 0;
+		else if (!emptyAt)
+			emptyAt = now;
+		bool empty = emptyAt && now - emptyAt >= kTxQuietMs;
+		IOSimpleLockLock(txLock);
+		if (quiet && empty)
+			lost = takeBack(now, kTxQuietMs);
 		for (uint32_t t = 0; t < kTokens; t++)
 			if (tokenBusy[t])
 				(tokenSent[t].mgmt ? mgmt : data)++;
 		IOSimpleLockUnlock(txLock);
 		lostReports(lost);
-		if (!data && (!mgmt || !mgmtToo || still >= kTxQuietMs))
+		if (!data && (!txDoubt || empty) && (!mgmt || !mgmtToo || quiet)) {
+			txDoubt = false;
 			return true;
-		if (still >= 1000 || now - start >= ms)
-			return !data;
-		if (data && staAdded && still >= kTxQuietMs && now - nullAt >= kTxQuietMs && nulls < 5 && sendNull() == kWiFiOK) {
+		}
+		if (still >= 1000 || now - start >= ms) {
+			LOG("%u frames without a report, %s", data, emptyAt ? "none in the chip's queues" : "the chip keeps some");
+			return false;
+		}
+		if (data && staAdded && quiet && now - nullAt >= kTxQuietMs && nulls < 5 && sendNull() == kWiFiOK) {
 			nulls++;
 			nullAt = now;
 		}
@@ -3022,8 +3051,11 @@ void Mt76Backend::groupRekey()
 	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
 		LOG("message 3 again: answered, the pairwise key stays as it is");
 	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		holdTx();
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx()) {
+		LOG("pairwise rekey: the card does not let go of its frames, leaving");
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
 	if ((ev & ANX_WPA_EV_INSTALL_PTK) && changePairwise(anx_wpa_tk(&wpa), 16)) {
