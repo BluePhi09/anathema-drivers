@@ -667,11 +667,10 @@ void mk_trace_watch(int on)
     watching = on != 0;
 }
 
-// Waits (up to timeout_ms) for the Data volume to take writes, then reads the previous boot's record. A slow disk or a busy
-// machine may mount it later than that (2026-12-24: after more than 30 s, and the desktop did without the card for the whole
-// start). WindowServer comes after the volume, so as long as nobody has asked for the screen the wait goes on, to kLateMs.
+// Waits for the Data volume to take writes, then reads the previous boot's record. No time limit as long as nobody has asked for
+// the screen: a slow disk or a busy machine may need more than 30 s (2026-12-24: the desktop then did without the card for the
+// whole start), and WindowServer comes after the volume. If it is there without one (the installer), timeout_ms ends the wait.
 // Returns 0 when the card may be started, -1 when repeated unfinished starts say it must not.
-static const uint32_t kLateMs = 180000;
 int persist_open(uint32_t timeout_ms)
 {
     uint64_t t0 = mk_now_ns();
@@ -683,7 +682,7 @@ int persist_open(uint32_t timeout_ms)
         // waiting helps while the volume is not mounted yet, not against a full disk or a wrong kind of file
         bool hopeless = e == ENOSPC || e == EDQUOT || e == EISDIR || e == EINVAL || e == ELOOP || e == EIO;
         const uint64_t ms = (mk_now_ns() - t0) / 1000000;
-        if (hopeless || (ms >= timeout_ms && (screen_wanted() || ms >= kLateMs))) {
+        if (hopeless || (ms >= timeout_ms && screen_wanted())) {
             mk_log("state file: %s not writable after %llu ms (error %d): no record across resets this boot", kPath,
                    (unsigned long long)((mk_now_ns() - t0) / 1000000), e);
             mk_trace_error("state file: %s not writable (error %d): no record across resets this boot", kPath, e);
