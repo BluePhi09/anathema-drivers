@@ -191,6 +191,10 @@ public:
 	 * still wants the card. powerOn() itself answers kWiFiErrRadioOff while the switch is off; the backend then
 	 * listens for it, and reports kRadioFree. Called from the backend's control thread. */
 	virtual void wifiRadioBlocked(int why) { (void)why; }
+	/* (1.8) every beacon (never a probe response) of the access point we are with, scanning or not: the whole 802.11
+	 * frame from its frame control on, without the check sum; valid during the call. Only a beacon says whether a
+	 * network hides its name: a probe response to that name always carries it. */
+	virtual void wifiBeacon(const uint8_t *frame, size_t len) { (void)frame; (void)len; }
 };
 
 class WiFiBackend {

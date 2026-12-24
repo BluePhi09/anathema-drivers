@@ -1048,6 +1048,8 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			stats.beacons++;
 			cur.r.rssi = (int8_t)rssi;
 			stats.rssi = (int8_t)rssi;
+			if (sub == 0x80)
+				client->wifiBeacon(f, len);
 			apSays(f + 36, len - 36, le16(f + 34));
 			post(EV_AP_SEEN);
 		}

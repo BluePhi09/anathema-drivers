@@ -350,6 +350,8 @@ void Rtw89Backend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t 
 			cur->r.rssi = stats.rssi = (int8_t)rssi;
 			apSays(f + 36, len - 36);
 			post(EV_AP_SEEN);
+			if (sub == 0x80)
+				client->wifiBeacon(f, len);
 		}
 		if (!scanning)
 			return;

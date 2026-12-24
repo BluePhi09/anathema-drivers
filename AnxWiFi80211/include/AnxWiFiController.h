@@ -13,6 +13,7 @@
 #include "anx_abi_gen.h"
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
+#include "anx_beacon.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -46,6 +47,7 @@ public:
 	void wifiRxPacket(const uint8_t *frame, size_t len) override;
 	void wifiFatalError(int code) override;
 	void wifiRadioBlocked(int why) override;
+	void wifiBeacon(const uint8_t *frame, size_t len) override;
 };
 
 class AnxWiFiController : public IO80211Controller {
@@ -94,7 +96,7 @@ public:
 
 private:
 	/* events from the backend threads */
-	enum EvKind : uint8_t { kEvqScanResult, kEvqScanDone, kEvqLink, kEvqRx, kEvqFatal, kEvqBlocked };
+	enum EvKind : uint8_t { kEvqScanResult, kEvqScanDone, kEvqLink, kEvqRx, kEvqFatal, kEvqBlocked, kEvqBeacon };
 	struct EvSlot {
 		uint8_t kind;
 		int32_t a;
@@ -181,6 +183,7 @@ private:
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	bool joinSecured = false, sent211 = false, leaving = false;
 	uint8_t joinBssid[6] = {};
+	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;
 	char country[3] = { 'Z', 'Z', 0 };   /* what macOS set; until then the world (02 §3, request 51): never a guess */
 	uint32_t powersave = 0;

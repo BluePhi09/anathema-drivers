@@ -1855,6 +1855,7 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 			stats.beacons++;
 			lastBeaconMs = nowMs();
 			if (sub == 0x80) {
+				client->wifiBeacon(f, len);
 				struct mt76_air_bss_info i;
 				mt76_air_bss_info(f + 36, len - 36, &i);
 				if (i.csa)
