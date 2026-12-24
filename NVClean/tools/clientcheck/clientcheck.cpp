@@ -1503,6 +1503,29 @@ static void edges(int)
 }
 #endif
 
+// RM makes clients, memory and debuggers from a class number too: a channel takes the card's engine classes and nothing else
+static void classesOnly(int)
+{
+    uint32_t list[8] = {}, mask = 0x7f;
+    uint64_t in = mask;
+    C = openVm();
+    CHECK(!call(AGPU_CLASS_LIST, &in, 1, nullptr, 0, nullptr, 0, list, sizeof list) && list[0]);
+    const uint32_t not_[] = { 0, 1, 0x3e, 0x3f, 0x40, 0x41, 0x71, 0x80, 0x83de, 0x2080, list[0] + 1, list[0] | 0x10000, 0xffffffff };
+    const long before = allocs;
+    for (int slot = 0; slot < 2; slot++) for (uint32_t bad : not_) {
+        agpu_channel_alloc a = {};
+        a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; a.nr_subchan = (uint32_t)slot + 1;
+        a.subchan[0] = { 0, list[0] }; a.subchan[slot] = { (uint32_t)slot, bad };
+        CHECK(call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a) == kIOReturnBadArgument && allocs == before);
+    }
+    for (uint32_t good : list) if (good) {
+        agpu_channel_alloc a = {};
+        a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; a.nr_subchan = 1; a.subchan[0] = { 0, good };
+        CHECK(!call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a));
+    }
+    CHECK(!IOServiceClose(C));
+}
+
 int main(int argc, char **argv)
 {
     struct sigaction sa = {};
@@ -1538,7 +1561,7 @@ int main(int argc, char **argv)
     int maps_ = inChild(mappings, 0);
     int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
-        { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
+        { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, { "the account of lost time", account, 0 },
