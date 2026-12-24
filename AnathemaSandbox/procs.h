@@ -15,7 +15,7 @@ static inline int anx_ext_kind_of(int name_id) {
     switch (name_id) {
     case ANX_F_GLOBAL_NAME: case ANX_F_LOCAL_NAME: case ANX_F_XPC_SERVICE_NAME: return ANX_EXT_MACH;
     case 0x11: case 0x13: return ANX_EXT_IOKIT;
-    default: return ANX_EXT_GENERIC;
+    default: return anx_sb_type(name_id) == 6 ? ANX_EXT_GENERIC | ANX_EXT_ANYCASE : ANX_EXT_GENERIC; /* 6: asked in lower case */
     }
 }
 
@@ -33,7 +33,9 @@ struct anx_prof {
     struct anx_prof *next;
     int refs;
     uint32_t len;
-    uint64_t hash;
+    uint64_t hash;   /* its name in the log */
+    uint8_t sha[32]; /* tells it from every other one */
+    int acct;        /* who pays for it: the user of the first program that loaded it (ext.h) */
     struct anx_sbp sbp;
     uint8_t blob[];
 };
@@ -82,13 +84,34 @@ static inline uint64_t anx_prof_hash(const uint8_t *b, uint32_t len) {
     return h;
 }
 
-/* the loaded profile with exactly these bytes, with one more reference, or NULL */
-static inline struct anx_prof *anx_prof_find(struct anx_procs *t, const uint8_t *b, uint32_t len, uint64_t hash) {
+/* A profile's two hashes, made without the lock. The bytes themselves are never compared: a program can make many long
+ * profiles with one FNV hash, and every other process would wait while they are read. */
+static inline void anx_prof_name(struct anx_prof *p) {
+    struct anx_sha s;
+    p->hash = anx_prof_hash(p->blob, p->len);
+    anx_sha_init(&s);
+    anx_sha_update(&s, p->blob, p->len);
+    anx_sha_final(&s, p->sha);
+}
+/* room for a profile of len bytes in user uid's account, before it is copied in: 0 with *acct, or ENOMEM (12) */
+static inline int anx_prof_pay(uint32_t uid, uint32_t len, int *acct) {
+    *acct = anx_acct_open(uid);
+    if (!anx_acct_take(*acct, sizeof(struct anx_prof) + len)) return 0;
+    anx_acct_close(*acct);
+    return 12;
+}
+static inline void anx_prof_unpay(int acct, uint32_t len) {
+    anx_acct_give(acct, sizeof(struct anx_prof) + len);
+    anx_acct_close(acct);
+}
+
+/* the loaded profile with the same bytes as n (anx_prof_name was called), with one more reference, or NULL */
+static inline struct anx_prof *anx_prof_find(struct anx_procs *t, const struct anx_prof *n) {
     for (struct anx_prof *p = t->profs; p; p = p->next) {
-        if (p->hash != hash || p->len != len) continue;
-        uint32_t i = 0;
-        while (i < len && p->blob[i] == b[i]) i++;
-        if (i == len) {
+        if (p->hash != n->hash || p->len != n->len) continue;
+        int i = 0;
+        while (i < 32 && p->sha[i] == n->sha[i]) i++;
+        if (i == 32) {
             p->refs++;
             return p;
         }
@@ -109,6 +132,7 @@ static inline void anx_prof_drop(struct anx_procs *t, struct anx_prof *p) {
             *at = p->next;
             break;
         }
+    anx_prof_unpay(p->acct, p->len);
     anx_mem_free(p, sizeof *p + p->len);
 }
 
@@ -254,7 +278,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
         t->with_prof++;
     }
     c->sbx |= p->sbx;
-    if (!c->ext.s) anx_ext_share(&c->ext, &p->ext);
+    if (!c->ext.s) anx_ext_share(&c->ext, &p->ext), c->ext.uid = p->ext.uid;
     return 0;
 }
 

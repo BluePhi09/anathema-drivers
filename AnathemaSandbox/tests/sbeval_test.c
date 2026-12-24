@@ -588,17 +588,26 @@ int main(void) {
         uint8_t *blob = pb_link(&x, &len);
         struct anx_prof *f = anx_mem_alloc(sizeof *f + len), *g;
         memcpy(f->blob, blob, len);
-        f->len = len, f->refs = 1, f->hash = anx_prof_hash(f->blob, len);
+        f->len = len, f->refs = 1;
+        assert(!anx_prof_pay(501, len, &f->acct) && f->acct >= 0 && anx_users_total == sizeof *f + len);
+        anx_prof_name(f);
         struct anx_sbp_why w;
         assert(!anx_sbp_parse(&f->sbp, f->blob, len, &w));
         anx_prof_insert(&t, f);
-        assert(anx_prof_find(&t, blob, len, anx_prof_hash(blob, len)) == f && f->refs == 2);
+        assert(anx_prof_find(&t, f) == f && f->refs == 2);
+        /* the same length and log hash (easy to make) is not the same profile */
+        g = anx_mem_alloc(sizeof *g + len);
+        memcpy(g, f, sizeof *g + len);
+        g->blob[len - 1] ^= 1, anx_prof_name(g), g->hash = f->hash;
+        assert(!anx_prof_find(&t, g));
+        anx_mem_free(g, sizeof *g + len);
         anx_prof_drop(&t, f);
         assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_NEW && f->refs == 2 && t.with_prof == 1);
         assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_SAME && f->refs == 2);
         g = anx_mem_alloc(sizeof *g + len);
         memcpy(g, f, sizeof *g + len);
         g->refs = 1;
+        assert(!anx_prof_pay(0, len, &g->acct) && g->acct == -1); /* root's: not counted */
         anx_prof_insert(&t, g);
         assert(anx_proc_apply(&t, 10, 5, g, 1, &what) == 1 && what == ANX_APPLY_REINIT);
         assert(!anx_proc_apply(&t, 10, 5, g, 0, &what) && what == ANX_APPLY_REINIT && anx_proc_get(&t, 10)->prof == f);
@@ -609,7 +618,7 @@ int main(void) {
         anx_proc_del(&t, 11);
         assert(f->refs == 1 && !t.with_prof);
         anx_prof_drop(&t, f);
-        assert(!t.profs && live == 0);
+        assert(!t.profs && live == 0 && !anx_users_total && !anx_accts[0].refs);
         /* a container-only entry (call 66 before call 0) is not a sandbox yet */
         struct anx_proc *e = anx_proc_add(&t, 20, 9);
         assert(e && !e->sbx && (e->ctr = anx_ctr_new("/c", 2)));

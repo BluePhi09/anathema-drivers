@@ -34,7 +34,9 @@ apply. Everything is written from the security clean room's specs and public xnu
   sentinel after its path, with any end, as on 27.3). A generic one covers
   every question of a rule that asks for its class. A process holds at
   most 4096 of them and 2 MB (then call 6 is ENOMEM; "ext_full" in the eval sysctl counts it); every lookup goes
-  through an index. Report mode does not loosen the tokens themselves: a token bound to a process is refused by every other one
+  through an index. A user's processes together hold at most 64 MB of extensions and profiles, all users 128 MB; root isn't
+  counted. Past that a new one is ENOMEM: enforced, the program gets no sandbox and is told so; in report mode it runs
+  unevaluated. Report mode does not loosen the tokens themselves: a token bound to a process is refused by every other one
   (EPERM), none is made for a process that is not there (ESRCH) or a file whose folder is not there (ENOENT), one that is
   not from this boot is EINVAL, and a process without a sandbox keeps nothing, all as 27.3 does for
   every process. `ansb_ext_bind=0` TURNS THE BINDING OFF and only logs it (for a userspace translated before m27aot passed
@@ -100,7 +102,7 @@ chain, platform profile, modifiers, invalid nodes, refused headers).
 ## Which installs
 
 The kext needs a system volume made for it (the app sandbox half of the cache patches gone, siriactionsd on). Installs
-before system version 0.3.0 have one made for the stand-ins, so updates with a new loader, kernel, collection or `xcp3.bin`
+before system version 0.1.3 have one made for the stand-ins, so updates with a new loader, kernel, collection or `xcp3.bin`
 are not offered to them for now (`BOOT_FROM` in `tools/release/system-update.sh`). An updater that also brings the volume up
 to date could lift that. A new `xcp3.bin` copied by hand beside an older `xkc.bin`
 would leave no sandbox policy at all: the loader stops and says which file to put back (`sandbox_pairing`).

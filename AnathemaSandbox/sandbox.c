@@ -82,6 +82,11 @@ extern void IOFreeData(void *ptr, vm_size_t size);
 extern uint64_t mach_absolute_time(void);
 extern int printf(const char *, ...);
 extern void kprintf(const char *, ...);
+/* A log line that a user's program can cause as often as it likes is written ANX_SAY times per start, then no more: each
+ * place counts for itself. */
+#define ANX_SAY 1000
+static inline int anx_left(int *left) { return __atomic_load_n(left, __ATOMIC_RELAXED) > 0 && __atomic_fetch_sub(left, 1, __ATOMIC_RELAXED) > 0; }
+#define anx_say(f, ...) do { static int left_ = ANX_SAY; if (anx_left(&left_)) f(__VA_ARGS__); } while (0)
 extern boolean_t PE_parse_boot_argn(const char *arg, void *ptr, int size);
 extern unsigned long strlen(const char *);
 /* for the filters (spec/14 appendix F; public xnu-12377 headers, exported in Private / BSDKernel / Unsupported) */
@@ -795,10 +800,10 @@ static void anx_exec_line(struct proc *p, struct vnode *vp, const struct anx_spa
     anx_scopy(an, sizeof an, a ? a->name : "", a ? a->nlen : 0);
     anx_scopy(ac, sizeof ac, a ? a->ctr : "", a ? a->clen : 0);
     anx_scopy(pn, sizeof pn, name ? name : "", name ? nlen : 0);
-    printf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
+    anx_say(printf, "AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
            proc_pid(p), tail, an, ac, pn, ent ? " (" : "", ent ? ent : "", ent ? ")" : "", app, plat, what,
            e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
-    kprintf("AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
+    anx_say(kprintf, "AnathemaSandbox: exec pid %d %s: spawn attribute name \"%s\" container \"%s\"; profile \"%s\"%s%s%s, app-sandbox %d, platform %d -> %s%s\n",
             proc_pid(p), tail, an, ac, pn, ent ? " (" : "", ent ? ent : "", ent ? ")" : "", app, plat, what,
             e ? (anx_spawnattr_on ? ": exec killed (EINVAL)" : ": would kill the exec (EINVAL), ansb_spawnattr=0") : "");
 }
@@ -818,9 +823,9 @@ static int anx_c_update_execve(kauth_cred_t old, kauth_cred_t cnew, struct proc 
     if (!attr || !attrlen || !anx_eval_on) return 0;
     struct anx_spawnattr a;
     if (anx_spawnattr_parse(attr, attrlen, &a)) {
-        printf("AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
+        anx_say(printf, "AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
                anx_spawnattr_on ? ", exec killed (EINVAL)" : ", report only");
-        kprintf("AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
+        anx_say(kprintf, "AnathemaSandbox: exec pid %d: invalid spawn attributes (%lu bytes)%s\n", proc_pid(p), (unsigned long)attrlen,
                 anx_spawnattr_on ? ", exec killed (EINVAL)" : ", report only");
         return anx_spawnattr_on ? EINVAL : 0;
     }
@@ -885,8 +890,8 @@ static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptv
         if (anx_sbx_is_sandboxed(sp) && !IOTaskHasEntitlement(proc_task(sp), anx_ent_spawnattrs)) {
             char who[ANX_WHO];
             proc_selfname(who, sizeof who);
-            printf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
-            kprintf("AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
+            anx_say(printf, "AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
+            anx_say(kprintf, "AnathemaSandbox: %s(%d): forbidden-sandbox-spawnattrs%s\n", who, proc_pid(sp), anx_spawnattr_on ? " (EPERM)" : ", report only");
             if (anx_spawnattr_on) return EPERM;
         }
     }
@@ -905,31 +910,43 @@ static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *
 static struct anx_prof *anx_last; /* the last profile loaded, for sysctl security.mac.sandbox.profile */
 static int anx_profile_pid;
 
+/* the user a process runs as */
+static uint32_t anx_uid(struct proc *p) {
+    kauth_cred_t c = kauth_cred_proc_ref(p);
+    const uint32_t u = kauth_cred_getuid(c);
+    kauth_cred_unref(&c);
+    return u;
+}
+
 /* copies in and parses len bytes at ub, or finds the loaded profile with the same bytes; one reference for the
  * caller. NULL with *err (and why for EINVAL). */
-static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_sbp_why *why, int *err) {
-    struct anx_prof *f = IOMallocZero_external(sizeof *f + len), *old;
-    if (!f) {
-        *err = ENOMEM;
-        return 0;
-    }
-    if ((*err = copyin(ub, f->blob, len))) {
-        IOFree(f, sizeof *f + len);
-        return 0;
-    }
-    f->len = len;
-    f->refs = 1;
-    f->hash = anx_prof_hash(f->blob, len);
+static struct anx_prof *anx_prof_load(struct proc *p, user_addr_t ub, uint32_t len, struct anx_sbp_why *why, int *err) {
+    int acct;
+    const uint32_t uid = anx_uid(p);
     lck_mtx_lock(anx_Pl);
-    old = anx_prof_find(&anx_P, f->blob, len, f->hash);
+    *err = anx_prof_pay(uid, len, &acct); /* first: many threads may be here at once */
     lck_mtx_unlock(anx_Pl);
-    if (!old && (*err = anx_sbp_parse(&f->sbp, f->blob, len, why))) {
-        IOFree(f, sizeof *f + len);
+    if (*err) return 0;
+    struct anx_prof *f = IOMallocZero_external(sizeof *f + len), *old = 0;
+    if (!f) *err = ENOMEM;
+    else if (!(*err = copyin(ub, f->blob, len))) {
+        f->len = len, f->refs = 1, f->acct = acct;
+        anx_prof_name(f);
+        lck_mtx_lock(anx_Pl);
+        old = anx_prof_find(&anx_P, f);
+        lck_mtx_unlock(anx_Pl);
+        if (!old) *err = anx_sbp_parse(&f->sbp, f->blob, len, why);
+    }
+    if (*err) {
+        if (f) IOFree(f, sizeof *f + len);
+        lck_mtx_lock(anx_Pl);
+        anx_prof_unpay(acct, len);
+        lck_mtx_unlock(anx_Pl);
         return 0;
     }
     if (!old) {
         lck_mtx_lock(anx_Pl);
-        if (!(old = anx_prof_find(&anx_P, f->blob, len, f->hash))) {
+        if (!(old = anx_prof_find(&anx_P, f))) {
             anx_prof_insert(&anx_P, f);
             f->refs++; /* anx_last's */
             struct anx_prof *prev = anx_last;
@@ -940,11 +957,14 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
     }
     if (old) {
         IOFree(f, sizeof *f + len);
+        lck_mtx_lock(anx_Pl);
+        anx_prof_unpay(acct, len);
+        lck_mtx_unlock(anx_Pl);
         return old;
     }
     anx_inc(profiles);
     const char *base = anx_sbp_base_name(&f->sbp);
-    printf("AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex (workspace %u), flags 0x%x%s%s%s\n", f->hash, len,
+    anx_say(printf, "AnathemaSandbox: profile %llx loaded: %u bytes, %u nodes, %u regex (workspace %u), flags 0x%x%s%s%s\n", f->hash, len,
            f->sbp.nodes, f->sbp.nregex, f->sbp.re_ws, f->sbp.flags, base ? ", base " : "", base ? base : "",
            base ? " (not available: no built-in profiles yet; its delegations deny, unsure base)" : "");
     return f;
@@ -957,7 +977,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     int e = 0, what = ANX_APPLY_NEW;
     proc_selfname(who, sizeof who);
     int enf = anx_enforcing(who);
-    struct anx_prof *f = r[0] && r[1] ? anx_prof_load(r[0], (uint32_t)r[1], &why, &e) : 0;
+    struct anx_prof *f = r[0] && r[1] ? anx_prof_load(p, r[0], (uint32_t)r[1], &why, &e) : 0;
     if (!f && e != EINVAL) {
         /* no bytes, unreadable bytes, no memory: as before the evaluator in report mode */
         anx_sys_note(0, 7, "set_profile_unread", e ? "copyin or memory" : "no profile bytes", enf ? (e ? e : EINVAL) : 0,
@@ -968,7 +988,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
         size_t at = anx_strlcpy(args, why.msg, sizeof args);
         at = anx_cat(args, sizeof args, at, " at ");
         anx_fmt_x(args + at, sizeof args - at, why.at);
-        printf("AnathemaSandbox: pid %d %s: profile refused (%s)%s\n", proc_pid(p), who, args, enf ? "" : ", report mode: allowed unevaluated");
+        anx_say(printf, "AnathemaSandbox: pid %d %s: profile refused (%s)%s\n", proc_pid(p), who, args, enf ? "" : ", report mode: allowed unevaluated");
         anx_sys_note(0, 3, "set_profile_invalid", args, enf ? EINVAL : 0, enf ? "EINVAL" : "0 (report mode, not evaluated)");
         if (enf) return EINVAL;
     }
@@ -998,7 +1018,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     }
     if (what == ANX_APPLY_REINIT) {
         anx_inc(reinit);
-        printf("AnathemaSandbox: pid %d %s: forbidden-sandbox-reinit%s\n", proc_pid(p), who, e ? " (EPERM)" : ", report mode: first profile kept");
+        anx_say(printf, "AnathemaSandbox: pid %d %s: forbidden-sandbox-reinit%s\n", proc_pid(p), who, e ? " (EPERM)" : ", report mode: first profile kept");
     } else if (evaluated) {
         anx_inc(applied);
     }
@@ -1027,7 +1047,7 @@ static int anx_fork_check(kauth_cred_t cred, struct proc *p) {
     lck_mtx_lock(anx_Pl);
     int e = anx_proc_reserve(&anx_P, proc_uniqueid(p));
     lck_mtx_unlock(anx_Pl);
-    if (e) printf("AnathemaSandbox: no memory, pid %d may not fork (its child would lose the sandbox)\n", proc_pid(p));
+    if (e) anx_say(printf, "AnathemaSandbox: no memory, pid %d may not fork (its child would lose the sandbox)\n", proc_pid(p));
     return e;
 }
 
@@ -1038,7 +1058,7 @@ static void anx_fork(void *cred, struct proc *child) {
     lck_mtx_lock(anx_Pl);
     int e = anx_proc_fork(&anx_P, proc_uniqueid(current_proc()), proc_uniqueid(child), proc_pid(child));
     lck_mtx_unlock(anx_Pl);
-    if (e) printf("AnathemaSandbox: no memory, pid %d does not inherit its parent's sandbox\n", proc_pid(child));
+    if (e) anx_say(printf, "AnathemaSandbox: no memory, pid %d does not inherit its parent's sandbox\n", proc_pid(child));
 }
 static void anx_exit(struct proc *p) {
     lck_mtx_lock(anx_Pl);
@@ -1162,7 +1182,7 @@ static int anx_set_container(struct proc *p, user_addr_t arg) {
     if (e) return e;
     struct proc *q = anx_find((int)r.pid, r.id, 1);
     if (!q) {
-        printf("AnathemaSandbox: set container: no process %d with id %llu\n", (int)r.pid, r.id);
+        anx_say(printf, "AnathemaSandbox: set container: no process %d with id %llu\n", (int)r.pid, r.id);
         return ESRCH;
     }
     size_t done = 0;
@@ -1172,8 +1192,8 @@ static int anx_set_container(struct proc *p, user_addr_t arg) {
     const char *why = "";
     if (!e && !anx_sbx_is_sandboxed(q)) e = ANX_ENOTSUP, why = " (not sandboxed)";
     if (!e && (e = anx_give_container(q, path)) == EEXIST) e = ANX_ENOTSUP, why = " (container already set)";
-    printf("AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
-    kprintf("AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
+    anx_say(printf, "AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
+    anx_say(kprintf, "AnathemaSandbox: container of pid %d: %s -> %d%s\n", (int)r.pid, path ? path : "?", e, why);
     if (path) IOFreeData(path, ANX_CTR_PATH_MAX);
     proc_rele(q);
     return e;
@@ -1194,8 +1214,8 @@ static int anx_profile_container(struct proc *p, user_addr_t upath, uint64_t len
         e = r;
     }
     if (e || r || !new) {
-        printf("AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
-        kprintf("AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
+        anx_say(printf, "AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
+        anx_say(kprintf, "AnathemaSandbox: pid %d container %s -> %d%s\n", proc_pid(p), path, e, r == EEXIST ? " (has one already, kept)" : "");
     }
     IOFreeData(path, ANX_CTR_PATH_MAX + 1);
     return e;
@@ -1491,7 +1511,7 @@ static int anx_xlog_left = 600;
  * value (#432): without it secinitd names pid 32764 for every app's container. ansb_ext_bind=0 TURNS THE CHECK OFF (it
  * only logs): for a system volume translated before #432. */
 static int anx_ext_bind = 1;
-#define anx_xlog(...) do { if (__atomic_fetch_sub(&anx_xlog_left, 1, __ATOMIC_RELAXED) > 0) kprintf(__VA_ARGS__); } while (0)
+#define anx_xlog(...) do { if (anx_left(&anx_xlog_left)) kprintf(__VA_ARGS__); } while (0)
 
 /* call 5: copyin 0x38 = {+0 class, +8 type, +0x10 path / name, +0x18 flags, +0x20 token buffer (0x3ff0 bytes,
  * libsandbox 27.3), +0x28 pid, +0x30 pid version} */
@@ -1642,8 +1662,9 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
         dl = anx_fold(tmp, dl, d);
         data = d;
     }
+    const uint32_t uid = anx_uid(p);
     lck_mtx_lock(anx_Pl);
-    x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p));
+    if ((x = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p)))) x->ext.uid = uid;
     h = x ? anx_ext_add(&x->ext, k.type, k.flags, k.sig, cls, k.cl, data ? data : "", data ? dl : 0) : 0;
     lck_mtx_unlock(anx_Pl);
     if (!h) e = ENOMEM, anx_inc(ext_full); /* or more than a process may hold (ext.h) */

@@ -186,13 +186,35 @@ static void limits(void) {
     /* fork children cost nothing until they change the set; then all of them together stay under the total */
     size_t one = anx_ext_total;
     int full = 0;
-    for (int k = 0; k < 400; k++) anx_ext_share(&kid[k], &x);
+    assert(!anx_users_total); /* so far it was root's */
+    for (int k = 0; k < 400; k++) anx_ext_share(&kid[k], &x), kid[k].uid = 501;
     assert(anx_ext_total == one && x.s->refs == 401);
     for (int k = 0; k < 400; k++) full += !anx_ext_add(&kid[k], ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4);
-    assert(full && anx_ext_total <= ANX_EXT_TOTAL_MAX);
-    /* past it a process with few extensions still gets its own */
-    static struct anx_exts small;
+    assert(full && anx_users_total <= ANX_USER_MAX && anx_ext_total == one + anx_users_total);
+    /* a real limit: with many small processes the user doesn't get past it either */
+    static struct anx_exts many[200000], small, two[400];
+    int got = 0;
+    for (int k = 0; k < 200000; k++) many[k].uid = 501, got += !!anx_ext_add(&many[k], ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4);
+    assert(got && got < 200000 && anx_users_total <= ANX_USER_MAX);
+    /* what one user filled up is nothing to root and to another user */
     assert(anx_ext_add(&small, ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4) == 1);
+    for (int k = 0; k < 400; k++) anx_ext_share(&two[k], &x), two[k].uid = 502, anx_ext_add(&two[k], ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4);
+    assert(anx_users_total > ANX_USER_MAX && anx_users_total <= ANX_USERS_MAX);
+    /* all users together have a limit as well */
+    static struct anx_exts three = { 0, 503 };
+    size_t rest = ANX_USERS_MAX - anx_users_total;
+    int a0 = anx_acct_open(504);
+    assert(!anx_acct_take(a0, rest) && !anx_ext_add(&three, ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4));
+    anx_acct_give(a0, rest), anx_acct_close(a0);
+    assert(anx_ext_add(&three, ANX_EXT_FILE, 0, sig, "r", 1, "/own", 4) == 1);
+    /* more users than accounts share the last one */
+    int ac[100];
+    for (int k = 0; k < 100; k++) ac[k] = anx_acct_open(1000 + k), assert(!anx_acct_take(ac[k], 10));
+    assert(ac[99] == ANX_ACCTS - 1 && ac[98] == ac[99] && ac[0] != ac[1]);
+    for (int k = 0; k < 100; k++) anx_acct_give(ac[k], 10), anx_acct_close(ac[k]);
+    anx_ext_free_all(&three);
+    for (int k = 0; k < 200000; k++) anx_ext_free_all(&many[k]);
+    for (int k = 0; k < 400; k++) anx_ext_free_all(&two[k]);
     /* long targets: the bytes are limited, not only the count */
     static struct anx_exts big;
     for (int k = 0; k < 400; k++) anx_ext_free_all(&kid[k]);
@@ -203,6 +225,8 @@ static void limits(void) {
     assert(i > 1000 && i < ANX_EXT_MAX && big.s->bytes <= ANX_EXT_BYTES_MAX);
     anx_ext_free_all(&big), anx_ext_free_all(&small), anx_ext_free_all(&x);
     assert(!anx_ext_total);
+    assert(!anx_users_total);
+    for (int k = 0; k < ANX_ACCTS; k++) assert(!anx_accts[k].refs && !anx_accts[k].n);
 }
 
 int main(void) {
@@ -325,10 +349,29 @@ int main(void) {
     assert(!anx_ext_match(&y, mc, strlen(mc), ANX_EXT_FILE, "com.example.svc", 15));
     /* a mach extension names a service whichever way it is looked up: global, local or XPC service name */
     assert(anx_ext_kind_of(6) == ANX_EXT_MACH && anx_ext_kind_of(7) == ANX_EXT_MACH && anx_ext_kind_of(0x32) == ANX_EXT_MACH);
-    assert(anx_ext_kind_of(0x11) == ANX_EXT_IOKIT && anx_ext_kind_of(0x1c) == ANX_EXT_GENERIC);
+    assert(anx_ext_kind_of(0x11) == ANX_EXT_IOKIT && anx_ext_kind_of(0x1c) == (ANX_EXT_GENERIC | ANX_EXT_ANYCASE) && anx_ext_kind_of(0x15) == ANX_EXT_GENERIC);
     n = mk(t, ANX_EXT_GENERIC, 0, 0, 0, "com.example.flag", 0);
     assert(!anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_MACH, "com.example.any", 15));
     assert(consume(&y, t, n, 99, 1, &err) == 6 && anx_ext_match(&y, "com.example.flag", 16, ANX_EXT_GENERIC, 0, 0));
+    /* a preference domain is asked in lower case: the extension's capital letters don't matter; for other names they do */
+    {
+        static struct anx_exts c;
+        const char *cl = "com.apple.app-sandbox.prefs", *name = "com.Example.Prefs", *low = "com.example.prefs";
+        int prefs = 0;
+        for (int id = 1; id <= ANX_SB_FILTER_MAX && !prefs; id++) if (anx_sb_type(id) == 6) prefs = anx_ext_kind_of(id);
+        assert(prefs == (ANX_EXT_GENERIC | ANX_EXT_ANYCASE));
+        assert(anx_ext_add(&c, ANX_EXT_GENERIC, 0, (const uint8_t *)t, cl, strlen(cl), name, 17) == 1);
+        assert(anx_ext_match(&c, cl, strlen(cl), prefs, low, 17) && !anx_ext_match(&c, cl, strlen(cl), prefs, "com.example.prefx", 17));
+        assert(anx_ext_match(&c, cl, strlen(cl), ANX_EXT_GENERIC, name, 17) && !anx_ext_match(&c, cl, strlen(cl), ANX_EXT_GENERIC, low, 17));
+        assert(anx_ext_add(&c, ANX_EXT_GENERIC, 0, (const uint8_t *)t, cl, strlen(cl), low, 17) == 2); /* another one */
+        anx_ext_free_all(&c);
+        assert(anx_ext_add(&c, ANX_EXT_GENERIC, ANX_XI_PREFIX, (const uint8_t *)t, cl, strlen(cl), "com.Example.", 12) == 1);
+        assert(anx_ext_match(&c, cl, strlen(cl), prefs, low, 17) && !anx_ext_match(&c, cl, strlen(cl), ANX_EXT_GENERIC, low, 17));
+        anx_ext_free_all(&c);
+        assert(anx_ext_add(&c, ANX_EXT_MACH, 0, (const uint8_t *)t, cl, strlen(cl), name, 17) == 1);
+        assert(!anx_ext_match(&c, cl, strlen(cl), ANX_EXT_MACH, low, 17)); /* services are exact */
+        anx_ext_free_all(&c);
+    }
     /* it says yes about any subject, for its own class only; a mach extension says nothing about other kinds */
     for (int ty = 0; ty <= ANX_EXT_GENERIC; ty++) {
         assert(anx_ext_match(&y, "com.example.flag", 16, ty, "com.example.any", 15) && FM(&y, "com.example.flag", "/any/file"));

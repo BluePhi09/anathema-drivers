@@ -240,8 +240,49 @@ static inline int anx_token_bound_ok(const struct anx_token *k, uint32_t pid, ui
  * extensions in path order for the questions that name no class. */
 #define ANX_EXT_MAX 4096u            /* per process */
 #define ANX_EXT_BYTES_MAX 0x200000u  /* per process, with the index */
-#define ANX_EXT_TOTAL_MAX 0x4000000u /* all processes: past it only a set below ANX_EXT_SMALL grows */
-#define ANX_EXT_SMALL 0x10000u
+
+/* ---- wired memory by user ----
+ * What programs make this kext keep, their extensions (above) and their profiles (procs.h), is counted for the user who
+ * runs them. A user has a limit, all users together have one, and root (the system's daemons) has neither. In use on a
+ * desktop: about 1 MB. Past a limit extensions and profiles are refused with ENOMEM; what is there stays. */
+#define ANX_USER_MAX 0x4000000u   /* one user */
+#define ANX_USERS_MAX 0x8000000u  /* all but root */
+#define ANX_ACCTS 64              /* users at a time; the last account is for all that have no other */
+struct anx_acct {
+    uint32_t uid, refs;
+    size_t n;
+};
+static struct anx_acct anx_accts[ANX_ACCTS];
+static size_t anx_users_total;
+/* the user's account, with a reference; -1: root, not counted */
+static inline int anx_acct_open(uint32_t uid) {
+    int at = ANX_ACCTS - 1;
+    if (!uid) return -1;
+    for (int i = ANX_ACCTS - 2; i >= 0; i--) {
+        if (anx_accts[i].refs && anx_accts[i].uid == uid) {
+            at = i;
+            break;
+        }
+        if (!anx_accts[i].refs) at = i;
+    }
+    anx_accts[at].uid = uid;
+    anx_accts[at].refs++;
+    return at;
+}
+static inline void anx_acct_close(int a) {
+    if (a >= 0) anx_accts[a].refs--;
+}
+/* n bytes more: 0, or -1 past a limit */
+static inline int anx_acct_take(int a, size_t n) {
+    if (a < 0) return 0;
+    if (n > ANX_USER_MAX || anx_accts[a].n + n > ANX_USER_MAX || anx_users_total + n > ANX_USERS_MAX) return -1;
+    anx_accts[a].n += n, anx_users_total += n;
+    return 0;
+}
+static inline void anx_acct_give(int a, size_t n) {
+    if (a >= 0) anx_accts[a].n -= n, anx_users_total -= n;
+}
+
 enum { ANX_EL_TARGET = 0, ANX_EL_HANDLE, ANX_EL_SIG, ANX_EL_N };
 struct anx_ext;
 struct anx_elink {
@@ -267,12 +308,14 @@ struct anx_eset {
     uint32_t nb, npath;   /* the table's size (a power of two), room in byhandle and bypath */
     uint64_t last_handle; /* handles count up per set; 0 is never one */
     size_t bytes;
+    int acct;             /* who pays for them */
     struct anx_elink **b;
     struct anx_ext **byhandle; /* n, oldest first */
     struct anx_ext **bypath;   /* nfile, in anx_path_cmp order, equal paths oldest first */
 };
 struct anx_exts {
     struct anx_eset *s; /* NULL: none */
+    uint32_t uid;       /* the process's user: whose account a set made for it goes to */
 };
 static size_t anx_ext_total;                            /* the bytes of all sets */
 static uint64_t anx_ext_seed = 0x9e3779b97f4a7c1ull;    /* the kext draws one per boot (anx_ext_seed_set) */
@@ -307,6 +350,15 @@ static inline uint64_t anx_eh_u64(uint64_t v) {
     for (int i = 0; i < 8; i++) h = anx_eh_add(h, (uint8_t)(v >> 8 * i));
     return h;
 }
+/* A generic extension's target is indexed in lower case: some of the names it is asked about come in lower case (preference
+ * domains and the like, anx_sb_fold_name) and match whatever the case, the others have to be the same. */
+static inline uint8_t anx_eh_low(int type, char c) { return (uint8_t)(type == ANX_EXT_GENERIC && c >= 'A' && c <= 'Z' ? c + 32 : c); }
+static inline int anx_ext_eq_fold(const char *a, uint32_t al, const char *low, uint32_t bl) {
+    if (al != bl) return 0;
+    for (uint32_t i = 0; i < al; i++)
+        if (anx_eh_low(ANX_EXT_GENERIC, a[i]) != (uint8_t)low[i]) return 0;
+    return 1;
+}
 /* a file extension covers what is below its path with or without '/' at the end: indexed without */
 static inline uint32_t anx_ext_trim(const char *p, uint32_t n) {
     while (n > 1 && p[n - 1] == '/') n--;
@@ -339,14 +391,16 @@ static inline uint32_t anx_ext_path_at(const struct anx_eset *s, const char *p, 
 /* all memory of a set goes through these two: NULL past the limits as well */
 static inline void *anx_eset_alloc(struct anx_eset *s, size_t n) {
     if (n > ANX_EXT_BYTES_MAX || s->bytes + n > ANX_EXT_BYTES_MAX) return 0;
-    if (anx_ext_total + n > ANX_EXT_TOTAL_MAX && s->bytes + n > ANX_EXT_SMALL) return 0;
+    if (anx_acct_take(s->acct, n)) return 0;
     void *p = anx_mem_alloc(n);
     if (p) s->bytes += n, anx_ext_total += n;
+    else anx_acct_give(s->acct, n);
     return p;
 }
 static inline void anx_eset_free(struct anx_eset *s, void *p, size_t n) {
     if (!p) return;
     s->bytes -= n, anx_ext_total -= n;
+    anx_acct_give(s->acct, n);
     anx_mem_free(p, n);
 }
 
@@ -390,7 +444,7 @@ static inline int anx_eset_room(struct anx_eset *s, uint32_t n) {
 static inline void anx_eset_put(struct anx_eset *s, struct anx_ext *e) {
     const char *d = anx_ext_data(e);
     uint64_t h = anx_eh_class(e->type, e->s, e->cl);
-    for (uint32_t i = 0, l = anx_ext_keylen(e); i < l; i++) h = anx_eh_add(h, (uint8_t)d[i]);
+    for (uint32_t i = 0, l = anx_ext_keylen(e); i < l; i++) h = anx_eh_add(h, anx_eh_low(e->type, d[i]));
     e->ln[ANX_EL_TARGET].h = h;
     e->ln[ANX_EL_HANDLE].h = anx_eh_u64(e->handle);
     h = 0;
@@ -434,15 +488,22 @@ static inline void anx_eset_drop(struct anx_eset *s) {
     anx_eset_free(s, s->byhandle, 2 * s->npath * sizeof *s->byhandle);
     anx_eset_free(s, s->b, s->nb * sizeof *s->b);
     anx_ext_total -= s->bytes;
+    anx_acct_give(s->acct, s->bytes);
+    anx_acct_close(s->acct);
     anx_mem_free(s, sizeof *s);
 }
 /* the process's set to change: a new one when it has none, its own copy when it shares one (same handles, same
  * references). NULL: no memory, or past the limits (the process then keeps what it had) */
 static inline struct anx_eset *anx_ext_own(struct anx_exts *x) {
-    struct anx_eset *o = x->s, *s;
+    struct anx_eset *o = x->s, *s = 0;
     if (o && o->refs == 1) return o;
-    if (!(s = anx_mem_alloc(sizeof *s))) return 0;
-    s->refs = 1, s->bytes = sizeof *s;
+    const int acct = anx_acct_open(x->uid);
+    if (anx_acct_take(acct, sizeof *s) || !(s = anx_mem_alloc(sizeof *s))) {
+        if (s) anx_acct_give(acct, sizeof *s);
+        anx_acct_close(acct);
+        return 0;
+    }
+    s->refs = 1, s->bytes = sizeof *s, s->acct = acct;
     anx_ext_total += s->bytes;
     if (o) {
         s->last_handle = o->last_handle;
@@ -475,7 +536,7 @@ static inline uint64_t anx_ext_add(struct anx_exts *x, int type, uint32_t flags,
     if (!s) return 0;
     if (s->n) {
         uint64_t h = anx_eh_class(type, cls, cl);
-        for (uint32_t i = 0, l = type == ANX_EXT_FILE ? anx_ext_trim(data, dl) : dl; i < l; i++) h = anx_eh_add(h, (uint8_t)data[i]);
+        for (uint32_t i = 0, l = type == ANX_EXT_FILE ? anx_ext_trim(data, dl) : dl; i < l; i++) h = anx_eh_add(h, anx_eh_low(type, data[i]));
         for (struct anx_elink *l = s->b[h & (s->nb - 1)]; l; l = l->next) {
             struct anx_ext *e = l->e;
             if (l->h == h && l->kind == ANX_EL_TARGET && e->type == type && (e->flags & kind) == (flags & kind) &&
@@ -552,13 +613,17 @@ static inline void anx_ext_share(struct anx_exts *dst, const struct anx_exts *sr
     dst->s = src->s;
 }
 
-/* is an extension with target hash h and target t (n bytes) there that has all of `with` and none of `without`? */
+/* is an extension with target hash h and target t (n bytes) there that has all of `with` and none of `without`? With
+ * ANX_EXT_ANYCASE in type t is in lower case and the target's case doesn't matter. */
+#define ANX_EXT_ANYCASE 0x100
 static inline int anx_ext_has(const struct anx_eset *s, uint64_t h, int type, const char *cls, uint32_t cl, const char *t,
                               uint32_t n, uint32_t with, uint32_t without) {
+    const int any = type & ANX_EXT_ANYCASE;
+    type &= ~ANX_EXT_ANYCASE;
     for (const struct anx_elink *l = s->b[h & (s->nb - 1)]; l; l = l->next) {
         const struct anx_ext *e = l->e;
         if (l->h == h && l->kind == ANX_EL_TARGET && e->type == type && (e->flags & with) == with && !(e->flags & without) &&
-            anx_ext_eq(e->s, e->cl, cls, cl) && anx_ext_eq(anx_ext_data(e), anx_ext_keylen(e), t, n))
+            anx_ext_eq(e->s, e->cl, cls, cl) && (any ? anx_ext_eq_fold : anx_ext_eq)(anx_ext_data(e), anx_ext_keylen(e), t, n))
             return 1;
     }
     return 0;
@@ -593,7 +658,7 @@ static inline int anx_ext_match_file(const struct anx_eset *x, const char *cls, 
  * subject against extensions of type `type`: exactly, or by prefix when issued with the prefix flag. No subject at all
  * (s NULL): an extension of the class that carries no target. A generic extension without a target stands for its class
  * whatever the question is about, a service name or a file too (27.3; tccd gives an app allowed to read the contacts such
- * a one, and rules let its holder look up the contacts services). */
+ * a one, and rules let its holder look up the contacts services). type may have ANX_EXT_ANYCASE (anx_ext_has). */
 static inline int anx_ext_match(const struct anx_exts *xs, const char *cls, uint32_t cl, int type, const char *s, uint32_t sl) {
     const struct anx_eset *x = xs->s;
     if (!x || !x->n) return 0;
@@ -604,11 +669,12 @@ static inline int anx_ext_match(const struct anx_exts *xs, const char *cls, uint
     }
     if (anx_ext_has(x, anx_eh_class(ANX_EXT_GENERIC, cls, cl), ANX_EXT_GENERIC, cls, cl, "", 0, 0, 0)) return 1;
     if (type == ANX_EXT_FILE) return anx_ext_match_file(x, cls, cl, s, sl);
-    uint64_t h = anx_eh_class(type, cls, cl);
+    const int kind = type & ~ANX_EXT_ANYCASE;
+    uint64_t h = anx_eh_class(kind, cls, cl);
     for (uint32_t i = 0;; i++) { /* s[0..i) */
         if (x->nprefix && anx_ext_has(x, h, type, cls, cl, s, i, ANX_XI_PREFIX, 0)) return 1;
         if (i == sl) return anx_ext_has(x, h, type, cls, cl, s, i, 0, ANX_XI_PREFIX);
-        h = anx_eh_add(h, (uint8_t)s[i]);
+        h = anx_eh_add(h, anx_eh_low(kind, s[i]));
     }
 }
 

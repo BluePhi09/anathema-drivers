@@ -189,7 +189,8 @@ int copyoutstr(const void *k, user_addr_t u, size_t n, size_t *d) { size_t l = s
 uint64_t mach_absolute_time(void) { static uint64_t t; return t += 1000000; }
 static char out_[1 << 20];
 static size_t outn;
-int fk_printf(const char *f, ...) { va_list a; va_start(a, f); int n = vsnprintf(out_ + outn, sizeof out_ - outn, f, a); va_end(a); if (outn + (size_t)n < sizeof out_) outn += (size_t)n; return n; }
+static int plines;
+int fk_printf(const char *f, ...) { plines++; va_list a; va_start(a, f); int n = vsnprintf(out_ + outn, sizeof out_ - outn, f, a); va_end(a); if (outn + (size_t)n < sizeof out_) outn += (size_t)n; return n; }
 void kprintf(const char *f, ...) { static char b[20000]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); }
 void read_random(void *b, unsigned n) { for (unsigned i = 0; i < n; i++) ((uint8_t *)b)[i] = (uint8_t)(i * 37 + 11); }
 static const char *bootargs = "";
@@ -357,6 +358,42 @@ static void test_reinit_during_load(void) {
     in_copyin = load_other, in_copyin_at = ctr;
     assert(!apply(p, ctr) && !in_copyin);
     exits(p), exits(loader_);
+}
+
+/* what a user's programs make the kext keep has a limit, and what they make it write too */
+static void test_user_limits(void) {
+    struct proc *p = mkproc("Enforced", 501), *r = mkproc("Enforced", 0), *o = mkproc("Enforced", 502), *loop = mkproc("loop", 501);
+    const size_t before = anx_users_total;
+    int a = anx_acct_open(501);
+    const size_t rest = ANX_USER_MAX - anx_accts[a].n;
+    assert(!anx_acct_take(a, rest));
+    mkprof(1, ANX_F_PATH, "/limit", 0, 0, 0);
+    assert(apply(p, 0) == ENOMEM);
+    assert(!apply(r, 0) && !apply(o, 0)); /* root and another user load theirs */
+    anx_acct_give(a, rest), anx_acct_close(a);
+    assert(!apply(p, 0));
+    exits(p), exits(r), exits(o);
+    /* a refused profile costs nothing afterwards */
+    const size_t now = anx_users_total;
+    memset(prof, 0xff, prof_len);
+    for (int i = 0; i < 100; i++) apply(loop, 0);
+    assert(anx_users_total == now);
+    /* the same line again and again */
+    mkprof(1, ANX_F_PATH, "/x", 0, 0, 0);
+    assert(!apply(loop, 0));
+    plines = 0;
+    for (int i = 0; i < 5000; i++) {
+        mkprof(1, ANX_F_PATH, i & 1 ? "/y" : "/z", 0, 0, 0);
+        assert(!apply(loop, 0));
+    }
+    if (plines > 3 * ANX_SAY) fprintf(stderr, "%d lines\n", plines);
+    assert(plines && plines <= 3 * ANX_SAY);
+    exits(loop);
+    mkprof(1, ANX_F_PATH, "/last", 0, 0, 0);
+    struct proc *l = mkproc("last", 0);
+    assert(!apply(l, 0));
+    exits(l);
+    assert(anx_users_total <= before + sizeof(struct anx_prof) + ANX_PROFILE_MAX);
 }
 
 static void test_missing_files(void) {
@@ -651,6 +688,7 @@ int main(void) {
     test_reinit();
     test_reinit_during_load();
     test_missing_files();
+    test_user_limits();
     test_binding();
     test_temp_files();
     test_fork();
@@ -664,7 +702,7 @@ int main(void) {
     while (anx_P.spare) { struct anx_proc *e = anx_P.spare; anx_P.spare = e->next; anx_mem_free(e, sizeof *e); }
     lck_mtx_lock(anx_Pl), anx_prof_drop(&anx_P, anx_last), lck_mtx_unlock(anx_Pl);
     if (nmem || anx_P.count) fprintf(stderr, "%d allocations, %d processes left\n", nmem, anx_P.count);
-    assert(!nmem && !anx_P.count);
+    assert(!nmem && !anx_P.count && !anx_users_total);
     puts("kext_test: ok");
     return 0;
 }
