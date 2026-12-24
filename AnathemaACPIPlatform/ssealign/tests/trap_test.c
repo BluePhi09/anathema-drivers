@@ -18,7 +18,7 @@ enum { R = 1, W = 2, PG = 4096 };
 #define STACK 0x7ff7b0000000ull
 #define LIST 0x300000000ull
 #define ARRAY 0x400000000ull     /* readable without an end, the same page again and again, while `endless` */
-static struct page { uint64_t at; int prot; uint8_t b[PG]; } mem[] = {
+static struct page { uint64_t at; int prot; uint8_t b[PG] __attribute__((aligned(16))); } mem[] = {   /* aligned like a real page: the checks read doubles out of it */
 #define P(a, p) {.at = a, .prot = p}
 	P(CODE, R), P(HEAP, R | W), P(HEAP + PG, R | W), P(HEAP + 2 * PG, R), P(HEAP + 4 * PG, R | W), P(STACK, R | W), P(STACK + PG, R | W), P(LIST, R), P(ARRAY, R),
 };
