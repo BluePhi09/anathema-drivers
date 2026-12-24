@@ -360,6 +360,30 @@ w_pg(struct amdgpu_ip_block *b, enum amd_powergating_state s)
 	return (leave(b, "pg", enter(b, "pg")->set_powergating_state(b, s)));
 }
 
+static void
+no_hdp_flush(struct amdgpu_device *adev, struct amdgpu_ring *ring)
+{
+}
+
+/* Linux 6.14 puts the HDP flush registers at 0x7f000 of the register BAR. On NBIO 7.11 that address is VPE's, which may be power
+ * gated, says AMD's fix (79af0604eb80), which moves them to 0x44000; on the 860M every gmc boot read ones from it. Linux also no
+ * longer flushes on an APU, where the CPU reaches VRAM without HDP (1d9bff4cf8c5). Same here. */
+static void
+fix_hdp(struct amdgpu_device *adev)
+{
+	static struct amdgpu_hdp_funcs hdp;
+
+	if (IP_VERSION_MAJ(amdgpu_ip_version(adev, NBIO_HWIP, 0)) != 7 || IP_VERSION_MIN(amdgpu_ip_version(adev, NBIO_HWIP, 0)) != 11 ||
+	    !(adev->flags & AMD_IS_APU) || adev->hdp.funcs == NULL || adev->rmmio_remap.reg_offset != 0x7f000)
+		return;
+	adev->rmmio_remap.reg_offset = 0x44000;
+	adev->rmmio_remap.bus_addr = adev->rmmio_base + 0x44000;
+	hdp = *adev->hdp.funcs;
+	hdp.flush_hdp = no_hdp_flush;
+	adev->hdp.funcs = &hdp;
+	printf("AnathemaRadeon: HDP flush registers moved from 0x7f000 to 0x44000, no flushes on an APU\n");
+}
+
 /* at the stage gate: after discovery and every early_init, before the first sw_init. has_gfx, has_sdma: in the stage's mask */
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 int
@@ -369,6 +393,7 @@ xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma)
 	char arg[4];
 	int i;
 
+	fix_hdp(adev);
 	if (!has_gfx && adev->firmware.fw_size == 0) {
 		adev->firmware.fw_size = PAGE_SIZE;
 		printf("AnathemaRadeon: no firmware in this stage: a one-page firmware buffer instead of none\n");
