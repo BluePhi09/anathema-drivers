@@ -13,4 +13,6 @@ struct nvc_accel_conn;
 IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch,
                    uint64_t *state);
 void scan_twin_gone(const void *task);              // a GPU connection of the task closes: its twins go
+// AGPU_TWIN_BUSY / IDLE of the GPU user client: seq is the command buffer's submission number (not 0)
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start);
 #endif

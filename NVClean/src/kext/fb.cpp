@@ -790,6 +790,10 @@ IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *
         if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
         return kIOReturnSuccess;
     }
+    if (s && name && name->isEqualTo("AnathemaFBSurfaceBusy")) {        // the accelerator, before it shows a frame (as AnathemaFB)
+        if (!p1 || !p2) return kIOReturnBadArgument;
+        return scan_surface_busy(s->pipe, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
+    }
     return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 

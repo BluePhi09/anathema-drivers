@@ -22,4 +22,5 @@ bool scan_home(ScanPipe *p);
 bool scan_begun(ScanPipe *p);                       // a picture that is not just black has been shown: the login screen
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
+bool scan_surface_busy(ScanPipe *p, uint32_t sid, uint64_t *mark);     // "AnathemaFBSurfaceBusy" (AnaBusyMarks.h; scantwin.h, scan_busy)
 #endif

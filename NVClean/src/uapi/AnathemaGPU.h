@@ -28,8 +28,16 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 4                        /* additions only: selectors, parameters, feature bits, struct tails.
-                                                   1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP. 1.3: SURFACE_TWIN */
+#define AGPU_ABI_MINOR 5                        /* additions only: selectors, parameters, feature bits, struct tails */
+/* What each number brought, for good: a line is only ever added at the end, with the next number, and never changed or used again (1.4 once
+ * meant two things in two builds, and the marks of the one were refused by the other). So user space asks for "this number or higher".
+ * tools/abicheck.sh compares this list, line by line, with tools/abinumbers.txt and with the copy in metal/runtime/agpu.h.
+ * 1.1 AGPU_SURFACE_WRITE_FENCE=0x4a
+ * 1.2 AGPU_FEATURE_VRAM_MAP=0x80000
+ * 1.3 AGPU_SURFACE_TWIN=0x4b AGPU_TWIN_QUERY=0 AGPU_TWIN_SET=1 AGPU_TWIN_CLEAR=2
+ * 1.4 AGPU_TWIN_BUSY=3 AGPU_TWIN_IDLE=4
+ * 1.5 AGPU_METAL_OFF=0x4c AGPU_METAL_NO_DEVICE=0 AGPU_METAL_NO_ANSWER=1
+ */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
 /* ---- selectors (IOConnectCallMethod) -----------------------------------------------------------------------------
@@ -65,7 +73,7 @@ enum agpu_selector {
     AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
     AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
     AGPU_SURFACE_TWIN      = 0x4b, /* 1.3: struct in: agpu_surface_twin  out: AGPU_TWIN_* */
-    AGPU_METAL_OFF         = 0x4c, /* 1.4: in: AGPU_METAL_*  out: 1 when this call did it. WindowServer only: Metal and the
+    AGPU_METAL_OFF         = 0x4c, /* 1.5: in: AGPU_METAL_*  out: 1 when this call did it. WindowServer only: Metal and the
                                       display pipes go off for this start, the desktop is drawn without the card */
     AGPU_SELECTOR_LIMIT    = 0x80
 };
@@ -271,6 +279,13 @@ struct agpu_surface_write_fence {
 #define AGPU_TWIN_QUERY 0u
 #define AGPU_TWIN_SET   1u                      /* va, size, pitch; replaces an earlier twin */
 #define AGPU_TWIN_CLEAR 2u                      /* the pages hold the picture again */
+/* 1.4. BUSY / IDLE (va: the command buffer's submission number, not 0, rising; size, pitch 0): the display server's GPU
+ * starts / has finished a command buffer that draws into the surface, which it reported "scheduled" at submission. The
+ * display pipe holds a frame of the surface back (at most 250 ms) until every mark submitted before the frame is gone.
+ * At most 64 marks: BUSY answers kIOReturnNoResources when they are taken, or when no display pipe runs (then wait for
+ * the GPU before "scheduled"). A mark older than 1 s, or a new display server, is gone. Works with or without a twin. */
+#define AGPU_TWIN_BUSY  3u
+#define AGPU_TWIN_IDLE  4u
 #define AGPU_TWIN_SHOWN  0x1u                   /* out: the display showed this surface lately and can show a twin */
 #define AGPU_TWIN_IS_SET 0x2u                   /* out: it has a twin */
 struct agpu_surface_twin {

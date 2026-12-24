@@ -197,6 +197,8 @@ uint64_t mk_now_ns(void) { return now(); }
 // the display pipe is not part of this check
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
+static int busyAsked;
+extern "C++" IOReturn scan_busy(const void *, uint32_t, uint64_t, bool) { busyAsked++; return kIOReturnNotPrivileged; }
 static bool desktopCard;                // the card draws the desktop
 static bool desktopTaken;               // ... and it was taken back
 extern "C" int mk_desktop_offered(void) { return desktopCard && !desktopTaken; }
@@ -884,6 +886,22 @@ static bool heldTooLong(const char *what)
     const double ms = (double)longestHold.exchange(0) / 1e6;
     if (ms > 8) printf("  %s: a lock was held for %.1f ms of processor time\n", what, ms);
     return ms > 8;         // under 3 on a quiet machine, 19 to 56 without the steps
+}
+// the busy marks (1.4) reach the display pipe, which alone says who may set them; the next number is unknown
+static void busyMarks(int)
+{
+    program = (task_t)2;
+    const unsigned c = openVm();
+    agpu_surface_twin t = {};
+    uint64_t state = 0;
+    uint32_t n = 1;
+    t.surface_id = 1; t.va = 7;
+    const int before = busyAsked;
+    for (t.op = AGPU_TWIN_BUSY; t.op <= AGPU_TWIN_IDLE; t.op++)
+        CHECK(IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr) == kIOReturnNotPrivileged);
+    CHECK(busyAsked == before + 2);
+    CHECK(IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr) == kIOReturnBadArgument);
+    CHECK(busyAsked == before + 2 && !IOServiceClose(c));
 }
 // a chain of 6,000 objects with 64 transfers from each to the next: one signal, then the end of the program
 static void longChain(int)
@@ -1646,7 +1664,7 @@ int main(int argc, char **argv)
     int maps_ = inChild(mappings, 0);
     int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
-        { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
+        { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 

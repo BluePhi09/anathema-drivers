@@ -78,7 +78,7 @@ static std::atomic<bool> over;
 static void *asks(void *task)
 {
     uint64_t state;
-    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); }
+    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); scan_busy(task, 7, 5, true); scan_busy(task, 7, 5, false); }
     return nullptr;
 }
 
@@ -95,6 +95,24 @@ int main()
     CHECK(test_tasks == 1);
     CHECK(scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnSuccess);
     CHECK(scan_twin(other, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnNotPrivileged);
+
+    /* the server's busy marks: nobody else's, none without a pipe, gone with the server, and a frame waits only for work before it */
+    CHECK(scan_busy(server, 7, 1, true) == kIOReturnNoResources && scan_busy(server, 7, 1, false) == kIOReturnSuccess);
+    {
+        ScanPipe *b = scan_create(lit, 64, 16, 256);
+        uint64_t mark = 0;
+        CHECK(scan_busy(other, 7, 1, true) == kIOReturnNotPrivileged && scan_busy(server, 7, 0, true) == kIOReturnBadArgument);
+        CHECK(!scan_surface_busy(b, 7, &mark) && !mark);
+        CHECK(scan_busy(server, 7, 1, true) == kIOReturnSuccess && scan_surface_busy(b, 7, &mark) && mark == 1);
+        CHECK(scan_busy(server, 7, 2, true) == kIOReturnSuccess && !scan_surface_busy(b, 8, &(mark = 0)));
+        CHECK(scan_busy(server, 7, 1, false) == kIOReturnSuccess && !scan_surface_busy(b, 7, &(mark = 1)));
+        CHECK(scan_surface_busy(b, 7, &(mark = 0)) && mark == 2);
+        for (uint32_t i = 0; i < 63; i++) CHECK(scan_busy(server, 9, i + 3, true) == kIOReturnSuccess);
+        CHECK(scan_busy(server, 9, 99, true) == kIOReturnNoResources);      // 64 are taken
+        scan_server(server);
+        CHECK(!scan_surface_busy(b, 7, &(mark = 0)) && !scan_surface_busy(b, 9, &(mark = 0)));
+        scan_destroy(b);
+    }
 
     pthread_t t[2];
     for (pthread_t &x : t) pthread_create(&x, nullptr, asks, server);

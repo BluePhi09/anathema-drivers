@@ -56,6 +56,7 @@ make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/acc
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
 "$W/out/nvos/gputestcheck"
 "$HERE/tools/clientcheck/run.sh" "$W"
+bash "$HERE/tools/abicheck.sh"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
 FAMILY=ampere "$W/out/clientcheck/clientcheck"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }

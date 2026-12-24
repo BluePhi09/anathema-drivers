@@ -1154,7 +1154,8 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
 {
     *state = 0;
-    if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
+    if (!t->surface_id || t->op > AGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
+    if (t->op == AGPU_TWIN_BUSY || t->op == AGPU_TWIN_IDLE) return scan_busy(task, t->surface_id, t->va, t->op == AGPU_TWIN_BUSY);
     if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
     // Every open and close of any program needs clientsLock, and a connection's own lock can be held for long (VM_BIND, a channel's
     // end): so never wait for the second with the first in hand. One connection after the other, from the newest to the oldest

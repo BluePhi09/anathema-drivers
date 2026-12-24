@@ -16,6 +16,7 @@
 #include "cardcopy.h"
 #include "surffence.h"
 #include "bootpic.h"
+#include "../../../AnathemaFB/AnaBusyMarks.h"
 
 // At 60 Hz three frames. A writer that has not finished by then is not waited for again for a while (sfr_penalize), so
 // one that never signals cannot stop the desktop.
@@ -57,6 +58,7 @@ struct ScanPipe {
     uint64_t heldSince, held;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
+    AnaBusyMarks busy;                  // the server's command buffers that still draw into surfaces (AGPU_TWIN_BUSY)
 };
 
 // Calls about twins come from the GPU's connections, which know nothing of the framebuffer's life: they hold pipeLock from
@@ -417,6 +419,11 @@ void scan_server(const void *server)
     IOLockLock(pipeLock);
     task_t old = theServer;
     theServer = task;
+    if (ScanPipe *p = thePipe) {
+        IOLockLock(p->lock);
+        p->busy.reset();                                // a new server: the old one's marks mean nothing
+        IOLockUnlock(p->lock);
+    }
     IOLockUnlock(pipeLock);
     if (old) task_deallocate(old);
 }
@@ -468,4 +475,36 @@ void scan_twin_gone(const void *task)
     }
     if (card) card_twin_clear(card, task, 0);
     IOLockUnlock(pipeLock);
+}
+
+// AGPU_TWIN_BUSY / IDLE: the display server reports a command buffer "scheduled" at submission and marks the surfaces it draws
+// into with its submission number until it is done. The accelerator holds a frame of a marked surface back (it asks the
+// framebuffer: "AnathemaFBSurfaceBusy"). A mark older than 1 s (a lost IDLE) is gone.
+static const uint64_t kBusyStaleNs = 1000000000ULL;
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
+{
+    if (!pipeLock) return kIOReturnNotPrivileged;       // no server known either
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(pipeLock);
+    ScanPipe *p = thePipe;
+    if (!task || task != theServer) rc = kIOReturnNotPrivileged;
+    else if (!seq) rc = kIOReturnBadArgument;
+    else if (!p) rc = start ? kIOReturnNoResources : kIOReturnSuccess;     // nobody would hold the frame: the caller waits for the card
+    else {
+        IOLockLock(p->lock);
+        if (!start) p->busy.remove(sid, seq);
+        else if (!p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) rc = kIOReturnNoResources;
+        IOLockUnlock(p->lock);
+    }
+    IOLockUnlock(pipeLock);
+    return rc;
+}
+
+bool scan_surface_busy(ScanPipe *p, uint32_t sid, uint64_t *mark)
+{
+    if (!p) return false;
+    IOLockLock(p->lock);
+    const bool b = p->busy.busy(sid, mark, mk_now_ns(), kBusyStaleNs);
+    IOLockUnlock(p->lock);
+    return b;
 }
