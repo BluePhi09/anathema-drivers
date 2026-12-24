@@ -763,14 +763,15 @@ void persist_result(const char *r)
 }
 
 // ---- which program is this (strikes.h) ---------------------------------------------------------------------------------
-extern "C" const uint8_t *cs_get_cdhash(struct proc *p);
-extern "C" vnode_t proc_getexecutablevnode(struct proc *p);         // with an iocount
+extern "C" const uint8_t *cs_get_cdhash(proc_t p);
+extern "C" vnode_t proc_getexecutablevnode(proc_t p);         // with an iocount
 
 void program_id(uint8_t id[20])
 {
     bzero(id, 20);
-    if (const uint8_t *h = cs_get_cdhash(current_proc())) { memcpy(id, h, 20); return; }
-    if (vnode_t v = proc_getexecutablevnode(current_proc())) {      // no signature: the file
+    proc_t const p = proc_self();
+    if (const uint8_t *h = cs_get_cdhash(p)) { memcpy(id, h, 20); proc_rele(p); return; }
+    if (vnode_t v = proc_getexecutablevnode(p)) {      // no signature: the file
         struct vnode_attr a;
         VATTR_INIT(&a);
         VATTR_WANTED(&a, va_fsid); VATTR_WANTED(&a, va_fileid);
@@ -780,6 +781,7 @@ void program_id(uint8_t id[20])
         vnode_put(v);
     }
     id[19] = 1;
+    proc_rele(p);
 }
 
 // ---- nvclean.accel: whether the desktop may be drawn on the card (accelstate.h) ---------------------------------------
