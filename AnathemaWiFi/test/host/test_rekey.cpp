@@ -36,6 +36,7 @@ struct Sending {
 	bool key = true, busy = false, stuck = false, refuseKey = false, load = true, orphans = false;   /* orphans: the key went while the card kept frames */
 	std::function<bool(bool last)> lose = [](bool) { return false; };       /* is this report lost? last: nothing waits behind it */
 	unsigned slow = 0, per = 7; uint64_t slowAt = 0;        /* PER frames every SLOW ms */
+	uint64_t scanEnds = 0, keyAt = 0;               /* a scan that is on, and a key message that comes meanwhile */
 	uint32_t at = 0; bool atOk = false;             /* where the card is, when no report told the driver */
 	unsigned long lost = 0, nulls = 0, thrown = 0;
 	unsigned long offered = 0, taken = 0, clear = 0, keyless = 0, eapol = 0;
@@ -139,6 +140,10 @@ struct Sending {
 	{
 		if (busy) return;
 		busy = true;
+#ifndef OLD_DRIVER
+		if (keyAt && nowMs() >= keyAt) { keyAt = 0; b->events |= EV_EAPOL; }
+		if (scanEnds && nowMs() >= scanEnds) { scanEnds = 0; b->events |= EV_SCAN_DONE; }
+#endif
 		offer(30);
 		if (b->cmdWaiting && !b->fwDead) {
 			const uint8_t *c = b->cmdBuf.va + (size_t)((b->cmdWrite - 1) & (b->cmdQueueSize - 1)) * kCmdBufSize;
@@ -155,6 +160,7 @@ struct Sending {
 			orphans |= !key && stuck;
 			orphans |= !key && waiting();
 			struct { uint8_t h[4]; uint16_t sta, n, tid, queue, before, after; } fl = { { c[0], c[1], c[2], c[3] }, 0, 1, 8 };
+			if (id == WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC)) scanEnds = nowMs();
 			bool flush = (id & 0xff) == TXPATH_FLUSH;
 			if (flush) {
 				Q q = queues()[0];
@@ -300,6 +306,16 @@ int main()
 			for (int i = 0; i < 11000; i++) IOSleep(1);
 			s.b->periodic();
 			T(s.b->fwDead, "a card that stands still goes on");
+		}
+#endif
+#ifndef OLD_DRIVER
+		for (int up = 0; up < 2; up++) {        /* message 1 comes early in a scan of four seconds */
+			Sending s(card);
+			if (!up) s.b->keysSet = false;
+			uint64_t t = nowMs(); s.scanEnds = t + 4000; s.keyAt = t + 300; s.b->scanning = true;
+			int r = s.b->finishScan(t); t = nowMs() - t;
+			T(!r && (up ? t < 400 : t >= 4000), "a key message during a scan: the scan ends after %llu ms (%d), up %d", (unsigned long long)t, r, up);
+			T(s.b->events & EV_EAPOL, "the key message is forgotten");
 		}
 #endif
 		{       /* the firmware is gone, macOS goes on sending */
