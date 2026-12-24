@@ -224,7 +224,7 @@ bool card_copy_dead(const CardCopy *c) { return !c || c->dead; }
 // be interrupted holds them up for as long as the card lets it (nvc_accel_limit_ms), several programs' draws one after the other the first
 // time. A late copy costs nothing more: WindowServer's next picture waits behind the same draw. To give up is for good, and the processor needs
 // about ten times as long for each picture (2026-12-24: 200 ms were too few, three programs with draws of 0.6 s did it).
-static uint64_t limitNs(void) { return 3000000ull * nvc_accel_limit_ms(); }
+uint64_t card_copy_limit_ns(void) { return 3000000ull * nvc_accel_limit_ms(); }
 
 static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t lit, bool *twin)
 {
@@ -255,7 +255,7 @@ static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64
     int e = asked ? AGPU_EINVAL : nvc_accel_chan_push(c->chan, &push, 1, &seq);
     while (!e && nvc_accel_chan_completed(c->chan) < seq) {
         if (nvc_accel_chan_error(c->chan)) e = AGPU_ENODEV;
-        else if (mk_now_ns() - now > limitNs()) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }
+        else if (mk_now_ns() - now > card_copy_limit_ns()) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }
         else IOSleep(0), IODelay(20);
     }
     if (e) { mk_log("card copy: failed (%d): from here the processor copies the frames", e); c->dead = true; }

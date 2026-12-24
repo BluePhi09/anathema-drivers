@@ -363,8 +363,10 @@ bool scan_begun(ScanPipe *p)
 bool scan_home(ScanPipe *p)
 {
     if (!p) return true;
+    // Longer than the two copies the thread may have under way: a copy that waits behind a program's draw is no dead card, and the PC is
+    // restarted when this fails (fb.cpp, cardLost).
     uint64_t until;
-    clock_interval_to_deadline(3000, 1000000, &until);
+    clock_interval_to_deadline((uint32_t)(2 * card_copy_limit_ns() / 1000000) + 1000, 1000000, &until);
     IOLockLock(p->lock);
     p->goHome = true;
     IOLockWakeup(p->lock, &p->q, false);

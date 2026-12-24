@@ -48,7 +48,9 @@ static uint8_t *cardTo;                 // set: it does copy, into this surface 
 static uint64_t cardSecond;
 static int flips, pictureOver, shownSecond;
 static bool flipRefused;
-bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; memcpy(cardTo + to, md->bytes, md->length); return true; }
+static std::atomic<int> copyMs, copying;     // how long a copy waits behind other programs' draws
+uint64_t card_copy_limit_ns(void) { return 3000000000ull; }
+bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; if (copyMs) { copying = 1; usleep(copyMs * 1000); } memcpy(cardTo + to, md->bytes, md->length); return true; }
 void picture_over(void) { pictureOver++; }
 int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
 void card_twin_clear(CardCopy *c, const void *, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); }
@@ -189,6 +191,25 @@ int main()
         scan_destroy(p);
     }
     CHECK(scan_home(nullptr));
+
+    /* a copy that is still waiting behind a program's long draw is no dead card: the way back waits for it */
+    {
+        p = scan_create(two, 128, 128, 512);
+        copyMs = 3100;
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->length = sizeof two[0];
+        md->bytes = (uint8_t *)malloc(md->length);
+        memset(md->bytes, 0x80, md->length);
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+        copying = 0;
+        CHECK(scan_show(p, &f) == kIOReturnSuccess);
+        while (!copying) usleep(100);
+        CHECK(scan_home(p) && !shownSecond);
+        copyMs = 0;
+        scan_destroy(p);
+        md->release();
+    }
     if (!fails) puts("pipecheck: ok");
     return fails != 0;
 }
