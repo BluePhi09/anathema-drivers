@@ -793,6 +793,10 @@ bool idProbe(IDisp *d)
 		if (sel != 4 && sel != 5)
 			for (int p = 0; p < 5; p++)
 				if (p != d->ddi && rd(d, PORT_CLK_SEL + 4 * p) == CLK_WRPLL1) d->wrpll = 1;
+	} else {                                       // idReadSink looks for the monitor with this size
+		uint32_t to = T(d);
+		d->fwMode.hActive = (uint16_t)((rd(d, HTOTAL + to) & 0x1fff) + 1);
+		d->fwMode.vActive = (uint16_t)((rd(d, VTOTAL + to) & 0x1fff) + 1);
 	}
 	return true;
 }
@@ -807,7 +811,8 @@ bool idReadSink(IDisp *d)
 		// the usual wiring is B on 5, C on 4, D on 6. A board may differ: then any pin, best the monitor whose own size
 		// is on screen
 		static const uint8_t usual[3] = {5, 4, 6};
-		uint32_t pin = d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
+		// (Gen9: always so, Cannon Point numbers the pins differently)
+		uint32_t pin = d->gen == kIDHaswell && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
 		if (!pin || !edidOn(d, pin)) {
 			IDSink first = IDSink{};
 			uint32_t firstPin = 0;

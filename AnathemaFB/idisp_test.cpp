@@ -74,6 +74,8 @@ struct Sim {
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
+	uint32_t otherPin = 0;                 // a second monitor, 1024x768
+	uint8_t other[128];
 
 	uint32_t get(uint32_t a) { auto i = r.find(a); return i == r.end() ? 0 : i->second; }
 	uint32_t mode() { return (get(0x60400) >> 24) & 7; }
@@ -109,8 +111,8 @@ struct Sim {
 		case 0x70040: return (uint32_t)frames;
 		case 0x70048: return (uint32_t)(us - (frames - (uint32_t)frames) * 1e6 / (hz() > 0 ? hz() : 60));
 		case 0xC4000: return 1u << 21;
-		case 0xC5108: return edidPin && get(0xC5100) == edidPin && ((get(0xC5104) >> 1) & 0x7f) == 0x50 ? 1u << 11 : 1u << 10;
-		case 0xC510C: { uint32_t v; memcpy(&v, kEdid + edidAt % 128, 4); edidAt += 4; return v; }
+		case 0xC5108: return get(0xC5100) && (get(0xC5100) == edidPin || get(0xC5100) == otherPin) && ((get(0xC5104) >> 1) & 0x7f) == 0x50 ? 1u << 11 : 1u << 10;
+		case 0xC510C: { uint32_t v; memcpy(&v, (get(0xC5100) == otherPin ? other : kEdid) + edidAt % 128, 4); edidAt += 4; return v; }
 		}
 		return get(a);
 	}
@@ -490,6 +492,18 @@ static void testGen9()
 	d.gen = kIDGen9;
 	IDState st = d.cur;
 	CHECK(!idCanSetModes(&d) && !idSetMode(&d, &st), "Gen9 would set a mode");
+	// two monitors, and newer PCHs number the pins differently: the one whose size is on screen, not the one on Haswell's pin
+	memcpy(s.other, kEdid, 128);
+	static const uint8_t t1024[8] = {0x64, 0x19, 0x00, 0x40, 0x41, 0x00, 0x26, 0x30};
+	memcpy(s.other + 54, t1024, 8);
+	s.other[127] = 0;
+	uint8_t sum = 0;
+	for (int i = 0; i < 127; i++) sum = (uint8_t)(sum + s.other[i]);
+	s.other[127] = (uint8_t)-sum;
+	s.edidPin = 5; s.otherPin = 4;
+	CHECK(idProbe(&d) && idReadSink(&d) && !memcmp(d.sink.edid, s.other, 128), "the wrong monitor's EDID");
+	s.edidPin = 1; s.otherPin = 0;                 // no such monitor: any that answers
+	CHECK(idReadSink(&d) && !memcmp(d.sink.edid, kEdid, 128), "no EDID");
 }
 
 int main()
