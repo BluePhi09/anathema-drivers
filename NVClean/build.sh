@@ -41,13 +41,22 @@ cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
 	"$HERE/src/kext/gpusync.cpp"
 "$W/synccheck"
+cc -std=gnu11 -O1 -Wall -o "$W/semacheck" "$HERE/tools/semacheck.c" -lpthread
+"$W/semacheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-multichar -o "$W/scancheck" "$HERE/tools/scancheck.cpp"
 "$W/scancheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/accelstatecheck" "$HERE/tools/accelstatecheck.cpp"
+"$W/accelstatecheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/strikescheck" "$HERE/tools/strikescheck.cpp"
+"$W/strikescheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpiccheck.cpp"
+"$W/bootpiccheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
 "$W/out/nvos/gputestcheck"
 "$HERE/tools/clientcheck/run.sh" "$W"
+bash "$HERE/tools/abicheck.sh"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
 FAMILY=ampere "$W/out/clientcheck/clientcheck"
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found at $KEXTLD (set ANATHEMA_KEXTLD)" >&2; exit 1; }
@@ -73,7 +82,7 @@ cmp -s "$HERE/../AnathemaAccel/AnaScanout.h" "$HERE/../AnathemaFB/AnaScanout.h" 
 BID=$(cd "$HERE" && find src build build.sh ../AnathemaAccel/AnaScanout.h -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
 F+=("-DNVC_BUILD_ID=\"$BID\"")
 # the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
-for f in mk persist panic gpu fb gpusync gpulimit surffence scanpipe cardcopy gpuclient; do
+for f in mk persist panic bootpic gpu fb gpusync gpulimit surffence scanpipe cardcopy gpuclient; do
 	case $f in gpusync | gpulimit | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
 	clang++ "${F[@]}" -Wframe-larger-than=$FL -Werror=frame-larger-than= -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering \
 		-c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
@@ -98,7 +107,7 @@ cp "$O/NVClean" "$B/Contents/MacOS/"
 
 # ---- checks ----------------------------------------------------------------------------------------------------------
 # no build paths, user or host names in the binary
-LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|$(id -un)|$(hostname)" | head -5 || true)
+LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|$(id -un)|$(uname -n)" | head -5 || true)
 [ -z "$LEAK" ] || { echo "build paths or names in the binary:" >&2; echo "$LEAK" >&2; exit 1; }
 if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 	# nothing of NVIDIA's firmware may be in it: no embedded image (the names in the table are only the pins')

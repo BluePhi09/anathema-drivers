@@ -684,6 +684,7 @@ int mk_screen_hold(void)
     if (!first) return 0;
     mk_trace_pin("boot screen: drawing stopped");
     IOSleep(20);        // writes still in other CPUs' write-combining buffers
+    picture_keep();
     return 0;
 }
 
@@ -745,9 +746,12 @@ void screen_move(const PE_Video *v)
 bool screen_is_open(void) { return screenOpened; }
 
 
+static uint32_t startLimit = 100;
+void mk_start_limit(uint32_t seconds) { startLimit = seconds; }
+
 uint32_t mk_start_limit_s(void)
 {
-    uint64_t s = mk_boot_arg("nvc_timeout", 100);
+    uint64_t s = mk_boot_arg("nvc_timeout", startLimit);
     return s < 10 ? 10 : s > 3600 ? 3600 : (uint32_t)s;
 }
 
@@ -760,8 +764,11 @@ void screen_start_pending(bool on)
     IOLockUnlock(screenLock);
 }
 
+static volatile bool screenWanted;     // WindowServer, or another program, has asked for the framebuffer
+bool screen_wanted(void) { return screenWanted; }
+
 // With screenLock held: waits until the start is over; is it? It ends by itself: once drawing is stopped, by its time limit.
-// Before that it waits for the Data volume, at most 30 s, and sets the resource manager up. The two limits here only back that up.
+// Before that it waits for the Data volume, at most 30 s once someone waits here, and sets the resource manager up. The two limits here only back that up.
 static bool screenWaitStart(uint64_t t0)
 {
     uint64_t deadline;
@@ -781,6 +788,7 @@ void screen_client_wait(void)
     if (!screenLock) return;
     uint64_t t0 = mk_now_ns();
     IOLockLock(screenLock);
+    screenWanted = true;
     bool waits = screenPending && !screenOpened, over = true;
     if (waits) {
         IOLockUnlock(screenLock);

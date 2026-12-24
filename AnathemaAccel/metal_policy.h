@@ -16,6 +16,8 @@
 #define kAnaGPU3DKey "AnathemaGPU3D"
 // on the PCI device of a GPU without outputs whose driver runs it for GPU work only (NVClean's NVCleanRender)
 #define kAnaRenderKey "AnathemaRender"
+// on the PCI device of a card whose framebuffer shows the pipes' pictures: the pipes are on by default too (NVClean)
+#define kAnaPipesKey "AnathemaPipes"
 
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on

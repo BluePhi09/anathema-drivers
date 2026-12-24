@@ -21,6 +21,7 @@
 // goes to another blob only after the kernel has seen that no such reference exists ("what a client may keep", below).
 #include "virtio_gpu.h"
 #include "AnathemaVirtGPU.h"
+#include "../shared/screen_rights.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
@@ -1287,7 +1288,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint64_t connId;                 // this connection's id (VGPU::nextConn)
 	uint32_t active;                 // calls in progress
 	volatile bool closing;
-	bool consoleUser;                // the task is the console user's: it may take a display output (direct scanout)
+	bool mayShow;                    // WindowServer or root: may take a display output (direct scanout)
 	int32_t scanOutput;              // the output showing one of this connection's blobs (-1: none)
 	uint32_t scanHandle;             // which blob
 
@@ -1348,7 +1349,7 @@ IOReturn AnathemaVirtGPU::newUserClient(task_t owningTask, void *securityID, UIn
 	if (type != 0) return kIOReturnBadArgument;
 	// Whoever opens this sends command streams that the host's renderer (virglrenderer) parses: the guest-to-host
 	// boundary. Only root, WindowServer's user (_windowserver, 88) and the console user's tasks may: system daemons
-	// running as other users, and users who are not at the screen, get nothing.
+	// running as other users get nothing.
 	uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) {
 		static int said;
@@ -1378,8 +1379,8 @@ bool AnathemaVirtGPUUserClient::initWithTask(task_t owningTask, void *securityID
 	setProperty("IOUserClientDefaultLocking", false);
 	task = owningTask;
 	if (task) task_reference(task);    // its map is looked at when host blob mappings go (mappingPrivate)
-	// the screen is the console user's: only their tasks may put a blob on it (as only they can show windows)
-	consoleUser = owningTask && clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+	// the screen is WindowServer's, not the console user's programs'
+	mayShow = anaScreenUid(kauth_cred_getuid(kauth_cred_get()));
 	scanOutput = -1;
 	lock = IOLockAlloc();
 	return lock != nullptr;
@@ -2311,7 +2312,7 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 	}
 	ResEntry *e = resGet(s->handle);
 	uint64_t row = (uint64_t)s->width * 4;
-	if (!consoleUser) rc = kIOReturnNotPrivileged;
+	if (!mayShow) rc = kIOReturnNotPrivileged;
 	else if (!e || s->output >= 16 || s->output >= g->scanouts) rc = kIOReturnBadArgument;
 	else if (s->format != ANVGPU_FORMAT_B8G8R8A8 && s->format != ANVGPU_FORMAT_B8G8R8X8) rc = kIOReturnBadArgument;
 	else if (!s->width || !s->height || s->width > 16384 || s->height > 16384 || s->stride < row || (s->stride & 3) ||

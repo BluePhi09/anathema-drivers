@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "nvos.h"
+#include "sema.h"
 
 NvU64  os_page_size     = 4096;
 NvU64  os_max_page_size = 4096;
@@ -160,9 +161,12 @@ int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const 
 
 void NV_API_CALL out_string(const char *s) { mk_log("%s", s); mk_trace("RM: %.100s", s); }
 void NV_API_CALL os_log_error(const char *fmt, va_list ap) { log_lines(SEV_ERROR, "NVRM error: ", fmt, ap); }
+static volatile int given_up;
+int nvc_card_given_up(void) { return given_up; }
 NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 num, const char *fmt, va_list ap)
 {
     log_lines(SEV_ERROR, "NVRM Xid: ", fmt, ap);
+    if (num == 79) given_up = 1;            /* ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS: RM never asks this card again */
     return NV_OK;
 }
 
@@ -236,44 +240,16 @@ NV_STATUS NV_API_CALL os_acquire_mutex(void *m) { mk_mutex_lock(m); return NV_OK
 NV_STATUS NV_API_CALL os_cond_acquire_mutex(void *m) { return mk_mutex_trylock(m) ? NV_OK : NV_ERR_TIMEOUT_RETRY; }
 void NV_API_CALL os_release_mutex(void *m) { mk_mutex_unlock(m); }
 
-typedef struct { mk_mutex *m; NvS32 count; } os_sema;
 void *NV_API_CALL os_alloc_semaphore(NvU32 initial)
 {
     os_sema *s = mk_alloc(sizeof(*s));
-    if (!s) return NULL;
-    s->m = mk_mutex_alloc();
-    if (!s->m) { mk_free(s, sizeof(*s)); return NULL; }
-    s->count = (NvS32)initial;
+    if (s && !semaInit(s, initial)) { mk_free(s, sizeof(*s)); s = NULL; }
     return s;
 }
 void NV_API_CALL os_free_semaphore(void *p) { os_sema *s = p; if (!s) return; mk_mutex_free(s->m); mk_free(s, sizeof(*s)); }
-NV_STATUS NV_API_CALL os_acquire_semaphore(void *p)
-{
-    os_sema *s = p;
-    mk_mutex_lock(s->m);
-    if (s->count <= 0) mk_trace("semaphore %p: waiting", (void *)s);
-    while (s->count <= 0) mk_mutex_sleep(s->m, s, 0);
-    s->count--;
-    mk_mutex_unlock(s->m);
-    return NV_OK;
-}
-NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *p)
-{
-    os_sema *s = p; NV_STATUS r = NV_ERR_TIMEOUT_RETRY;
-    mk_mutex_lock(s->m);
-    if (s->count > 0) { s->count--; r = NV_OK; }
-    mk_mutex_unlock(s->m);
-    return r;
-}
-NV_STATUS NV_API_CALL os_release_semaphore(void *p)
-{
-    os_sema *s = p;
-    mk_mutex_lock(s->m);
-    s->count++;
-    mk_wakeup(s, 0);
-    mk_mutex_unlock(s->m);
-    return NV_OK;
-}
+NV_STATUS NV_API_CALL os_acquire_semaphore(void *p) { semaTake(p); return NV_OK; }
+NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *p) { return semaTry(p) ? NV_OK : NV_ERR_TIMEOUT_RETRY; }
+NV_STATUS NV_API_CALL os_release_semaphore(void *p) { semaGive(p); return NV_OK; }
 NvBool NV_API_CALL os_semaphore_may_sleep(void) { return mk_can_block() ? NV_TRUE : NV_FALSE; }
 
 void *NV_API_CALL os_alloc_rwlock(void) { return mk_rw_alloc(); }

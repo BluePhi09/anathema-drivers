@@ -400,6 +400,7 @@ int nvc_mock_display_start(nvc_display *out)
         __asm__ volatile("sfence" ::: "memory");
         panic_surf.pitch = pitch; panic_surf.width = w; panic_surf.height = h;
         panic_surf.va = mock_va;
+        mk_picture_on(mock_va, pitch, w, h, NULL);
     }
 
     STEP("mock: mode set");
@@ -539,7 +540,7 @@ int nvc_display_start(nvc_display *out)
     pitch = (best.timings.hVisible * 4 + align - 1) / align * align;
     size = ((NvU64)pitch * best.timings.vVisible + 0xffff) & ~0xffffULL;
     /* nvc_pipeflip: a second surface behind the first, for pictures made while the other is shown */
-    total = mk_boot_arg("nvc_pipeflip", 0) == 1 ? 2 * size : size;
+    total = mk_desktop_offered() && mk_boot_arg("nvc_pipeflip", 1) == 1 ? 2 * size : size;
     mk_memset(&mp, 0, sizeof(mp));
     mp.layout = NvKmsSurfaceMemoryLayoutPitch;
     mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
@@ -581,6 +582,7 @@ int nvc_display_start(nvc_display *out)
         DLOG("display: surface cleared (last word reads 0x%08x)", p[n - 1]);
         panic_surf.pitch = pitch; panic_surf.width = best.timings.hVisible; panic_surf.height = best.timings.vVisible;
         panic_surf.va = kmem_va;
+        mk_picture_on(kmem_va, pitch, panic_surf.width, panic_surf.height, NULL);
     }
 
     mk_memset(&sp, 0, sizeof(sp));
@@ -735,6 +737,7 @@ int nvc_display_flip_pending(void)
 void nvc_display_stop(void)
 {
     panic_surf.va = NULL;
+    mk_picture_off();
     if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
     if (flip_req) { mk_free(flip_req, sizeof(*flip_req)); flip_req = NULL; }

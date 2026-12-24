@@ -7,21 +7,31 @@
 //
 // Boot arguments: nvc=0 turns the driver off (IONDRV keeps the card); nvc_anykernel=1 skips the kernel version check;
 // nvc_force=1 starts the card although the last boots did not finish starting it; nvc_dbg, nvc_kmsdbg, nvc_gsplog,
-// nvc_reg: NVIDIA's logging and registry options. nvc_pipe=1 (with anametal=1) offers the display to the accelerator
-// AnathemaGA, so that WindowServer can draw with Metal and hand over whole frames (scanpipe.cpp); without it nothing
-// about the display differs from a build that does not know the accelerator.
+// nvc_reg: NVIDIA's logging and registry options.
+//
+// The display is offered to the accelerator AnathemaGA, so that WindowServer draws with Metal and hands over whole frames
+// (scanpipe.cpp): by itself on the chips nvc_desktop_by_default names, nvc_accel=0 never, nvc_accel=1 on every chip and whatever
+// the record says (nvc_pipe=1: the same without the record's say, for tests). When it does not work out, accelOff takes it back in the
+// same start: the card or its display did not come up, the Metal layer's gate found no working device, no picture came, or
+// WindowServer ended twice within seconds.
 // SPDX-License-Identifier: MIT
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include "kext.h"
 #include "scanpipe.h"
 #include "surffence.h"
+#include "accelstate.h"
+#include "cardlost.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
+#include "../../../shared/screen_rights.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit. Headers that disagree would
 // put our members over the superclass's: refuse to build, and check the running kernel's again in probe().
@@ -30,6 +40,18 @@ static_assert(sizeof(IOFramebuffer) == 0x1d0, "IOFramebuffer size differs from t
 static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
 
 enum { kBootMode = 1, kNativeMode = 2 };
+static volatile bool desktopOffered;     // offerPipe, until accelOff
+class NVCleanFB;
+static NVCleanFB *theFB;                 // the one whose card is being started, retained until that is over (ranLate)
+static volatile bool lateSeen;           // the card's start ran into its time limit
+static bool cardLeft;                    // it was not started at all
+static bool desktopCard;                 // offerPipe, for the whole start
+int mk_desktop_offered(void) { return desktopOffered; }
+bool nvc_desktop_card(void) { return desktopCard; }
+static IOPCIDevice *desktopPci;         // retained for good: a connection may ask at any time
+extern "C" int nvc_fw_needs_files(int family);
+extern "C" int nvc_fw_preload(int family);
+extern "C" int nvc_desktop_by_default(int family);
 
 struct Mode {
     uint32_t w, h, pitch, refreshMilliHz, pclkKHz;
@@ -48,7 +70,20 @@ class NVCleanFB : public IOFramebuffer {
         IODisplayModeID cur;
         uint8_t edid[512];
         uint32_t edidLen;
-        bool offerPipe;                 // nvc_pipe=1 and anametal=1
+        bool offerPipe;                 // the desktop is to be drawn on the card
+        bool forced;                    // asked for by hand: nvc_accel=1 or nvc_pipe=1
+        volatile UInt32 accelIsOff;     // taken back in this start (accelOff)
+        volatile bool stopped;
+        volatile bool drawnPlain;       // WindowServer draws into the lit surface itself (accelDrawnPlain)
+        uint32_t atOpen[SCAN_POINTS], points[SCAN_POINTS];      // the surface when it opened the display, and later
+        volatile bool accelGood;        // this start's verdict is written
+        int serverPid;                  // the last WindowServer's, and when it opened the display
+        uint64_t serverAt;
+        volatile uint64_t serverHere;   // the same time while it has the display, 0 when it is gone (accelWatch)
+        uint32_t shortLives, pipesAtOpen;
+        uint32_t serversLost;           // WindowServers whose work on the card RM ended, and the last one ended for it
+        int serverEnded;
+        volatile UInt32 restarting;     // cardLost
         bool offered;                   // the accelerator has been asked for (offerCard)
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
@@ -65,6 +100,12 @@ class NVCleanFB : public IOFramebuffer {
     void offerDisplay(const nvc_display &d);
     void offerCard(const char *when);
     void nameAccelerator();
+    static bool recordRead(void *ctx, bool mayStart);
+    void accelOff(const char *why, bool failed);
+    void cardLost(const char *why);
+    uint32_t pipeOpens();
+    void serverOpens();
+    static void accelWatch(void *ctx);
     static const AnaScanoutOps scanoutOps;
     static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
@@ -82,7 +123,10 @@ public:
     void free() override;
 
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
+    static void ranLate();
+    void systemWillShutdown(IOOptionBits spec) override;
     IOReturn enableController() override;
+    void close() override;
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -144,7 +188,7 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     nvc_gpu_desc d;
     uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
     // Turing (TU102..TU117) by device ID; Ampere, Ada and Blackwell are told apart by PMC_BOOT_42 in nvc_check_device
-    // (src/nvos/family.c), which takes only Turing, Ampere GA107 and Blackwell GB20x unless nvc_untested=1
+    // (src/nvos/family.c), which takes only Turing, Ampere GA104 and GA107, and Blackwell GB20x unless nvc_untested=1
     if (device < 0x1e00 || device > 0x2fff) {
         mk_log("10de:%04x is not a Turing or Blackwell GPU: not taking it", device);
         return nullptr;
@@ -208,8 +252,13 @@ bool NVCleanFB::start(IOService *provider)
     b.pclkKHz = (uint32_t)((uint64_t)(b.w + b.hBlank) * (b.h + b.vBlank) * 60 / 1000);
     s->cur = kBootMode;
     // here, before the GPU's service can have clients: their first connection sets the registry up too
-    s->offerPipe = mk_boot_arg("nvc_pipe", 0) && mk_boot_arg("anametal", 0) && sfr_init();
+    const uint64_t accel = mk_boot_arg("nvc_accel", nvc_desktop_by_default(s->desc.family) ? 2 : 0);
+    s->forced = accel == 1 || mk_boot_arg("nvc_pipe", 0) == 1;
+    s->offerPipe = (accel || s->forced) && mk_boot_arg("nvc_accel", 1) && mk_boot_arg("nvc_pipe", 1) && mk_boot_arg("anametal", 1) &&
+                   s->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
+    mk_log("desktop on the card: %s", s->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     persist_init(this);
+    desktopOffered = desktopCard = s->offerPipe;
     if (s->offerPipe) nameAccelerator();
 
     // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
@@ -224,13 +273,16 @@ bool NVCleanFB::start(IOService *provider)
 
     s->gpu = NVCleanGPU::create(pci, &s->desc);
     if (!s->gpu || !s->gpu->attach(pci)) {
+        accelOff("the driver has no service for the card", true);
         screen_start_pending(false);
         mk_log("no GPU service: staying on the boot framebuffer");
         OSSafeReleaseNULL(s->gpu);
         return true;
     }
     retain();       // for gpuUp
-    if (!s->gpu->begin(gpuUp, this)) {
+    if (!theFB) { retain(); theFB = this; }
+    if (!s->gpu->begin(gpuUp, this, recordRead)) {
+        accelOff("the start of the card did not begin", true);
         screen_start_pending(false);
         release();
         mk_log("the GPU start did not begin: staying on the boot framebuffer");
@@ -270,13 +322,18 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     nvc_display d;
+    // The card has not hung: said when the display's part, which can hang as well, is over too. ranLate says the other thing.
+    const auto over = [fb](bool ok) { if (!lateSeen && !cardLeft) persist_accel_card(false, ok || !fb->s->offerPipe); };   // !ok: accelOff writes it
     if (!up) {
+        over(false);
+        fb->accelOff("the card did not start", true);
         screen_start_pending(false);    // nvc_gpu_start put the boot screen back
     } else if (mk_boot_arg("nvc_gsponly", 0)) {
         // the GPU core alone: GSP up and checked, no modesetting core; the boot screen stays
         screen_start_pending(false);
         mk_console("nvclean: nvc_gsponly: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
+        over(true);
     } else if (nvc_display_start(&d) == 0) {
         persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
         // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
@@ -285,21 +342,26 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         fb->displayUp(d);
         fb->offerDisplay(d);
         mk_screen_release();
+        if (!wasOpen) picture_again("with the display lit", false);     // before a waiting open goes on
         screen_start_pending(false);
         mk_breadcrumb("display up");
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
+        over(true);
         nvc_gputest_start();        // nothing without nvc_gputest=1; waits by itself until the desktop is there
         if (uint32_t s = (uint32_t)mk_boot_arg("nvc_pattern", 0)) {
             mk_trace_watch(0);      // the start is over: no progress lines meanwhile
             show_pattern(d, s > 600 ? 600 : s);
         }
     } else {
+        over(false);
+        fb->accelOff("the card's display did not start", true);
         screen_start_pending(false);    // nvc_display_start put the boot screen back
         mk_console("nvclean: the card started but no display could be lit; going on with the firmware's display (its picture may be cleared)");
         persist_result("failed");
     }
+    if (!lateSeen && theFB == fb) { theFB = nullptr; fb->release(); }   // the start is over in time: the timer is off, ranLate can't come any more
     fb->release();
 }
 
@@ -352,17 +414,286 @@ void NVCleanFB::offerCard(const char *when)
     s->offered = true;
     setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
     __sync_synchronize();
+    s->pci->setProperty("AnathemaGPU3D", true);         // metal_policy.h: Metal and the display pipes, without a boot argument
+    s->pci->setProperty("AnathemaPipes", true);
+    s->pci->retain();
+    desktopPci = s->pci;
     s->pci->setProperty("AnathemaHeads", 1ull, 32);
     s->pci->registerService();          // matched again, now with the property
     mk_log("display pipe: offered to the accelerator %s", when);
 }
 
-// Only with nvc_pipe=1: the native mode is lit, frames can be shown from now on.
+// ---- taking it back ----
+
+bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed)
+{
+    // Two may come at once (the watch here, the gate through a connection): whoever sets the mark does the rest
+    static volatile UInt32 marked;
+    if (!OSCompareAndSwap(0, 1, &marked)) return false;
+    if (failed) pci->setProperty("AnathemaMetalOffWhy", failed);
+    __sync_synchronize();
+    // Already marked: AnathemaGA did it and has taken its names away itself. By now they can be back, for programs drawn by the processor
+    if (pci->getProperty("AnathemaMetalOff")) return true;
+    pci->setProperty("AnathemaMetalOff", true);         // AnathemaGA looks at it at every open and at the end of its start
+    pci->setProperty("AnathemaMetal", false);
+    if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+        while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
+            if (!e->metaCast("AnathemaGA")) continue;
+            e->removeProperty("MetalPluginName");
+            e->removeProperty("MetalPluginClassName");
+            e->removeProperty("IOAccelDisplayPipeCapabilities");
+        }
+        it->release();
+    }
+    return true;
+}
+
+IOReturn nvc_metal_off(bool noAnswer, bool *did)
+{
+    if (!desktopPci) return kIOReturnNotAttached;
+    *did = nvc_accel_mark_off(desktopPci, noAnswer ? "the card did not do a small job for the Metal layer" : nullptr);
+    return kIOReturnSuccess;
+}
+
+// failed: it was tried and did not work, which counts against the next start; else it was not tried.
+void NVCleanFB::accelOff(const char *why, bool failed)
+{
+    if (!s->offerPipe || !OSCompareAndSwap(0, 1, &s->accelIsOff)) return;
+    desktopOffered = false;
+    nvc_accel_mark_off(s->pci, failed ? why : nullptr);
+    setProperty("NVCleanAcceleration", why);
+    mk_console("nvclean: the desktop is drawn without the card in this start: %s", why);
+    mk_trace_pin("acceleration off: %s", why);
+    if (failed) picture_line(s->shortLives >= kAccelShortLives ? "The graphics card stopped working. Continuing without it."
+                                                               : "The graphics card didn't start. Continuing without it.", true);
+    if (!s->forced) {
+        if (failed) persist_accel_result(false, why);
+        else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
+    }
+    // a plain desktop is drawn into the first surface: it has to be the one that is shown
+    if (!scan_home(s->pipe)) cardLost("the card's display stopped answering");
+}
+
+// The card is gone from under the desktop. RM refuses it for the rest of this start, and what the display engine shows is out of reach, so
+// that not even a plain desktop could be seen: the picture stands still. The PC starts again, and the next start is a plain one (accelLost).
+void NVCleanFB::cardLost(const char *why)
+{
+    if (!OSCompareAndSwap(0, 1, &s->restarting)) return;
+    if (OSCompareAndSwap(0, 1, &s->accelIsOff)) {
+        desktopOffered = false;
+        nvc_accel_mark_off(s->pci, why);
+        setProperty("NVCleanAcceleration", why);
+    }
+    const int how = (int)mk_boot_arg("anxcardrestart", 1);
+    mk_console("nvclean: %s: %s, the next start draws the desktop without the card", why, how ? "the PC starts again" : "no restart (anxcardrestart=0)");
+    mk_trace_pin_error("the card was lost: %s", why);
+    if (!s->forced) persist_accel_lost(why, scan_begun(s->pipe));
+    if (!how) return;
+    if (mk_thread_start([](void *) { nvc_restart(); }, nullptr)) nvc_restart();
+}
+
+// The time limit of the card's start fired (src/nvos/gpu.c, on a timer's thread); the start itself may never come back. First the
+// marks, which WindowServer finds when it goes on; the record may wait for the disk and gets a thread.
+void mk_start_ran_late(void)
+{
+    if (!theFB || lateSeen) return;
+    lateSeen = true;
+    NVCleanFB::ranLate();
+}
+
+void NVCleanFB::ranLate()
+{
+    if (theFB->s->offerPipe) nvc_accel_mark_off(theFB->s->pci, "the card did not finish starting");
+    mk_thread_start([](void *) {
+        persist_accel_card(true, !theFB->s->offerPipe || theFB->s->forced);
+        theFB->accelOff("the card did not finish starting", true);
+    }, nullptr);
+}
+
+// On NVCleanGPU's start-up thread, before the card is touched. WindowServer waits for the end of the start (newUserClient).
+bool NVCleanFB::recordRead(void *ctx, bool mayStart)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    char why[128] = {}, text[200], id[32];
+    int card = kCardStart;
+    snprintf(id, sizeof(id), "%04x:%04x/%04x:%04x", s->desc.vendor, s->desc.device, s->desc.subvendor, s->desc.subdevice);
+    // before anything else is looked at: a card that hangs in its start is the machine's trouble whoever draws the desktop.
+    // The time limit begins after this and after the firmware files are read, so a slow disk does not use it up.
+    const int use = persist_accel_start(s->offerPipe, s->forced, id, &card, why, sizeof(why));
+    cardLeft = !mayStart;
+    if (card == kCardLeave && !mk_boot_arg("nvc_force", 0)) {
+        cardLeft = true;
+        fb->accelOff(why, false);
+        mk_console("nvclean: the card did not finish starting twice in a row: it is left alone, the firmware's picture stays (nvc_accel=1 tries it again)");
+        return false;
+    }
+    if (card == kCardShort) mk_start_limit(kAccelShortS);
+    if (!s->offerPipe) return true;
+    if (!mk_boot_arg("nvc_mock", 0) && nvc_fw_needs_files(s->desc.family) && !nvc_fw_preload(s->desc.family)) {
+        fb->accelOff("NVIDIA's firmware files are not installed", false);
+        return true;                                    // the start says which, and ends
+    }
+    if (s->forced) return true;
+    if (use == kAccelUse) {
+        if (!mayStart) fb->accelOff("the card is left alone", false);
+        return true;
+    }
+    if (use == kAccelNoRecord) {                        // a loop could not be told from a first try
+        fb->accelOff("no record of it can be kept on the disk", false);
+        return true;
+    }
+    snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "%s; it stays off", why);
+    fb->accelOff(text, false);
+    cardLeft = cardLeft || mk_boot_died();              // it hung in the card's own start: not even that
+    return !mk_boot_died();
+}
+
+// How often a display pipe of this card has been opened: AnathemaGA counts its clients, type 4 are the pipes.
+uint32_t NVCleanFB::pipeOpens()
+{
+    uint32_t n = 0;
+    if (OSIterator *it = s->pci->getChildIterator(gIOServicePlane)) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *a = o->metaCast("AnathemaGA") ? OSDynamicCast(IOService, o) : nullptr;
+            OSObject *p = a ? a->copyProperty("AnathemaGAClientOpens") : nullptr;
+            OSDictionary *d = OSDynamicCast(OSDictionary, p);
+            if (OSNumber *c = d ? OSDynamicCast(OSNumber, d->getObject("type 4")) : nullptr) n += c->unsigned32BitValue();
+            OSSafeReleaseNULL(p);
+        }
+        it->release();
+    }
+    return n;
+}
+
+// In WindowServer's call, before it has the display: one that comes back too soon for the second time gets a plain one.
+void NVCleanFB::serverOpens()
+{
+    const int pid = proc_selfpid();
+    const uint64_t now = mk_now_ns();
+    if (pid == s->serverPid) return;
+    // Plain from here on: it looks for display pipes for 30 s (CoreDisplay is set to use them, "no display pipes are present"), then it draws
+    // by the processor. The picture stands that long, with our line on it (seen on the mock card, 12-24).
+    if (s->serverPid && !s->accelIsOff && accelServerGone(s->shortLives, now - s->serverAt))
+        accelOff("WindowServer ended twice within seconds", true);
+    s->pipesAtOpen = pipeOpens();
+    if (s->pipe) scan_look(s->pipe, s->atOpen);
+    s->serverPid = pid;
+    s->serverAt = now;
+    __sync_synchronize();
+    s->serverHere = now;
+    if (!s->accelIsOff && !s->forced && !s->accelGood && !s->drawnPlain) persist_accel_server(true, false);
+}
+
+void NVCleanFB::systemWillShutdown(IOOptionBits spec)
+{
+    if (s) s->stopped = true;       // the watch must not take a card that is being switched off for a lost one
+    IOFramebuffer::systemWillShutdown(spec);
+}
+
+// IOFramebuffer's: WindowServer's connection is closed, by itself or because it ended.
+void NVCleanFB::close()
+{
+    if (s) s->serverHere = 0;       // the watch writes it down: the caller may be a program that is being taken down
+    IOFramebuffer::close();
+}
+
+static void endServer(int pid)
+{
+    char name[MAXCOMLEN + 1] = {};
+    proc_name(pid, name, sizeof(name));
+    if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);
+}
+
+// Its own thread, from the lit display on.
+void NVCleanFB::accelWatch(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    uint64_t seen = 0, base = 0, waits = 0, first = 0, firstOpen = 0;
+    bool here = false, unused = false;
+    unsigned plain = 0;
+    CardWatch card;
+    while (!s->stopped && !s->accelIsOff) {
+        IOSleep(s->accelGood ? 1000 : 200);
+        if (s->pci->getProperty("AnathemaMetalOff")) {  // the gate, or AnathemaGA without a Metal layer on the disk
+            char why[128] = {};
+            OSObject *p = s->pci->copyProperty("AnathemaMetalOffWhy");
+            if (OSString *t = OSDynamicCast(OSString, p)) strlcpy(why, t->getCStringNoCopy(), sizeof(why));
+            OSSafeReleaseNULL(p);
+            fb->accelOff(why[0] ? why : "no Metal layer or no Vulkan driver for the card is installed", why[0] != 0);
+            break;
+        }
+        const uint64_t at = s->serverHere, now = mk_now_ns(), frames = scan_shown(s->pipe);
+        // only under a WindowServer: without one nothing stands still, and at a shutdown the card may be switched off after it has gone
+        const CardWord word = !at || s->stopped ? kCardAnswers : cardWatch(card, now, nvc_card_given_up(), [s] { return nvc_card_look(&s->desc); });
+        if (word != kCardAnswers) {
+            fb->cardLost(word == kCardGivenUp ? "the card stopped answering (Xid 79)" : "the card stopped answering");
+            break;
+        }
+        if (const ServerWord w = at ? serverLost(s->serversLost, nvc_server_lost(), s->serverPid, s->serverEnded) : kServerWell) {
+            const int pid = s->serverPid;
+            mk_console("nvclean: WindowServer's work on the card was ended: it stands still, so it is started again");
+            if (w == kServerPlain) fb->accelOff("WindowServer lost its work on the card twice", true);
+            endServer(pid);                             // a new one gets a working device, or a plain display
+            continue;
+        }
+        if (!at) {
+            if (here && !s->forced && !s->accelGood) persist_accel_server(false, first && now - first >= kAccelSomeNs);
+            here = false;
+            continue;
+        }
+        here = true;
+        if (!firstOpen) firstOpen = at;
+        if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; plain = 0; }
+        if (frames != base) {
+            if (!first) {
+                first = now;
+                mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
+            }
+            if (!s->accelGood && now - first >= kAccelGoodNs) {
+                s->accelGood = true;
+                if (!s->forced) persist_accel_result(true, "");
+                mk_log("desktop on the card: good");
+            }
+        } else if (!s->drawnPlain && fb->pipeOpens() > s->pipesAtOpen) {
+            if (!waits) waits = now;
+            scan_look(s->pipe, s->points);
+            // three times in a row: the first picture that does come through the pipe is in the surface before it is counted
+            plain = accelDrawnPlain(s->atOpen, s->points, SCAN_POINTS) ? plain + 1 : 0;
+            if (plain >= 3) {
+                s->drawnPlain = true;
+                picture_over();
+                if (!s->forced && !s->accelGood) persist_accel_server(false, false);        // nothing to say about the card
+                mk_log("desktop on the card: WindowServer has a display pipe but draws without the card (the shared cache and "
+                       "com.apple.CoreDisplay.plist decide that)");
+                continue;
+            }
+            if (now - waits < accelPictureLimitNs(firstOpen)) continue;
+            const int pid = s->serverPid;
+            fb->accelOff("no picture came from the card", true);
+            endServer(pid);                             // macOS starts another, which finds a plain display
+        } else if (!unused && !s->drawnPlain && !s->accelGood && now - at >= kAccelNoPipeNs) {
+            unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
+            if (!s->forced) persist_accel_server(false, false);
+            mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "
+                   "com.apple.CoreDisplay.plist decide that)");
+        }
+    }
+    fb->release();
+}
+
+// The native mode is lit, frames can be shown from now on.
 void NVCleanFB::offerDisplay(const nvc_display &d)
 {
-    if (!s->offerPipe) return;
+    if (!s->offerPipe || s->accelIsOff) return;
     s->pipe = scan_create(d.va, d.mode.width, d.mode.height, d.pitch);
-    if (!s->pipe) { mk_log("display pipe: no memory or thread: the display is not offered to the accelerator"); return; }
+    retain();
+    if (!s->pipe || mk_thread_start(accelWatch, this)) {
+        release();
+        accelOff("no memory or thread for the display pipe", true);
+        return;
+    }
     nvc_accel_conn *c = nullptr;
     agpu_device_info *info = (agpu_device_info *)IOMallocZero(sizeof(agpu_device_info));
     if (info && nvc_accel_ready() && nvc_accel_open(&c) == 0) {
@@ -461,6 +792,10 @@ IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *
         if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
         return kIOReturnSuccess;
     }
+    if (s && name && name->isEqualTo("AnathemaFBSurfaceBusy")) {        // the accelerator, before it shows a frame (as AnathemaFB)
+        if (!p1 || !p2) return kIOReturnBadArgument;
+        return scan_surface_busy(s->pipe, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
+    }
     return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
@@ -473,6 +808,7 @@ void NVCleanFB::displayChanged()
 
 void NVCleanFB::stop(IOService *provider)
 {
+    if (s) s->stopped = true;
     if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
     IOFramebuffer::stop(provider);
 }
@@ -490,6 +826,7 @@ void NVCleanFB::free()
 // (waitQuietController): offerDisplay has started that matching before the wait here ends.
 IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
+    if (type == kIOFBServerConnectType && !anaScreenAllowed("framebuffer")) return kIOReturnNotPrivileged;
     if (s && s->offerPipe && type == kIOFBServerConnectType) {
         screen_client_wait();
         // nvc_settle=MS, to look for what else has to be ready: a pause after the display is lit, before the first open
@@ -498,8 +835,13 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
         settled = true;
         if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
     }
+    if (s && s->offerPipe && type == kIOFBServerConnectType) serverOpens();
     const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
-    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) scan_server(task);
+    if (s && rc != kIOReturnSuccess && type == kIOFBServerConnectType) s->serverHere = 0;
+    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) {
+        scan_server(task);
+        if (s) picture_again("after WindowServer's open", !s->offerPipe || s->accelIsOff);
+    }
     return rc;
 }
 

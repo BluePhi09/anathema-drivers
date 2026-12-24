@@ -32,6 +32,7 @@ typedef struct task *task_t;
 #define kIOReturnNoResources     ((IOReturn)0xe00002be)
 #define kIOReturnNoDevice        ((IOReturn)0xe00002c0)
 #define kIOReturnNotPrivileged   ((IOReturn)0xe00002c1)
+#define kIOReturnNotPermitted    ((IOReturn)0xe00002e2)
 #define kIOReturnBadArgument     ((IOReturn)0xe00002c2)
 #define kIOReturnExclusiveAccess ((IOReturn)0xe00002c5)
 #define kIOReturnUnsupported     ((IOReturn)0xe00002c7)
@@ -116,6 +117,7 @@ public:
 class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
 public:
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, IOOptionBits, uint64_t n, uint64_t);
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, uint64_t n, uint64_t align);     // no body: only where nobody calls it
     void free() override;
     void *getBytesNoCopy() { return bytes; }
 };
@@ -137,6 +139,7 @@ public:
 struct IOPCIDevice;
 struct IOWorkLoop;
 struct IOInterruptEventSource;
+struct IOTimerEventSource;
 struct IOExternalMethodDispatch;
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput;
@@ -173,5 +176,6 @@ static inline void task_reference(task_t) { __atomic_add_fetch(&test_tasks, 1, _
 static inline void task_deallocate(task_t) { __atomic_sub_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
 static inline int kauth_cred_get(void) { return 0; }
 static inline uid_t kauth_cred_getuid(int) { return test_uid; }
-static inline int proc_selfpid(void) { return 1; }
+inline int test_pid = 1;
+static inline int proc_selfpid(void) { return test_pid; }
 static inline void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "check"); }
