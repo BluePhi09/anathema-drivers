@@ -40,7 +40,7 @@ static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27
 enum { kBootMode = 1, kNativeMode = 2 };
 static volatile bool desktopOffered;     // offerPipe, until accelOff
 class NVCleanFB;
-static NVCleanFB *theFB;                 // the one whose card is being started, retained for good (ranLate)
+static NVCleanFB *theFB;                 // the one whose card is being started, retained until that is over (ranLate)
 static volatile bool lateSeen;           // the card's start ran into its time limit
 static bool cardLeft;                    // it was not started at all
 static bool desktopCard;                 // offerPipe, for the whole start
@@ -313,8 +313,10 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     nvc_display d;
-    if (!lateSeen && !cardLeft) persist_accel_card(false, up || !fb->s->offerPipe);     // else accelOff writes it
+    // The card has not hung: said when the display's part, which can hang as well, is over too. ranLate says the other thing.
+    const auto over = [fb](bool ok) { if (!lateSeen && !cardLeft) persist_accel_card(false, ok || !fb->s->offerPipe); };   // !ok: accelOff writes it
     if (!up) {
+        over(false);
         fb->accelOff("the card did not start", true);
         screen_start_pending(false);    // nvc_gpu_start put the boot screen back
     } else if (mk_boot_arg("nvc_gsponly", 0)) {
@@ -322,6 +324,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         screen_start_pending(false);
         mk_console("nvclean: nvc_gsponly: the card is up with GSP; the display is not started (boot screen stays)");
         persist_result("gsp-only");
+        over(true);
     } else if (nvc_display_start(&d) == 0) {
         persist_lit(d.mode.width, d.mode.height, d.mode.refresh_mhz);
         // The order matters: the framebuffer and the console point at the lit surface before anything may draw, and
@@ -335,17 +338,20 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
+        over(true);
         nvc_gputest_start();        // nothing without nvc_gputest=1; waits by itself until the desktop is there
         if (uint32_t s = (uint32_t)mk_boot_arg("nvc_pattern", 0)) {
             mk_trace_watch(0);      // the start is over: no progress lines meanwhile
             show_pattern(d, s > 600 ? 600 : s);
         }
     } else {
+        over(false);
         fb->accelOff("the card's display did not start", true);
         screen_start_pending(false);    // nvc_display_start put the boot screen back
         mk_console("nvclean: the card started but no display could be lit; going on with the firmware's display (its picture may be cleared)");
         persist_result("failed");
     }
+    if (!lateSeen && theFB == fb) { theFB = nullptr; fb->release(); }   // the start is over in time: the timer is off, ranLate can't come any more
     fb->release();
 }
 
