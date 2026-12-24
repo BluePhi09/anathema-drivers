@@ -78,6 +78,7 @@ enum {
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
 	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
 	                             * one that nothing has overtaken gets an empty frame sent behind it */
+	kTxWindowMs = 200, kTxLimitMin = 32,    /* measureTx() */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
 	kRadioSwitchMs = 5000,      /* as Linux polls it */
 	kNoTid = 16,                /* frames without a QoS field, beside the 16 TIDs */
@@ -219,6 +220,8 @@ public:
 	uint32_t txNth = 0, txDoneNth[2] = {};  /* frames given to the chip; the latest one done on each queue */
 	uint64_t txDoneAt = 0;
 	uint32_t txLost = 0;
+	uint32_t txLimit = 64, txWindowN = 0;   /* data frames the chip may have now, and what decides it: measureTx() */
+	uint64_t txWindowAt = 0;
 	bool txDoubt = false;                   /* checkTx() took frames back since the chip was last seen empty */
 	IOSimpleLock *txLock = nullptr;
 	volatile bool txFull = false;
@@ -323,6 +326,8 @@ public:
 	uint32_t takeBack(uint64_t now, uint64_t age);
 	void lostReports(uint32_t n);
 	bool chipEmpty();
+	bool noRoom(bool data) const;
+	void measureTx(uint32_t n);
 	bool pollRadioSwitch();
 	void park();
 	void stopDevice();
@@ -1575,7 +1580,7 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 {
 	if (len < sizeof(struct mt76_connac_tx_free))
 		return;
-	uint32_t count = MT_GET(MT_TX_FREE_MSDU_CNT, le16(p + 2)), o = sizeof(struct mt76_connac_tx_free);
+	uint32_t count = MT_GET(MT_TX_FREE_MSDU_CNT, le16(p + 2)), o = sizeof(struct mt76_connac_tx_free), n = 0;
 	bool wake = false;
 
 	IOSimpleLockLock(txLock);
@@ -1592,10 +1597,12 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 			txDoneAt = nowMs();
 			tokenBusy[t] = 0;
 			tokenFree[tokenFreeN++] = (uint16_t)t;
+			n++;
 			if (MT_GET(MT_TX_FREE_STATUS, info))
 				stats.txErrors++;
 		}
 	}
+	measureTx(n);
 	if (txFull && tokenFreeN >= kTokens / 8) {
 		txFull = false;
 		wake = true;
@@ -2117,6 +2124,30 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 
 /* one 802.11 frame on the data ring: TXD and TXP, then the frame, in a token's buffer; the chip gives the token back
  * when it is done (mt7921e_tx_prepare_skb, mt76_connac2_mac_write_txwi, mt76_connac_write_hw_txp) */
+/* No buffer left, or, for DATA, already as many frames in the chip as it sends in a second: at the lowest rates a full
+ * queue takes six, longer than an access point waits for message 4 of a new key, and there is no command that empties
+ * it. With txLock held */
+bool Mt76Backend::noRoom(bool data) const
+{
+	return !tokenFreeN || (data && kTokens - tokenFreeN >= txLimit);
+}
+
+/* how many frames that is, measured while the queue is never empty, over a fifth of a second at least. N more were
+ * reported; with txLock held */
+void Mt76Backend::measureTx(uint32_t n)
+{
+	uint64_t ms = nowMs() - txWindowAt;
+	txWindowN += n;
+	if (ms >= kTxWindowMs) {
+		uint64_t rate = txWindowN * 1000ull / ms;
+		txLimit = rate < kTxLimitMin ? kTxLimitMin : rate > kTokens ? kTokens : (uint32_t)rate;
+		txWindowAt += ms;
+		txWindowN = 0;
+	} else if (tokenFreeN == kTokens && txLimit < kTokens) {
+		txLimit = txLimit * 2 < kTokens ? txLimit * 2 : kTokens;        /* all gone before that */
+	}
+}
+
 int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, TxKind kind, bool protect, uint16_t wcid)
 {
 	if (!dmaOn)
@@ -2124,9 +2155,13 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	if (MT_TXD_SIZE + sizeof(struct mt76_connac_hw_txp) + len > kTokenBuf || len < hdrLen)
 		return kWiFiErrInval;
 	IOSimpleLockLock(txLock);
-	if (!tokenFreeN) {
+	if (noRoom(kind == TX_DATA)) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
+	}
+	if (tokenFreeN == kTokens) {            /* the measurement starts with the first frame */
+		txWindowAt = nowMs();
+		txWindowN = 0;
 	}
 	uint32_t t = tokenFree[--tokenFreeN];
 	tokenBusy[t] = kFilling;
@@ -2217,7 +2252,7 @@ int Mt76Backend::tx(const void *frame, size_t len)
 	int r = sendFrame(buf, o, 24, eapol ? TX_EAPOL : TX_DATA, keysSet, kApWcid);
 	if (r == kWiFiErrBusy) {
 		IOSimpleLockLock(txLock);
-		bool full = !tokenFreeN;
+		bool full = noRoom(!eapol);
 		if (full)
 			txFull = true;
 		IOSimpleLockUnlock(txLock);

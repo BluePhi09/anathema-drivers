@@ -55,6 +55,7 @@ struct Card {
 		b->cur.r.channel = 6;
 		b->up = b->dmaOn = b->staAdded = b->bssSet = b->keysSet = true;
 		b->txOff = false;
+		b->txLimit = kTokens;           /* a fast link so far */
 		b->setLink(kLinkUp, 0);
 		kitOnSleep = [] { it->tick(); };
 		kitNs += 1000000000ull;
@@ -183,7 +184,21 @@ int main()
 	run("all but the empty frames", [](const Held &h, bool) { return !h.null; }, 200, 200, YES, YES, 400, false);
 	run("all", [](const Held &, bool) { return true; }, 60, 200, NO, NO, 1010);
 	run("a full queue, 5 ms a frame", [](const Held &, bool) { return false; }, 256, 5000, YES, NO, 1500);
-	run("a full queue, 30 ms a frame", [](const Held &, bool) { return false; }, 256, 30000, NO, NO, 2510);
+	run("256 frames at once, 30 ms each", [](const Held &, bool) { return false; }, 256, 30000, NO, NO, 2510);
+	{       /* the same link, but the frames come as they do in life: the queue never gets longer than the wait for a new key */
+		const char *name = "a slow link, sending all the time"; Card c; uint8_t key[16] = {}; uint64_t worst = 0;
+		c.usPerFrame = 30000; c.load = true; c.b->txLimit = 64;
+		for (int i = 0; i < 20; i++) {
+			for (int j = 0; j < 3000; j++) IOSleep(1);
+			key[0] = (uint8_t)(i + 1); int r = 0;
+			uint64_t t = c.ms([&] { r = c.b->changePairwise(key, 16); });
+			T(!r && !c.wrongKey && !c.early, "a new key refused, %lu, %lu", c.wrongKey, c.early);
+			if (t > worst) worst = t;
+		}
+		T(c.sent > 1500, "only %lu sent", c.sent);
+		T(worst < 1300, "a new key took %llu ms", (unsigned long long)worst);
+		printf("%s: %lu sent, a new key takes %llu ms at most\n", name, c.sent, (unsigned long long)worst);
+	}
 	run("5 frames, 90 ms each", [](const Held &, bool) { return false; }, 5, 90000, YES, YES, 700, false);
 	{       /* a card that sends nothing: no proof, whatever is sent after it */
 		const char *name = "stuck"; Card c; const uint8_t key[16] = {};

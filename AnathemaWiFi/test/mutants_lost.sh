@@ -24,5 +24,7 @@ try 'overtaken is enough, the chip is not asked' 'if (quiet && empty)' 'if (quie
 try 'the stations are not looked at' 'if (!(rd(MT_PLE_AC_QEMPTY(n)) & 1u << kApWcid))' 'if (false)'
 try 'only one access class is looked at' 'n < 4; n++)' 'n < 1; n++)'
 try 'what the watchdog took back is forgotten' 'txDoubt |= lost != 0;' ''
+try 'the queue gets as long as it likes' '(data && kTokens - tokenFreeN >= txLimit)' 'false'
+try 'the queue is never measured' '	measureTx(n);' ''
 [ $bad = 0 ] && echo "mutants_lost: $n of $n caught"
 exit $bad
