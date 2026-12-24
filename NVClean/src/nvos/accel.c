@@ -1179,6 +1179,9 @@ int nvc_accel_chan_on_card(nvc_accel_chan *ch)
     return r;
 }
 
+/* Turing keeps a channel's state where only the host engine sees it: no job can be interrupted safely there, nor its owner told */
+int nvc_accel_shows_jobs(void) { return nvc_r->chan_class != 0xc46f; }
+
 int nvc_accel_chan_run(nvc_accel_chan *ch, int on)
 {
     NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sched;

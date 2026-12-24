@@ -149,7 +149,8 @@ static Chan *holder;            // the channel seen on the card meanwhile,
 static uint32_t holderSeen;     // so many times in a row,
 static uint64_t holderFrom;     // and since when: what came before is not its doing
 static bool looked;            // one round of questions is through
-static uint64_t killedAt;       // when a channel was last ended with its job on the card, by RM or with its program
+static uint64_t killedAt;       // when a channel was last ended with its job on the card, by RM or with its program,
+static uint32_t killing;        // and so many are just being ended
 static bool holdSure;           // it is that one: no more questions
 static bool holdBlind;          // this card doesn't show who is on it
 static uint64_t offUntil;       // the group is off until then
@@ -168,7 +169,7 @@ static void blocksLocked(Chan *c)
 static void holdOver(uint64_t end, Chan *ended)
 {
     const uint64_t from = holdSure ? holderFrom : holdFrom, ns = end > from ? end - from : 0;
-    Chan *c = holdSure ? holder : holdBlind && ns >= NVC_SHARE_LONG_MS * kMsec ? ended : nullptr;
+    Chan *c = holdSure ? holder : holdBlind && ns >= NVC_SHARE_LONG_MS * kMsec && !killing && killedAt < holdFrom ? ended : nullptr;
     if (c && !c->lost && ns >= NVC_SHARE_MS * kMsec) {
         const bool dear = ns >= NVC_SHARE_LONG_MS * kMsec;
         if (dear && !c->paid) { c->paid = true; chargeLocked(c, ns); }      // later ones it pays with its turns
@@ -311,7 +312,7 @@ static void shareLook(void)
         return;
     }
     // nobody is at work and one claims to be next: then it is this one. Not while a job that was ended may still be on its way off the card
-    if (!works && waits == 1 && mk_now_ns() > killedAt + 1000 * kMsec) { own = ownNext; seen = next; }
+    if (!works && waits == 1 && !killing && mk_now_ns() > killedAt + 1000 * kMsec) { own = ownNext; seen = next; }
     if (own || works > 1) seen = nullptr;                       // WindowServer's own long job; more than one: the card is changing over
     Chan *there = liveChans;            // it may have gone while the later ones were asked
     while (there && there != seen) there = there->nextLive;
@@ -1295,14 +1296,17 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     }
     const bool held = pollRemove(c);
     if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");
+    if (stuck) { IOLockLock(pollLock); killing++; IOLockUnlock(pollLock); }
     IOLockLock(lock);
     if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
     nvc_accel_chan_free(conn, c->nv);
     IOLockUnlock(lock);
-    if (stuck && held) {        // what the card does from here on is somebody else's time
+    if (stuck) {
         IOLockLock(pollLock);
-        cardAt = killedAt = mk_now_ns();
+        killing--;
+        killedAt = mk_now_ns();
+        if (held || !nvc_accel_shows_jobs()) cardAt = killedAt;     // what the card does from here on is somebody else's time
         IOLockUnlock(pollLock);
     }
     if (c->yields) boFree(conn, c->yields);
