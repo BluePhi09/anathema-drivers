@@ -39,3 +39,5 @@ build "$T/po" -I"$T" -Wno-unused-parameter -Wno-unused-variable "$H/policy_test.
 # the AMFI interface's answers (amfi_rules.c) against a made-up kernel
 build "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
 "$T/ar"
+build "$T/sc" -I"$T" "$H/screen_test.c"
+"$T/sc"
