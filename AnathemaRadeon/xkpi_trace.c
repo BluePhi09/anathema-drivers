@@ -15,6 +15,7 @@
 #include "soc15_common.h"
 #include "gc/gc_11_5_0_offset.h"
 #include "gc/gc_9_0_offset.h"	/* mm... names, the 11.5 one has reg... */
+#include "mp/mp_13_0_2_offset.h"	/* MP0, as psp_v13_0.c reads it on 14.0.x too; these three are the same on 10 and 12 */
 #include "mp/mp_14_0_0_offset.h"
 #include "vcn/vcn_4_0_5_offset.h"
 #include "amdgpu_smu.h"
@@ -228,16 +229,37 @@ short_name(enum amd_ip_block_type t)
 
 /* ---- what the chip says when something goes wrong ---- */
 
-/* RLC's boot loader status, not in gc_11_5_0_offset.h (gc_11_0_0_offset.h has it, as gfx_v11_0 reads it) */
-#define regRLC_RLCS_BOOTLOAD_STATUS		0x4e82
+/* RLC's boot loader status, not in gc_11_5_0_offset.h: gfx_v11_0 reads GC 11.5 at 11.0.1's offset, not at 11.0.0's 0x4e82 */
+#define regRLC_RLCS_BOOTLOAD_STATUS		0x4e7e
 #define regRLC_RLCS_BOOTLOAD_STATUS_BASE_IDX	1
 
 static int gc_up;	/* SMU's hw_init succeeded with GFX in the stage: only then are GC's registers read */
+
+/* Do the GPU's interrupts arrive? The chip counts what it raised in IH's write pointer; lx_pci.c counts what XNU delivered. */
+extern unsigned int xkpi_irq_count;
+void xkpi_irq_state(struct amdgpu_device *adev);
+void
+xkpi_irq_state(struct amdgpu_device *adev)
+{
+	uint32_t w;
+
+	if (!adev->irq.ih.enabled) {
+		printf("AnathemaRadeon: interrupts: %u delivered, IH is off\n", xkpi_irq_count);
+		return;
+	}
+	w = RREG32(adev->irq.ih.ih_regs.ih_rb_wptr);
+	printf("AnathemaRadeon: interrupts: %u delivered, IH ring written to %#x, handled to %#x%s\n", xkpi_irq_count, w,
+	    adev->irq.ih.rptr, w == 0 && xkpi_irq_count == 0 ? " (the chip has raised none)" :
+	    xkpi_irq_count == 0 ? ": RAISED BUT NOT DELIVERED" : "");
+}
 
 /* reads only. The SMU mailbox and the hubs' fault status are reachable whatever is powered */
 static void
 dump_state(struct amdgpu_device *adev)
 {
+	xkpi_irq_state(adev);
+	printf("AnathemaRadeon: state: PSP alive %#x, ring %#x written to %#x\n", RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_81),
+	    RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_64), RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_67));
 	printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n", RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66),
 	    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
 	if (adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status)

@@ -93,6 +93,7 @@ xkpi_desk_state(uint64_t *off, uint64_t *room)
 }
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 void xkpi_trace_end(void);
+void xkpi_irq_state(struct amdgpu_device *adev);
 int xkpi_gate_enable(struct amdgpu_device *adev);
 /* xkpi_present.c */
 int xkpi_present_enable(struct amdgpu_device *adev);
@@ -218,6 +219,7 @@ summary(void)
 	for (i = 0; i < adev->num_rings; i++)
 		if (adev->rings[i] != NULL)
 			printf("AnathemaRadeon:   ring %s: ready %d\n", adev->rings[i]->name, adev->rings[i]->sched.ready);
+	xkpi_irq_state(adev);
 	if (active->ip_block_mask & B_VCN) {
 		unsigned int live = 0, ready = 0;
 		for (i = 0; i < adev->vcn.num_vcn_inst; ++i) {
