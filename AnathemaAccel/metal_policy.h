@@ -10,6 +10,7 @@
 // checks that in user space and turns every process away on a CPU device, but for the programs on its list.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include "metal_switch.h"
 
 // the registry property (OSBoolean true) a 3D service sets for this policy
@@ -57,6 +58,25 @@ static inline AnaAppsNamer anaAppsNamer(bool hasArg, uint32_t cardsWithMetal, bo
 	if (hasArg || cardsWithMetal || layerMissing) return kAnaAppsNobody;
 	return display ? kAnaAppsDisplay : displayNub ? kAnaAppsDisplayNub : nub ? kAnaAppsNub : kAnaAppsNobody;
 }
+
+// Is this card's own accelerator (AnathemaGA) still to come? Until it has decided about the card, no service of MetalApps.cpp is registered there:
+// macOS pairs a card with ONE accelerator, and the first one there wins. With ours in front of AnathemaGA's on an NVIDIA card, CoreDisplay
+// found "no display pipes", WindowServer got a Metal device all the same, drew half by the card and half in software, and aborted after 25 s
+// without a picture (RTX 3070, 2026-12-24). std VGA and virtio-gpu always get an AnathemaGA (its personalities); other cards when their
+// framebuffer names it (IOAccelTypes, set by NVClean before it is published).
+// decided: AnathemaGA's start on this card is over, whatever came of it. When it never says so, nothing of ours appears there: software for all.
+static inline bool anaAcceleratorNamed(const char *types)       // "IOService:/.../display@0/AnathemaGA"
+{
+	static const char end[] = "/AnathemaGA";
+	const size_t n = types ? strlen(types) : 0, m = sizeof end - 1;
+	return n >= m && !strcmp(types + n - m, end);
+}
+static inline bool anaAcceleratorToCome(uint32_t pciID, bool named, bool decided)
+{
+	return !decided && (named || pciID == 0x11111234 || pciID == 0x10501af4);
+}
+// a PC without any display has nobody to say so: the service without one is named when no display has come by then
+#define kAnaAppsNoDisplaySeconds 30
 
 static inline const char *anaMetalWhy(AnaMetalWay w)
 {

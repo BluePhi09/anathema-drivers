@@ -53,6 +53,13 @@ int main()
 	assert(anaAppsNamer(false, 1, false, true, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
 	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
 	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
+	// nothing of ours on a card before its own accelerator has decided; at once where none will come
+	assert(anaAcceleratorNamed("IOService:/AnathemaPlatform/PCI0@0/display@0/AnathemaGA") && !anaAcceleratorNamed("IOService:/x/AnathemaGA2"));
+	assert(!anaAcceleratorNamed(nullptr) && !anaAcceleratorNamed("") && !anaAcceleratorNamed("AnathemaGA"));
+	assert(anaAcceleratorToCome(0x248410de, true, false) && !anaAcceleratorToCome(0x248410de, true, true));
+	assert(!anaAcceleratorToCome(0x248410de, false, false) && !anaAcceleratorToCome(0x3e928086, false, false));  // no driver: as fast as before
+	assert(anaAcceleratorToCome(0x11111234, false, false) && anaAcceleratorToCome(0x10501af4, false, false));
+	assert(!anaAcceleratorToCome(0x11111234, false, true) && !anaAcceleratorToCome(0x10501af4, false, true));
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
 		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {

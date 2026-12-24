@@ -183,6 +183,7 @@ static bool metalOn(AnathemaGA *ga) { return ga && ga->st.metal && !metalTurnedO
 void anathemaMetalCard(bool has);
 void anathemaMetalDisplay(IOService *accel);
 void anathemaMetalNoLayer();
+void anathemaMetalDecided(IOService *pci);
 // A card's Metal is off, whoever turned it off (this kext, the gate, or the card's own driver, which only marks the PCI device
 // and takes the names away): from here on this display is one without Metal, and its programs may still get the processor's.
 // Once per card, from a thread that may sleep.
@@ -330,8 +331,11 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 }
 
 // MetalApps.cpp: an accelerator with Metal of its own came or went; a display whose accelerator has none; the layer is not on the disk
-static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+static uintptr_t startOn(void *self, uintptr_t provider)
 {
+#ifdef ANA_TEST_GA_DELAY        // a test build: the order that hid the card's accelerator behind MetalApps.cpp's service
+	IOSleep(ANA_TEST_GA_DELAY);
+#endif
 	AnathemaGA *ga = (AnathemaGA *)self;
 	GAState &st = ga->st;
 	IOLog("anathema-ga: start on %s\n", ((IOService *)provider)->getName());
@@ -445,6 +449,13 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		if (way == kAnaMetalApps) anathemaMetalDisplay((IOService *)self);
 		metalLeft(ga);
 	}
+	return ok;
+}
+
+static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	const uintptr_t ok = startOn(self, provider);
+	anathemaMetalDecided((IOService *)provider);
 	return ok;
 }
 
