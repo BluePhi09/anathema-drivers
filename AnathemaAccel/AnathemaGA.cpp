@@ -563,19 +563,21 @@ static uintptr_t ga_setProperties(void *self, uintptr_t properties, uintptr_t, u
 }
 
 // No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): off for the boot.
-static void metalOffWithoutLayer(AnathemaGA *ga)
+static bool onDisk(const char *path)
 {
 	vfs_context_t ctx = vfs_context_create(nullptr);
 	vnode_t vp = NULLVP;
-	const int err = ctx ? vnode_lookup(kAnaMetalLayerPath, 0, &vp, ctx) : ENOMEM;
+	const int err = ctx ? vnode_lookup(path, 0, &vp, ctx) : ENOMEM;
 	if (!err) vnode_put(vp);
 	if (ctx) vfs_context_rele(ctx);
-	if (!err) {
-		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
-		return;
-	}
-	IOLog("anathema-ga: %s: errno %d\n", kAnaMetalLayerPath, err);
-	metalOffNow(ga, "no Metal layer is installed");
+	return !err;
+}
+static void metalOffWithoutLayer(AnathemaGA *ga)
+{
+	if (onDisk(kAnaMetalLayerPath)) IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
+	else if (onDisk(kAnaMetalOldLayerPath))
+		metalOffNow(ga, "Metal: AnathemaMetal.bundle belongs to an older version than AnathemaAccel, install both from the same build");
+	else metalOffNow(ga, "Metal: AnathemaMetal.bundle is not installed");
 }
 
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);

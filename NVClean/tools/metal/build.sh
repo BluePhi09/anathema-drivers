@@ -105,7 +105,7 @@ add "$B/Contents/Resources/LICENSES/LLVM-LICENSE.TXT" lic-llvm.txt $X/Resources/
 add "$B/Contents/Resources/LICENSES/SPIRV-Headers-LICENSE" lic-spirv.txt $X/Resources/LICENSES/SPIRV-Headers-LICENSE
 add "$B/Contents/Info.plist" Info.plist $X/Info.plist
 add "$B/Contents/Frameworks/libanametal.dylib" libanametal.dylib $X/Frameworks/libanametal.dylib
-add "$B/Contents/MacOS/AnathemaMetal" AnathemaMetal $X/MacOS/AnathemaMetal
+add "$B/Contents/MacOS/AnathemaMetalGate" AnathemaMetalGate $X/MacOS/AnathemaMetalGate
 cp "$here/install.sh" "$O/i"; cp "$here/run.sh" "$O/m"; for p in mtldevs mtltest rttest r2test mtlwin mtlbench mtlpic; do cp "$W/metal/$p" "$O/bin/"; done
 python3 "$m27/metal/tests/gen.py" "$W/cases" > "$W/log/cases"; tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -I "gzip -n" -cf "$O/cases.tgz" -C "$W" cases
 # macOS opens nothing that has no signature (one made by the linker, ad hoc, is enough), and 27.3's dyld nothing whose names don't start at a multiple of 8
