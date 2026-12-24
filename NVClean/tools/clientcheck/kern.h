@@ -117,6 +117,7 @@ public:
 class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
 public:
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, IOOptionBits, uint64_t n, uint64_t);
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, uint64_t n, uint64_t align);     // no body: only where nobody calls it
     void free() override;
     void *getBytesNoCopy() { return bytes; }
 };

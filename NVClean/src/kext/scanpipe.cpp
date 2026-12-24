@@ -144,7 +144,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         map->release();
         p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
-    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
+    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (p->atSecond ? p->second : 0) + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
     return true;
 }
