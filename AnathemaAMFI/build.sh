@@ -47,7 +47,7 @@ clang $F -c policy.c -o p.o
 clang $F -c devid.c -o v.o
 clang $F -c roots_data.c -o r.o
 clang++ $F -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -c screen.cpp -o sc.o
-clang $F -c quarantine.c -o q.o
+clang $F -c launchd_wait.c -o q.o
 clang $F -c trustcache.c -o t.o
 clang $F -c tc_data.c -o d.o
 clang $F -c info.c -o i.o

@@ -490,21 +490,20 @@ static struct anx_policy_conf anx_conf = { "AMFI", "Anathema dyld policy and tru
 static unsigned int anx_handle;
 
 /* mac_policy_register sleeps while any thread is inside a hook of an already loaded policy, so it runs on its
- * own thread: driver matching never waits on it. launchd does, in xcp3 (quarantine.c, anx_qtn_done). */
+ * own thread: driver matching never waits on it. launchd does, in xcp3 (launchd_wait.c, anx_launchd_go). */
 extern kern_return_t kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out);
 extern void thread_deallocate(thread_t t);
 
-extern void anx_qtn_register(void);
+extern void anx_launchd_go(void); /* launchd_wait.c */
 extern void anx_screen_expect_policy(void), anx_screen_policy(int error); /* screen.cpp: it has another way to refuse if this fails */
 
 static void anx_register_thread(void *arg, int wr) {
     int e = mac_policy_register(&anx_conf, &anx_handle, 0);
     printf("AnathemaAMFI: dyld policy and trust cache \"AMFI\" %s (%d): relaxes the deny-all a missing AMFI gives\n",
            e ? "not registered" : "registered", e);
-    /* before launchd is let go on (anx_qtn_register) */
+    /* before launchd is let go on */
     anx_screen_policy(e);
-    /* quarantine.c's policy, on this thread for the same reason */
-    anx_qtn_register();
+    anx_launchd_go();
 }
 
 extern int anx_amfi_take_over(void);

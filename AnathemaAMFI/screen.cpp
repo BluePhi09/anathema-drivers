@@ -67,7 +67,7 @@ extern "C" int anx_screen_check_open(void *, void *client, unsigned int type)
 struct anx_fb_table { anx_fb_table *next; const OSMetaClass *cls; const uintptr_t *of; uintptr_t was; uintptr_t words[]; };
 static anx_fb_table *volatile anx_fb_tables;          // only ever longer
 static volatile UInt32 anx_policy_in, anx_fb_guarded;
-enum { ANX_FB_FUNCTIONS = 2048, ANX_POLICY_MS = 20000 };                // launchd waits 30 s for the policies (quarantine.c)
+enum { ANX_FB_FUNCTIONS = 2048, ANX_POLICY_MS = 20000 };                // launchd waits 30 s for the policy (launchd_wait.c)
 
 typedef IOReturn (*new_client_fn)(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **);
 
