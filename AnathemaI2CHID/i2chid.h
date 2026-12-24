@@ -126,11 +126,12 @@ static inline int hid_descriptor(const uint8_t d[30], I2CHIDDescriptor *h) {
     return h->report_desc_length && h->max_input_length > 2;
 }
 
-/* an input read: 2 bytes of length (counting themselves), then the report. 0 when nothing is pending */
-static inline size_t hid_input(const uint8_t *buf, size_t max) {
-    if (max < 3) return 0;
+/* an input read: 2 bytes of length (counting themselves), then the report. 0 when nothing is pending, -1 for a length
+ * that can't be (0xffff from a device that isn't listening) */
+static inline int hid_input(const uint8_t *buf, size_t max) {
+    if (max < 3) return -1;
     size_t n = le16(buf);
-    return n > 2 && n <= max ? n - 2 : 0;
+    return n > max ? -1 : n > 2 ? (int)n - 2 : 0;
 }
 
 /* the 7 bit address in an I2cSerialBus descriptor of a _CRS buffer, 0 if there is none */

@@ -1,5 +1,6 @@
 // host test for i2chid.h against a fake DesignWare controller: clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
 #include "i2chid.h"
+#include "../shared/input_watch.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -59,8 +60,115 @@ static void checkWake() {
     assert(lpss_wake(rd, wr, wait, &none, 0) == 0 && !none.writes);
 }
 
+/* A pad in its mouse mode and the driver's loop around input_read: the clock every 8 ms when polled, else watch_ms, and
+ * the interrupt, a level that stays up while there is something to read. */
+struct Pad {
+    bool repeats = false, dead = false, stuck = false;          // no length of 0; the line never moves; it never falls
+    std::deque<std::vector<uint8_t>> queue;
+    std::vector<uint8_t> held;                                  // what the input register holds; empty: a length of 0
+    InputRepeat r = {};
+    InputWatch w = {};
+    bool polled = false;
+    uint64_t us = 0, due = 0, readEnd = 0;
+    int made = 0, passed = 0, gaveUp = 0, sum = 0, late = 0;    // late: every so many-th interrupt is served 1 ms late
+    uint8_t buttons = 0;
+
+    void reset() { queue.clear(); held.clear(); repeat_reset(&r); }
+    void read(InputHow how) {
+        std::vector<uint8_t> a;
+        if (!queue.empty()) { a = held = queue.front(); queue.pop_front(); }
+        else if (repeats) a = held;
+        int what = input_read(&r, polled ? nullptr : &w, a.data(), (int)a.size(), how, us - readEnd);
+        readEnd = us += 700;
+        if (what & kInputPass) { passed++; sum += (int8_t)a[2]; buttons = a[1]; }
+        if (what & kInputGiveUp) { polled = true; gaveUp++; due = us + 8000; }
+    }
+    void run(int ms) {
+        for (uint64_t end = us + (uint64_t)ms * 1000; us < end;) {
+            if (us >= due) { read(kInputClock); due = us + (polled ? 8 : watch_ms(&w)) * 1000; }
+            else if (!polled && (stuck || (!dead && !queue.empty()))) { us += late && w.interrupts % late == 0 ? 1000 : 40; read(kInputInterrupt); }
+            else us += 100;
+        }
+    }
+    void report(uint8_t b, int x, int ms) { queue.push_back({2, b, (uint8_t)x, 0}); made++; run(ms); }
+    /* 30 steps, no two in a row alike, 10 ms apart; the last one is a movement, no "finger lifted" follows */
+    void stroke() { for (int i = 0; i < 30; i++) report(0, 3 + (i & 1), 10); }
+};
+
+static void checkRest() {
+    for (int polled = 0; polled < 2; polled++) {
+        for (int repeats = 0; repeats < 2; repeats++) {
+            Pad p;
+            p.polled = polled; p.repeats = repeats;
+            p.reset();
+            p.run(3000);                                        // the reset's length of 0 proves nothing
+            assert(!p.r.honest);
+            p.stroke();
+            p.run(60000);                                       // nobody touches it
+            assert(p.passed == p.made && p.sum == 30 * 3 + 15 && !p.gaveUp && p.r.honest == !repeats);
+
+            // a slow steady movement: every report counts, but on a pad that repeats and has no interrupt
+            int before = p.passed;
+            for (int i = 0; i < 200; i++) p.report(0, 1, 10);
+            assert(!(polled && repeats) ? p.passed == before + 200 : p.passed < before + 5);
+            assert(!p.gaveUp);
+
+            // a button held at rest stays down, and comes up
+            p.report(1, 0, 10000);
+            assert(p.buttons == 1);
+            p.report(0, 0, 10000);
+            assert(p.buttons == 0);
+
+            // asleep and awake: it still knows the pad, and moves nothing
+            p.reset();
+            p.run(5000);
+            before = p.passed;
+            p.report(0, 5, 20000);
+            assert(p.passed == before + 1 && !p.gaveUp);
+        }
+    }
+    for (int repeats = 0; repeats < 2; repeats++) {
+        // the interrupt never comes: found out, also with a pad that repeats
+        Pad dead;
+        dead.dead = true; dead.repeats = repeats;
+        dead.stroke(); dead.stroke(); dead.stroke(); dead.stroke();
+        dead.run(60000);
+        assert(dead.gaveUp == 1 && dead.passed <= dead.made);
+        // it never stops: found out, and the pointer stands still until then
+        Pad stuck;
+        stuck.stuck = true; stuck.repeats = repeats;
+        stuck.stroke();
+        stuck.run(60000);
+        assert(stuck.gaveUp == 1 && stuck.passed == stuck.made);
+        // on a busy PC too, where a repeat now and then looks like a report asked for: a few steps at most
+        Pad busy;
+        busy.stuck = true; busy.repeats = repeats; busy.late = 50;
+        busy.report(0, 3, 10);
+        busy.run(60000);
+        assert(busy.gaveUp == 1 && busy.passed <= busy.made + 5);
+    }
+    // a pad as fast as the clock reads is never found empty while it moves
+    Pad fast;
+    fast.polled = true;
+    fast.report(0, 4, 100);
+    for (int i = 0; i < 240; i++) fast.report(0, 1, 8);
+    fast.run(1000);
+    assert(fast.passed == fast.made);
+    // one that was silent once and repeats now: the pointer stops after two seconds
+    fast.repeats = true;
+    fast.run(60000);
+    assert(fast.passed <= fast.made + kRepeatDoubt);
+    // a senseless length is no "nothing to report"
+    InputRepeat r = {};
+    const uint8_t report[4] = {2, 0, 3, 0};
+    assert(input_read(&r, nullptr, report, 4, kInputClock, 8000) == kInputPass);
+    assert(!input_read(&r, nullptr, report, kInputBad, kInputClock, 8000) && !r.honest);
+    assert(!input_read(&r, nullptr, report, 4, kInputClock, 8000) && r.dropped == 1);
+}
+
 int main() {
     checkWake();
+    checkRest();
     Fake f;
     DWBus b = {rd, wr, dl, &f};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);
@@ -85,7 +193,7 @@ int main() {
     const uint8_t in[8] = {6, 0, 1, 2, 3, 4};
     assert(hid_input(in, 8) == 4);
     const uint8_t none[8] = {0, 0}, bad[8] = {0xff, 0xff};
-    assert(!hid_input(none, 8) && !hid_input(bad, 8));
+    assert(hid_input(none, 8) == 0 && hid_input(bad, 8) < 0);     // nothing to report; no answer at all
 
     // GpioInt (Level, ActiveLow, ExclusiveAndWake, PullUp, 0, "\\_SB.GPIO") {8}, as an AMD laptop's touchpad has it
     const uint8_t gpio[] = {0x8c, 32, 0, 1, 0, 1, 0, 0x12, 0, 1, 0, 0, 0, 0, 23, 0, 0, 25, 0, 35, 0, 0, 0,
