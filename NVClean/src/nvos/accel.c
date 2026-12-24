@@ -564,12 +564,14 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
 }
 
 /* The engine classes the device has, picked as NVK picks them: per engine the highest class with its low byte. */
+/* the card's engine classes, by the engine's low byte */
+static const struct { NvU32 engine, lo; } engineClasses[] = {
+    { AGPU_ENGINE_COPY, 0xb5 }, { AGPU_ENGINE_2D, 0x2d }, { AGPU_ENGINE_3D, 0x97 }, { AGPU_ENGINE_M2MF, 0x40 },
+    { AGPU_ENGINE_COMPUTE, 0xc0 },
+};
+
 int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *out, uint32_t max, uint32_t *n)
 {
-    static const struct { NvU32 engine, lo; } want[] = {
-        { AGPU_ENGINE_COPY, 0xb5 }, { AGPU_ENGINE_2D, 0x2d }, { AGPU_ENGINE_3D, 0x97 }, { AGPU_ENGINE_M2MF, 0x40 },
-        { AGPU_ENGINE_COMPUTE, 0xc0 },
-    };
     NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *p = mk_alloc(sizeof(*p));      /* 800 bytes: not on the stack above RM, and not
                                                                                shared: two programs may ask at once */
     NvU32 st;
@@ -577,15 +579,35 @@ int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *out, uin
     *n = 0;
     if (!p) return AGPU_ENOMEM;
     st = uControl(c, c->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, p, sizeof(*p));
-    for (i = 0; !st && i < sizeof(want) / sizeof(want[0]); i++) {
+    for (i = 0; !st && i < sizeof(engineClasses) / sizeof(engineClasses[0]); i++) {
         NvU32 best = 0;
-        if (!(engines & want[i].engine)) continue;
+        if (!(engines & engineClasses[i].engine)) continue;
         for (k = 0; k < p->numClasses && k < NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE; k++)
-            if ((p->classList[k] & 0xff) == want[i].lo && p->classList[k] > best && p->classList[k] > 0x9000) best = p->classList[k];
+            if ((p->classList[k] & 0xff) == engineClasses[i].lo && p->classList[k] > best && p->classList[k] > 0x9000) best = p->classList[k];
         if (best && *n < max) out[(*n)++] = best;
     }
     mk_free(p, sizeof(*p));
     return st ? AGPU_EIO : AGPU_OK;
+}
+
+/* What a program puts on its channel is an engine class of this card. RM makes many other things from a class number (a
+ * client of its own, memory, debuggers), and some of them outlive the channel: those numbers never get there. */
+static int classesAllowed(nvc_accel_conn *c, const uint32_t *classes, uint32_t n)
+{
+    NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *p;
+    unsigned i, k, e;
+    int rc = AGPU_OK;
+    if (!n) return AGPU_OK;
+    if (!(p = mk_alloc(sizeof(*p)))) return AGPU_ENOMEM;
+    if (uControl(c, c->hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, p, sizeof(*p))) rc = AGPU_EIO;
+    for (i = 0; !rc && i < n; i++) {
+        int engine = 0, listed = 0;
+        for (e = 0; e < sizeof(engineClasses) / sizeof(engineClasses[0]); e++) if ((classes[i] & 0xff) == engineClasses[e].lo) engine = 1;
+        for (k = 0; k < p->numClasses && k < NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE; k++) if (p->classList[k] == classes[i]) listed = 1;
+        if (!engine || !listed || classes[i] <= 0x9000) rc = AGPU_EINVAL;
+    }
+    mk_free(p, sizeof(*p));
+    return rc;
 }
 
 int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *o)
@@ -1006,6 +1028,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     if (!(nvc_accel_features() & AGPU_FEATURE_EXEC)) return AGPU_ENOSYS;
     if (runlist != AGPU_ENGINE_RUNLIST_GR) return AGPU_ENOSYS;          /* copy and video runlists: later */
     if (!c->hVASpace) return AGPU_ENOTREADY;
+    if ((e = classesAllowed(c, classes, n))) return e;
+    e = AGPU_EIO;
     if (c->kvaUsed + CHAN_BLOCK > c->kvaSize || !doorbellMap()) return AGPU_ENOSPC;
     ch = mk_alloc(sizeof(*ch));
     if (!ch) return AGPU_ENOMEM;
