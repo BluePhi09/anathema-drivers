@@ -28,7 +28,7 @@ bool screen_is_open(void);
 void picture_keep(void);
 void picture_line(const char *text, bool draw);
 void picture_again(const char *when, bool last);
-void picture_over(void);
+void picture_over(void);                 // called for the first frame that shows something (scanpipe.cpp)
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);
 

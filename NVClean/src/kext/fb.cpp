@@ -589,7 +589,6 @@ void NVCleanFB::accelWatch(void *ctx)
         if (frames != base) {
             if (!first) {
                 first = now;
-                picture_over();
                 mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
             }
             if (!s->accelGood && now - first >= kAccelGoodNs) {

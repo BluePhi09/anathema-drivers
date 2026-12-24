@@ -10,13 +10,16 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../mk.h"
 #include "../accel.h"
+#include "kext.h"
 #include "scanpipe.h"
 #include "scanq.h"
 #include "cardcopy.h"
 #include "surffence.h"
+#include "bootpic.h"
 
 // At 60 Hz three frames. A writer that has not finished by then is not waited for again for a while (sfr_penalize), so
 // one that never signals cannot stop the desktop.
+static const uint64_t kHoldNs = 60000000000ULL;     // a screen that stays black longer is meant to be
 static const uint64_t kFenceWaitNs = 50000000ULL, kSayNs = 10000000000ULL;
 
 struct ScanFrame {
@@ -47,6 +50,10 @@ struct ScanPipe {
     uint64_t second;                    // offset of the second lit surface; 0: there is none
     bool atSecond, flipping;            // which is shown; pictures are made in the other one
     uint64_t flips, blankNs, blankMaxNs;
+    // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
+    // they are made, counted and answered as ever, but the surface with the picture from the start stays on the screen
+    bool begun;
+    uint64_t heldSince, held;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
 };
@@ -188,7 +195,11 @@ static void worker(void *ctx)
         if (card) {
             const bool hidden = p->flipping && blank(p, &blanked);
             card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden != p->atSecond ? p->second : 0, &twin);
-            if (card && hidden) {
+            const PicScreen made = { (volatile uint32_t *)(p->va + (p->atSecond ? 0 : p->second)), p->pitch, p->w, p->h };
+            if (card && hidden && !p->begun && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
+                if (!p->held++) p->heldSince = t1;
+            } else if (card && hidden) {
+                p->begun = true;
                 if (nvc_display_flip(!p->atSecond) == 0) {
                     p->atSecond = !p->atSecond;
                     p->flips++;
@@ -201,14 +212,16 @@ static void worker(void *ctx)
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
         const bool ok = !p->dark && (card || (!stale && copy(p, c.f)));
         const uint64_t t2 = mk_now_ns();
+        const bool hold = card && !p->begun && p->held;
+        if (ok && !hold && !p->begun) p->begun = true;
         drop(&c);
         IOLockLock(p->lock);
         const uint64_t seq = p->q.finish();
         p->finishedAt = t2;
         static bool first, bad;
-        const bool sayFirst = ok && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
+        const bool sayFirst = ok && !hold && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
         if (ok) {
-            first = true;
+            first = first || !hold;
             p->copied++;
             p->shownAll++;
             p->byCard += card;
@@ -225,6 +238,8 @@ static void worker(void *ctx)
         p->gaveUp += gaveUp;
         say(p, t2);
         IOLockUnlock(p->lock);
+        if (sayFirst) picture_over();
+        if (sayFirst && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
         if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
