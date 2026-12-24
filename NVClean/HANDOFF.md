@@ -32,7 +32,7 @@ limits and speed, two boots, and `race`, one boot. **Vulkan, through NVK, two bo
 
 - **From here:** the early hold of the screen, the record with its writer thread, time budget and history, the skip rule, the panic screen, the orderly end of a failed start, the
   driver's GPU tests, Turing's compute program, the checks and refusals that say what RM refused, `agpu-smoke --limits/--speed/--log`.
-- **From `main`:** the display pipe for WindowServer on Blackwell (`nvc_pipe`, `scanpipe.cpp`, `cardcopy.cpp`; off unless asked for), interface 1.3 with surface twins, large RM buffers in one
+- **From `main`:** the display pipe for WindowServer on Blackwell (`scanpipe.cpp`, `cardcopy.cpp`; by itself on GA104, GA107 and GB20x, on Turing only with `nvc_accel=1`: README, "The desktop on the card"), interface 1.3 with surface twins, large RM buffers in one
   piece, the stack watch, map handles that are never used again (they end the crash of `agpu-smoke --race`, which was the program's: IOKit gives a program one mapping per buffer).
 - **Who may open the GPU interface is as on `main`:** root, WindowServer and the user who is logged in. `nvc_gpuclient=0` narrows it. Channels in total: 256.
 - **One rule made of two, the record:** a stage or an error line is on the drive before the start goes on, a writer thread follows with the rest, and after a boot that died in the start every line waits.

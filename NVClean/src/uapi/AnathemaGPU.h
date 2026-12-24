@@ -28,7 +28,7 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 3                        /* additions only: selectors, parameters, feature bits, struct tails.
+#define AGPU_ABI_MINOR 4                        /* additions only: selectors, parameters, feature bits, struct tails.
                                                    1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP. 1.3: SURFACE_TWIN */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
@@ -65,11 +65,15 @@ enum agpu_selector {
     AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
     AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
     AGPU_SURFACE_TWIN      = 0x4b, /* 1.3: struct in: agpu_surface_twin  out: AGPU_TWIN_* */
+    AGPU_METAL_OFF         = 0x4c, /* 1.4: in: AGPU_METAL_*  out: 1 when this call did it. WindowServer only: Metal and the
+                                      display pipes go off for this start, the desktop is drawn without the card */
     AGPU_SELECTOR_LIMIT    = 0x80
 };
 
 /* ---- GETPARAM ----------------------------------------------------------------------------------------------------
  * 1..0xff: nouveau's NOUVEAU_GETPARAM_* meanings. 0x100 and up: ours. An unknown parameter: kIOReturnBadArgument. */
+enum { AGPU_METAL_NO_DEVICE = 0, AGPU_METAL_NO_ANSWER = 1 };    /* nothing installed that could draw; the card did not do a small job */
+
 enum agpu_param {
     AGPU_PARAM_PCI_VENDOR       = 3,
     AGPU_PARAM_PCI_DEVICE       = 4,

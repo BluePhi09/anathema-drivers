@@ -32,6 +32,7 @@ typedef struct task *task_t;
 #define kIOReturnNoResources     ((IOReturn)0xe00002be)
 #define kIOReturnNoDevice        ((IOReturn)0xe00002c0)
 #define kIOReturnNotPrivileged   ((IOReturn)0xe00002c1)
+#define kIOReturnNotPermitted    ((IOReturn)0xe00002e2)
 #define kIOReturnBadArgument     ((IOReturn)0xe00002c2)
 #define kIOReturnExclusiveAccess ((IOReturn)0xe00002c5)
 #define kIOReturnUnsupported     ((IOReturn)0xe00002c7)

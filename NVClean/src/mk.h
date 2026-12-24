@@ -177,6 +177,7 @@ enum { MK_SYNC_NONE, MK_SYNC_ERRORS, MK_SYNC_ALL };
 void mk_trace_sync(int lines, int drive);
 /* 1: the boot before this one ended inside the start (a hang, a reset, a panic) */
 int mk_start_died(void);
+int mk_boot_died(void);                  /* the last boot stopped in the card's start; mk_start_died also counts the ones before it */
 
 /* ---- embedded firmware --------------------------------------------------------------------------------------- */
 /* The xz-compressed images linked into the kext by the build (see tools/embed_firmware.sh). */
@@ -209,7 +210,7 @@ enum {
     NVC_FAMILY_NONE = 0,
     NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
     NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
-    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA107 ran, the rest opt-in */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
 };
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
@@ -253,6 +254,8 @@ typedef struct {
 
 /* The time limit for the whole start, seconds (boot-arg nvc_timeout, default 100, at least 10). */
 uint32_t mk_start_limit_s(void);
+void mk_start_limit(uint32_t seconds);  /* for this start, unless nvc_timeout is given */
+void mk_start_ran_late(void);           /* the time limit fired: before drawing is released (src/kext/fb.cpp) */
 
 /* progress, called from the start-up thread */
 typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);
@@ -278,6 +281,7 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 int nvc_display_flip_pending(void);

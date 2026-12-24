@@ -297,9 +297,10 @@ void NVCleanGPU::progress(void *ctx, const char *stage, int done, int ok)
     if (done && !ok) mk_log("stage failed: %s", stage);
 }
 
-bool NVCleanGPU::begin(UpFn fn, void *ctx)
+bool NVCleanGPU::begin(UpFn fn, void *ctx, RecordFn record)
 {
     upFn = fn;
+    recordFn = record;
     upCtx = ctx;
     pci->retain();      // never given back: RM reads the card's config space through it and is not stopped once it runs
     pci->setMemoryEnable(true);
@@ -319,7 +320,12 @@ void NVCleanGPU::thread(void *arg)
     const int opened = persist_open(30000);
     mk_stack_report("state file");     // the Data volume's open and read on this thread
     reset_reason_note();
-    if (opened != 0) {
+    const bool rests = g->recordFn && !g->recordFn(g->upCtx, opened == 0) && opened == 0;
+    if (rests) {
+        mk_console("nvclean: the last start stopped while starting the card: leaving it alone for this one");
+        mk_trace_pin("the last start stopped while starting the card: left alone for this one");
+        persist_result("skipped");
+    } else if (opened != 0) {
         mk_console("nvclean: the card did not finish starting in the last boots: leaving it alone for this boot. The next "
                    "boot tries once more; nvc_force=1 always starts it, nvc=0 never.");
         mk_trace_pin("the card did not finish starting in the last boots: left alone for this boot");

@@ -279,6 +279,9 @@ static bool familySizesFit()
 static bool gpu3DUnder(IOService *pci, bool expected)
 {
 	if (!pci) return false;
+	// NVClean says it on the device itself, before the card is up: WindowServer waits for the start's end, and what does not
+	// work out is taken back (AnathemaMetalOff). The search below finds only services published under the device.
+	if (pci->getProperty(kAnaGPU3DKey) == kOSBooleanTrue) return true;
 	const OSSymbol *key = OSSymbol::withCString(kAnaGPU3DKey);
 	OSDictionary *m = key ? IOService::propertyMatching(key, kOSBooleanTrue) : nullptr;
 	OSSafeReleaseNULL(key);
@@ -348,8 +351,9 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	st.pciID = pciID;
 	st.nouveau = nouveau;
 	st.metal = metal;
-	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	// virtio-gpu, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
+	// AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
+	st.pipes = anaPipesOn(metal, virtio || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
@@ -366,7 +370,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		// WindowServer composites with Metal only on a display's own accelerator: GPUWrangler pairs the display with
 		// this one, so the Metal device (the Metal layer's plugin, which works through Vulkan and only takes this
 		// accelerator's registry ID) is named here, where metal_policy.h says Metal is on; else nothing changes.
-		if (metal) {
+		if (metalOn(ga)) {
 			IOService *svc = (IOService *)self;
 			// what Metal and CoreDisplay read on an accelerator (spec 03, step 6): a revision number (>= 2 adds a
 			// capability bit), and none of the marks that make Metal skip a device
@@ -404,6 +408,11 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 				stats->release();
 			}
 			IOLog("anathema-ga: Metal plugin AnathemaMetal (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
+			if (metalTurnedOff(ga)) {       // the card's driver took it back meanwhile
+				svc->removeProperty("MetalPluginName");
+				svc->removeProperty("MetalPluginClassName");
+				svc->removeProperty("IOAccelDisplayPipeCapabilities");
+			}
 		}
 		((IOService *)self)->registerService();
 	}

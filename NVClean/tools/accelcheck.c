@@ -96,7 +96,7 @@ int main(void)
     CHECK(!mapped() && !memories() && count(0) == idle);
 
     /* a channel: its block and error notifier mapped for the kernel, itself still a user's (not privileged) */
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && ch);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
     CHECK(channelPriv == 0 && mapped() == 2);
     if (ch) {
         CHECK(!nvc_accel_chan_error(ch));
@@ -105,19 +105,19 @@ int main(void)
         nvc_accel_chan_free(c, ch);
     }
     CHECK(!mapped());
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && ch);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
     if (ch) { completion(ch); nvc_accel_chan_free(c, ch); }
     /* refusals of its CPU mappings reach the caller and leave nothing behind */
     idle = count(0);
     failMap = NV_ERR_NO_MEMORY;
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
     failMap = 0; failDup = NV_ERR_INVALID_ARGUMENT;
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
     failDup = 0;
 
     /* close with a buffer and a channel alive: everything goes but the completion event's client (device, subdevice, event) */
     CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) == AGPU_OK);
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && mapped() == 2);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && mapped() == 2);
     nvc_accel_close(c);
     CHECK(!mapped() && !memories() && count(0) == 4 && count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1);
     if (fails) return 1;

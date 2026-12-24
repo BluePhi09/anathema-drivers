@@ -30,13 +30,14 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 | Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38 and Vulkan through NVK, two boots; race 40/40, one boot; fault not run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
 | Ampere GA107 | RTX 3050 Ti Laptop (`10de:25a0`) | as Blackwell | in a VM (22 December 2026), a card without outputs: GPU work, Vulkan and Metal run (below); no native boot |
-| other Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+| Ampere GA104 | RTX 3070 (`10de:2484`) | as Blackwell | in a VM (23 December 2026), with its own display over DisplayPort at 1440x900: GPU work, Metal suites, and a desktop drawn by the card with the arguments under "A disk for the desktop on the card"; no native boot |
+| other Ampere GA10x, Ada | other RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
 
 ### Cards without outputs (`NVCleanRender`)
 
 The second GPU of most laptops (PCI class 3D controller) shows no picture: every connector hangs on the processor's graphics. The boot
 screen is not on such a card, so there is no framebuffer and the console is left alone. NVClean starts GSP and offers the GPU user client,
-and AnathemaAccel gives the card an accelerator of its own for Metal, without display pipes (`anametal=0`: none). Taken by default on GA107 only;
+and AnathemaAccel gives the card an accelerator of its own for Metal, without display pipes (`anametal=0`: none). Taken by default on the Ampere chips that have run, seen on GA107 only;
 `nvc_render=1` tries it on a Turing or Blackwell card, which has never been done.
 
 Run on an RTX 3050 Ti Laptop (ROG Flow X13) in a VM with macOS 27.3: `agpu-smoke` 37 of 37, `--race` and `--fault` 40 of 40; NVK's 163 conformance
@@ -61,7 +62,10 @@ limits, and have the faults listed below: **none of them may be handed out**). T
 
 - **Root, WindowServer (user 88) and the console user's programs**, as AnathemaVirtGPU: every program of every user who is logged in at the machine
   (`kIOClientPrivilegeLocalUser`), with no question to the user. AnathemaMetal opens it inside each app, so Metal in apps needs it. `nvc_gpuclient=0`
-  narrows it to root and WindowServer.
+  narrows it to root and WindowServer. So does `nvc_accel=0`, and so does the driver itself in a start in which it took the desktop back from the card.
+- **A process whose work the driver had to end three times**, because it kept the card from everybody else, gets no new connection and no more work onto the card. A new process of the
+  same program gets the card again, so a browser goes on once it has started its graphics process anew. After nine such jobs of one program within 30 minutes, in however many
+  processes, the program is out until the next start. A program is its code, whoever runs it; other programs go on (`src/kext/strikes.h`). WindowServer is never refused.
 - **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
 
   | | One program | All together |
@@ -142,7 +146,33 @@ Copy them once, after a normal boot (Apple's boot framebuffer works without the 
 them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED="gsp_ga10x.bin ucodes_ga10x.bin"
 ./build.sh` would embed them instead, for a collection that has the room.
 
-### A disk for the desktop on the card (experimental, `nvc_pipe=1`)
+### The desktop on the card
+
+On the chips in `nvc_desktop_by_default` (`src/nvos/family.c`: GA104, GA107, GB20x) WindowServer draws the desktop on the card by itself, without a boot argument.
+On Turing only with `nvc_accel=1`. When it does not work out, the driver goes back to a desktop drawn by the processor **in the same start**:
+
+- the card or its display did not start, or the firmware files or the Metal layer are missing;
+- the card did not do a small job (a 64 KB fill, 3 s) that WindowServer gives it before its first picture;
+- no picture came within 45 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
+- WindowServer ended twice, each time within 90 s.
+
+The monitor has to be connected and switched on when the PC starts: without a boot screen from the firmware on the card (`no usable boot screen` in the log) the driver leaves
+a card with outputs alone for that start.
+
+On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
+that in the lit surface, leaves it alone, and nothing counts against the card.
+
+What happened is kept in `/private/var/db/nvclean.accel` (`src/kext/accelstate.h`), and the companion app says it once:
+
+- one start that failed: the next one tries again; the second in a row: off until another build of the driver;
+- a start that stopped without WindowServer ending in order (a hang, a panic, a power cut) before the desktop had been there for half an hour: the next start is plain,
+  the one after tries once more, and a second such end means off, as above. So a machine that hangs some minutes after each login does it twice and no more. One that hangs only after more than half an hour is
+  not noticed: a hang looks the same as a power cut;
+- no record can be written: plain;
+- **the card itself does not finish starting** (nothing answers, or the machine stops during it): after 100 s the start is given up and the desktop comes without the card. The next start gives it 40 s.
+  When that fails too, the card is left alone at every start and the firmware's picture stays, so that nobody waits again. The slowest of 64 logged starts on real cards took 13 s. Waiting for the disk is not part of the limit.
+
+"Off" ends with another build of the driver, another card, `nvc_accel=1`, or "Try again" in the companion app, which removes the file.
 
 What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
 
@@ -153,7 +183,7 @@ What the system drive needs besides macOS 27.3, for WindowServer to draw through
 | the Metal layer, `AnathemaMetal.bundle` | `/System/Library/Extensions/` |
 | the CoreDisplay vendor patch | in the shared cache, which is signed again ad hoc and **no longer carries Apple's signature**: a relaxed check, only for test disks |
 
-Boot arguments: `nvc_pipe=1 anametal=1 anaiop=1 kernel_stack_pages=8`; AnathemaAccel has to be in the kext collection.
+AnathemaAccel has to be in the kext collection. No boot arguments: the loader adds `kernel_stack_pages=8` where there is an NVIDIA display card.
 The mock card needs no firmware files, so a run on the mock does not notice when they are missing.
 
 ## Boot arguments
@@ -161,8 +191,10 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | | |
 |---|---|
 | `nvc=0` | driver off: Apple's boot framebuffer driver keeps the card |
+| `nvc_accel=0` | the processor draws the desktop, the card shows it. `1`: the card draws it, also on chips where that is not the default, and whatever the record says |
+| `nvc_accel_fault=1` | a test: no picture of the desktop ever reaches the screen. `anametalfault=1`: the card's small job counts as not done |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
-| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA104 and GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
 | `nvc_perflog=S` | card without outputs: performance level, power source and temperature to the log every S seconds, when they changed |
 | `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
@@ -173,17 +205,17 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_reg="Key=Value;..."` | NVIDIA registry options, as the Linux module's `NVreg_RegistryDwords` (e.g. `RmRcWatchdog=1` turns RM's watchdog on; it is off by default) |
 | `nvc_gsponly=1` | start the GPU (GSP up, checked) but not the display; BAR1 goes back to physical mode after the checks, so the boot screen keeps working. GPU clients are refused in this state: RM needs BAR1 |
 | `nvc_gsponly=2` | the same, but BAR1 stays with RM, so GPU clients (`tools/agpu-smoke.c`) can run without the display. Only where RM's mapping still reaches the boot screen (checked page by page; seen so on Blackwell, never on Turing); otherwise as `nvc_gsponly=1` |
-| `nvc_gpuclient=0` | the GPU interface opens only for root and WindowServer, not for the console user's programs (the default lets them in: Metal in apps) |
+| `nvc_gpuclient=0` | the GPU interface opens only for root and WindowServer, not for the console user's programs: `1`, the default: also for the console user's (Metal in apps) |
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
 | `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |
-| `nvc_early=0` | with `nvc_pipe=1`: offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
-| `nvc_pipecopy=1` | with `nvc_pipe=1`: the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again. With a Metal layer that knows surface twins the frames never leave video memory: on a GB206 at 2560x1440, 59.95 Hz, scrolling went from 28 to 59 frames a second |
+| `nvc_early=0` | offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
+| `nvc_pipecopy=0` | the processor copies the frames to the screen. By default the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again. With a Metal layer that knows surface twins the frames never leave video memory: on a GB206 at 2560x1440, 59.95 Hz, scrolling went from 28 to 59 frames a second |
 | `nvc_pipecopy_fail=N` | a test: the N-th copy by the card fails. Pictures the display shows from video memory are then older in their pages: the last one stays on the screen until the Metal layer has written the pages again |
-| `nvc_pipeflip=1` | with `nvc_pipecopy=1`: the card makes each picture in a second surface and the display switches to it at the vertical blank, so no half-drawn picture is shown. Takes the video memory of one more picture |
+| `nvc_pipeflip=0` | frames are copied into the picture that is shown. By default, with the card's copies, the card makes each picture in a second surface and the display switches to it at the vertical blank, so no half-drawn picture is shown. Takes the video memory of one more picture |
 | `nvc_bar1check=0` | start the display even when the BAR1 test after start fails |
 | `nvc_sync=N` | how much the start waits for the record. Not given: for each stage and each error line (see below). 1: full logging, every new line from the end of `rm_init_adapter` to the end of the display start is on the drive before the code goes on. 2: the same for the whole start. 0: never for the drive's own cache. `nvc_pause`, and a start after a boot that died in one, go line by line by themselves. A disk that takes 5 s for one write, or a third of the time limit for all of them, is not waited for any longer |
-| `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
+| `nvc_timeout=S` | time limit for the whole start (default 100 s, 40 s after a start that ran into it): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |

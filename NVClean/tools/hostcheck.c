@@ -122,8 +122,8 @@ int main(void)
     CHECK(family(0x2d04, 0x1b6000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX 5060 Ti */
     CHECK(family(0x2c34, 0x1b3000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX PRO 4000 Blackwell */
     CHECK(family(0x2c34, 0xffffffffu, 0) == -1);                      /* BAR0 does not answer */
-    CHECK(family(0x2484, 0x174000a1u, 0) == -1);                      /* RTX 3070: refused ... */
-    CHECK(family(0x2484, 0x174000a1u, 1) == NVC_FAMILY_GA10X_AD10X);  /* ... unless nvc_untested=1 */
+    CHECK(family(0x2484, 0x174000a1u, 0) == NVC_FAMILY_GA10X_AD10X);  /* RTX 3070 (GA104): has run */
+    CHECK(family(0x2560, 0x176000a1u, 1) == NVC_FAMILY_GA10X_AD10X);  /* GA106: only with nvc_untested=1 (refused without it, below) */
     CHECK(family(0x25a0, 0x177000a1u, 0) == NVC_FAMILY_GA10X_AD10X);  /* RTX 3050 Ti Laptop (GA107): has run */
     CHECK(family(0x2560, 0x176000a1u, 0) == -1 && family(0x2204, 0x172000a1u, 0) == -1);  /* GA106, GA102: not yet */
     CHECK(family(0x28a0, 0x197000a1u, 0) == -1);                      /* AD107: Ada, not yet */
@@ -170,7 +170,7 @@ int main(void)
     CHECK(sizeof(struct agpu_sync_transfer) == 32 && sizeof(struct agpu_token) == 16);
     CHECK(AGPU_VM_INIT == 0x10 && AGPU_VM_BIND == 0x11 && AGPU_EXEC == 0x12 && AGPU_BO_NEW == 0x40);   /* nouveau's numbers */
     CHECK(AGPU_SYNC_CREATE == 10 && AGPU_SYNC_WAIT == 15);                                             /* anvgpu's */
-    CHECK(AGPU_ABI_VERSION == 0x10003 && AGPU_SURFACE_TWIN == 0x4b && sizeof(struct agpu_surface_twin) == 32 && AGPU_FEATURE_VRAM_MAP == 1ull << 19 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
+    CHECK(AGPU_ABI_VERSION == 0x10004 && AGPU_METAL_OFF == 0x4c && AGPU_SURFACE_TWIN == 0x4b && sizeof(struct agpu_surface_twin) == 32 && AGPU_FEATURE_VRAM_MAP == 1ull << 19 && AGPU_SURFACE_WRITE_FENCE == 0x4a && AGPU_FEATURE_SURFACE_WRITE_FENCE == 1ull << 18);
     CHECK(sizeof(struct agpu_surface_write_fence) == 24 && offsetof(struct agpu_surface_write_fence, sync) == 8);
 
     {   /* the page table lookup */

@@ -539,7 +539,7 @@ int nvc_display_start(nvc_display *out)
     pitch = (best.timings.hVisible * 4 + align - 1) / align * align;
     size = ((NvU64)pitch * best.timings.vVisible + 0xffff) & ~0xffffULL;
     /* nvc_pipeflip: a second surface behind the first, for pictures made while the other is shown */
-    total = mk_boot_arg("nvc_pipeflip", 0) == 1 ? 2 * size : size;
+    total = mk_desktop_offered() && mk_boot_arg("nvc_pipeflip", 1) == 1 ? 2 * size : size;
     mk_memset(&mp, 0, sizeof(mp));
     mp.layout = NvKmsSurfaceMemoryLayoutPitch;
     mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;

@@ -745,9 +745,12 @@ void screen_move(const PE_Video *v)
 bool screen_is_open(void) { return screenOpened; }
 
 
+static uint32_t startLimit = 100;
+void mk_start_limit(uint32_t seconds) { startLimit = seconds; }
+
 uint32_t mk_start_limit_s(void)
 {
-    uint64_t s = mk_boot_arg("nvc_timeout", 100);
+    uint64_t s = mk_boot_arg("nvc_timeout", startLimit);
     return s < 10 ? 10 : s > 3600 ? 3600 : (uint32_t)s;
 }
 

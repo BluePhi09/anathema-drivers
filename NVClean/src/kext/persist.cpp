@@ -53,6 +53,8 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/fcntl.h>
@@ -63,6 +65,7 @@
 #include <i386/machine_routines.h>
 #include "../mk.h"
 #include "kext.h"
+#include "accelstate.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 
@@ -82,6 +85,7 @@ static vfs_context_t ctx;
 static char stage[128] = "loaded";   // under traceLock, so that a new stage never waits for the disk to be set
 static char result[16] = "running";
 static unsigned attempts;
+static bool bootDied;
 static IOService *owner;
 static char *recBuf;                    // kRecord bytes, composed under lock
 static off_t histAt;                    // this boot's line in the history (all under lock)
@@ -340,6 +344,7 @@ unsigned trace_panic_lines(char (*out)[200], unsigned max)
 }
 
 int mk_start_died(void) { return attempts != 0; }
+int mk_boot_died(void) { return bootDied; }
 
 // The newest trace line as text, for the console progress line.
 static void lastTrace(char *out, size_t size)
@@ -710,7 +715,8 @@ int persist_open(uint32_t timeout_ms)
     for (const char *p = prevAttempts; *p >= '0' && *p <= '9'; p++) prev = prev * 10 + (unsigned)(*p - '0');
 
     lockRec();
-    if (!strcmp(prevResult, "running")) {
+    bootDied = !strcmp(prevResult, "running");
+    if (bootDied) {
         bool sameBuild = !strcmp(prevBuild, NVC_BUILD_ID);
         attempts = sameBuild ? prev + 1 : 1;
         if (!sameBuild)
@@ -756,6 +762,168 @@ void persist_result(const char *r)
     histUpdate();
     writeLocked(true, true);
     unlockRec();
+}
+
+// ---- which program is this (strikes.h) ---------------------------------------------------------------------------------
+extern "C" const uint8_t *cs_get_cdhash(proc_t p);
+extern "C" uint64_t proc_uniqueid(proc_t p);
+extern "C" vnode_t proc_getexecutablevnode(proc_t p);         // with an iocount
+
+void program_id(uint8_t id[20], uint64_t *process)
+{
+    bzero(id, 20);
+    proc_t const p = proc_self();
+    *process = proc_uniqueid(p);
+    if (const uint8_t *h = cs_get_cdhash(p)) { memcpy(id, h, 20); proc_rele(p); return; }
+    if (vnode_t v = proc_getexecutablevnode(p)) {      // no signature: the file
+        struct vnode_attr a;
+        VATTR_INIT(&a);
+        VATTR_WANTED(&a, va_fsid); VATTR_WANTED(&a, va_fileid);
+        vfs_context_t c = vfs_context_create(nullptr);
+        if (c && !vnode_getattr(v, &a, c)) { memcpy(id, &a.va_fsid, 4); memcpy(id + 4, &a.va_fileid, 8); }
+        if (c) vfs_context_rele(c);
+        vnode_put(v);
+    }
+    id[19] = 1;
+    proc_rele(p);
+}
+
+// ---- nvclean.accel: whether the desktop may be drawn on the card (accelstate.h) ---------------------------------------
+// Text of a fixed size in one sector, on the drive before anything is tried. The companion app reads it for its message.
+// One thread writes it as long as the system runs: a failure may come hours after persist_close, and on WindowServer's own
+// thread, whose user may not write there.
+static const char kAccelPath[] = "/private/var/db/nvclean.accel";
+static const unsigned kAccelSize = 512;
+static IOLock *accelLock;
+static AccelRecord accel;               // under accelLock, as the rest here
+static char accelCard[32];              // the card it is about
+static char accelWhy[160];
+static uint32_t accelAsked, accelDone;
+static bool accelKept;
+
+static int accelFile(vfs_context_t c, char *t, bool write)
+{
+    vnode_t v = nullptr;
+    int e = vnode_open(kAccelPath, O_CREAT | FREAD | FWRITE, 0644, 0, &v, c);
+    if (e) return e;
+    uio_t u = vnode_isreg(v) ? uio_create(1, 0, UIO_SYSSPACE, write ? UIO_WRITE : UIO_READ) : nullptr;
+    if (!u) {
+        e = EINVAL;
+    } else {
+        uio_addiov(u, CAST_USER_ADDR_T(t), kAccelSize);
+        e = write ? VNOP_WRITE(v, u, IO_SYNC, c) : VNOP_READ(v, u, 0, c);
+        if (write && !e && uio_resid(u)) e = ENOSPC;
+        uio_free(u);
+        if (write && !e) VNOP_IOCTL(v, F_FULLFSYNC, nullptr, 0, c);
+    }
+    vnode_close(v, FREAD | FWRITE, c);
+    return e;
+}
+
+static void accelKeeper(void *)
+{
+    vfs_context_t c = vfs_context_create(nullptr);
+    char *t = (char *)IOMallocZero(kAccelSize);
+    IOLockLock(accelLock);
+    for (;;) {
+        while (accelAsked == accelDone) IOLockSleep(accelLock, &accelAsked, THREAD_UNINT);
+        const uint32_t n = accelAsked;
+        int e = ENOMEM;
+        if (c && t) {
+            memset(t, '\n', kAccelSize);
+            const int len = snprintf(t, kAccelSize, "nvclean-accel 1\nbuild %s\ncard %s\nstate %s\nbad %u\nhung %u\nlate %u\nwhy %s\n",
+                                     NVC_BUILD_ID, accelCard, kAccelName[accel.state], accel.bad, accel.hung, accel.late, accelWhy[0] ? accelWhy : "-");
+            if (len > 0 && len < (int)kAccelSize) t[len] = '\n';
+            IOLockUnlock(accelLock);
+            e = accelFile(c, t, true);
+            IOLockLock(accelLock);
+        }
+        if (e) mk_log("acceleration record: write failed (%d)", e);
+        accelKept = !e;
+        accelDone = n;
+        IOLockWakeup(accelLock, &accelDone, false);
+    }
+}
+
+// accelLock held. Written when it returns true; a disk that takes longer than five seconds is not waited for.
+static bool accelKeep(const char *why)
+{
+    AbsoluteTime until;
+    strlcpy(accelWhy, why ? why : "", sizeof(accelWhy));
+    const uint32_t mine = ++accelAsked;
+    IOLockWakeup(accelLock, &accelAsked, false);
+    clock_interval_to_deadline(5, NSEC_PER_SEC, &until);
+    while ((int32_t)(accelDone - mine) < 0)
+        if (IOLockSleepDeadline(accelLock, &accelDone, until, THREAD_UNINT) == THREAD_TIMED_OUT) return false;
+    return accelKept;
+}
+
+// On the start-up thread after persist_open, before the card is touched.
+int persist_accel_start(bool want, bool force, const char *cardId, int *card, char *why, size_t size)
+{
+    char b[32] = {}, c[32] = {}, st[16] = {}, bad[8] = {}, hung[8] = {}, late[8] = {};
+    *card = kCardStart;
+    if (!ctx || accelLock) return kAccelNoRecord;       // no Data volume to write to; a second card has no record of its own
+    char *t = (char *)IOMallocZero(kAccelSize + 1);
+    if (!t || !(accelLock = IOLockAlloc()) || mk_thread_start(accelKeeper, nullptr)) {
+        if (t) IOFree(t, kAccelSize + 1);
+        return kAccelNoRecord;
+    }
+    accelFile(ctx, t, false);
+    field(t, "build", b, sizeof(b));
+    field(t, "state", st, sizeof(st));
+    field(t, "card", c, sizeof(c));
+    field(t, "bad", bad, sizeof(bad));
+    field(t, "hung", hung, sizeof(hung));
+    field(t, "late", late, sizeof(late));
+    field(t, "why", why, size);
+    IOFree(t, kAccelSize + 1);
+    IOLockLock(accelLock);
+    accel.state = accelStateOf(st);
+    accel.bad = bad[0] >= '0' && bad[0] <= '9' ? (uint32_t)(bad[0] - '0') : 0;
+    accel.hung = hung[0] >= '0' && hung[0] <= '9' ? (uint32_t)(hung[0] - '0') : 0;
+    accel.late = late[0] == '1';
+    strlcpy(accelCard, cardId, sizeof(accelCard));
+    const bool same = !strcmp(b, NVC_BUILD_ID) && !strcmp(c, cardId), any = b[0] != 0;
+    const AccelRecord before = accel;
+    *card = accelCardAtStart(accel, same, force, mk_boot_died());
+    const bool stopped = same && accel.state == kAccelTrying;
+    const bool leave = *card == kCardLeave;
+    const bool use = !leave && want && !force && accelAtStart(accel, true, false);
+    if (leave) strlcpy(why, "the card did not finish starting, twice in a row", size);
+    else if (stopped && !use) strlcpy(why, "the last start stopped before the desktop had run for a while", size);
+    const bool changed = !any || !same || force || use || accel.state != before.state || accel.bad != before.bad || accel.hung != before.hung || accel.late != before.late;
+    // a card that never draws the desktop gets a file only when there is something to say
+    const bool kept = !changed || (!want && !any && !accel.hung) || accelKeep(use ? "" : why);
+    const int rc = leave ? kAccelStaysOff : force || !want ? kAccelNotWanted : !kept ? kAccelNoRecord : use ? kAccelUse
+                 : accel.state == kAccelOff ? kAccelStaysOff : kAccelRests;
+    IOLockUnlock(accelLock);
+    return rc;
+}
+
+void persist_accel_result(bool good, const char *why)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    if (good) accelGood(accel); else accelFailed(accel);
+    accelKeep(why);
+    IOLockUnlock(accelLock);
+}
+
+void persist_accel_card(bool late, bool write)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    if (accelCardOver(accel, late) && write) accelKeep(accelWhy[0] ? accelWhy : late ? "the card did not finish starting" : "");
+    IOLockUnlock(accelLock);
+}
+
+void persist_accel_server(bool there, bool some)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    if (accelServerThere(accel, there, some)) accelKeep("");
+    IOLockUnlock(accelLock);
 }
 
 void persist_close(void)

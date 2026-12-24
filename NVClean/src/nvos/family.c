@@ -127,8 +127,21 @@ int nvc_family_of_boot42(NvU32 boot42)
     }
 }
 
-/* GA107 (RTX 3050 Ti Laptop, 10de:25a0, in a VM) has run. GA102-GA106 and Ada use the same code, but nobody has tried them. */
-int nvc_ampere_ran(NvU32 boot42) { return ((boot42 >> 20) & 0x3ff) == 0x177; }
+/* GA104 (RTX 3070, 10de:2484, with its own display) and GA107 (RTX 3050 Ti Laptop, 10de:25a0, no outputs) have run, both in
+ * a VM. GA102, GA103, GA106 and Ada use the same code, but nobody has tried them. */
+int nvc_ampere_ran(NvU32 boot42)
+{
+    NvU32 chip = (boot42 >> 20) & 0x3ff;
+    return chip == 0x174 || chip == 0x177;
+}
+
+/* WindowServer has drawn on a GA104 and a GB206 with their own displays. Turing's display path is the same code, but its desktop
+ * has only been drawn by the processor so far: there only with nvc_accel=1. The chips of a family this driver takes at all share
+ * their classes, and a chip that fails falls back by itself (accelstate.h). */
+int nvc_desktop_by_default(int family)
+{
+    return family == NVC_FAMILY_GA10X_AD10X || family == NVC_FAMILY_GB20X;
+}
 
 int nvc_gpu_family(nvc_gpu_desc *d)
 {
@@ -158,7 +171,7 @@ int nvc_gpu_family(nvc_gpu_desc *d)
         return 0;
     }
     if (f == NVC_FAMILY_GA10X_AD10X && !nvc_ampere_ran(v) && !mk_boot_arg("nvc_untested", 0)) {
-        mk_log("10de:%04x is %s: only GA107 has run, this chip has never been tried; boot with nvc_untested=1 to try it",
+        mk_log("10de:%04x is %s: only GA104 and GA107 have run, this chip has never been tried; boot with nvc_untested=1 to try it",
                d->device, nvc_family_name(f));
         return 0;
     }
