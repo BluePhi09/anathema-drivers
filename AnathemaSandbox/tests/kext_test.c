@@ -776,6 +776,16 @@ int main(void) {
     /* the real one; two programs are enforced */
     bootargs = "ansb_enforce=1 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
     anx_off = 0, anx_eval_on = anx_enforce_self = 1, anx_conf.ops = anx_ops, anx_L = (struct anx_log){ 0 };
+    /* the sum arrives as it was given: 2 is not 1 */
+    static const char *const sums[] = { "ansb_enforce_own=0", "ansb_enforce_own=1", "ansb_enforce_own=2", "ansb_enforce_own=3", "ansb_enforce_own=2" /* with ansb_eval=0 */ };
+    static const int want[] = { 0, 1, 2, 3, 0 };
+    const char *real = bootargs;
+    for (int i = 0; i < 5; i++) {
+        bootargs = sums[i], anx_enforce_own = 0, anx_eval_on = i != 4;
+        anx_read_enforce_own();
+        assert(anx_enforce_own == want[i]);
+    }
+    bootargs = real, anx_enforce_own = 0, anx_eval_on = 1;
     assert(!anx_sbx_start(0, 0) && reg == anx_ops && anx_eval_on && reg[158] == (const void *)anx_fork_check);
     test_exec_names();
     test_reinit();

@@ -264,6 +264,10 @@ static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test thei
  *    content processes). They were written to live inside it and trust it to hold a taken-over page back.
  * 2: the system's own programs that take in what strangers made (anx_hostile_input in calls.h: WebKit's). */
 static int anx_enforce_own;
+static void anx_read_enforce_own(void) {
+    PE_parse_boot_argn("ansb_enforce_own", &anx_enforce_own, sizeof anx_enforce_own);
+    if (!anx_eval_on) anx_enforce_own = 0; /* a sum of bits, not a yes or no */
+}
 static int anx_own(struct proc *p) {
     if (!anx_enforce_own) return 0;
     lck_mtx_lock(anx_Pl);
@@ -2111,6 +2115,8 @@ static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
         at = anx_cat(b, sizeof b, at, anx_enforce_proc);
         at = anx_cat(b, sizeof b, at, ")");
     }
+    at = anx_cat(b, sizeof b, at, " enforce_own=");
+    at += anx_fmt_u(b + at, sizeof b - at, (uint64_t)anx_enforce_own);
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
         at = anx_cat(b, sizeof b, at, " ");
         at = anx_cat(b, sizeof b, at, names[i]);
@@ -2227,11 +2233,10 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
-    PE_parse_boot_argn("ansb_enforce_own", &anx_enforce_own, sizeof anx_enforce_own);
     PE_parse_boot_argn("ansb_spawnattr", &anx_spawnattr_on, sizeof anx_spawnattr_on);
     anx_enforce = anx_eval_on && anx_enforce;
     anx_enforce_self = anx_eval_on && anx_enforce_self;
-    anx_enforce_own = anx_eval_on && anx_enforce_own;
+    anx_read_enforce_own();
     /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
     read_random(anx_ext_key, sizeof anx_ext_key);
     uint64_t seed;
