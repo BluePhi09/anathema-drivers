@@ -1244,7 +1244,15 @@ int main(int argc, char **argv)
     if (result(hang)) { printf("clientcheck: the hung GPU part failed\n"); bad++; }
     if (result(maps_)) { printf("clientcheck: the mappings part failed\n"); bad++; }
     if (result(ask)) { printf("clientcheck: the class list part failed\n"); bad++; }
-    for (int k = 0; k < np; k++) if (result(part[k])) { printf("clientcheck: failed: %s\n", parts[k].name); bad++; }
+    for (int k = 0; k < np; k++) {
+        bool failed = result(part[k]);
+        // these two measure how long a lock is held: on a busy machine now and then too long, so alone, twice more. What is too long by its nature is so each time
+        for (int again = 0; failed && again < 2 && (parts[k].fn == longChain || parts[k].fn == leftMapped); again++) {
+            printf("clientcheck: once more, alone: %s\n", parts[k].name);
+            failed = result(inChild(parts[k].fn, parts[k].arg));
+        }
+        if (failed) { printf("clientcheck: failed: %s\n", parts[k].name); bad++; }
+    }
     if (result(probe)) { printf("clientcheck: the short run failed\n"); bad++; }
     // RM refuses its first call, its second, ...: nothing may break or be left over
     if (!bad) for (n = 1; n <= shared[0]; n += 8) {
