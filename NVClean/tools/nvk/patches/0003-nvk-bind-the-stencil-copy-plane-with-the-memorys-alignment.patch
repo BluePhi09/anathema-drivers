@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema contributors <anathema@localhost>
+Date: Wed, 23 Dec 2026 16:59:12 -0700
+Subject: [PATCH] nvk: bind the stencil copy plane with the memory's bind
+ alignment
+
+A depth and stencil image has a third plane for stencil copies on Turing and
+Ampere. With a PTE kind it gets its own address range, and
+nvkmd_va_bind_mem() wants multiples of the bind alignment (64 KiB on
+AnathemaGPU), but its offset was aligned to the tiling only. Maps aborted at
+its first D32_SFLOAT_S8_UINT texture.
+
+License: MIT
+---
+ src/nouveau/vulkan/nvk_image.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index fb56a32..12f8331 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1155,6 +1155,11 @@ nvk_image_init(struct nvk_device *dev,
+ 
+       image->stencil_copy_temp.plane_align_B =
+          image->stencil_copy_temp.nil.align_B;
++      if (image->stencil_copy_temp.nil.pte_kind) {
++         image->stencil_copy_temp.plane_align_B =
++            MAX2(image->stencil_copy_temp.plane_align_B,
++                 pdev->nvkmd->bind_align_B);
++      }
+    }
+ 
+    uint64_t plane_offset_B = 0;

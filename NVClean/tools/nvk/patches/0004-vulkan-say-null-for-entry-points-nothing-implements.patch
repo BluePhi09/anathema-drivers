@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema contributors <anathema@localhost>
+Date: Wed, 23 Dec 2026 18:06:08 -0700
+Subject: [PATCH] vulkan/util: say NULL for entry points nothing implements,
+ from a list
+
+The entry point tables rely on undefined weak symbols being null. Mach-O has
+no hidden undefined symbols: on macOS each of these names, 1930 for NVK,
+stays in the library, and dyld looks for it in every library of the process
+when the driver is loaded. In macOS 27.3 that takes about half a second of
+processor time in every program that starts Vulkan, with or without a card.
+
+VK_ENTRYPOINTS_MISSING names a file with the names a first link left
+undefined; the tables then hold NULL in their places and the second link has
+nothing to look for.
+
+License: MIT
+---
+ src/vulkan/util/vk_entrypoints_gen.py | 29 +++++++++++++++++++++------
+ 1 file changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index b664ce1..c36c5bd 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -207,7 +207,7 @@ const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
+     % if e.guard is not None:
+ #ifdef ${e.guard}
+     % endif
+-    .${e.name} = ${p}_${e.name},
++    .${e.name} = ${'NULL' if f'{p}_{e.name}' in missing else f'{p}_{e.name}'},
+     % if e.guard is not None:
+ #elif defined(_MSC_VER)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+@@ -242,6 +242,16 @@ ${entrypoint_table('device', device_entrypoints, device_prefixes)}
+ """)
+ 
+ 
++def write_if_different(path, contents):
++    """Leaves an unchanged header's date alone, for what includes it."""
++    if os.path.exists(path):
++        with open(path, 'r', encoding='utf-8') as f:
++            if f.read() == contents:
++                return
++    with open(path, 'w', encoding='utf-8') as f:
++        f.write(contents)
++
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--out-c', required=True, help='Output C file.')
+@@ -315,14 +325,21 @@ def main():
+         'filename': os.path.basename(__file__),
+     }
+ 
++    # Mach-O has no hidden undefined symbols: on macOS an entry point that nothing
++    # implements stays in the library, and dyld searches every library of the
++    # process for it, whenever the driver is loaded.  With a list of those names
++    # (from a first link) the tables say NULL themselves.
++    environment['missing'] = set()
++    if os.environ.get('VK_ENTRYPOINTS_MISSING'):
++        with open(os.environ['VK_ENTRYPOINTS_MISSING'], encoding='utf-8') as f:
++            environment['missing'] = set(f.read().split())
++
+     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype
+     # per entry point.
+     try:
+-        with open(args.out_h, 'w', encoding='utf-8') as f:
+-            guard = os.path.basename(args.out_h).replace('.', '_').upper()
+-            f.write(TEMPLATE_H.render(guard=guard, **environment))
+-        with open(args.out_c, 'w', encoding='utf-8') as f:
+-            f.write(TEMPLATE_C.render(**environment))
++        guard = os.path.basename(args.out_h).replace('.', '_').upper()
++        write_if_different(args.out_h, TEMPLATE_H.render(guard=guard, **environment))
++        write_if_different(args.out_c, TEMPLATE_C.render(**environment))
+ 
+     except Exception:
+         # In the event there's an error, this imports some helpers from mako

@@ -1,0 +1,3198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema contributors <anathema@localhost>
+Date: Wed, 23 Dec 2026 16:59:12 -0700
+Subject: [PATCH] nvk: run on macOS over the AnathemaGPU user client
+
+macOS has no DRM. The GPU driver (NVClean) offers memory, address spaces,
+channels and sync objects through an IOKit user client instead, so this adds
+an nvkmd backend for it and builds NVK without libdrm and libelf there.
+
+- Mappings are made in 64 KiB steps, and ranges of 2 MiB and more are
+  reserved in whole 2 MiB pages, as the resource manager does at a fixed
+  address. The size reported is the one asked for: an image was bound beyond
+  its memory otherwise.
+- The library has no ELF build id. Its LC_UUID, which the linker makes from
+  the contents, is hashed instead; pipelineCacheUUID follows from it.
+- No zcull when the driver has no values for it.
+- Only the three functions the Vulkan loader calls are exported.
+- The option nvk-anathema builds the same on Linux, for tests that stand in
+  for IOKit.
+
+License: MIT
+---
+ meson.build                                   |   2 +-
+ meson.options                                 |   7 +
+ src/nouveau/compiler/nak_bindings.h           |   2 +
+ src/nouveau/meson.build                       |   4 +-
+ src/nouveau/vulkan/meson.build                |  55 +-
+ src/nouveau/vulkan/nvk_device.c               |  12 +-
+ src/nouveau/vulkan/nvk_instance.c             |  10 +
+ src/nouveau/vulkan/nvk_physical_device.c      | 100 ++-
+ src/nouveau/vulkan/nvk_physical_device.h      |   2 +
+ .../vulkan/nvkmd/anathema/AnathemaGPU.h       | 314 ++++++++++
+ .../vulkan/nvkmd/anathema/nvkmd_anathema.h    | 208 +++++++
+ .../nvkmd/anathema/nvkmd_anathema_ctx.c       | 573 ++++++++++++++++++
+ .../nvkmd/anathema/nvkmd_anathema_dev.c       | 358 +++++++++++
+ .../nvkmd/anathema/nvkmd_anathema_iokit.c     | 155 +++++
+ .../nvkmd/anathema/nvkmd_anathema_mem.c       | 232 +++++++
+ .../nvkmd/anathema/nvkmd_anathema_sync.c      | 351 +++++++++++
+ .../vulkan/nvkmd/anathema/nvkmd_anathema_va.c | 219 +++++++
+ src/nouveau/vulkan/nvkmd/nvkmd.c              |   4 +
+ src/nouveau/vulkan/nvkmd/nvkmd.h              |   6 +
+ src/nouveau/winsys/meson.build                |   9 +-
+ src/nouveau/winsys/nouveau_device.c           |  25 +
+ src/nouveau/winsys/nouveau_device.h           |   5 +
+ src/vulkan/runtime/meson.build                |   3 +
+ src/vulkan/runtime/vk_drm_syncobj.c           |   4 +
+ src/vulkan/runtime/vk_image.c                 |   6 +-
+ src/vulkan/runtime/vk_image.h                 |   2 +-
+ 26 files changed, 2633 insertions(+), 35 deletions(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_ctx.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_iokit.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_mem.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_sync.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
+
+diff --git a/meson.build b/meson.build
+index cc66e2f..c1cbdfe 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2231,7 +2231,7 @@ if dep_elf.found()
+   pre_args += '-DUSE_LIBELF'
+ elif with_gallium_radeonsi and with_gfx_compute
+   error('Gallium driver radeonsi requires libelf')
+-elif with_nouveau_vk
++elif with_nouveau_vk and host_machine.system() != 'darwin'
+   error('NVK requires libelf')
+ endif
+ 
+diff --git a/meson.options b/meson.options
+index f3b9e88..0ad890f 100644
+--- a/meson.options
++++ b/meson.options
+@@ -936,3 +936,10 @@ option(
+   value : true,
+   description : 'Build panfrost Rust components.'
+ )
++
++option(
++  'nvk-anathema',
++  type : 'boolean',
++  value : false,
++  description : 'NVK over the AnathemaGPU IOKit user client instead of nouveau. Always on for macOS; elsewhere only for tests that stand in for IOKit.'
++)
+diff --git a/src/nouveau/compiler/nak_bindings.h b/src/nouveau/compiler/nak_bindings.h
+index e766da1..5310a17 100644
+--- a/src/nouveau/compiler/nak_bindings.h
++++ b/src/nouveau/compiler/nak_bindings.h
+@@ -9,6 +9,7 @@
+ #include "nouveau_context.h"
+ #include "nouveau_device.h"
+ 
++#if MESA_SYSTEM_HAS_KMS_DRM
+ #include <xf86drm.h>
+ #include "drm-uapi/nouveau_drm.h"
+ 
+@@ -18,3 +19,4 @@
+ enum ENUM_PACKED drm_rs_ioctls {
+    DRM_RS_IOCTL(NOUVEAU_EXEC),
+ };
++#endif
+diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
+index de6d458..571a372 100644
+--- a/src/nouveau/meson.build
++++ b/src/nouveau/meson.build
+@@ -14,7 +14,9 @@ if with_tools.contains('drm-shim')
+ endif
+ 
+ if with_nouveau_vk
+-  subdir('cubin')
++  if dep_elf.found()
++    subdir('cubin')
++  endif
+   subdir('mme')
+   subdir('vulkan')
+ endif
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 835e196..186ac63 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -34,8 +34,6 @@ nvk_files = files(
+   'nvk_cmd_pool.c',
+   'nvk_cmd_pool.h',
+   'nvk_cmd_video.c',
+-  'nvk_cubin.c',
+-  'nvk_cubin.h',
+   'nvk_debug.h',
+   'nvk_descriptor_set.h',
+   'nvk_descriptor_set.c',
+@@ -90,16 +88,51 @@ nvk_files = files(
+   'nvk_video_session.h',
+   'nvk_wsi.c',
+   'nvk_wsi.h',
+-  'nvkmd/nouveau/nvkmd_nouveau.h',
+-  'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_dev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_mem.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_va.c',
+   'nvkmd/nvkmd.c',
+   'nvkmd/nvkmd.h',
+ )
+ 
++nvk_kmd_deps = []
++nvk_link_args = []
++with_nvk_anathema = host_machine.system() == 'darwin' or get_option('nvk-anathema')
++nvk_kmd_args = []
++if with_nvk_anathema
++  # Anathema: the GPU's IOKit user client
++  nvk_kmd_args += '-DNVK_ANATHEMA=1'
++  nvk_files += files(
++    'nvkmd/anathema/AnathemaGPU.h',
++    'nvkmd/anathema/nvkmd_anathema.h',
++    'nvkmd/anathema/nvkmd_anathema_ctx.c',
++    'nvkmd/anathema/nvkmd_anathema_dev.c',
++    'nvkmd/anathema/nvkmd_anathema_iokit.c',
++    'nvkmd/anathema/nvkmd_anathema_mem.c',
++    'nvkmd/anathema/nvkmd_anathema_sync.c',
++    'nvkmd/anathema/nvkmd_anathema_va.c',
++  )
++  if host_machine.system() == 'darwin'
++  nvk_kmd_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++  # The entrypoints nothing implements are weak: null at run time
++  nvk_link_args += ['-Wl,-undefined,dynamic_lookup', '-Wl,-dead_strip', '-Wl,-adhoc_codesign']
++  foreach f : ['vk_icdGetInstanceProcAddr', 'vk_icdGetPhysicalDeviceProcAddr', 'vk_icdNegotiateLoaderICDInterfaceVersion']
++    nvk_link_args += '-Wl,-exported_symbol,_' + f
++  endforeach
++  endif
++else
++  nvk_files += files(
++    'nvkmd/nouveau/nvkmd_nouveau.h',
++    'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
++    'nvkmd/nouveau/nvkmd_nouveau_dev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_mem.c',
++    'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_va.c',
++  )
++endif
++
++if dep_elf.found()
++  nvk_files += files('nvk_cubin.c', 'nvk_cubin.h')
++  nvk_kmd_deps += idep_nouveau_cubin
++endif
++
+ nvkcl_files = files(
+   'cl/nvk_clear_r32g32b32.cl',
+   'cl/nvk_query.cl',
+@@ -161,7 +194,7 @@ nvk_deps = [
+   idep_nir,
+   idep_nir_headers,
+   idep_mesautil,
+-  idep_nouveau_cubin,
++  nvk_kmd_deps,
+   idep_nouveau_mme,
+   idep_nouveau_ws,
+   idep_nvidia_headers,
+@@ -291,14 +324,14 @@ libnvk = static_library(
+   include_directories : nvk_include_directories,
+   dependencies : nvk_deps,
+   link_with : [libnvk_rs],
+-  c_args : [no_override_init_args, nvk_flags],
++  c_args : [no_override_init_args, nvk_flags, nvk_kmd_args],
+   gnu_symbol_visibility : 'hidden',
+ )
+ 
+ libvulkan_nouveau = shared_library(
+   'vulkan_nouveau',
+   link_whole : [libnvk],
+-  link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
++  link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, nvk_link_args],
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+ )
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+index fde383f..3828ecc 100644
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -243,17 +243,23 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+       if (result != VK_SUCCESS)
+          goto fail_init;
+ 
+-      vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
+       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
+ 
+       dev->vk.get_timestamp = nvk_device_get_timestamp;
+-      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++      if (dev->nvkmd->ops->init_vk_sync != NULL) {
++         result = dev->nvkmd->ops->init_vk_sync(dev->nvkmd, &dev->vk);
++         if (result != VK_SUCCESS)
++            goto fail_nvkmd;
++      } else {
++         vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
++         dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++      }
+ 
+       result = nvk_upload_queue_init(dev, &dev->upload);
+       if (result != VK_SUCCESS)
+          goto fail_nvkmd;
+ 
+-      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pdev->vk.base,
++      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                           0x1000, 0, NVKMD_MEM_LOCAL,
+                                           NVKMD_MEM_MAP_WR, &dev->zero_page);
+       if (result != VK_SUCCESS)
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+index ce217ce..5f039d9 100644
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -161,8 +161,12 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    nvk_init_experimental_flags(instance);
+    nvk_init_dri_options(instance);
+ 
++#if NVK_ANATHEMA
++   instance->vk.physical_devices.enumerate = nvk_enumerate_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm =
+       nvk_create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
+ 
+    const struct build_id_note *note =
+@@ -173,6 +177,11 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       goto fail_init;
+    }
+ 
++#if NVK_ANATHEMA
++   /* The library's UUID, 16 bytes: the linker makes it from the contents */
++   _mesa_blake3_compute(build_id_data(note), build_id_length(note),
++                        instance->driver_build_sha);
++#else
+    unsigned build_id_len = build_id_length(note);
+    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
+       result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+@@ -182,6 +191,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ 
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#endif
+ 
+    *pInstance = nvk_instance_to_handle(instance);
+    return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index 0ae01b6..86ad228 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -16,7 +16,9 @@
+ #include "nvk_shader.h"
+ #include "nvk_wsi.h"
+ #include "nvkmd/nvkmd.h"
+-#include "nvkmd/nouveau/nvkmd_nouveau.h"
++#if NVK_ANATHEMA
++#include "nvkmd/anathema/nvkmd_anathema.h"
++#endif
+ #include "git_sha1.h"
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+@@ -30,7 +32,9 @@
+ #include "vk_shader_module.h"
+ #include "vulkan/wsi/wsi_common.h"
+ 
++#ifdef MAJOR_IN_SYSMACROS
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include "nv_push.h"
+ #include "cl90c0.h"
+@@ -141,11 +145,17 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
++#if !NVK_ANATHEMA
+       .KHR_external_fence_fd = true,
++#endif
+       .KHR_external_memory = true,
++#if !NVK_ANATHEMA
+       .KHR_external_memory_fd = true,
++#endif
+       .KHR_external_semaphore = true,
++#if !NVK_ANATHEMA
+       .KHR_external_semaphore_fd = true,
++#endif
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shader_barycentric = info->cls_eng3d >= TURING_A,
+       .KHR_fragment_shading_rate = info->cls_eng3d >= TURING_A,
+@@ -252,13 +262,17 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .EXT_display_control = true,
+ #endif
++#if !NVK_ANATHEMA
+       .EXT_image_drm_format_modifier = has_tiled_bos,
++#endif
+       .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
++#if !NVK_ANATHEMA
+       .EXT_external_memory_dma_buf = true,
+       .EXT_external_semaphore_drm_syncobj = true,
++#endif
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -275,7 +289,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+       .EXT_mesh_shader = info->cls_eng3d >= TURING_A,
++#if !NVK_ANATHEMA
+       .EXT_map_memory_placed = true,
++#endif
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_mutable_descriptor_type = true,
+@@ -285,7 +301,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_robustness = true,
++#if !NVK_ANATHEMA
+       .EXT_physical_device_drm = true,
++#endif
+       .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
+ #ifdef NVK_USE_WSI_PLATFORM
+       .EXT_present_timing = true,
+@@ -338,8 +356,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
+       .NV_shader_sm_builtins = true,
+       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
++#ifdef USE_LIBELF
+       .NVX_binary_import = info->cls_eng3d >= MAXWELL_A &&
+          instance->experimental_flags & NVK_EXPERIMENTAL_DLSS,
++#endif
+       .VALVE_buffer_device_address_allocation_alignment = true,
+       .VALVE_mutable_descriptor_type = true,
+    };
+@@ -732,9 +752,11 @@ nvk_get_device_features(const struct nv_device_info *info,
+       .legacyVertexAttributes = true,
+ 
+       /* VK_EXT_map_memory_placed */
++#if !NVK_ANATHEMA
+       .memoryMapPlaced = true,
+       .memoryMapRangePlaced = false,
+       .memoryUnmapReserve = true,
++#endif
+ 
+       /* VK_EXT_mesh_shader */
+       .taskShader = info->cls_eng3d >= TURING_A,
+@@ -863,7 +885,9 @@ nvk_get_device_features(const struct nv_device_info *info,
+       .bufferDeviceAddressAllocationAlignment = true,
+ 
+       /* VK_EXT_external_semaphore_drm_syncobj */
++#if !NVK_ANATHEMA
+       .externalSemaphoreDrmSyncobj = true,
++#endif
+    };
+ }
+ 
+@@ -1551,20 +1575,14 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+    return pdev->info.vram_size_B - used;
+ }
+ 
+-VkResult
+-nvk_create_drm_physical_device(struct vk_instance *_instance,
+-                               struct _drmDevice *drm_device,
+-                               struct vk_physical_device **pdev_out)
++/* Takes over nvkmd, also when it fails */
++static VkResult
++nvk_create_physical_device(struct nvk_instance *instance,
++                           struct nvkmd_pdev *nvkmd,
++                           struct vk_physical_device **pdev_out)
+ {
+-   struct nvk_instance *instance = (struct nvk_instance *)_instance;
+    VkResult result;
+ 
+-   struct nvkmd_pdev *nvkmd;
+-   result = nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
+-                                          instance->debug_flags, &nvkmd);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+    /* We don't support anything pre-Kepler */
+    if (nvkmd->dev_info.cls_eng3d < KEPLER_A) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -1683,7 +1701,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+          .heapIndex = vram_heap_idx,
+       };
+ 
+-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
++      if (pdev->info.cls_eng3d >= MAXWELL_A &&
++          !nvkmd->kmd_info.no_vram_map) {
+          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+@@ -1783,6 +1802,61 @@ fail_nvkmd:
+    return result;
+ }
+ 
++#if NVK_ANATHEMA
++VkResult
++nvk_enumerate_physical_devices(struct vk_instance *_instance)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmds[16];
++   const uint32_t count =
++      nvkmd_anathema_create_pdevs(&instance->vk.base, instance->debug_flags,
++                                  nvkmds, ARRAY_SIZE(nvkmds));
++
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < count; i++) {
++      if (result != VK_SUCCESS) {
++         nvkmd_pdev_destroy(nvkmds[i]);
++         continue;
++      }
++
++      struct vk_physical_device *pdev;
++      result = nvk_create_physical_device(instance, nvkmds[i], &pdev);
++      if (result == VK_SUCCESS)
++         list_addtail(&pdev->link, &instance->vk.physical_devices.list);
++      else if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++         result = VK_SUCCESS;
++   }
++
++   if (result != VK_SUCCESS) {
++      list_for_each_entry_safe(struct vk_physical_device, pdev,
++                               &instance->vk.physical_devices.list, link) {
++         list_del(&pdev->link);
++         nvk_physical_device_destroy(pdev);
++      }
++   }
++
++   return result;
++}
++#else
++VkResult
++nvk_create_drm_physical_device(struct vk_instance *_instance,
++                               struct _drmDevice *drm_device,
++                               struct vk_physical_device **pdev_out)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmd;
++   VkResult result =
++      nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
++                                    instance->debug_flags, &nvkmd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return nvk_create_physical_device(instance, nvkmd, pdev_out);
++}
++#endif
++
+ void
+ nvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
+ {
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+index 69cbe03..c310b03 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -93,6 +93,8 @@ nvk_video_enabled(const struct nvk_instance *instance,
+           info->has_video && VIDEO_CODEC_H264DEC;
+ }
+ 
++VkResult nvk_enumerate_physical_devices(struct vk_instance *vk_instance);
++
+ VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **pdev_out);
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h b/src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h
+new file mode 100644
+index 0000000..03f367f
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h
+@@ -0,0 +1,314 @@
++/*
++ * AnathemaGPU.h: the GPU user-client interface shared by Anathema's NVIDIA drivers (NVClean on NVIDIA's resource
++ * manager, AnathemaNouveau on nvkm), as user space (Mesa NVK's Darwin backend, AnathemaMetal, tests) sees it.
++ * The specification is docs/GPU-INTERFACE.md next to this driver; this header is its binding part.
++ *
++ * Shape: the semantics of nouveau's DRM uAPI (Linux include/uapi/drm/nouveau_drm.h, as Mesa ships it in
++ * include/drm-uapi/nouveau_drm.h, MIT): buffer objects, VM_INIT/VM_BIND with sparse ranges, EXEC with push buffers,
++ * timeline sync objects. The structures are laid out field for field like nouveau's where one exists, so NVK's
++ * nouveau backend copies arguments instead of translating them, and selectors carry nouveau's ioctl numbers where one
++ * exists. It is a native IOKit user client: no DRM, no file descriptors. The sync block keeps the selectors, structures
++ * and meaning of AnathemaVirtGPU's (ANVGPU_SYNC_*), so AnathemaMetal's MTLSharedEvent code runs on every GPU.
++ *
++ * Plain C, no kernel or IOKit types: the kernel, Mesa and tests include it. MIT licence, like the rest of Anathema.
++ */
++#ifndef ANATHEMA_GPU_H
++#define ANATHEMA_GPU_H
++
++#include <stdint.h>
++
++/* ---- finding and opening the device ------------------------------------------------------------------------------
++ * Every driver that implements this interface publishes, on the IOService that takes the user client (NVClean:
++ * NVCleanGPU; AnathemaNouveau: AnathemaNouveauGPU), the property AGPU_SERVICE_PROPERTY with the ABI major version as
++ * a number. User space matches on that property (IOServiceMatching(any) + property match), opens user-client type
++ * AGPU_CLIENT_TYPE, and calls GETPARAM(AGPU_PARAM_ABI_VERSION) and GETPARAM(AGPU_PARAM_FEATURES) before anything
++ * else. One connection is what a DRM file is on Linux: its handles, VM, channels and syncs are its own and are
++ * destroyed when it closes or its task dies. */
++#define AGPU_SERVICE_PROPERTY "AnathemaGPUInterface"
++#define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
++
++#define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
++#define AGPU_ABI_MINOR 2                        /* additions only: selectors, parameters, feature bits, struct tails.
++                                                   1.1: SURFACE_WRITE_FENCE. 1.2: AGPU_FEATURE_VRAM_MAP */
++#define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
++
++/* ---- selectors (IOConnectCallMethod) -----------------------------------------------------------------------------
++ * Numbers 0x00-0x7f follow nouveau's DRM_NOUVEAU_* ioctl numbers where one exists; 0x0a-0x0f are AnathemaVirtGPU's
++ * sync selectors; the rest are ours. "in"/"out" are scalar arguments; "struct" structure arguments. Pointers inside
++ * structures are user addresses in the caller's task. */
++enum agpu_selector {
++    AGPU_GETPARAM          = 0x00, /* in: param  out: value                                     (DRM_NOUVEAU_GETPARAM) */
++    AGPU_CHANNEL_ALLOC     = 0x02, /* struct in/out: agpu_channel_alloc                  (DRM_NOUVEAU_CHANNEL_ALLOC) */
++    AGPU_CHANNEL_FREE      = 0x03, /* in: channel                                         (DRM_NOUVEAU_CHANNEL_FREE) */
++    AGPU_DEVICE_INFO       = 0x07, /* struct out: agpu_device_info          (NVIF NV_DEVICE_V0_INFO, in DRM_NOUVEAU_NVIF) */
++    AGPU_CLASS_LIST        = 0x08, /* in: engines mask  struct out: uint32_t classes[n]     (NVIF SCLASS of a channel) */
++    AGPU_SYNC_CREATE       = 0x0a, /* in: initial value  out: handle                        (ANVGPU_SYNC_CREATE) */
++    AGPU_SYNC_DESTROY      = 0x0b, /* in: handle                                            (ANVGPU_SYNC_DESTROY) */
++    AGPU_SYNC_SIGNAL       = 0x0c, /* struct in: agpu_sync_point[n]: counters go up to each value, never down */
++    AGPU_SYNC_QUERY        = 0x0d, /* struct in: uint32_t handles[n]  struct out: uint64_t values[n] */
++    AGPU_SYNC_RESET        = 0x0e, /* struct in: uint32_t handles[n]: back to 0 */
++    AGPU_SYNC_WAIT         = 0x0f, /* struct in: agpu_sync_wait + agpu_sync_point[n]  out: index of a reached point */
++    AGPU_VM_INIT           = 0x10, /* struct in: agpu_vm_init                                  (DRM_NOUVEAU_VM_INIT) */
++    AGPU_VM_BIND           = 0x11, /* struct in: agpu_vm_bind                                  (DRM_NOUVEAU_VM_BIND) */
++    AGPU_EXEC              = 0x12, /* struct in: agpu_exec                                        (DRM_NOUVEAU_EXEC) */
++    AGPU_GET_ZCULL_INFO    = 0x13, /* struct out: agpu_zcull_info                       (DRM_NOUVEAU_GET_ZCULL_INFO) */
++    AGPU_SYNC_TRANSFER     = 0x20, /* struct in: agpu_sync_transfer                           (DRM_IOCTL_SYNCOBJ_TRANSFER) */
++    AGPU_SYNC_EXPORT       = 0x21, /* in: handle  struct out: agpu_token                (SYNCOBJ_HANDLE_TO_FD, opaque) */
++    AGPU_SYNC_IMPORT       = 0x22, /* struct in: agpu_token  out: handle                (SYNCOBJ_FD_TO_HANDLE, opaque) */
++    AGPU_BO_NEW            = 0x40, /* struct in/out: agpu_bo_new                               (DRM_NOUVEAU_GEM_NEW) */
++    AGPU_BO_CPU_PREP       = 0x42, /* in: handle, flags (AGPU_BO_CPU_PREP_*)              (DRM_NOUVEAU_GEM_CPU_PREP) */
++    AGPU_BO_INFO           = 0x44, /* in: handle  struct out: agpu_bo_info                    (DRM_NOUVEAU_GEM_INFO) */
++    AGPU_BO_CLOSE          = 0x45, /* in: handle                                                       (GEM_CLOSE) */
++    AGPU_BO_EXPORT         = 0x46, /* in: handle  struct out: agpu_token                    (PRIME_HANDLE_TO_FD) */
++    AGPU_BO_IMPORT         = 0x47, /* struct in: agpu_token  struct out: agpu_bo_info       (PRIME_FD_TO_HANDLE) */
++    AGPU_BO_FROM_IOSURFACE = 0x48, /* struct in: agpu_bo_from_iosurface  struct out: agpu_bo_info */
++    AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
++    AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
++    AGPU_SELECTOR_LIMIT    = 0x80
++};
++
++/* ---- GETPARAM ----------------------------------------------------------------------------------------------------
++ * 1..0xff: nouveau's NOUVEAU_GETPARAM_* meanings. 0x100 and up: ours. An unknown parameter: kIOReturnBadArgument. */
++enum agpu_param {
++    AGPU_PARAM_PCI_VENDOR       = 3,
++    AGPU_PARAM_PCI_DEVICE       = 4,
++    AGPU_PARAM_BUS_TYPE         = 5,    /* 2: PCIe (NV_PCIE in nouveau) */
++    AGPU_PARAM_FB_SIZE          = 8,    /* bytes of VRAM */
++    AGPU_PARAM_CHIPSET_ID       = 11,   /* nouveau chipset number: PMC_BOOT_0 29:20 (TU116 0x168, GB206 0x1b6) */
++    AGPU_PARAM_GRAPH_UNITS      = 13,   /* GPC count 7:0, TPC count 23:8 (as nouveau) */
++    AGPU_PARAM_PTIMER_TIME      = 14,   /* the GPU's timer, ns */
++    AGPU_PARAM_EXEC_PUSH_MAX    = 17,   /* most agpu_exec_push entries in one EXEC */
++    AGPU_PARAM_VRAM_BAR_SIZE    = 18,   /* bytes of VRAM the CPU can see; 0: none (no AGPU_FEATURE_VRAM_MAP) */
++    AGPU_PARAM_VRAM_USED        = 19,   /* bytes of VRAM in use, all clients (VK_EXT_memory_budget) */
++    AGPU_PARAM_HAS_VMA_TILEMODE = 20,   /* 1: VM_BIND takes a PTE kind and tiled BO_NEW works (AGPU_FEATURE_TILED) */
++
++    AGPU_PARAM_ABI_VERSION      = 0x100,/* AGPU_ABI_VERSION of the driver: major 31:16, minor 15:0 */
++    AGPU_PARAM_FEATURES         = 0x101,/* AGPU_FEATURE_* */
++    AGPU_PARAM_DRIVER           = 0x102,/* AGPU_DRIVER_* */
++    AGPU_PARAM_VA_KERNEL_START  = 0x103,/* lowest kernel_managed_addr VM_INIT accepts */
++    AGPU_PARAM_VA_BITS          = 0x104,/* width of the GPU virtual address space (Turing: 49) */
++    AGPU_PARAM_BIND_ALIGN       = 0x105,/* bytes: VM_BIND address, offset and range granule (4096) */
++    AGPU_PARAM_GPFIFO_ENTRIES   = 0x106,/* entries of a channel's GPFIFO ring (EXEC waits for room past this) */
++    AGPU_PARAM_SYNC_MAX         = 0x107,/* most waits or signals in one EXEC, VM_BIND or SYNC_WAIT (256) */
++    AGPU_PARAM_BIND_OPS_MAX     = 0x108,/* most ops in one VM_BIND (4096) */
++    AGPU_PARAM_SURFACE_FENCE_BUDGET_NS  = 0x109, /* 1.1: longest a frame waits for its surface's write fences */
++    AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
++};
++
++enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
++
++/* Feature bits: a bit is set only when the call or behaviour works on this device and driver. User space checks
++ * them instead of the driver or the ABI minor. Bits are never reused. */
++#define AGPU_FEATURE_SPARSE            (1ull << 0)  /* VM_BIND MAP with AGPU_VM_BIND_SPARSE */
++#define AGPU_FEATURE_ASYNC_BIND        (1ull << 1)  /* VM_BIND with AGPU_VM_BIND_RUN_ASYNC, waits and signals */
++#define AGPU_FEATURE_TILED             (1ull << 2)  /* PTE kinds and tile modes (= HAS_VMA_TILEMODE) */
++#define AGPU_FEATURE_COMPRESSION       (1ull << 3)  /* compressible kinds */
++#define AGPU_FEATURE_MAP_FIXED         (1ull << 4)  /* IOConnectMapMemory64 with kIOMapFixedAddress (VK_EXT_map_memory_placed) */
++#define AGPU_FEATURE_VRAM_USED         (1ull << 5)  /* AGPU_PARAM_VRAM_USED is live */
++#define AGPU_FEATURE_ZCULL             (1ull << 6)  /* GET_ZCULL_INFO */
++#define AGPU_FEATURE_COPY_QUEUE        (1ull << 7)  /* CHANNEL_ALLOC on AGPU_ENGINE_RUNLIST_CE */
++#define AGPU_FEATURE_VIDEO             (1ull << 8)  /* CHANNEL_ALLOC on AGPU_ENGINE_RUNLIST_NVDEC */
++#define AGPU_FEATURE_SYNC_TIMELINE     (1ull << 9)  /* always set: 64-bit timeline sync objects */
++#define AGPU_FEATURE_SYNC_EXPORT       (1ull << 10) /* SYNC_EXPORT / SYNC_IMPORT */
++#define AGPU_FEATURE_SYNC_TRANSFER     (1ull << 11) /* SYNC_TRANSFER */
++#define AGPU_FEATURE_WAIT_SUBMITTED    (1ull << 12) /* SYNC_WAIT with AGPU_SYNC_WAIT_SUBMITTED */
++#define AGPU_FEATURE_BO_EXPORT         (1ull << 13) /* BO_EXPORT / BO_IMPORT */
++#define AGPU_FEATURE_IOSURFACE         (1ull << 14) /* BO_FROM_IOSURFACE */
++#define AGPU_FEATURE_USER_MEMORY       (1ull << 15) /* BO_FROM_USER (VK_EXT_external_memory_host) */
++#define AGPU_FEATURE_EXEC              (1ull << 16) /* CHANNEL_ALLOC and EXEC work (graphics/compute/copy) */
++#define AGPU_FEATURE_USER_SUBMIT       (1ull << 17) /* reserved for user-mode submission (GPFIFO + doorbell maps) */
++#define AGPU_FEATURE_SURFACE_WRITE_FENCE (1ull << 18) /* 1.1: SURFACE_WRITE_FENCE: whenever this driver's display shows an
++                                                         IOSurface, it first waits (bounded) for its write fences */
++#define AGPU_FEATURE_VRAM_MAP          (1ull << 19) /* 1.2: this connection may map VRAM for the CPU. Clear: memory the CPU
++                                                         maps is system memory, and BO_NEW places MAPPABLE there */
++
++/* ---- device ------------------------------------------------------------------------------------------------------- */
++enum { AGPU_PLATFORM_DISCRETE = 0, AGPU_PLATFORM_IGP = 1, AGPU_PLATFORM_SOC = 2 };
++struct agpu_device_info {
++    uint32_t chipset;               /* = AGPU_PARAM_CHIPSET_ID */
++    uint32_t platform;              /* AGPU_PLATFORM_* */
++    uint16_t vendor_id, device_id;
++    uint16_t subsystem_vendor_id, subsystem_id;
++    uint32_t pci_domain;
++    uint8_t pci_bus, pci_dev, pci_func, revision;
++    uint64_t vram_size;             /* bytes user objects can have (nouveau's ram_user) */
++    uint64_t vram_bar_size;         /* = AGPU_PARAM_VRAM_BAR_SIZE */
++    uint32_t gpc_count, tpc_count;
++    char name[64];                  /* marketing name if the driver knows it, else "NVIDIA <chip> (10de:xxxx)" */
++    char chip[16];                  /* "TU116", "GB206" */
++};
++
++/* engines for CLASS_LIST and CHANNEL_ALLOC: NVK's nvkmd_engines bits */
++enum {
++    AGPU_ENGINE_COPY = 1 << 0, AGPU_ENGINE_2D = 1 << 1, AGPU_ENGINE_3D = 1 << 2, AGPU_ENGINE_M2MF = 1 << 3,
++    AGPU_ENGINE_COMPUTE = 1 << 4, AGPU_ENGINE_VDEC = 1 << 6,
++};
++
++/* GET_ZCULL_INFO: drm_nouveau_get_zcull_info's twelve fields, in order */
++struct agpu_zcull_info {
++    uint32_t width_align_pixels, height_align_pixels, pixel_squares_by_aliquots, aliquot_total;
++    uint32_t zcull_region_byte_multiplier, zcull_region_header_size, zcull_subregion_header_size, subregion_count;
++    uint32_t subregion_width_align_pixels, subregion_height_align_pixels, ctxsw_size, ctxsw_align;
++};
++
++/* ---- buffer objects ------------------------------------------------------------------------------------------------
++ * A BO's memory is mapped into the caller with IOConnectMapMemory64(connection, type = map_handle, ...): system memory
++ * cached, VRAM write-combined and only with AGPU_FEATURE_VRAM_MAP. Without that bit VRAM has map_handle 0, VRAM | GART |
++ * MAPPABLE is system memory, and VRAM | MAPPABLE is refused (kIOReturnUnsupported): the CPU reaches VRAM through copies by
++ * the GPU. kIOMapFixedAddress places a mapping (AGPU_FEATURE_MAP_FIXED). */
++#define AGPU_BO_DOMAIN_VRAM      (1u << 1)      /* NOUVEAU_GEM_DOMAIN_* values */
++#define AGPU_BO_DOMAIN_GART      (1u << 2)      /* system memory the GPU reaches over PCIe */
++#define AGPU_BO_DOMAIN_MAPPABLE  (1u << 3)      /* the CPU will map it: see above for VRAM */
++#define AGPU_BO_DOMAIN_COHERENT  (1u << 4)
++#define AGPU_BO_DOMAIN_NO_SHARE  (1u << 5)      /* never exported */
++#define AGPU_BO_DOMAIN_IOSURFACE (1u << 16)     /* ours, in BO_INFO: wraps an IOSurface's pages */
++#define AGPU_BO_DOMAIN_USER      (1u << 17)     /* ours, in BO_INFO: wraps a user range */
++
++struct agpu_bo_info {                           /* drm_nouveau_gem_info */
++    uint32_t handle;
++    uint32_t domain;
++    uint64_t size;
++    uint64_t offset;                            /* 0: there is no kernel-chosen GPU address (VM_BIND places BOs) */
++    uint64_t map_handle;                        /* memory type for IOConnectMapMemory64; 0: not mappable */
++    uint32_t tile_mode;
++    uint32_t tile_flags;                        /* PTE kind in 15:8 */
++};
++
++struct agpu_bo_new {                            /* drm_nouveau_gem_new */
++    struct agpu_bo_info info;                   /* in: domain, size, tile_mode, tile_flags; out: the rest */
++    uint32_t channel_hint;                      /* ignored */
++    uint32_t align;                             /* bytes, power of two; 0: the page size */
++};
++
++#define AGPU_BO_CPU_PREP_NOWAIT 0x1             /* kIOReturnBusy if the GPU still uses it */
++#define AGPU_BO_CPU_PREP_WRITE  0x4
++
++/* Export/import tokens: 16 random bytes that name one object for any connection, of any task, while the object lives.
++ * They are capabilities: whoever has the bytes may import. They replace dma-buf and syncobj file descriptors. */
++struct agpu_token { uint8_t bytes[16]; };
++
++struct agpu_bo_from_iosurface {
++    uint32_t surface_id;                        /* IOSurfaceGetID */
++    uint32_t plane;                             /* 0 for the whole surface */
++    uint64_t reserved;
++};
++
++struct agpu_bo_from_user {
++    uint64_t address;                           /* page-aligned, in the caller's task */
++    uint64_t size;                              /* page multiple */
++};
++
++/* ---- GPU virtual memory --------------------------------------------------------------------------------------------
++ * One VA space per connection. User space manages [0, kernel_managed_addr) itself (NVK: a heap from 4 KiB); the kernel
++ * keeps [kernel_managed_addr, + kernel_managed_size) for channel memory. VM_INIT must come before BO_NEW, CHANNEL_ALLOC
++ * and VM_BIND (kIOReturnNotReady otherwise), as nouveau requires. */
++struct agpu_vm_init { uint64_t kernel_managed_addr, kernel_managed_size; };     /* drm_nouveau_vm_init */
++
++#define AGPU_VM_BIND_OP_MAP   0x0
++#define AGPU_VM_BIND_OP_UNMAP 0x1
++#define AGPU_VM_BIND_SPARSE   (1u << 8)         /* MAP: a sparse range (unbacked pages read 0, writes dropped); UNMAP:
++                                                   remove a sparse range. Without it, UNMAP inside a sparse range puts
++                                                   sparse PTEs back. */
++#define AGPU_VM_BIND_KIND_MASK 0xffu            /* MAP: the PTE kind, in the low bits of flags (NVK's use) */
++struct agpu_vm_bind_op {                        /* drm_nouveau_vm_bind_op */
++    uint32_t op;
++    uint32_t flags;
++    uint32_t handle;                            /* BO; 0 for sparse */
++    uint32_t pad;
++    uint64_t addr;                              /* GPU VA, AGPU_PARAM_BIND_ALIGN aligned */
++    uint64_t bo_offset;
++    uint64_t range;
++};
++
++#define AGPU_SYNC_BINARY   0x0                  /* drm_nouveau_sync flags: a sync used at point 1 */
++#define AGPU_SYNC_TIMELINE 0x1                  /* at timeline_value */
++#define AGPU_SYNC_TYPE_MASK 0xf
++struct agpu_sync {                              /* drm_nouveau_sync */
++    uint32_t flags;
++    uint32_t handle;                            /* a sync object of this connection */
++    uint64_t timeline_value;
++};
++
++#define AGPU_VM_BIND_RUN_ASYNC 0x1              /* queued behind its waits; signals when the page tables are written.
++                                                   Without it: done on return, and syncs are refused */
++struct agpu_vm_bind {                           /* drm_nouveau_vm_bind */
++    uint32_t op_count;
++    uint32_t flags;
++    uint32_t wait_count;
++    uint32_t sig_count;
++    uint64_t wait_ptr;                          /* agpu_sync[wait_count] */
++    uint64_t sig_ptr;                           /* agpu_sync[sig_count] */
++    uint64_t op_ptr;                            /* agpu_vm_bind_op[op_count] */
++};
++
++/* SURFACE_WRITE_FENCE (1.1, proposed by AnathemaNouveau): the writes a submission makes into an IOSurface are done
++ * when sync reaches its point. The display waits for them, bounded, before it shows the surface. Call it after (or
++ * before) the EXEC, VM_BIND or SYNC_SIGNAL whose signal ends the writes, before the surface is handed to the display.
++ * Entries are all checked first; a failed call changes nothing. Up to 4 writers (sync objects) per surface; a later
++ * point on a listed sync replaces the earlier one. Entries go when reached, cleared (sync.handle 0), at close, or
++ * after 5 s. */
++struct agpu_surface_write_fence {
++    uint32_t surface_id;                        /* IOSurfaceGetID; 0 is refused */
++    uint32_t plane;                             /* 0: the whole surface (the only value 1.1 takes) */
++    struct agpu_sync sync;                      /* BINARY = point 1, TIMELINE = timeline_value (not 0); handle 0:
++                                                   forget this connection's write fences on the surface */
++};
++
++/* ---- channels and submission --------------------------------------------------------------------------------------- */
++#define AGPU_ENGINE_RUNLIST_GR    0x001         /* NOUVEAU_FIFO_ENGINE_* values, in tt_ctxdma_handle */
++#define AGPU_ENGINE_RUNLIST_CE    0x030
++#define AGPU_ENGINE_RUNLIST_NVDEC 0x300
++struct agpu_channel_alloc {                     /* drm_nouveau_channel_alloc */
++    uint32_t fb_ctxdma_handle;                  /* ignored (NVK passes ~0) */
++    uint32_t tt_ctxdma_handle;                  /* runlist: AGPU_ENGINE_RUNLIST_* */
++    int32_t channel;                            /* out */
++    uint32_t pushbuf_domains;                   /* ignored */
++    uint32_t notifier_handle;                   /* ignored */
++    struct { uint32_t handle; uint32_t grclass; } subchan[8];
++                                                /* in: engine objects to make, handle = the subchannel the kernel binds
++                                                   it to with SET_OBJECT in the channel's prologue (0xffffffff: make it,
++                                                   bind none); out: unchanged */
++    uint32_t nr_subchan;
++};
++
++#define AGPU_EXEC_PUSH_NO_PREFETCH 0x1
++struct agpu_exec_push {                         /* drm_nouveau_exec_push */
++    uint64_t va;
++    uint32_t va_len;                            /* bytes, 4-aligned, < 1 << 23 */
++    uint32_t flags;
++};
++
++struct agpu_exec {                              /* drm_nouveau_exec */
++    uint32_t channel;
++    uint32_t push_count;                        /* <= AGPU_PARAM_EXEC_PUSH_MAX */
++    uint32_t wait_count;
++    uint32_t sig_count;
++    uint64_t wait_ptr;                          /* agpu_sync[wait_count] */
++    uint64_t sig_ptr;                           /* agpu_sync[sig_count] */
++    uint64_t push_ptr;                          /* agpu_exec_push[push_count] */
++};
++
++/* ---- sync objects (AnathemaVirtGPU's layout) ----------------------------------------------------------------------- */
++struct agpu_sync_point {                        /* anvgpu_sync_point */
++    uint32_t handle;
++    uint32_t pad;
++    uint64_t value;
++};
++
++#define AGPU_SYNC_WAIT_ALL       1              /* every point, else any one (ANVGPU_SYNC_WAIT_ALL) */
++#define AGPU_SYNC_WAIT_SUBMITTED 2              /* wait until a signal is known to come for each point, not for the
++                                                   point itself (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT/AVAILABLE) */
++struct agpu_sync_wait {                         /* anvgpu_sync_wait */
++    uint64_t timeout_ns;                        /* relative; 0: poll; UINT64_MAX: for ever */
++    uint32_t flags;
++    uint32_t count;                             /* agpu_sync_point entries that follow (<= AGPU_PARAM_SYNC_MAX) */
++};
++
++struct agpu_sync_transfer {                     /* drm_syncobj_transfer */
++    uint32_t src_handle, dst_handle;
++    uint64_t src_point, dst_point;              /* 0: the binary point 1 */
++    uint32_t flags;                             /* 0 */
++    uint32_t pad;
++};
++
++#endif
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h
+new file mode 100644
+index 0000000..174b3e9
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h
+@@ -0,0 +1,208 @@
++/*
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * NVK on macOS under Anathema: the kernel side is the user client of
++ * AnathemaGPU.h, which NVClean and AnathemaNouveau offer.  Its calls and
++ * structures follow nouveau's uAPI, so this is nvkmd/nouveau with IOKit calls
++ * in place of DRM ioctls.
++ */
++#ifndef NVKMD_ANATHEMA_H
++#define NVKMD_ANATHEMA_H 1
++
++#include "nvkmd/nvkmd.h"
++#include "AnathemaGPU.h"
++
++#include "util/u_dynarray.h"
++#include "util/u_memory.h"
++#include "util/u_sync_provider.h"
++#include "util/vma.h"
++#include "vk_sync.h"
++
++/*
++ * The connection (nvkmd_anathema_iokit.c).  Calls return 0 or a negative errno
++ * and set errno.
++ */
++
++/** Registry ids of the GPUs that offer our interface */
++uint32_t anathema_gpu_enumerate(uint64_t *ids, uint32_t max);
++
++/** Opens one and checks its interface version */
++int anathema_gpu_open(uint64_t id, uint32_t *conn_out);
++void anathema_gpu_close(uint32_t conn);
++
++int anathema_gpu_call(uint32_t conn, enum agpu_selector selector,
++                      const uint64_t *in, uint32_t in_count,
++                      const void *in_struct, size_t in_struct_size,
++                      uint64_t *out,
++                      void *out_struct, size_t *out_struct_size);
++
++int anathema_gpu_map(uint32_t conn, uint32_t handle, uint64_t size_B,
++                     void **map_out);
++void anathema_gpu_unmap(uint32_t conn, uint32_t handle, void *map);
++
++/** A call whose only argument is a structure */
++static inline int
++anathema_gpu_write(uint32_t conn, enum agpu_selector selector,
++                   const void *data, size_t size)
++{
++   return anathema_gpu_call(conn, selector, NULL, 0, data, size,
++                            NULL, NULL, NULL);
++}
++
++int anathema_gpu_param(uint32_t conn, enum agpu_param param, uint64_t *value);
++
++/** The newest class of a kind (its low byte) among those of the engines, or 0 */
++uint16_t anathema_gpu_find_class(const uint32_t *classes, uint32_t count,
++                                 uint8_t type);
++int anathema_gpu_classes(uint32_t conn, enum nvkmd_engines engines,
++                         uint32_t *classes, uint32_t *count);
++
++/*
++ * nvkmd
++ */
++
++struct nvkmd_anathema_pdev {
++   struct nvkmd_pdev base;
++
++   uint64_t id;
++   uint32_t conn;
++   uint64_t features;
++
++   uint32_t max_push;
++   uint32_t max_syncs;
++   uint32_t max_binds;
++
++   struct vk_sync_type sync_type;
++   const struct vk_sync_type *sync_types[2];
++};
++
++NVKMD_DECL_SUBCLASS(pdev, anathema);
++
++/** Makes one nvkmd_pdev per GPU.  GPUs that don't start are left out. */
++uint32_t nvkmd_anathema_create_pdevs(struct vk_object_base *log_obj,
++                                     enum nvk_debug debug_flags,
++                                     struct nvkmd_pdev **pdevs_out,
++                                     uint32_t max_pdevs);
++
++/* NVIDIA's resource manager keeps the first MiB of an address space. */
++#define NVKMD_ANATHEMA_HEAP_START ((uint64_t)1 << 20)
++#define NVKMD_ANATHEMA_HEAP_END ((uint64_t)1 << 38)
++#define NVKMD_ANATHEMA_REPLAY_HEAP_START NVKMD_ANATHEMA_HEAP_END
++#define NVKMD_ANATHEMA_REPLAY_HEAP_END ((uint64_t)1 << 39)
++
++struct nvkmd_anathema_dev {
++   struct nvkmd_dev base;
++
++   uint32_t conn;
++
++   simple_mtx_t heap_mutex;
++   struct util_vma_heap heap;
++   struct util_vma_heap replay_heap;
++};
++
++NVKMD_DECL_SUBCLASS(dev, anathema);
++
++VkResult nvkmd_anathema_create_dev(struct nvkmd_pdev *pdev,
++                                   struct vk_object_base *log_obj,
++                                   struct nvkmd_dev **dev_out);
++
++struct nvkmd_anathema_mem {
++   struct nvkmd_mem base;
++
++   uint32_t handle;
++   /** What the kernel maps it by; 0 if it can't be mapped */
++   uint32_t map_handle;
++};
++
++NVKMD_DECL_SUBCLASS(mem, anathema);
++
++VkResult nvkmd_anathema_alloc_mem(struct nvkmd_dev *dev,
++                                  struct vk_object_base *log_obj,
++                                  uint64_t size_B, uint64_t align_B,
++                                  enum nvkmd_mem_flags flags,
++                                  struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_anathema_alloc_tiled_mem(struct nvkmd_dev *dev,
++                                        struct vk_object_base *log_obj,
++                                        uint64_t size_B, uint64_t align_B,
++                                        uint8_t pte_kind, uint16_t tile_mode,
++                                        enum nvkmd_mem_flags flags,
++                                        struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_anathema_import_dma_buf(struct nvkmd_dev *dev,
++                                       struct vk_object_base *log_obj,
++                                       int fd, uint64_t va_align_B,
++                                       struct nvkmd_mem **mem_out);
++
++struct nvkmd_anathema_va {
++   struct nvkmd_va base;
++
++   /* What is reserved for it, base.size_B or more */
++   uint64_t reserved_B;
++};
++
++NVKMD_DECL_SUBCLASS(va, anathema);
++
++VkResult nvkmd_anathema_alloc_va(struct nvkmd_dev *dev,
++                                 struct vk_object_base *log_obj,
++                                 enum nvkmd_va_flags flags, uint8_t pte_kind,
++                                 uint64_t size_B, uint64_t align_B,
++                                 uint64_t fixed_addr,
++                                 struct nvkmd_va **va_out);
++
++/** Syncs collected for the next submission */
++struct nvkmd_anathema_syncs {
++   struct agpu_sync *syncs;
++   uint32_t count;
++};
++
++struct nvkmd_anathema_exec_ctx {
++   struct nvkmd_ctx base;
++
++   uint32_t channel;
++
++   /* A timeline of our own, for sync() */
++   uint32_t syncobj;
++   uint64_t sync_value;
++
++   struct nvkmd_anathema_syncs waits;
++   struct nvkmd_anathema_syncs signals;
++   struct util_dynarray pushes;
++};
++
++NVKMD_DECL_SUBCLASS(ctx, anathema_exec);
++
++struct nvkmd_anathema_bind_ctx {
++   struct nvkmd_ctx base;
++
++   struct nvkmd_anathema_syncs waits;
++   struct nvkmd_anathema_syncs signals;
++   struct util_dynarray ops;
++};
++
++NVKMD_DECL_SUBCLASS(ctx, anathema_bind);
++
++VkResult nvkmd_anathema_create_ctx(struct nvkmd_dev *dev,
++                                   struct vk_object_base *log_obj,
++                                   enum nvkmd_engines engines,
++                                   struct nvkmd_ctx **ctx_out);
++
++/*
++ * Sync objects (nvkmd_anathema_sync.c)
++ */
++
++struct util_sync_provider *
++nvkmd_anathema_sync_provider_create(uint32_t conn, uint32_t max_syncs);
++
++/** nvkmd_dev_ops::init_vk_sync */
++VkResult nvkmd_anathema_init_vk_sync(struct nvkmd_dev *dev,
++                                     struct vk_device *vk);
++
++/** Waits for points of sync objects until abs_timeout_ns (os_time_get_nano) */
++int anathema_gpu_sync_wait(uint32_t conn, uint32_t max_syncs,
++                           const struct agpu_sync_point *points,
++                           uint32_t count, uint32_t flags,
++                           int64_t abs_timeout_ns, uint32_t *first);
++
++#endif /* NVKMD_ANATHEMA_H */
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_ctx.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_ctx.c
+new file mode 100644
+index 0000000..afcb6eb
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_ctx.c
+@@ -0,0 +1,573 @@
++/*
++ * Copyright © 2024 Collabora Ltd. and Red Hat Inc.
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * After nvkmd_nouveau_ctx.c.
++ */
++
++#include "nvkmd_anathema.h"
++
++#include "nv_push.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++
++#include <errno.h>
++
++static bool
++syncs_init(struct nvkmd_anathema_syncs *s, const struct nvkmd_anathema_pdev *pdev)
++{
++   s->count = 0;
++   s->syncs = CALLOC(pdev->max_syncs, sizeof(*s->syncs));
++   return s->syncs != NULL;
++}
++
++static VkResult
++add_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log_obj,
++         struct nvkmd_anathema_syncs *s, struct vk_sync *sync, uint64_t value)
++{
++   const struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(ctx->dev->pdev);
++
++   if (unlikely(s->count >= pdev->max_syncs)) {
++      VkResult result = ctx->ops->flush(ctx, log_obj);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(sync);
++   assert(syncobj != NULL);
++
++   s->syncs[s->count++] = (struct agpu_sync) {
++      .flags = value ? AGPU_SYNC_TIMELINE : AGPU_SYNC_BINARY,
++      .handle = syncobj->syncobj,
++      .timeline_value = value,
++   };
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++add_waits(struct nvkmd_ctx *ctx, struct vk_object_base *log_obj,
++          struct nvkmd_anathema_syncs *s,
++          uint32_t wait_count, const struct vk_sync_wait *waits)
++{
++   for (uint32_t i = 0; i < wait_count; i++) {
++      /* Point 0 of a timeline is always reached; a 0 here would name a binary
++       * sync.
++       */
++      if ((waits[i].sync->flags & VK_SYNC_IS_TIMELINE) &&
++          waits[i].wait_value == 0)
++         continue;
++
++      VkResult result = add_sync(ctx, log_obj, s, waits[i].sync,
++                                 waits[i].wait_value);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++add_signals(struct nvkmd_ctx *ctx, struct vk_object_base *log_obj,
++            struct nvkmd_anathema_syncs *s,
++            uint32_t signal_count, const struct vk_sync_signal *signals)
++{
++   for (uint32_t i = 0; i < signal_count; i++) {
++      VkResult result = add_sync(ctx, log_obj, s, signals[i].sync,
++                                 signals[i].signal_value);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++submit_error(struct vk_object_base *log_obj, const char *call, int err)
++{
++   return vk_errorf(log_obj, err == -ENODEV ? VK_ERROR_DEVICE_LOST :
++                                              VK_ERROR_UNKNOWN,
++                    "%s failed: %s", call, strerror(-err));
++}
++
++static int
++channel_alloc(struct nvkmd_anathema_dev *dev, enum nvkmd_engines engines,
++              uint32_t *channel_out)
++{
++   const struct nv_device_info *info = &dev->base.pdev->dev_info;
++   struct agpu_channel_alloc req = {
++      .fb_ctxdma_handle = 0xffffffff,
++      .tt_ctxdma_handle = engines == NVKMD_ENGINE_COPY && info->has_transfer_queue ?
++                          AGPU_ENGINE_RUNLIST_CE : AGPU_ENGINE_RUNLIST_GR,
++   };
++
++   /* The kernel makes the engines' objects and binds them to NVK's
++    * subchannels.
++    */
++   const struct {
++      enum nvkmd_engines engine;
++      uint16_t cls;
++      uint8_t subchan;
++   } objects[] = {
++      { NVKMD_ENGINE_3D,      info->cls_eng3d,   SUBC_NV9097 },
++      { NVKMD_ENGINE_COMPUTE, info->cls_compute, SUBC_NV90C0 },
++      { NVKMD_ENGINE_M2MF,    info->cls_m2mf,    SUBC_NV9039 },
++      { NVKMD_ENGINE_2D,      info->cls_eng2d,   SUBC_NV902D },
++      { NVKMD_ENGINE_COPY,    info->cls_copy,    SUBC_NV90B5 },
++   };
++   STATIC_ASSERT(ARRAY_SIZE(objects) <= ARRAY_SIZE(req.subchan));
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(objects); i++) {
++      if (!(engines & objects[i].engine) || objects[i].cls == 0)
++         continue;
++
++      req.subchan[req.nr_subchan].handle = objects[i].subchan;
++      req.subchan[req.nr_subchan].grclass = objects[i].cls;
++      req.nr_subchan++;
++   }
++
++   struct agpu_channel_alloc res;
++   size_t res_size_B = sizeof(res);
++   int err = anathema_gpu_call(dev->conn, AGPU_CHANNEL_ALLOC, NULL, 0,
++                               &req, sizeof(req), NULL, &res, &res_size_B);
++   if (err)
++      return err;
++
++   *channel_out = res.channel;
++
++   return 0;
++}
++
++static void
++channel_free(struct nvkmd_anathema_dev *dev, uint32_t channel)
++{
++   const uint64_t in = channel;
++   ASSERTED int err = anathema_gpu_call(dev->conn, AGPU_CHANNEL_FREE, &in, 1,
++                                        NULL, 0, NULL, NULL, NULL);
++   assert(err == 0);
++}
++
++static VkResult
++create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
++                enum nvkmd_engines engines, struct nvkmd_ctx **ctx_out)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++   const struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_dev->pdev);
++   VkResult result;
++
++   if (engines & NVKMD_ENGINE_VDEC)
++      return vk_error(log_obj, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   struct nvkmd_anathema_exec_ctx *ctx = CALLOC_STRUCT(nvkmd_anathema_exec_ctx);
++   if (ctx == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   ctx->base.ops = &nvkmd_anathema_exec_ctx_ops;
++   ctx->base.dev = &dev->base;
++   ctx->pushes = UTIL_DYNARRAY_INIT;
++
++   if (!syncs_init(&ctx->waits, pdev) || !syncs_init(&ctx->signals, pdev)) {
++      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_syncs;
++   }
++
++   const uint64_t initial = 0;
++   uint64_t syncobj;
++   int err = anathema_gpu_call(dev->conn, AGPU_SYNC_CREATE, &initial, 1,
++                               NULL, 0, &syncobj, NULL, NULL);
++   if (err) {
++      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_syncs;
++   }
++   ctx->syncobj = syncobj;
++
++   err = channel_alloc(dev, engines, &ctx->channel);
++   if (err) {
++      result = vk_errorf(log_obj, err == -ENOSPC ? VK_ERROR_TOO_MANY_OBJECTS :
++                                                   VK_ERROR_INITIALIZATION_FAILED,
++                         "CHANNEL_ALLOC failed: %s", strerror(-err));
++      goto fail_syncobj;
++   }
++
++   *ctx_out = &ctx->base;
++
++   return VK_SUCCESS;
++
++fail_syncobj:
++   anathema_gpu_call(dev->conn, AGPU_SYNC_DESTROY, &syncobj, 1,
++                     NULL, 0, NULL, NULL, NULL);
++fail_syncs:
++   FREE(ctx->waits.syncs);
++   FREE(ctx->signals.syncs);
++   FREE(ctx);
++
++   return result;
++}
++
++static void
++nvkmd_anathema_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(ctx->base.dev);
++
++   channel_free(dev, ctx->channel);
++
++   const uint64_t syncobj = ctx->syncobj;
++   anathema_gpu_call(dev->conn, AGPU_SYNC_DESTROY, &syncobj, 1,
++                     NULL, 0, NULL, NULL, NULL);
++
++   util_dynarray_fini(&ctx->pushes);
++   FREE(ctx->waits.syncs);
++   FREE(ctx->signals.syncs);
++   FREE(ctx);
++}
++
++static VkResult
++nvkmd_anathema_exec_ctx_wait(struct nvkmd_ctx *_ctx,
++                             struct vk_object_base *log_obj,
++                             uint32_t wait_count,
++                             const struct vk_sync_wait *waits)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++
++   return add_waits(&ctx->base, log_obj, &ctx->waits, wait_count, waits);
++}
++
++static uint32_t
++push_count(const struct nvkmd_anathema_exec_ctx *ctx)
++{
++   return util_dynarray_num_elements(&ctx->pushes, struct agpu_exec_push);
++}
++
++static VkResult
++nvkmd_anathema_exec_ctx_flush(struct nvkmd_ctx *_ctx,
++                              struct vk_object_base *log_obj)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(ctx->base.dev);
++
++   if (push_count(ctx) == 0 && ctx->waits.count == 0 && ctx->signals.count == 0)
++      return VK_SUCCESS;
++
++   const struct agpu_exec exec = {
++      .channel = ctx->channel,
++      .push_count = push_count(ctx),
++      .wait_count = ctx->waits.count,
++      .sig_count = ctx->signals.count,
++      .wait_ptr = (uintptr_t)ctx->waits.syncs,
++      .sig_ptr = (uintptr_t)ctx->signals.syncs,
++      .push_ptr = (uintptr_t)util_dynarray_begin(&ctx->pushes),
++   };
++   int err = anathema_gpu_write(dev->conn, AGPU_EXEC, &exec, sizeof(exec));
++   if (err)
++      return submit_error(log_obj, "EXEC", err);
++
++   util_dynarray_clear(&ctx->pushes);
++   ctx->waits.count = 0;
++   ctx->signals.count = 0;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_anathema_exec_ctx_exec(struct nvkmd_ctx *_ctx,
++                             struct vk_object_base *log_obj,
++                             uint32_t exec_count,
++                             const struct nvkmd_ctx_exec *execs)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++   const uint32_t max_push = nvkmd_anathema_pdev(_ctx->dev->pdev)->max_push;
++
++   for (uint32_t i = 0; i < exec_count; i++) {
++      /* A push that ends in an incomplete method has to go out together with
++       * the ones that complete it.
++       */
++      uint32_t incomplete_count = 0;
++      while (execs[i + incomplete_count].incomplete) {
++         incomplete_count++;
++         /* The last exec cannot be incomplete */
++         assert(i + incomplete_count < exec_count);
++      }
++      assert(incomplete_count < max_push);
++
++      if (unlikely(push_count(ctx) + incomplete_count >= max_push)) {
++         VkResult result = nvkmd_anathema_exec_ctx_flush(&ctx->base, log_obj);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++
++      /* This is the hardware limit on all current GPUs */
++      assert((execs[i].addr % 4) == 0 && (execs[i].size_B % 4) == 0);
++      assert(execs[i].size_B < (1u << 23));
++
++      struct agpu_exec_push *push =
++         util_dynarray_grow(&ctx->pushes, struct agpu_exec_push, 1);
++      if (push == NULL)
++         return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++      *push = (struct agpu_exec_push) {
++         .va = execs[i].addr,
++         .va_len = execs[i].size_B,
++         .flags = execs[i].no_prefetch ? AGPU_EXEC_PUSH_NO_PREFETCH : 0,
++      };
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_anathema_exec_ctx_signal(struct nvkmd_ctx *_ctx,
++                               struct vk_object_base *log_obj,
++                               uint32_t signal_count,
++                               const struct vk_sync_signal *signals)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++
++   VkResult result = add_signals(&ctx->base, log_obj, &ctx->signals,
++                                 signal_count, signals);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return nvkmd_anathema_exec_ctx_flush(&ctx->base, log_obj);
++}
++
++static VkResult
++nvkmd_anathema_exec_ctx_sync(struct nvkmd_ctx *_ctx,
++                             struct vk_object_base *log_obj)
++{
++   struct nvkmd_anathema_exec_ctx *ctx = nvkmd_anathema_exec_ctx(_ctx);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(ctx->base.dev);
++   const struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_ctx->dev->pdev);
++   VkResult result;
++
++   if (unlikely(ctx->signals.count >= pdev->max_syncs)) {
++      result = nvkmd_anathema_exec_ctx_flush(&ctx->base, log_obj);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   const struct agpu_sync_point point = {
++      .handle = ctx->syncobj,
++      .value = ++ctx->sync_value,
++   };
++   ctx->signals.syncs[ctx->signals.count++] = (struct agpu_sync) {
++      .flags = AGPU_SYNC_TIMELINE,
++      .handle = point.handle,
++      .timeline_value = point.value,
++   };
++
++   result = nvkmd_anathema_exec_ctx_flush(&ctx->base, log_obj);
++   if (result != VK_SUCCESS)
++      return result;
++
++   int err = anathema_gpu_sync_wait(dev->conn, pdev->max_syncs, &point, 1,
++                                    AGPU_SYNC_WAIT_ALL, INT64_MAX, NULL);
++   if (err)
++      return submit_error(log_obj, "SYNC_WAIT", err);
++
++   /* A dead channel's syncs are signalled, too.  An empty submission tells. */
++   const struct agpu_exec empty = { .channel = ctx->channel };
++   err = anathema_gpu_write(dev->conn, AGPU_EXEC, &empty, sizeof(empty));
++   if (err)
++      return submit_error(log_obj, "EXEC", -ENODEV);
++
++   return VK_SUCCESS;
++}
++
++const struct nvkmd_ctx_ops nvkmd_anathema_exec_ctx_ops = {
++   .destroy = nvkmd_anathema_exec_ctx_destroy,
++   .wait = nvkmd_anathema_exec_ctx_wait,
++   .exec = nvkmd_anathema_exec_ctx_exec,
++   .signal = nvkmd_anathema_exec_ctx_signal,
++   .flush = nvkmd_anathema_exec_ctx_flush,
++   .sync = nvkmd_anathema_exec_ctx_sync,
++};
++
++static VkResult
++create_bind_ctx(struct nvkmd_dev *dev, struct vk_object_base *log_obj,
++                struct nvkmd_ctx **ctx_out)
++{
++   const struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(dev->pdev);
++
++   struct nvkmd_anathema_bind_ctx *ctx = CALLOC_STRUCT(nvkmd_anathema_bind_ctx);
++   if (ctx == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   ctx->base.ops = &nvkmd_anathema_bind_ctx_ops;
++   ctx->base.dev = dev;
++   ctx->ops = UTIL_DYNARRAY_INIT;
++
++   if (!syncs_init(&ctx->waits, pdev) || !syncs_init(&ctx->signals, pdev)) {
++      FREE(ctx->waits.syncs);
++      FREE(ctx->signals.syncs);
++      FREE(ctx);
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   *ctx_out = &ctx->base;
++
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_anathema_bind_ctx_destroy(struct nvkmd_ctx *_ctx)
++{
++   struct nvkmd_anathema_bind_ctx *ctx = nvkmd_anathema_bind_ctx(_ctx);
++
++   util_dynarray_fini(&ctx->ops);
++   FREE(ctx->waits.syncs);
++   FREE(ctx->signals.syncs);
++   FREE(ctx);
++}
++
++static VkResult
++nvkmd_anathema_bind_ctx_wait(struct nvkmd_ctx *_ctx,
++                             struct vk_object_base *log_obj,
++                             uint32_t wait_count,
++                             const struct vk_sync_wait *waits)
++{
++   struct nvkmd_anathema_bind_ctx *ctx = nvkmd_anathema_bind_ctx(_ctx);
++
++   return add_waits(&ctx->base, log_obj, &ctx->waits, wait_count, waits);
++}
++
++static uint32_t
++op_count(const struct nvkmd_anathema_bind_ctx *ctx)
++{
++   return util_dynarray_num_elements(&ctx->ops, struct agpu_vm_bind_op);
++}
++
++static VkResult
++nvkmd_anathema_bind_ctx_flush(struct nvkmd_ctx *_ctx,
++                              struct vk_object_base *log_obj)
++{
++   struct nvkmd_anathema_bind_ctx *ctx = nvkmd_anathema_bind_ctx(_ctx);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(ctx->base.dev);
++
++   if (op_count(ctx) == 0 && ctx->waits.count == 0 && ctx->signals.count == 0)
++      return VK_SUCCESS;
++
++   const struct agpu_vm_bind bind = {
++      .op_count = op_count(ctx),
++      .flags = AGPU_VM_BIND_RUN_ASYNC,
++      .wait_count = ctx->waits.count,
++      .sig_count = ctx->signals.count,
++      .wait_ptr = (uintptr_t)ctx->waits.syncs,
++      .sig_ptr = (uintptr_t)ctx->signals.syncs,
++      .op_ptr = (uintptr_t)util_dynarray_begin(&ctx->ops),
++   };
++   int err = anathema_gpu_write(dev->conn, AGPU_VM_BIND, &bind, sizeof(bind));
++   if (err)
++      return submit_error(log_obj, "VM_BIND", err);
++
++   util_dynarray_clear(&ctx->ops);
++   ctx->waits.count = 0;
++   ctx->signals.count = 0;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_anathema_bind_ctx_bind(struct nvkmd_ctx *_ctx,
++                             struct vk_object_base *log_obj,
++                             uint32_t bind_count,
++                             const struct nvkmd_ctx_bind *binds)
++{
++   struct nvkmd_anathema_bind_ctx *ctx = nvkmd_anathema_bind_ctx(_ctx);
++   const uint32_t max_binds = nvkmd_anathema_pdev(_ctx->dev->pdev)->max_binds;
++
++   struct nvkmd_va *prev_va = NULL;
++   for (uint32_t i = 0; i < bind_count; i++) {
++      struct agpu_vm_bind_op op = {
++         .op = binds[i].op == NVKMD_BIND_OP_BIND ? AGPU_VM_BIND_OP_MAP :
++                                                   AGPU_VM_BIND_OP_UNMAP,
++         .addr = binds[i].va->addr + binds[i].va_offset_B,
++         .range = binds[i].range_B,
++      };
++
++      if (binds[i].op == NVKMD_BIND_OP_BIND) {
++         op.flags = binds[i].va->pte_kind;
++         op.handle = nvkmd_anathema_mem(binds[i].mem)->handle;
++         op.bo_offset = binds[i].mem_offset_B;
++      }
++
++      /* Put neighbours in the same VA mapping together */
++      if (op_count(ctx) > 0 && binds[i].va == prev_va) {
++         struct agpu_vm_bind_op *prev =
++            util_dynarray_top_ptr(&ctx->ops, struct agpu_vm_bind_op);
++         if (op.op == prev->op &&
++             op.flags == prev->flags &&
++             op.handle == prev->handle &&
++             op.addr == prev->addr + prev->range &&
++             (op.op == AGPU_VM_BIND_OP_UNMAP ||
++              op.bo_offset == prev->bo_offset + prev->range)) {
++            prev->range += op.range;
++            /* and the unmap in front of a map, see below */
++            if (op.op == AGPU_VM_BIND_OP_MAP)
++               prev[-1].range += op.range;
++            continue;
++         }
++      }
++
++      /* Vulkan binds over what is bound already, which nouveau allows, too.
++       * Our kernel refuses to map over a mapping, so unmap first.
++       */
++      const uint32_t needed = op.op == AGPU_VM_BIND_OP_MAP ? 2 : 1;
++      if (unlikely(op_count(ctx) + needed > max_binds)) {
++         VkResult result = nvkmd_anathema_bind_ctx_flush(&ctx->base, log_obj);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++
++      if (op.op == AGPU_VM_BIND_OP_MAP) {
++         const struct agpu_vm_bind_op unmap = {
++            .op = AGPU_VM_BIND_OP_UNMAP,
++            .addr = op.addr,
++            .range = op.range,
++         };
++         util_dynarray_append(&ctx->ops, unmap);
++      }
++      util_dynarray_append(&ctx->ops, op);
++      prev_va = binds[i].va;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_anathema_bind_ctx_signal(struct nvkmd_ctx *_ctx,
++                               struct vk_object_base *log_obj,
++                               uint32_t signal_count,
++                               const struct vk_sync_signal *signals)
++{
++   struct nvkmd_anathema_bind_ctx *ctx = nvkmd_anathema_bind_ctx(_ctx);
++
++   VkResult result = add_signals(&ctx->base, log_obj, &ctx->signals,
++                                 signal_count, signals);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return nvkmd_anathema_bind_ctx_flush(&ctx->base, log_obj);
++}
++
++const struct nvkmd_ctx_ops nvkmd_anathema_bind_ctx_ops = {
++   .destroy = nvkmd_anathema_bind_ctx_destroy,
++   .wait = nvkmd_anathema_bind_ctx_wait,
++   .bind = nvkmd_anathema_bind_ctx_bind,
++   .signal = nvkmd_anathema_bind_ctx_signal,
++   .flush = nvkmd_anathema_bind_ctx_flush,
++};
++
++VkResult
++nvkmd_anathema_create_ctx(struct nvkmd_dev *dev,
++                          struct vk_object_base *log_obj,
++                          enum nvkmd_engines engines,
++                          struct nvkmd_ctx **ctx_out)
++{
++   if (engines == NVKMD_ENGINE_BIND)
++      return create_bind_ctx(dev, log_obj, ctx_out);
++
++   assert(!(engines & NVKMD_ENGINE_BIND));
++   return create_exec_ctx(dev, log_obj, engines, ctx_out);
++}
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
+new file mode 100644
+index 0000000..e69ccbf
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
+@@ -0,0 +1,358 @@
++/*
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_anathema.h"
++
++#include "nouveau_device.h"
++#include "util/cache_ops.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++
++#include <errno.h>
++
++int
++anathema_gpu_param(uint32_t conn, enum agpu_param param, uint64_t *value)
++{
++   const uint64_t in = param;
++   return anathema_gpu_call(conn, AGPU_GETPARAM, &in, 1, NULL, 0,
++                            value, NULL, NULL);
++}
++
++uint16_t
++anathema_gpu_find_class(const uint32_t *classes, uint32_t count, uint8_t type)
++{
++   uint32_t ret = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      if ((classes[i] & 0xff) == type)
++         ret = MAX2(ret, classes[i]);
++   }
++   return ret;
++}
++
++int
++anathema_gpu_classes(uint32_t conn, enum nvkmd_engines engines,
++                     uint32_t *classes, uint32_t *count)
++{
++   STATIC_ASSERT(NVKMD_ENGINE_COPY    == (int)AGPU_ENGINE_COPY);
++   STATIC_ASSERT(NVKMD_ENGINE_2D      == (int)AGPU_ENGINE_2D);
++   STATIC_ASSERT(NVKMD_ENGINE_3D      == (int)AGPU_ENGINE_3D);
++   STATIC_ASSERT(NVKMD_ENGINE_M2MF    == (int)AGPU_ENGINE_M2MF);
++   STATIC_ASSERT(NVKMD_ENGINE_COMPUTE == (int)AGPU_ENGINE_COMPUTE);
++   STATIC_ASSERT(NVKMD_ENGINE_VDEC    == (int)AGPU_ENGINE_VDEC);
++
++   const uint64_t in = engines;
++   size_t size_B = *count * sizeof(*classes);
++   int err = anathema_gpu_call(conn, AGPU_CLASS_LIST, &in, 1, NULL, 0,
++                               NULL, classes, &size_B);
++   *count = err ? 0 : size_B / sizeof(*classes);
++   return err;
++}
++
++/* As nouveau, the kernel takes nothing else before VM_INIT. */
++static int
++open_with_vm(uint64_t id, uint32_t *conn_out)
++{
++   uint32_t conn;
++   int err = anathema_gpu_open(id, &conn);
++   if (err)
++      return err;
++
++   const struct agpu_vm_init init = {
++      .kernel_managed_addr = NVKMD_ANATHEMA_REPLAY_HEAP_END,
++      .kernel_managed_size = NVKMD_ANATHEMA_REPLAY_HEAP_END,
++   };
++   err = anathema_gpu_write(conn, AGPU_VM_INIT, &init, sizeof(init));
++   if (err) {
++      anathema_gpu_close(conn);
++      errno = -err;
++      return err;
++   }
++
++   *conn_out = conn;
++
++   return 0;
++}
++
++static int
++get_device_info(uint32_t conn, uint64_t features, struct nv_device_info *info)
++{
++   struct agpu_device_info dev;
++   size_t size_B = sizeof(dev);
++   int err = anathema_gpu_call(conn, AGPU_DEVICE_INFO, NULL, 0, NULL, 0,
++                               NULL, &dev, &size_B);
++   if (err)
++      return err;
++
++   *info = (struct nv_device_info) {
++      .type = dev.platform == AGPU_PLATFORM_SOC ? NV_DEVICE_TYPE_SOC :
++              dev.platform == AGPU_PLATFORM_IGP ? NV_DEVICE_TYPE_IGP :
++                                                  NV_DEVICE_TYPE_DIS,
++      .device_id = dev.device_id,
++      .chipset = dev.chipset,
++      .pci = {
++         .domain = dev.pci_domain,
++         .bus = dev.pci_bus,
++         .dev = dev.pci_dev,
++         .func = dev.pci_func,
++         .revision_id = dev.revision,
++      },
++      .gpc_count = dev.gpc_count,
++      .tpc_count = dev.tpc_count,
++      .vram_size_B = dev.vram_size,
++      .bar_size_B = dev.vram_bar_size,
++      .nc_atom_size_B = util_cache_granularity(),
++      .has_transfer_queue = features & AGPU_FEATURE_COPY_QUEUE,
++   };
++
++   STATIC_ASSERT(sizeof(info->device_name) == sizeof(dev.name));
++   STATIC_ASSERT(sizeof(info->chipset_name) == sizeof(dev.chip));
++   memcpy(info->device_name, dev.name, sizeof(dev.name));
++   memcpy(info->chipset_name, dev.chip, sizeof(dev.chip));
++   info->device_name[sizeof(info->device_name) - 1] = 0;
++   info->chipset_name[sizeof(info->chipset_name) - 1] = 0;
++
++   nouveau_ws_device_info_init_chipset(info, dev.subsystem_id,
++                                       dev.subsystem_vendor_id);
++
++   uint32_t classes[256], count = ARRAY_SIZE(classes);
++   err = anathema_gpu_classes(conn, NVKMD_ENGINE_COPY | NVKMD_ENGINE_2D |
++                                    NVKMD_ENGINE_3D | NVKMD_ENGINE_M2MF |
++                                    NVKMD_ENGINE_COMPUTE,
++                              classes, &count);
++   if (err)
++      return err;
++
++   info->cls_copy = anathema_gpu_find_class(classes, count, 0xb5);
++   info->cls_eng2d = anathema_gpu_find_class(classes, count, 0x2d);
++   info->cls_eng3d = anathema_gpu_find_class(classes, count, 0x97);
++   info->cls_compute = anathema_gpu_find_class(classes, count, 0xc0);
++   info->cls_m2mf = anathema_gpu_find_class(classes, count, 0x40);
++   if (info->cls_m2mf == 0)
++      info->cls_m2mf = anathema_gpu_find_class(classes, count, 0x39);
++
++   if (features & AGPU_FEATURE_ZCULL) {
++      STATIC_ASSERT(sizeof(info->zcull_info) == sizeof(struct agpu_zcull_info));
++      size_B = sizeof(info->zcull_info);
++      info->has_zcull_info =
++         !anathema_gpu_call(conn, AGPU_GET_ZCULL_INFO, NULL, 0, NULL, 0,
++                            NULL, &info->zcull_info, &size_B);
++
++      /* nil divides by these: without them there is no zcull */
++      if (info->zcull_info.pixel_squares_by_aliquots == 0 ||
++          info->zcull_info.subregion_count == 0 ||
++          info->zcull_info.subregion_width_align_pixels == 0 ||
++          info->zcull_info.subregion_height_align_pixels == 0)
++         info->has_zcull_info = false;
++   }
++
++   return 0;
++}
++
++static VkResult
++create_pdev(uint64_t id, struct vk_object_base *log_obj,
++            enum nvk_debug debug_flags, struct nvkmd_pdev **pdev_out)
++{
++   struct nvkmd_anathema_pdev *pdev = CALLOC_STRUCT(nvkmd_anathema_pdev);
++   if (pdev == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   int err = open_with_vm(id, &pdev->conn);
++   if (err) {
++      VkResult result = vk_errorf(log_obj, VK_ERROR_INCOMPATIBLE_DRIVER,
++                                  "Failed to open the GPU: %s", strerror(-err));
++      FREE(pdev);
++      return result;
++   }
++
++   uint64_t max_push, max_syncs, max_binds, bind_align_B;
++   if ((err = anathema_gpu_param(pdev->conn, AGPU_PARAM_FEATURES, &pdev->features)) ||
++       (err = anathema_gpu_param(pdev->conn, AGPU_PARAM_EXEC_PUSH_MAX, &max_push)) ||
++       (err = anathema_gpu_param(pdev->conn, AGPU_PARAM_SYNC_MAX, &max_syncs)) ||
++       (err = anathema_gpu_param(pdev->conn, AGPU_PARAM_BIND_OPS_MAX, &max_binds)) ||
++       (err = anathema_gpu_param(pdev->conn, AGPU_PARAM_BIND_ALIGN, &bind_align_B)) ||
++       (err = get_device_info(pdev->conn, pdev->features, &pdev->base.dev_info)))
++      goto fail;
++
++   /* Without these there is no Vulkan. */
++   const uint64_t required = AGPU_FEATURE_EXEC | AGPU_FEATURE_SPARSE |
++                             AGPU_FEATURE_ASYNC_BIND |
++                             AGPU_FEATURE_SYNC_TIMELINE |
++                             AGPU_FEATURE_WAIT_SUBMITTED;
++   if ((pdev->features & required) != required) {
++      err = -EOPNOTSUPP;
++      goto fail;
++   }
++
++   pdev->id = id;
++   pdev->max_push = max_push;
++   pdev->max_syncs = max_syncs;
++   pdev->max_binds = max_binds;
++
++   pdev->base.ops = &nvkmd_anathema_pdev_ops;
++   pdev->base.debug_flags = debug_flags;
++   /* The GPU's big pages.  Smaller bindings would work at best with 4 KiB
++    * pages, and NVIDIA's resource manager under NVClean refuses to reserve an
++    * address range that isn't aligned to a big page.
++    */
++   pdev->base.bind_align_B = MAX2(bind_align_B, 64 * 1024);
++   pdev->base.kmd_info = (struct nvkmd_info) {
++      .has_get_vram_used = pdev->features & AGPU_FEATURE_VRAM_USED,
++      .has_alloc_tiled = pdev->features & AGPU_FEATURE_TILED,
++      .has_compression = pdev->features & AGPU_FEATURE_COMPRESSION,
++      .no_vram_map = !(pdev->features & AGPU_FEATURE_VRAM_MAP),
++   };
++
++   struct util_sync_provider *sync =
++      nvkmd_anathema_sync_provider_create(pdev->conn, pdev->max_syncs);
++   if (sync == NULL) {
++      err = -ENOMEM;
++      goto fail;
++   }
++   pdev->sync_type = vk_drm_syncobj_get_type_from_provider(sync);
++   sync->finalize(sync);
++   /* There are no file descriptors here. */
++   pdev->sync_type.import_opaque_fd = NULL;
++   pdev->sync_type.export_opaque_fd = NULL;
++   pdev->sync_type.import_syncobj = NULL;
++   pdev->sync_type.export_syncobj = NULL;
++   pdev->sync_type.import_sync_file = NULL;
++   pdev->sync_type.export_sync_file = NULL;
++   pdev->sync_types[0] = &pdev->sync_type;
++   pdev->sync_types[1] = NULL;
++   pdev->base.sync_types = pdev->sync_types;
++
++   *pdev_out = &pdev->base;
++
++   return VK_SUCCESS;
++
++fail:;
++   VkResult result = vk_errorf(log_obj, VK_ERROR_INCOMPATIBLE_DRIVER,
++                               "The GPU's driver can't run NVK: %s "
++                               "(features 0x%llx)", strerror(-err),
++                               (unsigned long long)pdev->features);
++   anathema_gpu_close(pdev->conn);
++   FREE(pdev);
++   return result;
++}
++
++uint32_t
++nvkmd_anathema_create_pdevs(struct vk_object_base *log_obj,
++                            enum nvk_debug debug_flags,
++                            struct nvkmd_pdev **pdevs_out, uint32_t max_pdevs)
++{
++   uint64_t ids[16];
++   uint32_t id_count = anathema_gpu_enumerate(ids, MIN2(max_pdevs, ARRAY_SIZE(ids)));
++
++   uint32_t count = 0;
++   for (uint32_t i = 0; i < id_count; i++) {
++      if (create_pdev(ids[i], log_obj, debug_flags, &pdevs_out[count]) == VK_SUCCESS)
++         count++;
++   }
++
++   return count;
++}
++
++static void
++nvkmd_anathema_pdev_destroy(struct nvkmd_pdev *_pdev)
++{
++   struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_pdev);
++
++   anathema_gpu_close(pdev->conn);
++   FREE(pdev);
++}
++
++static uint64_t
++nvkmd_anathema_pdev_get_vram_used(struct nvkmd_pdev *_pdev)
++{
++   struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_pdev);
++
++   uint64_t used;
++   if (anathema_gpu_param(pdev->conn, AGPU_PARAM_VRAM_USED, &used))
++      return 0;
++
++   return used;
++}
++
++const struct nvkmd_pdev_ops nvkmd_anathema_pdev_ops = {
++   .destroy = nvkmd_anathema_pdev_destroy,
++   .get_vram_used = nvkmd_anathema_pdev_get_vram_used,
++   .create_dev = nvkmd_anathema_create_dev,
++};
++
++VkResult
++nvkmd_anathema_create_dev(struct nvkmd_pdev *_pdev,
++                          struct vk_object_base *log_obj,
++                          struct nvkmd_dev **dev_out)
++{
++   struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_pdev);
++
++   struct nvkmd_anathema_dev *dev = CALLOC_STRUCT(nvkmd_anathema_dev);
++   if (dev == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* A connection of its own: address space, channels and syncs go with it. */
++   int err = open_with_vm(pdev->id, &dev->conn);
++   if (err) {
++      FREE(dev);
++      return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                       "Failed to open the GPU: %s", strerror(-err));
++   }
++
++   dev->base.ops = &nvkmd_anathema_dev_ops;
++   dev->base.pdev = &pdev->base;
++   dev->base.va_start = 0;
++   dev->base.va_end = NVKMD_ANATHEMA_REPLAY_HEAP_END;
++
++   list_inithead(&dev->base.mems);
++   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++
++   simple_mtx_init(&dev->heap_mutex, mtx_plain);
++   util_vma_heap_init(&dev->heap, NVKMD_ANATHEMA_HEAP_START,
++                      NVKMD_ANATHEMA_HEAP_END - NVKMD_ANATHEMA_HEAP_START);
++   util_vma_heap_init(&dev->replay_heap, NVKMD_ANATHEMA_REPLAY_HEAP_START,
++                      NVKMD_ANATHEMA_REPLAY_HEAP_END -
++                      NVKMD_ANATHEMA_REPLAY_HEAP_START);
++
++   *dev_out = &dev->base;
++
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_anathema_dev_destroy(struct nvkmd_dev *_dev)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++
++   util_vma_heap_finish(&dev->heap);
++   util_vma_heap_finish(&dev->replay_heap);
++   simple_mtx_destroy(&dev->heap_mutex);
++   simple_mtx_destroy(&dev->base.mems_mutex);
++
++   anathema_gpu_close(dev->conn);
++   FREE(dev);
++}
++
++static uint64_t
++nvkmd_anathema_dev_get_gpu_timestamp(struct nvkmd_dev *_dev)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++
++   uint64_t timestamp;
++   if (anathema_gpu_param(dev->conn, AGPU_PARAM_PTIMER_TIME, &timestamp))
++      return 0;
++
++   return timestamp;
++}
++
++const struct nvkmd_dev_ops nvkmd_anathema_dev_ops = {
++   .destroy = nvkmd_anathema_dev_destroy,
++   .get_gpu_timestamp = nvkmd_anathema_dev_get_gpu_timestamp,
++   .init_vk_sync = nvkmd_anathema_init_vk_sync,
++   .alloc_mem = nvkmd_anathema_alloc_mem,
++   .alloc_tiled_mem = nvkmd_anathema_alloc_tiled_mem,
++   .import_dma_buf = nvkmd_anathema_import_dma_buf,
++   .alloc_va = nvkmd_anathema_alloc_va,
++   .create_ctx = nvkmd_anathema_create_ctx,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_iokit.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_iokit.c
+new file mode 100644
+index 0000000..02f097f
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_iokit.c
+@@ -0,0 +1,155 @@
++/*
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_anathema.h"
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOKitLib.h>
++#include <errno.h>
++#include <mach/mach.h>
++
++static int
++to_errno(IOReturn ret)
++{
++   switch (ret) {
++   case kIOReturnSuccess:         return 0;
++   case kIOReturnBadArgument:     errno = EINVAL; break;
++   case kIOReturnNotFound:        errno = ENOENT; break;
++   case kIOReturnNoMemory:        errno = ENOMEM; break;
++   case kIOReturnNoResources:     errno = ENOSPC; break;
++   case kIOReturnExclusiveAccess: errno = EEXIST; break;
++   case kIOReturnNotReady:        errno = ENOSYS; break;
++   case kIOReturnUnsupported:     errno = EOPNOTSUPP; break;
++   case kIOReturnNoDevice:
++   case kIOReturnNotAttached:
++   case MACH_SEND_INVALID_DEST:   errno = ENODEV; break;
++   case kIOReturnTimeout:         errno = ETIME; break;
++   case kIOReturnAborted:         errno = EINTR; break;
++   case kIOReturnBusy:            errno = EBUSY; break;
++   case kIOReturnNotPrivileged:   errno = EACCES; break;
++   default:                       errno = EIO; break;
++   }
++   return -errno;
++}
++
++uint32_t
++anathema_gpu_enumerate(uint64_t *ids, uint32_t max)
++{
++   /* { IOProviderClass = IOService, IOPropertyMatch = { our property = 1 } } */
++   CFMutableDictionaryRef match = IOServiceMatching("IOService");
++   CFMutableDictionaryRef props =
++      CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
++                                &kCFTypeDictionaryValueCallBacks);
++   const int major_version = AGPU_ABI_MAJOR;
++   CFNumberRef major_num = CFNumberCreate(NULL, kCFNumberIntType, &major_version);
++   if (match == NULL || props == NULL || major_num == NULL) {
++      if (match) CFRelease(match);
++      if (props) CFRelease(props);
++      if (major_num) CFRelease(major_num);
++      return 0;
++   }
++   CFDictionarySetValue(props, CFSTR(AGPU_SERVICE_PROPERTY), major_num);
++   CFDictionarySetValue(match, CFSTR(kIOPropertyMatchKey), props);
++   CFRelease(major_num);
++   CFRelease(props);
++
++   /* This takes over the reference on match */
++   io_iterator_t iter;
++   if (IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter))
++      return 0;
++
++   uint32_t count = 0;
++   io_service_t service;
++   while ((service = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
++      if (count < max && !IORegistryEntryGetRegistryEntryID(service, &ids[count]))
++         count++;
++      IOObjectRelease(service);
++   }
++   IOObjectRelease(iter);
++
++   return count;
++}
++
++int
++anathema_gpu_open(uint64_t id, uint32_t *conn_out)
++{
++   /* This takes over the reference on the dictionary, too */
++   io_service_t service =
++      IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(id));
++   if (service == IO_OBJECT_NULL) {
++      errno = ENODEV;
++      return -ENODEV;
++   }
++
++   io_connect_t conn;
++   IOReturn ret = IOServiceOpen(service, mach_task_self(), AGPU_CLIENT_TYPE, &conn);
++   IOObjectRelease(service);
++   if (ret != kIOReturnSuccess)
++      return to_errno(ret);
++
++   uint64_t version;
++   int err = anathema_gpu_param(conn, AGPU_PARAM_ABI_VERSION, &version);
++   if (!err && version >> 16 != AGPU_ABI_MAJOR) {
++      errno = EPROTONOSUPPORT;
++      err = -errno;
++   }
++   if (err) {
++      IOServiceClose(conn);
++      return err;
++   }
++
++   *conn_out = conn;
++
++   return 0;
++}
++
++void
++anathema_gpu_close(uint32_t conn)
++{
++   IOServiceClose(conn);
++}
++
++int
++anathema_gpu_call(uint32_t conn, enum agpu_selector selector,
++                  const uint64_t *in, uint32_t in_count,
++                  const void *in_struct, size_t in_struct_size,
++                  uint64_t *out,
++                  void *out_struct, size_t *out_struct_size)
++{
++   uint32_t out_count = 1;
++
++   return to_errno(IOConnectCallMethod(conn, selector, in, in_count,
++                                       in_struct, in_struct_size,
++                                       out, out ? &out_count : NULL,
++                                       out_struct, out_struct_size));
++}
++
++int
++anathema_gpu_map(uint32_t conn, uint32_t handle, uint64_t size_B, void **map_out)
++{
++   mach_vm_address_t addr = 0;
++   mach_vm_size_t map_size_B = 0;
++
++   IOReturn ret = IOConnectMapMemory64(conn, handle, mach_task_self(),
++                                       &addr, &map_size_B, kIOMapAnywhere);
++   if (ret != kIOReturnSuccess)
++      return to_errno(ret);
++
++   if (map_size_B < size_B) {
++      IOConnectUnmapMemory64(conn, handle, mach_task_self(), addr);
++      errno = EIO;
++      return -EIO;
++   }
++
++   *map_out = (void *)(uintptr_t)addr;
++
++   return 0;
++}
++
++void
++anathema_gpu_unmap(uint32_t conn, uint32_t handle, void *map)
++{
++   IOConnectUnmapMemory64(conn, handle, mach_task_self(), (uintptr_t)map);
++}
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_mem.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_mem.c
+new file mode 100644
+index 0000000..65e8323
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_mem.c
+@@ -0,0 +1,232 @@
++/*
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_anathema.h"
++
++#include "util/bitscan.h"
++#include "vk_log.h"
++
++#include <errno.h>
++#include <inttypes.h>
++
++static void
++bo_close(struct nvkmd_anathema_dev *dev, uint32_t handle)
++{
++   const uint64_t in = handle;
++   ASSERTED int err = anathema_gpu_call(dev->conn, AGPU_BO_CLOSE, &in, 1,
++                                        NULL, 0, NULL, NULL, NULL);
++   assert(err == 0);
++}
++
++VkResult
++nvkmd_anathema_alloc_mem(struct nvkmd_dev *dev,
++                         struct vk_object_base *log_obj,
++                         uint64_t size_B, uint64_t align_B,
++                         enum nvkmd_mem_flags flags,
++                         struct nvkmd_mem **mem_out)
++{
++   return nvkmd_anathema_alloc_tiled_mem(dev, log_obj, size_B, align_B,
++                                         0 /* pte_kind */, 0 /* tile_mode */,
++                                         flags, mem_out);
++}
++
++VkResult
++nvkmd_anathema_alloc_tiled_mem(struct nvkmd_dev *_dev,
++                               struct vk_object_base *log_obj,
++                               uint64_t size_B, uint64_t align_B,
++                               uint8_t pte_kind, uint16_t tile_mode,
++                               enum nvkmd_mem_flags flags,
++                               struct nvkmd_mem **mem_out)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++   const struct nvkmd_pdev *pdev = dev->base.pdev;
++   VkResult result;
++
++   /* Only one placement flag may be specified */
++   assert(util_bitcount(flags & NVKMD_MEM_PLACEMENT_FLAGS) == 1);
++
++   uint32_t domain;
++   if (flags & NVKMD_MEM_VRAM)
++      domain = AGPU_BO_DOMAIN_VRAM;
++   else if ((flags & NVKMD_MEM_LOCAL) && pdev->dev_info.vram_size_B > 0)
++      domain = AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART;
++   else
++      domain = AGPU_BO_DOMAIN_GART;
++
++   /* The CPU may have no way into VRAM.  What it writes lives in system memory
++    * then; the kernel would place LOCAL there, too, but this way the GPU
++    * address gets system memory's alignment.
++    */
++   if ((flags & NVKMD_MEM_CAN_MAP) && pdev->kmd_info.no_vram_map) {
++      assert(!(flags & NVKMD_MEM_VRAM));
++      domain = AGPU_BO_DOMAIN_GART;
++   }
++
++   if (pdev->debug_flags & NVK_DEBUG_FORCE_GART)
++      domain = AGPU_BO_DOMAIN_GART;
++
++   assert(util_is_power_of_two_or_zero64(align_B));
++   align_B = MAX2(align_B, pdev->bind_align_B);
++   size_B = align64(size_B, align_B);
++
++   /* System memory is mapped cached and the GPU snoops it. */
++   flags |= NVKMD_MEM_COHERENT;
++
++   struct agpu_bo_new req = {
++      .info = {
++         .domain = domain,
++         .size = size_B,
++         .tile_mode = tile_mode,
++         .tile_flags = (uint32_t)pte_kind << 8,
++      },
++      .align = align_B,
++   };
++   if (flags & NVKMD_MEM_CAN_MAP)
++      req.info.domain |= AGPU_BO_DOMAIN_MAPPABLE;
++   if (!(flags & NVKMD_MEM_SHARED))
++      req.info.domain |= AGPU_BO_DOMAIN_NO_SHARE;
++
++   struct agpu_bo_new res;
++   size_t res_size_B = sizeof(res);
++   int err = anathema_gpu_call(dev->conn, AGPU_BO_NEW, NULL, 0,
++                               &req, sizeof(req), NULL, &res, &res_size_B);
++   if (err) {
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "BO_NEW of %" PRIu64 " bytes failed: %s",
++                       size_B, strerror(-err));
++   }
++
++   struct nvkmd_anathema_mem *mem = CALLOC_STRUCT(nvkmd_anathema_mem);
++   if (mem == NULL) {
++      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_bo;
++   }
++
++   nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_anathema_mem_ops,
++                  flags, res.info.size, pdev->bind_align_B);
++   mem->handle = res.info.handle;
++   mem->map_handle = res.info.map_handle;
++
++   result = nvkmd_dev_alloc_va(&dev->base, log_obj,
++                               domain == AGPU_BO_DOMAIN_GART ? NVKMD_VA_GART : 0,
++                               pte_kind, mem->base.size_B, align_B,
++                               0 /* fixed_addr */, &mem->base.va);
++   if (result != VK_SUCCESS)
++      goto fail_mem;
++
++   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0 /* va_offset_B */,
++                              &mem->base, 0 /* mem_offset_B */,
++                              mem->base.size_B);
++   if (result != VK_SUCCESS)
++      goto fail_va;
++
++   *mem_out = &mem->base;
++
++   return VK_SUCCESS;
++
++fail_va:
++   nvkmd_va_free(mem->base.va);
++fail_mem:
++   FREE(mem);
++fail_bo:
++   bo_close(dev, res.info.handle);
++
++   return result;
++}
++
++VkResult
++nvkmd_anathema_import_dma_buf(struct nvkmd_dev *dev,
++                              struct vk_object_base *log_obj,
++                              int fd, uint64_t va_align_B,
++                              struct nvkmd_mem **mem_out)
++{
++   return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                    "There are no dma-bufs on macOS");
++}
++
++static void
++nvkmd_anathema_mem_free(struct nvkmd_mem *_mem)
++{
++   struct nvkmd_anathema_mem *mem = nvkmd_anathema_mem(_mem);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_mem->dev);
++
++   nvkmd_va_free(mem->base.va);
++   bo_close(dev, mem->handle);
++   simple_mtx_destroy(&mem->base.map_mutex);
++   FREE(mem);
++}
++
++static VkResult
++nvkmd_anathema_mem_map(struct nvkmd_mem *_mem,
++                       struct vk_object_base *log_obj,
++                       enum nvkmd_mem_map_flags map_flags,
++                       void *fixed_addr,
++                       void **map_out)
++{
++   struct nvkmd_anathema_mem *mem = nvkmd_anathema_mem(_mem);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_mem->dev);
++
++   /* VK_EXT_map_memory_placed isn't offered */
++   assert(!(map_flags & NVKMD_MEM_MAP_FIXED));
++
++   if (mem->map_handle == 0) {
++      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                       "This memory was not made to be mapped");
++   }
++
++   int err = anathema_gpu_map(dev->conn, mem->map_handle, mem->base.size_B,
++                              map_out);
++   if (err) {
++      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                       "Mapping failed: %s", strerror(-err));
++   }
++
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_anathema_mem_unmap(struct nvkmd_mem *_mem,
++                         enum nvkmd_mem_map_flags flags,
++                         void *map)
++{
++   struct nvkmd_anathema_mem *mem = nvkmd_anathema_mem(_mem);
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_mem->dev);
++
++   anathema_gpu_unmap(dev->conn, mem->map_handle, map);
++}
++
++static VkResult
++nvkmd_anathema_mem_overmap(struct nvkmd_mem *mem,
++                           struct vk_object_base *log_obj,
++                           enum nvkmd_mem_map_flags flags,
++                           void *map)
++{
++   return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                    "Reserving a mapping's addresses isn't supported");
++}
++
++static VkResult
++nvkmd_anathema_mem_export_dma_buf(struct nvkmd_mem *mem,
++                                  struct vk_object_base *log_obj,
++                                  int *fd_out)
++{
++   return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                    "There are no dma-bufs on macOS");
++}
++
++static uint32_t
++nvkmd_anathema_mem_log_handle(struct nvkmd_mem *_mem)
++{
++   return nvkmd_anathema_mem(_mem)->handle;
++}
++
++const struct nvkmd_mem_ops nvkmd_anathema_mem_ops = {
++   .free = nvkmd_anathema_mem_free,
++   .map = nvkmd_anathema_mem_map,
++   .unmap = nvkmd_anathema_mem_unmap,
++   .overmap = nvkmd_anathema_mem_overmap,
++   .export_dma_buf = nvkmd_anathema_mem_export_dma_buf,
++   .log_handle = nvkmd_anathema_mem_log_handle,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_sync.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_sync.c
+new file mode 100644
+index 0000000..a17410b
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_sync.c
+@@ -0,0 +1,351 @@
++/*
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Mesa's DRM syncobj code over the kernel's sync objects.  Those are counters
++ * that only go up until they are reset; a binary sync is one used at point 1.
++ */
++
++#include "nvkmd_anathema.h"
++
++#include "util/os_time.h"
++#include "vk_device.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++
++#include "drm-uapi/drm.h"
++
++#include <errno.h>
++
++struct anathema_sync_provider {
++   struct util_sync_provider base;
++   uint32_t conn;
++   uint32_t max_syncs;
++};
++
++static struct anathema_sync_provider *
++to_anathema(struct util_sync_provider *p)
++{
++   return container_of(p, struct anathema_sync_provider, base);
++}
++
++static int
++wait_chunk(uint32_t conn, const struct agpu_sync_point *points, uint32_t count,
++           uint32_t flags, int64_t abs_timeout_ns, uint32_t *first)
++{
++   const size_t size_B = sizeof(struct agpu_sync_wait) + count * sizeof(*points);
++   STACK_ARRAY(uint64_t, data, DIV_ROUND_UP(size_B, sizeof(uint64_t)));
++   struct agpu_sync_wait *wait = (void *)data;
++   int err;
++
++   memcpy(wait + 1, points, count * sizeof(*points));
++   wait->flags = flags;
++   wait->count = count;
++
++   do {
++      /* The kernel's timeouts are relative. */
++      if (abs_timeout_ns == INT64_MAX) {
++         wait->timeout_ns = UINT64_MAX;
++      } else {
++         const int64_t now_ns = os_time_get_nano();
++         wait->timeout_ns = MAX2(abs_timeout_ns - now_ns, 0);
++      }
++
++      uint64_t reached = 0;
++      err = anathema_gpu_call(conn, AGPU_SYNC_WAIT, NULL, 0, wait, size_B,
++                              &reached, NULL, NULL);
++      if (!err && first != NULL)
++         *first = reached;
++   } while (err == -EINTR);
++
++   STACK_ARRAY_FINISH(data);
++
++   return err;
++}
++
++int
++anathema_gpu_sync_wait(uint32_t conn, uint32_t max_syncs,
++                       const struct agpu_sync_point *points, uint32_t count,
++                       uint32_t flags, int64_t abs_timeout_ns, uint32_t *first)
++{
++   if (count <= max_syncs)
++      return wait_chunk(conn, points, count, flags, abs_timeout_ns, first);
++
++   if (flags & AGPU_SYNC_WAIT_ALL) {
++      for (uint32_t i = 0; i < count; i += max_syncs) {
++         int err = wait_chunk(conn, &points[i], MIN2(count - i, max_syncs),
++                              flags, abs_timeout_ns, NULL);
++         if (err)
++            return err;
++      }
++      return 0;
++   }
++
++   /* Any of more than one call takes: look at each part in turn. */
++   while (true) {
++      for (uint32_t i = 0; i < count; i += max_syncs) {
++         const int64_t now_ns = os_time_get_nano();
++         const int64_t until_ns =
++            i == 0 ? MIN2(abs_timeout_ns, now_ns + 1000000) : now_ns;
++         int err = wait_chunk(conn, &points[i], MIN2(count - i, max_syncs),
++                              flags, until_ns, first);
++         if (!err && first != NULL)
++            *first += i;
++         if (err != -ETIME)
++            return err;
++      }
++      if (os_time_get_nano() >= abs_timeout_ns) {
++         errno = ETIME;
++         return -ETIME;
++      }
++   }
++}
++
++static int
++sync_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handle)
++{
++   const uint64_t initial = flags & DRM_SYNCOBJ_CREATE_SIGNALED ? 1 : 0;
++   uint64_t out;
++   int err = anathema_gpu_call(to_anathema(p)->conn, AGPU_SYNC_CREATE,
++                               &initial, 1, NULL, 0, &out, NULL, NULL);
++   if (!err)
++      *handle = out;
++   return err;
++}
++
++static int
++sync_destroy(struct util_sync_provider *p, uint32_t handle)
++{
++   const uint64_t in = handle;
++   return anathema_gpu_call(to_anathema(p)->conn, AGPU_SYNC_DESTROY, &in, 1,
++                            NULL, 0, NULL, NULL, NULL);
++}
++
++static int
++sync_timeline_signal(struct util_sync_provider *p, const uint32_t *handles,
++                     uint64_t *points, uint32_t handle_count)
++{
++   struct anathema_sync_provider *sync = to_anathema(p);
++   struct agpu_sync_point chunk[64];
++   const uint32_t max = MIN2(sync->max_syncs, ARRAY_SIZE(chunk));
++
++   for (uint32_t i = 0; i < handle_count; i += max) {
++      const uint32_t n = MIN2(handle_count - i, max);
++      for (uint32_t j = 0; j < n; j++) {
++         chunk[j] = (struct agpu_sync_point) {
++            .handle = handles[i + j],
++            .value = points != NULL ? points[i + j] : 1,
++         };
++      }
++      int err = anathema_gpu_write(sync->conn, AGPU_SYNC_SIGNAL,
++                                   chunk, n * sizeof(chunk[0]));
++      if (err)
++         return err;
++   }
++
++   return 0;
++}
++
++static int
++sync_signal(struct util_sync_provider *p, const uint32_t *handles,
++            uint32_t handle_count)
++{
++   return sync_timeline_signal(p, handles, NULL, handle_count);
++}
++
++static int
++sync_reset(struct util_sync_provider *p, const uint32_t *handles,
++           uint32_t handle_count)
++{
++   struct anathema_sync_provider *sync = to_anathema(p);
++
++   for (uint32_t i = 0; i < handle_count; i += sync->max_syncs) {
++      const uint32_t n = MIN2(handle_count - i, sync->max_syncs);
++      int err = anathema_gpu_write(sync->conn, AGPU_SYNC_RESET,
++                                   &handles[i], n * sizeof(*handles));
++      if (err)
++         return err;
++   }
++
++   return 0;
++}
++
++static int
++sync_query(struct util_sync_provider *p, uint32_t *handles, uint64_t *points,
++           uint32_t handle_count, uint32_t flags)
++{
++   struct anathema_sync_provider *sync = to_anathema(p);
++
++   for (uint32_t i = 0; i < handle_count; i += sync->max_syncs) {
++      const uint32_t n = MIN2(handle_count - i, sync->max_syncs);
++      size_t size_B = n * sizeof(*points);
++      int err = anathema_gpu_call(sync->conn, AGPU_SYNC_QUERY, NULL, 0,
++                                  &handles[i], n * sizeof(*handles),
++                                  NULL, &points[i], &size_B);
++      if (err)
++         return err;
++   }
++
++   return 0;
++}
++
++static int
++sync_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
++                   uint64_t *points, unsigned num_handles, int64_t timeout_nsec,
++                   unsigned flags, uint32_t *first_signaled)
++{
++   struct anathema_sync_provider *sync = to_anathema(p);
++   uint32_t wait_flags = 0;
++
++   /* Waiting for a point that nobody has submitted yet is always allowed, so
++    * WAIT_FOR_SUBMIT says nothing new.
++    */
++   if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)
++      wait_flags |= AGPU_SYNC_WAIT_ALL;
++   if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
++      wait_flags |= AGPU_SYNC_WAIT_SUBMITTED;
++
++   STACK_ARRAY(struct agpu_sync_point, wait, num_handles);
++   for (uint32_t i = 0; i < num_handles; i++) {
++      /* Value 0 is how DRM names a binary sync. */
++      wait[i] = (struct agpu_sync_point) {
++         .handle = handles[i],
++         .value = points != NULL && points[i] != 0 ? points[i] : 1,
++      };
++   }
++
++   int err = anathema_gpu_sync_wait(sync->conn, sync->max_syncs,
++                                    wait, num_handles, wait_flags,
++                                    timeout_nsec, first_signaled);
++   STACK_ARRAY_FINISH(wait);
++
++   return err;
++}
++
++static int
++sync_wait(struct util_sync_provider *p, uint32_t *handles, unsigned num_handles,
++          int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
++{
++   return sync_timeline_wait(p, handles, NULL, num_handles, timeout_nsec,
++                             flags, first_signaled);
++}
++
++static int
++sync_transfer(struct util_sync_provider *p,
++              uint32_t dst_handle, uint64_t dst_point,
++              uint32_t src_handle, uint64_t src_point, uint32_t flags)
++{
++   const struct agpu_sync_transfer transfer = {
++      .src_handle = src_handle,
++      .dst_handle = dst_handle,
++      .src_point = src_point,
++      .dst_point = dst_point,
++   };
++   return anathema_gpu_write(to_anathema(p)->conn, AGPU_SYNC_TRANSFER,
++                             &transfer, sizeof(transfer));
++}
++
++static int
++sync_no_fd_out(struct util_sync_provider *p, uint32_t handle, int *fd_out)
++{
++   errno = EOPNOTSUPP;
++   return -EOPNOTSUPP;
++}
++
++static int
++sync_no_fd_to_handle(struct util_sync_provider *p, int fd, uint32_t *handle)
++{
++   errno = EOPNOTSUPP;
++   return -EOPNOTSUPP;
++}
++
++static int
++sync_no_import_sync_file(struct util_sync_provider *p, uint32_t handle, int fd)
++{
++   errno = EOPNOTSUPP;
++   return -EOPNOTSUPP;
++}
++
++static void
++sync_finalize(struct util_sync_provider *p)
++{
++   FREE(to_anathema(p));
++}
++
++static struct util_sync_provider *
++sync_clone(struct util_sync_provider *p)
++{
++   struct anathema_sync_provider *sync = to_anathema(p);
++   return nvkmd_anathema_sync_provider_create(sync->conn, sync->max_syncs);
++}
++
++struct util_sync_provider *
++nvkmd_anathema_sync_provider_create(uint32_t conn, uint32_t max_syncs)
++{
++   struct anathema_sync_provider *sync = CALLOC_STRUCT(anathema_sync_provider);
++   if (sync == NULL)
++      return NULL;
++
++   *sync = (struct anathema_sync_provider) {
++      .base = {
++         .create = sync_create,
++         .destroy = sync_destroy,
++         .handle_to_fd = sync_no_fd_out,
++         .fd_to_handle = sync_no_fd_to_handle,
++         .import_sync_file = sync_no_import_sync_file,
++         .export_sync_file = sync_no_fd_out,
++         .wait = sync_wait,
++         .reset = sync_reset,
++         .signal = sync_signal,
++         .timeline_signal = sync_timeline_signal,
++         .timeline_wait = sync_timeline_wait,
++         .query = sync_query,
++         .transfer = sync_transfer,
++         .finalize = sync_finalize,
++         .clone = sync_clone,
++      },
++      .conn = conn,
++      .max_syncs = max_syncs,
++   };
++
++   return &sync->base;
++}
++
++/* vk_drm_syncobj_copy_payloads() can't be used: to merge waits it puts them on
++ * one timeline, whose points DRM reaches in order, while on a counter a later
++ * point that is reached first takes the earlier ones with it.  And the caller
++ * resets the waited syncs right after, which drops a transfer that is still
++ * pending.  So wait here, then signal.
++ */
++static VkResult
++copy_sync_payloads(struct vk_device *device,
++                   uint32_t wait_count, const struct vk_sync_wait *waits,
++                   uint32_t signal_count, const struct vk_sync_signal *signals)
++{
++   if (signal_count == 0)
++      return VK_SUCCESS;
++
++   if (wait_count > 0) {
++      VkResult result = vk_sync_wait_many(device, wait_count, waits,
++                                          VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return vk_sync_signal_many(device, signal_count, signals);
++}
++
++VkResult
++nvkmd_anathema_init_vk_sync(struct nvkmd_dev *_dev, struct vk_device *vk)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++   struct nvkmd_anathema_pdev *pdev = nvkmd_anathema_pdev(_dev->pdev);
++
++   vk->sync = nvkmd_anathema_sync_provider_create(dev->conn, pdev->max_syncs);
++   if (vk->sync == NULL)
++      return vk_error(vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   vk->copy_sync_payloads = copy_sync_payloads;
++
++   return VK_SUCCESS;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
+new file mode 100644
+index 0000000..51e31dc
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
+@@ -0,0 +1,219 @@
++/*
++ * Copyright © 2024 Collabora Ltd. and Red Hat Inc.
++ * Copyright 2026 Anathema contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * After nvkmd_nouveau_va.c: the same heaps, with our calls.
++ */
++
++#include "nvkmd_anathema.h"
++
++#include "util/bitscan.h"
++#include "vk_log.h"
++
++#include <inttypes.h>
++
++#define ANATHEMA_HUGE_PAGE_B (2ull * 1024 * 1024)
++
++static VkResult MUST_CHECK
++alloc_heap_addr_locked(struct nvkmd_anathema_dev *dev,
++                       struct vk_object_base *log_obj,
++                       enum nvkmd_va_flags flags,
++                       uint64_t size_B, uint64_t align_B,
++                       uint64_t fixed_addr, uint64_t *addr_out)
++{
++   if (flags & NVKMD_VA_ALLOC_FIXED) {
++      assert(flags & NVKMD_VA_REPLAY);
++      if (fixed_addr < NVKMD_ANATHEMA_REPLAY_HEAP_START ||
++          fixed_addr >= NVKMD_ANATHEMA_REPLAY_HEAP_END) {
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Capture address 0x%" PRIx64 " not in the replay "
++                          "heap", fixed_addr);
++      }
++
++      if (fixed_addr & (align_B - 1)) {
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Unaligned capture address: 0x%" PRIx64, fixed_addr);
++      }
++
++      if (!util_vma_heap_alloc_addr(&dev->replay_heap, fixed_addr, size_B)) {
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Replay address collision: 0x%" PRIx64, fixed_addr);
++      }
++
++      *addr_out = fixed_addr;
++      return VK_SUCCESS;
++   }
++
++   struct util_vma_heap *heap =
++      flags & NVKMD_VA_REPLAY ? &dev->replay_heap : &dev->heap;
++   *addr_out = util_vma_heap_alloc(heap, size_B, align_B);
++   if (*addr_out == 0) {
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Failed to allocate virtual address range");
++   }
++
++   return VK_SUCCESS;
++}
++
++static void
++free_heap_addr(struct nvkmd_anathema_dev *dev, enum nvkmd_va_flags flags,
++               uint64_t addr, uint64_t size_B)
++{
++   simple_mtx_lock(&dev->heap_mutex);
++   util_vma_heap_free(flags & NVKMD_VA_REPLAY ? &dev->replay_heap : &dev->heap,
++                      addr, size_B);
++   simple_mtx_unlock(&dev->heap_mutex);
++}
++
++static VkResult MUST_CHECK
++vm_bind(struct nvkmd_anathema_dev *dev, struct vk_object_base *log_obj,
++        const struct agpu_vm_bind_op *op)
++{
++   const struct agpu_vm_bind bind = {
++      .op_count = 1,
++      .op_ptr = (uintptr_t)op,
++   };
++   int err = anathema_gpu_write(dev->conn, AGPU_VM_BIND, &bind, sizeof(bind));
++   if (err) {
++      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "VM_BIND failed: %s",
++                       strerror(-err));
++   }
++
++   return VK_SUCCESS;
++}
++
++VkResult
++nvkmd_anathema_alloc_va(struct nvkmd_dev *_dev,
++                        struct vk_object_base *log_obj,
++                        enum nvkmd_va_flags flags, uint8_t pte_kind,
++                        uint64_t size_B, uint64_t align_B,
++                        uint64_t fixed_addr, struct nvkmd_va **va_out)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_dev);
++   VkResult result;
++
++   struct nvkmd_anathema_va *va = CALLOC_STRUCT(nvkmd_anathema_va);
++   if (va == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   assert(util_is_power_of_two_or_zero64(align_B));
++   align_B = MAX2(align_B, _dev->pdev->bind_align_B);
++
++   size_B = align64(size_B, align_B);
++
++   /* RM reserves 2 MiB and more in pages of 2 MiB.  It moves an address that
++    * isn't aligned to them down and rounds the size up, so such a range has to
++    * have whole 2 MiB pages for itself.  That is between us and the heap: NVK
++    * binds images and buffers over all of va->size_B, and their memory has no
++    * more than was asked for.
++    */
++   uint64_t reserved_B = size_B;
++   if (size_B >= ANATHEMA_HUGE_PAGE_B) {
++      align_B = MAX2(align_B, ANATHEMA_HUGE_PAGE_B);
++      reserved_B = align64(size_B, align_B);
++   }
++
++   assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
++
++   simple_mtx_lock(&dev->heap_mutex);
++   result = alloc_heap_addr_locked(dev, log_obj, flags, reserved_B, align_B,
++                                   fixed_addr, &va->base.addr);
++   simple_mtx_unlock(&dev->heap_mutex);
++   if (result != VK_SUCCESS)
++      goto fail_alloc;
++
++   if (flags & NVKMD_VA_SPARSE) {
++      const struct agpu_vm_bind_op op = {
++         .op = AGPU_VM_BIND_OP_MAP,
++         .flags = AGPU_VM_BIND_SPARSE,
++         .addr = va->base.addr,
++         .range = reserved_B,
++      };
++      result = vm_bind(dev, log_obj, &op);
++      if (result != VK_SUCCESS)
++         goto fail_addr;
++   }
++
++   va->base.ops = &nvkmd_anathema_va_ops;
++   va->base.dev = &dev->base;
++   va->base.flags = flags;
++   va->base.pte_kind = pte_kind;
++   va->base.size_B = size_B;
++   va->reserved_B = reserved_B;
++
++   *va_out = &va->base;
++
++   return VK_SUCCESS;
++
++fail_addr:
++   free_heap_addr(dev, flags, va->base.addr, reserved_B);
++fail_alloc:
++   FREE(va);
++
++   return result;
++}
++
++static void
++nvkmd_anathema_va_free(struct nvkmd_va *_va)
++{
++   struct nvkmd_anathema_dev *dev = nvkmd_anathema_dev(_va->dev);
++   struct nvkmd_anathema_va *va = nvkmd_anathema_va(_va);
++
++   /* This takes out what is mapped in the range and, for a sparse one, the
++    * range itself.
++    */
++   const struct agpu_vm_bind_op op = {
++      .op = AGPU_VM_BIND_OP_UNMAP,
++      .flags = va->base.flags & NVKMD_VA_SPARSE ? AGPU_VM_BIND_SPARSE : 0,
++      .addr = va->base.addr,
++      .range = va->reserved_B,
++   };
++
++   /* If unbinding fails, we leak the VA range */
++   if (vm_bind(dev, NULL, &op) == VK_SUCCESS)
++      free_heap_addr(dev, va->base.flags, va->base.addr, va->reserved_B);
++
++   FREE(va);
++}
++
++static VkResult
++nvkmd_anathema_va_bind_mem(struct nvkmd_va *va,
++                           struct vk_object_base *log_obj,
++                           uint64_t va_offset_B,
++                           struct nvkmd_mem *mem,
++                           uint64_t mem_offset_B,
++                           uint64_t range_B)
++{
++   assert(mem->dev == va->dev);
++
++   const struct agpu_vm_bind_op op = {
++      .op = AGPU_VM_BIND_OP_MAP,
++      .flags = va->pte_kind,
++      .handle = nvkmd_anathema_mem(mem)->handle,
++      .addr = va->addr + va_offset_B,
++      .bo_offset = mem_offset_B,
++      .range = range_B,
++   };
++   return vm_bind(nvkmd_anathema_dev(va->dev), log_obj, &op);
++}
++
++static VkResult
++nvkmd_anathema_va_unbind(struct nvkmd_va *va,
++                         struct vk_object_base *log_obj,
++                         uint64_t va_offset_B,
++                         uint64_t range_B)
++{
++   const struct agpu_vm_bind_op op = {
++      .op = AGPU_VM_BIND_OP_UNMAP,
++      .addr = va->addr + va_offset_B,
++      .range = range_B,
++   };
++   return vm_bind(nvkmd_anathema_dev(va->dev), log_obj, &op);
++}
++
++const struct nvkmd_va_ops nvkmd_anathema_va_ops = {
++   .free = nvkmd_anathema_va_free,
++   .bind_mem = nvkmd_anathema_va_bind_mem,
++   .unbind = nvkmd_anathema_va_unbind,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+index c92046d..f4c5fd6 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -4,7 +4,9 @@
+  */
+ 
+ #include "nvkmd.h"
++#if !NVK_ANATHEMA
+ #include "nouveau/nvkmd_nouveau.h"
++#endif
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+@@ -82,6 +84,7 @@ nvkmd_mem_init(struct nvkmd_dev *dev,
+    simple_mtx_init(&mem->map_mutex, mtx_plain);
+ }
+ 
++#if !NVK_ANATHEMA
+ VkResult
+ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                               struct vk_object_base *log_obj,
+@@ -91,6 +94,7 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+    return nvkmd_nouveau_try_create_pdev(drm_device, log_obj,
+                                         debug_flags, pdev_out);
+ }
++#endif
+ 
+ VkResult MUST_CHECK
+ nvkmd_dev_alloc_mem(struct nvkmd_dev *dev,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index ee3e21a..da5face 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -24,6 +24,7 @@ struct nvkmd_pdev;
+ struct nvkmd_va;
+ 
+ struct _drmDevice;
++struct vk_device;
+ struct vk_object_base;
+ struct vk_sync_wait;
+ struct vk_sync_signal;
+@@ -121,6 +122,8 @@ struct nvkmd_info {
+    bool has_map_fixed;
+    bool has_overmap;
+    bool has_compression;
++   /** The CPU has no way into VRAM: NVKMD_MEM_CAN_MAP means system memory */
++   bool no_vram_map;
+ };
+ 
+ struct nvkmd_pdev_ops {
+@@ -165,6 +168,9 @@ struct nvkmd_dev_ops {
+ 
+    int (*get_drm_fd)(struct nvkmd_dev *dev);
+ 
++   /** Sets vk_device::sync and copy_sync_payloads.  NULL: DRM's, by get_drm_fd */
++   VkResult (*init_vk_sync)(struct nvkmd_dev *dev, struct vk_device *vk);
++
+    VkResult (*alloc_mem)(struct nvkmd_dev *dev,
+                          struct vk_object_base *log_obj,
+                          uint64_t size_B, uint64_t align_B,
+diff --git a/src/nouveau/winsys/meson.build b/src/nouveau/winsys/meson.build
+index 5fcf28f..28e4e19 100644
+--- a/src/nouveau/winsys/meson.build
++++ b/src/nouveau/winsys/meson.build
+@@ -1,10 +1,15 @@
++# Without DRM only the tables of nouveau_device.c are left
++nouveau_ws_drm_files = []
++if system_has_kms_drm
++  nouveau_ws_drm_files = files('nouveau_bo.c', 'nouveau_context.c')
++endif
++
+ libnouveau_ws = static_library(
+   'nouveau_ws',
+   [
++    nouveau_ws_drm_files,
+     'nouveau_bo.h',
+-    'nouveau_bo.c',
+     'nouveau_context.h',
+-    'nouveau_context.c',
+     'nouveau_device.h',
+     'nouveau_device.c',
+     'nouveau_private.h',
+diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
+index 6e430b7..7adab6b 100644
+--- a/src/nouveau/winsys/nouveau_device.c
++++ b/src/nouveau/winsys/nouveau_device.c
+@@ -15,7 +15,9 @@
+ #include "nvif/class.h"
+ #include "nvif/ioctl.h"
+ #include <unistd.h>
++#if MESA_SYSTEM_HAS_KMS_DRM
+ #include <xf86drm.h>
++#endif
+ 
+ #include "clc597.h"
+ 
+@@ -354,6 +356,28 @@ init_shared_mem_sizes(struct nv_device_info *info)
+    }
+ }
+ 
++void
++nouveau_ws_device_info_init_chipset(struct nv_device_info *info,
++                                    uint16_t subsystem_id,
++                                    uint16_t subsystem_vendor_id)
++{
++   const char *name = name_for_chip(info->device_id, subsystem_id,
++                                    subsystem_vendor_id);
++   if (name != NULL)
++      snprintf(info->device_name, sizeof(info->device_name), "%s", name);
++
++   info->sm = sm_for_chipset(info->chipset);
++
++   // for now we hardcode those values, but in the future Nouveau could provide that information to
++   // us instead.
++   info->max_warps_per_mp = max_warps_per_mp_for_sm(info->sm);
++   info->max_blocks_per_mp = max_blocks_per_mp_for_sm(info->sm);
++   info->mp_per_tpc = mp_per_tpc_for_chipset(info->chipset);
++
++   init_shared_mem_sizes(info);
++}
++
++#if MESA_SYSTEM_HAS_KMS_DRM
+ static int
+ nouveau_ws_param(int fd, uint64_t param, uint64_t *value)
+ {
+@@ -678,3 +702,4 @@ nouveau_ws_device_has_tiled_bo(struct nouveau_ws_device *device)
+ 
+    return has != 0;
+ }
++#endif /* MESA_SYSTEM_HAS_KMS_DRM */
+diff --git a/src/nouveau/winsys/nouveau_device.h b/src/nouveau/winsys/nouveau_device.h
+index 53cb00c..b699005 100644
+--- a/src/nouveau/winsys/nouveau_device.h
++++ b/src/nouveau/winsys/nouveau_device.h
+@@ -32,6 +32,11 @@ struct nouveau_ws_device {
+    uint32_t nouveau_version;
+ };
+ 
++/** Fills in what follows from info->chipset and info->device_id */
++void nouveau_ws_device_info_init_chipset(struct nv_device_info *info,
++                                         uint16_t subsystem_id,
++                                         uint16_t subsystem_vendor_id);
++
+ struct nouveau_ws_device *nouveau_ws_device_new(struct _drmDevice *drm_device);
+ void nouveau_ws_device_destroy(struct nouveau_ws_device *);
+ 
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+index 3679129..2920f48 100644
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -60,6 +60,9 @@ vulkan_lite_runtime_deps = [
+ if dep_libdrm.found()
+   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+   vulkan_lite_runtime_deps += dep_libdrm
++elif host_machine.system() == 'darwin' and with_nouveau_vk
++  # over a util_sync_provider of the driver's
++  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+ endif
+ 
+ if with_platform_android
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 17cebe7..e5c3da1 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -24,7 +24,9 @@
+ #include "vk_drm_syncobj.h"
+ 
+ #include <sched.h>
++#ifndef __APPLE__
+ #include <xf86drm.h>
++#endif
+ 
+ #include "drm-uapi/drm.h"
+ 
+@@ -706,6 +708,7 @@ vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync)
+    return type;
+ }
+ 
++#ifndef __APPLE__
+ struct vk_sync_type
+ vk_drm_syncobj_get_type(int drm_fd)
+ {
+@@ -714,3 +717,4 @@ vk_drm_syncobj_get_type(int drm_fd)
+    sync->finalize(sync);
+    return ret;
+ }
++#endif
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index 47f62f3..e298d71 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -23,7 +23,7 @@
+ 
+ #include "vk_image.h"
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+ 
+@@ -111,7 +111,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -202,7 +202,7 @@ vk_image_destroy(struct vk_device *device,
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index b64139e..584c450 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -80,7 +80,7 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
