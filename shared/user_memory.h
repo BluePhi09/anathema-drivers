@@ -4,10 +4,9 @@
 //
 // Taken: memory of the calling program that it may write itself and that only the kernel's memory manager stands behind (its
 // own, shared memory, an IOSurface). Refused, although the program can write there, too:
-//   - a mapped file. The kernel sees by the CPU's page tables that a file's page was changed and checks it again; a device's
-//     write passes no page table. And whoever deletes the file waits until its pages are let go. A private mapping counts as
-//     one, too, until the program has written all of its pages: then they are its own copies, and taken;
-//   - what a driver shows by its physical addresses: its owner's release waits in the same way. And a device's registers.
+//   - a mapped file: its pages belong to the file system. A private mapping counts as one, too, until the program has written
+//     all of its pages: then they are its own copies, and taken;
+//   - what a driver shows by its physical addresses, and a device's registers.
 #pragma once
 #include <IOKit/IOMemoryDescriptor.h>
 #include <mach/mach_types.h>
