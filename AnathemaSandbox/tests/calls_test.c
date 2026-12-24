@@ -293,6 +293,8 @@ int main(void) {
             "<dict><!-- <key>x</key> --><key>" AS "</key><!-- > --><true/></dict>",
             "<dict><key>com.apple.security.app&#45;sandbox</key><true/></dict>",
             "<dict><key>&#x63;om.apple.security.app-sandb&#111;x</key><true></true></dict>",
+            /* a key again with the same value (KeePassXC 2.5) */
+            "<dict><key>" AS "</key><true/><key>a</key><array><string>x</string></array><key>" AS "</key><true/><key>a</key><array><string>x</string></array></dict>",
             "\xef\xbb\xbf<?xml version=\"1.0\"?><!DOCTYPE plist PUBLIC \"a\" \"b\"><plist version=\"1.0\"><dict><key>" AS "</key><true/></dict></plist>\n",
         };
         for (unsigned i = 0; i < sizeof yes / sizeof yes[0]; i++) {
@@ -313,6 +315,10 @@ int main(void) {
         /* what two parsers may read in two ways is no answer at all */
         static const char *const bad[] = {
             "<dict><key>" AS "</key><false/><key>" AS "</key><true/></dict>",
+            "<dict><key>" AS "</key><true/><key>" AS "</key><string/></dict>",
+            "<dict><key>a</key><array><string>x</string></array><key>a</key><array><string>y</string></array></dict>",
+            "<dict><key>a</key><array><string>x</string></array><key>a</key><array><string>x</string><string>y</string></array></dict>",
+            "<dict><key>a</key><dict><key>b</key><true/><key>b</key><true/></dict></dict>",
             "<dict><key ID=\"1\">" AS "</key><true/></dict>",
             "<dict><key>a</key><string IDREF=\"1\"/></dict>",
             "<dict><key><![CDATA[" AS "]]></key><true/></dict>",

@@ -1,5 +1,5 @@
 /* Reads an XML property list as strictly as code signing needs: comments, white space inside tags, character references,
- * no key twice, nothing that two parsers could read in two ways. For the kexts that decide by a signature's entitlements:
+ * no key twice (but see xml_plist), nothing that two parsers could read in two ways. For the kexts that decide by a signature's entitlements:
  * a search for "<key>name</key>" misses legal spellings the kernel's own parser accepts, and a missed key means "not held".
  * This is the reader of AnathemaAMFI's devid.c (names, limits and all), moved to where AnathemaSandbox can use it too, plus
  * the rule about attributes. Give both the one copy when they are in one tree. The includer may set PV_MAX (values in one
@@ -85,6 +85,16 @@ static int pv_add(struct ptree *t, int p, int *last, int c, int is_key) {
     *last = c;
     t->v[p].count++;
     return 0;
+}
+/* the same value: type and contents, entries in the same order */
+static int pv_same(const struct ptree *t, int a, int b) {
+    int i, j;
+    if (t->v[a].type != t->v[b].type || t->v[a].count != t->v[b].count || t->v[a].i != t->v[b].i ||
+        !eq(t->v[a].s, t->v[a].n, t->v[b].s, t->v[b].n))
+        return 0;
+    for (i = t->v[a].child, j = t->v[b].child; i >= 0 && j >= 0; i = t->v[i].next, j = t->v[j].next)
+        if (!pv_same(t, i, j)) return 0;
+    return i < 0 && j < 0;
 }
 /* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset) */
 struct xp {
@@ -220,7 +230,7 @@ static int xval(struct xp *x, int depth) {
         if ((v = pv_new(x->t, dict ? PV_DICT : PV_ARRAY)) < 0) return -1;
         if (kind == 2) return v;
         for (;;) {
-            int c;
+            int c, again = -1;
             if (xskip(x)) return -1;
             if (x->end - x->p >= 2 && x->p[0] == '<' && x->p[1] == '/') {
                 if (xtag(x, &nm, &nl, &kind) || !is(nm, nl, dict ? "dict" : "array")) return -1;
@@ -231,9 +241,15 @@ static int xval(struct xp *x, int depth) {
                     (c = pv_new(x->t, PV_STRING)) < 0)
                     return -1;
                 x->t->v[c].s = s, x->t->v[c].n = n;
-                if (pv_add(x->t, v, &last, c, 1)) return -1;
+                if (n > PV_KEY_MAX) return -1;
+                again = depth ? -1 : pv_get_n(x->t, v, s, n);
+                if (again < 0 && pv_add(x->t, v, &last, c, 1)) return -1;
             }
-            if ((c = xval(x, depth + 1)) < 0 || pv_add(x->t, v, &last, c, 0)) return -1;
+            if ((c = xval(x, depth + 1)) < 0) return -1;
+            if (again >= 0) {
+                if (!pv_same(x->t, again, c)) return -1; /* says two things */
+            } else if (pv_add(x->t, v, &last, c, 0))
+                return -1;
         }
     }
     if (is(nm, nl, "true") || is(nm, nl, "false")) {
@@ -264,7 +280,9 @@ static int xval(struct xp *x, int depth) {
     }
     return v;
 }
-/* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed */
+/* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed. The outermost
+ * dict may name a key again with the same value (KeePassXC 2.5's entitlements do, and it runs on 27.3 and past
+ * AnathemaAMFI): all readers see the same then. With another value it is refused. */
 static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
     struct xp x = {d, d + n, t}, root;
     const u8 *nm;
