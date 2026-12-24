@@ -18,6 +18,7 @@
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include "RuntimeVT.h"
 #include "metal_policy.h"
 #include "AnaScanout.h"
@@ -95,6 +96,9 @@ struct GAState {
 	void *vblPipe;                  // the pipe the software VBL signals (the first one without a hardware VBL)
 	uint64_t vblTicks, vblPeriodNS, vblNext;
 	uint32_t opened[64], refused[64];   // user clients by type (AnathemaGAClientOpens)
+	int wsPid;                      // the WindowServer that has the pipes, since when, the frames it showed, and how many
+	uint64_t wsSince, wsFrames;     // before it failed (countWindowServers)
+	uint32_t wsFailed;
 };
 class AnathemaGA : public IOGraphicsAccelerator2 {
 	OSDeclareDefaultStructors(AnathemaGA)
@@ -374,6 +378,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 			if (!svc->getProperty("IOAccelRevision")) svc->setProperty("IOAccelRevision", 2ull, 32);
 			svc->removeProperty("Removable");
 			svc->removeProperty("SafeEjectRequested");
+			svc->setProperty(kAnaMetalSwitchKey, true);
 			svc->setProperty("MetalPluginName", "AnathemaMetal");
 			svc->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
@@ -493,7 +498,7 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 }
 // Metal and pipes off for the rest of the boot. The mark is on the PCI device, so AnathemaFB, the AGDC service and a later
 // WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
-static void metalOffNow(AnathemaGA *ga)
+static void metalOffNow(AnathemaGA *ga, const char *why)
 {
 	if (IOService *pci = ga->st.pci) {
 		pci->setProperty("AnathemaMetalOff", true);
@@ -504,12 +509,33 @@ static void metalOffNow(AnathemaGA *ga)
 	svc->removeProperty("MetalPluginName");
 	svc->removeProperty("MetalPluginClassName");
 	svc->removeProperty("IOAccelDisplayPipeCapabilities");
+	svc->setProperty(kAnaMetalOffWhyKey, why);
+	IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why);
 }
 
-// What the Metal layer's gate (tools/m27/metal/runtime/gate.m) says from WindowServer, for every kind of display:
-//   kAnaMetalOffKey: true    no Metal here for the rest of the boot
-//   kAnaMetalTriesKey: n     WindowServers in a row that died soon after they took a Metal device
-// Only root and WindowServer's user may, and only these two; everything else is the family's.
+// A display-pipe client is about to be opened: is it a new WindowServer, and how did the one before it do?
+static void countWindowServers(AnathemaGA *ga)
+{
+	GAState &st = ga->st;
+	char name[32] = "";
+	proc_selfname(name, sizeof name);
+	const int pid = proc_selfpid();
+	if (strcmp(name, "WindowServer") || pid == st.wsPid) return;
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &ns);
+	if (st.wsPid) st.wsFailed = anaPipeClientsFailed(st.wsFailed, st.wsFrames, (ns - st.wsSince) / 1000000000ull);
+	st.wsPid = pid;
+	st.wsSince = ns;
+	st.wsFrames = 0;
+	if (anaMetalGivenUp(st.wsFailed))
+		metalOffNow(ga, "WindowServer ended several times in a row while it drew through the Metal layer (its crash reports are in "
+		                "/Library/Logs/DiagnosticReports; the Metal layer, its drivers in /Library/Anathema/Vulkan/lib and AnathemaAccel have to "
+		                "come from the same build of Anathema: install them again)");
+}
+
+// The Metal layer's gate says from WindowServer that it can't draw here (metal_switch.h). Only root and WindowServer's user
+// may; everything else is the family's.
 typedef IOReturn (*ga_setprops_fn)(void *, OSObject *);
 static int setPropertiesSlot()
 {
@@ -522,18 +548,13 @@ static uintptr_t ga_setProperties(void *self, uintptr_t properties, uintptr_t, u
 	AnathemaGA *ga = (AnathemaGA *)self;
 	OSDictionary *d = OSDynamicCast(OSDictionary, (OSObject *)properties);
 	OSObject *off = d ? d->getObject(kAnaMetalOffKey) : nullptr;
-	OSNumber *tries = d ? OSDynamicCast(OSNumber, d->getObject(kAnaMetalTriesKey)) : nullptr;
-	if (!off && !tries)
+	if (!off)
 		return ((ga_setprops_fn)gaVT.family[2 + setPropertiesSlot()])(self, (OSObject *)properties);
 	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (!anaMetalSwitchAllowed(uid)) return kIOReturnNotPrivileged;
-	if (tries) ((IOService *)self)->setProperty(kAnaMetalTriesKey, tries->unsigned32BitValue(), 32);
-	if (off == kOSBooleanTrue && !metalTurnedOff(ga)) {
-		metalOffNow(ga);
-		OSString *why = OSDynamicCast(OSString, d->getObject(kAnaMetalOffWhyKey));
-		if (why) ((IOService *)self)->setProperty(kAnaMetalOffWhyKey, why);
-		IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why ? why->getCStringNoCopy() : "the Metal layer can't draw");
-	}
+	OSString *why = OSDynamicCast(OSString, d->getObject(kAnaMetalOffWhyKey));
+	if (off == kOSBooleanTrue && !metalTurnedOff(ga))
+		metalOffNow(ga, why ? why->getCStringNoCopy() : "the Metal layer can't draw");
 	return kIOReturnSuccess;
 }
 
@@ -549,9 +570,8 @@ static void metalOffWithoutLayer(AnathemaGA *ga)
 		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
 		return;
 	}
-	metalOffNow(ga);
-	IOLog("anathema-ga: no Metal layer installed (%s: errno %d): Metal and display pipes off for this boot, "
-	      "WindowServer composites in software\n", kAnaMetalLayerPath, err);
+	IOLog("anathema-ga: %s: errno %d\n", kAnaMetalLayerPath, err);
+	metalOffNow(ga, "no Metal layer is installed");
 }
 
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
@@ -561,6 +581,7 @@ static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uin
 		((AnathemaGA *)self)->st.layerLooked = true;
 		metalOffWithoutLayer((AnathemaGA *)self);
 	}
+	if (type == 4 && pipesOn((AnathemaGA *)self)) countWindowServers((AnathemaGA *)self);
 	// populateAccelConfig let type 4 in at start; after the CPU turn-off the family would still open it (metal_policy.h)
 	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered((AnathemaGA *)self))
 	                 ? kIOReturnUnsupported
@@ -1343,6 +1364,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	p.heldTx = 0;
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	if (sfc && p.ga) p.ga->st.wsFrames++;
 	uint64_t mark = 0;      // (only work submitted before this frame holds it, not the next frames' into the same surface)
 	if (p.ops && dp_surfaceBusy(fb, sfc, &mark) && mark) {
 		p.heldAt = p.perfAt;
