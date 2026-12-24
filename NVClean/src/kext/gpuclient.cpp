@@ -147,7 +147,7 @@ static uint64_t holdFrom;       // it waits since then, and the card has finishe
 static Chan *holder;            // the channel seen on the card meanwhile,
 static uint32_t holderSeen;     // so many times in a row
 static bool holdSure;           // it is that one: no more questions
-static bool holdOwn, holdBlind; // WindowServer's own job is what takes long; this card doesn't show who is on it
+static bool holdBlind;          // this card doesn't show who is on it
 static uint64_t offUntil;       // the group is off until then
 static Chan *onTurn;            // the one of it that is on
 static bool shareRunning;
@@ -170,7 +170,7 @@ static void holdOver(uint64_t end, Chan *ended)
         if (dear && !c->paid) { c->paid = true; chargeLocked(c, ns); }      // later ones it pays with its turns
         if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? 3 : 1) * ns; }    // yielding: it is about to get buffers
     }
-    holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdOwn = holdBlind = false;
+    holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdBlind = false;
 }
 static uint64_t limitNs(void) { return (limitNow ? limitNow : nvc_accel_limit_ms()) * 1000000ull; }
 
@@ -281,7 +281,9 @@ static int shareAsk(Chan *c, int on)
 }
 static void shareLook(void)
 {
-    Chan *seen = nullptr;
+    Chan *seen = nullptr, *next = nullptr;      // at work; at work or the next one
+    int works = 0, waits = 0;
+    bool own = false, ownNext = false;
     uint32_t below = ~0u;               // the list is in the order of the ids, and may change at each question
     const uint64_t hold = holdFrom;
     while (holdFrom == hold && !holdBlind) {
@@ -293,7 +295,8 @@ static void shareLook(void)
         const int r = shareAsk(c, -1);
         if (holdFrom != hold) return;   // over meanwhile, and c may be gone
         if (r < 0) holdBlind = true;
-        else if (r & 1) { if (ws) holdOwn = true; else seen = c; }
+        else if ((r & 3) == 1) { works++; if (ws) own = true; else seen = c; }
+        else if ((r & 3) == 3) { waits++; if (ws) ownNext = true; else next = c; }
     }
     if (holdFrom != hold) return;
     if (holdBlind) {            // then the one whose turn it is: it did so before
@@ -302,12 +305,14 @@ static void shareLook(void)
         blocksLocked(holder);
         return;
     }
+    if (!works && waits == 1) { own = ownNext; seen = next; }    // nobody else is at work, so it is this one
+    if (own || works > 1) seen = nullptr;                       // WindowServer's own long job; more than one: the card is changing over
     Chan *there = liveChans;            // it may have gone while the later ones were asked
     while (there && there != seen) there = there->nextLive;
     seen = there;
     if (seen && seen == holder) holderSeen++;
     else { holder = seen; holderSeen = seen ? 1 : 0; }
-    if (!holder || holderSeen < 3 || holdOwn || mk_now_ns() < holdFrom + NVC_SHARE_MS * kMsec) return;
+    if (!holder || holderSeen < 3 || mk_now_ns() < holdFrom + NVC_SHARE_MS * kMsec) return;
     holdSure = true;
     if (!holder->yielding) blocksLocked(holder);        // off already now: its next job, queued behind this one, must not start
 }
@@ -1261,7 +1266,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         const int on = stuck ? nvc_accel_chan_on_card(c->nv) : 0;
         IOLockLock(pollLock);
         if (failed && nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
-        else if (stuck && !c->paid && wsBusyAt > from && (on < 0 ? cardAt < from : on & 1)) chargeLocked(c, mk_now_ns() - from);
+        else if (stuck && !c->paid && wsBusyAt > from && (on < 0 ? cardAt < from : (on & 3) == 1)) chargeLocked(c, mk_now_ns() - from);
         IOLockUnlock(pollLock);
     }
     if (workLog() && c->id) chanTell(c, nvc_accel_chan_completed(c->nv), ", closed");

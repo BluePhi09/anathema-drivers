@@ -607,7 +607,13 @@ NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool 
     s->doorbell = DOORBELL;
     if (ch && !(model_turing == 1)) {
         s->chram_at = 0x1000;
-        s->chram = 1u << 1 | (ch - chans == stuckChan || (ch->busyUntil && ch->sched) ? 1u << 7 | 1u << 6 : 0);
+        /* as read on an RTX 3050 Ti while one draw kept the engine: the one that draws, the next one, whose methods the host has already
+         * and which claims the engine too, the others that wait, and one without work whose context is still there */
+        const int work = ch->get != ((volatile NvU32 *)memAt(ch->userd, CHAN_USERD))[USERD_GP_PUT / 4];
+        int next = -1;
+        if (stuckChan >= 0) for (int i = 0; i < NCHAN && next < 0; i++)
+            if (chans[i].h && i != stuckChan && chans[i].sched && chans[i].level == 2 && chans[i].get != ((volatile NvU32 *)memAt(chans[i].userd, CHAN_USERD))[USERD_GP_PUT / 4]) next = i;
+        s->chram = ch - chans == stuckChan || (ch->busyUntil > modelMs() && ch->sched && stuckChan < 0) ? 0x98e : ch - chans == next ? 0xcce : work && ch->sched ? 0x10a : ch->sched ? 1u << 1 : 0;
     }
     if (ramfc && ch) { s->ramfc = 0x1000; s->fc[38] = ch->get; }
     model_leave();

@@ -1161,14 +1161,20 @@ uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch)
     return ctxKnown < 0 ? 0 : ctxLayout(ch, at);
 }
 
-/* 1: the engine works on this channel's job, 2: the host has it, 3: both, 0: it is off the card; -1: not to be seen here (Turing) */
+/* 1: the engine works on this channel's job; 2: the host has it; 3: both, so it is the engine's next one, or the only one; 4: just its
+ * context is still on the engine; 0: it is off the card; -1: not to be seen here (Turing). While one draw keeps the engine, the next
+ * channel claims the engine as well: read on an RTX 3050 Ti as 0x98e for the one that draws, 0xcce for the one that waits, 0x18a for one
+ * that has nothing to do */
 int nvc_accel_chan_on_card(nvc_accel_chan *ch)
 {
     nvc_chan_state *s = mk_alloc(sizeof(*s));
     int r = -1;
     if (!s) return -1;
-    if (!nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s) && s->chram_at)      /* NV_CHRAM_CHANNEL: 6 on PBDMA, 7 on engine, 11 engine busy */
-        r = (s->chram & (1u << 7 | 1u << 11) ? 1 : 0) | (s->chram & 1u << 6 ? 2 : 0);
+    if (!nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s) && s->chram_at)      /* NV_CHRAM_CHANNEL: 6 ON_PBDMA, 7 ON_ENG, 11 ENG_BUSY */
+    {
+        const NvU32 at = s->chram & (1u << 7 | 1u << 11);
+        r = (at == (1u << 7 | 1u << 11) ? 1 : at ? 4 : 0) | (s->chram & 1u << 6 ? 2 : 0);
+    }
     mk_free(s, sizeof(*s));
     return r;
 }
