@@ -96,7 +96,8 @@ char *IOTaskGetEntitlement(task_t t, const char *e) {
 uint32_t cs_entitlement_flags(struct proc *p) { return 0; }
 int cs_restricted(struct proc *p) { return 0; }
 int proc_isinitproc(struct proc *p) { return p->pid == 1; }
-int csproc_get_platform_binary(struct proc *p) { return 0; }
+static struct proc *platform_;
+int csproc_get_platform_binary(struct proc *p) { return p == platform_; }
 boolean_t proc_is_translated(struct proc *p) { return 0; }
 bool proc_is_rsr(struct proc *p) { return 0; }
 const char *cs_identity_get(struct proc *p) { return 0; }
@@ -285,6 +286,20 @@ static void test_exec_names(void) {
     struct proc *p = mkproc("names", 501);
     struct cs_blob c = mkents(x, "plugin", 6);
     assert(!exec_(p, &c, "application", "com.ex.a") && !q51(p, p, 0, b, sizeof b) && !strcmp(b, "plugin"));
+    /* who may ask: root, the same user, a program of the system; another user learns neither name nor container */
+    struct proc *root = mkproc("root", 0), *same = mkproc("same", 501), *other = mkproc("other", 502);
+    for (int sel = 0; sel < 2; sel++) {
+        const char *want = sel ? "com.ex.a" : "plugin";
+        assert(!q51(root, p, sel, b, sizeof b) && !strcmp(b, want));
+        assert(!q51(same, p, sel, b, sizeof b) && !strcmp(b, want));
+        strcpy(b, "untouched");
+        assert(q51(other, p, sel, b, sizeof b) == EPERM && !strcmp(b, "untouched"));
+        platform_ = other;
+        assert(!q51(other, p, sel, b, sizeof b) && !strcmp(b, want));
+        platform_ = 0;
+    }
+    assert(p->refs == 0);
+    exits(root), exits(same), exits(other);
     /* not a name: the exec is refused, nothing is kept */
     memset(big, 'a', sizeof big);
     big[1] = 0;

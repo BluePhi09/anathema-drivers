@@ -262,8 +262,9 @@ static inline const char *anx_exec_what(int d) {
 }
 
 /* Call 51 (spawnattrs query, spec/17 §2.1): copyin 0x28 bytes. Selector 0 = the stashed profile name, 1 = the container
- * id; other selectors EINVAL. The target by pid + pid version (none: ESRCH). No stash or an empty field: ENODATA. Who
- * asks does not matter, as on 27.3 (tried there). */
+ * id; other selectors EINVAL. The target by pid + pid version (none: ESRCH). No stash or an empty field: ENODATA.
+ * Stricter than 27.3, where any user can read it of every process (tried there): root, the process's own user and
+ * programs of the system (secinitd) are answered, everybody else gets EPERM. */
 struct anx_call51 {
     uint64_t selector, pid, pidversion, buf /* OUT */, size /* pointer to a u64: in room, out bytes with the NUL */;
 };

@@ -1719,6 +1719,17 @@ static int anx_spawnattrs_query(struct proc *p, user_addr_t arg) {
     if (e) return e;
     if (r.selector > 1) return EINVAL;
     struct proc *q = proc_find((int)r.pid);
+    if (q && q != p && proc_suser(p) && !csproc_get_platform_binary(p)) {
+        kauth_cred_t a = kauth_cred_proc_ref(p), b = kauth_cred_proc_ref(q);
+        int same = kauth_cred_getuid(a) == kauth_cred_getuid(b);
+        kauth_cred_unref(&a);
+        kauth_cred_unref(&b);
+        if (!same) {
+            proc_rele(q);
+            anx_sys_note(51, anx_log_key("other user", 0, 0, r.selector), "spawnattrs_query", "another user's process", EPERM, "EPERM");
+            return EPERM;
+        }
+    }
     if (q && (uint32_t)proc_pidversion(q) != (uint32_t)r.pidversion) {
         proc_rele(q);
         q = 0;
