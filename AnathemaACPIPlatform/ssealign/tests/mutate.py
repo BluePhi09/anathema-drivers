@@ -8,6 +8,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAN = ["-g", "-O1", "-w", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 PARTS = ["../decode.c", "../step.c", "../image.c", "../run.S"]
 TRAP = (["-DSA_HOST", "-mno-mmx", *SAN, "trap_test.c", *PARTS], [])
+CPU = (["-O1", "-w", "-mno-mmx", "-mno-sse", "-no-pie", "-fno-pie", "cpu_test.c", *PARTS], ["1"])
 FUZZ = (["-DSTANDALONE", *SAN, "fuzz.c", *PARTS], ["3000000"])
 
 # name, file, the guard, without it, the test that must notice
@@ -53,6 +54,13 @@ GUARDS = [
     ("code cut off before sib", "decode.c", "if (i >= n) return -1;", "", TRAP),
     ("code cut off before the displacement", "decode.c", "if (n - i < disp + !!(flags & SA_IMM)) return -1;", "", TRAP),
     ("two mandatory prefixes", "decode.c", "if (rep && p66) return -1;", "", FUZZ),
+    # noticed on every processor, also on one without the instruction
+    ("table: gf2p8mulb", "insns.def", "S66(0xcf, GFNI) ", "", CPU),
+    ("table: gf2p8affineqb", "insns.def", "A66(0xce, GFNI, IMM) ", "", CPU),
+    ("table: gf2p8affineinvqb's immediate", "insns.def", "A66(0xcf, GFNI, IMM)", "A66(0xcf, GFNI, 0)", CPU),
+    ("table: gf2p8mulb's feature", "insns.def", "S66(0xcf, GFNI)", "S66(0xcf, SSE2)", CPU),
+    ("table: sha1rnds4", "insns.def", "OP(NP, 3, 0xcc, SHA, IMM)", "", CPU),
+    ("table: nothing undocumented", "insns.def", "S66(0xcf, GFNI)", "S66(0xcf, GFNI) S66(0xce, GFNI)", CPU),
     ("image list: entries", "image.c", "if (count > MAX_IMAGES) count = MAX_IMAGES;", "", TRAP),
     ("image list: name's length", "image.c", "at < sizeof out->name - 1", "1", TRAP),
     ("image list: name's characters", "image.c", "c > ' ' && c < 127 ? c : '?'", "c", TRAP),
