@@ -2,6 +2,7 @@
 #include "metal_policy.h"
 #include "copywindow.h"
 #include "../../metal/runtime/onprocessor.h"
+#include "../../metal/runtime/anglecard.h"
 #include <assert.h>
 #include <initializer_list>
 #include <stdio.h>
@@ -50,6 +51,13 @@ static void copyWindows(uint64_t off, uint32_t px, uint32_t h, uint32_t bpr, uin
 int main()
 {
 	neverOnCards();
+	// WebGL on NVIDIA: only ANGLE's question whose card it is stays without an answer
+	const char *angle = "/System/Library/PrivateFrameworks/ANGLE.framework/libANGLE-shared.dylib", *vendor = "_ZN2rx3mtl17GetDeviceVendorIdEPU19objcproto9MTLDevice11objc_object";
+	assert(anaAngleAsksForVendor(0x10de, angle, vendor) && anaAngleAsksForVendor(0x10de, angle, nullptr) && anaAngleAsksForVendor(0x10de, "libANGLE-shared.dylib", vendor));
+	assert(!anaAngleAsksForVendor(0x10de, angle, "_ZN2rx10DisplayMtl31getMetalDeviceMatchingAttributeERKN3egl12AttributeMapE"));
+	assert(!anaAngleAsksForVendor(0x10de, "/System/Library/Frameworks/Metal.framework/Metal", vendor) && !anaAngleAsksForVendor(0x10de, "/libANGLE.framework/other", vendor));
+	assert(!anaAngleAsksForVendor(0x10de, nullptr, vendor));
+	for (uint32_t card : {0x1002u, 0x8086u, 0x1af4u, 0u}) assert(!anaAngleAsksForVendor(card, angle, vendor));
 	const uint64_t MiB = 1 << 20;
 	copyWindows(0, 1920, 1080, 7680, 1080ull * 7680, MiB);
 	copyWindows(0, 3840, 2160, 15360, 2160ull * 15360, MiB);
