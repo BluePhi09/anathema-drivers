@@ -45,6 +45,7 @@
 #include "ctrl/ctrl2080/ctrl2080fb.h"
 #include "ctrl/ctrl2080/ctrl2080tmr.h"
 #include "ctrl/ctrl2080/ctrl2080fifo.h"
+#include "ctrl/ctrl0080/ctrl0080fifo.h"
 #include "ctrl/ctrla06c.h"
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
@@ -106,6 +107,8 @@ struct nvc_accel_chan {
     int prologueDone, dead;
     NvU16 endPut[SLOTS];                /* where GP_PUT stood after each completion value's entries (gpGet) */
     volatile NvU8 *err;                 /* kernel mapping of the error notifier */
+    int graphics, compute;              /* the classes it has */
+    NvU64 ctxVa, ctxSize;               /* its buffers for being interrupted, in the kernel's range; 0: none */
 };
 
 static volatile NvU32 *doorbell;
@@ -224,8 +227,8 @@ static void eventInit(void)
  * WindowServer draws again, and a job that cannot be interrupted keeps the card for 4.3 s. The rules:
  *   FIRST: the runlist is built by interleave level, WindowServer's channels are HIGH: one of them is tried after every other
  *   channel's slice. Without work it costs next to nothing.
- *   PREEMPT: every channel may be interrupted inside a compute job (CILP) and inside a triangle (GfxP), so a long one costs only
- *   its slices. RM allocates the buffers for it. A shader of a draw that never ends still cannot be left:
+ *   PREEMPT: a channel whose job keeps the card gets buffers to save its state in, and may then be interrupted between a compute job's
+ *   groups and inside a draw ("interrupting a job" below). A shader that never ends still cannot be left:
  *   LIMIT: the card ends what does not leave within NVC_LIMIT_MS (Xid 109), and only that channel is lost.
  * A rule that RM refuses is said in the log and left out: the card works without it as it did before. */
 int nvc_accel_rule(uint32_t rule) { static int r = -1; if (r < 0) r = (int)mk_boot_arg("nvc_rules", 0xff); return !!(r & rule); }
@@ -264,7 +267,7 @@ static void schedInit(void)
     if (nvc_accel_rule(NVC_RULE_LIMIT)) nvc_accel_time_limit(nvc_accel_limit_ms());
 }
 
-/* a new channel's level and how it may be interrupted: as the kernel, a program has no say in it */
+/* a new channel's level: as the kernel, a program has no say in it */
 static void chanRules(nvc_accel_conn *c, NvHandle hChan, int first)
 {
     static NvU32 told;
@@ -276,20 +279,6 @@ static void chanRules(nvc_accel_conn *c, NvHandle hChan, int first)
         st = kControl(c->hClient, hChan, NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL, &l, sizeof(l));
         if (st || !(__atomic_fetch_or(&told, 1u << !!first, __ATOMIC_RELAXED) & 1u << !!first))
             mk_log("accel: channel 0x%x: level %u%s (0x%x)", hChan, l.channelInterleaveLevel, st ? " REFUSED" : "", st);
-    }
-    if (nvc_accel_rule(NVC_RULE_PREEMPT)) {
-        NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS m;
-        NvU32 st, i;
-        /* one after the other: a card that has only the one still gets that */
-        for (i = 0; i < 2; i++) {
-            mk_memset(&m, 0, sizeof(m));
-            m.hChannel = hChan;
-            if (i) m.flags = DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _GFXP, _SET), m.gfxpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_GFXP;
-            else m.flags = DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _CILP, _SET), m.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CILP;
-            st = kControl(c->hClient, c->hSubdevice, NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, &m, sizeof(m));
-            if (!(__atomic_fetch_or(&told, 4u << i, __ATOMIC_RELAXED) & 4u << i))
-                mk_log("accel: channel 0x%x: interrupted inside a %s%s (0x%x)", hChan, i ? "triangle" : "compute job", st ? ": REFUSED" : "", st);
-        }
     }
 }
 
@@ -1073,6 +1062,8 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
         ch->hObj[i] = newHandle(c);
         if (uAlloc(c, ch->hChan, ch->hObj[i], classes[i], params)) { ch->hObj[i] = 0; goto fail; }
         ch->nobj = i + 1;
+        if ((classes[i] & 0xff) == 0x97) ch->graphics = 1;
+        if ((classes[i] & 0xff) == 0xc0) ch->compute = 1;
     }
     chanRules(c, ch->hChan, first);              /* before it runs */
     mk_memset(&sched, 0, sizeof(sched));
@@ -1105,12 +1096,118 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
     for (i = ch->nobj; i-- > 0;) uFree(c, ch->hChan, ch->hObj[i]);
     if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
     /* with the channel gone nothing reads its block. Its addresses stay used: the kernel range is not reused in version 1 */
+    if (ch->ctxVa) nvc_accel_unmap(c, ch->ctxVa, ch->ctxSize);
     if (ch->gpu) nvc_accel_unmap(c, ch->gpu, CHAN_BLOCK);
     kUnmap(c, &ch->memMap);
     kUnmap(c, &ch->errMap);
     if (ch->hErr) uFree(c, c->hDevice, ch->hErr);
     if (ch->hMem) uFree(c, c->hDevice, ch->hMem);
     mk_free(ch, sizeof(*ch));
+}
+
+/* ---- interrupting a job ----------------------------------------------------------------------------------------------------
+ * The card can leave a compute job between two groups (CTA) and a draw between two triangles or inside one (GfxP), but it saves far more
+ * then than at the end of a job, into buffers that are ours to give. RM takes the mode without them, and then the card writes to
+ * addresses where nothing is (Xid 44 on an RTX 3070), so the mode is only ever set together with them (PREEMPTION_BIND), and only
+ * on cards where that has been tried. nvc_interrupt=1: on the others, too. */
+#define CTX_PARTS 7
+static const struct { NvU8 id, slot, graphics; } ctxPart[CTX_PARTS] = {     /* engine ids of ctrl0080fifo.h, slots of ctrl2080gr.h */
+    { 0x0a, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_MAIN, 0 }, { 0x0b, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_MAIN, 1 },
+    { 0x0c, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SPILL, 1 }, { 0x0d, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_PAGEPOOL, 1 },
+    { 0x0e, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_BETACB, 1 }, { 0x0f, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_RTV, 1 },
+    { 0x19, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SETUP, 1 } };
+static NvU32 ctxBytes[CTX_PARTS];
+static int ctxKnown;                    /* 1: ctxBytes holds what RM said, -1: it did not say */
+
+/* where each buffer lies in the one the channel gets (slots without one: ~0), and the size of it all; 0: this channel gets none */
+static NvU64 ctxLayout(nvc_accel_chan *ch, NvU64 *at)
+{
+    NvU64 size[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END], sum = 0;
+    NvU32 i;
+    mk_memset(size, 0, sizeof(size));
+    for (i = 0; i < CTX_PARTS; i++) {
+        if (ctxPart[i].graphics ? !ch->graphics : !ch->compute) continue;
+        if (!ctxBytes[i] && ctxPart[i].id != 0x19) return 0;    /* the card has no setup buffer: 0 is an answer there */
+        if (size[ctxPart[i].slot] < ctxBytes[i]) size[ctxPart[i].slot] = ctxBytes[i];
+    }
+    for (i = 0; i < NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END; i++) {
+        at[i] = size[i] ? sum : ~0ULL;
+        sum += (size[i] + BIG_PAGE - 1) & ~(BIG_PAGE - 1);
+    }
+    return (sum + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
+}
+
+uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch)
+{
+    NvU64 at[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END];
+    NvU32 i;
+    if (!evClient || !(ch->graphics || ch->compute)) return 0;
+    if (nvc_r->chan_class != 0xc56f /* Ampere */ && !mk_boot_arg("nvc_interrupt", 0)) return 0;
+    if (!__atomic_load_n(&ctxKnown, __ATOMIC_ACQUIRE)) {        /* two at once ask the same and get the same */
+        int known = 1;
+        for (i = 0; i < CTX_PARTS; i++) {
+            NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS e;
+            NvU32 st;
+            mk_memset(&e, 0, sizeof(e));
+            e.engineId = ctxPart[i].id;
+            st = kControl(evClient, K_DEVICE, NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES, &e, sizeof(e));
+            if (st || e.alignment > BIG_PAGE) { mk_log("accel: buffer 0x%x for interrupting: 0x%x, alignment %u: no job is interrupted", ctxPart[i].id, st, e.alignment); known = -1; break; }
+            ctxBytes[i] = e.size;
+        }
+        __atomic_store_n(&ctxKnown, known, __ATOMIC_RELEASE);
+    }
+    return ctxKnown < 0 ? 0 : ctxLayout(ch, at);
+}
+
+/* 1: the engine works on this channel's job, 2: the host has it, 3: both, 0: it is off the card; -1: not to be seen here (Turing) */
+int nvc_accel_chan_on_card(nvc_accel_chan *ch)
+{
+    nvc_chan_state *s = mk_alloc(sizeof(*s));
+    int r = -1;
+    if (!s) return -1;
+    if (!nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s) && s->chram_at)      /* NV_CHRAM_CHANNEL: 6 on PBDMA, 7 on engine, 11 engine busy */
+        r = (s->chram & (1u << 7 | 1u << 11) ? 1 : 0) | (s->chram & 1u << 6 ? 2 : 0);
+    mk_free(s, sizeof(*s));
+    return r;
+}
+
+int nvc_accel_chan_run(nvc_accel_chan *ch, int on)
+{
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sched;
+    mk_memset(&sched, 0, sizeof(sched));
+    sched.bEnable = on ? NV_TRUE : NV_FALSE;
+    if (uControl(ch->c, ch->hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sched, sizeof(sched))) return AGPU_EIO;
+    if (on) *doorbell = ch->token;              /* a ring while it was off may be lost; one too many does nothing */
+    return AGPU_OK;
+}
+
+/* AGPU_OK: mem belongs to the channel now, until nvc_accel_chan_free, also if RM refused the call: who knows what the card has of it. */
+int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem)
+{
+    NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS b;
+    NvU64 at[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END], size, va = (c->kva + c->kvaUsed + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
+    NvU32 i, st;
+    int e;
+    if (ch->ctxVa || ctxKnown <= 0 || !(size = ctxLayout(ch, at)) || mem->size < size) return AGPU_EINVAL;
+    if (va + size > c->kva + c->kvaSize) return AGPU_ENOSPC;
+    if ((e = mapAt(c, mem->hMem, mem->vram, 0, va, size, 0))) return e;
+    c->kvaUsed = va + size - c->kva;
+    ch->ctxVa = va; ch->ctxSize = size;
+    mk_memset(&b, 0, sizeof(b));
+    b.hClient = c->hClient; b.hChannel = ch->hChan;
+    for (i = 0; i < NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END; i++) if (at[i] != ~0ULL) b.vMemPtrs[i] = va + at[i];
+    if (ch->compute) {
+        b.flags |= DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _CILP, _SET);
+        b.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA;
+    }
+    if (ch->graphics) {
+        b.flags |= DRF_DEF(2080, _CTRL_GR_SET_CTXSW_PREEMPTION_MODE_FLAGS, _GFXP, _SET);
+        b.gfxpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_GFXP;
+    }
+    st = kControl(c->hClient, c->hSubdevice, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND, &b, sizeof(b));
+    mk_log("accel: channel 0x%x: may be interrupted inside a job, %llu KiB of %s memory%s (0x%x)", ch->hChan, (unsigned long long)(size >> 10),
+           mem->vram ? "video" : "system", st ? ": REFUSED" : "", st);
+    return AGPU_OK;
 }
 
 /* 64-bit releases are read as they are. A 32-bit one says how far it is behind the last value pushed: less than SLOTS

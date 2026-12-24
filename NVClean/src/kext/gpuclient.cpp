@@ -82,6 +82,8 @@ static IOReturn toIOReturn(int e)
 // wakes this thread (nvc_accel_set_notify); it reads the released values and the channels' error notifiers. While
 // work is out it also wakes every 2 ms on its own, which bounds a wakeup lost between its check and its sleep (the
 // event comes from the interrupt thread, which may not take this lock) and covers a GPU that never interrupts.
+class NVCleanGPUClient;
+struct Bo;
 struct Chan {
     uint32_t users;             // EXEC calls that hold it (the connection's lock)
     volatile bool gone;         // CHANNEL_FREE took its handle: the last EXEC that holds it frees it
@@ -98,11 +100,18 @@ struct Chan {
     char name[32];
     // nvc_worklog: where the time goes, since the last line; pollLock. busyFrom: work is out since then (0: none is)
     uint64_t busyFrom, busyNs, toldAt, heldNs;
+    // a job that keeps the card (chanYield); pollLock, but yields: its thread's
+    NVCleanGPUClient *client;
+    uint64_t jobDone, jobSince; // the finished value last seen, and since when
+    uint64_t yieldNext;         // not looked at before then; ~0: never (again)
+    bool yielding;              // a thread is at it: pollRemove waits for it
+    Bo *yields;                 // the memory the card saves its state in, freed after the channel
 };
 
 static IOLock *pollLock;
 static Chan *liveChans;
-struct Bo;
+static uint64_t cardAt;         // pollLock: when the card last finished a job of anyone
+void yieldThread(void *);
 static IOLock *leftLock;
 static uint32_t leftCount;
 static Bo *leftBos, *leftEnd;   // freed, but a program still has their pages mapped (boFree)
@@ -144,6 +153,8 @@ static void pollThread(void *)
     for (;;) {
         bool busy = false, untold = false, more = false;        // more: a channel has further points to signal, after the others' turn
         bool tell = workLog() && mach_absolute_time() >= nextTell;
+        Chan *keeps = nullptr;
+        const uint64_t now = mk_now_ns();
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             if (gsync_fence_complete(c->fence, done)) more = true;
@@ -152,6 +163,13 @@ static void pollThread(void *)
                 if (gsync_fence_lost(c->fence)) more = true;
                 if (nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
             }
+            if (done != c->jobDone) { c->jobDone = done; c->jobSince = cardAt = now; }
+            if (!c->lost && done < c->submitted && c->busyFrom && !c->yielding && now >= c->yieldNext) {
+                // out for long is not enough: with many programs every job is. The card must have finished nobody's meanwhile
+                uint64_t since = c->jobSince > c->busyFrom ? c->jobSince : c->busyFrom;
+                if (since < cardAt) since = cardAt;
+                if (now > since + NVC_LONG_JOB_MS * 1000000ull) keeps = c;
+            }
             if (!c->lost && done < c->submitted) busy = true;
             else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
             if (done == c->told) continue;
@@ -159,6 +177,14 @@ static void pollThread(void *)
             else untold = true;
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
+        if (keeps) {
+            keeps->yielding = true;     // from here it stays until its thread is done
+            IOLockUnlock(pollLock);
+            const bool started = !mk_thread_start(yieldThread, keeps);
+            IOLockLock(pollLock);
+            if (!started) { keeps->yielding = false; keeps->yieldNext = now + 1000000000ull; IOLockWakeup(pollLock, &keeps->yielding, false); }
+            continue;                   // there may be another
+        }
         const bool shorter = nvc_accel_rule(NVC_RULE_ACCOUNT) && nvc_accel_rule(NVC_RULE_LIMIT) && lostTime.over(mk_now_ns());
         const uint32_t want = shorter && NVC_LIMIT_SHORT_MS < nvc_accel_limit_ms() ? NVC_LIMIT_SHORT_MS : 0;
         if (want != limitNow) {
@@ -209,6 +235,8 @@ static void pollAdd(Chan *c)
     proc_selfname(c->name, sizeof(c->name));
     IOLockLock(pollLock);
     c->id = ++chanIds;
+    // WindowServer's jobs are short, and to interrupt it helps nobody
+    if (c->uid == kWindowServer || !nvc_accel_rule(NVC_RULE_PREEMPT)) c->yieldNext = ~0ull;
     c->nextLive = liveChans;
     liveChans = c;
     IOLockUnlock(pollLock);
@@ -219,6 +247,7 @@ static void pollRemove(Chan *c)
     IOLockLock(pollLock);
     for (Chan **pp = &liveChans; *pp; pp = &(*pp)->nextLive)
         if (*pp == c) { *pp = c->nextLive; break; }
+    while (c->yielding) IOLockSleep(pollLock, &c->yielding, THREAD_UNINT);
     IOLockUnlock(pollLock);
 }
 
@@ -400,6 +429,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn syncExport(uint64_t h, agpu_token *out);
     IOReturn syncImport(const agpu_token *t, uint64_t *h);
     IOReturn vmInit(const agpu_vm_init *a);
+    int boMake(uint64_t size, uint64_t align, uint32_t kind, uint32_t domain, Bo **out);
     IOReturn boNew(agpu_bo_new *a);
     IOReturn boInfo(uint64_t h, agpu_bo_info *out);
     IOReturn boClose(uint64_t h);
@@ -408,6 +438,8 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn unmapRange(uint64_t va, uint64_t size);
     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
     IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
+    friend void yieldThread(void *);
+    uint64_t chanYield(Chan *c);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDrop(Chan *c);
@@ -662,25 +694,17 @@ IOReturn NVCleanGPUClient::vmInit(const agpu_vm_init *a)
     return toIOReturn(e);
 }
 
-IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
+// Memory for the program, charged to it: video memory, or system memory where that is asked for or allowed and the other is full
+int NVCleanGPUClient::boMake(uint64_t size, uint64_t align, uint32_t kind, uint32_t domain, Bo **out)
 {
-    agpu_bo_info *i = &a->info;
-    uint64_t size = (i->size + 4095) & ~4095ULL, align = a->align ? a->align : 4096;
-    uint32_t kind = (i->tile_flags >> 8) & 0xff;
-    Bo *b;
     int e;
-    if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
-        return kIOReturnBadArgument;
-    if (!vmReady) return kIOReturnNotReady;
-    // no AGPU_FEATURE_VRAM_MAP: what the CPU maps is system memory
-    if ((i->domain & AGPU_BO_DOMAIN_MAPPABLE) && !(i->domain & AGPU_BO_DOMAIN_GART)) return kIOReturnUnsupported;
-    b = (Bo *)IOMallocZero(sizeof(Bo));
-    if (!b) return kIOReturnNoMemory;
-    b->size = size; b->tileMode = i->tile_mode; b->tileFlags = i->tile_flags;
+    Bo *b = (Bo *)IOMallocZero(sizeof(Bo));
+    if (!b) return AGPU_ENOMEM;
+    b->size = size;
     b->account = account;
-    if (!glimit_take(account, GL_SYSTEM, kObjectCost)) { IOFree(b, sizeof(*b)); return kIOReturnNoResources; }
+    if (!glimit_take(account, GL_SYSTEM, kObjectCost)) { IOFree(b, sizeof(*b)); return AGPU_ENOSPC; }
     b->cost.system = kObjectCost;
-    if ((i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE)) == AGPU_BO_DOMAIN_VRAM) {
+    if ((domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_MAPPABLE)) == AGPU_BO_DOMAIN_VRAM) {
         // VRAM first, as nouveau's VRAM|GART: system memory only when VRAM is full
         const uint64_t takes = nvc_accel_vram_takes(size);
         e = glimit_take(account, GL_VIDEO, takes) ? AGPU_OK : AGPU_ENOSPC;
@@ -689,7 +713,7 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
             if ((e = nvc_accel_bo_vram(conn, size, align, kind, &b->nv))) { glimit_give(account, GL_VIDEO, takes); b->cost.video = 0; }
         }
         b->domain = AGPU_BO_DOMAIN_VRAM;
-        if (e == AGPU_ENOSPC && (i->domain & AGPU_BO_DOMAIN_GART)) e = AGPU_ENOSPC + 100;   // fall through below
+        if (e == AGPU_ENOSPC && (domain & AGPU_BO_DOMAIN_GART)) e = AGPU_ENOSPC + 100;   // fall through below
     } else {
         e = AGPU_ENOSPC + 100;
     }
@@ -712,7 +736,25 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
         }
         b->domain = AGPU_BO_DOMAIN_GART;
     }
-    if (e) { boGone(b); return toIOReturn(e); }
+    if (e) { boGone(b); return e; }
+    *out = b;
+    return AGPU_OK;
+}
+
+IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
+{
+    agpu_bo_info *i = &a->info;
+    uint64_t size = (i->size + 4095) & ~4095ULL, align = a->align ? a->align : 4096;
+    uint32_t kind = (i->tile_flags >> 8) & 0xff;
+    Bo *b;
+    int e;
+    if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
+        return kIOReturnBadArgument;
+    if (!vmReady) return kIOReturnNotReady;
+    // no AGPU_FEATURE_VRAM_MAP: what the CPU maps is system memory
+    if ((i->domain & AGPU_BO_DOMAIN_MAPPABLE) && !(i->domain & AGPU_BO_DOMAIN_GART)) return kIOReturnUnsupported;
+    if ((e = boMake(size, align, kind, i->domain, &b))) return toIOReturn(e);
+    b->tileMode = i->tile_mode; b->tileFlags = i->tile_flags;
     uint32_t domain = b->domain;
     bool map = b->buf != nullptr;
     IOLockLock(lock);
@@ -1005,6 +1047,7 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
         chanCostBack(account);
         return toIOReturn(e);
     }
+    c->client = this;
     pollAdd(c);                 // before it has a handle: from there on another thread can free it
     IOLockLock(lock);
     uint32_t h = chans.put(c, account);
@@ -1014,9 +1057,55 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
     return kIOReturnSuccess;
 }
 
+// A channel whose job keeps the card from the others gets the memory that lets the card interrupt it. Not every channel from the start: 24 MiB
+// each are too much for a small card with thirty programs. In a thread of its own, since the job may take a while to end; the
+// program's calls go on meanwhile. Returns when to look at the channel again. Without memory it stays as it is: the time limit is for that.
+uint64_t NVCleanGPUClient::chanYield(Chan *c)
+{
+    const uint64_t kMs = 1000000ull, size = nvc_accel_chan_ctx_size(c->nv);
+    if (!size) return ~0ull;
+    int on = nvc_accel_chan_on_card(c->nv);
+    if (on >= 0 && !(on & 1)) return mk_now_ns() + 50 * kMs;           // it only waits for another's job
+    Bo *b = nullptr;
+    Cost tables = rangeCost(0, size, false);
+    if (!takeCost(account, tables)) return mk_now_ns() + 10000 * kMs;
+    if (boMake(size, 4096, 0, AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART, &b)) { giveCost(account, tables); return mk_now_ns() + 10000 * kMs; }
+    b->cost.system += tables.system;
+    b->cost.video += tables.video;
+    // Only between two jobs. Off the runlist its next one doesn't start; a card that doesn't show what runs must have finished them all
+    bool quiet = false;
+    int e = nvc_accel_chan_run(c->nv, 0);
+    const uint64_t until = mk_now_ns() + nvc_accel_limit_ms() * kMs;
+    while (!e && !closing && !c->gone && !nvc_accel_chan_error(c->nv)) {
+        on = nvc_accel_chan_on_card(c->nv);
+        if ((quiet = on < 0 ? nvc_accel_chan_completed(c->nv) >= c->submitted : !on) || mk_now_ns() >= until) break;
+        IOSleep(2);         // each look takes RM's locks
+    }
+    IOLockLock(lock);
+    if (!e) e = quiet && !closing && !c->gone ? nvc_accel_chan_bind(conn, c->nv, b->nv) : AGPU_EBUSY;
+    IOLockUnlock(lock);
+    // on again whatever happened: what it has queued must run, also for a program that ends
+    for (int i = 0; i < 100 && nvc_accel_chan_run(c->nv, 1) && !nvc_accel_chan_error(c->nv); i++) IOSleep(10);
+    if (!e) { c->yields = b; return ~0ull; }
+    boFree(conn, b);
+    return mk_now_ns() + 1000 * kMs;
+}
+
+void yieldThread(void *p)
+{
+    Chan *c = (Chan *)p;
+    const uint64_t next = c->client->chanYield(c);
+    IOLockLock(pollLock);
+    c->yieldNext = next;
+    c->yielding = false;
+    IOLockWakeup(pollLock, &c->yielding, false);
+    IOLockUnlock(pollLock);     // from here it may be gone
+}
+
 // Work still out finishes first (bounded); a channel that does not finish is killed with its RM objects.
 void NVCleanGPUClient::chanDestroy(Chan *c)
 {
+    c->gone = true;             // chanYield stops at it
     pollRemove(c);
     if (c->submitted && !c->lost) {
         gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));
@@ -1035,6 +1124,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
     nvc_accel_chan_free(conn, c->nv);
     IOLockUnlock(lock);
+    if (c->yields) boFree(conn, c->yields);
     gsync_fence_ctx_destroy(c->fence);
     IOLockFree(c->lock);
     IOFree(c, sizeof(*c));

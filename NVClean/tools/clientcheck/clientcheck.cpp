@@ -50,7 +50,8 @@ void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
 extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
-extern "C" int model_channels(int level);
+extern "C" int model_channels(int level), model_bound(void);
+extern "C" int model_slow_ms;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -1066,6 +1067,76 @@ static void closing(int)
     CHECK(msNow() - t0 < 1500);                                 // CLOSE
     model_hang = 0;
 }
+// PREEMPT: a channel whose job keeps the card gets buffers, and from then on the others go on beside it. ws and good never get any
+static Party slowParty(int ms, int jobs, bool first = true)
+{
+    model_slow_ms = ms;
+    Party p = party(501, (task_t)2);
+    model_slow_ms = 0;
+    if (first) CHECK(turn(p, 5000) != ~0ull);
+    agpu_sync s = { AGPU_SYNC_TIMELINE, p.sync, 0 };
+    for (int i = 0; i < jobs; i++) { s.timeline_value = ++p.n; CHECK(!execN((uint32_t)p.ch, nullptr, 0, nullptr, 0, &s, 1)); }
+    return p;
+}
+static bool finished(Party &p, uint64_t ms) { agpu_sync_point q = { p.sync, 0, p.n }; C = p.c; return !waitPoints(&q, 1, ms * 1000000ull); }
+static bool bound(int n, int ms) { while (ms-- > 0 && model_bound() != n) usleep(1000); return model_bound() == n; }
+static uint64_t worstTurn(Party &p, int n) { uint64_t w = 0; while (n--) { const uint64_t t = turn(p, 6000); if (t > w) w = t; usleep(5000); } return w; }
+static void longJob(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    Party ws = party(88, (task_t)8), good = party(501, (task_t)3);
+    const uint64_t before = glimit_used(GL_VIDEO);
+    Party bad = slowParty(150, 12);
+    CHECK(bound(1, 3000));
+    CHECK(glimit_used(GL_VIDEO) + glimit_used(GL_SYSTEM) >= 22u << 20 && before < 1u << 20);     // charged
+    CHECK(worstTurn(ws, 20) < 100 && worstTurn(good, 20) < 100 && model_bound() == 1);
+    CHECK(finished(bad, 10000));                                // nothing of it was lost while it was off the card
+    CHECK(!IOServiceClose(bad.c) && glimit_used(GL_VIDEO) == before);
+    CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c));
+}
+// no video memory left: system memory. No memory at all: never the mode alone (the model refuses that), the program goes on as before
+static void longJobPoor(int none)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[1] = { "nvc_lim_vram_all", 8 };
+    if (none) bootArgs[2] = { "nvc_lim_sys", 8 };
+    Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
+    if (none) CHECK(!bound(1, 700)); else CHECK(bound(1, 3000) && glimit_used(GL_SYSTEM) >= 22u << 20);
+    CHECK(worstTurn(ws, 5) < (none ? 1000 : 100));
+    CHECK(finished(bad, 10000));
+    CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c) && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+}
+// the channel ends at every moment of it: before, while it waits for the job, and with the buffers in use
+static void longJobEnds(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    int had = 0;
+    for (int i = 0; i < 30; i++) {
+        Party bad = slowParty(20, 5, false);
+        usleep((useconds_t)i * 3000);
+        had += model_bound();
+        C = bad.c;
+        if (i & 1) CHECK(!chanEnd((uint64_t)bad.ch));
+        CHECK(!IOServiceClose(bad.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+    }
+    CHECK(had > 3 && had < 30);
+}
+// thirty programs at once, one of them with long jobs: only that one gets buffers, though all have to wait for it
+static void longJobMany(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    Party ws = party(88, (task_t)99), p[29];
+    for (int i = 0; i < 29; i++) p[i] = party(501, (task_t)(uintptr_t)(10 + i));
+    Party bad = slowParty(150, 20);
+    for (int r = 0; r < 10; r++) for (auto &q : p) {
+        agpu_sync s = { AGPU_SYNC_TIMELINE, q.sync, ++q.n };
+        C = q.c; CHECK(!execN((uint32_t)q.ch, nullptr, 0, nullptr, 0, &s, 1));
+    }
+    CHECK(bound(1, 3000) && worstTurn(ws, 20) < 100);
+    for (auto &q : p) CHECK(finished(q, 5000));
+    CHECK(model_bound() == 1 && finished(bad, 10000));
+    for (auto &q : p) CHECK(!IOServiceClose(q.c));
+    CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
+}
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
 {
@@ -1302,7 +1373,8 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "the account of lost time", account, 0 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },

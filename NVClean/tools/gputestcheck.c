@@ -211,7 +211,7 @@ static void first(int t, int say)
         want(i ? failedAt(i) && i <= 3 : row(1, "RESULT PASS"), "RM refuses a call");
         if (i && n == ops - 6) show("RM refuses a call", say);
     }
-    want(passes == 17, "RM may refuse the completion event (6 calls), the card's name and size (5), the partner list and the rules of whose turn it is (5: order, limit, level, two ways to interrupt), nothing else");
+    want(passes == 15, "RM may refuse the completion event (6 calls), the card's name and size (5), the partner list and the rules of whose turn it is (3: order, limit, level), nothing else");
     for (n = 1; n <= ops; n++) {
         boot(t, 1, HANGOP, n);
         i = failedStep();

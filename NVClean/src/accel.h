@@ -87,6 +87,13 @@ int nvc_accel_time_limit(uint32_t ms);  /* calls RM: no locks that EXEC takes */
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subchannels,
                          uint32_t n, int first, nvc_accel_chan **out);
 void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch);
+/* Interrupting a channel inside a job (accel.c, "interrupting a job"): how much memory that takes (0: never for this one), whether the
+ * card works on it, off and on again, and the buffer itself, for a channel that is off the card. The memory outlives the channel. */
+#define NVC_LONG_JOB_MS 10
+uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch);
+int nvc_accel_chan_on_card(nvc_accel_chan *ch);
+int nvc_accel_chan_run(nvc_accel_chan *ch, int on);
+int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem);
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch);              /* free GPFIFO entries */
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq);
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch);
