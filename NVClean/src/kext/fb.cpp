@@ -335,6 +335,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         fb->displayUp(d);
         fb->offerDisplay(d);
         mk_screen_release();
+        if (!wasOpen) picture_again("with the display lit", false);     // before a waiting open goes on
         screen_start_pending(false);
         mk_breadcrumb("display up");
         if (wasOpen) fb->displayChanged();
@@ -454,6 +455,8 @@ void NVCleanFB::accelOff(const char *why, bool failed)
     setProperty("NVCleanAcceleration", why);
     mk_console("nvclean: the desktop is drawn without the card in this start: %s", why);
     mk_trace_pin("acceleration off: %s", why);
+    if (failed) picture_line(s->shortLives >= kAccelShortLives ? "The graphics card stopped working. Continuing without it."
+                                                               : "The graphics card didn't start. Continuing without it.", true);
     if (s->forced) return;
     if (failed) persist_accel_result(false, why);
     else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
@@ -586,6 +589,7 @@ void NVCleanFB::accelWatch(void *ctx)
         if (frames != base) {
             if (!first) {
                 first = now;
+                picture_over();
                 mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
             }
             if (!s->accelGood && now - first >= kAccelGoodNs) {
@@ -600,6 +604,7 @@ void NVCleanFB::accelWatch(void *ctx)
             plain = accelDrawnPlain(s->atOpen, s->points, SCAN_POINTS) ? plain + 1 : 0;
             if (plain >= 3) {
                 s->drawnPlain = true;
+                picture_over();
                 if (!s->forced && !s->accelGood) persist_accel_server(false, false);        // nothing to say about the card
                 mk_log("desktop on the card: WindowServer has a display pipe but draws without the card (the shared cache and "
                        "com.apple.CoreDisplay.plist decide that)");
@@ -771,7 +776,10 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
     if (s && s->offerPipe && type == kIOFBServerConnectType) serverOpens();
     const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
     if (s && rc != kIOReturnSuccess && type == kIOFBServerConnectType) s->serverHere = 0;
-    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) scan_server(task);
+    if (rc == kIOReturnSuccess && type == kIOFBServerConnectType) {
+        scan_server(task);
+        if (s) picture_again("after WindowServer's open", !s->offerPipe || s->accelIsOff);
+    }
     return rc;
 }
 

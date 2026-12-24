@@ -24,6 +24,11 @@ void screen_opening(void);
 // The same wait for a client that is about to open it, with no lock of the graphics family held.
 void screen_client_wait(void);
 bool screen_is_open(void);
+// bootpic.cpp: the last picture before the start stays on the screen until WindowServer's first one, with a line of text.
+void picture_keep(void);
+void picture_line(const char *text, bool draw);
+void picture_again(const char *when, bool last);
+void picture_over(void);
 // At the next release the kernel console moves to the surface in v (v_baseAddr a kernel virtual address).
 void screen_move(const PE_Video *v);
 

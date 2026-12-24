@@ -117,6 +117,7 @@ static void clear_screen(void)
     for (i = 0; i < size / 8; i++) ((volatile NvU64 *)va)[i] = 0;
     __asm__ volatile("sfence" ::: "memory");
     mk_unmap(va);
+    mk_picture_on(NULL, 0, 0, 0, "The graphics card didn't start. Continuing without it.");
     mk_trace("boot screen cleared");
 }
 

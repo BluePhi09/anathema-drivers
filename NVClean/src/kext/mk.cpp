@@ -684,6 +684,7 @@ int mk_screen_hold(void)
     if (!first) return 0;
     mk_trace_pin("boot screen: drawing stopped");
     IOSleep(20);        // writes still in other CPUs' write-combining buffers
+    picture_keep();
     return 0;
 }
 
