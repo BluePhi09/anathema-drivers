@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // screen.h's rules, asked by the kernel for every framebuffer: policy.c installs the two functions at the bottom as mpo_iokit_check_open_service (before the driver's newUserClient)
-// and mpo_iokit_check_open (the connection is made, the program doesn't have it yet).
+// and mpo_iokit_check_open (the connection is made, the program doesn't have it yet). Without the policy: anx_screen_policy at the end.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include "screen.h"
@@ -32,7 +34,7 @@ static bool anx_guard_shared(OSObject *client)
 	if (OSCompareAndSwap(0, 1, &state)) {
 		union { IOReturn (IOUserClient::*f)(UInt32, IOOptionBits *, IOMemoryDescriptor **); uintptr_t w[2]; } u;
 		u.f = &IOUserClient::clientMemoryForType;      // a virtual function's pointer is its place in the table in bytes, plus one
-		const size_t n = (u.w[0] & 1) ? anx_table_copy(*vp, anx_shared_table, 512, (u.w[0] - 1) / 8, (uintptr_t)anx_shared_map, &anx_apples_map) : 0;
+		const size_t n = (u.w[0] == ANX_SHARED_MAP_SLOT * 8 + 1) ? anx_table_copy(*vp, anx_shared_table, 512, (u.w[0] - 1) / 8, (uintptr_t)anx_shared_map, &anx_apples_map) : 0;
 		OSSynchronizeIO();
 		state = n ? 2 : 3;
 		if (!n) printf("AnathemaAMFI: the shared framebuffer connection can't be guarded: refused to everybody\n");
@@ -57,4 +59,80 @@ extern "C" int anx_screen_check_open(void *, void *client, unsigned int type)
 {
 	if (type != ANX_FB_SHARED || !client || !OSMetaClass::checkMetaCastWithName("IOFramebufferSharedUserClient", (OSObject *)client)) return 0;
 	return anx_guard_shared((OSObject *)client) ? 0 : EPERM;
+}
+
+// ---- without the policy. The kernel asks the two functions above only once policy.c's policy is registered. If it can't be, or takes so long that launchd is about to go on without it,
+// every framebuffer gets a function table of its own, too: its newUserClient gives a program neither connection until the policy is there.
+struct anx_fb_table { anx_fb_table *next; uintptr_t was; uintptr_t words[]; };
+static anx_fb_table *volatile anx_fb_tables;          // one per class; only ever longer
+static volatile UInt32 anx_policy_in, anx_fb_guarded;
+enum { ANX_FB_FUNCTIONS = 2048, ANX_POLICY_MS = 20000 };                // launchd waits 30 s for the policies (quarantine.c)
+
+typedef IOReturn (*new_client_fn)(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **);
+
+static IOReturn anx_fb_new_client(IOService *fb, task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **client)
+{
+	const uintptr_t *vp = *(const uintptr_t **)fb;
+	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (!anx_policy_in && !anx_screen_may_open_unguarded(type, uid)) {
+		static int said;
+		if (said < 8) said++, printf("AnathemaAMFI: no policy: framebuffer connection %u refused to uid %u\n", (unsigned)type, uid);
+		return kIOReturnNotPrivileged;
+	}
+	for (anx_fb_table *t = anx_fb_tables; t; t = t->next)
+		if (t->words + 2 == vp) return ((new_client_fn)t->was)(fb, task, security, type, properties, client);
+	return kIOReturnError;
+}
+
+static bool anx_fb_guard(void *, void *, IOService *fb, IONotifier *)
+{
+	const uintptr_t **vp = (const uintptr_t **)fb;
+	for (anx_fb_table *t = anx_fb_tables; t; t = t->next) {
+		if (t->words + 2 == *vp) return true;                              // has it already
+		if (t->words[2 + ANX_FB_FUNCTIONS] == (uintptr_t)*vp) { *vp = t->words + 2; return true; }
+	}
+	union { IOReturn (IOService::*f)(task_t, void *, UInt32, OSDictionary *, IOUserClient **); uintptr_t w[2]; } u;
+	u.f = &IOService::newUserClient;
+	const size_t size = sizeof(anx_fb_table) + (2 + ANX_FB_FUNCTIONS + 1) * sizeof(uintptr_t);
+	anx_fb_table *t = (anx_fb_table *)IOMalloc(size);                  // stays: the object uses it for good
+	if (!t || !(u.w[0] & 1) || !anx_table_copy(*vp, t->words, ANX_FB_FUNCTIONS, (u.w[0] - 1) / 8, (uintptr_t)anx_fb_new_client, &t->was))
+		panic("AnathemaAMFI: no policy, and %s can't be kept from programs", fb->getName());
+	t->words[2 + ANX_FB_FUNCTIONS] = (uintptr_t)*vp;                   // whose copy it is: behind the last place a function can have
+	t->next = anx_fb_tables;
+	OSSynchronizeIO();
+	anx_fb_tables = t;
+	*vp = t->words + 2;
+	printf("AnathemaAMFI: no policy: %s gives its connections to WindowServer only\n", fb->getName());
+	return true;
+}
+
+static void anx_fb_guard_all(void)
+{
+	if (!OSCompareAndSwap(0, 1, &anx_fb_guarded)) return;
+	OSDictionary *match = IOService::serviceMatching("IOFramebuffer");
+	// those that are there before this returns, and every later one before a program can find it
+	if (!match || !IOService::addMatchingNotification(gIOFirstPublishNotification, match, anx_fb_guard, nullptr))
+		panic("AnathemaAMFI: no policy, and framebuffers can't be kept from programs");
+	match->release();
+}
+
+static void anx_policy_late(void *, wait_result_t)
+{
+	IOSleep(ANX_POLICY_MS);
+	if (!anx_policy_in) anx_fb_guard_all();
+}
+
+// before policy.c asks for the registration
+extern "C" void anx_screen_expect_policy(void)
+{
+	thread_t t;
+	if (kernel_thread_start(anx_policy_late, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+	else anx_fb_guard_all();
+}
+
+// what came of it: 0, or the error
+extern "C" void anx_screen_policy(int error)
+{
+	if (error) anx_fb_guard_all();
+	else anx_policy_in = 1;
 }

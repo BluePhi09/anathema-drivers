@@ -495,11 +495,14 @@ extern kern_return_t kernel_thread_start(void (*fn)(void *, int), void *arg, thr
 extern void thread_deallocate(thread_t t);
 
 extern void anx_qtn_register(void);
+extern void anx_screen_expect_policy(void), anx_screen_policy(int error); /* screen.cpp: it has another way to refuse if this fails */
 
 static void anx_register_thread(void *arg, int wr) {
     int e = mac_policy_register(&anx_conf, &anx_handle, 0);
     printf("AnathemaAMFI: dyld policy and trust cache \"AMFI\" %s (%d): relaxes the deny-all a missing AMFI gives\n",
            e ? "not registered" : "registered", e);
+    /* before launchd is let go on (anx_qtn_register) */
+    anx_screen_policy(e);
     /* quarantine.c's policy, on this thread for the same reason */
     anx_qtn_register();
 }
@@ -568,7 +571,9 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_odd);
+    anx_screen_expect_policy();
     kern_return_t kr = kernel_thread_start(anx_register_thread, 0, &t);
     if (kr == KERN_SUCCESS) thread_deallocate(t);
+    else anx_screen_policy(kr);
     return kr;
 }

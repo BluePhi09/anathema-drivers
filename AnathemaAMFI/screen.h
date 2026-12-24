@@ -11,6 +11,10 @@
 
 enum { ANX_FB_SERVER = 0, ANX_FB_SHARED = 1, ANX_FB_POINTER = 100 };   /* kIOFBServerConnectType, kIOFBSharedConnectType, kIOFBCursorMemory */
 
+/* IOUserClient::clientMemoryForType's place in 27.3's function table, counted from the first function. screen.cpp guards nothing if the headers it is built with say another one (then the
+ * shared connection is refused), and the collection isn't linked if Apple's table does (crates/anathema-core/src/kc.rs, whose number a test compares with this line). */
+#define ANX_SHARED_MAP_SLOT 292
+
 static inline int anx_screen_owner(unsigned int uid) { return uid == 0 || uid == 88; }
 
 /* may this account open a framebuffer's connection of this type? */
@@ -18,6 +22,9 @@ static inline int anx_screen_may_open(unsigned int type, unsigned int uid) { ret
 
 /* may this account map this memory through the shared connection? */
 static inline int anx_screen_may_map(unsigned int memory, unsigned int uid) { return memory == ANX_FB_POINTER || anx_screen_owner(uid); }
+
+/* the same while the security policy that asks for the two above isn't in: a program gets neither connection, as nothing would look at what it maps */
+static inline int anx_screen_may_open_unguarded(unsigned int type, unsigned int uid) { return type > ANX_FB_SHARED || anx_screen_owner(uid); }
 
 /* A copy of a class's function table (two words in front, then the functions up to a 0, as kexts have them) with one function replaced; the old one goes to *was.
  * Entries copied, or 0: no room, or the table ends before the slot. */

@@ -22,6 +22,11 @@ int main(void)
             if (anx_screen_may_map(memory, who[i].uid) != (who[i].all || memory == 100)) bad++, printf("FAIL memory %u uid %u\n", memory, who[i].uid);
         }
 
+    /* without the policy: neither connection, but for the owner */
+    for (unsigned i = 0; i < sizeof who / sizeof *who; i++)
+        for (unsigned t = 0; t < 5; t++)
+            if (anx_screen_may_open_unguarded(t, who[i].uid) != (who[i].all || t > 1)) bad++, printf("FAIL without the policy: type %u uid %u\n", t, who[i].uid);
+
     uintptr_t cls[2 + 6] = {7, 8, 11, 12, 13, 14, 0, 99}, to[2 + 8], was = 0;      /* four functions, the end, the next class */
     memset(to, 0x55, sizeof to);
     if (anx_table_copy(cls + 2, to, 7, 2, 77, &was) != 4 || was != 13) bad++, puts("FAIL table: size or old function");

@@ -51,7 +51,10 @@ const unsigned int anx_apple_roots_len;
 const struct anx_tc_room anx_tc_room;
 int anx_rules_platform_mark;
 int anx_amfi_take_over(void) { return 0; }
-void anx_qtn_register(void) {}
+static int screen_told, screen_error, told_first, expected_first, policy_error, thread_error;
+void anx_qtn_register(void) { told_first = screen_told; }
+void anx_screen_expect_policy(void) { expected_first = !screen_told; }
+void anx_screen_policy(int e) { screen_told++, screen_error = e; }
 int copyin(const user_addr_t u, void *k, size_t n) { (void)u, (void)k, (void)n; return EFAULT; }
 int copyout(const void *k, user_addr_t u, size_t n) { (void)u, (void)k, (void)n; return EFAULT; }
 int proc_issetugid(struct proc *p) { (void)p; return 0; }
@@ -60,8 +63,8 @@ int csproc_get_platform_binary(struct proc *p) { (void)p; return 0; }
 int proc_pid(struct proc *p) { (void)p; return 0; }
 void proc_name(int pid, char *b, int n) { (void)pid; if (n) b[0] = 0; }
 boolean_t PE_parse_boot_argn(const char *a, void *p, int n) { (void)a, (void)p, (void)n; return 0; }
-int mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *x) { (void)c, (void)h, (void)x; return 0; }
-kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *o) { (void)f, (void)a, (void)o; return KERN_SUCCESS; }
+int mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *x) { (void)c, (void)h, (void)x; return policy_error; }
+kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *o) { (void)o; if (!thread_error) f(a, 0); return thread_error; }
 void thread_deallocate(thread_t t) { (void)t; }
 
 static int fails;
@@ -110,11 +113,22 @@ static void hook(const char *dir, const char *cases, const char *name, int want,
     free((void *)b.sb);
 }
 
+/* the screen's guard hears what came of the registration, before launchd is let go on, and that it is on its way */
+static void screen_hears(const char *what, int thread, int policy, int want) {
+    screen_told = told_first = expected_first = 0, screen_error = -1, thread_error = thread, policy_error = policy;
+    anx_amfi_register();
+    CHECK(expected_first && screen_told == 1 && screen_error == want && told_first == !thread, "%s: told %d times, error %d", what, screen_told, screen_error);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     size_t n;
     uint8_t *r = slurp(dir, "roots.der", &n);
     char *cases;
+    screen_hears("registered", 0, 0, 0);
+    screen_hears("the name is taken", 0, EEXIST, EEXIST);
+    screen_hears("no thread", 5, 0, 5);
+    anx_roots.count = 0;
     if (anx_roots_load(&anx_roots, r, (int)n) != 1) return 2;
     cases = (char *)slurp(dir, "cases.txt", &n);
     hook(dir, cases, "devid_ok", 0, 6, 0);
