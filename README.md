@@ -1,3 +1,10 @@
+# A new kext
+
+Add it to [kexts.json](../../../crates/anathema-core/data/kexts.json), which says whether an installation gets it; the
+core's tests fail until it is there. `always` means: linked into every collection, starts only for its own hardware and
+does nothing on any other PC. If it drives a network card, `compat.json` needs the card's ids too (a test compares them).
+`build-all.sh OUTDIR` builds every kext an installation gets, for a bundle.
+
 # AnathemaAccel: a software GPU for QEMU's VGA framebuffer
 
 27's WindowServer presents only through IOPresentment, which needs an accelerator and an AGDC service for the
