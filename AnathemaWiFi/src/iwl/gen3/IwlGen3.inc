@@ -71,7 +71,9 @@ void IwlBackend::gen3PutTxCmd(uint8_t *at, const iwl_tx_cmd_gen2 &g2)
 
 /* ---- boot ------------------------------------------------------------------------------------------------ */
 
-/* one 4 KiB-aligned DMA block per firmware section, kept for the life of the backend (each powerOn uses them again) */
+/* one 4 KiB-aligned DMA block per firmware section, kept for the life of the backend and filled anew at every start: the
+ * paging sections are the firmware's own memory, it writes to them. A real AX201 started once and never again on what
+ * the first run had left there (SW_ERR before ALIVE) */
 bool IwlBackend::allocFwSections()
 {
 	for (unsigned i = nFwSec; i < fw.n_rt; i++) {
@@ -79,9 +81,10 @@ bool IwlBackend::allocFwSections()
 			LOG("cannot allocate %u bytes for firmware section %u", fw.rt[i].len, i);
 			return false;
 		}
-		memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
 		nFwSec++;
 	}
+	for (unsigned i = 0; i < nFwSec; i++)
+		memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
 	return true;
 }
 
@@ -173,14 +176,13 @@ int IwlBackend::gen3LoadPnvm()
 		return kWiFiOK;
 	}
 	if (pnvmName[0] && !pnvmBuf.va && !pnvmSeg[0].va) {
-		const anx_iwl_fw_image *img = nullptr;
-		for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-			if (!strcmp(anx_iwl_fw_images[i].name, pnvmName))
-				img = &anx_iwl_fw_images[i];
+		const uint8_t *img = nullptr;
+		size_t imgLen = 0;
+		iwlFile(pnvmName, &img, &imgLen);
 		iwl_pnvm *p = img ? (iwl_pnvm *)IOMalloc(sizeof(iwl_pnvm)) : nullptr;
 		if (!img)
-			LOG("PNVM: %s is not in this build: the firmware goes on without it", pnvmName);
-		int r = p ? iwl_pnvm_find(img->data, img->len, skuId, (uint16_t)IWL_HW_REV_TYPE(hwRev),
+			LOG("PNVM: no %s: the firmware goes on without it", pnvmName);
+		int r = p ? iwl_pnvm_find(img, imgLen, skuId, (uint16_t)IWL_HW_REV_TYPE(hwRev),
 		    (uint16_t)IWL_HW_RFID_TYPE(rfId), p) : IWL_PNVM_NONE;
 		if (p && r != IWL_PNVM_OK)
 			LOG("PNVM: no section in %s for SKU 0x%x 0x%x 0x%x (%d)", pnvmName, skuId[0], skuId[1], skuId[2], r);

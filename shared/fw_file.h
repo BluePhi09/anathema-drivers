@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * fw_file: firmware as files in the installed system instead of megabytes in every kernel collection.
+ *
+ * A driver asks anx_fw_need() for every file its card wants, before it touches the card. If one is not in memory, the
+ * driver's start() gives up as it does without firmware, and calls anxFwAwait(). A thread then waits for the files
+ * (the Data volume comes later than the drivers, and the companion app may fetch them days later), checks size and
+ * SHA-256 against the table the kext was built with, keeps them in memory for good and has the card matched again: the
+ * next start() finds them. So nothing in a driver waits, and no lock is held while a disk is read.
+ * While files are missing, the card's IOPCIDevice has the property AnathemaFirmwareMissing with their names.
+ */
+#ifndef ANX_FW_FILE_H
+#define ANX_FW_FILE_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct anx_fw_pin {
+	const char *name;
+	uint32_t size;
+	uint8_t sha256[32];
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* fw_pins.py makes both */
+extern const char anx_fw_dir[];
+extern const struct anx_fw_pin anx_fw_pins[];
+
+/* the file's place in the table, -1: no such file */
+int anx_fw_pin_index(const char *name);
+/* 0 or why these bytes are not the file: 1 size, 2 hash */
+int anx_fw_check(int pin, const uint8_t *data, size_t len);
+void anx_fw_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+
+/* a file already in memory, which stays there unchanged as long as the kext does; false: not there */
+bool anx_fw_get(const char *name, const uint8_t **data, size_t *len);
+/* true: all of them are in memory. false: the missing ones are noted for anxFwAwait() */
+bool anx_fw_need(const char *const *names, unsigned count);
+#ifdef __cplusplus
+}
+#ifdef KERNEL
+class IOService;
+/* after a start() that failed: if anx_fw_need() found files missing, wait for them and register `nub` again. One card
+ * per kext; true: somebody waits */
+bool anxFwAwait(IOService *nub, const char *driver);
+#endif
+#endif
+#endif

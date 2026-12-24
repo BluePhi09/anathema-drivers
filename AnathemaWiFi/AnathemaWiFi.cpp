@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 #include "include/wifi_backend.h"
 #include "src/wpa/wpa.h"
+#include "../shared/fw_file.h"
 #include <sys/random.h>
 
 extern "C" {
@@ -173,7 +174,7 @@ private:
 	uint8_t txBuf[2048];
 	/* the networks seen (every scan result and beacon the backend reports), for net.anxwifi.scan */
 	struct Seen { WiFiScanResult r; uint64_t at; bool valid; uint8_t rsn[2 + 255]; uint16_t rsnLen; };
-	static constexpr int kMaxSeen = 32;
+	static constexpr int kMaxSeen = 128;
 	Seen seen[kMaxSeen] = {};
 	IOLock *seenLock = nullptr;
 	uint32_t scansDone = 0;
@@ -281,7 +282,7 @@ bool AnathemaWiFi::start(IOService *provider)
 			int es = 0;
 			extSup = PE_parse_boot_argn("anxwifi_extsup", &es, sizeof es) && es;
 			setupExtSup();
-			LOG("will join \"%s\" (%s%s)", ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
+			LOG("will join the network of the boot-arg (%s%s)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
 			    (joinParams.flags & kJoinExternalSupplicant) ? ", external supplicant" : "");
 		} else {
 			LOG("no anxwifi_ssid boot-arg: not joining any network");
@@ -344,6 +345,7 @@ fail:
 	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
 	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
+	anxFwAwait(provider, "AnathemaWiFi");   /* if only its firmware was missing, the card is matched again with it */
 	return false;
 }
 
@@ -453,7 +455,7 @@ void AnathemaWiFi::linkChanged(uint32_t state, int reason)
 		linkUp = true;
 		joining = false;
 		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 54000000);
-		LOG("en link up: \"%.*s\" channel %u, %d dBm", li.ssidLen, (const char *)li.ssid, li.channel, li.rssi);
+		LOG("en link up: channel %u, %d dBm", li.channel, li.rssi);
 		if (queue)
 			queue->service(IOBasicOutputQueue::kServiceAsync);
 	} else if (state == kLinkKeying && (joinParams.flags & kJoinExternalSupplicant)) {
@@ -812,7 +814,7 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	setupExtSup();
 	haveJoin = true;
 	joinAttempts = 0;
-	LOG("will join \"%s\" (%s, sysctl)", joinParams.ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	/* join now; if the backend is busy, the join timer retries */
 	joining = true;
 	clock_get_uptime(&joinStarted);

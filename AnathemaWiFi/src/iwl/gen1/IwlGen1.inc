@@ -212,12 +212,12 @@ bool IwlGen1Backend::attach()
 {
 	if (!IwlBackend::attach())
 		return false;
-	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-		if (!strcmp(anx_iwl_fw_images[i].name, fwName) &&
-		    !parseInit(anx_iwl_fw_images[i].data, anx_iwl_fw_images[i].len)) {
-			LOG("%s: no INIT image", fwName);
-			return false;
-		}
+	const uint8_t *img;
+	size_t imgLen;
+	if (!iwlFile(fwName, &img, &imgLen) || !parseInit(img, imgLen)) {
+		LOG("%s: no INIT image", fwName);
+		return false;
+	}
 	LOG("%s: INIT image of %u sections, paging %u KiB", fwName, nInitSec, pagingSize / 1024);
 	return true;
 }

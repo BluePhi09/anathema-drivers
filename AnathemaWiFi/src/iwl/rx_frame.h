@@ -25,6 +25,16 @@
 
 /* F: at least 24 bytes of an 802.11 frame (26 when it is QoS data) */
 
+/* The signal of a frame from what the two antennas heard, both as positive numbers of -dBm: the stronger one. 0 and 127 say
+ * that this antenna was not listening, which in a scan is often one of the two and not always the same one
+ * (iwl_mvm_get_signal_strength). -127 when neither knows */
+static inline int8_t anx_rx_rssi(uint8_t energy_a, uint8_t energy_b)
+{
+	int a = energy_a && energy_a < 127 ? energy_a : 127, b = energy_b && energy_b < 127 ? energy_b : 127;
+
+	return (int8_t)-(a < b ? a : b);
+}
+
 /* Where the firmware's two bytes of padding are when it says there are some: before the payload, so after the MAC header
  * and, in a frame it decrypted, after the 8 bytes of CCMP header */
 static inline uint32_t anx_rx_pad_at(const uint8_t *f, int decrypted)

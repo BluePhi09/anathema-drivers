@@ -46,6 +46,7 @@
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
+#include "../../../shared/fw_file.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -63,7 +64,7 @@ enum {
 	kDataQueueSize = 256,     /* TFDs in the data queue */
 	kWritePtrMod = 256,       /* where the device's TX write pointers wrap (22000 family) */
 	kTxBufSize = 2048,        /* per data slot: command header, TX command, MAC header, payload */
-	kMaxScan = 32,            /* scan results kept */
+	kMaxScan = 128,           /* scan results kept; a flat among neighbours has more than 50 access points */
 	kStaId = 0,               /* the AP station */
 	kMacId = 0, kPhyId = 0,
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
@@ -405,6 +406,8 @@ public:
 	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
+	void watchErrors();
+	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
 	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
 	void fwFailed(const char *what);
 	void dropDevice(int reason);
@@ -696,6 +699,18 @@ void IwlBackend::freeDma(DmaBlock &b)
 
 /* ---- attach: map, interrupts, threads ------------------------------------------------------------------- */
 
+/* a firmware file: embedded in this build, or read from the disk (shared/fw_file.h) */
+static bool iwlFile(const char *name, const uint8_t **data, size_t *len)
+{
+	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
+		if (!strcmp(anx_iwl_fw_images[i].name, name)) {
+			*data = anx_iwl_fw_images[i].data;
+			*len = anx_iwl_fw_images[i].len;
+			return true;
+		}
+	return anx_fw_get(name, data, len);
+}
+
 bool IwlBackend::attach()
 {
 	cmdLock = IOLockAlloc();
@@ -725,23 +740,26 @@ bool IwlBackend::attach()
 		    IWL_HW_REV_STEP(hwRev), IWL_HW_RFID_TYPE(rfId));
 		return false;
 	}
-	const anx_iwl_fw_image *img = nullptr;
-	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-		if (!strcmp(anx_iwl_fw_images[i].name, fwName))
-			img = &anx_iwl_fw_images[i];
-	if (!img) {
-		LOG("%s needs %s, which is not in this build (%u firmware files embedded)", chipName, fwName,
-		    anx_iwl_fw_count);
+	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
+		pnvmName[0] = 0;
+	const uint8_t *img;
+	size_t imgLen;
+	/* a build with firmware in it may have been given one file only: there the platform NVM is asked for, not required */
+	if (!iwlFile(fwName, &img, &imgLen) || (!anx_iwl_fw_count && pnvmName[0] && !iwlFile(pnvmName, &img, &imgLen))) {
+		/* both at once, so that the card starts once, with everything it wants */
+		const char *need[] = { fwName, pnvmName };
+		anx_fw_need(need, pnvmName[0] ? 2 : 1);
+		LOG("%s needs %s%s%s, not in this build (%u firmware files embedded) and not read from the disk yet", chipName,
+		    fwName, pnvmName[0] ? " and " : "", pnvmName, anx_iwl_fw_count);
 		return false;
 	}
-	int r = iwl_fw_parse(img->data, img->len, &fw);
+	iwlFile(fwName, &img, &imgLen);
+	int r = iwl_fw_parse(img, imgLen, &fw);
 	if (r != IWL_FW_OK || fw.n_rt == 0) {
 		LOG("firmware %s: parse error %d", fwName, r);
 		return false;
 	}
 	fwParsed = true;
-	if (!gen3 || !iwl_pnvm_file_name(dev, hwRev, rfId, pnvmName, sizeof pnvmName))
-		pnvmName[0] = 0;
 	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)%s%s", fwName, fw.name, fw.n_rt,
 	    fw.n_lmac, fw.n_umac, fw.n_paging, pnvmName[0] ? ", platform NVM " : "", pnvmName);
 
@@ -849,8 +867,7 @@ bool IwlBackend::transInit()
 	}
 	fwDead = false;
 	confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_FH_ERR, MSIX_HW_INT_CAUSES_REG_ALIVE |
-	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_SW_ERR |
-	    MSIX_HW_INT_CAUSES_REG_HW_ERR | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
+	    MSIX_HW_INT_CAUSES_REG_CT_KILL | MSIX_HW_INT_CAUSES_REG_RF_KILL | (gen3 ? MSIX_HW_INT_CAUSES_REG_RESET_DONE : 0));
 	readMac();
 	if (radioOff()) {
 		/* loading firmware into a card whose radio is off leads nowhere (iwx_run_init_mvm_ucode refuses too) */
@@ -881,7 +898,8 @@ bool IwlBackend::transInit()
 }
 
 /* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
- * A reset clears the table and the masks */
+ * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
+ * ever left over on the real card so far (it would be logged) */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
@@ -889,8 +907,22 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	for (int i = 0; i < 48; i++)
 		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
+	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
+	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
+		LOG("causes from before the reset: hw 0x%08x, fh 0x%08x", hw, fh);
+	wr(CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_FH_ERR);
+	wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	hwErrOn = hwOn & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
 	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
 	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
+}
+
+/* the firmware is ALIVE: from now on its errors are its own. iwlwifi, too, unmasks only ALIVE while it loads
+ * (iwl_enable_fw_load_int_ctx_info) and the rest after it */
+void IwlBackend::watchErrors()
+{
+	hwErrOn = MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	wr(CSR_MSIX_HW_INT_MASK_AD, rd(CSR_MSIX_HW_INT_MASK_AD) & ~hwErrOn);
 }
 
 /* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
@@ -926,16 +958,8 @@ bool IwlBackend::loadFirmware()
 	ci->cmd_queue_addr = cmdTfd.pa;
 	ci->cmd_queue_size = 2;   /* TFD_QUEUE_CB_SIZE(32) = log2(32) - 3 */
 
-	if (nFwSec == 0) {
-		for (unsigned i = 0; i < fw.n_rt; i++) {
-			if (!allocDma(fwSec[i], fw.rt[i].len)) {
-				LOG("cannot allocate %u bytes for firmware section %u", fw.rt[i].len, i);
-				return false;
-			}
-			memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
-			nFwSec++;
-		}
-	}
+	if (!allocFwSections())
+		return false;
 	unsigned s = 0;
 	for (unsigned i = 0; i < fw.n_lmac; i++) ci->lmac_img[i] = fwSec[s++].pa;
 	for (unsigned i = 0; i < fw.n_umac; i++) ci->umac_img[i] = fwSec[s++].pa;
@@ -1042,7 +1066,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
 		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
-	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
+	if ((hw & hwErrOn) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
 		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
 		fwDead = true;
 		post(EV_FW_ERROR);
@@ -1322,7 +1346,8 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 		return;
 	uint16_t mpduLen = le16(p + RX_MPDU_LEN_OFF);
 	uint32_t status = le32(p + RX_MPDU_STATUS_OFF);
-	int8_t rssi = -(int8_t)p[gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF];
+	const uint8_t *energy = p + (gen3 ? RX_MPDU_V3_ENERGY_A_OFF : RX_MPDU_ENERGY_A_OFF);
+	int8_t rssi = anx_rx_rssi(energy[0], energy[1]);
 	uint8_t chan = p[gen3 ? RX_MPDU_V3_CHANNEL_OFF : RX_MPDU_CHANNEL_OFF];
 	rxGp2 = le32(p + (gen3 ? RX_MPDU_V3_GP2_OFF : RX_MPDU_GP2_OFF));
 	const uint8_t *f = p + descLen;
@@ -1468,8 +1493,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		IOLockUnlock(evLock);
 	} else if (sub == 0xc0 || sub == 0xa0) {           /* deauthentication, disassociation */
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	} else if (sub == 0xd0 && len >= 26 + 5 && f[24] == 0 && f[25] == 4) {  /* spectrum management: channel switch */
 		anx_bss_params p;
@@ -1782,6 +1806,7 @@ int IwlBackend::fwInit()
 		    rd(CSR_MSIX_HW_INT_CAUSES_AD));
 		return kWiFiErrIO;
 	}
+	watchErrors();
 	if (gen3 && gen3LoadPnvm() != kWiFiOK)
 		return kWiFiErrIO;
 	iwl_init_extended_cfg_cmd ext = { IWL_BIT(IWL_INIT_NVM) };
@@ -2064,11 +2089,20 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	scanUid = (scanUid + 1) & 0xff;
 	s.uid = scanUid;
 	s.ooc_priority = 2;                  /* IWL_SCAN_PRIORITY_EXT_6 */
-	s.general_params.flags = IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL | IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE |
-	    (q.passive ? IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE : 0);
+	/* adaptive dwell, as iwlmvm always asks for (iwl_mvm_scan_umac_dwell_v11): the firmware stays longer on a channel
+	 * where it hears access points, up to so many TU more in the whole scan. A real AX201 missed a third of them without */
+	s.general_params.flags = IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL | IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL |
+	    (q.passive ? IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE : 0) |
+	    (q.ssidLen ? IWL_UMAC_SCAN_GEN_FLAGS_V2_USE_ALL_RX_CHAINS : 0);
+	s.general_params.adwell_default_2g = 2;
+	s.general_params.adwell_default_5g = 8;
+	s.general_params.adwell_default_social_chn = 10;
+	s.general_params.adwell_max_budget = q.ssidLen ? 100 : 300;
+	s.channel_params.flags = IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
+	s.channel_params.n_aps_override[0] = 10;
+	s.channel_params.n_aps_override[1] = 2;
 	s.general_params.active_dwell[0] = s.general_params.active_dwell[1] = 10;
 	s.general_params.passive_dwell[0] = s.general_params.passive_dwell[1] = 110;
-	s.general_params.num_of_fragments[0] = s.general_params.num_of_fragments[1] = 1;
 	s.general_params.scan_start_mac_or_link_id = kMacId;
 	bool linked = linkState >= kLinkKeying;
 	if (linked) {
@@ -2081,17 +2115,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	auto addChan = [&](uint8_t ch) {
 		if (n >= SCAN_MAX_NUM_CHANS_V3 || !channelOk(ch))
 			return;                         /* (a channel this card may not use here) */
-		iwl_scan_channel_cfg_umac &c = s.channel_params.channel_config[n++];
-		c.channel_num = ch;
-		uint8_t band = ch <= 14 ? PHY_BAND_24 : PHY_BAND_5;
-		if (scanVer < 17)
-			c.band = band;          /* from v17 on this byte is the PSD limit, and the band is in the flags only */
-		/* bit 0: send the probe of direct_scan[0] here (the SSID bitmap iwlmvm puts in every channel's flags,
-		 * iwl_mvm_umac_scan_cfg_channels_v7). Without it no directed probe goes out, so a hidden network is
-		 * never found (the model checks this) */
-		c.flags = ((uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS) | (q.passive ? 0 : 1u);
-		c.iter_count = 1;
-		c.iter_interval = 0;
+		iwl_scan_set_channel(&s.channel_params.channel_config[n++], scanVer, ch, ch <= 14 ? PHY_BAND_24 : PHY_BAND_5, !q.passive);
 	};
 	if (q.nChannels) {
 		for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
@@ -2157,15 +2181,17 @@ int IwlBackend::finishScan(uint64_t scanStart)
 		sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
 		return kWiFiErrTimeout;
 	}
-	int found = 0;
-	for (int i = 0; i < kMaxScan; i++)
-		if (bss[i].valid && bss[i].seenAt >= scanStart) found++;
-	LOG("scan %u done: %d networks seen", scanUid, found);
-	for (int i = 0; i < kMaxScan; i++)
-		if (bss[i].valid && bss[i].seenAt >= scanStart)
-			LOG("  %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm sec 0x%x \"%.*s\"", bss[i].r.bssid[0],
-			    bss[i].r.bssid[1], bss[i].r.bssid[2], bss[i].r.bssid[3], bss[i].r.bssid[4], bss[i].r.bssid[5],
-			    bss[i].r.channel, bss[i].r.rssi, bss[i].r.security, bss[i].r.ssidLen, (const char *)bss[i].r.ssid);
+	/* no names or addresses here: the kernel log goes into bug reports, and these are the neighbours' */
+	int found = 0, on5 = 0, best = -128;
+	for (int i = 0; i < kMaxScan; i++) {
+		if (!bss[i].valid || bss[i].seenAt < scanStart)
+			continue;
+		found++;
+		on5 += bss[i].r.channel > 14;
+		if (bss[i].r.rssi > best)
+			best = bss[i].r.rssi;
+	}
+	LOG("scan %u done: %d networks seen, %d of them on 5 GHz, strongest %d dBm", scanUid, found, on5, best);
 	return kWiFiOK;
 }
 
@@ -2624,7 +2650,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
 	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
@@ -2661,8 +2687,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
+	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	setLink(kLinkAssociating, 0);
 
@@ -3128,8 +3153,7 @@ void IwlBackend::ctlLoop()
 		/* no beacon from our AP for a while (the AP is gone or out of range): drop the link so the front end
 		 * rejoins (or the IO80211 side roams) instead of sending into the void */
 		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from %02x:%02x:%02x:%02x:%02x:%02x for %llu ms: link lost", cur.r.bssid[0], cur.r.bssid[1],
-			    cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], nowMs() - lastBeaconMs);
+			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
