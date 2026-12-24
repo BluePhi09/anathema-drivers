@@ -7,7 +7,7 @@
 MALLOC_DEFINE(M_DEVBUF, "devbuf", "device driver memory");
 MALLOC_DEFINE(M_TEMP, "temp", "misc temporary data buffers");
 
-#define HASH 4096
+#define HASH 65536	/* two blocks for each page allocation: a GPU with gigabytes in small pieces has millions */
 
 struct blk {
 	struct blk *next;

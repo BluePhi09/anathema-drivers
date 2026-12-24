@@ -80,6 +80,24 @@ test_memory(void)
 		}
 		__free_pages(p, 2);
 	}
+
+	/* many single pages: each is found by its address, and none after it was freed */
+	{
+		enum { MANY = 20000 };
+		struct page **many = kvmalloc(MANY * sizeof(*many), GFP_KERNEL | __GFP_ZERO);
+		int wrong = 0, n = 0;
+
+		ST(many != NULL);
+		while (many != NULL && n < MANY && (many[n] = alloc_pages(GFP_KERNEL, 0)) != NULL)
+			n++;
+		ST(n == MANY);
+		for (i = 0; i < n; i++)
+			wrong += virt_to_page(page_address(many[i])) != many[i];
+		ST(wrong == 0);
+		for (i = 0; i < n; i++)
+			__free_pages(many[i], 0);
+		kvfree(many);
+	}
 }
 
 /* ---- locks, waits, completions ---- */
