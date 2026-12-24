@@ -69,7 +69,11 @@ static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { retu
 // Metal device, and nothing in user space turns them off: the screen stays dark. So the first pipe client is the
 // kernel's cue to look for the layer (the root volume is mounted by then, at start it is not), and without it Metal and
 // pipes go off as on a CPU Vulkan device, before WindowServer holds a pipe (no restart needed).
-#define kAnaMetalLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal"
+// The file's name is part of the agreement between bundle and kext (metal_switch.h): it was AnathemaMetal in the layers that took
+// Vulkan drivers from anywhere and could not turn the pipes off. A kext and a bundle from the two sides of that change don't
+// find each other, so an update that brings only one of them ends in software drawing and not in a black screen.
+#define kAnaMetalLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetalGate"
+#define kAnaMetalOldLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal"
 // whether this user client open is the one to look for the layer at: a pipe client where our pipes are on (not the
 // legacy pipes of std VGA or IONDRV, which CoreDisplay does not use), once per accelerator
 static inline bool anaPipeOpenLooksForLayer(uint32_t type, bool pipesOnNow, bool lookedAlready)
