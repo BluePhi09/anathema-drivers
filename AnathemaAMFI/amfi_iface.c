@@ -23,6 +23,7 @@
 #include "amfi_rules.h"
 
 extern const void *amfi;
+extern void anx_qtn_find_mailbox(const void *loader_table); /* quarantine.c */
 
 #define SLOTS 256
 #define SLOT_ADJUST_CONTEXT 0x1a8
@@ -71,6 +72,7 @@ int anx_amfi_take_over(void)
 		printf("AnathemaAMFI: the kernel has no AMFI interface table: not taken over\n");
 		return 1;
 	}
+	anx_qtn_find_mailbox(old);
 	for (int i = 0; i < SLOTS; i++)
 		anx_iface[i] = old[i];
 	anx_iface[SLOT_ADJUST_CONTEXT / 8] = (uint64_t)anx_adjust_context;

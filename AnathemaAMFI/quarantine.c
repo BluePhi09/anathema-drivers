@@ -10,8 +10,10 @@
  * Monitoring, Screen Recording or Automation, even with a TCC.db row. An error answer (tried: ENOPOLICY) is no
  * better: tccd fails the chain the same way.
  *
- * This registers the policy first (kexts start long before launchd, when xcp3's registration runs and now gets
- * EEXIST) with an ops table whose only hook is the policy syscall. Call 182 gets the kernel's own audit token of
+ * This registers the policy first, so that xcp3's registration, right before launchd, gets EEXIST. Being first takes
+ * more than starting early: mac_policy_register waits until no thread is inside a hook, on some starts until the root
+ * disk is there, and once xcp3 had the name first, every TCC request was denied until the next start. So xcp3 waits
+ * for anx_qtn_done below (the loader's mailbox). Call 182 gets the kernel's own audit token of
  * the process named by its pid and pidversion, the token a mach message from that process carries, and only while
  * that process lives (ESRCH for a gone or reused pid). Every other call keeps the answer it had: 0, nothing written.
  *
@@ -153,6 +155,30 @@ static struct anx_policy_conf anx_qtn_conf = { "Quarantine", "Anathema Quarantin
                                                anx_qtn_ops, 0, 0, 0, 0, 0 };
 static unsigned int anx_qtn_handle;
 
+/* the loader's mailbox (crates/anathema-xboot patches.rs, write_qtn_mailbox): how many ms xcp3 lets launchd wait for
+ * the policies, counted down there; 0 from here = they are in. The loader names it at the end of its AMFI interface
+ * table's page; an older loader has zeros there */
+#define ANX_NOTE_OFF 0xff0
+static int32_t *anx_qtn_mailbox;
+
+void anx_qtn_find_mailbox(const void *loader_table) {
+    const char *note = (const char *)loader_table + ANX_NOTE_OFF;
+    anx_qtn_mailbox = 0;
+    if (!memcmp(note, "ANXQTNMB", 8)) __builtin_memcpy(&anx_qtn_mailbox, note + 8, sizeof anx_qtn_mailbox);
+}
+
+/* after both registrations, whatever they returned: nothing more will come. The loader looks for the first text
+ * (QTN_SIGNAL_TEXT) in the collection and lets nothing wait without it */
+static void anx_qtn_done(void) {
+    if (!anx_qtn_mailbox) return;
+    int32_t left = __atomic_exchange_n(anx_qtn_mailbox, 0, __ATOMIC_ACQ_REL);
+    if (left >= 0)
+        printf("AnathemaAMFI: launchd may start: policies are in (it could still wait %d ms)\n", left);
+    else
+        printf("AnathemaAMFI: launchd did not wait for the policies (anx_qtn_wait): if \"Quarantine\" was not registered, "
+               "every permission question is refused until the next start\n");
+}
+
 /* runs on policy.c's registration thread, for the same reason as the AMFI policy */
 void anx_qtn_register(void) {
     anx_qtn_offsets(ANX_SET_RPID_CODE);
@@ -160,4 +186,5 @@ void anx_qtn_register(void) {
     int e = mac_policy_register(&anx_qtn_conf, &anx_qtn_handle, 0);
     printf("AnathemaAMFI: policy \"Quarantine\" %s (%d): answers its audit token lookup (call %d)\n",
            e ? "not registered" : "registered", e, QTN_SYSCALL_AUDIT_TOKEN);
+    anx_qtn_done();
 }

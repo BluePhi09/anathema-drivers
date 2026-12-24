@@ -56,7 +56,12 @@ kern_return_t t_task_info(task_t t, int flavor, void *out, unsigned int *n) {
     memcpy(out, ((struct proc *)t)->token, 32);
     return KERN_SUCCESS;
 }
-int t_mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *xd) { registered = c; return 0; }
+static int32_t *watch, box_at_register;
+int t_mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *xd) {
+    if (watch) box_at_register = *watch;
+    registered = c;
+    return 0;
+}
 
 static int call(int nr, uint64_t pid, uint64_t pidversion, uint32_t *out) {
     struct qtn_token_req r = { pid, pidversion, (user_addr_t)out };
@@ -119,6 +124,26 @@ int main(void) {
     /* offsets not found: refuse */
     anx_rpid_off = 0;
     assert(call(182, 400, 800, out) == ESRCH);
+
+    /* the loader's mailbox: found by its magic, set to 0 once, after the registration; an older loader has none */
+    static _Alignas(8) unsigned char page[0x1000];
+    int32_t box = 29000, *at = &box;
+    anx_qtn_find_mailbox(page);
+    assert(!anx_qtn_mailbox);
+    anx_qtn_register();
+    assert(box == 29000);
+    memcpy(page + 0xff0, "ANXQTNMB", 8);
+    memcpy(page + 0xff8, &at, 8);
+    anx_qtn_find_mailbox(page);
+    assert(box == 29000);
+    box_at_register = -1;
+    watch = &box;
+    anx_qtn_register();
+    assert(box_at_register == 29000 && box == 0); /* not before the policy is in */
+    box = -10; /* nobody waited any longer */
+    anx_qtn_register();
+    assert(box == 0);
+    watch = 0;
 
     assert(refs == 0); /* every proc_find has its proc_rele */
     printf("ok\n");
