@@ -603,16 +603,36 @@ void AnxWiFiController::onScanResult(const WiFiScanResult &r, const uint8_t *ies
 	memcpy(b->ies, ies, iesLen);
 	if (!scanActive || !iface)
 		return;
+	scanPlan.result(r.ssid, r.ssidLen);
 	static uint8_t buf[sizeof(BeaconMetaData) + 0x800];   /* work loop only */
 	fillBeaconMeta((BeaconMetaData *)buf, r, iesLen);
 	memcpy(buf + sizeof(BeaconMetaData), ies, iesLen);
 	iface->post(kEvScanResult, buf, sizeof(BeaconMetaData) + iesLen);
 }
 
+static uint64_t uptimeMs()
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000;
+}
+
 void AnxWiFiController::onScanDone(int status)
 {
 	if (!scanActive)
 		return;   /* e.g. the backend's own scan inside a join */
+	const uint8_t *name;
+	uint8_t l = status ? 0 : scanPlan.following(uptimeMs(), &name);
+	if (l) {
+		bzero(scanReq.ssid, sizeof scanReq.ssid);
+		memcpy(scanReq.ssid, name, l);
+		scanReq.ssidLen = l;
+		int r = be->startScan(scanReq);
+		ALOG("scan goes on for a name of %u bytes -> %d", l, r);
+		if (!r)
+			return;
+		/* what was heard so far is an answer too */
+	}
 	scanActive = false;
 	uint32_t st = status ? (uint32_t)kAnxAborted : 0;
 	ALOG("scan done (%d)", status);
@@ -929,8 +949,11 @@ IOReturn AnxWiFiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
 	static bool seen; if (!seen) { seen = true; ALOG("request get 12 CARD_CAPABILITIES (first)"); }
 	bzero(d, sizeof *d);
 	d->version = 1;
-	/* 02 §3.3: WEP, AES, AES-CCM, PM, WPA2, WPA, WME, TSN, (dual band), scan-done event, HE */
-	static const int bits[] = { 0, 2, 3, 6, 14, 15, 17, 21, 46, 143 };
+	/* 02 §3.3: WEP, AES, AES-CCM, PM, WPA2, WPA, WME, TSN, (dual band), scan-done event, HE.
+	 * 73: one scan for a list of names (AnxScanPlan). Found by trying: without it Apple80211 refuses every such scan
+	 * with -3903 and never asks us. Auto-join scans that way for the known networks, so after the access point had
+	 * been away macOS came back late or not at all. */
+	static const int bits[] = { 0, 2, 3, 6, 14, 15, 17, 21, 46, 73, 143 };
 	for (int b : bits)
 		d->caps[b / 8] |= (uint8_t)(1 << (b % 8));
 	if (caps.bands & (1 << kWiFiBand5GHz))
@@ -1138,17 +1161,8 @@ IOReturn AnxWiFiController::reqScan(const uint8_t *d)
 		return kAnxNotReady;
 	if (scanActive)
 		return kAnxBusy;
-	WiFiScanRequest q;
+	WiFiScanRequest &q = scanReq;
 	bzero(&q, sizeof q);
-	uint32_t nssid = *(const uint32_t *)(d + kSR_SSIDCount);
-	uint32_t slen = *(const uint32_t *)(d + kSR_SSIDLen);
-	if (nssid == 1) {
-		uint32_t l = *(const uint32_t *)(d + kSR_SSIDList + 4);
-		if (l && l <= 32) { memcpy(q.ssid, d + kSR_SSIDList + 8, l); q.ssidLen = (uint8_t)l; }
-	} else if (nssid == 0 && slen && slen <= 32) {
-		memcpy(q.ssid, d + kSR_SSID, slen);
-		q.ssidLen = (uint8_t)slen;
-	}
 	uint32_t nch = *(const uint32_t *)(d + kSR_ChanCount);
 	if (nch && nch <= kWiFiMaxScanChannels) {
 		const apple80211_channel *c = (const apple80211_channel *)(d + kSR_Channels);
@@ -1157,9 +1171,14 @@ IOReturn AnxWiFiController::reqScan(const uint8_t *d)
 		q.nChannels = (uint8_t)nch;
 	}
 	q.passive = *(const uint32_t *)(d + kSR_ScanType) == 2;
+	const uint8_t *name;
+	q.ssidLen = scanPlan.begin(d + kSR_SSID, *(const uint32_t *)(d + kSR_SSIDLen), d + kSR_SSIDList,
+	    *(const uint32_t *)(d + kSR_SSIDCount), q.passive, uptimeMs(), &name);
+	if (q.ssidLen)
+		memcpy(q.ssid, name, q.ssidLen);
 	int r = be->startScan(q);
-	ALOG("WCL scan: %u channels (%u %u %u ...), name %u bytes, type %u -> %d", nch, q.channels[0], q.channels[1],
-	    q.channels[2], q.ssidLen, *(const uint32_t *)(d + kSR_ScanType), r);
+	ALOG("WCL scan: %u channels (%u %u %u ...), name %u bytes, %u names, type %u -> %d", nch, q.channels[0],
+	    q.channels[1], q.channels[2], q.ssidLen, scanPlan.n, *(const uint32_t *)(d + kSR_ScanType), r);
 	if (r == kWiFiErrBusy)
 		return kAnxBusy;
 	if (r)
