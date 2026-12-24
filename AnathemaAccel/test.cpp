@@ -54,7 +54,7 @@ int main()
 	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
 	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
-	for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "iconservicesagent"}) {
+	for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
 		assert(anaProcessorDevice(false, false, app, false));
 		assert(!anaProcessorDevice(true, false, app, true) && !anaProcessorDevice(false, true, app, true));
 	}
