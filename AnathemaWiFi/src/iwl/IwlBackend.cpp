@@ -30,6 +30,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+/* RootDomain.h uses these three, and 27's public headers define them nowhere */
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+typedef uint64_t IOPMDriverAssertionID;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -108,6 +114,7 @@ enum : uint32_t {
 	EV_CT_KILL = 1u << 14,    /* critical temperature */
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
+	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -214,6 +221,10 @@ public:
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
 	volatile bool quitting = false;
+	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
+	bool slept = false;                   /* ... and the front end wants it back afterwards */
+	IONotifier *sleepWake = nullptr;
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
@@ -782,14 +793,49 @@ bool IwlBackend::attach()
 
 	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and wake: the card will not work after a sleep");
 	LOG("%s (8086:%04x/%04x, %s) hw_rev 0x%08x rf_id 0x%08x, BAR0 %llu KiB, interrupt %s", chipName, dev->device,
 	    subdev, dev->integrated ? "integrated CNVi" : "discrete", hwRev, rfId,
 	    (unsigned long long)map->getLength() / 1024, irq ? "MSI-X" : "none (polling)");
 	return true;
 }
 
+/* Asleep the card has no power: its firmware and registers are gone, and with them what it was told of our memory. So it is
+ * stopped before (as iwlwifi does when the card is not to wake the machine); on waking the front end hears of a fatal
+ * error and answers with powerOn(), which begins with the card's reset, and joins again. Before a restart or shutdown the
+ * card is stopped too: nothing may write to memory that the next system owns. */
+IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	IwlBackend *b = (IwlBackend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->slept = b->up || b->blocked;
+		b->asleep = true;
+		__sync_synchronize();
+		b->powerOff();
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
+}
+
 IwlBackend::~IwlBackend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
@@ -1069,7 +1115,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
-	if (inReset) {
+	if (inReset || asleep) {
 		/* next time */
 	} else if (!irq) {
 		interrupt(nullptr, 0);          /* nobody else reads the causes */
@@ -1996,6 +2042,11 @@ int IwlBackend::powerOn()
 		return kWiFiOK;
 	if (!fwParsed)
 		return kWiFiErrIO;
+	if (asleep) {                           /* the front end tries again after an error: not now */
+		slept = true;
+		return kWiFiErrIO;
+	}
+	pci->setBusMasterEnable(true);
 	irqSwitch(true);
 	poller->setTimeoutMS(5);
 	IOLockLock(evLock);
@@ -3092,9 +3143,16 @@ void IwlBackend::ctlLoop()
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY, wait);
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
+		if (got & EV_WOKE) {
+			if (!up && !blocked) {
+				LOG("the machine is awake again: the card starts anew");
+				client->wifiFatalError(kWiFiErrIO);
+			}
+			continue;
+		}
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				/* the firmware is gone: no deauthentication or context removal (nothing would answer), just
