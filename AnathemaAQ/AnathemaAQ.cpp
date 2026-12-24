@@ -114,6 +114,7 @@
 
 extern "C" {
 #include "aq_regs.h"
+#include "../shared/anx_off.h"
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaAQ: " fmt "\n", ##__VA_ARGS__)
@@ -1641,6 +1642,7 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 bool AnathemaAQ::start(IOService *provider) {
 	int irqmode;
 
+	if (anxOff("aq")) return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return false;
 	pci->retain();   /* released in free() */

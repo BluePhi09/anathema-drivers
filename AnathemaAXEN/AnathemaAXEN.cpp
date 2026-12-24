@@ -60,6 +60,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "axen_hw.h"
+#include "../shared/anx_off.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaAXEN: " fmt "\n", ##__VA_ARGS__)
 
@@ -608,6 +609,7 @@ IOWorkLoop *AnathemaAXEN::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaAXEN::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaAXEN::start(IOService *provider) {
+    if (anxOff("axen")) return false;
     intf = OSDynamicCast(IOUSBHostInterface, provider);
     if (!intf) return false;
     intf->retain();     /* released in free() */

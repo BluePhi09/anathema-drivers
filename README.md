@@ -3,6 +3,10 @@
 Add it to [kexts.json](../../../crates/anathema-core/data/kexts.json), which says whether an installation gets it; the
 core's tests fail until it is there. `always` means: linked into every collection, starts only for its own hardware and
 does nothing on any other PC. If it drives a network card, `compat.json` needs the card's ids too (a test compares them).
+A driver no real PC has run yet is `new`: it asks `anxOff("name")` ([shared/anx_off.h](shared/anx_off.h)) before it touches its
+card, `compat.json` says "new", and a PC with that card gets a second collection without the new drivers. If three starts
+in a row do not reach macOS, the loader goes back to that one by itself. Take `new` out when somebody's PC has run it.
+`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand.
 `build-all.sh OUTDIR` builds every kext an installation gets, for a bundle.
 
 # AnathemaAccel: a software GPU for QEMU's VGA framebuffer

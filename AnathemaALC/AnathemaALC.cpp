@@ -77,6 +77,7 @@
 #define BIT(n) (1u << (n))
 #endif
 #include "alc/if_alcreg.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaALC: " fmt "\n", ##__VA_ARGS__)
@@ -1827,6 +1828,7 @@ bool AnathemaALC::start(IOService *provider) {
     uint16_t dev, burst;
     UInt8 base = 0;
 
+    if (anxOff("alc")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */

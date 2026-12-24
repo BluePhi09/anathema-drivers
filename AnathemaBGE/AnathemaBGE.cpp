@@ -26,6 +26,7 @@
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "bge_var.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBGE: " fmt "\n", ##__VA_ARGS__)
@@ -250,6 +251,7 @@ IOWorkLoop *AnathemaBGE::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaBGE::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaBGE::start(IOService *provider) {
+    if (anxOff("bge")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */
