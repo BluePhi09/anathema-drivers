@@ -101,8 +101,10 @@ struct Chan {
 static IOLock *pollLock;
 static Chan *liveChans;
 struct Bo;
-static Bo *leftBos;             // freed, but a program still has their pages mapped (boFree)
-static bool reapBos(void);
+static IOLock *leftLock;
+static uint32_t leftCount;
+static Bo *leftBos, *leftEnd;   // freed, but a program still has their pages mapped (boFree)
+static void reapThread(void *);
 static bool pollRunning;
 static int pollEvent;
 static uint32_t chanIds;
@@ -130,8 +132,8 @@ static void pollThread(void *)
         bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
-            gsync_fence_complete(c->fence, done);
-            if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; gsync_fence_lost(c->fence); }
+            if (gsync_fence_complete(c->fence, done)) busy = true;
+            if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; if (gsync_fence_lost(c->fence)) busy = true; }
             if (!c->lost && done < c->submitted) busy = true;
             else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
             if (done == c->told) continue;
@@ -139,10 +141,9 @@ static void pollThread(void *)
             else untold = true;
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
-        bool left = reapBos();
-        if (busy || left) {
+        if (busy) {
             uint64_t deadline;
-            clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else if (untold && workLog()) {
             IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
@@ -224,6 +225,13 @@ static void boGone(Bo *b)
     IOFree(b, sizeof(*b));
 }
 
+static void leaveLocked(Bo *b)
+{
+    b->next = nullptr;
+    if (leftBos) leftEnd->next = b; else leftBos = b;
+    leftEnd = b;
+    leftCount++;
+}
 static bool boMapped(Bo *b) { return b->buf && b->buf->getRetainCount() > b->refs; }
 
 // Nothing but the caller reaches b any more. Its pages stay wired for as long as the program has them mapped, so for that long
@@ -233,27 +241,33 @@ static void boFree(nvc_accel_conn *conn, Bo *b)
     nvc_accel_bo_free(conn, b->nv);
     b->nv = nullptr;
     if (!boMapped(b)) { boGone(b); return; }
-    IOLockLock(pollLock);
-    b->next = leftBos;
-    leftBos = b;
-    IOLockWakeup(pollLock, &pollEvent, false);
-    IOLockUnlock(pollLock);
+    IOLockLock(leftLock);
+    leaveLocked(b);
+    IOLockWakeup(leftLock, &leftBos, false);
+    IOLockUnlock(leftLock);
 }
 
-// On the completion thread, which holds pollLock: frees those that nobody maps any more. Is anything left?
-static bool reapBos(void)
+// Their own thread and lock: a program can have hundreds of thousands of them, and to free a large one takes a while. A look at some
+// of them at a time, in turn: those still mapped go to the end.
+static void reapThread(void *)
 {
-    static uint64_t next;
-    const uint64_t now = mk_now_ns();
-    if (!leftBos || now < next) return leftBos != nullptr;      // this thread wakes every 2 ms while work is out
-    next = now + 50000000;
-    for (Bo **pp = &leftBos; *pp;) {
-        Bo *b = *pp;
-        if (boMapped(b)) { pp = &b->next; continue; }
-        *pp = b->next;
-        boGone(b);
+    IOLockLock(leftLock);
+    for (;;) {
+        while (!leftBos) IOLockSleep(leftLock, &leftBos, THREAD_UNINT);
+        const bool many = leftCount > 1024;
+        for (uint32_t i = many ? 1024 : leftCount; i--;) {
+            Bo *b = leftBos;
+            leftCount--;
+            if (!(leftBos = b->next)) leftEnd = nullptr;
+            if (boMapped(b)) { leaveLocked(b); continue; }
+            IOLockUnlock(leftLock);
+            boGone(b);
+            IOLockLock(leftLock);
+        }
+        IOLockUnlock(leftLock);
+        IOSleep(many ? 10 : 50);
+        IOLockLock(leftLock);
     }
-    return leftBos != nullptr;
 }
 
 // A buffer's map handle (the memory type of IOConnectMapMemory64) is its handle's slot with a number of its own, never that of
@@ -340,6 +354,7 @@ class NVCleanGPUClient : public IOUserClient {
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry
     NVCleanGPUClient *nextClient;   // every open connection (clientsLock)
+    uint32_t pins;                  // surfaceTwin calls that look into this one (clientsLock): teardown waits for them
     bool drew;                      // it had a VA space: closing it takes the task's twins away
     uint32_t calls[AGPU_SELECTOR_LIMIT];    // nvc_clientlog: how often each was called
 
@@ -388,8 +403,11 @@ OSDefineMetaClassAndStructors(NVCleanGPUClient, IOUserClient)
 static bool ready;
 bool gpuclient_init(void)
 {
+    static bool reaps;
     if (!pollLock) pollLock = IOLockAlloc();
-    return ready = pollLock && gsync_init() && sfr_init() && glimit_init();
+    if (!leftLock) leftLock = IOLockAlloc();
+    if (leftLock && !reaps) reaps = !mk_thread_start(reapThread, nullptr);
+    return ready = reaps && pollLock && gsync_init() && sfr_init() && glimit_init();
 }
 
 // The limits, from the machine and the card, at the first connection that can ask RM. Video memory is RM's heap: what is left
@@ -863,20 +881,30 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 // NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
 // The memory is found by its address in the connections of the same task: the one that asks is seldom the one that draws.
+static const uint32_t kTwinClients = 64;            // more than a program may have open (GL_CLIENTS)
 IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
 {
     *state = 0;
     if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
     if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
-    IOReturn rc = kIOReturnNotFound;
+    // Every open and close of any program needs clientsLock, and a connection's own lock can be held for long (VM_BIND, a channel's
+    // end): so never wait for the second with the first in hand. The program's own connections are pinned, 32 at most, and looked at then.
+    NVCleanGPUClient *mine[kTwinClients];
+    uint32_t n = 0;
     IOLockLock(clientsLock);
-    for (NVCleanGPUClient *c = openClients; c && rc == kIOReturnNotFound; c = c->nextClient) {
-        if (c->task != task || !c->drew) continue;
+    for (NVCleanGPUClient *c = openClients; c && n < kTwinClients; c = c->nextClient)
+        if (c->task == task && c->drew) { c->pins++; mine[n++] = c; }
+    IOLockUnlock(clientsLock);
+    IOReturn rc = kIOReturnNotFound;
+    for (uint32_t i = 0; i < n && rc == kIOReturnNotFound; i++) {
+        NVCleanGPUClient *c = mine[i];
         IOLockLock(c->lock);        // its mappings stay as they are
         if (!c->closing && nvc_accel_mapped(c->conn, t->va, t->size))
             rc = scan_twin(task, t->surface_id, t->op, c->conn, t->va, t->size, t->pitch, state);
         IOLockUnlock(c->lock);
     }
+    IOLockLock(clientsLock);
+    for (uint32_t i = 0; i < n; i++) if (!--mine[i]->pins && mine[i]->closing) IOLockWakeup(clientsLock, &mine[i]->pins, false);
     IOLockUnlock(clientsLock);
     return rc;
 }
@@ -1263,6 +1291,7 @@ void NVCleanGPUClient::teardown()
     IOLockLock(clientsLock);        // from here no twin call finds this connection
     for (NVCleanGPUClient **pp = &openClients; *pp; pp = &(*pp)->nextClient)
         if (*pp == this) { *pp = nextClient; break; }
+    while (pins) IOLockSleep(clientsLock, &pins, THREAD_UNINT);
     IOLockUnlock(clientsLock);
     if (drew) scan_twin_gone(task);
     gsync_kick();

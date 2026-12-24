@@ -26,6 +26,9 @@ uint64_t gsync_value(GSync *s);
 void gsync_signal(GSync *s, uint64_t value);
 // Back to 0 (binary syncs re-armed); pending bindings are dropped.
 void gsync_reset(GSync *s);
+// A call passes on up to 512 transfers before it returns, its own first; a chain that is longer goes on by itself on the module's
+// thread. This does the next 512 and says whether some are left: for tests.
+bool gsync_rest(void);
 // "Submitted": a signal for this point is known to come (a bound fence, a CPU signal, a transfer). For waits with
 // GSYNC_WAIT_SUBMITTED (Vulkan's wait-before-signal across processes).
 uint64_t gsync_submitted(GSync *s);
@@ -44,9 +47,10 @@ IOReturn gsync_transfer(GSync *dst, uint64_t dst_point, GSync *src, uint64_t src
 GFenceCtx *gsync_fence_ctx_create(void);
 void gsync_fence_ctx_destroy(GFenceCtx *c);         // pending bindings are dropped as lost
 uint64_t gsync_fence_next(GFenceCtx *c);            // the next sequence number (1, 2, ...)
-void gsync_fence_complete(GFenceCtx *c, uint64_t seq);
+// true: more points were due than one call signals (64). Call it again, with the same seq, until it is false.
+bool gsync_fence_complete(GFenceCtx *c, uint64_t seq);
 uint64_t gsync_fence_completed(GFenceCtx *c);
-void gsync_fence_lost(GFenceCtx *c);
+bool gsync_fence_lost(GFenceCtx *c);                // true: as above, the rest with gsync_fence_complete
 bool gsync_fence_is_lost(GFenceCtx *c);
 bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq);  // false: no memory
 // Waits for seq on c (BO_WAIT, CTX idle): kIOReturnSuccess, kIOReturnTimeout, kIOReturnAborted (lost, or interrupted)
