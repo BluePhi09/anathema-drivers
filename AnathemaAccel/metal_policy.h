@@ -46,13 +46,14 @@ static inline bool anaPipesOn(bool metalOn, bool pipeDevice, bool hasArg, uint32
 }
 
 // Who names the layer for programs where no card has Metal (MetalApps.cpp): the display's own accelerator, because programs ask for the
-// device of the display they are on (Maps drew nothing without), else a service without a display. Never beside a card with
-// Metal: that would be a second device. Not with anametal: 0 is off everywhere, 1 and 2 stay the tests they were.
-enum AnaAppsNamer { kAnaAppsNobody, kAnaAppsDisplay, kAnaAppsNub };
-static inline AnaAppsNamer anaAppsNamer(bool hasArg, uint32_t cardsWithMetal, bool layerMissing, bool display, bool nub)
+// device of the display they are on (Maps drew nothing without), else a small one of ours on the display's PCI device (the
+// firmware's picture: AnathemaGA only knows virtio-gpu, std VGA and cards with Metal), else a service without a display. Never beside a card
+// with Metal: that would be a second device. Not with anametal: 0 is off everywhere, 1 and 2 stay the tests they were.
+enum AnaAppsNamer { kAnaAppsNobody, kAnaAppsDisplay, kAnaAppsDisplayNub, kAnaAppsNub };
+static inline AnaAppsNamer anaAppsNamer(bool hasArg, uint32_t cardsWithMetal, bool layerMissing, bool display, bool displayNub, bool nub)
 {
 	if (hasArg || cardsWithMetal || layerMissing) return kAnaAppsNobody;
-	return display ? kAnaAppsDisplay : nub ? kAnaAppsNub : kAnaAppsNobody;
+	return display ? kAnaAppsDisplay : displayNub ? kAnaAppsDisplayNub : nub ? kAnaAppsNub : kAnaAppsNobody;
 }
 
 static inline const char *anaMetalWhy(AnaMetalWay w)

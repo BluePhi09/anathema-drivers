@@ -45,11 +45,12 @@ int main()
 	assert(anaMetalWay(true, 1, false, true) == kAnaMetalArg);        // opt-in tests on guest-side lavapipe
 	assert(anaMetalWay(true, 2, true, true) == kAnaMetalArg);
 	assert(anaMetalWay(true, 1, false, false) == kAnaMetalNoAccel);   // std VGA with anametal: no accelerator
-	assert(anaAppsNamer(false, 0, false, true, true) == kAnaAppsDisplay);   // no card with Metal: the display's accelerator
-	assert(anaAppsNamer(false, 0, false, false, true) == kAnaAppsNub);      // a display without one
-	assert(anaAppsNamer(false, 1, false, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
-	assert(anaAppsNamer(true, 0, false, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
-	assert(anaAppsNamer(false, 0, true, true, true) == kAnaAppsNobody);     // no layer on the disk
+	assert(anaAppsNamer(false, 0, false, true, true, true) == kAnaAppsDisplay);   // no card with Metal: the display's accelerator
+	assert(anaAppsNamer(false, 0, false, false, true, true) == kAnaAppsDisplayNub);
+	assert(anaAppsNamer(false, 0, false, false, false, true) == kAnaAppsNub);      // a display without one
+	assert(anaAppsNamer(false, 1, false, true, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
+	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
+	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
 	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off

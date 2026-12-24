@@ -152,6 +152,19 @@
 			<key>IOProviderClass</key>
 			<string>IOResources</string>
 		</dict>
+		<key>AnathemaMetalAppsCard</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaMetalApps</string>
+			<key>IOMatchCategory</key>
+			<string>AnathemaMetalApps</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
 		<key>AnathemaAccelRender</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
