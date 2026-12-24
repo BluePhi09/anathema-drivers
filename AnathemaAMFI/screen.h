@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 /* The screen belongs to WindowServer's account (_windowserver, 88) and to root, as which it runs in the installer. Every IOFramebuffer has two connections:
  *   type 0, the server's: everything. Nobody else gets it.
- *   type 1, shared by all programs: the pointer's memory (100, read only), which Safari, Maps, System Settings, Calculator and others map. The connection stays open to all, but 100
- *           is the only memory it gives them: every other number is refused, the picture's (110) and whatever a driver hands out besides.
+ *   type 1, shared by all programs: the pointer's memory (100, read only), which Safari, Maps, System Settings, Calculator and others map. The connection stays open to all and
+ *           gives them this memory only.
  * Our own framebuffer drivers ask for type 0 themselves (shared/screen_rights.h); this file is for all drivers, Apple's IONDRVFramebuffer included, which shows the picture on every
  * card that no driver of ours takes. The rules are here, apart from the kernel, for tests/screen_test.c; screen.cpp asks them. */
 #pragma once

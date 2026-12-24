@@ -10,12 +10,6 @@
 #define anx_wpa_wants_snonce testWpaWants
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
-#ifdef OLD_DRIVER                                       /* a driver from before send(): shows what this test finds in it */
-#define SEND tx
-#else
-#define SEND send
-#endif
-
 static int bad, wpaSays;
 int testWpaInput(struct anx_wpa *w, const uint8_t *, size_t, uint8_t *out, size_t *n)
 {
@@ -121,7 +115,7 @@ struct Sending {
 	void offer(unsigned n)
 	{
 		uint8_t e[100] = { 2, 9, 9, 9, 9, 9, 2, 0x11, 0x22, 0x33, 0x44, 0x55, 8, 0 };
-		for (; load && n; n--) if (b->SEND(e, sizeof e) != kWiFiOK) break; else offered++;
+		for (; load && n; n--) if (b->send(e, sizeof e) != kWiFiOK) break; else offered++;
 	}
 	void tick()
 	{
@@ -198,12 +192,11 @@ int main()
 				s.offer(400);
 				s.b->doDisconnect(3, i & 1);
 				for (int j = 0; j < 5; j++) IOSleep(1);
-				T(s.b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after leaving");
+				T(s.b->send("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after leaving");
 				s.joined();
 			}
 			T(!s.clear && !s.keyless, "leaving 200 times: %lu of the wrong kind, %lu at the wrong moment", s.clear, s.keyless);
 		}
-#ifndef OLD_DRIVER
 		if (!s_gen1(card)) {    /* the card answers commands but keeps its frames */
 			Sending s(card);
 			s.offer(20); s.stuck = true;
@@ -218,12 +211,11 @@ int main()
 			T(!s.orphans, "the key was taken from under waiting frames");
 			T(s.b->linkState == kLinkDown, "still up after a key that could not be changed");
 		}
-#endif
 		{       /* the firmware is gone, macOS goes on sending */
 			Sending s(card);
 			s.offer(100);
 			s.b->fwDead = true; s.b->dropDevice(kWiFiErrIO);
-			T(s.b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
+			T(s.b->send("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
 		}
 		{       /* up, but no key was ever set: nothing may leave, whatever the card would do */
 			Sending s(card);
