@@ -41,6 +41,8 @@ cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c"
 c++ -std=gnu++17 -O1 -Wall -Wno-unused-parameter -I"$HERE/tools/synccheck" -o "$W/synccheck" "$HERE/tools/synccheck.cpp" \
 	"$HERE/src/kext/gpusync.cpp"
 "$W/synccheck"
+cc -std=gnu11 -O1 -Wall -o "$W/semacheck" "$HERE/tools/semacheck.c" -lpthread
+"$W/semacheck"
 c++ -std=gnu++17 -O1 -Wall -Wno-multichar -o "$W/scancheck" "$HERE/tools/scancheck.cpp"
 "$W/scancheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
