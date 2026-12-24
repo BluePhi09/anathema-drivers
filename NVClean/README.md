@@ -154,6 +154,9 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 - no picture came within 45 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
 - WindowServer ended twice, each time within 90 s.
 
+The monitor has to be connected and switched on when the PC starts: without a boot screen from the firmware on the card (`no usable boot screen` in the log) the driver leaves
+a card with outputs alone for that start.
+
 On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
 that in the lit surface, leaves it alone, and nothing counts against the card.
 
