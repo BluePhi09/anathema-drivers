@@ -263,7 +263,7 @@ static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test thei
  * 1: programs that are not the system's (sandbox_init: the page, GPU and network helpers of Chromium and Electron, Firefox's
  *    content processes). They were written to live inside it and trust it to hold a taken-over page back.
  * 2: the system's own programs that take in what strangers made (anx_hostile_input in calls.h: WebKit's). */
-static int anx_enforce_own;
+static int anx_enforce_own = 3; /* ansb_enforce_own=0 in the boot arguments: only reported, as in 0.1.2 */
 static void anx_read_enforce_own(void) {
     PE_parse_boot_argn("ansb_enforce_own", &anx_enforce_own, sizeof anx_enforce_own);
     if (!anx_eval_on) anx_enforce_own = 0; /* a sum of bits, not a yes or no */

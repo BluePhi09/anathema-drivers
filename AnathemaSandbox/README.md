@@ -20,7 +20,7 @@ apply. Everything is written from the security clean room's specs and public xnu
 - Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME[,NAME...]` limits that to processes of these names);
   siriactionsd, which exits unless its own sandbox denies its profile cache, is enforced anyway (`ansb_enforce_self=0`
   leaves it in report mode);
-  `ansb_enforce_own=1` (off by default) enforces the profiles programs put on themselves: the page, GPU and network helpers of
+  `ansb_enforce_own` (3 by default, 0: only reported) enforces the profiles programs put on themselves. `1`: the page, GPU and network helpers of
   Chromium and Electron, Firefox's content processes, and their children. Not the system's programs (platform code, by the
   trust list; without the list nobody is held) and not apps with the app sandbox. `2` does the same for the system's programs
   that work on what strangers made (WebKit's page, network and graphics processes, `anx_hostile_input`), `3` both. Only for the operations named above:

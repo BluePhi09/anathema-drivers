@@ -757,6 +757,7 @@ static void test_full_log(void) {
 }
 
 int main(void) {
+    const int own_default = anx_enforce_own;
     cur = mkproc("kernel_task", 0);
     mkfile("/", VDIR), mkfile("/etc", VDIR), mkfile("/etc/closed", VREG);
     /* the rescue argument: the sysctls and the calls only */
@@ -786,6 +787,9 @@ int main(void) {
     static const char *const sums[] = { "ansb_enforce_own=0", "ansb_enforce_own=1", "ansb_enforce_own=2", "ansb_enforce_own=3", "ansb_enforce_own=2" /* with ansb_eval=0 */ };
     static const int want[] = { 0, 1, 2, 3, 0 };
     const char *real = bootargs;
+    bootargs = "keepsyms=1", anx_enforce_own = own_default;
+    anx_read_enforce_own();
+    assert(anx_enforce_own == 3); /* a PC as the installer sets it up: on */
     for (int i = 0; i < 5; i++) {
         bootargs = sums[i], anx_enforce_own = 0, anx_eval_on = i != 4;
         anx_read_enforce_own();
