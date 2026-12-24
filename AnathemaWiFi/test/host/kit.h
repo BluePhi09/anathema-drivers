@@ -94,12 +94,12 @@ static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}
 
 /* ---- objects ---- */
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources, kIOReturnNotAligned };
 enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
 	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigSubSystemID = 0x2e };
-enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
+enum { kIODirectionIn = 1, kIOMemoryMapperNone = 0x800, kIOMapReadOnly = 0x1000, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
 
 struct OSObject {
 	int refs = 1;
@@ -137,7 +137,10 @@ struct IOBufferMemoryDescriptor : OSObject {
 	~IOBufferMemoryDescriptor() override { ::free(va); kitDmaLive--; }
 	IOReturn prepare() { return 0; } IOReturn complete() { return 0; }
 	void *getBytesNoCopy() { return va; } uint64_t getLength() { return len; }
+	uint64_t getPhysicalSegment(uint64_t o, uint64_t *n, unsigned) { *n = len - o; return pa + o; }
 };
+typedef uint64_t IOByteCount, mach_vm_address_t; typedef void *event_t;
+static inline void clock_absolutetime_interval_to_deadline(uint64_t n, uint64_t *d) { *d = kitNs + n; }
 enum { kIODMACommandOutputHost64 = 1 };
 struct IODMACommand : OSObject {
 	enum { kMapped = 0 }; struct Segment64 { UInt64 fIOVMAddr, fLength; };
@@ -156,11 +159,20 @@ struct IODMACommand : OSObject {
 	}
 };
 struct IOMemoryMap : OSObject {
-	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; }
+	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; } uint64_t getPhysicalAddress() { return 0xf0000000; }
+};
+struct OSData : OSObject { const void *getBytesNoCopy() { return nullptr; } unsigned getLength() { return 0; } };
+struct IORegistryEntry : OSObject { static IORegistryEntry *fromPath(const char *, const void *) { return nullptr; } OSObject *getProperty(const char *) { return nullptr; } OSObject *copyProperty(const char *) { return nullptr; } };
+inline const void *gIODTPlane; static inline void thread_wakeup(event_t) {}
+struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing there */
+	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
+	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
 	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
+	bool setProperty(const char *, const char *) { return true; }
+	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
 	void configWrite16(int o, UInt16 v) { cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	bool setBusMasterEnable(bool) { return true; } bool setMemoryEnable(bool) { return true; }

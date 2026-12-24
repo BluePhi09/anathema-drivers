@@ -876,6 +876,8 @@ struct qwx_rx_data {
 };
 
 struct qwx_tx_data {
+	uint64_t at;		/* when it was given to the card (ms), and as the how-many-eth */
+	uint32_t nth;
 	struct ieee80211_node *ni;
 	struct mbuf	*m;
 	bus_dmamap_t	map;
@@ -1887,7 +1889,9 @@ struct qwx_softc {
 
 	/* frames the chip is done with, and when that last moved (ms): the transmit watchdog in qwx_xnu.c */
 	uint32_t		sc_tx_done, sc_tx_done_seen;
-	uint64_t		sc_tx_done_at;
+	uint32_t		sc_tx_nth, sc_tx_done_nth;	/* data frames given to the card; the latest one reported */
+	int			sc_tx_doubt, sc_tx_asked;	/* the watchdog took frames back; it sent an empty one */
+	uint64_t		sc_tx_done_at, sc_tx_look_at;
 	uint32_t		qfullmsk;
 #define	QWX_MGMT_QUEUE_ID	31
 

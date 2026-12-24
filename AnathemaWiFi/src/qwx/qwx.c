@@ -15412,6 +15412,8 @@ qwx_dp_tx_free_txbuf(struct qwx_softc *sc, int msdu_id,
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
+		if ((int32_t)(tx_data->nth - sc->sc_tx_done_nth) > 0)
+			sc->sc_tx_done_nth = tx_data->nth;
 
 		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
@@ -15566,7 +15568,9 @@ qwx_dp_tx_complete_msdu(struct qwx_softc *sc, struct dp_tx_ring *tx_ring,
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
-	
+		if ((int32_t)(tx_data->nth - sc->sc_tx_done_nth) > 0)
+			sc->sc_tx_done_nth = tx_data->nth;
+
 		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
 			sc->sc_tx_done++;
@@ -18927,6 +18931,40 @@ qwx_wmi_send_peer_delete_cmd(struct qwx_softc *sc, const uint8_t *peer_addr,
 	    __func__, vdev_id, peer_addr);
 
 	return 0;
+}
+
+/* The firmware throws away what it has for the peer; the frames are reported as removed. From ath11k's
+ * ath11k_wmi_send_peer_flush_tids_cmd(). It says nothing when it is done, but takes commands in their order */
+int
+qwx_wmi_send_peer_flush_tids_cmd(struct qwx_softc *sc, const uint8_t *peer_addr,
+    uint8_t vdev_id, uint8_t pdev_id, uint32_t tids)
+{
+	struct qwx_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
+	struct wmi_peer_flush_tids_cmd *cmd;
+	struct mbuf *m;
+	int ret;
+
+	m = qwx_wmi_alloc_mbuf(sizeof(*cmd));
+	if (!m)
+		return ENOMEM;
+
+	cmd = (struct wmi_peer_flush_tids_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_FLUSH_TIDS_CMD) |
+	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+
+	IEEE80211_ADDR_COPY(cmd->peer_macaddr.addr, peer_addr);
+	cmd->vdev_id = vdev_id;
+	cmd->peer_tid_bitmap = tids;
+
+	ret = qwx_wmi_cmd_send(wmi, m, WMI_PEER_FLUSH_TIDS_CMDID);
+	if (ret) {
+		if (ret != ESHUTDOWN)
+			printf("%s: failed to send WMI_PEER_FLUSH_TIDS cmd\n",
+			    sc->sc_dev.dv_xname);
+		m_freem(m);
+	}
+	return ret;
 }
 
 int
@@ -24880,6 +24918,8 @@ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
 		return ENOMEM;
 	}
 
+	tx_data->at = qwx_os_uptime_ns() / 1000000;
+	tx_data->nth = ++sc->sc_tx_nth;
 	tx_data->m = m;
 	tx_data->ni = ni;
 

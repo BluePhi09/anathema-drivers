@@ -47,6 +47,8 @@ int	qwx_assoc(struct qwx_softc *);
 int	qwx_run(struct qwx_softc *);
 int	qwx_run_stop(struct qwx_softc *);
 int	qwx_dp_tx(struct qwx_softc *, struct qwx_vif *, uint8_t, struct ieee80211_node *, struct mbuf *);
+void	qwx_dp_tx_free_txbuf(struct qwx_softc *, int, struct dp_tx_ring *);
+int	qwx_wmi_send_peer_flush_tids_cmd(struct qwx_softc *, const uint8_t *, uint8_t, uint8_t, uint32_t);
 int	qwx_mac_mgmt_tx_wmi(struct qwx_softc *, struct qwx_vif *, uint8_t, struct ieee80211_node *, struct mbuf *);
 int	qwx_add_sta_key(struct qwx_softc *, struct ieee80211_node *, struct ieee80211_key *);
 int	qwx_mac_vdev_stop(struct qwx_softc *, struct qwx_vif *, int);
@@ -351,6 +353,21 @@ qwx_card_timeouts(struct qwx_softc *sc, uint64_t now)
 	    (sc->dp.tx_ring[0].queued == 0 && sc->sc_vif.txmgmt.queued == 0)) {
 		sc->sc_tx_done_seen = sc->sc_tx_done;
 		sc->sc_tx_done_at = now;
+		sc->sc_tx_asked = 0;
+		/* A frame that later ones have overtaken by ten seconds: only its report was lost. Its place is needed, for the
+		 * ring stops where one is taken */
+		if (now >= sc->sc_tx_look_at) {
+			int n = now < 10000 ? 0 : qwx_card_tx_take_back(sc, sc->sc_tx_done_nth, now - 10000);
+
+			sc->sc_tx_look_at = now + 1000;
+			if (n)
+				printf("%s: %d sent frames were never reported done\n", sc->sc_dev.dv_xname, n);
+			sc->sc_tx_doubt |= n != 0;
+		}
+	} else if (!sc->sc_tx_asked && sc->sc_joined == 3 && now - sc->sc_tx_done_at > 2500) {
+		/* one lost report on a quiet link looks like a card that stands still, but that one reports no other frame either */
+		sc->sc_tx_asked = 1;
+		qwx_card_tx_null(sc);
 	} else if (now - sc->sc_tx_done_at > (sc->scan.state == ATH11K_SCAN_IDLE ? 5000 : 10000)) {
 		printf("%s: device timeout: %d data and %d management frames not sent\n", sc->sc_dev.dv_xname,
 		    sc->dp.tx_ring[0].queued, sc->sc_vif.txmgmt.queued);
@@ -475,6 +492,7 @@ qwx_card_down(struct qwx_softc *sc)
 	qwx_vif_purge(sc);
 	memset(&sc->sc_vif.txmgmt.cur, 0, sizeof(sc->sc_vif.txmgmt.cur));
 	sc->sc_vif.txmgmt.queued = 0;
+	sc->sc_tx_doubt = sc->sc_tx_asked = 0;
 	for (to = sc->sc_timeouts; to; to = to->to_next)
 		to->to_due = 0;
 }
@@ -811,7 +829,78 @@ qwx_card_tx_data(struct qwx_softc *sc, const uint8_t *hdr, size_t hdrlen, const 
 int
 qwx_card_tx_waiting(struct qwx_softc *sc)
 {
-	return sc->sc_running && sc->sc_joined == 3 && sc->dp.tx_ring[0].queued > 0;
+	return sc->sc_running && sc->sc_joined == 3 ? sc->dp.tx_ring[0].queued : 0;
+}
+
+/* the number of the next data frame, and how many of the frames before number MARK have not been reported */
+uint32_t qwx_card_tx_mark(struct qwx_softc *sc) { return sc->sc_tx_nth + 1; }
+
+int
+qwx_card_tx_before(struct qwx_softc *sc, uint32_t mark)
+{
+	struct dp_tx_ring *r = &sc->dp.tx_ring[0];
+	int i, n = 0;
+
+	for (i = 0; qwx_card_tx_waiting(sc) && i < sc->hw_params.tx_ring_size; i++)
+		n += r->data[i].m != NULL && (int32_t)(r->data[i].nth - mark) < 0;
+	return n;
+}
+
+/* frames before number MARK, given to the card before AT, are done: their reports were lost. How many */
+int
+qwx_card_tx_take_back(struct qwx_softc *sc, uint32_t mark, uint64_t at)
+{
+	struct dp_tx_ring *r = &sc->dp.tx_ring[0];
+	uint32_t done = sc->sc_tx_done;
+	int i, n = 0;
+
+	for (i = 0; qwx_card_tx_waiting(sc) && i < sc->hw_params.tx_ring_size; i++)
+		if (r->data[i].m != NULL && (int32_t)(r->data[i].nth - mark) < 0 && r->data[i].at < at) {
+			qwx_dp_tx_free_txbuf(sc, i, r);
+			n++;
+		}
+	sc->sc_tx_done = done;			/* the watchdog counts what the card says */
+	if (n && r->queued < sc->hw_params.tx_ring_size - 1 && sc->qfullmsk & 1) {
+		sc->qfullmsk &= ~1;
+		if (sc->qfullmsk == 0)
+			qwx_glue_tx_done(sc->sc_os);
+	}
+	return n;
+}
+
+/* has the watchdog taken frames back since the last call with 0? */
+int
+qwx_card_tx_doubt(struct qwx_softc *sc, int keep)
+{
+	int was = sc->sc_tx_doubt;
+
+	if (!keep)
+		sc->sc_tx_doubt = 0;
+	return was;
+}
+
+/* the firmware is to throw away the data frames it has: the 16 TIDs, and the one of frames without */
+int
+qwx_card_tx_flush(struct qwx_softc *sc)
+{
+	if (!qwx_card_tx_waiting(sc) && !sc->sc_tx_doubt)
+		return 0;
+	return qwx_wmi_send_peer_flush_tids_cmd(sc, sc->sc_bss.ni.ni_macaddr, sc->sc_vif.vdev_id, 0, 0x1ffff);
+}
+
+/* a data frame without data, to the access point: never encrypted */
+int
+qwx_card_tx_null(struct qwx_softc *sc)
+{
+	struct ieee80211_frame wh;
+
+	memset(&wh, 0, sizeof(wh));
+	wh.i_fc[0] = 0x48;
+	wh.i_fc[1] = 0x01;
+	IEEE80211_ADDR_COPY(wh.i_addr1, sc->sc_bss.ni.ni_macaddr);
+	IEEE80211_ADDR_COPY(wh.i_addr2, sc->mac_addr);
+	IEEE80211_ADDR_COPY(wh.i_addr3, sc->sc_bss.ni.ni_macaddr);
+	return qwx_card_tx_data(sc, (const uint8_t *)&wh, sizeof(wh), NULL, 0);
 }
 
 const uint8_t *qwx_card_mac(struct qwx_softc *sc) { return sc->mac_addr; }
