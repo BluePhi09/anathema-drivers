@@ -621,7 +621,7 @@ bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint
 	if (done && type == want && out) memcpy(out, r->va + RESP_OFF, respLen);
 	if (done || !posted) vgReqPut(g, r);
 	IOLockUnlock(g->lock);
-	if (gotType) *gotType = type;
+	if (gotType) *gotType = posted ? type : ~0u;
 	if (!done || type != want) {
 		FB_LOG("virtio: %s %s (response 0x%x)", what, done ? "refused" : posted ? "timed out" : "not queued", type);
 		return false;
@@ -786,7 +786,8 @@ bool virtioProbe(FBHW *h)
 	h->pci->setBusMasterEnable(true);
 	g->lock = IOLockAlloc();
 	g->wakeLock = IOLockAlloc();
-	if (!g->lock || !g->wakeLock) return false;
+	g->importLock = IOLockAlloc();
+	if (!g->lock || !g->wakeLock || !g->importLock) return false;
 	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
 	if (!bringUp(g, false)) return false;
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
@@ -1196,7 +1197,7 @@ static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s,
 			if (v->shown.res) ownScanout(g, v);
 			v->shown.res = 0;
 			v->fullNext = true;
-			rc = got ? kIOReturnUnsupported : kIOReturnNotResponding;
+			rc = got && got != ~0u ? kIOReturnUnsupported : kIOReturnNotResponding;
 		}
 	}
 	if (!rc) {
@@ -1646,6 +1647,7 @@ void virtioFree(FBHW *h)
 	if (g->cursorLock) IOSimpleLockFree(g->cursorLock);
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
+	if (g->importLock) IOLockFree(g->importLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
 	IODelete(g, VGPU, 1);

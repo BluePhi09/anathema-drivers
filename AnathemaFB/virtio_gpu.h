@@ -20,7 +20,7 @@ enum : uint32_t {
 	UPDATE_CURSOR = 0x0300, MOVE_CURSOR = 0x0301,
 	OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, OK_CAPSET_INFO = 0x1102, OK_CAPSET = 0x1103, OK_EDID = 0x1104,
 	OK_MAP_INFO = 0x1106,
-	ERR_UNSPEC = 0x1200,
+	ERR_UNSPEC = 0x1200, ERR_RESOURCE_ID = 0x1203,
 };
 enum { FLAG_FENCE = 1, FLAG_RING_IDX = 2 };
 // device features (5.7.3)
@@ -115,6 +115,11 @@ struct VGPU {
 	struct VBlobAt { uint64_t off, len; uint32_t res; } *blobAt;  // host blobs mapped in the host-visible region
 	uint32_t blobAtN;                //   (under lock)
 	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
+	struct VGuestAccount *accounts;  // which programs they are for (under lock; guest_account.h)
+	// guest pages of blobs the device has not answered for (under lock): wired and counted until it does, or is reset
+	struct VHeld { IOMemoryDescriptor *md; uint64_t len; uint32_t res; VGuestAccount *account; VHeld *next; bool import; } *held;
+	IOLock *importLock;              // one program's memory is wired and looked at at a time (no other lock is held then)
+	uint64_t heldAsked;              // when it last left that question unanswered
 	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
 	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
 	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
@@ -204,7 +209,8 @@ void vgReqPut(VGPU *g, VReq *r);
 bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
 bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)
 void vgReap(VGPU *g);
-// one command, waited for (takes the lock itself); the response is copied to out (respLen bytes)
+// one command, waited for (takes the lock itself); the response is copied to out (respLen bytes). gotType: the response's
+// type, 0: none (the device may still carry it out), ~0: it was not queued
 bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
                void *out = nullptr, IOBufferMemoryDescriptor *extra = nullptr, uint64_t extraLen = 0,
                uint32_t *gotType = nullptr);
