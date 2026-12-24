@@ -5,7 +5,8 @@
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
-// else it is polled every 8 ms, as is one whose interrupt never comes or never stops (input_watch.h). A precision
+// else it is polled every 8 ms, as is one whose interrupt never comes or never stops. A device that repeats its last
+// report when it has none does not move the pointer with it (input_watch.h, for both). A precision
 // touchpad stays in its mouse mode. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
 // these controllers too. "AnathemaI2CHID state" in the registry, on the controller's nub, says how far it came.
 #include <IOKit/IOService.h>
@@ -19,6 +20,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
+#include <kern/clock.h>
 #include "i2chid.h"
 #include "../shared/input_watch.h"
 
@@ -82,8 +84,10 @@ public:
     IOInterruptEventSource *interrupt;      // none: polled
     bool polled;
     InputWatch watch;
+    InputRepeat repeat;
+    uint64_t lastRead;              // when the last read ended, in absolute time
     uint32_t due;                   // the next read by the clock
-    uint32_t reports;
+    uint32_t reports, empty, bad;   // handed on, "nothing to report", failed or senseless
     char wired[112];                // its interrupt in words
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -113,22 +117,29 @@ public:
     void startUp() {
         command(0, 0x08);           // set power: on
         command(0, 0x01);           // reset
+        repeat_reset(&repeat);
         IOSleep(100);
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
     }
-    /* whether it had a report */
-    bool poll() {
+    /* true: its interrupt does not work */
+    bool poll(InputHow how) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
-        if (!transfer(controller, address, nullptr, 0, buffer, max)) return false;
-        size_t n = hid_input(buffer, max);
-        if (!n) return false;
-        reports++;
-        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, n, kIODirectionOut);
-        if (!d) return true;
-        handleReport(d, kIOHIDReportTypeInput, 0);
-        d->release();
-        return true;
+        uint64_t quiet, now;
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now - lastRead, &quiet);
+        int n = transfer(controller, address, nullptr, 0, buffer, max) ? hid_input(buffer, max) : (int)kInputBad;
+        clock_get_uptime(&lastRead);
+        if (!n) empty++; else if (n < 0) bad++;
+        int what = input_read(&repeat, polled ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
+        if (what & kInputPass) {
+            reports++;
+            if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
+                handleReport(d, kIOHIDReportTypeInput, 0);
+                d->release();
+            }
+        }
+        return what & kInputGiveUp;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CDevice, IOHIDDevice)
@@ -464,9 +475,9 @@ class AnathemaI2CHID : public IOService {
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
             if (d->polled) {
-                d->poll();
+                d->poll(kInputClock);
             } else if ((int32_t)(now - d->due) >= 0) {
-                if (watch_clock(&d->watch, d->poll())) giveUp(d, "its interrupt does not come");
+                if (d->poll(kInputClock)) giveUp(d, "its interrupt does not come");
                 d->due = now + watch_ms(&d->watch);
             }
             uint32_t wait = d->polled ? kPollMs : d->due - now;
@@ -480,7 +491,7 @@ class AnathemaI2CHID : public IOService {
         if (self->asleep) return;
         for (int i = 0; i < self->count; i++) {
             AnathemaI2CDevice *d = self->devices[i];
-            if (d->interrupt == source && !d->polled && watch_interrupt(&d->watch, d->poll()))
+            if (d->interrupt == source && !d->polled && d->poll(kInputInterrupt))
                 self->giveUp(d, "its interrupt does not stop");
         }
     }
@@ -502,13 +513,17 @@ class AnathemaI2CHID : public IOService {
         va_end(a);
     }
     void report() {
-        char s[640];
+        char s[1000];
         size_t n = strlcpy(s, count ? "working" : stage, sizeof(s));
-        for (int i = 0; i < count && n < sizeof(s) - 200; i++) {
+        for (int i = 0; i < count && n < sizeof(s) - 330; i++) {
             AnathemaI2CDevice *d = devices[i];
-            n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts",
+            // what it does at rest: two looks some seconds apart, hands off, and the counts tell who moves the pointer
+            n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts, %u repeats "
+                          "dropped, %u empty, %u bad, %s",
                           d->node->getName(), d->hid.vendor, d->hid.product, d->address, d->wired,
-                          d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts);
+                          d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts,
+                          (unsigned)d->repeat.dropped, (unsigned)d->empty, (unsigned)d->bad,
+                          d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known");
         }
         setProperty("AnathemaI2CHID state", s);
         if (IOService *p = getProvider()) p->setProperty("AnathemaI2CHID state", s);
