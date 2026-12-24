@@ -50,6 +50,9 @@ static u16 rd16(struct rtw89_dev *d, u32 a) { return (u16)(rd32(d, a & ~3u) >> 8
 static void wr8(struct rtw89_dev *d, u32 a, u8 v) { u32 s = 8 * (a & 3); wr32(d, a & ~3u, (regs[a / 4 % 0x10000] & ~(0xffu << s)) | (u32)v << s); }
 static void wr16(struct rtw89_dev *d, u32 a, u16 v) { u32 s = 8 * (a & 2); wr32(d, a & ~3u, (regs[a / 4 % 0x10000] & ~(0xffffu << s)) | (u32)v << s); }
 static void on_old_key_out(void);
+/* a card that keeps its frames for a while, and is told of commands and flushes (test_sending.c) */
+static void (*card_take)(struct sk_buff *, bool encrypt), (*card_told)(const u8 *body, u8 cls, u8 func, u8 number), (*card_flush)(void);
+static u32 (*card_room)(void);
 static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 {
 	struct sk_buff *s = r->skb;
@@ -63,6 +66,12 @@ static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 		cmd[i].func = le32_get_bits(h->hdr0, H2C_HDR_FUNC);
 		if (cmd[i].cat == H2C_CAT_MAC && cmd[i].cls == H2C_CL_MAC_ADDR_CAM_UPDATE)
 			on_old_key_out();
+		if (card_told && cmd[i].cat == H2C_CAT_MAC)
+			card_told(cmd[i].d + 8, cmd[i].cls, cmd[i].func, le32_get_bits(h->hdr0, H2C_HDR_H2C_SEQ));
+	} else if (card_take) {
+		nframes++;
+		card_take(s, r->desc_info.sec_en);
+		return 0;
 	} else {
 		unsigned i = nframes++ % ARRAY_SIZE(frame);
 		frame[i].di = r->desc_info;
@@ -73,11 +82,11 @@ static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 	return 0;
 }
 static void nop_kick(struct rtw89_dev *d, u8 c) {}
-static void nop_flush(struct rtw89_dev *d, u32 q, bool drop) {}
+static void nop_flush(struct rtw89_dev *d, u32 q, bool drop) { if (card_flush) card_flush(); }
 static void nop(struct rtw89_dev *d) {}
 static int zero(struct rtw89_dev *d) { return 0; }
 static void nop_b(struct rtw89_dev *d, bool b) {}
-static u32 room(struct rtw89_dev *d, u8 c) { return 64; }
+static u32 room(struct rtw89_dev *d, u8 c) { return card_room && c != 12 /* commands */ ? card_room() : 64; }
 static u32 cfg32(struct rtw89_dev *d, u32 a) { return 0; }
 static const struct rtw89_hci_ops bus = { .tx_write = tx_write, .tx_kick_off = nop_kick, .flush_queues = nop_flush, .reset = nop,
 	.start = zero, .stop = nop, .pause = nop_b, .switch_mode = nop_b, .recalc_int_mit = nop, .read8 = rd8, .read16 = rd16, .read32 = rd32,
@@ -618,29 +627,30 @@ static void test_join(void)
 	OK(got_data == 4 && S.rx_ba[0].r.head == 1605);				/* after the wait it goes on without 1603 */
 	rx_data(0, 1605 + 70, 90, 15); OK(got_data == 4 && S.rx_ba[0].r.head == 1605 + 70 - 63);
 	test_strangers(); test_windows(); test_new_key();
-	rtw_sta_leave(); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
+	rtw_sta_leave(0); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
-	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();				/* and again */
+	OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0);				/* and again */
 	/* heard while the driver still took the card to be on the channel before: it names channel 36 itself */
 	rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 1, beacon, sizeof beacon, 0, 2462));
-	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();
+	OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0);
 	/* in a crowded place: 200 other networks heard after this one, on a channel where only a network that was heard may be joined */
 	for (int i = 0; i < 1000; i++) {
 		u8 other[6] = { 2, 0x77, 0, 0, (u8)(i >> 8), (u8)i };
-		if (i == 200) { OK(rtw_sta_join(&b) == 0); rtw_sta_leave(); }
+		if (i == 200) { OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0); }
 		/* and 800 more, more than are remembered, while this one is heard now and then as in life */
 		if (i > 200 && i % 100 == 0)
 			rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 1, beacon, sizeof beacon, 0, 5180));
 		rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", other, other, 1, beacon, sizeof beacon, 0, 5180));
 	}
-	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();
+	OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0);
 	{ static u8 ies24[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108, 3, 1, 11 }; u8 bc24[12 + sizeof ies24] = { 0 };
 	  b.channel = 11; b.ies = ies24; b.ies_len = sizeof ies24; memcpy(bc24 + 12, ies24, sizeof ies24);
 	  rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 2, bc24, sizeof bc24, 0, 2462));
-	  OK(rtw_sta_join(&b) == 0); test_power("channel 11, 20 MHz"); rtw_sta_leave(); }
+	  OK(rtw_sta_join(&b) == 0); test_power("channel 11, 20 MHz"); rtw_sta_leave(0); }
 }
 
-int main(void)
+/* Realtek's code up to where rtw_sta_start() leaves it. Not without the firmware file */
+static bool begin(void)
 {
 	const struct rtw89_driver_info *info = (void *)rtw_pci_driver_rtw89_8852ce_driver->id_table[0].driver_data;
 	struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data };
@@ -649,10 +659,8 @@ int main(void)
 	host_fw_dir = getenv("RTW89_FW");
 	rtw_lnx_start(); host_threads(); usleep(2000);
 	test_helpers();
-	if (!host_fw_dir) {
-		printf("rtw89: %d checks, %d failed (RTW89_FW not set: the driver's own code was not run)\n", checks, bad);
-		return bad != 0;
-	}
+	if (!host_fw_dir)
+		return false;
 	S.ev = ev;
 	rtw_os_lock();
 	dev = rtw89_alloc_ieee80211_hw(&d, 65536, info);
@@ -680,6 +688,15 @@ int main(void)
 	{ int r = S.hw->ops->add_interface(S.hw, S.vif); if (r) printf("  add_interface: %d\n", r); OK(r == 0); }
 	S.started = true;
 	wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+	return true;
+}
+
+int main(void)
+{
+	if (!begin()) {
+		printf("rtw89: %d checks, %d failed (RTW89_FW not set: the driver's own code was not run)\n", checks, bad);
+		return bad != 0;
+	}
 	test_scan(); test_join();
 	rtw_os_lock();
 	printf("rtw89: %d checks, %d failed; %u commands, %u frames, %u packets not freed\n", checks, bad, ncmd, nframes, rtw_skb_outstanding());

@@ -298,6 +298,7 @@ public:
 
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
 	uint16_t lastSeq[ANX_RX_SEQ_COUNTS];
+	bool openNet = false;                 /* joined without encryption */
 	volatile bool eapolProtected = false; /* the last EAPOL frame came protected: the answer goes the same way */
 	/* the keys in the firmware: the same one again is not installed a second time (pairwise, then group 0-3) */
 	struct { uint8_t key[32]; bool valid; } keyIn[5] = {};
@@ -437,6 +438,9 @@ public:
 	virtual int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendAuth();
 	int sendAssoc(const WiFiJoinParams &p);
+	bool txDrained(uint32_t ms);
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	int changePairwise(const uint8_t *key, uint32_t len);
 	void groupRekey();
 	bool readMem(uint32_t addr, uint32_t *out, uint32_t dwords);
 	void dumpFwError();
@@ -2760,6 +2764,7 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		lastBeaconMs = nowMs();
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	txGateFor(state, openNet, keysSet);
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -2798,6 +2803,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	cur = *b;
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
 	bzero(keyIn, sizeof keyIn);
 	eapolProtected = false;
@@ -2994,6 +3000,16 @@ int IwlBackend::setKey(const WiFiKey &k)
 {
 	if (!up || linkState < kLinkKeying)
 		return kWiFiErrNotUp;
+	if (k.pairwise && linkState == kLinkUp) {
+		if (keyThere(true, k.index, k.key, k.keyLen))
+			return kWiFiOK;
+		int c = changePairwise(k.key, k.keyLen);
+		if (c) {
+			deauthReason = 1;
+			post(EV_DEAUTH);
+		}
+		return c;
+	}
 	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
 	if (!r && k.pairwise) {
 		keysSet = true;
@@ -3025,8 +3041,14 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	txQuiet = false;
 	IOLockUnlock(evLock);
 	closeTx(true);
-	if (staAdded && dataQueue >= 0)
+	txStop(kGateShut, [] { IOSleep(1); });
+	if (staAdded && dataQueue >= 0) {
 		flushStation();
+		/* no frame may outlive the key it is to be sent under: with a dead firmware nothing below reaches the card, and
+		 * the reset that follows empties the queue */
+		if (!fwDead && !txDrained(200))
+			fwFailed("frames left in the queue on leaving");
+	}
 	if (macAdded && macAssoc)
 		macContext(FW_CTXT_ACTION_MODIFY, false);       /* iwx_run_stop: the firmware stops following the AP */
 	unprotectSession();
@@ -3148,6 +3170,30 @@ void IwlBackend::removePairwiseKey()
 	sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 }
 
+/* the card has sent, or given up on, every frame it was given */
+bool IwlBackend::txDrained(uint32_t ms)
+{
+	for (uint32_t i = 0; i < ms && txPending() && !fwDead; i += 2)
+		IOSleep(2);
+	return !txPending();
+}
+
+/* a new pairwise key while the link is up. Both keys have id 0, so the old one goes first, and in between
+ * the card has none: no frame is sent while a key is changed. On an error the gate stays shut and the caller leaves */
+int IwlBackend::changePairwise(const uint8_t *key, uint32_t len)
+{
+	int r = kWiFiErrTimeout;
+	if (holdTx()) {
+		removePairwiseKey();
+		keyIn[0].valid = false;
+		r = installKey(true, 0, key, len, nullptr);
+	}
+	LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed, leaving" : "installed");
+	txOpen(r ? kGateShut : kGateKeyed);
+	client->wifiTxSpace();
+	return r;
+}
+
 /* EAPOL while the link is up: the AP's group key handshake (a GTK rekey); message 2 goes back under the PTK */
 void IwlBackend::groupRekey()
 {
@@ -3171,18 +3217,16 @@ void IwlBackend::groupRekey()
 	}
 	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
 		LOG("message 3 again: answered, the pairwise key stays as it is");
+	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
+	if (ev & ANX_WPA_EV_INSTALL_PTK)
+		holdTx();
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen, eapolProtected);
 	if (ev & ANX_WPA_EV_INSTALL_PTK) {
-		/* message 4 goes out under the old key, and so do data frames already queued: let the data queue drain
-		 * before the key changes, or the AP drops them (it has switched keys), then remove the old key and add the
-		 * new one. Without extended key IDs both keys use id 0, so they cannot overlap. */
-		for (int i = 0; i < 100 && (dataWrite & (kDataQueueSize - 1)) != dataRead; i++)
-			IOSleep(2);
-		removePairwiseKey();
-		keyIn[0].valid = false;
-		int r = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
-		LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed" : "installed");
+		if (changePairwise(anx_wpa_tk(&wpa), 16)) {
+			doDisconnect(1, true);
+			return;
+		}
 	}
 	if (ev & ANX_WPA_EV_INSTALL_GTK) {
 		int r = installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
@@ -3359,6 +3403,7 @@ void IwlBackend::ctlLoop()
 /* the link and everything the firmware knew are gone; the device is reset */
 void IwlBackend::dropDevice(int reason)
 {
+	txStop(kGateShut, [] { IOSleep(1); });
 	LOG("%u interrupts in this run (%u receive passes only the poll found)", irqCount, pollFound);
 	up = false;
 	if (linkState != kLinkDown)

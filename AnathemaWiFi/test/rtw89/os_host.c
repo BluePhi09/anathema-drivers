@@ -18,6 +18,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;	/* one for all: whoever wakes looks again */
 static uint64_t skipped, generation;
 static __thread int have_lock;
+__thread void (*host_on_sleep)(void);
 unsigned host_logs; char host_last[512];
 size_t host_mem; int host_quiet; uint8_t host_cfg[4096];
 void rtw_lnx_worker(int wiphy);
@@ -51,6 +52,8 @@ void rtw_os_sleep_us(uint64_t us)
 	rtw_os_unlock();
 	__atomic_add_fetch(&skipped, us * 1000, __ATOMIC_RELAXED);
 	usleep(5);
+	if (host_on_sleep)
+		host_on_sleep();
 	rtw_os_lock();
 }
 int rtw_os_wait(void *chan, uint64_t ns)

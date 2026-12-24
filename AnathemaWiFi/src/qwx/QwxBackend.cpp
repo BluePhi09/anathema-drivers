@@ -226,6 +226,7 @@ public:
 	Bss cur{};
 	uint16_t aid = 0;
 	uint16_t mgmtSeq = 0;
+	bool openNet = false;
 	volatile bool keysSet = false, externalSupplicant = false, assocDone = false;
 	struct anx_wpa wpa;
 	uint16_t deauthReason = 0;
@@ -270,6 +271,9 @@ public:
 	void checkAp();
 	void rekey();
 	int restartIfNeeded();
+	bool txDrained(uint32_t ms);
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	int changePairwise(const uint8_t *key, uint32_t len);
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendMgmt(uint16_t fc, const uint8_t *body, uint32_t len);
 	int sendAssoc(const WiFiJoinParams &p);
@@ -1584,6 +1588,7 @@ void QwxBackend::setLink(uint32_t state, int reason)
 	linkState = state;
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	txGateFor(state, openNet, keysSet);
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -1640,6 +1645,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 	}
 	cur = *b;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
@@ -1847,6 +1853,14 @@ int QwxBackend::setKey(const WiFiKey &k)
 		return kWiFiErrNotUp;
 	if (k.cipher != kCipherCCMP)
 		return kWiFiErrUnsupported;
+	if (k.pairwise && linkState == kLinkUp) {
+		int c = changePairwise(k.key, k.keyLen);
+		if (c) {
+			deauthReason = 1;
+			post(EV_DEAUTH);
+		}
+		return c;
+	}
 	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
 	if (!r && k.pairwise) {
 		keysSet = true;
@@ -1855,18 +1869,50 @@ int QwxBackend::setKey(const WiFiKey &k)
 	return r;
 }
 
+/* the card has sent, or given up on, every frame it was given */
+bool QwxBackend::txDrained(uint32_t ms)
+{
+	for (uint32_t i = 0;; i += 2) {
+		lock();
+		bool idle = !qwx_card_tx_waiting(card);
+		unlock();
+		if (idle || i >= ms)
+			return idle;
+		IOSleep(2);
+	}
+}
+
+/* a new pairwise key while the link is up: no frame is sent while a key is changed. On an error the gate stays shut and
+ * the caller leaves */
+int QwxBackend::changePairwise(const uint8_t *key, uint32_t len)
+{
+	int r = holdTx() ? installKey(true, 0, key, len, nullptr) : kWiFiErrTimeout;
+	LOG("pairwise rekey: %s", r ? "failed, leaving" : "done");
+	txOpen(r ? kGateShut : kGateKeyed);
+	client->wifiTxSpace();
+	return r;
+}
+
 void QwxBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
 	assocDone = false;
+	txStop(kGateShut, [] { IOSleep(1); });
 	if (sendDeauth && linkState != kLinkDown) {
 		uint8_t body[2];
 		wle16(body, reason);
 		sendMgmt(0x00c0, body, 2);
 		IOSleep(20);
 	}
-	lock();
-	qwx_card_leave(card);
-	unlock();
+	/* no frame may outlive the key it is to be sent under: a card that keeps some starts anew, which empties it */
+	if (!txDrained(1000)) {
+		LOG("frames left in the card on leaving");
+		if (up)                         /* else powerOff() is about to stop it */
+			post(EV_FW_ERROR);
+	} else {
+		lock();
+		qwx_card_leave(card);
+		unlock();
+	}
 	keysSet = txQuiet = false;
 	csaAt = 0;
 	bzero(inUse, sizeof inUse);
@@ -1950,10 +1996,15 @@ void QwxBackend::rekey()
 		doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
 		return;
 	}
+	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
+	if (ev & ANX_WPA_EV_INSTALL_PTK)
+		holdTx();
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		LOG("pairwise rekey: %s", installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr) ? "failed" : "done");
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && changePairwise(anx_wpa_tk(&wpa), 16)) {
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_INSTALL_GTK)
 		LOG("group key %d from the AP: %s", wpa.gtk_idx, installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk,
 		    (uint32_t)wpa.gtk_len, wpa.gtk_rsc) ? "not installed" : "installed");
@@ -1981,6 +2032,7 @@ void QwxBackend::ctlLoop()
 		}
 		if (got & EV_FW_ERROR) {
 			LOG("firmware error: the device is stopped");
+			txStop(kGateShut, [] { IOSleep(1); });
 			up = false;
 			scanning = keysSet = assocDone = txQuiet = false;
 			csaAt = 0;

@@ -82,7 +82,7 @@ public:
 	IOReturn infraRequest(bool isSet, int request, void *data);
 	IOReturn setStationMac(const uint8_t *mac);
 	void linkStateUpdate(const apple80211_wcl_update_link_state *d);
-	int backendTx(const void *frame, size_t len) { return be ? be->tx(frame, len) : -1; }
+	int backendTx(const void *frame, size_t len) { return be ? be->send(frame, len) : -1; }
 	bool testLinkHeld() const { return testJoined && phase == kConnected; }
 	IOWorkLoop *workQueue() const { return (IOWorkLoop *)wq; }
 	bool radioIsOn() const { return radioOn; }

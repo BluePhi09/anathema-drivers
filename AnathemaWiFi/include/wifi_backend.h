@@ -201,6 +201,26 @@ class WiFiBackend {
 public:
 	virtual ~WiFiBackend() {}
 
+	/* (1.9) what a front end calls to send a frame, instead of tx(), whose answers it gives: no frame passes that the
+	 * state of the link and its key does not allow, whatever the card would do with it. Never blocks. */
+	int send(const void *frame, size_t len)
+	{
+		const uint8_t *eth = (const uint8_t *)frame;
+		if (len < 14)
+			return kWiFiErrInval;
+		/* counted before the gate is looked at: txStop() sets the gate, then waits for the count */
+		__sync_fetch_and_add(&txInside, 1);
+		int g = txGate, r;
+		if (g == kGateHeld)
+			r = kWiFiErrBusy;
+		else if (g == kGateOpenNet || g == kGateKeyed || (g == kGateKeying && eth[12] == 0x88 && eth[13] == 0x8e))
+			r = tx(frame, len);
+		else
+			r = kWiFiErrNotUp;
+		__sync_fetch_and_sub(&txInside, 1);
+		return r;
+	}
+
 	/* boot the firmware and read the NVM. Blocks (up to ~2 s). */
 	virtual int powerOn() = 0;
 	/* stop the device; drops the link without callbacks. Blocks briefly. */
@@ -219,7 +239,7 @@ public:
 	/* install a key (kJoinExternalSupplicant only; the internal supplicant installs its own). May block. */
 	virtual int setKey(const WiFiKey &k) = 0;
 
-	/* queue one Ethernet II frame for transmission. Never blocks: kWiFiErrBusy when full, kWiFiErrNotUp when the
+	/* the backend's part of send(). Queue one Ethernet II frame for transmission. Never blocks: kWiFiErrBusy when full, kWiFiErrNotUp when the
 	 * port is not open (EAPOL may be sent from kLinkKeying). */
 	virtual int tx(const void *frame, size_t len) = 0;
 
@@ -237,6 +257,37 @@ public:
 	 * A backend that takes it applies the country's radio rules, and the world's strictest while it is "00".
 	 * Any time, before powerOn() too; returns at once. Pass only what someone said (the user, macOS): never a guess. */
 	virtual int setCountry(const char cc[2]) { (void)cc; return kWiFiErrUnsupported; }
+
+protected:
+	/* (1.9) the gate of send(). Shut until the backend says otherwise: one that never does sends nothing */
+	enum TxGate : int {
+		kGateShut = 0,
+		kGateKeying,            /* EAPOL only */
+		kGateOpenNet,           /* everything: a network without encryption */
+		kGateKeyed,             /* everything: the card has the pairwise key */
+		kGateHeld,              /* the key is being changed: Busy; wifiTxSpace() when it is over */
+	};
+	void txOpen(TxGate g) { __sync_synchronize(); txGate = g; __sync_synchronize(); }
+	/* the gate for a link state; up in a protected network without a key is shut */
+	void txGateFor(uint32_t state, bool openNet, bool keyed)
+	{
+		txOpen(state == kLinkUp ? (openNet ? kGateOpenNet : keyed ? kGateKeyed : kGateShut) :
+		    state == kLinkKeying ? kGateKeying : kGateShut);
+	}
+	/* shut or hold the gate, and wait until nobody is in tx() any more: from here on the card's queue only gets shorter.
+	 * SLEEP1 sleeps a millisecond. Not with a lock held that tx() takes */
+	template<class F> bool txStop(TxGate g, F sleep1)
+	{
+		txOpen(g);
+		for (int i = 0; i < 1000; i++) {
+			if (!txInside)          /* seen once is enough: whoever comes now is sent away */
+				return true;
+			sleep1();
+		}
+		return false;
+	}
+private:
+	volatile int txGate = kGateShut, txInside = 0;
 };
 
 } /* namespace anxwifi */

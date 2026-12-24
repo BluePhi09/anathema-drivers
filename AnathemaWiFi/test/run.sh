@@ -63,3 +63,14 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
+# the gate every frame passes, with real threads
+clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
+"$t/test_gate"
+# the Intel driver's own source on a stand-in for IOKit (test/host): a new key waits until the card has sent what it holds
+sh test/host/forward.sh "$t/rekey"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/$(basename $f).o"; O="$O $t/rekey/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
+OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh

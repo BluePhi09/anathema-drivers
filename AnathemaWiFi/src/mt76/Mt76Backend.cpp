@@ -267,7 +267,7 @@ public:
 	volatile bool leaving = false;          /* the access point announced a move: this link is over */
 	uint16_t lastSeq[kNoTid + 1];
 	bool staAdded = false, bssSet = false, rocHeld = false;
-	bool keysSet = false, externalSupplicant = false;
+	bool keysSet = false, externalSupplicant = false, openNet = false;
 	struct anx_wpa wpa;
 	uint8_t mgmtFrame[512];
 	uint32_t mgmtLen = 0;
@@ -377,6 +377,9 @@ public:
 	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int removeGroupKey();
+	bool txDrained(uint32_t ms);
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	int changePairwise(const uint8_t *key, uint32_t len);
 	void groupRekey();
 	const Bss *findBss(const WiFiJoinParams &p);
 	void forgetBss(const uint8_t *bssid);
@@ -2601,6 +2604,7 @@ void Mt76Backend::setLink(uint32_t state, int reason)
 		LOG("interrupts: %u; packets found by the poll instead: %u times", irqCount, pollFound);
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	txGateFor(state, openNet, keysSet);
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -2656,6 +2660,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	cur = *b;
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
 	aid = 0;
 	IOSimpleLockLock(pnLock);
@@ -2857,6 +2862,14 @@ int Mt76Backend::setKey(const WiFiKey &k)
 		return kWiFiErrNotUp;
 	if (k.cipher != kCipherCCMP || k.keyLen != 16)
 		return kWiFiErrUnsupported;
+	if (k.pairwise && linkState == kLinkUp) {
+		int c = changePairwise(k.key, k.keyLen);
+		if (c) {
+			deauthReason = 1;
+			post(EV_DEAUTH);
+		}
+		return c;
+	}
 	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
 	if (!r && k.pairwise) {
 		roc(false);
@@ -2870,6 +2883,7 @@ void Mt76Backend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
 	assocDone = false;
 	txOff = true;
+	txStop(kGateShut, [] { IOSleep(1); });
 	if (sendDeauth && staAdded) {
 		uint8_t b[2];
 		wle16(b, reason);
@@ -2885,13 +2899,13 @@ void Mt76Backend::doDisconnect(uint16_t reason, bool sendDeauth)
  * already given to the chip leave first: they name the record by its index */
 void Mt76Backend::leave()
 {
-	for (int i = 0; i < 50; i++) {
-		IOSimpleLockLock(txLock);
-		bool idle = tokenFreeN == kTokens;
-		IOSimpleLockUnlock(txLock);
-		if (idle || !dmaOn)
-			break;
-		IOSleep(2);
+	/* no frame may outlive the key it is to be sent under: a card that keeps some starts anew, which empties it */
+	if (dmaOn && !txDrained(1000)) {
+		LOG("frames left in the card on leaving");
+		bssSet = staAdded = false;
+		if (up)                         /* else powerOff() is about to stop it */
+			post(EV_FW_ERROR);
+		return;
 	}
 	roc(false);
 	if (bssSet)
@@ -2906,6 +2920,30 @@ void Mt76Backend::leave()
 }
 
 /* ---- the control thread ------------------------------------------------------------------------------------------ */
+
+/* the card has sent, or given up on, every frame it was given */
+bool Mt76Backend::txDrained(uint32_t ms)
+{
+	for (uint32_t i = 0;; i += 2) {
+		IOSimpleLockLock(txLock);
+		bool idle = tokenFreeN == kTokens;
+		IOSimpleLockUnlock(txLock);
+		if (idle || i >= ms)
+			return idle;
+		IOSleep(2);
+	}
+}
+
+/* a new pairwise key while the link is up: no frame is sent while a key is changed. On an error the gate stays shut and
+ * the caller leaves */
+int Mt76Backend::changePairwise(const uint8_t *key, uint32_t len)
+{
+	int r = holdTx() ? installKey(true, 0, key, len, nullptr) : kWiFiErrTimeout;
+	LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed, leaving" : "installed");
+	txOpen(r ? kGateShut : kGateKeyed);
+	client->wifiTxSpace();
+	return r;
+}
 
 /* EAPOL while the link is up: a group rekey, or a new 4-way handshake (a pairwise rekey). The pairwise key changes
  * in place (one key id), so the frames already queued under the old key leave first, or the AP would drop them */
@@ -2930,19 +2968,14 @@ void Mt76Backend::groupRekey()
 	}
 	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
 		LOG("message 3 again: answered, the pairwise key stays as it is");
+	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
+	if (ev & ANX_WPA_EV_INSTALL_PTK)
+		holdTx();
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
-	if (ev & ANX_WPA_EV_INSTALL_PTK) {
-		for (int i = 0; i < 100; i++) {
-			IOSimpleLockLock(txLock);
-			bool idle = tokenFreeN == kTokens;
-			IOSimpleLockUnlock(txLock);
-			if (idle)
-				break;
-			IOSleep(2);
-		}
-		int r = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
-		LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed" : "installed");
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && changePairwise(anx_wpa_tk(&wpa), 16)) {
+		doDisconnect(1, true);
+		return;
 	}
 	if (ev & ANX_WPA_EV_INSTALL_GTK) {
 		int r = installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
@@ -2966,6 +2999,7 @@ void Mt76Backend::ctlLoop()
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");
+				txStop(kGateShut, [] { IOSleep(1); });
 				up = false;
 				dmaOn = false;
 				wr(MT_WFDMA0_HOST_INT_ENA, 0);

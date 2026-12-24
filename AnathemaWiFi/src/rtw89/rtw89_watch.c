@@ -12,12 +12,13 @@
 #include "linux/core.h"
 #include "linux/fw.h"
 #include "linux/mac.h"
+#include "linux/ps.h"
 
 #define SILENT_NS (8 * NSEC_PER_SEC)
 #define WORDS_MIN 16		/* messages heard before anything is concluded */
 #define COMMANDS_MIN 16		/* commands without any */
 
-static struct { u32 words, unanswered; u8 seq; u64 since, longest; u8 told; bool any; } W;	/* SINCE: the first unanswered command */
+static struct { u32 words, unanswered; u8 seq; u64 since, longest; u8 told; bool any, ever; } W;	/* SINCE: the first unanswered command */
 
 void rtw_watch_start(struct ieee80211_hw *hw)
 {
@@ -43,8 +44,20 @@ u8 rtw_command_number(struct ieee80211_hw *hw)
 	return ((struct rtw89_dev *)hw->priv)->fw.h2c_seq;
 }
 
+/* has this firmware ever said that it finished such a change? */
+bool rtw_address_speaks(void) { return W.ever; }
+
 /* Has the firmware finished a change of the card's address memory (which of the keys are in use) that was command SINCE or later? */
 bool rtw_address_told(u8 since) { return W.any && (u8)(W.told - since) < 128; }
+
+/* The card sends nothing more until it starts anew, whatever it still has. False if it can't be told */
+bool rtw_mute(struct ieee80211_hw *hw)
+{
+	struct rtw89_dev *dev = hw->priv;
+	u32 was;
+	rtw89_leave_ps_mode(dev);
+	return !rtw89_chip_stop_sch_tx(dev, RTW89_MAC_0, &was, RTW89_SCH_TX_SEL_ALL);
+}
 
 /* fw.c, with each message of the firmware */
 void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h)
@@ -56,7 +69,7 @@ void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h)
 		if (le32_get_bits(a->w2, RTW89_C2H_DONE_ACK_W2_CLASS) == H2C_CL_MAC_ADDR_CAM_UPDATE &&
 		    le32_get_bits(a->w2, RTW89_C2H_DONE_ACK_W2_FUNC) == H2C_FUNC_MAC_ADDR_CAM_UPD) {
 			W.told = (u8)(w2 >> 24);
-			W.any = true;
+			W.any = W.ever = true;
 		}
 	}
 	count(dev);

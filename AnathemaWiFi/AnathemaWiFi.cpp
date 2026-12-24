@@ -534,7 +534,7 @@ UInt32 AnathemaWiFi::outputPacket(mbuf_t m, void *)
 		freePacket(m);
 		return kIOReturnOutputDropped;
 	}
-	int r = be->tx(txBuf, len);
+	int r = be->send(txBuf, len);
 	if (r == kWiFiErrBusy) {
 		txStalls++;
 		return kIOReturnOutputStall;     /* the queue keeps the packet; wifiTxSpace() restarts it */
@@ -910,7 +910,7 @@ void AnathemaWiFi::eapolTick(IOTimerEventSource *)
 			memcpy(out + 6, sup.spa, 6);
 			out[12] = 0x88;
 			out[13] = 0x8e;
-			int r = be->tx(out, outLen + 14);
+			int r = be->send(out, outLen + 14);
 			LOG("external supplicant: EAPOL-Key out (%u bytes) through tx(): %d", (unsigned)outLen, r);
 		}
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {

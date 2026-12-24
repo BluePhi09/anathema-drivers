@@ -803,7 +803,7 @@ static void trace_run(const char *file)
 	OK(rtw_sta_set_key(1, 0, tk, NULL) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0); OK(rtw_sta_authorize() == 0);
 	for (int i = 0; i < 300; i++) { rtw_sta_tx(eth, 600); usleep(1000); }
 	usleep(100000);
-	rtw_sta_leave(); rtw_sta_stop(); rtw_sta_remove(); gone(__LINE__);
+	rtw_sta_leave(0); rtw_sta_stop(); rtw_sta_remove(); gone(__LINE__);
 	fclose(trace); trace = NULL;
 }
 

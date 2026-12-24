@@ -48,6 +48,7 @@ enum {
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
 	kScanMs = 20000,          /* two firmware scans, of 11 and 27 channels, take about five seconds */
+	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
 	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
 	kTxFrame = 1600,
@@ -83,7 +84,6 @@ struct Bss {
 struct Note { uint32_t len; uint8_t mgmt, channel; int8_t rssi; uint8_t reserved; };
 
 inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-inline void wle16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 const uint8_t zeroMac[6] = {};
 
 uint64_t nowMs()
@@ -139,7 +139,7 @@ private:
 	IOPCIDevice *pci;
 	WiFiBackendClient *client;
 	bool osUp = false, probed = false;
-	volatile bool up = false, awaitRadio = false;
+	volatile bool up = false, awaitRadio = false, startAnew = false;
 	IONotifier *sleepWake = nullptr;
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
@@ -185,6 +185,7 @@ private:
 	unsigned bands = 0;
 	volatile uint32_t linkState = kLinkDown;
 	uint16_t aid = 0;
+	bool openNet = false;
 	volatile bool keysSet = false, externalSupplicant = false;
 	struct anx_wpa wpa;
 	uint16_t deauthReason = 0;
@@ -199,6 +200,8 @@ private:
 	void apSays(const uint8_t *ies, uint32_t len);
 	void pushTx();
 	void dropTx();
+	bool txDrained(uint32_t ms);
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
 
 	int probe();
 	void unprobe();
@@ -207,6 +210,7 @@ private:
 	int doJoin(const WiFiJoinParams &p);
 	int shake();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	int changePairwise(const uint8_t *key, uint32_t len);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void checkAp();
 	void rekey();
@@ -538,6 +542,21 @@ void Rtw89Backend::dropTx()
 	IOLockUnlock(pushLock);
 }
 
+/* all that macOS gave us is out of the card, or given up. MS: how long that may take, not counting a scan that holds frames back */
+bool Rtw89Backend::txDrained(uint32_t ms)
+{
+	for (uint64_t start = nowMs(), end = start + ms;; IOSleep(1)) {
+		pushTx();
+		int n = rtw_sta_waiting();
+		if (!n && txHead == txTail)
+			return true;
+		if (n < 0 && nowMs() < start + kScanHoldMs)
+			end = nowMs() + ms;
+		if (nowMs() >= end)
+			return false;
+	}
+}
+
 int Rtw89Backend::sendEapol(const uint8_t *eapol, size_t len)
 {
 	uint8_t b[14 + 512];
@@ -669,7 +688,7 @@ int Rtw89Backend::powerOn()
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
 	}
 	macDirty = false;
-	awaitRadio = false;
+	awaitRadio = startAnew = false;
 	dropTx();
 	struct rtw_xnu_counts c;
 	rtw_xnu_counts(&c);
@@ -808,6 +827,7 @@ void Rtw89Backend::setLink(uint32_t state, int reason)
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	sayAt = state == kLinkUp ? nowMs() + 30000 : 0;
+	txGateFor(state, openNet, keysSet);
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -821,10 +841,8 @@ int Rtw89Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uin
 	KeyInUse &have = inUse[pairwise ? 4 : idx];
 	if (have.set && !memcmp(have.key, key, 16))
 		return kWiFiOK;
-	if (pairwise) {
-		pushTx();
-		rtw_sta_flush();
-	}
+	if (pairwise && linkState != kLinkUp)
+		txDrained(1000);                /* message 4 is still to go out in clear; when up, changePairwise() has waited */
 	int r = rtw_sta_set_key(pairwise, idx, key, rsc);
 	if (r) {
 		LOG("%s key %u not installed (%d)", pairwise ? "pairwise" : "group", idx, r);
@@ -872,6 +890,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	*cur = *b;
 	cur->r.ies = cur->ies;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
 	bool own = p.security == kWiFiSecWPA2PSK && !externalSupplicant;
 	if (own) {
@@ -1072,6 +1091,14 @@ int Rtw89Backend::setKey(const WiFiKey &k)
 		return kWiFiErrNotUp;
 	if (k.cipher != kCipherCCMP)
 		return kWiFiErrUnsupported;
+	if (k.pairwise && linkState == kLinkUp) {
+		int c = changePairwise(k.key, k.keyLen);
+		if (c) {
+			deauthReason = 1;
+			post(EV_DEAUTH);
+		}
+		return c;
+	}
 	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
 	if (!r && k.pairwise && linkState == kLinkKeying) {
 		if ((r = wifiErr(rtw_sta_authorize())))
@@ -1082,16 +1109,29 @@ int Rtw89Backend::setKey(const WiFiKey &k)
 	return r;
 }
 
+/* a new pairwise key while the link is up. On an error the gate stays shut and the caller leaves */
+int Rtw89Backend::changePairwise(const uint8_t *key, uint32_t len)
+{
+	if (len == 16 && inUse[4].set && !memcmp(inUse[4].key, key, 16))
+		return kWiFiOK;
+	uint64_t t0 = nowMs();
+	int r = holdTx() ? installKey(true, 0, key, len, nullptr) : kWiFiErrTimeout;
+	LOG("pairwise rekey: %s after %llu ms", r ? "failed, leaving" : "done", nowMs() - t0);
+	txGateFor(linkState, openNet, !r);
+	client->wifiTxSpace();
+	return r;
+}
+
 void Rtw89Backend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
-	if (sendDeauth && linkState != kLinkDown) {
-		uint8_t body[2];
-		wle16(body, reason);
-		if (rtw_sta_tx_mgmt(0x00c0, body, 2) == 0)
-			rtw_sta_flush();
-	}
-	rtw_sta_leave();
+	txStop(kGateShut, [] { IOSleep(1); });
 	dropTx();
+	if (rtw_sta_leave(sendDeauth && linkState != kLinkDown ? reason : 0)) {
+		LOG("frames left in the card on leaving: it starts anew");
+		startAnew = true;
+		if (up)                         /* else powerOff() is about to stop it */
+			post(EV_FW_ERROR);
+	}
 	keysSet = false;
 	bzero(inUse, sizeof inUse);
 	setLink(kLinkDown, reason);
@@ -1137,10 +1177,18 @@ void Rtw89Backend::rekey()
 		doDisconnect(ANX_WPA_REASON_IE_DIFFERS, true);
 		return;
 	}
+	/* message 4 goes out under the old key, behind the frames already queued */
+	if (ev & ANX_WPA_EV_INSTALL_PTK)
+		holdTx();
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		LOG("pairwise rekey: %s", installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr) ? "failed" : "done");
+	if (ev & ANX_WPA_EV_INSTALL_PTK) {
+		int r = changePairwise(anx_wpa_tk(&wpa), 16);
+		if (r) {
+			doDisconnect(1, true);
+			return;
+		}
+	}
 	if (ev & ANX_WPA_EV_INSTALL_GTK)
 		LOG("group key %d from the AP: %s", wpa.gtk_idx, installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk,
 		    (uint32_t)wpa.gtk_len, wpa.gtk_rsc) ? "not installed" : "installed");
@@ -1150,6 +1198,7 @@ void Rtw89Backend::rekey()
 void Rtw89Backend::fatal()
 {
 	LOG("firmware error: the device is stopped");
+	txStop(kGateShut, [] { IOSleep(1); });
 	up = false;
 	scanning = keysSet = false;
 	dropTx();
@@ -1188,8 +1237,9 @@ void Rtw89Backend::radioMoved()
 		LOG("the radio was switched off");
 		up = false;
 		if (linkState != kLinkDown) {
-			rtw_sta_leave();
+			txStop(kGateShut, [] { IOSleep(1); });
 			dropTx();
+			rtw_sta_leave(0);
 			bzero(inUse, sizeof inUse);
 		}
 		rtw_sta_stop();
@@ -1274,7 +1324,7 @@ void Rtw89Backend::ctlLoop()
 			doDisconnect(15 /* 4-way handshake timeout */, true);
 			client->wifiLinkChanged(kLinkDown, kWiFiErrTimeout);
 		}
-		if (!(got & EV_REQUEST)) {
+		if (startAnew || !(got & EV_REQUEST)) {         /* (startAnew: fatal() comes next) */
 			ctlBusy = false;
 			continue;
 		}

@@ -8,3 +8,4 @@ void host_threads(void);
 extern char host_bar[1 << 20]; extern volatile int host_kicked; extern int host_dma_fail; extern unsigned host_dma_blocks;
 int host_locked(void);					/* does this thread hold the card lock */
 void *host_dma(uint64_t bus, size_t n);		/* NULL if any of it isn't memory the driver has now */
+extern __thread void (*host_on_sleep)(void);	/* called when this thread sleeps, without the card lock */

@@ -807,6 +807,13 @@ qwx_card_tx_data(struct qwx_softc *sc, const uint8_t *hdr, size_t hdrlen, const 
 	return qwx_dp_tx(sc, &sc->sc_vif, 0, &sc->sc_bss.ni, m);
 }
 
+/* data frames the card has not reported yet */
+int
+qwx_card_tx_waiting(struct qwx_softc *sc)
+{
+	return sc->sc_running && sc->sc_joined == 3 && sc->dp.tx_ring[0].queued > 0;
+}
+
 const uint8_t *qwx_card_mac(struct qwx_softc *sc) { return sc->mac_addr; }
 const char *qwx_card_name(struct qwx_softc *sc) { return sc->hw_params.name; }
 uint32_t qwx_card_fwver(struct qwx_softc *sc) { return sc->qmi_target.fw_version; }

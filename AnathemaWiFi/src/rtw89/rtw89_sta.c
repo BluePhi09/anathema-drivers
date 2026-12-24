@@ -24,7 +24,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
 void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
-u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since);	/* the same */
+u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw);	/* the same */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
 struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
@@ -43,7 +43,7 @@ static struct sta_ctx {
 	struct { u8 state, token, tries; u64 asked; } tx_ba[NTIDS]; struct wiphy_delayed_work ba_work;
 	/* keys */
 	struct ieee80211_key_conf *ptk, *gtk[4];
-	bool secure, rekey;				/* had a pairwise key since it joined: nothing goes in clear any more; keys are being changed */
+	bool secure, keyless;				/* had a pairwise key since it joined; it is gone or going: no data frame is sent */
 	struct anx_ccmp_replay rx_ptk, rx_gtk[4];
 	/* reception */
 	struct rx_ba rx_ba[NTIDS]; struct wiphy_delayed_work reorder_work; u16 last_sc[NTIDS + 1];
@@ -458,7 +458,7 @@ struct ieee80211_txq *ieee80211_next_txq(struct ieee80211_hw *hw, u8 ac)
 {
 	struct ieee80211_txq *q;
 	(void)hw;
-	if (S.stopped || S.hold || S.rekey || list_empty(&S.sched[ac]))
+	if (S.stopped || S.hold || list_empty(&S.sched[ac]))
 		return NULL;
 	q = list_first_entry(&S.sched[ac], struct ieee80211_txq, sched);
 	if (*rounds(q) == S.round[ac])
@@ -514,7 +514,7 @@ struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw, struct ieee8021
 {
 	struct sk_buff *s;
 	(void)hw;
-	if (S.stopped || S.hold || S.rekey || (S.secure && !S.ptk) || !tx_allowed() || !(s = skb_dequeue(&q->q)))
+	if (S.stopped || S.hold || S.keyless || !tx_allowed() || !(s = skb_dequeue(&q->q)))
 		return NULL;
 	S.queued--;
 	S.in_flight++;
@@ -533,7 +533,7 @@ void ieee80211_stop_queues(struct ieee80211_hw *hw) { (void)hw; S.stopped = true
 void ieee80211_wake_queues(struct ieee80211_hw *hw)
 {
 	S.stopped = false;
-	if (S.sta && S.started && !S.hold && !S.rekey)
+	if (S.sta && S.started && !S.hold)
 		for (int t = 0; t < NTIDS; t++)
 			if (!skb_queue_empty(&S.sta->txq[t]->q))
 				hw->ops->wake_tx_queue(hw, S.sta->txq[t]);
@@ -565,7 +565,11 @@ static int tx_now(struct sk_buff *s, struct ieee80211_key_conf *key)
 		kfree_skb(s);
 		return -ENOTCONN;
 	}
-	if (S.hold || S.rekey) {				/* send_held() does it */
+	if (ieee80211_is_data(((struct ieee80211_hdr *)(void *)s->data)->frame_control) && S.keyless) {
+		kfree_skb(s);
+		return -ENOTCONN;
+	}
+	if (S.hold) {						/* send_held() does it */
 		if (S.held.qlen >= 32) {
 			kfree_skb(s);
 			return -EBUSY;
@@ -580,13 +584,19 @@ static int tx_now(struct sk_buff *s, struct ieee80211_key_conf *key)
 	return 0;
 }
 
-/* From here on nothing goes to the card, and true once it has sent all it had. Sleeps, a second at most */
+/* true once the card has sent, or given up on, all it was given. Sleeps, a second at most */
+static bool card_empty(void)
+{
+	for (int i = 0; S.in_flight && i < 1000 && !S.dead; i++)
+		rtw_os_sleep_us(1000);
+	return !S.in_flight;
+}
+
+/* From here on nothing goes to the card, and true once it has sent all it had */
 static bool hold_begin(void)
 {
 	S.hold = true;
-	for (int i = 0; S.in_flight && i < 200 && !S.dead; i++)
-		rtw_os_sleep_us(5000);
-	if (!S.in_flight)
+	if (card_empty())
 		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);
 	return !S.in_flight;
 }
@@ -603,7 +613,7 @@ static void hold_end(void)
 static void send_held(void)
 {
 	struct sk_buff *s;
-	if (S.hold || S.rekey)
+	if (S.hold)
 		return;
 	while ((s = skb_dequeue(&S.held)))
 		tx_now(s, IEEE80211_SKB_CB(s)->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO ? S.ptk : NULL);
@@ -1619,22 +1629,32 @@ static void key_off(struct ieee80211_key_conf **k, bool pairwise)
 	kfree(old);
 }
 
+/* true once the card has finished a change of its address memory (which keys are in use) that was command SINCE or later. A second at most:
+ * some 1 ms as a rule; going on too early loses the link, waiting only time: seen to take over 50 ms on a busy PC */
+static bool card_done(u8 since)
+{
+	u64 end = rtw_os_now_ns() + NSEC_PER_SEC;
+	for (int i = 1; !S.dead && !rtw_address_told(since) && rtw_os_now_ns() < end; i++) {
+		rtw_os_sleep_us(1000);
+		if (i % 8 == 0)
+			rtw_lnx_receive_all();			/* its word may lie in the ring without an interrupt */
+	}
+	return !S.dead && rtw_address_told(since);
+}
+
 /* A key is replaced. Frames under the old one are still on their way through the card and its ring, and some wait in the block ack
  * windows. Their packet numbers are high, the new key's begin anew: were one of them looked at after that, every frame of the new
  * key would pass for a replay, and nothing came in any more. So the old key goes, the card says that it is gone, what came in under
  * it is handed on, and only then the numbers start again. Nothing under the new key can come in before the card has it */
 static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 {
+	struct ieee80211_key_conf *old = *k;
 	u8 since = rtw_command_number(S.hw);
-	u64 end;
-	if (!*k)
+	if (!old)
 		return;
 	if (!S.dead)
-		S.hw->ops->set_key(S.hw, DISABLE_KEY, S.vif, pairwise ? S.sta : NULL, *k);
-	/* (some 1 ms as a rule. Going on too early loses the link, waiting only time: seen to take over 50 ms on a busy PC) */
-	for (end = rtw_os_now_ns() + NSEC_PER_SEC; !S.dead && !rtw_address_told(since) && rtw_os_now_ns() < end; )
-		rtw_os_sleep_us(1000);
-	if (!S.dead && !rtw_address_told(since))
+		S.hw->ops->set_key(S.hw, DISABLE_KEY, S.vif, pairwise ? S.sta : NULL, old);
+	if (!card_done(since) && !S.dead)
 		rtw_os_log("rtw89: no answer to the removal of a key\n");
 	rtw_os_sleep_us(2000);				/* (a frame may be a little behind that answer) */
 	rtw_lnx_receive_all();
@@ -1642,16 +1662,32 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 		anx_reorder_flush(&S.rx_ba[t].r);
 		drain(&S.rx_ba[t]);
 	}
-	kfree(*k);
 	*k = NULL;
+	kfree(old);
 }
 
-static void leave(void)
+/* REASON: said to the access point, 0: nothing. True: the card has to start anew. It kept frames, and their key goes: it was told to
+ * send nothing more */
+static bool leave(int reason)
 {
+	u8 body[2] = { (u8)reason, (u8)(reason >> 8) };
+	bool anew;
 	if (!S.sta && !S.ctx)
-		return;
+		return false;
 	S.authorized = false;
+	S.keyless = S.ptk != NULL;
 	purge_queues();
+	anew = S.ptk && !S.dead && !card_empty();
+	if (anew) {
+		if (!rtw_mute(S.hw))
+			S.dead = true;				/* then the key stays where it is */
+		else
+			rtw_os_sleep_us(10000);			/* what is on the air now ends */
+	} else if (reason && !S.dead && !tx_mgmt(0x00c0, body, 2)) {
+		/* the farewell comes last: after it the access point acknowledges nothing any more */
+		card_empty();
+		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);
+	}
 	rtw_work_cancel(&S.ba_work.work.w, false);	/* it isn't running: we hold the wiphy mutex */
 	for (u8 t = 0; t < NTIDS; t++) {
 		bool on = S.rx_ba[t].r.on;
@@ -1670,7 +1706,7 @@ static void leave(void)
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
 		key_off(&S.gtk[i], false);
-	S.secure = false;
+	S.secure = S.keyless = false;
 	if (!S.dead) {
 		if (S.sta)
 			sta_to(IEEE80211_STA_NOTEXIST);
@@ -1702,6 +1738,7 @@ static void leave(void)
 		S.sta = NULL;
 	}
 	S.state = IEEE80211_STA_NOTEXIST;
+	return anew;
 }
 
 static struct ieee80211_txq *new_txq(struct ieee80211_sta *sta, u8 tid)
@@ -1738,7 +1775,10 @@ static int join(const struct rtw_sta_bss *a)
 		return -ENETDOWN;
 	if (S.scanning)
 		return -EBUSY;
-	leave();
+	if (leave(0)) {
+		ieee80211_restart_hw(S.hw);
+		return -EIO;
+	}
 	c = channel_at((u32)ieee80211_channel_to_frequency(a->channel, a->channel > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ));
 	if (!c || (a->bssid[0] & 1))
 		return -EINVAL;
@@ -1794,7 +1834,7 @@ nomem:
 	kfree(S.ctx);
 	S.ctx = NULL;
 fail:
-	leave();
+	leave(0);					/* (there was no key yet) */
 	return ret;
 }
 
@@ -1926,7 +1966,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
-	S.hold = S.rekey = false;
+	S.hold = S.keyless = false;
 	S.in_flight = 0;
 	S.nseen = 0;						/* a new start has heard nothing yet */
 	rtw_watch_start(S.hw);
@@ -1947,7 +1987,7 @@ void rtw_sta_stop(void)
 			rtw_work_cancel(&S.scan_work.work.w, false);
 			scan_finish(-ECANCELED);
 		}
-		leave();
+		leave(0);
 		rtw_work_cancel(&S.ba_work.work.w, false);
 		rtw_work_cancel(&S.reorder_work.work.w, false);
 		S.hw->ops->remove_interface(S.hw, S.vif);
@@ -1978,7 +2018,28 @@ int rtw_sta_radio_off(void) { return S.rfkill; }
 int rtw_sta_scan(const struct rtw_sta_scan *q) { int r; ENTER(); r = scan_start(q); LEAVE(); return r; }
 void rtw_sta_scan_abort(void) { ENTER(); scan_stop(); LEAVE(); }
 int rtw_sta_join(const struct rtw_sta_bss *b) { int r; ENTER(); r = join(b); LEAVE(); return r; }
-void rtw_sta_leave(void) { ENTER(); if (S.vif) leave(); LEAVE(); }
+
+int rtw_sta_leave(int reason)
+{
+	bool anew;
+	rtw_os_lock();
+	for (int i = 0; S.hold && i < 200; i++)			/* a scan holds frames back; it has been told to end */
+		rtw_os_sleep_us(10000);
+	rtw_os_unlock();
+	ENTER();
+	anew = S.vif && leave(reason);
+	LEAVE();
+	return anew;
+}
+
+int rtw_sta_waiting(void)
+{
+	int n;
+	rtw_os_lock();
+	n = !S.joined ? 0 : S.hold ? -1 : (int)(S.queued + S.in_flight + S.held.qlen);
+	rtw_os_unlock();
+	return n;
+}
 
 int rtw_sta_authenticated(void)
 {
@@ -2033,6 +2094,7 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 {
 	struct ieee80211_key_conf *k, **slot;
 	int ret = -ENOTCONN;
+	u8 since;
 	ENTER();
 	if (!S.assoc || idx > 3 || (pairwise && idx))
 		goto out;
@@ -2048,17 +2110,25 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 	k->icv_len = 8;
 	k->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	memcpy(k->key, key, 16);
-	S.rekey = true;					/* nothing goes out without a key meanwhile */
 	S.secure |= pairwise;
+	S.keyless |= pairwise && S.ptk;
 	old_key_out(slot, pairwise);
 	anx_ccmp_replay_reset(pairwise ? &S.rx_ptk : &S.rx_gtk[idx], rsc ? anx_ccmp_pn_le(rsc) : 0);
+	S.keyless |= pairwise;
+	since = rtw_command_number(S.hw);
 	ret = S.hw->ops->set_key(S.hw, SET_KEY, S.vif, pairwise ? S.sta : NULL, k);
 	if (ret)
 		kfree(k);
 	else
-		*slot = k;
-	S.rekey = false;
-	send_held();
+		*slot = k;					/* (frames under it may come at once) */
+	/* nothing is sent before the card has it. A firmware that never says so is taken at its silence */
+	if (!ret && pairwise && !card_done(since)) {
+		rtw_os_log("rtw89: no answer to a new key\n");
+		if (rtw_address_speaks() || S.dead)
+			ret = -ETIMEDOUT;
+	}
+	if (pairwise)
+		S.keyless = ret != 0;
 	if (!S.stopped)
 		ieee80211_wake_queues(S.hw);
 out:
@@ -2075,18 +2145,6 @@ int rtw_sta_tx(const uint8_t *eth, size_t len)
 	r = tx_eth(eth, len);
 	rtw_os_unlock();
 	return r;
-}
-
-void rtw_sta_flush(void)
-{
-	rtw_os_lock();
-	for (int i = 0; S.hold && i < 200; i++)			/* a scan holds frames back: they have to be out too */
-		rtw_os_sleep_us(10000);
-	rtw_os_unlock();
-	ENTER();
-	if (S.started && !S.dead)
-		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);
-	LEAVE();
 }
 
 void rtw_sta_get(struct rtw_sta_state *s)

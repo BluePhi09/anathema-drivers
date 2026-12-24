@@ -63,7 +63,11 @@ int rtw_sta_authenticated(void);
 int rtw_sta_assoc_body(uint8_t *out, size_t size, const uint8_t *ssid, size_t ssid_len, const uint8_t *extra, size_t extra_len);
 int rtw_sta_associated(uint16_t aid, const uint8_t *ies, size_t ies_len);
 int rtw_sta_authorize(void);
-void rtw_sta_leave(void);				/* sends nothing; harmless when not joined */
+/* REASON: said to the access point, 0 to say nothing. What waits is thrown away, what the card has goes out first. 1: the card kept
+ * frames for a second and sends nothing any more; stop and start it. Harmless when not joined */
+int rtw_sta_leave(int reason);
+/* frames that wait or that the card has not reported yet; -1 while a scan holds them back. The pairwise key may be changed at 0 */
+int rtw_sta_waiting(void);
 /* a CCMP key. RSC: the packet number to start after (group keys), least significant byte first, or NULL */
 int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uint8_t rsc[6]);
 
@@ -71,8 +75,6 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 int rtw_sta_tx_mgmt(uint16_t fc, const uint8_t *body, size_t len);
 /* an Ethernet frame. -EBUSY (-16): the queue is full. Data before rtw_sta_authorize() is refused, EAPOL isn't */
 int rtw_sta_tx(const uint8_t *eth, size_t len);
-/* waits until what was handed to the card has gone out, some 100 ms at most */
-void rtw_sta_flush(void);
 
 struct rtw_sta_state { int8_t signal; uint16_t width_mhz; uint32_t tx_rate_100k, rx_rate_100k;
 	uint64_t tx_ok, tx_fail, rx_frames, rx_dropped, rx_replayed, beacons; };
