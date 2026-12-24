@@ -297,6 +297,9 @@ public:
 struct DmaMem {
 	IOBufferMemoryDescriptor *md;
 	IODMACommand *cmd;
+	DmaMem *next;           /* in keptDma */
+	size_t size, align;
+	uint64_t pa;
 };
 
 } /* namespace */
@@ -393,6 +396,30 @@ uint32_t qwx_os_random(void)
 
 uint64_t qwx_os_uptime_ns(void) { return nowNs(); }
 
+/*
+ * The chip code gives its memory back when it stops and asks for the same pieces when it starts, some of them megabytes in one
+ * piece below 4 GiB. A few minutes into macOS there is no such piece left (seen with 3 GB of memory: every start after the
+ * first one failed), so what was given back is kept here for the next start, until the card's driver goes.
+ */
+static DmaMem *keptDma;
+static void dropDma(DmaMem *d);
+
+static DmaMem *takeKept(size_t size, size_t align, bool any)
+{
+	DmaMem *d = nullptr;
+	if (!poolLock)
+		return nullptr;
+	IOSimpleLockLock(poolLock);
+	for (DmaMem **pp = &keptDma; *pp; pp = &(*pp)->next)
+		if (any || ((*pp)->size == size && (*pp)->align == align)) {
+			d = *pp;
+			*pp = d->next;
+			break;
+		}
+	IOSimpleLockUnlock(poolLock);
+	return d;
+}
+
 void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
 {
 	DmaMem *d = (DmaMem *)IOMalloc(sizeof *d);
@@ -405,6 +432,15 @@ void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle
 		size = 8192;
 	if (align < 4096)
 		align = 4096;
+	if (DmaMem *k = takeKept(size, align, false)) {
+		IOFree(d, sizeof *d);
+		bzero(k->md->getBytesNoCopy(), size);
+		*paddr = k->pa;
+		*handle = k;
+		return k->md->getBytesNoCopy();
+	}
+	d->size = size;
+	d->align = align;
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg;
 	UInt32 n = 1;
@@ -427,11 +463,11 @@ void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle
 	if (e2 || n != 1 || seg.fLength < size || (seg.fIOVMAddr & (align - 1))) {
 		LOG("DMA memory of %zu bytes, alignment %zu: 0x%x 0x%x, %u segments, 0x%llx + 0x%llx", size, align, e1, e2,
 		    (unsigned)n, seg.fIOVMAddr, seg.fLength);
-		qwx_os_dma_free(d);
+		dropDma(d);
 		return nullptr;
 	}
 	bzero(d->md->getBytesNoCopy(), size);
-	*paddr = seg.fIOVMAddr;
+	*paddr = d->pa = seg.fIOVMAddr;
 	*handle = d;
 	return d->md->getBytesNoCopy();
 }
@@ -441,6 +477,14 @@ void qwx_os_dma_free(void *handle)
 	DmaMem *d = (DmaMem *)handle;
 	if (!d)
 		return;
+	IOSimpleLockLock(poolLock);
+	d->next = keptDma;
+	keptDma = d;
+	IOSimpleLockUnlock(poolLock);
+}
+
+static void dropDma(DmaMem *d)
+{
 	if (d->cmd) {
 		d->cmd->clearMemoryDescriptor();
 		d->cmd->release();
@@ -737,6 +781,8 @@ QwxBackend::~QwxBackend()
 		card = nullptr;
 		unlock();
 	}
+	while (DmaMem *d = takeKept(0, 0, true))
+		dropDma(d);
 	while (rxHead) {
 		struct mbuf *m = rxHead;
 		rxHead = qwx_frame_next(m);
