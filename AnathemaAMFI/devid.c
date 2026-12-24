@@ -1,5 +1,6 @@
 /* AnathemaAMFI's offline Developer ID / Mac App Store check (see devid.h). No libc, no kernel calls. */
 #include "devid.h"
+#include "xml_walk.h"
 #include "trustcache.h"
 
 typedef uint8_t u8;
@@ -975,55 +976,7 @@ static int pv_bytes(const struct ptree *t, int v, u8 *buf, const u8 **out, size_
     return 0;
 }
 
-/* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset) */
-struct xp {
-    const u8 *p, *end;
-    struct ptree *t;
-    int code;
-};
-static int xws(u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-static const u8 *xfind(const u8 *p, const u8 *end, const char *s, size_t n) {
-    for (; (size_t)(end - p) >= n; p++)
-        if (eq(p, n, (const u8 *)s, n)) return p;
-    return 0;
-}
-/* white space, comments, the XML declaration and the DOCTYPE */
-static int xskip(struct xp *x) {
-    for (;;) {
-        const u8 *e;
-        while (x->p < x->end && xws(*x->p)) x->p++;
-        if (x->end - x->p >= 4 && eq(x->p, 4, (const u8 *)"<!--", 4)) {
-            if (!(e = xfind(x->p + 4, x->end, "-->", 3))) return -1;
-            x->p = e + 3;
-        } else if (x->end - x->p >= 2 && x->p[0] == '<' && (x->p[1] == '?' || x->p[1] == '!')) {
-            for (e = x->p; e < x->end && *e != '>'; e++)
-                if (*e == '[') return -1;
-            if (e == x->end) return -1;
-            x->p = e + 1;
-        } else
-            return 0;
-    }
-}
-/* the next tag: kind 0 <name ...>, 1 </name>, 2 <name/> */
-static int xtag(struct xp *x, const u8 **name, size_t *nl, int *kind) {
-    const u8 *q;
-    if (xskip(x)) return -1;
-    q = x->p;
-    if (q == x->end || *q++ != '<') return -1;
-    *kind = 0;
-    if (q < x->end && *q == '/') *kind = 1, q++;
-    *name = q;
-    while (q < x->end && *q != '>' && *q != '/' && !xws(*q)) q++;
-    *nl = (size_t)(q - *name);
-    while (q < x->end && *q != '>') q++; /* attributes: only <plist version="1.0"> has any */
-    if (q == x->end || !*nl) return -1;
-    if (q[-1] == '/') {
-        if (*kind) return -1;
-        *kind = 2;
-    }
-    x->p = q + 1;
-    return 0;
-}
+/* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset); its tags: xml_walk.h */
 /* &lt; &gt; &amp; &quot; &apos; &#N; &#xH; of (*s, *n) decoded into the arena */
 static int xdecode(struct ptree *t, const u8 **s, size_t *n) {
     const u8 *in = *s;
@@ -1153,7 +1106,7 @@ static int xval(struct xp *x, int depth) {
 /* code: these are a program's entitlements, whose outermost dict may name a key twice (KeePassXC 2.5 does; genuine 27.3
  * runs such a program). Its readers here go through all entries and never look one up, so each is judged. */
 static int xml_plist(struct ptree *t, const u8 *d, size_t n, int code) {
-    struct xp x = {d, d + n, t, code}, root;
+    struct xp x = {d, d + n, t, code, 0}, root;
     const u8 *nm;
     size_t nl;
     int kind, v;

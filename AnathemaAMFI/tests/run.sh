@@ -35,6 +35,9 @@ build "$T/po" -I"$T" -Wno-unused-parameter -Wno-unused-variable "$H/policy_test.
 # the AMFI interface's answers (amfi_rules.c) against a made-up kernel
 build "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
 "$T/ar"
+# both readers of the XML entitlements on the same bytes (xml_walk.h)
+build "$T/er" "$H/ents_readers_test.c" "$H/../devid.c" "$H/../trustcache.c" "$H/../amfi_rules.c"
+"$T/er"
 build "$T/sc" -I"$T" "$H/screen_test.c"
 "$T/sc"
 build "$T/lw" "$H/launchd_wait_test.c"
