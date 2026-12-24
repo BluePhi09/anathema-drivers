@@ -311,6 +311,7 @@ public:
 	bool assocDone = false;     /* the AP answered the association: EAPOL from it may come from now on */
 	uint8_t earlyEapol[14 + 512];   /* external supplicant: message 1 that came before kLinkKeying */
 	uint32_t earlyEapolLen = 0;
+	uint8_t answerWanted = 0;   /* the management frame a join waits for (its subtype): no other is taken, anybody can write one. evLock */
 	uint16_t deauthReason = 0;
 	volatile uint64_t lastBeaconMs = 0;   /* the last beacon from the AP we are with */
 	uint64_t keyingSince = 0;             /* when the link entered kLinkKeying */
@@ -1547,6 +1548,11 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		return;
 	if (sub == 0xb0 || sub == 0x10 || sub == 0x30) {   /* authentication, (re)association response */
 		IOLockLock(evLock);
+		if (answerWanted != (sub == 0x30 ? 0x10 : sub)) {
+			IOLockUnlock(evLock);
+			return;
+		}
+		answerWanted = 0;                       /* the first one counts: another could take its place before the join has read it */
 		mgmtLen = len < sizeof mgmtFrame ? len : sizeof mgmtFrame;
 		memcpy(mgmtFrame, f, mgmtLen);
 		events |= sub == 0xb0 ? EV_AUTH : EV_ASSOC;
@@ -1554,7 +1560,12 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 			assocDone = true;                       /* status 0: message 1 of the 4-way handshake follows */
 		IOLockWakeup(evLock, &events, false);
 		IOLockUnlock(evLock);
-	} else if (sub == 0xc0 || sub == 0xa0) {           /* deauthentication, disassociation */
+	} else if ((sub == 0xc0 || sub == 0xa0) && linkState != kLinkDown) {    /* deauthentication, disassociation */
+		IOLockLock(evLock);
+		const bool again = events & EV_DEAUTH;  /* the control thread has yet to act on the one before: anybody can send them without end */
+		IOLockUnlock(evLock);
+		if (again)
+			return;
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
 		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
@@ -2779,6 +2790,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	IOLockLock(evLock);
 	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
 	assocDone = false;
+	answerWanted = 0xb0;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
 	sessionOn = true;
@@ -2813,6 +2825,9 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	LOG("authenticated");
 	ok = false;
+	IOLockLock(evLock);
+	answerWanted = 0x10;
+	IOLockUnlock(evLock);
 	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
 		sendAssoc(p);
 		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
@@ -2835,6 +2850,9 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return kWiFiErrTimeout;
 	}
 	LOG("associated, AID %u", aid);
+	IOLockLock(evLock);
+	answerWanted = 0;
+	IOLockUnlock(evLock);
 	assocDone = true;
 	setAssociated();
 	configureTlc();
@@ -2935,7 +2953,10 @@ int IwlBackend::setKey(const WiFiKey &k)
 
 void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
+	IOLockLock(evLock);
 	assocDone = false;
+	answerWanted = 0;
+	IOLockUnlock(evLock);
 	if (sendDeauth && dataQueue >= 0 && linkState != kLinkDown) {
 		uint8_t hdr[24], body[2];
 		wle16(hdr, 0x00c0);
