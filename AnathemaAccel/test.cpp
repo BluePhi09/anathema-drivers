@@ -7,6 +7,27 @@
 #include <stdio.h>
 #include <string.h>
 
+// AnathemaMetalApps starts by itself on IOResources only: one that merely stands on a card, registered or not, keeps the family from
+// finding the card's framebuffer, and WindowServer aborts (MetalApps.cpp)
+static void neverOnCards()
+{
+	char path[1024], text[65536];
+	snprintf(path, sizeof path, "%.*sInfo.plist", (int)(sizeof __FILE__ - sizeof "test.cpp"), __FILE__);
+	FILE *f = fopen(path, "r");
+	assert(f);
+	text[fread(text, 1, sizeof text - 1, f)] = 0;
+	fclose(f);
+	int seen = 0;
+	for (const char *c = text; (c = strstr(c, "<key>IOClass</key>")); c++) {
+		const char *cls = strstr(c, "<string>"), *end = strstr(c, "</dict>");
+		if (strncmp(cls, "<string>AnathemaMetalApps<", 26)) continue;
+		const char *prov = strstr(c, "<key>IOProviderClass</key>");
+		assert(prov && prov < end && !strncmp(strstr(prov, "<string>"), "<string>IOResources<", 20));
+		seen++;
+	}
+	assert(seen == 1);
+}
+
 // a frame copied window by window: every row that lies in the memory once and in order, never a byte mapped past the memory's
 // end, never more pages than max (and one for a start inside a page)
 static void copyWindows(uint64_t off, uint32_t px, uint32_t h, uint32_t bpr, uint64_t size, uint64_t max)
@@ -28,6 +49,7 @@ static void copyWindows(uint64_t off, uint32_t px, uint32_t h, uint32_t bpr, uin
 
 int main()
 {
+	neverOnCards();
 	const uint64_t MiB = 1 << 20;
 	copyWindows(0, 1920, 1080, 7680, 1080ull * 7680, MiB);
 	copyWindows(0, 3840, 2160, 15360, 2160ull * 15360, MiB);
