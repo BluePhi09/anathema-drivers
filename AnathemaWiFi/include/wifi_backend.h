@@ -161,6 +161,11 @@ struct WiFiStats {
 	int8_t rssi;                  /* last known, dBm */
 	int8_t noise;
 	uint8_t reserved[6];
+	/* (1.7) what rxDropped is made of, where the backend says it */
+	uint32_t dropTwice;           /* sent again by the access point, which had not heard our acknowledgement: harmless */
+	uint32_t dropReplayed;        /* a packet number that is not new */
+	uint32_t dropClear;           /* unencrypted in a protected network */
+	uint32_t dropPieces;          /* fragments, aggregates and split buffers nobody asked for */
 };
 
 /* Implemented by the front end. */

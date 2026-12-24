@@ -96,8 +96,10 @@ is set (never the password).
 
 ## What was tested, and what was not
 
-Tested **only in QEMU, on emulated cards** (our own QEMU device model, not part of this repository and not in
-upstream QEMU). **No real card has run either driver yet.**
+**One real card**, an AX201 (Killer AX1650i, 8086:06f0) passed through to 27.3 in a VM on 2026-12-23: both drivers find the
+networks and join WPA2 on 2.4 and 5 GHz, this one from System Settings, at 12 to 15 Mbit/s (802.11a/g rates only so far).
+Everything else ran **only in QEMU, on emulated cards** (our own QEMU device model, not part of this repository and not in
+upstream QEMU), sleep and waking too.
 
 The first two entries are the AX200; then the integrated parts and the AX210 generation.
 

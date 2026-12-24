@@ -50,8 +50,10 @@ bool IwlBackend::gen3RxSkip(uint32_t slot, uint32_t off)
 	bool more = ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags & IWL_RX_CD_FLAGS_FRAGMENTED;
 	bool skip = more || rxJoined;
 	rxJoined = more;
-	if (skip)
+	if (skip) {
 		stats.rxDropped++;
+		stats.dropPieces++;
+	}
 	return skip;
 }
 
@@ -71,7 +73,9 @@ void IwlBackend::gen3PutTxCmd(uint8_t *at, const iwl_tx_cmd_gen2 &g2)
 
 /* ---- boot ------------------------------------------------------------------------------------------------ */
 
-/* one 4 KiB-aligned DMA block per firmware section, kept for the life of the backend (each powerOn uses them again) */
+/* one 4 KiB-aligned DMA block per firmware section, kept for the life of the backend and filled anew at every start: the
+ * paging sections are the firmware's own memory, it writes to them. A real AX201 started once and never again on what
+ * the first run had left there (SW_ERR before ALIVE) */
 bool IwlBackend::allocFwSections()
 {
 	for (unsigned i = nFwSec; i < fw.n_rt; i++) {
@@ -79,9 +83,10 @@ bool IwlBackend::allocFwSections()
 			LOG("cannot allocate %u bytes for firmware section %u", fw.rt[i].len, i);
 			return false;
 		}
-		memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
 		nFwSec++;
 	}
+	for (unsigned i = 0; i < nFwSec; i++)
+		memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);
 	return true;
 }
 
