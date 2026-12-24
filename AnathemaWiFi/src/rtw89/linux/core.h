@@ -4820,6 +4820,8 @@ struct rtw89_hci_ops {
 	int (*tx_write)(struct rtw89_dev *rtwdev, struct rtw89_core_tx_request *tx_req);
 	void (*tx_kick_off)(struct rtw89_dev *rtwdev, u8 txch);
 	void (*flush_queues)(struct rtw89_dev *rtwdev, u32 queues, bool drop);
+	bool (*tx_idle)(struct rtw89_dev *rtwdev);	/* Anathema: these two, see pci.c */
+	u32 (*take_back)(struct rtw89_dev *rtwdev);
 	void (*reset)(struct rtw89_dev *rtwdev);
 	int (*start)(struct rtw89_dev *rtwdev);
 	void (*stop)(struct rtw89_dev *rtwdev);

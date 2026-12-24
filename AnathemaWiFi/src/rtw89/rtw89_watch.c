@@ -59,6 +59,15 @@ bool rtw_mute(struct ieee80211_hw *hw)
 	return !rtw89_chip_stop_sch_tx(dev, RTW89_MAC_0, &was, RTW89_SCH_TX_SEL_ALL);
 }
 
+/* Has the card nothing left to send? Its own word, not a count of its reports */
+bool rtw_tx_idle(struct ieee80211_hw *hw)
+{
+	struct rtw89_dev *dev = hw->priv;
+	rtw89_leave_ps_mode(dev);
+	return dev->hci.ops->tx_idle(dev);
+}
+u32 rtw_take_back(struct ieee80211_hw *hw) { struct rtw89_dev *dev = hw->priv; return dev->hci.ops->take_back(dev); }
+
 /* fw.c, with each message of the firmware */
 void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h)
 {

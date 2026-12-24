@@ -11,7 +11,9 @@
 void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h);	/* rtw89_watch.c */
 #define ROOM 512
 static struct { struct sk_buff *s; bool enc; } has[2 * ROOM]; static unsigned from, to;
-struct card_counts { unsigned long data, clear, keyless, eapol, bye, early; } card_seen;	/* EARLY: new keys before the old one was told gone */
+struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;	/* EARLY: new keys before the old one was told gone */
+int card_lose, card_dumb;	/* LOSE: one report in so many gets lost, -1: the last before the card has nothing left. DUMB: it always says it has some */
+static struct sk_buff *gone[4 * ROOM]; static unsigned ngone;	/* sent, but never reported */
 int card_stuck, card_has_key, card_slow;		/* SLOW: so many rounds of card_time() until a change of keys is done and told */
 static struct { int left; bool key, gone; u8 number; } change;
 
@@ -27,6 +29,8 @@ static void told(const u8 *b, u8 cls, u8 func, u8 number)
 {
 	if (cls == H2C_CL_MAC_SEC_CAM && change.left && change.gone)
 		card_seen.early++;
+	if (cls == H2C_CL_MAC_SEC_CAM || cls == H2C_CL_MAC_ADDR_CAM_UPDATE)
+		card_seen.orphans += to - from;				/* frames in the card while its keys change */
 	if (cls != H2C_CL_MAC_ADDR_CAM_UPDATE || func != H2C_FUNC_MAC_ADDR_CAM_UPD)
 		return;
 	change.key = (b[8] & 1) && (b[40] & 3);				/* (places 0 and 1 are for pairwise keys) */
@@ -45,6 +49,7 @@ static void changed(void)
 	rtw_firmware_spoke(dev, &c2h);
 }
 
+static unsigned dice(void) { static unsigned x = 1; return (x = x * 1103515245 + 12345) >> 16; }
 /* up to N frames go out, or are thrown away unsent */
 static void out(unsigned n, bool sent)
 {
@@ -68,10 +73,25 @@ static void out(unsigned n, bool sent)
 		}
 		if (sent)
 			IEEE80211_SKB_CB(s)->flags |= IEEE80211_TX_STAT_ACK;
+		card_seen.thrown += !sent;
+		if (sent && (card_lose > 0 ? !(dice() % (unsigned)card_lose) : card_lose < 0 && from + 1 == to)) {
+			if (ngone == ARRAY_SIZE(gone)) { printf("FAIL: too many lost\n"); exit(1); }
+			gone[ngone++] = s; card_seen.lost++;
+			continue;
+		}
 		ieee80211_tx_status_ni(S.hw, s);
 	}
 }
-static void flushed(void) { if (!card_stuck) out(~0u, true); }
+static void flushed(bool drop) { if (!card_stuck && drop) out(~0u, false); }
+static bool idle_now(void) { return from == to && !card_dumb; }
+static u32 back(void)
+{
+	u32 n = ngone;
+	while (ngone)
+		ieee80211_tx_status_ni(S.hw, gone[--ngone]);
+	card_seen.back += n;
+	return n;
+}
 
 /* the card's own time: called while the driver waits */
 void card_time(unsigned n)
@@ -85,16 +105,17 @@ void card_time(unsigned n)
 }
 /* N commands that have nothing to do with keys: a real driver sends some ten a second */
 void card_commands(unsigned n) { rtw_os_lock(); dev->fw.h2c_seq += n; rtw_os_unlock(); }
+unsigned card_unreported(void) { unsigned n; rtw_os_lock(); n = ngone; rtw_os_unlock(); return n; }
 unsigned card_keeps(void) { unsigned n; rtw_os_lock(); n = to - from; rtw_os_unlock(); return n; }
 void card_on_sleep(void (*f)(void)) { host_on_sleep = f; }
 /* power off and on */
-void card_anew(void) { rtw_os_lock(); out(~0u, false); card_stuck = 0; regs[R_AX_CTN_DRV_TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
+void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[R_AX_CTN_DRV_TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
 
 int card_begin(void)
 {
 	if (!begin())
 		return 0;
-	card_take = take; card_told = told; card_flush = flushed; card_room = room_left;
+	card_take = take; card_told = told; card_flush = flushed; card_room = room_left; card_idle = idle_now; card_back = back;
 	card_anew();
 	return 1;
 }

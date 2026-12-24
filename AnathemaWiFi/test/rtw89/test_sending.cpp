@@ -17,8 +17,8 @@ enum { kIOPCIConfigSubSystemVendorID = 0x2c };
 #endif
 
 extern "C" {
-extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early; } card_seen;
-extern int card_stuck, card_has_key, card_slow;
+extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;
+extern int card_lose, card_dumb, card_stuck, card_has_key, card_slow;
 int card_begin(void); int card_associate(uint8_t bssid[6]); void card_time(unsigned); unsigned card_keeps(void); void card_anew(void);
 void card_on_sleep(void (*)(void)); void card_commands(unsigned);
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
@@ -50,6 +50,7 @@ struct Client : WiFiBackendClient {
 static Rtw89Backend *b;
 static bool load = true;
 static unsigned long offered;
+static unsigned per = 40, every = 1; static uint64_t due;       /* the card sends PER frames every EVERY ms */
 
 static void offer(unsigned n)
 {
@@ -64,7 +65,9 @@ static void tick()                                      /* somebody sleeps: macO
 	offer(30);
 	if (!b->pushLock->held) b->service();
 	usleep(30);                                     /* the driver's own threads */
-	card_time(40);
+	bool now = nowMs() >= due;
+	if (now) due = nowMs() + (every > 1 ? every : 0);
+	card_time(now ? per : 0);
 	offer(30);
 	busy = false;
 }
@@ -167,6 +170,39 @@ int main()
 	card_stuck = 0; for (int j = 0; j < 100; j++) IOSleep(1);
 	clean("a new key for a card that keeps its frames");
 	T(b->linkState == kLinkDown, "still up after a key that could not be changed");
+	/* reports that get lost, and a slow link */
+	struct { const char *what; int lose, dumb; unsigned per, every; bool stays, thrown; uint64_t most; } odd[] = {
+		{ "the last report lost", -1, 0, 40, 1, true, false, 700 },
+		{ "one report in ten lost", 10, 0, 40, 1, true, false, 700 },
+		{ "all reports lost", 1, 0, 40, 1, true, false, 700 },
+		{ "one in ten lost, no word from the card", 10, 1, 40, 1, false, false, 1700 },
+		{ "a full queue, 4 ms a frame", 0, 0, 1, 4, true, false, 3300 },
+		{ "a full queue, 30 ms a frame", 0, 0, 1, 30, true, true, 2700 },
+	};
+	for (auto &o : odd) {
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		memset(&card_seen, 0, sizeof card_seen);
+		card_lose = o.lose; card_dumb = o.dumb; per = o.per; every = o.every;
+		uint64_t longest = 0;
+		for (int i = 0; i < 10 && b->linkState == kLinkUp; i++) {
+			load = true; offer(300); load = false; b->service();
+			uint64_t t = nowMs(); newKey(); t = nowMs() - t;
+			if (t > longest) longest = t;
+		}
+		T(o.stays == (b->linkState == kLinkUp), "%s: the link %s", o.what, o.stays ? "went" : "stays up without proof");
+		T(longest <= o.most, "%s: %llu ms for a new key", o.what, (unsigned long long)longest);
+		T((card_seen.thrown != 0) == o.thrown || !o.stays, "%s: %lu frames thrown away", o.what, card_seen.thrown);
+		T(!card_seen.orphans || !o.stays, "%s: %lu frames in the card while its key changed", o.what, card_seen.orphans);
+		printf("%s: %llu ms at most for a new key, %lu lost, %lu taken back, %lu thrown away\n", o.what, (unsigned long long)longest, card_seen.lost, card_seen.back, card_seen.thrown);
+		clean(o.what);
+		if (!o.stays) { per = 40; every = 1; continue; }
+		load = true; offer(300); load = false; b->service();
+		uint64_t t = nowMs(); b->doDisconnect(3, false); t = nowMs() - t;
+		T(!(b->events & EV_FW_ERROR), "%s: leaving starts the card anew", o.what);
+		printf("    leaving %llu ms\n", (unsigned long long)t);
+		clean(o.what); per = 40; every = 1;
+	}
 	joined();
 	fill();                                                 /* up, but no key was ever set */
 	b->doDisconnect(3, false); IOSleep(1);

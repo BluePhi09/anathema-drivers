@@ -201,7 +201,7 @@ private:
 	void pushTx();
 	void dropTx();
 	bool txDrained(uint32_t ms);
-	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || (rtw_sta_drop(), txDrained(500))); }
 
 	int probe();
 	void unprobe();
@@ -542,17 +542,23 @@ void Rtw89Backend::dropTx()
 	IOLockUnlock(pushLock);
 }
 
-/* all that macOS gave us is out of the card, or given up. MS: how long that may take, not counting a scan that holds frames back */
+/* all that macOS gave us is out of the card, or given up. MS: how long that may take, not counting a scan that holds frames back; a second in
+ * which nothing goes is the end as well. A full queue takes longer than that at the lowest rates */
 bool Rtw89Backend::txDrained(uint32_t ms)
 {
-	for (uint64_t start = nowMs(), end = start + ms;; IOSleep(1)) {
+	int was = 0;
+	rtw_sta_wait_begin();
+	for (uint64_t start = nowMs(), end = start + ms, moved = start;; IOSleep(1)) {
 		pushTx();
 		int n = rtw_sta_waiting();
 		if (!n && txHead == txTail)
 			return true;
 		if (n < 0 && nowMs() < start + kScanHoldMs)
 			end = nowMs() + ms;
-		if (nowMs() >= end)
+		if (n < 0 || n != was)
+			moved = nowMs();
+		was = n;
+		if (nowMs() >= end || nowMs() >= moved + 1000)
 			return false;
 	}
 }
@@ -1178,8 +1184,11 @@ void Rtw89Backend::rekey()
 		return;
 	}
 	/* message 4 goes out under the old key, behind the frames already queued */
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		holdTx();
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx()) {
+		LOG("pairwise rekey: the card does not let go of its frames, leaving");
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
 	if (ev & ANX_WPA_EV_INSTALL_PTK) {

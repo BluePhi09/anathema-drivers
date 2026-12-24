@@ -68,6 +68,8 @@ int rtw_sta_authorize(void);
 int rtw_sta_leave(int reason);
 /* frames that wait or that the card has not reported yet; -1 while a scan holds them back. The pairwise key may be changed at 0 */
 int rtw_sta_waiting(void);
+void rtw_sta_wait_begin(void);
+void rtw_sta_drop(void);
 /* a CCMP key. RSC: the packet number to start after (group keys), least significant byte first, or NULL */
 int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uint8_t rsc[6]);
 

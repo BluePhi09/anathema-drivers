@@ -51,7 +51,8 @@ static void wr8(struct rtw89_dev *d, u32 a, u8 v) { u32 s = 8 * (a & 3); wr32(d,
 static void wr16(struct rtw89_dev *d, u32 a, u16 v) { u32 s = 8 * (a & 2); wr32(d, a & ~3u, (regs[a / 4 % 0x10000] & ~(0xffffu << s)) | (u32)v << s); }
 static void on_old_key_out(void);
 /* a card that keeps its frames for a while, and is told of commands and flushes (test_sending.c) */
-static void (*card_take)(struct sk_buff *, bool encrypt), (*card_told)(const u8 *body, u8 cls, u8 func, u8 number), (*card_flush)(void);
+static void (*card_take)(struct sk_buff *, bool encrypt), (*card_told)(const u8 *body, u8 cls, u8 func, u8 number), (*card_flush)(bool drop);
+static bool (*card_idle)(void); static u32 (*card_back)(void);
 static u32 (*card_room)(void);
 static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 {
@@ -82,13 +83,15 @@ static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 	return 0;
 }
 static void nop_kick(struct rtw89_dev *d, u8 c) {}
-static void nop_flush(struct rtw89_dev *d, u32 q, bool drop) { if (card_flush) card_flush(); }
+static void nop_flush(struct rtw89_dev *d, u32 q, bool drop) { if (card_flush) card_flush(drop); }
+static bool idle(struct rtw89_dev *d) { return !card_idle || card_idle(); }
+static u32 taken(struct rtw89_dev *d) { return card_back ? card_back() : 0; }
 static void nop(struct rtw89_dev *d) {}
 static int zero(struct rtw89_dev *d) { return 0; }
 static void nop_b(struct rtw89_dev *d, bool b) {}
 static u32 room(struct rtw89_dev *d, u8 c) { return card_room && c != 12 /* commands */ ? card_room() : 64; }
 static u32 cfg32(struct rtw89_dev *d, u32 a) { return 0; }
-static const struct rtw89_hci_ops bus = { .tx_write = tx_write, .tx_kick_off = nop_kick, .flush_queues = nop_flush, .reset = nop,
+static const struct rtw89_hci_ops bus = { .tx_write = tx_write, .tx_kick_off = nop_kick, .flush_queues = nop_flush, .tx_idle = idle, .take_back = taken, .reset = nop,
 	.start = zero, .stop = nop, .pause = nop_b, .switch_mode = nop_b, .recalc_int_mit = nop, .read8 = rd8, .read16 = rd16, .read32 = rd32,
 	.write8 = wr8, .write16 = wr16, .write32 = wr32, .read32_pci_cfg = cfg32, .mac_pre_init = zero, .mac_pre_deinit = zero,
 	.mac_post_init = zero, .deinit = zero, .check_and_reclaim_tx_resource = room, .dump_err_status = nop, .recovery_start = nop,

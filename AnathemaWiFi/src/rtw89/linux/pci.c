@@ -1435,6 +1435,48 @@ static void rtw89_pci_ops_flush_queues(struct rtw89_dev *rtwdev, u32 queues,
 	__rtw89_pci_ops_flush_txchs(rtwdev, BIT(RTW89_TXCH_NUM) - 1, drop);
 }
 
+/* Anathema: the card has fetched all it was given, and its own transmit queues are empty: what no release report has come for
+ * was sent or given up on all the same */
+static bool rtw89_pci_ops_tx_idle(struct rtw89_dev *rtwdev)
+{
+	struct rtw89_pci *rtwpci = (struct rtw89_pci *)rtwdev->priv;
+	struct rtw89_pci_dma_ring *bd_ring;
+	int i;
+
+	for (i = 0; i < RTW89_TXCH_NUM; i++) {
+		if (i == RTW89_TXCH_CH12 || rtwdev->pci_info->tx_dma_ch_mask & BIT(i))
+			continue;
+		bd_ring = &rtwpci->tx.rings[i].bd_ring;
+		if (FIELD_GET(TXBD_HW_IDX_MASK, rtw89_read32(rtwdev, bd_ring->addr.idx)) != bd_ring->wp)
+			return false;
+	}
+	return rtwdev->chip->mac_def->is_txq_empty(rtwdev);
+}
+
+/* Anathema: the frames of an idle card (above) whose reports were lost come back as given up on. How many */
+static u32 rtw89_pci_ops_take_back(struct rtw89_dev *rtwdev)
+{
+	struct rtw89_pci *rtwpci = (struct rtw89_pci *)rtwdev->priv;
+	struct rtw89_pci_tx_wd_ring *wd_ring;
+	struct rtw89_pci_tx_ring *tx_ring;
+	u32 n = 0;
+	int i, j;
+
+	spin_lock_bh(&rtwpci->trx_lock);
+	for (i = 0; i < RTW89_TXCH_NUM; i++) {
+		if (i == RTW89_TXCH_CH12 || rtwdev->pci_info->tx_dma_ch_mask & BIT(i))
+			continue;
+		tx_ring = &rtwpci->tx.rings[i];
+		rtw89_pci_reclaim_txbd(rtwdev, tx_ring);
+		wd_ring = &tx_ring->wd_ring;
+		for (j = 0; j < wd_ring->page_num; j++)
+			n += skb_queue_len(&wd_ring->pages[j].queue);
+		rtw89_pci_release_pending_txwd_skb(rtwdev, tx_ring);
+	}
+	spin_unlock_bh(&rtwpci->trx_lock);
+	return n;
+}
+
 u32 rtw89_pci_fill_txaddr_info(struct rtw89_dev *rtwdev,
 			       void *txaddr_info_addr, u32 total_len,
 			       dma_addr_t dma, u8 *add_info_nr)
@@ -4725,6 +4767,8 @@ static const struct rtw89_hci_ops rtw89_pci_ops = {
 	.tx_write	= rtw89_pci_ops_tx_write,
 	.tx_kick_off	= rtw89_pci_ops_tx_kick_off,
 	.flush_queues	= rtw89_pci_ops_flush_queues,
+	.tx_idle	= rtw89_pci_ops_tx_idle,
+	.take_back	= rtw89_pci_ops_take_back,
 	.reset		= rtw89_pci_ops_reset,
 	.start		= rtw89_pci_ops_start,
 	.stop		= rtw89_pci_ops_stop,

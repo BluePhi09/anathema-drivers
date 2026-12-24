@@ -24,7 +24,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
 void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
-u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw);	/* the same */
+u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
 struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
@@ -53,6 +53,7 @@ static struct sta_ctx {
 	struct { struct ieee80211_channel *ch; bool probe; } todo[64]; u32 ntodo, todo_at, scan_tries;	/* channels of this scan, and the next */
 	bool scanning, scan_abort, hold; struct wiphy_delayed_work scan_work;
 	u32 in_flight; struct sk_buff_head held;		/* frames the driver has; those that wait for the end of a hold */
+	struct { u32 n, still, idle; } wait;		/* settle() */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -584,13 +585,37 @@ static int tx_now(struct sk_buff *s, struct ieee80211_key_conf *key)
 	return 0;
 }
 
+/* Once a millisecond while somebody waits for the card to send what it has, S.wait cleared before. When no report has come for a tenth of
+ * a second and the card says as long that it has nothing left, the missing reports were lost: the frames come back without */
+#define SETTLE 100
+static void settle(void)
+{
+	if (S.wait.n != S.in_flight) {
+		S.wait.n = S.in_flight;
+		S.wait.still = S.wait.idle = 0;
+	} else if (!S.in_flight || S.dead || ++S.wait.still < SETTLE || S.wait.still % 10) {
+		return;
+	} else if (!rtw_tx_idle(S.hw)) {
+		S.wait.idle = 0;
+	} else if (++S.wait.idle >= SETTLE / 10) {
+		S.wait.idle = 0;
+		rtw_os_log("rtw89: %u sent frames were never reported done\n", rtw_take_back(S.hw));
+	}
+}
+
 /* true once the card has sent, or given up on, all it was given. Sleeps, a second at most */
 static bool card_empty(void)
 {
-	for (int i = 0; S.in_flight && i < 1000 && !S.dead; i++)
+	memset(&S.wait, 0, sizeof S.wait);
+	for (int i = 0; S.in_flight && i < 1000 && !S.dead; i++) {
 		rtw_os_sleep_us(1000);
+		settle();
+	}
 	return !S.in_flight;
 }
+
+/* the card throws away what it still has, and reports it */
+static void card_drop(void) { if (!S.dead) S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, true); }
 
 /* From here on nothing goes to the card, and true once it has sent all it had */
 static bool hold_begin(void)
@@ -1677,7 +1702,7 @@ static bool leave(int reason)
 	S.authorized = false;
 	S.keyless = S.ptk != NULL;
 	purge_queues();
-	anew = S.ptk && !S.dead && !card_empty();
+	anew = S.ptk && !S.dead && !card_empty() && (card_drop(), !card_empty());
 	if (anew) {
 		if (!rtw_mute(S.hw))
 			S.dead = true;				/* then the key stays where it is */
@@ -2035,11 +2060,16 @@ int rtw_sta_leave(int reason)
 int rtw_sta_waiting(void)
 {
 	int n;
-	rtw_os_lock();
+	ENTER();
+	if (S.joined && !S.hold)
+		settle();
 	n = !S.joined ? 0 : S.hold ? -1 : (int)(S.queued + S.in_flight + S.held.qlen);
-	rtw_os_unlock();
+	LEAVE();
 	return n;
 }
+
+void rtw_sta_wait_begin(void) { rtw_os_lock(); memset(&S.wait, 0, sizeof S.wait); rtw_os_unlock(); }
+void rtw_sta_drop(void) { ENTER(); if (S.joined && !S.hold) card_drop(); LEAVE(); }
 
 int rtw_sta_authenticated(void)
 {
