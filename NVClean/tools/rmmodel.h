@@ -79,6 +79,7 @@ int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_bad_program, model_old_data;
 int model_lenient, model_ignored;       /* gpumodel.h */
 int model_slow_ms;      /* channels made from now on have jobs of that length */
+int model_solid;        /* 1: jobs that can't be interrupted, buffers or not: one large draw */
 int model_endless;      /* 1: the next work that starts is a draw that never ends, and nothing else runs until the time limit ends it */
 int model_interleaved, model_limit_ms = 4295;   /* the policy; RM's own limit */
 static int stuckChan = -1, firstChan;
@@ -566,7 +567,7 @@ int model_gpu(void)
             NvU32 e[2];
             if (ch->slow && !ch->busyUntil) {
                 ch->busyUntil = modelMs() + (NvU64)ch->slow;
-                if (!ch->ctx) { stuckChan = i; stuckSince = modelMs(); break; }
+                if (!ch->ctx || model_solid) { stuckChan = i; stuckSince = modelMs(); break; }
             }
             if (ch->slow && modelMs() < ch->busyUntil) { ch->waiting = 1; break; }     /* it lets the others in meanwhile */
             ch->busyUntil = 0;
