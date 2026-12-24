@@ -57,8 +57,9 @@ struct stage {
 };
 
 static const struct stage stages[] = {
-	{ "discovery", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU, 1,
-	  "IP discovery, VBIOS (VFCT), ATOM, early_init; stops before the first hardware init (only MM_INDEX is written)" },
+	{ "discovery", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU | B_GFX | B_MES | B_SDMA, 1,
+	  "IP discovery, VBIOS (VFCT), ATOM, early_init of every block up to sdma with its firmware files; stops before the first "
+	  "hardware init (only MM_INDEX is written)" },
 	{ "gmc", B_COMMON | B_GMC | B_IH, 0,
 	  "+ hw_init of COMMON (NBIO), IH (interrupt ring, MSI) and GMC (GART, MMHUB/GFXHUB); no firmware" },
 	{ "psp", B_COMMON | B_GMC | B_IH | B_PSP, 0, "+ PSP: TOC and TA through the PSP ring" },
