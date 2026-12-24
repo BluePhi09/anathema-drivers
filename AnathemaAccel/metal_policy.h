@@ -10,6 +10,7 @@
 // checks that in user space and turns every process away on a CPU device.
 #pragma once
 #include <stdint.h>
+#include "metal_switch.h"
 
 // the registry property (OSBoolean true) a 3D service sets for this policy
 #define kAnaGPU3DKey "AnathemaGPU3D"
@@ -56,7 +57,7 @@ static inline const char *anaMetalWhy(AnaMetalWay w)
 }
 
 // Display-pipe user clients (type 4) are opened only where pipes are offered now. The family checks the accelerator's
-// config byte, set once at start; after the gate turned Metal off (ANVGPU_METAL_CPU) a pipe made at start is still
+// config byte, set once at start; after the gate turned Metal off (kAnaMetalOffKey) a pipe made at start is still
 // there, and a WindowServer that opened it while the software compositor draws shows nothing. So a new client is
 // refused here too, as where pipes were never offered (kIOReturnUnsupported): CoreDisplay then finds no pipes and
 // draws to the framebuffer.
