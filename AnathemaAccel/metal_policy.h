@@ -76,6 +76,7 @@ static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { retu
 #ifndef ANA_METAL_MARK
 #error "ANA_METAL_MARK is missing: tools/m27/metal/mark.sh prints it"
 #endif
+static_assert(sizeof ANA_METAL_MARK == 17, "the mark is 16 hex digits");
 #define kAnaMetalPlugin "AnathemaMetal-" ANA_METAL_MARK
 #define kAnaMetalLayerPath "/System/Library/Extensions/" kAnaMetalPlugin ".bundle/Contents/MacOS/AnathemaMetalGate"
 #define kAnaMetalDriverDir "/Library/Anathema/Vulkan-" ANA_METAL_MARK "/lib"
