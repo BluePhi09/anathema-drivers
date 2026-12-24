@@ -158,9 +158,34 @@ int xkpi_s_##fn(struct amdgpu_device *adev)		\
 STEP_INT(amdgpu_bo_init, "bo-init")
 STEP_INT(amdgpu_vram_mgr_init, "vram-mgr")
 STEP_INT(amdgpu_doorbell_create_kernel_doorbells, "doorbells")
-STEP_INT(amdgpu_gart_table_vram_alloc, "gart-table")
 STEP_INT(amdgpu_ib_pool_init, "ib-pool")
 STEP_INT(amdgpu_ucode_create_bo, "fw-buffer")
+
+/* The table comes out of VRAM as the last owner of that memory left it, and amdgpu enters pages one by one: until then an old
+ * entry that looks valid sends the GPU to any page of the machine (no IOMMU here). Later Linux clears it here too (e6c2e6c2e1fa). */
+int xkpi_s_amdgpu_gart_table_vram_alloc(struct amdgpu_device *adev);
+int
+xkpi_s_amdgpu_gart_table_vram_alloc(struct amdgpu_device *adev)
+{
+	uint64_t *pte;
+	unsigned int i, old = 0;
+	int r;
+
+	xkpi_step("gart-table");
+	r = amdgpu_gart_table_vram_alloc(adev);
+	if (r != 0) {
+		printf("AnathemaRadeon: step gart-table returned %d\n", r);
+		xkpi_step_failed("gart-table");
+		return (r);
+	}
+	pte = adev->gart.ptr;
+	for (i = 0; i < adev->gart.table_size / sizeof(*pte); i++)
+		old += (pte[i] & AMDGPU_PTE_VALID) != 0;
+	memset(pte, 0, adev->gart.table_size);
+	mb();
+	printf("AnathemaRadeon: GART table cleared, %u of %u old entries looked valid\n", old, i);
+	return (0);
+}
 
 int xkpi_s_amdgpu_gtt_mgr_init(struct amdgpu_device *adev, uint64_t gtt_size);
 int
