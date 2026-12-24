@@ -20,6 +20,7 @@
 #include "RuntimeVT.h"
 #include "metal_policy.h"
 #include "AnaScanout.h"
+#include "../shared/screen_rights.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
 FAMILY_VT(vt_IOGraphicsAccelerator2, "__ZTV22IOGraphicsAccelerator2")
@@ -519,6 +520,7 @@ static void metalOffWithoutLayer(AnathemaGA *ga)
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
 static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uintptr_t type, uintptr_t handler, uintptr_t)
 {
+	if (type == 4 && !anaScreenAllowed("display pipe")) return kIOReturnNotPrivileged;
 	if (anaPipeOpenLooksForLayer((uint32_t)type, pipesOn((AnathemaGA *)self), ((AnathemaGA *)self)->st.layerLooked)) {
 		((AnathemaGA *)self)->st.layerLooked = true;
 		metalOffWithoutLayer((AnathemaGA *)self);
