@@ -53,6 +53,8 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/fcntl.h>
