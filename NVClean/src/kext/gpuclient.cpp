@@ -142,14 +142,14 @@ static void pollThread(void *)
     uint64_t nextTell = 0;
     IOLockLock(pollLock);
     for (;;) {
-        bool busy = false, untold = false;
+        bool busy = false, untold = false, more = false;        // more: a channel has further points to signal, after the others' turn
         bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
-            if (gsync_fence_complete(c->fence, done)) busy = true;
+            if (gsync_fence_complete(c->fence, done)) more = true;
             if (!c->lost && nvc_accel_chan_error(c->nv)) {
                 c->lost = true;
-                if (gsync_fence_lost(c->fence)) busy = true;
+                if (gsync_fence_lost(c->fence)) more = true;
                 if (nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
             }
             if (!c->lost && done < c->submitted) busy = true;
@@ -168,9 +168,12 @@ static void pollThread(void *)
             IOLockLock(pollLock);
             continue;
         }
-        if (busy || shorter) {         // shorter: comes back to look whether it has worn off
+        if (more) {                     // at once, but whoever waits for this lock first
+            IOLockUnlock(pollLock);
+            IOLockLock(pollLock);
+        } else if (busy || shorter) {   // shorter: comes back to look whether it has worn off
             uint64_t deadline;
-            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else if (untold && workLog()) {
             IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
@@ -912,31 +915,32 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 // NVClean's display shows no IOSurface yet (its framebuffer is its own surface), so nothing waits on these yet; the
 // registry is kept so that the display path (AnathemaGA on NVClean) waits as AnathemaNouveau's does, unchanged here.
 // The memory is found by its address in the connections of the same task: the one that asks is seldom the one that draws.
-static const uint32_t kTwinClients = 64;            // more than a program may have open (GL_CLIENTS)
 IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
 {
     *state = 0;
     if (!t->surface_id || t->op > AGPU_TWIN_CLEAR || t->pad) return kIOReturnBadArgument;
     if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
     // Every open and close of any program needs clientsLock, and a connection's own lock can be held for long (VM_BIND, a channel's
-    // end): so never wait for the second with the first in hand. The program's own connections are pinned, 32 at most, and looked at then.
-    NVCleanGPUClient *mine[kTwinClients];
-    uint32_t n = 0;
-    IOLockLock(clientsLock);
-    for (NVCleanGPUClient *c = openClients; c && n < kTwinClients; c = c->nextClient)
-        if (c->task == task && c->drew) { c->pins++; mine[n++] = c; }
-    IOLockUnlock(clientsLock);
+    // end): so never wait for the second with the first in hand. One connection after the other, from the newest to the oldest
+    // (sfrOwner only goes up), each pinned while it is looked at and the next one found anew: the list may change meanwhile.
     IOReturn rc = kIOReturnNotFound;
-    for (uint32_t i = 0; i < n && rc == kIOReturnNotFound; i++) {
-        NVCleanGPUClient *c = mine[i];
+    for (uint64_t below = ~0ull; rc == kIOReturnNotFound;) {
+        NVCleanGPUClient *c = nullptr;
+        IOLockLock(clientsLock);
+        for (NVCleanGPUClient *x = openClients; x; x = x->nextClient)
+            if (x->task == task && x->drew && x->sfrOwner < below && (!c || x->sfrOwner > c->sfrOwner)) c = x;
+        if (c) c->pins++;
+        IOLockUnlock(clientsLock);
+        if (!c) break;
+        below = c->sfrOwner;
         IOLockLock(c->lock);        // its mappings stay as they are
         if (!c->closing && nvc_accel_mapped(c->conn, t->va, t->size))
             rc = scan_twin(task, t->surface_id, t->op, c->conn, t->va, t->size, t->pitch, state);
         IOLockUnlock(c->lock);
+        IOLockLock(clientsLock);
+        if (!--c->pins) IOLockWakeup(clientsLock, &c->pins, false);
+        IOLockUnlock(clientsLock);
     }
-    IOLockLock(clientsLock);
-    for (uint32_t i = 0; i < n; i++) if (!--mine[i]->pins && mine[i]->closing) IOLockWakeup(clientsLock, &mine[i]->pins, false);
-    IOLockUnlock(clientsLock);
     return rc;
 }
 
