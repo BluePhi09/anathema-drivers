@@ -54,12 +54,15 @@ int main()
 	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
 	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
-	for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
-		assert(anaProcessorDevice(false, false, app, false));
-		assert(!anaProcessorDevice(true, false, app, true) && !anaProcessorDevice(false, true, app, true));
+	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
+		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
+			assert(anaProcessorDevice(false, false, app, false, n) == (n > 4 || strcmp(app, "Weather"))); // Weather is too heavy for four
+			assert(anaProcessorDevice(false, false, app, true, n)); // the user's own choice counts everywhere
+			assert(!anaProcessorDevice(true, false, app, true, n) && !anaProcessorDevice(false, true, app, true, n));
+		}
+		for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false, n));
+		assert(anaProcessorDevice(false, false, "Blender", true, n));
 	}
-	for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false));
-	assert(anaProcessorDevice(false, false, "Blender", true));
 	for (bool alone : {false, true}) {
 		assert(anaPictureEvery(0, 9, alone) < 0.04 && anaPictureEvery(10, 0.001, alone) == 0.1);
 		assert(anaPictureEvery(10, 0.03, alone) == 0.3 && anaPictureEvery(10, 9, alone) == 0.5);
