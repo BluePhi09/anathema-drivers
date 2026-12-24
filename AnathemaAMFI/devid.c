@@ -1755,7 +1755,7 @@ int anx_devid_has_ents(const u8 *sb, size_t len) {
  * a slot, so a signature with two (the first of the wrong kind) could show the kernel one blob and this check another.
  * Whatever the kernel would take as an entitlements blob (its slot and magic) is judged; a blob that does not parse is
  * refused as it would be on a Mac (CoreEntitlements fails, so the exec does). */
-int anx_ents_platform_check(const u8 *sb, size_t len, void *work, char key[64]) {
+int anx_ents_check(const u8 *sb, size_t len, void *work, char key[64]) {
     struct work *w = work;
     struct ents ents;
     u32 count, i;
@@ -1780,12 +1780,12 @@ int anx_ents_platform_check(const u8 *sb, size_t len, void *work, char key[64]) 
                                          : ents_xml(&ents, &w->cxml, sb + off + 8, bl - 8))
             return ANX_DV_ENT_FORMAT;
     }
-    if (!ents.platform) return ANX_DV_OK;
-    /* ent_key names a platform-only key in preference to any other */
+    if (!ents.platform && !ents.hard) return ANX_DV_OK; /* only keys a Mac lets any program claim */
+    /* ent_key names a platform-only key in preference to any other, and a restricted one before a soft-restricted one */
     if (ents.key) {
         size_t kn = ents.key_len < 63 ? ents.key_len : 63;
         cpy((u8 *)key, ents.key, kn);
         key[kn] = 0;
     }
-    return ANX_DV_ENT_PLATFORM;
+    return ents.platform ? ANX_DV_ENT_PLATFORM : ANX_DV_ENT_PROFILE;
 }

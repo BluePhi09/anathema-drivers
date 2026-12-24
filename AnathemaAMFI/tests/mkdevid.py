@@ -383,6 +383,77 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
                                                          int(t.timestamp()), device or "-", st, refuse, pst, add, k or "-"))
 
 
+# What genuine macOS 27.3 (26C62, SIP on) does with an ad-hoc program that claims one key: True = it runs, False = SIGKILL
+# at exec (amfid -424, "adhoc signed but contains restricted entitlements"). Asked key by key on 2026-12-24 with a
+# program of our own signed there by codesign; the seven marked "own certificate" there also with a self-signed one, with
+# the same answers. A value of False or an empty array changes nothing: the key decides.
+APP, GROUP = "net.anathema.claimtest", "group.net.anathema.claimtest"
+GENUINE = [
+    ("com.apple.security.get-task-allow", True, True),  # own certificate
+    ("com.apple.security.cs.allow-jit", True, True),
+    ("com.apple.security.cs.allow-unsigned-executable-memory", True, True),
+    ("com.apple.security.cs.disable-library-validation", True, True),
+    ("com.apple.security.cs.allow-dyld-environment-variables", True, True),
+    ("com.apple.security.cs.debugger", True, True),
+    ("com.apple.security.device.camera", True, True),
+    ("com.apple.security.device.audio-input", True, True),
+    ("com.apple.security.device.usb", True, True),
+    ("com.apple.security.network.client", True, True),
+    ("com.apple.security.files.user-selected.read-write", True, True),
+    ("com.apple.security.automation.apple-events", True, True),
+    ("com.apple.security.personal-information.addressbook", True, True),
+    ("com.apple.security.hypervisor", True, True),
+    ("com.apple.security.virtualization", True, True),
+    ("com.apple.security.smartcard", True, True),
+    ("com.apple.security.made-up-by-us", True, True),
+    ("com.apple.developer.hardened-process", True, True),
+    ("com.apple.security.temporary-exception.mach-lookup.global-name", ["net.x"], True),
+    ("com.apple.private.signing-identifier", "net.x.y", True),
+    ("com.apple.security.application-groups", [GROUP], True),  # own certificate
+    ("com.apple.security.application-groups", ["ABCDE12345." + APP], True),
+    ("com.apple.application-identifier", APP, True),  # own certificate
+    ("com.apple.application-identifier", "ABCDE12345." + APP, True),
+    ("com.apple.application-identifier", "com.apple.rapportd", True),
+    ("get-task-allow", True, False),  # own certificate; the name iOS uses, macOS has com.apple.security.get-task-allow
+    ("application-identifier", APP, False),
+    ("keychain-access-groups", [APP], False),  # own certificate
+    ("keychain-access-groups", ["ABCDE12345." + APP], False),
+    ("keychain-access-groups", [], False),
+    ("com.apple.developer.team-identifier", False, False),
+    ("com.apple.developer.team-identifier", "ABCDE12345", False),
+    ("com.apple.developer.associated-domains", ["webcredentials:example.org"], False),
+    ("com.apple.developer.networking.networkextension", ["packet-tunnel-provider"], False),
+    ("com.apple.developer.icloud-services", ["CloudKit"], False),
+    ("com.apple.developer.endpoint-security.client", True, False),
+    ("com.apple.developer.system-extension.install", True, False),
+    ("com.apple.developer.driverkit", True, False),
+    ("com.apple.developer.usernotifications.critical-alerts", True, False),
+    ("com.apple.developer.web-browser.public-key-credential", True, False),
+    ("com.apple.developer.applesignin", True, False),
+    ("com.apple.developer.made-up-by-us", True, False),  # own certificate
+    ("com.apple.vm.networking", True, False),
+    ("com.apple.vm.hypervisor", True, False),
+    ("com.apple.vm.device-access", True, False),
+    ("beta-reports-active", True, False),
+    ("aps-connection-initiate", True, False),
+    ("task_for_pid-allow", True, False),
+    ("com.apple.system-task-ports", True, False),
+    ("com.apple.rootless.install", True, False),
+    ("com.apple.keystore.device", True, False),
+    ("com.apple.private.tcc.allow", True, False),
+    ("com.apple.locationd.authorizeapplications", True, False),
+    ("platform-application", True, False),
+    ("dynamic-codesigning", True, False),
+    ("inter-app-audio", True, False),
+    ("net.anathema.made-up", True, False),
+    ("com.apple.tcc.delegated-services", ["kTCCServiceCamera"], False),
+    ("aps-environment", "development", False),
+    ("com.apple.developer.aps-environment", "development", False),
+]
+# killed there too, but under a rule of its own here (no certificate or profile allows them)
+PLATFORM_ONLY = ("com.apple.private.", "com.apple.rootless.", "com.apple.system-task-ports", "task_for_pid-allow", "com.apple.keystore.")
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     rk, ik, lk, mk, xk = key(), key(), key(), key(), key()
@@ -456,6 +527,10 @@ def main():
         ("team_mismatch", dict(chain=dev, signer=leaf, skey=lk, team="OTHERTEAM1"), "TEAM", 0, 0, TEAM),
         ("adhoc", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True), "NO_CMS", 0, 0, ""),
         ("adhoc_private", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("com.apple.private.tcc.allow", "x")]), "NO_CMS", 0, 0, ""),
+        ("adhoc_keychain_groups", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("keychain-access-groups", ["net.x"])]), "NO_CMS", 0, 0, ""),
+        ("adhoc_app_identifier", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("com.apple.application-identifier", "com.apple.rapportd")]), "NO_CMS", 0, 0, ""),
+        ("self_signed_keychain_groups", dict(chain=[self_leaf], signer=self_leaf, skey=lk, ents=[("keychain-access-groups", ["net.x"])]), "CHAIN", 0, 0, TEAM),
+        ("self_signed_debug", dict(chain=[self_leaf], signer=self_leaf, skey=lk, ents=unres + [("com.apple.security.get-task-allow", True)]), "CHAIN", 0, 0, TEAM),
         ("adhoc_unrestricted", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres), "NO_CMS", 0, 0, ""),
         ("devid_restricted", dict(chain=dev, signer=leaf, skey=lk, ents=unres + [("com.apple.developer.web-browser.public-key-credential", True)]),
          "ENT_PROFILE", 0, 0, TEAM),
@@ -494,14 +569,21 @@ def main():
                                   ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
                                    "ENT_FORMAT", 0, 0)]:
         cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
-    # the exec hook's platform-only check (anx_ents_platform_check) on every kind of signature: NAME, superblob args,
+    # the exec hook's entitlement check (anx_ents_check) on every kind of signature: NAME, superblob args,
     # expected status, the key it names ("-": none). Ad hoc first: what an attacker signs himself.
     tcc = ("com.apple.private.tcc.allow", ["kTCCServiceAccessibility"])
     ents_cases = [
         ("e_adhoc_none", dict(empty_cms=True), "OK", "-"),
         ("e_adhoc_sandbox", dict(empty_cms=True, ents=[("com.apple.security.app-sandbox", True)] + unres), "OK", "-"),
-        # restricted but not platform-only: a Mac refuses these on ad-hoc code too; this check leaves them (see policy.c)
-        ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "OK", "-"),
+        # restricted but not platform-only: the hook refuses them unless a certificate allows them (policy.c)
+        ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "ENT_PROFILE",
+         "com.apple.developer.icloud-services"),
+        # the key named is the one that stops it, not the open or soft-restricted one before it
+        ("e_adhoc_soft_then_hard", dict(empty_cms=True, ents=unres + [("com.apple.application-identifier", "x"), ("keychain-access-groups", ["x"])]),
+         "ENT_PROFILE", "keychain-access-groups"),
+        ("e_adhoc_hard_then_platform", dict(empty_cms=True, ents=[("keychain-access-groups", ["x"]), tcc]), "ENT_PLATFORM", tcc[0]),
+        ("e_adhoc_hard_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents(unres + [("keychain-access-groups", ["x"])])),
+         "ENT_PROFILE", "keychain-access-groups"),
         # the one private key a Mac lets any program hold; the exact name only
         ("e_adhoc_signing_identifier", dict(empty_cms=True, ents=unres + [("com.apple.private.signing-identifier", "x")]), "OK", "-"),
         ("e_adhoc_signing_identifier_longer", dict(empty_cms=True, ents=[("com.apple.private.signing-identifier.x", "x")]),
@@ -528,6 +610,9 @@ def main():
         ("e_mas_rootless", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
          "ENT_PLATFORM", "com.apple.rootless.install"),
     ]
+    for i, (k, v, runs) in enumerate(GENUINE):
+        st = "OK" if runs else "ENT_PLATFORM" if k.startswith(PLATFORM_ONLY) else "ENT_PROFILE"
+        ents_cases.append(("e_genuine_%d" % i, dict(empty_cms=True, ents=[(k, v)]), st, "-" if runs else k))
     with open(os.path.join(OUT, "ents.txt"), "w") as f:
         for nm, kw, st, k in ents_cases:
             kw.setdefault("chain", dev), kw.setdefault("signer", leaf), kw.setdefault("skey", lk)

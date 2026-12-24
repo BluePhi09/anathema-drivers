@@ -124,6 +124,7 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
     /* no platform mark (no list, or a damaged one): Apple's own daemons hold these keys too, so nobody is refused */
     hook(dir, cases, "adhoc_private", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", 0, 0, 0);
     anx_rules_platform_mark = 1;
     hook(dir, cases, "adhoc", 0, 0, 0);
     hook(dir, cases, "adhoc_unrestricted", 0, 0, 0);
@@ -132,6 +133,18 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_restricted", EPERM, 0, "com.apple.developer.web-browser");
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
     hook(dir, cases, "devid_ok", 0, 6, 0);
+    /* restricted keys that aren't platform-only: only a certificate that allows them helps, a made-up one doesn't */
+    hook(dir, cases, "adhoc_keychain_groups", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    hook(dir, cases, "self_signed_keychain_groups", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    hook(dir, cases, "mas_restricted", 0, 4, 0);
+    /* and what a Mac lets anybody claim still runs */
+    hook(dir, cases, "adhoc_app_identifier", 0, 0, 0);
+    hook(dir, cases, "self_signed_debug", 0, 0, 0);
+    /* nobody can judge a certificate: signed code is left alone, ad-hoc code is still refused */
+    anx_devid = 0;
+    hook(dir, cases, "mas_restricted", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", EPERM, 0, "keychain-access-groups");
+    anx_devid = 1;
     no_memory = 1; /* code whose entitlements nobody could read does not run */
     hook(dir, cases, "adhoc_unrestricted", ENOMEM, 0, "no memory");
     hook(dir, cases, "adhoc", 0, 0, 0);
@@ -141,6 +154,7 @@ int main(int argc, char **argv) {
     no_data = 0;
     anx_ent_refuse = 0; /* only logs */
     hook(dir, cases, "adhoc_private", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", 0, 0, 0);
     anx_ent_refuse = 1;
     anx_rules_platform_mark = 0;
     no_memory = 1;
