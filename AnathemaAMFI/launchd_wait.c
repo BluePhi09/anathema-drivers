@@ -1,8 +1,9 @@
 /* AnathemaAMFI: tells the loader's part (xcp3.bin, tools/xcp/loadkexts.c) that this kext's policy is in, so that launchd may start.
  *
- * mac_policy_register waits until no thread is inside a hook, on some starts until the root disk is there: "AMFI" was
- * registered after launchd had been started in 43 of 331 logged starts. Programs started before it have no check of
- * their Developer ID signature, no platform mark and no guard on framebuffers. The Sandbox and Quarantine policies need no
+ * mac_policy_register waits until no thread is inside a hook, on some starts until the root disk is there. Without the
+ * wait launchd was started before it in 1 of 272 logged starts that show it (launchd only: it had no platform mark, every
+ * later program had one). A program started before the policy has no check of its Developer ID signature, no platform
+ * mark and no guard on framebuffers. The Sandbox and Quarantine policies need no
  * wait: the kernel starts AnathemaSandbox and Apple's Quarantine.kext (AppleSecurityExtension) before any driver. */
 #include <stdint.h>
 #include <string.h>
