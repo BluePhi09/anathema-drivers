@@ -7,7 +7,7 @@
 // backend can publish the same later), Metal is on by default. anametal=0 turns it off, anametal=1 (opt-in apps
 // only) and anametal=2 (every process) stay for tests and the lite profile. Whether the Vulkan device behind that
 // 3D side is hardware or the host's CPU (lavapipe) is not visible here; the gate (tools/m27/metal/runtime/gate.m)
-// checks that in user space and turns every process away on a CPU device.
+// checks that in user space and turns every process away on a CPU device, but for the programs on its list.
 #pragma once
 #include <stdint.h>
 #include "metal_switch.h"
@@ -21,7 +21,7 @@ enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on
 	kAnaMetalArg,      // anametal other than 0 on a device that can take it: on
 	kAnaMetalOff,      // anametal=0: off
-	kAnaMetalNo3D,     // no anametal, no 3D side: off (as before)
+	kAnaMetalApps,     // no anametal, no 3D side: the desktop in software, the layer named for the programs that can't do without Metal
 	kAnaMetalNoAccel,  // anametal given for a device with neither virtio-gpu nor a 3D side: no accelerator at all
 };
 
@@ -31,9 +31,10 @@ static inline AnaMetalWay anaMetalWay(bool hasArg, uint32_t value, bool has3D, b
 {
 	if (hasArg && value == 0) return kAnaMetalOff;
 	if (hasArg) return virtio || has3D ? kAnaMetalArg : kAnaMetalNoAccel;
-	return has3D ? kAnaMetalDefault : kAnaMetalNo3D;
+	return has3D ? kAnaMetalDefault : kAnaMetalApps;
 }
 
+// for the desktop and everything else; with kAnaMetalApps the display stays exactly as without Metal (no pipes, no accelerated state)
 static inline bool anaMetalOn(AnaMetalWay w) { return w == kAnaMetalDefault || w == kAnaMetalArg; }
 
 // The display pipes (WindowServer composites with Metal and presents through them): wherever Metal is on and the
@@ -44,13 +45,24 @@ static inline bool anaPipesOn(bool metalOn, bool pipeDevice, bool hasArg, uint32
 	return metalOn && pipeDevice && !(hasArg && value == 0);
 }
 
+// Who names the layer for programs where no card has Metal (MetalApps.cpp): the display's own accelerator, because programs ask for the
+// device of the display they are on (Maps drew nothing without), else a small one of ours on the display's PCI device (the
+// firmware's picture: AnathemaGA only knows virtio-gpu, std VGA and cards with Metal), else a service without a display. Never beside a card
+// with Metal: that would be a second device. Not with anametal: 0 is off everywhere, 1 and 2 stay the tests they were.
+enum AnaAppsNamer { kAnaAppsNobody, kAnaAppsDisplay, kAnaAppsDisplayNub, kAnaAppsNub };
+static inline AnaAppsNamer anaAppsNamer(bool hasArg, uint32_t cardsWithMetal, bool layerMissing, bool display, bool displayNub, bool nub)
+{
+	if (hasArg || cardsWithMetal || layerMissing) return kAnaAppsNobody;
+	return display ? kAnaAppsDisplay : displayNub ? kAnaAppsDisplayNub : nub ? kAnaAppsNub : kAnaAppsNobody;
+}
+
 static inline const char *anaMetalWhy(AnaMetalWay w)
 {
 	switch (w) {
 	case kAnaMetalDefault: return "on by default: the device has a 3D side (anametal=0 turns it off)";
 	case kAnaMetalArg: return "on by boot-arg anametal";
 	case kAnaMetalOff: return "off by anametal=0";
-	case kAnaMetalNo3D: return "off: the device has no 3D side";
+	case kAnaMetalApps: return "off for the desktop: the device has no 3D side";
 	case kAnaMetalNoAccel: return "anametal given, but the device is neither virtio-gpu nor has a 3D side: no accelerator";
 	}
 	return "?";

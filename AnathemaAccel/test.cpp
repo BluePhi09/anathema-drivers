@@ -1,7 +1,9 @@
 // host test for metal_policy.h (Metal layer, display pipes) and copywindow.h (the frame copy): clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
 #include "metal_policy.h"
 #include "copywindow.h"
+#include "../../metal/runtime/onprocessor.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 
@@ -38,15 +40,37 @@ int main()
 	// on by default with a 3D side, whatever the device; anametal=0 off; no 3D side and no arg: off, as before
 	assert(anaMetalWay(false, 0, true, true) == kAnaMetalDefault);
 	assert(anaMetalWay(false, 0, true, false) == kAnaMetalDefault);   // a later backend's 3D side (NVClean, Intel)
-	assert(anaMetalWay(false, 0, false, true) == kAnaMetalNo3D);      // virtio-gpu without VIRGL, or anvgpu3d=0
-	assert(anaMetalWay(false, 0, false, false) == kAnaMetalNo3D);     // std VGA, IONDRV: unchanged
+	assert(anaMetalWay(false, 0, false, true) == kAnaMetalApps);      // virtio-gpu without VIRGL, or anvgpu3d=0
+	assert(anaMetalWay(false, 0, false, false) == kAnaMetalApps);     // std VGA, IONDRV: unchanged
 	assert(anaMetalWay(true, 0, true, true) == kAnaMetalOff);
 	assert(anaMetalWay(true, 0, false, false) == kAnaMetalOff);
 	assert(anaMetalWay(true, 1, false, true) == kAnaMetalArg);        // opt-in tests on guest-side lavapipe
 	assert(anaMetalWay(true, 2, true, true) == kAnaMetalArg);
 	assert(anaMetalWay(true, 1, false, false) == kAnaMetalNoAccel);   // std VGA with anametal: no accelerator
+	assert(anaAppsNamer(false, 0, false, true, true, true) == kAnaAppsDisplay);   // no card with Metal: the display's accelerator
+	assert(anaAppsNamer(false, 0, false, false, true, true) == kAnaAppsDisplayNub);
+	assert(anaAppsNamer(false, 0, false, false, false, true) == kAnaAppsNub);      // a display without one
+	assert(anaAppsNamer(false, 1, false, true, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
+	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
+	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
+	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
+	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
+		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
+			assert(anaProcessorDevice(false, false, app, false, n) == (n > 4 || strcmp(app, "Weather"))); // Weather is too heavy for four
+			assert(anaProcessorDevice(false, false, app, true, n)); // the user's own choice counts everywhere
+			assert(!anaProcessorDevice(true, false, app, true, n) && !anaProcessorDevice(false, true, app, true, n));
+		}
+		for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false, n));
+		assert(anaProcessorDevice(false, false, "Blender", true, n));
+	}
+	for (bool alone : {false, true}) {
+		assert(anaPictureEvery(0, 9, alone) < 0.04 && anaPictureEvery(10, 0.001, alone) == 0.1);
+		assert(anaPictureEvery(10, 0.03, alone) == 0.3 && anaPictureEvery(10, 9, alone) == 0.5);
+	}
+	assert(anaPictureEvery(60, 9, false) == 0.5);                                               // Preview's slide show goes on
+	assert(anaPictureEvery(60, 0.25, true) == 30 && anaPictureEvery(60, 0.0001, true) == 0.1); // Weather's sky stands still
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
-	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalNo3D) && !anaMetalOn(kAnaMetalNoAccel));
+	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
 	assert(anaPipesOn(true, true, false, 0) && anaPipesOn(true, true, true, 1));
 	assert(!anaPipesOn(true, true, true, 0) && !anaPipesOn(false, true, true, 1) && !anaPipesOn(true, false, false, 0));
