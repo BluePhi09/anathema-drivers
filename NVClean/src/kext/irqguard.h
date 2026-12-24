@@ -5,9 +5,9 @@
  * pass, so messages of events it has cleared already find nothing to do (one register read each). With thousands of
  * short jobs a second those are many, and they come among claimed ones: no reason to give up the interrupt.
  *
- * IOInterruptEventSource::disable() doesn't stop messages: macOS' controller for them (IOPCIFamily,
- * IOPCIMessagedInterruptController) only notes it and goes on calling the handler. So the pause is kept here: a message
- * that comes meanwhile does not reach RM. The pause doubles while it goes on being stuck.
+ * The pause is kept here as well as with IOInterruptEventSource::disable(): should a message still come meanwhile, it does
+ * not reach RM. By IOPCIFamily's published source messages could go on coming after disable(); on an RTX 3070 none came in
+ * ten such pauses (2026-12-24), so that is not shown to happen. The pause doubles while it goes on being stuck.
  * SPDX-License-Identifier: MIT */
 #ifndef NVCLEAN_IRQGUARD_H
 #define NVCLEAN_IRQGUARD_H

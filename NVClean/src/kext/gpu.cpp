@@ -286,7 +286,7 @@ void NVCleanGPU::interrupt(OSObject *owner, IOInterruptEventSource *src, int)
         mk_trace("irq: %u from the GPU, %u not", g->irqGuard.all_ours, g->irqGuard.all_not_ours);
     }
     if (what == NVC_IRQ_STUCK) {
-        src->disable();                 // stops a line; a message goes on coming (irqguard.h)
+        src->disable();                 // the pause itself is kept by irqguard.h
         mk_trace_error("irq: %u unclaimed interrupts in one second, %u claimed: off for %u ms", g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms);
         mk_console("nvclean: interrupt storm from the card (%u unclaimed, %u claimed in a second); its interrupt is off for %u s",
                    g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms / 1000);

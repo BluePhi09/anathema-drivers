@@ -97,7 +97,7 @@ static void irq_checks(void)
     CHECK(irq_run(&g, 0, 6000, 3, 100000) < 6000 && g.paused);
     memset(&g, 0, sizeof(g));
     CHECK(irq_run(&g, 0, 6000, 0, 600000) == 6000 && !g.paused);        /* 1667 a second for seconds: never */
-    /* messages that nobody claims: stuck. macOS goes on delivering them after disable(): none may reach RM in the pause */
+    /* messages that nobody claims: stuck. should any still come after disable(), none may reach RM in the pause */
     memset(&g, 0, sizeof(g));
     CHECK(irq_run(&g, 1, 6000, 0, 100000) == 2000 && g.paused && g.pause_ms == 1000);
     CHECK(irq_run(&g, 1, 6000, 0, 100000) == 6000 && rm_calls == 0);
