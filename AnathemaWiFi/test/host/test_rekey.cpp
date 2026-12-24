@@ -71,7 +71,7 @@ struct Sending {
 #endif
 		b->txClosed = false;
 #ifndef OLD_DRIVER
-		b->txMeter.limit = kDataQueueSize - 1;          /* a fast link so far */
+		b->txMeter.limit = b->txMeter.most;          /* a fast link so far */
 #endif
 		key = true;
 		b->setLink(kLinkUp, 0);
@@ -255,7 +255,7 @@ int main()
 			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? rand() & 1 : o.lose == 3; };
 			for (int i = 0; i < 20 && s.b->linkState == kLinkUp; i++) {
 				s.nulls = s.taken = 0; s.lose = nullptr; s.lose = lose;
-				s.b->txMeter.limit = kDataQueueSize - 1;        /* the queue as long as it can get */
+				s.b->txMeter.limit = s.b->txMeter.most;        /* the queue as long as it can get */
 				s.load = true; s.offer(o.frames); s.load = false;
 				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t;
 				T(t <= o.most, "%s: a new key took %llu ms", o.what, (unsigned long long)t);

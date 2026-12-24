@@ -55,7 +55,7 @@ struct Card {
 		b->cur.r.channel = 6;
 		b->up = b->dmaOn = b->staAdded = b->bssSet = b->keysSet = true;
 		b->txOff = false;
-		b->txMeter.limit = kTokens;           /* a fast link so far */
+		b->txMeter.limit = b->txMeter.most;   /* a fast link so far */
 		b->setLink(kLinkUp, 0);
 		kitOnSleep = [] { it->tick(); };
 		kitNs += 1000000000ull;
@@ -147,7 +147,7 @@ static void run(const char *name, Lose lose, unsigned frames, uint32_t us, int k
 		Card c; c.usPerFrame = us; c.lose = lose; c.load = load;
 		int failed = 0;
 		for (int i = 0; i < 30 && !failed; i++) {
-			c.b->txMeter.limit = kTokens;           /* (the queue as long as it can get) */
+			c.b->txMeter.limit = c.b->txMeter.most;           /* (the queue as long as it can get) */
 			c.offer(frames);
 			uint64_t t = c.ms([&] { failed = c.b->changePairwise(k, 16); });
 			if (t > worst) worst = t;

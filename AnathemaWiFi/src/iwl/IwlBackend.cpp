@@ -207,7 +207,7 @@ public:
 	uint32_t cmdWrite = 0;
 	int dataQueue = -1;
 	uint32_t dataWrite = 0, dataRead = 0;
-	anx_tx_meter txMeter = { 2 * ANX_TX_LEAST, kDataQueueSize - 1, 0, 0 };  /* how many data frames the card may have now */
+	anx_tx_meter txMeter = { 2 * ANX_TX_LEAST, kDataQueueSize - 1 - ANX_TX_SPARE, 0, 0 };  /* how many data frames the card may have now */
 	volatile bool txFull = false;      /* tx() said Busy: tell the client when there is room again */
 	uint64_t txFullCount = 0;
 	IOSimpleLock *txLock = nullptr;

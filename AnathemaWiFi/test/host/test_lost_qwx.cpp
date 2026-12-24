@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include "../../src/qwx/QwxBackend.cpp"
+#include "../../src/mlme/tx_meter.h"
 struct FakeClient : WiFiBackendClient {
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
@@ -60,7 +61,7 @@ void qwx_card_leave(qwx_softc *c) { c->command(); }
 int qwx_card_tx_mgmt(qwx_softc *, const uint8_t *, size_t) { return 0; }
 int qwx_card_tx_data(qwx_softc *c, const uint8_t *h, size_t, const uint8_t *, size_t)
 {
-	if (c->open.size() >= 255) return ENOSPC;
+	if (c->open.size() >= (h[0] == 0x48 ? 255u : 255u - ANX_TX_SPARE)) return ENOSPC;       /* as qwx_xnu.c does */
 	c->has.push_back({ ++c->nth, h[0] == 0x48, false }); c->open[c->nth] = kitNs / 1000000;
 	return 0;
 }
@@ -112,6 +113,8 @@ int main()
 		{ "nothing lost", [](F &) { return false; }, 200, 200, false, false, true, false, 250 },
 		{ "one report lost", [](F &f) { return f.nth % 200 == 100; }, 200, 200, false, false, true, false, 1100 },
 		{ "one in ten lost", [](F &f) { return !f.null && !(rand() % 10); }, 200, 200, false, false, true, false, 1100 },
+		{ "a ring full of lost reports", [](F &f) { return !f.null; }, 255, 200, false, false, true, false, 1700 },
+		{ "one empty frame in two lost as well", [](F &f) { static int k; return !f.null || !(k++ & 1); }, 255, 200, false, false, true, false, 1700 },
 		{ "all reports lost", [](F &) { return true; }, 60, 200, false, false, false, false, 1700 },
 		{ "a full queue, 5 ms a frame", [](F &) { return false; }, 250, 5000, false, false, true, false, 1500 },
 		{ "a full queue, 30 ms a frame", [](F &) { return false; }, 250, 30000, false, false, true, true, 2400 },

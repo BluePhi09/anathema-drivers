@@ -20,5 +20,6 @@ try 'leaving with a lost report starts it anew' '!txDrained(1000) && !txEmpty()'
 try 'nothing is thrown away' 'int r = qwx_card_tx_flush(card);' 'int r = 0;'
 try 'taken back though the empty frame was not reported' 'sent && all == old &&' 'sent &&'
 try 'what the watchdog took back is forgotten' 'return !doubt;' 'return true;'
+try 'the empty frame is sent once' 'i < 3; i++' 'i < 1; i++'
 [ $bad = 0 ] && echo "mutants_lost_qwx: $n of $n caught"
 exit $bad

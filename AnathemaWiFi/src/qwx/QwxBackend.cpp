@@ -273,6 +273,7 @@ public:
 	int restartIfNeeded();
 	bool txDrained(uint32_t ms);
 	bool txEmpty();
+	bool txFlush();
 	/* a full queue takes longer than a second at the lowest rates, and it is worth the wait while it gets shorter. An access
 	 * point gives up on message 4 after about three seconds, so what is still there then is thrown away */
 	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || txEmpty()); }
@@ -1897,20 +1898,28 @@ bool QwxBackend::txDrained(uint32_t ms)
 /* The card is told to throw away what it still has. Its firmware doesn't say when it has done so, but it takes commands in
  * their order, so the queue is empty before the next key comes or goes. The frames are reported as thrown away; one whose
  * report was lost never is. It is given up when a frame without data, sent after the command, was reported and then for a
- * tenth of a second nothing. Without that proof this says no */
+ * tenth of a second nothing. That frame's report can get lost as well: then both once more, three times in all. Without that
+ * proof this says no */
 bool QwxBackend::txEmpty()
+{
+	for (int i = 0; i < 3; i++)
+		if (txFlush())
+			return true;
+	return false;
+}
+
+bool QwxBackend::txFlush()
 {
 	lock();
 	int r = qwx_card_tx_flush(card);
 	unlock();
-	uint32_t mark = 0;
 	if (r)
 		return false;
 	bool sent = false;
+	uint32_t mark = 0;
 	uint64_t start = nowMs(), moved = start;
 	for (int was = -1; nowMs() - start < 600; IOSleep(2)) {
 		uint64_t now = nowMs();
-		int lost = 0;
 		lock();
 		int all = qwx_card_tx_waiting(card), old = qwx_card_tx_before(card, mark);
 		if (all != was)
@@ -1921,12 +1930,14 @@ bool QwxBackend::txEmpty()
 			sent = !qwx_card_tx_null(card);
 			was = -1;
 		} else if (sent && all == old && now - moved >= 100) {
-			lost = qwx_card_tx_take_back(card, mark, ~0ull);
+			int lost = qwx_card_tx_take_back(card, mark, ~0ull);
 			qwx_card_tx_doubt(card, false);
 			unlock();
 			if (lost)
 				LOG("%d sent frames were never reported done", lost);
 			return true;
+		} else if (now - moved >= 200) {
+			start = 0;                      /* nothing comes any more */
 		}
 		unlock();
 	}
