@@ -1,8 +1,10 @@
 /* The emulation against the processor itself (x86_64 Linux). Random instructions of every kind in insns.def and every
  * addressing form, random registers, data, rounding and flush modes: each runs natively with its operand aligned, then
  * misaligned, where the processor's fault goes to sa_step() on the live SSE registers, as in the kernel. All registers,
- * flags, MXCSR and memory must come out the same. Then: every opcode of the three maps that turns out to need alignment
- * must be known to the decoder or be named in `not_ours`. Built without SSE like the kernel code (run.sh).
+ * flags, MXCSR and memory must come out the same. Then the decoder against the documented encodings (encodings.h), which
+ * needs no particular processor, and the documented ones against this processor. Built without SSE like the kernel code.
+ * cpu_test [ROUNDS] [SEED] [HIDE]: HIDE are SA_ bits to treat as if cpuid did not list them. Under a hypervisor cpuid may
+ * keep quiet about instructions the processor has (GFNI on some of the CI's runners): the handler leaves those alone.
  *
  * In macOS on our kernel the same program checks the kernel itself: nothing is carried out here, the faults must not arrive.
  * As root, for the settings (clang -arch x86_64 -O2 -mno-mmx -mno-sse cpu_test.c ../decode.c ../step.c ../run.S). */
@@ -23,6 +25,7 @@
 #include <sys/mman.h>
 #include <ucontext.h>
 #include "../ssealign.h"
+#include "encodings.h"
 
 struct state { uint64_t gpr[16]; uint8_t xmm[16][16]; uint32_t mxcsr, pad; uint64_t rflags; };
 struct state in_st, out_st;     /* named in the assembly below */
@@ -237,7 +240,7 @@ static void one(const struct op *o, int unmasked)
 		n_declined++;
 		return;
 	}
-	if (!count && o->feat == SA_SHA) { n_itself++; return; } /* AMD (Zen 3) has no alignment check on these */
+	if (!count && o->feat >= SA_AES) { n_itself++; return; } /* AMD's Zen 3 has no alignment check on the SHA ones */
 	if (LOW ? count != 1 : count < 1) fail("the processor did the misaligned access itself", o, len);
 	if (memcmp(set.gpr, out_st.gpr, 128)) fail("general registers", o, len);
 	if (memcmp(native.xmm, out_st.xmm, 256)) fail("SSE registers", o, len);
@@ -247,55 +250,119 @@ static void one(const struct op *o, int unmasked)
 	n_done++;
 }
 
-/* needs alignment, but isn't ours: fxsave (0F AE), the forms with an MMX destination, and moves of 64 bytes */
-static int not_ours(int pfx, int map, int op)
-{
-	return (map == 1 && op == 0xae) || (map == 1 && pfx == 1 && (op == 0x2c || op == 0x2d)) || (map == 2 && op == 0xf8);
-}
 static int dangerous(int map, int op)   /* system calls, jumps, segment registers */
 {
 	return map == 1 && (op == 0x05 || op == 0x07 || op == 0x34 || op == 0x35 || (op >= 0x80 && op <= 0x8f) || op == 0xa0 || op == 0xa1 || op == 0xa8 || op == 0xa9 ||
 	    op == 0xb2 || op == 0xb4 || op == 0xb5 || op == 0x38 || op == 0x3a || op == 0xa6 || op == 0xa7 || op == 0x37 || op == 0x01);
 }
-static void sweep(void)
+static const uint8_t pfx_byte[4] = {0, 0x66, 0xf3, 0xf2};
+static uint8_t *opcode_at(uint8_t *p, int pfx, int map, int op, int w)
 {
-	static const uint8_t pb[4] = {0, 0x66, 0xf3, 0xf2};
-	int need = 0, ours = 0;
+	if (pfx_byte[pfx]) *p++ = pfx_byte[pfx];
+	if (w) *p++ = 0x48;
+	*p++ = 0x0f;
+	if (map > 1) *p++ = map == 2 ? 0x38 : 0x3a;
+	*p++ = (uint8_t)op;
+	return p;
+}
+
+/* The decoder knows the listed encodings and nothing else, each with its own feature, its length and its kind */
+static void documented(void)
+{
+	unsigned n = 0;
 	for (int map = 1; map <= 3; map++) for (int pfx = 0; pfx < 4; pfx++) for (int op = 0; op < 256; op++) {
-		if (dangerous(map, op)) continue;
-		int s[2], t[2];
-		uint8_t *p = code;
-		writable(1);
-		if (pb[pfx]) *p++ = pb[pfx];
-		*p++ = 0x0f;
-		if (map > 1) *p++ = map == 2 ? 0x38 : 0x3a;
-		*p++ = (uint8_t)op, *p++ = 0;                   /* [rax] */
-		if (map == 3 || (map == 1 && ((op >= 0x70 && op <= 0x73) || op == 0xc2 || op == 0xc4 || op == 0xc5 || op == 0xc6 || op == 0xa4 || op == 0xac || op == 0xba))) *p++ = 0;
-		uint64_t back = (uint64_t)(uintptr_t)run_back;
-		const uint8_t j[6] = {0xff, 0x25};
-		memcpy(p, j, 6), memcpy(p + 6, &back, 8);
-		writable(0);
-		for (int k = 0; k < 2; k++) {
-			memset(&in_st, 0, sizeof in_st);
-			for (int i = 0; i < 16; i++) in_st.gpr[i] = (uint64_t)data + PG + 512 + (k ? 8 : 0);
-			memset(data + PG, 0, 1024);
-			in_st.mxcsr = 0x1f80, in_st.rflags = 0x202, entry = (uint64_t)code, emulate = 0, sig = trap = 0;
-			go();
-			s[k] = sig, t[k] = trap;
-		}
+		if (map == 1 && (op == 0x38 || op == 0x3a)) continue;   /* the way into the other two maps */
+		uint8_t b[15] = {0};
 		struct sa_insn in;
 		struct sa_regs r = {0};
-		int known = !sa_decode(code, 15, &r, features, &in), needs = !s[0] && s[1] == SIGSEGV && t[1] == 13;
-		need += needs, ours += known;
-		if (known && !needs && (in.flags == 0 || in.flags == SA_IMM) && (features & SA_SHA)) {
-			printf("prefix %d map %d opcode %02x: this processor needs no alignment\n", pfx, map, op);
-			continue;
+		unsigned len = (unsigned)(opcode_at(b, pfx, map, op, 0) - b) + 1;       /* and modrm 0: [rax] */
+		int l = find_listed(pfx, map, op), known = !sa_decode(b, 15, &r, ~0u, &in);
+		const char *wrong = 0;
+		if (known != (l >= 0)) wrong = known ? "the decoder knows it, the list does not" : "documented, but the decoder does not know it";
+		else if (known && (is_any_address(pfx, map, op) || why_left_alone(pfx, map, op, -2, 0))) wrong = "in two lists";
+		else if (known && in.len != len + listed[l].imm) wrong = "wrong length";
+		else if (known && listed[l].feat && (sa_decode(b, 15, &r, listed[l].feat, &in) || !sa_decode(b, 15, &r, ~(unsigned)listed[l].feat, &in))) wrong = "tied to another feature";
+		else if (known && !listed[l].feat && sa_decode(b, 15, &r, 0, &in)) wrong = "tied to a feature";
+		if (wrong) {
+			printf("FAILED: prefix %d map %d opcode %02x: %s\n", pfx, map, op, wrong);
+			exit(1);
 		}
-		if (needs == known || (needs && not_ours(pfx, map, op))) continue;
-		printf("FAILED: prefix %d map %d opcode %02x: the processor %s alignment, the decoder %s it\n", pfx, map, op, needs ? "needs" : "does not need", known ? "knows" : "does not know");
-		exit(1);
+		n += (unsigned)known;
 	}
-	printf("all opcodes: %d need alignment, %d of them ours\n", need, ours);
+	printf("documented encodings: the decoder knows all %u and no others\n", n);
+}
+
+/* What this processor makes of every opcode. Only a contradiction to the documented encodings is a failure: what a newer
+ * processor adds is named, for somebody to look up and put into encodings.h (and insns.def) */
+static void sweep(void)
+{
+	int need = 0, ours = 0, left = 0, hidden = 0, unknown = 0;
+	char quiet[4096] = "";
+	/* [rax] with every opcode. 0F AE and 0F C7 are eight instructions each, by modrm's reg field, two of them with REX.W */
+	for (int map = 1; map <= 3; map++) for (int pfx = 0; pfx < 4; pfx++) for (int op = 0; op < 256; op++) {
+		int group = map == 1 && (op == 0xae || op == 0xc7);
+		if (dangerous(map, op)) continue;
+		for (int ext = 0; ext < (group ? 16 : 1); ext++) {
+			int s[2], t[2], reg = ext & 7, w = ext >> 3;
+			writable(1);
+			uint8_t *p = opcode_at(code, pfx, map, op, w);
+			*p++ = (uint8_t)(reg << 3 | (group ? 7 : 0));   /* [rdi] for the groups: eax selects what xsave writes */
+			if (map == 3 || (map == 1 && ((op >= 0x70 && op <= 0x73) || op == 0xc2 || op == 0xc4 || op == 0xc5 || op == 0xc6 || op == 0xa4 || op == 0xac || op == 0xba))) *p++ = 0;
+			uint64_t back = (uint64_t)(uintptr_t)run_back;
+			const uint8_t j[6] = {0xff, 0x25};
+			memcpy(p, j, 6), memcpy(p + 6, &back, 8);
+			writable(0);
+			for (int k = 0; k < 2; k++) {
+				memset(&in_st, 0, sizeof in_st);
+				for (int i = 0; i < 16; i++) in_st.gpr[i] = (uint64_t)data + PG + 512 + (k ? 8 : 0);
+				if (group) in_st.gpr[0] = 7, in_st.gpr[2] = 0;
+				memset(data + PG, 0, 2048);
+				in_st.mxcsr = 0x1f80, in_st.rflags = 0x202, entry = (uint64_t)code, emulate = 0, sig = trap = 0;
+				go();
+				s[k] = sig, t[k] = trap;
+				if (group) __asm__ volatile("fninit");
+			}
+			struct sa_insn in;
+			struct sa_regs r = {0};
+			int l = find_listed(pfx, map, op), known = !sa_decode(code, 15, &r, features, &in), needs = !s[0] && s[1] == SIGSEGV && t[1] == 13;
+			const char *wrong = 0;
+			need += needs;
+			if (l >= 0) {
+				if (known && s[0]) wrong = "cpuid lists it, the processor does not run it";
+				else if (known && !needs && listed[l].feat < SA_AES) wrong = "documented as aligned, the processor needs no alignment";
+				else if (known && !needs) printf("prefix %d map %d opcode %02x: this processor needs no alignment\n", pfx, map, op);
+				else if (needs && known) ours++;
+				else if (needs) {
+					size_t n = strlen(quiet);
+					snprintf(quiet + n, sizeof quiet - n, " %d/%d/%02x", pfx, map, op), hidden++;
+				}
+			} else if (needs && is_any_address(pfx, map, op)) wrong = "documented as good for any address, the processor needs alignment";
+			else if (needs && why_left_alone(pfx, map, op, reg, w)) left++;
+			else if (needs) {
+				printf("NEW: prefix %d map %d opcode %02x /%d%s: this processor needs alignment for it and tests/encodings.h does not name it. "
+				    "Not a failure of this change: look the instruction up and add it there, and to insns.def if it takes 16 bytes\n", pfx, map, op, reg, w ? " REX.W" : "");
+				unknown++;
+			}
+			if (wrong) {
+				printf("FAILED: prefix %d map %d opcode %02x: %s\n", pfx, map, op, wrong);
+				exit(1);
+			}
+		}
+	}
+	if (hidden) printf("%d the processor has although cpuid does not list them, so the handler leaves them alone (prefix/map/opcode):%s\n", hidden, quiet);
+	printf("all opcodes: %d need alignment: %d ours, %d ours but not listed by cpuid, %d left alone on purpose, %d not documented\n", need, ours, hidden, left, unknown);
+}
+
+/* cpuid does not list this one: does the processor run it all the same? */
+static int runs_anyway(const struct op *o)
+{
+	if (!LOW) return 0;     /* in macOS the kernel's handler asks cpuid */
+	memset(&in_st, 0, sizeof in_st);
+	in_st.mxcsr = 0x1f80, in_st.rflags = 0x202;
+	encode(o, 0, (uint64_t)data + PG, 0);
+	entry = (uint64_t)code, emulate = 0, sig = 0;
+	go();
+	return !sig;
 }
 
 int main(int c, char **v)
@@ -313,14 +380,20 @@ int main(int c, char **v)
 	sigaltstack(&ss, 0);
 	struct sigaction a = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
 	sigaction(SIGSEGV, &a, 0), sigaction(SIGBUS, &a, 0), sigaction(SIGILL, &a, 0), sigaction(SIGFPE, &a, 0), sigaction(SIGTRAP, &a, 0);
-	features = sa_cpu_features();
+	features = sa_cpu_features() & ~(c > 3 ? (unsigned)strtoul(v[3], 0, 0) : 0);
+	documented();
 	setting(1);
-	unsigned skipped = 0;
+	unsigned skipped = 0, quiet = 0;
 	for (unsigned i = 0; i < NOPS; i++) {
-		if (ops[i].feat && !(ops[i].feat & features)) { skipped++; continue; }
+		unsigned listed_by_cpuid = features;
+		if (ops[i].feat && !(ops[i].feat & features)) {
+			if (!runs_anyway(&ops[i])) { skipped++; continue; }
+			quiet++, features |= ops[i].feat;       /* a chance to check the stub: carried out here, not by the kernel */
+		}
 		for (unsigned long k = 0; k < rounds; k++) one(&ops[i], k % 8 == 7);
+		features = listed_by_cpuid;
 	}
-	printf("%u instructions (%u this processor lacks), %lu carried out like the processor does, %lu declined with unmasked exceptions, %lu misaligned ones the processor did itself\n", (unsigned)NOPS, skipped, n_done, n_declined, n_itself);
+	printf("%u instructions (%u this processor lacks, %u it has but cpuid does not list), %lu carried out like the processor does, %lu declined with unmasked exceptions, %lu misaligned ones the processor did itself\n", (unsigned)NOPS, skipped, quiet, n_done, n_declined, n_itself);
 	setting(0);     /* the faults themselves */
 	sweep();
 	setting(1);

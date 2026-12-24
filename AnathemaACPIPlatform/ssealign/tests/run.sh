@@ -7,6 +7,8 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
 src="../decode.c ../step.c ../image.c ../run.S"
 $CC -O2 -Wall -Wextra -Wno-missing-field-initializers -mno-mmx -mno-sse -no-pie -fno-pie cpu_test.c $src -o "$out/cpu_test"
 "$out/cpu_test" "${1:-20000}"
+# as on a processor whose cpuid keeps quiet about all it has beyond SSE2
+"$out/cpu_test" 200 1 0x1fe
 # the kernel side against hostile programs, then every guard taken out once
 $CC -g -O1 -Wall -Wextra -Werror -Wno-format -DSA_HOST -mno-mmx $SAN trap_test.c $src -o "$out/trap_test"
 "$out/trap_test"
