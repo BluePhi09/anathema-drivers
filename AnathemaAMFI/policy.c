@@ -372,6 +372,10 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
  * ID, App Store), only Apple's own code may hold these, and here that is the trust cache. Other restricted keys (any
  * AMFI does not list as open): refused unless the signature
  * verifies as App Store code or as Developer ID code whose profile allows them (anx_devid_attach).
+ * Tools Apple ships outside the system (Xcode, the Command Line Tools: lldb's debugserver has com.apple.private.cs.debugger)
+ * are in no list: Apple's own signature, checked up to an Apple root, allows them both kinds of keys (anx_apple_tool). They
+ * run, but are not marked as platform code, so amfi_rules.c still withholds the families it gates. An OS's own program with
+ * such a signature that the list lacks (an old version, say) is refused.
  * Only while the mark is on (anx_rules_platform_mark: anx_tc_platform not off and a list whose checksum held): without
  * it no program is platform and Apple's own daemons, which hold these keys, would be refused too. THIS TIGHTENS A CHECK:
  * such a program used to run and hold what it declared. anx_ent_refuse=0 logs instead of refusing. */
@@ -405,6 +409,16 @@ static int anx_ents_refusal(struct vnode *vp, struct cs_blob *blob, const char *
     return err;
 }
 
+/* Xcode's and the Command Line Tools' programs: Apple's signature on code that is not part of an OS (devid.h, apple_tool) */
+static int anx_apple_tool(struct cs_blob *blob, void *w) {
+    const uint8_t *sb = csblob_get_addr(blob);
+    unsigned long n = csblob_get_size(blob);
+    struct anx_devid_result r;
+    if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return 0;
+    anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
+    return r.apple_tool;
+}
+
 /* What code outside the trust cache may do: refused here, or judged by its certificate, or left as it is. */
 static int anx_other_code_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type,
                                  char **fatal_desc, size_t *fatal_desc_len) {
@@ -416,6 +430,7 @@ static int anx_other_code_attach(struct vnode *vp, struct cs_blob *blob, unsigne
     if (anx_rules_platform_mark && anx_devid_has_ents(sb, n)) {
         /* no memory to read them: code that declares entitlements does not run with ones nobody judged */
         v = (w = IOMallocData(wn)) ? anx_ents_check(sb, n, w, key) : -1;
+        if ((v == ANX_DV_ENT_PLATFORM || v == ANX_DV_ENT_PROFILE) && anx_apple_tool(blob, w)) v = ANX_DV_OK;
         if (w) IOFreeData(w, wn);
         if (v < 0)
             e = anx_ents_refusal(vp, blob, "no memory to read its entitlements", "", ENOMEM, fatal_desc, fatal_desc_len);

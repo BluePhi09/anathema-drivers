@@ -159,6 +159,19 @@ int main(int argc, char **argv) {
     hook(dir, cases, "mas_restricted", 0, 0, 0);
     hook(dir, cases, "adhoc_keychain_groups", EPERM, 0, "keychain-access-groups");
     anx_devid = 1;
+    /* Apple's tools that do not come with the system (lldb's debugserver) run; an OS's program that the list lacks, a chain
+     * to another root and a changed copy do not */
+    hook(dir, cases, "apple_tool_private", 0, 0, 0);
+    hook(dir, cases, "apple_os_private", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
+    hook(dir, cases, "apple_tool_other_root", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
+    hook(dir, cases, "apple_tool_changed", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
+    hook(dir, cases, "apple_tool_restricted", 0, 0, 0);
+    hook(dir, cases, "apple_os_restricted", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    hook(dir, cases, "apple_tool_other_root_restricted", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    /* the certificate check is off: nobody can tell Apple's signature from a made-up one */
+    anx_devid = 0;
+    hook(dir, cases, "apple_tool_private", EPERM, 0, "com.apple.private.cs.debugger");
+    anx_devid = 1;
     no_memory = 1; /* code whose entitlements nobody could read does not run */
     hook(dir, cases, "adhoc_unrestricted", ENOMEM, 0, "no memory");
     hook(dir, cases, "adhoc", 0, 0, 0);

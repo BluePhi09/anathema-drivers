@@ -116,6 +116,8 @@ struct anx_devid_result {
     int want_profile;       /* Developer ID with restricted or soft-restricted keys: call anx_devid_check_profile */
     int profile;            /* enum anx_pf_status */
     int refuse;             /* restricted keys no profile allows: a Mac refuses the exec (spec 15, 2) */
+    int apple_tool;         /* status ANX_DV_KIND: Apple's own signature (Software Signing), on code that is not part of an
+                             * OS (CodeDirectory platform 0): Xcode and the Command Line Tools */
 };
 
 /* A provisioning profile to judge the code by: `data`/`len` the file (data 0: there is none), `now` the local clock
