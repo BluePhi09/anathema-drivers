@@ -559,7 +559,10 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {
-		handleEvent(kIOFBNotifyWillSleep);
+		// true: "protect the hardware". The family has told the accelerators already, before the screen went off, and
+		// keeps this one to itself. Without it they heard "will sleep" once more than "did wake" and the display pipe
+		// took no frame after a wake: a black screen, unless WindowServer set another mode
+		handleEvent(kIOFBNotifyWillSleep, (void *)true);
 		hardwareSleep();
 		handleEvent(kIOFBNotifyDidSleep);
 		return kIOReturnSuccess;
