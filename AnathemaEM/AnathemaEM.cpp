@@ -59,6 +59,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -174,6 +176,14 @@ public:
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        if (pci && keepsMaster() && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
+    bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -214,10 +224,10 @@ private:
     uint32_t txdCmd;         /* que->tx.sc_txd_cmd */
     int activeCsum;          /* que->tx.active_checksum_context */
     uint32_t activeIphlen;   /* the IP header length that context was made for */
-    bool kickPending, txProgress, rxDropping;
+    bool kickPending, rxDropping;
     uint8_t rxAsm[kBufSize];   /* a frame spread over several descriptors, gathered (que->rx.fmp) */
     uint32_t rxAsmLen;
-    uint32_t txTimer;        /* ifp->if_timer: seconds left before em_watchdog */
+    AnaTxWatch txWatch;      /* in place of ifp->if_timer */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
@@ -235,13 +245,20 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
-    bool setupInterrupt(IOService *provider);
+    void chooseInterrupt();
+    bool registerInterrupt(IOService *provider);
 
     void legacyIrqQuirkSpt();
     void disableAspm();
     void flushTxRing();
     void flushRxRing();
     void flushDescRings();
+    /*
+     * The I219 (Sunrise Point and later) must be able to transfer until its reset is done: rings that aren't empty then
+     * hang the MAC until a PCI reset. So it keeps bus mastering from start() on, as OpenBSD does, and loses it only in
+     * stop(), at shutdown and at restart. The price: a receive ring the previous system left on writes until our reset.
+     */
+    bool keepsMaster() const { return sc.hw.mac_type >= em_pch_spt; }
     int hardwareInit();
     void initTransmitUnit();
     void initReceiveUnit();
@@ -637,14 +654,9 @@ void AnathemaEM::readCounters() {
     estats->dot3RxExtraEntry.resourceErrors += rnbc;
 }
 
-/* em_watchdog: the transmit unit made no progress for EM_TX_TIMEOUT seconds */
+/* em_watchdog: the transmit unit made no progress for ANA_TX_TIMEOUT seconds */
 void AnathemaEM::watchdog() {
     struct em_hw *hw = &sc.hw;
-    /* if we are in this routine because of pause frames, then don't reset the hardware */
-    if (E1000_READ_REG(hw, STATUS) & E1000_STATUS_TXOFF) {
-        txTimer = EM_TX_TIMEOUT;
-        return;
-    }
     LOG("watchdog: head %u tail %u TDH %u TDT %u", txProd, txCons, E1000_READ_REG(hw, TDH(0)),
         E1000_READ_REG(hw, TDT(0)));
     watchdogEvents++;
@@ -699,7 +711,6 @@ void AnathemaEM::hwInit() {
     txProd = txCons = txSinceRs = txKicked = txLastFirst = 0;
     activeCsum = OFFLOAD_NONE;
     activeIphlen = 0;
-    txTimer = 0;
     initTransmitUnit();
 
     /* em_setup_receive_structures and em_rxfill: every descriptor gets its own fixed buffer */
@@ -713,6 +724,8 @@ void AnathemaEM::hwInit() {
     setupQueuesMsix();
     iff();
     em_clear_hw_cntrs(hw);
+
+    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     /* clears any pending interrupt, then raises a link event so the link is looked at once */
     E1000_READ_REG(hw, ICR);
@@ -734,7 +747,7 @@ void AnathemaEM::hwStop() {
     disableIntr();
     if (sc.hw.mac_type >= em_pch_spt) flushDescRings();
     em_reset_hw(&sc.hw);
-    txTimer = 0;
+    if (!keepsMaster()) anaPCIQuiet(pci);
     if (linkActive) {
         linkActive = false;
         linkSpeed = linkDuplex = 0;
@@ -879,7 +892,6 @@ UInt32 AnathemaEM::outputPacket(mbuf_t m, void *) {
     txEop[first] = (int16_t)prod;
     txLastFirst = first;
     txProd = next;
-    txTimer = EM_TX_TIMEOUT;   /* set timeout in case hardware has problems transmitting */
 
     /*
      * em_start writes the tail (TDT) once for all the frames it takes off the queue. The output queue gives no sign
@@ -934,8 +946,6 @@ void AnathemaEM::txeof() {
         txRs[txCons] = false;
         txCons = (uint32_t)(last + 1) % kNumTx;
     }
-    txProgress = true;
-    if (txCons == txProd) txTimer = 0;
 }
 
 /* em_receive_checksum (82543 or newer), from the frame's last descriptor. The TCPCS bit stands for UDP too there;
@@ -1109,12 +1119,11 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     txeof();
     rxeof();
     readCounters();
-    /* ifp->if_timer counts down only while frames are pending and none has completed since the last tick */
-    if (txTimer) {
-        if (txProgress) txTimer = EM_TX_TIMEOUT;
-        else if (--txTimer == 0) watchdog();
-    }
-    txProgress = false;
+    /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
+     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+    uint32_t sent = E1000_READ_REG(&sc.hw, TDH(0));
+    if (txWatch.stalled(sent != txProd, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
+        watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
     src->setTimeoutMS(1000);
 }
@@ -1136,7 +1145,7 @@ IOOutputQueue *AnathemaEM::createOutputQueue() { return IOGatedOutputQueue::with
  * receive and transmit through IVAR-routed per-queue causes, so without MSI-X set up there frames arrive without an
  * interrupt (AnathemaGbE saw downloads stall that way). So the others ask for plain MSI and skip any MSI-X vector.
  */
-bool AnathemaEM::setupInterrupt(IOService *provider) {
+void AnathemaEM::chooseInterrupt() {
     em_mac_type mac = sc.hw.mac_type;
     intrMode = kIntrLegacy;
     int index = 0, type = 0, legacyIndex = -1;
@@ -1158,12 +1167,17 @@ bool AnathemaEM::setupInterrupt(IOService *provider) {
     }
     intrIndex = index;
     legacyIrq = intrMode == kIntrLegacy;
+}
+
+/* After the chip's first reset: macOS lets the card transfer from here on, whatever we set before (shared/pci_quiet.h) */
+bool AnathemaEM::registerInterrupt(IOService *provider) {
     irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
         OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaEM::interrupt),
         OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaEM::interruptFilter),
         provider, intrIndex);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    if (!keepsMaster()) anaPCIQuiet(pci);
     return true;
 }
 
@@ -1182,7 +1196,6 @@ bool AnathemaEM::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1198,6 +1211,8 @@ bool AnathemaEM::start(IOService *provider) {
     hw->subsystem_vendor_id = pci->configRead16(kIOPCIConfigSubSystemVendorID);
     hw->subsystem_id = pci->configRead16(kIOPCIConfigSubSystemID);
     if (em_set_mac_type(hw)) { LOG("unknown MAC type"); goto fail; }
+    if (keepsMaster()) pci->setBusMasterEnable(true);
+    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     if (hw->mac_type == em_pchlan) hw->revision_id = dev & 0x0f;
     switch (hw->mac_type) {
     case em_82540: case em_82574: case em_82576: case em_i350: case em_i210:
@@ -1263,7 +1278,7 @@ bool AnathemaEM::start(IOService *provider) {
     que0.me = 0;
     sc.queues = &que0;
     sc.num_queues = 1;
-    if (!setupInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
+    chooseInterrupt();   /* the reset code asks which kind it is (legacyIrq) */
 
     em_init_eeprom_params(hw);
     hw->max_frame_size = ETHER_MAX_LEN;   /* no jumbo frames: the buffers are 2 KB */
@@ -1280,6 +1295,7 @@ bool AnathemaEM::start(IOService *provider) {
     rx = (struct em_rx_desc *)rxRing.va;
 
     if (hardwareInit() != 0) { LOG("unable to initialise the hardware"); goto fail; }
+    if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
     /* em_init_hw found the media type: only copper (and the internal PHY) is driven here */
     if (hw->media_type != em_media_type_copper) { LOG("not a copper port (media type %d)", hw->media_type); goto fail; }
 
@@ -1368,6 +1384,7 @@ void AnathemaEM::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     osdep.mem_bus_space_handle = 0;
     super::stop(provider);
@@ -1413,6 +1430,30 @@ IOReturn AnathemaEM::disable(IONetworkInterface *) {
     hwStop();
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
+ */
+IOReturn AnathemaEM::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
+    if (state && asleep) {
+        pci->setMemoryEnable(true);
+        if (keepsMaster()) pci->setBusMasterEnable(true);
+        LOG("awake");
+    } else if (!state && !asleep) {
+        LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+    }
+    asleep = state == 0;
+    return IOPMAckImplied;
 }
 
 IOReturn AnathemaEM::getHardwareAddress(IOEthernetAddress *addr) {

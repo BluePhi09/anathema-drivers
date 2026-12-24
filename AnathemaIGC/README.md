@@ -14,7 +14,7 @@ An `IOEthernetController` for the igc family (I220-V, I221-V, I225-*, I226-*), p
   ring runs low, to cut completion interrupts. The Tx tail register (the doorbell, a trap to the hypervisor in a VM)
   is written once per run of frames, from a work-loop event after the output queue lets go, or every 32 frames.
 - Left out: RSS and more queues, TSO, jumbo frames, VLAN tag offload, EEE (off, as OpenBSD's attach leaves it), PTP,
-  DMA coalescing, Wake on LAN, sleep/wake.
+  DMA coalescing, Wake on LAN.
 - IONetworkingFamily on 27 leaves the BSD input counters at 0 (`netstat -I` showed no Ipkts, for AnathemaGbE too);
   this driver adds received frames there itself with `ifnet_stat_increment_in`.
 
