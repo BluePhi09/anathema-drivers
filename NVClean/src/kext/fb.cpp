@@ -425,6 +425,19 @@ void NVCleanFB::offerCard(const char *when)
 
 // ---- taking it back ----
 
+static void accel_names_off(IOPCIDevice *pci)
+{
+    if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+        while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
+            if (!e->metaCast("AnathemaGA") || e->getProperty("AnathemaMetalApps")) continue;   // metal_switch.h: only for programs
+            e->removeProperty("MetalPluginName");
+            e->removeProperty("MetalPluginClassName");
+            e->removeProperty("IOAccelDisplayPipeCapabilities");
+        }
+        it->release();
+    }
+}
+
 bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed)
 {
     // Two may come at once (the watch here, the gate through a connection): whoever sets the mark does the rest
@@ -434,17 +447,10 @@ bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed)
     __sync_synchronize();
     // Already marked: AnathemaGA did it and has taken its names away itself. By now they can be back, for programs drawn by the processor
     if (pci->getProperty("AnathemaMetalOff")) return true;
+    accel_names_off(pci);                               // before the mark: once AnathemaGA sees it, it may name the layer again for those programs
     pci->setProperty("AnathemaMetalOff", true);         // AnathemaGA looks at it at every open and at the end of its start
     pci->setProperty("AnathemaMetal", false);
-    if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
-        while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
-            if (!e->metaCast("AnathemaGA")) continue;
-            e->removeProperty("MetalPluginName");
-            e->removeProperty("MetalPluginClassName");
-            e->removeProperty("IOAccelDisplayPipeCapabilities");
-        }
-        it->release();
-    }
+    accel_names_off(pci);                               // an AnathemaGA that was starting in between
     return true;
 }
 
