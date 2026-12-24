@@ -60,17 +60,19 @@ class AnathemaDriveGuard : public IOService {
 		return true;
 	}
 public:
-	bool start(IOService *p) override
+	// All in probe(), never in start(): the kernel calls every probe() on a drive before the first start(), the volumes appear out of
+	// the partition map's start(), and nothing says which start() comes first. From start() the mark came too late once in 30 drives.
+	IOService *probe(IOService *p, SInt32 *) override
 	{
 		uint32_t on = 1;
 		PE_parse_boot_argn("andriveguard", &on, sizeof on);
 		media = OSDynamicCast(IOMedia, p);
 		// real drives only: not the disks that APFS or a disk image makes up on top of others, nothing a person puts in and takes out
-		if (!on || !media || !media->isWhole() || media->isEjectable() || !media->getSize() || !OSDynamicCast(IOBlockStorageDriver, media->getProvider()) || !IOService::start(p)) return false;
+		if (!on || !media || !media->isWhole() || media->isEjectable() || !media->getSize() || !OSDynamicCast(IOBlockStorageDriver, media->getProvider())) return nullptr;
 		block = media->getPreferredBlockSize();
-		if (block < 512 || block > 4096 || block & (block - 1)) { LOG("%s: blocks of %llu bytes: not looked at", media->getName(), block); return false; }
-		if (!(buf = IOBufferMemoryDescriptor::withCapacity(BUF, kIODirectionIn))) return false;
-		if (!media->open(this, 0, kIOStorageAccessReader)) { LOG("%s can't be opened: not looked at", media->getName()); return false; }
+		if (block < 512 || block > 4096 || block & (block - 1)) { LOG("%s: blocks of %llu bytes: not looked at", media->getName(), block); return nullptr; }
+		if (!(buf = IOBufferMemoryDescriptor::withCapacity(BUF, kIODirectionIn))) return nullptr;
+		if (!media->open(this, 0, kIOStorageAccessReader)) { LOG("%s can't be opened: not looked at", media->getName()); return nullptr; }
 		bool failed;
 		const char *whose = raidMark(media->getSize(), [](void *c, uint64_t at, uint8_t *to, uint32_t n) { return ((AnathemaDriveGuard *)c)->get(at, to, n); }, this, &failed);
 		media->close(this);
@@ -81,7 +83,7 @@ public:
 			LOG("%s is a member of a RAID (%s): its volumes aren't mounted by themselves", media->getName(), whose);
 			spareStartDrive();                      // if that is known already; else AnathemaDriveGuardRoot does it
 		}
-		return false;                               // done: nothing of us stays on the drive
+		return nullptr;                             // done: nothing of us stays on the drive
 	}
 	void free() override { OSSafeReleaseNULL(buf); IOService::free(); }
 };
