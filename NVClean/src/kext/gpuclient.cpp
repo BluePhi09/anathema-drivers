@@ -186,6 +186,18 @@ static void blocksLocked(Chan *c)
     c->blocks = true;
     if (onTurn == c) onTurn = nullptr;
 }
+// the programs that take turns and have work, c's among them
+static uint32_t takeTurns(const Chan *c)
+{
+    uint32_t n = 1;
+    for (const Chan *x = liveChans; x; x = x->nextLive) {
+        if (!x->blocks || x->leaving || x->pid == c->pid || !workOut(x)) continue;
+        const Chan *y = liveChans;
+        while (y != x && (!y->blocks || y->leaving || y->pid != x->pid || !workOut(y))) y = y->nextLive;
+        n += y == x;                    // the first of that program's
+    }
+    return n;
+}
 // the card has finished a job, at end. ended: the only channel but WindowServer's that did, if it was only one
 static void holdOver(uint64_t end, Chan *ended)
 {
@@ -194,7 +206,7 @@ static void holdOver(uint64_t end, Chan *ended)
     if (c && !c->lost && ns >= NVC_SHARE_MS * kMsec) {
         const bool dear = ns >= NVC_SHARE_LONG_MS * kMsec;
         if (dear && !c->paid) { c->paid = true; chargeLocked(c, ns); }      // later ones it pays with its turns
-        if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? longTurns.times(ns, end) : 1) * ns; }    // yielding: it is about to get buffers
+        if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? longTurns.pause(ns, end, takeTurns(c)) : ns); }    // yielding: it is about to get buffers
     }
     holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdBlind = looked = false;
 }

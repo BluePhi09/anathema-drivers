@@ -1346,6 +1346,33 @@ static void solidJobs(int n)
 }
 // a program that goes on with jobs of 300 ms: after three of them the next ones come ten times their length apart, not three times.
 // Shorter ones don't get there: LongTurns alone, without waiting for it
+// four programs with jobs of 400 ms: ten times the job as a pause would give each a turn every 17.6 s
+static void solidFair(int)
+{
+    bootArgs[3] = { "nvc_rules", 0xf7 }; model_solid = 1;       // without the account: four first jobs at once are over 3 s in it, and the limit of 200 ms would end them all
+    enum { N = 4 };
+    Party ws = party(88, (task_t)99), bad[N];
+    for (int i = 0; i < N; i++) { test_pid = 2 + i; bad[i] = slowParty(400, 60, false); }
+    test_pid = 1;
+    const uint64_t t0 = msNow(); uint64_t next[N], at[N], most[N] = {}, all = 0;
+    for (int i = 0; i < N; i++) { next[i] = 1; at[i] = t0; }
+    while (msNow() - t0 < 45000) {
+        turn(ws, 6000); usleep(16000);
+        for (int i = 0; i < N; i++) {
+            agpu_sync_point q = { bad[i].sync, 0, next[i] };
+            C = bad[i].c;
+            const uint64_t n = msNow();
+            if (next[i] > 1 && n - at[i] > most[i]) most[i] = n - at[i];     // from its first one on: in this model a job whose channel is taken off meanwhile is only seen to end at a later turn
+            if (!waitPoints(&q, 1, 0)) { next[i]++; all++; at[i] = n; }
+        }
+    }
+    printf("clientcheck: four programs with jobs of 400 ms: %llu done in 45 s, the longest waits for a turn", (unsigned long long)all);
+    for (int i = 0; i < N; i++) printf(" %llu", (unsigned long long)most[i]);
+    puts(" ms");
+    CHECK(all > 8 && all < 40);         // none was ended (then all its later points would come at once), and they did pause
+    for (int i = 0; i < N; i++) CHECK(most[i] && most[i] < 14500 && !IOServiceClose(bad[i].c));
+    CHECK(!IOServiceClose(ws.c));
+}
 static void solidOften(int)
 {
     LongTurns l; const uint64_t s = 1000000000ull, ms = s / 1000;
@@ -1353,6 +1380,9 @@ static void solidOften(int)
     CHECK(l.times(300 * ms, 200 * s) == 3 && l.times(300 * ms, 203 * s) == 3 && l.times(300 * ms, 211 * s) == 3);     // three in eleven seconds
     CHECK(l.times(300 * ms, 212 * s) == 10 && l.times(300 * ms, 241 * s) == 10 && l.times(200 * ms, 270 * s) == 10 && l.times(200 * ms, 272 * s) == 3);     // half a minute after 241
     CHECK(l.times(300 * ms, 273 * s) == 3 && l.times(300 * ms, 274 * s) == 3 && l.times(300 * ms, 275 * s) == 10);     // and from the start again
+    // several take turns: nobody waits longer than kTurn for it, but the pause is never under three times the job
+    CHECK(l.pause(700 * ms, 276 * s, 1) == 7000 * ms && l.pause(700 * ms, 277 * s, 2) == 5300 * ms && l.pause(700 * ms, 278 * s, 3) == 3300 * ms);
+    CHECK(l.pause(700 * ms, 279 * s, 10) == 2100 * ms && l.pause(200 * ms, 280 * s, 3) == 2000 * ms && l.pause(700 * ms, 400 * s, 1) == 2100 * ms);
     ruleArg(); model_solid = 1;
     Party ws = party(88, (task_t)99), bad = slowParty(300, 40, false);
     pictures(ws, 6000);
@@ -1688,9 +1718,9 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 },
-        { "several first programs at once", firstOpens, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
+        { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
