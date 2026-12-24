@@ -130,6 +130,12 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_restricted", EPERM, 0, "com.apple.developer.web-browser");
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
     hook(dir, cases, "devid_ok", 0, 6, 0);
+    /* Apple's tools that do not come with the system (lldb's debugserver) run; an OS's program that the list lacks, a chain
+     * to another root and a changed copy do not */
+    hook(dir, cases, "apple_tool_private", 0, 0, 0);
+    hook(dir, cases, "apple_os_private", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
+    hook(dir, cases, "apple_tool_other_root", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
+    hook(dir, cases, "apple_tool_changed", EPERM, 0, "claims the platform-only entitlement com.apple.private.cs.debugger");
     no_memory = 1; /* code whose entitlements nobody could read does not run */
     hook(dir, cases, "adhoc_unrestricted", ENOMEM, 0, "no memory");
     hook(dir, cases, "adhoc", 0, 0, 0);

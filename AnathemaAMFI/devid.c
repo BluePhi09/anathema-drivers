@@ -479,7 +479,8 @@ static const struct { u8 n, arc[4]; u64 flags; } APPLE_EXT[] = {
 #define POLICY_MASK 0xd8800013fff8ull
 #define FLAG_DEVELOPER_ID 0x20ull
 #define FLAG_MAC_APP_STORE 0x40ull
-#define FLAG_MAC_PLATFORM 0x100000ull
+#define FLAG_MAC_PLATFORM 0x100008ull /* 0x100000 under a CA marked 6.2.20, 8 under the older Code Signing CA */
+#define CD_PLATFORM 38 /* platform in CS_CodeDirectory: the OS a program of an OS belongs to, 0 for all others */
 
 /* index into APPLE_EXT of an Apple OID, -1 for any other Apple OID, -2 for a non-Apple one (all arcs here are < 128) */
 static int apple_ext(const struct tlv *o) {
@@ -1672,7 +1673,10 @@ int anx_devid_check_profile(const u8 *sb, size_t len, const u8 *cd, const struct
     flags = cert_flags(&w->certs[leaf], 0) & cert_flags(&w->certs[inter], 1) & APPLE_ROOT_FLAGS;
     out->chain_flags = flags;
     if (!(flags & POLICY_MASK) || (flags & ~cert_flags(&w->certs[leaf], 0))) return fin(out, ANX_DV_POLICY);
-    if (flags & FLAG_MAC_PLATFORM) return fin(out, ANX_DV_KIND); /* Apple's own: the trust cache's business here */
+    if (flags & FLAG_MAC_PLATFORM) { /* Apple's own: an OS's programs are the trust cache's business here */
+        out->apple_tool = cd[CD_PLATFORM] == 0;
+        return fin(out, ANX_DV_KIND);
+    }
     if (flags & FLAG_MAC_APP_STORE) out->kind = ANX_DEVID_APP_STORE;
     else if (flags & FLAG_DEVELOPER_ID) out->kind = ANX_DEVID_DEVELOPER_ID;
     else return fin(out, ANX_DV_KIND);

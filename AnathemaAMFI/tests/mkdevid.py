@@ -128,7 +128,7 @@ def der_name(n):
 
 
 # ---------------------------------------------------------------- code signature
-def codedirectory(ident, team, hashtype, special):
+def codedirectory(ident, team, hashtype, special, platform=0):
     """a CodeDirectory v0x20400 with no code pages and `special` special-slot hashes (slot 1..n, highest first)"""
     hsize = {1: 20, 2: 32, 4: 48}[hashtype]
     fn = {1: hashlib.sha1, 2: hashlib.sha256, 4: hashlib.sha384}[hashtype]
@@ -144,7 +144,7 @@ def codedirectory(ident, team, hashtype, special):
         slots += fn(special[i]).digest() if i in special else bytes(hsize)
     length = hash_off
     cd = struct.pack(">IIIIIIIIIBBBBI", 0xFADE0C02, length, 0x20400, 0x10000, hash_off, ident_off, nspecial, 0, 0,
-                     hsize, hashtype, 0, 12, 0)
+                     hsize, hashtype, platform, 12, 0)
     cd += struct.pack(">II", 0, team_off) + bytes(hdr - 0x34)  # scatterOffset, teamOffset, the rest of v0x20400
     return cd + idb + teamb + slots
 
@@ -175,7 +175,7 @@ def xml_ents(keys):
 
 def superblob(chain, signer, skey, team=TEAM, ents=(), two_cds=False, use_alt=False, v1=True, v2=True, tamper_cd=False,
               tamper_sig=False, digest="sha256", empty_cms=False, ident="net.summyt.anathema.devidtest", xml_extra=(),
-              xml_raw=None, der_raw=None, extra_slots=()):
+              xml_raw=None, der_raw=None, extra_slots=(), platform=0):
     slots = []
     special = {}
     if ents:
@@ -185,7 +185,7 @@ def superblob(chain, signer, skey, team=TEAM, ents=(), two_cds=False, use_alt=Fa
         slots += [(5, xe), (7, de)]
     # more entries after the usual ones (a second entitlements slot, ...): not in the CodeDirectory's special slots
     slots += list(extra_slots)
-    cd0 = codedirectory(ident, team, 1 if two_cds else 2, special)
+    cd0 = codedirectory(ident, team, 1 if two_cds else 2, special, platform)
     alt = codedirectory(ident, team, 2, special) if two_cds else None
     agility = [(cd0, "sha1" if two_cds else "sha256")] + ([(alt, "sha256")] if alt else [])
     if empty_cms:
@@ -413,6 +413,11 @@ def main():
     leaf_kext_only = cert(dn, lk, inter_n, ik, False, extra=[("1.2.840.113635.100.6.1.18", True)])
     leaf_apple_crit = cert(dn, lk, inter_n, ik, False, apple=["6.1.13"], critical_apple=True,
                            extra=[("1.2.840.113635.100.6.1.199", True)])
+    # Apple's own tools outside the system (Xcode, the Command Line Tools): Software Signing <- Apple Code Signing CA <- root
+    code_n = name("Apple Code Signing Certification Authority")
+    code_ca = cert(code_n, ik, root_n, rk, True)
+    apple_leaf = cert(name("Software Signing"), lk, code_n, ik, False, apple=["6.22"])
+    fake_code_ca = cert(code_n, ik, root_n, xk, True)
     eck = ec.generate_private_key(ec.SECP256R1())
     leaf_ec = cert(name("Developer ID Application: Anathema Test (%s)" % TEAM, TEAM), eck, inter_n, ik, False,
                    apple=["6.1.13"], critical_apple=True)
@@ -468,6 +473,10 @@ def main():
         ("devid_signing_identifier_longer", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.private.signing-identifier.x", "x")]),
          "ENT_PLATFORM", 0, 0, TEAM),
         ("devid_private", dict(chain=dev, signer=leaf, skey=lk, ents=[("com.apple.private.tcc.allow", "x")]), "ENT_PLATFORM", 0, 0, TEAM),
+        ("apple_tool_private", dict(chain=[apple_leaf, code_ca, root], signer=apple_leaf, skey=lk, team=None, ents=[("com.apple.private.cs.debugger", True)]), "KIND", 0, 0, ""),
+        ("apple_os_private", dict(chain=[apple_leaf, code_ca, root], signer=apple_leaf, skey=lk, team=None, platform=1, ents=[("com.apple.private.cs.debugger", True)]), "KIND", 0, 0, ""),
+        ("apple_tool_other_root", dict(chain=[apple_leaf, fake_code_ca, other_root], signer=apple_leaf, skey=lk, team=None, ents=[("com.apple.private.cs.debugger", True)]), "LINK", 0, 0, ""),
+        ("apple_tool_changed", dict(chain=[apple_leaf, code_ca, root], signer=apple_leaf, skey=lk, team=None, tamper_cd=True, ents=[("com.apple.private.cs.debugger", True)]), "DIGEST", 0, 0, ""),
         ("mas_ok", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=unres), "OK", 4, S, TEAM),
         ("mas_restricted", dict(chain=[mas, wwdr, root], signer=mas, skey=lk,
                                 ents=[("com.apple.application-identifier", TEAM + ".x"), ("com.apple.developer.icloud-services", "x"),

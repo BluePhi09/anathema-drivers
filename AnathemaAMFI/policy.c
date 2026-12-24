@@ -368,7 +368,11 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
 /* Platform-only entitlements on code that is not platform code (devid.c, anx_ents_platform_check): the exec is refused, as
  * AMFI on a Mac kills a program claiming restricted entitlements its signature does not allow (spec 13, 3.1). Every
  * signature that is not in the trust cache is judged, whatever kind it is (ad hoc, linker-signed, self-signed, Developer
- * ID or App Store): only Apple's own code may hold these, and here that is the trust cache. Only while the mark is on
+ * ID or App Store): only Apple's own code may hold these. For the system's programs that is the trust cache; for tools
+ * Apple ships outside the system (Xcode, the Command Line Tools: lldb's debugserver has com.apple.private.cs.debugger) it is
+ * Apple's own signature, checked up to an Apple root. They run, but are not marked as platform code, so amfi_rules.c still
+ * withholds the families it gates. An OS's own program with such a signature that the list lacks (an old version, say) is
+ * refused. Only while the mark is on
  * (anx_rules_platform_mark: anx_tc_platform not off and a list whose checksum held): without it no program is platform
  * and Apple's own daemons, which hold these keys, would be refused too. THIS TIGHTENS A CHECK: such a program used to run
  * and hold what it declared. It replaces #415's first form, which let it run and hid every entitlement from it through
@@ -392,6 +396,12 @@ static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char
     if (!anx_rules_platform_mark || !anx_devid_has_ents(sb, n)) return 0;
     /* no memory to read them: code that declares entitlements does not run with ones nobody judged */
     v = (w = IOMallocData(wn)) ? anx_ents_platform_check(sb, n, w, key) : -1;
+    /* Xcode's and the Command Line Tools' programs come from Apple but not with the system, so no list has them */
+    if (v == ANX_DV_ENT_PLATFORM && anx_devid && anx_roots.count && anx_devid_has_cms(sb, n)) {
+        struct anx_devid_result r;
+        anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
+        if (r.apple_tool) v = ANX_DV_OK;
+    }
     if (w) IOFreeData(w, wn);
     if (v == ANX_DV_OK) return 0;
     __atomic_fetch_add(&anx_ent_refused, 1, __ATOMIC_RELAXED);
