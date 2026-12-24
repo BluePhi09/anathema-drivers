@@ -7,7 +7,7 @@
 // backend can publish the same later), Metal is on by default. anametal=0 turns it off, anametal=1 (opt-in apps
 // only) and anametal=2 (every process) stay for tests and the lite profile. Whether the Vulkan device behind that
 // 3D side is hardware or the host's CPU (lavapipe) is not visible here; the gate (tools/m27/metal/runtime/gate.m)
-// checks that in user space and turns every process away on a CPU device.
+// checks that in user space and turns every process away on a CPU device, but for the programs on its list.
 #pragma once
 #include <stdint.h>
 #include "metal_switch.h"
@@ -43,6 +43,10 @@ static inline bool anaPipesOn(bool metalOn, bool pipeDevice, bool hasArg, uint32
 {
 	return metalOn && pipeDevice && !(hasArg && value == 0);
 }
+
+// AnathemaMetalApps (MetalApps.cpp): without a card that has Metal the layer is named by a service without a display, for the
+// programs on the gate's list. Not with anametal: 0 is off everywhere, 1 and 2 stay the tests they were.
+static inline bool anaMetalAppsNames(bool hasArg, uint32_t cardsWithMetal) { return !hasArg && !cardsWithMetal; }
 
 static inline const char *anaMetalWhy(AnaMetalWay w)
 {

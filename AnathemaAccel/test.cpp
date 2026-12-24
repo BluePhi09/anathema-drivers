@@ -45,6 +45,8 @@ int main()
 	assert(anaMetalWay(true, 1, false, true) == kAnaMetalArg);        // opt-in tests on guest-side lavapipe
 	assert(anaMetalWay(true, 2, true, true) == kAnaMetalArg);
 	assert(anaMetalWay(true, 1, false, false) == kAnaMetalNoAccel);   // std VGA with anametal: no accelerator
+	assert(anaMetalAppsNames(false, 0) && !anaMetalAppsNames(false, 1)); // no card with Metal: named for programs; a card: by the card alone
+	assert(!anaMetalAppsNames(true, 0));                                 // anametal=0 is off everywhere, 1 and 2 as before
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
 	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalNo3D) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off

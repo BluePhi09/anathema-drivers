@@ -309,6 +309,7 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 	return found;
 }
 
+void anathemaMetalCard(bool has); // MetalApps.cpp
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	AnathemaGA *ga = (AnathemaGA *)self;
@@ -382,6 +383,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 			svc->setProperty(kAnaMetalSwitchKey, kAnaMetalSwitchVersion, 32);
 			svc->setProperty("MetalPluginName", kAnaMetalPlugin);
 			svc->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
+			anathemaMetalCard(true);
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
 			// (AnathemaVirtGPU's "hostmem"), a real card's VRAM ("AnathemaVRAMBytes" on its PCI device, from its
 			// driver), else 1 GiB as the Metal layer's probe says
@@ -501,6 +503,7 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 // WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
 static void metalOffNow(AnathemaGA *ga, const char *why)
 {
+	const bool named = ((IOService *)ga)->getProperty("MetalPluginName") != nullptr;
 	if (IOService *pci = ga->st.pci) {
 		pci->setProperty("AnathemaMetalOff", true);
 		pci->setProperty("AnathemaMetal", false);
@@ -512,6 +515,7 @@ static void metalOffNow(AnathemaGA *ga, const char *why)
 	svc->removeProperty("IOAccelDisplayPipeCapabilities");
 	svc->setProperty(kAnaMetalOffWhyKey, why);
 	IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why);
+	if (named) anathemaMetalCard(false);
 }
 
 // A display-pipe client is about to be opened: is it a new WindowServer, and how did the one before it do?
