@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 /* The screen belongs to WindowServer's account (_windowserver, 88) and to root, as which it runs in the installer. Every IOFramebuffer has two connections:
  *   type 0, the server's: everything. Nobody else gets it.
- *   type 1, shared by all programs: the pointer's memory (100, read only), which Safari, Maps, System Settings, Calculator and others map; and, for every program of a user with a
- *           session, at the screen or not, the picture memory (110), writable. The connection stays open to all, 110 is refused.
+ *   type 1, shared by all programs: the pointer's memory (100, read only), which Safari, Maps, System Settings, Calculator and others map. The connection stays open to all, but 100
+ *           is the only memory it gives them: every other number is refused, the picture's (110) and whatever a driver hands out besides.
  * Our own framebuffer drivers ask for type 0 themselves (shared/screen_rights.h); this file is for all drivers, Apple's IONDRVFramebuffer included, which shows the picture on every
  * card that no driver of ours takes. The rules are here, apart from the kernel, for tests/screen_test.c; screen.cpp asks them. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
-enum { ANX_FB_SERVER = 0, ANX_FB_SHARED = 1, ANX_FB_VRAM = 110 };   /* kIOFBServerConnectType, kIOFBSharedConnectType, kIOFBVRAMMemory */
+enum { ANX_FB_SERVER = 0, ANX_FB_SHARED = 1, ANX_FB_POINTER = 100 };   /* kIOFBServerConnectType, kIOFBSharedConnectType, kIOFBCursorMemory */
 
 static inline int anx_screen_owner(unsigned int uid) { return uid == 0 || uid == 88; }
 
@@ -17,7 +17,7 @@ static inline int anx_screen_owner(unsigned int uid) { return uid == 0 || uid ==
 static inline int anx_screen_may_open(unsigned int type, unsigned int uid) { return type != ANX_FB_SERVER || anx_screen_owner(uid); }
 
 /* may this account map this memory through the shared connection? */
-static inline int anx_screen_may_map(unsigned int memory, unsigned int uid) { return memory != ANX_FB_VRAM || anx_screen_owner(uid); }
+static inline int anx_screen_may_map(unsigned int memory, unsigned int uid) { return memory == ANX_FB_POINTER || anx_screen_owner(uid); }
 
 /* A copy of a class's function table (two words in front, then the functions up to a 0, as kexts have them) with one function replaced; the old one goes to *was.
  * Entries copied, or 0: no room, or the table ends before the slot. */

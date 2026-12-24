@@ -19,7 +19,7 @@ static IOReturn anx_shared_map(IOUserClient *c, UInt32 type, IOOptionBits *optio
 	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (!anx_screen_may_map(type, uid)) {
 		static int said;
-		if (said < 8) said++, printf("AnathemaAMFI: picture memory refused to uid %u: only WindowServer has the screen\n", uid);
+		if (said < 8) said++, printf("AnathemaAMFI: framebuffer memory %u refused to uid %u: only WindowServer has the screen\n", (unsigned)type, uid);
 		return kIOReturnNotPrivileged;
 	}
 	return ((map_fn)anx_apples_map)(c, type, options, memory);
