@@ -85,6 +85,10 @@ the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its o
 **On a card, 23 December:** this library on an RTX 3050 Ti Mobile passed through to a 26C62 VM (the smallest macOS that has Metal, nothing on a screen), against the hand-made build before it, one start each: the same results
 in every suite: `nvkwork` 58 of 58 in eleven parts, `r2test` 56, `rttest` 45, `mtltest` 39, and all 1,755 values of `mtlref`.
 
+**The whole desktop drawn by that card**, the same day, 26C62 in a VM, picture through QEMU's screen, two starts: login, Finder, Safari with a long page and System Settings drawn right, no panic and no Xid. Maps, the
+program that patch 0003 is for: four starts with this library and two with the build before it, by turns in one macOS, all with a complete map. (In the first of the two starts Maps ended with an error; that kext
+collection's trust list didn't have the disk's Maps, the second one's did. The same error came with the build before.) Not run: a card with its own monitor, a real PC.
+
 **Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
 
     sudo sh /Volumes/NAME/v          nvkprobe, then nvkwork copy
