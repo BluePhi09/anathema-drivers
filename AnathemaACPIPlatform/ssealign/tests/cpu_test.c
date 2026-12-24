@@ -2,8 +2,20 @@
  * addressing form, random registers, data, rounding and flush modes: each runs natively with its operand aligned, then
  * misaligned, where the processor's fault goes to sa_step() on the live SSE registers, as in the kernel. All registers,
  * flags, MXCSR and memory must come out the same. Then: every opcode of the three maps that turns out to need alignment
- * must be known to the decoder or be named in `not_ours`. Built without SSE like the kernel code (run.sh). */
+ * must be known to the decoder or be named in `not_ours`. Built without SSE like the kernel code (run.sh).
+ *
+ * In macOS on our kernel the same program checks the kernel itself: nothing is carried out here, the faults must not arrive.
+ * As root, for the settings (clang -arch x86_64 -O2 -mno-mmx -mno-sse cpu_test.c ../decode.c ../step.c ../run.S). */
+#ifdef __APPLE__
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#define U "_"
+#else
 #define _GNU_SOURCE
+#define U ""
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,20 +30,20 @@ uint64_t host_rsp, entry, tmp_rax;
 void run_insn(void);
 void run_back(void);
 /* loads in_st, jumps to `entry`; the code there ends with a jump to run_back, which fills out_st */
-__asm__(".text\n.globl run_insn, run_back\nrun_insn:\n"
-	"push %rbx; push %rbp; push %r12; push %r13; push %r14; push %r15; mov %rsp, host_rsp(%rip)\n"
-	"lea in_st(%rip), %rax\n"
+__asm__(".text\n.globl " U "run_insn, " U "run_back\n" U "run_insn:\n"
+	"push %rbx; push %rbp; push %r12; push %r13; push %r14; push %r15; mov %rsp, " U "host_rsp(%rip)\n"
+	"lea " U "in_st(%rip), %rax\n"
 	".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n movups 128+16*\\n(%rax), %xmm\\n\n .endr\n"
 	"ldmxcsr 384(%rax)\n push 392(%rax); popf\n"
 	"mov 8(%rax), %rcx; mov 16(%rax), %rdx; mov 24(%rax), %rbx; mov 32(%rax), %rsp; mov 40(%rax), %rbp; mov 48(%rax), %rsi; mov 56(%rax), %rdi\n"
 	"mov 64(%rax), %r8; mov 72(%rax), %r9; mov 80(%rax), %r10; mov 88(%rax), %r11; mov 96(%rax), %r12; mov 104(%rax), %r13; mov 112(%rax), %r14; mov 120(%rax), %r15\n"
-	"mov (%rax), %rax\n jmp *entry(%rip)\n"
-	"run_back:\n mov %rax, tmp_rax(%rip)\n lea out_st(%rip), %rax\n"
+	"mov (%rax), %rax\n jmp *" U "entry(%rip)\n"
+	U "run_back:\n mov %rax, " U "tmp_rax(%rip)\n lea " U "out_st(%rip), %rax\n"
 	"mov %rcx, 8(%rax); mov %rdx, 16(%rax); mov %rbx, 24(%rax); mov %rsp, 32(%rax); mov %rbp, 40(%rax); mov %rsi, 48(%rax); mov %rdi, 56(%rax)\n"
 	"mov %r8, 64(%rax); mov %r9, 72(%rax); mov %r10, 80(%rax); mov %r11, 88(%rax); mov %r12, 96(%rax); mov %r13, 104(%rax); mov %r14, 112(%rax); mov %r15, 120(%rax)\n"
-	"mov host_rsp(%rip), %rsp\n pushf; pop 392(%rax)\n stmxcsr 384(%rax)\n"
+	"mov " U "host_rsp(%rip), %rsp\n pushf; pop 392(%rax)\n stmxcsr 384(%rax)\n"
 	".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n movups %xmm\\n, 128+16*\\n(%rax)\n .endr\n"
-	"mov tmp_rax(%rip), %rcx; mov %rcx, (%rax)\n"
+	"mov " U "tmp_rax(%rip), %rcx; mov %rcx, (%rax)\n"
 	"push $0x1f80; ldmxcsr (%rsp); pop %rax; push $0x202; popf\n emms\n"
 	"pop %r15; pop %r14; pop %r13; pop %r12; pop %rbp; pop %rbx; ret\n");
 
@@ -42,6 +54,19 @@ int sa_copyout(const void *from, uint64_t to, unsigned n) { for (unsigned i = 0;
 
 int sa_wanted(const struct sa_regs *r, const struct sa_insn *in) { (void)r, (void)in; return 1; }
 
+static uint64_t sig_rsp;
+#ifdef __APPLE__
+static void handler(int s, siginfo_t *si, void *u)
+{
+	mcontext_t m = ((ucontext_t *)u)->uc_mcontext;
+	(void)si;
+	trap = m->__es.__trapno, sig = s;
+	sig_rsp = m->__ss.__rsp, m->__ss.__rsp = 0;     /* 27 returns to no thread whose rsp is not canonical: go() puts it back */
+	m->__ss.__rip = (uint64_t)(uintptr_t)run_back;
+}
+static long long carried_out(void) { long long v = -1; size_t n = sizeof v; return sysctlbyname("kern.anssealign_count", &v, &n, 0, 0) ? -1 : v; }
+static void setting(int v) { if (sysctlbyname("kern.anssealign", 0, 0, &v, sizeof v)) { perror("kern.anssealign"); exit(2); } }
+#else
 static const int greg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
 static void handler(int s, siginfo_t *si, void *u)
 {
@@ -65,6 +90,11 @@ static void handler(int s, siginfo_t *si, void *u)
 	sig = s;
 	g[REG_RIP] = (greg_t)(uintptr_t)run_back;
 }
+static long long carried_out(void) { return steps; }
+static void setting(int v) { (void)v; }
+#endif
+
+static void go(void) { sig_rsp = 0; run_insn(); if (sig_rsp) out_st.gpr[4] = sig_rsp; }
 
 static uint64_t seed;
 static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed * 0x2545f4914f6cdd1dull; }
@@ -79,7 +109,14 @@ static void rnd_vec(uint8_t *v)
 }
 
 #define PG 4096
-static uint8_t *code, *data;    /* below 2 GB, for absolute and rip-relative operands */
+static uint8_t *code, *data;    /* below 2 GB where that is possible, for absolute operands */
+#ifdef __APPLE__        /* 27 has no pages that can be written and run, and no addresses below 4 GB */
+enum { LOW = 0 };
+static void writable(int on) { if (mprotect(code, PG, PROT_READ | (on ? PROT_WRITE : PROT_EXEC))) exit(2); }
+#else
+enum { LOW = 1 };
+static void writable(int on) { (void)on; }
+#endif
 static uint8_t image[96];       /* what is in memory around the operand */
 
 struct op { uint8_t pfx, map, op, imm, fl, fp; uint16_t feat; };
@@ -100,8 +137,10 @@ static unsigned encode(const struct op *o, uint64_t form, uint64_t target, uint8
 {
 	uint8_t *p = code;
 	unsigned kind = form % 8, reg = (form >> 3) & 15, base = (form >> 7) & 15, index = (form >> 11) & 15, scale = (form >> 15) & 3;
-	unsigned a32 = !((form >> 17) & 7), w = (form >> 20) & 1, junk = (form >> 21) & 7;
+	unsigned a32 = LOW && !((form >> 17) & 7), w = (form >> 20) & 1, junk = (form >> 21) & 7;
 	uint64_t *g = in_st.gpr;
+	if (!LOW && kind == 6) kind = 7;
+	writable(1);
 	if (junk == 1) *p++ = 0x3e;
 	if (o->pfx == 1) *p++ = 0x66;
 	if (junk == 2) *p++ = 0x2e;
@@ -142,6 +181,7 @@ static unsigned encode(const struct op *o, uint64_t form, uint64_t target, uint8
 	uint64_t back = (uint64_t)(uintptr_t)run_back;
 	const uint8_t j[6] = {0xff, 0x25};
 	memcpy(p, j, 6), memcpy(p + 6, &back, 8);
+	writable(0);
 	return len;
 }
 
@@ -150,7 +190,7 @@ static void fail(const char *why, const struct op *o, unsigned len)
 {
 	printf("FAILED: %s: prefix %d map %d opcode %02x, bytes", why, o->pfx, o->map, o->op);
 	for (unsigned i = 0; i < len; i++) printf(" %02x", code[i]);
-	printf("\n");
+	printf("\nsignal %d, trap %d, MXCSR before %x, after %x\n", sig, trap, in_st.mxcsr, out_st.mxcsr);
 	exit(1);
 }
 
@@ -174,7 +214,7 @@ static void one(const struct op *o, int unmasked)
 	place(aligned);
 	struct state set = in_st;
 	entry = (uint64_t)code, emulate = 0, sig = 0;
-	run_insn();
+	go();
 	int native_sig = sig;
 	native = out_st;
 	for (int i = 0; i < 16; i++) if (native.gpr[i] != set.gpr[i]) fail("test: a general register changed natively", o, len);
@@ -186,7 +226,9 @@ static void one(const struct op *o, int unmasked)
 	len = encode(o, form, mis, imm);
 	place(mis);
 	set = in_st, emulate = 1, sig = 0, steps = 0;
-	run_insn();
+	long long count = carried_out();
+	go();
+	count = carried_out() - count;
 	if (native_sig || sig) {
 		if (native_sig && !sig) fail("the program wanted an exception and did not get one", o, len);
 		if (!native_sig && (start.mxcsr & 1 << 11)) fail("declined", o, len);
@@ -195,8 +237,8 @@ static void one(const struct op *o, int unmasked)
 		n_declined++;
 		return;
 	}
-	if (!steps && o->feat == SA_SHA) { n_itself++; return; } /* AMD (Zen 3) has no alignment check on these */
-	if (steps != 1) fail("the processor did the misaligned access itself", o, len);
+	if (!count && o->feat == SA_SHA) { n_itself++; return; } /* AMD (Zen 3) has no alignment check on these */
+	if (LOW ? count != 1 : count < 1) fail("the processor did the misaligned access itself", o, len);
 	if (memcmp(set.gpr, out_st.gpr, 128)) fail("general registers", o, len);
 	if (memcmp(native.xmm, out_st.xmm, 256)) fail("SSE registers", o, len);
 	if (native.mxcsr != out_st.mxcsr) fail("MXCSR", o, len);
@@ -223,6 +265,7 @@ static void sweep(void)
 		if (dangerous(map, op)) continue;
 		int s[2], t[2];
 		uint8_t *p = code;
+		writable(1);
 		if (pb[pfx]) *p++ = pb[pfx];
 		*p++ = 0x0f;
 		if (map > 1) *p++ = map == 2 ? 0x38 : 0x3a;
@@ -231,12 +274,13 @@ static void sweep(void)
 		uint64_t back = (uint64_t)(uintptr_t)run_back;
 		const uint8_t j[6] = {0xff, 0x25};
 		memcpy(p, j, 6), memcpy(p + 6, &back, 8);
+		writable(0);
 		for (int k = 0; k < 2; k++) {
 			memset(&in_st, 0, sizeof in_st);
 			for (int i = 0; i < 16; i++) in_st.gpr[i] = (uint64_t)data + PG + 512 + (k ? 8 : 0);
 			memset(data + PG, 0, 1024);
 			in_st.mxcsr = 0x1f80, in_st.rflags = 0x202, entry = (uint64_t)code, emulate = 0, sig = trap = 0;
-			run_insn();
+			go();
 			s[k] = sig, t[k] = trap;
 		}
 		struct sa_insn in;
@@ -258,20 +302,27 @@ int main(int c, char **v)
 {
 	unsigned long rounds = c > 1 ? strtoul(v[1], 0, 0) : 20000;
 	seed = c > 2 ? strtoull(v[2], 0, 0) : 0x9e3779b97f4a7c15ull;
-	code = mmap(0, PG, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-	data = mmap(0, 3 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-	if (code == MAP_FAILED || data == MAP_FAILED) return 2;
+#ifdef __APPLE__
+	code = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+	code = mmap(0, 4 * PG, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+#endif
+	data = code + PG;       /* in reach of rip-relative operands */
+	if (code == MAP_FAILED) return 2;
 	stack_t ss = {.ss_sp = malloc(1 << 17), .ss_size = 1 << 17};
 	sigaltstack(&ss, 0);
 	struct sigaction a = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
 	sigaction(SIGSEGV, &a, 0), sigaction(SIGBUS, &a, 0), sigaction(SIGILL, &a, 0), sigaction(SIGFPE, &a, 0), sigaction(SIGTRAP, &a, 0);
 	features = sa_cpu_features();
+	setting(1);
 	unsigned skipped = 0;
 	for (unsigned i = 0; i < NOPS; i++) {
 		if (ops[i].feat && !(ops[i].feat & features)) { skipped++; continue; }
 		for (unsigned long k = 0; k < rounds; k++) one(&ops[i], k % 8 == 7);
 	}
 	printf("%u instructions (%u this processor lacks), %lu carried out like the processor does, %lu declined with unmasked exceptions, %lu misaligned ones the processor did itself\n", (unsigned)NOPS, skipped, n_done, n_declined, n_itself);
+	setting(0);     /* the faults themselves */
 	sweep();
+	setting(1);
 	return 0;
 }

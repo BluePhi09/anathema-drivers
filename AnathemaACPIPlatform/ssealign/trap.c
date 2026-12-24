@@ -16,6 +16,9 @@
  *
  * boot-arg anssealign, or `sysctl kern.anssealign` as root: 1 (default) carries out all, 2 all but those on the stack (for
  * test runs, which should see such bugs as crashes), 0 none. kern.anssealign_count and kern.anssealign_stack count. */
+#ifdef SA_HOST
+#include "tests/fakekernel.h"
+#else
 #include <mach/mach_types.h>
 #include <mach/boolean.h>
 #include <mach/mach_vm.h>
@@ -31,9 +34,11 @@
 #include <libkern/OSAtomic.h>
 #include <i386/trap.h>
 #include <pexpert/pexpert.h>
-#include "ssealign.h"
-
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern vm_map_t get_task_map(task_t);
+extern task_t current_task(void);
+#endif
+#include "ssealign.h"
 
 /* x86_saved_state_t with its 64-bit half, from XNU's osfmk/mach/i386/thread_status.h (not in the SDK) */
 struct saved_state {
@@ -46,9 +51,6 @@ struct saved_state {
 };
 _Static_assert(__builtin_offsetof(struct saved_state, trapno) == 0xa0, "the loader's jump reads it there");
 enum { SAVED_STATE64 = THREAD_STATE_NONE + 2 /* 15 */, USER64_CS_ = 0x2b, RFLAGS_TF = 1 << 8 };
-
-extern vm_map_t get_task_map(task_t);
-extern task_t current_task(void);
 
 enum { OFF, ALL, NOT_STACK };
 static int enabled = -1;        /* one of these; -1: the boot-arg has not been read yet */
@@ -73,6 +75,13 @@ static int may_log(struct limit *l)
 	return 1;
 }
 
+/* a program chooses its name: only printable characters reach the log, as in image.c */
+static void name_of_self(char *name, int size)
+{
+	proc_selfname(name, size);
+	for (; *name; name++) if (*name < ' ' || *name > 126) *name = '?';
+}
+
 /* names each process once (two that share a slot take turns) */
 static void note(uint64_t rip)
 {
@@ -82,7 +91,7 @@ static void note(uint64_t rip)
 	int pid = proc_selfpid();
 	if (pids[pid & 63] == pid || !may_log(&l)) return;
 	pids[pid & 63] = pid;
-	proc_selfname(name, sizeof name);
+	name_of_self(name, sizeof name);
 	printf("AnathemaSSE: %s[%d] uses misaligned SSE operands (first seen at 0x%llx), carried out (%lld so far, %u by processes not named yet)\n",
 	    name, pid, rip, (long long)done, l.quiet);
 }
@@ -105,7 +114,7 @@ static void note_stack(const struct sa_regs *r, const struct sa_insn *in, int le
 		strlcpy(i.name, "(no image)", sizeof i.name);
 		i.offset = r->rip;
 	}
-	proc_selfname(name, sizeof name);
+	name_of_self(name, sizeof name);
 	printf("AnathemaSSE: stack off by 8, likely a translator bug: %s[%d] at %s+0x%llx, operand %s, rsp ends in %x, rbp in %x, %s\n", name, pid, i.name,
 	    i.offset, in->base == SA_RSP ? "rsp-based" : in->base == SA_RBP ? "rbp-based" : "on the stack through a pointer",
 	    (unsigned)r->gpr[SA_RSP] & 15, (unsigned)r->gpr[SA_RBP] & 15, left ? "left to crash" : "carried out");
@@ -175,8 +184,12 @@ __attribute__((used, noinline)) int anathema_sse_trap(struct saved_state *s)
 
 /* what the loader calls: starts with the four bytes it checks, whatever the compiler makes of the function above */
 extern int anathema_sse_entry(struct saved_state *);
+#ifdef SA_HOST
+int anathema_sse_entry(struct saved_state *s) { return anathema_sse_trap(s); }
+#else
 __asm__(".text\n.private_extern _anathema_sse_entry\n.globl _anathema_sse_entry\n.p2align 4\n_anathema_sse_entry:\n"
 	"pushq %rbp\n movq %rsp, %rbp\n call _anathema_sse_trap\n popq %rbp\n ret\n");
+#endif
 
 /* what the loader looks for in the kernel collection */
 __attribute__((used)) const struct { char magic[16]; int (*handler)(struct saved_state *); } anathema_sse_hook = {
