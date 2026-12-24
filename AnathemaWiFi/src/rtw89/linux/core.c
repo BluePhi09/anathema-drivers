@@ -3225,6 +3225,7 @@ void rtw89_core_update_rx_status_by_ppdu(struct rtw89_dev *rtwdev,
 		rx_status->enc_flags |= u8_encode_bits(1, RX_ENC_FLAG_STBC_MASK);
 }
 
+#if 0 /* ANX: monitor mode, which nothing here offers, needs mac80211's radiotap */
 static void rtw89_core_update_radiotap_vht(struct rtw89_dev *rtwdev,
 					   struct sk_buff *skb,
 					   struct ieee80211_rx_status *rx_status,
@@ -3800,6 +3801,7 @@ static void rtw89_core_update_radiotap(struct rtw89_dev *rtwdev,
 	else if (rx_status->encoding == RX_ENC_EHT)
 		rtw89_core_update_radiotap_eht(rtwdev, skb, rx_status);
 }
+#endif
 
 static void rtw89_core_validate_rx_signal(struct ieee80211_rx_status *rx_status)
 {
@@ -4009,7 +4011,9 @@ static void rtw89_core_rx_to_mac80211(struct rtw89_dev *rtwdev,
 	rtw89_core_hw_to_sband_rate(rx_status);
 	rtw89_core_rx_stats(rtwdev, phy_ppdu, desc_info, skb_ppdu);
 	rtw89_core_update_rx_status_by_ppdu(rtwdev, rx_status, phy_ppdu);
+#if 0 /* ANX: monitor mode */
 	rtw89_core_update_radiotap(rtwdev, desc_info, skb_ppdu, rx_status, phy_ppdu);
+#endif
 	rtw89_core_validate_rx_signal(rx_status);
 	rtw89_core_update_rx_freq_from_ie(rtwdev, skb_ppdu, rx_status);
 	rtw89_core_correct_mcc_chan(rtwdev, desc_info, rx_status, phy_ppdu);

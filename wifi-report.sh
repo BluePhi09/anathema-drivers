@@ -9,15 +9,25 @@ out=${1:-$(cd "$(dirname "$0")" && pwd)/wifi-report.txt}; t=${WIFI_REPORT_TEST:-
 [ -n "$t" ] || [ "$(id -u)" = 0 ] || { echo "wifi-report: start it with sudo"; exit 1; }
 klog() { if [ -n "$t" ]; then cat "$t/log"; else   # the system log goes back further, but is not written on every system: whichever has more of our lines
     since=$(sysctl -n kern.boottime | sed 's/.*[{] sec = \([0-9]*\),.*/\1/')
-    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "AnathemaWiFi: "' 2>/dev/null | grep 'AnathemaWiFi: ')
-    b=$(dmesg 2>/dev/null | grep 'AnathemaWiFi: ')
+    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "AnathemaWiFi: " OR eventMessage CONTAINS "rtw89: ")' 2>/dev/null | grep -E 'AnathemaWiFi: |rtw89: ')
+    b=$(dmesg 2>/dev/null | grep -E 'AnathemaWiFi: |rtw89: ')
     if [ "$(echo "$a" | wc -l)" -gt "$(echo "$b" | wc -l)" ]; then echo "$a"; else echo "$b"; fi
 fi; }
 pci() { if [ -n "$t" ]; then cat "$t/pci"; else ioreg -r -c IOPCIDevice -d 1 -l -w0; fi; }
 airport() { if [ -n "$t" ]; then cat "$t/airport"; else system_profiler SPAirPortDataType 2>/dev/null; fi; }
 # our lines as fields; whatever is not recognised is only counted
 facts() { awk '
+/rtw89: / && !/AnathemaWiFi: / { sub(/^.*rtw89: /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
+	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); gsub(/[^ -~]/, ""); say("realtek: " substr($0, 1, 170)); next }
 { if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
+/^rtw8852c_fw-2 [0-9. ]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
+/^scan: [0-9]+ networks, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm$/ { scans++; last = $2 + 0; if (last > most) most = last; strong = " (" $4 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
+/^scan: no network$/ { scans++; last = 0; strong = ""; next }
+/^link up \((open network|WPA2-PSK, CCMP keys in the card)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
+/^join: network not found$/ { say("join failed: the network was not found"); next }
+/^(deauthenticated|disassociated), reason [0-9]+$/ { say("sent away by the access point, reason " $NF); next }
+/^(after 30 s: |off: |the Realtek card did not start|no usable BAR2|no message-signalled|the card has had work|a second Realtek|the radio |the AP |authenticat(ed|ion)|associat(ed|ion)|4-way handshake|restarting|once more|no DMA|cannot use|[0-9]+ lines of the Realtek)[^"]*$/ {
+	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); say(substr($0, 1, 230)); next }
 /^MT792[0-9] ready \(chip 0x[0-9a-f]+ rev 0x[0-9a-f]+\)$/ { say("card started: " $0); next }
 /^MediaTek 14c3:[0-9a-f]+, BAR0 [0-9]+ KiB, interrupt [A-Za-z ()]+$/ { say("card found: " $0); next }
 /^firmware [0-9A-Za-z._ ()-]+ running$/                      { say($0); next }
@@ -44,11 +54,11 @@ facts() { awk '
 /^(no answer|firmware command|firmware refused|firmware download|firmware start|the firmware|the host|power on|power off|regulatory|transmit power|scan [0-9]+: no|join: the|join: firmware|no frame|an MT7920|this is|DMA|the machine|reset|(pairwise|group) key)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); if ($0 ~ /^firmware assert/) $0 = "firmware assert"; say(substr($0, 1, 170)); next }
 { other++ }
-function say(s) { if (seen[s]++) return; if (++k <= 60) print s }
+function say(s) { if (seen[s]++) return; if (++k <= 120) print s }
 END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last" strong ", " most + 0 " at most"
       if (sofar) print sofar
       print "joins tried: " joins + 0 ", worked: " ups + 0; print "driver lines: " n + 0 ", of them not shown: " other + 0
-      for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit)/) print seen[s] " times: " s }'; }
+      for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit|realtek: (Firmware|loaded))/) print seen[s] " times: " s }'; }
 {
     echo "== system"; date -u '+%Y-%m-%d'; if [ -z "$t" ]; then sw_vers -buildVersion; sysctl -n machdep.cpu.brand_string; fi
     echo "== Wi-Fi cards (class 0x028000)"

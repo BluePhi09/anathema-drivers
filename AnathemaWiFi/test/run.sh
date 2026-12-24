@@ -49,3 +49,5 @@ clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_
 "$t/test_mt76_fw" ${MT76_FW:-}
 # the tester report: no names, no addresses
 sh test/test_report.sh
+# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
+bash test/rtw89/run.sh

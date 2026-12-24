@@ -1,0 +1,35 @@
+rtw89: loaded firmware rtw89/rtw8852c_fw-2.bin
+rtw89: Firmware version 0.27.138.1 (3e6fe838), cmd version 0, type 1
+rtw89: Firmware version 0.27.138.1 (3e6fe838), cmd version 0, type 3
+rtw89: Firmware element BB version: 00 28 00 00
+rtw89: Firmware element radio A version: 00 63 00 00
+rtw89: Firmware element NCTL version: 00 11 00 00
+rtw89: Firmware element TXPWR version: 00 82 00 00
+rtw89: Firmware element PWR_TRK version: 00 26 00 00
+rtw89: Firmware element REGD version: 00 49 00 3c
+rtw89: chip info CID: 0, CV: 1, AID: 0, ACV: 0, RFE: 1
+rtw89: rfkill hardware state changed to enable
+AnathemaWiFi: rtw8852c_fw-2 0.27.138.1 up in 581 ms, MSI: 1 interrupts, 0 times work found by polling
+AnathemaWiFi: Realtek RTL8852CE Wi-Fi 6E, firmware rtw8852c_fw-2 0.27.138.1, MAC 52:54:00:88:52:0c
+AnathemaWiFi: no anxwifi_ssid boot-arg: not joining any network
+AnathemaWiFi: interface enabled
+
+AnathemaWiFi: leaving the network (sysctl)
+
+AnathemaWiFi: will join "Nachbar Geheim" (WPA2-PSK, sysctl)
+
+AnathemaWiFi: scan done (0)
+AnathemaWiFi: joining a network on channel 11 (WPA2-PSK)
+AnathemaWiFi: link state 1 (reason 0)
+AnathemaWiFi: authenticated
+AnathemaWiFi: associated, AID 1
+AnathemaWiFi: link state 2 (reason 0)
+AnathemaWiFi: EAPOL-Key from the AP (99 bytes): events 0x1
+AnathemaWiFi: EAPOL-Key from the AP (155 bytes): events 0xf
+AnathemaWiFi: link state 3 (reason 0)
+AnathemaWiFi: en link up: "Nachbar Geheim" channel 11, -48 dBm
+AnathemaWiFi: link up (WPA2-PSK, CCMP keys in the card)
+AnathemaWiFi: scan: 14 networks, 9 of them on 5 GHz, strongest -41 dBm
+AnathemaWiFi: after 30 s: channel 36, 80 MHz wide, -50 dBm, sending at 1200.9 Mbit/s; since its start 1000 frames sent, 3 of them without an answer; 1500 received, 2 dropped, 0 replayed; 300 beacons
+AnathemaWiFi: station address set to 52:54:00:88:52:0c
+rtw89: something about 52:54:00:88:52:0c here
