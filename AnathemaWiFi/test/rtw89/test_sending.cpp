@@ -20,7 +20,7 @@ extern "C" {
 extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;
 extern int card_lose, card_dumb, card_stuck, card_has_key, card_slow;
 int card_begin(void); int card_associate(uint8_t bssid[6]); void card_time(unsigned); unsigned card_keeps(void); void card_anew(void);
-void card_on_sleep(void (*)(void)); void card_commands(unsigned);
+void card_second(void); unsigned card_limit(unsigned set); bool card_given_up(void); extern uint64_t (*host_clock)(void); void card_on_sleep(void (*)(void)); void card_commands(unsigned);
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
@@ -114,7 +114,7 @@ int main()
 	IOPCIDevice pci;
 	b = new Rtw89Backend(&pci, &cl);
 	KIT_CHECK(b->attach(), "attach");
-	kitOnSleep = tick; card_on_sleep(tick);
+	kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
 	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
 	joined();
 
@@ -144,7 +144,7 @@ int main()
 	{       /* a new group key: sending goes on */
 		uint8_t g[16] = { 7 }, rsc[6] = {};
 		fill();
-		was = offered; T(b->installKey(false, 1, g, 16, rsc) == kWiFiOK, "group key"); IOSleep(1);
+		was = offered; T(b->installKey(false, 1, g, 16, rsc) == kWiFiOK, "group key"); for (int i = 0; i < 40 && offered == was; i++) IOSleep(1);   /* (512 frames wait) */
 		T(offered > was, "a new group key holds sending");
 		clean("a new group key");
 	}
@@ -186,6 +186,7 @@ int main()
 		card_lose = o.lose; card_dumb = o.dumb; per = o.per; every = o.every;
 		uint64_t longest = 0;
 		for (int i = 0; i < 10 && b->linkState == kLinkUp; i++) {
+			card_limit(1024);                       /* the queue as long as it can get */
 			load = true; offer(300); load = false; b->service();
 			uint64_t t = nowMs(); newKey(); t = nowMs() - t;
 			if (t > longest) longest = t;
@@ -202,6 +203,44 @@ int main()
 		T(!(b->events & EV_FW_ERROR), "%s: leaving starts the card anew", o.what);
 		printf("    leaving %llu ms\n", (unsigned long long)t);
 		clean(o.what); per = 40; every = 1;
+	}
+	{       /* no report at all for a while, no new key: macOS sends until the rings are full, and then goes on */
+		joined();
+		card_lose = 1; load = true;
+		for (int i = 0; i < 300; i++) IOSleep(1);
+		unsigned long full = card_seen.data;
+		for (int i = 0; i < 300; i++) IOSleep(1);
+		T(card_seen.data == full, "the rings never got full");
+		card_lose = 0;
+		int s = 0;
+		for (; s < 8 && card_seen.data == full; s++) { for (int i = 0; i < 1000; i++) IOSleep(1); card_second(); IOSleep(1); IOSleep(1); }
+		T(card_seen.data > full && s <= 4, "nothing goes any more after reports were lost, %d s", s);
+		T(b->linkState == kLinkUp && !(b->events & EV_FW_ERROR), "lost reports end the link");
+		printf("rings full of lost reports: sending goes on after %d s\n", s);
+		clean("rings full of lost reports");
+		/* a card that keeps its frames: thrown away after ten seconds */
+		fill(); card_stuck = 1;
+		for (s = 0; s < 20 && !card_given_up(); s++) { for (int i = 0; i < 1000; i++) IOSleep(1); card_second(); }
+		T(s >= 10 && s <= 15, "a card that sends nothing: %d s", s);
+	}
+	{       /* a slow link, sending all the time: the answer to message 1 finds few frames before it */
+		joined(); clean("before the slow link");
+		per = 1; every = 30; load = true;
+		uint64_t worst = 0, begin = nowMs(); unsigned behind = 0;
+		for (int i = 0; i < 20; i++) {
+			for (int j = 0; j < 3000; j++) IOSleep(1);
+			if (card_keeps() > behind) behind = card_keeps();
+			uint64_t t = nowMs(); newKey(); t = nowMs() - t;
+			if (t > worst) worst = t;
+		}
+		T(b->linkState == kLinkUp && behind <= 36 && worst < 1200 && !card_seen.thrown, "a slow link: %u frames before the answer, %llu ms for a new key, %lu thrown away",
+		    behind, (unsigned long long)worst, card_seen.thrown);
+		T(card_seen.data * 30 > (nowMs() - begin) * 9 / 10, "a slow link: only %lu sent in %llu ms", card_seen.data, (unsigned long long)(nowMs() - begin));
+		printf("a slow link, sending all the time: %u frames before the answer, %llu ms for a new key\n", behind, (unsigned long long)worst);
+		per = 40; every = 1;
+		for (int j = 0; j < 2000; j++) IOSleep(1);
+		T(card_limit(0) >= 60, "fast again, but only %u frames at once", card_limit(0));
+		clean("a slow link");
 	}
 	joined();
 	fill();                                                 /* up, but no key was ever set */

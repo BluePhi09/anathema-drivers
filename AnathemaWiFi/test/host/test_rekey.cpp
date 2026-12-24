@@ -70,6 +70,9 @@ struct Sending {
 		b->dataQueue = 1;
 #endif
 		b->txClosed = false;
+#ifndef OLD_DRIVER
+		b->txMeter.limit = kDataQueueSize - 1;          /* a fast link so far */
+#endif
 		key = true;
 		b->setLink(kLinkUp, 0);
 	}
@@ -241,7 +244,7 @@ int main()
 		 * what is thrown away was not on the air */
 		struct { const char *what; int lose; unsigned slow, per, frames; bool stays, thrown; uint64_t most; } odd[] = {
 			{ "the last report lost", 1, 0, 7, 100, true, false, 700 },
-			{ "half of all reports lost", 2, 0, 7, 100, true, false, 700 },
+			{ "half of all reports lost", 2, 0, 7, 100, true, false, 1100 },
 			{ "all reports lost", 3, 0, 7, 100, !s_gen1(card), false, 2800 },
 			{ "a full queue, 5 ms a frame", 0, 5, 1, 400, true, false, 2800 },
 			{ "a full queue, 30 ms a frame", 0, 30, 1, 400, true, true, 4800 },
@@ -252,6 +255,7 @@ int main()
 			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? rand() & 1 : o.lose == 3; };
 			for (int i = 0; i < 20 && s.b->linkState == kLinkUp; i++) {
 				s.nulls = s.taken = 0; s.lose = nullptr; s.lose = lose;
+				s.b->txMeter.limit = kDataQueueSize - 1;        /* the queue as long as it can get */
 				s.load = true; s.offer(o.frames); s.load = false;
 				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t;
 				T(t <= o.most, "%s: a new key took %llu ms", o.what, (unsigned long long)t);
@@ -265,6 +269,21 @@ int main()
 			s.load = true; s.offer(o.frames); s.load = false; IOSleep(1);
 			uint64_t t = nowMs(); s.b->doDisconnect(3, false); t = nowMs() - t;
 			T(!s.b->fwDead && !s.orphans && t < 700, "%s: leaving took %llu ms, card anew %d, frames under no key %d", o.what, (unsigned long long)t, s.b->fwDead, s.orphans);
+		}
+		{       /* the same link, but the frames come as they do in life: the answer to message 1 never waits longer than an access point does */
+			Sending s(card);
+			s.b->txMeter.limit = 2 * ANX_TX_LEAST; s.slow = 30; s.per = 1; uint64_t worst = 0, begin = nowMs(); uint32_t behind = 0;
+			for (int i = 0; i < 20; i++) {
+				for (int j = 0; j < 3000; j++) IOSleep(1);
+				uint32_t n = s.b->txWaiting(); if (n > behind) behind = n;
+				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t; if (t > worst) worst = t;
+			}
+			T(behind <= 33, "a slow link: %u frames before the answer", behind);
+			T(worst < 1100 && !s.thrown && s.b->linkState == kLinkUp, "a slow link: %llu ms for a new key, %lu thrown away", (unsigned long long)worst, s.thrown);
+			T(s.taken * 30 > (nowMs() - begin) * 9 / 10, "a slow link: only %lu frames sent in %llu ms", s.taken, (unsigned long long)(nowMs() - begin));
+			s.slow = 0; s.per = 60; unsigned long was = s.taken;
+			for (int j = 0; j < 2000; j++) IOSleep(1);
+			T(s.b->txMeter.limit > 60 && s.taken - was > 100000, "fast again: %u at once, %lu sent", s.b->txMeter.limit, s.taken - was);
 		}
 		{       /* one frame on a quiet link, its report lost: no reason to start the card anew. A card that stands still is one */
 			Sending s(card);

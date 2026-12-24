@@ -419,6 +419,7 @@ qwx_card_up(struct qwx_softc *sc, const uint8_t *mac)
 	sc->vdev_id_11d_scan = QWX_11D_INVALID_VDEV_ID;
 	sc->sc_joined = 0;
 	sc->qfullmsk = 0;
+	anx_tx_meter_init(&sc->sc_tx_meter, DP_TCL_DATA_RING_SIZE - 1);
 
 	memset(&sc->qrtr_server, 0, sizeof(sc->qrtr_server));
 	sc->qrtr_server.node = QRTR_NODE_BCAST;
@@ -814,11 +815,17 @@ int
 qwx_card_tx_data(struct qwx_softc *sc, const uint8_t *hdr, size_t hdrlen, const uint8_t *body, size_t bodylen)
 {
 	struct mbuf *m;
+	int queued = sc->dp.tx_ring[0].queued;
 
 	if (!sc->sc_running || sc->sc_joined != 3)
 		return ENXIO;
 	if (sc->qfullmsk & 1)
 		return ENOSPC;
+	/* as much in the card as is good (tx_meter.h); answers to keys (EAPOL) and empty frames may go all the same */
+	if (bodylen >= 2 && !(body[0] == 0x88 && body[1] == 0x8e) && queued >= (int)sc->sc_tx_meter.limit)
+		return ENOSPC;
+	if (queued == 0)
+		anx_tx_meter_begin(&sc->sc_tx_meter, qwx_os_uptime_ns() / 1000000);
 	m = qwx_frame(hdr, hdrlen, body, bodylen);
 	if (m == NULL)
 		return ENOBUFS;

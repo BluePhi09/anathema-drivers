@@ -37,9 +37,12 @@ void rtw_os_log(const char *f, ...)
 }
 void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
+uint64_t (*host_clock)(void);				/* the test's own clock instead of the real one */
 uint64_t rtw_os_now_ns(void)
 {
 	struct timespec t;
+	if (host_clock)
+		return host_clock() + __atomic_load_n(&skipped, __ATOMIC_RELAXED);
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec + __atomic_load_n(&skipped, __ATOMIC_RELAXED);
 }

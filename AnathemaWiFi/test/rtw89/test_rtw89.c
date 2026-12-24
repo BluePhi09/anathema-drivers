@@ -689,6 +689,7 @@ static bool begin(void)
 	memcpy(S.vif->addr, me, 6); memcpy(S.vif->bss_conf.addr, me, 6); S.vif->type = NL80211_IFTYPE_STATION;
 	S.vif->bss_conf.vif = S.vif; S.vif->bss_conf.bssid = S.zero_mac; S.vif->link_conf[0] = &S.vif->bss_conf; S.vif->txq = new_txq(NULL, 0);
 	{ int r = S.hw->ops->add_interface(S.hw, S.vif); if (r) printf("  add_interface: %d\n", r); OK(r == 0); }
+	anx_tx_meter_init(&S.meter, CARD_MAX);
 	S.started = true;
 	wiphy_unlock(rtw_wiphy); rtw_os_unlock();
 	return true;

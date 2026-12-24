@@ -55,7 +55,7 @@ struct Card {
 		b->cur.r.channel = 6;
 		b->up = b->dmaOn = b->staAdded = b->bssSet = b->keysSet = true;
 		b->txOff = false;
-		b->txLimit = kTokens;           /* a fast link so far */
+		b->txMeter.limit = kTokens;           /* a fast link so far */
 		b->setLink(kLinkUp, 0);
 		kitOnSleep = [] { it->tick(); };
 		kitNs += 1000000000ull;
@@ -147,6 +147,7 @@ static void run(const char *name, Lose lose, unsigned frames, uint32_t us, int k
 		Card c; c.usPerFrame = us; c.lose = lose; c.load = load;
 		int failed = 0;
 		for (int i = 0; i < 30 && !failed; i++) {
+			c.b->txMeter.limit = kTokens;           /* (the queue as long as it can get) */
 			c.offer(frames);
 			uint64_t t = c.ms([&] { failed = c.b->changePairwise(k, 16); });
 			if (t > worst) worst = t;
@@ -187,7 +188,7 @@ int main()
 	run("256 frames at once, 30 ms each", [](const Held &, bool) { return false; }, 256, 30000, NO, NO, 2510);
 	{       /* the same link, but the frames come as they do in life: the queue never gets longer than the wait for a new key */
 		const char *name = "a slow link, sending all the time"; Card c; uint8_t key[16] = {}; uint64_t worst = 0;
-		c.usPerFrame = 30000; c.load = true; c.b->txLimit = 64;
+		c.usPerFrame = 30000; c.load = true; c.b->txMeter.limit = 64;
 		for (int i = 0; i < 20; i++) {
 			for (int j = 0; j < 3000; j++) IOSleep(1);
 			key[0] = (uint8_t)(i + 1); int r = 0;
@@ -195,8 +196,8 @@ int main()
 			T(!r && !c.wrongKey && !c.early, "a new key refused, %lu, %lu", c.wrongKey, c.early);
 			if (t > worst) worst = t;
 		}
-		T(c.sent > 1500, "only %lu sent", c.sent);
-		T(worst < 1300, "a new key took %llu ms", (unsigned long long)worst);
+		T(c.sent > 1900, "only %lu sent", c.sent);
+		T(worst < 1100, "a new key took %llu ms", (unsigned long long)worst);
 		printf("%s: %lu sent, a new key takes %llu ms at most\n", name, c.sent, (unsigned long long)worst);
 	}
 	run("5 frames, 90 ms each", [](const Held &, bool) { return false; }, 5, 90000, YES, YES, 700, false);

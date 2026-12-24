@@ -53,6 +53,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
+#include "../mlme/tx_meter.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -206,6 +207,7 @@ public:
 	uint32_t cmdWrite = 0;
 	int dataQueue = -1;
 	uint32_t dataWrite = 0, dataRead = 0;
+	anx_tx_meter txMeter = { 2 * ANX_TX_LEAST, kDataQueueSize - 1, 0, 0 };  /* how many data frames the card may have now */
 	volatile bool txFull = false;      /* tx() said Busy: tell the client when there is room again */
 	uint64_t txFullCount = 0;
 	IOSimpleLock *txLock = nullptr;
@@ -431,7 +433,10 @@ public:
 	void dropDevice(int reason);
 	void blockRadio(int why);
 	void radioSwitch();
-	bool txPending() const { return ((dataWrite - dataRead) & (kDataQueueSize - 1)) != 0; }
+	uint32_t txWaiting() const { return (dataWrite - dataRead) & (kDataQueueSize - 1); }
+	bool txPending() const { return txWaiting() != 0; }
+	/* the ring is full, or, for DATA, holds as much as is good (tx_meter.h). With txLock held */
+	bool noRoom(bool data) const { return txWaiting() == kDataQueueSize - 1 || (data && txWaiting() >= txMeter.limit); }
 	virtual int addDataQueue();
 	bool keyThere(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len) const;
 	void keyTaken(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, bool ok);
@@ -1449,8 +1454,10 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 	uint32_t ssn = le32(p + TX_RESP_SSN_OFF);
 	IOSimpleLockLock(txLock);
 	/* everything before the scheduler's SSN is done */
+	uint32_t was = txWaiting();
 	dataRead = ssn & (kDataQueueSize - 1);
 	txProgressMs = nowMs();
+	anx_tx_meter_done(&txMeter, was > txWaiting() ? was - txWaiting() : 0, txWaiting(), txProgressMs);
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);
@@ -1811,7 +1818,7 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrNotUp;
 	}
-	if (((dataWrite + 1) & (kDataQueueSize - 1)) == dataRead) {
+	if (noRoom(!mgmt && tlcRate)) {                 /* (tlcRate: not for EAPOL) */
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
@@ -1852,7 +1859,7 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 	((uint16_t *)dataBc.va)[idx] = gen3 ? iwl_gen3_bc_entry(hdrLen + bodyLen, tfd->num_tbs) :
 	    iwl_gen2_bc_entry(hdrLen + bodyLen, tfd->num_tbs);
 	if (!txPending())
-		txProgressMs = nowMs();         /* the watchdog counts from here */
+		anx_tx_meter_begin(&txMeter, txProgressMs = nowMs());   /* the watchdog counts from here as well */
 	dataWrite++;
 	__sync_synchronize();
 	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | wrPtr(dataWrite));
@@ -1893,7 +1900,7 @@ int IwlBackend::tx(const void *frame, size_t len)
 	if (r == kWiFiErrBusy) {
 		IOSimpleLockLock(txLock);
 		/* a TX response may have come in since sendFrame looked: then there is room already */
-		bool full = ((dataWrite + 1) & (kDataQueueSize - 1)) == dataRead;
+		bool full = noRoom(!eapol);
 		if (full) {
 			txFull = true;
 			txFullCount++;
@@ -2597,6 +2604,7 @@ int IwlBackend::addDataQueue()
 	dataQueue = made;
 	dataWrite = wrPtr(rsp.write_pointer);
 	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
+	anx_tx_meter_init(&txMeter, kDataQueueSize - 1);
 	txClosed = false;
 	IOSimpleLockUnlock(txLock);
 	LOG("data queue %d for station %d (TID %d), flags 0x%x, from %u", dataQueue, kStaId, IWL_MGMT_TID, rsp.flags,

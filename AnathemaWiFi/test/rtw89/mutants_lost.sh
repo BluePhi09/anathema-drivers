@@ -23,5 +23,10 @@ try $S 'nothing is thrown away on leaving' '(card_drop(), !card_empty())' 'true'
 try $B 'nothing is thrown away for a new key' '(rtw_sta_drop(), txDrained(500))' 'false'
 try $B 'half a second is all a new key gets' 'txDrained(2000)' 'txDrained(300)'
 try $B 'what stays counts as gone' '(rtw_sta_drop(), txDrained(500))' '(txDrained(500), true)'
+try $S 'full rings stay full' 'if (++S.look.idle < 2)' 'if (true)'
+try $S 'a card that keeps its frames goes on' 'S.look.still == STUCK + 3' 'false'
+try $S 'the queue gets as long as it likes' 'S.in_flight >= S.meter.limit' 'false'
+try $S 'nobody goes on once there is room' 'if (S.capped && S.in_flight < S.meter.limit && !S.stopped)' 'if (false)'
+try $S 'what waits goes out under the old key' 'S.changing = S.joined;' ''
 [ $bad = 0 ] && echo "rtw89 mutants_lost: $n of $n caught"
 exit $bad

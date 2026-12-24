@@ -25,6 +25,8 @@ try $B 'no empty frame behind the last one' 'sendNull() == kWiFiOK' 'false'
 try $B 'a frame that stays is not thrown away' '(txDrained(2000) || txEmpty())' 'txDrained(2000)'
 try $B 'a second is all a new key gets' 'txDrained(2000)' 'txDrained(1000)'
 try $B 'what stays after that is taken as gone' 'return txDrained(300);' 'txDrained(300); return true;'
+try $B 'the queue gets as long as it likes' '(data && txWaiting() >= txMeter.limit)' 'false'
+try $B 'the queue is never measured' '	anx_tx_meter_done(&txMeter, was > txWaiting() ? was - txWaiting() : 0, txWaiting(), txProgressMs);' ''
 try $B 'one lost report starts the card anew' 'if (txDrained(300))' 'if (false)'
 try $B 'a card that stands still goes on' 'if (txDrained(300))' 'if (true)'
 # the gate itself, with real threads: looked at before the frame is counted (some time between the two, so that it shows at once)

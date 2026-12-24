@@ -66,7 +66,8 @@ int rtw_sta_authorize(void);
 /* REASON: said to the access point, 0 to say nothing. What waits is thrown away, what the card has goes out first. 1: the card kept
  * frames for a second and sends nothing any more; stop and start it. Harmless when not joined */
 int rtw_sta_leave(int reason);
-/* frames that wait or that the card has not reported yet; -1 while a scan holds them back. The pairwise key may be changed at 0 */
+/* Frames the card has not reported yet; -1 while a scan holds them back. The pairwise key may be changed at 0: from rtw_sta_wait_begin()
+ * on the card gets no data until the new key is in, or the link ends */
 int rtw_sta_waiting(void);
 void rtw_sta_wait_begin(void);
 void rtw_sta_drop(void);

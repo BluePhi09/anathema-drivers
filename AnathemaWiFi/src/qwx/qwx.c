@@ -15625,6 +15625,7 @@ qwx_dp_tx_completion_handler(struct qwx_softc *sc, int ring_id)
 	struct hal_srng *status_ring = &sc->hal.srng_list[hal_ring_id];
 	struct hal_tx_status ts = { 0 };
 	struct dp_tx_ring *tx_ring = &dp->tx_ring[ring_id];
+	int was = tx_ring->queued;
 	uint32_t *desc;
 	uint32_t msdu_id;
 	uint8_t mac_id;
@@ -15696,6 +15697,7 @@ qwx_dp_tx_completion_handler(struct qwx_softc *sc, int ring_id)
 		qwx_dp_tx_complete_msdu(sc, tx_ring, msdu_id, &ts);
 	}
 
+	anx_tx_meter_done(&sc->sc_tx_meter, was - tx_ring->queued, tx_ring->queued, qwx_os_uptime_ns() / 1000000);
 	if (tx_ring->queued < sc->hw_params.tx_ring_size - 1) {
 		sc->qfullmsk &= ~(1 << ring_id);
 		if (sc->qfullmsk == 0)

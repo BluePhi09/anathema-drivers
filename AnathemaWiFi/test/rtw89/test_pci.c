@@ -595,7 +595,7 @@ static void test_transmit(void)
 	u32 from = nsent, next = 0, refused = 0, released;
 	int i;
 	/* 1000 frames of every size while no release report comes: the driver stops by itself, and the queue says it is full */
-	hold = true; space = 0;
+	hold = true; space = 0; S.meter.limit = CARD_MAX;			/* (a fast link so far) */
 	for (i = 0; i < 1500; i++) {
 		put_unaligned_le32((u32)i, eth + 40);
 		u32 len = 60 + (u32)i % 1455;

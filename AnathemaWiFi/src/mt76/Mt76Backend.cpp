@@ -45,6 +45,7 @@
 #include "../../../shared/fw_file.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
+#include "../mlme/tx_meter.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/rx_rules.h"
@@ -78,7 +79,6 @@ enum {
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
 	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
 	                             * one that nothing has overtaken gets an empty frame sent behind it */
-	kTxWindowMs = 200, kTxLimitMin = 32,    /* measureTx() */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
 	kRadioSwitchMs = 5000,      /* as Linux polls it */
 	kNoTid = 16,                /* frames without a QoS field, beside the 16 TIDs */
@@ -220,8 +220,7 @@ public:
 	uint32_t txNth = 0, txDoneNth[2] = {};  /* frames given to the chip; the latest one done on each queue */
 	uint64_t txDoneAt = 0;
 	uint32_t txLost = 0;
-	uint32_t txLimit = 64, txWindowN = 0;   /* data frames the chip may have now, and what decides it: measureTx() */
-	uint64_t txWindowAt = 0;
+	anx_tx_meter txMeter;                   /* how many data frames the chip may have now */
 	bool txDoubt = false;                   /* checkTx() took frames back since the chip was last seen empty */
 	IOSimpleLock *txLock = nullptr;
 	volatile bool txFull = false;
@@ -327,7 +326,6 @@ public:
 	void lostReports(uint32_t n);
 	bool chipEmpty();
 	bool noRoom(bool data) const;
-	void measureTx(uint32_t n);
 	bool pollRadioSwitch();
 	void park();
 	void stopDevice();
@@ -689,6 +687,7 @@ void Mt76Backend::resetRings()
 	}
 	txCpu = fwdlCpu = mcuCpu = 0;
 	IOSimpleLockLock(txLock);
+	anx_tx_meter_init(&txMeter, kTokens);
 	tokenFreeN = 0;
 	for (int i = kTokens - 1; i >= 0; i--) {
 		tokenFree[tokenFreeN++] = (uint16_t)i;
@@ -1602,7 +1601,7 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 				stats.txErrors++;
 		}
 	}
-	measureTx(n);
+	anx_tx_meter_done(&txMeter, n, kTokens - tokenFreeN, nowMs());
 	if (txFull && tokenFreeN >= kTokens / 8) {
 		txFull = false;
 		wake = true;
@@ -2124,28 +2123,10 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 
 /* one 802.11 frame on the data ring: TXD and TXP, then the frame, in a token's buffer; the chip gives the token back
  * when it is done (mt7921e_tx_prepare_skb, mt76_connac2_mac_write_txwi, mt76_connac_write_hw_txp) */
-/* No buffer left, or, for DATA, already as many frames in the chip as it sends in a second: at the lowest rates a full
- * queue takes six, longer than an access point waits for message 4 of a new key, and there is no command that empties
- * it. With txLock held */
+/* no buffer left, or, for DATA, as much in the chip as is good (tx_meter.h). There is no command that empties its queues. With txLock held */
 bool Mt76Backend::noRoom(bool data) const
 {
-	return !tokenFreeN || (data && kTokens - tokenFreeN >= txLimit);
-}
-
-/* how many frames that is, measured while the queue is never empty, over a fifth of a second at least. N more were
- * reported; with txLock held */
-void Mt76Backend::measureTx(uint32_t n)
-{
-	uint64_t ms = nowMs() - txWindowAt;
-	txWindowN += n;
-	if (ms >= kTxWindowMs) {
-		uint64_t rate = txWindowN * 1000ull / ms;
-		txLimit = rate < kTxLimitMin ? kTxLimitMin : rate > kTokens ? kTokens : (uint32_t)rate;
-		txWindowAt += ms;
-		txWindowN = 0;
-	} else if (tokenFreeN == kTokens && txLimit < kTokens) {
-		txLimit = txLimit * 2 < kTokens ? txLimit * 2 : kTokens;        /* all gone before that */
-	}
+	return !tokenFreeN || (data && kTokens - tokenFreeN >= txMeter.limit);
 }
 
 int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, TxKind kind, bool protect, uint16_t wcid)
@@ -2159,10 +2140,8 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
-	if (tokenFreeN == kTokens) {            /* the measurement starts with the first frame */
-		txWindowAt = nowMs();
-		txWindowN = 0;
-	}
+	if (tokenFreeN == kTokens)
+		anx_tx_meter_begin(&txMeter, nowMs());
 	uint32_t t = tokenFree[--tokenFreeN];
 	tokenBusy[t] = kFilling;
 	tokenSent[t].at = nowMs();

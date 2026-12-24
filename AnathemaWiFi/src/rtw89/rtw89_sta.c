@@ -17,11 +17,13 @@
 #include "rtw89_sta.h"
 #include "../wpa/ccmp_replay.h"
 #include "../mlme/reorder.h"
+#include "../mlme/tx_meter.h"
 #include "../world/world_channels.h"
 
 #define NTIDS 8				/* TIDs 8 to 15 need a traffic agreement [10.2], which nobody asks for */
 #define REORDER ANX_REORDER_MAX		/* the largest block ack window an HE station may offer */
 #define QUEUE_MAX 512			/* frames waiting for the driver */
+#define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
 void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
@@ -53,6 +55,9 @@ static struct sta_ctx {
 	struct { struct ieee80211_channel *ch; bool probe; } todo[64]; u32 ntodo, todo_at, scan_tries;	/* channels of this scan, and the next */
 	bool scanning, scan_abort, hold; struct wiphy_delayed_work scan_work;
 	u32 in_flight; struct sk_buff_head held;		/* frames the driver has; those that wait for the end of a hold */
+	struct anx_tx_meter meter; bool capped;			/* how many of them it may have; more are waiting for that */
+	bool changing;						/* a new pairwise key: what waits here goes out under that one */
+	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
@@ -511,14 +516,27 @@ static void set_cb(struct sk_buff *s, struct ieee80211_key_conf *key)
 		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself inserts the CCMP header and the MIC */
 }
 
+static u64 now_ms(void) { return rtw_os_now_ns() / NSEC_PER_MSEC; }
+static void one_more(void)
+{
+	if (!S.in_flight++)
+		anx_tx_meter_begin(&S.meter, now_ms());
+}
+
 struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw, struct ieee80211_txq *q)
 {
 	struct sk_buff *s;
 	(void)hw;
-	if (S.stopped || S.hold || S.keyless || !tx_allowed() || !(s = skb_dequeue(&q->q)))
+	if (S.stopped || S.hold || S.keyless || S.changing || !tx_allowed())
+		return NULL;
+	if (S.in_flight >= S.meter.limit) {
+		S.capped = true;				/* one_done() goes on */
+		return NULL;
+	}
+	if (!(s = skb_dequeue(&q->q)))
 		return NULL;
 	S.queued--;
-	S.in_flight++;
+	one_more();
 	set_cb(s, S.ptk);
 	set_seq(s);
 	if (S.was_full && S.queued < QUEUE_MAX / 2) {
@@ -549,8 +567,12 @@ void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *s)
 
 void ieee80211_tx_status_ni(struct ieee80211_hw *hw, struct sk_buff *s)
 {
-	(void)hw;
 	S.in_flight--;
+	anx_tx_meter_done(&S.meter, 1, S.in_flight, now_ms());
+	if (S.capped && S.in_flight < S.meter.limit && !S.stopped) {
+		S.capped = false;
+		ieee80211_wake_queues(hw);
+	}
 	if (IEEE80211_SKB_CB(s)->flags & (IEEE80211_TX_STAT_ACK | IEEE80211_TX_STAT_NOACK_TRANSMITTED))
 		S.st.tx_ok++;
 	else
@@ -580,7 +602,7 @@ static int tx_now(struct sk_buff *s, struct ieee80211_key_conf *key)
 	}
 	set_cb(s, key);
 	set_seq(s);
-	S.in_flight++;
+	one_more();
 	S.hw->ops->tx(S.hw, &c, s);
 	return 0;
 }
@@ -600,6 +622,32 @@ static void settle(void)
 	} else if (++S.wait.idle >= SETTLE / 10) {
 		S.wait.idle = 0;
 		rtw_os_log("rtw89: %u sent frames were never reported done\n", rtw_take_back(S.hw));
+	}
+}
+
+/* Every second. Once the rings are full of frames whose reports were lost nothing goes any more, and so no report comes that would free
+ * them. The card is asked: twice nothing left, and they come back; frames that stay for ten seconds are thrown away, and a card that
+ * doesn't even do that starts anew */
+#define STUCK 10
+static void card_drop(void);
+static void look_after(void)
+{
+	u32 done = (u32)(S.st.tx_ok + S.st.tx_fail);
+	if (!S.in_flight || S.hold || S.changing || done != S.look.done) {
+		S.look.done = done;
+		S.look.still = S.look.idle = 0;
+	} else if (++S.look.still, rtw_tx_idle(S.hw)) {
+		if (++S.look.idle < 2)
+			return;
+		rtw_os_log("rtw89: %u sent frames were never reported done, the card goes on\n", rtw_take_back(S.hw));
+	} else {
+		S.look.idle = 0;
+		if (S.look.still == STUCK) {
+			card_drop();
+		} else if (S.look.still == STUCK + 3) {
+			rtw_os_log("rtw89: the card keeps %u frames and sends nothing\n", S.in_flight);
+			ieee80211_restart_hw(S.hw);
+		}
 	}
 }
 
@@ -670,7 +718,7 @@ static int tx_eth(const u8 *eth, size_t len)
 		return -EINVAL;
 	if (!S.joined || !S.assoc || (!S.authorized && !eapol))
 		return -ENOTCONN;
-	if (!eapol && S.queued >= QUEUE_MAX) {
+	if (!eapol && S.queued >= QUEUE_MAX && !S.changing) {	/* (what was handed over before the new key comes in whole: there may be EAPOL in it) */
 		S.was_full = true;
 		return -EBUSY;
 	}
@@ -868,7 +916,6 @@ static void deliver(struct sk_buff *s)
 	kfree_skb(s);
 }
 
-static u64 now_ms(void) { return rtw_os_now_ns() / 1000000; }
 static u16 sn_of(const struct sk_buff *s) { return ieee80211_get_sn((struct ieee80211_hdr *)(void *)s->data); }
 static bool sn_behind(u16 a, u16 b) { return anx_sn_ahead(a, b) < 2048; }	/* A is B or comes after it */
 
@@ -1699,7 +1746,7 @@ static bool leave(int reason)
 	bool anew;
 	if (!S.sta && !S.ctx)
 		return false;
-	S.authorized = false;
+	S.authorized = S.changing = false;
 	S.keyless = S.ptk != NULL;
 	purge_queues();
 	anew = S.ptk && !S.dead && !card_empty() && (card_drop(), !card_empty());
@@ -1991,8 +2038,9 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
-	S.hold = S.keyless = false;
+	S.hold = S.keyless = S.changing = S.capped = false;
 	S.in_flight = 0;
+	anx_tx_meter_init(&S.meter, CARD_MAX);
 	S.nseen = 0;						/* a new start has heard nothing yet */
 	rtw_watch_start(S.hw);
 	S.hw->ops->configure_filter(S.hw, 0, &flags, 0);
@@ -2034,6 +2082,8 @@ void rtw_sta_poll(void)
 		rtw_os_log("rtw89: the firmware has stopped answering\n");
 		ieee80211_restart_hw(S.hw);
 	}
+	if (S.started && !S.dead)
+		look_after();
 	LEAVE();
 }
 
@@ -2063,12 +2113,12 @@ int rtw_sta_waiting(void)
 	ENTER();
 	if (S.joined && !S.hold)
 		settle();
-	n = !S.joined ? 0 : S.hold ? -1 : (int)(S.queued + S.in_flight + S.held.qlen);
+	n = !S.joined ? 0 : S.hold ? -1 : (int)(S.in_flight + S.held.qlen);
 	LEAVE();
 	return n;
 }
 
-void rtw_sta_wait_begin(void) { rtw_os_lock(); memset(&S.wait, 0, sizeof S.wait); rtw_os_unlock(); }
+void rtw_sta_wait_begin(void) { rtw_os_lock(); memset(&S.wait, 0, sizeof S.wait); S.changing = S.joined; rtw_os_unlock(); }
 void rtw_sta_drop(void) { ENTER(); if (S.joined && !S.hold) card_drop(); LEAVE(); }
 
 int rtw_sta_authenticated(void)
@@ -2157,8 +2207,10 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 		if (rtw_address_speaks() || S.dead)
 			ret = -ETIMEDOUT;
 	}
-	if (pairwise)
+	if (pairwise) {
 		S.keyless = ret != 0;
+		S.changing = false;
+	}
 	if (!S.stopped)
 		ieee80211_wake_queues(S.hw);
 out:

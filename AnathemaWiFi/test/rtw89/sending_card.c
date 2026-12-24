@@ -13,7 +13,6 @@ void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h);	/* rt
 static struct { struct sk_buff *s; bool enc; } has[2 * ROOM]; static unsigned from, to;
 struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;	/* EARLY: new keys before the old one was told gone */
 int card_lose, card_dumb;	/* LOSE: one report in so many gets lost, -1: the last before the card has nothing left. DUMB: it always says it has some */
-static struct sk_buff *gone[4 * ROOM]; static unsigned ngone;	/* sent, but never reported */
 int card_stuck, card_has_key, card_slow;		/* SLOW: so many rounds of card_time() until a change of keys is done and told */
 static struct { int left; bool key, gone; u8 number; } change;
 
@@ -22,7 +21,8 @@ static void take(struct sk_buff *s, bool enc)
 	if (to - from >= ARRAY_SIZE(has)) { printf("FAIL: the card's ring runs over\n"); exit(1); }
 	has[to % ARRAY_SIZE(has)].s = s; has[to++ % ARRAY_SIZE(has)].enc = enc;
 }
-static u32 room_left(void) { return to - from < ROOM ? ROOM - (to - from) : 0; }
+static struct sk_buff *gone[4 * ROOM]; static unsigned ngone;	/* sent, but never reported */
+static u32 room_left(void) { return to - from + ngone < ROOM ? ROOM - (to - from) - ngone : 0; }	/* (a lost report frees no place) */
 
 /* the memory of addresses: which of the station's keys count */
 static void told(const u8 *b, u8 cls, u8 func, u8 number)
@@ -108,6 +108,9 @@ void card_commands(unsigned n) { rtw_os_lock(); dev->fw.h2c_seq += n; rtw_os_unl
 unsigned card_unreported(void) { unsigned n; rtw_os_lock(); n = ngone; rtw_os_unlock(); return n; }
 unsigned card_keeps(void) { unsigned n; rtw_os_lock(); n = to - from; rtw_os_unlock(); return n; }
 void card_on_sleep(void (*f)(void)) { host_on_sleep = f; }
+void card_second(void) { rtw_sta_poll(); }
+bool card_given_up(void) { return S.dead; }
+unsigned card_limit(unsigned set) { return set ? S.meter.limit = set : S.meter.limit; }
 /* power off and on */
 void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[R_AX_CTN_DRV_TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
 
