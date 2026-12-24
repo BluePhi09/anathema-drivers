@@ -384,6 +384,7 @@ public:
 	int addPhyContext(uint8_t channel);
 	void removePhyContext();
 	virtual void removeContexts();
+	void removeDataQueue();
 	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
 	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
@@ -1177,6 +1178,13 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	} else if (cmdRespLen >= 4 && !resp) {
 		/* most commands answer with a status word: 0 is success */
 		uint32_t st = le32(cmdResp);
+		if (group == LONG_GROUP && cmd == ADD_STA) {
+			if ((st & 0xff) != IWL_ADD_STA_SUCCESS) {
+				LOG("command %02x.%02x refused: status 0x%x", group, cmd, st);
+				ret = kWiFiErrIO;
+			}
+			st = 0;
+		}
 		if (st != 0 && id != WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC))
 			LOG("command %02x.%02x: status 0x%x", group, cmd, st);
 		if (id == WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC) && st != 0)
@@ -2428,17 +2436,21 @@ int IwlBackend::addDataQueue()
 	bzero(&rsp, sizeof rsp);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
 	if (r) return r;
-	if (n < sizeof rsp || rsp.flags || rsp.queue_number == 0 || rsp.queue_number >= 512) {
+	int made = iwl_scd_queue_made(&rsp, n);
+	if (made < 0) {
 		LOG("SCD_QUEUE_CONFIG: no queue (%u bytes, queue %u flags 0x%x)", n, rsp.queue_number, rsp.flags);
+		/* should there be one after all: the next one for this station and TID would stop the firmware (0x20103522) */
+		removeDataQueue();
 		return kWiFiErrIO;
 	}
 	IOSimpleLockLock(txLock);
-	dataQueue = rsp.queue_number;
+	dataQueue = made;
 	dataWrite = wrPtr(rsp.write_pointer);
 	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
 	txClosed = false;
 	IOSimpleLockUnlock(txLock);
-	LOG("data queue %d for station %d (TID %d)", dataQueue, kStaId, IWL_MGMT_TID);
+	LOG("data queue %d for station %d (TID %d), flags 0x%x, from %u", dataQueue, kStaId, IWL_MGMT_TID, rsp.flags,
+	    rsp.write_pointer);
 	return kWiFiOK;
 }
 
@@ -2925,21 +2937,26 @@ void IwlBackend::unprotectSession()
 	sessionOn = false;
 }
 
+/* the firmware keeps the queue by station and TID, its number is not in the command */
+void IwlBackend::removeDataQueue()
+{
+	iwl_scd_queue_cfg_cmd q;
+	bzero(&q, sizeof q);
+	q.operation = IWL_SCD_QUEUE_REMOVE;
+	q.u.remove.sta_mask = 1u << kStaId;
+	q.u.remove.tid = IWL_MGMT_TID;
+	iwl_tx_queue_cfg_rsp rsp;
+	uint32_t n = sizeof rsp;
+	sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
+	IOSimpleLockLock(txLock);
+	dataQueue = -1;
+	IOSimpleLockUnlock(txLock);
+}
+
 void IwlBackend::removeContexts()
 {
-	if (dataQueue >= 0) {
-		iwl_scd_queue_cfg_cmd q;
-		bzero(&q, sizeof q);
-		q.operation = IWL_SCD_QUEUE_REMOVE;
-		q.u.remove.sta_mask = 1u << kStaId;
-		q.u.remove.tid = IWL_MGMT_TID;
-		iwl_tx_queue_cfg_rsp rsp;
-		uint32_t n = sizeof rsp;
-		sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
-		IOSimpleLockLock(txLock);
-		dataQueue = -1;
-		IOSimpleLockUnlock(txLock);
-	}
+	if (dataQueue >= 0)
+		removeDataQueue();
 	if (mld)
 		mldRemoveContexts();            /* leaves nothing of the MAC, link and station for the rest */
 	if (staAdded) {
