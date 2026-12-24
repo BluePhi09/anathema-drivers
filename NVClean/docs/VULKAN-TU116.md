@@ -73,6 +73,8 @@ the linker, as Venus and lavapipe are.
 the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its own by-hand list in `package.py` (`include/drm-uapi/dma-buf.h` is GPL-2.0 WITH Linux-syscall-note, which is allowed).
 
 
+**Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
+
     sudo sh /Volumes/NAME/v          nvkprobe, then nvkwork copy
     sudo sh /Volumes/NAME/v next     then sync, fill, sparse, image, compute, draw
 
