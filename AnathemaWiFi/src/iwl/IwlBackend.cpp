@@ -30,6 +30,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+/* RootDomain.h uses these three, and 27's public headers define them nowhere */
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+typedef uint64_t IOPMDriverAssertionID;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -109,6 +115,7 @@ enum : uint32_t {
 	EV_CT_KILL = 1u << 14,    /* critical temperature */
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
+	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -215,6 +222,10 @@ public:
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
 	volatile bool quitting = false;
+	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
+	bool slept = false;                   /* ... and the front end wants it back afterwards */
+	IONotifier *sleepWake = nullptr;
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
@@ -385,6 +396,7 @@ public:
 	int addPhyContext(uint8_t channel);
 	void removePhyContext();
 	virtual void removeContexts();
+	void removeDataQueue();
 	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
 	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
@@ -797,14 +809,49 @@ bool IwlBackend::attach()
 
 	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and wake: the card will not work after a sleep");
 	LOG("%s (8086:%04x/%04x, %s) hw_rev 0x%08x rf_id 0x%08x, BAR0 %llu KiB, interrupt %s", chipName, dev->device,
 	    subdev, dev->integrated ? "integrated CNVi" : "discrete", hwRev, rfId,
 	    (unsigned long long)map->getLength() / 1024, irq ? "MSI-X" : "none (polling)");
 	return true;
 }
 
+/* Asleep the card has no power: its firmware and registers are gone, and with them what it was told of our memory. So it is
+ * stopped before (as iwlwifi does when the card is not to wake the machine); on waking the front end hears of a fatal
+ * error and answers with powerOn(), which begins with the card's reset, and joins again. Before a restart or shutdown the
+ * card is stopped too: nothing may write to memory that the next system owns. */
+IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	IwlBackend *b = (IwlBackend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->slept = b->up || b->blocked;
+		b->asleep = true;
+		__sync_synchronize();
+		b->powerOff();
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
+}
+
 IwlBackend::~IwlBackend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
@@ -1084,7 +1131,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
-	if (inReset) {
+	if (inReset || asleep) {
 		/* next time */
 	} else if (!irq) {
 		interrupt(nullptr, 0);          /* nobody else reads the causes */
@@ -1193,6 +1240,13 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	} else if (cmdRespLen >= 4 && !resp) {
 		/* most commands answer with a status word: 0 is success */
 		uint32_t st = le32(cmdResp);
+		if (group == LONG_GROUP && cmd == ADD_STA) {
+			if ((st & 0xff) != IWL_ADD_STA_SUCCESS) {
+				LOG("command %02x.%02x refused: status 0x%x", group, cmd, st);
+				ret = kWiFiErrIO;
+			}
+			st = 0;
+		}
 		if (st != 0 && id != WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC))
 			LOG("command %02x.%02x: status 0x%x", group, cmd, st);
 		if (id == WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC) && st != 0)
@@ -1555,6 +1609,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	 * aggregation attacks rely on */
 	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (qos && (f[24] & 0x80))) {
 		stats.rxDropped++;
+		stats.dropPieces++;
 		return;
 	}
 	/* FromDS only, and only while associated. The AP sends message 1 of the 4-way handshake right after its
@@ -1573,6 +1628,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		return;
 	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
 		stats.rxDropped++;
+		stats.dropTwice++;
 		return;
 	}
 	if (fc & 0x4000) {
@@ -1589,7 +1645,8 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
 		IOSimpleLockUnlock(pnLock);
 		if (!fresh) {
-			stats.rxDropped++;                      /* replayed */
+			stats.rxDropped++;
+			stats.dropReplayed++;
 			return;
 		}
 		hl += 8;
@@ -1597,6 +1654,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		/* the port is protected: only EAPOL may come in clear */
 		if (len < hl + 8 || f[hl + 6] != 0x88 || f[hl + 7] != 0x8e) {
 			stats.rxDropped++;
+			stats.dropClear++;
 			return;
 		}
 	}
@@ -2000,6 +2058,11 @@ int IwlBackend::powerOn()
 		return kWiFiOK;
 	if (!fwParsed)
 		return kWiFiErrIO;
+	if (asleep) {                           /* the front end tries again after an error: not now */
+		slept = true;
+		return kWiFiErrIO;
+	}
+	pci->setBusMasterEnable(true);
 	irqSwitch(true);
 	poller->setTimeoutMS(5);
 	IOLockLock(evLock);
@@ -2444,17 +2507,21 @@ int IwlBackend::addDataQueue()
 	bzero(&rsp, sizeof rsp);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
 	if (r) return r;
-	if (n < sizeof rsp || rsp.flags || rsp.queue_number == 0 || rsp.queue_number >= 512) {
+	int made = iwl_scd_queue_made(&rsp, n);
+	if (made < 0) {
 		LOG("SCD_QUEUE_CONFIG: no queue (%u bytes, queue %u flags 0x%x)", n, rsp.queue_number, rsp.flags);
+		/* should there be one after all: the next one for this station and TID would stop the firmware (0x20103522) */
+		removeDataQueue();
 		return kWiFiErrIO;
 	}
 	IOSimpleLockLock(txLock);
-	dataQueue = rsp.queue_number;
+	dataQueue = made;
 	dataWrite = wrPtr(rsp.write_pointer);
 	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
 	txClosed = false;
 	IOSimpleLockUnlock(txLock);
-	LOG("data queue %d for station %d (TID %d)", dataQueue, kStaId, IWL_MGMT_TID);
+	LOG("data queue %d for station %d (TID %d), flags 0x%x, from %u", dataQueue, kStaId, IWL_MGMT_TID, rsp.flags,
+	    rsp.write_pointer);
 	return kWiFiOK;
 }
 
@@ -2615,6 +2682,9 @@ void IwlBackend::setLink(uint32_t state, int reason)
 {
 	if (linkState == state)
 		return;
+	if (linkState == kLinkUp)
+		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
+		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
@@ -2941,21 +3011,26 @@ void IwlBackend::unprotectSession()
 	sessionOn = false;
 }
 
+/* the firmware keeps the queue by station and TID, its number is not in the command */
+void IwlBackend::removeDataQueue()
+{
+	iwl_scd_queue_cfg_cmd q;
+	bzero(&q, sizeof q);
+	q.operation = IWL_SCD_QUEUE_REMOVE;
+	q.u.remove.sta_mask = 1u << kStaId;
+	q.u.remove.tid = IWL_MGMT_TID;
+	iwl_tx_queue_cfg_rsp rsp;
+	uint32_t n = sizeof rsp;
+	sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
+	IOSimpleLockLock(txLock);
+	dataQueue = -1;
+	IOSimpleLockUnlock(txLock);
+}
+
 void IwlBackend::removeContexts()
 {
-	if (dataQueue >= 0) {
-		iwl_scd_queue_cfg_cmd q;
-		bzero(&q, sizeof q);
-		q.operation = IWL_SCD_QUEUE_REMOVE;
-		q.u.remove.sta_mask = 1u << kStaId;
-		q.u.remove.tid = IWL_MGMT_TID;
-		iwl_tx_queue_cfg_rsp rsp;
-		uint32_t n = sizeof rsp;
-		sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
-		IOSimpleLockLock(txLock);
-		dataQueue = -1;
-		IOSimpleLockUnlock(txLock);
-	}
+	if (dataQueue >= 0)
+		removeDataQueue();
 	if (mld)
 		mldRemoveContexts();            /* leaves nothing of the MAC, link and station for the rest */
 	if (staAdded) {
@@ -3084,9 +3159,16 @@ void IwlBackend::ctlLoop()
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY, wait);
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
+		if (got & EV_WOKE) {
+			if (!up && !blocked) {
+				LOG("the machine is awake again: the card starts anew");
+				client->wifiFatalError(kWiFiErrIO);
+			}
+			continue;
+		}
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				/* the firmware is gone: no deauthentication or context removal (nothing would answer), just

@@ -1,0 +1,48 @@
+/* Every legacy SSE instruction that takes a 128-bit memory operand, demands 16-byte alignment for it, and does more
+ * than move it: OP(prefix, map, opcode, cpu feature, flags). From the exception classes 2 and 4 of Intel's SDM vol. 2 and
+ * the instruction pages of AMD's APM vol. 4/5; tests/cpu_test.c compares the list with what the processor does.
+ * prefix: NP none, P66, PF2, PF3. map: 1 = 0F, 2 = 0F 38, 3 = 0F 3A.
+ * flags: FP reads and raises MXCSR; IMM has an immediate byte; FL writes RFLAGS.
+ * Not here because they need no alignment: scalar and 64-bit forms, pmovsx/zx, pcmpXstrX, lddqu. Not here because the
+ * result is not in an SSE register: the MMX forms, cvtpd2pi, cvttpd2pi. The plain moves are in decode.c. */
+#ifndef PSPD
+#define PSPD(op, f) OP(NP, 1, op, SSE2, f) OP(P66, 1, op, SSE2, f)
+#define I66(op) OP(P66, 1, op, SSE2, 0)
+#define S66(op, feat) OP(P66, 2, op, feat, 0)
+#define A66(op, feat, f) OP(P66, 3, op, feat, f)
+#endif
+PSPD(0x14, 0) PSPD(0x15, 0)                                     /* unpckl, unpckh */
+OP(PF3, 1, 0x12, SSE3, 0) OP(PF3, 1, 0x16, SSE3, 0)             /* movsldup, movshdup */
+PSPD(0x51, FP) OP(NP, 1, 0x52, SSE2, 0) OP(NP, 1, 0x53, SSE2, 0) /* sqrt, rsqrtps, rcpps */
+PSPD(0x54, 0) PSPD(0x55, 0) PSPD(0x56, 0) PSPD(0x57, 0)         /* and, andn, or, xor */
+PSPD(0x58, FP) PSPD(0x59, FP) PSPD(0x5c, FP) PSPD(0x5d, FP) PSPD(0x5e, FP) PSPD(0x5f, FP) /* add mul sub min div max */
+OP(P66, 1, 0x5a, SSE2, FP)                                      /* cvtpd2ps */
+PSPD(0x5b, FP) OP(PF3, 1, 0x5b, SSE2, FP)                       /* cvtdq2ps, cvtps2dq, cvttps2dq */
+OP(P66, 1, 0xe6, SSE2, FP) OP(PF2, 1, 0xe6, SSE2, FP)           /* cvttpd2dq, cvtpd2dq */
+OP(P66, 1, 0x7c, SSE3, FP) OP(PF2, 1, 0x7c, SSE3, FP)           /* haddpd, haddps */
+OP(P66, 1, 0x7d, SSE3, FP) OP(PF2, 1, 0x7d, SSE3, FP)           /* hsubpd, hsubps */
+OP(P66, 1, 0xd0, SSE3, FP) OP(PF2, 1, 0xd0, SSE3, FP)           /* addsubpd, addsubps */
+PSPD(0xc2, FP | IMM) PSPD(0xc6, IMM)                            /* cmp, shuf */
+OP(P66, 1, 0x70, SSE2, IMM) OP(PF3, 1, 0x70, SSE2, IMM) OP(PF2, 1, 0x70, SSE2, IMM) /* pshufd, pshufhw, pshuflw */
+I66(0x60) I66(0x61) I66(0x62) I66(0x63) I66(0x64) I66(0x65) I66(0x66) I66(0x67) /* punpckl*, packsswb, pcmpgt*, packuswb */
+I66(0x68) I66(0x69) I66(0x6a) I66(0x6b) I66(0x6c) I66(0x6d)     /* punpckh*, packssdw, punpck*qdq */
+I66(0x74) I66(0x75) I66(0x76)                                   /* pcmpeq* */
+I66(0xd1) I66(0xd2) I66(0xd3) I66(0xd4) I66(0xd5) I66(0xd8) I66(0xd9) I66(0xda) I66(0xdb) I66(0xdc) I66(0xdd) I66(0xde) I66(0xdf)
+I66(0xe0) I66(0xe1) I66(0xe2) I66(0xe3) I66(0xe4) I66(0xe5) I66(0xe8) I66(0xe9) I66(0xea) I66(0xeb) I66(0xec) I66(0xed) I66(0xee) I66(0xef)
+I66(0xf1) I66(0xf2) I66(0xf3) I66(0xf4) I66(0xf5) I66(0xf6) I66(0xf8) I66(0xf9) I66(0xfa) I66(0xfb) I66(0xfc) I66(0xfd) I66(0xfe)
+S66(0x00, SSSE3) S66(0x01, SSSE3) S66(0x02, SSSE3) S66(0x03, SSSE3) S66(0x04, SSSE3) S66(0x05, SSSE3) /* pshufb, phadd*, pmaddubsw, phsubw */
+S66(0x06, SSSE3) S66(0x07, SSSE3) S66(0x08, SSSE3) S66(0x09, SSSE3) S66(0x0a, SSSE3) S66(0x0b, SSSE3) /* phsub*, psign*, pmulhrsw */
+S66(0x1c, SSSE3) S66(0x1d, SSSE3) S66(0x1e, SSSE3)              /* pabs* */
+S66(0x10, SSE41) S66(0x14, SSE41) S66(0x15, SSE41)              /* pblendvb, blendvps, blendvpd: mask in xmm0 */
+OP(P66, 2, 0x17, SSE41, FL)                                     /* ptest */
+S66(0x28, SSE41) S66(0x29, SSE41) S66(0x2b, SSE41) S66(0x37, SSE42) /* pmuldq, pcmpeqq, packusdw, pcmpgtq */
+S66(0x38, SSE41) S66(0x39, SSE41) S66(0x3a, SSE41) S66(0x3b, SSE41) S66(0x3c, SSE41) S66(0x3d, SSE41) S66(0x3e, SSE41) S66(0x3f, SSE41) /* pmin*, pmax* */
+S66(0x40, SSE41) S66(0x41, SSE41)                               /* pmulld, phminposuw */
+OP(NP, 2, 0xc8, SHA, 0) OP(NP, 2, 0xc9, SHA, 0) OP(NP, 2, 0xca, SHA, 0) OP(NP, 2, 0xcb, SHA, 0) OP(NP, 2, 0xcc, SHA, 0) OP(NP, 2, 0xcd, SHA, 0)
+S66(0xcf, GFNI) S66(0xdb, AES) S66(0xdc, AES) S66(0xdd, AES) S66(0xde, AES) S66(0xdf, AES)
+A66(0x08, SSE41, FP | IMM) A66(0x09, SSE41, FP | IMM)           /* roundps, roundpd */
+A66(0x0c, SSE41, IMM) A66(0x0d, SSE41, IMM) A66(0x0e, SSE41, IMM) A66(0x0f, SSSE3, IMM) /* blendps, blendpd, pblendw, palignr */
+A66(0x40, SSE41, FP | IMM) A66(0x41, SSE41, FP | IMM) A66(0x42, SSE41, IMM) /* dpps, dppd, mpsadbw */
+A66(0x44, PCLMUL, IMM) A66(0xdf, AES, IMM) A66(0xce, GFNI, IMM) A66(0xcf, GFNI, IMM)
+OP(NP, 3, 0xcc, SHA, IMM)                                       /* sha1rnds4 */
+#undef OP

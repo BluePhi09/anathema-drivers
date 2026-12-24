@@ -15,10 +15,47 @@
 
 enum { kMaxPins = 64 };
 static const uint8_t *volatile gData[kMaxPins];  // set once, after the check, never freed: drivers keep pointers into it
-static volatile UInt32 gWanted[kMaxPins];        // asked for and not there
 static uint8_t gSaid[kMaxPins];                  // what the waiting thread has logged about a file: 1 + the reason
-static volatile UInt32 gWaiting;
 static const char *gDriver;
+static const char kMissing[] = "AnathemaFirmwareMissing";
+
+// What a card's start() found missing, until the same start() calls anxFwAwait(): by thread, because two cards (one on the
+// board, one in a slot) start at the same time and each has to wait for its own files only.
+struct Need {
+	void *volatile by;
+	uint64_t pins;
+};
+static Need gNeed[8];
+
+static void noteNeed(uint64_t pins)
+{
+	void *me = current_thread();
+	for (auto &n : gNeed)
+		if (n.by == me) {
+			n.pins |= pins;
+			return;
+		}
+	for (auto &n : gNeed)
+		if (OSCompareAndSwapPtr(nullptr, me, &n.by)) {
+			n.pins = pins;
+			return;
+		}
+	IOLog("Anathema: firmware: too many cards ask at once\n");
+}
+
+static uint64_t takeNeed()
+{
+	void *me = current_thread();
+	for (auto &n : gNeed)
+		if (n.by == me) {
+			uint64_t pins = n.pins;
+			n.pins = 0;
+			__sync_synchronize();
+			n.by = nullptr;
+			return pins;
+		}
+	return 0;
+}
 
 #define LOG(fmt, ...) IOLog("%s: firmware: " fmt "\n", gDriver, ##__VA_ARGS__)
 
@@ -36,16 +73,19 @@ bool anx_fw_get(const char *name, const uint8_t **data, size_t *len)
 bool anx_fw_need(const char *const *names, unsigned count)
 {
 	bool all = true;
+	uint64_t missing = 0;
 	for (unsigned n = 0; n < count; n++) {
 		int i = anx_fw_pin_index(names[n]);
 		if (i < 0 || i >= kMaxPins) {
 			IOLog("Anathema: firmware %s is not in this kext's table\n", names[n]);
 			all = false;
 		} else if (!gData[i]) {
-			gWanted[i] = 1;
+			missing |= 1ull << i;
 			all = false;
 		}
 	}
+	if (missing)
+		noteNeed(missing);
 	return all;
 }
 
@@ -106,9 +146,11 @@ static bool load(int pin)
 	int e = readFile(pin, buf);
 	int bad = e ? 0 : anx_fw_check(pin, buf, p->size);
 	if (!e && !bad) {
-		__sync_synchronize();
-		gData[pin] = buf;
-		gWanted[pin] = 0;
+		// two cards may wait for the same file: the first copy stays
+		if (!OSCompareAndSwapPtr(nullptr, buf, (void *volatile *)&gData[pin])) {
+			IOFreeAligned(buf, p->size);
+			return true;
+		}
 		LOG("%s read, SHA-256 as expected", p->name);
 		return true;
 	}
@@ -124,43 +166,51 @@ static bool load(int pin)
 	return false;
 }
 
-static void publish(IOService *nub)
+// the names of those of `pins` that aren't in memory, as the card's property; false: all are there
+static bool publish(IOService *nub, uint64_t pins)
 {
 	OSArray *a = OSArray::withCapacity(4);
-	for (int i = 0; a && i < kMaxPins && anx_fw_pins[i].name; i++) {
-		OSString *s = gWanted[i] ? OSString::withCString(anx_fw_pins[i].name) : nullptr;
+	bool missing = false;
+	for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++) {
+		if (!(pins >> i & 1) || gData[i])
+			continue;
+		missing = true;
+		OSString *s = a ? OSString::withCString(anx_fw_pins[i].name) : nullptr;
 		if (s) {
 			a->setObject(s);
 			s->release();
 		}
 	}
-	if (a && a->getCount())
-		nub->setProperty("AnathemaFirmwareMissing", a);
+	if (missing && a)
+		nub->setProperty(kMissing, a);
 	else
-		nub->removeProperty("AnathemaFirmwareMissing");
+		nub->removeProperty(kMissing);
 	OSSafeReleaseNULL(a);
+	return missing;
 }
+
+struct Wait {
+	IOService *nub;
+	uint64_t pins;
+};
 
 static void waiter(void *arg, wait_result_t)
 {
-	IOService *nub = (IOService *)arg;
-	publish(nub);
-	for (uint32_t t = 0; !nub->isInactive();) {
+	Wait w = *(Wait *)arg;
+	IOFree(arg, sizeof w);
+	for (uint32_t t = 0; !w.nub->isInactive();) {
 		// before the root volume is there a path lookup in the kernel has nothing to start from
 		vnode_t root = vfs_rootvnode();
-		bool missing = !root;
 		if (root) {
 			vnode_put(root);
 			for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
-				if (gWanted[i] && !load(i))
-					missing = true;
-			publish(nub);
-		}
-		if (!missing) {
-			LOG("complete, starting the card");
-			OSCompareAndSwap(1, 0, &gWaiting);
-			nub->registerService();
-			break;
+				if ((w.pins >> i & 1) && !gData[i])
+					load(i);
+			if (!publish(w.nub, w.pins)) {
+				LOG("complete, starting the card");
+				w.nub->registerService();
+				break;
+			}
 		}
 		// the Data volume comes within the first minutes; later only the companion app can bring a file
 		uint32_t s = t < 180 ? 2 : 15;
@@ -168,25 +218,33 @@ static void waiter(void *arg, wait_result_t)
 		if (t < 180)
 			t += s;
 	}
-	if (nub->isInactive())
-		OSCompareAndSwap(1, 0, &gWaiting);
-	nub->release();
+	w.nub->release();
 	thread_terminate(current_thread());
 }
 
 bool anxFwAwait(IOService *nub, const char *driver)
 {
-	bool any = false;
-	for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
-		any |= gWanted[i] != 0;
-	if (!any || !nub || !OSCompareAndSwap(0, 1, &gWaiting))
+	uint64_t pins = takeNeed();
+	if (!pins || !nub)
 		return false;
 	gDriver = driver;
+	OSObject *before = nub->copyProperty(kMissing);
+	if (before) {           // this card started once more while its thread waits: that one goes on
+		before->release();
+		return true;
+	}
+	Wait *w = (Wait *)IOMalloc(sizeof *w);
+	if (!w)
+		return false;
+	w->nub = nub;
+	w->pins = pins;
 	nub->retain();
+	publish(nub, pins);
 	thread_t t;
-	if (kernel_thread_start(waiter, nub, &t) != KERN_SUCCESS) {
+	if (kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
+		nub->removeProperty(kMissing);
 		nub->release();
-		OSCompareAndSwap(1, 0, &gWaiting);
+		IOFree(w, sizeof *w);
 		return false;
 	}
 	thread_deallocate(t);

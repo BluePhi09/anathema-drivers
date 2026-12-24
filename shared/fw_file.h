@@ -42,8 +42,8 @@ bool anx_fw_need(const char *const *names, unsigned count);
 }
 #ifdef KERNEL
 class IOService;
-/* after a start() that failed: if anx_fw_need() found files missing, wait for them and register `nub` again. One card
- * per kext; true: somebody waits */
+/* after a start() that failed, on the same thread: if its anx_fw_need() found files missing, wait for them and register
+ * `nub` again. Each card waits for its own files only, whatever another one lacks; true: somebody waits */
 bool anxFwAwait(IOService *nub, const char *driver);
 #endif
 #endif

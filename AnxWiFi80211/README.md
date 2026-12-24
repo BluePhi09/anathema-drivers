@@ -71,7 +71,9 @@ OpenBSD's qwx(4)) to whichever driver is built. Its firmware (`amss.bin`, `m3.bi
 WCN6855's `regdb.bin`, 17 MB together) comes from linux-firmware through
 `tools/m27/drivers/wifi/fetch_firmware_ath11k.py` (pinned, hashes checked) and is embedded the same way; Qualcomm's
 licence and notices are put next to the stick. With `build.sh` directly, set `QWX_FW_DIR` to the directory that script
-filled (`QWX_CHIPS=wcn6855` leaves the other chip out).
+filled (`QWX_CHIPS=wcn6855` leaves the other chip out). The driver people get (`WIFI_FW=files`) has no
+Qualcomm part yet: with this front end System Settings doesn't join a network on the emulated card. `ANX_QUALCOMM=1` puts it in for
+tests. To ship it: that line in `build.sh`, `IOPCIMatch` in `Info.plist`, compat.json, and `"on"` in firmware.json.
 
 **The system disk needs** (separate pull requests): the m27aot fix that makes `_os_feature_enabled_impl` return a
 bool (without it airportd keeps Wi-Fi off), and the sandbox stand-in with per-process state (without it wifip2pd
@@ -96,8 +98,10 @@ is set (never the password).
 
 ## What was tested, and what was not
 
-Tested **only in QEMU, on emulated cards** (our own QEMU device model, not part of this repository and not in
-upstream QEMU). **No real card has run either driver yet.**
+**One real card**, an AX201 (Killer AX1650i, 8086:06f0) passed through to 27.3 in a VM on 2026-12-23: both drivers find the
+networks and join WPA2 on 2.4 and 5 GHz, this one from System Settings, at 12 to 15 Mbit/s (802.11a/g rates only so far).
+Everything else ran **only in QEMU, on emulated cards** (our own QEMU device model, not part of this repository and not in
+upstream QEMU), sleep and waking too.
 
 The first two entries are the AX200; then the integrated parts and the AX210 generation.
 

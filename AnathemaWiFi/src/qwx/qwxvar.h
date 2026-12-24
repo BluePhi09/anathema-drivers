@@ -1843,6 +1843,8 @@ struct qwx_softc {
 	int				sc_joined;	/* how far qwx_card_auth/assoc/run got: 0..3 */
 	struct qwx_node			sc_bss;		/* the one node: the AP we are with */
 	int				scan_subset;	/* scan only the channels in scan_chans */
+	uint8_t			scan_ie[16];	/* elements for the probe requests */
+	uint16_t		scan_ie_len;
 	int				scan_passive;
 	uint8_t				scan_chans[howmany(IEEE80211_CHAN_MAX + 1, NBBY)];
 
