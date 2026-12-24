@@ -764,8 +764,11 @@ void screen_start_pending(bool on)
     IOLockUnlock(screenLock);
 }
 
+static volatile bool screenWanted;     // WindowServer, or another program, has asked for the framebuffer
+bool screen_wanted(void) { return screenWanted; }
+
 // With screenLock held: waits until the start is over; is it? It ends by itself: once drawing is stopped, by its time limit.
-// Before that it waits for the Data volume, at most 30 s, and sets the resource manager up. The two limits here only back that up.
+// Before that it waits for the Data volume, at most 30 s once someone waits here, and sets the resource manager up. The two limits here only back that up.
 static bool screenWaitStart(uint64_t t0)
 {
     uint64_t deadline;
@@ -785,6 +788,7 @@ void screen_client_wait(void)
     if (!screenLock) return;
     uint64_t t0 = mk_now_ns();
     IOLockLock(screenLock);
+    screenWanted = true;
     bool waits = screenPending && !screenOpened, over = true;
     if (waits) {
         IOLockUnlock(screenLock);
