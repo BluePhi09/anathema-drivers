@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_rge.c,v 1.52 2026/12/10 08:57:53 kevlo Exp $	*/
+/*	$OpenBSD: if_rge.c,v 1.53 2026/12/16 00:50:15 kevlo Exp $	*/
 
 /*
  * Copyright (c) 2019, 2020, 2023-2026
@@ -23,7 +23,7 @@
  * from the shared paths (rge_exit_oob, rge_hw_init, rge_phy_config), as if_rge.c does.
  *  - rge_get_rx_fifo_empty_r26 / rge_get_rx_fifo_full_r26 (if_rge.c lines 1737-1758): the interface MTU is fixed
  *    at ETHERMTU here (no jumbo frames), so ifp->if_mtu became ETHERMTU. Otherwise unchanged.
- *  - rge_mac_config_ext_mcu, rge_mcu_get_bin_version, rge_mcu_set_version (lines 2776-2890): unchanged. The MAC
+ *  - rge_mac_config_mcu (for every chip), rge_mcu_get_bin_version, rge_mcu_set_version: unchanged. The MAC
  *    microcode tables come from rge_fw.h (fetch_firmware.py) through sc->rge_macp, as for the 8125.
  *  - rge_phy_config_mac_r26_1, rge_phy_config_mac_r26_2 (lines 3341-3761): unchanged.
  */
@@ -39,7 +39,7 @@
 /* if_rge.c's prototypes for what these call (defined in rge.cpp) and for the functions here */
 uint16_t	rge_get_rx_fifo_empty_r26(struct rge_softc *);
 uint16_t	rge_get_rx_fifo_full_r26(struct rge_softc *);
-void		rge_mac_config_ext_mcu(struct rge_softc *, enum rge_mac_type);
+void		rge_mac_config_mcu(struct rge_softc *, enum rge_mac_type);
 uint64_t	rge_mcu_get_bin_version(const struct rge_pair *, uint16_t);
 void		rge_mcu_set_version(struct rge_softc *, uint64_t);
 void		rge_phy_config_mac_r26_1(struct rge_softc *);
@@ -73,8 +73,18 @@ rge_get_rx_fifo_full_r26(struct rge_softc *sc)
 	return ((magic >> 4) & 0xffff);
 }
 
+uint16_t
+rge_get_rx_fifo_full_r25(struct rge_softc *sc)
+{
+	uint32_t magic;
+
+	magic = ETHERMTU < 9500 ? 14125 + ETHERMTU : 0x5ca;
+
+	return ((magic >> 4) & 0xffff);
+}
+
 void
-rge_mac_config_ext_mcu(struct rge_softc *sc, enum rge_mac_type type)
+rge_mac_config_mcu(struct rge_softc *sc, enum rge_mac_type type)
 {
 	const struct rge_pair *macp = sc->rge_macp;
 	uint64_t mcodever = 0;
@@ -95,10 +105,11 @@ rge_mac_config_ext_mcu(struct rge_softc *sc, enum rge_mac_type type)
 		/* Switch to page 0. */
 		rge_switch_mcu_ram_page(sc, 0);
 
-		if (type == MAC_R26_1) {
+		if (type == MAC_R25BP || type == MAC_R26_1) {
 			for (i = 0; i < sc->rge_nmac; i++)
 				rge_write_mac_ocp(sc, macp[i].reg, macp[i].val);
-		} else if (type == MAC_R26_2) {
+		} else if (type == MAC_R25 || type == MAC_R25B ||
+		    type == MAC_R26_2) {
 			for (i = 0; i < 256; i++)
 				rge_write_mac_ocp(sc, macp[i].reg, macp[i].val);
 			/* Switch to page 1. */
@@ -122,8 +133,45 @@ rge_mac_config_ext_mcu(struct rge_softc *sc, enum rge_mac_type type)
 		rge_mcu_set_version(sc, mcodever);
 	}
 
-	if (type == MAC_R26_1) {
-		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
+	rge_write_mac_ocp(sc, 0xfc26, 0x8000);
+
+	if (type == MAC_R25) {
+		rge_write_mac_ocp(sc, 0xfc2a, 0x0540);
+		rge_write_mac_ocp(sc, 0xfc2e, 0x0a06);
+		rge_write_mac_ocp(sc, 0xfc30, 0x0eb8);
+		rge_write_mac_ocp(sc, 0xfc32, 0x3a5c);
+		rge_write_mac_ocp(sc, 0xfc34, 0x10a8);
+		rge_write_mac_ocp(sc, 0xfc40, 0x0d54);
+		rge_write_mac_ocp(sc, 0xfc42, 0x0e24);
+		rge_write_mac_ocp(sc, 0xfc48, 0x307a);
+	} else if (type == MAC_R25B) {
+		rge_write_mac_ocp(sc, 0xfc28, 0x13e6);
+		rge_write_mac_ocp(sc, 0xfc2a, 0x0812);
+		rge_write_mac_ocp(sc, 0xfc2c, 0x248c);
+		rge_write_mac_ocp(sc, 0xfc2e, 0x12da);
+		rge_write_mac_ocp(sc, 0xfc30, 0x4a20);
+		rge_write_mac_ocp(sc, 0xfc32, 0x47a0);
+		rge_write_mac_ocp(sc, 0xfc3c, 0x21f6);
+		rge_write_mac_ocp(sc, 0xfc3e, 0x3e78);
+		rge_write_mac_ocp(sc, 0xfc40, 0x3ed8);
+		rge_write_mac_ocp(sc, 0xfc48, 0x1c7b);
+	} else if (type == MAC_R25BP) {
+		rge_write_mac_ocp(sc, 0xfc28, 0x413c);
+		rge_write_mac_ocp(sc, 0xfc2a, 0x438a);
+		rge_write_mac_ocp(sc, 0xfc2c, 0x143a);
+		rge_write_mac_ocp(sc, 0xfc2e, 0x3fc2);
+		rge_write_mac_ocp(sc, 0xfc30, 0x4058);
+		rge_write_mac_ocp(sc, 0xfc32, 0x22e4);
+		rge_write_mac_ocp(sc, 0xfc34, 0x0f10);
+		rge_write_mac_ocp(sc, 0xfc48, 0x007f);
+	} else if (type == MAC_R25D_1) {
+		rge_write_mac_ocp(sc, 0xfc28, 0x14a2);
+		rge_write_mac_ocp(sc, 0xfc2a, 0x2376);
+		rge_write_mac_ocp(sc, 0xfc48, 0x0003);
+	} else if (type == MAC_R25D_2) {
+		rge_write_mac_ocp(sc, 0xfc28, 0x2382);
+		rge_write_mac_ocp(sc, 0xfc48, 0x0001);
+	} else if (type == MAC_R26_1) {
 		rge_write_mac_ocp(sc, 0xfc28, 0x00fe);
 		rge_write_mac_ocp(sc, 0xfc2a, 0x4a14);
 		rge_write_mac_ocp(sc, 0xfc2c, 0x2360);
@@ -134,7 +182,6 @@ rge_mac_config_ext_mcu(struct rge_softc *sc, enum rge_mac_type type)
 		rge_write_mac_ocp(sc, 0xfc36, 0x234a);
 		rge_write_mac_ocp(sc, 0xfc48, 0x00ff);
 	} else if (type == MAC_R26_2) {
-		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
 		rge_write_mac_ocp(sc, 0xfc28, 0x00fe);
 		rge_write_mac_ocp(sc, 0xfc2a, 0x55de);
 		rge_write_mac_ocp(sc, 0xfc2c, 0x14a4);
@@ -144,7 +191,6 @@ rge_mac_config_ext_mcu(struct rge_softc *sc, enum rge_mac_type type)
 		rge_write_mac_ocp(sc, 0xfc3a, 0x234a);
 		rge_write_mac_ocp(sc, 0xfc48, 0x023f);
 	} else {
-		rge_write_mac_ocp(sc, 0xfc26, 0x8000);
 		rge_write_mac_ocp(sc, 0xfc28, 0x1520);
 		rge_write_mac_ocp(sc, 0xfc2a, 0x41e0);
 		rge_write_mac_ocp(sc, 0xfc2c, 0x508c);

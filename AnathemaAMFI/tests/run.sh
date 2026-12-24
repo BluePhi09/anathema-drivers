@@ -26,6 +26,12 @@ build "$T/tc" "$H/trustcache_test.c" "$H/../trustcache.c"
 python3 -I "$H/mkdevid.py" "$T/devid"
 build "$T/dv" "$H/devid_test.c" "$H/../devid.c" "$H/../trustcache.c"
 "$T/dv" "$T/devid"
+# the exec hook itself (policy.c) against a made-up kernel: a refusal must come with its fatal description
+mkdir "$T/sys" "$T/mach"
+printf '#include <stdint.h>\n#include <stddef.h>\ntypedef uint64_t user_addr_t;\ntypedef int kern_return_t;\ntypedef void *task_t;\n#define KERN_SUCCESS 0\n' >"$T/mach/mach_types.h"
+printf '#define SYSCTL_INT(p, n, name, ...) static int sysctl_##p##_##name\n#define SYSCTL_QUAD SYSCTL_INT\n#define SYSCTL_STRING SYSCTL_INT\n' >"$T/sys/sysctl.h"
+build "$T/po" -I"$T" -Wno-unused-parameter -Wno-unused-variable "$H/policy_test.c" "$H/../devid.c" "$H/../trustcache.c"
+"$T/po" "$T/devid"
 # the AMFI interface's answers (amfi_rules.c) against a made-up kernel
 build "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
 "$T/ar"

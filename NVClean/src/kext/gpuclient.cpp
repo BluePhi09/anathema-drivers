@@ -433,7 +433,7 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
                                    IOUserClient **handler)
 {
     if (type != AGPU_CLIENT_TYPE) return IOService::newUserClient(owningTask, securityID, type, properties, handler);
-    if (!up || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
+    if (!up || ended || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
     if (!pollInit()) return kIOReturnNoMemory;
     if (!clientsLock) {
@@ -456,6 +456,12 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
 bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
 {
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+    // Without this IOKit puts a read/write lock of its own around the calls (xnu IOUserClient.cpp, defaultLocking): shared for
+    // externalMethod, exclusive for IOConnectMapMemory64, its unmap and IOServiceClose. A map then waits for a thread that sleeps
+    // in SYNC_WAIT, and every later call waits behind the map, also the SYNC_SIGNAL that would end the sleep: r2test newtex hung
+    // for good, and any program that maps a buffer while the card works stood still until the work was done. The locks here are
+    // enough: clientMemoryForType takes the connection's, and teardown waits for the calls that are out.
+    setProperty("IOUserClientDefaultLocking", false);      // kIOUserClientDefaultLockingKey, not in MacKernelSDK
     task = owningTask;
     if (task) task_reference(task);
     lock = IOLockAlloc();

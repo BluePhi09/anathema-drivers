@@ -34,7 +34,33 @@ static void wr(void *c, uint32_t r, uint32_t v) {
 }
 static void dl(void *, uint32_t) {}
 
+/* a PCI function's configuration space: in D3 at first, and with its header lost on the way out if `forgets` */
+struct FakePCI { uint32_t cfg[64] = {}; bool forgets = false; int writes = 0; };
+static void checkWake() {
+    auto rd = [](void *c, int r) { return ((FakePCI *)c)->cfg[r / 4]; };
+    auto wr = [](void *c, int r, uint32_t v) {
+        FakePCI *f = (FakePCI *)c;
+        f->writes++;
+        if (r == 0x84 && (f->cfg[r / 4] & 3) && !(v & 3) && f->forgets) f->cfg[1] = f->cfg[4] = f->cfg[5] = 0;
+        f->cfg[r / 4] = v;
+    };
+    auto wait = [](void *, uint32_t) {};
+    for (bool forgets : {false, true}) {
+        FakePCI f;
+        f.forgets = forgets;
+        f.cfg[1] = 0x00100006; f.cfg[4] = 0x1114d004; f.cfg[5] = 0x60; f.cfg[0x84 / 4] = 0x8103;
+        assert(lpss_wake(rd, wr, wait, &f, 0x80) == 1);
+        assert(!(f.cfg[0x84 / 4] & 0x8103));                       // awake, no PME, its status not cleared by accident
+        assert((f.cfg[1] & 0xffff) == 6 && f.cfg[4] == 0x1114d004 && f.cfg[5] == 0x60);
+        f.writes = 0;
+        assert(lpss_wake(rd, wr, wait, &f, 0x80) == 0 && !f.writes);   // awake already: left alone
+    }
+    FakePCI none;
+    assert(lpss_wake(rd, wr, wait, &none, 0) == 0 && !none.writes);
+}
+
 int main() {
+    checkWake();
     Fake f;
     DWBus b = {rd, wr, dl, &f};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);
@@ -122,5 +148,20 @@ int main() {
     const uint8_t vendor[] = {0x8e, 19, 0, 2, 0, 1, 0, 0, 0, 1, 7, 0,
                               0x80, 0x1a, 0x06, 0, 0x15, 0, 0xaa, 'I', '2', 0, 0x79, 0};
     assert(crs_i2c_address(vendor, sizeof(vendor)) == 0x15);
+    // a mouse, a precision touchpad, its configuration and a vendor collection: the two in the middle are left out
+    uint8_t pad[] = {0x05,0x01,0x09,0x02,0xa1,0x01,0x85,0x01,0x09,0x01,0xa1,0x00,0x05,0x09,0x81,0x02,0xc0,0xc0,
+                     0x05,0x0d,0x09,0x05,0xa1,0x01,0x85,0x04,0x09,0x22,0xa1,0x02,0x81,0x02,0xc0,0xc0,
+                     0x05,0x0d,0x09,0x0e,0xa1,0x01,0x85,0x03,0xb1,0x02,0xc0,
+                     0x06,0x00,0xff,0x09,0x01,0xa1,0x01,0x85,0x0d,0xb1,0x02,0xc0};
+    assert(hid_mouse_only(pad, sizeof(pad)) == 34);          // 30 kept, and the usage page item of each left out one
+    assert(pad[22] == 0x06 && pad[23] == 0x00 && pad[24] == 0xff);
+    // touchpad first: the report size and logical minimum it declares still reach the mouse collection after it
+    uint8_t first[] = {0x05,0x0d,0x09,0x05,0xa1,0x01,0x85,0x04,0x15,0x00,0x75,0x08,0x81,0x02,0xc0,
+                       0x05,0x01,0x09,0x02,0xa1,0x01,0x81,0x02,0xc0};
+    const uint8_t after[] = {0x05,0x0d,0x15,0x00,0x75,0x08, 0x05,0x01,0x09,0x02,0xa1,0x01,0x81,0x02,0xc0};
+    assert(hid_mouse_only(first, sizeof(first)) == sizeof(after) && !memcmp(first, after, sizeof(after)));
+    // without a mouse collection the descriptor stays as it is
+    uint8_t only[] = {0x05,0x0d,0x09,0x05,0xa1,0x01,0xc0};
+    assert(hid_mouse_only(only, sizeof(only)) == sizeof(only));
     puts("i2chid: ok");
 }

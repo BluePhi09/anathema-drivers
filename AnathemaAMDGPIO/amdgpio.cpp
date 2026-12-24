@@ -36,6 +36,9 @@
  *   mask is the pin's interrupt mask bit alone, so an edge that comes
  *   meanwhile is latched and not lost; amdgpio_intr_disable clears the enable
  *   bit too and is used for unhandled pins, as in OpenBSD.
+ * - The controller's own interrupt is taken when the first client asks for a
+ *   pin, not at start: AMD desktops have this controller too, without a
+ *   client, and there the driver leaves pins and interrupt alone.
  * - A pin whose handler is masked is left alone in the interrupt routine
  *   instead of being called.
  * - Read and write of pins (acpi_gpio read_pin, write_pin) are not ported:
@@ -62,6 +65,9 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	const OSSymbol *sc_name;
 	int sc_npins;
 	bool sc_asleep;
+	bool sc_established;		/* the controller's own interrupt is taken */
+	uint32_t sc_count;		/* interrupts so far */
+	uint32_t sc_pin_count[kMaxPins];
 	uint32_t sc_flags[kMaxPins];	/* GpioInt flags of each pin's handler */
 	uint32_t sc_pin_cfg[kMaxPins];	/* saved over a sleep */
 	struct amdgpio_regs sc_regs;
@@ -123,10 +129,17 @@ class AnathemaAMDGPIO : public IOInterruptController {
 
 	void amdgpio_save();
 	void amdgpio_restore();
+	void report();
 
 public:
 	bool start(IOService *provider) override;
 	IOReturn setPowerState(unsigned long state, IOService *) override;
+	bool
+	serializeProperties(OSSerialize *s) const override
+	{
+		const_cast<AnathemaAMDGPIO *>(this)->report();
+		return IOInterruptController::serializeProperties(s);
+	}
 
 	IOReturn registerInterrupt(IOService *nub, int source, void *target,
 	    IOInterruptHandler handler, void *refCon) override;
@@ -201,19 +214,10 @@ AnathemaAMDGPIO::start(IOService *provider)
 	if (!sc_name)
 		return false;
 
-	if (provider->registerInterrupt(0, this,
-	    getInterruptHandlerAddress(), nullptr) != kIOReturnSuccess) {
-		IOLog("AnathemaAMDGPIO: %s: can't establish interrupt\n",
-		    provider->getName());
-		return false;
-	}
 	if (getPlatform()->registerInterruptController(
-	    const_cast<OSSymbol *>(sc_name), this) != kIOReturnSuccess) {
-		provider->unregisterInterrupt(0);
+	    const_cast<OSSymbol *>(sc_name), this) != kIOReturnSuccess)
 		return false;
-	}
 	setProperty("InterruptControllerName", const_cast<OSSymbol *>(sc_name));
-	provider->enableInterrupt(0);
 
 	static IOPMPowerState states[2] = {
 		{kIOPMPowerStateVersion1, 0, 0, 0},
@@ -278,6 +282,17 @@ AnathemaAMDGPIO::registerInterrupt(IOService *nub, int source, void *target,
 
 	if (pin < 0)
 		return kIOReturnBadArgument;
+	if (!sc_established) {
+		IOReturn e = getProvider()->registerInterrupt(0, this,
+		    getInterruptHandlerAddress(), nullptr);
+		if (e != kIOReturnSuccess) {
+			IOLog("AnathemaAMDGPIO: %s: can't establish interrupt: "
+			    "0x%x\n", getProvider()->getName(), e);
+			return e;
+		}
+		sc_established = true;
+		getProvider()->enableInterrupt(0);
+	}
 	sc_flags[pin] = flags;
 	IOReturn r = IOInterruptController::registerInterrupt(nub, source,
 	    target, handler, refCon);
@@ -347,6 +362,7 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 	if (!(reg & AMDGPIO_CONF_INT_STS))
 		return 0;
 
+	sc_pin_count[pin]++;
 	if (vector->interruptRegistered) {
 		if (!(reg & AMDGPIO_CONF_INT_MASK))
 			return 0;	/* masked: enableVector brings it back */
@@ -392,6 +408,30 @@ AnathemaAMDGPIO::getInterruptHandlerAddress(void)
 IOReturn
 AnathemaAMDGPIO::handleInterrupt(void *, IOService *, int)
 {
+	sc_count++;
 	amdgpio_intr(&sc_regs, sc_npins, pin_intr_cb, this);
 	return kIOReturnSuccess;
+}
+
+/* "AnathemaAMDGPIO state": what a report needs when a touchpad stays dead */
+void
+AnathemaAMDGPIO::report()
+{
+	char s[400];
+	size_t n;
+
+	n = snprintf(s, sizeof(s), "%s, %u interrupts",
+	    sc_established ? "in use" : "no client, left alone",
+	    (unsigned)sc_count);
+	for (int pin = 0; sc_base && vectors && pin < sc_npins && n < sizeof(s) - 80; pin++) {
+		if (pin == AMDGPIO_NO_PIN ||
+		    (!vectors[pin].interruptRegistered && !sc_pin_count[pin]))
+			continue;
+		n += snprintf(s + n, sizeof(s) - n,
+		    "; pin %d%s: %u interrupts, register 0x%08x", pin,
+		    vectors[pin].interruptRegistered ? "" : " (no client)",
+		    (unsigned)sc_pin_count[pin],
+		    sc_asleep ? 0 : (unsigned)read4(pin * 4));
+	}
+	setProperty("AnathemaAMDGPIO state", s);
 }

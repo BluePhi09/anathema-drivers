@@ -49,8 +49,18 @@ struct ScanPipe {
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
 };
 
+// Calls about twins come from the GPU's connections, which know nothing of the framebuffer's life: they hold pipeLock from
+// looking at these two to the end, and scan_destroy takes thePipe away under it. Made once and kept.
+static IOLock *pipeLock;
+static bool pipeLockMade(void)
+{
+    if (pipeLock) return true;
+    IOLock *l = IOLockAlloc();
+    if (l && !__sync_bool_compare_and_swap(&pipeLock, (IOLock *)nullptr, l)) IOLockFree(l);
+    return pipeLock != nullptr;
+}
 static ScanPipe *thePipe;                               // one display
-static const void *theServer;
+static task_t theServer;                                // referenced: no later task has its address
 
 static void drop(ScanFrame *f)
 {
@@ -234,7 +244,12 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
     p->pitch = pitch;
     p->saidAt = mk_now_ns();
     p->lock = IOLockAlloc();
-    if (p->lock && mk_thread_start(worker, p) == 0) return thePipe = p;
+    if (p->lock && pipeLockMade() && mk_thread_start(worker, p) == 0) {
+        IOLockLock(pipeLock);
+        thePipe = p;
+        IOLockUnlock(pipeLock);
+        return p;
+    }
     if (p->lock) IOLockFree(p->lock);
     IOFree(p, sizeof(ScanPipe));
     return nullptr;
@@ -243,7 +258,9 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
 void scan_destroy(ScanPipe *p)
 {
     if (!p) return;
+    IOLockLock(pipeLock);
     thePipe = nullptr;
+    IOLockUnlock(pipeLock);
     scan_events(p, nullptr, nullptr);
     scan_release(p);
     IOLockLock(p->lock);
@@ -327,13 +344,22 @@ IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg)
     return kIOReturnSuccess;
 }
 
-void scan_server(const void *task) { theServer = task; }
+void scan_server(const void *server)
+{
+    task_t task = (task_t)const_cast<void *>(server);
+    if (!pipeLockMade()) return;
+    task_reference(task);
+    IOLockLock(pipeLock);
+    task_t old = theServer;
+    theServer = task;
+    IOLockUnlock(pipeLock);
+    if (old) task_deallocate(old);
+}
 
-IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch,
-                   uint64_t *state)
+static IOReturn twinLocked(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size,
+                           uint32_t pitch, uint64_t *state)
 {
     ScanPipe *p = thePipe;
-    *state = 0;
     if (!task || task != theServer) return kIOReturnNotPrivileged;
     if (!p) return kIOReturnSuccess;
     const uint64_t now = mk_now_ns();
@@ -353,12 +379,28 @@ IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *
     return kIOReturnSuccess;
 }
 
+IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch,
+                   uint64_t *state)
+{
+    *state = 0;
+    if (!pipeLock) return kIOReturnNotPrivileged;       // no server known either
+    IOLockLock(pipeLock);
+    const IOReturn rc = twinLocked(task, sid, op, from, va, size, pitch, state);
+    IOLockUnlock(pipeLock);
+    return rc;
+}
+
 void scan_twin_gone(const void *task)
 {
+    if (!pipeLock) return;
+    IOLockLock(pipeLock);
     ScanPipe *p = thePipe;
-    if (!p || !task || task != theServer) return;
-    IOLockLock(p->lock);
-    CardCopy *card = p->card;
-    IOLockUnlock(p->lock);
+    CardCopy *card = nullptr;
+    if (p && task && task == theServer) {
+        IOLockLock(p->lock);
+        card = p->card;
+        IOLockUnlock(p->lock);
+    }
     if (card) card_twin_clear(card, task, 0);
+    IOLockUnlock(pipeLock);
 }

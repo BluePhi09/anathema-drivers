@@ -88,6 +88,22 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
     return 0;
 }
 
+/* Intel's LPSS functions can come out of the firmware asleep (D3hot), where every register reads as ones; an HP laptop
+ * with Raptor Lake does (found by Knaphixis). IOPCIDevice::enablePCIPowerManagement only says how the device is to sleep
+ * and never writes the power state, so this does. Leaving D3 may reset the header (No_Soft_Reset clear), so the BARs and
+ * the command register are saved and put back. pm: the power management capability. 1 if it slept. */
+static inline int lpss_wake(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void (*wait)(void *, uint32_t us),
+                            void *ctx, int pm) {
+    uint32_t csr, head[16];
+    if (!pm || (csr = rd(ctx, pm + 4)) == 0xffffffff || !(csr & 3)) return 0;
+    for (int i = 1; i < 16; i++) head[i] = rd(ctx, i * 4);
+    wr(ctx, pm + 4, csr & 0x00001e00);          /* D0, without PME_En and the write-1-to-clear PME status */
+    wait(ctx, 20000);
+    for (int i = 15; i > 1; i--) if (i != 2 && rd(ctx, i * 4) != head[i]) wr(ctx, i * 4, head[i]);
+    wr(ctx, 4, head[1] & 0xffff);               /* the command last, once the BARs are back; the status half stays */
+    return 1;
+}
+
 struct I2CHIDDescriptor {
     uint16_t report_desc_length, report_desc_register, input_register, max_input_length;
     uint16_t output_register, command_register, data_register, vendor, product, version;
@@ -166,6 +182,52 @@ static inline uint32_t crs_i2c_speed(const uint8_t *crs, size_t len) {
         i += size;
     }
     return 0;
+}
+
+/* A precision touchpad stays in its mouse mode, but its descriptor also declares the touchpad
+ * (digitizer) collections; macOS then expects digitizer reports and logs a line for every mouse
+ * report, hundreds a second. Leave those collections out when the device has a mouse collection.
+ * Returns the new length (the descriptor is filtered in place). */
+static inline size_t hid_mouse_only(uint8_t *d, size_t n) {
+    struct Part { size_t from, to; bool mouse, pad; } part[16];
+    unsigned parts = 0, depth = 0, page = 0, usage = 0;
+    size_t from = 0;
+    bool mouse = false, pad = false;
+    for (size_t i = 0; i < n;) {
+        const uint8_t b = d[i];
+        const size_t size = b == 0xfe ? (i + 1 < n ? d[i + 1] + 2 : 0) : ((b & 3) == 3 ? 4 : (b & 3));
+        if (i + 1 + size > n) return n;
+        unsigned v = 0;
+        for (size_t k = 0; k < size && k < 4; k++) v |= (unsigned)d[i + 1 + k] << (8 * k);
+        if ((b & 0xfc) == 0x04) page = v;                   // usage page
+        else if ((b & 0xfc) == 0x08) usage = v;             // usage
+        else if ((b & 0xfc) == 0xa0) {                      // collection
+            if (!depth++) { mouse = page == 1 && usage == 2; pad = page == 0x0d && (usage == 0x05 || usage == 0x0e); }
+        } else if ((b & 0xfc) == 0xc0) {                    // end collection
+            if (!depth) return n;
+            if (!--depth) {
+                if (parts == 16) return n;
+                part[parts++] = {from, i + 1 + size, mouse, pad};
+                from = i + 1 + size;
+            }
+        }
+        i += 1 + size;
+    }
+    bool haveMouse = false;
+    for (unsigned p = 0; p < parts; p++) haveMouse |= part[p].mouse;
+    if (!haveMouse || depth || from != n) return n;
+    size_t out = 0;
+    for (unsigned p = 0; p < parts; p++) {
+        for (size_t i = part[p].from; i < part[p].to;) {
+            const uint8_t b = d[i];
+            const size_t size = b == 0xfe ? (size_t)d[i + 1] + 2 : ((b & 3) == 3 ? 4 : (b & 3));
+            /* global items carry over into the collections that follow, so a dropped one keeps those (not its report id) */
+            const bool keep = !part[p].pad || ((b & 0x0c) == 0x04 && (b & 0xfc) != 0x84 && b != 0xfe);
+            for (size_t k = 0; k <= size; k++, i++)
+                if (keep) d[out++] = d[i];
+        }
+    }
+    return out;
 }
 
 /* GpioInt flags, as the descriptor has them: bit 0 edge (else level), bits 2:1 active high, low, both */

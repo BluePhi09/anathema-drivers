@@ -191,6 +191,7 @@ public:
     UInt32 bootLapic, nextMessagedVector;
     UInt32 overrideGSI[16];
     uint8_t overrideFlags[16];
+    uint16_t overridden;          // which of the 16 have an entry in the MADT
     OSDictionary *tables;
     IOInterruptController *dispatch[kAnVectors];
 
@@ -241,6 +242,7 @@ private:
     void     startCPUs();
     void     publishNamespace();
     IOReturn resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector);
+    IOReturn routePCIInterrupt(void *bus, UInt32 device, UInt32 pin, UInt32 *vector);
 };
 
 // The PCI I/O port space, as AnathemaPCIRoot::ioDeviceMemory gives it to IOPCIFamily (see pci.cpp).

@@ -164,9 +164,10 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
- * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for a refusal, and
- * only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps the signature dies on its first changed page
- * (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies). It refuses
+ * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for a refusal (this
+ * one and the platform-only refusal below), and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps
+ * the signature dies on its first changed page (anx_devid_attach above adds Developer ID / App Store bits and the
+ * category for code it verifies). It refuses
  * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
  * profile allows (EPERM and a fatal description, so the exec fails: with the error alone xnu ran it on as unsigned
  * code; anx_devid_refuse=0 lets it run unverified instead).
@@ -188,7 +189,7 @@ SYSCTL_QUAD(_kern, OID_AUTO, anx_tc_sig_odd, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_t
  * of Apple's roots, the chain is Developer ID (0x20) or Mac App Store (0x40), the CodeDirectory's team id is the leaf's OU
  * and the entitlements are ones such code holds without a provisioning profile, or that its bundle's profile allows
  * (anx_devid_profile below; then also CS_ENTITLEMENTS_VALIDATED | CS_KILL), the signature gets what AMFI gives it on
- * a Mac: CS_SIGNED (so csops answers its team id, identity and, with #415's gate, its entitlements), the entitlement
+ * a Mac: CS_SIGNED (so csops answers its team id and identity), the entitlement
  * bits (CS_KILL, CS_RESTRICT), validation category 6 or 4 (kept by the loader's setter) and, for the App Store, signer
  * type 6. Everything else stays exactly as before: no CS_SIGNED, category NONE, no team id from csops. Only adds bits.
  * The roots are Apple's public ones, fetched and pinned by SHA-256 at build time (build.sh, roots_data.c); a build
@@ -364,6 +365,58 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
     return EPERM;
 }
 
+/* Platform-only entitlements on code that is not platform code (devid.c, anx_ents_platform_check): the exec is refused, as
+ * AMFI on a Mac kills a program claiming restricted entitlements its signature does not allow (spec 13, 3.1). Every
+ * signature that is not in the trust cache is judged, whatever kind it is (ad hoc, linker-signed, self-signed, Developer
+ * ID or App Store): only Apple's own code may hold these, and here that is the trust cache. Only while the mark is on
+ * (anx_rules_platform_mark: anx_tc_platform not off and a list whose checksum held): without it no program is platform
+ * and Apple's own daemons, which hold these keys, would be refused too. THIS TIGHTENS A CHECK: such a program used to run
+ * and hold what it declared. It replaces #415's first form, which let it run and hid every entitlement from it through
+ * csops, sandbox entitlement included. anx_ent_refuse=0 logs instead of refusing. */
+extern int anx_rules_platform_mark;
+static int anx_ent_refuse = 1;
+static uint64_t anx_ent_refused;
+SYSCTL_INT(_kern, OID_AUTO, anx_ent_refuse, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refuse, 0, "refuse non-platform code claiming platform-only entitlements, boot argument anx_ent_refuse");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_ent_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refused, "execs refused for platform-only entitlements");
+
+/* The refusal stops the exec with a fatal description, as #269's Developer ID refusal does (anx_fatal above; devid.h
+ * anx_devid_exec_verdict says why the error alone would let it run on as unsigned code). */
+static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char **fatal_desc, size_t *fatal_desc_len) {
+    static int said;
+    const uint8_t *sb = csblob_get_addr(blob);
+    unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
+    char key[64] = "", *path;
+    const char *id;
+    void *w;
+    int v, len = ANX_PATH_MAX;
+    if (!anx_rules_platform_mark || !anx_devid_has_ents(sb, n)) return 0;
+    /* no memory to read them: code that declares entitlements does not run with ones nobody judged */
+    v = (w = IOMallocData(wn)) ? anx_ents_platform_check(sb, n, w, key) : -1;
+    if (w) IOFreeData(w, wn);
+    if (v == ANX_DV_OK) return 0;
+    __atomic_fetch_add(&anx_ent_refused, 1, __ATOMIC_RELAXED);
+    if (said < 64) {
+        said++;
+        id = csblob_get_identity(blob);
+        path = IOMallocData(ANX_PATH_MAX);
+        if (path && (!vp || vn_getpath(vp, path, &len))) path[0] = 0;
+        printf("AnathemaAMFI: %s (%s): not platform code, %s%s: %s\n", id ? id : "(no identifier)",
+               path && path[0] ? path : "?", v < 0 ? "no memory to read its entitlements" :
+               v == ANX_DV_ENT_PLATFORM ? "claims the platform-only entitlement " : anx_devid_reason(v),
+               v == ANX_DV_ENT_PLATFORM ? key : "", anx_ent_refuse ? "EXEC REFUSED" : "would be refused (anx_ent_refuse=0)");
+        if (path) IOFreeData(path, ANX_PATH_MAX);
+    }
+    if (!anx_ent_refuse) return 0;
+    {
+        char why[ANX_REFUSAL_MAX];
+        anx_refusal_text(why, sizeof why, csblob_get_identity(blob), v < 0 ? "no memory to read its entitlements" :
+                         v == ANX_DV_ENT_PLATFORM ? "not platform code, claims the platform-only entitlement " :
+                         anx_devid_reason(v), v == ANX_DV_ENT_PLATFORM ? key : "");
+        anx_fatal(fatal_desc, fatal_desc_len, why);
+    }
+    return v < 0 ? ENOMEM : EPERM;
+}
+
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
                                      unsigned int *signer_type, int flags, unsigned int platform, char **fatal_desc,
                                      size_t *fatal_desc_len) {
@@ -384,8 +437,10 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     }
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
-    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f))
-        return anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
+    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
+        int e = anx_platform_keys_attach((struct vnode *)vp, blob, fatal_desc, fatal_desc_len);
+        return e ? e : anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
+    }
     *cs_flags = f;
     __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);
     if (said < 16) {
@@ -461,6 +516,18 @@ int anx_amfi_register(void) {
             printf("AnathemaAMFI: Developer ID / App Store check %s, %d Apple roots (anx_devid=0 turns it off)\n",
                    anx_devid ? "on" : "off", anx_roots.count);
     }
+    {
+        int v = 1;
+        PE_parse_boot_argn("anx_ent_refuse", &v, sizeof v);
+        anx_ent_refuse = v != 0;
+        if (anx_rules_platform_mark)
+            printf("AnathemaAMFI: code outside the trust cache claiming platform-only entitlements is %s (anx_ent_refuse)\n",
+                   anx_ent_refuse ? "refused at exec" : "only logged");
+        else
+            printf("AnathemaAMFI: no platform mark: platform-only entitlements are not checked at exec\n");
+    }
+    sysctl_register_oid(&sysctl__kern_anx_ent_refuse);
+    sysctl_register_oid(&sysctl__kern_anx_ent_refused);
     sysctl_register_oid(&sysctl__kern_anx_devid);
     sysctl_register_oid(&sysctl__kern_anx_devid_verified);
     sysctl_register_oid(&sysctl__kern_anx_devid_refused);
