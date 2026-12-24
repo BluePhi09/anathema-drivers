@@ -463,7 +463,7 @@ static struct anx_policy_conf anx_conf = { "AMFI", "Anathema dyld policy and tru
 static unsigned int anx_handle;
 
 /* mac_policy_register sleeps while any thread is inside a hook of an already loaded policy, so it runs on its
- * own thread: driver matching never waits on it. Programs started before it returns get the old deny-all. */
+ * own thread: driver matching never waits on it. launchd does, in xcp3 (quarantine.c, anx_qtn_done). */
 extern kern_return_t kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out);
 extern void thread_deallocate(thread_t t);
 

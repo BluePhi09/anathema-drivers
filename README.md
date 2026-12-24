@@ -155,7 +155,8 @@ ordinary app cannot load its own frameworks.
   the old deny-all answer back (-1 is the policy above).
 - `70-stick-portable.sh` builds and links it when our kexts are built; `M27_AMFI_POLICY=0` leaves it out.
 - `quarantine.c` also registers the "Quarantine" policy (no Quarantine kext runs here), before xcp3's stand-in of
-  that name, which then gets EEXIST. It answers one call, 182: the audit token of the process with the pid and
+  that name, which then gets EEXIST: xcp3 holds launchd back until the kext says that it has registered (30 s at most,
+  boot argument `anx_qtn_wait=SECONDS`, 0 = no waiting). The log then has `launchd may start: policies are in`. It answers one call, 182: the audit token of the process with the pid and
   pidversion asked for, which `responsibility_*` in libquarantine use for the process responsible for another.
   xcp3's stand-in answered 0 without writing it, and tccd read uninitialised memory as that token
   (`PID[1918988898]`) and failed every request. Calls 4, 5 and 6 are EINVAL; the rest return 0 and write nothing. **This
