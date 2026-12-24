@@ -72,6 +72,15 @@ the linker, as Venus and lavapipe are.
 **The same for hasvk (Haswell), later:** another Mesa commit (`6ba18dfd`) and series; `-Dvulkan-drivers=intel_hasvk`; no Rust, no bindgen or cbindgen, the same `mesa_clc` and `vtn_bindgen2`, built from the same tree;
 the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its own by-hand list in `package.py` (`include/drm-uapi/dma-buf.h` is GPL-2.0 WITH Linux-syscall-note, which is allowed).
 
+**Repeatable:** on 23 December two builds from nothing, on two PCs (CachyOS and Arch, neither of them Debian) in folders of different names, gave the same bytes:
+
+    1c9f4b620a48fffb6fe6af4a25228c0f4e3a659f799217b6de28d9ab54ed0891  anathema-nvk-macos-x86_64.tar.gz
+    1b08781fc5208abd7e3f70c43976c38fc22055d77bb5e154bce01fe15c2853dd  libvulkan_nouveau.dylib
+    a1a04847dad8cfaf8924ffb63ed22a290ef63bf223bf14aea2b4fe2ece9435b7  nvkprobe
+    9e2e064e246a4d69a5ef58d24f35fcf6127feafa3f056ade9048a41eb1b31438  nvkwork
+
+**On a card, 23 December:** this library on an RTX 3050 Ti Mobile passed through to a 26C62 VM (the smallest macOS that has Metal, nothing on a screen), against the hand-made build before it, one start each: the same results
+in every suite: `nvkwork` 58 of 58 in eleven parts, `r2test` 56, `rttest` 45, `mtltest` 39, and all 1,755 values of `mtlref`.
 
 **Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
 
