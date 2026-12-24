@@ -405,6 +405,34 @@ static void test_user_limits(void) {
     assert(anx_users_total <= before + sizeof(struct anx_prof) + ANX_PROFILE_MAX);
 }
 
+/* cfprefsd asks whether an app may use a settings domain outside its container (the approval form of call 2: 0xa8 bytes);
+ * "no" sends it to the container. The profile's answer for these questions about a program with a container, in report mode
+ * too, and for no other */
+static int asks(struct proc *asker, struct proc *t, const char *op, const char *dom) {
+    uint64_t ans = 7, len = 128, r[ANX_CALL2_REQ_LEN / 8] = { (uintptr_t)&ans, (uint64_t)t->pid, (uintptr_t)op, ANX_F_GLOBAL_NAME, (uintptr_t)dom, ANX_CALL2_APPROVAL | 1 };
+    r[ANX_CALL2_LEN_PTR_WORD] = (uintptr_t)&len;
+    assert(!call(asker, 2, r) && ans <= 1 && !len); /* never a category */
+    return ans != 0;
+}
+static void test_settings_place(void) {
+    struct proc *d = mkproc("cfprefsd", 501), *box = mkproc("boxed", 501), *none = mkproc("nobox", 501), *may = mkproc("may", 501);
+    static const char *const ops[] = { "user-preference-read", "managed-preference-read", "user-preference-write" };
+    /* a profile that refuses everything, and one that allows it */
+    mkprof(1, ANX_F_PATH, "/x", 0, 5, 5);
+    for (int op = 0; op < ANX_SB_OPS; op++) w16(ANX_SB_HDR + 2 * op, 0);
+    assert(!apply(box, "/Users/a/Library/Containers/com.ex.boxed/Data") && !apply(none, 0));
+    mkprof(1, ANX_F_PATH, "/x", 0, 0, 0);
+    assert(!apply(may, "/Users/a/Library/Containers/com.ex.may/Data"));
+    for (int i = 0; i < 3; i++) {
+        assert(asks(d, box, ops[i], "com.ex.boxed"));   /* its own: into the container */
+        assert(!asks(d, may, ops[i], "com.ex.shared")); /* allowed: stays where everybody's is */
+        assert(!asks(d, none, ops[i], "com.ex.boxed")); /* no container to go to: as before */
+        assert(!asks(d, d, ops[i], "com.ex.boxed"));    /* no sandbox at all */
+    }
+    assert(!asks(d, box, "file-read-data", "com.ex.boxed") && !asks(d, box, "mach-lookup", "com.ex.boxed")); /* reported only */
+    exits(d), exits(box), exits(none), exits(may);
+}
+
 static void test_missing_files(void) {
     struct proc *p = mkproc("issuer", 501), *c = mkproc("holder2", 501);
     struct vnode *closed = vfind("/etc/closed", 11), *f;
@@ -705,6 +733,7 @@ int main(void) {
     test_reinit_during_load();
     test_missing_files();
     test_user_limits();
+    test_settings_place();
     test_binding();
     test_temp_files();
     test_fork();

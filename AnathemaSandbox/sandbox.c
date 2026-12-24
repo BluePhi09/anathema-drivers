@@ -669,9 +669,9 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
 }
 
 /* asks f (process p's profile) question q about subject subj; who is p's name. The errno to return: 0 unless
- * enforcing. */
-static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
-                      const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
+ * enforcing (enf: 1 yes, -1 as p is set). */
+static int anx_decide_as(int enf, struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
+                         const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
     struct anx_cx cx = { .p = p, .ctr = c, .path = q->path, .plen = q->plen, .vp = vp, .parent = parent, .name = q->name,
                          .nlen = q->nlen, .name_id = q->name_id, .iclass = iclass };
     struct anx_sbr r;
@@ -686,9 +686,13 @@ static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const
     int d = anx_sb_check(0, &f->sbp, q, &r);
     anx_ws_end(&ws);
     if (!d) return 0;
-    int enf = anx_enforcing(who);
+    if (enf < 0) enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
     return enf ? r.err : 0;
+}
+static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
+                      const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
+    return anx_decide_as(-1, p, who, f, c, q, subj, asker, vp, parent, iclass);
 }
 
 /* vp's path, and "/name" after it when name is given; its length, or -1 */
@@ -1334,7 +1338,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
         uint64_t rv = (uint64_t)le;
         if (enf) e = copyout(&rv, a[0], 8);
     } else if (!e) {
-        int d = anx_decide(t, who, f, c, &q, subj, asker, vp, 0, 0);
+        int d = anx_decide_as(c && anx_settings_op(op) ? 1 : -1, t, who, f, c, &q, subj, asker, vp, 0, 0);
         uint64_t one = 1;
         if (d) e = copyout(&one, a[0], 8);
     }
@@ -1927,6 +1931,8 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
             uint64_t r[ANX_CALL2_REQ_LEN / 8];
             e = copyin(arg, r, sizeof r);
             if (!e) e = anx_call2_approval_unrestricted(r, copyout);
+            /* the same form carries the question where an app's settings are: that one is for its profile */
+            if (!e && anx_eval_on && anx_settings_op(op)) return anx_check_op(a, op);
             anx_sys_note(2, anx_log_key(op, 0, 0, 1), "approval_query", args, e,
                          e ? "copy error" : "0, not restricted, no category (no profile)");
             return e;

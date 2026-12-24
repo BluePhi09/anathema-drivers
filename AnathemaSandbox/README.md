@@ -57,6 +57,13 @@ where it is enforced, everything is allowed where nothing is. `mds` checks Unix 
 27.3 closes to programs without Full Disk Access or the user's permission (Mail, Messages, Safari, Desktop, Documents, ...).
 The kext does not know what the user allowed in System Settings. It does not stop such a program from opening those files either.
 
+## Where an app's settings are
+
+`cfprefsd` asks about every app whether it may use a settings domain outside its container (`user-preference-read`,
+`managed-preference-read`, `user-preference-write`, in call 2's approval form). "No" is no refusal there: cfprefsd then uses the
+plist in the app's container. So a program with a container gets its profile's answer to these three in report mode too.
+Before, all apps' settings went to `~/Library/Preferences`, as nothing asked the profile.
+
 ## Built-in and platform profiles
 
 Apple's built-in profiles and its platform profile are compiled blobs inside Apple's Sandbox.kext (spec/14 §4). They

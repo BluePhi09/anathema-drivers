@@ -124,6 +124,20 @@ static inline int anx_self_checker(const char *who) {
     return 0;
 }
 
+/* user-preference-read, managed-preference-read, user-preference-write: the answer is no refusal but says WHERE an app's
+ * settings are. cfprefsd asks about the app, in the approval form of call 2, and where the profile says no it uses the plist
+ * in the app's container instead of ~/Library/Preferences. A program with a container gets its profile's answer in
+ * report mode too. */
+static inline int anx_settings_op(const char *op) {
+    static const char *const names[] = { "user-preference-read", "managed-preference-read", "user-preference-write" };
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+        const char *a = names[i], *b = op;
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+
 /* ansb_enforce_proc: is `who` one of the names in a comma list (an empty name matches nobody) */
 static inline int anx_in_names(const char *list, const char *who) {
     while (*list) {
