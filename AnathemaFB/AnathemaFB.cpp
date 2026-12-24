@@ -21,6 +21,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
+#include "refresh_pace.h"
 #include "probe_policy.h"
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 
@@ -60,6 +61,8 @@ class AnathemaFB : public IOFramebuffer {
 	// only sees guest memory that is transferred, so the frame goes to the host on this timer
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
+	FBRefreshPace pace;
+	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
 	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
 	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
@@ -150,8 +153,6 @@ public:
 
 OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
 
-static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
-
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -239,7 +240,7 @@ bool AnathemaFB::start(IOService *provider)
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
-			refreshTimer->setTimeoutMS(kRefreshMS);
+			refreshTimer->setTimeoutUS(FBRefreshPace::kStillUS);
 		else
 			FB_LOG("virtio: no refresh timer, the host will not see updates");
 	}
@@ -248,6 +249,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
+	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -263,9 +265,17 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
 		fb->curLogDone++;
 	}
-	virtioRefresh(&fb->hw);
+	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
+	bool sent = false;
+	virtioRefresh(&fb->hw, &sent);
 	virtioCollect(&fb->hw);
-	t->setTimeoutMS(kRefreshMS);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	const uint32_t us = fb->pace.sleepUS(sent, ns / 1000);
+	uint64_t in = 0;
+	nanoseconds_to_absolutetime(us * 1000ull, &in);
+	fb->lookAt = mach_absolute_time() + in;
+	t->wakeAtTime(fb->lookAt);
 }
 
 void AnathemaFB::stop(IOService *provider)
@@ -282,6 +292,7 @@ void AnathemaFB::stop(IOService *provider)
 		if (refreshLoop) refreshLoop->removeEventSource(refreshTimer);
 	}
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
+	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);

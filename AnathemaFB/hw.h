@@ -111,7 +111,7 @@ bool virtioStart(FBHW *h);
 bool virtioSetMode(FBHW *h, uint32_t idx);
 uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
-bool virtioRefresh(FBHW *h);
+bool virtioRefresh(FBHW *h, bool *sent = nullptr);      // *sent: the framebuffer had changed and went out
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
 void virtioServer(FBHW *h, const void *task);                      // the task that has the framebuffer open

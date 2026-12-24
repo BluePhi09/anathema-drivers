@@ -89,6 +89,7 @@ enum { CURSOR_DIM = 64, CQ_SLOTS = 16, CQ_REQ = 2048, CQ_RESP = 3072 };   // cur
 } // namespace
 
 struct VHead {
+	uint32_t sends;                 // times the refresh sent changed rows
 	uint32_t index;                  // the scanout
 	IOBufferMemoryDescriptor *fbmem;
 	uint8_t *fbva;
@@ -1055,9 +1056,13 @@ bool virtioFlush(FBHW *h)
 static bool ownScanout(VGPU *g, VHead *v);
 static bool refreshHead(VGPU *g, VHead *v);
 
-bool virtioRefresh(FBHW *h)
+bool virtioRefresh(FBHW *h, bool *sent)
 {
-	return refreshHead((VGPU *)h->virt, headOf(h));
+	VHead *v = headOf(h);
+	const uint32_t before = v ? v->sends : 0;
+	const bool ok = refreshHead((VGPU *)h->virt, v);
+	if (sent) *sent = v && v->sends != before;
+	return ok;
 }
 
 static bool refreshHead(VGPU *g, VHead *v)
@@ -1131,8 +1136,11 @@ static bool refreshHead(VGPU *g, VHead *v)
 	}
 	if (ok && y0 != ~0u) {
 		ok = sendRows(g, v, res, y0, y1);
-		if (ok) OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
-		else v->fullNext = true;                         // these rows are in the shadow but never went out
+		if (ok) {
+			OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
+			v->sends++;
+		} else
+			v->fullNext = true;                         // these rows are in the shadow but never went out
 	}
 	IOLockUnlock(v->modeLock);
 	return ok;
