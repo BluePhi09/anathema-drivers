@@ -55,6 +55,7 @@ public:
 	void removeContexts() override;
 	int addStation(bool assoc) override;
 	int addDataQueue() override;
+	bool allocRings() override;
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc) override;
 	void removePairwiseKey() override;
 	void configureTlc() override;
@@ -172,6 +173,15 @@ IwlGen1Backend::~IwlGen1Backend()
 	nPhyDb = 0;
 	freeDma(fwBuf); freeDma(kwPage); freeDma(scdBc); freeDma(cmdRing); freeDma(dataRing); freeDma(idleRing);
 	for (auto &b : paging) freeDma(b);
+}
+
+bool IwlGen1Backend::allocRings()
+{
+	return allocRx() && allocDma(cmdRing, kQueueSize * sizeof(iwl_tfd)) &&
+	    allocDma(dataRing, kQueueSize * sizeof(iwl_tfd)) && allocDma(idleRing, kQueueSize * sizeof(iwl_tfd)) &&
+	    allocDma(kwPage, 4096) && allocDma(scdBc, IWL_GEN1_NUM_QUEUES * TFD_QUEUE_BC_SIZE * 2) &&
+	    allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize) && allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize) &&
+	    allocDma(fwBuf, kFwBounce);
 }
 
 /* ---- the firmware file --------------------------------------------------------------------------------------- */
@@ -303,9 +313,10 @@ bool IwlGen1Backend::nicInit()
 	wr(CSR_HW_IF_CONFIG_REG, cfg);
 
 	/* RX queue 0 (iwm_nic_rx_mq_init): IwlBackend's rings, which rxHandle() serves, programmed by us */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * 8) || !allocDma(rxUsed, kRxQueueSize * 4) ||
-	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
+	if (!allocRings()) {
+		LOG("no memory for the rings");
 		return false;
+	}
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = 0;
@@ -332,11 +343,6 @@ bool IwlGen1Backend::nicInit()
 
 	/* TX (iwm_nic_tx_init): the scheduler off, the keep-warm page, the TFD rings. Queues never enabled point at
 	 * an idle ring. */
-	if (!cmdRing.va && (!allocDma(cmdRing, kQueueSize * sizeof(iwl_tfd)) ||
-	    !allocDma(dataRing, kQueueSize * sizeof(iwl_tfd)) || !allocDma(idleRing, kQueueSize * sizeof(iwl_tfd)) ||
-	    !allocDma(kwPage, 4096) || !allocDma(scdBc, IWL_GEN1_NUM_QUEUES * TFD_QUEUE_BC_SIZE * 2) ||
-	    !allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize) || !allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize)))
-		return false;
 	bzero(cmdRing.va, cmdRing.len);
 	bzero(dataRing.va, dataRing.len);
 	bzero(scdBc.va, scdBc.len);
@@ -436,8 +442,6 @@ bool IwlGen1Backend::loadImage()
 	const FwSec *sec = initSec;
 	unsigned n = nInitSec, first = 0;
 
-	if (!fwBuf.va && !allocDma(fwBuf, kFwBounce))
-		return false;
 	if (!bootInit) {
 		/* the runtime image as the file has it: CPU1, separator, CPU2 (its paged part stays in host memory) */
 		n = 0;

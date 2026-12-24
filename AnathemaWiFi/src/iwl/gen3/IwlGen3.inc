@@ -177,7 +177,7 @@ int IwlBackend::gen3LoadPnvm()
 		LOG("PNVM: the card reports no SKU id, none needed");
 		return kWiFiOK;
 	}
-	if (pnvmName[0] && !pnvmBuf.va && !pnvmSeg[0].va) {
+	if (pnvmName[0] && !pnvmTotal) {
 		const uint8_t *img = nullptr;
 		size_t imgLen = 0;
 		iwlFile(pnvmName, &img, &imgLen);
