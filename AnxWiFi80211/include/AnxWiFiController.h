@@ -12,6 +12,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "anx_abi_gen.h"
 #include "wifi_backend.h"
+#include "anx_scan_plan.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -175,6 +176,8 @@ private:
 	/* state (work loop only) */
 	bool radioOn = false;
 	bool scanActive = false;
+	AnxScanPlan scanPlan{};              /* the names macOS asked for, and which scan of the card comes next */
+	anxwifi::WiFiScanRequest scanReq{};
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	bool joinSecured = false, sent211 = false, leaving = false;
 	uint8_t joinBssid[6] = {};
