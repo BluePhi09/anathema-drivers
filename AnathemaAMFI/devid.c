@@ -892,15 +892,21 @@ static int der_top(const u8 *d, size_t n, struct tlv *dict, size_t *rest) {
 }
 
 static int ents_der(struct ents *s, const u8 *d, size_t n) {
-    const u8 *q;
-    struct tlv dict, kv, k, v;
-    size_t rest;
+    const u8 *q, *o;
+    struct tlv dict, kv, k, v, seen;
+    size_t rest, keys = 0;
     if (der_top(d, n, &dict, &rest)) return -1;
     for (q = dict.v; q < END(dict);) {
         const u8 *r;
-        if (rd_tag(&q, END(dict), &kv, 0x30)) return -1;
+        if (keys++ == PV_MAX || rd_tag(&q, END(dict), &kv, 0x30)) return -1;
         r = kv.v;
         if (rd_tag(&r, END(kv), &k, 0x0c) || rd(&r, END(kv), &v)) return -1;
+        /* a key twice: refused, as on a Mac (in the XML copy it isn't) */
+        for (o = dict.v; o < kv.start;) {
+            if (rd_tag(&o, END(dict), &seen, 0x30)) return -1;
+            r = seen.v;
+            if (rd_tag(&r, END(seen), &seen, 0x0c) || eq(seen.v, seen.len, k.v, k.len)) return -1;
+        }
         ent_key(s, k.v, k.len, v.tag == 0x01 && v.len == 1 && v.v[0] != 0);
     }
     return 0;

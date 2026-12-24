@@ -651,6 +651,8 @@ def main():
         ("e_both_layouts_tcc", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
         # a key twice in the XML copy (KeePassXC 2.5): each entry is judged
         ("e_xml_twice", dict(empty_cms=True, extra_slots=[xml_twice(unres, unres)]), "OK", "-"),
+        ("e_der_twice", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x70, tlv(2, b"\1") + tlv(0xB0, 2 * der_val(dict(unres))[2:])))]), "ENT_FORMAT", "-"),
+        ("e_der_twice_old", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x31, 2 * o[2:]))]), "ENT_FORMAT", "-"),
         ("e_xml_twice_tcc", dict(empty_cms=True, extra_slots=[xml_twice([(tcc[0], False)], [tcc])]), "ENT_PLATFORM", tcc[0]),
         # one copy alone: XML (signatures before mid-2020), DER in either layout
         ("e_xml_alone", dict(empty_cms=True, extra_slots=[xml_slot(unres)]), "OK", "-"),
