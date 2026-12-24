@@ -229,7 +229,9 @@ static bool up1() { nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32
 	drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
 static void enable() { check(drv->enable(nif) == kIOReturnSuccess, "enable()"); if (drv->fq) drv->fq->running = true; }
 static void quiet(const char *what, bool last = false) { if (last || !chip->keeps) check(!master(), "%s: bus mastering off", what); }
-static void down() { drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
+// goneAway: IOKit's way for a card that is taken out: stop() comes only once nobody holds the device open any more
+static void down(bool goneAway = false) { if (goneAway) { bool defer = false; drv->didTerminate(nub, 0, &defer); check(!nub->isopen, "the card is gone: the driver has closed it"); }
+	drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
 
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
@@ -269,6 +271,6 @@ int main(int argc, char **argv) {
 		drv->disable(nif); enable(); linkWait(12000); go(1500); live.clear(); memset(ram + heapBase, POISON, heap - heapBase); drv = NULL; waiting.clear();
 		uint32_t c = ccfg(4, 2); ccfgw(4, c & ~4u, 2); busOn = 0; for (int i = 0; i < 4; i++) { inject(910000 + i); usleep(3000); }
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
-	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(); }
+	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(true); }
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }

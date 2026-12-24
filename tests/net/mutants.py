@@ -11,6 +11,8 @@ def of(drv, tree):
         out.append(("on from the start, as before", [(f"{d}/{d}.cpp", "anaPCIQuiet(pci);   /* on again", "pci->setBusMasterEnable(true);   /* on again")]))
     on = next((x for x in ("    irq->enable();\n    anaPCIQuiet(pci);", "    irq->enable();\n    busMaster(false);", "    irq->enable();\n    if (!keepsMaster()) anaPCIQuiet(pci);", "\tirq->enable();\n\tanaPCIQuiet(pci);") if x in main), None)
     if on: out.append(("left on after the interrupt", [(f"{d}/{d}.cpp", on, on.split("\n")[0])]))
+    shut = "if (provider == pci && provider->isOpen(this)) provider->close(this);"
+    if shut in main: out.append(("a card taken out stays open", [(f"{d}/{d}.cpp", shut, "")]))
     if drv == "EM": out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", "    if (hardwareInit() != 0) { LOG(\"unable", "    if (!registerInterrupt(provider)) goto fail;\n    if (hardwareInit() != 0) { LOG(\"unable")]))
     if drv in ("RE", "RGE"): out.append(("the last owner's rings stay in", [(f"{d}/{drv.lower()}.cpp", f"\t{drv.lower()}_load_rings(sc);\n" + ("" if drv == "RE" else "\tRGE_CLRBIT_1"), "" if drv == "RE" else "\tRGE_CLRBIT_1")]))
     if "anaNetShutdown(this" in main:
