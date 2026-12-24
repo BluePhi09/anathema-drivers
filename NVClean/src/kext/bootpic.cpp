@@ -2,8 +2,9 @@
 //
 // Lighting the display starts with an empty surface, and WindowServer may take half a minute to open it and more to draw: a user
 // takes that for a dead machine. So the last picture before the start is kept in memory and put on the new surface, and again
-// after IOFramebuffer's open, which wipes the screen when macOS was started with -v. Where a wait has a reason worth saying, one
-// plain line stands under it. The picture goes away with WindowServer's first one.
+// after IOFramebuffer's open, which wipes the screen when macOS was started with -v. A failed card is said in one plain line under
+// it. What the start is at is said only under -v's text: Apple's logo stands alone, as on a Mac. The picture goes away with
+// WindowServer's first one.
 //
 // SPDX-License-Identifier: MIT
 #include "kext.h"
@@ -21,6 +22,8 @@ static IOLock *picLock;
 static PicScreen now;           // the surface that is shown
 static void *bootVa;            // the firmware's, mapped by us
 static char line[80];
+// A line about a start that goes well.
+static const char *progress(const char *text) { return mk_boot_arg("-v", 0) ? text : ""; }
 static bool over;               // WindowServer has drawn: nothing of ours is put over it any more
 
 // 4 KiB from write-combined memory of the card. Plain loads there cost a trip over the bus for every 8 bytes; movntdqa (SSE4.1,
@@ -62,7 +65,7 @@ void picture_keep(void)
     kept = to;
     mk_log("boot picture: %ux%u, %llu of %llu KiB kept in %llu ms", sc.width, sc.height, (uint64_t)at >> 10, (uint64_t)size >> 10,
                  (mk_now_ns() - t0) / 1000000);
-    picture_line("Starting the graphics card...", true);
+    picture_line(progress("Starting the graphics card..."), true);
 }
 
 static void forget(void)
@@ -80,7 +83,8 @@ static void put(bool picture)
     __asm__ volatile("sfence" ::: "memory");
 }
 
-// A new surface, just cleared, is about to be shown (va null: the firmware's again, just cleared), with this line on it.
+// A new surface, just cleared, is about to be shown (va null: the firmware's again, just cleared), with this line on it; text null:
+// all is well.
 void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char *text)
 {
     mk_screen sc;
@@ -88,7 +92,7 @@ void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char 
     IOLockLock(picLock);
     if (va) now = { (volatile uint32_t *)va, pitch, w, h };
     else if (bootVa && mk_boot_screen(&sc)) now = { (volatile uint32_t *)bootVa, sc.pitch, sc.width, sc.height };
-    strlcpy(line, text, sizeof(line));
+    strlcpy(line, text ? text : progress("Starting macOS..."), sizeof(line));
     put(true);
     IOLockUnlock(picLock);
 }

@@ -400,7 +400,7 @@ int nvc_mock_display_start(nvc_display *out)
         __asm__ volatile("sfence" ::: "memory");
         panic_surf.pitch = pitch; panic_surf.width = w; panic_surf.height = h;
         panic_surf.va = mock_va;
-        mk_picture_on(mock_va, pitch, w, h, "Starting macOS...");
+        mk_picture_on(mock_va, pitch, w, h, NULL);
     }
 
     STEP("mock: mode set");
@@ -582,7 +582,7 @@ int nvc_display_start(nvc_display *out)
         DLOG("display: surface cleared (last word reads 0x%08x)", p[n - 1]);
         panic_surf.pitch = pitch; panic_surf.width = best.timings.hVisible; panic_surf.height = best.timings.vVisible;
         panic_surf.va = kmem_va;
-        mk_picture_on(kmem_va, pitch, panic_surf.width, panic_surf.height, "Starting macOS...");
+        mk_picture_on(kmem_va, pitch, panic_surf.width, panic_surf.height, NULL);
     }
 
     mk_memset(&sp, 0, sizeof(sp));

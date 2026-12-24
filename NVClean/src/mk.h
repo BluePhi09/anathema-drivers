@@ -148,8 +148,8 @@ int mk_boot_screen(mk_screen *s);       /* the firmware framebuffer macOS booted
  * meanwhile still goes to the kernel log. From a thread that can block. */
 int mk_screen_hold(void);         /* -1: the framebuffer is open already, nothing held */
 void mk_screen_release(void);
-/* The picture from before the start and a line of text, on a surface that was just cleared: before it is shown. va NULL:
- * the firmware's own screen. off: before that surface goes away. (src/kext/bootpic.cpp) */
+/* The picture from before the start and a line of text, on a surface that was just cleared: before it is shown. text NULL:
+ * nothing is wrong. va NULL: the firmware's own screen. off: before that surface goes away. (src/kext/bootpic.cpp) */
 void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char *text);
 void mk_picture_off(void);
 /* Drop every hold at once (the start's time limit); the releases still to come then do nothing. */
