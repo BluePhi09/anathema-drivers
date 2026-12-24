@@ -34,7 +34,33 @@ static void wr(void *c, uint32_t r, uint32_t v) {
 }
 static void dl(void *, uint32_t) {}
 
+/* a PCI function's configuration space: in D3 at first, and with its header lost on the way out if `forgets` */
+struct FakePCI { uint32_t cfg[64] = {}; bool forgets = false; int writes = 0; };
+static void checkWake() {
+    auto rd = [](void *c, int r) { return ((FakePCI *)c)->cfg[r / 4]; };
+    auto wr = [](void *c, int r, uint32_t v) {
+        FakePCI *f = (FakePCI *)c;
+        f->writes++;
+        if (r == 0x84 && (f->cfg[r / 4] & 3) && !(v & 3) && f->forgets) f->cfg[1] = f->cfg[4] = f->cfg[5] = 0;
+        f->cfg[r / 4] = v;
+    };
+    auto wait = [](void *, uint32_t) {};
+    for (bool forgets : {false, true}) {
+        FakePCI f;
+        f.forgets = forgets;
+        f.cfg[1] = 0x00100006; f.cfg[4] = 0x1114d004; f.cfg[5] = 0x60; f.cfg[0x84 / 4] = 0x8103;
+        assert(lpss_wake(rd, wr, wait, &f, 0x80) == 1);
+        assert(!(f.cfg[0x84 / 4] & 0x8103));                       // awake, no PME, its status not cleared by accident
+        assert((f.cfg[1] & 0xffff) == 6 && f.cfg[4] == 0x1114d004 && f.cfg[5] == 0x60);
+        f.writes = 0;
+        assert(lpss_wake(rd, wr, wait, &f, 0x80) == 0 && !f.writes);   // awake already: left alone
+    }
+    FakePCI none;
+    assert(lpss_wake(rd, wr, wait, &none, 0) == 0 && !none.writes);
+}
+
 int main() {
+    checkWake();
     Fake f;
     DWBus b = {rd, wr, dl, &f};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);

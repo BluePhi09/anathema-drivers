@@ -7,7 +7,7 @@
 //
 // What hangs on one signal is a program's choice and can be millions of transfers, while every EXEC, wait and finished job of
 // every program needs the lock. So nobody keeps it for more than kStep of them: a call does its own first, and what is left
-// over then is done piece by piece on a thread of this module (laterThread), with room for others between two pieces.
+// over then is done piece by piece on a thread of this module (laterThread), the programs in turn, with room for others between two pieces.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -44,23 +44,44 @@ enum { kStep = 512, kStepFew = 64 };     // few: on the completion thread, for e
 
 static IOLock *gs;
 static int gsEvent;
-static const uint32_t kExportedLists = 4096;    // tokens are random, so no program can choose its list
+// Exported objects by token. The list depends on a secret too: else a program could keep only those of its tokens that share a list,
+// and make everybody's lookup long.
+static const uint32_t kExportedLists = 4096;
 static GSync *exportedLists[kExportedLists];
-static GSync *laterSignals, *laterFrees;       // what a walk left over
+static uint64_t tokenSecret[2];
+
+// Signals to pass on and objects to free. A call puts its own into now and does up to kStep of them before it lets the lock go. What
+// is left then goes behind what the same program (GSync::freedArg) already has in rests, and the thread gives each program a turn of
+// kStep: whatever one leaves over, the others' chains come to their end.
+struct GRest { void *who; GSync *sig, *sigEnd, *dead, *deadEnd; };
+static GRest now;
+static const uint32_t kRests = 256;            // more programs than have connections at once share
+static GRest rests[kRests];
+static uint32_t restsUsed, restsTurn;
 static int laterEvent;
 static void laterThread(void *);
 
 bool gsync_init(void)
 {
     static bool runs;
-    if (!gs) gs = IOLockAlloc();
+    if (!gs) {
+        mk_random(tokenSecret, sizeof(tokenSecret));
+        gs = IOLockAlloc();
+    }
     if (gs && !runs) runs = mk_thread_start(laterThread, nullptr) == 0;
     return runs;
 }
 
 static void wakeAll(void) { IOLockWakeup(gs, &gsEvent, false); }
 
-static GSync **listOf(const uint8_t token[16]) { uint32_t h; memcpy(&h, token, sizeof(h)); return &exportedLists[h % kExportedLists]; }
+static GSync **listOf(const uint8_t token[16])
+{
+    uint64_t t[2];
+    memcpy(t, token, sizeof(t));
+    t[0] = (t[0] ^ tokenSecret[0]) * (tokenSecret[1] | 1);
+    t[0] = (t[0] ^ t[0] >> 32 ^ t[1]) * 0x9e3779b97f4a7c15ull;
+    return &exportedLists[t[0] >> 52];
+}
 
 // Transfers make chains of any length, which a program chooses: every walk through them uses a list, never the stack (16 KiB).
 // An object nobody refers to any more: no token finds it, and it waits for freeSome.
@@ -71,25 +92,29 @@ static void dying(GSync *s)
         if (s->nextExported) s->nextExported->atExported = s->atExported;
         s->exported = false;
     }
-    s->work = laterFrees;
-    laterFrees = s;
+    if (!(s->work = now.dead)) now.deadEnd = s;
+    now.dead = s;
 }
 static void unrefLocked(GSync *s) { if (--s->refs <= 0) dying(s); }
 
 // Frees what is dying, *left steps of it at most
 static void freeSome(uint32_t *left)
 {
-    while (GSync *s = laterFrees) {
+    while (GSync *s = now.dead) {
         for (GXfer *x; (x = s->xfers); (*left)--) {
             if (!*left) return;         // s stays first in the list
             s->xfers = x->next;
-            // dst goes behind s: the list's head is the one that is being taken apart
-            if (--x->dst->refs <= 0) { GSync *d = x->dst; laterFrees = s->work; dying(d); s->work = laterFrees; laterFrees = s; }
+            if (--x->dst->refs <= 0) {  // behind s: the list's head is the one that is being taken apart
+                if (!(now.dead = s->work)) now.deadEnd = nullptr;
+                dying(x->dst);
+                s->work = now.dead;
+                now.dead = s;
+            }
             IOFree(x, sizeof(*x));
         }
         if (!*left) return;
         --*left;
-        laterFrees = s->work;
+        if (!(now.dead = s->work)) now.deadEnd = nullptr;
         if (s->freed) s->freed(s->freedArg);
         IOFree(s, sizeof(*s));
     }
@@ -109,12 +134,12 @@ static void signalLocked(GSync *s, uint64_t v)
     if (!raiseTo(s, v) || !s->xfers || s->onWork) return;
     s->refs++;
     s->onWork = true;
-    s->work = laterSignals;
-    laterSignals = s;
+    if (!(s->work = now.sig)) now.sigEnd = s;
+    now.sig = s;
 }
 static void passOn(uint32_t *left)
 {
-    while (GSync *s = laterSignals) {
+    while (GSync *s = now.sig) {
         GXfer **pp = &s->xfers;
         for (GXfer *x; (x = *pp); (*left)--) {
             if (!*left) return;         // s stays first; those it has passed on are gone from its list
@@ -122,35 +147,74 @@ static void passOn(uint32_t *left)
             *pp = x->next;
             s->nxfers--;
             GSync *d = x->dst;          // with the transfer's reference
-            if (raiseTo(d, x->dstPoint) && !d->onWork && d->xfers) { d->work = s->work; s->work = d; d->onWork = true; }
-            else unrefLocked(d);
+            if (raiseTo(d, x->dstPoint) && !d->onWork && d->xfers) {
+                if (!(d->work = s->work)) now.sigEnd = d;
+                s->work = d;
+                d->onWork = true;
+            } else unrefLocked(d);
             IOFree(x, sizeof(*x));
         }
-        laterSignals = s->work;
+        if (!(now.sig = s->work)) now.sigEnd = nullptr;
         s->onWork = false;
         unrefLocked(s);
     }
 }
 
-// Ends a call that signalled or dropped something, and lets the lock go. The lists are taken from their head, so what this call set
-// off comes before anything that others left over: up to kStep of it is done when the call returns.
-static bool finish(uint32_t left = kStep)
+static bool any(const GRest *r) { return r->sig || r->dead; }
+static void append(GSync **first, GSync **last, GSync *f, GSync *l)
+{
+    if (!f) return;
+    if (*first) (*last)->work = f; else *first = f;
+    *last = l;
+}
+static void putAside(void)
+{
+    void *who = (now.sig ? now.sig : now.dead)->freedArg;
+    GRest *to = nullptr;
+    for (GRest &r : rests)
+        if (any(&r) ? r.who == who : !to) { to = &r; if (any(&r)) break; }
+    if (!to) to = &rests[(uintptr_t)who / 64 % kRests];
+    if (!any(to)) { to->who = who; restsUsed++; }
+    append(&to->sig, &to->sigEnd, now.sig, now.sigEnd);
+    append(&to->dead, &to->deadEnd, now.dead, now.deadEnd);
+    now = GRest();
+    IOLockWakeup(gs, &laterEvent, false);
+}
+
+// Ends a call that signalled or dropped something, and lets the lock go
+static void finish(uint32_t left = kStep)
 {
     passOn(&left);
     freeSome(&left);
     wakeAll();
-    const bool more = laterSignals || laterFrees;
-    if (more) IOLockWakeup(gs, &laterEvent, false);
+    if (any(&now)) putAside();
+    IOLockUnlock(gs);
+}
+
+// The next program's turn. True: something is left.
+bool gsync_rest(void)
+{
+    IOLockLock(gs);
+    if (restsUsed) {
+        while (!any(&rests[restsTurn % kRests])) restsTurn++;
+        GRest *r = &rests[restsTurn++ % kRests];
+        now = *r;
+        *r = GRest();
+        restsUsed--;
+    }
+    finish();
+    IOLockLock(gs);
+    const bool more = restsUsed != 0;
     IOLockUnlock(gs);
     return more;
 }
-bool gsync_rest(void) { IOLockLock(gs); return finish(); }
 static void laterThread(void *)
 {
     for (;;) {
+        if (gsync_rest()) { IOSleep(1); continue; }     // else it would have the lock again before those who wait for it
         IOLockLock(gs);
-        while (!laterSignals && !laterFrees) IOLockSleep(gs, &laterEvent, THREAD_UNINT);
-        if (finish()) IOSleep(1);       // else it would have the lock again before those who wait for it
+        while (!restsUsed) IOLockSleep(gs, &laterEvent, THREAD_UNINT);
+        IOLockUnlock(gs);
     }
 }
 
@@ -220,6 +284,7 @@ void gsync_signal(GSync *s, uint64_t v)
 void gsync_reset(GSync *s)
 {
     IOLockLock(gs);
+    if (s->onWork) for (GXfer *x = s->xfers; x; x = x->next) if (x->srcPoint <= s->value) signalLocked(x->dst, x->dstPoint);    // reached before, not yet passed on
     s->value = s->submitted = 0;
     dropXfers(s);
     finish();

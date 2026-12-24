@@ -1,18 +1,21 @@
-/* AnathemaRGE: Anathema's driver for Realtek's RTL8125 2.5 gigabit family (RTL8125A, RTL8125B, RTL8125D) and the
+/* AnathemaRGE: Anathema's driver for Realtek's RTL8125 2.5 gigabit family (RTL8125A, RTL8125B, RTL8125BP,
+ * RTL8125D) and the
  * RTL8126 5 gigabit chip, as an IOEthernetController. This file is the IOKit side, written for Anathema after
  * AnathemaGbE and the rtl8111 port's AnathemaRE.cpp (same structure); the chip is handled by the port of OpenBSD's
  * rge(4) in rge.cpp and rge_r26.cpp (ISC licence, see their headers).
  *
- * Design: one TX and one RX ring of 256 32-byte descriptors (16-byte ones on the RTL8126), each slot with a fixed
+ * Design: one TX ring of 256 and one RX ring of 1024 32-byte descriptors (16-byte ones on the RTL8126), each slot with a fixed
  * 2 KB DMA buffer that frames are copied through, so no mbuf is ever handed to the chip. Receive checksums are reported; transmit checksums are left
  * to the stack. No TSO, no jumbo frames, no hardware VLAN tagging, no wake-on-LAN.
  *
- * Revisions rge(4) does not know (the RTL8125CP, 0x708, and the 8125BP) make start() fail, so IOKit goes on to the
- * next driver that matches, Apple's AppleEthernetRL, which takes the 8125CP. */
+ * Revisions rge(4) does not know (the RTL8125CP, 0x708) make probe() fail, so IOKit goes on to the next driver that
+ * matches, Apple's AppleEthernetRL. That one takes the 8125CP only: it refuses the 8125A, B, BP and D and the 8126
+ * ("rl::start(270): err 0xe00002c7"), so without this driver those chips have no en0. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -22,6 +25,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/random.h>
 #include "rge_var.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRGE: " fmt "\n", ##__VA_ARGS__)
@@ -38,6 +42,7 @@ class AnathemaRGE : public IOEthernetController {
     OSDeclareDefaultStructors(AnathemaRGE)
 
 public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
@@ -46,6 +51,10 @@ public:
     IOWorkLoop *getWorkLoop() const override;
     IOOutputQueue *createOutputQueue() override;
     bool configureInterface(IONetworkInterface *netif) override;
+
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
@@ -64,7 +73,7 @@ public:
     /* called from the rge(4) port through struct rge_softc */
     void input(const uint8_t *data, int len, int csum, int vtag);
     void txDone();
-    void inputError() { if (stats) stats->inputErrors++; }
+    void inputError() { inErrors++; }
     void outputError(int collision) {
         if (!stats) return;
         if (collision) stats->collisions++;
@@ -78,6 +87,7 @@ private:
 
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *irq;
+    IOInterruptEventSource *kick;
     IOTimerEventSource *timer;
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
@@ -88,18 +98,36 @@ private:
         *medium5000;
 
     DmaBlock txRing, rxRing, txBuf, rxBuf, statsBlock;
-    uint32_t queued;
+    uint32_t queued, inBytes, inErrors;   /* of one pass over the chip */
+    uint32_t txUnkicked;   /* frames in the ring the chip has not been told about */
+    bool kickPending;
     bool enabled;
+    bool touched;        /* rge_attach has written to the chip */
+    bool attached;       /* the chip is set up: power changes before that have nothing to do */
+    bool asleep;
+    struct rge_lostintr lost;
+    bool lossyLogged;
+    uint32_t pollTicks;
     int linkSpeed;
     int linkFdx;
+    struct rge_phystate phyState;
+    uint32_t interrupts, linkUps, linkDowns, framesIn, framesOut, watchdogs, lostSeen;   /* since start, for the report */
+    uint32_t stateTicks;
+    uint32_t noLinkFor;   /* seconds since enable() without any link, stops at the first one */
 
     bool allocDma(DmaBlock &b, size_t bytes);
+    bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
     void freeDma(DmaBlock &b);
+    void serve();
+    void quiesce();
     void updateLink();
     void updateStats();
+    void publishState(bool readPhy);
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
+    void kickTx(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
+    IOReturn powerGated(void *up, void *, void *, void *);
 };
 
 #define super IOEthernetController
@@ -116,15 +144,24 @@ static void rgeOutputError(void *ctx, int collision) { ((AnathemaRGE *)ctx)->out
 static uint32_t cfgRead32(void *ctx, int off) { return ((IOPCIDevice *)ctx)->extendedConfigRead32((IOByteCount)off); }
 static void cfgWrite32(void *ctx, int off, uint32_t v) { ((IOPCIDevice *)ctx)->extendedConfigWrite32((IOByteCount)off, v); }
 
+static void rgeRandom(void *buf, unsigned len) { read_random(buf, len); }
+
+/* out of D3, in case the firmware or Windows left the card there */
+static void powerUp(IOPCIDevice *dev) {
+    UInt8 pm = 0;
+    if (dev->findPCICapability(kIOPCICapabilityIDPowerManagement, &pm) && rge_power_up(cfgRead32, cfgWrite32, dev, pm))
+        LOG("the card was asleep (D3), woken");
+}
+
 void AnathemaRGE::input(const uint8_t *data, int len, int csum, int vtag) {
     if (len < 14 || len > RGE_MAX_FRAME) {
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     mbuf_t m = allocatePacket(len);
     if (!m || mbuf_copyback(m, 0, len, data, MBUF_DONTWAIT) != 0) {
         if (m) freePacket(m);
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     /* IOKit's TCP/IP checksum flags cover IPv4 only */
@@ -139,7 +176,19 @@ void AnathemaRGE::input(const uint8_t *data, int len, int csum, int vtag) {
     }
     netif->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
     queued++;
-    if (stats) stats->inputPackets++;
+    inBytes += len;
+}
+
+/* serve the chip: hand up what it received and count it */
+void AnathemaRGE::serve() {
+    queued = inBytes = inErrors = 0;
+    rge_intr(&sc);
+    if (queued) netif->flushInputQueue();
+    framesIn += queued;
+    if (stats) { stats->inputPackets += queued; stats->inputErrors += inErrors; }
+    /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
+     * output is counted by the stack itself */
+    if (queued || inErrors) ifnet_stat_increment_in(netif->getIfnet(), queued, inBytes, inErrors);
 }
 
 void AnathemaRGE::txDone() {
@@ -164,6 +213,26 @@ bool AnathemaRGE::allocDma(DmaBlock &b, size_t bytes) {
     return true;
 }
 
+/* pages that need not lie together: pa[] gets each one's address for the chip */
+bool AnathemaRGE::allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages) {
+    b.md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
+        (vm_size_t)pages * 4096, 4096);
+    if (!b.md || b.md->prepare() != kIOReturnSuccess) return false;
+    b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 4096, IODMACommand::kMapped, 0, 4096);
+    if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess) return false;
+    for (uint32_t i = 0; i < pages; i++) {
+        UInt64 offset = (UInt64)i * 4096;
+        IODMACommand::Segment64 seg;
+        UInt32 n = 1;
+        if (b.cmd->gen64IOVMSegments(&offset, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < 4096 ||
+            (seg.fIOVMAddr & 4095)) return false;
+        pa[i] = seg.fIOVMAddr;
+    }
+    b.va = (uint8_t *)b.md->getBytesNoCopy();
+    bzero(b.va, (size_t)pages * 4096);
+    return true;
+}
+
 void AnathemaRGE::freeDma(DmaBlock &b) {
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
@@ -178,14 +247,32 @@ void AnathemaRGE::updateLink() {
     linkFdx = fdx;
     if (!speed) {
         setLinkStatus(kIONetworkLinkValid);
+        linkDowns++;
         LOG("link down");
+        publishState(true);
         return;
     }
     const IONetworkMedium *m = speed == 5000 ? medium5000 : speed == 2500 ? medium2500 : speed == 1000 ? medium1000 :
                                speed == 100 ? (fdx ? medium100f : medium100h) : (fdx ? medium10f : medium10h);
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, m, (uint64_t)speed * 1000000);
+    linkUps++;
     LOG("link up, %d Mbit/s %s duplex", speed, fdx ? "full" : "half");
+    publishState(true);
     if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+}
+
+/* One line on the driver's registry entry with what a report needs when the boot lines are gone (try-driver.sh report,
+ * ioreg -c AnathemaRGE). Runs on the work loop. The PHY is not read while there is a link, so not under traffic. */
+void AnathemaRGE::publishState(bool readPhy) {
+    char s[400];
+    if (readPhy && enabled && !asleep) rge_phy_state(&sc, &phyState);
+    snprintf(s, sizeof s, "link %d %s, ups %u, downs %u; in %u, out %u, missed by the chip %u, watchdog %u; interrupts %u, "
+        "of the link %u, lost %u, polling %s; PHY %04x:%04x, microcode 0x%04x (found 0x%04x), status %04x/%04x, partner %04x/%04x",
+        linkSpeed, !linkSpeed ? "none" : linkFdx ? "full" : "half", linkUps, linkDowns, framesIn, framesOut,
+        sc.rge_stats ? OSSwapLittleToHostInt16(sc.rge_stats->rge_miss_pkt) : 0, watchdogs, interrupts, sc.sc_linkintrs,
+        lostSeen, rge_polling(&lost) ? "yes" : "no", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+        sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, phyState.physt, phyState.bmsr, phyState.partner, phyState.partner1g);
+    setProperty("AnathemaRGE state", s);
 }
 
 /* the chip's tally counters, for the Ethernet-specific statistics */
@@ -203,35 +290,84 @@ void AnathemaRGE::updateStats() {
 
 bool AnathemaRGE::interruptFilter(IOFilterInterruptEventSource *) {
     if (!sc.sc_running) return false;
+    if (sc.rge_flags & RGE_FLAG_MSI) {                                    /* never shared: rge_intr reads the status */
+        RGE_WRITE_4(&sc, RGE_IMR, 0);
+        sc.sc_masked = 1;
+        return true;
+    }
     uint32_t status = RGE_READ_4(&sc, RGE_ISR);
     if (status == 0xffffffff || !(status & sc.rge_intrs)) return false;   /* gone, or a shared line not ours */
     RGE_WRITE_4(&sc, RGE_IMR, 0);                                         /* rge_intr turns it back on */
+    sc.sc_masked = 1;
     return true;
 }
 
 void AnathemaRGE::interrupt(IOInterruptEventSource *, int) {
-    if (!enabled) return;
-    queued = 0;
-    rge_intr(&sc);
-    if (queued) netif->flushInputQueue();
-    if (RGE_READ_4(&sc, RGE_ISR) & RGE_ISR_LINKCHG) {
-        RGE_WRITE_4(&sc, RGE_ISR, RGE_ISR_LINKCHG);
+    if (!enabled || asleep) return;
+    lost.seen++;
+    interrupts++;
+    serve();
+    if (sc.sc_linkchg) {
+        sc.sc_linkchg = 0;
+        updateLink();
     }
-    updateLink();
+}
+
+/* rge_start rings the doorbell once for all the frames it takes off the queue. The output queue gives no sign of where a
+ * run of frames ends, so a work-loop event rings it once the caller lets go of the work loop (AnathemaEM does the same),
+ * and outputPacket every RGE_TX_KICK frames in a long run so the chip is never idle. */
+#define RGE_TX_KICK 32
+void AnathemaRGE::kickTx(IOInterruptEventSource *, int) {
+    kickPending = false;
+    if (!txUnkicked) return;
+    txUnkicked = 0;
+    if (enabled && !asleep && sc.sc_running) rge_txstart(&sc);
 }
 
 void AnathemaRGE::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
+    if (!enabled || asleep) return;
+    /* A board whose MSI never arrives would otherwise look like a dead network: serve the chip from here instead */
+    if (rge_lost_intr(&sc, &lost)) {
+        lostSeen++;
+        serve();
+        if (lost.missed == RGE_LOSTINTR_MAX) {
+            LOG("no %s arrives, polling the chip every 10 ms (slow; please report this board)",
+                (sc.rge_flags & RGE_FLAG_MSI) ? "MSI" : "interrupt");
+            lost.missed++;
+        }
+    }
+    if (rge_polling(&lost) && !lossyLogged && lost.missed < RGE_LOSTINTR_MAX) {
+        lossyLogged = true;
+        LOG("some %s get lost, also looking at the chip every 10 ms (please report this board)",
+            (sc.rge_flags & RGE_FLAG_MSI) ? "MSIs" : "interrupts");
+    }
+    if (rge_polling(&lost) && ++pollTicks % 100 != 0) {
+        src->setTimeoutMS(10);
+        return;
+    }
     rge_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
         LOG("watchdog timeout");
+        watchdogs++;
         if (stats) stats->outputErrors++;
         rge_init(&sc);
     }
     updateLink();
     updateStats();
-    src->setTimeoutMS(1000);
+    if (noLinkFor < 1000) {
+        if (linkSpeed) noLinkFor = 1000;
+        else if (++noLinkFor == 10) {
+            rge_phy_state(&sc, &phyState);
+            LOG("no link for 10 s: PHY %04x:%04x, microcode 0x%04x (found 0x%04x), status 0x%04x/0x%04x, partner 0x%04x/0x%04x, "
+                "%u link interrupts%s", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+                sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, phyState.physt, phyState.bmsr, phyState.partner,
+                phyState.partner1g, sc.sc_linkintrs,
+                phyState.partner ? ": the other end answers" : ": nobody answers (cable?)");
+        }
+    }
+    if (++stateTicks % 5 == 0) publishState(!linkSpeed);
+    src->setTimeoutMS(rge_polling(&lost) ? 10 : 1000);
 }
 
 /* ---- IOKit glue */
@@ -245,13 +381,35 @@ IOWorkLoop *AnathemaRGE::getWorkLoop() const { return workLoop; }
 
 IOOutputQueue *AnathemaRGE::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
+/* Decide by the revision in TxConfig, before start(): the PCI id alone does not tell the chips apart. */
+IOService *AnathemaRGE::probe(IOService *provider, SInt32 *score) {
+    IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
+    if (!super::probe(provider, score) || !dev) return NULL;
+    powerUp(dev);
+    uint16_t cmd = dev->configRead16(kIOPCIConfigCommand);
+    dev->setMemoryEnable(true);
+    IOMemoryMap *m = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    if (!m) m = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
+    uint32_t hwrev = 0;
+    if (m) {
+        hwrev = *(volatile uint32_t *)(m->getVirtualAddress() + RGE_TXCFG) & RGE_TXCFG_HWREV;
+        m->release();
+    }
+    dev->configWrite16(kIOPCIConfigCommand, cmd);
+    bool ours = m && rge_known(hwrev);
+    LOG("%04x:%04x rev %02x, subsystem %04x:%04x, chip revision 0x%08x: %s", dev->configRead16(kIOPCIConfigVendorID),
+        dev->configRead16(kIOPCIConfigDeviceID), dev->configRead8(kIOPCIConfigRevisionID),
+        dev->configRead16(kIOPCIConfigSubSystemVendorID), dev->configRead16(kIOPCIConfigSubSystemID), hwrev,
+        !m ? "cannot map the registers" : ours ? "supported" : "not one this driver knows, left to the next driver");
+    /* on the card itself, so that ioreg tells it when the boot lines are gone, and for a chip this driver leaves alone */
+    if (m) dev->setProperty("AnathemaRGE chip revision", hwrev, 32);
+    return ours ? this : NULL;
+}
+
 bool AnathemaRGE::start(IOService *provider) {
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */
-    if (pci->configRead16(kIOPCIConfigVendorID) != 0x10ec ||
-        (pci->configRead16(kIOPCIConfigDeviceID) != 0x8125 && pci->configRead16(kIOPCIConfigDeviceID) != 0x8126))
-        return false;
 
     /* rge(4) maps the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     pci->setMemoryEnable(true);
@@ -259,20 +417,13 @@ bool AnathemaRGE::start(IOService *provider) {
     if (!map) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
     if (!map) { LOG("cannot map the register BAR"); return false; }
     sc.rge_regs = (volatile uint8_t *)map->getVirtualAddress();
-    {
-        uint32_t hwrev = RGE_READ_4(&sc, RGE_TXCFG) & RGE_TXCFG_HWREV;
-        if (hwrev != 0x60900000 && hwrev != 0x64100000 && hwrev != 0x68800000 && hwrev != 0x68900000 &&
-            hwrev != 0x64900000 && hwrev != 0x64a00000) {
-            /* not one of the revisions rge(4) knows: leave it to the next driver (AppleEthernetRL) */
-            LOG("revision 0x%08x is not one rge(4) handles, leaving the card", hwrev);
-            return false;
-        }
-    }
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    /* bus mastering stays off until rge_attach has reset the chip: firmware or Windows may have left its receiver on
+     * with ring addresses that now belong to somebody else */
+    pci->setBusMasterEnable(false);
 
     sc.sc_dev.dv_xname = "AnathemaRGE";
     sc.sc_ctx = this;
@@ -280,13 +431,14 @@ bool AnathemaRGE::start(IOService *provider) {
     sc.sc_txdone = rgeTxDone;
     sc.sc_ierror = rgeInputError;
     sc.sc_oerror = rgeOutputError;
+    sc.sc_random = rgeRandom;
     sc.sc_cfg_read32 = cfgRead32;
     sc.sc_cfg_write32 = cfgWrite32;
     sc.sc_cfg_ctx = pci;
 
     if (!allocDma(txRing, RGE_TX_CNT * sizeof(struct rge_tx_desc)) ||
         !allocDma(rxRing, RGE_RX_CNT * sizeof(struct rge_rx_desc)) ||
-        !allocDma(txBuf, RGE_TX_CNT * RGE_BUF_SIZE) || !allocDma(rxBuf, RGE_RX_CNT * RGE_BUF_SIZE) ||
+        !allocDma(txBuf, RGE_TX_CNT * RGE_BUF_SIZE) || !allocPages(rxBuf, sc.rge_rx_page_pa, RGE_RX_PAGES) ||
         !allocDma(statsBlock, 4096)) {
         LOG("cannot allocate DMA memory");
         goto fail;
@@ -298,7 +450,6 @@ bool AnathemaRGE::start(IOService *provider) {
     sc.rge_tx_buf = txBuf.va;
     sc.rge_tx_buf_pa = txBuf.pa;
     sc.rge_rx_buf = rxBuf.va;
-    sc.rge_rx_buf_pa = rxBuf.pa;
     sc.rge_stats = (struct rge_stats *)statsBlock.va;
     sc.rge_stats_pa = statsBlock.pa;
 
@@ -317,8 +468,15 @@ bool AnathemaRGE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
 
+    touched = true;
     if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
+    pci->setBusMasterEnable(true);
+    attached = true;
     irq->enable();
+
+    kick = IOInterruptEventSource::interruptEventSource(this,
+        OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::kickTx));
+    if (!kick || workLoop->addEventSource(kick) != kIOReturnSuccess) { LOG("cannot create the doorbell source"); goto fail; }
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaRGE::tick));
@@ -365,18 +523,32 @@ fail:
     return false;
 }
 
+/* The card must not write to memory after this: receiver and transmitter off, FIFOs drained and the chip reset (rge_stop
+ * waits for both), then bus mastering off, read back so that the write has arrived, and what the card still had on the bus
+ * finished (Transactions Pending in the PCI Express device status). The rings and buffers may go only after it. */
+void AnathemaRGE::quiesce() {
+    if (sc.rge_regs && touched && !asleep) rge_stop(&sc);
+    pci->setBusMasterEnable(false);
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand), st = 0;
+    if (sc.sc_pcie_off)
+        for (int i = 0; i < 100 && cmd != 0xffff && ((st = pci->configRead16(sc.sc_pcie_off + 0x0a)) & 0x20); i++) IOSleep(1);
+    if (cmd != 0xffff && ((cmd & kIOPCICommandBusLead) || (st & 0x20)))
+        LOG("the card is still using the bus (command 0x%04x, status 0x%04x)", cmd, st);
+}
+
 void AnathemaRGE::stop(IOService *provider) {
     if (netif) {
         detachInterface(netif, true);
         netif->release();
         netif = NULL;
     }
-    if (sc.rge_regs && enabled) {
-        enabled = false;
-        rge_stop(&sc);
-    }
-    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
-    if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    if (irq) irq->disable();
+    enabled = attached = false;
+    if (timer) timer->cancelTimeout();
+    if (pci) quiesce();
+    if (timer) { workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
+    if (irq) { workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (pci) pci->close(this);
     super::stop(provider);
 }
@@ -403,12 +575,66 @@ bool AnathemaRGE::configureInterface(IONetworkInterface *interface) {
     return true;
 }
 
+/* ---- sleep, wake and shutdown */
+
+IOReturn AnathemaRGE::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+/* The chip loses its setup and microcode when the machine sleeps: stop it before, set it up again after. */
+IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
+    if (!attached || asleep == !up) return kIOReturnSuccess;
+    if (!up) {
+        quiesce();
+        asleep = true;
+        linkSpeed = 0;
+        setLinkStatus(kIONetworkLinkValid);
+        LOG("sleeping");
+        return kIOReturnSuccess;
+    }
+    pci->setMemoryEnable(true);
+    pci->setBusMasterEnable(true);
+    asleep = false;
+    LOG("awake");
+    if (enabled) {
+        bzero(&lost, sizeof lost);
+        if (rge_init(&sc) != 0) LOG("init failed after sleep");
+        noLinkFor = 0;
+        timer->setTimeoutMS(1000);
+        updateLink();
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaRGE::setPowerState(unsigned long state, IOService *) {
+    if (workLoop && attached)
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaRGE::powerGated), this,
+                            (void *)(uintptr_t)(state != 0));
+    return kIOPMAckImplied;
+}
+
+/* Receive DMA left running would write into the next system's memory after a restart. */
+void AnathemaRGE::systemWillShutdown(IOOptionBits specifier) {
+    if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) setPowerState(0, this);
+    super::systemWillShutdown(specifier);
+}
+
 IOReturn AnathemaRGE::enable(IONetworkInterface *) {
     if (enabled) return kIOReturnSuccess;
     enabled = true;
     linkSpeed = 0;
+    txUnkicked = 0;
+    bzero(&lost, sizeof lost);
     if (rge_init(&sc) != 0) LOG("init failed");
     LOG("enabled");
+    rge_phy_state(&sc, &phyState);
+    LOG("PHY %04x:%04x, microcode 0x%04x (found 0x%04x)%s", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
+        sc.rge_rcodefound < 0 ? 0 : sc.rge_rcodefound, !sc.rge_rcodewant || sc.rge_rcodenow == sc.rge_rcodewant ? "" : ": the load did not take");
+    noLinkFor = 0;
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -423,7 +649,7 @@ IOReturn AnathemaRGE::disable(IONetworkInterface *) {
     queue->setCapacity(0);
     timer->cancelTimeout();
     enabled = false;
-    rge_stop(&sc);
+    if (!asleep) rge_stop(&sc);
     linkSpeed = 0;
     setLinkStatus(kIONetworkLinkValid);
     LOG("disabled");
@@ -433,14 +659,17 @@ IOReturn AnathemaRGE::disable(IONetworkInterface *) {
 /* called by the gated output queue, so it is serialised with the interrupt handler on the work loop (rge_start) */
 UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     size_t len = mbuf_pkthdr_len(m);
-    if (!enabled || !sc.sc_running || !linkSpeed || len == 0 || len > RGE_MAX_FRAME) {
+    if (!enabled || asleep || !sc.sc_running || !linkSpeed || len == 0 || len > RGE_MAX_FRAME) {
         freePacket(m);
         if (stats) stats->outputErrors++;
         return kIOReturnOutputDropped;
     }
     if (rge_tx_free(&sc) < 2) {
         rge_txeof(&sc);
-        if (rge_tx_free(&sc) < 2) return kIOReturnOutputStall;
+        if (rge_tx_free(&sc) < 2) {
+            kickTx(NULL, 0);
+            return kIOReturnOutputStall;
+        }
     }
     int idx = sc.rge_txq_prodidx;
     if (mbuf_copydata(m, 0, len, sc.rge_tx_buf + (size_t)idx * RGE_BUF_SIZE) != 0) {
@@ -451,9 +680,16 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     freePacket(m);
 
     int used = rge_encap(&sc, idx, (int)len);
+    framesOut++;
     sc.rge_txq_prodidx = (idx + used) % RGE_TX_CNT;
     sc.sc_timer = 5;
-    rge_txstart(&sc);
+    if (++txUnkicked >= RGE_TX_KICK) {
+        txUnkicked = 0;
+        rge_txstart(&sc);
+    } else if (!kickPending) {
+        kickPending = true;
+        kick->interruptOccurred(NULL, NULL, 0);
+    }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
 }
@@ -465,7 +701,7 @@ IOReturn AnathemaRGE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaRGE::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(sc.sc_enaddr, addr->bytes, ETHER_ADDR_LEN);
-    if (enabled) rge_init(&sc);   /* rge_init writes MAC0/MAC4 with the config registers unlocked */
+    if (enabled && !asleep) rge_init(&sc);   /* rge_init writes MAC0/MAC4 with the config registers unlocked */
     return kIOReturnSuccess;
 }
 
@@ -507,7 +743,7 @@ IOReturn AnathemaRGE::selectMedium(const IONetworkMedium *medium) {
                           medium == medium100f || medium == medium10f;
     }
     setSelectedMedium(medium);
-    if (enabled) {
+    if (enabled && !asleep) {
         rge_ifmedia_upd(&sc);
         updateLink();
     }

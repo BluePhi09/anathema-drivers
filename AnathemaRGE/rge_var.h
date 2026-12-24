@@ -47,10 +47,13 @@
 #include "if_rgereg.h"
 
 /* Ring sizes and buffers: OpenBSD uses 1024-entry rings with an mbuf cluster per RX slot; here every slot owns a
- * fixed 2 KB DMA buffer that frames are copied through. */
+ * fixed 2 KB DMA buffer that frames are copied through. 1024 receive slots hold 5 ms of full frames at 2.5 Gbit/s
+ * (256 held 1.2 ms, less than the work loop can be kept waiting on a busy machine); transmit has the output queue
+ * behind it. */
 #define RGE_TX_CNT		256
-#define RGE_RX_CNT		256
+#define RGE_RX_CNT		1024
 #define RGE_BUF_SIZE		2048
+#define RGE_RX_PAGES		(RGE_RX_CNT * RGE_BUF_SIZE / 4096)
 #define RGE_MAX_FRAME		(ETHERMTU + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN)
 #define RGE_MAX_MCAST		64
 
@@ -75,9 +78,10 @@ struct rge_softc {
 	uint32_t		rge_hwrev;
 	const char		*rge_chipname;
 	uint32_t		rge_flags;
-#define RGE_FLAG_DESCV2		0x00000001
-#define RGE_FLAG_MSI		0x00000002
-#define RGE_FLAG_MULTIVEC	0x00000004
+#define RGE_FLAG_RXDESCV2	0x00000001
+#define RGE_FLAG_TXDESCV2	0x00000002
+#define RGE_FLAG_MSI		0x00000004
+#define RGE_FLAG_MULTIVEC	0x00000008
 
 	/* the firmware tables (OpenBSD: rge_loadfirmware) */
 	const struct rge_pair	*rge_macp;
@@ -85,7 +89,10 @@ struct rge_softc {
 	int			rge_nmac;
 	int			rge_nphy;
 	uint16_t		rge_rcodever;
-	uint64_t		rge_mcodever;	/* RTL8126: MAC microcode version (rge_mac_config_ext_mcu) */
+	int			rge_rcodefound;	/* that version as the driver first found it, -1 before */
+	uint16_t		rge_rcodewant;	/* the one this driver loads, 0: it loads none for this chip */
+	uint16_t		rge_rcodenow;	/* and as read back after the setup */
+	uint64_t		rge_mcodever;	/* MAC microcode version (rge_mac_config_mcu) */
 
 	uint32_t		rge_intrs;
 	int			rge_timerintr;
@@ -98,6 +105,9 @@ struct rge_softc {
 	int			sc_promisc;	/* IFF_PROMISC */
 	int			sc_allmulti;	/* IFF_ALLMULTI */
 	int			sc_timer;	/* if_timer, the TX watchdog */
+	volatile int		sc_masked;	/* the filter has masked the interrupts for this pass */
+	int			sc_linkchg;	/* rge_intr saw a link change: the IOKit side reads the link and clears it */
+	uint32_t		sc_linkintrs;	/* how many times it saw one */
 	int			sc_link;	/* link state as rge_link_state last saw it */
 	enum rge_media		sc_media;	/* the selected medium */
 	int			sc_media_fdx;
@@ -112,7 +122,7 @@ struct rge_softc {
 	uint8_t			*rge_tx_buf;
 	uint64_t		rge_tx_buf_pa;
 	uint8_t			*rge_rx_buf;
-	uint64_t		rge_rx_buf_pa;
+	uint64_t		rge_rx_page_pa[RGE_RX_PAGES];	/* 2 MB in one physical piece may not exist */
 	int			rge_txq_prodidx;
 	int			rge_txq_considx;
 	int			rge_rxq_considx;
@@ -128,13 +138,44 @@ struct rge_softc {
 	void			(*sc_txdone)(void *ctx);
 	void			(*sc_ierror)(void *ctx);
 	void			(*sc_oerror)(void *ctx, int collisions);
+	void			(*sc_random)(void *buf, unsigned len);
 	uint32_t		(*sc_cfg_read32)(void *ctx, int off);
 	void			(*sc_cfg_write32)(void *ctx, int off, uint32_t val);
 	void			*sc_cfg_ctx;
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
 
+/* the PHY as it is now, for the log and the report (standard registers only): see rge_phy_state */
+struct rge_phystate {
+	uint32_t	id;		/* PHY identifier, registers 2 and 3 */
+	uint16_t	physt;		/* the MAC's view of the link, RGE_PHYSTAT */
+	uint16_t	bmsr;		/* basic status: 0x0004 link, 0x0020 negotiation finished */
+	uint16_t	partner;	/* what the other end offers, 0: nobody answered */
+	uint16_t	partner1g;	/* the same for gigabit */
+};
+
+/* interrupts that never arrive (AnathemaRGE.cpp's timer): see rge_lost_intr */
+struct rge_lostintr {
+	uint32_t	seen;		/* interrupts handled */
+	uint32_t	last;		/* seen at the last check */
+	uint32_t	missed;		/* checks in a row that found work nobody signalled */
+	uint32_t	lossy;		/* the same, not in a row: RGE_LOSTINTR_COST each, less one per good check */
+};
+#define RGE_LOSTINTR_MAX	3
+#define RGE_LOSTINTR_COST	16
+#define RGE_LOSTINTR_LOSSY	64
+static inline int rge_polling(const struct rge_lostintr *l) {
+	return l->missed >= RGE_LOSTINTR_MAX || l->lossy >= RGE_LOSTINTR_LOSSY;
+}
+
+static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
+	return sc->rge_rx_page_pa[i / 2] + (uint64_t)(i & 1) * RGE_BUF_SIZE;
+}
+
 /* rge.cpp */
+int	rge_known(uint32_t hwrev);
+int	rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void *ctx, int pm);
+int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);
 int	rge_attach(struct rge_softc *);
 int	rge_init(struct rge_softc *);
 void	rge_stop(struct rge_softc *);
@@ -148,15 +189,20 @@ int	rge_tx_free(struct rge_softc *);
 int	rge_ifmedia_upd(struct rge_softc *);
 int	rge_get_link_status(struct rge_softc *);
 int	rge_link_speed(struct rge_softc *, int *fdx);
+void	rge_phy_state(struct rge_softc *, struct rge_phystate *);
 void	rge_tick(struct rge_softc *);
 int	rge_stats_read(struct rge_softc *);
 
-/* register access (OpenBSD: bus_space over the BAR) */
+/* register access (OpenBSD: bus_space over the BAR); tests/ puts a simulated chip in its place */
+#ifdef RGE_HOST_TEST
+#include "tests/fakechip.h"
+#else
 #define RGE_WRITE_4(sc, reg, val) (*(volatile uint32_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_WRITE_2(sc, reg, val) (*(volatile uint16_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_WRITE_1(sc, reg, val) (*(volatile uint8_t *)((sc)->rge_regs + (reg)) = (val))
 #define RGE_READ_4(sc, reg)	(*(volatile uint32_t *)((sc)->rge_regs + (reg)))
 #define RGE_READ_2(sc, reg)	(*(volatile uint16_t *)((sc)->rge_regs + (reg)))
 #define RGE_READ_1(sc, reg)	(*(volatile uint8_t *)((sc)->rge_regs + (reg)))
+#endif
 
 #endif /* ANATHEMA_RGE_VAR_H */

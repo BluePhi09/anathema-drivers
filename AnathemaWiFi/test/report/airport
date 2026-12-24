@@ -1,0 +1,18 @@
+      Interfaces:
+        en1:
+          MAC Address: a4:c3:f0:11:22:33
+          Status: Connected
+          Current Network Information:
+            Familie Beispiel:
+              PHY Mode: 802.11a
+              Channel: 36 (5GHz, 20MHz)
+              Network Type: Infrastructure
+              Security: WPA2 Personal
+              Signal / Noise: -51 dBm / -95 dBm
+              Transmit Rate: 54
+          Other Local Wi-Fi Networks:
+            Security: Geheim:
+              PHY Mode: 802.11ax
+              Security: WPA2 Personal
+            Nachbar:
+              PHY Mode: 802.11n

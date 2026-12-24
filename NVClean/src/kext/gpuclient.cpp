@@ -159,7 +159,6 @@ static void pollThread(void *)
             else untold = true;
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
-        bool left = false;
         const bool shorter = nvc_accel_rule(NVC_RULE_ACCOUNT) && nvc_accel_rule(NVC_RULE_LIMIT) && lostTime.over(mk_now_ns());
         const uint32_t want = shorter && NVC_LIMIT_SHORT_MS < nvc_accel_limit_ms() ? NVC_LIMIT_SHORT_MS : 0;
         if (want != limitNow) {
@@ -169,10 +168,9 @@ static void pollThread(void *)
             IOLockLock(pollLock);
             continue;
         }
-        if (shorter) left = true;       // comes back to look whether it has worn off
-        if (busy || left) {
+        if (busy || shorter) {         // shorter: comes back to look whether it has worn off
             uint64_t deadline;
-            clock_interval_to_deadline(busy ? 2 : 100, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
         } else if (untold && workLog()) {
             IOLockSleepDeadline(pollLock, &pollEvent, nextTell, THREAD_UNINT);
@@ -484,7 +482,7 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
                                    IOUserClient **handler)
 {
     if (type != AGPU_CLIENT_TYPE) return IOService::newUserClient(owningTask, securityID, type, properties, handler);
-    if (!up || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
+    if (!up || ended || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
     if (!pollInit()) return kIOReturnNoMemory;
     if (!clientsLock) {

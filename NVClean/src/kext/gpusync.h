@@ -27,7 +27,7 @@ void gsync_signal(GSync *s, uint64_t value);
 // Back to 0 (binary syncs re-armed); pending bindings are dropped.
 void gsync_reset(GSync *s);
 // A call passes on up to 512 transfers before it returns, its own first; a chain that is longer goes on by itself on the module's
-// thread. This does the next 512 and says whether some are left: for tests.
+// thread, each program in turn. This is one turn: it does the next 512 and says whether some are left: for tests.
 bool gsync_rest(void);
 // "Submitted": a signal for this point is known to come (a bound fence, a CPU signal, a transfer). For waits with
 // GSYNC_WAIT_SUBMITTED (Vulkan's wait-before-signal across processes).

@@ -27,7 +27,7 @@
 			<key>IOClass</key>
 			<string>AnathemaRGE</string>
 			<key>IOPCIMatch</key>
-			<string>0x812510ec 0x812610ec</string>
+			<string>0x812510ec 0x812610ec 0x300010ec</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>

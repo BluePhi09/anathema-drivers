@@ -186,9 +186,11 @@ private:
 		bool valid;
 		anxwifi::WiFiScanResult r;
 		uint16_t iesLen;
+		uint32_t seen;
 		uint8_t ies[0x800];
 	};
-	static constexpr int kMaxBss = 24;
+	static constexpr int kMaxBss = 128;	/* a block of flats shows dozens: the one being joined must stay */
+	uint32_t bssSeen = 0;	/* counts scan results, for the age of an entry */
 	Bss *bss = nullptr;
 	Bss *findBss(const uint8_t *bssid);
 };
