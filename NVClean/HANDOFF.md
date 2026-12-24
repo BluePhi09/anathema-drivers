@@ -210,7 +210,7 @@ README, "agpu-smoke on a card". New: `--limits`, `--speed`, `--log FILE`, and `t
 **Vulkan works on the GTX 1650.** 22 December, one boot of `0115a4f4c01d` (lit at 7.619 s): NVK names it `NVIDIA GeForce GTX 1650 (NVK TU116)`, Vulkan 1.4.370, and `nvkprobe` and all seven parts of `nvkwork` pass, each with its
 data read back: copy 4/4, sync 5/5, fill 4/4, sparse 5/5, image 5/5, compute 5/5, draw 5/5, no wrong word and no wrong pixel. These are small tests by one program at a time. Not run: `fault`, longer loads, two programs, the conformance cases.
 
-`tools/nvk/build.sh` builds NVK with destinal's port, `nvkprobe` and `nvkwork` for macOS on Linux, from pinned public sources and without Apple's SDK; two builds gave the same bytes. `tools/nvk/run.sh` runs them from a FAT32 stick.
+`tools/nvk/build.sh` builds NVK with destinal's port, `nvkprobe`, `nvkwork` and the installer's tarball for macOS on Linux, from pinned public sources and compilers and without Apple's SDK; the same bytes on every machine. `tools/nvk/run.sh` runs them from a FAT32 stick.
 Order and details: [docs/VULKAN-TU116.md](docs/VULKAN-TU116.md).
 
 ### How those two builds were tested before their boots

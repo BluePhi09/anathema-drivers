@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) buffer B { uint b[]; };
+layout(push_constant) uniform P { uint mul, add; };
+shared uint s[64];
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    s[gl_LocalInvocationIndex] = a[i] * mul;
+    barrier();
+    b[i] = s[63 - gl_LocalInvocationIndex] + add + i;      // the mirrored invocation's value: needs shared memory and the barrier
+}
