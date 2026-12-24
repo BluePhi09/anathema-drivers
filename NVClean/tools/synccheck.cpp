@@ -114,6 +114,14 @@ int main()
             CHECK(gsync_value(l[1900]) == 1);
             settle();
             for (GSync *x : l) CHECK(gsync_value(x) == 1);
+            /* reset where a long chain has just got to: what was reached before is still passed on */
+            for (GSync *x : l) gsync_reset(x);
+            for (int k = 0; k + 1 < 2000; k++) CHECK(!gsync_transfer(l[k + 1], 1, l[k], 1));
+            gsync_signal(l[0], 1);
+            int at = 0; while (at < 1998 && gsync_value(l[at + 1])) at++;
+            CHECK(at < 1998); gsync_reset(l[at]); settle();
+            CHECK(gsync_value(l[at]) == 0 && gsync_value(l[at + 1]) == 1 && gsync_value(l[1999]) == 1);
+            gsync_signal(l[at], 1);
             /* an object that dies while its transfers wait can't be found by its token any more */
             freedCount = 0;
             for (GSync *x : l) gsync_unref(x);
@@ -122,6 +130,44 @@ int main()
             gsync_export(a, tok); gsync_unref(a);
             CHECK(!gsync_import(tok)); settle(); CHECK(freedCount == 65);
             gsync_unref(own); gsync_unref(to);
+        }
+        /* one program's leftovers don't wait for another's: that one leaves more behind with each call, without a pause */
+        {
+            int one, two;
+            GSync *l[1200], *m[40][700];
+            for (GSync *&x : l) x = gsync_create(0, countFreed, &one);
+            for (int k = 0; k + 1 < 1200; k++) CHECK(!gsync_transfer(l[k + 1], 1, l[k], 1));
+            for (auto &c : m) { for (GSync *&x : c) x = gsync_create(0, countFreed, &two); for (int k = 0; k + 1 < 700; k++) CHECK(!gsync_transfer(c[k + 1], 1, c[k], 1)); }
+            for (int k = 0; k < 30; k++) gsync_signal(m[k][0], 1);
+            gsync_signal(l[0], 1);
+            int turns = 0;
+            while (turns < 9 && !gsync_value(l[1199])) { gsync_signal(m[30 + turns++][0], 1); gsync_rest(); }
+            CHECK(turns <= 4);
+            for (auto &c : m) gsync_signal(c[0], 1);
+            settle();
+            for (auto &c : m) { CHECK(gsync_value(c[699]) == 1); for (GSync *x : c) gsync_unref(x); }
+            freedCount = 0; for (GSync *x : l) gsync_unref(x);
+            settle(); CHECK(freedCount == 1200);
+            /* more programs at once than there are lists: nothing is lost */
+            static char who[300 * 64]; GSync *h[300][2];
+            for (int i = 0; i < 300; i++) {
+                for (GSync *&x : l) x = gsync_create(0, countFreed, who + i * 64);
+                for (int k = 0; k + 1 < 1200; k++) CHECK(!gsync_transfer(l[k + 1], 1, l[k], 1));
+                h[i][0] = l[0]; h[i][1] = l[1199];
+                for (int k = 1; k < 1199; k++) gsync_unref(l[k]);
+            }
+            for (auto &x : h) gsync_signal(x[0], 1);
+            CHECK(settle() >= 300);
+            freedCount = 0;
+            for (auto &x : h) { CHECK(gsync_value(x[1]) == 1); gsync_unref(x[0]); gsync_unref(x[1]); }
+            settle(); CHECK(freedCount == 600);
+        }
+        /* a channel that goes away: points of finished work that nobody has signalled yet are signalled, the others aren't */
+        {
+            GSync *a = gsync_create(0); GFenceCtx *f = gsync_fence_ctx_create();
+            for (uint64_t k = 1; k <= 1000; k++) CHECK(gsync_bind(a, k, f, k));
+            CHECK(gsync_fence_complete(f, 700) && gsync_value(a) == 64);
+            gsync_fence_ctx_destroy(f); CHECK(gsync_value(a) == 700); gsync_unref(a);
         }
         /* a million points on one finished job: in pieces too, in the order they came, and a new one at the end costs no walk through them */
         for (int lost = 0; lost < 2; lost++) {
