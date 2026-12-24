@@ -250,6 +250,7 @@ public:
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	void clearEvents(uint32_t mask)
 	{
 		IOLockLock(evLock);
@@ -1536,6 +1537,23 @@ int QwxBackend::doScan(const WiFiScanRequest &q)
 	return r;
 }
 
+/* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
+ * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
+uint32_t QwxBackend::waitScan(uint32_t mask, uint32_t ms)
+{
+	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
+	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	if (!(got & EV_EAPOL))
+		return got;
+	if (!(got & mask)) {
+		LOG("a key message from the access point: the scan ends early");
+		abortScan();
+		got |= waitEvents(mask, 1000);
+	}
+	post(EV_EAPOL);
+	return got & mask;
+}
+
 int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
 {
 	int r;
@@ -1549,7 +1567,7 @@ int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
 		LOG("scan refused (%d)", r);
 		return wifiErr(r);
 	}
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT, kScanMs);
+	uint32_t got = waitScan(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT, kScanMs);
 	if (got & (EV_FW_ERROR | EV_QUIT))
 		post(got & (EV_FW_ERROR | EV_QUIT));
 	if (!(got & EV_SCAN_DONE)) {

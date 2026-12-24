@@ -50,7 +50,7 @@ static struct sta_ctx {
 	struct mlme mlme;
 	/* scan */
 	struct ieee80211_scan_request *scan; struct cfg80211_ssid scan_ssid; u8 scan_ies[2][160];
-	struct { struct ieee80211_channel *ch; bool probe; } todo[64]; u32 ntodo, todo_at, scan_tries;	/* channels of this scan, and the next */
+	struct { struct ieee80211_channel *ch; bool probe; } todo[64]; u32 ntodo, todo_at, scan_tries, pieces;	/* channels of this scan, and the next */
 	bool scanning, scan_abort, hold; struct wiphy_delayed_work scan_work;
 	u32 in_flight; struct sk_buff_head held;		/* frames the driver has; those that wait for the end of a hold */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
@@ -1317,11 +1317,13 @@ static void scan_worker(struct wiphy *w, struct wiphy_work *x)
 	if (S.scan_abort || S.dead || !S.started) {
 		scan_finish(-ECANCELED);
 	} else if (S.scan && S.todo_at < S.ntodo && S.joined) {
-		/* a piece is done and the card back on its channel: the frames that waited have a turn before the next */
+		/* A piece is done and the card back on its channel: the frames that waited have a turn before the next. Every other time a
+		 * longer one: an access point repeats its key messages every second, and a rhythm of half a second, a piece and
+		 * 150 ms, hid all four from us */
 		kfree(S.scan);
 		S.scan = NULL;
 		hold_end();
-		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, 150);
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, (S.pieces++ & 1) ? 400 : 150);
 	} else {
 		kfree(S.scan);
 		S.scan = NULL;

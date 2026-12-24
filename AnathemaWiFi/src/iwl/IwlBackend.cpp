@@ -382,6 +382,7 @@ public:
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	virtual int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
 	    uint32_t *respLen = nullptr, uint32_t ms = 2000);
 	virtual int sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
@@ -2305,10 +2306,27 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	return finishScan(scanStart);
 }
 
+/* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
+ * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
+uint32_t IwlBackend::waitScan(uint32_t mask, uint32_t ms)
+{
+	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
+	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	if (!(got & EV_EAPOL))
+		return got;
+	if (!(got & mask)) {
+		LOG("a key message from the access point: the scan ends early");
+		abortScan();
+		got |= waitEvents(mask, 1000);
+	}
+	post(EV_EAPOL);
+	return got & mask;
+}
+
 /* wait for a scan the firmware has taken, and count what came in since it started */
 int IwlBackend::finishScan(uint64_t scanStart)
 {
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
+	uint32_t got = waitScan(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
 		iwl_umac_scan_abort ab = { scanUid, 0 };

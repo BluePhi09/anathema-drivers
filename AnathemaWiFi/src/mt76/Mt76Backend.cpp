@@ -323,6 +323,7 @@ public:
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	int mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, void *resp = nullptr, uint32_t *respLen = nullptr,
 	    uint32_t ms = 3000, bool quiet = false);
 	bool sendChunk(const uint8_t *d, uint32_t len);
@@ -2487,6 +2488,23 @@ int Mt76Backend::removeGroupKey()
 	return mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
 }
 
+/* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
+ * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
+uint32_t Mt76Backend::waitScan(uint32_t mask, uint32_t ms)
+{
+	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
+	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	if (!(got & EV_EAPOL))
+		return got;
+	if (!(got & mask)) {
+		LOG("a key message from the access point: the scan ends early");
+		abortScan();
+		got |= waitEvents(mask, 1000);
+	}
+	post(EV_EAPOL);
+	return got & mask;
+}
+
 /* ---- scan ---------------------------------------------------------------------------------------------------- */
 
 /* one scan command over CHANS; true when the firmware says it is done */
@@ -2533,7 +2551,7 @@ bool Mt76Backend::hwScan(const uint8_t *chans, unsigned n, bool passive, const W
 	IOLockUnlock(evLock);
 	if (mcu(MCU_CE_CMD(MCU_CE_CMD_START_HW_SCAN), &s, sizeof s, false))
 		return false;
-	if (waitEvents(EV_SCAN_DONE | EV_QUIT, 15000) & EV_SCAN_DONE)
+	if (waitScan(EV_SCAN_DONE | EV_QUIT, 15000) & EV_SCAN_DONE)
 		return true;
 	struct { uint8_t seq, ext, rsv[2]; } MT_PACKED ca = { scanSeq, 0, {} };
 	mcu(MCU_CE_CMD(MCU_CE_CMD_CANCEL_HW_SCAN), &ca, sizeof ca, false);
