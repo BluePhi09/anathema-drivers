@@ -132,10 +132,11 @@ static void chargeLocked(Chan *c, uint64_t ns)
 {
     if (c->uid == kWindowServer || !ns) return;
     lostTime.add(c->uid, ns, mk_now_ns());
-    const uint32_t n = strikes.add(c->program, mk_now_ns());
-    if (n >= Strikes::kMost) anyOut = true;
+    const Strikes::Verdict v = strikes.add(c->program, mk_now_ns());
+    if (v != Strikes::kGoesOn) anyOut = true;
     mk_log("work: %s[%d] of user %u kept the card from others for %llu ms%s", c->name, c->pid, c->uid, (unsigned long long)(ns / 1000000),
-           n >= Strikes::kMost ? ": the third time, it gets no more work onto the card until the next start" : "");
+           v == Strikes::kProgramOut ? ": too often, this program gets no more work onto the card until the next start"
+           : v == Strikes::kProcessOut ? ": the third time, this process gets no more work onto the card" : "");
 }
 static bool programOut(const Program &p)
 {
@@ -248,7 +249,7 @@ static void pollAdd(Chan *c)
     c->pid = proc_selfpid();
     c->uid = kauth_cred_getuid(kauth_cred_get());
     proc_selfname(c->name, sizeof(c->name));
-    program_id(c->program.id);
+    program_id(c->program.id, &c->program.process);
     IOLockLock(pollLock);
     c->id = ++chanIds;
     // WindowServer's jobs are short, and to interrupt it helps nobody
@@ -539,7 +540,7 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
     if (!pollInit()) return kIOReturnNoMemory;
     if (anyOut && kauth_cred_getuid(kauth_cred_get()) != kWindowServer) {
         Program p;
-        program_id(p.id);
+        program_id(p.id, &p.process);
         if (programOut(p)) return kIOReturnNotPermitted;
     }
     if (!clientsLock) {

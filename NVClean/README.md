@@ -63,8 +63,9 @@ limits, and have the faults listed below: **none of them may be handed out**). T
 - **Root, WindowServer (user 88) and the console user's programs**, as AnathemaVirtGPU: every program of every user who is logged in at the machine
   (`kIOClientPrivilegeLocalUser`), with no question to the user. AnathemaMetal opens it inside each app, so Metal in apps needs it. `nvc_gpuclient=0`
   narrows it to root and WindowServer. So does `nvc_accel=0`, and so does the driver itself in a start in which it took the desktop back from the card.
-- **A program whose work the driver had to end three times** because it kept the card from everybody else gets no new connection, and no more work onto the card, until
-  the next start. A program is its code, whoever runs it: starting it again changes nothing, and the user's other programs go on (`src/kext/strikes.h`). WindowServer is never refused.
+- **A process whose work the driver had to end three times**, because it kept the card from everybody else, gets no new connection and no more work onto the card. A new process of the
+  same program gets the card again, so a browser goes on once it has started its graphics process anew. After nine such jobs of one program within 30 minutes, in however many
+  processes, the program is out until the next start. A program is its code, whoever runs it; other programs go on (`src/kext/strikes.h`). WindowServer is never refused.
 - **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
 
   | | One program | All together |

@@ -201,7 +201,8 @@ static bool desktopCard;                // the card draws the desktop
 static bool desktopTaken;               // ... and it was taken back
 extern "C" int mk_desktop_offered(void) { return desktopCard && !desktopTaken; }
 static uint32_t programAdd;             // another program behind the same task
-extern "C++" void program_id(uint8_t id[20]) { memset(id, 0, 20); const uint64_t v = (uint64_t)(uintptr_t)program * 1000 + programAdd; memcpy(id, &v, 8); }
+static uint64_t processAdd;             // another process of the same program
+extern "C++" void program_id(uint8_t id[20], uint64_t *process) { memset(id, 0, 20); const uint64_t v = (uint64_t)(uintptr_t)program * 1000 + programAdd; memcpy(id, &v, 8); *process = v * 1000 + processAdd; }
 extern "C++" bool nvc_desktop_card(void) { return desktopCard; }
 extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
@@ -1050,35 +1051,44 @@ static void endlessDraw(int)
     CHECK(each[0] >= 900 && each[4] < 400);                     // ACCOUNT: the fourth is over three seconds
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
-// the third job that had to be ended is a program's last one: no connection, no channel's work; the user's other programs and WindowServer go on
+// The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
+// the program gets the card, until the program has had nine. The user's other programs and WindowServer go on all the time.
+static void endOne(Party ws)
+{
+    Party bad = party(501, (task_t)2);
+    model_endless = 1;
+    C = bad.c;
+    CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+    usleep(20000);
+    CHECK(turn(ws, 6000) < 1300);
+    CHECK(!IOServiceClose(bad.c));
+    usleep(20000);
+}
+static int opens(uid_t uid, task_t t)
+{
+    unsigned c = 0;
+    test_uid = uid; program = t;
+    const int rc = IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c);
+    if (!rc) CHECK(!IOServiceClose(c));
+    return rc;
+}
 static void strikesOut(int)
 {
     ruleArg();
-    Party ws = party(88, (task_t)8), good = party(501, (task_t)3), spare = party(501, (task_t)2);       // spare: the bad program's, idle until then
-    unsigned c = 0;
-    for (int i = 0; i < 3; i++) {
-        test_uid = 501; program = (task_t)2;
-        CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));                       // twice is not three times
-        Party bad = party(501, (task_t)2);
-        model_endless = 1;
-        C = bad.c;
-        CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
-        usleep(20000);
-        CHECK(turn(ws, 6000) < 1300);
-        CHECK(!IOServiceClose(bad.c));
-        usleep(20000);
-    }
-    test_uid = 501; program = (task_t)2;
-    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) == (int)kIOReturnNotPermitted);
-    test_uid = 0;                                                                                       // nor for another user
-    CHECK(IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) == (int)kIOReturnNotPermitted);
+    Party ws = party(88, (task_t)8), good = party(501, (task_t)3), spare = party(501, (task_t)2);       // spare: the first bad process's, idle until then
+    for (int i = 0; i < 3; i++) { CHECK(!opens(501, (task_t)2)); endOne(ws); }                          // twice is not three times
+    CHECK(opens(501, (task_t)2) == (int)kIOReturnNotPermitted);
     test_uid = 501; C = spare.c;
     CHECK(execN((uint32_t)spare.ch, nullptr, 0, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnNoDevice);
-    program = (task_t)3;
-    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));
-    CHECK(turn(good, 1000) < 1000 && turn(ws, 1000) < 1000);
-    test_uid = 88; program = (task_t)2;
-    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));
+    for (processAdd = 1; processAdd < 4; processAdd++) {                                                // two jobs each: seven, eight and nine in the third and fourth
+        CHECK(!opens(501, (task_t)2));
+        endOne(ws); endOne(ws);
+    }
+    processAdd = 9;
+    CHECK(opens(501, (task_t)2) == (int)kIOReturnNotPermitted && opens(0, (task_t)2) == (int)kIOReturnNotPermitted);     // nor for another user
+    CHECK(!opens(501, (task_t)3) && turn(good, 1000) < 1000 && turn(ws, 1000) < 1000);
+    CHECK(!opens(88, (task_t)2));
+    test_uid = 501;
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c) && !IOServiceClose(spare.c));
 }
 static void reserve(int)

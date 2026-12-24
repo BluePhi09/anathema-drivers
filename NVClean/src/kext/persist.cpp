@@ -766,12 +766,14 @@ void persist_result(const char *r)
 
 // ---- which program is this (strikes.h) ---------------------------------------------------------------------------------
 extern "C" const uint8_t *cs_get_cdhash(proc_t p);
+extern "C" uint64_t proc_uniqueid(proc_t p);
 extern "C" vnode_t proc_getexecutablevnode(proc_t p);         // with an iocount
 
-void program_id(uint8_t id[20])
+void program_id(uint8_t id[20], uint64_t *process)
 {
     bzero(id, 20);
     proc_t const p = proc_self();
+    *process = proc_uniqueid(p);
     if (const uint8_t *h = cs_get_cdhash(p)) { memcpy(id, h, 20); proc_rele(p); return; }
     if (vnode_t v = proc_getexecutablevnode(p)) {      // no signature: the file
         struct vnode_attr a;
