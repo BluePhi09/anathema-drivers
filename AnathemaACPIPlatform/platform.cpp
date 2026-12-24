@@ -48,6 +48,9 @@ bool AnathemaPlatform::initACPI() {
     if (!rsdp) { IOLog("AnathemaACPI: no RSDP in /efi/configuration-table\n"); return false; }
     anacpiSetRsdp(rsdp);
     anacpiFindS3Block();
+    // As Linux and FreeBSD: take a method without a Return for one that returns its last result. AMD's ALIB needs it, and
+    // on laptops that call it from _PSR nobody learns otherwise whether the adapter is plugged in.
+    AcpiGbl_EnableInterpreterSlack = TRUE;
     const char *step = "AcpiInitializeSubsystem";
     ACPI_STATUS s = AcpiInitializeSubsystem();
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
