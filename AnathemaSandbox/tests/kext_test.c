@@ -2,6 +2,7 @@
  * stops the test when something is freed with another size than it was made with (kfree panics there), locks that notice
  * a second lock or a missing one, and copyin/copyout on host pointers. AddressSanitizer sees every use after a free. */
 #include <assert.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,12 +208,16 @@ boolean_t PE_parse_boot_argn(const char *a, void *p, int n) {
     return 0;
 }
 static const void *const *reg;
-int mac_policy_register(struct anx_policy_conf *c, unsigned *h, void *x) { reg = c->ops; return 0; }
+static int reg_error;
+int mac_policy_register(struct anx_policy_conf *c, unsigned *h, void *x) { if (!reg_error) reg = c->ops; return reg_error; }
+static jmp_buf panicked;
+static char panic_text[400];
+void panic(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(panic_text, sizeof panic_text, f, a); va_end(a); longjmp(panicked, 1); }
 void sysctl_register_oid(struct sysctl_oid *o) { (void)o; }
 int fk_out(struct sysctl_req *r, const void *p, size_t n) { if (r->len + n <= r->cap) memcpy(r->out + r->len, p, n); r->len += n; return 0; }
 lck_grp_t *lck_grp_alloc_init(const char *n, int a) { static lck_grp_t g; return &g; }
-lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *g, int a) { static lck_mtx_t l[8]; static int n; assert(n < 8); return &l[n++]; }
-lck_spin_t *lck_spin_alloc_init(lck_grp_t *g, int a) { static lck_spin_t l[4]; static int n; assert(n < 4); return &l[n++]; }
+lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *g, int a) { static lck_mtx_t l[32]; static int n; assert(n < 32); return &l[n++]; }
+lck_spin_t *lck_spin_alloc_init(lck_grp_t *g, int a) { static lck_spin_t l[8]; static int n; assert(n < 8); return &l[n++]; }
 void lck_mtx_lock(lck_mtx_t *l) { assert(!l->held); l->held = 1; locked++; }
 void lck_mtx_unlock(lck_mtx_t *l) { assert(l->held); l->held = 0; locked--; }
 void lck_spin_lock(lck_spin_t *l) { assert(!l->held); l->held = 1; locked++; }
@@ -680,6 +685,11 @@ int main(void) {
     uint64_t r4[5] = { (uint64_t)p->pid, 0, (uintptr_t)b, sizeof b, 0 };
     assert(!apply(p, "/Users/a/c") && !call(p, 4, r4) && !strcmp(b, "/Users/a/c")); /* containers are still told */
     exits(p);
+    /* the kernel refuses the policy: the start ends there and says why */
+    reg_error = EEXIST;
+    if (!setjmp(panicked)) anx_sbx_start(0, 0), assert(!"no panic");
+    assert(strstr(panic_text, "AnathemaSandbox") && strstr(panic_text, "error 17"));
+    reg_error = 0;
     /* the real one; two programs are enforced */
     bootargs = "ansb_enforce=1 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
     anx_off = 0, anx_eval_on = anx_enforce_self = 1, anx_conf.ops = anx_ops, anx_L = (struct anx_log){ 0 };

@@ -82,6 +82,7 @@ extern void IOFreeData(void *ptr, vm_size_t size);
 extern uint64_t mach_absolute_time(void);
 extern int printf(const char *, ...);
 extern void kprintf(const char *, ...);
+extern void panic(const char *, ...) __attribute__((noreturn));
 /* A log line that a user's program can cause as often as it likes is written ANX_SAY times per start, then no more: each
  * place counts for itself. */
 #define ANX_SAY 1000
@@ -2221,8 +2222,11 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     printf("AnathemaSandbox: exec spawn attribute %s\n", !anx_eval_on ? "ignored (evaluator off)" : anx_spawnattr_on ?
            "applied (app sandbox: stashed for secinitd; built-in names applied; other names kill the exec, EINVAL)" :
            "logged only (ansb_spawnattr=0)");
-    /* a registered policy must never be unloaded, and Quarantine cannot work without one */
-    return e ? KERN_FAILURE : KERN_SUCCESS;
+    /* without it nothing answers the Sandbox calls and Quarantine doesn't start: configd crashes, and the PC would restart
+     * every minute without a word (tried) */
+    if (e) panic("macOS can't start: its sandbox rules (AnathemaSandbox) were not accepted by the kernel, error %d. If this comes at "
+                 "every start, start from the install stick or put the previous anathema/xkc.bin back.", e);
+    return KERN_SUCCESS; /* a registered policy must never be unloaded */
 }
 
 kern_return_t anx_sbx_stop(kmod_info_t *ki, void *d) { return KERN_FAILURE; }
