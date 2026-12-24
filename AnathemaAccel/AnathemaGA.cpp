@@ -378,7 +378,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 			if (!svc->getProperty("IOAccelRevision")) svc->setProperty("IOAccelRevision", 2ull, 32);
 			svc->removeProperty("Removable");
 			svc->removeProperty("SafeEjectRequested");
-			svc->setProperty(kAnaMetalSwitchKey, true);
+			svc->setProperty(kAnaMetalSwitchKey, kAnaMetalSwitchVersion, 32);
 			svc->setProperty("MetalPluginName", "AnathemaMetal");
 			svc->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
@@ -520,11 +520,15 @@ static void countWindowServers(AnathemaGA *ga)
 	char name[32] = "";
 	proc_selfname(name, sizeof name);
 	const int pid = proc_selfpid();
-	if (strcmp(name, "WindowServer") || pid == st.wsPid) return;
+	if (strcmp(name, "WindowServer") || !anaWindowServerUser(kauth_cred_getuid(kauth_cred_get())) || pid == st.wsPid) return;
 	uint64_t now, ns;
 	clock_get_uptime(&now);
 	absolutetime_to_nanoseconds(now, &ns);
-	if (st.wsPid) st.wsFailed = anaPipeClientsFailed(st.wsFailed, st.wsFrames, (ns - st.wsSince) / 1000000000ull);
+	if (st.wsPid) {
+		const uint64_t lived = (ns - st.wsSince) / 1000000000ull;
+		st.wsFailed = anaPipeClientsFailed(st.wsFailed, st.wsFrames, lived);
+		IOLog("anathema-ga: WindowServer %d has ended after %llu s and %llu frames, the next one is %d (failures %u)\n", st.wsPid, lived, st.wsFrames, pid, st.wsFailed);
+	}
 	st.wsPid = pid;
 	st.wsSince = ns;
 	st.wsFrames = 0;
@@ -534,8 +538,8 @@ static void countWindowServers(AnathemaGA *ga)
 		                "come from the same build of Anathema: install them again)");
 }
 
-// The Metal layer's gate says from WindowServer that it can't draw here (metal_switch.h). Only root and WindowServer's user
-// may; everything else is the family's.
+// The Metal layer's gate says from WindowServer that it can't draw here (metal_switch.h). Only the WindowServer that holds the
+// pipes may; everything else is the family's.
 typedef IOReturn (*ga_setprops_fn)(void *, OSObject *);
 static int setPropertiesSlot()
 {
@@ -551,7 +555,7 @@ static uintptr_t ga_setProperties(void *self, uintptr_t properties, uintptr_t, u
 	if (!off)
 		return ((ga_setprops_fn)gaVT.family[2 + setPropertiesSlot()])(self, (OSObject *)properties);
 	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
-	if (!anaMetalSwitchAllowed(uid)) return kIOReturnNotPrivileged;
+	if (!anaMetalSwitchAllowed(uid, proc_selfpid(), ga->st.wsPid)) return kIOReturnNotPrivileged;
 	OSString *why = OSDynamicCast(OSString, d->getObject(kAnaMetalOffWhyKey));
 	if (off == kOSBooleanTrue && !metalTurnedOff(ga))
 		metalOffNow(ga, why ? why->getCStringNoCopy() : "the Metal layer can't draw");
