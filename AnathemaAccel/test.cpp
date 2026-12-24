@@ -1,7 +1,9 @@
 // host test for metal_policy.h (Metal layer, display pipes) and copywindow.h (the frame copy): clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o /tmp/t && /tmp/t
 #include "metal_policy.h"
 #include "copywindow.h"
+#include "../../metal/runtime/onprocessor.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 
@@ -51,6 +53,13 @@ int main()
 	assert(anaAppsNamer(false, 1, false, true, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
 	assert(anaAppsNamer(true, 0, false, true, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
 	assert(anaAppsNamer(false, 0, true, true, true, true) == kAnaAppsNobody);     // no layer on the disk
+	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
+	for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview"}) {
+		assert(anaProcessorDevice(false, false, app, false));
+		assert(!anaProcessorDevice(true, false, app, true) && !anaProcessorDevice(false, true, app, true));
+	}
+	for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false));
+	assert(anaProcessorDevice(false, false, "Blender", true));
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
 	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
