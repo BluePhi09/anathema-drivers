@@ -53,6 +53,7 @@ struct ScanPipe {
     bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
     bool atSecond;                      // which is shown; pictures are made in the other one
     ScanFlip flip;
+    uint64_t asks, askedAgain;          // flips asked for again on a quiet desktop: since the last frame, since the start
     uint64_t flips, blankNs, blankMaxNs;
     // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
     // they are made, counted and answered as ever, but the surface with the picture from the start stays on the screen
@@ -97,6 +98,9 @@ static void tell(ScanPipe *p, uint64_t seq)
     IOLockUnlock(p->lock);
 }
 
+// Asked for and not reported: either surface may be on the screen.
+static bool flipOpen(ScanPipe *p) { return p->second && nvc_display_flip_pending() == 1; }
+
 // Waits until the last flip has happened, 100 ms at most. 1: it has not, 0: it has, -1: there is no second surface.
 static int blank(ScanPipe *p, uint64_t *took)
 {
@@ -131,7 +135,7 @@ static bool hiddenFree(ScanPipe *p, uint64_t *took)
 // The surface is mapped a window at a time: its pages are mapped by WindowServer already, and every further mapping of a
 // page takes an entry from a small reserve of the kernel (nvos/nv.c, nv_alloc_pages). A whole 2560x1440 frame would take
 // 3600 of the about 4000 a machine with 4 GB has; a window takes 257 at most and gives them back.
-static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
+static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
 {
     const uint64_t size = f.md->getLength(), max = 1024 * 1024;
     const uint32_t px = f.w < p->w ? f.w : p->w;
@@ -155,7 +159,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         const uint64_t t1 = mk_now_ns();
         const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
         for (uint32_t k = 0; k < n; k++, y++) {
-            uint8_t *out = p->va + (p->atSecond ? p->second : 0) + (size_t)y * p->pitch;
+            uint8_t *out = p->va + to + (size_t)y * p->pitch;
             scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)k * f.stride), px, ten);
             if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
         }
@@ -164,7 +168,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
     if (wired) f.md->complete();
-    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (p->atSecond ? p->second : 0) + (size_t)y * p->pitch, (size_t)p->w * 4);
+    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + to + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
     return true;
 }
@@ -177,8 +181,8 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
            "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
            p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
-    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed",
-                         p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed);
+    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
+                         p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed, p->askedAgain);
     p->flips = p->blankNs = p->blankMaxNs = 0;
     p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
@@ -194,14 +198,29 @@ static void worker(void *ctx)
             IOLockUnlock(p->lock);
             uint64_t t;
             if (p->atSecond && p->flip.on) blank(p, &t);
-            if (p->atSecond && nvc_display_flip(0) == 0) p->atSecond = false;
+            if ((p->atSecond || flipOpen(p)) && nvc_display_flip(0) == 0) p->atSecond = false;
             p->flip.on = false;
             IOLockLock(p->lock);
             p->home = true;
             IOLockWakeup(p->lock, &p->home, false);
             continue;
         }
-        if (!p->q.take(&p->cur)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
+        if (!p->q.take(&p->cur)) {
+            // The desktop may stay quiet from here: if the last picture's flip never happens, nobody would see that picture. Asked for again
+            // after a second, three times at most
+            uint64_t until;
+            clock_interval_to_deadline(1000, 1000000, &until);
+            if (p->home || p->asks == 3 || !flipOpen(p)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
+            if (IOLockSleepDeadline(p->lock, &p->q, until, THREAD_UNINT) != THREAD_TIMED_OUT || p->quit || p->goHome || !flipOpen(p)) continue;
+            p->asks++;
+            p->askedAgain++;
+            IOLockUnlock(p->lock);
+            nvc_display_flip_forget();
+            nvc_display_flip(p->atSecond);
+            IOLockLock(p->lock);
+            continue;
+        }
+        p->asks = 0;
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
@@ -227,9 +246,13 @@ static void worker(void *ctx)
         bool twin = false;
         uint64_t blanked = 0;
         bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        const uint64_t shown = p->atSecond ? p->second : 0, other = p->second - shown;     // the same without a second one: 0
         if (card) {
             const bool hidden = hiddenFree(p, &blanked);
-            card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden != p->atSecond ? p->second : 0, &twin);
+            card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden ? other : shown, &twin);
+            // The flip to "shown" is late, and may never happen: until then the other one is on the screen. It gets the picture too, or the
+            // screen would stand still
+            if (card && !hidden && flipOpen(p)) card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, other, &twin);
             const PicScreen made = { (volatile uint32_t *)(p->va + (p->atSecond ? 0 : p->second)), p->pitch, p->w, p->h };
             if (card && hidden && !p->begun && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
                 if (!p->held++) p->heldSince = t1;
@@ -241,12 +264,12 @@ static void worker(void *ctx)
                 } else {
                     p->flip.hold(mk_now_ns(), true);
                     if (p->flip.refused == 1) mk_log("display pipe: flip refused: the pictures go into the surface that is shown for a while (counted from now on)");
-                    card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, p->atSecond ? p->second : 0, &twin);
+                    card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, shown, &twin);
                 }
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f)));
+        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
         const uint64_t t2 = mk_now_ns();
         const bool hold = card && !p->begun && p->held;
         if (ok && !hold && !p->begun) p->begun = true;
