@@ -259,8 +259,37 @@ static int anx_streq0(const char *a, const char *b) {
     return *a == *b;
 }
 static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test their own sandbox stay in report mode */
-static int anx_enforcing(const char *who) {
-    return (anx_enforce && (!anx_enforce_proc[0] || anx_in_names(anx_enforce_proc, who))) || (anx_enforce_self && anx_self_checker(who));
+/* ansb_enforce_own, a sum: whose profile, put on by the program itself, is enforced and not only reported.
+ * 1: programs that are not the system's (sandbox_init: the page, GPU and network helpers of Chromium and Electron, Firefox's
+ *    content processes). They were written to live inside it and trust it to hold a taken-over page back.
+ * 2: the system's own programs that take in what strangers made (anx_hostile_input in calls.h: WebKit's). */
+static int anx_enforce_own;
+static int anx_own(struct proc *p) {
+    if (!anx_enforce_own) return 0;
+    lck_mtx_lock(anx_Pl);
+    struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(p));
+    int own = e && e->own;
+    lck_mtx_unlock(anx_Pl);
+    return own;
+}
+/* Does the rule hold for p, which hands in a profile of its own now? Not for the system's programs: platform code, known by
+ * its hash in the trust list, never by a name, except those of rule 2. Without that list nobody is platform code, launchd neither, and then the
+ * rule holds for nobody. Not for an app with the app sandbox: secinitd wrote that profile, and it brings a container. */
+static int anx_own_rule(struct proc *p, int container) {
+    if (!anx_enforce_own) return 0;
+    if (csproc_get_platform_binary(p)) {
+        /* by the identifier its signature carries; the hash of that signature is in the trust list */
+        const char *id = cs_identity_get(p);
+        return (anx_enforce_own & 2) && id && anx_hostile_input(id);
+    }
+    if (!(anx_enforce_own & 1) || container) return 0;
+    struct proc *init = proc_find(1);
+    int marks = init && csproc_get_platform_binary(init);
+    if (init) proc_rele(init);
+    return marks && !IOTaskHasEntitlement(proc_task(p), "com.apple.security.app-sandbox");
+}
+static int anx_enforcing(struct proc *p, const char *who) {
+    return anx_own(p) || (anx_enforce && (!anx_enforce_proc[0] || anx_in_names(anx_enforce_proc, who))) || (anx_enforce_self && anx_self_checker(who));
 }
 
 /* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL */
@@ -686,7 +715,7 @@ static int anx_decide_as(int enf, struct proc *p, const char *who, struct anx_pr
     int d = anx_sb_check(0, &f->sbp, q, &r);
     anx_ws_end(&ws);
     if (!d) return 0;
-    if (enf < 0) enf = anx_enforcing(who);
+    if (enf < 0) enf = anx_enforcing(p, who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
     return enf ? r.err : 0;
 }
@@ -983,7 +1012,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     struct anx_sbp_why why = { 0, 0 };
     int e = 0, what = ANX_APPLY_NEW;
     proc_selfname(who, sizeof who);
-    int enf = anx_enforcing(who);
+    int own = anx_own_rule(p, r[2] && r[3]), enf = own || anx_enforcing(p, who);
     struct anx_prof *f = r[0] && r[1] ? anx_prof_load(p, r[0], (uint32_t)r[1], &why, &e) : 0;
     if (!f && e != EINVAL) {
         /* no bytes, unreadable bytes, no memory: as before the evaluator in report mode */
@@ -1015,7 +1044,7 @@ static int anx_set_profile(struct proc *p, const uint64_t *r) {
     const int evaluated = f != 0;
     const uint64_t hash = f ? f->hash : 0;
     lck_mtx_lock(anx_Pl);
-    e = anx_proc_apply(&anx_P, proc_uniqueid(p), proc_pid(p), f, enf, &what);
+    e = anx_proc_apply(&anx_P, proc_uniqueid(p), proc_pid(p), f, enf, own, &what);
     anx_prof_drop(&anx_P, f);
     f = 0; /* gone by now when the process kept another profile */
     lck_mtx_unlock(anx_Pl);
@@ -1333,7 +1362,7 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     if (!e && le) {
         /* lookup failed: denied with that errno, logged once per (target, operation) like a rule */
         struct anx_sbr r = { ANX_A_DENY | ANX_A_REPORT, le, -2, 1, 0, 0, 0, 0 };
-        int enf = anx_enforcing(who);
+        int enf = anx_enforcing(t, who);
         anx_report(who, proc_pid(t), opn, subj, &r, enf, asker);
         uint64_t rv = (uint64_t)le;
         if (enf) e = copyout(&rv, a[0], 8);
@@ -1345,9 +1374,10 @@ static int anx_check_op(const uint64_t *a, const char *op) {
     if (vp) vnode_put(vp);
     if (val) IOFreeData(val, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
+    int held = anx_enforcing(t, who);
     proc_rele(t);
     /* report mode answers as before: 0, the answer left "allowed" */
-    return e > 0 && anx_enforcing(who) ? e : 0;
+    return e > 0 && held ? e : 0;
 }
 
 /* ---- call 21, sandbox_check_bulk (bulk.h) ----
@@ -1389,7 +1419,7 @@ static int anx_bulk_target(void *v, int pid, uint32_t ver) {
     x->ver = ver;
     anx_strlcpy(x->who, proc_best_name(x->t), sizeof x->who);
     x->f = anx_prof_get(x->t, &x->c);
-    if (x->f && !anx_enforcing(x->who)) anx_prof_put(x->f, x->c), x->f = 0;
+    if (x->f && !anx_enforcing(x->t, x->who)) anx_prof_put(x->f, x->c), x->f = 0;
     if (x->f && !(x->buf = IOMallocZeroData_external(ANX_PATH_MAX + ANX_DPATH_MAX))) return anx_bulk_done(x), ENOMEM;
     return 0;
 }
@@ -1526,7 +1556,7 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     char who[ANX_WHO], cls[ANX_EXT_CLASS_MAX + 1];
     size_t done = 0;
     proc_selfname(who, sizeof who);
-    int enf = anx_enforcing(who), pid0 = proc_pid(p);
+    int enf = anx_enforcing(p, who), pid0 = proc_pid(p);
     if (!a[4]) return EINVAL;
     if (!a[0] || copyinstr(a[0], cls, sizeof cls, &done) || done < 2) anx_strlcpy(cls, "?", sizeof cls);
     uint64_t fl = a[3];
@@ -1732,7 +1762,7 @@ static int anx_ext_release_call(struct proc *p, const uint64_t *a, int call) {
     if (e) {
         /* an extension we do not hold (a report-mode handle that names nothing, or one released already) */
         anx_xlog("AnathemaSandbox: %d %s: extension release %llu: %d\n", proc_pid(p), who, a[0], e);
-        if (!anx_enforcing(who)) e = 0;
+        if (!anx_enforcing(p, who)) e = 0;
     }
     return e;
 }
@@ -2197,9 +2227,11 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     PE_parse_boot_argn("ansb_enforce", &anx_enforce, sizeof anx_enforce);
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
+    PE_parse_boot_argn("ansb_enforce_own", &anx_enforce_own, sizeof anx_enforce_own);
     PE_parse_boot_argn("ansb_spawnattr", &anx_spawnattr_on, sizeof anx_spawnattr_on);
     anx_enforce = anx_eval_on && anx_enforce;
     anx_enforce_self = anx_eval_on && anx_enforce_self;
+    anx_enforce_own = anx_eval_on && anx_enforce_own;
     /* extension tokens are signed with a key no earlier boot had (spec/14 §3.2) */
     read_random(anx_ext_key, sizeof anx_ext_key);
     uint64_t seed;

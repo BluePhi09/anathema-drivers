@@ -60,6 +60,7 @@ struct anx_proc {
     struct anx_ctr *ctr; /* NULL: no container */
     struct anx_prof *prof; /* the profile it runs (call 0), NULL: none evaluated */
     uint8_t sbx;           /* it has a sandbox: call 0 or 1, or a sandboxed parent */
+    uint8_t own;           /* its profile is one a program that is not the system's put on itself (or a parent did): enforced (sandbox.c, anx_own_rule) */
     struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): shared after a fork until one changes, kept over exec */
     /* the exec's "Sandbox" attribute for an app-sandboxed process (spec/17 §1.3 c): the profile name and container id
      * secinitd reads with call 51. NULL: none. Not inherited by a fork child; the next exec with an attribute replaces it. */
@@ -276,6 +277,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
         c->prof = p->prof;
         c->prof->refs++;
         t->with_prof++;
+        c->own = p->own;
     }
     c->sbx |= p->sbx;
     if (!c->ext.s) anx_ext_share(&c->ext, &p->ext), c->ext.uid = p->ext.uid;
@@ -285,11 +287,12 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
 /* Call 0 for process uid with profile prof (spec/14 §1.8): the same profile object again is 0 and changes nothing;
  * a process that already has a sandbox is EPERM (forbidden-sandbox-reinit) when enforcing; otherwise it now runs
  * prof. In report mode a reinit keeps the first profile (or takes this one when it had none we could evaluate).
+ * own: the program put prof on itself and is held to it from now on, as are its children.
  * *what: 0 new, 1 same, 2 reinit. 0, EPERM (1) or ENOMEM (12). The caller keeps its own reference to prof. */
 #define ANX_APPLY_NEW 0
 #define ANX_APPLY_SAME 1
 #define ANX_APPLY_REINIT 2
-static inline int anx_proc_apply(struct anx_procs *t, uint64_t uid, int pid, struct anx_prof *prof, int enforce, int *what) {
+static inline int anx_proc_apply(struct anx_procs *t, uint64_t uid, int pid, struct anx_prof *prof, int enforce, int own, int *what) {
     struct anx_proc *e = anx_proc_add(t, uid, pid);
     if (!e) return 12;
     if (prof && e->prof == prof) {
@@ -297,9 +300,10 @@ static inline int anx_proc_apply(struct anx_procs *t, uint64_t uid, int pid, str
         return 0;
     }
     *what = e->sbx ? ANX_APPLY_REINIT : ANX_APPLY_NEW;
-    if (e->sbx && enforce) return 1;
+    if (e->sbx && (enforce || e->own)) return 1;
     e->sbx = 1;
     if (prof && !e->prof) {
+        e->own = own && *what == ANX_APPLY_NEW;
         e->prof = prof;
         prof->refs++;
         t->with_prof++;

@@ -114,14 +114,24 @@ static inline int anx_call22_answer(const char *name) { return anx_builtin_known
  * and exits 1 when that works ("sandbox not properly applied"; launchd restarts it every 10 s and Control Center's
  * controls crash without its VoiceShortcuts service). Report mode cannot serve them, so the evaluator enforces their
  * own profile from the start (ansb_enforce_self=0: report mode for them too). */
-static inline int anx_self_checker(const char *who) {
-    static const char *const names[] = { "siriactionsd" };
-    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+static inline int anx_one_of(const char *const *names, unsigned n, const char *who) {
+    for (unsigned i = 0; i < n; i++) {
         const char *a = names[i], *b = who;
         while (*a && *a == *b) a++, b++;
         if (!*a && !*b) return 1;
     }
     return 0;
+}
+static inline int anx_self_checker(const char *who) {
+    static const char *const names[] = { "siriactionsd" };
+    return anx_one_of(names, sizeof names / sizeof *names, who);
+}
+/* signing identifiers of the system's programs that work on what strangers made and put a sandbox on themselves for it:
+ * WebKit's page, network and graphics processes (Safari, Mail, every WKWebView) */
+static inline int anx_hostile_input(const char *id) {
+    static const char *const names[] = { "com.apple.WebKit.WebContent", "com.apple.WebKit.WebContent.CaptivePortal",
+                                         "com.apple.WebKit.WebContent.EnhancedSecurity", "com.apple.WebKit.Networking", "com.apple.WebKit.GPU" };
+    return anx_one_of(names, sizeof names / sizeof *names, id);
 }
 
 /* user-preference-read, managed-preference-read, user-preference-write: the answer is no refusal but says WHERE an app's

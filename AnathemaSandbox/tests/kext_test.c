@@ -47,7 +47,7 @@ void kfree_data_external(void *p, vm_size_t n) { fk_free(p, n, "kfree_data"); }
 /* ---- processes and their signatures ---- */
 struct cs_blob { const char *xml; size_t len; int err; };
 struct vnode { char path[256]; int type, refs, getattrs, nameless /* loaded by its number: its folder is not in memory */; struct cs_blob *csb; };
-struct proc { int pid, ver, uid, refs, platform; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
+struct proc { int pid, ver, uid, refs, platform, tc; const char *ident; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
 static struct proc P[600];
 static int nproc_;
 static struct proc *cur;
@@ -98,10 +98,10 @@ uint32_t cs_entitlement_flags(struct proc *p) { return 0; }
 int cs_restricted(struct proc *p) { return 0; }
 int proc_isinitproc(struct proc *p) { return p->pid == 1; }
 static struct proc *platform_;
-int csproc_get_platform_binary(struct proc *p) { return p == platform_; }
+int csproc_get_platform_binary(struct proc *p) { return p == platform_ || p->tc; }
 boolean_t proc_is_translated(struct proc *p) { return 0; }
 bool proc_is_rsr(struct proc *p) { return 0; }
-const char *cs_identity_get(struct proc *p) { return 0; }
+const char *cs_identity_get(struct proc *p) { return p->ident; }
 struct vnode *proc_getexecutablevnode(struct proc *p) { if (p->exe) p->exe->refs++; return p->exe; }
 off_t proc_getexecutableoffset(struct proc *p) { return 0; }
 int csr_check(uint32_t m) { return EPERM; }
@@ -616,6 +616,55 @@ static void test_bulk(void) {
     exits(ask), exits(none), exits(rep), exits(enf);
 }
 
+/* ansb_enforce_own: who is held to the profile it put on itself */
+static void test_own(void) {
+    struct vnode *f = mkfile("/own", VREG);
+    struct proc *init = mkproc("launchd", 0), *app = mkproc("Browser Helper", 501), *kid = mkproc("kid", 501), *sys = mkproc("mdworker", 501),
+                *boxed = mkproc("boxed", 501), *ent = mkproc("entitled", 501), *late = mkproc("late", 501);
+    init->pid = 1;
+    ent->ents[0] = "com.apple.security.app-sandbox", sys->tc = 1;
+    mkprof(1, ANX_F_PATH, "/other", 0, 5, 0); /* everything but /other is denied */
+    /* off: reported only */
+    assert(!apply(late, 0) && opens(late, f));
+    exits(late);
+    anx_enforce_own = 1;
+    /* no trust list, so launchd is no platform code: nobody is held, the system's programs could not be told apart */
+    assert(!apply(late, 0) && opens(late, f));
+    init->tc = 1;
+    /* what already ran stays as it was; what applies one now is held, and so are its children and what they exec */
+    assert(opens(late, f));
+    assert(opens(app, f) && !apply(app, 0) && !opens(app, f));
+    assert(!forks(app, kid) && !opens(kid, f));
+    exits(app);
+    assert(!opens(kid, f));
+    /* another profile on top is refused and changes nothing, the same one again is fine */
+    assert(!apply(kid, 0));
+    mkprof(1, ANX_F_PATH, "/own", 0, 5, 0);
+    assert(apply(kid, 0) == EPERM && !opens(kid, f));
+    mkprof(1, ANX_F_PATH, "/other", 0, 5, 0);
+    /* never: the system's own programs, whatever their name, and apps whose sandbox the system set up */
+    strcpy(sys->name, "Browser Helper");
+    assert(!apply(sys, 0) && opens(sys, f));
+    assert(!apply(boxed, "/Users/a/Library/Containers/z") && opens(boxed, f));
+    assert(!apply(ent, 0) && opens(ent, f));
+    /* rule 2: the system's page process, known by its signature; not a program that only claims the identifier, and not with rule 1 */
+    struct proc *web = mkproc("web", 501), *web1 = mkproc("web1", 501), *fake = mkproc("fake", 501);
+    web->tc = web1->tc = 1, web->ident = web1->ident = fake->ident = "com.apple.WebKit.WebContent", sys->ident = "com.apple.mdworker";
+    assert(!apply(web1, 0) && opens(web1, f));
+    anx_enforce_own = 2;
+    assert(!apply(web, "/Users/a/Library/Containers/s") && !opens(web, f) && !apply(fake, 0) && opens(fake, f));
+    exits(sys);
+    assert(!apply(sys, 0) && opens(sys, f));
+    anx_enforce_own = 1;
+    exits(web), exits(web1), exits(fake);
+    /* a profile that can't be read is refused, not waved through */
+    prof[4] ^= 0x55;
+    struct proc *bad = mkproc("bad", 501);
+    assert(apply(bad, 0) == EINVAL);
+    anx_enforce_own = 0;
+    exits(kid), exits(sys), exits(boxed), exits(ent), exits(late), exits(bad);
+    init->pid = 9999;
+}
 static void test_sysctls(void) {
     struct proc *u = mkproc("sysctl", 501), *r = mkproc("sysctl", 0);
     int e;
@@ -709,7 +758,7 @@ int main(void) {
     assert(!anx_sbx_start(0, 0));
     int n = 0;
     for (int i = 0; i < 512; i++) n += reg[i] != 0;
-    assert(n == 2 && reg[ANX_SLOT_POLICY_INITBSD] && reg[ANX_SLOT_POLICY_SYSCALL] && !anx_eval_on && !anx_enforcing("x") && !anx_enforcing("siriactionsd"));
+    assert(n == 2 && reg[ANX_SLOT_POLICY_INITBSD] && reg[ANX_SLOT_POLICY_SYSCALL] && !anx_eval_on && !anx_enforcing(cur, "x") && !anx_enforcing(cur, "siriactionsd"));
     assert(!strcmp(anx_sentinel_val, anx_sentinel_off) && strstr(out_, "PROTECTION IS OFF"));
     mkprof(1, ANX_F_PATH, "/a", 0, 5, 5);
     struct proc *p = mkproc("app", 501);
@@ -740,6 +789,7 @@ int main(void) {
     test_long_name();
     test_budget();
     test_bulk();
+    test_own();
     test_sysctls();
     test_long_container();
     test_full_log();

@@ -602,15 +602,15 @@ int main(void) {
         assert(!anx_prof_find(&t, g));
         anx_mem_free(g, sizeof *g + len);
         anx_prof_drop(&t, f);
-        assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_NEW && f->refs == 2 && t.with_prof == 1);
-        assert(!anx_proc_apply(&t, 10, 5, f, 1, &what) && what == ANX_APPLY_SAME && f->refs == 2);
+        assert(!anx_proc_apply(&t, 10, 5, f, 1, 0, &what) && what == ANX_APPLY_NEW && f->refs == 2 && t.with_prof == 1);
+        assert(!anx_proc_apply(&t, 10, 5, f, 1, 0, &what) && what == ANX_APPLY_SAME && f->refs == 2);
         g = anx_mem_alloc(sizeof *g + len);
         memcpy(g, f, sizeof *g + len);
         g->refs = 1;
         assert(!anx_prof_pay(0, len, &g->acct) && g->acct == -1); /* root's: not counted */
         anx_prof_insert(&t, g);
-        assert(anx_proc_apply(&t, 10, 5, g, 1, &what) == 1 && what == ANX_APPLY_REINIT);
-        assert(!anx_proc_apply(&t, 10, 5, g, 0, &what) && what == ANX_APPLY_REINIT && anx_proc_get(&t, 10)->prof == f);
+        assert(anx_proc_apply(&t, 10, 5, g, 1, 0, &what) == 1 && what == ANX_APPLY_REINIT);
+        assert(!anx_proc_apply(&t, 10, 5, g, 0, 0, &what) && what == ANX_APPLY_REINIT && anx_proc_get(&t, 10)->prof == f);
         anx_prof_drop(&t, g);
         assert(!anx_proc_fork(&t, 10, 11, 6) && anx_proc_get(&t, 11)->prof == f && f->refs == 3 && t.with_prof == 2);
         assert(anx_proc_get(&t, 11)->sbx);
@@ -622,7 +622,7 @@ int main(void) {
         /* a container-only entry (call 66 before call 0) is not a sandbox yet */
         struct anx_proc *e = anx_proc_add(&t, 20, 9);
         assert(e && !e->sbx && (e->ctr = anx_ctr_new("/c", 2)));
-        assert(!anx_proc_apply(&t, 20, 9, 0, 1, &what) && what == ANX_APPLY_NEW && e->sbx);
+        assert(!anx_proc_apply(&t, 20, 9, 0, 1, 0, &what) && what == ANX_APPLY_NEW && e->sbx);
         anx_proc_del(&t, 20);
         assert(live == 0);
     }
