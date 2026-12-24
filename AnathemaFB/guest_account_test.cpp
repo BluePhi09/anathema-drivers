@@ -19,8 +19,12 @@ int main()
 	CHECK(room(b, G, 256 * M) && !room(b, G, 256 * M + 4096));               // a user: three quarters
 	b.bytes = 256 * M;
 	CHECK(!room(b, G, 4096));
+	CHECK(!room(c, G, 4096));                                                // a second user shares them
 	CHECK(room(server, G, 256 * M) && !room(server, G, 256 * M + 4096));     // the rest is there for WindowServer
-	CHECK(room(c, G, 256 * M) && !room(c, G, 256 * M, 4096));                // everything together: the total
+	b.bytes = 0;
+	CHECK(room(c, G, 256 * M) && !room(c, G, 256 * M + 4096));
+	CHECK(room(c, G, 256 * M, 256 * M) && !room(c, G, 256 * M, 256 * M + 4096));   // everything together: the total
+	b.bytes = 256 * M;
 	server.bytes = 256 * M;
 	CHECK(!room(server, G, 4096) && !room(c, G, 4096));
 	// WindowServer started again while the pages of the one before are still with the device: no limit for its user
@@ -37,9 +41,19 @@ int main()
 	a.imports++;
 	CHECK(!importRoom(&e, &a) && importRoom(&e, &b));
 	b.imports = d.imports = GUEST_IMPORTS_PROGRAM;
-	CHECK(!importRoom(&e, &e) && importRoom(&e, &server) && importRoom(&e, &c));   // a user: three quarters
-	c.imports = GUEST_IMPORTS_PROGRAM;
+	CHECK(!importRoom(&e, &e) && importRoom(&e, &server) && !importRoom(&e, &c));  // all users together: three quarters
+	server.imports = GUEST_IMPORTS_PROGRAM;
 	CHECK(!importRoom(&e, &server));                                               // everything together
+	// resources the device did not answer for: 1 never gets an answer, 2 and 3 do, and all three are asked for
+	struct Held { int res; Held *next; } h3 = {3, nullptr}, h2 = {2, &h3}, h1 = {1, &h2}, *held = &h1;
+	int asked = 0;
+	for (int round = 0; round < 3; round++) {
+		Held *h = held;
+		held = h->next;
+		asked |= 1 << h->res;
+		if (h->res == 1) askLast(&held, h);
+	}
+	CHECK(asked == 14 && held == &h1 && !h1.next);
 	// a page twice
 	static VRun r[16384];
 	auto runs = [&](uint32_t n, uint64_t step) { for (uint32_t i = 0; i < n; i++) r[i] = {((uint64_t)i * 7919 % n) * step, 4096}; };

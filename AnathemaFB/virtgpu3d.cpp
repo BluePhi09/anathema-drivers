@@ -322,8 +322,8 @@ static void guestUncount(VGPU *g, VGuestAccount *a, uint64_t len, bool import)
 	if (a && import) a->imports--;
 }
 
-// The program's memory, wired, with no page in it twice: xnu panics when a page is wired 65536 times, and four blobs of one
-// page mapped at 16384 addresses would do. One at a time, or many calls would have wired such memory before the first is refused.
+// The program's memory, wired, with no page in it twice (guest_account.h counts blobs, so a page may be in one only once).
+// One at a time: what is refused is let go before the next is wired.
 static IOReturn importWire(VGPU *g, task_t task, uint64_t at, uint64_t span, IOMemoryDescriptor **out)
 {
 	const uint32_t pages = (uint32_t)(span >> PAGE_SHIFT);
@@ -405,7 +405,7 @@ static void askForHeld(VGPU *g)
 		const bool gone = hostLetGo(g, res);
 		IOLockLock(g->lock);
 		if (gone) heldFree(g, h);
-		else { h->next = g->held; g->held = h; g->heldAsked = mach_absolute_time(); }
+		else { askLast(&g->held, h); g->heldAsked = mach_absolute_time(); }
 		IOLockUnlock(g->lock);
 		if (!gone) return;
 		FB_LOG("virtgpu: resource %u: the device let go of its pages now", res);
