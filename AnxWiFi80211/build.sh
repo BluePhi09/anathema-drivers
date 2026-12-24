@@ -24,7 +24,7 @@ cxx1 $IMPL/src/MockBackend.cpp mock
 if [ -z "${NO_INTEL:-}" ]; then
 	FWS=()
 	# WIFI_FW=files: as ../AnathemaWiFi/build.sh
-	if [ "${WIFI_FW:-}" = files ]; then MT76_FW_DIR=none; QWX_FW_DIR=${ANX_QUALCOMM:+none}
+	if [ "${WIFI_FW:-}" = files ]; then MT76_FW_DIR=none; QWX_FW_DIR=none
 	elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
 	else for n in $(python3 -I $INTEL/src/iwl/fw_blob.py --names); do
 		for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
@@ -43,9 +43,7 @@ if [ -z "${NO_INTEL:-}" ]; then
 else
 	cxx1 $IMPL/src/no_intel.cpp no_intel
 fi
-# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh. WIFI_FW=files, what people
-# get, leaves it out until macOS joins with it on the emulated card (System Settings doesn't, 2026-12-23); ANX_QUALCOMM=1
-# puts it in for a test
+# QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh
 HAVE=; SRC=$INTEL/src
 python3 -I $INTEL/../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I$INTEL/../shared"
 cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/../shared/fw_file.cpp fw_file; F=$F0
@@ -61,11 +59,4 @@ if command -v llvm-nm >/dev/null && command -v llvm-objdump >/dev/null; then
 else echo "llvm-nm/llvm-objdump not found: vtable check skipped" >&2; fi
 clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic $O -o "$B/AnxWiFi80211"
 rm -rf AnxWiFi80211.kext && mkdir -p AnxWiFi80211.kext/Contents/MacOS
-python3 -I - Info.plist AnxWiFi80211.kext/Contents/Info.plist "${QWX_FW_DIR:-}" <<'P'
-import plistlib, sys
-p = plistlib.load(open(sys.argv[1], "rb"))
-if sys.argv[3]:
-    p["IOKitPersonalities"]["AnxWiFiBus Qualcomm"] = dict(p["IOKitPersonalities"]["AnxWiFiBus"], IOPCIMatch="0x110317cb 0x110117cb")
-plistlib.dump(p, open(sys.argv[2], "wb"))
-P
-cp "$B/AnxWiFi80211" AnxWiFi80211.kext/Contents/MacOS/
+cp Info.plist AnxWiFi80211.kext/Contents/ && cp "$B/AnxWiFi80211" AnxWiFi80211.kext/Contents/MacOS/
