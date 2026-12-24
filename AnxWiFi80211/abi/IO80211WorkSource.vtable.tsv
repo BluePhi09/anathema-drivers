@@ -1,0 +1,59 @@
+# IO80211WorkSource vtable in IO80211Family 27.3 (x86_64, UUID B622E35F-E65A-3AC2-8757-CB0ED6B3CDF3)
+# columns: slot	offset	symbol(mangled)	signature
+0	0x0000	__ZN17IO80211WorkSourceD1Ev	IO80211WorkSource::~IO80211WorkSource()
+1	0x0008	__ZN17IO80211WorkSourceD0Ev	IO80211WorkSource::~IO80211WorkSource()
+2	0x0010	__ZNK8OSObject7releaseEi	OSObject::release(int) const
+3	0x0018	__ZNK8OSObject14getRetainCountEv	OSObject::getRetainCount() const
+4	0x0020	__ZNK8OSObject6retainEv	OSObject::retain() const
+5	0x0028	__ZNK8OSObject7releaseEv	OSObject::release() const
+6	0x0030	__ZNK8OSObject9serializeEP11OSSerialize	OSObject::serialize(OSSerialize*) const
+7	0x0038	__ZNK17IO80211WorkSource12getMetaClassEv	IO80211WorkSource::getMetaClass() const
+8	0x0040	__ZNK15OSMetaClassBase9isEqualToEPKS_	OSMetaClassBase::isEqualTo(OSMetaClassBase const*) const
+9	0x0048	__ZNK8OSObject12taggedRetainEPKv	OSObject::taggedRetain(void const*) const
+10	0x0050	__ZNK8OSObject13taggedReleaseEPKv	OSObject::taggedRelease(void const*) const
+11	0x0058	__ZNK8OSObject13taggedReleaseEPKvi	OSObject::taggedRelease(void const*, int) const
+12	0x0060	__ZN8OSObject8DispatchE5IORPC	OSObject::Dispatch(IORPC)
+13	0x0068	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase4()
+14	0x0070	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase5()
+15	0x0078	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase6()
+16	0x0080	__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev	OSMetaClassBase::_RESERVEDOSMetaClassBase7()
+17	0x0088	__ZN8OSObject4initEv	OSObject::init()
+18	0x0090	__ZN13IOEventSource4freeEv	IOEventSource::free()
+19	0x0098	__ZN8OSObject18_RESERVEDOSObject0Ev	OSObject::_RESERVEDOSObject0()
+20	0x00a0	__ZN8OSObject18_RESERVEDOSObject1Ev	OSObject::_RESERVEDOSObject1()
+21	0x00a8	__ZN8OSObject18_RESERVEDOSObject2Ev	OSObject::_RESERVEDOSObject2()
+22	0x00b0	__ZN8OSObject18_RESERVEDOSObject3Ev	OSObject::_RESERVEDOSObject3()
+23	0x00b8	__ZN8OSObject18_RESERVEDOSObject4Ev	OSObject::_RESERVEDOSObject4()
+24	0x00c0	__ZN8OSObject18_RESERVEDOSObject5Ev	OSObject::_RESERVEDOSObject5()
+25	0x00c8	__ZN8OSObject18_RESERVEDOSObject6Ev	OSObject::_RESERVEDOSObject6()
+26	0x00d0	__ZN8OSObject18_RESERVEDOSObject7Ev	OSObject::_RESERVEDOSObject7()
+27	0x00d8	__ZN8OSObject18_RESERVEDOSObject8Ev	OSObject::_RESERVEDOSObject8()
+28	0x00e0	__ZN8OSObject18_RESERVEDOSObject9Ev	OSObject::_RESERVEDOSObject9()
+29	0x00e8	__ZN8OSObject19_RESERVEDOSObject10Ev	OSObject::_RESERVEDOSObject10()
+30	0x00f0	__ZN8OSObject19_RESERVEDOSObject11Ev	OSObject::_RESERVEDOSObject11()
+31	0x00f8	__ZN8OSObject19_RESERVEDOSObject12Ev	OSObject::_RESERVEDOSObject12()
+32	0x0100	__ZN8OSObject19_RESERVEDOSObject13Ev	OSObject::_RESERVEDOSObject13()
+33	0x0108	__ZN8OSObject19_RESERVEDOSObject14Ev	OSObject::_RESERVEDOSObject14()
+34	0x0110	__ZN8OSObject19_RESERVEDOSObject15Ev	OSObject::_RESERVEDOSObject15()
+35	0x0118	__ZN13IOEventSource4initEP8OSObjectPFvS1_zE	IOEventSource::init(OSObject*, void (*)(OSObject*, ...))
+36	0x0120	__ZN13IOEventSource12checkForWorkEv	IOEventSource::checkForWork()
+37	0x0128	__ZN13IOEventSource11setWorkLoopEP10IOWorkLoop	IOEventSource::setWorkLoop(IOWorkLoop*)
+38	0x0130	__ZN13IOEventSource7setNextEPS_	IOEventSource::setNext(IOEventSource*)
+39	0x0138	__ZNK13IOEventSource7getNextEv	IOEventSource::getNext() const
+40	0x0140	__ZN17IO80211WorkSource9setActionEPFvP8OSObjectzE	IO80211WorkSource::setAction(void (*)(OSObject*, ...))
+41	0x0148	__ZNK13IOEventSource9getActionEv	IOEventSource::getAction() const
+42	0x0150	__ZN13IOEventSource6enableEv	IOEventSource::enable()
+43	0x0158	__ZN13IOEventSource7disableEv	IOEventSource::disable()
+44	0x0160	__ZNK13IOEventSource9isEnabledEv	IOEventSource::isEnabled() const
+45	0x0168	__ZNK13IOEventSource11getWorkLoopEv	IOEventSource::getWorkLoop() const
+46	0x0170	__ZNK13IOEventSource8onThreadEv	IOEventSource::onThread() const
+47	0x0178	__ZN13IOEventSource23_RESERVEDIOEventSource0Ev	IOEventSource::_RESERVEDIOEventSource0()
+48	0x0180	__ZN13IOEventSource23_RESERVEDIOEventSource1Ev	IOEventSource::_RESERVEDIOEventSource1()
+49	0x0188	__ZN13IOEventSource23_RESERVEDIOEventSource2Ev	IOEventSource::_RESERVEDIOEventSource2()
+50	0x0190	__ZN13IOEventSource23_RESERVEDIOEventSource3Ev	IOEventSource::_RESERVEDIOEventSource3()
+51	0x0198	__ZN13IOEventSource23_RESERVEDIOEventSource4Ev	IOEventSource::_RESERVEDIOEventSource4()
+52	0x01a0	__ZN13IOEventSource23_RESERVEDIOEventSource5Ev	IOEventSource::_RESERVEDIOEventSource5()
+53	0x01a8	__ZN13IOEventSource23_RESERVEDIOEventSource6Ev	IOEventSource::_RESERVEDIOEventSource6()
+54	0x01b0	__ZN13IOEventSource23_RESERVEDIOEventSource7Ev	IOEventSource::_RESERVEDIOEventSource7()
+55	0x01b8	__ZNK17IO80211WorkSource12getWorkQueueEv	IO80211WorkSource::getWorkQueue() const
+56	0x01c0	__ZN17IO80211WorkSource12setWorkQueueEP16IO80211WorkQueue	IO80211WorkSource::setWorkQueue(IO80211WorkQueue*)

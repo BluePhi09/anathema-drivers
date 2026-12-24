@@ -1,0 +1,4 @@
+# Everything here is built into Anathema or decides how it is checked, so the maintainers review it.
+*           @thecatthatflies
+# What people send in has its own rules: CONTRIBUTING.md.
+/drivers/

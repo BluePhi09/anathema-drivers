@@ -1,0 +1,30 @@
+diff --git a/AppleIGC/AppleIGC.cpp b/AppleIGC/AppleIGC.cpp
+index 39f39d6..23e2f22 100644
+--- a/AppleIGC/AppleIGC.cpp
++++ b/AppleIGC/AppleIGC.cpp
+@@ -7708,3 +7708,11 @@ bool AppleIGC::configureInterface(IONetworkInterface *interface) {
+ }
+ 
+ #pragma clang diagnostic pop
++
++#ifdef __PRIVATE_SPI__
++// declared in AppleIGC.hpp but never defined upstream: pass through to IOEthernetController
++bool AppleIGC::setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed, OSData * data)
++{
++    return super::setLinkStatus(status, activeMedium, speed, data);
++}
++#endif
+diff --git a/AppleIGC/AppleIGC.hpp b/AppleIGC/AppleIGC.hpp
+index e5d89d5..8b75417 100644
+--- a/AppleIGC/AppleIGC.hpp
++++ b/AppleIGC/AppleIGC.hpp
+@@ -79,7 +79,9 @@ public:
+     virtual IOReturn enable(IONetworkInterface * netif) override;
+     virtual IOReturn disable(IONetworkInterface * netif) override;
+     
++#ifndef __PRIVATE_SPI__
+     virtual UInt32 outputPacket(mbuf_t m, void * param) override;
++#endif
+     
+     virtual void getPacketBufferConstraints(IOPacketBufferConstraints * constraints) const override;
+ #ifndef __PRIVATE_SPI__

@@ -1,0 +1,43 @@
+#!/bin/bash
+# host tests: the firmware file parser, the device table and firmware names, the PNVM section finder, the byte-count table entries, the WPA2 station logic (with the OpenBSD crypto it uses) and the CCMP
+# replay counters
+set -e
+cd "$(dirname "$0")/.."
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+CF="-Wno-pointer-sign -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -g -fsanitize=address,undefined"
+clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c test/test_wpa.c -o "$t/test_wpa"
+"$t/test_wpa"
+clang $CF test/test_ccmp_replay.c -o "$t/test_ccmp_replay"
+"$t/test_ccmp_replay"
+clang $CF test/test_rx_rules.c -o "$t/test_rx_rules"
+"$t/test_rx_rules"
+clang $CF src/iwl/fw.c src/iwl/test_fw.c -o "$t/test_fw"
+"$t/test_fw" "$@"
+clang $CF src/iwl/iwl_devices.c test/test_devices.c -o "$t/test_devices"
+"$t/test_devices"
+clang $CF src/iwl/gen3/pnvm.c test/test_pnvm.c -o "$t/test_pnvm"
+"$t/test_pnvm"
+if [ -n "${PNVM_DIR:-}" ]; then for f in "$PNVM_DIR"/iwlwifi-*.pnvm; do "$t/test_pnvm" "$f"; done; fi   # real files, optional
+clang++ -std=gnu++17 $CF test/test_bc_entry.cpp -o "$t/test_bc_entry"
+"$t/test_bc_entry"
+clang $CF src/iwl/bss_params.c test/test_bss_params.c -o "$t/test_bss_params"
+"$t/test_bss_params"
+clang $CF test/test_rx_frame.c -o "$t/test_rx_frame"
+"$t/test_rx_frame"
+clang++ -std=gnu++17 $CF test/test_scan_channel.cpp -o "$t/test_scan_channel"
+"$t/test_scan_channel"
+clang++ -std=gnu++17 $CF test/test_scd_queue.cpp -o "$t/test_scd_queue"
+"$t/test_scd_queue"
+clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
+"$t/test_bc_entry_gen1"
+clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
+"$t/test_amrr"
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
+"$t/test_scan_plan"
+# MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
+clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
+"$t/test_mt76_diag"
+clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
+"$t/test_mt76_fw" ${MT76_FW:-}
+# the tester report: no names, no addresses
+sh test/test_report.sh

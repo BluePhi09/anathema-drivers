@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>AnathemaMSK</string>
+	<key>CFBundleIdentifier</key>
+	<string>net.summyt.anathema.msk</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AnathemaMSK</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1.0.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>AnathemaMSK</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.msk</string>
+			<key>IOClass</key>
+			<string>AnathemaMSK</string>
+			<key>IOPCIMatch</key>
+			<string>0x40011186 0x4b021186 0x4b031186 0x4b001186 0x434011ab 0x434111ab 0x434211ab 0x434311ab 0x434411ab 0x434511ab 0x434611ab 0x434711ab 0x435011ab 0x435111ab 0x435211ab 0x435311ab 0x435411ab 0x435511ab 0x435611ab 0x435711ab 0x435a11ab 0x436011ab 0x436111ab 0x436211ab 0x436311ab 0x436411ab 0x436511ab 0x436611ab 0x436711ab 0x436811ab 0x436911ab 0x436a11ab 0x436b11ab 0x436c11ab 0x436d11ab 0x437011ab 0x438011ab 0x438111ab 0x438211ab 0x9e001148 0x90001148</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>1.5.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>9.0</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Network-Root</string>
+</dict>
+</plist>

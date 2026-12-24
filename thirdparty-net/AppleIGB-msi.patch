@@ -1,0 +1,68 @@
+diff --git a/AppleIGB/AppleIGB.cpp b/AppleIGB/AppleIGB.cpp
+index 9368c58..54f2907 100755
+--- a/AppleIGB/AppleIGB.cpp
++++ b/AppleIGB/AppleIGB.cpp
+@@ -9827,22 +9827,28 @@ bool AppleIGB::initEventSources( IOService* provider )
+ 	}
+     transmitQueue->retain();
+ 
+-#ifdef MSIX_ENABLED
+-    while (pdev->getInterruptType(intrIndex, &intrType) == kIOReturnSuccess) {
+-        if (intrType & kIOInterruptTypePCIMessaged){
+-            msiIndex = intrIndex;
+-            break;
++    {
++        /* Prefer MSI: legacy INTx is not delivered on every platform (on QEMU q35 under
++         * Anathema it never fires, and RX only moves when a timer happens to poll). */
++        int intrIndex = 0, intrType = 0, msiIndex = -1;
++        while (pdev->getInterruptType(intrIndex, &intrType) == kIOReturnSuccess) {
++            if (intrType & kIOInterruptTypePCIMessaged) {
++                msiIndex = intrIndex;
++                break;
++            }
++            intrIndex++;
+         }
+-        intrIndex++;
+-    }
+-
+-    if (msiIndex != -1) {
+-        pr_err("MSI interrupt index: %d\n", msiIndex);
+-        interruptSource = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventSource::Action, this, &AppleIGB::interruptOccurred), provider, msiIndex);
++        useMSI = false;
++        if (msiIndex != -1) {
++            interruptSource = IOInterruptEventSource::interruptEventSource(this, &AppleIGB::interruptHandler, provider, msiIndex);
++            if (interruptSource) {
++                useMSI = true;
++                pr_err("using MSI interrupt index %d\n", msiIndex);
++            }
++        }
++        if (!interruptSource)
++            interruptSource = IOInterruptEventSource::interruptEventSource(this, &AppleIGB::interruptHandler, provider);
+     }
+-#endif
+-
+-    interruptSource = IOInterruptEventSource::interruptEventSource(this,&AppleIGB::interruptHandler,provider);
+     if (!interruptSource) {
+         pr_err("MSI interrupt could not be enabled.\n");
+         goto error1;
+@@ -10909,7 +10915,7 @@ void AppleIGB::interruptOccurred(IOInterruptEventSource * src, int count)
+ 
+ 	/* IMS will not auto-mask if INT_ASSERTED is not set, and if it is
+ 	 * not set, then the adapter didn't send an interrupt */
+-	if (!(icr & E1000_ICR_INT_ASSERTED))
++	if (!useMSI && !(icr & E1000_ICR_INT_ASSERTED))
+ 		return;
+ 	
+ 	igb_write_itr(q_vector);
+diff --git a/AppleIGB/AppleIGB.h b/AppleIGB/AppleIGB.h
+index 00d694b..cb295bd 100755
+--- a/AppleIGB/AppleIGB.h
++++ b/AppleIGB/AppleIGB.h
+@@ -133,6 +133,7 @@ private:
+ 	IOMbufNaturalMemoryCursor * txMbufCursor;
+ 
+ 	bool enabledForNetif;
++	bool useMSI;
+ 	bool bSuspended;
+ 	bool useTSO;
+ 

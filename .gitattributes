@@ -1,0 +1,4 @@
+# Built from these files byte for byte, on any system: no CRLF on Windows.
+* text=auto eol=lf
+*.bin -text
+*.aa -text

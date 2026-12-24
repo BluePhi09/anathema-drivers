@@ -1,0 +1,13 @@
+diff --git a/IntelMausiEthernet/IntelMausiEthernet.h b/IntelMausiEthernet/IntelMausiEthernet.h
+index f165eac..0e0e3da 100644
+--- a/IntelMausiEthernet/IntelMausiEthernet.h
++++ b/IntelMausiEthernet/IntelMausiEthernet.h
+@@ -392,7 +392,7 @@ public:
+ 	virtual IOReturn setMulticastMode(bool active) override;
+ 	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override;
+ 	virtual IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override;
+-	virtual IOReturn getMinPacketSize(UInt32 *minSize) const override;
++	// getMinPacketSize: declared upstream without a definition, IOEthernetController's is used
+     virtual IOReturn setWakeOnMagicPacket(bool active) override;
+     virtual IOReturn getPacketFilters(const OSSymbol *group, UInt32 *filters) const override;
+     

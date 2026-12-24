@@ -1,0 +1,43 @@
+#!/bin/bash
+# Stand-in for Apple's clang/clang++ so a kext's unchanged build.sh runs on Linux (see build.sh here):
+#   compile: `-arch x86_64` (Darwin driver syntax) becomes `-target x86_64-apple-macos`, xnu_trap.h is force-included
+#            (the SDK's trap macro does not assemble with LLVM clang), static destructors stay in __mod_term_func,
+#            everything else as given
+#   link:    `-Xlinker -kext` goes to anathema-kextld with the objects and -o; the other link flags (-nostdlib,
+#            -export_dynamic, -mmacosx-version-min) are what kextld does anyway
+set -e
+self=$(basename "$0")
+real=${ANATHEMA_REAL_CLANG:-$(command -v clang)}
+[ "$self" = clang++ ] && real=${ANATHEMA_REAL_CLANGXX:-${real}++}
+args=() objs=() out= link=0 prev=
+for a in "$@"; do
+	if [ "$prev" = -o ]; then out=$a; prev=; continue; fi
+	if [ "$prev" = -Xlinker ]; then
+		case $a in
+		-kext) link=1 ;;
+		-export_dynamic) ;;
+		*) echo "portable/$self: unsupported linker flag $a" >&2; exit 1 ;;
+		esac
+		prev=; continue
+	fi
+	if [ "$prev" = -arch ]; then
+		[ "$a" = x86_64 ] || { echo "portable/$self: only -arch x86_64 is supported (got $a)" >&2; exit 1; }
+		args+=(-target x86_64-apple-macos); prev=; continue
+	fi
+	case $a in
+	-o|-Xlinker|-arch) prev=$a; continue ;;
+	*.o) objs+=("$a") ;;
+	esac
+	args+=("$a")
+done
+if [ "$link" = 1 ]; then
+	[ -n "$out" ] && [ ${#objs[@]} -gt 0 ] || { echo "portable/$self: kext link without -o or objects" >&2; exit 1; }
+	exec "${ANATHEMA_KEXTLD:?ANATHEMA_KEXTLD not set (run through portable/build.sh)}" -o "$out" "${objs[@]}"
+fi
+[ -n "$out" ] && args+=(-o "$out")
+# the SDK's trap macro needs a fix only LLVM clang needs (see xnu_trap.h); not for -print-resource-dir and the like
+# and static destructors go in __mod_term_func as with Apple's clang: upstream LLVM lowers them to __cxa_atexit calls
+# on Mach-O even with -fapple-kext, and the kernel has no __cxa_atexit
+case " ${args[*]} " in *" -c "*) args=(-include "$(dirname "$(readlink -f "$0")")/xnu_trap.h"
+	-mllvm -disable-atexit-based-global-dtor-lowering "${args[@]}") ;; esac
+exec "$real" "${args[@]}"
