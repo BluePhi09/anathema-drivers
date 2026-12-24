@@ -24806,6 +24806,11 @@ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
 		return ENOSPC;
 	}
 
+	/* The next free place: frames aren't reported in their order, and one whose report was lost keeps its place for a
+	 * while. Waiting for it would stop everything */
+	for (off = 0; off < sc->hw_params.tx_ring_size &&
+	    tx_ring->data[tx_ring->cur].m != NULL; off++)
+		tx_ring->cur = (tx_ring->cur + 1) % sc->hw_params.tx_ring_size;
 	msdu_id = tx_ring->cur;
 	tx_data = &tx_ring->data[msdu_id];
 	if (tx_data->m != NULL) {
