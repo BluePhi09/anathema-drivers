@@ -12,6 +12,8 @@
 // The number of this agreement between bundle and kext, on every AnathemaGA that takes the two keys above; it goes up when their
 // meaning changes. The gate reads it before it sets anything and looks at the state afterwards: Apple's family answers
 // "done" to any property, also in a kext that knows nothing of these.
+// on the service that names the layer: true when that is only for programs, drawn by the processor (MetalApps.cpp)
+#define kAnaMetalAppsKey "AnathemaMetalApps"
 #define kAnaMetalSwitchKey "AnathemaMetalSwitch"
 #define kAnaMetalSwitchVersion 1u
 static inline bool anaMetalSwitchFits(uint32_t kextSays) { return kextSays >= 1; } // 0: none, a kext from before the switch

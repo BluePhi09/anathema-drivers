@@ -309,7 +309,10 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 	return found;
 }
 
-void anathemaMetalCard(bool has); // MetalApps.cpp
+// MetalApps.cpp: an accelerator with Metal of its own came or went; a display whose accelerator has none; the layer is not on the disk
+void anathemaMetalCard(bool has);
+void anathemaMetalDisplay(IOService *accel);
+void anathemaMetalNoLayer();
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	AnathemaGA *ga = (AnathemaGA *)self;
@@ -415,6 +418,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 			IOLog("anathema-ga: Metal plugin " kAnaMetalPlugin " (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
 		}
 		((IOService *)self)->registerService();
+		if (way == kAnaMetalApps) anathemaMetalDisplay((IOService *)self);
 	}
 	return ok;
 }
@@ -501,9 +505,10 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 }
 // Metal and pipes off for the rest of the boot. The mark is on the PCI device, so AnathemaFB, the AGDC service and a later
 // WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
-static void metalOffNow(AnathemaGA *ga, const char *why)
+static void metalOffNow(AnathemaGA *ga, const char *why, bool layer = true)
 {
-	const bool named = ((IOService *)ga)->getProperty("MetalPluginName") != nullptr;
+	const bool named = ga->st.metal;
+	uint32_t arg;
 	if (IOService *pci = ga->st.pci) {
 		pci->setProperty("AnathemaMetalOff", true);
 		pci->setProperty("AnathemaMetal", false);
@@ -515,6 +520,9 @@ static void metalOffNow(AnathemaGA *ga, const char *why)
 	svc->removeProperty("IOAccelDisplayPipeCapabilities");
 	svc->setProperty(kAnaMetalOffWhyKey, why);
 	IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why);
+	// from here on this display is one without Metal: its programs may still get the processor's, unless the layer is what's missing
+	if (!layer) anathemaMetalNoLayer();
+	else if (!PE_parse_boot_argn("anametal", &arg, sizeof arg)) anathemaMetalDisplay(svc);
 	if (named) anathemaMetalCard(false);
 }
 
@@ -579,7 +587,7 @@ static bool onDisk(const char *path)
 }
 static void metalOffWithoutLayer(AnathemaGA *ga)
 {
-	if (const char *why = anaMetalLayerMissing(onDisk(kAnaMetalLayerPath), onDisk(kAnaMetalDriverDir))) metalOffNow(ga, why);
+	if (const char *why = anaMetalLayerMissing(onDisk(kAnaMetalLayerPath), onDisk(kAnaMetalDriverDir))) metalOffNow(ga, why, false);
 	else IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalPlugin);
 }
 

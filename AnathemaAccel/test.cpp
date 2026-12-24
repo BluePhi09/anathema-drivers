@@ -38,17 +38,20 @@ int main()
 	// on by default with a 3D side, whatever the device; anametal=0 off; no 3D side and no arg: off, as before
 	assert(anaMetalWay(false, 0, true, true) == kAnaMetalDefault);
 	assert(anaMetalWay(false, 0, true, false) == kAnaMetalDefault);   // a later backend's 3D side (NVClean, Intel)
-	assert(anaMetalWay(false, 0, false, true) == kAnaMetalNo3D);      // virtio-gpu without VIRGL, or anvgpu3d=0
-	assert(anaMetalWay(false, 0, false, false) == kAnaMetalNo3D);     // std VGA, IONDRV: unchanged
+	assert(anaMetalWay(false, 0, false, true) == kAnaMetalApps);      // virtio-gpu without VIRGL, or anvgpu3d=0
+	assert(anaMetalWay(false, 0, false, false) == kAnaMetalApps);     // std VGA, IONDRV: unchanged
 	assert(anaMetalWay(true, 0, true, true) == kAnaMetalOff);
 	assert(anaMetalWay(true, 0, false, false) == kAnaMetalOff);
 	assert(anaMetalWay(true, 1, false, true) == kAnaMetalArg);        // opt-in tests on guest-side lavapipe
 	assert(anaMetalWay(true, 2, true, true) == kAnaMetalArg);
 	assert(anaMetalWay(true, 1, false, false) == kAnaMetalNoAccel);   // std VGA with anametal: no accelerator
-	assert(anaMetalAppsNames(false, 0) && !anaMetalAppsNames(false, 1)); // no card with Metal: named for programs; a card: by the card alone
-	assert(!anaMetalAppsNames(true, 0));                                 // anametal=0 is off everywhere, 1 and 2 as before
+	assert(anaAppsNamer(false, 0, false, true, true) == kAnaAppsDisplay);   // no card with Metal: the display's accelerator
+	assert(anaAppsNamer(false, 0, false, false, true) == kAnaAppsNub);      // a display without one
+	assert(anaAppsNamer(false, 1, false, true, true) == kAnaAppsNobody);    // a card with Metal: that alone
+	assert(anaAppsNamer(true, 0, false, true, true) == kAnaAppsNobody);     // anametal=0 is off everywhere, 1 and 2 as before
+	assert(anaAppsNamer(false, 0, true, true, true) == kAnaAppsNobody);     // no layer on the disk
 	assert(anaMetalOn(kAnaMetalDefault) && anaMetalOn(kAnaMetalArg));
-	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalNo3D) && !anaMetalOn(kAnaMetalNoAccel));
+	assert(!anaMetalOn(kAnaMetalOff) && !anaMetalOn(kAnaMetalApps) && !anaMetalOn(kAnaMetalNoAccel));
 	// pipes: by default wherever Metal is on the pipe's device; anaiop=0 off
 	assert(anaPipesOn(true, true, false, 0) && anaPipesOn(true, true, true, 1));
 	assert(!anaPipesOn(true, true, true, 0) && !anaPipesOn(false, true, true, 1) && !anaPipesOn(true, false, false, 0));
