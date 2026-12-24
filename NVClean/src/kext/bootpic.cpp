@@ -60,7 +60,7 @@ void picture_keep(void)
     for (; at < size && ((at & 0xffff) || mk_now_ns() - t0 < kKeepNs); at += 4096) readPage((uint8_t *)to + at, (const uint8_t *)bootVa + at);
     keptPitch = sc.pitch; keptW = sc.width; keptH = sc.height; keptSize = size;
     kept = to;
-    mk_trace_pin("boot picture: %ux%u, %llu of %llu KiB kept in %llu ms", sc.width, sc.height, (uint64_t)at >> 10, (uint64_t)size >> 10,
+    mk_log("boot picture: %ux%u, %llu of %llu KiB kept in %llu ms", sc.width, sc.height, (uint64_t)at >> 10, (uint64_t)size >> 10,
                  (mk_now_ns() - t0) / 1000000);
     picture_line("Starting the graphics card...", true);
 }
@@ -122,7 +122,7 @@ void picture_again(const char *when, bool last)
     if (now.va) {
         const bool dark = picDark(now);
         put(dark);
-        mk_trace_pin("boot picture: %s the screen was %s%s", when, dark ? "black: picture put back" : "not black: left as it is", line[0] ? ", with a line" : "");
+        mk_log("boot picture: %s the screen was %s%s", when, dark ? "black: picture put back" : "not black: left as it is", line[0] ? ", with a line" : "");
     }
     if (last) forget();
     IOLockUnlock(picLock);
