@@ -297,6 +297,10 @@ public:
 struct DmaMem {
 	IOBufferMemoryDescriptor *md;
 	IODMACommand *cmd;
+	DmaMem *next;           /* in keptDma */
+	uint8_t *piece;         /* a piece of the reserve: where (md and cmd belong to the reserve) */
+	size_t size, align;
+	uint64_t pa;
 };
 
 } /* namespace */
@@ -393,18 +397,38 @@ uint32_t qwx_os_random(void)
 
 uint64_t qwx_os_uptime_ns(void) { return nowNs(); }
 
-void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
+/*
+ * The chip code gives its memory back when it stops and asks for the same pieces when it starts, some of them megabytes in one
+ * piece below 4 GiB. A few minutes into macOS there is no such piece left (seen with 3 GB of memory: every start after the
+ * first one failed), so what was given back is kept here for the next start, until the card's driver goes.
+ */
+static DmaMem *keptDma;
+static void dropDma(DmaMem *d);
+
+static DmaMem *takeKept(size_t size, size_t align, bool any)
+{
+	DmaMem *d = nullptr;
+	if (!poolLock)
+		return nullptr;
+	IOSimpleLockLock(poolLock);
+	for (DmaMem **pp = &keptDma; *pp; pp = &(*pp)->next)
+		if (any || ((*pp)->size == size && (*pp)->align == align)) {
+			d = *pp;
+			*pp = d->next;
+			break;
+		}
+	IOSimpleLockUnlock(poolLock);
+	return d;
+}
+
+static DmaMem *newDma(size_t size, size_t align)
 {
 	DmaMem *d = (DmaMem *)IOMalloc(sizeof *d);
 	if (!d)
 		return nullptr;
 	bzero(d, sizeof *d);
-	size = (size + 4095) & ~(size_t)4095;
-	/* one page alone can come from above 4 GiB despite the mask (seen on 27.3); two are allocated as asked */
-	if (size < 8192)
-		size = 8192;
-	if (align < 4096)
-		align = 4096;
+	d->size = size;
+	d->align = align;
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg;
 	UInt32 n = 1;
@@ -427,13 +451,113 @@ void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle
 	if (e2 || n != 1 || seg.fLength < size || (seg.fIOVMAddr & (align - 1))) {
 		LOG("DMA memory of %zu bytes, alignment %zu: 0x%x 0x%x, %u segments, 0x%llx + 0x%llx", size, align, e1, e2,
 		    (unsigned)n, seg.fIOVMAddr, seg.fLength);
-		qwx_os_dma_free(d);
+		dropDma(d);
 		return nullptr;
 	}
 	bzero(d->md->getBytesNoCopy(), size);
-	*paddr = seg.fIOVMAddr;
+	d->pa = seg.fIOVMAddr;
+	return d;
+}
+
+/*
+ * The reserve: one piece of memory below 4 GiB, taken when the card is first seen, early in the boot, and kept for good. What
+ * the chip code asks for in pieces of more than 64 KiB is cut from it (about 20 MiB: the firmware's image and the room for its
+ * crash dump, its own memory, the large rings). When the firmware comes from files on the disk the card starts minutes later,
+ * and by then not even its image could be had in one piece (seen with 3 GB of memory).
+ */
+static DmaMem *reserve;
+static struct { uint32_t at, len; } reserveUsed[64];       /* sorted by place */
+static uint32_t reserveN;
+
+static void takeReserve()
+{
+	if (!poolLock) {
+		IOSimpleLock *l = IOSimpleLockAlloc();
+		if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&poolLock))
+			IOSimpleLockFree(l);
+	}
+	if (reserve || !poolLock)
+		return;
+	/* (aligned to 8 MiB: the firmware wants its memory aligned to its size) */
+	for (uint32_t mb = 32; mb >= 16 && !reserve; mb -= 8)
+		reserve = newDma((size_t)mb << 20, 8u << 20);
+	if (reserve)
+		LOG("%u MB of memory set aside for the card", (unsigned)(reserve->size >> 20));
+}
+
+static DmaMem *cutReserve(size_t size, size_t align)
+{
+	DmaMem *d;
+	if (!reserve || size > reserve->size || !(d = (DmaMem *)IOMalloc(sizeof *d)))
+		return nullptr;
+	bzero(d, sizeof *d);
+	d->size = size;
+	d->align = align;
+	IOSimpleLockLock(poolLock);
+	uint64_t at = 0;
+	uint32_t i = 0;
+	bool fits = false;
+	for (; reserveN < 64 && i <= reserveN; i++) {
+		at = ((reserve->pa + at + align - 1) & ~(uint64_t)(align - 1)) - reserve->pa;
+		if (at + size <= (i < reserveN ? reserveUsed[i].at : reserve->size)) {
+			fits = true;
+			break;
+		}
+		if (i < reserveN)
+			at = (uint64_t)reserveUsed[i].at + reserveUsed[i].len;
+	}
+	if (fits) {
+		for (uint32_t k = reserveN++; k > i; k--)
+			reserveUsed[k] = reserveUsed[k - 1];
+		reserveUsed[i].at = (uint32_t)at;
+		reserveUsed[i].len = (uint32_t)size;
+	}
+	IOSimpleLockUnlock(poolLock);
+	if (!fits) {
+		IOFree(d, sizeof *d);
+		return nullptr;
+	}
+	d->piece = (uint8_t *)reserve->md->getBytesNoCopy() + at;
+	d->pa = reserve->pa + at;
+	return d;
+}
+
+static void giveBack(DmaMem *d)
+{
+	uint32_t at = (uint32_t)(d->pa - reserve->pa);
+	IOSimpleLockLock(poolLock);
+	for (uint32_t i = 0; i < reserveN; i++)
+		if (reserveUsed[i].at == at) {
+			for (reserveN--; i < reserveN; i++)
+				reserveUsed[i] = reserveUsed[i + 1];
+			break;
+		}
+	IOSimpleLockUnlock(poolLock);
+	IOFree(d, sizeof *d);
+}
+
+void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
+{
+	DmaMem *d = nullptr;
+	size = (size + 4095) & ~(size_t)4095;
+	/* one page alone can come from above 4 GiB despite the mask (seen on 27.3); two are allocated as asked */
+	if (size < 8192)
+		size = 8192;
+	if (align < 4096)
+		align = 4096;
+	if (size > 65536)
+		d = cutReserve(size, align);
+	if (!d)
+		d = takeKept(size, align, false);
+	if (!d)
+		d = newDma(size, align);
+	if (!d)
+		return nullptr;
+	void *va = d->piece ? d->piece : d->md->getBytesNoCopy();
+	bzero(va, size);
+	*paddr = d->pa;
 	*handle = d;
-	return d->md->getBytesNoCopy();
+	return va;
 }
 
 void qwx_os_dma_free(void *handle)
@@ -441,6 +565,18 @@ void qwx_os_dma_free(void *handle)
 	DmaMem *d = (DmaMem *)handle;
 	if (!d)
 		return;
+	if (d->piece) {
+		giveBack(d);
+		return;
+	}
+	IOSimpleLockLock(poolLock);
+	d->next = keptDma;
+	keptDma = d;
+	IOSimpleLockUnlock(poolLock);
+}
+
+static void dropDma(DmaMem *d)
+{
 	if (d->cmd) {
 		d->cmd->clearMemoryDescriptor();
 		d->cmd->release();
@@ -737,6 +873,8 @@ QwxBackend::~QwxBackend()
 		card = nullptr;
 		unlock();
 	}
+	while (DmaMem *d = takeKept(0, 0, true))
+		dropDma(d);
 	while (rxHead) {
 		struct mbuf *m = rxHead;
 		rxHead = qwx_frame_next(m);
@@ -2043,6 +2181,8 @@ anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pciv, anxwifi::
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x17cb)
 		return nullptr;
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+	if (dev == 0x1103 || dev == 0x1101)
+		takeReserve();
 	if (dev != 0x1103 && dev != 0x1101) {
 		IOLog("AnathemaWiFi: 17cb:%04x is not supported (WCN6855 and QCA6390 only)\n", dev);
 		return nullptr;

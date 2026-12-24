@@ -357,7 +357,10 @@ public:
 	void apmInit();
 	void stopRxDma();
 	void stopMaster();
-	bool allocDma(DmaBlock &b, size_t len);
+	bool allocDma(DmaBlock &b, size_t len); /* true at once when b is there already */
+	bool allocRx();
+	virtual bool allocRings();
+	bool noFiles = false;                 /* this start ends for want of the firmware files: another one follows */
 	void freeDma(DmaBlock &b);
 
 	virtual bool transInit();
@@ -679,22 +682,56 @@ void IwlBackend::setLtr()
 	}
 }
 
+/* The firmware can come from files that are read a minute or more into macOS. The start before that fails and leaves its
+ * large pieces here for the one after it, which may not get any below 4 GiB any more. */
+static IOBufferMemoryDescriptor *volatile keptMem[8];
+enum { kKeepFrom = 65536 };
+
+static bool keepMem(IOBufferMemoryDescriptor *m)
+{
+	for (auto &k : keptMem)
+		if (OSCompareAndSwapPtr(nullptr, m, (void *volatile *)&k))
+			return true;
+	return false;
+}
+
+static IOBufferMemoryDescriptor *takeKept(size_t len)
+{
+	for (auto &k : keptMem) {
+		IOBufferMemoryDescriptor *m = k;
+		if (!m || !OSCompareAndSwapPtr(m, nullptr, (void *volatile *)&k))
+			continue;
+		if (m->getLength() == len)
+			return m;
+		if (!keepMem(m)) { m->complete(); m->release(); }
+	}
+	return nullptr;
+}
+
 bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 {
+	if (b.va)
+		return b.len >= len;
 	/* below 4 GiB, contiguous: the TFD and RBD formats take 64-bit addresses, but the context info sections must
 	 * not cross a 4 GiB boundary (ctxt-info.c), and below 4 GiB is the simplest way to promise that */
-	b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x00000000FFFFF000ULL);
-	if (!b.md || b.md->prepare() != kIOReturnSuccess)
-		return false;
-	b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
-	if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess)
+	b.md = takeKept(len);
+	if (!b.md) {
+		b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x00000000FFFFF000ULL);
+		if (b.md && b.md->prepare() != kIOReturnSuccess)
+			OSSafeReleaseNULL(b.md);
+	}
+	if (!b.md)
 		return false;
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg;
 	UInt32 n = 1;
-	if (b.cmd->gen64IOVMSegments(&off, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < len)
+	b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
+	if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess ||
+	    b.cmd->gen64IOVMSegments(&off, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < len) {
+		freeDma(b);                     /* the next try starts from nothing */
 		return false;
+	}
 	b.va = (uint8_t *)b.md->getBytesNoCopy();
 	b.pa = seg.fIOVMAddr;
 	b.len = len;
@@ -705,8 +742,28 @@ bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 void IwlBackend::freeDma(DmaBlock &b)
 {
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
+	if (b.md && noFiles && b.va && b.len >= kKeepFrom && keepMem(b.md))
+		b.md = nullptr;
 	if (b.md) { b.md->complete(); b.md->release(); b.md = nullptr; }
 	b.va = nullptr;
+}
+
+/* The rings and their buffers, up to 1 MB in one piece: taken at attach, soon after the machine's start, and kept. Later
+ * the memory below 4 GiB may have no such piece left, and the first join would fail for want of one. Every block is asked
+ * for by itself, so a start after a partial failure takes what is still missing. */
+bool IwlBackend::allocRx()
+{
+	return allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) &&
+	    allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) &&
+	    allocDma(rxStatus, 64) && allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize);
+}
+
+bool IwlBackend::allocRings()
+{
+	return allocRx() && allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) &&
+	    allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize) &&
+	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, 4096) &&
+	    allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize);
 }
 
 /* ---- attach: map, interrupts, threads ------------------------------------------------------------------- */
@@ -746,6 +803,9 @@ bool IwlBackend::attach()
 		return false;
 	chipName = iwl_dev_name(pci->configRead16(kIOPCIConfigDeviceID), subdev, rfId);
 
+	if (!allocRings())
+		LOG("no memory for the rings yet: the next power-on asks again");
+
 	/* the firmware file follows from the MAC type and step and the radio, as iwlwifi names it */
 	if (!iwl_fw_file_name(dev, hwRev, rfId, fwName, sizeof fwName)) {
 		LOG("%s: no firmware for MAC type 0x%x step %u with RF type 0x%x", chipName, IWL_HW_REV_TYPE(hwRev),
@@ -763,6 +823,7 @@ bool IwlBackend::attach()
 		anx_fw_need(need, pnvmName[0] ? 2 : 1);
 		LOG("%s needs %s%s%s, not in this build (%u firmware files embedded) and not read from the disk yet", chipName,
 		    fwName, pnvmName[0] ? " and " : "", pnvmName, anx_iwl_fw_count);
+		noFiles = true;
 		return false;
 	}
 	iwlFile(fwName, &img, &imgLen);
@@ -923,19 +984,16 @@ bool IwlBackend::transInit()
 	}
 
 	/* RX queue 0: free RBDs (64-bit: address | vid), used RBDs (32-bit vid), status, the buffers */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) ||
-	    !allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) ||
-	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
+	if (!allocRings()) {
+		LOG("no memory for the rings");
 		return false;
+	}
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = rxWrite = 0;
 	for (uint32_t i = 0; i < kRxQueueSize; i++)
 		rxPut(i, i + 1);                /* vid 1..N */
 	/* the command queue: TFDs and one buffer per slot */
-	if (!cmdTfd.va && (!allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) ||
-	    !allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize)))
-		return false;
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
 	dataQueue = -1;
@@ -2490,8 +2548,7 @@ int IwlBackend::addDataQueue()
 {
 	if (dataQueue >= 0)
 		return kWiFiOK;
-	if (!dataTfd.va && (!allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) || !allocDma(dataBc, 4096) ||
-	    !allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize)))
+	if (!allocRings())
 		return kWiFiErrNoMem;
 	bzero(dataTfd.va, dataTfd.len);
 	iwl_scd_queue_cfg_cmd q;
