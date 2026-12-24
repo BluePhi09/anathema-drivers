@@ -97,8 +97,8 @@ struct GAState {
 	void *vblPipe;                  // the pipe the software VBL signals (the first one without a hardware VBL)
 	uint64_t vblTicks, vblPeriodNS, vblNext;
 	uint32_t opened[64], refused[64];   // user clients by type (AnathemaGAClientOpens)
-	int wsPid;                      // the WindowServer that has the pipes, since when, the frames it showed, and how many
-	uint64_t wsSince, wsFrames;     // before it failed (countWindowServers)
+	volatile SInt32 wsPid;          // the WindowServer that has the pipes, since when, gFrames at that time, and how many
+	uint64_t wsSince, wsFramesAt;   // before it failed (countWindowServers)
 	uint32_t wsFailed;
 };
 class AnathemaGA : public IOGraphicsAccelerator2 {
@@ -514,25 +514,31 @@ static void metalOffNow(AnathemaGA *ga, const char *why)
 	IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why);
 }
 
+// Frames shown through pipes, on all cards together: a WindowServer that draws on one card is fine, also for the card whose
+// screen shows nothing (two quick logouts would count as failures there).
+static volatile SInt64 gFrames;
+
 // A display-pipe client is about to be opened: is it a new WindowServer, and how did the one before it do?
 static void countWindowServers(AnathemaGA *ga)
 {
 	GAState &st = ga->st;
 	char name[32] = "";
 	proc_selfname(name, sizeof name);
-	const int pid = proc_selfpid();
-	if (strcmp(name, "WindowServer") || !anaWindowServerUser(kauth_cred_getuid(kauth_cred_get())) || pid == st.wsPid) return;
+	const SInt32 pid = proc_selfpid(), before = st.wsPid;
+	if (strcmp(name, "WindowServer") || !anaWindowServerUser(kauth_cred_getuid(kauth_cred_get())) || pid == before) return;
+	// it may open two pipes at the same time, one display each: only the first counts
+	if (!OSCompareAndSwap((UInt32)before, (UInt32)pid, (volatile UInt32 *)&st.wsPid)) return;
 	uint64_t now, ns;
 	clock_get_uptime(&now);
 	absolutetime_to_nanoseconds(now, &ns);
-	if (st.wsPid) {
-		const uint64_t lived = (ns - st.wsSince) / 1000000000ull;
-		st.wsFailed = anaPipeClientsFailed(st.wsFailed, st.wsFrames, lived);
-		IOLog("anathema-ga: WindowServer %d has ended after %llu s and %llu frames, the next one is %d (failures %u)\n", st.wsPid, lived, st.wsFrames, pid, st.wsFailed);
+	const uint64_t frames = (uint64_t)gFrames;
+	if (before) {
+		const uint64_t lived = (ns - st.wsSince) / 1000000000ull, shown = frames - st.wsFramesAt;
+		st.wsFailed = anaPipeClientsFailed(st.wsFailed, shown, lived);
+		IOLog("anathema-ga: WindowServer %d has ended after %llu s and %llu frames, the next one is %d (failures %u)\n", before, lived, shown, pid, st.wsFailed);
 	}
-	st.wsPid = pid;
 	st.wsSince = ns;
-	st.wsFrames = 0;
+	st.wsFramesAt = frames;
 	if (anaMetalGivenUp(st.wsFailed))
 		metalOffNow(ga, "WindowServer ended several times in a row while it drew through the Metal layer (its crash reports are in "
 		                "/Library/Logs/DiagnosticReports; the Metal layer, its drivers in " kAnaMetalDriverDir " and AnathemaAccel have to "
@@ -1382,7 +1388,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	p.heldTx = 0;
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
-	if (sfc && p.ga) p.ga->st.wsFrames++;
+	if (sfc && p.ga) OSIncrementAtomic64(&gFrames);
 	uint64_t mark = 0;      // (only work submitted before this frame holds it, not the next frames' into the same surface)
 	if (p.ops && dp_surfaceBusy(fb, sfc, &mark) && mark) {
 		p.heldAt = p.perfAt;
