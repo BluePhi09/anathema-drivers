@@ -1316,7 +1316,7 @@ static void access(int)
     const int64_t U = -1;
     const struct { uid_t uid; bool console; int64_t arg; bool may; } t[] = {
         { 0, false, U, true }, { 88, false, U, true }, { 0, true, 0, true }, { 88, false, 0, true },
-        { 501, true, U, true }, { 501, false, U, false }, { 89, true, U, true },
+        { 501, true, U, shown() }, { 501, false, U, false }, { 89, true, U, shown() },      // Turing: the desktop only
         { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true } };
     for (auto &x : t) {
         unsigned c = 0;
@@ -1480,6 +1480,7 @@ int main(int argc, char **argv)
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
     model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : 0;
+    if (!shown()) clientArg = 1;        // so that the other parts have programs there; access() sets its own
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 

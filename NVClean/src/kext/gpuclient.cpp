@@ -674,11 +674,13 @@ static bool setLimits(nvc_accel_conn *conn)
 
 // Root, WindowServer's user (88) and every program of a user who is logged in at the machine, as AnathemaVirtGPU: AnathemaMetal
 // opens this inside each app (owner's decision, 2026-12-21). nvc_gpuclient=0: root and WindowServer only.
+// That is the default on Turing (GTX 16, RTX 20): one job of any program can keep the card from WindowServer for as long as the time
+// limit allows, and neither buffers nor turns help there. nvc_gpuclient=1: the user's programs, too.
 static bool mayOpen(task_t task)
 {
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
     if (uid == 0 || uid == 88) return true;
-    return mk_boot_arg("nvc_gpuclient", 1) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+    return mk_boot_arg("nvc_gpuclient", nvc_accel_shows_jobs() ? 1 : 0) != 0 && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
 }
 
 IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
