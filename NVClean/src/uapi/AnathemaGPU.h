@@ -65,7 +65,7 @@ enum agpu_selector {
     AGPU_BO_FROM_USER      = 0x49, /* struct in: agpu_bo_from_user  struct out: agpu_bo_info */
     AGPU_SURFACE_WRITE_FENCE = 0x4a, /* 1.1: struct in: agpu_surface_write_fence[n], 1 <= n <= SYNC_MAX */
     AGPU_SURFACE_TWIN      = 0x4b, /* 1.3: struct in: agpu_surface_twin  out: AGPU_TWIN_* */
-    AGPU_METAL_OFF         = 0x4c, /* 1.4: in: AGPU_METAL_*  out: 1 when this call did it. Root and WindowServer: Metal and the
+    AGPU_METAL_OFF         = 0x4c, /* 1.4: in: AGPU_METAL_*  out: 1 when this call did it. WindowServer only: Metal and the
                                       display pipes go off for this start, the desktop is drawn without the card */
     AGPU_SELECTOR_LIMIT    = 0x80
 };

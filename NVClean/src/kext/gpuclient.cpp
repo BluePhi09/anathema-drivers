@@ -1364,7 +1364,7 @@ IOReturn NVCleanGPUClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
     case AGPU_METAL_OFF: {
         const uid_t uid = kauth_cred_getuid(kauth_cred_get());
         if (nin != 1 || nout != 1 || in[0] > AGPU_METAL_NO_ANSWER) return kIOReturnBadArgument;
-        if (uid != 0 && uid != 88) return kIOReturnNotPrivileged;
+        if (uid != kWindowServer) return kIOReturnNotPrivileged;        // the desktop's own word; another program that finds no device says nothing about it
         bool did = false;
         const IOReturn rc = nvc_metal_off(in[0] == AGPU_METAL_NO_ANSWER, &did);
         out[0] = did;
