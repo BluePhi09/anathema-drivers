@@ -88,6 +88,22 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
     return 0;
 }
 
+/* Intel's LPSS functions can come out of the firmware asleep (D3hot), where every register reads as ones; an HP laptop
+ * with Raptor Lake does (found by Knaphixis). IOPCIDevice::enablePCIPowerManagement only says how the device is to sleep
+ * and never writes the power state, so this does. Leaving D3 may reset the header (No_Soft_Reset clear), so the BARs and
+ * the command register are saved and put back. pm: the power management capability. 1 if it slept. */
+static inline int lpss_wake(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void (*wait)(void *, uint32_t us),
+                            void *ctx, int pm) {
+    uint32_t csr, head[16];
+    if (!pm || (csr = rd(ctx, pm + 4)) == 0xffffffff || !(csr & 3)) return 0;
+    for (int i = 1; i < 16; i++) head[i] = rd(ctx, i * 4);
+    wr(ctx, pm + 4, csr & 0x00001e00);          /* D0, without PME_En and the write-1-to-clear PME status */
+    wait(ctx, 20000);
+    for (int i = 15; i > 1; i--) if (i != 2 && rd(ctx, i * 4) != head[i]) wr(ctx, i * 4, head[i]);
+    wr(ctx, 4, head[1] & 0xffff);               /* the command last, once the BARs are back; the status half stays */
+    return 1;
+}
+
 struct I2CHIDDescriptor {
     uint16_t report_desc_length, report_desc_register, input_register, max_input_length;
     uint16_t output_register, command_register, data_register, vendor, product, version;

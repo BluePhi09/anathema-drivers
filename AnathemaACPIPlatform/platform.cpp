@@ -1,5 +1,6 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
+#include "irq.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -47,6 +48,9 @@ bool AnathemaPlatform::initACPI() {
     if (!rsdp) { IOLog("AnathemaACPI: no RSDP in /efi/configuration-table\n"); return false; }
     anacpiSetRsdp(rsdp);
     anacpiFindS3Block();
+    // As Linux and FreeBSD: take a method without a Return for one that returns its last result. AMD's ALIB needs it, and
+    // on laptops that call it from _PSR nobody learns otherwise whether the adapter is plugged in.
+    AcpiGbl_EnableInterpreterSlack = TRUE;
     const char *step = "AcpiInitializeSubsystem";
     ACPI_STATUS s = AcpiInitializeSubsystem();
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
@@ -98,6 +102,7 @@ void AnathemaPlatform::parseMADT(UInt32 *lapics, UInt32 *ncpus) {
     lapics[0] = bootLapic;
     *ncpus = 1;
     for (int i = 0; i < 16; i++) { overrideGSI[i] = i; overrideFlags[i] = 0; }
+    overridden = 0;
 
     ACPI_TABLE_HEADER *h;
     if (ACPI_FAILURE(AcpiGetTable((char *)"APIC", 1, &h))) return;
@@ -118,7 +123,8 @@ void AnathemaPlatform::parseMADT(UInt32 *lapics, UInt32 *ncpus) {
         } else if (p[0] == 2 && p[3] < 16) {    // ISA interrupt override
             memcpy(&v, p + 4, 4); memcpy(&f, p + 8, 2);
             overrideGSI[p[3]] = v;
-            overrideFlags[p[3]] = (((f >> 2) & 3) == 3 ? 1 : 0) | ((f & 3) == 3 ? 2 : 0);
+            overrideFlags[p[3]] = anOverrideFlags(f);
+            overridden |= 1 << p[3];
         }
     }
 }
@@ -224,7 +230,12 @@ static void addRange(OSArray *memory, uint64_t base, uint64_t len, bool io = fal
 
 static void addIRQ(Resources *r, uint32_t irq, bool isa, uint32_t flags) {
     uint32_t gsi = irq;
-    if (isa && irq < 16) { gsi = r->platform->overrideGSI[irq]; if (r->platform->overrideFlags[irq]) flags = r->platform->overrideFlags[irq]; }
+    if (isa) {
+        AnathemaPlatform *p = r->platform;
+        AnInterrupt i = anISAInterrupt(irq, (uint8_t)flags, p->overridden, p->overrideGSI, p->overrideFlags);
+        gsi = i.gsi;
+        flags = i.flags;
+    }
     if (!r->platform->ioapic || gsi >= kAnIOAPICMaxGSI) return;
     r->platform->ioapic->flags[gsi] = flags;
     addInterrupt(r->controllers, r->specifiers, r->platform->ioapicName, gsi, flags);
@@ -360,17 +371,10 @@ IOReturn AnathemaPlatform::registerInterruptController(OSSymbol *name, IOInterru
     return super::registerInterruptController(name, ic);
 }
 
-IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector) {
-    while (IOPCIDevice *bridge = OSDynamicCast(IOPCIDevice, provider)) {    // swizzle up to the root bus
-        pin = (pin + device) & 3;
-        device = bridge->getDeviceNumber();
-        provider = bridge->getProvider() ? bridge->getProvider()->getProvider() : NULL;
-    }
-    IOACPIPlatformDevice *root = OSDynamicCast(IOACPIPlatformDevice, provider);
-    if (!root || !ioapic) return kIOReturnUnsupported;
-
+// `bus`: the namespace node whose _PRT is asked, a host bridge or a PCI-to-PCI bridge
+IOReturn AnathemaPlatform::routePCIInterrupt(void *bus, UInt32 device, UInt32 pin, UInt32 *vector) {
     ACPI_BUFFER prt = { ACPI_ALLOCATE_BUFFER, NULL };
-    if (ACPI_FAILURE(AcpiGetIrqRoutingTable((ACPI_HANDLE)root->getDeviceHandle(), &prt))) return kIOReturnNotFound;
+    if (ACPI_FAILURE(AcpiGetIrqRoutingTable(bus, &prt))) return kIOReturnNotFound;
     IOReturn result = kIOReturnNotFound;
     for (ACPI_PCI_ROUTING_TABLE *e = (ACPI_PCI_ROUTING_TABLE *)prt.Pointer; e->Length;
          e = (ACPI_PCI_ROUTING_TABLE *)((uint8_t *)e + e->Length)) {
@@ -379,7 +383,7 @@ IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 devic
         if (e->Source[0]) {                             // routed through a link device
             ACPI_HANDLE link;
             ACPI_BUFFER crs = { ACPI_ALLOCATE_BUFFER, NULL };
-            if (ACPI_FAILURE(AcpiGetHandle((ACPI_HANDLE)root->getDeviceHandle(), e->Source, &link)) ||
+            if (ACPI_FAILURE(AcpiGetHandle(bus, e->Source, &link)) ||
                 ACPI_FAILURE(AcpiGetCurrentResources(link, &crs))) break;
             anacpiUsesLink(link);
             ACPI_RESOURCE *r = (ACPI_RESOURCE *)crs.Pointer;
@@ -402,6 +406,41 @@ IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 devic
     }
     AcpiOsFree(prt.Pointer);
     return result;
+}
+
+// The namespace node of a PCI device: the child with its _ADR, below the node of the bridge above it, or of the root.
+static ACPI_HANDLE pciNode(IOService *service) {
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, service);
+    if (!pci) {
+        IOACPIPlatformDevice *root = OSDynamicCast(IOACPIPlatformDevice, service);
+        return root ? (ACPI_HANDLE)root->getDeviceHandle() : NULL;
+    }
+    ACPI_HANDLE parent = pciNode(pci->getProvider() ? pci->getProvider()->getProvider() : NULL), child = NULL;
+    UInt64 address = (UInt64)pci->getDeviceNumber() << 16 | pci->getFunctionNumber();
+    while (parent && ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_DEVICE, parent, child, &child))) {
+        ACPI_DEVICE_INFO *info;
+        if (ACPI_FAILURE(AcpiGetObjectInfo(child, &info))) continue;
+        bool found = (info->Valid & ACPI_VALID_ADR) && info->Address == address;
+        ACPI_FREE(info);
+        if (found) return child;
+    }
+    return NULL;
+}
+
+// The bridge's own _PRT comes first, as the PCI Firmware Specification says and AMD's firmware needs: there the pins of
+// what sits behind a bridge do not follow the usual swizzle. Only without an entry does the search go up to the next bus.
+IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector) {
+    if (!ioapic) return kIOReturnUnsupported;
+    while (provider) {
+        ACPI_HANDLE bus = pciNode(provider);
+        IOReturn result = bus ? routePCIInterrupt(bus, device, pin, vector) : kIOReturnNotFound;
+        IOPCIDevice *bridge = OSDynamicCast(IOPCIDevice, provider);
+        if (result == kIOReturnSuccess || !bridge) return result;
+        pin = (pin + device) & 3;
+        device = bridge->getDeviceNumber();
+        provider = bridge->getProvider() ? bridge->getProvider()->getProvider() : NULL;
+    }
+    return kIOReturnUnsupported;
 }
 
 IOReturn AnathemaPlatform::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {

@@ -278,8 +278,20 @@ int IOServiceOpen(unsigned, unsigned, uint32_t type, unsigned *c)
     *c = n + 1;
     return 0;
 }
+// A call from the program: the client stays for as long as it takes (the port's reference), and IOKit's lock, if the client has it
+struct Ipc {
+    IOUserClient *uc;
+    bool locked;
+    Ipc(IOUserClient *u, bool alone, bool always = false) : uc(u), locked(u->defaultLocking || always)
+    {
+        uc->retain();
+        if (locked) alone ? pthread_rwlock_wrlock(&uc->ipc) : pthread_rwlock_rdlock(&uc->ipc);
+    }
+    ~Ipc() { if (locked) pthread_rwlock_unlock(&uc->ipc); uc->release(); }
+};
 static void closeOnly(unsigned c)
 {
+    Ipc in(clients[c - 1], true, true);
     onKernelStack("IOServiceClose", [](void *p) { IOUserClient *u = (IOUserClient *)p; u->clientClose(); u->release(); }, clients[c - 1]);
 }
 // the library's call also drops the port, and the mappings go with it
@@ -296,7 +308,10 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
     a.a.structureOutput = so; a.a.structureOutputSize = sol ? (uint32_t)*sol : 0;
     if (sil > 4096) a.a.structureInputDescriptor = IOMemoryDescriptor::forUser(si, sil);     // as IOKit passes it: not in the message
     else if (sil) { memcpy(inl, si, sil); a.a.structureInput = inl; a.a.structureInputSize = (uint32_t)sil; }
-    onKernelStack(name, [](void *p) { A *a = (A *)p; a->rc = a->uc->externalMethod(a->sel, &a->a, nullptr, nullptr, nullptr); }, &a);
+    {
+        Ipc in(a.uc, false);
+        onKernelStack(name, [](void *p) { A *a = (A *)p; a->rc = a->uc->externalMethod(a->sel, &a->a, nullptr, nullptr, nullptr); }, &a);
+    }
     if (a.a.structureInputDescriptor) a.a.structureInputDescriptor->release();
     if (sol) *sol = a.a.structureOutputSize;
     CHECK(!held);
@@ -306,6 +321,7 @@ struct MapCall { IOUserClient *uc; uint32_t type; IOOptionBits o; IOMemoryDescri
 static MapCall memoryFor(unsigned c, uint32_t type)
 {
     MapCall a = { clients[c - 1], type, 0, nullptr, 0 };
+    Ipc in(a.uc, true);
     onKernelStack("clientMemoryForType", [](void *p) { MapCall *a = (MapCall *)p; a->rc = a->uc->clientMemoryForType(a->type, &a->o, &a->md); }, &a);
     return a;
 }

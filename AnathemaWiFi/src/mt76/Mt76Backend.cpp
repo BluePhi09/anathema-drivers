@@ -46,6 +46,7 @@
 #include "mt76_clear.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/rx_rules.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -64,7 +65,7 @@ enum {
 	kRxDataRing = 512,
 	kRxEventRing = 64,
 	kRxBuf = 2048,
-	kMaxScan = 48,
+	kMaxScan = 128,
 	kBmcWcid = 19,              /* our own station record (MT792x_WTBL_RESERVED): broadcast, group keys */
 	kApWcid = 1,                /* the access point's */
 	kBssIdx = 0, kOmacIdx = 0, kWmmIdx = 0, kBandIdx = 0,
@@ -90,6 +91,8 @@ struct DmaBlock {
 struct MtDesc {                     /* struct mt76_desc */
 	volatile uint32_t buf0, ctrl, buf1, info;
 };
+
+#include "mt76_diag.h"
 
 struct RxRing {
 	DmaBlock desc, bufs;
@@ -306,6 +309,8 @@ public:
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
+	void logNoAnswer();
+	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
 	bool pollRadioSwitch();
 	void park();
@@ -335,6 +340,18 @@ public:
 	void handleTxFree(const uint8_t *p, uint32_t len);
 	void handleFrame(const uint8_t *p, uint32_t len);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
+	/* The first join on an MT7925: the firmware reported lost beacons 30 s after every link up (6 times), while the
+	 * driver's own check (kBeaconLossMs) saw them arrive. Believe it only when we hear none either. */
+	bool firmwareBeaconLossIsReal()
+	{
+		const uint64_t heard = nowMs() - lastBeaconMs;
+		const bool real = !lastBeaconMs || heard > kBeaconLossMs / 2;
+		if (real || beaconLossIgnored++ < 8)
+			LOG("the firmware lost the access point's beacons (ours heard %llu ms ago, %u counted): %s", heard,
+			    (unsigned)stats.beacons, real ? "leaving" : "ignored");
+		return real;
+	}
+	unsigned beaconLossIgnored = 0;
 	void handleData(const uint8_t *f, uint32_t len, bool decrypted, int keyId, uint64_t pn, bool havePn);
 	void deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted, int keyId,
 	    uint64_t pn, bool havePn);
@@ -773,6 +790,8 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		/* one buffer per packet: the MAC was told to keep frames below 1536 bytes. A longer one is dropped whole: what
 		 * its later buffers hold is frame, not a packet's head */
 		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
+		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va + (size_t)i * kRxBuf,
+		    len <= kRxBuf ? len : kRxBuf, 24);
 		if (last && !r.skip && len >= 4 && len <= kRxBuf)
 			handlePacket(r.bufs.va + (size_t)i * kRxBuf, len);
 		else if (last)
@@ -809,6 +828,29 @@ uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
+}
+
+/* why was there no answer: did the card take the command, did anything come back, is it waiting on a ring unread.
+ * Reads only; nothing is acknowledged or cleared */
+void Mt76Backend::logNoAnswer()
+{
+	LOG("no answer: command ring cpu %u dma %u; HOST_INT_STA 0x%08x ENA 0x%08x, MAC ENA 0x%08x, MCU_CMD 0x%08x",
+	    rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 8), rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12), rd(MT_WFDMA0_HOST_INT_STA),
+	    rd(MT_WFDMA0_HOST_INT_ENA), rd(MT_PCIE_MAC_INT_ENABLE), rd(MT_MCU_CMD));
+	LOG("no answer: CONN_ON_MISC 0x%08x, LPCTL 0x%08x, GLO_CFG 0x%08x; %u interrupts, %u packets received",
+	    rd(MT_CONN_ON_MISC), rd(MT_CONN_ON_LPCTL), rd(MT_WFDMA0_GLO_CFG), (unsigned)irqCount, seen.total);
+	for (unsigned i = 0; i < sizeof rx / sizeof rx[0]; i++) {
+		RxRing &r = rx[i];
+		if (!r.n)
+			continue;
+		LOG("no answer: rx %u: cpu %u dma %u, read up to %u, its descriptor 0x%08x", i, rd(r.reg + 8), rd(r.reg + 12),
+		    r.tail, ((MtDesc *)r.desc.va)[r.tail].ctrl);
+	}
+	for (unsigned i = 0; i < mt76_diag_count(&seen); i++) {
+		const mt76_seen *s = mt76_diag_get(&seen, i);
+		LOG("no answer: got at %u ms on rx %u: len %u rxd0 0x%08x eid 0x%02x seq %u option 0x%02x ext 0x%02x%s", s->ms,
+		    s->ring, s->len, s->rxd0, s->eid, s->seq, s->option, s->ext_eid, s->parsed ? "" : " (too short)");
+	}
 }
 
 /* ---- commands to the firmware ------------------------------------------------------------------------------- */
@@ -898,6 +940,8 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		if (!(waitEvents(EV_MCU_DONE, ms) & EV_MCU_DONE)) {
 			if (!quiet)
 				LOG("firmware command 0x%05x (seq %u) timed out", cmd, mcuSeq);
+			if (!quiet)
+				logNoAnswer();
 			ret = kWiFiErrTimeout;
 			if (up)
 				post(EV_FW_ERROR);          /* as Linux resets the chip: it is not answering */
@@ -1216,9 +1260,18 @@ int Mt76Backend::checkTxPower()
 	struct mt7921_txpwr_event e;
 	uint32_t n = sizeof e;
 	bool g5 = cur.r.channel > 14;
-	bzero(&q, sizeof q);
-	bzero(&e, sizeof e);
-	int r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n);
+	int r = 0;
+	/* an MT7925 on a real laptop left the first question unanswered now and then: ask again before giving up the join */
+	for (int i = 0; i < 3; i++) {
+		if (i)
+			IOSleep(20);
+		bzero(&q, sizeof q);
+		bzero(&e, sizeof e);
+		n = sizeof e;
+		r = mcu(MCU_CE_CMD(MCU_CE_CMD_GET_TXPWR), &q, sizeof q, true, &e, &n, 150);    /* the radio stays kJoinRocMs on the channel */
+		if (!r && n >= sizeof e)
+			break;
+	}
 	if (r || n < sizeof e) {
 		LOG("transmit power: no answer from the firmware (%d, %u bytes)", r, n);
 		return kWiFiErrIO;
@@ -1286,12 +1339,12 @@ int Mt76Backend::startMac()
 	if ((r = mcu(MCU_EXT_CMD(MCU_EXT_CMD_MAC_INIT_CTRL), &me, sizeof me, true)) || (r = setRegulatory()))
 		return r;
 	bzero(&rxp, sizeof rxp);
-	rxp.control_ch = rxp.center_ch = 1;
+	rxp.control_ch = rxp.center_ch = 36;            /* where Linux starts, always */
 	rxp.bw = CMD_CBW_20MHZ;
 	rxp.tx_streams_num = phyCap.nss ? phyCap.nss : 1;
 	rxp.rx_streams = (uint8_t)((1u << rxp.tx_streams_num) - 1);
 	rxp.switch_reason = CH_SWITCH_NORMAL;
-	rxp.channel_band = MT_CHAN_BAND_2G;
+	rxp.channel_band = MT_CHAN_BAND_5G;
 	if ((r = mcu(MCU_EXT_CMD(MCU_EXT_CMD_SET_RX_PATH), &rxp, sizeof rxp, true)))
 		return r;
 	setTiming(false, false);
@@ -1330,7 +1383,7 @@ int Mt76Backend::addDev(bool on)
 	b.basic.wmm_idx = kWmmIdx;
 	b.basic.conn_type = CONNECTION_INFRA_STA;
 	b.basic.conn_state = 1;
-	b.basic.bmc_tx_wlan_idx = b.basic.sta_idx = kBmcWcid;
+	b.basic.bmc_tx_wlan_idx = b.basic.sta_idx = on ? 0 : kBmcWcid;       /* as Linux: no station record exists yet */
 	int r, r2;
 	if (on) {
 		r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_DEV_INFO_UPDATE), &d, sizeof d, true);
@@ -1632,8 +1685,7 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 			post(EV_SCAN_DONE);
 		return;
 	case MCU_EVENT_BSS_BEACON_LOSS:
-		if (linkState == kLinkUp) {
-			LOG("the firmware lost the access point's beacons");
+		if (linkState == kLinkUp && firmwareBeaconLossIsReal()) {
 			deauthReason = 4;                       /* inactivity */
 			post(EV_DEAUTH);
 		}
@@ -1829,8 +1881,12 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 		uint64_t oldest = ~0ull;
 		for (int i = 0; i < kMaxScan; i++) {
 			if (bss[i].valid && !memcmp(bss[i].r.bssid, r.bssid, 6)) { slot = i; break; }
-			if (!bss[i].valid) { if (oldest) { slot = i; oldest = 0; } }
-			else if (oldest && bss[i].seenAt < oldest) { slot = i; oldest = bss[i].seenAt; }
+			if (!bss[i].valid) { if (oldest) { slot = i; oldest = 0; } continue; }
+			/* full: the one longest unseen goes, of the network we are asked to join only when there is no other */
+			uint64_t age = bss[i].seenAt;
+			if (joinReq.ssidLen && bss[i].r.ssidLen == joinReq.ssidLen && !memcmp(bss[i].r.ssid, joinReq.ssid, joinReq.ssidLen))
+				age |= 1ull << 62;
+			if (oldest && age < oldest) { slot = i; oldest = age; }
 		}
 		Bss &b = bss[slot];
 		bool known = b.valid && !memcmp(b.r.bssid, r.bssid, 6);
@@ -1876,8 +1932,7 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 		IOLockUnlock(evLock);
 	} else if (bye) {                                           /* deauthentication, disassociation */
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s by %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	}
 }
@@ -1966,7 +2021,7 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;
 			return;
 		}
-	} else if (keysSet && !eapol) {
+	} else if (keysSet && !anx_rx_clear_ok(eth, len, mac)) {
 		stats.rxDropped++;                          /* the port is protected */
 		return;
 	}
@@ -2484,16 +2539,19 @@ int Mt76Backend::doScan(const WiFiScanRequest &q)
 	scanning = false;
 	if (!ok)
 		return kWiFiErrTimeout;
-	int found = 0;
-	for (auto &b : bss)
-		if (b.valid && b.seenAt >= start) found++;
-	LOG("scan %u done: %d networks seen", scanSeq, found);
-	for (auto &b : bss)
-		if (b.valid && b.seenAt >= start)
-			LOG("  %02x:%02x:%02x:%02x:%02x:%02x ch %u %d dBm sec 0x%x, %u bytes of elements%s, \"%.*s\"", b.r.bssid[0], b.r.bssid[1],
-			    b.r.bssid[2], b.r.bssid[3], b.r.bssid[4], b.r.bssid[5], b.r.channel, b.r.rssi, b.r.security,
-			    b.r.iesLen, b.moving ? " (changing channel)" : "",
-			    b.r.ssidLen, (const char *)b.r.ssid);
+	/* the neighbours' names and addresses stay out of the log: net.anxwifi.scan and macOS list them for whoever may see them */
+	int found = 0, on5 = 0, best = -128;
+	for (auto &b : bss) {
+		if (!b.valid || b.seenAt < start)
+			continue;
+		found++;
+		on5 += b.r.channel > 14;
+		best = b.r.rssi > best ? b.r.rssi : best;
+	}
+	if (found)
+		LOG("scan %u done: %d networks seen, %d of them on 5 GHz, strongest %d dBm", scanSeq, found, on5, best);
+	else
+		LOG("scan %u done: 0 networks seen", scanSeq);
 	return kWiFiOK;
 }
 
@@ -2524,7 +2582,7 @@ const Bss *Mt76Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zero, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		if (!best || b.r.rssi > best->r.rssi)
+		if (!best || mt76_air_score(b.r.channel, b.r.rssi) > mt76_air_score(best->r.channel, best->r.rssi))
 			best = &b;
 	}
 	return best;
@@ -2555,11 +2613,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
 	if (!mt76_air_chan(b->r.channel)) {
-		LOG("join: \"%.*s\" is on channel %u, which this driver does not use", p.ssidLen, (const char *)p.ssid, b->r.channel);
+		LOG("join: the network is on channel %u, which this driver does not use", b->r.channel);
 		return kWiFiErrUnsupported;
 	}
 	cur = *b;
@@ -2584,8 +2642,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
+	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	IOLockLock(evLock);
 	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);

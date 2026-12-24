@@ -60,6 +60,12 @@ int mt76_air_csa_action(const uint8_t *body, size_t len, struct mt76_air_bss_inf
 /* as many of the bytes as whole elements fill, at most MAX: never a cut one, which would read as another */
 size_t mt76_air_ies_fit(const uint8_t *ies, size_t len, size_t max);
 
+/* how much an access point is worth joining: its signal, and 20 dB more on 5 GHz while that is good enough to use */
+static inline int mt76_air_score(uint8_t channel, int8_t rssi)
+{
+	return rssi + (channel > 14 && rssi >= -75 ? 20 : 0);
+}
+
 #ifdef __cplusplus
 }
 #endif

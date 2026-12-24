@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <new>
 
@@ -84,7 +85,13 @@ public:
 #define OSTypeAlloc(T) (new (calloc(1, sizeof(T))) T())
 
 enum { kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryMapperNone = 0x800, kIOMemoryKernelUserShared = 0x10000 };
-enum { kIOMapDefaultCache = 0, kIOMapWriteCombineCache = 0x400 };
+enum { kIOMapDefaultCache = 0, kIOMapWriteCombineCache = 0x400, kIOMapAnywhere = 1, kIOMapReadOnly = 0x1000, kIOMapUnique = 0x4000000, kIOMapPrefault = 0x10000000 };
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+class IOMemoryMap : public OSObject {
+public:
+    uint64_t at = 0;
+    uint64_t getVirtualAddress() const { return at; }
+};
 class IOMemoryDescriptor : public OSObject {
 public:
     uint64_t phys = 0, length = 0;
@@ -97,6 +104,12 @@ public:
     IOReturn prepare(int = 0) { prepared++; return kIOReturnSuccess; }
     IOReturn complete(int = 0) { prepared--; return kIOReturnSuccess; }
     uint64_t getLength() const { return length; }
+    IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t off, uint64_t)
+    {
+        IOMemoryMap *m = OSTypeAlloc(IOMemoryMap);
+        m->at = (uint64_t)bytes + off;
+        return m;
+    }
     uint64_t readBytes(uint64_t off, void *to, uint64_t n) { memcpy(to, bytes + off, n); return n; }
     uint64_t getPhysicalSegment(uint64_t off, uint64_t *, IOOptionBits) { return (uint64_t)bytes + off; }
 };
@@ -139,8 +152,13 @@ struct IOExternalMethodArguments {
 };
 #define kIOClientPrivilegeLocalUser "local"
 class IOUserClient : public IOService {
-    uint8_t pad[0xd8 - sizeof(IOService)];      /* the KDK's size: gpuclient.cpp checks it */
+    uint8_t pad[0xd8 - sizeof(IOService) - sizeof(pthread_rwlock_t) - 8];      /* the KDK's size: gpuclient.cpp checks it */
 public:
+    /* IOKit's own lock around the calls of a client that does not turn it off (xnu IOUserClient.cpp, ipcEnter and defaultLocking):
+     * who wants it alone goes before those who come later to share it */
+    uint64_t defaultLocking = 1;
+    pthread_rwlock_t ipc = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+    bool setProperty(const char *key, bool v) { if (!strcmp(key, "IOUserClientDefaultLocking")) defaultLocking = v; return true; }
     virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
     virtual IOReturn clientClose() { return kIOReturnUnsupported; }
     virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return kIOReturnUnsupported; }

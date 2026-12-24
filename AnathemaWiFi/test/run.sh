@@ -9,6 +9,8 @@ clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wp
 "$t/test_wpa"
 clang $CF test/test_ccmp_replay.c -o "$t/test_ccmp_replay"
 "$t/test_ccmp_replay"
+clang $CF test/test_rx_rules.c -o "$t/test_rx_rules"
+"$t/test_rx_rules"
 clang $CF src/iwl/fw.c src/iwl/test_fw.c -o "$t/test_fw"
 "$t/test_fw" "$@"
 clang $CF src/iwl/iwl_devices.c test/test_devices.c -o "$t/test_devices"
@@ -31,5 +33,9 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
+clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
+"$t/test_mt76_diag"
 clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
 "$t/test_mt76_fw" ${MT76_FW:-}
+# the tester report: no names, no addresses
+sh test/test_report.sh
