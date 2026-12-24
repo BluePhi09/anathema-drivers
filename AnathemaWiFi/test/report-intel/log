@@ -1,0 +1,21 @@
+[    1.000000]: AnathemaWiFi: firmware iwlwifi-QuZ-a0-hr-b0-77.ucode: release/core74::3cda2a2c, 49 sections (lmac 14, umac 15, paging 20)
+[    1.000000]: AnathemaWiFi: Killer Wi-Fi 6 AX1650i (8086:06f0/1652, integrated CNVi) hw_rev 0x00000351 rf_id 0x0010a100, BAR0 16 KiB, interrupt MSI-X
+[    1.000000]: AnathemaWiFi: firmware ALIVE (status 0xcafe, lmac 77.1020930604, umac 25.0)
+[    1.000000]: AnathemaWiFi: NVM version 0x1227, SKU 0x1f, tx/rx antennas 0x3/0x3, 51 channels, LAR on, MAC 02:11:22:33:44:55
+[    1.000000]: AnathemaWiFi: LAR: regulatory domain "00" (status 1, source 0x7), 51 channels
+[    1.000000]: AnathemaWiFi: runtime set-up sent (0 refused)
+[    1.000000]: AnathemaWiFi: 38 channels may be used here
+[    1.000000]: AnathemaWiFi: station address set to 06:11:22:33:44:55
+[    1.000000]: AnathemaWiFi: scan 1 done: 15 networks seen, 5 of them on 5 GHz, strongest -22 dBm
+[    1.000000]: AnathemaWiFi: command 01.0e: status 0x1
+[    1.000000]: AnathemaWiFi: joining a network (a name of 7 bytes) on channel 40, -23 dBm (WPA2-PSK)
+[    1.000000]: AnathemaWiFi: data queue 1 for station 0 (TID 15), flags 0x1, from 0
+[    1.000000]: AnathemaWiFi: authenticated
+[    1.000000]: AnathemaWiFi: associated, AID 5
+[    1.000000]: AnathemaWiFi: 4-way handshake: MIC check failed (wrong password?)
+[    1.000000]: AnathemaWiFi: EAPOL-Key from the AP (121 bytes): events 0x0
+[    1.000000]: AnathemaWiFi: link up (WPA2-PSK, CCMP keys in the firmware)
+[    1.000000]: AnathemaWiFi: so far 12 frames received, 0 not taken: 0 sent twice, 0 replayed, 0 unencrypted, 0 in pieces
+[    1.000000]: AnathemaWiFi: so far 74276 frames received, 1298 not taken: 1290 sent twice, 8 replayed, 0 unencrypted, 0 in pieces
+[    1.000000]: AnathemaWiFi: firmware iwlwifi-"Geheim Nachbar": release/core74::3cda2a2c, 4 sections
+[    1.000000]: AnathemaWiFi: the AP's network: "Nachbar" 02:aa:bb:cc:dd:ee protection off

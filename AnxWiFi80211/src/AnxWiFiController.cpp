@@ -1156,8 +1156,8 @@ IOReturn AnxWiFiController::reqScan(const uint8_t *d)
 	}
 	q.passive = *(const uint32_t *)(d + kSR_ScanType) == 2;
 	int r = be->startScan(q);
-	ALOG("WCL scan: %u channels (%u %u %u ...), ssid \"%.*s\", type %u -> %d", nch, q.channels[0], q.channels[1],
-	    q.channels[2], q.ssidLen, (const char *)q.ssid, *(const uint32_t *)(d + kSR_ScanType), r);
+	ALOG("WCL scan: %u channels (%u %u %u ...), name %u bytes, type %u -> %d", nch, q.channels[0], q.channels[1],
+	    q.channels[2], q.ssidLen, *(const uint32_t *)(d + kSR_ScanType), r);
 	if (r == kWiFiErrBusy)
 		return kAnxBusy;
 	if (r)
@@ -1210,9 +1210,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 		ALOG("WCL_ASSOCIATE: auth_upper 0x%x not supported", authUpper);
 		return kAnxUnsupported;
 	}
-	ALOG("WCL_ASSOCIATE \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x ch %u auth_upper 0x%x rsn_ie %u bytes",
-	    (int)ssidLen, (const char *)p.ssid, p.bssid[0], p.bssid[1], p.bssid[2], p.bssid[3], p.bssid[4], p.bssid[5],
-	    p.channel, authUpper, *(const uint16_t *)(d + kAC_RSNIELen));
+	ALOG("WCL_ASSOCIATE name %u bytes, ch %u auth_upper 0x%x rsn_ie %u bytes", (unsigned)ssidLen, p.channel, authUpper, *(const uint16_t *)(d + kAC_RSNIELen));
 	if (scanActive)
 		reqScanAbort();
 	leaving = false;

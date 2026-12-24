@@ -169,7 +169,7 @@ private:
 	uint8_t txBuf[2048];
 	/* the networks seen (every scan result and beacon the backend reports), for net.anxwifi.scan */
 	struct Seen { WiFiScanResult r; uint64_t at; bool valid; uint8_t rsn[2 + 255]; uint16_t rsnLen; };
-	static constexpr int kMaxSeen = 32;
+	static constexpr int kMaxSeen = 128;
 	Seen seen[kMaxSeen] = {};
 	IOLock *seenLock = nullptr;
 	uint32_t scansDone = 0;
@@ -277,7 +277,7 @@ bool AnathemaWiFi::start(IOService *provider)
 			int es = 0;
 			extSup = PE_parse_boot_argn("anxwifi_extsup", &es, sizeof es) && es;
 			setupExtSup();
-			LOG("will join \"%s\" (%s%s)", ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
+			LOG("will join the network of the boot-arg (%s%s)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK",
 			    (joinParams.flags & kJoinExternalSupplicant) ? ", external supplicant" : "");
 		} else {
 			LOG("no anxwifi_ssid boot-arg: not joining any network");
@@ -449,7 +449,7 @@ void AnathemaWiFi::linkChanged(uint32_t state, int reason)
 		linkUp = true;
 		joining = false;
 		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 54000000);
-		LOG("en link up: \"%.*s\" channel %u, %d dBm", li.ssidLen, (const char *)li.ssid, li.channel, li.rssi);
+		LOG("en link up: channel %u, %d dBm", li.channel, li.rssi);
 		if (queue)
 			queue->service(IOBasicOutputQueue::kServiceAsync);
 	} else if (state == kLinkKeying && (joinParams.flags & kJoinExternalSupplicant)) {
@@ -738,16 +738,20 @@ int AnathemaWiFi::ctlStatus(char *buf, size_t len)
 	WiFiStats st;
 	be->getLinkInfo(&li);
 	be->getStats(&st);
+	char kinds[96] = {};
+	if (st.dropTwice | st.dropReplayed | st.dropClear | st.dropPieces)
+		snprintf(kinds, sizeof kinds, " (%u sent twice, %u replayed, %u unencrypted, %u in pieces)", st.dropTwice,
+		    st.dropReplayed, st.dropClear, st.dropPieces);
 	snprintf(buf, len,
 	    "state %s, target \"%.*s\" (%s)%s\n"
 	    "bssid %02x:%02x:%02x:%02x:%02x:%02x, ssid \"%.*s\", channel %u, rssi %d dBm, aid %u\n"
-	    "tx %llu packets %llu bytes %llu errors, rx %llu packets %llu bytes %llu errors %llu dropped, beacons %llu\n"
+	    "tx %llu packets %llu bytes %llu errors, rx %llu packets %llu bytes %llu errors %llu dropped%s, beacons %llu\n"
 	    "join attempts %u, scans %u, tx ring full %u (restarted %u), mac %02x:%02x:%02x:%02x:%02x:%02x, firmware %s",
 	    li.state < 4 ? names[li.state] : "?", haveJoin ? joinParams.ssidLen : 0, (const char *)joinParams.ssid,
 	    haveJoin ? secName(joinParams.security) : "none", joining ? ", joining" : "",
 	    li.bssid[0], li.bssid[1], li.bssid[2], li.bssid[3], li.bssid[4], li.bssid[5], li.ssidLen,
 	    (const char *)li.ssid, li.channel, li.rssi, li.aid,
-	    st.txPackets, st.txBytes, st.txErrors, st.rxPackets, st.rxBytes, st.rxErrors, st.rxDropped, st.beacons,
+	    st.txPackets, st.txBytes, st.txErrors, st.rxPackets, st.rxBytes, st.rxErrors, st.rxDropped, kinds, st.beacons,
 	    joinAttempts, scansDone, txStalls, txWakes, caps.mac[0], caps.mac[1], caps.mac[2], caps.mac[3], caps.mac[4], caps.mac[5],
 	    caps.firmware);
 	return 0;
@@ -808,7 +812,7 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	setupExtSup();
 	haveJoin = true;
 	joinAttempts = 0;
-	LOG("will join \"%s\" (%s, sysctl)", joinParams.ssid, joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	/* join now; if the backend is busy, the join timer retries */
 	joining = true;
 	clock_get_uptime(&joinStarted);

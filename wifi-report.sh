@@ -32,12 +32,21 @@ facts() { awk '
 /^(deauthenticated|disassociated) by .*, reason [0-9]+$/  { say("sent away by the access point, reason " $NF); next }
 /^the firmware lost the access point.s beacons /          { say("the firmware reported lost beacons: " ($0 ~ /leaving$/ ? "left" : "ignored")); next }
 /^LAR: regulatory domain "[A-Z0-9][A-Z0-9]" \([a-z0-9 ,]+\), [0-9]+ channels$/ { say($0); next }
+/^(Intel|Killer) Wi[-A-Za-z0-9 ()]+ \(8086:[0-9a-f]+\/[0-9a-f]+, [A-Za-z ]+\) hw_rev 0x[0-9a-f]+ rf_id 0x[0-9a-f]+, BAR0 [0-9]+ KiB, interrupt [-A-Za-z ()]+$/ { say("card found: " $0); next }
+/^firmware iwlwifi-[-A-Za-z0-9.]+: [-A-Za-z0-9.\/]+::[0-9a-f]+, [0-9]+ sections/ { sub(/,.*/, ""); say($0); next }
+/^NVM version 0x[0-9a-f]+, SKU 0x[0-9a-f]+, tx\/rx antennas 0x[0-9a-f]+\/0x[0-9a-f]+, [0-9]+ channels, LAR (on|off), MAC / { sub(/, MAC .*/, ""); say($0); next }
+/^(LAR: country|LAR: regulatory domain) "[A-Z0-9][A-Z0-9]"[ a-z0-9(),]*$/ { say($0); next }
+/^so far [0-9]+ frames received, [0-9]+ not taken: [0-9a-z ,]+$/ { sofar = $0; next }
+/^link up \(WPA2-PSK, CCMP keys in the firmware\)$/ { ups++; say("joined, channel " ch ": " $0); next }
+/^(4-way handshake|EAPOL-Key from|association |associated, AID|authentication |authenticated$|external supplicant|data queue|command [0-9a-f]+[.][0-9a-f]+|SCD_QUEUE|TLC: |rates: |PNVM|MAC clock|MSI-X|NIC not|INIT image|no (MSI|MAC address in|usable|INIT|beacon|news|access)|the (AP goes|AP.s network|card|radio|INIT|image loader|OTP|NVM|persistence|bus master|receive DMA)|firmware (REPLY|chunk|paging|reports)|critical|cooled|smart FIFO|time event|temperature|multicast|runtime|leaving:|draining|cannot (use|allocate)|backend stopped|restart of|followed the AP|message 3|scan: |(Intel|Killer) [-A-Za-z0-9 ]+ needs iwl)[^"]*$/ {
+	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); say(substr($0, 1, 170)); next }
 /^(firmware ALIVE|no ALIVE from the firmware|firmware error|power on: |[0-9]+ channels may be used|scan done)[^"]*$/ { say(substr($0, 1, 170)); next }
 /^(no answer|firmware command|firmware refused|firmware download|firmware start|the firmware|the host|power on|power off|regulatory|transmit power|scan [0-9]+: no|join: the|join: firmware|no frame|an MT7920|this is|DMA|the machine|reset|(pairwise|group) key)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); if ($0 ~ /^firmware assert/) $0 = "firmware assert"; say(substr($0, 1, 170)); next }
 { other++ }
 function say(s) { if (seen[s]++) return; if (++k <= 60) print s }
 END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last" strong ", " most + 0 " at most"
+      if (sofar) print sofar
       print "joins tried: " joins + 0 ", worked: " ups + 0; print "driver lines: " n + 0 ", of them not shown: " other + 0
       for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit)/) print seen[s] " times: " s }'; }
 {
@@ -56,8 +65,9 @@ END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the 
 	on && /^ *PHY Mode: 802\.11[a-z\/]*$/ || on && /^ *Transmit Rate: [0-9]+$/ || on && /^ *Channel: [0-9]+ \([0-9]GHz, [0-9]+MHz\)$/ || on && /^ *Signal \/ Noise: -?[0-9]+ dBm \/ -?[0-9]+ dBm$/ || on && /^ *Security: [A-Za-z0-9 \/]+$/ { sub(/^ */, ""); print; k = 1 }
 	o && /^ *PHY Mode: / { others++ } END { if (!k) print "none"; print "other networks macOS lists: " others + 0 }'
     if [ -z "$t" ]; then
-        g=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
-        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "no router"; fi
+        # over Wi-Fi only: with a cable in as well, the default route is the cable's, and its answers looked like the card's
+        i=$(networksetup -listallhardwareports 2>/dev/null | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2; exit }'); g=$([ -z "$i" ] || ipconfig getoption "$i" router 2>/dev/null)
+        echo "== 20 packets to the router, over Wi-Fi"; if [ -n "$g" ]; then ping -b "$i" -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "Wi-Fi has no address from a router"; fi
     fi
 } > "$out" 2>/dev/null
 echo "wifi-report: wrote $out. Nothing was sent; read it before you pass it on"
