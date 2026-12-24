@@ -204,6 +204,7 @@ public:
     virtual const char *excludeList(void) APPLE_KEXT_OVERRIDE;
     virtual IOReturn registerInterruptController(OSSymbol *name, IOInterruptController *ic) APPLE_KEXT_OVERRIDE;
     virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
+    virtual bool     platformAdjustService(IOService *service) APPLE_KEXT_OVERRIDE;
     virtual int      haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
     virtual long     getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
     virtual void     setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
