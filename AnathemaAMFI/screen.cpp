@@ -63,8 +63,9 @@ extern "C" int anx_screen_check_open(void *, void *client, unsigned int type)
 
 // ---- without the policy. The kernel asks the two functions above only once policy.c's policy is registered. If it can't be, or takes so long that launchd is about to go on without it,
 // every framebuffer gets a function table of its own, too: its newUserClient gives a program neither connection until the policy is there.
-struct anx_fb_table { anx_fb_table *next; uintptr_t was; uintptr_t words[]; };
-static anx_fb_table *volatile anx_fb_tables;          // one per class; only ever longer
+// AnathemaAccel gives a framebuffer a copy of its table as well, before or after this one: so what the class did is found by the class, not by the table.
+struct anx_fb_table { anx_fb_table *next; const OSMetaClass *cls; const uintptr_t *of; uintptr_t was; uintptr_t words[]; };
+static anx_fb_table *volatile anx_fb_tables;          // only ever longer
 static volatile UInt32 anx_policy_in, anx_fb_guarded;
 enum { ANX_FB_FUNCTIONS = 2048, ANX_POLICY_MS = 20000 };                // launchd waits 30 s for the policies (quarantine.c)
 
@@ -72,7 +73,7 @@ typedef IOReturn (*new_client_fn)(IOService *, task_t, void *, UInt32, OSDiction
 
 static IOReturn anx_fb_new_client(IOService *fb, task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **client)
 {
-	const uintptr_t *vp = *(const uintptr_t **)fb;
+	const OSMetaClass *cls = fb->getMetaClass();
 	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (!anx_policy_in && !anx_screen_may_open_unguarded(type, uid)) {
 		static int said;
@@ -80,24 +81,24 @@ static IOReturn anx_fb_new_client(IOService *fb, task_t task, void *security, UI
 		return kIOReturnNotPrivileged;
 	}
 	for (anx_fb_table *t = anx_fb_tables; t; t = t->next)
-		if (t->words + 2 == vp) return ((new_client_fn)t->was)(fb, task, security, type, properties, client);
+		if (t->cls == cls) return ((new_client_fn)t->was)(fb, task, security, type, properties, client);
 	return kIOReturnError;
 }
 
 static bool anx_fb_guard(void *, void *, IOService *fb, IONotifier *)
 {
 	const uintptr_t **vp = (const uintptr_t **)fb;
-	for (anx_fb_table *t = anx_fb_tables; t; t = t->next) {
-		if (t->words + 2 == *vp) return true;                              // has it already
-		if (t->words[2 + ANX_FB_FUNCTIONS] == (uintptr_t)*vp) { *vp = t->words + 2; return true; }
-	}
+	for (anx_fb_table *t = anx_fb_tables; t; t = t->next)
+		if (t->of == *vp) { *vp = t->words + 2; return true; }
 	union { IOReturn (IOService::*f)(task_t, void *, UInt32, OSDictionary *, IOUserClient **); uintptr_t w[2]; } u;
 	u.f = &IOService::newUserClient;
-	const size_t size = sizeof(anx_fb_table) + (2 + ANX_FB_FUNCTIONS + 1) * sizeof(uintptr_t);
+	const size_t slot = (u.w[0] - 1) / 8, size = sizeof(anx_fb_table) + (2 + ANX_FB_FUNCTIONS) * sizeof(uintptr_t);
+	if ((u.w[0] & 1) && (*vp)[slot] == (uintptr_t)anx_fb_new_client) return true;          // has it already
 	anx_fb_table *t = (anx_fb_table *)IOMalloc(size);                  // stays: the object uses it for good
-	if (!t || !(u.w[0] & 1) || !anx_table_copy(*vp, t->words, ANX_FB_FUNCTIONS, (u.w[0] - 1) / 8, (uintptr_t)anx_fb_new_client, &t->was))
+	if (!t || !(u.w[0] & 1) || !anx_table_copy(*vp, t->words, ANX_FB_FUNCTIONS, slot, (uintptr_t)anx_fb_new_client, &t->was))
 		panic("AnathemaAMFI: no policy, and %s can't be kept from programs", fb->getName());
-	t->words[2 + ANX_FB_FUNCTIONS] = (uintptr_t)*vp;                   // whose copy it is: behind the last place a function can have
+	t->cls = fb->getMetaClass();
+	t->of = *vp;
 	t->next = anx_fb_tables;
 	OSSynchronizeIO();
 	anx_fb_tables = t;
