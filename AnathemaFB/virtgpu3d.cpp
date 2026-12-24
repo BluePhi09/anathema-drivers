@@ -196,6 +196,14 @@ static IOReturn vgBusy(VGPU *g, uint32_t sid, uint64_t seq, bool start)
 	return rc;
 }
 
+static bool vgIsServer(VGPU *g, task_t task)
+{
+	IOLockLock(g->lock);
+	const bool is = task && task == g->server;
+	IOLockUnlock(g->lock);
+	return is;
+}
+
 static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint64_t *state)
 {
 	*state = 0;
@@ -1082,6 +1090,137 @@ void vg3dUnpublish(VGPU *g)
 	if (!s) return;
 	g->service = nullptr;
 	s->stopIrq();
+	s->terminate(kIOServiceSynchronous);
+	s->release();
+}
+
+// ---- busy marks without a 3D side -------------------------------------------------------------------------------
+// The display of a VM whose GPU is another device (a passed-through card): its pipe holds back frames the display
+// server's GPU still draws (AnaBusyMarks.h) as with a 3D side, but there is no AnathemaVirtGPU service to give the marks
+// to. This one takes them, and nothing else: ANVGPU_GETPARAM(ANVGPU_PARAM_SURFACE_BUSY) and ANVGPU_SURFACE_TWIN with
+// ANVGPU_TWIN_BUSY / IDLE, from the task that has the framebuffer open (the display server) only.
+class AnathemaDisplayMarks : public IOService {
+	OSDeclareDefaultStructors(AnathemaDisplayMarks)
+public:
+	VGPU *g;
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+	                       IOUserClient **handler) override;
+};
+OSDefineMetaClassAndStructors(AnathemaDisplayMarks, IOService)
+
+class AnathemaDisplayMarksUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(AnathemaDisplayMarksUserClient)
+	AnathemaDisplayMarks *svc;
+	task_t task;
+	IOLock *lock;                       // a call and the provider's end do not overlap
+public:
+	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+	bool start(IOService *provider) override;
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
+	IOReturn clientClose() override;
+	void free() override;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	                        OSObject *target, void *reference) override;
+};
+OSDefineMetaClassAndStructors(AnathemaDisplayMarksUserClient, IOUserClient)
+
+IOReturn AnathemaDisplayMarks::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                                             IOUserClient **handler)
+{
+	if (type != 0) return kIOReturnBadArgument;
+	if (isInactive() || !vgIsServer(g, owningTask)) return kIOReturnNotPrivileged;
+	AnathemaDisplayMarksUserClient *c = OSTypeAlloc(AnathemaDisplayMarksUserClient);
+	if (!c) return kIOReturnNoMemory;
+	if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
+		c->release();
+		return kIOReturnError;
+	}
+	if (!c->start(this)) {
+		c->detach(this);
+		c->release();
+		return kIOReturnError;
+	}
+	*handler = c;
+	return kIOReturnSuccess;
+}
+
+bool AnathemaDisplayMarksUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+	task = owningTask;
+	if (task) task_reference(task);    // (so no later task has its address)
+	lock = IOLockAlloc();
+	return lock != nullptr;
+}
+
+bool AnathemaDisplayMarksUserClient::start(IOService *provider)
+{
+	svc = OSDynamicCast(AnathemaDisplayMarks, provider);
+	return svc && IOUserClient::start(provider);
+}
+
+bool AnathemaDisplayMarksUserClient::willTerminate(IOService *provider, IOOptionBits options)
+{
+	IOLockLock(lock);
+	svc = nullptr;                     // the framebuffer is going, and its VGPU with it
+	IOLockUnlock(lock);
+	return IOUserClient::willTerminate(provider, options);
+}
+
+IOReturn AnathemaDisplayMarksUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                                        IOExternalMethodDispatch *, OSObject *, void *)
+{
+	if (selector == ANVGPU_GETPARAM) {
+		if (a->scalarInputCount != 1 || a->scalarOutputCount < 1 || a->scalarInput[0] != ANVGPU_PARAM_SURFACE_BUSY)
+			return kIOReturnBadArgument;
+		a->scalarOutput[0] = 2;
+		a->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+	}
+	if (selector != ANVGPU_SURFACE_TWIN) return kIOReturnUnsupported;
+	anvgpu_surface_twin t;
+	if (!a->structureInput || a->structureInputSize != sizeof t) return kIOReturnBadArgument;
+	memcpy(&t, a->structureInput, sizeof t);
+	if (!t.surface_id || t.pad || (t.op != ANVGPU_TWIN_BUSY && t.op != ANVGPU_TWIN_IDLE)) return kIOReturnBadArgument;
+	IOLockLock(lock);
+	const IOReturn rc = !svc ? kIOReturnNotAttached
+	                  : !vgIsServer(svc->g, task) ? kIOReturnNotPrivileged
+	                  : vgBusy(svc->g, t.surface_id, t.address, t.op == ANVGPU_TWIN_BUSY);
+	IOLockUnlock(lock);
+	if (a->scalarOutputCount) a->scalarOutput[0] = 0;
+	return rc;
+}
+
+IOReturn AnathemaDisplayMarksUserClient::clientClose()
+{
+	if (!isInactive()) terminate();
+	return kIOReturnSuccess;
+}
+
+void AnathemaDisplayMarksUserClient::free()
+{
+	if (lock) IOLockFree(lock);
+	if (task) task_deallocate(task);
+	IOUserClient::free();
+}
+
+void vgMarksPublish(IOService *fb, VGPU *g)
+{
+	if (!g || g->virgl || g->marks) return;       // (with a 3D side AnathemaVirtGPU takes them)
+	AnathemaDisplayMarks *s = OSTypeAlloc(AnathemaDisplayMarks);
+	if (!s) return;
+	s->g = g;
+	if (!s->init() || !s->attach(fb)) { s->release(); return; }
+	if (!s->start(fb)) { s->detach(fb); s->release(); return; }
+	g->marks = s;
+	s->registerService();
+}
+
+void vgMarksUnpublish(VGPU *g)
+{
+	IOService *s = g ? g->marks : nullptr;
+	if (!s) return;
+	g->marks = nullptr;
 	s->terminate(kIOServiceSynchronous);
 	s->release();
 }

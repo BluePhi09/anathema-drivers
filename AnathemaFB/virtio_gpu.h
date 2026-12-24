@@ -129,6 +129,7 @@ struct VGPU {
 	bool twinsOff;                   // the host refused one: none on this boot
 	AnaBusyMarks busy;               // ANVGPU_TWIN_BUSY marks (under lock)
 	const void *volatile server;     // the task that has the framebuffer open
+	IOService *marks;                // AnathemaDisplayMarks, without a 3D side
 	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
 	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
 	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
@@ -230,6 +231,8 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
 enum { TWIN_NONE, TWIN_SHOW, TWIN_STALE };
 int vgTwinLookup(VGPU *g, const VPipeFrame &f, VScanout *s);          // TWIN_*; notes that the surface is shown
 void vgTwinRefused(VGPU *g, uint32_t sid);
+void vgMarksPublish(IOService *fb, VGPU *g);                       // the service that takes busy marks where there is no 3D side
+void vgMarksUnpublish(VGPU *g);
 bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark);          // the server's GPU still draws into it (AnathemaFBSurfaceBusy)
 IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
 bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
