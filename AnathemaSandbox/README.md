@@ -99,3 +99,6 @@ would leave no sandbox policy at all: the loader stops and says which file to pu
 
 `tests/run.sh` (host, address and undefined behaviour sanitizers): the parts on their own, and `kext_test.c`, which runs
 sandbox.c itself on a small fake kernel (`tests/fake`). It stops on a free with another size than was allocated.
+
+`tests/in_macos.c` runs inside macOS, by hand: every way to start a process, and whether the child is in its parent's sandbox
+before it runs, after an exec and with 8 threads starting at once. How to build and boot for it stands at its top.

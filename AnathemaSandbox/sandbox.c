@@ -1023,8 +1023,9 @@ static int anx_fork_check(kauth_cred_t cred, struct proc *p) {
     return e;
 }
 
-/* MAC hooks. The fork one runs in the parent, after the child has its pid and unique id (also for posix_spawn and, with
- * the same unique id, for exec). */
+/* MAC hooks. The fork one runs in the parent, after the child has its pid and unique id and before it runs, also for
+ * posix_spawn. An exec, or a posix_spawn in place, calls neither it nor the exit one and keeps the unique id (seen on
+ * 26C62: tests/in_macos.c). */
 static void anx_fork(void *cred, struct proc *child) {
     lck_mtx_lock(anx_Pl);
     int e = anx_proc_fork(&anx_P, proc_uniqueid(current_proc()), proc_uniqueid(child), proc_pid(child));
