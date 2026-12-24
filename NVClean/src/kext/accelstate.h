@@ -104,6 +104,14 @@ static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs)
 }
 // From WindowServer's opening the display pipe to its first picture. Seen: 9 s on an RTX 3070, up to 19 s on a busy machine with a CPU for a card.
 static const uint64_t kAccelFirstPictureNs = 45000000000ULL;
+// A PC with a slow disk needs longer for it, and its card is not to blame: with 150 reads a second WindowServer opened the display after 307 s and
+// had drawn nothing 48 s later. How slow it is shows in the time macOS took to the first WindowServer's open; half as long again is given, five
+// minutes at most.
+static inline uint64_t accelPictureLimitNs(uint64_t firstOpenNs)
+{
+    const uint64_t half = firstOpenNs / 2, most = 300000000000ULL;
+    return half <= kAccelFirstPictureNs ? kAccelFirstPictureNs : half < most ? half : most;
+}
 // From its first picture, which is the login screen's: long enough to say something when WindowServer then ends in order, and
 // long enough to say it while it still runs.
 static const uint64_t kAccelSomeNs = 180000000000ULL;

@@ -122,6 +122,11 @@ int main()
     CHECK(!accelServerGone(lives, 5000000000ULL) && accelServerGone(lives, 5000000000ULL));
     lives = 0;
     CHECK(!accelServerGone(lives, 5000000000ULL) && !accelServerGone(lives, 600000000000ULL) && !accelServerGone(lives, 5000000000ULL));
+    // the wait for the first picture: 45 s on a PC that got to WindowServer within 90 s, longer on a slow one, never without an end
+    const uint64_t second = 1000000000ULL;
+    CHECK(accelPictureLimitNs(0) == 45 * second && accelPictureLimitNs(20 * second) == 45 * second && accelPictureLimitNs(90 * second) == 45 * second);
+    CHECK(accelPictureLimitNs(307 * second) > 150 * second && accelPictureLimitNs(307 * second) < 155 * second);
+    CHECK(accelPictureLimitNs(3600 * second) == 300 * second && accelPictureLimitNs(~0ULL) == 300 * second);
     if (!fails) printf("accelstatecheck: ok\n");
     return fails != 0;
 }

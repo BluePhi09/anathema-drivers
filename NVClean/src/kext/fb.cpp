@@ -566,7 +566,7 @@ void NVCleanFB::accelWatch(void *ctx)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     State *s = fb->s;
-    uint64_t seen = 0, base = 0, waits = 0, first = 0;
+    uint64_t seen = 0, base = 0, waits = 0, first = 0, firstOpen = 0;
     bool here = false, unused = false;
     unsigned plain = 0;
     while (!s->stopped && !s->accelIsOff) {
@@ -586,6 +586,7 @@ void NVCleanFB::accelWatch(void *ctx)
             continue;
         }
         here = true;
+        if (!firstOpen) firstOpen = at;
         if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; plain = 0; }
         if (frames != base) {
             if (!first) {
@@ -610,7 +611,7 @@ void NVCleanFB::accelWatch(void *ctx)
                        "com.apple.CoreDisplay.plist decide that)");
                 continue;
             }
-            if (now - waits < kAccelFirstPictureNs) continue;
+            if (now - waits < accelPictureLimitNs(firstOpen)) continue;
             const int pid = s->serverPid;
             fb->accelOff("no picture came from the card", true);
             char name[MAXCOMLEN + 1] = {};
