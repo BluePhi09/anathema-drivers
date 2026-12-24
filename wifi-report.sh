@@ -56,8 +56,9 @@ END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the 
 	on && /^ *PHY Mode: 802\.11[a-z\/]*$/ || on && /^ *Transmit Rate: [0-9]+$/ || on && /^ *Channel: [0-9]+ \([0-9]GHz, [0-9]+MHz\)$/ || on && /^ *Signal \/ Noise: -?[0-9]+ dBm \/ -?[0-9]+ dBm$/ || on && /^ *Security: [A-Za-z0-9 \/]+$/ { sub(/^ */, ""); print; k = 1 }
 	o && /^ *PHY Mode: / { others++ } END { if (!k) print "none"; print "other networks macOS lists: " others + 0 }'
     if [ -z "$t" ]; then
-        g=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
-        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "no router"; fi
+        # over Wi-Fi only: with a cable in as well, the default route is the cable's, and its answers looked like the card's
+        i=$(networksetup -listallhardwareports 2>/dev/null | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2; exit }'); g=$([ -z "$i" ] || ipconfig getoption "$i" router 2>/dev/null)
+        echo "== 20 packets to the router, over Wi-Fi"; if [ -n "$g" ]; then ping -b "$i" -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "Wi-Fi has no address from a router"; fi
     fi
 } > "$out" 2>/dev/null
 echo "wifi-report: wrote $out. Nothing was sent; read it before you pass it on"
