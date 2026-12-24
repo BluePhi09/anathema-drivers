@@ -51,7 +51,7 @@ int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int arg
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
 extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" int model_channels(int level), model_bound(void);
-extern "C" int model_slow_ms;
+extern "C" int model_slow_ms, model_solid;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -1200,6 +1200,49 @@ static void longJobMany(int)
     for (auto &q : p) CHECK(!IOServiceClose(q.c));
     CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
 }
+// SHARE: jobs that can't be interrupted, one after the other. WindowServer draws all the time: how many pictures does it get in ms, beside n such programs?
+static int pictures(Party &ws, int ms) { const uint64_t t0 = msNow(); int n = 0; while (msNow() - t0 < (uint64_t)ms) { CHECK(turn(ws, 6000) != ~0ull); n++; usleep(16000); } return n; }
+static void solidJobs(int n)
+{
+    ruleArg(); model_solid = 1;
+    Party ws = party(88, (task_t)99), bad[3];
+    const int alone = pictures(ws, 1000);
+    for (int i = 0; i < n; i++) bad[i] = slowParty(200, 60, false);
+    usleep(100000);
+    const int beside = pictures(ws, 4000) / 4;
+    printf("clientcheck: %d pictures a second alone, %d beside %d program(s) with jobs of 200 ms\n", alone, beside, n);
+    CHECK(beside >= 20);
+    // WindowServer has nothing to do: they get the whole card
+    C = bad[0].c;
+    CHECK(!chanEnd((uint64_t)bad[0].ch));                       // off or on: its end takes no longer than its wait
+    for (int i = 0; i < n; i++) CHECK(!IOServiceClose(bad[i].c));
+    CHECK(pictures(ws, 1000) * 5 >= alone * 4 && !IOServiceClose(ws.c));
+}
+// nothing is lost, and with WindowServer idle nobody is held back; an honest program beside them never is
+static void solidDone(int)
+{
+    ruleArg(); model_solid = 1;
+    Party ws = party(88, (task_t)99), good = party(501, (task_t)3), bad = slowParty(200, 8, false);
+    usleep(50000); pictures(ws, 1500);
+    const uint64_t t0 = msNow();
+    CHECK(finished(bad, 5000));
+    CHECK(msNow() - t0 < 2200 && turn(good, 1000) < 1000);
+    for (Party *p : { &ws, &good, &bad }) CHECK(!IOServiceClose(p->c));
+}
+// the channel, or the program, ends at every moment of it
+static void solidEnds(int)
+{
+    ruleArg(); model_solid = 1;
+    Party ws = party(88, (task_t)99);
+    for (int i = 0; i < 24; i++) {
+        Party bad = slowParty(60, 6, false);
+        pictures(ws, 10 + i * 12);
+        C = bad.c;
+        if (i & 1) CHECK(!chanEnd((uint64_t)bad.ch));
+        CHECK(!IOServiceClose(bad.c));
+    }
+    CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
+}
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
 {
@@ -1440,7 +1483,7 @@ int main(int argc, char **argv)
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "the account of lost time", account, 0 },
+        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
