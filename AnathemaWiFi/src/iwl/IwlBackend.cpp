@@ -1547,6 +1547,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	 * aggregation attacks rely on */
 	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (qos && (f[24] & 0x80))) {
 		stats.rxDropped++;
+		stats.dropPieces++;
 		return;
 	}
 	/* FromDS only, and only while associated. The AP sends message 1 of the 4-way handshake right after its
@@ -1565,6 +1566,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		return;
 	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
 		stats.rxDropped++;
+		stats.dropTwice++;
 		return;
 	}
 	if (fc & 0x4000) {
@@ -1581,7 +1583,8 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
 		IOSimpleLockUnlock(pnLock);
 		if (!fresh) {
-			stats.rxDropped++;                      /* replayed */
+			stats.rxDropped++;
+			stats.dropReplayed++;
 			return;
 		}
 		hl += 8;
@@ -1589,6 +1592,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		/* the port is protected: only EAPOL may come in clear */
 		if (len < hl + 8 || f[hl + 6] != 0x88 || f[hl + 7] != 0x8e) {
 			stats.rxDropped++;
+			stats.dropClear++;
 			return;
 		}
 	}
@@ -2611,6 +2615,9 @@ void IwlBackend::setLink(uint32_t state, int reason)
 {
 	if (linkState == state)
 		return;
+	if (linkState == kLinkUp)
+		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
+		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();

@@ -738,16 +738,20 @@ int AnathemaWiFi::ctlStatus(char *buf, size_t len)
 	WiFiStats st;
 	be->getLinkInfo(&li);
 	be->getStats(&st);
+	char kinds[96] = {};
+	if (st.dropTwice | st.dropReplayed | st.dropClear | st.dropPieces)
+		snprintf(kinds, sizeof kinds, " (%u sent twice, %u replayed, %u unencrypted, %u in pieces)", st.dropTwice,
+		    st.dropReplayed, st.dropClear, st.dropPieces);
 	snprintf(buf, len,
 	    "state %s, target \"%.*s\" (%s)%s\n"
 	    "bssid %02x:%02x:%02x:%02x:%02x:%02x, ssid \"%.*s\", channel %u, rssi %d dBm, aid %u\n"
-	    "tx %llu packets %llu bytes %llu errors, rx %llu packets %llu bytes %llu errors %llu dropped, beacons %llu\n"
+	    "tx %llu packets %llu bytes %llu errors, rx %llu packets %llu bytes %llu errors %llu dropped%s, beacons %llu\n"
 	    "join attempts %u, scans %u, tx ring full %u (restarted %u), mac %02x:%02x:%02x:%02x:%02x:%02x, firmware %s",
 	    li.state < 4 ? names[li.state] : "?", haveJoin ? joinParams.ssidLen : 0, (const char *)joinParams.ssid,
 	    haveJoin ? secName(joinParams.security) : "none", joining ? ", joining" : "",
 	    li.bssid[0], li.bssid[1], li.bssid[2], li.bssid[3], li.bssid[4], li.bssid[5], li.ssidLen,
 	    (const char *)li.ssid, li.channel, li.rssi, li.aid,
-	    st.txPackets, st.txBytes, st.txErrors, st.rxPackets, st.rxBytes, st.rxErrors, st.rxDropped, st.beacons,
+	    st.txPackets, st.txBytes, st.txErrors, st.rxPackets, st.rxBytes, st.rxErrors, st.rxDropped, kinds, st.beacons,
 	    joinAttempts, scansDone, txStalls, txWakes, caps.mac[0], caps.mac[1], caps.mac[2], caps.mac[3], caps.mac[4], caps.mac[5],
 	    caps.firmware);
 	return 0;
