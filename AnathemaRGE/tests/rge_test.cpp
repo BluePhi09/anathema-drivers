@@ -67,7 +67,8 @@ static void setcfg(void *, int, uint32_t) {}
 static void in(void *, const uint8_t *, int len, int csum, int) { inputs++; inputLen = len; inputCsum = csum; }
 static void ierr(void *) { errors++; }
 static void oerr(void *, int) { errors++; }
-static void txdone(void *) {}
+static int wakes;
+static void txdone(void *) { wakes++; }
 
 static void rnd(void *b, unsigned n) { memset(b, 0xff, n); }
 
@@ -205,6 +206,22 @@ int main() {
 		memset(R + RGE_TXSTART, 0, 2);
 		CHECK(rge_txeof(&sc) && sc.rge_txq_considx == 2 && !R[RGE_TXSTART] && sc.sc_timer == 0);
 		CHECK(!rge_txeof(&sc));
+
+		/* a chip that stops sending: noticed RGE_TX_TIMEOUT seconds after the last frame left, however often another one is
+		 * queued or the ring is looked at, and a ring that does not move wakes no output queue (it would come straight back) */
+		auto own = [&](int i, bool chip) {
+			uint32_t w = chip ? RGE_TDCMDSTS_OWN : 0;
+			if (c.txv2) ((struct rge_tx_desc_v2 *)txring)[i].rge_cmdsts = w; else ((struct rge_tx_desc *)txring)[i].rge_cmdsts = w;
+		};
+		auto queue = [&]() { sc.rge_txq_prodidx = (sc.rge_txq_prodidx + rge_encap(&sc, sc.rge_txq_prodidx, 100)) % RGE_TX_CNT; };
+		auto second = [&]() { return sc.sc_timer > 0 && --sc.sc_timer == 0; };	/* AnathemaRGE::tick */
+		sc.rge_txq_considx = sc.rge_txq_prodidx = 0; sc.sc_timer = 0; wakes = 0;
+		int secs = 0;
+		do { queue(); rge_txeof(&sc); secs++; } while (!second() && secs < 60);
+		CHECK(secs == RGE_TX_TIMEOUT && wakes == 0);
+		sc.sc_timer = RGE_TX_TIMEOUT;
+		for (int i = 0; i < secs - 1; i++) { second(); second(); own(i, false); rge_txeof(&sc); CHECK(sc.sc_timer == RGE_TX_TIMEOUT && wakes == i + 1); }
+		own(secs - 1, false); rge_txeof(&sc); CHECK(sc.sc_timer == 0);
 
 		/* interrupts that never arrive */
 		struct rge_lostintr l = {0, 0, 0, 0};

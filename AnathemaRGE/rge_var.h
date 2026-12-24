@@ -136,6 +136,7 @@ struct rge_softc {
 	void			*sc_ctx;
 	void			(*sc_input)(void *ctx, const uint8_t *data, int len, int csum, int vtag);
 	void			(*sc_txdone)(void *ctx);
+	void			(*sc_busmaster)(void *ctx, int on);	/* PCI bus mastering: on only while the chip has our addresses */
 	void			(*sc_ierror)(void *ctx);
 	void			(*sc_oerror)(void *ctx, int collisions);
 	void			(*sc_random)(void *buf, unsigned len);
@@ -173,6 +174,9 @@ static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
 }
 
 /* rge.cpp */
+/* seconds a queued frame may stand still before the chip is reset */
+#define RGE_TX_TIMEOUT	5
+
 int	rge_known(uint32_t hwrev);
 int	rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void *ctx, int pm);
 int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);
