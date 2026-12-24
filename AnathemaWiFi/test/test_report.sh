@@ -9,4 +9,10 @@ has 'join failed: the network was not found'; has 'access point, reason 7'; has 
 has 'Channel: 36 (5GHz, 20MHz)'; has 'other networks macOS lists: 2'
 if grep -niE 'Familie|Beispiel|Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ "$(grep -c 'card started' "$o")" = 1 ] && echo "ok   a network's name cannot pose as a line" || { echo "FAIL posed"; f=1; }
+# Intel's lines, from a real AX201 (addresses and the password-like name made up)
+WIFI_REPORT_TEST=report-intel sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '8086:06f0 rev 00 subsystem 1a56:1652'; has 'card found: Killer Wi-Fi 6 AX1650i (8086:06f0/1652, integrated CNVi) hw_rev 0x00000351 rf_id 0x0010a100, BAR0 16 KiB, interrupt MSI-X'
+has 'firmware iwlwifi-QuZ-a0-hr-b0-77.ucode: release/core74::3cda2a2c'; has 'NVM version 0x1227, SKU 0x1f, tx/rx antennas 0x3/0x3, 51 channels, LAR on'; has 'joins tried: 1, worked: 1'; has 'joined, channel 40'
+has '4-way handshake: MIC check failed (wrong password?)'; has 'so far 74276 frames received, 1298 not taken: 1290 sent twice, 8 replayed, 0 unencrypted, 0 in pieces'; has 'driver lines: 21, of them not shown: 3'
+if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f
