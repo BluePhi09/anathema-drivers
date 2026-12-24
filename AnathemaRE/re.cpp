@@ -413,6 +413,19 @@ re_reset(struct rl_softc *sc)
 }
 
 /*
+ * Load the addresses of the RX and TX lists into the chip.
+ */
+static void
+re_load_rings(struct rl_softc *sc)
+{
+	CSR_WRITE_4(sc, RL_RXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_rx_list_pa));
+	CSR_WRITE_4(sc, RL_RXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_rx_list_pa));
+
+	CSR_WRITE_4(sc, RL_TXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_tx_list_pa));
+	CSR_WRITE_4(sc, RL_TXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_tx_list_pa));
+}
+
+/*
  * Attach the interface: identify the chip and set its flags, reset it, read
  * the station address and wake the PHY. The DMA memory, the interrupt and the
  * network interface are the IOKit side's (AnathemaRE.cpp); it calls this with
@@ -575,8 +588,12 @@ re_attach(struct rl_softc *sc)
 		sc->rl_cfg5 = RL_CFG5;
 	}
 
-	/* Reset the adapter. */
+	/*
+	 * Reset the adapter, then our (empty) rings in place of whatever addresses the last owner left: from here on it does
+	 * no harm if somebody else lets the chip transfer (macOS does while the interrupt is registered).
+	 */
 	re_reset(sc);
+	re_load_rings(sc);
 
 	sc->rl_tx_time = 5;		/* 125us */
 	sc->rl_rx_time = 2;		/* 50us */
@@ -912,7 +929,7 @@ re_txeof(struct rl_softc *sc)
 	uint32_t	txstat;
 	unsigned int	prod, cons;
 	unsigned int	idx;
-	int		free = 0;
+	int		free = 0, progress = 0;
 
 	prod = sc->rl_txq_prodidx;
 	cons = sc->rl_txq_considx;
@@ -933,7 +950,7 @@ re_txeof(struct rl_softc *sc)
 			sc->sc_oerror(sc->sc_ctx, 0);
 
 		cons = RL_NEXT_TX_DESC(sc, idx);
-		free = 1;
+		free = progress = 1;
 	}
 
 	if (free == 0)
@@ -950,10 +967,26 @@ re_txeof(struct rl_softc *sc)
 	 */
 	if (free == 2)
 		re_txstart(sc);
-	else
+
+	/*
+	 * The watchdog counts from the last frame that left, not from the last
+	 * one queued: OpenBSD sets if_timer for every frame and stops it here,
+	 * so a dead chip was never noticed as long as something was queued
+	 * every few seconds.
+	 */
+	if (cons == prod)
 		sc->sc_timer = 0;
-	/* OpenBSD: ifq_restart when the queue was marked active-full */
-	sc->sc_txdone(sc->sc_ctx);
+	else if (progress)
+		sc->sc_timer = RE_TX_TIMEOUT;
+	/*
+	 * OpenBSD: ifq_restart when the queue was marked active-full.  Only when
+	 * a slot came free: outputPacket looks here too when the ring is full,
+	 * and a wake-up without room makes the queue try again at once, on the
+	 * work loop, which then never lets go of its gate.  With a chip that
+	 * stood still the watchdog's timer never ran again.
+	 */
+	if (progress)
+		sc->sc_txdone(sc->sc_ctx);
 
 	return (1);
 }
@@ -1003,7 +1036,12 @@ re_intr(struct rl_softc *sc)
 		}
 
 		if (status & RL_ISR_SYSTEM_ERR) {
+			sc->sc_resets++;
+			RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
+			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
 			re_init(sc);
+			/* an output queue that waited for the old ring goes on */
+			sc->sc_txdone(sc->sc_ctx);
 			claimed = 1;
 		}
 	}
@@ -1039,6 +1077,30 @@ re_intr(struct rl_softc *sc)
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
 	return (claimed);
+}
+
+/*
+ * Is there work that no interrupt told us about?  Either the chip has a cause
+ * up that it should have sent a message for, or it is done with descriptors we
+ * have not looked at (the moderation timer never expired).  One lost message is
+ * enough to stop receiving for good: the cause stays pending, and the chip only
+ * sends the next one after IMR was written.
+ */
+int
+re_unserved(struct rl_softc *sc)
+{
+	uint16_t status = CSR_READ_2(sc, RL_ISR);
+
+	if (!sc->sc_running || status == 0xffff)
+		return (0);
+	if (status & sc->rl_intrs)
+		return (1);
+	if (!(letoh32(sc->rl_rx_list[sc->rl_rx_considx].rl_cmdstat) &
+	    RL_RDESC_STAT_OWN))
+		return (1);
+	return (sc->rl_txq_considx != sc->rl_txq_prodidx &&
+	    !(letoh32(sc->rl_tx_list[sc->rl_txq_descidx[
+	    sc->rl_txq_considx]].rl_cmdstat) & RL_TDESC_CMD_OWN));
 }
 
 /*
@@ -1160,6 +1222,8 @@ re_encap(struct rl_softc *sc, unsigned int idx, int len, int csum)
 	/* update info of TX queue and descriptors */
 	sc->rl_txq_descidx[idx] = lastidx;
 	sc->rl_txq_used[idx] = 1;
+	if (sc->sc_timer == 0)
+		sc->sc_timer = RE_TX_TIMEOUT;
 
 	return (nsegs);
 }
@@ -1244,14 +1308,13 @@ re_init(struct rl_softc *sc)
 	re_rx_list_init(sc);
 	re_tx_list_init(sc);
 
-	/*
-	 * Load the addresses of the RX and TX lists into the chip.
-	 */
-	CSR_WRITE_4(sc, RL_RXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_rx_list_pa));
-	CSR_WRITE_4(sc, RL_RXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_rx_list_pa));
+	re_load_rings(sc);
 
-	CSR_WRITE_4(sc, RL_TXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_tx_list_pa));
-	CSR_WRITE_4(sc, RL_TXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_tx_list_pa));
+	/*
+	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
+	 * boot, another system before a warm restart), and it reads there as soon as it may (seen on an RTL8111G, DMAR faults).
+	 */
+	sc->sc_busmaster(sc->sc_ctx, 1);
 
 	if (sc->rl_flags & RL_FLAG_RXDV_GATED)
 		CSR_WRITE_4(sc, RL_MISC, CSR_READ_4(sc, RL_MISC) &
@@ -1291,10 +1354,13 @@ re_init(struct rl_softc *sc)
 	__sync_synchronize();
 
 	/*
-	 * Enable interrupts.
+	 * Enable interrupts.  Old causes are cleared first: OpenBSD does it
+	 * after re_setup_intr, and wipes out the timer's only cause when that
+	 * took longer than the timer; the next one comes when the counter has
+	 * wrapped, 34 s later.
 	 */
-	re_setup_intr(sc, 1, sc->rl_imtype);
 	CSR_WRITE_2(sc, RL_ISR, sc->rl_intrs);
+	re_setup_intr(sc, 1, sc->rl_imtype);
 
 	/* Start RX/TX process. */
 	CSR_WRITE_4(sc, RL_MISSEDPKT, 0);
@@ -1373,6 +1439,10 @@ re_stop(struct rl_softc *sc)
 	DELAY(1000);
 	CSR_WRITE_2(sc, RL_IMR, 0x0000);
 	CSR_WRITE_2(sc, RL_ISR, 0xFFFF);
+
+	/* "stop" is a request: reset, then take the right to transfer away, before anybody reuses the rings' memory */
+	re_reset(sc);
+	sc->sc_busmaster(sc->sc_ctx, 0);
 
 	/* OpenBSD: mii_down; the PHY state is simply forgotten */
 	sc->mii_active = 0;

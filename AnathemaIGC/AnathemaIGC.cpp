@@ -46,6 +46,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -99,6 +101,12 @@ public:
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -122,6 +130,7 @@ private:
     IOTimerEventSource *timer;
     IOInterruptEventSource *kick;
     bool kickPending;
+    AnaTxWatch txWatch;
     uint32_t txUnkicked;   /* frames on the ring since the last doorbell */
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
@@ -139,7 +148,7 @@ private:
 
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
-    bool enabled, promisc, allMulti;
+    bool enabled, promisc, allMulti, asleep;
     IntrMode intrMode;
     int intrIndex;
     volatile uint32_t pendingIcr;
@@ -403,6 +412,8 @@ void AnathemaIGC::hwInit() {
     igc_clear_hw_cntrs_base_generic(&hw);
     configureQueues();
 
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+
     /* clears any pending interrupt, then raises a link event so the link is looked at once */
     IGC_READ_REG(&hw, IGC_ICR);
     IGC_WRITE_REG(&hw, IGC_ICS, IGC_ICS_LSC);
@@ -422,6 +433,7 @@ void AnathemaIGC::hwStop() {
     enabled = false;
     disableIntr();
     igc_reset_hw(&hw);
+    anaPCIQuiet(pci);
     IGC_WRITE_REG(&hw, IGC_WUC, 0);
     updateLinkStatus();
 }
@@ -662,6 +674,15 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
+    /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
+     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+    uint32_t sent = IGC_READ_REG(&hw, IGC_TDH(0));
+    if (txWatch.stalled(sent != txProd, sent, !linkActive || (IGC_READ_REG(&hw, IGC_STATUS) & IGC_STATUS_TXOFF))) {
+        LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
+            IGC_READ_REG(&hw, IGC_TDH(0)), IGC_READ_REG(&hw, IGC_TDT(0)));
+        if (stats) stats->outputErrors++;
+        hwInit();
+    }
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
     src->setTimeoutMS(1000);
 }
@@ -698,6 +719,7 @@ bool AnathemaIGC::setupInterrupt(IOService *provider) {
         provider, intrIndex);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     return true;
 }
 
@@ -715,7 +737,7 @@ bool AnathemaIGC::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -823,6 +845,7 @@ void AnathemaIGC::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     hw.hw_addr = NULL;
     super::stop(provider);
@@ -866,6 +889,30 @@ IOReturn AnathemaIGC::disable(IONetworkInterface *) {
     linkActive = false;
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the whole chip up from nothing. Without them it
+ * does neither: the driver would go on with a chip that has forgotten its rings.
+ */
+IOReturn AnathemaIGC::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaIGC::setPowerState(unsigned long state, IOService *) {
+    if (state && pci && asleep) {
+        pci->setMemoryEnable(true);
+        LOG("awake");
+    } else if (!state && !asleep) {
+        LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+    }
+    asleep = state == 0;
+    return IOPMAckImplied;
 }
 
 IOReturn AnathemaIGC::getHardwareAddress(IOEthernetAddress *addr) {
