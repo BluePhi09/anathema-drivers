@@ -1,0 +1,186 @@
+/*
+ * kit.h: the part of IOKit the chip backends use, as a Linux program, so that a backend's own source file runs in a host
+ * test: one thread, a clock that only moves when somebody sleeps, registers that are plain memory. forward.sh makes every
+ * <IOKit/...> include end up here. It is stricter than the kernel where that finds mistakes: sleeping, allocating or
+ * taking a mutex with a spin lock held, and freeing with the wrong size, end the program.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#pragma once
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/types.h>
+
+typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef int32_t SInt32;
+typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size_t; typedef int kern_return_t; typedef int wait_result_t;
+
+#define KIT_CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "kit: " __VA_ARGS__); fputc('\n', stderr); abort(); } } while (0)
+
+/* ---- knobs and counters of the test ---- */
+inline uint64_t kitNs = 1000000000ull;          /* the clock */
+inline int kitSpin = 0;                         /* spin locks held */
+inline bool kitQuiet = true;                    /* swallow the driver's log */
+inline char kitLastLog[512];
+inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
+inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
+inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
+inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to answer while the driver waits */
+
+/* ---- libkern, IOLib ---- */
+static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static inline void IOLog(const char *fmt, ...)
+{
+	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a);
+	if (!kitQuiet) fputs(kitLastLog, stdout);
+}
+static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }
+static inline void IOSleep(unsigned ms) { kitMayBlock("IOSleep"); kitNs += ms * 1000000ull; if (kitOnSleep) kitOnSleep(); }
+static inline void IODelay(unsigned us) { kitNs += us * 1000ull; }
+static inline void *IOMalloc(size_t n)
+{
+	kitMayBlock("IOMalloc");
+	size_t *p = (size_t *)malloc(n + 16); p[0] = n; memset(p + 2, 0xa5, n); kitMallocLive++; return p + 2;
+}
+static inline void IOFree(void *v, size_t n)
+{
+	size_t *p = (size_t *)v - 2; KIT_CHECK(p[0] == n, "IOFree(%zu) of %zu bytes", n, p[0]); kitMallocLive--; free(p);
+}
+static inline void read_random(void *p, unsigned n) { for (unsigned i = 0; i < n; i++) ((uint8_t *)p)[i] = (uint8_t)rand(); }
+static inline uint64_t mach_absolute_time() { return kitNs; }
+static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+enum { kMicrosecondScale = 1000, kMillisecondScale = 1000000 };
+static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *d) { *d = kitNs + (uint64_t)n * scale; }
+
+/* ---- locks ---- */
+struct IOLock { int held; };
+struct IOSimpleLock { int held; };
+static inline IOLock *IOLockAlloc() { return new IOLock{}; }
+static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
+static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
+static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; }
+enum { THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
+static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
+{
+	kitMayBlock("IOLockSleepDeadline"); KIT_CHECK(l->held, "sleep without the mutex");
+	l->held = 0;
+	if (kitOnSleep) kitOnSleep();
+	kitNs += 1000000; l->held = 1;
+	return kitNs >= until ? THREAD_TIMED_OUT : THREAD_AWAKENED;
+}
+static inline void IOLockWakeup(IOLock *, void *, bool) {}
+static inline IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock{}; }
+static inline void IOSimpleLockFree(IOSimpleLock *l) { KIT_CHECK(!l->held, "spin lock freed while held"); delete l; }
+static inline void IOSimpleLockLock(IOSimpleLock *l) { KIT_CHECK(!l->held, "spin lock taken twice"); l->held = 1; kitSpin++; }
+static inline void IOSimpleLockUnlock(IOSimpleLock *l) { KIT_CHECK(l->held, "spin lock not held"); l->held = 0; kitSpin--; }
+#define IOSimpleLockLockDisableInterrupt(l) (IOSimpleLockLock(l), 0)
+#define IOSimpleLockUnlockEnableInterrupt(l, s) ((void)(s), IOSimpleLockUnlock(l))
+
+/* ---- threads: started ones are only noted; the test calls what it wants to run ---- */
+typedef void (*thread_continue_t)(void *, wait_result_t); typedef struct kitThread *thread_t;
+enum { KERN_SUCCESS = 0 };
+static inline thread_t current_thread() { return (thread_t)16; }
+static inline int kernel_thread_start(thread_continue_t, void *, thread_t *t) { *t = (thread_t)32; return KERN_SUCCESS; }
+static inline int thread_terminate(thread_t) { return 0; }
+static inline void thread_deallocate(thread_t) {}
+
+/* ---- objects ---- */
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources };
+enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
+	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
+enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigSubSystemID = 0x2e };
+enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
+
+struct OSObject {
+	int refs = 1;
+	static void *operator new(size_t n) { return calloc(1, n); }
+	static void operator delete(void *p) { ::free(p); }
+	virtual ~OSObject() {}
+	virtual bool init() { return true; }
+	void retain() { refs++; }
+	void release() { KIT_CHECK(refs > 0, "released too often"); if (--refs == 0) delete this; }
+};
+#define OSDeclareDefaultStructors(C) public: C() {} private:
+#define OSDefineMetaClassAndStructors(C, S)
+#define OSTypeAlloc(C) (new C)
+#define OSDynamicCast(T, x) (dynamic_cast<T *>(x))
+#define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
+
+struct IOService : OSObject {};
+struct IONotifier : OSObject { void remove() { release(); } };
+typedef IOReturn (*IOServiceInterestHandler)(void *, void *, UInt32, IOService *, void *, vm_size_t);
+static inline IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHandler, void *, void * = nullptr) { return new IONotifier; }
+struct sleepWakeNote { unsigned long returnValue; };
+
+inline void *kernel_task = nullptr;
+struct IOBufferMemoryDescriptor : OSObject {
+	uint8_t *va = nullptr; uint64_t pa = 0; size_t len = 0;
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t)
+	{
+		static uint64_t next = 0x10000000;
+		if (++kitDmaCalls == kitDmaFail) return nullptr;
+		auto *m = new IOBufferMemoryDescriptor;
+		m->va = (uint8_t *)aligned_alloc(4096, (n + 4095) & ~4095ull); m->len = n; m->pa = next; next += (n + 8191) & ~4095ull;
+		kitDmaLive++;
+		return m;
+	}
+	~IOBufferMemoryDescriptor() override { ::free(va); kitDmaLive--; }
+	IOReturn prepare() { return 0; } IOReturn complete() { return 0; }
+	void *getBytesNoCopy() { return va; }
+};
+enum { kIODMACommandOutputHost64 = 1 };
+struct IODMACommand : OSObject {
+	enum { kMapped = 0 }; struct Segment64 { UInt64 fIOVMAddr, fLength; };
+	IOBufferMemoryDescriptor *md = nullptr;
+	static IODMACommand *withSpecification(int, int, uint64_t, int, uint64_t, uint32_t)
+	{
+		if (++kitDmaCalls == kitDmaFail) return nullptr;
+		return new IODMACommand;
+	}
+	IOReturn setMemoryDescriptor(IOBufferMemoryDescriptor *m) { md = m; m->retain(); return 0; }
+	IOReturn clearMemoryDescriptor() { OSSafeReleaseNULL(md); return 0; }
+	IOReturn gen64IOVMSegments(UInt64 *off, Segment64 *s, UInt32 *n)
+	{
+		if (++kitDmaCalls == kitDmaFail) return kIOReturnNoResources;
+		s->fIOVMAddr = md->pa + *off; s->fLength = md->len - *off; *n = 1; return 0;
+	}
+};
+struct IOMemoryMap : OSObject {
+	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; }
+};
+struct IOPCIDevice : IOService {
+	uint8_t cfg[256] = {};
+	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
+	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
+	void configWrite16(int o, UInt16 v) { cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
+	bool setBusMasterEnable(bool) { return true; } bool setMemoryEnable(bool) { return true; }
+	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
+	IOReturn configureInterrupts(int, int, int) { return 0; }
+	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessagedX; return 0; }
+};
+struct IOEventSource : OSObject { bool on = true; void enable() { on = true; } void disable() { on = false; } };
+struct IOTimerEventSource : IOEventSource {
+	typedef void (*Action)(OSObject *, IOTimerEventSource *); OSObject *owner = nullptr; Action act = nullptr; uint64_t due = 0;
+	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { auto *t = new IOTimerEventSource; t->owner = o; t->act = a; return t; }
+	IOReturn setTimeoutMS(UInt32 ms) { due = kitNs + ms * 1000000ull; return 0; }
+	void cancelTimeout() { due = 0; }
+};
+struct IOInterruptEventSource : IOEventSource {
+	typedef void (*Action)(OSObject *, IOInterruptEventSource *, int); OSObject *owner = nullptr; Action act = nullptr;
+	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *, int) { auto *t = new IOInterruptEventSource; t->owner = o; t->act = a; return t; }
+};
+struct IOWorkLoop : OSObject {
+	int gate = 0;
+	typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
+	static IOWorkLoop *workLoop() { return new IOWorkLoop; }
+	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *) { return 0; }
+	bool inGate() { return gate > 0; } bool onThread() { return gate > 0; }
+	void closeGate() { kitMayBlock("closeGate"); gate++; } void openGate() { gate--; }
+	IOReturn runAction(Action a, OSObject *o, void *b = 0, void *c = 0, void *d = 0, void *e = 0) { closeGate(); IOReturn r = a(o, b, c, d, e); openGate(); return r; }
+};

@@ -173,11 +173,13 @@ private:
 			client->wifiLinkChanged(kLinkAssociating, 0);
 			if (cur->security == kWiFiSecWPA2PSK) {
 				link = kLinkKeying;
+				txOpen(kGateKeying);
 				client->wifiLinkChanged(kLinkKeying, 0);
 				IOLockLock(lock); pending = kJoin2; IOLockUnlock(lock);
 				schedule(300);
 			} else {
 				link = kLinkUp;
+				txOpen(kGateKeyed);
 				client->wifiLinkChanged(kLinkUp, 0);
 			}
 		} else if (p == kJoin2) {
