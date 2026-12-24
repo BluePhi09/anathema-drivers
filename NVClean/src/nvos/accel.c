@@ -192,14 +192,14 @@ static NvHandle kClient(const char *what)
 }
 
 /* The event lives in a kernel RM client of its own, made once (kernel privilege is right here: it is the kernel's). */
-static void eventInit(void)
+static void eventMake(void)
 {
     NV0005_ALLOC_PARAMETERS ev;
     NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS set;
     const NvHandle hEv = 0x4e450003;
     NvHandle c;
     NvU32 st;
-    if (evClient || !nvc_the_dev || !(c = kClient("the completion event"))) return;
+    if (!nvc_the_dev || !(c = kClient("the completion event"))) return;
     evCallback.func = nonstall;
     evCallback.arg = NULL;
     mk_memset(&ev, 0, sizeof(ev));
@@ -217,7 +217,16 @@ static void eventInit(void)
     }
     if ((st = kControl(c, K_SUBDEVICE, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &set, sizeof(set))))
         mk_log("accel: completion event not armed (0x%x): completions are polled", st);
-    evClient = c;
+    __atomic_store_n(&evClient, c, __ATOMIC_RELEASE);
+}
+/* Two programs may open the card as its first at the same moment: one of them makes the event, the other doesn't wait for it
+ * (until it is there completions are polled). Both made one before, and nothing ever freed the second. */
+static void eventInit(void)
+{
+    static int making;
+    if (__atomic_exchange_n(&making, 1, __ATOMIC_ACQ_REL)) return;
+    if (!evClient) eventMake();
+    __atomic_store_n(&making, 0, __ATOMIC_RELEASE);
 }
 
 #define XID_CTXSW_TIMEOUT 109           /* NVIDIA's public list of Xids: "Context Switch Timeout Error" */

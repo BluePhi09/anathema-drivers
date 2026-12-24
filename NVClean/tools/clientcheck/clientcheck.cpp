@@ -759,6 +759,23 @@ static int inChild(void (*fn)(int), int arg)
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
 
+// The first connections of all come from several programs at the same moment: the completion event is made once (inChild's clean counts it)
+static void firstOpens(int)
+{
+    enum { N = 6 };
+    static pthread_barrier_t all;
+    static unsigned c[N];
+    pthread_t t[N];
+    pthread_barrier_init(&all, nullptr, N);
+    for (auto &x : c) CHECK(!pthread_create(&t[&x - c], nullptr, [](void *p) -> void * {
+        myRmTakes = 2000;
+        pthread_barrier_wait(&all);
+        CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, (unsigned *)p));
+        return nullptr;
+    }, &x));
+    for (auto &x : t) pthread_join(x, nullptr);
+    for (auto &x : c) CHECK(!IOServiceClose(x));
+}
 // ---- found by reading: each of these broke the driver before 22 December 2026 --------------------------------------------
 static unsigned openVm(void)
 {
@@ -1633,7 +1650,7 @@ int main(int argc, char **argv)
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
-        { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
+        { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
