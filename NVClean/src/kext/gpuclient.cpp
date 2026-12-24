@@ -433,7 +433,7 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
                                    IOUserClient **handler)
 {
     if (type != AGPU_CLIENT_TYPE) return IOService::newUserClient(owningTask, securityID, type, properties, handler);
-    if (!up || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
+    if (!up || ended || !ready || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     if (!mayOpen(owningTask)) return kIOReturnNotPrivileged;
     if (!pollInit()) return kIOReturnNoMemory;
     if (!clientsLock) {
