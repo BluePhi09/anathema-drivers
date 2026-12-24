@@ -128,12 +128,12 @@ static void pollThread(void *)
     uint64_t nextTell = 0;
     IOLockLock(pollLock);
     for (;;) {
-        bool busy = false, untold = false;
+        bool busy = false, untold = false, more = false;        // more: a channel has further points to signal, after the others' turn
         bool tell = workLog() && mach_absolute_time() >= nextTell;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
-            if (gsync_fence_complete(c->fence, done)) busy = true;
-            if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; if (gsync_fence_lost(c->fence)) busy = true; }
+            if (gsync_fence_complete(c->fence, done)) more = true;
+            if (!c->lost && nvc_accel_chan_error(c->nv)) { c->lost = true; if (gsync_fence_lost(c->fence)) more = true; }
             if (!c->lost && done < c->submitted) busy = true;
             else if (c->busyFrom) { c->busyNs += mk_now_ns() - c->busyFrom; c->busyFrom = 0; }
             if (done == c->told) continue;
@@ -141,7 +141,10 @@ static void pollThread(void *)
             else untold = true;
         }
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
-        if (busy) {
+        if (more) {                 // at once, but whoever waits for this lock first
+            IOLockUnlock(pollLock);
+            IOLockLock(pollLock);
+        } else if (busy) {
             uint64_t deadline;
             clock_interval_to_deadline(2, kMillisecondScale, &deadline);
             IOLockSleepDeadline(pollLock, &pollEvent, deadline, THREAD_UNINT);
