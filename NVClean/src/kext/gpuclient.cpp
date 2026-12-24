@@ -25,6 +25,7 @@
 #include "gpusync.h"
 #include "losttime.h"
 #include "strikes.h"
+#include "longturns.h"
 #include "gpulimit.h"
 #include "surffence.h"
 #include "scantwin.h"
@@ -158,8 +159,9 @@ static uint64_t limitNs(void);
 // ---- jobs that can't be interrupted (NVC_RULE_SHARE) ------------------------------------------------------------------
 // One large draw can't be left, buffers or not. A program that queues draws of 900 ms stays under the time limit and leaves
 // WindowServer one job a second. So whose job made WindowServer wait takes turns with all others like it: after a job that kept it
-// waiting for H, they all stay off the runlist for H, from 100 ms on for three times H. One of them is on at a time, and leaves the
-// group after half a second without a wait. Nothing is lost, and while WindowServer has no work nobody waits.
+// waiting for H, they all stay off the runlist for H, from 100 ms on for three times H, and for ten times H once such jobs come again
+// and again (LongTurns). One of them is on at a time, and leaves the group after half a second without a wait. Nothing is lost, and
+// while WindowServer has no work nobody waits.
 static const uint64_t kMsec = 1000000ull;
 static uint64_t wsBusyAt;       // when WindowServer last had work out
 static uint64_t holdFrom;       // it waits since then, and the card has finished nobody's job since; 0: it doesn't
@@ -172,6 +174,7 @@ static uint32_t killing;        // and so many are just being ended
 static bool holdSure;           // it is that one: no more questions
 static bool holdBlind;          // this card doesn't show who is on it
 static uint64_t offUntil;       // the group is off until then
+static LongTurns longTurns;
 static Chan *onTurn;            // the one of it that is on
 static bool shareRunning;
 static int shareEvent;
@@ -191,7 +194,7 @@ static void holdOver(uint64_t end, Chan *ended)
     if (c && !c->lost && ns >= NVC_SHARE_MS * kMsec) {
         const bool dear = ns >= NVC_SHARE_LONG_MS * kMsec;
         if (dear && !c->paid) { c->paid = true; chargeLocked(c, ns); }      // later ones it pays with its turns
-        if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? 3 : 1) * ns; }    // yielding: it is about to get buffers
+        if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? longTurns.times(ns, end) : 1) * ns; }    // yielding: it is about to get buffers
     }
     holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdBlind = looked = false;
 }
@@ -349,7 +352,7 @@ static void shareThread(void *)
     for (;;) {
         if (holdFrom && !holdSure) shareLook();
         const uint64_t now = mk_now_ns();
-        if (now < offUntil && now < wsBusyAt + 200 * kMsec) onTurn = nullptr;
+        if (now < offUntil && now < wsBusyAt + longTurns.idle()) onTurn = nullptr;
         else if (!holdFrom) {               // else it may be this one's job: wait and see
             if (onTurn && onTurn->leaving) onTurn = nullptr;
             if (onTurn && now > onTurn->turnAt + 500 * kMsec) { onTurn->blocks = false; onTurn = nullptr; }
