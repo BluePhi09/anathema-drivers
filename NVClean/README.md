@@ -62,8 +62,8 @@ limits, and have the faults listed below: **none of them may be handed out**). T
 
 - **Root, WindowServer (user 88) and the console user's programs**, as AnathemaVirtGPU: every program of every user who is logged in at the machine
   (`kIOClientPrivilegeLocalUser`), with no question to the user. AnathemaMetal opens it inside each app, so Metal in apps needs it. `nvc_gpuclient=0`
-  narrows it to root and WindowServer. **On a card that draws the desktop it is that narrow by itself** (`nvc_gpuclient=1` opens it again), until it is
-  measured what a program that floods or hangs the card does to the desktop; apps then have no Metal on it.
+  narrows it to root and WindowServer. **On a card that draws the desktop it is that narrow by itself** (`nvc_gpuclient=1` opens it to them): apps
+  have no Metal on such a card yet.
 - **Limits**, for one program (all its connections together) and for all programs in total. Over one of them a call returns `kIOReturnNoResources` before RM or the card is asked:
 
   | | One program | All together |
@@ -151,7 +151,7 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 
 - the card or its display did not start, or the firmware files or the Metal layer are missing;
 - the card did not do a small job (a 64 KB fill, 3 s) that WindowServer gives it before its first picture;
-- no picture came within 25 s after WindowServer opened the display pipe (it is then ended, and launchd starts another);
+- no picture came within 25 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
 - WindowServer ended twice, each time within 90 s.
 
 What happened is kept in `/private/var/db/nvclean.accel` (`src/kext/accelstate.h`), and the companion app says it once:

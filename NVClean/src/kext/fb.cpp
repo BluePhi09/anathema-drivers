@@ -596,7 +596,7 @@ void NVCleanFB::accelWatch(void *ctx)
             fb->accelOff("no picture came from the card", true);
             char name[MAXCOMLEN + 1] = {};
             proc_name(pid, name, sizeof(name));
-            if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // launchd starts another, which finds a plain display
+            if (!strcmp(name, "WindowServer")) proc_signal(pid, SIGKILL);       // macOS starts another, which finds a plain display
         } else if (!unused && !s->accelGood && now - at >= kAccelNoPipeNs) {
             unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
             if (!s->forced) persist_accel_server(false, false);

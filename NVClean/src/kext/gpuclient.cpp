@@ -421,8 +421,8 @@ static bool setLimits(nvc_accel_conn *conn)
 }
 
 // Root, WindowServer's user (88) and every program of a user who is logged in at the machine, as AnathemaVirtGPU: AnathemaMetal
-// opens this inside each app (owner's decision, 2026-12-21). On a card that draws the desktop only root and WindowServer, until it
-// is measured what a program that floods or hangs the card does to the desktop. nvc_gpuclient=0: only they on every card, 1: all.
+// opens this inside each app (owner's decision, 2026-12-21). On a card that draws the desktop only root and WindowServer for now.
+// nvc_gpuclient=0: only they on every card, 1: all.
 static bool mayOpen(task_t task)
 {
     uid_t uid = kauth_cred_getuid(kauth_cred_get());
