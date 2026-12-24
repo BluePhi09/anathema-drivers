@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// AnathemaMetalNub: an accelerator without a display that names the Metal layer (AnathemaMetal.bundle), for tests and
+// AnathemaMetalNub: an accelerator without a display that names the Metal layer (AnathemaMetal-MARK.bundle), for tests and
 // single programs on a GPU whose display path does not offer Metal yet. Off unless the boot-arg anametal is 1.
 //
 // Metal.framework looks for services of the class IOAccelerator and loads the bundle their MetalPluginName names. The
@@ -15,7 +15,7 @@
 static bool namesPlugin(IOService *s)
 {
 	OSString *p = OSDynamicCast(OSString, s->getProperty("MetalPluginName"));
-	return p && p->isEqualTo("AnathemaMetal");
+	return p && !strncmp(p->getCStringNoCopy(), "AnathemaMetal", 13);
 }
 
 class AnathemaMetalNub : public IOAccelerator {
@@ -49,7 +49,7 @@ bool AnathemaMetalNub::start(IOService *provider)
 		return false;
 	}
 	if (!IOAccelerator::start(provider)) return false;
-	setProperty("MetalPluginName", "AnathemaMetal");
+	setProperty("MetalPluginName", "AnathemaMetal-" ANA_METAL_MARK);
 	setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 	IOLog("anathema-mnub: Metal plugin AnathemaMetal named, no display, registry id 0x%llx\n", getRegistryEntryID());
 	registerService();

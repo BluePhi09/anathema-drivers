@@ -380,7 +380,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 			svc->removeProperty("Removable");
 			svc->removeProperty("SafeEjectRequested");
 			svc->setProperty(kAnaMetalSwitchKey, kAnaMetalSwitchVersion, 32);
-			svc->setProperty("MetalPluginName", "AnathemaMetal");
+			svc->setProperty("MetalPluginName", kAnaMetalPlugin);
 			svc->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
 			// (AnathemaVirtGPU's "hostmem"), a real card's VRAM ("AnathemaVRAMBytes" on its PCI device, from its
@@ -410,7 +410,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 				OSSafeReleaseNULL(avail);
 				stats->release();
 			}
-			IOLog("anathema-ga: Metal plugin AnathemaMetal (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
+			IOLog("anathema-ga: Metal plugin " kAnaMetalPlugin " (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
 		}
 		((IOService *)self)->registerService();
 	}
@@ -535,7 +535,7 @@ static void countWindowServers(AnathemaGA *ga)
 	st.wsFrames = 0;
 	if (anaMetalGivenUp(st.wsFailed))
 		metalOffNow(ga, "WindowServer ended several times in a row while it drew through the Metal layer (its crash reports are in "
-		                "/Library/Logs/DiagnosticReports; the Metal layer, its drivers in /Library/Anathema/Vulkan/lib and AnathemaAccel have to "
+		                "/Library/Logs/DiagnosticReports; the Metal layer, its drivers in " kAnaMetalDriverDir " and AnathemaAccel have to "
 		                "come from the same build of Anathema: install them again)");
 }
 
@@ -575,10 +575,8 @@ static bool onDisk(const char *path)
 }
 static void metalOffWithoutLayer(AnathemaGA *ga)
 {
-	if (onDisk(kAnaMetalLayerPath)) IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
-	else if (onDisk(kAnaMetalOldLayerPath))
-		metalOffNow(ga, "Metal: AnathemaMetal.bundle belongs to an older version than AnathemaAccel, install both from the same build");
-	else metalOffNow(ga, "Metal: AnathemaMetal.bundle is not installed");
+	if (const char *why = anaMetalLayerMissing(onDisk(kAnaMetalLayerPath), onDisk(kAnaMetalDriverDir))) metalOffNow(ga, why);
+	else IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalPlugin);
 }
 
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);

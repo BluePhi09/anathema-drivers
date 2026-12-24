@@ -3,6 +3,7 @@
 #include "copywindow.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 // a frame copied window by window: every row that lies in the memory once and in order, never a byte mapped past the memory's
 // end, never more pages than max (and one for a start inside a page)
@@ -57,6 +58,12 @@ int main()
 	assert(anaPipeOpenLooksForLayer(4, true, false));
 	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
 	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
+	// only the layer of this kext's own build counts, bundle and drivers
+	assert(!strcmp(kAnaMetalPlugin, "AnathemaMetal-0123456789abcdef"));
+	assert(!strcmp(kAnaMetalLayerPath, "/System/Library/Extensions/AnathemaMetal-0123456789abcdef.bundle/Contents/MacOS/AnathemaMetalGate"));
+	assert(!strcmp(kAnaMetalDriverDir, "/Library/Anathema/Vulkan-0123456789abcdef/lib"));
+	assert(!anaMetalLayerMissing(true, true));
+	assert(strstr(anaMetalLayerMissing(false, true), kAnaMetalPlugin) && strstr(anaMetalLayerMissing(true, false), kAnaMetalDriverDir));
 	// the switch: only the WindowServer that holds the pipes, not other programs of root's or the user's, nor before there is one
 	assert(anaMetalSwitchAllowed(88, 200, 200) && anaMetalSwitchAllowed(0, 200, 200));
 	assert(!anaMetalSwitchAllowed(0, 77, 200) && !anaMetalSwitchAllowed(501, 200, 200) && !anaMetalSwitchAllowed(0, 0, 0));

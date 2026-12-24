@@ -69,11 +69,23 @@ static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { retu
 // Metal device, and nothing in user space turns them off: the screen stays dark. So the first pipe client is the
 // kernel's cue to look for the layer (the root volume is mounted by then, at start it is not), and without it Metal and
 // pipes go off as on a CPU Vulkan device, before WindowServer holds a pipe (no restart needed).
-// The file's name is part of the agreement between bundle and kext (metal_switch.h): it was AnathemaMetal in the layers that took
-// Vulkan drivers from anywhere and could not turn the pipes off. A kext and a bundle from the two sides of that change don't
-// find each other, so an update that brings only one of them ends in software drawing and not in a black screen.
-#define kAnaMetalLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetalGate"
-#define kAnaMetalOldLayerPath "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal"
+// The layer is of one build with this kext or it is not used. Both names below end in the mark of the sources
+// (tools/m27/metal/mark.sh, given by build.sh), so a kext and a layer of two builds don't find each other: an update that brings only
+// one of them, or an older boot partition, ends in software drawing and not in a black screen. An older pair may stay beside
+// a newer one.
+#ifndef ANA_METAL_MARK
+#error "ANA_METAL_MARK is missing: tools/m27/metal/mark.sh prints it"
+#endif
+#define kAnaMetalPlugin "AnathemaMetal-" ANA_METAL_MARK
+#define kAnaMetalLayerPath "/System/Library/Extensions/" kAnaMetalPlugin ".bundle/Contents/MacOS/AnathemaMetalGate"
+#define kAnaMetalDriverDir "/Library/Anathema/Vulkan-" ANA_METAL_MARK "/lib"
+// Why Metal must go off, or null when both parts of the layer are there.
+static inline const char *anaMetalLayerMissing(bool bundle, bool drivers)
+{
+	if (!bundle) return "Metal: the layer of this build (" kAnaMetalPlugin ".bundle) is not installed";
+	if (!drivers) return "Metal: the drivers of this build (" kAnaMetalDriverDir ") are not installed";
+	return nullptr;
+}
 // whether this user client open is the one to look for the layer at: a pipe client where our pipes are on (not the
 // legacy pipes of std VGA or IONDRV, which CoreDisplay does not use), once per accelerator
 static inline bool anaPipeOpenLooksForLayer(uint32_t type, bool pipesOnNow, bool lookedAlready)
