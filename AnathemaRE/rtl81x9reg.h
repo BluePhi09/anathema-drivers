@@ -99,6 +99,7 @@
 #define RL_CFG3		0x0054		/* config register #3 */
 #define RL_CFG4		0x0055		/* config register #4 */
 #define RL_CFG5		0x0056		/* config register #5 */
+#define RL_TDFNR	0x0057		/* 8168D or higher: descriptors fetched at once */
 					/* 0057 reserved */
 #define RL_MEDIASTAT	0x0058		/* media status register (8139) */
 					/* 0059-005A reserved */
@@ -122,6 +123,10 @@
 #define RL_DISCCNT	0x006C		/* disconnect counter */
 #define RL_FALSECAR	0x006E		/* false carrier counter */
 #define RL_NWAYTST	0x0070		/* NWAY test register */
+#define RL_ERIDR	0x0070		/* 8168E-VL or higher: extended registers, data */
+#define RL_ERIAR	0x0074		/* and address */
+#define RL_ERIAR_FLAG	0x80000000	/* write; 1 = a read is done, 0 = a write is */
+#define RL_ERIAR_BYTES	0x0000f000	/* all four */
 #define RL_RX_ER	0x0072		/* RX_ER counter */
 #define RL_CSCFG	0x0074		/* CS configuration register */
 
@@ -173,6 +178,7 @@
  */
 #define RL_TXCFG_CLRABRT	0x00000001	/* retransmit aborted pkt */
 #define RL_TXCFG_MAXDMA		0x00000700	/* max DMA burst size */
+#define RL_TXCFG_AUTOFIFO	0x00000080	/* 8168E-VL or higher */
 #define RL_TXCFG_QUEUE_EMPTY	0x00000800	/* 8168E-VL or higher */
 #define RL_TXCFG_CRCAPPEND	0x00010000	/* CRC append (0 = yes) */
 #define RL_TXCFG_LOOPBKTST	0x00060000	/* loopback test */
