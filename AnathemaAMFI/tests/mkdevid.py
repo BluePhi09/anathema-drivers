@@ -162,11 +162,41 @@ def der_val(v):
         return tlv(0x02, v.to_bytes((v.bit_length() + 8) // 8, "big", signed=True))
     if isinstance(v, list):
         return tlv(0x30, b"".join(der_val(x) for x in v))
-    return tlv(0xB0, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val(x)) for k, x in v.items()))
+    # keys in order, as codesign writes them: genuine 27.3 kills a program whose dict isn't
+    return tlv(0xB0, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val(x)) for k, x in sorted(v.items())))
 
 
 def der_ents(keys):
     return tlv(0x70, tlv(0x02, b"\x01") + der_val(dict(keys)))
+
+
+def der_shapes():
+    """(name, blob, what a Mac does): OK runs, ENT_FORMAT kills"""
+    s = lambda b: tlv(0x0C, b)
+    p = lambda k, *v: tlv(0x30, s(k) + b"".join(v))
+    t, one, a = tlv(1, b"\xff"), tlv(1, b"\1"), b"com.apple.security."
+    N, S = lambda *i: tlv(0xB0, b"".join(i)), lambda *i: tlv(0x31, b"".join(i))
+    top = lambda *i, ver=b"\1", tail=b"": tlv(0x70, tlv(2, ver) + N(*i) + tail)
+    val = lambda v: top(p(a + b"x", v))
+    deep = lambda n, d: d(p(b"a", deep(n - 1, d) if n else t))
+    ok = [("prefix_first", top(p(a + b"a", t), p(a + b"ab", t))), ("upper_first", top(p(a + b"B", t), p(a + b"a", t))),
+          ("old_unsorted", S(p(a + b"b", one), p(a + b"a", one))), ("nested_unsorted_old", S(p(a + b"x", S(p(b"b", one), p(b"a", one))))),
+          ("old_second_dict_behind", S(p(a + b"a", one)) + S(p(b"keychain-access-groups", one))),
+          ("true_is_1", val(one)), ("negative", val(tlv(2, b"\xff"))), ("empty_string", val(s(b""))), ("array_of_dict", val(tlv(0x30, N(p(b"a", t))))),
+          ("nested_restricted", val(N(p(b"keychain-access-groups", t)))), ("deep_9", val(deep(9, N)))]
+    bad = [("unsorted", top(p(a + b"b", t), p(a + b"a", t))), ("prefix_last", top(p(a + b"ab", t), p(a + b"a", t))), ("upper_last", top(p(a + b"a", t), p(a + b"B", t))),
+           ("nested_unsorted", val(N(p(b"b", t), p(b"a", t)))), ("nested_twice", val(N(p(b"a", t), p(b"a", t)))),
+           ("nested_twice_old", S(p(a + b"x", S(p(b"a", one), p(b"a", one))))), ("three_in_pair", top(p(a + b"x", t, s(b"y")))),
+           ("three_in_pair_old", S(p(a + b"x", one, s(b"y")))), ("nested_three_in_pair", val(N(p(b"a", t, t)))), ("one_in_pair", top(p(a + b"x"))),
+           ("second_dict_behind", top(p(a + b"a", t), tail=N(p(b"keychain-access-groups", t)))), ("version_2", top(p(a + b"a", t), ver=b"\2")),
+           ("long_length", b"\x31\x83\x00\x00" + S(p(a + b"a", one))[1:]), ("indefinite", b"\x31\x80" + p(a + b"a", one) + b"\0\0"),
+           ("key_not_utf8string", top(tlv(0x30, tlv(0x16, a + b"a") + t))), ("empty_key", top(p(b"", t))), ("nul_in_key", top(p(a + b"a\0x", t))),
+           ("nul_in_string", val(s(b"a\0b"))), ("data", val(tlv(4, b"abc"))), ("date", val(tlv(0x18, b"20200101000000Z"))), ("null", val(tlv(5, b""))),
+           ("printable", val(tlv(0x13, b"x"))), ("int_9_bytes", val(tlv(2, b"\1" * 9))), ("int_long", val(tlv(2, b"\0\1"))), ("bool_2_bytes", val(tlv(1, b"\xff\xff"))),
+           ("array_mixed", val(tlv(0x30, t + s(b"a")))), ("array_cut", val(tlv(0x30, b"\x0c\x05ab"))), ("old_dict_in_new", val(S(p(b"a", t)))),
+           ("old_dict_in_array", val(tlv(0x30, S(p(b"a", t))))), ("new_dict_in_old", S(p(a + b"x", N(p(b"a", one))))), ("deep_12", val(deep(12, N))),
+           ("deep_12_old", S(p(a + b"x", deep(12, S)))), ("empty_blob", b"")]
+    return [(n, d, "OK") for n, d in ok] + [(n, d, "ENT_FORMAT") for n, d in bad]
 
 
 def der_val_old(v):
@@ -654,6 +684,8 @@ def main():
         ("e_der_twice", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x70, tlv(2, b"\1") + tlv(0xB0, 2 * der_val(dict(unres))[2:])))]), "ENT_FORMAT", "-"),
         ("e_der_twice_old", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x31, 2 * o[2:]))]), "ENT_FORMAT", "-"),
         ("e_xml_twice_tcc", dict(empty_cms=True, extra_slots=[xml_twice([(tcc[0], False)], [tcc])]), "ENT_PLATFORM", tcc[0]),
+        # what genuine 27.3 answered for blobs codesign doesn't write (asked with ad-hoc programs, 2026-12-24)
+        *[("e_der_" + nm, dict(empty_cms=True, extra_slots=[der_slot(d)]), st, "-") for nm, d, st in der_shapes()],
         # one copy alone: XML (signatures before mid-2020), DER in either layout
         ("e_xml_alone", dict(empty_cms=True, extra_slots=[xml_slot(unres)]), "OK", "-"),
         ("e_xml_alone_tcc", dict(empty_cms=True, extra_slots=[xml_slot(claims)]), "ENT_PLATFORM", tcc[0]),
