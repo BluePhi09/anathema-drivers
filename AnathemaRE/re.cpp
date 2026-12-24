@@ -61,6 +61,16 @@
 #include <string.h>
 #include "re_var.h"
 
+/* Realtek's FIFO settings for one chip version, see re_fifo_setup */
+struct re_eri { uint16_t reg; uint32_t clear, set; };	/* clear 0xffffffff: the whole register is written */
+struct re_fifo {
+	uint32_t	rev;		/* TXCFG, with the chip's own revision */
+	uint32_t	rxcfg;
+	uint8_t		tdfnr;		/* descriptors fetched at once */
+	uint8_t		mtps;		/* largest frame to send, in 128 bytes */
+	const struct re_eri *eri;	/* when to fetch and to store, levels for pause frames */
+};
+
 #define DELAY(us)	IODelay(us)
 #define htole32(x)	OSSwapHostToLittleInt32(x)
 #define letoh32(x)	OSSwapLittleToHostInt32(x)
@@ -89,6 +99,8 @@ static void	re_newbuf(struct rl_softc *, int);
 static void	re_rx_list_init(struct rl_softc *);
 static void	re_tx_list_init(struct rl_softc *);
 static void	re_set_jumbo(struct rl_softc *);
+static const struct re_fifo *re_fifo_find(uint32_t);
+static void	re_fifo_setup(struct rl_softc *);
 static void	re_setup_hw_im(struct rl_softc *);
 static void	re_setup_sim_im(struct rl_softc *);
 static void	re_disable_hw_im(struct rl_softc *);
@@ -442,6 +454,7 @@ re_attach(struct rl_softc *sc)
 	const char	*re_name = NULL;
 
 	sc->sc_hwrev = CSR_READ_4(sc, RL_TXCFG) & RL_TXCFG_HWREV;
+	sc->sc_fifo = re_fifo_find(CSR_READ_4(sc, RL_TXCFG));
 
 	switch (sc->sc_hwrev) {
 	case RL_HWREV_8139CPLUS:
@@ -1299,7 +1312,9 @@ re_init(struct rl_softc *sc)
 	 */
 	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_OFF);
 
-	if ((sc->rl_flags & RL_FLAG_JUMBOV2) != 0)
+	if (sc->sc_fifo != NULL)
+		re_fifo_setup(sc);
+	else if ((sc->rl_flags & RL_FLAG_JUMBOV2) != 0)
 		re_set_jumbo(sc);
 
 	/*
@@ -1323,15 +1338,18 @@ re_init(struct rl_softc *sc)
 	/*
 	 * Set the initial TX and RX configuration.
 	 */
-	CSR_WRITE_4(sc, RL_TXCFG, RL_TXCFG_CONFIG);
-
-	CSR_WRITE_1(sc, RL_EARLY_TX_THRESH, 16);
-
-	rxcfg = RL_RXCFG_CONFIG;
-	if (sc->rl_flags & RL_FLAG_EARLYOFF)
-		rxcfg |= RL_RXCFG_EARLYOFF;
-	else if (sc->rl_flags & RL_FLAG_EARLYOFFV2)
-		rxcfg |= RL_RXCFG_EARLYOFFV2;
+	if (sc->sc_fifo != NULL) {
+		CSR_WRITE_4(sc, RL_TXCFG, RL_TXCFG_CONFIG | RL_TXCFG_AUTOFIFO);
+		rxcfg = sc->sc_fifo->rxcfg;
+	} else {
+		CSR_WRITE_4(sc, RL_TXCFG, RL_TXCFG_CONFIG);
+		CSR_WRITE_1(sc, RL_EARLY_TX_THRESH, 16);
+		rxcfg = RL_RXCFG_CONFIG;
+		if (sc->rl_flags & RL_FLAG_EARLYOFF)
+			rxcfg |= RL_RXCFG_EARLYOFF;
+		else if (sc->rl_flags & RL_FLAG_EARLYOFFV2)
+			rxcfg |= RL_RXCFG_EARLYOFFV2;
+	}
 	CSR_WRITE_4(sc, RL_RXCFG, rxcfg);
 
 	/*
@@ -1542,6 +1560,101 @@ re_config_imtype(struct rl_softc *sc, int imtype)
 		RE_LOG(sc, "unknown imtype %d", imtype);
 		break;
 	}
+}
+
+/* The extended registers of the 8168G and later (Realtek's re_eri_read and re_eri_write, whole words only) */
+static uint32_t
+re_eri_read(struct rl_softc *sc, int reg)
+{
+	int i;
+
+	CSR_WRITE_4(sc, RL_ERIAR, RL_ERIAR_BYTES | reg);
+	for (i = 0; i < 10; i++) {
+		DELAY(100);
+		if (CSR_READ_4(sc, RL_ERIAR) & RL_ERIAR_FLAG)
+			break;
+	}
+	return (CSR_READ_4(sc, RL_ERIDR));
+}
+
+static void
+re_eri_set(struct rl_softc *sc, int reg, uint32_t clear, uint32_t set)
+{
+	uint32_t v = clear == 0xffffffff ? 0 : re_eri_read(sc, reg) & ~clear;
+	int i;
+
+	CSR_WRITE_4(sc, RL_ERIDR, v | set);
+	CSR_WRITE_4(sc, RL_ERIAR, RL_ERIAR_FLAG | RL_ERIAR_BYTES | reg);
+	for (i = 0; i < 10; i++) {
+		DELAY(100);
+		if (!(CSR_READ_4(sc, RL_ERIAR) & RL_ERIAR_FLAG))
+			break;
+	}
+}
+
+/*
+ * What Realtek's own BSD driver sets for the FIFOs and OpenBSD leaves as the
+ * chip comes out of its reset, per chip version (re_check_mac_version,
+ * re_hw_common, re_hw_start_unlock of rtl_bsd_drv 1.102; MTU 1500).  Seen on
+ * an RTL8111G (rev. 0x0c) without it, under load in both directions: within
+ * seconds the receiver (FIFO overflow, frames counted as missed, free
+ * descriptors not taken) or the transmitter stands still until the chip is
+ * reset, again and again (14 times in 2 x 90 s; with it not once in 2 x 200 s).
+ *
+ * Its power saving, PHY and management controller settings are not here.
+ */
+#define RE_FIFO_REV	0x7cf00000
+
+static const struct re_eri re_eri_8168g[] = {		/* its MACFG_56 to 60 */
+	{ 0x0c8, 0xffffffff, 0x00080002 }, { 0x0cc, 0x0000ffff, 0x38 }, { 0x0d0, 0x0000ffff, 0x48 },
+	{ 0x0e8, 0xffffffff, 0x00100006 }, { 0x5f0, 0x0000ffff, 0x4f87 }, { 0x2fc, 0x7, 0x1 }, { 0x1b0, 0x1000, 0 }, { 0 }
+};
+static const struct re_eri re_eri_8168h[] = {		/* its MACFG_68, 69, 74, 75 */
+	{ 0x0c8, 0xffffffff, 0x00080002 }, { 0x0cc, 0x0000ffff, 0x38 }, { 0x0d0, 0x0000ffff, 0x48 },
+	{ 0x0e8, 0xffffffff, 0x00100006 }, { 0x5f0, 0x00000f0f, 0 }, { 0x2fc, 0x7, 0x1 }, { 0x1b0, 0x1000, 0 }, { 0 }
+};
+
+static const struct re_fifo re_fifos[] = {
+	{ 0x4c000000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8168G */
+	{ 0x4c100000, 0x8f00, 4, 0x3f, re_eri_8168g },
+	{ 0x50800000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8168GU, 8106EUS */
+	{ 0x50900000, 0x8f00, 4, 0x3f, re_eri_8168g },
+	{ 0x5c800000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8411B */
+	{ 0x54000000, 0x8f00, 4, 0x3f, re_eri_8168h },	/* 8168H, 8107E */
+	{ 0x54100000, 0x8f00, 4, 0x3f, re_eri_8168h },
+};
+
+static const struct re_fifo *
+re_fifo_find(uint32_t txcfg)
+{
+	for (const struct re_fifo &f : re_fifos)
+		if (f.rev == (txcfg & RE_FIFO_REV))
+			return (&f);
+	return (NULL);
+}
+
+static void
+re_fifo_setup(struct rl_softc *sc)
+{
+	const struct re_fifo *f = sc->sc_fifo;
+	const struct re_eri *e;
+
+	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_WRITECFG);
+
+	for (e = f->eri; e->reg != 0; e++)
+		re_eri_set(sc, e->reg, e->clear, e->set);
+	CSR_WRITE_1(sc, 0x1b, CSR_READ_1(sc, 0x1b) & ~0x07);
+	CSR_WRITE_1(sc, RL_TDFNR, f->tdfnr);
+
+	/*
+	 * OpenBSD sets the 8168C's jumbo bits on these too, and they may still
+	 * be there from an older driver; Realtek's knows no such bits here.
+	 */
+	CSR_WRITE_1(sc, RL_CFG3, CSR_READ_1(sc, RL_CFG3) & ~RL_CFG3_JUMBO_EN0);
+	CSR_WRITE_1(sc, RL_CFG4, CSR_READ_1(sc, RL_CFG4) & ~RL_CFG4_JUMBO_EN1);
+	CSR_WRITE_1(sc, RL_EARLY_TX_THRESH, f->mtps);
+
+	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_OFF);
 }
 
 static void
