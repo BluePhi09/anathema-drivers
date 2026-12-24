@@ -165,6 +165,10 @@ ordinary app cannot load its own frameworks.
 - `quarantine.c` answers with the responsible process's token: launchd's children are responsible for themselves (set
   in `mpo_proc_notify_exec_complete`), their descendants inherit it in the kernel. Calls 4, 5 and 6 are refused.
   Approximate: a spawn cannot disclaim its child; app extensions and XPC services are responsible for themselves.
+- The same call hands on who the responsible process is: signing id, team id, code signing flags and the entitlements
+  in its signature. `tccd` lets `/usr/sbin/screencapture` take a picture only if the program that started it holds
+  `kTCCServiceScreenCapture`, so without them every screenshot failed. **This relaxes a security check**: a request can
+  now be allowed by the responsible program's own entitlements, as on a Mac. Only root and the same user may ask.
 
 ## The kernel's AMFI interface (amfi_iface.c, amfi_rules.c)
 

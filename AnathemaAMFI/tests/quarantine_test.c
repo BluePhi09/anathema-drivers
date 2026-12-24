@@ -1,10 +1,12 @@
 /* quarantine.c's policy syscall against stand-ins for the kernel calls it makes (tests/run.sh builds and runs it on
  * the host). What it checks: only call 182 writes anything; the token is the one task_info gives for the process
  * named by pid and pidversion; a gone or reused pid is ESRCH and leaves the caller's buffer alone (the old stand-in
- * answered 0 and left it alone, which tccd read as a token: PID[<text>]). */
+ * answered 0 and left it alone, which tccd read as a token: PID[<text>]); the signature handed on is the responsible
+ * process's. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* the kernel calls, as user space stand-ins: user addresses are plain pointers here */
@@ -34,6 +36,8 @@ static struct anx_policy_conf *registered;
 #define proc_original_ppid t_proc_original_ppid
 #define proc_getexecutableuuid t_proc_getexecutableuuid
 #define proc_set_responsible_pid t_proc_set_responsible_pid
+#define proc_platform t_proc_platform
+#define proc_sdk t_proc_sdk
 #include "../quarantine.c"
 int t_copyin(const user_addr_t u, void *k, size_t n) { if (fail_copyin) return EFAULT; memcpy(k, (void *)u, n); return 0; }
 int t_copyout(const void *k, user_addr_t u, size_t n) { memcpy((void *)u, k, n); return 0; }
@@ -56,6 +60,47 @@ kern_return_t t_task_info(task_t t, int flavor, void *out, unsigned int *n) {
     memcpy(out, ((struct proc *)t)->token, 32);
     return KERN_SUCCESS;
 }
+/* each process's signature: the vnode and the blob are the process itself */
+static struct { const char *id, *team, *xml; } sigs[4] = {
+    { "com.example.app", "TEAM123456", "<plist><dict><key>k</key><true/></dict></plist>" }, { "com.apple.none", 0, 0 },
+    { "com.example.child", 0, "<plist><dict><key>child</key><true/></dict></plist>" }, { "com.example.other", 0, 0 },
+};
+static int no_vnode, vnodes, allocs, caller_uid = 0;
+static char ent_blob[512];
+struct ucred { int uid; };
+static struct ucred me, his;
+struct ucred *kauth_cred_get(void) { me.uid = caller_uid; return &me; }
+struct ucred *kauth_cred_proc_ref(struct proc *p) { his.uid = (int)p->token[0]; return &his; }
+void kauth_cred_unref(struct ucred **c) { *c = 0; }
+unsigned int kauth_cred_getuid(struct ucred *c) { return (unsigned)c->uid; }
+int priv_check_cred(struct ucred *c, int priv, int flags) { assert(priv == 1002); return c->uid ? EPERM : 0; }
+struct vnode *proc_getexecutablevnode(struct proc *p) { if (no_vnode) return 0; vnodes++; return (struct vnode *)p; }
+long long proc_getexecutableoffset(struct proc *p) { return 0x4000 + p->pid; }
+int vnode_put(struct vnode *vp) { vnodes--; return 0; }
+struct cs_blob *csvnode_get_blob(struct vnode *vp, long long off) { assert(off == 0x4000 + ((struct proc *)vp)->pid); return (struct cs_blob *)vp; }
+#define SIG(b) sigs[(struct proc *)(b) - procs]
+const char *csblob_get_identity(struct cs_blob *b) { return SIG(b).id; }
+const char *csblob_get_teamid(struct cs_blob *b) { return SIG(b).team; }
+unsigned int csblob_get_flags(struct cs_blob *b) { return 0x26000001; }
+int csblob_get_platform_binary(struct cs_blob *b) { return 1; }
+int csblob_get_entitlements(struct cs_blob *b, void **s, size_t *n) {
+    const char *x = SIG(b).xml;
+    *s = 0, *n = 0;
+    if (!x) return 0;
+    memcpy(ent_blob, "\xfa\xde\x71\x71size", 8), memcpy(ent_blob + 8, x, strlen(x)); /* no NUL follows it */
+    *s = ent_blob, *n = 8 + strlen(x);
+    return 0;
+}
+unsigned int t_proc_platform(struct proc *p) { return 1; }
+unsigned int t_proc_sdk(struct proc *p) { return 0x1b0300; }
+void *IOMallocData(unsigned long n) { allocs++; return malloc(n); }
+void IOFreeData(void *p, unsigned long n) { allocs--; free(p); }
+int copyoutstr(const void *k, user_addr_t u, size_t n, size_t *done) {
+    *done = strlen(k) + 1;
+    if (*done > n) return ENAMETOOLONG;
+    memcpy((void *)u, k, *done);
+    return 0;
+}
 static int32_t *watch, box_at_register;
 int t_mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *xd) {
     if (watch) box_at_register = *watch;
@@ -66,6 +111,24 @@ int t_mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *xd) 
 static int call(int nr, uint64_t pid, uint64_t pidversion, uint32_t *out) {
     struct qtn_token_req r = { pid, pidversion, (user_addr_t)out };
     return anx_qtn_syscall(0, nr, (user_addr_t)&r);
+}
+
+/* everything libquarantine can ask about the responsible process, with these buffer sizes */
+static struct {
+    uint32_t token[8], platform, sdk;
+    char team[32], id[32], ents[128];
+    uint64_t team_n, id_n, ents_n, is_platform, csflags, other;
+} who;
+static int ask(uint64_t pid, uint64_t pidversion, uint64_t ents_room) {
+    memset(&who, 0xaa, sizeof who);
+    who.team_n = sizeof who.team, who.id_n = sizeof who.id, who.ents_n = ents_room;
+    struct qtn_token_req r = { .pid = pid, .pidversion = pidversion, .token = (user_addr_t)who.token,
+        .path = { (user_addr_t)&who.other, (user_addr_t)&who.other }, .offset = (user_addr_t)&who.other,
+        .team_id = { (user_addr_t)&who.team_n, (user_addr_t)who.team }, .signing_id = { (user_addr_t)&who.id_n, (user_addr_t)who.id },
+        .is_platform = (user_addr_t)&who.is_platform, .entitlements = { (user_addr_t)&who.ents_n, (user_addr_t)who.ents },
+        .platform = (user_addr_t)&who.platform, .sdk = (user_addr_t)&who.sdk, .csflags = (user_addr_t)&who.csflags,
+        .fileid_valid = (user_addr_t)&who.other };
+    return anx_qtn_syscall(0, 182, (user_addr_t)&r);
 }
 
 int main(void) {
@@ -113,6 +176,25 @@ int main(void) {
     anx_qtn_exec_complete(&procs[2]);                        /* exec: not launchd's child, nothing changes */
     assert(call(182, 400, 800, out) == 0 && !memcmp(out, procs[0].token, 32)); /* the parent's token, not its own */
     assert(call(182, 500, 900, out) == 0 && !memcmp(out, procs[3].token, 32));
+    /* who that is: the parent's signature, not the child's; the XML ends in a NUL and its size counts it */
+    assert(ask(400, 800, sizeof who.ents) == 0 && !memcmp(who.token, procs[0].token, 32));
+    assert(!strcmp(who.id, "com.example.app") && who.id_n == 16 && !strcmp(who.team, "TEAM123456") && who.team_n == 11);
+    assert(!strcmp(who.ents, sigs[0].xml) && who.ents_n == strlen(sigs[0].xml) + 1);
+    assert(who.is_platform == 1 && who.csflags == 0x26000001 && who.platform == 1 && who.sdk == 0x1b0300);
+    assert(who.other == 0xaaaaaaaaaaaaaaaa); /* what is not answered is not touched */
+    /* a buffer too small for the entitlements: the size to ask again with, nothing written */
+    assert(ask(400, 800, strlen(sigs[0].xml)) == ERANGE && who.ents_n == strlen(sigs[0].xml) + 1 && who.ents[0] == (char)0xaa);
+    /* none declared, no team, no signature at all: the answer is "none", not what was in the buffer */
+    assert(ask(500, 900, sizeof who.ents) == 0 && who.ents_n == 0 && who.team_n == 0 && !strcmp(who.id, "com.example.other"));
+    no_vnode = 1;
+    assert(ask(400, 800, sizeof who.ents) == 0 && who.ents_n == 0 && who.id_n == 0 && !who.is_platform && !who.csflags);
+    no_vnode = 0;
+    /* only root and the same user may ask */
+    caller_uid = 501;
+    assert(ask(400, 800, sizeof who.ents) == 0);
+    caller_uid = 502;
+    assert(ask(400, 800, sizeof who.ents) == EPERM && who.token[0] == 0xaaaaaaaa && who.id_n == sizeof who.id);
+    caller_uid = 0;
     /* the responsible pid now runs something else, or is gone: ESRCH, nothing written */
     memset(out, 0xaa, sizeof out);
     procs[0].uuid[0] = 9;
@@ -145,7 +227,7 @@ int main(void) {
     assert(box == 0);
     watch = 0;
 
-    assert(refs == 0); /* every proc_find has its proc_rele */
+    assert(refs == 0 && vnodes == 0 && allocs == 0); /* everything taken is given back */
     printf("ok\n");
     return 0;
 }

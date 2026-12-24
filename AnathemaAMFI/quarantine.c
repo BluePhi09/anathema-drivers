@@ -17,6 +17,13 @@
  * the process named by its pid and pidversion, the token a mach message from that process carries, and only while
  * that process lives (ESRCH for a gone or reused pid). Every other call keeps the answer it had: 0, nothing written.
  *
+ * The same call also carries who the responsible process is: signing id, team id, code signing flags, entitlements.
+ * tccd and replayd need the entitlements for programs that act for another one: /usr/sbin/screencapture may take a
+ * picture because SystemUIServer, which started it for Cmd-Shift-3, holds com.apple.private.tcc.allow for
+ * kTCCServiceScreenCapture. Without them every screenshot was refused ("could not create image from display").
+ * Only what the program's signature says is handed on; policy.c refuses at exec code outside the trust cache that
+ * claims com.apple.private.* keys. Not filled, the caller reads "none": path, file ids, uuid, hosted app.
+ *
  * Who is responsible for whom: 27.3's kernel keeps it (p_responsible_pid, copied from parent to child at fork, set
  * with proc_set_responsible_pid), but the caller of that setter is the real Quarantine.kext, so here nothing set it.
  * The exec hook below does the one thing it has to: a process launchd spawned is responsible for itself, and
@@ -44,6 +51,29 @@ extern int proc_original_ppid(struct proc *p);
 extern void proc_getexecutableuuid(struct proc *p, unsigned char *uuid, unsigned long size);
 extern void proc_set_responsible_pid(struct proc *p, int pid);
 extern int memcmp(const void *, const void *, size_t);
+extern void *memcpy(void *, const void *, size_t);
+extern int copyoutstr(const void *kaddr, user_addr_t udaddr, size_t len, size_t *done);
+extern void *IOMallocData(unsigned long size);
+extern void IOFreeData(void *p, unsigned long size);
+struct ucred;
+extern struct ucred *kauth_cred_get(void);
+extern struct ucred *kauth_cred_proc_ref(struct proc *p);
+extern void kauth_cred_unref(struct ucred **cred);
+extern unsigned int kauth_cred_getuid(struct ucred *cred);
+extern int priv_check_cred(struct ucred *cred, int priv, int flags);
+struct vnode;
+struct cs_blob;
+extern struct vnode *proc_getexecutablevnode(struct proc *p); /* with an iocount: the blob stays while it is held */
+extern long long proc_getexecutableoffset(struct proc *p);
+extern int vnode_put(struct vnode *vp);
+extern struct cs_blob *csvnode_get_blob(struct vnode *vp, long long offset);
+extern const char *csblob_get_identity(struct cs_blob *blob);
+extern const char *csblob_get_teamid(struct cs_blob *blob);
+extern unsigned int csblob_get_flags(struct cs_blob *blob);
+extern int csblob_get_platform_binary(struct cs_blob *blob);
+extern int csblob_get_entitlements(struct cs_blob *blob, void **start, size_t *len);
+extern unsigned int proc_platform(struct proc *p);
+extern unsigned int proc_sdk(struct proc *p);
 
 /* the same struct mac_policy_conf as policy.c's */
 struct anx_policy_conf {
@@ -60,13 +90,20 @@ extern int mac_policy_register(struct anx_policy_conf *conf, unsigned int *handl
 
 #define QTN_SYSCALL_AUDIT_TOKEN 182
 #define TASK_AUDIT_TOKEN 15 /* mach/task_info.h: the flavor, 8 words */
+#define PRIV_GLOBAL_PROC_INFO 1002 /* sys/priv.h */
 
-/* call 182's argument, as libquarantine (27.3) passes it: seen from the calls themselves, the pid and pidversion
- * of a live process in the first two words and the caller's audit_token_t (or NULL) in the third */
+/* call 182's argument, as libquarantine (27.3) passes it and Apple's Quarantine.kext (KDK 26C60) reads it: the pid and
+ * pidversion of a live process, then where the caller wants each answer (0: not wanted). [2] is the address of the
+ * buffer's size, which gets the length written, and the buffer's */
 struct qtn_token_req {
     uint64_t pid, pidversion;
     user_addr_t token;
+    user_addr_t path[2], offset, team_id[2], signing_id[2], user_uuid;
+    user_addr_t is_platform /* u64 */, entitlements[2], hosted_path[2], persistent_id;
+    user_addr_t platform /* u32 */, sdk /* u32 */, csflags /* u64 */;
+    user_addr_t fsid, fileid, hosted_team_id[2], fileid_valid;
 };
+_Static_assert(sizeof(struct qtn_token_req) == 0xc8, "libquarantine's request");
 
 /* where struct proc keeps p_responsible_pid and p_responsible_uuid: no KPI reads them, so they are taken from the
  * setter's own stores (movl %esi,d32(%rdi); movq %rcx/%rdx,d32(%rbx)). 0 = not found, and call 182 then refuses */
@@ -115,6 +152,66 @@ static int anx_qtn_token(struct proc *p, uint32_t t[8]) {
     return task && task_info(task, TASK_AUDIT_TOKEN, t, &n) == KERN_SUCCESS ? 0 : ESRCH;
 }
 
+/* Apple's rule for who may ask: root, and a process of the same user */
+static int anx_qtn_may_ask(struct proc *q) {
+    struct ucred *me = kauth_cred_get(), *his;
+    unsigned int uid;
+    if (!priv_check_cred(me, PRIV_GLOBAL_PROC_INFO, 0)) return 1;
+    his = kauth_cred_proc_ref(q);
+    uid = kauth_cred_getuid(his);
+    kauth_cred_unref(&his);
+    return kauth_cred_getuid(me) == uid;
+}
+
+static int anx_qtn_put(uint64_t v, user_addr_t to, size_t size) { return to ? copyout(&v, to, size) : 0; }
+
+static int anx_qtn_string(const char *s, const user_addr_t to[2]) {
+    uint64_t room = 0;
+    size_t done = 0;
+    int e;
+    if (!to[0]) return 0;
+    if ((e = copyin(to[0], &room, sizeof room)) || !room) return e;
+    if (s && (e = copyoutstr(s, to[1], room, &done))) return e;
+    return anx_qtn_put(done, to[0], sizeof room);
+}
+
+/* the XML in the signature, with a NUL: IOCFUnserializeWithSize refuses XML that does not end in one. ERANGE with the
+ * size needed makes libquarantine ask again with a larger buffer, as with Apple's kext */
+static int anx_qtn_entitlements(struct cs_blob *blob, const user_addr_t to[2]) {
+    uint64_t room = 0;
+    void *start = 0;
+    size_t len = 0;
+    char *xml;
+    int e;
+    if (!to[0]) return 0;
+    if ((e = copyin(to[0], &room, sizeof room)) || !room) return e;
+    if (!blob || csblob_get_entitlements(blob, &start, &len) || !start || len <= 8) return anx_qtn_put(0, to[0], sizeof room);
+    len -= 8; /* the blob's magic and length */
+    if ((e = anx_qtn_put(len + 1, to[0], sizeof room))) return e;
+    if (len + 1 > room) return ERANGE;
+    /* copied first: nothing sleeps on a user page while it reads the signature */
+    if (!(xml = IOMallocData(len + 1))) return ENOMEM;
+    memcpy(xml, (const char *)start + 8, len);
+    xml[len] = 0;
+    e = copyout(xml, to[1], len + 1);
+    IOFreeData(xml, len + 1);
+    return e;
+}
+
+static int anx_qtn_identity(struct proc *p, const struct qtn_token_req *r) {
+    struct vnode *vp = proc_getexecutablevnode(p);
+    struct cs_blob *blob = vp ? csvnode_get_blob(vp, proc_getexecutableoffset(p)) : 0;
+    int e = anx_qtn_string(blob ? csblob_get_teamid(blob) : 0, r->team_id);
+    if (!e) e = anx_qtn_string(blob ? csblob_get_identity(blob) : 0, r->signing_id);
+    if (!e) e = anx_qtn_put(blob && csblob_get_platform_binary(blob), r->is_platform, 8);
+    if (!e) e = anx_qtn_put(proc_platform(p), r->platform, 4);
+    if (!e) e = anx_qtn_put(proc_sdk(p), r->sdk, 4);
+    if (!e) e = anx_qtn_put(blob ? csblob_get_flags(blob) : 0, r->csflags, 8);
+    if (!e) e = anx_qtn_entitlements(blob, r->entitlements);
+    if (vp) vnode_put(vp);
+    return e;
+}
+
 static int anx_qtn_syscall(struct proc *p, int call, user_addr_t arg) {
     struct qtn_token_req r;
     uint32_t t[8];
@@ -132,13 +229,15 @@ static int anx_qtn_syscall(struct proc *p, int call, user_addr_t arg) {
     /* word 7 of an audit token is the pidversion: a pid that was reused names another process */
     e = anx_qtn_token(q, t);
     if (!e && t[7] != (uint32_t)r.pidversion) e = ESRCH;
+    if (!e && !anx_qtn_may_ask(q)) e = EPERM;
     if (!e) {
         struct proc *resp = anx_qtn_responsible(q);
         e = resp ? anx_qtn_token(resp, t) : ESRCH;
+        if (!e && r.token) e = copyout(t, r.token, sizeof t);
+        if (!e) e = anx_qtn_identity(resp, &r);
         if (resp) proc_rele(resp);
     }
     proc_rele(q);
-    if (!e && r.token) e = copyout(t, r.token, sizeof t);
     return e;
 }
 
