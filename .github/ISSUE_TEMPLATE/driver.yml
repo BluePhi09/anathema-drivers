@@ -1,0 +1,23 @@
+name: A driver doesn't work
+description: Or it works, and you'd like to tell us
+body:
+  - type: input
+    id: driver
+    attributes: { label: Which driver and version }
+    validations: { required: true }
+  - type: dropdown
+    id: result
+    attributes:
+      label: What happened
+      options: [It works, It works partly, It does nothing, The PC didn't start with it]
+    validations: { required: true }
+  - type: textarea
+    id: more
+    attributes:
+      label: Tell us more
+      description: What you did, and what you saw. A photo of the screen helps if the PC stopped.
+  - type: textarea
+    id: pc
+    attributes:
+      label: Your PC
+      description: In the Anathema app, open Help and copy the details. They hold no names, serial numbers or passwords.
