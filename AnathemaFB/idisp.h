@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+// The interface is Anathema's own; idisp.cpp behind it is ported from Linux's i915 (MIT, Intel Corporation), notice there.
+//
+// idisp: Intel display output as portable code: finds the output the firmware lit, reads its EDID, computes and sets
+// modes (PLL, DDI, DisplayPort training, watermarks), turns the output off and on, and handles vblank and hot plug
+// interrupts. No IOKit and no OS calls: the kext (hw_intel.cpp), the host tests (idisp_test.cpp) and the Linux vfio
+// harness (harness/) give it register access and a delay through IDIO. It knows nothing of a 3D driver: whoever owns
+// the GGTT maps the pages of a surface and hands over its graphics address, and learns about vblanks from idIrq().
+//
+// Haswell is complete. Gen9 (Skylake .. Comet Lake) has only its tables and PLL maths here (idisp_gen9.h), NOT TESTED
+// on hardware, and idCanSetModes() is false for it, so it keeps the firmware's timing.
+#pragma once
+#include "fbmode.h"
+
+enum IDGen { kIDHaswell = 0, kIDGen9 };
+enum IDLink { kIDHDMI = 0, kIDDVI = 1, kIDDP = 2, kIDMST = 3, kIDFDI = 4 };   // TRANS_DDI_FUNC_CTL's mode field
+
+struct IDIO {
+	void *ctx;
+	uint32_t (*rd)(void *ctx, uint32_t reg);
+	void (*wr)(void *ctx, uint32_t reg, uint32_t val);
+	void (*delay)(void *ctx, uint32_t us);
+	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+};
+
+// what the monitor says about itself (EDID, for DisplayPort also DPCD)
+struct IDSink {
+	uint8_t  edid[256];
+	uint32_t edidLen;
+	bool     hdmi;             // has an HDMI vendor block: AVI infoframes and up to maxTMDS
+	bool     fullRangeSel;     // takes the quantization range from the AVI infoframe
+	uint32_t maxTMDSkHz;       // 165 MHz unless the monitor (and the adapter) says more
+	bool     otherPin;         // the EDID answered on another port's DDC pins: maybe another monitor's
+	uint8_t  dpcd[16];         // DisplayPort receiver capabilities, dpcd[0] = 0: none read
+};
+
+// a surface to scan out: XRGB8888, linear, in the GGTT
+struct IDSurface { uint32_t ggtt, stride; };
+
+// everything a mode set writes. Computed for a mode, or read back from what the firmware programmed, so that going
+// back to the firmware's mode is the same code with other numbers.
+struct IDState {
+	uint32_t pclkKHz;                 // as the PLL really makes it
+	uint32_t pll;                     // WRPLL_CTL value (HDMI, DVI)
+	uint32_t clkSel;                  // PORT_CLK_SEL value
+	uint32_t htotal, hblank, hsync, vtotal, vblank, vsync, pipesrc, mult;
+	uint32_t funcCtl;                 // TRANS_DDI_FUNC_CTL
+	uint32_t conf;                    // TRANSCONF without the enable bits
+	uint32_t dataM, dataN, linkM, linkN, msa;
+	uint32_t bufCtl, dpTpCtl;
+	uint32_t trans[20];               // DDI_BUF_TRANS of the port
+	uint32_t rateKHz, lanes;          // DisplayPort link: symbol clock, lane count
+	bool     enhanced;
+	uint32_t pfCtl, pfPos, pfSize;
+	uint32_t planeCtl, planeStride, planeSurf, planeLinOff, planeOff;
+	uint32_t wmPipe, wmLP[3], wmSpr[3], linetime;
+	uint32_t dipCtl, avi[8];
+};
+
+struct IDisp {
+	IDIO io;
+	IDGen gen;
+	bool ultULX;                      // Haswell ULT/ULX: other PLL references, lower limits: not proven, not set
+	int pipe, trans, ddi, link;       // the output found: pipe 0..2, transcoder 0..2 or 3 (eDP), port 0..4 (A..E)
+	int wrpll;                        // the WRPLL this output uses, 0 or 1
+	uint32_t cdclkKHz;
+	uint16_t memLat[5];               // memory latency per watermark level, 0.1 us
+	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
+	int pipes;                        // how many were running at the start
+	FBMode fwMode;
+	IDState fw;                       // as the firmware left it
+	IDState cur;                      // running now
+	IDSink sink;
+	bool on;
+	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
+	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
+	bool cold;                        // nothing was running: no firmware mode to go back to
+	bool cursor;                      // watermarks cover a 64 pixel cursor
+	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
+	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off
+	void *gtCtx;
+};
+
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4 };
+
+// ---- pure maths (unit tested against i915's values)
+struct IDPll { uint32_t ctl, kHz; };
+bool idHswWrpll(uint32_t clockHz, IDPll *out);
+struct IDWm { uint32_t pipe, lp[3]; };
+void idHswWatermarks(uint32_t pclkKHz, uint32_t htotal, uint32_t width, const uint16_t lat[5], bool cursor, IDWm *out);
+void idHswLatencies(uint32_t sskpdLo, uint32_t sskpdHi, uint16_t lat[5]);
+struct IDDpLink { uint32_t rateKHz, lanes; };
+bool idDpPick(uint32_t pclkKHz, uint32_t maxRateKHz, uint32_t maxLanes, uint32_t skip, IDDpLink *out);
+void idDpMN(uint32_t pclkKHz, const IDDpLink &l, uint32_t *dataM, uint32_t *dataN, uint32_t *linkM, uint32_t *linkN);
+void idAviInfoframe(const FBMode &m, uint8_t vic, bool fullRangeSel, uint32_t dw[8]);
+
+// ---- EDID (idisp_edid.cpp)
+uint32_t idEdidModes(const uint8_t *e, uint32_t len, FBMode *out, uint32_t max);   // every progressive mode, preferred first
+void idEdidSink(IDSink *s);
+uint8_t idVic(const FBMode &m);                                                    // CTA-861 code, 0: none
+
+// ---- the output
+bool idProbe(IDisp *d);                    // finds the running output, reads its state back; writes nothing
+bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough): turns off what is half
+                                           // on, finds a port with a monitor and reads it; no mode is set yet
+void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
+bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
+bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT,
+                                           // two pipes running, no certain EDID)
+bool idModeOK(const IDisp *d, const FBMode &m);
+bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &s, IDState *out);
+bool idSetMode(IDisp *d, IDState *s);      // false: the output didn't run and the firmware's mode is back
+bool idRestoreFirmware(IDisp *d);
+bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
+bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
+bool idConnected(IDisp *d);
+bool idClockOn(IDisp *d);                  // the running output's clock is on. Without it a read of a pipe's register may never
+                                           // return: ask before touching one
+void idIrqEnable(IDisp *d, bool vblank, bool hotplug);
+void idIrqDisable(IDisp *d);
+void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off
+uint32_t idIrq(IDisp *d);                  // acknowledges, returns kIDEv*; 0: not ours

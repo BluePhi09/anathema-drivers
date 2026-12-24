@@ -35,6 +35,10 @@ int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, int)
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { *out = mk_now_ns() + (uint64_t)n * scale; }
 void IOSleep(unsigned ms) { usleep(ms * 1000 / speed); }
 void IOMemoryDescriptor::free() { ::free(bytes); this->~IOMemoryDescriptor(); ::free(this); }
+IOMemoryMap *IOMemoryDescriptor::createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t off, uint64_t) { IOMemoryMap *m = OSTypeAlloc(IOMemoryMap); m->at = bytes + off; return m; }
+void IOMemoryMap::free() { OSObject::free(); }
+bool IOMemoryDescriptor::wireUser(int) { return true; }
+void IOMemoryDescriptor::unwireUser() {}
 bool sfr_snapshot(uint32_t, uint64_t, uint64_t, SfrSnapshot *out) { out->n = 0; return false; }
 IOReturn sfr_wait(const SfrSnapshot *, uint64_t) { return kIOReturnSuccess; }
 uint32_t sfr_penalize(const SfrSnapshot *, uint64_t) { return 0; }

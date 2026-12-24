@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""package.py licences BUILD MESA RUST DIR   which licences the files have that the driver was compiled from (ninja's own record of what the
+"""package.py licences BUILD MESA RUST DIR [LIBRARY]   which licences the files have that the driver was compiled from (ninja's own record of what the
                                           compilers read), and their texts into DIR. Ends with an error at a file whose licence is not
-                                          known here, or that is GPL only.
-package.py files PKG                      the installed files as JSON, for an updater: path, sha256, size, mode, owner, cdhash
+                                          known here, or that is GPL only. RUST -: no Rust in it. LIBRARY: another driver of Mesa than NVK
+package.py files PKG [COMPONENT]                      the installed files as JSON, for an updater: path, sha256, size, mode, owner, cdhash
 
 SPDX-License-Identifier: MIT"""
 import hashlib, json, os, re, shutil, struct, subprocess, sys
@@ -15,6 +15,7 @@ TEXTS = [
     ('BSL-1.0', r'Boost Software License'),
     ('BSD-3-Clause', r'Redistribution and use in source and binary forms(.|\n)*(Neither the name|names? of)'),
     ('BSD-2-Clause', r'Redistribution and use in source and binary forms'),
+    ('HPND-sell-variant', r'Permission to use, copy, modify, distribute, and sell this software and its documentation for any purpose is hereby granted without fee'),
     ('SGI-B-2.0', r'SGI Free Software (B License|License B),? Version 2\.0'),
     ('public domain', r'[Pp]ublic domain|No copyright claimed on this file'),
 ]
@@ -36,8 +37,18 @@ for d, names in {
     'src/nouveau/winsys': 'nouveau_bo.h nouveau_context.h nouveau_device.c nouveau_device.h nouveau_private.h',
     'src/util': '00-mesa-defaults.conf shader_stats.xml format/u_format.yaml format/u_format_etc.c',
     'src/vulkan': 'runtime/vk_graphics_state.c util/vk_extensions.py',
+    # hasvk, Mesa 6ba18df: lists of chips, registers and counters, and one small file of Intel's
+    'include/pci_ids': 'crocus_pci_ids.h i915_pci_ids.h iris_pci_ids.h',
+    'src/intel/common': 'intel_debug_identifier.c intel_debug_identifier.h',
+    'src/intel/compiler/gen': 'pre_xe.json xe.json',
+    'src/intel/dev': 'mesa_defs.json',
+    'src/intel/genxml': ' '.join(f'{g}.xml' for g in 'gen40 gen45 gen50 gen60 gen70 gen75 gen80 gen90 gen110 gen120 gen125 gen125_rt xe2 xe2_rt xe3 xe3_rt xe3p xe3p_rt'.split()),
+    'src/intel/perf': ' '.join(f'oa-{g}.xml' for g in ('acmgt1 acmgt2 acmgt3 adl arlgt1 arlgt2 bdw bmg bxt cflgt2 cflgt3 chv dg1 ehl glk hsw icl kblgt2 kblgt3 lnl mtlgt2 mtlgt3 ptl rkl '
+                                                       'sklgt2 sklgt3 sklgt4 tglgt1 tglgt2').split()),
+    'src/intel/vulkan_hasvk': '00-hasvk-defaults.conf',
 }.items():
     BY_HAND.update({f'{d}/{n}': MESA for n in names.split()})
+BY_HAND['src/intel/isl/isl_format_layout.csv'] = 'MIT'  # the whole text is there, with other line ends
 
 
 def licence(path):
@@ -55,9 +66,8 @@ def fine(spdx):
     return any(a.strip(' ()') in FINE for a in re.split(r'\bOR\b|/', spdx)) if ' AND ' not in spdx else all(fine(x) for x in spdx.split(' AND '))
 
 
-def licences(build, mesa, rust, out):
+def licences(build, mesa, rust, out, target='src/nouveau/vulkan/libvulkan_nouveau.dylib'):
     build, mesa = os.path.realpath(build), os.path.realpath(mesa)
-    target = 'src/nouveau/vulkan/libvulkan_nouveau.dylib'
     ninja = lambda *a: subprocess.run(['ninja', '-C', build, *a], check=True, capture_output=True, text=True).stdout.splitlines()
     inputs = {l.strip() for l in ninja('-t', 'inputs', target)}
     read, use = set(inputs), False
@@ -81,6 +91,10 @@ def licences(build, mesa, rust, out):
             m = re.search(r'/\*(?:(?!\*/).)*Redistribution(?:(?!\*/).)*\*/', open(p, encoding='utf-8').read(), re.S)
             with open(os.path.join(out, f'mesa-{os.path.basename(p)}.txt'), 'w') as f:
                 f.write(m.group(0) + '\n')
+        if l == 'HPND-sell-variant':
+            m = re.search(r'/\*(?:(?!\*/).)*Permission to use, copy(?:(?!\*/).)*\*/', open(p, encoding='utf-8').read(), re.S)
+            with open(os.path.join(out, f'mesa-{os.path.basename(p)}.txt'), 'w') as f:
+                f.write(m.group(0) + '\n')
         if not l or not fine(l):
             bad.append(f'{r}: {l}')
     for c in sorted(crates):
@@ -99,7 +113,7 @@ def licences(build, mesa, rust, out):
         f.write(open(os.path.join(mesa, 'docs/license.rst'), 'rb').read())
     for n in ('MIT', 'Apache-2.0', 'BSL-1.0', 'SGI-B-2.0'):
         shutil.copyfile(os.path.join(mesa, 'licenses', n), os.path.join(out, f'mesa-{n}'))
-    for n in ('COPYRIGHT', 'LICENSE-MIT', 'LICENSE-APACHE'):
+    for n in ('COPYRIGHT', 'LICENSE-MIT', 'LICENSE-APACHE') if rust != '-' else ():
         shutil.copyfile(os.path.join(rust, n), os.path.join(out, f'rust-{n}'))
     if bad:
         sys.exit('not known, or not allowed:\n  ' + '\n  '.join(bad))
@@ -123,13 +137,13 @@ def cdhash(b):
     sys.exit('a Mach-O file without a signature')
 
 
-def files(pkg):
+def files(pkg, component='nvk'):
     out = []
     for d, _, fs in os.walk(pkg):
         for f in fs:
             p = os.path.join(d, f)
             b = open(p, 'rb').read()
-            e = {'path': '/' + os.path.relpath(p, pkg), 'sha256': hashlib.sha256(b).hexdigest(), 'size': len(b), 'mode': f'{os.stat(p).st_mode & 0o7777:o}', 'owner': '0:0', 'component': 'nvk'}
+            e = {'path': '/' + os.path.relpath(p, pkg), 'sha256': hashlib.sha256(b).hexdigest(), 'size': len(b), 'mode': f'{os.stat(p).st_mode & 0o7777:o}', 'owner': '0:0', 'component': component}
             if (c := cdhash(b)):
                 e['cdhash'] = c
             out.append(e)
@@ -137,9 +151,9 @@ def files(pkg):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['licences'] and len(sys.argv) == 6:
+    if sys.argv[1:2] == ['licences'] and len(sys.argv) in (6, 7):
         licences(*sys.argv[2:])
-    elif sys.argv[1:2] == ['files'] and len(sys.argv) == 3:
-        files(sys.argv[2])
+    elif sys.argv[1:2] == ['files'] and len(sys.argv) in (3, 4):
+        files(*sys.argv[2:])
     else:
         sys.exit(__doc__)

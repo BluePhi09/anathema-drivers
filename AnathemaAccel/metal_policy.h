@@ -20,6 +20,9 @@
 // on the PCI device of a card whose framebuffer shows the pipes' pictures: the pipes are on by default too (NVClean)
 #define kAnaPipesKey "AnathemaPipes"
 
+// on the PCI device of an Intel GPU whose engine runs (AnathemaHSW): an accelerator with display pipes may be tried there
+#define kAnaIntelKey "AnathemaIntelGPU"
+
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on
 	kAnaMetalArg,      // anametal other than 0 on a device that can take it: on
@@ -64,6 +67,9 @@ static inline AnaAppsNamer anaAppsNamer(bool hasArg, uint32_t cardsWithMetal, bo
 // found "no display pipes", WindowServer got a Metal device all the same, drew half by the card and half in software, and aborted after 25 s
 // without a picture (RTX 3070, 2026-12-24). std VGA and virtio-gpu always get an AnathemaGA (its personalities); other cards when their
 // framebuffer names it (IOAccelTypes, set by NVClean before it is published).
+// An Intel GPU's framebuffer names it only once AnathemaHSW has read on the disk how the last start went, long after it was published. Until
+// then "AnathemaIntelWait" is true on the device (shared/intel_desk.h), and it is there before the framebuffer. A yes sets kAnaIntelKey,
+// before the wait is over: AnathemaGA matches that and decides. A no sets nothing, and AnathemaGA never comes.
 // decided: AnathemaGA's start on this card is over, whatever came of it. When it never says so, nothing of ours appears there: software for all.
 static inline bool anaAcceleratorNamed(const char *types)       // "IOService:/.../display@0/AnathemaGA"
 {
@@ -71,9 +77,9 @@ static inline bool anaAcceleratorNamed(const char *types)       // "IOService:/.
 	const size_t n = types ? strlen(types) : 0, m = sizeof end - 1;
 	return n >= m && !strcmp(types + n - m, end);
 }
-static inline bool anaAcceleratorToCome(uint32_t pciID, bool named, bool decided)
+static inline bool anaAcceleratorToCome(uint32_t pciID, bool named, bool decided, bool intelWaits, bool intelKey)
 {
-	return !decided && (named || pciID == 0x11111234 || pciID == 0x10501af4);
+	return !decided && (named || intelWaits || intelKey || pciID == 0x11111234 || pciID == 0x10501af4);
 }
 // a PC without any display has nobody to say so: the service without one is named when no display has come by then
 #define kAnaAppsNoDisplaySeconds 30

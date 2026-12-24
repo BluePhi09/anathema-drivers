@@ -4,12 +4,23 @@
 #include <IOKit/IOLocks.h>
 #include "gpulimit.h"
 #include "../mk.h"
+#ifdef AGPU_USER_QUARTERS             // so many quarters of the total for one user's programs together; undefined: no limit for a user
+#include <sys/kauth.h>
+#ifdef AGPU_USER_ID                  // the driver's own rule for whose program it is; else the real user
+uint32_t AGPU_USER_ID(kauth_cred_t);
+#else
+#define AGPU_USER_ID kauth_cred_getruid
+#endif
+#endif
 
 struct GAccount {
     GAccount *next;
     task_t task;            // referenced: no other program gets its address while the account is there
     bool windowServer;
     uint64_t used[GL_KINDS];
+#ifdef AGPU_USER_QUARTERS
+    uint32_t uid;           // the real user: who started a set-uid program answers for it
+#endif
 };
 
 static IOLock *gl;
@@ -41,8 +52,8 @@ uint64_t glimit_used(GLimit what) { IOLockLock(gl); uint64_t n = used[what]; IOL
 // used may be over a limit that was lowered since
 static bool room(uint64_t have, uint64_t limit, uint64_t n) { return !n || (have <= limit && n <= limit - have); }
 
-static const char *const kWhat[GL_KINDS] = { "system memory", "video memory", "channels", "connections" };
-static const char *const kArg[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
+static const char *const kWhat[GL_KINDS] = { "system memory", "video memory", "channels", "connections", "waits", "imports" };
+static const char *const kArg[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn", "nvc_lim_hook", "nvc_lim_import" };
 
 // a refusal in the log, the first 16 times a boot: which limit, what was asked, what is in use, the boot argument for it
 static void tellRefused(GAccount *a, GLimit what, uint64_t n, bool program)
@@ -61,6 +72,12 @@ static bool takeLocked(GAccount *a, GLimit what, uint64_t n)
 {
     const bool program = !room(a->used[what], perProgram[what], n);
     if (program || !room(used[what], inTotal[what], n) || (!a->windowServer && !room(usedByOthers[what], forOthers[what], n))) { tellRefused(a, what, n, program); return false; }
+#ifdef AGPU_USER_QUARTERS
+    // Two programs of one user could take all there is and leave WindowServer, another user, none
+    uint64_t users = 0;
+    for (GAccount *x = accounts; x; x = x->next) if (x->uid == a->uid) users += x->used[what];
+    if (!room(users, inTotal[what] / 4 * AGPU_USER_QUARTERS, n)) { tellRefused(a, what, n, false); return false; }
+#endif
     a->used[what] += n;
     used[what] += n;
     if (!a->windowServer) usedByOthers[what] += n;
@@ -88,6 +105,9 @@ GAccount *glimit_open(task_t task, bool windowServer)
     GAccount *fresh = (GAccount *)IOMallocZero(sizeof(GAccount)), *a, *gone = nullptr;
     if (!fresh) return nullptr;
     fresh->task = task;
+#ifdef AGPU_USER_QUARTERS
+    fresh->uid = AGPU_USER_ID(kauth_cred_get());      // the opening program calls
+#endif
     fresh->windowServer = windowServer;
     if (task) task_reference(task);
     IOLockLock(gl);

@@ -166,6 +166,8 @@ fences), VRAM_MAP (1.2, bit 19: this connection may map video memory for the CPU
 - **Waits inside EXEC**: NVK's submit thread only passes waits whose fences exist already. The kernel resolves them
   before writing the GPFIFO entries: version 1.0 sleeps on the CPU; later, waits on this device's own channels become
   GPU semaphore acquires, invisibly to user space.
+  An object that came from another program, or hears from one through a transfer, holds the call for a second at most if no submitted work has promised
+  the point, for ten else; then the point counts as reached. The same for an asynchronous VM_BIND. A program's own objects hold it as long as it takes.
 
 ## 6. Sync objects
 

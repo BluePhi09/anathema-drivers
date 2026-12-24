@@ -2,7 +2,9 @@
 // Three backends: Intel Gen7.5 (Haswell) and Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) in hw_intel.cpp,
 // QEMU's stdvga (Bochs DISPI) in hw_bochs.cpp, which exists so the framework can be exercised in a VM, and
 // virtio-gpu in hw_virtio.cpp (VMs: mode changes, later display-change events and more displays).
-// Written from Intel's public PRMs, QEMU's documented stdvga interface and the VIRTIO 1.2 specification. No GPL code.
+// Written from Intel's public PRMs, QEMU's documented stdvga interface and the VIRTIO 1.2 specification, except idisp (the
+// Intel mode sets), which is ported from MIT-licensed files of Linux's i915 driver as OpenBSD carries them: notice in
+// idisp.cpp, list in THIRD_PARTY.md. No GPL code.
 #pragma once
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -13,23 +15,8 @@
 
 enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
 
-// a display mode: the timing the link runs at, plus the source size scanned out of memory. For a scaled mode
-// (src smaller than active) the pipe's panel fitter / scaler stretches the source to the native timing.
-struct FBMode {
-	uint32_t srcW, srcH;           // framebuffer size
-	uint32_t pclkKHz;              // pixel clock of the timing
-	uint16_t hActive, hBlank, hSyncOff, hSyncW;
-	uint16_t vActive, vBlank, vSyncOff, vSyncW;
-	uint8_t  hSyncPos, vSyncPos;   // sync polarity, 1 = positive
-	uint8_t  scaled;               // 1: src != active, needs the pipe scaler
-	uint8_t  preferred;            // 1: EDID preferred / boot mode
-	uint32_t refreshMilliHz() const {
-		uint64_t t = (uint64_t)(hActive + hBlank) * (vActive + vBlank);
-		return t ? (uint32_t)((uint64_t)pclkKHz * 1000000ULL / t) : 60000;
-	}
-};
+#include "fbmode.h"
 
-#define FB_MAX_MODES 40
 #define FB_CURSOR_DIM 64
 
 struct FBHW {
@@ -76,12 +63,14 @@ struct FBHW {
 	bool curVisible;
 
 	uint32_t flags;                // anfb boot-arg bits
+	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
-enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16 };
+enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
+       kANFBModes = 32 };              // Haswell: real mode sets (idisp); without it the firmware's timing stays
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -138,6 +127,24 @@ bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
 void intelStop(FBHW *h);
+void intelFree(FBHW *h);
+bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
+bool intelPower(FBHW *h, bool on);
+void intelIrqEnable(FBHW *h, bool on);
+uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
+void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
+int intelReplug(FBHW *h);
+// the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)
+struct AnaScanoutFrame;
+IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retained; null: no pipe here
+IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f);
+bool intelFlipDone(FBHW *h, uint64_t seq);
+uint64_t intelFlipFrames(FBHW *h);                                 // shown since the start
+bool intelFlipAsked(FBHW *h, bool forget);                         // for the pipe's memory, since the last forget
+bool intelMark(FBHW *h, uint32_t sid, uint64_t seq, bool start);    // the 3D side draws into a surface (AnaBusyMarks.h). false: no room
+bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
+void intelMarksReset(FBHW *h);                                     // another WindowServer
+void intelFlipHome(FBHW *h, bool program);                         // software's screen again
 
 // shared helpers (AnathemaFB.cpp)
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len);

@@ -14,6 +14,8 @@ enum GLimit {
     GL_VIDEO,       // bytes, as RM hands them out: buffers and page tables
     GL_CHANNELS,
     GL_CLIENTS,     // connections
+    GL_HOOKS,       // points of sync objects that threads wait for. A signal of the object walks through them under a lock that everybody needs
+    GL_IMPORTS,     // buffers over a program's own memory (BO_FROM_USER). Each can be over the same page, and xnu panics at 65536 wirings of one
     GL_KINDS
 };
 

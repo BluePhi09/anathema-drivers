@@ -30,7 +30,20 @@
 #ifndef GPUCLIENT
 #define GPUCLIENT "../../src/kext/gpuclient.cpp"
 #endif
+#include "../../src/accel.h"
+#include "../../src/kext/gpusync.h"
+static bool deviceStuck, &stuck = deviceStuck;                // could not be stopped: may still use memory
+static bool noBind;                     // no memory for the next binds of a sync object to work
+static int keepPages(void) { return deviceStuck || nvc_accel_keep_pages(); }
+static int deviceReady(void) { return !deviceStuck && nvc_accel_ready(); }
+static bool bindSync(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq) { return !noBind && gsync_bind(s, point, c, seq); }
+#define nvc_accel_keep_pages keepPages
+#define nvc_accel_ready deviceReady
+#define gsync_bind bindSync
 #include GPUCLIENT
+#undef nvc_accel_keep_pages
+#undef nvc_accel_ready
+#undef gsync_bind
 #ifdef NVCLEAN_GPULIMIT_H
 #define LIMITS 1
 #else
@@ -155,20 +168,108 @@ int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int)
 void IOSleep(unsigned ms) { usleep(ms * 20); }       // only bounded polls use it: 50 times as fast here
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *d) { *d = now() + (uint64_t)n * scale; }
 
-IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t)
+IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t t)
 {
     IOMemoryDescriptor *d = OSTypeAlloc(IOMemoryDescriptor);
     d->phys = phys; d->length = n;
+    if (t) d->range = (uint8_t *)phys;
     allocs++;
     return d;
 }
+static IOMemoryMap *kernelMap;
+// The kernel's side of a program's own memory: only what the program may write itself can be wired for writing, and what is
+// wired stays when the program unmaps it. (mremap of size 0 makes a second view of shared memory.)
+static std::atomic<long> wired{0}, kernelMaps{0};
+static uint8_t *lastWired;
+// Physical pages: the kernel's view's addresses, but with onePages set the next memory is so many pages, mapped again and again. xnu
+// counts how often a page is wired in 16 bits, and a panic is what follows the last one.
+static std::atomic<uint64_t> onePages{0};
+static std::atomic<long> pageWires{0}, pageWiresPeak{0};
+static int unowned;                     // wired without a reference on the memory: once the program unmaps it, the kernel's one thread for such memory waits
+static bool byDriver;                      // the next memory is what a driver shows by its physical address
+static void (*meanwhile)(void);         // what another thread of the program does between the check and prepare()
+static bool region(uint64_t at, uint64_t *to, bool *writable, bool *file)
+{
+    char line[512], perm[8], path[256];
+    uint64_t from = 0;
+    bool found = false;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (!found && fgets(line, sizeof line, f)) {
+        path[0] = 0;
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &from, to, perm, path) >= 3 && from <= at && at < *to) {
+            found = true; *writable = perm[0] == 'r' && perm[1] == 'w'; *file = path[0] == '/' && strcmp(path, "/dev/zero");     // that is shared memory without a file
+        }
+    }
+    fclose(f);
+    return found;
+}
+static uint8_t *viewOf(uint8_t *p, uint64_t n)        // nullptr if not all of it is there
+{
+    bool w, f;
+    for (uint64_t at = (uint64_t)p, to = 0; at < (uint64_t)p + n; at = to) if (!region(at, &to, &w, &f)) return nullptr;
+    void *v = mremap(p, 0, n, MREMAP_MAYMOVE);
+    return v == MAP_FAILED ? nullptr : (uint8_t *)v;
+}
+IOMemoryDescriptor *IOMemoryDescriptor::withAddressRanges(IOAddressRange *r, uint32_t n, IOOptionBits how, task_t t)
+{
+    CHECK(n == 1 && t);
+    uint8_t *view = how & kIOMemoryPersistent ? viewOf((uint8_t *)r->address, r->length) : nullptr;
+    if (how & kIOMemoryPersistent && !view) return nullptr;
+    IOMemoryDescriptor *d = withAddressRange(r->address, r->length, how, t);
+    d->held = view;
+    return d;
+}
+bool IOMemoryDescriptor::wireUser(int how)
+{
+    uint64_t at = (uint64_t)(held ? held : range), end = at + length, to = 0;
+    bool w = false, file;
+    CHECK(how == kIODirectionInOut);
+    if (void (*fn)(void) = meanwhile) { meanwhile = nullptr; fn(); }
+    for (; at < end; at = to) if (!region(at, &to, &w, &file) || !w) return false;
+    bytes = viewOf(held ? held : range, length);
+    CHECK(bytes);
+    if (!held) unowned++;
+    if ((repeat = onePages)) {
+        const long now = pageWires += (long)(length / 4096 / repeat);
+        for (long was = pageWiresPeak; now > was && !pageWiresPeak.compare_exchange_weak(was, now); ) ;
+        CHECK(now < 65536);         // panic: vm_page_wire: wire count overflow
+        usleep(2000);
+    }
+    lastWired = bytes;
+    wired += (long)length;
+    return true;
+}
+void IOMemoryDescriptor::unwireUser() { if (repeat) pageWires -= (long)(length / 4096 / repeat); munmap(bytes, length); bytes = nullptr; wired -= (long)length; }
+IOMemoryMap *IOMemoryDescriptor::createMappingInTask(task_t t, uint64_t, IOOptionBits how, uint64_t, uint64_t)
+{
+    CHECK(t == kernel_task && how == (kIOMapAnywhere | kIOMapReadOnly));
+    uint8_t *view = viewOf(held ? held : range, length);
+    if (!view) return nullptr;
+    IOMemoryMap *m = OSTypeAlloc(IOMemoryMap);
+    m->at = view; m->length = length; allocs++;
+    kernelMaps++; kernelMap = m;
+    return m;
+}
+void IOMemoryMap::free() { munmap(at, length); allocs--; kernelMaps--; kernelMap = nullptr; OSObject::free(); }
+extern "C" { vm_map_t kernel_map = (vm_map_t)7; }
+extern "C" kern_return_t mach_vm_region(vm_map_t map, mach_vm_address_t *at, mach_vm_size_t *size, vm_region_flavor_t, vm_region_info_t info, mach_msg_type_number_t *, mach_port_t *)
+{
+    auto *x = (vm_region_extended_info_data_t *)info;
+    uint64_t to = 0; bool w, file = false;
+    // the kernel's mapping it must be: what the program has at its addresses can change
+    CHECK(map == kernel_map && kernelMap && *at >= kernelMap->getAddress() && *at < kernelMap->getAddress() + kernelMap->length);
+    if (!region(*at, &to, &w, &file)) return 1;
+    *size = to - *at; x->external_pager = file; x->share_mode = byDriver ? SM_EMPTY : SM_COW;
+    return 0;
+}
+task_t current_task(void) { return program; }
 IOMemoryDescriptor *IOMemoryDescriptor::forUser(const void *p, uint64_t n)
 {
     IOMemoryDescriptor *d = withAddressRange(0, n, 0, TASK_NULL);
     d->bytes = (uint8_t *)p;
     return d;
 }
-void IOMemoryDescriptor::free() { CHECK(!prepared); allocs--; OSObject::free(); }
+void IOMemoryDescriptor::free() { CHECK(!prepared); if (held) munmap(held, length); allocs--; OSObject::free(); }
 static bool plainPages;                 // for very many buffers, whose pages no program looks at: no file for each
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithPhysicalMask(task_t, IOOptionBits, uint64_t n, uint64_t)
 {
@@ -1072,6 +1173,57 @@ static void execAndFree(int)
     CHECK(rc == (uint32_t)kIOReturnNoDevice);
     CHECK(!chanEnd((uint64_t)next) && !IOServiceClose(C));
 }
+static uint32_t refusedWith;
+static uint64_t newBo(uint32_t domain, uint64_t size);
+static bool settles(uint64_t want, GLimit k);
+// EXEC that names another program's object which nobody will ever signal: held for a second, not for ever
+static void foreignWait(int)
+{
+    uint32_t h = 0;
+    uint64_t in = 0, o = 0;
+    int32_t ch = 0;
+    agpu_token tok = {};
+    program = (task_t)3; unsigned other = openVm();
+    CHECK(!syncNew(&h)); in = h;
+    CHECK(!call(AGPU_SYNC_EXPORT, &in, 1, nullptr, 0, nullptr, 0, &tok, sizeof tok));
+    program = (task_t)2; unsigned mine = openVm();
+    CHECK(!call(AGPU_SYNC_IMPORT, nullptr, 0, &tok, sizeof tok, &o, 1) && !chanNew(&ch));
+    agpu_sync w = { AGPU_SYNC_TIMELINE, (uint32_t)o, 7 };
+    const uint64_t t0 = now();
+    CHECK(!execN((uint32_t)ch, nullptr, 0, &w, 1, nullptr, 0));
+    const uint64_t ms = (now() - t0) / 1000000;
+    CHECK(ms >= 990 && ms < 3000);
+    CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(mine)); C = other; CHECK(!IOServiceClose(other));
+}
+// no memory to remember what a job's end has to signal: it is signalled all the same
+static void noMemoryToBind(int)
+{
+    uint32_t h = 0;
+    int32_t ch = 0;
+    openVm();
+    CHECK(!syncNew(&h) && !chanNew(&ch));
+    agpu_sync s = { AGPU_SYNC_TIMELINE, h, 3 };
+    noBind = true;
+    CHECK(!execN((uint32_t)ch, nullptr, 0, nullptr, 0, &s, 1));
+    noBind = false;
+    agpu_sync_point p = { h, 0, 3 };
+    CHECK(!waitPoints(&p, 1, 2000000000ull));
+    CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(C));
+}
+// a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
+static void stuckDevice(int)
+{
+    openVm();
+    const uint64_t before = glimit_used(GL_SYSTEM), h = newBo(AGPU_BO_DOMAIN_GART, 1 << 20), k = newBo(AGPU_BO_DOMAIN_GART, 1 << 20);
+    CHECK(h && k && !boEnd(k) && settles(glimit_used(GL_SYSTEM), GL_SYSTEM));
+    const uint64_t with = glimit_used(GL_SYSTEM);
+    deviceStuck = true;
+    CHECK(with >= before + (1 << 20) && !boEnd(h) && glimit_used(GL_SYSTEM) + 8192 >= with);
+    for (int i = 0; i < 100; i++) CHECK(!newBo(AGPU_BO_DOMAIN_GART, 1 << 20) && refusedWith == (uint32_t)kIOReturnNotReady);
+    CHECK(glimit_used(GL_SYSTEM) + 8192 >= with);
+    fflush(stdout);
+    _exit(fails ? 1 : 0);                                   // what is kept is kept: nothing to look for afterwards
+}
 // a wait of a second that times out with work still out reports every channel (nvc_clientlog): while they are being freed
 static void *waitOut(void *h) { agpu_sync_point p = { (uint32_t)(uintptr_t)h, 0, 9 }; CHECK(waitPoints(&p, 1, 1000000000ull) == (uint32_t)kIOReturnTimeout); return nullptr; }
 static void dumpAndFree(int)
@@ -1516,6 +1668,145 @@ static void limitArgs(int)
     CHECK(!IOServiceClose(a));
 }
 
+// ---- a program's own memory (AnathemaHSW): USERMEM=1 -------------------------------------------------------------------------
+#ifdef AGPU_USER_MEMORY
+static bool device;                     // the next pages are a device's
+bool agpu_is_ram(uint64_t) { return !device; }
+static uint32_t import(const void *p, uint64_t size, agpu_bo_info *i)
+{
+    agpu_bo_from_user u = { (uint64_t)p, size };
+    memset(i, 0, sizeof *i);
+    size_t l = sizeof *i;
+    return call(AGPU_BO_FROM_USER, nullptr, 0, &u, sizeof u, nullptr, 0, i, l);
+}
+static uint8_t *pages(uint64_t size, int prot = PROT_READ | PROT_WRITE) { void *p = mmap(nullptr, size, prot, MAP_SHARED | MAP_ANONYMOUS, -1, 0); CHECK(p != MAP_FAILED); return (uint8_t *)p; }
+static void userMemory(int)
+{
+    const uint64_t at = 0x60000000, size = 1 << 20;
+    agpu_bo_info i;
+    bootArgs[0] = { "nvc_lim_sys", 8 };         // MiB
+    openVm();
+    const long none = allocs;
+    uint8_t *p = pages(2 * size), *ro = pages(size, PROT_READ);
+    CHECK(!munmap(p + size, size));             // nothing after it
+    CHECK(import(p + 1, 4096, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, 4095, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, 0, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, AGPU_USER_MEMORY + 4096, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import((void *)~4095ull, 8192, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(ro, size, &i) == (uint32_t)kIOReturnNotPermitted);             // what it may only read
+    CHECK(import(p, size + 4096, &i) == (uint32_t)kIOReturnNotPermitted);       // past its end
+    device = true; CHECK(import(p, size, &i) == (uint32_t)kIOReturnBadArgument); device = false;
+    program = (task_t)3; CHECK(import(p, size, &i) == (uint32_t)kIOReturnNotPrivileged); program = (task_t)2;   // a connection that was handed on
+    CHECK(!wired && allocs == none);
+
+    // a file's pages, which it may write: changed code would keep its signature, and the file couldn't be deleted
+    char name[] = "/tmp/clientcheck.XXXXXX";
+    static int file; file = mkstemp(name); unlink(name);
+    CHECK(file >= 0 && !ftruncate(file, (off_t)size));
+    void *mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    CHECK(mapped != MAP_FAILED && import(mapped, size, &i) == (uint32_t)kIOReturnNotPermitted);
+    byDriver = true; CHECK(import(p, size, &i) == (uint32_t)kIOReturnNotPermitted); byDriver = false;     // what a driver shows by its physical address
+    // the program puts the file there after the check: what was checked is what the GPU gets
+    static uint8_t *swapped; swapped = pages(size);
+    meanwhile = [] { CHECK(mmap(swapped, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == swapped); };
+    CHECK(!import(swapped, size, &i) && !meanwhile);
+    lastWired[5] = 0x77;
+    CHECK(swapped[5] == 0 && !boEnd(i.handle));
+    munmap(swapped, size); munmap(mapped, size); close(file);
+    CHECK(!wired && !kernelMaps);
+
+    // the pages are held for as long as the GPU can reach them, whatever becomes of the program's mapping and handle
+    memset(p, 0x5a, size);
+    CHECK(!import(p, size, &i) && i.handle && !i.map_handle && i.size == size && i.domain == (AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_USER));
+    uint32_t h = i.handle;
+    CHECK(wired == (long)size && !bindAt(h, at, size));
+    CHECK(bindAt(h, at + size, size + 4096) == (uint32_t)kIOReturnBadArgument);     // more than there is
+    CHECK(!munmap(p, size) && !boEnd(h) && wired == (long)size);
+    CHECK(!unbindAt(at, size / 2) && wired == (long)size);
+    CHECK(!unbindAt(at + size / 2, size / 2) && !wired);
+
+    // counted in full, so that wiring has a limit
+    p = pages(size);
+    uint32_t hs[16], n = 0, rc = 0;
+    while (n < 16 && !(rc = import(p, size, &i))) hs[n++] = i.handle;
+    CHECK(n >= 6 && n < 8 && rc == (uint32_t)kIOReturnNoResources && wired == (long)(n * size));
+    CHECK(!boEnd(hs[--n]) && !import(p, size, &i));
+    hs[n++] = i.handle;
+    while (n > 2) CHECK(!boEnd(hs[--n]));
+
+    // and everything goes with the connection, also what is bound and what was closed while bound
+    CHECK(!bindAt(hs[0], at, size) && !bindAt(hs[1], at + size, size) && !boEnd(hs[1]) && wired == 2 * (long)size);
+    CHECK(!IOServiceClose(C));
+    CHECK(within([] { return !wired; }));
+    CHECK(!unowned);
+}
+// One page mapped at many addresses, and many buffers over one page: the kernel stands 65535 wirings of a page
+static void userMemoryWires(int)
+{
+    agpu_bo_info i;
+    bootArgs[0] = { "nvc_lim_import", 32 };
+    openVm();
+    const uint64_t most = AGPU_USER_MEMORY;
+    static uint8_t *p; p = pages(most);
+    const long none = allocs;
+    onePages = 1;
+    CHECK(import(p, 8192, &i) == (uint32_t)kIOReturnBadArgument && import(p, most, &i) == (uint32_t)kIOReturnBadArgument);
+    onePages = most / 4096 - 1;     // only the last is there twice
+    CHECK(import(p, most, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(!wired && !pageWires && allocs == none && !glimit_used(GL_IMPORTS));
+    // from many threads: only one such memory is wired at a time
+    onePages = 1; pageWiresPeak = 0;
+    pthread_t t[8];
+    for (auto &x : t) CHECK(!pthread_create(&x, nullptr, [](void *) -> void * { agpu_bo_info j; for (int k = 0; k < 4; k++) CHECK(import(p, AGPU_USER_MEMORY, &j) == (uint32_t)kIOReturnBadArgument); return nullptr; }, nullptr));
+    for (auto &x : t) pthread_join(x, nullptr);
+    CHECK(pageWiresPeak == (long)(most / 4096) && !pageWires && !wired);
+    // a buffer over one and the same page: as many as the limit says, whatever is closed while the GPU can still reach it
+    uint32_t hs[40], n = 0, rc = 0;
+    while (n < 40 && !(rc = import(p, 4096, &i))) hs[n++] = i.handle;
+    CHECK(n == 32 && rc == (uint32_t)kIOReturnNoResources && pageWires == 32);
+    CHECK(!bindAt(hs[31], 0x60000000, 4096) && !boEnd(hs[31]) && import(p, 4096, &i) == (uint32_t)kIOReturnNoResources);
+    CHECK(!unbindAt(0x60000000, 4096) && !import(p, 4096, &i) && import(p, 4096, &i) == (uint32_t)kIOReturnNoResources);
+    CHECK(!IOServiceClose(C));
+    CHECK(within([] { return !wired && !pageWires && !glimit_used(GL_IMPORTS); }));
+    onePages = 0;
+}
+// Before VM_INIT there is no account of page tables and no space to bind it in
+static void userMemoryEarly(int)
+{
+    agpu_bo_info i;
+    unsigned c = 0;
+    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c)); C = c;
+    uint8_t *p = pages(4096);
+    CHECK(import(p, 4096, &i) == (uint32_t)kIOReturnNotReady && !wired);
+    CHECK(!IOServiceClose(C));
+}
+// The GPU no longer answers: what it had stays wired and counted, and nothing more is wired, by import or by BO_NEW
+static void stuckGpu(int)
+{
+    const uint64_t size = 1 << 20;
+    agpu_bo_info i;
+    uint32_t *cpu;
+    bootArgs[0] = { "nvc_lim_sys", 8 };
+    openVm();
+    uint8_t *p = pages(size);
+    const uint64_t before = glimit_used(GL_SYSTEM);
+    CHECK(!import(p, size, &i));
+    const uint32_t h = i.handle, b = boNew(AGPU_BO_DOMAIN_GART, size, &cpu);
+    CHECK(b);
+    const long bufs = buffers;
+    stuck = true;
+    uint32_t n = 0;
+    while (n < 64 && !import(p, size, &i)) { n++; CHECK(!boEnd(i.handle)); }
+    while (n < 64 && boNew(AGPU_BO_DOMAIN_GART, size, &cpu)) n++;
+    CHECK(!n && import(p, size, &i) == (uint32_t)kIOReturnNoDevice);
+    CHECK(!boEnd(h) && !boEnd(b));
+    CHECK(wired == (long)size && buffers == bufs && glimit_used(GL_SYSTEM) >= before + 2 * size);
+    // it never comes back: nothing here is given back when the connection goes, so this part ends without the check that all is
+    fflush(stdout); _exit(fails ? 1 : 0);
+}
+#endif
+
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
@@ -1537,14 +1828,13 @@ static void access(int)
     }
     test_uid = 0; test_console = true; clientArg = -1; desktopCard = desktopTaken = false;
     // the limits a 32 GiB machine and the model's 16 GiB card get
-    const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 256 }, { 32, 256 } };
+    const uint64_t G = 1ull << 30, want[GL_KINDS][2] = { { 8 * G, 16 * G }, { 12 * G, 14 * G }, { 16, 256 }, { 32, 256 }, { 4096, 16384 }, { 4096, 16384 } };
     for (int k = 0; k < GL_KINDS; k++) { uint64_t p, all; glimit_get((GLimit)k, &p, &all); CHECK(p == want[k][0] && all == want[k][1]); }
 }
 
 // ---- the limits ---------------------------------------------------------------------------------------------------------------
 // Two programs, the first with two connections. make and end one object on connection C; cost: what it takes of the kind.
 struct Thing { const char *name; GLimit kind; uint64_t (*make)(void); void (*end)(uint64_t h); int program, total; };
-static uint32_t refusedWith;
 static uint64_t newBo(uint32_t domain, uint64_t size)
 {
     agpu_bo_new n = {};
@@ -1553,7 +1843,8 @@ static uint64_t newBo(uint32_t domain, uint64_t size)
     return refusedWith ? 0 : n.info.handle;
 }
 static void endBo(uint64_t h) { CHECK(!boEnd(h)); }
-static bool settles(uint64_t want, GLimit k) { for (int i = 0; i < 2000; i++) { if (glimit_used(k) == want) return true; usleep(1000); } return false; }
+static bool settles(uint64_t want, GLimit k)
+{ for (int i = 0; i < 2000; i++) { if (glimit_used(k) == want) return true; usleep(1000); } return false; }
 static uint64_t bindVa;
 static uint32_t bindBo[8];              // by connection
 static void quota(const Thing &t)
@@ -1741,6 +2032,10 @@ int main(int argc, char **argv)
     int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
+        { "no memory to bind", noMemoryToBind, 0 },
+#if LIMITS
+        { "a device that can't be stopped", stuckDevice, 0 },
+#endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
@@ -1749,9 +2044,12 @@ int main(int argc, char **argv)
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
         { "limit 6", quotas, 6 }, { "limit 7", quotas, 7 },
+#ifdef AGPU_USER_MEMORY
+        { "a program's own memory", userMemory, 0 }, { "how often its page is wired", userMemoryWires, 0 }, { "its memory before VM_INIT", userMemoryEarly, 0 }, { "a GPU that is stuck", stuckGpu, 0 },
+#endif
 #endif
     };
-    int part[48], np = 0;
+    int part[64], np = 0;
     if (const char *only = getenv("PART")) {        // one of them alone
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;

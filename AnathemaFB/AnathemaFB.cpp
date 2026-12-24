@@ -4,6 +4,8 @@
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
+//   +32     Haswell with an external HDMI, DVI or DP monitor: set the monitor's own modes (idisp) instead of keeping the
+//           firmware's: anfb=33. Vblank and hot plug interrupts, the monitor sleeps with the display.
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
@@ -23,8 +25,12 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "virtio_gpu.h"
 #include "refresh_pace.h"
 #include "probe_policy.h"
+#include "idisp.h"
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 #include "../shared/screen_rights.h"
+#include "../shared/intel_desk.h"
+#include <sys/proc.h>
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
 static_assert(offsetof(VPipeFrame, seq) == offsetof(AnaScanoutFrame, seq) && sizeof(VPipeFrame) <= sizeof(AnaScanoutFrame),
@@ -72,13 +78,26 @@ class AnathemaFB : public IOFramebuffer {
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
-	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
 	uint32_t headCount;
+	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
+	// plug (after half a second of quiet)
+	struct IrqClient { IOSelect type; IOFBInterruptProc proc; OSObject *target; void *ref; bool on; } irqClient[2];
+	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
+	IOFilterInterruptEventSource *irqSource;
+	IOTimerEventSource *plugTimer;
+	uint64_t vblanks, vblankAt;    // counted in the interrupt
+	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
+	void startInterrupts();
+	void stopInterrupts();
+	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *src);
+	static void irqAction(OSObject *owner, IOInterruptEventSource *src, int count);
+	static void plugSettled(OSObject *owner, IOTimerEventSource *t);
 	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
 	bool managed;                  // the family manages our power: from the first open (WindowServer) on
 	IONotifier *sleepWake;
@@ -128,6 +147,11 @@ public:
 	void publishModeSize();
 	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 	IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
+	void close() override;
+	void deskWait();
+	volatile uint64_t deskAt;      // when WindowServer opened this screen, 0: it doesn't have it (Intel)
+	int deskPid;
+	task_t deskTask;               // compared only
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
 	                       UInt32 *displayType) override;
@@ -135,13 +159,17 @@ public:
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
+	IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+	                                  void **interruptRef) override;
+	IOReturn unregisterInterrupt(void *interruptRef) override;
+	IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
-	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 
 	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
-	static const AnaScanoutOps scanoutOps;
+	static const AnaScanoutOps scanoutOps, intelOps;
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
@@ -163,13 +191,14 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
 	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
 	switch (way) {
-	case kFBWayDefault: FB_LOG("%04x:%04x taken by default (virtio-gpu, no anfb boot-arg; anfb=0 turns it off)", vendor, device); break;
+	case kFBWayDefault: FB_LOG("%04x:%04x taken by default (no anfb boot-arg; anfb=0 turns it off)", vendor, device); break;
 	case kFBWayArg: FB_LOG("%04x:%04x taken (anfb=%u)", vendor, device, flags); break;
 	case kFBWayOff: FB_LOG("%04x:%04x off by anfb=%u: left to IONDRV", vendor, device, flags); break;
 	case kFBWayOptIn: FB_LOG("%04x:%04x opt-in, no anfb bit 0: left to IONDRV", vendor, device); break;
 	}
 	if (!fbProbeTakes(way)) return nullptr;
-	if (way == kFBWayDefault) flags = kANFBEnable;
+	static_assert(kFBIntelDesk == (kANFBEnable | kANFBModes), "probe_policy.h");
+	flags = fbFlagsOf(way, vendor, device, flags);
 	if (!IOFramebuffer::probe(provider, score)) return nullptr;
 	bzero(&hw, sizeof(hw));
 	hw.pci = pci;
@@ -188,6 +217,7 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	}
 	if (!ok) {
 		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
+		intelFree(&hw);
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
 	}
@@ -251,6 +281,7 @@ bool AnathemaFB::start(IOService *provider)
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
+	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -282,6 +313,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
+	stopInterrupts();
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -299,8 +331,116 @@ void AnathemaFB::stop(IOService *provider)
 	IOFramebuffer::stop(provider);
 }
 
+void AnathemaFB::startInterrupts()
+{
+	// MSI if the device offers it: index 0 is the legacy line, shared with others
+	int index = 0, type = 0;
+	for (int i = 0; hw.pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
+		if (type & kIOInterruptTypePCIMessaged) { index = i; break; }
+	irqLoop = IOWorkLoop::workLoop();
+	irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
+	plugTimer = IOTimerEventSource::timerEventSource(this, plugSettled);
+	IOReturn rc = kIOReturnNoMemory;
+	if (!irqLoop || !irqSource || !plugTimer || (rc = irqLoop->addEventSource(irqSource)) != kIOReturnSuccess) {
+		FB_LOG("intel: no interrupt (index %d, type %d, loop %d, source %d, 0x%x): no vblank or hot plug events", index, type,
+		       irqLoop != nullptr, irqSource != nullptr, rc);
+		OSSafeReleaseNULL(irqSource);
+		OSSafeReleaseNULL(plugTimer);
+		OSSafeReleaseNULL(irqLoop);
+		return;
+	}
+	irqLoop->addEventSource(plugTimer);
+	irqSource->enable();
+	intelIrqEnable(&hw, true);
+	// two frames, to say in the log whether they arrive
+	IOSleep(100);
+	FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
+	setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
+}
+
+void AnathemaFB::stopInterrupts()
+{
+	if (!irqSource) return;
+	intelIrqEnable(&hw, false);
+	irqSource->disable();
+	plugTimer->cancelTimeout();
+	irqLoop->removeEventSource(irqSource);
+	irqLoop->removeEventSource(plugTimer);
+	OSSafeReleaseNULL(irqSource);
+	OSSafeReleaseNULL(plugTimer);
+	OSSafeReleaseNULL(irqLoop);
+}
+
+bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	uint32_t ev = intelIrq(&fb->hw);
+	if (ev & kIDEvVblank) {
+		fb->vblanks++;
+		fb->vblankAt = mach_absolute_time();
+		const IrqClient &c = fb->irqClient[0];
+		if (c.proc && c.on) c.proc(c.target, c.ref);
+	}
+	return ev & kIDEvHotplug;
+}
+
+void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
+{
+	((AnathemaFB *)owner)->plugTimer->setTimeoutMS(500);
+}
+
+void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
+	int r = 0;
+	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
+		*(int *)res = intelReplug(&((AnathemaFB *)o)->hw);
+		return kIOReturnSuccess;
+	};
+	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
+	else look(fb, &r, nullptr, nullptr, nullptr);
+	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
+	if (r == 3) {
+		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+		const IrqClient &c = fb->irqClient[1];
+		if (c.proc && c.on) c.proc(c.target, c.ref);
+	}
+}
+
+IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                              void **interruptRef)
+{
+	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
+	if (i < 0 || !irqSource) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (irqClient[i].proc) return kIOReturnBusy;
+	irqClient[i].type = type;
+	irqClient[i].target = target;
+	irqClient[i].ref = ref;
+	irqClient[i].on = true;
+	__sync_synchronize();
+	irqClient[i].proc = proc;
+	if (interruptRef) *interruptRef = &irqClient[i];
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaFB::unregisterInterrupt(void *interruptRef)
+{
+	for (IrqClient &c : irqClient)
+		if (interruptRef == &c) { c.on = false; c.proc = nullptr; return kIOReturnSuccess; }
+	return IOFramebuffer::unregisterInterrupt(interruptRef);
+}
+
+IOReturn AnathemaFB::setInterruptState(void *interruptRef, UInt32 state)
+{
+	for (IrqClient &c : irqClient)
+		if (interruptRef == &c) { c.on = state != 0; return kIOReturnSuccess; }
+	return IOFramebuffer::setInterruptState(interruptRef, state);
+}
+
 void AnathemaFB::free()
 {
+	intelFree(&hw);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
@@ -429,7 +569,8 @@ IOReturn AnathemaFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
 
 IOReturn AnathemaFB::getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth)
 {
-	if (id) *id = 1;
+	// with real mode sets the console keeps the firmware's mode; WindowServer then picks the monitor's own (mode 1)
+	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }
@@ -442,6 +583,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
+	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
@@ -499,6 +641,7 @@ void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
+	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 }
 
@@ -506,8 +649,10 @@ void AnathemaFB::hardwareWake()
 {
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
-	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
+	// unless it sets modes itself (idisp); otherwise the picture does not come back
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) :
+	          intelSetsModes(&hw) && intelPower(&hw, true);
+	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
@@ -523,13 +668,34 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 	return kIOReturnSuccess;        // acknowledged: nothing to wait for
 }
 
+static uint64_t nowNs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+
+// WindowServer opens the screen: AnathemaHSW may still be finding out whether this start draws on the chip (intel_desk.h)
+void AnathemaFB::deskWait()
+{
+	uint32_t ms = 0;
+	while (hw.pci->getProperty(kIntelDeskWait) == kOSBooleanTrue && ms < kIntelDeskWaitMs) { IOSleep(50); ms += 50; }
+	if (ms >= kIntelDeskWaitMs) hw.pci->setProperty(kIntelDeskLate, true);
+	if (ms) FB_LOG("WindowServer waited %u ms for the graphics chip%s", ms, ms >= kIntelDeskWaitMs ? ": without it now" : "");
+}
+
+void AnathemaFB::close()
+{
+	deskAt = 0;
+	deskTask = nullptr;
+	IOFramebuffer::close();
+}
+
 // IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
 // system sleep: the device loses its power, so the mode is set again on the way out of it.
 // The display server's connection: its task may give display surfaces twins (ANVGPU_SURFACE_TWIN).
 IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
 	if (type == kIOFBServerConnectType && !anaScreenAllowed("framebuffer")) return kIOReturnNotPrivileged;
+	const bool desk = type == kIOFBServerConnectType && hw.kind == kFBIntelHSW;
+	if (desk) deskWait();
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
+	if (desk && rc == kIOReturnSuccess) { deskPid = proc_selfpid(); deskTask = task; intelMarksReset(&hw); intelFlipAsked(&hw, true); deskAt = nowNs(); }
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
 	return rc;
 }
@@ -546,6 +712,8 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		                                    "sleep", "driver open"};
 		uint32_t v = (uint32_t)value, st = v & kIOWSAA_StateMask;
 		bool take = metalOn() && st <= kIOWSAA_Sleep;
+		// also when Metal went off meanwhile: software draws into its own screen, which has to be the one shown
+		if (hw.kind == kFBIntelHSW && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) intelFlipHome(&hw, true);
 		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
 		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
 		       take ? "accepted" : "left to IOFramebuffer (Metal off)");
@@ -555,6 +723,14 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		// back to drawing with the CPU (or asleep): a blob the display pipe flipped to is not what is drawn now
 		if (hw.kind == kFBVirtio && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) virtioPipeRelease(&hw);
 		return kIOReturnSuccess;
+	}
+	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.intel && intelSetsModes(&hw)) {
+		// 1 is display sleep: the output goes off so the monitor sleeps too, 2 is on
+		if (value >= 2) displayOn = true;
+		if (displayOn) {
+			bool ok = intelPower(&hw, value >= 2);
+			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
+		}
 	}
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
@@ -746,6 +922,13 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
+// Haswell: show() takes every linear 32-bit frame. Its scanoutMemory is one of the pipe's two screens, real pages the
+// family can wire; the accelerator never copies into it, because what show() declines has no 32-bit pixels to copy
+const AnaScanoutOps AnathemaFB::intelOps = {
+	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies | kAnaScanoutDeviceMemory,
+	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
+};
+
 // "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
 // be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
 IOReturn AnathemaFB::opFlush(IOService *s)
@@ -760,6 +943,7 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 IOReturn AnathemaFB::opShow(IOService *s, AnaScanoutFrame *f)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && f && fb->hw.kind == kFBIntelHSW) return fb->metalOn() ? intelFlipShow(&fb->hw, f) : kIOReturnUnsupported;
 	if (!fb || fb->hw.kind != kFBVirtio || !f) return kIOReturnUnsupported;
 	return virtioPipeShow(&fb->hw, f);
 }
@@ -775,6 +959,7 @@ void AnathemaFB::opCopyBegin(IOService *s)
 bool AnathemaFB::opDone(IOService *s, uint64_t seq)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && fb->hw.kind == kFBIntelHSW) return intelFlipDone(&fb->hw, seq);
 	if (!fb || fb->hw.kind != kFBVirtio) return true;
 	return virtioPipeDone(&fb->hw, seq);
 }
@@ -784,6 +969,7 @@ void AnathemaFB::opRelease(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && fb->hw.kind == kFBVirtio) virtioPipeRelease(&fb->hw);
+	if (fb && fb->hw.kind == kFBIntelHSW) intelFlipHome(&fb->hw, true);
 }
 
 // "AnathemaFBHostVisible" / hostVisible: where the host-visible region is, physically (0, 0: none)
@@ -801,7 +987,8 @@ IOReturn AnathemaFB::opHostVisible(IOService *s, uint64_t *base, uint64_t *len)
 IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-	IOMemoryDescriptor *md = fb && fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) : nullptr;
+	IOMemoryDescriptor *md = !fb ? nullptr : fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) :
+	                         fb->hw.kind == kFBIntelHSW && fb->metalOn() ? intelFlipMemory(&fb->hw) : nullptr;
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
 	*out = md;
@@ -837,10 +1024,32 @@ IOReturn AnathemaFB::opAnnounceMode(IOService *s)
 IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
 	if (!name) return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
+	if (name->isEqualTo(kIntelDeskAsk)) {
+		if (hw.kind != kFBIntelHSW || !p1) return kIOReturnUnsupported;
+		IntelDesk *d = (IntelDesk *)p1;
+		d->serverAt = deskAt;
+		d->pid = deskPid;
+		d->frames = intelFlipFrames(&hw);
+		d->pipe = intelFlipAsked(&hw, false);
+		return kIOReturnSuccess;
+	}
+	if (name->isEqualTo(kIntelDeskMark)) {
+		if (hw.kind != kFBIntelHSW || !metalOn()) return kIOReturnUnsupported;
+		if (!p1 || p1 != deskTask) return kIOReturnNotPrivileged;
+		return intelMark(&hw, *(uint32_t *)p2, *(uint64_t *)p3, p4 != nullptr) ? kIOReturnSuccess : kIOReturnNoResources;
+	}
 	if (name->isEqualTo(kAnaScanoutGetOps)) {
 		if (!p1) return kIOReturnBadArgument;
-		*(const AnaScanoutOps **)p1 = &scanoutOps;
+		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
+		return kIOReturnSuccess;
+	}
+	// "AnathemaIntelGTInterrupt" (p1: void (*fn)(void *), p2: ctx): the 3D driver of the same Intel chip shares its one
+	// interrupt. fn(ctx) runs in the interrupt filter, with the chip's master bit off and our register lock held; no fn
+	// ends it. Unsupported unless real mode sets run here: then this driver takes no interrupt and the other may have it.
+	if (name->isEqualTo("AnathemaIntelGTInterrupt")) {
+		if (!irqSource) return kIOReturnUnsupported;
+		intelGTInterrupt(&hw, (void (*)(void *))p1, p2);
 		return kIOReturnSuccess;
 	}
 	// "AnathemaFBSurfaceBusy" (p1: uint32_t IOSurface id, p2: uint64_t mark, AnaBusyMarks.h): kIOReturnBusy while the
@@ -848,6 +1057,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	// frame back; kIOReturnSuccess otherwise. *p2 0 in: takes the newest submission outstanding; else waits for <= it.
 	// (a platform function, not a contract op: the contract's other providers have no busy marks)
 	if (name->isEqualTo("AnathemaFBSurfaceBusy")) {
+		if (hw.kind == kFBIntelHSW && p1 && p2) return intelSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
 		if (hw.kind != kFBVirtio || !p1 || !p2) return kIOReturnSuccess;
 		return virtioSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
 	}
