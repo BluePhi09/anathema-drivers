@@ -226,7 +226,7 @@ static void pollThread(void *)
             if (!c->lost && nvc_accel_chan_error(c->nv)) {
                 c->lost = true;
                 if (gsync_fence_lost(c->fence)) more = true;
-                if (nvc_accel_chan_timed_out(c->nv)) chargeLocked(c, limitNs());
+                if (nvc_accel_chan_timed_out(c->nv)) { c->paid = true; chargeLocked(c, limitNs()); }     // once, not again when it ends (pollRemove)
                 cardAt = killedAt = now;
                 if (c->uid != kWindowServer) ends++;        // so that one whose job came to its end just after isn't taken for it
             }
@@ -1313,7 +1313,7 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         bool blind = stuck && nvc_accel_chan_on_card(c->nv) < 0;
         IOLockLock(pollLock);
         for (Chan *x = liveChans; x; x = x->nextLive) if (x != c && x->uid != kWindowServer && workOut(x)) blind = false;
-        if (failed && !c->lost && nvc_accel_chan_timed_out(c->nv)) { c->lost = true; chargeLocked(c, limitNs()); }      // else the poller has seen it
+        if (failed && !c->lost && nvc_accel_chan_timed_out(c->nv)) { c->lost = c->paid = true; chargeLocked(c, limitNs()); }      // else the poller has seen it
         else if (blind && !c->paid && wsBusyAt > from && cardAt < from) { c->paid = true; chargeLocked(c, mk_now_ns() - from); }
         IOLockUnlock(pollLock);
     }
