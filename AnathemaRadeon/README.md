@@ -1,0 +1,134 @@
+# AnathemaRadeon (P1a, work in progress)
+
+amdgpu from FreeBSD's drm-kmod (master, Linux 6.14), compiled unchanged into a kext on top of our own FreeBSD/LinuxKPI
+layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114) and the Radeon 880M/890M (Strix Point, 1002:150E; same amdgpu
+code paths and DCN 3.5 registers, other firmware names). P1a brings the GPU up stage by stage, without the
+display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothing happens without the boot argument
+`radeon=<mode>`, and the kext is in no stick build by default.
+
+| Mode | What it does | Status |
+|---|---|---|
+| `selftest` | layer self-tests on any AMD display function (QEMU's `-device ati-vga` will do) | QEMU: green |
+| `discovery` | IP discovery, VBIOS from ACPI VFCT, ATOM, early_init, then a deliberate stop (-EBUSY) | hardware: ran, 11 IP blocks as on Linux |
+| `gmc` | hw_init of COMMON, GMC and IH | hardware: run once on an 880M, the machine reset (see Steps) |
+| `psp`, `smu`, `gfx`, `sdma` | each adds hw_init of more blocks (`xkpi_amdgpu.c: stages[]`) | not run on hardware |
+
+`radeon_test_any=1 radeon_test_id=1114` lets a stage run on a device P1a does not support (QEMU's ati-vga), to test
+the error paths.
+
+## Steps and stop points
+
+Past `discovery`, every log line is written back to RAM (a machine reset otherwise loses the last lines), each step
+is logged before it runs, and so is each register access (`radeontrace=0`: steps only). `radeonstop=<step>` parks the GPU
+thread in front of that step: amdgpu does not return, so its error path runs no hardware code either. An unknown name
+starts nothing. The steps, in order, are in `lkpi/steps.c`. Useful first stops: `vram-map` (before the VRAM carve-out is
+mapped), `gmc-hw` (all memory set-up done, MMHUB untouched), `ih-hw` (GART on, interrupts not).
+
+The first `gmc` run reset the laptop; where is not known, because its log ended early. Reading the code found three faults that
+kept every stage below `sdma` from finishing, whatever caused the reset: no firmware size (amdgpu_ucode_create_bo fails the init with
+-ENOMEM), a NULL `buffer_funcs_ring`, and GFXHUB register writes in gmc's late_init with GC never brought up. `xkpi_trace.c`
+handles all three without changing drm-kmod. None of this has run on hardware.
+
+## Combined boot options
+
+Each stage includes the ones before it, so blocks that need each other come up in one boot. These are opt-in: nothing sets
+them by default. Take them one at a time, each only after the one before has finished and its log has been read. All need a
+build with the firmware embedded (`FIRMWARE=`).
+
+| Boot arguments | Brings up | If it stops the machine |
+|---|---|---|
+| `radeon=smu` | GMC, then the security processor (PSP) and power management (SMU) together | `radeonstop=psp-hw` or `radeonstop=smu-hw` |
+| `radeon=sdma` | the above, then graphics, MES and the copy engines together | `radeonstop=gfx-hw`, `sdma-hw` or `mes-hw` |
+| `radeon=sdma radeonapps=1` | the above, then opens the GPU to programs | `radeonstop=apps` |
+
+## Panel backlight (`radeonbl=`)
+
+The Zenbook's OLED takes its brightness over the display's AUX channel (`docs/zenbook-edp-backlight.md`,
+`../AnathemaPlatform/edp_aux.h`). It needs only IP discovery, so it works with `radeon=discovery` and every later stage,
+and runs after the stage has finished. Without `radeonbl=` nothing happens.
+
+- `radeonbl=probe`: finds the panel and logs its registers (`AnathemaRadeon: bl:` lines). Writes nothing to the panel.
+- `radeonbl=<0..1024>`: the same, then sets that slider position once.
+- `radeonbl=follow`: the same, then follows the platform kext's `AnathemaBrightnessSlider`.
+
+Position 0 is the lowest lit level: the backlight is never switched off. Not booted yet.
+
+## 120 Hz (`an120hz=drr`): known issue, off by default
+
+`xkpi_guard.c` can halve the vertical total of the running timing generator. On the Zenbook the counters then show 120 Hz, but the
+panel stays black until the next boot. It is here for further work only; without the argument no display register is written.
+
+## Programs (`radeonapps=1`)
+
+An IOUserClient on the `AnathemaRadeon` service carries amdgpu's own ioctls (`user/AnathemaRadeonUser.h`, `xkpi_gate.c`):
+buffers, GPU addresses, command submission, fences and sync objects, plus CPU mappings of buffers. It opens only when the
+stage left graphics and copy rings ready. `xkpi_gate.h` lists the allowed commands; nothing that passes file descriptors,
+takes over user memory or needs a DRM master gets through. It has not run: it compiles, and only the rules have a host
+test (`tests/gate_rules.c`).
+
+Who may connect with `radeonapps=1`: root, WindowServer's account (`_windowserver`, it composites on this GPU) and programs signed
+with the entitlement `net.summyt.anathema.radeon`. Everyone else gets `kIOReturnNotPrivileged`. `radeonapps=2` lets every local
+process in; there is no IOMMU behind these ioctls, so that is for test boots only.
+
+The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `user/build-radv.sh` cross-builds libdrm and RADV
+with the two patches in `user/patches/`. It needs a whole macOS SDK. It builds (LLVM 22, macOS 27.3 SDK) and has never run. `tests/andrm_test.c` runs the
+shim against a fake kernel on the host.
+
+The package also has `bin/vktest` (`user/vktest/`): a fill, a copy and a compute shader, each verified, every step printed
+before it runs. It passes on this laptop's Radeon 880M under Windows with AMD's driver, so a failure under Anathema is in
+our stack. Unpack `anathema-radv-macos-x86_64.tar.gz` at `/`, boot with `radeon=sdma radeonapps=1`, then:
+
+    /Library/Anathema/Vulkan/bin/vktest --stop-after list     # then device, fill, copy, and without the option
+
+### Metal
+
+Not reachable yet. Upstream's Metal layer (open PRs 320 to 323) sits on any Vulkan driver it finds at
+`/Library/Anathema/Vulkan/lib/libvulkan.1.dylib`; the package has such a library, forwarding to RADV. Still needed:
+those PRs built (LLVM 23 for macOS), and a change to `AnathemaGA`, which on purpose gives real hardware no accelerator
+when `anametal` is set, since a broken one can take the display with it. That waits until `vktest` passes.
+
+## Layout
+
+| Part | What | Licence |
+|---|---|---|
+| drm-kmod (`amd/amdgpu` without `display/`, `drm`, `ttm`, `dmabuf`) | unchanged, not in the repo, compiled against FreeBSD's `sys/` and linuxkpi headers | MIT, dual GPL-2.0/MIT, BSD (see below) |
+| FreeBSD files (`build.py`: `REUSE_SYS`, `REUSE_LKPI`) | unchanged, not in the repo | BSD-2/3-Clause |
+| `shims.py` | writes adapted copies of a few FreeBSD headers at build time (linker sets, `%gs` accesses) | MIT (the copies BSD-2) |
+| `lkpi/` | our FreeBSD base layer: threads/curthread, locks, sleepq, callout, malloc, time, printf console, sysinits | MIT |
+| `xb/` | the narrow bridge to XNU/IOKit (`xb.h` has only C types); `xb_host.c` is a pthreads mock for host tests | MIT |
+| `xkpi_guard.c`, `lkpi/fbguard.c` | display guard: keeps amdgpu's VRAM reservation over the live boot framebuffer, or stops the stage | MIT |
+| `tests/` | self-tests, run on the host (by hand: `build.py --host-test`; CI does not run them) and in the kext (`radeon=selftest`) | MIT |
+| `probe/` | AnathemaRadeonP0, a read-only probe (IP discovery table, VBIOS, firmware names) | MIT |
+
+Rules `build.py` enforces:
+- No object of the FreeBSD side touches `%gs` (XNU's per-CPU data), except FreeBSD's barrier `lock addl $0,%gs:0x100`.
+- Open imports of the FreeBSD side may only be `KERNEL_SAME` (memcpy, strlen, ..., same meaning in XNU). Everything
+  else is defined or becomes a generated stub that panics with its name (`OUT/link/stubs.txt`); data symbols and
+  address-taken functions without a definition stop the build. `reach.py OUT` shows which stubs the kext can reach.
+- drm-kmod files under GPL only (`GPL_ONLY`) are not compiled; what calls into them gets a panic stub. P1a does not
+  reach them (writeback connectors exist only with DC, GEM mmap only through a /dev node, and none is published).
+
+## Building
+
+Sources (not in the repo): a drm-kmod checkout (master), freebsd-src `sys/` (sparse is enough: `sys/sys`, `amd64`,
+`x86`, `compat/linuxkpi`, `kern`, `libkern`, `vm`, `dev/{pci,acpica,fb,iicbus,backlight,agp,vt}`, `contrib/{ck,dev/acpica/include}`,
+`net*`, `tools`, `conf`), an xnu source tree and IOKit headers.
+
+    DRMKMOD=... FBSD_SYS=.../sys python3 -I build.py --host-test OUT     # layer + self-tests on the host
+    DRMKMOD=... FBSD_SYS=.../sys XNU=... IOKIT_HEADERS=... python3 -I build.py OUT   # OUT/AnathemaRadeon.kext
+
+The link uses `anathema-kextld` (`cargo build --release -p anathema-kc`, or `KEXTLD=`).
+
+## Firmware
+
+No AMD firmware is in the repo, and the kext embeds none unless asked. Without firmware every amdgpu stage on the
+hardware stops at PSP's first `request_firmware`; QEMU needs none. For the hardware:
+
+    python3 -I fetch_firmware.py FW [krackan,strix]   # 12 files per chip from linux-firmware 20261019, SHA-256 pinned
+    FIRMWARE=FW RADEON_CHIPS=krackan,strix REQUIRE_FIRMWARE=1 ... python3 -I build.py OUT
+
+On Strix Point the `discovery` stage has not run yet; the first run should be `radeon=discovery`.
+
+`OUT/firmware.txt` lists what was embedded (sha256, size, name). DCN's DMCUB is never embedded (no display core), and
+the layer refuses every `amdgpu/dcn*` request. A kext built with firmware carries AMD's binaries: do not commit or
+redistribute it without `LICENSE.amdgpu`.
