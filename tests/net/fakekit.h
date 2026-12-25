@@ -133,6 +133,8 @@ struct IOService : OSObject {
 	virtual IOService *probe(IOService *, SInt32 *) { return this; }
 	virtual bool start(IOService *) { return true; }
 	virtual void stop(IOService *) {}
+	virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
+	virtual void close(IOService *) {} virtual bool isOpen(IOService * = NULL) { return false; }
 	virtual void systemWillShutdown(IOOptionBits) {}
 	virtual IOReturn registerWithPolicyMaker(IOService *) { return kIOReturnUnsupported; }
 	virtual IOReturn setPowerState(unsigned long, IOService *) { return IOPMAckImplied; }
@@ -182,7 +184,7 @@ struct IOPCIDevice : IOService {
 	UInt32 extendedConfigRead32(uint64_t o) { return cfg(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { cfgw(o, v, 4); }
 	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool, bool = false) { return true; }
 	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } IOReturn enablePCIPowerManagement(IOOptionBits) { return 0; }
-	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) { isopen = false; } bool isOpen(IOService * = NULL) { return isopen; }
+	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; } bool isOpen(IOService * = NULL) override { return isopen; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int reg, IOOptionBits = 0); IODeviceMemory *getDeviceMemoryWithRegister(int reg);
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }
 	IOReturn getInterruptType(int i, int *type) { if (i > 1) return kIOReturnNoResources; *type = i ? kIOInterruptTypePCIMessaged : 0; if (i && !findPCICapability(5)) return kIOReturnNoResources; return 0; }

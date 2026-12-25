@@ -453,6 +453,7 @@ void AnxBackendClient::wifiLinkChanged(uint32_t state, int reason) { ctl->evPush
 void AnxBackendClient::wifiRxPacket(const uint8_t *frame, size_t len) { ctl->evPush(AnxWiFiController::kEvqRx, 0, 0, frame, len, nullptr); }
 void AnxBackendClient::wifiFatalError(int code) { ctl->evPush(AnxWiFiController::kEvqFatal, code, 0, nullptr, 0, nullptr); }
 void AnxBackendClient::wifiRadioBlocked(int why) { ctl->evPush(AnxWiFiController::kEvqBlocked, why, 0, nullptr, 0, nullptr); }
+void AnxBackendClient::wifiBeacon(const uint8_t *frame, size_t len) { ctl->evPush(AnxWiFiController::kEvqBeacon, 0, 0, frame, len, nullptr); }
 
 void AnxWiFiController::drain(IOInterruptEventSource *, int)
 {
@@ -533,6 +534,7 @@ IOReturn AnxWiFiController::drainGated()
 		case kEvqScanDone: onScanDone(s->a); break;
 		case kEvqLink: onLink(s->b, s->a); break;
 		case kEvqRx: if (iface) iface->deliverRx(s->data, s->len); break;
+		case kEvqBeacon: if (phase != kIdle) beacon.heard(s->data, s->len, joinBssid); break;
 		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(); break;
 		case kEvqBlocked:
 			/* the radio switch, or the heat: the backend is stopped, and says when it may start again */
@@ -1350,6 +1352,10 @@ IOReturn AnxWiFiController::infraRequest(bool isSet, int req, void *data)
 		}
 		case 449: return reqChannelsInfo((apple80211ChannelInfo *)d);
 		case 433: return reqBssInfo(d);
+		case 346:     /* 02 §4.11: macOS looks whether the network hides its name; asked three times after a join */
+			if (phase == kIdle || !beacon.answer(d, joinBssid)) return kAnxUnsupported;
+			ALOG("last beacon: %u bytes, name of %u bytes", beacon.len, d[4 + 36] ? 0 : d[4 + 37]);
+			return kIOReturnSuccess;
 		case 434: {   /* 02 §4.12: running totals of the station interface; we keep no per-AC split */
 			if (phase == kIdle || !iface) return kAnxNotReady;
 			anx_wcl_traffic_counters *t = (anx_wcl_traffic_counters *)d;

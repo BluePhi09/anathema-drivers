@@ -350,6 +350,7 @@ bool IwlGen1Backend::nicInit()
 	dataQueue = -1;
 	dataQueueOn = false;
 	dataWrite = dataRead = 0;
+	anx_tx_meter_init(&txMeter, kQueueSize - 1);
 	memset(slotRate, kNoRate, sizeof slotRate);
 	if (!grabNic()) {
 		LOG("no access to the NIC for the TX set-up");
@@ -715,10 +716,11 @@ void IwlGen1Backend::handleTxResp(const uint8_t *p, uint32_t len)
 	slotRate[slot] = kNoRate;
 	/* take the byte-count entries of the frames that are done back (iwm_reset_sched), so that the scheduler never
 	 * plans with an old one. An index outside what is queued is not believed. */
-	uint32_t to = ssn & (kQueueSize - 1);
+	uint32_t to = ssn & (kQueueSize - 1), was = txWaiting();
 	if (((to - dataRead) & (kQueueSize - 1)) <= ((dataWrite - dataRead) & (kQueueSize - 1)))
 		for (; dataRead != to; dataRead = (dataRead + 1) & (kQueueSize - 1))
 			bcPut(kDataQueueId, dataRead, (uint16_t)(1 | kStaId << 12));
+	anx_tx_meter_done(&txMeter, was - txWaiting(), txWaiting(), txProgressMs);
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);
@@ -747,7 +749,7 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrNotUp;
 	}
-	if (((dataWrite + 1) & (kQueueSize - 1)) == dataRead) {
+	if (noRoom(!mgmt && tlcRate)) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
@@ -797,7 +799,7 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 	putTfd(dataRing, idx, pa, total);
 	bcEntry(kDataQueueId, idx, kStaId, tc->len + (encrypt ? 8 /* MIC */ : 0));
 	if (!txPending())
-		txProgressMs = nowMs();                 /* the watchdog counts from here */
+		anx_tx_meter_begin(&txMeter, txProgressMs = nowMs());   /* the watchdog counts from here as well */
 	dataWrite++;
 	__sync_synchronize();
 	wr(HBUS_TARG_WRPTR, (uint32_t)kDataQueueId << 8 | (dataWrite & (kQueueSize - 1)));

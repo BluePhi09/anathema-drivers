@@ -251,6 +251,7 @@ public:
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	void clearEvents(uint32_t mask)
 	{
 		IOLockLock(evLock);
@@ -272,7 +273,11 @@ public:
 	void rekey();
 	int restartIfNeeded();
 	bool txDrained(uint32_t ms);
-	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(1000); }
+	bool txEmpty();
+	bool txFlush();
+	/* a full queue takes longer than a second at the lowest rates, and it is worth the wait while it gets shorter. An access
+	 * point gives up on message 4 after about three seconds, so what is still there then is thrown away */
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || txEmpty()); }
 	int changePairwise(const uint8_t *key, uint32_t len);
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendMgmt(uint16_t fc, const uint8_t *body, uint32_t len);
@@ -1052,6 +1057,8 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			stats.beacons++;
 			cur.r.rssi = (int8_t)rssi;
 			stats.rssi = (int8_t)rssi;
+			if (sub == 0x80)
+				client->wifiBeacon(f, len);
 			apSays(f + 36, len - 36, le16(f + 34));
 			post(EV_AP_SEEN);
 		}
@@ -1538,6 +1545,23 @@ int QwxBackend::doScan(const WiFiScanRequest &q)
 	return r;
 }
 
+/* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
+ * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
+uint32_t QwxBackend::waitScan(uint32_t mask, uint32_t ms)
+{
+	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
+	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	if (!(got & EV_EAPOL))
+		return got;
+	if (!(got & mask)) {
+		LOG("a key message from the access point: the scan ends early");
+		abortScan();
+		got |= waitEvents(mask, 1000);
+	}
+	post(EV_EAPOL);
+	return got & mask;
+}
+
 int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
 {
 	int r;
@@ -1551,7 +1575,7 @@ int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
 		LOG("scan refused (%d)", r);
 		return wifiErr(r);
 	}
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT, kScanMs);
+	uint32_t got = waitScan(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT, kScanMs);
 	if (got & (EV_FW_ERROR | EV_QUIT))
 		post(got & (EV_FW_ERROR | EV_QUIT));
 	if (!(got & EV_SCAN_DONE)) {
@@ -1867,17 +1891,75 @@ int QwxBackend::setKey(const WiFiKey &k)
 	return r;
 }
 
-/* the card has sent, or given up on, every frame it was given */
+/* The card has sent, or given up on, every frame it was given: every one was reported. The end of the wait is a third of a
+ * second without a report, or MS in all */
 bool QwxBackend::txDrained(uint32_t ms)
 {
-	for (uint32_t i = 0;; i += 2) {
+	uint64_t start = nowMs(), moved = start;
+	for (int was = -1;;) {
 		lock();
-		bool idle = !qwx_card_tx_waiting(card);
+		int n = qwx_card_tx_waiting(card);
+		bool doubt = qwx_card_tx_doubt(card, true);
 		unlock();
-		if (idle || i >= ms)
-			return idle;
+		if (!n)
+			return !doubt;
+		uint64_t now = nowMs();
+		if (n != was)
+			moved = now;
+		was = n;
+		if (now - moved >= 300 || now - start >= ms)
+			return false;
 		IOSleep(2);
 	}
+}
+
+/* The card is told to throw away what it still has. Its firmware doesn't say when it has done so, but it takes commands in
+ * their order, so the queue is empty before the next key comes or goes. The frames are reported as thrown away; one whose
+ * report was lost never is. It is given up when a frame without data, sent after the command, was reported and then for a
+ * tenth of a second nothing. That frame's report can get lost as well: then both once more, three times in all. Without that
+ * proof this says no */
+bool QwxBackend::txEmpty()
+{
+	for (int i = 0; i < 3; i++)
+		if (txFlush())
+			return true;
+	return false;
+}
+
+bool QwxBackend::txFlush()
+{
+	lock();
+	int r = qwx_card_tx_flush(card);
+	unlock();
+	if (r)
+		return false;
+	bool sent = false;
+	uint32_t mark = 0;
+	uint64_t start = nowMs(), moved = start;
+	for (int was = -1; nowMs() - start < 600; IOSleep(2)) {
+		uint64_t now = nowMs();
+		lock();
+		int all = qwx_card_tx_waiting(card), old = qwx_card_tx_before(card, mark);
+		if (all != was)
+			moved = now;
+		was = all;
+		if (!sent && now - start >= 10) {       /* (a full ring has room only now) */
+			mark = qwx_card_tx_mark(card);
+			sent = !qwx_card_tx_null(card);
+			was = -1;
+		} else if (sent && all == old && now - moved >= 100) {
+			int lost = qwx_card_tx_take_back(card, mark, ~0ull);
+			qwx_card_tx_doubt(card, false);
+			unlock();
+			if (lost)
+				LOG("%d sent frames were never reported done", lost);
+			return true;
+		} else if (now - moved >= 200) {
+			start = 0;                      /* nothing comes any more */
+		}
+		unlock();
+	}
+	return false;
 }
 
 /* a new pairwise key while the link is up: no frame is sent while a key is changed. On an error the gate stays shut and
@@ -1902,7 +1984,7 @@ void QwxBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 		IOSleep(20);
 	}
 	/* no frame may outlive the key it is to be sent under: a card that keeps some starts anew, which empties it */
-	if (!txDrained(1000)) {
+	if (!txDrained(1000) && !txEmpty()) {
 		LOG("frames left in the card on leaving");
 		if (up)                         /* else powerOff() is about to stop it */
 			post(EV_FW_ERROR);
@@ -1995,8 +2077,11 @@ void QwxBackend::rekey()
 		return;
 	}
 	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
-	if (ev & ANX_WPA_EV_INSTALL_PTK)
-		holdTx();
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx()) {
+		LOG("pairwise rekey: the card does not let go of its frames, leaving");
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
 	if ((ev & ANX_WPA_EV_INSTALL_PTK) && changePairwise(anx_wpa_tk(&wpa), 16)) {

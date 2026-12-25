@@ -5,11 +5,18 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include <functional>
 #include <vector>
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
+#ifdef OLD_DRIVER                                       /* a driver from before send(): shows what this test finds in it */
+#define SEND tx
+#else
+#define SEND send
+#endif
+
 static int bad, wpaSays;
 int testWpaInput(struct anx_wpa *w, const uint8_t *, size_t, uint8_t *out, size_t *n)
 {
@@ -27,6 +34,11 @@ struct Sending {
 	IwlBackend *b;
 	const FakeCard &fc;
 	bool key = true, busy = false, stuck = false, refuseKey = false, load = true, orphans = false;   /* orphans: the key went while the card kept frames */
+	std::function<bool(bool last)> lose = [](bool) { return false; };       /* is this report lost? last: nothing waits behind it */
+	unsigned slow = 0, per = 7; uint64_t slowAt = 0;        /* PER frames every SLOW ms */
+	uint64_t scanEnds = 0, keyAt = 0;               /* a scan that is on, and a key message that comes meanwhile */
+	uint32_t at = 0; bool atOk = false;             /* where the card is, when no report told the driver */
+	unsigned long lost = 0, nulls = 0, thrown = 0;
 	unsigned long offered = 0, taken = 0, clear = 0, keyless = 0, eapol = 0;
 
 	explicit Sending(const FakeCard &c) : fc(c)
@@ -59,6 +71,9 @@ struct Sending {
 		b->dataQueue = 1;
 #endif
 		b->txClosed = false;
+#ifndef OLD_DRIVER
+		b->txMeter.limit = b->txMeter.most;          /* a fast link so far */
+#endif
 		key = true;
 		b->setLink(kLinkUp, 0);
 	}
@@ -88,6 +103,7 @@ struct Sending {
 			f = c + 4 + sizeof *t; encrypt = !(t->flags & IWL_TX_FLAGS_ENCRYPT_DIS);
 		}
 		if ((f[0] & 0x0c) != 0x08) return;
+		if (f[0] == 0x48) { nulls++; clear += encrypt || (f[1] & 0x40); return; }
 		uint32_t h = (f[0] & 0x80) ? 26 : 24;
 		h += (h & 3) ? 2 : 0;
 		if (gen1() && encrypt) h += 8;
@@ -98,9 +114,12 @@ struct Sending {
 	}
 	void sent(const Q &q, unsigned n)
 	{
-		uint32_t at = q.from;
+		if (!atOk || ((at - q.from) & (kDataQueueSize - 1)) > ((q.to - q.from) & (kDataQueueSize - 1))) at = q.from;
+		uint32_t was = at;
 		for (; n && at != q.to; n--, at = (at + 1) & (kDataQueueSize - 1)) look(q.buf + (size_t)at * kTxBufSize);
-		if (at == q.from) return;
+		if (at == was) return;
+		atOk = lose(at == q.to);
+		if (atOk) { lost++; return; }
 		uint8_t r[64] = {};
 		uint32_t so = gen1() ? TX_RESP_V3_SSN_OFF : TX_RESP_SSN_OFF;
 		memcpy(r + so, &at, 4);
@@ -115,12 +134,16 @@ struct Sending {
 	void offer(unsigned n)
 	{
 		uint8_t e[100] = { 2, 9, 9, 9, 9, 9, 2, 0x11, 0x22, 0x33, 0x44, 0x55, 8, 0 };
-		for (; load && n; n--) if (b->send(e, sizeof e) != kWiFiOK) break; else offered++;
+		for (; load && n; n--) if (b->SEND(e, sizeof e) != kWiFiOK) break; else offered++;
 	}
 	void tick()
 	{
 		if (busy) return;
 		busy = true;
+#ifndef OLD_DRIVER
+		if (keyAt && nowMs() >= keyAt) { keyAt = 0; b->events |= EV_EAPOL; }
+		if (scanEnds && nowMs() >= scanEnds) { scanEnds = 0; b->events |= EV_SCAN_DONE; }
+#endif
 		offer(30);
 		if (b->cmdWaiting && !b->fwDead) {
 			const uint8_t *c = b->cmdBuf.va + (size_t)((b->cmdWrite - 1) & (b->cmdQueueSize - 1)) * kCmdBufSize;
@@ -135,18 +158,27 @@ struct Sending {
 			}
 			if (id == REMOVE_STA || id == WIDE_ID(LONG_GROUP, REMOVE_STA) || id == WIDE_ID(MAC_CONF_GROUP, 0xc)) key = false;
 			orphans |= !key && stuck;
-			if ((id & 0xff) == TXPATH_FLUSH && !stuck)
-				for (const Q &q : queues()) flushed(q);
-			b->wl->closeGate(); b->handlePacket(a, 8); b->wl->openGate();
+			orphans |= !key && waiting();
+			struct { uint8_t h[4]; uint16_t sta, n, tid, queue, before, after; } fl = { { c[0], c[1], c[2], c[3] }, 0, 1, 8 };
+			if (id == WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC)) scanEnds = nowMs();
+			bool flush = (id & 0xff) == TXPATH_FLUSH;
+			if (flush) {
+				Q q = queues()[0];
+				fl.queue = (uint16_t)q.id; fl.before = (uint16_t)(atOk ? at : q.from); fl.after = stuck ? fl.before : (uint16_t)q.to;
+				if (!stuck && gen1()) flushed(q);
+				else if (!stuck) { thrown += (q.to - fl.before) & (kDataQueueSize - 1); atOk = false; }
+			}
+			b->wl->closeGate(); b->handlePacket(flush && !gen1() ? (uint8_t *)&fl : a, flush && !gen1() ? sizeof fl : 8); b->wl->openGate();
 		}
 		/* frames the card finds the moment after a command, and those offered meanwhile */
 		offer(30);
-		if (!stuck) for (const Q &q : queues()) if (q.id >= 0) sent(q, 7);
+		if (!stuck && (!slow || nowMs() >= slowAt)) for (const Q &q : queues()) if (q.id >= 0) { sent(q, per); slowAt = nowMs() + slow; }
 		busy = false;
 	}
 	void flushed(const Q &q)                        /* thrown away: not on the air */
 	{
 		unsigned long t = taken, c = clear, k = keyless, e = eapol;
+		thrown += (q.to - q.from) & (kDataQueueSize - 1);
 		sent(q, kDataQueueSize);
 		taken = t; clear = c; keyless = k; eapol = e;
 	}
@@ -165,6 +197,9 @@ int main()
 		{
 			Sending s(card);
 			for (int i = 0; i < 1000 && s.b->linkState == kLinkUp; i++) {
+#ifndef OLD_DRIVER
+				s.b->txMeter.limit = kDataQueueSize - 1;        /* (as if management and empty frames had taken the spare places) */
+#endif
 				s.offer(400);                   /* the queue is full when message 3 comes */
 				s.newKey();
 				IOSleep(1);
@@ -192,30 +227,102 @@ int main()
 				s.offer(400);
 				s.b->doDisconnect(3, i & 1);
 				for (int j = 0; j < 5; j++) IOSleep(1);
-				T(s.b->send("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after leaving");
+				T(s.b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after leaving");
 				s.joined();
 			}
 			T(!s.clear && !s.keyless, "leaving 200 times: %lu of the wrong kind, %lu at the wrong moment", s.clear, s.keyless);
 		}
-		if (!s_gen1(card)) {    /* the card answers commands but keeps its frames */
+#ifndef OLD_DRIVER
+		{       /* the card answers commands but keeps its frames */
 			Sending s(card);
 			s.offer(20); s.stuck = true;
 			s.b->doDisconnect(3, false);
 			T(!s.orphans, "the key is gone, frames are left");
 			T(s.b->fwDead, "a card that keeps frames is not started anew");
 		}
-		if (!s_gen1(card)) {
+		{
 			Sending s(card);
 			s.offer(20); s.stuck = true;
 			s.newKey();
 			T(!s.orphans, "the key was taken from under waiting frames");
 			T(s.b->linkState == kLinkDown, "still up after a key that could not be changed");
 		}
+#endif
+#ifndef OLD_DRIVER
+		/* reports that get lost, and a slow link. A report speaks for all before it, so only the last one can be missed;
+		 * what is thrown away was not on the air */
+		struct { const char *what; int lose; unsigned slow, per, frames; bool stays, thrown; uint64_t most; } odd[] = {
+			{ "the last report lost", 1, 0, 7, 100, true, false, 700 },
+			{ "half of all reports lost", 2, 0, 7, 100, true, false, 1100 },
+			{ "all reports lost", 3, 0, 7, 100, !s_gen1(card), false, 2800 },
+			{ "a full queue, 5 ms a frame", 0, 5, 1, 400, true, false, 2800 },
+			{ "a full queue, 30 ms a frame", 0, 30, 1, 400, true, true, 4800 },
+		};
+		for (auto &o : odd) {
+			Sending s(card);
+			s.load = false; s.per = o.per; s.slow = o.slow;
+			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? rand() & 1 : o.lose == 3; };
+			for (int i = 0; i < 20 && s.b->linkState == kLinkUp; i++) {
+				s.nulls = s.taken = 0; s.lose = nullptr; s.lose = lose;
+				s.b->txMeter.limit = s.b->txMeter.most;        /* the queue as long as it can get */
+				s.load = true; s.offer(o.frames); s.load = false;
+				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t;
+				T(t <= o.most, "%s: a new key took %llu ms", o.what, (unsigned long long)t);
+				T(o.stays == (s.b->linkState == kLinkUp), "%s: the link %s", o.what, o.stays ? "went" : "stays up without proof");
+				T((s.thrown != 0) == o.thrown || o.lose == 3, "%s: %lu frames thrown away", o.what, s.thrown);
+				if (!i) printf("%s, %s: %llu ms, %lu empty frames, %lu thrown away\n", card.name, o.what, (unsigned long long)t, s.nulls, s.thrown);
+			}
+			T(!s.clear && !s.keyless && !s.orphans, "%s: %lu, %lu of the wrong kind, orphans %d", o.what, s.clear, s.keyless, s.orphans);
+			if (!o.stays) continue;
+			s.lose = nullptr; s.lose = lose;
+			s.load = true; s.offer(o.frames); s.load = false; IOSleep(1);
+			uint64_t t = nowMs(); s.b->doDisconnect(3, false); t = nowMs() - t;
+			T(!s.b->fwDead && !s.orphans && t < 700, "%s: leaving took %llu ms, card anew %d, frames under no key %d", o.what, (unsigned long long)t, s.b->fwDead, s.orphans);
+		}
+		{       /* the same link, but the frames come as they do in life: the answer to message 1 never waits longer than an access point does */
+			Sending s(card);
+			s.b->txMeter.limit = 2 * ANX_TX_LEAST; s.slow = 30; s.per = 1; uint64_t worst = 0, begin = nowMs(); uint32_t behind = 0;
+			for (int i = 0; i < 20; i++) {
+				for (int j = 0; j < 3000; j++) IOSleep(1);
+				uint32_t n = s.b->txWaiting(); if (n > behind) behind = n;
+				uint64_t t = nowMs(); s.newKey(); t = nowMs() - t; if (t > worst) worst = t;
+			}
+			T(behind <= 33, "a slow link: %u frames before the answer", behind);
+			T(worst < 1100 && !s.thrown && s.b->linkState == kLinkUp, "a slow link: %llu ms for a new key, %lu thrown away", (unsigned long long)worst, s.thrown);
+			T(s.taken * 30 > (nowMs() - begin) * 9 / 10, "a slow link: only %lu frames sent in %llu ms", s.taken, (unsigned long long)(nowMs() - begin));
+			s.slow = 0; s.per = 60; unsigned long was = s.taken;
+			for (int j = 0; j < 2000; j++) IOSleep(1);
+			T(s.b->txMeter.limit > 60 && s.taken - was > 100000, "fast again: %u at once, %lu sent", s.b->txMeter.limit, s.taken - was);
+		}
+		{       /* one frame on a quiet link, its report lost: no reason to start the card anew. A card that stands still is one */
+			Sending s(card);
+			s.lose = [&](bool) { return !s.lost; };
+			s.offer(1); s.load = false;
+			for (int i = 0; i < 11000; i++) IOSleep(1);
+			T(s.b->txPending(), "nothing waits");
+			s.b->periodic();
+			T(!s.b->fwDead && !s.b->txPending(), "one lost report starts the card anew");
+			s.load = true; s.offer(1); s.load = false; s.stuck = true;
+			for (int i = 0; i < 11000; i++) IOSleep(1);
+			s.b->periodic();
+			T(s.b->fwDead, "a card that stands still goes on");
+		}
+#endif
+#ifndef OLD_DRIVER
+		for (int up = 0; up < 2; up++) {        /* message 1 comes early in a scan of four seconds */
+			Sending s(card);
+			if (!up) s.b->keysSet = false;
+			uint64_t t = nowMs(); s.scanEnds = t + 4000; s.keyAt = t + 300; s.b->scanning = true;
+			int r = s.b->finishScan(t); t = nowMs() - t;
+			T(!r && (up ? t < 400 : t >= 4000), "a key message during a scan: the scan ends after %llu ms (%d), up %d", (unsigned long long)t, r, up);
+			T(s.b->events & EV_EAPOL, "the key message is forgotten");
+		}
+#endif
 		{       /* the firmware is gone, macOS goes on sending */
 			Sending s(card);
 			s.offer(100);
 			s.b->fwDead = true; s.b->dropDevice(kWiFiErrIO);
-			T(s.b->send("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
+			T(s.b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
 		}
 		{       /* up, but no key was ever set: nothing may leave, whatever the card would do */
 			Sending s(card);

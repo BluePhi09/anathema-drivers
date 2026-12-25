@@ -1,0 +1,257 @@
+/*
+ * The pairwise key changes, and the link ends, while macOS sends without a pause (host test): Rtw89Backend.cpp on kit.h, rtw89_sta.c
+ * and Realtek's code below it, and a card that looks at every frame when it sends it (sending_card.c).
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#include "../host/kit.h"
+enum { kIOPCIConfigSubSystemVendorID = 0x2c };
+#define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
+#define anx_wpa_wants_snonce testWpaWants
+#include "../../src/rtw89/Rtw89Backend.cpp"
+#include <unistd.h>
+#ifdef OLD_DRIVER                                       /* a driver from before send(): shows what this test finds in it */
+#define SEND tx
+#else
+#define SEND send
+#endif
+
+extern "C" {
+extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;
+extern int card_lose, card_dumb, card_stuck, card_has_key, card_slow;
+int card_begin(void); int card_associate(uint8_t bssid[6]); void card_time(unsigned); unsigned card_keeps(void); void card_anew(void);
+void card_second(void); unsigned card_limit(unsigned set); bool card_given_up(void); extern uint64_t (*host_clock)(void); void card_on_sleep(void (*)(void)); void card_commands(unsigned);
+bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
+bool anx_fw_need(const char *const *, unsigned) { return true; }
+}
+void rtw_xnu_reserve() {} void rtw_xnu_detach() {} void rtw_xnu_kick() {} void rtw_xnu_run(bool) {}
+bool rtw_xnu_attach(IOPCIDevice *, void (*)(void *), void *) { return true; }
+void rtw_xnu_counts(struct rtw_xnu_counts *c) { memset(c, 0, sizeof *c); }
+
+static int bad, wpaSays;
+int testWpaInput(struct anx_wpa *w, const uint8_t *, size_t, uint8_t *out, size_t *n)
+{
+	if (wpaSays & ANX_WPA_EV_INSTALL_PTK)
+		for (unsigned i = 0; i < 16; i++) w->ptk[32 + i] = (uint8_t)rand();
+	memset(out, 0x11, 99); *n = 99;
+	return wpaSays;
+}
+int testWpaWants(const struct anx_wpa *, const uint8_t *, size_t) { return 0; }
+
+struct Client : WiFiBackendClient {
+	unsigned fatal = 0, space = 0;
+	void wifiScanResult(const WiFiScanResult &) override {}
+	void wifiScanDone(int) override {}
+	void wifiLinkChanged(uint32_t, int) override {}
+	void wifiRxPacket(const uint8_t *, size_t) override {}
+	void wifiTxSpace() override { space++; }
+	void wifiFatalError(int) override { fatal++; }
+} cl;
+static Rtw89Backend *b;
+static bool load = true;
+static unsigned long offered;
+static unsigned per = 40, every = 1; static uint64_t due;       /* the card sends PER frames every EVERY ms */
+
+static void offer(unsigned n)
+{
+	static const uint8_t e[100] = { 2, 9, 9, 9, 9, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	for (; load && n; n--) if (b->SEND(e, sizeof e) != kWiFiOK) break; else offered++;
+}
+static void tick()                                      /* somebody sleeps: macOS sends, the card sends */
+{
+	static bool busy;
+	if (busy) return;
+	busy = true;
+	offer(30);
+	if (!b->pushLock->held) b->service();
+	usleep(30);                                     /* the driver's own threads */
+	bool now = nowMs() >= due;
+	if (now) due = nowMs() + (every > 1 ? every : 0);
+	card_time(now ? per : 0);
+	offer(30);
+	busy = false;
+}
+#define T(c, ...) do { if (!(c)) { bad++; printf("FAIL: "); printf(__VA_ARGS__); putchar('\n'); } } while (0)
+
+static void fill() { for (int i = 0; i < 6; i++) { offer(128); if (!b->pushLock->held) b->service(); usleep(30); } }
+static int key(uint8_t n)
+{
+	WiFiKey k = {}; k.pairwise = 1; k.cipher = kCipherCCMP; k.keyLen = 16; k.key[0] = n; k.key[1] = (uint8_t)rand(); k.key[2] = (uint8_t)rand();
+	return b->setKey(k);
+}
+static void joined()
+{
+	load = false;
+	card_anew();
+#ifndef OLD_DRIVER
+	b->startAnew = false;
+#endif
+	b->events = 0; b->up = true;
+	bzero(b->inUse, sizeof b->inUse);
+	int r = card_associate(b->cur->r.bssid);
+	T(!r, "association: %d", r);
+	b->setLink(kLinkAssociating, 0); b->setLink(kLinkKeying, 0);
+	load = true;
+	unsigned long was = offered; fill();
+	T(offered == was, "data taken before the key");
+	r = key(1);
+	T(!r && b->linkState == kLinkUp, "first key: %d", r);
+}
+static bool clean(const char *what)
+{
+	bool ok = !card_seen.clear && !card_seen.keyless;
+	T(!card_seen.early, "%s: %lu new keys before the card had finished with the old one", what, card_seen.early);
+	T(ok, "%s: %lu frames of the wrong kind, %lu at the wrong moment, of %lu", what, card_seen.clear, card_seen.keyless, card_seen.data);
+	memset(&card_seen, 0, sizeof card_seen);
+	return ok;
+}
+static void newKey() { wpaSays = ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_DONE; b->eapolLen = 99; b->rekey(); }
+
+int main()
+{
+	kitQuiet = !getenv("LOUD");
+	if (!card_begin()) { puts("test_sending: not run (RTW89_FW not set)"); return 0; }
+	IOPCIDevice pci;
+	b = new Rtw89Backend(&pci, &cl);
+	KIT_CHECK(b->attach(), "attach");
+	kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
+	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
+	joined();
+
+	uint64_t longest = 0;
+	int n = getenv("KEYS") ? atoi(getenv("KEYS")) : 1000;
+	for (int i = 0; i < n && b->linkState == kLinkUp; i++) {
+		fill();
+		card_slow = i % 4 * 5; card_commands((unsigned)rand() % 256);
+		uint64_t t = kitNs; newKey(); t = kitNs - t;
+		if (t > longest) longest = t;
+		IOSleep(1);
+	}
+	T(b->linkState == kLinkUp, "the link did not live through the new keys");
+	while (card_keeps()) { load = false; IOSleep(1); }
+	load = true;
+	T(card_seen.eapol == (unsigned long)n, "%lu of %d answers sent", card_seen.eapol, n);
+	T(card_seen.data > 100ul * (unsigned)n, "only %lu frames sent", card_seen.data);
+	T(longest < 1000000000ull, "%llu ms for a new key", (unsigned long long)longest / 1000000);
+	printf("%d new keys: %lu frames looked at, %llu ms at most for one\n", n, card_seen.data, (unsigned long long)longest / 1000000);
+	clean("new keys");
+	unsigned long was = offered; IOSleep(1); IOSleep(1);
+	T(offered > was, "nothing goes on after a new key");
+
+	for (int i = 0; i < 200; i++) { fill(); T(key((uint8_t)i) == kWiFiOK, "setKey"); IOSleep(1); }
+	clean("200 new keys by setKey()");
+
+	{       /* a new group key: sending goes on */
+		uint8_t g[16] = { 7 }, rsc[6] = {};
+		fill();
+		was = offered; T(b->installKey(false, 1, g, 16, rsc) == kWiFiOK, "group key"); for (int i = 0; i < 40 && offered == was; i++) IOSleep(1);   /* (512 frames wait) */
+		T(offered > was, "a new group key holds sending");
+		clean("a new group key");
+	}
+	for (int i = 0; i < 200; i++) {
+		fill();
+		b->doDisconnect(3, i & 1);
+		for (int j = 0; j < 5; j++) IOSleep(1);
+		T(b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after leaving");
+		T(!(b->events & EV_FW_ERROR), "a card that sent all is started anew");
+		joined();
+	}
+	T(card_seen.bye >= 100, "%lu farewells of 100", card_seen.bye);
+	clean("leaving 200 times");
+	/* the card answers commands but keeps its frames, and sends them later all the same */
+	fill(); card_stuck = 1;
+	b->doDisconnect(3, false);
+	card_stuck = 0; for (int j = 0; j < 100; j++) IOSleep(1);
+	clean("leaving a card that keeps its frames");
+	T(b->events & EV_FW_ERROR, "a card that keeps its frames is not started anew");
+	joined();
+	fill(); card_stuck = 1;
+	newKey();
+	card_stuck = 0; for (int j = 0; j < 100; j++) IOSleep(1);
+	clean("a new key for a card that keeps its frames");
+	T(b->linkState == kLinkDown, "still up after a key that could not be changed");
+	/* reports that get lost, and a slow link */
+	struct { const char *what; int lose, dumb; unsigned per, every; bool stays, thrown; uint64_t most; } odd[] = {
+		{ "the last report lost", -1, 0, 40, 1, true, false, 700 },
+		{ "one report in ten lost", 10, 0, 40, 1, true, false, 700 },
+		{ "all reports lost", 1, 0, 40, 1, true, false, 700 },
+		{ "one in ten lost, no word from the card", 10, 1, 40, 1, false, false, 1700 },
+		{ "a full queue, 4 ms a frame", 0, 0, 1, 4, true, false, 3300 },
+		{ "a full queue, 30 ms a frame", 0, 0, 1, 30, true, true, 2700 },
+	};
+	for (auto &o : odd) {
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		memset(&card_seen, 0, sizeof card_seen);
+		card_lose = o.lose; card_dumb = o.dumb; per = o.per; every = o.every;
+		uint64_t longest = 0;
+		for (int i = 0; i < 10 && b->linkState == kLinkUp; i++) {
+			card_limit(1024);                       /* the queue as long as it can get */
+			load = true; offer(300); load = false; b->service();
+			uint64_t t = nowMs(); newKey(); t = nowMs() - t;
+			if (t > longest) longest = t;
+		}
+		T(o.stays == (b->linkState == kLinkUp), "%s: the link %s", o.what, o.stays ? "went" : "stays up without proof");
+		T(longest <= o.most, "%s: %llu ms for a new key", o.what, (unsigned long long)longest);
+		T((card_seen.thrown != 0) == o.thrown || !o.stays, "%s: %lu frames thrown away", o.what, card_seen.thrown);
+		T(!card_seen.orphans || !o.stays, "%s: %lu frames in the card while its key changed", o.what, card_seen.orphans);
+		printf("%s: %llu ms at most for a new key, %lu lost, %lu taken back, %lu thrown away\n", o.what, (unsigned long long)longest, card_seen.lost, card_seen.back, card_seen.thrown);
+		clean(o.what);
+		if (!o.stays) { per = 40; every = 1; continue; }
+		load = true; offer(300); load = false; b->service();
+		uint64_t t = nowMs(); b->doDisconnect(3, false); t = nowMs() - t;
+		T(!(b->events & EV_FW_ERROR), "%s: leaving starts the card anew", o.what);
+		printf("    leaving %llu ms\n", (unsigned long long)t);
+		clean(o.what); per = 40; every = 1;
+	}
+	{       /* no report at all for a while, no new key: macOS sends until the rings are full, and then goes on */
+		joined();
+		card_lose = 1; load = true;
+		for (int i = 0; i < 300; i++) IOSleep(1);
+		unsigned long full = card_seen.data;
+		for (int i = 0; i < 300; i++) IOSleep(1);
+		T(card_seen.data == full, "the rings never got full");
+		card_lose = 0;
+		int s = 0;
+		for (; s < 8 && card_seen.data == full; s++) { for (int i = 0; i < 1000; i++) IOSleep(1); card_second(); IOSleep(1); IOSleep(1); }
+		T(card_seen.data > full && s <= 4, "nothing goes any more after reports were lost, %d s", s);
+		T(b->linkState == kLinkUp && !(b->events & EV_FW_ERROR), "lost reports end the link");
+		printf("rings full of lost reports: sending goes on after %d s\n", s);
+		clean("rings full of lost reports");
+		/* a card that keeps its frames: thrown away after ten seconds */
+		fill(); card_stuck = 1;
+		for (s = 0; s < 20 && !card_given_up(); s++) { for (int i = 0; i < 1000; i++) IOSleep(1); card_second(); }
+		T(s >= 10 && s <= 15, "a card that sends nothing: %d s", s);
+	}
+	{       /* a slow link, sending all the time: the answer to message 1 finds few frames before it */
+		joined(); clean("before the slow link");
+		per = 1; every = 30; load = true;
+		uint64_t worst = 0, begin = nowMs(); unsigned behind = 0;
+		for (int i = 0; i < 20; i++) {
+			for (int j = 0; j < 3000; j++) IOSleep(1);
+			if (card_keeps() > behind) behind = card_keeps();
+			uint64_t t = nowMs(); newKey(); t = nowMs() - t;
+			if (t > worst) worst = t;
+		}
+		T(b->linkState == kLinkUp && behind <= 36 && worst < 1200 && !card_seen.thrown, "a slow link: %u frames before the answer, %llu ms for a new key, %lu thrown away",
+		    behind, (unsigned long long)worst, card_seen.thrown);
+		T(card_seen.data * 30 > (nowMs() - begin) * 9 / 10, "a slow link: only %lu sent in %llu ms", card_seen.data, (unsigned long long)(nowMs() - begin));
+		printf("a slow link, sending all the time: %u frames before the answer, %llu ms for a new key\n", behind, (unsigned long long)worst);
+		per = 40; every = 1;
+		for (int j = 0; j < 2000; j++) IOSleep(1);
+		T(card_limit(0) >= 60, "fast again, but only %u frames at once", card_limit(0));
+		clean("a slow link");
+	}
+	joined();
+	fill();                                                 /* up, but no key was ever set */
+	b->doDisconnect(3, false); IOSleep(1);
+	b->keysSet = false; b->setLink(kLinkUp, 0);
+	was = offered; offer(5);
+	T(offered == was, "frames taken before the key");
+	b->setLink(kLinkDown, 0);
+	joined();
+	fill(); b->probed = false; b->fatal();                  /* the firmware is gone, macOS goes on sending */
+	T(b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
+	printf(bad ? "%d FAILED\n" : "test_sending: ok\n", bad);
+	fflush(stdout); _exit(bad != 0);
+}

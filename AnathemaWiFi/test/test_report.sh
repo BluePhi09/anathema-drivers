@@ -15,4 +15,9 @@ has '8086:06f0 rev 00 subsystem 1a56:1652'; has 'card found: Killer Wi-Fi 6 AX16
 has 'firmware iwlwifi-QuZ-a0-hr-b0-77.ucode: release/core74::3cda2a2c'; has 'NVM version 0x1227, SKU 0x1f, tx/rx antennas 0x3/0x3, 51 channels, LAR on'; has 'joins tried: 1, worked: 1'; has 'joined, channel 40'
 has '4-way handshake: MIC check failed (wrong password?)'; has 'so far 74276 frames received, 1298 not taken: 1290 sent twice, 8 replayed, 0 unencrypted, 0 in pieces'; has 'driver lines: 21, of them not shown: 3'
 if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
+# Realtek's, from the model of the card (names made up)
+WIFI_REPORT_TEST=report-realtek sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '10ec:c852 rev 01 subsystem 1a3b:5600'; has 'realtek: Firmware version 0.27.138.1'; has 'card started, firmware 0.27.138.1'; has 'networks found: 14 in the last (9 on 5 GHz, strongest -41 dBm)'
+has 'joins tried: 1, worked: 1'; has 'joined, channel 11'; has 'after 30 s: channel 36, 80 MHz wide'; has 'realtek: something about (address) here'
+if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f

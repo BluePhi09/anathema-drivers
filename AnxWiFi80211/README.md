@@ -29,6 +29,8 @@ A build that asks for it (`M27_WIFI_QWX=1`, see "Firmware") also has a Qualcomm 
 | WCN6855 ("QCNFA765", Wi-Fi 6E M.2 cards and laptops) | 1103 | `ath11k/WCN6855/hw2.0` |
 | QCA6390 | 1101 | `ath11k/QCA6390/hw2.0` |
 
+The MediaTek MT7921/MT7922 and the Realtek RTL8852CE have sections of their own below.
+
 | kext | bundle id | what macOS sees | how a network is chosen |
 |------|-----------|-----------------|-------------------------|
 | `AnxWiFi80211` (this directory) | `net.summyt.anathema.io80211` | a real Wi-Fi interface (IO80211Family): System Settings > Wi-Fi scans, lists networks, joins open and WPA2 networks; airportd runs the WPA2 handshake | the normal macOS UI (System Settings, `networksetup`) |
@@ -216,6 +218,29 @@ Limits, besides those above for all cards:
   seconds without a network.
 - The access point's WMM parameters are not used, and the power constraint it may announce is not applied.
 - Nothing is sent to keep an idle link alive. Whether MediaTek's firmware does that by itself is not known without a card.
+
+## Realtek RTL8852CE
+
+A third chip backend, `../AnathemaWiFi/src/rtw89`, drives the RTL8852CE (PCI 10ec:c852, Wi-Fi 6E). The chip code is Realtek's rtw89 driver
+from Linux 7.3.8, taken under its BSD-3-Clause option and nearly unchanged; what it expects from Linux around it is written for this
+project. Add `M27_WIFI_RTW89=1` to the stick build. It downloads Realtek's firmware from linux-firmware (`rtw8852c_fw-2.bin`, pinned,
+hash checked by the download and again by the build), embeds it, and puts Realtek's licence and the driver's next to the stick.
+`build.sh` alone takes `RTW89_FW_DIR=dir`. The driver people get (`WIFI_FW=files`) has the Realtek code but no firmware: it reads
+`rtw8852c_fw-2.bin` from the installed system, where the person's PC puts it after Realtek's licence was accepted. The sister chips
+(8851BE, 8852AE, 8852BE, 8922AE) have no code here, no personality names them, and the hardware check says "not yet".
+
+**Radio rules.** Channels are always this project's world table (`src/world/world_channels.h`): 1-11 free; 12, 13 and all of 5 GHz only
+where an access point is heard, and never a probe request there; no 14, nothing above 165, no 6 GHz. Power comes from Realtek's own
+tables for "worldwide". `net.anxwifi.country` is not used.
+
+**Tested only in QEMU, on our own model of the chip, with Realtek's real firmware file downloaded to it. No real card has run this
+yet.** The commands the driver gives the firmware were compared byte by byte with those of unchanged Linux on the same model.
+
+Limits, besides those above for all cards:
+
+- One Realtek card at a time. 2.4 GHz with 20 MHz only.
+- When the access point moves to another channel, the driver leaves and joins it again there: some seconds without a network.
+- Power saving is off.
 
 ## How it was written: clean room
 
