@@ -6,6 +6,10 @@ cd "$(dirname "$0")/.." || exit 1
 bad=0 n=0
 while IFS= read -r f; do
 	n=$((n + 1))
+	# one that only looks at the device in probe(), and closes it there, holds nothing afterwards (AnathemaDriveGuard)
+	awk '/[ *]probe\(/ { on = 1 } !on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q -e '->open(this' ||
+		{ awk '/[ *]probe\(/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
+			{ echo "$f: probe() opens its device and never closes it"; bad=1; }; continue; }
 	# the function that IOKit calls then, up to its closing brace, or a helper of ours that it names
 	awk '/(didTerminate|willTerminate|shutDownGated)\(/ && /\{/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
 		{ echo "$f: closes its device only in stop()"; bad=1; }
