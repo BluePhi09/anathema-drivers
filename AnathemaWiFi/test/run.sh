@@ -34,6 +34,14 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 "$t/test_scan_plan"
+# the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
+sh test/host/forward.sh "$t/inc"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/$(basename $f).o"; O="$O $t/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_alloc"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"

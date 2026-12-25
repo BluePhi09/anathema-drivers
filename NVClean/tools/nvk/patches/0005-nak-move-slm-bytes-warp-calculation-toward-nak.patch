@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mel Henning <mhenning@darkrefraction.com>
+Date: Fri, 11 Dec 2026 16:15:59 -0500
+Subject: [PATCH] nak: Move slm bytes/warp calculation toward nak
+
+Reviewed-by: Mary Guillemard <mary@mary.zone>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47369>
+(cherry picked from Mesa's main, commit 44756a837a5814b8d6d2b7af096f31d4c40b9e7e)
+License: MIT
+---
+ src/nouveau/compiler/nak.h            |  9 +++++++++
+ src/nouveau/vulkan/nvk_cmd_buffer.c   |  4 ++--
+ src/nouveau/vulkan/nvk_cmd_dispatch.c |  4 ++--
+ src/nouveau/vulkan/nvk_device.c       | 13 +++----------
+ src/nouveau/vulkan/nvk_device.h       |  3 +--
+ 5 files changed, 17 insertions(+), 16 deletions(-)
+
+diff --git a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
+index a1c1a45..854c03a 100644
+--- a/src/nouveau/compiler/nak.h
++++ b/src/nouveau/compiler/nak.h
+@@ -269,6 +269,15 @@ struct nak_shader_info {
+ };
+ #pragma GCC diagnostic pop
+ 
++/* Combined slm and crs size per warp */
++static inline uint32_t
++nak_shader_info_slm_bytes_per_warp(const struct nak_shader_info* info)
++{
++   assert(info->slm_size < (1 << 24));
++   assert(info->crs_size <= (1 << 20));
++   return info->slm_size * 32 + info->crs_size;
++}
++
+ struct nak_shader_bin {
+    struct nak_shader_info info;
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index d656491..dcfe124 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -909,8 +909,8 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+          container_of(shaders[i], struct nvk_shader, vk);
+ 
+       if (shader != NULL) {
+-         nvk_device_ensure_slm(dev, shader->info.slm_size,
+-                                    shader->info.crs_size);
++         uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
++         nvk_device_ensure_slm(dev, size);
+       }
+ 
+       if (stages[i] == MESA_SHADER_COMPUTE ||
+diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+index c9b20ce..d248174 100644
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -378,8 +378,8 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+    }
+ 
+    if (shader != NULL) {
+-      nvk_device_ensure_slm(dev, shader->info.slm_size,
+-                                 shader->info.crs_size);
++      uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
++      nvk_device_ensure_slm(dev, size);
+    }
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+index 3828ecc..cc06017 100644
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -59,16 +59,11 @@ nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
+ static VkResult
+ nvk_slm_area_ensure(struct nvk_device *dev,
+                     struct nvk_slm_area *area,
+-                    uint32_t slm_bytes_per_lane,
+-                    uint32_t crs_bytes_per_warp)
++                    uint32_t bytes_per_warp)
+ {
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+    VkResult result;
+ 
+-   assert(slm_bytes_per_lane < (1 << 24));
+-   assert(crs_bytes_per_warp <= (1 << 20));
+-   uint64_t bytes_per_warp = slm_bytes_per_lane * 32 + crs_bytes_per_warp;
+-
+    /* The hardware seems to require this alignment for
+     * NV9097_SET_SHADER_LOCAL_MEMORY_E_DEFAULT_SIZE_PER_WARP
+     */
+@@ -487,10 +482,8 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+ VkResult
+ nvk_device_ensure_slm(struct nvk_device *dev,
+-                      uint32_t slm_bytes_per_lane,
+-                      uint32_t crs_bytes_per_warp)
++                      uint32_t bytes_per_warp)
+ {
+    return nvk_slm_area_ensure(dev, &dev->slm,
+-                              slm_bytes_per_lane,
+-                              crs_bytes_per_warp);
++                              bytes_per_warp);
+ }
+diff --git a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
+index 82188c4..60c6758 100644
+--- a/src/nouveau/vulkan/nvk_device.h
++++ b/src/nouveau/vulkan/nvk_device.h
+@@ -67,8 +67,7 @@ struct nvk_device {
+ VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+ 
+ VkResult nvk_device_ensure_slm(struct nvk_device *dev,
+-                               uint32_t slm_bytes_per_lane,
+-                               uint32_t crs_bytes_per_warp);
++                               uint32_t bytes_per_warp);
+ 
+ static inline const struct nvk_physical_device *
+ nvk_device_physical(const struct nvk_device *dev)

@@ -5,6 +5,8 @@
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include <libkern/version.h>
 #include "kext.h"
 #include "../accel.h"
@@ -258,6 +260,8 @@ bool NVCleanGPU::setUpInterrupt()
     if (msi >= 0) index = msi;
     irqLoop = IOWorkLoop::workLoop();
     if (!irqLoop) return false;
+    irqBack = IOTimerEventSource::timerEventSource(this, interruptBack);
+    if (!irqBack || irqLoop->addEventSource(irqBack) != kIOReturnSuccess) { OSSafeReleaseNULL(irqBack); return false; }
     irq = IOInterruptEventSource::interruptEventSource(this, interrupt, pci, index);
     if (!irq || irqLoop->addEventSource(irq) != kIOReturnSuccess) { OSSafeReleaseNULL(irq); return false; }
     desc.msi = msi >= 0;
@@ -268,28 +272,39 @@ bool NVCleanGPU::setUpInterrupt()
 }
 
 // On the event source's work loop thread, never in the primary interrupt: the resource manager's handler takes
-// sleeping locks. A level-triggered line the GPU keeps asserting while RM is not ready to clear it would run this
-// thread without pause; past kStormLimit unclaimed interrupts in one second the source is switched off and RM goes on
-// by polling (its GSP message queue does not need the interrupt).
+// sleeping locks. An interrupt that never stops (irqguard.h) is left alone for a while and RM goes on by polling (its
+// GSP message queue does not need the interrupt).
 void NVCleanGPU::interrupt(OSObject *owner, IOInterruptEventSource *src, int)
 {
-    static const uint32_t kStormLimit = 2000;
     NVCleanGPU *g = (NVCleanGPU *)owner;
     mk_stack_probe("interrupt");
-    int ours = nvc_gpu_interrupt();
-    uint64_t now = mk_now_ns();
-    if (ours) g->irqOurs++; else { g->irqNotOurs++; g->irqWindowNotOurs++; }
-    if (now - g->irqWindowNs >= 1000000000ULL) { g->irqWindowNs = now; g->irqWindowNotOurs = 0; }
-    if (now - g->irqTraceNs >= 100000000ULL || g->irqOurs + g->irqNotOurs == 1) {
+    const int what = nvc_irq_message(&g->irqGuard, g->desc.msi, nvc_gpu_interrupt, mk_now_ns);
+    if (what == NVC_IRQ_PAUSED) return;
+    const uint64_t now = mk_now_ns();
+    if (now - g->irqTraceNs >= 100000000ULL) {
         g->irqTraceNs = now;
-        mk_trace("irq: %u from the GPU, %u not", g->irqOurs, g->irqNotOurs);
+        mk_trace("irq: %u from the GPU, %u not", g->irqGuard.all_ours, g->irqGuard.all_not_ours);
     }
-    if (g->irqWindowNotOurs > kStormLimit && !g->irqStopped) {
-        g->irqStopped = true;
-        src->disable();
-        mk_trace_error("irq: %u unclaimed interrupts in one second: interrupt source switched off", g->irqWindowNotOurs);
-        mk_console("nvclean: interrupt storm from the card; its interrupt is switched off");
+    if (what == NVC_IRQ_STUCK) {
+        src->disable();                 // the pause itself is kept by irqguard.h
+        mk_trace_error("irq: %u unclaimed interrupts in one second, %u claimed: off for %u ms", g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms);
+        mk_console("nvclean: interrupt storm from the card (%u unclaimed, %u claimed in a second); its interrupt is off for %u s",
+                   g->irqGuard.not_ours, g->irqGuard.ours, g->irqGuard.pause_ms / 1000);
+        g->irqBack->setTimeoutMS(g->irqGuard.pause_ms);
+    } else if (what == NVC_IRQ_BUSY) {
+        mk_log("irq: busy: %u unclaimed among %u claimed interrupts within a second (messages of events cleared already)",
+               g->irqGuard.not_ours, g->irqGuard.ours);
     }
+}
+
+// Messages that came meanwhile are lost, and the card sends none for what is pending already: RM looks once.
+void NVCleanGPU::interruptBack(OSObject *owner, IOTimerEventSource *)
+{
+    NVCleanGPU *g = (NVCleanGPU *)owner;
+    if (!nvc_irq_resume(&g->irqGuard, mk_now_ns())) return;
+    g->irq->enable();
+    nvc_gpu_interrupt();
+    mk_console("nvclean: the card's interrupt is on again after %u ms", g->irqGuard.pause_ms);
 }
 
 void NVCleanGPU::progress(void *ctx, const char *stage, int done, int ok)
@@ -297,9 +312,10 @@ void NVCleanGPU::progress(void *ctx, const char *stage, int done, int ok)
     if (done && !ok) mk_log("stage failed: %s", stage);
 }
 
-bool NVCleanGPU::begin(UpFn fn, void *ctx)
+bool NVCleanGPU::begin(UpFn fn, void *ctx, RecordFn record)
 {
     upFn = fn;
+    recordFn = record;
     upCtx = ctx;
     pci->retain();      // never given back: RM reads the card's config space through it and is not stopped once it runs
     pci->setMemoryEnable(true);
@@ -319,7 +335,12 @@ void NVCleanGPU::thread(void *arg)
     const int opened = persist_open(30000);
     mk_stack_report("state file");     // the Data volume's open and read on this thread
     reset_reason_note();
-    if (opened != 0) {
+    const bool rests = g->recordFn && !g->recordFn(g->upCtx, opened == 0) && opened == 0;
+    if (rests) {
+        mk_console("nvclean: the last start stopped while starting the card: leaving it alone for this one");
+        mk_trace_pin("the last start stopped while starting the card: left alone for this one");
+        persist_result("skipped");
+    } else if (opened != 0) {
         mk_console("nvclean: the card did not finish starting in the last boots: leaving it alone for this boot. The next "
                    "boot tries once more; nvc_force=1 always starts it, nvc=0 never.");
         mk_trace_pin("the card did not finish starting in the last boots: left alone for this boot");
@@ -377,11 +398,13 @@ void NVCleanGPU::thread(void *arg)
 void NVCleanGPU::end()
 {
     ended = true;
+    if (irqBack) { irqBack->cancelTimeout(); if (irqLoop) irqLoop->removeEventSource(irqBack); }     // first: it switches irq on
     if (irq) { irq->disable(); if (irqLoop) irqLoop->removeEventSource(irq); }
 }
 
 void NVCleanGPU::free()
 {
+    OSSafeReleaseNULL(irqBack);
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(irqLoop);
     IOService::free();
@@ -450,4 +473,16 @@ void NVCleanRender::free()
 {
     OSSafeReleaseNULL(gpu);
     IOService::free();
+}
+
+// cardLost: launchd takes a SIGTERM from the kernel as a shutdown "initiated by kernel", ends the programs and the disks in order and starts the PC
+// again (27.3: 10 s to the restart in a headless one; no program can send it that signal). Nobody can be asked first, for nothing can be
+// seen any more. A program that waits for the card may hold it up: the picture has been gone for some seconds already, and it must not
+// stand still for more than a minute. anxcardrestart=2, a test: only the reset at the end of that time.
+void nvc_restart(void)
+{
+    if (mk_boot_arg("anxcardrestart", 1) != 2) proc_signal(1, SIGTERM);
+    IOSleep(45000);
+    mk_console("nvclean: macOS did not restart within 45 s: the machine is reset");
+    PEHaltRestart(kPERestartCPU);
 }

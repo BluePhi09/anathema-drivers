@@ -53,6 +53,8 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/fcntl.h>
@@ -82,6 +84,7 @@ static vfs_context_t ctx;
 static char stage[128] = "loaded";   // under traceLock, so that a new stage never waits for the disk to be set
 static char result[16] = "running";
 static unsigned attempts;
+static bool bootDied;
 static IOService *owner;
 static char *recBuf;                    // kRecord bytes, composed under lock
 static off_t histAt;                    // this boot's line in the history (all under lock)
@@ -340,6 +343,7 @@ unsigned trace_panic_lines(char (*out)[200], unsigned max)
 }
 
 int mk_start_died(void) { return attempts != 0; }
+int mk_boot_died(void) { return bootDied; }
 
 // The newest trace line as text, for the console progress line.
 static void lastTrace(char *out, size_t size)
@@ -605,22 +609,6 @@ static void writeLocked(bool flush, bool must)
     if (!writeAt(&state, "state file", recBuf, kRecord, 0) && flush && (must || flushNs < kFlushBudgetNs)) flushFile(&state);
 }
 
-static void field(const char *rec, const char *key, char *out, size_t size)
-{
-    size_t k = strlen(key);
-    for (const char *p = rec; *p; ) {
-        if (!strncmp(p, key, k) && p[k] == ' ') {
-            p += k + 1;
-            size_t i = 0;
-            while (*p && *p != '\n' && i + 1 < size) out[i++] = *p++;
-            out[i] = 0;
-            return;
-        }
-        while (*p && *p != '\n') p++;
-        if (*p) p++;
-    }
-    out[0] = 0;
-}
 
 void persist_init(IOService *svc)
 {
@@ -662,7 +650,9 @@ void mk_trace_watch(int on)
     watching = on != 0;
 }
 
-// Waits (up to timeout_ms) for the Data volume to take writes, then reads the previous boot's record.
+// Waits for the Data volume to take writes, then reads the previous boot's record. No time limit as long as nobody has asked for
+// the screen: a slow disk or a busy machine may need more than 30 s (2026-12-24: the desktop then did without the card for the
+// whole start), and WindowServer comes after the volume. If it is there without one (the installer), timeout_ms ends the wait.
 // Returns 0 when the card may be started, -1 when repeated unfinished starts say it must not.
 int persist_open(uint32_t timeout_ms)
 {
@@ -674,7 +664,8 @@ int persist_open(uint32_t timeout_ms)
         if (!e) break;
         // waiting helps while the volume is not mounted yet, not against a full disk or a wrong kind of file
         bool hopeless = e == ENOSPC || e == EDQUOT || e == EISDIR || e == EINVAL || e == ELOOP || e == EIO;
-        if (hopeless || (mk_now_ns() - t0) / 1000000 >= timeout_ms) {
+        const uint64_t ms = (mk_now_ns() - t0) / 1000000;
+        if (hopeless || (ms >= timeout_ms && screen_wanted())) {
             mk_log("state file: %s not writable after %llu ms (error %d): no record across resets this boot", kPath,
                    (unsigned long long)((mk_now_ns() - t0) / 1000000), e);
             mk_trace_error("state file: %s not writable (error %d): no record across resets this boot", kPath, e);
@@ -700,17 +691,18 @@ int persist_open(uint32_t timeout_ms)
     }
     char prevResult[16] = {}, prevStage[128] = {}, prevAttempts[16] = {}, prevBuild[32] = {};
     if (rec) {
-        field(rec, "result", prevResult, sizeof(prevResult));
-        field(rec, "stage", prevStage, sizeof(prevStage));
-        field(rec, "attempts", prevAttempts, sizeof(prevAttempts));
-        field(rec, "build", prevBuild, sizeof(prevBuild));
+        persist_field(rec, "result", prevResult, sizeof(prevResult));
+        persist_field(rec, "stage", prevStage, sizeof(prevStage));
+        persist_field(rec, "attempts", prevAttempts, sizeof(prevAttempts));
+        persist_field(rec, "build", prevBuild, sizeof(prevBuild));
         IOFree(rec, kRecord + 1);
     }
     unsigned prev = 0;
     for (const char *p = prevAttempts; *p >= '0' && *p <= '9'; p++) prev = prev * 10 + (unsigned)(*p - '0');
 
     lockRec();
-    if (!strcmp(prevResult, "running")) {
+    bootDied = !strcmp(prevResult, "running");
+    if (bootDied) {
         bool sameBuild = !strcmp(prevBuild, NVC_BUILD_ID);
         attempts = sameBuild ? prev + 1 : 1;
         if (!sameBuild)
@@ -757,6 +749,32 @@ void persist_result(const char *r)
     writeLocked(true, true);
     unlockRec();
 }
+
+// ---- which program is this (strikes.h) ---------------------------------------------------------------------------------
+extern "C" const uint8_t *cs_get_cdhash(proc_t p);
+extern "C" uint64_t proc_uniqueid(proc_t p);
+extern "C" vnode_t proc_getexecutablevnode(proc_t p);         // with an iocount
+
+void program_id(uint8_t id[20], uint64_t *process)
+{
+    bzero(id, 20);
+    proc_t const p = proc_self();
+    *process = proc_uniqueid(p);
+    if (const uint8_t *h = cs_get_cdhash(p)) { memcpy(id, h, 20); proc_rele(p); return; }
+    if (vnode_t v = proc_getexecutablevnode(p)) {      // no signature: the file
+        struct vnode_attr a;
+        VATTR_INIT(&a);
+        VATTR_WANTED(&a, va_fsid); VATTR_WANTED(&a, va_fileid);
+        vfs_context_t c = vfs_context_create(nullptr);
+        if (c && !vnode_getattr(v, &a, c)) { memcpy(id, &a.va_fsid, 4); memcpy(id + 4, &a.va_fileid, 8); }
+        if (c) vfs_context_rele(c);
+        vnode_put(v);
+    }
+    id[19] = 1;
+    proc_rele(p);
+}
+
+vfs_context_t persist_context(void) { return ctx; }
 
 void persist_close(void)
 {

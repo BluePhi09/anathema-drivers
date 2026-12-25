@@ -39,9 +39,11 @@ The kernel collection is the one that already runs, plus this one kext (`NVC_EXT
 
 It refuses another macOS than 26C5056a and any file with a wrong SHA-256, keeps what was there in `/private/var/db/anathema-metal/old`, and undoes everything if one step fails. Ten files:
 
-- `/Library/Anathema/Vulkan/`: the Vulkan loader, NVK, licences
+MARK is the mark of the build (`tools/m27/metal/mark.sh`): the layer and the kext find only the folders of their own build.
+
+- `/Library/Anathema/Vulkan-MARK/`: the Vulkan loader, NVK, licences
 - `/usr/local/share/vulkan/icd.d/anathema_nvk_icd.x86_64.json`
-- `/System/Library/Extensions/AnathemaMetal.bundle`: the gate, `libanametal.dylib`, licences
+- `/System/Library/Extensions/AnathemaMetal-MARK.bundle`: the gate, `libanametal.dylib`, licences
 
 **What this does to the system's protection.** It turns nothing off: no boot argument, no SIP setting, no signature check. But it writes into `/System/Library/Extensions`, which works only because an Anathema
 installation has its system volume writable and unsealed already (the installer runs `mount -uw /`, in case it is mounted read-only). The libraries have ad hoc signatures, so nobody vouches for them but their

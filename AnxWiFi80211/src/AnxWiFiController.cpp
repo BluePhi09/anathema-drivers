@@ -12,6 +12,8 @@
 #include <mach/mach_time.h>
 #include "AnxWiFiController.h"
 #include "AnxStaInterface.h"
+#include "../../shared/fw_file.h"
+#include "../../shared/anx_off.h"
 
 using namespace anxwifi;
 
@@ -19,6 +21,8 @@ OSDefineMetaClassAndStructors(AnxWiFiBus, IOService)
 
 bool AnxWiFiBus::start(IOService *provider)
 {
+	if (anxOff("io80211"))
+		return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci || !IOService::start(provider))
 		return false;
@@ -305,6 +309,7 @@ bool AnxWiFiController::start(IOService *provider)
 fail:
 	ALOG("start failed: undoing the setup");
 	teardown(provider);
+	anxFwAwait(provider, "AnxWiFi80211");   /* if only its firmware was missing, it is matched again with it */
 	return false;
 }
 

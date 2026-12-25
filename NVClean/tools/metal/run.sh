@@ -51,7 +51,7 @@ $(printf '%-8s not run, because a part before it failed' "$1")"; return; }
 	case $P in
 	state)
 		: > "$T/out"; n=bootline; sysctl -n kern.bootargs | tr ' ' '\n' | grep -q '^anametal=1$'; note $? "anametal=1 is on the boot line"
-		n=service; ioreg -r -c AnathemaMetalNub -d 1 > "$T/out"; grep -q '"MetalPluginName" = "AnathemaMetal"' "$T/out"; note $? "the kernel names the Metal layer (AnathemaMetalNub)"
+		n=service; ioreg -r -c AnathemaMetalNub -d 1 > "$T/out"; p=$(sed -n 's/.*\/\(AnathemaMetal-[0-9a-f]*\)\.bundle\/Contents\/Info\.plist$/\1/p' "$D/sums"); grep -q "\"MetalPluginName\" = \"$p\"" "$T/out"; note $? "the kernel names this build's Metal layer (AnathemaMetalNub, $p)"
 		[ "$GPU" != NVIDIA ] || { n=driver; ioreg -r -c NVCleanGPU -d 1 > "$T/out"; grep -q NVCleanGPUUp "$T/out"; note $? "NVClean has the card up"; }
 		n=files; sh "$D/i" check > "$T/out" 2>&1; note $? "the installed files are right"; [ $no = 0 ] || BAD="something is missing, see above";;
 	gate)
@@ -80,7 +80,7 @@ ANY=
 caffeinate -d -i -u -t 3600 -w $$ > /dev/null 2>&1 &     # a sleeping or locked screen would show nothing of the window
 save "Metal on NVK on NVClean, $(date -u '+%Y-%m-%d %H:%M:%S') UTC, macOS $(sw_vers -buildVersion), as $([ "$I" -ge 500 ] && echo "the logged-in user" || echo "uid $I")"
 save "driver: $(tail -1 /private/var/db/nvclean.history 2>/dev/null | sed 's/ *$//')"
-save "files: $(cut -c1-12,65- "$D/sums" | awk '{print $1, $2}' | sed 's/ .*\// /' | grep "dylib\|AnathemaMetal$" | paste -sd';' -)"
+save "files: $(cut -c1-12,65- "$D/sums" | awk '{print $1, $2}' | sed 's/ .*\// /' | grep "dylib\|AnathemaMetalGate" | paste -sd';' -)"
 for p in $PARTS; do part "$p"; done
 save ""; save "===== the driver's last messages"; kernel 40
 { echo; echo "RESULT $([ -n "$ANY$BAD" ] && echo FAIL || echo PASS)$SUM"; } > "$T/sum"

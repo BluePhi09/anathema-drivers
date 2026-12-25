@@ -23,6 +23,12 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMessage.h>
+/* RootDomain.h uses these three, and 27's public headers define them nowhere */
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+typedef uint64_t IOPMDriverAssertionID;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -33,24 +39,26 @@
 
 #include "../../include/wifi_backend.h"
 #include "qwx_glue.h"
+#include "../../../shared/fw_file.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../iwl/bss_params.h"
 
-#define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+extern "C" void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define LOG(fmt, ...) qwx_os_printf("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
 using namespace anxwifi;
 
 namespace {
 
 enum {
-	kMaxScan = 48,            /* scan results kept */
+	kMaxScan = 128,           /* scan results kept */
 	kMaxIes = 2048,           /* elements kept of each: a whole frame's */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */
-	kScanMs = 20000,          /* a scan takes a few seconds; the firmware gives up by itself after 20 */
+	kScanMs = 21000,          /* a scan takes a few seconds; the firmware gives up by itself after 20, and says so */
 	kRxiHwDecrypted = 1,      /* IEEE80211_RXI_HWDEC */
 };
 
@@ -73,6 +81,7 @@ enum : uint32_t {
 	EV_AP_SEEN = 1u << 12,    /* a beacon or probe response from the AP we are with */
 	EV_REG = 1u << 13,        /* a country or radio rules to hand on */
 	EV_BSS = 1u << 14,        /* the AP's beacon asks for something new */
+	EV_WOKE = 1u << 15,       /* the machine was asleep, and the card in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -127,6 +136,7 @@ namespace {
 
 /* the chip code's buffer pool is shared by all cards and outlives them */
 static IOSimpleLock *volatile poolLock;
+static void showNotes(IOPCIDevice *pci);
 
 class QwxBackend : public WiFiBackend {
 public:
@@ -137,6 +147,7 @@ public:
 	}
 	~QwxBackend() override;
 	bool attach();
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 
 	int powerOn() override;
 	void powerOff() override;
@@ -169,6 +180,9 @@ public:
 	IOLock *evLock = nullptr;
 	struct qwx_softc *card = nullptr;
 	volatile bool up = false;
+	volatile bool asleep = false;
+	bool slept = false;                                     /* went to sleep with the card in use */
+	IONotifier *sleepWake = nullptr;
 
 	/* under cardLock */
 	struct mbuf *rxHead = nullptr, *rxTail = nullptr;       /* received, not handed on yet */
@@ -245,6 +259,11 @@ public:
 	}
 
 	int doScan(const WiFiScanRequest &q);
+	int scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n);
+	volatile bool scanStop = false;
+	WiFiScanRequest wanted = {};                            /* the network last scanned for by name: kept in the list */
+	uint32_t scansShown = 0;
+	int slotFor(const WiFiScanResult &r) const;
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
@@ -282,19 +301,49 @@ public:
 struct DmaMem {
 	IOBufferMemoryDescriptor *md;
 	IODMACommand *cmd;
+	DmaMem *next;           /* in keptDma */
+	uint8_t *piece;         /* a piece of the reserve: where (md and cmd belong to the reserve) */
+	size_t size, align;
+	uint64_t pa;
 };
 
 } /* namespace */
 
 extern "C" {
 
-void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/*
+ * Every line also goes into a buffer that report() below shows in the device tree: neither the message buffer nor
+ * macOS's log keeps the lines of a driver that starts early in the boot (seen on 27.3), and a tester's report lives on
+ * them. The first lines stay, and the latest. Nothing in them names a network or an address.
+ */
+static char noteFirst[6144], noteLast[6144];
+static uint32_t noteFirstLen, noteLastLen;          /* noteLastLen counts on: the place is what is left over */
+static volatile bool noteNew;
+
 void qwx_os_printf(const char *fmt, ...)
 {
+	char line[200];
 	va_list ap;
 	va_start(ap, fmt);
-	IOLogv(fmt, ap);
+	int n = vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
+	IOLog("%s", line);
+	if (n <= 0 || !poolLock)
+		return;
+	if (n >= (int)sizeof line) {
+		n = sizeof line - 1;
+		line[n - 1] = '\n';
+	}
+	IOSimpleLockLock(poolLock);
+	if (noteFirstLen + n <= sizeof noteFirst && noteLastLen == 0) {
+		memcpy(noteFirst + noteFirstLen, line, n);
+		noteFirstLen += n;
+	} else {
+		for (int i = 0; i < n; i++)
+			noteLast[noteLastLen++ % sizeof noteLast] = line[i];
+	}
+	noteNew = true;
+	IOSimpleLockUnlock(poolLock);
 }
 
 /* sizes are kept in front: the OpenBSD code gives 0 or a different size to free() in places */
@@ -352,18 +401,38 @@ uint32_t qwx_os_random(void)
 
 uint64_t qwx_os_uptime_ns(void) { return nowNs(); }
 
-void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
+/*
+ * The chip code gives its memory back when it stops and asks for the same pieces when it starts, some of them megabytes in one
+ * piece below 4 GiB. A few minutes into macOS there is no such piece left (seen with 3 GB of memory: every start after the
+ * first one failed), so what was given back is kept here for the next start, until the card's driver goes.
+ */
+static DmaMem *keptDma;
+static void dropDma(DmaMem *d);
+
+static DmaMem *takeKept(size_t size, size_t align, bool any)
+{
+	DmaMem *d = nullptr;
+	if (!poolLock)
+		return nullptr;
+	IOSimpleLockLock(poolLock);
+	for (DmaMem **pp = &keptDma; *pp; pp = &(*pp)->next)
+		if (any || ((*pp)->size == size && (*pp)->align == align)) {
+			d = *pp;
+			*pp = d->next;
+			break;
+		}
+	IOSimpleLockUnlock(poolLock);
+	return d;
+}
+
+static DmaMem *newDma(size_t size, size_t align)
 {
 	DmaMem *d = (DmaMem *)IOMalloc(sizeof *d);
 	if (!d)
 		return nullptr;
 	bzero(d, sizeof *d);
-	size = (size + 4095) & ~(size_t)4095;
-	/* one page alone can come from above 4 GiB despite the mask (seen on 27.3); two are allocated as asked */
-	if (size < 8192)
-		size = 8192;
-	if (align < 4096)
-		align = 4096;
+	d->size = size;
+	d->align = align;
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg;
 	UInt32 n = 1;
@@ -386,13 +455,113 @@ void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle
 	if (e2 || n != 1 || seg.fLength < size || (seg.fIOVMAddr & (align - 1))) {
 		LOG("DMA memory of %zu bytes, alignment %zu: 0x%x 0x%x, %u segments, 0x%llx + 0x%llx", size, align, e1, e2,
 		    (unsigned)n, seg.fIOVMAddr, seg.fLength);
-		qwx_os_dma_free(d);
+		dropDma(d);
 		return nullptr;
 	}
 	bzero(d->md->getBytesNoCopy(), size);
-	*paddr = seg.fIOVMAddr;
+	d->pa = seg.fIOVMAddr;
+	return d;
+}
+
+/*
+ * The reserve: one piece of memory below 4 GiB, taken when the card is first seen, early in the boot, and kept for good. What
+ * the chip code asks for in pieces of more than 64 KiB is cut from it (about 20 MiB: the firmware's image and the room for its
+ * crash dump, its own memory, the large rings). When the firmware comes from files on the disk the card starts minutes later,
+ * and by then not even its image could be had in one piece (seen with 3 GB of memory).
+ */
+static DmaMem *reserve;
+static struct { uint32_t at, len; } reserveUsed[64];       /* sorted by place */
+static uint32_t reserveN;
+
+static void takeReserve()
+{
+	if (!poolLock) {
+		IOSimpleLock *l = IOSimpleLockAlloc();
+		if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&poolLock))
+			IOSimpleLockFree(l);
+	}
+	if (reserve || !poolLock)
+		return;
+	/* (aligned to 8 MiB: the firmware wants its memory aligned to its size) */
+	for (uint32_t mb = 32; mb >= 16 && !reserve; mb -= 8)
+		reserve = newDma((size_t)mb << 20, 8u << 20);
+	if (reserve)
+		LOG("%u MB of memory set aside for the card", (unsigned)(reserve->size >> 20));
+}
+
+static DmaMem *cutReserve(size_t size, size_t align)
+{
+	DmaMem *d;
+	if (!reserve || size > reserve->size || !(d = (DmaMem *)IOMalloc(sizeof *d)))
+		return nullptr;
+	bzero(d, sizeof *d);
+	d->size = size;
+	d->align = align;
+	IOSimpleLockLock(poolLock);
+	uint64_t at = 0;
+	uint32_t i = 0;
+	bool fits = false;
+	for (; reserveN < 64 && i <= reserveN; i++) {
+		at = ((reserve->pa + at + align - 1) & ~(uint64_t)(align - 1)) - reserve->pa;
+		if (at + size <= (i < reserveN ? reserveUsed[i].at : reserve->size)) {
+			fits = true;
+			break;
+		}
+		if (i < reserveN)
+			at = (uint64_t)reserveUsed[i].at + reserveUsed[i].len;
+	}
+	if (fits) {
+		for (uint32_t k = reserveN++; k > i; k--)
+			reserveUsed[k] = reserveUsed[k - 1];
+		reserveUsed[i].at = (uint32_t)at;
+		reserveUsed[i].len = (uint32_t)size;
+	}
+	IOSimpleLockUnlock(poolLock);
+	if (!fits) {
+		IOFree(d, sizeof *d);
+		return nullptr;
+	}
+	d->piece = (uint8_t *)reserve->md->getBytesNoCopy() + at;
+	d->pa = reserve->pa + at;
+	return d;
+}
+
+static void giveBack(DmaMem *d)
+{
+	uint32_t at = (uint32_t)(d->pa - reserve->pa);
+	IOSimpleLockLock(poolLock);
+	for (uint32_t i = 0; i < reserveN; i++)
+		if (reserveUsed[i].at == at) {
+			for (reserveN--; i < reserveN; i++)
+				reserveUsed[i] = reserveUsed[i + 1];
+			break;
+		}
+	IOSimpleLockUnlock(poolLock);
+	IOFree(d, sizeof *d);
+}
+
+void *qwx_os_dma_alloc(size_t size, size_t align, uint64_t *paddr, void **handle)
+{
+	DmaMem *d = nullptr;
+	size = (size + 4095) & ~(size_t)4095;
+	/* one page alone can come from above 4 GiB despite the mask (seen on 27.3); two are allocated as asked */
+	if (size < 8192)
+		size = 8192;
+	if (align < 4096)
+		align = 4096;
+	if (size > 65536)
+		d = cutReserve(size, align);
+	if (!d)
+		d = takeKept(size, align, false);
+	if (!d)
+		d = newDma(size, align);
+	if (!d)
+		return nullptr;
+	void *va = d->piece ? d->piece : d->md->getBytesNoCopy();
+	bzero(va, size);
+	*paddr = d->pa;
 	*handle = d;
-	return d->md->getBytesNoCopy();
+	return va;
 }
 
 void qwx_os_dma_free(void *handle)
@@ -400,6 +569,18 @@ void qwx_os_dma_free(void *handle)
 	DmaMem *d = (DmaMem *)handle;
 	if (!d)
 		return;
+	if (d->piece) {
+		giveBack(d);
+		return;
+	}
+	IOSimpleLockLock(poolLock);
+	d->next = keptDma;
+	keptDma = d;
+	IOSimpleLockUnlock(poolLock);
+}
+
+static void dropDma(DmaMem *d)
+{
 	if (d->cmd) {
 		d->cmd->clearMemoryDescriptor();
 		d->cmd->release();
@@ -431,7 +612,13 @@ int qwx_os_firmware(const char *name, const uint8_t **data, size_t *len)
 			return 0;
 		}
 	}
-	return ENOENT;
+	/* the chip's "wcn6855-hw2.0/amss" is wcn6855-amss.bin on the disk (hw2.1 has the same files; shared/fw_file.h) */
+	const char *slash = strchr(name, '/');
+	char file[48];
+	if (!slash || strncmp(name + 7, "-hw", 3))
+		return ENOENT;
+	snprintf(file, sizeof file, "%.7s-%s.bin", name, slash + 1);
+	return anx_fw_get(file, data, len) ? 0 : ENOENT;
 }
 
 /* LEN bytes of physical memory; CALL gets them (mapped only for that time) */
@@ -594,8 +781,7 @@ bool QwxBackend::attach()
 	if (!cardLock || !evLock || !wl || !target || !target->initTarget(this))
 		return false;
 
-	pci->setBusMasterEnable(true);
-	pci->setMemoryEnable(true);
+	pci->setMemoryEnable(true);                             /* (bus mastering: powerOn()) */
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x100000) {
 		LOG("no usable BAR0");
@@ -630,15 +816,51 @@ bool QwxBackend::attach()
 	card = qwx_card_attach(this, (volatile void *)map->getVirtualAddress(), map->getLength(),
 	    map->getPhysicalAddress());
 	unlock();
+	showNotes(pci);
 	if (!card)
 		return false;
 	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and wake: the card will not work after a sleep");
 	return true;
+}
+
+/* Asleep the card has no power: its firmware and its registers are gone, and what it was told of our memory with them. So it is
+ * stopped before, which is all Linux does for a card that is not to wake the machine; on waking the front end hears of a
+ * fatal error and answers with powerOn(), which begins with the card's reset, and joins again. Before a restart or shutdown the
+ * card is stopped too: nothing may write to memory that the next system owns. */
+IOReturn QwxBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	QwxBackend *b = (QwxBackend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->slept = b->up;
+		b->asleep = true;
+		__sync_synchronize();
+		b->powerOff();
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
 }
 
 QwxBackend::~QwxBackend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
@@ -655,6 +877,8 @@ QwxBackend::~QwxBackend()
 		card = nullptr;
 		unlock();
 	}
+	while (DmaMem *d = takeKept(0, 0, true))
+		dropDma(d);
 	while (rxHead) {
 		struct mbuf *m = rxHead;
 		rxHead = qwx_frame_next(m);
@@ -664,6 +888,30 @@ QwxBackend::~QwxBackend()
 	OSSafeReleaseNULL(map);
 	if (cardLock) IOLockFree(cardLock);
 	if (evLock) IOLockFree(evLock);
+}
+
+/* the driver's lines as one property of the card, with | between them ("AnathemaWiFi log") */
+static void showNotes(IOPCIDevice *pci)
+{
+	if (!noteNew || !poolLock)
+		return;
+	uint32_t size = sizeof noteFirst + sizeof noteLast + 1, n;
+	char *t = (char *)IOMalloc(size);
+	if (!t)
+		return;
+	IOSimpleLockLock(poolLock);
+	noteNew = false;
+	memcpy(t, noteFirst, n = noteFirstLen);
+	uint32_t from = noteLastLen > sizeof noteLast ? noteLastLen - (uint32_t)sizeof noteLast : 0;
+	while (from < noteLastLen)
+		t[n++] = noteLast[from++ % sizeof noteLast];
+	IOSimpleLockUnlock(poolLock);
+	t[n] = 0;
+	for (uint32_t i = 0; i < n; i++)
+		if (t[i] == '\n' || (uint8_t)t[i] < ' ')
+			t[i] = '|';
+	pci->setProperty("AnathemaWiFi log", t);
+	IOFree(t, size);
 }
 
 /* ---- the interrupt and the timer (the work loop's thread) ------------------------------------------------ */
@@ -832,12 +1080,10 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			return;                             /* 6 GHz: not joined, so not shown */
 		r.band = r.channel <= 14 ? kWiFiBand2GHz : kWiFiBand5GHz;
 		r.security = parseSecurity(ies, n, r.capability);
-		int slot = 0;
-		uint64_t oldest = ~0ull;
-		for (int i = 0; i < kMaxScan; i++) {
-			if (bss[i].valid && !memcmp(bss[i].r.bssid, r.bssid, 6)) { slot = i; break; }
-			uint64_t at = bss[i].valid ? bss[i].seenAt : 0;
-			if (at < oldest) { slot = i; oldest = at; }
+		int slot = slotFor(r);
+		if (slot < 0) {
+			client->wifiScanResult((r.ies = ies, r.iesLen = (uint16_t)n, r));
+			return;
 		}
 		Bss &b = bss[slot];
 		b.valid = false;
@@ -868,8 +1114,7 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 	} else if ((sub == 0xc0 || sub == 0xa0) &&         /* deauthentication, disassociation: for us, or for all */
 	    (!memcmp(f + 4, mac, 6) || (f[4] & 1))) {
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s by the AP, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	} else if (sub == 0xd0 && len >= 26 && !memcmp(f + 10, cur.r.bssid, 6)) {
 		/* action frames that announce a channel switch: spectrum management (its elements follow), and the public one
@@ -881,6 +1126,30 @@ void QwxBackend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t c
 			apSays(e, sizeof e, cur.r.capability);
 		}
 	}
+}
+
+/* Where a network goes in the list. In a full one (a crowded building) an entry not heard for half a minute makes room, or
+ * the weakest; but never the network we are with, nor the one asked for by name, or it could not be joined. -1: this one is
+ * the weakest. */
+int QwxBackend::slotFor(const WiFiScanResult &r) const
+{
+	int slot = -1, least = 1000;
+	uint64_t now = nowMs();
+	auto kept = [&](const WiFiScanResult &x) {
+		return (wanted.ssidLen && x.ssidLen == wanted.ssidLen && !memcmp(x.ssid, wanted.ssid, x.ssidLen)) ||
+		    (linkState != kLinkDown && !memcmp(x.bssid, cur.r.bssid, 6));
+	};
+	for (int i = 0; i < kMaxScan; i++) {
+		if (!bss[i].valid) {
+			if (least > -1000) { slot = i; least = -1000; }
+			continue;
+		}
+		if (!memcmp(bss[i].r.bssid, r.bssid, 6))
+			return i;
+		int worth = kept(bss[i].r) ? 500 : now - bss[i].seenAt > 30000 ? -500 : bss[i].r.rssi;
+		if (worth < least) { slot = i; least = worth; }
+	}
+	return least < (kept(r) ? 400 : r.rssi) || least <= -500 ? slot : -1;
 }
 
 /* a beacon, probe response or announcement of the AP we are with: what it wants of its stations may have changed */
@@ -1133,6 +1402,11 @@ int QwxBackend::powerOn()
 		return kWiFiOK;
 	if (!card)
 		return kWiFiErrIO;
+	if (asleep) {                                   /* (the front end tries again after an error: not now) */
+		slept = true;
+		return kWiFiErrIO;
+	}
+	pci->setBusMasterEnable(true);
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -1152,7 +1426,9 @@ int QwxBackend::powerOn()
 	}
 	unlock();
 	if (r) {
+		pci->setBusMasterEnable(false);
 		LOG("the Qualcomm card did not start (%d)", r);
+		showNotes(pci);
 		return r == EWOULDBLOCK ? kWiFiErrTimeout : kWiFiErrIO;
 	}
 	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
@@ -1182,6 +1458,7 @@ void QwxBackend::powerOff()
 	lock();
 	qwx_card_down(card);
 	unlock();
+	pci->setBusMasterEnable(false);
 	poller->cancelTimeout();
 	LOG("off: %u interrupts, %u times work found by polling", irqs, pollFinds);
 	scanning = keysSet = false;
@@ -1219,20 +1496,51 @@ int QwxBackend::restartIfNeeded()
 
 /* ---- scan, join, leave (the control thread) -------------------------------------------------------------- */
 
+/* one band at a time: the probe requests' rates are the band's */
 int QwxBackend::doScan(const WiFiScanRequest &q)
 {
-	uint8_t chans[kWiFiMaxScanChannels];
-	int n = 0;
 	int r = restartIfNeeded();
 	if (r)
 		return r;
-	lock();
-	for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
-		if (qwx_card_channel_ok(card, q.channels[i]))
-			chans[n++] = q.channels[i];
-	unlock();
-	if (q.nChannels && n == 0)
-		return kWiFiOK;                 /* only channels that are not allowed here */
+	scanStop = false;
+	if (q.ssidLen)
+		wanted = q;
+	uint64_t from = nowMs();
+	for (int band = 0; band < 2 && r == kWiFiOK && up && !scanStop; band++) {
+		uint8_t chans[kWiFiMaxScanChannels];
+		int n = 0;
+		lock();
+		if (q.nChannels) {
+			for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
+				if ((q.channels[i] > 14) == band && qwx_card_channel_ok(card, q.channels[i]))
+					chans[n++] = q.channels[i];
+		} else {
+			for (int c = band ? 15 : 1; c <= (band ? 177 : 14) && n < kWiFiMaxScanChannels; c++)
+				if (qwx_card_channel_ok(card, (uint8_t)c))
+					chans[n++] = (uint8_t)c;
+		}
+		unlock();
+		if (n)                                  /* (none: only channels that are not allowed here) */
+			r = scanBand(q, chans, n);
+	}
+	if (scansShown < 12) {                          /* (for a tester's report: only the numbers) */
+		int n[2] = {}, best[2] = { -128, -128 };
+		for (int i = 0; i < kMaxScan; i++)
+			if (bss[i].valid && bss[i].seenAt >= from) {
+				int b = bss[i].r.band == kWiFiBand5GHz;
+				n[b]++;
+				if (bss[i].r.rssi > best[b])
+					best[b] = bss[i].r.rssi;
+			}
+		scansShown++;
+		LOG("scan (%d): %d networks on 2.4 GHz, strongest %d dBm, %d on 5 GHz, strongest %d dBm", r, n[0], best[0], n[1], best[1]);
+	}
+	return r;
+}
+
+int QwxBackend::scanBand(const WiFiScanRequest &q, const uint8_t *chans, int n)
+{
+	int r;
 	clearEvents(EV_SCAN_DONE);
 	scanning = true;
 	lock();
@@ -1330,7 +1638,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: the network was not found");     /* (no names or addresses in the log: it goes into bug reports) */
 		return kWiFiErrNotFound;
 	}
 	cur = *b;
@@ -1349,9 +1657,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur.r.ssidLen, (const char *)cur.r.ssid,
-	    cur.r.bssid[0], cur.r.bssid[1], cur.r.bssid[2], cur.r.bssid[3], cur.r.bssid[4], cur.r.bssid[5], cur.r.channel,
-	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("joining on channel %u, %d dBm (%s)", cur.r.channel, cur.r.rssi, p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 
 	/* what the firmware wants to know of the AP: its legacy rates come from its two rates elements */
 	struct qwx_join j;
@@ -1707,7 +2013,8 @@ void QwxBackend::ctlLoop()
 	while (!quitting) {
 		uint64_t sw = csaAt, t = nowMs();
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
-		    EV_BSS, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
+		    EV_BSS | EV_WOKE, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
+		showNotes(pci);
 		if (quitting || (got & EV_QUIT))
 			break;
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
@@ -1715,6 +2022,10 @@ void QwxBackend::ctlLoop()
 		__sync_synchronize();
 		if (!up) {
 			ctlBusy = false;
+			if (got & EV_WOKE) {
+				LOG("awake again: starting the card");
+				client->wifiFatalError(kWiFiErrIO);
+			}
 			continue;
 		}
 		if (got & EV_FW_ERROR) {
@@ -1820,6 +2131,7 @@ int QwxBackend::startScan(const WiFiScanRequest &q)
 
 int QwxBackend::abortScan()
 {
+	scanStop = true;                                /* (nor the other band) */
 	if (!up || !scanning) return kWiFiOK;
 	lock();
 	qwx_card_scan_abort(card);
@@ -1857,8 +2169,7 @@ int QwxBackend::setMacAddress(const uint8_t m[6])
 		macDirty = up;                          /* the next scan or join restarts the firmware with it */
 	}
 	IOLockUnlock(evLock);
-	LOG("station address set to %02x:%02x:%02x:%02x:%02x:%02x%s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-	    revert ? " (the card's own)" : "");
+	LOG("station address set%s", revert ? " to the card's own" : "");
 	return kWiFiOK;
 }
 
@@ -1922,9 +2233,20 @@ anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pciv, anxwifi::
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x17cb)
 		return nullptr;
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+	if (dev == 0x1103 || dev == 0x1101)
+		takeReserve();
 	if (dev != 0x1103 && dev != 0x1101) {
 		IOLog("AnathemaWiFi: 17cb:%04x is not supported (WCN6855 and QCA6390 only)\n", dev);
 		return nullptr;
+	}
+	if (!qwx_fw_images[0].name) {
+		/* a build without firmware: everything the chip loads has to be in memory before it is started */
+		static const char *const wcn6855[] = { "wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin" };
+		static const char *const qca6390[] = { "qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin" };
+		if (!(dev == 0x1103 ? anx_fw_need(wcn6855, 4) : anx_fw_need(qca6390, 3))) {
+			IOLog("AnathemaWiFi: no Qualcomm firmware for 17cb:%04x in this build, nor read from the disk yet\n", dev);
+			return nullptr;
+		}
 	}
 	QwxBackend *b = new QwxBackend(owner, pci, client);
 	if (b && !b->attach()) {

@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd); out=${1:?build.sh OUT}; : "${SDK_HEADERS:?}
 B=$out/AnathemaMetalNub.kext; [ ! -e "$B" ] || { echo "$B exists" >&2; exit 1; }
 mkdir -p "$B/Contents/MacOS" "$out/obj"
 F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$SDK_HEADERS" -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -O2
-   -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$here=metalnub")
+   "-DANA_METAL_MARK=\"$(bash "$here/../../metal/mark.sh")\"" -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$here=metalnub")
 [ ! -f "$SDK_HEADERS/i386/trap.h" ] || F+=(-include "$here/../NVClean/build/xnu_trap.h")
 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-based-global-dtor-lowering -c "$here/nub.cpp" -o "$out/obj/nub.o"
 for f in info kmod_glue; do clang "${F[@]}" -c "$here/$f.c" -o "$out/obj/$f.o"; done

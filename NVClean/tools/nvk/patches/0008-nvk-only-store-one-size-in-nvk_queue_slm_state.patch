@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mel Henning <mhenning@darkrefraction.com>
+Date: Fri, 11 Dec 2026 17:11:48 -0500
+Subject: [PATCH] nvk: Only store one size in nvk_queue_slm_state
+
+Reviewed-by: Mary Guillemard <mary@mary.zone>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47369>
+(cherry picked from Mesa's main, commit b05a17419efea17df432c7c18d008ed5f03d4c94)
+License: MIT
+---
+ src/nouveau/vulkan/nvk_queue.c | 19 ++++++-------------
+ src/nouveau/vulkan/nvk_queue.h |  3 +--
+ 2 files changed, 7 insertions(+), 15 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 9b56a81..73f08a1 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -232,15 +232,6 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+     */
+    bytes_per_tpc = align64(bytes_per_tpc, 0x8000);
+ 
+-   /* bytes_per_mp only ever increases so we can check this
+-    * and exit early in the common case.
+-    *
+-    * Also, we only care about bytes_per_mp and not bytes_per_warp because
+-    * they are integer multiples of each other.
+-    */
+-   if (likely(bytes_per_tpc <= qss->bytes_per_tpc))
+-      return VK_SUCCESS;
+-
+    uint64_t size = bytes_per_tpc * pdev->info.tpc_count;
+ 
+    /* The hardware seems to require this alignment for
+@@ -248,6 +239,9 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+     */
+    size = align64(size, 0x20000);
+ 
++   if (likely(size <= qss->size))
++      return VK_SUCCESS;
++
+    struct nvkmd_mem *mem;
+    VkResult result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base, size, 0,
+                                          NVKMD_MEM_LOCAL, &mem);
+@@ -257,8 +251,7 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+    if (qss->mem)
+       nvkmd_mem_unref(qss->mem);
+    qss->mem = mem;
+-   qss->bytes_per_warp = bytes_per_warp;
+-   qss->bytes_per_tpc = bytes_per_tpc;
++   qss->size = size;
+ 
+    uint32_t push_data[64];
+    struct nv_push push;
+@@ -269,8 +262,8 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+    if (qss->mem) {
+       const uint64_t slm_addr = qss->mem->va->addr;
+       const uint64_t slm_size = qss->mem->size_B;
+-      const uint64_t slm_per_warp = qss->bytes_per_warp;
+-      const uint64_t slm_per_tpc = qss->bytes_per_tpc;
++      const uint64_t slm_per_warp = bytes_per_warp;
++      const uint64_t slm_per_tpc = bytes_per_tpc;
+       assert(!(slm_per_tpc & 0x7fff));
+ 
+       if (queue->engines & NVKMD_ENGINE_COMPUTE) {
+diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
+index bcb82dc..5527467 100644
+--- a/src/nouveau/vulkan/nvk_queue.h
++++ b/src/nouveau/vulkan/nvk_queue.h
+@@ -32,8 +32,7 @@ struct nvk_queue_heap_state {
+ 
+ struct nvk_queue_slm_state {
+    struct nvkmd_mem *mem;
+-   uint32_t bytes_per_warp;
+-   uint32_t bytes_per_tpc;
++   uint64_t size;
+ };
+ 
+ struct nvk_queue {

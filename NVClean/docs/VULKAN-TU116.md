@@ -1,7 +1,7 @@
 # Vulkan on TU116 (GTX 1650): what there is, what is missing, the first program
 
-Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's user client. The port is destinal's, branch `agent/nvk-darwin` (`17e725d`), folder
-`tools/m27/nvk`. That folder isn't on this branch; `tools/nvk/build.sh` fetches it.
+Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's user client. The port is destinal's, branch `agent/nvk-darwin`, folder
+`tools/m27/nvk`; what the driver is built from is here, in `tools/nvk/patches`.
 
 ## What exists
 
@@ -31,25 +31,63 @@ Written 22 December 2026. The driver is NVK, Mesa's Vulkan driver, on NVClean's 
 
     tools/nvk/build.sh DIR
 
-makes `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` for x86_64 macOS 13 and later, on Linux, without Apple's SDK. Everything it fetches is pinned by commit, checksum or version, and stays in DIR
-(about 2 GB; the first run took 7 minutes on four cores). The list of Debian packages is on top of the script.
+makes, in `DIR/out`, `anathema-nvk-macos-x86_64.tar.gz` for an installer, and `libvulkan_nouveau.dylib`, `nvkprobe` and `nvkwork` alone, for x86_64 macOS 13 and later, on any Linux with `bubblewrap`,
+without Apple's SDK. Everything it fetches is pinned by commit or checksum and stays in DIR (about 5 GB). The compilers are Debian 13's, unpacked into DIR from the list `tools/nvk/debian.lock` (195 packages, SHA-256
+of each, from snapshot.debian.org), and run in a sandbox without network and without the environment, always under the same path. So the result doesn't depend on the machine.
 
 | Needed for macOS | Where it comes from |
 |---|---|
-| Mesa, and destinal's patch, `nvkprobe`, `nvkwork` | Mesa by commit; the port from `agent/nvk-darwin` `6ccd8ffe` in destinal's fork (`17e725d6` until 22 December: it stops under Metal, [METAL-TU116.md](METAL-TU116.md)) |
-| C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases |
+| Mesa | commit `41b693e0d018`, plus the four patches in `tools/nvk/patches` |
+| `nvkprobe`, `nvkwork` | `tools/nvk/probe`, `tools/nvk/work` |
+| C headers of macOS, the names in libSystem | Zig 0.17.1, which collects them from Apple's open source releases (macOS 27.0's) |
 | C++ headers | LLVM's, from the same archive, with a configuration of our own |
 | IOKit and CoreFoundation | `tools/nvk/sdk`: own headers with the 19 names the port uses, written from the public documentation |
-| Rust's library for macOS | Rust 1.100.1, from rustup |
+| Rust and its library for macOS | Rust 1.99.1, the version this repository uses, from static.rust-lang.org |
 
-The script stops if the library imports a name that no library of macOS is known to have (Mesa's own entry points excepted: they are weak, and null when nothing implements them), or if the name of the
-build folder is in the result.
+The patches, all ours, MIT like the files they change:
 
-**Repeatable:** two builds in different folders, one of them from nothing, gave the same bytes on 22 December (Debian 13, clang 19):
+| Patch | Why |
+|---|---|
+| 0001 run on macOS over the AnathemaGPU user client | macOS has no DRM: a backend for NVClean's interface, a build without libdrm and libelf, a pipeline cache id from the library's UUID |
+| 0002 headless surfaces present through host memory | no dma-bufs there; `nvkwork swap` and conformance tests use such surfaces |
+| 0003 bind the stencil copy plane with the memory's alignment | on Turing and Ampere the first depth and stencil texture ended the program (Maps) |
+| 0004 say NULL for entry points nothing implements | loading the driver took half a second of processor time in every program that uses Metal, also on PCs without the card |
 
-    d2243134706b272a3a2f645ff8be4ed5aac799409bd62d1295207ba8b603c22c  libvulkan_nouveau.dylib
+Left out of the port's branch: windows through IOSurface (not compiled here: this build has no window system) and `NVK_COPY=ce` (only to compare two ways of copying).
+
+It is a release build, without Mesa's assertions (`TYPE=debugoptimized` keeps them), and without Mesa's shader cache on disk: AnathemaMetal keeps a pipeline cache of its own.
+
+The driver is linked twice. Mesa leaves the 1930 entry points that nothing implements undefined, and macOS looked for each of them in every library of the process: `dlopen` took 0.49 to 0.80 s in a small macOS VM
+without a card, 0.02 to 0.04 s since the second link gets their list (four runs each, by turns, 23 December).
+
+The script stops if the library imports a name that no library of macOS is known to have, needs another library than libSystem,
+libc++, IOKit and CoreFoundation, exports more than the Vulkan loader's three functions, or has a path or a home folder in it; and if a file that went into the driver has no licence we know, or only the GPL
+(`package.py licences`, from the compilers' own record of what they read).
+
+**For a release:** put the tarball into the assets folder beside `anathema-vulkan-macos-x86_64.tar.gz`. `anathema-core assets` refuses a bundle whose collection gets NVClean without it; the installation unpacks it only
+if the collection has NVClean. `nvk-files.json` lists the installed files with hash, mode and cdhash for an updater. **Whoever replaces NVK or the Metal layer in an installed system deletes
+`/private/var/db/nvclean.accel` in the same step**, or a card that was switched off after two failures stays off. The trust list doesn't need it: it holds Apple's programs only, and this library is signed ad hoc by
+the linker, as Venus and lavapipe are.
+
+The library's place and name are fixed: the Metal layer will open its drivers as `/Library/Anathema/Vulkan-MARK/lib/libvulkan_NAME.dylib` (MARK: `tools/m27/metal/mark.sh`; in the package the folder has no mark, the installer adds it), a real file, root:wheel, 755, in folders only root can write to. The manifest in
+`/usr/local/share/vulkan/icd.d` is for programs that use Vulkan themselves.
+
+**The same for hasvk (Haswell), later:** another Mesa commit (`6ba18dfd`) and series; `-Dvulkan-drivers=intel_hasvk`; no Rust, no bindgen or cbindgen, the same `mesa_clc` and `vtn_bindgen2`, built from the same tree;
+the names `libvulkan_intel_hasvk.dylib`, `anathema_hasvk_icd.x86_64.json`; its own by-hand list in `package.py` (`include/drm-uapi/dma-buf.h` is GPL-2.0 WITH Linux-syscall-note, which is allowed).
+
+**Repeatable:** on 23 December two builds from nothing, on two PCs (CachyOS and Arch, neither of them Debian) in folders of different names, gave the same bytes:
+
+    1c9f4b620a48fffb6fe6af4a25228c0f4e3a659f799217b6de28d9ab54ed0891  anathema-nvk-macos-x86_64.tar.gz
+    1b08781fc5208abd7e3f70c43976c38fc22055d77bb5e154bce01fe15c2853dd  libvulkan_nouveau.dylib
     a1a04847dad8cfaf8924ffb63ed22a290ef63bf223bf14aea2b4fe2ece9435b7  nvkprobe
-    cba71a120279ce67dddfcc06b9835a324724f76805cff162a635e0b7684a3fbe  nvkwork
+    9e2e064e246a4d69a5ef58d24f35fcf6127feafa3f056ade9048a41eb1b31438  nvkwork
+
+**On a card, 23 December:** this library on an RTX 3050 Ti Mobile passed through to a 26C62 VM (the smallest macOS that has Metal, nothing on a screen), against the hand-made build before it, one start each: the same results
+in every suite: `nvkwork` 58 of 58 in eleven parts, `r2test` 56, `rttest` 45, `mtltest` 39, and all 1,755 values of `mtlref`.
+
+**The whole desktop drawn by that card**, the same day, 26C62 in a VM, picture through QEMU's screen, two starts: login, Finder, Safari with a long page and System Settings drawn right, no panic and no Xid. Maps, the
+program that patch 0003 is for: four starts with this library and two with the build before it, by turns in one macOS, all with a complete map. (In the first of the two starts Maps ended with an error; that kext
+collection's trust list didn't have the disk's Maps, the second one's did. The same error came with the build before.) Not run: a card with its own monitor, a real PC.
 
 **Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
 

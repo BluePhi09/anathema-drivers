@@ -72,4 +72,5 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 | `sdk/IOKit`, `sdk/CoreFoundation`: names, types, constants | Apple's public developer documentation and open source IOKit headers; only what the port calls, written here |
 | `sdk/c++/__config_site` | the options LLVM documents for libc++ |
 | macOS's C headers and the names in libSystem | not in the repository: fetched by checksum from Zig 0.17.1, which takes them from Apple's open source releases |
-| NVK, `nvkprobe`, `nvkwork` | not in the repository's branch: Mesa by commit, the port from `agent/nvk-darwin` |
+| NVK | Mesa by commit (MIT), not in the repository; our patches in `tools/nvk/patches`, MIT |
+| `nvkprobe`, `nvkwork` | written here, MIT |

@@ -5,6 +5,7 @@ IOKit/IOService.h
 IOKit/IOUserClient.h
 IOKit/IOWorkLoop.h
 IOKit/IOInterruptEventSource.h
+IOKit/IOTimerEventSource.h
 IOKit/IOBufferMemoryDescriptor.h
 IOKit/IOMemoryDescriptor.h
 IOKit/pci/IOPCIDevice.h
@@ -15,3 +16,4 @@ libkern/OSAtomic.h
 sys/kauth.h
 sys/proc.h
 sys/systm.h
+mach/vm_region.h

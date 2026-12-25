@@ -21,3 +21,10 @@ anxwifi_psk=PASSWORD`. **Boot-args are plain text on the stick and readable by e
 kern.bootargs`), so `anxwifi_psk` exposes the Wi-Fi password**; the driver logs a warning when it is used.
 `anxwifi_ctl_anybody=1` lets any local user join, leave, power the card and change its MAC (writes otherwise need
 root). Both are opt-in; see the [boot-arg notes](../AnxWiFi80211/README.md#boot-args-that-carry-risk-both-opt-in).
+
+
+`WIFI_FW=files` builds the driver without firmware and with all three makers in it (0.6 MB instead of 19 to 22). It then reads
+the files of its card from `/private/var/db/anathema/firmware` ([../shared/fw_file.h](../shared/fw_file.h)): names, sizes,
+hashes and licences are in `crates/anathema-core/data/firmware.json`. A missing or wrong file is left alone, the driver waits
+without holding anything up, and starts the card when the file is there, also hours later. `ioreg -l | grep
+AnathemaFirmwareMissing` says what it waits for.

@@ -11,7 +11,7 @@
 
 // the connection's address space: the push, the lit surface, the surfaces' slots, then the channel's own range
 static const uint64_t kPushVA = 0x10000000ULL, kLitVA = 0x40000000ULL, kSlotVA = 0x80000000ULL, kSlotSize = 0x8000000ULL,
-                      kKernelVA = 0x200000000ULL, kKernelSize = 0x4000000ULL, kIdleNs = 10000000000ULL, kLimitNs = 200000000ULL;
+                      kKernelVA = 0x200000000ULL, kKernelSize = 0x4000000ULL, kIdleNs = 10000000000ULL;
 static const uint32_t kSlots = 6, kTwins = 6;      // the twins' slots follow the surfaces'
 
 struct CardSlot {
@@ -192,7 +192,7 @@ CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
             c->pushMapped = !(e = nvc_accel_map(c->conn, c->pushBo, 0, kPushVA, 4096, 0));
     }
     if (!e) { what = "copy class"; e = nvc_accel_class_list(c->conn, AGPU_ENGINE_COPY, &cls, 1, &n); if (!e && !n) e = AGPU_ENOSYS; }
-    if (!e) { what = "channel"; e = nvc_accel_chan_alloc(c->conn, AGPU_ENGINE_RUNLIST_GR, &cls, &sub, 1, &c->chan); }
+    if (!e) { what = "channel"; e = nvc_accel_chan_alloc(c->conn, AGPU_ENGINE_RUNLIST_GR, &cls, &sub, 1, 1, &c->chan); }
     if (e) {
         mk_log("card copy: no %s (%d): the processor copies the frames", what, e);
         card_copy_destroy(c);
@@ -219,6 +219,12 @@ void card_copy_destroy(CardCopy *c)
 }
 
 bool card_copy_dead(const CardCopy *c) { return !c || c->dead; }
+
+// How long a copy may be out before the channel counts as broken. The copies go through the engine all programs draw with, and a draw that can't
+// be interrupted holds them up for as long as the card lets it (nvc_accel_limit_ms), several programs' draws one after the other the first
+// time. A late copy costs nothing more: WindowServer's next picture waits behind the same draw. To give up is for good, and the processor needs
+// about ten times as long for each picture (2026-12-24: 200 ms were too few, three programs with draws of 0.6 s did it).
+uint64_t card_copy_limit_ns(void) { return 3000000ull * nvc_accel_limit_ms(); }
 
 static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t lit, bool *twin)
 {
@@ -249,7 +255,7 @@ static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64
     int e = asked ? AGPU_EINVAL : nvc_accel_chan_push(c->chan, &push, 1, &seq);
     while (!e && nvc_accel_chan_completed(c->chan) < seq) {
         if (nvc_accel_chan_error(c->chan)) e = AGPU_ENODEV;
-        else if (mk_now_ns() - now > kLimitNs) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }
+        else if (mk_now_ns() - now > card_copy_limit_ns()) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }
         else IOSleep(0), IODelay(20);
     }
     if (e) { mk_log("card copy: failed (%d): from here the processor copies the frames", e); c->dead = true; }

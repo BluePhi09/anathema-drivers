@@ -18,14 +18,27 @@ static int fails;
 void *kern_alloc(size_t n) { return calloc(1, n); }
 void kern_free(void *p, size_t) { free(p); }
 struct IOLock { pthread_mutex_t m; pthread_cond_t c; };
+static uint64_t speed = 1;                // the driver's clock runs so many times faster than ours; never changed while a pipe lives
 IOLock *IOLockAlloc(void) { IOLock *l = (IOLock *)malloc(sizeof(IOLock)); pthread_mutex_init(&l->m, nullptr); pthread_cond_init(&l->c, nullptr); return l; }
 void IOLockFree(IOLock *l) { pthread_cond_destroy(&l->c); pthread_mutex_destroy(&l->m); free(l); }
 void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->m); }
 void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->m); }
 void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
 int IOLockSleep(IOLock *l, void *, int) { pthread_cond_wait(&l->c, &l->m); return THREAD_AWAKENED; }
-void IOSleep(unsigned ms) { usleep(ms * 1000); }
+int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, int)
+{
+    struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+    const uint64_t left = until > mk_now_ns() ? until - mk_now_ns() : 0, at = t.tv_sec * 1000000000ull + t.tv_nsec + left / speed;
+    t.tv_sec = at / 1000000000ull; t.tv_nsec = at % 1000000000ull;
+    return pthread_cond_timedwait(&l->c, &l->m, &t) ? THREAD_TIMED_OUT : THREAD_AWAKENED;
+}
+void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { *out = mk_now_ns() + (uint64_t)n * scale; }
+void IOSleep(unsigned ms) { usleep(ms * 1000 / speed); }
 void IOMemoryDescriptor::free() { ::free(bytes); this->~IOMemoryDescriptor(); ::free(this); }
+IOMemoryMap *IOMemoryDescriptor::createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t off, uint64_t) { IOMemoryMap *m = OSTypeAlloc(IOMemoryMap); m->at = bytes + off; return m; }
+void IOMemoryMap::free() { OSObject::free(); }
+bool IOMemoryDescriptor::wireUser(int) { return true; }
+void IOMemoryDescriptor::unwireUser() {}
 bool sfr_snapshot(uint32_t, uint64_t, uint64_t, SfrSnapshot *out) { out->n = 0; return false; }
 IOReturn sfr_wait(const SfrSnapshot *, uint64_t) { return kIOReturnSuccess; }
 uint32_t sfr_penalize(const SfrSnapshot *, uint64_t) { return 0; }
@@ -36,14 +49,26 @@ struct CardCopy { int asked; };
 CardCopy *card_copy_create(uint32_t, uint32_t, uint32_t) { return (CardCopy *)kern_alloc(sizeof(CardCopy)); }
 void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
 bool card_copy_dead(const CardCopy *c) { return !c; }
-bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *, uint64_t, uint32_t, uint64_t, bool *) { return false; }
+static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
+static uint64_t cardSecond;
+static int flips, pictureOver, shownSecond;
+/* the display: which surface is on the screen, and a flip that is on its way. It can be late, never happen, or happen without a report */
+static std::atomic<int> lateMs, dropFlips, dropReports, onScreen, flipTo = -1, unreported, torn;
+static std::atomic<uint64_t> flipAt;
+static void displayRuns(void) { if (flipTo >= 0 && mk_now_ns() >= flipAt) { onScreen = flipTo.load(); flipTo = -1; } }
+static bool flipRefused;
+static std::atomic<int> copyMs, copying;     // how long a copy waits behind other programs' draws
+uint64_t card_copy_limit_ns(void) { return 3000000000ull; }
+bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; if (copyMs) { copying = 1; usleep(copyMs * 1000); } displayRuns(); torn += onScreen == (to ? 1 : 0); memcpy(cardTo + to, md->bytes, md->length); return true; }
+void picture_over(void) { pictureOver++; }
 int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
 void card_twin_clear(CardCopy *c, const void *, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); }
 bool card_twin_is_set(CardCopy *c, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return true; }
 bool card_twin_stale(CardCopy *, uint32_t) { return false; }
 
 extern "C" {
-uint64_t mk_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static uint64_t realNs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+uint64_t mk_now_ns(void) { return realNs() * speed; }
 uint64_t mk_boot_arg(const char *n, uint64_t def) { return !strcmp(n, "nvc_pipecopy") ? 1 : def; }
 void mk_log(const char *, ...) {}
 void mk_console(const char *, ...) {}
@@ -56,16 +81,27 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     if (!e) pthread_detach(t);
     return e;
 }
-uint64_t nvc_display_second(void) { return 0; }
-int nvc_display_flip(int) { return -1; }
-int nvc_display_flip_pending(void) { return -1; }
+uint64_t nvc_display_second(void) { return cardSecond; }
+int nvc_display_flip(int second)
+{
+    if (flipRefused || !cardSecond) return -1;
+    displayRuns();
+    flips++; shownSecond = second; unreported = 0;
+    if (dropFlips) { dropFlips--; unreported = 1; return 0; }
+    if (dropReports) { dropReports--; unreported = 1; }
+    flipAt = mk_now_ns() + lateMs * 1000000ull;
+    flipTo = second;
+    return 0;
+}
+int nvc_display_flip_pending(void) { displayRuns(); return !cardSecond ? -1 : unreported || flipTo >= 0; }
+void nvc_display_flip_forget(void) { unreported = 0; }
 }
 
 static std::atomic<bool> over;
 static void *asks(void *task)
 {
     uint64_t state;
-    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); }
+    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); scan_busy(task, 7, 5, true); scan_busy(task, 7, 5, false); }
     return nullptr;
 }
 
@@ -82,6 +118,24 @@ int main()
     CHECK(test_tasks == 1);
     CHECK(scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnSuccess);
     CHECK(scan_twin(other, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnNotPrivileged);
+
+    /* the server's busy marks: nobody else's, none without a pipe, gone with the server, and a frame waits only for work before it */
+    CHECK(scan_busy(server, 7, 1, true) == kIOReturnNoResources && scan_busy(server, 7, 1, false) == kIOReturnSuccess);
+    {
+        ScanPipe *b = scan_create(lit, 64, 16, 256);
+        uint64_t mark = 0;
+        CHECK(scan_busy(other, 7, 1, true) == kIOReturnNotPrivileged && scan_busy(server, 7, 0, true) == kIOReturnBadArgument);
+        CHECK(!scan_surface_busy(b, 7, &mark) && !mark);
+        CHECK(scan_busy(server, 7, 1, true) == kIOReturnSuccess && scan_surface_busy(b, 7, &mark) && mark == 1);
+        CHECK(scan_busy(server, 7, 2, true) == kIOReturnSuccess && !scan_surface_busy(b, 8, &(mark = 0)));
+        CHECK(scan_busy(server, 7, 1, false) == kIOReturnSuccess && !scan_surface_busy(b, 7, &(mark = 1)));
+        CHECK(scan_surface_busy(b, 7, &(mark = 0)) && mark == 2);
+        for (uint32_t i = 0; i < 63; i++) CHECK(scan_busy(server, 9, i + 3, true) == kIOReturnSuccess);
+        CHECK(scan_busy(server, 9, 99, true) == kIOReturnNoResources);      // 64 are taken
+        scan_server(server);
+        CHECK(!scan_surface_busy(b, 7, &(mark = 0)) && !scan_surface_busy(b, 9, &(mark = 0)));
+        scan_destroy(b);
+    }
 
     pthread_t t[2];
     for (pthread_t &x : t) pthread_create(&x, nullptr, asks, server);
@@ -101,6 +155,157 @@ int main()
     }
     over = true;
     for (pthread_t x : t) pthread_join(x, nullptr);
+
+    /* WindowServer's first frames are black: answered, but the picture from the start stays until one shows something */
+    static uint32_t two[2][128 * 128];
+    cardTo = (uint8_t *)two; cardSecond = sizeof two[0];
+    pictureOver = 0;
+    ScanPipe *p = scan_create(two, 128, 128, 512);
+    const int want[] = { 0, 0, 0, 1, 2 };       // flips after each frame; the fourth is lit, the fifth black again
+    for (int i = 0; i < 5; i++) {
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->length = sizeof two[0];
+        md->bytes = (uint8_t *)calloc(1, md->length);
+        if (i == 3) memset(md->bytes, 0x80, md->length);
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+        CHECK(p && scan_show(p, &f) == kIOReturnSuccess);
+        const uint64_t t0 = mk_now_ns();
+        while (scan_shown(p) != (uint64_t)i + 1 && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+        while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+        CHECK(scan_shown(p) == (uint64_t)i + 1 && flips == want[i]);
+        IOLockLock(p->lock); IOLockUnlock(p->lock);
+        if (i == 2) CHECK(!pictureOver && two[0][5000] == 0);
+        md->release();
+    }
+    scan_destroy(p);
+    CHECK(pictureOver == 1);
+
+    /* the desktop goes on without the card: whichever surface is shown, the framebuffer's own comes back, and nothing is shown after it. A card
+       that refuses (it is gone): said, not taken for done */
+    for (int refuse = 0; refuse < 2; refuse++) for (int frames = 0; frames < 4; frames++) {
+        p = scan_create(two, 128, 128, 512);
+        shownSecond = 0; flipRefused = false;
+        const auto show = [&] {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, 0x80, md->length);
+            AnaScanoutFrame f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            const uint64_t t0 = mk_now_ns();
+            while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            while (md->getRetainCount() != 1 && mk_now_ns() - t0 < 1000000000ull) usleep(100);
+            md->release();
+        };
+        for (int i = 0; i < frames; i++) show();
+        CHECK(shownSecond == frames % 2);
+        flipRefused = refuse;
+        CHECK(scan_home(p) == (!refuse || frames % 2 == 0));
+        CHECK(shownSecond == (refuse ? frames % 2 : 0));
+        flipRefused = false;
+        const int before = flips;
+        const uint64_t shown = scan_shown(p);
+        show();
+        CHECK(flips == before && scan_shown(p) == shown);
+        scan_destroy(p);
+    }
+    CHECK(scan_home(nullptr));
+
+    /* a copy that is still waiting behind a program's long draw is no dead card: the way back waits for it */
+    {
+        p = scan_create(two, 128, 128, 512);
+        copyMs = 3100;
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->length = sizeof two[0];
+        md->bytes = (uint8_t *)malloc(md->length);
+        memset(md->bytes, 0x80, md->length);
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+        copying = 0;
+        CHECK(scan_show(p, &f) == kIOReturnSuccess);
+        while (!copying) usleep(100);
+        CHECK(scan_home(p) && !shownSecond);
+        copyMs = 0;
+        scan_destroy(p);
+        md->release();
+    }
+    /* flips that are late, never happen, are never reported, or are refused, once and ten in a row: the screen goes on showing new pictures, and in
+       the end they are made in the hidden surface again */
+    static const char *const what[] = { "late", "never happen", "never reported", "refused" };
+    speed = 10;
+    for (int fault = 0; fault < 4; fault++) for (int times = 1; times <= 10; times += 9) {
+        onScreen = 0; flipTo = -1; unreported = 0; lateMs = 0; dropFlips = dropReports = 0; shownSecond = 0;
+        p = scan_create(two, 128, 128, 512);
+        uint8_t colour = 0x20;
+        const auto seen = [&] { displayRuns(); return ((uint8_t *)two[onScreen])[5000] == colour; };
+        const auto show = [&] {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            colour = colour > 0xf0 ? 0x20 : colour + 1;
+            memset(md->bytes, colour, md->length);
+            AnaScanoutFrame f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            const uint64_t t0 = realNs();
+            while (md->getRetainCount() != 1 && realNs() - t0 < 1000000000ull) usleep(50);
+            while (!scan_done(p, f.seq) && realNs() - t0 < 1000000000ull) usleep(50);
+            md->release();
+            return seen();
+        };
+        for (int i = 0; i < 5; i++) CHECK(show());
+        const int before = flips;
+        int old = 0, frames = 0;
+        if (fault == 0) lateMs = 400;
+        if (fault == 1) dropFlips = times;
+        if (fault == 2) dropReports = times;
+        if (fault == 3) flipRefused = true;
+        show();
+        for (const uint64_t t0 = realNs(); realNs() - t0 < (times > 1 ? 14000000000ull : 500000000ull); frames++) {
+            if (fault == 0 && flips - before >= times) lateMs = 0;
+            if (fault == 3 && p->flip.refused >= (uint64_t)times) flipRefused = false;
+            const int f = flips;
+            const uint64_t refused = p->flip.refused;
+            const bool on = show();
+            const bool tried = flips != f || p->flip.refused != refused;
+            if (!on && !tried) old++;                   // a picture whose own flip has the fault is seen with the next one
+            usleep(1000);
+        }
+        torn = 0;
+        const int again = flips;
+        for (int i = 0; i < 20; i++) CHECK(show());
+        const bool good = !old && flips == again + 20 && !torn && (fault != 3 || p->flip.refused == (uint64_t)times);
+        if (!good) { fails++; fprintf(stderr, "pipecheck: FAILED: flips %s, %d times: %d of %d pictures not on the screen, %d of 20 flips at the end, %d torn\n", what[fault], times, old, frames, flips - again, torn.load()); }
+        CHECK(scan_home(p));
+        displayRuns();
+        CHECK(!onScreen);
+        scan_destroy(p);
+    }
+
+    /* the last picture before a quiet time: its flip never happens. And the desktop taken off the card in that moment */
+    for (int home = 0; home < 2; home++) for (int frames = 4; frames < 6; frames++) {
+        onScreen = 0; flipTo = -1; unreported = 0; shownSecond = 0;
+        p = scan_create(two, 128, 128, 512);
+        for (int i = 0; i < frames; i++) {
+            if (i == frames - 1) dropFlips = home ? 1 : 2;
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, 0x30 + i, md->length);
+            AnaScanoutFrame f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            while (md->getRetainCount() != 1 || !scan_done(p, f.seq)) usleep(50);
+            md->release();
+        }
+        if (home) CHECK(scan_home(p)); else usleep(400000);     // 4 s
+        displayRuns();
+        if (home ? onScreen != 0 : ((uint8_t *)two[onScreen])[5000] != 0x30 + frames - 1) { fails++; fprintf(stderr, "pipecheck: FAILED: a quiet desktop, %s\n", home ? "taken off the card: its own surface isn't on the screen" : "the last flip never happened: the picture before it stays"); }
+        scan_destroy(p);
+    }
+    speed = 1;
     if (!fails) puts("pipecheck: ok");
     return fails != 0;
 }

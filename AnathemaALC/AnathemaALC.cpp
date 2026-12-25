@@ -77,6 +77,7 @@
 #define BIT(n) (1u << (n))
 #endif
 #include "alc/if_alcreg.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaALC: " fmt "\n", ##__VA_ARGS__)
@@ -1032,6 +1033,10 @@ class AnathemaALC : public IOEthernetController {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
+        if (provider == pci && provider->isOpen(this)) provider->close(this);
+        return IOEthernetController::didTerminate(provider, options, defer);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -1827,6 +1832,7 @@ bool AnathemaALC::start(IOService *provider) {
     uint16_t dev, burst;
     UInt8 base = 0;
 
+    if (anxOff("alc")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */

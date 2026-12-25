@@ -7,8 +7,11 @@
 #
 # Nothing of it is used before macOS starts with a kernel collection that has AnathemaMetalNub in it and with anametal=1 on the boot line, and then
 # only by programs that ask for it. No restart is needed. "sums" beside this file: SHA-256, the file here, where it goes. MIT licence.
-D=$(cd "$(dirname "$0")" && pwd); K=/private/var/db/anathema-metal; LINK=/Library/Anathema/Vulkan/lib/libvulkan.1.dylib; WANT=${METAL_FOR:-26C5056a}
-B=/System/Library/Extensions/AnathemaMetal.bundle
+D=$(cd "$(dirname "$0")" && pwd); K=/private/var/db/anathema-metal; WANT=${METAL_FOR:-26C5056a}
+# the folders carry the mark of their build, so the names come from the list: of the installed files if there are any, else of the ones here
+L=$D/sums; [ -d $K/old ] && L=$K/sums; at() { awk -v e="$1" '{ n = length($3) - length(e); if (n > 0 && substr($3, n + 1) == e) print substr($3, 1, n) }' "$L"; }
+LINK=$(at /libvulkan.1.4.363.dylib)/libvulkan.1.dylib; B=$(at /Contents/Info.plist)
+case "$LINK $B" in "/Library/Anathema/Vulkan-"*" /System/Library/Extensions/AnathemaMetal-"*.bundle) ;; *) echo "The list of files is missing or damaged. Nothing changed."; exit 1;; esac
 [ "$(id -u)" = 0 ] || { echo "This needs sudo:  sudo sh $0"; exit 1; }
 sum() { shasum -a 256 "$1" 2>/dev/null | cut -c1-64; }
 writable() { mount -uw / 2>/dev/null; touch /System/Library/Extensions/.w 2>/dev/null && rm -f /System/Library/Extensions/.w && return; echo "The system volume cannot be written; nothing changed."; exit 1; }
@@ -48,7 +51,7 @@ install)
 	echo "Take it back with: sudo sh $K/i undo";;
 undo) [ -d $K/old ] || { echo "Nothing to take back."; exit 1; }; writable
 	back || { echo "NOT ALL OF IT IS BACK; the backup stays in $K/old."; exit 1; }
-	[ -e $B ] && [ -z "$(ls $K/old | grep AnathemaMetal.bundle)" ] && echo "left alone: $B"
+	[ -e $B ] && [ -z "$(ls $K/old | grep "AnathemaMetal-.*bundle")" ] && echo "left alone: $B"
 	rm -rf $K; echo "TAKEN BACK. The disk is as before.";;
 check) [ -d $K/old ] || { echo "Not installed."; exit 1; }; check $K/sums && echo "INSTALLED, all files are right.";;
 *) sed -n '2,6p' "$0"; exit 1;;
