@@ -845,6 +845,10 @@ bge_blockinit(struct bge_softc *sc)
 	CSR_WRITE_4(sc, BGE_HCC_STATUSBLK_ADDR_HI, taddr.bge_addr_hi);
 	CSR_WRITE_4(sc, BGE_HCC_STATUSBLK_ADDR_LO, taddr.bge_addr_lo);
 
+	/* Reset, and both rings' and the status block's addresses are ours: the DMA engines below may start. */
+	if (sc->sc_busmaster)
+		sc->sc_busmaster(sc->sc_ctx, 1);
+
 	sc->bge_status_block->bge_idx[0].bge_rx_prod_idx = 0;
 	sc->bge_status_block->bge_idx[0].bge_tx_cons_idx = 0;
 
@@ -1311,8 +1315,6 @@ bge_txeof(struct bge_softc *sc)
 
 	sc->bge_tx_saved_considx = cons;
 
-	if (sc->bge_txcnt == 0)
-		sc->sc_timer = 0;
 	if (sc->sc_txdone)
 		sc->sc_txdone(sc->sc_ctx);
 }
@@ -1455,8 +1457,6 @@ bge_tx_commit(struct bge_softc *sc, int txinc)
 	bge_writembx(sc, BGE_MBX_TX_HOST_PROD0_LO, sc->bge_tx_prodidx);
 
 	sc->bge_txcnt += txinc;
-
-	sc->sc_timer = 5;
 }
 
 /* if_bge.c bge_start's ring-full test */
@@ -1589,7 +1589,6 @@ void
 bge_stop(struct bge_softc *sc, int softonly)
 {
 	sc->sc_running = 0;
-	sc->sc_timer = 0;
 
 	if (!softonly) {
 		bge_sig_pre_reset(sc, BGE_RESET_SHUTDOWN);
@@ -1625,6 +1624,8 @@ bge_stop(struct bge_softc *sc, int softonly)
 		CSR_WRITE_4(sc, BGE_FTQ_RESET, 0);
 
 		bge_reset(sc);
+		if (sc->sc_busmaster)
+			sc->sc_busmaster(sc->sc_ctx, 0);
 		bge_sig_legacy(sc, BGE_RESET_SHUTDOWN);
 		bge_sig_post_reset(sc, BGE_RESET_SHUTDOWN);
 
