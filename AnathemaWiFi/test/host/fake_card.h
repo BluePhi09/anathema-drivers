@@ -57,6 +57,10 @@ struct FakeClient : WiFiBackendClient {
 	void wifiFatalError(int) override { fatal++; }
 };
 
+/* shared/fw_file.h: the files a driver without firmware in it reads from the disk */
+extern "C" bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
+extern "C" bool anx_fw_need(const char *const *, unsigned) { return true; }
+
 /* the length is for makeFirmware()'s sections: 88 bytes of head, then what it writes */
 extern "C" {
 const struct anx_iwl_fw_image anx_iwl_fw_images[1] = { { fakeFwName, fakeFw, 572 } };

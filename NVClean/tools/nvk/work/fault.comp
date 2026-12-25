@@ -1,0 +1,9 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430) buffer R { uint v; };
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) buffer B { uint b[]; };
+layout(push_constant) uniform P { uvec2 at; };
+void main() { R(at).v = a[0]; b[0] = R(at).v; }        // nothing is mapped there

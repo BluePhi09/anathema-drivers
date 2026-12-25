@@ -26,6 +26,7 @@
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "bge_var.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBGE: " fmt "\n", ##__VA_ARGS__)
@@ -49,6 +50,10 @@ class AnathemaBGE : public IOEthernetController {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
+        if (provider == pci && provider->isOpen(this)) provider->close(this);
+        return IOEthernetController::didTerminate(provider, options, defer);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -250,6 +255,7 @@ IOWorkLoop *AnathemaBGE::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaBGE::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaBGE::start(IOService *provider) {
+    if (anxOff("bge")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */

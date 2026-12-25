@@ -10,13 +10,18 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../mk.h"
 #include "../accel.h"
+#include "kext.h"
 #include "scanpipe.h"
 #include "scanq.h"
+#include "scanflip.h"
 #include "cardcopy.h"
 #include "surffence.h"
+#include "bootpic.h"
+#include "../../../AnathemaFB/AnaBusyMarks.h"
 
 // At 60 Hz three frames. A writer that has not finished by then is not waited for again for a while (sfr_penalize), so
 // one that never signals cannot stop the desktop.
+static const uint64_t kHoldNs = 60000000000ULL;     // a screen that stays black longer is meant to be
 static const uint64_t kFenceWaitNs = 50000000ULL, kSayNs = 10000000000ULL;
 
 struct ScanFrame {
@@ -40,13 +45,23 @@ struct ScanPipe {
     // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
     uint64_t mapNs, restNs, rests, finishedAt;
     uint64_t refused, late;
-    CardCopy *card;                                     // the copy thread's; nvc_pipecopy=1
+    CardCopy *card;                                     // the copy thread's; nvc_pipecopy
+    uint64_t shownAll;
+    bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
-    bool atSecond, flipping;            // which is shown; pictures are made in the other one
+    bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
+    bool atSecond;                      // which is shown; pictures are made in the other one
+    ScanFlip flip;
+    uint64_t asks, askedAgain;          // flips asked for again on a quiet desktop: since the last frame, since the start
     uint64_t flips, blankNs, blankMaxNs;
+    // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
+    // they are made, counted and answered as ever, but the surface with the picture from the start stays on the screen
+    bool begun;
+    uint64_t heldSince, held;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
+    AnaBusyMarks busy;                  // the server's command buffers that still draw into surfaces (AGPU_TWIN_BUSY)
 };
 
 // Calls about twins come from the GPU's connections, which know nothing of the framebuffer's life: they hold pipeLock from
@@ -83,22 +98,36 @@ static void tell(ScanPipe *p, uint64_t seq)
     IOLockUnlock(p->lock);
 }
 
-static void noFlips(ScanPipe *p, const char *why)
-{
-    mk_log("display pipe: flip %s: from here the pictures go into the surface that is shown", why);
-    p->flipping = false;
-}
+// Asked for and not reported: either surface may be on the screen.
+static bool flipOpen(ScanPipe *p) { return p->second && nvc_display_flip_pending() == 1; }
 
-// Waits until the last flip has happened: only then is the other surface free. false: no more flips.
-static bool blank(ScanPipe *p, uint64_t *took)
+// Waits until the last flip has happened, 100 ms at most. 1: it has not, 0: it has, -1: there is no second surface.
+static int blank(ScanPipe *p, uint64_t *took)
 {
     const uint64_t t0 = mk_now_ns();
     int pending;
-    while ((pending = nvc_display_flip_pending()) == 1 && mk_now_ns() - t0 < 100000000ULL) IOSleep(1);
+    while ((pending = nvc_display_flip_pending()) == 1 && mk_now_ns() - t0 < kFlipWaitNs) IOSleep(1);
     const uint64_t t = *took = mk_now_ns() - t0;
     p->blankNs += t;
     if (t > p->blankMaxNs) p->blankMaxNs = t;
-    if (pending) noFlips(p, pending == 1 ? "did not happen in 100 ms" : "state unknown");
+    return pending;
+}
+
+// The other surface is free as soon as the last flip has happened. true: make the picture there.
+static bool hiddenFree(ScanPipe *p, uint64_t *took)
+{
+    const uint64_t t0 = mk_now_ns();
+    const bool rested = p->flip.resting;
+    bool forget;
+    if (!p->flip.use(t0, nvc_display_flip_pending(), &forget)) return false;
+    if (forget) nvc_display_flip_forget();
+    if (rested && p->flip.resumed == 1)
+        mk_log("display pipe: pictures are made in the surface that is not shown again after %llu ms%s", (t0 - p->flip.since) / 1000000, forget ? " (the late flip was never reported)" : "");
+    const int pending = blank(p, took);
+    if (pending == 1) {
+        p->flip.hold(mk_now_ns(), false);
+        if (p->flip.late == 1) mk_log("display pipe: flip did not happen in %llu ms: the pictures go into the surface it shows for a while (counted from now on)", kFlipWaitNs / 1000000);
+    }
     return !pending;
 }
 
@@ -106,25 +135,31 @@ static bool blank(ScanPipe *p, uint64_t *took)
 // The surface is mapped a window at a time: its pages are mapped by WindowServer already, and every further mapping of a
 // page takes an entry from a small reserve of the kernel (nvos/nv.c, nv_alloc_pages). A whole 2560x1440 frame would take
 // 3600 of the about 4000 a machine with 4 GB has; a window takes 257 at most and gives them back.
-static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
+static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
 {
     const uint64_t size = f.md->getLength(), max = 1024 * 1024;
     const uint32_t px = f.w < p->w ? f.w : p->w;
     uint32_t rows = f.mdOffset < size ? scan_rows(px, f.h, f.stride, size - f.mdOffset) : 0;
     if (rows > p->h) rows = p->h;
     if (!rows) return false;
-    const bool ten = scan_ten(f.format);
+    const bool ten = scan_ten(f.format), wired = f.md->prepare() == kIOReturnSuccess;
     for (uint32_t y = 0; y < rows;) {
         uint64_t start, len;
         const uint64_t off = f.mdOffset + (uint64_t)y * f.stride;
         const uint32_t n = scan_window(off, px, f.stride, rows - y, max, &start, &len);
         const uint64_t t0 = mk_now_ns();
-        IOMemoryMap *map = f.md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique, start, len);
-        if (!map) return false;
+        // kIOMapPrefault: the pages (wired for it) are entered with the mapping, not one by one by a page fault in the copy
+        const IOOptionBits opt = kIOMapAnywhere | kIOMapReadOnly | kIOMapUnique;
+        IOMemoryMap *map = wired ? f.md->createMappingInTask(kernel_task, 0, opt | kIOMapPrefault, start, len) : nullptr;
+        if (!map) map = f.md->createMappingInTask(kernel_task, 0, opt, start, len);
+        if (!map) {
+            if (wired) f.md->complete();
+            return false;
+        }
         const uint64_t t1 = mk_now_ns();
         const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
         for (uint32_t k = 0; k < n; k++, y++) {
-            uint8_t *out = p->va + (p->atSecond ? p->second : 0) + (size_t)y * p->pitch;
+            uint8_t *out = p->va + to + (size_t)y * p->pitch;
             scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)k * f.stride), px, ten);
             if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
         }
@@ -132,7 +167,8 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         map->release();
         p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
-    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
+    if (wired) f.md->complete();
+    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + to + (size_t)y * p->pitch, (size_t)p->w * 4);
     __asm__ volatile("sfence" ::: "memory");
     return true;
 }
@@ -145,7 +181,8 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
            "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
            p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
-    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu)", p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000);
+    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
+                         p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed, p->askedAgain);
     p->flips = p->blankNs = p->blankMaxNs = 0;
     p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
@@ -157,11 +194,37 @@ static void worker(void *ctx)
     ScanPipe *p = (ScanPipe *)ctx;
     IOLockLock(p->lock);
     while (!p->quit) {
-        if (!p->q.take(&p->cur)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
+        if (p->goHome && !p->home) {
+            IOLockUnlock(p->lock);
+            uint64_t t;
+            if (p->atSecond && p->flip.on) blank(p, &t);
+            if ((p->atSecond || flipOpen(p)) && nvc_display_flip(0) == 0) p->atSecond = false;
+            p->flip.on = false;
+            IOLockLock(p->lock);
+            p->home = true;
+            IOLockWakeup(p->lock, &p->home, false);
+            continue;
+        }
+        if (!p->q.take(&p->cur)) {
+            // The desktop may stay quiet from here: if the last picture's flip never happens, nobody would see that picture. Asked for again
+            // after a second, three times at most
+            uint64_t until;
+            clock_interval_to_deadline(1000, 1000000, &until);
+            if (p->home || p->asks == 3 || !flipOpen(p)) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }
+            if (IOLockSleepDeadline(p->lock, &p->q, until, THREAD_UNINT) != THREAD_TIMED_OUT || p->quit || p->goHome || !flipOpen(p)) continue;
+            p->asks++;
+            p->askedAgain++;
+            IOLockUnlock(p->lock);
+            nvc_display_flip_forget();
+            nvc_display_flip(p->atSecond);
+            IOLockLock(p->lock);
+            continue;
+        }
+        p->asks = 0;
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
-        const bool wait = c.fence.n != 0;
+        const bool wait = c.fence.n != 0, before = p->begun;
         bool gaveUp = false;
         if (wait && sfr_wait(&c.fence, kFenceWaitNs) != kIOReturnSuccess) {
             sfr_penalize(&c.fence, mk_now_ns());
@@ -170,11 +233,11 @@ static void worker(void *ctx)
         const uint64_t t1 = mk_now_ns();
         if (!p->cardAsked) {
             p->cardAsked = true;
-            if (mk_boot_arg("nvc_pipecopy", 0) == 1) {
+            if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
                 CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
                 p->second = cc ? nvc_display_second() : 0;
-                p->flipping = p->second != 0;
-                if (p->flipping) mk_log("display pipe: pictures are made in the surface that is not shown");
+                p->flip.on = p->second != 0;
+                if (p->flip.on) mk_log("display pipe: pictures are made in the surface that is not shown");
                 IOLockLock(p->lock);
                 p->card = cc;
                 IOLockUnlock(p->lock);
@@ -182,32 +245,44 @@ static void worker(void *ctx)
         }
         bool twin = false;
         uint64_t blanked = 0;
-        bool card = p->card && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        const uint64_t shown = p->atSecond ? p->second : 0, other = p->second - shown;     // the same without a second one: 0
         if (card) {
-            const bool hidden = p->flipping && blank(p, &blanked);
-            card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden != p->atSecond ? p->second : 0, &twin);
-            if (card && hidden) {
+            const bool hidden = hiddenFree(p, &blanked);
+            card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden ? other : shown, &twin);
+            // The flip to "shown" is late, and may never happen: until then the other one is on the screen. It gets the picture too, or the
+            // screen would stand still
+            if (card && !hidden && flipOpen(p)) card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, other, &twin);
+            const PicScreen made = { (volatile uint32_t *)(p->va + (p->atSecond ? 0 : p->second)), p->pitch, p->w, p->h };
+            if (card && hidden && !p->begun && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
+                if (!p->held++) p->heldSince = t1;
+            } else if (card && hidden) {
+                p->begun = true;
                 if (nvc_display_flip(!p->atSecond) == 0) {
                     p->atSecond = !p->atSecond;
                     p->flips++;
                 } else {
-                    noFlips(p, "refused");
-                    card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, p->atSecond ? p->second : 0, &twin);
+                    p->flip.hold(mk_now_ns(), true);
+                    if (p->flip.refused == 1) mk_log("display pipe: flip refused: the pictures go into the surface that is shown for a while (counted from now on)");
+                    card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, shown, &twin);
                 }
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = card || (!stale && copy(p, c.f));
+        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
         const uint64_t t2 = mk_now_ns();
+        const bool hold = card && !p->begun && p->held;
+        if (ok && !hold && !p->begun) p->begun = true;
         drop(&c);
         IOLockLock(p->lock);
         const uint64_t seq = p->q.finish();
         p->finishedAt = t2;
         static bool first, bad;
-        const bool sayFirst = ok && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
+        const bool sayFirst = ok && !hold && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
         if (ok) {
-            first = true;
+            first = first || !hold;
             p->copied++;
+            p->shownAll++;
             p->byCard += card;
             p->byTwin += card && twin;
             const uint64_t took = t2 - t1 - blanked;
@@ -222,6 +297,8 @@ static void worker(void *ctx)
         p->gaveUp += gaveUp;
         say(p, t2);
         IOLockUnlock(p->lock);
+        if (p->begun && !before) picture_over();
+        if (p->begun && !before && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
         if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
@@ -242,6 +319,7 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
     p->w = width;
     p->h = height;
     p->pitch = pitch;
+    p->dark = mk_boot_arg("nvc_accel_fault", 0) == 1;
     p->saidAt = mk_now_ns();
     p->lock = IOLockAlloc();
     if (p->lock && pipeLockMade() && mk_thread_start(worker, p) == 0) {
@@ -308,6 +386,42 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
     return kIOReturnSuccess;
 }
 
+uint64_t scan_shown(ScanPipe *p) { return p ? __atomic_load_n(&p->shownAll, __ATOMIC_RELAXED) : 0; }
+
+void scan_look(ScanPipe *p, uint32_t *points)
+{
+    for (uint32_t i = 0; i < SCAN_POINTS; i++) {
+        const uint32_t x = (2 * (i % 32) + 1) * p->w / 64, y = (2 * (i / 32) + 1) * p->h / 36;
+        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * p->pitch + x * 4) & 0xffffff;
+    }
+}
+
+bool scan_begun(ScanPipe *p)
+{
+    if (!p) return false;
+    IOLockLock(p->lock);
+    const bool begun = p->begun;
+    IOLockUnlock(p->lock);
+    return begun;
+}
+
+bool scan_home(ScanPipe *p)
+{
+    if (!p) return true;
+    // Longer than the two copies the thread may have under way: a copy that waits behind a program's draw is no dead card, and the PC is
+    // restarted when this fails (fb.cpp, cardLost).
+    uint64_t until;
+    clock_interval_to_deadline((uint32_t)(2 * card_copy_limit_ns() / 1000000) + 1000, 1000000, &until);
+    IOLockLock(p->lock);
+    p->goHome = true;
+    IOLockWakeup(p->lock, &p->q, false);
+    while (!p->home && IOLockSleepDeadline(p->lock, &p->home, until, THREAD_UNINT) != THREAD_TIMED_OUT) { }
+    const bool ok = p->home && !p->atSecond;
+    IOLockUnlock(p->lock);
+    mk_log("display pipe: over; the framebuffer's own surface is %s", ok ? "on the screen" : "NOT on the screen");
+    return ok;
+}
+
 bool scan_done(ScanPipe *p, uint64_t seq)
 {
     if (!p) return true;
@@ -352,6 +466,11 @@ void scan_server(const void *server)
     IOLockLock(pipeLock);
     task_t old = theServer;
     theServer = task;
+    if (ScanPipe *p = thePipe) {
+        IOLockLock(p->lock);
+        p->busy.reset();                                // a new server: the old one's marks mean nothing
+        IOLockUnlock(p->lock);
+    }
     IOLockUnlock(pipeLock);
     if (old) task_deallocate(old);
 }
@@ -403,4 +522,36 @@ void scan_twin_gone(const void *task)
     }
     if (card) card_twin_clear(card, task, 0);
     IOLockUnlock(pipeLock);
+}
+
+// AGPU_TWIN_BUSY / IDLE: the display server reports a command buffer "scheduled" at submission and marks the surfaces it draws
+// into with its submission number until it is done. The accelerator holds a frame of a marked surface back (it asks the
+// framebuffer: "AnathemaFBSurfaceBusy"). A mark older than 1 s (a lost IDLE) is gone.
+static const uint64_t kBusyStaleNs = 1000000000ULL;
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
+{
+    if (!pipeLock) return kIOReturnNotPrivileged;       // no server known either
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(pipeLock);
+    ScanPipe *p = thePipe;
+    if (!task || task != theServer) rc = kIOReturnNotPrivileged;
+    else if (!seq) rc = kIOReturnBadArgument;
+    else if (!p) rc = start ? kIOReturnNoResources : kIOReturnSuccess;     // nobody would hold the frame: the caller waits for the card
+    else {
+        IOLockLock(p->lock);
+        if (!start) p->busy.remove(sid, seq);
+        else if (!p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) rc = kIOReturnNoResources;
+        IOLockUnlock(p->lock);
+    }
+    IOLockUnlock(pipeLock);
+    return rc;
+}
+
+bool scan_surface_busy(ScanPipe *p, uint32_t sid, uint64_t *mark)
+{
+    if (!p) return false;
+    IOLockLock(p->lock);
+    const bool b = p->busy.busy(sid, mark, mk_now_ns(), kBusyStaleNs);
+    IOLockUnlock(p->lock);
+    return b;
 }

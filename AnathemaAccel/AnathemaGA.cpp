@@ -14,11 +14,15 @@
 #include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
 #include <sys/vnode.h>
+#include <sys/proc.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include "RuntimeVT.h"
 #include "metal_policy.h"
+#include "copywindow.h"
 #include "AnaScanout.h"
 #include "../shared/screen_rights.h"
 
@@ -86,7 +90,10 @@ struct GAState {
 	// back to the framebuffer by itself.
 	bool pipes;
 	bool nouveau;                   // an NVIDIA card AnathemaNouveau drives
+	bool intel;                     // an Intel GPU: AnathemaHSW's engine, AnathemaFB's screen
 	bool metalOff;                  // "AnathemaMetalOff" seen on the PCI device: metal and pipes off from then on
+	bool counted;                   // MetalApps counts this card as one with Metal
+	volatile UInt32 left;           // MetalApps knows that this card has no Metal any more (metalLeft)
 	bool layerLooked;               // the Metal layer was looked for (metal_policy.h anaPipeOpenLooksForLayer)
 	IOBufferMemoryDescriptor *stamps;
 	// the software VBL (framebuffers without a hardware 'vbl ') and the pipes' flip polls run on this loop
@@ -95,6 +102,9 @@ struct GAState {
 	void *vblPipe;                  // the pipe the software VBL signals (the first one without a hardware VBL)
 	uint64_t vblTicks, vblPeriodNS, vblNext;
 	uint32_t opened[64], refused[64];   // user clients by type (AnathemaGAClientOpens)
+	volatile SInt32 wsPid;          // the WindowServer that has the pipes, since when, gFrames at that time, and how many
+	uint64_t wsSince, wsFramesAt;   // before it failed (countWindowServers)
+	uint32_t wsFailed;
 };
 class AnathemaGA : public IOGraphicsAccelerator2 {
 	OSDeclareDefaultStructors(AnathemaGA)
@@ -155,22 +165,37 @@ typedef bool (*start_fn)(void *, IOService *);
 
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
-// Until the Metal layer finds that the Vulkan device behind this GPU is the host's CPU (lavapipe through Venus), which
-// the kernel cannot see, or the first pipe client finds no Metal layer installed (metalOffWithoutLayer, AnathemaGA
-// marks the same itself): then WindowServer's gate turns it off through AnathemaVirtGPU (ANVGPU_METAL_CPU), which marks
-// the PCI device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on
-// it is as with anametal=0: WindowServer composites in software from its next start.
+// Until the first pipe client finds no Metal layer installed (metalOffWithoutLayer), or the layer's gate in WindowServer
+// finds that it can't draw: no driver may be used, none works, or the Vulkan device is the host's CPU, none of which the
+// kernel can see. The gate says so here (ga_setProperties, whatever the display's driver is). metalOffNow marks the PCI
+// device "AnathemaMetalOff" and takes the plugin and the pipe capabilities off this accelerator. From then on it is as
+// with anametal=0: WindowServer composites in software from its next start.
 static bool metalTurnedOff(AnathemaGA *ga)
 {
 	if (!ga) return false;
 	if (!ga->st.metalOff && ga->st.pci && ga->st.pci->getProperty("AnathemaMetalOff")) {
 		ga->st.metalOff = true;
-		IOLog("anathema-ga: Metal and display pipes off from now on: no Metal layer or no hardware Vulkan device\n");
+		IOLog("anathema-ga: Metal and display pipes off from now on: the Metal layer can't draw here\n");
 	}
 	return ga->st.metalOff;
 }
 static bool pipesOn(AnathemaGA *ga) { return ga && ga->st.pipes && !metalTurnedOff(ga); }
 static bool metalOn(AnathemaGA *ga) { return ga && ga->st.metal && !metalTurnedOff(ga); }
+// MetalApps.cpp: which service names the layer for programs drawn by the processor
+void anathemaMetalCard(bool has);
+void anathemaMetalDisplay(IOService *accel);
+void anathemaMetalNoLayer();
+void anathemaMetalDecided(IOService *pci);
+// A card's Metal is off, whoever turned it off (this kext, the gate, or the card's own driver, which only marks the PCI device
+// and takes the names away): from here on this display is one without Metal, and its programs may still get the processor's.
+// Once per card, from a thread that may sleep.
+static void metalLeft(AnathemaGA *ga)
+{
+	uint32_t arg;
+	if (!metalTurnedOff(ga) || !OSCompareAndSwap(0, 1, &ga->st.left)) return;
+	if (!PE_parse_boot_argn("anametal", &arg, sizeof arg)) anathemaMetalDisplay((IOService *)ga);
+	if (ga->st.counted) anathemaMetalCard(false);
+}
 // No other display (std VGA, the firmware's framebuffer) is offered a pipe. It used to be, and nothing presents through that
 // one: on a disk with IOPresentment on (the cache and preference of `anathema-core --gpu`) CoreDisplay took it and the
 // screen stayed at the boot text, with AnathemaFB and with IONDRVFramebuffer.
@@ -280,6 +305,9 @@ static bool familySizesFit()
 static bool gpu3DUnder(IOService *pci, bool expected)
 {
 	if (!pci) return false;
+	// NVClean says it on the device itself, before the card is up: WindowServer waits for the start's end, and what does not
+	// work out is taken back (AnathemaMetalOff). The search below finds only services published under the device.
+	if (pci->getProperty(kAnaGPU3DKey) == kOSBooleanTrue) return true;
 	const OSSymbol *key = OSSymbol::withCString(kAnaGPU3DKey);
 	OSDictionary *m = key ? IOService::propertyMatching(key, kOSBooleanTrue) : nullptr;
 	OSSafeReleaseNULL(key);
@@ -304,8 +332,34 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 	return found;
 }
 
-static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+// An Intel GPU is ours when AnathemaFB shows its picture: the pipe's frames go to the screen through it. Both start on the
+// same device at about the same time, so it is waited for, unless Apple's framebuffer has the device.
+static bool intelWithOurScreen(IOService *pci, uint32_t waitMs)
 {
+	for (uint32_t t = 0;; t += 50) {
+		bool ours = false, other = false;
+		if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+			while (OSObject *o = it->getNextObject())
+				if (IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o)) {
+					if (f->metaCast("AnathemaFB")) ours = f->getProperty(kAnaScanoutVersionKey) != nullptr;
+					else other = true;
+				}
+			it->release();
+		}
+		if (ours || other || t >= waitMs) {
+			if (!ours) IOLog("anathema-ga: Intel GPU, but its picture is not AnathemaFB's: no accelerator from us\n");
+			return ours;
+		}
+		IOSleep(50);
+	}
+}
+
+// MetalApps.cpp: an accelerator with Metal of its own came or went; a display whose accelerator has none; the layer is not on the disk
+static uintptr_t startOn(void *self, uintptr_t provider)
+{
+#ifdef ANA_TEST_GA_DELAY        // a test build: the order that hid the card's accelerator behind MetalApps.cpp's service
+	IOSleep(ANA_TEST_GA_DELAY);
+#endif
 	AnathemaGA *ga = (AnathemaGA *)self;
 	GAState &st = ga->st;
 	IOLog("anathema-ga: start on %s\n", ((IOService *)provider)->getName());
@@ -330,27 +384,31 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
+	const bool intel = (pciID & 0xffff) == 0x8086;
+	if (intel && !(pci->getProperty(kAnaIntelKey) && intelWithOurScreen(pci, 10000))) return false;
 	const bool path = virtio || nouveau;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
-	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || (virtio && !(has3DArg && anvgpu3d == 0)));
+	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || intel || (virtio && !(has3DArg && anvgpu3d == 0)));
 	// anametal works on every display-path GPU without a 3D check, as it did on virtio-gpu before metal_policy.h
 	const AnaMetalWay way = anaMetalWay(hasMetal, anametal, has3D, path);
 	const bool metal = anaMetalOn(way);
 	IOLog("anathema-ga: Metal %s (PCI %08x%s, 3D side %s, anametal %s%u)\n", anaMetalWhy(way), pciID,
 	      nouveau ? ", AnathemaNouveau" : "", has3D ? "yes" : "no", hasMetal ? "" : "unset ", anametal);
-	if (way == kAnaMetalNoAccel || (render && !metal)) return false;     // nothing to accelerate but Metal's work
+	if (way == kAnaMetalNoAccel || ((render || intel) && !metal)) return false;     // nothing to accelerate but Metal's work
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
 	st.pci = pci;
 	st.pciID = pciID;
 	st.nouveau = nouveau;
+	st.intel = intel;
 	st.metal = metal;
-	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	// virtio-gpu, Intel, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
+	// AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
+	st.pipes = anaPipesOn(metal, virtio || intel || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
@@ -367,15 +425,18 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		// WindowServer composites with Metal only on a display's own accelerator: GPUWrangler pairs the display with
 		// this one, so the Metal device (the Metal layer's plugin, which works through Vulkan and only takes this
 		// accelerator's registry ID) is named here, where metal_policy.h says Metal is on; else nothing changes.
-		if (metal) {
+		if (metalOn(ga)) {
 			IOService *svc = (IOService *)self;
 			// what Metal and CoreDisplay read on an accelerator (spec 03, step 6): a revision number (>= 2 adds a
 			// capability bit), and none of the marks that make Metal skip a device
 			if (!svc->getProperty("IOAccelRevision")) svc->setProperty("IOAccelRevision", 2ull, 32);
 			svc->removeProperty("Removable");
 			svc->removeProperty("SafeEjectRequested");
-			svc->setProperty("MetalPluginName", "AnathemaMetal");
+			svc->setProperty(kAnaMetalSwitchKey, kAnaMetalSwitchVersion, 32);
+			svc->setProperty("MetalPluginName", kAnaMetalPlugin);
 			svc->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
+			st.counted = true;
+			anathemaMetalCard(true);
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
 			// (AnathemaVirtGPU's "hostmem"), a real card's VRAM ("AnathemaVRAMBytes" on its PCI device, from its
 			// driver), else 1 GiB as the Metal layer's probe says
@@ -404,10 +465,24 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 				OSSafeReleaseNULL(avail);
 				stats->release();
 			}
-			IOLog("anathema-ga: Metal plugin AnathemaMetal (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
+			IOLog("anathema-ga: Metal plugin " kAnaMetalPlugin " (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
+			if (metalTurnedOff(ga)) {       // the card's driver took it back meanwhile
+				svc->removeProperty("MetalPluginName");
+				svc->removeProperty("MetalPluginClassName");
+				svc->removeProperty("IOAccelDisplayPipeCapabilities");
+			}
 		}
 		((IOService *)self)->registerService();
+		if (way == kAnaMetalApps) anathemaMetalDisplay((IOService *)self);
+		metalLeft(ga);
 	}
+	return ok;
+}
+
+static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	const uintptr_t ok = startOn(self, provider);
+	anathemaMetalDecided((IOService *)provider);
 	return ok;
 }
 
@@ -491,30 +566,96 @@ static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, 
 	IOLog("anathema-ga: newDisplayPipe -> %p\n", pipe);
 	return (uintptr_t)pipe;
 }
-// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): Metal and pipes off for the boot, marked as the
-// gate's CPU turn-off marks them (AnathemaVirtGPU ANVGPU_METAL_CPU), so AnathemaFB, the AGDC service and a later
+// Metal and pipes off for the rest of the boot. The mark is on the PCI device, so AnathemaFB, the AGDC service and a later
 // WindowServer all see the same; this accelerator loses the plugin's name and the pipe capabilities.
-static void metalOffWithoutLayer(AnathemaGA *ga)
+static void metalOffNow(AnathemaGA *ga, const char *why, bool layer = true)
 {
-	vfs_context_t ctx = vfs_context_create(nullptr);
-	vnode_t vp = NULLVP;
-	const int err = ctx ? vnode_lookup(kAnaMetalLayerPath, 0, &vp, ctx) : ENOMEM;
-	if (!err) vnode_put(vp);
-	if (ctx) vfs_context_rele(ctx);
-	if (!err) {
-		IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalLayerPath);
-		return;
-	}
 	if (IOService *pci = ga->st.pci) {
-		if (!pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOff", true);
+		if (layer && !pci->getProperty("AnathemaMetalOff")) pci->setProperty("AnathemaMetalOffWhy", why);      // a failure: AnathemaHSW writes it into its record
+		pci->setProperty("AnathemaMetalOff", true);
 		pci->setProperty("AnathemaMetal", false);
 	}
+	ga->st.metalOff = true;
 	IOService *svc = (IOService *)ga;
 	svc->removeProperty("MetalPluginName");
 	svc->removeProperty("MetalPluginClassName");
 	svc->removeProperty("IOAccelDisplayPipeCapabilities");
-	IOLog("anathema-ga: no Metal layer installed (%s: errno %d): Metal and display pipes off for this boot, "
-	      "WindowServer composites in software\n", kAnaMetalLayerPath, err);
+	svc->setProperty(kAnaMetalOffWhyKey, why);
+	IOLog("anathema-ga: the screen is drawn in software until the next start: %.700s\n", why);
+	if (!layer) anathemaMetalNoLayer();     // then the processor's isn't there either
+	metalLeft(ga);
+}
+
+// Frames shown through pipes, on all cards together: a WindowServer that draws on one card is fine, also for the card whose
+// screen shows nothing (two quick logouts would count as failures there).
+static volatile SInt64 gFrames;
+
+// A display-pipe client is about to be opened: is it a new WindowServer, and how did the one before it do?
+static void countWindowServers(AnathemaGA *ga)
+{
+	GAState &st = ga->st;
+	char name[32] = "";
+	proc_selfname(name, sizeof name);
+	const SInt32 pid = proc_selfpid(), before = st.wsPid;
+	if (strcmp(name, "WindowServer") || !anaWindowServerUser(kauth_cred_getuid(kauth_cred_get())) || pid == before) return;
+	// it may open two pipes at the same time, one display each: only the first counts
+	if (!OSCompareAndSwap((UInt32)before, (UInt32)pid, (volatile UInt32 *)&st.wsPid)) return;
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &ns);
+	const uint64_t frames = (uint64_t)gFrames;
+	if (before) {
+		const uint64_t lived = (ns - st.wsSince) / 1000000000ull, shown = frames - st.wsFramesAt;
+		st.wsFailed = anaPipeClientsFailed(st.wsFailed, shown, lived);
+		IOLog("anathema-ga: WindowServer %d has ended after %llu s and %llu frames, the next one is %d (failures %u)\n", before, lived, shown, pid, st.wsFailed);
+	}
+	st.wsSince = ns;
+	st.wsFramesAt = frames;
+	if (anaMetalGivenUp(st.wsFailed))
+		metalOffNow(ga, "WindowServer ended several times in a row while it drew through the Metal layer (its crash reports are in "
+		                "/Library/Logs/DiagnosticReports; the Metal layer, its drivers in " kAnaMetalDriverDir " and AnathemaAccel have to "
+		                "come from the same build of Anathema: install them again)");
+}
+
+// The Metal layer's gate says from WindowServer that it can't draw here (metal_switch.h). Only the WindowServer that holds the
+// pipes may; everything else is the family's.
+typedef IOReturn (*ga_setprops_fn)(void *, OSObject *);
+static int setPropertiesSlot()
+{
+	union { IOReturn (IORegistryEntry::*f)(OSObject *); uintptr_t p; } u;
+	u.f = &IORegistryEntry::setProperties;       // a virtual function's member pointer is 1 + its offset in the table
+	return (u.p & 1) ? (int)((u.p - 1) / sizeof(void *)) : -1;
+}
+static uintptr_t ga_setProperties(void *self, uintptr_t properties, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	AnathemaGA *ga = (AnathemaGA *)self;
+	OSDictionary *d = OSDynamicCast(OSDictionary, (OSObject *)properties);
+	OSObject *off = d ? d->getObject(kAnaMetalOffKey) : nullptr;
+	if (!off)
+		return ((ga_setprops_fn)gaVT.family[2 + setPropertiesSlot()])(self, (OSObject *)properties);
+	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (!anaMetalSwitchAllowed(uid, proc_selfpid(), ga->st.wsPid)) return kIOReturnNotPrivileged;
+	OSString *why = OSDynamicCast(OSString, d->getObject(kAnaMetalOffWhyKey));
+	if (off == kOSBooleanTrue && !metalTurnedOff(ga))
+		metalOffNow(ga, why ? why->getCStringNoCopy() : "the Metal layer can't draw");
+	metalLeft(ga);  // the card's driver was first
+	return kIOReturnSuccess;
+}
+
+// No Metal layer on the root volume (metal_policy.h kAnaMetalLayerPath): off for the boot.
+static bool onDisk(const char *path)
+{
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	vnode_t vp = NULLVP;
+	const int err = ctx ? vnode_lookup(path, 0, &vp, ctx) : ENOMEM;
+	if (!err) vnode_put(vp);
+	if (ctx) vfs_context_rele(ctx);
+	return !err;
+}
+static void metalOffWithoutLayer(AnathemaGA *ga)
+{
+	if (const char *why = anaMetalLayerMissing(onDisk(kAnaMetalLayerPath), onDisk(kAnaMetalDriverDir))) metalOffNow(ga, why, false);
+	else IOLog("anathema-ga: Metal layer found (%s)\n", kAnaMetalPlugin);
 }
 
 typedef IOReturn (*ga_nuc_fn)(void *, task_t, void *, UInt32, IOUserClient **);
@@ -525,6 +666,8 @@ static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uin
 		((AnathemaGA *)self)->st.layerLooked = true;
 		metalOffWithoutLayer((AnathemaGA *)self);
 	}
+	if (type == 4 && pipesOn((AnathemaGA *)self)) countWindowServers((AnathemaGA *)self);
+	metalLeft((AnathemaGA *)self);  // the card's driver may have turned it off since the last open
 	// populateAccelConfig let type 4 in at start; after the CPU turn-off the family would still open it (metal_policy.h)
 	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered((AnathemaGA *)self))
 	                 ? kIOReturnUnsupported
@@ -593,8 +736,8 @@ ANA_STUB(ga_newVidMemory, "newVidMemory", 0)
 void AnathemaGA::installVT()
 {
 	bzero(&st, sizeof st);
-	static const int slots[] = {239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
-	static void *const fns[] = {(void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
+	const int slots[] = {setPropertiesSlot(), 239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
+	static void *const fns[] = {(void *)ga_setProperties, (void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
 		(void *)ga_newTask, (void *)ga_populateAccelConfig, (void *)ga_configureDevice, (void *)ga_teardownDevice,
 		(void *)ga_newTask, (void *)ga_new<AnaDisplayMachine>, (void *)ga_newGLContext, (void *)ga_newCLContext,
 		(void *)ga_new<AnaSurface>, (void *)ga_new2DContext, (void *)ga_newVideoContext, (void *)ga_new<AnaSysMemory>,
@@ -1039,6 +1182,7 @@ static void dp_logSummary()
 	}
 	if (gOutside) IOLog("anathema-dp: %u writes to the framebuffer by somebody else so far\n", gOutside);
 }
+static const uint64_t dpCopyWindow = 1024 * 1024;        // bytes of a frame mapped at a time (dp_show)
 static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart, gFlips, gFlipNs;
 
 // Zero copy: a plane-0 surface whose pixels are a virtio-gpu blob (made over a blob's mapping in the host-visible
@@ -1213,19 +1357,10 @@ static void dp_show(void *self, uintptr_t tx)
 		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
 		return;
 	}
-	uint64_t t0 = mach_absolute_time();
-	IOMemoryMap *map = md->map();
-	if (!map)
-		return;
-	if (off >= map->getLength()) {
-		map->release();
-		return;
-	}
-	uint64_t t1 = mach_absolute_time();
-	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
-	uint64_t srcLen = map->getLength();
-	uint32_t rows = h < sc->height ? h : sc->height;
-	uint32_t px = w < sc->width ? w : sc->width;
+	const uint64_t t0 = mach_absolute_time(), srcLen = md->getLength();
+	if (off >= srcLen) return;
+	const uint32_t rows = h < sc->height ? h : sc->height;
+	const uint32_t px = w < sc->width ? w : sc->width;
 	// the surface's pixels as the framebuffer's 32-bit xRGB: 8-bit BGRA copies as it is; 10-bit ARGB2101010
 	// ('l10r', 'w30r': CoreDisplay's BGR10A2 surfaces) keeps the top 8 bits of each channel; anything else (half
 	// float 'RGhA', 8- or 16-bit formats) is not shown rather than shown wrong
@@ -1239,31 +1374,52 @@ static void dp_show(void *self, uintptr_t tx)
 			IOLog("anathema-dp: surface format %08x (%u bytes/pixel) is not shown on this %u-byte framebuffer\n",
 			      fmt, spp, sc->depthBytes);
 		}
-		map->release();
 		return;
 	}
+	// The pages of a mapping are entered when it is made (kIOMapPrefault, which wants them wired). A plain mapping gets
+	// them one by one, by a page fault each in the copy, and that was most of its time: 18 to 21 ms for the 2025 pages of
+	// 1920x1080 in a VM on a Ryzen 5900HS, 4.4 on an i7-4790K; the same bytes again through the same mapping took 1.0
+	// and 1.4. A window at a time: a page WindowServer has mapped as well takes an entry from a small reserve of the
+	// kernel for every further mapping, and the kernel panics when that runs out (xnu, pmap_enter: "Mapping alias chain
+	// exhaustion"; at least 2000 entries, a 4K frame has 8100 pages).
+	const bool wired = md->prepare() == kIOReturnSuccess;
+	uint64_t mapping = 0;
 	// (AnathemaFB's own writes check must not take this copy for somebody else's)
 	if (p.ops->copyBegin) p.ops->copyBegin(fb);
-	for (uint32_t y = 0; y < rows; y++) {
-		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
-			break;
-		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
-		const uint8_t *line = src + (size_t)y * bpr;
-		if (!ten) {
-			memcpy(dst, line, (size_t)px * 4);
-			continue;
+	for (uint32_t y = 0; y < rows;) {
+		const uint64_t at = off + (uint64_t)y * bpr;
+		uint64_t start, len;
+		const uint32_t n = anaCopyWindow(at, (uint64_t)px * 4, bpr, rows - y, srcLen, dpCopyWindow, &start, &len);
+		if (!n) break;                                       // (rows past the end of the surface's memory are left out)
+		const uint64_t m0 = mach_absolute_time();
+		const IOOptionBits opt = kIOMapAnywhere | kIOMapReadOnly;
+		IOMemoryMap *map = wired ? md->createMappingInTask(kernel_task, 0, opt | kIOMapPrefault, start, len) : nullptr;
+		if (!map) map = md->createMappingInTask(kernel_task, 0, opt, start, len);
+		if (!map) break;
+		const uint64_t m1 = mach_absolute_time();
+		const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (at - start);
+		for (uint32_t k = 0; k < n; k++, y++) {
+			uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
+			const uint8_t *line = src + (size_t)k * bpr;
+			if (!ten) {
+				memcpy(dst, line, (size_t)px * 4);
+				continue;
+			}
+			const uint32_t *s32 = (const uint32_t *)line;
+			uint32_t *d32 = (uint32_t *)dst;
+			for (uint32_t x = 0; x < px; x++) {
+				uint32_t v = s32[x];
+				d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
+			}
 		}
-		const uint32_t *s32 = (const uint32_t *)line;
-		uint32_t *d32 = (uint32_t *)dst;
-		for (uint32_t x = 0; x < px; x++) {
-			uint32_t v = s32[x];
-			d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
-		}
+		const uint64_t m2 = mach_absolute_time();
+		map->release();
+		mapping += m1 - m0 + (mach_absolute_time() - m2);
 	}
-	uint64_t t2 = mach_absolute_time();
-	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
+	if (wired) md->complete();
+	const uint64_t t2 = mach_absolute_time(), t1 = t0 + mapping;
+	dp_noteSurface(sfc_getSurfaceID(sfc), px, rows, fmt, sc->base, sc->rowBytes, (uint64_t)sc->rowBytes * rows);
 	if (track) dp_logAfter(sc, sfc, false);
-	map->release();
 	// transactions per second as a property of the pipe (the display path's screen rate)
 	if (metalOn(p.ga)) {
 		uint64_t now = mach_absolute_time(), ns = 0;
@@ -1307,6 +1463,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	p.heldTx = 0;
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
+	if (sfc && p.ga) OSIncrementAtomic64(&gFrames);
 	uint64_t mark = 0;      // (only work submitted before this frame holds it, not the next frames' into the same surface)
 	if (p.ops && dp_surfaceBusy(fb, sfc, &mark) && mark) {
 		p.heldAt = p.perfAt;

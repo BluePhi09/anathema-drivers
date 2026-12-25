@@ -10,12 +10,14 @@ set -e
 cd "$(dirname "$0")"
 SRC=src
 B=build; rm -rf "$B"; mkdir -p "$B"
+# WIFI_FW=files: no firmware in the kext, and all three makers' drivers: the files are read from the installed system
 FWS=()
-if [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
+if [ "${WIFI_FW:-}" = files ]; then QWX_FW_DIR=none; MT76_FW_DIR=none
+elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
 else for n in $(python3 -I $SRC/iwl/fw_blob.py --names); do
 	for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
 done; fi
-[ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ] || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
+[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
 python3 -I $SRC/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
 SDK=$(xcrun --sdk macosx --show-sdk-path); H=$SDK/System/Library/Frameworks/Kernel.framework/Headers
 F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -mmacosx-version-min=12.0 -O2 -Wall -Wno-pointer-sign -Wno-unused-function"
@@ -31,6 +33,8 @@ cc1 $SRC/iwl/bss_params.c bssparams
 cc1 $SRC/iwl/gen3/pnvm.c pnvm
 cc1 $SRC/iwl/amrr.c amrr
 cc1 $B/fw_blob.c fw_blob
+python3 -I ../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I../shared"
+cc1 $B/fw_pins.c fw_pins; cc1 ../shared/fw_check.c fw_check; cxx1 ../shared/fw_file.cpp fw_file; F=$F0
 cxx1 $SRC/iwl/IwlBackend.cpp backend
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there
 HAVE=

@@ -232,7 +232,7 @@ static int doChannel(int s)
     /* subchannel 8 is none: the backend then leaves SET_OBJECT to the steps, and the first push has host methods only */
     static const uint32_t none[3] = { 8, 8, 8 };
     struct nvc_accel_chan_info i;
-    int e = nvc_accel_chan_alloc(conn, AGPU_ENGINE_RUNLIST_GR, cls, none, ncls, &chan);
+    int e = nvc_accel_chan_alloc(conn, AGPU_ENGINE_RUNLIST_GR, cls, none, ncls, 0, &chan);
     if (e) { chan = 0; return refused(s, "channel", e); }
     nvc_accel_chan_info(chan, &i);
     failNote(s, "token 0x%x, doorbell 0x%x", i.token, i.doorbell);
@@ -494,7 +494,7 @@ static int doTwo(int s)
     const uint32_t x = AT_SEM + 512, y = AT_SEM + 768;
     uint64_t seq = 0, seq2 = 0, t0, us = 0;
     uint32_t i;
-    int e = nvc_accel_chan_alloc(conn, AGPU_ENGINE_RUNLIST_GR, cls, none, ncls, &c2);
+    int e = nvc_accel_chan_alloc(conn, AGPU_ENGINE_RUNLIST_GR, cls, none, ncls, 0, &c2);
     if (e) return refused(s, "second channel", e);
     sys[x / 4] = sys[y / 4] = 0;
     t0 = mk_now_ns();

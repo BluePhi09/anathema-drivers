@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mel Henning <mhenning@darkrefraction.com>
+Date: Fri, 11 Dec 2026 16:46:25 -0500
+Subject: [PATCH] nvk: Call ensure_slm during queue submission
+
+Since a command buffer may be submitted to multiple different queues, if
+we want the memory to be per-queue we can't allocate during command
+buffer recording.
+
+Reviewed-by: Mary Guillemard <mary@mary.zone>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47369>
+(cherry picked from Mesa's main, commit f10110225ca0efe8e68d0523effb3119e9c07304)
+License: MIT
+---
+ src/nouveau/vulkan/nvk_cmd_buffer.c   |  6 ++++--
+ src/nouveau/vulkan/nvk_cmd_buffer.h   |  2 ++
+ src/nouveau/vulkan/nvk_cmd_dispatch.c |  4 +---
+ src/nouveau/vulkan/nvk_queue.c        | 13 +++++++++++--
+ 4 files changed, 18 insertions(+), 7 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index dcfe124..33183a9 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -134,6 +134,7 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    util_dynarray_clear(&cmd->copy_memory_indirect_temps);
+ 
+    memset(&cmd->state, 0, sizeof(cmd->state));
++   cmd->max_slm_per_warp_size = 0;
+ }
+ 
+ VkQueueFlags
+@@ -436,6 +437,8 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+        */
+       util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
+ 
++      cmd->max_slm_per_warp_size =
++         MAX2(cmd->max_slm_per_warp_size, other->max_slm_per_warp_size);
+       cmd->prev_subc = nvk_cmd_buffer_last_subchannel(other);
+    }
+ 
+@@ -902,7 +905,6 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+                      struct vk_shader ** const shaders)
+ {
+    struct nvk_cmd_buffer *cmd = container_of(vk_cmd, struct nvk_cmd_buffer, vk);
+-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+ 
+    for (uint32_t i = 0; i < stage_count; i++) {
+       struct nvk_shader *shader =
+@@ -910,7 +912,7 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+ 
+       if (shader != NULL) {
+          uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
+-         nvk_device_ensure_slm(dev, size);
++         cmd->max_slm_per_warp_size = MAX2(cmd->max_slm_per_warp_size, size);
+       }
+ 
+       if (stages[i] == MESA_SHADER_COMPUTE ||
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index aa0c3a5..9b17094 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -296,6 +296,8 @@ struct nvk_cmd_buffer {
+       struct nvk_video_state video;
+    } state;
+ 
++   uint32_t max_slm_per_warp_size;
++
+    /** List of nvk_cmd_mem
+     *
+     * This list exists entirely for ownership tracking.  Everything in here
+diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+index d248174..cc52bfb 100644
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -363,8 +363,6 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+                            uint32_t groupCountY,
+                            uint32_t groupCountZ)
+ {
+-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+-
+    uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
+ 
+    uint64_t qmd_addr;
+@@ -379,7 +377,7 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+ 
+    if (shader != NULL) {
+       uint32_t size = nak_shader_info_slm_bytes_per_warp(&shader->info);
+-      nvk_device_ensure_slm(dev, size);
++      cmd->max_slm_per_warp_size = MAX2(cmd->max_slm_per_warp_size, size);
+    }
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 743558b..40e7a97 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -217,11 +217,14 @@ nvk_queue_slm_state_finish(struct nvk_device *dev,
+ 
+ static VkResult
+ nvk_queue_slm_state_update(struct nvk_queue *queue,
+-                           struct nvk_queue_slm_state *qss)
++                           struct nvk_queue_slm_state *qss,
++                           uint32_t max_bytes_per_warp)
+ {
+    struct nvk_device *dev = nvk_queue_device(queue);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+ 
++   nvk_device_ensure_slm(dev, max_bytes_per_warp);
++
+    struct nvkmd_mem *mem;
+    uint32_t bytes_per_warp, bytes_per_tpc;
+    mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+@@ -407,7 +410,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+       nvk_heap_flush_maps(dev, &dev->shader_heap);
+       assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
+ 
+-      result = nvk_queue_slm_state_update(queue, &queue->slm_state);
++      uint32_t max_slm = 0;
++      for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++         struct nvk_cmd_buffer *cmd =
++            container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
++         max_slm = MAX2(max_slm, cmd->max_slm_per_warp_size);
++      }
++      result = nvk_queue_slm_state_update(queue, &queue->slm_state, max_slm);
+       if (result != VK_SUCCESS)
+          return result;
+ 

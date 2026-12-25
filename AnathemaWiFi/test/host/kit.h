@@ -27,6 +27,7 @@ inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
+inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
 inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to answer while the driver waits */
@@ -56,6 +57,8 @@ static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns =
 static inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 enum { kMicrosecondScale = 1000, kMillisecondScale = 1000000 };
 static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *d) { *d = kitNs + (uint64_t)n * scale; }
+
+static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { return __sync_bool_compare_and_swap(p, a, b); }
 
 /* ---- locks ---- */
 struct IOLock { int held; };
@@ -124,7 +127,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t)
 	{
 		static uint64_t next = 0x10000000;
-		if (++kitDmaCalls == kitDmaFail) return nullptr;
+		if (++kitDmaCalls == kitDmaFail || n > kitDmaMax) return nullptr;
 		auto *m = new IOBufferMemoryDescriptor;
 		m->va = (uint8_t *)aligned_alloc(4096, (n + 4095) & ~4095ull); m->len = n; m->pa = next; next += (n + 8191) & ~4095ull;
 		kitDmaLive++;
@@ -132,7 +135,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 	}
 	~IOBufferMemoryDescriptor() override { ::free(va); kitDmaLive--; }
 	IOReturn prepare() { return 0; } IOReturn complete() { return 0; }
-	void *getBytesNoCopy() { return va; }
+	void *getBytesNoCopy() { return va; } uint64_t getLength() { return len; }
 };
 enum { kIODMACommandOutputHost64 = 1 };
 struct IODMACommand : OSObject {

@@ -12,7 +12,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); [ $# = 2 ] || { sed -n '2,6p' "$0"; exit 2; }
 mkdir -p "$1"; W=$(cd "$1" && pwd); NVK=$(cd "$2" && pwd); J=${JOBS:-$(nproc)}; m27=$(cd "$here/../../../.." && pwd); : "${SDK:?}" "${SDK_HEADERS:?}" "${ANATHEMA_KEXTLD:?}"
-export PATH=$PATH:${LLVM:-/usr/lib/llvm-19/bin}; P=/Library/Anathema/Vulkan; V=23.1.5
+export PATH=$PATH:${LLVM:-/usr/lib/llvm-19/bin}; V=23.1.5
+# where the parts go on the disk: the layer and AnathemaMetalNub look only for folders with their own build's mark (../../../../metal/mark.sh)
+MARK=$(bash "$m27/metal/mark.sh"); P=/Library/Anathema/Vulkan-$MARK; X=/System/Library/Extensions/AnathemaMetal-$MARK.bundle/Contents
 say() { echo "== $*"; }; die() { echo "build.sh: $*" >&2; exit 1; }
 for t in curl cmake ninja glslangValidator spirv-opt spirv-val clang++ ld64.lld llvm-ar llvm-nm python3; do command -v $t > /dev/null || die "$t is missing (see the list on top of this file)"; done
 [ -f "$SDK/usr/lib/libSystem.tbd" ] || die "no SDK at $SDK"; mkdir -p "$W"/{dl,log,shim,lc}
@@ -70,9 +72,10 @@ Y
 	clang++ -std=c++17 -O1 -I"$W/lc" -I"$W/host/include" -I"$W/llvm-src/llvm/include" "$W/llvm-src/llvm/tools/llvm-config/llvm-config.cpp" -o "$W/pfx/bin/llvm-config" "$W"/host/lib/libLLVM{TargetParser,Support,Demangle}.a -lpthread -ldl
 	"$W/pfx/bin/llvm-config" --link-static --libs passes > /dev/null; touch "$W/llvm.ok"; }
 
+# built once and kept for other marks: its prefix is only where it would look for manifests of its own, so it has no mark
 [ -f "$W/loader.ok" ] || { say "the Vulkan loader"; cmake -S "$W/vkh" -B "$W/vkh-b" -G Ninja -DCMAKE_INSTALL_PREFIX="$W/hdr" > "$W/log/vkh" 2>&1; cmake --install "$W/vkh-b" >> "$W/log/vkh"; mac > "$W/mac2.cmake"
-	cmake -S "$W/vkl" -B "$W/vkl-b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$W/mac2.cmake" -DCMAKE_BUILD_TYPE=Release -DVULKAN_HEADERS_INSTALL_DIR="$W/hdr" -DCMAKE_PREFIX_PATH="$W/hdr" -DCMAKE_INSTALL_PREFIX=$P -DBUILD_TESTS=OFF \
-		-DAPPLE_STATIC_LOADER=OFF -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON -DCMAKE_INSTALL_NAME_DIR=$P/lib -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -Wl,-adhoc_codesign" -DCMAKE_C_FLAGS="-ffile-prefix-map=$W=." > "$W/log/vkl" 2>&1 && nice ninja -C "$W/vkl-b" -j "$J" >> "$W/log/vkl" 2>&1 || die "see log/vkl"
+	cmake -S "$W/vkl" -B "$W/vkl-b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$W/mac2.cmake" -DCMAKE_BUILD_TYPE=Release -DVULKAN_HEADERS_INSTALL_DIR="$W/hdr" -DCMAKE_PREFIX_PATH="$W/hdr" -DCMAKE_INSTALL_PREFIX=/Library/Anathema/Vulkan -DBUILD_TESTS=OFF \
+		-DAPPLE_STATIC_LOADER=OFF -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON -DCMAKE_INSTALL_NAME_DIR=/Library/Anathema/Vulkan/lib -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld -Wl,-adhoc_codesign" -DCMAKE_C_FLAGS="-ffile-prefix-map=$W=." > "$W/log/vkl" 2>&1 && nice ninja -C "$W/vkl-b" -j "$J" >> "$W/log/vkl" 2>&1 || die "see log/vkl"
 	DESTDIR=$W/vkl-i cmake --install "$W/vkl-b" >> "$W/log/vkl"; touch "$W/loader.ok"; }
 
 say "the Metal layer"
@@ -92,7 +95,7 @@ rm -rf "${W:?}/nub" "${W:?}/AnathemaMetalNub.kext"; bash "$m27/kext/AnathemaMeta
 say "the folder for the stick"
 O=$W/stick/metal; rm -rf "${W:?}/stick" "${W:?}/cases"; mkdir -p "$O"/{files,bin} "$W/cases"; : > "$O/sums"
 add() { cp "$1" "$O/files/$2"; printf '%s  files/%s %s\n' "$(sha256sum < "$1" | cut -c1-64)" "$2" "$3" >> "$O/sums"; }     # FILE NAME-ON-THE-STICK PLACE
-B=$W/metal/AnathemaMetal.bundle; X=/System/Library/Extensions/AnathemaMetal.bundle/Contents
+B=$W/metal/AnathemaMetal.bundle
 # the plug-in's own program last: without it nothing of the rest is used
 # as the linker wrote it: the installed one went through llvm-install-name-tool, which leaves the names at an address dyld refuses
 add "$W/vkl-b/loader/libvulkan.1.4.363.dylib" libvulkan.1.4.363.dylib $P/lib/libvulkan.1.4.363.dylib
@@ -105,11 +108,11 @@ add "$B/Contents/Resources/LICENSES/LLVM-LICENSE.TXT" lic-llvm.txt $X/Resources/
 add "$B/Contents/Resources/LICENSES/SPIRV-Headers-LICENSE" lic-spirv.txt $X/Resources/LICENSES/SPIRV-Headers-LICENSE
 add "$B/Contents/Info.plist" Info.plist $X/Info.plist
 add "$B/Contents/Frameworks/libanametal.dylib" libanametal.dylib $X/Frameworks/libanametal.dylib
-add "$B/Contents/MacOS/AnathemaMetal" AnathemaMetal $X/MacOS/AnathemaMetal
+add "$B/Contents/MacOS/AnathemaMetalGate" AnathemaMetalGate $X/MacOS/AnathemaMetalGate
 cp "$here/install.sh" "$O/i"; cp "$here/run.sh" "$O/m"; for p in mtldevs mtltest rttest r2test mtlwin mtlbench mtlpic; do cp "$W/metal/$p" "$O/bin/"; done
 python3 "$m27/metal/tests/gen.py" "$W/cases" > "$W/log/cases"; tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -I "gzip -n" -cf "$O/cases.tgz" -C "$W" cases
 # macOS opens nothing that has no signature (one made by the linker, ad hoc, is enough), and 27.3's dyld nothing whose names don't start at a multiple of 8
-for f in "$O"/bin/* "$O"/files/*.dylib "$O/files/AnathemaMetal"; do h=$(llvm-objdump --macho --private-headers "$f"); grep -q LC_CODE_SIGNATURE <<< "$h" || die "$(basename "$f") is not signed"
+for f in "$O"/bin/* "$O"/files/*.dylib "$O/files/AnathemaMetalGate"; do h=$(llvm-objdump --macho --private-headers "$f"); grep -q LC_CODE_SIGNATURE <<< "$h" || die "$(basename "$f") is not signed"
 	n=$(awk '$1 == "stroff" { print $2; exit }' <<< "$h"); [ -n "$n" ] && [ $((n % 8)) = 0 ] || die "$(basename "$f"): dyld would refuse it, the names are at $n"; done
 ! grep -rlF -e "$W" -e "$HOME" "$O" || die "a private path is in these files"
 (cd "$O" && find . -type f ! -name SHA256 | sort | xargs sha256sum > SHA256 && ls -l . bin files)
