@@ -357,7 +357,7 @@ static IOReturn importWire(VGPU *g, task_t task, uint64_t at, uint64_t span, IOM
 		}
 	}
 	IOLockUnlock(g->importLock);
-	IODeleteData(r, VRun, pages);
+	IOFreeData(r, (vm_size_t)pages * sizeof(VRun)); // IODeleteData's type check only compiles with Apple's clang, not on Linux (portable/)
 	return rc;
 }
 
