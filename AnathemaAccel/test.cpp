@@ -96,7 +96,7 @@ int main()
 	assert(!anaAcceleratorToCome(0x11111234, false, true, false, false) && !anaAcceleratorToCome(0x10501af4, false, true, false, false));
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
-		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "iconservicesagent"}) {
+		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform"}) {
 			assert(anaProcessorDevice(false, false, app, false, n) == (n > 4 || strcmp(app, "Weather"))); // Weather is too heavy for four
 			assert(anaProcessorDevice(false, false, app, true, n)); // the user's own choice counts everywhere
 			assert(!anaProcessorDevice(true, false, app, true, n) && !anaProcessorDevice(false, true, app, true, n));
@@ -104,6 +104,8 @@ int main()
 		for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false, n));
 		assert(anaProcessorDevice(false, false, "Blender", true, n));
 	}
+	// the icon agents draw every icon of a first login: on the processor's device the Dock came twice as late. Only if the user names them
+	assert(!anaProcessorDevice(false, false, "iconservicesagent", false, 64) && anaProcessorDevice(false, false, "iconservicesagent", true, 64));
 	// only the icon agents leave, never while the driver works, and not before a minute without work
 	assert(anaLeaveIn("Maps", 1e6, false) < 0 && anaLeaveIn("WindowServer", 1e6, false) < 0);
 	assert(anaLeaveIn("iconservicesagent", 60, false) == 0 && anaLeaveIn("iconservicesagent", 1e6, true) == kLeaveAfter);
