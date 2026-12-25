@@ -27,6 +27,7 @@ inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
+inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
 inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to answer while the driver waits */
@@ -57,9 +58,12 @@ static inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = 
 enum { kMicrosecondScale = 1000, kMillisecondScale = 1000000 };
 static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *d) { *d = kitNs + (uint64_t)n * scale; }
 
+static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { return __sync_bool_compare_and_swap(p, a, b); }
+
 /* ---- locks ---- */
 struct IOLock { int held; };
 struct IOSimpleLock { int held; };
+typedef int IOInterruptState;
 static inline IOLock *IOLockAlloc() { return new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
 static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
@@ -90,12 +94,12 @@ static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}
 
 /* ---- objects ---- */
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources, kIOReturnNotAligned };
 enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
 	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigSubSystemID = 0x2e };
-enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
+enum { kIODirectionIn = 1, kIOMemoryMapperNone = 0x800, kIOMapReadOnly = 0x1000, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
 
 struct OSObject {
 	int refs = 1;
@@ -124,7 +128,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t)
 	{
 		static uint64_t next = 0x10000000;
-		if (++kitDmaCalls == kitDmaFail) return nullptr;
+		if (++kitDmaCalls == kitDmaFail || n > kitDmaMax) return nullptr;
 		auto *m = new IOBufferMemoryDescriptor;
 		m->va = (uint8_t *)aligned_alloc(4096, (n + 4095) & ~4095ull); m->len = n; m->pa = next; next += (n + 8191) & ~4095ull;
 		kitDmaLive++;
@@ -132,8 +136,11 @@ struct IOBufferMemoryDescriptor : OSObject {
 	}
 	~IOBufferMemoryDescriptor() override { ::free(va); kitDmaLive--; }
 	IOReturn prepare() { return 0; } IOReturn complete() { return 0; }
-	void *getBytesNoCopy() { return va; }
+	void *getBytesNoCopy() { return va; } uint64_t getLength() { return len; }
+	uint64_t getPhysicalSegment(uint64_t o, uint64_t *n, unsigned) { *n = len - o; return pa + o; }
 };
+typedef uint64_t IOByteCount, mach_vm_address_t; typedef void *event_t;
+static inline void clock_absolutetime_interval_to_deadline(uint64_t n, uint64_t *d) { *d = kitNs + n; }
 enum { kIODMACommandOutputHost64 = 1 };
 struct IODMACommand : OSObject {
 	enum { kMapped = 0 }; struct Segment64 { UInt64 fIOVMAddr, fLength; };
@@ -152,11 +159,20 @@ struct IODMACommand : OSObject {
 	}
 };
 struct IOMemoryMap : OSObject {
-	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; }
+	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; } uint64_t getPhysicalAddress() { return 0xf0000000; }
+};
+struct OSData : OSObject { const void *getBytesNoCopy() { return nullptr; } unsigned getLength() { return 0; } };
+struct IORegistryEntry : OSObject { static IORegistryEntry *fromPath(const char *, const void *) { return nullptr; } OSObject *getProperty(const char *) { return nullptr; } OSObject *copyProperty(const char *) { return nullptr; } };
+inline const void *gIODTPlane; static inline void thread_wakeup(event_t) {}
+struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing there */
+	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
+	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
 	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
+	bool setProperty(const char *, const char *) { return true; }
+	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
 	void configWrite16(int o, UInt16 v) { cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	bool setBusMasterEnable(bool) { return true; } bool setMemoryEnable(bool) { return true; }

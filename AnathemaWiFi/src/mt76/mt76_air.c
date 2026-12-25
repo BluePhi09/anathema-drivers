@@ -8,8 +8,8 @@
  * MediaTek Inc., and mac80211.c of the same directory (mt76_rates), Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>;
  * each SPDX ISC there.
  *
- * The limits themselves are NOT from Linux: there they come from cfg80211 and its database. The table below is this
- * project's own "world" domain, the lowest of the public rules it knows (each entry says which).
+ * The limits themselves are NOT from Linux: there they come from cfg80211 and its database. They are this
+ * project's own "world" domain, ../world/world_channels.h, where each entry says from which public rule.
  *
  * Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby
  * granted, provided that the above copyright notice and this permission notice appear in all copies.
@@ -23,24 +23,15 @@
 #include <string.h>
 #include "mt76_air.h"
 
-#define P MT76_CHAN_NO_IR
-#define R (MT76_CHAN_NO_IR | MT76_CHAN_RADAR)
-/*
- * 2.4 GHz: 100 mW (ETSI EN 300 328). 12 and 13 are not allowed everywhere: listen first. 14 (Japan, 802.11b): never.
- * 5150-5350 and 5470-5725 MHz: 100 mW, what EN 301 893 leaves a device without transmit power control on 5250-5350;
- * 52-144 are shared with radar. 5725-5850: 25 mW, the European short-range limit (EN 300 440); 13 dBm is under it.
- * All of 5 GHz: listen first, some country forbids each part of it.
- */
-const struct mt76_air_chan mt76_air_chans[] = {
-	{ 1, 0, 20 }, { 2, 0, 20 }, { 3, 0, 20 }, { 4, 0, 20 }, { 5, 0, 20 }, { 6, 0, 20 }, { 7, 0, 20 }, { 8, 0, 20 },
-	{ 9, 0, 20 }, { 10, 0, 20 }, { 11, 0, 20 }, { 12, P, 20 }, { 13, P, 20 },
-	{ 36, P, 20 }, { 40, P, 20 }, { 44, P, 20 }, { 48, P, 20 }, { 52, R, 20 }, { 56, R, 20 }, { 60, R, 20 }, { 64, R, 20 },
-	{ 100, R, 20 }, { 104, R, 20 }, { 108, R, 20 }, { 112, R, 20 }, { 116, R, 20 }, { 120, R, 20 }, { 124, R, 20 },
-	{ 128, R, 20 }, { 132, R, 20 }, { 136, R, 20 }, { 140, R, 20 }, { 144, R, 20 },
-	{ 149, P, 13 }, { 153, P, 13 }, { 157, P, 13 }, { 161, P, 13 }, { 165, P, 13 },
-};
-#undef P
-#undef R
+/* the project's world domain, the same for every backend that needs one */
+#include "../world/world_channels.h"
+#define FREE(c, p) { c, 0, p },
+#define LISTEN(c, p) { c, MT76_CHAN_NO_IR, p },
+#define RADAR(c, p) { c, MT76_CHAN_NO_IR | MT76_CHAN_RADAR, p },
+const struct mt76_air_chan mt76_air_chans[] = { ANX_WORLD_CHANNELS(FREE, LISTEN, RADAR) };
+#undef FREE
+#undef LISTEN
+#undef RADAR
 const unsigned mt76_air_chan_count = sizeof mt76_air_chans / sizeof mt76_air_chans[0];
 
 const struct mt76_air_chan *mt76_air_chan(uint8_t ch)

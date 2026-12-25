@@ -1,0 +1,15 @@
+#!/bin/bash
+# Every driver that holds its device open must close it while the device goes away (willTerminate, didTerminate or
+# message), not only in stop(): IOKit calls stop() only once the device is closed, so a driver that waits for it stays
+# for ever after its card or adapter was pulled out, and the slot or USB port stays busy.
+cd "$(dirname "$0")/.." || exit 1
+bad=0 n=0
+while IFS= read -r f; do
+	n=$((n + 1))
+	# the function that IOKit calls then, up to its closing brace, or a helper of ours that it names
+	awk '/(didTerminate|willTerminate|shutDownGated)\(/ && /\{/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
+		{ echo "$f: closes its device only in stop()"; bad=1; }
+done < <(grep -rlE --include='*.cpp' -e '->open\(this' Anathema*/)
+[ "$n" -gt 0 ] || { echo "no driver found"; exit 1; }
+[ "$bad" = 0 ] && echo "$n drivers let go of a device that is gone"
+exit $bad

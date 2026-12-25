@@ -191,6 +191,10 @@ public:
 	 * still wants the card. powerOn() itself answers kWiFiErrRadioOff while the switch is off; the backend then
 	 * listens for it, and reports kRadioFree. Called from the backend's control thread. */
 	virtual void wifiRadioBlocked(int why) { (void)why; }
+	/* (1.8) every beacon (never a probe response) of the access point we are with, scanning or not: the whole 802.11
+	 * frame from its frame control on, without the check sum; valid during the call. Only a beacon says whether a
+	 * network hides its name: a probe response to that name always carries it. */
+	virtual void wifiBeacon(const uint8_t *frame, size_t len) { (void)frame; (void)len; }
 };
 
 class WiFiBackend {
@@ -297,6 +301,7 @@ class IOService;
 anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 anxwifi::WiFiBackend *anxwifi_qwx_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 anxwifi::WiFiBackend *anxwifi_mt76_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
+anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 /* (1.4) the backend for whatever card PCI is, among those this kext was built with (src/backend_select.cpp): what a
  * front end calls */
 anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);

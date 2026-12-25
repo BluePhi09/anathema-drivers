@@ -33,14 +33,39 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+"$t/test_beacon"
+# every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
+# the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
+sh test/host/forward.sh "$t/inc"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/$(basename $f).o"; O="$O $t/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_alloc"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"
 clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
 "$t/test_mt76_fw" ${MT76_FW:-}
+# the Intel driver's own source on a stand-in for IOKit (test/host): management frames anybody can write
+sh test/host/forward.sh "$t/mgmt"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/mgmt/$(basename $f).o"; O="$O $t/mgmt/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_mgmt.cpp $O -o "$t/test_mgmt"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_scan_key.cpp $O -o "$t/test_scan_key"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
 # the tester report: no names, no addresses
 sh test/test_report.sh
+# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
+bash test/rtw89/run.sh
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"
@@ -52,3 +77,17 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
 OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh
+# the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt76/{mt76_fw,mt76_air}.c; do
+	clang $CF -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
+OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
+	clang $CF -w -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/q-$(basename $f).o"; O="$O $t/rekey/q-$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
+OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh

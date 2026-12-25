@@ -1,0 +1,7 @@
++-o WLAN@0  <class IOPCIDevice>
+    "class-code" = <00800200>
+    "device-id" = <52c80000>
+    "revision-id" = <01000000>
+    "subsystem-id" = <00560000>
+    "subsystem-vendor-id" = <3b1a0000>
+    "vendor-id" = <ec100000>

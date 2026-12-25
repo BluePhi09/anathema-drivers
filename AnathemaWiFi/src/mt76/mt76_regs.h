@@ -81,6 +81,10 @@ static const struct mt76_reg_map mt7921_fixed_map[] = {
 #define MT_HIF_REMAP_L1_MASK		MT_GENMASK(15, 0)
 #define MT_HIF_REMAP_BASE_L1		0x40000
 
+/* the queues the chip keeps frames in until they are sent: for each of 4 access classes a bit for each station, set
+ * while that queue is empty (mt792x_queues_acq() reads them) */
+#define MT_PLE_AC_QEMPTY(n)		(0x820c0500 + 0x40 * (n))
+
 /* WFDMA0: the host's DMA engine */
 #define MT_WFDMA0_BASE			0xd4000
 #define MT_WFDMA0(ofs)			(MT_WFDMA0_BASE + (ofs))

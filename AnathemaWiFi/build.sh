@@ -10,12 +10,14 @@ set -e
 cd "$(dirname "$0")"
 SRC=src
 B=build; rm -rf "$B"; mkdir -p "$B"
+# WIFI_FW=files: no firmware in the kext, and all four makers' drivers: the files are read from the installed system
 FWS=()
-if [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
+if [ "${WIFI_FW:-}" = files ]; then QWX_FW_DIR=none; MT76_FW_DIR=none; RTW89_FW_DIR=none
+elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
 else for n in $(python3 -I $SRC/iwl/fw_blob.py --names); do
 	for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
 done; fi
-[ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ] || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
+[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
 python3 -I $SRC/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
 SDK=$(xcrun --sdk macosx --show-sdk-path); H=$SDK/System/Library/Frameworks/Kernel.framework/Headers
 F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -mmacosx-version-min=12.0 -O2 -Wall -Wno-pointer-sign -Wno-unused-function"
@@ -31,12 +33,16 @@ cc1 $SRC/iwl/bss_params.c bssparams
 cc1 $SRC/iwl/gen3/pnvm.c pnvm
 cc1 $SRC/iwl/amrr.c amrr
 cc1 $B/fw_blob.c fw_blob
+python3 -I ../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I../shared"
+cc1 $B/fw_pins.c fw_pins; cc1 ../shared/fw_check.c fw_check; cxx1 ../shared/fw_file.cpp fw_file; F=$F0
 cxx1 $SRC/iwl/IwlBackend.cpp backend
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there
 HAVE=
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
 # MT76_FW_DIR=dir with fetch_firmware_mt76.py's files: MediaTek MT7921 and MT7922
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
+# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's file: Realtek RTL8852CE
+[ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl

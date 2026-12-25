@@ -60,6 +60,12 @@ int	qwx_card_key(struct qwx_softc *, int pairwise, uint8_t index, const uint8_t 
 /* FRAME is a whole 802.11 frame without FCS, copied. 0 or an errno (ENOSPC: full) */
 int	qwx_card_tx_mgmt(struct qwx_softc *, const uint8_t *frame, size_t len);
 int	qwx_card_tx_waiting(struct qwx_softc *);
+uint32_t qwx_card_tx_mark(struct qwx_softc *);
+int	qwx_card_tx_before(struct qwx_softc *, uint32_t mark);
+int	qwx_card_tx_take_back(struct qwx_softc *, uint32_t mark, uint64_t at);
+int	qwx_card_tx_doubt(struct qwx_softc *, int keep);
+int	qwx_card_tx_flush(struct qwx_softc *);
+int	qwx_card_tx_null(struct qwx_softc *);
 int	qwx_card_tx_data(struct qwx_softc *, const uint8_t *hdr, size_t hdrlen, const uint8_t *body, size_t bodylen);
 const uint8_t *qwx_card_mac(struct qwx_softc *);
 const char *qwx_card_name(struct qwx_softc *);
