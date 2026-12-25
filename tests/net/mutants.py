@@ -14,6 +14,18 @@ def of(drv, tree):
     shut = "if (provider == pci && provider->isOpen(this)) provider->close(this);"
     if shut in main: out.append(("a card taken out stays open", [(f"{d}/{d}.cpp", shut, "")]))
     if drv == "EM": out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", "    if (hardwareInit() != 0) { LOG(\"unable", "    if (!registerInterrupt(provider)) goto fail;\n    if (hardwareInit() != 0) { LOG(\"unable")]))
+    first = {"AQ": ("\tchooseInterrupt();\n\tirqmode", "\tchooseInterrupt();\n\tif (!registerInterrupt(provider)) goto fail;\n\tirqmode"),
+             "ALC": ("    alc_phy_reset_816x(sc);\n", "    if (!setupInterrupt(provider)) goto fail;\n    alc_phy_reset_816x(sc);\n")}.get(drv)
+    if first: out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", *first)]))
+    rings = {"ALC": ("    /* The reset leaves the last owner's", "    if (0)", 6, "    CSR_WRITE_4("), "IX": ("    /* the 82599's reset leaves the last owner's", "    if (0)", 4, "    IXGBE_WRITE_REG(")}.get(drv)
+    if rings:
+        lines = main[main.index(rings[0]):].split("\n")[1:1 + rings[2]]; assert all(l.startswith(rings[3]) for l in lines), lines
+        out.append(("the last owner's rings stay in", [(f"{d}/{d}.cpp", "\n".join(lines) + "\n", "")]))
+    port, off = {"ALC": (d, "    anaPCIQuiet(pci);\n}\n\n/* alc_mediachange"), "AQ": (d, "the link */\n\tanaPCIQuiet(pci);"), "IX": (d, "stop_adapter(&hw);\n    anaPCIQuiet(pci);"),
+                 "GbE": (d, "    if (!keepsMaster()) anaPCIQuiet(pci);\n    if (hw.mac !="), "BGE": ("bge", "sc->sc_busmaster(sc->sc_ctx, 0);"), "MSK": ("msk", "sc_if->sk_busmaster(sc_if->sk_ctx, 0);")}.get(drv, (d, ""))
+    if off: out.append(("left on when the interface goes down", [(f"{d}/{port}.cpp", off, off.replace("if (!keepsMaster()) anaPCIQuiet(pci);", "").replace("anaPCIQuiet(pci);", "").replace("sc->sc_busmaster(sc->sc_ctx, 0)", "(void)0").replace("sc_if->sk_busmaster(sc_if->sk_ctx, 0)", "(void)0"))]))
+    if "    interrupt(NULL, 0);" in main: out.append(("nobody looks after a lost interrupt", [(f"{d}/{d}.cpp", "    interrupt(NULL, 0);", "")]))
+    if "if (anxOff(" in main: out.append(("anx_off is ignored", [(f"{d}/{d}.cpp", "if (anxOff(", "if (0 && anxOff(")]))
     if drv in ("RE", "RGE"): out.append(("the last owner's rings stay in", [(f"{d}/{drv.lower()}.cpp", f"\t{drv.lower()}_load_rings(sc);\n" + ("" if drv == "RE" else "\tRGE_CLRBIT_1"), "" if drv == "RE" else "\tRGE_CLRBIT_1")]))
     if "anaNetShutdown(this" in main:
         out.append(("nothing at shutdown", [(f"{d}/{d}.cpp", "anaNetShutdown(this, workLoop, specifier);", ";")]))
