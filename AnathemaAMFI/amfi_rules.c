@@ -17,6 +17,7 @@
  * (no team id for a signature no CMS backs).
  */
 #include "amfi_rules.h"
+#include "xml_walk.h"
 
 typedef uint64_t u64;
 typedef uint32_t u32;
@@ -47,60 +48,60 @@ static const u8 *ents_xml(const struct proc *proc, u64 *len)
 	return b + 8;
 }
 
-/* s (not terminated, ends before e) starts with w */
-static int at(const u8 *s, const u8 *e, const char *w)
+/* past the value that starts at x */
+static int over(struct xp *x)
 {
-	for (; *w; s++, w++)
-		if (s >= e || *s != (u8)*w)
-			return 0;
-	return 1;
-}
-
-/* past the next c, or the end */
-static const u8 *past(const u8 *p, const u8 *e, u8 c)
-{
-	while (p < e && *p++ != c)
-		;
-	return p;
-}
-
-/*
- * The value tag of `key` in the top level dictionary, or 0. A plain walk over the tags instead of OSUnserializeXML:
- * exec and file system paths ask many times a second (the call log counted 16000 boolean queries by the desktop),
- * mostly for keys the program lacks, and this allocates nothing and takes no lock. Keys of nested dictionaries do not
- * count.
- */
-static const u8 *find(const u8 *p, const u8 *e, const char *key)
-{
-	int depth = 0;
-	while ((p = past(p, e, '<')) < e) {
-		if (at(p, e, "!--")) {
-			for (p += 3; p < e && !at(p, e, "-->"); p++)
-				;
-		} else if (at(p, e, "/dict>") || at(p, e, "/array>")) {
-			depth--;
-		} else if (at(p, e, "dict>") || at(p, e, "array>")) {
-			depth++;
-		} else if (depth == 1 && at(p, e, "key>") && at(p + 4, e, key)) {
-			const u8 *v = p + 4;
-			for (const char *k = key; *k; k++)
-				v++;
-			if (at(v, e, "</key>")) {
-				v = past(v + 6, e, '<');
-				return v < e ? v : 0;
-			}
-		}
-	}
+	const u8 *name;
+	size_t n;
+	int kind, depth = 0;
+	do {
+		while (depth && x->p < x->end && *x->p != '<') /* text */
+			x->p++;
+		if (xtag(x, &name, &n, &kind) || (!depth && kind == 1))
+			return -1;
+		depth += kind == 0 ? 1 : kind == 1 ? -1 : 0;
+	} while (depth);
 	return 0;
 }
 
-static int same_string(const u8 *p, const u8 *e, const char *value)
+/* the text of an element whose open tag was just read is w, up to its closing tag */
+static int text_is(struct xp *x, const char *w)
 {
-	if (!at(p, e, "string>") || !at(p + 7, e, value))
+	const u8 *b = x->p;
+	while (x->p < x->end && *x->p != '<')
+		x->p++;
+	return xis(b, (size_t)(x->p - b), w);
+}
+
+/*
+ * *x at the value of `key` in the top level dictionary (n bytes at p): 1, or 0. A walk over the tags instead of
+ * OSUnserializeXML: exec and file system paths ask many times a second (the call log counted 16000 boolean queries by the
+ * desktop), mostly for keys the program lacks, and this allocates nothing and takes no lock. Keys of nested dictionaries do
+ * not count. The tags are read by the walker devid.c uses too (xml_walk.h).
+ */
+static int find(struct xp *x, const u8 *p, u64 n, const char *key)
+{
+	const u8 *name;
+	size_t nl;
+	int kind, hit;
+	struct xp at = {p, p + n, 0, 0, 0};
+	*x = at;
+	if (n >= 3 && p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) /* a byte order mark, as in devid.c */
+		x->p += 3;
+	if (xtag(x, &name, &nl, &kind) || (xis(name, nl, "plist") && !kind && xtag(x, &name, &nl, &kind)) || kind ||
+	    !xis(name, nl, "dict"))
 		return 0;
-	for (p += 7; *value; value++)
-		p++;
-	return at(p, e, "</string>");
+	for (;;) {
+		if (xtag(x, &name, &nl, &kind) || kind || !xis(name, nl, "key"))
+			return 0; /* </dict>, or not what a dictionary holds */
+		hit = text_is(x, key);
+		if (xtag(x, &name, &nl, &kind) || kind != 1 || !xis(name, nl, "key"))
+			return 0;
+		if (hit)
+			return 1;
+		if (over(x))
+			return 0;
+	}
 }
 
 /* The families, as key prefixes, each ended by a NUL; an empty one ends the list. One block per family, so a family is
@@ -165,25 +166,39 @@ static int withheld(struct proc *proc, const char *key)
 int anx_ent_bool(struct proc *proc, const char *key)
 {
 	u64 n = 0;
-	const u8 *x = key && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
-	const u8 *v = x ? find(x, x + n, key) : 0;
-	return !(v && at(v, x + n, "true"));
+	const u8 *b = key && !withheld(proc, key) ? ents_xml(proc, &n) : 0, *name;
+	size_t nl;
+	int kind;
+	struct xp x;
+	return !(b && find(&x, b, n, key) && !xtag(&x, &name, &nl, &kind) && kind != 1 && xis(name, nl, "true"));
 }
 
 /* a string equal to value, or an array that has it */
 int anx_ent_string(struct proc *proc, const char *key, const char *value)
 {
 	u64 n = 0;
-	const u8 *x = key && value && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
-	const u8 *v = x ? find(x, x + n, key) : 0, *e = x + n;
-	if (!v)
+	const u8 *b = key && value && !withheld(proc, key) ? ents_xml(proc, &n) : 0, *name;
+	size_t nl;
+	int kind;
+	struct xp x, item;
+	if (!b || !find(&x, b, n, key))
 		return 1;
-	if (!at(v, e, "array>"))
-		return !same_string(v, e, value);
-	while ((v = past(v, e, '<')) < e && !at(v, e, "/array>"))
-		if (same_string(v, e, value))
+	if (xtag(&x, &name, &nl, &kind) || kind)
+		return 1;
+	if (xis(name, nl, "string"))
+		return !text_is(&x, value);
+	if (!xis(name, nl, "array"))
+		return 1;
+	for (;;) {
+		item = x;
+		if (xtag(&x, &name, &nl, &kind) || kind == 1)
+			return 1;
+		if (!kind && xis(name, nl, "string") && text_is(&x, value))
 			return 0;
-	return 1;
+		x = item;
+		if (over(&x))
+			return 1;
+	}
 }
 
 /* any value, as the object OSUnserializeXML makes of it, retained for the caller; keys the program lacks never reach
@@ -195,7 +210,8 @@ int anx_ent_object(struct proc *proc, const char *key, void **out)
 	*out = 0;
 	u64 n = 0;
 	const u8 *x = key && !withheld(proc, key) ? ents_xml(proc, &n) : 0;
-	if (!x || !find(x, x + n, key))
+	struct xp at;
+	if (!x || !find(&at, x, n, key))
 		return 1;
 	*out = anx_xml_copy_value((const char *)x, n, key);
 	return !*out;

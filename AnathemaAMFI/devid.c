@@ -1,5 +1,6 @@
 /* AnathemaAMFI's offline Developer ID / Mac App Store check (see devid.h). No libc, no kernel calls. */
 #include "devid.h"
+#include "xml_walk.h"
 #include "trustcache.h"
 
 typedef uint8_t u8;
@@ -148,6 +149,7 @@ enum { PV_DICT = 1, PV_ARRAY, PV_STRING, PV_TRUE, PV_FALSE, PV_INT, PV_DATA, PV_
 #define PV_MAX 1024
 #define PV_ARENA 8192
 #define PV_DEPTH 16
+#define PV_KEY_MAX 1024 /* bytes of a key that is compared with every key before it */
 #define DATA_MAX 8192
 struct pv {
     const u8 *s;
@@ -871,19 +873,105 @@ static void ent_key(struct ents *s, const u8 *k, size_t n, int value_true) {
     if (value_true && is(k, n, "get-task-allow")) s->cs_dev |= ANX_DV_CS_GET_TASK_ALLOW, s->cs_mas |= ANX_DV_CS_GET_TASK_ALLOW;
 }
 
-/* DER entitlements: [APPLICATION 16] { INTEGER 1, [CONTEXT 16] { SEQUENCE { UTF8String key, value } ... } } */
+/* DER entitlements come in two layouts: today's, [APPLICATION 16] { INTEGER 1, dict } with every dict a [CONTEXT 16], and
+ * the one codesign wrote from mid-2020 on (Audacity had it until 2022), a dict alone with every dict a SET. Both hold SEQUENCE
+ * { UTF8String key, value } in the dict. A blob is read as strictly as genuine 27.3 does (asked with 80 signatures): what it
+ * kills a program for is refused here. Let through, Apple's reader in the programs that ask about such a program never
+ * came back from several of them. */
+#define DER_DEPTH 11    /* a Mac takes 11 levels and refuses 14 */
+#define DER_KEYS 1024   /* pairs in one blob, all dicts together: looking for a key twice compares each with those before it */
+#define DER_KEY_MAX 256 /* bytes of a key */
+
+/* the next element, with a definite length in its shortest form */
+static int der_next(const u8 **p, const u8 *end, struct tlv *t) {
+    if (rd(p, end, t) || t->start[1] == 0x80) return -1;
+    return t->start[1] < 0x80 || (t->start[2] && t->len >= 0x80) ? 0 : -1;
+}
+static int has_nul(const struct tlv *t) {
+    size_t i;
+    for (i = 0; i < t->len && t->v[i]; i++) {}
+    return i < t->len;
+}
+/* a sorts before b */
+static int key_before(const struct tlv *a, const struct tlv *b) {
+    size_t i;
+    for (i = 0; i < a->len && i < b->len; i++)
+        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i];
+    return a->len < b->len;
+}
+static int der_value(const struct tlv *e, u8 dt, int depth, int *left);
+/* the next pair of a dict of layout dt */
+static int der_pair(const u8 **p, const u8 *end, u8 dt, int depth, int *left, struct tlv *k, struct tlv *v) {
+    struct tlv kv;
+    const u8 *q;
+    if (!(*left)-- || der_next(p, end, &kv) || kv.tag != 0x30) return -1;
+    q = kv.v;
+    return der_next(&q, END(kv), k) || k->tag != 0x0c || !k->len || k->len > DER_KEY_MAX || has_nul(k) ||
+           der_next(&q, END(kv), v) || q != END(kv) || der_value(v, dt, depth + 1, left) ? -1 : 0;
+}
+/* today's layout has its keys in order, so none twice; the older one in any order, but none twice either */
+static int der_dict(const struct tlv *d, u8 dt, int depth, int *left) {
+    const u8 *p, *q, *r;
+    struct tlv k, v, last, o;
+    int any = 0;
+    for (p = d->v; p < END(*d); any = 1, last = k) {
+        const u8 *at = p;
+        if (der_pair(&p, END(*d), dt, depth, left, &k, &v)) return -1;
+        if (dt == 0xb0 && any && !key_before(&last, &k)) return -1;
+        for (q = d->v; dt == 0x31 && q < at;) {
+            if (rd(&q, at, &o)) return -1;
+            r = o.v;
+            if (rd(&r, END(o), &o) || eq(o.v, o.len, k.v, k.len)) return -1;
+        }
+    }
+    return 0;
+}
+static int der_value(const struct tlv *e, u8 dt, int depth, int *left) {
+    const u8 *p = e->v;
+    struct tlv c;
+    int tag = -1;
+    if (depth > DER_DEPTH) return -1;
+    if (e->tag == dt) return der_dict(e, dt, depth, left);
+    switch (e->tag) {
+    case 0x01: return e->len == 1 ? 0 : -1;
+    case 0x02: /* shortest form, 64 bits */
+        return e->len < 1 || e->len > 8 || (e->len > 1 && ((!p[0] && p[1] < 0x80) || (p[0] == 0xff && p[1] >= 0x80))) ? -1 : 0;
+    case 0x0c: return has_nul(e) ? -1 : 0;
+    case 0x30: /* an array holds values of one type */
+        while (p < END(*e)) {
+            if (der_next(&p, END(*e), &c) || (tag >= 0 && c.tag != tag) || der_value(&c, dt, depth + 1, left)) return -1;
+            tag = c.tag;
+        }
+        return 0;
+    }
+    return -1;
+}
+/* the outermost dict, whose tag says which layout it is, after a check of everything in it */
+static int der_top(const u8 *d, size_t n, struct tlv *dict) {
+    const u8 *p = d, *end = d + n;
+    struct tlv app, ver;
+    int left = DER_KEYS;
+    if (n && d[0] == 0x31) { /* bytes behind this layout's dict are not looked at, as on a Mac */
+        if (der_next(&p, end, dict)) return -1;
+    } else {
+        if (der_next(&p, end, &app) || app.tag != 0x70) return -1;
+        p = app.v;
+        if (der_next(&p, END(app), &ver) || ver.tag != 0x02 || ver.len != 1 || ver.v[0] != 1 || der_next(&p, END(app), dict) ||
+            dict->tag != 0xb0 || p != END(app))
+            return -1;
+    }
+    return der_dict(dict, dict->tag, 0, &left);
+}
+
 static int ents_der(struct ents *s, const u8 *d, size_t n) {
-    const u8 *p = d, *q;
-    struct tlv app, ver, dict, kv, k, v;
-    if (rd_tag(&p, d + n, &app, 0x70)) return -1;
-    p = app.v;
-    if (rd_tag(&p, END(app), &ver, 0x02) || rd_tag(&p, END(app), &dict, 0xb0)) return -1;
+    const u8 *q, *r;
+    struct tlv dict, kv, k, v;
+    if (der_top(d, n, &dict)) return -1;
     for (q = dict.v; q < END(dict);) {
-        const u8 *r;
         if (rd_tag(&q, END(dict), &kv, 0x30)) return -1;
         r = kv.v;
-        if (rd_tag(&r, END(kv), &k, 0x0c) || rd(&r, END(kv), &v)) return -1;
-        ent_key(s, k.v, k.len, v.tag == 0x01 && v.len == 1 && v.v[0] != 0);
+        if (rd_tag(&r, END(kv), &k, 0x0c) || rd(&r, END(kv), &v) || (v.tag == 0x01 && v.len != 1)) return -1;
+        ent_key(s, k.v, k.len, v.tag == 0x01 && v.v[0] != 0);
     }
     return 0;
 }
@@ -891,9 +979,9 @@ static int ents_der(struct ents *s, const u8 *d, size_t n) {
 /* XML entitlements: the keys of the top-level <dict>, read by the same plist parser as the profile check (comments,
  * white space inside tags and character references in keys are what CoreFoundation reads too: a scan that missed
  * them let a key it could not see go unjudged) */
-static int xml_plist(struct ptree *t, const u8 *d, size_t n);
+static int xml_plist(struct ptree *t, const u8 *d, size_t n, int code);
 static int ents_xml(struct ents *s, struct ptree *t, const u8 *x, size_t n) {
-    int r = xml_plist(t, x, n), k;
+    int r = xml_plist(t, x, n, 1), k;
     if (r < 0 || t->v[r].type != PV_DICT) return -1;
     for (k = t->v[r].child; k >= 0; k = t->v[t->v[k].next].next) {
         int v = t->v[k].next;
@@ -930,9 +1018,9 @@ static int pv_get(const struct ptree *t, int d, const char *k) {
     while (k[n]) n++;
     return pv_get_n(t, d, (const u8 *)k, n);
 }
-/* appends c to p (*last: p's last child so far, -1 if none); a key already in the dict p is refused */
+/* appends c to p (*last: p's last child so far, -1 if none); a key already in the dict p, or an overlong one, is refused */
 static int pv_add(struct ptree *t, int p, int *last, int c, int is_key) {
-    if (is_key && pv_get_n(t, p, t->v[c].s, t->v[c].n) >= 0) return -1;
+    if (is_key && (t->v[c].n > PV_KEY_MAX || pv_get_n(t, p, t->v[c].s, t->v[c].n) >= 0)) return -1;
     if (*last < 0) t->v[p].child = c;
     else t->v[*last].next = c;
     *last = c;
@@ -951,54 +1039,7 @@ static int pv_bytes(const struct ptree *t, int v, u8 *buf, const u8 **out, size_
     return 0;
 }
 
-/* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset) */
-struct xp {
-    const u8 *p, *end;
-    struct ptree *t;
-};
-static int xws(u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-static const u8 *xfind(const u8 *p, const u8 *end, const char *s, size_t n) {
-    for (; (size_t)(end - p) >= n; p++)
-        if (eq(p, n, (const u8 *)s, n)) return p;
-    return 0;
-}
-/* white space, comments, the XML declaration and the DOCTYPE */
-static int xskip(struct xp *x) {
-    for (;;) {
-        const u8 *e;
-        while (x->p < x->end && xws(*x->p)) x->p++;
-        if (x->end - x->p >= 4 && eq(x->p, 4, (const u8 *)"<!--", 4)) {
-            if (!(e = xfind(x->p + 4, x->end, "-->", 3))) return -1;
-            x->p = e + 3;
-        } else if (x->end - x->p >= 2 && x->p[0] == '<' && (x->p[1] == '?' || x->p[1] == '!')) {
-            for (e = x->p; e < x->end && *e != '>'; e++)
-                if (*e == '[') return -1;
-            if (e == x->end) return -1;
-            x->p = e + 1;
-        } else
-            return 0;
-    }
-}
-/* the next tag: kind 0 <name ...>, 1 </name>, 2 <name/> */
-static int xtag(struct xp *x, const u8 **name, size_t *nl, int *kind) {
-    const u8 *q;
-    if (xskip(x)) return -1;
-    q = x->p;
-    if (q == x->end || *q++ != '<') return -1;
-    *kind = 0;
-    if (q < x->end && *q == '/') *kind = 1, q++;
-    *name = q;
-    while (q < x->end && *q != '>' && *q != '/' && !xws(*q)) q++;
-    *nl = (size_t)(q - *name);
-    while (q < x->end && *q != '>') q++; /* attributes: only <plist version="1.0"> has any */
-    if (q == x->end || !*nl) return -1;
-    if (q[-1] == '/') {
-        if (*kind) return -1;
-        *kind = 2;
-    }
-    x->p = q + 1;
-    return 0;
-}
+/* XML plist (what Apple's writer emits: no CDATA, no comments inside values, no internal DTD subset); its tags: xml_walk.h */
 /* &lt; &gt; &amp; &quot; &apos; &#N; &#xH; of (*s, *n) decoded into the arena */
 static int xdecode(struct ptree *t, const u8 **s, size_t *n) {
     const u8 *in = *s;
@@ -1091,7 +1132,7 @@ static int xval(struct xp *x, int depth) {
                     (c = pv_new(x->t, PV_STRING)) < 0)
                     return -1;
                 x->t->v[c].s = s, x->t->v[c].n = n;
-                if (pv_add(x->t, v, &last, c, 1)) return -1;
+                if (pv_add(x->t, v, &last, c, depth || !x->code)) return -1;
             }
             if ((c = xval(x, depth + 1)) < 0 || pv_add(x->t, v, &last, c, 0)) return -1;
         }
@@ -1125,8 +1166,10 @@ static int xval(struct xp *x, int depth) {
     return v;
 }
 /* the root value of an XML plist, or -1; trailing white space and NULs (a signature's padding) are allowed */
-static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
-    struct xp x = {d, d + n, t}, root;
+/* code: these are a program's entitlements, whose outermost dict may name a key twice (KeePassXC 2.5 does; genuine 27.3
+ * runs such a program). Its readers here go through all entries and never look one up, so each is judged. */
+static int xml_plist(struct ptree *t, const u8 *d, size_t n, int code) {
+    struct xp x = {d, d + n, t, code, 0}, root;
     const u8 *nm;
     size_t nl;
     int kind, v;
@@ -1146,12 +1189,13 @@ static int xml_plist(struct ptree *t, const u8 *d, size_t n) {
 }
 
 /* DER entitlements: UTF8String, BOOLEAN, INTEGER, OCTET STRING (data), GeneralizedTime (date), SEQUENCE (array),
- * [CONTEXT 16] of SEQUENCE { key, value } (dict) */
-static int dval(struct ptree *t, const u8 **p, const u8 *end, int depth) {
+ * and SEQUENCE { key, value } ... in a dict, whose tag is the layout's (der_top): `dt` */
+static int dval(struct ptree *t, const u8 **p, const u8 *end, u8 dt, int depth) {
     struct tlv e;
     int v, last = -1;
     size_t k;
     if (depth > PV_DEPTH || rd(p, end, &e)) return -1;
+    if ((e.tag == 0xb0 || e.tag == 0x31) && e.tag != dt) return -1;
     switch (e.tag) {
     case 0x0c: case 0x04: case 0x18:
         if ((v = pv_new(t, e.tag == 0x0c ? PV_STRING : e.tag == 0x04 ? PV_DATA : PV_DATE)) >= 0) t->v[v].s = e.v, t->v[v].n = e.len;
@@ -1165,21 +1209,21 @@ static int dval(struct ptree *t, const u8 **p, const u8 *end, int depth) {
         t->v[v].i = (int64_t)m;
         return v;
     }
-    case 0x30: case 0xb0: {
+    case 0x30: case 0xb0: case 0x31: {
         const u8 *q = e.v;
         if ((v = pv_new(t, e.tag == 0x30 ? PV_ARRAY : PV_DICT)) < 0) return -1;
         while (q < END(e)) {
             int c;
-            if (e.tag == 0xb0) {
+            if (e.tag == dt) {
                 struct tlv kv;
                 const u8 *r;
                 int key;
                 if (rd_tag(&q, END(e), &kv, 0x30)) return -1;
                 r = kv.v;
-                if ((key = dval(t, &r, END(kv), depth + 1)) < 0 || t->v[key].type != PV_STRING ||
-                    (c = dval(t, &r, END(kv), depth + 1)) < 0 || r != END(kv) || pv_add(t, v, &last, key, 1))
+                if ((key = dval(t, &r, END(kv), dt, depth + 1)) < 0 || t->v[key].type != PV_STRING ||
+                    (c = dval(t, &r, END(kv), dt, depth + 1)) < 0 || r != END(kv) || pv_add(t, v, &last, key, 1))
                     return -1;
-            } else if ((c = dval(t, &q, END(e), depth + 1)) < 0)
+            } else if ((c = dval(t, &q, END(e), dt, depth + 1)) < 0)
                 return -1;
             if (pv_add(t, v, &last, c, 0)) return -1;
         }
@@ -1189,15 +1233,12 @@ static int dval(struct ptree *t, const u8 **p, const u8 *end, int depth) {
     return -1;
 }
 static int der_ents(struct ptree *t, const u8 *d, size_t n) {
-    const u8 *p = d;
-    struct tlv app, ver;
-    int v;
+    const u8 *p;
+    struct tlv dict;
     t->nv = 0, t->na = 0;
-    if (rd_tag(&p, d + n, &app, 0x70)) return -1;
-    p = app.v;
-    if (rd_tag(&p, END(app), &ver, 0x02) || (v = dval(t, &p, END(app), 0)) < 0 || t->v[v].type != PV_DICT || p != END(app))
-        return -1;
-    return v;
+    if (der_top(d, n, &dict)) return -1;
+    p = dict.start;
+    return dval(t, &p, END(dict), dict.tag, 0);
 }
 
 static int pv_eq(const struct ptree *a, int x, const struct ptree *b, int y, u8 *t0, u8 *t1, int depth) {
@@ -1382,7 +1423,7 @@ static int profile_eval(const struct anx_devid_profile *pf, const struct anx_roo
     *hard = *soft = 0;
     if (!pf->data) return ANX_PF_NONE;
     if ((s = profile_cms(pf->data, pf->len, roots, w, pf->now, &content, &cn))) return s;
-    if ((top = xml_plist(&w->prof, content, cn)) < 0 || w->prof.v[top].type != PV_DICT) return ANX_PF_PLIST;
+    if ((top = xml_plist(&w->prof, content, cn, 0)) < 0 || w->prof.v[top].type != PV_DICT) return ANX_PF_PLIST;
     ents = pv_get(&w->prof, top, "Entitlements");
     if (ents < 0 || w->prof.v[ents].type != PV_DICT || pv_get(&w->prof, ents, "com.apple.application-identifier") < 0)
         return ANX_PF_NO_APPID;
@@ -1416,7 +1457,7 @@ static int profile_eval(const struct anx_devid_profile *pf, const struct anx_roo
         (roots_of[0] = der_ents(&w->cder, x + 8, n - 8)) < 0)
         return ANX_PF_ENTITLEMENT;
     if ((x = sb_slot(sb, len, CSSLOT_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, &n)) &&
-        ((roots_of[1] = xml_plist(&w->cxml, x + 8, n - 8)) < 0 || w->cxml.v[roots_of[1]].type != PV_DICT))
+        ((roots_of[1] = xml_plist(&w->cxml, x + 8, n - 8, 1)) < 0 || w->cxml.v[roots_of[1]].type != PV_DICT))
         return ANX_PF_ENTITLEMENT;
     *hard = *soft = 1;
     for (pass = 0; pass < 2; pass++) {
@@ -1754,8 +1795,10 @@ int anx_devid_has_ents(const u8 *sb, size_t len) {
 /* Every entitlement blob of the superblob is read, not just the first of each kind: sb_slot stops at the first entry of
  * a slot, so a signature with two (the first of the wrong kind) could show the kernel one blob and this check another.
  * Whatever the kernel would take as an entitlements blob (its slot and magic) is judged; a blob that does not parse is
- * refused as it would be on a Mac (CoreEntitlements fails, so the exec does). */
-int anx_ents_platform_check(const u8 *sb, size_t len, void *work, char key[64]) {
+ * refused as it is on a Mac ("failed parsing DER entitlements"). The XML and the DER copy are both judged because both
+ * have readers here: the kernel's own queries take the XML one, csops hands programs the DER one. codesign writes both
+ * alike, or, before mid-2020, the XML one alone. */
+int anx_ents_check(const u8 *sb, size_t len, void *work, char key[64]) {
     struct work *w = work;
     struct ents ents;
     u32 count, i;
@@ -1775,17 +1818,17 @@ int anx_ents_platform_check(const u8 *sb, size_t len, void *work, char key[64]) 
         m = be32(sb + off), bl = be32(sb + off + 4);
         if (m != (t == CSSLOT_ENTITLEMENTS ? CSMAGIC_EMBEDDED_ENTITLEMENTS : CSMAGIC_EMBEDDED_DER_ENTITLEMENTS)) continue;
         if (bl < 8 || bl > len - off) return ANX_DV_SUPERBLOB;
-        if (bl == 8) continue; /* an empty blob declares nothing */
+        if (bl == 8 && t == CSSLOT_ENTITLEMENTS) continue; /* an empty XML blob declares nothing; a Mac refuses an empty DER one */
         if (t == CSSLOT_DER_ENTITLEMENTS ? ents_der(&ents, sb + off + 8, bl - 8)
                                          : ents_xml(&ents, &w->cxml, sb + off + 8, bl - 8))
             return ANX_DV_ENT_FORMAT;
     }
-    if (!ents.platform) return ANX_DV_OK;
-    /* ent_key names a platform-only key in preference to any other */
+    if (!ents.platform && !ents.hard) return ANX_DV_OK; /* only keys a Mac lets any program claim */
+    /* ent_key names a platform-only key in preference to any other, and a restricted one before a soft-restricted one */
     if (ents.key) {
         size_t kn = ents.key_len < 63 ? ents.key_len : 63;
         cpy((u8 *)key, ents.key, kn);
         key[kn] = 0;
     }
-    return ANX_DV_ENT_PLATFORM;
+    return ents.platform ? ANX_DV_ENT_PLATFORM : ANX_DV_ENT_PROFILE;
 }

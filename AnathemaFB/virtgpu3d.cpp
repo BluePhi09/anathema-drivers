@@ -21,6 +21,9 @@
 // goes to another blob only after the kernel has seen that no such reference exists ("what a client may keep", below).
 #include "virtio_gpu.h"
 #include "AnathemaVirtGPU.h"
+#include "../shared/screen_rights.h"
+#include "guest_account.h"
+#include "../shared/user_memory.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
@@ -53,7 +56,6 @@ struct ReqResource { Hdr h; uint32_t id, pad; } __attribute__((packed));
 
 // a guest blob's memory entries must fit one request's indirect table: 64 MiB is 16384 pages, 256 KiB of entries
 enum { MAX_RES = 65536, MAX_SYNCS = 65536, MAX_GUEST_BLOB = 64u << 20, MAX_HOST_BLOBS = 16384 };
-const uint64_t MAX_GUEST_TOTAL = 1ull << 30;
 const uint64_t MAX_BLOB = 1ull << 36;
 // host blobs of one connection, in all: the host allocates them (Venus: device memory) whether or not they are mapped
 const uint64_t MAX_HOST_TOTAL = 16ull << 30;
@@ -282,21 +284,146 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
 // the object, so a reused surface id never matches) with its pages wired again for the blob's life; the least
 // recently shown one goes when a new one needs room: RESOURCE_UNREF first, unwired once the device has answered.
 static IOBufferMemoryDescriptor *devBuffer(uint64_t len);
-static void surfBlobFree(VGPU *g, VGPU::VSurfBlob &b)
+
+// ---- guest pages and the device ----------------------------------------------------------------------------------
+// Pages are unwired only when the device cannot reach them any more: it answered that the blob is gone (or never was),
+// or it was reset. Without an answer (a host that stands still for more than 2 s) they are held, wired and counted, and
+// asked for again later.
+
+// (under g->lock) a program's share, one reference more
+static VGuestAccount *accountGet(VGPU *g, const void *program, uint32_t uid)
+{
+	VGuestAccount *a = g->accounts;
+	while (a && (a->program != program || a->uid != uid)) a = a->next;
+	if (!a) {
+		if (!(a = IONew(VGuestAccount, 1))) return nullptr;
+		*a = {program, uid, 0, 0, g->accounts, 0};
+		g->accounts = a;
+	}
+	a->refs++;
+	return a;
+}
+
+// (under g->lock)
+static void accountPut(VGPU *g, VGuestAccount *a)
+{
+	if (!a || --a->refs) return;
+	VGuestAccount **p = &g->accounts;
+	while (*p && *p != a) p = &(*p)->next;
+	if (*p) *p = a->next;
+	IODelete(a, VGuestAccount, 1);
+}
+
+// (under g->lock) len bytes less; a: null for the display's surfaces
+static void guestUncount(VGPU *g, VGuestAccount *a, uint64_t len, bool import)
+{
+	g->guestWired -= len;
+	if (a) a->bytes -= len;
+	if (a && import) a->imports--;
+}
+
+// The program's memory, wired, with no page in it twice (guest_account.h counts blobs, so a page may be in one only once).
+// One at a time: what is refused is let go before the next is wired.
+static IOReturn importWire(VGPU *g, task_t task, uint64_t at, uint64_t span, IOMemoryDescriptor **out)
+{
+	const uint32_t pages = (uint32_t)(span >> PAGE_SHIFT);
+	VRun *r = IONewData(VRun, pages);
+	if (!r) return kIOReturnNoMemory;
+	IOLockLock(g->importLock);
+	IOReturn rc = anaUserMemory(task, at, span, out);
+	if (rc == kIOReturnSuccess) {
+		uint32_t n = 0;
+		uint64_t off = 0;
+		while (off < span && n < pages) {
+			IOByteCount len = 0;
+			const uint64_t pa = (*out)->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+			if (!pa || !len) break;
+			if (len > span - off) len = (IOByteCount)(span - off);
+			r[n++] = {pa, len};
+			off += len;
+		}
+		if (off < span || runsOverlap(r, n)) {
+			(*out)->complete();
+			OSSafeReleaseNULL(*out);
+			rc = kIOReturnBadArgument;
+		}
+	}
+	IOLockUnlock(g->importLock);
+	IODeleteData(r, VRun, pages);
+	return rc;
+}
+
+// the host's resource goes; true: the device cannot reach its pages any more
+static bool hostLetGo(VGPU *g, uint32_t res)
 {
 	ReqResource r = {};
 	r.h = vgHdr(RES_UNREF);
-	r.id = b.res;
-	if (vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref surface blob")) {
+	r.id = res;
+	uint32_t type = 0;
+	return vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref blob", nullptr, nullptr, 0, &type) ||
+	       type == ERR_RESOURCE_ID;
+}
+
+// takes over the caller's reference on md, wired, and its bytes in the account
+static void holdPages(VGPU *g, IOMemoryDescriptor *md, uint64_t len, uint32_t res, VGuestAccount *a, bool import)
+{
+	FB_LOG("virtgpu: resource %u: %llu KiB of guest pages kept, the device did not let go of them", res, len >> 10);
+	VGPU::VHeld *h = IONew(VGPU::VHeld, 1);
+	if (!h) return;                      // they stay wired and counted for good
+	IOLockLock(g->lock);
+	*h = {md, len, res, a, g->held, import};
+	if (a) a->refs++;
+	g->held = h;
+	IOLockUnlock(g->lock);
+}
+
+// (under g->lock)
+static void heldFree(VGPU *g, VGPU::VHeld *h)
+{
+	h->md->complete();
+	h->md->release();
+	guestUncount(g, h->account, h->len, h->import);
+	accountPut(g, h->account);
+	IODelete(h, VGPU::VHeld, 1);
+}
+
+// asks again for pages the device had not answered for; ends at the first one it still does not answer for, and then asks
+// nothing for 2 s (each such question costs the caller as much)
+static void askForHeld(VGPU *g)
+{
+	uint64_t pause;
+	nanoseconds_to_absolutetime(2000000000ull, &pause);
+	for (;;) {
+		IOLockLock(g->lock);
+		if (g->held) vgReap(g);              // any answer ends "stuck"
+		const bool ask = !g->stuck && (!g->heldAsked || mach_absolute_time() - g->heldAsked > pause);
+		VGPU::VHeld *h = ask ? g->held : nullptr;
+		if (h) g->held = h->next;
+		IOLockUnlock(g->lock);
+		if (!h) return;
+		const uint32_t res = h->res;
+		const bool gone = hostLetGo(g, res);
+		IOLockLock(g->lock);
+		if (gone) heldFree(g, h);
+		else { askLast(&g->held, h); g->heldAsked = mach_absolute_time(); }
+		IOLockUnlock(g->lock);
+		if (!gone) return;
+		FB_LOG("virtgpu: resource %u: the device let go of its pages now", res);
+	}
+}
+
+static void surfBlobFree(VGPU *g, VGPU::VSurfBlob &b)
+{
+	if (hostLetGo(g, b.res)) {
 		static int logged;
 		if (logged++ < 8) FB_LOG("virtgpu: display pipe: guest blob %u let go, its pages unwired", b.res);
 		b.md->complete();
+		b.md->release();
 		IOLockLock(g->lock);
-		g->guestWired -= b.len;
+		guestUncount(g, nullptr, b.len, false);
 		IOLockUnlock(g->lock);
 	} else
-		FB_LOG("virtgpu: surface blob %u: pages kept, the device did not let go of them", b.res);
-	b.md->release();
+		holdPages(g, b.md, b.len, b.res, nullptr, false);
 	b.surface->release();
 	b = {};
 }
@@ -346,7 +473,7 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 	b.len = len;
 	bool prepared = f.md->prepare(kIODirectionOut) == kIOReturnSuccess, ok = prepared;
 	IOBufferMemoryDescriptor *entries = nullptr;
-	uint32_t runs = 0;
+	uint32_t runs = 0, answer = ~0u;
 	for (int pass = 0; ok && pass < 2; pass++) {
 		MemEntry *m = pass ? (MemEntry *)entries->getBytesNoCopy() : nullptr;
 		uint64_t off = 0, rp = 0, rl = 0;
@@ -383,9 +510,15 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 		rq.nr = runs;
 		rq.size = len;
 		ok = vgCommand(g, &rq, sizeof rq, sizeof(Hdr), OK_NODATA, "create surface blob", nullptr, entries,
-		               (uint64_t)runs * sizeof(MemEntry));
+		               (uint64_t)runs * sizeof(MemEntry), &answer);
 	}
 	if (entries) { entries->complete(); entries->release(); }
+	if (!ok && !answer) {
+		// no answer: the device may still make the blob, and reach its pages
+		f.md->retain();
+		holdPages(g, f.md, len, b.res, nullptr, false);
+		return false;
+	}
 	if (!ok) {
 		// (a blob the device refused to create holds nothing: the pages can be unwired)
 		IOLockLock(g->lock);
@@ -443,6 +576,7 @@ void vgSurfaceBlobsOffScreen(VGPU *g)
 // (Apple's paravirtual mapper does the same: unwired one second after its last use)
 void vgSurfaceBlobCollect(VGPU *g)
 {
+	askForHeld(g);
 	uint64_t second;
 	nanoseconds_to_absolutetime(1000000000ull, &second);
 	for (;;) {
@@ -567,6 +701,10 @@ void vg3dDeviceLost(VGPU *g)
 		b.md->release();
 		b.surface->release();
 		b = {};
+	}
+	while (VGPU::VHeld *h = g->held) {
+		g->held = h->next;
+		heldFree(g, h);
 	}
 }
 
@@ -1142,13 +1280,14 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint32_t resCap;
 	VSync **syncs;                   // handle - 1
 	uint32_t syncCap;
-	uint64_t guestBytes;
+	uint32_t openedBy;               // the user who did
+	VGuestAccount *account;          // its program's guest memory (under g->lock)
 	uint64_t hostBytes;              // host blobs of this connection: bytes and count (MAX_HOST_TOTAL, MAX_HOST_BLOBS)
 	uint32_t hostCount;
 	uint64_t connId;                 // this connection's id (VGPU::nextConn)
 	uint32_t active;                 // calls in progress
 	volatile bool closing;
-	bool consoleUser;                // the task is the console user's: it may take a display output (direct scanout)
+	bool mayShow;                    // WindowServer or root: may take a display output (direct scanout)
 	int32_t scanOutput;              // the output showing one of this connection's blobs (-1: none)
 	uint32_t scanHandle;             // which blob
 
@@ -1165,7 +1304,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	IOReturn getParam(uint64_t p, uint64_t *v);
 	IOReturn getCaps(uint32_t id, uint32_t ver, void *out, uint32_t *size);
 	IOReturn contextInit(const anvgpu_ctx_param *p, uint32_t n);
-	IOReturn createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out, IOMemoryDescriptor *user = nullptr);
+	IOReturn createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out, uint64_t userAt = 0);
 	IOReturn blobFromMemory(const anvgpu_blob_from_memory *m, anvgpu_create_blob_out *out);
 	void hostUncount(uint64_t span)
 	{
@@ -1209,7 +1348,7 @@ IOReturn AnathemaVirtGPU::newUserClient(task_t owningTask, void *securityID, UIn
 	if (type != 0) return kIOReturnBadArgument;
 	// Whoever opens this sends command streams that the host's renderer (virglrenderer) parses: the guest-to-host
 	// boundary. Only root, WindowServer's user (_windowserver, 88) and the console user's tasks may: system daemons
-	// running as other users, and users who are not at the screen, get nothing.
+	// running as other users get nothing.
 	uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (uid != 0 && uid != 88 && IOUserClient::clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) {
 		static int said;
@@ -1239,9 +1378,10 @@ bool AnathemaVirtGPUUserClient::initWithTask(task_t owningTask, void *securityID
 	setProperty("IOUserClientDefaultLocking", false);
 	task = owningTask;
 	if (task) task_reference(task);    // its map is looked at when host blob mappings go (mappingPrivate)
-	// the screen is the console user's: only their tasks may put a blob on it (as only they can show windows)
-	consoleUser = owningTask && clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+	// the screen is WindowServer's, not the console user's programs'
+	mayShow = anaScreenUid(kauth_cred_getuid(kauth_cred_get()));
 	scanOutput = -1;
+	openedBy = kauth_cred_getuid(kauth_cred_get());
 	lock = IOLockAlloc();
 	return lock != nullptr;
 }
@@ -1252,7 +1392,10 @@ bool AnathemaVirtGPUUserClient::start(IOService *provider)
 	if (!svc || !svc->g || !IOUserClient::start(provider)) return false;
 	g = svc->g;
 	connId = (uint64_t)OSIncrementAtomic64(&g->nextConn) + 1;
-	return true;
+	IOLockLock(g->lock);
+	account = accountGet(g, task, openedBy);
+	IOLockUnlock(g->lock);
+	return account != nullptr;
 }
 
 template <typename T> bool AnathemaVirtGPUUserClient::grow(T **&arr, uint32_t &cap, uint32_t max)
@@ -1400,7 +1543,7 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 }
 
 IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out,
-                                              IOMemoryDescriptor *user)
+                                              uint64_t userAt)
 {
 	if (!g->blob) return kIOReturnUnsupported;
 	bool guest = a->blob_mem == ANVGPU_BLOB_MEM_GUEST || a->blob_mem == ANVGPU_BLOB_MEM_HOST3D_GUEST;
@@ -1452,27 +1595,25 @@ IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvg
 	e->blobFlags = a->blob_flags;
 	e->size = a->size;
 	e->span = span;
-	e->gen = g->generation;
 
 	IOBufferMemoryDescriptor *entries = nullptr;
 	uint32_t nr = 0;
 	if (guest) {
-		// wired guest memory: per connection, and for the whole device at most a quarter of physical memory
-		IOLockLock(lock);
+		// wired guest memory: for the whole device at most a quarter of physical memory (guestRoom has the shares)
+		askForHeld(g);
 		IOLockLock(g->lock);
-		bool room = guestBytes + span <= MAX_GUEST_TOTAL && g->guestWired + span <= max_mem / 4;
-		if (room) { guestBytes += span; g->guestWired += span; }
+		bool room = guestRoom(g->accounts, account, g->guestWired, max_mem / 4, span) &&
+		            (!userAt || importRoom(g->accounts, account));
+		if (room) { account->bytes += span; g->guestWired += span; if (userAt) account->imports++; }
 		IOLockUnlock(g->lock);
-		IOLockUnlock(lock);
 		if (!room) { guest = false; rc = kIOReturnNoResources; goto fail; }
-		if (user) {
-			// the caller's own pages, wired read-write (prepare): pages it has not mapped cannot be named, and a
-			// copy-on-write page is copied before it is wired, so the host sees the pages the task sees, for the
-			// blob's whole life (unwired only after the device lets go)
+		if (userAt) {
+			// the caller's own pages, wired read-write: pages it has not mapped cannot be named, and a copy-on-write
+			// page is copied before it is wired, so the host sees the pages the task sees, for the blob's whole life
+			// (unwired only after the device lets go)
 			e->fromUser = true;
-			if (user->prepare(kIODirectionInOut) != kIOReturnSuccess) { rc = kIOReturnBadArgument; goto fail; }
-			user->retain();
-			e->guest = user;
+			rc = importWire(g, task, userAt, span, &e->guest);
+			if (rc != kIOReturnSuccess) goto fail;
 		} else {
 			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 			    kIODirectionInOut, span, 0x000FFFFFFFFFF000ULL);
@@ -1491,6 +1632,9 @@ IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvg
 				uint64_t pa = e->guest->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
 				if (!pa || !len) break;
 				if (len > span - off) len = (IOByteCount)(span - off);
+				// memory only, never a device's addresses
+				for (uint64_t p = trunc_page(pa); !pass && e->fromUser && p < pa + len; p += PAGE_SIZE)
+					if (!anaIsRam(p)) { rc = kIOReturnNotPermitted; goto fail; }
 				if (rl && rp + rl == pa && rl + len < 0x80000000ull) rl += len;
 				else {
 					if (rl) { if (m) m[runs] = {rp, (uint32_t)rl, 0}; runs++; }
@@ -1517,10 +1661,23 @@ IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvg
 		b.nr = nr;
 		b.blobId = a->blob_id;
 		b.size = a->size;
+		uint32_t answer = 0;
+		e->gen = g->generation;
 		bool ok = vgCommand(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob", nullptr, entries,
-		                    (uint64_t)nr * sizeof(MemEntry));
+		                    (uint64_t)nr * sizeof(MemEntry), &answer);
+		// the device was set up again meanwhile: it may have made the blob before (then it is gone) or after
+		if (e->gen != g->generation) { ok = false; answer = 0; }
 		if (entries) { entries->complete(); OSSafeReleaseNULL(entries); }
-		if (!ok) { rc = kIOReturnIOError; goto fail; }
+		if (!ok) {
+			rc = kIOReturnIOError;
+			if (e->guest && !answer) {
+				// no answer: the device may still make the blob, and reach its pages
+				holdPages(g, e->guest, span, vr->id, account, e->fromUser);
+				e->guest = nullptr;
+				guest = false;
+			}
+			goto fail;
+		}
 	}
 	if (ctxAlive()) {
 		ReqCtxRes at = {};
@@ -1555,11 +1712,8 @@ fail:
 		OSSafeReleaseNULL(e->guest);
 	}
 	if (guest) {
-		IOLockLock(lock);
-		guestBytes -= span;
-		IOLockUnlock(lock);
 		IOLockLock(g->lock);
-		g->guestWired -= span;
+		guestUncount(g, account, span, userAt != 0);
 		IOLockUnlock(g->lock);
 	}
 	if (host) hostUncount(span);
@@ -1633,22 +1787,17 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			r.id = e->res->id;
 			vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "detach resource");
 		}
-		r.h = vgHdr(RES_UNREF);
-		r.id = e->res->id;
-		if (!vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref blob") && e->guest) {
-			// the device may still use the pages: they are kept (leaked) rather than reused under it
-			FB_LOG("virtgpu: resource %u: guest pages kept, the device did not let go of them", e->res->id);
+		if (!hostLetGo(g, e->res->id) && e->guest) {
+			// the device may still use the pages: they are kept rather than reused under it
+			holdPages(g, e->guest, e->span, e->res->id, account, e->fromUser);
 			e->guest = nullptr;
 		}
 	}
 	if (e->guest) {
 		e->guest->complete();
 		OSSafeReleaseNULL(e->guest);
-		IOLockLock(lock);
-		guestBytes -= e->span;
-		IOLockUnlock(lock);
 		IOLockLock(g->lock);
-		g->guestWired -= e->span;
+		guestUncount(g, account, e->span, e->fromUser);
 		IOLockUnlock(g->lock);
 	}
 	if (e->blobMem == ANVGPU_BLOB_MEM_HOST3D || e->blobMem == ANVGPU_BLOB_MEM_HOST3D_GUEST) hostUncount(e->span);
@@ -1659,25 +1808,22 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 }
 
 // ANVGPU_BLOB_FROM_MEMORY: a GUEST blob over pages the caller already has (an IOSurface it has mapped, a buffer),
-// so the host can use them in place (scan them out, import them into Vulkan). Security: only memory mapped in the
-// caller's own task can be named (the descriptor is over the caller's task; prepare fails for anything else); the
-// task can already read and write those pages, and the host gets exactly those pages, which it can reach as guest
-// memory anyway. Wired read-write, so a copy-on-write page is resolved first and the host never sees a page the task
-// no longer has; unwired only after the device answers RESOURCE_UNREF (or the device is reset), so freed memory is
-// never reused under the host. Caps: 64 MiB a blob, 1 GiB wired per connection (with its other guest blobs), a
-// quarter of physical memory for the device.
+// so the host can use them in place (scan them out, import them into Vulkan). Security: only the caller's own memory
+// that it can write itself and that no file or driver stands behind (shared/user_memory.h says why), and only RAM. The
+// host gets exactly those pages, which it can reach as guest memory anyway. Wired read-write, so a copy-on-write page
+// is resolved first and the host never sees a page the task no longer has; unwired only after the device answers
+// RESOURCE_UNREF (or the device is reset). That is as good as the host's word: a host that lets Venus import guest blobs
+// (no released QEMU does) must answer only once no Vulkan memory over the pages is left. Caps: 64 MiB a blob, a program's
+// share of wired memory and of blobs (guest_account.h), no page twice in a blob.
 IOReturn AnathemaVirtGPUUserClient::blobFromMemory(const anvgpu_blob_from_memory *m, anvgpu_create_blob_out *out)
 {
 	if (!g->blob) return kIOReturnUnsupported;
 	if (m->flags || m->pad || !m->size || (m->address & PAGE_MASK) || (m->size & PAGE_MASK)) return kIOReturnBadArgument;
 	if (m->size > MAX_GUEST_BLOB) return kIOReturnNoResources;
 	if (m->address + m->size < m->address) return kIOReturnBadArgument;
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(m->address, m->size, kIODirectionInOut, task);
-	if (!md) return kIOReturnNoMemory;
+	if (!m->address) return kIOReturnBadArgument;
 	anvgpu_create_blob a = {ANVGPU_BLOB_MEM_GUEST, 0, m->size, 0, 0, 0, 0};
-	IOReturn rc = createBlob(&a, out, md);
-	md->release();
-	return rc;
+	return createBlob(&a, out, m->address);
 }
 
 IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t *size)
@@ -2172,7 +2318,7 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 	}
 	ResEntry *e = resGet(s->handle);
 	uint64_t row = (uint64_t)s->width * 4;
-	if (!consoleUser) rc = kIOReturnNotPrivileged;
+	if (!mayShow) rc = kIOReturnNotPrivileged;
 	else if (!e || s->output >= 16 || s->output >= g->scanouts) rc = kIOReturnBadArgument;
 	else if (s->format != ANVGPU_FORMAT_B8G8R8A8 && s->format != ANVGPU_FORMAT_B8G8R8X8) rc = kIOReturnBadArgument;
 	else if (!s->width || !s->height || s->width > 16384 || s->height > 16384 || s->stride < row || (s->stride & 3) ||
@@ -2377,6 +2523,7 @@ void AnathemaVirtGPUUserClient::teardown()
 	}
 	disownKept(g, connId);
 	reclaimKept(g);
+	askForHeld(g);
 	IOLockLock(g->lock);
 	for (uint32_t i = 0; i < syncCap; i++) {
 		if (syncs[i]) syncUnref(syncs[i]);
@@ -2420,6 +2567,11 @@ void AnathemaVirtGPUUserClient::free()
 	if (g && !closing) teardown();
 	if (res) IODelete(res, ResEntry *, resCap);
 	if (syncs) IODelete(syncs, VSync *, syncCap);
+	if (account) {
+		IOLockLock(g->lock);
+		accountPut(g, account);
+		IOLockUnlock(g->lock);
+	}
 	if (lock) IOLockFree(lock);
 	if (task) task_deallocate(task);
 	IOUserClient::free();

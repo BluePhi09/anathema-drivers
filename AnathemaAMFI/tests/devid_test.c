@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
     fclose(f);
     CHECK(cases >= 29, "only %d cases", cases);
     printf("devid: %d cases, %d failures\n", cases, fails);
-    /* the exec hook's platform-only check (anx_ents_platform_check): every superblob of ents.txt, then each cut short
+    /* the exec hook's entitlement check (anx_ents_check): every superblob of ents.txt, then each cut short
      * (with the sanitizers, any read past it fails the run) */
     snprintf(path, sizeof path, "%s/ents.txt", dir);
     if (!(f = fopen(path, "r"))) return 2;
@@ -302,7 +302,7 @@ int main(int argc, char **argv) {
             int want = status_of(st), got;
             snprintf(file, sizeof file, "%s.sig", name);
             sb = slurp(dir, file, &n);
-            got = anx_ents_platform_check(sb, n, work, key);
+            got = anx_ents_check(sb, n, work, key);
             CHECK(got == want, "%s: %s (%d), want %s", name, anx_devid_reason(got), got, st);
             CHECK(!strcmp(key, strcmp(want_key, "-") ? want_key : ""), "%s: key '%s', want '%s'", name, key, want_key);
             CHECK(anx_devid_has_ents(sb, n) == (strcmp(name, "e_adhoc_none") != 0), "%s: has_ents", name);
@@ -311,15 +311,15 @@ int main(int argc, char **argv) {
                 unsigned char *c = malloc(k ? k : 1);
                 memcpy(c, sb, k);
                 anx_devid_has_ents(c, k);
-                anx_ents_platform_check(c, k, work, key);
+                anx_ents_check(c, k, work, key);
                 free(c);
             }
             free(sb);
             ecases++;
         }
         fclose(f);
-        CHECK(ecases >= 15 && refused >= 10, "only %d cases, %d refused", ecases, refused);
-        printf("platform-only entitlements: %d cases, %d refused, %d failures\n", ecases, refused, fails);
+        CHECK(ecases >= 80 && refused >= 45, "only %d cases, %d refused", ecases, refused);
+        printf("entitlements at exec: %d cases, %d refused, %d failures\n", ecases, refused, fails);
     }
     cases = profile_cases(dir, &roots, work);
     CHECK(cases >= 40, "only %d profile cases", cases);

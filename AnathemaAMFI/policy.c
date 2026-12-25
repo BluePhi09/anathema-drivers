@@ -165,12 +165,12 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
  * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for a refusal (this
- * one and the platform-only refusal below), and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps
+ * one and the entitlement refusal below), and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps
  * the signature dies on its first changed page (anx_devid_attach above adds Developer ID / App Store bits and the
  * category for code it verifies). It refuses
  * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
  * profile allows (EPERM and a fatal description, so the exec fails: with the error alone xnu ran it on as unsigned
- * code; anx_devid_refuse=0 lets it run unverified instead).
+ * code; with anx_devid_refuse=0 and anx_ent_refuse=0 it runs unverified instead).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
  * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
  * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
@@ -319,7 +319,7 @@ static void anx_fatal(char **desc, size_t *desc_len, const char *text) {
 /* 0, or EPERM (with a fatal description) when a Mac would refuse the exec (Developer ID code whose restricted
  * entitlements no profile allows); ENOMEM (also fatal) when there is no memory to check what could be Developer ID */
 static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type,
-                            char **fatal_desc, size_t *fatal_desc_len) {
+                            char **fatal_desc, size_t *fatal_desc_len, int *kind) {
     static int said;
     const uint8_t *sb = csblob_get_addr(blob);
     unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
@@ -343,6 +343,7 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
     if (r.want_profile) anx_devid_profile(vp, blob, w, &r);
     IOFreeData(w, wn);
     id = csblob_get_identity(blob);
+    *kind = r.kind;
     if (r.kind != ANX_DEVID_NONE) {
         *cs_flags |= r.cs_add;
         if (r.signer_type && signer_type) *signer_type = r.signer_type;
@@ -365,56 +366,73 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
     return EPERM;
 }
 
-/* Platform-only entitlements on code that is not platform code (devid.c, anx_ents_platform_check): the exec is refused, as
- * AMFI on a Mac kills a program claiming restricted entitlements its signature does not allow (spec 13, 3.1). Every
- * signature that is not in the trust cache is judged, whatever kind it is (ad hoc, linker-signed, self-signed, Developer
- * ID or App Store): only Apple's own code may hold these, and here that is the trust cache. Only while the mark is on
- * (anx_rules_platform_mark: anx_tc_platform not off and a list whose checksum held): without it no program is platform
- * and Apple's own daemons, which hold these keys, would be refused too. THIS TIGHTENS A CHECK: such a program used to run
- * and hold what it declared. It replaces #415's first form, which let it run and hid every entitlement from it through
- * csops, sandbox entitlement included. anx_ent_refuse=0 logs instead of refusing. */
+/* Restricted entitlements on code that is not platform code (devid.h, anx_ents_check): the exec is refused, as AMFI on a
+ * Mac kills a program that claims one its signature does not allow (spec 13, 3.1). Every signature that is not in the
+ * trust cache is judged. Platform-only keys: refused whatever kind it is (ad hoc, linker-signed, self-signed, Developer
+ * ID, App Store), only Apple's own code may hold these, and here that is the trust cache. Other restricted keys (any
+ * AMFI does not list as open): refused unless the signature
+ * verifies as App Store code or as Developer ID code whose profile allows them (anx_devid_attach).
+ * Only while the mark is on (anx_rules_platform_mark: anx_tc_platform not off and a list whose checksum held): without
+ * it no program is platform and Apple's own daemons, which hold these keys, would be refused too. THIS TIGHTENS A CHECK:
+ * such a program used to run and hold what it declared. anx_ent_refuse=0 logs instead of refusing. */
 extern int anx_rules_platform_mark;
 static int anx_ent_refuse = 1;
 static uint64_t anx_ent_refused;
-SYSCTL_INT(_kern, OID_AUTO, anx_ent_refuse, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refuse, 0, "refuse non-platform code claiming platform-only entitlements, boot argument anx_ent_refuse");
-SYSCTL_QUAD(_kern, OID_AUTO, anx_ent_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refused, "execs refused for platform-only entitlements");
+SYSCTL_INT(_kern, OID_AUTO, anx_ent_refuse, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refuse, 0, "refuse non-platform code claiming restricted entitlements its signature does not allow, boot argument anx_ent_refuse");
+SYSCTL_QUAD(_kern, OID_AUTO, anx_ent_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refused, "execs refused for restricted entitlements");
 
 /* The refusal stops the exec with a fatal description, as #269's Developer ID refusal does (anx_fatal above; devid.h
- * anx_devid_exec_verdict says why the error alone would let it run on as unsigned code). */
-static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char **fatal_desc, size_t *fatal_desc_len) {
+ * anx_devid_exec_verdict says why the error alone would let it run on as unsigned code). `what` ends in a space when a
+ * key follows it. */
+static int anx_ents_refusal(struct vnode *vp, struct cs_blob *blob, const char *what, const char *key, int err,
+                            char **fatal_desc, size_t *fatal_desc_len) {
     static int said;
-    const uint8_t *sb = csblob_get_addr(blob);
-    unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
-    char key[64] = "", *path;
-    const char *id;
-    void *w;
-    int v, len = ANX_PATH_MAX;
-    if (!anx_rules_platform_mark || !anx_devid_has_ents(sb, n)) return 0;
-    /* no memory to read them: code that declares entitlements does not run with ones nobody judged */
-    v = (w = IOMallocData(wn)) ? anx_ents_platform_check(sb, n, w, key) : -1;
-    if (w) IOFreeData(w, wn);
-    if (v == ANX_DV_OK) return 0;
+    const char *id = csblob_get_identity(blob);
+    char why[ANX_REFUSAL_MAX], *path;
+    int len = ANX_PATH_MAX;
     __atomic_fetch_add(&anx_ent_refused, 1, __ATOMIC_RELAXED);
     if (said < 64) {
         said++;
-        id = csblob_get_identity(blob);
         path = IOMallocData(ANX_PATH_MAX);
         if (path && (!vp || vn_getpath(vp, path, &len))) path[0] = 0;
         printf("AnathemaAMFI: %s (%s): not platform code, %s%s: %s\n", id ? id : "(no identifier)",
-               path && path[0] ? path : "?", v < 0 ? "no memory to read its entitlements" :
-               v == ANX_DV_ENT_PLATFORM ? "claims the platform-only entitlement " : anx_devid_reason(v),
-               v == ANX_DV_ENT_PLATFORM ? key : "", anx_ent_refuse ? "EXEC REFUSED" : "would be refused (anx_ent_refuse=0)");
+               path && path[0] ? path : "?", what, key, anx_ent_refuse ? "EXEC REFUSED" : "would be refused (anx_ent_refuse=0)");
         if (path) IOFreeData(path, ANX_PATH_MAX);
     }
     if (!anx_ent_refuse) return 0;
-    {
-        char why[ANX_REFUSAL_MAX];
-        anx_refusal_text(why, sizeof why, csblob_get_identity(blob), v < 0 ? "no memory to read its entitlements" :
-                         v == ANX_DV_ENT_PLATFORM ? "not platform code, claims the platform-only entitlement " :
-                         anx_devid_reason(v), v == ANX_DV_ENT_PLATFORM ? key : "");
-        anx_fatal(fatal_desc, fatal_desc_len, why);
+    anx_refusal_text(why, sizeof why, id, what, key);
+    anx_fatal(fatal_desc, fatal_desc_len, why);
+    return err;
+}
+
+/* What code outside the trust cache may do: refused here, or judged by its certificate, or left as it is. */
+static int anx_other_code_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type,
+                                 char **fatal_desc, size_t *fatal_desc_len) {
+    const uint8_t *sb = csblob_get_addr(blob);
+    unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
+    int v = ANX_DV_OK, e, kind = ANX_DEVID_NONE;
+    char key[64] = "";
+    void *w;
+    if (anx_rules_platform_mark && anx_devid_has_ents(sb, n)) {
+        /* no memory to read them: code that declares entitlements does not run with ones nobody judged */
+        v = (w = IOMallocData(wn)) ? anx_ents_check(sb, n, w, key) : -1;
+        if (w) IOFreeData(w, wn);
+        if (v < 0)
+            e = anx_ents_refusal(vp, blob, "no memory to read its entitlements", "", ENOMEM, fatal_desc, fatal_desc_len);
+        else if (v == ANX_DV_ENT_PLATFORM)
+            e = anx_ents_refusal(vp, blob, "claims the platform-only entitlement ", key, EPERM, fatal_desc, fatal_desc_len);
+        else if (v != ANX_DV_OK && v != ANX_DV_ENT_PROFILE)
+            e = anx_ents_refusal(vp, blob, anx_devid_reason(v), "", EPERM, fatal_desc, fatal_desc_len);
+        else
+            e = 0;
+        if (e) return e;
     }
-    return v < 0 ? ENOMEM : EPERM;
+    e = anx_devid_attach(vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len, &kind);
+    if (e || v != ANX_DV_ENT_PROFILE || kind != ANX_DEVID_NONE) return e;
+    /* the certificate check is off or has no roots (a build or a boot argument says so): then nobody can tell Developer ID
+     * code from a certificate somebody made, and refusing would stop every signed app that holds such a key */
+    if ((!anx_devid || !anx_roots.count) && anx_devid_has_cms(sb, n)) return 0;
+    return anx_ents_refusal(vp, blob, "claims the restricted entitlement ", key, EPERM, fatal_desc, fatal_desc_len);
 }
 
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
@@ -438,8 +456,7 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
     if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
-        int e = anx_platform_keys_attach((struct vnode *)vp, blob, fatal_desc, fatal_desc_len);
-        return e ? e : anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
+        return anx_other_code_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
     }
     *cs_flags = f;
     __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);
@@ -453,28 +470,40 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
 }
 #define ANX_SLOT_VNODE_CHECK_SIGNATURE (0x980 / 8)
 
-/* Two tables, chosen once before registering: with anx_tc_platform=0 the hook is not even installed. */
-static const void *const anx_ops[512] = { [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall };
+/* Two tables, chosen once before registering: with anx_tc_platform=0 the signature hook is not even installed.
+ * The two open hooks are screen.cpp's: slots 201 and 317 in the published mac_policy.h, whose order gives 27.3's slots 117, 122 and 304 too. */
+#define ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE (0x648 / 8)
+#define ANX_SLOT_IOKIT_CHECK_OPEN (0x9e8 / 8)
+extern int anx_screen_check_open_service(void *cred, void *service, unsigned int type), anx_screen_check_open(void *cred, void *client, unsigned int type);
+static const void *const anx_ops[512] = {
+    [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
+    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open_service,
+    [ANX_SLOT_IOKIT_CHECK_OPEN] = (const void *)anx_screen_check_open,
+};
 static const void *const anx_ops_platform[512] = {
     [ANX_SLOT_POLICY_SYSCALL] = (const void *)anx_policy_syscall,
+    [ANX_SLOT_IOKIT_CHECK_OPEN_SERVICE] = (const void *)anx_screen_check_open_service,
+    [ANX_SLOT_IOKIT_CHECK_OPEN] = (const void *)anx_screen_check_open,
     [ANX_SLOT_VNODE_CHECK_SIGNATURE] = (const void *)anx_vnode_check_signature,
 };
 static struct anx_policy_conf anx_conf = { "AMFI", "Anathema dyld policy and trust cache (AMFI stand-in)", 0, 0, anx_ops, 0, 0, 0, 0, 0 };
 static unsigned int anx_handle;
 
 /* mac_policy_register sleeps while any thread is inside a hook of an already loaded policy, so it runs on its
- * own thread: driver matching never waits on it. launchd does, in xcp3 (quarantine.c, anx_qtn_done). */
+ * own thread: driver matching never waits on it. launchd does, in xcp3 (launchd_wait.c, anx_launchd_go). */
 extern kern_return_t kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out);
 extern void thread_deallocate(thread_t t);
 
-extern void anx_qtn_register(void);
+extern void anx_launchd_go(void); /* launchd_wait.c */
+extern void anx_screen_expect_policy(void), anx_screen_policy(int error); /* screen.cpp: it has another way to refuse if this fails */
 
 static void anx_register_thread(void *arg, int wr) {
     int e = mac_policy_register(&anx_conf, &anx_handle, 0);
     printf("AnathemaAMFI: dyld policy and trust cache \"AMFI\" %s (%d): relaxes the deny-all a missing AMFI gives\n",
            e ? "not registered" : "registered", e);
-    /* quarantine.c's policy, on this thread for the same reason */
-    anx_qtn_register();
+    /* before launchd is let go on */
+    anx_screen_policy(e);
+    anx_launchd_go();
 }
 
 extern int anx_amfi_take_over(void);
@@ -525,10 +554,10 @@ int anx_amfi_register(void) {
         PE_parse_boot_argn("anx_ent_refuse", &v, sizeof v);
         anx_ent_refuse = v != 0;
         if (anx_rules_platform_mark)
-            printf("AnathemaAMFI: code outside the trust cache claiming platform-only entitlements is %s (anx_ent_refuse)\n",
+            printf("AnathemaAMFI: code outside the trust cache claiming restricted entitlements is %s (anx_ent_refuse)\n",
                    anx_ent_refuse ? "refused at exec" : "only logged");
         else
-            printf("AnathemaAMFI: no platform mark: platform-only entitlements are not checked at exec\n");
+            printf("AnathemaAMFI: no platform mark: restricted entitlements are not checked at exec\n");
     }
     sysctl_register_oid(&sysctl__kern_anx_ent_refuse);
     sysctl_register_oid(&sysctl__kern_anx_ent_refused);
@@ -541,7 +570,9 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_odd);
+    anx_screen_expect_policy();
     kern_return_t kr = kernel_thread_start(anx_register_thread, 0, &t);
     if (kr == KERN_SUCCESS) thread_deallocate(t);
+    else anx_screen_policy(kr);
     return kr;
 }

@@ -23,6 +23,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "virtio_gpu.h"
 #include "probe_policy.h"
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
+#include "../shared/screen_rights.h"
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
 static_assert(offsetof(VPipeFrame, seq) == offsetof(AnaScanoutFrame, seq) && sizeof(VPipeFrame) <= sizeof(AnaScanoutFrame),
@@ -516,6 +517,7 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 // The display server's connection: its task may give display surfaces twins (ANVGPU_SURFACE_TWIN).
 IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
+	if (type == kIOFBServerConnectType && !anaScreenAllowed("framebuffer")) return kIOReturnNotPrivileged;
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
 	return rc;

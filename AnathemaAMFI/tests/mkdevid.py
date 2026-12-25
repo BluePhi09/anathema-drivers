@@ -162,11 +162,56 @@ def der_val(v):
         return tlv(0x02, v.to_bytes((v.bit_length() + 8) // 8, "big", signed=True))
     if isinstance(v, list):
         return tlv(0x30, b"".join(der_val(x) for x in v))
-    return tlv(0xB0, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val(x)) for k, x in v.items()))
+    # keys in order, as codesign writes them: genuine 27.3 kills a program whose dict isn't
+    return tlv(0xB0, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val(x)) for k, x in sorted(v.items())))
 
 
 def der_ents(keys):
     return tlv(0x70, tlv(0x02, b"\x01") + der_val(dict(keys)))
+
+
+def der_shapes():
+    """(name, blob, what a Mac does): OK runs, ENT_FORMAT kills"""
+    s = lambda b: tlv(0x0C, b)
+    p = lambda k, *v: tlv(0x30, s(k) + b"".join(v))
+    t, one, a = tlv(1, b"\xff"), tlv(1, b"\1"), b"com.apple.security."
+    N, S = lambda *i: tlv(0xB0, b"".join(i)), lambda *i: tlv(0x31, b"".join(i))
+    top = lambda *i, ver=b"\1", tail=b"": tlv(0x70, tlv(2, ver) + N(*i) + tail)
+    val = lambda v: top(p(a + b"x", v))
+    deep = lambda n, d: d(p(b"a", deep(n - 1, d) if n else t))
+    ok = [("prefix_first", top(p(a + b"a", t), p(a + b"ab", t))), ("upper_first", top(p(a + b"B", t), p(a + b"a", t))),
+          ("old_unsorted", S(p(a + b"b", one), p(a + b"a", one))), ("nested_unsorted_old", S(p(a + b"x", S(p(b"b", one), p(b"a", one))))),
+          ("old_second_dict_behind", S(p(a + b"a", one)) + S(p(b"keychain-access-groups", one))),
+          ("true_is_1", val(one)), ("negative", val(tlv(2, b"\xff"))), ("empty_string", val(s(b""))), ("array_of_dict", val(tlv(0x30, N(p(b"a", t))))),
+          ("nested_restricted", val(N(p(b"keychain-access-groups", t)))), ("deep_9", val(deep(9, N)))]
+    bad = [("unsorted", top(p(a + b"b", t), p(a + b"a", t))), ("prefix_last", top(p(a + b"ab", t), p(a + b"a", t))), ("upper_last", top(p(a + b"a", t), p(a + b"B", t))),
+           ("nested_unsorted", val(N(p(b"b", t), p(b"a", t)))), ("nested_twice", val(N(p(b"a", t), p(b"a", t)))),
+           ("nested_twice_old", S(p(a + b"x", S(p(b"a", one), p(b"a", one))))), ("three_in_pair", top(p(a + b"x", t, s(b"y")))),
+           ("three_in_pair_old", S(p(a + b"x", one, s(b"y")))), ("nested_three_in_pair", val(N(p(b"a", t, t)))), ("one_in_pair", top(p(a + b"x"))),
+           ("second_dict_behind", top(p(a + b"a", t), tail=N(p(b"keychain-access-groups", t)))), ("version_2", top(p(a + b"a", t), ver=b"\2")),
+           ("long_length", b"\x31\x83\x00\x00" + S(p(a + b"a", one))[1:]), ("indefinite", b"\x31\x80" + p(a + b"a", one) + b"\0\0"),
+           ("key_not_utf8string", top(tlv(0x30, tlv(0x16, a + b"a") + t))), ("empty_key", top(p(b"", t))), ("nul_in_key", top(p(a + b"a\0x", t))),
+           ("nul_in_string", val(s(b"a\0b"))), ("data", val(tlv(4, b"abc"))), ("date", val(tlv(0x18, b"20200101000000Z"))), ("null", val(tlv(5, b""))),
+           ("printable", val(tlv(0x13, b"x"))), ("int_9_bytes", val(tlv(2, b"\1" * 9))), ("int_long", val(tlv(2, b"\0\1"))), ("bool_2_bytes", val(tlv(1, b"\xff\xff"))), ("bool_empty", val(tlv(1, b""))),
+           ("array_mixed", val(tlv(0x30, t + s(b"a")))), ("array_cut", val(tlv(0x30, b"\x0c\x05ab"))), ("old_dict_in_new", val(S(p(b"a", t)))),
+           ("old_dict_in_array", val(tlv(0x30, S(p(b"a", t))))), ("new_dict_in_old", S(p(a + b"x", N(p(b"a", one))))), ("deep_12", val(deep(12, N))),
+           ("deep_12_old", S(p(a + b"x", deep(12, S)))), ("empty_blob", b"")]
+    return [(n, d, "OK") for n, d in ok] + [(n, d, "ENT_FORMAT") for n, d in bad]
+
+
+def der_val_old(v):
+    if v is True or v is False:
+        return tlv(0x01, b"\x01" if v else b"\x00")
+    if isinstance(v, list):
+        return tlv(0x30, b"".join(der_val_old(x) for x in v))
+    if isinstance(v, dict):
+        return tlv(0x31, b"".join(tlv(0x30, tlv(0x0C, k.encode()) + der_val_old(x)) for k, x in v.items()))
+    return der_val(v)
+
+
+def der_ents_old(keys):
+    """the layout codesign wrote from mid-2020 on, until 2022 by some: no version, every dict a SET"""
+    return der_val_old(dict(keys))
 
 
 def xml_ents(keys):
@@ -276,6 +321,7 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
     V = 0x4200
     sigs = {
         "p_ff": dict(ents=ff),
+        "p_ff_old": dict(ents=ff, der_raw=der_ents_old(ff)),
         "p_kc": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + ".a", TEAM + ".b.c"])]),
         "p_kc_nodot": dict(ents=[("com.apple.application-identifier", ff_id), ("keychain-access-groups", [TEAM + "X.a"])]),
         "p_star": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.developer.icloud-services", ["CloudKit"])]),
@@ -290,6 +336,9 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
                              ("com.apple.security.application-groups", [TEAM + ".group"])]),
         "p_platform": dict(ents=[("com.apple.application-identifier", ff_id), ("com.apple.private.tcc.allow", ["x"])]),
         "p_xml_extra": dict(ents=[("com.apple.application-identifier", ff_id)], xml_extra=[("com.example.custom", True)]),
+        # the key once more, with a value the profile does not allow, behind the one it allows: every entry is judged
+        "p_custom_twice": dict(ents=[("com.apple.application-identifier", ff_id), ("com.example.custom", True)],
+                               xml_extra=[("com.example.custom", False)]),
         "p_amp": dict(ents=[("com.apple.application-identifier", TEAM + ".a&b<c")]),
     }
     profs = {
@@ -333,6 +382,9 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
         ("ff_no_expiry", "p_ff", "no_expiry", now, None, "OK", 0, "OK", S | K | V, None),
         ("ff_wrong_leaf", "p_ff", "wrong_leaf", now, None, "ENT_PROFILE", 1, "LEAF", 0, None),
         ("ff_two_leaves", "p_ff", "two_leaves", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_old_layout", "p_ff_old", "good", now, None, "OK", 0, "OK", S | K | V, None),
+        ("ff_old_layout_not_allowed", "p_ff_old", "no_webauthn", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
+         "com.apple.developer.web-browser.public-key-credential"),
         ("ff_not_allowed", "p_ff", "no_webauthn", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0,
          "com.apple.developer.web-browser.public-key-credential"),
         ("ff_soft_unsatisfied", "p_ff", "other_appid", now, None, "OK", 0, "ENTITLEMENT", S | K, "com.apple.application-identifier"),
@@ -366,6 +418,7 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
         ("platform_key_never", "p_platform", "platform_listed", now, None, "ENT_PLATFORM", 1, "NOT_ASKED", 0, "com.apple.private.tcc.allow"),
         ("xml_only_key_checked", "p_xml_extra", "good", now, None, "OK", 0, "OK", S | K | R | V, None),
         ("xml_only_key_unallowed", "p_xml_extra", "amp", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
+        ("xml_key_twice_second_unallowed", "p_custom_twice", "good", now, None, "ENT_PROFILE", 1, "ENTITLEMENT", 0, "com.example.custom"),
         ("entity_decoded", "p_amp", "amp", now, None, "OK", 0, "OK", S | K | V, None),
     ]
     with open(os.path.join(OUT, "profiles.txt"), "w") as f:
@@ -381,6 +434,77 @@ def profile_cases(root, rk, root_n, inter, ik, inter_n, wwdr, mk, wwdr_n, leaf, 
                     g.write(profs[prof])
             f.write("%s %s %s %d %s %s %d %s %#x %s\n" % (nm, code, prof + ".provisionprofile" if prof else "-",
                                                          int(t.timestamp()), device or "-", st, refuse, pst, add, k or "-"))
+
+
+# What genuine macOS 27.3 (26C62, SIP on) does with an ad-hoc program that claims one key: True = it runs, False = SIGKILL
+# at exec (amfid -424, "adhoc signed but contains restricted entitlements"). Asked key by key on 2026-12-24 with a
+# program of our own signed there by codesign; the seven marked "own certificate" there also with a self-signed one, with
+# the same answers. A value of False or an empty array changes nothing: the key decides.
+APP, GROUP = "net.anathema.claimtest", "group.net.anathema.claimtest"
+GENUINE = [
+    ("com.apple.security.get-task-allow", True, True),  # own certificate
+    ("com.apple.security.cs.allow-jit", True, True),
+    ("com.apple.security.cs.allow-unsigned-executable-memory", True, True),
+    ("com.apple.security.cs.disable-library-validation", True, True),
+    ("com.apple.security.cs.allow-dyld-environment-variables", True, True),
+    ("com.apple.security.cs.debugger", True, True),
+    ("com.apple.security.device.camera", True, True),
+    ("com.apple.security.device.audio-input", True, True),
+    ("com.apple.security.device.usb", True, True),
+    ("com.apple.security.network.client", True, True),
+    ("com.apple.security.files.user-selected.read-write", True, True),
+    ("com.apple.security.automation.apple-events", True, True),
+    ("com.apple.security.personal-information.addressbook", True, True),
+    ("com.apple.security.hypervisor", True, True),
+    ("com.apple.security.virtualization", True, True),
+    ("com.apple.security.smartcard", True, True),
+    ("com.apple.security.made-up-by-us", True, True),
+    ("com.apple.developer.hardened-process", True, True),
+    ("com.apple.security.temporary-exception.mach-lookup.global-name", ["net.x"], True),
+    ("com.apple.private.signing-identifier", "net.x.y", True),
+    ("com.apple.security.application-groups", [GROUP], True),  # own certificate
+    ("com.apple.security.application-groups", ["ABCDE12345." + APP], True),
+    ("com.apple.application-identifier", APP, True),  # own certificate
+    ("com.apple.application-identifier", "ABCDE12345." + APP, True),
+    ("com.apple.application-identifier", "com.apple.rapportd", True),
+    ("get-task-allow", True, False),  # own certificate; the name iOS uses, macOS has com.apple.security.get-task-allow
+    ("application-identifier", APP, False),
+    ("keychain-access-groups", [APP], False),  # own certificate
+    ("keychain-access-groups", ["ABCDE12345." + APP], False),
+    ("keychain-access-groups", [], False),
+    ("com.apple.developer.team-identifier", False, False),
+    ("com.apple.developer.team-identifier", "ABCDE12345", False),
+    ("com.apple.developer.associated-domains", ["webcredentials:example.org"], False),
+    ("com.apple.developer.networking.networkextension", ["packet-tunnel-provider"], False),
+    ("com.apple.developer.icloud-services", ["CloudKit"], False),
+    ("com.apple.developer.endpoint-security.client", True, False),
+    ("com.apple.developer.system-extension.install", True, False),
+    ("com.apple.developer.driverkit", True, False),
+    ("com.apple.developer.usernotifications.critical-alerts", True, False),
+    ("com.apple.developer.web-browser.public-key-credential", True, False),
+    ("com.apple.developer.applesignin", True, False),
+    ("com.apple.developer.made-up-by-us", True, False),  # own certificate
+    ("com.apple.vm.networking", True, False),
+    ("com.apple.vm.hypervisor", True, False),
+    ("com.apple.vm.device-access", True, False),
+    ("beta-reports-active", True, False),
+    ("aps-connection-initiate", True, False),
+    ("task_for_pid-allow", True, False),
+    ("com.apple.system-task-ports", True, False),
+    ("com.apple.rootless.install", True, False),
+    ("com.apple.keystore.device", True, False),
+    ("com.apple.private.tcc.allow", True, False),
+    ("com.apple.locationd.authorizeapplications", True, False),
+    ("platform-application", True, False),
+    ("dynamic-codesigning", True, False),
+    ("inter-app-audio", True, False),
+    ("net.anathema.made-up", True, False),
+    ("com.apple.tcc.delegated-services", ["kTCCServiceCamera"], False),
+    ("aps-environment", "development", False),
+    ("com.apple.developer.aps-environment", "development", False),
+]
+# killed there too, but under a rule of its own here (no certificate or profile allows them)
+PLATFORM_ONLY = ("com.apple.private.", "com.apple.rootless.", "com.apple.system-task-ports", "task_for_pid-allow", "com.apple.keystore.")
 
 
 def main():
@@ -456,6 +580,10 @@ def main():
         ("team_mismatch", dict(chain=dev, signer=leaf, skey=lk, team="OTHERTEAM1"), "TEAM", 0, 0, TEAM),
         ("adhoc", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True), "NO_CMS", 0, 0, ""),
         ("adhoc_private", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("com.apple.private.tcc.allow", "x")]), "NO_CMS", 0, 0, ""),
+        ("adhoc_keychain_groups", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("keychain-access-groups", ["net.x"])]), "NO_CMS", 0, 0, ""),
+        ("adhoc_app_identifier", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres + [("com.apple.application-identifier", "com.apple.rapportd")]), "NO_CMS", 0, 0, ""),
+        ("self_signed_keychain_groups", dict(chain=[self_leaf], signer=self_leaf, skey=lk, ents=[("keychain-access-groups", ["net.x"])]), "CHAIN", 0, 0, TEAM),
+        ("self_signed_debug", dict(chain=[self_leaf], signer=self_leaf, skey=lk, ents=unres + [("com.apple.security.get-task-allow", True)]), "CHAIN", 0, 0, TEAM),
         ("adhoc_unrestricted", dict(chain=dev, signer=leaf, skey=lk, empty_cms=True, ents=unres), "NO_CMS", 0, 0, ""),
         ("devid_restricted", dict(chain=dev, signer=leaf, skey=lk, ents=unres + [("com.apple.developer.web-browser.public-key-credential", True)]),
          "ENT_PROFILE", 0, 0, TEAM),
@@ -494,14 +622,21 @@ def main():
                                   ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
                                    "ENT_FORMAT", 0, 0)]:
         cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
-    # the exec hook's platform-only check (anx_ents_platform_check) on every kind of signature: NAME, superblob args,
+    # the exec hook's entitlement check (anx_ents_check) on every kind of signature: NAME, superblob args,
     # expected status, the key it names ("-": none). Ad hoc first: what an attacker signs himself.
     tcc = ("com.apple.private.tcc.allow", ["kTCCServiceAccessibility"])
     ents_cases = [
         ("e_adhoc_none", dict(empty_cms=True), "OK", "-"),
         ("e_adhoc_sandbox", dict(empty_cms=True, ents=[("com.apple.security.app-sandbox", True)] + unres), "OK", "-"),
-        # restricted but not platform-only: a Mac refuses these on ad-hoc code too; this check leaves them (see policy.c)
-        ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "OK", "-"),
+        # restricted but not platform-only: the hook refuses them unless a certificate allows them (policy.c)
+        ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "ENT_PROFILE",
+         "com.apple.developer.icloud-services"),
+        # the key named is the one that stops it, not the open or soft-restricted one before it
+        ("e_adhoc_soft_then_hard", dict(empty_cms=True, ents=unres + [("com.apple.application-identifier", "x"), ("keychain-access-groups", ["x"])]),
+         "ENT_PROFILE", "keychain-access-groups"),
+        ("e_adhoc_hard_then_platform", dict(empty_cms=True, ents=[("keychain-access-groups", ["x"]), tcc]), "ENT_PLATFORM", tcc[0]),
+        ("e_adhoc_hard_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents(unres + [("keychain-access-groups", ["x"])])),
+         "ENT_PROFILE", "keychain-access-groups"),
         # the one private key a Mac lets any program hold; the exact name only
         ("e_adhoc_signing_identifier", dict(empty_cms=True, ents=unres + [("com.apple.private.signing-identifier", "x")]), "OK", "-"),
         ("e_adhoc_signing_identifier_longer", dict(empty_cms=True, ents=[("com.apple.private.signing-identifier.x", "x")]),
@@ -528,6 +663,53 @@ def main():
         ("e_mas_rootless", dict(chain=[mas, wwdr, root], signer=mas, skey=lk, ents=[("com.apple.rootless.install", True)]),
          "ENT_PLATFORM", "com.apple.rootless.install"),
     ]
+    # LAYOUTS: the DER blob in the older layout, broken, or missing. Genuine 27.3 answers the same
+    # (asked with ad-hoc programs, 2026-12-24) but for e_old_tcc_xml_only: it runs that one, without the key
+    o, claims = der_ents_old(unres), unres + [tcc]
+    xml_slot, der_slot = lambda e: (5, blob(0xFADE7171, xml_ents(e))), lambda d: (7, blob(0xFADE7172, d))
+    xml_twice = lambda e, f: (5, blob(0xFADE7171, xml_ents(e).replace(b"</dict>\n</plist>", xml_ents(f).split(b"<dict>", 1)[1].strip())))
+    ents_cases += [
+        ("e_old_open", dict(empty_cms=True, ents=unres, der_raw=o), "OK", "-"),
+        ("e_old_empty", dict(empty_cms=True, ents=unres, xml_raw=xml_ents([]), der_raw=der_ents_old([])), "OK", "-"),
+        ("e_old_trailing", dict(empty_cms=True, ents=unres, der_raw=o + b"\0\0"), "OK", "-"),
+        ("e_old_devid", dict(chain=dev, signer=leaf, skey=lk, ents=unres, der_raw=o), "OK", "-"),
+        ("e_old_tcc", dict(empty_cms=True, ents=claims, der_raw=der_ents_old(claims)), "ENT_PLATFORM", tcc[0]),
+        ("e_old_tcc_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents_old(claims)), "ENT_PLATFORM", tcc[0]),
+        ("e_old_tcc_xml_only", dict(empty_cms=True, ents=claims, der_raw=o), "ENT_PLATFORM", tcc[0]),
+        ("e_old_cut", dict(empty_cms=True, ents=unres, der_raw=o[:-3]), "ENT_FORMAT", "-"),
+        # today's dict without a version, and the older dict behind one: neither layout
+        ("e_bare_new_dict", dict(empty_cms=True, ents=unres, der_raw=der_val(dict(unres))), "ENT_FORMAT", "-"),
+        ("e_versioned_old_dict", dict(empty_cms=True, ents=unres, der_raw=tlv(0x70, tlv(2, b"\1") + o)), "ENT_FORMAT", "-"),
+        # both layouts in one signature: a Mac runs none of these; each blob is judged here
+        ("e_both_layouts", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(o)]), "OK", "-"),
+        ("e_both_layouts_tcc", dict(empty_cms=True, ents=unres, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
+        # a key twice in the XML copy (KeePassXC 2.5): each entry is judged
+        ("e_xml_twice", dict(empty_cms=True, extra_slots=[xml_twice(unres, unres)]), "OK", "-"),
+        ("e_der_twice", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x70, tlv(2, b"\1") + tlv(0xB0, 2 * der_val(dict(unres))[2:])))]), "ENT_FORMAT", "-"),
+        ("e_der_twice_old", dict(empty_cms=True, extra_slots=[der_slot(tlv(0x31, 2 * o[2:]))]), "ENT_FORMAT", "-"),
+        ("e_xml_twice_tcc", dict(empty_cms=True, extra_slots=[xml_twice([(tcc[0], False)], [tcc])]), "ENT_PLATFORM", tcc[0]),
+        # what genuine 27.3 answered for blobs codesign doesn't write (asked with ad-hoc programs, 2026-12-24)
+        *[("e_der_" + nm, dict(empty_cms=True, extra_slots=[der_slot(d)]), st, "-") for nm, d, st in der_shapes()],
+        # one copy alone: XML (signatures before mid-2020), DER in either layout
+        ("e_xml_alone", dict(empty_cms=True, extra_slots=[xml_slot(unres)]), "OK", "-"),
+        ("e_xml_alone_tcc", dict(empty_cms=True, extra_slots=[xml_slot(claims)]), "ENT_PLATFORM", tcc[0]),
+        ("e_der_alone_old", dict(empty_cms=True, extra_slots=[der_slot(o)]), "OK", "-"),
+        ("e_der_alone_old_tcc", dict(empty_cms=True, extra_slots=[der_slot(der_ents_old(claims))]), "ENT_PLATFORM", tcc[0]),
+        ("e_der_alone_new_tcc", dict(empty_cms=True, extra_slots=[der_slot(der_ents(claims))]), "ENT_PLATFORM", tcc[0]),
+    ]
+    hard = unres + [("keychain-access-groups", ["x"])]
+    ents_cases += [
+        ("e_old_hard", dict(empty_cms=True, ents=hard, der_raw=der_ents_old(hard)), "ENT_PROFILE", hard[-1][0]),
+        ("e_old_hard_der_only", dict(empty_cms=True, ents=unres, der_raw=der_ents_old(hard)), "ENT_PROFILE", hard[-1][0]),
+        ("e_xml_alone_hard", dict(empty_cms=True, extra_slots=[xml_slot(hard)]), "ENT_PROFILE", hard[-1][0]),
+        ("e_der_alone_old_hard", dict(empty_cms=True, extra_slots=[der_slot(der_ents_old(hard))]), "ENT_PROFILE", hard[-1][0]),
+        ("e_der_alone_new_hard", dict(empty_cms=True, extra_slots=[der_slot(der_ents(hard))]), "ENT_PROFILE", hard[-1][0]),
+        # a Mac goes by the DER copy alone and runs these without the key; codesign never writes them
+        ("e_old_hard_xml_only", dict(empty_cms=True, ents=hard, der_raw=o), "ENT_PROFILE", hard[-1][0]),
+    ]
+    for i, (k, v, runs) in enumerate(GENUINE):
+        st = "OK" if runs else "ENT_PLATFORM" if k.startswith(PLATFORM_ONLY) else "ENT_PROFILE"
+        ents_cases.append(("e_genuine_%d" % i, dict(empty_cms=True, ents=[(k, v)]), st, "-" if runs else k))
     with open(os.path.join(OUT, "ents.txt"), "w") as f:
         for nm, kw, st, k in ents_cases:
             kw.setdefault("chain", dev), kw.setdefault("signer", leaf), kw.setdefault("skey", lk)

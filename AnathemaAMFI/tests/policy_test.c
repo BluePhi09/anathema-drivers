@@ -13,6 +13,8 @@ static int sysctl_register_oid(int *oid) { return !oid; }
 
 /* ---- the kernel, as far as the hook goes */
 struct cs_blob { const uint8_t *sb, *cd; size_t len; unsigned int flags, category; };
+int anx_screen_check_open_service(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }      /* screen.cpp: screen_test.c has its rules */
+int anx_screen_check_open(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }
 static uint8_t no_hash[20];
 const uint8_t *csblob_get_cdhash(struct cs_blob *b) { (void)b; return no_hash; }
 unsigned int csblob_get_flags(struct cs_blob *b) { return b->flags; }
@@ -49,7 +51,10 @@ const unsigned int anx_apple_roots_len;
 const struct anx_tc_room anx_tc_room;
 int anx_rules_platform_mark;
 int anx_amfi_take_over(void) { return 0; }
-void anx_qtn_register(void) {}
+static int screen_told, screen_error, told_first, expected_first, policy_error, thread_error;
+void anx_launchd_go(void) { told_first = screen_told; }
+void anx_screen_expect_policy(void) { expected_first = !screen_told; }
+void anx_screen_policy(int e) { screen_told++, screen_error = e; }
 int copyin(const user_addr_t u, void *k, size_t n) { (void)u, (void)k, (void)n; return EFAULT; }
 int copyout(const void *k, user_addr_t u, size_t n) { (void)u, (void)k, (void)n; return EFAULT; }
 int proc_issetugid(struct proc *p) { (void)p; return 0; }
@@ -58,8 +63,8 @@ int csproc_get_platform_binary(struct proc *p) { (void)p; return 0; }
 int proc_pid(struct proc *p) { (void)p; return 0; }
 void proc_name(int pid, char *b, int n) { (void)pid; if (n) b[0] = 0; }
 boolean_t PE_parse_boot_argn(const char *a, void *p, int n) { (void)a, (void)p, (void)n; return 0; }
-int mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *x) { (void)c, (void)h, (void)x; return 0; }
-kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *o) { (void)f, (void)a, (void)o; return KERN_SUCCESS; }
+int mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *x) { (void)c, (void)h, (void)x; return policy_error; }
+kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *o) { (void)o; if (!thread_error) f(a, 0); return thread_error; }
 void thread_deallocate(thread_t t) { (void)t; }
 
 static int fails;
@@ -108,11 +113,22 @@ static void hook(const char *dir, const char *cases, const char *name, int want,
     free((void *)b.sb);
 }
 
+/* the screen's guard hears what came of the registration, before launchd is let go on, and that it is on its way */
+static void screen_hears(const char *what, int thread, int policy, int want) {
+    screen_told = told_first = expected_first = 0, screen_error = -1, thread_error = thread, policy_error = policy;
+    anx_amfi_register();
+    CHECK(expected_first && screen_told == 1 && screen_error == want && told_first == !thread, "%s: told %d times, error %d", what, screen_told, screen_error);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     size_t n;
     uint8_t *r = slurp(dir, "roots.der", &n);
     char *cases;
+    screen_hears("registered", 0, 0, 0);
+    screen_hears("the name is taken", 0, EEXIST, EEXIST);
+    screen_hears("no thread", 5, 0, 5);
+    anx_roots.count = 0;
     if (anx_roots_load(&anx_roots, r, (int)n) != 1) return 2;
     cases = (char *)slurp(dir, "cases.txt", &n);
     hook(dir, cases, "devid_ok", 0, 6, 0);
@@ -122,6 +138,7 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
     /* no platform mark (no list, or a damaged one): Apple's own daemons hold these keys too, so nobody is refused */
     hook(dir, cases, "adhoc_private", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", 0, 0, 0);
     anx_rules_platform_mark = 1;
     hook(dir, cases, "adhoc", 0, 0, 0);
     hook(dir, cases, "adhoc_unrestricted", 0, 0, 0);
@@ -130,6 +147,18 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_restricted", EPERM, 0, "com.apple.developer.web-browser");
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
     hook(dir, cases, "devid_ok", 0, 6, 0);
+    /* restricted keys that aren't platform-only: only a certificate that allows them helps, a made-up one doesn't */
+    hook(dir, cases, "adhoc_keychain_groups", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    hook(dir, cases, "self_signed_keychain_groups", EPERM, 0, "claims the restricted entitlement keychain-access-groups");
+    hook(dir, cases, "mas_restricted", 0, 4, 0);
+    /* and what a Mac lets anybody claim still runs */
+    hook(dir, cases, "adhoc_app_identifier", 0, 0, 0);
+    hook(dir, cases, "self_signed_debug", 0, 0, 0);
+    /* nobody can judge a certificate: signed code is left alone, ad-hoc code is still refused */
+    anx_devid = 0;
+    hook(dir, cases, "mas_restricted", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", EPERM, 0, "keychain-access-groups");
+    anx_devid = 1;
     no_memory = 1; /* code whose entitlements nobody could read does not run */
     hook(dir, cases, "adhoc_unrestricted", ENOMEM, 0, "no memory");
     hook(dir, cases, "adhoc", 0, 0, 0);
@@ -139,6 +168,7 @@ int main(int argc, char **argv) {
     no_data = 0;
     anx_ent_refuse = 0; /* only logs */
     hook(dir, cases, "adhoc_private", 0, 0, 0);
+    hook(dir, cases, "adhoc_keychain_groups", 0, 0, 0);
     anx_ent_refuse = 1;
     anx_rules_platform_mark = 0;
     no_memory = 1;

@@ -155,9 +155,12 @@ struct anvgpu_scanout {
 /* ANVGPU_BLOB_FROM_MEMORY: a GUEST blob over memory the caller already has mapped (an IOSurface's pages, a buffer),
  * page aligned, at most 64 MiB. The pages stay wired, read-write, until the blob is destroyed and the device has let
  * go of them; the caller may unmap or free its memory meanwhile (the pages are kept). Not mappable through
- * ANVGPU_MAP (the caller has them already). Counted with the connection's other guest blobs (1 GiB) and the device's
- * (a quarter of physical memory): kIOReturnNoResources over either. kIOReturnBadArgument: not page aligned, or not
- * memory of the calling task. Attached to the connection's context when it has one (Venus imports it from there). */
+ * ANVGPU_MAP (the caller has them already). Counted with the other guest blobs: all together may have a quarter of
+ * physical memory, a program half of that and at most 1 GiB, the programs of one user three quarters of it:
+ * kIOReturnNoResources over any, and over 4096 such blobs of a program (16384 of all). kIOReturnBadArgument: not page aligned,
+ * not memory the calling task may write, or a page in it twice (mapped at two addresses).
+ * kIOReturnNotPermitted: a mapped file (also a private mapping, as long as pages of the file are in it), or what a driver
+ * shows: copy it into memory of your own. kIOReturnNotPrivileged: a connection another task opened. Attached to the connection's context when it has one (Venus imports it from there). */
 struct anvgpu_blob_from_memory {
 	uint64_t address;              /* page aligned, in the caller's task */
 	uint64_t size;                 /* bytes, page aligned */

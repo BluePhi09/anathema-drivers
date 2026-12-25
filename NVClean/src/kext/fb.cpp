@@ -22,6 +22,7 @@
 #include "surffence.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
+#include "../../../shared/screen_rights.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit. Headers that disagree would
 // put our members over the superclass's: refuse to build, and check the running kernel's again in probe().
@@ -490,6 +491,7 @@ void NVCleanFB::free()
 // (waitQuietController): offerDisplay has started that matching before the wait here ends.
 IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
+    if (type == kIOFBServerConnectType && !anaScreenAllowed("framebuffer")) return kIOReturnNotPrivileged;
     if (s && s->offerPipe && type == kIOFBServerConnectType) {
         screen_client_wait();
         // nvc_settle=MS, to look for what else has to be ready: a pause after the display is lit, before the first open
