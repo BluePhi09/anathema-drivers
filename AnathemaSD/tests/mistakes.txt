@@ -27,7 +27,10 @@ rtsx.cpp	(b[1] & 0x3f) != op	false
 rtsx.cpp	if (!e && bytes && (c->resp[0] & R1_ERRORS)) return SD_EIO;	;
 rtsx.cpp	c->stopResp = stop[0];	;
 rtsx.cpp	if (now > end) {\n\t\t\tif (fStatus)	if (0) {\nif (fStatus)
-rtsx.cpp	if (now > end) {\n\t\t\t\tif (!fStuck)	if (0) {\nif (!fStuck)
+rtsx.cpp	if (now > end) {\n\t\t\tif (!fStuck)	if (0) {\nif (!fStuck)
+rtsx.cpp	if (fStuck && (e = settle(val))) return e;	
+rtsx.cpp	int e = settle(&old);	int e = 0; (void)old; fStuck = false;
+rtsx.cpp	{ fStuck = false; *val = (uint8_t)v; return SD_OK; }	{ *val = (uint8_t)v; return SD_OK; }
 rtsx.cpp	fTypeC ? RTSX_PULL_CTL_ENABLE3_TYPE_C : 	
 rtsx.cpp	write(RTSX_LDO_VCC_CFG1, RTSX_LDO_VCC_TUNE_MASK, RTSX_LDO_VCC_3V3)	0
 rtsx.cpp	STEP(set(RTSX_PWR_GATE_CTRL, RTSX_LDO3318_SUSPEND))	(void)0

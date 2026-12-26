@@ -55,6 +55,7 @@ public:
 	bool interrupted() override;
 
 private:
+	int  settle(uint8_t *val);
 	int  haimr(uint32_t access, uint8_t *val);
 	int  read(uint16_t reg, uint8_t *val);
 	int  write(uint16_t reg, uint8_t mask, uint8_t val);

@@ -63,28 +63,34 @@ int RTSXHost::attach()
 	return sdRead(fOS, RTSX_BIPR, 4) == 0xffffffff ? SD_ENXIO : SD_OK;
 }
 
+/*
+ * Until the access that is running has ended. OpenBSD writes the next one over it without a look, which doesn't tell whether the
+ * chip takes that. We don't: a chip that never ends one stays silent until it's reset, which sleep (D3) and a restart do.
+ */
+int RTSXHost::settle(uint8_t *val)
+{
+	for (uint64_t end = sdNow() + 10000;;) {
+		uint64_t now = sdNow();
+		uint32_t v = sdRead(fOS, RTSX_HAIMR, 4);
+		if (v == 0xffffffff) { fGone = fChanged = true; return SD_ENXIO; }
+		if (!(v & RTSX_HAIMR_BUSY)) { fStuck = false; *val = (uint8_t)v; return SD_OK; }
+		if (now > end) {
+			if (!fStuck) sdLog("a register access doesn't end");
+			fStuck = true;
+			return SD_ETIMEDOUT;
+		}
+		sdDelay(1);
+	}
+}
+
 /* One access to the chip's inner registers. */
 int RTSXHost::haimr(uint32_t access, uint8_t *val)
 {
+	int e;
 	if (fGone) return SD_ENXIO;
-	for (int pass = fStuck ? 0 : 1; pass < 2; pass++) {             /* one that didn't end may still be running */
-		if (pass) sdWrite(fOS, RTSX_HAIMR, 4, RTSX_HAIMR_BUSY | access);
-		uint64_t end = sdNow() + 10000;
-		for (;;) {
-			uint64_t now = sdNow();
-			uint32_t v = sdRead(fOS, RTSX_HAIMR, 4);
-			if (v == 0xffffffff) { fGone = fChanged = true; return SD_ENXIO; }
-			if (!(v & RTSX_HAIMR_BUSY)) { *val = (uint8_t)v; break; }
-			if (now > end) {
-				if (!fStuck) sdLog("register 0x%x doesn't answer", 0xc000 | (access >> 16 & 0x3fff));
-				fStuck = true;
-				return SD_ETIMEDOUT;
-			}
-			sdDelay(1);
-		}
-		fStuck = false;
-	}
-	return SD_OK;
+	if (fStuck && (e = settle(val))) return e;
+	sdWrite(fOS, RTSX_HAIMR, 4, RTSX_HAIMR_BUSY | access);
+	return settle(val);
 }
 
 int RTSXHost::read(uint16_t reg, uint8_t *val)
@@ -189,8 +195,10 @@ int RTSXHost::start()
 	sdWrite(fOS, RTSX_BIER, 4, 0);
 	sdWrite(fOS, RTSX_HCBCTLR, 4, RTSX_STOP_CMD);
 	sdWrite(fOS, RTSX_HDBCTLR, 4, RTSX_STOP_DMA);
-	int e = chipInit();
-	if (e) return e;
+	/* An access of theirs, or one of ours from before, may still be running. */
+	uint8_t old;
+	int e = settle(&old);
+	if (e || (e = chipInit())) return e;
 	softReset();
 	fPowered = true;                                                /* as far as we know */
 	e = power(false);

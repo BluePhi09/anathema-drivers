@@ -280,6 +280,8 @@ int main() {
 	for (int k = 0; k < 60; k++) { test = "a register access that never ends"; Bench *B = new Bench; B->o.stuckIn = k; B->o.stuckForEver = true; uint64_t t = now = 1; int e = B->up(); if (!e) e = B->c.transfer(true, 0, 8); NEED(e || k > 55);
 		B->h.quiet(); NEED(now - t < 5000000); delete B; }
 	printf("ok   a register access that never ends, at 60 places\n");
+	T("started again while an access hangs") { NEED(B->up() == 0); B->o.stuck = true; uint64_t t = now; NEED(B->h.start() == SD_ETIMEDOUT && said == 1); NEED(now - t < 50000); NEED(B->c.identify() != 0); B->o.reset(); B->o.stuck = false; NEED(B->h.start() == 0 && B->c.identify() == 0); B->sweep(); }
+	T("somebody else's access is running at the start") { B->o.haimrAt = 3000; NEED(B->up() == 0); B->sweep(); NEED(!said); }
 	for (int k = 0; k < 40; k++) { test = "pulled"; Bench *B = new Bench; B->o.pullIn = k; int e = B->up(); uint64_t t = now; if (!e) for (int i = 0; i < 40 && !e; i++) e = B->c.transfer(i & 1, i * 64, 64);
 		NEED(e == SD_ENXIO); NEED(now - t < 1000000); NEED(B->h.cardChanged() && !B->h.present()); delete B; }
 	for (int k = 0; k < 20; k++) { test = "swapped inside a command"; Bench *B = new Bench; NEED(B->up() == 0); B->o.swap = true; B->o.pullIn = k; int e = 0; uint32_t w = 0;
