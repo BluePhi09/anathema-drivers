@@ -101,7 +101,7 @@ bool nvc_check_device(IOPCIDevice *pci, nvc_gpu_desc *d)
     // The boot screen address from the platform may be cut to 32 bits the same way. Not looked for on a card without
     // outputs: another card's boot screen below 4 GB can equal the low half of this BAR1.
     d->headless = pci->configRead16(kIOPCIConfigClassCode + 1) == 0x0302;
-    if (!d->headless) mk_boot_screen_rebase(d->bar[1].phys, d->bar[1].size);
+    if (!d->headless) mk_boot_screen_rebase(pci, d->bar[1].phys, d->bar[1].size);
 
     if (!checkBars(pci, d)) return false;
     return nvc_gpu_family(d) != 0;

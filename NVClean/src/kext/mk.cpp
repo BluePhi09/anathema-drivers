@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include "../mk.h"
 #include "kext.h"
+#include "cutaddr.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 extern "C" boolean_t lck_mtx_try_lock(lck_mtx_t *);   // what IOLockTryLock uses
@@ -856,16 +857,39 @@ int mk_boot_screen(mk_screen *s)
     return 1;
 }
 
-void mk_boot_screen_rebase(uint64_t bar1, uint64_t size)
+// The memory BARs of the graphics devices other than `card`. The registry is walked, not matched: a device that is not registered yet counts too.
+static unsigned otherDisplayBars(IOPCIDevice *card, AddrRange *out, unsigned max)
+{
+    unsigned n = 0;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+    OSOrderedSet *all = it ? it->iterateAll() : nullptr;        // starts again by itself when the registry changes
+    for (unsigned i = 0; all && i < all->getCount(); i++) {
+        IOPCIDevice *p = OSDynamicCast(IOPCIDevice, all->getObject(i));
+        if (!p || p == card || p->configRead32(kIOPCIConfigRevisionID) >> 24 != 0x03) continue;
+        for (unsigned m = 0; m < p->getDeviceMemoryCount() && n < max; m++) {
+            IODeviceMemory *mem = p->getDeviceMemoryWithIndex(m);
+            if (mem) out[n++] = { mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), mem->getLength() };
+        }
+    }
+    OSSafeReleaseNULL(all);
+    OSSafeReleaseNULL(it);
+    return n;
+}
+
+void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size)
 {
     mk_screen sc;
     if (!mk_boot_screen(&sc)) return;
     mk_trace_pin("boot screen from the platform: 0x%llx %ux%u %u bpp pitch %u", sc.base, sc.width, sc.height, sc.depth,
                  sc.pitch);
     if (sc.base >= bar1 && sc.base < bar1 + size) return;
-    uint64_t lo = bar1 & 0xffffffffULL;
-    if (bar1 >> 32 && sc.base >> 32 == 0 && sc.base >= lo && sc.base < lo + size) {
-        bootScreen.base = bar1 + (sc.base - lo);
+    if (!cutAddress(sc.base, bar1, size, nullptr, 0)) return;
+    AddrRange others[32];
+    const uint64_t whole = cutAddress(sc.base, bar1, size, others, otherDisplayBars(card, others, 32));
+    if (!whole) {
+        mk_trace_pin("boot screen 0x%llx is another graphics card's, not the low half of BAR1's 0x%llx", sc.base, bar1);
+    } else {
+        bootScreen.base = whole;
         mk_trace_pin_error("boot screen 0x%llx is the low half of 0x%llx in BAR1: using the full address", sc.base,
                        bootScreen.base);
     }
