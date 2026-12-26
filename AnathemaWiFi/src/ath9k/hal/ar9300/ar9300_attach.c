@@ -202,8 +202,8 @@ static const struct ath_hal_private ar9300hal = {
         /* New DFS functions */
         ar9300_check_dfs,                  /* ah_ar_check_dfs */
         ar9300_dfs_found,                  /* ah_ar_dfs_found */
-        ar9300_enable_dfs,                 /* ah_ar_enable_dfs */
-        ar9300_get_dfs_thresh,             /* ah_ar_get_dfs_thresh */
+        AH_NULL /* ANX: ar9300_enable_dfs, not built */,                 /* ah_ar_enable_dfs */
+        AH_NULL /* ANX: ar9300_get_dfs_thresh, not built */,             /* ah_ar_get_dfs_thresh */
         ar9300_get_dfs_radars,             /* ah_ar_get_dfs_radars */
         ar9300_adjust_difs,                /* ah_adjust_difs */
         ar9300_dfs_config_fft,             /* ah_dfs_config_fft */
@@ -211,7 +211,7 @@ static const struct ath_hal_private ar9300hal = {
         ar9300_cac_tx_quiet,               /* ah_cac_tx_quiet */
 #endif
         ar9300_get_extension_channel,      /* ah_get_extension_channel */
-        ar9300_is_fast_clock_enabled,      /* ah_is_fast_clock_enabled */
+        AH_NULL /* ANX: ar9300_is_fast_clock_enabled, not built */,      /* ah_is_fast_clock_enabled */
 
         /* Transmit functions */
         ar9300_update_tx_trig_level,       /* ah_update_tx_trig_level */

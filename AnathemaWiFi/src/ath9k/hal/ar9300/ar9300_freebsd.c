@@ -428,21 +428,11 @@ ar9300_attach_freebsd_ops(struct ath_hal *ah)
 	ah->ah_getMibCycleCounts	= ar9300_freebsd_get_mib_cycle_counts;
 
 	/* DFS functions */
-	ah->ah_enableDfs		= ar9300_enable_dfs;
-	ah->ah_getDfsThresh		= ar9300_get_dfs_thresh;
-	ah->ah_getDfsDefaultThresh	= ar9300_get_default_dfs_thresh;
 	ah->ah_procRadarEvent		= ar9300_freebsd_proc_radar_event;
-	ah->ah_isFastClockEnabled	= ar9300_is_fast_clock_enabled;
 	ah->ah_get11nExtBusy		= ar9300_get_11n_ext_busy;
 	ah->ah_setDfsCacTxQuiet		= ar9300_cac_tx_quiet;
 
 	/* Spectral Scan Functions */
-	ah->ah_spectralConfigure	= ar9300_configure_spectral_scan;
-	ah->ah_spectralGetConfig	= ar9300_get_spectral_params;
-	ah->ah_spectralStart		= ar9300_start_spectral_scan;
-	ah->ah_spectralStop		= ar9300_stop_spectral_scan;
-	ah->ah_spectralIsEnabled	= ar9300_is_spectral_enabled;
-	ah->ah_spectralIsActive		= ar9300_is_spectral_active;
 
 	/* Key cache functions */
 	ah->ah_getKeyCacheSize	= ar9300_get_key_cache_size;
@@ -505,6 +495,9 @@ ar9300_attach_freebsd_ops(struct ath_hal *ah)
 	/* ah_get11nRxClear */
 	/* ah_set11nRxClear */
 
+/* ANX: radar and the spectral scan aren't built, so their functions stay NULL */
+
+#ifdef ATH_BT_COEX /* ANX: Bluetooth sharing isn't built */
 	/* bluetooth coexistence functions */
 	ah->ah_btCoexSetInfo		= ar9300_set_bt_coex_info;
 	ah->ah_btCoexSetConfig		= ar9300_bt_coex_config;
@@ -535,6 +528,7 @@ ar9300_attach_freebsd_ops(struct ath_hal *ah)
 	ah->ah_btMciGetInterrupt	= ar9300_mci_get_interrupt;
 	ah->ah_btMciState		= ar9300_mci_state;
 	ah->ah_btMciDetach		= ar9300_mci_detach;
+#endif
 
 	/* LNA diversity functions */
 	ah->ah_divLnaConfGet = ar9300_ant_div_comb_get_config;
