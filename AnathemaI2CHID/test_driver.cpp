@@ -219,6 +219,8 @@ static void finger(bool tip, int x, unsigned scan) {
     pad.waiting.push_back({1, (uint8_t)(tip ? 3 : 2), (uint8_t)x, (uint8_t)(x >> 8), 100, 0, (uint8_t)scan, (uint8_t)(scan >> 8), 1, 0});
 }
 
+static void mouse(bool button) { static uint8_t x; pad.waiting.push_back({2, (uint8_t)button, ++x, 0}); }
+
 // ---------------------------------------------------------------- the scenes
 static int failed;
 static void check(bool ok, const char *what) { printf("  %s: %s\n", ok ? "ok" : "FAILED", what); failed += !ok; }
@@ -318,6 +320,35 @@ int main(int argc, char **) {
         m.multitouch(true);
         for (int i = 0; i < 100; i++) m.tick();
         check(!m.track()->track.down() && m.track()->got > got, "it is told as lifted, and is not there any more");
+    }
+    puts("the pad resets by itself and is a mouse again");
+    {
+        Machine m;
+        m.wire(); m.multitouch(true);
+        auto read = [&] { while (!pad.waiting.empty()) AnathemaI2CHID::raised(m.d, m.dev()->interrupt, 1); };
+        finger(true, 100, 0); read();
+        pad.mode = 0;
+        for (int i = 0; i < 20; i++) mouse(true);
+        read();
+        check(pad.mode == 0, "nothing is asked while its button is down: macOS would never hear of the lift");
+        mouse(false); read();
+        check(pad.mode == 3 && !m.dev()->trackpad->track.down(), "then it is asked for fingers, and none is left over");
+        const unsigned had = pad.commands;
+        for (int i = 0; i < 1000; i++) mouse(false);
+        read();
+        check(pad.commands > had && pad.commands - had < 30, "a stick beside the pad: it is asked now and then, not at each report");
+        finger(true, 100, 100); finger(false, 100, 200); read();
+        const unsigned then = pad.commands;
+        for (int i = 0; i < 7; i++) mouse(false);
+        read();
+        check(pad.commands == then, "a few reports are no reason");
+        pad.mode = 0; mouse(false); read();
+        check(pad.mode == 3, "a second reset is seen as fast as the first");
+        m.multitouch(false);
+        const unsigned off = pad.commands;
+        for (int i = 0; i < 100; i++) mouse(false);
+        read();
+        check(pad.mode == 0 && pad.commands == off, "a mouse that is meant to be one stays one");
     }
     puts("sleep comes in the middle of a read");
     for (int paused = 0; paused < 2; paused++) {

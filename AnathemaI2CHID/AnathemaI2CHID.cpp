@@ -31,7 +31,7 @@
 #include "touch_track.h"
 #include "../shared/input_watch.h"
 
-enum { kMaxDevices = 4, kMaxInput = 1024 };
+enum { kMaxDevices = 4, kMaxInput = 1024, kOthers = 8 };
 
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
@@ -191,6 +191,8 @@ public:
     uint32_t reports, empty, bad;   // handed on, "nothing to report", failed or senseless
     char wired[112];                // its interrupt in words
     AnathemaTrackpad *trackpad;     // a precision touchpad's second face
+    uint32_t others, askAt;         // reports in a row that were not the pad's fingers, and after how many it is asked again
+    uint32_t askedAgain;
     IOLock *mode;                   // for what the pad is asked to be: Apple's driver, waking and the work loop all ask
     bool over;                      // the driver goes: nothing more to the pad
 
@@ -267,6 +269,7 @@ public:
         t->fingers = fingers;
         t->device = this;
         retain();
+        askAt = kOthers;
         trackpad = t;                   // before it is there for Apple's driver
         if (t->init() && t->attach(this)) {
             if (t->start(this)) {
@@ -279,6 +282,18 @@ public:
         }
         trackpad = nullptr;
         t->release();
+    }
+    /* A pad that resets by itself (static, a dip of its power) is a mouse from then on and says so in no other way. The mouse may
+     * as well be a stick beside the pad, so it is asked for fingers again more and more rarely until one comes. Not with a
+     * button down (the first byte of any mouse report): once it gives fingers nobody would hear of the lift */
+    void mouseAgain(int n) {
+        others++;
+        if (others < askAt || n < 2 || buffer[3]) return;
+        others = 0;
+        if (askAt < 1u << 20) askAt *= 2;
+        askedAgain++;
+        trackpad->reset();
+        fingers(this);
     }
     /* kInputGiveUp: its interrupt does not work. told: what pause_read says of the answer */
     int poll(InputHow how, int *told) {
@@ -295,12 +310,16 @@ public:
         brought = what & kInputPass;
         if (brought) {
             reports++;
-            if (trackpad && buffer[2] == trackpad->mt.pad.report)
+            const bool touch = trackpad && buffer[2] == trackpad->mt.pad.report;
+            if (touch) {
+                others = 0;
+                askAt = kOthers;
                 trackpad->feed(buffer + 2, (size_t)n);
-            else if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
+            } else if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
                 handleReport(d, kIOHIDReportTypeInput, 0);
                 d->release();
             }
+            if (!touch && trackpad && trackpad->on) mouseAgain(n);
         } else if (trackpad && n > 0) {
             if (buffer[2] == trackpad->mt.pad.report) trackpad->nothing(true, false);
         } else if (trackpad) {
@@ -725,17 +744,18 @@ class AnathemaI2CHID : public IOService {
     void report() {
         char s[1400];
         size_t n = strlcpy(s, count ? "working" : stage, sizeof(s));
-        for (int i = 0; i < count && n < sizeof(s) - 440; i++) {
+        for (int i = 0; i < count && n < sizeof(s) - 480; i++) {
             AnathemaI2CDevice *d = devices[i];
             // what it does at rest: two looks some seconds apart, hands off, and the counts tell who moves the pointer
             n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts, %u repeats "
-                          "dropped, %u empty, %u bad, %s, %u not answered (%u timed out) in %u silences, pause %u ms",
+                          "dropped, %u empty, %u bad, %s, %u not answered (%u timed out) in %u silences, pause %u ms, "
+                          "asked for fingers again %u times",
                           d->node->getName(), d->hid.vendor, d->hid.product, d->address, d->wired,
                           d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts,
                           (unsigned)d->repeat.dropped, (unsigned)d->empty, (unsigned)d->bad,
                           d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known",
                           (unsigned)d->pause.failed, (unsigned)d->pause.stuck, (unsigned)d->pause.silences,
-                          (unsigned)d->pause.ms);
+                          (unsigned)d->pause.ms, (unsigned)d->askedAgain);
         }
         setProperty("AnathemaI2CHID state", s);
         if (IOService *p = getProvider()) p->setProperty("AnathemaI2CHID state", s);
