@@ -357,7 +357,7 @@ void NVCleanGPU::thread(void *arg)
     const bool clients = ok && !g->noClients && gpuclient_init();
     g->up = ok;
     if (ok) {
-        nvc_power_watch();
+        if (!g->noClients) nvc_power_watch();   // it asks RM from a thread of its own, which a sleep would not stop
         g->setProperty("NVCleanGPUUp", true);
         // user space finds the GPU interface by this property (AnathemaGPU.h): only when RM can take its clients
         if (clients && (nvc_accel_ready() || nvc_accel_mock())) g->setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
