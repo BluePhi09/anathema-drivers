@@ -429,11 +429,18 @@ static void threads()
 	__atomic_store_n(&stop, true, __ATOMIC_RELEASE); dev.join(); CHECK(!r.pv.busy()); CHECK(r.pv.count.resets > 0);
 }
 
+static void memoryBar()
+{
+	const uint32_t qemu[6] = { 0xfebf0000 }, vmware[6] = { 0x4001, 0xfd3f8004 }, high[6] = { 0x4001, 4, 8 }, ports[6] = { 0x4001 }, none[6] = {}, unset[6] = { 1, 4, 0, 0xfd000000 };
+	CHECK(pvMemoryBar(qemu) == 0); CHECK(pvMemoryBar(vmware) == 1); CHECK(pvMemoryBar(high) == 1); CHECK(pvMemoryBar(unset) == 3);
+	CHECK(pvMemoryBar(ports) == -1); CHECK(pvMemoryBar(none) == -1);
+}
+
 int main(int, char **)
 {
 	alarm(100);
 #define RUN(f) do { gTest = #f; f; } while (0)
-	RUN(basics()); RUN(starting()); RUN(answers()); RUN(limits()); RUN(strange()); RUN(recovery()); RUN(flushing()); RUN(hotplug());
+	RUN(memoryBar()); RUN(basics()); RUN(starting()); RUN(answers()); RUN(limits()); RUN(strange()); RUN(recovery()); RUN(flushing()); RUN(hotplug());
 	for (uint32_t s = 1; s <= 6; s++) RUN(random(s));
 	RUN(threads());
 	puts("AnathemaPVSCSI: all tests passed"); return 0;

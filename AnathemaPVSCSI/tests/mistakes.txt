@@ -73,3 +73,5 @@ pvscsi.cpp	(fixed || desc) && key > 1	(fixed || desc)
 pvscsi.cpp	(fixed || desc) && key > 1	key > 1
 pvscsi.cpp	fixed ? d.sense[2] : d.sense[1]	d.sense[2]
 pvscsi.cpp	d.moved = 0;\n\t\tbreak;	break;
+pvscsi.cpp	if (bars[i] & 1) continue;	;
+pvscsi.cpp	(wide && bars[i + 1])	false

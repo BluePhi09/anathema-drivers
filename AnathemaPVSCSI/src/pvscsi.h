@@ -84,6 +84,9 @@ struct PvDone {
 	uint32_t senseLen;
 };
 
+// Which of the six base address registers is the first one of memory (not I/O ports, not empty)? -1: none.
+int pvMemoryBar(const uint32_t bars[6]);
+
 struct PvOS {
 	void *ctx;
 	uint32_t (*read)(void *, uint32_t reg);

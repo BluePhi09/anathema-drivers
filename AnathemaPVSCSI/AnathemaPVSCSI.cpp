@@ -136,7 +136,11 @@ IOInterruptEventSource *AnathemaPVSCSI::CreateDeviceInterrupt(IOInterruptEventSo
 	if (!fPCI) return NULL;
 	anaPCIMaster(fPCI, false);
 	fPCI->setMemoryEnable(true);
-	fBar = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+	// QEMU's device has its registers in BAR0; VMware's own has I/O ports there and the registers in a later one
+	uint32_t bars[6];
+	for (int i = 0; i < 6; i++) bars[i] = fPCI->configRead32(kIOPCIConfigBaseAddress0 + 4 * i);
+	int bar = pvMemoryBar(bars);
+	if (bar >= 0) fBar = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + 4 * bar, kIOMapInhibitCache);
 	if (!fBar || fBar->getLength() < PVSCSI_REG_OFFSET_KICK_RW_IO + 4) { LOG("no registers"); return NULL; }
 
 	fLock = IOLockAlloc();
