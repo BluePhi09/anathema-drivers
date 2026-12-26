@@ -10,7 +10,7 @@
 
 extern "C" {
 int card_begin(void); void card_cold(void); void card_zero(int); void card_switch(int); int card_running(void); int card_given_back(void);
-int card_join(void); void card_unwired(void); int card_given_up(void); void card_give_up(void);
+int card_join(void); void card_unwired(void); int card_given_up(void); void card_give_up(void); void card_hears(unsigned, unsigned, unsigned); unsigned card_taken(void);
 unsigned card_complaints(void); void rtw_os_delay_us(uint32_t); void rtw_os_bus_master(void *, bool); uint64_t rtw_os_now_ns(void); void host_settle(void);
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
@@ -28,10 +28,10 @@ bool rtw_xnu_attach(IOPCIDevice *, void (*)(void *), void *) { return true; }
 void rtw_xnu_counts(struct rtw_xnu_counts *c) { memset(c, 0, sizeof *c); }
 
 struct Client : WiFiBackendClient {
-	int off = 0, on = 0, fatal = 0;
+	int off = 0, on = 0, fatal = 0, down = 0;
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
-	void wifiLinkChanged(uint32_t, int) override {}
+	void wifiLinkChanged(uint32_t s, int) override { down += s == kLinkDown; }
 	void wifiRxPacket(const uint8_t *, size_t) override {}
 	void wifiTxSpace() override {}
 	void wifiFatalError(int) override { fatal++; }
@@ -65,6 +65,12 @@ static bool goesOn(unsigned seconds)
 		else if (cl.on != o || (!b->up && !b->awaitRadio && i % 5 == 4)) b->powerOn();	/* (a start that failed: again) */
 	}
 	return b->up && card_running();
+}
+
+static void join()
+{
+	T(!card_join(), "no link");
+	b->inUse[4].set = true; b->setLink(kLinkAssociating, 0); b->setLink(kLinkKeying, 0); b->keysSet = true; b->setLink(kLinkUp, 0);
 }
 
 int main()
@@ -107,10 +113,7 @@ int main()
 		int off = cl.off;
 		bool link = k >= 2;                     /* with a link, and frames that the card never reports */
 		loopFor(1 + k % 2);
-		if (link) {
-			T(!card_join(), "no link");
-			b->inUse[4].set = true; b->setLink(kLinkAssociating, 0); b->setLink(kLinkKeying, 0); b->keysSet = true; b->setLink(kLinkUp, 0);
-		}
+		if (link) join();
 		card_zero(1);
 		if (link) {
 			static const uint8_t e[100] = { 2, 9, 9, 9, 9, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
@@ -120,6 +123,21 @@ int main()
 		} goesOn(10); card_zero(0);
 		T(goesOn(40), "registers read zero for 10 s%s: no Wi-Fi 40 s later (given up %d; said off %d, on %d, failed %d)", link ? " with a link" : "", card_given_up(), cl.off - off, cl.on, cl.fatal);
 		if (!b->up) { b->powerOff(); T(b->powerOn() == kWiFiOK, "not even after off and on"); }
+	}
+	/* one frame whose packet number was damaged on its way through memory: all after it count as sent before */
+	{
+		join();
+		unsigned was = card_taken(), pn = 1;
+		for (int i = 0; i < 20; i++, pn += 20) { card_hears(0, pn, 20); loopFor(1); }
+		T(card_taken() - was == 400 && b->linkState == kLinkUp, "%u of 400 frames taken", card_taken() - was);
+		card_hears(0x100, pn, 1); was = card_taken(); cl.down = 0;
+		int s = 0;
+		for (; s < 30 && !cl.down; s++, pn += 20) { card_hears(0, pn, 20); loopFor(1); }
+		T(cl.down == 1 && s >= 5 && s <= 9, "after a damaged packet number: link down %d times, %d s", cl.down, s);
+		T(card_taken() == was, "%u frames taken again", card_taken() - was);
+		join(); card_hears(0, 1, 20);
+		T(card_taken() - was == 20, "%u of 20 frames on the new link", card_taken() - was);
+		b->setLink(kLinkDown, 0);
 	}
 	b->powerOff(); b->unprobe();
 	T(card_given_back(), "not everything was given back");

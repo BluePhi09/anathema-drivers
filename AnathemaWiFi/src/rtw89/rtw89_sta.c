@@ -16,6 +16,7 @@
 #include "rtw89_80211.h"
 #include "rtw89_sta.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 #include "../mlme/reorder.h"
 #include "../mlme/tx_meter.h"
 #include "../world/world_channels.h"
@@ -64,6 +65,7 @@ static struct sta_ctx {
 	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
 	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
+	struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -976,9 +978,11 @@ static void deliver(struct sk_buff *s)
 		if ((group ? !S.gtk[iv[3] >> 6] : !S.ptk) ||
 		    !anx_ccmp_replay_check(r, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv))) {
 			S.st.rx_replayed++;
+			anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 0);
 			kfree_skb(s);
 			return;
 		}
+		anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 1);
 		hl += 8;
 		skb_trim(s, s->len - 8);
 	} else if (S.secure) {
@@ -1034,6 +1038,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	if (c >= 0 && *pn > r->last[c])
 		return true;
 	S.st.rx_replayed++;
+	anx_replay_row_note(&S.row, h->addr1[0] & 1, c, 0);
 	return false;
 }
 
@@ -2022,6 +2027,8 @@ static int join(const struct rtw_sta_bss *a)
 		goto fail;
 	memset(S.seq_tid, 0, sizeof S.seq_tid);
 	memset(S.last_sc, 0xff, sizeof S.last_sc);
+	anx_replay_row_anew(&S.row);
+	S.numbers_lost = false;
 	S.stopped = false;
 	S.joined = true;
 	return 0;
@@ -2209,9 +2216,23 @@ void rtw_sta_poll(void)
 	}
 	if (S.started && !S.dead)
 		look_after();
-	if (S.started && !S.dead)
+	if (S.started && !S.dead) {
 		listen_for_ap();
+		if (S.assoc && anx_replay_row_second(&S.row))
+			S.numbers_lost = true;
+	}
 	LEAVE();
+}
+
+/* true, once: every frame from the access point is refused as sent before. The link has to be made anew */
+int rtw_sta_numbers_lost(void)
+{
+	bool lost;
+	ENTER();
+	lost = S.numbers_lost;
+	S.numbers_lost = false;
+	LEAVE();
+	return lost;
 }
 
 int rtw_sta_radio_off(void) { return S.rfkill; }

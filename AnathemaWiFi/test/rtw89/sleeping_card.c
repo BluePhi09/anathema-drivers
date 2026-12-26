@@ -48,3 +48,20 @@ int card_join(void)			/* a link with keys */
 	a_beacon();
 	return rtw_sta_join(&b) || rtw_sta_authenticated() || rtw_sta_associated(1, beacon + 36, 36) || rtw_sta_set_key(1, 0, key, NULL) || rtw_sta_authorize();
 }
+/* N good frames from the access point, numbered from PN on */
+void card_hears(unsigned pn_high, unsigned pn, unsigned count)
+{
+	static u16 sn;
+	u8 f[42 + 60 + 12] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
+	memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8);
+	for (; count--; pn++) {
+		put_unaligned_le16((u16)(sn++ << 4), f + 22);
+		f[26] = (u8)pn; f[27] = (u8)(pn >> 8); f[29] = 0x20; put_unaligned_le32(pn >> 16 | pn_high << 16, f + 30);
+		rtw_os_lock();
+		card_rx(0, 0, 4u << 16, 1u | 1u << 2, f, sizeof f);
+		rtw_os_unlock();
+		usleep(200);
+	}
+	usleep(3000);
+}
+unsigned card_taken(void) { return (unsigned)S.st.rx_frames; }
