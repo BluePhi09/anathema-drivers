@@ -80,8 +80,16 @@ static inline bool PE_parse_boot_argn(const char *, void *v, int) { *(int *)v = 
 struct IOTimerEventSource : IOEventSource { bool armed; int ms; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return noMemory() ? nullptr : new IOTimerEventSource; }
 	void setTimeoutMS(int t) { armed = true; ms = t; } void cancelTimeout() { armed = false; } };
 struct IOMemoryMap : OSObject { uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
-struct IOService : OSObject {};
+struct IOService : OSObject { IOService *above, *below; bool ending; bool isInactive() { return ending; } IOService *getProvider() { return above; } IOService *getChildEntry(int) { return below; }
+	virtual int getPowerState() { return 2; } virtual void detachFromChild(IOService *) { below = nullptr; } virtual void detach(IOService *p) { p->detachFromChild(this); } };
+enum { gIOServicePlane, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 0x10 };
+struct IOPCIBridge : IOService {};
 struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
+	// as IOPCIFamily: a driver that lets go leaves a mark, and with it the next look for drivers resets the device first
+	bool marked, flr; int power, resets, asked; int getPowerState() override { return power; }
+	void detachFromChild(IOService *c) override { if (!ending && c->ending) marked = true; IOService::detachFromChild(c); }
+	IOReturn getResources() { asked++; if (power != 2) return -1; if (marked && !below) { marked = false; resets++; if (!flr && !dynamic_cast<IOPCIDevice *>(above->above)) return -1; } return 0; }
+	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
 	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessaged; return i ? -1 : 0; }

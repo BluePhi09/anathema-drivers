@@ -63,6 +63,20 @@ static void allFaults()
 	who = "failed start"; chip = good; newMachine(); answers = 0; t = waited; ok(!dev->initHardware(badPCI), "starts without a codec"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
 	dev->release(); gone("a start that failed");
 
+	// unloaded by hand: the next load finds the device, wherever it sits, and what macOS can reset is left to macOS
+	who = "loaded again";
+	for (int where = 0; where < 6; where++) {
+		static const char *const place[] = {"on bus 0", "with a reset of its own", "behind a bridge", "not at full power", "pulled out", "a driver only tried"};
+		chip = good; newMachine(); IOPCIBridge bus = {}; IOPCIDevice port = {}; bus.above = where == 2 ? &port : nullptr;
+		badPCI->above = &bus; badPCI->below = dev; badPCI->power = 2; badPCI->flr = where == 1;
+		ok(dev->initHardware(badPCI), "no start"); dev->ending = where != 5; dev->stop(badPCI);
+		if (where == 3) badPCI->power = 0;
+		badPCI->ending = where == 4; dev->detach(badPCI);
+		ok(badPCI->asked == (where == 0), "%s: %d resets asked for", place[where], badPCI->asked);
+		badPCI->power = 2; if (where != 3) ok(!badPCI->getResources(), "%s: the next load finds no device", place[where]);
+		dev->release(); gone("unloaded");
+	}
+
 	// nonsense from the codec, silence after some verbs, memory that runs out
 	who = "nonsense"; srand(getenv("SEED") ? atoi(getenv("SEED")) : 3);
 	for (int i = 0; i < 1500; i++) {

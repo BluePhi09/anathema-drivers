@@ -1,5 +1,6 @@
 #include "AnathemaHDA.h"
 #include "../shared/dma_low.h"
+#include "../shared/pci_again.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
@@ -1082,6 +1083,12 @@ void AnathemaHDADevice::stop(IOService *provider)
 	IOAudioDevice::stop(provider);
 	tearDownInterrupt();
 	quiet();
+}
+
+void AnathemaHDADevice::detach(IOService *provider)
+{
+	IOAudioDevice::detach(provider);
+	anaPCIAgain(this, provider);
 }
 
 // it writes no answer and no sound any more into memory that goes, and nobody waits for it: also after a start that

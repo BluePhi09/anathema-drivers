@@ -36,6 +36,7 @@ class AnathemaHDADevice : public IOAudioDevice {
 public:
 	bool initHardware(IOService *provider) override;
 	void stop(IOService *provider) override;
+	void detach(IOService *provider) override;
 	void free() override;
 	IOReturn performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *microseconds) override;
 
