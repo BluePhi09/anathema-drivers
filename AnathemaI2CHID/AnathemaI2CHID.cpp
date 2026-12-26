@@ -93,6 +93,7 @@ class AnathemaTrackpad : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaTrackpad)
 public:
     AppleTrackpad mt;
+    TouchTrack track = {};
     TouchAssembler assembler;
     uint32_t location;
     uint8_t asked;                          // what feature report 1 was last asked about
