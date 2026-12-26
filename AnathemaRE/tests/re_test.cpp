@@ -18,7 +18,14 @@ static int failures, done;
 static uint32_t E[0x800 / 4];
 static bool quiet;	/* reset, and no right to transfer given since */
 static uint32_t &reg32(int r) { return *(uint32_t *)(R + r); }
-void IODelay(unsigned) {
+static uint32_t stuck;
+static bool gone, frozen;	/* pulled or without power: only ones; or its registers stand still */
+static uint64_t waited; static int resets;	/* microseconds spun with the work loop held */
+void IODelay(unsigned us) {
+	waited += us;
+	if (gone) { memset(R, 0xff, sizeof R); return; }
+	if (frozen) { reg32(RL_PHYAR) = stuck; return; }
+	if (R[RL_COMMAND] & RL_CMD_RESET) resets++;
 	uint32_t a = reg32(RL_ERIAR);
 	if ((a & RL_ERIAR_BYTES) == RL_ERIAR_BYTES) {
 		if (a & RL_ERIAR_FLAG) E[(a & 0xfff) / 4] = reg32(RL_ERIDR);
@@ -36,6 +43,7 @@ static void oerror(void *, int) {}
 /* the chip may only transfer by itself between "reset, our ring addresses in" and the reset after the stop */
 static int master, turnedOn, turnedOff;
 static void busmaster(void *, int on) {
+	if (gone || frozen) { CHECK(!on || !gone); master = on; return; }
 	CHECK(quiet && R[RL_COMMAND] == 0);
 	if (on) { quiet = false; uint32_t a[4]; memcpy(a, R + RL_TXLIST_ADDR_LO, 8); memcpy(a + 2, R + RL_RXLIST_ADDR_LO, 8);
 		CHECK(a[0] == (uint32_t)sc.rl_tx_list_pa && a[1] == sc.rl_tx_list_pa >> 32 && a[2] == (uint32_t)sc.rl_rx_list_pa && a[3] == sc.rl_rx_list_pa >> 32); turnedOn++; }
@@ -88,7 +96,50 @@ static void fifo(uint32_t rev, uint16_t product, uint32_t cc, uint32_t d0, uint3
 	if (failures != before) printf("  ... chip %08x\n", rev);
 }
 
+/* a card that is pulled, loses its power or stands still; one that comes back; status bits that never clear */
+static void faults() {
+	uint8_t was[sizeof R]; start(0x54100000, 0x8168); sc.sc_up = 1;
+	CHECK(sc.sc_running); memcpy(was, R, sizeof R);
+	gone = true; memset(R, 0xff, sizeof R); waited = 0;
+	CHECK(re_gone(&sc) && re_intr(&sc) == 0);
+	memset(R, 0xff, sizeof R); re_tick(&sc); CHECK(!(sc.rl_flags & RL_FLAG_LINK));
+	CHECK(waited < 100000);
+	memset(R, 0xff, sizeof R); CHECK(re_recover(&sc) == -1 && !sc.sc_running);
+	int lines = 0, tries = 0;
+	for (int t = 0; t < 600; t++) { uint64_t w = waited; memset(R, 0xff, sizeof R); lines += re_recover(&sc) != 0; tries += waited != w; CHECK(waited - w < 100000); }
+	CHECK(lines == 0 && tries > 5 && tries < 20);
+	memset(R, 0xff, sizeof R); re_stop(&sc); re_stop(&sc);
+	gone = false; memcpy(R, was, sizeof R); reg32(RL_ERIAR) = 0; quiet = true; R[RL_COMMAND] = 0;
+	int back = 0; for (int t = 0; t < 61 && !back; t++) back = re_recover(&sc) == 2;
+	CHECK(back && sc.sc_running);
+	int said = 0; for (int t = 0; t < 30; t++) said += re_recover(&sc) == 1;
+	CHECK(said == 1 && !sc.sc_retry.wait);
+	/* standing still */
+	for (int busy = 0; busy < 2; busy++) {
+		frozen = true; stuck = reg32(RL_PHYAR) = busy ? RL_PHYAR_BUSY : 0; waited = 0;
+		CHECK(re_init(&sc) != 0 && !sc.sc_running && !master);
+		if (waited > 300000) printf("  frozen: %llu ms\n", (unsigned long long)waited / 1000);
+		CHECK(waited < 300000);
+		frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running);
+	}
+	/* one access lost now and then is no reason to stop */
+	for (int t = 0; t < 20; t++) { sc.sc_waitfails++; re_tick(&sc); re_tick(&sc); re_tick(&sc); CHECK(re_recover(&sc) == 0 && sc.sc_running); }
+	frozen = true; stuck = reg32(RL_PHYAR) = 0; waited = 0; re_tick(&sc); re_tick(&sc); CHECK(waited < 100000 && re_recover(&sc) == -1 && !sc.sc_running);
+	sc.sc_goneSaid = 0; sc.sc_retry = AnaRetry(); frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running);
+	/* a bus error that never clears */
+	resets = 0; sc.sc_retry = AnaRetry();
+	for (int t = 0; t < 120; t++) { for (int i = 0; i < 100; i++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_SYSTEM_ERR; re_intr(&sc); } re_recover(&sc); }
+	CHECK(resets > 4 && resets < 80);
+	/* a bit that never clears and brings nothing: off after a while, on again with the tick */
+	sc.sc_retry = AnaRetry(); CHECK(re_init(&sc) == 0);
+	int n = 0; uint16_t *imr = (uint16_t *)(R + RL_IMR);
+	for (*imr = 1; n < 200000 && *imr; n++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_TX_ERR; re_intr(&sc); }
+	CHECK(n < 30000);
+	*(uint16_t *)(R + RL_ISR) = 0; re_tick(&sc); CHECK(*imr == sc.rl_intrs);
+}
+
 int main() {
+	faults();
 	for (uint32_t rev : {0x4c000000u, 0x4c100000u, 0x50800000u, 0x50900000u, 0x5c800000u})
 		fifo(rev, rev >> 20 == 0x508 ? RT_DEVICEID_8101E : 0x8168, 0xffff0038, 0xffff0048, 0xffff4f87, 0xfffffff9, 0xffffefff);
 	for (uint32_t rev : {0x54000000u, 0x54100000u})

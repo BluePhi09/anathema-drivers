@@ -274,8 +274,10 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 
 	if (reg == RL_GMEDIASTAT) {
 		rval = CSR_READ_1(sc, RL_GMEDIASTAT);
-		return (rval);
+		return (rval == 0xff ? 0 : rval);	/* a card that is gone has no link */
 	}
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return (0);
 
 	CSR_WRITE_4(sc, RL_PHYAR, reg << 16);
 
@@ -287,7 +289,8 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 	}
 
 	if (i == RL_PHY_TIMEOUT) {
-		RE_LOG(sc, "PHY read failed");
+		if (sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
+			RE_LOG(sc, "PHY read failed");
 		return (0);
 	}
 
@@ -302,6 +305,8 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 	u_int32_t	rval;
 	int		i;
 
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return;
 	CSR_WRITE_4(sc, RL_PHYAR, (reg << 16) |
 	    (data & RL_PHYAR_PHYDATA) | RL_PHYAR_BUSY);
 
@@ -312,7 +317,7 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 		DELAY(25);
 	}
 
-	if (i == RL_PHY_TIMEOUT)
+	if (i == RL_PHY_TIMEOUT && sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
 		RE_LOG(sc, "PHY write failed");
 
 	DELAY(20);
@@ -405,6 +410,13 @@ re_iff(struct rl_softc *sc)
 	CSR_WRITE_4(sc, RL_RXCFG, rxfilt);
 }
 
+/* the card no longer answers: every register reads as ones */
+int
+re_gone(struct rl_softc *sc)
+{
+	return (CSR_READ_4(sc, RL_TXCFG) == 0xffffffff);
+}
+
 void
 re_reset(struct rl_softc *sc)
 {
@@ -417,7 +429,7 @@ re_reset(struct rl_softc *sc)
 		if (!(CSR_READ_1(sc, RL_COMMAND) & RL_CMD_RESET))
 			break;
 	}
-	if (i == RL_TIMEOUT)
+	if (i == RL_TIMEOUT && !re_gone(sc) && !sc->sc_goneSaid)
 		RE_LOG(sc, "reset never completed!");
 
 	if (sc->rl_flags & RL_FLAG_MACRESET)
@@ -1007,8 +1019,14 @@ re_txeof(struct rl_softc *sc)
 void
 re_tick(struct rl_softc *sc)
 {
+	if (sc->sc_waitfails == sc->sc_waitseen)
+		sc->sc_waitfails = 0;
+	sc->sc_waitseen = sc->sc_waitfails;
 	rgephy_service(sc, MII_TICK);
 
+	if (sc->sc_idleintrs > RE_IDLE_INTRS && sc->sc_running)
+		CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
+	sc->sc_idleintrs = 0;
 	if ((sc->rl_flags & RL_FLAG_LINK) == 0)
 		re_miibus_statchg(sc);
 }
@@ -1050,9 +1068,10 @@ re_intr(struct rl_softc *sc)
 
 		if (status & RL_ISR_SYSTEM_ERR) {
 			sc->sc_resets++;
-			RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
+			if (!sc->sc_retry.wait)
+				RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
 			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
-			re_init(sc);
+			re_fault(sc);
 			/* an output queue that waited for the old ring goes on */
 			sc->sc_txdone(sc->sc_ctx);
 			claimed = 1;
@@ -1087,6 +1106,10 @@ re_intr(struct rl_softc *sc)
 		}
 	}
 
+	if (!sc->sc_running)
+		return (claimed);
+	if ((tx | rx) == 0 && ++sc->sc_idleintrs > RE_IDLE_INTRS)
+		return (claimed);	/* a status bit that never clears: re_tick turns them on again */
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
 	return (claimed);
@@ -1274,7 +1297,10 @@ re_init(struct rl_softc *sc)
 	/*
 	 * Cancel pending I/O and free all RX/TX buffers.
 	 */
+	sc->sc_waitfails = 0;
 	re_stop(sc);
+	if (re_gone(sc))
+		return (-1);
 
 	/* Put controller into known state. */
 	re_reset(sc);
@@ -1400,8 +1426,51 @@ re_init(struct rl_softc *sc)
 
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	rgephy_service(sc, MII_MEDIACHG);
+	if (sc->sc_waitfails >= RE_DEAD_WAITS) {
+		re_stop(sc);
+		return (-1);
+	}
 
 	return (0);
+}
+
+/* The running chip reports a bus error or stands still: set it up again, at once the first time. If that did not help for
+ * ten seconds it stays off, and re_recover tries again after growing pauses. */
+void
+re_fault(struct rl_softc *sc)
+{
+	if (anaRetryFailed(&sc->sc_retry))
+		re_init(sc);
+	else
+		re_stop(sc);
+}
+
+/* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
+ * when it runs again, 1 when it has for ten seconds after the log said it does not, -1 when the log should say that (once). */
+int
+re_recover(struct rl_softc *sc)
+{
+	int first;
+
+	if (sc->sc_running) {
+		/* no PHY access ends any more: the registers stand still */
+		if (!re_gone(sc) && sc->sc_waitfails < RE_DEAD_WAITS) {
+			anaRetryGood(&sc->sc_retry);
+			if (sc->sc_goneSaid && !sc->sc_retry.wait) {
+				sc->sc_goneSaid = 0;
+				return (1);
+			}
+			return (0);
+		}
+		re_stop(sc);
+	} else if (!anaRetryDue(&sc->sc_retry))
+		return (0);
+	else if (re_init(sc) == 0)
+		return (2);
+	anaRetryFailed(&sc->sc_retry);
+	first = !sc->sc_goneSaid;
+	sc->sc_goneSaid = 1;
+	return (first ? -1 : 0);
 }
 
 /*
@@ -1436,7 +1505,7 @@ re_stop(struct rl_softc *sc)
 				break;
 			DELAY(20);
 		}
-		if (i == 0)
+		if (i == 0 && !re_gone(sc) && !sc->sc_goneSaid)
 			RE_LOG(sc, "stopping TX poll timed out!");
 		CSR_WRITE_1(sc, RL_COMMAND, 0x00);
 	} else if (sc->rl_flags & RL_FLAG_CMDSTOP) {
@@ -1449,7 +1518,7 @@ re_stop(struct rl_softc *sc)
 					break;
 				DELAY(100);
 			}
-			if (i == 0)
+			if (i == 0 && !sc->sc_goneSaid)
 				RE_LOG(sc, "stopping TXQ timed out!");
 		}
 	} else

@@ -310,7 +310,7 @@ bool AnathemaRE::lostInterrupt(bool confirm) {
 /* A chip that stands still: one line with what it says of itself, then start it anew, and the output queue too */
 void AnathemaRE::resetChip(const char *why) {
     unsigned int c = sc.rl_txq_considx;
-    LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
+    if (!sc.sc_retry.wait) LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
         "imr %04x cmd %02x poll %02x txcfg %08x rxcfg %08x timer %08x/%08x phy %02x", why, sc.rl_txq_prodidx, c,
         OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked, kickPending ? " (pending)" : "",
         sc.rl_rx_considx, OSSwapLittleToHostInt32(sc.rl_rx_list[sc.rl_rx_considx].rl_cmdstat), CSR_READ_2(&sc, RL_ISR),
@@ -319,7 +319,7 @@ void AnathemaRE::resetChip(const char *why) {
         CSR_READ_1(&sc, RL_GMEDIASTAT));
     sc.sc_resets++;
     if (stats) stats->outputErrors++;
-    re_init(&sc);
+    re_fault(&sc);
     txUnkicked = 0;
     rxStuckTicks = 0;
     updateLink();   /* the link is being negotiated again: say so, even if it is back before the next tick */
@@ -336,6 +336,18 @@ void AnathemaRE::publishState() {
 
 void AnathemaRE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (int r = re_recover(&sc)) {
+        if (r < 0) LOG("the card %s, trying again now and then", re_gone(&sc) ? "no longer answers" : "cannot be set up");
+        else if (r == 1) LOG("the card works again");
+        txUnkicked = 0;
+        irqRecheck = false;
+        txDone();
+    }
+    if (!sc.sc_running) {     /* nothing to serve, no register to ask */
+        updateLink();
+        src->setTimeoutMS(1000);
+        return;
+    }
     bool polling = irqLossy >= kLossyMax;
     if (lostInterrupt(!polling)) {
         if (!polling) {
@@ -445,6 +457,7 @@ bool AnathemaRE::start(IOService *provider) {
          * The chip's first reset comes BEFORE its interrupt: macOS 27.3 switches bus mastering on by itself while a driver
          * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
          */
+        if (re_gone(&sc)) { LOG("the card does not answer"); goto fail; }
         re_attach(&sc);
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
