@@ -171,6 +171,7 @@ class AnathemaVMD : public IOService {
 	OSDeclareDefaultStructors(AnathemaVMD)
 public:
 	bool start(IOService *) override;
+	bool didTerminate(IOService *, IOOptionBits, bool *) override;
 	void stop(IOService *) override;
 	void free(void) override;
 	IOReturn setPowerState(unsigned long, IOService *) override;
@@ -185,13 +186,14 @@ public:
 private:
 	static void fired(OSObject *, void *, IOService *, int);
 	void undo();
-	void wake();
+	bool wake();
+	int steady(UInt8 reg) { return vmdSteady([this, reg] { return pci->configRead16(reg); }); }
 	IOMemoryMap *map;
 	volatile uint8_t *config;
 	uint64_t size;
 	unsigned own; int firstSource;          /* our own vectors, and where they start among the interrupt sources */
 	AnathemaVMDNub *nub;
-	bool opened, managed;
+	bool opened, managed, running;          /* running: it may write to memory and hands on interrupts */
 };
 OSDefineMetaClassAndStructors(AnathemaVMD, IOService)
 
@@ -212,6 +214,7 @@ bool AnathemaVMD::start(IOService *provider) {
 		m->release(); LOG("the PC's IOMMU is on (dart boot argument): not attaching"); setProperty("Refused", "IOMMU"); undo(); return false;
 	}
 	if (!(opened = pci->open(this))) { undo(); return false; }
+	running = true;
 	pci->setMemoryEnable(true); pci->setBusLeadEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
 	window[0] = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -220,9 +223,10 @@ bool AnathemaVMD::start(IOService *provider) {
 		LOG("%04x: memory missing (config %d, windows %d %d)", id, map != nullptr, window[0] != nullptr, window[1] != nullptr); undo(); return false;
 	}
 	config = (volatile uint8_t *)map->getVirtualAddress(); size = map->getLength();
-	first = vmdFirstBus(flags, pci->configRead16(kVMDCap), pci->configRead16(kVMDConfig));
+	const int can = steady(kVMDCap), is = steady(kVMDConfig);
+	first = can < 0 || is < 0 ? -1 : vmdFirstBus(flags, can, is);
 	last = vmdLastBus(first, size);
-	if (last < 0) { LOG("%04x: unknown first bus (%x %x) or no config space (%llx)", id, pci->configRead16(kVMDCap), pci->configRead16(kVMDConfig), size); undo(); return false; }
+	if (last < 0) { LOG("%04x: unknown first bus (%x %x) or no config space (%llx)", id, can, is, size); undo(); return false; }
 
 	/* Its own MSI-X vectors; on the client chips the first one is of no use to devices. */
 	unsigned skip = flags & kVMDVectorOffset ? 1 : 0, count = 0;
@@ -242,7 +246,7 @@ bool AnathemaVMD::start(IOService *provider) {
 		if (pci->registerInterrupt(firstSource + own, this, &AnathemaVMD::fired) != kIOReturnSuccess) { LOG("vector %u refused", own); undo(); return false; }
 		pci->enableInterrupt(firstSource + own);
 	}
-	wake();
+	if (!wake()) { undo(); return false; }
 	LOG("%04x: buses %d-%d, windows %llx+%llx %llx+%llx, %u vectors", id, first, last, window[0]->getPhysicalAddress(), (uint64_t)window[0]->getLength(),
 	    window[1]->getPhysicalAddress(), (uint64_t)window[1]->getLength(), own);
 
@@ -263,20 +267,31 @@ bool AnathemaVMD::start(IOService *provider) {
 	registerService();
 	return true;
 }
-void AnathemaVMD::wake() {
+bool AnathemaVMD::wake() {
 	pci->setMemoryEnable(true); pci->setBusLeadEnable(true);
-	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. */
-	pci->configWrite16(kVMDConfig, pci->configRead16(kVMDConfig) & ~kVMDConfigBypassMSI);
+	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. The rest of the word stays as it is, so it
+	   is written back only when it was read right. */
+	const int c = steady(kVMDConfig);
+	if (c < 0) { LOG("the VMD doesn't answer: its drives won't either"); return false; }
+	pci->configWrite16(kVMDConfig, c & ~kVMDConfigBypassMSI);
+	return true;
 }
 /* IOPCIFamily has put back our BARs and vectors by now; the VMD's own register isn't among what it saves. */
 IOReturn AnathemaVMD::setPowerState(unsigned long state, IOService *) {
-	if (state == 2 && opened) { wake(); LOG("on"); }
+	if (state == 2 && running && wake()) LOG("on");
 	return kIOPMAckImplied;
 }
 void AnathemaVMD::undo() {
 	if (managed) { managed = false; PMstop(); }
 	while (own) { own--; pci->disableInterrupt(firstSource + own); pci->unregisterInterrupt(firstSource + own); }
-	if (opened) { pci->setBusLeadEnable(false); pci->close(this); opened = false; }     /* nothing behind it writes to memory any more */
+	if (running) { running = false; pci->setBusLeadEnable(false); }                     /* nothing behind it writes to memory any more */
+	if (opened) { opened = false; pci->close(this); }
+}
+/* The VMD itself is going. IOKit calls stop() only once nobody holds the PCI device, so let go here. Interrupts and bus mastering stay until
+   stop(): it comes after the stop() of everything behind us, and those drivers may still be ending their commands. */
+bool AnathemaVMD::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+	if (opened && provider == pci) { opened = false; pci->close(this); }
+	return IOService::didTerminate(provider, options, defer);
 }
 void AnathemaVMD::stop(IOService *p) { undo(); IOService::stop(p); }
 void AnathemaVMD::free(void) {
