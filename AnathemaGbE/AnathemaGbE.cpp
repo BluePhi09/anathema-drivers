@@ -119,7 +119,7 @@ private:
     /* the I219 may need transfers until its reset is done: on from start() to stop() or shutdown, see AnathemaEM */
     bool keepsMaster() const { return hw.mac == kMacSPT || hw.mac == kMacCNP; }
     bool up;                 /* the interface is up; enabled: and the chip runs */
-    bool enabled, promisc, allMulti, msi, asleep;
+    bool enabled, promisc, allMulti, msi, asleep, irqOff;
     AnaCard card;            /* is it there, how long may a call wait for it */
     bool linkUp;
     AnaTxWatch txWatch;
@@ -148,6 +148,15 @@ private:
     void initRings();
     bool startHardware();
     void bringUp();
+    void cardLost();
+    /* does it take what we write? The interrupt mask is the one register that can be tried at any time */
+    bool listens() {
+        wr(R_IMC, 0xFFFFFFFF);
+        bool off = !(rr(R_IMS) & INT_ENABLE_MASK);
+        wr(R_IMS, INT_ENABLE_MASK);
+        return off && (rr(R_IMS) & INT_ENABLE_MASK) == INT_ENABLE_MASK;
+    }
+    void irqOn(bool on) { if (!msi && irq && on == irqOff) { irqOff = !on; if (on) irq->enable(); else irq->disable(); } }
     bool holdsRings() { return rr(R_TDLEN) == kNumTx * sizeof(TxDesc); }   /* false: gone, or it lost its power */
     void stopHardware();
 
@@ -384,12 +393,14 @@ bool AnathemaGbE::startHardware() {
 /* set the chip up; if it does not take it (gone, no power, not awake yet) tick() tries again, less and less often */
 void AnathemaGbE::bringUp() {
     if (anaBegin(&card, 2500) && startHardware()) {
+        irqOn(true);
         wr(R_IMS, INT_ENABLE_MASK);
         flush();
         checkLink();
         return;
     }
     enabled = false;
+    irqOn(false);
     if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
     if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
@@ -519,31 +530,39 @@ void AnathemaGbE::receive() {
 
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
     uint32_t icr = hw.claimInterrupt(msi);
-    if (!icr) return false;
+    if (!icr) return !msi && anaNotOurs(&card);
     __sync_fetch_and_or(&pendingCause, icr);
     return true;
 }
 
 void AnathemaGbE::interrupt(IOInterruptEventSource *, int) {
-    uint32_t cause = __sync_fetch_and_and(&pendingCause, 0);
+    uint32_t cause = __sync_fetch_and_and(&pendingCause, 0), rx = rxNext, tx = txHead;
+    if (anaLook(&card) && !(enabled && holdsRings() && listens())) { cardLost(); return; }
     if (!enabled) return;
     receive();
     reclaimTx();
+    if (!msi && anaIdle(&card, rx != rxNext || tx != txHead)) { cardLost(); return; }
     if (cause & (INT_LSC | INT_RXSEQ)) { anaBegin(&card, 2000); checkLink(); }
     if (queue && txFree() > 0) queue->service(IOBasicOutputQueue::kServiceAsync);
     wr(R_IMS, INT_ENABLE_MASK);
 }
 
 /* a once-a-second backstop for link changes and anything a lost interrupt left behind */
+/* it is gone, forgot what we told it, or holds its interrupt line for nothing: off until tick() has started it again */
+void AnathemaGbE::cardLost() {
+    irqOn(false);
+    if (!enabled) return;
+    enabled = false;
+    if (anaFailed(&card)) LOG("the card %s", !anaAnswers(&card) ? "does not answer any more" :
+        holdsRings() ? "interrupts for nothing, starting it again" : "lost its settings, starting it again");
+    if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
+}
+
 void AnathemaGbE::tick(IOTimerEventSource *src) {
     if (!up) return;
     src->setTimeoutMS(1000);
     anaBegin(&card, 2000);
-    if (enabled && !holdsRings()) {
-        if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
-        enabled = false;
-        if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
-    }
+    if (enabled && !holdsRings()) cardLost();
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -626,6 +645,7 @@ bool AnathemaGbE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
     irq->enable();
+    irqOff = false;
     if (!keepsMaster()) anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaGbE::tick));

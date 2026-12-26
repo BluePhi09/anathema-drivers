@@ -239,6 +239,7 @@ static bool tap;                                  // on a tap device: each frame
 static std::vector<virtio_net_hdr> wireHdr;
 static void pump() { static uint8_t b[70000]; ssize_t n; const size_t h = tap ? sizeof(virtio_net_hdr) : 0;
 	while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > (ssize_t)h) { wire.emplace_back(b + h, b + n); if (tap) { wireHdr.emplace_back(); memcpy(&wireHdr.back(), b, h); } } }
+static uint64_t filtered;                       // interrupts that reached a driver's filter
 static bool irqUp() {
 	if (stuckIrq) return true;
 	if (irqMsi) { volatile uint32_t *p = (volatile uint32_t *)(ram + msiPage); if (!*p) return false; *p = 0; return true; }
@@ -247,7 +248,7 @@ static bool irqUp() {
 static void sources(bool interrupts, bool timers) {
 	if (!drv) return; auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
 	for (unsigned i = 0; i < 16; i++) { auto *e = wl->src[i]; if (!e || !e->enabled) continue;
-		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
+		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq) filtered++; if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
 		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; timed("interrupt", [&] { k->act(k->owner, k, 1); }); } }
 		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; timed("timer", [&] { t->act(t->owner, t); }); } }
 	}

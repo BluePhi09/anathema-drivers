@@ -26,9 +26,10 @@ static void nonsense() {              // in the memory the card writes to; the f
 	if (small.empty()) return;
 	for (int i = 0; i < 8; i++) { auto &l = small[rnd() % small.size()]; uint32_t *w = (uint32_t *)(ram + l.first + (rnd() % (l.second / 4)) * 4); *w = oddValue(*w); }
 }
+static bool storm;                    // the stuck line fires 20 times a millisecond
 static void use(unsigned ms, bool odd = false) {
 	for (unsigned i = 0; i < ms; i += 10) { if (i % 200 == 0 && waiting.size() < 600) timed("outputPacket", [] { queueFrame(serial++); });
-		if (odd) nonsense(); alarm(20); clockStep(10000000); pump(); sources(true, true); if (serviceAsked) drain(); }
+		if (odd) nonsense(); alarm(20); clockStep(10000000); pump(); for (int k = 0; storm && k < 199; k++) sources(true, false); sources(true, true); if (serviceAsked) drain(); }
 }
 static void fresh() { alarm(120); if (live.empty()) heap = heapBase; }
 static void stopIt(const char *what, bool gone = false) {
@@ -65,6 +66,14 @@ static void quietLog(const char *what, uint64_t from, unsigned most) { check(log
 static void blankConfig() {           // back from a loss of power, and nobody writes its addresses back
 	guards = true; signal(SIGALRM, noEnd); nextFault = kOnes; command = ccfg(4, 2) & ~4u; fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
 	check(works(), "before it"); breakIt(kOnes); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space");
+}
+static void stormy() {                // the card holds its line and reads nonsense: nobody can take the cause away
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (irqMsi) { printf("note  its interrupts are messages, no line to hold\n"); return; }
+	for (Fault f : {kOnes, kFrozen, kStale}) {
+		const char *n = f == kOnes ? "all ones" : f == kFrozen ? "nothing changes" : "old values"; check(works(), "%s: before it", n);
+		uint64_t l = logged, a = filtered; storm = stuckIrq = true; breakIt(f); use(10000); a = filtered - a; storm = false; heal(); quietLog(n, l, 3);
+		check(a < 40000, "%s, line held for 10 s: %llu interrupts, at most 40000", n, (unsigned long long)a); again(n); costs(n);
+	}
 }
 static void failing(Fault f, const char *name) {
 	guards = true; signal(SIGALRM, noEnd); nextFault = f; command = ccfg(4, 2) & ~4u; std::string n = name; bool odd = f == kRandom; unsigned tries = odd ? 24 : 10;
@@ -107,5 +116,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };
