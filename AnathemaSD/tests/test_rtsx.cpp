@@ -281,6 +281,7 @@ int main() {
 		B->h.quiet(); NEED(now - t < 5000000); delete B; }
 	printf("ok   a register access that never ends, at 60 places\n");
 	T("started again while an access hangs") { NEED(B->up() == 0); B->o.stuck = true; uint64_t t = now; NEED(B->h.start() == SD_ETIMEDOUT && said == 1); NEED(now - t < 50000); NEED(B->c.identify() != 0); B->o.reset(); B->o.stuck = false; NEED(B->h.start() == 0 && B->c.identify() == 0); B->sweep(); }
+	T("a command over an error that couldn't be cleared") { NEED(B->up() == 0); B->o.stuckIn = 0; B->o.noOk = 1000; NEED(B->c.transfer(false, 9, 64) != 0); int n = B->o.noOk; uint64_t t = now; NEED(B->c.transfer(false, 9, 64) != 0); if (getenv("SHOW")) printf("%d %llu\n", n - B->o.noOk, (unsigned long long)(now - t)); NEED(B->o.noOk == n && now - t < 300000); }
 	T("somebody else's access is running at the start") { B->o.haimrAt = 3000; NEED(B->up() == 0); B->sweep(); NEED(!said); }
 	for (int k = 0; k < 40; k++) { test = "pulled"; Bench *B = new Bench; B->o.pullIn = k; int e = B->up(); uint64_t t = now; if (!e) for (int i = 0; i < 40 && !e; i++) e = B->c.transfer(i & 1, i * 64, 64);
 		NEED(e == SD_ENXIO); NEED(now - t < 1000000); NEED(B->h.cardChanged() && !B->h.present()); delete B; }

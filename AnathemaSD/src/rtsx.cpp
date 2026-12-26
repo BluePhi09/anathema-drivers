@@ -52,7 +52,7 @@ void RTSXHost::init(struct sd_os *os, uint32_t flags, uint8_t *data, uint64_t da
 	fOS = os; fFlags = flags;
 	fData = data; fDataPA = dataPA; fList = list; fListPA = listPA;
 	fN = fStatus = fLevels = 0;
-	fTypeC = fChanged = fGone = fStuck = fPowered = false;
+	fTypeC = fChanged = fGone = fStuck = fUnclean = fPowered = false;
 }
 
 int RTSXHost::attach()
@@ -220,11 +220,12 @@ void RTSXHost::softReset()
 {
 	/* Stop command transfer. */
 	sdWrite(fOS, RTSX_HCBCTLR, 4, RTSX_STOP_CMD);
-	(void)write(RTSX_CARD_STOP, RTSX_SD_STOP | RTSX_SD_CLR_ERR, RTSX_SD_STOP | RTSX_SD_CLR_ERR);
+	int e = write(RTSX_CARD_STOP, RTSX_SD_STOP | RTSX_SD_CLR_ERR, RTSX_SD_STOP | RTSX_SD_CLR_ERR);
 	/* Stop DMA transfer. */
 	sdWrite(fOS, RTSX_HDBCTLR, 4, RTSX_STOP_DMA);
-	(void)write(RTSX_DMACTL, RTSX_DMA_RST, RTSX_DMA_RST);
-	(void)write(RTSX_RBCTL, RTSX_RB_FLUSH, RTSX_RB_FLUSH);
+	if (!e) e = write(RTSX_DMACTL, RTSX_DMA_RST, RTSX_DMA_RST);
+	if (!e) e = write(RTSX_RBCTL, RTSX_RB_FLUSH, RTSX_RB_FLUSH);
+	fUnclean = e != 0;
 }
 
 bool RTSXHost::present()
@@ -503,6 +504,9 @@ int RTSXHost::move(struct sd_cmd *c)
 
 int RTSXHost::command(struct sd_cmd *c)
 {
+	/* The last error may still stand when a register access hung: no transfer over it, it would run into a timeout of seconds each. */
+	if (fUnclean) softReset();
+	if (fUnclean) return fGone ? SD_ENXIO : SD_ETIMEDOUT;
 	uint32_t bytes = c->blklen * c->blocks, stop[4] = {};
 	c->stopResp = 0;
 	c->resp[0] = c->resp[1] = c->resp[2] = c->resp[3] = 0;

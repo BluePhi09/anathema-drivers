@@ -51,3 +51,5 @@ rtsx.cpp	RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0	RTSX_CFG_CD_REVERSED ? 0 : 0
 rtsx.cpp	RTSX_PETXCFG_SW, RTSX_WP	RTSX_PETXCFG, RTSX_WP
 rtsx.cpp	RTSX_WP_TURN | RTSX_CD_TURN, turn	turn, turn
 rtsx.cpp	{ 0x522a, RTSX_F_BOARD	{ 0x522a, 0
+rtsx.cpp	if (fUnclean) return fGone	if (false) return fGone
+rtsx.cpp	fUnclean = e != 0;	fUnclean = false;

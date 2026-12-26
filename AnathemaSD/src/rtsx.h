@@ -79,5 +79,5 @@ private:
 	uint8_t *fData;
 	uint32_t *fList;
 	uint64_t fDataPA, fListPA;
-	bool fTypeC, fChanged, fGone, fStuck, fPowered;
+	bool fTypeC, fChanged, fGone, fStuck, fUnclean, fPowered;
 };
