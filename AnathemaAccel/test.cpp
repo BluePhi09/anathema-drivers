@@ -96,7 +96,7 @@ int main()
 	assert(!anaAcceleratorToCome(0x11111234, false, true, false, false) && !anaAcceleratorToCome(0x10501af4, false, true, false, false));
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
-		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform"}) {
+		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "Setup Assistant"}) {
 			assert(anaProcessorDevice(false, false, app, false, n) == (n > 4 || strcmp(app, "Weather"))); // Weather is too heavy for four
 			assert(anaProcessorDevice(false, false, app, true, n)); // the user's own choice counts everywhere
 			assert(!anaProcessorDevice(true, false, app, true, n) && !anaProcessorDevice(false, true, app, true, n));
