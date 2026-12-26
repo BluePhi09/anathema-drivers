@@ -506,8 +506,9 @@ public:
         return true;
     }
     void publishAll(bool kbd, bool mouse) {
-        if (kbd) keyboard = publish(false);
-        if (mouse) pointer = publish(true);
+        if (kbd) kbd = (keyboard = publish(false)) != nullptr;
+        if (mouse) mouse = (pointer = publish(true)) != nullptr;
+        if (!kbd && !mouse) { idle("no memory"); return; }
         polled = !interrupts(kbd, mouse);
         down = false;
         tries = 0;

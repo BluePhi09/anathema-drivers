@@ -233,6 +233,39 @@ static void first() {                           // at the first look: silent, th
         end();
     }
 }
+/* Each thing the start, the set-up after it and a wake ask for refused once. None of that may break anything or leave
+ * something behind, what came up works, and what did not come up is not said to be there */
+static void nomemory() {
+    int places = 0, deaf = 0;
+    for (int when = 0; when < 2; when++) for (int at = 1;; at++) {
+        const int o = objects, l = locks;
+        port = Port(); logLines = 0; lastLog[0] = 0;
+        root = new IOService; d = new AnathemaPS2;
+        static const char *const id[2] = {"PNP0303", "PNP0F13"};
+        for (int i = 0; i < 2; i++) { acpi[i] = new IOACPIPlatformDevice; acpi[i]->names.insert(id[i]); acpi[i]->line = true; planeEntries.push_back(acpi[i]); }
+        d->init(); failAt = 0; d->attach(root);
+        if (!when) { asked = 0; failAt = at; }
+        const bool up = d->start(root);
+        if (up && d->timer) run(200);
+        if (when && d->keyboard) {              // in use: a key, the lights, a sleep with a key held
+            asked = 0; failAt = at;
+            uint8_t b[2] = {1, 2}; auto *m = IOBufferMemoryDescriptor::withBytes(b, 2, 0);
+            key(0x1e); if (m) { d->keyboard->setReport(m, kIOHIDReportTypeOutput, 0); m->release(); }
+            d->setPowerState(0, root); d->setPowerState(1, root); run(3000);
+        }
+        const bool all = failAt > asked;
+        failAt = 0; places += !all;
+        CHECK(logLines <= 3, "place %d.%d: %u lines", when, at, (unsigned)logLines);
+        if (d->keyboard) { key(0x1e); d->report(); run(100); CHECK(held(), "place %d.%d: a keyboard that is there is dead", when, at); key(0x9e); }
+        else { deaf++; CHECK(!all, "no keyboard with memory"); CHECK(!strstr(lastLog, "keyboard 1"), "place %d.%d: no keyboard, but the log says there is one", when, at); }
+        if (up) end();
+        else { d->detach(root); d->release(); for (auto *&a : acpi) { a->release(); a = nullptr; } planeEntries.clear(); root->release(); }
+        CHECK(objects == o && locks == l, "place %d.%d: %d objects, %d locks left", when, at, objects - o, locks - l);
+        if (all) break;
+    }
+    CHECK(places > 20, "%d places", places);
+    printf("  %d places, %d of them leave no keyboard\n", places, deaf);
+}
 static void anything() {                          // any status, any data, for long: nothing may break
     begin();
     srand(7);
@@ -255,7 +288,7 @@ static void anything() {                          // any status, any data, for l
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const struct { const char *name; void (*run)(); } cases[] = {{"unload", unload}, {"gone", gone}, {"stuck", stuck}, {"wake", wake},
-        {"plugged", plugged}, {"lights", lights}, {"first", first}, {"random", anything}};
+        {"plugged", plugged}, {"lights", lights}, {"first", first}, {"nomemory", nomemory}, {"random", anything}};
     for (auto &c : cases) {
         bool want = argc < 2;
         for (int i = 1; i < argc; i++) want |= !strcmp(argv[i], c.name);
