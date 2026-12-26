@@ -25,6 +25,8 @@ try $P 'the bus before the rings are in' 'rtw_pci_reset_trx_ring(rtwdev);' 'rtw8
 try $P 'the bus stays on after a stop' 'rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */' ''
 try $P 'the bus goes only after the memory' 'rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */' 'rtw_pci_dma_release(rtwdev, rtwpci); rtw88_bus(rtwdev, false);'
 try src/rtw88/linux/main.c 'the bus stays on after a failed start' 'rtw88_bus(rtwdev, false);	/* ANX */' ''
+try src/rtw88/linux/mac.c 'the fuse voltage goes off at the first start only' 'ret = rtw_efuse_ldo25_off(rtwdev);	/* ANX: at every start */' ''
+try $P 'a card that is gone has frames without end' 'cur_wp >= ring->r.len' 'false'
 try $C 'a card that is gone keeps the station' 'rtw88_given_up(hw);' ''
 try src/rtw88/rtw88_sta.c 'a card given up keeps the station' 'rtw88_given_up(S.hw);' ''
 try $C 'a dead firmware is never noticed' 'W.failed >= COMMANDS_MIN' 'false'

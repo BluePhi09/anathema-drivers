@@ -253,6 +253,9 @@ static void card_tx(int q)
 
 /* the PCI Express side with the rings has power without the rest: the driver writes the addresses before it switches the card on */
 static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >= 0x1320 && a < 0x1334); }
+#define FUSE_OTHER 0x05a40000u
+#define LDO25 R(C->id == 0xc822 ? 0x28 : 0x34)
+#define LDO25_ON (C->id == 0xc822 ? 1u << 8 : 1u << 31)
 static void reset_card(void)
 {
 	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
@@ -267,8 +270,11 @@ static void card_wrote(u32 a, u32 old)
 		if (a == C->sipi[p] && C->rf[p]) { R(C->rf[p] + (R(a) >> 20 & 0xff) * 4) = R(a) & 0xfffff; return; }
 	switch (a) {
 	case 0x04:
-		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; } R(a) &= ~0x100u; }		/* on, and at once */
+		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; R(0x30) = FUSE_OTHER; LDO25 |= LDO25_ON; } R(a) &= ~0x100u; }		/* on, and at once */
 		if (R(a) >> 9 & 1) { on = false; reset_card(); R(a) &= ~0x200u; }			/* off */
+		break;
+	case 0x30:						/* the fuses: never the command that burns, never with the voltage on */
+		if (R(a) >> 31 || (R(a) & 0x7ffc0000) != FUSE_OTHER || LDO25 & LDO25_ON) FAULT("fuse command %08x, voltage %x", R(a), LDO25 & LDO25_ON);
 		break;
 	case 0x00:
 		if ((old ^ R(a)) >> 26 & 1) card_cpu(R(a) >> 26 & 1);
@@ -388,7 +394,9 @@ static void *irq_thread_main(void *x)
 			host_kicked = 0;
 			n.irqs += line;
 			r = rtw_lnx_interrupt(line);
-			while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			int again = 0;			/* (512 places in the ring, 64 frames a time) */
+			while (r & RTW_LNX_MORE && ++again < 10000) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			if (again == 10000) { printf("FAIL the interrupt thread does not come to an end%s\n", absent ? ", the card is gone" : ""); exit(1); }
 		}
 		rtw_os_unlock();
 		usleep(20);
@@ -731,7 +739,7 @@ int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
 	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 };
-	unsigned long t; int r;
+	unsigned long t; int r; u32 before_gone;
 	const char *want = getenv("CHIP");
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 0; }
@@ -757,6 +765,7 @@ int main(void)
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
+		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
 		if (round == 0) test_scan(false);
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
@@ -785,7 +794,10 @@ int main(void)
 		}
 		if (round == 5) {				/* a card that is pulled out with frames in it */
 			for (int i = 0; i < 1000 && !S.in_flight; i++) usleep(1000);
-			OK(S.in_flight); absent = true; host_quiet = 1;
+			OK(S.in_flight); host_quiet = 1;
+			rtw_os_lock(); absent = true; R(0xb4) |= 1; R(0xb0) |= 1; before_gone = n.irqs; rtw_os_unlock();	/* and an interrupt for a received frame */
+			for (int i = 0; i < 1000 && n.irqs == before_gone; i++) usleep(1000);
+			OK(n.irqs != before_gone);
 		}
 		if (round >= 3) {				/* the station's memory goes, and the driver has heard of it */
 			rtw_sta_leave(3); OK(!S.sta); OK(!rtw88_station());

@@ -11,10 +11,18 @@
 
 #define RTW_EFUSE_BANK_WIFI		0x0
 
-static void switch_efuse_bank(struct rtw_dev *rtwdev)
+static int switch_efuse_bank(struct rtw_dev *rtwdev)	/* ANX: not with an odd answer */
 {
-	rtw_write32_mask(rtwdev, REG_LDO_EFUSE_CTRL, BIT_MASK_EFUSE_BANK_SEL,
-			 RTW_EFUSE_BANK_WIFI);
+	u32 val = rtw_read32(rtwdev, REG_LDO_EFUSE_CTRL);
+	u32 again = rtw_read32(rtwdev, REG_LDO_EFUSE_CTRL);
+
+	if (val == ~0u || val != again)
+		return -EIO;
+	if (u32_get_bits(val, BIT_MASK_EFUSE_BANK_SEL) != RTW_EFUSE_BANK_WIFI)
+		rtw_write32(rtwdev, REG_LDO_EFUSE_CTRL,
+			    (val & ~BIT_MASK_EFUSE_BANK_SEL) |
+			    u32_encode_bits(RTW_EFUSE_BANK_WIFI, BIT_MASK_EFUSE_BANK_SEL));
+	return 0;
 }
 
 #define invalid_efuse_header(hdr1, hdr2) \
@@ -84,60 +92,124 @@ static int rtw_dump_logical_efuse_map(struct rtw_dev *rtwdev, u8 *phy_map,
 	return 0;
 }
 
-static int rtw_dump_physical_efuse_map(struct rtw_dev *rtwdev, u8 *map)
+/* ANX: from here to rtw_parse_efuse_map() is ours where it says so.
+ *
+ * BIT_EF_FLAG written as 1 is, as far as we know (the original does not say
+ * so), the command that burns a byte into the fuses, and the card answers with
+ * the bit at 1 when a byte has been read. So no word that was read is written
+ * back with it: a command is the address, the flag and the data at 0, and the
+ * bits between (18 to 30: the original does not say what they are and leaves
+ * them as it finds them) as the register had them before the first command, if
+ * it was read right.
+ */
+#define EFUSE_CTL_OTHER	(~(BIT_EF_FLAG | BITS_EF_ADDR | BIT_MASK_EF_DATA))
+
+static int rtw_efuse_ctl_other(struct rtw_dev *rtwdev, u32 *other)
 {
-	const struct rtw_chip_info *chip = rtwdev->chip;
-	u32 size = rtwdev->efuse.physical_size;
-	u32 efuse_ctl;
-	u32 addr;
-	u32 cnt;
+	u32 ctl = rtw_read32(rtwdev, REG_EFUSE_CTRL);
+	u32 again = rtw_read32(rtwdev, REG_EFUSE_CTRL);
 
-	rtw_chip_efuse_grant_on(rtwdev);
+	if (ctl == ~0u || again == ~0u || (ctl ^ again) & EFUSE_CTL_OTHER)
+		return -EIO;
 
-	switch_efuse_bank(rtwdev);
+	*other = ctl & EFUSE_CTL_OTHER;
+	return 0;
+}
 
-	/* disable 2.5V LDO */
-	chip->ops->cfg_ldo25(rtwdev, false);
+static void rtw_efuse_ask(struct rtw_dev *rtwdev, u32 other, u32 addr)
+{
+	rtw_write32(rtwdev, REG_EFUSE_CTRL,
+		    other | (addr & BIT_MASK_EF_ADDR) << BIT_SHIFT_EF_ADDR);
+}
 
-	efuse_ctl = rtw_read32(rtwdev, REG_EFUSE_CTRL);
+/* ANX: the 2.5 V for burning fuses goes off, at every power-on. Its register
+ * has other fields, so it is written only when the voltage is on, and never
+ * with an answer that cannot be right.
+ */
+int rtw_efuse_ldo25_off(struct rtw_dev *rtwdev)
+{
+	bool c = rtwdev->chip->id == RTW_CHIP_TYPE_8822C;
+	u32 reg = c ? 0x0028 : REG_LDO_EFUSE_CTRL;	/* cfg_ldo25: 0x29 bit 0, 0x37 bit 7 */
+	u32 on = c ? BIT(8) : BIT(31), byte = c ? 1 : 3;
+	u32 val = rtw_read32(rtwdev, reg), again = rtw_read32(rtwdev, reg);
 
-	for (addr = 0; addr < size; addr++) {
-		efuse_ctl &= ~(BIT_MASK_EF_DATA | BITS_EF_ADDR);
-		efuse_ctl |= (addr & BIT_MASK_EF_ADDR) << BIT_SHIFT_EF_ADDR;
-		rtw_write32(rtwdev, REG_EFUSE_CTRL, efuse_ctl & (~BIT_EF_FLAG));
-
-		cnt = 1000000;
-		do {
-			udelay(1);
-			efuse_ctl = rtw_read32(rtwdev, REG_EFUSE_CTRL);
-			if (--cnt == 0)
-				return -EBUSY;
-		} while (!(efuse_ctl & BIT_EF_FLAG));
-
-		*(map + addr) = (u8)(efuse_ctl & BIT_MASK_EF_DATA);
+	if (val == ~0u || again == ~0u || (u8)((val ^ again) >> byte * 8)) {
+		rtw_err(rtwdev, "fuse voltage register 0x%x reads 0x%x, then 0x%x: left alone\n",
+			reg, val, again);
+		return -EIO;
 	}
-
-	rtw_chip_efuse_grant_off(rtwdev);
+	if (val & on)
+		rtw_write8(rtwdev, reg + byte, (u8)((val & ~on) >> byte * 8));
 
 	return 0;
 }
 
-int rtw_read8_physical_efuse(struct rtw_dev *rtwdev, u16 addr, u8 *data)
+static int rtw_dump_physical_efuse_map(struct rtw_dev *rtwdev, u8 *map)
 {
-	u32 efuse_ctl;
+	u32 size = rtwdev->efuse.physical_size;
+	u32 efuse_ctl, other;
+	u32 addr;
+	u32 cnt, odd;
 	int ret;
 
-	rtw_write32_mask(rtwdev, REG_EFUSE_CTRL, 0x3ff00, addr);
-	rtw_write32_clr(rtwdev, REG_EFUSE_CTRL, BIT_EF_FLAG);
+	rtw_chip_efuse_grant_on(rtwdev);
 
-	ret = read_poll_timeout(rtw_read32, efuse_ctl, efuse_ctl & BIT_EF_FLAG,
-				1000, 100000, false, rtwdev, REG_EFUSE_CTRL);
-	if (ret) {
-		*data = EFUSE_READ_FAIL;
-		return ret;
+	/* disable 2.5V LDO */
+	ret = rtw_efuse_ldo25_off(rtwdev);
+	if (!ret)
+		ret = switch_efuse_bank(rtwdev);
+	if (!ret)
+		ret = rtw_efuse_ctl_other(rtwdev, &other);
+	if (ret)
+		goto out;
+
+	for (addr = 0; addr < size; addr++) {
+		rtw_efuse_ask(rtwdev, other, addr);
+
+		cnt = 1000000;
+		odd = 0;
+		do {
+			udelay(1);
+			efuse_ctl = rtw_read32(rtwdev, REG_EFUSE_CTRL);
+			if (--cnt == 0) {
+				ret = -EBUSY;
+				goto out;
+			}
+			if (efuse_ctl == ~0u && ++odd == 10) {	/* the card is gone */
+				ret = -EIO;
+				goto out;
+			}
+		} while (efuse_ctl == ~0u || !(efuse_ctl & BIT_EF_FLAG));
+
+		*(map + addr) = (u8)(efuse_ctl & BIT_MASK_EF_DATA);
 	}
 
-	*data = rtw_read8(rtwdev, REG_EFUSE_CTRL);
+out:	/* ANX: after a failure too */
+	rtw_chip_efuse_grant_off(rtwdev);
+
+	return ret;
+}
+
+int rtw_read8_physical_efuse(struct rtw_dev *rtwdev, u16 addr, u8 *data)
+{
+	u32 efuse_ctl, other;
+	int ret;
+
+	*data = EFUSE_READ_FAIL;
+
+	ret = rtw_efuse_ctl_other(rtwdev, &other);
+	if (ret)
+		return ret;
+
+	rtw_efuse_ask(rtwdev, other, addr);
+
+	ret = read_poll_timeout(rtw_read32, efuse_ctl,
+				efuse_ctl != ~0u && efuse_ctl & BIT_EF_FLAG,
+				1000, 100000, false, rtwdev, REG_EFUSE_CTRL);
+	if (ret)
+		return ret;
+
+	*data = (u8)(efuse_ctl & BIT_MASK_EF_DATA);
 
 	return 0;
 }

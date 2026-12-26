@@ -1,0 +1,7 @@
+rtw88: Firmware version 24.11.0, H2C version 12
+AnathemaWiFi: rtw8821c_fw.bin 24.11.0 up in 712 ms, MSI: 3 interrupts, 0 times work found by polling
+AnathemaWiFi: Realtek RTL8821CE Wi-Fi 5, rtw8821c_fw.bin 24.11.0: started
+AnathemaWiFi: scan: 4 networks, 2 of them on 5 GHz, strongest -40 dBm
+AnathemaWiFi: will join "Nachbar rtw88: Geheim" (WPA2-PSK, sysctl)
+rtw88: something about 52:54:00:88:21:ce here
+ath9k: no answer from the chip

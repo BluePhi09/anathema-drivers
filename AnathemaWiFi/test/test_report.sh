@@ -23,4 +23,9 @@ if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL
 # the sister card names another firmware file
 WIFI_REPORT_TEST=report-realtek-ae sh ../../wifi-report.sh "$o" >/dev/null || f=1
 has '10ec:8852 rev 01'; has 'card started, firmware 0.13.36.2'
+# Realtek's Wi-Fi 5 cards and Atheros's: the same code under other names
+WIFI_REPORT_TEST=report-realtek-wifi5 sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '10ec:c821 rev 01'; has 'realtek: Firmware version 24.11.0'; has 'card started, firmware 24.11.0, 712 ms'; has 'networks found: 4 in the last'
+has 'realtek: something about (address) here'; has 'atheros: no answer from the chip'
+if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f

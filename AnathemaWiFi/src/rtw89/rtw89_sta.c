@@ -288,7 +288,7 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 {
 	struct regulatory_request r = { { '0', '0' }, NL80211_REGDOM_SET_BY_CORE };
 	if (!rtw_firmware_scans(hw) || !(hw->ops->add_chanctx ? hw->ops->assign_vif_chanctx != NULL : hw->ops->config != NULL)) {
-		rtw_os_log("rtw89: this firmware can't scan by itself: too old for this driver\n");
+		rtw_os_log(RTW_LOG_NAME ": this firmware can't scan by itself: too old for this driver\n");
 		return -EOPNOTSUPP;
 	}
 	station_address(hw->wiphy->perm_addr);
@@ -651,7 +651,7 @@ static void settle(void)
 		S.wait.idle = 0;
 	} else if (++S.wait.idle >= SETTLE / 10) {
 		S.wait.idle = 0;
-		rtw_os_log("rtw89: %u sent frames were never reported done\n", rtw_take_back(S.hw));
+		rtw_os_log(RTW_LOG_NAME ": %u sent frames were never reported done\n", rtw_take_back(S.hw));
 	}
 }
 
@@ -669,13 +669,13 @@ static void look_after(void)
 	} else if (++S.look.still, rtw_tx_idle(S.hw)) {
 		if (++S.look.idle < 2)
 			return;
-		rtw_os_log("rtw89: %u sent frames were never reported done, the card goes on\n", rtw_take_back(S.hw));
+		rtw_os_log(RTW_LOG_NAME ": %u sent frames were never reported done, the card goes on\n", rtw_take_back(S.hw));
 	} else {
 		S.look.idle = 0;
 		if (S.look.still == STUCK) {
 			card_drop();
 		} else if (S.look.still == STUCK + 3) {
-			rtw_os_log("rtw89: the card keeps %u frames and sends nothing\n", S.in_flight);
+			rtw_os_log(RTW_LOG_NAME ": the card keeps %u frames and sends nothing\n", S.in_flight);
 			ieee80211_restart_hw(S.hw);
 		}
 	}
@@ -1853,7 +1853,7 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 	if (!S.dead)
 		S.hw->ops->set_key(S.hw, DISABLE_KEY, S.vif, pairwise ? S.sta : NULL, old);
 	if (!card_done(since) && !S.dead)
-		rtw_os_log("rtw89: no answer to the removal of a key\n");
+		rtw_os_log(RTW_LOG_NAME ": no answer to the removal of a key\n");
 	rtw_os_sleep_us(2000);				/* (a frame may be a little behind that answer) */
 	rtw_lnx_receive_all();
 	for (int t = 0; t < NTIDS && pairwise; t++) {
@@ -2192,7 +2192,7 @@ void rtw_sta_poll(void)
 	if (S.registered && !S.dead && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
 	if (S.started && !S.dead && rtw_firmware_silent(S.hw)) {
-		rtw_os_log("rtw89: the firmware has stopped answering\n");
+		rtw_os_log(RTW_LOG_NAME ": the firmware has stopped answering\n");
 		ieee80211_restart_hw(S.hw);
 	}
 	if (S.started && !S.dead)
@@ -2318,7 +2318,7 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 		*slot = k;					/* (frames under it may come at once) */
 	/* nothing is sent before the card has it. A firmware that never says so is taken at its silence */
 	if (!ret && pairwise && !card_done(since)) {
-		rtw_os_log("rtw89: no answer to a new key\n");
+		rtw_os_log(RTW_LOG_NAME ": no answer to a new key\n");
 		if (rtw_address_speaks() || S.dead)
 			ret = -ETIMEDOUT;
 	}

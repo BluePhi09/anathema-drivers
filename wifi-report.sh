@@ -9,20 +9,21 @@ out=${1:-$(cd "$(dirname "$0")" && pwd)/wifi-report.txt}; t=${WIFI_REPORT_TEST:-
 [ -n "$t" ] || [ "$(id -u)" = 0 ] || { echo "wifi-report: start it with sudo"; exit 1; }
 klog() { if [ -n "$t" ]; then cat "$t/log"; else   # the system log goes back further, but is not written on every system: whichever has more of our lines
     since=$(sysctl -n kern.boottime | sed 's/.*[{] sec = \([0-9]*\),.*/\1/')
-    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "AnathemaWiFi: " OR eventMessage CONTAINS "rtw89: ")' 2>/dev/null | grep -E 'AnathemaWiFi: |rtw89: ')
-    b=$(dmesg 2>/dev/null | grep -E 'AnathemaWiFi: |rtw89: ')
+    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "AnathemaWiFi: " OR eventMessage CONTAINS "rtw89: " OR eventMessage CONTAINS "rtw88: " OR eventMessage CONTAINS "ath9k: ")' 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath9k: ')
+    b=$(dmesg 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath9k: ')
     if [ "$(echo "$a" | wc -l)" -gt "$(echo "$b" | wc -l)" ]; then echo "$a"; else echo "$b"; fi
 fi; }
 pci() { if [ -n "$t" ]; then cat "$t/pci"; else ioreg -r -c IOPCIDevice -d 1 -l -w0; fi; }
 airport() { if [ -n "$t" ]; then cat "$t/airport"; else system_profiler SPAirPortDataType 2>/dev/null; fi; }
 # our lines as fields; whatever is not recognised is only counted
 facts() { awk '
-/rtw89: / && !/AnathemaWiFi: / { sub(/^.*rtw89: /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
-	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); gsub(/[^ -~]/, ""); say("realtek: " substr($0, 1, 170)); next }
+/(rtw8[89]|ath9k): / && !/AnathemaWiFi: / { card = /ath9k: / ? "atheros: " : "realtek: "; sub(/^.*(rtw8[89]|ath9k): /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
+	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); gsub(/[^ -~]/, ""); say(card substr($0, 1, 170)); next }
 { if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
 /^rtw8852(c_fw-2|a_fw-1) [0-9. ]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
 /^scan: [0-9]+ networks, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm$/ { scans++; last = $2 + 0; if (last > most) most = last; strong = " (" $4 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
 /^scan: no network$/ { scans++; last = 0; strong = ""; next }
+/^rtw8[0-9a-z]+_fw[.]bin [0-9.]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
 /^link up \((open network|WPA2-PSK, CCMP keys in the card)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^join: network not found$/ { say("join failed: the network was not found"); next }
 /^(deauthenticated|disassociated), reason [0-9]+$/ { say("sent away by the access point, reason " $NF); next }
