@@ -239,6 +239,53 @@ static void rests(const Touchpad &t, bool scans, unsigned look) {
     c.reset(); assert(!s.down && !c.track.down());
 }
 
+// a descriptor with one finger a report whose x and y have these limits, and sizes in 10^exponent of the unit
+static size_t limits(uint8_t *d, int32_t from, int32_t to, int32_t low, int32_t high, uint8_t exponent, uint8_t unit) {
+    size_t n = 0;
+    auto add = [&](std::initializer_list<int> l) { for (int v : l) d[n++] = (uint8_t)v; };
+    auto four = [&](int tag, int32_t v) { add({tag, v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24 & 255}); };
+    add({5, 0x0d, 9, 5, 0xa1, 1, 0x85, 1, 9, 0x22, 0xa1, 2, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 9, 0x42, 9, 0x47, 0x81, 2, 0x75, 6, 0x95, 1, 9, 0x51, 0x81, 2, 5, 1});
+    four(0x17, from); four(0x27, to); four(0x37, low); four(0x47, high);
+    add({0x55, exponent, 0x65, unit, 0x75, 16, 9, 0x30, 0x81, 2, 9, 0x31, 0x81, 2, 0xc0, 5, 0x0d, 0x15, 0, 0x26, 0xff, 0x7f, 9, 0x56, 0x81, 2});
+    add({0x75, 8, 9, 0x54, 0x81, 2, 5, 9, 9, 1, 0x75, 1, 0x81, 2, 0x75, 7, 0x81, 3, 0xc0, 5, 0x0d, 9, 0x0e, 0xa1, 1, 0x85, 4, 9, 0x52, 0x75, 8, 0x95, 1, 0xb1, 2, 0xc0});
+    return n;
+}
+static void odd() {
+    uint8_t d[256];
+    Touchpad t;
+    AppleTrackpad m;
+    // sizes and ranges as large as 32 bits allow: no overflow, a usual size
+    assert(touchpad_parse(d, limits(d, 0, 1000, INT32_MIN, INT32_MAX, 7, 0x13), &t) && t.width == 10500 && t.height == 10500);
+    assert(!touchpad_parse(d, limits(d, INT32_MIN, INT32_MAX, 0, 0, 0, 0), &t) && !touchpad_parse(d, limits(d, -1, INT32_MAX, 0, 0, 0, 0), &t));
+    assert(touchpad_parse(d, limits(d, INT32_MIN, -1, 0, 0, 0, 0), &t) && t.width == 10500 && t.height == 10500);
+    m.pad = t;
+    assert(m.unitsX(INT32_MIN) < m.unitsX(-(1 << 30)) && m.unitsX(-(1 << 30)) < m.unitsX(INT32_MAX));
+    {   // x of one step, y of 2^31: a strip without end
+        uint8_t e[256];
+        const size_t n = limits(e, 0, 1, 0, 0, 0, 0);
+        uint8_t *y = (uint8_t *)memmem(e, n, "\x09\x31\x81\x02", 4);
+        memmove(y + 5, y, (size_t)(e + n - y));
+        memcpy(y, "\x27\xff\xff\xff\x7f", 5);
+        assert(touchpad_parse(e, n + 5, &t) && t.maxX == 1 && t.maxY == INT32_MAX && t.height == 100000);
+    }
+    // coordinates with a sign
+    assert(touchpad_parse(d, limits(d, -1000, 1000, 0, 1000, 14, 0x11), &t) && t.width == 10000 && t.bytes == 10);
+    const uint8_t p[] = {1, 3, 0x9c, 0xff, 50, 0, 0, 0, 1, 0};
+    TouchAssembler a;
+    assert(a.take(t, p, sizeof(p), 0) && a.frame.finger[0].x == -100 && a.frame.finger[0].y == 50);
+}
+// a pad that is silent at rest, one finger still beside another that moves (then a palm): both rest for seconds, and stay
+static void besides(const Touchpad &t) {
+    for (int palm = 0; palm < 2; palm++) {
+        Chain c(t);
+        unsigned ms = 1000;
+        for (int i = 0; i < 300; i++) c.take(frameOf({{0, 1000, 900}, {1, 1500 + 4 * i, 900, true, !palm}}, ms += 8));
+        const unsigned down = c.s.down;
+        for (int i = 0; i < 20; i++) c.nothing(ms += 250);
+        assert(down && c.s.down == down && !c.s.stops);
+    }
+}
+
 int main() {
     uint8_t d[1024], p[20], out[80];
     const size_t n = bytes(kCirque, d);
@@ -268,6 +315,8 @@ int main() {
         c[at + 7] = 9;                                      // the count is in report 9, the fingers are in report 1
         assert(!touchpad_parse(c, n + 4, &u));
     }
+    odd();
+    besides(t);
     clocks(t);
     places(t);
     for (unsigned look : {2u, 8u, 250u}) { rests(t, true, look); rests(t, false, look); }

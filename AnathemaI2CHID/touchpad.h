@@ -14,6 +14,12 @@ static inline uint32_t touch_get(const uint8_t *p, size_t n, TouchField f) {
     }
     return v;
 }
+/* as the limits in the descriptor say: with a minimum below 0 the field has a sign */
+static inline int32_t touch_place(const uint8_t *p, size_t n, TouchField f, int32_t min) {
+    uint32_t v = touch_get(p, n, f);
+    if (min < 0 && f.size < 32 && v >> (f.size - 1) & 1) v |= ~0u << f.size;
+    return (int32_t)v;
+}
 static inline void touch_put(uint8_t *p, size_t n, TouchField f, uint32_t v) {
     for (unsigned i = 0; i < f.size && i < 32; i++) {
         const unsigned bit = f.bit + i;
@@ -49,7 +55,7 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
     auto length = [&]() -> uint32_t {
         int64_t v = ((int64_t)g.pmax - g.pmin) * ((g.unit & 0xff) == 0x11 ? 1000 : (g.unit & 0xff) == 0x13 ? 2540 : 0);
         for (int e = g.exponent; e < 0; e++) v /= 10;
-        for (int e = g.exponent; e > 0; e--) v *= 10;
+        for (int e = g.exponent; e > 0 && v < 100000; e--) v *= 10;
         return v > 0 && v < 100000 ? (uint32_t)v : 0;
     };
     for (size_t i = 0; i < n;) {
@@ -96,7 +102,7 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
             uint16_t *at = &bits[feature][g.id];
             if (!*at && g.id) *at = 8;
             if (g.size > 32 || g.count > 65535 || *at + g.size * g.count > 65535) return 0;
-            for (uint32_t k = 0; k < g.count && !(v & 1); k++) {        /* bit 0: padding */
+            for (uint32_t k = 0; k < g.count && g.size && !(v & 1); k++) {      /* bit 0: padding */
                 const uint32_t u = range ? umin + k <= umax ? umin + k : umax : usages ? usage[k < usages ? k : usages - 1] : 0;
                 const TouchField f = {(uint16_t)(*at + k * g.size), (uint8_t)g.size};
                 if (feature && application == 0x0d000e) {
@@ -125,6 +131,8 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
     for (Touchpad::Setting &o : t->setting) o.bytes = (uint16_t)((bits[1][o.report] + 7) / 8);
     t->bytes = (uint16_t)((bits[0][t->report] + 7) / 8);
     if (!t->report || !t->slots || !t->setting[0].field.size || t->maxX <= t->minX || t->maxY <= t->minY) return 0;
+    /* a range past 31 bits overflows whoever takes a difference of two places: such a pad stays a mouse */
+    if ((int64_t)t->maxX - t->minX > INT32_MAX || (int64_t)t->maxY - t->minY > INT32_MAX) return 0;
     /* the assembler reads one report: what is in another is not there */
     if (scanIn != t->report) t->scan = {};
     if (buttonIn != t->report) t->button = {};
@@ -136,7 +144,8 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
         if (!t->slot[k].tip.size || !t->slot[k].id.size || !t->slot[k].x.size || !t->slot[k].y.size) return 0;
     if (!t->width || !t->height) {                          /* it does not say: a usual size */
         t->width = 10500;
-        t->height = (uint32_t)((uint64_t)t->width * (uint32_t)(t->maxY - t->minY) / (uint32_t)(t->maxX - t->minX));
+        const uint64_t high = (uint64_t)t->width * ((uint32_t)t->maxY - (uint32_t)t->minY) / ((uint32_t)t->maxX - (uint32_t)t->minX);
+        t->height = high < 1 ? 1 : high < 100000 ? (uint32_t)high : 100000;
     }
     return 1;
 }
@@ -192,8 +201,8 @@ struct TouchAssembler {
             f.id = touch_get(p, n, o.id);
             f.tip = touch_get(p, n, o.tip);
             f.palm = o.confidence.size && !touch_get(p, n, o.confidence);
-            f.x = (int32_t)touch_get(p, n, o.x);
-            f.y = (int32_t)touch_get(p, n, o.y);
+            f.x = touch_place(p, n, o.x, t.minX);
+            f.y = touch_place(p, n, o.y, t.minY);
         }
         return !missing;
     }

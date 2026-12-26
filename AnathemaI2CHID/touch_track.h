@@ -71,7 +71,7 @@ struct TouchTrack {
                 cur |= (uint16_t)(1u << k);
                 place[k] = {f.id, f.x, f.y};
             }
-        watchRest(in.clock, gap, cur);
+        watchRest(in.clock, gap, in.count == 1 ? cur : 0);
         for (unsigned k = 0; k < kPlaces; k++)
             if (cur >> k & 1) out.finger[out.count++] = {k, true, false, place[k].x, place[k].y};
         out.button = in.button;
@@ -164,7 +164,8 @@ private:
         }
         return known || in.count;           // only lifts: the end of what was there
     }
-    // a finger that rests while the reports go on: this pad's silence is no rest
+    // One finger, alone, that rests while the reports go on: this pad's silence is no rest. Beside another that moves, or a
+    // palm, it proves nothing (cur is 0 then)
     void watchRest(uint32_t clock, uint32_t gap, uint16_t cur) {
         unsigned k = 0;
         while (k < kPlaces && !(cur >> k & 1)) k++;
