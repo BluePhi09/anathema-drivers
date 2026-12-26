@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaDriveGuard</key>
@@ -30,11 +30,6 @@
 			<string>AnathemaDriveGuard</string>
 			<key>IOProviderClass</key>
 			<string>IOMedia</string>
-			<key>IOPropertyMatch</key>
-			<dict>
-				<key>Whole</key>
-				<true/>
-			</dict>
 		</dict>
 		<key>AnathemaDriveGuardRoot</key>
 		<dict>
