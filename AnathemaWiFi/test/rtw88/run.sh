@@ -17,9 +17,15 @@ N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/
 	echo "test_card $N -c test/rtw88/test_card.c"
 } | xargs -P "${J:-4}" -L 1 sh -c 'o=$O/$0.o; for s; do :; done; [ "$o" -nt "$s" ] && [ "$0" != test_card ] || nice -n 39 clang $F "$@" -o "$o"'
 nice -n 39 clang -fsanitize=address,undefined "$O"/*.o -lpthread -Wl,--wrap=ieee80211_stop_queue -o "$O/test_card"
+mkdir -p "$O/odd"; nice -n 39 clang $F $N -c test/rtw88/test_odd.c -o "$O/odd/test_odd.o"; objs=(); for f in "$O"/*.o; do [ "$f" = "$O/test_card.o" ] || objs+=("$f"); done
+export OL="-lpthread -Wl,--wrap=ieee80211_stop_queue -Wl,--wrap=r88_rtw_os_alloc"
+nice -n 39 clang -fsanitize=address,undefined "${objs[@]}" "$O/odd/test_odd.o" $OL -o "$O/test_odd"
 bash test/rtw88/efuse.sh			# the card's fuses are only ever read; needs no firmware
 [ -n "${RTW88_FW:-}" ] || { echo "rtw88: NOT TESTED, only compiled: RTW88_FW=directory with rtw8821c_fw.bin and its like is missing" >&2; exit 2; }
 r=0; if grep -aq 'rtw89: ' "$O/test_card"; then echo "FAIL a line of the shared code calls this card rtw89"; r=1; else echo "ok   the shared code's lines say rtw88"; fi
 for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do CHIP=$c ASAN_OPTIONS=detect_leaks=0 "$O/test_card" || r=1; done
+# a card that says odd things, refuses memory or never gets ready: nothing hangs, floods the log or stays broken after off and on. The quick
+# parts; ODD="messages frames indexes registers scan fuses frozen slow lost memory" for all of them (some take minutes)
+for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do for p in ${ODD:-messages frames indexes scan slow lost}; do CHIP=$c ODD=$p ASAN_OPTIONS=detect_leaks=0 "$O/test_odd" || r=1; done; done
 [ $r != 0 ] || [ -n "${NO_MUTANTS:-}" ] || bash test/rtw88/mutants.sh || r=1
 exit $r

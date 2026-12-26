@@ -5,6 +5,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "../../src/rtw88/linux/efuse.c"
+bool rtw88_may_say(void) { return false; }
 int printf(const char *, ...);
 int puts(const char *);
 
