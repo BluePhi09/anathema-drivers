@@ -1,7 +1,9 @@
 // AnathemaPlatform: what a PC laptop keeps behind ACPI.
 //   AnathemaEC        PNP0C09  serves the embedded controller's address space to the firmware's AML
-//   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar
-//   AnathemaLid       PNP0C0D  reports the lid switch to the root domain, which may sleep the machine (boot-arg anlid_sleep=0: it does not)
+//   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar, and an
+//                              AnathemaBatteryEmpty when it is time to shut down (launchd starts what does it)
+//   AnathemaLid       PNP0C0D  turns the display off while the lid is closed. It does not sleep the PC, which may not
+//                              wake again, unless boot-arg anlid_sleep=1 leaves the lid to the root domain
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
@@ -26,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
 #include "ec_query.h"
+#include "laptop_policy.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -105,6 +108,13 @@ protected:
     virtual void poll() = 0;
     virtual void ready() {}         // once, before the first poll: every device of the namespace exists by now
     void again() { if (timer) timer->setTimeoutMS(1); }
+    void atLeastEvery(UInt32 ms) { if (!period || period > ms) period = ms; }
+    static uint64_t uptime() {
+        clock_sec_t seconds;
+        clock_nsec_t rest;
+        clock_get_system_nanotime(&seconds, &rest);
+        return seconds;
+    }
     // `polling`: how often, in ms, where notifications are missing (an embedded controller, or no ACPI events)
     // and `anyway` what any machine does (0: nothing)
     bool run(UInt32 first, UInt32 polling, UInt32 anyway) {
@@ -333,8 +343,40 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
+// There while the battery is empty: launchd starts net.summyt.anathema.battery-empty on it, which warns and shuts down.
+class AnathemaBatteryEmpty : public IOService {
+    OSDeclareDefaultStructors(AnathemaBatteryEmpty)
+};
+OSDefineMetaClassAndStructors(AnathemaBatteryEmpty, IOService)
+
 class AnathemaBattery : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaBattery)
+    enum { kSlots = 8 };
+    static SInt32 charges[kSlots], slots;       // percent + 1 of every battery, 0: none or not read
+    int slot;
+    EmptyPolicy policy;
+    AnathemaBatteryEmpty *notice;
+
+    void charge(int percent) { if (slot < kSlots) charges[slot] = percent + 1; }
+    int otherCharge() {
+        int most = 0;
+        for (int i = 0; i < kSlots; i++) if (i != slot && charges[i] > most) most = charges[i];
+        return most - 1;
+    }
+    void empty(bool is) {
+        if (is && !notice) {
+            notice = OSTypeAlloc(AnathemaBatteryEmpty);
+            if (notice && notice->init() && notice->attach(this)) {
+                notice->start(this);
+                notice->registerService();
+                IOLog("AnathemaBattery: empty, time to shut down\n");
+            } else OSSafeReleaseNULL(notice);
+        } else if (!is && notice) {
+            notice->terminate();
+            OSSafeReleaseNULL(notice);
+            IOLog("AnathemaBattery: no longer empty\n");
+        }
+    }
     IOACPIPlatformDevice *device, *adapter;
     AppleSmartBattery *source;
     BatteryInfo info;
@@ -360,6 +402,9 @@ class AnathemaBattery : public AnathemaPolled {
                 IOLog("AnathemaBattery: removed\n");
             }
             haveInfo = logged = false;
+            policy.unknown();
+            charge(-1);
+            empty(false);
             return;
         }
         if (!haveInfo || newInfo) {
@@ -392,6 +437,9 @@ class AnathemaBattery : public AnathemaPolled {
         } else {
             source->publish(info, s, online);
         }
+        charge((int)s.percent);
+        if (s.discharging && s.percent <= 10) atLeastEvery(10000);
+        empty(policy.step(s.discharging, online, s.critical, (int)s.percent, s.voltage_mv, otherCharge(), uptime()));
         if (!logged) {
             logged = true;
             IOLog("AnathemaBattery: %u%%, %u/%u mAh, %s\n", s.percent, s.current_mah, info.full_mah,
@@ -403,6 +451,8 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
+        policy = EmptyPolicy();
+        slot = OSIncrementAtomic(&slots);
         registerService();
         return run(1000, 10000, 60000);
     }
@@ -413,6 +463,7 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaBattery, AnathemaPolled)
+SInt32 AnathemaBattery::charges[kSlots], AnathemaBattery::slots;
 
 // ---------------------------------------------------------------- lid
 
@@ -422,11 +473,59 @@ class AnathemaLid : public AnathemaPolled {
     IOACPIPlatformDevice *device;
     int closed;
     bool maySleep, woke, asleep;
+    LidPolicy policy;
+
+    static int displays() {
+        OSDictionary *match = serviceMatching("IODisplay");
+        OSIterator *it = match ? getMatchingServices(match) : nullptr;
+        int n = 0;
+        while (it && it->getNextObject()) n++;
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(match);
+        return n;
+    }
+    // What the display idle timer does, now: every display goes dark, loginwindow locks if the user's settings say so.
+    // Until it lights again, by a key or by us.
+    void darken(LidAction what) {
+        IOService *wrangler = nullptr;
+        if (OSDictionary *match = serviceMatching("IODisplayWrangler")) {
+            wrangler = copyMatchingService(match);
+            match->release();
+        }
+        OSDictionary *request = wrangler ? OSDictionary::withCapacity(1) : nullptr;
+        // a number: for so many ms nothing lights it, since a lid touches keys and pad when it closes. 15 s is the most
+        // IOGraphics grants. false: light, and forget the rest of them.
+        OSNumber *hold = OSNumber::withNumber(15000, 32);
+        if (request && hold) {
+            request->setObject("IORequestIdle", what == kLidDark ? (OSObject *)hold : kOSBooleanFalse);
+            IOReturn r = wrangler->setProperties(request);
+            IOLog("AnathemaLid: display %s, 0x%x\n", what == kLidDark ? "off" : "on", r);
+        }
+        OSSafeReleaseNULL(hold);
+        OSSafeReleaseNULL(request);
+        OSSafeReleaseNULL(wrangler);
+    }
+    static bool lit() {
+        bool on = false;
+        if (OSDictionary *match = serviceMatching("IODisplayWrangler")) {
+            if (IOService *wrangler = copyMatchingService(match)) {
+                on = wrangler->getPowerState() > 1;     // IODisplayWrangler.cpp: 0 and 1 are dark
+                wrangler->release();
+            }
+            match->release();
+        }
+        return on;
+    }
 
     void poll() override {
         uint64_t open = 1;
         if (!integer(device, "_LID", &open)) return;
         int now = open == 0;
+        if (!maySleep) {
+            bool look = now && policy.closed >= 0;       // nothing to look up while the lid is open, 1 s after 1 s
+            LidAction what = policy.step(now, look && lit(), look && displays() > 1, uptime());
+            if (what != kLidNothing) darken(what);
+        }
         bool opened = closed == 1 && !now, said = !woke && now == closed;
         woke = false;
         if (said) return;
@@ -455,9 +554,11 @@ public:
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
         closed = -1;
-        // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
-        // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
-        uint32_t on = 1;
+        policy = LidPolicy();
+        // With boot-arg anlid_sleep=1 the root domain hears of the lid and a closed one sleeps the machine as on a Mac
+        // (where there is no S3, macOS only turns the display off until the lid opens). Not by default: whether a PC wakes
+        // is up to its firmware, and unsaved work is lost on one that does not.
+        uint32_t on = 0;
         PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
         maySleep = on;
         static IOPMPowerState states[2] = {
