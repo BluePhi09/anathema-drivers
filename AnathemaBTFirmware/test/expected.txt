@@ -1,0 +1,186 @@
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x410 cnvi_bt=0x173700 sbe=0 file=ibt-0040-0041.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x410 cnvi_bt=0x173700 sbe=1 file=ibt-0040-0041.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x201 cnvi_bt=0x173700 sbe=0 file=ibt-0040-1020.sfi RESULT running 0ae99685a0edf195 3092 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x201 cnvi_bt=0x173700 sbe=1 file=ibt-0040-1020.sfi RESULT running 7105f1405eaaf90f 3090 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x501 cnvi_bt=0x173700 sbe=0 file=ibt-0040-1050.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x501 cnvi_bt=0x173700 sbe=1 file=ibt-0040-1050.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x1000202 cnvi_bt=0x173700 sbe=0 file=ibt-0040-2120.sfi RESULT running 0ae99685a0edf195 3092 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x1000202 cnvi_bt=0x173700 sbe=1 file=ibt-0040-2120.sfi RESULT running 7105f1405eaaf90f 3090 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=0 file=ibt-0040-4150.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x400 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=1 file=ibt-0040-4150.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x410 cnvr_top=0x410 cnvi_bt=0x173700 sbe=0 file=ibt-0041-0041.sfi RESULT running 0b22b192025ba2b6 2885 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x410 cnvr_top=0x410 cnvi_bt=0x173700 sbe=1 file=ibt-0041-0041.sfi RESULT running 3ca79c5ded7f7c57 2883 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x410 cnvi_bt=0x173700 sbe=0 file=ibt-0093-0041.sfi RESULT running 8bf7d45d8e3c982f 3551 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x410 cnvi_bt=0x173700 sbe=1 file=ibt-0093-0041.sfi RESULT running 4f90f787c0b97837 3549 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x2000910 cnvi_bt=0x173700 sbe=0 file=ibt-0093-0291.sfi RESULT running 1f677fa1450be3dd 3988 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x2000910 cnvi_bt=0x173700 sbe=1 file=ibt-0093-0291.sfi RESULT running 57dddf17f758acb2 3986 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x501 cnvi_bt=0x173700 sbe=0 file=ibt-0093-1050.sfi RESULT running 8bf7d45d8e3c982f 3551 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x501 cnvi_bt=0x173700 sbe=1 file=ibt-0093-1050.sfi RESULT running 4f90f787c0b97837 3549 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=0 file=ibt-0093-4150.sfi RESULT running 8bf7d45d8e3c982f 3551 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x930 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=1 file=ibt-0093-4150.sfi RESULT running 4f90f787c0b97837 3549 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x410 cnvi_bt=0x173700 sbe=0 file=ibt-0180-0041.sfi RESULT running b96997acdfba5249 3340 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x410 cnvi_bt=0x173700 sbe=1 file=ibt-0180-0041.sfi RESULT running a2a0411b45d9685b 3338 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x501 cnvi_bt=0x173700 sbe=0 file=ibt-0180-1050.sfi RESULT running b96997acdfba5249 3340 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x501 cnvi_bt=0x173700 sbe=1 file=ibt-0180-1050.sfi RESULT running a2a0411b45d9685b 3338 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=0 file=ibt-0180-4150.sfi RESULT running b96997acdfba5249 3340 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x1000800 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=1 file=ibt-0180-4150.sfi RESULT running a2a0411b45d9685b 3338 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x2000910 cnvr_top=0x2000910 cnvi_bt=0x173700 sbe=0 file=ibt-0291-0291.sfi RESULT running 4ad709500eca6c8b 3960 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x2000910 cnvr_top=0x2000910 cnvi_bt=0x173700 sbe=1 file=ibt-0291-0291.sfi RESULT running 44cba0c96f2cf589 3958 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x410 cnvi_bt=0x173700 sbe=0 file=ibt-1040-0041.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x410 cnvi_bt=0x173700 sbe=1 file=ibt-1040-0041.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x201 cnvi_bt=0x173700 sbe=0 file=ibt-1040-1020.sfi RESULT running 0ae99685a0edf195 3092 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x201 cnvi_bt=0x173700 sbe=1 file=ibt-1040-1020.sfi RESULT running 7105f1405eaaf90f 3090 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x501 cnvi_bt=0x173700 sbe=0 file=ibt-1040-1050.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x501 cnvi_bt=0x173700 sbe=1 file=ibt-1040-1050.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x1000202 cnvi_bt=0x173700 sbe=0 file=ibt-1040-2120.sfi RESULT running 0ae99685a0edf195 3092 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x1000202 cnvi_bt=0x173700 sbe=1 file=ibt-1040-2120.sfi RESULT running 7105f1405eaaf90f 3090 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=0 file=ibt-1040-4150.sfi RESULT running 1e1de8459e9aa430 2916 resets=1 ok
+intel kind=tlv vid=0x8087 pid=0x0032 cnvi_top=0x401 cnvr_top=0x1000504 cnvi_bt=0x173700 sbe=1 file=ibt-1040-4150.sfi RESULT running 29a0218fbd1ce82b 2914 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0a2b version=00370b01060100000000 revid=5 file=ibt-11-5.sfi RESULT running 5a40ed47e12b13c0 2379 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0a2b version=00370c01060100000000 revid=16 file=ibt-12-16.sfi RESULT running 31858d961180687c 2366 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371100060100000000 file=ibt-17-0-1.sfi RESULT running 0c7108ad4df130b6 2532 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371110060100000000 file=ibt-17-16-1.sfi RESULT running f753d304ffff3532 2733 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371200060100000000 file=ibt-18-0-1.sfi RESULT running 0c7108ad4df130b6 2532 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371210060100000000 file=ibt-18-16-1.sfi RESULT running f753d304ffff3532 2733 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371300060000000000 file=ibt-19-0-0.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371300060100000000 file=ibt-19-0-1.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371300060300000000 file=ibt-19-0-3.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371300060400000000 file=ibt-19-0-4.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371310060400000000 file=ibt-19-16-4.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=003713f0060100000000 file=ibt-19-240-1.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=003713f0060400000000 file=ibt-19-240-4.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371320060000000000 file=ibt-19-32-0.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371320060100000000 file=ibt-19-32-1.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371320060400000000 file=ibt-19-32-4.sfi RESULT running 500323418264e8b9 3242 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371400060300000000 file=ibt-20-0-3.sfi RESULT running 8fd05ce89d1ba2b2 3241 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371401060300000000 file=ibt-20-1-3.sfi RESULT running 8fd05ce89d1ba2b2 3241 resets=1 ok
+intel kind=8260 vid=0x8087 pid=0x0026 version=00371401060400000000 file=ibt-20-1-4.sfi RESULT running 31aa2080655a823b 3234 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x07dc version=003707100100012d0d00 file=ibt-hw-37.7.10-fw-1.0.1.2d.d.bseq RESULT running 2107498b157eb639 98 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x07dc version=00370710010002030d00 file=ibt-hw-37.7.10-fw-1.0.2.3.d.bseq RESULT running 8f0146c665955d12 114 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x07dc version=003707100180012d0d00 file=ibt-hw-37.7.10-fw-1.80.1.2d.d.bseq RESULT running d97a7a78be53e27e 102 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x07dc version=00370710018002030d00 file=ibt-hw-37.7.10-fw-1.80.2.3.d.bseq RESULT running 37ec698da47e78f8 112 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x0a2a version=00370709090909090900 file=ibt-hw-37.7.bseq RESULT not-running 65b4eaf7bc2e395a 6 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x0a2a version=00370810011002270d00 file=ibt-hw-37.8.10-fw-1.10.2.27.d.bseq RESULT running ba5bf94e85063b4f 133 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x0a2a version=00370810011003110e00 file=ibt-hw-37.8.10-fw-1.10.3.11.e.bseq RESULT running 7a2a9b38953623e8 164 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x0a2a version=00370810225019140f00 file=ibt-hw-37.8.10-fw-22.50.19.14.f.bseq RESULT running 3b3e541c75ba9a90 194 resets=1 ok
+intel kind=7260 vid=0x8087 pid=0x0a2a version=00370809090909090900 file=ibt-hw-37.8.bseq RESULT not-running b87e9b366842795a 6 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=0 RESULT running 7e968ca486bc751e 90 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=1 RESULT running 605a713849b13cb8 90 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xb hci_ver=0x6 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=0 RESULT running 64c2f463460f28b7 17 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=1 RESULT running 2d8fcd120eeca922 57 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=2 RESULT running 043b7438891d8117 133 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8723 hci_rev=0xd hci_ver=0x8 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=0 RESULT running 7d6899d1af64604b 79 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=1 RESULT running 354e9f21fc1c7291 70 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xa hci_ver=0x6 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=0 RESULT running 58bdbd144ba4907a 78 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=1 RESULT running cd17e25ebe5c875b 139 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8821 hci_rev=0xc hci_ver=0x8 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=0 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=1 RESULT running 4e32bb42298d6096 81 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=2 RESULT running ddd57220e68aa23f 89 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=3 RESULT running 4392ceb8c905f85a 90 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xa hci_ver=0x6 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=0 RESULT running c1d271e66931a4b5 56 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=1 RESULT running 70f817b5c3e831fa 120 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8761 hci_rev=0xb hci_ver=0xa rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=0 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=1 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x1200 hci_rev=0xb hci_ver=0x6 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=0 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=1 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=3 RESULT running b105cb8aebc2adc5 148 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xc hci_ver=0xa rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=0 RESULT running 56288e832b8e6d91 65 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=1 RESULT running 8f93337042435612 58 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=2 RESULT running 1b9db4c96c323d9c 81 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8822 hci_rev=0xb hci_ver=0x7 rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=0 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=1 RESULT running 217cc770ad52dd47 252 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xa hci_ver=0xb rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=0 RESULT running c3903c9c9fcee1a1 267 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=1 RESULT running 133c3db86cbe3043 249 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xb hci_ver=0xb rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=0 RESULT running 5a2b26efcf1cbd85 163 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=1 RESULT running b1fa8b1225276151 286 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0xc hci_ver=0xc rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=0 RESULT running e53674f91d0f572e 198 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=1 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8851 hci_rev=0xb hci_ver=0xc rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=0 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=1 RESULT running ef999a2542a5e80b 283 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8922 hci_rev=0xa hci_ver=0xc rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=0 RESULT running dd63f492035b33f8 509 resets=1 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=1 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=2 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=3 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=4 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=5 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=6 RESULT not-running 0000000000000000 0 resets=0 ok
+rtl kind=rtl vid=0x0bda pid=0x8771 lmp=0x8852 hci_rev=0x87 hci_ver=0xc rom=7 RESULT not-running 0000000000000000 0 resets=0 ok
