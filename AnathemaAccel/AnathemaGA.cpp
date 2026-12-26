@@ -685,8 +685,8 @@ static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uin
 	IOReturn r = anaPipeClientRefused((uint32_t)type, pipesOffered((AnathemaGA *)self))
 	                 ? kIOReturnUnsupported
 	                 : ((ga_nuc_fn)gaVT.family[2 + 239])(self, (task_t)task, (void *)sec, (UInt32)type, (IOUserClient **)handler);
-	static int calls;
-	if (calls++ < 40 || r)
+	static uint32_t calls;
+	if (anaLogNow(calls++))
 		IOLog("anathema-ga: newUserClient(type %lu) -> 0x%x %s\n", type, r,
 		      (!r && handler && *(IOUserClient **)handler) ? (*(IOUserClient **)handler)->getMetaClass()->getClassName() : "");
 	// opens per type and outcome, for the display-path checks (spec 03, step 5): "type N" = opened, "type N
@@ -1287,9 +1287,8 @@ static bool dp_flip(DPState &p, void *sfc, IOMemoryDescriptor *md, uint32_t off,
 	}
 	if (!fits) return false;
 	IOReturn r = p.ops->show(fb, &f);
-	static int logged;
-	if (logged < 8 || (r == kIOReturnSuccess) != (gFlips > 0)) {
-		logged++;
+	static uint32_t logged;
+	if ((logged < 8 || (r == kIOReturnSuccess) != (gFlips > 0)) && anaLogNow(logged++)) {
 		IOLog("anathema-dp: surface %u: %s (pages %s the host-visible region) -> 0x%x\n", f.sid,
 		      r == kIOReturnSuccess ? ((p.ops->flags & kAnaScanoutShowCopies) ? "handed to the framebuffer" : "scanned out in place")
 		                            : "copied", f.pa ? "in" : "not in", r);
@@ -1403,8 +1402,8 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 	const bool ten = fmt == 'l10r' || fmt == 'w30r';
 	const bool ok = sc->depthBytes == 4 && spp >= 4 && (ten || fmt == 'BGRA' || fmt == 0 || spp == 4);
 	if (!ok) {
-		static uint32_t lastBad;
-		if (fmt != lastBad) {
+		static uint32_t lastBad, changes;
+		if (fmt != lastBad && anaLogNow(changes++)) {
 			lastBad = fmt;
 			IOLog("anathema-dp: surface format %08x (%u bytes/pixel) is not shown on this %u-byte framebuffer\n",
 			      fmt, spp, sc->depthBytes);

@@ -30,6 +30,7 @@ bool AnathemaAccel::start(IOService *provider)
 
 // ---- stage 2: an AGDC service for the GPU, so IOPresentment's device map finds one. The vendor hook logs
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
+#include "dpframe.h"
 #include "AGDC.h"
 #include "AnaScanout.h"
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -91,7 +92,9 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
                                              unsigned long *out, unsigned long *outSize, void *task)
 {
 	unsigned long osz = outSize ? *outSize : 0;
-	IOLog("anathema-agdc: attribute 0x%x in %p/%lu (first %lx) out %p/%lu\n", attribute, in, inSize,
+	static uint32_t calls;
+	const bool log = anaLogNow(calls++);    // (programs reach this through AGDC's user client)
+	if (log) IOLog("anathema-agdc: attribute 0x%x in %p/%lu (first %lx) out %p/%lu\n", attribute, in, inSize,
 	      (in && inSize >= 8) ? in[0] : 0UL, out, osz);
 	uint8_t *o = (uint8_t *)out;
 	// An NVIDIA card (AnathemaNouveau's: start let no other through) gets spec 19's answers in full. virtio-gpu and Bochs
@@ -117,7 +120,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint32_t *)o = 3;
 			*outSize = 4;
 		} else if (in && inSize >= 4) {
-			IOLog("anathema-agdc: GPUWrangler init flags 0x%x\n", *(uint32_t *)in);
+			if (log) IOLog("anathema-agdc: GPUWrangler init flags 0x%x\n", *(uint32_t *)in);
 		}
 		return kIOReturnSuccess;
 	case 0x5:   // set, no data, from AppleGPUWrangler for an adopted AGDC (spec 19 4.7)
@@ -127,7 +130,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
 		IOService *fbs[8];
 		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
-		IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
+		if (log) IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
 		      n ? fbs[0]->getName() : "none", n ? fbs[0]->getRegistryEntryID() : 0ULL);
 		if (!o || osz < 0x44 || !n) return kIOReturnBadArgument;
 		if (osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply (osz >= 0x44: n >= 1)

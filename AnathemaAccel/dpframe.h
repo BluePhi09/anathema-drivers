@@ -97,3 +97,6 @@ static inline bool anaSixtyHzClass(const char *name)
 	while (*want && *name == *want) name++, want++;
 	return *name == *want;
 }
+
+// Log lines a program or a changing surface can bring on as often as it likes: the first 64, then the 128th, 256th, ...
+static inline bool anaLogNow(uint32_t n) { return n < 64 || !((n + 1) & n); }

@@ -180,6 +180,13 @@ static void sixtyHz()
 	for (const char *other : {"AnathemaFB", "NVCleanFB", "IONDRVFramebufferX", "IONDRV", ""}) assert(!anaSixtyHzClass(other));
 }
 
+static void logs()
+{
+	int lines = 0;
+	for (uint32_t n = 0; n < 1000000; n++) lines += anaLogNow(n);
+	assert(lines == 64 + 13 && anaLogNow(0) && anaLogNow(63) && !anaLogNow(64) && anaLogNow(127));
+}
+
 int main()
 {
 	unloadRefused();
@@ -191,5 +198,6 @@ int main()
 	acceleratorsComeAndGo();
 	noMemoryForStamps();
 	sixtyHz();
+	logs();
 	puts("AnathemaAccel faults: ok");
 }
