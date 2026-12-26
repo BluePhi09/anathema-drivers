@@ -56,6 +56,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -69,6 +71,7 @@ extern "C" {
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaIX: " fmt "\n", ##__VA_ARGS__)
+#define LOGNEW(fmt, ...) do { if (!card.pause) LOG(fmt, ##__VA_ARGS__); } while (0)   /* not again at every try */
 
 /* from OpenBSD's if_ix.h */
 #define IXGBE_INTS_PER_SEC          8000
@@ -167,7 +170,11 @@ private:
 
     uint8_t mta[IXGBE_ETH_LENGTH_OF_ADDRESS * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
+    bool up;                 /* the interface is up; enabled: and the chip runs */
+    bool lost;               /* it was without power: what start() did to the chip as a whole comes first */
     bool enabled, promisc, allMulti;
+    AnaCard card;            /* is it there, how long may a call wait for it */
+    AnaPCIBack back;         /* its configuration space, for when it comes back without */
     IntrMode intrMode;
     volatile uint32_t pendingEicr;
 
@@ -197,7 +204,10 @@ private:
     void enableQueue();
     void iff();
     void updateLinkStatus();
-    void hwInit();
+    bool hwInit();
+    void bringUp();
+    void wakeChip();
+    bool holdsRings();
     void hwStop();
     void linkCauses(uint32_t eicr);
 
@@ -489,6 +499,7 @@ void AnathemaIX::updateLinkStatus() {
     ixgbe_link_speed speed = 0;
     bool up = false;
     ixgbe_check_link(&hw, &speed, &up, FALSE);
+    if (up && IXGBE_READ_REG(&hw, IXGBE_STATUS) == 0xffffffff) up = false;   /* gone: all ones also say "link up" */
     if (up == linkUp && (!up || speed == linkSpeed)) return;
     linkUp = up;
     linkSpeed = up ? speed : 0;
@@ -518,7 +529,9 @@ void AnathemaIX::updateLinkStatus() {
 }
 
 /* ixgbe_init, for one queue pair whose buffers are preallocated */
-void AnathemaIX::hwInit() {
+bool AnathemaIX::hwInit() {
+    if (!anaBegin(&card, 3500)) { enabled = false; return false; }
+    if (lost) wakeChip();
     hwStop();
 
     /* reprogram the RAR[0] in case the address was changed (setHardwareAddress) */
@@ -565,6 +578,7 @@ void AnathemaIX::hwInit() {
     }
     IXGBE_WRITE_FLUSH(&hw);
     __sync_synchronize();
+    if (!holdsRings() || !anaInTime(&card)) return false;   /* went away, or stopped listening, on the way here */
     anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
     IXGBE_WRITE_REG(&hw, IXGBE_RDT(0), kNumRx - 1);
 
@@ -578,9 +592,9 @@ void AnathemaIX::hwInit() {
     /* Check on any SFP devices that need to be kick-started */
     if (hw.phy.type == ixgbe_phy_none) {
         if (hw.phy.ops.identify(&hw) == IXGBE_ERR_SFP_NOT_SUPPORTED) {
-            LOG("unsupported SFP+ module type was detected");
+            LOGNEW("unsupported SFP+ module type was detected");
             hwStop();
-            return;
+            return false;   /* another module may come */
         }
     }
 
@@ -600,6 +614,27 @@ void AnathemaIX::hwInit() {
     enableIntr();
     enableQueue();
     updateLinkStatus();
+    return true;
+}
+
+/* hwInit, and if the chip does not take it (gone, no power, not awake yet): tick() tries again, less and less often */
+void AnathemaIX::bringUp() {
+    if (hwInit()) return;
+    enabled = false;
+    if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
+}
+
+/* false: gone (all ones), or it lost its power and with it everything we told it */
+bool AnathemaIX::holdsRings() { return IXGBE_READ_REG(&hw, IXGBE_TDLEN(0)) == kNumTx * sizeof(union ixgbe_adv_tx_desc); }
+
+/* after a time without power: what attach did to the chip as a whole, as in OpenBSD's ixgbe_activate on resume */
+void AnathemaIX::wakeChip() {
+    ixgbe_init_hw(&hw);
+    if (hw.mac.ops.enable_tx_laser) hw.mac.ops.enable_tx_laser(&hw);
+    if (hw.phy.ops.set_phy_power) hw.phy.ops.set_phy_power(&hw, TRUE);
+    hw.mac.ops.get_bus_info(&hw);
+    IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
+    lost = !anaInTime(&card);
 }
 
 /* ixgbe_stop */
@@ -778,6 +813,7 @@ void AnathemaIX::rxeof() {
 
 /* ixgbe_intr's link and other-cause part (LSC, ECC, over-temperature) */
 void AnathemaIX::linkCauses(uint32_t eicr) {
+    if (!eicr || !anaBegin(&card, 2000)) return;   /* gone: all ones, and none of it means anything */
     if (eicr & IXGBE_EICR_LSC) {
         IXGBE_WRITE_REG(&hw, IXGBE_EIMC, IXGBE_EIMC_LSC);
         updateLinkStatus();
@@ -888,7 +924,22 @@ void AnathemaIX::linkInterrupt(IOInterruptEventSource *, int) {
 
 /* once a second: link changes and anything a lost interrupt left behind (ixgbe_watchdog's place) */
 void AnathemaIX::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
+    if (!up) return;
+    src->setTimeoutMS(1000);
+    anaBegin(&card, 2000);
+    if (enabled && !holdsRings()) {
+        if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
+        enabled = false;
+        lost = true;
+        if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
+    }
+    /* it was without power: its addresses are written back, and the next try is now */
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
+    if (!enabled) {
+        if (anaAgain(&card)) bringUp();
+        return;
+    }
+    anaFine(&card);
     updateLinkStatus();
     txeof();
     rxeof();
@@ -899,10 +950,9 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IXGBE_READ_REG(&hw, IXGBE_TDH(0)), IXGBE_READ_REG(&hw, IXGBE_TDT(0)));
         if (stats) stats->outputErrors++;
-        hwInit();
+        bringUp();
     }
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
-    src->setTimeoutMS(1000);
 }
 
 /* ---- IOKit glue */
@@ -1038,6 +1088,9 @@ bool AnathemaIX::start(IOService *provider) {
     bzero(&hw, sizeof(hw));
     hw.hw_addr = (uint8_t *)map->getVirtualAddress();
     hw.back = pci;
+    hw.card = &card;
+    card.alive = (volatile uint32_t *)(hw.hw_addr + IXGBE_STATUS);
+    if (!anaBegin(&card, 5000)) { LOG("the card does not answer"); goto fail; }
     hw.vendor_id = pci->configRead16(kIOPCIConfigVendorID);
     hw.device_id = dev;
     hw.revision_id = pci->configRead8(kIOPCIConfigRevisionID);
@@ -1053,6 +1106,11 @@ bool AnathemaIX::start(IOService *provider) {
     if (hw.eeprom.ops.validate_checksum(&hw, &csum) < 0) { LOG("the EEPROM checksum is not valid"); goto fail; }
 
     error = ixgbe_init_hw(&hw);
+    if (error == IXGBE_ERR_SFP_NOT_SUPPORTED) {   /* the module's first byte can be wrong once (cut off while it was read, or not awake yet): read it again */
+        IOSleep(100);
+        hw.phy.type = ixgbe_phy_unknown;          /* else it is not looked at any more */
+        error = ixgbe_init_hw(&hw);
+    }
     if (error == IXGBE_ERR_EEPROM_VERSION) {
         LOG("this device is a pre-production adapter/LOM");
     } else if (error && error != IXGBE_ERR_SFP_NOT_PRESENT && error != IXGBE_ERR_SFP_NOT_SUPPORTED) {
@@ -1102,6 +1160,7 @@ bool AnathemaIX::start(IOService *provider) {
     IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
 
     queue = getOutputQueue();
+    if (!queue) { LOG("no output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -1128,7 +1187,8 @@ void AnathemaIX::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (hw.hw_addr && enabled) hwStop();
+    up = false;
+    if (hw.hw_addr && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (hw.hw_addr) {   /* let hardware know driver is unloaded */
         IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) & ~IXGBE_CTRL_EXT_DRV_LOAD);
     }
@@ -1161,8 +1221,9 @@ bool AnathemaIX::configureInterface(IONetworkInterface *interface) {
 }
 
 IOReturn AnathemaIX::enable(IONetworkInterface *) {
-    if (enabled) return kIOReturnSuccess;
-    hwInit();
+    if (up) return kIOReturnSuccess;
+    up = true;
+    bringUp();
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -1170,11 +1231,13 @@ IOReturn AnathemaIX::enable(IONetworkInterface *) {
 }
 
 IOReturn AnathemaIX::disable(IONetworkInterface *) {
-    if (!enabled) return kIOReturnSuccess;
+    if (!up) return kIOReturnSuccess;
+    up = false;
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
+    anaBegin(&card, 2000);
     hwStop();
     linkUp = false;
     setLinkStatus(kIONetworkLinkValid);
@@ -1184,7 +1247,6 @@ IOReturn AnathemaIX::disable(IONetworkInterface *) {
 /*
  * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
  * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
- * What attach did to the chip as a whole comes first, as in OpenBSD's ixgbe_activate on resume.
  */
 IOReturn AnathemaIX::registerWithPolicyMaker(IOService *policyMaker) {
     static IOPMPowerState states[2] = {
@@ -1195,13 +1257,11 @@ IOReturn AnathemaIX::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaIX::setPowerState(unsigned long state, IOService *) {
+    anaPCIBackForget(&back);
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        ixgbe_init_hw(&hw);
-        if (hw.mac.ops.enable_tx_laser) hw.mac.ops.enable_tx_laser(&hw);
-        if (hw.phy.ops.set_phy_power) hw.phy.ops.set_phy_power(&hw, TRUE);
-        hw.mac.ops.get_bus_info(&hw);
-        IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
+        lost = true;
+        if (anaBegin(&card, 3000)) wakeChip();   /* not there yet: hwInit does it */
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
@@ -1257,7 +1317,7 @@ IOReturn AnathemaIX::selectMedium(const IONetworkMedium *medium) {
     if (hw.phy.media_type == ixgbe_media_type_backplane && speed) return kIOReturnUnsupported;
     hw.phy.autoneg_advertised = speed;   /* 0: configLink asks the PHY or module for its capabilities */
     setSelectedMedium(medium);
-    if (enabled) {
+    if (enabled && anaBegin(&card, 2000)) {
         hw.mac.autotry_restart = TRUE;
         configLink();
     }

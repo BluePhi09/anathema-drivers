@@ -127,6 +127,8 @@ int32_t ixgbe_read_i2c_combined_generic_int(struct ixgbe_hw *hw, uint8_t addr,
 	csum = ixgbe_ones_comp_byte_add(reg_high, reg & 0xFF);
 	csum = ~csum;
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 		ixgbe_i2c_start(hw);
@@ -235,6 +237,8 @@ int32_t ixgbe_write_i2c_combined_generic_int(struct ixgbe_hw *hw, uint8_t addr,
 	csum = ixgbe_ones_comp_byte_add(csum, val & 0xFF);
 	csum = ~csum;
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 		ixgbe_i2c_start(hw);
@@ -2063,6 +2067,8 @@ int32_t ixgbe_read_i2c_byte_generic_int(struct ixgbe_hw *hw, uint8_t byte_offset
 		max_retry = IXGBE_SFP_DETECT_RETRIES;
 
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 

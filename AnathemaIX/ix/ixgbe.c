@@ -1407,6 +1407,9 @@ int32_t ixgbe_get_eeprom_semaphore(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_get_eeprom_semaphore");
 
 
+	if (!anaInTime(hw->card))	/* gone or frozen: the waits below no longer wait, thousands of tries without a pause */
+		return IXGBE_ERR_EEPROM;
+
 	/* Get SMBI software semaphore between device drivers first */
 	for (i = 0; i < timeout; i++) {
 		/*
