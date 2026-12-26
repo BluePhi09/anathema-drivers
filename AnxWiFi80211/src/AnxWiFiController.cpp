@@ -327,6 +327,10 @@ void AnxWiFiController::stop(IOService *provider)
  */
 void AnxWiFiController::teardown(IOService *provider)
 {
+	if (restartTimer) {                     /* first: a try under way would switch the card on again behind us */
+		restartTimer->cancelTimeout();
+		wq->removeEventSource(restartTimer);
+	}
 	if (be) {
 		be->disconnect(3);
 		be->powerOff();
@@ -372,11 +376,7 @@ void AnxWiFiController::teardown(IOService *provider)
 		wq->removeEventSource(testTimer);
 		OSSafeReleaseNULL(testTimer);
 	}
-	if (restartTimer) {
-		restartTimer->cancelTimeout();
-		wq->removeEventSource(restartTimer);
-		OSSafeReleaseNULL(restartTimer);
-	}
+	OSSafeReleaseNULL(restartTimer);        /* off the work loop since the beginning */
 	if (lqmTimer) {
 		lqmTimer->cancelTimeout();
 		wq->removeEventSource(lqmTimer);
@@ -464,16 +464,17 @@ void AnxWiFiController::drain(IOInterruptEventSource *, int)
 
 /*
  * The backend stopped (a firmware error): start it again and say the radio is back, so that airportd and WCL scan and
- * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Five tries in
- * a row; a switch off and on by the user tries again.
+ * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Tries for ten
+ * minutes (anx_restart.h); a switch off and on by the user begins anew.
  */
 void AnxWiFiController::restartLater()
 {
 	stopScan();
-	if (!radioOn || restartFails >= 5)
+	unsigned wait = anxRestartWait(restartFails);
+	if (!radioOn || !wait)
 		return;
 	postDriverAvailable(false);
-	restartTimer->setTimeoutMS(500);
+	restartTimer->setTimeoutMS(wait);
 }
 
 void AnxWiFiController::restartTick(IOTimerEventSource *t)
@@ -485,8 +486,8 @@ void AnxWiFiController::restartTick(IOTimerEventSource *t)
 	if (r == kWiFiErrRadioOff)
 		return;                                 /* wifiRadioBlocked(0) comes when it may */
 	if (r) {
-		if (++restartFails < 5)
-			t->setTimeoutMS(2000);
+		if (unsigned wait = anxRestartWait(++restartFails))
+			t->setTimeoutMS(wait);
 		else
 			ALOG("the card does not restart: giving up until Wi-Fi is switched off and on");
 		return;

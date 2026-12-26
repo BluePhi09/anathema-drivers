@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <type_traits>
+#include "../include/anx_restart.h"
 
 static int bad, baseStops, detached, letGo;
 #define CHECK(c) do { if (!(c)) { printf("interface stop: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
@@ -15,8 +16,9 @@ static void thread_call_cancel_wait(thread_call_t) {}
 static void thread_call_free(thread_call_t) {}
 static void anx_CCPipe_stopPipe(void *) {}
 struct IOService {};
-struct Timer { void cancelTimeout() {} };
-struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; } };
+struct Timer { bool onLoop = true; void cancelTimeout() {} };
+static Timer retry;                                          /* tries to start a failed card again */
+struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; } void removeEventSource(Timer *t) { t->onLoop = false; } };
 
 struct AnxWiFiController;
 struct Family : IOService {
@@ -33,7 +35,7 @@ struct AnxStaInterface : Family {
 	void detach(IOService *) { detached++; }
 };
 #ifndef FRONT_BACKEND
-struct Backend { void disconnect(int) {} void powerOff() {} };
+struct Backend { void disconnect(int) {} void powerOff() { CHECK(!retry.onLoop); } };
 #endif
 struct Controller : IOService { void stop(IOService *) {} };
 struct AnxWiFiController : Controller {
@@ -66,6 +68,13 @@ static void run(bool iokitFirst, bool iokitAfter)
 #ifndef FRONT_BACKEND
 int main()
 {
+	unsigned total = 0; int tries = 0;
+	while (unsigned w = anxRestartWait(tries)) { total += w; tries++; CHECK(w <= 300000); if (tries > 100) break; }
+	CHECK(tries == 11); CHECK(total > 5 * 60000 && total < 15 * 60000); CHECK(anxRestartWait(1 << 30) == 0);
+	{
+		AnxWiFiController c; AnxStaInterface i; IOService pci;
+		c.iface = &i; i.ctl = &c; c.be = new Backend; c.restartTimer = &retry; c.teardown(&pci); CHECK(!retry.onLoop); CHECK(!c.restartTimer);
+	}
 	run(false, false); run(true, false); run(false, true);
 	{	/* the interface never started: attached only */
 		AnxWiFiController c; AnxStaInterface i; IOService pci;
