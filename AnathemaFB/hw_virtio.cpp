@@ -401,6 +401,8 @@ VReq *vgReqGet(VGPU *g)
 			r->extra = nullptr;
 			r->extraLen = 0;
 			r->fence = nullptr;
+			r->flipHead = nullptr;
+			r->flipSeq = 0;
 			r->reqLen = r->respLen = 0;
 			return r;
 		}
@@ -548,12 +550,13 @@ static void complete(VGPU *g, VReq *r)
 		vg3dComplete(g, r);
 		vgReqPut(g, r);
 	} else if (r->kind == K_ASYNC) {
-		if (r->flipHead) {
+		if (r->flipSeq) {
 			// a flip's fenced flush answered: the host shows the new buffer and no longer reads the previous one
-			VHead *v = r->flipHead;
-			if (r->flipSeq > v->flipSeqDone) v->flipSeqDone = r->flipSeq;
+			VHead *v = r->flipHead;                  // (null: the output is gone, virtioFree)
+			if (v && r->flipSeq > v->flipSeqDone) v->flipSeqDone = r->flipSeq;
 			vgSurfaceBlobsFlipDone(g, r->flipSeq);
 			r->flipHead = nullptr;
+			r->flipSeq = 0;
 		}
 		vgReqPut(g, r);
 	} else {
@@ -662,7 +665,7 @@ static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint
 	r->flipSeq = seq;
 	if (v) ((Hdr *)r->va)->flags |= FLAG_FENCE;             // (numbered by vgPost)
 	bool ok = vgPost(g, r);
-	if (!ok) { r->flipHead = nullptr; vgReqPut(g, r); }
+	if (!ok) vgReqPut(g, r);
 	IOLockUnlock(g->lock);
 	if (!ok) FB_LOG("virtio: queue stuck");
 	return ok;
@@ -1631,6 +1634,13 @@ void virtioFree(FBHW *h)
 	VHead *v = headOf(h);
 	if (v) {
 		if (g && v->index < 16 && g->heads[v->index] == v) g->heads[v->index] = nullptr;
+		if (g && g->lock && g->inflight) {
+			// a flip the host has not answered yet still names this output
+			IOLockLock(g->lock);
+			for (uint32_t i = 0; i < QMAX; i++)
+				if (g->inflight[i] && g->inflight[i]->flipHead == v) g->inflight[i]->flipHead = nullptr;
+			IOLockUnlock(g->lock);
+		}
 		if (v->cursorCall) {
 			thread_call_cancel_wait(v->cursorCall);
 			thread_call_free(v->cursorCall);
