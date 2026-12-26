@@ -33,6 +33,7 @@
  * Register use after FreeBSD's vmd(4); the macOS side is ours.
  */
 #include "pcifamily.h"
+#include <IOKit/IODeviceTreeSupport.h>
 #include "vmd_chip.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
@@ -207,6 +208,9 @@ bool AnathemaVMD::start(IOService *provider) {
 	nub = OSTypeAlloc(AnathemaVMDNub);
 	if (!nub || !nub->init() || !nub->attach(this)) { undo(); return false; }
 	nub->setName("vmd");
+	/* IOPCIFamily hangs the devices behind under this one in the device tree too. Without a way up from here a drive there has no path,
+	   and diskarbitrationd drops it: not in Finder, not in Disk Utility, never mounted. */
+	if (!nub->attachToParent(pci, gIODTPlane)) LOG("no place in the device tree: macOS won't show the drives");
 	nub->registerService();
 	registerService();
 	return true;
@@ -217,6 +221,7 @@ void AnathemaVMD::undo() {
 }
 void AnathemaVMD::stop(IOService *p) { undo(); IOService::stop(p); }
 void AnathemaVMD::free(void) {
+	if (nub && pci) nub->detachFromParent(pci, gIODTPlane);
 	OSSafeReleaseNULL(nub); OSSafeReleaseNULL(interrupts); OSSafeReleaseNULL(map); OSSafeReleaseNULL(pci);
 	IOService::free();
 }
