@@ -17,11 +17,14 @@ enum FBProbeWay {
 
 static inline bool fbIsVirtioGPU(uint16_t vendor, uint16_t device) { return vendor == 0x1af4 && device == 0x1050; }
 
+// VMware's SVGA II: only in VMs (VMware, QEMU -vga vmware, VirtualBox's VMSVGA), so taken as virtio-gpu is
+static inline bool fbIsSvga(uint16_t vendor, uint16_t device) { return vendor == 0x15ad && device == 0x0405; }
+
 // hasArg: boot-arg anfb was given; flags: its value (0 when not given)
 static inline FBProbeWay fbProbeWay(uint16_t vendor, uint16_t device, bool hasArg, uint32_t flags)
 {
 	if (hasArg && (flags & 1)) return kFBWayArg;
-	if (!fbIsVirtioGPU(vendor, device) && !(vendor == 0x8086 && intelDeskDefault(device))) return kFBWayOptIn;
+	if (!fbIsVirtioGPU(vendor, device) && !fbIsSvga(vendor, device) && !(vendor == 0x8086 && intelDeskDefault(device))) return kFBWayOptIn;
 	return hasArg ? kFBWayOff : kFBWayDefault;
 }
 

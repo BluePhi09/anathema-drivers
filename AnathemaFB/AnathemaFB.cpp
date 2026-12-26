@@ -112,7 +112,7 @@ class AnathemaFB : public IOFramebuffer {
 		if (idx == hw.curMode) return hw.stride;
 		uint32_t w = hw.modes[idx].srcW * 4;
 		if (hw.kind == kFBVirtio) return virtioStride(hw.modes[idx].srcW);
-		return hw.kind == kFBBochs ? w : (w + 63) & ~63u;
+		return hw.kind == kFBBochs || hw.kind == kFBSvga ? w : (w + 63) & ~63u;
 	}
 	bool validMode(IODisplayModeID id) const { return id >= 1 && (uint32_t)id <= hw.modeCount; }
 	IODeviceMemory *vramRange(uint64_t bytes)
@@ -214,9 +214,13 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	} else if (fbIsVirtioGPU(vendor, hw.deviceID)) {
 		hw.kind = kFBVirtio;
 		ok = virtioProbe(&hw);
+	} else if (fbIsSvga(vendor, hw.deviceID)) {
+		hw.kind = kFBSvga;
+		ok = svgaProbe(&hw);
 	}
 	if (!ok) {
 		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
+		svgaFree(&hw);
 		intelFree(&hw);
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
@@ -251,7 +255,8 @@ void AnathemaFB::startHeads(IOService *provider)
 
 bool AnathemaFB::start(IOService *provider)
 {
-	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) :
+	          hw.kind == kFBSvga ? svgaStart(&hw) : intelStart(&hw);
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -267,7 +272,7 @@ bool AnathemaFB::start(IOService *provider)
 		FB_LOG("IOFramebuffer::start failed");
 		return false;
 	}
-	if (hw.kind == kFBVirtio) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
@@ -299,8 +304,11 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
-	virtioRefresh(&fb->hw, &sent);
-	virtioCollect(&fb->hw);
+	if (fb->hw.kind == kFBSvga) svgaRefresh(&fb->hw, &sent);
+	else {
+		virtioRefresh(&fb->hw, &sent);
+		virtioCollect(&fb->hw);
+	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	const uint32_t us = fb->pace.sleepUS(sent, ns / 1000);
@@ -327,6 +335,7 @@ void AnathemaFB::stop(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
+	else if (hw.kind == kFBSvga) svgaStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
@@ -448,6 +457,7 @@ void AnathemaFB::free()
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
+	svgaFree(&hw);
 	IOFramebuffer::free();
 }
 
@@ -468,7 +478,7 @@ IOReturn AnathemaFB::enableController()
 		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || (hw.flags & kANFBSleep);
+	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep);
 	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
 	managed = true;
 	temporaryPowerClampOn();
@@ -580,7 +590,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (!validMode(id) || depth != 0) return kIOReturnUnsupportedMode;
 	uint32_t idx = (uint32_t)id - 1;
 	if (idx == hw.curMode) return kIOReturnSuccess;
-	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
+	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx) : hw.kind == kFBSvga ? svgaSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
@@ -641,6 +651,7 @@ void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
+	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 }
@@ -650,7 +661,7 @@ void AnathemaFB::hardwareWake()
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
 	// unless it sets modes itself (idisp); otherwise the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) :
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) :
 	          intelSetsModes(&hw) && intelPower(&hw, true);
 	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;

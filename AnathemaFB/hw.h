@@ -13,7 +13,7 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
 
 #include "fbmode.h"
 
@@ -66,6 +66,7 @@ struct FBHW {
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
+	void *svga;                    // VMware: the card's state (hw_svga.cpp)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
@@ -93,6 +94,16 @@ bool bochsSetMode(FBHW *h, uint32_t idx);
 bool bochsWake(FBHW *h);
 
 // hw_virtio.cpp
+bool svgaProbe(FBHW *h);
+bool svgaStart(FBHW *h);
+bool svgaSetMode(FBHW *h, uint32_t idx);
+void svgaSleep(FBHW *h);
+bool svgaWake(FBHW *h);
+void svgaRefresh(FBHW *h, bool *sent);
+void svgaStats(FBHW *h, uint64_t *frames, uint64_t *rects, uint64_t *pixels);
+void svgaStop(FBHW *h);
+void svgaFree(FBHW *h);
+
 bool virtioProbe(FBHW *h);
 uint32_t virtioScanouts(FBHW *h);
 bool virtioAttachHead(FBHW *h, FBHW *primary, uint32_t index);
