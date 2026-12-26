@@ -344,16 +344,26 @@ struct os_work_queue *nvc_work_queue_create(const char *name)
     return q;
 }
 
-void nvc_work_queue_destroy(struct os_work_queue *q)
+/* An item runs RM code against the card, and RM may wait in there for an answer that never comes. */
+#define WORK_WAIT_NS (10 * 1000000000ULL)
+
+int nvc_work_queue_destroy(struct os_work_queue *q)
 {
-    if (!q) return;
+    const NvU64 end = mk_now_ns() + WORK_WAIT_NS;
+    if (!q) return 0;
     mk_mutex_lock(q->m);
     q->stop = 1;
     mk_wakeup(q, 1);
-    while (q->running) mk_mutex_sleep(q->m, &q->running, 0);
+    while (q->running && mk_now_ns() < end) mk_mutex_sleep(q->m, &q->running, 100000);
+    if (q->running) {
+        mk_mutex_unlock(q->m);
+        mk_trace_error("work queue %s: an item has not ended in 10 s, it is left behind", q->name);
+        return -1;
+    }
     mk_mutex_unlock(q->m);
     mk_mutex_free(q->m);
     mk_free(q, sizeof(*q));
+    return 0;
 }
 
 struct os_work_queue *nvc_global_queue;
@@ -377,15 +387,19 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *q, void *data)
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *q, NvBool is_unload)
 {
+    const NvU64 end = mk_now_ns() + WORK_WAIT_NS;
+    NV_STATUS st = NV_OK;
     if (!q) q = nvc_global_queue;
     if (!q) return NV_OK;
     mk_trace("flush work queue %s", q->name);
     mk_mutex_lock(q->m);
     q->flushes++;
-    while (q->head || q->busy) mk_mutex_sleep(q->m, &q->busy, 0);
+    while ((q->head || q->busy) && mk_now_ns() < end) mk_mutex_sleep(q->m, &q->busy, 100000);
+    if (q->head || q->busy) st = NV_ERR_TIMEOUT;
     q->flushes--;
     mk_mutex_unlock(q->m);
-    return NV_OK;
+    if (st != NV_OK) mk_trace_error("work queue %s: not empty after 10 s", q->name);
+    return st;
 }
 
 NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *q)

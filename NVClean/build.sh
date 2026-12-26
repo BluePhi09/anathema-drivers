@@ -52,6 +52,7 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/strikescheck" "$HERE/tools/strikeschec
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpiccheck.cpp"
 "$W/bootpiccheck"
 bash "$HERE/tools/faultcheck/run.sh" "$W"
+bash "$HERE/tools/queuecheck/run.sh" "$W"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"

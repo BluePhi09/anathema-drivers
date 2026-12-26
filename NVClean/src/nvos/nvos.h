@@ -33,7 +33,7 @@ extern struct os_work_queue *nvc_global_queue;
 extern NvU32 nvc_rm_debug_level;
 
 struct os_work_queue *nvc_work_queue_create(const char *name);
-void nvc_work_queue_destroy(struct os_work_queue *q);
+int nvc_work_queue_destroy(struct os_work_queue *q);    /* -1: an item never ended; queue and thread stay */
 
 /* check.c */
 void nvc_rmapi_op(void *ops);                       /* the RM API for kernel clients, traced op by op */
