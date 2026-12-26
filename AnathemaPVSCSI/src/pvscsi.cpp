@@ -244,6 +244,15 @@ bool Pvscsi::judge(const struct pvscsi_ring_cmp_desc &e, PvDone &d)
 	case BTSTAT_DATA_UNDERRUN:
 		d.what = PV_DONE;
 		break;
+	case BTSTAT_DATARUN: {
+		// The disk refused the command, so no data came, which the controller calls a data error (QEMU does, for a
+		// read past the end). The disk's reason says more. Only a real one: keys 0 and 1 would read as success.
+		bool fixed = (d.sense[0] & 0x7e) == 0x70, desc = (d.sense[0] & 0x7e) == 0x72;
+		uint8_t key = (fixed ? d.sense[2] : d.sense[1]) & 15;
+		d.what = d.scsi == SCSI_CHECK && e.sense_len >= 8 && (fixed || desc) && key > 1 ? PV_DONE : PV_ERROR;
+		d.moved = 0;
+		break;
+	}
 	case BTSTAT_SELTIMEO: d.what = PV_NO_DEVICE; break;
 	case BTSTAT_ABORTQUEUE:
 	case BTSTAT_HATIMEOUT:

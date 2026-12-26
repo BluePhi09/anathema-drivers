@@ -67,3 +67,9 @@ pvscsi.cpp	case 0x0a: case 0x2a: case 0x8a: case 0xaa:\n	case 0x0a:\n
 pvscsi.cpp	if (broken) (void)restart();\n\telse messages();	messages();
 pvscsi.cpp	hand(d, n);\n\t\tall += n;	if (n) hand(d, 1);\n\t\tall += n;
 pvscsi.cpp	uint32_t n = was ? endAll() : 0;	uint32_t n = 0;
+pvscsi.cpp	d.scsi == SCSI_CHECK && e.sense_len >= 8	e.sense_len >= 8
+pvscsi.cpp	e.sense_len >= 8 && 	
+pvscsi.cpp	(fixed || desc) && key > 1	(fixed || desc)
+pvscsi.cpp	(fixed || desc) && key > 1	key > 1
+pvscsi.cpp	fixed ? d.sense[2] : d.sense[1]	d.sense[2]
+pvscsi.cpp	d.moved = 0;\n\t\tbreak;	break;

@@ -42,7 +42,7 @@ struct Device {
 	bool noMessages = false, badRings = false, deafAbort = false, deafDevice = false, deafBus = false, late = false, answersAtReset = false;
 	uint32_t maxTargets = TARGETS;
 	int swallow = 0;
-	uint16_t host = 0, scsi = 0; int64_t moved = -1; uint32_t faults = 0; uint32_t senseLen = 18;
+	uint16_t host = 0, scsi = 0; int64_t moved = -1; uint32_t faults = 0; uint32_t senseLen = 18; uint8_t code = 0x70, key = 3;
 	uint64_t resets = 0, kicks = 0, rwKicks = 0, syncs = 0, badAfterReset = 0;
 
 	Device() { mem = (uint8_t *)aligned_alloc(4096, ARENA); memset(mem, 0xa5, ARENA); for (int i = 0; i < TARGETS; i++) { cache[i].assign(BLOCKS * BLOCK, 0); medium[i] = cache[i]; } }
@@ -187,7 +187,7 @@ struct Device {
 		size_t i = which >= 0 ? (size_t)which : rnd() % work.size();
 		pvscsi_ring_req_desc r = work[i]; work.erase(work.begin() + i);
 		if (r.target >= TARGETS || r.lun[1]) { complete(r.context, 0, 0, BTSTAT_SELTIMEO, 0); return true; }
-		if (faults) { faults--; if (scsi == 2) { auto *s = (uint8_t *)at(r.sense_addr, r.sense_len); memset(s, 0, r.sense_len); s[0] = 0x70; s[2] = 3; s[12] = 0x11; } complete(r.context, moved < 0 ? 0 : moved, senseLen, host, scsi); return true; }
+		if (faults) { faults--; if (scsi == 2) { auto *s = (uint8_t *)at(r.sense_addr, r.sense_len); memset(s, 0, r.sense_len); s[0] = code; s[(code & 0x7e) == 0x72 ? 1 : 2] = key; s[12] = 0x11; } complete(r.context, moved < 0 ? 0 : moved, senseLen, host, scsi); return true; }
 		uint32_t lba = r.cdb[2] << 24 | r.cdb[3] << 16 | r.cdb[4] << 8 | r.cdb[5], n = r.cdb[7] << 8 | r.cdb[8];
 		uint8_t *d = cache[r.target].data() + (uint64_t)lba * BLOCK;
 		switch (r.cdb[0]) {
@@ -304,6 +304,13 @@ static void answers()
 		if (x.scsi == 2) CHECK(j.d.scsi == 2 && j.d.senseLen == 18 && j.sense[2] == 3 && j.sense[12] == 0x11); else CHECK(!j.d.senseLen);
 	}
 	Rig r; r.up(); Job j = rw(r, false, 0, 0, 8, 0); CHECK(r.send(&j)); r.dev.faults = 1; r.dev.scsi = 2; r.dev.senseLen = 0xffffff; r.all(); CHECK(j.d.senseLen <= PV_SENSE);
+	// "data error" from the controller because the disk refused: the disk's reason counts, if there is a real one
+	struct { uint8_t code, key; uint32_t len; uint16_t scsi; bool told; } u[] = {{0x70, 5, 18, 2, true}, {0xf0, 6, 18, 2, true}, {0x72, 6, 8, 2, true}, {0x73, 3, 18, 2, true}, {0x70, 0, 18, 2, false}, {0x70, 1, 18, 2, false},
+		{0x72, 1, 18, 2, false}, {0, 5, 18, 2, false}, {0x70, 5, 0, 2, false}, {0x70, 5, 18, 0, false}};
+	for (auto &x : u) {
+		Rig q; q.up(); Job k = rw(q, false, 0, 0, 8, 0); CHECK(q.send(&k)); q.dev.faults = 1; q.dev.host = 0x12; q.dev.scsi = x.scsi; q.dev.code = x.code; q.dev.key = x.key; q.dev.senseLen = x.len; q.dev.moved = 4096; q.all();
+		CHECK(k.back && !good(k) && k.d.what == (x.told ? PV_DONE : PV_ERROR) && k.d.moved == 0 && k.d.senseLen == (x.told ? x.len : 0), "sense %x key %d: %d", x.code, x.key, k.d.what);
+	}
 	Job a = plain(TARGETS + 1); CHECK(r.send(&a, 0x35)); r.all(); CHECK(a.d.what == PV_NO_DEVICE);
 }
 static void limits()
