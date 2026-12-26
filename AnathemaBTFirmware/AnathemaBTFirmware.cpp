@@ -479,12 +479,10 @@ bool AnathemaBTFirmware::start(IOService *provider)
 	LOG("%04x:%04x wants %s%s%s", vendor, product, core.files[0], core.nfiles > 1 ? " and " : "", core.nfiles > 1 ? core.files[1] : "");
 	const char *names[2] = { core.files[0], core.files[1] };
 	if (!anx_fw_need(names, core.nfiles))
-		anxFwAwait(this, "AnathemaBTFirmware");
-	retain();                       /* the thread's */
-	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());         /* once the last object is gone the kext may be unloaded, with the thread still in it */
+		anxFwAwait(this, "AnathemaBTFirmware", true);
+	retain();                       /* the thread's; the object keeps the kext loaded */
 	thread_t t;
 	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) {
-		OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 		release();
 		letGo();
 		super::stop(provider);
@@ -497,6 +495,9 @@ bool AnathemaBTFirmware::start(IOService *provider)
 void AnathemaBTFirmware::worker(void *me, wait_result_t)
 {
 	((AnathemaBTFirmware *)me)->work();
+	/* once the last object is gone the kext may be unloaded, with this thread still in it. Held any earlier, macOS would
+	 * not ask us to stop: a driver that waits for its file could not be unloaded (26C62) */
+	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
 	((AnathemaBTFirmware *)me)->release();
 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 	thread_terminate(current_thread());

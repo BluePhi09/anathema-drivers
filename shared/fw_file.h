@@ -43,8 +43,10 @@ bool anx_fw_need(const char *const *names, unsigned count);
 #ifdef KERNEL
 class IOService;
 /* after a start() that failed, on the same thread: if its anx_fw_need() found files missing, wait for them and register
- * `nub` again. Each card waits for its own files only, whatever another one lacks; true: somebody waits */
-bool anxFwAwait(IOService *nub, const char *driver);
+ * `nub` again. Each card waits for its own files only, whatever another one lacks; true: somebody waits.
+ * `own`: nub is an object of the calling driver itself. The kext can be unloaded while it waits: macOS ends the driver,
+ * and the thread lets go of it within 15 s */
+bool anxFwAwait(IOService *nub, const char *driver, bool own = false);
 #endif
 #endif
 #endif

@@ -204,6 +204,8 @@ struct Wait {
 	IOService *nub;
 	Pins pins;
 	OSKextLoadTag kext;     // held: nothing else keeps the driver loaded while only this thread runs in it
+	bool own;               // nub is an object of this kext and keeps it loaded: held only while the thread ends. macOS
+	                        // does not even ask a driver to stop as long as its kext is held (26C62)
 };
 
 static void waiter(void *arg, wait_result_t)
@@ -230,12 +232,14 @@ static void waiter(void *arg, wait_result_t)
 		if (t < 180)
 			t += s;
 	}
+	if (w.own)
+		OSKextRetainKextWithLoadTag(w.kext);
 	w.nub->release();
 	OSKextReleaseKextWithLoadTag(w.kext);
 	thread_terminate(current_thread());
 }
 
-bool anxFwAwait(IOService *nub, const char *driver)
+bool anxFwAwait(IOService *nub, const char *driver, bool own)
 {
 	Pins pins = takeNeed();
 	if (pins.none() || !nub)
@@ -252,14 +256,17 @@ bool anxFwAwait(IOService *nub, const char *driver)
 	w->nub = nub;
 	w->pins = pins;
 	w->kext = OSKextGetCurrentLoadTag();
+	w->own = own;
 	nub->retain();
-	OSKextRetainKextWithLoadTag(w->kext);
+	if (!own)
+		OSKextRetainKextWithLoadTag(w->kext);
 	publish(nub, pins);
 	thread_t t;
 	if (kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
 		nub->removeProperty(kMissing);
 		nub->release();
-		OSKextReleaseKextWithLoadTag(w->kext);
+		if (!own)
+			OSKextReleaseKextWithLoadTag(w->kext);
 		IOFree(w, sizeof *w);
 		return false;
 	}
