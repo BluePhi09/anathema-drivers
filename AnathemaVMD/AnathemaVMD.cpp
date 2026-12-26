@@ -253,7 +253,7 @@ bool AnathemaVMD::start(IOService *provider) {
 }
 void AnathemaVMD::undo() {
 	while (own) { own--; pci->disableInterrupt(firstSource + own); pci->unregisterInterrupt(firstSource + own); }
-	if (opened) { pci->close(this); opened = false; }
+	if (opened) { pci->setBusLeadEnable(false); pci->close(this); opened = false; }     /* nothing behind it writes to memory any more */
 }
 void AnathemaVMD::stop(IOService *p) { undo(); IOService::stop(p); }
 void AnathemaVMD::free(void) {
@@ -272,10 +272,12 @@ public:
 	}
 	bool start(IOService *p) override {
 		vmd = OSDynamicCast(AnathemaVMD, p->getProvider());
+		if (vmd) vmd->retain();                 /* macOS may still read config space here while the VMD's own object goes */
 		bool ok = vmd && IOPCIHostBridge::start(p);
 		LOG("host bridge %s", ok ? "started" : "did not start");
 		return ok;
 	}
+	void free(void) override { OSSafeReleaseNULL(vmd); IOPCIHostBridge::free(); }
 	/* Addresses behind the VMD are the PC's own. The start of the second window is the VMD's interrupt table. */
 	bool configure(IOService *p) override {
 		IODeviceMemory *a = vmd->window[0], *b = vmd->window[1];
