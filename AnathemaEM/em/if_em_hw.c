@@ -69,7 +69,7 @@ static int32_t	em_get_hw_eeprom_semaphore(struct em_hw *);
 static int32_t	em_get_phy_cfg_done(struct em_hw *);
 static int32_t	em_get_software_flag(struct em_hw *);
 static int32_t	em_ich8_cycle_init(struct em_hw *);
-static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t);
+static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t, uint32_t);
 static int32_t	em_id_led_init(struct em_hw *);
 static int32_t	em_init_lcd_from_nvm_config_region(struct em_hw *,  uint32_t,
 		    uint32_t);
@@ -6410,7 +6410,7 @@ em_init_eeprom_params(struct em_hw *hw)
 			 * cleared due to Flash update issue on parts which
 			 * use a FLASH for NVM.
 			 */
-			eecd &= ~E1000_EECD_AUPDEN;
+			eecd &= ~(E1000_EECD_AUPDEN | E1000_EECD_FLUPD);
 			E1000_WRITE_REG(hw, EECD, eecd);
 		}
 		if (em_get_flash_presence_i210(hw) == FALSE) {
@@ -6608,10 +6608,18 @@ em_shift_out_ee_bits(struct em_hw *hw, uint16_t data, uint16_t count)
 	 */
 	mask = 0x01 << (count - 1);
 	eecd = E1000_READ_REG(hw, EECD);
+	/*
+	 * Chip select and clock are what they must be here, whatever the
+	 * register said: with a wrong answer the EEPROM saw only a part of the
+	 * command, and an address alone can be "enable writing" or "erase".
+	 */
+	eecd &= ~E1000_EECD_SK;
 	if (eeprom->type == em_eeprom_microwire) {
 		eecd &= ~E1000_EECD_DO;
+		eecd |= E1000_EECD_CS;
 	} else if (eeprom->type == em_eeprom_spi) {
 		eecd |= E1000_EECD_DO;
+		eecd &= ~E1000_EECD_CS;
 	}
 	do {
 		/*
@@ -7175,9 +7183,8 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 			 */
 			em_read_eeprom(hw, 0x23, 1, &eeprom_data);
 			if ((eeprom_data & 0x8000) == 0) {
-				eeprom_data |= 0x8000;
-				em_write_eeprom(hw, 0x23, 1, &eeprom_data);
-				em_update_eeprom_checksum(hw);
+				/* OpenBSD computes and writes it here */
+				return E1000_SUCCESS;
 			}
 		}
 	}
@@ -7246,6 +7253,12 @@ em_update_eeprom_checksum(struct em_hw *hw)
 	uint16_t i, eeprom_data;
 	DEBUGFUNC("em_update_eeprom_checksum");
 
+	/*
+	 * Anathema never writes the card's settings memory: nothing brings it
+	 * back if the card's answers were wrong when we decided to.
+	 */
+	return -E1000_ERR_EEPROM;
+
 	for (i = 0; i < EEPROM_CHECKSUM_REG; i++) {
 		if (em_read_eeprom(hw, i, 1, &eeprom_data) < 0) {
 			DEBUGOUT("EEPROM Read Error\n");
@@ -7291,6 +7304,12 @@ em_write_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
 	struct em_eeprom_info *eeprom = &hw->eeprom;
 	int32_t status = 0;
 	DEBUGFUNC("em_write_eeprom");
+
+	/*
+	 * Anathema never writes the card's settings memory: nothing brings it
+	 * back if the card's answers were wrong when we decided to.
+	 */
+	return -E1000_ERR_EEPROM;
 
 	/* If eeprom is not yet detected, do so now */
 	if (eeprom->word_size == 0)
@@ -7504,6 +7523,9 @@ em_commit_shadow_ram(struct em_hw *hw)
 	uint8_t   low_byte = 0;
 	uint8_t   high_byte = 0;
 	boolean_t sector_write_failed = FALSE;
+
+	return -E1000_ERR_EEPROM;	/* never, see em_write_eeprom() */
+
 	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
 		/*
 		 * The flop register will be used to determine if flash type
@@ -10436,20 +10458,22 @@ em_ich8_cycle_init(struct em_hw *hw)
  * hw - The pointer to the hw structure
  *****************************************************************************/
 STATIC int32_t
-em_ich8_flash_cycle(struct em_hw *hw, uint32_t timeout)
+em_ich8_flash_cycle(struct em_hw *hw, uint32_t size, uint32_t timeout)
 {
 	union ich8_hws_flash_ctrl hsflctl;
 	union ich8_hws_flash_status hsfsts;
 	int32_t  error = E1000_ERR_EEPROM;
 	uint32_t i = 0;
 
-	/* Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control */
-	if (hw->mac_type >= em_pch_spt)
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
-	else
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+	/*
+	 * Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control.
+	 * Anathema: the whole register comes from us and only ever says
+	 * "read".  OpenBSD reads it back and sets the bit: one wrong answer
+	 * of the card there turned the read into a write or an erase.
+	 */
+	hsflctl.regval = 0;
+	hsflctl.hsf_ctrl.fldbcount = size - 1;
+	hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
 	hsflctl.hsf_ctrl.flcgo = 1;
 
 	if (hw->mac_type >= em_pch_spt)
@@ -10512,8 +10536,7 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		if (error != E1000_SUCCESS)
 			break;
 
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+		hsflctl.regval = 0;
 		/* 0b/1b corresponds to 1 or 2 byte size, respectively. */
 		hsflctl.hsf_ctrl.fldbcount = size - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
@@ -10528,7 +10551,8 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, size,
+		    ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10592,8 +10616,7 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 			break;
 
 		/* 32 bit accesses in SPT. */
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
+		hsflctl.regval = 0;
 
 		hsflctl.hsf_ctrl.fldbcount = sizeof(uint32_t) - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
@@ -10609,7 +10632,8 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, sizeof(uint32_t),
+		    ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10704,7 +10728,7 @@ em_write_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		 * check if FCERR is set to 1 , if set to 1, clear it and try
 		 * the whole sequence a few more times else done
 		 */
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, 1, ICH_FLASH_COMMAND_TIMEOUT);
 		if (error == E1000_SUCCESS) {
 			break;
 		} else {
@@ -10951,7 +10975,7 @@ em_erase_ich8_4k_segment(struct em_hw *hw, uint32_t bank)
 			    flash_linear_address);
 
 			error =
-			    em_ich8_flash_cycle(hw, ICH_FLASH_ERASE_TIMEOUT);
+			    em_ich8_flash_cycle(hw, 1, ICH_FLASH_ERASE_TIMEOUT);
 			/*
 			 * Check if FCERR is set to 1.  If 1, clear it and
 			 * try the whole sequence a few more times else Done
