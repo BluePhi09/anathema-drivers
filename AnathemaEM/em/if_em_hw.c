@@ -1577,7 +1577,7 @@ em_reconfigure_k1_exit_timeout(struct em_hw *hw)
 	fextnvm12 |= E1000_FEXTNVM12_PHYPD_CTRL_P1;
 	E1000_WRITE_REG(hw, FEXTNVM12, fextnvm12);
 
-	DELAY(1000);
+	usec_delay(1000);
 
 	r = em_read_phy_reg(hw, E1000_PHY_TIMEOUTS_REG, &phy_timeout);
 	if (r)
@@ -4954,7 +4954,8 @@ em_swfw_sync_release(struct em_hw *hw, uint16_t mask)
 	/*
 	 * if (em_get_hw_eeprom_semaphore(hw)) return -E1000_ERR_SWFW_SYNC;
 	 */
-	while (em_get_hw_eeprom_semaphore(hw) != E1000_SUCCESS);
+	while (em_get_hw_eeprom_semaphore(hw) != E1000_SUCCESS &&
+	    anaInTime(hw->card));
 	/* empty */
 
 	swfw_sync = E1000_READ_REG(hw, SW_FW_SYNC);
@@ -6894,6 +6895,10 @@ em_read_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
 	uint32_t i = 0;
 	DEBUGFUNC("em_read_eeprom");
 
+	/* AnathemaEM: gone or out of time; the caller's loop over all words ends here */
+	if (!anaInTime(hw->card))
+		return -E1000_ERR_EEPROM;
+
 	/* If eeprom is not yet detected, do so now */
 	if (eeprom->word_size == 0)
 		em_init_eeprom_params(hw);
@@ -7082,6 +7087,8 @@ em_poll_eerd_eewr_done(struct em_hw *hw, int eerd)
 			break;
 		}
 		usec_delay(5);
+		if (!anaInTime(hw->card))
+			break;
 	}
 
 	return done;
@@ -7164,7 +7171,8 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 		 * Check bit 4 of word 10h.  If it is 0, firmware is done
 		 * updating 10h-12h.  Checksum may need to be fixed.
 		 */
-		em_read_eeprom(hw, 0x10, 1, &eeprom_data);
+		if (em_read_eeprom(hw, 0x10, 1, &eeprom_data) < 0)
+			return -E1000_ERR_EEPROM;
 		if ((eeprom_data & 0x10) == 0) {
 			/*
 			 * Read 0x23 and check bit 15.  This bit is a 1 when
@@ -7173,7 +7181,8 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 			 * need to return bad checksum.  Otherwise, we need
 			 * to set this bit to a 1 and update the checksum.
 			 */
-			em_read_eeprom(hw, 0x23, 1, &eeprom_data);
+			if (em_read_eeprom(hw, 0x23, 1, &eeprom_data) < 0)
+				return -E1000_ERR_EEPROM;
 			if ((eeprom_data & 0x8000) == 0) {
 				eeprom_data |= 0x8000;
 				em_write_eeprom(hw, 0x23, 1, &eeprom_data);
@@ -7207,7 +7216,8 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 			valid_csum_mask = EEPROM_FUTURE_INIT_WORD1_VALID_CSUM;
 			break;
 		}
-		em_read_eeprom(hw, word, 1, &eeprom_data);
+		if (em_read_eeprom(hw, word, 1, &eeprom_data) < 0)
+			return -E1000_ERR_EEPROM;
 		if ((eeprom_data & valid_csum_mask) == 0) {
 			eeprom_data |= valid_csum_mask;
 			em_write_eeprom(hw, word, 1, &eeprom_data);
@@ -7291,6 +7301,10 @@ em_write_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
 	struct em_eeprom_info *eeprom = &hw->eeprom;
 	int32_t status = 0;
 	DEBUGFUNC("em_write_eeprom");
+
+	/* AnathemaEM: never write to the eeprom of a card in trouble */
+	if (!anaInTime(hw->card))
+		return -E1000_ERR_EEPROM;
 
 	/* If eeprom is not yet detected, do so now */
 	if (eeprom->word_size == 0)
@@ -9763,7 +9777,7 @@ em_get_hw_eeprom_semaphore(struct em_hw *hw)
 			break;
 
 		usec_delay(50);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -9831,7 +9845,7 @@ em_get_software_semaphore(struct em_hw *hw)
 		if (!(swsm & E1000_SWSM_SMBI))
 			break;
 		msec_delay_irq(1);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {

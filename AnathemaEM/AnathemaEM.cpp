@@ -61,6 +61,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -74,6 +75,7 @@ extern "C" {
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaEM: " fmt "\n", ##__VA_ARGS__)
+#define LOGNEW(fmt, ...) do { if (!card.pause) LOG(fmt, ##__VA_ARGS__); } while (0)   /* not again at every try */
 
 enum { kNumTx = 256, kNumRx = 512, kBufSize = 2048, kMaxFrame = 1522, kTxDescPerPacket = 2,
        kTxRsEvery = 32, kTxRsLowFree = 64, kTxKickEvery = 32 };
@@ -233,10 +235,12 @@ private:
     uint8_t rxAsm[kBufSize];   /* a frame spread over several descriptors, gathered (que->rx.fmp) */
     uint32_t rxAsmLen;
     AnaTxWatch txWatch;      /* in place of ifp->if_timer */
+    AnaCard card;            /* is it there, how long may a call wait for it */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
+    bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti;
     bool msiAllowed;         /* em_attach's PCI_FLAGS_MSI_ENABLED */
     bool legacyIrq;          /* sc->legacy_irq */
@@ -273,8 +277,10 @@ private:
     void iff();
     void updateLinkStatus();
     void readCounters();
+    bool holdsRings();
     void watchdog();
-    void hwInit();
+    bool hwInit();
+    void bringUp();
     void hwStop();
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
@@ -416,7 +422,7 @@ void AnathemaEM::flushDescRings() {
     uint32_t tdlen = EM_READ_REG(hw, E1000_TDLEN(0));
     uint16_t hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (!(hangState & FLUSH_DESC_REQUIRED) || !tdlen) return;
-    LOG("flushing the descriptor rings before the reset");
+    LOGNEW("flushing the descriptor rings before the reset");
     flushTxRing();
     hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (hangState & FLUSH_DESC_REQUIRED) flushRxRing();
@@ -432,7 +438,7 @@ int AnathemaEM::hardwareInit() {
     if (em_get_flash_presence_i210(hw) && em_validate_eeprom_checksum(hw) < 0) {
         /* some PCIe parts fail the first check while the link sleeps: a second failure is real */
         if (em_validate_eeprom_checksum(hw) < 0) {
-            LOG("the EEPROM checksum is not valid");
+            LOGNEW("the EEPROM checksum is not valid");
             return -1;
         }
     }
@@ -605,7 +611,8 @@ void AnathemaEM::iff() {
 /* em_update_link_status */
 void AnathemaEM::updateLinkStatus() {
     struct em_hw *hw = &sc.hw;
-    bool up = (E1000_READ_REG(hw, STATUS) & E1000_STATUS_LU) != 0;
+    uint32_t status = E1000_READ_REG(hw, STATUS);
+    bool up = status != 0xFFFFFFFF && (status & E1000_STATUS_LU);
     if (up == linkActive) return;
     if (up) {
         em_get_speed_and_duplex(hw, &linkSpeed, &linkDuplex);
@@ -666,12 +673,13 @@ void AnathemaEM::watchdog() {
         E1000_READ_REG(hw, TDT(0)));
     watchdogEvents++;
     if (estats) estats->dot3TxExtraEntry.resets++;
-    hwInit();
+    bringUp();
 }
 
 /* em_init, for one queue pair whose buffers are preallocated */
-void AnathemaEM::hwInit() {
+bool AnathemaEM::hwInit() {
     struct em_hw *hw = &sc.hw;
+    if (!anaBegin(&card, 4000)) { enabled = false; return false; }
     hwStop();
 
     /*
@@ -704,8 +712,8 @@ void AnathemaEM::hwInit() {
     memcpy(hw->mac_addr, enaddr, ETHER_ADDR_LEN);
 
     if (hardwareInit() != 0) {
-        LOG("unable to initialise the hardware");
-        return;
+        LOGNEW("unable to initialise the hardware");
+        return false;
     }
     updateLinkStatus();
     E1000_WRITE_REG(hw, VET, ETHERTYPE_VLAN);
@@ -729,8 +737,9 @@ void AnathemaEM::hwInit() {
     setupQueuesMsix();
     iff();
     em_clear_hw_cntrs(hw);
+    if (!holdsRings() || !anaInTime(&card)) return false;   /* went away, or stopped listening, on the way here */
 
-    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     /* clears any pending interrupt, then raises a link event so the link is looked at once */
     E1000_READ_REG(hw, ICR);
@@ -744,6 +753,21 @@ void AnathemaEM::hwInit() {
 
     /* don't reset the PHY next time init gets called */
     hw->phy_reset_disable = TRUE;
+    return true;
+}
+
+/* hwInit, and if the chip does not take it (gone, no power, not awake yet): tick() tries again, less and less often */
+void AnathemaEM::bringUp() {
+    if (hwInit()) return;
+    enabled = false;
+    sc.hw.phy_reset_disable = FALSE;
+    if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
+}
+
+/* false: gone (all ones), or it lost its power and with it everything we told it */
+bool AnathemaEM::holdsRings() {
+    struct em_hw *hw = &sc.hw;
+    return E1000_READ_REG(hw, TDLEN(0)) == kNumTx * sizeof(struct em_tx_desc);
 }
 
 /* em_stop */
@@ -1098,7 +1122,8 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
     if (!enabled) return;
     txeof();
     rxeof();
-    if (icr & (E1000_ICR_RXSEQ | E1000_ICR_LSC)) {
+    if (icr != 0xFFFFFFFF && (icr & (E1000_ICR_RXSEQ | E1000_ICR_LSC))) {
+        anaBegin(&card, 2000);
         hw->get_link_status = 1;
         em_check_for_link(hw);
         updateLinkStatus();
@@ -1115,7 +1140,20 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
 /* em_local_timer and the ifnet watchdog, once a second; also link changes and anything a lost interrupt left
  * behind, since nothing on macOS polls the link the way ifconfig does on OpenBSD */
 void AnathemaEM::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
+    if (!up) return;
+    src->setTimeoutMS(1000);
+    anaBegin(&card, 2000);
+    if (enabled && !holdsRings()) {
+        if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
+        enabled = false;
+        sc.hw.phy_reset_disable = FALSE;
+        if (linkActive) { linkActive = false; linkSpeed = linkDuplex = 0; setLinkStatus(kIONetworkLinkValid); }
+    }
+    if (!enabled) {
+        if (anaAgain(&card)) bringUp();
+        return;
+    }
+    anaFine(&card);
     /* em_media_status's em_check_for_link; a link change without its interrupt is treated as a missed LSC. Forcing
      * the full check every second would rerun the PCH link workarounds (the 82578's sleeps 200 ms) each time. */
     if (((E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_LU) != 0) != linkActive) sc.hw.get_link_status = 1;
@@ -1130,7 +1168,6 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     if (txWatch.stalled(sent != txProd, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
         watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
-    src->setTimeoutMS(1000);
 }
 
 /* ---- IOKit glue */
@@ -1207,6 +1244,9 @@ bool AnathemaEM::start(IOService *provider) {
 
     bzero(&sc, sizeof(sc));
     bzero(&osdep, sizeof(osdep));
+    hw->card = &card;
+    card.alive = (volatile uint32_t *)(map->getVirtualAddress() + E1000_STATUS);
+    if (!anaBegin(&card, 5000)) { LOG("the card does not answer"); goto fail; }
 
     /* em_identify_hardware */
     hw->pci_cmd_word = pci->configRead16(kIOPCIConfigCommand);
@@ -1299,7 +1339,7 @@ bool AnathemaEM::start(IOService *provider) {
     tx = (struct em_tx_desc *)txRing.va;
     rx = (struct em_rx_desc *)rxRing.va;
 
-    if (hardwareInit() != 0) { LOG("unable to initialise the hardware"); goto fail; }
+    if (hardwareInit() != 0) { LOGNEW("unable to initialise the hardware"); goto fail; }
     if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
     /* em_init_hw found the media type: only copper (and the internal PHY) is driven here */
     if (hw->media_type != em_media_type_copper) { LOG("not a copper port (media type %d)", hw->media_type); goto fail; }
@@ -1362,6 +1402,7 @@ bool AnathemaEM::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("no output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -1385,7 +1426,8 @@ void AnathemaEM::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (osdep.mem_bus_space_handle && enabled) hwStop();
+    up = false;
+    if (osdep.mem_bus_space_handle && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
@@ -1418,8 +1460,9 @@ bool AnathemaEM::configureInterface(IONetworkInterface *interface) {
 }
 
 IOReturn AnathemaEM::enable(IONetworkInterface *) {
-    if (enabled) return kIOReturnSuccess;
-    hwInit();
+    if (up) return kIOReturnSuccess;
+    up = true;
+    bringUp();
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -1427,11 +1470,13 @@ IOReturn AnathemaEM::enable(IONetworkInterface *) {
 }
 
 IOReturn AnathemaEM::disable(IONetworkInterface *) {
-    if (!enabled) return kIOReturnSuccess;
+    if (!up) return kIOReturnSuccess;
+    up = false;
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
+    anaBegin(&card, 2000);
     hwStop();
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
@@ -1506,6 +1551,7 @@ IOReturn AnathemaEM::getChecksumSupport(UInt32 *mask, UInt32 family, bool isOutp
 IOReturn AnathemaEM::selectMedium(const IONetworkMedium *medium) {
     struct em_hw *hw = &sc.hw;
     if (!medium) medium = mediumAuto;
+    anaBegin(&card, 2000);
     /* em_ioctl: check SOL/IDER usage */
     if (em_check_phy_reset_block(hw)) {
         LOG("media change is blocked due to SOL/IDER session");
@@ -1526,7 +1572,7 @@ IOReturn AnathemaEM::selectMedium(const IONetworkMedium *medium) {
     /* as the speed/duplex settings may have changed we need to reset the PHY */
     hw->phy_reset_disable = FALSE;
     setSelectedMedium(medium);
-    if (enabled) hwInit();
+    if (up) bringUp();
     return kIOReturnSuccess;
 }
 

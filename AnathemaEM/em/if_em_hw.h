@@ -1414,6 +1414,7 @@ struct em_hw {
     uint32_t phy_init_script;
     em_media_type media_type;
     void *back;
+    struct AnaCard *card;	/* AnathemaEM: is it there, how long may this call wait */
     struct em_shadow_ram *eeprom_shadow_ram;
     uint32_t flash_bank_size;
     uint32_t flash_base_addr;

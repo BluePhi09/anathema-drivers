@@ -37,11 +37,13 @@ POSSIBILITY OF SUCH DAMAGE.
 #ifndef _EM_OPENBSD_OS_H_
 #define _EM_OPENBSD_OS_H_
 
-#define usec_delay(x)		DELAY(x)
+/* AnathemaEM: every wait looks whether the card is still there and has an end (shared/net_card.h) */
+#include "../../shared/net_card.h"
+#define usec_delay(x)		anaWait(hw->card, x)
 /* AnathemaEM: sleep rather than spin; AnathemaEM only calls the shared code in thread context */
-#define msec_delay(x)		IOSleep(x)
+#define msec_delay(x)		anaWait(hw->card, 1000 * (x))
 /* TODO: Should we be paranoid about delaying in interrupt context? */
-#define msec_delay_irq(x)	DELAY(1000*(x))
+#define msec_delay_irq(x)	msec_delay(x)	/* nor is it called at interrupt time */
 
 #define MSGOUT(S, A, B)		printf(S "\n", A, B)
 #define DEBUGFUNC(F)		DEBUGOUT(F);
