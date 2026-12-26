@@ -25,7 +25,7 @@ enum { kHIDPage_GenericDesktop = 1, kHIDUsage_GD_Mouse = 2, kIOPCICapabilityIDPo
 #define strlcpy my_strlcpy
 #define strlcat my_strlcat
 static size_t my_strlcpy(char *d, const char *s, size_t n) { return (size_t)snprintf(d, n, "%s", s); }
-static size_t my_strlcat(char *d, const char *s, size_t n) { const size_t l = strlen(d); return l + (size_t)snprintf(d + l, n - l, "%s", s); }
+[[maybe_unused]] static size_t my_strlcat(char *d, const char *s, size_t n) { const size_t l = strlen(d); return l + (size_t)snprintf(d + l, n - l, "%s", s); }
 
 static std::atomic<int> objects;
 // memory runs out: the refuseAt-th request gets nothing, with refuseOn also every one after it
@@ -137,7 +137,14 @@ struct IOHIDDevice : IOService {
     virtual OSNumber *newPrimaryUsagePageNumber() const { return nullptr; } virtual OSNumber *newPrimaryUsageNumber() const { return nullptr; }
     virtual IOReturn setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits = 0) { return 0; }
     virtual IOReturn getReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits = 0) { return 0; }
-    IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { got++; late += stopped; return 0; }
+    std::vector<std::vector<uint8_t>> heard;
+    IOReturn handleReport(IOMemoryDescriptor *d, IOHIDReportType, IOOptionBits) { got++; late += stopped; heard.push_back(d->b); return 0; }
+    bool start(IOService *p) override {         // as the real one: no descriptor, no device
+        IOMemoryDescriptor *d = nullptr;
+        if (!IOService::start(p) || newReportDescriptor(&d) != kIOReturnSuccess) return false;
+        d->release();
+        return true;
+    }
     void stop(IOService *p) override { stopped = true; IOService::stop(p); }
 };
 struct IOWorkLoop;
@@ -172,7 +179,8 @@ static void *IOMallocData(size_t n) { if (refused()) return nullptr; return mall
 static void IOFreeData(void *p, size_t) { free(p); }
 static void IOSleep(unsigned) {} static void IODelay(unsigned) {}
 static bool loud;
-static void IOLog(const char *f, ...) { if (!loud) return; va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
+static unsigned lines;
+static void IOLog(const char *f, ...) { lines++; if (!loud) return; va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
 static std::atomic<uint64_t> clockNs;
 static uint64_t mach_absolute_time() { return clockNs; }
 static void clock_get_uptime(uint64_t *t) { *t = clockNs; }
@@ -245,7 +253,9 @@ struct Machine {
         pad.descriptor = {0x05,0x0d,0x09,0x05,0xa1,1,0x85,1,0x09,0x22,0xa1,2,0x15,0,0x25,1,0x75,1,0x95,2,0x09,0x42,0x09,0x47,0x81,2,0x75,6,0x95,1,0x09,0x51,0x81,2,
             0x05,1,0x26,0xe8,3,0x46,0xe8,3,0x55,0x0e,0x65,0x11,0x75,16,0x09,0x30,0x81,2,0x09,0x31,0x81,2,0xc0,
             0x05,0x0d,0x26,0xff,0x7f,0x75,16,0x09,0x56,0x81,2,0x75,8,0x09,0x54,0x81,2,0x05,9,0x09,1,0x75,1,0x81,2,0x75,7,0x81,3,0xc0,
-            0x05,0x0d,0x09,0x0e,0xa1,1,0x85,4,0x09,0x52,0x75,8,0x95,1,0xb1,2,0xc0};
+            0x05,0x0d,0x09,0x0e,0xa1,1,0x85,4,0x09,0x52,0x75,8,0x95,1,0xb1,2,0xc0,
+            0x05,1,0x09,2,0xa1,1,0x85,2,0x09,1,0xa1,0,0x05,9,0x19,1,0x29,3,0x15,0,0x25,1,0x75,1,0x95,3,0x81,2,0x75,5,0x95,1,0x81,3,
+            0x05,1,0x09,0x30,0x09,0x31,0x15,0x81,0x25,0x7f,0x75,8,0x95,2,0x81,6,0xc0,0xc0};
         before = objects;
         registers[DW_COMP_TYPE / 4] = DW_MAGIC;
         d = new AnathemaI2CHID;
@@ -439,6 +449,132 @@ int main(int argc, char **) {
         h->release(); t->release(); timer->release(); irq->release();
         check(objects == m.before && locks == m.locked, "nothing is left over");
         if (objects != m.before || locks != m.locked) printf("    %d objects, %d locks\n", objects - m.before, locks - m.locked);
+    }
+    puts("a mouse goes silent, or away, with its button down");
+    {
+        auto down = [](const IOHIDDevice *h) { return !h->heard.empty() && h->heard.back().size() > 1 && h->heard.back()[1]; };
+        static const char *const what[] = {"it does not answer: up after a second", "the controller has no registers any more: up after a second",
+            "sleep: up once it is awake", "sleep, and the controller does not come back: up all the same", "it resets: up", "the driver goes: up, before the device is stopped",
+            "it answered in between: a doze is no lift", "two seconds held, with nothing to report: it stays down"};
+        for (int k = 0; k < 8; k++) for (int wired = 0; wired < 2; wired++) {
+            Machine m;
+            if (wired) m.wire();
+            mouse(true); if (wired) AnathemaI2CHID::raised(m.d, m.dev()->interrupt, 1);
+            m.tick();
+            AnathemaI2CDevice *h = m.dev(); h->retain();
+            bool ok = down(h);
+            const size_t had = h->heard.size();
+            auto wait = [&](int ticks) { for (int i = 0; i < ticks; i++) m.tick(); };
+            if (k == 0 || k == 1) {
+                pad.refuses = 1 << 30; if (k) registers[DW_COMP_TYPE / 4] = 0xffffffff;
+                wait(60); ok &= down(h);            // half a second may be a doze
+                wait(400);
+                ok &= !down(h) && h->heard.size() == had + 1;
+                pad.refuses = 0; registers[DW_COMP_TYPE / 4] = DW_MAGIC; wait(300);
+                mouse(true); wait(130); ok &= down(h);
+            } else if (k == 2 || k == 3) {
+                m.d->setPowerState(0, nullptr);
+                if (k == 3) { pad.refuses = 1 << 30; registers[DW_COMP_TYPE / 4] = 0xffffffff; }
+                m.d->setPowerState(1, nullptr); m.tick();
+                ok &= !down(h);
+                registers[DW_COMP_TYPE / 4] = DW_MAGIC; pad.refuses = 0;
+            } else if (k == 4) { h->startUp(); ok &= !down(h); }
+            else if (k == 5) { m.d->willTerminate(m.bus, 0); ok &= !down(h) && !h->late; }
+            else if (k == 6) { for (int i = 0; i < 20; i++) { pad.refuses = 5; wait(40); } ok &= down(h); }
+            else { wait(250); ok &= down(h) && h->heard.size() == had; }
+            if (!ok) printf("    %s, %zu reports, %s\n", wired ? "with an interrupt" : "polled", h->heard.size(), down(h) ? "down" : "up");
+            check(ok, what[k]);
+            h->release();
+        }
+    }
+    {
+        Machine m;                                  // one that says the same again and again as long as it is held
+        AnathemaI2CDevice *h = m.dev();
+        auto hold = [&] { for (int i = 0; i < 300; i++) { while (pad.waiting.size() < 20) pad.waiting.push_back({2, 1, 7, 0}); m.tick(); } };
+        hold(); pad.refuses = 1 << 30; for (int i = 0; i < 400; i++) m.tick();
+        const bool up = !h->heard.back()[1];
+        pad.refuses = 0; pad.waiting.clear(); hold();
+        check(up && h->heard.back()[1], "it is still held when it answers again: down again");
+    }
+    {
+        Machine m; m.wire(); m.multitouch(true);
+        pad.waiting.push_back({1, 3, 100, 0, 100, 0, 0, 0, 1, 1}); m.tick();
+        AnathemaTrackpad *t = m.track(); AnathemaI2CDevice *h = m.dev();
+        for (int i = 0; i < 40; i++) { finger(true, 100 + i, 80 * i); AnathemaI2CHID::raised(m.d, h->interrupt, 1); m.tick(); }
+        const bool was = t->track.down();
+        m.d->willTerminate(m.bus, 0);
+        check(was && !t->track.down() && !t->late, "a finger on the trackpad is lifted when the driver goes");
+    }
+    puts("the interrupt is given up, and works again later");
+    {
+        struct Play {
+            Machine &m; int sent = 0; bool works = true, stuck = false, slow = false; std::vector<std::vector<uint8_t>> all;
+            // one report every 8 ms; the interrupt comes for it before the clock does, or, on a busy machine, after
+            void move(int n) {
+                for (int i = 0; i < n; i++) {
+                    all.push_back({2, 0, (uint8_t)++sent, (uint8_t)(sent >> 8)}); pad.waiting.push_back(all.back());
+                    if (slow && i % 4 == 0) m.tick();
+                    ask(); m.tick();
+                }
+            }
+            void ask() { for (int i = 0; i < (stuck ? 300 : 1); i++) if (works && m.dev()->interrupt->on) { clockNs += 200000; AnathemaI2CHID::raised(m.d, m.dev()->interrupt, 1); } }
+            void rest(int s) { for (int i = 0; i < s * 125; i++) { if (stuck) ask(); m.tick(); } }
+            // but for the empty report that lets go after a wake or a silence: it moves nothing
+            bool whole() { std::vector<std::vector<uint8_t>> h; for (auto &r : m.dev()->heard) if (r[1] | r[2] | r[3]) h.push_back(r); return h == all; }
+        };
+        {
+            Machine m; m.wire(); Play p{m};
+            p.move(50); check(!m.dev()->polled, "it works");
+            p.works = false; for (int i = 0; i < 40; i++) p.move(20);
+            check(m.dev()->polled && !m.dev()->interrupt->on, "it stops: read by the clock");
+            p.works = true; for (int i = 0; i < 40; i++) { p.move(100); p.rest(1); } check(m.dev()->polled && !m.dev()->interrupt->on, "not tried while the pad is used, however long");
+            m.d->giveUp(m.dev(), "again"); p.rest(40); check(!m.dev()->interrupt->on, "nor at once");
+            p.rest(30); check(m.dev()->interrupt->on && m.dev()->polled, "tried after its pause, beside the clock");
+            p.move(100); p.slow = true; p.move(100);
+            check(!m.dev()->polled && m.dev()->interrupt->on && m.dev()->next() >= 250, "it brings the reports: the slow clock is enough");
+            const unsigned said = lines; p.slow = false; p.move(300);
+            check(lines == said, "and is no try any more");
+            check(p.whole(), "no report is lost or comes twice in all this");
+            p.slow = p.works = false; for (int i = 0; i < 40; i++) p.move(20);
+            check(m.dev()->polled && !m.dev()->interrupt->on && p.whole(), "it is lost a second time: the clock again");
+        }
+        {
+            Machine m; m.wire(); Play p{m};
+            p.move(10); p.works = false; for (int i = 0; i < 40; i++) p.move(20);
+            p.rest(35); check(m.dev()->interrupt->on, "a try"); m.d->setPowerState(0, nullptr);
+            check(!m.dev()->interrupt->on, "sleep in the middle of it: off"); m.d->setPowerState(1, nullptr); m.tick(); p.move(30);
+        }
+        {
+            Machine m; m.wire(); Play p{m};
+            p.move(10); p.works = false; for (int i = 0; i < 40; i++) p.move(20);
+            const unsigned had = pad.commands;
+            int tries = 0, last = 0, pause[16] = {};
+            for (int s = 0; s < 6000; s++) {        // a line that is dead: how often is it tried?
+                const bool was = m.dev()->interrupt->on;
+                p.rest(1);
+                if (!was && m.dev()->interrupt->on && tries < 16) { pause[tries++] = s - last; last = s; p.move(30); if (m.dev()->interrupt->on) { tries = 99; break; } }
+            }
+            check(tries == 6 && pause[5] > 900 && pause[1] >= 60, "a dead line: six tries, each after twice the pause, then none");
+            if (tries != 6) printf("    %d tries, pauses %d %d %d %d %d %d s\n", tries, pause[0], pause[1], pause[2], pause[3], pause[4], pause[5]);
+            check(p.whole() && pad.commands == had, "and the pad works all the time as before");
+            m.d->setPowerState(0, nullptr); check(!m.dev()->interrupt->on, "off in sleep");
+            p.works = true; m.d->setPowerState(1, nullptr); m.tick(); p.move(100);
+            check(!m.dev()->polled && p.whole(), "a wake gives it one more, and now it works");
+        }
+        {
+            Machine m; m.wire(); Play p{m};
+            p.move(10); p.stuck = true; p.rest(1);
+            check(m.dev()->polled && !m.dev()->interrupt->on, "a line that does not stop: read by the clock");
+            p.rest(40); check(m.dev()->polled && !m.dev()->interrupt->on, "tried and given up again");
+            p.stuck = false; p.rest(100); p.move(100);
+            check(!m.dev()->polled && p.whole(), "and it works again later");
+        }
+        {
+            Machine m; m.wire(); Play p{m};
+            p.works = false; for (int i = 0; i < 10; i++) p.move(20);
+            p.rest(35); pad.refuses = 1 << 30; p.works = true; for (int i = 0; i < 50; i++) { p.ask(); m.tick(); } p.rest(2); pad.refuses = 0; p.rest(3);
+            p.move(100); check(!m.dev()->polled && p.whole(), "the pad does not answer in the middle of a try: goes on after it");
+        }
     }
     puts("memory runs out in a start, at each place, once and from there on, and in use");
     {

@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <string.h>
 
+enum InputHow { kInputClock, kInputInterrupt };
 enum { kWatchNewMs = 250, kWatchMs = 1000, kWatchLate = 3, kWatchEmpty = 200 };
 
 struct InputWatch {
@@ -34,6 +35,38 @@ static inline bool watch_clock(InputWatch *w, bool data) { return data && ++w->l
 /* when to read by the clock next */
 static inline uint32_t watch_ms(const InputWatch *w) { return w->proven ? kWatchMs : kWatchNewMs; }
 
+/* An interrupt that was given up gets another try: one lost edge must not cost a laptop's battery until the next start.
+ * After a pause that doubles each time, once the device is at rest, it is switched on BESIDE the clock, which goes on at
+ * its full pace. So nothing is lost if it is still dead, and nothing comes twice if it works: whoever reads first has the
+ * report, the other finds none. It works if it brings half of what comes; then the slow clock is enough again. After
+ * kRetryMost tries in vain only a wake gives it another. */
+enum { kRetryFirstMs = 30000, kRetryMost = 6, kRetryRestMs = 2000, kRetryCount = 64, kRetryDead = 16, kRetryLong = 5000 };
+enum RetrySays { kRetryGoesOn, kRetryWorks, kRetryFails };
+struct InputRetry {
+    bool on;                /* it is being tried */
+    uint32_t tries;         /* in a row that ended badly */
+    uint32_t good, late, empty;
+};
+/* given up, after it had brought so many reports: the ms until the next try, 0: none */
+static inline uint32_t retry_lost(InputRetry *r, uint32_t brought) {
+    if (brought >= kRetryLong) r->tries = 0;        /* it had worked: this is a new fault */
+    r->on = false;
+    return ++r->tries > kRetryMost ? 0 : (uint32_t)kRetryFirstMs << (r->tries - 1);
+}
+static inline void retry_start(InputRetry *r) { r->on = true; r->good = r->late = r->empty = 0; }
+/* a look during a try, the clock's first of a tick or the interrupt's: did it find something new? */
+static inline RetrySays retry_look(InputRetry *r, InputHow how, bool data) {
+    if (how == kInputInterrupt) {
+        if (!data) return ++r->empty >= kWatchEmpty ? kRetryFails : kRetryGoesOn;
+        r->good++;
+        r->empty = 0;
+    } else if (!data) return kRetryGoesOn;
+    else r->late++;
+    if (!r->good && r->late >= kRetryDead) return kRetryFails;
+    if (r->good + r->late < kRetryCount) return kRetryGoesOn;
+    return r->good >= r->late ? kRetryWorks : kRetryFails;
+}
+
 /* A device read by the clock alone. One read a tick is too few for a pad that reports every 7 ms, and on a busy machine, where
  * the ticks come late, for one that does every 10: what waits in the device grows until it drops some. So a tick reads on
  * until there is nothing new, but not for ever. */
@@ -52,7 +85,6 @@ static inline bool poll_on(bool data, int reads) { return data && reads < kPollR
  * of a movement; it can't be told better without its pin. The idea of comparing with the last report is iichid's, no
  * code of it is here. */
 enum { kRepeatQuickUs = 500, kRepeatDoubt = 250 };
-enum InputHow { kInputClock, kInputInterrupt };
 enum { kInputPass = 1, kInputGiveUp = 2 };
 enum { kInputBad = -1 };                /* the size for a failed read or a senseless length; 0: "nothing to report" */
 
@@ -61,6 +93,7 @@ struct InputRepeat {
     int size;                           /* of last; 0: none yet */
     bool fresh;                         /* a report since the reset, whose sentinel is a length of 0 too */
     bool honest;                        /* says so when it has nothing to report */
+    bool same;                          /* the last read gave what the one before it gave */
     uint32_t run;                       /* suspicious equal reports in a row */
     uint32_t dropped;
 };
@@ -74,6 +107,7 @@ static inline int input_read(InputRepeat *r, InputWatch *w, const uint8_t *repor
     bool quick = how == kInputInterrupt && quiet_us < kRepeatQuickUs;
     bool same = size > 0 && size == r->size && !memcmp(report, r->last, (size_t)size);
     bool pass = size > 0;
+    r->same = same;
     if (size == 0) {
         r->honest |= r->fresh;
         r->run = 0;

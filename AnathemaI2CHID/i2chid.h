@@ -241,6 +241,37 @@ static inline uint32_t crs_i2c_speed(const uint8_t *crs, size_t len) {
     return 0;
 }
 
+/* The report ids of the mice in a report descriptor (0: its reports have none), at most `most` of them. Not of one that
+ * says where it is instead of how far it went: a report of zeros would send its pointer into the corner. */
+static inline unsigned hid_mice(const uint8_t *d, size_t n, uint8_t *ids, unsigned most) {
+    unsigned page = 0, usage = 0, bits = 0, depth = 0, found = 0;
+    uint8_t id = 0;
+    bool mouse = false, fresh = false, in = false;  /* in a mouse, its report not seen yet, or taken */
+    for (size_t i = 0; i < n;) {
+        const uint8_t b = d[i];
+        const size_t size = b == 0xfe ? (i + 1 < n ? d[i + 1] + 2 : 0) : ((b & 3) == 3 ? 4 : (b & 3));
+        if (i + 1 + size > n) break;
+        unsigned v = 0;
+        for (size_t k = 0; k < size && k < 4; k++) v |= (unsigned)d[i + 1 + k] << (8 * k);
+        if ((b & 0xfc) == 0x04) page = v;
+        else if ((b & 0xfc) == 0x08) usage = v;
+        else if ((b & 0xfc) == 0x84) { id = (uint8_t)v; fresh = mouse; }
+        else if ((b & 0xfc) == 0xa0 && !depth++) fresh = mouse = page == 1 && usage == 2;
+        else if ((b & 0xfc) == 0xc0 && depth && !--depth) mouse = false;
+        else if ((b & 0xfc) == 0x74) bits = v;
+        else if ((b & 0xfc) == 0x80 && mouse) {
+            const bool place = !(v & 5) && bits > 1 && page < 0xff00;       /* neither constant nor relative, and no button */
+            if (fresh) {
+                fresh = false;
+                in = !place && found < most;
+                if (in) ids[found++] = id;
+            } else if (in && place) { found--; in = false; }
+        }
+        i += 1 + size;
+    }
+    return found;
+}
+
 /* A precision touchpad stays in its mouse mode, but its descriptor also declares the touchpad
  * (digitizer) collections; macOS then expects digitizer reports and logs a line for every mouse
  * report, hundreds a second. Leave those collections out when the device has a mouse collection.
