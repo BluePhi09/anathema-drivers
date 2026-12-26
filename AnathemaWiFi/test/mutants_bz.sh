@@ -31,7 +31,7 @@ try $I '(bz ? MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ |' '(false ? MSIX_HW_INT_CAUSES_R
 try $I '~(bz ? CSR_GP_CNTRL_REG_FLAG_MAC_INIT :' '~(false ? CSR_GP_CNTRL_REG_FLAG_MAC_INIT :'
 try $I '~(bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ :' '~(false ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ :'
 try $I 'bz ? CSR_MAC_ADDR_BASE_BZ - CSR_MAC_ADDR0_OTP : 0' '0'
-try $I '(!a1 || bz)' '!a1'
+try $I '(!bz || m[0] || m[1] || m[2] || m[3])' 'true'
 try $I $'	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);\n		IOSleep(20);' $'	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);\n		IOSleep(6);'
 for k in 1 2 3; do try $G "$B" "$N" $k; done
 try $G '(bz ? ((iwl_rx_completion_desc_bz *)' '(false ? ((iwl_rx_completion_desc_bz *)'

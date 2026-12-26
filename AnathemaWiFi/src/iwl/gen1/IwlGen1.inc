@@ -148,6 +148,7 @@ private:
 	void putTfd(DmaBlock &ring, uint32_t idx, uint64_t pa, uint32_t len);
 	int waitAlive(const char *what);
 	int readNvm();
+	bool findMac(const uint8_t *mo, int nMo);
 	int nvmSection(uint16_t sec, uint8_t *out, uint32_t max);
 	int initPaging();
 	int sendPhyCfg(bool init);
@@ -317,11 +318,7 @@ bool IwlGen1Backend::nicInit()
 		LOG("no memory for the rings");
 		return false;
 	}
-	bzero(rxUsed.va, rxUsed.len);
-	bzero(rxStatus.va, rxStatus.len);
-	rxRead = 0;
-	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		((uint64_t *)rxFree.va)[i] = (rxBufs.pa + (uint64_t)i * kRbSize) | (i + 1);
+	rxFill();
 	__sync_synchronize();
 	wrPrph(RFH_RXF_DMA_CFG, 0);
 	wrPrph(RFH_RXF_RXQ_ACTIVE, 0);
@@ -844,6 +841,27 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 	return (int)got;
 }
 
+/* the address: the CSR strap, else the OTP's (iwl_set_hw_address_from_csr); on cards that have neither there, the NVM's MAC
+ * override section, else the WFMP registers (iwm_set_hw_address_8000) */
+bool IwlGen1Backend::findMac(const uint8_t *mo, int nMo)
+{
+	uint8_t m[6];
+	bool sure = macFrom(CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_STRAP, m) || macFrom(CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR1_OTP, m);
+	if (!sure && nMo >= 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM + 6) {
+		memcpy(m, mo + 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM, 6);
+		sure = macOk(m);
+	}
+	if (!sure) {
+		uint32_t a0 = rdPrph(WFMP_MAC_ADDR_0), a1 = rdPrph(WFMP_MAC_ADDR_1);
+		m[0] = a0 >> 24; m[1] = a0 >> 16; m[2] = a0 >> 8; m[3] = a0; m[4] = a1 >> 8; m[5] = a1;
+		sure = macOk(m);
+	}
+	if (!sure && !macRead)
+		return false;
+	keepMac(sure ? m : permMac, sure);
+	return true;
+}
+
 /* iwm_nvm_init + iwm_parse_nvm_data: antennas, channels, whether the firmware wants a country (LAR), the address */
 int IwlGen1Backend::readNvm()
 {
@@ -882,27 +900,10 @@ int IwlGen1Backend::readNvm()
 		return kWiFiErrIO;
 	}
 
-	/* the address: the CSR strap, else the OTP's (iwl_set_hw_address_from_csr); on cards that have neither there,
-	 * the NVM's MAC override section, else the WFMP registers (iwm_set_hw_address_8000) */
-	auto flip = [this](uint32_t a0, uint32_t a1) {
-		mac[0] = a0 >> 24; mac[1] = a0 >> 16; mac[2] = a0 >> 8; mac[3] = a0; mac[4] = a1 >> 8; mac[5] = a1;
-	};
-	auto valid = [this] {
-		static const uint8_t reserved[6] = { 0x02, 0xcc, 0xaa, 0xff, 0xee, 0x00 }, zero[6] = {};
-		return !(mac[0] & 1) && memcmp(mac, zero, 6) && memcmp(mac, reserved, 6);
-	};
-	flip(rd(CSR_MAC_ADDR0_STRAP), rd(CSR_MAC_ADDR1_STRAP));
-	if (!valid())
-		flip(rd(CSR_MAC_ADDR0_OTP), rd(CSR_MAC_ADDR1_OTP));
-	if (!valid() && nMo >= 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM + 6)
-		memcpy(mac, mo + 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM, 6);
-	if (!valid())
-		flip(rdPrph(WFMP_MAC_ADDR_0), rdPrph(WFMP_MAC_ADDR_1));
-	if (!valid()) {
+	if (!findMac(mo, nMo)) {
 		LOG("no MAC address in the NVM");
 		return kWiFiErrIO;
 	}
-	memcpy(permMac, mac, 6);
 	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, LAR %s, MAC %02x:%02x:%02x:%02x:%02x:%02x",
 	    version, skuCaps, validTx, validRx, nChan, lar ? "on" : "off", mac[0], mac[1], mac[2], mac[3], mac[4],
 	    mac[5]);

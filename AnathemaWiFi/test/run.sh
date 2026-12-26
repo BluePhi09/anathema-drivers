@@ -142,6 +142,9 @@ OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
 # the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_bz"
+# faults of the older cards: firmware that dies late in a start, one odd answer to the question for the address
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_intel_faults.cpp $OI -o "$t/test_intel_faults"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_intel_faults"
 # a wrong answer about the country, on every generation: the card's own channels, one line, and it goes on
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_country.cpp $OI -o "$t/test_country"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
