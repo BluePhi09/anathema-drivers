@@ -174,6 +174,10 @@ private:
     struct vmxnet3_txcompdesc *txc;
     uint32_t txProd, txCons, txGen, txcNext, txcGen, txDone;
     AnaTxWatch txWatch;
+    AnaHole hole;
+    uint32_t rxDone, rxSeen;        /* receive reports taken since the start, and how many at the last tick */
+    uint64_t rxTook, rxTookThen;    /* frames the device had for us by its own count: now, and when the last report came */
+    bool rxSettled;
 
     RxRing rx[2];
     struct vmxnet3_rxcompdesc *rxc;
@@ -224,6 +228,7 @@ private:
     void updateLink();
     void askCounters();
     bool counted();
+    bool passedBy();
     bool takesUs();
     bool hwInit();
     void hwStop();
@@ -391,6 +396,8 @@ void AnathemaVMX::initRings() {
     txGen = txcGen = VMXNET3_INIT_GEN;
     rxcNext = 0;
     rxcGen = VMXNET3_INIT_GEN;
+    rxDone = 0;
+    rxSeen = 0xFFFFFFFF;
     segs = segBytes = 0;
     rxUsed[0] = rxUsed[1] = -1;
     rxDropping = false;
@@ -474,6 +481,21 @@ bool AnathemaVMX::counted() {
     const uint8_t *p = (const uint8_t *)&ts->stats;
     for (size_t i = 0; i < sizeof(ts->stats); i++)
         if (p[i] != 0xff) return counts = true;
+    return false;
+}
+
+/* Has the device delivered, or dropped for want of buffers, more since the last report we got? Then a report was lost: every
+ * later one lies behind a place that never gets its new generation. Once a second, after the ring was emptied. */
+bool AnathemaVMX::passedBy() {
+    if (rxDone != rxSeen) {
+        rxSeen = rxDone;
+        rxSettled = false;
+    } else if (!rxSettled) {
+        rxSettled = true;
+        rxTookThen = rxTook;
+    } else {
+        return rxTook != rxTookThen;
+    }
     return false;
 }
 
@@ -766,6 +788,7 @@ bool AnathemaVMX::rxeof() {
         struct vmxnet3_rxcompdesc d = *c;
         if (++rxcNext == kNumRxComp) { rxcNext = 0; rxcGen ^= 1; }
         done++;
+        rxDone++;
 
         if (d.sop && (segs || rxDropping)) {   /* the last frame never ended */
             rxLost[0]++;
@@ -847,12 +870,19 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
             running = versions = false;
             updateLink();
         } else {
+            const struct UPT1_RxStats &d = rs->stats;
+            rxTook = d.ucast_packets + d.mcast_packets + d.bcast_packets + d.nobuffer;
             askCounters();
         }
     }
     if (running) {
         interrupt(NULL, 0);
         updateLink();
+        if (anaHole(&hole, rxcNext, passedBy())) {
+            LOG("receive reports got lost at %u: the device is set up again", rxcNext);
+            if (stats) stats->inputErrors++;
+            needReset = true;
+        }
         if (txWatch.stalled(txCons != txProd, txDone, !linkUp)) {
             LOG("watchdog: nothing sent for %d s, head %u tail %u: the device is set up again", ANA_TX_TIMEOUT, txProd, txCons);
             if (stats) stats->outputErrors++;
