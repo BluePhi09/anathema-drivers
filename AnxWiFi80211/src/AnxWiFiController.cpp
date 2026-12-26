@@ -39,7 +39,11 @@ bool AnxWiFiBus::start(IOService *provider)
 	return true;
 }
 
-void AnxWiFiBus::stop(IOService *provider) { IOService::stop(provider); }
+void AnxWiFiBus::stop(IOService *provider)
+{
+	anxFwGone(this);                        /* a thread waiting for our firmware holds us: the kext could not be unloaded */
+	IOService::stop(provider);
+}
 
 void AnxWiFiBus::free()
 {

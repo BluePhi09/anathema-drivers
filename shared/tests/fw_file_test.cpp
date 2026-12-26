@@ -87,6 +87,7 @@ int anx_fw_pin_index(const char *n) { return strcmp(n, "a.bin") ? -1 : 0; } int 
 #define KERNEL
 class IOService;
 bool anxFwAwait(IOService *nub, const char *driver);
+void anxFwGone(IOService *nub);
 #include "fw_file.inc"
 
 static void ms(int n) { std::this_thread::sleep_for(std::chrono::milliseconds(n)); }
@@ -112,6 +113,15 @@ int main()
 		T(registered == 1, "the card is not started once its file is there (round %d)", round);
 		T(anx_fw_need(names, 1) && anx_fw_get("a.bin", &d, &n) && n == 9000 && d[8999] == 7, "the file is not in memory");
 		unload("unloaded with the file in memory", card);
+	}
+	/* the card's own object goes while a thread waits for its file; another card's goes on waiting */
+	for (int round = 0; round < 3; round++) {
+		file = 0; registered = 0; still = true; auto *other = new IOService;
+		T(!anx_fw_need(names, 1) && anxFwAwait(card, "t") && !anx_fw_need(names, 1) && anxFwAwait(other, "t"), "nobody waits for two cards"); ms(round * 7);
+		card->inactive = true; anxFwGone(card);
+		T(card->refs == 1, "the stopped card is still held %d times", card->refs.load()); T(other->refs == 2, "the other card's thread has gone");
+		still = false; file = 1; anxFwGone(card); for (int i = 0; i < 200 && !registered; i++) ms(5);
+		T(registered == 1, "the other card is not started"); card->inactive = false; card->removeProperty(""); unload("after one card went", other); delete other;
 	}
 	card->release(); anxFwStop(); T(!memory, "a stop of a driver that never waited");
 	printf("fw_file: %s\n", bad ? "FAILED" : "ok"); return bad != 0;

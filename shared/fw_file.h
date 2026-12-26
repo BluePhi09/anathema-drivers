@@ -47,6 +47,8 @@ class IOService;
 /* after a start() that failed, on the same thread: if its anx_fw_need() found files missing, wait for them and register
  * `nub` again. Each card waits for its own files only, whatever another one lacks; true: somebody waits */
 bool anxFwAwait(IOService *nub, const char *driver);
+/* `nub` is inactive (from its stop()): returns once no thread waits for it or holds it any more */
+void anxFwGone(IOService *nub);
 #endif
 #endif
 #endif

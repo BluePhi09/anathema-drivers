@@ -27,9 +27,11 @@ struct Need {
 };
 static Need gNeed[8];
 
-// The waiting threads run this kext's code, and nothing else stops an unload while they sleep: anxFwStop() ends them.
+// The waiting threads run this kext's code and hold what they wait for, which can be an object of the driver: the kernel then
+// refuses to unload the kext. anxFwGone() ends the thread of one card, anxFwStop() all of them.
 static IOLock *volatile gLock;
-static unsigned gWaiters;       // under gLock, as gStop
+static unsigned gWaiters;       // under gLock, as all of these
+static IOService *gHeld[8];     // what they hold
 static bool gStop;
 
 static void noteNeed(uint64_t pins)
@@ -199,6 +201,28 @@ struct Wait {
 	uint64_t pins;
 };
 
+// gLock is held in both
+static bool enter(IOService *nub)
+{
+	for (auto &h : gHeld)
+		if (!h) {
+			h = nub;
+			gWaiters++;
+			return true;
+		}
+	return false;
+}
+
+static void leave(IOService *nub)
+{
+	for (auto &h : gHeld)
+		if (h == nub) {
+			h = nullptr;
+			gWaiters--;
+			return;
+		}
+}
+
 static bool stopped()
 {
 	IOLockLock(gLock);
@@ -207,12 +231,12 @@ static bool stopped()
 	return s;
 }
 
-static void nap(uint32_t ms)
+static void nap(IOService *nub, uint32_t ms)
 {
 	AbsoluteTime until;
 	clock_interval_to_deadline(ms, kMillisecondScale, reinterpret_cast<uint64_t *>(&until));
 	IOLockLock(gLock);
-	while (!gStop && IOLockSleepDeadline(gLock, &gStop, until, THREAD_UNINT) != THREAD_TIMED_OUT)
+	while (!gStop && !nub->isInactive() && IOLockSleepDeadline(gLock, &gStop, until, THREAD_UNINT) != THREAD_TIMED_OUT)
 		;
 	IOLockUnlock(gLock);
 }
@@ -237,7 +261,7 @@ static void waiter(void *arg, wait_result_t)
 		}
 		// the Data volume comes within the first minutes; later only the companion app can bring a file
 		uint32_t s = t < 180 ? 2 : 15;
-		nap(s * 1000);
+		nap(w.nub, s * 1000);
 		if (t < 180)
 			t += s;
 	}
@@ -245,10 +269,27 @@ static void waiter(void *arg, wait_result_t)
 		w.nub->removeProperty(kMissing);
 	w.nub->release();
 	IOLockLock(gLock);
-	gWaiters--;
+	leave(w.nub);
 	IOLockWakeup(gLock, &gWaiters, false);
 	IOLockUnlock(gLock);
 	// returning ends the thread in the kernel's code, not in ours
+}
+
+void anxFwGone(IOService *nub)
+{
+	if (!gLock)
+		return;
+	IOLockLock(gLock);
+	IOLockWakeup(gLock, &gStop, false);
+	for (;;) {
+		bool held = false;
+		for (auto h : gHeld)
+			held |= h == nub;
+		if (!held)
+			break;
+		IOLockSleep(gLock, &gWaiters, THREAD_UNINT);
+	}
+	IOLockUnlock(gLock);
 }
 
 void anxFwStop()
@@ -298,12 +339,13 @@ bool anxFwAwait(IOService *nub, const char *driver)
 	nub->retain();
 	publish(nub, pins);
 	IOLockLock(gLock);
-	gWaiters++;
+	bool room = enter(nub);
 	IOLockUnlock(gLock);
 	thread_t t;
-	if (kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
+	if (!room || kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
 		IOLockLock(gLock);
-		gWaiters--;
+		if (room)
+			leave(nub);
 		IOLockUnlock(gLock);
 		nub->removeProperty(kMissing);
 		nub->release();

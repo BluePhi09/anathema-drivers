@@ -18,6 +18,9 @@ file freed, still offered|s/(IOFreeAligned\(const_cast[^\n]*\n)\t\t\tgData\[i\] 
 property stays|s/w\.nub->removeProperty\(kMissing\);/;/
 card not given back|s/\tw\.nub->release\(\);\n//
 stop stays on|s/\t\tgStop = false;\n//
+thread does not see its card go|s/ && !nub->isInactive\(\) && IOLock/ \&\& IOLock/
+card's thread not waited for|s/held \|= h == nub;/;/
+waits for all cards' threads|s/held \|= h == nub;/held |= h != nullptr;/
 lock not freed|s/\t\tIOLockFree\(gLock\);\n//
 M
 echo "fw_file mutants: $i tried, $missed missed"; [ $missed = 0 ]
