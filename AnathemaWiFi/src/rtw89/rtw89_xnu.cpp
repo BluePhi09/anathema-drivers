@@ -82,6 +82,21 @@ bool work(bool hard)
 	return all & RTW_LNX_WORK;
 }
 
+/* disable() only keeps an interrupt from us, macOS still takes every one of them (one processor's worth in a storm):
+ * the card itself has to send none. A register that reads all ones is a card that is gone; coming back restores it. */
+void cardInterrupts(bool on)
+{
+	uint8_t at = 0;
+	if (!card.pci->findPCICapability(kIOPCIMSICapability, &at) || !at)
+		return;
+	uint16_t control = card.pci->configRead16(at + 2);
+	if (control == 0xffff || (!on && !(control & 1)))
+		return;
+	if (!on)                                /* (without messages it would use its wire) */
+		card.pci->configWrite16(kIOPCIConfigCommand, card.pci->configRead16(kIOPCIConfigCommand) | 0x400);
+	card.pci->configWrite16(at + 2, on ? control | 1 : control & ~1);
+}
+
 /* COUNT: macOS makes one call of the interrupts that came since the last one */
 void onIrq(OSObject *, IOInterruptEventSource *, int count)
 {
@@ -95,6 +110,7 @@ void onIrq(OSObject *, IOInterruptEventSource *, int count)
 	if (card.burst > kStormIrqs && card.polling && card.irq && !card.stormEnd) {
 		card.stormEnd = now + kStormSeconds * 1000000000ull;
 		card.irq->disable();
+		cardInterrupts(false);
 		card.poller->setTimeoutMS(kStormMs);
 		if (!card.stormSaid)
 			LOG("the card interrupts without end: polling for %d s each time", kStormSeconds);
@@ -118,6 +134,7 @@ void onTimer(OSObject *, IOTimerEventSource *)
 		card.stormEnd = 0;
 		card.burst = 0;
 		card.burstAt = rtw_os_now_ns();
+		cardInterrupts(true);
 		if (card.irq)
 			card.irq->enable();
 	}
@@ -259,6 +276,8 @@ void rtw_xnu_run(bool on)
 void rtw_xnu_detach(void)
 {
 	rtw_xnu_run(false);
+	if (card.stormEnd)
+		cardInterrupts(true);           /* (as macOS left it, for the next driver) */
 	if (card.irq) { card.irq->disable(); card.wl->removeEventSource(card.irq); OSSafeReleaseNULL(card.irq); }
 	if (card.poller) { card.wl->removeEventSource(card.poller); OSSafeReleaseNULL(card.poller); }
 	if (card.soft) { card.soft->disable(); card.wl->removeEventSource(card.soft); }
