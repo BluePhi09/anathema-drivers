@@ -974,6 +974,7 @@ ar9300_reset_tx_status_ring(struct ath_hal *ah)
     ahp->ts_tail = 0;
 
     /* Zero out the status descriptors */
+    if (ahp->ts_ring != NULL)	/* ANX: none yet at the first reset */
     OS_MEMZERO((void *)ahp->ts_ring, ahp->ts_size * sizeof(struct ar9300_txs));
     HALDEBUG(ah, HAL_DEBUG_QUEUE,
         "%s: TS Start 0x%x End 0x%x Virt %p, Size %d\n", __func__,

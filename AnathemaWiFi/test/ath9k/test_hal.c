@@ -73,6 +73,8 @@ int main(int argc, char **argv)
 		CHECK(info.rx_depth[0] >= 8 && info.rx_depth[1] >= 16);
 		n = a9k_hal_channels(h, ch, 80);
 		CHECK(n >= 11);
+		for (int i = 0; !c && i < n; i++) printf("%s%u%s%s%s%s", i ? " " : "  ", ch[i].freq, ch[i].ht40_up ? "+" : "", ch[i].ht40_down ? "-" : "", ch[i].passive ? "p" : "", ch[i].radar ? "r" : "");
+		if (!c) printf("\n");
 		for (int i = 0; i < n; i++)
 			for (int w = -1; w <= 1; w++) {
 				if (w > 0 ? !ch[i].ht40_up : w < 0 ? !ch[i].ht40_down : 0) continue;
