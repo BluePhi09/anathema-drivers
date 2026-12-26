@@ -51,6 +51,8 @@ extern uint32_t	qwx_debug;
 #define DNPRINTF(n,x...)
 #endif
 
+#include "../mlme/tx_meter.h"
+
 struct qwx_softc;
 
 #define ATH11K_EXT_IRQ_GRP_NUM_MAX 11
@@ -876,6 +878,8 @@ struct qwx_rx_data {
 };
 
 struct qwx_tx_data {
+	uint64_t at;		/* when it was given to the card (ms), and as the how-many-eth */
+	uint32_t nth;
 	struct ieee80211_node *ni;
 	struct mbuf	*m;
 	bus_dmamap_t	map;
@@ -1843,6 +1847,8 @@ struct qwx_softc {
 	int				sc_joined;	/* how far qwx_card_auth/assoc/run got: 0..3 */
 	struct qwx_node			sc_bss;		/* the one node: the AP we are with */
 	int				scan_subset;	/* scan only the channels in scan_chans */
+	uint8_t			scan_ie[16];	/* elements for the probe requests */
+	uint16_t		scan_ie_len;
 	int				scan_passive;
 	uint8_t				scan_chans[howmany(IEEE80211_CHAN_MAX + 1, NBBY)];
 
@@ -1885,7 +1891,10 @@ struct qwx_softc {
 
 	/* frames the chip is done with, and when that last moved (ms): the transmit watchdog in qwx_xnu.c */
 	uint32_t		sc_tx_done, sc_tx_done_seen;
-	uint64_t		sc_tx_done_at;
+	struct anx_tx_meter	sc_tx_meter;			/* how many data frames the card may have now */
+	uint32_t		sc_tx_nth, sc_tx_done_nth;	/* data frames given to the card; the latest one reported */
+	int			sc_tx_doubt, sc_tx_asked;	/* the watchdog took frames back; it sent an empty one */
+	uint64_t		sc_tx_done_at, sc_tx_look_at;
 	uint32_t		qfullmsk;
 #define	QWX_MGMT_QUEUE_ID	31
 

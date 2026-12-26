@@ -335,7 +335,7 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 	qwx_peer_frags_flush(sc, peer);
 
 	if (k->k_flags & IEEE80211_KEY_GROUP) {
-		flags |= WMI_KEY_GROUP | WMI_KEY_TX_USAGE;
+		flags |= WMI_KEY_GROUP;	/* (as ath11k: a station doesn't send with it) */
 		peer->sec_type_grp = qwx_dp_tx_get_encrypt_type(k->k_cipher);
 	} else {
 		flags |= WMI_KEY_PAIRWISE;
@@ -418,6 +418,7 @@ qwx_clear_hwkeys(struct qwx_softc *sc, struct ath11k_peer *peer)
 
 	for (k_id = 0; k_id <= WMI_MAX_KEY_INDEX; k_id++) {
 		arg.key_idx = k_id;
+		arg.key_flags = k_id ? WMI_KEY_GROUP : WMI_KEY_PAIRWISE;
 
 		sc->install_key_done = 0;
 		ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
@@ -7936,12 +7937,13 @@ qwx_qmi_request_target_cap(struct qwx_softc *sc)
 	if (!strncmp(fw_build_id, QWX_FW_BUILD_ID_MASK, fw_build_id_mask_len))
 		fw_build_id = fw_build_id + fw_build_id_mask_len;
 
-	DPRINTF("%s: chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x\n",
+	/* (what a tester's report must say: the board data is chosen by the first and third) */
+	printf("%s: chip_id 0x%x chip_family 0x%x board_id 0x%x soc_id 0x%x\n",
 	    sc->sc_dev.dv_xname,
 	    sc->qmi_target.chip_id, sc->qmi_target.chip_family,
 	    sc->qmi_target.board_id, sc->qmi_target.soc_id);
 
-	DPRINTF("%s: fw_version 0x%x fw_build_timestamp %s fw_build_id %s\n",
+	printf("%s: fw_version 0x%x fw_build_timestamp %s fw_build_id %s\n",
 	    sc->sc_dev.dv_xname, sc->qmi_target.fw_version,
 	    sc->qmi_target.fw_build_timestamp, fw_build_id);
 
@@ -8308,8 +8310,9 @@ qwx_core_fetch_bdf(struct qwx_softc *sc, const u_char **boardfw,
 	if (!ret)
 		return 0;
 
-	DPRINTF("%s: failed to fetch board data for %s from %s\n",
-	    sc->sc_dev.dv_xname, boardname, ATH11K_BOARD_API2_FILE);
+	printf("%s: no board data for %s, for the same without a variant, or "
+	    "for %s in %s\n", sc->sc_dev.dv_xname, boardname,
+	    chip_id_boardname, ATH11K_BOARD_API2_FILE);
 	return ret;
 }
 
@@ -8591,14 +8594,14 @@ qwx_qmi_event_load_bdf(struct qwx_softc *sc)
 	int ret;
 
 	ret = qwx_qmi_request_target_cap(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to request qmi target capabilities: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
 	ret = qwx_qmi_request_device_info(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to request qmi device info: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -8607,8 +8610,9 @@ qwx_qmi_event_load_bdf(struct qwx_softc *sc)
 	if (sc->hw_params.supports_regdb)
 		qwx_qmi_load_bdf_qmi(sc, 1);
 
+	/* (its errors are positive ones: a card without its calibration must not start) */
 	ret = qwx_qmi_load_bdf_qmi(sc, 0);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to load board data file: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -10499,7 +10503,7 @@ qwx_qmi_firmware_start(struct qwx_softc *sc, enum ath11k_firmware_mode mode)
 
 	if (sc->hw_params.fw_wmi_diag_event) {
 		ret = qwx_qmi_wlanfw_wlan_ini_send(sc, 1);
-		if (ret < 0) {
+		if (ret) {
 			printf("%s: qmi failed to send wlan fw ini: %d\n",
 			    sc->sc_dev.dv_xname, ret);
 			return ret;
@@ -15408,6 +15412,8 @@ qwx_dp_tx_free_txbuf(struct qwx_softc *sc, int msdu_id,
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
+		if ((int32_t)(tx_data->nth - sc->sc_tx_done_nth) > 0)
+			sc->sc_tx_done_nth = tx_data->nth;
 
 		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
@@ -15562,7 +15568,9 @@ qwx_dp_tx_complete_msdu(struct qwx_softc *sc, struct dp_tx_ring *tx_ring,
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
-	
+		if ((int32_t)(tx_data->nth - sc->sc_tx_done_nth) > 0)
+			sc->sc_tx_done_nth = tx_data->nth;
+
 		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
 			sc->sc_tx_done++;
@@ -15617,6 +15625,7 @@ qwx_dp_tx_completion_handler(struct qwx_softc *sc, int ring_id)
 	struct hal_srng *status_ring = &sc->hal.srng_list[hal_ring_id];
 	struct hal_tx_status ts = { 0 };
 	struct dp_tx_ring *tx_ring = &dp->tx_ring[ring_id];
+	int was = tx_ring->queued;
 	uint32_t *desc;
 	uint32_t msdu_id;
 	uint8_t mac_id;
@@ -15688,6 +15697,7 @@ qwx_dp_tx_completion_handler(struct qwx_softc *sc, int ring_id)
 		qwx_dp_tx_complete_msdu(sc, tx_ring, msdu_id, &ts);
 	}
 
+	anx_tx_meter_done(&sc->sc_tx_meter, was - tx_ring->queued, tx_ring->queued, qwx_os_uptime_ns() / 1000000);
 	if (tx_ring->queued < sc->hw_params.tx_ring_size - 1) {
 		sc->qfullmsk &= ~(1 << ring_id);
 		if (sc->qfullmsk == 0)
@@ -18925,6 +18935,40 @@ qwx_wmi_send_peer_delete_cmd(struct qwx_softc *sc, const uint8_t *peer_addr,
 	return 0;
 }
 
+/* The firmware throws away what it has for the peer; the frames are reported as removed. From ath11k's
+ * ath11k_wmi_send_peer_flush_tids_cmd(). It says nothing when it is done, but takes commands in their order */
+int
+qwx_wmi_send_peer_flush_tids_cmd(struct qwx_softc *sc, const uint8_t *peer_addr,
+    uint8_t vdev_id, uint8_t pdev_id, uint32_t tids)
+{
+	struct qwx_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
+	struct wmi_peer_flush_tids_cmd *cmd;
+	struct mbuf *m;
+	int ret;
+
+	m = qwx_wmi_alloc_mbuf(sizeof(*cmd));
+	if (!m)
+		return ENOMEM;
+
+	cmd = (struct wmi_peer_flush_tids_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_FLUSH_TIDS_CMD) |
+	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+
+	IEEE80211_ADDR_COPY(cmd->peer_macaddr.addr, peer_addr);
+	cmd->vdev_id = vdev_id;
+	cmd->peer_tid_bitmap = tids;
+
+	ret = qwx_wmi_cmd_send(wmi, m, WMI_PEER_FLUSH_TIDS_CMDID);
+	if (ret) {
+		if (ret != ESHUTDOWN)
+			printf("%s: failed to send WMI_PEER_FLUSH_TIDS cmd\n",
+			    sc->sc_dev.dv_xname);
+		m_freem(m);
+	}
+	return ret;
+}
+
 int
 qwx_wmi_vdev_install_key(struct qwx_softc *sc,
     struct wmi_vdev_install_key_arg *arg, uint8_t pdev_id)
@@ -20326,9 +20370,8 @@ qwx_core_qmi_firmware_ready(struct qwx_softc *sc)
 	}
 
 	if (!sc->attached) {
-		printf("%s: %s fw 0x%x address %s\n", sc->sc_dev.dv_xname,
-		    sc->hw_params.name, sc->qmi_target.fw_version,
-		    ether_sprintf(sc->mac_addr));
+		printf("%s: %s fw 0x%x\n", sc->sc_dev.dv_xname,
+		    sc->hw_params.name, sc->qmi_target.fw_version);
 	}
 
 	ret = qwx_core_pdev_create(sc);
@@ -20393,7 +20436,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	sc->expect_fwmem_req = 1;
 
 	ret = qwx_qmi_fw_ind_register_send(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to send qmi firmware indication: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		sc->expect_fwmem_req = 0;
@@ -20401,7 +20444,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	}
 
 	ret = qwx_qmi_host_cap_send(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: failed to send qmi host cap: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		sc->expect_fwmem_req = 0;
@@ -20419,7 +20462,7 @@ qwx_qmi_event_server_arrive(struct qwx_softc *sc)
 	}
 
 	ret = qwx_qmi_event_load_bdf(sc);
-	if (ret < 0) {
+	if (ret) {
 		printf("%s: qmi failed to download BDF:%d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -22700,9 +22743,9 @@ qwx_reg_update_chan_list(struct qwx_softc *sc, uint8_t pdev_id)
 		ch->antennamax = channel->ic_antgain * 2;
 
 		if (IEEE80211_IS_CHAN_A(channel))
-			ch->phy_mode = MODE_11NA_HT20;
+			ch->phy_mode = MODE_11A;	/* (as ath11k) */
 		else
-			ch->phy_mode = MODE_11NG_HT20;
+			ch->phy_mode = MODE_11G;
 #ifdef notyet
 		if (channel->band == NL80211_BAND_6GHZ &&
 		    cfg80211_channel_is_psc(channel))
@@ -23513,7 +23556,7 @@ qwx_mac_op_add_interface(struct qwx_pdev *pdev)
 		goto err;
 	}
 
-	arvif->txpower = 40;	/* (qwx_auth() sets the channel's) */
+	arvif->txpower = 0;	/* no limit is sent before qwx_auth() sets the channel's, as ath11k */
 	ret = qwx_mac_txpower_recalc(sc, pdev);
 	if (ret)
 		goto err_peer_del;
@@ -24765,6 +24808,11 @@ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
 		return ENOSPC;
 	}
 
+	/* The next free place: frames aren't reported in their order, and one whose report was lost keeps its place for a
+	 * while. Waiting for it would stop everything */
+	for (off = 0; off < sc->hw_params.tx_ring_size &&
+	    tx_ring->data[tx_ring->cur].m != NULL; off++)
+		tx_ring->cur = (tx_ring->cur + 1) % sc->hw_params.tx_ring_size;
 	msdu_id = tx_ring->cur;
 	tx_data = &tx_ring->data[msdu_id];
 	if (tx_data->m != NULL) {
@@ -24877,6 +24925,8 @@ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
 		return ENOMEM;
 	}
 
+	tx_data->at = qwx_os_uptime_ns() / 1000000;
+	tx_data->nth = ++sc->sc_tx_nth;
 	tx_data->m = m;
 	tx_data->ni = ni;
 
@@ -25322,6 +25372,14 @@ qwx_scan(struct qwx_softc *sc, int bgscan)
 	qwx_wmi_start_scan_init(sc, arg);
 	arg->vdev_id = arvif->vdev_id;
 	arg->scan_id = ATH11K_SCAN_ID;
+
+	/* what a probe request says of us: qwx_card_scan() */
+	arg->extraie.ptr = sc->scan_ie;
+	arg->extraie.len = sc->scan_ie_len;
+
+	/* (as ath11k: others' probe requests are not for us) */
+	if (sc->hw_params.single_pdev_only)
+		arg->scan_f_filter_prb_req = 1;
 
 	/* (no name asked for, but not a passive scan: one empty name, which
 	 * makes the firmware send wildcard probe requests) */
