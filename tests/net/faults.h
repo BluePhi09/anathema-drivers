@@ -17,8 +17,8 @@ static void breakIt(Fault f) {        // while it is gone or answers nonsense it
 	fault = f; uint32_t c = ccfg(4, 2); if (f == kOnes || f == kRandom) ccfgw(4, c & ~4u, 2);
 }
 static void faultNow() { breakIt(nextFault); }
-static void powerCycle() {            // it lost its power: everything in it is as at the start, IOPCIFamily gives it its addresses again
-	faultAt = 0; fault = kFine; mangle(0, 0, 4); stuckIrq = false; qmpDo("\"system_reset\""); usleep(100000); setupDevice(command); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0;
+static void powerCycle(bool blank = false) {   // it lost its power: everything in it is as at the start, IOPCIFamily gives it its addresses again; blank: nobody does
+	faultAt = 0; fault = kFine; mangle(0, 0, 4); stuckIrq = false; qmpDo("\"system_reset\""); usleep(100000); if (blank) { busOn = false; return; } setupDevice(command); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0;
 }
 static void nonsense() {              // in the memory the card writes to; the frames' buffers are data anyway
 	std::vector<std::pair<uint64_t, uint64_t>> small; for (auto &l : live) if (l.second <= 65536) small.push_back(l);
@@ -69,6 +69,7 @@ static void failing(Fault f, const char *name) {
 	// in use
 	uint64_t l = logged; stuckIrq = odd; breakIt(f); use(odd ? 300000 : 60000, odd); costs((n + " in use").c_str()); quietLog((n + " in use").c_str(), l, odd ? 400 : 12);
 	powerCycle(); again((n + " in use").c_str()); costs((n + " in use, back").c_str());
+	if (f == kOnes) { breakIt(f); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space"); }
 	// asleep: gone, slow or odd when it wakes
 	upDown(false); drv->setPowerState(0, drv); breakIt(f); l = logged; timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); use(5000, odd); costs((n + " after waking").c_str());
 	powerCycle(); again((n + " after waking").c_str());

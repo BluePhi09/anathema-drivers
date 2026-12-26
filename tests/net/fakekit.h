@@ -209,9 +209,11 @@ struct IOPCIDevice : IOService {
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }
 	IOReturn getInterruptType(int i, int *type) { if (i > 1) return kIOReturnNoResources; *type = i ? kIOInterruptTypePCIMessaged : 0; if (i && !findPCICapability(5)) return kIOReturnNoResources; return 0; }
 	IOReturn configureInterrupts(int, int, int, int = 0) { return 0; }
-	UInt32 kept[16]; bool keeps = false;    // the family's store: one restore uses it up
-	IOReturn saveDeviceState(IOOptionBits = 0) { for (int i = 0; i < 16; i++) kept[i] = cfg(i * 4, 4); keeps = true; return 0; }
-	IOReturn restoreDeviceState(IOOptionBits = 0) { if (!keeps) return kIOReturnError; keeps = false; for (int i = 4; i < 10; i++) cfgw(i * 4, kept[i], 4); cfgw(4, kept[1], 2); return 0; }
+	UInt32 kept[16], keptMSI[4]; bool keeps = false;    // the family's store: one restore uses it up
+	IOReturn saveDeviceState(IOOptionBits = 0) { for (int i = 0; i < 16; i++) kept[i] = cfg(i * 4, 4); UInt8 c = 0; findPCICapability(5, &c); if (c) for (int i = 0; i < 16; i += 4) keptMSI[i / 4] = cfg(c + i, 4); keeps = true; return 0; }
+	static inline bool restoring;                // the family writes the command back as it was: the chip is fresh from its reset then, its rings are off
+	IOReturn restoreDeviceState(IOOptionBits = 0) { if (!keeps) return kIOReturnError; keeps = false; for (int i = 4; i < 10; i++) cfgw(i * 4, kept[i], 4); restoring = true; cfgw(4, kept[1], 2); restoring = false;
+		UInt8 c = 0; findPCICapability(5, &c); if (c) { for (int i = 4; i < 16; i += 4) cfgw(c + i, keptMSI[i / 4], 4); cfgw(c, keptMSI[0], 4); } return 0; }
 	UInt8 getBusNumber() { return 0; } UInt8 getDeviceNumber() { return 4; } UInt8 getFunctionNumber() { return 0; }
 };
 
