@@ -54,6 +54,7 @@ struct IOWorkLoop : Obj {
 	typedef std::function<IOReturn()> Action;
 	IOReturn runAction(Action f, OSObject *) { gate++; IOReturn r = f(); gate--; return r; }
 	int gate = 0; std::vector<std::function<void()>> queued; std::vector<Source *> chain;
+	IOReturn runAction(IOReturn (*f)(OSObject *, void *, void *, void *, void *), OSObject *o) { gate++; IOReturn r = f(o, 0, 0, 0, 0); gate--; return r; }
 	bool inGate() { return gate > 0; }
 	void removeEventSource(void *) {}
 	int addEventSource(Source *s) { s->retain(); chain.push_back(s); return 0; }
@@ -205,15 +206,16 @@ struct Backend { void disconnect(int) {} void powerOff() {} };
 struct Glue : Obj {
 	CCStream *stream; bool stopped = false, freed = false;
 	explicit Glue(CCStream *s) : Obj("glue"), stream(s) { s->retain(); retain(); }
+	IOWorkLoop *loop = nullptr;
 	void stop() { CHECK(!stopped); CHECK(!freed); stopped = true; }  /* page fault in WCLController::stop */
-	void freeResources() { CHECK(stopped); CHECK(!freed); freed = true; OSSafeReleaseNULL(stream); release(); }
+	void freeResources() { CHECK(stopped); CHECK(!freed); CHECK(loop && loop->inGate()); /* or its sources may be running */ freed = true; OSSafeReleaseNULL(stream); release(); }
 };
 static void anx_IO80211Glue_freeResources(OSObject *g) { static_cast<Glue *>(g)->freeResources(); }
 struct AnxWiFiController;
 struct Family : IOService {
 	Glue *glue = nullptr; IOWorkLoop *loop = nullptr;
 	Family() : IOService("interface") {}
-	void stop(IOService *) override { CHECK(glue); if (Glue *g = glue) { g->retain(); loop->queued.push_back([g] { g->stop(); g->release(); }); } }
+	void stop(IOService *) override { CHECK(glue); if (Glue *g = glue) { g->loop = loop; g->retain(); loop->queued.push_back([g] { g->stop(); g->release(); }); } }
 	void free() override { OSSafeReleaseNULL(glue); IOService::free(); }
 };
 struct AnxStaInterface : Family {
