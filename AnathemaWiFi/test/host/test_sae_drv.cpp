@@ -8,9 +8,9 @@
 #include "test_pmf_drv.cpp"
 #undef main
 
-enum { kAtOnce = 1, kNoCommit = 2, kNoConfirm = 4, kLoseCommit = 8, kLoseConfirm = 16, kTokens = 32, kForged = 64, kFlood = 128, kSay15 = 256 };
+enum { kAtOnce = 1, kNoCommit = 2, kNoConfirm = 4, kLoseCommit = 8, kLoseConfirm = 16, kTokens = 32, kForged = 64, kFlood = 128, kSay15 = 256, kOdd = 512, kOddConfirm = 1024 };
 struct Wpa3 : Ap {
-	struct anx_sae s; bool h2e; int how; const char *pass; bool there = false, answered = false; int lost = 0, tokens = 0; uint64_t t0 = 0;
+	struct anx_sae s; bool h2e; int how; const char *pass; bool there = false, answered = false; int lost = 0, tokens = 0; uint64_t t0 = 0; std::function<void(Bytes &)> odd;
 	Wpa3(const FakeCard &c, bool h, int w, Net n = kRequired, const char *pw = "correct horse", int sw = 1, bool sw2 = true)
 	    : Ap(((kitBootArg2 = sw2 ? "anxwifi_sae" : nullptr), c), n, sw), h2e(h), how(w), pass(pw)
 	{
@@ -41,6 +41,7 @@ struct Wpa3 : Ap {
 			for (auto &x : r) x = (uint8_t)rand();
 			r[0] = r[32] = 0x55;
 			T(!anx_sae_commit(&s, r), "commit"); l = anx_sae_commit_body(&s, f);
+			if (how & kOdd) { Bytes x((const char *)f, l); odd(x); clear(0xb0, x); there = false; return true; }
 			if (how & kForged) {                    /* somebody is faster, with nonsense and with our own frame */
 				Bytes own((const char *)q, n); own[4] = f[4]; clear(0xb0, own);
 				uint8_t x[104]; memcpy(x, f, 104); x[50] ^= 1; say(x, 104);
@@ -58,6 +59,7 @@ struct Wpa3 : Ap {
 		}
 		answered = true;
 		if (how & kNoConfirm) return true;
+		if (how & kOddConfirm) { Bytes x = B({ 3, 0, 2, 0, 0, 0, 1, 0 }) + Bytes(32, 7); odd(x); clear(0xb0, x); return true; }
 		if ((how & kLoseConfirm) && lost++ < 2) return true;
 		if (anx_sae_input(&s, q, n) != ANX_SAE_DONE) {
 			if (how & kSay15) clear(0xb0, B({ 3, 0, 2, 0, 15, 0 }));
@@ -104,9 +106,10 @@ static void good(const FakeCard &c, bool h, int how, Net n, const char *what)
 	T(a.go() == kWiFiOK, "%s: a second time", what);
 }
 
-static void bad_(const FakeCard &c, bool h, int how, int want, const char *what, const char *pw = "correct horse")
+static void bad_(const FakeCard &c, bool h, int how, int want, const char *what, const char *pw = "correct horse", std::function<void(Bytes &)> odd = nullptr)
 {
 	Wpa3 a(c, h, how);
+	a.odd = odd;
 	if (how & kTokens) a.tokens = 100;              /* without end */
 	int r = a.go(pw);
 	T(r == want && !a.joined(), "%s: %d, not %d (%s)", what, r, want, kitLastLog);
@@ -115,6 +118,37 @@ static void bad_(const FakeCard &c, bool h, int how, int want, const char *what,
 	a.clean(what);
 	a.how = 0; a.there = false;
 	T(a.go() == kWiFiOK, "%s: the next join: %s", what, kitLastLog);
+}
+
+/* an access point that answers, but nothing that can be used: refusals end it at once, nonsense is passed over until the time is up */
+static void nonsense(const FakeCard &c, bool h)
+{
+	static const uint8_t order[32] = { 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51 };
+	const Bytes r((const char *)order, 32);
+	auto odd = [&](int how, int want, const char *what, std::function<void(Bytes &)> f) {
+		bad_(c, h, how, want, what, "correct horse", f);
+	};
+	auto status = [](int st) { return [st](Bytes &x) { x[4] = (char)st; x.resize(st == 77 ? 8 : 6); }; };
+	odd(kOdd, kWiFiErrAuth, "commit: failure", status(1)); odd(kOdd, kWiFiErrAuth, "commit: too many stations", status(17));
+	odd(kOdd, kWiFiErrAuth, "commit: group refused", status(77)); odd(kOdd, kWiFiErrAuth, "commit: try later", status(30));
+	odd(kOddConfirm, kWiFiErrAuth, "confirm: failure", status(1)); odd(kOddConfirm, kWiFiErrAuth, "confirm: too many attempts", status(17));
+	odd(kOdd, kWiFiErrTimeout, "group 20", [](Bytes &x) { x[6] = 20; }); odd(kOdd, kWiFiErrTimeout, "group 0", [](Bytes &x) { x[6] = 0; });
+	odd(kOdd, kWiFiErrTimeout, "group 65535", [](Bytes &x) { x[6] = x[7] = (char)0xff; });
+	odd(kOdd, kWiFiErrTimeout, "scalar 0", [](Bytes &x) { x.replace(8, 32, Bytes(32, 0)); });
+	odd(kOdd, kWiFiErrTimeout, "scalar 1", [](Bytes &x) { x.replace(8, 32, Bytes(31, 0) + Bytes(1, 1)); });
+	odd(kOdd, kWiFiErrTimeout, "scalar = order", [r](Bytes &x) { x.replace(8, 32, r); });
+	odd(kOdd, kWiFiErrTimeout, "scalar all ones", [](Bytes &x) { x.replace(8, 32, Bytes(32, (char)0xff)); });
+	odd(kOdd, kWiFiErrTimeout, "a point off the curve", [](Bytes &x) { x[103] ^= 1; });
+	odd(kOdd, kWiFiErrTimeout, "the point 0, 0", [](Bytes &x) { x.replace(40, 64, Bytes(64, 0)); });
+	odd(kOdd, kWiFiErrTimeout, "half a commit", [](Bytes &x) { x.resize(60); });
+	odd(kOddConfirm, kWiFiErrTimeout, "half a confirm", [](Bytes &x) { x.resize(20); });
+	odd(kOddConfirm, kWiFiErrAuth, "a wrong confirm", [](Bytes &) {});
+	for (int st = 0; st < 2; st++) {        /* it throws us out in the middle, before and after the commits */
+		Wpa3 a(c, h, st ? kNoConfirm : kNoCommit); a.in(300, [&a] { a.clear(0xc0, kReason7); }); int g = a.go();
+		T(g == kWiFiErrAuth && nowMs() - a.t0 < 1000 && !a.joined(), "goodbye in the middle (%d): %d, %llu ms", st, g, (unsigned long long)(nowMs() - a.t0));
+		a.clean("goodbye in the middle"); a.how = 0; a.there = false; T(a.go() == kWiFiOK, "the join after that");
+	}
 }
 
 int main()
@@ -129,6 +163,7 @@ int main()
 			bad_(c, h, kNoCommit, kWiFiErrTimeout, "no answer"); bad_(c, h, kNoConfirm, kWiFiErrTimeout, "no confirm");
 			bad_(c, h, kSay15, kWiFiErrAuth, "a wrong password, told", "wrong horse"); bad_(c, h, 0, kWiFiErrAuth, "a wrong password", "wrong horse");
 			bad_(c, h, kTokens, kWiFiErrAuth, "tokens without end"); bad_(c, h, 0, kWiFiErrInval, "no password", "");
+			if (&c == &kCards[0]) nonsense(c, h);    /* the same code for every card */
 		}
 		{ Wpa3 a(c, false, 0, kPlain); T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "SAE without protected management frames"); }
 		{ Wpa3 a(c, false, 0); a.akm = 2; a.first = nullptr; WiFiJoinParams p; memset(&p, 0, sizeof p); a.join(); a.b->doDisconnect(3, true); unsigned n = a.count(0xb0);
