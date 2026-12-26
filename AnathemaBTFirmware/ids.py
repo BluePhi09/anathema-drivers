@@ -13,8 +13,9 @@ REALTEK = {
     0x2b89: [0x8761], 0x2c4e: [0x0115], 0x2ff8: [0x3051, 0xb011], 0x6655: [0x8771], 0x7392: [0xa611, 0xc611]}
 ID = 'net.summyt.anathema.btfirmware'
 
-# usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause); MediaTek's own vendor number goes by the Bluetooth class
-MEDIATEK = {'0489:e0c8': 'MT7921', '0489:e0cd': 'MT7921 or MT7922', '0489:e0d8': 'MT7922', '0489:e111': 'MT7925', '04ca:3802': 'MT7921'}
+# usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause) and FreeBSD's ng_ubt.c (BSD-2-Clause); MediaTek's own vendor number goes by the Bluetooth class
+MEDIATEK = {'0489:e0c8': 'MT7921', '0489:e0cd': 'MT7921 or MT7922', '0489:e0d8': 'MT7922', '0489:e0f1': 'MT7921 or MT7922', '0489:e111': 'MT7925', '04ca:3802': 'MT7921',
+            '13d3:3602': 'MT7925', '13d3:3604': 'MT7925', '13d3:3622': 'MT7921 or MT7922'}
 
 
 def plist():

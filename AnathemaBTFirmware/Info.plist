@@ -251,6 +251,23 @@
 			<key>idVendor</key>
 			<integer>1161</integer>
 		</dict>
+		<key>MediaTek 0489:e0f1</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>57585</integer>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
 		<key>MediaTek 0489:e111</key>
 		<dict>
 			<key>AnathemaMediaTek</key>
@@ -284,6 +301,57 @@
 			<integer>14338</integer>
 			<key>idVendor</key>
 			<integer>1226</integer>
+		</dict>
+		<key>MediaTek 13d3:3602</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>13826</integer>
+			<key>idVendor</key>
+			<integer>5075</integer>
+		</dict>
+		<key>MediaTek 13d3:3604</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>13828</integer>
+			<key>idVendor</key>
+			<integer>5075</integer>
+		</dict>
+		<key>MediaTek 13d3:3622</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>13858</integer>
+			<key>idVendor</key>
+			<integer>5075</integer>
 		</dict>
 		<key>MediaTek, class told by the interfaces</key>
 		<dict>
