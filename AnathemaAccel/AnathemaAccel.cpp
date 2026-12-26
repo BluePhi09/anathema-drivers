@@ -156,18 +156,12 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint64_t *)(plane + 0x1c) = 1;
 			*(uint32_t *)(plane + 0x24 + 0x10) = 0x1;
 		}
-		if (q[1] == 0x02 && osz >= 0xc + 0x32c && anathemaDisplayPipesOn(getProvider())) {
-			// table 0x02 is gamma (gpu-cleanroom spec 15): one linear table for plane 0 (plane mask @4), type
-			// 0x200 @0x10, values 0.0..1.0 @0x20/@0x24 (floats, as bits), 256 points @0x28. With no entry for plane
-			// 0, CoreDisplay logged "Attempting to get capabilities from plane with no gamma"; the tables it now
-			// sends with transactions are ignored (identity, the pixels go out unchanged)
-			uint8_t *gm = o + 0xc;
-			*(uint64_t *)(gm + 0x04) = 1;
-			*(uint32_t *)(gm + 0x10) = 0x200;
-			*(uint32_t *)(gm + 0x20) = 0x00000000;   // 0.0f
-			*(uint32_t *)(gm + 0x24) = 0x3f800000;   // 1.0f
-			*(uint64_t *)(gm + 0x28) = 256;
-		}
+		// Table 0x02 is gamma, and it stays empty. With an entry there CoreDisplay hands its colour table to the
+		// display pipe (the transaction's post-gamma table) and leaves the pixels alone, and nothing here applies one:
+		// "Invert colors", Night Shift and the gamma ramps of apps did nothing. Without an entry it draws them into
+		// the frame on the GPU, as it always does with the greyscale filter. Its log line "Attempting to get
+		// capabilities from plane with no gamma" is harmless (gpu-cleanroom spec 15, 3.1). Only for a framebuffer that
+		// applies the table may an entry come back.
 		if (q[1] == 0x40 && osz >= 0xc + 0x32c) {
 			// table 0x40 is the inline buffer (IB). IOPresentment only builds InlineBufferDictionary from an
 			// entry with nonzero max height/width, and CoreDisplay calls the capabilities MALFORMED (0x2004,
