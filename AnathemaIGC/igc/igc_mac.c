@@ -820,7 +820,7 @@ igc_disable_pcie_master_generic(struct igc_hw *hw)
 		if (!(IGC_READ_REG(hw, IGC_STATUS) &
 		    IGC_STATUS_GIO_MASTER_ENABLE))
 			break;
-		DELAY(100);
+		usec_delay(100);
 		timeout--;
 	}
 

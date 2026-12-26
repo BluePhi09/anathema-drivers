@@ -48,6 +48,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -60,6 +61,7 @@ extern "C" {
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaIGC: " fmt "\n", ##__VA_ARGS__)
+#define LOGNEW(fmt, ...) do { if (!card.pause) LOG(fmt, ##__VA_ARGS__); } while (0)   /* not again at every try */
 
 enum { kNumTx = 256, kNumRx = 512, kBufSize = 2048, kMaxFrame = 1522, kTxDescPerPacket = 2,
        kTxRsEvery = 32, kTxRsLowFree = 64, kTxKickEvery = 32 };
@@ -148,7 +150,9 @@ private:
 
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
+    bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti, asleep;
+    AnaCard card;            /* is it there, how long may a call wait for it */
     IntrMode intrMode;
     int intrIndex;
     volatile uint32_t pendingIcr;
@@ -168,7 +172,9 @@ private:
     void disableIntr();
     void iff();
     void updateLinkStatus();
-    void hwInit();
+    bool hwInit();
+    void bringUp();
+    bool holdsRings();
     void hwStop();
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
@@ -228,7 +234,7 @@ void AnathemaIGC::reset() {
     igc_reset_hw(&hw);
     IGC_WRITE_REG(&hw, IGC_WUC, 0);
     if (igc_init_hw(&hw) < 0) {
-        LOG("hardware initialisation failed");
+        LOGNEW("hardware initialisation failed");
         return;
     }
     /* igc_init_dmac with sc->dmac == 0 */
@@ -363,9 +369,10 @@ void AnathemaIGC::iff() {
 void AnathemaIGC::updateLinkStatus() {
     if (hw.mac.get_link_status) igc_check_for_link(&hw);
 
-    bool up = (IGC_READ_REG(&hw, IGC_STATUS) & IGC_STATUS_LU) != 0;
-    if (up == linkActive) return;
-    if (up) {
+    uint32_t status = IGC_READ_REG(&hw, IGC_STATUS);
+    bool link = status != 0xFFFFFFFF && (status & IGC_STATUS_LU);
+    if (link == linkActive) return;
+    if (link) {
         igc_get_speed_and_duplex(&hw, &linkSpeed, &linkDuplex);
         linkActive = true;
         bool full = linkDuplex == FULL_DUPLEX;
@@ -383,7 +390,8 @@ void AnathemaIGC::updateLinkStatus() {
 }
 
 /* igc_init, for one queue pair whose buffers are preallocated */
-void AnathemaIGC::hwInit() {
+bool AnathemaIGC::hwInit() {
+    if (!anaBegin(&card, 4000)) { enabled = false; return false; }
     hwStop();
 
     /* the address may have been changed (setHardwareAddress) */
@@ -411,6 +419,7 @@ void AnathemaIGC::hwInit() {
     iff();
     igc_clear_hw_cntrs_base_generic(&hw);
     configureQueues();
+    if (!holdsRings() || !anaInTime(&card)) return false;   /* went away, or stopped listening, on the way here */
 
     anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
@@ -426,7 +435,18 @@ void AnathemaIGC::hwInit() {
 
     enabled = true;
     enableIntr();
+    return true;
 }
+
+/* hwInit, and if the chip does not take it (gone, no power, not awake yet): tick() tries again, less and less often */
+void AnathemaIGC::bringUp() {
+    if (hwInit()) return;
+    enabled = false;
+    if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
+}
+
+/* false: gone (all ones), or it lost its power and with it everything we told it */
+bool AnathemaIGC::holdsRings() { return IGC_READ_REG(&hw, IGC_TDLEN(0)) == kNumTx * sizeof(union igc_adv_tx_desc); }
 
 /* igc_stop */
 void AnathemaIGC::hwStop() {
@@ -654,7 +674,8 @@ void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
     if (!enabled) return;
     txeof();
     rxeof();
-    if (icr & IGC_ICR_LSC) {
+    if (icr != 0xFFFFFFFF && (icr & IGC_ICR_LSC)) {
+        anaBegin(&card, 2000);
         hw.mac.get_link_status = true;
         updateLinkStatus();
     }
@@ -669,7 +690,19 @@ void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
 
 /* once a second: link changes and anything a lost interrupt left behind (igc_watchdog's place) */
 void AnathemaIGC::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
+    if (!up) return;
+    src->setTimeoutMS(1000);
+    anaBegin(&card, 2000);
+    if (enabled && !holdsRings()) {
+        if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
+        enabled = false;
+        if (linkActive) { linkActive = false; setLinkStatus(kIONetworkLinkValid); }
+    }
+    if (!enabled) {
+        if (anaAgain(&card)) bringUp();
+        return;
+    }
+    anaFine(&card);
     hw.mac.get_link_status = true;
     updateLinkStatus();
     txeof();
@@ -681,10 +714,9 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IGC_READ_REG(&hw, IGC_TDH(0)), IGC_READ_REG(&hw, IGC_TDT(0)));
         if (stats) stats->outputErrors++;
-        hwInit();
+        bringUp();
     }
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
-    src->setTimeoutMS(1000);
 }
 
 /* ---- IOKit glue */
@@ -746,6 +778,9 @@ bool AnathemaIGC::start(IOService *provider) {
     hw.hw_addr = (uint8_t *)map->getVirtualAddress();
     hw.back = this;
     hw.device_id = dev;
+    hw.card = &card;
+    card.alive = (volatile uint32_t *)(hw.hw_addr + IGC_STATUS);
+    if (!anaBegin(&card, 5000)) { LOG("the card does not answer"); goto fail; }
 
     /* igc_identify_hardware, igc_setup_init_funcs */
     if (igc_set_mac_type(&hw) || igc_setup_init_funcs(&hw, true)) { LOG("setup of the shared code failed"); goto fail; }
@@ -817,6 +852,7 @@ bool AnathemaIGC::start(IOService *provider) {
     /* the driver can now take control from firmware (igc_get_hw_control, in reset()) */
 
     queue = getOutputQueue();
+    if (!queue) { LOG("no output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -838,7 +874,8 @@ void AnathemaIGC::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (hw.hw_addr && enabled) hwStop();
+    up = false;
+    if (hw.hw_addr && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (hw.hw_addr) {   /* igc_release_hw_control */
         IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_REG(&hw, IGC_CTRL_EXT) & ~IGC_CTRL_EXT_DRV_LOAD);
     }
@@ -871,8 +908,9 @@ bool AnathemaIGC::configureInterface(IONetworkInterface *interface) {
 }
 
 IOReturn AnathemaIGC::enable(IONetworkInterface *) {
-    if (enabled) return kIOReturnSuccess;
-    hwInit();
+    if (up) return kIOReturnSuccess;
+    up = true;
+    bringUp();
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -880,11 +918,13 @@ IOReturn AnathemaIGC::enable(IONetworkInterface *) {
 }
 
 IOReturn AnathemaIGC::disable(IONetworkInterface *) {
-    if (!enabled) return kIOReturnSuccess;
+    if (!up) return kIOReturnSuccess;
+    up = false;
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
+    anaBegin(&card, 2000);
     hwStop();
     linkActive = false;
     setLinkStatus(kIONetworkLinkValid);
@@ -962,7 +1002,7 @@ IOReturn AnathemaIGC::selectMedium(const IONetworkMedium *medium) {
                                 medium == medium10f ? ADVERTISE_10_FULL :
                                 medium == medium10h ? ADVERTISE_10_HALF : AUTONEG_ADV_DEFAULT;
     setSelectedMedium(medium);
-    if (enabled) hwInit();
+    if (up) bringUp();
     return kIOReturnSuccess;
 }
 

@@ -324,7 +324,7 @@ igc_release_swfw_sync_i225(struct igc_hw *hw, uint16_t mask)
 
 	DEBUGFUNC("igc_release_swfw_sync_i225");
 
-	while (igc_get_hw_semaphore_i225(hw) != IGC_SUCCESS)
+	while (igc_get_hw_semaphore_i225(hw) != IGC_SUCCESS && anaInTime(hw->card))
 		; /* Empty */
 
 	swfw_sync = IGC_READ_REG(hw, IGC_SW_FW_SYNC);
@@ -384,7 +384,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 		if (!(swsm & IGC_SWSM_SMBI))
 			break;
 
-		DELAY(50);
+		usec_delay(50);
+		if (!anaInTime(hw->card))
+			i = timeout - 1;	/* gone, or no time left */
 		i++;
 	}
 
@@ -400,7 +402,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 				if (!(swsm & IGC_SWSM_SMBI))
 					break;
 
-				DELAY(50);
+				usec_delay(50);
+				if (!anaInTime(hw->card))
+					i = timeout - 1;
 			}
 		}
 
@@ -421,7 +425,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 		if (IGC_READ_REG(hw, IGC_SWSM) & IGC_SWSM_SWESMBI)
 			break;
 
-		DELAY(50);
+		usec_delay(50);
+		if (!anaInTime(hw->card))
+			i = timeout - 1;
 	}
 
 	if (i == timeout) {
@@ -561,7 +567,7 @@ __igc_write_nvm_srwr(struct igc_hw *hw, uint16_t offset, uint16_t words,
 				ret_val = IGC_SUCCESS;
 				break;
 			}
-			DELAY(5);
+			usec_delay(5);
 		}
 
 		if (ret_val != IGC_SUCCESS) {
@@ -736,7 +742,7 @@ igc_write_erase_flash_command_i225(struct igc_hw *hw, uint32_t opcode,
 	while (timeout) {
 		if (flswctl & IGC_FLSWCTL_DONE)
 			break;
-		DELAY(5);
+		usec_delay(5);
 		flswctl = IGC_READ_REG(hw, IGC_I225_FLSWCTL);
 		timeout--;
 	}
@@ -851,7 +857,7 @@ igc_update_flash_i225(struct igc_hw *hw)
 			if (ret_val)
 				break;
 
-			DELAY(1000);
+			usec_delay(1000);
 		}
 	}
 out:
@@ -875,7 +881,7 @@ igc_pool_flash_update_done_i225(struct igc_hw *hw)
 			ret_val = IGC_SUCCESS;
 			break;
 		}
-		DELAY(5);
+		usec_delay(5);
 	}
 
 	return ret_val;
