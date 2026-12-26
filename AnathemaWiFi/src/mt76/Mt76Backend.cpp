@@ -85,6 +85,7 @@ enum {
 	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
+	kGroupKeyRestMs = 10,       /* from the old group key's end to the last frame it decrypted on the ring */
 	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
 	                             * one that nothing has overtaken gets an empty frame sent behind it */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
@@ -318,7 +319,11 @@ public:
 	uint32_t lastRxKbps = 0;
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
-	struct anx_ccmp_replay rxGtk[4] = {};
+	struct anx_ccmp_replay rxGtk = {};      /* of the one group key the chip has: gtkIdx, -1 for none */
+	int gtkIdx = -1;
+	uint8_t gtk[16] = {};
+	bool gtkIn = false;                     /* the chip took it */
+	bool gtkSeen = false, gtkOdd = false;   /* what the chip calls this key was logged */
 
 	WiFiStats stats{};
 	/* only the RX path (the work loop, gate closed) uses this; like the Intel backend's rxEth */
@@ -418,6 +423,9 @@ public:
 	int roc(bool on);
 	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	bool startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc);
+	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
+	bool groupFresh(int keyId, int ctr, uint64_t pn);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -2182,6 +2190,25 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 	deliver(rxEth, 14 + payload, f[4] & 1, qos ? f[24] & 0x0f : 0, qos, decrypted, keyId, pn, havePn);
 }
 
+/* Is this group frame new? The chip holds one group key at a time (installGroupKey), so its counter is the right one also
+ * when the chip does not say which key it used: 0 is never a group key's number. A chip that names another key than the one
+ * it was given is not believed, and the frame is dropped. */
+bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
+{
+	IOSimpleLockLock(pnLock);
+	int idx = gtkIdx;
+	bool known = idx >= 0 && (keyId == idx || !keyId);
+	bool fresh = known && anx_ccmp_replay_check(&rxGtk, ctr, pn);
+	bool &said = known ? gtkSeen : gtkOdd;
+	bool tell = idx >= 0 && !said;
+	if (tell)
+		said = true;
+	IOSimpleLockUnlock(pnLock);
+	if (tell)
+		LOG("group key %d: the chip marks its frames with key number %d%s", idx, keyId, known ? "" : ", dropped");
+	return fresh;
+}
+
 /* an Ethernet frame from the access point: replay check, then EAPOL to the key agreement and the rest to the host */
 void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted,
     int keyId, uint64_t pn, bool havePn)
@@ -2201,10 +2228,15 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;
 			return;
 		}
-		struct anx_ccmp_replay *rc = multicast ? &rxGtk[keyId & 3] : &rxPtk;
-		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, qos ? tid : ANX_CCMP_CTR_NONQOS, pn);
-		IOSimpleLockUnlock(pnLock);
+		int ctr = qos ? tid : ANX_CCMP_CTR_NONQOS;
+		bool fresh;
+		if (multicast) {
+			fresh = groupFresh(keyId, ctr, pn);
+		} else {
+			IOSimpleLockLock(pnLock);
+			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
+			IOSimpleLockUnlock(pnLock);
+		}
 		if (!fresh) {
 			stats.rxDropped++;
 			return;
@@ -2653,19 +2685,60 @@ int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint
 	s->key[0].key_id = idx;
 	s->key[0].key_len = 16;
 	memcpy(s->key[0].key, key, len > 16 ? 16 : len);
-	if (pairwise) {
+	if (pairwise)
 		ptkCmd = c.d;
-	} else {
-		IOSimpleLockLock(pnLock);
-		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
-		IOSimpleLockUnlock(pnLock);
-	}
+	else if (!startGroupKey(idx, s->key[0].key, rsc))
+		return kWiFiOK;
 	int r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
 	if (pairwise)
 		ptkCmd = nullptr;
+	else
+		gtkIn = !r;
 	bzero(c.d, sizeof c.d);
 	LOG("%s key %u installed in the chip (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	return r;
+}
+
+IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn)
+{
+	Mt76Backend *b = (Mt76Backend *)(void *)self;
+	uint64_t from = *(uint64_t *)start;
+
+	b->rxRing(b->rx[1]);            /* still by the old numbers */
+	IOSimpleLockLock(b->pnLock);
+	if (goOn)
+		for (uint64_t last : b->rxGtk.last)
+			from = last > from ? last : from;
+	anx_ccmp_replay_reset(&b->rxGtk, from);
+	b->gtkIdx = (int)(uintptr_t)idx;
+	memcpy(b->gtk, key, sizeof b->gtk);
+	b->gtkIn = b->gtkSeen = b->gtkOdd = false;
+	IOSimpleLockUnlock(b->pnLock);
+	return kIOReturnSuccess;
+}
+
+/* Before the chip gets a group key. Not every chip says under which group key a frame came, so the old one leaves the chip
+ * and what it decrypted leaves the ring, by the old numbers; only then may the numbers start at those of the new key. They
+ * never go back for a key that was in use, nor when the chip did not confirm that the old one is gone: a frame recorded
+ * earlier would be taken a second time. False: the chip has this very key already. */
+bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc)
+{
+	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
+	bool had = gtkIdx >= 0, same = had && !memcmp(gtk, key, sizeof gtk);
+	bool gone = true;
+
+	if (same && idx == gtkIdx && gtkIn)
+		return false;
+	if (had) {
+		gone = removeGroupKey() == kWiFiOK;
+		IOSleep(kGroupKeyRestMs);       /* a frame that was on its way through the chip */
+	}
+	/* on the work loop, as the interrupt: nothing else reads the ring meanwhile */
+	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
+	    (void *)(uintptr_t)(had && (same || !gone)));
+	if (!gone)
+		LOG("the old group key did not leave the chip: the packet numbers go on");
+	return true;
 }
 
 int Mt76Backend::removeGroupKey()
@@ -2868,8 +2941,9 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	aid = 0;
 	IOSimpleLockLock(pnLock);
 	anx_ccmp_replay_reset(&rxPtk, 0);
-	for (auto &g : rxGtk)
-		anx_ccmp_replay_reset(&g, 0);
+	anx_ccmp_replay_reset(&rxGtk, 0);
+	gtkIdx = -1;
+	bzero(gtk, sizeof gtk);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
