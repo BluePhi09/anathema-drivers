@@ -374,11 +374,14 @@ void Pvscsi::hand(const PvDone *d, uint32_t n)
 void Pvscsi::messages()
 {
 	struct { uint32_t target; bool added; } m[PV_MSGS];
-	uint32_t n = 0;
+	uint32_t n = 0, all = 0;
 	os.lock(os.ctx);
 	if (fUp && fMessages) {
 		uint32_t prod = __atomic_load_n(&fState->msg_prod_idx, __ATOMIC_ACQUIRE);
-		if (prod - fMsgCons <= PV_MSGS) {
+		if (prod - fMsgCons > PV_MSGS) {        // messages were lost: go on from here, and look at every place
+			fMsgCons = prod; all = fMaxTargets;
+			__atomic_store_n(&fState->msg_cons_idx, fMsgCons, __ATOMIC_RELEASE);
+		} else {
 			for (; fMsgCons != prod; fMsgCons++) {
 				struct pvscsi_ring_msg_dev_status_changed e;
 				memcpy(&e, &fMsg[fMsgCons % PV_MSGS], sizeof(e));
@@ -390,6 +393,7 @@ void Pvscsi::messages()
 	}
 	os.unlock(os.ctx);
 	for (uint32_t i = 0; i < n; i++) os.changed(os.ctx, m[i].target, m[i].added);
+	for (uint32_t i = 0; i < all; i++) os.changed(os.ctx, i, true);
 }
 
 uint32_t Pvscsi::service()

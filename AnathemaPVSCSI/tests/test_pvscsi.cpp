@@ -454,6 +454,10 @@ static void random(uint32_t seed)
 		else if (j.write) memcpy(sh, r.dev.cache[j.target].data() + (uint64_t)j.lba * BLOCK, j.bytes);       // may or may not be there
 	};
 	for (int step = 0; step < 20000; step++) {
+	// messages lost: every place is looked at, and the next message counts again
+	r.events.clear(); r.dev.msgProd += 5000; r.dev.state()->msg_prod_idx = r.dev.msgProd; r.pv.service(); CHECK(r.events.size() == r.pv.maxTargets(), "%zu", r.events.size()); CHECK(r.dev.state()->msg_cons_idx == r.dev.msgProd);
+	for (uint32_t i = 0; i < r.events.size(); i++) CHECK(r.events[i].first == i && r.events[i].second);
+	r.events.clear(); r.pv.service(); CHECK(r.events.empty()); r.dev.message(1, 4); r.pv.service(); CHECK(r.events.size() == 1 && r.events[0].first == 4 && !r.events[0].second, "deaf for good");
 		int i = rnd() % N;
 		if (!use[i]) {              // each job has blocks and memory of its own
 			uint32_t n = 1 + rnd() % 64; job[i] = rw(r, rnd() & 1, rnd() % TARGETS, i * 80 + rnd() % 16, n, i * 32768, 1 + rnd() % (n < 20 ? n : 20));
