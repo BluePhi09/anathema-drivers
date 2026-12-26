@@ -121,4 +121,8 @@ mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
 clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_rxkey_qwx.c \
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_rxkey_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
+# and the register of the fuse power, with answers that cannot be right
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh

@@ -1444,14 +1444,28 @@ qwx_pci_clear_all_intrs(struct qwx_softc *sc)
 	qwx_pcic_write32(sc, PCIE_PCIE_INT_ALL_CLEAR, PCIE_INT_CLEAR_ALL);
 }
 
-void
+/*
+ * The voltage for blowing fuses goes off. The register's other bits go back as
+ * they were read, so an answer that cannot be right (all ones, or not the same
+ * twice) must not be written: the caller fails this power-up instead, and the
+ * next one reads again.
+ */
+int
 qwx_pci_set_wlaon_pwr_ctrl(struct qwx_softc *sc)
 {
-	uint32_t val;
+	uint32_t val, again;
 
 	val = qwx_pcic_read32(sc, WLAON_QFPROM_PWR_CTRL_REG);
-	val &= ~QFPROM_PWR_CTRL_VDD4BLOW_MASK;
-	qwx_pcic_write32(sc, WLAON_QFPROM_PWR_CTRL_REG, val);
+	again = qwx_pcic_read32(sc, WLAON_QFPROM_PWR_CTRL_REG);
+	if (val == 0xffffffff || val != again) {
+		printf("%s: fuse power register reads 0x%x, then 0x%x: "
+		    "left alone\n", sc->sc_dev.dv_xname, val, again);
+		return EIO;
+	}
+	if (val & QFPROM_PWR_CTRL_VDD4BLOW_MASK)	/* (mostly off already) */
+		qwx_pcic_write32(sc, WLAON_QFPROM_PWR_CTRL_REG,
+		    val & ~QFPROM_PWR_CTRL_VDD4BLOW_MASK);
+	return 0;
 }
 
 void
@@ -1461,23 +1475,27 @@ qwx_pci_force_wake(struct qwx_softc *sc)
 	DELAY(5 * 1000);
 }
 
-void
+int
 qwx_pci_sw_reset(struct qwx_softc *sc, bool power_on)
 {
+	int error = 0;
+
 	DELAY(100 * 1000); /* msecs */
 
 	if (power_on) {
 		qwx_pci_enable_ltssm(sc);
 		qwx_pci_clear_all_intrs(sc);
-		qwx_pci_set_wlaon_pwr_ctrl(sc);
+		error = qwx_pci_set_wlaon_pwr_ctrl(sc);
 		if (sc->hw_params.fix_l1ss)
 			qwx_pci_fix_l1ss(sc);
 	}
 
 	qwx_mhi_clear_vector(sc);
 	qwx_pci_clear_dbg_registers(sc);
-	qwx_pci_soc_global_reset(sc);
+	qwx_pci_soc_global_reset(sc);	/* (after an error too: it may cure the card) */
 	qwx_mhi_set_mhictrl_reset(sc);
+
+	return error;
 }
 
 void
@@ -1550,7 +1568,9 @@ qwx_pci_power_up(struct qwx_softc *sc)
 	psc->register_window = 0;
 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
 
-	qwx_pci_sw_reset(sc, true);
+	error = qwx_pci_sw_reset(sc, true);
+	if (error)
+		return error;
 
 	/* Disable ASPM during firmware download due to problems switching
 	 * to AMSS state.
