@@ -89,6 +89,10 @@ bool svgaProbe(FBHW *h)
 	else { w = 1024; hh = 768; from = "a default"; }
 	FB_LOG("svga: caps 0x%x, vram %llu MiB, ring %u KiB, largest %ux%u, %s; %ux%u from %s", s->card.caps, h->apertureLen >> 20,
 	       s->io.rd(kSvgaRegMemSize) >> 10, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), s->wasOn ? "on" : "in VGA mode", w, hh, from);
+	// what a 3D driver would have to work with (host-side memory in KiB); only said by cards that have it
+	if (s->card.caps & 0x08000000u)
+		FB_LOG("svga: 3d side: abilities 0x%x, largest object %u, objects %u, wanted %u, screen %u", s->card.caps >> 31 ? s->io.rd(59) : 0,
+		       s->io.rd(57), s->io.rd(76), s->io.rd(51), s->io.rd(50));
 	if (!s->card.fits(w, hh)) return false;
 	h->native = sizeMode(w, hh);
 	h->native.preferred = 1;
@@ -243,6 +247,20 @@ void svgaRefresh(FBHW *h, bool *sent)
 		s->st.us += ns / 1000;
 	}
 	IOLockUnlock(s->lock);
+}
+
+// Who looks for changes: the card by itself (it has to be able to), or we by comparing. While running, for measuring one against the other.
+bool svgaOwnWatch(FBHW *h, bool on)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const bool ok = s->card.up && (s->card.caps & kSvgaCapTraces);
+	if (ok) {
+		s->compare = !on;
+		setMode(h, h->curMode);
+	}
+	IOLockUnlock(s->lock);
+	return ok;
 }
 
 void svgaStats(FBHW *h, SvgaStats *st)

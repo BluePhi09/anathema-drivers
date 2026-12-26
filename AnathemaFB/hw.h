@@ -102,6 +102,7 @@ void svgaSleep(FBHW *h);
 bool svgaWake(FBHW *h);
 void svgaRefresh(FBHW *h, bool *sent);
 bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
+bool svgaOwnWatch(FBHW *h, bool on);
 struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
 void svgaStats(FBHW *h, SvgaStats *st);
 void svgaStop(FBHW *h);

@@ -531,12 +531,19 @@ void AnathemaFB::publishUpdates(uint64_t now)
 
 // "AnathemaFBSize" = width << 16 | height (administrators only, VMware's card only): this size and no other; 0: the whole list again. The VM's window
 // can have any size; whoever learns it from the host (VMware's guest tools) says it here, and WindowServer reads the modes again.
+// "AnathemaFBOwnWatch" = true | false (the same people and card): the card watches its memory by itself, or we compare.
 IOReturn AnathemaFB::setProperties(OSObject *properties)
 {
 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaFBSize")) : nullptr;
-	if (hw.kind != kFBSvga || !n) return IOFramebuffer::setProperties(properties);
+	OSBoolean *own = d ? OSDynamicCast(OSBoolean, d->getObject("AnathemaFBOwnWatch")) : nullptr;
+	if (hw.kind != kFBSvga || (!n && !own)) return IOFramebuffer::setProperties(properties);
 	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+	if (own) {
+		const bool ok = svgaOwnWatch(&hw, own->isTrue());
+		FB_LOG("svga: the card %s: %s", own->isTrue() ? "looks for changes itself" : "is told what changed", ok ? "done" : "it can't");
+		if (!ok || !n) return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+	}
 	const uint32_t size = n->unsigned32BitValue();
 	return offerSize(size >> 16, size & 0xffff) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
 }
