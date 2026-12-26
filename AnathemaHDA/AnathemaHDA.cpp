@@ -994,6 +994,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
 	if (hdmi.there())
 		screenDelay->setTimeoutMS(kJackSettleMs);
+	anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 	return true;
 }
 
@@ -1024,6 +1025,10 @@ bool AnathemaHDADevice::wakeCodec()
 // the link, the rings and the codec from nothing
 bool AnathemaHDADevice::bringBack(int times)
 {
+	// Its addresses can be lost too: with the power while it was in use, or because it was not there yet when macOS wrote
+	// them back after a sleep. Not while macOS is still waking (times 3), that is macOS's own work then.
+	if (times == 1 && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, false))
+		LOG("its addresses were lost, written back");
 	setUpPCI();
 	bool ok = false;
 	waking = true;
@@ -1045,6 +1050,7 @@ bool AnathemaHDADevice::bringBack(int times)
 		stuck = false;
 		w32(HDA_INTCTL, intctl);
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
+		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
 		if (hdmi.there())	// a graphics driver needs its time after a wake, and the output should not go meanwhile
 			screenDelay->setTimeoutMS(kScreenGoneMs);
@@ -1351,8 +1357,13 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	UInt32 ctl = sd(HDA_SD_CTL), bytes = kFrames * frameBytes;
 	uint16_t fmt = 0;
 
-	if (hda->asleep || !mine())	// the codec did not come back, or the screen is gone
+	if (hda->asleep || !mine()) {	// the codec did not come back, or the screen is gone
+		if (hda->lost && hda->tries >= kAgainTimes) {	// given up: somebody wants sound, so one more look
+			hda->tries = kAgainTimes - 1;
+			hda->again->setTimeoutMS(1);
+		}
 		return kIOReturnOffline;
+	}
 	if (azalia_params2fmt(rate, bits, channels, &fmt))
 		return kIOReturnUnsupported;
 	stopStream();
