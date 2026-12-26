@@ -244,5 +244,6 @@ int main(int argc, char **argv)
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();
+	if (!only || only == 4) testStride();
 	printf("hw: ok\n");
 }

@@ -266,7 +266,7 @@ bool intelProbe(FBHW *h)
 		h->stride = (iRd(h, PLANE_STRIDE + po) & 0x3ff) * 64;
 		h->surfOffset = surf;
 	}
-	if (!h->stride || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
+	if (h->stride < m.srcW * 4 || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
 		FB_LOG("intel: firmware surface outside the aperture (off 0x%llx stride %u)", h->surfOffset, h->stride);
 		return false;
 	}
