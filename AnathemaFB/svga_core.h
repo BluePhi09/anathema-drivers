@@ -84,7 +84,12 @@ template <class Io> struct SvgaCore {
 	bool drain()
 	{
 		io.wr(kSvgaRegSync, 1);
-		for (int i = 0; i < 100000; i++) { if (!io.rd(kSvgaRegBusy)) return true; io.wait(); }
+		for (int i = 0; i < 100000; i++) {
+			const uint32_t busy = io.rd(kSvgaRegBusy);
+			if (!busy) return true;
+			if (busy == ~0u) return false;                    // nobody answers
+			io.wait();
+		}
 		return false;
 	}
 
