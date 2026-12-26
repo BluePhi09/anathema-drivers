@@ -13,14 +13,19 @@
 #include <IOKit/IOMapper.h>
 #include "../shared/dma_low.h"
 
+// Whoever gets NULL lets that one transfer fail. One line in all for each reason: a machine short of memory gets here with every transfer.
 static IOBufferMemoryDescriptor *checked(IOBufferMemoryDescriptor *md, vm_size_t capacity, const char *who)
 {
+	static uint32_t saidNone, saidHigh;
+	if (!md) {
+		if (!__atomic_exchange_n(&saidNone, 1, __ATOMIC_RELAXED))
+			IOLog("AnathemaUSB2: %s: no %llu bytes in a row below 4 GB\n", who, (uint64_t)capacity);
+		return NULL;
+	}
 	IOByteCount seg = 0;
-	addr64_t pa = md ? md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone) : 0;
-	if (md && (seg < capacity || !anaDmaIsBelow(ANA_DMA_4G, pa, capacity))) {
-		// one line in all: a machine short of memory gets here with every transfer
-		static uint32_t said;
-		if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+	addr64_t pa = md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+	if (seg < capacity || !anaDmaIsBelow(ANA_DMA_4G, pa, capacity)) {
+		if (!__atomic_exchange_n(&saidHigh, 1, __ATOMIC_RELAXED))
 			IOLog("AnathemaUSB2: %s: %llu bytes at 0x%llx, not below 4 GB\n", who, (uint64_t)capacity, pa);
 		OSSafeReleaseNULL(md);
 	}
@@ -68,7 +73,7 @@ IOBufferMemoryDescriptor *AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptio
 	vm_size_t bytes = capacity < 2 * PAGE_SIZE ? 2 * PAGE_SIZE : capacity;
 	if (!initLow(md, task, options | kIOMemoryPhysicallyContiguous, bytes, alignment)) {
 		md->release();
-		return NULL;
+		return checked(NULL, capacity, "options");
 	}
 	md->setLength(capacity);
 	return checked(md, capacity, "options");
@@ -105,22 +110,25 @@ extern "C" IOBufferMemoryDescriptor *copyBuffer(IODMACommand *, IODirection dire
 	if (!length || length > (32ULL << 20)) return NULL;
 	IOLockLock(keptLock);
 	IOBufferMemoryDescriptor *md = takeKept(direction, length);
+	IOLockUnlock(keptLock);
 	if (!md) {
+		// not under the lock: looking for contiguous memory can wait for pages to be written out, over this controller too
 		uint64_t bytes = 2 * PAGE_SIZE;
 		while (bytes < length) bytes *= 2;
 		md = checked(anaDmaBelow(ANA_DMA_4G, bytes), bytes, "copy buffer");
 		if (md) {
 			md->setLength(length);
 			md->setDirection(direction);
+			IOLockLock(keptLock);
 			for (int i = 0; i < KEEP; i++)
 				if (!kept[i].md) {
 					md->retain();
 					kept[i].md = md;
 					break;
 				}
+			IOLockUnlock(keptLock);
 		}
 	}
-	IOLockUnlock(keptLock);
 	// a short read hands the whole buffer back: nothing of the last transfer may be in it
 	if (md && direction != kIODirectionOut) bzero(md->getBytesNoCopy(), length);
 	return md;
