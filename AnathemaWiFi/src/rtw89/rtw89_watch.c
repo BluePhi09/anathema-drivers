@@ -9,6 +9,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include "linux/cam.h"
+#include "linux/chan.h"
 #include "linux/core.h"
 #include "linux/fw.h"
 #include "linux/mac.h"
@@ -100,4 +102,43 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
 	count(hw->priv);
 	return W.words >= WORDS_MIN && W.unanswered >= COMMANDS_MIN && rtw_os_now_ns() - W.since >= max_t(u64, SILENT_NS, 4 * W.longest);
+}
+
+/* The card is given up; the caller lets go of the scan or of the station next, and tells the card nothing. In Linux mac80211 keeps both and
+ * brings them back after the restart; here they are freed. The rings run on until then, so nothing here may still point at them: a frame
+ * that came in afterwards was a panic. As ser_reset_mac_binding() and ser_l2_reset_st_pre_hdl() do it, without a word to the card */
+void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta)
+{
+	struct rtw89_dev *dev = hw->priv;
+	struct rtw89_hw_scan_info *scan = &dev->scan_info;
+	struct rtw89_pktofld_info *p, *next;
+	rtw89_cam_reset_keys(dev);
+	for (u32 i = 0; i < RTW89_MAX_MAC_ID_NUM; i++)
+		rcu_assign_pointer(dev->assoc_link_on_macid[i], NULL);
+	if (sta) {
+		rtw89_core_free_sta_pending_ba(dev, sta);
+		rtw89_core_free_sta_pending_forbid_ba(dev, sta);
+	}
+	bitmap_zero(dev->cam_info.ba_cam_map, RTW89_MAX_BA_CAM_NUM);
+	dev->total_sta_assoc = 0;
+	memset(dev->hal.entity_mgnt.active_roles, 0, sizeof dev->hal.entity_mgnt.active_roles);
+	rtw89_entity_init(dev);
+	if (scan->scanning_vif) {
+		scan->scanning_vif->rtwvif->scan_req = NULL;
+		scan->scanning_vif->rtwvif->scan_ies = NULL;
+	}
+	dev->chip->mac_def->free_chan_list(dev);
+	for (int b = 0; b < NUM_NL80211_BANDS; b++) {
+		if (!(dev->chip->support_bands & BIT(b)))
+			continue;				/* no list */
+		list_for_each_entry_safe(p, next, &scan->pkt_list[b], list) {
+			rtw89_core_release_bit_map(dev->pkt_offload, p->id);
+			list_del(&p->list);
+			kfree(p);
+		}
+	}
+	scan->scanning_vif = NULL;
+	scan->abort = scan->connected = false;
+	scan->delay = 0;
+	dev->scanning = false;
 }

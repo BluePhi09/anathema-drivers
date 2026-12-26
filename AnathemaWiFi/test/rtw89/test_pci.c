@@ -969,6 +969,83 @@ static void trace_run(const char *file)
 	fclose(trace); trace = NULL;
 }
 
+/* The firmware goes silent and is given up. Until the card starts anew its rings stay as they are, and once it can write to memory
+ * again it hands in what it has received. By then the station, its queues, the keys and the scan are freed: nothing of the driver may
+ * still point at them (seen in macOS: a panic in the receive path). STEP 1 with a scan under way */
+static void give_up_joined(struct rtw_sta_bss *b, int step)
+{
+	static const u8 key[16] = { 7, 7 };
+	struct rtw_sta_scan all = { 0 };
+	struct rtw89_sta_link *link;
+	u8 f[142] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
+	u32 in = 0, id;
+	f[29] = 0x20;
+	OK(rtw_sta_start(NULL) == 0);
+	a_beacon();
+	OK(rtw_sta_join(b) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	test_receive();
+	scan_ends = 0;
+	if (step) {
+		away = false;
+		OK(rtw_sta_scan(&all) == 0);
+		for (int i = 0; i < 40000 && !away; i++) usleep(50);
+		OK(away && dev->scanning);
+	}
+	rtw_os_lock(); wiphy_lock(rtw_wiphy);
+	link = rtw89_sta_get_link_inst((struct rtw89_sta *)S.sta->drv_priv, 0); id = link->mac_id;
+	OK(dev->assoc_link_on_macid[id] == link);
+	list_add_tail(&((struct rtw89_txq *)S.sta->txq[0]->drv_priv)->list, &dev->ba_list);		/* a block ack session is due */
+	ieee80211_restart_hw(S.hw);
+	wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+	if (step) rtw_sta_scan_abort();
+	rtw_sta_leave(0);
+	for (int i = 0; i < 100; i++) {
+		rtw_os_lock();
+		put_unaligned_le16((u16)(i << 4), f + 22);
+		in += card_rx(0, 0, 4u << 16, 1u | 1u << 2, f, sizeof f);
+		rtw_os_unlock();
+		usleep(100);
+	}
+	OK(in == 100);
+	rtw_os_lock();
+	OK(!dev->assoc_link_on_macid[id] && list_empty(&dev->ba_list) && list_empty(&dev->hal.entity_mgnt.active_list) && !dev->total_sta_assoc);
+	OK(bitmap_empty(dev->cam_info.sec_cam_map, RTW89_MAX_SEC_CAM_NUM) && bitmap_empty(dev->hal.entity_map, NUM_OF_RTW89_CHANCTX));
+	rtw_os_unlock();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false);
+	OK(!dev->scanning && !dev->scan_info.scanning_vif && list_empty(&dev->scan_info.chan_list));
+	away = false;
+	OK(!step || (scan_ends == 1 && scan_error == -ECANCELED));
+	/* and it works again */
+	OK(rtw_sta_start(NULL) == 0);
+	OK(rtw_sta_scan(&all) == 0);
+	finish_scan();
+	a_beacon();
+	OK(rtw_sta_join(b) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	test_receive();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false);
+}
+
+/* the same in a scan without a network */
+static void give_up_scanning(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	scan_ends = 0; away = false;
+	OK(rtw_sta_start(NULL) == 0);
+	OK(rtw_sta_scan(&all) == 0);
+	for (int i = 0; i < 40000 && !away; i++) usleep(50);
+	OK(away && dev->scanning);
+	rtw_os_lock(); wiphy_lock(rtw_wiphy); ieee80211_restart_hw(S.hw); wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false);
+	OK(scan_ends == 1 && scan_error == -ECANCELED);
+	OK(!dev->scanning && !dev->scan_info.scanning_vif && list_empty(&dev->scan_info.chan_list));
+	away = false;
+	OK(rtw_sta_start(NULL) == 0);
+	OK(rtw_sta_scan(&all) == 0);
+	finish_scan();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false);
+	OK(scan_ends == 2 && scan_error == 0);
+}
+
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
@@ -1006,6 +1083,7 @@ int main(void)
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
 		hold = false;
 	}
+	give_up_joined(&b, 0); give_up_joined(&b, 1); give_up_scanning();
 	/* the card vanishes in the middle of a transfer. What it had read as an index into a ring was all ones, far behind the ring's end */
 	OK(rtw_sta_start(NULL) == 0);
 	a_beacon();

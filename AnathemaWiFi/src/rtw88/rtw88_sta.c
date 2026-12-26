@@ -8,6 +8,7 @@
  */
 #undef rtw_sta_probe
 #define rtw_sta_probe r88_sta_probe_shared
+#define rtw_given_up(hw, sta) ((void)0)		/* told by fatal() below */
 #include "../rtw89/rtw89_sta.c"
 #undef rtw_sta_probe
 #define rtw_sta_probe r88_rtw_sta_probe
