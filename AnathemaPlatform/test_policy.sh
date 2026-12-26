@@ -23,7 +23,14 @@ while read -r line; do
 done <<'M'
 == laptop_policy.h
 asks = 1; last = seconds;\n => asks++; last = seconds;\n
-return before == 1 ? kLidLight : kLidNothing; => return kLidNothing;
+{ opened = seconds; return kLidLight; } => { opened = seconds; return kLidNothing; }
+{ opened = seconds; return kLidLight; } => return kLidLight;
+settling(seconds) && !lit ? => !lit ?
+settling(seconds) && !lit ? => settling(seconds) ?
+settling(seconds) && !lit ? => false ?
+return opened && => return
+seconds - opened <= kSettles; => true;
+seconds - opened <= kSettles; => seconds - opened < kSettles;
 if (before == -1) return kLidNothing; => if (before == -1) before = 0;
 external ? kLidNothing : kLidDark => kLidDark
 !asks || asks => asks
@@ -53,6 +60,7 @@ low >= kReadings && seconds => seconds
 && seconds - since >= need =>
 *this = EmptyPolicy(); => low = 0; empty = false;
 == laptop_glue.h
+(look || policy.settling(h.seconds())) && => look &&
 slot[i].percent > most) => true)
 i != than && => 
 most = slot[i].percent; => most = 50;

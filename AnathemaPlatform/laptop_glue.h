@@ -134,10 +134,10 @@ struct LidGlue {
     template <class H> void poll(H &h) {
         uint64_t open = 1;
         if (!h.lid(&open)) return;
-        bool closed = open == 0, look = closed && policy.closed >= 0;       // nothing to look up while it is open, 1 s after 1 s
+        bool closed = open == 0, look = closed && policy.closed >= 0;       // little to look up while it is open, 1 s after 1 s
         int before = policy.closed;
         if (awoke) policy.woke(h.seconds());
-        LidAction what = policy.step(closed, look && h.screenPower() > 1, look && h.external(), h.seconds());
+        LidAction what = policy.step(closed, (look || policy.settling(h.seconds())) && h.screenPower() > 1, look && h.external(), h.seconds());
         if (!closed) seenOpen = true;
         if (what == kLidDark) h.darken(true);       // before the root domain hears of it: falling asleep takes most of a minute
         // Not before it was seen open: a switch that always says closed would put the PC to sleep after every start. And not

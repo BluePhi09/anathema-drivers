@@ -111,6 +111,8 @@ static void lid() {
       l.run(g, 0, 10); IS(l, "D"); for (int i = 0; i < 5; i++) { l.power = 4; l.run(g, 0, 70); } IS(l, "D");
       g.woke(); l.power = 4; l.run(g, 0, 50); IS(l, "C"); l.run(g, 0, 20); IS(l, "D"); }                                            // slept since, still closed
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.run(g, 0, 5); g.woke(); l.run(g, 1, 5); IS(l, "oDCOL"); }                      // woken by the lid
+    { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.run(g, 0, 5); l.run(g, 1, 1); IS(l, "oDCOL"); l.power = 1; l.run(g, 1, 5); IS(l, "L");   // dark just after opening
+      l.run(g, 1, 9); l.power = 1; l.run(g, 1, 50); IS(l, ""); }                                                                  // and later: as wanted
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); g.woke(); l.run(g, 1, 5); IS(l, "oo"); }                                       // slept and woke open
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDc"); l.empty = false; l.run(g, 0, 5); IS(l, "C"); }
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.run(g, 0, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDC"); }

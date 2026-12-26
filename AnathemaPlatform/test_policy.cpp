@@ -12,6 +12,11 @@ static void lid() {
       assert(p.step(false, false, false, 301) == kLidLight);
       assert(p.step(false, true, false, 302) == kLidNothing);
       assert(p.step(true, true, false, 303) == kLidDark); }                         // again, without waiting
+    { LidPolicy p; p.step(true, false, false, 90); assert(p.step(false, false, false, 100) == kLidLight);     // dark again right after opening
+      assert(p.step(false, false, false, 101) == kLidLight && p.step(false, true, false, 102) == kLidNothing);
+      assert(p.step(false, false, false, 108) == kLidLight && p.step(false, false, false, 109) == kLidNothing);     // later somebody wants it dark
+      p.step(true, true, false, 110); assert(p.step(true, false, false, 111) == kLidNothing); }
+    { LidPolicy p; assert(p.step(false, false, false, 1) == kLidNothing && p.step(false, false, false, 2) == kLidNothing); }    // never closed
     { LidPolicy p; assert(p.step(true, true, false, 1) == kLidNothing);            // closed at the start: a dock
       for (int s = 2; s < 1000; s++) assert(p.step(true, true, false, s) == kLidNothing);
       assert(p.step(false, true, false, 1000) == kLidLight); }

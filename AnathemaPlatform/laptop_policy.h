@@ -5,16 +5,24 @@
 // ---- lid: when a closed one sends the screen dark. Whether the PC sleeps as well is LidGlue's business (laptop_glue.h).
 enum LidAction { kLidNothing, kLidDark, kLidLight };
 struct LidPolicy {
-    enum { kAskAgainAfter = 60, kMostAsks = 3 };
+    enum { kAskAgainAfter = 60, kMostAsks = 3, kSettles = 8 };
     int closed = -1;            // not read yet
     int asks = 0;               // times since the lid closed that the screen was, or could have been, sent dark; 0 = it was closed at the start
     uint64_t last = 0;          // when, in seconds
+    uint64_t opened = 0;        // when, 0: long ago
+
+    // Just opened: WindowServer may turn the display off once more half a second later, by a timer from before the sleep,
+    // and whoever opened the lid would look at a black screen.
+    bool settling(uint64_t seconds) const { return opened && seconds - opened <= kSettles; }
 
     // lit: the screen is on. external: there is another display than the laptop's own.
     LidAction step(bool nowClosed, bool lit, bool external, uint64_t seconds) {
         int before = closed;
         closed = nowClosed;
-        if (!nowClosed) return before == 1 ? kLidLight : kLidNothing;
+        if (!nowClosed) {
+            if (before == 1) { opened = seconds; return kLidLight; }
+            return settling(seconds) && !lit ? kLidLight : kLidNothing;
+        }
         // Closed when the driver started: in a dock, or a switch that always says closed. Leave the screen alone.
         if (before == -1) return kLidNothing;
         if (before == 0) {
