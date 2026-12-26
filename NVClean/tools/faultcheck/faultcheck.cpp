@@ -149,7 +149,7 @@ static void unload(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } all[] = {
-        { "unload", unload } };
+        { "boot screen", bootScreen }, { "unload", unload } };
     (void)argc; (void)argv;
     for (auto &a : all) { const int was = bad; a.run(); printf("faultcheck: %s: %s\n", a.name, bad == was ? "ok" : "FAILED"); }
     return bad != 0;

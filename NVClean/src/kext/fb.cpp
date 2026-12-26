@@ -208,6 +208,11 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
         mk_log("the boot screen (0x%llx, %u bpp) is not in this card's BAR1: not taking it", sc.base, sc.depth);
         return nullptr;
     }
+    // WindowServer gets all of it mapped (getApertureRange): what lies behind BAR1 belongs to another device
+    if ((uint64_t)sc.pitch * sc.height > d.bar[1].phys + d.bar[1].size - sc.base) {
+        mk_log("the boot screen (0x%llx, %u lines of %u bytes) runs over the end of this card's BAR1: not taking it", sc.base, sc.height, sc.pitch);
+        return nullptr;
+    }
     if (!IOFramebuffer::probe(provider, score)) return nullptr;
     return this;
 }
