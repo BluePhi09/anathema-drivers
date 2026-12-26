@@ -13,12 +13,12 @@
 
 struct AnaTxWatch {
 	uint32_t done, seconds, resets, inVain;     // inVain: resets in a row that brought nothing
-	bool fresh;                                // just reset: the ring starts at 0 again, which is no progress
+	bool fresh;                                // just reset: the ring starts at 0 again, which is no progress (anything else is)
 
 	bool stalled(bool queued, uint32_t nowDone, bool held)
 	{
 		if (!queued || held || nowDone != done) {
-			if (nowDone != done && !fresh) inVain = 0;
+			if (nowDone != done && (!fresh || nowDone)) inVain = 0;
 			fresh = false; done = nowDone; seconds = 0; return false;
 		}
 		if (++seconds < (uint32_t)ANA_TX_TIMEOUT << inVain) return false;   // 5, 10, 20 ... 320 s
