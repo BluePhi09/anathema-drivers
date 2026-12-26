@@ -366,11 +366,12 @@ static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
 	for (size_t k = 4; k < len; k++) good &= p[k] == (u8)(i * 7 + k);
 	rx_wrong += !good; rx_next = i + 1; rx_got++;
 }
-static u32 mgmt_seen; static u32 mgmt_channels;
+static volatile u32 mgmt_seen; static u32 mgmt_channels;
 static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { mgmt_seen++; if (ch == 36) mgmt_channels |= 1; }
 static volatile u32 died; static void ev_fatal(void *c) { died++; }
 static volatile int space; static void ev_space(void *c) { space = 1; }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+static u32 lost; static void ev_lost(void *c) { lost++; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .beacon_loss = ev_lost, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
 
 static void efuse_put(u32 *o, u32 at, const u8 *p, u32 len)
 {
@@ -521,13 +522,13 @@ static void test_receive(void)
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
 }
 
-static bool feed;
+static bool feed, silent;
 static void *air(void *x)					/* a beacon from time to time */
 {
 	while (feed) {
 		rtw_os_lock();
 		u8 b[sizeof beacon + 4] = { 0 }; memcpy(b, beacon, sizeof beacon);
-		card_rx(0, 0, 0, 4, b, sizeof b);
+		if (!silent) card_rx(0, 0, 0, 4, b, sizeof b);
 		fw_scan_step();
 		rtw_os_unlock();
 		usleep(300);
@@ -572,6 +573,37 @@ static void test_interrupts_lost(void)
 	printf("  %u frames sent without an interrupt, back after %u looks\n", out, seconds);
 	OK(S.in_flight == 0 && seconds <= 5 && !died);
 	lose = false;
+}
+
+static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+static void second_with_beacon(void) { u32 m = mgmt_seen; for (int i = 0; i < 100000 && mgmt_seen == m; i++) usleep(100); second(); }
+/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it (the made-up one never
+ * does: then we must keep out of it); for all others the station code has to notice */
+static void test_ap_silent(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	unsigned long t; u32 seconds = 0;
+	bool own = S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER;
+	silent = false; feed = true; pthread_create(&t, NULL, air, NULL);
+	lost = 0;
+	for (int i = 0; i < 20; i++) second_with_beacon();
+	OK(!lost);						/* it is there */
+	silent = true; usleep(20000);
+	for (; !lost && seconds < 60; seconds++) second();
+	OK(own ? !lost : lost == 1 && seconds >= 3 && seconds <= 7);
+	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : own ? "left to the firmware" : "NOT noticed", seconds);
+	for (int i = 0; i < 10; i++) second();
+	OK(own ? !lost : lost >= 2);				/* and said again */
+	lost = 0; scan_ends = 0;				/* on other channels nobody can hear it */
+	OK(rtw_sta_scan(&all) == 0);
+	for (int i = 0; i < 30 && !scan_ends; i++) { rtw_os_lock(); if (S.scanning) for (int k = 0; k < 2; k++) listen_for_ap(); rtw_os_unlock(); usleep(500); }
+	OK(!lost);
+	silent = false;
+	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
+	OK(scan_ends == 1); lost = 0;
+	for (int i = 0; i < 10; i++) second_with_beacon();
+	OK(!lost);						/* it is back */
+	feed = false; usleep(2000);
 }
 
 static void test_hang(void)
@@ -640,7 +672,7 @@ int main(void)
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_hang(); }
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_ap_silent(); test_hang(); }
 			else if (round == 3) test_stuck();
 			else stuck = true;
 			lose = true;					/* and out of the middle of it all */

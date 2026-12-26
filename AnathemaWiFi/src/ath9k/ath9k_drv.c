@@ -1467,6 +1467,7 @@ static int probe_card(struct pci_dev *pdev, const struct pci_device_id *id)
 	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
 	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+	ieee80211_hw_set(hw, CONNECTION_MONITOR);		/* each_second() */
 	if (A->info.ht)
 		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	hw->queues = 4;

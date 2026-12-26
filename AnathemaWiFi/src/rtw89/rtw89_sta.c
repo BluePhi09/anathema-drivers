@@ -59,6 +59,7 @@ static struct sta_ctx {
 	bool changing;						/* a new pairwise key: what waits here goes out under that one */
 	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
+	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -694,6 +695,22 @@ static void send_held(void)
 		ieee80211_wake_queues(S.hw);
 }
 
+/* Every second. An access point that lost its power says nothing about it. Many firmwares count its beacons and report when they
+ * stop; for the others (all of RTL8821C's, RTL8852A's) nobody would notice, and the link would stay up for ever. Any frame of it will do.
+ * Whoever gets the report asks the access point before he leaves it */
+#define QUIET 5
+static void listen_for_ap(void)
+{
+	if (S.ap.heard || !S.assoc || S.scanning || ieee80211_hw_check(S.hw, CONNECTION_MONITOR) ||
+	    (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER)) {
+		S.ap.heard = false;
+		S.ap.quiet = 0;
+	} else if (++S.ap.quiet >= QUIET) {
+		S.ap.quiet = 0;						/* and again, should it stay */
+		ieee80211_beacon_loss(S.vif);
+	}
+}
+
 static int tx_mgmt(u16 fc, const u8 *body, size_t len)
 {
 	struct sk_buff *s;
@@ -1114,6 +1131,8 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 	}
 	if (ieee80211_hw_check(hw, RX_INCLUDES_FCS))
 		skb_trim(s, s->len - FCS_LEN);
+	if (S.joined && s->len >= 16 && ether_addr_equal(h->addr2, S.sta->addr))
+		S.ap.heard = true;
 	fc = h->frame_control;
 	if ((fc & IEEE80211_FCTL_FTYPE) == IEEE80211_FTYPE_CTL) {
 		if ((fc & IEEE80211_FCTL_STYPE) == 0x0080 && s->len >= 20 && S.joined && ether_addr_equal(h->addr2, S.sta->addr)) {
@@ -2087,6 +2106,8 @@ void rtw_sta_poll(void)
 	}
 	if (S.started && !S.dead)
 		look_after();
+	if (S.started && !S.dead)
+		listen_for_ap();
 	LEAVE();
 }
 

@@ -6,7 +6,7 @@ r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	local d=$1 o f=$Z c=$2 e; o=$(basename "$2" .c)
-	case $o in rtw88_mac) f="$Z -DRTW88_EXTRA_C";; rtw88_sta) f=$N o=test_card c=test/rtw88/test_card.c;; esac
+	case $o in rtw88_mac) f="$Z -DRTW88_EXTRA_C";; rtw88_sta|rtw89_sta) f=$N o=test_card c=test/rtw88/test_card.c;; esac
 	grep -qF -- "$4" "$2" || { echo "rtw88 mutants: '$4' is not in $2"; return 1; }
 	mkdir -p "$d/o"; cp -r src test "$d/"; cp -p "$O"/*.o "$d/o/"
 	F=$4 T=$5 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' "$2" > "$d/$2"
@@ -32,5 +32,9 @@ try $C 'a lost interrupt is never looked for' 'n = rtw_pci_look_at_rings(dev);' 
 try $C 'a busy card counts as idle' 'idle = rtw_pci_rings_sent(dev);' 'idle = true;'
 try $M 'every frame has the same number' 'atomic64_inc_return(&k->tx_pn)' '1'
 try $M 'a stopped queue never goes on' 'M.wake |= BIT(ac);' ''
+T=src/rtw89/rtw89_sta.c
+try $T 'nobody listens for the access point' '++S.ap.quiet >= QUIET' 'false'
+try $T 'not hearing it while scanning counts' '|| S.scanning ||' '||'
+try $T 'what the access point sends is not heard' 'S.ap.heard = true;' ''
 wait; ok=$(ls "$r" | grep -c 'ok$')
 echo "rtw88 mutants: $ok of $n caught"; [ "$ok" = "$n" ]

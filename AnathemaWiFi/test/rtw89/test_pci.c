@@ -414,7 +414,8 @@ static volatile u32 died;
 static void ev_fatal(void *c) { died++; }
 static volatile int space;
 static void ev_space(void *c) { space = 1; }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+static u32 lost; static void ev_lost(void *c) { lost++; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .beacon_loss = ev_lost, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
 
 static void make_efuse(void)
 {
@@ -773,6 +774,29 @@ static void test_rekey(void)
 }
 
 /* what Linux did in the reference run: up, two scans, WPA2 on channel 36, some data, away and down */
+/* The access point falls silent. This firmware counts beacons itself and reports it, once for each time it is told to watch: we pass
+ * it on, have it watch again, and don't count a second time */
+static void firmware_missed(u32 macid, u32 type)
+{
+	u32 c[3] = { 1 | 1u << 2 | 0xdu << 8, 12, macid | type << 8 };	/* MAC, offload, beacon filter */
+	rtw_os_lock(); card_rx(0, 10, 0, 0, c, 12); rtw_os_unlock();
+	usleep(20000);
+}
+static void test_ap_silent(void)
+{
+	u32 me, commands;
+	rtw_os_lock(); me = S_MACID(dev); rtw_os_unlock();
+	lost = 0;
+	for (int i = 0; i < 20; i++) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+	OK(!lost);
+	firmware_missed(me + 1, RTW89_BCN_FLTR_BEACON_LOSS); OK(!lost);	/* somebody else's */
+	firmware_missed(me, RTW89_BCN_FLTR_NOTIFY); OK(!lost);
+	commands = n.h2c;
+	firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); OK(lost == 1); OK(n.h2c > commands);
+	firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); OK(lost == 2);
+	printf("  an access point without power: the firmware's report passed on %u of 2 times\n", lost);
+}
+
 static void finish_scan(void)
 {
 	for (int p = 0; p < 2; p++) {
@@ -853,7 +877,7 @@ int main(void)
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
 			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
-			test_transmit(); test_scan_joined(); test_receive(); test_rekey();
+			test_transmit(); test_scan_joined(); test_receive(); test_rekey(); test_ap_silent();
 			/* and out of the middle of it all */
 			hold = true;
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
