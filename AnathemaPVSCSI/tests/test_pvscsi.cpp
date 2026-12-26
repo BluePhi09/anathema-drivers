@@ -497,7 +497,8 @@ static void threads()
 	r.onSleep = [] { usleep(50); };
 	std::vector<std::thread> v;
 	for (int t = 0; t < T; t++) v.emplace_back([&, t] {
-		for (int i = 0; i < EACH; i++) {
+		// on a busy machine all may be sent before the first bad index: go on until the driver has seen one
+		for (int i = 0; i < EACH || (i < 100 * EACH && !__atomic_load_n(&r.pv.count.resets, __ATOMIC_ACQUIRE)); i++) {
 			bool w = !(i & 1); static thread_local Job j; j = rw(r, w, t % TARGETS, t * 100 + i / 2 % 50, 8, t * 65536 + (w ? 0 : 16384), 1 + i % 7);
 			if (w) for (uint32_t k = 0; k < j.bytes; k++) r.mem(j.buf)[k] = pat(i + t, k);
 			for (;;) { while (!r.send(&j)) usleep(20); while (!__atomic_load_n(&j.back, __ATOMIC_ACQUIRE)) usleep(5); if (good(j)) break; }
