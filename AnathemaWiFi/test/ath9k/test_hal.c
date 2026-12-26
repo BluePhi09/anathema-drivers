@@ -14,11 +14,12 @@
 static int bad, quiet = 1;
 #define CHECK(c) do { if (!(c)) { bad++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 static uint32_t reg[0x20000 / 4], reads[0x20000 / 4], srev;
-static unsigned long total, waited, outside, broken;
+static unsigned long gone, total, waited, outside, broken;
 uint32_t a9k_os_read32(void *os, unsigned off)
 {
 	(void)os;
 	total++;
+	if (gone && total > gone) { reads[off / 4 % (0x20000 / 4)]++; return 0xffffffff; }
 	if (off >= 0x20000 || off & 3) { if (!outside++) printf("read outside: %x\n", off); return 0xffffffff; }
 	reads[off / 4]++;
 	switch (off) {
@@ -81,6 +82,13 @@ int main(int argc, char **argv)
 			}
 		printf("  %d channels, %d resets failed\n", n, failed);
 		CHECK(!failed);
+		/* the card is pulled out in the middle of a reset: everything reads as ones; it must come back, with an error or without */
+		for (gone = 1; gone < 6000; gone += 397) {
+			alarm(5); total = waited = 0;
+			(void)a9k_hal_reset(h, ch[0].freq, true, 0, false);
+			if (waited > 2000000) { printf("  gone after %lu reads: %lu us\n", gone, waited); bad++; }
+		}
+		gone = 0;
 		a9k_hal_detach(h);
 	}
 	CHECK(!outside); CHECK(!broken);
