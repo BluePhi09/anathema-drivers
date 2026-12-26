@@ -396,7 +396,7 @@ static void *irq_thread_main(void *x)
 			r = rtw_lnx_interrupt(line);
 			int again = 0;			/* (512 places in the ring, 64 frames a time) */
 			while (r & RTW_LNX_MORE && ++again < 10000) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
-			if (again == 10000) FAULT("the interrupt thread does not come to an end%s", absent ? ", the card is gone" : "");
+			if (again == 10000) { printf("FAIL the interrupt thread does not come to an end%s\n", absent ? ", the card is gone" : ""); exit(1); }
 		}
 		rtw_os_unlock();
 		usleep(20);
