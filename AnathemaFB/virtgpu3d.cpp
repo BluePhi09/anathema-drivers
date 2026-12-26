@@ -948,6 +948,47 @@ struct VKept {
 	uint64_t checkedAt;              // mach_absolute_time of the last check
 };
 
+// Programs' mappings of host blobs over a sleep (virtio_park.h). A held one loses its pages, and who touches it sleeps in
+// the page fault until it is let go; that is how IOKit does it for device memory (IOMemoryDescriptor::redirect, which
+// IOFramebuffer uses for a card's memory over its power changes). Under g->lock.
+void vgHoldMaps(VGPU *g, bool hold)
+{
+	if (g->mapsHeld == hold) return;
+	g->mapsHeld = hold;
+	uint32_t n = 0;
+	for (VGPU::VHostMap *m = g->hostMaps; m; m = m->next, n++) m->md->redirect(nullptr, hold);
+	FB_LOG("virtgpu: %u mapped host blobs %s", n, hold ? "held" : "let go");
+}
+
+static bool hostMapAdd(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *m = IONew(VGPU::VHostMap, 1);
+	if (!m) return false;
+	IOLockLock(g->lock);
+	m->md = md;
+	m->next = g->hostMaps;
+	g->hostMaps = m;
+	if (g->mapsHeld) md->redirect(nullptr, true);
+	IOLockUnlock(g->lock);
+	return true;
+}
+
+// before the descriptor is released or put on the kept list
+static void hostMapRemove(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *gone = nullptr;
+	IOLockLock(g->lock);
+	for (VGPU::VHostMap **p = &g->hostMaps; *p; p = &(*p)->next) {
+		if ((*p)->md != md) continue;
+		gone = *p;
+		*p = gone->next;
+		if (g->mapsHeld) md->redirect(nullptr, false);
+		break;
+	}
+	IOLockUnlock(g->lock);
+	if (gone) IODelete(gone, VGPU::VHostMap, 1);
+}
+
 static void keptFree(VKept *k)
 {
 	while (k) {
@@ -1889,6 +1930,7 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 	if (live) pipeForget(g, e->res->id);                   // off the display first: nothing may show it after this
 	releaseMap(e);
 	if (e->hostMd) {
+		hostMapRemove(g, e->hostMd);
 		// the host's mapping goes first (an older generation's is gone with the device's reset); the range is free
 		// again unless a task may still have it mapped
 		bool unmapped = !live;
@@ -2024,6 +2066,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			e->hostMd = IOMemoryDescriptor::withPhysicalAddress(g->shmPhys + off, e->span, kIODirectionInOut);
 			e->shmOff = off;
 			e->rangeLen = rangeLen;
+			if (e->hostMd && !hostMapAdd(g, e->hostMd)) OSSafeReleaseNULL(e->hostMd);
 			if (e->hostMd) blobAtAdd(g, off, e->span, e->res->id);
 			if (!e->hostMd) { IOLockUnlock(lock); return kIOReturnNoMemory; }      // unmapped on destroy
 			uint32_t cache = mi.mapInfo & MAP_CACHE_MASK;

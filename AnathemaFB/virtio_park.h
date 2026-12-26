@@ -4,7 +4,12 @@
 // preserve Device Context" from D3hot back to D0) can be put to rest with its state instead. QEMU offers that as the
 // device property x-pcie-pm-no-soft-reset=on, behind a pcie-root-port.
 // Here is what decides whether the state can be trusted, without IOKit, so that park_test.cpp can play the device.
-// IO: cfg8, cfg16, setCfg16 (configuration space); status, setStatus, queueOn, queueAt (common configuration); ms (wait)
+// The queues are not the only way to the device: programs write their command rings straight into its mapped memory and
+// don't stop for a sleep. In D3hot, and until the bus is on again after the wake, that memory isn't there: such a write
+// is lost without a word, the ring's next tail goes past bytes that never came, and the host gives the ring up as
+// broken. So the programs' mappings are held (who touches one waits) from before D3hot until the device is back.
+// IO: cfg8, cfg16, setCfg16 (configuration space); status, setStatus, queueOn, queueAt (common configuration); ms (wait);
+//     programs (false: hold the programs' mappings of device memory, true: let them go on)
 #pragma once
 #include <stdint.h>
 
@@ -32,14 +37,17 @@ template <class IO> void parkPower(IO &io, uint8_t pmcsr, uint16_t state)
 template <class IO> bool parkDown(IO &io, uint8_t pmcsr)
 {
 	if (!pmcsr) return false;
+	io.programs(false);
 	parkPower(io, pmcsr, PARK_D3HOT);
 	if ((io.cfg16(pmcsr) & 3) == PARK_D3HOT) return true;
 	parkPower(io, pmcsr, 0);
+	io.programs(true);
 	return false;
 }
 
 // Back to D0. Whether the state is still there is read from the device, not believed: one that was reset has status 0 and
 // queues that are off. DRIVER_OK may be missing (turning bus mastering off takes it on some hosts) and is set again.
+// False: the programs are still held, until the caller has set the device up again.
 template <class IO> bool parkUp(IO &io, uint8_t pmcsr, const uint64_t *queues, int n)
 {
 	parkPower(io, pmcsr, 0);
@@ -51,5 +59,7 @@ template <class IO> bool parkUp(IO &io, uint8_t pmcsr, const uint64_t *queues, i
 	for (int q = 0; q < n; q++)
 		if (queues[q] && (!io.queueOn(q) || io.queueAt(q) != queues[q])) return false;
 	if (!(s & PARK_DRIVER_OK)) io.setStatus(want | PARK_DRIVER_OK);
-	return (io.status() & (PARK_DRIVER_OK | PARK_NEEDS_RESET)) == PARK_DRIVER_OK;
+	if ((io.status() & (PARK_DRIVER_OK | PARK_NEEDS_RESET)) != PARK_DRIVER_OK) return false;
+	io.programs(true);
+	return true;
 }

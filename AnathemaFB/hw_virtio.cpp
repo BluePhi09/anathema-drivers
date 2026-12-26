@@ -221,6 +221,7 @@ struct ParkIO {
 	bool queueOn(int q) { w16(g, C_QSEL, (uint16_t)q); return c16(g, C_QEN) == 1; }
 	uint64_t queueAt(int q) { w16(g, C_QSEL, (uint16_t)q); return c32(g, C_QDESC) | (uint64_t)c32(g, C_QDESC + 4) << 32; }
 	void ms(uint32_t n) { IOSleep(n); }
+	void programs(bool go) { vgHoldMaps(g, !go); }           // (under g->lock)
 };
 
 static bool findCaps(VGPU *g)
@@ -1639,7 +1640,10 @@ static bool unpark(VGPU *g)
 	if (!g->parked) return false;
 	ParkIO io = {g};
 	uint64_t queues[2] = {g->qpa, g->cqOK ? g->cqpa : 0};
-	if (!parkUp(io, g->pmcsr, queues, 2)) {
+	IOLockLock(g->lock);
+	bool kept = parkUp(io, g->pmcsr, queues, 2);
+	IOLockUnlock(g->lock);
+	if (!kept) {
 		FB_LOG("virtio: wake: the device promised to keep its state and has not (status 0x%x)", c8(g, C_STATUS));
 		g->pmcsr = 0;                                    // no second try with the programs' 3D: they keep the machine awake
 		vgAwake3D(g, 0);
@@ -1725,6 +1729,10 @@ bool virtioWake(FBHW *h)
 		IOLockUnlock(g->lock);
 		ok = bringUp(g, true);
 		if (ok && g->virgl) vg3dDeviceUp(g);
+		// whether it is up or not: their contexts are gone, and nobody may wait for the memory for good
+		IOLockLock(g->lock);
+		vgHoldMaps(g, false);
+		IOLockUnlock(g->lock);
 		g->asleep = !ok;
 	}
 	IOLockUnlock(g->wakeLock);

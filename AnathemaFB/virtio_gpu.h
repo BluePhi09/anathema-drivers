@@ -78,6 +78,8 @@ struct VGPU {
 	uint8_t pmcsr;                   // the power register of a device that keeps its state over a sleep (virtio_park.h), or 0
 	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
 	bool keptState;                  // the last wake found the state still there
+	struct VHostMap { IOMemoryDescriptor *md; VHostMap *next; } *hostMaps;   // host blobs programs may have mapped (under lock)
+	bool mapsHeld;                   // their mappings are held: the device's memory is not there (under lock; virtio_park.h)
 	IOLock *wakeLock;
 	IOLock *awakeLock;               // for the two below; taken last, the kernel is called with it held
 	AwakeHold awake;                 // 3D contexts, and whether they keep the machine awake (virtio_awake.h)
@@ -263,3 +265,4 @@ void vg3dPublish(IOService *fb, VGPU *g);                                 // the
 void vg3dUnpublish(VGPU *g);
 void vg3dDeviceLost(VGPU *g);                                             // S3: every context is gone
 void vgAwake3D(VGPU *g, int change);                                      // a 3D context comes (1) or is gone (-1): may the machine sleep?
+void vgHoldMaps(VGPU *g, bool hold);                                      // programs that touch a mapped host blob wait, over a sleep (under g->lock)
