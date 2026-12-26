@@ -18,4 +18,5 @@ void sdDelay(uint32_t us);                                       // busy, short
 void sdSleep(uint32_t ms);
 uint64_t sdNow(void);                                            // microseconds, never backwards
 void sdWaitIrq(struct sd_os *os, uint32_t ms);                   // until the interrupt, `ms` at most: the caller looks at the registers itself
+bool sdHurry(struct sd_os *os);                                  // sleep or removal waits and has waited long: end now, whatever comes of it
 void sdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

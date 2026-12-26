@@ -78,6 +78,26 @@ int SDCard::waitReady(uint32_t ms, uint32_t *errors)
 	}
 }
 
+SDAlive::State SDAlive::look(SDHost *host)
+{
+	if (fUp) {
+		/* One odd value is no proof. */
+		for (int i = 0; i < 3; i++) if (host->answers() && host->started()) {
+			if (fLooks < 20) fLooks++; else fPause = 1;
+			return UP;
+		}
+		lost();
+	}
+	if (fWait) { fWait--; return DOWN; }
+	host->hush(true);
+	fUp = host->answers() && !host->start();
+	host->hush(false);
+	fLooks = 0;
+	fWait = fPause - 1;
+	if (fPause < 64) fPause *= 2;
+	return fUp ? AGAIN : DOWN;
+}
+
 int SDCard::identify()
 {
 	uint32_t r[4], ocr;

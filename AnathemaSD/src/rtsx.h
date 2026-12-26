@@ -53,6 +53,8 @@ public:
 	void quiet() override;
 	void idleWait(uint32_t ms) override;
 	bool interrupted() override;
+	bool answers() override;
+	bool started() override { return !fGone; }
 
 private:
 	int  settle(uint8_t *val);

@@ -49,6 +49,8 @@ public:
 	bool canHighSpeed() override { return (fCaps & (1U << 21)) != 0; }
 	void idleWait(uint32_t ms) override;
 	bool interrupted() override;
+	bool answers() override;
+	bool started() override;
 	bool usesDMA() const { return fDMA; }
 	uint32_t version() const { return fVersion; }
 	uint32_t caps() const { return fCaps; }
@@ -63,7 +65,7 @@ private:
 	void glClock(uint32_t khz);
 
 	struct sd_os *fOS;
-	uint32_t fFlags, fCaps, fBaseKHz, fVersion;
+	uint32_t fFlags, fCaps, fBaseKHz, fVersion, fEnabled;
 	uint8_t *fData;
 	uint32_t *fDesc;
 	uint64_t fDataPA, fDescPA;

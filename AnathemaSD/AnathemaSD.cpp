@@ -18,6 +18,7 @@
 #include <kern/thread.h>
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
+#include "../shared/pci_back.h"
 #include "../shared/pci_quiet.h"
 #include "src/rtsx.h"
 #include "src/sdhc.h"
@@ -33,6 +34,7 @@ struct sd_os {
     uint32_t misses;            // waits in a row that no interrupt ended
     uint32_t irqs, waits, late; // for ioreg: interrupts of ours, waits for one while working, those that ran out
     uint64_t waited;            // microseconds in them
+    volatile uint64_t hurry;    // sleep, shutdown or removal waits for the slot: from here on no command starts and no wait goes on; 0 = never
 };
 
 uint32_t sdRead(sd_os *os, uint32_t reg, int n) {
@@ -49,6 +51,7 @@ void sdCfgWrite(sd_os *os, uint32_t reg, int n, uint32_t v) {
 }
 void sdDelay(uint32_t us) { IODelay(us); }
 void sdSleep(uint32_t ms) { IOSleep(ms); }
+bool sdHurry(sd_os *os) { uint64_t h = os->hurry; return h && sdNow() > h; }
 uint64_t sdNow() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns / 1000; }
 void sdLog(const char *fmt, ...) {
     char s[160];
@@ -71,6 +74,11 @@ void sdWaitIrq(sd_os *os, uint32_t ms) {
     }
     IOLockUnlock(os->lock);
 }
+
+// macOS gives setPowerState() 10 seconds at most. A card that doesn't answer costs up to 30 for one transfer with all its second
+// tries: so long for what is running, then for the blocks read before sleep.
+#define HURRY_REQUEST   6000000
+#define HURRY_WITNESS   1500000
 
 struct SDRequest {
     SDRequest *next;
@@ -127,18 +135,24 @@ private:
     void goOffline(const char *why);
     void afterSleep();
     void serve(SDRequest *r);
+    void configBack();
 
     sd_os os;
     SDHost *host;                                       // one of the next two
     SDHCHost sdhc;
     RTSXHost rtsx;
     SDCard card;
+    SDAlive alive;                                      // the controller
+    AnaPCIKept kept;
+    uint32_t pciFlags;                                  // SDHC_F_...
+    bool standard;                                      // no Realtek chip
     SDWitness *witness;                                 // was the card written elsewhere while we slept?
     IOMemoryMap *map;
     IOBufferMemoryDescriptor *memory;
     int number;
     uint64_t blocks;
     SDRequest *first, *last;                            // under os.lock, like the next two lines
+    bool stopping() const { return wantPause || wantEnd; }
     bool wantPause, forSleep, paused, wantEnd, ended, running, registered;
     bool ejectWanted;
     uint32_t witnessed, takeTime, checkTime, changedAsleep;     // for ioreg: blocks, microseconds before and after sleep, cards written elsewhere
@@ -171,6 +185,8 @@ bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, con
     if (reader) { rtsx.init(&os, reader->flags, va, pa, list, pa + SDCARD_CHUNK); host = &rtsx; }
     else { sdhc.init(&os, flags, va, pa, list, pa + SDCARD_CHUNK); host = &sdhc; }
     card.init(host);
+    alive.init();
+    pciFlags = flags; standard = !reader;
     if (host->attach() || host->start()) return false;
     if (reader) LOG("slot %d: Realtek %s", n, reader->name);
     else LOG("slot %d: version %u, capabilities 0x%08x, base clock %u MHz, %s", n, sdhc.version() + 1, sdhc.caps(), sdhc.baseKHz() / 1000,
@@ -200,9 +216,10 @@ bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, con
 bool AnathemaSDSlot::run() {
     thread_t t;
     retain();                                           // the thread's
-    if (kernel_thread_start(entry, this, &t) != KERN_SUCCESS) { release(); return false; }
+    anaPCIKeep(os.pci, &kept);
+    running = true;                                     // before the thread can look at it
+    if (kernel_thread_start(entry, this, &t) != KERN_SUCCESS) { running = false; release(); return false; }
     thread_deallocate(t);
-    running = true;
     return true;
 }
 
@@ -224,6 +241,7 @@ void AnathemaSDSlot::pause(bool sleep) {
     if (running && !wantEnd) {
         forSleep = sleep;
         wantPause = true;
+        os.hurry = sdNow() + HURRY_REQUEST;
         os.woken = true;
         IOLockWakeup(os.lock, &os.woken, true);
         while (!paused && !ended) IOLockSleep(os.lock, &paused, THREAD_UNINT);
@@ -244,6 +262,7 @@ void AnathemaSDSlot::end() {
     IOLockLock(os.lock);
     wantEnd = true;
     wantPause = false;
+    os.hurry = sdNow() + HURRY_REQUEST;
     os.woken = true;
     IOLockWakeup(os.lock, &os.woken, true);
     IOLockWakeup(os.lock, &wantPause, false);
@@ -281,8 +300,10 @@ void AnathemaSDSlot::loop() {
         if (wantPause) {
             bool sleep = forSleep;
             IOLockUnlock(os.lock);
+            anaPCIKeep(os.pci, &kept);
             if (sleep && online) {
                 uint64_t t0 = sdNow();
+                os.hurry = t0 + HURRY_WITNESS;
                 int e = witness->take(&card, host, 1000);
                 takeTime = (uint32_t)(sdNow() - t0); witnessed = witness->blocks();
                 if (e) LOG("slot %d: can't read the card before sleep (%d)", number, e);
@@ -294,6 +315,7 @@ void AnathemaSDSlot::loop() {
             while (wantPause) IOLockSleep(os.lock, &wantPause, THREAD_UNINT);
             paused = false;
             if (wantEnd) break;
+            os.hurry = 0;
             IOLockUnlock(os.lock);
             afterSleep();
             IOLockLock(os.lock);
@@ -354,7 +376,23 @@ void AnathemaSDSlot::goOffline(const char *why) {
     removeProperty("Card Clock (kHz)");
 }
 
+// Only while the registers read all ones: see shared/pci_back.h.
+void AnathemaSDSlot::configBack() {
+    if (!host->answers() && anaPCIBack(os.pci, &kept) && standard) SDHCHost::pciQuirks(&os, pciFlags);
+}
+
 void AnathemaSDSlot::look() {
+    bool was = alive.up();
+    configBack();
+    SDAlive::State s = alive.look(host);
+    if (s != SDAlive::UP) {
+        if (was) {
+            LOG("slot %d: the controller %s", number, s == SDAlive::DOWN ? "doesn't answer, trying again from time to time" : "had lost its state and is started again");
+            goOffline("card removed");
+        } else if (s == SDAlive::AGAIN) LOG("slot %d: the controller answers again", number);
+        if (s == SDAlive::DOWN) return;
+        failed = false;
+    }
     bool changed = host->cardChanged(), here = host->present();
     if (changed || !here) {
         if (online) goOffline("card removed");
@@ -366,7 +404,9 @@ void AnathemaSDSlot::look() {
     for (int i = 0; i < 2; i++) {
         e = card.identify();
         if (!e) { goOnline(); return; }
-        if (e == SD_ENXIO) return;                      // out again already: look() is back in half a second
+        if (e == SD_ENXIO || stopping()) return;        // out again already: look() is back in half a second
+        // Perhaps it isn't the card: a controller that has lost its power unseen finds none.
+        if (!i && host->start()) { alive.lost(); return; }
     }
     failed = true;
     host->power(false);
@@ -374,7 +414,14 @@ void AnathemaSDSlot::look() {
 }
 
 void AnathemaSDSlot::afterSleep() {
-    if (host->start()) { goOffline("the controller doesn't answer after sleep"); return; }
+    // Some are slower than macOS. Longer than this no request waits for it; look() goes on trying.
+    for (int i = 0; i < 40 && !host->answers() && !stopping(); i++) { configBack(); IOSleep(50); }
+    if (host->start()) {
+        LOG("slot %d: the controller doesn't answer after sleep, trying again from time to time", number);
+        alive.lost();
+        goOffline("card removed");
+        return;
+    }
     if (!online) return;
     // The same card goes on where it was, also under a mounted volume. Any other one is a new medium, and so is ours if somebody wrote to it
     // meanwhile: macOS still has the old tables in memory and would write them over the other PC's files. Requests wait until this is known.
@@ -533,7 +580,15 @@ bool AnathemaSD::start(IOService *provider) {
     // Every slot has been reset and has our memory: now the interrupt, which switches bus mastering on by itself.
     if (!setupInterrupt()) LOG("no interrupt, looking by the clock");
     anaPCIMaster(pci, true);
-    for (int i = 0; i < slots; i++) if (!slot[i]->attach(this) || !slot[i]->run()) LOG("slot %d doesn't start", i);
+    int running = 0;
+    for (int i = 0; i < slots; i++) {
+        if (slot[i]->attach(this)) {
+            if (slot[i]->run()) { running++; continue; }
+            slot[i]->detach(this);
+        }
+        LOG("slot %d doesn't start", i);
+    }
+    if (!running) { tearDown(); IOService::stop(provider); return false; }
 
     static IOPMPowerState states[2] = {
         {kIOPMPowerStateVersion1, 0, 0, 0},

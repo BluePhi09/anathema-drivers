@@ -39,6 +39,8 @@ struct sd_cmd {
 
 class SDHost {
 public:
+	SDHost() { fHush = false; }
+	void hush(bool on) { fHush = on; }      /* tries that repeat themselves don't log each time */
 	virtual bool present() = 0;
 	virtual bool cardChanged() = 0; /* was the card out since the last call? also when another one is in already */
 	virtual bool writable() = 0;    /* the card's little switch */
@@ -55,6 +57,27 @@ public:
 	virtual void quiet() = 0;       /* no card power, no clock, no interrupt, no transfer */
 	virtual void idleWait(uint32_t ms) = 0; /* until a card comes or goes, `ms` at most */
 	virtual bool interrupted() = 0; /* from the interrupt itself: ours? Then no further one until the slot's thread asks for it. */
+	virtual bool answers() = 0;     /* a controller without power, or one that is gone, reads all ones */
+	virtual bool started() = 0;     /* still as start() left it? One that lost its power for a moment isn't */
+protected:
+	bool fHush;
+};
+
+/*
+ * A controller can go away and come back under us: slow after waking, its power lost for a moment, a contact. Then it has to be
+ * started again before it finds any card. Asked before every look at the slot, twice a second; tries that fail get rarer (half a
+ * minute at the end) and say nothing.
+ */
+class SDAlive {
+public:
+	enum State { UP, AGAIN, DOWN };         /* AGAIN: usable, but whatever we knew about the card is gone */
+	void init() { fUp = true; fLooks = 0; fWait = 0; fPause = 1; }
+	void lost() { fUp = false; fWait = 0; }
+	bool up() const { return fUp; }
+	State look(SDHost *host);
+private:
+	bool fUp;
+	uint32_t fLooks, fWait, fPause;
 };
 
 class SDCard {

@@ -100,7 +100,7 @@ void SDHCHost::init(struct sd_os *os, uint32_t flags, uint8_t *data, uint64_t da
 {
 	fOS = os; fFlags = flags;
 	fData = data; fDataPA = dataPA; fDesc = desc; fDescPA = descPA;
-	fCaps = fBaseKHz = fVersion = fStatus = fError = 0;
+	fCaps = fBaseKHz = fVersion = fEnabled = fStatus = fError = 0;
 	fDMA = fChanged = false;
 }
 
@@ -121,12 +121,13 @@ int SDHCHost::attach()
 
 int SDHCHost::softReset(uint8_t mask)
 {
+	if (!answers()) return SD_ENXIO;
 	sdWrite(fOS, SDHC_SOFTWARE_RESET, 1, mask);
 	for (int i = 0; i < 10000; i++) {
 		if (!(sdRead(fOS, SDHC_SOFTWARE_RESET, 1) & mask)) return SD_OK;
 		sdDelay(10);
 	}
-	sdLog("reset 0x%x doesn't end", mask);
+	if (!fHush) sdLog("reset 0x%x doesn't end", mask);
 	return SD_ETIMEDOUT;
 }
 
@@ -138,6 +139,8 @@ int SDHCHost::start()
 	sdWrite(fOS, SDHC_TIMEOUT_CTL, 1, SDHC_TIMEOUT_MAX);
 	sdWrite(fOS, SDHC_NINTR_STATUS, 4, 0xffffffff);
 	sdWrite(fOS, SDHC_NINTR_STATUS_EN, 4, SIGNALS);
+	fEnabled = sdRead(fOS, SDHC_NINTR_STATUS_EN, 4);                /* not every controller has all of them */
+	if (!(fEnabled & SDHC_COMMAND_COMPLETE) || !answers()) return SD_ENXIO;
 	fStatus = fError = 0;
 	fChanged = true;
 	return SD_OK;
@@ -153,6 +156,9 @@ void SDHCHost::quiet()
 	sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, 0);
 	(void)sdRead(fOS, SDHC_NINTR_SIGNAL_EN, 4);
 }
+
+bool SDHCHost::answers() { return sdRead(fOS, SDHC_PRESENT_STATE, 4) != 0xffffffff; }
+bool SDHCHost::started() { return sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled; }
 
 bool SDHCHost::present()
 {
@@ -236,7 +242,7 @@ int SDHCHost::waitState(uint32_t mask, uint32_t ms)
 	uint64_t end = sdNow() + ms * 1000ULL;
 	while (sdRead(fOS, SDHC_PRESENT_STATE, 4) & mask) {
 		if (!present()) return SD_ENXIO;
-		if (sdNow() > end) return SD_ETIMEDOUT;
+		if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;
 		sdDelay(10);
 	}
 	return SD_OK;
@@ -255,7 +261,7 @@ int SDHCHost::waitIntr(uint32_t want, uint32_t ms)
 			return (fError & (SDHC_CMD_TIMEOUT_ERROR | SDHC_DATA_TIMEOUT_ERROR)) ? SD_ETIMEDOUT : SD_EIO;
 		if (fStatus & want) { fStatus &= ~want; return SD_OK; }
 		if (!present()) { fChanged = true; return SD_ENXIO; }
-		if (now > end) return SD_ETIMEDOUT;
+		if (now > end || sdHurry(fOS)) return SD_ETIMEDOUT;
 		if (now - t0 < 20) { sdDelay(2); continue; }            /* most commands are answered by then */
 		sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, SIGNALS);
 		sdWaitIrq(fOS, 10);
@@ -291,6 +297,7 @@ int SDHCHost::command(struct sd_cmd *c)
 	c->stopResp = 0;
 	c->resp[0] = c->resp[1] = c->resp[2] = c->resp[3] = 0;
 	if (bytes > SDCARD_CHUNK || (c->blklen & 3) || c->blocks > SDHC_BLOCK_COUNT_MAX) return SD_EINVAL;
+	if (sdHurry(fOS)) return SD_ETIMEDOUT;
 
 	if (c->blocks > 1) mode |= SDHC_MULTI_BLOCK_MODE | SDHC_BLOCK_COUNT_ENABLE | SDHC_AUTO_CMD12_ENABLE;
 	if (c->flags & SD_CMD_READ) mode |= SDHC_READ_MODE;

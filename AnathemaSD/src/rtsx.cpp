@@ -75,7 +75,7 @@ int RTSXHost::settle(uint8_t *val)
 		if (v == 0xffffffff) { fGone = fChanged = true; return SD_ENXIO; }
 		if (!(v & RTSX_HAIMR_BUSY)) { fStuck = false; *val = (uint8_t)v; return SD_OK; }
 		if (now > end) {
-			if (!fStuck) sdLog("a register access doesn't end");
+			if (!fStuck && !fHush) sdLog("a register access doesn't end");
 			fStuck = true;
 			return SD_ETIMEDOUT;
 		}
@@ -132,7 +132,7 @@ int RTSXHost::chipInit()
 	if (fFlags & RTSX_F_5229) {
 		uint8_t version;
 		if ((e = read(RTSX_DUMMY_REG, &version))) return e;
-		if ((version & 0x0f) > RTSX_IC_VERSION_D) { sdLog("unknown ic %02x", version); return SD_ENXIO; }
+		if ((version & 0x0f) > RTSX_IC_VERSION_D) { if (!fHush) sdLog("unknown ic %02x", version); return SD_ENXIO; }
 		fTypeC = (version & 0x0f) == RTSX_IC_VERSION_C;
 	}
 
@@ -142,7 +142,7 @@ int RTSXHost::chipInit()
 	if ((fFlags & RTSX_F_BOARD) && !(sdCfgRead(fOS, RTSX_CFG_BOARD, 4) & RTSX_CFG_BOARD_UNSET)) {
 		uint32_t w = sdCfgRead(fOS, RTSX_CFG_SWITCHES, 4);
 		uint8_t turn = w == 0xffffffff ? 0 : (w & RTSX_CFG_WP_REVERSED ? RTSX_WP_TURN : 0) | (w & RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0);
-		if (turn) sdLog("switches reversed: %02x", turn);
+		if (turn && !fHush) sdLog("switches reversed: %02x", turn);
 		if ((e = write(RTSX_PETXCFG_SW, RTSX_WP_TURN | RTSX_CD_TURN, turn))) return e;
 	}
 	/* Clear any pending interrupts. */
@@ -153,7 +153,7 @@ int RTSXHost::chipInit()
 	sdDelay(200);
 
 	/* XXX magic numbers from linux driver */
-	if ((e = writePhy(0x00, (fFlags & RTSX_F_5209) ? 0xB966 : 0xBA42))) { sdLog("cannot write phy register"); return e; }
+	if ((e = writePhy(0x00, (fFlags & RTSX_F_5209) ? 0xB966 : 0xBA42))) { if (!fHush) sdLog("cannot write phy register"); return e; }
 
 	STEP(set(RTSX_CLK_DIV, 0x07));
 	/* Disable sleep mode. */
@@ -227,6 +227,8 @@ void RTSXHost::softReset()
 	if (!e) e = write(RTSX_RBCTL, RTSX_RB_FLUSH, RTSX_RB_FLUSH);
 	fUnclean = e != 0;
 }
+
+bool RTSXHost::answers() { return sdRead(fOS, RTSX_BIPR, 4) != 0xffffffff; }
 
 bool RTSXHost::present()
 {
@@ -417,7 +419,7 @@ int RTSXHost::wait(uint8_t want, bool data, uint32_t ms)
 			return !read(RTSX_SD_STAT2, &stat2) && (stat2 & RTSX_SD_RSP_80CLK_TIMEOUT) ? SD_ETIMEDOUT : SD_EIO;
 		}
 		if ((fStatus & RTSX_TRANS_OK_INT) && finished(want, data)) return SD_OK;
-		if (now > end) {
+		if (now > end || sdHurry(fOS)) {
 			if (fStatus) sdLog("ended, but not finished: list 0x%02x", fList[0] & 0xff);
 			return SD_ETIMEDOUT;
 		}
@@ -513,6 +515,7 @@ int RTSXHost::command(struct sd_cmd *c)
 	c->stopResp = 0;
 	c->resp[0] = c->resp[1] = c->resp[2] = c->resp[3] = 0;
 	if (bytes > RTSX_DATA_BYTES || c->blklen > 512 || c->op > 63) return SD_EINVAL;
+	if (sdHurry(fOS)) return SD_ETIMEDOUT;
 
 	intr();
 	if (!(fLevels & RTSX_SD_EXIST)) fChanged = true;
