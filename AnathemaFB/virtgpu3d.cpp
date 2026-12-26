@@ -1228,6 +1228,7 @@ void vg3dUnpublish(VGPU *g)
 	g->service = nullptr;
 	s->stopIrq();
 	s->terminate(kIOServiceSynchronous);
+	s->g = nullptr;                    // (a connection's last reference can outlive g)
 	s->release();
 }
 
@@ -1424,7 +1425,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint32_t hostCount;
 	uint64_t connId;                 // this connection's id (VGPU::nextConn)
 	uint32_t active;                 // calls in progress
-	volatile bool closing;
+	VCloseGate gate;
 	bool mayShow;                    // WindowServer or root: may take a display output (direct scanout)
 	int32_t scanOutput;              // the output showing one of this connection's blobs (-1: none)
 	uint32_t scanHandle;             // which blob
@@ -1437,6 +1438,8 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	void scanoutRelease();
 	IOReturn scanout(const anvgpu_scanout *s);
 	void teardown();
+	void closeAll();                 // (teardown's work, once)
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
 	bool ctxAlive() { return ctx && ctx->gen == g->generation && !ctx->lost; }
 
 	IOReturn getParam(uint64_t p, uint64_t *v);
@@ -1909,7 +1912,7 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			// its object (or an older one on the range) may still be mapped somewhere: the range waits (keepRange
 			// takes the descriptor and the older ones)
 			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, e->refsAtMap > 0 ? e->refsAtMap : 0,
-			          closing ? 0 : connId, e->inherited);
+			          gate.closing ? 0 : connId, e->inherited);
 			e->hostMd = nullptr;
 			e->inherited = nullptr;
 		} else {
@@ -2093,7 +2096,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		       fenceRoom(g->accounts, account, g->fenceChains, fenceLimit(g->qsize, g->indirect));
 	};
 	IOLockLock(g->lock);
-	rc = ctx ? waitUntil(g, 5000000000ull, &closing, room) : kIOReturnNotReady;
+	rc = ctx ? waitUntil(g, 5000000000ull, &gate.closing, room) : kIOReturnNotReady;
 	IOLockUnlock(g->lock);
 	if (rc == kIOReturnTimeout) {
 		FB_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
@@ -2154,7 +2157,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		ctx->refs++;
 		f->ring = ring;
 		IOLockUnlock(lock);
-		rc = waitUntil(g, 5000000000ull, &closing, room);     // still? other threads were let through with this one
+		rc = waitUntil(g, 5000000000ull, &gate.closing, room);     // still? other threads were let through with this one
 		VReq *r = rc ? nullptr : vgReqGet(g);
 		f->id = ++g->nextFence;
 		*fenceOut = f->id;
@@ -2224,7 +2227,7 @@ IOReturn AnathemaVirtGPUUserClient::waitRes(uint32_t h, uint32_t flags)
 		vgReap(g);
 		rc = r->busyFence ? kIOReturnBusy : kIOReturnSuccess;
 	} else {
-		rc = waitUntil(g, 15000000000ull, &closing, [&] { return r->busyFence == 0; });
+		rc = waitUntil(g, 15000000000ull, &gate.closing, [&] { return r->busyFence == 0; });
 		if (rc == kIOReturnTimeout) rc = kIOReturnBusy;
 	}
 	resUnref(r);
@@ -2442,7 +2445,7 @@ IOReturn AnathemaVirtGPUUserClient::syncWait(const anvgpu_sync_wait *w, const an
 	if (rc) { IODelete(s, VSync *, n); return rc; }
 	bool all = w->flags & ANVGPU_SYNC_WAIT_ALL;
 	IOLockLock(g->lock);
-	rc = waitUntil(g, w->timeout_ns, &closing, [&] {
+	rc = waitUntil(g, w->timeout_ns, &gate.closing, [&] {
 		for (uint32_t i = 0; i < n; i++) {
 			bool ok = s[i]->value >= p[i].value;
 			if (ok && !all) { *first = i; return true; }
@@ -2655,12 +2658,12 @@ IOReturn AnathemaVirtGPUUserClient::externalMethod(uint32_t selector, IOExternal
 {
 	if (selector >= ANVGPU_SELECTOR_COUNT || !g) return kIOReturnBadArgument;
 	IOLockLock(lock);
-	if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
+	if (gate.closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
 	active++;
 	IOLockUnlock(lock);
 	IOReturn rc = dispatch(selector, args);
 	IOLockLock(lock);
-	if (!--active && closing) IOLockWakeup(lock, &active, false);
+	if (!--active && gate.closing) IOLockWakeup(lock, &active, false);
 	IOLockUnlock(lock);
 	return rc;
 }
@@ -2670,8 +2673,14 @@ IOReturn AnathemaVirtGPUUserClient::externalMethod(uint32_t selector, IOExternal
 void AnathemaVirtGPUUserClient::teardown()
 {
 	IOLockLock(lock);
-	if (closing) { IOLockUnlock(lock); return; }
-	closing = true;
+	closeOnce(&gate, [&] { IOLockSleep(lock, &gate.closed, THREAD_UNINT); }, [&] { closeAll(); },
+	          [&] { IOLockWakeup(lock, &gate.closed, false); });
+	IOLockUnlock(lock);
+}
+
+// (with the table lock, let go of while the device is asked)
+void AnathemaVirtGPUUserClient::closeAll()
+{
 	IOLockLock(g->lock);
 	IOLockWakeup(g->lock, &g->event, false);           // waiters see closing and leave
 	IOLockUnlock(g->lock);
@@ -2716,6 +2725,20 @@ void AnathemaVirtGPUUserClient::teardown()
 		ctxUnref(c);
 		IOLockUnlock(g->lock);
 	}
+	IOLockLock(g->lock);
+	accountPut(g, account);
+	IOLockUnlock(g->lock);
+	account = nullptr;
+	IOLockLock(lock);
+}
+
+// The framebuffer is going (its device was unplugged), and its VGPU with it: the program can keep its connection for as long as it
+// likes, but nothing of it reaches the device from here on.
+bool AnathemaVirtGPUUserClient::willTerminate(IOService *provider, IOOptionBits options)
+{
+	if (g) teardown();
+	g = nullptr;
+	return IOUserClient::willTerminate(provider, options);
 }
 
 IOReturn AnathemaVirtGPUUserClient::clientClose()
@@ -2727,14 +2750,9 @@ IOReturn AnathemaVirtGPUUserClient::clientClose()
 
 void AnathemaVirtGPUUserClient::free()
 {
-	if (g && !closing) teardown();
+	if (g && !gate.closing) teardown();
 	if (res) IODelete(res, ResEntry *, resCap);
 	if (syncs) IODelete(syncs, VSync *, syncCap);
-	if (account) {
-		IOLockLock(g->lock);
-		accountPut(g, account);
-		IOLockUnlock(g->lock);
-	}
 	if (lock) IOLockFree(lock);
 	if (task) task_deallocate(task);
 	IOUserClient::free();

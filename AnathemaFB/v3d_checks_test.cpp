@@ -1,6 +1,10 @@
 // host test for v3d_checks.h (test.sh)
 #include "v3d_checks.h"
 #include <stdio.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 static int bad;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
@@ -35,6 +39,27 @@ int main()
 	CHECK(placeFor(t, 3, 1) == 0);
 	t[0].surface = t[2].surface = &t;
 	CHECK(placeFor(t, 3, 1) == 3);
+	// closed by its program and by the device's end at the same time: both return after the work is done, which is done once
+	std::mutex m;
+	std::condition_variable cv;
+	VCloseGate gate = {};
+	int closes = 0, early = 0;
+	bool through = false;
+	auto closer = [&] {
+		std::unique_lock<std::mutex> l(m);
+		closeOnce(&gate, [&] { cv.wait(l); }, [&] {
+			closes++;
+			l.unlock();
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			l.lock();
+			through = true;
+		}, [&] { cv.notify_all(); });
+		if (!through) early++;
+	};
+	std::thread one(closer), two(closer);
+	one.join();
+	two.join();
+	CHECK(closes == 1 && early == 0);
 	puts(bad ? "3d checks: FAILED" : "3d checks: ok");
 	return bad != 0;
 }

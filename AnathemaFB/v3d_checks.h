@@ -43,3 +43,18 @@ template <class T> static inline uint32_t placeFor(const T *t, uint32_t n, uint3
 	while (i < n && t[i].surface) i++;
 	return i;
 }
+
+// Closes a connection once: the program can close it while the device goes away. The second caller returns when the first is through,
+// as what the connection uses may be freed after that. Called with the connection's lock; wait and wake are for &gate->closed.
+struct VCloseGate { volatile bool closing; bool closed; };
+template <class W, class C, class K> static inline void closeOnce(VCloseGate *gate, W wait, C close, K wake)
+{
+	if (gate->closing) {
+		while (!gate->closed) wait();
+		return;
+	}
+	gate->closing = true;
+	close();
+	gate->closed = true;
+	wake();
+}
