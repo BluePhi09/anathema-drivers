@@ -66,5 +66,16 @@ try mhi $P 'messages: in the middle' '||
 try mhi $P 'a message never sent' 'if (xfer->m == NULL) {
 				/*' 'if (0) {
 				/*'
+try mhi $P 'reads anywhere' '	if (!qwx_pci_inside(psc, addr))
+		return 0xffffffff;' ''
+try mhi $P 'writes anywhere' '	if (!qwx_pci_inside(psc, addr))
+		return;' ''
+try mhi $P 'a register between two' ' &&
+	    (addr & 3) == 0' ''
+try mhi $P 'a place near the end' '	    psc->sc_mapsize - off >= QWX_MHI_GROUP)' '	    1)'
+for i in 1 2 3; do try mhi $P "the BHI place, unasked ($i)" 'qwx_mhi_offset(sc, MHI_BHI_OFFSET)' 'qwx_pci_read(sc, MHI_BHI_OFFSET)' $i; done
+try mhi $P 'the BHIE place, unasked' 'qwx_mhi_offset(sc, MHI_BHIE_OFFSET)' 'qwx_pci_read(sc, MHI_BHIE_OFFSET)'
+try mhi $P 'the doorbells, unasked' 'qwx_mhi_offset(sc, MHI_CHDBOFF)' 'qwx_pci_read(sc, MHI_CHDBOFF)'
+try mhi $P 'the event doorbells, unasked' 'qwx_mhi_offset(sc, MHI_ERDBOFF)' 'qwx_pci_read(sc, MHI_ERDBOFF)'
 echo "mutants_ring: $n tried, bad=$bad"
 exit $bad
