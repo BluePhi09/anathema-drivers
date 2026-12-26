@@ -822,8 +822,9 @@ static void ba_worker(struct wiphy *w, struct wiphy_work *x)
 			again = true;
 		if (S.tx_ba[t].state != BA_WANTED)
 			continue;
-		if (ampdu(IEEE80211_AMPDU_TX_START, t, S.seq_tid[t], 0, false) < 0) {
-			S.tx_ba[t].state = BA_NEVER;
+		int r = ampdu(IEEE80211_AMPDU_TX_START, t, S.seq_tid[t], 0, false);
+		if (r < 0) {
+			S.tx_ba[t].state = r == -EAGAIN ? BA_NONE : BA_NEVER;	/* not now: the driver asks again */
 			continue;
 		}
 		b[2] = ++S.tx_ba[t].token;
