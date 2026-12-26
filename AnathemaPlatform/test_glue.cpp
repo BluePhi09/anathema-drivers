@@ -8,7 +8,7 @@
 struct Laptop {
     uint64_t t = 1000, sta = 0x1f, online = 0, bif[5] = {1, 5000, 4500, 1, 11400}, bst[4] = {1, 1500, 2000, 11300};
     bool bad = false, badInfo = false, noAdapter = false;       // the controller doesn't answer
-    int up = 0, ups = 0, removals = 0, shown = -1; unsigned ms = 0; uint32_t arg = 1;
+    int up = 0, ups = 0, removals = 0, shown = -1, in = -1, told = 0; unsigned ms = 0; uint32_t arg = 1;
     bool value(const char *m, uint64_t *v) { if (bad || strcmp(m, "_STA")) return false; *v = sta; return true; }
     size_t package(const char *m, uint64_t *n, size_t) {
         if (bad) return 0;
@@ -22,6 +22,7 @@ struct Laptop {
     void removed(bool) { removals++; shown = -1; }
     void notice(bool u) { assert(u != (bool)up); up = u; ups += u; }
     void pace(unsigned m) { ms = m; }
+    void charger(bool i) { in = i; told++; }
     void bootArg(const char *name, uint32_t *v) { if (!strcmp(name, "anbat_empty")) *v = arg; }
     void percent(int p) { bst[2] = (uint64_t)(4500 * p / 100); }
     // polls as the driver does for so long; seconds until the notice, -1: none
@@ -35,6 +36,12 @@ static void battery() {
       for (int p = 40; p > 3; p--) { h.percent(p); assert(h.run(g, c, 20) == -1); }
       h.percent(3); int s = h.run(g, c, 600); assert(s >= 20 && s <= 40 && h.ms == 2000);
       h.online = 1; g.poll(h, c); assert(!h.up && h.ms != 2000); }                          // the charger calls it off at the next look
+    // the root domain hears of the charger once for every change, also where only the battery knows of it
+    { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.run(g, c, 50); assert(h.in == 0 && h.told == 1);
+      h.online = 1; h.run(g, c, 50); assert(h.in == 1 && h.told == 2); h.online = 0; g.poll(h, c); assert(h.in == 0 && h.told == 3);
+      h.online = 1; h.sta = 0x0f; g.poll(h, c); assert(h.in == 1 && h.told == 4); }
+    { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.noAdapter = true; g.poll(h, c); assert(h.in == 0); h.bst[0] = 2; g.poll(h, c); assert(h.in == 1); }
+    { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.noAdapter = true; g.poll(h, c); h.sta = 0x0f; g.poll(h, c); assert(h.in == 1); }   // it runs: on something
     // a full charge of 0xFFFF, right after unplugging
     { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.online = 1; h.bst[0] = 2; h.run(g, c, 50); h.online = 0; h.bst[0] = 1; h.bif[2] = 0xffff;
       assert(h.run(g, c, 2000) == -1 && h.shown == 44); }

@@ -24,6 +24,7 @@ struct Charges {
 //    bool adapter(uint64_t *online) (false: none, or no answer); uint64_t seconds();
 //    void publish(const BatteryInfo &, const BatteryState &, bool online); void removed(bool online);
 //    void bootArg(const char *name, uint32_t *) (left alone if not given); void notice(bool up) (AnathemaBatteryEmpty, which shuts the PC down); void pace(unsigned ms) (0: as usual)
+//    void charger(bool in) (to the root domain, which takes the PC to be on the adapter until it hears otherwise)
 struct BatteryGlue {
     enum { kMute = 3, kPaceLow = 10000, kPaceEmpty = 2000 };
     EmptyPolicy policy;
@@ -32,6 +33,7 @@ struct BatteryGlue {
     bool mayShutDown = true;
     int slot = 0, mute = 0;             // readings missed in a row
     int lastFlow = 0;                   // charging, discharging or neither, and on the adapter, at the last poll
+    int chargerIn = -1;                 // as last told
 
     template <class H> void begin(H &h, int number) {
         uint32_t may = 1;
@@ -43,6 +45,7 @@ struct BatteryGlue {
         now = now && mayShutDown;
         if (now != up) h.notice(up = now);
     }
+    template <class H> void charger(H &h, bool in) { if (chargerIn != in) { chargerIn = in; h.charger(in); } }
     // Nothing is known of the battery any more: whoever connects the charger now would not be seen.
     template <class H> void lost(H &h) { policy.unknown(); notice(h, false); h.pace(0); }
     template <class H> void missed(H &h) {
@@ -67,6 +70,7 @@ struct BatteryGlue {
             if (installed) {
                 bool know = h.adapter(&online);
                 h.removed(!know || online);
+                charger(h, !know || online);
             }
             installed = haveInfo = false;
             mute = lastFlow = 0;
@@ -91,6 +95,7 @@ struct BatteryGlue {
         if (lastFlow && flow != lastFlow) newInfo = true;
         lastFlow = flow;
         h.publish(info, s, online != 0);
+        charger(h, online != 0);
         installed = true;
         all.read(slot, (int)s.percent, h.seconds());
         notice(h, policy.step(s.discharging, online != 0, s.critical, (int)s.percent, s.voltage_known ? s.voltage_mv : 0,

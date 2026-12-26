@@ -378,6 +378,11 @@ class AnathemaBattery : public AnathemaPolled {
     bool adapter(uint64_t *online) { return ac && integer(ac, "_PSR", online); }
     uint64_t seconds() { return uptime(); }
     void pace(unsigned ms) { hurry = ms; }
+    // On the adapter a closed lid does not put a PC with another screen to sleep; on the battery it does.
+    void charger(bool in) {
+        enum { kIOPMSetValue = 1 << 16, kIOPMSetACAdaptorConnected = 1 << 18 };     // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
+        if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMSetACAdaptorConnected | (in ? kIOPMSetValue : 0));
+    }
     void notice(bool is) {
         if (is && !up) {
             up = OSTypeAlloc(AnathemaBatteryEmpty);
