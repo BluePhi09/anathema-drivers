@@ -179,7 +179,7 @@ struct Usb1 {
 	bool framesPass(unsigned n)
 	{
 		uint32_t last = frameNow();
-		for (unsigned t = 0; t < 30 && n; t++) {
+		for (uint64_t end = hostNow(h) + 30; n && hostNow(h) < end;) {
 			hostSleep(h, 1);
 			uint32_t f = frameNow();
 			if (f != last) n--, last = f;
