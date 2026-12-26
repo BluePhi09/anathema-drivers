@@ -187,6 +187,8 @@ static void terminatePipes(IOService *owner)
 
 void AnxWiFiController::stopCoreCapture()
 {
+	if (logStarted)                          /* its notify timer must not find it taken apart, see teardown() */
+		anxSleepOpen(wq, kPipeNotifyMs + 200);
 	if (dataStarted) {
 		if (IOService *s = OSDynamicCast(IOService, dataPipe))
 			s->terminate();

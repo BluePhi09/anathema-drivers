@@ -14,13 +14,23 @@ static int bad, baseStops, detached, letGo;
 typedef void *thread_call_t;
 static void thread_call_cancel_wait(thread_call_t) {}
 static void thread_call_free(thread_call_t) {}
-static void anx_CCPipe_stopPipe(void *) {}
 struct IOService {};
 struct Timer { bool onLoop = true; void cancelTimeout() {} };
 static Timer retry;                                          /* tries to start a failed card again */
 struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; } void removeEventSource(Timer *t) { t->onLoop = false; } };
 
-struct AnxWiFiController;
+/* the glue, the pipes and the agent have a test of their own: test_unload.cpp */
+struct AnxWiFiController; struct AnxStaInterface;
+typedef struct Kept OSObject;
+struct Kept { void retain() {} void release() {} };
+enum { kPipeNotifyMs = 1000 };
+static Kept *takeGlue(AnxStaInterface *) { return nullptr; }
+static void endGlue(Kept *, IOWorkLoop *) {}
+static Kept *anx_IO80211Controller_getRNGAgent(void *) { return nullptr; }
+static void anx_IO80211RNGAgent_stop(Kept *) {}
+static void anx_IO80211RNGAgent_freeResources(Kept *) {}
+static void anxSleepOpen(IOWorkLoop *, unsigned) {}
+static void terminatePipes(void *) {}
 struct Family : IOService {
 	bool on = true;
 	void stop(IOService *) { CHECK(on); on = false; baseStops++; }   /* macOS: a page fault the second time */
@@ -44,10 +54,11 @@ struct AnxWiFiController : Controller {
 	IOWorkLoop *getWorkQueue() { return wq; }
 	Backend *be = nullptr;
 	AnxStaInterface *iface = nullptr;
-	bool ifaceStarted = true, ifaceInFamily = true, ifaceAttached = true, baseStarted = true, pipesStarted = false;
+	bool ifaceStarted = true, ifaceInFamily = true, ifaceAttached = true, baseStarted = true;
 	Timer *nameTimer = nullptr, *repostTimer = nullptr, *joinTimer = nullptr, *testTimer = nullptr, *restartTimer = nullptr, *lqmTimer = nullptr;
-	void *testCall = nullptr, *evSource = nullptr, *dataPipe = nullptr, *logPipe = nullptr;
+	void *testCall = nullptr, *evSource = nullptr;
 	void detachInterface(AnxStaInterface *, bool) { letGo++; }
+	void stopCoreCapture() {}
 	void teardown(IOService *provider);
 };
 #define super std::remove_reference_t<decltype(*this)>::super
