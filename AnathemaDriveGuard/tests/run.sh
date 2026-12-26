@@ -35,5 +35,7 @@ mistake "a stick with one block too many is locked" $C 's/dead == size - block\)
 mistake "removable drives aren't looked at" $C 's/if \(m->isEjectable\(\) \&\& !m->isWritable\(\)\)/if (m->isEjectable())/'
 mistake "disk images are looked at" $C 's/^\treturn file;/\treturn false;/'
 mistake "asks a broken drive again and again" $C 's/if \(dead != ~0ull \|\| /if (/'
+mistake "andriveguard's serial numbers don't count" $C 's/if \(serialListed\(gArgument, serial\)\)/if (false)/'
+mistake "one serial number frees every drive" $C 's/if \(serialListed\(gArgument, serial\)\)/if (true)/'
 mistake "Intel's mark one sector off" raid_marks.h 's/MARK\(2, 0, "496e74656c/MARK(3, 0, "496e74656c/'
 echo "$n deliberate mistakes, all noticed"

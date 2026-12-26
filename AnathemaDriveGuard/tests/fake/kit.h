@@ -21,7 +21,7 @@ struct OSObject { int rc = 1; virtual ~OSObject() {} virtual void free() { delet
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
 #define OSDeclareDefaultStructors(c) public:
 #define OSDefineMetaClassAndStructors(c, s)
-struct OSString : OSObject { std::string s; OSString(const char *c) : s(c) {} const char *getCStringNoCopy() { return s.c_str(); } bool isEqualTo(const char *c) { return s == c; } };
+struct OSString : OSObject { std::string s; OSString(const char *c) : s(c) {} const char *getCStringNoCopy() { return s.c_str(); } bool isEqualTo(const char *c) { return s == c; } unsigned getLength() { return s.size(); } };
 struct OSBoolean : OSObject { bool v; OSBoolean(bool b) : v(b) { rc = 1000000; } };
 inline OSBoolean *kOSBooleanTrue = new OSBoolean(true), *kOSBooleanFalse = new OSBoolean(false);
 struct Coll : OSObject { std::vector<OSObject *> v; ~Coll() { for (auto o : v) o->release(); } unsigned getCount() { return v.size(); } OSObject *getObject(unsigned i) { return i < v.size() ? v[i] : nullptr; } bool setObject(OSObject *o) { o->retain(); v.push_back(o); return true; } };
@@ -73,6 +73,8 @@ struct IOBufferMemoryDescriptor : OSObject { std::vector<uint8_t> b; size_t len;
 enum { kIOStorageAccessReader = 1, kIOStorageAccessReaderWriter = 3 };
 #define kIOMediaWritableKey "Writable"
 #define kIOPropertyProtocolCharacteristicsKey "Protocol Characteristics"
+#define kIOPropertyDeviceCharacteristicsKey "Device Characteristics"
+#define kIOPropertyProductSerialNumberKey "Serial Number"
 #define kIOPropertyPhysicalInterconnectLocationKey "Physical Interconnect Location"
 #define kIOPropertyInterconnectFileKey "File"
 #define kIOPropertyInterconnectRAMKey "RAM"
@@ -99,5 +101,4 @@ struct IOMedia : IOStorage {
 	void initAgain() { _isWritable = true; setProperty(kIOMediaWritableKey, true); for (auto *e : down) if (auto *m = dynamic_cast<IOMedia *>(e)) m->initAgain(); tellInterested(kIOMessageMediaParametersHaveChanged); }
 };
 extern std::string gArg;
-static inline bool PE_parse_boot_argn(const char *, uint32_t *v, size_t) { if (gArg.empty()) return false; char *e; unsigned long x = strtoul(gArg.c_str(), &e, 0); if (*e) memcpy(v, gArg.c_str(), 4); else *v = x; return true; }
 static inline bool PE_parse_boot_arg_str(const char *, char *v, int n) { if (gArg.empty()) return false; snprintf(v, n, "%s", gArg.c_str()); return true; }

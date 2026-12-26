@@ -24,6 +24,23 @@ static inline bool markSum(const uint8_t *b, uint32_t bits, uint32_t n)
 	return !(uint16_t)s;
 }
 
+// Is the drive's serial number in the boot argument's list "A,B,C"? Drives pad theirs with spaces; a space inside is written "_".
+static inline bool serialListed(const char *list, const char *serial)
+{
+	auto low = [](char c) { return c == '_' ? ' ' : c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; };
+	while (*serial == ' ') serial++;
+	uint32_t n = 0;
+	for (uint32_t i = 0; serial[i]; i++) if (serial[i] != ' ') n = i + 1;
+	while (n && *list) {
+		uint32_t i = 0;
+		while (i < n && list[i] && list[i] != ',' && low(list[i]) == low(serial[i])) i++;
+		if (i == n && (!list[i] || list[i] == ',')) return true;
+		while (*list && *list != ',') list++;
+		if (*list) list++;
+	}
+	return false;
+}
+
 // read(ctx, at, to, n) copies n bytes of the drive and says whether it could. *failed: something couldn't be read. Returns whose
 // mark it is, nullptr: none found
 static inline const char *raidMark(uint64_t size, bool (*read)(void *, uint64_t, uint8_t *, uint32_t), void *ctx, bool *failed)

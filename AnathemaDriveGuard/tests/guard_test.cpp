@@ -163,6 +163,28 @@ int main()
 		startedFrom(start.vol);
 		T(ordinary(a), "andriveguard=0 doesn't turn it off");
 	}
+	{
+		// by serial number; the third drive hangs on a USB adapter and says none itself
+		newStart("WD-1,S/N_22,00A1");
+		Drive start = make("start", false), a = make("one", true), b = make("two", true), c = make("three", true), d = make("four", true);
+		const char *serial[] = {"  S/N 22  ", "S/N 2", ""};
+		int i = 0;
+		for (auto *p : {&a, &b, &c}) {
+			auto *v = new OSDictionary;
+			v->m["Serial Number"] = new OSString(serial[i++]);
+			p->drive->up[0]->setProperty("Device Characteristics", v);
+		}
+		c.drive->up[0]->setProperty("USB Serial Number", "00A1");
+		for (auto *p : {&start, &a, &b, &c, &d}) appears(*p);
+		startedFrom(start.vol);
+		T(ordinary(a), "a drive whose serial number andriveguard names");
+		T(ordinary(c), "a drive whose USB adapter's serial number andriveguard names");
+		T(locked(b) && locked(d), "andriveguard names another drive");
+		auto why = [](Drive &p) { auto i = p.drive->props.find(kBecause); return i == p.drive->props.end() ? std::string() : ((OSString *)i->second)->s; };
+		T(why(b).find("Intel RST") != std::string::npos && why(b).find("andriveguard=S/N_2 ") != std::string::npos, "the reason names the maker and what to type");
+		T(why(d).find("andriveguard=0 ") != std::string::npos, "the reason for a drive without a serial number");
+		T(why(a).empty() && why(start).empty(), "an ordinary drive has a reason to be read-only");
+	}
 	printf("AnathemaDriveGuard.cpp: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;
 }
