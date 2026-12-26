@@ -81,6 +81,11 @@ static int desk() {
 		NEED(B->sees(65 + 99)); NEED(B->sees(65 + 200)); NEED(B->sees(65 + 231)); NEED(!B->sees(65 + 300)); }
 	T("exfat") { B->up(256); mbr(B, 32768); uint8_t *p = B->at(32768); memcpy(p + 3, "EXFAT   ", 8); p32(p + 88, 4096); p32(p + 96, 5); p[108] = 9; p[109] = 6; p[510] = 0x55; p[511] = 0xaa;
 		uint8_t *r = B->at(32768 + 4096 + 3 * 64); r[0] = 0x83; r[32] = 0x81; p32(r + 52, 2); p32(r + 56, 5000); NEED(B->sees(32768 + 4096)); NEED(B->sees(32768 + 4096 + 9)); NEED(!B->sees(32768 + 4096 + 10)); NEED(B->sees(32768 + 4096 + 3 * 64)); }
+	T("exfat, small pieces") { B->h.max = 8; B->up(256); mbr(B, 32768); uint8_t *p = B->at(32768); memcpy(p + 3, "EXFAT   ", 8); p32(p + 88, 4096); p32(p + 96, 5); p[108] = 9; p[109] = 6; p[510] = 0x55; p[511] = 0xaa;
+		uint8_t *r = B->at(32768 + 4096 + 3 * 64); r[0] = 0x83; r[32] = 0x81; p32(r + 52, 2); p32(r + 56, 5000); NEED(B->sees(32768 + 4096)); NEED(B->sees(32768 + 4096 + 3 * 64)); }
+	T("more to note than there is room for: the first ones are kept") { B->h.max = 8; B->up(256); mbr(B, 2048); fat32(B, 2048, 8000, 7); NEED(B->sees(2048)); NEED(B->sees(2080)); NEED(B->w.blocks() <= SDWitness::ITEMS * 8); }
+	T("gpt with every entry in use") { B->up(64); mbr(B, 1); B->at(0)[450] = 0xee; memcpy(B->at(1), "EFI PART", 8); p32(B->at(1) + 72, 2); p32(B->at(1) + 84, 128); for (int i = 0; i < 128; i++) { B->at(2)[i * 128] = 1; p32(B->at(2) + i * 128 + 32, 80 + 40 * i); }
+		NEED(B->sees(80)); NEED(B->sees(80 + 40 * 7)); NEED(B->sees(33)); }
 	T("gpt, hfs+") { B->up(64); mbr(B, 1); B->at(0)[450] = 0xee; memcpy(B->at(1), "EFI PART", 8); p32(B->at(1) + 72, 2); p32(B->at(1) + 84, 128); B->at(3)[0] = 1; p32(B->at(3) + 32, 80); uint8_t *p = B->at(82);
 		memcpy(p, "H+", 2); b32(p + 4, 1 << 13); b32(p + 12, 3); b32(p + 40, 4096); b32(B->at(80 + 24), 1); b32(B->at(80 + 24) + 40, 1 << 20); NEED(B->sees(3)); NEED(B->sees(82)); NEED(B->sees(80 + 2048)); NEED(!B->sees(80 + 3000)); }
 	T("apfs") { B->up(64); mbr(B, 40); uint8_t *p = B->at(40); memcpy(p + 32, "NXSB", 4); p32(p + 36, 4096); p32(p + 104, 50); p32(p + 112, 10); NEED(B->sees(40)); NEED(B->sees(40 + 80)); NEED(B->sees(40 + 80 + 399)); NEED(!B->sees(40 + 80 + 400)); }

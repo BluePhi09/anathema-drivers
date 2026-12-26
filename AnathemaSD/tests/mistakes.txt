@@ -71,7 +71,6 @@ witness.cpp	if (next < half || next >= size) next = half;	next = half;
 witness.cpp	if (journal < 1ULL << 32) (void)add(at + journal, 8);	;
 witness.cpp	n < VOLUMES; i += size	n < 99; i += size
 witness.cpp	a + PIECE <= (uint64_t)fItem[i].block + fItem[i].count) return;	0) return;
-witness.cpp	(fSorted[k] - fSorted[i] + 1) * PIECE <= fMax	1
 witness.cpp	fKnown = !fError && fItems;	fKnown = true;
 witness.cpp	if (sdNow() > end) return SD_ETIMEDOUT;	;
 witness.cpp	if (e) return e;\n\t\tif (sum	if (e) { *same = true; return e; }\n\t\tif (sum
@@ -82,7 +81,6 @@ rtsx.cpp	if (++turns > 64) sdSleep(1); 	;
 rtsx.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
 rtsx.cpp	if (!fHush) sdLog("cannot write phy register");	sdLog("cannot write phy register");
 rtsx.cpp	if (!fStuck && !fHush) sdLog("a register	sdLog("a register
-rtsx.cpp	if (s == 0xffffffff) { fLevels = 0; fGone = fChanged = true; return; }	;
 sdhc.cpp	if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (sdNow() > end) return SD_ETIMEDOUT;
 sdhc.cpp	if (now > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (now > end) return SD_ETIMEDOUT;
 sdhc.cpp	if (++turns > 64) sdSleep(1); 	;

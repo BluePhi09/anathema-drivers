@@ -18,6 +18,7 @@ struct sd_os {
 	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
 	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
+	bool csdLies = false, statusStays = false, taken = false;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -78,7 +79,7 @@ static void command(sd_os *o, uint32_t v) {
 	if (op == 2) { NEED(o->state == 2); o->state = 3; put(r, 120, 8, 3); const char *nm = "SD64M"; for (int i = 0; i < 5; i++) put(r, 96 - 8 * i, 8, nm[i]); put(r, 24, 32, o->serial);
 		NEED((v & 0x1b) == R2); raise(o, 1); return; }
 	if (op == 3) { done(0xabcd << 16 | 0x500, R1); return; }
-	if (op == 9) { NEED(o->arg >> 16 == 0xabcd); if (o->sdhc) { put(r, 126, 2, 1); put(r, 48, 22, 127); put(r, 80, 4, 9); } else { put(r, 80, 4, 10); put(r, 62, 12, 63); put(r, 47, 3, 7); }
+	if (op == 9) { NEED(o->arg >> 16 == 0xabcd); if (o->sdhc != o->csdLies) { put(r, 126, 2, 1); put(r, 48, 22, 127); put(r, 80, 4, 9); } else { put(r, 80, 4, 10); put(r, 62, 12, 63); put(r, 47, 3, 7); }
 		put(r, 84, 12, 0x5b5); put(r, 12, 1, o->tmpWP); NEED((v & 0x1b) == R2); raise(o, 1); return; }
 	if (op == 7) { NEED(o->arg >> 16 == 0xabcd); o->selected = true; done(r1(o), R1); o->state = 4; return; }
 	NEED(o->selected);
@@ -123,7 +124,7 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	case 0x10: case 0x14: case 0x18: case 0x1c: return o->r[reg / 4];
 	case 0x20: { NEED(!o->pioWrite && o->pos + 4 <= o->fifo.size() && o->pioBlocks); uint32_t v; memcpy(&v, &o->fifo[o->pos], 4); o->pos += 4;
 		if (o->pos == o->fifo.size()) { o->pioBlocks = 0; if (o->state == 5) o->state = 4; raise(o, 2); } return v; }
-	case 0x24: return (o->in ? 3 << 16 : 0) | (o->writable ? 1 << 19 : 0) | (o->inhibit ? 2 : 0) |
+	case 0x24: return (o->in ? 3 << 16 : 0) | (o->writable ? 1 << 19 : 0) | (o->inhibit || o->taken ? 2 : 0) |
 		(o->pioBlocks && o->in ? (o->pioWrite ? 1 << 10 : 1 << 11) : 0);
 	case 0x28: return o->hc;
 	case 0x29: return o->pwr;
@@ -152,7 +153,7 @@ void sdWrite(sd_os *o, uint32_t reg, int n, uint32_t v) {
 	case 0x2c: o->clk = v; return;
 	case 0x2e: NEED(v == 14); return;
 	case 0x2f: if (v & 1) { o->pwr = o->clk = o->hc = o->sen = o->sig = o->status = 0; o->state = 0; } o->inhibit = false; o->fifo.clear(); o->pioBlocks = 0; o->pioWrite = false; return;
-	case 0x30: o->status &= ~v; if (!(o->status >> 16)) o->status &= 0x7fff; return;
+	case 0x30: o->status &= ~(o->statusStays ? v & ~1U : v); if (!(o->status >> 16)) o->status &= 0x7fff; return;
 	case 0x34: o->sen = v; return;
 	case 0x38: o->sig = v; return;
 	case 0x58: o->adma = v; return;
@@ -203,6 +204,9 @@ int main() {
 	T("interrupt never comes") { B->o.lostIrq = true; NEED(B->up() == 0); B->sweep(); }
 	T("mmc is left alone") { B->o.mmc = true; NEED(B->up() == SD_EINVAL); NEED(B->o.writes == 0 && B->c.blocks() == 0); }
 	T("soldered in is left alone") { B->o.caps |= 1 << 30; NEED(B->up() == SD_ENXIO); NEED(B->o.cmds == 0); }
+	for (int k = 0; k < 2; k++) { T("size and answer disagree about blocks or bytes") { B->o.sdhc = k; B->o.csdLies = true; NEED(B->up() == SD_EIO); NEED(B->c.blocks() == 0 && B->o.writes == 0); } }
+	T("a status bit that stays up doesn't take the processor") { NEED(B->up() == 0); B->o.statusStays = true; B->o.hang = 1; uint32_t w = B->o.waits; uint64_t t = now; (void)B->c.transfer(false, 0, 8); NEED(B->o.waits - w < 20000 && now - t < 30000000); }
+	T("sleep doesn't wait for a controller that stays busy") { NEED(B->up() == 0); B->o.taken = true; uint64_t t = now; hurry = now + 100000; NEED(B->c.transfer(false, 0, 8)); hurry = 0; NEED(now - t < 400000); }
 	T("locked card") { B->o.locked = true; NEED(B->up() == SD_EINVAL); }
 	T("switch says read only") { B->o.writable = false; NEED(B->up() == 0); NEED(B->c.readOnly()); NEED(B->c.transfer(false, 5, 9) == 0); NEED(B->c.transfer(true, 5, 9) == SD_EROFS); NEED(B->o.writes == 0); }
 	T("csd says read only") { B->o.tmpWP = true; NEED(B->up() == 0); NEED(B->c.readOnly() && B->c.transfer(true, 5, 1) == SD_EROFS); }

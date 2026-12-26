@@ -22,6 +22,7 @@ static uint64_t hurry;
 enum Odd { NONE, ONES, ZERO, FROZEN, DEAF, RANDOM };
 static Odd odd;
 static uint64_t onesAt = ~0ULL;                                         // from then on
+static int once;                                                        // so many reads give ones, then it's over
 static uint32_t often, seed = 1;                                        // per cent
 static std::map<uint32_t, uint32_t> last;
 static sd_os *giver;
@@ -36,6 +37,7 @@ void sdWaitIrq(struct sd_os *o, uint32_t ms) { uint64_t t = now; in([&] { mockWa
 uint32_t sdRead(struct sd_os *o, uint32_t reg, int n) {
 	uint32_t all = 0xffffffffU >> (32 - 8 * n), v = 0;
 	if (now >= onesAt) odd = ONES;
+	if (once) { once--; return all; }
 	if (odd == ONES) return all;
 	if (odd == ZERO) return 0;
 	if (odd == FROZEN && last.count(reg)) return last[reg];
@@ -82,7 +84,10 @@ static void faults() {
 	S("the controller goes in the middle") { NEED(B->up() == 0); (void)B->h.cardChanged(); B->o.hang = 1; onesAt = now + 5000; int e = B->c.transfer(false, 0, 8); onesAt = ~0ULL; NEED(e == SD_ENXIO && now < 200000000 && B->h.cardChanged()); restart(&B->o); B->o.hang = 0; NEED(!B->h.started()); lax = true; B->well(3); }
 	S("nobody saw that its power was off") { NEED(B->up() == 0); B->online = true; B->look(); restart(&B->o); B->online = false; lax = true; B->well(2); }
 	S("slow after waking") { NEED(B->up() == 0); B->h.quiet(); odd = ONES; NEED(B->h.start() != 0); B->alive.lost(); for (int i = 0; i < 6; i++) NEED(B->look() == SDAlive::DOWN); restart(&B->o); B->well(9); }
-	S("a loose contact doesn't fill the log") { NEED(B->up() == 0); for (int i = 0; i < 1000; i++) { odd = i & 1 ? ONES : NONE; if (i & 1) restart(&B->o); B->look(); } NEED(B->again < 20); B->well(66); }
+	S("a loose contact doesn't fill the log") { NEED(B->up() == 0); for (int i = 0; i < 1500; i++) { odd = i % 3 ? NONE : ONES; if (!(i % 3)) restart(&B->o); B->look(); } NEED(B->again < 40); B->well(66); }
+	S("one odd value is no proof") { NEED(B->up() == 0); B->online = true; for (int k = 1; k < 3; k++) { (void)B->h.cardChanged(); once = k; NEED(B->alive.look(&B->h) == SDAlive::UP && !once); } }
+	S("a controller that doesn't take its settings hasn't started") { NEED(B->up() == 0); for (Odd k : { ONES, ZERO }) { odd = k; said = 0; uint64_t t = now; NEED(B->h.start() != 0); NEED(k == ZERO || (!said && now - t < 20000)); }
+		B->alive.lost(); for (int i = 0; i < 4; i++) NEED(B->look() == SDAlive::DOWN); odd = NONE; restart(&B->o); for (int i = 0; i < 20 && B->alive.look(&B->h) == SDAlive::DOWN; i++) {} NEED(B->alive.up() && B->h.started()); }
 	S("sleep doesn't wait for a card that doesn't answer") { for (int k = 0; k < 4; k++) { restart(&B->o); NEED(B->up() == 0); B->o.slowWrite = k == 1 ? 1 << 30 : 0; B->o.hang = k == 3 ? 1 << 30 : 0; if (!k) odd = DEAF; lax = true;
 			hurry = now + 300000; int e = k == 2 ? (odd = DEAF, B->c.identify()) : B->c.transfer(true, 0, 8); NEED(e); NEED(now < hurry + 1000000); uint32_t n = B->o.cmds; NEED(B->c.transfer(true, 0, 8)); NEED(B->o.cmds == n);
 			odd = NONE; hurry = 0; B->o.slowWrite = B->o.hang = 0; lax = false; } }
