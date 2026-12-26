@@ -18,7 +18,7 @@ struct sd_os {
 	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
 	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
-	bool csdLies = false, statusStays = false, taken = false;
+	bool csdLies = false, statusStays = false, noReset = false, taken = false;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -129,7 +129,7 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	case 0x28: return o->hc;
 	case 0x29: return o->pwr;
 	case 0x2c: return o->clk | (o->clk & 1 ? 2 : 0);
-	case 0x2f: return 0;
+	case 0x2f: return o->noReset ? 1 : 0;
 	case 0x30: return o->status;
 	case 0x34: return o->sen;
 	case 0x38: return o->sig;
@@ -232,5 +232,6 @@ int main() {
 	T("controller gone") { NEED(B->up() == 0); B->o.gone = true; uint64_t t = now; NEED(B->c.transfer(false, 0, 8) == SD_ENXIO); NEED(!B->h.present()); B->h.quiet(); NEED(now - t < 1000000); }
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); NEED(!B->o.pwr && !B->o.sig && !B->o.clk); NEED(B->h.start() == 0); NEED(B->c.identify() == 0); NEED(B->c.sameCard(cid)); B->sweep(); }
 	faults();
+	S("tries that repeat themselves say nothing") { NEED(B->up() == 0); B->o.noReset = true; B->alive.lost(); said = 0; for (int i = 0; i < 40; i++) NEED(B->look() == SDAlive::DOWN); NEED(!said); NEED(B->h.start() && said == 1); B->o.noReset = false; restart(&B->o); B->well(66); }
 	puts("all good");
 }
