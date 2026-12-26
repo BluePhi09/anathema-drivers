@@ -531,6 +531,8 @@ bool AnathemaIX::hwInit() {
     if (!anaBegin(&card, 3500)) { enabled = false; return false; }
     if (lost) wakeChip();
     hwStop();
+    IXGBE_WRITE_REG(&hw, IXGBE_TDLEN(0), 0);
+    if (holdsRings()) return false;   /* it takes nothing from us: old values, and we would build on them */
 
     /* reprogram the RAR[0] in case the address was changed (setHardwareAddress) */
     ixgbe_set_rar(&hw, 0, hw.mac.addr, 0, IXGBE_RAH_AV);
@@ -619,6 +621,7 @@ bool AnathemaIX::hwInit() {
 void AnathemaIX::bringUp() {
     if (hwInit()) return;
     enabled = false;
+    if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
     if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
 

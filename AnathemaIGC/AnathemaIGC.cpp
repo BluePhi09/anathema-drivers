@@ -393,6 +393,8 @@ void AnathemaIGC::updateLinkStatus() {
 bool AnathemaIGC::hwInit() {
     if (!anaBegin(&card, 4000)) { enabled = false; return false; }
     hwStop();
+    IGC_WRITE_REG(&hw, IGC_TDLEN(0), 0);
+    if (holdsRings()) return false;   /* it takes nothing from us: old values, and we would build on them */
 
     /* the address may have been changed (setHardwareAddress) */
     igc_rar_set(&hw, hw.mac.addr, 0);
@@ -442,6 +444,7 @@ bool AnathemaIGC::hwInit() {
 void AnathemaIGC::bringUp() {
     if (hwInit()) return;
     enabled = false;
+    if (linkActive) { linkActive = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
     if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
 

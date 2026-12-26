@@ -390,6 +390,7 @@ void AnathemaGbE::bringUp() {
         return;
     }
     enabled = false;
+    if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
     if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
 
