@@ -467,31 +467,62 @@ re_may_use_eeprom(struct rl_softc *sc)
 }
 
 /*
- * AnathemaRE: TXCFG with the chip's revision, the same twice in a row and one we know; false: not a card to touch.
+ * AnathemaRE: TXCFG with the chip's revision; false: not a card to touch (all ones, all zeros, never the same twice).
  * 0 is the first 8169's revision and all ones look like an 8169SBL's, so a card that is not there is told by the whole word.
+ * A revision we don't know has to stand still for five reads. On the 8168/8111 family it is taken, as re(4) does: a newer
+ * chip may work. On the old kinds it would lead to the EEPROM of a chip nobody knows: refused.
  */
 static bool
 re_read_revision(struct rl_softc *sc, uint32_t *txcfg)
 {
 	const struct re_revision *rr;
 	uint32_t	v, last = 0xffffffff;
-	int		i;
+	int		i, same = 0;
 
 	for (i = 0; i < 20; i++, last = v) {
 		v = CSR_READ_4(sc, RL_TXCFG);
 		if (i > 0)
 			DELAY(100);
-		if (v != last || v == 0xffffffff)
+		same = v == last ? same + 1 : 1;
+		if (same < 2 || v == 0xffffffff)
 			continue;
 		if (v == 0 && (!re_may_use_eeprom(sc) || CSR_READ_4(sc, RL_IDR0) == 0))
 			continue;
 		for (rr = re_revisions; rr->re_name != NULL; rr++)
-			if ((rr->re_chipid & RL_TXCFG_HWREV) == (v & RL_TXCFG_HWREV)) {
-				*txcfg = v;
-				return (true);
-			}
+			if ((rr->re_chipid & RL_TXCFG_HWREV) == (v & RL_TXCFG_HWREV))
+				break;
+		if (rr->re_name != NULL || (same >= 5 && !re_may_use_eeprom(sc))) {
+			*txcfg = v;
+			return (true);
+		}
 	}
 	*txcfg = v;
+	return (false);
+}
+
+/*
+ * AnathemaRE: the station address of an 8168/8111 for which re(4) asks the EEPROM (8168B, unknown revisions), from the
+ * registers the chip fills itself. The same valid address twice in a row, within 200 ms; false: it has none.
+ */
+static bool
+re_read_idr(struct rl_softc *sc, u_char *eaddr)
+{
+	u_char	last[ETHER_ADDR_LEN] = { 0 };
+	int	i, n, any;
+
+	for (n = 0; n < 20; n++) {
+		if (n > 1)
+			DELAY(10000);
+		any = 0;
+		for (i = 0; i < ETHER_ADDR_LEN; i++) {
+			eaddr[i] = CSR_READ_1(sc, RL_IDR0 + i);
+			any |= eaddr[i];
+		}
+		if (any != 0 && !(eaddr[0] & 1) &&	/* the group bit: all ones have it too */
+		    memcmp(eaddr, last, ETHER_ADDR_LEN) == 0)
+			return (true);
+		memcpy(last, eaddr, ETHER_ADDR_LEN);
+	}
 	return (false);
 }
 
@@ -513,7 +544,7 @@ re_attach(struct rl_softc *sc)
 
 	uint32_t txcfg;
 	if (!re_read_revision(sc, &txcfg)) {
-		RE_LOG(sc, "%04x: chip revision 0x%08x is not one this driver knows, the card is left alone", sc->sc_product, txcfg);
+		RE_LOG(sc, "%04x: chip revision 0x%08x is not one this driver can use, the card is left alone", sc->sc_product, txcfg);
 		return (-1);
 	}
 	sc->sc_hwrev = txcfg & RL_TXCFG_HWREV;
@@ -707,7 +738,13 @@ re_attach(struct rl_softc *sc)
 
 	re_config_imtype(sc, sc->rl_imtype);
 
-	if ((sc->rl_flags & RL_FLAG_PAR) || !re_may_use_eeprom(sc)) {
+	if (!(sc->rl_flags & RL_FLAG_PAR) && !re_may_use_eeprom(sc)) {
+		if (!re_read_idr(sc, eaddr)) {
+			RE_LOG(sc, "%04x: no valid address in the card's registers (%02x:%02x:%02x:%02x:%02x:%02x), it is not started",
+			    sc->sc_product, eaddr[0], eaddr[1], eaddr[2], eaddr[3], eaddr[4], eaddr[5]);
+			return (-1);
+		}
+	} else if (sc->rl_flags & RL_FLAG_PAR) {
 		/*
 		 * XXX Should have a better way to extract station
 		 * address from EEPROM.
