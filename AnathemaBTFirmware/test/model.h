@@ -28,6 +28,7 @@ struct model {
 	unsigned packet;                /* bytes of an event in one transfer, 0: the whole event */
 	unsigned delay;                 /* ms until an answer */
 	bool stray;                     /* an event nobody asked about before every answer */
+	unsigned liar;                  /* MediaTek: on, and says it is not: 1 in the flag, 2 in 16 bits of state; 3: 16 bits that say on */
 	bool stubborn;                  /* takes the firmware, and is the same as before afterwards */
 	int lose, bad, junk, gone;      /* the n-th answer: missing, with an error, with bytes too many; the n-th transfer: unplugged */
 	uint32_t chip, revision, flavor;        /* MediaTek: the three registers */

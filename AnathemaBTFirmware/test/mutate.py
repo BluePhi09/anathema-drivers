@@ -79,6 +79,9 @@ M = [
     (T, 'uput(b, REG_RST_V3, v | 1)', '0'),
     (T, 'uput(b, REG_RST, v | 1)', '0'),
     (T, 'r = wmt(b, OP_FUNC, 0, &on, 1);', 'r = on - 1;'),
+    (T, 'if (r > 0) {', 'if (r > 9) {'),
+    (T, 'r = m >= 1 && !state[0] ? 0 : -1;', 'r = -1;'),
+    (T, 'a[7] != 4 || a[8] != 4 : a[6]', 'a[6] : a[6]'),
     (T, '\t\tsubsystem_reset(b);\n', '\t\tif (r == 12345)\n\t\t\tsubsystem_reset(b);\n'),
 ]
 ONLY = [i for i, m in enumerate(M) if m[0] == T or not os.environ.get('ONLY_MTK')]

@@ -234,6 +234,8 @@ int AnathemaBTFirmware::opSetup(void *c, uint8_t type, uint8_t request, uint16_t
 	if (!(type & 0x80))
 		memcpy(me->ioBuf->getBytesNoCopy(), buf, n);
 	IOReturn r = me->dev->deviceRequest(me, q, me->ioBuf, done, ms);
+	if (r != kIOReturnSuccess && !me->gone)
+		LOG("request %02x %02x %04x %04x: %x", type, request, value, index, r);
 	if (r != kIOReturnSuccess || done > n)
 		return timedOut(r) ? BTFW_TIMEOUT : -1;
 	if (type & 0x80)
@@ -291,8 +293,10 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
 	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek)
 		return nullptr;
-	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d))
+	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d)) {
+		LOG("%04x:%04x is not a Bluetooth controller first of all, left alone", vendor, OSSwapLittleToHostInt16(dd->idProduct));
 		return nullptr;
+	}
 	if (d->getProperty(kReady))
 		return nullptr;         /* MediaTek, loaded by us: the next driver's */
 	return anxOff("btfirmware") ? nullptr : this;

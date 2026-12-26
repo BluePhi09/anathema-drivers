@@ -58,7 +58,7 @@ bool model_set(struct model *m, const char *k, const char *s)
 	}
 	if (IS(version)) { hex(m->version, 10, s); return true; }
 	NUM(vid) NUM(pid) NUM(revid) NUM(cnvi_top) NUM(cnvr_top) NUM(cnvi_bt) NUM(sbe) NUM(cce) NUM(lmp) NUM(hci_rev) NUM(hci_ver)
-	NUM(rom) NUM(key) NUM(packet) NUM(delay) NUM(stray) NUM(stubborn) NUM(lose) NUM(bad) NUM(junk) NUM(gone) NUM(running)
+	NUM(rom) NUM(key) NUM(packet) NUM(delay) NUM(stray) NUM(stubborn) NUM(liar) NUM(lose) NUM(bad) NUM(junk) NUM(gone) NUM(running)
 	NUM(chip) NUM(revision) NUM(flavor) NUM(busy) NUM(empty)
 	return false;
 }
@@ -194,12 +194,13 @@ static void intel(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t len
 		}
 		status(m, op, 0);
 		return;
-	case 0xfc01:
-		if (m->kind == M_7260 || !m->loaded || m->running || len != 11 || memcmp(d, "\0\0\0\1", 4)) {
+	case 0xfc01:            /* FreeBSD sends 00 00 00 01 and Linux 00 01 00 01, both with success on real chips */
+		if (m->kind == M_7260 || !m->loaded || m->running || len != 11 || d[0] || d[1] > 1 || d[2] || d[3] != 1) {
 			violation(m, "start out of place");
 			break;
 		}
-		if (m->fw && le32(d + 4) != m->boot) {
+		/* Linux starts the 8260 and 8265 at 0, FreeBSD at the address in the file; both have users with these chips */
+		if (m->fw && le32(d + 4) != m->boot && (le32(d + 4) || m->kind != M_8260)) {
 			violation(m, "start at %08x instead of %08x", le32(d + 4), m->boot);
 			return;         /* never heard of again */
 		}
@@ -307,6 +308,11 @@ static void mediatek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t 
 {
 	const uint8_t *d = cmd + 8;
 	uint32_t n = len - 8;
+	if (op == 0x0c03 && len == 3) {
+		if (m->enabled)
+			status(m, op, 0);
+		return;
+	}
 	if (op != 0xfc6f || len < 9 || cmd[3] != 1 || le16(cmd + 5) != n + 1) {
 		violation(m, "command %04x is none of MediaTek's", op);
 		return;
@@ -317,7 +323,13 @@ static void mediatek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t 
 			violation(m, "switched on without its firmware");
 		m->enabled = d[0] && !m->stubborn;
 		m->running |= m->enabled;
-		mtk_reply(m, 6, m->enabled ? 0 : 1);
+		mtk_reply(m, 6, m->enabled && m->liar != 1 ? 0 : 1);
+		if (m->liar > 1 && m->reply_len == 7) {
+			m->reply[1] = 7;
+			m->reply[7] = 4;
+			m->reply[8] = m->liar == 3 ? 4 : 0x20;
+			m->reply_len = 9;
+		}
 		return;
 	}
 	if (cmd[4] != 1) {
@@ -543,6 +555,7 @@ void model_usb_reset(struct model *m)
 		return;
 	/* half a firmware is none */
 	m->got = m->played = 0;
-	m->pieces = 0;
+	m->pieces = m->at_section = m->reply_len = 0;
+	m->asked = false;
 	m->loaded = m->booting = m->manufacturer = m->last = m->failed = false;
 }

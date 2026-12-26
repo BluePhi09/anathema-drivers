@@ -4,7 +4,7 @@
  * `set` is what test/scenarios.py says of a chip, `file` the firmware it must get, byte for byte (without: any). Everything
  * worth knowing goes to `log`: resets, the end of the download, sleep, violations. With cut=on the PC's sleep takes its power, and
  * with it the firmware. Once its firmware runs it knows no command but the
- * few the model has. Put into hw/usb beside model.c and model.h (as btfw-model.*), built in with CONFIG_USB. */
+ * few the model has. trace=on logs commands and events. Put into hw/usb beside model.c and model.h (as btfw-model.*), built in with CONFIG_USB. */
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
 #include "qemu/module.h"
@@ -30,7 +30,7 @@ struct BTFW {
     FILE *out;
     char *bytes;
     QEMUTimer *timer;
-    bool was_running, said, cut, composite;
+    bool was_running, said, cut, composite, trace;
     Notifier suspend;
     unsigned commands, pieces, last_reset;
 };
@@ -61,6 +61,19 @@ static void G_GNUC_PRINTF(2, 3) say(BTFW *s, const char *fmt, ...)
     va_end(a);
     fputc('\n', s->out);
     fflush(s->out);
+}
+
+/* with trace=on: every command and event, the pieces of a file only counted */
+static void bytes(BTFW *s, const char *what, const uint8_t *b, int n)
+{
+    g_autoptr(GString) t = g_string_new(NULL);
+    if (!s->trace) {
+        return;
+    }
+    for (int i = 0; i < MIN(n, 16); i++) {
+        g_string_append_printf(t, " %02x", b[i]);
+    }
+    say(s, "%s, %d bytes, %u pieces so far:%s", what, n, s->pieces, t->str);
 }
 
 /* the model has no clock: it lives in ours, and waits for nothing */
@@ -123,11 +136,14 @@ static void btfw_control(USBDevice *dev, USBPacket *p, int request, int value, i
     }
     if (s->m.kind == M_MTK && (request >> 8 & 0x60) == 0x40) {
         now(s);
+        if (s->trace && (request >> 8 & 0x1f)) {
+            say(s, "register request %04x %04x %04x", request, value, index);
+        }
         int n = model_setup(&s->m, request >> 8, request, value, index, data, length);
         if (n < 0) {
             p->status = USB_RET_STALL;
-        } else {
-            p->actual_length = request & 0x8000 ? n : 0;
+        } else if (request & 0x8000) {
+            p->actual_length = n;       /* the other way QEMU has set it: 0 there means that nothing arrived */
         }
         after(s);
         return;
@@ -139,8 +155,9 @@ static void btfw_control(USBDevice *dev, USBPacket *p, int request, int value, i
     }
     now(s);
     s->commands++;
+    bytes(s, "command", data, length);
     uint16_t op = length >= 3 ? lduw_le_p(data) : 0;
-    if (s->m.kind == M_MTK && op != 0xfc6f) {
+    if (s->m.kind == M_MTK && op != 0xfc6f && op != 0x0c03) {
         status(&s->m, op, op != 0x0c03);
     } else if (s->m.kind != M_MTK && s->m.running && op != 0xfc05 && op != 0x1001 && op != 0x0c03) {
         say(s, "command %04x, answered: unknown", op);
@@ -171,6 +188,9 @@ static void btfw_data(USBDevice *dev, USBPacket *p)
         return;
     }
     n = p->ep->nr == 1 ? model_event(&s->m, b, p->iov.size, 0) : model_bulk_in(&s->m, b, p->iov.size, 0);
+    if (n > 0) {
+        bytes(s, p->ep->nr == 1 ? "event" : "event on bulk", b, n);
+    }
     if (n < 0) {
         p->status = n == M_TIMEOUT ? USB_RET_NAK : USB_RET_STALL;
     } else {
@@ -248,6 +268,7 @@ static const Property props[] = {
     DEFINE_PROP_STRING("log", BTFW, log),
     DEFINE_PROP_BOOL("cut", BTFW, cut, false),
     DEFINE_PROP_BOOL("composite", BTFW, composite, false),
+    DEFINE_PROP_BOOL("trace", BTFW, trace, false),
 };
 
 static void btfw_class_init(ObjectClass *klass, const void *data)

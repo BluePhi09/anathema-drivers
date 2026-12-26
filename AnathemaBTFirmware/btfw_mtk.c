@@ -68,7 +68,8 @@ static int wmt(struct btfw *b, uint8_t op, uint8_t flag, const uint8_t *data, ui
 			return n;
 		if (n) {
 			if (n >= 7 && n <= (int)sizeof a && a[0] == 0xe4 && a[1] == n - 2 && a[3] == op)
-				return a[6];
+				/* switching on may be answered with the flag alone or with a state of 16 bits behind it: 0404 is "on" */
+				return op == OP_FUNC && n >= 9 ? a[7] != 4 || a[8] != 4 : a[6];
 			btfw_say(b, "command %u: an answer of %d bytes that fits nothing (%02x %02x)", op, n, a[0], n > 3 ? a[3] : 0);
 			return -1;
 		}
@@ -213,6 +214,14 @@ int btfw_mtk_load(struct btfw *b)
 	}
 	if (!r)
 		r = wmt(b, OP_FUNC, 0, &on, 1);
+	if (r > 0) {
+		/* Linux does not look at this answer with these chips, so a chip that works may well say it: an HCI reset, which
+		 * every controller that is on answers, decides */
+		const uint8_t *state;
+		int m = btfw_command(b, 0x0c03, NULL, 0, false, &state);
+		btfw_say(b, "the controller says that it is not on (%d), and %s", r, m >= 1 && !state[0] ? "is" : "does not answer a reset either");
+		r = m >= 1 && !state[0] ? 0 : -1;
+	}
 	if (r < 0) {
 		subsystem_reset(b);
 		return r;

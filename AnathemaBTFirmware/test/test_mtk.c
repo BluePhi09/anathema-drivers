@@ -83,6 +83,12 @@ static void one(void)
 	CHECK(load() == 0 && m.enabled && !m.violation[0]);
 	start(); m.busy = 1000;
 	CHECK(load() < 0 && !m.enabled && !m.violation[0]);
+	start(); m.stubborn = true;             /* takes everything and stays off: not to be handed over */
+	CHECK(load() < 0 && !m.enabled && !m.violation[0] && strstr(said, "not on"));
+	for (unsigned i = 1; i <= 3; i++) {
+		start(); m.liar = i;            /* on, whatever it says; nothing is asked if it says so */
+		CHECK(load() == 0 && m.enabled && !m.violation[0] && !strstr(said, "not on") == (i == 3));
+	}
 	have = false; start();
 	CHECK(identify() == BTFW_REFUSED && !m.answers);
 	have = true;
