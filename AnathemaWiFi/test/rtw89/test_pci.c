@@ -1130,6 +1130,32 @@ static void crash_sending(struct rtw_sta_bss *b)
 	rtw_sta_remove(); gone(__LINE__); walk();
 }
 
+/* the memory goes while a work inside it runs: asleep it lets go of the lock, and before it ends it queues itself once more */
+static struct sleeper { struct work_struct w; int in, out; } *sleeper;
+static void sleeper_fn(struct work_struct *w)
+{
+	struct sleeper *s = container_of(w, struct sleeper, w);
+	s->in++;
+	msleep(20);
+	if (s->in == 1) rtw_work_queue(w, 60000, false);
+	s->out++;
+}
+static void freed_running(void)
+{
+	rtw_os_lock();
+	sleeper = kzalloc(sizeof *sleeper, GFP_KERNEL);
+	INIT_WORK(&sleeper->w, sleeper_fn); rtw_work_queue(&sleeper->w, 0, false);
+	rtw_os_unlock();
+	for (int i = 0; i < 20000 && !READ_ONCE(sleeper->in); i++) card_time(20);
+	rtw_os_lock();
+	OK(sleeper->in == 1 && !sleeper->out);		/* or this proves nothing */
+	rtw_works_forget(sleeper, sizeof *sleeper);
+	OK(sleeper->out == 1); OK(!sleeper->w.pending);
+	if (sleeper->out == 1 && !sleeper->w.pending) kfree(sleeper);
+	rtw_os_unlock();
+	walk();
+}
+
 static const struct ieee80211_ops *real_ops;
 static struct work_struct *of_vif[4];
 static void queue_of_vif(void) { for (u32 i = 0; i < ARRAY_SIZE(of_vif); i++) OK(rtw_work_queue(of_vif[i], 60000, true)); }
@@ -1171,6 +1197,7 @@ static void works_left(struct rtw_sta_bss *b)
 	gone(__LINE__); OK(!late_runs); walk();
 	OK(probe() == 0); walk();		/* and the next start, which wipes our own */
 	rtw_sta_remove(); gone(__LINE__); walk();
+	freed_running();
 }
 
 /* the card is given up in the middle of leaving, while the driver waits for the answer to a key */
