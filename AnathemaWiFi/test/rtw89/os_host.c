@@ -41,7 +41,15 @@ void rtw_os_log(const char *f, ...)
 	if (!host_quiet)
 		fputs(host_last, stderr);
 }
-void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
+int host_mem_fail; __thread bool host_mem_spare;	/* FAIL: as host_dma_fail, for ordinary memory; SPARE: this thread (the made-up card's) is not meant */
+void *rtw_os_alloc(size_t n)
+{
+	int f = __atomic_load_n(&host_mem_fail, __ATOMIC_RELAXED);
+	if (f && !host_mem_spare && (f < 0 || !__atomic_sub_fetch(&host_mem_fail, 1, __ATOMIC_RELAXED)))
+		return NULL;
+	__atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED);
+	return malloc(n);
+}
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
 uint64_t (*host_clock)(void);				/* the test's own clock instead of the real one */
 bool (*host_sleeps)(uint64_t us);			/* a sleep on that clock, without the lock. false: not here, skip the time as usual */

@@ -465,12 +465,70 @@ static void test_nonsense(void)
 	host_quiet = 0; card_power_on();
 	printf("  damaged messages, %u rounds: refused %u times, given up %u times, not joined %u times\n", rounds, refused, given, unjoined);
 }
+/* No memory: every block for the card (what 0) or of ordinary memory (what 1) that recognising, starting and joining ask for is refused
+ * once; it fails and gives everything back, or goes on without. Then none at all in the middle of transfers: frames may be lost,
+ * nothing else, and all is well when there is memory again */
+static int try_join(void)
+{
+	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 0x11, .ies = beacon + 36, .ies_len = 36 };
+	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 }; u8 auth[6] = { 0, 0, 1, 0, 0, 0 }; int r;
+	memcpy(b.bssid, ap, 6); u32 heard = mgmt_seen;
+	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); usleep(100); }
+	(r = rtw_sta_join(&b)) || (r = rtw_sta_tx_mgmt(0xb0, auth, 6)) || (r = rtw_sta_authenticated()) || (r = rtw_sta_associated(1, beacon + 36, 36)) ||
+	    (r = rtw_sta_set_key(1, 0, key, NULL)) || (r = rtw_sta_set_key(0, 1, gtk, rsc)) || (r = rtw_sta_authorize());
+	return r;
+}
+static bool link_up(void)
+{
+	u32 from = rx_got, sent = card_nsent; struct card_rx r;
+	static const u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 };
+	for (int k = 0; k < 50; k++) {
+		rtw_os_lock(); r = one(body, 100); card_receive(&r, 1); rtw_os_unlock(); rtw_sta_tx(small, 60);
+		for (int i = 0; i < 100 && (rx_got == from || card_nsent == sent); i++) usleep(100);
+		if (rx_got != from && card_nsent != sent) return true;
+		seconds(1, true);
+	}
+	return false;
+}
+static void test_nomem(void)
+{
+	host_quiet = 1;
+	for (int what = 0; what < 2; what++) {
+		int *fail = what ? &host_mem_fail : &host_dma_fail; int k = 1, stage = 0, lived = 0, failed[3] = { 0 };
+		for (; k < 20000; k += k < 60 ? 1 : 1 + k / 23) {
+			died = 0; *fail = k; stage = 0; bool past;
+			if (probe() == 0) {
+				stage = 1;
+				if (rtw_sta_start(NULL) == 0) { stage = 2; if (try_join() == 0) stage = 3; end(); }
+				past = *fail != 0; *fail = 0;
+				if (!past && stage < 3) { died = 0; if (!start_and_join()) end(); }	/* the next try has its memory */
+				rtw_sta_remove();
+			} else { past = *fail != 0; *fail = 0; }
+			if (stage < 3) failed[stage]++; else lived++;
+			gone(__LINE__);
+			if (past) break;
+		}
+		OK(k > 10 && k < 20000);
+		printf("  %s: about %d requests until joined; one refused: %d times not recognised, %d not started, %d not joined, %d went on\n",
+			what ? "ordinary memory" : "memory for the card", k, failed[0], failed[1], failed[2], lived);
+		died = 0; OK(probe() == 0); if (start_and_join()) return;
+		for (int k = 0; k < 20; k++) {
+			*fail = k & 1 ? 1 + k : -1;
+			rtw_os_lock(); for (int i = 0; i < 30; i++) { static const u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 }; struct card_rx r = one(body, 100); card_receive(&r, 1); } rtw_os_unlock();
+			for (int i = 0; i < 30; i++) rtw_sta_tx(small, 60);
+			seconds(1, true); *fail = 0;
+		}
+		OK(!died); OK(link_up()); end(); rtw_sta_remove(); gone(__LINE__);
+	}
+	host_quiet = 0;
+}
 static void one_case(const char *c)
 {
 	int r; u64 t0; const struct rtw_sta_scan all = { 0 };
 	card_power_on(); t0 = rtw_os_now_ns();
 #define IS(x) (!strcmp(c, x))
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
+	if (IS("nomem")) { test_nomem(); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
 	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }
