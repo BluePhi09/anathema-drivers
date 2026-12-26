@@ -699,6 +699,7 @@ int main(int argc, char **) {
                 memcpy(was, r, n); touch_panel::touch_again(&a, r, n); nudged += memcmp(was, r, n) != 0; delete[] r;
             }
         }
+        { Machine m; check(!m.dev()->again.panel.places, "a touchpad is none of its business"); }
         printf("    %u of 60000 descriptors with fingers, %u reports changed\n", used, nudged);
         check(used > 1000 && nudged > 1000, "nothing is read or written outside them");
     }
