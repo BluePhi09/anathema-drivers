@@ -36,6 +36,7 @@ void rtw_sta_info(uint8_t mac[6], char fw[32], unsigned *bands);
 
 int rtw_sta_start(const uint8_t mac[6]);		/* MAC: NULL for the card's own */
 void rtw_sta_stop(void);
+int rtw_sta_numbers_lost(void);			/* after rtw_sta_poll(): true once if the link has to be made anew (../wpa/replay_row.h) */
 void rtw_sta_poll(void);				/* every second: the radio switch, and whether the firmware lives */
 
 struct rtw_sta_scan {

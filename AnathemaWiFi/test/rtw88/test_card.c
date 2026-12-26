@@ -563,6 +563,30 @@ static void test_transmit(void)
 	OK(idle);
 }
 
+/* one wrong bit in the number of a frame, too often for the counter to be put back (ccmp_replay.h): all that comes after it counts as
+ * sent before, and nothing but a new key ends that. rtw_sta_numbers_lost() has to say so, once, and not for a few old frames */
+static bool feed;
+static void *air(void *x);
+static void numbers_go_wrong(u8 *f, u32 pn)
+{
+	static const u8 key[16] = { 7, 7, 1, 2, 3 };
+	unsigned long t; u32 got = rx_got, seconds = 0;
+	feed = true; pthread_create(&t, NULL, air, NULL);	/* its beacons go on */
+	for (int bad = 0; bad <= 9; bad++)
+		for (int k = 0; k < (bad == 9 ? 60 : 5); k++) {
+			bool wrong = bad < 9 && !k; u64 at = ++pn | (wrong ? 1ull << (30 + bad) : 0);
+			put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)at; f[27] = (u8)(at >> 8); f[29] = 0x20; put_unaligned_le32((u32)(at >> 16), f + 30);
+			rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(1000);
+			if (bad == 9 && k == 7) { for (int s = 0; s < 8; s++) rtw_sta_poll(); OK(!rtw_sta_numbers_lost()); }	/* twelve refused: too few */
+		}
+	usleep(5000); got = rx_got - got;
+	while (seconds < 20 && !rtw_sta_numbers_lost()) { rtw_sta_poll(); seconds++; }
+	printf("  wrong bits in packet numbers: %u of 105 frames taken, said to be lost after %u s\n", got, seconds);
+	OK(got < 60); OK(seconds == 5); OK(!rtw_sta_numbers_lost());
+	feed = false; usleep(2000);
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0);
+}
+
 static void test_receive(void)
 {
 	u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
@@ -597,9 +621,10 @@ static void test_receive(void)
 	if (rx_got != 5020) printf("  frames to us under the group key: %u frames instead of 5020\n", rx_got);
 	OK(rx_got == 5020 && rx_wrong == 0);
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
+	numbers_go_wrong(f, i);
 }
 
-static bool feed, silent;
+static bool silent;
 static void *air(void *x)					/* a beacon from time to time */
 {
 	while (feed) {

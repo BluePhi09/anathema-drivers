@@ -61,6 +61,7 @@
 #define rtw_sta_join k9_rtw_sta_join
 #define rtw_sta_leave k9_rtw_sta_leave
 #define rtw_sta_poll k9_rtw_sta_poll
+#define rtw_sta_numbers_lost k9_rtw_sta_numbers_lost
 #define rtw_sta_probe k9_rtw_sta_probe
 #define rtw_sta_radio_off k9_rtw_sta_radio_off
 #define rtw_sta_remove k9_rtw_sta_remove

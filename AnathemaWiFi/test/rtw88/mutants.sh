@@ -45,6 +45,8 @@ try $T 'what the card has fetched counts as sent' '(!ieee80211_hw_check(S.hw, FE
 try $T 'new frames go on in the meantime' '|| S.older_first ||' '||'
 try $T 'what waited meanwhile is never sent' 'if (woken && !S.stopped)' 'if (false)'
 try $T 'a slow link is asked again and again' '< 5 * NSEC_PER_SEC))' '< 0))'
+try $T 'refused packet numbers are not counted' 'anx_replay_row_note(&S.row, h->addr1[0] & 1, c, 0);' ''
+try $T 'a frame taken does not end the row' 'anx_ccmp_replay_counter(s->data, s->len), 1);' 'anx_ccmp_replay_counter(s->data, s->len), 0);'
 ODDLY=frames try src/rtw88/rtw88_card.c 'every complaint is written down' 'if (said >= SAY_MOST) {' 'if (false) {'
 ODDLY=slow try src/rtw88/linux/efuse.c 'every byte of the fuses may take its time' '|| --left == 0' ''
 ODDLY=lost try src/rtw88/linux/pci.c 'after a lost frame every frame is a mismatch' '(total_pkt_size + 1) % RX_TAG_MAX' '(rtwpci->rx_tag + 1) % RX_TAG_MAX'

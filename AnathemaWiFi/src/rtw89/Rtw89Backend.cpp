@@ -1370,6 +1370,10 @@ void Rtw89Backend::ctlLoop()
 				    s.rx_dropped, s.rx_replayed, s.beacons);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
+			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
+				LOG("every frame from the access point counts as sent before: the link is made anew");
+				doDisconnect(1 /* unspecified */, true);
+			}
 		}
 		if (got & EV_FW_ERROR) {
 			fatal();
