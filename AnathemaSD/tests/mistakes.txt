@@ -17,3 +17,28 @@ sdcard.cpp	e = waitReady(write ? 2000 : 500, &errors);	;
 sdcard.cpp	(b[16] & 15) == SD_ACCESS_MODE_SDR25	true
 sdcard.cpp	if (cmd(MMC_STOP_TRANSMISSION, 0, SD_R1, NULL) == SD_ENXIO) return SD_ENXIO;	;
 sdcard.cpp	if (w) return w == SD_ENXIO ? w : e;	;
+rtsx.cpp	if (fChanged) return SD_ENXIO;\n\t\tif (fStatus	;\nif (fStatus
+rtsx.cpp	if ((*(volatile uint8_t *)fList & want) != want) return false;	;
+rtsx.cpp	return (irq & RTSX_DMA_DONE_INT) || !(dma & RTSX_DMA_BUSY);	return true;
+rtsx.cpp	(irq & RTSX_DMA_DONE_INT) || 	
+rtsx.cpp	return (stat1 & (in ? RTSX_SD_CRC16_ERR : RTSX_SD_CRC_WRITE_ERR)) ? SD_EIO : SD_OK;	return SD_OK;
+rtsx.cpp	if (e) softReset();	;
+rtsx.cpp	(b[1] & 0x3f) != op	false
+rtsx.cpp	if (!e && bytes && (c->resp[0] & R1_ERRORS)) return SD_EIO;	;
+rtsx.cpp	c->stopResp = stop[0];	;
+rtsx.cpp	if (now > end) {\n\t\t\tif (fStatus)	if (0) {\nif (fStatus)
+rtsx.cpp	if (now > end) {\n\t\t\t\tif (!fStuck)	if (0) {\nif (!fStuck)
+rtsx.cpp	fTypeC ? RTSX_PULL_CTL_ENABLE3_TYPE_C : 	
+rtsx.cpp	write(RTSX_LDO_VCC_CFG1, RTSX_LDO_VCC_TUNE_MASK, RTSX_LDO_VCC_3V3)	0
+rtsx.cpp	STEP(set(RTSX_PWR_GATE_CTRL, RTSX_LDO3318_SUSPEND))	(void)0
+rtsx.cpp	clear(RTSX_NFTS_TX_CTRL, RTSX_INT_READ_CLR)	0
+rtsx.cpp	slow ? RTSX_CLK_DIVIDE_128 : RTSX_CLK_DIVIDE_0	RTSX_CLK_DIVIDE_0
+rtsx.cpp	khz < 50000 ? RTSX_CLK_DIV_4	khz < 25000 ? RTSX_CLK_DIV_4
+rtsx.cpp	fGone = fChanged = true; return; }	}
+rtsx.cpp	\tif (s & RTSX_SD_INT) fChanged = true;	
+rtsx.cpp	if (s & BIPR_WANT) sdWrite(fOS, RTSX_BIPR, 4, s & BIPR_WANT);	;
+rtsx.cpp	\tfStatus = 0;\n\t__sync	__sync
+rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, 0);\n\treturn true;	return true;
+rtsx.cpp	|| !(s & RTSX_SD_INT)) sdWaitIrq	&& !(s & RTSX_SD_INT)) sdWaitIrq
+rtsx.cpp	int e = wait(RTSX_SD_TRANSFER_END, true, 5000);	int e = wait(RTSX_SD_TRANSFER_END, false, 5000);
+rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, BIPR_WANT);	;

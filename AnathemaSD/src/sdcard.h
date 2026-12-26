@@ -47,7 +47,14 @@ public:
 	virtual void width4(bool on) = 0;
 	virtual int  command(struct sd_cmd *c) = 0;
 	virtual uint8_t *buffer() = 0;
+	virtual uint32_t maxBytes() { return SDCARD_CHUNK; }    /* one command's worth for this controller */
 	virtual bool canHighSpeed() = 0;
+
+	virtual int  attach() = 0;      /* reads what the slot can do; SD_ENXIO: nothing for us here */
+	virtual int  start() = 0;       /* reset, our limits in; also after waking up */
+	virtual void quiet() = 0;       /* no card power, no clock, no interrupt, no transfer */
+	virtual void idleWait(uint32_t ms) = 0; /* until a card comes or goes, `ms` at most */
+	virtual bool interrupted() = 0; /* from the interrupt itself: ours? Then no further one until the slot's thread asks for it. */
 };
 
 class SDCard {

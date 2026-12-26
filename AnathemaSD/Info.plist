@@ -46,6 +46,19 @@
 			<key>IOPCIMatch</key>
 			<string>0xe8221180 0xe8231180</string>
 		</dict>
+		<key>AnathemaSD Realtek</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.sd</string>
+			<key>IOClass</key>
+			<string>AnathemaSD</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPCIMatch</key>
+			<string>0x520910ec 0x522710ec 0x522910ec 0x522a10ec 0x524910ec 0x525a10ec 0x528610ec 0x528710ec 0x528910ec</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

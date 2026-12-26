@@ -174,7 +174,7 @@ int SDCard::once(bool write, uint64_t block, uint32_t count)
 
 int SDCard::transfer(bool write, uint64_t block, uint32_t count)
 {
-	if (!count || count > SDCARD_CHUNK / SDCARD_BLOCK || block >= fBlocks || count > fBlocks - block) return SD_EINVAL;
+	if (!count || count > fHost->maxBytes() / SDCARD_BLOCK || block >= fBlocks || count > fBlocks - block) return SD_EINVAL;
 	if (write && fReadOnly) return SD_EROFS;
 	int e = SD_OK;
 	for (int i = 0; i < 3; i++) {

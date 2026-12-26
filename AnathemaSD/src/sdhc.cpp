@@ -348,3 +348,11 @@ void SDHCHost::idleWait(uint32_t ms)
 	sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, SDHC_CARD_REMOVAL | SDHC_CARD_INSERTION);
 	sdWaitIrq(fOS, ms);
 }
+
+bool SDHCHost::interrupted()
+{
+	uint32_t s = sdRead(fOS, SDHC_NINTR_STATUS, 4);
+	if (s == 0xffffffff || !(s & sdRead(fOS, SDHC_NINTR_SIGNAL_EN, 4))) return false;
+	sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, 0);
+	return true;
+}

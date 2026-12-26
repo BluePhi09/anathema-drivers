@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// SD card slots behind a standard SD host controller (PCI class 08/05). src/sdhc.cpp drives the controller and src/sdcard.cpp
-// the card, both from OpenBSD; here is what macOS needs: a disk without a medium per slot, one thread per slot that alone
+// SD card slots behind a standard SD host controller (PCI class 08/05) or one of Realtek's PCI Express readers. src/sdhc.cpp and
+// src/rtsx.cpp drive the controllers and src/sdcard.cpp the card, all from OpenBSD; here is what macOS needs: a disk without a medium per slot, one thread per slot that alone
 // touches the slot's registers, sleep, shutdown and removal.
 //
 // Nothing is written to a card unless macOS hands us a write. An unknown or broken card is left without power.
@@ -19,6 +19,7 @@
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 #include "../shared/pci_quiet.h"
+#include "src/rtsx.h"
 #include "src/sdhc.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaSD: " fmt "\n", ##__VA_ARGS__)
@@ -81,7 +82,7 @@ class AnathemaSDSlot : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(AnathemaSDSlot)
 public:
     // the controller's side
-    bool setUp(IOPCIDevice *pci, IOMemoryMap *map, uint32_t flags, int number);
+    bool setUp(IOPCIDevice *pci, IOMemoryMap *map, uint32_t flags, const RTSXChip *reader, int number);
     bool run();
     bool interrupted();                                 // primary interrupt: only masks and says whether it was ours
     void wake();
@@ -127,7 +128,9 @@ private:
     void serve(SDRequest *r);
 
     sd_os os;
-    SDHCHost host;
+    SDHost *host;                                       // one of the next two
+    SDHCHost sdhc;
+    RTSXHost rtsx;
     SDCard card;
     IOMemoryMap *map;
     IOBufferMemoryDescriptor *memory;
@@ -142,7 +145,7 @@ private:
 };
 OSDefineMetaClassAndStructors(AnathemaSDSlot, IOBlockStorageDevice)
 
-bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, int n) {
+bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, const RTSXChip *reader, int n) {
     if (!IOBlockStorageDevice::init(NULL)) return false;
     map = m; map->retain();
     number = n;
@@ -153,12 +156,20 @@ bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, int
     if (!os.lock || !memory) return false;
     uint64_t pa = memory->getPhysicalAddress();
     uint8_t *va = (uint8_t *)memory->getBytesNoCopy();
-    if (!anaDmaIsBelow(ANA_DMA_4G, pa, SDCARD_CHUNK + PAGE_SIZE)) { LOG("slot %d: no memory below 4 GB, copying by hand", n); flags |= SDHC_F_NODMA; }
-    host.init(&os, flags, va, pa, (uint32_t *)(va + SDCARD_CHUNK), pa + SDCARD_CHUNK);
-    card.init(&host);
-    if (host.attach() || host.start()) return false;
-    LOG("slot %d: version %u, capabilities 0x%08x, base clock %u MHz, %s", n, host.version() + 1, host.caps(), host.baseKHz() / 1000,
-        host.usesDMA() ? "ADMA2" : "no DMA");
+    if (!anaDmaIsBelow(ANA_DMA_4G, pa, SDCARD_CHUNK + PAGE_SIZE)) {
+        LOG("slot %d: no memory below 4 GB%s", n, reader ? "" : ", copying by hand");
+        if (reader) return false;                       // Realtek's chips have no other way
+        flags |= SDHC_F_NODMA;
+    }
+    // The page after the data is for the controller's own list.
+    uint32_t *list = (uint32_t *)(va + SDCARD_CHUNK);
+    if (reader) { rtsx.init(&os, reader->flags, va, pa, list, pa + SDCARD_CHUNK); host = &rtsx; }
+    else { sdhc.init(&os, flags, va, pa, list, pa + SDCARD_CHUNK); host = &sdhc; }
+    card.init(host);
+    if (host->attach() || host->start()) return false;
+    if (reader) LOG("slot %d: Realtek %s", n, reader->name);
+    else LOG("slot %d: version %u, capabilities 0x%08x, base clock %u MHz, %s", n, sdhc.version() + 1, sdhc.caps(), sdhc.baseKHz() / 1000,
+             sdhc.usesDMA() ? "ADMA2" : "no DMA");
 
     OSDictionary *d = OSDictionary::withCapacity(2);
     const OSSymbol *sd = OSSymbol::withCString(kIOPropertyPhysicalInterconnectTypeSecureDigital), *in = OSSymbol::withCString(kIOPropertyInternalKey);
@@ -191,10 +202,8 @@ bool AnathemaSDSlot::run() {
 }
 
 bool AnathemaSDSlot::interrupted() {
-    uint32_t s = sdRead(&os, 0x30, 4);
-    if (s == 0xffffffff || !(s & sdRead(&os, 0x38, 4))) return false;
+    if (!host->interrupted()) return false;             // the thread asks for the next one itself
     os.irqs++;
-    sdWrite(&os, 0x38, 4, 0);                           // the thread asks for the next one itself
     return true;
 }
 
@@ -260,7 +269,7 @@ void AnathemaSDSlot::loop() {
     while (!wantEnd) {
         if (wantPause) {
             IOLockUnlock(os.lock);
-            host.quiet();
+            host->quiet();
             IOLockLock(os.lock);
             paused = true;
             IOLockWakeup(os.lock, &paused, false);
@@ -281,17 +290,17 @@ void AnathemaSDSlot::loop() {
         else if (eject) {
             online = false; ejected = true;
             card.forget();
-            host.power(false);
+            host->power(false);
         } else {
             look();
             // First the card, then the disk: a card that is in at the start is there from the beginning.
             if (!registered) { registered = true; registerService(); }
-            host.idleWait(500);                         // cards are also found when the interrupt isn't
+            host->idleWait(500);                         // cards are also found when the interrupt isn't
         }
         IOLockLock(os.lock);
     }
     IOLockUnlock(os.lock);
-    host.quiet();
+    host->quiet();
     online = false;
     for (;;) {
         IOLockLock(os.lock);
@@ -327,10 +336,10 @@ void AnathemaSDSlot::goOffline(const char *why) {
 }
 
 void AnathemaSDSlot::look() {
-    bool changed = host.cardChanged(), here = host.present();
+    bool changed = host->cardChanged(), here = host->present();
     if (changed || !here) {
         if (online) goOffline("card removed");
-        if (failed || ejected || !here) host.power(false);
+        if (failed || ejected || !here) host->power(false);
         ejected = failed = false;
     }
     if (!here || online || ejected || failed) return;
@@ -341,21 +350,21 @@ void AnathemaSDSlot::look() {
         if (e == SD_ENXIO) return;                      // out again already: look() is back in half a second
     }
     failed = true;
-    host.power(false);
+    host->power(false);
     LOG("slot %d: this card can't be used (%d)", number, e);
 }
 
 void AnathemaSDSlot::afterSleep() {
-    if (host.start()) { goOffline("the controller doesn't answer after sleep"); return; }
+    if (host->start()) { goOffline("the controller doesn't answer after sleep"); return; }
     if (!online) return;
     // The same card goes on where it was, also under a mounted volume. Any other one is a new medium.
     uint32_t cid[4];
     uint64_t was = blocks;
     bool ro = readOnly;
     memcpy(cid, card.cid(), sizeof(cid));
-    for (int i = 0; i < 20 && !host.present(); i++) IOSleep(50);
+    for (int i = 0; i < 20 && !host->present(); i++) IOSleep(50);
     for (int i = 0; i < 2; i++)
-        if (host.present() && !card.identify() && card.sameCard(cid) && card.blocks() == was && card.readOnly() == ro) return;
+        if (host->present() && !card.identify() && card.sameCard(cid) && card.blocks() == was && card.readOnly() == ro) return;
     goOffline("not the same card after sleep");
 }
 
@@ -365,12 +374,12 @@ void AnathemaSDSlot::serve(SDRequest *r) {
     IOReturn ret = online ? r->buffer->prepare() : kIOReturnNoMedia;
     if (ret == kIOReturnSuccess) {
         while (done < bytes && ret == kIOReturnSuccess) {
-            uint32_t n = (uint32_t)(bytes - done < SDCARD_CHUNK ? bytes - done : SDCARD_CHUNK);
-            if (write && r->buffer->readBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
+            uint32_t n = (uint32_t)(bytes - done < host->maxBytes() ? bytes - done : host->maxBytes());
+            if (write && r->buffer->readBytes(done, host->buffer(), n) != n) { ret = kIOReturnVMError; break; }
             uint64_t t0 = sdNow();
             int e = card.transfer(write, r->block + done / SDCARD_BLOCK, n / SDCARD_BLOCK);
             busy += sdNow() - t0; moved += n;
-            if (!e && !write && r->buffer->writeBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
+            if (!e && !write && r->buffer->writeBytes(done, host->buffer(), n) != n) { ret = kIOReturnVMError; break; }
             switch (e) {
             case SD_OK:     done += n; break;
             case SD_ENXIO:  ret = kIOReturnNoMedia; break;
@@ -432,6 +441,7 @@ private:
     void tearDown();
     void pauseAll();
     void resumeAll();
+    void addSlot(uint32_t reg);
 
     IOPCIDevice *pci;
     IOWorkLoop *workLoop;
@@ -439,14 +449,17 @@ private:
     AnathemaSDSlot *slot[MAX_SLOTS];
     int slots;
     uint32_t flags;
+    const RTSXChip *reader;                             // NULL: a standard controller
     bool pm, asleep, down;
 };
 OSDefineMetaClassAndStructors(AnathemaSD, IOService)
 
 IOService *AnathemaSD::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *p = OSDynamicCast(IOPCIDevice, provider);
-    // Realtek's readers with this class speak another language than the standard's.
-    if (!p || p->configRead16(kIOPCIConfigVendorID) == 0x10ec) return NULL;
+    if (!p) return NULL;
+    // Realtek's readers speak a language of their own, also those that claim to be standard ones: only class ff is ours.
+    if (p->configRead16(kIOPCIConfigVendorID) == 0x10ec &&
+        (p->configRead32(kIOPCIConfigRevisionID) >> 8 != 0xff0000 || !RTSXHost::find(p->configRead16(kIOPCIConfigDeviceID)))) return NULL;
     return IOService::probe(provider, score);
 }
 
@@ -460,28 +473,28 @@ bool AnathemaSD::start(IOService *provider) {
     pci->setMemoryEnable(true);
     anaPCIQuiet(pci);
 
-    if (id == 0x05501524) flags |= SDHC_F_NOPWR0;                       // ENE
-    if (id == 0xe8221180 || id == 0xe8231180) flags |= SDHC_F_RICOH;
-    if (id == 0x975517a0) flags |= SDHC_F_GL9755;
-    if ((pci->configRead32(kIOPCIConfigRevisionID) >> 8 & 0xff) != 1) flags |= SDHC_F_NODMA;
-    sd_os cfg = {};
-    cfg.pci = pci;
-    SDHCHost::pciQuirks(&cfg, flags);
+    uint8_t rev = pci->configRead8(kIOPCIConfigRevisionID);
+    if ((id & 0xffff) == 0x10ec && (reader = RTSXHost::find(id >> 16))) {
+        LOG("%04x:%04x revision %02x", id & 0xffff, id >> 16, rev);
+        addSlot(reader->bar);
+    } else {
+        if (id == 0x05501524) flags |= SDHC_F_NOPWR0;                   // ENE
+        if (id == 0xe8221180 || id == 0xe8231180) flags |= SDHC_F_RICOH;
+        if (id == 0x975517a0) flags |= SDHC_F_GL9755;
+        if ((pci->configRead32(kIOPCIConfigRevisionID) >> 8 & 0xff) != 1) flags |= SDHC_F_NODMA;
+        sd_os cfg = {};
+        cfg.pci = pci;
+        SDHCHost::pciQuirks(&cfg, flags);
 
-    uint8_t info = pci->configRead8(0x40);                              // slot information register: how many, first BAR
-    int want = (info >> 4 & 7) + 1, bar = info & 7;
-    LOG("%04x:%04x revision %02x, %d slot%s", id & 0xffff, id >> 16, pci->configRead8(kIOPCIConfigRevisionID), want, want > 1 ? "s" : "");
-    for (; want > 0 && bar < 6; want--, bar++) {
-        uint32_t reg = kIOPCIConfigBaseAddress0 + 4 * bar, v = pci->configRead32(reg);
-        if (!v || (v & 1)) break;
-        IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(reg);
-        if (map && map->getLength() >= 0x100) {
-            AnathemaSDSlot *s = OSTypeAlloc(AnathemaSDSlot);
-            if (s && s->setUp(pci, map, flags, slots)) slot[slots++] = s;
-            else { LOG("BAR %d: no card slot for us", bar); OSSafeReleaseNULL(s); }
+        uint8_t info = pci->configRead8(0x40);                          // slot information register: how many, first BAR
+        int want = (info >> 4 & 7) + 1, bar = info & 7;
+        LOG("%04x:%04x revision %02x, %d slot%s", id & 0xffff, id >> 16, rev, want, want > 1 ? "s" : "");
+        for (; want > 0 && bar < 6; want--, bar++) {
+            uint32_t reg = kIOPCIConfigBaseAddress0 + 4 * bar, v = pci->configRead32(reg);
+            if (!v || (v & 1)) break;
+            addSlot(reg);
+            if ((v & 6) == 4) bar++;                                    // 64-bit BARs take two
         }
-        OSSafeReleaseNULL(map);
-        if ((v & 6) == 4) bar++;                                        // 64-bit BARs take two
     }
     if (!slots) { tearDown(); IOService::stop(provider); return false; }
 
@@ -500,6 +513,16 @@ bool AnathemaSD::start(IOService *provider) {
     pm = true;
     registerService();
     return true;
+}
+
+void AnathemaSD::addSlot(uint32_t reg) {
+    IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(reg);
+    if (map && map->getLength() >= 0x100) {
+        AnathemaSDSlot *s = OSTypeAlloc(AnathemaSDSlot);
+        if (s && s->setUp(pci, map, flags, reader, slots)) slot[slots++] = s;
+        else { LOG("BAR 0x%x: no card slot for us", reg); OSSafeReleaseNULL(s); }
+    }
+    OSSafeReleaseNULL(map);
 }
 
 bool AnathemaSD::setupInterrupt() {
@@ -539,9 +562,11 @@ void AnathemaSD::resumeAll() {
     asleep = false;
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     pci->setMemoryEnable(true);
-    sd_os cfg = {};
-    cfg.pci = pci;
-    SDHCHost::pciQuirks(&cfg, flags);
+    if (!reader) {
+        sd_os cfg = {};
+        cfg.pci = pci;
+        SDHCHost::pciQuirks(&cfg, flags);
+    }
     if (irq) irq->enable();
     anaPCIMaster(pci, true);
     for (int i = 0; i < slots; i++) slot[i]->resume();

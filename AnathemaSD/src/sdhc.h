@@ -33,9 +33,9 @@ class SDHCHost : public SDHost {
 public:
 	/* `data` holds SDCARD_CHUNK bytes and `desc` SDHC_ADMA_BYTES, both in one piece below 4 GB */
 	void init(struct sd_os *os, uint32_t flags, uint8_t *data, uint64_t dataPA, uint32_t *desc, uint64_t descPA);
-	int  attach();                  /* reads what the slot can do; SD_ENXIO: nothing for us here */
-	int  start();                   /* reset, our limits in; also after waking up */
-	void quiet();                   /* no card power, no clock, no interrupt, no transfer */
+	int  attach() override;
+	int  start() override;
+	void quiet() override;
 	static void pciQuirks(struct sd_os *os, uint32_t flags);        /* before start(), at every start and wake-up */
 
 	bool present() override;
@@ -47,7 +47,8 @@ public:
 	int  command(struct sd_cmd *c) override;
 	uint8_t *buffer() override { return fData; }
 	bool canHighSpeed() override { return (fCaps & (1U << 21)) != 0; }
-	void idleWait(uint32_t ms);     /* until a card comes or goes, `ms` at most */
+	void idleWait(uint32_t ms) override;
+	bool interrupted() override;
 	bool usesDMA() const { return fDMA; }
 	uint32_t version() const { return fVersion; }
 	uint32_t caps() const { return fCaps; }
