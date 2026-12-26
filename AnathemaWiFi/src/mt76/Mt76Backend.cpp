@@ -127,6 +127,8 @@ struct RxRing {
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
 	bool busy;                  /* being read */
+	uint32_t holeAt;            /* the place the card went past without a word (r.n: none), and since when */
+	uint64_t holeSince;
 };
 
 struct Bss {
@@ -256,6 +258,7 @@ public:
 	bool dmaOn = false;
 	/* a dead interrupt would only make everything slower, for the poll beside it finds the work: count both */
 	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0;
+	uint32_t rxHoles = 0;
 	bool irqDead = false;
 
 	/* commands */
@@ -365,6 +368,7 @@ public:
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
+	void rxHole(RxRing &r);
 	void logNoAnswer();
 	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
@@ -836,6 +840,7 @@ void Mt76Backend::resetRings()
 		}
 		r.tail = 0;
 		r.skip = false;
+		r.holeAt = r.n;
 		ringRegs(this, r.reg, r.desc, r.n, r.n - 1);
 	}
 }
@@ -897,6 +902,8 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 {
 	if (!dmaOn)
 		return;
+	for (auto &r : rx)
+		rxHole(r);
 	if (rxPass()) {
 		pollFound++;
 		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
@@ -912,6 +919,39 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 	}
 	irqSeen = irqCount;
 	t->setTimeoutMS(irq && !irqDead ? 100 : 5);
+}
+
+/* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and
+ * we wait there for ever: once the ring is full nothing comes in any more, no beacon and no scan result, while commands
+ * still work. The card's own index tells: past our place for 200 ms (two looks, the read between them brings in whatever
+ * was under way) = that word never comes. The place is given back, and what follows up to the end of a packet is dropped:
+ * it may be the rest of the lost one */
+void Mt76Backend::rxHole(RxRing &r)
+{
+	MtDesc *d = (MtDesc *)r.desc.va;
+	uint32_t at = rd(r.reg + 12);
+
+	if (at >= r.n || at == r.tail || (d[r.tail].ctrl & MT_DMA_CTL_DMA_DONE)) {
+		r.holeAt = r.n;
+		return;
+	}
+	if (r.holeAt != r.tail) {
+		r.holeAt = r.tail;
+		r.holeSince = nowMs();
+		return;
+	}
+	if (nowMs() - r.holeSince < 200)
+		return;
+	rxHoles++;
+	if (!(rxHoles & (rxHoles - 1)))
+		LOG("receive ring %u: the card went past place %u without saying so: skipped (%u so far)", (unsigned)(&r - rx), r.tail, rxHoles);
+	stats.rxErrors++;
+	d[r.tail].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);
+	r.skip = true;
+	r.tail = (r.tail + 1) % r.n;
+	r.holeAt = r.n;
+	__sync_synchronize();
+	wr(r.reg + 8, (r.tail + r.n - 1) % r.n);
 }
 
 uint32_t Mt76Backend::rxPass()

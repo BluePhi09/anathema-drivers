@@ -99,6 +99,10 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# and a "filled" word of the receive rings that never arrives
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_hole.cpp $O -o "$t/test_hole"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_hole"
+OBJS=$O INC=$t/rekey bash test/mutants_hole.sh
 # the same source when macOS has only small pieces of memory left, as with firmware that comes long after the start
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_pieces.cpp $O -o "$t/test_pieces"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_pieces"
