@@ -19,6 +19,7 @@
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_quiet.h"
 #include "src/rtsx.h"
 #include "src/sdhc.h"
@@ -523,6 +524,7 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void detach(IOService *provider) override;
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
     void free() override;
     IOReturn setPowerState(unsigned long state, IOService *) override;
@@ -712,6 +714,11 @@ void AnathemaSD::stop(IOService *provider) {
     if (pm) { pm = false; PMstop(); }
     tearDown();
     IOService::stop(provider);
+}
+
+void AnathemaSD::detach(IOService *provider) {
+    IOService::detach(provider);
+    anaPCIAgain(this, provider);
 }
 
 void AnathemaSD::free() {
