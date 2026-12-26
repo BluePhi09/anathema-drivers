@@ -113,8 +113,10 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
+static bool seldom; static void storage(uint32_t off, int size, uint64_t v);   // seldom: 1 of 50 reads is nonsense, all else is fine
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	access(); if (fault != kFine) return;
+	if (seldom && b == regs) storage(off, size, v);
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
@@ -128,6 +130,7 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	access();
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
 	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
+	if (seldom && rnd() % 50 == 0) return oddValue((uint32_t)v) & (size >= 4 ? ~0u : (1u << (8 * size)) - 1);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
 	return v;

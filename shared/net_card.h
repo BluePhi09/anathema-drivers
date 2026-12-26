@@ -35,6 +35,17 @@ static inline bool anaBegin(struct AnaCard *c, uint32_t milliseconds)
 /* the card is there and the call did not run out of time */
 static inline bool anaInTime(const struct AnaCard *c) { return !c->gone && c->left; }
 
+/* A control register that is read, changed and written back: one odd read (a card on its way out, a bad slot) must not become
+ * bits that start something, such as access to the card's EEPROM or flash. So the value has to come twice in a row, and
+ * all ones is no value. false: write nothing. */
+static inline bool anaSteady(const volatile uint32_t *reg, uint32_t *value)
+{
+	uint32_t last = 0xffffffffu, v;
+	for (int i = 0; i < 20; i++, last = v)
+		if ((v = *reg) != 0xffffffffu && v == last) { *value = v; return true; }
+	return false;
+}
+
 /* only in thread context: it may sleep */
 static inline void anaWait(struct AnaCard *c, uint32_t us)
 {

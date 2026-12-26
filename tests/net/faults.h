@@ -142,6 +142,33 @@ static void quietLink() {
 	for (int i = 0; i < 300; i++) { std::vector<uint8_t> f = frame(false, i); f[0] = 0x02; f[5] ^= 0x5a; toCard(f); go(1000); if (i % 16 == 0) usleep(300); }
 	check(resets == r, "five minutes of other people's frames: %u resets", resets - r); check(works(), "works after it"); alarm(0);
 }
+// ---- one read in fifty is nonsense, and the driver writes the word back: no bit of it may start something in the card's permanent
+// storage (EEPROM, flash, eFuse) or give its firmware an order nobody meant. Judged by what the chip really holds at that moment.
+static const struct { const char *chip; uint32_t off, bits; char kind; const char *what; } stored[] = {   // a: any write; c: bits changed; w: a start that isn't a read
+	{"bge", 0x6838, 0, 'w', "EEPROM write command"}, {"bge", 0x6840, 0, 'a', "EEPROM pins by hand"}, {"bge", 0x7000, 0, 'a', "NVRAM command"}, {"bge", 0x6808, 0x1f800, 'c', "general purpose pins (write protection)"},
+	{"alc", 0x12c0, 0, 'a', "EEPROM access"}, {"alc", 0x1400, 1u << 31, 'c', "OTP selected"}, {"alc", 0x204, ~1u, 'c', "EEPROM load control"}, {"alc", 0x218, ~0x800u, 'c', "address load control"},
+	{"aq", 0x200, ~0x8100u, 'c', "firmware mailbox command"}, {"aq", 0x36c, 0xffbe0000u, 'c', "firmware order (eFuse agent, MAC stop, loopback, ...)"},
+	{"msk", 0x160, 0, 'a', "I2C command"}, {"msk", 0x164, 0, 'a', "I2C data"}, {"msk", 0x16c, 0, 'a', "I2C pins"}, {"msk", 0x120, 0, 'a', "flash address"},
+};
+static std::map<std::string, unsigned> hurt; static unsigned long long looked;
+static void storage(uint32_t off, int size, uint64_t v) {
+	for (auto &s : stored) if (!strcmp(s.chip, chip->name) && off <= s.off && off + size > s.off) {
+		uint32_t w = (uint32_t)(v >> (8 * (s.off - off))), now = (uint32_t)mrd(barAt[regs] + s.off, 4); looked++;
+		if (s.kind == 'a' || (s.kind == 'c' && ((w ^ now) & s.bits)) || (s.kind == 'w' && (w & 0x02000000) && !(w >> 31))) hurt[s.what]++;
+	}
+}
+static void permanent() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; hurt.clear(); looked = 0; unsigned ok = 0, n = getenv("STARTS") ? atoi(getenv("STARTS")) : 150;
+	if (drv) { upDown(false); stopIt("stop()"); }
+	for (unsigned i = 0; i < n; i++) {
+		powerCycle(); fresh(); seldom = true; bool up = startIt(); ok += up;
+		if (up) { upDown(true); go(3000); upDown(false); timed("setPowerState", [] { drv->setPowerState(0, drv); }); timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); go(2000); upDown(false); }
+		seldom = false; if (up) stopIt("stop()");
+	}
+	for (auto &h : hurt) check(false, "permanent storage: %s, %u times in %u starts", h.first.c_str(), h.second, n);
+	check(looked || !strcmp(chip->name, "msk"), "the scenario looked at something"); printf("note  permanent storage: %u of %u starts came up, %llu writes looked at\n", ok, n, looked);
+	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
+}
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
 };

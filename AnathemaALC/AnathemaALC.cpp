@@ -261,6 +261,7 @@ static const uint32_t alc_dma_burst[] = { 128, 256, 512, 1024, 2048, 4096, 0, 0 
 #define CSR_WRITE_2(sc, reg, val)   (*(volatile uint16_t *)((sc)->alc_res + (reg)) = (uint16_t)(val))
 #define CSR_READ_2(sc, reg)         (*(volatile uint16_t *)((sc)->alc_res + (reg)))
 #define CSR_READ_4(sc, reg)         (*(volatile uint32_t *)((sc)->alc_res + (reg)))
+#define STEADY(sc, reg, v)          anaSteady((volatile uint32_t *)((sc)->alc_res + (reg)), v)   /* before a write back */
 #define DELAY(us)                   anaWait(&sc->alc_card, us)
 #define NEXT(i)                     (anaInTime(&sc->alc_card) ? (i) - 1 : 0)
 #define device_printf(sc, fmt, ...) LOG(fmt, ##__VA_ARGS__)
@@ -554,7 +555,7 @@ static void alc_get_macaddr_816x(struct alc_softc *sc) {
             break;
         DELAY(1000);
     }
-    if (i != 0) {
+    if (i != 0 && STEADY(sc, ALC_SLD, &reg)) {
         CSR_WRITE_4(sc, ALC_SLD, reg | SLD_START);
         for (i = 100; i > 0; i = NEXT(i)) {
             DELAY(1000);
@@ -578,7 +579,7 @@ static void alc_get_macaddr_816x(struct alc_softc *sc) {
                     break;
                 DELAY(1000);
             }
-            if (i != 0) {
+            if (i != 0 && STEADY(sc, ALC_EEPROM_LD, &reg)) {
                 CSR_WRITE_4(sc, ALC_EEPROM_LD, reg | EEPROM_LD_START);
                 for (i = 100; i > 0; i = NEXT(i)) {
                     DELAY(1000);
@@ -701,8 +702,9 @@ static void alc_init_pcie(struct alc_softc *sc) {
     val = CSR_READ_4(sc, ALC_PDLL_TRNS1);
     val &= ~PDLL_TRNS1_D3PLLOFF_ENB;
     CSR_WRITE_4(sc, ALC_PDLL_TRNS1, val);
-    val = CSR_READ_4(sc, ALC_MASTER_CFG);
-    if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
+    if (!STEADY(sc, ALC_MASTER_CFG, &val))   /* it also has MASTER_OTP_SEL */
+        ;
+    else if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
         if ((val & MASTER_WAKEN_25M) == 0 || (val & MASTER_CLK_SEL_DIS) == 0) {
             val |= MASTER_WAKEN_25M | MASTER_CLK_SEL_DIS;
             CSR_WRITE_4(sc, ALC_MASTER_CFG, val);
@@ -794,7 +796,8 @@ static void alc_reset(struct alc_softc *sc) {
             CSR_WRITE_4(sc, ALC_PM_CFG, pmcfg);
         }
     }
-    reg = CSR_READ_4(sc, ALC_MASTER_CFG);
+    if (!STEADY(sc, ALC_MASTER_CFG, &reg))
+        reg = 0;
     reg |= MASTER_OOB_DIS_OFF | MASTER_RESET;
     CSR_WRITE_4(sc, ALC_MASTER_CFG, reg);
 
@@ -823,9 +826,8 @@ static void alc_reset(struct alc_softc *sc) {
         wait_failed(sc, "reset timeout(0x%08x)!", reg);
 
     if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
-        reg = CSR_READ_4(sc, ALC_MASTER_CFG);
-        reg |= MASTER_CLK_SEL_DIS;
-        CSR_WRITE_4(sc, ALC_MASTER_CFG, reg);
+        if (STEADY(sc, ALC_MASTER_CFG, &reg))
+            CSR_WRITE_4(sc, ALC_MASTER_CFG, reg | MASTER_CLK_SEL_DIS);
         /* Restore L0s/L1s config. */
         if ((pmcfg & (PM_CFG_ASPM_L0S_ENB | PM_CFG_ASPM_L1_ENB)) != 0)
             CSR_WRITE_4(sc, ALC_PM_CFG, pmcfg);
@@ -1312,7 +1314,10 @@ bool AnathemaALC::alc_init_locked() {
      * We don't want to automatic interrupt clear as task queue
      * for the interrupt should know interrupt status.
      */
-    reg = CSR_READ_4(sc, ALC_MASTER_CFG);
+    if (!STEADY(sc, ALC_MASTER_CFG, &reg)) {
+        wait_failed(sc, "master control register reads differently every time");
+        return false;
+    }
     reg &= ~(MASTER_IM_RX_TIMER_ENB | MASTER_IM_TX_TIMER_ENB);
     reg |= MASTER_SA_TIMER_ENB;
     if (ALC_USECS(sc->alc_int_rx_mod) != 0)

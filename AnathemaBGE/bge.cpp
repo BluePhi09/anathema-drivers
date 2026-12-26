@@ -154,6 +154,22 @@ bge_begin(struct bge_softc *sc, uint32_t milliseconds)
 }
 
 /*
+ * The register also drives the general purpose pins, on some boards
+ * the EEPROM's write protection: never write an odd read back.
+ */
+static bool
+bge_mlc_set(struct bge_softc *sc, u_int32_t bit)
+{
+	u_int32_t val;
+
+	if (!anaSteady((volatile uint32_t *)(sc->bge_bhandle +
+	    BGE_MISC_LOCAL_CTL), &val))
+		return (false);
+	CSR_WRITE_4(sc, BGE_MISC_LOCAL_CTL, val | bit);
+	return (true);
+}
+
+/*
  * Read a byte of data stored in the EEPROM at address 'addr.' The
  * BCM570x supports both the traditional bitbang interface and an
  * auto access interface for reading the EEPROM. We use the auto
@@ -169,7 +185,10 @@ bge_eeprom_getbyte(struct bge_softc *sc, int addr, u_int8_t *dest)
 	 * Enable use of auto EEPROM access so we can avoid
 	 * having to use the bitbang method.
 	 */
-	BGE_SETBIT(sc, BGE_MISC_LOCAL_CTL, BGE_MLC_AUTO_EEPROM);
+	if (!bge_mlc_set(sc, BGE_MLC_AUTO_EEPROM)) {
+		BGE_SAY(sc, "local control register reads differently every time");
+		return (1);
+	}
 
 	/* Reset the EEPROM, load the clock period. */
 	CSR_WRITE_4(sc, BGE_EE_ADDR,
@@ -900,7 +919,7 @@ bge_blockinit(struct bge_softc *sc)
 	DELAY(40);
 
 	/* Set misc. local control, enable interrupts on attentions */
-	BGE_SETBIT(sc, BGE_MISC_LOCAL_CTL, BGE_MLC_INTR_ONATTN);
+	bge_mlc_set(sc, BGE_MLC_INTR_ONATTN);
 
 	val = BGE_WDMAMODE_ENABLE|BGE_WDMAMODE_ALL_ATTNS;
 
