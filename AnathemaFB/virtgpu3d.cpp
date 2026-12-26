@@ -24,6 +24,7 @@
 #include "../shared/screen_rights.h"
 #include "guest_account.h"
 #include "user_copy.h"
+#include "v3d_checks.h"
 #include "../shared/user_memory.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
@@ -674,20 +675,21 @@ static void holeFree(VGPU *g, uint64_t off, uint64_t len)
 // after every bring-up: capsets, an empty host-visible map, the interrupt vector again
 void vg3dDeviceUp(VGPU *g)
 {
-	uint32_t n = *(volatile uint32_t *)(g->devcfg + 12);
 	g->numCapsets = 0;
-	for (uint32_t i = 0; i < n && g->numCapsets < VGPU_MAX_CAPSETS; i++) {
+	g->numCapsets = askCapsets(*(volatile uint32_t *)(g->devcfg + 12), VGPU_MAX_CAPSETS, [&](uint32_t i, uint32_t at) {
 		ReqCapsetInfo rq = {};
 		rq.h = vgHdr(GET_CAPSET_INFO);
 		rq.index = i;
 		RespCapsetInfo rs = {};
-		if (!vgCommand(g, &rq, sizeof rq, sizeof rs, OK_CAPSET_INFO, "capset info", &rs)) continue;
-		g->capsets[g->numCapsets].id = rs.id;
-		g->capsets[g->numCapsets].maxVer = rs.maxVer;
-		g->capsets[g->numCapsets].maxSize = rs.maxSize;
-		g->numCapsets++;
+		uint32_t type = 0;
+		if (!vgCommand(g, &rq, sizeof rq, sizeof rs, OK_CAPSET_INFO, "capset info", &rs, nullptr, 0, &type))
+			return type && type != ~0u ? 0 : -1;
+		g->capsets[at].id = rs.id;
+		g->capsets[at].maxVer = rs.maxVer;
+		g->capsets[at].maxSize = rs.maxSize;
 		FB_LOG("virtgpu: capset %u: id %u, max version %u, max size %u", i, rs.id, rs.maxVer, rs.maxSize);
-	}
+		return 1;
+	});
 	// The map of the region is made once and kept over later bring-ups (S3): the host forgets its mappings, but
 	// clients may still have older blobs' pages mapped, and those ranges stay taken until the blobs are destroyed.
 	IOLockLock(g->lock);
