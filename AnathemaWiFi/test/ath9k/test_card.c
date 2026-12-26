@@ -20,7 +20,7 @@ static u32 regs[sizeof host_bar / 4], srev, outside, faults;
 #define R(a) regs[(a) / 4]
 #define FAULT(f, ...) do { if (faults++ < 20) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
 static u32 txq[10][8], txn[10], tx_wait, ts_at, rxq[2][256], rxn[2], isr;		/* the queues are first in, first out */
-static struct { u8 d[2400]; u32 len, key; } sent[256]; static u32 nsent, received, no_room;
+static struct { u8 d[2400]; u32 len, key, air, aes; bool has_key; } sent[2048]; static u32 nsent, received, no_room;
 static bool answers = true;
 static void give(u32 *q, u32 *n, u32 max, u32 v, const char *what)
 {
@@ -50,14 +50,14 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 	for (u32 at = get(txq[q], &txn[q]), n = 0; at; n++) {
 		const u32 *d = host_dma(at, 96);
 		if (!d || at & 3 || d[0] >> 16 != 0x168c || n > 64) { FAULT("queue %d: no descriptor at %x", q, at); return; }
-		u32 len = 0, k = nsent++ % 256;
+		u32 len = 0, k = nsent++ % 2048;
 		for (int i = 0; i < 4; i++) {
 			u32 l = d[3 + 2 * i] >> 16 & 0xfff; const u8 *b = l ? host_dma(d[2 + 2 * i], l) : NULL;
 			if (l && (!b || len + l > sizeof sent[k].d)) { FAULT("queue %d: the frame at %x+%u is no memory", q, d[2 + 2 * i], l); return; }
 			if (l) memcpy(sent[k].d + len, b, l);
 			len += l;
 		}
-		sent[k].len = len;
+		sent[k].len = len; sent[k].key = d[12] >> 13 & 0x7f; sent[k].air = d[11] & 0xfff; sent[k].aes = d[17] >> 26 & 7; sent[k].has_key = d[11] >> 30 & 1;
 		tx_report(q, d[10] >> 16, d[13], answers || (sent[k].d[4] & 1));
 		at = d[1];
 	}
@@ -115,7 +115,8 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	}
 	regs[off / 4] = v;
 }
-static u8 beacon[] = { 0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0, 9, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 100, 0, 1, 0, 0, 4, 't', 'e', 's', 't', 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+static u8 beacon[] = { 0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0, 9, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 100, 0, 1, 0, 0, 4, 't', 'e', 's', 't', 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c,
+	0xdd, 0x18, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0, 0x62, 0x32, 0x2f, 0 };
 static bool feed; static u32 interrupts;
 static void *irq_thread(void *x)
 {
@@ -167,7 +168,7 @@ static void test_scan(void)
 	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
 	OK(scan_ends == 1 && scan_error == 0); OK(mgmt_seen > 0);
 	OK(nsent - from < 256);
-	for (; from != nsent; from++) probes += sent[from % 256].d[0] == 0x40;
+	for (; from != nsent; from++) probes += sent[from % 2048].d[0] == 0x40;
 	OK(probes >= 11 && probes < 60);
 	printf("  a scan: %u probe requests, %u beacons came, %u passed on, %u without room, %u interrupts\n", probes, received, mgmt_seen, no_room, interrupts);
 	scan_ends = 0;
@@ -175,6 +176,55 @@ static void test_scan(void)
 	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
 	feed = false;
+}
+static const u8 ap[6] = { 2, 0, 0, 0, 0, 9 };
+static bool joined;
+static void test_join(void)
+{
+	struct rtw_sta_bss b = { .channel = 1, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = sizeof beacon - 36 };
+	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 };
+	int r;
+	memcpy(b.bssid, ap, 6);
+	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d, last word: %s\n", r, host_last);
+	OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, sizeof beacon - 36) == 0);
+	OK((r = rtw_sta_set_key(1, 0, key, NULL)) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0); OK(rtw_sta_authorize() == 0);
+	joined = !r;
+}
+static void test_transmit(void)						/* every frame once, in order, encrypted, the packet number growing */
+{
+	enum { FRAMES = 3000 };
+	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 2, 3, 4, 5, 6, 8, 0, 0x45 };
+	u32 from = nsent, next = 0, busy = 0, left = 0, waited = 0; u64 last_pn = 0;
+	for (u32 i = 0; i < FRAMES || from != nsent || (left && waited < 5000); ) {
+		if (i < FRAMES) {
+			u32 len = 60 + i % 1455;
+			put_unaligned_le32(i, eth + 40);
+			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+			int r = rtw_sta_tx(eth, len);
+			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
+		}
+		rtw_os_lock();
+		for (; from != nsent; from++) {
+			const u8 *d = sent[from % 2048].d;
+			const u32 hl = d[0] & 0x80 ? 26 : 24, at = hl + (hl & 3), l = 60 + next % 1455;
+			if ((d[0] & 0x0c) != 8 || (d[4] & 1) || (d[0] & 0x40)) continue;
+			const u8 *v = d + at, *p = v + 8 + 8 - 14;				/* CCMP header; where the Ethernet header would begin */
+			u64 pn = v[0] | (u64)v[1] << 8 | (u64)get_unaligned_le32(v + 4) << 16;
+			bool ok = sent[from % 2048].len == at + 16 + l - 14 && sent[from % 2048].air == hl + 16 + l - 14 + 12 && get_unaligned_le32(p + 40) == next && (d[1] & 0x40) && v[3] == 0x20;
+			for (u32 k = 44; ok && k < l; k++) ok = p[k] == (u8)(next + k);
+			ok &= pn > last_pn && pn <= last_pn + 3 && sent[from % 2048].has_key; last_pn = pn;
+			if (!ok) { OK(!"frame out of order or damaged"); printf("  frame %u: %u, %u bytes, %u on the air, fc %02x%02x, key %d\n", next, get_unaligned_le32(p + 40), sent[from % 2048].len, sent[from % 2048].air, d[0], d[1], sent[from % 2048].has_key); rtw_os_unlock(); return; }
+			next++;
+		}
+		left = S.queued + S.in_flight;
+		rtw_os_unlock();
+		if (i == FRAMES) { usleep(1000); waited++; }
+	}
+	OK(next == FRAMES && !left);
+	bool idle = false;
+	for (int k = 0; k < 20000 && !idle; k++) { rtw_os_lock(); idle = rtw_tx_idle(S.hw); rtw_os_unlock(); usleep(100); }
+	OK(idle);
+	printf("  joined: %u frames out in order, %u left\n", next, left);
 }
 int main(void)
 {
@@ -196,6 +246,7 @@ int main(void)
 			OK(host_master);
 			usleep(20000);
 			if (round == 1) test_scan();
+			if (round == 2) { feed = true; test_join(); if (joined) test_transmit(); feed = joined = false; }
 			rtw_sta_stop(); rtw_os_bus_master(NULL, false);
 		}
 		OK(master_on >= 3);
