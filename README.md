@@ -83,6 +83,22 @@ A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vect
 10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
 with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
 
+# AnathemaBTFirmware: firmware for USB Bluetooth controllers
+
+Intel's (8087:*) and Realtek's controllers forget their firmware when they lose power; Intel's from 2018 on are nothing but
+a boot loader without it. This kext takes the USB device before any other driver, asks the chip what it is, loads the
+file from the Data volume (`/private/var/db/anathema/firmware`, as the Wi-Fi drivers do) and has the device enumerated
+anew. Then, and at once when nothing is needed, `start()` returns false and the device is free: a standard controller of the
+Bluetooth USB class. It is no Bluetooth driver.
+
+- `btfw*.c`: the chips' side after FreeBSD's iwmbtfw and rtlbtfw (BSD-2-Clause), without IOKit. `AnathemaBTFirmware.cpp`: USB.
+- `test/model.c`: controllers that refuse what a real one would. `test/run.sh` tests against them, `test/run.sh FIRMWARE`
+  with the real files too, `test/oracle` runs FreeBSD's own programs on the same model, `test/mutate.py` breaks the code in
+  51 places and wants every one found, `test/qemu/dev-btfw.c` is the model as a USB device of QEMU.
+- `ids.py` writes the USB ids into Info.plist: Intel's one by one, Realtek's and its customers' by id or class.
+- Refused with a line in the log: Realtek files with a security key, Intel controllers that want an `-iml` file first.
+- `ioreg -rc AnathemaBTFirmware` shows `AnathemaBTState`; boot argument `anx_off=btfirmware` leaves it out.
+
 # AnathemaUSBConsole: the kernel log on a USB serial adapter
 
 For PCs without a COM port. With the boot-arg `anusbcon=1` it sends the kernel's message buffer from the start of the

@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause
+"""The USB ids in Info.plist. ids.py makes Info.plist anew; ids.py list prints them (for crates/anathema-core/data/firmware.json).
+From the tables in FreeBSD's usr.sbin/bluetooth/iwmbtfw/main.c and rtlbtfw/main.c."""
+import os, plistlib, sys
+
+INTEL = {'7260': [0x07dc, 0x0a2a, 0x0aa7], '8260': [0x0a2b, 0x0aaa, 0x0025, 0x0026, 0x0029], '9260': [0x0032, 0x0033, 0x0035, 0x0036]}
+REALTEK = {
+    0x0489: [0xe085, 0xe08b, 0xe122, 0xe123, 0xe125, 0xe130], 0x04c5: [0x161f, 0x165c, 0x1675], 0x04ca: [0x4005, 0x4006, 0x4007],
+    0x04f2: [0xb49f], 0x0930: [0x021d], 0x0b05: [0x17dc, 0x185c, 0x18ef, 0x190e], 0x0cb5: [0xc547], 0x0cb8: [0xc549, 0xc558, 0xc559],
+    0x1358: [0xc123], 0x13d3: [0x3394, 0x3410, 0x3414, 0x3416, 0x3458, 0x3459, 0x3461, 0x3462, 0x3494, 0x3526, 0x3529, 0x3548, 0x3549, 0x3553,
+    0x3555, 0x3570, 0x3571, 0x3572, 0x3586, 0x3587, 0x3591, 0x3592, 0x3600, 0x3612, 0x3616, 0x3617], 0x2357: [0x0604], 0x2550: [0x8761],
+    0x2b89: [0x8761], 0x2c4e: [0x0115], 0x2ff8: [0x3051, 0xb011], 0x6655: [0x8771], 0x7392: [0xa611, 0xc611]}
+ID = 'net.summyt.anathema.btfirmware'
+
+
+def plist():
+    def row(**k):
+        return {'CFBundleIdentifier': ID, 'IOClass': 'AnathemaBTFirmware', 'IOProviderClass': 'IOUSBHostDevice', 'IOProbeScore': 200000, **k}
+    p = {}
+    for v, ids in [(0x8087, sorted(sum(INTEL.values(), [])))] + sorted(REALTEK.items()):
+        for i in ids:
+            p[f'{"Intel" if v == 0x8087 else "Realtek"} {v:04x}:{i:04x}'] = row(idVendor=v, idProduct=i)
+    p['Realtek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaRealtekOnly=True)
+    lib = {'com.apple.iokit.IOUSBHostFamily': '1.0.1'}
+    lib.update({'com.apple.kpi.' + k: '9.0' for k in ('bsd', 'iokit', 'libkern', 'mach', 'unsupported')})
+    return {'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'AnathemaBTFirmware', 'CFBundleIdentifier': ID, 'CFBundleInfoDictionaryVersion': '6.0',
+            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.0.0', 'CFBundleVersion': '1.0.0',
+            'IOKitPersonalities': p, 'OSBundleLibraries': lib, 'OSBundleRequired': 'Root'}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['list']:
+        for k, v in INTEL.items():
+            print(k, *(f'8087:{i:04x}' for i in v))
+        print('realtek 0bda:0000-ffff', *(f'{v:04x}:{i:04x}' for v, l in sorted(REALTEK.items()) for i in l))
+    else:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Info.plist'), 'wb') as f:
+            plistlib.dump(plist(), f)

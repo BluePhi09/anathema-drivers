@@ -33,7 +33,7 @@ cc1 $SRC/iwl/bss_params.c bssparams
 cc1 $SRC/iwl/gen3/pnvm.c pnvm
 cc1 $SRC/iwl/amrr.c amrr
 cc1 $B/fw_blob.c fw_blob
-python3 -I ../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I../shared"
+python3 -I ../shared/fw_pins.py $B/fw_pins.c AnathemaWiFi; F0=$F; F="$F -I../shared"
 cc1 $B/fw_pins.c fw_pins; cc1 ../shared/fw_check.c fw_check; cxx1 ../shared/fw_file.cpp fw_file; F=$F0
 cxx1 $SRC/iwl/IwlBackend.cpp backend
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), with the firmware fetch_firmware_ath11k.py put there

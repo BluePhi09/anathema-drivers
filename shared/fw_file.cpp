@@ -13,7 +13,17 @@
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 
-enum { kMaxPins = 64 };
+enum { kMaxPins = 192 };         // Bluetooth has over a hundred files
+
+// a set of files, by their places in the table
+struct Pins {
+	uint64_t w[kMaxPins / 64];
+	bool has(int i) const { return w[i / 64] >> (i % 64) & 1; }
+	void add(int i) { w[i / 64] |= 1ull << (i % 64); }
+	void add(const Pins &o) { for (unsigned k = 0; k < kMaxPins / 64; k++) w[k] |= o.w[k]; }
+	bool none() const { for (uint64_t x : w) if (x) return false; return true; }
+};
+
 static const uint8_t *volatile gData[kMaxPins];  // set once, after the check, never freed: drivers keep pointers into it
 static uint8_t gSaid[kMaxPins];                  // what the waiting thread has logged about a file: 1 + the reason
 static const char *gDriver;
@@ -23,16 +33,16 @@ static const char kMissing[] = "AnathemaFirmwareMissing";
 // board, one in a slot) start at the same time and each has to wait for its own files only.
 struct Need {
 	void *volatile by;
-	uint64_t pins;
+	Pins pins;
 };
 static Need gNeed[8];
 
-static void noteNeed(uint64_t pins)
+static void noteNeed(const Pins &pins)
 {
 	void *me = current_thread();
 	for (auto &n : gNeed)
 		if (n.by == me) {
-			n.pins |= pins;
+			n.pins.add(pins);
 			return;
 		}
 	for (auto &n : gNeed)
@@ -43,18 +53,18 @@ static void noteNeed(uint64_t pins)
 	IOLog("Anathema: firmware: too many cards ask at once\n");
 }
 
-static uint64_t takeNeed()
+static Pins takeNeed()
 {
 	void *me = current_thread();
 	for (auto &n : gNeed)
 		if (n.by == me) {
-			uint64_t pins = n.pins;
-			n.pins = 0;
+			Pins pins = n.pins;
+			n.pins = Pins();
 			__sync_synchronize();
 			n.by = nullptr;
 			return pins;
 		}
-	return 0;
+	return Pins();
 }
 
 #define LOG(fmt, ...) IOLog("%s: firmware: " fmt "\n", gDriver, ##__VA_ARGS__)
@@ -73,18 +83,18 @@ bool anx_fw_get(const char *name, const uint8_t **data, size_t *len)
 bool anx_fw_need(const char *const *names, unsigned count)
 {
 	bool all = true;
-	uint64_t missing = 0;
+	Pins missing = {};
 	for (unsigned n = 0; n < count; n++) {
 		int i = anx_fw_pin_index(names[n]);
 		if (i < 0 || i >= kMaxPins) {
 			IOLog("Anathema: firmware %s is not in this kext's table\n", names[n]);
 			all = false;
 		} else if (!gData[i]) {
-			missing |= 1ull << i;
+			missing.add(i);
 			all = false;
 		}
 	}
-	if (missing)
+	if (!missing.none())
 		noteNeed(missing);
 	return all;
 }
@@ -167,12 +177,12 @@ static bool load(int pin)
 }
 
 // the names of those of `pins` that aren't in memory, as the card's property; false: all are there
-static bool publish(IOService *nub, uint64_t pins)
+static bool publish(IOService *nub, const Pins &pins)
 {
 	OSArray *a = OSArray::withCapacity(4);
 	bool missing = false;
 	for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++) {
-		if (!(pins >> i & 1) || gData[i])
+		if (!pins.has(i) || gData[i])
 			continue;
 		missing = true;
 		OSString *s = a ? OSString::withCString(anx_fw_pins[i].name) : nullptr;
@@ -191,7 +201,7 @@ static bool publish(IOService *nub, uint64_t pins)
 
 struct Wait {
 	IOService *nub;
-	uint64_t pins;
+	Pins pins;
 };
 
 static void waiter(void *arg, wait_result_t)
@@ -204,7 +214,7 @@ static void waiter(void *arg, wait_result_t)
 		if (root) {
 			vnode_put(root);
 			for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
-				if ((w.pins >> i & 1) && !gData[i])
+				if (w.pins.has(i) && !gData[i])
 					load(i);
 			if (!publish(w.nub, w.pins)) {
 				LOG("complete, starting the card");
@@ -224,8 +234,8 @@ static void waiter(void *arg, wait_result_t)
 
 bool anxFwAwait(IOService *nub, const char *driver)
 {
-	uint64_t pins = takeNeed();
-	if (!pins || !nub)
+	Pins pins = takeNeed();
+	if (pins.none() || !nub)
 		return false;
 	gDriver = driver;
 	OSObject *before = nub->copyProperty(kMissing);

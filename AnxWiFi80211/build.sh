@@ -45,7 +45,7 @@ else
 fi
 # QWX_FW_DIR=dir: the Qualcomm backend too (WCN6855, QCA6390), see ../AnathemaWiFi/build.sh
 HAVE=; SRC=$INTEL/src
-python3 -I $INTEL/../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I$INTEL/../shared"
+python3 -I $INTEL/../shared/fw_pins.py $B/fw_pins.c AnxWiFi80211; F0=$F; F="$F -I$INTEL/../shared"
 cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/../shared/fw_file.cpp fw_file; F=$F0
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }

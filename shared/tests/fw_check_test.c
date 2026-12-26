@@ -36,7 +36,7 @@ int main(int argc, char **argv)
 		assert(anx_fw_pin_index(anx_fw_pins[n].name) == n && "a name twice");
 		n++;
 	}
-	assert(n > 0 && n <= 64 && anx_fw_pin_index("nothing") == -1);
+	assert(n > 0 && n <= 192 && anx_fw_pin_index("nothing") == -1);
 	/* a file of zeros is none of them, whatever its length */
 	uint8_t *z = calloc(1, anx_fw_pins[0].size + 1);
 	assert(anx_fw_check(0, z, anx_fw_pins[0].size) == 2);
