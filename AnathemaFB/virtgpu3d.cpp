@@ -12,8 +12,8 @@
 // No GPL code.
 //
 // Robustness against a buggy or hostile client: every handle is checked against the connection's own tables, sizes
-// and counts are bounded before anything is allocated, user memory is only read through IOMemoryDescriptor, the
-// connection's resources, syncs and context are torn down when it closes or its task dies, and a context is only
+// and counts are bounded before anything is allocated, user memory is only read by user_copy.h and
+// user_memory.h, the connection's resources, syncs and context are torn down when it closes or its task dies, and a context is only
 // destroyed on the host after its fences came back (or 5 s passed: then it is destroyed anyway and its fences are
 // left to complete, or never, without touching the connection's memory).
 // The client gets the host-visible pages of its host blobs mapped (device memory). xnu cannot take device pages back
@@ -23,10 +23,12 @@
 #include "AnathemaVirtGPU.h"
 #include "../shared/screen_rights.h"
 #include "guest_account.h"
+#include "user_copy.h"
 #include "../shared/user_memory.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
+#include <sys/systm.h>
 #include <sys/kauth.h>
 #include <kern/clock.h>
 #include <mach/vm_param.h>
@@ -749,21 +751,6 @@ void vg3dComplete(VGPU *g, VReq *r)
 	IOLockWakeup(g->lock, &g->event, false);
 }
 
-// copy user memory of the calling client's task
-static IOReturn fromUser(task_t task, uint64_t addr, void *dst, uint64_t len)
-{
-	if (!len) return kIOReturnSuccess;
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(addr, len, kIODirectionOut, task);
-	if (!md) return kIOReturnVMError;
-	IOReturn rc = md->prepare();
-	if (rc == kIOReturnSuccess) {
-		if (md->readBytes(0, dst, len) != len) rc = kIOReturnVMError;
-		md->complete();
-	}
-	md->release();
-	return rc;
-}
-
 // a wired kernel copy of a user command stream, for the device to read
 // wired kernel memory for the device to read, in as few physical runs as the allocator gives (contiguous first)
 static IOBufferMemoryDescriptor *devBuffer(uint64_t len)
@@ -779,7 +766,7 @@ static IOBufferMemoryDescriptor *cmdFromUser(task_t task, uint64_t addr, uint32_
 	IOBufferMemoryDescriptor *b = devBuffer(len);
 	if (!b) { *rc = kIOReturnNoMemory; return nullptr; }
 	if ((*rc = b->prepare()) != kIOReturnSuccess) { b->release(); return nullptr; }
-	if ((*rc = fromUser(task, addr, b->getBytesNoCopy(), len)) != kIOReturnSuccess) {
+	if ((*rc = vgFromUser(task, addr, b->getBytesNoCopy(), len)) != kIOReturnSuccess) {
 		b->complete();
 		b->release();
 		return nullptr;
@@ -2086,18 +2073,18 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		return kIOReturnNoResources;
 	}
 	if (rc) return rc;
-	if (small) rc = fromUser(task, x->cmd, inlineCmd, x->cmd_size);
+	if (small) rc = vgFromUser(task, x->cmd, inlineCmd, x->cmd_size);
 	else cmd = cmdFromUser(task, x->cmd, x->cmd_size, &rc);
 	if (rc) return rc;
 	if (x->num_bos) {
 		bos = IONew(uint32_t, x->num_bos);
 		if (!bos) { rc = kIOReturnNoMemory; goto out; }
-		if ((rc = fromUser(task, x->bos, bos, (uint64_t)x->num_bos * 4))) goto out;
+		if ((rc = vgFromUser(task, x->bos, bos, (uint64_t)x->num_bos * 4))) goto out;
 	}
 	if (x->num_out_syncs) {
 		pts = IONew(anvgpu_sync_point, x->num_out_syncs);
 		if (!pts) { rc = kIOReturnNoMemory; goto out; }
-		if ((rc = fromUser(task, x->out_syncs, pts, (uint64_t)x->num_out_syncs * sizeof *pts))) goto out;
+		if ((rc = vgFromUser(task, x->out_syncs, pts, (uint64_t)x->num_out_syncs * sizeof *pts))) goto out;
 	}
 	f = IONew(VFence, 1);
 	if (!f) { rc = kIOReturnNoMemory; goto out; }
