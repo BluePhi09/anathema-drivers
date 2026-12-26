@@ -117,7 +117,7 @@ static void failing(Fault f, const char *name) {
 	uint64_t l = logged; stuckIrq = odd; breakIt(f); use(odd ? 300000 : 60000, odd); costs((n + " in use").c_str()); quietLog((n + " in use").c_str(), l, odd ? 400 : 12);
 	powerCycle(); again((n + " in use").c_str()); costs((n + " in use, back").c_str());
 	// asleep: gone, slow or odd when it wakes
-	upDown(false); drv->setPowerState(0, drv); breakIt(f); l = logged; timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); use(5000, odd); costs((n + " after waking").c_str());
+	upDown(false); drv->setPowerState(0, drv); breakIt(f); l = logged; touched = 0; timed("setPowerState", [] { drv->setPowerState(1, drv); }); check(!touched, "waking leaves the registers alone: stop() may run beside it (%u)", (unsigned)touched); upDown(true); use(5000, odd); costs((n + " after waking").c_str());
 	powerCycle(); again((n + " after waking").c_str());
 	// down and up while it is gone
 	breakIt(f); use(1000, odd); for (int i = 0; i < 3; i++) { upDown(false); upDown(true); use(500, odd); } upDown(false); costs((n + ", down and up").c_str()); powerCycle(); upDown(true); check(works(), "%s, down and up: works afterwards", name);

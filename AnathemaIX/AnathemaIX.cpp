@@ -1264,8 +1264,7 @@ IOReturn AnathemaIX::setPowerState(unsigned long state, IOService *) {
     anaPCIBackForget(&back);
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        lost = true;
-        if (anaBegin(&card, 3000)) wakeChip();   /* not there yet: hwInit does it */
+        lost = true;   /* hwInit wakes the chip: here stop() may run beside us, when the card is pulled out */
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
