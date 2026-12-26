@@ -3487,7 +3487,9 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 			 */
 			ath10k_htt_rx_h_ppdu(ar, &amsdu, status, vdev_id);
 			ath10k_htt_rx_h_filter(ar, &amsdu, status, NULL);
-			ath10k_htt_rx_h_mpdu(ar, &amsdu, status, false, NULL,
+			/* ANX: true, so the packet number and the protected bit stay: the station checks both, and drops a
+			 * frame without them on a network with keys */
+			ath10k_htt_rx_h_mpdu(ar, &amsdu, status, true, NULL,
 					     NULL, peer_id, frag);
 			ath10k_htt_rx_h_enqueue(ar, &amsdu, status);
 			break;
