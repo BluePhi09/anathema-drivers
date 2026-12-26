@@ -89,7 +89,7 @@ int a9k_hal_attach(struct a9k_hal **out, void *os, uint16_t device, struct a9k_i
 		h->ah->ah_resetKeyCacheEntry(h->ah, (uint16_t)i);
 	for (int i = 0; i < A9K_QUEUES; i++)
 		h->queue_of[i] = -1;
-	if (ath_hal_init_channels(h->ah, h->chan, CHANNELS_MAX, &h->nchan, HAL_MODE_ALL, CTRY_DEFAULT, 0, AH_TRUE) != HAL_OK || h->nchan <= 0) {
+	if (ath_hal_init_channels(h->ah, h->chan, CHANNELS_MAX, &h->nchan, HAL_MODE_ALL, CTRY_DEFAULT, SKU_NONE, AH_TRUE) != HAL_OK || h->nchan <= 0) {
 		a9k_hal_detach(h);
 		return -1002;
 	}

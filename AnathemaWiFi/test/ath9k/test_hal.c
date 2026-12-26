@@ -17,7 +17,7 @@ uint32_t a9k_os_read32(void *os, unsigned off)
 {
 	(void)os;
 	total++;
-	if (off >= 0x10000 || off & 3) { outside++; return 0xffffffff; }
+	if (off >= 0x10000 || off & 3) { if (!outside++) printf("read outside: %x\n", off); return 0xffffffff; }
 	reads[off / 4]++;
 	switch (off) {
 	case 0x4020: return srev;
@@ -28,7 +28,7 @@ uint32_t a9k_os_read32(void *os, unsigned off)
 	}
 	return reg[off / 4];
 }
-void a9k_os_write32(void *os, unsigned off, uint32_t v) { (void)os; if (off >= 0x10000 || off & 3) outside++; else reg[off / 4] = v; }
+void a9k_os_write32(void *os, unsigned off, uint32_t v) { (void)os; if (off >= 0x10000 || off & 3) { if (!outside++) printf("write outside: %x\n", off); } else reg[off / 4] = v; }
 void *a9k_os_zalloc(size_t n) { return calloc(1, n); }
 void a9k_os_free(void *p) { free(p); }
 void a9k_os_vlog(const char *w, const char *f, va_list ap) { if (!quiet) { printf("hal: %s", w ? w : ""); vprintf(f, ap); } }
