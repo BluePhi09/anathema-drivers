@@ -1270,6 +1270,8 @@ azalia_mixer_init(codec_t *this)
 		mixer_devinfo_t *d;
 		err = azalia_mixer_ensure_capacity(this,
 		    this->nmixers + 3);
+		if (err)
+			return err;
 
 		/* volume */
 		m = &this->mixers[this->nmixers];
@@ -1323,6 +1325,8 @@ azalia_mixer_init(codec_t *this)
 		mixer_devinfo_t *d;
 		err = azalia_mixer_ensure_capacity(this,
 		    this->nmixers + 3);
+		if (err)
+			return err;
 
 		/* volume */
 		m = &this->mixers[this->nmixers];
@@ -1770,7 +1774,8 @@ azalia_mixer_get(const codec_t *this, nid_t nid, int target,
 		if (err)
 			return err;
 		result = CORB_CSC_INDEX(result);
-		if (!azalia_widget_enabled(this,
+		if (result >= this->w[nid].nconnections ||
+		    !azalia_widget_enabled(this,
 		    this->w[nid].connections[result]))
 			mc->un.ord = -1;
 		else

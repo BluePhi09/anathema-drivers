@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
 #include "anacpi.h"
 
 extern "C" void kprintf(const char *, ...);
@@ -102,6 +103,7 @@ bool AnathemaIOAPIC::addChip(uint64_t pa, UInt32 gsiBase) {
 bool AnathemaIOAPIC::setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId) {
     destination = lapicId;
     if (!count || !(lock = IOSimpleLockAlloc())) return false;
+    again = thread_call_allocate(reopen, this);
     vectors = IONew(IOInterruptVector, count);
     if (!vectors) return false;
     bzero(vectors, count * sizeof(IOInterruptVector));
@@ -124,7 +126,7 @@ void AnathemaIOAPIC::route(UInt32 gsi, bool masked) {
         uint32_t low = (kAnIOAPICBase + gsi);
         if (flags[gsi] & 2) low |= 1u << 13;
         if (flags[gsi] & 1) low |= 1u << 15;
-        if (masked) low |= 1u << 16;
+        if (masked || hushed[gsi]) low |= 1u << 16;
         apicWrite(c, 0x11 + 2 * pin, destination << 24);
         apicWrite(c, 0x10 + 2 * pin, low);
         return;
@@ -192,7 +194,7 @@ IOReturn AnathemaIOAPIC::enableInterrupt(IOService *nub, int source) {
     IOInterruptVectorNumber gsi = AnInterruptSources::vector(nub, source);
     IOInterruptVector *vector = &vectors[gsi];
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
-    bool again = missed[gsi];
+    bool lost = missed[gsi];
     missed[gsi] = false;
     if (vector->interruptDisabledSoft) {
         vector->interruptDisabledSoft = 0;
@@ -202,7 +204,7 @@ IOReturn AnathemaIOAPIC::enableInterrupt(IOService *nub, int source) {
         }
     }
     IOSimpleLockUnlockEnableInterrupt(lock, s);
-    if (again) causeVector(gsi, vector);
+    if (lost) causeVector(gsi, vector);
     return kIOReturnSuccess;
 }
 // The same here: the mark has to be out before IOInterruptController's looks for a handler at work.
@@ -212,10 +214,37 @@ IOReturn AnathemaIOAPIC::disableInterrupt(IOService *nub, int source) {
     return IOInterruptController::disableInterrupt(nub, source);
 }
 
+// at interrupt level
+void AnathemaIOAPIC::hush(UInt32 gsi, uint32_t ms) {
+    if (!again) return;
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    hushed[gsi] = true;
+    route(gsi, !open[gsi]);
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(again, deadline);
+}
+void AnathemaIOAPIC::reopen(thread_call_param_t p, thread_call_param_t) {
+    AnathemaIOAPIC *me = (AnathemaIOAPIC *)p;
+    for (UInt32 gsi = 0; gsi < me->count; gsi++) {
+        if (!me->hushed[gsi]) continue;
+        if (!me->told[gsi]) {
+            me->told[gsi] = true;
+            IOLog("AnathemaACPI: interrupt %u does not go away, its device may be dead: pauses from now on\n", (unsigned)gsi);
+        }
+        IOInterruptState s = IOSimpleLockLockDisableInterrupt(me->lock);
+        me->hushed[gsi] = false;
+        me->route(gsi, !me->open[gsi]);
+        IOSimpleLockUnlockEnableInterrupt(me->lock, s);
+    }
+}
+
 IOReturn AnathemaIOAPIC::handleInterrupt(void *, IOService *, int source) {
     int gsi = source - kAnIOAPICBase;
     if (gsi < 0 || (UInt32)gsi >= count) return kIOReturnSuccess;
     IOInterruptVector *vector = &vectors[gsi];
+    if (flags[gsi] & 1) if (uint32_t ms = anStorm(&storms[gsi], mach_absolute_time())) hush(gsi, ms);
     vector->interruptActive = 1;
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
     // unregisterInterrupt takes the soft mark away before the handler, but masks the pin first, as a second client's
@@ -240,5 +269,6 @@ IOReturn AnathemaIOAPIC::handleInterrupt(void *, IOService *, int source) {
         }
     }
     vector->interruptActive = 0;
+    if (flags[gsi] & 1) storms[gsi].last = mach_absolute_time();
     return kIOReturnSuccess;
 }

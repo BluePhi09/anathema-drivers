@@ -12,6 +12,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pci/IOPCIBridge.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
 #include <mach/machine.h>
+#include <kern/thread_call.h>
+#include "storm.h"
 
 void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
@@ -32,6 +34,7 @@ void     anacpiFindS3Block(void);
 bool     anacpiHasS3Block(void);       // without one there is no sleep
 uint64_t anacpiFirmwareMemory(uint64_t pa, uint64_t len);
 uint64_t anacpiWakeVector(void);
+bool anacpiNeverSlept(void);
 void     anacpiEnterLow(uint32_t pm1a, uint32_t pm1b);
 
 // ---- classes the SDK headers do not declare ----
@@ -171,6 +174,12 @@ public:
     IOSimpleLock *lock;
     volatile bool open[kAnIOAPICMaxGSI];    // the pin is not masked
     bool missed[kAnIOAPICMaxGSI];           // an edge came while its client had it disabled; with the lock held
+    AnStorm storms[kAnIOAPICMaxGSI];
+    volatile bool hushed[kAnIOAPICMaxGSI];  // masked for a while, whatever `open` says: storm.h
+    bool told[kAnIOAPICMaxGSI];
+    thread_call_t again;                    // ends the pauses
+    void hush(UInt32 gsi, uint32_t ms);
+    static void reopen(thread_call_param_t me, thread_call_param_t);
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
     void route(UInt32 gsi, bool masked);        // with the lock held
@@ -211,6 +220,7 @@ public:
     static void prepareEvents(void *handle, IOACPIPlatformDevice *nub);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual bool terminate(IOOptionBits) APPLE_KEXT_OVERRIDE { return false; }     // kextunload: every device hangs on this
     virtual bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual const char *deleteList(void) APPLE_KEXT_OVERRIDE;
     virtual const char *excludeList(void) APPLE_KEXT_OVERRIDE;

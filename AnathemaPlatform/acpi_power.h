@@ -8,6 +8,7 @@
 struct BatteryInfo {
     uint32_t design_mah, full_mah, voltage_mv, cycles;
     int power_unit_mw;      /* the firmware counts in mW and mWh instead of mA and mAh */
+    int guessed;            /* full_mah is the design capacity: the firmware's own number was missing or impossible */
 };
 
 struct BatteryState {
@@ -15,6 +16,7 @@ struct BatteryState {
     int32_t amperage_ma;    /* negative while discharging */
     int32_t minutes;        /* to empty or to full; -1 unknown */
     int charging, discharging, critical, full;
+    int voltage_known;      /* voltage_mv was read, not taken from the design */
 };
 
 /* mWh (or mW) to mAh (or mA) at the design voltage */
@@ -32,7 +34,9 @@ static inline int battery_info(const uint64_t *n, size_t count, int extended, Ba
     i->voltage_mv = n[base + 4] >= ACPI_UNKNOWN ? 11400 : (uint32_t)n[base + 4];
     i->design_mah = to_ma(n[base + 1], i);
     i->full_mah = to_ma(n[base + 2], i);
-    if (!i->full_mah) i->full_mah = i->design_mah;
+    /* 0xFFFF out of a 16-bit field would make a half full battery an empty one; a new battery may well beat its design */
+    i->guessed = i->design_mah && (!i->full_mah || (uint64_t)i->full_mah * 2 > (uint64_t)i->design_mah * 3);
+    if (i->guessed) i->full_mah = i->design_mah;
     i->cycles = extended && count > 8 && n[8] < ACPI_UNKNOWN ? (uint32_t)n[8] : 0;
     return i->full_mah != 0;
 }
@@ -43,16 +47,19 @@ static inline int battery_state(const uint64_t *n, size_t count, const BatteryIn
     s->discharging = (n[0] & 1) != 0;
     s->charging = !s->discharging && (n[0] & 2) != 0;
     s->critical = (n[0] & 4) != 0;
+    s->voltage_known = n[3] < ACPI_UNKNOWN;
     s->voltage_mv = n[3] >= ACPI_UNKNOWN ? i->voltage_mv : (uint32_t)n[3];
     uint32_t rate = to_ma(n[1], i);
+    if (rate > 1000000) rate = 0;                                /* no battery gives 1000 A: nonsense, so unknown */
     s->amperage_ma = s->discharging ? -(int32_t)rate : (int32_t)rate;
     s->current_mah = to_ma(n[2], i);
     if (s->current_mah > i->full_mah) s->current_mah = i->full_mah;
     s->percent = (uint32_t)(((uint64_t)s->current_mah * 100 + i->full_mah / 2) / i->full_mah);
     s->full = online && !s->charging && !s->discharging && s->percent >= 99;
-    s->minutes = -1;
-    if (rate && s->discharging) s->minutes = (int32_t)((uint64_t)s->current_mah * 60 / rate);
-    if (rate && s->charging) s->minutes = (int32_t)((uint64_t)(i->full_mah - s->current_mah) * 60 / rate);
+    uint64_t minutes = 0xffff;                                   /* macOS's own unknown; so is a longer time, from a rate next to nothing */
+    if (rate && s->discharging) minutes = (uint64_t)s->current_mah * 60 / rate;
+    if (rate && s->charging) minutes = (uint64_t)(i->full_mah - s->current_mah) * 60 / rate;
+    s->minutes = minutes < 0xffff ? (int32_t)minutes : -1;
     return 1;
 }
 

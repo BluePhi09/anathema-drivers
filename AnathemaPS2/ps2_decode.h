@@ -70,6 +70,14 @@ static inline int ps2_key_byte(PS2Keyboard *k, uint8_t b) {
     if (b == 0xe0) { k->prefix = 1; return PS2_NOTHING; }
     int e0 = k->prefix;
     k->prefix = 0;
+    /* A keyboard that has just got power says 0xaa. It is also the left shift going up, but one that was down: what the old
+     * keyboard held goes up */
+    if (b == 0xaa && !e0 && !(k->modifiers & 2)) {
+        uint8_t held = k->modifiers;
+        for (uint8_t &key : k->keys) { held |= key; key = 0; }
+        k->modifiers = 0;
+        return held ? PS2_KEYS : PS2_NOTHING;
+    }
     uint8_t code = b & 0x7f;
     int down = !(b & 0x80);
     if (e0) {
@@ -125,6 +133,10 @@ struct PS2Mouse {
     uint8_t sideButtons;
     int size() const { return id == PS2_BASIC ? 3 : 4; }
 };
+
+/* A mouse that has just got power says "test passed, id 0" and is silent until it is switched on: looked at before the byte
+ * is fed. As a packet it would be a movement too far to count, straight up, with the right button */
+static inline int ps2_mouse_plugged(const PS2Mouse *m, uint8_t b) { return m->have == 1 && m->packet[0] == 0xaa && b == 0; }
 
 /* feeds one byte from the mouse; 1 when report[4] = buttons, x, y, wheel is ready */
 static inline int ps2_mouse_byte(PS2Mouse *m, uint8_t b, uint8_t report[4]) {

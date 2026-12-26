@@ -41,6 +41,10 @@
  *   client, and there the driver leaves pins and interrupt alone.
  * - A pin whose handler is masked is left alone in the interrupt routine
  *   instead of being called.
+ * - It stays: clients hold pins, and IOKit has no way to take an interrupt
+ *   controller back. An unload is refused.
+ * - A register that reads as all ones is a chip that does not answer: no
+ *   client is called for it, and it is not written back after a sleep.
  * - Read and write of pins (acpi_gpio read_pin, write_pin) are not ported:
  *   nothing here uses them yet.
  */
@@ -67,6 +71,7 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	 * level, no call out with it held
 	 */
 	IOSimpleLock *sc_lock;
+	IOLock *sc_first;		/* two clients may be the first one */
 	const OSSymbol *sc_name;
 	int sc_npins;
 	bool sc_asleep;
@@ -155,6 +160,8 @@ class AnathemaAMDGPIO : public IOInterruptController {
 
 public:
 	bool start(IOService *provider) override;
+	bool terminate(IOOptionBits) override { return false; }
+	void free(void) override;
 	IOReturn setPowerState(unsigned long state, IOService *) override;
 	bool
 	serializeProperties(OSSerialize *s) const override
@@ -219,14 +226,22 @@ AnathemaAMDGPIO::start(IOService *provider)
 		    provider->getName());
 		return false;
 	}
+	if (sc_map->getLength() < AMDGPIO_IRQ_STS + 8) {
+		IOLog("AnathemaAMDGPIO: %s: only 0x%llx bytes of registers\n",
+		    provider->getName(),
+		    (unsigned long long)sc_map->getLength());
+		return false;
+	}
 	sc_base = (volatile uint8_t *)sc_map->getVirtualAddress();
 	sc_regs = { read4_cb, write4_cb, this };
 
 	sc_lock = IOSimpleLockAlloc();
 	vectors = IONew(IOInterruptVector, sc_npins);
-	if (!sc_lock || !vectors)
+	if (vectors)
+		bzero(vectors, sc_npins * sizeof(IOInterruptVector));
+	sc_first = IOLockAlloc();
+	if (!sc_lock || !vectors || !sc_first)
 		return false;
-	bzero(vectors, sc_npins * sizeof(IOInterruptVector));
 	for (int i = 0; i < sc_npins; i++)
 		if (!(vectors[i].interruptLock = IOLockAlloc()))
 			return false;
@@ -261,6 +276,26 @@ AnathemaAMDGPIO::start(IOService *provider)
 	return true;
 }
 
+/* after a start that failed; one that worked is for ever */
+void
+AnathemaAMDGPIO::free(void)
+{
+	if (vectors) {
+		for (int i = 0; i < sc_npins; i++)
+			if (vectors[i].interruptLock)
+				IOLockFree(vectors[i].interruptLock);
+		IODelete(vectors, IOInterruptVector, sc_npins);
+		vectors = nullptr;
+	}
+	if (sc_first)
+		IOLockFree(sc_first);
+	if (sc_lock)
+		IOSimpleLockFree(sc_lock);
+	OSSafeReleaseNULL(sc_name);
+	OSSafeReleaseNULL(sc_map);
+	IOInterruptController::free();
+}
+
 /* amdgpio_activate: DVACT_SUSPEND and DVACT_RESUME */
 IOReturn
 AnathemaAMDGPIO::setPowerState(unsigned long state, IOService *)
@@ -293,6 +328,8 @@ AnathemaAMDGPIO::amdgpio_restore()
 	for (pin = 0; pin < sc_npins; pin++) {
 		if (pin == AMDGPIO_NO_PIN || !vectors[pin].interruptRegistered)
 			continue;
+		if (sc_pin_cfg[pin] == 0xffffffff)
+			continue;	/* it did not answer at the save */
 		/*
 		 * the client may have enabled its pin since the save, or be
 		 * awake before us: the mask is what the notes say now
@@ -315,16 +352,21 @@ AnathemaAMDGPIO::registerInterrupt(IOService *nub, int source, void *target,
 
 	if (pin < 0)
 		return kIOReturnBadArgument;
+	IOLockLock(sc_first);
+	IOReturn e = kIOReturnSuccess;
 	if (!sc_established) {
-		IOReturn e = getProvider()->registerInterrupt(0, this,
+		e = getProvider()->registerInterrupt(0, this,
 		    getInterruptHandlerAddress(), nullptr);
-		if (e != kIOReturnSuccess) {
-			IOLog("AnathemaAMDGPIO: %s: can't establish interrupt: "
-			    "0x%x\n", getProvider()->getName(), e);
-			return e;
+		if (e == kIOReturnSuccess) {
+			sc_established = true;
+			getProvider()->enableInterrupt(0);
 		}
-		sc_established = true;
-		getProvider()->enableInterrupt(0);
+	}
+	IOLockUnlock(sc_first);
+	if (e != kIOReturnSuccess) {
+		IOLog("AnathemaAMDGPIO: %s: can't establish interrupt: "
+		    "0x%x\n", getProvider()->getName(), e);
+		return e;
 	}
 	sc_flags[pin] = flags;
 	IOReturn r = IOInterruptController::registerInterrupt(nub, source,
@@ -446,6 +488,10 @@ AnathemaAMDGPIO::pin_wanted(int pin)
 	IOInterruptVector *vector = &vectors[pin];
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
 	uint32_t reg = read4(pin * 4);
+	if (reg == 0xffffffff) {	/* no answer: a missed edge stays noted */
+		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+		return false;
+	}
 	bool open = reg & AMDGPIO_CONF_INT_MASK;
 	bool wanted = open && !vector->interruptDisabledSoft;
 
@@ -502,7 +548,7 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 	int rc = 0;
 
 	reg = read4(pin * 4);
-	if (!(reg & AMDGPIO_CONF_INT_STS))
+	if (!(reg & AMDGPIO_CONF_INT_STS) || reg == 0xffffffff)
 		return 0;
 
 	sc_pin_count[pin]++;

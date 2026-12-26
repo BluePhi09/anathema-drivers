@@ -30,6 +30,17 @@ int main() {
     assert(!battery_state(invalid, 4, &i, 0, &s));
     const uint64_t partial[] = {1, ~0ull, 22800, ~0ull};
     assert(battery_state(partial, 4, &i, 0, &s) && !s.amperage_ma && s.minutes == -1 && s.voltage_mv == 11400);
+    // numbers no battery has, in every place, each next to sane ones: shown is only what can be
+    const uint64_t weird[] = {0, 1, 2, 5000, 11400, 0xffff, 0x7fffffff, 0x80000000, 0xfffffffe, ~0ull};
+    for (uint32_t k = 0; k < 1000000; k++) {
+        uint64_t o[9], m[4];
+        for (int j = 0, q = k; j < 6; j++, q /= 10) (j < 3 ? o[(const int[]){0, 2, 4}[j]] : m[j - 3]) = weird[q % 10];
+        o[1] = k % 7 ? 5000 : o[2]; o[3] = 1; m[3] = 11400;
+        BatteryInfo w = {}; BatteryState t = {};
+        if (!battery_info(o, 5, 0, &w) || !battery_state(m, 4, &w, k & 1, &t)) continue;
+        assert(t.percent <= 100 && t.current_mah <= w.full_mah && t.minutes >= -1 && t.minutes < 0xffff);
+        assert(t.discharging ? t.amperage_ma <= 0 : t.amperage_ma >= 0);
+    }
     uint64_t lcd[52] = {90, 60};
     for (unsigned j = 2; j < 52; ++j) lcd[j] = (j - 1) * 2;
     assert(initial_brightness(lcd, 52, true, 98) == 88);

@@ -3,6 +3,7 @@
 //   ioapic_test orders    every order of the steps of two or three CPUs, within a few switches. A store may stay in its
 //                         CPU's store buffer, as on x86, until something there empties it
 //   ioapic_test threads   the same code on real threads, for some seconds
+//   ioapic_test storm     a line that stays up is braked, a burst of edges is not
 // The part of IOInterruptController it stands on is written here in our own words, with the same steps in the same order;
 // ioapic.sh takes Apple's published functions instead if XNU names a copy of that source.
 // AMD: the same scenes with AnathemaAMDGPIO's real code and a pin's register of its own (../../AnathemaAMDGPIO/irq_test.sh).
@@ -271,6 +272,17 @@ IOReturn IOInterruptController::unregisterInterrupt(IOService *nub, int source) 
 #endif
 
 [[maybe_unused]] static void sendInterrupt(uint32_t, uint32_t vector) { if (vector == kAnIOAPICBase + 4u) gPlatform.send(); }     // client 0's
+// what the pauses need: a clock that stands until told, and one call
+static uint64_t gNow; static bool gAgain; static uint32_t gPause;
+typedef void *thread_call_param_t;
+struct ThreadCall; typedef ThreadCall *thread_call_t;
+enum { kMillisecondScale = 1000000 };
+[[maybe_unused]] static uint64_t mach_absolute_time() { return gNow; }
+[[maybe_unused]] static void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { gPause = n; *out = gNow + (uint64_t)n * scale; }
+[[maybe_unused]] static void thread_call_enter_delayed(thread_call_t, uint64_t) { gAgain = true; }
+[[maybe_unused]] static int gLines;
+#define IOLog(...) ((void)gLines++)
+
 #include "ioapic.inc"           // the code under test
 
 // ---------------------------------------------------------------- the clients
@@ -507,6 +519,76 @@ static int orders() {
     return bad;
 }
 
+// ---------------------------------------------------------------- storm: a line that stays up
+
+#ifndef AMD
+static int stuck(long most, uint64_t apart = 1000) {     // interrupts until the pin is masked
+    long n = 0;
+    while (!masked(client[0].data.n) && n < most) { gNow += apart; h0(); n++; }
+    return (int)n;
+}
+static int storm() {
+    int bad = 0;
+    auto ok = [&](bool yes, const char *what) { printf("%-80s %s\n", what, yes ? "ok" : "FAILED"); bad += !yes; };
+    fresh(); gNow = 1000000000000;
+    level(0, true); reg(client[0]); enable(client[0]);
+    pic->again = (thread_call_t)1;
+    int first = stuck(100000), gsi = client[0].data.n;
+    ok(masked(gsi) && gAgain, "a level interrupt that comes back at once for ever is given a pause");
+    disable(client[0]); enable(client[0]);
+    ok(masked(gsi), "which its driver does not end");
+    uint32_t longest = 0; int most = 0;
+    for (int i = 0; i < 10 && gAgain; i++) {
+        gAgain = false; gNow += gPause * 1000000ull;
+        AnathemaIOAPIC::reopen(pic, nullptr);
+        if (masked(gsi)) most = 1 << 30;
+        int n = stuck(100000); if (n > most) most = n;
+        if (gPause > longest) longest = gPause;
+    }
+    ok(first <= 20001 && most <= 1002, "after it the line is tried again, and off again sooner");
+    ok(longest == 100, "for a tenth of a second at most, others may be on that line");
+    ok(gLines == 1, "one line in the log");
+    if (!masked(gsi)) stuck(100000);
+    disable(client[0]); pic->vectors[gsi].interruptDisabledHard = 1; pic->lockedRoute(gsi, true); pic->reopen(pic, nullptr);
+    ok(masked(gsi), "a pin that is closed meanwhile stays closed");
+    fresh(); memset(pic->storms, 0, sizeof(pic->storms)); level(0, true); reg(client[0]); enable(client[0]);
+    ok(stuck(300000, 25000) == 300000, "a busy device, 40000 a second, is left alone");
+    long burst = 0; for (int i = 0; i < 300 && !masked(gsi); i++) { stuck(900); gNow += 100000; burst++; }
+    ok(burst == 300, "and so is one that comes in bursts");
+    fresh(); level(0, false); reg(client[0]); enable(client[0]);
+    ok(stuck(100000) == 100000, "an edge is not taken away: it would not come again");
+    // The brake beside the edges that are sent again. Client 0: a touchpad's pin. Client 1: the line of a device that died.
+    auto quiet = [&] { fresh(); memset(pic->storms, 0, sizeof(pic->storms)); memset((void *)pic->hushed, 0, sizeof(pic->hushed)); gAgain = false; };
+    auto dead = [&](long most) { long n = 0; while (!masked(client[1].data.n) && n < most) { gNow += 1000; interrupt(1); n++; } return n; };
+    quiet(); level(0, false); level(1, true); reg(client[0]); enable(client[0]); come1();
+    long lost = 0;
+    for (int i = 0; i < 100000; i++) {      // each comes while the pin is disabled, and at once, as in a guest that gets no turn
+        int had = client[0].calls;
+        gNow += 1000; disable(client[0]); h0(); enable(client[0]); again();
+        lost += client[0].calls != had + 1 || masked(gsi);
+    }
+    ok(!lost && !gAgain, "100000 edges at once, each sent again: all are heard and nothing is braked");
+    ok(dead(100000) <= 20001 && masked(client[1].data.n) && !masked(gsi), "the dead line beside it is braked, the touchpad's is not");
+    int had = client[0].calls;
+    disable(client[0]); h0(); enable(client[0]); again();
+    ok(client[0].calls == had + 1 && masked(client[1].data.n), "an edge is sent again in the other line's pause too, and does not end it");
+    pic->reopen(pic, nullptr);
+    ok(dead(100000) <= 1001 && masked(client[1].data.n), "the dead line is braked again after it");
+    // A touchpad behind a GPIO controller, whose own line is a level one: its edges, and what the controller sends itself
+    quiet(); level(0, true); reg(client[0]); enable(client[0]);
+    long rounds = 0;
+    for (; rounds < 3000 && !gAgain; rounds++) {    // 300 reports held up and then at once, one more sent for each
+        for (int i = 0; i < 300; i++) { gNow += 1000; h0(); gNow += 1000; pic->causeVector(gsi, nullptr); again(); }
+        gNow += 300000;
+    }
+    ok(rounds == 3000 && client[0].calls == 3000 * 600, "a GPIO controller's level line: 900000 reports in clumps of 300 are not braked");
+    ok(stuck(100000) <= 20001 && masked(gsi) && gAgain, "and the same line is when it stays up");
+    had = client[0].calls; pic->causeVector(gsi, nullptr); again();
+    ok(client[0].calls == had + 1, "in its pause the controller still gets what it sends itself");
+    return bad;
+}
+#endif
+
 // ---------------------------------------------------------------- threads: one takes the interrupts, the others are drivers
 
 static int threads(int seconds, int drivers) {
@@ -608,6 +690,9 @@ static int edges() {
 
 int main(int argc, char **argv) {
     std::string how = argc > 1 ? argv[1] : "orders";
+#ifndef AMD
+    if (how == "storm") { int bad = storm(); printf("%s storm: %s\n", OF, bad ? "FAILED" : "ok"); return bad != 0; }
+#endif
     int bad = how == "threads" ? threads(argc > 2 ? atoi(argv[2]) : 3, 1) + threads(argc > 2 ? atoi(argv[2]) : 3, 2) : orders();
 #ifdef AMD
     if (how == "orders") bad += edges();
