@@ -95,6 +95,9 @@ public:
     uint32_t due;                   // the next read by the clock
     uint32_t reports, empty, bad;   // handed on, "nothing to report", failed or senseless
     char wired[112];                // its interrupt in words
+    mutable bool mouse;             // and its reports begin with this id, 0: with none
+    mutable uint8_t mouseID;
+    uint64_t answered;              // when it last did, in absolute time
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
@@ -106,6 +109,7 @@ public:
         }
         size_t n = hid_mouse_only((uint8_t *)d->getBytesNoCopy(), hid.report_desc_length);
         if (n != hid.report_desc_length) d->setLength(n);
+        mouse = hid_is_mouse((const uint8_t *)d->getBytesNoCopy(), n, &mouseID);
         *descriptor = d;
         return kIOReturnSuccess;
     }
@@ -120,9 +124,25 @@ public:
         uint8_t w[4] = {(uint8_t)hid.command_register, (uint8_t)(hid.command_register >> 8), value, opcode};
         transfer(controller, address, w, 4, nullptr, 0);
     }
+    void hand(const uint8_t *p, size_t n) {
+        if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(p, n, kIODirectionOut)) {
+            handleReport(d, kIOHIDReportTypeInput, 0);
+            d->release();
+        }
+    }
+    /* It was reset, or does not answer: a button it held is never said to go up */
+    void letGo() {
+        uint8_t *p = repeat.last, held = 0;
+        const int n = repeat.size, from = mouseID ? 1 : 0;
+        if (!mouse || n <= from || (mouseID && p[0] != mouseID)) return;
+        for (int i = from; i < n; i++) { held |= p[i]; p[i] = 0; }
+        repeat.size = 0;
+        if (held) hand(p, (size_t)n);
+    }
     void startUp() {
         command(0, 0x08);           // set power: on
         command(0, 0x01);           // reset
+        letGo();
         repeat_reset(&repeat);
         IOSleep(100);
         uint8_t ack[2];
@@ -139,13 +159,14 @@ public:
         *told = pause_read(&pause, n >= 0 ? kBusAnswers : stuck ? kBusStuck : ok ? kBusNonsense : kBusRefuses);
         clock_get_uptime(&lastRead);
         if (!n) empty++; else if (n < 0) bad++;
+        if (n >= 0) answered = lastRead;
+        absolutetime_to_nanoseconds(lastRead - answered, &now);
+        // not at the first refusals: a pad that dozes refuses too, and a drag must not end there
+        if (n < 0 && pause.run >= kPauseTries && now > 1000000000ull) letGo();
         int what = input_read(&repeat, polled || paused ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
         if (what & kInputPass) {
             reports++;
-            if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
-                handleReport(d, kIOHIDReportTypeInput, 0);
-                d->release();
-            }
+            hand(buffer + 2, (size_t)n);
         }
         return what & kInputGiveUp;
     }
@@ -170,6 +191,10 @@ class AnathemaI2CHID : public IOService {
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
     bool asleep;
+    bool waking;                    // the controller and its devices are to be set up again, by the next poll
+    bool gone;                      // no registers there
+    bool over;                      // it goes: see quiet
+    bool powered;                   // power management knows it
     uint32_t now, slept;            // the timer's own clock, in ms
     IOPCIDevice *pci;
     char stage[200];                // how far start came, for a report
@@ -484,7 +509,8 @@ class AnathemaI2CHID : public IOService {
 
     /* polled devices every 8 ms, the others now and then to watch their interrupts */
     void poll() {
-        if (asleep) return;         // setPowerState starts the timer again
+        if (asleep || over) return; // setPowerState starts the timer again
+        if (waking) wake();
         uint32_t next = kWatchMs;
         now += slept;
         for (int i = 0; i < count; i++) {
@@ -492,6 +518,7 @@ class AnathemaI2CHID : public IOService {
             if ((int32_t)(now - d->due) >= 0) {
                 int told, broken = d->poll(kInputClock, &told);
                 if (broken) giveUp(d, "its interrupt does not come");
+                if (gone || d->pause.run >= kPauseTries) lookAtController(d->pause.run);
                 if (d->paused && !d->pause.run) { d->paused = false; d->interrupt->enable(); }
                 tell(d, told);
                 d->due = now + d->next();
@@ -503,7 +530,7 @@ class AnathemaI2CHID : public IOService {
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
         AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
-        if (self->asleep) return;
+        if (self->asleep || self->over || self->waking) return;
         for (int i = 0; i < self->count; i++) {
             AnathemaI2CDevice *d = self->devices[i];
             if (d->interrupt != source || d->polled || d->paused) continue;
@@ -583,6 +610,58 @@ class AnathemaI2CHID : public IOService {
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
 
+    /* Nothing reads from here on. On the work loop: a read under way ends first, else it would switch the interrupt or the
+     * timer on again behind this */
+    void quiet() {
+        loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn {
+            AnathemaI2CHID *self = (AnathemaI2CHID *)me;
+            self->asleep = true;
+            for (int i = 0; i < self->count; i++)
+                if (!self->devices[i]->polled && self->devices[i]->interrupt) self->devices[i]->interrupt->disable();
+            self->timer->cancelTimeout();
+            return kIOReturnSuccess;
+        }, this);
+    }
+    /* No device answers without its controller: that lost its power, or came back late. It is switched on again after 4 s, 8 s,
+     * 16 s ..., and once it is there everything is set up as after a reset */
+    void lookAtController(uint32_t run) {
+        bool there = mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+        if (!there) {
+            gone = true;
+            if (run < 64 || (run & (run - 1))) return;
+            there = powerUp();
+        } else if (gone) {
+            powerUp();
+        }
+        if (!gone || !there) return;
+        gone = false;
+        for (int i = 0; i < count; i++) devices[i]->startUp();
+    }
+    bool powerUp() {
+        run(node, "_PS0");
+        if (pci) enablePCI();
+        leaveReset();
+        return mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+    }
+    void wake() {
+        const bool back = powerUp();
+        gone = !back;
+        for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
+        IOSleep(60);
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            d->startUp();
+            d->paused = false;              // a new start for one that did not answer
+            d->pause.run = d->pause.ms = 0;
+            d->due = now;
+            if (!d->polled) d->interrupt->enable();
+        }
+        waking = false;
+        slept = 0;
+        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n", back ? "back" : "NOT back", count,
+              count == 1 ? "" : "s");
+    }
+
 public:
     bool serializeProperties(OSSerialize *s) const override {      // the counts as they are now
         if (count) const_cast<AnathemaI2CHID *>(this)->report();
@@ -623,6 +702,7 @@ public:
             {kIOPMPowerStateVersion1, 0, 0, 0},
             {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
         };
+        powered = true;
         PMinit();
         provider->joinPMtree(this);
         registerPowerDriver(this, states, 2);
@@ -631,32 +711,52 @@ public:
         return true;
     }
 
-    /* a system sleep takes the power of the controller and of what is on its bus */
-    IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (asleep == (state == 0)) return IOPMAckImplied;
-        if (!state) {
-            asleep = true;
-            for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->disable();
-            timer->cancelTimeout();
-            return IOPMAckImplied;
-        }
-        run(node, "_PS0");
-        if (pci) enablePCI();
-        leaveReset();
-        for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
-        IOSleep(60);
+    /* Before the devices above are stopped, so that no report reaches one that is */
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        over = true;
+        if (timer) quiet();
+        return IOService::willTerminate(provider, options);
+    }
+    void stop(IOService *provider) override {
+        over = true;
+        if (timer) quiet();
+        if (powered) PMstop();
+        powered = false;
+        IOService::stop(provider);
+    }
+    // here and not in stop: a start that failed comes only here, and until now somebody may read the counts
+    void free() override {
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
-            d->startUp();
-            d->paused = false;              // a new start for one that did not answer
-            d->pause.run = d->pause.ms = 0;
-            d->due = now;
+            if (d->interrupt) loop->removeEventSource(d->interrupt);
+            OSSafeReleaseNULL(d->interrupt);
+            OSSafeReleaseNULL(d->node);
+            d->release();
         }
-        asleep = false;
-        for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->enable();
-        timer->setTimeoutMS(kPollMs);
-        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
-              mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
+        if (timer) {
+            timer->cancelTimeout();
+            loop->removeEventSource(timer);
+        }
+        OSSafeReleaseNULL(timer);
+        OSSafeReleaseNULL(loop);
+        OSSafeReleaseNULL(node);
+        OSSafeReleaseNULL(map);
+        if (c.lock) IOLockFree(c.lock);
+        IOService::free();
+    }
+
+    /* a system sleep takes the power of the controller and of what is on its bus */
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (over) return IOPMAckImplied;
+        if (!state) { quiet(); return IOPMAckImplied; }
+        loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn {
+            AnathemaI2CHID *self = (AnathemaI2CHID *)me;
+            if (self->over || !self->asleep) return kIOReturnSuccess;
+            self->asleep = false;
+            self->waking = true;            // not here: a bus that hangs would hold up the whole wake
+            self->timer->setTimeoutMS(1);
+            return kIOReturnSuccess;
+        }, this);
         return IOPMAckImplied;
     }
 };

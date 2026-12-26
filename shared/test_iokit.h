@@ -2,6 +2,7 @@
  * the hardware below (AnathemaPS2/test_driver.cpp, AnathemaI2CHID/test_driver.cpp). Objects and locks are counted, waiting
  * passes no time but is added up, timers fire when the test says so. */
 #pragma once
+#pragma clang diagnostic ignored "-Wunused-function"
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -131,6 +132,7 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 struct IOHIDDevice : IOService {
     bool stopped; unsigned got, late;       // reports; those that came after it was stopped
     virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;
+    bool start(IOService *) override { IOMemoryDescriptor *d = nullptr; if (newReportDescriptor(&d)) return false; d->release(); return true; }
     virtual OSString *newTransportString() const { return nullptr; } virtual OSString *newManufacturerString() const { return nullptr; }
     virtual OSString *newProductString() const { return nullptr; } virtual OSString *newSerialNumberString() const { return nullptr; }
     virtual OSNumber *newVendorIDNumber() const { return nullptr; } virtual OSNumber *newProductIDNumber() const { return nullptr; }

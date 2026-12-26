@@ -35,7 +35,8 @@ static inline void dw_w(DWBus *b, uint32_t r, uint32_t v) { b->write(b->ctx, r, 
 /* One wait for the bus. A transfer moves a byte every 25 to 90 us, so the first waits are short and `delay` spins; a bus
  * where nothing has moved for 2 ms is stuck more often than not, and spinning out its time limit would keep a processor
  * busy for 100 ms at every read. From DW_NAP_US on `delay` is to sleep. Returns the time waited so far. */
-enum { DW_SPIN_US = 25, DW_SPIN_FOR_US = 2000, DW_NAP_US = 1000, DW_ENABLE_LIMIT_US = 12500, DW_TRANSFER_LIMIT_US = 100000 };
+enum { DW_SPIN_US = 25, DW_SPIN_FOR_US = 2000, DW_NAP_US = 1000, DW_ENABLE_LIMIT_US = 12500, DW_TRANSFER_LIMIT_US = 100000,
+       DW_BYTE_LIMIT_US = 200 };      /* on top for each byte: a bus that crawls is as bad as one that stands still */
 static inline uint32_t dw_wait(DWBus *b, uint32_t waited) {
     uint32_t us = b->patient || waited >= DW_SPIN_FOR_US ? DW_NAP_US : DW_SPIN_US;
     b->delay(b->ctx, us);
@@ -79,7 +80,9 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
     b->stuck = false;
     if (!total) return 0;
     (void)dw_r(b, DW_CLR_INTR);
-    for (uint32_t waited = 0; waited < DW_TRANSFER_LIMIT_US;) {
+    const uint64_t most = DW_TRANSFER_LIMIT_US + (uint64_t)total * DW_BYTE_LIMIT_US;
+    uint64_t all = 0;
+    for (uint32_t waited = 0; waited < DW_TRANSFER_LIMIT_US && all < most;) {
         int moved = 0;
         while (sent < total && dw_r(b, DW_TXFLR) < tx_depth) {
             uint32_t cmd;
@@ -97,7 +100,9 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
         while (got < rn && dw_r(b, DW_RXFLR)) { r[got++] = (uint8_t)dw_r(b, DW_DATA_CMD); moved = 1; }
         if (dw_r(b, DW_TX_ABRT_SOURCE)) { (void)dw_r(b, DW_CLR_INTR); return 0; }    /* no acknowledge etc */
         if (sent == total && got == rn && !(dw_r(b, DW_STATUS) & 1)) return 1;
+        const uint32_t before = moved ? 0 : waited;
         waited = moved ? 0 : dw_wait(b, waited);
+        all += moved ? DW_SPIN_US : waited - before;
     }
     b->stuck = true;
     return 0;
@@ -280,6 +285,27 @@ static inline size_t hid_mouse_only(uint8_t *d, size_t n) {
         }
     }
     return out;
+}
+
+/* Whether it is a mouse (the first top level collection), and the report id its reports begin with, 0 for none. Of a mouse a
+ * report of zeros says "no button, no movement"; of anything else it could be a touch in the corner */
+static inline bool hid_is_mouse(const uint8_t *d, size_t n, uint8_t *id) {
+    unsigned page = 0, usage = 0, depth = 0;
+    bool mouse = false;
+    *id = 0;
+    for (size_t i = 0; i < n;) {
+        const uint8_t b = d[i];
+        const size_t size = b == 0xfe ? (i + 1 < n ? d[i + 1] + 2 : 0) : ((b & 3) == 3 ? 4 : (b & 3));
+        if (i + 1 + size > n) return false;
+        const unsigned v = size ? d[i + 1] : 0;
+        if ((b & 0xfc) == 0x04) page = v;
+        else if ((b & 0xfc) == 0x08) usage = v;
+        else if (b == 0x85) *id = (uint8_t)v;
+        else if ((b & 0xfc) == 0xa0 && !depth++) { if (!(mouse = page == 1 && usage == 2)) return false; }
+        else if ((b & 0xfc) == 0xc0 && depth && !--depth) return mouse;
+        i += 1 + size;
+    }
+    return false;
 }
 
 /* GpioInt flags, as the descriptor has them: bit 0 edge (else level), bits 2:1 active high, low, both */
