@@ -242,6 +242,20 @@ int main()
 		T(card_limit(0) >= 60, "fast again, but only %u frames at once", card_limit(0));
 		clean("a slow link");
 	}
+	{       /* more than the card may have at once, and then macOS sends nothing any more: the rest goes out all the same */
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		memset(&card_seen, 0, sizeof card_seen);
+		card_limit(16);
+		unsigned long before = offered;
+		load = true; offer(300); load = false; b->service();
+		before = offered - before;
+		uint64_t since = nowMs();
+		for (int i = 0; i < 5000 && card_seen.data < before; i++) IOSleep(1);
+		printf("%lu frames at once, then none: sent in %llu ms\n", card_seen.data, (unsigned long long)(nowMs() - since));
+		T(before > 100 && card_seen.data == before, "of %lu frames sent at once only %lu went out", before, card_seen.data);
+		clean("many frames at once, then none");
+	}
 	joined();
 	fill();                                                 /* up, but no key was ever set */
 	b->doDisconnect(3, false); IOSleep(1);
