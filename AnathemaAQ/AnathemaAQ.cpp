@@ -104,6 +104,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -671,7 +672,11 @@ int AnathemaAQ::fwDownloadDwords(uint32_t addr, uint32_t *p, uint32_t cnt) {
 	error = 0;
 	for (; cnt > 0 && error == 0; cnt--) {
 		/* execute mailbox interface */
-		AQ_WRITE_REG_BIT(SC, AQ_FW_MBOX_CMD_REG, AQ_FW_MBOX_CMD_EXECUTE, 1);
+		if (!anaSteady((volatile uint32_t *)(regs + AQ_FW_MBOX_CMD_REG), &v)) {
+			error = EIO;
+			break;
+		}
+		AQ_WRITE_REG(SC, AQ_FW_MBOX_CMD_REG, v | AQ_FW_MBOX_CMD_EXECUTE);
 		if (features & FEATURES_AQ1_REV_B1) {
 			WAIT_FOR(AQ_READ_REG(SC, AQ_FW_MBOX_ADDR_REG) != addr, 1, 1000, &error);
 		} else {
@@ -683,7 +688,7 @@ int AnathemaAQ::fwDownloadDwords(uint32_t addr, uint32_t *p, uint32_t cnt) {
 	AQ_WRITE_REG(SC, AQ_FW_SEM_RAM_REG, 1);
 
 	if (error != 0)
-		LOG("fw download: timeout");
+		LOG("fw download: %s", error == EIO ? "the command register reads differently every time" : "timeout");
 	return error;
 }
 
@@ -1200,7 +1205,14 @@ void AnathemaAQ::setLinkMode(uint32_t speed, uint32_t fc) {
 	}
 	if (!fw2x)
 		return;
-	uint64_t mpi_ctrl = AQ_READ64_REG(SC, FW2X_MPI_CONTROL_REG);
+	/* every bit of this word is an order to the firmware, one of them opens the eFuses: never write an odd read back */
+	uint32_t lo, hi;
+	if (!anaSteady((volatile uint32_t *)(regs + FW2X_MPI_CONTROL_REG), &lo) ||
+	    !anaSteady((volatile uint32_t *)(regs + FW2X_MPI_CONTROL_REG + 4), &hi)) {
+		LOG("link mode: the firmware's control register reads differently every time, left alone");
+		return;
+	}
+	uint64_t mpi_ctrl = (uint64_t)hi << 32 | lo;
 
 	mpi_ctrl &= ~FW2X_CTRL_RATE_MASK;
 	if (speed & AQ_LINK_10G)

@@ -166,7 +166,8 @@ static void permanent() {
 		seldom = false; if (up) stopIt("stop()");
 	}
 	for (auto &h : hurt) check(false, "permanent storage: %s, %u times in %u starts", h.first.c_str(), h.second, n);
-	check(looked || !strcmp(chip->name, "msk"), "the scenario looked at something"); printf("note  permanent storage: %u of %u starts came up, %llu writes looked at\n", ok, n, looked);
+	check(looked || !strcmp(chip->name, "msk") || !strcmp(chip->name, "aq"), "the scenario looked at something");   // our MSK never writes such a word, nor does the AQC113 have one
+	 printf("note  permanent storage: %u of %u starts came up, %llu writes looked at\n", ok, n, looked);
 	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
