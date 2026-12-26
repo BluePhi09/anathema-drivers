@@ -3168,6 +3168,8 @@ static int rtw89_pci_ops_mac_pre_init_ax(struct rtw89_dev *rtwdev)
 
 	/* fill TRX BD indexes */
 	rtw89_pci_ops_reset(rtwdev);
+	/* ANX: transfers were off until here, now the card has our rings only */
+	rtw_os_bus_master(((struct rtw89_pci *)rtwdev->priv)->pdev->os, true);
 
 	ret = rtw89_pci_rst_bdram_ax(rtwdev);
 	if (ret) {
@@ -3928,6 +3930,7 @@ static void rtw89_pci_clear_resource(struct rtw89_dev *rtwdev,
 {
 	struct rtw89_pci *rtwpci = (struct rtw89_pci *)rtwdev->priv;
 
+	rtw_os_bus_master(pdev->os, false);	/* ANX: before its memory goes */
 	rtw89_pci_free_trx_rings(rtwdev, pdev);
 	rtw89_pci_clear_mapping(rtwdev, pdev);
 	rtw89_pci_release_fwcmd(rtwdev, rtwpci,

@@ -712,4 +712,5 @@ void *rtw_os_dma_alloc(size_t n, u64 *bus, void **handle); void rtw_os_dma_free(
 void *rtw_os_bar(void *os); size_t rtw_os_bar_len(void *os);
 int rtw_os_firmware(const char *name, const u8 **p, size_t *n);
 void rtw_os_kick(void);					/* run rtw_lnx_interrupt() soon */
+void rtw_os_bus_master(void *os, bool on);
 #endif
