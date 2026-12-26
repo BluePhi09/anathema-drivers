@@ -155,10 +155,10 @@ static void screens() {
     { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00}); assert(!e.external()); }           // cut off by the end of the blocks
     { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}); e.b[130] = 200; e.sum(); assert(!e.external()); }
 
-    // builtIn, firmware, external. NVClean calls no screen built in; AnathemaFB all on the panel's chip; the firmware's has no EDID.
-    Screen intelPanel = {true, false, panel.external()}, intelMonitor = {true, false, monitor.external()};
-    Screen nvPanel = {false, false, panel.external()}, nvMonitor = {false, false, monitor.external()}, nvUnknown = {false, false, false};
-    Screen firmware = {false, true, false}, firmwareMonitor = {false, true, monitor.external()};
+    // builtIn, firmware, external, unplug: these drivers all report a pulled monitor (none does yet, see below). NVClean calls no screen built in; AnathemaFB all on the panel's chip; the firmware's has no EDID.
+    Screen intelPanel = {true, false, panel.external(), true}, intelMonitor = {true, false, monitor.external(), true};
+    Screen nvPanel = {false, false, panel.external(), true}, nvMonitor = {false, false, monitor.external(), true}, nvUnknown = {false, false, false, true};
+    Screen firmware = {false, true, false, true}, firmwareMonitor = {false, true, monitor.external(), true};
     assert(dark({}) && dark({intelPanel}) && dark({firmware}));
     assert(dark({nvPanel}));                            // the panel on the NVIDIA chip, alone or switched there beside an Intel one
     assert(dark({nvUnknown}));                          // the same without an EDID
@@ -166,7 +166,10 @@ static void screens() {
     assert(!dark({nvPanel, nvMonitor}) && !dark({nvMonitor, nvPanel}) && !dark({intelPanel, nvMonitor}));
     assert(!dark({intelPanel, intelMonitor}) && !dark({firmware, nvMonitor}));
     assert(dark({nvPanel, nvPanel}) && dark({intelPanel, nvPanel}));    // two panels, or two chips that show the same one
-    assert(dark({nvPanel, {false, false, portable.external()}}));       // could be a second panel
+    assert(dark({nvPanel, {false, false, portable.external(), true}}));       // could be a second panel
     assert(dark({intelMonitor}) && dark({firmwareMonitor}) && dark({nvPanel, firmwareMonitor}));    // may be on the panel too
+    // A driver that says nothing of a pulled monitor: it would count as in use for ever, so the lid counts, as if there were none.
+    Screen mute = {false, false, monitor.external(), false};
+    assert(dark({mute}) && dark({nvPanel, mute}) && dark({intelPanel, mute}) && !dark({mute, nvMonitor}));
 }
 int main() { battery(); lid(); screens(); puts("laptop_glue: ok"); }

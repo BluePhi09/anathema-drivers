@@ -523,8 +523,10 @@ class AnathemaLid : public AnathemaPolled {
             if (OSData *edid = OSDynamicCast(OSData, property))
                 screen.external = edid_external((const uint8_t *)edid->getBytesNoCopy(), edid->getLength());
             OSSafeReleaseNULL(property);
-            for (IORegistryEntry *e = (IORegistryEntry *)o; e; e = e->getParentEntry(gIOServicePlane))
+            for (IORegistryEntry *e = (IORegistryEntry *)o; e; e = e->getParentEntry(gIOServicePlane)) {
                 if (e->metaCast("IONDRVFramebuffer") || e->metaCast("IOBootFramebuffer")) screen.firmware = true;
+                if (e->getProperty(kReportsUnplugKey) == kOSBooleanTrue) screen.unplug = true;
+            }
         }
         OSSafeReleaseNULL(it);
         OSSafeReleaseNULL(match);

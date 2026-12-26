@@ -134,10 +134,13 @@ static inline bool edid_external(const uint8_t *e, size_t length) {
 // nothing: a panel may hang on either chip of a laptop with two, and an external screen on the panel's.
 // builtIn: its driver says so, but AnathemaFB says it of every screen on the panel's chip. A single one of those, or the
 // firmware's screen, may be shown on the panel as well.
-struct Screen { bool builtIn, firmware, external; };
+// unplug: its driver says (kReportsUnplugKey = Yes on the framebuffer) that it notices when the monitor is pulled. Without that the
+// screen stays "in use" for ever, and a laptop taken off its monitor with the lid closed would run on, unlocked, without any screen.
+#define kReportsUnplugKey "AnathemaReportsUnplug"
+struct Screen { bool builtIn, firmware, external, unplug; };
 static inline bool other_screen(const Screen *s, int count) {
     for (int i = 0; i < count; i++)
-        if (s[i].external && !s[i].firmware && (count > 1 || !s[i].builtIn)) return true;
+        if (s[i].external && s[i].unplug && !s[i].firmware && (count > 1 || !s[i].builtIn)) return true;
     return false;
 }
 

@@ -95,6 +95,7 @@ policy.step(s.discharging, online != 0, => policy.step(s.discharging, false,
 up ? kPaceEmpty : =>
 void sleeps(H &h) { lost(h); => void sleeps(H &h) {
 s[i].external && => true &&
+s[i].unplug && =>
 && !s[i].firmware =>
 (count > 1 || !s[i].builtIn) => true
 (count > 1 || !s[i].builtIn) => !s[i].builtIn
