@@ -99,12 +99,25 @@ class AnathemaAMDGPIO : public IOInterruptController {
 		((AnathemaAMDGPIO *)c)->write4(off, v);
 	}
 
+	/*
+	 * A one written to the status bit clears it. An edge pin's is only
+	 * for pin_wanted to clear, before the client is called: an edge that
+	 * comes later has to stay. A level pin says it again by itself.
+	 */
+	uint32_t
+	keep_edge(int pin, uint32_t reg)
+	{
+		return (sc_flags[pin] & LR_GPIO_MODE) ?
+		    reg & ~AMDGPIO_CONF_INT_STS : reg;
+	}
+
 	/* reg = (reg & ~clear) | set, safe against the interrupt routine */
 	void
 	update4(int pin, uint32_t clear, uint32_t set)
 	{
 		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
-		write4(pin * 4, (read4(pin * 4) & ~clear) | set);
+		write4(pin * 4,
+		    (keep_edge(pin, read4(pin * 4)) & ~clear) | set);
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
 
@@ -401,7 +414,7 @@ AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
 		vector->interruptDisabledSoft = 0;
 		if (vector->interruptDisabledHard) {
 			vector->interruptDisabledHard = 0;
-			write4(pin * 4, read4(pin * 4) |
+			write4(pin * 4, keep_edge(pin, read4(pin * 4)) |
 			    AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN);
 		}
 	}
@@ -436,8 +449,11 @@ AnathemaAMDGPIO::pin_wanted(int pin)
 	bool open = reg & AMDGPIO_CONF_INT_MASK;
 	bool wanted = open && !vector->interruptDisabledSoft;
 
-	if (wanted)
+	if (wanted) {
 		sc_missed[pin] = false;
+		if (sc_flags[pin] & LR_GPIO_MODE)
+			write4(pin * 4, reg);		/* see keep_edge */
+	}
 	if (open && !wanted) {
 		vector->interruptDisabledHard = 1;
 		if (sc_flags[pin] & LR_GPIO_MODE)
@@ -495,7 +511,7 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 			return 0;	/* masked: enableVector brings it back */
 		pin_call(pin);
 
-		/* Clear interrupt */
+		/* Clear a level interrupt */
 		update4(pin, 0, 0);
 		rc = 1;
 	} else {

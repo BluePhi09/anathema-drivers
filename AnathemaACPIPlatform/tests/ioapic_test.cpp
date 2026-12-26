@@ -58,7 +58,8 @@ static ucontext_t top;
 static std::vector<int> script, width;     // which way was taken at each fork, and how many there were
 static size_t step;
 static const char *fault;
-static bool atInterrupt() { return gOrders && tasks[current].interrupt; }
+static bool gInterrupt;             // without orders and threads: this is one
+static bool atInterrupt() { return gInterrupt || (gOrders && tasks[current].interrupt); }
 
 static int fork(int ways) {
     if (ways < 2) return 0;
@@ -158,7 +159,11 @@ struct Hardware { std::atomic<uint32_t> select, entry[2 * kAnIOAPICMaxGSI]; } hw
 #ifdef AMD
 #define PIN_OPEN (AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN)
 static uint32_t pinRead(uint32_t off) { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } return hw.entry[off / 4]; }
-static void pinWrite(uint32_t off, uint32_t v) { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } hw.entry[off / 4] = v; }
+static void pinWrite(uint32_t off, uint32_t v) { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } 
+    // the status bit is cleared by writing a one, and only so
+    uint32_t old = hw.entry[off / 4], now;
+    do now = (v & ~AMDGPIO_CONF_INT_STS) | (old & ~v & AMDGPIO_CONF_INT_STS); while (!hw.entry[off / 4].compare_exchange_weak(old, now));
+}
 static bool masked(int pin) { return !(hw.entry[pin] & AMDGPIO_CONF_INT_MASK); }
 #else
 struct Regs {
@@ -275,6 +280,7 @@ struct Client : IOService {
     std::atomic<int> state{0};          // 1: may be called, 2: disabled, and disableInterrupt is back
     std::atomic<int> calls{0}, late{0};
     bool disables = false;              // from its handler, as a level interrupt's does
+    int strikes = 0;                    // so many edges more come while its handler runs
     void make(int gsi) { data.n = gsi; one.vectorData = &data; _interruptSources = &one; }
 };
 static PIC *pic;
@@ -285,6 +291,9 @@ static void called(void *target, void *refCon, IOService *nub, int) {
     c->calls++;
     if (c->state == 2) { c->late++; fault = "a handler ran after disableInterrupt was back"; }
     if (c->disables) pic->disableInterrupt(c, 0);
+#ifdef AMD
+    if (c->strikes) { c->strikes--; hw.entry[c->data.n] |= AMDGPIO_CONF_INT_STS; }
+#endif
 }
 static void reg(Client &c) { pic->registerInterrupt(&c, 0, &c, called, &c); }
 static void enable(Client &c) { c.state = 1; pic->enableInterrupt(&c, 0); }
@@ -562,9 +571,47 @@ static int threads(int seconds, int drivers) {
     return lost || wrong || late;
 }
 
+#ifdef AMD
+// an edge pin whose device speaks again while the handler runs, or while the pin is masked
+static int edges() {
+    int bad = 0;
+    auto check = [&](bool ok, const char *what) { printf("%-80s %s\n", what, ok ? "ok" : "FAILED"); bad += !ok; };
+    Client &c = client[0];
+    auto line = [&] { gInterrupt = true; for (int k = 0; k < 8 && !masked(c.data.n) && hw.entry[c.data.n] & AMDGPIO_CONF_INT_STS; k++) pic->amdgpio_pin_intr(c.data.n); gInterrupt = false; };
+    auto strike = [&] { gInterrupt = true; interrupt(0); gInterrupt = false; };
+    auto begin = [&](bool isLevel) { fresh(); level(0, isLevel); reg(c); enable(c); c.strikes = 0; };
+    begin(false); strike(); line();
+    check(c.calls == 1, "one edge, one call");
+    begin(false); c.strikes = 2; strike(); line();
+    check(c.calls == 3 && !(hw.entry[c.data.n] & AMDGPIO_CONF_INT_STS), "edges that come while the handler runs are handed on");
+    begin(false); c.disables = true; c.strikes = 1; strike(); line();
+    c.disables = false; enable(c); again(); line();
+    check(c.calls == 2, "the same, and the handler had disabled the pin");
+    begin(false); disable(c); strike();             // masks it
+    hw.entry[c.data.n] |= AMDGPIO_CONF_INT_STS;         // and once more
+    enable(c); again(); line();
+    check(c.calls >= 1 && !masked(c.data.n) && !(hw.entry[c.data.n] & AMDGPIO_CONF_INT_STS), "an edge on a masked pin is handed on when it is enabled");
+    begin(false); pic->disableVectorHard(c.data.n, nullptr); hw.entry[c.data.n] |= AMDGPIO_CONF_INT_STS;
+    pic->enableVector(c.data.n, nullptr); line();
+    check(c.calls == 1, "the same through IOKit's own masking");
+    begin(false); pic->unregisterInterrupt(&c, 0); hw.entry[c.data.n] |= AMDGPIO_CONF_INT_STS; reg(c); enable(c); line();
+    check(!c.calls, "a new client hears nothing of an edge before its time");
+    begin(true); c.disables = true; strike(); c.disables = false; hw.entry[c.data.n] &= ~AMDGPIO_CONF_INT_STS; enable(c); line();
+    check(c.calls == 1, "a level pin: one call, none after its line is quiet");
+    begin(true); c.disables = true; strike();
+    hw.entry[c.data.n] |= AMDGPIO_CONF_INT_STS;         // latched before the device was read
+    c.disables = false; enable(c); line();
+    check(c.calls == 1, "a level pin: what it latched before the device was read is not told again");
+    return bad;
+}
+#endif
+
 int main(int argc, char **argv) {
     std::string how = argc > 1 ? argv[1] : "orders";
     int bad = how == "threads" ? threads(argc > 2 ? atoi(argv[2]) : 3, 1) + threads(argc > 2 ? atoi(argv[2]) : 3, 2) : orders();
+#ifdef AMD
+    if (how == "orders") bad += edges();
+#endif
     printf("%s %s: %s\n", OF, how.c_str(), bad ? "FAILED" : "ok");
     return bad != 0;
 }
