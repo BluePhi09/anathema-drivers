@@ -94,7 +94,8 @@ struct IOService : IORegistryEntry {
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
     void registerService() {}
-    void PMinit() {} void PMstop() {} void joinPMtree(IOService *) {} void makeUsable() {}
+    bool pm; void PMinit() { pm = true; } void PMstop() { pm = false; }      // in the power tree: may be called at a sleep
+    void joinPMtree(IOService *) {} void makeUsable() {}
     void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
     unsigned getState() const { return kIOServiceRegisteredState; } unsigned getBusyState() const { return 0; }
     OSIterator *getClientIterator() { return nullptr; }
