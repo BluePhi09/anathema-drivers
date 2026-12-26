@@ -1973,6 +1973,8 @@ static int rtw89_core_rx_process_mac_ppdu(struct rtw89_dev *rtwdev,
 			   usr_num);
 		return -EINVAL;
 	}
+	if (skb->len < RTW89_PPDU_MAC_INFO_SIZE + usr_num * RTW89_PPDU_MAC_INFO_USR_SIZE)	/* ANX */
+		return -EINVAL;
 
 	for (i = 0; i < usr_num; i++) {
 		user = &rxinfo->user[i];
@@ -2289,6 +2291,9 @@ static int rtw89_core_rx_process_phy_ppdu(struct rtw89_dev *rtwdev,
 	u32 len_from_header;
 	bool physts_valid;
 
+	if (phy_ppdu->len < PHY_STS_HDR_LEN)	/* ANX */
+		return -EINVAL;
+
 	physts_valid = le32_get_bits(hdr->w0, RTW89_PHY_STS_HDR_W0_VALID);
 	if (!physts_valid)
 		return -EINVAL;
@@ -2302,6 +2307,8 @@ static int rtw89_core_rx_process_phy_ppdu(struct rtw89_dev *rtwdev,
 		rtw89_debug(rtwdev, RTW89_DBG_UNEXP, "phy ppdu len mismatch\n");
 		return -EINVAL;
 	}
+	if (le32_get_bits(hdr->w0, RTW89_PHY_STS_HDR_W0_HDR_2_EN) && phy_ppdu->len < 2 * PHY_STS_HDR_LEN)	/* ANX */
+		return -EINVAL;
 	rtw89_core_update_phy_ppdu(phy_ppdu);
 
 	return 0;

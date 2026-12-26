@@ -375,6 +375,7 @@ static const struct { u32 at, set, clear; } done[] = {
 	{ 0x1c040, 1u << 31, 0 }, { 0x1c064, 1u << 31, 0 }, { 0x1c05c, 1u << 31, 0 }, { 0x1c080, 1u << 31, 0 }, { 0x1c140, 1u << 31, 0 }, { 0x1c164, 1u << 31, 0 },
 	{ 0x1c15c, 1u << 31, 0 }, { 0x1c180, 1u << 31, 0 } };
 static u32 polled_at, polls;
+static volatile bool vanished; static volatile int last_irqs;	/* off the bus (pulled, no power): reads are all ones, writes go nowhere */
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -384,6 +385,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 		FAULT("read of %d bytes at %x", size, a);
 		return ~0u;
 	}
+	if (vanished)
+		return ~0u >> (32 - 8 * size);
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if ((a & ~3u) == 0x30) {
 		u32 at = R(0x30) >> 16 & 0x7ff;
@@ -414,6 +417,8 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 		FAULT("write of %d bytes at %x", size, a);
 		return;
 	}
+	if (vanished)
+		return;
 	old = R(a & ~3u);
 	memcpy(card + a, &v, (size_t)size);
 	card_wrote(a & ~3u, old);
@@ -426,7 +431,7 @@ static void *irq_thread_main(void *x)
 	for (;;) {
 		rtw_os_lock();
 		rekey_later(false);
-		bool line = irqs_on && irq_line();
+		bool line = irqs_on && (vanished ? last_irqs > 0 && last_irqs-- : irq_line());
 		if (line || host_kicked) {
 			int r;
 			host_kicked = 0;
@@ -995,6 +1000,14 @@ int main(void)
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
 		hold = false;
 	}
+	/* the card vanishes in the middle of a transfer. What it had read as an index into a ring was all ones, far behind the ring's end */
+	OK(rtw_sta_start(NULL) == 0);
+	OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	test_receive();
+	rtw_os_lock(); last_irqs = 50; vanished = true; u32 were = n.irqs; rtw_os_unlock();
+	for (int i = 0; i < 300; i++) { u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 }; rtw_sta_tx(eth, 60); host_kicked = 1; usleep(1000); }
+	OK(n.irqs - were >= 50); OK(rx_got == 5000 && rx_wrong == 0);
+	rtw_sta_poll(); rtw_sta_stop(); rtw_os_bus_master(NULL, false);
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 	exit(bad || faults);

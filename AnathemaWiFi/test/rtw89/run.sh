@@ -24,6 +24,10 @@ nice -n 39 clang $F -c $R/rtw89_sta.c -o "$O/sta.o"
 nice -n 39 clang $F -c test/rtw89/test_cards.c -o "$O/test.o"
 nice -n 39 clang -fsanitize=address,undefined $OBJ "$O/sta.o" "$O/test.o" -lpthread -o "$O/test_cards"
 "$O/test_cards"
+# what a card can say that cannot be: indexes, lengths and counts (a card that is gone reads as all ones)
+nice -n 39 clang $F -I$R/linux -c test/rtw89/test_bounds.c -o "$O/test.o"
+nice -n 39 clang -fsanitize=address,undefined ${OBJ/"$O/pci.o"/} "$O/sta.o" "$O/test.o" -lpthread -o "$O/test_bounds"
+"$O/test_bounds"
 nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -I"$O/inc" test/rtw89/test_select.cpp -lpthread -o "$O/test_select"
 "$O/test_select"
 for card in 8852C 8852A; do
