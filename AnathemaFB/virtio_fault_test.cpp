@@ -146,7 +146,8 @@ static double secs(uint64_t since) { return (double)(kit::now - since) / 1e9; }
 // ---- the 3D side, not under test here
 void vg3dDeviceUp(VGPU *) {}
 void vg3dComplete(VGPU *, VReq *) {}
-void vg3dDeviceLost(VGPU *) {}
+static int lost;
+void vg3dDeviceLost(VGPU *) { lost++; }
 bool vgSurfaceBlob(VGPU *, const VPipeFrame &, VScanout *) { return false; }
 void vgSurfaceBlobRefused(VGPU *, uint32_t) {}
 bool vgPipeLookup(VGPU *, const VPipeFrame &f, VScanout *s) { s->res = 77; (void)f; return true; }
@@ -337,7 +338,9 @@ static void asleep()
 	CHECK(g->availIdx == a && secs(t) < 0.1, "queued while asleep, %.1f s", secs(t));
 	powerUp();
 	CHECK(virtioWake(&h), "wake");
+	lost = 0;
 	virtioStop(&h);
+	CHECK(lost == 1, "the surfaces' pages stay wired");
 	t = kit::now;
 	CHECK(!vgCommand(g, &rq, sizeof rq, sizeof rq, OK_NODATA, "test") && secs(t) < 0.1, "after stop: %.1f s", secs(t));
 	CHECK(!virtioWake(&h), "a stopped device was set up again");

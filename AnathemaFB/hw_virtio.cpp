@@ -1635,6 +1635,7 @@ void virtioStop(FBHW *h)
 		IOLockLock(g->lock);
 		abandonAll(g);
 		g->generation++;
+		vg3dDeviceLost(g);                               // the surfaces' pages it was shown are unwired
 		IOLockUnlock(g->lock);
 	} else if (v) {
 		ReqScanout s = {};

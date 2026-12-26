@@ -343,6 +343,9 @@ void AnathemaFB::stop(IOService *provider)
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	stopInterrupts();
 	stopTools();
+	// programs' connections first: they show frames on the outputs freed below
+	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
+	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksUnpublish((VGPU *)hw.virt);
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -353,8 +356,6 @@ void AnathemaFB::stop(IOService *provider)
 		refreshTimer->cancelTimeout();
 		if (refreshLoop) refreshLoop->removeEventSource(refreshTimer);
 	}
-	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
-	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind == kFBSvga) svgaStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
