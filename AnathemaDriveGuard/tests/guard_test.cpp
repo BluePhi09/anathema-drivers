@@ -73,6 +73,16 @@ int main()
 		n->under(a.drive);
 		appears(n);
 		T(!n->isWritable(), "a partition that a member gets later");
+		for (int i = 0; i < 3; i++) {
+			a.drive->initAgain();
+			T(locked(a) && !n->isWritable(), "a member that reports changed parameters");
+		}
+		appears(a.drive);
+		T(a.drive->interested.size() == 1, "a member seen twice is watched twice");
+		a.drive->tellInterested(kIOMessageServiceIsTerminated);
+		T(a.drive->interested.empty(), "still watched when it is gone");
+		start.drive->initAgain();
+		T(ordinary(start), "an ordinary drive that reports changed parameters");
 	}
 	{
 		newStart();

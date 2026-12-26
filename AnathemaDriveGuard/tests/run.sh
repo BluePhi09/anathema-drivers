@@ -25,5 +25,7 @@ mistake "never locks a drive" $C 's/\{ lockDrive\(drive\); w->release\(\); \}/w-
 mistake "the start drive isn't spared" $C '/^static void settle/,/^}/s/^\tspareStartDrive\(\);//'
 mistake "partitions that come later stay writable" $C 's/\{ lockOne\(media\); o->release\(\); \}/o->release();/'
 mistake "says read-only, and isn't" $C 's/^\tm->\*Writable::flag\(\) = false;//'
+mistake "a drive that reports changed parameters becomes writable" $C 's/OSDynamicCast\(IOMedia, drive\)\) lockDrive\(m\);/OSDynamicCast(IOMedia, drive)) (void)m;/'
+mistake "watches a drive once more each time" $C 's/^\tif \(before\) before->release\(\);/\tif (0) {}/'
 mistake "Intel's mark one sector off" raid_marks.h 's/MARK\(2, 0, "496e74656c/MARK(3, 0, "496e74656c/'
 echo "$n deliberate mistakes, all noticed"

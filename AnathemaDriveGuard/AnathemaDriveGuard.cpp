@@ -12,6 +12,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/storage/IOBlockStorageDriver.h>
 #include <pexpert/pexpert.h>
@@ -39,10 +40,15 @@ static void lockOne(IOMedia *m)
 
 // The mark first, then what is there already. A partition that appears meanwhile is in the tree before its probe() looks for the mark,
 // so one of the two finds the other.
+struct Watch { IONotifier *notifier; };
+static IOReturn changed(void *, void *, UInt32, IOService *, void *, vm_size_t);
 static void lockDrive(IOMedia *drive)
 {
+	OSObject *before = drive->copyProperty(kLocked);
 	drive->setProperty(kLocked, kOSBooleanTrue);
 	lockOne(drive);
+	if (before) before->release();
+	else if (Watch *w = IONewZero(Watch, 1)) w->notifier = drive->registerInterest(gIOGeneralInterest, changed, w);
 	if (IORegistryIterator *it = IORegistryIterator::iterateOver(drive, gIOServicePlane, kIORegistryIterateRecursively)) {
 		if (OSOrderedSet *all = it->iterateAll()) {  // begins again when the tree changes under it
 			for (unsigned i = 0; OSObject *o = all->getObject(i); i++) if (IOMedia *m = OSDynamicCast(IOMedia, o)) lockOne(m);
@@ -51,6 +57,21 @@ static void lockDrive(IOMedia *drive)
 		it->release();
 	}
 	LOG("%s: nothing can write to it", drive->getName());
+}
+
+// A drive that reports other parameters (its size, say) is set up anew by its driver, writable like at first, and hands that on to its
+// partitions (IOMedia::init, IOGUIDPartitionScheme::message). Those hear of it before we do. No attached client of ours instead: the
+// kernel would then not ask probe() again about a drive whose partitions it reads anew.
+static IOReturn changed(void *watch, void *, UInt32 type, IOService *drive, void *, vm_size_t)
+{
+	Watch *w = (Watch *)watch;
+	if (type == kIOMessageMediaParametersHaveChanged) {
+		if (IOMedia *m = OSDynamicCast(IOMedia, drive)) lockDrive(m);
+	} else if (type == kIOMessageServiceIsTerminated && w->notifier) {
+		w->notifier->remove();
+		IODelete(w, Watch, 1);
+	}
+	return kIOReturnSuccess;
 }
 
 // takes the guard off every drive that the system's volume lies on

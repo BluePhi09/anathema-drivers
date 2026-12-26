@@ -48,7 +48,18 @@ struct IORegistryIterator : OSObject {
 	void walk(IORegistryEntry *e, OSOrderedSet *s) { for (auto *c : opt & kIORegistryIterateParents ? e->up : e->down) if (std::find(s->v.begin(), s->v.end(), c) == s->v.end()) { s->setObject(c); walk(c, s); } }
 	OSOrderedSet *iterateAll() { auto *s = new OSOrderedSet; walk(root, s); return s; } // like the real one: without the root itself
 };
+struct IOService;
+enum { kIOMessageServiceIsTerminated = 0x10, kIOMessageMediaParametersHaveChanged = 0x20 };
+typedef uint32_t UInt32;
+typedef IOReturn (*IOServiceInterestHandler)(void *, void *, UInt32, IOService *, void *, vm_size_t);
+struct IONotifier : OSObject { IOServiceInterestHandler f; void *target; std::vector<IONotifier *> *list; void remove() { list->erase(std::find(list->begin(), list->end(), this)); release(); } };
+static const int gIOGeneralInterest = 0;
+#define IONewZero(T, n) ((T *)calloc(n, sizeof(T)))
+#define IODelete(p, T, n) free(p)
 struct IOService : IORegistryEntry {
+	std::vector<IONotifier *> interested;
+	IONotifier *registerInterest(int, IOServiceInterestHandler f, void *target) { auto *n = new IONotifier; n->f = f; n->target = target; n->list = &interested; interested.push_back(n); return n; }
+	void tellInterested(UInt32 type) { for (auto *n : std::vector<IONotifier *>(interested)) n->f(n->target, nullptr, type, this, nullptr, 0); }
 	static IOService *getResourceService() { static IOService *r = new IOService; return r; }
 	virtual IOService *probe(IOService *, SInt32 *) { return this; }
 	virtual bool start(IOService *) { return true; }
@@ -74,7 +85,8 @@ struct IOMedia : IOStorage {
 		if (at % bs || m->len % bs || at + m->len > d.size()) return 1;
 		if (broken >= at && broken < at + m->len) return 2;
 		memcpy(m->b.data(), &d[at], m->len); *got = m->len; return 0; }
-	void init_again() { _isWritable = true; setProperty(kIOMediaWritableKey, true); } // kIOMessageMediaParametersHaveChanged
+	// the driver reports other parameters: writable again, first the drive, then through the partition map what is below, then who asked to be told
+	void initAgain() { _isWritable = true; setProperty(kIOMediaWritableKey, true); for (auto *e : down) if (auto *m = dynamic_cast<IOMedia *>(e)) m->initAgain(); tellInterested(kIOMessageMediaParametersHaveChanged); }
 };
 extern std::string gArg;
 static inline bool PE_parse_boot_argn(const char *, uint32_t *v, size_t) { if (gArg.empty()) return false; char *e; unsigned long x = strtoul(gArg.c_str(), &e, 0); if (*e) memcpy(v, gArg.c_str(), 4); else *v = x; return true; }
