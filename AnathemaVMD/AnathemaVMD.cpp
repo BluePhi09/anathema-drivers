@@ -35,9 +35,11 @@
 #include "pcifamily.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "vmd_chip.h"
+#include "vmd_ring.h"
 #include "../shared/anx_off.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #define LOG(f, ...) IOLog("AnathemaVMD: " f "\n", ##__VA_ARGS__)
 
@@ -56,12 +58,17 @@ public:
 	void fired(unsigned own);
 	uint32_t message(unsigned vector) const { return vmdMessage(vector < kChildVectors && route[vector] != 0xff ? route[vector] : first); }
 	void deallocateInterrupt(UInt32 vector) override;
+	IOReturn unregisterInterrupt(IOService *, int) override;
+	IOReturn enableInterrupt(IOService *, int) override;
+	IOReturn disableInterrupt(IOService *, int) override;
 	uint32_t getDeviceMSILimit(IOPCIDevice *, uint32_t n) override { return n < kMostPerDevice ? n : (uint32_t)kMostPerDevice; }
 	void free(void) override;
 protected:
 	bool allocateInterruptVectors(IOService *, uint32_t, IORangeScalar *) override;
 private:
-	void ring(IOInterruptVector *);
+	IOInterruptVector *of(IOService *nub, int source, IOInterruptVectorNumber *place);
+	static void nothing(void *, void *, IOService *, int) {}
+	VMDInside inside;
 	unsigned first, count;
 	const OSSymbol *name;
 	uint8_t route[kChildVectors];           /* own vector of each child vector, 0xff = none */
@@ -91,28 +98,56 @@ bool AnathemaVMDInterrupts::allocateInterruptVectors(IOService *device, uint32_t
 	return true;
 }
 void AnathemaVMDInterrupts::deallocateInterrupt(UInt32 vector) {
-	if (vector < kChildVectors) route[vector] = 0xff;
+	if (vector < kChildVectors && route[vector] != 0xff) {
+		const unsigned own = route[vector];
+		route[vector] = 0xff;
+		inside.gone(own);           /* the family frees the device's list now; fired() may be reading it for another device's sake */
+	}
 	IOPCIMessagedInterruptController::deallocateInterrupt(vector);
 }
-/* As the family's own handler does it, except that a switched-off user is remembered: with a shared vector the call may not
- * be for it, and if it was, enableInterrupt() makes up for it. */
-void AnathemaVMDInterrupts::ring(IOInterruptVector *v) {
-	v->interruptActive = 1;
-	if (v->interruptRegistered) {
-		if (v->interruptDisabledSoft || v->interruptDisabledHard) { v->interruptDisabledHard = 1; v->interruptRegistered = 3; }
-		else v->handler(v->target, v->refCon, v->nub, v->source);
-	}
-	v->interruptActive = 0;
+/* The vector of a device's interrupt source: one of ours, or one in the device's own list (see fired()). */
+IOInterruptVector *AnathemaVMDInterrupts::of(IOService *nub, int source, IOInterruptVectorNumber *place) {
+	OSData *d = nub->_interruptSources ? nub->_interruptSources[source].vectorData : nullptr;
+	if (!d) return nullptr;
+	*place = *(const IOInterruptVectorNumber *)d->getBytesNoCopy();
+	if (*place < 0 || *place >= kChildVectors) return nullptr;
+	IOInterruptVector *v = &vectors[*place], *list = (IOInterruptVector *)v->sharedController;
+	if (!list) return v;
+	*place = source - v->source;
+	return &list[*place];
+}
+/* The family's own way takes for granted that a switched-off device no longer fires. Here its vector still does, for its neighbours: vmd_ring.h. */
+IOReturn AnathemaVMDInterrupts::disableInterrupt(IOService *nub, int source) {
+	IOReturn e = IOPCIMessagedInterruptController::disableInterrupt(nub, source);
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && !getPlatform()->atInterruptLevel()) vmdOff(v);
+	return e;
+}
+IOReturn AnathemaVMDInterrupts::enableInterrupt(IOService *nub, int source) {
+	IOReturn e = IOPCIMessagedInterruptController::enableInterrupt(nub, source);
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && v->interruptRegistered && vmdOn(v, !getPlatform()->atInterruptLevel())) enableVector(n, v);
+	return e;
+}
+IOReturn AnathemaVMDInterrupts::unregisterInterrupt(IOService *nub, int source) {
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && v->interruptRegistered) { disableInterrupt(nub, source); vmdSilence(v, (IOInterruptHandler)&AnathemaVMDInterrupts::nothing); }
+	return IOPCIMessagedInterruptController::unregisterInterrupt(nub, source);
 }
 void AnathemaVMDInterrupts::fired(unsigned own) {
+	inside.enter(own);
 	for (unsigned i = 0; i < kChildVectors; i++) {
 		if (route[i] != own) continue;
 		/* A device with more vectors than it was given has a list of its own here, its length in refCon. */
 		if (IOInterruptVector *sub = (IOInterruptVector *)vectors[i].sharedController) {
 			unsigned n = (unsigned)(uintptr_t)vectors[i].refCon;
-			for (unsigned k = 0; k < n; k++) ring(&sub[k]);
-		} else ring(&vectors[i]);
+			for (unsigned k = 0; k < n; k++) vmdRing(&sub[k]);
+		} else vmdRing(&vectors[i]);
 	}
+	inside.leave(own);
 }
 
 /* What the host bridge sits on; IOPCIFamily doesn't take one directly on a PCI device. */
