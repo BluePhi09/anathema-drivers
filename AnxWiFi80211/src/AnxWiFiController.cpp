@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include "AnxWiFiController.h"
 #include "AnxStaInterface.h"
+#include "join_key.h"
 #include "../../shared/fw_file.h"
 #include "../../shared/start_again.h"
 #include "../../shared/anx_off.h"
@@ -896,8 +897,8 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	int r = be->join(p);
 	ALOG("test hook: join \"%.*s\" (%s) -> %d", (int)sl, testJoinArg, colon ? "WPA2-PSK" : "open", r);
 	/* the backend has its own copy: drop the passphrase from the boot-arg buffer and this frame */
-	bzero(testJoinArg, sizeof testJoinArg);
-	bzero(p.passphrase, sizeof p.passphrase);
+	anxWipe(testJoinArg, sizeof testJoinArg);
+	anxWipe(p.passphrase, sizeof p.passphrase);
 	if (r)
 		return;
 	bzero(joinBssid, 6);
@@ -1270,13 +1271,12 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	if (authUpper == kAuthUpperNone) {
 		p.security = kWiFiSecOpen;
 	} else if (authUpper == kAuthUpperWPA2PSK || authUpper == kAuthUpperWPAPSK) {
-		if (key->cipher != 6 || key->key_len != 32) {
-			ALOG("WCL_ASSOCIATE: PSK join without a 32-byte PMK (cipher %u len %u)", key->cipher, key->key_len);
+		/* 63 characters end before the RSN element (kAC_RSNIELen) */
+		if (!anxJoinKeyPSK(p, key->cipher, key->key_len, key->key, *(const uint32_t *)(d + kAC_PMKLen), d + kAC_PMK)) {
+			ALOG("WCL_ASSOCIATE: no usable key for a WPA2 network (cipher %u len %u)", key->cipher, key->key_len);
 			return kAnxBadArgument;
 		}
 		p.security = kWiFiSecWPA2PSK;
-		memcpy(p.pmk, key->key, 32);
-		p.hasPMK = 1;
 	} else {
 		ALOG("WCL_ASSOCIATE: auth_upper 0x%x not supported", authUpper);
 		return kAnxUnsupported;
@@ -1286,6 +1286,8 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 		reqScanAbort();
 	leaving = false;
 	int r = be->join(p);
+	anxWipe(p.passphrase, sizeof p.passphrase);     /* the backend has its own copy */
+	anxWipe(p.pmk, sizeof p.pmk);
 	if (r) {
 		ALOG("backend join refused (%d)", r);
 		return r == kWiFiErrBusy ? kAnxBusy : kAnxError;

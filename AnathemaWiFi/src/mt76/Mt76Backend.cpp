@@ -275,6 +275,8 @@ public:
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];
 	uint16_t discReason = 0;
 	volatile bool ctlBusy = false;
@@ -1844,6 +1846,7 @@ void Mt76Backend::park()
 	IOLockLock(evLock);
 	Req r = req;
 	req = REQ_NONE;
+	dropSecret();
 	up = false;
 	parked = true;
 	IOLockUnlock(evLock);
@@ -2936,6 +2939,8 @@ void Mt76Backend::setLink(uint32_t state, int reason)
 	if (linkState == state)
 		return;
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkUp || state == kLinkDown)
@@ -3443,6 +3448,7 @@ void Mt76Backend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -3460,6 +3466,8 @@ void Mt76Backend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -3468,6 +3476,7 @@ void Mt76Backend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }

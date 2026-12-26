@@ -47,6 +47,13 @@ for card in 8852C 8852A; do
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${SENDING_FLAGS:-} $D -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sending.cpp -o "$O/test_sending.o"
 	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sending_card,bss_params,test_sending}.o -lpthread -o "$O/test_sending"
 	env ${fw:+RTW89_FW="$fw"} "$O/test_sending"
+	# no password and no key stays in memory
+	S="-DREALTEK -DRTW_HOST_MMIO $D -I$O/inc -Isrc/iwl"; L="$OBJ $O/sending_card.o $O/bss_params.o"
+	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2} wpa/wpa; do
+		nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; L="$L $O/wpa_${f##*/}.o"; done
+	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $S test/host/test_secrets.cpp $L -lpthread -o "$O/test_secrets"
+	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
+	[ $card != 8852C ] || FLAGS=$S LINK=-lpthread nice -n 39 bash test/mutants_secrets.sh REALTEK rtw89 $L
 	# and the machine going to sleep, or the driver being unloaded, while the card starts
 	nice -n 39 clang $F $D -c test/rtw89/sleeping_card.c -o "$O/sleeping_card.o"
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $D -I"$O" -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sleep_start.cpp -o "$O/test_sleep_start.o"

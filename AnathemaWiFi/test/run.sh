@@ -37,6 +37,8 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
+clang++ -std=gnu++17 $CF -Iinclude ../AnxWiFi80211/test/test_join_key.cpp -o "$t/test_join_key"
+"$t/test_join_key"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
@@ -129,6 +131,10 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
 	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
+	# no password and no key stays in memory
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_secrets.cpp "$@" -o "$t/test_secrets"
+	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$t/test_secrets"
+	bash test/mutants_secrets.sh $def $dir "$@"
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
 done

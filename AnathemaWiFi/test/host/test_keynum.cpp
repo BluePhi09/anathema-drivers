@@ -75,6 +75,7 @@ static unsigned rx(B *b, const uint8_t *to, unsigned key, uint64_t pn, int how =
 	return handed - before;
 }
 
+#ifndef KEYNUM_ONLY_PARTS                       /* test_secrets.cpp has its own */
 int main()
 {
 	static Host host;
@@ -118,3 +119,4 @@ int main()
 	printf("test_keynum: %d failed\n", bad2);
 	return bad2 != 0;
 }
+#endif

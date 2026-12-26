@@ -64,13 +64,6 @@ typedef uint64_t IOPMDriverAssertionID;
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
-/* a key is done with: the compiler may leave out a bzero() of what nobody reads again (xnu has no explicit_bzero) */
-static inline void wipe(void *p, size_t n)
-{
-	for (volatile uint8_t *q = (volatile uint8_t *)p; n--; )
-		*q++ = 0;
-}
-
 using namespace anxwifi;
 
 namespace {
@@ -254,6 +247,8 @@ public:
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];               /* join()'s copy of extraIEs */
 	uint16_t discReason = 0;
 
@@ -2920,7 +2915,7 @@ int IwlBackend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t
 	memcpy(k.u.add.key, key, 16);
 	memcpy(&k.u.add.rx_seq, ipn, 6);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
-	wipe(&k, sizeof k);
+	anxWipe(&k, sizeof k);
 	return r;
 }
 
@@ -3095,6 +3090,8 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkKeying)
@@ -3815,6 +3812,7 @@ void IwlBackend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -3832,6 +3830,8 @@ void IwlBackend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -3840,6 +3840,7 @@ void IwlBackend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }
@@ -3859,6 +3860,7 @@ void IwlBackend::dropDevice(int reason)
 	scanning = false;
 	IOLockLock(evLock);
 	req = REQ_NONE;                         /* a request nobody took would keep the next ones out (Busy) */
+	dropSecret();
 	IOLockUnlock(evLock);
 }
 

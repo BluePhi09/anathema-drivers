@@ -1410,7 +1410,7 @@ int IwlGen1Backend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uin
 	k.sta_id = kStaId;
 	k.receive_seq_cnt = anx_ccmp_pn_le(ipn);
 	int r = sendCmd(MGMT_MCAST_KEY, 0, &k, sizeof k);
-	wipe(&k, sizeof k);
+	anxWipe(&k, sizeof k);
 	return r;
 }
 

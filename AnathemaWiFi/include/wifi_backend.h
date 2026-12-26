@@ -45,6 +45,13 @@ enum : int {
 /* (1.6) wifiRadioBlocked(): why the radio may not be used */
 enum : int { kRadioFree = 0, kRadioSwitchedOff = 1, kRadioTooHot = 2 };
 
+/* a password or key is done with: volatile, so that the compiler can't leave it out because nobody reads the memory again */
+static inline void anxWipe(void *p, size_t n)
+{
+	for (volatile uint8_t *q = (volatile uint8_t *)p; n--; )
+		*q++ = 0;
+}
+
 enum { kWiFiMaxSSID = 32, kWiFiMaxPassphrase = 63, kWiFiPMKLen = 32, kWiFiMaxScanChannels = 64 };
 
 /* security of a network (bit mask in scan results, one value in JoinParams) */
