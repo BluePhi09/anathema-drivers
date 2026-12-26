@@ -97,14 +97,15 @@ static std::map<uint32_t, unsigned> told;         // writes per register of the 
 static std::function<void()> atBell;   // a look at the ring before the chip gets it
 static unsigned touched;
 // faults (faults.h): what the card answers instead of the truth, and what our driver spends on it
-enum Fault { kFine, kOnes, kFrozen, kStale, kRandom };   // frozen takes no writes either, stale does
+enum Fault { kFine, kOnes, kFrozen, kStale, kRandom, kSome };   // frozen takes no writes either, stale does; some: one read in 50 is nonsense
 static Fault fault; static unsigned faultAt; static void faultNow();
 static uint64_t slept, spun, asked, logged, sinceSleep, askedThen, longest; static bool guards, stuckIrq;   // longest: microseconds on the processor without a pause
 static uint32_t rnd() { static uint64_t x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (uint32_t)(x >> 16); }
 static uint32_t oddValue(uint32_t truth) { switch (rnd() & 7) { case 0: case 1: return 0; case 2: return ~0u; case 3: return rnd(); case 4: return truth; case 5: return truth ^ (1u << (rnd() & 31)); case 6: return rnd() & 0xffff; default: return rnd() & 0xf; } }
 static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
-	uint32_t v = fault == kOnes ? ~0u : fault == kRandom ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
+	if (fault == kSome) { if (rnd() % 50) return truth; if (getenv("SOME")) printf("note  nonsense from %08x\n", key); }
+	uint32_t v = fault == kOnes ? ~0u : fault == kRandom || fault == kSome ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
 static void access() { touched++; asked++; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
 static const char *bootArg;   // what anx_off= says at this start
@@ -114,10 +115,11 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
-	access(); if (fault != kFine && fault != kStale) return;
+	access(); if (fault != kFine && fault != kStale && fault != kSome) return;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
+	if (b == regs && off == 0xe004 && !strcmp(chip->name, "i219") && (v >> 16 & 1) && (v >> 17 & 15)) check(false, "the card is told to write or erase its flash (%llx)", (unsigned long long)v);   // the card's own settings: nothing brings them back
 	if (b == regs) {
 		told[off]++;
 		if (off == chip->bell) { bells++; if (atBell) atBell(); noted[off] = (uint32_t)v; if (bellStuck || pausedNow) return; }
@@ -135,7 +137,7 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
 static bool port(mcontext_t &m) {         // inl and outl trap too: the chip's I/O ports, at the same faults as its registers
 	uint8_t *p = (uint8_t *)m.gregs[REG_RIP]; uint32_t at = (uint16_t)m.gregs[REG_RDX]; if ((*p != 0xed && *p != 0xef) || at < 0xc000 || at >= 0xc600) return false;
-	access(); if (*p == 0xef) { if (fault == kFine || fault == kStale) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
+	access(); if (*p == 0xef) { if (fault == kFine || fault == kStale || fault == kSome) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
 	else m.gregs[REG_RAX] = mangle(0xf0000000u | at, (uint32_t)qt("inl 0x%x", at), 4);
 	m.gregs[REG_RIP]++; return true;
 }

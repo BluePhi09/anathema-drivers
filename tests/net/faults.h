@@ -72,6 +72,16 @@ static void idleLoss() {              // it loses its power while nobody sends: 
 	wire.clear(); up.clear(); uint32_t a = serial; serial += 20; for (uint32_t i = a; i < serial; i++) { inject(i); go(3); usleep(300); } for (int i = 0; i < 20; i++) { go(20); usleep(1000); }
 	unsigned n = countGood(up, false, a, serial); check(n == 20, "power lost while idle: %u of 20 frames received afterwards, nothing sent", n);
 }
+static void flaky() {                 // one read in 50 is nonsense, for 30 s: what the driver reads, changes and writes back must not stay wrong
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; IOEthernetAddress group[2] = {{{1, 0, 0x5e, 0, 0, 1}}, {{0x33, 0x33, 0, 0, 0, 1}}};
+	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
+	for (int round = 1; round <= 8; round++) {
+		if (!works()) { check(false, "round %d: before it", round); return; } uint64_t l = logged; breakIt(kSome);
+		for (int i = 0; i < 30; i++) { use(1000); timed("setMulticastList", [&] { drv->setMulticastMode(true); drv->setMulticastList(group, 1 + i % 2); }); if (i % 10 == 5) timed("setPromiscuousMode", [&] { drv->setPromiscuousMode(i == 15); }); }
+		heal(); std::string n = "nonsense now and then, round " + std::to_string(round); quietLog(n.c_str(), l, 60); again(n.c_str()); costs(n.c_str());
+	}
+	alarm(0);
+}
 static void stormy() {                // the card holds its line and reads nonsense: nobody can take the cause away
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (irqMsi) { printf("note  its interrupts are messages, no line to hold\n"); return; }
 	for (Fault f : {kOnes, kFrozen, kStale}) {
@@ -121,5 +131,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };

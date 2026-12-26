@@ -57,19 +57,17 @@ static void	em_release_software_semaphore(struct em_hw *);
 static int32_t	em_check_downshift(struct em_hw *);
 static void	em_clear_vfta(struct em_hw *);
 void		em_clear_vfta_i350(struct em_hw *);
-static int32_t	em_commit_shadow_ram(struct em_hw *);
 static int32_t	em_config_dsp_after_link_change(struct em_hw *, boolean_t);
 static int32_t	em_config_fc_after_link_up(struct em_hw *);
 static int32_t	em_match_gig_phy(struct em_hw *);
 static int32_t	em_detect_gig_phy(struct em_hw *);
-static int32_t	em_erase_ich8_4k_segment(struct em_hw *, uint32_t);
 static int32_t	em_get_auto_rd_done(struct em_hw *);
 static int32_t	em_get_cable_length(struct em_hw *, uint16_t *, uint16_t *);
 static int32_t	em_get_hw_eeprom_semaphore(struct em_hw *);
 static int32_t	em_get_phy_cfg_done(struct em_hw *);
 static int32_t	em_get_software_flag(struct em_hw *);
 static int32_t	em_ich8_cycle_init(struct em_hw *);
-static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t);
+static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t, uint32_t);
 static int32_t	em_id_led_init(struct em_hw *);
 static int32_t	em_init_lcd_from_nvm_config_region(struct em_hw *,  uint32_t,
 		    uint32_t);
@@ -84,22 +82,14 @@ static int32_t	em_kumeran_lock_loss_workaround(struct em_hw *);
 static int32_t	em_mng_enable_host_if(struct em_hw *);
 static int32_t	em_read_eeprom_eerd(struct em_hw *, uint16_t, uint16_t, 
 		    uint16_t *);
-static int32_t	em_write_eeprom_eewr(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *data);
 static int32_t	em_poll_eerd_eewr_done(struct em_hw *, int);
 static void	em_put_hw_eeprom_semaphore(struct em_hw *);
 static int32_t	em_read_ich8_byte(struct em_hw *, uint32_t, uint8_t *);
-static int32_t	em_verify_write_ich8_byte(struct em_hw *, uint32_t, uint8_t);
-static int32_t	em_write_ich8_byte(struct em_hw *, uint32_t, uint8_t);
 static int32_t	em_read_ich8_word(struct em_hw *, uint32_t, uint16_t *);
 static int32_t	em_read_ich8_dword(struct em_hw *, uint32_t, uint32_t *);
 static int32_t	em_read_ich8_data(struct em_hw *, uint32_t, uint32_t,
 		    uint16_t *);
-static int32_t	em_write_ich8_data(struct em_hw *, uint32_t, uint32_t,
-		    uint16_t);
 static int32_t	em_read_eeprom_ich8(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
-static int32_t	em_write_eeprom_ich8(struct em_hw *, uint16_t, uint16_t,
 		    uint16_t *);
 static int32_t	em_read_invm_i210(struct em_hw *, uint16_t, uint16_t,
 		    uint16_t *);
@@ -124,10 +114,6 @@ static void	em_lower_mdi_clk(struct em_hw *, uint32_t *);
 static void	em_shift_out_mdi_bits(struct em_hw *, uint32_t, uint16_t);
 static uint16_t	em_shift_in_mdi_bits(struct em_hw *);
 static int32_t	em_phy_reset_dsp(struct em_hw *);
-static int32_t	em_write_eeprom_spi(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
-static int32_t	em_write_eeprom_microwire(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
 static int32_t	em_spi_eeprom_ready(struct em_hw *);
 static void	em_raise_ee_clk(struct em_hw *, uint32_t *);
 static void	em_lower_ee_clk(struct em_hw *, uint32_t *);
@@ -7025,45 +7011,6 @@ em_read_eeprom_eerd(struct em_hw *hw, uint16_t offset, uint16_t words,
 	return error;
 }
 
-/******************************************************************************
- * Writes a 16 bit word from the EEPROM using the EEWR register.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of  word in the EEPROM to read
- * data - word read from the EEPROM
- * words - number of words to read
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_eewr(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	uint32_t register_value = 0;
-	uint32_t i = 0;
-	int32_t  error = 0;
-	if (em_swfw_sync_acquire(hw, E1000_SWFW_EEP_SM))
-		return -E1000_ERR_SWFW_SYNC;
-
-	for (i = 0; i < words; i++) {
-		register_value = (data[i] << E1000_EEPROM_RW_REG_DATA) |
-		    ((offset + i) << E1000_EEPROM_RW_ADDR_SHIFT) |
-		    E1000_EEPROM_RW_REG_START;
-
-		error = em_poll_eerd_eewr_done(hw, E1000_EEPROM_POLL_WRITE);
-		if (error) {
-			break;
-		}
-		E1000_WRITE_REG(hw, EEWR, register_value);
-
-		error = em_poll_eerd_eewr_done(hw, E1000_EEPROM_POLL_WRITE);
-
-		if (error) {
-			break;
-		}
-	}
-
-	em_swfw_sync_release(hw, E1000_SWFW_EEP_SM);
-	return error;
-}
 
 /******************************************************************************
  * Polls the status bit (bit 1) of the EERD to determine when the read is done.
@@ -7176,30 +7123,23 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 		if ((eeprom_data & 0x10) == 0) {
 			/*
 			 * Read 0x23 and check bit 15.  This bit is a 1 when
-			 * the checksum has already been fixed.  If the
-			 * checksum is still wrong and this bit is a 1, we
-			 * need to return bad checksum.  Otherwise, we need
-			 * to set this bit to a 1 and update the checksum.
+			 * the checksum has already been fixed.  If it is a 0,
+			 * nobody has computed the checksum yet.  OpenBSD does
+			 * so here and writes it to the EEPROM; Anathema never
+			 * writes an EEPROM or flash (one wrong answer of the
+			 * card would be enough) and takes the card as it is.
 			 */
 			if (em_read_eeprom(hw, 0x23, 1, &eeprom_data) < 0)
 				return -E1000_ERR_EEPROM;
-			if ((eeprom_data & 0x8000) == 0) {
-				eeprom_data |= 0x8000;
-				em_write_eeprom(hw, 0x23, 1, &eeprom_data);
-				em_update_eeprom_checksum(hw);
-			}
+			if ((eeprom_data & 0x8000) == 0)
+				return E1000_SUCCESS;
 		}
 	}
 	if (IS_ICH8(hw->mac_type)) {
 		uint16_t word;
 		uint16_t valid_csum_mask;
 		
-		/*
-		 * Drivers must allocate the shadow ram structure for the
-		 * EEPROM checksum to be updated.  Otherwise, this bit as
-		 * well as the checksum must both be set correctly for this
-		 * validation to pass.
-		 */
+		/* A clear bit: the checksum was never computed. Not written either. */
 		switch (hw->mac_type) {
 		case em_pch_lpt:
 		case em_pch_spt:
@@ -7218,11 +7158,8 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 		}
 		if (em_read_eeprom(hw, word, 1, &eeprom_data) < 0)
 			return -E1000_ERR_EEPROM;
-		if ((eeprom_data & valid_csum_mask) == 0) {
-			eeprom_data |= valid_csum_mask;
-			em_write_eeprom(hw, word, 1, &eeprom_data);
-			em_update_eeprom_checksum(hw);
-		}
+		if ((eeprom_data & valid_csum_mask) == 0)
+			return E1000_SUCCESS;
 	}
 	for (i = 0; i < (checksum_reg + 1); i++) {
 		if (em_read_eeprom(hw, i, 1, &eeprom_data) < 0) {
@@ -7240,452 +7177,10 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 	}
 }
 
-/******************************************************************************
- * Calculates the EEPROM checksum and writes it to the EEPROM
- *
- * hw - Struct containing variables accessed by shared code
- *
- * Sums the first 63 16 bit words of the EEPROM. Subtracts the sum from 0xBABA.
- * Writes the difference to word offset 63 of the EEPROM.
- *****************************************************************************/
-int32_t
-em_update_eeprom_checksum(struct em_hw *hw)
-{
-	uint32_t ctrl_ext;
-	uint16_t checksum = 0;
-	uint16_t i, eeprom_data;
-	DEBUGFUNC("em_update_eeprom_checksum");
 
-	for (i = 0; i < EEPROM_CHECKSUM_REG; i++) {
-		if (em_read_eeprom(hw, i, 1, &eeprom_data) < 0) {
-			DEBUGOUT("EEPROM Read Error\n");
-			return -E1000_ERR_EEPROM;
-		}
-		checksum += eeprom_data;
-	}
-	checksum = (uint16_t) EEPROM_SUM - checksum;
-	if (em_write_eeprom(hw, EEPROM_CHECKSUM_REG, 1, &checksum) < 0) {
-		DEBUGOUT("EEPROM Write Error\n");
-		return -E1000_ERR_EEPROM;
-	} else if (hw->eeprom.type == em_eeprom_flash) {
-		em_commit_shadow_ram(hw);
-	} else if (hw->eeprom.type == em_eeprom_ich8) {
-		em_commit_shadow_ram(hw);
-		/*
-		 * Reload the EEPROM, or else modifications will not appear
-		 * until after next adapter reset.
-		 */
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
-		ctrl_ext |= E1000_CTRL_EXT_EE_RST;
-		E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
-		msec_delay(10);
-	}
-	return E1000_SUCCESS;
-}
 
-/******************************************************************************
- * Parent function for writing words to the different EEPROM types.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - 16 bit word to be written to the EEPROM
- *
- * If em_update_eeprom_checksum is not called after this function, the
- * EEPROM will most likely contain an invalid checksum.
- *****************************************************************************/
-int32_t
-em_write_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	int32_t status = 0;
-	DEBUGFUNC("em_write_eeprom");
 
-	/* AnathemaEM: never write to the eeprom of a card in trouble */
-	if (!anaInTime(hw->card))
-		return -E1000_ERR_EEPROM;
 
-	/* If eeprom is not yet detected, do so now */
-	if (eeprom->word_size == 0)
-		em_init_eeprom_params(hw);
-	/*
-	 * A check for invalid values:  offset too large, too many words, and
-	 * not enough words.
-	 */
-	if ((offset >= eeprom->word_size) ||
-	    (words > eeprom->word_size - offset) ||
-	    (words == 0)) {
-		DEBUGOUT("\"words\" parameter out of bounds\n");
-		return -E1000_ERR_EEPROM;
-	}
-	/* 82573/4 writes only through eewr */
-	if (eeprom->use_eewr == TRUE)
-		return em_write_eeprom_eewr(hw, offset, words, data);
-
-	if (eeprom->type == em_eeprom_ich8)
-		return em_write_eeprom_ich8(hw, offset, words, data);
-
-	/* Prepare the EEPROM for writing  */
-	if (em_acquire_eeprom(hw) != E1000_SUCCESS)
-		return -E1000_ERR_EEPROM;
-
-	if (eeprom->type == em_eeprom_microwire) {
-		status = em_write_eeprom_microwire(hw, offset, words, data);
-	} else {
-		status = em_write_eeprom_spi(hw, offset, words, data);
-		msec_delay(10);
-	}
-
-	/* Done with writing */
-	em_release_eeprom(hw);
-
-	return status;
-}
-
-/******************************************************************************
- * Writes a 16 bit word to a given offset in an SPI EEPROM.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - pointer to array of 8 bit words to be written to the EEPROM
- *
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_spi(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	uint16_t widx = 0;
-	DEBUGFUNC("em_write_eeprom_spi");
-
-	while (widx < words) {
-		uint8_t write_opcode = EEPROM_WRITE_OPCODE_SPI;
-		if (em_spi_eeprom_ready(hw))
-			return -E1000_ERR_EEPROM;
-
-		em_standby_eeprom(hw);
-
-		/* Send the WRITE ENABLE command (8 bit opcode )  */
-		em_shift_out_ee_bits(hw, EEPROM_WREN_OPCODE_SPI,
-		    eeprom->opcode_bits);
-
-		em_standby_eeprom(hw);
-		/*
-		 * Some SPI eeproms use the 8th address bit embedded in the
-		 * opcode
-		 */
-		if ((eeprom->address_bits == 8) && (offset >= 128))
-			write_opcode |= EEPROM_A8_OPCODE_SPI;
-
-		/* Send the Write command (8-bit opcode + addr) */
-		em_shift_out_ee_bits(hw, write_opcode, eeprom->opcode_bits);
-
-		em_shift_out_ee_bits(hw, (uint16_t) ((offset + widx) * 2),
-		    eeprom->address_bits);
-
-		/* Send the data */
-		/*
-		 * Loop to allow for up to whole page write (32 bytes) of
-		 * eeprom
-		 */
-		while (widx < words) {
-			uint16_t word_out = data[widx];
-			word_out = (word_out >> 8) | (word_out << 8);
-			em_shift_out_ee_bits(hw, word_out, 16);
-			widx++;
-			/*
-			 * Some larger eeprom sizes are capable of a 32-byte
-			 * PAGE WRITE operation, while the smaller eeproms
-			 * are capable of an 8-byte PAGE WRITE operation.
-			 * Break the inner loop to pass new address
-			 */
-			if ((((offset + widx) * 2) % eeprom->page_size) == 0) {
-				em_standby_eeprom(hw);
-				break;
-			}
-		}
-	}
-
-	return E1000_SUCCESS;
-}
-
-/******************************************************************************
- * Writes a 16 bit word to a given offset in a Microwire EEPROM.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - pointer to array of 16 bit words to be written to the EEPROM
- *
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_microwire(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	uint32_t eecd;
-	uint16_t words_written = 0;
-	uint16_t i = 0;
-	DEBUGFUNC("em_write_eeprom_microwire");
-	/*
-	 * Send the write enable command to the EEPROM (3-bit opcode plus
-	 * 6/8-bit dummy address beginning with 11).  It's less work to
-	 * include the 11 of the dummy address as part of the opcode than it
-	 * is to shift it over the correct number of bits for the address.
-	 * This puts the EEPROM into write/erase mode.
-	 */
-	em_shift_out_ee_bits(hw, EEPROM_EWEN_OPCODE_MICROWIRE,
-	    (uint16_t) (eeprom->opcode_bits + 2));
-
-	em_shift_out_ee_bits(hw, 0, (uint16_t) (eeprom->address_bits - 2));
-
-	/* Prepare the EEPROM */
-	em_standby_eeprom(hw);
-
-	while (words_written < words) {
-		/* Send the Write command (3-bit opcode + addr) */
-		em_shift_out_ee_bits(hw, EEPROM_WRITE_OPCODE_MICROWIRE,
-		    eeprom->opcode_bits);
-
-		em_shift_out_ee_bits(hw, (uint16_t) (offset + words_written),
-		    eeprom->address_bits);
-
-		/* Send the data */
-		em_shift_out_ee_bits(hw, data[words_written], 16);
-		/*
-		 * Toggle the CS line.  This in effect tells the EEPROM to
-		 * execute the previous command.
-		 */
-		em_standby_eeprom(hw);
-		/*
-		 * Read DO repeatedly until it is high (equal to '1').  The
-		 * EEPROM will signal that the command has been completed by
-		 * raising the DO signal. If DO does not go high in 10
-		 * milliseconds, then error out.
-		 */
-		for (i = 0; i < 200; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if (eecd & E1000_EECD_DO)
-				break;
-			usec_delay(50);
-		}
-		if (i == 200) {
-			DEBUGOUT("EEPROM Write did not complete\n");
-			return -E1000_ERR_EEPROM;
-		}
-		/* Recover from write */
-		em_standby_eeprom(hw);
-
-		words_written++;
-	}
-	/*
-	 * Send the write disable command to the EEPROM (3-bit opcode plus
-	 * 6/8-bit dummy address beginning with 10).  It's less work to
-	 * include the 10 of the dummy address as part of the opcode than it
-	 * is to shift it over the correct number of bits for the address.
-	 * This takes the EEPROM out of write/erase mode.
-	 */
-	em_shift_out_ee_bits(hw, EEPROM_EWDS_OPCODE_MICROWIRE,
-	    (uint16_t) (eeprom->opcode_bits + 2));
-
-	em_shift_out_ee_bits(hw, 0, (uint16_t) (eeprom->address_bits - 2));
-
-	return E1000_SUCCESS;
-}
-
-/******************************************************************************
- * Flushes the cached eeprom to NVM. This is done by saving the modified values
- * in the eeprom cache and the non modified values in the currently active bank
- * to the new bank.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of  word in the EEPROM to read
- * data - word read from the EEPROM
- * words - number of words to read
- *****************************************************************************/
-STATIC int32_t
-em_commit_shadow_ram(struct em_hw *hw)
-{
-	uint32_t  attempts = 100000;
-	uint32_t  eecd = 0;
-	uint32_t  flop = 0;
-	uint32_t  i = 0;
-	int32_t   error = E1000_SUCCESS;
-	uint32_t  old_bank_offset = 0;
-	uint32_t  new_bank_offset = 0;
-	uint8_t   low_byte = 0;
-	uint8_t   high_byte = 0;
-	boolean_t sector_write_failed = FALSE;
-	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
-		/*
-		 * The flop register will be used to determine if flash type
-		 * is STM
-		 */
-		flop = E1000_READ_REG(hw, FLOP);
-		for (i = 0; i < attempts; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if ((eecd & E1000_EECD_FLUPD) == 0) {
-				break;
-			}
-			usec_delay(5);
-		}
-
-		if (i == attempts) {
-			return -E1000_ERR_EEPROM;
-		}
-		/* 
-		 * If STM opcode located in bits 15:8 of flop, reset firmware
-		 */
-		if ((flop & 0xFF00) == E1000_STM_OPCODE) {
-			E1000_WRITE_REG(hw, HICR, E1000_HICR_FW_RESET);
-		}
-		/* Perform the flash update */
-		E1000_WRITE_REG(hw, EECD, eecd | E1000_EECD_FLUPD);
-
-		for (i = 0; i < attempts; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if ((eecd & E1000_EECD_FLUPD) == 0) {
-				break;
-			}
-			usec_delay(5);
-		}
-
-		if (i == attempts) {
-			return -E1000_ERR_EEPROM;
-		}
-	}
-	if ((hw->mac_type == em_ich8lan || hw->mac_type == em_ich9lan) &&
-	    hw->eeprom_shadow_ram != NULL) {
-		/*
-		 * We're writing to the opposite bank so if we're on bank 1,
-		 * write to bank 0 etc.  We also need to erase the segment
-		 * that is going to be written
-		 */
-		if (!(E1000_READ_REG(hw, EECD) & E1000_EECD_SEC1VAL)) {
-			new_bank_offset = hw->flash_bank_size * 2;
-			old_bank_offset = 0;
-			em_erase_ich8_4k_segment(hw, 1);
-		} else {
-			old_bank_offset = hw->flash_bank_size * 2;
-			new_bank_offset = 0;
-			em_erase_ich8_4k_segment(hw, 0);
-		}
-
-		sector_write_failed = FALSE;
-		/*
-		 * Loop for every byte in the shadow RAM, which is in units
-		 * of words.
-		 */
-		for (i = 0; i < E1000_SHADOW_RAM_WORDS; i++) {
-			/*
-			 * Determine whether to write the value stored in the
-			 * other NVM bank or a modified value stored in the
-			 * shadow RAM
-			 */
-			if (hw->eeprom_shadow_ram[i].modified == TRUE) {
-				low_byte = (uint8_t) 
-				    hw->eeprom_shadow_ram[i].eeprom_word;
-				usec_delay(100);
-				error = em_verify_write_ich8_byte(hw,
-				    (i << 1) + new_bank_offset, low_byte);
-
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-				else {
-					high_byte = (uint8_t)
-					    (hw->eeprom_shadow_ram
-					    [i].eeprom_word >> 8);
-					usec_delay(100);
-				}
-			} else {
-				em_read_ich8_byte(hw, (i << 1) + 
-				    old_bank_offset, &low_byte);
-				usec_delay(100);
-				error = em_verify_write_ich8_byte(hw,
-				      (i << 1) + new_bank_offset, low_byte);
-
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-				else {
-					em_read_ich8_byte(hw, (i << 1) +
-					    old_bank_offset + 1, &high_byte);
-					usec_delay(100);
-				}
-			}
-			/*
-			 * If the write of the low byte was successful, go
-			 * ahread and write the high byte while checking to
-			 * make sure that if it is the signature byte, then
-			 * it is handled properly
-			 */
-			if (sector_write_failed == FALSE) {
-				/*
-				 * If the word is 0x13, then make sure the
-				 * signature bits (15:14) are 11b until the
-				 * commit has completed. This will allow us
-				 * to write 10b which indicates the signature
-				 * is valid.  We want to do this after the
-				 * write has completed so that we don't mark
-				 * the segment valid while the write is still
-				 * in progress
-				 */
-				if (i == E1000_ICH_NVM_SIG_WORD)
-					high_byte = E1000_ICH_NVM_VALID_SIG_MASK |
-					    high_byte;
-
-				error = em_verify_write_ich8_byte(hw, (i << 1)
-				    + new_bank_offset + 1, high_byte);
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-
-			} else {
-				/*
-				 * If the write failed then break from the
-				 * loop and return an error
-				 */
-				break;
-			}
-		}
-		/*
-		 * Don't bother writing the segment valid bits if sector
-		 * programming failed.
-		 */
-		if (sector_write_failed == FALSE) {
-			/*
-			 * Finally validate the new segment by setting bit
-			 * 15:14 to 10b in word 0x13 , this can be done
-			 * without an erase as well since these bits are 11
-			 * to start with and we need to change bit 14 to 0b
-			 */
-			em_read_ich8_byte(hw, E1000_ICH_NVM_SIG_WORD * 2 + 1 +
-			    new_bank_offset, &high_byte);
-			high_byte &= 0xBF;
-			error = em_verify_write_ich8_byte(hw,
-			    E1000_ICH_NVM_SIG_WORD * 2 + 1 + new_bank_offset,
-			    high_byte);
-			/*
-			 * And invalidate the previously valid segment by
-			 * setting its signature word (0x13) high_byte to 0b.
-			 * This can be done without an erase because flash
-			 * erase sets all bits to 1's. We can write 1's to
-			 * 0's without an erase
-			 */
-			if (error == E1000_SUCCESS) {
-				error = em_verify_write_ich8_byte(hw,
-				    E1000_ICH_NVM_SIG_WORD * 2 + 1 +
-				    old_bank_offset, 0);
-			}
-			/* Clear the now not used entry in the cache */
-			for (i = 0; i < E1000_SHADOW_RAM_WORDS; i++) {
-				hw->eeprom_shadow_ram[i].modified = FALSE;
-				hw->eeprom_shadow_ram[i].eeprom_word = 0xFFFF;
-			}
-		}
-	}
-	return error;
-}
 
 /******************************************************************************
  * Reads the adapter's part number from the EEPROM
@@ -10289,59 +9784,6 @@ em_read_eeprom_ich8(struct em_hw *hw, uint16_t offset, uint16_t words,
 	return error;
 }
 
-/******************************************************************************
- * Writes a 16 bit word or words to the EEPROM using the ICH8's flash access
- * register.  Actually, writes are written to the shadow ram cache in the hw
- * structure hw->em_shadow_ram.  em_commit_shadow_ram flushes this to
- * the NVM, which occurs when the NVM checksum is updated.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of word in the EEPROM to write
- * words - number of words to write
- * data - words to write to the EEPROM
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_ich8(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	uint32_t i = 0;
-	int32_t  error = E1000_SUCCESS;
-	error = em_get_software_flag(hw);
-	if (error != E1000_SUCCESS)
-		return error;
-	/*
-	 * A driver can write to the NVM only if it has eeprom_shadow_ram
-	 * allocated.  Subsequent reads to the modified words are read from
-	 * this cached structure as well.  Writes will only go into this
-	 * cached structure unless it's followed by a call to
-	 * em_update_eeprom_checksum() where it will commit the changes and
-	 * clear the "modified" field.
-	 */
-	if (hw->eeprom_shadow_ram != NULL) {
-		for (i = 0; i < words; i++) {
-			if ((offset + i) < E1000_SHADOW_RAM_WORDS) {
-				hw->eeprom_shadow_ram[offset + i].modified =
-				    TRUE;
-				hw->eeprom_shadow_ram[offset + i].eeprom_word =
-				    data[i];
-			} else {
-				error = -E1000_ERR_EEPROM;
-				break;
-			}
-		}
-	} else {
-		/*
-		 * Drivers have the option to not allocate eeprom_shadow_ram
-		 * as long as they don't perform any NVM writes.  An attempt
-		 * in doing so will result in this error.
-		 */
-		error = -E1000_ERR_EEPROM;
-	}
-
-	em_release_software_flag(hw);
-
-	return error;
-}
 
 /******************************************************************************
  * This function does initial flash setup so that a new read/write/erase cycle
@@ -10449,20 +9891,21 @@ em_ich8_cycle_init(struct em_hw *hw)
  * hw - The pointer to the hw structure
  *****************************************************************************/
 STATIC int32_t
-em_ich8_flash_cycle(struct em_hw *hw, uint32_t timeout)
+em_ich8_flash_cycle(struct em_hw *hw, uint32_t size, uint32_t timeout)
 {
 	union ich8_hws_flash_ctrl hsflctl;
 	union ich8_hws_flash_status hsfsts;
 	int32_t  error = E1000_ERR_EEPROM;
 	uint32_t i = 0;
 
-	/* Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control */
-	if (hw->mac_type >= em_pch_spt)
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
-	else
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+	/*
+	 * Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control.
+	 * The whole register comes from us: OpenBSD reads it back and sets
+	 * the bit, and a wrong answer there turns the read into an erase.
+	 */
+	hsflctl.regval = 0;
+	hsflctl.hsf_ctrl.fldbcount = size - 1;
+	hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
 	hsflctl.hsf_ctrl.flcgo = 1;
 
 	if (hw->mac_type >= em_pch_spt)
@@ -10525,8 +9968,7 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		if (error != E1000_SUCCESS)
 			break;
 
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+		hsflctl.regval = 0;
 		/* 0b/1b corresponds to 1 or 2 byte size, respectively. */
 		hsflctl.hsf_ctrl.fldbcount = size - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
@@ -10541,7 +9983,7 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, size, ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10605,9 +10047,7 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 			break;
 
 		/* 32 bit accesses in SPT. */
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
-
+		hsflctl.regval = 0;
 		hsflctl.hsf_ctrl.fldbcount = sizeof(uint32_t) - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
 
@@ -10622,7 +10062,8 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, sizeof(uint32_t),
+		    ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10657,91 +10098,6 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 }
 
 
-/******************************************************************************
- * Writes One /two bytes to the NVM using the ICH8 flash access registers.
- *
- * hw - The pointer to the hw structure
- * index - The index of the byte/word to write.
- * size - Size of data to read, 1=byte 2=word
- * data - The byte(s) to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_write_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
-    uint16_t data)
-{
-	union ich8_hws_flash_status hsfsts;
-	union ich8_hws_flash_ctrl hsflctl;
-	uint32_t flash_linear_address;
-	uint32_t flash_data = 0;
-	int32_t  error = -E1000_ERR_EEPROM;
-	int32_t  count = 0;
-	DEBUGFUNC("em_write_ich8_data");
-
-	if (hw->mac_type >= em_pch_spt)
-		return -E1000_ERR_EEPROM;
-	if (size < 1 || size > 2 || data > size * 0xff ||
-	    index > ICH_FLASH_LINEAR_ADDR_MASK)
-		return error;
-
-	flash_linear_address = (ICH_FLASH_LINEAR_ADDR_MASK & index) +
-	    hw->flash_base_addr;
-
-	do {
-		usec_delay(1);
-		/* Steps */
-		error = em_ich8_cycle_init(hw);
-		if (error != E1000_SUCCESS)
-			break;
-
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
-		/* 0b/1b corresponds to 1 or 2 byte size, respectively. */
-		hsflctl.hsf_ctrl.fldbcount = size - 1;
-		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_WRITE;
-		E1000_WRITE_ICH_FLASH_REG16(hw, ICH_FLASH_HSFCTL,
-		    hsflctl.regval);
-		/*
-		 * Write the last 24 bits of index into Flash Linear address
-		 * field in Flash Address
-		 */
-		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
-		    flash_linear_address);
-
-		if (size == 1)
-			flash_data = (uint32_t) data & 0x00FF;
-		else
-			flash_data = (uint32_t) data;
-
-		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FDATA0, flash_data);
-		/*
-		 * check if FCERR is set to 1 , if set to 1, clear it and try
-		 * the whole sequence a few more times else done
-		 */
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
-		if (error == E1000_SUCCESS) {
-			break;
-		} else {
-			/*
-			 * If we're here, then things are most likely
-			 * completely hosed, but if the error condition is
-			 * detected, it won't hurt to give it another
-			 * try...ICH_FLASH_CYCLE_REPEAT_COUNT times.
-			 */
-			hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw,
-			    ICH_FLASH_HSFSTS);
-			if (hsfsts.hsf_status.flcerr == 1) {
-				/* Repeat for some time before giving up. */
-				continue;
-			} else if (hsfsts.hsf_status.flcdone == 0) {
-				DEBUGOUT("Timeout error - flash cycle did not"
-				    " complete.");
-				break;
-			}
-		}
-	} while (count++ < ICH_FLASH_CYCLE_REPEAT_COUNT);
-
-	return error;
-}
 
 /******************************************************************************
  * Reads a single byte from the NVM using the ICH8 flash access registers.
@@ -10766,57 +10122,7 @@ em_read_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t *data)
 	return status;
 }
 
-/******************************************************************************
- * Writes a single byte to the NVM using the ICH8 flash access registers.
- * Performs verification by reading back the value and then going through
- * a retry algorithm before giving up.
- *
- * hw - pointer to em_hw structure
- * index - The index of the byte to write.
- * byte - The byte to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_verify_write_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t byte)
-{
-	int32_t error = E1000_SUCCESS;
-	int32_t program_retries = 0;
-	DEBUGOUT2("Byte := %2.2X Offset := %d\n", byte, index);
 
-	error = em_write_ich8_byte(hw, index, byte);
-
-	if (error != E1000_SUCCESS) {
-		for (program_retries = 0; program_retries < 100;
-		    program_retries++) {
-			DEBUGOUT2("Retrying \t Byte := %2.2X Offset := %d\n",
-			    byte, index);
-			error = em_write_ich8_byte(hw, index, byte);
-			usec_delay(100);
-			if (error == E1000_SUCCESS)
-				break;
-		}
-	}
-	if (program_retries == 100)
-		error = E1000_ERR_EEPROM;
-
-	return error;
-}
-
-/******************************************************************************
- * Writes a single byte to the NVM using the ICH8 flash access registers.
- *
- * hw - pointer to em_hw structure
- * index - The index of the byte to read.
- * data - The byte to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_write_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t data)
-{
-	int32_t  status = E1000_SUCCESS;
-	uint16_t word = (uint16_t) data;
-	status = em_write_ich8_data(hw, index, 1, word);
-
-	return status;
-}
 
 /******************************************************************************
  * Reads a dword from the NVM using the ICH8 flash access registers.
@@ -10848,151 +10154,6 @@ em_read_ich8_word(struct em_hw *hw, uint32_t index, uint16_t *data)
 	return status;
 }
 
-/******************************************************************************
- * Erases the bank specified. Each bank may be a 4, 8 or 64k block. Banks are 0
- * based.
- *
- * hw - pointer to em_hw structure
- * bank - 0 for first bank, 1 for second bank
- *
- * Note that this function may actually erase as much as 8 or 64 KBytes.  The
- * amount of NVM used in each bank is a *minimum* of 4 KBytes, but in fact the
- * bank size may be 4, 8 or 64 KBytes
- *****************************************************************************/
-int32_t
-em_erase_ich8_4k_segment(struct em_hw *hw, uint32_t bank)
-{
-	union ich8_hws_flash_status hsfsts;
-	union ich8_hws_flash_ctrl hsflctl;
-	uint32_t flash_linear_address;
-	int32_t  count = 0;
-	int32_t  error = E1000_ERR_EEPROM;
-	int32_t  iteration;
-	int32_t  sub_sector_size = 0;
-	int32_t  bank_size;
-	int32_t  j = 0;
-	int32_t  error_flag = 0;
-	hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw, ICH_FLASH_HSFSTS);
-	/*
-	 * Determine HW Sector size: Read BERASE bits of Hw flash Status
-	 * register
-	 */
-	/*
-	 * 00: The Hw sector is 256 bytes, hence we need to erase 16
-	 * consecutive sectors.  The start index for the nth Hw sector can be
-	 * calculated as bank * 4096 + n * 256 01: The Hw sector is 4K bytes,
-	 * hence we need to erase 1 sector. The start index for the nth Hw
-	 * sector can be calculated as bank * 4096 10: The HW sector is 8K
-	 * bytes 11: The Hw sector size is 64K bytes
-	 */
-	if (hsfsts.hsf_status.berasesz == 0x0) {
-		/* Hw sector size 256 */
-		sub_sector_size = ICH_FLASH_SEG_SIZE_256;
-		bank_size = ICH_FLASH_SECTOR_SIZE;
-		iteration = ICH_FLASH_SECTOR_SIZE / ICH_FLASH_SEG_SIZE_256;
-	} else if (hsfsts.hsf_status.berasesz == 0x1) {
-		bank_size = ICH_FLASH_SEG_SIZE_4K;
-		iteration = 1;
-	} else if (hsfsts.hsf_status.berasesz == 0x2) {
-		if (hw->mac_type == em_ich9lan) {
-			uint32_t gfpreg, sector_base_addr, sector_end_addr;
-			gfpreg = E1000_READ_ICH_FLASH_REG(hw,
-			    ICH_FLASH_GFPREG);
-			/*
-		         * sector_X_addr is a "sector"-aligned address (4096 bytes)
-		         * Add 1 to sector_end_addr since this sector is included in
-		         * the overall size.
-		         */
-			sector_base_addr = gfpreg & ICH_GFPREG_BASE_MASK;
-			sector_end_addr = 
-			    ((gfpreg >> 16) & ICH_GFPREG_BASE_MASK) + 1;
-
-			/*
-		         * find total size of the NVM, then cut in half since the total
-		         * size represents two separate NVM banks.
-		         */
-			bank_size = (sector_end_addr - sector_base_addr)
-			    << ICH_FLASH_SECT_ADDR_SHIFT;
-			bank_size /= 2;
-			/* Word align */
-			bank_size = 
-			    (bank_size / sizeof(uint16_t)) * sizeof(uint16_t);
-
-			sub_sector_size = ICH_FLASH_SEG_SIZE_8K;
-			iteration = bank_size / ICH_FLASH_SEG_SIZE_8K;
-		} else {
-			return error;
-		}
-	} else if (hsfsts.hsf_status.berasesz == 0x3) {
-		bank_size = ICH_FLASH_SEG_SIZE_64K;
-		iteration = 1;
-	} else {
-		return error;
-	}
-
-	for (j = 0; j < iteration; j++) {
-		do {
-			count++;
-			/* Steps */
-			error = em_ich8_cycle_init(hw);
-			if (error != E1000_SUCCESS) {
-				error_flag = 1;
-				break;
-			}
-			/*
-			 * Write a value 11 (block Erase) in Flash Cycle
-			 * field in Hw flash Control
-			 */
-			hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-			    ICH_FLASH_HSFCTL);
-			hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_ERASE;
-			E1000_WRITE_ICH_FLASH_REG16(hw, ICH_FLASH_HSFCTL,
-			    hsflctl.regval);
-			/*
-			 * Write the last 24 bits of an index within the
-			 * block into Flash Linear address field in Flash
-			 * Address.  This probably needs to be calculated
-			 * here based off the on-chip erase sector size and
-			 * the software bank size (4, 8 or 64 KBytes)
-			 */
-			flash_linear_address = 
-			    bank * bank_size + j * sub_sector_size;
-			flash_linear_address += hw->flash_base_addr;
-			flash_linear_address &= ICH_FLASH_LINEAR_ADDR_MASK;
-
-			E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
-			    flash_linear_address);
-
-			error =
-			    em_ich8_flash_cycle(hw, ICH_FLASH_ERASE_TIMEOUT);
-			/*
-			 * Check if FCERR is set to 1.  If 1, clear it and
-			 * try the whole sequence a few more times else Done
-			 */
-			if (error == E1000_SUCCESS) {
-				break;
-			} else {
-				hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw,
-				    ICH_FLASH_HSFSTS);
-				if (hsfsts.hsf_status.flcerr == 1) {
-					/*
-					 * repeat for some time before giving
-					 * up
-					 */
-					continue;
-				} else if (hsfsts.hsf_status.flcdone == 0) {
-					error_flag = 1;
-					break;
-				}
-			}
-		} while ((count < ICH_FLASH_CYCLE_REPEAT_COUNT) && !error_flag);
-		if (error_flag == 1)
-			break;
-	}
-	if (error_flag != 1)
-		error = E1000_SUCCESS;
-	return error;
-}
 
 /******************************************************************************
  * Reads 16-bit words from the OTP. Return error when the word is not
