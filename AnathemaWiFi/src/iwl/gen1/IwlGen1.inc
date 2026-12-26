@@ -1332,7 +1332,7 @@ int IwlGen1Backend::protectSession()
 	t.max_frags = TE_V2_FRAG_NONE;
 	t.max_delay = 500;
 	t.interval = 1;
-	t.duration = 900;
+	t.duration = kSessionTu;
 	t.repeat = 1;
 	t.policy = TE_V2_NOTIF_HOST_EVENT_START | TE_V2_NOTIF_HOST_EVENT_END | TE_V2_START_IMMEDIATELY;
 	iwl_time_event_resp r;

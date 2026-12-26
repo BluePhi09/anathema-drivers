@@ -37,6 +37,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
 #include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
@@ -55,7 +56,6 @@ enum {
 	kScanMs = 40000,          /* 38 channels take about five seconds; joined eleven, in 33 pieces, and on a slow link each piece
 	                           * first waits up to half a second for the frames the card still has */
 	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
-	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
 	kTxFrame = 1600,
 	kNotes = 1 << 20,         /* bytes of received frames between two looks of the interrupt thread */
@@ -220,6 +220,7 @@ private:
 	void unprobe();
 	int restartIfNeeded();
 	int doScan(const WiFiScanRequest &q);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	int shake();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
@@ -906,6 +907,15 @@ int Rtw89Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uin
 	return kWiFiOK;
 }
 
+/* a leave, another join or the end of the driver came while we ask */
+bool Rtw89Backend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
+}
+
 int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 {
 	if (linkState != kLinkDown)
@@ -986,10 +996,10 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 
 	/* authentication: open system */
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		static const uint8_t open[6] = { 0, 0, 1, 0, 0, 0 };    /* algorithm 0, transaction 1, status 0 */
 		rtw_sta_tx_mgmt(0x00b0, open, sizeof open);
-		if (!(waitEvents(EV_AUTH, kAnswerMs) & EV_AUTH))
+		if (!(waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH))
 			continue;
 		IOLockLock(evLock);
 		uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
@@ -1002,6 +1012,11 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 			return kWiFiErrAuth;
 		}
 		ok = true;
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("authentication timed out");
@@ -1020,9 +1035,9 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		return wifiErr(n);
 	}
 	ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		rtw_sta_tx_mgmt(0x0000, body, (size_t)n);
-		if (!(waitEvents(EV_ASSOC, kAnswerMs) & EV_ASSOC))
+		if (!(waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC))
 			continue;
 		uint8_t ies[sizeof mgmtFrame];
 		IOLockLock(evLock);
@@ -1038,6 +1053,11 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		}
 		ok = true;
 		r = rtw_sta_associated(aid, ies, iesLen);
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");

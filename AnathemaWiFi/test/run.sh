@@ -113,6 +113,8 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# an access point that loses its answers: asked again before it is given up, in all four makers' drivers
+bash test/join_tries.sh
 # a slot that lost its power: what is kept and when it is written back
 bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
