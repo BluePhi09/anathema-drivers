@@ -487,7 +487,7 @@ static void test_receive(u32 frames)
 {
 	static u8 f[1700]; u32 i = 0, full = no_room, bad_ones = 0;
 	rx_next = rx_got = rx_wrong = rx_group = in_group = 0;
-	while (i < frames) {						/* bursts larger than what the card has buffers for */
+	for (u32 idle = 0, was = 0; i < frames && idle < 30000; idle = i == was ? idle + 1 : 0, was = i) {	/* bursts larger than what the card has buffers for; 3 s of the card's time without a single one: they don't come back */
 		rtw_os_lock();
 		for (u32 k = rnd(200); k && i < frames; k--) {
 			u32 len = data_in(f, i, in_sn, in_pn + 1, false);
