@@ -253,6 +253,9 @@ static void card_tx(int q)
 
 /* the PCI Express side with the rings has power without the rest: the driver writes the addresses before it switches the card on */
 static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >= 0x1320 && a < 0x1334); }
+#define FUSE_OTHER 0x05a40000u
+#define LDO25 R(C->id == 0xc822 ? 0x28 : 0x34)
+#define LDO25_ON (C->id == 0xc822 ? 1u << 8 : 1u << 31)
 static void reset_card(void)
 {
 	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
@@ -267,8 +270,11 @@ static void card_wrote(u32 a, u32 old)
 		if (a == C->sipi[p] && C->rf[p]) { R(C->rf[p] + (R(a) >> 20 & 0xff) * 4) = R(a) & 0xfffff; return; }
 	switch (a) {
 	case 0x04:
-		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; } R(a) &= ~0x100u; }		/* on, and at once */
+		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; R(0x30) = FUSE_OTHER; LDO25 |= LDO25_ON; } R(a) &= ~0x100u; }		/* on, and at once */
 		if (R(a) >> 9 & 1) { on = false; reset_card(); R(a) &= ~0x200u; }			/* off */
+		break;
+	case 0x30:						/* the fuses: never the command that burns, never with the voltage on */
+		if (R(a) >> 31 || (R(a) & 0x7ffc0000) != FUSE_OTHER || LDO25 & LDO25_ON) FAULT("fuse command %08x, voltage %x", R(a), LDO25 & LDO25_ON);
 		break;
 	case 0x00:
 		if ((old ^ R(a)) >> 26 & 1) card_cpu(R(a) >> 26 & 1);
@@ -746,6 +752,7 @@ int main(void)
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
+		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
 		if (round == 0) test_scan(false);
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
