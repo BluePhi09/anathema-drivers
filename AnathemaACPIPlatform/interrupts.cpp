@@ -78,7 +78,7 @@ bool AnathemaIOAPIC::addChip(uint64_t pa, UInt32 gsiBase) {
 
 bool AnathemaIOAPIC::setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId) {
     destination = lapicId;
-    if (!count) return false;
+    if (!count || !(lock = IOSimpleLockAlloc())) return false;
     vectors = IONew(IOInterruptVector, count);
     if (!vectors) return false;
     bzero(vectors, count * sizeof(IOInterruptVector));
@@ -92,6 +92,7 @@ bool AnathemaIOAPIC::setUp(IOService *platform, const OSSymbol *name, UInt32 lap
 }
 
 void AnathemaIOAPIC::route(UInt32 gsi, bool masked) {
+    open[gsi] = !masked;
     for (UInt32 i = 0; i < nchips; i++) {
         Chip &c = chips[i];
         if (gsi < c.gsiBase || gsi >= c.gsiBase + c.pins) continue;
@@ -106,6 +107,13 @@ void AnathemaIOAPIC::route(UInt32 gsi, bool masked) {
     }
 }
 
+void AnathemaIOAPIC::lockedRoute(UInt32 gsi, bool masked) {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    route(gsi, masked);
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+}
+
+// Without the lock: the other CPUs are halted by then, and none of them can have been halted holding it.
 void AnathemaIOAPIC::save(void) {
     for (UInt32 i = 0; i < nchips; i++)
         for (UInt32 p = 0; p < chips[i].pins; p++)
@@ -126,26 +134,73 @@ int AnathemaIOAPIC::getVectorType(IOInterruptVectorNumber n, IOInterruptVector *
     return (n >= 0 && (UInt32)n < count && (flags[n] & 1)) ? kIOInterruptTypeLevel : kIOInterruptTypeEdge;
 }
 bool AnathemaIOAPIC::vectorCanBeShared(IOInterruptVectorNumber, IOInterruptVector *) { return true; }
-void AnathemaIOAPIC::initVector(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, true); }
-void AnathemaIOAPIC::disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, true); }
-void AnathemaIOAPIC::enableVector(IOInterruptVectorNumber n, IOInterruptVector *) { route((UInt32)n, false); }
+void AnathemaIOAPIC::initVector(IOInterruptVectorNumber n, IOInterruptVector *) { lockedRoute((UInt32)n, true); }
+// For registerInterrupt and unregisterInterrupt, which change the client next: an interrupt at work may be about to call it.
+// They take the hard mark away themselves, but later: the client's enableInterrupt would open the pin again before that.
+void AnathemaIOAPIC::disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *vector) {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    vector->interruptDisabledHard = 0;
+    route((UInt32)n, true);
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    if (!getPlatform()->atInterruptLevel()) while (vector->interruptActive) {}
+}
+void AnathemaIOAPIC::enableVector(IOInterruptVectorNumber n, IOInterruptVector *) { lockedRoute((UInt32)n, false); }
+
+// the way from a client's interrupt to its vector, as IOInterruptController goes it itself
+struct AnInterruptSources : IOService {
+    static IOInterruptVectorNumber vector(IOService *nub, int source) {
+        return *(const IOInterruptVectorNumber *)(nub->*&AnInterruptSources::_interruptSources)[source].vectorData->getBytesNoCopy();
+    }
+};
+
+// IOInterruptController's own clears the soft mark and then looks whether handleInterrupt is at work. On x86 the look can be
+// over before the other CPU sees the mark: it then masks the pin, and nobody unmasks it any more.
+IOReturn AnathemaIOAPIC::enableInterrupt(IOService *nub, int source) {
+    IOInterruptVectorNumber gsi = AnInterruptSources::vector(nub, source);
+    IOInterruptVector *vector = &vectors[gsi];
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    if (vector->interruptDisabledSoft) {
+        vector->interruptDisabledSoft = 0;
+        if (vector->interruptDisabledHard) {
+            vector->interruptDisabledHard = 0;
+            route((UInt32)gsi, false);
+        }
+    }
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    return kIOReturnSuccess;
+}
+// The same here: the mark has to be out before IOInterruptController's looks for a handler at work.
+IOReturn AnathemaIOAPIC::disableInterrupt(IOService *nub, int source) {
+    vectors[AnInterruptSources::vector(nub, source)].interruptDisabledSoft = 1;
+    __asm__ volatile("mfence" ::: "memory");
+    return IOInterruptController::disableInterrupt(nub, source);
+}
 
 IOReturn AnathemaIOAPIC::handleInterrupt(void *, IOService *, int source) {
     int gsi = source - kAnIOAPICBase;
     if (gsi < 0 || (UInt32)gsi >= count) return kIOReturnSuccess;
     IOInterruptVector *vector = &vectors[gsi];
     vector->interruptActive = 1;
-    __asm__ volatile("mfence" ::: "memory");
-    if (!vector->interruptDisabledSoft && vector->interruptRegistered) {
-        vector->handler(vector->target, vector->refCon, vector->nub, vector->source);
-        // a level interrupt left disabled by its handler would fire again at once
-        if (vector->interruptDisabledSoft && (flags[gsi] & 1)) {
-            vector->interruptDisabledHard = 1;
-            route(gsi, true);
-        }
-    } else {
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    // unregisterInterrupt takes the soft mark away before the handler, but masks the pin first, as a second client's
+    // registerInterrupt does: a late interrupt of a pin they closed is nobody's, and theirs to open again
+    bool wanted = open[gsi] && !vector->interruptDisabledSoft;
+    if (open[gsi] && !wanted) {
         vector->interruptDisabledHard = 1;
         route(gsi, true);
+    }
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    if (wanted) {
+        vector->handler(vector->target, vector->refCon, vector->nub, vector->source);
+        // a level interrupt left disabled by its handler would fire again at once
+        if (flags[gsi] & 1) {
+            s = IOSimpleLockLockDisableInterrupt(lock);
+            if (vector->interruptDisabledSoft) {
+                vector->interruptDisabledHard = 1;
+                route(gsi, true);
+            }
+            IOSimpleLockUnlockEnableInterrupt(lock, s);
+        }
     }
     vector->interruptActive = 0;
     return kIOReturnSuccess;
