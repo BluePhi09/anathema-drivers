@@ -991,6 +991,11 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 		S.st.rx_dropped++;
 		return false;
 	}
+	/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+	if (!(h->addr1[0] & 1) && iv[3] >> 6) {
+		S.st.rx_dropped++;
+		return false;
+	}
 	r = h->addr1[0] & 1 ? &S.rx_gtk[iv[3] >> 6] : &S.rx_ptk;
 	c = anx_ccmp_replay_counter(s->data, s->len);
 	*pn = anx_ccmp_hdr_pn(iv);
