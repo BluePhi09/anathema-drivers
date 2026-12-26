@@ -8,6 +8,7 @@
 #include <sys/proc.h>
 #include <sys/signal.h>
 #include <libkern/version.h>
+#include <libkern/OSKextLib.h>
 #include "kext.h"
 #include "../accel.h"
 
@@ -322,7 +323,15 @@ bool NVCleanGPU::begin(UpFn fn, void *ctx, RecordFn record)
     pci->setBusMasterEnable(true);
     if (!setUpInterrupt()) { mk_log("no interrupt source"); return false; }
     retain();
-    if (mk_thread_start(thread, this)) { release(); mk_log("no start-up thread"); return false; }
+    // Never given back once the thread runs: RM's threads, timers and the card's writes into memory go on without this object, and
+    // an unload would take the code away under them. It is refused instead ("outstanding references").
+    OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
+    if (mk_thread_start(thread, this)) {
+        OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
+        release();
+        mk_log("no start-up thread");
+        return false;
+    }
     return true;
 }
 
