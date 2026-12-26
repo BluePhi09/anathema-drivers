@@ -38,6 +38,11 @@ for k in ("AnathemaWiFi", "AnxWiFi80211"):
     assert ids == want, (k, ids ^ want)
 # the Bluetooth driver: the same for USB; its class entry stands for all of Realtek's and MediaTek's own
 p = plistlib.load(open("../../AnathemaBTFirmware/Info.plist", "rb"))["IOKitPersonalities"].values()
+# one row for all ids of a vendor and maker: with one an id they filled the collection's description of its kexts, and there was no collection
+rows = [(q["idVendor"], "AnathemaMediaTek" in q, "AnathemaQualcomm" in q) for q in p if "idVendor" in q]
+assert len(rows) == len(set(rows)), "two rows for one vendor and maker"
+one = [(q["idVendor"], i) for q in p if "idVendor" in q for i in q.get("idProductArray") or [q["idProduct"]]]
+assert len(one) == len(set(one)), "an id for two makers"
 usb = [i for c in d["cards"] for i in c.get("usb", [])]
 ids = {f"{q['idVendor']:04x}:{i:04x}" for q in p if "idVendor" in q for i in q.get("idProductArray") or [q["idProduct"]]} | ({"0bda:0000-ffff", "0e8d:0000-ffff"} if any("AnathemaOwnIdsOnly" in q for q in p) else set())
 assert len(usb) == len(set(usb)) and ids == set(usb), ids ^ set(usb)

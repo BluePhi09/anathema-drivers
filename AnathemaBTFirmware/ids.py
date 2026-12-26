@@ -29,20 +29,27 @@ def plist():
     def row(**k):
         return {'CFBundleIdentifier': ID, 'IOClass': 'AnathemaBTFirmware', 'IOProviderClass': 'IOUSBHostDevice', 'IOProbeScore': 200000, **k}
     p = {}
-    for v, ids in [(0x8087, sorted(sum(INTEL.values(), [])))] + sorted(REALTEK.items()):
-        for i in ids:
-            p[f'{"Intel" if v == 0x8087 else "Realtek"} {v:04x}:{i:04x}'] = row(idVendor=v, idProduct=i)
-    for i, chip in MEDIATEK.items():
-        p[f'MediaTek {i}'] = row(idVendor=int(i[:4], 16), idProduct=int(i[5:], 16), AnathemaMediaTek=True)
-    for v, ids in QUALCOMM.items():
-        p[f'Qualcomm {v:04x}'] = row(idVendor=v, idProductArray=ids, AnathemaQualcomm=True)      # one row for all: the collection has little room for descriptions
+
+    # One row for all ids of a vendor: a row costs 450 bytes of the collection's description of its kexts, and that has fixed room (512 KB in older linkers;
+    # full = no collection at all). One row an id were 88 rows
+    def rows(maker, table, **k):
+        for v, ids in sorted(table.items()):
+            assert len(ids) == len(set(ids))
+            p[f'{maker} {v:04x}'] = row(idVendor=v, idProductArray=ids, **k)
+    mtk = {}
+    for i in MEDIATEK:
+        mtk.setdefault(int(i[:4], 16), []).append(int(i[5:], 16))
+    rows('Intel', {0x8087: sorted(sum(INTEL.values(), []))})
+    rows('Realtek', REALTEK)
+    rows('MediaTek', mtk, AnathemaMediaTek=True)
+    rows('Qualcomm', QUALCOMM, AnathemaQualcomm=True)
     p['Realtek and MediaTek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaOwnIdsOnly=True)
     # a row with idVendor and a class is never matched (26C62), so probe() looks at the vendor
     p['MediaTek, class told by the interfaces'] = row(bDeviceClass=0xef, bDeviceSubClass=2, bDeviceProtocol=1, AnathemaLookInside=True)
     lib = {'com.apple.iokit.IOUSBHostFamily': '1.0.1'}
     lib.update({'com.apple.kpi.' + k: '9.0' for k in ('bsd', 'iokit', 'libkern', 'mach', 'unsupported')})
     return {'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'AnathemaBTFirmware', 'CFBundleIdentifier': ID, 'CFBundleInfoDictionaryVersion': '6.0',
-            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.2.0', 'CFBundleVersion': '1.2.0',
+            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.3.0', 'CFBundleVersion': '1.3.0',
             'IOKitPersonalities': p, 'OSBundleLibraries': lib, 'OSBundleRequired': 'Root'}
 
 
