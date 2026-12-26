@@ -42,6 +42,7 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)
@@ -114,6 +115,8 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# a slot that lost its power: what is kept and when it is written back
+bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
 sh test/host/forward.sh "$t/rekey"
 OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,wpa,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
@@ -144,3 +147,4 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
 OBJS=$OI INC=$t/rekey bash test/mutants_bz.sh
 # both front ends match the same cards, each Intel one has a row
 python3 -I test/test_ids.py
+python3 -I test/test_names.py

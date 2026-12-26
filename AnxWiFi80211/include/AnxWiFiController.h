@@ -15,6 +15,7 @@
 #include "anx_scan_plan.h"
 #include "anx_beacon.h"
 #include "anx_restart.h"
+#include "../../shared/start_again.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -153,7 +154,11 @@ private:
 	IOTimerEventSource *restartTimer = nullptr;
 	int restartFails = 0;
 	AnxShortRuns shortRuns;
+	bool startAgain = false;                /* start() failed for the card's sake */
+	IOReturn quietGated();
+	bool going = false;                     /* teardown() began: no handler starts anything any more */
 	void restartLater(bool failed);
+	void startFailed();
 	void restartTick(IOTimerEventSource *t);
 	void stopScan();
 	void radioIsUp();

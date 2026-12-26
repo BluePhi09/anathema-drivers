@@ -8,7 +8,7 @@
 #include <type_traits>
 #include "../host/kit.h"
 #include "../host/two.h"
-enum { kIOPCIConfigSubSystemVendorID = 0x2c };
+#include "../host/power_gone.h"
 #include "../../src/rtw89/Rtw89Backend.cpp"
 
 extern "C" {
@@ -187,6 +187,9 @@ int main()
 		for (int n = 1 + step / 2; n <= all; n += 6 * step) one((Kind)k, n, msgs[n / step % 3], true);
 		printf("  %s: %d waits in %llu ms, sleep at %d of them\n", names[k], all, ms, runs - was);
 	}
+	fresh(); at = 0; what = "a slot without power for a moment"; twoBegin(0, goesDown);
+	T(powerGone(b, &pci), "the configuration does not come back");
+	b->powerOff();
 	int n = 0;
 	while (unload(++n)) {}
 	T(n > 5, "no waits in the start");

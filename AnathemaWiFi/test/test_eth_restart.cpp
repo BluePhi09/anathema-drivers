@@ -55,7 +55,7 @@ struct AnathemaWiFi : IOService {
 	AnathemaWiFi() { card.ctl = this; }
 	void setLinkStatus(int) {}
 	void linkChanged(int, int) { linkUp = joining = false; }
-	void joinTick(IOTimerEventSource *t); IOReturn applyPower(void *on); void radioBlocked(int why); void fatalError(int code);
+	void startFailed(); void joinTick(IOTimerEventSource *t); IOReturn applyPower(void *on); void radioBlocked(int why); void fatalError(int code);
 	void fail() { card.on = false; fatalError(-5); }
 	void power(bool on) { applyPower(on ? this : nullptr); }
 	bool next() { if (!timer.at) return false; now = timer.at; timer.at = 0; joinTick(&timer); return true; }
@@ -119,6 +119,24 @@ int main()
 			uint64_t t = now; CHECK(c.nextStart(~0ull)); CHECK(now - t <= 501); now += 1000;
 		}
 		CHECK(c.shortRuns.count == 0);
+	}
+	{       /* switched on, and the card starts at a later try only: nobody has to switch again */
+		for (int says = 0; says < 2; says++) {
+			AnathemaWiFi c; now = 1000; c.card.on = false; c.card.result = -5; c.card.says = says; c.power(true);
+			CHECK(c.nextStart(now + 3000)); CHECK(c.nextStart(now + 3000)); c.card.result = 0; CHECK(c.nextStart(now + 3000));
+			CHECK(c.card.on); CHECK(c.card.starts == 4); CHECK(!c.restartFails);
+		}
+		AnathemaWiFi c; c.card.on = false; c.card.result = kWiFiErrRadioOff; c.power(true); CHECK(!c.nextStart(~0ull));
+	}
+	{       /* a machine that sleeps every few seconds: no failure of the card, also after one it had given up on */
+		AnathemaWiFi c; now = 1000;
+		for (int i = 0; i < 20; i++) {
+			c.card.on = false; c.fatalError(kWiFiErrSlept);
+			uint64_t t = now; CHECK(c.nextStart(~0ull)); CHECK(now - t <= 501); now += 1000;
+		}
+		CHECK(c.shortRuns.count == 0);
+		c.card.result = -5; c.fail(); while (c.nextStart(~0ull)) if (c.card.starts > 100) break;
+		c.fatalError(kWiFiErrSlept); CHECK(c.nextStart(now + 1000)); CHECK(c.nextStart(now + 3000));
 	}
 	{       /* the driver goes away while the card fails: nobody uses what is gone, and no try is left behind */
 		AnathemaWiFi c; now = 1000; c.timer.setTimeoutMS(500); failsWhileStopped = true;

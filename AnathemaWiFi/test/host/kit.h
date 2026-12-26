@@ -108,7 +108,7 @@ enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturn
 enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
 	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
-enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress2 = 0x18, kIOPCIConfigSubSystemID = 0x2e };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress2 = 0x18, kIOPCIConfigBaseAddress4 = 0x20, kIOPCIMSICapability = 5, kIOPCIPCIExpressCapability = 16, kIOPCIMSIXCapability = 17, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigSubSystemID = 0x2e };
 enum { kIODirectionIn = 1, kIOMemoryMapperNone = 0x800, kIOMapReadOnly = 0x1000, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
 
 struct OSObject {
@@ -191,6 +191,7 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
 	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
+struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
@@ -204,7 +205,11 @@ struct IOPCIDevice : IOService {
 	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
 	bool master() { return cfg[kIOPCIConfigCommand] & 4; }
 	bool setBusMasterEnable(bool on) { bool was = master(); cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
-	bool setMemoryEnable(bool) { return true; }
+	bool setMemoryEnable(bool on) { cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~2) | (on ? 2 : 0); return true; }
+	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
+	uint8_t findPCICapability(uint8_t id, uint8_t *at) { for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
+	IODeviceMemory place;                   /* where macOS put it, whatever the card says */
+	IODeviceMemory *getDeviceMemoryWithRegister(int) { return &place; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
 	IOReturn configureInterrupts(int, int, int) { return 0; }
 	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX; return 0; }

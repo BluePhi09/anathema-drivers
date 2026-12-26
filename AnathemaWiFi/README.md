@@ -15,6 +15,8 @@ With `M27_WIFI_RTW89=1` (or `RTW89_FW_DIR=dir`) it also drives Realtek's RTL8852
 see [there](../AnxWiFi80211/README.md#realtek-rtl8821ce-8822be-8822ce-and-8723de).
 Atheros's Wi-Fi 4 cards of many older laptops (AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565) are always in it, with the backend in
 `src/ath9k`; they need no firmware. **No real card has run it yet**; see [Atheros](../AnxWiFi80211/README.md#atheros-ar9485-and-its-relatives).
+Qualcomm's QCA6174, QCA6164 and QCA9377 are always in it too (`src/ath10k`, firmware from the disk). **No real card has run it yet**; see
+[Qualcomm](../AnxWiFi80211/README.md#qualcomm-qca6174-qca6164-and-qca9377).
 
 This is the bring-up and fallback driver: no IO80211Family or airportd involved, so it is the first step on a new
 card, a way online when the native interface doesn't come up, and the smallest front end to copy when porting

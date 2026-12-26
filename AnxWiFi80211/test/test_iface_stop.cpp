@@ -16,9 +16,14 @@ static void thread_call_cancel_wait(thread_call_t) {}
 static void thread_call_free(thread_call_t) {}
 static void anx_CCPipe_stopPipe(void *) {}
 struct IOService {};
-struct Timer { bool onLoop = true; void cancelTimeout() {} };
-static Timer retry;                                          /* tries to start a failed card again */
-struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; } void removeEventSource(Timer *t) { t->onLoop = false; } };
+static bool gateShut;
+struct IOTimerEventSource { bool on = true; void cancelTimeout() {} void disable() { CHECK(gateShut); on = false; } };
+typedef IOTimerEventSource Timer;
+struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; }
+	template <class A, class T> int runAction(A a, T *me) { gateShut = true; int r = (me->*a)(); gateShut = false; return r; } };
+#define OSMemberFunctionCast(type, me, f) f
+#define kIOReturnSuccess 0
+typedef int IOReturn;
 
 struct AnxWiFiController;
 struct Family : IOService {
@@ -35,13 +40,15 @@ struct AnxStaInterface : Family {
 	void detach(IOService *) { detached++; }
 };
 #ifndef FRONT_BACKEND
-struct Backend { void disconnect(int) {} void powerOff() { CHECK(!retry.onLoop); } };
+struct Backend { bool *quiet; Timer *t; void disconnect(int) { CHECK(*quiet && !t->on && !gateShut); } void powerOff() {} };
 #endif
 struct Controller : IOService { void stop(IOService *) {} };
 struct AnxWiFiController : Controller {
 	typedef Controller super;
 	IOWorkLoop loop, *wq = &loop;
 	IOWorkLoop *getWorkQueue() { return wq; }
+	IOReturn quietGated();
+	bool going = false;
 	Backend *be = nullptr;
 	AnxStaInterface *iface = nullptr;
 	bool ifaceStarted = true, ifaceInFamily = true, ifaceAttached = true, baseStarted = true, pipesStarted = false;
@@ -71,15 +78,16 @@ int main()
 	unsigned total = 0; int tries = 0;
 	while (unsigned w = anxRestartWait(tries)) { total += w; tries++; CHECK(w <= 300000); if (tries > 100) break; }
 	CHECK(tries == 11); CHECK(total > 5 * 60000 && total < 15 * 60000); CHECK(anxRestartWait(1 << 30) == 0);
-	{
-		AnxWiFiController c; AnxStaInterface i; IOService pci;
-		c.iface = &i; i.ctl = &c; c.be = new Backend; c.restartTimer = &retry; c.teardown(&pci); CHECK(!retry.onLoop); CHECK(!c.restartTimer);
-	}
 	run(false, false); run(true, false); run(false, true);
 	{	/* the interface never started: attached only */
 		AnxWiFiController c; AnxStaInterface i; IOService pci;
 		c.iface = &i; i.ctl = &c; c.ifaceStarted = c.ifaceInFamily = false; baseStops = letGo = detached = 0;
 		c.teardown(&pci); CHECK(baseStops == 0); CHECK(detached == 1); CHECK(letGo == 0);
+	}
+	{	/* a restart of the card may be waiting: it must not run while the interface and the backend go */
+		AnxWiFiController c; AnxStaInterface i; IOService pci; Timer t;
+		c.iface = &i; i.ctl = &c; c.restartTimer = &t; c.be = new Backend{&c.going, &t};
+		c.teardown(&pci); CHECK(c.going); CHECK(!t.on); CHECK(!c.restartTimer);
 	}
 	printf("interface stop: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;

@@ -20,7 +20,7 @@ enum {
 	BUFS = 272, KEPT = 16,			/* the last KEPT buffers are for management and keys only */
 	BUF_SIZE = 2048, RX_SIZE = 4096, CHUNK = 32768, RX_HIGH = 16, RX_LOW = 128, RX_ALL = RX_HIGH + RX_LOW,
 	TS_ENTRIES = 512, AGGR_MOST = 32, AGGR_QUEUED = 2, TRIES = 10, TIDS = 17, NO_TID = 16, GROUP_SLOTS = 4, PAIR_SLOT = 4,
-	TICK_MS = 100, STUCK_MS = 2000, SILENT_MS = 2000, CAL_MS = 30000,
+	TICK_MS = 100, STUCK_MS = 2000, SILENT_MS = 2000, CAL_MS = 30000, FAULT_MS = 10000,
 	SCAN_ACTIVE_MS = 40, SCAN_PASSIVE_MS = 110,
 };
 enum { FROM_STATION, OWN_NULL, OWN_PROBE, OWN_BAR };
@@ -35,7 +35,7 @@ struct buf {
 	void *desc;
 };
 struct list { struct buf *first, *last; };
-struct ppdu { struct buf *first; u8 n; bool aggr; u16 id; struct a9k_choice c; u64 since; };	/* what gets one report */
+struct ppdu { struct buf *first; u8 n; bool aggr; u16 id; struct a9k_choice c; u64 since; };	/* what gets one report. SINCE: when it was queued, or the one before it was done */
 struct queue { int hw; struct ppdu p[A9K_FIFO]; u8 head, n, aggrs; struct list pending; u8 turn; int aifs, cw_min, cw_max, txop; };
 struct tid {
 	struct ieee80211_txq *txq;
@@ -74,6 +74,8 @@ struct ath9k {
 	u16 aid, own_sn;
 	bool up, muted, gone, mastered, irq, assoc, all_beacons, short_slot, cal_done, restarting, fatal, look_far, napi_on;
 	u8 pumping, again, futile;		/* futile: restarts since a frame was last reported sent */
+	u8 faults;				/* faults the chip reported, one restart each; one is forgotten every FAULT_MS */
+	u64 fault_ns;
 	s8 signal;
 	u64 heard_ns, cal_ns;
 	u8 nulls;
@@ -443,6 +445,8 @@ static void ppdu_done(u8 ac, const struct a9k_tx_report *r)
 	bool ok = r && r->ok;
 	q->head = (q->head + 1) % A9K_FIFO;
 	q->n--;
+	if (q->n)						/* its turn begins now: eight slow ones in a row take longer than STUCK_MS */
+		q->p[q->head].since = rtw_os_now_ns();
 	q->aggrs -= p.aggr;
 	if (ok && p.aggr && (!r->ba || r->tid != b->tid))
 		ok = false;					/* somebody else's block ack */
@@ -798,6 +802,18 @@ static void null_frame(bool pm)
 	pump();
 }
 
+/* a fault the chip itself reports: set up anew, but not for ever, ten times a second */
+static void faulty(const char *why)
+{
+	u64 ms = ms_since(A->fault_ns);
+	A->faults -= (u8)min((u64)A->faults, ms / FAULT_MS);
+	if (ms >= FAULT_MS)
+		A->fault_ns = rtw_os_now_ns();
+	if (++A->faults > 5)
+		return gone(why);
+	restart(why);
+}
+
 static void tick(struct work_struct *w)
 {
 	(void)w;
@@ -808,7 +824,7 @@ static void tick(struct work_struct *w)
 		return gone("no answer");
 	if (A->fatal) {
 		A->fatal = false;
-		return restart("the chip reports a fatal fault");
+		return faulty("the chip reports a fatal fault");
 	}
 	/* a lost interrupt costs a tenth of a second, not the connection */
 	A->look_far = true;
@@ -843,7 +859,7 @@ static void tick(struct work_struct *w)
 		bool lengthy = A->cal_done, done = false;
 		if (!a9k_hal_calibrate(A->hal, lengthy, &done)) {
 			A->cal_ns = rtw_os_now_ns();
-			restart("calibration failed");
+			faulty("calibration failed");
 			return;
 		}
 		if (done || lengthy) {
@@ -986,7 +1002,7 @@ static int op_start(struct ieee80211_hw *hw)
 		A->now.ht = true;
 		A->now.max_dbm = b->channels[0].max_power;
 	}
-	A->futile = 0;
+	A->futile = A->faults = 0;
 	napi_enable(&A->napi);
 	A->napi_on = true;
 	if ((ret = go(false))) {

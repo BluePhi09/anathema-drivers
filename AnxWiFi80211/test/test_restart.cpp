@@ -21,7 +21,7 @@ struct AnxWiFiController {
 	Backend card, *be = &card; Interface i, *iface = &i; IOTimerEventSource timer, *restartTimer = &timer;
 	bool radioOn = true; int restartFails = 0; AnxShortRuns shortRuns;
 	void stopScan() {} void postDriverAvailable(bool) {} void radioIsUp() {}
-	void restartLater(bool failed); void restartTick(IOTimerEventSource *t);
+	void restartLater(bool failed); void startFailed(); void restartTick(IOTimerEventSource *t);
 	void fail() { card.on = false; restartLater(true); }
 	/* on to the next try, if there is one */
 	bool next() { if (!timer.at) return false; now = timer.at; timer.at = 0; restartTick(&timer); return true; }

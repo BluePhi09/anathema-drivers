@@ -53,6 +53,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -285,6 +286,7 @@ public:
 	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                     /* ... and the front end wants it back afterwards */
 	StartGate gate;                         /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
@@ -1562,7 +1564,7 @@ void Mt76Backend::stopDevice()
 
 int Mt76Backend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
 }
 
 int Mt76Backend::start()
@@ -3375,7 +3377,7 @@ void Mt76Backend::ctlLoop()
 		if (quitting || (got & EV_QUIT))
 			break;
 		if ((got & EV_WOKE) && !up && !parked)
-			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
+			client->wifiFatalError(kWiFiErrSlept);  /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");

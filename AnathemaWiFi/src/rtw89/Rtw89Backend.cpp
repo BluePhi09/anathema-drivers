@@ -36,6 +36,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "rtw89_cards.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
@@ -51,7 +52,8 @@ enum {
 	kMaxIes = 2048,           /* elements kept of each */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
-	kScanMs = 20000,          /* two firmware scans, of 11 and 27 channels, take about five seconds */
+	kScanMs = 40000,          /* 38 channels take about five seconds; joined eleven, in 33 pieces, and on a slow link each piece
+	                           * first waits up to half a second for the frames the card still has */
 	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
 	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
@@ -150,6 +152,7 @@ private:
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
 	StartGate gate;                                         /* powerOn() or powerOff() runs: the driver may not be freed */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -673,7 +676,7 @@ void Rtw89Backend::unprobe()
 
 int Rtw89Backend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
 }
 
 int Rtw89Backend::start()
@@ -700,7 +703,7 @@ int Rtw89Backend::start()
 		r = rtw_sta_start(userMacSet ? userMac : nullptr);
 		if (r && again && !asleep) {
 			/* the card may have been without power, or its firmware dead: from the beginning, once */
-			LOG("the Realtek card did not start (%d): once more from its reset", r);
+			LOG("the card did not start (%d): once more from its reset", r);
 			unprobe();
 			r = probe();
 			if (!r)
@@ -708,7 +711,7 @@ int Rtw89Backend::start()
 		}
 	}
 	if (r) {
-		LOG("the Realtek card did not start (%d)", r);
+		LOG("the card did not start (%d)", r);
 		unprobe();
 		rtw_xnu_run(false);
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
@@ -1346,7 +1349,7 @@ void Rtw89Backend::ctlLoop()
 		__sync_synchronize();
 		if ((got & EV_WOKE) && !up) {
 			ctlBusy = false;
-			client->wifiFatalError(kWiFiErrIO);
+			client->wifiFatalError(kWiFiErrSlept);
 			continue;
 		}
 		if (!up) {

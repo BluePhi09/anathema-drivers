@@ -80,7 +80,7 @@ struct Chip : WiFiBackendClient {
 		busy = true;
 		uint32_t cpu = b->mcuCpu;
 		if (b->rd(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12) != cpu) {
-			const uint8_t *c = b->mcuBufs.va + (size_t)((cpu + kMcuRingSize - 1) % kMcuRingSize) * kMcuBuf;
+			const uint8_t *c = b->mcuBufs.va((cpu + kMcuRingSize - 1) % kMcuRingSize);
 			bool ok = command(c + sizeof(struct mt76_connac2_mcu_uni_txd));
 			b->wr(MT_TX_RING(MT7921_TXQ_MCU_WM) + 12, cpu);
 			uint8_t a[sizeof(struct mt76_connac2_mcu_rxd) + 32] = {};
@@ -125,7 +125,7 @@ struct Chip : WiFiBackendClient {
 		if (late && !open) { open = true; num = key->idx; }
 		if (!open) return 0;                    /* no key for it: not our business here */
 		uint32_t i = ring++ % b->rx[1].n;
-		uint8_t *p = b->rx[1].bufs.va + (size_t)i * kRxBuf;
+		uint8_t *p = b->rx[1].bufs.va(i);
 		uint32_t *w = (uint32_t *)p;
 		memset(p, 0, 256);
 		uint32_t n = 24 + 16 + 26 + 8 + 20;

@@ -56,6 +56,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -237,6 +238,7 @@ public:
 	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                   /* ... and the front end wants it back afterwards */
 	StartGate gate;                       /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	Req req = REQ_NONE;
@@ -2262,7 +2264,7 @@ int IwlBackend::setCountry(const char cc[2])
 
 int IwlBackend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
 }
 
 int IwlBackend::start()
@@ -3488,7 +3490,7 @@ void IwlBackend::ctlLoop()
 		if (got & EV_WOKE) {
 			if (!up && !blocked) {
 				LOG("the machine is awake again: the card starts anew");
-				client->wifiFatalError(kWiFiErrIO);
+				client->wifiFatalError(kWiFiErrSlept);
 			}
 			continue;
 		}

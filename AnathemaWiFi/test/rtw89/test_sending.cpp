@@ -5,7 +5,6 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "../host/kit.h"
-enum { kIOPCIConfigSubSystemVendorID = 0x2c };
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
 #include "../../src/rtw89/Rtw89Backend.cpp"
