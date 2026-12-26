@@ -406,6 +406,38 @@ static void asleep()
 	dev = nullptr;
 }
 
+// case 3: the device answers only some seconds after the wake (all ones or all zeros until then): the picture comes back by itself
+static void lateAfterWake()
+{
+	for (int zeros = 0; zeros < 2; zeros++) {
+		blobs = false; plug();
+		FBHW h;
+		CHECK(beginServed(h) && virtioStart(&h), "start");
+		virtioSleep(&h);
+		if (zeros) memset(bar, 0, BAR); else vanish();
+		CHECK(!virtioWake(&h), "woke without a device");
+		unsigned l = kit::lines;
+		for (int i = 0; i < 180; i++) { virtioRefresh(&h, nullptr); kit::pass(16000000); }
+		CHECK(((VGPU *)h.virt)->asleep, "back without a device");
+		mprotect(bar, BAR, PROT_READ | PROT_WRITE); gone = false;
+		powerUp();
+		for (int i = 0; i < 90; i++) { virtioRefresh(&h, nullptr); kit::pass(16000000); }
+		bool sent = false;
+		((uint32_t *)headOf(&h)->fbva)[5] ^= 1;
+		CHECK(!((VGPU *)h.virt)->asleep && virtioRefresh(&h, &sent) && sent, "zeros %d: no picture after the device came back", zeros);
+		CHECK(kit::lines - l < 6, "%u log lines", kit::lines - l);
+		// asleep again during the tries: none of them wakes the device
+		virtioSleep(&h);
+		memset(bar, 0, BAR);
+		CHECK(!virtioWake(&h), "woke without a device");
+		virtioSleep(&h);
+		powerUp();
+		for (int i = 0; i < 90; i++) { virtioRefresh(&h, nullptr); kit::pass(16000000); }
+		CHECK(((VGPU *)h.virt)->asleep, "woken in the middle of a sleep");
+		end(h);
+	}
+}
+
 // case 8: every allocation fails once, then from there on all of them
 static void noMemory()
 {
@@ -457,7 +489,7 @@ int main(int argc, char **argv)
 	struct { const char *n; std::function<void()> f; } t[] = {
 		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
-		{"asleep", asleep}, {"nomem", noMemory}};
+		{"asleep", asleep}, {"latewake", lateAfterWake}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;

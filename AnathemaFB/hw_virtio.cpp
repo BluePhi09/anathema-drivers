@@ -132,6 +132,8 @@ struct VHead {
 	uint64_t cursorPa;
 	thread_call_t cursorCall;
 	thread_call_t hideCall;          // a hide that waits a moment (see cursorShow)
+	uint32_t wakes;                  // tries left for a device that did not come back after a sleep (under g->wakeLock)
+	uint64_t wokeAt;                 // the last try
 	VGPU *g;
 };
 
@@ -788,14 +790,15 @@ static bool headAlloc(FBHW *h, uint32_t index)
 
 // reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered unless anvgpu3d=0; after a
 // wake (again) only if it was taken at the first bring-up, so the decision and its log line are made once.
-static bool bringUp(VGPU *g, bool again)
+// quiet: a later try, whose failure was said before.
+static bool bringUp(VGPU *g, bool again, bool quiet = false)
 {
-	if (!resetDevice(g)) { FB_LOG("virtio: the device does not answer (status %02x)", c8(g, C_STATUS)); return false; }
+	if (!resetDevice(g)) { if (!quiet) FB_LOG("virtio: the device does not answer (status %02x)", c8(g, C_STATUS)); return false; }
 	w8(g, C_STATUS, ST_ACK);
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER);
 	w32(g, C_DFSEL, 0); uint32_t f0 = c32(g, C_DF);
 	w32(g, C_DFSEL, 1); uint32_t f1 = c32(g, C_DF);
-	if (!(f1 & 1)) { FB_LOG("virtio: not a virtio 1.0 device (features %08x:%08x)", f1, f0); return false; }
+	if (!(f1 & 1)) { if (!quiet) FB_LOG("virtio: not a virtio 1.0 device (features %08x:%08x)", f1, f0); return false; }
 	g->edid = f0 & (1u << F_EDID);
 	g->blob = f0 & (1u << F_BLOB);
 	// whether the host's display shows blob scanouts (the VM's launcher says so: anfb_scanout=1), and whether the
@@ -1142,10 +1145,13 @@ bool virtioFlush(FBHW *h)
 static bool ownScanout(VGPU *g, VHead *v);
 static bool refreshHead(VGPU *g, VHead *v);
 
+static void wakeAgain(FBHW *h);
+
 bool virtioRefresh(FBHW *h, bool *sent)
 {
 	VHead *v = headOf(h);
 	const uint32_t before = v ? v->sends : 0;
+	if (v && v->wakes) wakeAgain(h);
 	const bool ok = refreshHead((VGPU *)h->virt, v);
 	if (sent) *sent = v && v->sends != before;
 	return ok;
@@ -1664,6 +1670,7 @@ void virtioSleep(FBHW *h)
 	IOLockLock(g->lock);
 	g->asleep = true;
 	IOLockUnlock(g->lock);
+	v->wakes = 0;
 	IOLockUnlock(g->wakeLock);
 	IOLockLock(v->modeLock);                                 // a refresh that had begun is through
 	IOLockUnlock(v->modeLock);
@@ -1671,13 +1678,18 @@ void virtioSleep(FBHW *h)
 
 // The host has forgotten everything: the first output to wake sets the device up, each one makes its resource again.
 // The picture is still in our memory and goes out whole.
-bool virtioWake(FBHW *h)
+static bool wakeHead(FBHW *h, bool retry)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
 	if (!g || !v) return false;
 	IOLockLock(g->wakeLock);
 	bool ok = !g->stopped;
+	if (retry && (!ok || !v->wakes)) { IOLockUnlock(g->wakeLock); return false; }     // asleep again, or stopped
+	// macOS sets no mode after a wake, so without another try the screen stayed black until the next sleep
+	v->wakes = retry ? v->wakes - 1 : ok ? 10 : 0;
+	const uint32_t left = v->wakes;
+	v->wokeAt = mach_absolute_time();
 	if (ok && g->asleep) {
 		g->pci->setMemoryEnable(true);
 		resetDevice(g);                                  // before the pages of what was on the queue are used again
@@ -1687,7 +1699,7 @@ bool virtioWake(FBHW *h)
 		g->generation++;
 		vg3dDeviceLost(g);
 		IOLockUnlock(g->lock);
-		ok = bringUp(g, true);
+		ok = bringUp(g, true, retry);
 		IOLockLock(g->lock);
 		g->asleep = !ok;                                 // still true: nothing is sent, so nobody waits for an answer
 		g->stuck = g->silent = false;
@@ -1707,7 +1719,25 @@ bool virtioWake(FBHW *h)
 		IOSimpleLockUnlock(g->cursorLock);
 		if (had && v->cursorCall) thread_call_enter(v->cursorCall);
 	}
-	return setMode(h, h->curMode, false);
+	ok = setMode(h, h->curMode, false);
+	IOLockLock(g->wakeLock);
+	if (ok && v->wakes == left) v->wakes = 0;                // (else it went to sleep meanwhile)
+	IOLockUnlock(g->wakeLock);
+	return ok;
+}
+
+bool virtioWake(FBHW *h) { return wakeHead(h, false); }
+
+// from the refresh: once a second, ten times
+static void wakeAgain(FBHW *h)
+{
+	VHead *v = headOf(h);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - v->wokeAt, &ns);
+	if (ns < 1000000000ull) return;
+	const bool last = v->wakes == 1;
+	if (wakeHead(h, true)) FB_LOG("virtio: output %u: the device is back after the sleep", v->index);
+	else if (last && !v->wakes) FB_LOG("virtio: output %u: the device did not come back after the sleep", v->index);
 }
 
 void virtioFree(FBHW *h)
