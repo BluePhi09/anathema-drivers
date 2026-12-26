@@ -104,6 +104,10 @@ int main()
 	v.d.assign(SIZE, 0xff);
 	T(!raidMark(SIZE, rd, &v, &failed), "a drive of ones");
 
+	T(serialListed("WD-1,S/N22", "  S/N22  ") && serialListed("WD-1,S/N22", "WD-1") && serialListed("anraid_dg_7", "ANRAID DG 7   "), "a serial number that is in the list");
+	T(!serialListed("WD-1,S/N22", "S/N2") && !serialListed("WD-1,S/N22", "S/N222") && !serialListed("WD-1,S/N22", "WD-1,S/N22") && !serialListed("WD-1", "") && !serialListed("WD-1", "   ")
+		&& !serialListed("", "WD-1") && !serialListed(",", "") && !serialListed("1", "WD-1"), "a serial number that isn't in the list");
+
 	for (const RaidMark &m : kRaidMarks) {
 		const size_t n = strlen(m.hex);
 		T(n && n % 2 == 0 && n / 2 <= MARK_MAX && m.sum <= SUM_MAX && (!m.bits || m.bits == 8 || m.bits == 16), "%s: a mark that raidMark() can't take", m.whose);

@@ -7,7 +7,10 @@
 // that lies on it say that they aren't writable, as a write-protected drive does; such a volume can be mounted, to read.
 // The drive that macOS started from is exempt: an old mark can stay on a drive that left its RAID long ago. Which drive that is, the
 // kernel knows only once it has found the system's volume; the drives seen before wait for that in early[], and no program runs yet.
-// A drive that can't be read is treated as if there were no guard. Boot argument andriveguard=0: off.
+// A drive that can't be read well enough to say whether it has a mark is treated as if it had one, unless it was found fine before;
+// so is one in a dock that calls itself removable. USB sticks and external drives without a mark stay as they are.
+// Why a drive is read-only, and what to do about it: ioreg -w0 -rd1 -k AnathemaReadOnlyBecause | grep Because
+// Boot argument andriveguard=SERIAL (or several, with commas between them): not for these drives. andriveguard=0: off, for every drive.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -20,7 +23,8 @@
 
 #define LOG(fmt, ...) IOLog("AnathemaDriveGuard: " fmt "\n", ##__VA_ARGS__)
 static const char kMount[] = "autodiskmount", kWhose[] = "AnathemaRAIDMember", kBootMedia[] = "boot-uuid-media";
-static const char kLocked[] = "AnathemaRAIDReadOnly";
+static const char kLocked[] = "AnathemaRAIDReadOnly", kFine[] = "AnathemaRAIDNoMark", kUnread[] = "unknown: it can't be read", kBecause[] = "AnathemaReadOnlyBecause";
+static char gArgument[256];                   // andriveguard, read in probe()
 
 static IOLock *gLock;                         // for early and rootKnown
 static OSArray *early;                        // marked drives that may still turn out to be the start drive
@@ -38,6 +42,40 @@ static void lockOne(IOMedia *m)
 	if (m->isWritable()) LOG("%s can't be made read-only", m->getName());
 }
 
+// the drive's serial number, "" if it has none. An adapter for USB hides the drive's own and has one itself
+static void serialOf(IOMedia *drive, char *to, size_t n)
+{
+	const int up = kIORegistryIterateRecursively | kIORegistryIterateParents;
+	OSObject *o = drive->copyProperty(kIOPropertyDeviceCharacteristicsKey, gIOServicePlane, up);
+	OSDictionary *d = OSDynamicCast(OSDictionary, o);
+	OSString *s = d ? OSDynamicCast(OSString, d->getObject(kIOPropertyProductSerialNumberKey)) : nullptr;
+	OSObject *usb = s && s->getLength() ? nullptr : drive->copyProperty("USB Serial Number", gIOServicePlane, up);
+	if (usb) s = OSDynamicCast(OSString, usb);
+	snprintf(to, n, "%s", s ? s->getCStringNoCopy() : "");
+	OSSafeReleaseNULL(usb);
+	OSSafeReleaseNULL(o);
+}
+
+// for the user, in ioreg
+static void explain(IOMedia *drive)
+{
+	char serial[128], say[512];
+	serialOf(drive, serial, sizeof serial);
+	char *s = serial, *end;
+	while (*s == ' ') s++;
+	for (end = s + strlen(s); end > s && end[-1] == ' ';) *--end = 0;
+	for (char *c = s; *c; c++) if (*c == ' ') *c = '_';
+	OSObject *w = drive->copyProperty(kWhose);
+	OSString *whose = OSDynamicCast(OSString, w);
+	if (whose && whose->isEqualTo(kUnread))
+		snprintf(say, sizeof say, "It could not be read well enough to see whether it belongs to a RAID. Plug it in again or restart. If it isn't in a RAID, the boot argument andriveguard=%s makes it an ordinary drive", *s ? s : "0");
+	else
+		snprintf(say, sizeof say, "It carries the mark of a RAID (%s), which macOS would damage. If it isn't in a RAID any more, the boot argument andriveguard=%s makes it an ordinary drive", whose ? whose->getCStringNoCopy() : "", *s ? s : "0");
+	OSSafeReleaseNULL(w);
+	drive->setProperty(kBecause, say);
+	LOG("%s is read-only. %s", drive->getName(), say);
+}
+
 // The mark first, then what is there already. A partition that appears meanwhile is in the tree before its probe() looks for the mark,
 // so one of the two finds the other.
 struct Watch { IONotifier *notifier; };
@@ -48,7 +86,10 @@ static void lockDrive(IOMedia *drive)
 	drive->setProperty(kLocked, kOSBooleanTrue);
 	lockOne(drive);
 	if (before) before->release();
-	else if (Watch *w = IONewZero(Watch, 1)) w->notifier = drive->registerInterest(gIOGeneralInterest, changed, w);
+	else {
+		explain(drive);
+		if (Watch *w = IONewZero(Watch, 1)) w->notifier = drive->registerInterest(gIOGeneralInterest, changed, w);
+	}
 	if (IORegistryIterator *it = IORegistryIterator::iterateOver(drive, gIOServicePlane, kIORegistryIterateRecursively)) {
 		if (OSOrderedSet *all = it->iterateAll()) {  // begins again when the tree changes under it
 			for (unsigned i = 0; OSObject *o = all->getObject(i); i++) if (IOMedia *m = OSDynamicCast(IOMedia, o)) lockOne(m);
@@ -56,7 +97,6 @@ static void lockDrive(IOMedia *drive)
 		}
 		it->release();
 	}
-	LOG("%s: nothing can write to it", drive->getName());
 }
 
 // A drive that reports other parameters (its size, say) is set up anew by its driver, writable like at first, and hands that on to its
@@ -105,54 +145,102 @@ static void settle(IOMedia *drive)
 	if (OSObject *w = drive->copyProperty(kWhose)) { lockDrive(drive); w->release(); }
 }
 
+// CDs, whose driver says so itself, and disk images, which are files on a drive that was looked at. Nobody's RAID
+static bool neverMember(IOMedia *m)
+{
+	if (m->isEjectable() && !m->isWritable()) return true;
+	bool file = false;
+	OSObject *o = m->copyProperty(kIOPropertyProtocolCharacteristicsKey, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents);
+	if (OSDictionary *d = OSDynamicCast(OSDictionary, o))
+		if (OSString *s = OSDynamicCast(OSString, d->getObject(kIOPropertyPhysicalInterconnectLocationKey)))
+			file = s->isEqualTo(kIOPropertyInterconnectFileKey) || s->isEqualTo(kIOPropertyInterconnectRAMKey);
+	OSSafeReleaseNULL(o);
+	return file;
+}
+
 class AnathemaDriveGuard : public IOService {
 	OSDeclareDefaultStructors(AnathemaDriveGuard)
 	IOBufferMemoryDescriptor *buf = nullptr;
 	IOMedia *media = nullptr;
 	uint64_t have = ~0ull, block = 512;         // what buf holds
-	enum { BUF = 8192 };
+	uint64_t dead = ~0ull;                      // the place that couldn't be read. Nothing more is asked then: a broken drive takes long for each answer
+	enum { BUF = 8192, TRIES = 3 };
+	bool readBlocks(uint64_t from)
+	{
+		uint64_t end;
+		clock_interval_to_deadline(2, kSecondScale, &end);
+		for (int i = 0; i < TRIES; i++) {
+			UInt64 got = 0;
+			if (i) IOSleep(50);
+			if (media->IOStorage::read(this, from, buf, nullptr, &got) == kIOReturnSuccess && got == buf->getLength()) return true;
+			if (mach_absolute_time() > end) break;
+		}
+		dead = from;
+		return false;
+	}
 	bool get(uint64_t at, uint8_t *to, uint32_t n)
 	{
 		const uint64_t from = at / block * block;   // the drive reads whole blocks
 		uint64_t len = (at + n + block - 1) / block * block - from;
 		if (len > BUF) return false;
 		if (have != from || buf->getLength() < len) {
-			UInt64 got = 0;
 			have = ~0ull;
 			buf->setLength((vm_size_t)len);
-			if (media->IOStorage::read(this, from, buf, nullptr, &got) != kIOReturnSuccess || got != len) return false;
+			if (dead != ~0ull || !readBlocks(from)) return false;
 			have = from;
 		}
 		memcpy(to, (uint8_t *)buf->getBytesNoCopy() + (at - from), n);
 		return true;
+	}
+	// whose mark the drive has; kUnread: nobody can say; nullptr: none
+	const char *look()
+	{
+		block = media->getPreferredBlockSize();
+		if (block < 512 || block > 4096 || block & (block - 1)) { LOG("%s: blocks of %llu bytes", media->getName(), block); return kUnread; }
+		if (!(buf = IOBufferMemoryDescriptor::withCapacity(BUF, kIODirectionIn))) return kUnread;
+		bool open = false, failed = false;
+		for (int i = 0; i < TRIES && !open; i++) { if (i) IOSleep(50); open = media->open(this, 0, kIOStorageAccessReader); }
+		if (!open) return kUnread;
+		auto read = [](void *c, uint64_t at, uint8_t *to, uint32_t n) { return ((AnathemaDriveGuard *)c)->get(at, to, n); };
+		const uint64_t size = media->getSize();
+		const char *whose = raidMark(size, read, this, &failed);
+		if (!whose && failed && size > 2 * block && dead == size - block) {
+			// some USB sticks and card readers count one block too many: then the drive ends before it
+			dead = ~0ull;
+			whose = raidMark(size - block, read, this, &failed);
+		}
+		media->close(this);
+		if (!whose && failed) LOG("%s can't be read at byte %llu", media->getName(), dead);
+		return whose ? whose : failed ? kUnread : nullptr;
 	}
 public:
 	// All in probe(), never in start(): the kernel calls every probe() on a drive before the first start(), the volumes appear out of
 	// the partition map's start(), and nothing says which start() comes first. From start() the mark came too late once in 30 drives.
 	IOService *probe(IOService *p, SInt32 *) override
 	{
-		uint32_t on = 1;
-		PE_parse_boot_argn("andriveguard", &on, sizeof on);
+		if (!PE_parse_boot_arg_str("andriveguard", gArgument, sizeof gArgument)) gArgument[0] = 0;
 		media = OSDynamicCast(IOMedia, p);
-		if (on && media && !(media->isWhole() && OSDynamicCast(IOBlockStorageDriver, media->getProvider()))) {
+		if (media && !(media->isWhole() && OSDynamicCast(IOBlockStorageDriver, media->getProvider()))) {
 			// a partition, or a disk that APFS makes up out of one
 			if (OSObject *o = media->copyProperty(kLocked, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents)) { lockOne(media); o->release(); }
 			return nullptr;
 		}
-		// real drives only: not the disks that APFS or a disk image makes up on top of others, nothing a person puts in and takes out
-		if (!on || !media || !media->isWhole() || media->isEjectable() || !media->getSize() || !OSDynamicCast(IOBlockStorageDriver, media->getProvider())) return nullptr;
-		block = media->getPreferredBlockSize();
-		if (block < 512 || block > 4096 || block & (block - 1)) { LOG("%s: blocks of %llu bytes: not looked at", media->getName(), block); return nullptr; }
-		if (!(buf = IOBufferMemoryDescriptor::withCapacity(BUF, kIODirectionIn))) return nullptr;
-		if (!media->open(this, 0, kIOStorageAccessReader)) { LOG("%s can't be opened: not looked at", media->getName()); return nullptr; }
-		bool failed;
-		const char *whose = raidMark(media->getSize(), [](void *c, uint64_t at, uint8_t *to, uint32_t n) { return ((AnathemaDriveGuard *)c)->get(at, to, n); }, this, &failed);
-		media->close(this);
-		if (failed) LOG("%s: parts of it can't be read%s", media->getName(), whose ? "" : ": treated as an ordinary drive");
+		if (!strcmp(gArgument, "0") || !media || !media->getSize() || neverMember(media)) return nullptr;
+		const char *whose = look();
+		if (!whose) media->setProperty(kFine, true);
+		else if (whose == kUnread) {
+			// it was fine, and is only busy, or just being erased
+			if (OSObject *o = media->copyProperty(kFine)) { o->release(); return nullptr; }
+		}
+		if (whose && gArgument[0]) {
+			char serial[128];
+			serialOf(media, serial, sizeof serial);
+			if (serialListed(gArgument, serial)) { LOG("%s: andriveguard names it: its mark (%s) doesn't count", media->getName(), whose); return nullptr; }
+		}
 		if (whose) {
 			media->setProperty(kWhose, whose);
 			media->setProperty(kMount, kOSBooleanFalse);
-			LOG("%s is a member of a RAID (%s): its volumes aren't mounted by themselves", media->getName(), whose);
+			LOG("%s: member of a RAID (%s): its volumes aren't mounted by themselves", media->getName(), whose);
 			IOLockLock(gLock);
 			const bool known = rootKnown;
 			if (!known) early->setObject(media);     // AnathemaDriveGuardRoot goes on with it
