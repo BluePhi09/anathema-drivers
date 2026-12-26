@@ -95,3 +95,6 @@ sdcard.cpp	\thost->hush(true);	;
 sdcard.cpp	if (fLooks < 20) fLooks++; else fPause = 1;	fPause = 1;
 sdcard.cpp	if (fPause < 64) fPause *= 2;	fPause *= 2;
 sdcard.cpp	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;	;
+sdcard.h	fTries < 3 ? fPauses[fTries++] : 0	fPauses[0]
+sdcard.h	return fWait && !--fWait;	return !fWait || !--fWait;
+sdcard.h	void init() { fTries = fWait = 0; }	void init() { fWait = 0; }

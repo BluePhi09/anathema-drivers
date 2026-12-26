@@ -98,6 +98,8 @@ SDAlive::State SDAlive::look(SDHost *host)
 	return fUp ? AGAIN : DOWN;
 }
 
+const uint8_t SDRetry::fPauses[3] = { 20, 60, 180 };
+
 int SDCard::identify()
 {
 	uint32_t r[4], ocr;

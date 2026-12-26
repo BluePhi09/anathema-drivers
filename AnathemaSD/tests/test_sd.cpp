@@ -234,6 +234,12 @@ int main() {
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); NEED(!B->o.pwr && !B->o.sig && !B->o.clk); NEED(B->h.start() == 0); NEED(B->c.identify() == 0); NEED(B->c.sameCard(cid)); B->sweep(); }
 	faults();
 	S("a bus of zeros never looks started, also not after a try") { NEED(B->up() == 0); B->o.zero = true; NEED(!B->h.started()); for (int i = 0; i < 3; i++) { NEED(B->h.start()); NEED(!B->h.started()); } B->o.zero = false; restart(&B->o); B->well(67); }
+	S("a card that failed gets three more tries, then waits to be pulled out") {
+		SDRetry a; a.init(); NEED(!a.due());
+		for (int want : {20, 60, 180}) { a.failed(); for (int i = 1; i < want; i++) NEED(!a.due()); NEED(a.due()); NEED(!a.due()); }
+		a.failed(); for (int i = 0; i < 1000; i++) NEED(!a.due());
+		a.init(); a.failed(); for (int i = 1; i < 20; i++) NEED(!a.due()); NEED(a.due());
+	}
 	S("tries that repeat themselves say nothing") { NEED(B->up() == 0); B->o.noReset = true; B->alive.lost(); said = 0; for (int i = 0; i < 40; i++) NEED(B->look() == SDAlive::DOWN); NEED(!said); NEED(B->h.start() && said == 1); B->o.noReset = false; restart(&B->o); B->well(66); }
 	puts("all good");
 }

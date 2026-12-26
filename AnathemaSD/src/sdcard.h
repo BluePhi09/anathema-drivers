@@ -80,6 +80,17 @@ private:
 	uint32_t fLooks, fWait, fPause;
 };
 
+/* A card that couldn't be used gets three more tries while it stays in, after about 10, 30 and 90 seconds: perhaps it was only a bad moment. */
+class SDRetry {
+public:
+	void init() { fTries = fWait = 0; }
+	void failed() { fWait = fTries < 3 ? fPauses[fTries++] : 0; }
+	bool due() { return fWait && !--fWait; }        /* asked with every look, twice a second */
+private:
+	static const uint8_t fPauses[3];
+	uint32_t fTries, fWait;
+};
+
 class SDCard {
 public:
 	void init(SDHost *host) { fHost = host; fBlocks = 0; fRetries = 0; }
