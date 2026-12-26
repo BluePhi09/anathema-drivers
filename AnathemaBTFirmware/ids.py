@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """The USB ids in Info.plist. ids.py makes Info.plist anew; ids.py list prints them (for crates/anathema-core/data/firmware.json).
-From the tables in FreeBSD's usr.sbin/bluetooth/iwmbtfw/main.c and rtlbtfw/main.c."""
+Intel's and Realtek's from the tables in FreeBSD's usr.sbin/bluetooth/iwmbtfw/main.c and rtlbtfw/main.c."""
 import os, plistlib, sys
 
 INTEL = {'7260': [0x07dc, 0x0a2a, 0x0aa7], '8260': [0x0a2b, 0x0aaa, 0x0025, 0x0026, 0x0029], '9260': [0x0032, 0x0033, 0x0035, 0x0036]}
@@ -13,6 +13,9 @@ REALTEK = {
     0x2b89: [0x8761], 0x2c4e: [0x0115], 0x2ff8: [0x3051, 0xb011], 0x6655: [0x8771], 0x7392: [0xa611, 0xc611]}
 ID = 'net.summyt.anathema.btfirmware'
 
+# usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause); MediaTek's own vendor number goes by the Bluetooth class
+MEDIATEK = {'0489:e0c8': 'MT7921', '0489:e0cd': 'MT7921 or MT7922', '0489:e0d8': 'MT7922', '0489:e111': 'MT7925', '04ca:3802': 'MT7921'}
+
 
 def plist():
     def row(**k):
@@ -21,11 +24,14 @@ def plist():
     for v, ids in [(0x8087, sorted(sum(INTEL.values(), [])))] + sorted(REALTEK.items()):
         for i in ids:
             p[f'{"Intel" if v == 0x8087 else "Realtek"} {v:04x}:{i:04x}'] = row(idVendor=v, idProduct=i)
-    p['Realtek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaRealtekOnly=True)
+    for i, chip in MEDIATEK.items():
+        p[f'MediaTek {i}'] = row(idVendor=int(i[:4], 16), idProduct=int(i[5:], 16), AnathemaMediaTek=True)
+    p['Realtek and MediaTek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaOwnIdsOnly=True)
+    p['MediaTek, class told by the interfaces'] = row(idVendor=0x0e8d, bDeviceClass=0xef, bDeviceSubClass=2, bDeviceProtocol=1, AnathemaLookInside=True)
     lib = {'com.apple.iokit.IOUSBHostFamily': '1.0.1'}
     lib.update({'com.apple.kpi.' + k: '9.0' for k in ('bsd', 'iokit', 'libkern', 'mach', 'unsupported')})
     return {'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'AnathemaBTFirmware', 'CFBundleIdentifier': ID, 'CFBundleInfoDictionaryVersion': '6.0',
-            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.0.0', 'CFBundleVersion': '1.0.0',
+            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.1.0', 'CFBundleVersion': '1.1.0',
             'IOKitPersonalities': p, 'OSBundleLibraries': lib, 'OSBundleRequired': 'Root'}
 
 
@@ -33,6 +39,7 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['list']:
         for k, v in INTEL.items():
             print(k, *(f'8087:{i:04x}' for i in v))
+        print('mediatek 0e8d:0000-ffff', *MEDIATEK)
         print('realtek 0bda:0000-ffff', *(f'{v:04x}:{i:04x}' for v, l in sorted(REALTEK.items()) for i in l))
     else:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Info.plist'), 'wb') as f:

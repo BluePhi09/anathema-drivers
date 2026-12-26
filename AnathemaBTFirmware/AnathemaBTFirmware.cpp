@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* AnathemaBTFirmware: gives Intel's and Realtek's USB Bluetooth controllers their firmware, then gets out of the way.
+/* AnathemaBTFirmware: gives Intel's, Realtek's and MediaTek's USB Bluetooth controllers their firmware, then gets out of the way.
  *
  * It takes the whole device (IOUSBHostDevice) before any other driver, asks the chip what it is (btfw.h) and
  *  - lets go at once when the chip runs already or there is nothing we could give it: start() returns false and the next
@@ -29,7 +29,10 @@ typedef uint32_t IOPMDriverAssertionLevel;
 
 #define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
 
-enum { kBuf = 1024, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda };
+enum { kBuf = 1024, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda, kVendorMediaTek = 0x0e8d };
+
+/* on the device object: it lives exactly as long as the chip keeps what we gave it */
+static const char kReady[] = "AnathemaBTReady";
 
 /* the host family has two numbers for it: IOReturn.h's, and kIOUSBTransactionTimeout of USB.h */
 static bool timedOut(IOReturn r) { return r == kIOReturnTimeout || r == (IOReturn)0xe0004051; }
@@ -114,7 +117,9 @@ private:
 	static int opEvent(void *, uint8_t *, uint32_t, uint32_t);
 	static int opOut(void *, const uint8_t *, uint32_t, uint32_t);
 	static int opIn(void *, uint8_t *, uint32_t, uint32_t);
+	static int opSetup(void *, uint8_t, uint8_t, uint16_t, uint16_t, uint8_t *, uint32_t, uint32_t);
 	static uint64_t opNow(void *) { return nowMs(); }
+	static void opSleep(void *, uint32_t ms) { IOSleep(ms); }
 	static bool opKnown(void *, const char *n) { return anx_fw_pin_index(n) >= 0; }
 	static bool opFile(void *, const char *n, const uint8_t **d, size_t *l) { return anx_fw_get(n, d, l); }
 	static void *opAlloc(size_t n) { return IOMallocData(n); }
@@ -126,7 +131,7 @@ private:
 #define super IOService
 OSDefineMetaClassAndStructors(AnathemaBTFirmware, IOService)
 
-const struct btfw_ops AnathemaBTFirmware::ops = { opControl, opEvent, opOut, opIn, opNow, opKnown, opFile, opAlloc, opRelease, opSay };
+const struct btfw_ops AnathemaBTFirmware::ops = { opControl, opEvent, opOut, opIn, opSetup, opNow, opSleep, opKnown, opFile, opAlloc, opRelease, opSay };
 
 /* ---- transfers ---- */
 
@@ -214,6 +219,28 @@ int AnathemaBTFirmware::opIn(void *c, uint8_t *buf, uint32_t size, uint32_t ms)
 	return (int)done;
 }
 
+int AnathemaBTFirmware::opSetup(void *c, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t n, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	StandardUSB::DeviceRequest q = {};
+	q.bmRequestType = type;
+	q.bRequest = request;
+	q.wValue = OSSwapHostToLittleInt16(value);
+	q.wIndex = OSSwapHostToLittleInt16(index);
+	q.wLength = OSSwapHostToLittleInt16((uint16_t)n);
+	uint32_t done = 0;
+	if (n > kBuf || me->gone)
+		return -1;
+	if (!(type & 0x80))
+		memcpy(me->ioBuf->getBytesNoCopy(), buf, n);
+	IOReturn r = me->dev->deviceRequest(me, q, me->ioBuf, done, ms);
+	if (r != kIOReturnSuccess || done > n)
+		return timedOut(r) ? BTFW_TIMEOUT : -1;
+	if (type & 0x80)
+		memcpy(buf, me->ioBuf->getBytesNoCopy(), done);
+	return (int)done;
+}
+
 /* ---- the device ---- */
 
 bool AnathemaBTFirmware::init(OSDictionary *d)
@@ -243,17 +270,31 @@ void AnathemaBTFirmware::free()
 	super::free();
 }
 
+/* for a device that says of itself only "see my interfaces": is the first one Bluetooth's? MediaTek also makes phones */
+static bool bluetoothFirst(IOUSBHostDevice *d)
+{
+	auto *c = (const uint8_t *)d->getConfigurationDescriptor(0);
+	uint32_t len = c ? c[2] | c[3] << 8 : 0;
+	for (uint32_t i = 0; i + 9 <= len && c[i] >= 2; i += c[i])
+		if (c[i + 1] == 4)
+			return c[i] >= 9 && c[i + 5] == 0xe0 && c[i + 6] == 1 && c[i + 7] == 1;
+	return false;
+}
+
 IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 {
 	auto *d = OSDynamicCast(IOUSBHostDevice, provider);
 	const StandardUSB::DeviceDescriptor *dd = d ? d->getDeviceDescriptor() : nullptr;
 	if (!dd || !super::probe(provider, score))
 		return nullptr;
-	/* the personality for the Bluetooth class is there for Realtek's own ids, the others have one each */
+	/* the personalities for a class are there for Realtek's and MediaTek's own ids, the others have one each */
 	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
-	OSObject *any = getProperty("AnathemaRealtekOnly");
-	if (any && vendor != kVendorRealtek)
+	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek)
 		return nullptr;
+	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d))
+		return nullptr;
+	if (d->getProperty(kReady))
+		return nullptr;         /* MediaTek, loaded by us: the next driver's */
 	return anxOff("btfirmware") ? nullptr : this;
 }
 
@@ -384,13 +425,13 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		location = n->unsigned32BitValue();
 	enum btfw_state st = BTFW_FAILED;
 	if (take(d)) {
-		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : BTFW_REALTEK, product);
+		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : getProperty("AnathemaMediaTek") || vendor == kVendorMediaTek ? BTFW_MEDIATEK : BTFW_REALTEK, product);
 		st = btfw_identify(&core);
 		quiet();
 	}
 	Past p = past(location, ids);
 	const char *why = nullptr;
-	bool bootloader = core.maker == BTFW_INTEL && !core.reset_first;       /* no Bluetooth at all without its firmware */
+	bool bootloader = core.maker == BTFW_MEDIATEK || (core.maker == BTFW_INTEL && !core.reset_first);       /* no Bluetooth at all without its firmware */
 	switch (st) {
 	case BTFW_RUNNING:
 		why = p.loads ? "runs with its new firmware" : "needs nothing from us";
@@ -470,6 +511,16 @@ void AnathemaBTFirmware::work()
 	quiet();
 	if (gone)
 		return;                 /* unplugged, or asleep: whoever comes next starts from the beginning */
+	if (!r && core.maker == BTFW_MEDIATEK) {
+		/* a reset might switch it off again, and its own driver elsewhere sends none: hand it over as it is */
+		LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
+		remember({ location, ids, 0, 0, 0 });
+		dev->setProperty(kReady, kOSBooleanTrue);
+		giveBack();
+		if (terminate(kIOServiceSynchronous))
+			dev->registerService();
+		return;
+	}
 	if (!r) {
 		p.loads++;
 		LOG("%s loaded in %llu ms, the device starts anew", core.files[0], nowMs() - t);

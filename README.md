@@ -85,16 +85,17 @@ with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T
 
 # AnathemaBTFirmware: firmware for USB Bluetooth controllers
 
-Intel's (8087:*) and Realtek's controllers forget their firmware when they lose power; Intel's from 2018 on are nothing but
+Intel's (8087:*), Realtek's and MediaTek's (MT7921, MT7922, MT7925) controllers forget their firmware when they lose power; Intel's from 2018 on are nothing but
 a boot loader without it. This kext takes the USB device before any other driver, asks the chip what it is, loads the
 file from the Data volume (`/private/var/db/anathema/firmware`, as the Wi-Fi drivers do) and has the device enumerated
 anew. Then, and at once when nothing is needed, `start()` returns false and the device is free: a standard controller of the
 Bluetooth USB class. It is no Bluetooth driver.
 
-- `btfw*.c`: the chips' side after FreeBSD's iwmbtfw and rtlbtfw (BSD-2-Clause), without IOKit. `AnathemaBTFirmware.cpp`: USB.
+- `btfw*.c`: the chips' side after FreeBSD's iwmbtfw and rtlbtfw (BSD-2-Clause) and Linux's btmtk.c (ISC), without IOKit.
+  MediaTek's chips get no USB reset after loading; the device carries the property `AnathemaBTReady` instead. `AnathemaBTFirmware.cpp`: USB.
 - `test/model.c`: controllers that refuse what a real one would. `test/run.sh` tests against them, `test/run.sh FIRMWARE`
   with the real files too, `test/oracle` runs FreeBSD's own programs on the same model, `test/mutate.py` breaks the code in
-  51 places and wants every one found, `test/qemu/dev-btfw.c` is the model as a USB device of QEMU.
+  73 places and wants every one found, `test/qemu/dev-btfw.c` is the model as a USB device of QEMU.
 - `ids.py` writes the USB ids into Info.plist: Intel's one by one, Realtek's and its customers' by id or class.
 - Refused with a line in the log: Realtek files with a security key, Intel controllers that want an `-iml` file first.
 - `ioreg -rc AnathemaBTFirmware` shows `AnathemaBTState`; boot argument `anx_off=btfirmware` leaves it out.

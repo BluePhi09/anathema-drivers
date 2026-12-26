@@ -74,7 +74,7 @@ static bool op_file(void *c, const char *n, const uint8_t **d, size_t *len) { (v
 static void *op_alloc(size_t n) { balance += (long)n; return malloc(n); }
 static void op_release(void *p, size_t n) { balance -= (long)n; free(p); }
 static void op_say(void *c, const char *t) { (void)c; size_t n = strlen(said); snprintf(said + n, sizeof said - n, "%s\n", t); }
-static const struct btfw_ops ops = { op_control, op_event, op_out, op_in, op_now, op_known, op_file, op_alloc, op_release, op_say };
+static const struct btfw_ops ops = { op_control, op_event, op_out, op_in, 0, op_now, 0, op_known, op_file, op_alloc, op_release, op_say };
 static struct btfw b;
 
 static void fresh(enum btfw_maker maker, uint16_t product)

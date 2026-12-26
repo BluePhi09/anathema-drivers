@@ -30,7 +30,7 @@ struct BTFW {
     FILE *out;
     char *bytes;
     QEMUTimer *timer;
-    bool was_running, said, cut;
+    bool was_running, said, cut, composite;
     Notifier suspend;
     unsigned commands, pieces, last_reset;
 };
@@ -121,6 +121,17 @@ static void btfw_control(USBDevice *dev, USBPacket *p, int request, int value, i
     if (usb_desc_handle_control(dev, p, request, value, index, length, data) >= 0) {
         return;
     }
+    if (s->m.kind == M_MTK && (request >> 8 & 0x60) == 0x40) {
+        now(s);
+        int n = model_setup(&s->m, request >> 8, request, value, index, data, length);
+        if (n < 0) {
+            p->status = USB_RET_STALL;
+        } else {
+            p->actual_length = request & 0x8000 ? n : 0;
+        }
+        after(s);
+        return;
+    }
     if (request != 0x2000 || value || index) {
         say(s, "control %04x %04x %04x refused", request, value, index);
         p->status = USB_RET_STALL;
@@ -129,7 +140,9 @@ static void btfw_control(USBDevice *dev, USBPacket *p, int request, int value, i
     now(s);
     s->commands++;
     uint16_t op = length >= 3 ? lduw_le_p(data) : 0;
-    if (s->m.running && op != 0xfc05 && op != 0x1001 && op != 0x0c03) {
+    if (s->m.kind == M_MTK && op != 0xfc6f) {
+        status(&s->m, op, op != 0x0c03);
+    } else if (s->m.kind != M_MTK && s->m.running && op != 0xfc05 && op != 0x1001 && op != 0x0c03) {
         say(s, "command %04x, answered: unknown", op);
         status(&s->m, op, 1);
     } else if (model_control(&s->m, data, length) < 0) {
@@ -200,6 +213,10 @@ static void btfw_realize(USBDevice *dev, Error **errp)
     s->was_running = s->m.running;
     s->full = (USBDescDevice) { .bcdUSB = 0x0110, .bDeviceClass = 0xe0, .bDeviceSubClass = 1, .bDeviceProtocol = 1,
                                 .bMaxPacketSize0 = 64, .bNumConfigurations = 1, .confs = &config_full };
+    if (s->composite) {
+        s->full.bDeviceClass = 0xef;
+        s->full.bDeviceSubClass = 2;
+    }
     s->high = s->full;
     s->high.bcdUSB = 0x0200;
     s->high.confs = &config_high;
@@ -230,6 +247,7 @@ static const Property props[] = {
     DEFINE_PROP_STRING("file", BTFW, file),
     DEFINE_PROP_STRING("log", BTFW, log),
     DEFINE_PROP_BOOL("cut", BTFW, cut, false),
+    DEFINE_PROP_BOOL("composite", BTFW, composite, false),
 };
 
 static void btfw_class_init(ObjectClass *klass, const void *data)
@@ -243,7 +261,7 @@ static void btfw_class_init(ObjectClass *klass, const void *data)
     uc->handle_control = btfw_control;
     uc->handle_data = btfw_data;
     uc->product_desc = "Bluetooth controller without its firmware";
-    dc->desc = "Intel or Realtek Bluetooth controller waiting for its firmware";
+    dc->desc = "Intel, Realtek or MediaTek Bluetooth controller waiting for its firmware";
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     device_class_set_props(dc, props);
 }

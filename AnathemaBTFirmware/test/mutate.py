@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Mistakes put into the core one by one; the host test has to notice each. mutate.py FIRMWARE [jobs]"""
+"""Mistakes put into the core one by one; the host test has to notice each. mutate.py FIRMWARE [jobs]; ONLY_MTK=1: MediaTek's alone"""
 import os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-C, I, R = 'btfw.c', 'btfw_intel.c', 'btfw_rtl.c'
+C, I, R, T = 'btfw.c', 'btfw_intel.c', 'btfw_rtl.c', 'btfw_mtk.c'
 M = [
     (C, 'b->evt_len > want', 'b->evt_len > want + 1'),
     (C, ' && btfw_le16(b->evt + 3) == opcode', ''),
@@ -58,7 +58,30 @@ M = [
     (R, 'if (e != 2 || r[0])', 'if (e != 2)'),
     (R, '	b->ops->release(patch, room);\n', ''),
     (R, 'kind || lmp != b->lmp_subversion', 'kind'),
+    (T, 'a[3] == op)', 'a[3])'),
+    (T, 'n >= 7 && ', ''),
+    (T, 'a[1] == n - 2 && ', ''),
+    (T, 'b->ops->now_ms(b->ctx) >= end', 'b->ops->now_ms(b->ctx) >= end + 100000'),
+    (T, ' && (version & 0xff) <= 1', ''),
+    (T, 'id == 0x7961 && !first', 'id == 0x7961'),
+    (T, 'flavor & 0x80', 'flavor & 0x40'),
+    (T, '!file || !b->ops->known(b->ctx, file)', '!file'),
+    (T, ' || n > SECTIONS_MAX', ''),
+    (T, 'len < HEADER + GLOBAL + (size_t)n * MAP', '0'),
+    (T, 'at > len || ', ''),
+    (T, ' || size > len - at', ''),
+    (T, 'r < 0 || r == HAVE)', 'r < 0)'),
+    (T, 'if (r != HAVE_BUSY)', 'if (1)'),
+    (T, 'if (i == 19)', 'if (i == 1 << 20)'),
+    (T, 'left == n ? 3 : 2', '2'),
+    (T, 'first ? 1 : left', 'first ? 2 : left'),
+    (T, 'if (btfw_le32(map + MAP_SPEC + 4))', 'if (1)'),
+    (T, 'uput(b, REG_RST_V3, v | 1)', '0'),
+    (T, 'uput(b, REG_RST, v | 1)', '0'),
+    (T, 'r = wmt(b, OP_FUNC, 0, &on, 1);', 'r = on - 1;'),
+    (T, '\t\tsubsystem_reset(b);\n', '\t\tif (r == 12345)\n\t\t\tsubsystem_reset(b);\n'),
 ]
+ONLY = [i for i, m in enumerate(M) if m[0] == T or not os.environ.get('ONLY_MTK')]
 
 def one(i):
     f, a, b = M[i]
@@ -83,9 +106,9 @@ if __name__ == '__main__':
     os.environ.setdefault('ASAN_OPTIONS', 'halt_on_error=1')
     bad = 0
     with ThreadPoolExecutor(int(sys.argv[2]) if len(sys.argv) > 2 else 4) as p:
-        for i, r in p.map(one, range(len(M))):
+        for i, r in p.map(one, ONLY):
             if not r.startswith('caught'):
                 bad += 1
                 print(f'{r}: {M[i][0]}: {M[i][1]!r} -> {M[i][2]!r}')
-    print(f'{len(M) - bad} of {len(M)} caught')
+    print(f'{len(ONLY) - bad} of {len(ONLY)} caught')
     sys.exit(bad != 0)

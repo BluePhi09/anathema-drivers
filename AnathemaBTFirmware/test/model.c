@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool gone(struct model *m);
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
 static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> 8 * i); }
@@ -52,12 +53,13 @@ bool model_set(struct model *m, const char *k, const char *s)
 #define IS(x) (!strcmp(k, #x))
 #define NUM(x) if (IS(x)) { m->x = (__typeof__(m->x))v; return true; }
 	if (IS(kind)) {
-		m->kind = !strcmp(s, "7260") ? M_7260 : !strcmp(s, "8260") ? M_8260 : !strcmp(s, "tlv") ? M_TLV : M_RTL;
+		m->kind = !strcmp(s, "7260") ? M_7260 : !strcmp(s, "8260") ? M_8260 : !strcmp(s, "tlv") ? M_TLV : !strcmp(s, "mtk") ? M_MTK : M_RTL;
 		return true;
 	}
 	if (IS(version)) { hex(m->version, 10, s); return true; }
 	NUM(vid) NUM(pid) NUM(revid) NUM(cnvi_top) NUM(cnvr_top) NUM(cnvi_bt) NUM(sbe) NUM(cce) NUM(lmp) NUM(hci_rev) NUM(hci_ver)
 	NUM(rom) NUM(key) NUM(packet) NUM(delay) NUM(stray) NUM(stubborn) NUM(lose) NUM(bad) NUM(junk) NUM(gone) NUM(running)
+	NUM(chip) NUM(revision) NUM(flavor) NUM(busy) NUM(empty)
 	return false;
 }
 
@@ -274,6 +276,131 @@ static void realtek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t l
 	status(m, op, 1);
 }
 
+/* MediaTek. Written from btmtk.c (ISC) like the driver itself: that both agree proves less than with the other makers */
+static const uint8_t *mtk_map(const struct model *m) { return m->fw + 96 + 64 * m->at_section; }
+static void mtk_skip(struct model *m)
+{
+	while (m->at_section < le32(m->fw + 44) && !le32(mtk_map(m) + 16))
+		m->at_section++;
+}
+static void mtk_reply(struct model *m, uint8_t op, uint8_t flag)
+{
+	const uint8_t r[7] = { 0xe4, 5, 2, op, 1, 0, flag };
+	int n = (int)++m->answers;
+	if (m->reply_len)
+		violation(m, "command %u before the last answer was fetched", op);
+	if (n == m->lose)
+		return;
+	memcpy(m->reply, r, sizeof r);
+	m->reply_len = 7;
+	if (n == m->junk && n % 2)
+		m->reply[1] = 9;                /* says it is longer than it is */
+	else if (n == m->junk) {
+		m->reply_len = 5;               /* whole, but without the part that counts */
+		m->reply[1] = 3;
+	}
+	if (n == m->bad)
+		m->reply[3] ^= 0x40;
+	m->fetches = m->empty;
+}
+static void mediatek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t len)
+{
+	const uint8_t *d = cmd + 8;
+	uint32_t n = len - 8;
+	if (op != 0xfc6f || len < 9 || cmd[3] != 1 || le16(cmd + 5) != n + 1) {
+		violation(m, "command %04x is none of MediaTek's", op);
+		return;
+	}
+	if (cmd[4] == 6 && cmd[7] == 0 && n == 1) {
+		mtk_skip(m);
+		if (!m->running && m->at_section != le32(m->fw + 44))
+			violation(m, "switched on without its firmware");
+		m->enabled = d[0] && !m->stubborn;
+		m->running |= m->enabled;
+		mtk_reply(m, 6, m->enabled ? 0 : 1);
+		return;
+	}
+	if (cmd[4] != 1) {
+		violation(m, "operation %u, flag %u", cmd[4], cmd[7]);
+		return;
+	}
+	if (cmd[7] == 0) {                      /* have you got this part? */
+		mtk_skip(m);
+		if (n != 53 || d[0])
+			violation(m, "a question of %u bytes", n);
+		else if (m->running)
+			mtk_reply(m, 1, 2);
+		else if (m->at_section >= le32(m->fw + 44) || memcmp(d + 1, mtk_map(m) + 12, 52))
+			violation(m, "asks for another part than %u", m->at_section);
+		else if (m->busy > 0) {
+			m->busy--;
+			mtk_reply(m, 1, 1);
+		} else {
+			m->asked = true;
+			m->got = 0;
+			mtk_reply(m, 1, 0);
+		}
+		return;
+	}
+	uint32_t size = m->asked ? le32(mtk_map(m) + 16) : 0;
+	uint8_t want = !m->got ? 1 : m->got + n == size ? 3 : 2;
+	if (!m->asked || !n || n > 250 || m->got + n > size || cmd[7] != want || (n < 250 && m->got + n != size) ||
+	    memcmp(d, m->fw + le32(mtk_map(m) + 4) + m->got, n)) {
+		violation(m, "part %u at %zu: %u wrong bytes, flag %u instead of %u", m->at_section, m->got, n, cmd[7], want);
+		return;
+	}
+	m->got += n;
+	m->pieces++;
+	if (m->got == size) {
+		m->asked = false;
+		m->at_section++;
+	}
+	mtk_reply(m, 1, 2);
+}
+
+int model_setup(struct model *m, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t len)
+{
+	uint32_t reg = (uint32_t)value << 16 | index;
+	if (gone(m))
+		return M_GONE;
+	if (m->kind != M_MTK)
+		return M_STALL;
+	if (type == 0xc0 && request == 1 && value == 48 && !index && len == 64) {
+		if (!m->reply_len || m->fetches) {
+			m->fetches -= m->fetches != 0;
+			return 0;
+		}
+		uint32_t n = m->reply_len;
+		memcpy(buf, m->reply, n);
+		m->reply_len = 0;
+		return (int)n;
+	}
+	if (type == 0xc0 && request == 0x63 && len == 4) {
+		put32(buf, reg == 0x70010200 ? m->chip : reg == 0x80021004 ? m->revision : reg == 0x70010020 ? m->flavor : 0);
+		return 4;
+	}
+	if (type == 0xde && request == 1 && len == 4) {
+		put32(buf, reg == 0x70002510 ? 0x100 : reg == 0x70002610 || reg == 0x70028610 ? m->reg_rst : 0);
+		return 4;
+	}
+	if (type == 0x5e && request == 2 && len == 4) {
+		uint32_t v = le32(buf);
+		if (reg == 0x70002610 || reg == 0x70028610) {
+			if (v & 1) {            /* the Bluetooth half starts from nothing */
+				m->running = m->enabled = m->asked = false;
+				m->at_section = m->reply_len = 0;
+				m->got = 0;
+				m->resets++;
+			}
+			m->reg_rst = v;
+		} else if (reg != 0x74011890 && reg != 0x74000024 && reg != 0x74000308)
+			violation(m, "writes register %08x", reg);
+		return 4;
+	}
+	violation(m, "control transfer %02x %02x", type, request);
+	return M_STALL;
+}
+
 static bool gone(struct model *m)
 {
 	return m->gone && (int)++m->transfers >= m->gone;
@@ -293,7 +420,9 @@ int model_control(struct model *m, const uint8_t *cmd, uint32_t len)
 		violation(m, "command %04x before the last answer was read", op);
 	if (!harmless)
 		trace(m, 'c', cmd, len);
-	if (m->kind == M_RTL)
+	if (m->kind == M_MTK)
+		mediatek(m, op, cmd, len);
+	else if (m->kind == M_RTL)
 		realtek(m, op, cmd, len);
 	else
 		intel(m, op, cmd, len);

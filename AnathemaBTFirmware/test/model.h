@@ -14,7 +14,7 @@ struct m_event { uint64_t due; uint16_t len, at; uint8_t b[257]; };
 
 struct model {
 	/* --- what it is; model_set() */
-	enum { M_7260, M_8260, M_TLV, M_RTL } kind;
+	enum { M_7260, M_8260, M_TLV, M_RTL, M_MTK } kind;
 	uint16_t vid, pid;
 	uint8_t version[10];            /* 7260, 8260: status, platform, variant, revision, fw variant, fw revision, ... */
 	uint16_t revid;
@@ -30,7 +30,15 @@ struct model {
 	bool stray;                     /* an event nobody asked about before every answer */
 	bool stubborn;                  /* takes the firmware, and is the same as before afterwards */
 	int lose, bad, junk, gone;      /* the n-th answer: missing, with an error, with bytes too many; the n-th transfer: unplugged */
+	uint32_t chip, revision, flavor;        /* MediaTek: the three registers */
+	int busy;                       /* so many times "being loaded" before it says "not there" */
+	unsigned empty;                 /* so many fetches without a byte before every answer */
 	/* --- state */
+	unsigned at_section, fetches;
+	bool asked, enabled;
+	uint32_t reg_rst;
+	uint8_t reply[64];
+	unsigned reply_len;
 	bool running, manufacturer, loaded, booting, ddc_ok, failed;
 	uint64_t now;
 	struct m_event ev[16], in[4];
@@ -51,5 +59,6 @@ int model_control(struct model *m, const uint8_t *cmd, uint32_t len);
 int model_event(struct model *m, uint8_t *buf, uint32_t size, uint32_t ms);
 int model_bulk_out(struct model *m, const uint8_t *d, uint32_t len);
 int model_bulk_in(struct model *m, uint8_t *buf, uint32_t size, uint32_t ms);
+int model_setup(struct model *m, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t len);
 void model_usb_reset(struct model *m);
 #endif

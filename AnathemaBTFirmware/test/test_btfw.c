@@ -80,7 +80,7 @@ static void op_say(void *c, const char *t)
 	size_t n = strlen(said);
 	snprintf(said + n, sizeof said - n, "%s\n", t);
 }
-static const struct btfw_ops ops = { op_control, op_event, op_out, op_in, op_now, op_known, op_file, op_alloc, op_release, op_say };
+static const struct btfw_ops ops = { op_control, op_event, op_out, op_in, 0, op_now, 0, op_known, op_file, op_alloc, op_release, op_say };
 
 struct outcome { enum btfw_state state; int loaded; uint64_t ms; };
 

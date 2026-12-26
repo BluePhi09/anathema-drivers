@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>Intel 8087:0025</key>
@@ -199,6 +199,112 @@
 			<integer>2730</integer>
 			<key>idVendor</key>
 			<integer>32903</integer>
+		</dict>
+		<key>MediaTek 0489:e0c8</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>57544</integer>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
+		<key>MediaTek 0489:e0cd</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>57549</integer>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
+		<key>MediaTek 0489:e0d8</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>57560</integer>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
+		<key>MediaTek 0489:e111</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>57617</integer>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
+		<key>MediaTek 04ca:3802</key>
+		<dict>
+			<key>AnathemaMediaTek</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProduct</key>
+			<integer>14338</integer>
+			<key>idVendor</key>
+			<integer>1226</integer>
+		</dict>
+		<key>MediaTek, class told by the interfaces</key>
+		<dict>
+			<key>AnathemaLookInside</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>bDeviceClass</key>
+			<integer>239</integer>
+			<key>bDeviceProtocol</key>
+			<integer>1</integer>
+			<key>bDeviceSubClass</key>
+			<integer>2</integer>
+			<key>idVendor</key>
+			<integer>3725</integer>
 		</dict>
 		<key>Realtek 0489:e085</key>
 		<dict>
@@ -1070,9 +1176,9 @@
 			<key>idVendor</key>
 			<integer>29586</integer>
 		</dict>
-		<key>Realtek Bluetooth class</key>
+		<key>Realtek and MediaTek Bluetooth class</key>
 		<dict>
-			<key>AnathemaRealtekOnly</key>
+			<key>AnathemaOwnIdsOnly</key>
 			<true/>
 			<key>CFBundleIdentifier</key>
 			<string>net.summyt.anathema.btfirmware</string>
