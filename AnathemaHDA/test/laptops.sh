@@ -3,7 +3,7 @@
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/IOKit/audio" "$T/IOKit/pci" "$T/kern" "$T/pexpert"
-for h in IOLib IOBufferMemoryDescriptor IOFilterInterruptEventSource IOTimerEventSource IOLocks pci/IOPCIDevice audio/IOAudioDevice audio/IOAudioEngine \
+for h in IOLib IOMessage IOWorkLoop IOBufferMemoryDescriptor IOFilterInterruptEventSource IOTimerEventSource IOLocks pci/IOPCIDevice audio/IOAudioDevice audio/IOAudioEngine \
          audio/IOAudioStream audio/IOAudioLevelControl audio/IOAudioSelectorControl audio/IOAudioToggleControl audio/IOAudioDefines audio/IOAudioBlitterLibDispatch; do
   echo '#ifdef __cplusplus
 #include "fakeaudio.h"

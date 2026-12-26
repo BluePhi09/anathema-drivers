@@ -18,6 +18,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
+#include "../shared/pci_back.h"
 #include "azalia/azalia.h"
 #include "hdmi.h"
 
@@ -132,6 +133,7 @@ private:
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
+	struct AnaPCIBack back = {};	// what macOS wrote into its configuration space
 	bool lost = false;	// not asleep but gone: looked for again
 	UInt32 tries = 0;
 	bool over = false;	// stopped for good

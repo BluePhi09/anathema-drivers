@@ -55,6 +55,26 @@ static void allFaults()
 		answers = -1;
 	}
 
+	// its power was gone in use and took its addresses along: they are written back, those of another card in its place are not.
+	// It stays away for longer than it is looked for: the next sound finds it
+	for (int how = 0; how < 3; how++) {
+		who = how == 0 ? "addresses lost" : how == 1 ? "another card in its place" : "back after it was given up"; chip = good; newMachine();
+		badPCI->configWrite32(0x10, 0x81100004); badPCI->configWrite16(4, 0x406); badPCI->configWrite32(0x2c, 0x12345678);
+		badPCI->addressed = [] { answers = -1; };
+		ok(dev->initHardware(badPCI), "no start"); out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart(); IOAudioControl *vol = control(out, 1); said.clear();
+		answers = 0; memset(badPCI->cfg + 4, 0, 0x28); if (how == 1) badPCI->configWrite16(2, 0x4321); if (how == 2) badPCI->configWrite32(0, 0xffffffff);
+		for (int i = 0; i < 20; i++) turn(vol, vol->hi - i % 5);
+		again();
+		if (how == 0) ok(!dev->asleep && badPCI->configRead32(0x10) == 0x81100004 && badPCI->configRead16(4) & 2, "not back (address %x)", badPCI->configRead32(0x10));
+		if (how == 1) ok(dev->asleep && !badPCI->configRead32(0x10), "the other card got the address %x", badPCI->configRead32(0x10));
+		if (how == 2) {
+			for (int i = 0; i < 50; i++) again();
+			ok(dev->asleep && !dev->again->armed, "not given up"); ok(out->performAudioEngineStart() && dev->again->armed, "a sound does not make it look"); again(); ok(!dev->again->armed, "looks more than once for a sound");
+			badPCI->configWrite32(0, 0x8086); out->performAudioEngineStart(); again(); ok(!dev->asleep && !out->performAudioEngineStart(), "the next sound does not find it");
+		}
+		answers = -1;
+	}
+
 	// stopped, twice, and started without success
 	who = "stop"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start"); dev->engines[kAnaHDAOutput]->performAudioEngineStart();
 	dev->stop(badPCI); dev->stop(badPCI); t = waited; UInt32 r; ok(!dev->command(0x000f0000, &r) && waited == t, "a verb after the end");

@@ -18,7 +18,8 @@ typedef int IOReturn; typedef uint32_t IOOptionBits; typedef uint64_t IOByteCoun
 #define IOMax(a, b) ((a) > (b) ? (a) : (b))
 enum { kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
 enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryMapperNone = 0x800, kIOInterruptTypePCIMessaged = 0x10000 };
-enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigBaseAddress0 = 0x10 };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigCommand = 4, kIOPCIMSICapability = 5, kIOPCIMSIXCapability = 0x11,
+	kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2 };
 #define FOURCC(a, b, c, d) ((UInt32)(a) << 24 | (b) << 16 | (c) << 8 | (d))
 enum : UInt32 { kIOAudioSelectorControlSelectionValueInternalSpeaker = FOURCC('i','s','p','k'),
 	kIOAudioSelectorControlSelectionValueHeadphones = FOURCC('h','d','p','n'), kIOAudioSelectorControlSelectionValueLine = FOURCC('l','i','n','e'),
@@ -71,7 +72,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 };
 struct IOEventSource : OSObject {};
 struct IOInterruptEventSource : IOEventSource { void enable() {} void disable() {} };
-struct IOWorkLoop { IOReturn addEventSource(IOEventSource *) { return 0; } void removeEventSource(IOEventSource *) {} };
+struct IOWorkLoop { typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *); IOReturn runAction(Action f, OSObject *o, void *a) { return f(o, a, 0, 0, 0); } IOReturn addEventSource(IOEventSource *) { return 0; } void removeEventSource(IOEventSource *) {} };
 struct IOFilterInterruptEventSource : IOInterruptEventSource { int pending;
 	template <class A, class B, class C, class D> static IOFilterInterruptEventSource *filterInterruptEventSource(A, B, C, D, int) { return noMemory() ? nullptr : new IOFilterInterruptEventSource; }
 	void signalInterrupt() { pending = 1; } };
@@ -79,7 +80,7 @@ extern int gpuArg;
 static inline bool PE_parse_boot_argn(const char *, void *v, int) { *(int *)v = gpuArg; return gpuArg; }
 struct IOTimerEventSource : IOEventSource { bool armed; int ms; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return noMemory() ? nullptr : new IOTimerEventSource; }
 	void setTimeoutMS(int t) { armed = true; ms = t; } void cancelTimeout() { armed = false; } };
-struct IOMemoryMap : OSObject { uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
+struct IOMemoryMap : OSObject { UInt64 getLength() { return 0x4000; } uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
 struct IOService : OSObject { IOService *above, *below; bool ending; bool isInactive() { return ending; } IOService *getProvider() { return above; } IOService *getChildEntry(int) { return below; }
 	virtual int getPowerState() { return 2; } virtual void detachFromChild(IOService *) { below = nullptr; } virtual void detach(IOService *p) { p->detachFromChild(this); } };
 enum { gIOServicePlane, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 0x10 };
@@ -92,6 +93,7 @@ struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
 	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
 	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
+	void configWrite32(int o, UInt32 v) { configWrite16(o, v); configWrite16(o + 2, v >> 16); if (o == 0x10 && v && addressed) addressed(); } void (*addressed)();
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessaged; return i ? -1 : 0; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { if (noMemory()) return nullptr; auto *m = new IOMemoryMap; m->va = (uintptr_t)bar; return m; } };
 struct IOAudioSampleRate { UInt32 whole, fraction; };
