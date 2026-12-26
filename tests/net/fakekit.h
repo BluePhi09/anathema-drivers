@@ -155,6 +155,7 @@ struct IOService : OSObject {
 	virtual bool start(IOService *) { return true; }
 	virtual void stop(IOService *) {}
 	virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
+	virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
 	virtual void close(IOService *) {} virtual bool isOpen(IOService * = NULL) { return false; }
 	virtual void systemWillShutdown(IOOptionBits) {}
 	virtual IOReturn registerWithPolicyMaker(IOService *) { return kIOReturnUnsupported; }
