@@ -146,7 +146,7 @@ struct rge_softc {
 	void			*sc_cfg_ctx;
 	int			sc_waitfails;	/* accesses of this setup that never ended: see rge_dead */
 	int			sc_goneSaid;	/* the log has the line about it */
-	uint32_t		sc_idleintrs;	/* interrupts without work since the last tick */
+	uint32_t		sc_idleintrs;	/* interrupts without work, in a row */
 	struct AnaCard		sc_card;	/* how long a call may still wait, and when to set a stopped chip up again */
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
@@ -184,8 +184,9 @@ int rge_begin(struct rge_softc *sc, uint32_t ms);
  * the chip counts as dead: the rest return at once and rge_init fails. */
 #define RGE_DEAD_WAITS	8
 static inline int rge_dead(const struct rge_softc *sc) { return sc->sc_waitfails >= RGE_DEAD_WAITS; }
-/* interrupts in one second that brought nothing: more than this is a stuck status bit, off until the next tick */
-#define RGE_IDLE_INTRS	20000
+/* interrupts in a row that brought nothing: more than this is a stuck status bit, off until the next tick. In a row: with
+ * moderation by the chip's timer every second one is empty on a healthy link */
+#define RGE_IDLE_INTRS	200
 /* seconds a queued frame may stand still before the chip is reset */
 #define RGE_TX_TIMEOUT	5
 
@@ -201,6 +202,7 @@ void	rge_stop(struct rge_softc *);
 void	rge_iff(struct rge_softc *);
 int	rge_intr(struct rge_softc *);
 int	rge_rxeof(struct rge_softc *);
+uint32_t rge_rx_word(struct rge_softc *, int i);
 int	rge_txeof(struct rge_softc *);
 int	rge_encap(struct rge_softc *, int idx, int len);
 void	rge_txstart(struct rge_softc *);

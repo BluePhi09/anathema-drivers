@@ -1154,7 +1154,7 @@ rge_begin(struct rge_softc *sc, uint32_t ms)
 #ifndef RGE_HOST_TEST
 	sc->sc_card.alive = (volatile uint32_t *)(sc->rge_regs + RGE_TXCFG);
 #endif
-	return (anaBegin(&sc->sc_card, ms));
+	return (anaBegin(&sc->sc_card, ms) && !rge_gone(sc));
 }
 
 /* how often to look whether an access has ended, once a microsecond; and what came of it */
@@ -1350,11 +1350,22 @@ rge_get_link_status(struct rge_softc *sc)
 	return (status != 0xffff && (status & RGE_PHYSTAT_LINK) ? 1 : 0);
 }
 
-/* the card no longer answers: every register reads as ones */
+/* the card no longer answers: every register reads as ones; or it answers for no chip we know (all zeros, after a loss of
+ * power or behind a sick bridge): changing single bits of such registers would write the nonsense back. Read twice, so that
+ * one bad read does not stop a card that works. */
 int
 rge_gone(struct rge_softc *sc)
 {
-	return (RGE_READ_4(sc, RGE_TXCFG) == 0xffffffff);
+	uint32_t v = 0;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		v = RGE_READ_4(sc, RGE_TXCFG);
+		if (v != 0xffffffff && (!sc->rge_hwrev ||
+		    (v & RGE_TXCFG_HWREV) == sc->rge_hwrev))
+			return (0);
+	}
+	return (1);
 }
 
 /* ---- if_rge.c, the parts that meet the OS: adapted to fixed buffers and the IOKit side ---- */
@@ -2080,6 +2091,15 @@ rge_rxcsum(struct rge_softc *sc, uint32_t cmdsts, uint32_t extsts)
  * rge_rxeof: frames are copied out of the slot's buffer to the IOKit side and the descriptor goes straight back
  * to the chip. A frame spanning descriptors (larger than a 2 KB buffer: not possible at MTU 1500) is dropped.
  */
+/* the status word of one place in the receive ring */
+uint32_t
+rge_rx_word(struct rge_softc *sc, int i)
+{
+	return (letoh32((sc->rge_flags & RGE_FLAG_RXDESCV2) ?
+	    ((volatile struct rge_rx_desc_v2 *)sc->rge_rx_list)[i].rx_qword0.rge_cmdsts :
+	    ((volatile struct rge_rx_desc *)sc->rge_rx_list)[i].hi_qword1.rx_qword4.rge_cmdsts));
+}
+
 int
 rge_rxeof(struct rge_softc *sc)
 {
@@ -2358,7 +2378,9 @@ rge_intr(struct rge_softc *sc)
 		rge_setup_intr(sc, RGE_IMTYPE_SIM);
 	}
 
-	if (!rv && !(status & RGE_ISR_LINKCHG) && ++sc->sc_idleintrs > RGE_IDLE_INTRS)
+	if (rv || (status & RGE_ISR_LINKCHG))
+		sc->sc_idleintrs = 0;
+	else if (++sc->sc_idleintrs > RGE_IDLE_INTRS)
 		return (claimed);	/* a status bit that never clears: rge_tick turns them on again */
 	RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
 
@@ -2397,7 +2419,7 @@ rge_tick(struct rge_softc *sc)
 void
 rge_fault(struct rge_softc *sc)
 {
-	if (anaFailed(&sc->sc_card))
+	if (anaTrouble(&sc->sc_card))
 		rge_init(sc);
 	else
 		rge_stop(sc);

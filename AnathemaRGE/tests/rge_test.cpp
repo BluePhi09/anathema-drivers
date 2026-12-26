@@ -175,13 +175,14 @@ static void faultTest(uint32_t rev) {
 	/* a bus error that never clears: set up again once at once, then after pauses */
 	resets = 0; sc.sc_card.pause = 0; syserr = RGE_ISR_SYSTEM_ERR; sc.rge_intrs |= RGE_ISR_SYSTEM_ERR;
 	for (int t = 0; t < 120; t++) { for (int i = 0; i < 100; i++) { rge_intr(&sc); sc.rge_intrs |= RGE_ISR_SYSTEM_ERR; } rge_recover(&sc); }
-	CHECK(resets > 4 && resets < 60);
+	if (!(resets > 4 && resets < 130)) printf("  %d resets\n", resets);
+	CHECK(resets > 4 && resets < 130);
 	/* a status bit that never clears and brings nothing: off after a while, on again with the tick */
 	syserr = 0; sc.sc_card.pause = 0; CHECK(rge_init(&sc) == 0);
 	syserr = RGE_ISR_PCS_TIMEOUT | (sc.rge_intrs & ~(RGE_ISR_SYSTEM_ERR | RGE_ISR_LINKCHG));
 	uint32_t imr = 1; int n = 0;
 	for (; n < 200000 && imr; n++) { rge_intr(&sc); memcpy(&imr, R + RGE_IMR, 4); }
-	CHECK(n < 30000);
+	CHECK(n < 1000);
 	syserr = 0; rge_tick(&sc); memcpy(&imr, R + RGE_IMR, 4); CHECK(imr == sc.rge_intrs);
 	/* stop twice, and with the card gone */
 	rge_stop(&sc); rge_stop(&sc); gone = 1; alive = ~0u; waited = 0; rge_stop(&sc); CHECK(waited < 100000); gone = 0; alive = 0;

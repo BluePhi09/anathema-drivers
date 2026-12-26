@@ -15,6 +15,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_back.h"
+#include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -85,6 +86,7 @@ private:
     struct rl_softc sc;
     IOPCIDevice *pci;
     AnaPCIBack back;
+    AnaRxWatch rxWatch;
     uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
@@ -376,6 +378,11 @@ void AnathemaRE::tick(IOTimerEventSource *src) {
     re_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls re_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) resetChip("nothing sent for 5 s");
+    if (int look = anaRxLook(&rxWatch, sc.rl_rx_considx, sc.rl_rx_desc_cnt,
+            [this](uint32_t i) { return ((volatile struct rl_desc *)sc.rl_rx_list)[i].rl_cmdstat & OSSwapHostToLittleInt32(RL_RDESC_STAT_OWN); })) {
+        if (look == kRxServe) serve();
+        else resetChip("receiving stands still");
+    }
     updateLink();
     updateStats();
     /* the receiver has no timer in re(4): it stands still when the chip counts frames it had no place for, second after

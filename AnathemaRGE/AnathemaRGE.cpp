@@ -20,6 +20,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_back.h"
+#include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -90,6 +91,7 @@ private:
     struct rge_softc sc;
     IOPCIDevice *pci;
     AnaPCIBack back;
+    AnaRxWatch rxWatch;
     uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
@@ -114,7 +116,7 @@ private:
     bool attached;       /* the chip is set up: power changes before that have nothing to do */
     bool asleep;
     struct rge_lostintr lost;
-    bool lossyLogged;
+    bool lossyLogged, noneLogged;
     uint32_t pollTicks;
     int linkSpeed;
     int linkFdx;
@@ -127,6 +129,7 @@ private:
     bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
     void freeDma(DmaBlock &b);
     void serve();
+    void restart(const char *why);
     void quiesce();
     void updateLink();
     void updateStats();
@@ -333,6 +336,18 @@ void AnathemaRGE::kickTx(IOInterruptEventSource *, int) {
     if (enabled && !asleep && sc.sc_running) rge_txstart(&sc);
 }
 
+/* The chip stands still: one line with what it says of itself, then set it up again */
+void AnathemaRGE::restart(const char *why) {
+    if (!sc.sc_card.pause) LOG("%s: chip reset; tx prod %d cons %d, rx at %d (%08x), isr %08x imr %08x cmd %02x", why,
+        sc.rge_txq_prodidx, sc.rge_txq_considx, sc.rge_rxq_considx, rge_rx_word(&sc, sc.rge_rxq_considx),
+        RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
+    watchdogs++;
+    if (stats) stats->outputErrors++;
+    rge_fault(&sc);
+    txUnkicked = 0;
+    txDone();   /* the ring is empty now, and no interrupt will tell a stalled queue */
+}
+
 void AnathemaRGE::tick(IOTimerEventSource *src) {
     if (!enabled || asleep) return;
     if (anaPCIBack(&back, pci, bar, sc.sc_running)) LOG("the card lost its power, its settings are back");
@@ -353,8 +368,9 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
         lostSeen++;
         serve();
         if (lost.missed == RGE_LOSTINTR_MAX) {
-            LOG("no %s arrives, polling the chip every 10 ms (slow; please report this board)",
+            if (!noneLogged) LOG("no %s arrives, polling the chip every 10 ms (slow; please report this board)",
                 (sc.rge_flags & RGE_FLAG_MSI) ? "MSI" : "interrupt");
+            noneLogged = true;
             lost.missed++;
         }
     }
@@ -368,17 +384,15 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
         return;
     }
     rge_tick(&sc);
+    if (int look = anaRxLook(&rxWatch, sc.rge_rxq_considx, RGE_RX_CNT, [this](uint32_t i) { return rge_rx_word(&sc, i) & RGE_RDCMDSTS_OWN; })) {
+        if (look == kRxServe) serve();
+        else restart("receiving stands still");
+    }
     /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero. Not without a link: the
      * frames wait for it then. */
     if (sc.sc_timer > 0 && linkSpeed == 0) sc.sc_timer = RGE_TX_TIMEOUT;
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        if (!sc.sc_card.pause) LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
-            sc.rge_txq_prodidx, sc.rge_txq_considx, RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
-        watchdogs++;
-        if (stats) stats->outputErrors++;
-        rge_fault(&sc);
-        txUnkicked = 0;
-        txDone();   /* the ring is empty now, and no interrupt will tell a stalled queue */
+        restart("nothing sent for a while");
     }
     updateLink();
     updateStats();

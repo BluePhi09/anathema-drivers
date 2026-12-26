@@ -4,6 +4,7 @@ set -e
 cd "$(dirname "$0")"
 t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Istub pci_back_test.cpp -o "$t/back"
+${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined rx_watch_test.cpp -o "$t/rx" && "$t/rx"
 "$t/back"
 python3 -I ../fw_pins.py "$t/pins.c"
 ${CC:-cc} -Wall -Wextra -Werror -fsanitize=address,undefined -I.. fw_check_test.c ../fw_check.c "$t/pins.c" -o "$t/fw"

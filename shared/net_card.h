@@ -58,6 +58,17 @@ static inline bool anaFailed(struct AnaCard *c)
 	return say;
 }
 
+/* it ran and then stood still or wrote nonsense: a card that starts again each time must not stay off longer and longer for it,
+ * so the pause stops growing at 4 s. true: restart it at once and say so in the log */
+static inline bool anaTrouble(struct AnaCard *c)
+{
+	bool say = !c->pause;
+	c->pause = !c->pause ? 1 : c->pause < 4 ? c->pause * 2 : 4;
+	c->next = c->pause;
+	c->fine = 0;
+	return say;
+}
+
 /* once a second while it does not run: try again now? */
 static inline bool anaAgain(struct AnaCard *c)
 {

@@ -1612,7 +1612,7 @@ bge_init(struct bge_softc *sc)
 void
 bge_fault(struct bge_softc *sc)
 {
-	if (anaFailed(&sc->sc_card))
+	if (anaTrouble(&sc->sc_card))
 		bge_init(sc);
 	else
 		bge_stop(sc, 0);

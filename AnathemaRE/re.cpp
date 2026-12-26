@@ -409,11 +409,22 @@ re_iff(struct rl_softc *sc)
 	CSR_WRITE_4(sc, RL_RXCFG, rxfilt);
 }
 
-/* the card no longer answers: every register reads as ones */
+/* the card no longer answers: every register reads as ones; or it answers for no chip we know (all zeros, after a loss of
+ * power or behind a sick bridge): changing single bits of such registers would write the nonsense back. Read twice, so that
+ * one bad read does not stop a card that works. */
 int
 re_gone(struct rl_softc *sc)
 {
-	return (CSR_READ_4(sc, RL_TXCFG) == 0xffffffff);
+	uint32_t v = 0;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		v = CSR_READ_4(sc, RL_TXCFG);
+		if (v != 0xffffffff && (!sc->sc_hwrev ||
+		    (v & RL_TXCFG_HWREV) == sc->sc_hwrev))
+			return (0);
+	}
+	return (1);
 }
 
 void
@@ -1109,7 +1120,9 @@ re_intr(struct rl_softc *sc)
 
 	if (!sc->sc_running)
 		return (claimed);
-	if ((tx | rx) == 0 && ++sc->sc_idleintrs > RE_IDLE_INTRS)
+	if (tx | rx)
+		sc->sc_idleintrs = 0;
+	else if (++sc->sc_idleintrs > RE_IDLE_INTRS)
 		return (claimed);	/* a status bit that never clears: re_tick turns them on again */
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
@@ -1447,7 +1460,7 @@ re_init(struct rl_softc *sc)
 void
 re_fault(struct rl_softc *sc)
 {
-	if (anaFailed(&sc->sc_card))
+	if (anaTrouble(&sc->sc_card))
 		re_init(sc);
 	else
 		re_stop(sc);

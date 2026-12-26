@@ -21,11 +21,18 @@ static uint32_t &reg32(int r) { return *(uint32_t *)(R + r); }
 static uint32_t stuck;
 static bool gone, frozen;	/* pulled or without power: only ones; or its registers stand still */
 static int pullAt;	/* pulled at this wait from now on, 0: not */
+/* the revision in TXCFG can only be read: what the driver writes over it does not stay */
+static uint32_t chip;
+static void keepRev() { if (chip && !gone) reg32(RL_TXCFG) = (reg32(RL_TXCFG) & ~RL_TXCFG_HWREV) | (chip & RL_TXCFG_HWREV); }
+#define re_recover(s) (keepRev(), re_recover(s))
+#define re_tick(s) (keepRev(), re_tick(s))
+#define re_init(s) (keepRev(), re_init(s))
 static uint64_t waited; static int resets;	/* microseconds spun with the work loop held */
 void IODelay(unsigned us) {
 	waited += us;
 	if (pullAt && --pullAt == 0) gone = true;
 	if (gone) { memset(R, 0xff, sizeof R); return; }
+	keepRev();
 	if (frozen) { reg32(RL_PHYAR) = stuck; return; }
 	if (R[RL_COMMAND] & RL_CMD_RESET) resets++;
 	uint32_t a = reg32(RL_ERIAR);
@@ -55,7 +62,7 @@ static void busmaster(void *, int on) {
 }
 
 static void fresh() {
-	memset(R, 0, sizeof R); memset(tx, 0, sizeof tx); memset(rx, 0, sizeof rx); memset(&sc, 0, sizeof sc);
+	memset(R, 0, sizeof R); chip = RL_HWREV_8168H; keepRev(); memset(tx, 0, sizeof tx); memset(rx, 0, sizeof rx); memset(&sc, 0, sizeof sc);
 	sc.rl_regs = R; sc.sc_name = "test"; sc.sc_hwrev = RL_HWREV_8168H; sc.rl_flags = RL_FLAG_PCIE | RL_FLAG_DESCV2 | RL_FLAG_LINK;
 	sc.rl_tx_list = tx; sc.rl_rx_list = rx; sc.rl_tx_buf = txbuf; sc.rl_rx_buf = rxbuf;
 	sc.rl_tx_desc_cnt = RE_TX_DESC_CNT; sc.rl_rx_desc_cnt = RE_RX_DESC_CNT; sc.rl_tx_ndescs = 2; sc.rl_txstart = RL_GTXSTART;
@@ -80,7 +87,7 @@ static void start(uint32_t rev, uint16_t product) {
 	sc.rl_tx_list = tx; sc.rl_rx_list = rx; sc.rl_tx_buf = txbuf; sc.rl_rx_buf = rxbuf; sc.rl_stats = &st;
 	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_busmaster = busmaster; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
 	sc.rl_tx_list_pa = 0x111111000ull; sc.rl_rx_list_pa = 0x222222000ull;
-	reg32(RL_TXCFG) = rev | 0x000fffff;
+	reg32(RL_TXCFG) = rev | 0x000fffff; chip = rev;
 	re_attach(&sc);
 	re_init(&sc);
 }
@@ -143,12 +150,12 @@ static void faults() {
 	/* a bus error that never clears */
 	resets = 0; sc.sc_card.pause = 0;
 	for (int t = 0; t < 120; t++) { for (int i = 0; i < 100; i++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_SYSTEM_ERR; re_intr(&sc); } re_recover(&sc); }
-	CHECK(resets > 4 && resets < 80);
+	CHECK(resets > 4 && resets < 100);	/* every 4 s at most, two resets each */
 	/* a bit that never clears and brings nothing: off after a while, on again with the tick */
 	sc.sc_card.pause = 0; CHECK(re_init(&sc) == 0);
 	int n = 0; uint16_t *imr = (uint16_t *)(R + RL_IMR);
 	for (*imr = 1; n < 200000 && *imr; n++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_TX_ERR; re_intr(&sc); }
-	CHECK(n < 30000);
+	CHECK(n < 1000);
 	*(uint16_t *)(R + RL_ISR) = 0; re_tick(&sc); CHECK(*imr == sc.rl_intrs);
 }
 
