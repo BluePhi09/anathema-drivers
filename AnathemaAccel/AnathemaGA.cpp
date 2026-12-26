@@ -130,6 +130,7 @@ struct AnaScanout {
 	IOMemoryMap *vram;
 	uint8_t *base;
 	uint32_t width, height, rowBytes, depthBytes;
+	uint64_t size;                  // bytes mapped at base
 };
 struct DPState {
 	AnathemaGA *ga;                 // the accelerator this pipe belongs to
@@ -1032,6 +1033,7 @@ static bool dp_mapVRAM(DPState &p)
 		sc->height = info.activeHeight;
 		sc->rowBytes = info.bytesPerRow;
 		sc->depthBytes = info.bitsPerPixel / 8;
+		sc->size = sc->vram->getLength();
 		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, %s %p (%llu bytes)\n", sc->width,
 		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel,
 		      cached ? "framebuffer pages (cached)" : device ? "scan-out memory (write-combining)" : "aperture (write-combining)",
@@ -1146,7 +1148,7 @@ static void dp_logBefore(AnaScanout *sc)
 	}
 	if (gFBLastOK) {
 		DPLook l;
-		dp_look(sc->base, sc->width, sc->height, sc->rowBytes, (uint64_t)sc->rowBytes * sc->height, &l);
+		dp_look(sc->base, sc->width, sc->height, sc->rowBytes, sc->size, &l);
 		if (l.sum != gFBLast.sum && gOutside++ < 20)
 			IOLog("anathema-dp: somebody else wrote the framebuffer since the pipe's last frame: %u samples lit (bands %02x), "
 			      "were %u (%02x)\n", l.lit, l.bands, gFBLast.lit, gFBLast.bands);
@@ -1161,7 +1163,7 @@ static void dp_logAfter(AnaScanout *sc, void *sfc, bool inPlace)
 	if (inPlace) {
 		if (!dp_lookSurface(sfc, &gFBLast)) return;
 	} else
-		dp_look(sc->base, sc->width, sc->height, sc->rowBytes, (uint64_t)sc->rowBytes * sc->height, &gFBLast);
+		dp_look(sc->base, sc->width, sc->height, sc->rowBytes, sc->size, &gFBLast);
 	if (t->shown && t->last.sum != gFBLast.sum) t->changes++;
 	t->last = gFBLast;
 	t->shown++;
@@ -1359,8 +1361,8 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 	}
 	const uint64_t t0 = mach_absolute_time(), srcLen = md->getLength();
 	if (off >= srcLen) return;
-	const uint32_t rows = h < sc->height ? h : sc->height;
 	const uint32_t px = w < sc->width ? w : sc->width;
+	const uint32_t rows = anaRowsInside(h < sc->height ? h : sc->height, (uint64_t)px * 4, sc->rowBytes, sc->size);
 	// the surface's pixels as the framebuffer's 32-bit xRGB: 8-bit BGRA copies as it is; 10-bit ARGB2101010
 	// ('l10r', 'w30r': CoreDisplay's BGR10A2 surfaces) keeps the top 8 bits of each channel; anything else (half
 	// float 'RGhA', 8- or 16-bit formats) is not shown rather than shown wrong
@@ -1418,7 +1420,7 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 	}
 	if (wired) md->complete();
 	const uint64_t t2 = mach_absolute_time(), t1 = t0 + mapping;
-	dp_noteSurface(sfc_getSurfaceID(sfc), px, rows, fmt, sc->base, sc->rowBytes, (uint64_t)sc->rowBytes * rows);
+	dp_noteSurface(sfc_getSurfaceID(sfc), px, rows, fmt, sc->base, sc->rowBytes, sc->size);
 	if (track) dp_logAfter(sc, sfc, false);
 	// transactions per second as a property of the pipe (the display path's screen rate)
 	if (metalOn(p.ga)) {

@@ -20,3 +20,18 @@ static inline uint32_t anaCopyWindow(uint64_t at, uint64_t line, uint64_t bpr, u
 	*len = head + (n - 1) * bpr + line;
 	return (uint32_t)n;
 }
+
+// How many of a screen's rows (line bytes used, rowBytes from one to the next) lie in a mapping of size bytes. The framebuffer
+// says the mode and the memory in two answers, and a mode change may come in between: what lies outside is never written.
+static inline uint32_t anaRowsInside(uint32_t rows, uint64_t line, uint64_t rowBytes, uint64_t size)
+{
+	if (!line || line > rowBytes || size < line) return 0;
+	const uint64_t n = (size - line) / rowBytes + 1;
+	return n < rows ? (uint32_t)n : rows;
+}
+// whether a surface of h rows of w 32-bit pixels, bpr bytes apart, starting at off, lies in its memory of size bytes
+static inline bool anaSurfaceInside(uint64_t off, uint32_t w, uint32_t h, uint32_t bpr, uint64_t size)
+{
+	const uint64_t line = (uint64_t)w * 4;
+	return w && h && line <= bpr && off <= size && (uint64_t)bpr * (h - 1) + line <= size - off;
+}

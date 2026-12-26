@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include "copywindow.h"
 #include "dpframe.h"
 
 static std::string file(const char *path)
@@ -114,11 +115,23 @@ static void frameNeverDone()
 	assert(polls == 2000);
 }
 
+static void sizes()
+{
+	assert(anaRowsInside(1080, 1920 * 4, 7680, 7680 * 1080) == 1080);
+	// the mode is already 3840x2160, the memory still that of 1920x1080
+	const uint64_t size = 7680 * 1080;
+	const uint32_t rows = anaRowsInside(2160, 3840 * 4, 15360, size);
+	assert(rows == 540 && (uint64_t)(rows - 1) * 15360 + 3840 * 4 <= size);
+	assert(anaRowsInside(2160, 3840 * 4, 7680, size) == 0);         // rows longer than their distance
+	assert(anaRowsInside(1, 4096, 4096, 4095) == 0 && anaRowsInside(5, 0, 0, 100) == 0);
+}
+
 int main()
 {
 	unloadRefused();
 	failedInit();
 	heldFrames();
 	frameNeverDone();
+	sizes();
 	puts("AnathemaAccel faults: ok");
 }
