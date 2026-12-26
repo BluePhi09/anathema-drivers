@@ -27,6 +27,7 @@
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
 void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
+void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
 struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
@@ -1329,6 +1330,8 @@ static void put_caps(struct out *o, const struct ieee80211_supported_band *b, bo
 static void scan_finish(int error)
 {
 	struct ieee80211_scan_request *r = S.scan;
+	if (S.dead)
+		rtw_given_up(S.hw, S.sta);
 	S.scan = NULL;
 	S.scanning = false;
 	kfree(r);
@@ -1777,6 +1780,8 @@ static bool leave(int reason)
 		S.tx_ba[t].tries = 0;
 	}
 	skb_queue_purge(&S.mlme.q);
+	if (S.dead)
+		rtw_given_up(S.hw, S.sta);		/* while the keys and the station are still there */
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
 		key_off(&S.gtk[i], false);
