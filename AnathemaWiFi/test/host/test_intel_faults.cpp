@@ -2,7 +2,8 @@
  * A start during which something goes wrong late (the driver's own source on kit.h):
  *  - the firmware dies while the last commands of its set-up go out, whose refusal is no reason to give up: the start must
  *    fail, or the front end be told, and never end "up" with a dead card, which no command and no scan reaches any more;
- *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with.
+ *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with;
+ *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -26,7 +27,13 @@ static uint32_t fakeRd(uint32_t r)
 	return v;
 }
 
-static void fakeWr(uint32_t r, uint32_t v) { memcpy(kitRegs + r, &v, 4); }
+static bool masked; static int opened;  /* the card's one vector */
+static void fakeWr(uint32_t r, uint32_t v)
+{
+	if (r == CSR_MSIX_FH_INT_CAUSES_AD || r == CSR_MSIX_HW_INT_CAUSES_AD) { uint32_t was; memcpy(&was, kitRegs + r, 4); v = was & ~v; }     /* written ones clear */
+	if (r == CSR_MSIX_AUTOMASK_ST_AD && v == 1) { masked = false; opened++; }
+	memcpy(kitRegs + r, &v, 4);
+}
 static void fakeWr8(uint32_t r, uint8_t v) { kitRegs[r] = v; }
 
 static int bad;
@@ -111,11 +118,51 @@ static void address(IwlBackend *b)
 	CHECK(!memcmp(b->mac, user, 6) && !memcmp(b->permMac, want, 6), "the address set by the user is lost");
 }
 
+/* the card has something to say and sends its message, unless the vector is masked; LOST: it never arrives */
+static void cause(IwlBackend *b, uint32_t reg, uint32_t bit, bool lost)
+{
+	uint32_t v; memcpy(&v, kitRegs + reg, 4); v |= bit; memcpy(kitRegs + reg, &v, 4);
+	if (masked) return;
+	masked = true;
+	if (!lost) b->interrupt(nullptr, 0);
+}
+
+static void lostMessage(IwlBackend *b)
+{
+	b->transInit();
+	b->irqOn = true; b->up = true; masked = false; kitQuiet = true;
+	auto wait = [&] { return (unsigned)((b->poller->due - kitNs) / 1000000); };
+	auto left = [](uint32_t reg) { uint32_t v; memcpy(&v, kitRegs + reg, 4); return v; };
+	for (int i = 0; i < 300; i++) b->pollTick(b->poller);
+	CHECK(!opened && wait() == 100, "nothing to do: vector opened %d times, next look in %u ms", opened, wait());
+	for (int i = 0; i < 300; i++) { cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, false); b->pollTick(b->poller); }
+	CHECK(wait() == 100, "every message came: next look in %u ms", wait());
+	static const struct { uint32_t reg, bit; } all[] = { { CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0 }, { CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_RF_KILL } };
+	for (auto &c : all) {
+		uint32_t n = b->irqCount;
+		cause(b, c.reg, c.bit, true);
+		CHECK(masked, "the test: no message was lost");
+		b->pollTick(b->poller);
+		CHECK(!masked && !left(c.reg), "a message lost: vector %s, cause 0x%x still there: no interrupt ever again", masked ? "masked" : "open", left(c.reg));
+		CHECK(wait() == 5, "a message lost: next look only in %u ms", wait());
+		cause(b, c.reg, c.bit, false);
+		CHECK(b->irqCount == n + 1, "the next message: %u interrupts counted", b->irqCount - n);
+		for (int i = 0; i < 300; i++) b->pollTick(b->poller);
+		CHECK(wait() == 100, "long after it: next look in %u ms", wait());
+	}
+	b->irqSwitch(false);
+	masked = false; opened = 0;
+	cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, true);
+	b->pollTick(b->poller);
+	CHECK(!opened, "a stopped card's vector is opened");
+	b->up = false;
+}
+
 int main()
 {
 	int all = 0;
 	for (auto &c : kCards)
-		for (int part = 0; part < 2; part++) {
+		for (int part = 0; part < 3; part++) {
 			fflush(stdout);
 			pid_t kid = fork();
 			if (!kid) {
@@ -127,7 +174,7 @@ int main()
 					Told cl;
 					auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 					if (!b) { printf("no backend: %s", kitLastLog); _exit(1); }
-					address(b);
+					part == 1 ? address(b) : lostMessage(b);
 				} else lateDeath(pci, d);
 				fflush(stdout);
 				_exit(bad != 0);

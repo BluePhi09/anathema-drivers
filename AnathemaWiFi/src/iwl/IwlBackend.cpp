@@ -305,6 +305,7 @@ public:
 	uint64_t coolAt = 0, switchAt = 0;
 	/* are there interrupts at all? (a device without them still works, slowly, through the poll) */
 	uint32_t irqCount = 0, pollFound = 0;
+	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
 	bool irqOn = false;
 	void irqSwitch(bool on)
 	{
@@ -416,6 +417,7 @@ public:
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
+	bool causesWait() const;
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
@@ -1341,12 +1343,32 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 	} else if (!irq) {
 		interrupt(nullptr, 0);          /* nobody else reads the causes */
 	} else {
-		uint32_t before = rxRead;
-		rxHandle();
+		/* a message that got lost is the last one: the card masks its vector with each, until interrupt() opens it
+		 * again. So look at the causes too, not at the receive ring alone. Once is seldom: come back soon */
+		uint32_t before = rxRead, n = irqCount;
+		bool cause = irqOn && !fwDead && causesWait();
+		if (cause) {
+			interrupt(nullptr, 0);
+			irqCount = n;                   /* (it counts the card's own) */
+		} else {
+			rxHandle();
+		}
 		if (rxRead != before)
 			pollFound++;
+		if ((cause || rxRead != before) && n == irqSeen)
+			pollSoon = 200;
+		else if (pollSoon)
+			pollSoon--;
+		irqSeen = n;
 	}
-	t->setTimeoutMS(irq ? 100 : 5);
+	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
+}
+
+/* does the card wait for somebody to see to a cause that is switched on? */
+bool IwlBackend::causesWait() const
+{
+	return (rd(CSR_MSIX_FH_INT_CAUSES_AD) & ~rd(CSR_MSIX_FH_INT_MASK_AD)) ||
+	    (rd(CSR_MSIX_HW_INT_CAUSES_AD) & ~rd(CSR_MSIX_HW_INT_MASK_AD));
 }
 
 /* ---- commands --------------------------------------------------------------------------------------------- */
