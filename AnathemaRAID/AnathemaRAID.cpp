@@ -4,6 +4,7 @@
 // same, an AnathemaRAIDArray on top of them publishes one IOMedia per volume of the array; partition maps, file systems and /dev/diskN come
 // from macOS as with any drive. What isn't a whole, healthy array (imsm.h says what that is) is let go after WAIT_MS: the single drives are
 // there as without this kext, and AnathemaDriveGuard keeps their volumes from being mounted. Property on the drive: AnathemaRAIDRefused = why.
+// When a drive that was missing comes later, those that were let go for its sake are asked in again (recall()).
 // Boot argument anraid=0: off.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
@@ -18,7 +19,7 @@
 #include "imsm.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRAID: " fmt "\n", ##__VA_ARGS__)
-static const char kRefused[] = "AnathemaRAIDRefused", kMount[] = "autodiskmount";
+static const char kRefused[] = "AnathemaRAIDRefused", kSaid[] = "AnathemaRAIDSaid", kMount[] = "autodiskmount";     // kSaid: its metadata, on a drive that may be asked in again
 enum { WAIT_MS = 8000, SCORE = 50000 };       // the partition maps' scores are 5000 at most
 
 class AnathemaRAIDArray;
@@ -35,6 +36,7 @@ public:
 	uint32_t metaSize = 0;
 	imsm::Array array;
 	void letGo();
+	void remember();
 	IOService *probe(IOService *p, SInt32 *score) override;
 	bool start(IOService *p) override;
 	bool didTerminate(IOService *p, IOOptionBits options, bool *defer) override;
@@ -46,9 +48,11 @@ OSDefineMetaClassAndStructors(AnathemaRAIDMember, IOService)
 class AnathemaRAIDArray : public IOStorage {
 	OSDeclareDefaultStructors(AnathemaRAIDArray)
 	enum State { WAITING, UP, REFUSED };
-	State state = WAITING;                      // these five under gLock
+	State state = WAITING;                      // these nine under gLock
 	bool published = false;                     // from then on member[] stays as it is until free(): requests may be on their way
 	const char *why = nullptr;
+	bool ask = false, retry = false, came = false, other = false;     // ask: recall() is still to be done; retry: let go only because a drive is missing;
+	                                            // came: a drive came back while the array was still going; other: drives with this number say something else
 	AnathemaRAIDMember *member[imsm::MAX_DISKS] = {}, *odd = nullptr;     // odd: came in addition and doesn't fit
 	uint32_t count = 0;
 	thread_call_t later = nullptr;
@@ -59,7 +63,9 @@ class AnathemaRAIDArray : public IOStorage {
 	static void wake(thread_call_param_t self, thread_call_param_t) { ((AnathemaRAIDArray *)self)->decide(); }
 	void decide();
 	void decideIn(uint32_t ms);
-	void refuse(const char *w) { if (state != REFUSED) { state = REFUSED; why = w; } }
+	void refuse(const char *w, bool again) { if (state != REFUSED) { state = REFUSED; why = w; retry = again; } }
+	bool says(const uint8_t *m, uint32_t size) const { return size == metaSize && !memcmp(m, meta, size); }
+	void recall();
 	bool publish();
 public:
 	imsm::Array array;
@@ -173,16 +179,53 @@ void AnathemaRAIDMember::free()
 	IOService::free();
 }
 
+void AnathemaRAIDMember::remember()
+{
+	OSData *d = OSData::withBytes(meta, metaSize);
+	if (d) media->setProperty(kSaid, d);
+	OSSafeReleaseNULL(d);
+}
+
 // ---- the array
+
+// whoever has the place on a drive that a partition map and we compete for; retained
+static IOService *holder(IOMedia *d)
+{
+	IOService *found = nullptr;
+	OSIterator *it = d->getClientIterator();
+	while (OSObject *o = it && !found ? it->getNextObject() : nullptr) {
+		IOService *c = OSDynamicCast(IOService, o);
+		OSString *s = c && !c->isInactive() ? OSDynamicCast(OSString, c->getProperty(gIOMatchCategoryKey)) : nullptr;
+		if (s && s->isEqualTo("IOStorage")) { found = c; c->retain(); }
+	}
+	OSSafeReleaseNULL(it);
+	return found;
+}
 
 bool AnathemaRAIDArray::join(AnathemaRAIDMember *m)
 {
 	AnathemaRAIDArray *a = nullptr;
-	bool fresh = false;
+	bool fresh = false, other = false;
+	OSObject *before = m->media->copyProperty(kSaid);     // it was here before and is only asked in again: it must not ask others in, or that never ends
+	const bool ask = !before;
+	OSSafeReleaseNULL(before);
 	IOLockLock(gLock);
+	// An array is the drives that say the same to the last byte. One that was away for a while says something older, and waits for others of its kind
 	for (unsigned i = 0; i < gArrays->getCount() && !a; i++) {
 		AnathemaRAIDArray *x = (AnathemaRAIDArray *)gArrays->getObject(i);
-		if (x->array.id == m->array.id && x->state != REFUSED) a = x;
+		if (x->array.id != m->array.id || x->state == REFUSED) continue;
+		if (x->says(m->meta, m->metaSize)) a = x;
+		else x->other = other = true;
+	}
+	if (a && a->state == UP) {
+		const bool going = a->isInactive();
+		if (going) a->came = true;
+		IOLockUnlock(gLock);
+		const char *r = going ? "its array lost a drive and is still in use" : "its array is complete without it";
+		if (going) m->remember();
+		m->media->setProperty(kRefused, r);
+		LOG("%s is left as it is: %s", m->media->getName(), r);
+		return false;
 	}
 	if (!a) {
 		a = OSTypeAlloc(AnathemaRAIDArray);
@@ -191,35 +234,63 @@ bool AnathemaRAIDArray::join(AnathemaRAIDMember *m)
 		a->array = m->array;
 		a->metaSize = m->metaSize;
 		memcpy(a->meta, m->meta, imsm::META_MAX);
+		a->ask = ask;
+		a->other = other;
 		a->release();                               // the list holds it
 		fresh = true;
-	}
-	bool now = false;
-	if (a->state == UP) {
-		// a drive with the same number beside a whole array: a copy, or a member that was away. Not this array's business any more
-		IOLockUnlock(gLock);
-		m->media->setProperty(kRefused, "its array is complete without it");
-		LOG("%s is left as it is: its array is complete without it", m->media->getName());
-		return false;
 	}
 	m->retain();
 	m->joined = a;
 	if (a->member[m->array.self]) {
 		if (a->odd) { m->joined = nullptr; m->release(); IOLockUnlock(gLock); return false; }
 		a->odd = m;
-		a->refuse("two drives say that they are the same member");
+		a->refuse("two drives say that they are the same member", false);
 	} else {
 		a->member[m->array.self] = m;
 		a->count++;
-		if (a->metaSize != m->metaSize || memcmp(a->meta, m->meta, a->metaSize)) a->refuse("its drives don't say the same (one was away for a while)");
 	}
-	now = a->state == REFUSED || a->count == a->array.disks;
+	const bool now = a->state == REFUSED || a->count == a->array.disks;
+	const uint32_t wait = now || a->ask ? 20 : WAIT_MS;
 	a->retain();
 	IOLockUnlock(gLock);
 	LOG("%s is drive %u of %u of the array %08x", m->media->getName(), m->array.self + 1, m->array.disks, m->array.id);
-	if (now) a->decideIn(20); else if (fresh) a->decideIn(WAIT_MS);
+	if (now || fresh) a->decideIn(wait);
 	a->release();
 	return true;
+}
+
+// Drives like ours that were let go because one was missing: matched anew, so that they join. Never one that somebody has open (a volume on it is
+// mounted, say), and never one that was written to since it is there: then the drives need no longer hold the same.
+void AnathemaRAIDArray::recall()
+{
+	OSDictionary *all = serviceMatching("IOMedia");
+	OSIterator *it = all ? getMatchingServices(all) : nullptr;
+	OSSafeReleaseNULL(all);
+	while (OSObject *o = it ? it->getNextObject() : nullptr) {
+		IOMedia *d = OSDynamicCast(IOMedia, o);
+		OSObject *refused = d ? d->copyProperty(kRefused) : nullptr, *p = refused ? d->copyProperty(kSaid) : nullptr;
+		OSData *said = OSDynamicCast(OSData, p);
+		const bool ours = said && says((const uint8_t *)said->getBytesNoCopy(), said->getLength());
+		OSSafeReleaseNULL(refused);
+		OSSafeReleaseNULL(p);
+		if (!ours) continue;
+		d->waitQuiet(3 * NSEC_PER_SEC);             // it may have been given back only now
+		IOBlockStorageDriver *drive = OSDynamicCast(IOBlockStorageDriver, d->getProvider());
+		if (!drive || d->isInactive()) continue;
+		// open for us: nobody can begin to write to it from here on
+		const bool idle = !d->isOpen() && d->open(this, 0, d->isWritable() ? kIOStorageAccessReaderWriter : kIOStorageAccessReader);
+		if (!idle || drive->getStatistic(IOBlockStorageDriver::kStatisticsWrites)) {
+			if (idle) d->close(this);
+			LOG("%s stays as it is: %s. After a restart its array is there again", d->getName(), idle ? "it was written to" : "it is in use");
+			continue;
+		}
+		for (IOService *c = holder(d); c; c = holder(d)) { c->terminate(kIOServiceSynchronous); c->release(); }     // the partition map
+		d->removeProperty(kRefused);
+		d->close(this);
+		LOG("%s is asked in again", d->getName());
+		d->registerService();
+	}
+	OSSafeReleaseNULL(it);
 }
 
 void AnathemaRAIDArray::decideIn(uint32_t ms)
@@ -237,7 +308,15 @@ void AnathemaRAIDArray::decide()
 	unsigned n = 0;
 	IOLockLock(gLock);
 	if (state == UP) { IOLockUnlock(gLock); release(); return; }
-	if (state == WAITING && count < array.disks) refuse("a drive of the array is missing");
+	if (state == WAITING && count < array.disks && ask) {
+		ask = false;
+		decideIn(WAIT_MS);                        // under the lock: a drive that makes the array whole meanwhile sets its shorter time after this
+		IOLockUnlock(gLock);
+		recall();
+		release();
+		return;
+	}
+	if (state == WAITING && count < array.disks) refuse(other ? "its drives don't say the same (one was away for a while)" : "a drive of the array is missing", true);
 	const bool good = state == WAITING;
 	if (good) { state = UP; published = true; }
 	IOLockUnlock(gLock);
@@ -256,6 +335,7 @@ void AnathemaRAIDArray::decide()
 		IOMedia *d = back[i]->media;
 		d->retain();
 		LOG("%s is left as it is: %s", d->getName(), why);
+		if (retry) back[i]->remember();
 		d->setProperty(kRefused, why);                // probe() heeds it: the partition map gets the drive now
 		back[i]->letGo();
 		back[i]->terminate(kIOServiceSynchronous);
@@ -263,6 +343,15 @@ void AnathemaRAIDArray::decide()
 		d->release();
 		back[i]->release();
 	}
+	// the missing one may have come while these were still on their way out
+	IOLockLock(gLock);
+	bool again = came;
+	for (unsigned i = 0; i < gArrays->getCount(); i++) {
+		AnathemaRAIDArray *x = (AnathemaRAIDArray *)gArrays->getObject(i);
+		if (x != this && x->state == WAITING && x->says(meta, metaSize)) again = true;
+	}
+	IOLockUnlock(gLock);
+	if (retry && again) recall();
 	release();
 }
 
@@ -307,7 +396,7 @@ void AnathemaRAIDArray::leave(AnathemaRAIDMember *m)
 	else if (a->published) {                      // a drive was taken out: the array goes, and the others back to macOS
 		m->retain();                                // for member[]
 		broken = --a->count && a->state == UP;
-		if (broken) a->refuse("another drive of its array was taken out");
+		if (broken) a->refuse("another drive of its array was taken out", true);
 	}
 	else for (AnathemaRAIDMember *&x : a->member) if (x == m) { x = nullptr; a->count--; }
 	if (!a->count && !a->odd) for (unsigned i = 0; i < gArrays->getCount(); i++) if (gArrays->getObject(i) == a) { gArrays->removeObject(i); break; }
