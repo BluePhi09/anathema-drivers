@@ -143,7 +143,8 @@ static void machine(uint32_t sub)
 		for (size_t i = 0; i < pins.size(); i++) ok(a[i] != kSilent && b[i] != kSilent && a[i] - b[i] >= 40, "%s: the volume keys do not move pin %02x (%d, %d)", when, pins[i], a[i], b[i]);
 		turn(vol, was);
 	};
-	bool alone = speakers.empty();
+	bool lines = false; for (auto &[nid, w] : chip.n) lines |= (w.w >> 20 & 15) == 4 && w.cfg >> 30 != 1 && (w.cfg >> 20 & 15) == 0;	// a desktop
+	bool alone = speakers.empty() && !lines;
 	check("nothing plugged in", alone, false);
 	if (speakers.size()) { ok(out->sourceCode() == kIOAudioSelectorControlSelectionValueInternalSpeaker, "the output is not called Internal Speakers"); volume("speakers", speakers); }
 	for (int p : phones) {
@@ -170,10 +171,10 @@ static void machine(uint32_t sub)
 		ok(false, "%s %02x is not offered", what, pin);
 	};
 	if (vol) turn(vol, vol->hi - 9);
-	int gains[2] = { alone ? 0 : heardAt(speakers[0]), 0 };
+	int gains[2] = { speakers.empty() ? 0 : heardAt(speakers[0]), 0 };
 	nap((uint16_t *)(regs + HDA_STATESTS)); check("after sleep", alone, false);
 	ok(pci->cfg[0x42] == 0x52, "after sleep: the AMD controller does not snoop");
-	if (!alone) ok(heardAt(speakers[0]) == gains[0], "after sleep: the speakers' volume was %d, is %d", gains[0], heardAt(speakers[0]));
+	if (speakers.size()) ok(heardAt(speakers[0]) == gains[0], "after sleep: the speakers' volume was %d, is %d", gains[0], heardAt(speakers[0]));
 	for (int p : phones) { plug(p, true); check("after sleep, headphones in", true, false); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept with headphones in", true, false); plug(p, false); check("after sleep, headphones out", alone, false); }
 	if (phones.size()) { chip.n[phones[0]].plugged = false; turn(mute, 1); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept muted", false, true); turn(mute, 0); check("slept muted, then unmuted", alone, false); }
 	for (int p : inmics) records(p, "internal microphone", true);

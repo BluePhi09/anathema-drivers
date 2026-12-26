@@ -34,3 +34,7 @@ and prints which DAC, ADC and amplifier it picks for each jack: a quick look at 
 Test in QEMU with `-audiodev wav,id=a0,path=out.wav -device intel-hda -device hda-duplex,audiodev=a0`, or with Anthem's
 QEMU and its model of the Realtek ALC1220 (`-device intel-hda,id=hda,device-id=0x06c8 -device
 hda-alc1220,bus=hda.0,audiodev=a0`), which is silent unless the path is really set up.
+
+`test/laptops.sh` runs the driver itself on the codecs of 52 laptops (ALC255, 256, 257, 294; `test/laptops.txt`) and two
+desktops: speakers, headphones in and out, volume, mute, microphones, a sleep. It proves what the driver asks of the
+codec, not that a given laptop is heard; the amplifiers some laptops have beside the codec (I2C, SPI) are not in it.

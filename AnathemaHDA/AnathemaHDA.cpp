@@ -446,10 +446,10 @@ void AnathemaHDADevice::setUpRouting()
 		}
 	};
 	// what is built in comes first: macOS starts with the first input
-	for (bool fixed : { true, false }) {
+	for (int fixed = 1; fixed >= 0; fixed--) {
 		for (int k = 0; k < codec.nipins; k++) {
 			const widget_t *w = &codec.w[codec.ipins[k].nid];
-			if ((CORB_CD_PORT(w->d.pin.config) == CORB_CD_FIXED) == fixed &&
+			if ((CORB_CD_PORT(w->d.pin.config) == CORB_CD_FIXED) == !!fixed &&
 			    (w->d.pin.device == CORB_CD_MICIN || w->d.pin.device == CORB_CD_LINEIN))
 				add(w->nid);
 		}
