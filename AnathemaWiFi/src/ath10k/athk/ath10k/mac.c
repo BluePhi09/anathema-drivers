@@ -6488,9 +6488,13 @@ static int ath10k_hw_scan(struct ieee80211_hw *hw,
 	arg->vdev_id = arvif->vdev_id;
 	arg->scan_id = ATH10K_SCAN_ID;
 
-	if (req->ie_len) {
-		arg->ie_len = req->ie_len;
-		memcpy(arg->ie, req->ie, arg->ie_len);
+	/* ANX: our layer gives the elements for each band; one scan goes over all bands, so its probe requests carry them all, as mac80211
+	 * does it for a card with SINGLE_SCAN_ON_ALL_BANDS */
+	for (i = 0; i < 2; i++) {
+		if (!hw_req->ies.ies[i] || arg->ie_len + hw_req->ies.len[i] > sizeof(arg->ie))
+			continue;
+		memcpy(arg->ie + arg->ie_len, hw_req->ies.ies[i], hw_req->ies.len[i]);
+		arg->ie_len += hw_req->ies.len[i];
 	}
 
 	if (req->n_ssids) {

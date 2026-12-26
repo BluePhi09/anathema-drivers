@@ -196,8 +196,10 @@ static void op_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *c, struc
 	(void)c;
 	M.ops->tx(hw, &known, s);
 }
+/* mac80211 puts the queue on its list before it wakes the driver, and ath10k takes from that list */
 static void op_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *q)
 {
+	ieee80211_schedule_txq(hw, q);
 	if (M.sta && q->sta == M.sta)
 		M.ops->wake_tx_queue(hw, q);
 }

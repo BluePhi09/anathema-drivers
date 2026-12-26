@@ -7,18 +7,22 @@
 #include "core.h"
 #include "htt.h"
 #include "wmi.h"
+#include "wmi-ops.h"
 #include "pci.h"
 #include "ath10k_card.h"
 
 struct device *ath10k_dev;		/* the one card (request_irq in ath10k_80211.h) */
 
 /* ---- the firmware ----
- * ath10k notices by itself when it crashes (it says so) and when it takes no commands (3 s), and starts it anew. What is left for the
- * station code: ath10k has given up, or its own way out of a crash led nowhere */
+ * ath10k notices by itself when it crashes (it says so) and when it takes no commands (3 s), and starts it anew. But a quiet connection
+ * sends none, and a firmware that stands still would never be found: so it is sent an echo every few seconds, as ath10k does at each
+ * start. What is left for the station code: ath10k has given up, or its own way out of a crash led nowhere */
 #define SILENT_NS (10 * NSEC_PER_SEC)
-static u64 lost_since;
+#define ECHO_NS (5 * NSEC_PER_SEC)
+#define ECHO_ID 0x0a51de
+static u64 lost_since, echoed;
 
-void rtw_watch_start(struct ieee80211_hw *hw) { (void)hw; lost_since = 0; }
+void rtw_watch_start(struct ieee80211_hw *hw) { (void)hw; lost_since = 0; echoed = rtw_os_now_ns(); }
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
 	struct ath10k *ar = hw->priv;
@@ -26,6 +30,10 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 		return true;
 	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
 		lost_since = 0;
+		if (ar->state == ATH10K_STATE_ON && rtw_os_now_ns() - echoed >= ECHO_NS) {
+			echoed = rtw_os_now_ns();
+			ath10k_wmi_echo(ar, ECHO_ID);	/* (sleeps while the card owes us answers, 3 s at most, and then starts it anew) */
+		}
 		return false;
 	}
 	if (!lost_since)

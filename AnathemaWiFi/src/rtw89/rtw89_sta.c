@@ -247,6 +247,9 @@ struct ieee80211_hw *ieee80211_alloc_hw(size_t priv, const struct ieee80211_ops 
 	hw->ops = ops;
 	rtw_wiphy = hw->wiphy;
 	S.hw = hw;
+	/* here, not when it registers: a driver that starts its firmware before that may already ask for frames */
+	for (int i = 0; i < IEEE80211_NUM_ACS; i++)
+		INIT_LIST_HEAD(&S.sched[i]);
 	return hw;
 }
 
@@ -273,8 +276,6 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		return -EOPNOTSUPP;
 	}
 	world_apply(hw->wiphy);
-	for (int i = 0; i < IEEE80211_NUM_ACS; i++)
-		INIT_LIST_HEAD(&S.sched[i]);
 	skb_queue_head_init(&S.mlme.q);
 	wiphy_work_init(&S.mlme.work, mlme_worker);
 	skb_queue_head_init(&S.held);

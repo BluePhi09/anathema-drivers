@@ -2203,6 +2203,8 @@ int ath10k_pci_hif_exchange_bmi_msg(struct ath10k *ar,
 	dma_addr_t resp_paddr = 0;
 	struct bmi_xfer xfer = {};
 	void *treq, *tresp = NULL;
+	/* ANX: only packets lie in memory the card can reach, not what kmalloc() gives */
+	struct sk_buff *qskb, *rskb = NULL;
 	int ret = 0;
 
 	might_sleep();
@@ -2213,9 +2215,10 @@ int ath10k_pci_hif_exchange_bmi_msg(struct ath10k *ar,
 	if (resp && resp_len && *resp_len == 0)
 		return -EINVAL;
 
-	treq = kmemdup(req, req_len, GFP_KERNEL);
-	if (!treq)
+	qskb = dev_alloc_skb(req_len);
+	if (!qskb)
 		return -ENOMEM;
+	treq = skb_put_data(qskb, req, req_len);
 
 	req_paddr = dma_map_single(ar->dev, treq, req_len, DMA_TO_DEVICE);
 	ret = dma_mapping_error(ar->dev, req_paddr);
@@ -2225,11 +2228,12 @@ int ath10k_pci_hif_exchange_bmi_msg(struct ath10k *ar,
 	}
 
 	if (resp && resp_len) {
-		tresp = kzalloc(*resp_len, GFP_KERNEL);
-		if (!tresp) {
+		rskb = dev_alloc_skb(*resp_len);
+		if (!rskb) {
 			ret = -ENOMEM;
 			goto err_req;
 		}
+		tresp = skb_put_zero(rskb, *resp_len);
 
 		resp_paddr = dma_map_single(ar->dev, tresp, *resp_len,
 					    DMA_FROM_DEVICE);
@@ -2278,8 +2282,8 @@ err_req:
 		memcpy(resp, tresp, *resp_len);
 	}
 err_dma:
-	kfree(treq);
-	kfree(tresp);
+	kfree_skb(qskb);
+	kfree_skb(rskb);
 
 	return ret;
 }

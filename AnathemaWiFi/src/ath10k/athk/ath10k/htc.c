@@ -178,7 +178,9 @@ int ath10k_htc_send(struct ath10k_htc *htc,
 	int ret;
 	unsigned int skb_len;
 
-	if (htc->ar->state == ATH10K_STATE_WEDGED)
+	/* ANX: nor while the restart has taken the card down: the rings are emptied and nobody takes a packet back that is put in now.
+	 * mac80211 removes no interface at that time, our station does */
+	if (htc->ar->state == ATH10K_STATE_WEDGED || htc->ar->state == ATH10K_STATE_RESTARTING)
 		return -ECOMM;
 
 	if (eid >= ATH10K_HTC_EP_COUNT) {

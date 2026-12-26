@@ -1,0 +1,295 @@
+/*
+ * test_card.c: the driver for Qualcomm's QCA6174 and QCA9377 over a made-up card (card.c): from the boot loader to the running firmware,
+ * scan, joining with keys, frames both ways, what must never pass as decrypted, a firmware that dies, hangs, or goes quiet, and all of it
+ * taken down again. ATH10K_FW=directory with the firmware under the names the driver asks for (run.sh makes it).
+ * CARD=6174 (default), 6164, 6174old, 9377.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#include "../../src/ath10k/ath10k_sta.c"
+#include "../rtw89/os_host.h"
+#include "card.h"
+int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned); int strcmp(const char *, const char *);
+int pthread_create(unsigned long *, const void *, void *(*)(void *), void *); int pthread_join(unsigned long, void **);
+char *strstr(const char *, const char *); void abort(void) __attribute__((noreturn)); void setlinebuf(void *); extern void *stdout;
+struct mac_count { u32 refused, torn, amsdu, rx_sessions; };
+const struct mac_count *ath10k_mac_counts(void);
+const u8 *ath10k_os_smbios(size_t *n);
+
+static int bad, checks;
+#define OK(c) do { checks++; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
+
+static const struct card_type types[] = {
+	{ "6174", 0x003e, 0x00340aff, 0x05030000, 0x1a56, 0x1535 },
+	{ "6174old", 0x003e, 0x003404ff, 0x05010000, 0x1a56, 0x1525 },
+	{ "6164", 0x0041, 0x003404ff, 0x05010000, 0x17aa, 0x3045 },
+	{ "9377", 0x0042, 0x003801ff, 0x05020001, 0x144d, 0x412b },
+};
+/* the machine's SMBIOS: a structure nobody asks for, then the one that names the antenna's board data */
+static u8 smbios[64]; static size_t smbios_len;
+const u8 *ath10k_os_smbios(size_t *n) { *n = smbios_len; return smbios_len ? smbios : NULL; }
+
+static const u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
+static u8 beacon[24 + 12 + 36] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0x11, 0, 0, 4, 't', 'e', 's', 't', 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c,
+	48, 18, 1, 0, 0, 0x0f, 0xac, 4 };
+
+/* the card's own life, and the interrupt thread, as in rtw89_xnu.cpp */
+static void *card_main(void *x)
+{
+	for (;;) { rtw_os_lock(); card_step(); rtw_os_unlock(); usleep(10); }
+	return x;
+}
+static void *irq_thread_main(void *x)
+{
+	for (;;) {
+		rtw_os_lock();
+		bool line = card_irq();
+		if (line || host_kicked) {
+			int r;
+			host_kicked = 0;
+			r = rtw_lnx_interrupt(line);
+			while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+		}
+		rtw_os_unlock();
+		usleep(20);
+	}
+	return x;
+}
+
+static volatile u32 scan_ends; static int scan_error;
+static void ev_scan(void *c, int e) { scan_error = e; scan_ends++; }
+static volatile u32 rx_got; static u32 rx_wrong; static u8 rx_last[2048]; static size_t rx_len; static u32 rx_next;
+static bool rx_check;
+static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
+{
+	if (rx_check) {
+		u32 i = len >= 4 ? get_unaligned_le32(p) : ~0u; bool good = i == rx_next && len == 4 + i % 1400;
+		for (size_t k = 4; good && k < len; k++) good = p[k] == (u8)(i * 7 + k);
+		if (!good && !rx_wrong) printf("  got %u with %zu bytes, wanted %u\n", i, len, rx_next);
+		rx_wrong += !good; rx_next = i + 1;
+	} else { memcpy(rx_last, eth, 14); memcpy(rx_last + 14, p, len < 2000 ? len : 2000); rx_len = len + 14; }
+	rx_got++;
+}
+static u32 mgmt_seen, mgmt_channels;
+static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { mgmt_seen++; if (ch == 36) mgmt_channels |= 1; }
+static volatile u32 died; static void ev_fatal(void *c) { died++; }
+static void ev_space(void *c) { }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+
+static unsigned master_on, master_off;
+static void on_master(int m) { m ? master_on++ : master_off++; card_rings(m ? "on" : "off"); }
+static void gone(int line)
+{
+	rtw_os_lock();
+	bool ok = rtw_skb_outstanding() == 0;
+	rtw_skb_free_all();
+	ok &= host_dma_blocks == 0 && !host_master;
+	if (!ok) printf("  left behind: %u packets, %u blocks, bus %d\n", rtw_skb_outstanding(), host_dma_blocks, host_master);
+	rtw_os_unlock();
+	checks++;
+	if (!ok) { bad++; printf("FAIL line %d: something was not given back\n", line); }
+}
+static int probe(void)
+{
+	card_power_on();
+	return rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+}
+static void seconds(int n, bool look) { for (int i = 0; i < n && !died; i++) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); if (look) rtw_sta_poll(); } }
+
+/* ---- the tests ---- */
+static void test_scan(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	scan_ends = 0; mgmt_seen = mgmt_channels = 0; card_beacon_freq = 5180;
+	OK(rtw_sta_scan(&all) == 0);
+	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
+	OK(scan_ends == 1 && scan_error == 0); OK(mgmt_seen > 0 && mgmt_channels);
+	printf("  a scan: %u beacons passed on, %u of the firmware's scans\n", mgmt_seen, card_n.scans);
+	scan_ends = 0;						/* called off in the middle */
+	OK(rtw_sta_scan(&all) == 0); usleep(500); rtw_sta_scan_abort();
+	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
+	OK(scan_ends == 1 && scan_error == -ECANCELED);
+}
+static void test_join(void)
+{
+	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 0x11, .ies = beacon + 36, .ies_len = 36 };
+	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 };
+	int r;
+	memcpy(b.bssid, ap, 6);
+	u32 heard = mgmt_seen;
+	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); usleep(100); }
+	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d, last word %s\n", r, host_last);
+	u32 from = card_nsent; u8 auth[6] = { 0, 0, 1, 0, 0, 0 };
+	OK(rtw_sta_tx_mgmt(0xb0, auth, 6) == 0);
+	for (int i = 0; i < 20000 && card_nsent == from; i++) usleep(100);
+	const struct card_sent *s = &card_sent[from % SENT];
+	OK(card_nsent == from + 1 && s->mgmt && s->len >= 30 && s->d[0] == 0xb0 && !memcmp(s->d + 4, ap, 6) && !memcmp(s->d + 10, card_mac, 6) && !memcmp(s->d + 24, auth, 6));
+	OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0);
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0); OK(rtw_sta_authorize() == 0);
+	OK(card_key_len[0] == 16 && !memcmp(card_key[0], key, 16) && !memcmp(card_key_peer[0], ap, 6)); OK(card_key_len[1] == 16 && !memcmp(card_key[1], gtk, 16));
+}
+static void test_transmit(u32 count)
+{
+	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u32 from = card_nsent, next = 0, busy = 0, left = 0, waited = 0;
+	memcpy(eth + 6, card_mac, 6);
+	for (u32 i = 0; i < count || from != card_nsent || (left && waited < 10000); ) {
+		if (i < count) {
+			u32 len = 60 + i % 1455;
+			put_unaligned_le32(i, eth + 40);
+			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+			int r = rtw_sta_tx(eth, len);
+			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d (stopped %d, hold %d, keyless %d, changing %d, may send %d, %u of %u in the card)\n", i, card_nsent, r, S.stopped, !!S.hold, S.keyless, !!S.changing, tx_allowed(), S.in_flight, S.meter.limit); return; }
+		}
+		rtw_os_lock();
+		for (; from != card_nsent; from++) {
+			const struct card_sent *s = &card_sent[from % SENT]; const u8 *d = s->d;
+			if (card_nsent - from > SENT) { OK(!"not looked at"); from = card_nsent; break; }
+			if (s->mgmt || (d[0] & 0xc) != 8 || (d[0] & 0x40)) continue;
+			u32 l = 60 + next % 1455;
+			/* header without the priority field, LLC, data; the frame says protected, the card makes the rest */
+			bool ok = s->mode == 1 && s->len == 24 + 8 + l - 14 && get_unaligned_le32(d + 24 + 8 + 26) == next && (d[1] & 1) && !memcmp(d + 4, ap, 6) && !memcmp(d + 10, card_mac, 6) && !memcmp(d + 16, eth, 6);
+			for (u32 k = 44; ok && k < l; k++) ok = d[24 + 8 - 14 + k] == (u8)(next + k);
+			if (!ok) { OK(!"frame out of order or damaged"); printf("  frame %u: mode %u, %u bytes (wanted %u), fc %02x%02x, number %u\n", next, s->mode, s->len, 24 + 8 + l - 14, d[0], d[1], get_unaligned_le32(d + 58)); rtw_os_unlock(); return; }
+			next++;
+		}
+		left = S.queued + S.in_flight;
+		rtw_os_unlock();
+		if (i == count) { usleep(2000); waited++; }
+	}
+	OK(next == count && !left);
+	printf("  %u data frames out in order, %u ms after the last one was given\n", next, waited * 2);
+}
+
+/* one frame of the network with packet number PN; BODY from LLC on */
+static u8 hdr[40]; static u16 seq;
+static u32 make_hdr(u64 pn, u8 keyid, const u8 *da)
+{
+	memset(hdr, 0, sizeof hdr);
+	hdr[0] = 0x88; hdr[1] = 0x42; memcpy(hdr + 4, da, 6); memcpy(hdr + 10, ap, 6); memcpy(hdr + 16, "\2\0\0\0\0\x09", 6);
+	put_unaligned_le16((u16)(seq++ << 4), hdr + 22);
+	hdr[26] = (u8)pn; hdr[27] = (u8)(pn >> 8); hdr[29] = (u8)(0x20 | keyid << 6); put_unaligned_le32((u32)(pn >> 16), hdr + 30);
+	return 34;
+}
+static u64 pn;
+static int give(struct card_rx *r, int parts)
+{
+	int x = -1;
+	for (int i = 0; i < 2000 && x; i++) { rtw_os_lock(); x = card_receive(r, parts); rtw_os_unlock(); if (x) usleep(100); }
+	return x;
+}
+static bool quiet(u32 want)					/* waits for WANT frames, then whether more come */
+{
+	for (int i = 0; i < 5000 && rx_got < want; i++) usleep(100);
+	usleep(want ? 3000 : 20000);
+	return rx_got == want;
+}
+static struct card_rx one(const u8 *body, u32 len)
+{
+	struct card_rx r = { .hdr = hdr, .hlen = make_hdr(++pn, 0, card_mac), .body = body, .len = len, .first = true, .last = true };
+	memcpy(r.da, card_mac, 6); memcpy(r.sa, "\2\0\0\0\0\x09", 6);
+	return r;
+}
+static void test_receive(u32 count)
+{
+	static u8 body[1600]; struct card_rx r; u32 full = 0;
+	memcpy(body, "\xaa\xaa\x03\0\0\0\x08\0", 8);
+	rx_next = rx_got = rx_wrong = 0; rx_check = true;
+	for (u32 i = 0; i < count; ) {
+		rtw_os_lock();
+		for (u32 k = 0; k < 1500 && i < count; k++) {
+			u32 len = 4 + i % 1400; u16 s = seq;
+			put_unaligned_le32(i, body + 8);
+			for (u32 b = 4; b < len; b++) body[8 + b] = (u8)(i * 7 + b);
+			r = one(body, 8 + len);
+			if (card_receive(&r, 1)) { seq = s; pn--; full++; break; }
+			i++;
+		}
+		rtw_os_unlock(); usleep(100);
+	}
+	for (int k = 0; k < 50000 && rx_got < count; k++) usleep(100);
+	OK(rx_got == count && !rx_wrong && full);
+	printf("  %u frames in, %u wrong; the card had no room %u times, %u buffers at most; the station dropped %u, replayed %u\n", rx_got, rx_wrong, full, card_n.rx_buffers, (u32)S.st.rx_dropped, (u32)S.st.rx_replayed);
+	rx_check = false;
+}
+static void test_refused(void)
+{
+	static u8 body[600]; struct card_rx r; struct card_rx p[4];
+	memcpy(body, "\xaa\xaa\x03\0\0\0\x08\0", 8); for (int i = 8; i < 600; i++) body[i] = (u8)i;
+#define NOT(set) do { rx_got = 0; r = one(body, 100); set; OK(give(&r, 1) == 0); OK(quiet(0)); } while (0)
+	rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1) && rx_len == 14 + 92 && !memcmp(rx_last + 14, body + 8, 92)); u64 good = pn;
+	NOT(r.clear = true; r.hlen = 26; hdr[1] = 2);			/* came in clear text, and says so */
+	NOT(r.clear = true);						/* the header says protected, the card says it was not */
+	NOT(r.decrypt_err = true; r.raw = true);
+	NOT(r.decrypt_err = true);
+	NOT(r.fcs_err = true);
+	NOT(r.no_peer = true);
+	NOT(hdr[29] = 0x60);						/* a key the network never gave out for us */
+	u64 keep = pn; pn = good - 1; NOT((void)0); pn = good - 4; NOT((void)0); pn = keep;	/* played back: the last one, and an older one */
+	NOT(r.no_pn = true);						/* the card left the packet number out: can't be judged */
+	/* three frames in one: the parts share header and packet number */
+	static u8 part[3][400]; u32 before = ath10k_mac_counts()->amsdu;
+	r = one(NULL, 0);
+	for (int i = 0; i < 3; i++) {
+		memcpy(part[i], "\xaa\xaa\x03\0\0\0\x08\0", 8); memset(part[i] + 8, 0x40 + i, 392);
+		p[i] = r; p[i].body = part[i]; p[i].len = 100 + 50 * (u32)i; p[i].first = i == 0; p[i].last = i == 2;
+	}
+	hdr[24] |= 0x80; rx_got = 0;
+	OK(give(p, 3) == 0); OK(quiet(3) && rx_len == 14 + 192 && rx_last[14] == 0x42 && rx_last[14 + 191] == 0x42 && !memcmp(rx_last, card_mac, 6));
+	OK(ath10k_mac_counts()->amsdu == before + 1);
+	rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1));	/* and it goes on */
+	printf("  refused %u, torn %u, put together %u\n", ath10k_mac_counts()->refused, ath10k_mac_counts()->torn, ath10k_mac_counts()->amsdu);
+}
+static const u8 small[60] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+static void test_dies(int how)
+{
+	OK(!died);
+	if (how == 0) { u32 e = card_n.echo; seconds(30, true); OK(!died && card_n.echo - e >= 4); }	/* it answers all the time */
+	if (how == 3) { card_sw.hung = true; for (int i = 0; i < 20; i++) rtw_sta_tx(small, 60); return; }	/* stopped before anybody noticed */
+	host_quiet = 1;
+	if (how == 0) { rtw_os_lock(); card_crash(); rtw_os_unlock(); for (int i = 0; i < 20000 && !died; i++) usleep(100); }
+	else if (how == 1) { card_sw.hung = true; for (int i = 0; i < 60 && !died; i++) seconds(1, true); }
+	else { card_sw.stuck = true; for (int i = 0; i < 60 && !died; i++) { rtw_sta_tx(small, 60); seconds(1, true); } }
+	host_quiet = 0;
+	OK(died == 1);
+}
+
+int main(void)
+{
+	const char *want = getenv("CARD"); unsigned long t; int r;
+	setlinebuf(stdout);
+	card_type = types;
+	for (unsigned i = 0; i < ARRAY_SIZE(types); i++) if (want && !strcmp(types[i].name, want)) card_type = &types[i];
+	host_fw_dir = getenv("ATH10K_FW");
+	if (!host_fw_dir) { printf("ath10k: no ATH10K_FW, nothing tested\n"); return 0; }
+	host_quiet = getenv("LOUD") ? 0 : host_quiet;
+	card_beacon = beacon; card_beacon_len = sizeof beacon - 4;
+	host_on_master = on_master;
+	rtw_lnx_start(); host_threads();
+	pthread_create(&t, NULL, card_main, NULL); pthread_create(&t, NULL, irq_thread_main, NULL);
+	r = probe();
+	OK(r == 0);
+	if (r || !S.hw) { printf("ath10k %s: not found (%d), last word: %s\n", card_type->name, r, host_last); exit(1); }
+	{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); OK(!memcmp(mac, card_mac, 6) && bands == 3); printf("  firmware %s, bands %u, %u bytes of it, %u of board data\n", fw, bands, card_n.fw_bytes, card_n.board_bytes); }
+	OK(card_n.fw_bytes > 100000 && card_n.board_bytes >= 8000);
+	for (int round = 0; round < 6; round++) {
+		died = 0;
+		r = rtw_sta_start(NULL);
+		if (r) printf("  start: %d; last word: %s\n", r, host_last);
+		OK(r == 0);
+		if (r) break;
+		if (round == 0) test_scan();
+		if (round >= 1) {
+			test_join();
+			if (round == 1) { test_transmit(5000); test_receive(5000); test_refused(); }
+			if (round >= 2) test_dies(round - 2);
+			else { card_sw.lose_reports = true; for (int i = 0; i < 100; i++) rtw_sta_tx(small, 60); }	/* stopped out of the middle of it all */
+		}
+		rtw_sta_stop(); rtw_os_bus_master(NULL, false);	/* as rtw_xnu_run(false) */
+		bool no_board = card_sw.no_board; memset(&card_sw, 0, sizeof card_sw); card_sw.no_board = no_board;
+	}
+	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
+	printf("ath10k %s: %d checks, %d failed, %u complaints of the card; %u starts of the firmware, %u crashes\n", card_type->name, checks, bad, card_faults, card_n.boots, card_n.crashes);
+	exit(bad || card_faults);
+}
