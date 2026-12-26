@@ -38,7 +38,7 @@ static int one(const FakeCard &c, long fail, long *calls)
 	}
 	if (!complete(b)) { printf("%s, request %ld refused: blocks missing after the second start\n", c.name, fail); return 1; }
 	if (calls) { *calls = kitDmaCalls; printf("%s: %ld requests, %ld of them at attach\n", c.name, kitDmaCalls, atAttach); }
-	delete b;
+	b->ctlRunning = false; delete b;
 	if (kitDmaLive) { printf("%s, request %ld refused: %ld DMA blocks never freed\n", c.name, fail, kitDmaLive); return 1; }
 	return 0;
 }
@@ -59,7 +59,7 @@ static int late(const FakeCard &c)
 	b->transInit();
 	b->addDataQueue();
 	if (!complete(b)) { printf("%s: blocks missing at the start after the files came\n", c.name); return 1; }
-	delete b;
+	b->ctlRunning = false; delete b;
 	if (kitDmaLive) { printf("%s: %ld DMA blocks never freed\n", c.name, kitDmaLive); return 1; }
 	return 0;
 }

@@ -98,7 +98,8 @@ static inline void IOSimpleLockUnlock(IOSimpleLock *l) { KIT_CHECK(l->held, "spi
 /* ---- threads: started ones are only noted; the test calls what it wants to run ---- */
 typedef void (*thread_continue_t)(void *, wait_result_t); typedef struct kitThread *thread_t;
 enum { KERN_SUCCESS = 0 };
-static inline thread_t current_thread() { return (thread_t)16; }
+inline thread_local thread_t kitThread = (thread_t)16;  /* who runs; a test that plays the driver's own thread says 32 */
+static inline thread_t current_thread() { return kitThread; }
 static inline int kernel_thread_start(thread_continue_t, void *, thread_t *t) { *t = (thread_t)32; return KERN_SUCCESS; }
 static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}
@@ -193,6 +194,7 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 };
 struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
+inline void (*kitOnConfig)(int o, uint16_t v) = nullptr;   /* a word is about to be written to the configuration space */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
@@ -200,7 +202,7 @@ struct IOPCIDevice : IOService {
 	bool setProperty(const char *, const char *) { return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
-	void configWrite16(int o, UInt16 v) { cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
+	void configWrite16(int o, UInt16 v) { if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	UInt32 extendedConfigRead8(int o) { return cfg[o & 255]; } UInt32 extendedConfigRead16(int o) { return configRead16(o & 254); } UInt32 extendedConfigRead32(int o) { return configRead32(o & 252); }
 	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
 	bool master() { return cfg[kIOPCIConfigCommand] & 4; }

@@ -55,6 +55,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
@@ -240,7 +241,8 @@ public:
 
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                   /* ... and the front end wants it back afterwards */
 	StartGate gate;                       /* powerOn() or powerOff() runs */
@@ -456,6 +458,7 @@ public:
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
+	void ctlEnd();
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
 	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	virtual int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
@@ -1006,8 +1009,12 @@ bool IwlBackend::attach()
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
 
-	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and wake: the card will not work after a sleep");
@@ -1053,19 +1060,26 @@ IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, v
 	return kIOReturnSuccess;
 }
 
-IwlBackend::~IwlBackend()
+/* The control thread ends. The first thing every destructor does: the thread uses what a subclass owns, and its functions */
+void IwlBackend::ctlEnd()
 {
-	if (sleepWake)
+	if (sleepWake) {
 		sleepWake->remove();
+		sleepWake = nullptr;
+	}
 	asleep = true;
+	quitting = true;
 	__sync_synchronize();
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: Intel");
 	}
+}
+
+IwlBackend::~IwlBackend()
+{
+	ctlEnd();
 	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
@@ -1439,13 +1453,13 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask)) {
+	while (!(events & mask) && !givesUp()) {
 		if (fwDead && !(mask & EV_FW_ERROR))
 			break;                          /* nothing will come any more */
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
 	}
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1473,7 +1487,7 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	uint32_t hdr = group ? sizeof(iwl_cmd_header_wide) : sizeof(iwl_cmd_header);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
-	if (fwDead)
+	if (fwDead || givesUp())
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
 	uint32_t idx = cmdWrite & (cmdQueueSize - 1);
@@ -1509,9 +1523,11 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
-		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
-		if (!fwDead)
+		bool cut = givesUp();                   /* says nothing about the firmware */
+		if (!cut)
+			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead || cut ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead && !cut)
 			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;
@@ -3585,8 +3601,7 @@ void IwlBackend::dumpFwError()
 void IwlBackend::ctlMain(void *arg, wait_result_t)
 {
 	((IwlBackend *)arg)->ctlLoop();
-	((IwlBackend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((IwlBackend *)arg)->ctlRunning);
 }
 
 /* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */

@@ -199,10 +199,10 @@ static IwlBackend *make(FakeClient *cl, const iwl_pci_dev &d, uint32_t hwRev, ui
 	iwl_fw_file_name(&d, hwRev, c.rfId, fakeFwName, sizeof fakeFwName);
 	auto *b = new IwlBackend((IOService *)chip.pci, chip.pci, cl, &d);
 	if (b->attach()) return b;
-	delete b;
+	b->ctlRunning = false; delete b;
 	return nullptr;
 }
-static void drop(IwlBackend *b) { b->quitting = true; delete b; }
+static void drop(IwlBackend *b) { b->quitting = true; b->ctlRunning = false; delete b; }
 #define NEED(c, ...) KIT_CHECK(c, __VA_ARGS__)
 
 static void irq(IwlBackend *b) { b->wl->gate++; b->interrupt(nullptr, 0); b->wl->gate--; }

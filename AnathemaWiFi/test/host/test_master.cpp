@@ -164,7 +164,7 @@ int main()
 		b->powerOff();
 		OFF("after powerOff() with the radio off");
 		pci->cfg[kIOPCIConfigCommand] |= 4;
-		b->quitting = true; delete b;
+		b->quitting = true; b->ctlRunning = false; delete b;
 		OFF("when the driver goes");
 	}
 #elif defined(MEDIATEK)

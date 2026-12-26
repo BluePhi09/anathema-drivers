@@ -7,7 +7,9 @@
  *  - the card reads as zeros or as some old value, its causes too, so that they cannot be taken back: no endless interrupt;
  *  - the card sends messages without end, its vector closed or not: they are not listened to until the next look;
  *  - one frame's packet number is damaged, far too high: all after it are refused, and the link has to be made anew;
- *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that.
+ *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that;
+ *  - the driver goes (unload, card pulled) while its thread waits for a silent card: nothing is freed before the thread has ended,
+ *    and that does not take long.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -18,6 +20,7 @@ static void fakeWr8(uint32_t r, uint8_t v);
 #define ANX_IWL_FAKE_REGS
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
+#include "two.h"
 #include <map>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -90,7 +93,7 @@ static void lateDeath(IOPCIDevice *pci, const iwl_pci_dev *d)
 				CHECK(!b->up && b->stops == 1, "dead at command %d: up %d, stopped %d times", at, b->up, b->stops);
 			}
 			b->up = false;
-			delete b;
+			b->ctlRunning = false; delete b;
 			if (at >= all && at >= 0) break;
 		}
 }
@@ -324,11 +327,73 @@ static void numbers(IwlBackend *b, Told &cl)
 	CHECK(cl.downs == 1 && b->linkState == kLinkDown, "numbers lost: the front end heard %d times that the link is down", cl.downs);
 }
 
+/* deleted at wait N of the thread's step: a scan the card took and never ends, a scan it does not even take, a link's end, and
+ * something of seven seconds that cannot be cut short */
+static IwlBackend *goer;
+static const void *goerKind;
+static bool answers;
+static volatile bool threadEnded, gone;
+static uint64_t goneIn;
+static int inStep;
+static bool leavingAt(IOPCIDevice *pci, int step, int n)
+{
+	static struct Slow : Told { bool slow; void wifiScanDone(int) override { for (int i = 0; slow && i < 700; i++) IOSleep(10); } } cl;
+	cl.slow = step == 3;
+	threadEnded = gone = false; answers = step == 0;
+	auto *b = goer = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+	if (!b) { CHECK(false, "no backend: %s", kitLastLog); return false; }
+	goerKind = *(void **)b;
+	b->fwDead = false; b->up = true;
+	for (auto &f : b->chFlags) f |= NVM_CHANNEL_VALID;
+	if (b->dev->gen == IWL_GEN1) { auto *g = (IwlGen1Backend *)b; g->chan[0] = 1; g->nChan = 1; }
+	if (step == 2) { b->linkState = kLinkUp; b->staAdded = b->macAdded = true; b->post(EV_DEAUTH); }
+	else {
+		WiFiScanRequest q = {};
+		q.nChannels = 1; q.channels[0] = 1;
+		CHECK(b->startScan(q) == kWiFiOK, "no scan");
+	}
+	static uint64_t began; began = kitNs;
+	kitOnSleep = [] {
+		if (answers && !gone && goer->cmdWaiting) goer->events |= EV_CMD_DONE;
+		if (!twoSecond) CHECK(!gone, "the driver is gone and its thread still runs");
+		twoSlept();
+		if (!twoSecond && !gone) CHECK(*(void **)goer == goerKind, "the thread still runs, and what a subclass had is gone");
+	};
+	twoBegin(n, [] {
+		uint64_t t = kitNs;
+		inStep += goer->ctlBusy;
+		delete goer;
+		gone = true;
+		if (kitNs - t > goneIn) goneIn = kitNs - t;
+		CHECK(threadEnded, "the driver did not wait for its thread's end");
+	});
+	kitThread = (thread_t)32;
+	IwlBackend::ctlMain(b, 0);
+	kitThread = (thread_t)16;
+	threadEnded = true;
+	bool more = kitNs - began < 40000000000ull;
+	twoEnd();
+	kitOnSleep = nullptr;
+	return more && !bad;
+}
+static void leaving(IOPCIDevice *pci)
+{
+	kitQuiet = true;
+	for (int step = 0; step < 4; step++) {
+		int count = 0;
+		inStep = 0; goneIn = 0;
+		for (int n = 1; leavingAt(pci, step, n) && n < 60000; n += 1 + n / 6) count++;
+		CHECK(count > 20 && inStep > 5, "step %d: only %d moments, %d in the step", step, count, inStep);
+		CHECK(goneIn < (step == 3 ? 8000000000ull : 1000000000ull), "step %d: going took %llu ms", step, (unsigned long long)goneIn / 1000000);
+		printf("%s step %d: %d moments, %d in the step, at most %llu ms\n", card, step, count, inStep, (unsigned long long)goneIn / 1000000);
+	}
+}
+
 int main()
 {
 	int all = 0;
 	for (auto &c : kCards)
-		for (int part = 0; part < 5; part++) {
+		for (int part = 0; part < 6; part++) {
 			fflush(stdout);
 			pid_t kid = fork();
 			if (!kid) {
@@ -337,6 +402,7 @@ int main()
 				IOPCIDevice *pci = fakePci(c);
 				const iwl_pci_dev *d = iwl_pci_lookup(c.device);
 				if (part == 3) ring(pci, d);
+				else if (part == 5) leaving(pci);
 				else if (part) {
 					Told cl;
 					auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);

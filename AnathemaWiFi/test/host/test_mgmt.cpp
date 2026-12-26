@@ -31,7 +31,7 @@ struct Air {
 		b->up = true;
 		b->transInit();                         /* the rings; there is no firmware to answer */
 	}
-	~Air() { kitOnSleep = nullptr; delete b; }
+	~Air() { kitOnSleep = nullptr; b->ctlRunning = false; delete b; }
 
 	/* a management frame from the access point's address, exactly as long as it is */
 	void mgmt(uint8_t sub, const uint8_t *body, uint32_t n)
