@@ -78,6 +78,9 @@ class AnathemaFB : public IOFramebuffer {
 	void stopTools();
 	static void toolsTick(OSObject *owner, IOTimerEventSource *t);
 	bool offerSize(uint32_t w, uint32_t h);
+	// WindowServer keeps the mode it remembers as long as the screen lists it: once a size came from outside, only that one is listed
+	uint32_t onlyMode;             // its id, 0: the whole list
+	uint32_t listedModes() const { return onlyMode ? 1 : hw.modeCount; }
 	FBRefreshPace pace;
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
@@ -142,7 +145,7 @@ public:
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-	IOItemCount getDisplayModeCount() override { return hw.modeCount; }
+	IOItemCount getDisplayModeCount() override { return listedModes(); }
 	IOReturn getDisplayModes(IODisplayModeID *ids) override;
 	IOReturn setProperties(OSObject *properties) override;
 	IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
@@ -526,7 +529,7 @@ void AnathemaFB::publishUpdates(uint64_t now)
 	d->release();
 }
 
-// "AnathemaFBSize" = width << 16 | height (administrators only, VMware's card only): offer this size, as the default. The VM's window
+// "AnathemaFBSize" = width << 16 | height (administrators only, VMware's card only): this size and no other; 0: the whole list again. The VM's window
 // can have any size; whoever learns it from the host (VMware's guest tools) says it here, and WindowServer reads the modes again.
 IOReturn AnathemaFB::setProperties(OSObject *properties)
 {
@@ -545,7 +548,11 @@ bool AnathemaFB::offerSize(uint32_t w, uint32_t h)
 	bool ok = false;
 	auto ask = [](OSObject *o, void *sz, void *res, void *, void *) -> IOReturn {
 		const uint32_t *v = (const uint32_t *)sz;
-		*(bool *)res = svgaAskSize(&((AnathemaFB *)o)->hw, v[0], v[1]);
+		AnathemaFB *fb = (AnathemaFB *)o;
+		const bool whole = !v[0] && !v[1];
+		if (!whole && !svgaAskSize(&fb->hw, v[0], v[1])) return kIOReturnSuccess;
+		fb->onlyMode = whole ? 0 : fb->hw.defMode + 1;
+		*(bool *)res = true;
 		return kIOReturnSuccess;
 	};
 	IOWorkLoop *wl = getWorkLoop();
@@ -647,8 +654,8 @@ IODeviceMemory *AnathemaFB::getVRAMRange()
 
 IOReturn AnathemaFB::getDisplayModes(IODisplayModeID *ids)
 {
-	MODE_QUERY_LOG("getDisplayModes", "%u modes", hw.modeCount);
-	for (uint32_t i = 0; i < hw.modeCount; i++) ids[i] = (IODisplayModeID)(i + 1);
+	MODE_QUERY_LOG("getDisplayModes", "%u modes", listedModes());
+	for (uint32_t i = 0; i < listedModes(); i++) ids[i] = (IODisplayModeID)(onlyMode ? onlyMode : i + 1);
 	return kIOReturnSuccess;
 }
 
@@ -703,7 +710,7 @@ IOReturn AnathemaFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
 IOReturn AnathemaFB::getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth)
 {
 	// with real mode sets the console keeps the firmware's mode; WindowServer then picks the monitor's own (mode 1)
-	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : 1;
+	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : onlyMode ? (IODisplayModeID)onlyMode : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }

@@ -27,11 +27,12 @@ struct Svga {
 	uint32_t *shadow;
 	uint64_t shadowBytes;
 	bool wasOn, compare, watching; // the card was in its own mode at the start; compare with the shadow; the card watches by itself
-	uint32_t asked;                // first of the two mode places for sizes asked for
+	uint32_t asked;                // first of the three mode places for sizes asked for
+	uint32_t last;                 // which of them was used last
 	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
 	SvgaStats st;
 	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
-	         watching(false), asked(0), again(0), resets(0), st() {}
+	         watching(false), asked(0), last(2), again(0), resets(0), st() {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
@@ -136,7 +137,7 @@ bool svgaStart(FBHW *h)
 	h->modes[h->modeCount++] = h->native;
 	addStdModes(h, h->native, false, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), h->surfMax);
 	if (h->modeCount > FB_MAX_MODES - 2) h->modeCount = FB_MAX_MODES - 2;
-	s->asked = h->modeCount;                                       // two places behind the list for sizes asked for at run time
+	s->asked = h->modeCount;                                       // three places behind the list for sizes asked for at run time
 	h->curMode = 0;
 	s->vramMap = h->pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1, kIOMapWriteCombineCache);
 	s->vram = s->vramMap && s->vramMap->getLength() >= h->surfMax ? (const uint8_t *)s->vramMap->getVirtualAddress() : nullptr;
@@ -161,7 +162,8 @@ bool svgaSetMode(FBHW *h, uint32_t idx)
 	return ok;
 }
 
-// A size from outside (the VM's window). It becomes the default mode; the entry in use is never changed, hence two places in turn.
+// A size from outside (the VM's window). It becomes the default mode; neither the entry in use nor the one
+// offered last is changed (WindowServer may be about to set it), hence three places in turn.
 // Called with IOFramebuffer's gate held. false: the card can't, nothing changed.
 bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh)
 {
@@ -172,10 +174,13 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh)
 	if (!ok) return false;
 	for (uint32_t i = 0; i < h->modeCount; i++)
 		if (h->modes[i].srcW == w && h->modes[i].srcH == hh) { h->defMode = i; return true; }
-	const uint32_t i = h->curMode == s->asked ? s->asked + 1 : s->asked;
+	uint32_t n = (s->last + 1) % 3;
+	if (h->curMode == s->asked + n) n = (n + 1) % 3;
+	const uint32_t i = s->asked + n;
 	if (i >= FB_MAX_MODES) return false;
+	for (; h->modeCount <= i; h->modeCount++) h->modes[h->modeCount] = sizeMode(w, hh);
 	h->modes[i] = sizeMode(w, hh);
-	if (h->modeCount <= i) h->modeCount = i + 1;
+	s->last = n;
 	h->defMode = i;
 	return true;
 }
