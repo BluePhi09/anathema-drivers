@@ -97,6 +97,15 @@ static void heldLine() {              // the card is fine, only the line is held
 	storm = false; check(works(), "works while the line is held"); stuckIrq = false; go(20000); a = isrs; check(works(), "works afterwards"); check(isrs > a, "and takes interrupts again"); costs("line held");
 	storm = stuckIrq = true; use(3000); upDown(false); upDown(true); storm = stuckIrq = false; check(works(), "down and up while the line is held"); alarm(0);
 }
+static void settings() {             // one wrong answer at each place of reading the card's settings, one place at a time: never a command to write or erase them
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; nvmAt = 1u << 30; upDown(false); upDown(true); unsigned n = (1u << 30) - nvmAt, tries = 0; nvmAt = 0; check(n > 0, "it asks the memory's registers when it comes up: %u times", n);
+	static const uint32_t odd[] = {~0u, 0x00050000u | 0xe008, 0x00070000u | 0xe008, 0x00080000, 0x00800000, 0x0000001f};   // all ones; write, erase; copy the shadow; clock and select the wrong way
+	unsigned most = getenv("TRIES") ? atoi(getenv("TRIES")) : 120, step = n > most ? n / most | 1 : 1, at = getenv("SEED") ? atoi(getenv("SEED")) * 7 : 0; for (uint32_t o : odd) for (unsigned k = 1 + (at + tries) % step; k <= n; k += step) { nvmOdd = o; nvmAt = k; tries++; upDown(false); upDown(true); nvmAt = 0; }
+	printf("note  %u wrong answers, each at another moment of %u\n", tries, n); fflush(stdout); check(works() || (upDown(false), upDown(true), works()), "works afterwards");
+	unsigned rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 60, was = nvmWrites; static const unsigned percent[] = {2, 10, 50};      // and nonsense again and again
+	for (unsigned p : percent) { nvmBadOf100 = p; for (unsigned k = 0; k < rounds; k++) { upDown(false); upDown(true); } nvmBadOf100 = 0; printf("note  %u of 100 answers wrong, %u starts: %u write or erase commands\n", p, rounds, nvmWrites - was); fflush(stdout); was = nvmWrites; }
+	alarm(0);
+}
 static void failing(Fault f, const char *name) {
 	guards = true; signal(SIGALRM, noEnd); nextFault = f; command = ccfg(4, 2) & ~4u; std::string n = name; bool odd = f == kRandom; unsigned tries = odd ? 24 : 10;
 	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
@@ -138,5 +147,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"held", heldLine}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };

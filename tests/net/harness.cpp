@@ -114,12 +114,13 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
+#include "nvm.h"
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	access(); if (fault != kFine && fault != kStale && fault != kSome) return;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
-	if (b == regs && off == 0xe004 && !strcmp(chip->name, "i219") && (v >> 16 & 1) && (v >> 17 & 15)) check(false, "the card is told to write or erase its flash (%llx)", (unsigned long long)v);   // the card's own settings: nothing brings them back
+	if (nvmWrite(b, off, size, v)) return;
 	if (b == regs) {
 		told[off]++;
 		if (off == chip->bell) { bells++; if (atBell) atBell(); noted[off] = (uint32_t)v; if (bellStuck || pausedNow) return; }
@@ -129,6 +130,8 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	access();
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
+	if (nvmBadOf100 && nvmReg(b, off) && rnd() % 100 < nvmBadOf100) return rnd() & (size == 4 ? ~0u : size == 2 ? 0xffffu : 0xffu);
+	if (nvmAt && nvmReg(b, off) && !--nvmAt) return size == 4 ? nvmOdd : off & 2 ? nvmOdd >> 16 : nvmOdd & 0xffff;
 	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
@@ -338,7 +341,7 @@ static bool foreign(const char *what) {   // everything outside our drivers' mem
 	check(true, "%s: no foreign memory written", what); return true;
 }
 
-static void setupDevice(uint32_t command) {
+static void setupDevice(uint32_t command) { nvmId = (uint16_t)ccfg(2, 2);
 	static const uint32_t bars[6] = {0x10, 0x14, 0x18, 0x1c, 0x20, 0x24}; uint32_t at = barPA;
 	ccfgw(4, 0, 2);
 	for (int b = 0; b < 6; b++) { ccfgw(bars[b], 0xffffffff, 4); uint32_t v = ccfg(bars[b], 4); if (!v) continue; if (v & 1) { ccfgw(bars[b], 0xc000 + b * 0x100, 4); continue; }
@@ -442,5 +445,6 @@ int main(int argc, char **argv) {
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
 	if (!trace && !want.empty()) for (auto &f : faults) if (on(f.name)) f.run();   // by name only: each may end the program
 	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(true); }
+	if (chip->vendor == 0x8086) printf("note  settings memory: %u reads, %u write or erase commands\n", nvmReads, nvmWrites);
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }
