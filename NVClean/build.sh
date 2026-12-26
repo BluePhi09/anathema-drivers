@@ -55,6 +55,8 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpicchec
 "$W/bootpiccheck"
 bash "$HERE/tools/faultcheck/run.sh" "$W"
 bash "$HERE/tools/queuecheck/run.sh" "$W"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/cutaddrcheck" "$HERE/tools/cutaddrcheck.cpp"
+"$W/cutaddrcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
