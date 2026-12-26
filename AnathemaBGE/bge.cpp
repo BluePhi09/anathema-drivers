@@ -1296,12 +1296,14 @@ bge_rxeof(struct bge_softc *sc)
 		rxidx = cur_rx->bge_idx;
 		BGE_INC(rx_cons, sc->bge_return_ring_cnt);
 
-		if (cur_rx->bge_flags & BGE_RXBDFLAG_JUMBO_RING)
-			continue;	/* no jumbo ring here */
-		if (rxidx >= BGE_STD_RX_RING_CNT)
-			continue;
-
+		/* there is no jumbo ring here: whatever the place says, it used up one buffer of the standard ring. bge(4) does
+		 * not give one back for a place it can't read, and after 510 of them the chip has none and receives nothing. */
 		stdcnt++;
+
+		if ((cur_rx->bge_flags & BGE_RXBDFLAG_JUMBO_RING) || rxidx >= BGE_STD_RX_RING_CNT) {
+			sc->sc_ierrors++;
+			continue;
+		}
 
 		if (cur_rx->bge_flags & BGE_RXBDFLAG_ERROR) {
 			sc->sc_ierrors++;
