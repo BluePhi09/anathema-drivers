@@ -10,6 +10,7 @@
  *
  * Who closes: the thread that loads, or didTerminate() when the device goes away. Closing makes every transfer return, so
  * nobody waits for anybody; the thread keeps this object, the device and the pipes alive until it has ended. */
+#include <libkern/OSKextLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -478,8 +479,10 @@ bool AnathemaBTFirmware::start(IOService *provider)
 	if (!anx_fw_need(names, core.nfiles))
 		anxFwAwait(this, "AnathemaBTFirmware");
 	retain();                       /* the thread's */
+	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());         /* once the last object is gone the kext may be unloaded, with the thread still in it */
 	thread_t t;
 	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) {
+		OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 		release();
 		letGo();
 		super::stop(provider);
@@ -493,6 +496,7 @@ void AnathemaBTFirmware::worker(void *me, wait_result_t)
 {
 	((AnathemaBTFirmware *)me)->work();
 	((AnathemaBTFirmware *)me)->release();
+	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 	thread_terminate(current_thread());
 }
 
