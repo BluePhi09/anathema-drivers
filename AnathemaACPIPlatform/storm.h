@@ -1,5 +1,7 @@
 // When a level interrupt does not go away: a device that is dead, or that nobody serves, holds its line up, and the
 // processor would do nothing else any more. No kernel dependencies: tests/ioapic_test.cpp storm.
+// A VM never gets here: KVM's and QEMU's own I/O APIC pause such a line after 10000 in a row. To see it there, build
+// with a kAnStormMany of 5000.
 #pragma once
 #include <stdint.h>
 
