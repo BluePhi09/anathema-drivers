@@ -42,7 +42,7 @@ struct tid {
 	struct list waiting;			/* by sequence number: to be sent again, or taken and not sent yet */
 	struct a9k_window w;
 	u16 next_sn;
-	bool on, more, bar;
+	bool on, more, bar, hold;		/* hold: nothing new until what is under way is through */
 	u8 bar_tries, ac;
 };
 struct rx_buf { u8 *va; u32 bus; };
@@ -71,8 +71,8 @@ struct ath9k {
 	struct { u8 key[16], mac[6]; bool on; } keys[PAIR_SLOT + 1];
 	u8 bssid[6];
 	u16 aid, own_sn;
-	bool up, muted, gone, mastered, irq, assoc, all_beacons, short_slot, cal_done, restarting, fatal;
-	u8 pumping, again;
+	bool up, muted, gone, mastered, irq, assoc, all_beacons, short_slot, cal_done, restarting, fatal, look_far, napi_on;
+	u8 pumping, again, futile;		/* futile: restarts since a frame was last reported sent */
 	s8 signal;
 	u64 heard_ns, cal_ns;
 	u8 nulls;
@@ -300,7 +300,7 @@ static struct buf *fetch(struct tid *t)
 	struct ieee80211_tx_info *i;
 	struct sk_buff *s;
 	struct buf *b;
-	while (t->txq && t->more && A->sta) {
+	while (t->txq && t->more && A->sta && !t->hold) {
 		if (t->on && !a9k_window_room(&t->w, t->next_sn))
 			return NULL;
 		if (!(b = buf_get(false)))
@@ -452,7 +452,7 @@ static void ppdu_done(u8 ac, const struct a9k_tx_report *r)
 		acked += got;
 		if (b->kind == OWN_BAR && !got) {
 			struct tid *t = &A->t[b->tid];
-			if (t->on && ++t->bar_tries < 5)
+			if (t->on && (!r || ++t->bar_tries < 5))	/* (without a report nobody knows) */
 				t->bar = true;
 			else if (t->on && A->sta)
 				ieee80211_stop_tx_ba_session(A->sta, b->tid);
@@ -490,6 +490,7 @@ static void tx_reports(void)
 			;
 		if (k == A->q[ac].n)
 			continue;				/* of a time before a reset */
+		A->futile = 0;
 		for (; k; k--) {				/* those before it were sent, their reports got lost */
 			A->count.lost++;
 			ppdu_done((u8)ac, NULL);
@@ -557,7 +558,8 @@ static void rx_frame(struct rx_buf *rb, const struct a9k_rx_report *r)
 	ieee80211_rx_napi(A->hw, NULL, s, &A->napi);
 }
 
-static int rx_reports(int most)
+/* FAR: look at the whole ring for a finished buffer behind one whose report never came (tick), not only at the next */
+static int rx_reports(int most, bool far)
 {
 	int n = 0;
 	for (int low = 0; low < 2; low++) {
@@ -567,10 +569,12 @@ static int rx_reports(int most)
 			struct a9k_rx_report r;
 			bool have = a9k_hal_rx_report(A->hal, b->va, b->bus, &r);
 			if (!have) {
-				/* a buffer whose report never came would stop everything: is the next one done, and this one still not? */
-				struct rx_buf *x = &g->b[(g->head + 1) % g->size];
+				/* a buffer whose report never came would stop everything: is a later one done, and this one still not? */
 				struct a9k_rx_report next;
-				if (g->in < 2 || !a9k_hal_rx_report(A->hal, x->va, x->bus, &next))
+				int k, last = far ? g->in : min(g->in, 2);
+				for (k = 1; k < last && !a9k_hal_rx_report(A->hal, g->b[(g->head + k) % g->size].va, g->b[(g->head + k) % g->size].bus, &next); k++)
+					;
+				if (k >= last)
 					break;
 				have = a9k_hal_rx_report(A->hal, b->va, b->bus, &r);
 			}
@@ -608,6 +612,23 @@ static void hw_keys(void)
 			a9k_hal_key_set(A->hal, i, A->keys[i].key, A->keys[i].mac);
 }
 
+/* every frame we have goes back to the station; the card is told nothing: it is quiet, or it is gone */
+static void all_back(void)
+{
+	struct buf *b;
+	A->pumping++;
+	for (int ac = 0; ac < A9K_QUEUES; ac++) {
+		while (A->q[ac].n)
+			ppdu_done((u8)ac, NULL);
+		while ((b = take_first(&A->q[ac].pending)))
+			finish(b, false);
+	}
+	for (int i = 0; i < TIDS; i++)
+		while ((b = take_first(&A->t[i].waiting)))
+			finish(b, false);
+	A->pumping--;
+}
+
 /* nothing moves any more when this returns; what had come in is with the station, what was going out is with us (KEEP) or given up */
 static void quiet(bool keep)
 {
@@ -618,22 +639,15 @@ static void quiet(bool keep)
 		LOG("sending doesn't stop\n");
 	tx_reports();
 	A->pumping++;
-	for (int ac = 0; ac < A9K_QUEUES; ac++) {
-		struct buf *b;
+	for (int ac = 0; ac < A9K_QUEUES; ac++)
 		while (A->q[ac].n)
 			ppdu_done((u8)ac, NULL);
-		while (!keep && (b = take_first(&A->q[ac].pending)))
-			finish(b, false);
-	}
-	for (int i = 0; i < TIDS && !keep; i++) {
-		struct buf *b;
-		while ((b = take_first(&A->t[i].waiting)))
-			finish(b, false);
-	}
 	A->pumping--;
+	if (!keep)
+		all_back();
 	if (!a9k_hal_rx_stop(A->hal))
 		LOG("receiving doesn't stop\n");
-	rx_reports(2 * RX_ALL);
+	rx_reports(2 * RX_ALL, true);
 	A->restarting = was;
 }
 
@@ -676,6 +690,13 @@ static void gone(const char *why)
 {
 	if (!A->gone)
 		LOG("%s: the card is given up\n", why);
+	/* one that is still there has frames to send and buffers to fill: it must not go on with them */
+	if (!A->gone && a9k_hal_there(A->hal)) {
+		a9k_hal_int_off(A->hal);
+		a9k_hal_tx_stop(A->hal, ~0u);
+		a9k_hal_rx_stop(A->hal);
+		a9k_hal_off(A->hal);
+	}
 	A->gone = true;
 	A->up = false;
 }
@@ -709,7 +730,6 @@ static int channel(u16 freq, bool ht, int ht40, int max_dbm)
 static void drop_all(const char *why)
 {
 	bool busy = false;
-	struct buf *b;
 	if (A->up)
 		tx_reports();
 	for (int ac = 0; ac < A9K_QUEUES; ac++)
@@ -718,16 +738,8 @@ static void drop_all(const char *why)
 		quiet(false);
 		if (!A->muted && go(false))
 			gone(why);
-	} else {
-		A->pumping++;
-		for (int ac = 0; ac < A9K_QUEUES; ac++)
-			while ((b = take_first(&A->q[ac].pending)))
-				finish(b, false);
-		for (int i = 0; i < TIDS; i++)
-			while ((b = take_first(&A->t[i].waiting)))
-				finish(b, false);
-		A->pumping--;
-	}
+	} else
+		all_back();
 	pump();
 	tell();
 }
@@ -758,7 +770,8 @@ static int poll(struct napi_struct *n, int budget)
 {
 	int got = 0;
 	if (A->up) {
-		got = rx_reports(budget);
+		got = rx_reports(budget, A->look_far);
+		A->look_far = false;
 		tx_reports();
 		pump();
 	}
@@ -797,6 +810,7 @@ static void tick(struct work_struct *w)
 		return restart("the chip reports a fatal fault");
 	}
 	/* a lost interrupt costs a tenth of a second, not the connection */
+	A->look_far = true;
 	napi_schedule(&A->napi);
 	rtw_os_kick();
 	tx_reports();
@@ -806,6 +820,8 @@ static void tick(struct work_struct *w)
 		if (!q->n || ms_since(q->p[q->head].since) < STUCK_MS)
 			continue;
 		if (a9k_hal_tx_pending(A->hal, q->hw)) {
+			if (++A->futile > 4)
+				return gone("sending stands still whatever we do");
 			restart("sending stands still");
 			return;
 		}
@@ -969,9 +985,11 @@ static int op_start(struct ieee80211_hw *hw)
 		A->now.ht = true;
 		A->now.max_dbm = b->channels[0].max_power;
 	}
+	A->futile = 0;
 	napi_enable(&A->napi);
+	A->napi_on = true;
 	if ((ret = go(false))) {
-		A->up = false;
+		A->up = A->napi_on = false;
 		napi_disable(&A->napi);
 		return ret;
 	}
@@ -989,10 +1007,13 @@ static void op_stop(struct ieee80211_hw *hw, bool suspend)
 	if (A->up) {
 		quiet(false);
 		A->up = false;
-		tell();
 		a9k_hal_off(A->hal);
+	} else
+		all_back();
+	tell();
+	if (A->napi_on)
 		napi_disable(&A->napi);
-	}
+	A->napi_on = false;
 	cancel_delayed_work(&A->tick);
 	cancel_delayed_work(&A->scan_work);
 	if (A->mastered)
@@ -1128,17 +1149,38 @@ static int op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ieee
 	return 0;
 }
 
+/* does the card have frames of this tid, or do some wait to be sent */
+static bool under_way(u8 tid)
+{
+	struct queue *q = &A->q[A->t[tid].ac];
+	for (int k = 0; k < q->n; k++)
+		if (q->p[(q->head + k) % A9K_FIFO].first->tid == tid)
+			return true;
+	return A->t[tid].waiting.first != NULL;
+}
 static int op_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_ampdu_params *p)
 {
 	struct tid *t = &A->t[p->tid & 15];
 	struct buf *b;
 	(void)hw;
 	switch (p->action) {
+	case IEEE80211_AMPDU_TX_START:
+		/* The request names the next number as the first one of the session and goes out through a faster queue: frames with lower
+		 * numbers still under way would come after it, and the access point throws those away */
+		t->hold = true;
+		for (int i = 0; i < 500 && A->up && under_way(p->tid & 15); i++) {
+			rtw_os_sleep_us(1000);
+			if (A->up)
+				tx_reports();
+			pump();
+		}
+		t->hold = false;
+		return 0;
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		/* (four places less: the station's own frames with keys count in the same numbers) */
 		t->w = (struct a9k_window){ .size = (u16)(p->buf_size > 64 || !p->buf_size ? 60 : p->buf_size > 8 ? p->buf_size - 4 : p->buf_size) };
 		t->on = true;
-		t->bar = false;
+		t->bar = true;			/* frames went out one by one since the request; it needn't wait for any of them */
 		t->bar_tries = 0;
 		pump();
 		return 0;
@@ -1451,8 +1493,7 @@ static void remove_card(struct pci_dev *pdev)
 	if (!A)
 		return;
 	ieee80211_unregister_hw(A->hw);
-	if (A->up)
-		op_stop(A->hw, false);
+	op_stop(A->hw, false);
 	cancel_delayed_work_sync(&A->tick);
 	cancel_delayed_work_sync(&A->scan_work);
 	clean_up();
@@ -1470,13 +1511,7 @@ void ath9k_given_up(struct ieee80211_hw *hw)
 {
 	if (!A || hw != A->hw)
 		return;
-	if (A->up)
-		op_stop(hw, false);
-	else {
-		cancel_delayed_work(&A->tick);
-		cancel_delayed_work(&A->scan_work);
-		drop_all("given up");
-	}
+	op_stop(hw, false);
 	A->gone = true;
 	A->scan.req = NULL;
 	A->sta = NULL;
