@@ -191,6 +191,9 @@ void *hostHidNew(Host *h, const HidInfo *i)
 		OSNumber *n = OSNumber::withNumber(i->protocol, 32);
 		if (n) { p->setObject("bInterfaceProtocol", n); n->release(); }
 		if (d->init(p) && d->attach(h->owner)) {
+			// 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device at its start: without it
+			// reports arrive and no key is ever typed
+			d->setProperty("HIDDefaultBehavior", "");
 			ok = d->start(h->owner);
 			if (!ok) d->detach(h->owner);
 		}

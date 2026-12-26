@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Part of struct Usb1 (usb1.h): ports, setting devices up, hubs, HID devices, and the turn of the thread.
-// Port resets after uhci_portreset() and ohci_root_ctrl_start() of OpenBSD; hubs after its uhub.c.
+// Port resets after uhci_portreset() and ohci_root_ctrl_start() of OpenBSD; hubs after chapter 11 of the USB 2.0 specification.
 
 	int get(const Dev &d, unsigned a, uint8_t type, uint8_t req, uint16_t val, uint16_t idx, void *data, unsigned len)
 	{
