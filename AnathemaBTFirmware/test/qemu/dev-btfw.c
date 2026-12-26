@@ -2,13 +2,15 @@
 /* A USB Bluetooth controller without its firmware, for QEMU: ../model.c behind a device of class e0/01/01.
  *   -device usb-btfw,set="kind=8260;vid=0x8087;pid=0x0029;...",file=PATH,log=PATH
  * `set` is what test/scenarios.py says of a chip, `file` the firmware it must get, byte for byte (without: any). Everything
- * worth knowing goes to `log`: resets, the end of the download, violations. Once its firmware runs it knows no command but the
+ * worth knowing goes to `log`: resets, the end of the download, sleep, violations. With cut=on the PC's sleep takes its power, and
+ * with it the firmware. Once its firmware runs it knows no command but the
  * few the model has. Put into hw/usb beside model.c and model.h (as btfw-model.*), built in with CONFIG_USB. */
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "system/runstate.h"
 #include "hw/usb/usb.h"
 #include "hw/core/qdev-properties.h"
 #include "desc.h"
@@ -28,7 +30,8 @@ struct BTFW {
     FILE *out;
     char *bytes;
     QEMUTimer *timer;
-    bool was_running, said;
+    bool was_running, said, cut;
+    Notifier suspend;
     unsigned commands, pieces, last_reset;
 };
 
@@ -76,7 +79,7 @@ static void after(BTFW *s)
         s->was_running = s->m.running;
         say(s, "%s after %u commands and %u pieces, %zu bytes", s->m.running ? "RUNNING" : "in its ROM", s->commands, s->pieces, s->m.got);
     }
-    if (s->m.nev) {
+    if (s->m.nev || s->m.nin) {
         timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 }
@@ -87,6 +90,17 @@ static void tick(void *opaque)
     if (s->dev.attached) {
         usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 1), 0);
         usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 2), 0);
+    }
+}
+
+static void asleep(Notifier *n, void *opaque)
+{
+    BTFW *s = container_of(n, BTFW, suspend);
+    say(s, "the pc sleeps (%s)%s", s->m.running ? "runs" : "in its ROM", s->cut ? ", no power" : "");
+    if (s->cut) {
+        s->m.running = false;
+        model_usb_reset(&s->m);
+        after(s);
     }
 }
 
@@ -194,6 +208,8 @@ static void btfw_realize(USBDevice *dev, Error **errp)
     dev->usb_desc = &s->desc;
     usb_desc_init(dev);
     s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s);
+    s->suspend.notify = asleep;
+    qemu_register_suspend_notifier(&s->suspend);
     say(s, "here: %04x:%04x %s", s->m.vid, s->m.pid, s->set);
 }
 
@@ -202,6 +218,7 @@ static void btfw_unrealize(USBDevice *dev)
     BTFW *s = USB_BTFW(dev);
     say(s, "unplugged: %s, %u commands, %u pieces, %zu bytes", s->m.running ? "runs" : "in its ROM", s->commands, s->pieces, s->m.got);
     timer_free(s->timer);
+    notifier_remove(&s->suspend);
     if (s->out) {
         fclose(s->out);
     }
@@ -212,6 +229,7 @@ static const Property props[] = {
     DEFINE_PROP_STRING("set", BTFW, set),
     DEFINE_PROP_STRING("file", BTFW, file),
     DEFINE_PROP_STRING("log", BTFW, log),
+    DEFINE_PROP_BOOL("cut", BTFW, cut, false),
 };
 
 static void btfw_class_init(ObjectClass *klass, const void *data)

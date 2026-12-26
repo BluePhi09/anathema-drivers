@@ -103,6 +103,7 @@ private:
 
 	bool take(IOUSBHostDevice *d);
 	void letGo();
+	void giveBack();
 	void quiet();
 	bool haveFiles();
 	void work();
@@ -303,7 +304,7 @@ bool AnathemaBTFirmware::take(IOUSBHostDevice *d)
 		return true;
 no:
 	LOG("the device has no first interface as Bluetooth controllers have it");
-	letGo();
+	giveBack();
 	return false;
 }
 
@@ -320,6 +321,28 @@ void AnathemaBTFirmware::letGo()
 		intf->close(this);
 	if (d)
 		dev->close(this);
+}
+
+/* start() does not want it: the next driver gets the device as it came. Interfaces of the configuration we chose would
+ * stay for ever without being offered to anybody (26C62). Something keeps a reference to this object until the device is
+ * gone, so what is big goes here and not in free() */
+void AnathemaBTFirmware::giveBack()
+{
+	IOLockLock(lock);
+	bool i = intfOpen;
+	intfOpen = false;
+	IOLockUnlock(lock);
+	if (i)
+		intf->close(this);
+	OSSafeReleaseNULL(evtPipe);
+	OSSafeReleaseNULL(inPipe);
+	OSSafeReleaseNULL(outPipe);
+	OSSafeReleaseNULL(intf);
+	if (devOpen)
+		dev->setConfiguration(0, false);
+	OSSafeReleaseNULL(evtBuf);
+	OSSafeReleaseNULL(ioBuf);
+	letGo();
 }
 
 /* nobody writes into our memory any more, and no completion comes */
@@ -395,7 +418,7 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		LOG("%04x:%04x %s", vendor, product, why);
 		if (st != BTFW_FAILED)
 			remember({ location, ids, 0, 0, 0 });
-		letGo();
+		giveBack();
 		super::stop(provider);
 		return false;
 	}
