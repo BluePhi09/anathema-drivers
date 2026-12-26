@@ -23,6 +23,7 @@ int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room
 struct card_switches {
 	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word, no_bmi;
 	uint32_t dies_at, nread;		/* DIES_AT: from this read on it answers nothing but ones, and does nothing any more */
+	uint32_t ahead;				/* AHEAD: the engines say they have sent that many more than they were given */
 	uint32_t odd;				/* ODD: one of so many messages (and half as many lengths) is damaged on its way up */
 	bool gone;
 	uint32_t report;			/* REPORT: status of the next send reports */

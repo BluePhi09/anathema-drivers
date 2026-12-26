@@ -476,6 +476,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	switch (a) {
 	case FW_IND: if (init_reads && !--init_reads) R(FW_IND) |= 2; break;
 	case CE_SUM: return summary();
+	case CE(0) + SRRI: case CE(3) + SRRI: case CE(4) + SRRI: return R(a) + card_sw.ahead;
 	case IRQ_CAUSE: return R(IRQ_CAUSE) | summary() << 3;
 	case CHIP_ID: return card_type->chip_id;
 	}

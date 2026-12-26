@@ -19,8 +19,9 @@ try() {		# WHAT, the CASE that shows it, FILE, the text, what it becomes
 		nice -n 39 clang $B $N -c "$m/test/ath10k/test_card.c" -o "$m/new.o"
 	else nice -n 39 clang $B $D $x -I"$(dirname "$3")" -c "$m/$b.c" -o "$m/new.o"; fi &&
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/san/*.o | grep -v "/$b\.o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
-	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-100}" $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
+	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "$([ $2 = goes ] && echo 900 || echo "${LIMIT:-100}")" $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
 	if [ $rc = 0 ]; then echo "NOT caught: $1"; bad=1
+	elif [ $rc = 142 ]; then echo "caught: $1: no end"
 	elif grep -q '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log"; then echo "caught: $1: $(grep -m1 '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log" | cut -c1-110)"
 	else echo "ended with $rc, without a word: $1"; bad=1; fi
 }
@@ -70,7 +71,7 @@ try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_b
 		ath10k_ce_cancel_send_next(' '		ath10k_ce_cancel_send_next('
 # ("only ones is no crash of the firmware" can't be seen alone: the poll looks for a card that is gone first, and the dump is waited for before the queues go)
 try 'a card that is gone is asked for ever' goes $K/pci.c '	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every' '	if (false) {	/* ANX: "every'
-try 'it has sent what it was never given' goes $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+try 'it has sent what it was never given' ahead $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
 		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))' '		if (false)'
 }
 all

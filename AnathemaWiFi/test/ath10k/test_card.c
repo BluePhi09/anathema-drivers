@@ -397,7 +397,7 @@ static void test_rekey(void)
 }
 /* it answers nothing but ones from one read on, tried at many places from the first of the probe to the running card: the driver must come to an
  * end each time, give everything back, and find the card when it is there again */
-int fflush(void *);
+int fflush(void *); unsigned int alarm(unsigned int);
 static void test_goes(void)
 {
 	u32 probed, started, n = 0, refused = 0, longest = 0;
@@ -407,10 +407,11 @@ static void test_goes(void)
 	for (u32 k = 1; k < started + 20; k += 1 + started / 60, n++) {
 		u64 t0; int r;
 		card_power_on(); card_sw.dies_at = k; died = 0; t0 = rtw_os_now_ns();
+		alarm(120);		/* the longest takes 20 s; without an end the signal ends it */
 		r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
 		if (r) refused++;
 		else { rtw_sta_start(NULL); for (int i = 0; i < 3 && !died; i++) seconds(1, true); rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); }
-		longest = max(longest, (u32)ms_of(t0)); gone(__LINE__);
+		longest = max(longest, (u32)ms_of(t0)); gone(__LINE__); alarm(0);
 		if (getenv("LOUD")) { printf("read %u: %d, %u ms\n", k, r, (u32)ms_of(t0)); fflush(stdout); }
 	}
 	host_quiet = 0; OK(refused && refused < n); OK(longest < 60000);
@@ -469,6 +470,7 @@ static void one_case(const char *c)
 	} else if (r) { OK(!"probe"); return; }
 	else if (IS("variant") || IS("cut")) { OK(host_heard > 0); if (!start_and_join()) end(); }
 	else if (IS("slow")) { if (!start_and_join()) { test_transmit(300); test_receive(1000); test_rekey(); end(); } }
+	else if (IS("ahead")) { if (!start_and_join()) { card_sw.ahead = 5; for (int i = 0; i < 40; i++) { rtw_sta_tx(small, 60); usleep(500); } seconds(1, true); card_sw.ahead = 0; seconds(1, true); test_transmit(1500); OK(!died); end(); } }
 	else if (IS("base")) { OK((r = rtw_sta_start(NULL)) == 0); test_scan(); test_join(); test_transmit(1500); test_receive(1500); test_refused(); test_vanished();
 		u32 before = rtw_skb_outstanding(); end(); printf("  the stop: %u packets before, %u when the bus went, %u after\n", before, held, rtw_skb_outstanding());
 		OK(before > 1100 && held + 100 > before);		/* the card's receive buffers were still there when it lost the bus */
