@@ -102,6 +102,7 @@ static unsigned touched, regHits;
 enum Fault { kFine, kOnes, kFrozen, kStale, kRandom, kSome };   // frozen takes no writes either, stale does; some: one read in 50 is nonsense
 static Fault fault; static unsigned faultAt; static void faultNow();
 static uint64_t slept, spun, asked, logged, sinceSleep, askedThen, longest; static bool guards, stuckIrq;   // longest: microseconds on the processor without a pause
+uint64_t mach_absolute_time(void) { return now + asked * 1000; } void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static uint32_t rnd() { static uint64_t x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (uint32_t)(x >> 16); }
 static uint32_t oddValue(uint32_t truth) { switch (rnd() & 7) { case 0: case 1: return 0; case 2: return ~0u; case 3: return rnd(); case 4: return truth; case 5: return truth ^ (1u << (rnd() & 31)); case 6: return rnd() & 0xffff; default: return rnd() & 0xf; } }
 static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
