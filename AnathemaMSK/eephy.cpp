@@ -148,7 +148,6 @@ static const struct mii_phydesc eephys[] = {
 };
 
 static void	eephy_status(struct sk_if_softc *);
-static void	eephy_reset(struct sk_if_softc *);
 static int	mii_phy_auto(struct sk_if_softc *, int);
 static int	mii_phy_tick(struct sk_if_softc *);
 static void	mii_phy_setmedia(struct sk_if_softc *);
@@ -181,6 +180,9 @@ eephy_attach(struct sk_if_softc *sc_if)
 
 	sc->mii_phy = -1;
 	for (phyno = 0; phyno < 32; phyno++) {
+		/* the MAC does not get at any PHY; msk_init tries again */
+		if (sc_if->sk_softc->sk_waitfails >= MSK_DEAD_WAITS)
+			break;
 		/*
 		 * Check to see if there is a PHY at this address.  Note,
 		 * many braindead PHYs report 0/0 in their ID registers,
@@ -230,7 +232,7 @@ eephy_attach(struct sk_if_softc *sc_if)
 	return (0);
 }
 
-static void
+void
 eephy_reset(struct sk_if_softc *sc_if)
 {
 	struct msk_mii *sc = &sc_if->sk_mii;
@@ -241,8 +243,11 @@ eephy_reset(struct sk_if_softc *sc_if)
 	PHY_WRITE(sc_if, E1000_CR, reg);
 
 	for (i = 0; i < 500; i++) {
-		DELAY(1);
+		anaWait(&sc_if->sk_softc->sk_card, 1);
 		reg = PHY_READ(sc_if, E1000_CR);
+		/* no answer: its registers read 0, and none of that is written back */
+		if (sc_if->sk_softc->sk_waitfails)
+			return;
 		if (!(reg & E1000_CR_RESET))
 			break;
 	}
@@ -295,12 +300,16 @@ eephy_reset(struct sk_if_softc *sc_if)
 	if (sc->mii_model == MII_MODEL_MARVELL_E3016)
 		reg |= E3000_SCR_REG8_NEXT_PAGE;
 
+	if (sc_if->sk_softc->sk_waitfails)
+		return;
 	PHY_WRITE(sc_if, E1000_SCR, reg);
 
 	if (sc->mii_model != MII_MODEL_MARVELL_E1512 &&
 	    sc->mii_model != MII_MODEL_MARVELL_E1545) {
 		/* 25 MHz TX_CLK should always work. */
 		reg = PHY_READ(sc_if, E1000_ESCR);
+		if (sc_if->sk_softc->sk_waitfails)
+			return;
 		reg |= E1000_ESCR_TX_CLK_25;
 		PHY_WRITE(sc_if, E1000_ESCR, reg);
 	}
@@ -376,13 +385,16 @@ eephy_status(struct sk_if_softc *sc_if)
 	struct msk_mii *sc = &sc_if->sk_mii;
 	int gsr, ssr;
 
+	(void)PHY_READ(sc_if, E1000_CR);
+	ssr = PHY_READ(sc_if, E1000_SSR);
+	/* no answer says nothing about the link; a PHY that stays silent gets the chip reset */
+	if (sc_if->sk_softc->sk_waitfails)
+		return;
+
 	sc->mii_link = 0;
 	sc->mii_fdx = 0;
 	sc->mii_master = 0;
 	sc->mii_flow = 0;
-
-	(void)PHY_READ(sc_if, E1000_CR);
-	ssr = PHY_READ(sc_if, E1000_SSR);
 
 	if (ssr & E1000_SSR_LINK)
 		sc->mii_link = 1;
@@ -495,7 +507,7 @@ mii_phy_auto(struct sk_if_softc *sc_if, int waitfor)
 		for (i = 0; i < 500; i++) {
 			if ((bmsr = PHY_READ(sc_if, MII_BMSR)) & BMSR_ACOMP)
 				return (0);
-			delay(1000);
+			anaWait(&sc_if->sk_softc->sk_card, 1000);
 		}
 
 		return (EIO);

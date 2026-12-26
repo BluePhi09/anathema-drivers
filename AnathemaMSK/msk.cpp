@@ -183,28 +183,73 @@ sk_win_write_1(struct sk_softc *sc, u_int32_t reg, u_int8_t x)
 	CSR_WRITE_1(sc, reg, x);
 }
 
+/*
+ * A register that is read, changed and written back: one odd read must not
+ * become the chip's setting. 0: no two reads agree.
+ */
+static int
+sk_steady_4(struct sk_softc *sc, u_int32_t reg, u_int32_t *v)
+{
+	return (anaSteady((volatile uint32_t *)(sc->sk_bhandle + reg), v));
+}
+
+static int
+sk_steady_1(struct sk_softc *sc, u_int32_t reg, u_int8_t *v)
+{
+	u_int8_t last = 0xff;
+	int i;
+
+	for (i = 0; i < 20; i++, last = *v)
+		if ((*v = sk_win_read_1(sc, reg)) != 0xff && *v == last)
+			return (1);
+	return (0);
+}
+
+/* the MAC did not finish a PHY access: said once, and counted for the driver's timer */
+static void
+msk_phy_wait_failed(struct sk_if_softc *sc_if, const char *what)
+{
+	struct sk_softc *sc = sc_if->sk_softc;
+
+	sc->sk_waitfails++;
+	if (!anaInTime(&sc->sk_card) || sc->sk_waitsaid)
+		return;
+	sc->sk_waitsaid = true;
+	printf("%s: phy %s\n", sc_if->sk_dvname, what);
+}
+
 int
 msk_miibus_readreg(struct sk_if_softc *sc_if, int phy, int reg)
 {
-	u_int16_t val;
+	struct AnaCard *card = &sc_if->sk_softc->sk_card;
+	u_int16_t val = 0;
 	int i;
+
+	if (!anaInTime(card)) {
+		sc_if->sk_softc->sk_waitfails++;
+		return (0);
+	}
 
 	SK_YU_WRITE_2(sc_if, YUKON_SMICR, YU_SMICR_PHYAD(phy) |
 		      YU_SMICR_REGAD(reg) | YU_SMICR_OP_READ);
 
-	for (i = 0; i < SK_TIMEOUT; i++) {
-		DELAY(1);
+	for (i = 0; i < SK_TIMEOUT && anaInTime(card); i++) {
+		anaWait(card, 1);
 		val = SK_YU_READ_2(sc_if, YUKON_SMICR);
-		if (val & YU_SMICR_READ_VALID)
+		if (val != 0xffff && (val & YU_SMICR_READ_VALID))
 			break;
 	}
 
-	if (i == SK_TIMEOUT) {
-		printf("%s: phy failed to come ready\n", sc_if->sk_dvname);
+	if (i == SK_TIMEOUT || !anaInTime(card)) {
+		msk_phy_wait_failed(sc_if, "failed to come ready");
 		return (0);
 	}
 
-	val = SK_YU_READ_2(sc_if, YUKON_SMIDR);
+	/* an absent PHY reads all ones each time, an odd read does not */
+	for (i = 0; i < 3; i++)
+		if ((val = SK_YU_READ_2(sc_if, YUKON_SMIDR)) != 0xffff)
+			break;
+	sc_if->sk_softc->sk_waitfails = 0;
 
 	return (val);
 }
@@ -212,20 +257,28 @@ msk_miibus_readreg(struct sk_if_softc *sc_if, int phy, int reg)
 void
 msk_miibus_writereg(struct sk_if_softc *sc_if, int phy, int reg, int val)
 {
+	struct AnaCard *card = &sc_if->sk_softc->sk_card;
 	int i;
+
+	if (!anaInTime(card)) {
+		sc_if->sk_softc->sk_waitfails++;
+		return;
+	}
 
 	SK_YU_WRITE_2(sc_if, YUKON_SMIDR, val);
 	SK_YU_WRITE_2(sc_if, YUKON_SMICR, YU_SMICR_PHYAD(phy) |
 		      YU_SMICR_REGAD(reg) | YU_SMICR_OP_WRITE);
 
-	for (i = 0; i < SK_TIMEOUT; i++) {
-		DELAY(1);
+	for (i = 0; i < SK_TIMEOUT && anaInTime(card); i++) {
+		anaWait(card, 1);
 		if (!(SK_YU_READ_2(sc_if, YUKON_SMICR) & YU_SMICR_BUSY))
 			break;
 	}
 
-	if (i == SK_TIMEOUT)
-		printf("%s: phy write timed out\n", sc_if->sk_dvname);
+	if (i == SK_TIMEOUT || !anaInTime(card))
+		msk_phy_wait_failed(sc_if, "write timed out");
+	else
+		sc_if->sk_softc->sk_waitfails = 0;
 }
 
 void
@@ -234,8 +287,8 @@ msk_miibus_statchg(struct sk_if_softc *sc_if)
 	struct msk_mii *mii = &sc_if->sk_mii;
 	int gpcr;
 
-	gpcr = SK_YU_READ_2(sc_if, YUKON_GPCR);
-	gpcr &= (YU_GPCR_TXEN | YU_GPCR_RXEN);
+	/* OpenBSD reads both bits back; msk_init_yukon sets both, always, and an odd read would switch them off */
+	gpcr = YU_GPCR_TXEN | YU_GPCR_RXEN;
 
 	if (mii->mii_media_sel != MSK_MEDIA_AUTO ||
 	    sc_if->sk_softc->sk_type == SK_YUKON_FE_P) {
@@ -295,8 +348,8 @@ msk_iff(struct sk_if_softc *sc_if)
 	u_int16_t rcr;
 	int h, i;
 
-	rcr = SK_YU_READ_2(sc_if, YUKON_RCR);
-	rcr &= ~(YU_RCR_MUFLEN | YU_RCR_UFLEN);
+	/* what msk_init_yukon sets; not read back, for an odd read's sake */
+	rcr = YU_RCR_CRCR;
 
 	/*
 	 * Always accept frames destined to our station address.
@@ -380,6 +433,22 @@ msk_init_tx_ring(struct sk_if_softc *sc_if)
 }
 
 /* post the buffer of ring slot prod (msk_newbuf without the mbuf) */
+/*
+ * A receive report does not say which buffer it is about, just "the next one".
+ * One report too few or too many, and every frame after it is taken from its
+ * neighbour's buffer. So a buffer goes out with a mark no frame begins with
+ * (its sender would be a group address): still there when the frame should
+ * be, or gone without a report, tells that the two lost count.
+ */
+#define MSK_BUF_MARK	0xfffefdfcfbfaf9f8ULL
+
+static volatile uint64_t *
+msk_rx_mark(struct sk_if_softc *sc_if, int slot)
+{
+	return ((volatile uint64_t *)
+	    (sc_if->sk_rx_buf + (size_t)slot * MSK_BUF_SIZE));
+}
+
 static int
 msk_newbuf(struct sk_if_softc *sc_if)
 {
@@ -413,6 +482,7 @@ msk_newbuf(struct sk_if_softc *sc_if)
 	r->sk_ctl = 0;
 	r->sk_opcode = SK_Y2_RXOPC_OWN | SK_Y2_RXOPC_PACKET;
 
+	*msk_rx_mark(sc_if, prod) = MSK_BUF_MARK;
 	sc_if->sk_cdata.sk_rx_busy[prod] = 1;
 
 	SK_INC(prod, MSK_RX_RING_CNT);
@@ -422,9 +492,27 @@ msk_newbuf(struct sk_if_softc *sc_if)
 }
 
 /*
- * Force the GEnesis into reset, then bring it out of reset.
+ * Does the chip take what is written? Asked with the interrupt mask, two bits
+ * of units that are off, while everything is stopped. What was written before
+ * has arrived too then: PCI keeps the order.
  */
-void
+int
+msk_takes_writes(struct sk_softc *sc)
+{
+	const u_int32_t quiet = SK_Y2_IMR_TIMER | SK_Y2_IMR_SW;
+	int takes;
+
+	CSR_WRITE_4(sc, SK_IMR, quiet);
+	takes = CSR_READ_4(sc, SK_IMR) == quiet;
+	CSR_WRITE_4(sc, SK_IMR, 0);
+	return (takes && CSR_READ_4(sc, SK_IMR) == 0);
+}
+
+/*
+ * Force the GEnesis into reset, then bring it out of reset. 0: it does not
+ * give sensible answers.
+ */
+int
 mskc_reset(struct sk_softc *sc)
 {
 	u_int32_t imtimer_ticks, reg1;
@@ -434,9 +522,9 @@ mskc_reset(struct sk_softc *sc)
 	CSR_WRITE_1(sc, SK_CSR, SK_CSR_SW_RESET);
 	CSR_WRITE_1(sc, SK_CSR, SK_CSR_MASTER_RESET);
 
-	DELAY(1000);
+	anaWait(&sc->sk_card, 1000);
 	CSR_WRITE_1(sc, SK_CSR, SK_CSR_SW_UNRESET);
-	DELAY(2);
+	anaWait(&sc->sk_card, 2);
 	CSR_WRITE_1(sc, SK_CSR, SK_CSR_MASTER_UNRESET);
 
 	sk_win_write_1(sc, SK_TESTCTL1, 2);
@@ -445,14 +533,16 @@ mskc_reset(struct sk_softc *sc)
 	    sc->sk_type >= SK_YUKON_FE_P) {
 		/* enable all clocks. */
 		sk_win_write_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG3), 0);
-		reg1 = sk_win_read_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG4));
+		if (!sk_steady_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG4), &reg1))
+			return (0);
 		reg1 &= (SK_Y2_REG4_FORCE_ASPM_REQUEST|
 		    SK_Y2_REG4_ASPM_GPHY_LINK_DOWN|
 		    SK_Y2_REG4_ASPM_INT_FIFO_EMPTY|
 		    SK_Y2_REG4_ASPM_CLKRUN_REQUEST);
 		sk_win_write_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG4), reg1);
 
-		reg1 = sk_win_read_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG5));
+		if (!sk_steady_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG5), &reg1))
+			return (0);
 		reg1 &= SK_Y2_REG5_TIM_VMAIN_AV_MASK;
 		sk_win_write_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG5), reg1);
 		sk_win_write_4(sc, SK_Y2_PCI_REG(SK_PCI_CFGREG1), 0);
@@ -461,13 +551,15 @@ mskc_reset(struct sk_softc *sc)
 		 * Disable status race, workaround for Yukon EC Ultra &
 		 * Yukon EX.
 		 */
-		reg1 = sk_win_read_4(sc, SK_GPIO);
+		if (!sk_steady_4(sc, SK_GPIO, &reg1))
+			return (0);
 		reg1 |= SK_Y2_GPIO_STAT_RACE_DIS;
 		sk_win_write_4(sc, SK_GPIO, reg1);
 		sk_win_read_4(sc, SK_GPIO);
 	}
 
-	reg1 = sk_win_read_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG1));
+	if (!sk_steady_4(sc, SK_Y2_PCI_REG(SK_PCI_OURREG1), &reg1))
+		return (0);
 	if (sc->sk_type == SK_YUKON_XL && sc->sk_rev > SK_YUKON_XL_REV_A1)
 		reg1 |= (SK_Y2_REG1_PHY1_COMA | SK_Y2_REG1_PHY2_COMA);
 	else
@@ -486,7 +578,7 @@ mskc_reset(struct sk_softc *sc)
 
 	CSR_WRITE_2(sc, SK_LINK_CTRL, SK_LINK_RESET_SET);
 	CSR_WRITE_2(sc, SK_LINK_CTRL + SK_WIN_LEN, SK_LINK_RESET_SET);
-	DELAY(1000);
+	anaWait(&sc->sk_card, 1000);
 	CSR_WRITE_2(sc, SK_LINK_CTRL, SK_LINK_RESET_CLEAR);
 	CSR_WRITE_2(sc, SK_LINK_CTRL + SK_WIN_LEN, SK_LINK_RESET_CLEAR);
 
@@ -579,6 +671,7 @@ mskc_reset(struct sk_softc *sc)
 	sk_win_write_1(sc, SK_Y2_LEV_ITIMERCTL, SK_IMCTL_START);
 	sk_win_write_1(sc, SK_Y2_TX_ITIMERCTL, SK_IMCTL_START);
 	sk_win_write_1(sc, SK_Y2_ISR_ITIMERCTL, SK_IMCTL_START);
+	return (anaInTime(&sc->sk_card));
 }
 
 void
@@ -587,7 +680,7 @@ msk_reset(struct sk_if_softc *sc_if)
 	/* GMAC and GPHY Reset */
 	SK_IF_WRITE_4(sc_if, 0, SK_GMAC_CTRL, SK_GMAC_RESET_SET);
 	SK_IF_WRITE_4(sc_if, 0, SK_GPHY_CTRL, SK_GPHY_RESET_SET);
-	DELAY(1000);
+	anaWait(&sc_if->sk_softc->sk_card, 1000);
 	SK_IF_WRITE_4(sc_if, 0, SK_GPHY_CTRL, SK_GPHY_RESET_CLEAR);
 	SK_IF_WRITE_4(sc_if, 0, SK_GMAC_CTRL, SK_GMAC_LOOP_OFF |
 		      SK_GMAC_PAUSE_ON | SK_GMAC_RESET_CLEAR);
@@ -598,9 +691,10 @@ msk_reset(struct sk_if_softc *sc_if)
  * Single port cards will have only one logical interface of course.
  * (mskc_attach has run; the rings and buffers are set up by the caller.)
  */
-void
+int
 msk_attach(struct sk_softc *sc, struct sk_if_softc *sc_if)
 {
+	u_int32_t lo, hi;
 	int i;
 	u_int32_t chunk;
 
@@ -617,9 +711,15 @@ msk_attach(struct sk_softc *sc, struct sk_if_softc *sc_if)
 	 * are operating in failover mode. Currently we don't
 	 * use this extra address.
 	 */
+	if (!sk_steady_4(sc, SK_MAC0_0 + sc_if->sk_port * 8, &lo) ||
+	    !sk_steady_4(sc, SK_MAC0_0 + sc_if->sk_port * 8 + 4, &hi))
+		return (0);
 	for (i = 0; i < ETHER_ADDR_LEN; i++)
-		sc_if->sk_enaddr[i] =
-		    sk_win_read_1(sc, SK_MAC0_0 + (sc_if->sk_port * 8) + i);
+		sc_if->sk_enaddr[i] = i < 4 ? lo >> i * 8 : hi >> (i - 4) * 8;
+	if ((sc_if->sk_enaddr[0] & 1) != 0 || (lo | (hi & 0xffff)) == 0) {
+		printf("%s: no usable station address\n", sc_if->sk_dvname);
+		return (0);
+	}
 
 	/*
 	 * Set up RAM buffer addresses. The Yukon2 has a small amount
@@ -651,6 +751,7 @@ msk_attach(struct sk_softc *sc, struct sk_if_softc *sc_if)
 	sc_if->sk_mii.mii_media_sel = MSK_MEDIA_AUTO;
 	if (eephy_attach(sc_if) != 0)
 		printf("%s: no PHY found!\n", sc_if->sk_dvname);
+	return (anaInTime(&sc->sk_card));
 }
 
 /*
@@ -660,11 +761,15 @@ msk_attach(struct sk_softc *sc, struct sk_if_softc *sc_if)
 int
 mskc_attach(struct sk_softc *sc)
 {
-	u_int8_t hw, pmd;
+	u_int8_t hw, pmd, rev, ram;
 	const char *revstr = NULL;
 
-	sc->sk_type = sk_win_read_1(sc, SK_CHIPVER);
-	sc->sk_rev = (sk_win_read_1(sc, SK_CONFIG) >> 4);
+	if (!sk_steady_1(sc, SK_CHIPVER, &sc->sk_type) ||
+	    !sk_steady_1(sc, SK_CONFIG, &rev)) {
+		printf("%s: the chip does not answer\n", sc->sk_dvname);
+		return (ENXIO);
+	}
+	sc->sk_rev = rev >> 4;
 
 	/* bail out here if chip is not recognized */
 	if (!(SK_IS_YUKON2(sc))) {
@@ -673,11 +778,16 @@ mskc_attach(struct sk_softc *sc)
 	}
 
 	/* Reset the adapter. */
-	mskc_reset(sc);
+	if (!msk_takes_writes(sc) || !mskc_reset(sc) ||
+	    !sk_steady_1(sc, SK_EPROM0, &ram)) {
+		printf("%s: the chip cannot be reset\n", sc->sk_dvname);
+		return (ENXIO);
+	}
 
-	sc->sk_ramsize = sk_win_read_1(sc, SK_EPROM0) * 4096;
+	sc->sk_ramsize = ram * 4096;
 
-	pmd = sk_win_read_1(sc, SK_PMDTYPE);
+	if (sk_steady_1(sc, SK_PMDTYPE, &pmd) == 0)
+		pmd = 0;
 	if (pmd == 'L' || pmd == 'S' || pmd == 'P')
 		sc->sk_fibertype = 1;
 
@@ -925,19 +1035,6 @@ msk_txstart(struct sk_if_softc *sc_if, uint32_t prod)
 	SK_IF_WRITE_2(sc_if, 1, SK_TXQA1_Y2_PREF_PUTIDX, prod);
 }
 
-void
-msk_watchdog(struct sk_if_softc *sc_if)
-{
-	if (sc_if->sk_cdata.sk_tx_prod != sc_if->sk_cdata.sk_tx_cons) {
-		printf("%s: watchdog timeout\n", sc_if->sk_dvname);
-
-		/* XXX Resets both ports; we shouldn't do that. */
-		mskc_reset(sc_if->sk_softc);
-		msk_reset(sc_if);
-		msk_init(sc_if);
-	}
-}
-
 static inline int
 msk_rxvalid(struct sk_softc *sc, u_int32_t stat, u_int32_t len)
 {
@@ -974,12 +1071,18 @@ msk_rxeof(struct sk_if_softc *sc_if, uint16_t len, uint32_t rxstat)
 	sc_if->sk_cdata.sk_rx_cons = cons;
 
 	if (!found) {
-		/* maybe if ADDR64 is consumed? */
+		/* a frame, and the chip had no buffer: one of the two is wrong, and so is every buffer after it */
+		sc->sk_wrong++;
 		return;
 	}
 
 	sc_if->sk_cdata.sk_rx_busy[tail] = 0;
 	sc_if->sk_cdata.sk_rx_inuse--;
+
+	if (*msk_rx_mark(sc_if, tail) == MSK_BUF_MARK) {
+		sc->sk_wrong++;
+		return;
+	}
 
 	if (len < SK_MIN_FRAMELEN || len > MSK_MAX_FRAME ||
 	    len > sc_if->sk_pktlen || msk_rxvalid(sc, rxstat, len) == 0) {
@@ -1007,10 +1110,12 @@ msk_txeof(struct sk_if_softc *sc_if, unsigned int prod)
 	if (cons == prod)
 		return;
 	/* outside the ring (the field has 12 bits), or past what was queued: not true; the loop would never end or give
-	 * back slots still in use. The watchdog resets a chip that stays like this. */
+	 * back slots still in use. */
 	if (prod >= MSK_TX_RING_CNT || (prod + MSK_TX_RING_CNT - cons) % MSK_TX_RING_CNT >
-	    (sc_if->sk_cdata.sk_tx_prod + MSK_TX_RING_CNT - cons) % MSK_TX_RING_CNT)
+	    (sc_if->sk_cdata.sk_tx_prod + MSK_TX_RING_CNT - cons) % MSK_TX_RING_CNT) {
+		sc_if->sk_softc->sk_wrong++;
 		return;
+	}
 
 	while (cons != prod) {
 		sc_if->sk_cdata.sk_tx_busy[cons] = 0;
@@ -1083,6 +1188,49 @@ msk_intr_yukon(struct sk_if_softc *sc_if)
 	}
 }
 
+/* does this place of the status list hold a report nobody has read? */
+int
+msk_reported(struct sk_softc *sc, int place)
+{
+	volatile uint64_t *ring = sc->sk_status_ring;
+
+	return (MSK_STATUS_OWN(lemtoh64(&ring[place])) != 0);
+}
+
+/*
+ * The chip wrote status reports that never reached the list: it waits for
+ * buffers nobody knows it used, and our list looks idle for ever. Its own
+ * index says how far it wrote.
+ */
+int
+msk_reports_lost(struct sk_softc *sc)
+{
+	u_int16_t at = sk_win_read_2(sc, SK_STAT_BMU_PUTIDX);
+
+	__sync_synchronize();
+	return (at < MSK_STATUS_RING_CNT && at != sc->sk_status_idx &&
+	    !msk_reported(sc, sc->sk_status_idx));
+}
+
+/* The next buffer holds a frame, and no report is there for it: its place, or -1. True for a moment with every frame. */
+int
+msk_frame_waits(struct sk_if_softc *sc_if)
+{
+	int at, n;
+
+	for (at = sc_if->sk_cdata.sk_rx_cons, n = 0; n < MSK_RX_RING_CNT; n++) {
+		if (at == (int)sc_if->sk_cdata.sk_rx_prod)
+			return (-1);
+		if (sc_if->sk_cdata.sk_rx_busy[at])
+			break;
+		SK_INC(at, MSK_RX_RING_CNT);
+	}
+	if (n == MSK_RX_RING_CNT || *msk_rx_mark(sc_if, at) == MSK_BUF_MARK)
+		return (-1);
+	__sync_synchronize();
+	return (msk_reported(sc_if->sk_softc, sc_if->sk_softc->sk_status_idx) ? -1 : at);
+}
+
 /*
  * The first part of msk_intr, for the primary interrupt filter: reading
  * SK_Y2_ISSR2 masks the interrupt until SK_Y2_ICR is written.
@@ -1102,12 +1250,13 @@ msk_intr_filter(struct sk_softc *sc)
 	return (1);
 }
 
+/* returns the number of things it had to do */
 int
 msk_intr(struct sk_softc *sc)
 {
 	struct sk_if_softc	*sc_if0 = sc->sk_if[SK_PORT_A];
 	struct sk_if_softc	*sc_if1 = sc->sk_if[SK_PORT_B];
-	int			claimed = 0;
+	int			served = 0;
 	u_int32_t		status;
 	uint64_t		*ring = sc->sk_status_ring;
 	uint64_t		desc;
@@ -1127,7 +1276,10 @@ msk_intr(struct sk_softc *sc)
 	if (sc_if0)
 		sc_if0->sk_rx_count = 0;
 
-	while (MSK_STATUS_OWN(desc = lemtoh64(&ring[sc->sk_status_idx]))) {
+	/* at most once round the list; the driver's timer finds the rest */
+again:
+	while (served < MSK_STATUS_RING_CNT &&
+	    MSK_STATUS_OWN(desc = lemtoh64(&ring[sc->sk_status_idx]))) {
 		unsigned int opcode, port;
 
 		ring[sc->sk_status_idx] = htole64(0); /* clear ownership */
@@ -1152,16 +1304,31 @@ msk_intr(struct sk_softc *sc)
 			}
 			break;
 		default:
-			printf("%s: opcode=0x%x\n", sc->sk_dvname, opcode);
+			if (!sc->sk_opsaid)
+				printf("%s: opcode=0x%x\n", sc->sk_dvname, opcode);
+			sc->sk_opsaid = true;
+			/* time stamp, VLAN tag, checksums, hash: extras to a frame nobody asked for, harmless. Anything else
+			 * stood where another report should be. */
+			if (opcode < 0x61 || opcode > 0x67)
+				sc->sk_wrong++;
 			break;
 		}
+		served++;
 
 		SK_INC(sc->sk_status_idx, MSK_STATUS_RING_CNT);
 	}
 
+	/*
+	 * A report written after the last look and before this write would lose
+	 * its interrupt: clear, have it reach the chip, then look once more.
+	 */
 	if (status & SK_Y2_IMR_BMU) {
 		CSR_WRITE_4(sc, SK_STAT_BMU_CSR, SK_STAT_BMU_IRQ_CLEAR);
-		claimed = 1;
+		status = CSR_READ_4(sc, SK_ISR) == 0xffffffff ? 0 :
+		    status & ~SK_Y2_IMR_BMU;
+		if (served < MSK_STATUS_RING_CNT &&
+		    msk_reported(sc, sc->sk_status_idx))
+			goto again;
 	}
 
 	CSR_WRITE_4(sc, SK_Y2_ICR, 2);
@@ -1173,7 +1340,7 @@ msk_intr(struct sk_softc *sc)
 		    sc_if0->sk_cdata.sk_rx_prod);
 	}
 
-	return (claimed);
+	return (served);
 }
 
 static void
@@ -1189,15 +1356,17 @@ msk_init_yukon(struct sk_if_softc *sc_if)
 	/* unused read of the interrupt source register */
 	SK_IF_READ_2(sc_if, 0, SK_GMAC_ISR);
 
+	/* an odd read (all ones) is not written back */
 	reg = SK_YU_READ_2(sc_if, YUKON_PAR);
+	if (reg != 0xffff) {
+		/* MIB Counter Clear Mode set */
+		reg |= YU_PAR_MIB_CLR;
+		SK_YU_WRITE_2(sc_if, YUKON_PAR, reg);
 
-	/* MIB Counter Clear Mode set */
-        reg |= YU_PAR_MIB_CLR;
-	SK_YU_WRITE_2(sc_if, YUKON_PAR, reg);
-
-	/* MIB Counter Clear Mode clear */
-        reg &= ~YU_PAR_MIB_CLR;
-	SK_YU_WRITE_2(sc_if, YUKON_PAR, reg);
+		/* MIB Counter Clear Mode clear */
+		reg &= ~YU_PAR_MIB_CLR;
+		SK_YU_WRITE_2(sc_if, YUKON_PAR, reg);
+	}
 
 	/* receive control reg */
 	SK_YU_WRITE_2(sc_if, YUKON_RCR, YU_RCR_CRCR);
@@ -1226,8 +1395,11 @@ msk_init_yukon(struct sk_if_softc *sc_if)
 	}
 
 	for (i = 0; i < 3; i++) {
-		reg = sk_win_read_2(sc_if->sk_softc,
+		int again = 3;
+
+		do reg = sk_win_read_2(sc_if->sk_softc,
 				    SK_MAC1_0 + i * 2 + sc_if->sk_port * 8);
+		while (reg == 0xffff && --again);
 		SK_YU_WRITE_2(sc_if, YUKON_SAL2 + i * 4, reg);
 	}
 
@@ -1272,8 +1444,9 @@ msk_mediachg(struct sk_if_softc *sc_if)
 /*
  * Note that to properly initialize any part of the GEnesis chip,
  * you first have to take it out of reset mode.
+ * 0: the chip did not take it; it is stopped.
  */
-void
+int
 msk_init(struct sk_if_softc *sc_if)
 {
 	struct sk_softc		*sc = sc_if->sk_softc;
@@ -1344,6 +1517,11 @@ msk_init(struct sk_if_softc *sc_if)
 	    (uint32_t)MSK_TX_RING_ADDR(sc_if, 0));
 	SK_IF_WRITE_4(sc_if, 1, SK_TXQA1_Y2_PREF_ADDRHI,
 	    (u_int64_t)MSK_TX_RING_ADDR(sc_if, 0) >> 32);
+	/* A chip that stopped taking writes on the way still has the addresses it had before, or none. */
+	if (!msk_takes_writes(sc) || !anaInTime(&sc->sk_card)) {
+		msk_stop(sc_if, 0);
+		return (0);
+	}
 	/* Both rings' and the status list's (mskc_reset) addresses are ours; the units fetch once they have a put index. */
 	if (sc_if->sk_busmaster)
 		sc_if->sk_busmaster(sc_if->sk_ctx, 1);
@@ -1360,7 +1538,8 @@ msk_init(struct sk_if_softc *sc_if)
 	 */
 	SK_IF_WRITE_2(sc_if, 1, SK_TXQA1_Y2_PREF_PUTIDX, 0);
 
-	/* Configure interrupt handling */
+	/* Configure interrupt handling; an interrupt taken as the chip was stopped may have left it masked */
+	CSR_WRITE_4(sc, SK_Y2_ICR, 2);
 	if (sc_if->sk_port == SK_PORT_A)
 		sc->sk_intrmask |= SK_Y2_INTRS1;
 	else
@@ -1368,7 +1547,10 @@ msk_init(struct sk_if_softc *sc_if)
 	sc->sk_intrmask |= SK_Y2_IMR_BMU;
 	CSR_WRITE_4(sc, SK_IMR, sc->sk_intrmask);
 
+	sc->sk_wrong = 0;
+	sc->sk_waitfails = 0;
 	sc_if->if_flags |= IFF_RUNNING;
+	return (1);
 }
 
 void
@@ -1382,7 +1564,7 @@ msk_stop(struct sk_if_softc *sc_if, int softonly)
 
 	/* Stop transfer of Rx descriptors */
 
-	if (!softonly) {
+	if (!softonly && anaAnswers(&sc->sk_card)) {
 		/* Turn off various components of this interface. */
 		SK_IF_WRITE_1(sc_if,0, SK_RXMF1_CTRL_TEST, SK_RFCTL_RESET_SET);
 		SK_IF_WRITE_1(sc_if,0, SK_TXMF1_CTRL_TEST, SK_TFCTL_RESET_SET);
@@ -1406,6 +1588,7 @@ msk_stop(struct sk_if_softc *sc_if, int softonly)
 			sc->sk_intrmask &= ~SK_Y2_INTRS2;
 		CSR_WRITE_4(sc, SK_IMR, sc->sk_intrmask);
 	}
+	sc->sk_intrmask = 0;
 	if (sc_if->sk_busmaster)
 		sc_if->sk_busmaster(sc_if->sk_ctx, 0);
 
