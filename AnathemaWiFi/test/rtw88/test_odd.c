@@ -271,6 +271,18 @@ static void odd_short(void)
 		lines = host_logs; no_memory = k; scan(); no_memory = 0;
 		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
 	}
+	begin("no packets for a scan");
+	for (int k = 0; k < 8; k++) {				/* all but K are taken, and there is no block for new ones */
+		static struct sk_buff *held[4096]; int n = 0;
+		lines = host_logs; rtw_os_lock(); host_dma_fail = -1;
+		while (n < 4096 && (held[n] = dev_alloc_skb(1000))) n++;
+		OK(n > 8 && n < 4096);
+		for (int i = 0; i < k && n; i++) kfree_skb(held[--n]);
+		rtw_os_unlock(); scan();
+		rtw_os_lock(); while (n) kfree_skb(held[--n]);
+		host_dma_fail = 0; rtw_os_unlock();
+		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
+	}
 }
 
 int main(void)
