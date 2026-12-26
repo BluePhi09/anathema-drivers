@@ -51,6 +51,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../../shared/fw_file.h"
 #include "../../../shared/irq_storm.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
@@ -278,7 +279,8 @@ public:
 
 	/* control thread */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
@@ -681,8 +683,12 @@ bool Mt76Backend::attach()
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
-	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and shutdown: the card stays on then");
@@ -730,12 +736,11 @@ Mt76Backend::~Mt76Backend()
 		sleepWake->remove();
 	asleep = true;
 	__sync_synchronize();
+	quitting = true;
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: MediaTek");
 	}
 	stopCard();
 	anaStormOver(&storm, pci, nullptr);
@@ -1033,10 +1038,10 @@ uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask))
+	while (!(events & mask) && !givesUp())
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1080,6 +1085,8 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		return kWiFiErrNotUp;
 	if (hdr + len > kMcuBuf)
 		return kWiFiErrInval;
+	if (givesUp())
+		return kWiFiErrTimeout;
 	IOLockLock(mcuLock);
 	/* the next descriptor must be the device's no more; a command the caller does not wait for is not left queued
 	 * behind the next either, so a burst (the power tables) reaches the firmware one at a time */
@@ -1151,6 +1158,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 
 	if (wait) {
 		if (!(waitEvents(EV_MCU_DONE, ms) & EV_MCU_DONE)) {
+			quiet |= givesUp();
 			if (!quiet)
 				LOG("firmware command 0x%05x (seq %u) timed out", cmd, mcuSeq);
 			if (!quiet)
@@ -3446,8 +3454,7 @@ void Mt76Backend::groupRekey()
 void Mt76Backend::ctlMain(void *arg, wait_result_t)
 {
 	((Mt76Backend *)arg)->ctlLoop();
-	((Mt76Backend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((Mt76Backend *)arg)->ctlRunning);
 }
 
 void Mt76Backend::ctlLoop()

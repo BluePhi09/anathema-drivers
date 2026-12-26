@@ -42,6 +42,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../../shared/fw_file.h"
 #include "../../../shared/irq_storm.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -224,7 +225,8 @@ public:
 	volatile bool txQuiet = false;                          /* ... and nothing may be sent until then */
 
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	volatile bool ctlBusy = false;
 
 	Bss bss[kMaxScan];
@@ -320,8 +322,7 @@ public:
 	static void ctlMain(void *arg, wait_result_t)
 	{
 		((QwxBackend *)arg)->ctlLoop();
-		((QwxBackend *)arg)->ctlThread = nullptr;
-		thread_terminate(current_thread());
+		anaThreadOver(&((QwxBackend *)arg)->ctlRunning);
 	}
 };
 
@@ -401,6 +402,8 @@ int qwx_os_tsleep(void *ctx, void *chan, const char *what, uint64_t ns)
 	nanoseconds_to_absolutetime(ns, &dt);
 	clock_absolutetime_interval_to_deadline(dt, &deadline);
 	uint64_t since = nowNs();
+	if (be->givesUp())
+		return EWOULDBLOCK;
 	if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
 		return 0;
 	/* a second or more without the answer to a command, nor anything else: the firmware is gone */
@@ -864,8 +867,12 @@ bool QwxBackend::attach()
 	showNotes(pci);
 	if (!card)
 		return false;
-	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and wake: the card will not work after a sleep");
@@ -914,12 +921,11 @@ QwxBackend::~QwxBackend()
 		sleepWake->remove();
 	asleep = true;
 	__sync_synchronize();
+	quitting = true;
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 3000 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: Qualcomm");
 	}
 	stopCard();
 	anaStormOver(&storm, pci, nullptr);
@@ -1069,11 +1075,11 @@ uint32_t QwxBackend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask)) {
+	while (!(events & mask) && !givesUp()) {
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
 	}
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;

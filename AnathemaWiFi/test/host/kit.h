@@ -98,7 +98,8 @@ static inline void IOSimpleLockUnlock(IOSimpleLock *l) { KIT_CHECK(l->held, "spi
 /* ---- threads: started ones are only noted; the test calls what it wants to run ---- */
 typedef void (*thread_continue_t)(void *, wait_result_t); typedef struct kitThread *thread_t;
 enum { KERN_SUCCESS = 0 };
-static inline thread_t current_thread() { return (thread_t)16; }
+inline thread_local thread_t kitThread = (thread_t)16;  /* who runs; a test that plays the driver's own thread says 32 */
+static inline thread_t current_thread() { return kitThread; }
 static inline int kernel_thread_start(thread_continue_t, void *, thread_t *t) { *t = (thread_t)32; return KERN_SUCCESS; }
 static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}

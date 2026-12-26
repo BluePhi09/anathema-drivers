@@ -132,6 +132,10 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+	case $def in MEDIATEK | QUALCOMM)			# deleted while its thread waits for a silent card; Intel has the same wait to come
+		clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_thread_end.cpp "$@" -o "$t/test_thread_end"
+		ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/test_thread_end" ;;
+	esac
 	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
