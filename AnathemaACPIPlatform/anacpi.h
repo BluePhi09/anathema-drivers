@@ -134,7 +134,7 @@ static_assert(sizeof(IOPCIHostBridge) == 0xb8, "IOPCIHostBridge size");
 #define kAnVectors       0x200
 #define kAnIOAPICBase    0x40      // IDT vector of GSI 0
 #define kAnIOAPICMaxPins 240       // of one I/O APIC
-#define kAnIOAPICMaxGSI  0x30      // vectors 0x40..0x6f; message interrupts start at 0x70
+#define kAnIOAPICMaxGSI  0x30      // vectors 0x40..0x6f; message interrupts start at 0x70 (vectors.h)
 
 class AnathemaCPUInterruptController : public IOCPUInterruptController {
     OSDeclareDefaultStructors(AnathemaCPUInterruptController);
@@ -188,7 +188,9 @@ public:
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;
-    UInt32 bootLapic, nextMessagedVector;
+    UInt32 bootLapic;
+    IOLock *vectorsLock;          // for dispatch and vectorsBeyond
+    uint32_t vectorsBeyond;       // vectors.h
     UInt32 overrideGSI[16];
     uint8_t overrideFlags[16];
     uint16_t overridden;          // which of the 16 have an entry in the MADT
