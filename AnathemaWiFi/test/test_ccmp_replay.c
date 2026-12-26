@@ -110,6 +110,27 @@ int main(void)
 	check("the window ends where the key started", (anx_ccmp_replay_reset(&g, 0x100), rx(&g, 0, 0x110)) && !rx(&g, 0, 0x100) &&
 	    !rx(&g, 0, 0xff) && rx(&g, 0, 0x101) && !rx(&g, 0, 0x101));
 
+	/* one wrong bit in one PN: the counter comes back, and still no PN is taken twice */
+	for (int late = 0; late < 2; late++)
+		for (int bit = 0; bit < 48; bit++) {
+			int lost = 0, twice = 0;
+			anx_ccmp_replay_reset(&r, 0);
+			anx_ccmp_replay_late(&r, 0, late);
+			for (uint64_t pn = 1; pn < 400; pn++) {
+				uint64_t p = pn == 100 ? pn ^ 1ull << bit : pn;
+				lost += !rx(&r, 0, p);
+				twice += rx(&r, 0, p);
+				twice += pn > 100 && (rx(&r, 0, 100 ^ 1ull << bit) || rx(&r, 0, 50));
+			}
+			if (lost > 5 || twice) printf("  late %d, bit %d: %d frames lost, %d taken twice\n", late, bit, lost, twice), fails++;
+		}
+	anx_ccmp_replay_reset(&r, 0);
+	anx_ccmp_replay_late(&r, 0, 0);
+	check("two late frames in the gap don't move the counter", rx(&r, 0, 1) && rx(&r, 0, 90) && !rx(&r, 0, 5) && !rx(&r, 0, 6) && rx(&r, 0, 91) &&
+	    !rx(&r, 0, 7) && !rx(&r, 0, 8) && !rx(&r, 0, 9) && r.last[0] == 91);
+	check("old frames played again in order are all refused", ({ int n = 0; for (int i = 1; i < 90; i++) n += rx(&r, 0, 1); n == 0; }));
+	anx_ccmp_replay_late(&r, 0, 1);
+
 	/* key install: a rekeyed pairwise key starts from 0 on every TID; a group key from the AP's RSC */
 	anx_ccmp_replay_reset(&r, 0);
 	rx(&r, 0, 1000);
