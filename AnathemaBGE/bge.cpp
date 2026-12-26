@@ -1248,7 +1248,8 @@ bge_rxeof(struct bge_softc *sc)
 	rx_cons = sc->bge_rx_saved_considx;
 	rx_prod = sc->bge_status_block->bge_idx[0].bge_rx_prod_idx;
 
-	if (rx_cons == rx_prod)
+	if (rx_cons == rx_prod ||
+	    rx_prod >= sc->bge_return_ring_cnt)	/* no index of ours: the loop below would never meet it */
 		return;
 
 	OSSynchronizeIO();
@@ -1300,6 +1301,9 @@ bge_txeof(struct bge_softc *sc)
 	cons = sc->bge_tx_saved_considx;
 	newcons = sc->bge_status_block->bge_idx[0].bge_tx_cons_idx;
 	if (cons == newcons || cons == BGE_TXCONS_UNSET)
+		return;
+	/* outside the ring, or past what was queued: not true; the watchdog resets a chip that stays like this */
+	if (newcons >= BGE_TX_RING_CNT || (int)((newcons + BGE_TX_RING_CNT - cons) % BGE_TX_RING_CNT) > sc->bge_txcnt)
 		return;
 
 	OSSynchronizeIO();

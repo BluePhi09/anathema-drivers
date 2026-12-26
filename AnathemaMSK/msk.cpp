@@ -1006,6 +1006,11 @@ msk_txeof(struct sk_if_softc *sc_if, unsigned int prod)
 
 	if (cons == prod)
 		return;
+	/* outside the ring (the field has 12 bits), or past what was queued: not true; the loop would never end or give
+	 * back slots still in use. The watchdog resets a chip that stays like this. */
+	if (prod >= MSK_TX_RING_CNT || (prod + MSK_TX_RING_CNT - cons) % MSK_TX_RING_CNT >
+	    (sc_if->sk_cdata.sk_tx_prod + MSK_TX_RING_CNT - cons) % MSK_TX_RING_CNT)
+		return;
 
 	while (cons != prod) {
 		sc_if->sk_cdata.sk_tx_busy[cons] = 0;
