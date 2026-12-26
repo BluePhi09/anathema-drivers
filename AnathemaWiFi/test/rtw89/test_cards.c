@@ -1,7 +1,7 @@
 /*
  * test_cards.c: the cards of src/rtw89/rtw89_cards.h are those of Realtek's drivers that are built in, each with the firmware file
  * Realtek's code asks for first, and those both kexts' Info.plist name. A card in one list only is found and never started, or
- * never found.
+ * never found. Realtek's Wi-Fi 5 cards in there belong to src/rtw88 and have to be in its table.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -16,21 +16,34 @@ extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const
 static int bad;
 #define T(x, ...) do { if (!(x)) { bad++; printf("FAIL: " __VA_ARGS__); puts(""); } } while (0)
 
+static size_t slurp(const char *path, char *s, size_t room)
+{
+	FILE *f = fopen(path, "r");
+	size_t got = f ? fread(s, 1, room - 1, f) : 0;
+	s[got] = 0;
+	if (f) fclose(f);
+	return got;
+}
+static bool wifi5(unsigned id)
+{
+	static char s[1 << 16];
+	char row[16];
+	T(s[0] || slurp("src/rtw88/rtw88_card.c", s, sizeof s), "src/rtw88/rtw88_card.c: not read");
+	snprintf(row, sizeof row, "CARD(0x%04x,", id);
+	return strstr(s, row);
+}
 static void plist(const char *path)
 {
 	static char s[1 << 17];
-	FILE *f = fopen(path, "r");
-	size_t got = f ? fread(s, 1, sizeof s - 1, f) : 0;
+	size_t got = slurp(path, s, sizeof s);
 	unsigned found = 0;
-	s[got] = 0;
-	if (f) fclose(f);
 	T(got && got < sizeof s - 1, "%s: not read", path);
 	for (char *p = s; (p = strstr(p, "10ec")); p += 4) {		/* 0xDEVI10ec, as IOPCIMatch has it */
 		if (p < s + 6 || p[-6] != '0' || p[-5] != 'x')
 			continue;
 		unsigned id = (unsigned)strtoul((char[]){ p[-4], p[-3], p[-2], p[-1], 0 }, NULL, 16);
-		T(rtw89_card_find((uint16_t)id), "%s: 10ec:%04x is not in rtw89_cards.h", path, id);
-		found++;
+		if (rtw89_card_find((uint16_t)id)) found++;
+		else T(wifi5(id), "%s: 10ec:%04x is neither in rtw89_cards.h nor in rtw88_card.c", path, id);
 	}
 	T(found == ARRAY_SIZE(rtw89_cards), "%s: %u of our %zu cards", path, found, ARRAY_SIZE(rtw89_cards));
 }
