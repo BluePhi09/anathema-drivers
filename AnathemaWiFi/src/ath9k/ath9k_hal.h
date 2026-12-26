@@ -52,8 +52,9 @@ int a9k_hal_attach(struct a9k_hal **h, void *os, uint16_t device, struct a9k_inf
 void a9k_hal_detach(struct a9k_hal *h);
 int a9k_hal_channels(struct a9k_hal *h, struct a9k_channel *c, int max);
 int a9k_hal_reset(struct a9k_hal *h, uint16_t freq, bool ht, int ht40, bool only_channel);	/* ht40: 0, +1, -1 */
+void a9k_hal_mac(struct a9k_hal *h, const uint8_t *mac);	/* from the next reset on */
 void a9k_hal_off(struct a9k_hal *h);
-void a9k_hal_power_limit(struct a9k_hal *h, int half_dbm);
+void a9k_hal_power_limit(struct a9k_hal *h, int half_dbm);	/* after a reset: it is for that channel */
 
 void a9k_hal_status_ring(struct a9k_hal *h, void *p, uint32_t bus, uint16_t entries);
 int a9k_hal_queue(struct a9k_hal *h, int ac);			/* the number of the card's queue */

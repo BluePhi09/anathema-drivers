@@ -11,6 +11,7 @@
 #include "ah_internal.h"
 #include "ah_desc.h"
 #include "ah_devid.h"
+#include "ar9300/ar9300.h"
 #include "ath9k_hal.h"
 
 #define CHANNELS_MAX 160
@@ -63,6 +64,8 @@ int a9k_hal_attach(struct a9k_hal **out, void *os, uint16_t device, struct a9k_i
 		a9k_os_free(h);
 		return st ? -(int)st - 1000 : -1000;
 	}
+	/* the system gives this card one message interrupt and no line */
+	h->ah->ah_config.ath_hal_enable_msi = 1;
 	memset(in, 0, sizeof *in);
 	h->ah->ah_getMacAddress(h->ah, in->mac);
 	in->mac_version = h->ah->ah_macVersion;
@@ -156,6 +159,7 @@ int a9k_hal_reset(struct a9k_hal *h, uint16_t freq, bool ht, int ht40, bool only
 	h->cur = c;
 	return 0;
 }
+void a9k_hal_mac(struct a9k_hal *h, const uint8_t *mac) { h->ah->ah_setMacAddress(h->ah, mac); }
 void a9k_hal_off(struct a9k_hal *h) { h->ah->ah_phyDisable(h->ah); h->ah->ah_disable(h->ah); h->cur = NULL; }
 void a9k_hal_power_limit(struct a9k_hal *h, int half_dbm) { h->ah->ah_setTxPowerLimit(h->ah, (uint32_t)(half_dbm < 0 ? 0 : half_dbm > TX_POWER_MAX ? TX_POWER_MAX : half_dbm)); }
 
@@ -338,9 +342,8 @@ uint32_t a9k_hal_int_take(struct a9k_hal *h)
 {
 	HAL_INT s = 0;
 	uint32_t r = 0;
-	if (!h->ah->ah_isInterruptPending(h->ah))
-		return 0;
-	h->ah->ah_getPendingInterrupts(h->ah, &s);
+	/* (FreeBSD's entry for this knows line interrupts only) */
+	bool any = ar9300_get_pending_interrupts(h->ah, &s, HAL_INT_MSI, HAL_MSIVEC_MISC, 0) != AH_FALSE;
 	if ((!s || s == (HAL_INT)0xffffffff) && !a9k_hal_there(h))
 		return A9K_INT_GONE;
 	if (s & (HAL_INT_RXHP | HAL_INT_RXLP | HAL_INT_RXEOL | HAL_INT_RXORN))
@@ -351,7 +354,7 @@ uint32_t a9k_hal_int_take(struct a9k_hal *h)
 		r |= A9K_INT_TX;
 	if (s & (HAL_INT_FATAL | HAL_INT_BBPANIC))
 		r |= A9K_INT_FATAL;
-	return r ? r : A9K_INT_OTHER;
+	return r ? r : any ? A9K_INT_OTHER : 0;
 }
 bool a9k_hal_calibrate(struct a9k_hal *h, bool lengthy, bool *done)
 {
