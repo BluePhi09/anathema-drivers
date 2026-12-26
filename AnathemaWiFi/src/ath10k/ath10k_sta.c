@@ -12,6 +12,7 @@
 #undef rtw_sta_join
 #define rtw_sta_probe a10_sta_probe_shared
 #define rtw_sta_join a10_sta_join_shared
+#define rtw_given_up(hw, sta) ((void)0)		/* told by fatal() below */
 #include "../rtw89/rtw89_sta.c"
 #undef rtw_sta_probe
 #undef rtw_sta_join
