@@ -109,7 +109,8 @@ static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
 	if (fault == kSome) { if (rnd() % 50) return truth; if (getenv("SOME")) printf("note  nonsense from %08x\n", key); }
 	uint32_t v = fault == kOnes ? ~0u : fault == kRandom || fault == kSome ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
-static void access() { touched++; asked++; if (faultAt && !--faultAt) faultNow(); }
+static unsigned dear = 1;             // what a register access costs, in microseconds
+static void access() { touched++; asked += dear; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
 static const char *bootArg;   // what anx_off= says at this start
 int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
