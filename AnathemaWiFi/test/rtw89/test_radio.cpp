@@ -1,0 +1,129 @@
+/*
+ * The machine's radio switch, and a card whose registers read zero for a while, which looks like a switch that is off (host test):
+ * Rtw89Backend.cpp with its control thread's loop on kit.h, and the made-up card of test_pci.c. Wi-Fi has to come back by itself.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#include <type_traits>
+#include "../host/kit.h"
+#include "../../src/rtw89/Rtw89Backend.cpp"
+
+extern "C" {
+int card_begin(void); void card_cold(void); void card_zero(int); void card_switch(int); int card_running(void); int card_given_back(void);
+int card_join(void); void card_unwired(void); int card_given_up(void); void card_give_up(void);
+unsigned card_complaints(void); void rtw_os_delay_us(uint32_t); void rtw_os_bus_master(void *, bool); uint64_t rtw_os_now_ns(void); void host_settle(void);
+bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
+bool anx_fw_need(const char *const *, unsigned) { return true; }
+}
+extern "C" {                                            /* no handshake here */
+int anx_wpa_pmk_from_passphrase(uint8_t *, const char *, const uint8_t *, size_t) { return 0; }
+void anx_wpa_reset(struct anx_wpa *, const uint8_t *, const uint8_t *, size_t) {}
+int anx_wpa_wants_snonce(const struct anx_wpa *, const uint8_t *, size_t) { return 0; }
+void anx_wpa_default_ie(struct anx_wpa *) {}
+int anx_wpa_input(struct anx_wpa *, const uint8_t *, size_t, uint8_t *, size_t *) { return 0; }
+}
+void rtw_xnu_reserve() {} void rtw_xnu_detach() {} void rtw_xnu_kick() {}
+void rtw_xnu_run(bool on) { if (!on) rtw_os_bus_master(nullptr, false); }
+bool rtw_xnu_attach(IOPCIDevice *, void (*)(void *), void *) { return true; }
+void rtw_xnu_counts(struct rtw_xnu_counts *c) { memset(c, 0, sizeof *c); }
+
+struct Client : WiFiBackendClient {
+	int off = 0, on = 0, fatal = 0;
+	void wifiScanResult(const WiFiScanResult &) override {}
+	void wifiScanDone(int) override {}
+	void wifiLinkChanged(uint32_t, int) override {}
+	void wifiRxPacket(const uint8_t *, size_t) override {}
+	void wifiTxSpace() override {}
+	void wifiFatalError(int) override { fatal++; }
+	void wifiRadioBlocked(int why) override { why ? off++ : on++; }
+} cl;
+static IOPCIDevice pci;
+static Rtw89Backend *b;
+static int bad;
+#define T(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); putchar('\n'); } } while (0)
+
+/* the control thread's loop for so many seconds, both clocks together */
+static uint64_t until;
+static void loopFor(unsigned seconds)
+{
+	until = kitNs + seconds * 1000000000ull;
+	kitOnSleep = [] {
+		static uint64_t told;
+		if (kitNs - told > 100000000) { told = kitNs; rtw_os_delay_us(100000); host_settle(); }
+		if (kitNs >= until) b->quitting = true;
+	};
+	b->ctlLoop();
+	kitOnSleep = nullptr; b->quitting = false;
+}
+/* what the front end does: a restart after a failure, a start when the switch lets it */
+static bool goesOn(unsigned seconds)
+{
+	for (unsigned i = 0; i < seconds; i++) {
+		int f = cl.fatal, o = cl.on;
+		loopFor(1);
+		if (cl.fatal != f) { b->powerOff(); b->powerOn(); }
+		else if (cl.on != o || (!b->up && !b->awaitRadio && i % 5 == 4)) b->powerOn();	/* (a start that failed: again) */
+	}
+	return b->up && card_running();
+}
+
+int main()
+{
+	if (!card_begin()) return 0;
+	kitQuiet = !getenv("LOUD");
+	pci.cfg[0] = 0xec; pci.cfg[1] = 0x10; pci.cfg[2] = 0x52; pci.cfg[3] = 0xc8;
+#ifdef CARD_8852A
+	pci.cfg[3] = 0x88;
+#endif
+	card_cold();
+	b = new Rtw89Backend(&pci, &cl);
+	KIT_CHECK(b->attach(), "attach");
+	T(b->powerOn() == kWiFiOK, "no start");
+	loopFor(5);
+	T(b->up && !cl.off, "it does not run");
+
+	/* somebody moves the switch */
+	card_switch(0); loopFor(5);
+	T(!b->up && cl.off == 1 && !cl.on, "switched off: up %d, said off %d on %d", b->up, cl.off, cl.on);
+	card_switch(1);
+	T(goesOn(5) && cl.on == 1, "switched on again: up %d, said on %d", b->up, cl.on);
+
+	/* switched off with frames in the card that it kept, so that it was given up: seen all the same when the switch goes back */
+	card_switch(0); loopFor(5); card_give_up();
+	card_switch(1);
+	T(goesOn(5), "a card given up while the switch is off never comes back");
+	if (!b->up) { b->awaitRadio = false; card_cold(); b->unprobe(); b->powerOn(); }
+	cl.off = cl.on = 1;
+
+	/* the setting of its pin is lost: no answer about the switch, and set again */
+	card_unwired(); loopFor(5);
+	T(b->up && cl.off == 1, "a lost setting taken for the switch");
+	card_switch(1); loopFor(3); card_switch(0); loopFor(5);
+	T(!b->up && cl.off == 2, "the switch isn't seen after its setting was lost");
+	card_switch(1); T(goesOn(5), "not back");
+
+	/* zeros for ten seconds, at different moments of the driver's own round of two seconds */
+	for (int k = 0; k < 4; k++) {
+		int off = cl.off;
+		bool link = k >= 2;                     /* with a link, and frames that the card never reports */
+		loopFor(1 + k % 2);
+		if (link) {
+			T(!card_join(), "no link");
+			b->inUse[4].set = true; b->setLink(kLinkAssociating, 0); b->setLink(kLinkKeying, 0); b->keysSet = true; b->setLink(kLinkUp, 0);
+		}
+		card_zero(1);
+		if (link) {
+			static const uint8_t e[100] = { 2, 9, 9, 9, 9, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+			int n = 0;
+			for (int i = 0; i < 40; i++) n += b->tx(e, sizeof e) == kWiFiOK;
+			b->service(); T(n > 20, "only %d frames taken", n);
+		} goesOn(10); card_zero(0);
+		T(goesOn(40), "registers read zero for 10 s%s: no Wi-Fi 40 s later (given up %d; said off %d, on %d, failed %d)", link ? " with a link" : "", card_given_up(), cl.off - off, cl.on, cl.fatal);
+		if (!b->up) { b->powerOff(); T(b->powerOn() == kWiFiOK, "not even after off and on"); }
+	}
+	b->powerOff(); b->unprobe();
+	T(card_given_back(), "not everything was given back");
+	printf("rtw89 radio switch and zeros: %d failed, %u complaints of the card, said off %d, on %d, failed %d\n", bad, card_complaints(), cl.off, cl.on, cl.fatal);
+	fflush(stdout);
+	_Exit(bad || card_complaints());
+}

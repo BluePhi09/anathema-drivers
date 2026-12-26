@@ -35,3 +35,16 @@ int card_running(void) { return S.started; }
 int card_given_back(void) { int was = bad; gone(__LINE__); return was == bad; }
 unsigned card_complaints(void) { return faults + (unsigned)bad; }
 void card_on_sleep(void (*f)(void)) { host_on_sleep = f; }
+void card_zero(int on) { all_zero = on; }		/* every register reads zero; what is written arrives */
+void card_switch(int on) { rtw_os_lock(); R(0x60) = (R(0x60) & ~2u) | (on ? 2 : 0); rtw_os_unlock(); }
+void card_unwired(void) { rtw_os_lock(); R(0x2d4) &= ~0xf0u; rtw_os_unlock(); }	/* the pin of the switch is no input any more */
+int card_given_up(void) { return S.dead; }
+void card_give_up(void) { rtw_os_lock(); S.dead = true; rtw_os_unlock(); }	/* as leave() in rtw89_sta.c does */
+int card_join(void)			/* a link with keys */
+{
+	static const u8 key[16] = { 7, 7 };
+	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
+	memcpy(b.bssid, ap, 6);
+	a_beacon();
+	return rtw_sta_join(&b) || rtw_sta_authenticated() || rtw_sta_associated(1, beacon + 36, 36) || rtw_sta_set_key(1, 0, key, NULL) || rtw_sta_authorize();
+}
