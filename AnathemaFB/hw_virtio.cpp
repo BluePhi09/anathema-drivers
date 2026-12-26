@@ -164,6 +164,18 @@ void vgDmaFree(IOBufferMemoryDescriptor *&m)
 	m = nullptr;
 }
 
+static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, volatile uint8_t **out)
+{
+	if (bar > 5) return false;
+	if (!g->bar[bar]) {
+		g->bar[bar] = g->pci->mapDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4), kIOMapInhibitCache);
+		if (!g->bar[bar]) return false;
+	}
+	if (off >= g->bar[bar]->getLength()) return false;
+	*out = (volatile uint8_t *)g->bar[bar]->getVirtualAddress() + off;
+	return true;
+}
+
 // A BAR's physical range. The PCI family has no range for a 64-bit BAR above 4 GiB (the host-visible region: 4 GiB at
 // 0x8_0000_0000 under OVMF, as QEMU's "info pci" shows): the device's "assigned-addresses" has no entry for its
 // register (0x20) but one for the register of its upper half (0x24, address 0x8, size 4), and IODeviceMemory has
@@ -185,40 +197,6 @@ static bool barRange(VGPU *g, uint8_t bar, uint64_t *base, uint64_t *len)
 	FB_LOG("virtio: BAR %u: 64-bit at 0x%llx, from its registers (the PCI family has no range for it)", bar, addr);
 	*base = addr;
 	*len = ~0ull;
-	return true;
-}
-
-// Behind a PCIe root port the firmware puts the registers' BAR above 4 GiB too, and the PCI family has no range for it
-// (barRange). Then as much of it is mapped as the device's own capabilities reach into.
-static IOMemoryMap *mapHigh(VGPU *g, uint8_t bar)
-{
-	uint64_t base = 0, blen = 0, end = 0;
-	uint8_t p = g->pci->configRead8(0x34) & 0xfc;
-	for (int guard = 0; p && guard < 48; guard++) {
-		if (g->pci->configRead8(p) == 0x09 && g->pci->configRead8(p + 4) == bar && g->pci->configRead8(p + 3) != CAP_SHM) {
-			uint64_t e = (uint64_t)g->pci->configRead32(p + 8) + g->pci->configRead32(p + 12);
-			if (e > end) end = e;
-		}
-		p = g->pci->configRead8(p + 1) & 0xfc;
-	}
-	if (!end || end > (1u << 20) || !barRange(g, bar, &base, &blen) || end > blen) return nullptr;
-	IODeviceMemory *d = IODeviceMemory::withRange(base, round_page(end));
-	if (!d) return nullptr;
-	IOMemoryMap *m = d->map(kIOMapInhibitCache);
-	d->release();           // the map holds it
-	return m;
-}
-
-static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, volatile uint8_t **out)
-{
-	if (bar > 5) return false;
-	if (!g->bar[bar]) {
-		g->bar[bar] = g->pci->mapDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4), kIOMapInhibitCache);
-		if (!g->bar[bar]) g->bar[bar] = mapHigh(g, bar);
-		if (!g->bar[bar]) return false;
-	}
-	if (off >= g->bar[bar]->getLength()) return false;
-	*out = (volatile uint8_t *)g->bar[bar]->getVirtualAddress() + off;
 	return true;
 }
 
