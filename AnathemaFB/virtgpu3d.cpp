@@ -38,6 +38,15 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 
+static uint64_t progLogAt;
+static bool progLog()
+{
+	uint64_t t;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t);
+	return progMayLog(&progLogAt, t);
+}
+#define PROG_LOG(...) do { if (progLog()) FB_LOG(__VA_ARGS__); } while (0)    // what a program can cause
+
 extern "C" vm_map_t get_task_map(task_t);     // com.apple.kpi.unsupported, like vm_protect and mach_vm_region
 
 using namespace vgpu;
@@ -735,7 +744,7 @@ static void fenceDone(VGPU *g, VFence *f, uint32_t respType, bool onQueue)
 	VCtx *c = f->ctx;
 	if (respType != OK_NODATA) {
 		c->errors++;
-		if (respType) FB_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, respType);
+		if (respType) PROG_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, respType);
 	}
 	if (f->ring < 64 && c->ringDone[f->ring] < f->id) c->ringDone[f->ring] = f->id;
 	fenceBack(c->account, &g->fenceChains, &g->strandedChains, c->destroyed, onQueue);
@@ -1619,7 +1628,7 @@ IOReturn AnathemaVirtGPUUserClient::getCaps(uint32_t id, uint32_t ver, void *out
 	uint32_t maxSize = g->capsets[i].maxSize;
 	if (ver > g->capsets[i].maxVer) return kIOReturnBadArgument;
 	if (maxSize + sizeof(Hdr) > RESP_MAX) {
-		FB_LOG("virtgpu: capset %u is %u bytes, more than a response page holds", id, maxSize);
+		PROG_LOG("virtgpu: capset %u is %u bytes, more than a response page holds", id, maxSize);
 		return kIOReturnNoSpace;
 	}
 	ReqCapset rq = {};
@@ -1880,7 +1889,7 @@ void AnathemaVirtGPUUserClient::releaseMap(ResEntry *e)
 		const char *why = "";
 		if (!mappingPrivate(task, e->map, e->hostMd, e->refsAtMap, &why)) {
 			e->kept = true;
-			FB_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
+			PROG_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
 			       "at 0x%llx are held back", e->res->id, why, e->rangeLen >> 10, e->shmOff);
 		}
 	}
@@ -2060,7 +2069,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			int now = refsNow(e->hostMd);
 			e->refsAtMap = e->refsBase > 0 && now > 0 ? (now < e->refsBase + 1 ? now : e->refsBase + 1) : 0;
 			if (e->refsAtMap && now != e->refsBase + 1)
-				FB_LOG("virtgpu: resource %u: %d references after mapping, %d expected", e->res->id, now,
+				PROG_LOG("virtgpu: resource %u: %d references after mapping, %d expected", e->res->id, now,
 				       e->refsBase + 1);
 		}
 	}
@@ -2102,7 +2111,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 	rc = ctx ? waitUntil(g, 5000000000ull, &gate.closing, room) : kIOReturnNotReady;
 	IOLockUnlock(g->lock);
 	if (rc == kIOReturnTimeout) {
-		FB_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
+		PROG_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
 		       g->fenceChains, g->strandedChains);
 		return kIOReturnNoResources;
 	}
@@ -2711,7 +2720,7 @@ void AnathemaVirtGPUUserClient::closeAll()
 			// the device may never return them (a context the host dropped, a hung GPU): counted, never reused
 			ctx->destroyed = true;
 			g->strandedChains += ctx->pending;
-			FB_LOG("virtgpu: context %u: %u fences still out at close, %u chains stranded in all", ctx->id,
+			PROG_LOG("virtgpu: context %u: %u fences still out at close, %u chains stranded in all", ctx->id,
 			       ctx->pending, g->strandedChains);
 		}
 	}

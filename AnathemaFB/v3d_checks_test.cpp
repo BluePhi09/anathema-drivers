@@ -1,6 +1,7 @@
 // host test for v3d_checks.h (test.sh)
 #include "v3d_checks.h"
 #include <stdio.h>
+#include <string.h>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -64,6 +65,23 @@ int main()
 	one.join();
 	two.join();
 	CHECK(closes == 1 && early == 0);
+	// a program that has a line logged 10000 times in 5 s
+	uint64_t used = 0, t0 = 7000000000ull;
+	int lines = 0;
+	for (int i = 0; i < 10000; i++) lines += progMayLog(&used, t0 + i * 500000ull);
+	CHECK(lines >= 200 && lines <= 205);
+	CHECK(!progMayLog(&used, t0 + 5000000000ull) || !progMayLog(&used, t0 + 5000000000ull));
+	CHECK(progMayLog(&used, t0 + 7000000000ull));
+	// and what it can cause goes through that
+	FILE *f = fopen("virtgpu3d.cpp", "r");
+	char line[512];
+	int braked = 0, open = 0;
+	while (f && fgets(line, sizeof line, f)) {
+		braked += strstr(line, "PROG_LOG(\"virtgpu: ") != nullptr;
+		open += strstr(line, " FB_LOG(\"virtgpu: context %u") || strstr(line, "\tFB_LOG(\"virtgpu: context %u");
+	}
+	if (f) fclose(f);
+	CHECK(f && braked >= 6 && !open);
 	puts(bad ? "3d checks: FAILED" : "3d checks: ok");
 	return bad != 0;
 }
