@@ -158,6 +158,7 @@ int main(int c, char **v) {
 	for (int e = 0; e < 3; e++) { static const char *k[] = {"in", "out", "in and out"}; what = std::string("clear-halt refused by the chip, endpoint ") + k[e]; if (!begin(what.c_str())) continue;
 		chip.noClear = true; if (e != 1) chip.haltIn = true; if (e) chip.haltOut = true; send(100); go(6000); chip.haltIn = chip.haltOut = false; after(10, kLimit, 10); chip.noClear = false; }
 	if (begin("silent, then the aborted pipes stay stuck")) { chip.silent = chip.wedge = true; go(20000); chip.silent = false; after(20, kLimit, 10); chip.wedge = false; }
+	for (int sec : {40, 90}) { what = "silent for " + std::to_string(sec) + " s, back soon after"; if (!begin(what.c_str())) continue; chip.silent = true; go(sec * 1000); chip.silent = false; after(12, kLimit, 10); }
 	if (begin("silent with a halted endpoint")) { chip.haltIn = true; go(5); chip.haltIn = false; chip.silent = true; for (int i = 0; i < 12; i++) { send(100); go(1000); } chip.silent = false; after(12, kLimit, 10); }
 	for (int o = 1; o <= 4; o++) { static const char *k[] = {"", "ones", "zero", "random", "refused"}; what = std::string("odd values: ") + k[o]; if (!begin(what.c_str())) continue; chip.odd = o; go(20000); chip.odd = 0; after(70, kLimit, 15); }
 	if (begin("one odd value")) { UInt32 l = dut->link; int n = 0; for (int i = 0; i < 40; i++) { chip.odd = 1 + i % 3; go(3); chip.odd = 0; go(997); n += dut->link != l; } CHECK(!n, "the link went down %d times", n); after(1, kLimit, 4); }

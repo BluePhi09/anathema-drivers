@@ -209,6 +209,7 @@ private:
     /* the one bit a chip that was reset has lost; the others may be the chip's to change */
     static bool receiverOn(uint16_t v) { return v != 0xffff && (v & AX_RXCTL_START); }
     bool unhalt(IOUSBHostPipe *pipe, uint8_t address);
+    bool failed();
 
     bool allocSlot(UsbSlot &s, size_t bytes, IOUSBHostCompletionAction action);
     void freeSlot(UsbSlot &s);
@@ -697,6 +698,14 @@ void AnathemaAXEN::halt() {
     if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);   /* outputPacket drops what waits */
 }
 
+/* anaFailed(), but asked again every 8 s at the latest, not 64: an adapter that is pulled out is gone by itself, and one
+ * that is silent costs half a second each time. After a long silence the first question can still fail (seen in macOS) */
+bool AnathemaAXEN::failed() {
+    bool say = anaFailed(&card);
+    if (card.pause > 8) card.pause = card.next = 8;
+    return say;
+}
+
 void AnathemaAXEN::fault(const char *why) {
     if (!card.pause) LOG("%s: chip set up again", why);
     said = true;
@@ -707,7 +716,7 @@ void AnathemaAXEN::fault(const char *why) {
 
 void AnathemaAXEN::second() {
     if (!running) {
-        if (anaAgain(&card) && !up() && anaFailed(&card)) LOG("the chip cannot be set up, trying again now and then");
+        if (anaAgain(&card) && !up() && failed()) LOG("the chip cannot be set up, trying again now and then");
         return;
     }
     anaFine(&card);
@@ -1026,7 +1035,7 @@ IOReturn AnathemaAXEN::enable(IONetworkInterface *) {
     queue->start();
     setLinkStatus(kIONetworkLinkValid);
     /* a chip that does not answer now may do so later: the interface is up either way */
-    if (!asleep && !up() && anaFailed(&card)) LOG("the chip cannot be set up, trying again now and then");
+    if (!asleep && !up() && failed()) LOG("the chip cannot be set up, trying again now and then");
     lastSecond = mach_absolute_time();
     timer->setTimeoutMS(1000);
     return kIOReturnSuccess;
