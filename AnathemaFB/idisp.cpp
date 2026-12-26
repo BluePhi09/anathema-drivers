@@ -1056,8 +1056,9 @@ uint32_t idIrq(IDisp *d)
 	post(d, DEIER);
 	// the PCH interrupt is one level into the CPU's: off while its cause is cleared, or an edge can get lost
 	if (d->irqHpd) wr(d, SDEIER, 0);
-	uint32_t iir = rd(d, DEIIR) & ier;
-	if (iir) {
+	const uint32_t raw = rd(d, DEIIR), iir = raw & ier;
+	const bool gone = raw == ~0u;                  // no chip answers: these are no events
+	if (iir && !gone) {
 		if (iir & DE_PCH) {
 			uint32_t s = rd(d, SDEIIR);
 			if (s & d->irqHpd) {
@@ -1069,7 +1070,7 @@ uint32_t idIrq(IDisp *d)
 		wr(d, DEIIR, iir);
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
 	}
-	if (d->gt) d->gt(d->gtCtx);
+	if (d->gt && !gone) d->gt(d->gtCtx);
 	wr(d, DEIER, ier);
 	post(d, DEIER);
 	if (d->irqHpd) wr(d, SDEIER, d->irqHpd);

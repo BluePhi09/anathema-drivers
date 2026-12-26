@@ -71,6 +71,7 @@ struct Sim {
 	uint8_t dpcd[0x700] = {};
 	std::string log;
 	int badOrder = 0, hung = 0;
+	bool gone = false;                     // every register reads as ones
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
@@ -99,6 +100,7 @@ struct Sim {
 	}
 	uint32_t rd(uint32_t a)
 	{
+		if (gone) return ~0u;
 		// a pipe that is on without its PLL: reading its registers may hang the machine
 		uint32_t cs = get(0x46104) >> 29;
 		if (a >= 0x60000 && a < 0x74000 && !(a >= 0x64000 && a < 0x65000) && get(0x70008) >> 31 && (cs == 4 || cs == 5) &&
@@ -471,6 +473,12 @@ static void testIrq()
 	s.r[0x44014] = ~0u;
 	idIrqGT(&d, [](void *) { inGT++; masterThen = sim->r[0x4400C] >> 31; }, nullptr);
 	CHECK(s.r[0x44014] == ~1u && s.r[0x4401C] == 1 && s.r[0x4400C] == 0x90000001, "%08x", s.r[0x4400C]);
+	// a chip that is gone reads as ones (the line may be another device's): no vblank, no hot plug, no 3D event
+	const uint32_t was = inGT;
+	s.gone = true;
+	CHECK(idIrq(&d) == 0 && inGT == was, "events of a chip that is gone");
+	s.gone = false;
+	CHECK(s.r[0x4400C] == 0x90000001, "off for ever: %08x", s.r[0x4400C]);
 	idIrqDisable(&d);
 	CHECK(s.r[0x4400C] == 1u << 31 && s.r[0x44004] == ~0u, "the 3D driver's interrupt went with the display's");
 	CHECK(idIrq(&d) == 0 && inGT == 1 && !masterThen && s.r[0x4400C] == 1u << 31, "%u calls", inGT);
