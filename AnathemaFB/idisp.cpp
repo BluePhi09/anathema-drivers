@@ -471,6 +471,8 @@ bool outputOn(IDisp *d, IDState *s)
 	rmw(d, WELL_DRIVER, 0, ON);
 	if (!wait(d, WELL_DRIVER, 1u << 30, 1u << 30, 20000)) { LOG(d, "display power well doesn't come on"); return false; }
 	if (!(rd(d, VGA_CTL) & ON)) wr(d, VGA_CTL, ON);
+	// right after a system sleep the display PLL may still be locking. If it doesn't get there, clockFor() refuses below
+	wait(d, LCPLL, 3u << 30 | 1u << 21, 1u << 30, 5000);
 
 	if (sel == 4 || sel == 5) {
 		wr(d, WRPLL[sel - 4], s->pll);

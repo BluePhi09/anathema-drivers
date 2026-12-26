@@ -73,6 +73,7 @@ struct Sim {
 	int badOrder = 0, hung = 0;
 	bool deaf = false;                     // a DisplayPort receiver whose equalization never succeeds
 	bool gone = false;                     // every register reads as ones
+	double lcpllAt = 0;                    // the display PLL locks only at this time
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
@@ -107,6 +108,7 @@ struct Sim {
 		if (a >= 0x60000 && a < 0x74000 && !(a >= 0x64000 && a < 0x65000) && get(0x70008) >> 31 && (cs == 4 || cs == 5) &&
 		    !(get(cs == 4 ? 0x46040 : 0x46060) >> 31)) hung++;
 		switch (a) {
+		case 0x130040: return us < lcpllAt ? get(a) & ~(1u << 30) : get(a);
 		case 0x45404: return get(a) >> 31 ? 0xC0000000 : 0x40000000;
 		case 0x70008: return (get(a) & ~(1u << 30)) | (get(a) >> 31 << 30);
 		case 0x64100: return (get(a) & ~0x80u) | (get(a) >> 31 ? 0 : 0x80);
@@ -363,6 +365,23 @@ static void testClockLoss(const FBMode *m, uint32_t n)
 	CHECK(!s.hung && s.r[0x70008] == before[0x70008] && s.r[0x64100] == before[0x64100], "%d reads", s.hung);
 }
 
+// after a system sleep the display PLL locks a little late: waited for. One that never locks: refused in bounded time
+static void testLateDisplayPll(const FBMode *m, uint32_t n)
+{
+	for (int never = 0; never < 2; never++) {
+		Sim s;
+		IDisp d;
+		setup(&d, &s, false);
+		IDState st;
+		CHECK(idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st) && idSetPower(&d, false), "refused");
+		double t = s.us;
+		s.lcpllAt = never ? 1e18 : s.us + 3000;
+		bool ok = idSetPower(&d, true);
+		CHECK(ok == !never && s.runs() == !never && !s.unclocked && !s.hung && s.us - t < 400000, "%d, %.0f us: %s", ok, s.us - t, s.log.c_str());
+		if (!never) CHECK(d.cur.pll == st.pll && d.cur.clkSel == st.clkSel, "another mode came back");
+	}
+}
+
 static void testDP(const FBMode *m, uint32_t n)
 {
 	Sim s;
@@ -569,6 +588,7 @@ int main()
 	testModes(m, n);
 	testWatchdog(m, n);
 	testClockLoss(m, n);
+	testLateDisplayPll(m, n);
 	testDP(m, n);
 	testCold(m, n);
 	testHalfDead(m, n);
