@@ -131,10 +131,11 @@ static void setDisplay(int kind)
 	}
 }
 static UInt16 presentCodecs;
-static bool boot(UInt16 codecs, UInt16 vendor = 0x8086)
+static IOPCIDevice *booted;
+static bool boot(UInt16 codecs, UInt16 vendor = 0x8086, UInt16 device = 0xa170)
 {
 	static UInt8 regs[0x4000]; memset(regs, 0, sizeof regs); hdaRegs = regs; corbDone = 0; unanswered = 0; said.clear(); presentCodecs = codecs; answers = -1; thereAfter = 0;
-	IOPCIDevice *pci = new IOPCIDevice; pci->bar = regs; pci->configWrite16(0, vendor); pci->configWrite16(2, 0xa170); pci->configWrite16(0x2c, 0x1028); pci->configWrite16(0x2e, 0x06bb);
+	IOPCIDevice *pci = new IOPCIDevice; pci->bar = regs; pci->configWrite16(0, vendor); pci->configWrite16(2, device); booted = pci; pci->configWrite16(0x2c, 0x1028); pci->configWrite16(0x2e, 0x06bb);
 	*(UInt16 *)(regs + HDA_GCAP) = 0x9701; *(UInt16 *)(regs + HDA_STATESTS) = codecs; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
 	dev = new AnathemaHDADevice;
 	return dev->initHardware(pci);
@@ -232,6 +233,10 @@ static void allScreens()
 	who = "screens, no analog codec"; chip = {}; setDisplay(kIntel); dev = nullptr; screen(6, eld("DELL S2340L", false, { kStereo })); spoken = &a; a.clear();
 	if (ok(boot(4), "the driver does not start")) { ok(!dev->engines[kAnaHDAOutput], "an analog output without a codec"); settle(500); e = shown("DELL S2340L"); plays("alone", e, 6); if (e) { sleepAndWake({ e }); settle(4000); plays("alone, after sleep", e, 6); } screen(6, {}); settle(4000); ok(!screensShown(), "alone: the output stays"); }
 	ok(a.empty(), "verbs to a codec that is not there"); spoken = nullptr; clean();
+
+	who = "mainboard, AMD SB7xx to SB9xx"; chip = desktop; displayAt = 0; dev = nullptr; gpuArg = 0;
+	if (ok(boot(1, 0x1002, 0x4383), "1002:4383 is left alone")) { ok(dev->engines[kAnaHDAOutput], "no analog output"); dev->engines[kAnaHDAOutput]->startAudioEngine(); settle(500); speaker("start"); ok(booted->cfg[0x42] == 2, "its DMA is not snooped: %02x", booted->cfg[0x42]); clean(); }
+	for (int id : { 0x437b, 0x4384, 0x793b, 0x960f, 0xaa38, 0xaaf0, 0xab38, 0x1308 }) { dev = nullptr; ok(!boot(1, 0x1002, id), "1002:%04x is taken", id); }
 
 	who = "screens, graphics card"; setDisplay(kCard);	// a real one is at 0, which is the analog codec here
 	displayAt = 1; dev = nullptr; screen(5, eld("LG ULTRAGEAR", true, { kStereo })); gpuArg = 0; ok(!boot(2, 0x10de), "a graphics card is taken without being asked to"); ok(!boot(2, 0x1002), "an AMD card is taken");

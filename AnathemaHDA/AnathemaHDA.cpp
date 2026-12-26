@@ -939,6 +939,9 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 	return true;
 }
 
+// the mainboard's sound of AMD's SB600 to SB950 (boards for AMD FX), 1002:4383: ATI's vendor number, but no graphics card
+static const UInt32 kSBx00 = 0x43831002;
+
 void AnathemaHDADevice::setUpPCI()
 {
 	pci->setMemoryEnable(true);
@@ -947,10 +950,10 @@ void AnathemaHDADevice::setUpPCI()
 		// as azalia_configure_pci: traffic class 0 and snooped DMA
 		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
 		pci->configWrite8(0x79, (UInt8)(pci->configRead8(0x79) & 0xf7));
-	} else if (pci->configRead16(kIOPCIConfigVendorID) == 0x1022) {
+	} else {
 		// also from there: without it the controller may read rings and sound that are still in the processor's cache
-		switch (pci->configRead16(kIOPCIConfigDeviceID)) {
-		case 0x1457: case 0x1487: case 0x157a: case 0x15e3: case 0x780d:
+		switch (pci->configRead32(kIOPCIConfigVendorID)) {
+		case 0x14571022: case 0x14871022: case 0x157a1022: case 0x15e31022: case 0x780d1022: case kSBx00:
 			pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
 			pci->configWrite8(0x42, (UInt8)((pci->configRead8(0x42) & 0xf8) | 0x02));
 			LOG("AMD controller: snooping %s", (pci->configRead8(0x42) & 0x07) == 0x02 ? "on" : "refused");
@@ -967,7 +970,8 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	if (cand) {
 		UInt16 v = cand->configRead16(kIOPCIConfigVendorID);
 		UInt32 gpu = 0;
-		if ((v == 0x10de && !(PE_parse_boot_argn("anahda_gpu", &gpu, sizeof(gpu)) && gpu)) || v == 0x1002) {
+		if ((v == 0x10de && !(PE_parse_boot_argn("anahda_gpu", &gpu, sizeof(gpu)) && gpu)) ||
+		    (v == 0x1002 && cand->configRead32(kIOPCIConfigVendorID) != kSBx00)) {
 			LOG("skipping GPU audio function %04x:%04x", v, cand->configRead16(kIOPCIConfigDeviceID));
 			return false;
 		}

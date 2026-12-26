@@ -19,6 +19,9 @@ What macOS gets:
   volume is the ADC's amplifier; microphone jacks have a fixed boost on top (two of the pin's steps, 20 dB on Realtek's).
 - **S/PDIF Output** where the codec has one: PCM only.
 
+Graphics cards' own controllers are left alone (NVIDIA's unless `anahda_gpu=1`, AMD's 1002 always). 1002:4383 is taken: it is the
+mainboard's sound of AMD's SB600 to SB950 (boards for AMD FX). Run with QEMU's controller under that number only, on no real board.
+
 Logs the codec, every jack with its DAC or ADC, plugs going in and out, and each stream's format.
 
 Build into the stick: `M27_HDA=1` with `70-stick.sh` or `70-stick-portable.sh` (off by default).
