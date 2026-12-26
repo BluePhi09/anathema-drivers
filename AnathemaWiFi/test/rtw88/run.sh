@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 O=${O:-$(mktemp -d)}; mkdir -p "$O"; export O
-export F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer
+export J=${J:-4} F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer
  -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-address-of-packed-member
  -Wno-gnu-variable-sized-type-not-at-end -Wno-missing-braces -Wno-initializer-overrides"
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
@@ -17,4 +17,6 @@ N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/
 	echo "test_card $N -c test/rtw88/test_card.c"
 } | xargs -P "${J:-4}" -L 1 sh -c 'o=$O/$0.o; for s; do :; done; [ "$o" -nt "$s" ] && [ "$0" != test_card ] || nice -n 39 clang $F "$@" -o "$o"'
 nice -n 39 clang -fsanitize=address,undefined "$O"/*.o -lpthread -o "$O/test_card"
-r=0; for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do CHIP=$c ASAN_OPTIONS=detect_leaks=0 "$O/test_card" || r=1; done; exit $r
+r=0; for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do CHIP=$c ASAN_OPTIONS=detect_leaks=0 "$O/test_card" || r=1; done
+[ $r != 0 ] || [ -z "${RTW88_FW:-}" ] || [ -n "${NO_MUTANTS:-}" ] || bash test/rtw88/mutants.sh || r=1
+exit $r

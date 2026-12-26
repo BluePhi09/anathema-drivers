@@ -39,7 +39,7 @@ static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = {
 static u32 txhw[7], rxhw, rxtag;
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
 static u32 old_at;				/* 8723D: the next byte of the firmware */
-static bool on, running, hung, stuck, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
+static bool on, running, hung, stuck, absent, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
 static int fw_fault;					/* 1: bad checksum, 2: the firmware doesn't start, 3: the packet buffer never answers */
 static u8 rep[256]; static u32 nrep, repout;
 static u32 cam[256];
@@ -295,6 +295,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 		FAULT("read of %d bytes at %x", size, a);
 		return ~0u;
 	}
+	if (absent)						/* pulled out, or fallen off the bus */
+		return ~0u >> (32 - 8 * size);
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -318,6 +320,8 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 		FAULT("write of %d bytes at %x", size, a);
 		return;
 	}
+	if (absent)
+		return;
 	if (!on && !pcie(a))
 		return;
 	if (C->old && a >= 0x1000 && a < 0x2000 && R(0x80) & 1) {	/* the processor's memory, a page at a time, in order */
@@ -394,14 +398,21 @@ static int probe(void)
 }
 
 /* the card may use the bus only while its rings are memory of ours: switched on behind them, off before they go */
-static unsigned master_on, master_off;
+extern struct _IO_FILE *stdout; void setlinebuf(struct _IO_FILE *);
+static unsigned master_on, master_off, waiting;		/* frames the card had not fetched when it lost the bus */
 static void on_master(int m)
 {
 	m ? master_on++ : master_off++;
-	for (int i = 0; i < 8 && on && (m || R(RXBASE)); i++) {
+	for (int i = 0; i < 8 && (m || R(RXBASE)); i++) {		/* (they are in before the card has power) */
 		u32 base = i == 7 ? RXBASE : txr[i].base;
 		if (i == 6 && C->old) continue;
-		if (!host_dma(R(base), 8)) { bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", m ? "on" : "off too late", base); }
+		if (!host_dma(R(base), 8)) { bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", m ? "on" : "off too late", base); return; }
+		if (i >= 6 || m) continue;
+		for (u32 at = txhw[i], host = R16(txr[i].idx) & 0xfff, count = R16(txr[i].num) & 0xfff; at != host && host < count; at = (at + 1) % count) {
+			const u8 *bd = host_dma(R(base) + at * 16, 16);
+			waiting++;
+			if (!bd || !host_dma(get_unaligned_le32(bd + 12), get_unaligned_le16(bd + 8))) { bad++; printf("FAIL: bus mastering off too late, a frame of queue %s is gone\n", txr[i].name); return; }
+		}
 	}
 }
 static void gone(int line)
@@ -595,6 +606,7 @@ int main(void)
 	for (unsigned i = 0; want && i < ARRAY_SIZE(chips); i++) if (!strcmp(chips[i].name, want)) C = &chips[i];
 	if (rtw_os_firmware(C->fw, &fwfile, &fwlen)) { printf("no %s\n", C->fw); return 1; }
 	if (C->id == 0xb822 || C->id == 0xc821) beacon[0] = 0x80;
+	setlinebuf(stdout);					/* a test that hangs has said why */
 	make_efuse(); host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread_main, NULL);
@@ -602,8 +614,13 @@ int main(void)
 	if (!S.hw) { printf("rtw88 %s: not found, last word: %s; register %x, %u times\n", C->name, host_last, polled_at, polls); exit(1); }
 	{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); OK(!memcmp(mac, mymac, 6)); printf("  firmware %s, bands %u\n", fw, bands); }
 	if (C->old) { b.channel = 1; }
-	for (int round = 0; round < 4; round++) {
+	for (int round = 0; round < 5; round++) {
 		died = 0;
+		if (round == 1) {				/* a start that fails leaves the bus alone */
+			fw_fault = 1; host_quiet = 1;
+			OK(rtw_sta_start(NULL) < 0); OK(!host_master);
+			fw_fault = 0; host_quiet = 0;
+		}
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
@@ -624,14 +641,22 @@ int main(void)
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
 			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_hang(); }
-			else test_stuck();
+			else if (round == 3) test_stuck();
+			else stuck = true;
 			lose = true;					/* and out of the middle of it all */
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
 		}
-		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
-		OK(!rtw88_station());				/* its memory is gone, and the driver knows */
-		lose = stuck = false;
+		if (round == 4) {				/* a card that is pulled out with frames in it */
+			for (int i = 0; i < 1000 && !S.in_flight; i++) usleep(1000);
+			OK(S.in_flight); absent = true; host_quiet = 1;
+		}
+		if (round >= 3) {				/* the station's memory goes, and the driver has heard of it */
+			rtw_sta_leave(3); OK(!S.sta); OK(!rtw88_station());
+		}
+		rtw_sta_stop(); OK(!host_master); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
+		OK(!stuck || waiting);
+		lose = stuck = false; host_quiet = absent;		/* (one that is gone stays gone) */
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw88 %s: %d checks, %d failed, %u complaints of the card\n", C->name, checks, bad, faults);
