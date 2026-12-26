@@ -318,11 +318,7 @@ bool IwlGen1Backend::nicInit()
 		LOG("no memory for the rings");
 		return false;
 	}
-	bzero(rxUsed.va, rxUsed.len);
-	bzero(rxStatus.va, rxStatus.len);
-	rxRead = 0;
-	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		((uint64_t *)rxFree.va)[i] = (rxBufs.pa + (uint64_t)i * kRbSize) | (i + 1);
+	rxFill();
 	__sync_synchronize();
 	wrPrph(RFH_RXF_DMA_CFG, 0);
 	wrPrph(RFH_RXF_RXQ_ACTIVE, 0);

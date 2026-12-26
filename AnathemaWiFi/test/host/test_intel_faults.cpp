@@ -3,7 +3,8 @@
  *  - the firmware dies while the last commands of its set-up go out, whose refusal is no reason to give up: the start must
  *    fail, or the front end be told, and never end "up" with a dead card, which no command and no scan reaches any more;
  *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with;
- *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened.
+ *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened;
+ *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -14,6 +15,7 @@ static void fakeWr8(uint32_t r, uint8_t v);
 #define ANX_IWL_FAKE_REGS
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
+#include <map>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -118,6 +120,65 @@ static void address(IwlBackend *b)
 	CHECK(!memcmp(b->mac, user, 6) && !memcmp(b->permMac, want, 6), "the address set by the user is lost");
 }
 
+/* frames in the receive ring: the card takes the buffers in our order, says which one it was, and what it says is wrong now
+ * and then; or it finishes two neighbours the other way round, which is its right */
+static std::map<uint32_t, int> seen;    /* frames by their number */
+struct Ring : IwlBackend {
+	using IwlBackend::IwlBackend;
+	void handleTxResp(const uint8_t *p, uint32_t) override { uint32_t n; memcpy(&n, p, 4); seen[n]++; }
+};
+static uint32_t given(IwlBackend *b, uint32_t at)
+{
+	if (b->gen3) return ((iwl_rx_transfer_desc *)b->rxFree.va)[at].rbid;
+	return ((uint64_t *)b->rxFree.va)[at] & 0xfff;
+}
+static void ring(IOPCIDevice *pci, const iwl_pci_dev *d)
+{
+	FakeClient cl;
+	auto *b = new Ring((IOService *)pci, pci, &cl, d);
+	CHECK(b->attach(), "no backend: %s", kitLastLog);
+	b->transInit();
+	b->rxWrite = kRxQueueSize - 8;
+	if (d->gen == IWL_GEN1) {               /* this one has a start of its own, in a class that is final */
+		auto *g = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+		g->transInit();
+		for (uint32_t i = 0; i < kRxQueueSize; i++) CHECK(g->rxGiven[i] == given(g, i) && !g->rxFilled(i + 1), "place %u: buffer %u, in our books %u", i, given(g, i), g->rxGiven[i]);
+	}
+	b->wl->gate++;
+	srand(1);
+	const uint32_t N = kRxQueueSize;
+	uint32_t at = 0, sent = 0;
+	auto fill = [&](uint32_t vid) {
+		uint8_t *p = b->rxBufs.va + (size_t)(vid - 1) * kRbSize; uint32_t len = 32;
+		memset(p, 0, 64); memcpy(p, &len, 4); p[4] = TX_CMD; p[7] = 1; ++sent; memcpy(p + 8, &sent, 4);
+	};
+	auto say = [&](uint32_t pos, uint32_t vid) { if (b->gen3) ((iwl_rx_completion_desc *)b->rxUsed.va)[pos].rbid = (uint16_t)vid; else ((uint32_t *)b->rxUsed.va)[pos] = vid; };
+	auto closed = [&](uint32_t n) { ((iwl_rb_status *)b->rxStatus.va)->closed_rb_num = (uint16_t)(n % N); };
+	for (int kind = 0; kind < 4; kind++) {
+		seen.clear(); uint32_t from = sent;
+		for (int k = 0; k < 3000; k++) {
+			uint32_t v = given(b, at % N), w = given(b, (at + 1) % N);
+			bool odd = kind && rand() % 8 == 0;
+			if (kind == 3 && odd) { fill(w); say(at % N, w); if (rand() % 2) { closed(at + 1); b->rxHandle(); } fill(v); say((at + 1) % N, v); closed(at += 2); }
+			else { fill(v); say(at % N, !odd ? v : kind == 1 ? 1000 + rand() % 3000 : 1 + rand() % N); closed(++at); }
+			b->rxHandle();
+		}
+		CHECK(seen.size() == sent - from, "%s: %zu of %u frames arrived", kind == 0 ? "a good card" : kind == 1 ? "numbers that do not exist" : kind == 2 ? "other buffers' numbers" : "two in the other order", seen.size(), sent - from);
+		std::map<uint32_t, int> has;
+		for (uint32_t i = 0; i < N - 8; i++) has[given(b, (at + i) % N)]++;
+		CHECK(has.size() == N - 8, "%s: the card has %zu buffers of %u, the rest twice", kind == 1 ? "numbers that do not exist" : "other buffers' numbers", has.size(), N - 8);
+	}
+	/* a fill level out of thin air, then the right one */
+	for (int k = 0; k < 200; k++) {
+		if (rand() % 8 == 0) { closed(rand()); b->rxHandle(); }
+		uint32_t v = given(b, at % N); fill(v); say(at % N, v); closed(++at); b->rxHandle();
+	}
+	std::map<uint32_t, int> has;
+	for (uint32_t i = 0; i < N - 8; i++) has[given(b, (at + i) % N)]++;
+	CHECK(has.size() == N - 8, "wrong fill levels: the card has %zu buffers of %u", has.size(), N - 8);
+	b->wl->gate--;
+}
+
 /* the card has something to say and sends its message, unless the vector is masked; LOST: it never arrives */
 static void cause(IwlBackend *b, uint32_t reg, uint32_t bit, bool lost)
 {
@@ -162,7 +223,7 @@ int main()
 {
 	int all = 0;
 	for (auto &c : kCards)
-		for (int part = 0; part < 3; part++) {
+		for (int part = 0; part < 4; part++) {
 			fflush(stdout);
 			pid_t kid = fork();
 			if (!kid) {
@@ -170,7 +231,8 @@ int main()
 				alarm(60);
 				IOPCIDevice *pci = fakePci(c);
 				const iwl_pci_dev *d = iwl_pci_lookup(c.device);
-				if (part) {
+				if (part == 3) ring(pci, d);
+				else if (part) {
 					Told cl;
 					auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 					if (!b) { printf("no backend: %s", kitLastLog); _exit(1); }

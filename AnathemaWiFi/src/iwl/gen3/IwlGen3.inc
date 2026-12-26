@@ -28,6 +28,19 @@ void IwlBackend::rxPut(uint32_t slot, uint32_t vid)
 	} else {
 		((uint64_t *)rxFree.va)[slot] = pa | vid;
 	}
+	rxGiven[slot] = (uint16_t)vid;
+	/* "nothing here": rxTake() sees by it whether the device has filled the buffer since */
+	*(volatile uint32_t *)(rxBufs.va + (size_t)(vid - 1) * kRbSize) = FH_RSCSR_FRAME_INVALID;
+}
+
+/* the receive ring as it is before a start: nothing filled, every buffer in its place */
+void IwlBackend::rxFill()
+{
+	bzero(rxUsed.va, rxUsed.len);
+	bzero(rxStatus.va, rxStatus.len);
+	rxRead = rxWrite = rxOdd = 0;
+	for (uint32_t i = 0; i < kRxQueueSize; i++)
+		rxPut(i, i + 1);                /* vid 1..N */
 }
 
 /* the buffer the device filled at ring position `slot` */
@@ -38,6 +51,30 @@ uint32_t IwlBackend::rxVid(uint32_t slot) const
 	if (gen3)
 		return ((iwl_rx_completion_desc *)rxUsed.va)[slot].rbid & 0xfff;
 	return ((uint32_t *)rxUsed.va)[slot] & 0xfff;
+}
+
+/* which buffer to read for ring position `slot`. The device takes them in the order they were handed over and says at each
+ * position which one it was. If it says another one, only a buffer that has been filled, while ours is still empty, is
+ * believed (it finished them in another order), and the two change places in our books. Anything else is nonsense, and
+ * believing it, or guessing, would hand one buffer over twice and lose another for good: two frames then land on top of each
+ * other in every round of the ring, until the next start */
+uint32_t IwlBackend::rxTake(uint32_t slot)
+{
+	uint32_t mine = rxGiven[slot], said = rxVid(slot);
+	if (said == mine)
+		return mine;
+	if (said && said <= kRxQueueSize && !rxFilled(mine) && rxFilled(said))
+		for (uint32_t s = slot + 1; (s ^ rxWrite) & (kRxQueueSize - 1); s++) {
+			uint16_t &at = rxGiven[s & (kRxQueueSize - 1)];
+			if (at != said)
+				continue;
+			at = (uint16_t)mine;
+			return said;
+		}
+	rxOdd++;
+	if (!(rxOdd & (rxOdd - 1)))
+		LOG("rx: the card names buffer %u in place %u, it was given %u there (%u times so far)", said, slot, mine, rxOdd);
+	return mine;
 }
 
 /* whether to stop looking for packets in the buffer at ring position `slot`, at byte `off`. A buffer of this

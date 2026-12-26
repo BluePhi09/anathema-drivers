@@ -213,6 +213,8 @@ public:
 	DmaBlock dataTfd{}, dataBc{}, dataBuf{};
 	uint32_t rxRead = 0;      /* ring position of the next filled RB */
 	uint32_t rxWrite = 0;     /* free RBDs handed to the device */
+	uint16_t rxGiven[kRxQueueSize] = {};    /* which buffer it was handed at each ring position */
+	uint32_t rxOdd = 0;       /* how often it gave back one that cannot be right */
 	uint32_t cmdWrite = 0;
 	int dataQueue = -1;
 	uint32_t dataWrite = 0, dataRead = 0;
@@ -531,7 +533,10 @@ public:
 	uint32_t wrPtr(uint32_t count) const { return count & (gen3 ? 0xffff : kWritePtrMod - 1); }
 	void wrUmacPrph(uint32_t a, uint32_t v) { wrPrph(a + (gen3 ? IWL_GEN3_UMAC_PRPH_OFFSET : 0), v); }
 	void rxPut(uint32_t slot, uint32_t vid);
+	void rxFill();
 	uint32_t rxVid(uint32_t slot) const;
+	bool rxFilled(uint32_t vid) const { return le32(rxBufs.va + (size_t)(vid - 1) * kRbSize) != FH_RSCSR_FRAME_INVALID; }
+	uint32_t rxTake(uint32_t slot);
 	bool gen3RxSkip(uint32_t slot, uint32_t off);
 	bool rxJoined = false;                /* the last buffer's packet goes on in the next one */
 	uint32_t crfRfId();
@@ -1095,11 +1100,7 @@ bool IwlBackend::transInit()
 		LOG("no memory for the rings");
 		return false;
 	}
-	bzero(rxUsed.va, rxUsed.len);
-	bzero(rxStatus.va, rxStatus.len);
-	rxRead = rxWrite = 0;
-	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		rxPut(i, i + 1);                /* vid 1..N */
+	rxFill();
 	/* the command queue: TFDs and one buffer per slot */
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
@@ -1267,11 +1268,7 @@ void IwlBackend::rxHandle()
 	uint32_t n = 0;
 	while (rxRead != closed && n < kRxQueueSize) {
 		uint32_t slot = rxRead & (kRxQueueSize - 1);
-		uint32_t vid = rxVid(slot);
-		if (vid == 0 || vid > kRxQueueSize) {
-			LOG("rx: bad vid %u in slot %u", vid, slot);
-			vid = slot + 1;
-		}
+		uint32_t vid = rxTake(slot);
 		const uint8_t *rb = rxBufs.va + (size_t)(vid - 1) * kRbSize;
 		uint32_t off = 0;
 		while (off + 8 <= kRbSize && !(gen3 && gen3RxSkip(slot, off))) {
