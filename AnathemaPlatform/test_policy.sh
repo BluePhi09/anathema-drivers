@@ -94,11 +94,28 @@ all.other(slot, h.seconds()), h.seconds())); => -1, h.seconds()));
 policy.step(s.discharging, online != 0, => policy.step(s.discharging, false,
 up ? kPaceEmpty : =>
 void sleeps(H &h) { lost(h); => void sleeps(H &h) {
-if (count != 1) return count > 1; => if (count != 1) return false;
-panelChipThere && !s->builtIn => !s->builtIn
-!s->builtIn && =>
-!s->firmware && => 
-&& !s->onPanel =>
+s[i].external && => true &&
+&& !s[i].firmware =>
+(count > 1 || !s[i].builtIn) => true
+(count > 1 || !s[i].builtIn) => !s[i].builtIn
+(count > 1 || !s[i].builtIn) => count > 1
+kLargerThanLaptops = 50 => kLargerThanLaptops = 51
+kLargerThanLaptops = 50 => kLargerThanLaptops = 47
+if (w && h && w * w => if (h && w * w
+if (w && h && w * w => if (w && w * w
+!e || length < 128 => !e
+memcmp(e, head, sizeof head) || =>
+|| !whole(e)) => )
+x[0] != 2 || =>
+|| !whole(x)) => )
+x[2] > 127 || =>
+x[i] >> 5 == 3 && => x[i] >> 5 &&
+i < x[2]; i += n + 1 => i < x[2]; i++
+&& n >= 3 =>
+&& i + n < x[2] =>
+&& x[i + 3] == 0x00) return true; => ) return true;
+x[i + 1] == 0x03 && =>
+x[i + 2] == 0x0c && =>
 "anlid_sleep" => "anlid_dark"
 maySleep = may != 0; => maySleep = may == 0;
 if (!h.lid(&open)) return; => h.lid(&open);

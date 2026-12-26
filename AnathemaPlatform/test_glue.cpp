@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 #include "laptop_glue.h"
 
 struct Laptop {
@@ -117,9 +118,55 @@ static void lid() {
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDc"); l.empty = false; l.run(g, 0, 5); IS(l, "C"); }
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.run(g, 0, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDC"); }
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); IS(l, "o"); l.ok = false; l.run(g, 0, 50); IS(l, ""); }                         // no answer
-    Screen panel = {true, false, true}, firmware = {false, true, false}, tv = {false, false, false}, chip = {false, false, true};
-    assert(!other_screen(&panel, 1, true) && !other_screen(&firmware, 1, true) && !other_screen(&chip, 1, true) && !other_screen(&panel, 0, true));
-    assert(other_screen(&tv, 1, true) && !other_screen(&tv, 1, false) && other_screen(&panel, 2, true));
-    Screen odd = {true, false, false}; assert(!other_screen(&odd, 1, true));
 }
-int main() { battery(); lid(); puts("laptop_glue: ok"); }
+
+struct Edid {
+    uint8_t b[256] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0}; size_t length = 128;
+    void sum() { for (int k = 0; k < 256; k += 128) { b[k + 127] = 0; for (int i = 0; i < 127; i++) b[k + 127] -= b[k + i]; } }
+    Edid(int w, int h) { b[18] = 1; b[19] = 4; b[20] = 0xa5; b[21] = (uint8_t)w; b[22] = (uint8_t)h; sum(); }
+    // an extension with these data blocks after a sound block that has HDMI's number inside, at a place where it says nothing
+    Edid &cta(std::initializer_list<int> blocks) {
+        uint8_t *x = b + 128; int n = 4; length = 256; b[126] = 1; x[0] = 2; x[1] = 3;
+        for (int v : {0x25, 0x63, 0x03, 0x0c, 0x00, 0x07}) x[n++] = (uint8_t)v;
+        for (int v : blocks) x[n++] = (uint8_t)v;
+        x[2] = (uint8_t)n; sum(); return *this;
+    }
+    bool external() const { return edid_external(b, length); }
+};
+// a laptop with these screens, its lid closed for ten minutes: is its panel dark, and its session locked?
+static bool dark(std::initializer_list<Screen> s) {
+    Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.ext = other_screen(s.begin(), (int)s.size()); l.run(g, 0, 600); return l.dark;
+}
+static void screens() {
+    Edid panel(34, 19), big(41, 23), monitor(60, 34), portable(34, 19), projector(0, 0), shape(79, 0), limit(30, 40), below(30, 39);
+    assert(!panel.external() && !big.external() && !below.external() && limit.external() && monitor.external());
+    assert(!projector.external() && !shape.external() && !Edid(0, 90).external());
+    assert(!edid_external(nullptr, 0) && !edid_external(monitor.b, 127));
+    { Edid e = monitor; e.b[30]++; assert(!e.external()); }                                 // misread
+    { Edid e = monitor; e.b[0] = 1; e.sum(); assert(!e.external()); }
+    assert(Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}).external());                // a small or sizeless screen over HDMI
+    assert(!Edid(34, 19).cta({0xe3, 0x05, 0x80, 0x00}).external());                         // a panel with colours and HDR in its extension
+    assert(!Edid(34, 19).cta({0x65, 0x1a, 0x00, 0x00, 0x03, 0x0c}).external());             // another maker's block
+    for (int k = 0; k < 3; k++) { int n[3] = {0x03, 0x0c, 0x00}; n[k]++; assert(!Edid(34, 19).cta({0x65, n[0], n[1], n[2], 0x10, 0x00}).external()); }
+    assert(!Edid(34, 19).cta({0x23, 0x03, 0x0c, 0x00}).external());                         // sound formats, no maker's block
+    assert(!Edid(34, 19).cta({0x62, 0x03, 0x0c}).external());                               // too short for the number
+    { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}); e.b[200]++; assert(!e.external()); e.b[200]--; e.length = 128; assert(!e.external()); }
+    { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}); e.b[128] = 0x70; e.sum(); assert(!e.external()); }
+    { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00}); assert(!e.external()); }           // cut off by the end of the blocks
+    { Edid e = Edid(0, 0).cta({0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}); e.b[130] = 200; e.sum(); assert(!e.external()); }
+
+    // builtIn, firmware, external. NVClean calls no screen built in; AnathemaFB all on the panel's chip; the firmware's has no EDID.
+    Screen intelPanel = {true, false, panel.external()}, intelMonitor = {true, false, monitor.external()};
+    Screen nvPanel = {false, false, panel.external()}, nvMonitor = {false, false, monitor.external()}, nvUnknown = {false, false, false};
+    Screen firmware = {false, true, false}, firmwareMonitor = {false, true, monitor.external()};
+    assert(dark({}) && dark({intelPanel}) && dark({firmware}));
+    assert(dark({nvPanel}));                            // the panel on the NVIDIA chip, alone or switched there beside an Intel one
+    assert(dark({nvUnknown}));                          // the same without an EDID
+    assert(!dark({nvMonitor}));                         // only the monitor in use, whichever chip the panel hangs on
+    assert(!dark({nvPanel, nvMonitor}) && !dark({nvMonitor, nvPanel}) && !dark({intelPanel, nvMonitor}));
+    assert(!dark({intelPanel, intelMonitor}) && !dark({firmware, nvMonitor}));
+    assert(dark({nvPanel, nvPanel}) && dark({intelPanel, nvPanel}));    // two panels, or two chips that show the same one
+    assert(dark({nvPanel, {false, false, portable.external()}}));       // could be a second panel
+    assert(dark({intelMonitor}) && dark({firmwareMonitor}) && dark({nvPanel, firmwareMonitor}));    // may be on the panel too
+}
+int main() { battery(); lid(); screens(); puts("laptop_glue: ok"); }

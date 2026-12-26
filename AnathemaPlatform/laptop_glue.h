@@ -110,12 +110,35 @@ struct BatteryGlue {
 // sleep if it can: not on a PC without S3, nor with a display driver that refuses it, and those stay dark.
 enum RootWord { kRootNotTold, kRootOpen, kRootOpened, kRootClosed };    // kRootOpened: by somebody, just now
 
-// Is a screen in use that a closed lid doesn't hide? builtIn: its driver says so. firmware: the firmware's screen, which may be
-// any. onPanel: it hangs on the graphics chip that the laptop's own panel belongs to.
-struct Screen { bool builtIn, firmware, onPanel; };
-static inline bool other_screen(const Screen *s, int count, bool panelChipThere) {
-    if (count != 1) return count > 1;
-    return panelChipThere && !s->builtIn && !s->firmware && !s->onPanel;
+// Does a display's EDID prove that it isn't a laptop's own panel? It does with HDMI's block in it, or with a size no laptop has.
+// Everything else proves nothing: no EDID, a broken one, no size (projectors), a small screen that may be a portable one.
+enum { kLargerThanLaptops = 50 };       // cm across, 19.7 inches
+static inline bool edid_external(const uint8_t *e, size_t length) {
+    static const uint8_t head[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+    auto whole = [](const uint8_t *block) { uint8_t sum = 0; for (int i = 0; i < 128; i++) sum += block[i]; return sum == 0; };
+    if (!e || length < 128 || memcmp(e, head, sizeof head) || !whole(e)) return false;
+    unsigned w = e[21], h = e[22];      // one of them 0: not a size but a shape
+    if (w && h && w * w + h * h >= kLargerThanLaptops * kLargerThanLaptops) return true;
+    for (const uint8_t *x = e + 128; x + 128 <= e + length; x += 128) {
+        if (x[0] != 2 || x[2] > 127 || !whole(x)) continue;         // CTA-861: data blocks from byte 4 to x[2]
+        for (unsigned i = 4, n; i < x[2]; i += n + 1) {
+            n = x[i] & 31;
+            if (x[i] >> 5 == 3 && n >= 3 && i + n < x[2] && x[i + 1] == 0x03 && x[i + 2] == 0x0c && x[i + 3] == 0x00) return true;
+        }
+    }
+    return false;
+}
+
+// Is a screen in use that a closed lid doesn't hide? Only a proven one counts: taken for external, the laptop's own panel would
+// stay lit and unlocked under the lid, while an external one that goes dark comes back with a key. The graphics chip proves
+// nothing: a panel may hang on either chip of a laptop with two, and an external screen on the panel's.
+// builtIn: its driver says so, but AnathemaFB says it of every screen on the panel's chip. A single one of those, or the
+// firmware's screen, may be shown on the panel as well.
+struct Screen { bool builtIn, firmware, external; };
+static inline bool other_screen(const Screen *s, int count) {
+    for (int i = 0; i < count; i++)
+        if (s[i].external && !s[i].firmware && (count > 1 || !s[i].builtIn)) return true;
+    return false;
 }
 
 // H: bool lid(uint64_t *open); uint64_t seconds(); unsigned long screenPower() (IODisplayWrangler's state, 0 without one);

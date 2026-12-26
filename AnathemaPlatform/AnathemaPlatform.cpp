@@ -484,46 +484,24 @@ class AnathemaLid : public AnathemaPolled {
     uint64_t seconds() { return uptime(); }
     bool batteryEmpty() { return AnathemaBattery::anyEmpty(); }
 
-    // the graphics chip a screen hangs on, as "bus:device:function" in decimal
-    static OSString *place(IORegistryEntry *e) {
-        for (; e; e = e->getParentEntry(gIOServicePlane))
-            if (e->metaCast("IOPCIDevice")) return OSDynamicCast(OSString, e->getProperty("pcidebug"));
-        return nullptr;
-    }
     bool external() {
-        char panel[16] = "";
-        bool chip = false;
-        if (OSDictionary *match = nameMatching("backlight")) {
-            IOService *b = copyMatchingService(match);
-            OSNumber *n = b ? OSDynamicCast(OSNumber, b->getProperty("AnathemaPanelAdapter")) : nullptr;
-            if (n) snprintf(panel, sizeof(panel), "0:%u:%u", n->unsigned32BitValue() >> 16, n->unsigned32BitValue() & 0xffff);
-            OSSafeReleaseNULL(b);
-            match->release();
-        }
-        auto same = [&](IORegistryEntry *e) {
-            OSString *at = place(e);
-            size_t n = strlen(panel);
-            return at && n && !strncmp(at->getCStringNoCopy(), panel, n) && (at->getChar((unsigned)n) < '0' || at->getChar((unsigned)n) > '9');
-        };
-        OSDictionary *match = panel[0] ? serviceMatching("IOPCIDevice") : nullptr;
-        OSIterator *it = match ? getMatchingServices(match) : nullptr;
-        while (OSObject *o = it && !chip ? it->getNextObject() : nullptr) chip = same((IORegistryEntry *)o);
-        OSSafeReleaseNULL(it);
-        OSSafeReleaseNULL(match);
-        Screen screen = {};
+        Screen screens[8] = {};
         int count = 0;
-        match = serviceMatching("IODisplay");
-        it = match ? getMatchingServices(match) : nullptr;
-        while (OSObject *o = it ? it->getNextObject() : nullptr) {
-            count++;
+        OSDictionary *match = serviceMatching("IODisplay");
+        OSIterator *it = match ? getMatchingServices(match) : nullptr;
+        while (OSObject *o = it && count < 8 ? it->getNextObject() : nullptr) {
+            Screen &screen = screens[count++];
             screen.builtIn = o->metaCast("IOBacklightDisplay") != nullptr;
-            screen.onPanel = same((IORegistryEntry *)o);
+            OSObject *property = ((IORegistryEntry *)o)->copyProperty(kIODisplayEDIDKey);
+            if (OSData *edid = OSDynamicCast(OSData, property))
+                screen.external = edid_external((const uint8_t *)edid->getBytesNoCopy(), edid->getLength());
+            OSSafeReleaseNULL(property);
             for (IORegistryEntry *e = (IORegistryEntry *)o; e; e = e->getParentEntry(gIOServicePlane))
                 if (e->metaCast("IONDRVFramebuffer") || e->metaCast("IOBootFramebuffer")) screen.firmware = true;
         }
         OSSafeReleaseNULL(it);
         OSSafeReleaseNULL(match);
-        return other_screen(&screen, count, chip);
+        return other_screen(screens, count);
     }
     // What the display idle timer does, now: every display goes dark, loginwindow locks if the user's settings say so.
     // Until it lights again, by a key or by us.
