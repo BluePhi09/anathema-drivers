@@ -116,16 +116,24 @@ static void seconds(int n, bool look)
 }
 
 /* ---- the tests ---- */
+/* this card's scans are over in no time: on a busy PC before the driver looks, which then says that it did not begin */
+static int scan_begins(struct rtw_sta_scan *s)
+{
+	int r = -EINVAL;
+	for (int i = 0; i < 50 && r == -EINVAL; i++) { scan_ends = 0; r = rtw_sta_scan(s); }
+	return r;
+}
 static void test_scan(void)
 {
 	struct rtw_sta_scan all = { 0 };
-	scan_ends = 0; mgmt_seen = mgmt_channels = 0; card_beacon_freq = 5180;
-	OK(rtw_sta_scan(&all) == 0);
+	mgmt_seen = mgmt_channels = 0; card_beacon_freq = 5180;
+	OK(scan_begins(&all) == 0);
 	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
 	OK(scan_ends == 1 && scan_error == 0); OK(mgmt_seen > 0 && mgmt_channels);
 	printf("  a scan: %u beacons passed on, %u of the firmware's scans\n", mgmt_seen, card_n.scans);
 	scan_ends = 0;						/* called off in the middle */
-	OK(rtw_sta_scan(&all) == 0); usleep(500); rtw_sta_scan_abort();
+	OK(scan_begins(&all) == 0);
+	usleep(500); rtw_sta_scan_abort();
 	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
 }
@@ -522,6 +530,22 @@ static void test_nomem(void)
 	}
 	host_quiet = 0;
 }
+/* the firmware asks for memory, as some do: what it can mean is given, anything else is refused before macOS is asked */
+static void test_wants(void)
+{
+	static const struct { u32 says, units, size; bool good; } w[] = { { 1, 10, 1000, true }, { 1, 1, 1 << 20, true }, { 1, 1, 1u << 30, false }, { 1, 1, 0xffffffff, false },
+		{ 1, 0x40000001, 4, false }, { 1, 0xffffffff, 0xfffffffc, false }, { 1, 5, 0, false }, { 2, 10, 1000, false }, { 16, 10, 1000, false } };
+	for (u32 i = 0; i < ARRAY_SIZE(w); i++) {
+		memset(&card_sw, 0, sizeof card_sw); card_power_on();
+		card_sw.wants.says = w[i].says; card_sw.wants.units = w[i].units; card_sw.wants.size = w[i].size;
+		int r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);	/* (probe() makes a sound card of it) */
+		printf("  %u requests, %u x %u bytes: probe %d\n", w[i].says, w[i].units, w[i].size, r);
+		OK(w[i].good ? r == 0 : r < 0);
+		if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); }
+		gone(__LINE__);
+	}
+	memset(&card_sw, 0, sizeof card_sw); card_power_on();
+}
 static void one_case(const char *c)
 {
 	int r; u64 t0; const struct rtw_sta_scan all = { 0 };
@@ -529,6 +553,7 @@ static void one_case(const char *c)
 #define IS(x) (!strcmp(c, x))
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("nomem")) { test_nomem(); return; }
+	if (IS("wants")) { test_wants(); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
 	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }
