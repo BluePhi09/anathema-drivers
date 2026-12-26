@@ -124,3 +124,6 @@ public:
 	IOReturn prepareWithSpecification(SegmentFunction, const SegmentOptions *o, uint32_t, IOMapper *, UInt64 a, UInt64 b, bool, bool) { if (prepared) return kIOReturnNotReady; bits = o->fNumAddressBits; return prepare(a, b, false, false); }
 	IOReturn synchronize(IOOptionBits o);
 };
+#include "../../shared/anx_off.h"
+static const char *gBootArg = "";
+static bool anxOff(const char *name) { return anxOffIn(gBootArg, name); }

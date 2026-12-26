@@ -61,6 +61,15 @@ static void high()
 	assert(gLog.size() == 1 && lines("not below 4 GB") == 1 && gLive == live); gHighMemory = 0;
 }
 static void startWithout() { drop(); gNoMemory = 1; assert(usb2_start(NULL, NULL) == KERN_SUCCESS); gNoMemory = 0; assert(usb2_stop(NULL, NULL) != KERN_SUCCESS); }
+static void switchedOff()        // anx_off=usb2: nothing is handed out and nothing kept, whatever the driver asks for; another driver's name changes nothing
+{
+	drop(); int live = gLive; gBootArg = "msk,usb2"; assert(usb2_start(NULL, NULL) == KERN_SUCCESS && off && gLive == live); gLog.clear();
+	assert(!IOBufferMemoryDescriptorLow::inTaskWithPhysicalMask(1, 0, 4096, 0xFFFFFFFF) && !AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptionsLo(1, 0, 4096, 1, 0, NULL));
+	{ Cmd c(HIGH, 70000, 64); assert(lowPrepare(&c, 0, 0, true, true) != 0 && !c.prepared); }
+	assert(gLog.empty() && gLive == live);
+	for (const char *other : { "", "usb", "usb22,msk" }) { gBootArg = other; assert(usb2_start(NULL, NULL) == KERN_SUCCESS && !off && gLive > live); drop(); }
+	gBootArg = "";
+}
 static void threads()
 {
 	drop(); std::atomic<int> ok{0}, failed{0}; std::vector<std::thread> t;
@@ -79,4 +88,4 @@ static void threads()
 	for (auto &x : t) x.join();
 	gNoMemory = 0; printf("threads: %d transfers, %d refused without memory\n", ok.load(), failed.load()); assert(ok > 1000);
 }
-int main() { keptLock = IOLockAlloc(); enough(); none(); keptHelps(); high(); startWithout(); threads(); drop(); assert(gLive == 0); puts("AnathemaUSB2: all passed"); }
+int main() { keptLock = IOLockAlloc(); enough(); none(); keptHelps(); high(); startWithout(); switchedOff(); threads(); drop(); assert(gLive == 0); puts("AnathemaUSB2: all passed"); }
