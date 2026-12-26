@@ -162,6 +162,8 @@ public:
 		return IOService::callPlatformFunction(f, wait, a, b, c, d);
 	}
 	using IOService::callPlatformFunction;
+	/* The bridge's power parent is the VMD: after sleep the chip comes back before anything behind it is asked. */
+	void joinPMtree(IOService *child) override { getProvider()->joinPMtree(child); }
 };
 OSDefineMetaClassAndStructors(AnathemaVMDNub, IOService)
 
@@ -171,6 +173,7 @@ public:
 	bool start(IOService *) override;
 	void stop(IOService *) override;
 	void free(void) override;
+	IOReturn setPowerState(unsigned long, IOService *) override;
 	volatile uint8_t *at(IOPCIAddressSpace s, UInt8 reg) const {
 		uint64_t o = vmdConfigAt(first, last, s.es.busNum, s.es.deviceNum, s.es.functionNum, (s.es.registerNumExtended << 8) | reg);
 		return o < size ? config + o : nullptr;
@@ -182,12 +185,13 @@ public:
 private:
 	static void fired(OSObject *, void *, IOService *, int);
 	void undo();
+	void wake();
 	IOMemoryMap *map;
 	volatile uint8_t *config;
 	uint64_t size;
 	unsigned own; int firstSource;          /* our own vectors, and where they start among the interrupt sources */
 	AnathemaVMDNub *nub;
-	bool opened;
+	bool opened, managed;
 };
 OSDefineMetaClassAndStructors(AnathemaVMD, IOService)
 
@@ -238,10 +242,16 @@ bool AnathemaVMD::start(IOService *provider) {
 		if (pci->registerInterrupt(firstSource + own, this, &AnathemaVMD::fired) != kIOReturnSuccess) { LOG("vector %u refused", own); undo(); return false; }
 		pci->enableInterrupt(firstSource + own);
 	}
-	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. */
-	pci->configWrite16(kVMDConfig, pci->configRead16(kVMDConfig) & ~kVMDConfigBypassMSI);
+	wake();
 	LOG("%04x: buses %d-%d, windows %llx+%llx %llx+%llx, %u vectors", id, first, last, window[0]->getPhysicalAddress(), (uint64_t)window[0]->getLength(),
 	    window[1]->getPhysicalAddress(), (uint64_t)window[1]->getLength(), own);
+
+	static IOPMPowerState states[] = {
+		{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, 0, kIOPMSoftSleep, kIOPMSoftSleep, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, kIOPMPowerOn | kIOPMInitialDeviceState, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	PMinit(); pci->joinPMtree(this); registerPowerDriver(this, states, 3); changePowerStateToPriv(2); managed = true;
 
 	nub = OSTypeAlloc(AnathemaVMDNub);
 	if (!nub || !nub->init() || !nub->attach(this)) { undo(); return false; }
@@ -253,7 +263,18 @@ bool AnathemaVMD::start(IOService *provider) {
 	registerService();
 	return true;
 }
+void AnathemaVMD::wake() {
+	pci->setMemoryEnable(true); pci->setBusLeadEnable(true);
+	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. */
+	pci->configWrite16(kVMDConfig, pci->configRead16(kVMDConfig) & ~kVMDConfigBypassMSI);
+}
+/* IOPCIFamily has put back our BARs and vectors by now; the VMD's own register isn't among what it saves. */
+IOReturn AnathemaVMD::setPowerState(unsigned long state, IOService *) {
+	if (state == 2 && opened) { wake(); LOG("on"); }
+	return kIOPMAckImplied;
+}
 void AnathemaVMD::undo() {
+	if (managed) { managed = false; PMstop(); }
 	while (own) { own--; pci->disableInterrupt(firstSource + own); pci->unregisterInterrupt(firstSource + own); }
 	if (opened) { pci->setBusLeadEnable(false); pci->close(this); opened = false; }     /* nothing behind it writes to memory any more */
 }
