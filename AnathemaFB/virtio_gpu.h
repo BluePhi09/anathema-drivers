@@ -210,7 +210,7 @@ struct VRes {
 };
 
 // queue primitives, under g->lock unless said
-VReq *vgReqGet(VGPU *g);                                                  // waits for a free page
+VReq *vgReqGet(VGPU *g);                                                  // waits for a free page; nullptr: none in 2 s
 void vgReqPut(VGPU *g, VReq *r);
 bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
 bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)

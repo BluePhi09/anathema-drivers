@@ -415,6 +415,8 @@ static void sleepShort(VGPU *g, uint32_t us)
 
 VReq *vgReqGet(VGPU *g)
 {
+	uint64_t end;
+	clock_interval_to_deadline(2000, kMillisecondScale, &end);
 	for (;;) {
 		if (VReq *r = g->freeReqs) {
 			g->freeReqs = r->nextFree;
@@ -445,7 +447,12 @@ VReq *vgReqGet(VGPU *g)
 			}
 		}
 		vgReap(g);
-		if (!g->freeReqs) sleepShort(g, 1000);
+		if (g->freeReqs) continue;
+		if (g->silent || mach_absolute_time() >= end) {          // no memory, and nothing comes back
+			g->silent = true;
+			return nullptr;
+		}
+		sleepShort(g, 1000);
 	}
 }
 
@@ -611,20 +618,24 @@ void vgReap(VGPU *g)
 		any = true;
 	}
 	if (any) {
-		g->stuck = false;
+		g->stuck = g->silent = false;
 		IOLockWakeup(g->lock, &g->event, false);
 	}
 }
 
 bool vgWait(VGPU *g, VReq *r, uint32_t ms)
 {
-	uint64_t end;
+	// A mode change waits for several commands in a row, holding the output's lock: only the first one waits the whole
+	// time for a host that says nothing, those after it 250 ms until it says something again.
+	uint64_t end, brief;
 	clock_interval_to_deadline(ms, kMillisecondScale, &end);
+	clock_interval_to_deadline(ms < 250 ? ms : 250, kMillisecondScale, &brief);
 	while (!r->done) {
 		vgReap(g);
 		if (r->done) break;
-		if (mach_absolute_time() >= end) {
+		if (mach_absolute_time() >= (g->silent ? brief : end)) {
 			r->kind = K_ASYNC;           // orphaned: reaped and freed whenever the device answers
+			g->silent = true;
 			return false;
 		}
 		sleepShort(g, g->irqMode == VGPU_IRQ_POLL ? 50 : 2000);
@@ -652,7 +663,14 @@ bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint
 {
 	if (reqLen > REQ_INLINE || respLen > RESP_MAX) return false;
 	IOLockLock(g->lock);
+	bool quiet = g->silent || g->asleep || g->stopped;       // said already
 	VReq *r = vgReqGet(g);
+	if (!r) {
+		IOLockUnlock(g->lock);
+		if (gotType) *gotType = ~0u;
+		if (!quiet) FB_LOG("virtio: %s not queued: no memory", what);
+		return false;
+	}
 	memcpy(r->va, req, reqLen);
 	bzero(r->va + RESP_OFF, respLen);
 	r->reqLen = reqLen;
@@ -665,7 +683,7 @@ bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint
 	IOLockUnlock(g->lock);
 	if (gotType) *gotType = posted ? type : ~0u;
 	if (!done || type != want) {
-		FB_LOG("virtio: %s %s (response 0x%x)", what, done ? "refused" : posted ? "timed out" : "not queued", type);
+		if (done || !quiet) FB_LOG("virtio: %s %s (response 0x%x)", what, done ? "refused" : posted ? "timed out" : "not queued", type);
 		return false;
 	}
 	return true;
@@ -682,6 +700,7 @@ static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint
 	IOLockLock(g->lock);
 	vgReap(g);
 	VReq *r = vgReqGet(g);
+	if (!r) { IOLockUnlock(g->lock); return false; }
 	memcpy(r->va, req, reqLen);
 	r->reqLen = reqLen;
 	r->respLen = sizeof(Hdr);
@@ -692,8 +711,7 @@ static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint
 	bool ok = vgPost(g, r);
 	if (!ok) vgReqPut(g, r);
 	IOLockUnlock(g->lock);
-	if (!ok) FB_LOG("virtio: queue stuck");
-	return ok;
+	return ok;                       // (vgPost says it once when the host answers nothing)
 }
 
 static bool command(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
@@ -991,10 +1009,11 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 		ReqScanoutBlob s = {};
 		s.h = vgHdr(SET_SCANOUT_BLOB); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = v->blobRes;
 		s.width = m.srcW; s.height = m.srcH; s.format = FMT_B8G8R8X8; s.strides[0] = stride;
-		if ((ok = command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout blob"))) {
+		uint32_t got = 0;
+		if ((ok = vgCommand(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout blob", nullptr, nullptr, 0, &got))) {
 			v->resW = m.srcW;
 			v->resH = m.srcH;
-		} else {
+		} else if (got && got != ~0u) {                   // (no answer is no refusal)
 			// the device refuses to scan this blob out (seen: virtio-vga-gl answers ERR_UNSPEC where virtio-vga
 			// takes the same request): from here on the output is a 2D resource over the same memory
 			ReqResource r = {};
@@ -1060,6 +1079,21 @@ static uint32_t frameSample(const uint8_t *fb, uint32_t stride, uint32_t w, uint
 	return sum;
 }
 
+// The host has stopped answering, and still has not: no use in sending it more. One frame every half second goes out all
+// the same: what went unanswered may have been a single command, and only an answer to something ends the silence.
+static bool hostSilent(VGPU *g)
+{
+	if (!g->silent && !g->stuck) return false;
+	IOLockLock(g->lock);
+	vgReap(g);
+	bool still = g->silent || g->stuck;
+	uint64_t ns = 0, now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now - g->triedAt, &ns);
+	if (still && ns >= 500000000ull) { g->triedAt = now; still = false; }
+	IOLockUnlock(g->lock);
+	return still;
+}
+
 static bool ownScanout(VGPU *g, VHead *v);
 
 // the whole output: the display pipe calls it after a frame it copied in. The pipe changed the whole frame, so
@@ -1069,7 +1103,8 @@ bool virtioFlush(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
-	if (!g || !v || !v->res || g->asleep) return false;
+	if (!g || !v || !v->res || g->asleep || g->stopped) return false;
+	if (hostSilent(g)) { v->fullNext = true; return false; }
 	IOLockLock(v->modeLock);
 	bool ok = true;
 	if (v->pipeShown) {
@@ -1108,7 +1143,8 @@ bool virtioRefresh(FBHW *h, bool *sent)
 
 static bool refreshHead(VGPU *g, VHead *v)
 {
-	if (!g || !v || !v->res || g->asleep) return false;
+	if (!g || !v || !v->res || g->asleep || g->stopped) return false;
+	if (hostSilent(g)) { v->fullNext = true; return true; }  // the picture stands still; whole again when it answers
 	if (!IOLockTryLock(v->modeLock)) return true;            // a mode change is running: the next tick shows it
 	uint32_t res = v->res, mh = v->modeH, stride = v->stride;
 	if (v->shadowStale && mh && stride) {
@@ -1265,7 +1301,7 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 {
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return kIOReturnBadArgument;
-	if (g->asleep) return kIOReturnNotReady;
+	if (g->asleep || hostSilent(g)) return kIOReturnNotReady;
 	VScanout tw = {};
 	const int twin = vgTwinLookup(g, f, &tw);
 	// the pages do not hold the picture: the last one stays on the screen until the display server has written them
