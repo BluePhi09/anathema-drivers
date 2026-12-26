@@ -137,6 +137,7 @@ static void stuckBit() {
 // Five minutes without a single frame, then five with a few that aren't for us or are damaged: a healthy link, nothing may be restarted.
 static void quietLink() {
 	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); fresh();
+	go(70000);	// what an earlier scenario still has to say
 	unsigned r = resets; uint64_t l = logged; go(300000); check(resets == r && logged == l, "five quiet minutes: %u resets, %llu log lines", resets - r, (unsigned long long)(logged - l));
 	for (int i = 0; i < 300; i++) { std::vector<uint8_t> f = frame(false, i); f[0] = 0x02; f[5] ^= 0x5a; toCard(f); go(1000); if (i % 16 == 0) usleep(300); }
 	check(resets == r, "five minutes of other people's frames: %u resets", resets - r); check(works(), "works after it"); alarm(0);
