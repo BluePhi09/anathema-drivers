@@ -165,9 +165,15 @@ public:
     UInt32 nchips, count, destination;
     uint8_t flags[kAnIOAPICMaxGSI];    // bit 0 level, bit 1 active low
     uint64_t saved[8][kAnIOAPICMaxPins];
+    // An I/O APIC's register is chosen and then accessed, in two steps, and a pin's mask has to agree with the kernel's notes
+    // about it. The lock covers both. It is taken at interrupt level and inside a shared interrupt's own lock: nothing
+    // may be called with it held.
+    IOSimpleLock *lock;
+    volatile bool open[kAnIOAPICMaxGSI];    // the pin is not masked
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
-    void route(UInt32 gsi, bool masked);
+    void route(UInt32 gsi, bool masked);        // with the lock held
+    void lockedRoute(UInt32 gsi, bool masked);
     void save(void);                   // around S3, with interrupts off
     void restore(void);
     virtual int      getVectorType(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
@@ -175,6 +181,8 @@ public:
     virtual void     initVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     enableVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn enableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn disableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOInterruptAction getInterruptHandlerAddress(void) APPLE_KEXT_OVERRIDE;
 };
