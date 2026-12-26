@@ -6,7 +6,7 @@
 //
 // anaBegin() at the start of a call that may wait; hw->card for the ported code (usec_delay and msec_delay use it).
 // While the interface is up and the card does not run, the driver's one-second timer asks anaAgain(); anaFailed() makes the
-// pauses longer (1 s to 64 s) and says when to write to the log: once, not at every try. Also plain C, for the ported code.
+// pauses longer (1 s to 16 s) and says when to write to the log: once, not at every try. Also plain C, for the ported code.
 #pragma once
 #include <stdint.h>
 #include <IOKit/IOLib.h>
@@ -54,7 +54,7 @@ static inline void anaWait(struct AnaCard *c, uint32_t us)
 static inline bool anaFailed(struct AnaCard *c)
 {
 	bool say = !c->pause;
-	c->pause = !c->pause ? 1 : c->pause < 64 ? c->pause * 2 : 64;
+	c->pause = !c->pause ? 1 : c->pause < 16 ? c->pause * 2 : 16;
 	c->next = c->pause;
 	c->fine = 0;
 	return say;

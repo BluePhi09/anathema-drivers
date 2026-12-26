@@ -17,6 +17,7 @@ static void breakIt(Fault f) {        // while it is gone or answers nonsense it
 	fault = f; uint32_t c = ccfg(4, 2); if (f == kOnes || f == kRandom) ccfgw(4, c & ~4u, 2);
 }
 static void faultNow() { breakIt(nextFault); }
+static void heal() { faultAt = 0; fault = kFine; mangle(0, 0, 4); stuckIrq = false; }   // it answers again and kept its power: what was written meanwhile, and what was not, stays
 static void powerCycle(bool blank = false) {   // it lost its power: everything in it is as at the start, IOPCIFamily gives it its addresses again; blank: nobody does
 	faultAt = 0; fault = kFine; mangle(0, 0, 4); stuckIrq = false; qmpDo("\"system_reset\""); usleep(100000); if (blank) { busOn = false; return; } setupDevice(command); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0;
 }
@@ -49,15 +50,15 @@ static void upDown(bool up) {
 	if (up) timed("enable", [] { drv->enable(nif); if (drv->fq) drv->fq->running = true; }); else { timed("disable", [] { drv->disable(nif); }); if (drv->fq) drv->fq->running = false; }
 }
 static bool works() {                 // quietly: do frames go both ways?
-	for (unsigned t = 0; t < 15000 && !(drv->link & kIONetworkLinkActive); t += 50) go(50);
+	for (unsigned t = 0; t < 20000 && !(drv->link & kIONetworkLinkActive); t += 50) go(50);
 	go(1200); wire.clear(); up.clear(); uint32_t a = serial; serial += 20;
 	for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3); usleep(300); } for (int i = 0; i < 20; i++) { go(20); usleep(1000); }
 	return countGood(wire, true, a, serial) == 20 && countGood(up, false, a, serial) == 20;
 }
 static void again(const char *what) { // the card is back: by itself is best, down and up must do
-	drv->fq->flush(); drv->fq->stalled = false; bool self = works(), ok = self;
+	drv->fq->flush(); drv->fq->stalled = false; bool self = works() || (go(8000), works()), ok = self;   // a loss nobody hears of shows in the first traffic
 	if (!self) { upDown(false); upDown(true); ok = works(); }
-	check(ok, "%s: works again%s", what, self ? " by itself" : ok ? ", but only after down and up" : ""); if (verbose || !self) printf("note  %s: back %s\n", what, self ? "by itself" : "only after down and up");
+	check(self, "%s: works again%s", what, self ? " by itself" : ok ? ", but only after down and up" : ", but not even after down and up");
 }
 static void quietLog(const char *what, uint64_t from, unsigned most) { check(logged - from <= most, "%s: %llu lines in the log, at most %u", what, (unsigned long long)(logged - from), most); }
 
@@ -70,6 +71,8 @@ static void failing(Fault f, const char *name) {
 	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
 	fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
 	worst.clear(); check(works(), "before it");
+	// in use, for a moment
+	breakIt(f); use(12000, odd); heal(); again((n + " for 12 s, power kept").c_str()); costs((n + " for 12 s").c_str());
 	// in use
 	uint64_t l = logged; stuckIrq = odd; breakIt(f); use(odd ? 300000 : 60000, odd); costs((n + " in use").c_str()); quietLog((n + " in use").c_str(), l, odd ? 400 : 12);
 	powerCycle(); again((n + " in use").c_str()); costs((n + " in use, back").c_str());
