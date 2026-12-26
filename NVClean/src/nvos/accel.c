@@ -70,6 +70,21 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define USERD_GP_GET    0x88            /* Nvc46fControl */
 #define USERD_GP_PUT    0x8c
 
+/* Most lines here can be had by a program as often as it likes (a refused call, a channel made or killed), so the log takes 600 of them, as
+ * for several killed channels in full, and then one a second. */
+static int mayLog(void)
+{
+    static NvU64 at;                        /* what the lines so far have used up, a second each */
+    const NvU64 now = mk_now_ns() + 600 * 1000000000ull;
+    NvU64 was = __atomic_load_n(&at, __ATOMIC_RELAXED), next;
+    do {
+        next = (was + 600 * 1000000000ull < now ? now - 600 * 1000000000ull : was) + 1000000000ull;
+        if (next > now) return 0;
+    } while (!__atomic_compare_exchange_n(&at, &was, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return 1;
+}
+#define mk_log(...) do { if (mayLog()) mk_log(__VA_ARGS__); } while (0)
+
 typedef struct vmap { NvU64 va, size, off; NvHandle hDma, hMem; int ownDma; } vmap;
 typedef struct sparse { NvU64 va, size; NvHandle hDma; int small; } sparse_t;      /* small: 4 KiB pages only */
 
@@ -1319,7 +1334,7 @@ int nvc_accel_chan_error(nvc_accel_chan *ch)
     if (!ch->dead && ch->err && *(volatile NvU16 *)(ch->err + 14) == 0xffff) {
         ch->dead = 1;
         mk_log("accel: channel 0x%x killed by RM: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
-        mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
+        if (mayLog()) mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
     }
     return ch->dead;
 }
@@ -1457,3 +1472,5 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
     mk_free(u, sizeof(*u));
     mk_log("stuck: end");
 }
+
+#undef mk_log                               /* the host checks include this file */

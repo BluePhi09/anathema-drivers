@@ -330,9 +330,11 @@ uint32_t mk_stack_low(void) { return 1; }
 // what the driver holds against a user: ms of the card's time, and how often one of his programs was told to take turns
 static std::atomic<uint64_t> charged[2048];
 static std::atomic<int> turns[2048];
+static std::atomic<int> accelLines;
 void mk_log(const char *fmt, ...)
 {
     va_list ap;
+    if (!strncmp(fmt, "accel: ", 7) || !strncmp(fmt, "stuck: ", 7)) accelLines++;
     if (strstr(fmt, "of user %u ke")) {
         va_start(ap, fmt); (void)va_arg(ap, const char *); (void)va_arg(ap, int);
         const uint32_t u = va_arg(ap, uint32_t) & 2047;
@@ -1285,6 +1287,18 @@ static void manySignals(int)
     if (!endsIn(th, 9)) { CHECK(!"EXEC doesn't go on"); fflush(stdout); _exit(1); }
     CHECK(!rc && !chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
 }
+// a program that makes channels, or has them killed, in a loop doesn't fill the log
+static void logFlood(int)
+{
+    int32_t ch;
+    openVm();
+    accelLines = 0;
+    const uint64_t t0 = now();
+    for (int i = 0; i < 1500; i++) if (chanNew(&ch) || chanEnd((uint64_t)ch)) { CHECK(!"channels come and go"); break; }
+    const int most = 602 + (int)((now() - t0) / 1000000000ull);
+    if (accelLines > most) { CHECK(!"the log is flooded"); printf("clientcheck: %d lines, at most %d wanted\n", (int)accelLines, most); }
+    CHECK(accelLines > 0 && !IOServiceClose(C));
+}
 // a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
 static void stuckDevice(int)
 {
@@ -2108,7 +2122,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
-        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 }, { "many signals", manySignals, 0 },
+        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 }, { "many signals", manySignals, 0 }, { "log flood", logFlood, 0 },
 #if LIMITS
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
