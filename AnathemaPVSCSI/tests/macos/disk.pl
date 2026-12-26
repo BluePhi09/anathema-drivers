@@ -1,4 +1,4 @@
-# disk.pl STEP ...    raw access to a disk behind AnathemaPVSCSI from inside macOS, as root; it WRITES to the disk. Used by run.sh.
+# disk.pl STEP ...    raw access to a disk behind AnathemaPVSCSI from inside macOS, as root; it WRITES to the disk.
 #   find CLASS SIZE          the raw device of the whole disk of that many bytes under the driver class (nothing else is ever written to)
 #   mix DEV PROCESSES SECONDS   each process: random writes and reads of 512 bytes to 4 MB from odd addresses in its own 48 MB, compared with its own copy
 #   flush DEV                write one block, then have the disk flushed

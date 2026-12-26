@@ -22,7 +22,8 @@ Tests: `tests/run.sh quick` runs the portable part against a made-up controller,
 
 State (2026-12-25): works in macOS 27.3 on QEMU's pvscsi device (1 GB written and compared on both sides, six processes at once,
 bad sectors reported, flush arrives). Never run on VMware itself. Not shown in macOS: starting from such a disk, a lost command,
-disks added and removed, sleep, power-off. QEMU takes macOS's unmap (WRITE SAME 16 without data) and changes nothing.
+disks added and removed, sleep, power-off. QEMU answers macOS's unmap (WRITE SAME 16 with
+the "no data" bit) with good status and changes nothing; the same command with 512 zero bytes does zero the disk, so it is QEMU, not us.
 
 Against Apple's own NVMe driver in the same QEMU machine it is no faster: about the same with 4 KB pieces, slower with 1 MB
 in a row. A VMware machine with an NVMe disk therefore needs no driver of ours; this one is for disks that hang on PVSCSI.
