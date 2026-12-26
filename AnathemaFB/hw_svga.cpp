@@ -2,6 +2,7 @@
 // BAR2; registers through an index and a value port in BAR0. The card's rules are in svga_core.h (host test: svga_test.cpp).
 #include "hw.h"
 #include "svga_core.h"
+#include "edid_make.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 
@@ -145,6 +146,8 @@ bool svgaStart(FBHW *h)
 	addStdModes(h, h->native, false, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), h->surfMax);
 	if (h->modeCount > FB_MAX_MODES - 2) h->modeCount = FB_MAX_MODES - 2;
 	s->asked = h->modeCount;                                       // three places behind the list for sizes asked for at run time
+	edidMake(h->edid, h->modes, h->modeCount);
+	h->edidLen = 128;
 	h->curMode = 0;
 	s->vramMap = h->pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1, kIOMapWriteCombineCache);
 	s->vram = s->vramMap && s->vramMap->getLength() >= h->surfMax ? (uint8_t *)s->vramMap->getVirtualAddress() : nullptr;

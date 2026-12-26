@@ -1,5 +1,6 @@
 // host test of svga_core.h on a small strict card: it refuses a ring it was not told about, broken pointers, unknown commands and
 // rectangles outside the picture, and shows on its "screen" only what was announced
+#include "edid_make.h"
 #include "svga_core.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,8 +95,45 @@ struct Liar {
 	}
 };
 
-int main()
+// The EDID made for a card that has none. The rule macOS applies: millimetres against pixels; 3840x2160 on what it takes for 508 mm = Retina, double size.
+static void edidTest(const char *file)
 {
+	const uint16_t vmware[][2] = {{1440, 900}, {640, 480}, {1920, 1080}, {2560, 1600}, {3440, 1440}, {3840, 2160}};
+	FBMode m[8];
+	uint8_t e[128];
+	for (int round = 0; round < 5000; round++) {
+		uint32_t n = round ? 1 + rand() % 8 : 6, w = 0, h = 0;
+		for (uint32_t i = 0; i < n; i++) {
+			m[i] = FBMode{};
+			FBMode &x = m[i];
+			x.srcW = x.hActive = round ? 640 + rand() % (i ? 7000 : 3400) : vmware[i][0]; x.srcH = x.vActive = round ? 480 + rand() % (i ? 5000 : 2600) : vmware[i][1];
+			x.hBlank = x.srcW / 5; x.hSyncOff = x.srcW / 40; x.hSyncW = x.srcW / 20; x.vBlank = x.srcH / 25 + 3; x.vSyncOff = 3; x.vSyncW = 5;
+			x.pclkKHz = (uint64_t)(x.srcW + x.hBlank) * (x.srcH + x.vBlank) * 60 / 1000;
+			if (x.srcW > w) w = x.srcW;
+			if (x.srcH > h) h = x.srcH;
+		}
+		memset(e, 0xa5, sizeof(e));
+		edidMake(e, m, n);
+		if (!round && file) { FILE *f = fopen(file, "wb"); CHECK(f && fwrite(e, 1, 128, f) == 128); fclose(f); }
+		uint8_t sum = 0;
+		for (uint8_t b : e) sum += b;
+		CHECK(!sum && e[0] == 0 && e[1] == 0xff && e[7] == 0 && !e[126]);
+		const uint8_t *d = e + 54;
+		const bool fits = m[0].pclkKHz / 10 <= 0xffff;
+		CHECK(fits == ((d[0] | d[1]) != 0));
+		// no mode of the list looks dense, by the size in cm (what macOS shows) and by the one of the timing in mm
+		CHECK(w * 2.54 / e[21] < 100 && h * 2.54 / e[22] < 102 && w * 2.54 / e[21] > 80);
+		if (!fits) { CHECK(d[3] == 0x10); continue; }
+		CHECK(w * 25.4 / (d[12] | (d[14] >> 4) << 8) < 97 && h * 25.4 / (d[13] | (d[14] & 15) << 8) < 97);
+		CHECK((d[2] | (d[4] >> 4) << 8) == (int)m[0].srcW && (d[5] | (d[7] >> 4) << 8) == (int)m[0].srcH && (uint32_t)(d[0] | d[1] << 8) == m[0].pclkKHz / 10);
+		CHECK((d[3] | (d[4] & 15) << 8) == m[0].hBlank && (d[6] | (d[7] & 15) << 8) == m[0].vBlank && (d[8] | (d[11] >> 6) << 8) == m[0].hSyncOff && (d[9] | ((d[11] >> 4) & 3) << 8) == m[0].hSyncW);
+		CHECK(((d[10] >> 4) | ((d[11] >> 2) & 3) << 4) == m[0].vSyncOff && ((d[10] & 15) | (d[11] & 3) << 4) == m[0].vSyncW);
+	}
+}
+
+int main(int argc, char **argv)
+{
+	edidTest(argc > 1 ? argv[1] : nullptr);                    // a file name: the EDID for VMware's list goes there (edid-decode --check)
 	{ Card c; SvgaCore<Card> s(c); CHECK(!s.update({0, 0, 1, 1})); CHECK(s.probe()); CHECK(!s.setMode(4096, 2160)); CHECK(!s.setMode(0, 0));
 	  c.reg[kSvgaRegVramSize] = 4 << 20; CHECK(s.probe() && !s.setMode(1920, 1080)); }
 	{ Card c; c.pad = -8u; c.reg[kSvgaRegCaps] &= ~0x20000u; SvgaCore<Card> s(c); CHECK(s.probe() && !s.setMode(800, 600)); }   // rows shorter than the picture
