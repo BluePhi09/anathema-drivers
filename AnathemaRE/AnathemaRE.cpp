@@ -441,7 +441,7 @@ bool AnathemaRE::start(IOService *provider) {
          * The chip's first reset comes BEFORE its interrupt: macOS 27.3 switches bus mastering on by itself while a driver
          * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
          */
-        re_attach(&sc);
+        if (re_attach(&sc) != 0) goto fail;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRE::interruptFilter),

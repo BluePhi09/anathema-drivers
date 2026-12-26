@@ -160,8 +160,8 @@ int main() {
 
 	/* ... and ours are in once the driver has looked at the chip: macOS lets it transfer when the interrupt is registered, right after that */
 	fresh(); memset(R + RL_TXLIST_ADDR_LO, 0x66, 8); memset(R + RL_RXLIST_ADDR_LO, 0x66, 8);
-	sc.rl_tx_list_pa = 0x111111000ull; sc.rl_rx_list_pa = 0x222222000ull; turnedOn = 0;
-	re_attach(&sc);
+	sc.rl_tx_list_pa = 0x111111000ull; sc.rl_rx_list_pa = 0x222222000ull; turnedOn = 0; reg32(RL_TXCFG) = 0x54100000;
+	CHECK(re_attach(&sc) == 0);
 	CHECK(turnedOn == 0 && !memcmp(R + RL_TXLIST_ADDR_LO, &sc.rl_tx_list_pa, 8) && !memcmp(R + RL_RXLIST_ADDR_LO, &sc.rl_rx_list_pa, 8));
 
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
