@@ -207,6 +207,17 @@ static void checkRest() {
     fast.repeats = true;
     fast.run(60000);
     assert(fast.passed <= fast.made + kRepeatDoubt);
+    // the same beside an interrupt that works: nothing moves, and the interrupt keeps its good name
+    Pad late;
+    late.stroke();
+    late.run(3000);
+    assert(late.r.honest && late.w.proven);
+    late.repeats = true;
+    late.report(0, 5, 60000);
+    assert(late.passed == late.made && !late.gaveUp);
+    late.repeats = false;
+    late.stroke();
+    assert(late.passed == late.made);
     // a senseless length is no "nothing to report"
     InputRepeat r = {};
     const uint8_t report[4] = {2, 0, 3, 0};
