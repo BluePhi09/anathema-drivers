@@ -451,7 +451,7 @@ IOService *AnathemaSD::probe(IOService *provider, SInt32 *score) {
 }
 
 bool AnathemaSD::start(IOService *provider) {
-    if (anxOff("AnathemaSD") || !IOService::start(provider)) return false;
+    if (anxOff("sd") || !IOService::start(provider)) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci || !pci->open(this)) { pci = NULL; IOService::stop(provider); return false; }
     pci->retain();
@@ -574,7 +574,10 @@ void AnathemaSD::tearDown() {
 }
 
 bool AnathemaSD::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
-    if (provider == pci) tearDown();                    // IOKit calls stop() only once nobody holds the device open any more
+    if (provider == pci) {                              // IOKit calls stop() only once nobody holds the device open any more
+        tearDown();
+        if (pci->isOpen(this)) pci->close(this);
+    }
     return IOService::didTerminate(provider, options, defer);
 }
 
