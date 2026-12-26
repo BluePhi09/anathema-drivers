@@ -23,6 +23,7 @@
 #include "RuntimeVT.h"
 #include "metal_policy.h"
 #include "copywindow.h"
+#include "dpframe.h"
 #include "AnaScanout.h"
 #include "../shared/screen_rights.h"
 
@@ -1739,8 +1740,9 @@ static void dp_announce(thread_call_param_t pipe, thread_call_param_t)
 typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb, uintptr_t index, uintptr_t)
 {
-	uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
-	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r & 0xff);
+	const uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
+	const bool ok = anaFamilyBool(r);       // a pipe that failed is dropped: nothing of ours may be started for it
+	IOLog("anathema-dp: init(fb %p, index %lu) -> %d\n", (void *)fb, index, ok);
 	DPState &p = dps(self);
 	AnathemaGA *ga = OSDynamicCast(AnathemaGA, (OSObject *)accel);
 	p.ga = ga;
@@ -1749,18 +1751,18 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 	if (fb)
 		IOLog("anathema-dp: pipe %lu on %s: %s, flags 0x%x\n", index, p.fb->getName(),
 		      p.contract ? "framebuffer contract" : "no contract (platform functions)", p.ops->flags);
-	if ((r & 0xff) && metalOn(ga) && fb) {
+	if (ok && metalOn(ga) && fb) {
 		if (!p.announce) p.announce = thread_call_allocate(dp_announce, (thread_call_param_t)self);
 		uint64_t deadline;
 		clock_interval_to_deadline(1, kSecondScale, &deadline);
 		if (p.announce) thread_call_enter_delayed(p.announce, deadline);
 	}
-	if (r & 0xff)
+	if (ok)
 		fb_install60Hz((IOFramebuffer *)fb);
 	PE_parse_boot_argn("anapipelog", &gPipeLog, sizeof gPipeLog);
 	uint32_t anvbl = 1;
 	PE_parse_boot_argn("anvbl", &anvbl, sizeof(anvbl));      // anvbl=0: no software vbl timer (SMP bisect)
-	if (r && ga) {
+	if (ok && ga) {
 		GAState &st = ga->st;
 		if (!st.loop) st.loop = IOWorkLoop::workLoop();
 		// this pipe's own poll of its frames (before: one poll, for the first pipe only)

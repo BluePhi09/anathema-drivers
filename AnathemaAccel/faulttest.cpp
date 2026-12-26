@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string>
+#include "dpframe.h"
 
 static std::string file(const char *path)
 {
@@ -24,8 +25,15 @@ static void unloadRefused()
 		assert(file(p).find("<key>OSBundleAllowUserTerminate</key><false/>") != std::string::npos);
 }
 
+static void failedInit()
+{
+	assert(!anaFamilyBool(0) && anaFamilyBool(1));
+	assert(!anaFamilyBool(0xffffff8012345600));     // false, with an address left over in the register
+}
+
 int main()
 {
 	unloadRefused();
+	failedInit();
 	puts("AnathemaAccel faults: ok");
 }
