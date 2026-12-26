@@ -39,6 +39,7 @@ struct Device {
 	std::vector<uint8_t> cache[TARGETS], medium[TARGETS];
 	std::mt19937 rnd{1};
 	// faults
+	int badTries = 0;       // so many times it takes the rings wrongly
 	bool noMessages = false, badRings = false, deafAbort = false, deafDevice = false, deafBus = false, late = false, answersAtReset = false;
 	int ones = 0;                                   // so many reads give ones; -1: pulled out
 	uint32_t maxTargets = TARGETS;
@@ -117,7 +118,7 @@ struct Device {
 			reqN = c->req_ring_num_pages * 32; cmpN = c->cmp_ring_num_pages * 128; reqCons = cmpProd = msgProd = 0;
 			auto *s = state();
 			CHECK(!s->req_prod_idx && !s->cmp_cons_idx && !s->cmp_prod_idx && !s->msg_cons_idx && !s->msg_prod_idx, "the ring state isn't clean");
-			s->req_num_entries_log2 = badRings ? 5 : __builtin_ctz(reqN); s->cmp_num_entries_log2 = __builtin_ctz(cmpN);
+			s->req_num_entries_log2 = badRings || (badTries && badTries--) ? 5 : __builtin_ctz(reqN); s->cmp_num_entries_log2 = __builtin_ctz(cmpN);
 			break; }
 		case PVSCSI_CMD_SETUP_MSG_RING: {
 			if (noMessages) return;
@@ -417,6 +418,10 @@ static void hanging()
 			Job a[3], n = rw(r, true, 2, 0, 8, 40960); r.dev.swallow = 3; for (int i = 0; i < 3; i++) { a[i] = rw(r, true, 1, i * 8, 8, i * 8192); CHECK(r.send(&a[i])); }
 			CHECK(r.send(&n)); r.all(); CHECK(good(n));
 			for (auto &j : a) { r.pv.recover(j.slot, &j); CHECK(j.back && j.d.what != PV_DONE); }
+	for (int bad = 1; bad <= 2; bad++) {
+		Rig r; r.up(); r.dev.deafAbort = r.dev.deafDevice = r.dev.deafBus = true; r.dev.swallow = 1; Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); r.dev.badTries = bad;
+		CHECK(r.pv.recover(a.slot, &a)); CHECK(a.back && r.pv.up() && !r.lost, "given up after %d bad tries", bad); Job b = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&b)); r.all(); CHECK(good(b));
+	}
 			r.dev.held.clear();
 			if (round == 2) { CHECK(r.send(&n)); r.all(); CHECK(good(n)); }     // an answer of another disk changes nothing
 		}

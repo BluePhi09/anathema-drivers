@@ -431,6 +431,7 @@ bool Pvscsi::restart()
 	if (ok) enableInterrupts();
 	else {                                  // it didn't take the reset, perhaps: keep it from the memory given back now
 		silence();
+	for (int i = 0; i < 2 && !ok; i++) { silence(); ok = setup(); }         // one bad try must cost nobody the disks
 		os.master(os.ctx, false);
 		os.lost(os.ctx);
 	}
