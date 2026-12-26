@@ -48,7 +48,8 @@ struct VGPU {
 	IOMemoryMap *bar[6];
 	volatile uint8_t *common, *notify, *devcfg, *isr;
 	uint32_t notifyMul;
-	uint16_t notifyOff;
+	uint64_t notifyRoom;             // bytes of the BAR from notify on
+	uint32_t notifyOff;              // the control queue's doorbell, from notify (checked against notifyRoom)
 	bool edid, blob, virgl, ctxInit, indirect;
 	uint32_t scanouts;
 
@@ -102,7 +103,8 @@ struct VGPU {
 	IOBufferMemoryDescriptor *cqmem;
 	uint8_t *cqva;
 	uint64_t cqpa;
-	uint16_t cqSize, cqSlots, cqAvail, cqUsed, cqNotifyOff, cqNext;
+	uint16_t cqSize, cqSlots, cqAvail, cqUsed, cqNext;
+	uint32_t cqNotifyOff;
 	uint32_t cqBusy;                 // slots the device has not answered yet
 	bool cqOK;
 	IOSimpleLock *cursorLock;

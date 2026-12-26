@@ -163,14 +163,17 @@ void vgDmaFree(IOBufferMemoryDescriptor *&m)
 	m = nullptr;
 }
 
-static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, volatile uint8_t **out)
+// need: how many bytes of the window this driver uses; room: what the BAR has from its start
+static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, uint32_t need, volatile uint8_t **out, uint64_t *room = nullptr)
 {
 	if (bar > 5) return false;
 	if (!g->bar[bar]) {
 		g->bar[bar] = g->pci->mapDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4), kIOMapInhibitCache);
 		if (!g->bar[bar]) return false;
 	}
-	if (off >= g->bar[bar]->getLength()) return false;
+	uint64_t len = g->bar[bar]->getLength();
+	if (off > len || need > len - off) return false;
+	if (room) *room = len - off;
 	*out = (volatile uint8_t *)g->bar[bar]->getVirtualAddress() + off;
 	return true;
 }
@@ -210,10 +213,10 @@ static bool findCaps(VGPU *g)
 		if (id == 0x09) {
 			uint8_t type = g->pci->configRead8(p + 3), bar = g->pci->configRead8(p + 4);
 			uint32_t off = g->pci->configRead32(p + 8);
-			if (type == CAP_COMMON && !g->common) mapCap(g, bar, off, &g->common);
-			else if (type == CAP_DEVICE && !g->devcfg) mapCap(g, bar, off, &g->devcfg);
-			else if (type == CAP_ISR && !g->isr) mapCap(g, bar, off, &g->isr);
-			else if (type == CAP_NOTIFY && !g->notify && mapCap(g, bar, off, &g->notify))
+			if (type == CAP_COMMON && !g->common) mapCap(g, bar, off, 0x38, &g->common);
+			else if (type == CAP_DEVICE && !g->devcfg) mapCap(g, bar, off, 16, &g->devcfg);
+			else if (type == CAP_ISR && !g->isr) mapCap(g, bar, off, 1, &g->isr);
+			else if (type == CAP_NOTIFY && !g->notify && mapCap(g, bar, off, 2, &g->notify, &g->notifyRoom))
 				g->notifyMul = g->pci->configRead32(p + 16);
 			else if (type == CAP_SHM && g->pci->configRead8(p + 5) == SHM_HOST_VISIBLE && bar <= 5 && !g->shmLen) {
 				uint64_t o = off | ((uint64_t)g->pci->configRead32(p + 16) << 32);
@@ -250,6 +253,16 @@ static void resetQueueState(VGPU *g)
 	g->availIdx = g->usedIdx = 0;
 }
 
+// where the selected queue's doorbell is. The device names it, and a device that is gone names all ones: a write there
+// would fault outside the BAR.
+static bool doorbell(VGPU *g, uint32_t *off)
+{
+	uint64_t o = (uint64_t)c16(g, C_QNOFF) * g->notifyMul;
+	if (o + 2 > g->notifyRoom) return false;
+	*off = (uint32_t)o;
+	return true;
+}
+
 static bool setupControlQueue(VGPU *g)
 {
 	w16(g, C_QSEL, 0);
@@ -273,7 +286,7 @@ static bool setupControlQueue(VGPU *g)
 	w64(g, C_QDRV, g->qpa + g->availOff);
 	w64(g, C_QDEV, g->qpa + g->usedOff);
 	w16(g, C_QMSIX, 0xffff);
-	g->notifyOff = c16(g, C_QNOFF);
+	if (!doorbell(g, &g->notifyOff)) return false;
 	w16(g, C_QEN, 1);
 	return true;
 }
@@ -315,7 +328,7 @@ static bool setupCursorQueue(VGPU *g)
 	w64(g, C_QDRV, g->cqpa + availOff);
 	w64(g, C_QDEV, g->cqpa + usedOff);
 	w16(g, C_QMSIX, 0xffff);
-	g->cqNotifyOff = c16(g, C_QNOFF);
+	if (!doorbell(g, &g->cqNotifyOff)) return false;
 	w16(g, C_QEN, 1);
 	g->cqOK = true;
 	return true;
@@ -355,7 +368,7 @@ static bool cursorPost(VGPU *g, uint32_t type, uint32_t scanout, int32_t x, int3
 	__sync_synchronize();
 	a[1] = ++g->cqAvail;
 	__sync_synchronize();
-	*(volatile uint16_t *)(g->notify + (uint32_t)g->cqNotifyOff * g->notifyMul) = 1;
+	*(volatile uint16_t *)(g->notify + g->cqNotifyOff) = 1;
 	return true;
 }
 
@@ -525,7 +538,7 @@ bool vgPost(VGPU *g, VReq *r)
 	__sync_synchronize();
 	a[1] = ++g->availIdx;
 	__sync_synchronize();
-	*(volatile uint16_t *)(g->notify + (uint32_t)g->notifyOff * g->notifyMul) = 0;
+	*(volatile uint16_t *)(g->notify + g->notifyOff) = 0;
 	return true;
 }
 
