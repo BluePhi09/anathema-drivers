@@ -255,6 +255,7 @@ public:
 	/* link */
 	uint8_t mac[6] = {};        /* the station address in use: the NVM's, or the one the client set */
 	uint8_t permMac[6] = {};    /* the NVM's */
+	bool macRead = false;       /* permMac is sure: it stays, whatever the card says at a later start */
 	uint8_t userMac[6] = {};
 	bool userMacSet = false;
 	uint32_t validTx = 1, validRx = 1;
@@ -462,6 +463,13 @@ public:
 	bool channelOk(uint8_t ch) const;
 	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
+	static bool macOk(const uint8_t *m)     /* neither a group's, nor empty, nor the one that stands for "none" */
+	{
+		static const uint8_t reserved[6] = { 0x02, 0xcc, 0xaa, 0xff, 0xee, 0x00 }, zero[6] = {};
+		return !(m[0] & 1) && memcmp(m, zero, 6) && memcmp(m, reserved, 6);
+	}
+	bool macFrom(uint32_t r0, uint32_t r1, uint8_t *m);
+	void keepMac(const uint8_t *m, bool sure);
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
 	void watchErrors();
 	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
@@ -1133,15 +1141,41 @@ void IwlBackend::watchErrors()
 void IwlBackend::readMac()
 {
 	const uint32_t at = bz ? CSR_MAC_ADDR_BASE_BZ - CSR_MAC_ADDR0_OTP : 0;
-	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP + at), a1 = rd(CSR_MAC_ADDR1_STRAP + at);
+	uint8_t m[6];
 	/* (Bz has the second strap word where CSR_GIO_REG is, and apmInit() sets a bit there: a strap without its first four
 	 * bytes is an empty one) */
-	if ((!a0 && (!a1 || bz)) || (a0 == 0xffffffff)) {
-		a0 = rd(CSR_MAC_ADDR0_OTP + at);
-		a1 = rd(CSR_MAC_ADDR1_OTP + at);
+	bool sure = macFrom(CSR_MAC_ADDR0_STRAP + at, CSR_MAC_ADDR1_STRAP + at, m) && (!bz || m[0] || m[1] || m[2] || m[3]);
+	if (!sure)
+		sure = macFrom(CSR_MAC_ADDR0_OTP + at, CSR_MAC_ADDR1_OTP + at, m);
+	keepMac(m, sure);
+}
+
+/* an address out of two registers, bytes 3..0 in the first word. Only what is read twice in a row counts: one odd answer and
+ * the card would have another address than the interface, and nobody would hear from it until the next start */
+bool IwlBackend::macFrom(uint32_t r0, uint32_t r1, uint8_t *m)
+{
+	uint32_t a0 = rd(r0), a1 = rd(r1) & 0xffff;
+	bool same = false;
+	for (int i = 0; i < 10 && !same; i++) {
+		uint32_t b0 = rd(r0), b1 = rd(r1) & 0xffff;
+		same = a0 == b0 && a1 == b1;
+		a0 = b0;
+		a1 = b1;
 	}
-	permMac[0] = a0 >> 24; permMac[1] = a0 >> 16; permMac[2] = a0 >> 8; permMac[3] = a0; permMac[4] = a1 >> 8;
-	permMac[5] = a1;
+	m[0] = a0 >> 24; m[1] = a0 >> 16; m[2] = a0 >> 8; m[3] = a0; m[4] = a1 >> 8; m[5] = a1;
+	return same && macOk(m);
+}
+
+/* the address of the first good start stays: the interface was made with it */
+void IwlBackend::keepMac(const uint8_t *m, bool sure)
+{
+	if (!macRead) {
+		memcpy(permMac, m, 6);
+		macRead = sure;
+	} else if (memcmp(permMac, m, 6)) {
+		LOG("the card gives another address (%02x:%02x:%02x:%02x:%02x:%02x): the first one stays", m[0], m[1], m[2], m[3],
+		    m[4], m[5]);
+	}
 	memcpy(mac, userMacSet ? userMac : permMac, 6);
 }
 
@@ -2291,11 +2325,20 @@ int IwlBackend::start()
 		return kWiFiErrIO;
 	}
 	int r = fwInit();
+	/* the last commands of the set-up may be refused, but not because the firmware died under them */
+	if (!r && fwDead) {
+		LOG("the firmware died during its set-up");
+		r = kWiFiErrIO;
+	}
 	if (r) {
 		transStop();
 		return r;
 	}
 	up = true;
+	/* if it died just now, the control thread may have had the news while nothing was up, and thrown it away */
+	__sync_synchronize();
+	if (fwDead)
+		post(EV_FW_ERROR);
 	return kWiFiOK;
 }
 
