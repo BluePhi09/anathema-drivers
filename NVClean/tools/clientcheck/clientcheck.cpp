@@ -157,8 +157,10 @@ void IOLockLock(IOLock *l) { if (pthread_mutex_lock(&l->m)) { fail("a lock taken
 void IOLockUnlock(IOLock *l) { leaving(l); CHECK(!pthread_mutex_unlock(&l->m)); held--; }
 void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
 int IOLockSleep(IOLock *l, void *, int) { CHECK(held == 1); leaving(l); pthread_cond_wait(&l->c, &l->m); taken(l); return THREAD_AWAKENED; }
-int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int)
+static std::atomic<pthread_t> signalled{};       // this thread has a signal: a sleep that can be interrupted ends at once
+int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int how)
 {
+    if (how == THREAD_ABORTSAFE && signalled.load() == pthread_self()) return THREAD_INTERRUPTED;
     timespec t = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
     CHECK(held == 1);
     leaving(l);
@@ -1231,6 +1233,26 @@ static void cardIsGone(int rmKnows)
     CHECK(rc == (uint32_t)kIOReturnNoDevice);
     CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
 }
+// EXEC waits for room behind work that doesn't end: a signal alone changes nothing, but a program that is killed gets out
+static void killedInExec(int)
+{
+    uint32_t rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!chanNew(&raceCh));
+    model_hang = 1;
+    CHECK(!pthread_create(&th, nullptr, execMany, &rc));
+    usleep(700000);
+    CHECK(!rc);                                 // the ring is full by now
+    signalled = th;
+    usleep(300000);
+    CHECK(!rc);
+    if (!endsIn(th, 4)) { CHECK(!"EXEC can't be ended"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnAborted);
+    signalled = 0;
+    model_hang = 0;
+    CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
 // a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
 static void stuckDevice(int)
 {
@@ -2054,7 +2076,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
-        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 },
+        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 },
 #if LIMITS
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif

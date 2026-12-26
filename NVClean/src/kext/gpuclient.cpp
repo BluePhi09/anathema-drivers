@@ -1621,8 +1621,15 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the kernel's completion entry
         while (!rc && nvc_accel_chan_room(c->nv) < e->push_count + 2) {
-            if (nvc_accel_chan_error(c->nv) || closing || c->gone) rc = kIOReturnNoDevice;
-            else IOSleep(1);
+            if (nvc_accel_chan_error(c->nv) || closing || c->gone) { rc = kIOReturnNoDevice; break; }
+            IOLockUnlock(c->lock);
+            // A millisecond. A program that is killed gets out here. NVK doesn't ask again after EINTR, so a signal alone ends only a
+            // wait that is long beyond everything a ring that moves needs.
+            if (gsync_fence_wait(c->fence, UINT64_MAX, 1000000) == kIOReturnAborted && !gsync_fence_is_lost(c->fence)) {
+                if (mk_now_ns() - t1 > 2000000000ull) rc = kIOReturnAborted;
+                else IOSleep(1);
+            }
+            IOLockLock(c->lock);
         }
         if (!rc) {
             int err = nvc_accel_chan_push(c->nv, push, e->push_count, &seq);
