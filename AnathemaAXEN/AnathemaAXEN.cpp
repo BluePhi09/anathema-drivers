@@ -31,8 +31,12 @@
  *    on IOUSBHost's thread, not ours: the receive completion hands frames to the interface and re-arms itself, the
  *    transmit completion returns its buffer to a spinlocked free list and restarts the output queue, the interrupt
  *    completion only pokes our timer. Anything that needs a control request (link, PHY) runs on our work loop.
- *  - disable()/willTerminate() clear `enabled` first, then abort the pipes synchronously; completions check
- *    `enabled` and do not re-arm.
+ *  - disable()/willTerminate() clear `running` first, then abort the pipes synchronously; completions check
+ *    `running` and do not re-arm.
+ *  - Trouble: a request costs at most half a second, and the first one without an answer ends the series it belongs
+ *    to, so no call holds the gate for long. The timer clears halted pipes, sees a chip that lost its settings or
+ *    does not answer, and sets it up again, at growing intervals (shared/net_card.h). `enabled` says the interface is
+ *    up, `running` that the chip is.
  *
  * What differs from axen(4): several receive and transmit transfers in flight instead of one each; link changes
  * come from the interrupt endpoint (axen leaves it unused) as well as a one-second PHY poll; the PHY is driven by a
@@ -61,6 +65,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <net/kpi_interface.h>
 #include "axen_hw.h"
 #include "../shared/anx_off.h"
+#include "../shared/net_card.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaAXEN: " fmt "\n", ##__VA_ARGS__)
 
@@ -71,7 +76,9 @@ enum {
     kTxBufSize = 2048,
     kMaxFrame = 1518,       /* 1514 + a VLAN tag */
     kMaxPacked = 200,       /* axen's sanity limit on frames per transfer */
-    kCtrlTimeoutMs = 1000,
+    kCtrlTimeoutMs = 500,
+    kMaxEmpty = 1000,       /* transfers in a second without one good frame, before the next has to wait for the timer */
+    kMaxHalts = 5,          /* halts of a pipe without a good transfer in between, before the chip is set up again */
     kTxTimeoutMs = 5000,
 };
 
@@ -96,6 +103,8 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the adapter is gone: IOKit calls stop() only once nobody holds the interface open any more
         if (provider == intf && intfOpen) { intf->close(this); intfOpen = false; }
         return IOEthernetController::didTerminate(provider, options, defer);
@@ -124,6 +133,7 @@ private:
     IOUSBHostInterface *intf;
     IOUSBHostPipe *pipeIn, *pipeOut, *pipeIntr;
     uint16_t outMaxPacket;
+    uint8_t addrIn, addrOut, addrIntr;
     uint32_t chip;
     uint16_t bcdDevice;
     const char *model;
@@ -143,8 +153,6 @@ private:
     IOSimpleLock *txLock;
     volatile bool txStalled;
     volatile bool linkHint;     /* the interrupt endpoint's view of the link */
-    uint32_t rxErrors;          /* rate-limits the bulk-in error log, decays in tick() */
-    uint32_t ctrlErrors;        /* rate-limits the control-request error log */
     /* transfer counters, published as the "AXEN Counters" property once a second for ioreg */
     volatile uint32_t nRxArm, nRxDone, nRxFail, nTxDone, nTxFail, nIntrDone, nIntrFail;
     void publishCounters();
@@ -152,13 +160,30 @@ private:
     IOEthernetAddress macAddr;
     uint8_t mcastHash[8];
     uint16_t advertise, advertise1000;
-    volatile bool enabled;
+    bool enabled;               /* the interface is up */
+    volatile bool running;      /* the chip is set up and transfers go */
+    volatile bool gone, asleep; /* no request and no transfer any more */
+    uint32_t never;             /* stands in for net_card's status register: always "answers" */
+    AnaCard card;               /* when to try again */
+    uint32_t leftMs;            /* of this series of requests */
+    bool cut;                   /* the series is over: one was not answered */
+    bool said;                  /* the first failure of this trouble is in the log */
+    uint32_t deaf;              /* seconds in a row without an answer */
+    bool rxOdd;                 /* a second ago the receiver read as switched off */
+    volatile bool haltIn, haltOut, haltIntr, txStuck, linkAsk;
+    uint32_t haltsIn, haltsOut;
+    volatile uint32_t emptyRx, burstIntr;
+    uint64_t lastSecond;
     bool promisc, allMulti;
     bool linkUp;
     uint32_t linkSpeed;
     bool linkFull;
+    uint16_t srSeen;
 
     /* chip access (ported from axen_cmd and friends) */
+    void begin(uint32_t ms) { leftMs = ms; cut = gone || asleep; }
+    void nap(uint32_t ms);
+    IOReturn request(StandardUSB::DeviceRequest &req, void *buf);
     IOReturn cmd(uint16_t c, uint16_t index, uint16_t val, void *buf);
     uint8_t read1(uint8_t reg);
     void write1(uint8_t reg, uint8_t v);
@@ -172,13 +197,21 @@ private:
     void setMedium(uint32_t speed, bool full);
     void setupPhy();
     void checkLink();
+    bool up();
+    void halt();
+    void fault(const char *why);
+    void second();
+    bool clearHalts();
+    /* the one bit a chip that was reset has lost; the others may be the chip's to change */
+    static bool receiverOn(uint16_t v) { return v != 0xffff && (v & AX_RXCTL_START); }
+    bool unhalt(IOUSBHostPipe *pipe, uint8_t address);
 
     bool allocSlot(UsbSlot &s, size_t bytes, IOUSBHostCompletionAction action);
     void freeSlot(UsbSlot &s);
     void armRx(UsbSlot *s);
     void armIntr();
     void abortPipes();
-    void parseRx(const uint8_t *buf, uint32_t len);
+    bool parseRx(const uint8_t *buf, uint32_t len);
 
     static void rxDone(void *owner, void *param, IOReturn status, uint32_t bytes);
     static void txDone(void *owner, void *param, IOReturn status, uint32_t bytes);
@@ -191,6 +224,30 @@ OSDefineMetaClassAndStructors(AnathemaAXEN, IOEthernetController)
 
 /* ---- chip access */
 
+void AnathemaAXEN::nap(uint32_t ms) {
+    if (cut) return;
+    IOSleep(ms);
+    leftMs -= ms < leftMs ? ms : leftMs;
+}
+
+IOReturn AnathemaAXEN::request(StandardUSB::DeviceRequest &req, void *buf) {
+    if (gone || asleep || !leftMs) cut = true;
+    if (cut) return kIOReturnNotResponding;
+    uint32_t done = 0;
+    uint64_t t = mach_absolute_time(), ns;
+    IOReturn r = intf->deviceRequest(req, buf, done, leftMs < kCtrlTimeoutMs ? leftMs : kCtrlTimeoutMs);
+    absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+    uint32_t ms = (uint32_t)(ns / 1000000);
+    leftMs -= ms < leftMs ? ms : leftMs;
+    if (r == kIOReturnSuccess && done != req.wLength) r = kIOReturnUnderrun;
+    if (r == kIOReturnSuccess) return r;
+    /* "I do not know this one" costs nothing and says nothing about the next request. Anything else does. */
+    if (r != kUSBHostReturnPipeStalled && r != kIOReturnUnderrun) cut = true;
+    if (!said && !gone && !asleep) LOG("request 0x%02x index 0x%x value 0x%x failed: 0x%x", req.bRequest, req.wIndex, req.wValue, r);
+    said = true;
+    return r;
+}
+
 IOReturn AnathemaAXEN::cmd(uint16_t c, uint16_t index, uint16_t val, void *buf) {
     StandardUSB::DeviceRequest req;
     req.bmRequestType = (AX_CMD_OUT(c) ? kDeviceRequestDirectionOut : kDeviceRequestDirectionIn) |
@@ -199,11 +256,7 @@ IOReturn AnathemaAXEN::cmd(uint16_t c, uint16_t index, uint16_t val, void *buf) 
     req.wValue = val;
     req.wIndex = index;
     req.wLength = AX_CMD_LEN(c);
-    uint32_t done = 0;
-    IOReturn r = intf->deviceRequest(req, buf, done, kCtrlTimeoutMs);
-    if (r != kIOReturnSuccess && ctrlErrors++ < 20)
-        LOG("vendor request 0x%04x index 0x%x value 0x%x failed: 0x%x", c, index, val, r);
-    return r;
+    return request(req, buf);
 }
 
 uint8_t AnathemaAXEN::read1(uint8_t reg) {
@@ -244,10 +297,10 @@ bool AnathemaAXEN::chipInit() {
     /* power the PHY down and up */
     write2(AX_REG_PHYPWR, 0);
     write2(AX_REG_PHYPWR, AX_PHYPWR_PHY_RUN);
-    IOSleep(200);
+    nap(200);
 
     write1(AX_REG_CLOCK, AX_CLOCK_ACS | AX_CLOCK_BCS);
-    IOSleep(100);
+    nap(100);
     write1(AX_REG_MONITOR, AX_MONITOR_OFF);
 
     /* auto-detach, if the EEPROM allows it */
@@ -257,11 +310,11 @@ bool AnathemaAXEN::chipInit() {
     if (flags != 0xffff && !(flags & 0x0100)) {
         write1(AX_REG_CLOCK, 0);
         write1(AX_REG_CLOCK, AX_CLOCK_ULR);
-        IOSleep(100);
-        uint16_t ctl = read2(AX_REG_PHYPWR) | AX_PHYPWR_AUTODETACH;
+        nap(100);
+        const uint16_t ctl = AX_PHYPWR_PHY_RUN | AX_PHYPWR_AUTODETACH;     /* what was written above, not read back */
         write2(AX_REG_PHYPWR, ctl);
-        IOSleep(200);
-        LOG("auto detach enabled (0x%04x)", ctl);
+        nap(200);
+        if (!card.pause) LOG("auto detach enabled (0x%04x)", ctl);
     }
 
     /* bulk-in aggregation: control, timer, buffer size, inter-frame gap, per USB speed */
@@ -272,7 +325,8 @@ bool AnathemaAXEN::chipInit() {
     case AX_UPLINK_HS: q[0] = 0x07; q[1] = 0x02; q[2] = 0xa0; q[3] = 16 - 1; q[4] = 0xff; break;
     case AX_UPLINK_SS: q[0] = 0x07; q[1] = 0x4f; q[2] = 0x00; q[3] = 24 - 1; q[4] = 0xff; break;
     default:
-        LOG("unknown USB uplink 0x%02x", uplink);
+        if (!cut && !said) LOG("unknown USB uplink 0x%02x", uplink);
+        said = true;
         return false;
     }
     rxBufSize = (q[3] + 1) * 1024;
@@ -295,16 +349,17 @@ bool AnathemaAXEN::chipInit() {
 
     write2(AX_REG_MEDIUM, AX_MEDIUM_GIGA | AX_MEDIUM_FDX | AX_MEDIUM_ONE | AX_MEDIUM_RXFLOW | AX_MEDIUM_TXFLOW |
            AX_MEDIUM_RX_EN);
-    IOSleep(100);
+    nap(100);
     (void)read2(AX_REG_MEDIUM);
 
     /* axen's PHY fix-up: page 5, register 12 cleared, register 1 bit 7 set, back to page 0 */
     miiWrite(MII_PAGE_SELECT, 0x0005);
     miiWrite(0x0c, 0x0000);
-    miiWrite(MII_BMSR, miiRead(MII_BMSR) | 0x0080);
+    uint16_t fix = miiRead(MII_BMSR);
+    if (!cut && fix != 0xffff) miiWrite(MII_BMSR, fix | 0x0080);
     miiWrite(MII_PAGE_SELECT, 0x0000);
 
-    return true;
+    return !cut;
 }
 
 /* big-endian CRC-32 of a MAC address, as the multicast hash wants it */
@@ -321,9 +376,9 @@ static uint32_t crc32Be(const uint8_t *p, int len) {
 
 /* axen_iff: broadcast always, multicast always (axen keeps ALLMULTI on and programs the hash besides) */
 void AnathemaAXEN::setRxFilter() {
-    uint16_t rxmode = read2(AX_REG_RX_CTL);
-    rxmode &= ~(AX_RXCTL_ALLMULTI | AX_RXCTL_PHYS_MCAST | AX_RXCTL_PROMISC);
-    rxmode |= AX_RXCTL_BCAST | AX_RXCTL_ALLMULTI | AX_RXCTL_PHYS_MCAST;
+    /* all of it from here, nothing read back: one odd answer must not switch the receiver off */
+    uint16_t rxmode = AX_RXCTL_IP_ALIGN | AX_RXCTL_DROP_CRCERR | AX_RXCTL_BCAST_AUTO | AX_RXCTL_START |
+                      AX_RXCTL_BCAST | AX_RXCTL_ALLMULTI | AX_RXCTL_PHYS_MCAST;
     if (promisc) rxmode |= AX_RXCTL_PROMISC;
     uint8_t hash[8];
     if (promisc || allMulti) memset(hash, 0xff, sizeof(hash));
@@ -350,8 +405,16 @@ void AnathemaAXEN::setupPhy() {
 
 void AnathemaAXEN::checkLink() {
     (void)miiRead(MII_BMSR);    /* link status is latched low: the second read is current */
-    uint16_t bmsr = miiRead(MII_BMSR);
-    uint16_t sr = miiRead(MII_PHYSR);
+    uint16_t bmsr = miiRead(MII_BMSR), sr = miiRead(MII_PHYSR);
+    bool same = linkUp && (bmsr & BMSR_LINK) && sr == srSeen;
+    for (int i = 0; !same; i++) {       /* one odd answer is no news: a change counts once it reads the same twice */
+        uint16_t b = miiRead(MII_BMSR), p = miiRead(MII_PHYSR);
+        same = b == bmsr && p == sr;
+        bmsr = b;
+        sr = p;
+        if (cut || (i == 5 && !same)) return;
+    }
+    if (cut || bmsr == 0xffff) return;      /* no PHY says that */
     bool up = (bmsr & BMSR_LINK) && (sr & PHYSR_LINK);
     uint32_t speed = (sr & PHYSR_SPEED_MASK) == PHYSR_SPEED_1000 ? 1000 :
                      (sr & PHYSR_SPEED_MASK) == PHYSR_SPEED_100 ? 100 : 10;
@@ -361,6 +424,7 @@ void AnathemaAXEN::checkLink() {
     linkUp = up;
     linkSpeed = speed;
     linkFull = full;
+    srSeen = sr;
 
     if (!up) {
         setLinkStatus(kIONetworkLinkValid);
@@ -397,18 +461,22 @@ void AnathemaAXEN::freeSlot(UsbSlot &s) {
 
 void AnathemaAXEN::armRx(UsbSlot *s) {
     /* the completion and the tick both re-arm: only one of them may own the buffer */
-    if (!enabled || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return;
+    if (!running || gone || haltIn || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return;
     nRxArm++;
     IOReturn r = pipeIn->io(s->md, rxBufSize, &s->done, 0);
     if (r != kIOReturnSuccess) {
-        __sync_lock_release(&s->armed);    /* the tick tries again */
-        if (rxErrors++ < 20) LOG("bulk-in io failed: 0x%x", r);
+        nRxFail++;
+        if (r != kIOReturnNoMemory && r != kIOReturnAborted) haltIn = true;     /* the tick clears it and tries again */
+        __sync_lock_release(&s->armed);
     }
 }
 
 void AnathemaAXEN::armIntr() {
-    if (!enabled || !pipeIntr || !__sync_bool_compare_and_swap(&intr.armed, 0, 1)) return;
-    if (pipeIntr->io(intr.md, 16, &intr.done, 0) != kIOReturnSuccess) __sync_lock_release(&intr.armed);
+    if (!running || gone || haltIntr || !pipeIntr || !__sync_bool_compare_and_swap(&intr.armed, 0, 1)) return;
+    IOReturn r = pipeIntr->io(intr.md, 16, &intr.done, 0);
+    if (r == kIOReturnSuccess) return;
+    if (r != kIOReturnNoMemory && r != kIOReturnAborted) haltIntr = true;
+    __sync_lock_release(&intr.armed);
 }
 
 void AnathemaAXEN::abortPipes() {
@@ -418,8 +486,8 @@ void AnathemaAXEN::abortPipes() {
     if (pipeOut) pipeOut->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
 }
 
-/* axen_rxeof's walk over one aggregated transfer, with every offset checked against the transfer */
-void AnathemaAXEN::parseRx(const uint8_t *buf, uint32_t len) {
+/* false: not one good frame. axen_rxeof's walk over one aggregated transfer, with every offset checked against the transfer */
+bool AnathemaAXEN::parseRx(const uint8_t *buf, uint32_t len) {
     uint32_t packets = 0, bytes = 0, errors = 0;
     if (len < 4) { errors++; goto out; }
     {
@@ -478,21 +546,24 @@ out:
     }
     /* IONetworkingFamily on 27 no longer feeds the BSD counters (netstat) itself */
     if (packets || errors) ifnet_stat_increment_in(netif->getIfnet(), packets, bytes, errors);
+    return packets != 0;
 }
 
 void AnathemaAXEN::rxDone(void *owner, void *param, IOReturn status, uint32_t bytes) {
     AnathemaAXEN *me = (AnathemaAXEN *)owner;
     UsbSlot *s = (UsbSlot *)param;
     if (status == kIOReturnSuccess) me->nRxDone++; else me->nRxFail++;
-    if (status == kIOReturnSuccess && me->enabled) me->parseRx(s->va, bytes);
+    if (status == kIOReturnSuccess && me->running) me->emptyRx = me->parseRx(s->va, bytes) ? 0 : me->emptyRx + 1;
+    else if (status != kIOReturnSuccess && status != kIOReturnAborted) me->haltIn = true;  /* an endpoint halts at any error */
     __sync_lock_release(&s->armed);    /* the buffer is ours again only after parsing */
-    if (!me->enabled) return;
+    if (!me->running) return;
     if (status == kIOReturnSuccess) {
-        me->armRx(s);
+        me->haltsIn = 0;
+        /* a device that sends nothing useful as fast as it can may not have a processor for itself */
+        if (me->emptyRx < kMaxEmpty) me->armRx(s);
     } else if (status != kIOReturnAborted) {
-        /* leave it to the tick, so a dead device cannot spin us */
-        if (me->rxErrors++ < 20) LOG("bulk-in error 0x%x", status);
         if (me->stats) me->stats->inputErrors++;
+        if (!me->haltsIn) me->timer->setTimeoutMS(20);  /* the first one is cleared at once, the next ones by the tick */
     }
 }
 
@@ -500,41 +571,154 @@ void AnathemaAXEN::txDone(void *owner, void *param, IOReturn status, uint32_t) {
     AnathemaAXEN *me = (AnathemaAXEN *)owner;
     UsbSlot *s = (UsbSlot *)param;
     if (status == kIOReturnSuccess) me->nTxDone++; else me->nTxFail++;
-    if (status != kIOReturnSuccess && status != kIOReturnAborted && me->stats) me->stats->outputErrors++;
+    if (status == kIOReturnSuccess) {
+        me->haltsOut = 0;
+    } else if (status != kIOReturnAborted) {
+        if (me->stats) me->stats->outputErrors++;
+        if (status == kIOReturnTimeout) me->txStuck = true;     /* five seconds for one frame */
+        me->haltOut = true;
+        if (me->running && !me->haltsOut) me->timer->setTimeoutMS(20);
+    }
     IOSimpleLockLock(me->txLock);
     s->next = me->txFree;
     me->txFree = s;
     bool kick = me->txStalled;
     me->txStalled = false;
     IOSimpleLockUnlock(me->txLock);
-    if (kick && me->enabled) me->queue->service(IOBasicOutputQueue::kServiceAsync);
+    if (kick && me->running) me->queue->service(IOBasicOutputQueue::kServiceAsync);
 }
 
 void AnathemaAXEN::intrDone(void *owner, void *, IOReturn status, uint32_t bytes) {
     AnathemaAXEN *me = (AnathemaAXEN *)owner;
-    __sync_lock_release(&me->intr.armed);
+    bool link = (OSReadLittleInt32(me->intr.va, 0) & AX_INTR_LINK) != 0;
+    __sync_lock_release(&me->intr.armed);   /* from here on the tick may arm it: the buffer is not ours any more */
     if (status == kIOReturnSuccess) me->nIntrDone++; else me->nIntrFail++;
-    if (!me->enabled) return;
+    if (status != kIOReturnSuccess && status != kIOReturnAborted) me->haltIntr = true;
+    if (!me->running) return;
     if (status == kIOReturnSuccess) {
         if (bytes >= 8) {
-            bool link = (OSReadLittleInt32(me->intr.va, 0) & AX_INTR_LINK) != 0;
             if (link != me->linkHint) {
                 me->linkHint = link;
-                me->timer->setTimeoutMS(1);     /* checkLink needs control requests: our work loop */
+                me->linkAsk = true;
+                me->timer->setTimeoutMS(20);    /* checkLink needs control requests: our work loop */
             }
         }
-        me->armIntr();
+        if (++me->burstIntr < 200) me->armIntr();   /* else the tick does */
     }
 }
 
-/* runs on our work loop: once a second, and right away when the interrupt endpoint reports a change */
-void AnathemaAXEN::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
-    checkLink();
+/* ---- trouble: everything here runs on our work loop */
+
+/* a halted pipe: the chip's end with a request of ours (the kernel's own waits five seconds), then the controller's */
+bool AnathemaAXEN::unhalt(IOUSBHostPipe *pipe, uint8_t address) {
+    StandardUSB::DeviceRequest req;
+    req.bmRequestType = kDeviceRequestDirectionOut | kDeviceRequestTypeStandard | kDeviceRequestRecipientEndpoint;
+    req.bRequest = kDeviceRequestClearFeature;
+    req.wValue = 0;     /* ENDPOINT_HALT */
+    req.wIndex = address;
+    req.wLength = 0;
+    pipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
+    return request(req, NULL) == kIOReturnSuccess && pipe->clearStall(false) == kIOReturnSuccess;
+}
+
+/* false: this does not help any more */
+bool AnathemaAXEN::clearHalts() {
+    if (txStuck) return false;
+    if (haltIn) {
+        if (haltsIn++ >= kMaxHalts) return false;
+        if (unhalt(pipeIn, addrIn)) haltIn = false;
+    }
+    if (haltOut) {
+        if (haltsOut++ >= kMaxHalts) return false;
+        if (unhalt(pipeOut, addrOut)) haltOut = false;
+    }
+    if (haltIntr && pipeIntr && unhalt(pipeIntr, addrIntr)) haltIntr = false;
+    return true;
+}
+
+/* axen_init, about 0.8 s. false: the chip is not usable, or does not answer */
+bool AnathemaAXEN::up() {
+    uint8_t mac[8];
+    begin(2000);
+    if (cmd(AX_CMD_READ6, 6, AX_REG_NODE_ID, mac) != kIOReturnSuccess) return false;   /* is anybody there? */
+    if (!chipInit()) return false;
+    write1(AX_REG_UNK28, 0x01);
+    if (haltIn && unhalt(pipeIn, addrIn)) haltIn = false;
+    if (haltOut && unhalt(pipeOut, addrOut)) haltOut = false;
+    if (haltIntr && pipeIntr && unhalt(pipeIntr, addrIntr)) haltIntr = false;
+    setRxFilter();
+    if (cut || haltIn || haltOut || !receiverOn(read2(AX_REG_RX_CTL)) || cut) return false;
+    rxOdd = false;
+    deaf = haltsIn = haltsOut = emptyRx = burstIntr = 0;
+    txStuck = linkHint = false;
+    running = true;
     for (UsbSlot &s : rx) armRx(&s);
     armIntr();
-    if (rxErrors) rxErrors--;
-    publishCounters();
+    setupPhy();
+    return true;
+}
+
+void AnathemaAXEN::halt() {
+    running = false;
+    abortPipes();       /* every transmit buffer is back after this */
+    txStalled = false;
+    if (linkUp) LOG("link down");
+    linkUp = false;
+    setLinkStatus(kIONetworkLinkValid);
+    if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);   /* outputPacket drops what waits */
+}
+
+void AnathemaAXEN::fault(const char *why) {
+    if (!card.pause) LOG("%s: chip set up again", why);
+    said = true;
+    bool now = anaTrouble(&card);
+    halt();
+    if (now) up();      /* if it fails, second() tries again */
+}
+
+void AnathemaAXEN::second() {
+    if (!running) {
+        if (anaAgain(&card) && !up() && anaFailed(&card)) LOG("the chip cannot be set up, trying again now and then");
+        return;
+    }
+    anaFine(&card);
+    if (!card.pause) said = false;
+    begin(700);
+    checkLink();
+    uint16_t rx = read2(AX_REG_RX_CTL);
+    if (cut) {
+        if (++deaf >= 3) fault("the chip does not answer");
+        return;
+    }
+    deaf = 0;
+    bool odd = !receiverOn(rx);
+    if (odd && rxOdd) { fault("the chip lost its settings"); return; }
+    rxOdd = odd;
+}
+
+/* once a second, and right away when a pipe halts or the interrupt endpoint reports a change */
+void AnathemaAXEN::tick(IOTimerEventSource *src) {
+    if (!enabled || gone || asleep) return;
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - lastSecond, &ns);
+    bool full = ns >= 900000000ull;
+    if (running && (haltIn || haltOut || haltIntr || txStuck)) {
+        begin(700);
+        if (!clearHalts()) fault(txStuck ? "sending stands still" : "transfers fail");
+    }
+    if (full) {
+        lastSecond = mach_absolute_time();
+        linkAsk = false;
+        emptyRx = burstIntr = 0;
+        second();
+        publishCounters();
+    } else if (linkAsk) {
+        linkAsk = false;
+        begin(500);
+        if (running) checkLink();
+    }
+    for (UsbSlot &s : rx) armRx(&s);
+    armIntr();
     src->setTimeoutMS(1000);
 }
 
@@ -556,7 +740,7 @@ void AnathemaAXEN::publishCounters() {
 /* called by the gated output queue, so on our work loop */
 UInt32 AnathemaAXEN::outputPacket(mbuf_t m, void *) {
     size_t len = mbuf_pkthdr_len(m);
-    if (!enabled || !linkUp || len < 14 || len > kMaxFrame) {
+    if (!running || !linkUp || len < 14 || len > kMaxFrame) {
         freePacket(m);
         if (stats) stats->outputErrors++;
         return kIOReturnOutputDropped;
@@ -595,6 +779,10 @@ UInt32 AnathemaAXEN::outputPacket(mbuf_t m, void *) {
         txFree = s;
         IOSimpleLockUnlock(txLock);
         if (stats) stats->outputErrors++;
+        if (r != kIOReturnNoMemory && r != kIOReturnAborted && !haltOut) {
+            haltOut = true;
+            if (!haltsOut) timer->setTimeoutMS(20);
+        }
         return kIOReturnOutputDropped;
     }
     if (stats) stats->outputPackets++;
@@ -627,6 +815,7 @@ bool AnathemaAXEN::start(IOService *provider) {
     advertise = ANAR_10 | ANAR_10_FD | ANAR_TX | ANAR_TX_FD;
     advertise1000 = (chip & kAX772D) ? 0 : GTCR_ADV_1000TFDX;
     allMulti = true;
+    card.alive = &never;
 
     txLock = IOSimpleLockAlloc();
     if (!txLock) return false;
@@ -638,7 +827,6 @@ bool AnathemaAXEN::start(IOService *provider) {
         const StandardUSB::ConfigurationDescriptor *cd = intf->getConfigurationDescriptor();
         const StandardUSB::InterfaceDescriptor *id = intf->getInterfaceDescriptor();
         const StandardUSB::EndpointDescriptor *ed = NULL;
-        uint8_t addrIn = 0, addrOut = 0, addrIntr = 0;
         while (cd && id && (ed = StandardUSB::getNextEndpointDescriptor(cd, id, (const StandardUSB::Descriptor *)ed))) {
             uint8_t type = ed->bmAttributes & 3, in = ed->bEndpointAddress & 0x80;
             if (type == 2 && in) addrIn = ed->bEndpointAddress;
@@ -662,8 +850,20 @@ bool AnathemaAXEN::start(IOService *provider) {
     if (!allocSlot(intr, 64, intrDone)) goto fail;
 
     /* the station address the chip loaded from its EEPROM or eFuse */
-    if (cmd(AX_CMD_READ6, 6, AX_REG_NODE_ID, macAddr.bytes) != kIOReturnSuccess) { LOG("cannot read the MAC address"); goto fail; }
-    if (!chipInit()) goto fail;
+    for (int i = 0;; i++) {
+        uint8_t mac[8] = {};
+        begin(600);
+        bool ok = cmd(AX_CMD_READ6, 6, AX_REG_NODE_ID, mac) == kIOReturnSuccess;
+        if (ok && !(mac[0] & 1) && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) { memcpy(macAddr.bytes, mac, 6); break; }
+        if (i == 2) { LOG("cannot read the MAC address"); goto fail; }
+        IOSleep(100);
+    }
+    {
+        /* the rest of axen_attach's chip init waits for enable(), which does all of it */
+        uint8_t uplink = read1(AX_REG_UPLINK);
+        rxBufSize = uplink == AX_UPLINK_SS ? 24 * 1024 : uplink == AX_UPLINK_HS ? 16 * 1024 : 8 * 1024;
+        said = false;
+    }
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaAXEN::tick));
@@ -710,25 +910,61 @@ fail:
 
 bool AnathemaAXEN::willTerminate(IOService *provider, IOOptionBits options) {
     /* the device is going away: stop issuing transfers before stop() runs */
-    enabled = false;
+    gone = true;
+    running = false;
     abortPipes();
     return super::willTerminate(provider, options);
 }
 
 void AnathemaAXEN::stop(IOService *provider) {
+    /* first no transfer and no timer any more, then the interface they hand frames to */
+    gone = true;
+    if (enabled)
+        workLoop->runAction([](OSObject *o, void *, void *, void *, void *) { return ((AnathemaAXEN *)o)->disable(NULL); }, this);
+    running = false;
+    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); }
+    abortPipes();
     if (netif) {
         detachInterface(netif, true);
         netif->release();
         netif = NULL;
     }
-    enabled = false;
-    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
-    abortPipes();
+    OSSafeReleaseNULL(timer);
     OSSafeReleaseNULL(pipeIn);
     OSSafeReleaseNULL(pipeOut);
     OSSafeReleaseNULL(pipeIntr);
     if (intf && intfOpen) { intf->close(this); intfOpen = false; }
     super::stop(provider);
+}
+
+IOReturn AnathemaAXEN::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+/* The port may lose its power over the sleep. If macOS then takes the device for a new one, all of this starts over;
+ * if not, the chip has forgotten its settings: the timer sets it up again. */
+IOReturn AnathemaAXEN::setPowerState(unsigned long state, IOService *) {
+    bool was = asleep;
+    asleep = state == 0;        /* ends a series of requests that holds the gate right now */
+    if (was == asleep || !workLoop) return IOPMAckImplied;
+    workLoop->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+        AnathemaAXEN *me = (AnathemaAXEN *)o;
+        if (me->asleep) {
+            if (me->enabled) LOG("going to sleep with the interface still enabled");
+            me->halt();
+        } else if (me->enabled && !me->gone) {
+            bzero(&me->card, sizeof(me->card));
+            me->card.alive = &me->never;
+            me->said = false;
+            me->timer->setTimeoutMS(100);
+        }
+        return kIOReturnSuccess;
+    }, this);
+    return IOPMAckImplied;
 }
 
 void AnathemaAXEN::free() {
@@ -749,25 +985,18 @@ bool AnathemaAXEN::configureInterface(IONetworkInterface *interface) {
     return true;
 }
 
-/* axen_init */
 IOReturn AnathemaAXEN::enable(IONetworkInterface *) {
     if (enabled) return kIOReturnSuccess;
-    if (!chipInit()) return kIOReturnIOError;
-    write1(AX_REG_UNK28, 0x01);
-    setRxFilter();
-    write2(AX_REG_RX_CTL, read2(AX_REG_RX_CTL) | AX_RXCTL_START);
-
-    linkUp = false;
-    linkHint = false;
-    rxErrors = 0;
+    if (gone) return kIOReturnNoDevice;
     enabled = true;
-    for (UsbSlot &s : rx) armRx(&s);
-    armIntr();
-    setupPhy();
+    linkUp = false;
     queue->setCapacity(1024);
     queue->start();
-    timer->setTimeoutMS(1000);
     setLinkStatus(kIONetworkLinkValid);
+    /* a chip that does not answer now may do so later: the interface is up either way */
+    if (!asleep && !up() && anaFailed(&card)) LOG("the chip cannot be set up, trying again now and then");
+    lastSecond = mach_absolute_time();
+    timer->setTimeoutMS(1000);
     return kIOReturnSuccess;
 }
 
@@ -779,12 +1008,13 @@ IOReturn AnathemaAXEN::disable(IONetworkInterface *) {
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
-    abortPipes();
-    write2(AX_REG_MEDIUM, read2(AX_REG_MEDIUM) & ~AX_MEDIUM_RX_EN);
-    write2(AX_REG_RX_CTL, AX_RXCTL_STOP);
-    linkUp = false;
-    txStalled = false;
-    setLinkStatus(kIONetworkLinkValid);
+    bool was = running;
+    halt();
+    begin(600);
+    if (was) {
+        write2(AX_REG_MEDIUM, AX_MEDIUM_ONE);
+        write2(AX_REG_RX_CTL, AX_RXCTL_STOP);
+    }
     return kIOReturnSuccess;
 }
 
@@ -795,19 +1025,22 @@ IOReturn AnathemaAXEN::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaAXEN::setHardwareAddress(const IOEthernetAddress *addr) {
     macAddr = *addr;
-    cmd(AX_CMD_WRITE6, 6, AX_REG_NODE_ID, macAddr.bytes);
+    begin(500);
+    if (running) cmd(AX_CMD_WRITE6, 6, AX_REG_NODE_ID, macAddr.bytes);    /* else up() writes it */
     return kIOReturnSuccess;
 }
 
 IOReturn AnathemaAXEN::setPromiscuousMode(bool active) {
     promisc = active;
-    setRxFilter();
+    begin(500);
+    if (running) setRxFilter();
     return kIOReturnSuccess;
 }
 
 IOReturn AnathemaAXEN::setMulticastMode(bool active) {
     allMulti = active;
-    setRxFilter();
+    begin(500);
+    if (running) setRxFilter();
     return kIOReturnSuccess;
 }
 
@@ -817,7 +1050,8 @@ IOReturn AnathemaAXEN::setMulticastList(IOEthernetAddress *addrs, UInt32 count) 
         uint32_t h = crc32Be(addrs[i].bytes, 6) >> 26;
         mcastHash[h / 8] |= 1 << (h % 8);
     }
-    setRxFilter();
+    begin(500);
+    if (running) setRxFilter();
     return kIOReturnSuccess;
 }
 
@@ -839,7 +1073,8 @@ IOReturn AnathemaAXEN::selectMedium(const IONetworkMedium *medium) {
         advertise1000 = medium == medium1000 ? GTCR_ADV_1000TFDX : 0;
     }
     setSelectedMedium(medium);
-    if (enabled) setupPhy();
+    begin(500);
+    if (running) setupPhy();
     return kIOReturnSuccess;
 }
 
