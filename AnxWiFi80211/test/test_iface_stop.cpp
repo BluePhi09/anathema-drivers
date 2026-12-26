@@ -1,4 +1,5 @@
-/* host test, built by test_iface_stop.sh, which takes the two functions under test out of the driver's sources.
+/* host test, built by test_iface_stop.sh, which takes the two functions under test out of the driver's sources. AnathemaWiFi's
+ * test_sleep_start.cpp takes this file in with FRONT_BACKEND set, to have the same front end over the real Realtek backend.
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <type_traits>
@@ -6,6 +7,7 @@
 static int bad, baseStops, detached, letGo;
 #define CHECK(c) do { if (!(c)) { printf("interface stop: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
 #define ALOG(...) ((void)0)
+#undef OSSafeReleaseNULL
 #define OSSafeReleaseNULL(p) ((p) = nullptr)
 
 typedef void *thread_call_t;
@@ -30,7 +32,9 @@ struct AnxStaInterface : Family {
 	void stop(IOService *provider);
 	void detach(IOService *) { detached++; }
 };
+#ifndef FRONT_BACKEND
 struct Backend { void disconnect(int) {} void powerOff() {} };
+#endif
 struct Controller : IOService { void stop(IOService *) {} };
 struct AnxWiFiController : Controller {
 	typedef Controller super;
@@ -59,6 +63,7 @@ static void run(bool iokitFirst, bool iokitAfter)
 	CHECK(baseStops == 1); CHECK(letGo == 1); CHECK(detached == 0); CHECK(c.loop.queues == 0); CHECK(!c.iface);
 }
 
+#ifndef FRONT_BACKEND
 int main()
 {
 	run(false, false); run(true, false); run(false, true);
@@ -70,3 +75,4 @@ int main()
 	printf("interface stop: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;
 }
+#endif

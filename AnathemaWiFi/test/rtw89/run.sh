@@ -24,6 +24,7 @@ nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,c
 ASAN_OPTIONS=detect_leaks=0 "$O/test_bounds"
 # the backend on top of it, while keys change and the link ends (ASan with real threads and no leaks looked for, as above)
 sh test/host/forward.sh "$O/inc"
+bash ../AnxWiFi80211/test/test_iface_stop.sh "$O"
 nice -n 39 clang $F -c test/rtw89/sending_card.c -o "$O/sending_card.o"
 nice -n 39 clang -g -O1 -w -fsanitize=address,undefined -c src/iwl/bss_params.c -o "$O/bss_params.o"
 nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${SENDING_FLAGS:-} -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sending.cpp -o "$O/test_sending.o"
@@ -31,7 +32,7 @@ nice -n 39 clang++ -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps
 ASAN_OPTIONS=detect_leaks=0 "$O/test_sending"
 # and the machine going to sleep while the card starts
 nice -n 39 clang $F -c test/rtw89/sleeping_card.c -o "$O/sleeping_card.o"
-nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sleep_start.cpp -o "$O/test_sleep_start.o"
+nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$O" -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sleep_start.cpp -o "$O/test_sleep_start.o"
 nice -n 39 clang++ -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,rtw89_watch,os_host,sleeping_card,bss_params,test_sleep_start}.o -lpthread -o "$O/test_sleep_start"
 ASAN_OPTIONS=detect_leaks=0 "$O/test_sleep_start"
 [ -z "${RTW89_FW:-}" ] || O=$O bash test/rtw89/mutants_lost.sh

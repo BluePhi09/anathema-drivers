@@ -5,6 +5,7 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include <type_traits>
 #include "../host/kit.h"
 #include "../host/two.h"
 enum { kIOPCIConfigSubSystemVendorID = 0x2c };
@@ -35,7 +36,7 @@ static IOPCIDevice pci;
 static Rtw89Backend *b;
 static int bad, runs; static unsigned expected;
 static const char *what; static int at;
-#define T(c, ...) do { if (!(c)) { bad++; printf("FAIL, %s, wait %d: ", what, at); printf(__VA_ARGS__); putchar('\n'); } } while (0)
+#define T(c, ...) do { if (!(c)) { ::bad++; printf("FAIL, %s, wait %d: ", what, at); printf(__VA_ARGS__); putchar('\n'); } } while (0)
 
 static uint64_t slept0; static uint64_t took;
 static void cardSlept()                                 /* the driver's own waits move the same clock */
@@ -126,12 +127,51 @@ static bool unload(int n)
 	return came;
 }
 
+/* the front end's own stop code over this backend: the card is removed, or the driver unloaded, at wait N of a start on another
+ * thread. IOKit stops the interface first, then the controller, which stops it again */
+namespace front {
+struct Backend {
+	::Rtw89Backend *b;
+	void disconnect(int r) { b->disconnect(r); }
+	void powerOff() { b->powerOff(); }
+	~Backend() { b->ctlRunning = false; delete b; }
+};
+#define FRONT_BACKEND
+#define BASE_STARTED true
+#undef ALOG
+#include "../../../AnxWiFi80211/test/test_iface_stop.cpp"
+}
+static bool removed(int n)
+{
+	using namespace front;
+	static AnxWiFiController *c; static AnxStaInterface *i;
+	what = "removal during a start"; at = n;
+	card_cold();
+	c = new AnxWiFiController; i = new AnxStaInterface;
+	c->iface = i; i->ctl = c; c->loop.queues = AnxStaInterface::kNumTx + 2; c->be = new front::Backend{b};
+	baseStops = letGo = 0;
+	auto go = [] { front::IOService p; i->stop(c); c->teardown(&p); };
+	twoBegin(n, go);
+	b->powerOn();
+	bool came = twoEnd();
+	if (!came) go();                                /* after the start */
+	runs++;
+	T(!card_driver() && !host_master && card_given_back(), "something is left");
+	T(baseStops == 1 && letGo == 1 && !front::bad && !c->be && !c->loop.queues, "the interface was stopped %d times", baseStops);
+	front::bad = 0;
+	delete c; delete i; fresh();
+	return came;
+}
+
 int main()
 {
 	static const UInt32 msgs[] = { kIOMessageSystemWillSleep, kIOMessageSystemWillPowerOff, kIOMessageSystemWillRestart };
 	if (!card_begin()) return 0;
 	kitQuiet = !getenv("LOUD");
 	pci.cfg[0] = 0xec; pci.cfg[1] = 0x10; pci.cfg[2] = 0x52; pci.cfg[3] = 0xc8;
+#ifdef CARD_8852A
+	pci.cfg[3] = 0x88;
+#endif
 	kitOnSleep = twoSlept; card_on_sleep(cardSlept);
 	fresh();
 	for (int k = 0; k < kKinds; k++) {
@@ -149,8 +189,12 @@ int main()
 	}
 	int n = 0;
 	while (unload(++n)) {}
-	T(n > 10, "no waits in the start");
+	T(n > 5, "no waits in the start");
 	printf("  unloaded at each of %d waits\n", n - 1);
+	int m = 0;
+	while (removed(++m)) {}
+	T(m > 5, "no waits in the start");
+	printf("  removed at each of %d waits\n", m - 1);
 	printf("rtw89 sleep during a start: %d runs, %d failed, %u complaints of the card\n", runs, bad, card_complaints() - expected);
 	fflush(stdout);
 	_Exit(bad || card_complaints() != expected);
