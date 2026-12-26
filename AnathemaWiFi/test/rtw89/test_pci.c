@@ -797,6 +797,25 @@ static void test_ap_silent(void)
 	printf("  an access point without power: the firmware's report passed on %u of 2 times\n", lost);
 }
 
+/* a block ack session is asked for with frames on their way: not before they are out, else the access point drops them */
+static u32 requests(u32 from) { u32 k = 0; for (; from != nsent; from++) k += sent[from % 2048].d[0] == 0xd0 && sent[from % 2048].d[24] == 3 && !sent[from % 2048].d[25]; return k; }
+static void test_session(void)
+{
+	u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u32 from = nsent, early;
+	hold = true;
+	rtw_os_lock(); S.sta->deflink.ht_cap.ht_supported = true;	/* (it was joined without, so the driver doesn't ask any more) */
+	clear_bit(RTW89_TXQ_F_BLOCK_BA, &((struct rtw89_txq *)S.sta->txq[0]->drv_priv)->flags); rtw_os_unlock();
+	for (int i = 0; i < 20; i++) rtw_sta_tx(eth, 60);
+	for (int i = 0; i < 20000 && !S.tx_ba[0].late && !requests(from); i++) usleep(100);
+	early = requests(from);
+	OK(!early && S.tx_ba[0].state == BA_NONE && S.tx_ba[0].late);
+	rtw_os_lock(); hold = false; card_release(); rtw_os_delay_us(6000000); rtw_os_unlock();
+	for (int i = 0; i < 20000 && !requests(from); i++) { if (i % 20 == 0) rtw_sta_tx(eth, 60); usleep(100); }
+	OK(requests(from) == early + 1);
+	printf("  a block ack session: %u requests with frames on their way, %u after them\n", early, requests(from) - early);
+}
+
 static void finish_scan(void)
 {
 	for (int p = 0; p < 2; p++) {
@@ -877,7 +896,7 @@ int main(void)
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
 			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
-			test_transmit(); test_scan_joined(); test_receive(); test_rekey(); test_ap_silent();
+			test_transmit(); test_scan_joined(); test_receive(); test_rekey(); test_ap_silent(); test_session();
 			/* and out of the middle of it all */
 			hold = true;
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };

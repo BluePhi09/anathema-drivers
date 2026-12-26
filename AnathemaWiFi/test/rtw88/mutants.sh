@@ -36,5 +36,10 @@ T=src/rtw89/rtw89_sta.c
 try $T 'nobody listens for the access point' '++S.ap.quiet >= QUIET' 'false'
 try $T 'not hearing it while scanning counts' '|| S.scanning ||' '||'
 try $T 'what the access point sends is not heard' 'S.ap.heard = true;' ''
+try $T 'a session begins with older frames on their way' '!older_out()' 'false'
+try $T 'what the card has fetched counts as sent' '(!ieee80211_hw_check(S.hw, FETCHED_IS_DONE) || rtw_tx_idle(S.hw))' 'true'
+try $T 'new frames go on in the meantime' '|| S.older_first ||' '||'
+try $T 'what waited meanwhile is never sent' 'if (woken && !S.stopped)' 'if (false)'
+try $T 'a slow link is asked again and again' '< 5 * NSEC_PER_SEC))' '< 0))'
 wait; ok=$(ls "$r" | grep -c 'ok$')
 echo "rtw88 mutants: $ok of $n caught"; [ "$ok" = "$n" ]

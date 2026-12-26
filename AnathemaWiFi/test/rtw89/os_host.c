@@ -21,6 +21,7 @@ static uint64_t skipped, generation;
 static __thread int have_lock;
 __thread void (*host_on_sleep)(void);
 unsigned host_logs; char host_last[512];
+const char *host_awaits; unsigned host_heard;		/* lines with this text */
 size_t host_mem; int host_quiet; uint8_t host_cfg[4096];
 void rtw_lnx_worker(int wiphy);
 
@@ -33,6 +34,8 @@ void rtw_os_log(const char *f, ...)
 	vsnprintf(host_last, sizeof host_last, f, ap);
 	va_end(ap);
 	host_logs++;
+	if (host_awaits && strstr(host_last, host_awaits))
+		host_heard++;
 	if (!host_quiet)
 		fputs(host_last, stderr);
 }
