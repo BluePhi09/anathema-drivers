@@ -258,11 +258,30 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 static u8 beacon[] = { 0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0, 9, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 100, 0, 1, 0, 0, 4, 't', 'e', 's', 't', 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c,
 	0xdd, 0x18, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0, 0x62, 0x32, 0x2f, 0 };
 static u8 beacon_ht[sizeof beacon + 28 + 24]; static bool feed, ht; static u32 interrupts;
+/* Time is the card's: it goes on by a tenth of a millisecond with every turn the card gets, for the driver as for the tests. With the PC's
+ * clock a busy PC gave the card no turn for "seconds", and the driver rightly took it for one that stands still. (Real cards wait for nobody) */
+#define TURN_US 100
+extern u64 (*host_clock)(void); extern bool (*host_sleeps)(u64 us);
+static u64 turns; static u32 kicks; static bool starved; static volatile bool nap; static __thread bool is_card;
+static u64 card_turns(void) { return __atomic_load_n(&turns, __ATOMIC_ACQUIRE); }
+static u64 card_clock(void) { return card_turns() * TURN_US * 1000; }
+static bool card_time(u64 us)						/* until so much of it is over; not for the card's own thread */
+{
+	if (is_card) return false;
+	for (u64 end = card_turns() + us / TURN_US + 1; card_turns() < end; ) usleep(20);
+	return true;
+}
 static void *irq_thread(void *x)
 {
 	bool again = false;
+	is_card = true;
 	for (u32 round = 0;; round++) {
 		rtw_os_lock();
+		kicks += host_kicked;
+		__atomic_add_fetch(&turns, 1, __ATOMIC_RELEASE);
+		bool work = false;
+		for (int q = 0; q < 10; q++) work |= txn[q] != 0;
+		if (nap && work) { nap = false; rtw_os_unlock(); usleep(200000); rtw_os_lock(); }	/* its thread gets no processor, with chains in hand */
 		if (!dead) {
 			card_tx();
 			if (net.nowed && round % 4 == 0 && host_master && rxn[0]) { card_rx(net.owed[0].d, net.owed[0].len, 0x0b); memmove(net.owed, net.owed + 1, --net.nowed * sizeof net.owed[0]); }
@@ -319,22 +338,31 @@ static void test_scan(void)
 	u32 from = nsent, probes = 0, before = received, full = no_room;
 	feed = true; scan_ends = 0; mgmt_seen = 0; interrupts = 0;
 	OK(rtw_sta_scan(&all) == 0);
-	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
+	for (int i = 0; i < 100000 && !scan_ends; i++) card_time(100);
 	OK(scan_ends == 1 && scan_error == 0); OK(mgmt_seen > 0);
 	OK(nsent - from < 256);
 	for (; from != nsent; from++) probes += sent[from % 2048].d[0] == 0x40;
 	OK(probes >= 11 && probes < 60);
 	printf("  a scan: %u probe requests, %u beacons came, %u passed on, %u without room, %u interrupts\n", probes, received - before, mgmt_seen, no_room - full, interrupts);
 	scan_ends = 0;
-	OK(rtw_sta_scan(&all) == 0); usleep(1000); rtw_sta_scan_abort();
-	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
+	OK(rtw_sta_scan(&all) == 0); card_time(1000); rtw_sta_scan_abort();
+	for (int i = 0; i < 40000 && !scan_ends; i++) card_time(50);
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
 	feed = false;
 }
 static bool joined;
-static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+/* A second goes by at once, but the driver and the card get done with it: the driver has looked after its queues (it kicks then), and the card has sent
+ * all it was given, unless it stands still */
+static bool sends(void) { u32 n = 0; for (int q = 0; q < 10; q++) n += txn[q]; return n && !stuck && !dead; }
+static void second(void)
+{
+	bool looked = false, busy = true;
+	rtw_os_lock(); nap = starved; rtw_os_delay_us(1000000); u32 was = kicks; rtw_os_unlock();
+	while (!looked || busy) { card_time(TURN_US); rtw_os_lock(); looked = looked || kicks != was || rtw_firmware_silent(S.hw); busy = sends(); rtw_os_unlock(); }
+	rtw_sta_poll();
+}
 static u32 waiting(void) { u32 n; rtw_os_lock(); n = S.queued + S.in_flight; rtw_os_unlock(); return n; }
-static bool drained(int ms) { while (waiting() && ms--) usleep(1000); return !waiting(); }
+static bool drained(int ms) { while (waiting() && ms--) card_time(1000); return !waiting(); }
 static u8 ptk[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 };
 static void test_join(bool with_ht)
 {
@@ -370,7 +398,7 @@ static bool send_many(u32 n, u8 tid2)					/* false: it stands still */
 	for (u32 i = 0, busy = 0; i < n; ) {
 		int r = send_one(i % 3 == 2 ? tid2 : 0);
 		if (r == 0) { i++; busy = 0; }
-		else if (r == -EBUSY && busy++ < 100000) usleep(50);
+		else if (r == -EBUSY && busy++ < 100000) card_time(50);
 		else { printf("  after %u frames, %u on the air: %d, last word: %s\n", i, nsent, r, host_last); return false; }
 	}
 	return true;
@@ -382,7 +410,7 @@ static void test_transmit(u32 frames)						/* no aggregates: every frame once, i
 	OK(send_many(frames, 0)); OK(drained(5000));
 	OK(net.frames == frames && !net.holes && !net.wrong && !net.aggrs && !net.asked);
 	bool idle = false;
-	for (int k = 0; k < 20000 && !idle; k++) { rtw_os_lock(); idle = rtw_tx_idle(S.hw); rtw_os_unlock(); usleep(100); }
+	for (int k = 0; k < 20000 && !idle; k++) { rtw_os_lock(); idle = rtw_tx_idle(S.hw); rtw_os_unlock(); card_time(100); }
 	OK(idle);
 	printf("  joined: %u frames out in order\n", net.frames);
 }
@@ -399,7 +427,7 @@ static void test_aggregates(u32 frames, u32 lose, u32 reports)
 	bool on = false;						/* until the sessions stand: on a busy machine the first try can be too late, the next comes a second after */
 	for (int k = 0; k < 500 && !on; k++) {
 		if (k % 25 == 0) OK(send_many(k ? 8 : 200, 5));
-		usleep(20000);
+		card_time(20000);
 		rtw_os_lock(); on = S.tx_ba[0].state == BA_ON && S.tx_ba[5].state == BA_ON; rtw_os_unlock();
 	}
 	OK(on);
@@ -424,9 +452,9 @@ static void test_session_late(void)
 	fresh();
 	rtw_os_lock(); stuck = true; rtw_os_unlock();
 	for (; n < 6; n++) if (send_one(0)) break;
-	OK(n == 6); usleep(900000);
+	OK(n == 6); card_time(900000);
 	rtw_os_lock(); stuck = false; rtw_os_unlock();
-	for (int k = 0; k < 400 && net.aggrs == a; k++) { OK(send_many(20, 0)); usleep(10000); }
+	for (int k = 0; k < 400 && net.aggrs == a; k++) { OK(send_many(20, 0)); card_time(10000); }
 	OK(drained(5000));
 	OK(net.aggrs > a); OK(net.frames == tx_next[0] && !net.holes && !net.wrong && net.dups == dups);
 	printf("  a session asked for with six frames under way for long: %u frames, %u given up, %u twice, %u aggregates\n", net.frames, net.holes, net.dups - dups, net.aggrs - a);
@@ -463,9 +491,9 @@ static void test_receive(u32 frames)
 			if (rnd(30) == 0 && rxn[0]) { len = data_in(f, i - 1, (in_sn - 1) & 0xfff, in_pn, true); card_rx_as(f, len, 0x80, key_word(ptk), 0, false); }	/* our ack got lost */
 		}
 		rtw_os_unlock();
-		usleep(100);
+		card_time(100);
 	}
-	for (int k = 0; k < 30000 && rx_got < frames; k++) usleep(100);
+	for (int k = 0; k < 30000 && rx_got < frames; k++) card_time(100);
 	OK(rx_got == frames && !rx_wrong); OK(rx_group == in_group && in_group); OK(no_room > full && bad_ones);
 	printf("  %u frames in, %u for all, %u wrong, %u damaged ones between them, no room %u times\n", rx_got, rx_group, rx_wrong, bad_ones, no_room - full);
 	/* some with a damaged code, under a wrong key, in clear text: not one of these may come through */
@@ -473,7 +501,7 @@ static void test_receive(u32 frames)
 	card_rx_as(f, data_in(f, 9, in_sn, in_pn + 50, false), 0x80, key_word(ptk) ^ 1, 0, false);
 	{ u32 l = data_in(f, 9, in_sn, in_pn + 60, false); f[1] &= ~0x40; card_rx_as(f, l, 0x80, 0, 0, false); }
 	rtw_os_unlock();
-	usleep(20000);
+	card_time(20000);
 	OK(rx_got == frames && !rx_wrong);
 }
 static void test_status_lost(void)						/* a receive buffer whose report never comes must not stop those behind it */
@@ -488,7 +516,7 @@ static void test_status_lost(void)						/* a receive buffer whose report never c
 		lose_status = 0;
 		in_pn++; in_sn = (in_sn + 1) & 0xfff; got += lost_reports == was;
 		rtw_os_unlock();
-		if (i % 16 == 0) usleep(500);
+		if (i % 16 == 0) card_time(500);
 	}
 	for (int k = 0; k < 20 && rx_got < got; k++) second();
 	OK(lost_reports > lost && rx_got == got && !rx_wrong);
@@ -516,7 +544,7 @@ static void test_rekey(int rounds)
 		cut = net.by_key[1]; in_pn = 0; no_irq = false;
 		for (; i < 80; i++) { card_rx_as(f, data_in(f, i, in_sn, ++in_pn, false), 0x80, key_word(ptk), 0, false); in_sn = (in_sn + 1) & 0xfff; }
 		rtw_os_unlock();
-		while (rx_got < 80 && wait++ < 20000) usleep(100);
+		while (rx_got < 80 && wait++ < 20000) card_time(100);
 		OK(rx_got == 80 && !rx_wrong); if (rx_got != 80) { printf("  key %d: %u of 80 frames came in, last word: %s\n", round, rx_got, host_last); break; }
 		for (int k = 0; k < 50; k++) send_one(0);
 		OK(drained(5000)); OK(net.by_key[1] == cut); OK(net.by_key[0] >= 50);
@@ -533,7 +561,7 @@ static void test_scan_joined(void)
 	rtw_os_lock(); from = nsent; rtw_os_unlock();
 	scan_ends = 0;
 	OK(rtw_sta_scan(&all) == 0);
-	for (int i = 0; i < 100000 && !scan_ends; i++) { if (tx_next[0] < 300) send_one(0); usleep(100); }
+	for (int i = 0; i < 100000 && !scan_ends; i++) { if (tx_next[0] < 300) send_one(0); card_time(100); }
 	OK(scan_ends == 1 && scan_error == 0);
 	OK(send_many(100, 0)); OK(drained(5000)); OK(net.frames == tx_next[0] && !net.wrong);
 	rtw_os_lock();
@@ -547,7 +575,7 @@ static void test_interrupts_lost(void)
 {
 	u32 out, seconds = 0;
 	OK(drained(3000)); fresh();
-	no_irq = true;
+	no_irq = true; nap = starved;
 	for (int i = 0; i < 20; i++) send_one(0);
 	rtw_os_lock(); out = S.in_flight; rtw_os_unlock();
 	OK(out > 0);
@@ -560,9 +588,9 @@ static void test_all_reports_lost(void)
 {
 	u32 seconds = 0;
 	OK(drained(3000)); fresh();
-	lose_report = 1;
+	lose_report = 1; nap = starved;
 	for (int i = 0; i < 40; i++) send_one(0);
-	usleep(20000);
+	card_time(20000);
 	for (; waiting() && seconds < 30; seconds++) second();
 	lose_report = 0;
 	OK(!waiting() && !died);
@@ -581,7 +609,7 @@ static void test_stuck(bool for_good)						/* the queue stands still: the chip i
 		u32 from;
 		OK(died == 1);
 		rtw_os_lock(); from = nsent; stuck = false; rtw_os_unlock();	/* it could go on now: with frames nobody waits for */
-		usleep(5000); OK(nsent == from);
+		card_time(5000); OK(nsent == from);
 	}
 	else {
 		OK(!waiting() && !died && !stuck);
@@ -602,7 +630,9 @@ static void test_sessions_refused(void)					/* an access point that doesn't want
 {
 	net.refuses = true; fresh();
 	OK(send_many(600, 0)); OK(drained(3000));
-	OK(net.asked == 1 && !net.aggrs && net.frames == 600 && !net.holes);
+	for (int k = 0; k < 3000 && !net.asked; k++) card_time(1000);	/* asked by a thread of its own, once older frames are out */
+	OK(send_many(100, 0)); OK(drained(3000));
+	OK(net.asked == 1 && !net.aggrs && net.frames == 700 && !net.holes);
 }
 extern void *stdout; int setvbuf(void *, char *, int, size_t);
 static bool begin(void)
@@ -611,7 +641,7 @@ static bool begin(void)
 	OK((r = rtw_sta_start(NULL)) == 0);
 	if (r) printf("  start: %d, last word: %s\n", r, host_last);
 	else OK(host_master);
-	usleep(20000);
+	card_time(20000);
 	feed = true;
 	return !r;
 }
@@ -649,18 +679,18 @@ static void test_rom(unsigned c)			/* calibration nobody can read, and domains t
 }
 static void late(int s) { (void)s; printf("FAIL it stands still, after %s:%d\n", at, at_line); fflush(NULL); _exit(1); }
 extern char *getenv(const char *);
-int main(void)							/* CARDS=n: only the first n cards */
+int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets no processor for 0.2 s whenever seconds go by with frames under way; nothing may come of it */
 {
-	const char *few = getenv("CARDS");
+	const char *few = getenv("CARDS"); starved = getenv("STARVED") != NULL;
 	setvbuf(stdout, NULL, 2, 0);
 	unsigned long t;
 	memcpy(beacon_ht, beacon, sizeof beacon);
 	{ u8 *e = beacon_ht + sizeof beacon; e[0] = 45; e[1] = 26; e[2] = 0x2c; e[4] = 0x13; e[5] = e[6] = 0xff; e[28] = 61; e[29] = 22; e[30] = 1; }
-	host_on_master = on_master;
+	host_on_master = on_master; host_clock = card_clock; host_sleeps = card_time;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread, NULL);
 	for (unsigned c = 0; c < (few ? (unsigned)(*few - '0') : ARRAY_SIZE(cards_known)); c++) {
-		signal(14, late); alarm(90);
+		signal(14, late); alarm(300);
 		test_rom(c);
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
