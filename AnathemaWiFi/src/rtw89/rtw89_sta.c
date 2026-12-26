@@ -515,7 +515,17 @@ static void set_cb(struct sk_buff *s, struct ieee80211_key_conf *key)
 	i->band = (u8)S.ctx->def.chan->band;
 	i->hw_queue = tid_ac((u8)s->priority);
 	if (key)
-		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself inserts the CCMP header and the MIC */
+		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself appends the MIC ... */
+	if (key && key->flags & IEEE80211_KEY_FLAG_GENERATE_IV) {	/* ... but the 8852A leaves the CCMP header to us (802.11, 12.5.3.2) */
+		unsigned n = ieee80211_hdrlen(h->frame_control);
+		u64 pn = (u64)atomic64_inc_return(&key->tx_pn);
+		u8 *c = skb_push(s, 8);
+		memmove(c, c + 8, n);
+		c += n;
+		c[0] = (u8)pn; c[1] = (u8)(pn >> 8); c[2] = 0; c[3] = (u8)(0x20 | key->keyidx << 6);
+		for (int k = 4; k < 8; k++)
+			c[k] = (u8)(pn >> 8 * (k - 2));
+	}
 }
 
 static u64 now_ms(void) { return rtw_os_now_ns() / NSEC_PER_MSEC; }
