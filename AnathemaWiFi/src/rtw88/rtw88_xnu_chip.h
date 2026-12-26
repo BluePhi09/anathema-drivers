@@ -7,6 +7,7 @@
 /* The highest address the driver uses is 0xff1a (coex.c, every time the radio is switched on). BARs are powers of two, so one that
  * holds it has 64 KB at least. test/rtw88 traps whatever goes beyond */
 constexpr size_t kBarNeeded = 0x10000;
+constexpr uint8_t kBar = kIOPCIConfigBaseAddress2;
 
 /* RTK_PCI_CTRL's top byte, one bit for each queue the card may not touch: as rtw_pci_reset_buf_desc() does before it changes the
  * ring addresses, and rtw_pci_dma_reset() starts them again */

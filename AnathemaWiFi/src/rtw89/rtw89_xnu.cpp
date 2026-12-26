@@ -117,6 +117,7 @@ uint64_t deadlineIn(uint64_t ns)
 #include RTW_XNU_CHIP_H
 #else
 constexpr size_t kBarNeeded = 0x20000;
+constexpr uint8_t kBar = kIOPCIConfigBaseAddress2;
 
 /* the card's transfers off (R_AX_HAXI_INIT_CFG1: B_AX_STOP_AXI_MST, B_AX_RXHCI_EN_V1, B_AX_TXHCI_EN_V1) */
 void haltTransfers(volatile uint8_t *bar)
@@ -140,9 +141,9 @@ bool start()
 		return false;
 	anaPCIQuiet(card.pci);                  /* (on: rtw89_pci_ops_mac_pre_init_ax()) */
 	card.pci->setMemoryEnable(true);
-	card.map = card.pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+	card.map = card.pci->mapDeviceMemoryWithRegister(kBar);
 	if (!card.map || card.map->getLength() < kBarNeeded) {
-		LOG("no usable BAR2 (%llu bytes)", card.map ? (unsigned long long)card.map->getLength() : 0ULL);
+		LOG("no usable registers at %x (%llu bytes)", kBar, card.map ? (unsigned long long)card.map->getLength() : 0ULL);
 		return false;
 	}
 	/* registering a message interrupt switches bus mastering on, and the card may hold the rings of an earlier system */
@@ -199,7 +200,7 @@ void rtw_xnu_reserve(void)
 bool rtw_xnu_attach(IOPCIDevice *pci, void (*service)(void *), void *ctx)
 {
 	if (!OSCompareAndSwap(0, 1, &taken)) {
-		LOG("a second Realtek card: only one is driven");
+		LOG("a second card of this maker: only one is driven");
 		return false;
 	}
 	bzero(&card, sizeof card);
