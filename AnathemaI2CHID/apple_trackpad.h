@@ -20,10 +20,7 @@ struct AppleTrackpad {
     enum : int { kWidth = 15600, kHeight = 11040, kLeft = -7356, kRight = 7869, kBottom = -174, kTop = 9956,
                  kFingerBottom = -4956, kFingerTop = 5174 };
     enum : uint16_t { kVendor = 0x5ac, kProduct = 0x340 };                   // "Trackpad Intel MT2" of AppleTopCaseDriverV2
-    enum : uint32_t { kLongestGap = 2000, kWrap = 60000, kQuickest = 40,     // 200 ms, 6 s, 4 ms in 100 us ticks
-                      kSlow = 8, kSlowFrames = 4 };
-    enum : uint32_t { kSilentMs = 500, kRestTicks = 10000 };
-    enum : int { kNear = 150, kSteady = 10 };                                // 3 mm, 0.2 mm in 0.02 mm
+    enum : uint32_t { kLongestGap = 2000 };                                  // 200 ms in 100 us ticks
 
     struct Reports {
         uint8_t bytes[kMaxReports][kReportSize];
@@ -32,25 +29,11 @@ struct AppleTrackpad {
     };
 
     Touchpad pad = {};
-    // A finger has a place while it is down, the lowest that was free. The pad's own contact IDs may be any number (some pads
-    // count up for ever), Apple's are 4 bits and say which finger it is.
-    struct Place { uint32_t id; int16_t x, y; };
-    Place place[kFrameFingers] = {};
-    uint16_t mask = 0;                  // the places Apple was told are down
+    uint16_t mask = 0;                  // the pad's contact IDs Apple was told are down
     bool pressed = false, started = false;
     uint16_t lastScan = 0;
-    uint32_t lastClock = 0;
-    uint64_t ticks = 1000;              // our time for Apple, 100 us
-    uint64_t sent = 0;                  // the last stamp, ms: none may be older than the one before it
-    uint32_t credit = 0;                // what the clock added while the scan time stood still
-    unsigned slow = 0;                  // frames in a row whose scan time went far slower than the clock
-    // what the pad does while a finger rests: known only once one did
-    enum Rest : uint8_t { kUnknown, kReports, kSilent } rest = kUnknown;
-    uint16_t doubt = 0;                 // places lifted because the pad fell silent
-    bool doubtPressed = false;
-    uint32_t steadySince = 0;
-    int16_t steadyX = 0, steadyY = 0;
-    uint64_t heardMs = 0;               // when the pad last said something
+    uint32_t ticks = 0;                 // 100 us since the first frame
+    int16_t lastX[16] = {}, lastY[16] = {};
 
     // a mouse (report 2), and a vendor report of 1387 bytes that is never sent and only sets the longest report
     static constexpr uint8_t kDescriptor[] = {
@@ -122,17 +105,15 @@ struct AppleTrackpad {
 
     struct Finger { uint8_t id, state; int16_t x, y; };
 
-    void frame(Reports &r, const Finger *f, unsigned nf, uint64_t ms, bool button, bool zero) {
+    static void frame(Reports &r, const Finger *f, unsigned nf, uint32_t ms, bool button, bool zero) {
         if (r.count >= kMaxReports) return;
-        if (ms <= sent) ms = sent + 1;
-        sent = ms;
         uint8_t *b = r.bytes[r.count];
         for (unsigned i = 0; i < kReportSize; ++i) b[i] = 0;
         b[0] = 2;                                           // the mouse report: no movement, the button, the state
         b[1] = button;
         b[7] = (nf || button) && !zero ? 3 : 2;
         b[8] = 0x31;
-        const uint32_t t = (uint32_t)(ms << 3) | 4;                   // 21 bits of milliseconds above a constant 100
+        const uint32_t t = (ms << 3) | 4;                   // 21 bits of milliseconds above a constant 100
         b[9] = (uint8_t)t; b[10] = (uint8_t)(t >> 8); b[11] = (uint8_t)(t >> 16);
         for (unsigned i = 0; i < nf; ++i) {
             uint8_t *p = b + kHeader + kFinger * i;
@@ -147,92 +128,38 @@ struct AppleTrackpad {
         r.length[r.count++] = (uint8_t)(kHeader + kFinger * nf);
     }
 
-    // Time since the frame before, 100 us. The pad's scan time is better than the clock, which also has our own delays in it,
-    // but on some pads it never changes or only counts the reports: macOS makes no movement out of frames with one stamp.
-    uint32_t passed(const TouchFrame &in) {
-        uint32_t scan = (uint16_t)(in.scan - lastScan);
-        const uint32_t clock = in.clock - lastClock;
-        lastScan = in.scan;
-        lastClock = in.clock;
-        if (clock >= kWrap) { credit = 0; return clock; }       // the scan time may have gone round
-        slow = scan * kSlow >= clock ? 0 : slow < kSlowFrames ? slow + 1 : slow;
-        if (!scan || slow == kSlowFrames) {
-            const uint32_t t = clock > kQuickest ? clock : (uint32_t)kQuickest;
-            credit += t;
-            return t;
-        }
-        const uint32_t t = scan > credit ? scan - credit : (uint32_t)kQuickest;     // it goes in steps of several frames
-        credit = 0;
-        return t;
-    }
-    static bool near(int a, int b, int most) { return a - b <= most && b - a <= most; }
-    // After a gap: are these the fingers that were there before it? A pad may say nothing while they rest, and reports get lost.
-    // A button still held says so too: a new touch has a frame before it presses.
-    bool continues(uint16_t before, bool held, const TouchFrame &in) const {
-        unsigned known = 0;
-        for (unsigned i = 0; i < in.count; ++i) {
-            const auto &f = in.finger[i];
-            if (!f.tip || f.palm) continue;
-            unsigned k = 0;
-            while (k < kFrameFingers && !((before >> k & 1) && place[k].id == f.id)) ++k;
-            if (k == kFrameFingers) return false;
-            if (!(held && in.button) && !(near(unitsX(f.x), place[k].x, kNear) && near(unitsY(f.y), place[k].y, kNear))) return false;
-            ++known;
-        }
-        return known;
-    }
-    // a finger that rests while the reports go on: this pad's silence is no rest
-    void watchRest(const TouchFrame &in, uint32_t gap, uint16_t cur) {
-        unsigned k = 0;
-        while (k < kFrameFingers && !(cur >> k & 1)) ++k;
-        if (k == kFrameFingers || cur != mask || gap > kLongestGap || !near(place[k].x, steadyX, kSteady) || !near(place[k].y, steadyY, kSteady)) {
-            steadySince = in.clock;
-            if (k < kFrameFingers) { steadyX = place[k].x; steadyY = place[k].y; }
-        } else if (rest == kUnknown && in.clock - steadySince >= kRestTicks) {
-            rest = kReports;
-        }
-    }
-
     // One frame of the pad as a trackpad's, none if there is nothing to say. A finger that goes is told once as leaving (7); when
-    // the last goes, as not touching (0), and then an empty frame ends the touch. A palm counts as a lift.
+    // the last goes, as not touching (0), and then an empty frame ends the touch. A palm and a gap in time count as a lift.
     void convert(const TouchFrame &in, Reports &out) {
         out.count = 0;
-        const uint32_t gap = started ? passed(in) : 0;
-        if (!started) { lastScan = in.scan; lastClock = in.clock; }
+        uint16_t cur = 0;
+        int x[16] = {}, y[16] = {};
+        for (unsigned i = 0; i < in.count; ++i) {
+            const auto &f = in.finger[i];
+            if (!f.tip || f.palm || f.id > 15) continue;
+            cur |= (uint16_t)(1u << f.id);
+            x[f.id] = unitsX(f.x);
+            y[f.id] = unitsY(f.y);
+        }
+        const uint32_t gap = started ? (uint16_t)(in.scan - lastScan) : 0;
+        lastScan = in.scan;
         started = true;
         ticks += gap;
-        if (ticks / 10 <= sent) ticks = (sent + 1) * 10;        // the end of a touch is stamped ahead: go on from there
-        if (doubt && continues(doubt, doubtPressed, in)) rest = kSilent;    // it was not gone
-        if (mask && gap > kLongestGap && in.count) {
-            if (continues(mask, pressed, in)) rest = kSilent;
-            else lift(out);                                     // the lift was lost: end that touch, begin this one
-        }
-        if (in.count) doubt = 0;
-        // fingers that are there keep their places; new ones get what is free, or wait for the next frame
-        uint16_t cur = 0, fresh = 0;
-        for (int pass = 0; pass < 2; ++pass)
-            for (unsigned i = 0; i < in.count; ++i) {
-                const auto &f = in.finger[i];
-                if (!f.tip || f.palm) continue;
-                unsigned k = 0;
-                while (k < kFrameFingers && !(((mask | fresh) >> k & 1) && place[k].id == f.id)) ++k;
-                if (k == kFrameFingers && pass) {
-                    for (k = 0; k < kFrameFingers && ((mask | fresh) >> k & 1); ++k) {}
-                    if (k == kFrameFingers) continue;
-                    fresh |= (uint16_t)(1u << k);
-                }
-                if (k == kFrameFingers) continue;
-                cur |= (uint16_t)(1u << k);
-                place[k] = {f.id, (int16_t)unitsX(f.x), (int16_t)unitsY(f.y)};
-            }
-        watchRest(in, gap, cur);
+        if (mask && gap > kLongestGap) lift(out);                // the lift was lost: end that touch, begin this one
         if (!cur && !mask && in.button == pressed) return;
         Finger f[kFrameFingers];
         unsigned nf = 0;
         const uint16_t leaving = (uint16_t)(mask & ~cur);
-        for (unsigned k = 0; k < kFrameFingers; ++k)
-            if ((cur | leaving) >> k & 1)
-                f[nf++] = {(uint8_t)k, (uint8_t)(leaving >> k & 1 ? kStop : mask >> k & 1 ? kActive : kStart), place[k].x, place[k].y};
+        for (unsigned id = 0; id < 16 && nf < kFrameFingers; ++id) {
+            const uint16_t bit = (uint16_t)(1u << id);
+            if (cur & bit) {
+                f[nf++] = {(uint8_t)id, (uint8_t)(mask & bit ? kActive : kStart), (int16_t)x[id], (int16_t)y[id]};
+                lastX[id] = (int16_t)x[id];
+                lastY[id] = (int16_t)y[id];
+            } else if (leaving & bit) {
+                f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id]};
+            }
+        }
         frame(out, f, nf, ticks / 10, in.button, false);
         if (!cur && leaving) ended(out, f, nf, in.button);
         pressed = in.button;
@@ -240,41 +167,25 @@ struct AppleTrackpad {
     }
     void ended(Reports &out, Finger *f, unsigned nf, bool button) {
         for (unsigned i = 0; i < nf; ++i) f[i].state = kInactive;
-        frame(out, f, nf, sent + 10, button, true);
-        frame(out, f, 0, sent + 10, button, false);
+        frame(out, f, nf, ticks / 10 + 10, button, true);
+        frame(out, f, 0, ticks / 10 + 20, button, false);
     }
     // everything that is down goes up
     void lift(Reports &out) {
         Finger f[kFrameFingers];
         unsigned nf = 0;
-        for (unsigned k = 0; k < kFrameFingers; ++k)
-            if (mask >> k & 1) f[nf++] = {(uint8_t)k, kStop, place[k].x, place[k].y};
+        for (unsigned id = 0; id < 16 && nf < kFrameFingers; ++id)
+            if (mask & (1u << id)) f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id]};
         frame(out, f, nf, ticks / 10, false, false);
         ended(out, f, nf, false);
-        if (ticks / 10 <= sent) ticks = (sent + 1) * 10;
         pressed = false;
         mask = 0;
     }
-    bool down() const { return mask || pressed; }
-    // the pad was reset, or is gone: nothing stays down. False if nothing was
+    // the reports stopped with a finger or the button down: their release was lost. False if nothing was down
     bool expire(Reports &out) {
         out.count = 0;
-        doubt = 0;
-        if (!down()) return false;
+        if (!mask && !pressed) return false;
         lift(out);
-        return true;
-    }
-    // the pad said something, if only what it said before
-    void heard(uint64_t ms) { heardMs = ms; }
-    // It was asked and has nothing to say (gone: does not answer). Fingers at rest, or was the report of their end lost? Only
-    // a pad that is known to go on while they rest tells by its silence; on the others the next touch ends the lost one.
-    bool silent(uint64_t ms, bool gone, Reports &out) {
-        out.count = 0;
-        if (!down() || ms - heardMs <= kSilentMs || (!gone && rest != kReports)) return false;
-        const uint16_t was = mask;
-        const bool held = pressed;
-        expire(out);
-        if (!gone) { doubt = was; doubtPressed = held; }
         return true;
     }
 };

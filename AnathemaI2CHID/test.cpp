@@ -232,16 +232,20 @@ static unsigned lostByClock(unsigned every_ms, unsigned late_ms) {
     for (unsigned ms = 0; ms < 60000; ms++) {
         if (ms % every_ms == 0) { if (waiting == 32) lost++; else waiting++; }
         if (ms < look) continue;
-        const bool data = waiting;
-        waiting -= data;
-        look = ms + poll_ms(data) + late_ms;
+        int reads = 0;
+        bool data;
+        do {
+            data = waiting;
+            waiting -= data;
+        } while (poll_on(data, ++reads));
+        look = ms + kPollMs + late_ms;
     }
     return lost;
 }
 
 int main() {
     checkWake();
-    assert(!lostByClock(7, 0) && !lostByClock(10, 3) && !lostByClock(7, 4));
+    assert(!lostByClock(7, 0) && !lostByClock(10, 3) && !lostByClock(7, 40));
     checkRest();
     checkPause();
     Fake f;

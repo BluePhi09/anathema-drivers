@@ -28,6 +28,7 @@
 #include <pexpert/pexpert.h>
 #include "i2chid.h"
 #include "apple_trackpad.h"
+#include "touch_track.h"
 #include "../shared/input_watch.h"
 
 enum { kMaxDevices = 4, kMaxInput = 1024 };
@@ -82,10 +83,10 @@ static bool readRegister(Controller *c, uint8_t address, uint16_t reg, uint8_t *
 
 // ---------------------------------------------------------------- a precision touchpad as an Apple trackpad
 
-static uint64_t nowTicks() {            // 100 us
+static uint32_t nowTicks() {            // 100 us
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 100000;
+    return (uint32_t)(ns / 100000);
 }
 
 class AnathemaTrackpad : public IOHIDDevice {
@@ -142,24 +143,21 @@ public:
         }
     }
     void feed(const uint8_t *p, size_t n) {
-        AppleTrackpad::Reports r;
-        const uint64_t now = nowTicks();
-        mt.heard(now / 10);
-        if (!assembler.take(mt.pad, p, n, (uint32_t)now)) return;
-        mt.convert(assembler.frame, r);
-        emit(r);
+        if (assembler.take(mt.pad, p, n, nowTicks())) track.take(assembler.frame, tell());
     }
-    // a report the driver held back, because it only says again what the last one said: fingers at rest
-    void again() { mt.heard(nowTicks() / 10); }
-    // Asked, and it had nothing to say. Only then: a report that waits behind a late interrupt is no lost one
-    void silent(bool gone) {
-        AppleTrackpad::Reports r;
-        if (mt.silent(nowTicks() / 10, gone, r)) emit(r);
-    }
-    void reset() {
-        AppleTrackpad::Reports r;
-        if (mt.expire(r)) emit(r);
-    }
+    // it was read, and had nothing new (repeats: only what it said last). Only then may a rest or a lost lift be guessed at:
+    // a report that waits behind a late interrupt is no lost one
+    void nothing(bool repeats, bool gone) { track.nothing(nowTicks(), repeats, gone, tell()); }
+    void reset() { track.reset(tell()); }
+    struct Tell {
+        AnathemaTrackpad *to;
+        void operator()(const TouchFrame &f) const {
+            AppleTrackpad::Reports r;
+            to->mt.convert(f, r);
+            to->emit(r);
+        }
+    };
+    Tell tell() { return {this}; }
 };
 OSDefineMetaClassAndStructors(AnathemaTrackpad, IOHIDDevice)
 
@@ -243,7 +241,7 @@ public:
         IOFreeData(d, n);
         AnathemaTrackpad *t = is ? OSTypeAlloc(AnathemaTrackpad) : nullptr;
         if (!t) return;
-        t->mt.pad = pad;
+        t->mt.pad = t->track.pad = pad;
         t->location = 0x49330000u | address;
         t->fingers = fingers;
         t->context = this;
@@ -282,22 +280,19 @@ public:
                 d->release();
             }
         } else if (trackpad && n > 0) {
-            if (buffer[2] == trackpad->mt.pad.report) trackpad->again();
+            if (buffer[2] == trackpad->mt.pad.report) trackpad->nothing(true, false);
         } else if (trackpad) {
-            trackpad->silent(n < 0 && pause.run >= kPauseTries);
+            trackpad->nothing(false, n < 0 && pause.run >= kPauseTries);
         }
         return what & kInputGiveUp;
     }
     /* until the next read by the clock */
     uint32_t next() const {
-        if (polled || paused) {
-            const uint32_t ms = poll_ms(brought);
-            return pause.ms > ms ? pause.ms : ms;
-        }
+        if (polled || paused) return pause.ms > kPollMs ? pause.ms : (uint32_t)kPollMs;
         if (pause.run && !pause.ms) return kPollMs;
         uint32_t ms = watch_ms(&watch);
         // with a finger down a lost interrupt or a lost lift is felt at once: look more often
-        if (trackpad && trackpad->mt.down() && ms > kWatchNewMs) ms = kWatchNewMs;
+        if (trackpad && trackpad->track.down() && ms > kWatchNewMs) ms = kWatchNewMs;
         return pause.ms > ms ? pause.ms : ms;
     }
 };
@@ -637,6 +632,7 @@ class AnathemaI2CHID : public IOService {
             if ((int32_t)(now - d->due) >= 0) {
                 int told, broken = d->poll(kInputClock, &told);
                 if (broken) giveUp(d, "its interrupt does not come");
+                for (int reads = 1; d->polled && !told && poll_on(d->brought, reads); reads++) d->poll(kInputClock, &told);
                 if (d->paused && !d->pause.run) { d->paused = false; d->interrupt->enable(); }
                 tell(d, told);
                 d->due = now + d->next();
@@ -655,7 +651,7 @@ class AnathemaI2CHID : public IOService {
             int told, broken = d->poll(kInputInterrupt, &told);
             if (broken) self->giveUp(d, "its interrupt does not stop");
             else if (d->pause.ms) self->hold(d);
-            else if (d->trackpad && d->trackpad->mt.down() && (int32_t)(d->due - self->now) > kWatchNewMs)
+            else if (d->trackpad && d->trackpad->track.down() && (int32_t)(d->due - self->now) > kWatchNewMs)
                 self->wakeIn(d, kWatchNewMs);           // a finger came down: next() has it so from the next look on
             self->tell(d, told);
         }
