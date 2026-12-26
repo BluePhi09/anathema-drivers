@@ -18,6 +18,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -106,6 +107,8 @@ class AnathemaFB : public IOFramebuffer {
 	void hardwareWake();
 	bool initHead(AnathemaFB *primary, uint32_t index);
 	void startHeads(IOService *provider);
+	uint64_t updatesAt, updatesSeen;   // VMware: when "AnathemaFBUpdates" was published last, and how many frames it said
+	void publishUpdates(uint64_t now);
 
 	uint32_t modeStride(uint32_t idx) const
 	{
@@ -132,6 +135,7 @@ public:
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
 	IOItemCount getDisplayModeCount() override { return hw.modeCount; }
 	IOReturn getDisplayModes(IODisplayModeID *ids) override;
+	IOReturn setProperties(OSObject *properties) override;
 	IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
 	UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
 	IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
@@ -304,7 +308,10 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
-	if (fb->hw.kind == kFBSvga) svgaRefresh(&fb->hw, &sent);
+	if (fb->hw.kind == kFBSvga) {
+		svgaRefresh(&fb->hw, &sent);
+		fb->publishUpdates(t0);
+	}
 	else {
 		virtioRefresh(&fb->hw, &sent);
 		virtioCollect(&fb->hw);
@@ -421,7 +428,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	if (i < 0 || !irqSource) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (i < 0 || !(irqSource || (i == 1 && hw.kind == kFBSvga))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (irqClient[i].proc) return kIOReturnBusy;
 	irqClient[i].type = type;
 	irqClient[i].target = target;
@@ -486,6 +493,53 @@ IOReturn AnathemaFB::enableController()
 	return kIOReturnSuccess;
 }
 
+// "AnathemaFBUpdates": how often the picture was looked at, and what was sent to the card; at most once a second
+void AnathemaFB::publishUpdates(uint64_t now)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - updatesAt, &ns);
+	if (updatesAt && ns < 1000000000ull) return;
+	SvgaStats st;
+	svgaStats(&hw, &st);
+	updatesAt = now;
+	if (st.frames == updatesSeen) return;
+	updatesSeen = st.frames;
+	OSDictionary *d = OSDictionary::withCapacity(5);
+	if (!d) return;
+	const struct { const char *key; uint64_t v; } list[] = {{"Looks", st.looks}, {"Frames", st.frames}, {"Rects", st.rects},
+	                                                        {"Pixels", st.pixels}, {"Microseconds", st.us}};
+	for (auto &e : list)
+		if (OSNumber *n = OSNumber::withNumber(e.v, 64)) { d->setObject(e.key, n); n->release(); }
+	setProperty("AnathemaFBUpdates", d);
+	d->release();
+}
+
+// "AnathemaFBSize" = width << 16 | height (administrators only, VMware's card only): offer this size, as the default. The VM's window
+// can have any size; whoever learns it from the host (VMware's guest tools) says it here, and WindowServer reads the modes again.
+IOReturn AnathemaFB::setProperties(OSObject *properties)
+{
+	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaFBSize")) : nullptr;
+	if (hw.kind != kFBSvga || !n) return IOFramebuffer::setProperties(properties);
+	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+	uint32_t size = n->unsigned32BitValue();
+	bool ok = false;
+	auto ask = [](OSObject *o, void *sz, void *res, void *, void *) -> IOReturn {
+		const uint32_t v = *(uint32_t *)sz;
+		*(bool *)res = svgaAskSize(&((AnathemaFB *)o)->hw, v >> 16, v & 0xffff);
+		return kIOReturnSuccess;
+	};
+	IOWorkLoop *wl = getWorkLoop();
+	if (!wl) return kIOReturnNotReady;
+	wl->runAction(ask, this, &size, &ok);
+	FB_LOG("svga: size %ux%u asked for: %s", size >> 16, size & 0xffff, ok ? "offered" : "refused");
+	if (!ok) return kIOReturnUnsupportedMode;
+	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	const IrqClient &c = irqClient[1];
+	if (c.proc && c.on) c.proc(c.target, c.ref);
+	return kIOReturnSuccess;
+}
+
 // "AnathemaFBModeSize" = {Width, Height}: the current mode's size in pixels (IOFBCurrentPixelCount counts the
 // blanking too), so a Metal layer can tell a surface the size of the screen (one the display pipe may scan out)
 void AnathemaFB::publishModeSize()
@@ -538,7 +592,7 @@ IOReturn AnathemaFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayM
 	info->nominalHeight = m.srcH;
 	info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz() << 16) / 1000);
 	info->maxDepthIndex = 0;
-	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (id == 1 ? kDisplayModeDefaultFlag : 0);
+	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((uint32_t)id == hw.defMode + 1 ? kDisplayModeDefaultFlag : 0);
 	MODE_QUERY_LOG("getInformationForDisplayMode", "mode %d: %ux%u, refresh 0x%x, flags 0x%x", (int)id,
 	               info->nominalWidth, info->nominalHeight, (unsigned)info->refreshRate, (unsigned)info->flags);
 	return kIOReturnSuccess;

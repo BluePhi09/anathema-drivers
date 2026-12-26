@@ -8,9 +8,9 @@
 enum {
 	kSvgaRegID = 0, kSvgaRegEnable = 1, kSvgaRegWidth = 2, kSvgaRegHeight = 3, kSvgaRegMaxWidth = 4, kSvgaRegMaxHeight = 5, kSvgaRegBpp = 7,
 	kSvgaRegStride = 12, kSvgaRegFBOffset = 14, kSvgaRegVramSize = 15, kSvgaRegCaps = 17, kSvgaRegMemSize = 19, kSvgaRegConfigDone = 20,
-	kSvgaRegSync = 21, kSvgaRegBusy = 22, kSvgaRegMemRegs = 30, kSvgaRegTraces = 45,
+	kSvgaRegSync = 21, kSvgaRegBusy = 22, kSvgaRegMemRegs = 30, kSvgaRegPitchLock = 32, kSvgaRegTraces = 45,
 };
-enum { kSvgaCapAlphaCursor = 0x200, kSvgaCapExtendedFifo = 0x8000, kSvgaCapTraces = 0x200000 };
+enum { kSvgaCapAlphaCursor = 0x200, kSvgaCapExtendedFifo = 0x8000, kSvgaCapPitchLock = 0x20000, kSvgaCapTraces = 0x200000 };
 enum { kSvgaFifoMin = 0, kSvgaFifoMax = 1, kSvgaFifoNext = 2, kSvgaFifoStop = 3 };
 enum { kSvgaCmdUpdate = 1, kSvgaCmdAlphaCursor = 22 };
 static const uint32_t kSvgaID2 = 0x90000002;
@@ -35,7 +35,7 @@ template <class Io> struct SvgaCore {
 
 	bool fits(uint32_t w, uint32_t h) const
 	{
-		return w >= 640 && h >= 480 && w <= io.rd(kSvgaRegMaxWidth) && h <= io.rd(kSvgaRegMaxHeight) && (uint64_t)w * h * 4 <= vram;
+		return w >= 640 && h >= 480 && w <= 16384 && h <= 16384 && w <= io.rd(kSvgaRegMaxWidth) && h <= io.rd(kSvgaRegMaxHeight) && (uint64_t)w * h * 4 <= vram;
 	}
 
 	// The ring is set up again with each mode: the card forgets it while disabled.
@@ -45,13 +45,16 @@ template <class Io> struct SvgaCore {
 		if (up) drain();
 		up = false;
 		io.wr(kSvgaRegConfigDone, 0);
+		if (caps & kSvgaCapPitchLock) io.wr(kSvgaRegPitchLock, w * 4);   // macOS is told the row length before the mode is set
 		io.wr(kSvgaRegWidth, w);
 		io.wr(kSvgaRegHeight, h);
 		io.wr(kSvgaRegBpp, 32);
 		io.wr(kSvgaRegEnable, 1);
 		const uint32_t s = io.rd(kSvgaRegStride);
-		if (io.rd(kSvgaRegWidth) != w || io.rd(kSvgaRegHeight) != h || s < w * 4 || io.rd(kSvgaRegFBOffset) + (uint64_t)s * h > vram) return false;
-		uint32_t regs = caps & kSvgaCapExtendedFifo ? io.rd(kSvgaRegMemRegs) * 4 : 16;
+		if (io.rd(kSvgaRegWidth) != w || io.rd(kSvgaRegHeight) != h || s != w * 4 || io.rd(kSvgaRegFBOffset) != 0 || (uint64_t)s * h > vram) return false;
+		uint32_t regs = caps & kSvgaCapExtendedFifo ? io.rd(kSvgaRegMemRegs) : 4;
+		if (regs > io.fifoBytes / 4) return false;
+		regs *= 4;
 		uint32_t size = io.rd(kSvgaRegMemSize) & ~3u;
 		if (size > io.fifoBytes) size = io.fifoBytes & ~3u;
 		min = regs < 4096 ? 4096 : regs;
@@ -64,9 +67,16 @@ template <class Io> struct SvgaCore {
 		io.fifo[kSvgaFifoStop] = min;
 		io.barrier();
 		io.wr(kSvgaRegConfigDone, 1);
-		if (caps & kSvgaCapTraces) io.wr(kSvgaRegTraces, 0);     // we say what changed
+		watch(false);                                            // we say what changed
 		width = w; height = h; stride = s; up = true;
 		return true;
+	}
+
+	// the card's own watch over its memory; a card without that ability (QEMU's) shows only what is announced
+	bool watch(bool on)
+	{
+		if (caps & kSvgaCapTraces) io.wr(kSvgaRegTraces, on);
+		return caps & kSvgaCapTraces;
 	}
 
 	void off() { if (up) drain(); up = false; io.wr(kSvgaRegConfigDone, 0); io.wr(kSvgaRegEnable, 0); }
@@ -120,6 +130,19 @@ template <class Io> struct SvgaCore {
 	}
 };
 
+// Two rows alike? The kernel's memcmp goes byte by byte: it took 4.5 ms for an unchanged 1280x800 screen, at every look.
+static inline bool svgaSame(const uint32_t *a, const uint32_t *b, uint32_t w)
+{
+	typedef uint64_t __attribute__((aligned(4), may_alias)) Q;
+	const Q *p = (const Q *)a, *q = (const Q *)b;
+	uint32_t n = w / 2;
+	for (; n >= 8; n -= 8, p += 8, q += 8)
+		if ((p[0] ^ q[0]) | (p[1] ^ q[1]) | (p[2] ^ q[2]) | (p[3] ^ q[3]) | (p[4] ^ q[4]) | (p[5] ^ q[5]) | (p[6] ^ q[6]) | (p[7] ^ q[7])) return false;
+	for (; n; n--, p++, q++)
+		if (*p != *q) return false;
+	return !(w & 1) || a[w - 1] == b[w - 1];
+}
+
 // What changed since the last look, in bands of 16 rows with the columns that differ; neighbours with the same columns become one.
 // `shadow` (width*height words) is brought up to date. Returns the number of rectangles; a full list gets one that covers the rest.
 static inline uint32_t svgaChanged(const uint8_t *fb, uint32_t stride, uint32_t *shadow, uint32_t w, uint32_t h, SvgaRect *out, uint32_t room)
@@ -131,7 +154,7 @@ static inline uint32_t svgaChanged(const uint8_t *fb, uint32_t stride, uint32_t 
 		for (uint32_t r = y; r < y + rows; r++) {
 			const uint32_t *a = (const uint32_t *)(fb + (uint64_t)r * stride);
 			uint32_t *b = shadow + (uint64_t)r * w;
-			if (!memcmp(a, b, w * 4)) continue;
+			if (svgaSame(a, b, w)) continue;
 			uint32_t l = 0, e = w;
 			while (l < w && a[l] == b[l]) l++;
 			while (e > l && a[e - 1] == b[e - 1]) e--;

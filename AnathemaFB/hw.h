@@ -67,6 +67,7 @@ struct FBHW {
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
+	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
@@ -100,7 +101,9 @@ bool svgaSetMode(FBHW *h, uint32_t idx);
 void svgaSleep(FBHW *h);
 bool svgaWake(FBHW *h);
 void svgaRefresh(FBHW *h, bool *sent);
-void svgaStats(FBHW *h, uint64_t *frames, uint64_t *rects, uint64_t *pixels);
+bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
+struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
+void svgaStats(FBHW *h, SvgaStats *st);
 void svgaStop(FBHW *h);
 void svgaFree(FBHW *h);
 

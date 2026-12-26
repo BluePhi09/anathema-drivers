@@ -3,6 +3,7 @@
 #include "hw.h"
 #include "svga_core.h"
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
 
 static inline void out32(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
 static inline uint32_t in32(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
@@ -25,11 +26,26 @@ struct Svga {
 	const uint8_t *vram;
 	uint32_t *shadow;
 	uint64_t shadowBytes;
-	uint64_t frames, rects, pixels;
-	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), shadow(nullptr), shadowBytes(0), frames(0), rects(0), pixels(0) {}
+	bool wasOn, compare, watching; // the card was in its own mode at the start; compare with the shadow; the card watches by itself
+	uint32_t asked;                // first of the two mode places for sizes asked for
+	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
+	SvgaStats st;
+	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
+	         watching(false), asked(0), again(0), resets(0), st() {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
+
+static FBMode sizeMode(uint32_t w, uint32_t h)
+{
+	FBMode m = {};
+	m.hActive = m.srcW = (uint16_t)w;
+	m.vActive = m.srcH = (uint16_t)h;
+	m.hBlank = (uint16_t)(w / 5); m.hSyncOff = (uint16_t)(w / 40); m.hSyncW = (uint16_t)(w / 20);
+	m.vBlank = (uint16_t)(h / 25 + 3); m.vSyncOff = 3; m.vSyncW = 5;
+	m.pclkKHz = (uint32_t)((uint64_t)(w + m.hBlank) * (h + m.vBlank) * 60 / 1000);
+	return m;
+}
 
 bool svgaProbe(FBHW *h)
 {
@@ -54,41 +70,63 @@ bool svgaProbe(FBHW *h)
 	h->apertureLen = vram->getLength() < s->card.vram ? vram->getLength() : s->card.vram;
 	h->surfOffset = 0;
 	h->surfMax = h->apertureLen;
-	FBMode m = {};
-	m.hActive = m.srcW = (uint16_t)s->io.rd(kSvgaRegWidth);
-	m.vActive = m.srcH = (uint16_t)s->io.rd(kSvgaRegHeight);
-	m.preferred = 1;
-	const uint32_t bpp = s->io.rd(kSvgaRegBpp), stride = s->io.rd(kSvgaRegStride), off = s->io.rd(kSvgaRegFBOffset);
-	FB_LOG("svga: caps 0x%x, vram %llu MiB, ring %u KiB, largest %ux%u, firmware mode %ux%u bpp %u stride %u offset %u", s->card.caps,
-	       h->apertureLen >> 20, s->io.rd(kSvgaRegMemSize) >> 10, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), m.srcW, m.srcH, bpp, stride, off);
-	if (!(s->io.rd(kSvgaRegEnable) & 1) || bpp != 32 || off || !s->card.fits(m.srcW, m.srcH) || stride != m.srcW * 4u) return false;
-	m.hBlank = (uint16_t)(m.srcW / 5); m.vBlank = (uint16_t)(m.srcH / 25 + 3);
-	m.pclkKHz = (uint32_t)((uint64_t)(m.srcW + m.hBlank) * (m.srcH + m.vBlank) * 60 / 1000);
-	h->native = m;
-	h->stride = stride;
+	s->card.vram = (uint32_t)h->apertureLen;
+	// The size the console has now. A card in VGA mode (QEMU's firmware leaves it there) says nothing useful in its own registers.
+	uint32_t w = 0, hh = 0;
+	PE_Video v = {};
+	const char *from = "a default";
+	s->wasOn = s->io.rd(kSvgaRegEnable) & 1;
+	if (IOService::getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess && ((uint64_t)v.v_baseAddr & ~3ULL) == h->apertureBase &&
+	    v.v_width < 0x10000 && v.v_height < 0x10000) {
+		w = (uint32_t)v.v_width; hh = (uint32_t)v.v_height; from = "the boot screen";
+	} else if (s->wasOn) {
+		w = s->io.rd(kSvgaRegWidth); hh = s->io.rd(kSvgaRegHeight); from = "the card";
+	}
+	if (!s->card.fits(w, hh)) { w = 1024; hh = 768; from = "a default"; }
+	FB_LOG("svga: caps 0x%x, vram %llu MiB, ring %u KiB, largest %ux%u, %s; %ux%u from %s", s->card.caps, h->apertureLen >> 20,
+	       s->io.rd(kSvgaRegMemSize) >> 10, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), s->wasOn ? "on" : "in VGA mode", w, hh, from);
+	if (!s->card.fits(w, hh)) return false;
+	h->native = sizeMode(w, hh);
+	h->native.preferred = 1;
+	h->stride = w * 4;
 	return true;
 }
 
-// With the lock held. Without a ring or a shadow the card watches the memory itself (traces), as the firmware left it: slower, never black.
+// With the lock held. Without a shadow the card watches its memory itself, or gets the whole screen each time: slower, never black.
 static bool setMode(FBHW *h, uint32_t idx)
 {
 	Svga *s = S(h);
 	const FBMode &m = h->modes[idx];
-	if (!s->card.setMode(m.srcW, m.srcH) || s->card.stride != m.srcW * 4u) { FB_LOG("svga: mode %ux%u refused", m.srcW, m.srcH); return false; }
+	if (!s->card.setMode(m.srcW, m.srcH)) { FB_LOG("svga: mode %ux%u refused", m.srcW, m.srcH); return false; }
 	h->stride = s->card.stride;
 	h->curMode = idx;
-	const uint64_t need = (uint64_t)m.srcW * m.srcH * 4;
+	const uint64_t need = s->compare ? (uint64_t)m.srcW * m.srcH * 4 : 0;
 	if (need != s->shadowBytes) {
 		if (s->shadow) IOFreePageable(s->shadow, s->shadowBytes);
-		s->shadow = (uint32_t *)IOMallocPageable(need, page_size);
+		s->shadow = need ? (uint32_t *)IOMallocPageable(need, page_size) : nullptr;
 		s->shadowBytes = s->shadow ? need : 0;
 	}
-	if (!s->shadow || !s->vram) { s->io.wr(kSvgaRegTraces, 1); return true; }
 	// everything goes out once: the shadow starts as the picture and the whole screen is announced
-	for (uint32_t y = 0; y < m.srcH; y++) memcpy(s->shadow + (uint64_t)y * m.srcW, s->vram + (uint64_t)y * h->stride, m.srcW * 4);
+	s->watching = false;
+	if (s->shadow) memcpy(s->shadow, s->vram, need);
+	else s->watching = s->card.watch(true);
 	s->card.update({0, 0, m.srcW, m.srcH});
 	s->card.kick();
 	return true;
+}
+
+// Comparing pays only where reading the picture memory is fast (it is RAM in QEMU; a card may map it uncached).
+static bool readsFast(Svga *s)
+{
+	uint32_t buf[256], sum = 0;
+	const uint32_t bytes = 1u << 20;
+	const uint64_t t0 = mach_absolute_time();
+	for (uint32_t o = 0; o < bytes; o += sizeof(buf)) { memcpy(buf, s->vram + o, sizeof(buf)); sum += buf[7]; }
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	const bool fast = ns < 2500000;                               // 400 MB/s
+	FB_LOG("svga: picture memory reads at %llu MB/s (%x): %s", ns ? bytes * 1000ull / ns : 0, sum & 15, fast ? "compared for changes" : "not compared");
+	return fast;
 }
 
 bool svgaStart(FBHW *h)
@@ -97,13 +135,18 @@ bool svgaStart(FBHW *h)
 	h->modeCount = 0;
 	h->modes[h->modeCount++] = h->native;
 	addStdModes(h, h->native, false, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), h->surfMax);
+	if (h->modeCount > FB_MAX_MODES - 2) h->modeCount = FB_MAX_MODES - 2;
+	s->asked = h->modeCount;                                       // two places behind the list for sizes asked for at run time
 	h->curMode = 0;
-	s->vramMap = h->pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
-	s->vram = s->vramMap ? (const uint8_t *)s->vramMap->getVirtualAddress() : nullptr;
+	s->vramMap = h->pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1, kIOMapWriteCombineCache);
+	s->vram = s->vramMap && s->vramMap->getLength() >= h->surfMax ? (const uint8_t *)s->vramMap->getVirtualAddress() : nullptr;
 	IOLockLock(s->lock);
-	if (!setMode(h, 0)) s->io.wr(kSvgaRegTraces, 1);
+	s->compare = s->vram && h->surfMax >= 1u << 20 && readsFast(s);
+	const bool ok = setMode(h, 0);
+	if (!ok && !s->wasOn) s->card.off();                           // back to the firmware's picture for whoever takes the card then
 	IOLockUnlock(s->lock);
-	FB_LOG("svga: %u modes, updates %s", h->modeCount, s->card.up && s->shadow && s->vram ? "by changed rectangles" : "by the card's own watch");
+	if (!ok) return false;
+	FB_LOG("svga: %u modes, updates %s", h->modeCount, s->shadow ? "by changed rectangles" : s->watching ? "by the card's own watch" : "of the whole screen");
 	return true;
 }
 
@@ -118,15 +161,37 @@ bool svgaSetMode(FBHW *h, uint32_t idx)
 	return ok;
 }
 
+// A size from outside (the VM's window). It becomes the default mode; the entry in use is never changed, hence two places in turn.
+// Called with IOFramebuffer's gate held. false: the card can't, nothing changed.
+bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const bool ok = s->card.fits(w, hh);
+	IOLockUnlock(s->lock);
+	if (!ok) return false;
+	for (uint32_t i = 0; i < h->modeCount; i++)
+		if (h->modes[i].srcW == w && h->modes[i].srcH == hh) { h->defMode = i; return true; }
+	const uint32_t i = h->curMode == s->asked ? s->asked + 1 : s->asked;
+	if (i >= FB_MAX_MODES) return false;
+	h->modes[i] = sizeMode(w, hh);
+	if (h->modeCount <= i) h->modeCount = i + 1;
+	h->defMode = i;
+	return true;
+}
+
 bool svgaWake(FBHW *h)
 {
 	h->pci->setMemoryEnable(true);
 	h->pci->setIOEnable(true);
 	Svga *s = S(h);
 	IOLockLock(s->lock);
-	bool ok = s->card.probe() && setMode(h, h->curMode);
+	const uint32_t vram = s->card.vram;
+	const bool ok = s->card.probe() && s->card.vram >= vram;
+	s->card.vram = vram;                                           // never more than what was mapped at the start
+	const bool set = ok && setMode(h, h->curMode);
 	IOLockUnlock(s->lock);
-	return ok;
+	return set;
 }
 
 void svgaSleep(FBHW *h)
@@ -134,6 +199,7 @@ void svgaSleep(FBHW *h)
 	Svga *s = S(h);
 	IOLockLock(s->lock);
 	s->card.up = false;            // no command until svgaWake has made a new ring
+	s->again = 0;
 	IOLockUnlock(s->lock);
 }
 
@@ -142,31 +208,45 @@ void svgaRefresh(FBHW *h, bool *sent)
 {
 	Svga *s = S(h);
 	IOLockLock(s->lock);
-	if (s->card.up && s->shadow && s->vram) {
-		SvgaRect r[16];
-		const uint32_t n = svgaChanged(s->vram, s->card.stride, s->shadow, s->card.width, s->card.height, r, 16);
+	if (!s->card.up && s->again && !--s->again) setMode(h, h->curMode);
+	if (s->card.up && !s->watching) {
+		const uint64_t t0 = mach_absolute_time();
+		SvgaRect r[16] = {{0, 0, s->card.width, s->card.height}};
+		const uint32_t n = s->shadow ? svgaChanged(s->vram, s->card.stride, s->shadow, s->card.width, s->card.height, r, 16) : 1;
 		bool ok = true;
-		for (uint32_t i = 0; i < n && ok; i++) { ok = s->card.update(r[i]); s->rects++; s->pixels += (uint64_t)r[i].w * r[i].h; }
-		if (n && ok) { s->card.kick(); s->frames++; *sent = true; }
+		for (uint32_t i = 0; i < n && ok; i++) { ok = s->card.update(r[i]); s->st.rects++; s->st.pixels += (uint64_t)r[i].w * r[i].h; }
+		if (n && ok) { s->card.kick(); s->st.frames++; *sent = true; }
 		if (!ok) {
-			FB_LOG("svga: the card takes no more commands, its own watch takes over");
 			s->card.up = false;
-			s->io.wr(kSvgaRegTraces, 1);
+			if (s->resets++ < 8) s->again = 60;
+			else s->card.watch(true);
+			FB_LOG("svga: the card takes no more commands (%u. time), %s", s->resets, s->again ? "a new ring follows" : "its own watch takes over if it has one");
 		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		s->st.looks++;
+		s->st.us += ns / 1000;
 	}
 	IOLockUnlock(s->lock);
 }
 
-void svgaStats(FBHW *h, uint64_t *frames, uint64_t *rects, uint64_t *pixels) { *frames = S(h)->frames; *rects = S(h)->rects; *pixels = S(h)->pixels; }
+void svgaStats(FBHW *h, SvgaStats *st)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	*st = s->st;
+	IOLockUnlock(s->lock);
+}
 
-// The picture stays: whoever comes next finds a card that watches its memory by itself.
+// The picture stays: whoever comes next finds a card that watches its memory by itself, or one in VGA mode as the firmware left it.
 void svgaStop(FBHW *h)
 {
 	Svga *s = S(h);
 	if (!s) return;
 	IOLockLock(s->lock);
+	if (!s->card.watch(true) && !s->wasOn) s->card.off();
 	s->card.up = false;
-	s->io.wr(kSvgaRegTraces, 1);
+	s->again = 0;
 	IOLockUnlock(s->lock);
 }
 
