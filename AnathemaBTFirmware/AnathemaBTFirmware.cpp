@@ -399,7 +399,7 @@ void AnathemaBTFirmware::quiet()
 	IOLockLock(lock);
 	while (posted) {
 		IOLockUnlock(lock);
-		evtPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+		evtPipe->abort(IOUSBHostIOSource::kAbortSynchronous);          /* no client named: only control endpoints may, here it would abort nothing */
 		IOLockLock(lock);
 		uint64_t end;
 		clock_interval_to_deadline(100, kMillisecondScale, &end);
