@@ -515,7 +515,8 @@ static void test_transmit(void)
 			put_unaligned_le32(i, eth + 40);
 			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
 			int r = rtw_sta_tx(eth, len);
-			if (r == -EBUSY && lose) { rtw_os_lock(); full = S.in_flight > 200; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; rtw_os_unlock(); }
+			/* (busy is the queue in front of the ring: on a full machine it is, before the worker has put anything in the ring) */
+			if (r == -EBUSY && lose) { rtw_os_lock(); if (S.in_flight > 200) { full = true; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; } rtw_os_unlock(); }
 			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
 		}
 		rtw_os_lock();
