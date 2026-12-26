@@ -973,6 +973,8 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		count = cur_rp - ring->r.rp;
 	else
 		count = ring->r.len - (ring->r.rp - cur_rp);
+	if (count > skb_queue_len(&ring->queue))	/* ANX: past the last one it was given: read wrong */
+		return;
 
 	while (count--) {
 		skb = skb_dequeue(&ring->queue);
