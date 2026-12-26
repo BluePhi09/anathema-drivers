@@ -49,4 +49,8 @@ static inline int timingsafe_bcmp_anx(const void *a, const void *b, size_t n)
 #define aes_key_wrap anx_aes_key_wrap
 #define aes_key_unwrap anx_aes_key_unwrap
 #define pkcs5_pbkdf2 anx_pkcs5_pbkdf2
+#define AES_CMAC_Init anx_AES_CMAC_Init
+#define AES_CMAC_SetKey anx_AES_CMAC_SetKey
+#define AES_CMAC_Update anx_AES_CMAC_Update
+#define AES_CMAC_Final anx_AES_CMAC_Final
 #endif

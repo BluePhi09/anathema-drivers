@@ -169,6 +169,20 @@ void anx_wpa_default_ie(struct anx_wpa *w)
 	w->ie_len = sizeof ie;
 }
 
+void anx_wpa_pmf_ie(struct anx_wpa *w)
+{
+	static const uint8_t tail[] = {
+		0x80, 0x00,                             /* capabilities: management frame protection capable */
+		0x00, 0x00,                             /* no PMKID */
+		0x00, 0x0f, 0xac, 0x06,                 /* group management frames: BIP-CMAC-128 */
+	};
+
+	anx_wpa_default_ie(w);
+	memcpy(w->ie + w->ie_len - 2, tail, sizeof tail);
+	w->ie_len += (int)sizeof tail - 2;
+	w->ie[1] = (uint8_t)(w->ie_len - 2);
+}
+
 /* the RSN element (48) in a list of elements, with its length in *N, or NULL */
 static const uint8_t *find_rsn(const uint8_t *d, size_t len, size_t *n)
 {
@@ -200,6 +214,8 @@ void anx_wpa_reset(struct anx_wpa *w, const uint8_t aa[6], const uint8_t *ap_ies
 	w->gtk_len = w->gtk_idx = 0;
 	memset(w->gtk_rsc, 0, sizeof w->gtk_rsc);
 	explicit_bzero(w->gtk_in, sizeof w->gtk_in);
+	explicit_bzero(w->igtk, sizeof w->igtk);
+	w->igtk_id = 0;
 	w->ap_ie_len = 0;
 	rsn = find_rsn(ap_ies, ap_ies ? ap_ies_len : 0, &n);
 	if (rsn) {
@@ -299,6 +315,24 @@ static int parse_gtk(struct anx_wpa *w, const uint8_t *d, size_t n, const uint8_
 	return -1;
 }
 
+/* the IGTK KDE: 0xdd 28 00-0f-ac 09, key id (2), packet number (6), key (16). 1 when there is a valid one. Whether it is
+ * in use already is for anx_pmf_set_igtk() to say: it holds the counters */
+static int parse_igtk(struct anx_wpa *w, const uint8_t *d, size_t n)
+{
+	const uint8_t *e = d + n;
+
+	while (d + 2 <= e && !(d[0] == 0xdd && d[1] == 0) && d + 2 + d[1] <= e) {
+		if (d[0] == 0xdd && d[1] == 4 + 24 && d[2] == 0x00 && d[3] == 0x0f && d[4] == 0xac && d[5] == 9) {
+			w->igtk_id = d[6] | d[7] << 8;
+			memcpy(w->igtk_ipn, d + 8, 6);
+			memcpy(w->igtk, d + 14, 16);
+			return w->igtk_id == 4 || w->igtk_id == 5;
+		}
+		d += 2 + d[1];
+	}
+	return 0;
+}
+
 int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out, size_t *out_len)
 {
 	uint8_t pkt[512];
@@ -356,6 +390,8 @@ int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out
 		w->replay_set = 1;
 		if (parse_gtk(w, pkt + K_DATA, dlen, pkt + K_RSC) == 1)
 			ev |= ANX_WPA_EV_INSTALL_GTK;
+		if (parse_igtk(w, pkt + K_DATA, dlen))
+			ev |= ANX_WPA_EV_INSTALL_IGTK;
 		*out_len = build_reply(pkt, EAPOL_KEY_DESC_V2 | EAPOL_KEY_PAIRWISE | EAPOL_KEY_KEYMIC | EAPOL_KEY_SECURE,
 		    NULL, NULL, 0, w->ptk, out);
 		w->done = 1;
@@ -376,5 +412,6 @@ int anx_wpa_input(struct anx_wpa *w, const uint8_t *in, size_t len, uint8_t *out
 	w->replay_set = 1;
 	*out_len = build_reply(pkt, EAPOL_KEY_DESC_V2 | EAPOL_KEY_KEYMIC | EAPOL_KEY_SECURE, NULL, NULL, 0, w->ptk,
 	    out);
-	return ANX_WPA_EV_SEND | (newkey ? ANX_WPA_EV_INSTALL_GTK : 0);
+	return ANX_WPA_EV_SEND | (newkey ? ANX_WPA_EV_INSTALL_GTK : 0) |
+	    (parse_igtk(w, pkt + K_DATA, dlen) ? ANX_WPA_EV_INSTALL_IGTK : 0);
 }
