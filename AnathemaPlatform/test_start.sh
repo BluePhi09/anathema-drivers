@@ -1,0 +1,30 @@
+#!/bin/bash
+# test_start.sh: test_start.cpp with AnathemaPlatform.cpp itself, then once more with a deliberate mistake for each cure:
+# every one has to be noticed. SRC=DIR: the driver in another folder (then without the mistakes)
+set -euo pipefail
+cd "$(dirname "$0")"
+S=$(cd "${SRC:-.}" && pwd); O=$(mktemp -d); trap 'rm -rf -- "$O"' EXIT
+mkdir -p "$O/IOKit/pwr_mgt" "$O/IOKit/graphics" "$O/IOKit/hid" "$O/IOKit/acpi" "$O/pexpert"
+for h in $(sed -n 's/^#include <\(.*\)>/\1/p' "$S/AnathemaPlatform.cpp"); do : > "$O/$h"; done
+build() {       # the driver, the program
+    sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e '/^static inline .* \(inb_\|outb_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
+        -e '0,/^static IOACPIPlatformDevice/s//static uint8_t inb_(uint16_t) { return 0; }\nstatic void outb_(uint16_t, uint8_t) {}\n&/' "$1" > "$O/driver.inc"
+    ${CXX:-clang++} -std=gnu++17 -g -w -fpermissive -fsanitize=address,undefined -fno-sanitize=vptr -I"$O" -o "$2" test_start.cpp
+}
+export ASAN_OPTIONS=detect_leaks=0
+build "$S/AnathemaPlatform.cpp" "$O/t"; timeout 60 "$O/t"
+[ -z "${SRC:-}" ] || exit 0
+while IFS= read -r line; do
+    FROM="${line%% =>*}" TO="${line#*=>}" python3 -I -c 'import os,sys; s=open(sys.argv[1]).read(); f,t=(os.environ[k].replace("\\n","\n") for k in ("FROM","TO")); assert f in s, f; open(sys.argv[2],"w").write(s.replace(f,t,1))' "$S/AnathemaPlatform.cpp" "$O/wrong.cpp"
+    build "$O/wrong.cpp" "$O/w"
+    if timeout 60 "$O/w" >/dev/null 2>&1; then echo "NOT NOTICED: $line"; exit 1; fi
+done <<'M'
+        loop = IOWorkLoop::workLoop();\n =>        PMinit();\n        loop = IOWorkLoop::workLoop();\n
+        OSSafeReleaseNULL(made); =>
+        if (lock) IOLockFree(lock); =>
+        OSSafeReleaseNULL(brightnessKey); =>
+        OSSafeReleaseNULL(output); =>
+            panel->release();\n =>
+{ OSSafeReleaseNULL(panel); return false; } => return false;
+M
+echo "every mistake noticed"

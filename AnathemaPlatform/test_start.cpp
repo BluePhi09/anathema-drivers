@@ -1,0 +1,195 @@
+/* Every start in AnathemaPlatform.cpp with each of its steps refused in turn: the driver itself, on a made-up IOKit whose
+ * n-th request fails. A start that fails has to leave the power tree, no timer, and nothing it took. Run: test_start.sh */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+static int failAt; static std::string failed;       // which request is refused; what it was
+static bool refused(const char *what) { if (!failAt || --failAt) return false; failed = what; return true; }
+
+typedef int IOReturn; typedef uint32_t IOOptionBits, UInt32; typedef uint8_t UInt8; typedef int32_t SInt32; typedef uint64_t UInt64; typedef size_t vm_size_t;
+typedef uint64_t clock_sec_t; typedef uint32_t clock_nsec_t, clock_usec_t; typedef int IOHIDReportType;
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory };
+enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, IOPMAckImplied = 0, kIORegistryIterateRecursively = 1,
+       kIOACPIMessageDeviceNotification = 77, kIOACPIAddressSpaceIDEmbeddedController = 3, kIODirectionOut = 2, kIOHIDReportTypeInput = 0,
+       kIODisplayPowerStateOff = 0, kIODisplayPowerStateMinUsable, kIODisplayPowerStateOn, kIOPMClamshellClosed = 1, kIOPMClamshellOpened = 2,
+       kIOPMMessageClamshellStateChange = 3, kClamshellStateBit = 1, kClamshellSleepBit = 2 };
+#define kIODisplayParametersKey "IODisplayParameters"
+#define iokit_vendor_specific_msg(n) (0x1000 + (n))
+#define kIODisplayBrightnessKey "brightness"
+#define kIODisplayPowerStateKey "dsyp"
+#define kIODisplayEDIDKey "IODisplayEDID"
+#define kAppleClamshellStateKey "AppleClamshellState"
+#define kAppleClamshellCausesSleepKey "AppleClamshellCausesSleep"
+
+static int objects, locks;
+struct OSObject {
+    mutable int refs;
+    void *operator new(size_t n) { return calloc(1, n); }
+    void operator delete(void *p) { ::free(p); }
+    OSObject() : refs(1) { objects++; }
+    virtual ~OSObject() { objects--; }
+    virtual void free() { delete this; }
+    void retain() const { refs++; }
+    void release() const { if (!--refs) const_cast<OSObject *>(this)->free(); }
+    virtual const char *kind() const { return ""; }
+    const OSObject *metaCast(const char *k) const { return strcmp(k, kind()) ? nullptr : this; }
+};
+#define OSDynamicCast(T, o) dynamic_cast<T *>((OSObject *)(o))
+#define OSSafeReleaseNULL(o) do { if (o) (o)->release(); (o) = nullptr; } while (0)
+#define OSTypeAlloc(T) (refused("alloc " #T) ? nullptr : new T)
+#define OSDeclareDefaultStructors(T)
+#define OSDeclareAbstractStructors(T)
+#define OSDefineMetaClassAndStructors(T, S)
+#define OSDefineMetaClassAndAbstractStructors(T, S)
+static SInt32 OSIncrementAtomic(volatile SInt32 *v) { return (*v)++; }
+static SInt32 OSDecrementAtomic(volatile SInt32 *v) { return (*v)--; }
+struct OSString : OSObject { std::string s; template <class T = OSString> static T *make(const char *c) { if (refused("string")) return nullptr; T *o = new T; o->s = c; return o; } static OSString *withCString(const char *c) { return make(c); } };
+struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { return make<OSSymbol>(c); } };
+struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused("number")) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint64_t unsigned64BitValue() { return v; } uint32_t unsigned32BitValue() { return (uint32_t)v; } };
+struct OSData : OSObject { std::vector<uint8_t> b; const void *getBytesNoCopy() { return b.data(); } unsigned getLength() { return (unsigned)b.size(); } };
+struct OSArray : OSObject { std::vector<OSObject *> a; unsigned getCount() { return (unsigned)a.size(); } OSObject *getObject(unsigned i) { return a[i]; } void free() override { for (auto *o : a) o->release(); OSObject::free(); } };
+struct OSDictionary : OSObject {
+    static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } static OSDictionary *withDictionary(OSDictionary *) { return new OSDictionary; }
+    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K) { return nullptr; }
+};
+struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
+struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
+
+struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane;
+struct IORegistryEntry : OSObject {
+    static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
+    const char *getName() { return "test"; } void setName(const char *) {}
+    IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
+    template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K) { return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
+    template <class K> void removeProperty(K) {}
+};
+static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
+struct IORegistryIterator : OSObject { size_t at; static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return refused("iterator") ? nullptr : new IORegistryIterator; } IORegistryEntry *getNextObject() { return at < plane.size() ? plane[at++] : nullptr; } };
+struct IOPMPowerState { unsigned long a, b, c, d, e[8]; };
+struct IOService; struct IOPMrootDomain;
+static std::set<IOService *> powerTree;             // who is called at a sleep
+static int gIOGeneralInterest;
+struct IOService : IORegistryEntry {
+    typedef IOReturn (*Interest)(void *, void *, UInt32, IOService *, void *, vm_size_t);
+    IOService *under; int attached;
+    virtual bool init() { return !refused("init"); }
+    virtual bool attach(IOService *p) { if (refused("attach")) return false; under = p; attached++; return true; }
+    virtual void detach(IOService *) { attached--; }
+    virtual bool start(IOService *) { return !refused("start"); }
+    virtual void stop(IOService *) {}
+    virtual bool terminate(IOOptionBits = 0) { return true; }
+    virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
+    virtual IOReturn message(UInt32, IOService *, void * = nullptr) { return kIOReturnUnsupported; }
+    virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
+    void registerService() {}
+    void PMinit() { powerTree.insert(this); } void PMstop() { powerTree.erase(this); }
+    void joinPMtree(IOService *) {} void makeUsable() {} void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
+    unsigned long getPowerState() { return 2; }
+    template <class A> void registerInterest(int, A, void *) {}
+    IOService *getPlatform() { return this; }
+    static IOPMrootDomain *getPMRootDomain() { return nullptr; }
+    static OSDictionary *serviceMatching(const char *) { return nullptr; } static OSIterator *getMatchingServices(OSDictionary *) { return nullptr; }
+    static IOService *copyMatchingService(OSDictionary *) { return nullptr; }
+    template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { return 0; }
+    void free() override { if (powerTree.count(this)) { puts("  FAILED: freed while in the power tree"); exit(1); } OSObject::free(); }
+};
+struct IOPMrootDomain : IOService { IOReturn receivePowerNotification(UInt32) { return 0; } };
+struct IOACPIAddress { uint64_t addr64; };
+struct IOACPIPlatformDevice : IOService {
+    std::map<std::string, std::function<OSObject *()>> says; std::string id;
+    const char *kind() const override { return "IOACPIPlatformDevice"; }
+    bool compareName(OSString *s, OSString **) { return s->s == id; }
+    IOReturn validateObject(const char *n) { return says.count(n) ? kIOReturnSuccess : kIOReturnNotFound; }
+    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject ** = nullptr, int = 0, int = 0) { if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
+    void *handler;
+};
+struct IOPMPowerSource : IOService {
+    void setBatteryInstalled(bool) {} void setExternalConnected(bool) {} void setExternalChargeCapable(bool) {} void setIsCharging(bool) {} void setCurrentCapacity(unsigned) {}
+    void setMaxCapacity(unsigned) {} void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned) {} void setTimeRemaining(int) {} void setAtCriticalLevel(bool) {}
+    void setAtWarnLevel(bool) {} void updateStatus() {} void setAdapterInfo(int) {} void setLocation(int) {} void setManufacturer(const OSSymbol *) {} void setModel(const OSSymbol *) {} void setDeviceName(const OSSymbol *) {} void setSerial(const OSSymbol *) {}
+    bool settingsChangedSinceUpdate; template <class... A> void setPSProperty(A...) {}
+};
+struct IOMemoryDescriptor : OSObject {};
+struct IOBufferMemoryDescriptor : IOMemoryDescriptor { static IOBufferMemoryDescriptor *withBytes(const void *, size_t, int) { return refused("buffer") ? nullptr : new IOBufferMemoryDescriptor; } };
+struct IOHIDDevice : IOService {
+    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;
+    bool start(IOService *p) override { IOMemoryDescriptor *d = nullptr; if (!IOService::start(p) || newReportDescriptor(&d) || !d) return false; d->release(); return true; }
+    virtual OSString *newTransportString() const { return nullptr; } virtual OSString *newManufacturerString() const { return nullptr; } virtual OSString *newProductString() const { return nullptr; }
+    virtual OSNumber *newVendorIDNumber() const { return nullptr; } virtual OSNumber *newProductIDNumber() const { return nullptr; } virtual OSNumber *newLocationIDNumber() const { return nullptr; }
+    IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { return 0; }
+};
+struct IODisplay : IOService { template <class... A> static bool addParameter(A...) { return true; } template <class... A> static bool setParameter(A...) { return true; } };
+struct IODisplayParameterHandler : IOService {
+    virtual bool setDisplay(IODisplay *) { return true; } virtual bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32) { return false; }
+    virtual bool doDataSet(const OSSymbol *, OSData *) { return false; } virtual bool doUpdate() { return true; }
+};
+struct IOEventSource : OSObject {};
+struct IOWorkLoop : OSObject {
+    typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *); std::set<IOEventSource *> in;
+    static IOWorkLoop *workLoop() { return refused("work loop") ? nullptr : new IOWorkLoop; }
+    IOReturn addEventSource(IOEventSource *s) { if (refused("event source")) return kIOReturnNoMemory; s->retain(); in.insert(s); return 0; }
+    IOReturn removeEventSource(IOEventSource *s) { if (in.erase(s)) s->release(); return 0; }
+    IOReturn runAction(Action a, OSObject *t) { return a(t, nullptr, nullptr, nullptr, nullptr); }
+};
+static int armed;
+struct IOTimerEventSource : IOEventSource { bool on; template <class A> static IOTimerEventSource *timerEventSource(OSObject *, A) { return refused("timer") ? nullptr : new IOTimerEventSource; }
+    void setTimeoutMS(UInt32) { armed += !on; on = true; } void free() override { armed -= on; OSObject::free(); } };
+struct IOLock {}; static IOLock *IOLockAlloc() { if (refused("lock")) return nullptr; locks++; return new IOLock; } static void IOLockFree(IOLock *l) { locks--; delete l; } static void IOLockLock(IOLock *) {} static void IOLockUnlock(IOLock *) {}
+static int lines; static void IOLog(const char *, ...) { lines++; }
+static void IODelay(unsigned) {} static void IOSleep(unsigned) {} static void clock_get_uptime(uint64_t *t) { *t = 0; } static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
+static void clock_get_system_nanotime(clock_sec_t *s, clock_nsec_t *n) { *s = 0; *n = 0; }
+static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *u) { *s = 0; *u = 0; }
+static bool queries; static bool PE_parse_boot_argn(const char *n, void *v, int) { if (!queries || strcmp(n, "anec_query")) return false; *(uint32_t *)v = 100; return true; }
+
+#include "driver.inc"
+
+static int bad;
+static int holders() { int n = 0; for (auto *e : plane) n += e->refs; return n; }
+template <class T> static void every(const char *name, IOACPIPlatformDevice *on)
+{
+    int n = 1;
+    for (bool more = true; more; n++) {
+        const int had = objects, held = locks, ticking = armed, hold = holders();
+        on->handler = nullptr; failed.clear(); failAt = n; T *d = new T; lines = 0;
+        const bool up = d->start(on); more = !failAt; failAt = 0;
+        auto wrong = [&](const char *what) { printf("  FAILED: %s, request %d (%s): %s\n", name, n, failed.c_str(), what); bad++; };
+        if (up) {           // it does without that one, or nothing was refused; it stays, like the real ones
+            if (!more && powerTree.count(d) != (dynamic_cast<AnathemaPolled *>(d) != nullptr)) wrong("does not hear of a sleep");
+            continue;
+        }
+        if (powerTree.count(d)) { wrong("a dead service in the power tree"); powerTree.erase(d); }
+        if (on->handler) wrong("its handler stays with the firmware");
+        d->release();
+        if (objects != had) { printf("  %d objects left: ", objects - had); wrong("objects are left"); }
+        if (holders() != hold) wrong("a device is still held");
+        if (locks != held) wrong("a lock is left");
+        if (armed != ticking) wrong("a timer still runs");
+    }
+    printf("%s: %d requests refused in turn\n", name, n - 2);
+    if (n < 4) { puts("  FAILED: too few"); bad++; }
+}
+int main()
+{
+    auto number = [](uint64_t v) { return [v]() -> OSObject * { auto *o = new OSNumber; o->v = v; return o; }; };
+    auto *ec = new IOACPIPlatformDevice; ec->id = "PNP0C09"; ec->says["_REG"] = number(0);
+    auto *lid = new IOACPIPlatformDevice; lid->says["_LID"] = number(1);
+    auto *battery = new IOACPIPlatformDevice;
+    auto *panel = new IOACPIPlatformDevice; panel->says["_BCM"] = number(0); panel->says["_BQC"] = number(50);
+    panel->says["_BCL"] = []() -> OSObject * { auto *a = new OSArray; for (int v : {100, 50, 10, 50, 100}) { auto *n = new OSNumber; n->v = v; a->a.push_back(n); } return a; };
+    plane = {ec, lid, battery, panel};
+    every<AnathemaEC>("embedded controller", ec);
+    queries = true; every<AnathemaEC>("embedded controller with queries", ec); queries = false;
+    every<AnathemaBattery>("battery", battery);
+    every<AnathemaLid>("lid", lid);
+    every<AnathemaPanel>("panel", panel);
+    puts(bad ? "start: FAILED" : "start: ok");
+    return bad != 0;
+}
