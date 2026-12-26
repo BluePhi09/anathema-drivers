@@ -46,7 +46,7 @@ int IwlBackend::mldLinkConfig(uint32_t action, uint32_t changes, bool active)
 		l.short_slot = bp.shortSlot;
 		l.protection_flags = bp.erpProtect ? LINK_PROT_FLG_TGG_PROTECT : 0;
 		for (int i = 0; i < 4; i++) {
-			l.ac[i].cw_min = 15; l.ac[i].cw_max = 1023; l.ac[i].aifsn = 2; l.ac[i].fifos_mask = acFifoMask(i);
+			l.ac[i].cw_min = 15; l.ac[i].cw_max = 1023; l.ac[i].aifsn = 2; l.ac[i].fifos_mask = txFifoMask(i);
 		}
 		l.bi = cur.r.beaconInterval ? cur.r.beaconInterval : 100;
 		l.dtim_interval = l.bi * bp.dtimPeriod;

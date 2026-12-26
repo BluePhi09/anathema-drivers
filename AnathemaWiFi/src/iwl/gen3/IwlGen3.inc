@@ -33,6 +33,8 @@ void IwlBackend::rxPut(uint32_t slot, uint32_t vid)
 /* the buffer the device filled at ring position `slot` */
 uint32_t IwlBackend::rxVid(uint32_t slot) const
 {
+	if (bz)
+		return ((iwl_rx_completion_desc_bz *)rxUsed.va)[slot].rbid & 0xfff;
 	if (gen3)
 		return ((iwl_rx_completion_desc *)rxUsed.va)[slot].rbid & 0xfff;
 	return ((uint32_t *)rxUsed.va)[slot] & 0xfff;
@@ -47,7 +49,8 @@ bool IwlBackend::gen3RxSkip(uint32_t slot, uint32_t off)
 {
 	if (off)
 		return true;
-	bool more = ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags & IWL_RX_CD_FLAGS_FRAGMENTED;
+	bool more = (bz ? ((iwl_rx_completion_desc_bz *)rxUsed.va)[slot].flags :
+	    ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags) & IWL_RX_CD_FLAGS_FRAGMENTED;
 	bool skip = more || rxJoined;
 	rxJoined = more;
 	if (skip) {
@@ -141,6 +144,15 @@ bool IwlBackend::gen3LoadFirmware()
 	wr(CSR_IML_DATA_ADDR + 4, (uint32_t)(iml.pa >> 32));
 	wr(CSR_IML_SIZE_ADDR, fw.iml_len);
 	setBit(CSR_CTXT_INFO_BOOT_CTRL, CSR_AUTO_FUNC_BOOT_ENA);
+	if (bz) {
+		/* the ROM sets its LTR right here, and it is started by a bit of its own; the scratch word tells later
+		 * whether the card lost its power (iwl_trans_pcie_gen2_start_fw) */
+		wr(CSR_FUNC_SCRATCH, CSR_FUNC_SCRATCH_INIT_VALUE);
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_ROM_START);
+		rxWrite = kRxQueueSize - 8;
+		rxKick();
+		return true;
+	}
 	if (!dev->integrated)
 		setLtr();
 	else
@@ -163,7 +175,7 @@ bool IwlBackend::gen3LoadFirmware()
 	}
 	/* the receive buffers: the same free-buffer write index register as on the 22000 family */
 	rxWrite = kRxQueueSize - 8;
-	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	rxKick();
 	return true;
 }
 
@@ -238,6 +250,32 @@ int IwlBackend::gen3LoadPnvm()
 	return kWiFiOK;
 }
 
+/* the lower half of the scratch word is ours until the power goes (iwl_pci_resume); all ones: the card is gone */
+bool IwlBackend::bzPowerLost() const
+{
+	uint32_t v = rd(CSR_FUNC_SCRATCH);
+	return !(v & CSR_FUNC_SCRATCH_POWER_OFF_MASK) || v == 0xffffffff;
+}
+
+/* get_crf_id: CSR_HW_REV does not have the step of the chipset's own MACs, the CNVi's register has it. Bz-W, and Bz-U
+ * where it says A, take what is made for B */
+void IwlBackend::bzStep()
+{
+	const uint32_t type = IWL_HW_REV_TYPE(hwRev);
+	uint32_t step = 1;
+	if (type != IWL_MAC_TYPE_BZ && type != IWL_MAC_TYPE_BZ_W)
+		return;                         /* a card has its own */
+	if (type == IWL_MAC_TYPE_BZ) {
+		wrUmacPrph(WFPM_CTRL_REG, rdPrph(WFPM_CTRL_REG + IWL_GEN3_UMAC_PRPH_OFFSET) |
+		    WFPM_AUX_CTL_AUX_IF_MAC_OWNER_MSK);
+		uint32_t cnv = rdPrph(CNVI_AUX_MISC_CHIP);
+		step = CNVI_AUX_MISC_CHIP_MAC_STEP(cnv);
+		if (CNVI_AUX_MISC_CHIP_PROD_TYPE(cnv) == CNVI_AUX_MISC_CHIP_PROD_TYPE_BZ_U && !step)
+			step = 1;
+	}
+	hwRev |= step;
+}
+
 /* get_crf_id + map_crf_id: CSR_HW_RF_ID as it would read if the card's OTP had it, from the radio module's own
  * version register; 0 when that says nothing we know. The MAC has to own the auxiliary interface first. */
 uint32_t IwlBackend::crfRfId()
@@ -247,6 +285,7 @@ uint32_t IwlBackend::crfRfId()
 	uint32_t crf = rdPrph(gen3 ? SD_REG_VER_GEN2 : SD_REG_VER), cfg = rdPrph(WFPM_OTP_CFG1_ADDR + off), type;
 	switch (REG_CRF_ID_TYPE(crf)) {
 	case REG_CRF_ID_TYPE_GF: type = IWL_RF_TYPE_GF; break;
+	case REG_CRF_ID_TYPE_FM: type = IWL_RF_TYPE_FM; break;
 	case REG_CRF_ID_TYPE_HR_NONE_CDB_1X1: type = IWL_RF_TYPE_HR1; break;
 	case REG_CRF_ID_TYPE_HR_NONE_CDB:
 	case REG_CRF_ID_TYPE_HR_CDB: type = IWL_RF_TYPE_HR2; break;
@@ -268,8 +307,15 @@ void IwlBackend::gen3StopHandshake()
 {
 	if (!alive || fwDead)
 		return;
+	if (bz && bzPowerLost()) {
+		LOG("the card lost its power: nobody there to tell of the stop");
+		return;
+	}
 	resetDone = false;
-	wrUmacPrph(UREG_DOORBELL_TO_ISR6, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
+	if (bz)
+		wr(CSR_DOORBELL_VECTOR, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
+	else
+		wrUmacPrph(UREG_DOORBELL_TO_ISR6, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
 	for (int i = 0; i < 200 && !resetDone; i++) {
 		if (rd(CSR_MSIX_HW_INT_CAUSES_AD) & MSIX_HW_INT_CAUSES_REG_RESET_DONE) {
 			resetDone = true;

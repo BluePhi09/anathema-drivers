@@ -269,6 +269,43 @@ struct iwl_mcc_update_resp_v4 {                                                 
 } __attribute__((packed));
 static_assert(sizeof(iwl_mcc_update_cmd) == 28, "mcc update cmd");
 static_assert(sizeof(iwl_mcc_update_resp_v4) == 20, "mcc update resp v4");
+/* fw/api/nvm-reg.h (GPL-2.0 OR BSD-3-Clause): the capabilities grew to 32 bits */
+struct iwl_mcc_update_resp_v8 {                                                                       /* VER_8 */
+	uint32_t status;
+	uint16_t mcc, padding;
+	uint32_t cap;
+	uint16_t time, geo_info;
+	uint8_t source_id, reserved[3];
+	uint32_t n_channels;
+	/* uint32_t channels[n_channels] */
+} __attribute__((packed));
+static_assert(sizeof(iwl_mcc_update_resp_v8) == 24, "mcc update resp v8");
+
+struct iwl_mcc_answer { uint32_t status, n_channels, channels; uint16_t mcc; uint8_t source_id; };    /* channels: offset */
+/* the answer's header by the version the firmware declares; false: too short, a layout we do not know, or more channels
+ * than arrived (n is what arrived, never more than the buffer) */
+static inline bool iwl_mcc_parse(uint8_t ver, const void *rsp, uint32_t n, struct iwl_mcc_answer *a)
+{
+	if (ver > 8)
+		return false;
+	if (ver == 8) {
+		const struct iwl_mcc_update_resp_v8 *r = (const struct iwl_mcc_update_resp_v8 *)rsp;
+		if (n < sizeof *r)
+			return false;
+		a->status = r->status; a->mcc = r->mcc; a->source_id = r->source_id;
+		a->n_channels = r->n_channels; a->channels = (uint32_t)sizeof *r;
+	} else {
+		const struct iwl_mcc_update_resp_v4 *r = (const struct iwl_mcc_update_resp_v4 *)rsp;
+		if (n < sizeof *r)
+			return false;
+		a->status = r->status; a->mcc = r->mcc; a->source_id = r->source_id;
+		a->n_channels = r->n_channels; a->channels = (uint32_t)sizeof *r;
+	}
+	return a->n_channels <= (n - a->channels) / 4;
+}
+
+/* PHY_CONTEXT version 5 is version 4 with the second word of rxchain_info given to 320 MHz, which we leave 0 */
+static inline uint8_t iwl_phy_context_version(uint8_t declared) { return declared == 5 ? 5 : 4; }
 
 /* fw/api/coex.h, system.h, power.h, scan.h (GPL-2.0 OR BSD-3-Clause) */
 #define BT_COEX_WIFI                    0x3

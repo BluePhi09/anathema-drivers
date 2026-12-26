@@ -55,7 +55,8 @@ int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw)
 			} else if (le32(d) == IWL_SEP_PAGING) {
 				part = 2;
 			} else {
-				if (fw->n_rt == IWL_FW_MAX_SECTIONS)
+				if (fw->n_rt == IWL_FW_MAX_SECTIONS ||
+				    (part == 0 ? fw->n_lmac : part == 1 ? fw->n_umac : fw->n_paging) == IWL_FW_MAX_PART)
 					return IWL_FW_SECTIONS;
 				fw->rt[fw->n_rt].addr = le32(d);
 				fw->rt[fw->n_rt].data = d + 4;
@@ -110,5 +111,13 @@ uint8_t iwl_fw_cmd_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, 
 	for (uint32_t i = 0; i + 4 <= fw->cmd_ver_len; i += 4)
 		if (fw->cmd_ver[i] == cmd && fw->cmd_ver[i + 1] == group && fw->cmd_ver[i + 2] != 99)
 			return fw->cmd_ver[i + 2];
+	return def;
+}
+
+uint8_t iwl_fw_notif_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, uint8_t def)
+{
+	for (uint32_t i = 0; i + 4 <= fw->cmd_ver_len; i += 4)
+		if (fw->cmd_ver[i] == cmd && fw->cmd_ver[i + 1] == group && fw->cmd_ver[i + 3] != 99)
+			return fw->cmd_ver[i + 3];
 	return def;
 }

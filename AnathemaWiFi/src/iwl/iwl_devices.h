@@ -40,6 +40,7 @@ struct iwl_pci_dev {
 /* iwl_pci_dev.flags (gen3) */
 #define IWL_DEV_IMR     0x01      /* the platform has an IMR region (iwl_mac_cfg.imr_enabled) */
 #define IWL_DEV_MLD     0x02      /* the firmware has the MLD API only (MAC/LINK/STA_CONFIG, no MAC_CONTEXT/ADD_STA) */
+#define IWL_DEV_BZ      0x04      /* a Bz or Gl MAC (BE200, BE201) */
 
 /* CSR_HW_REV: bits 4..15 MAC type, bits 0..3 step (8000 family and later) */
 #define IWL_HW_REV_TYPE(v)      (((v) & 0x000fff0) >> 4)
@@ -63,11 +64,21 @@ struct iwl_pci_dev {
 #define IWL_MAC_TYPE_TY         0x42
 #define IWL_MAC_TYPE_SOF        0x43
 #define IWL_MAC_TYPE_MA         0x44
+#define IWL_MAC_TYPE_BZ         0x46
+#define IWL_MAC_TYPE_GL         0x47
+#define IWL_MAC_TYPE_BZ_W       0x4b
+#define IWL_RF_TYPE_FM          0x112
 #define IWL_RF_TYPE_GF          0x10d
 #define IWL_RF_TYPE_JF2         0x105
 #define IWL_RF_TYPE_JF1         0x108
 #define IWL_RF_TYPE_HR2         0x10a
 #define IWL_RF_TYPE_HR1         0x10c
+
+/* the MACs with the transport of the Bz family: other bits to wake, start and stop them */
+static inline int iwl_mac_is_bz(uint32_t type)
+{
+	return type == IWL_MAC_TYPE_BZ || type == IWL_MAC_TYPE_GL || type == IWL_MAC_TYPE_BZ_W;
+}
 
 #ifdef __cplusplus
 extern "C" {

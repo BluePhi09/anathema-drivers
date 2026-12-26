@@ -27,6 +27,7 @@ inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
+inline int kitLogs = 0;                          /* lines the driver has logged */
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
 inline bool kitDmaPageHigh = false;             /* a piece of one page or less lies above 4 GiB, whatever the mask (as in macOS 27.3) */
@@ -38,8 +39,15 @@ inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to ans
 static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static inline void IOLog(const char *fmt, ...)
 {
-	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a);
+	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
 	if (!kitQuiet) fputs(kitLastLog, stdout);
+}
+/* the boot arguments of the made-up PC: none, unless a test names one with a number */
+inline const char *kitBootArg = nullptr; inline uint32_t kitBootVal = 0;
+static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
+{
+	if (!kitBootArg || strcmp(n, kitBootArg) || len != 4) return false;
+	memcpy(v, &kitBootVal, 4); return true;
 }
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }
 static inline void IOSleep(unsigned ms) { kitMayBlock("IOSleep"); kitNs += ms * 1000000ull; if (kitOnSleep) kitOnSleep(); }

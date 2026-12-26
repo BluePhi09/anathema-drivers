@@ -38,6 +38,15 @@ NAMES = [
 ]
 
 
+# Wi-Fi 7 (BE200, BE201): not in a normal build, the driver takes these cards with the boot argument anxwifi7=1 only
+WIFI7 = [
+    "iwlwifi-gl-c0-fm-c0-92.ucode",
+    "iwlwifi-gl-c0-fm-c0.pnvm",
+    "iwlwifi-bz-b0-fm-c0-93.ucode",
+    "iwlwifi-bz-b0-fm-c0.pnvm",
+]
+
+
 def read(path):
     if path.endswith(".zst"):
         return subprocess.run(["zstd", "-dcf", path], check=True, stdout=subprocess.PIPE).stdout
@@ -46,6 +55,9 @@ def read(path):
 
 
 def main():
+    if sys.argv[1:] == ["--names-wifi7"]:
+        print("\n".join(WIFI7))
+        return
     if sys.argv[1:] == ["--names"]:
         print("\n".join(NAMES))
         return

@@ -26,6 +26,28 @@
 #define MSIX_HW_INT_CAUSES_REG_IML      IWL_BIT(1)
 #define MSIX_HW_INT_CAUSES_REG_RESET_DONE IWL_BIT(2)
 
+/* what Bz and Gl (BE201, BE200) have elsewhere (iwl-csr.h, iwl-prph.h) */
+#define CSR_FUNC_SCRATCH                0x02c
+#define CSR_FUNC_SCRATCH_INIT_VALUE     0x01010101
+#define CSR_FUNC_SCRATCH_POWER_OFF_MASK 0xffff
+#define CSR_MAC_ADDR_BASE_BZ            0x030
+#define CSR_DOORBELL_VECTOR             0x130
+#define CSR_GP_CNTRL_REG_FLAG_MAC_INIT                  IWL_BIT(6)
+#define CSR_GP_CNTRL_REG_FLAG_ROM_START                 IWL_BIT(7)
+#define CSR_GP_CNTRL_REG_FLAG_MAC_STATUS                IWL_BIT(20)
+#define CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ         IWL_BIT(21)
+#define CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS IWL_BIT(28)
+#define CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ    IWL_BIT(29)
+#define CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET               IWL_BIT(31)
+#define HBUS_TARG_WRPTR_RX_Q0           (512u << 16)
+#define MSIX_HW_INT_CAUSES_REG_TOP_FATAL_ERR IWL_BIT(3)
+#define MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ IWL_BIT(5)
+#define CNVI_AUX_MISC_CHIP              0xa200b0
+#define CNVI_AUX_MISC_CHIP_MAC_STEP(v)  (((v) & 0xf000000) >> 24)
+#define CNVI_AUX_MISC_CHIP_PROD_TYPE(v) ((v) & 0xfff)
+#define CNVI_AUX_MISC_CHIP_PROD_TYPE_BZ_U 0x930
+#define REG_CRF_ID_TYPE_FM              0x910
+
 /* the UMAC's peripheral registers are 0x300000 higher than on the 22000 family (umac_prph_offset) */
 #define IWL_GEN3_UMAC_PRPH_OFFSET       0x300000
 #define UREG_DOORBELL_TO_ISR6           0xa05c04
@@ -121,6 +143,7 @@ static_assert(sizeof(struct iwl_context_info_v2) == 104, "context info layout");
 /* receive: a free buffer (the tag is our 1-based id) and a filled one */
 struct iwl_rx_transfer_desc { uint16_t rbid; uint16_t reserved[3]; uint64_t addr; } IWL_PACKED;
 struct iwl_rx_completion_desc { uint32_t reserved1; uint16_t rbid; uint8_t flags; uint8_t reserved2[25]; } IWL_PACKED;
+struct iwl_rx_completion_desc_bz { uint16_t rbid; uint8_t flags; uint8_t reserved; } IWL_PACKED;
 #define IWL_RX_CD_FLAGS_FRAGMENTED      IWL_BIT(0)      /* the packet goes on in the next buffer */
 static_assert(sizeof(struct iwl_rx_transfer_desc) == 16 && sizeof(struct iwl_rx_completion_desc) == 32, "rx desc");
 

@@ -26,6 +26,9 @@ clang $CF test/test_rx_frame.c -o "$t/test_rx_frame"
 "$t/test_rx_frame"
 clang++ -std=gnu++17 $CF test/test_scan_channel.cpp -o "$t/test_scan_channel"
 "$t/test_scan_channel"
+clang $CF -c src/iwl/fw.c -o "$t/fw_versions.o"
+clang++ -std=gnu++17 $CF "$t/fw_versions.o" test/test_fw_versions.cpp -o "$t/test_fw_versions"
+"$t/test_fw_versions" ${BE_FW:-}                  # real files, optional: BE_FW="FILE..."
 clang++ -std=gnu++17 $CF test/test_scd_queue.cpp -o "$t/test_scd_queue"
 "$t/test_scd_queue"
 clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
@@ -130,3 +133,12 @@ clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-s
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
+# the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_bz"
+# a wrong answer about the country, on every generation: the card's own channels, one line, and it goes on
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_country.cpp $OI -o "$t/test_country"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
+OBJS=$OI INC=$t/rekey bash test/mutants_bz.sh
+# both front ends match the same cards, each Intel one has a row
+python3 -I test/test_ids.py

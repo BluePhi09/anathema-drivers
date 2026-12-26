@@ -4,6 +4,8 @@
 #   IWL_FW_DIR=dir with the firmware files (src/iwl/fw_blob.py --names; .ucode or .ucode.zst): every one found is
 #   embedded, and the backend picks the one for the chip it finds. Default /usr/lib/firmware.
 #   IWL_FW=path embeds that one file only (e.g. iwlwifi-cc-a0-77.ucode for an AX200-only build).
+#   WIFI7=1 embeds the files of the BE200 and BE201 too (fw_blob.py --names-wifi7); the driver takes these cards with the
+#   boot argument anxwifi7=1 only.
 # The firmware is Intel's (redistributable under its own licence, linux-firmware); it is embedded in the local build
 # only and is never committed.
 set -e
@@ -14,7 +16,7 @@ B=build; rm -rf "$B"; mkdir -p "$B"
 FWS=()
 if [ "${WIFI_FW:-}" = files ]; then QWX_FW_DIR=none; MT76_FW_DIR=none; RTW89_FW_DIR=none; RTW88_FW_DIR=none
 elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
-else for n in $(python3 -I $SRC/iwl/fw_blob.py --names); do
+else for n in $(python3 -I $SRC/iwl/fw_blob.py --names; [ -z "${WIFI7:-}" ] || python3 -I $SRC/iwl/fw_blob.py --names-wifi7); do
 	for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
 done; fi
 [ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW)" >&2; exit 1; }
