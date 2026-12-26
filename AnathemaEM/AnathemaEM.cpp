@@ -243,6 +243,7 @@ private:
     bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti;
     bool msiAllowed;         /* em_attach's PCI_FLAGS_MSI_ENABLED */
+    bool irqOff;             /* a wired line that somebody holds, see cardLost() */
     bool legacyIrq;          /* sc->legacy_irq */
     IntrMode intrMode;
     int intrIndex;
@@ -278,6 +279,9 @@ private:
     void updateLinkStatus();
     void readCounters();
     bool holdsRings();
+    bool listens();
+    void irqOn(bool on);
+    void cardLost();
     void watchdog();
     bool hwInit();
     void bringUp();
@@ -751,6 +755,7 @@ bool AnathemaEM::hwInit() {
     E1000_WRITE_REG(hw, RDT(0), kNumRx - 1);
 
     enabled = true;
+    irqOn(true);
     enableIntr();
 
     /* don't reset the PHY next time init gets called */
@@ -771,6 +776,33 @@ void AnathemaEM::bringUp() {
 bool AnathemaEM::holdsRings() {
     struct em_hw *hw = &sc.hw;
     return E1000_READ_REG(hw, TDLEN(0)) == kNumTx * sizeof(struct em_tx_desc);
+}
+
+/* does it take what we write? The interrupt mask is the one register that can be tried at any time */
+bool AnathemaEM::listens() {
+    struct em_hw *hw = &sc.hw;
+    E1000_WRITE_REG(hw, IMC, 0xFFFFFFFF);
+    bool off = !(E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK);
+    E1000_WRITE_REG(hw, IMS, IMS_ENABLE_MASK);
+    return off && (E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK) == IMS_ENABLE_MASK;
+}
+
+/* a message is sent once; only a wired line can stay held */
+void AnathemaEM::irqOn(bool on) {
+    if (intrMode != kIntrLegacy || !irq || on != irqOff) return;
+    irqOff = !on;
+    if (on) irq->enable(); else irq->disable();
+}
+
+/* It is gone, forgot our settings, or interrupts without end: leave it alone until tick() starts it again. */
+void AnathemaEM::cardLost() {
+    irqOn(false);
+    if (!enabled) return;
+    enabled = false;
+    sc.hw.phy_reset_disable = FALSE;
+    if (anaFailed(&card)) LOG("the card %s", !anaAnswers(&card) ? "does not answer any more" :
+        holdsRings() ? "interrupts for nothing, starting it again" : "lost its settings, starting it again");
+    if (linkActive) { linkActive = false; linkSpeed = linkDuplex = 0; setLinkStatus(kIONetworkLinkValid); }
 }
 
 /* em_stop */
@@ -1106,12 +1138,12 @@ bool AnathemaEM::interruptFilter(IOFilterInterruptEventSource *) {
     if (intrMode == kIntrMSIX) return true;   /* our own vector; EIAC already cleared its cause */
     /* a shared line can fire while the work loop has our causes masked: reading ICR then would throw away causes
      * latched in the meantime, so leave it alone */
-    if (intrMode == kIntrLegacy && !(E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK)) return false;
+    if (intrMode == kIntrLegacy && !(E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK)) return anaNotOurs(&card);
     uint32_t icr = E1000_READ_REG(hw, ICR);   /* reading clears */
-    if (icr == 0xFFFFFFFF) return false;
+    if (icr == 0xFFFFFFFF) return intrMode == kIntrLegacy && anaNotOurs(&card);
     uint32_t test = icr;
     if (hw->mac_type >= em_82571) test = icr & E1000_ICR_INT_ASSERTED;
-    if (!test) return false;
+    if (!test) return intrMode == kIntrLegacy && anaNotOurs(&card);
     E1000_WRITE_REG(hw, IMC, 0xFFFFFFFF);
     __sync_fetch_and_or(&pendingIcr, icr);
     return true;
@@ -1122,9 +1154,12 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
     struct em_hw *hw = &sc.hw;
     uint32_t icr = __sync_fetch_and_and(&pendingIcr, 0);
     if (intrMode == kIntrMSIX) icr |= E1000_READ_REG(hw, ICR);
+    if (anaLook(&card) && !(enabled && holdsRings() && listens())) { cardLost(); return; }
     if (!enabled) return;
+    uint32_t tx = txCons, rxAt = rxNext;
     txeof();
     rxeof();
+    if (intrMode == kIntrLegacy && anaIdle(&card, tx != txCons || rxAt != rxNext)) { cardLost(); return; }
     if (icr != 0xFFFFFFFF && (icr & (E1000_ICR_RXSEQ | E1000_ICR_LSC))) {
         anaBegin(&card, 2000);
         hw->get_link_status = 1;
@@ -1146,12 +1181,7 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     if (!up) return;
     src->setTimeoutMS(1000);
     anaBegin(&card, 2000);
-    if (enabled && !holdsRings()) {
-        if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
-        enabled = false;
-        sc.hw.phy_reset_disable = FALSE;
-        if (linkActive) { linkActive = false; linkSpeed = linkDuplex = 0; setLinkStatus(kIONetworkLinkValid); }
-    }
+    if (enabled && !holdsRings()) cardLost();
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
