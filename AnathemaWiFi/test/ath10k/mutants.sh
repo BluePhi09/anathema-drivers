@@ -68,7 +68,7 @@ try 'received frames without addresses' odd $K/htt_rx.c '		if (htt->rx_ring.in_o
 try 'more sent frames than the report holds' odd $K/htt_rx.c 'if (msdu_count > room) {' 'if (false) {'
 try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_bus(ar, false);
 		ath10k_ce_cancel_send_next(' '		ath10k_ce_cancel_send_next('
-try 'only ones is a crash of the firmware' goes $K/pci.c 'return val != 0xffffffff && (val' 'return (val'
+# ("only ones is no crash of the firmware" can't be seen alone: the poll looks for a card that is gone first, and the dump is waited for before the queues go)
 try 'a card that is gone is asked for ever' goes $K/pci.c '	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every' '	if (false) {	/* ANX: "every'
 try 'it has sent what it was never given' goes $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
 		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))' '		if (false)'

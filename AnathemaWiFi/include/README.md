@@ -97,3 +97,4 @@ delete backend
 | 1.4 | `anxwifi_backend_create()` picks the backend by PCI vendor (`src/backend_select.cpp`); `anxwifi_qwx_create()` for the Qualcomm WCN6855 and QCA6390. No change to the interface itself |
 | 1.5 | `setCountry(cc)` added at the end of `WiFiBackend`: "00" (nobody knows) until a front end passes the country someone gave. The default returns `kWiFiErrUnsupported`; the MediaTek and Intel backends implement it |
 | 1.6 | `WiFiBackendClient::wifiRadioBlocked(why)` added at the end, with an empty default, and `kWiFiErrRadioOff`: the machine's radio switch is off, or the card is too hot; called again with `kRadioFree` when the front end may `powerOn()`. The Intel backend calls it |
+| 1.7 | `kWiFiErrSlept`, for `wifiFatalError()` only: nothing failed, the machine slept and the card has to be started again (not counted as a failed start) |
