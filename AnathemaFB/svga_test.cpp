@@ -140,6 +140,9 @@ int main(int argc, char **argv)
 	{ Card c(16); SvgaCore<Card> s(c); CHECK(s.probe() && !s.setMode(800, 600)); }            // ring too small
 	{ Card c; c.stuck = true; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); bool ok = true; int n = 0;
 	  while (ok && n < 100000) { ok = s.update({0, 0, 1, 1}); n++; } CHECK(!ok && n == (65536 - 4096) / 20 + 0 + ((65536 - 4096) % 20 != 0)); }   // a card that stands still: refused, no endless loop
+	for (uint32_t next : {0u, 65536u, 0x7ffffffcu, 0xffffffffu, 293 * 4 + 1u}) {      // the ring's own write pointer comes from the card's memory
+		Card c; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); c.stuck = true;
+		c.ring[2] = next; CHECK(!s.update({0, 0, 1, 1}) && c.ring[2] == next); }
 	srand(1);
 	for (uint32_t pad : {0u, 13u}) {
 		Card c; c.pad = pad; SvgaCore<Card> s(c); CHECK(s.probe());
