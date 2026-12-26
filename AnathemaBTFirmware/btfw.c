@@ -31,8 +31,16 @@ void btfw_init(struct btfw *b, const struct btfw_ops *ops, void *ctx, enum btfw_
 
 enum btfw_state btfw_identify(struct btfw *b)
 {
-	b->nfiles = 0;
-	return b->maker == BTFW_INTEL ? btfw_intel_identify(b) : btfw_rtl_identify(b);
+	enum btfw_state st;
+	/* one lost or spoiled answer must not leave the chip off until somebody plugs it in again */
+	for (int i = 0;; i++) {
+		b->nfiles = 0;
+		st = b->maker == BTFW_INTEL ? btfw_intel_identify(b) : btfw_rtl_identify(b);
+		if (st != BTFW_FAILED || i == 2)
+			return st;
+		while (btfw_event(b, 1000) > 0)
+			;               /* a late answer is not the next command's */
+	}
 }
 
 int btfw_load(struct btfw *b)

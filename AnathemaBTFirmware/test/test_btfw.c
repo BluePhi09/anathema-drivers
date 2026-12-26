@@ -174,6 +174,7 @@ static void one_chip(const struct expected *e)
 			CHECK(!m.violation[0] && !balance, "%s", s);
 			CHECK(o.loaded || m.running == e->running, "%s: says loaded, is not", s);
 			CHECK(o.ms < 30000, "%s: %llu ms", s, (unsigned long long)o.ms);
+			CHECK(at > 1 || f == 3 || o.state == BTFW_NEEDS, "%s: given up after one answer", s);
 			if (o.loaded == 0 || m.running)
 				continue;
 			/* and once more after a USB reset, without the fault */
