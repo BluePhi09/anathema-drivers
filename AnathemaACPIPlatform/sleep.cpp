@@ -288,7 +288,9 @@ void AnathemaPlatform::sleepMachine(void) {
     AcpiLeaveSleepState(ACPI_STATE_S3);     // _WAK, the run-time GPEs, the power button
     restoreLinks();
     armDevices(false);
-    tried(!gStillAwake);
+    bool slept = !gStillAwake && !anacpiNeverSlept();
+    if (!slept) kprintf("AnathemaACPI: sleep %u, this PC did not enter S3\n", cycle);
+    tried(slept);
 
     // The root domain reads these next. Without a type it takes the wake for one of its own and leaves the display off
     // (a dark wake), so everything that is not a timer counts as the user.

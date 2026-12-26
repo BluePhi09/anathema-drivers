@@ -34,6 +34,7 @@ void     anacpiFindS3Block(void);
 bool     anacpiHasS3Block(void);       // without one there is no sleep
 uint64_t anacpiFirmwareMemory(uint64_t pa, uint64_t len);
 uint64_t anacpiWakeVector(void);
+bool anacpiNeverSlept(void);
 void     anacpiEnterLow(uint32_t pm1a, uint32_t pm1b);
 
 // ---- classes the SDK headers do not declare ----
