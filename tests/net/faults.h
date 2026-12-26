@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+// The fault list for network drivers, on the host (part of harness.cpp): the card answers all ones, never changes again, or
+// answers nonsense, also in the memory it writes to; the system refuses an allocation; stop() comes twice. In every case our
+// driver has to end each call soon, touch no memory but its own, keep the log short, give everything back, and work again
+// once the card does. Run by name: run.py -s gone,frozen,odd,nomem,twice [MODEL...]; SEED=n for other nonsense.
+#include <execinfo.h>
+
+static void costs(const char *when, uint64_t heldMax = kMaxHeld) {
+	for (auto &w : worst) check(w.second.spun <= kMaxSpin && w.second.held <= heldMax, "%s, %s: at most %.1f ms spinning without a pause, %.1f ms in all, %llu accesses", when, w.first.c_str(), w.second.spun / 1e3, w.second.held / 1e3, (unsigned long long)w.second.asked);
+	worst.clear();
+}
+static void noEnd(int) { void *at[24]; int n = backtrace(at, 24); printf("FAIL  %s: a call has no end\n", phase.c_str()); fflush(stdout); backtrace_symbols_fd(at, n, 1); _exit(6); }
+
+// ---- the card fails and comes back
+static uint32_t command = 2; static Fault nextFault;
+static void breakIt(Fault f) {        // while it is gone or answers nonsense it transfers nothing either
+	fault = f; uint32_t c = ccfg(4, 2); if (f == kOnes || f == kRandom) ccfgw(4, c & ~4u, 2);
+}
+static void faultNow() { breakIt(nextFault); }
+static void powerCycle() {            // it lost its power: everything in it is as at the start, IOPCIFamily gives it its addresses again
+	faultAt = 0; fault = kFine; mangle(0, 0, 4); stuckIrq = false; qmpDo("\"system_reset\""); usleep(100000); setupDevice(command); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0;
+}
+static void nonsense() {              // in the memory the card writes to; the frames' buffers are data anyway
+	std::vector<std::pair<uint64_t, uint64_t>> small; for (auto &l : live) if (l.second <= 65536) small.push_back(l);
+	if (small.empty()) return;
+	for (int i = 0; i < 8; i++) { auto &l = small[rnd() % small.size()]; uint32_t *w = (uint32_t *)(ram + l.first + (rnd() % (l.second / 4)) * 4); *w = oddValue(*w); }
+}
+static void use(unsigned ms, bool odd = false) {
+	for (unsigned i = 0; i < ms; i += 10) { if (i % 200 == 0 && waiting.size() < 600) timed("outputPacket", [] { queueFrame(serial++); });
+		if (odd) nonsense(); alarm(20); clockStep(10000000); pump(); sources(true, true); if (serviceAsked) drain(); }
+}
+static void fresh() { alarm(120); if (live.empty()) heap = heapBase; }
+static void stopIt(const char *what, bool gone = false) {
+	if (!drv) return;
+	timed("stop", [&] { if (gone) { bool defer = false; drv->didTerminate(nub, 0, &defer); } drv->stop(nub); });
+	for (auto *&s : drv->getWorkLoop()->src) if (s) { check(false, "%s: an event source is still on the work loop", what); s = NULL; }
+	if (fault == kFine || fault == kFrozen) check(!master(), "%s: bus mastering off", what);
+	Fault f = fault; if (f != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; waiting.clear();
+	check(live.empty(), "%s: all memory given back (%zu left)", what, live.size()); live.clear();
+}
+static bool startIt() {               // true: started
+	nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; bool ok = false;
+	timed("start", [&] { ok = drv->probe(nub, &s) && drv->start(nub); });
+	if (ok) { drv->registerWithPolicyMaker(drv); return true; }
+	check(!nub->isopen, "a start that failed closes the card");
+	if (fault != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; check(live.empty(), "a start that failed gives all memory back (%zu left)", live.size()); live.clear(); return false;
+}
+static void upDown(bool up) {
+	if (up) timed("enable", [] { drv->enable(nif); if (drv->fq) drv->fq->running = true; }); else { timed("disable", [] { drv->disable(nif); }); if (drv->fq) drv->fq->running = false; }
+}
+static bool works() {                 // quietly: do frames go both ways?
+	for (unsigned t = 0; t < 15000 && !(drv->link & kIONetworkLinkActive); t += 50) go(50);
+	go(1200); wire.clear(); up.clear(); uint32_t a = serial; serial += 20;
+	for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3); usleep(300); } for (int i = 0; i < 20; i++) { go(20); usleep(1000); }
+	return countGood(wire, true, a, serial) == 20 && countGood(up, false, a, serial) == 20;
+}
+static void again(const char *what) { // the card is back: by itself is best, down and up must do
+	drv->fq->flush(); drv->fq->stalled = false; bool self = works(), ok = self;
+	if (!self) { upDown(false); upDown(true); ok = works(); }
+	check(ok, "%s: works again%s", what, self ? " by itself" : ok ? ", but only after down and up" : ""); if (verbose || !self) printf("note  %s: back %s\n", what, self ? "by itself" : "only after down and up");
+}
+static void quietLog(const char *what, uint64_t from, unsigned most) { check(logged - from <= most, "%s: %llu lines in the log, at most %u", what, (unsigned long long)(logged - from), most); }
+
+static void failing(Fault f, const char *name) {
+	guards = true; signal(SIGALRM, noEnd); nextFault = f; command = ccfg(4, 2) & ~4u; std::string n = name; bool odd = f == kRandom; unsigned tries = odd ? 24 : 10;
+	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
+	fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
+	worst.clear(); check(works(), "before it");
+	// in use
+	uint64_t l = logged; stuckIrq = odd; breakIt(f); use(odd ? 300000 : 60000, odd); costs((n + " in use").c_str()); quietLog((n + " in use").c_str(), l, odd ? 400 : 12);
+	powerCycle(); again((n + " in use").c_str()); costs((n + " in use, back").c_str());
+	// asleep: gone, slow or odd when it wakes
+	upDown(false); drv->setPowerState(0, drv); breakIt(f); l = logged; timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); use(5000, odd); costs((n + " after waking").c_str());
+	powerCycle(); again((n + " after waking").c_str());
+	// down and up while it is gone
+	breakIt(f); use(1000, odd); for (int i = 0; i < 3; i++) { upDown(false); upDown(true); use(500, odd); } upDown(false); costs((n + ", down and up").c_str()); powerCycle(); upDown(true); check(works(), "%s, down and up: works afterwards", name);
+	// pulled out while in use
+	breakIt(f); use(3000, odd); upDown(false); stopIt((n + ", then stop()").c_str(), true); costs((n + ", then stop()").c_str()); powerCycle(); fresh();
+	// somewhere in the middle of start(), enable() and stop()
+	touched = 0; check(startIt(), "start()"); unsigned inStart = touched; touched = 0; upDown(true); unsigned inEnable = touched; go(3000); upDown(false); touched = 0; stopIt("stop()"); unsigned inStop = touched; worst.clear();
+	for (unsigned k = 0; k < tries; k++) { fresh(); faultAt = 1 + (uint64_t)inStart * k / tries + (k > 4 ? rnd() % 7 : k); bool up = startIt(); if (up) { upDown(true); use(1500, odd); upDown(false); stopIt((n + " during start()").c_str()); } powerCycle(); }
+	costs((n + " during start()").c_str(), 6000000);
+	for (unsigned k = 0; k < tries; k++) { fresh(); if (!startIt()) { check(false, "start() after a failed one"); continue; } faultAt = 1 + (uint64_t)inEnable * k / tries + (k > 4 ? rnd() % 7 : k); upDown(true); use(1500, odd); upDown(false); stopIt((n + " during enable()").c_str()); powerCycle(); }
+	costs((n + " during enable()").c_str(), 6000000);
+	for (unsigned k = 0; k < 5; k++) { fresh(); if (!startIt()) { check(false, "start() after a failed stop()"); continue; } upDown(true); go(50); upDown(false); faultAt = 1 + (uint64_t)inStop * k / 5; stopIt((n + " during stop()").c_str()); powerCycle(); }
+	costs((n + " during stop()").c_str());
+	fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "%s: works at the end", name); worst.clear(); alarm(0);
+}
+static void noMemory() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (drv) { upDown(false); stopIt("stop()"); } unsigned k = 1, refused = 0;
+	for (; k < 400; k++) { fresh(); powerCycle(); failed = 0; failAt = k; bool ok = startIt(); failAt = 0; if (!failed) { if (ok) stopIt("stop()"); break; } if (!ok) refused++; else { upDown(true); go(1500); upDown(false); stopIt("started without all it asked for"); } }
+	check(k > 5 && k < 400 && refused, "%u things refused in turn, start() said no to %u", k - 1, refused);
+	fresh(); powerCycle(); check(startIt(), "start() with memory again"); if (!drv) return; upDown(true); check(works(), "works with memory again");
+	for (int i = 0; i < 40; i++) { inject(serial + 500000 + i); failAt = 1 + i % 2; go(4); usleep(500); } failAt = 0; check(works(), "works after frames without memory"); alarm(0);
+}
+static void twice() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (!drv) { powerCycle(); if (!startIt()) return check(false, "start()"); upDown(true); }
+	drv->stop(nub); stopIt("stop() twice, in use"); powerCycle(); fresh();
+	for (int i = 0; i < 5; i++) { fresh(); check(startIt(), "start %d", i); if (!drv) return; upDown(true); check(works(), "start %d works", i); if (i & 1) upDown(false); stopIt("stop()", i == 2); }
+	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
+}
+static const struct { const char *name; std::function<void()> run; } faults[] = {
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+};

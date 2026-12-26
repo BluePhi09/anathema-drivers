@@ -18,6 +18,7 @@
 // linux/virtio_net.h is not C++
 struct virtio_net_hdr { uint8_t flags, gso_type; uint16_t hdr_len, gso_size, csum_start, csum_offset; };
 enum { VIRTIO_NET_HDR_F_NEEDS_CSUM = 1, VIRTIO_NET_HDR_GSO_TCPV4 = 1, VIRTIO_NET_HDR_GSO_TCPV6 = 4 };
+#include <execinfo.h>
 #include <deque>
 #include <functional>
 #include <map>
@@ -94,16 +95,26 @@ static void rule(const char *when, bool noneIsFine = false) {   // the one rule:
 }
 static std::map<uint32_t, unsigned> told;         // writes per register of the first window
 static std::function<void()> atBell;   // a look at the ring before the chip gets it
-static unsigned touched;      // accesses of the driver to its card
+static unsigned touched;
+// faults (faults.h): what the card answers instead of the truth, and what our driver spends on it
+enum Fault { kFine, kOnes, kFrozen, kRandom };
+static Fault fault; static unsigned faultAt; static void faultNow();
+static uint64_t slept, spun, asked, logged, sinceSleep, askedThen, longest; static bool guards, stuckIrq;   // longest: microseconds on the processor without a pause
+static uint32_t rnd() { static uint64_t x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (uint32_t)(x >> 16); }
+static uint32_t oddValue(uint32_t truth) { switch (rnd() & 7) { case 0: case 1: return 0; case 2: return ~0u; case 3: return rnd(); case 4: return truth; case 5: return truth ^ (1u << (rnd() & 31)); case 6: return rnd() & 0xffff; default: return rnd() & 0xf; } }
+static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
+	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
+	uint32_t v = fault == kOnes ? ~0u : fault == kRandom ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
+static void access() { touched++; asked++; if (faultAt && !--faultAt) faultNow(); }
+// touched: accesses of the driver to its card
 static const char *bootArg;   // what anx_off= says at this start
 int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
 static void noteCfg(unsigned off, uint32_t v, int size) {
-	touched++;
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
-	touched++;
+	access(); if (fault != kFine) return;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
@@ -114,8 +125,9 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	mwr(barAt[b] + off, v, size);
 }
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
-	touched++;
-	uint64_t v = mrd(barAt[b] + off, size);
+	access();
+	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
+	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
 	return v;
@@ -124,7 +136,7 @@ static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page;
 static void segv(int, siginfo_t *si, void *u) {
 	auto *uc = (ucontext_t *)u; uint8_t *a = (uint8_t *)si->si_addr; unsigned b = 0;
 	while (b < 6 && !(bar[b] && a >= bar[b] && a < bar[b] + barLen[b])) b++;
-	if (b == 6) { printf("FAIL  %s: crash at %p, address %p\n", phase.c_str(), (void *)uc->uc_mcontext.gregs[REG_RIP], (void *)a); fflush(stdout); _exit(4); }
+	if (b == 6) { printf("FAIL  %s: crash at %p, address %p\n", phase.c_str(), (void *)uc->uc_mcontext.gregs[REG_RIP], (void *)a); fflush(stdout); void *at[24]; backtrace_symbols_fd(at, backtrace(at, 24), 1); _exit(4); }
 	uint8_t *p = (uint8_t *)uc->uc_mcontext.gregs[REG_RIP]; bool op16 = false, rexw = false; int size;
 	for (;; p++) { if (*p == 0x66) op16 = true; else if (*p >= 0x40 && *p <= 0x4f) rexw = *p & 8; else if (*p != 0xf2 && *p != 0xf3 && *p != 0x2e && *p != 0x3e) break; }
 	bool plain = false;
@@ -145,10 +157,13 @@ static void trap(int, siginfo_t *, void *u) {
 void *kernel_task; static OSBoolean yes, no; OSBoolean *const kOSBooleanTrue = &yes, *const kOSBooleanFalse = &no;
 static void clockStep(uint64_t ns) { if (!ns) return; qt("clock_step %llu", (unsigned long long)ns); now += ns; }
 extern "C" {
-void IOSleep(unsigned ms) { clockStep(ms * 1000000ull); }
-void IODelay(unsigned us) { clockStep(us * 1000ull); }
-void IOLog(const char *fmt, ...) { va_list a; va_start(a, fmt); if (verbose) { printf("      [%8.3f] ", now / 1e9); vprintf(fmt, a); } va_end(a); }
-void *IOMalloc(size_t n) { return calloc(1, n); }
+static void stretch() { uint64_t n = spun - sinceSleep + asked - askedThen; if (n > longest) longest = n; }   // a register access is about a microsecond
+void IOSleep(unsigned ms) { stretch(); sinceSleep = spun; askedThen = asked; slept += ms * 1000ull; clockStep(ms * 1000000ull); }
+void IODelay(unsigned us) { spun += us; clockStep(us * 1000ull); }
+void IOLog(const char *fmt, ...) { logged++; va_list a; va_start(a, fmt); if (verbose) { printf("      [%8.3f] ", now / 1e9); vprintf(fmt, a); } va_end(a); }
+static unsigned failAt, failed;   // the failAt-th thing asked of the system from now on is refused
+int fakeFail(void) { if (!failAt || --failAt) return 0; failed++; return 1; }
+void *IOMalloc(size_t n) { return fakeFail() ? NULL : calloc(1, n); }
 void IOFree(void *p, size_t) { free(p); }
 #if !__GLIBC_PREREQ(2, 38)
 size_t strlcpy(char *d, const char *s, size_t n) { return snprintf(d, n, "%s", s); }
@@ -157,7 +172,7 @@ struct fake_mbuf { std::vector<uint8_t> d; fake_mbuf *next = NULL; size_t max = 
 size_t mbuf_pkthdr_len(mbuf_t m) { return m->d.size(); }
 int mbuf_copydata(mbuf_t m, size_t o, size_t n, void *out) { if (o + n > m->d.size()) return 1; memcpy(out, &m->d[o], n); return 0; }
 int mbuf_copyback(mbuf_t m, size_t o, size_t n, const void *in, int) { if (o + n > m->d.size()) m->d.resize(o + n); memcpy(&m->d[o], in, n); return 0; }
-int mbuf_allocpacket(int, size_t n, unsigned *, mbuf_t *m) { fake_mbuf **p = m; do { *p = new fake_mbuf; (*p)->max = 4096; (*p)->d.resize(4096); p = &(*p)->next; n -= n < 4096 ? n : 4096; } while (n); return 0; }
+int mbuf_allocpacket(int, size_t n, unsigned *, mbuf_t *m) { if (fakeFail()) return 12; fake_mbuf **p = m; do { *p = new fake_mbuf; (*p)->max = 4096; (*p)->d.resize(4096); p = &(*p)->next; n -= n < 4096 ? n : 4096; } while (n); return 0; }
 mbuf_t mbuf_next(mbuf_t m) { return m->next; }
 void *mbuf_data(mbuf_t m) { return &m->d[0]; }
 size_t mbuf_maxlen(mbuf_t m) { return m->max; }
@@ -170,22 +185,23 @@ static int forwards;
 int sysctlbyname(const char *name, void *out, size_t *, void *, size_t) { *(int *)out = !strcmp(name, "net.inet.ip.forwarding") && forwards; return 0; }
 }
 static const uint8_t POISON = 0xa7;
-IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::make(uint64_t n, uint64_t align) {
+IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::make(uint64_t n, uint64_t align) { if (fakeFail()) return NULL;
 	auto *m = new IOBufferMemoryDescriptor; if (align < 4096) align = 4096;
 	heap = (heap + align - 1) & ~(align - 1); m->pa = heap; m->len = n; m->va = ram + heap; heap += (n + 8191) & ~4095ull;   // a page between two
 	if (heap > ramSize) { printf("FAIL  the test's memory is used up\n"); _exit(3); }
+	if (guards) mprotect(m->va, (n + 4095) & ~4095ull, PROT_READ | PROT_WRITE), mprotect((uint8_t *)m->va + ((n + 4095) & ~4095ull), 4096, PROT_NONE);
 	memset(m->va, 0, n); live[m->pa] = n; return m;
 }
 void IOBufferMemoryDescriptor::free() {
 	check(!master(), "memory at %#llx given back while the chip may still transfer", (unsigned long long)pa);
-	live.erase(pa); memset(va, POISON, len); delete this;
+	live.erase(pa); memset(va, POISON, len); if (guards) mprotect(va, (len + 4095) & ~4095ull, PROT_NONE); delete this;
 }
-uint32_t IOPCIDevice::cfg(unsigned o, int s) { return ccfg(o, s); }
-void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { noteCfg(o, v, s); ccfgw(o, v, s); }
+uint32_t IOPCIDevice::cfg(unsigned o, int s) { access(); uint32_t v = ccfg(o, s); return fault == kOnes || fault == kRandom ? mangle(0xff000000u | o, v, s) : v; }
+void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { access(); if (fault == kOnes || fault == kRandom) return; noteCfg(o, v, s); ccfgw(o, v, s); }
 bool IOPCIDevice::setBusMasterEnable(bool on) { uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
 bool IOPCIDevice::setMemoryEnable(bool on) { uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
 UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
-IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
+IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { if (fakeFail()) return NULL; int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
 IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
 IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }
 IOReturn IOTimerEventSource::setTimeoutUS(UInt32 us) { due = now + us * 1000ull + 1; return 0; }
@@ -198,29 +214,42 @@ void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi) return; uint32_t
 
 static IOPCIDevice *nub; static IOEthernetController *drv; static IONetworkInterface *nif;
 static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up; static std::vector<uint32_t> upGood;
-mbuf_t IOEthernetController::allocatePacket(UInt32 n) { auto *m = new fake_mbuf; m->d.resize(n); return m; }
+mbuf_t IOEthernetController::allocatePacket(UInt32 n) { if (fakeFail()) return NULL; auto *m = new fake_mbuf; m->d.resize(n); return m; }
 void IOEthernetController::freePacket(mbuf_t m, IOOptionBits) { delete m; }
-bool IOEthernetController::attachInterface(IONetworkInterface **i, bool) { auto *n = new IOEthernetInterface; if (!configureInterface(n)) return false; *i = nif = n; return true; }
-UInt32 IONetworkInterface::inputPacket(mbuf_t m, UInt32 n, IOOptionBits, void *) { if (n) m->d.resize(n); upGood.push_back(m->good); up.emplace_back(); while (m) { mbuf_t x = m->next; up.back().insert(up.back().end(), m->d.begin(), m->d.end()); delete m; m = x; } return 1; }
+bool IOEthernetController::attachInterface(IONetworkInterface **i, bool) { if (fakeFail()) return false; auto *n = new IOEthernetInterface; if (!configureInterface(n)) return false; *i = nif = n; return true; }
+UInt32 IONetworkInterface::inputPacket(mbuf_t m, UInt32 n, IOOptionBits, void *) { if (n) m->d.resize(n); upGood.push_back(m->good); up.emplace_back(); size_t whole = 0; for (mbuf_t x = m; x; x = x->next) whole += x->d.size(); if (whole < 14 || whole > 65535 + 18) check(false, "a frame of %zu bytes handed up", whole);
+	while (m) { mbuf_t x = m->next; up.back().insert(up.back().end(), m->d.begin(), m->d.end()); delete m; m = x; } return 1; }
 UInt32 IOOutputQueue::flush() { unsigned n = waiting.size(); for (auto m : waiting) delete m; waiting.clear(); return n; }
 bool IOOutputQueue::service(IOOptionBits) { stalled = false; serviceAsked = true; return true; }
 UInt32 IOBasicOutputQueue::getSize() const { return waiting.size(); }
-static void drain() { serviceAsked = false; auto *q = drv->fq; while (q && q->running && !q->stalled && !waiting.empty()) { UInt32 r = drv->outputPacket(waiting.front(), NULL); if (r == kIOReturnOutputStall) { q->stalled = true; break; } waiting.pop_front(); } }
+// ---- what one call into the driver may cost
+struct Worst { uint64_t spun = 0, held = 0, asked = 0; };
+static std::map<std::string, Worst> worst;
+static const uint64_t kMaxSpin = 100000, kMaxHeld = 4500000;   // microseconds: spinning on a processor without a pause; holding the work loop, sleep included
+template <class F> static auto timed(const char *what, F f) {
+	struct Add { std::string w; uint64_t a, b, c; ~Add() {
+		stretch(); auto &x = worst[w]; uint64_t s = longest, h = spun - a + (asked - c) + slept - b;
+		if (s > x.spun) x.spun = s; if (h > x.held) x.held = h; if (asked - c > x.asked) x.asked = asked - c; } } add{what, spun, slept, asked};
+	if (guards) alarm(240); sinceSleep = spun; askedThen = asked; longest = 0; return f();
+}
+
+static void drain() { serviceAsked = false; auto *q = drv->fq; while (q && q->running && !q->stalled && !waiting.empty()) { UInt32 r = timed("outputPacket", [] { return drv->outputPacket(waiting.front(), NULL); }); if (r == kIOReturnOutputStall) { q->stalled = true; break; } waiting.pop_front(); } }
 
 static bool tap;                                  // on a tap device: each frame has a virtio_net_hdr in front, saying what is left to do or already checked
 static std::vector<virtio_net_hdr> wireHdr;
 static void pump() { static uint8_t b[70000]; ssize_t n; const size_t h = tap ? sizeof(virtio_net_hdr) : 0;
 	while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > (ssize_t)h) { wire.emplace_back(b + h, b + n); if (tap) { wireHdr.emplace_back(); memcpy(&wireHdr.back(), b, h); } } }
 static bool irqUp() {
+	if (stuckIrq) return true;
 	if (irqMsi) { volatile uint32_t *p = (volatile uint32_t *)(ram + msiPage); if (!*p) return false; *p = 0; return true; }
 	uint32_t c = ccfg(4, 4); return (c & (1u << 19)) && !(c & 0x400);
 }
 static void sources(bool interrupts, bool timers) {
-	auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
+	if (!drv) return; auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
 	for (unsigned i = 0; i < 16; i++) { auto *e = wl->src[i]; if (!e || !e->enabled) continue;
-		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; f->act(f->owner, f, 1); } }
-		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; k->act(k->owner, k, 1); } }
-		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; t->act(t->owner, t); } }
+		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
+		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; timed("interrupt", [&] { k->act(k->owner, k, 1); }); } }
+		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; timed("timer", [&] { t->act(t->owner, t); }); } }
 	}
 }
 static void go(unsigned ms, bool interrupts = true, bool timers = true) { while (ms--) { clockStep(1000000); pump(); sources(interrupts, timers); if (serviceAsked && timers) drain(); } }
@@ -316,6 +345,8 @@ static void quiet(const char *what, bool last = false) { if (last || !chip->keep
 static void down(bool goneAway = false) { if (goneAway) { bool defer = false; drv->didTerminate(nub, 0, &defer); check(!nub->isopen, "the card is gone: the driver has closed it"); }
 	drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
 
+#include "faults.h"
+
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
 	setvbuf(stdout, NULL, _IOLBF, 0); verbose = getenv("V") != NULL; netDir = argv[4];
@@ -397,6 +428,7 @@ int main(int argc, char **argv) {
 		drv->disable(nif); enable(); linkWait(12000); go(1500); live.clear(); memset(ram + heapBase, POISON, heap - heapBase); drv = NULL; waiting.clear();
 		uint32_t c = ccfg(4, 2); ccfgw(4, c & ~4u, 2); busOn = 0; for (int i = 0; i < 4; i++) { inject(910000 + i); usleep(3000); }
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
+	if (!trace && !want.empty()) for (auto &f : faults) if (on(f.name)) f.run();   // by name only: each may end the program
 	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(true); }
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }

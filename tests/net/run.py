@@ -36,14 +36,18 @@ def build(tree, drv, tmp, edits=()):
     k = d / f"Anathema{drv}"; src = [k / f"Anathema{drv}.cpp"]
     if drv in SUB: src += sorted((k / SUB[drv]).glob("*.c")) + sorted((k).glob("ix_glue.c"))
     else: src += [k / s for s in SHARED.get(drv) or []]
-    objs = []; flags = ["-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
+    objs = []; san = ["-fsanitize=address,bounds,shift-exponent,integer-divide-by-zero", "-fno-sanitize-recover=all"] if os.getenv("SAN") else []
+    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
     for s in src + [HERE / "harness.cpp"]:
         o = tmp / (s.name + ".o"); c = s.suffix == ".c"
         r = subprocess.run([os.getenv("CC", "clang") if c else os.getenv("CXX", "clang++"), *([] if c else ["-std=gnu++17", "-fpermissive"]), *flags, "-c", s, "-o", o], capture_output=True, text=True)
         if r.returncode: raise SystemExit(f"{drv}: {s.name} does not compile\n" + "\n".join(re.sub(r"^/.*/src/", "", l) for l in r.stderr.splitlines() if "error:" in l) + "\n"[:3000])
         objs.append(o)
-    subprocess.run([os.getenv("CXX", "clang++"), *objs, "-o", tmp / "t"], check=True)
+    subprocess.run([os.getenv("CXX", "clang++"), *objs, *san, "-rdynamic", "-o", tmp / "t"], check=True)
     return tmp / "t"
+
+
+os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0")   # the fake media dictionary keeps none
 
 
 def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
