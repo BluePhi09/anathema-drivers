@@ -109,6 +109,8 @@ bool developer_mode_state(void) { return 0; }
 bool research_mode_state(void) { return 0; }
 bool extended_research_mode_state(void) { return 0; }
 int restricted_execution_mode_state(void) { return 0; }
+struct fileglob { struct vnode *vp; };
+struct vnode *fg_get_vnode(struct fileglob *fg) { return fg->vp; }
 struct cs_blob *csvnode_get_blob(struct vnode *vp, off_t o) { return vp->csb; }
 unsigned int csblob_get_size(struct cs_blob *b) { return (unsigned int)b->len + 100; }
 int csblob_get_entitlements(struct cs_blob *b, void **s, size_t *n) {
@@ -248,7 +250,7 @@ static void mkprof(unsigned n, int id, const char *s, unsigned arg, unsigned fla
     prof_len = data0;
     prof[node0 + 8 * n + 16] = 1;
     for (unsigned op = 0; op < ANX_SB_OPS; op++)
-        if (op != ANX_OP_MACH_LOOKUP && (op < ANX_OP_FILE_READ_DATA || op > ANX_OP_FILE_WRITE_UNLINK)) w16(ANX_SB_HDR + 2 * op, n + 2);
+        if (op != ANX_OP_MACH_LOOKUP && op != ANX_OP_FILE_MAP_EXECUTABLE && (op < ANX_OP_FILE_READ_DATA || op > ANX_OP_FILE_WRITE_UNLINK)) w16(ANX_SB_HDR + 2 * op, n + 2);
     if (s) { w16(data0, (unsigned)strlen(s) + 1); strcpy((char *)prof + data0 + 2, s); prof_len = data0 + 2 + (uint32_t)strlen(s) + 1; }
 }
 static int call(struct proc *p, int n, void *arg) { struct proc *o = cur; cur = p; int e = anx_sbx_syscall(p, n, (user_addr_t)(uintptr_t)arg); cur = o; assert(!locked); return e; }
@@ -261,6 +263,11 @@ static int issue(struct proc *p, int type, const char *path, uint64_t fl, int pi
 }
 static int consume(struct proc *p, uint64_t *h) { uint64_t r[3] = { (uintptr_t)tok, strlen(tok) + 1, (uintptr_t)h }; *h = 99; return call(p, 6, r); }
 static int opens(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; int e = anx_v_open(0, v, 0, ANX_FREAD); cur = o; assert(!locked); return !e; }
+static int maps(struct proc *p, struct vnode *v, int prot) {
+    struct proc *o = cur; struct fileglob fg = { v }; int mp = 7; cur = p;
+    int (*h)(kauth_cred_t, struct fileglob *, void *, int, int, uint64_t, int *) = (int (*)(kauth_cred_t, struct fileglob *, void *, int, int, uint64_t, int *))(uintptr_t)anx_ops[36];
+    int e = h(0, &fg, 0, prot, 2, 0, &mp); cur = o; assert(!locked && mp == 7); return !e;
+}
 static int forks(struct proc *p, struct proc *c) { struct proc *o = cur; cur = p; int e = anx_fork_check(0, p); if (!e) anx_fork(0, c); cur = o; assert(!locked); return e; }
 static void exits(struct proc *p) { anx_exit(p); }
 
@@ -671,6 +678,23 @@ static void test_own(void) {
     exits(kid), exits(sys), exits(boxed), exits(ent), exits(late), exits(bad);
     init->pid = 9999;
 }
+/* launchd as platform code: the trust list is there, so ansb_enforce_own holds somebody */
+static void trusted_launchd(int on) { struct proc *i = proc_find(1); if (!i) i = mkproc("launchd", 0), i->pid = 1, i->refs++; i->tc = on; proc_rele(i); }
+/* a library may be mapped as code only from where the profile says so; as data, or when nothing is held, from anywhere */
+static void test_map(void) {
+    struct vnode *in = mkfile("/lib", VREG), *out = mkfile("/evil", VREG);
+    struct proc *app = mkproc("Map Helper", 501), *free_ = mkproc("free", 501), *rep = mkproc("reported", 501);
+    mkprof(1, ANX_F_PATH, "\x43/lib\x0f\x0a", 0, 5, 0); /* the compiled form of: starts with /lib */
+    assert(maps(free_, out, 5));
+    trusted_launchd(1);
+    anx_enforce_own = 0;
+    assert(!apply(rep, 0) && maps(rep, out, 5));
+    anx_enforce_own = 1;
+    assert(!apply(app, 0) && maps(app, in, 5) && !maps(app, out, 5) && !maps(app, out, 4) && maps(app, out, 1) && maps(app, out, 3));
+    assert(maps(app, 0, 5)); /* no file */
+    exits(app), exits(rep);
+    trusted_launchd(0), anx_enforce_own = 0;
+}
 static void test_sysctls(void) {
     struct proc *u = mkproc("sysctl", 501), *r = mkproc("sysctl", 0);
     int e;
@@ -810,6 +834,7 @@ int main(void) {
     test_budget();
     test_bulk();
     test_own();
+    test_map();
     test_sysctls();
     test_long_container();
     test_full_log();
