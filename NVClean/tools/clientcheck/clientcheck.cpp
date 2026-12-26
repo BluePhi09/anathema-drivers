@@ -62,7 +62,8 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
-extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
 extern "C" int model_slow_ms, model_solid, model_next_any;
 }
@@ -1210,6 +1211,26 @@ static void noMemoryToBind(int)
     CHECK(!waitPoints(&p, 1, 2000000000ull));
     CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(C));
 }
+// the card is gone: whoever waits for its work gets an answer, also where RM hasn't noticed; before, nothing ever ended these waits
+static void *execMany(void *rc) { while (!(*(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, nullptr, 0))); return nullptr; }
+static bool endsIn(pthread_t th, int s) { timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += s; return !pthread_timedjoin_np(th, nullptr, &t); }
+static void cardIsGone(int rmKnows)
+{
+    uint32_t h = 0, rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!syncNew(&h) && !chanNew(&raceCh));
+    if (rmKnows) { model_given_up = 1; model_hang = 1; } else model_fall_off();
+    agpu_sync s = { AGPU_SYNC_TIMELINE, h, 1 };
+    CHECK(!execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, &s, 1));
+    CHECK(!pthread_create(&th, nullptr, execMany, &rc));        // until the ring is full, and then it waits for room
+    agpu_sync_point p = { h, 0, 1 };
+    CHECK(waitPoints(&p, 1, 1000000000ull) == (uint32_t)kIOReturnTimeout);         // a lost read or two are nothing
+    CHECK(!waitPoints(&p, 1, 9000000000ull));
+    if (!endsIn(th, 9)) { CHECK(!"EXEC still waits for room"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnNoDevice);
+    CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
 // a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
 static void stuckDevice(int)
 {
@@ -2033,6 +2054,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
+        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 },
 #if LIMITS
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
@@ -2049,7 +2071,7 @@ int main(int argc, char **argv)
 #endif
 #endif
     };
-    int part[64], np = 0;
+    int part[72], np = 0;
     if (const char *only = getenv("PART")) {        // one of them alone
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;

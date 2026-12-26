@@ -597,6 +597,10 @@ int model_gpu(void)
 /* ---- stand-ins for the kext --------------------------------------------------------------------------------------------- */
 int nvc_mock(void) { return 0; }
 int nvc_bar1_taken(void) { return 0; }
+int model_given_up;             /* RM found the card gone (Xid 79) */
+int nvc_card_given_up(void) { return model_given_up; }
+/* the card falls off the bus: every register reads as all ones, and no work gets done any more */
+void model_fall_off(void) { __atomic_store_n(&boot0Reg, 0xffffffffu, __ATOMIC_RELEASE); model_hang = 1; }
 /* kms.c is not part of this model: nothing is lit */
 int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size) { (void)hClient; (void)hMem; (void)size; return 0; }
 NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool ramfc, nvc_chan_state *s)

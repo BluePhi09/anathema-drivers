@@ -1291,8 +1291,30 @@ uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
     return GPFIFO_ENTRIES - 1 - used;
 }
 
+/* The card is gone (fell off the bus, lost its power): then nothing it owes comes any more, and nobody writes an error notifier either: RM only
+ * gives the card up (osHandleGpuLost). A single lost read is nothing (cardlost.h), so all ones five times, a second apart: the desktop's
+ * own watch, which starts the PC again, needs three and goes first. Asked only while somebody waits for work. */
+#define GONE_LOOKS 5
+static int cardGone(void)
+{
+    static volatile NvU32 *reg;
+    static NvU64 next;
+    static NvU32 silent;
+    NvU64 now, at = __atomic_load_n(&next, __ATOMIC_ACQUIRE);
+    NvU32 n = __atomic_load_n(&silent, __ATOMIC_ACQUIRE);
+    if (n >= GONE_LOOKS) return 1;
+    if ((now = mk_now_ns()) < at || !nvc_the_dev ||
+        !__atomic_compare_exchange_n(&next, &at, now + 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
+    if (!reg) reg = mk_map_phys(nvc_the_dev->desc.bar[0].phys, 4, MK_CACHE_UNCACHED);
+    n = nvc_card_given_up() || (reg && *reg == 0xffffffffu) ? n + 1 : 0;
+    if (n == GONE_LOOKS) mk_log("accel: the card is gone: every channel ends here");
+    __atomic_store_n(&silent, n, __ATOMIC_RELEASE);
+    return n >= GONE_LOOKS;
+}
+
 int nvc_accel_chan_error(nvc_accel_chan *ch)
 {
+    if (!ch->dead && cardGone()) ch->dead = 1;
     /* NvNotification {timeStamp[2], info32 (the Xid), info16, status}: RM writes status 0xffff when it kills the channel */
     if (!ch->dead && ch->err && *(volatile NvU16 *)(ch->err + 14) == 0xffff) {
         ch->dead = 1;
