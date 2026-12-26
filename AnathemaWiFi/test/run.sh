@@ -34,6 +34,7 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)

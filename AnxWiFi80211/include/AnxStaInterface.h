@@ -66,6 +66,7 @@ private:
 	IOSkywalkTxCompletionQueue *txComp = nullptr;
 	IOSkywalkRxCompletionQueue *rxComp = nullptr;
 	bool queuesOnLoop = false, dpEnabled = false;
+	bool baseStarted = false;   /* the base class is between its start and its one stop */
 	bool running = false, ifEnabled = false;
 	IOReturn enableGated();
 	IOReturn disableGated();
