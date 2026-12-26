@@ -202,7 +202,7 @@ struct IOPCIDevice : IOService {
 	UInt32 configRead32(int o) { return cfg(o, 4); } UInt16 configRead16(int o) { return cfg(o, 2); } UInt8 configRead8(int o) { return cfg(o, 1); }
 	void configWrite32(int o, UInt32 v) { cfgw(o, v, 4); } void configWrite16(int o, UInt16 v) { cfgw(o, v, 2); } void configWrite8(int o, UInt8 v) { cfgw(o, v, 1); }
 	UInt32 extendedConfigRead32(uint64_t o) { return cfg(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { cfgw(o, v, 4); }
-	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool, bool = false) { return true; }
+	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool on, bool exclusive = false);
 	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } IOReturn enablePCIPowerManagement(IOOptionBits) { return 0; }
 	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; } bool isOpen(IOService * = NULL) override { return isopen; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int reg, IOOptionBits = 0); IODeviceMemory *getDeviceMemoryWithRegister(int reg);

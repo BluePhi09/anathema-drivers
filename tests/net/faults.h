@@ -67,6 +67,11 @@ static void blankConfig() {           // back from a loss of power, and nobody w
 	guards = true; signal(SIGALRM, noEnd); nextFault = kOnes; command = ccfg(4, 2) & ~4u; fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
 	check(works(), "before it"); breakIt(kOnes); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space");
 }
+static void idleLoss() {              // it loses its power while nobody sends: nothing but a look at the chip tells
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; check(works(), "before it"); go(3000); powerCycle(); go(12000);
+	wire.clear(); up.clear(); uint32_t a = serial; serial += 20; for (uint32_t i = a; i < serial; i++) { inject(i); go(3); usleep(300); } for (int i = 0; i < 20; i++) { go(20); usleep(1000); }
+	unsigned n = countGood(up, false, a, serial); check(n == 20, "power lost while idle: %u of 20 frames received afterwards, nothing sent", n);
+}
 static void stormy() {                // the card holds its line and reads nonsense: nobody can take the cause away
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (irqMsi) { printf("note  its interrupts are messages, no line to hold\n"); return; }
 	for (Fault f : {kOnes, kFrozen, kStale}) {
@@ -116,5 +121,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };

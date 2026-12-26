@@ -133,7 +133,14 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	return v;
 }
 static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
+static bool port(mcontext_t &m) {         // inl and outl trap too: the chip's I/O ports, at the same faults as its registers
+	uint8_t *p = (uint8_t *)m.gregs[REG_RIP]; uint32_t at = (uint16_t)m.gregs[REG_RDX]; if ((*p != 0xed && *p != 0xef) || at < 0xc000 || at >= 0xc600) return false;
+	access(); if (*p == 0xef) { if (fault == kFine || fault == kStale) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
+	else m.gregs[REG_RAX] = mangle(0xf0000000u | at, (uint32_t)qt("inl 0x%x", at), 4);
+	m.gregs[REG_RIP]++; return true;
+}
 static void segv(int, siginfo_t *si, void *u) {
+	if (port(((ucontext_t *)u)->uc_mcontext)) return;
 	auto *uc = (ucontext_t *)u; uint8_t *a = (uint8_t *)si->si_addr; unsigned b = 0;
 	while (b < 6 && !(bar[b] && a >= bar[b] && a < bar[b] + barLen[b])) b++;
 	if (b == 6) { printf("FAIL  %s: crash at %p, address %p\n", phase.c_str(), (void *)uc->uc_mcontext.gregs[REG_RIP], (void *)a); fflush(stdout); void *at[24]; backtrace_symbols_fd(at, backtrace(at, 24), 1); _exit(4); }
@@ -202,7 +209,9 @@ bool IOPCIDevice::setBusMasterEnable(bool on) { uint32_t c = ccfg(4, 2); cfgw(4,
 bool IOPCIDevice::setMemoryEnable(bool on) { uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
 UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
 IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { if (fakeFail()) return NULL; int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
-IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
+bool IOPCIDevice::setIOEnable(bool on, bool) { uint32_t c = ccfg(4, 2); if ((c & 1) != on) cfgw(4, on ? c | 1 : c & ~1u, 2); return c & 1; }
+IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; uint32_t v = ccfg(reg, 4); if (v & 1) { auto *m = new IODeviceMemory; m->pa = v & ~3u; m->len = 64; return m; }
+	if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
 IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }
 IOReturn IOTimerEventSource::setTimeoutUS(UInt32 us) { due = now + us * 1000ull + 1; return 0; }
 void IOFilterInterruptEventSource::enable() { enabled = true; }

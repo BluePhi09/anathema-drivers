@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
 MODELS = {
     "e1000e": ("EM", "", "e1000"), "i219": ("EM", "", "i219"), "i219-flush": ("EM", "device-id=0x156f,x-flush-required=on", "i219"), "i219-lpt": ("EM", "device-id=0x153a", "e1000"),
     "igb": ("EM", "", "igb"), "i210": ("EM", "", "igb"),
-    "e1000": ("GbE", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
+    "e1000": ("GbE", "", "e1000"), "e1000-em": ("EM", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
     "igc": ("IGC", "", "igc"), "x520": ("IX", "", "ix"), "x550": ("IX", "", "ix"),
     "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
     "rtl8168": ("RE", "", "re"), "rtl8125": ("RGE", "", "rge"), "rtl8126": ("RGE", "", "rge"), "ar8171": ("ALC", "", "alc"),
