@@ -329,8 +329,26 @@ int main(int argc, char **) {
         pad.inRead = [&] { o.run([&] { m.d->setPowerState(0, nullptr); }); };
         m.tick(); o.end();
         check(!m.d->timer->armed && !h->interrupt->on, paused ? "a pad that answers again: timer and interrupt are off" : "timer and interrupt are off");
-        m.d->setPowerState(1, nullptr);
+        m.d->setPowerState(1, nullptr); m.tick();
         check(m.d->timer->armed && h->interrupt->on, "both are on after waking");
+    }
+    puts("the controller has no power yet when the machine wakes");
+    {
+        Machine m;
+        m.wire(); m.multitouch(true);
+        m.d->setPowerState(0, nullptr);
+        registers[DW_COMP_TYPE / 4] = 0xffffffff; pad.refuses = 1 << 30; pad.mode = 0;
+        const int had = pad.refuses;
+        m.d->setPowerState(1, nullptr);
+        check(pad.refuses == had, "waking itself does not wait for the bus");
+        for (int i = 0; i < 200; i++) { m.dev()->due = m.d->now; m.tick(); }
+        check(had - pad.refuses < 1000, "a dead bus is not asked without end");
+        registers[DW_COMP_TYPE / 4] = DW_MAGIC; pad.refuses = 0;
+        for (int i = 0; i < 100; i++) { m.dev()->due = m.d->now; m.tick(); }
+        check(pad.mode == 3 && m.dev()->interrupt->on, "it gives fingers again once the controller is back");
+        const unsigned got = m.track()->got;
+        finger(true, 100, 0); AnathemaI2CHID::raised(m.d, m.dev()->interrupt, 1);
+        check(m.track()->got > got, "and they arrive");
     }
     puts("the driver is unloaded while it wakes");
     {
@@ -339,7 +357,7 @@ int main(int argc, char **) {
         m.d->setPowerState(0, nullptr);
         const unsigned had = pad.commands;
         beforeLock = [&] { if (pad.commands > had && !o.t.joinable()) o.run([&] { m.d->willTerminate(m.bus, 0); }); };
-        m.d->setPowerState(1, nullptr);
+        m.d->setPowerState(1, nullptr); m.tick();
         beforeLock = nullptr; o.end();
         check(o.done && !m.d->timer->armed && !m.dev()->interrupt->on, "timer and interrupt stay off");
     }
