@@ -83,6 +83,10 @@ static bool isEC(IOACPIPlatformDevice *d) {
 
 class AnathemaPolled : public IOService {
     OSDeclareAbstractStructors(AnathemaPolled)
+public:
+    // kextunload: the firmware holds on to the address space handler, timers run and others ask for these for good
+    bool terminate(IOOptionBits) override { return false; }
+private:
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
     UInt32 period;                  // 0: only when notified
@@ -137,6 +141,9 @@ static inline void outb_(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, 
 
 class AnathemaEC : public IOService {
     OSDeclareDefaultStructors(AnathemaEC)
+public:
+    bool terminate(IOOptionBits) override { return false; }
+private:
     IOLock *lock;
     uint16_t dataPort, commandPort;
     int failures;
@@ -584,6 +591,9 @@ OSDefineMetaClassAndStructors(AnathemaBacklight, IODisplayParameterHandler)
 
 class AnathemaPanel : public IOService {
     OSDeclareDefaultStructors(AnathemaPanel)
+public:
+    bool terminate(IOOptionBits) override { return false; }
+private:
     static bool hasBrightness(IOACPIPlatformDevice *d) {
         return d->validateObject("_BCL") == kIOReturnSuccess && d->validateObject("_BCM") == kIOReturnSuccess;
     }
