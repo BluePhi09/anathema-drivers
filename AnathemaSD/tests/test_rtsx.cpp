@@ -89,6 +89,7 @@ static void cardCommand(sd_os *o) {
 		return done(0x00ff8000 | (ready ? 1U << 31 | (o->sdhc ? 1U << 30 : 0) : 0), R3); }
 	uint8_t b[16] = {};
 	if (op == 2) { NEED(o->state == 2); o->state = 3; put(b, 120, 8, 3); const char *nm = "SD32M"; for (int i = 0; i < 5; i++) put(b, 96 - 8 * i, 8, nm[i]); put(b, 24, 32, o->serial); return lng(b); }
+	if (op == 10) { NEED(o->state == 3); put(b, 120, 8, 3); const char *nm = "SD32M"; for (int i = 0; i < 5; i++) put(b, 96 - 8 * i, 8, nm[i]); put(b, 24, 32, o->serial); return lng(b); }
 	if (op == 3) return done(0xabcd << 16 | 0x500, R1);
 	if (op == 9) { if (o->sdhc) { put(b, 126, 2, 1); put(b, 48, 22, 63); put(b, 80, 4, 9); } else { put(b, 80, 4, 10); put(b, 62, 12, 63); put(b, 47, 3, 7); } put(b, 84, 12, 0x5b5); return lng(b); }
 	if (op == 7) { o->selected = true; done(r1(o), R1B); o->state = 4; return; }

@@ -98,6 +98,13 @@ SDAlive::State SDAlive::look(SDHost *host)
 	return fUp ? AGAIN : DOWN;
 }
 
+void SDFlap::offline(uint64_t now)
+{
+	fShort = now - fSince < 3000000 ? fShort + 1 : 0;
+	uint32_t n = fShort > 3 ? fShort - 3 : 0;
+	fUntil = n ? now + (n < 4 ? 1000000ULL << n : 8000000) : 0;
+}
+
 const uint8_t SDRetry::fPauses[3] = { 20, 60, 180 };
 
 int SDCard::identify()
@@ -129,7 +136,13 @@ int SDCard::identify()
 	if ((e = cmd(MMC_ALL_SEND_CID, 0, SD_R2, fCID))) return e;
 	if ((e = cmd(SD_SEND_RELATIVE_ADDR, 0, SD_R6, r))) return e;
 	fRCA = SD_R6_RCA(r);
+	/* What macOS is told about the card stays for as long as it is in, so one misread register mustn't decide: a wrong size cuts
+	   off its files, a wrong name makes it another card after sleep. */
 	if ((e = cmd(MMC_SEND_CSD, MMC_ARG_RCA(fRCA), SD_R2, fCSD))) return e;
+	if ((e = cmd(MMC_SEND_CSD, MMC_ARG_RCA(fRCA), SD_R2, r))) return e;
+	for (int i = 0; i < 4; i++) if (r[i] != fCSD[i]) return SD_EIO;
+	if ((e = cmd(MMC_SEND_CID, MMC_ARG_RCA(fRCA), SD_R2, r))) return e;
+	if (!sameCard(r)) return SD_EIO;
 	for (int i = 0; i < 5; i++) {
 		char ch = (char)MMC_RSP_BITS(fCID, 96 - 8 * i, 8);
 		fName[i] = ch >= ' ' && ch < 127 ? ch : 0;
@@ -144,7 +157,8 @@ int SDCard::identify()
 	else return SD_EINVAL;
 	/* Both say how the card counts, blocks or bytes. A wrong answer here would write to the wrong place. */
 	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;
-	fReadOnly = !fHost->writable() || SD_CSD_PERM_WRITE_PROTECT(fCSD) || SD_CSD_TMP_WRITE_PROTECT(fCSD) || !(ccc & SD_CSD_CCC_BW);
+	int open = fHost->writable() + fHost->writable() + fHost->writable();
+	fReadOnly = open < 2 || SD_CSD_PERM_WRITE_PROTECT(fCSD) || SD_CSD_TMP_WRITE_PROTECT(fCSD) || !(ccc & SD_CSD_CCC_BW);
 
 	if ((e = cmd(MMC_SELECT_CARD, MMC_ARG_RCA(fRCA), SD_R1, r)) || (e = cmd(MMC_SEND_STATUS, MMC_ARG_RCA(fRCA), SD_R1, r))) return e;
 	if (r[0] & R1_LOCKED) { sdLog("the card is locked with a password"); return SD_EINVAL; }

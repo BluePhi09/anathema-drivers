@@ -91,6 +91,21 @@ private:
 	uint32_t fTries, fWait;
 };
 
+/*
+ * A loose contact, or a controller with a fault, makes a card come and go several times a second, and each time macOS starts half a
+ * dozen programs for it. After the fourth that stayed for less than three seconds it comes back only after 2, 4, then 8 seconds.
+ */
+class SDFlap {
+public:
+	void init() { fShort = 0; fSince = fUntil = 0; }
+	void online(uint64_t now) { fSince = now; }
+	void offline(uint64_t now);
+	bool ready(uint64_t now) const { return now >= fUntil; }
+private:
+	uint32_t fShort;
+	uint64_t fSince, fUntil;
+};
+
 class SDCard {
 public:
 	void init(SDHost *host) { fHost = host; fBlocks = 0; fRetries = 0; }

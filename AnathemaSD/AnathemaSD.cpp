@@ -143,6 +143,7 @@ private:
     RTSXHost rtsx;
     SDCard card;
     SDAlive alive;                                      // the controller
+    SDFlap flap;                                       // a card that comes and goes
     SDRetry again;                                      // a card that failed
     AnaPCIKept kept;
     uint32_t pciFlags;                                  // SDHC_F_...
@@ -187,6 +188,7 @@ bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, con
     else { sdhc.init(&os, flags, va, pa, list, pa + SDCARD_CHUNK); host = &sdhc; }
     card.init(host);
     alive.init();
+    flap.init();
     again.init();
     pciFlags = flags; standard = !reader;
     if (host->attach() || host->start()) return false;
@@ -363,6 +365,7 @@ void AnathemaSDSlot::goOnline() {
     readOnly = card.readOnly();
     witness->forget();
     online = true;
+    flap.online(sdNow());
     LOG("slot %d: %s, %llu MB, %u bit at %u MHz%s", number, card.name(), blocks >> 11, card.wide() ? 4 : 1, card.khz() / 1000, readOnly ? ", read only" : "");
     setProperty("Card", card.name());
     setProperty("Card Clock (kHz)", card.khz(), 32);
@@ -372,6 +375,7 @@ void AnathemaSDSlot::goOnline() {
 void AnathemaSDSlot::goOffline(const char *why) {
     if (online) {
         online = false;
+        flap.offline(sdNow());
         LOG("slot %d: %s", number, why);
         messageClients(kIOMessageMediaStateHasChanged, (void *)(uintptr_t)kIOMediaStateOffline);
     }
@@ -406,7 +410,7 @@ void AnathemaSDSlot::look() {
         again.init();
     }
     if (failed && again.due()) failed = false;
-    if (!here || online || ejected || failed) return;
+    if (!here || online || ejected || failed || !flap.ready(sdNow())) return;
     int e = SD_OK;
     for (int i = 0; i < 2; i++) {
         e = card.identify();

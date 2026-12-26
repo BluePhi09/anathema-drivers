@@ -18,7 +18,7 @@ struct sd_os {
 	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
 	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
-	bool csdLies = false, statusStays = false, noReset = false, oneReset = false, stuck = false, zero = false, taken = false;
+	bool csdLies = false, statusStays = false, noReset = false, oneReset = false, stuck = false, asked = false; int oddSwitch = 0, oddCSD = 0, oddCID = 0; bool zero = false, taken = false;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -81,7 +81,8 @@ static void command(sd_os *o, uint32_t v) {
 		NEED((v & 0x1b) == R2); raise(o, 1); return; }
 	if (op == 3) { done(0xabcd << 16 | 0x500, R1); return; }
 	if (op == 9) { NEED(o->arg >> 16 == 0xabcd); if (o->sdhc != o->csdLies) { put(r, 126, 2, 1); put(r, 48, 22, 127); put(r, 80, 4, 9); } else { put(r, 80, 4, 10); put(r, 62, 12, 63); put(r, 47, 3, 7); }
-		put(r, 84, 12, 0x5b5); put(r, 12, 1, o->tmpWP); NEED((v & 0x1b) == R2); raise(o, 1); return; }
+		put(r, 84, 12, 0x5b5); put(r, 12, 1, o->tmpWP); if (o->oddCSD && !--o->oddCSD) r[1] ^= 0x4000; NEED((v & 0x1b) == R2); raise(o, 1); return; }
+	if (op == 10) { NEED(o->arg >> 16 == 0xabcd && o->state == 3); put(r, 120, 8, 3); const char *nm = "SD64M"; for (int i = 0; i < 5; i++) put(r, 96 - 8 * i, 8, nm[i]); put(r, 24, 32, o->serial); o->asked = true; if (o->oddCID && !--o->oddCID) r[2] ^= 4; NEED((v & 0x1b) == R2); raise(o, 1); return; }
 	if (op == 7) { NEED(o->arg >> 16 == 0xabcd); o->selected = true; done(r1(o), R1); o->state = 4; return; }
 	NEED(o->selected);
 	if (op == 13) { NEED(o->arg >> 16 == 0xabcd); done(r1(o), R1); if (o->busy && !--o->busy) o->state = 4; return; }
@@ -126,7 +127,8 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	case 0x10: case 0x14: case 0x18: case 0x1c: return o->r[reg / 4];
 	case 0x20: { NEED(!o->pioWrite && o->pos + 4 <= o->fifo.size() && o->pioBlocks); uint32_t v; memcpy(&v, &o->fifo[o->pos], 4); o->pos += 4;
 		if (o->pos == o->fifo.size()) { o->pioBlocks = 0; if (o->state == 5) o->state = 4; raise(o, 2); } return v; }
-	case 0x24: return (o->in ? 3 << 16 : 0) | (o->writable ? 1 << 19 : 0) | (o->inhibit || o->taken || o->stuck ? 2 : 0) |
+	case 0x24: if (o->oddSwitch && o->asked && !--o->oddSwitch) return 1 << 16 | 1 << 17 | 1 << 18;
+		return (o->in ? 3 << 16 : 0) | (o->writable ? 1 << 19 : 0) | (o->inhibit || o->taken || o->stuck ? 2 : 0) |
 		(o->pioBlocks && o->in ? (o->pioWrite ? 1 << 10 : 1 << 11) : 0);
 	case 0x28: return o->hc;
 	case 0x29: return o->pwr;
@@ -240,6 +242,14 @@ int main() {
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); NEED(!B->o.pwr && !B->o.sig && !B->o.clk); NEED(B->h.start() == 0); NEED(B->c.identify() == 0); NEED(B->c.sameCard(cid)); B->sweep(); }
 	faults();
 	S("a bus of zeros never looks started, also not after a try") { NEED(B->up() == 0); B->o.zero = true; NEED(!B->h.started()); for (int i = 0; i < 3; i++) { NEED(B->h.start()); NEED(!B->h.started()); } B->o.zero = false; restart(&B->o); B->well(67); }
+	T("one misread size or name isn't believed") { for (int i : {1, 2}) { B->o.oddCSD = i; NEED(B->up() == SD_EIO); NEED(B->up() == 0 && B->c.blocks() == B->o.blocks()); } B->o.oddCID = 1; NEED(B->up() == SD_EIO); NEED(B->up() == 0); }
+	T("one misread switch isn't believed") { for (int i = 1; i < 8; i++) { B->o.asked = false; B->o.oddSwitch = i; NEED(B->up() == 0); NEED(!B->o.oddSwitch && !B->c.readOnly()); } }
+	S("a card that comes and goes gets slower") {
+		SDFlap f; f.init(); uint64_t t = 5000000; NEED(f.ready(t));
+		for (int i = 0; i < 3; i++) { f.online(t); f.offline(t += 400000); NEED(f.ready(t)); }
+		for (uint64_t want : {2, 4, 8, 8, 8}) { f.online(t); f.offline(t += 400000); NEED(!f.ready(t + want * 1000000 - 1) && f.ready(t + want * 1000000)); t += want * 1000000; }
+		f.online(t); f.offline(t += 3000000); NEED(f.ready(t)); f.online(t); f.offline(t += 1000); NEED(f.ready(t));
+	}
 	S("a card that failed gets three more tries, then waits to be pulled out") {
 		SDRetry a; a.init(); NEED(!a.due());
 		for (int want : {20, 60, 180}) { a.failed(); for (int i = 1; i < want; i++) NEED(!a.due()); NEED(a.due()); NEED(!a.due()); }

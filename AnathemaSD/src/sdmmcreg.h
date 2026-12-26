@@ -23,6 +23,7 @@
 #define MMC_GO_IDLE_STATE		0	/* R0 */
 #define MMC_SEND_OP_COND		1	/* R3 */
 #define MMC_ALL_SEND_CID		2	/* R2 */
+#define MMC_SEND_CID			10	/* R2 */
 #define MMC_SET_RELATIVE_ADDR   	3	/* R1 */
 #define MMC_SWITCH			6	/* R1B */
 #define MMC_SELECT_CARD			7	/* R1 */

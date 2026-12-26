@@ -103,3 +103,9 @@ sdhc.cpp	softReset(SDHC_RESET_CMD);\n\tsoftReset(SDHC_RESET_DAT);	softReset(SDHC
 sdhc.cpp	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) fEnabled = 0;	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) ;
 sdhc.cpp	e == SD_ETIMEDOUT && !sdHurry(fOS) &&	
 sdhc.cpp	sdHurry(fOS) || !fEnabled	sdHurry(fOS)
+sdcard.cpp	if (r[i] != fCSD[i]) return SD_EIO;	;
+sdcard.cpp	if (!sameCard(r)) return SD_EIO;	;
+sdcard.cpp	open < 2	open < 3
+sdcard.cpp	fSince < 3000000 ? fShort + 1 : 0	fSince < 3000000 ? fShort + 1 : fShort
+sdcard.cpp	fShort > 3 ? fShort - 3 : 0	fShort
+sdcard.cpp	n < 4 ? 1000000ULL << n : 8000000	1000000ULL << n

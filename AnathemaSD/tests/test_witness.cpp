@@ -39,7 +39,7 @@ struct Host : SDHost {
 		case 0: case 7: case 13: case 55: c->resp[0] = 4 << 9 | 1 << 8 | 1 << 5; return 0;
 		case 8: c->resp[0] = c->arg; return 0;
 		case 41: c->resp[0] = 0xc0ff8000; return 0;
-		case 2: put(96, 8, 'T'); return 0;
+		case 2: case 10: put(96, 8, 'T'); return 0;
 		case 3: c->resp[0] = 0xabcd0000; return 0;
 		case 9: put(126, 2, 1); put(48, 22, blocks() / 1024 - 1); put(84, 12, 0x5b5); return 0;
 		case 51: memset(buf.data(), 0, 8); return 0;
