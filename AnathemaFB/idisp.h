@@ -7,8 +7,9 @@
 // harness (harness/) give it register access and a delay through IDIO. It knows nothing of a 3D driver: whoever owns
 // the GGTT maps the pages of a surface and hands over its graphics address, and learns about vblanks from idIrq().
 //
-// Haswell is complete. Gen9 (Skylake .. Comet Lake) has only its tables and PLL maths here (idisp_gen9.h), NOT TESTED
-// on hardware, and idCanSetModes() is false for it, so it keeps the firmware's timing.
+// Haswell is complete. Gen9 (Skylake .. Comet Lake) keeps the firmware's timing (idCanSetModes() is false): its tables and
+// PLL maths (idisp_gen9.h) are not used yet. idisp_gen9.cpp turns its output off and on again for a sleeping display, with
+// the clocks and power wells left running. NOT TESTED on hardware, so only after idGen9Arm(), which the kext asks for by flag.
 #pragma once
 #include "fbmode.h"
 
@@ -57,6 +58,16 @@ struct IDState {
 	uint32_t dipCtl, avi[8];
 };
 
+// Gen9: every register of the running output, as read before it goes off (idisp_gen9.cpp has the list)
+const uint32_t kIDGen9Regs = 180;
+struct IDGen9Out {
+	bool armed;                       // idGen9Arm(): this output can be switched
+	bool silent;                      // the monitor didn't answer the last time: said once
+	uint8_t offFails;                 // the pipe didn't stop: after two the output is left on
+	uint8_t onFails;                  // since it last came on
+	uint32_t v[kIDGen9Regs];
+};
+
 struct IDisp {
 	IDIO io;
 	IDGen gen;
@@ -71,6 +82,7 @@ struct IDisp {
 	IDState fw;                       // as the firmware left it
 	IDState cur;                      // running now
 	IDSink sink;
+	IDGen9Out g9;
 	bool on;
 	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
 	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
@@ -116,6 +128,7 @@ bool idSetMode(IDisp *d, IDState *s);      // false: the output didn't run and t
 bool idRestoreFirmware(IDisp *d);
 bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
 bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
+bool idGen9Arm(IDisp *d);                  // Gen9: may idSetPower() switch this output? Only reads. false: says why
 bool idConnected(IDisp *d);
 bool idClockOn(IDisp *d);                  // the running output's clock is on. Without it a read of a pipe's register may never
                                            // return: ask before touching one

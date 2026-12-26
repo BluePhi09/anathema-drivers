@@ -391,6 +391,9 @@ bool intelStart(FBHW *h)
 		h->curMode = 0;
 	}
 
+	if (h->kind == kFBIntelGen9 && h->flags & kANFBGen9Off)
+		FB_LOG("intel: the output %s while the display sleeps", idGen9Arm(&in->d) ? "goes off" : "stays on");
+
 	if (h->kind == kFBIntelHSW && !(h->flags & kANFBNoCursor)) {
 		h->curBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, FB_CURSOR_DIM * FB_CURSOR_DIM * 4,
@@ -419,7 +422,7 @@ static void showing(FBHW *h, bool ours, uint32_t idx, uint32_t stride)
 }
 
 // ---- the display pipe's frames (flip.h): Haswell only
-static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
+static bool planeRuns(FBHW *h) { return I(h)->setsModes ? I(h)->d.on && idClockOn(&I(h)->d) : I(h)->d.on; }
 // Another CPU may turn the display off at any time, and a register of a pipe without a clock may never answer: the look at the
 // clock and the access are one, under the lock
 static uint32_t planeRd(FBHW *h, uint32_t r) { RegLock l(h); return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : (uint32_t)h->surfOffset; }
@@ -608,12 +611,15 @@ static void gaveUp(FBHW *h)
 }
 
 bool intelSetsModes(FBHW *h) { return I(h) && I(h)->setsModes; }
+bool intelSwitches(FBHW *h) { return I(h) && I(h)->d.g9.armed; }
+bool intelDark(FBHW *h) { return intelSwitches(h) && !I(h)->d.on && !I(h)->d.dead && I(h)->d.g9.onFails < 6; }
 
 // the output off (monitor sleeps) and on again. false: it came back at the firmware's mode, not at the current one
 bool intelPower(FBHW *h, bool on)
 {
 	Intel *in = I(h);
-	if (!in || !in->setsModes) return true;
+	if (!in) return true;
+	if (!in->setsModes) return !in->d.g9.armed || idSetPower(&in->d, on);
 	intelFlipHome(h, false);
 	h->curVisible = false;
 	if (on) flipBindAgain(h);
@@ -676,6 +682,7 @@ bool intelSetMode(FBHW *h, uint32_t idx)
 {
 	intelFlipHome(h, !I(h)->setsModes);
 	if (I(h)->setsModes) return setReal(h, idx);
+	if (!I(h)->d.on && !intelPower(h, true)) return false;         // else the output would come back with the old mode's registers
 	const FBMode &m = h->modes[idx];
 	uint32_t po = pipeOff(h->pipe), pf = (uint32_t)h->pipe * 0x800;
 	uint32_t stride = idx == 0 ? h->modes[0].srcW * 4 : m.srcW * 4;
@@ -719,7 +726,7 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
 	RegLock l(h);                                  // the clock must not go between the look at it and the last access
-	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
+	if (!in->d.on || (in->setsModes && !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
 	uint32_t pos = 0;
@@ -761,6 +768,7 @@ void intelStop(FBHW *h)
 		idIrqDisable(&in->d);
 		if (in->ours && idRestoreFirmware(&in->d)) showing(h, false, in->fwMode, in->fwStride);
 	}
+	else if (in->d.g9.armed && !in->d.on) idSetPower(&in->d, true);                  // Gen9: whoever draws next expects a picture
 	// memory the pipe may still read stays
 	if (in->fb && (!in->ours || !in->d.on)) {
 		ggttUnbind(h, in->fbGGTT, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);

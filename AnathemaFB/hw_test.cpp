@@ -119,7 +119,17 @@ uint32_t idEdidModes(const uint8_t *, uint32_t, FBMode *m, uint32_t) { memcpy((v
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
 bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
 bool idSetMode(IDisp *, IDState *) { return true; }
-bool idSetPower(IDisp *, bool) { return true; }
+static int armed, powers;
+static bool powerFails;
+bool idSetPower(IDisp *d, bool on)
+{
+	powers++;
+	if (!d->g9.armed || d->on == on) return true;
+	if (powerFails) return false;
+	d->on = on;
+	return true;
+}
+bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
 void idIrqEnable(IDisp *, bool, bool) {}
@@ -282,6 +292,45 @@ static void testSvgaWake()
 	}
 }
 
+// Gen9 with its flag: only the output's power, and nothing touches the pipe's registers while it is off
+static void testGen9Off()
+{
+	for (uint32_t flag : {0u, (uint32_t)kANFBGen9Off}) {
+		FBHW h;
+		firmware(&h, 1920, 1080, 1920 * 4 / 64);
+		h.kind = kFBIntelGen9;
+		h.deviceID = 0x1912;
+		h.flags = kANFBEnable | kANFBScaled | flag;
+		reg(PLANE_CTL) = ENABLE | 4u << 24;
+		reg(PLANE_SIZE) = 1079u << 16 | 1919;
+		armed = powers = 0;
+		CHECK(intelProbe(&h) && intelStart(&h) && !intelSetsModes(&h));
+		CHECK(armed == !!flag && intelSwitches(&h) == !!flag && !intelDark(&h));
+		if (!flag) {
+			CHECK(intelPower(&h, false) && intelPower(&h, true) && !powers && I(&h)->d.on);
+			intelStop(&h);
+			CHECK(!powers);
+			intelFree(&h);
+			continue;
+		}
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelDark(&h));
+		const std::vector<uint32_t> was = regs;
+		intelCursorState(&h, 10, 10, true);
+		CHECK(regs == was);
+		powerFails = true;                                        // the monitor isn't there: no mode set on a dark output
+		CHECK(!intelSetMode(&h, 0) && regs == was && intelDark(&h));
+		I(&h)->d.g9.onFails = 6;
+		CHECK(!intelDark(&h));                                     // no more tries
+		I(&h)->d.g9.onFails = 0;
+		powerFails = false;
+		CHECK(intelSetMode(&h, 0) && I(&h)->d.on && !intelDark(&h));
+		CHECK(intelPower(&h, false));
+		intelStop(&h);
+		CHECK(I(&h)->d.on);
+		intelFree(&h);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -291,5 +340,6 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
+	if (!only || only == 7) testGen9Off();
 	printf("hw: ok\n");
 }

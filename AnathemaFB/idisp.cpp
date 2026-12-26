@@ -22,13 +22,10 @@
 // WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS
 // OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-#include "idisp.h"
-
-#define LOG(d, ...) (d)->io.log((d)->io.ctx, __VA_ARGS__)
+#include "idisp_int.h"
+using namespace idi;
 
 namespace {
-
-const uint32_t ON = 1u << 31;
 
 // per transcoder (A 0x60000, B 0x61000, C 0x62000, eDP 0x6F000)
 const uint32_t HTOTAL = 0x60000, HBLANK = 0x60004, HSYNC = 0x60008, VTOTAL = 0x6000C, VBLANK = 0x60010, VSYNC = 0x60014,
@@ -56,27 +53,6 @@ const uint32_t DEIMR = 0x44004, DEIIR = 0x44008, DEIER = 0x4400C, ERR_INT = 0x44
 const uint32_t SDEISR = 0xC4000, SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C, SHOTPLUG = 0xC4030;
 const uint32_t GTIMR = 0x44014, GTIER = 0x4401C, GT_RENDER_USER = 1;
 const uint32_t DE_MASTER = 1u << 31, DE_PCH = 1u << 28;
-
-inline uint32_t rd(const IDisp *d, uint32_t r) { return d->io.rd(d->io.ctx, r); }
-inline void wr(const IDisp *d, uint32_t r, uint32_t v) { d->io.wr(d->io.ctx, r, v); }
-inline void post(const IDisp *d, uint32_t r) { (void)rd(d, r); }
-inline void rmw(const IDisp *d, uint32_t r, uint32_t clr, uint32_t set) { wr(d, r, (rd(d, r) & ~clr) | set); post(d, r); }
-inline void usleep_(const IDisp *d, uint32_t us) { d->io.delay(d->io.ctx, us); }
-inline uint32_t T(const IDisp *d) { return d->trans == 3 ? 0xF000 : (uint32_t)d->trans * 0x1000; }
-inline uint32_t P(const IDisp *d) { return (uint32_t)d->pipe * 0x1000; }
-inline uint32_t PF(const IDisp *d) { return (uint32_t)d->pipe * 0x800; }
-inline uint32_t D(const IDisp *d) { return (uint32_t)d->ddi * 0x100; }
-inline uint32_t up(uint64_t a, uint32_t b) { return (uint32_t)((a + b - 1) / b); }
-inline uint32_t smaller(uint32_t a, uint32_t b) { return a < b ? a : b; }
-
-bool wait(const IDisp *d, uint32_t reg, uint32_t mask, uint32_t val, uint32_t us)
-{
-	for (uint32_t t = 0;; t += 10) {
-		if ((rd(d, reg) & mask) == val) return true;
-		if (t >= us) return false;
-		usleep_(d, 10);
-	}
-}
 
 // DDI buffer settings (intel_ddi_buf_trans.c). DisplayPort: one entry per voltage swing and pre-emphasis step.
 const uint32_t kDPTrans[9][2] = {
@@ -549,6 +525,9 @@ bool outputOn(IDisp *d, IDState *s)
 
 } // namespace
 
+bool idi::auxDo(IDisp *d, uint8_t cmd, uint32_t addr, uint8_t *buf, int len) { return aux(d, cmd, addr, buf, len); }
+bool idi::dpTrainLink(IDisp *d, const IDState *s) { return dpTrain(d, s); }
+
 // ---- PLL
 // Out = 2 * LC * N / (P * R) with LC = 2700 MHz and N, R in halves. The reference (LC / R) must be 48..400 MHz and
 // the VCO 2400..4800 MHz. Within the ppm budget of a clock the highest reference * VCO wins, outside it the closest.
@@ -927,6 +906,7 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 
 bool idClockOn(IDisp *d)
 {
+	if (d->gen != kIDHaswell) return !d->dead && gen9ClockOn(d);
 	return !d->dead && clockFor(d, rd(d, PORT_CLK_SEL + 4 * d->ddi));
 }
 
@@ -985,6 +965,7 @@ bool idRestoreFirmware(IDisp *d)
 bool idSetPower(IDisp *d, bool on)
 {
 	if (d->dead) return false;
+	if (d->gen != kIDHaswell) return !d->g9.armed || gen9Power(d, on);
 	if (!idCanSetModes(d) || on == d->on) return true;
 	if (!on) { outputOff(d); return !d->dead; }
 	IDState s = d->cur;

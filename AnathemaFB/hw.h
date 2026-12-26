@@ -72,7 +72,8 @@ struct FBHW {
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
-       kANFBModes = 32 };              // Haswell: real mode sets (idisp); without it the firmware's timing stays
+       kANFBModes = 32,                // Haswell: real mode sets (idisp); without it the firmware's timing stays
+       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps. NOT TESTED on a real chip
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -145,6 +146,8 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
+bool intelSwitches(FBHW *h);      // Gen9 with kANFBGen9Off: only the output's power, at the firmware's timing
+bool intelDark(FBHW *h);          // it was to come on and didn't, and another try makes sense (a DisplayPort monitor that is slow or off)
 void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
