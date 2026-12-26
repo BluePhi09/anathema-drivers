@@ -50,14 +50,16 @@ static inline int battery_state(const uint64_t *n, size_t count, const BatteryIn
     s->voltage_known = n[3] < ACPI_UNKNOWN;
     s->voltage_mv = n[3] >= ACPI_UNKNOWN ? i->voltage_mv : (uint32_t)n[3];
     uint32_t rate = to_ma(n[1], i);
+    if (rate > 1000000) rate = 0;                                /* no battery gives 1000 A: nonsense, so unknown */
     s->amperage_ma = s->discharging ? -(int32_t)rate : (int32_t)rate;
     s->current_mah = to_ma(n[2], i);
     if (s->current_mah > i->full_mah) s->current_mah = i->full_mah;
     s->percent = (uint32_t)(((uint64_t)s->current_mah * 100 + i->full_mah / 2) / i->full_mah);
     s->full = online && !s->charging && !s->discharging && s->percent >= 99;
-    s->minutes = -1;
-    if (rate && s->discharging) s->minutes = (int32_t)((uint64_t)s->current_mah * 60 / rate);
-    if (rate && s->charging) s->minutes = (int32_t)((uint64_t)(i->full_mah - s->current_mah) * 60 / rate);
+    uint64_t minutes = 0xffff;                                   /* macOS's own unknown; so is a longer time, from a rate next to nothing */
+    if (rate && s->discharging) minutes = (uint64_t)s->current_mah * 60 / rate;
+    if (rate && s->charging) minutes = (uint64_t)(i->full_mah - s->current_mah) * 60 / rate;
+    s->minutes = minutes < 0xffff ? (int32_t)minutes : -1;
     return 1;
 }
 
