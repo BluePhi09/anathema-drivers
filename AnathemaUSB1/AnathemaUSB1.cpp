@@ -22,6 +22,7 @@
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 #include "../shared/pci_quiet.h"
+#include "../shared/pci_again.h"
 
 class AnathemaUSB1HID;
 enum { kOuts = 8 };
@@ -53,12 +54,13 @@ struct Host {
 class AnathemaUSB1HID : public IOHIDDevice {
 	OSDeclareDefaultStructors(AnathemaUSB1HID)
 public:
-	Host *host;             // valid until our provider is gone, and it outlives us: retained in start()
+	Host *host;             // inside `keeper`, which we hold until we are freed: a late setReport() still finds its lock
+	IOService *keeper;
 	HidInfo info;
 	char product[64];
 	OSData *descriptor;
 
-	void free() override { OSSafeReleaseNULL(descriptor); IOHIDDevice::free(); }
+	void free() override { OSSafeReleaseNULL(descriptor); OSSafeReleaseNULL(keeper); IOHIDDevice::free(); }
 	IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override
 	{
 		*d = IOBufferMemoryDescriptor::withBytes(descriptor->getBytesNoCopy(), descriptor->getLength(), kIODirectionOut);
@@ -78,10 +80,12 @@ public:
 		OutReport o = {};
 		IOByteCount n = report ? report->getLength() : 0;
 		if (type != kIOHIDReportTypeOutput && type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
-		if (!n || n > sizeof(o.data) || isInactive()) return kIOReturnBadArgument;
+		if (!n || n > sizeof(o.data)) return kIOReturnBadArgument;
 		if (report->readBytes(0, o.data, n) != n) return kIOReturnVMError;
 		o.hid = this; o.type = type == kIOHIDReportTypeOutput ? 2 : 3; o.id = (uint8_t)options; o.bytes = (uint8_t)n;
 		IOLockLock(host->lock);
+		// asked under the lock: hostHidGone() makes us inactive first and clears the list under the lock after that
+		if (isInactive()) { IOLockUnlock(host->lock); return kIOReturnNotAttached; }
 		unsigned i = 0;                                         // only the last state of the lights counts
 		while (i < host->outCount && !(host->outs[i].hid == o.hid && host->outs[i].type == o.type && host->outs[i].id == o.id)) i++;
 		bool room = i < kOuts && !host->stop;
@@ -180,6 +184,8 @@ void *hostHidNew(Host *h, const HidInfo *i)
 	AnathemaUSB1HID *d = new AnathemaUSB1HID;
 	if (!d) return NULL;
 	d->host = h;
+	d->keeper = h->owner;
+	d->keeper->retain();
 	d->info = *i;
 	strlcpy(d->product, i->name, sizeof(d->product));
 	d->info.name = NULL;
@@ -215,12 +221,12 @@ void hostHidReport(Host *h, void *hid, const uint8_t *data, unsigned n)
 void hostHidGone(Host *h, void *hid)
 {
 	AnathemaUSB1HID *d = (AnathemaUSB1HID *)hid;
+	if (!d->isInactive()) d->terminate();
 	IOLockLock(h->lock);
 	unsigned k = 0;
 	for (unsigned i = 0; i < h->outCount; i++) if (h->outs[i].hid != hid) h->outs[k++] = h->outs[i];
 	h->outCount = k;
 	IOLockUnlock(h->lock);
-	if (!d->isInactive()) d->terminate();
 	d->release();
 }
 bool hostNextOut(Host *h, OutReport *o)
@@ -297,7 +303,8 @@ void Host::watchPorts()
 	for (unsigned i = 0; i < portCount; i++)
 		if (uint32_t w = hand[i].look(ports[i], now, &soon)) {
 			ports[i] = w;
-			hostLog(this, "port %u has a slow device: handed over", i + 1);
+			// a loose plug may do this for hours
+			if (hand[i].given <= 20) hostLog(this, "port %u has a slow device: handed over%s", i + 1, hand[i].given == 20 ? " (the last time this is said)" : "");
 		}
 	handAt = now + (soon ? 8 : 100);
 }
@@ -430,7 +437,7 @@ public:
 		PMinit();
 		provider->joinPMtree(this);
 		registerPowerDriver(this, const_cast<IOPMPowerState *>(states), 2);
-		hostLog(&h, "version 1.0.0, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
+		hostLog(&h, "version 1.0.1, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
 		registerService();
 		return true;
 	}
@@ -477,6 +484,11 @@ public:
 		teardown();
 		PMstop();
 		IOService::stop(provider);
+	}
+	void detach(IOService *provider) override
+	{
+		IOService::detach(provider);
+		anaPCIAgain(this, provider);            // on bus 0, where every companion is: found again when loaded by hand
 	}
 	void free() override
 	{
