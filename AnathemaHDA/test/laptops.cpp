@@ -1,0 +1,182 @@
+// Runs the driver itself (AnathemaHDA.cpp and azalia/) against the codecs of real laptops and asks, for each, what a
+// person in front of it would: do the speakers play, do headphones take over, does the volume move, is there a
+// microphone. laptops.txt has the codecs; laptops.sh builds and runs this. It shows what the driver tells the codec, not
+// what a codec's undocumented parts make of it: only a real laptop can.
+#define private public
+#define protected public
+#include "../AnathemaHDA.cpp"
+#undef private
+#undef protected
+
+bool quiet = true; std::string said;
+struct Node { uint32_t w = 0, pin = 0, ai = 0, ao = 0, pcm = 0, cfg = 0x411111f0; std::vector<int> c;
+	uint32_t ctl = 0, eapd = 0, sel = 0, stream = 0, fmt = 0, unsol = 0, power = 3, coef = 0; uint8_t in[16][2], out[2]; bool plugged = false;
+	Node() { memset(in, 0x80, sizeof in); memset(out, 0x80, sizeof out); } };
+struct Codec { uint32_t vid; std::map<int, Node> n; };
+static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
+
+static uint32_t verb(uint32_t v)
+{
+	int nid = v >> 20 & 0x7f; uint32_t id = v >> 8 & 0xfff, p = v & 0xff, x = 0;
+	if ((id >> 8) != 7 && (id >> 8) != 0xf) { p = v & 0xffff; id = (v >> 16 & 0xf) << 8; }
+	if (id == 0xf00 && nid == 0) return p == 0 ? chip.vid : p == 4 ? 0x10001 : 0;
+	if (nid == 1) return id != 0xf00 ? 0 : p == 4 ? 0x20000 | (chip.n.rbegin()->first - 1) : p == 5 ? 1 : p == 0xa ? 0xe05f0 : p == 0xb;
+	if (!chip.n.count(nid)) { if (id == 0xf00 && p == 9) return 0xf00000; if (id != 0xf00) unanswered++; return 0; }
+	Node &w = chip.n[nid];
+	switch (id) {
+	case 0xf00: switch (p) { case 9: return w.w; case 0xa: return w.pcm; case 0xb: return 1; case 0xc: return w.pin; case 0xd: return w.ai; case 0x12: return w.ao; case 0xe: return w.c.size(); } return 0;
+	case 0xf02: for (int i = 0; i < 4 && p + i < w.c.size(); i++) x |= w.c[p + i] << 8 * i; return x;
+	case 0xf01: return w.sel; case 0x701: if (p < w.c.size()) w.sel = p; return 0;
+	case 0xf1c: return w.cfg; case 0xf07: return w.ctl; case 0x707: w.ctl = p; return 0;
+	case 0xf0c: return w.eapd; case 0x70c: w.eapd = p; return 0;
+	case 0xf05: return w.power * 0x11; case 0x705: w.power = p; return 0;
+	case 0xf06: return w.stream; case 0x706: w.stream = p; return 0;
+	case 0xf09: return (w.pin & 4) && w.plugged ? 0x80000000 : 0;	// a pin that can't sense never says "plugged"
+	case 0xf08: return w.unsol; case 0x708: if (w.w & 0x80) w.unsol = p; return 0;
+	case 0xa00: return w.fmt; case 0x200: w.fmt = p; return 0;
+	case 0xb00: return p & 0x8000 ? w.out[!(p & 0x2000)] : w.in[p & 15][!(p & 0x2000)];
+	case 0x300: for (int s = 0; s < 2; s++) if (p & (s ? 0x1000 : 0x2000)) { if (p & 0x8000) w.out[s] = p; if (p & 0x4000) w.in[p >> 8 & 15][s] = p; } return 0;
+	}
+	return 0;
+}
+void hostDelay()
+{
+	if (!dev || !dev->corb || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
+	while (corbDone != dev->r16(HDA_CORBWP)) {
+		corbDone = (corbDone + 1) % 256;
+		UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256;
+		dev->rirb[wp] = verb(dev->corb[corbDone]);
+		dev->w16(HDA_RIRBWP, wp);
+	}
+}
+
+// what leaves an amplifier in quarter dB, INT_MIN: nothing
+static const int kSilent = -100000;
+static int amp(uint8_t v, uint32_t caps) { return (caps >> 31) && (v & 0x80) ? kSilent : ((v & 0x7f) - int(caps & 0x7f)) * int((caps >> 16 & 0x7f) + 1); }
+static int heardAt(int nid, int depth = 0)
+{
+	if (depth > 6 || !chip.n.count(nid)) return kSilent;
+	Node &w = chip.n[nid]; int type = w.w >> 20 & 15, best = kSilent;
+	if ((w.w & 0x400) && w.power) return kSilent;
+	if (type == 0) {	// a DAC plays when it has a stream and its channels are ones the stream has
+		if (!(w.stream >> 4) || (w.stream & 15) > (w.fmt & 15)) return kSilent;
+		if ((w.stream & 15) != 0) return kSilent;	// surround channels: nothing in stereo's place
+		best = 0;
+	} else if (type == 4 && depth) return kSilent;
+	else if (type == 2) { for (size_t i = 0; i < w.c.size(); i++) { int g = heardAt(w.c[i], depth + 1), a = amp(w.in[i][0], w.ai); if (g != kSilent && a != kSilent) best = IOMax(best, g + a); } }
+	else if (w.sel < w.c.size()) best = heardAt(w.c[w.sel], depth + 1);
+	if (best == kSilent) return best;
+	if (type == 4 && (!(w.ctl & 0x40) || ((w.pin & 0x10000) && !(w.eapd & 2)))) return kSilent;
+	if (w.w & 4) { int l = amp(w.out[0], w.ao), r = amp(w.out[1], w.ao); if (l == kSilent || r == kSilent) return kSilent; best += IOMin(l, r); }
+	return best;
+}
+// does pin reach this widget, on the way that is open
+static bool hears(int nid, int pin, int depth = 0)
+{
+	Node &w = chip.n[nid]; int type = w.w >> 20 & 15;
+	if (depth > 6 || ((w.w & 0x400) && w.power)) return false;
+	if (nid == pin) return w.ctl & 0x20;
+	if (type == 4 || type == 0) return false;
+	if (type == 1 && !(w.stream >> 4)) return false;
+	for (size_t i = 0; i < w.c.size(); i++) {
+		if (type != 2 && i != w.sel) continue;
+		int k = type == 2 ? i : (w.w >> 1 & 1) && type == 1 ? 0 : i;	// an ADC has one input amplifier
+		if ((w.w & 2) && (w.in[k][0] & 0x80) && (w.ai >> 31)) continue;
+		if (chip.n.count(w.c[i]) && hears(w.c[i], pin, depth + 1)) return true;
+	}
+	return false;
+}
+
+static int bad; static std::string who; static const char *only;
+static bool ok(bool c, const char *f, ...) { if (c) return true; char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); printf("FAILED %s: %s\n", who.c_str(), b); bad++; return false; }
+static void plug(int pin, bool in)
+{
+	Node &w = chip.n[pin]; w.plugged = in;
+	if ((w.pin & 4) && (w.unsol & 0x80)) dev->unsol[dev->unsolWrite++ % 16] = (UInt32)(w.unsol & 0x3f) << 26;
+	AnathemaHDADevice::interrupt(dev, nullptr, 0);
+	for (int i = 0; i < 4 && dev->jackDelay->armed; i++) { dev->jackDelay->armed = false; AnathemaHDADevice::jackTimer(dev, nullptr); }
+}
+static IOAudioControl *control(AnathemaHDAEngine *e, int kind) { if (e && e->controls) for (auto *c : *e->controls) if (c->kind == kind) return c; return nullptr; }
+static void turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; c->v = v; c->h(c->t, c, o, v); }
+
+static void machine(uint32_t sub)
+{
+	std::vector<int> speakers, phones, inmics, exmics;
+	for (auto &[nid, w] : chip.n) {
+		if ((w.w >> 20 & 15) != 4 || w.cfg >> 30 == 1) continue;
+		int device = w.cfg >> 20 & 15; bool fixed = w.cfg >> 30 == 2;
+		if (device == 1 && fixed && (w.pin & 0x10)) speakers.push_back(nid);
+		if (device == 2 && !fixed) phones.push_back(nid);
+		if (device == 10) (fixed ? inmics : exmics).push_back(nid);
+	}
+	static UInt8 regs[0x4000]; memset(regs, 0, sizeof regs); corbDone = 0; unanswered = 0; said.clear();
+	IOPCIDevice *pci = new IOPCIDevice; pci->bar = regs; pci->configWrite16(0, 0x1022); pci->configWrite16(2, 0x15e3);
+	pci->cfg[0x42] = 0x51; pci->cfg[0x44] = 0x07; pci->configWrite16(0x2c, sub >> 16); pci->configWrite16(0x2e, sub);
+	*(UInt16 *)(regs + HDA_GCAP) = 0x4401; *(UInt16 *)(regs + HDA_STATESTS) = 1; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
+	dev = new AnathemaHDADevice;
+	if (!ok(dev->initHardware(pci), "the driver does not start")) { if (quiet) fputs(said.c_str(), stdout); return; }
+	ok(pci->cfg[0x42] == 0x52 && !(pci->cfg[0x44] & 7), "the AMD controller does not snoop");
+	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
+	ok(out->performAudioEngineStart() == 0, "the output does not start");
+	auto check = [&](const char *when, bool phonesPlay, bool silent) {
+		for (int p : speakers) { bool h = heardAt(p) != kSilent; ok(h == (!phonesPlay && !silent), "%s: speaker %02x is %s", when, p, h ? "heard" : "silent"); }
+		if (phonesPlay) for (int p : phones) { bool h = heardAt(p) != kSilent; if (chip.n[p].plugged || !(chip.n[p].pin & 4) || speakers.empty()) ok(h == !silent, "%s: headphones %02x are %s", when, p, h ? "heard" : "silent"); }
+	};
+	IOAudioControl *vol = control(out, 1), *mute = control(out, 2);
+	auto volume = [&](const char *when, std::vector<int> &pins) {
+		if (!ok(vol && vol->hi > 0, "%s: no volume control", when)) return;
+		SInt32 was = vol->v; turn(vol, vol->hi); std::vector<int> a, b; for (int p : pins) a.push_back(heardAt(p));
+		turn(vol, vol->hi / 2); for (int p : pins) b.push_back(heardAt(p));
+		for (size_t i = 0; i < pins.size(); i++) ok(a[i] != kSilent && b[i] != kSilent && a[i] - b[i] >= 40, "%s: the volume keys do not move pin %02x (%d, %d)", when, pins[i], a[i], b[i]);
+		turn(vol, was);
+	};
+	bool alone = speakers.empty();
+	check("nothing plugged in", alone, false);
+	if (speakers.size()) { ok(out->sourceCode() == kIOAudioSelectorControlSelectionValueInternalSpeaker, "the output is not called Internal Speakers"); volume("speakers", speakers); }
+	for (int p : phones) {
+		plug(p, true); check("headphones in", true, false);
+		std::vector<int> one{ p }; volume("headphones", one);
+		turn(mute, 1); check("headphones in, muted", true, true); ok(heardAt(p) == kSilent, "muted: headphones %02x are heard", p); turn(mute, 0); check("headphones in, unmuted", true, false);
+		plug(p, false); check("headphones out again", alone, false);
+	}
+	turn(mute, 1); check("muted", false, true); turn(mute, 0); check("unmuted", alone, false);
+	out->performAudioEngineStop(); out->performAudioEngineStart(); check("stopped and started", alone, false);
+
+	auto records = [&](int pin, const char *what, bool internal) {
+		for (int i = 0; i < dev->nInputs; i++) {
+			if (dev->inputs[i].pin != pin) continue;
+			ok((dev->inputs[i].code == kIOAudioSelectorControlSelectionValueInternalMicrophone) == internal, "%s %02x is called %s", what, pin, dev->inputs[i].name);
+			AnathemaHDAEngine *e = dev->engines[kAnaHDAInput + i];
+			if (!ok(e && e->performAudioEngineStart() == 0, "%s %02x does not start", what, pin)) return;
+			ok(hears(dev->inputs[i].adc, pin), "%s %02x records silence", what, pin);
+			if (!internal && (chip.n[pin].pin & 0x1700)) ok(chip.n[pin].ctl & 7, "%s %02x has no bias voltage", what, pin);
+			e->performAudioEngineStop();
+			return;
+		}
+		ok(false, "%s %02x is not offered", what, pin);
+	};
+	for (int p : inmics) records(p, "internal microphone", true);
+	for (int p : exmics) records(p, "microphone jack", false);
+	for (int i = 0; i < dev->nInputs; i++) for (int k = 0; k < i; k++) ok(dev->inputs[i].pin != dev->inputs[k].pin, "pin %02x is offered twice", dev->inputs[i].pin);
+	if (inmics.size() && dev->nInputs) ok(dev->inputs[0].code == kIOAudioSelectorControlSelectionValueInternalMicrophone, "the internal microphone is not the first input");
+	ok(!unanswered, "%d verbs to widgets that are not there", unanswered);
+	ok(said.find("timed out") == std::string::npos, "a verb timed out");
+}
+int main(int argc, char **argv)
+{
+	FILE *f = fopen(argv[1], "r"); if (argc > 2) { only = argv[2]; quiet = false; }
+	char l[2000]; Codec now = {}; int run = 0, failed = 0;
+	while (f && fgets(l, sizeof l, f)) {
+		uint32_t a, b, c, d, e, g; int u = 0; char o[64];
+		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
+		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
+		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s)) continue;
+			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
+			who = std::string(s) + " (" + std::to_string(now.vid & 0xf) + ")"; snprintf(o, sizeof o, "%08x ALC%x", a, now.vid & 0xffff); who = o;
+			int before = bad; machine(a); run++; failed += bad != before; dev = nullptr;
+		}
+	}
+	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
+	return bad || !run;
+}

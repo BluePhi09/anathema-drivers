@@ -401,21 +401,26 @@ void AnathemaHDADevice::setUpRouting()
 
 	if (codec.adcs.ngroups < 1 || (codec.w[codec.adcs.groups[0].conv[0]].widgetcap & COP_AWCAP_DIGITAL))
 		return;
-	nid_t adc = codec.adcs.groups[0].conv[0];
-	adcCaps = codec.w[adc].inamp_cap;
-	bool rearMic = false;
+	adcCaps = codec.w[codec.adcs.groups[0].conv[0]].inamp_cap;
+	bool rearMic = false, builtIn = false;
 	auto add = [&](nid_t pin) {
 		const widget_t *w = &codec.w[pin];
-		if (nInputs >= ANA_HDA_INPUTS || azalia_codec_fnode(&codec, pin, adc, 0) < 0)
+		// one ADC that hears it is enough: the first of a laptop's ALC256, 257 or 294 hears only the internal microphone
+		const convgroup_t *g = &codec.adcs.groups[0];
+		bool heard = false;
+		for (int k = 0; k < g->nconv && !heard; k++)
+			heard = azalia_codec_fnode(&codec, pin, g->conv[k], 0) >= 0;
+		if (nInputs >= ANA_HDA_INPUTS || !heard)
 			return;
 		int side = CORB_CD_LOC_GEO(w->d.pin.config);
 		bool mic = w->d.pin.device == CORB_CD_MICIN;
 		Input &in = inputs[nInputs];
 		in.pin = pin;
 		in.gain = COP_AMPCAP_OFFSET(adcCaps);
-		if (pin == codec.mic) {
+		if (mic && CORB_CD_PORT(w->d.pin.config) == CORB_CD_FIXED) {
 			in.code = kIOAudioSelectorControlSelectionValueInternalMicrophone;
-			in.name = "Internal Microphone";
+			in.name = builtIn ? "Internal Microphone 2" : "Internal Microphone";
+			builtIn = true;
 		} else if (!mic) {
 			in.code = kIOAudioSelectorControlSelectionValueLine;
 			in.name = "Line In";
@@ -439,12 +444,14 @@ void AnathemaHDADevice::setUpRouting()
 			azalia_mixer_set(&codec, pin, 0, &mc);
 		}
 	};
-	if (codec.mic != -1)
-		add(codec.mic);
-	for (int k = 0; k < codec.nipins; k++) {
-		int dev = codec.w[codec.ipins[k].nid].d.pin.device;
-		if (dev == CORB_CD_MICIN || dev == CORB_CD_LINEIN)
-			add(codec.ipins[k].nid);
+	// what is built in comes first: macOS starts with the first input
+	for (bool fixed : { true, false }) {
+		for (int k = 0; k < codec.nipins; k++) {
+			const widget_t *w = &codec.w[codec.ipins[k].nid];
+			if ((CORB_CD_PORT(w->d.pin.config) == CORB_CD_FIXED) == fixed &&
+			    (w->d.pin.device == CORB_CD_MICIN || w->d.pin.device == CORB_CD_LINEIN))
+				add(w->nid);
+		}
 	}
 }
 
@@ -668,6 +675,15 @@ void AnathemaHDADevice::setUpPCI()
 		// as azalia_configure_pci: traffic class 0 and snooped DMA
 		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
 		pci->configWrite8(0x79, (UInt8)(pci->configRead8(0x79) & 0xf7));
+	} else if (pci->configRead16(kIOPCIConfigVendorID) == 0x1022) {
+		// also from there: without it the controller may read rings and sound that are still in the processor's cache
+		switch (pci->configRead16(kIOPCIConfigDeviceID)) {
+		case 0x1457: case 0x1487: case 0x157a: case 0x15e3: case 0x780d:
+			pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
+			pci->configWrite8(0x42, (UInt8)((pci->configRead8(0x42) & 0xf8) | 0x02));
+			LOG("AMD controller: snooping %s", (pci->configRead8(0x42) & 0x07) == 0x02 ? "on" : "refused");
+			break;
+		}
 	}
 }
 
