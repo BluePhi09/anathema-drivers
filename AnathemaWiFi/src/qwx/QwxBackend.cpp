@@ -2148,7 +2148,7 @@ void QwxBackend::ctlLoop()
 			ctlBusy = false;
 			if (got & EV_WOKE) {
 				LOG("awake again: starting the card");
-				client->wifiFatalError(kWiFiErrIO);
+				client->wifiFatalError(kWiFiErrSlept);
 			}
 			continue;
 		}

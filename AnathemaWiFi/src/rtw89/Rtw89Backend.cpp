@@ -703,7 +703,7 @@ int Rtw89Backend::start()
 		r = rtw_sta_start(userMacSet ? userMac : nullptr);
 		if (r && again && !asleep) {
 			/* the card may have been without power, or its firmware dead: from the beginning, once */
-			LOG("the Realtek card did not start (%d): once more from its reset", r);
+			LOG("the card did not start (%d): once more from its reset", r);
 			unprobe();
 			r = probe();
 			if (!r)
@@ -711,7 +711,7 @@ int Rtw89Backend::start()
 		}
 	}
 	if (r) {
-		LOG("the Realtek card did not start (%d)", r);
+		LOG("the card did not start (%d)", r);
 		unprobe();
 		rtw_xnu_run(false);
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
@@ -1349,7 +1349,7 @@ void Rtw89Backend::ctlLoop()
 		__sync_synchronize();
 		if ((got & EV_WOKE) && !up) {
 			ctlBusy = false;
-			client->wifiFatalError(kWiFiErrIO);
+			client->wifiFatalError(kWiFiErrSlept);
 			continue;
 		}
 		if (!up) {

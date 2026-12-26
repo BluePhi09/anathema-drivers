@@ -1,6 +1,7 @@
 #!/bin/bash
 # each rule of the driver taken out once; the made-up card must notice every time. After run.sh with the same O (its objects).
 # ONLY=text runs those whose name has it. A mutant that only ends in a time-out is reported as such: then the test doesn't say why
+LOW="nice -n 39"; command -v chrt >/dev/null && LOW="$LOW chrt -b 0"	# right in front of the program: whoever starts this may have a priority of its own
 cd "$(dirname "$0")/../.." || exit 1
 O=${O:?the directory run.sh used}; m=$O/mutant; mkdir -p "$m"; bad=0; n=0
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer -include src/ath9k/ath9k_names.h -Isrc/rtw89/include -Isrc/ath9k"
@@ -12,7 +13,7 @@ try() {		# WHAT, the text, what it becomes. S: the file, H: its flags; an object
 	local o; o=$(basename $S .c).o
 	nice -n 39 clang $H -I"$(dirname $S)" -c "$m/$(basename $S)" -o "$m/new.o" &&
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/card/{rtw89_lnx,os_host,ath9k_drv,ath9k_rate,test_card}.o "$O"/hal/*.o | grep -v "/$o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
-	CARDS=1 ASAN_OPTIONS=detect_leaks=0 timeout ${T:-200} "$m/t" > "$m/log" 2>&1; local rc=$?
+	CARDS=1 ASAN_OPTIONS=detect_leaks=0 timeout ${T:-200} $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
 	case $rc in
 	0) echo "NOT caught: $1"; bad=1 ;;
 	*) grep -q 'FAIL\|FAULT\|^card:\|Sanitizer\|runtime error' "$m/log" && echo "caught: $1: $(grep -m1 'FAIL\|FAULT\|^card:\|Sanitizer\|runtime error' "$m/log" | cut -c1-110)" || { echo "ended with $rc, without a word: $1"; bad=1; } ;;
@@ -46,10 +47,14 @@ try 'the group key is found by address' 'A->keys[slot].mac[0] |= 1;' ';'
 try 'a session is asked for with frames still under way' 'if (under_way(p->tid & 15)) {' 'if (false) {'
 try 'a used receive buffer never goes back to the card' 'while (g->in < g->depth) {' 'while (false) {'
 try 'the header says a wrong key number' '0x20 | key->keyidx << 6' '0x20 | 1 << 6'
+try 'a chip that reports faults without an end is set up for ever' 'if (++A->faults > 5)' 'if (false)'
 H="-O1 -g -std=gnu11 -w -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -I src/ath9k/hal -I src/ath9k/hal/ar9300 -I src/ath9k"
 S=src/ath9k/ath9k_hal_glue.c
 try 'a card without calibration is taken' 'if (AH9300(h->ah)->calibration_data_source == calibration_data_none) {' 'if (false) {'
 try 'a domain the list does not know refuses the card' 'CTRY_DEFAULT, WORLD_DOMAIN, AH_TRUE' 'CTRY_DEFAULT, SKU_NONE, AH_TRUE'
+S=src/ath9k/hal/ar9300/ar9300_attach.c
+try 'a card that says it is part of a system on a chip is believed' 'case AR_SREV_VERSION_WASP:
+        case AR_SREV_VERSION_SCORPION:' 'case AR_SREV_VERSION_SCORPION:'
 S=src/ath9k/hal/ar9300/ar9300_eeprom.c
 try 'an over-long calibration block is read' 'if (compression_header_length + osize + compression_checksum_length > (int) sizeof(word)) {' 'if (0) {'
 [ $bad = 0 ] && echo "ath9k mutants: $n of $n caught"

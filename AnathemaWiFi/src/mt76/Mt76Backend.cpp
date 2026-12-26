@@ -3377,7 +3377,7 @@ void Mt76Backend::ctlLoop()
 		if (quitting || (got & EV_QUIT))
 			break;
 		if ((got & EV_WOKE) && !up && !parked)
-			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
+			client->wifiFatalError(kWiFiErrSlept);  /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");

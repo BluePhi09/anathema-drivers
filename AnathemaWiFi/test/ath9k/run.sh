@@ -1,6 +1,7 @@
 #!/bin/bash
 # host tests of the driver for Atheros's AR9300 family over a made-up card (test_card.c). O=directory for the objects (kept).
 # Once with the sanitizers, once as the kext is compiled (-O2) with freed memory overwritten
+LOW="nice -n 39"; command -v chrt >/dev/null && LOW="$LOW chrt -b 0"	# right in front of the program: whoever starts this may have a priority of its own
 set -e
 cd "$(dirname "$0")/../.."
 O=${O:-$(mktemp -d)}
@@ -14,7 +15,7 @@ card() {	# DIRECTORY, OPT, SAN
 	done
 	for i in 1 2 3 4 5; do wait -n; done
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/card/*.o $(ls "$1"/hal/*.o) -lpthread -o "$1/test_card"
-	ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 1200 "$1/test_card"
+	ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 1200 $LOW "$1/test_card"
 }
 O=$O bash test/ath9k/rate.sh
 card "$O" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"

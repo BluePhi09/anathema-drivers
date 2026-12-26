@@ -49,6 +49,8 @@ HAVE=
 [ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }
 # Atheros AR9380, 9485, 9580, 9462, QCA9565, AR1111: no firmware, always in
 . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"
+# Qualcomm QCA6164, 6174, 9377: always in, their firmware always from the disk
+. $SRC/ath10k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH10K"
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl
