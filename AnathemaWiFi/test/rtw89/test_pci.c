@@ -825,6 +825,16 @@ static void trace_run(const char *file)
 	fclose(trace); trace = NULL;
 }
 
+static void a_beacon(void)
+{
+	rtw_os_lock();
+	struct sk_buff *s = dev_alloc_skb(500);
+	skb_put_data(s, beacon, 72); skb_put_zero(s, 4);
+	memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = 5180;
+	ieee80211_rx_napi(S.hw, NULL, s, NULL);
+	rtw_os_unlock();
+}
+
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
@@ -851,12 +861,7 @@ int main(void)
 		if (round == 1) { test_commands(); }
 		if (round == 2) {
 			memcpy(b.bssid, ap, 6);
-			rtw_os_lock();
-			struct sk_buff *s = dev_alloc_skb(500);
-			skb_put_data(s, beacon, 72); skb_put_zero(s, 4);
-			memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = 5180;
-			ieee80211_rx_napi(S.hw, NULL, s, NULL);
-			rtw_os_unlock();
+			a_beacon();
 			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
 			test_transmit(); test_scan_joined(); test_receive(); test_rekey();
 			/* and out of the middle of it all */
@@ -869,7 +874,8 @@ int main(void)
 	}
 	/* the card vanishes in the middle of a transfer. What it had read as an index into a ring was all ones, far behind the ring's end */
 	OK(rtw_sta_start(NULL) == 0);
-	OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	a_beacon();
+	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d\n", r); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
 	test_receive();
 	rtw_os_lock(); last_irqs = 50; vanished = true; u32 were = n.irqs; rtw_os_unlock();
 	for (int i = 0; i < 300; i++) { u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 }; rtw_sta_tx(eth, 60); host_kicked = 1; usleep(1000); }
