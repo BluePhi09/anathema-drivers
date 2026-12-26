@@ -1,6 +1,6 @@
 #!/bin/bash
 # host tests of the driver for Qualcomm's QCA6174 and QCA9377 over a made-up card (card.c, test_card.c). O=directory for the objects (kept),
-# ATH10K_FW=directory with linux-firmware's ath10k files (names as in WHENCE or flat). ONLY="6174 9377": some cards, QUICK=1: one build.
+# ATH10K_FW=directory with linux-firmware's ath10k files (names as in WHENCE or flat). ONLY="6174 9377": some cards, QUICK=1: one build, CASES="rekey mute": only these faults.
 # Once with the sanitizers, once as the kext is compiled (-O2) with freed memory overwritten
 set -e
 cd "$(dirname "$0")/../.."
@@ -25,6 +25,10 @@ build() {	# DIRECTORY, OPT, SAN
 		xargs -P "${J:-6}" -I% sh -c '% || exit 255'
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/*.o -lpthread -o "$1/test_card"
 }
-run() { for c in ${ONLY:-6174 6174old 6164 9377}; do CARD=$c ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-600}" "$1/test_card"; done; }
+one() { ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-600}" "$1/test_card"; }
+run() {
+	[ -n "$CASES" ] || for c in ${ONLY:-6174 6174old 6164 9377}; do CARD=$c one "$1"; done
+	for c in ${CASES-variant cut noboard noready dead slow rekey nokey noscanend mute loop}; do CARD=6174 CASE=$c one "$1"; done
+}
 build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; run "$O/san"
 [ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; }

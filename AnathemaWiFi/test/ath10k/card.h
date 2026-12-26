@@ -15,8 +15,8 @@ struct card_rx {					/* one part (MSDU) of a received frame */
 };
 int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room */
 struct card_switches {
-	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, bad_status, mute, no_key_word;
-	int no_board; uint32_t report;			/* REPORT: status of the next send reports */
+	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word;
+	uint32_t report;			/* REPORT: status of the next send reports */
 };
 extern struct card_switches card_sw;
 extern struct card_count { uint32_t boots, fw_bytes, board_bytes, wmi, htt, keys, scans, irqs, reports, lost, resets, crashes, peers, credits_max, rx_buffers, echo; } card_n;

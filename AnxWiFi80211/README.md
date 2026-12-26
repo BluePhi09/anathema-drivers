@@ -274,6 +274,21 @@ station code and the IOKit side are the RTL8852CE's, compiled a second time unde
 
 **State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
 
+## Qualcomm QCA6174, QCA6164 and QCA9377
+
+A backend for the Wi-Fi 5 cards of many laptops from 2015 to 2020, `../AnathemaWiFi/src/ath10k` (PCI 168c:003e, 0041, 0042). The driver is
+ath10k as FreeBSD carries it (ISC, `athk/`; our changes there are marked `ANX`), the station above it the one the Realtek backend uses.
+It is always built in; its firmware and board data come from the disk, from linux-firmware's `ath10k/QCA6174` and `ath10k/QCA9377`, unchanged.
+Tests, without macOS: `test/ath10k/run.sh` with `ATH10K_FW=dir`, and `test/ath10k/mutants.sh`.
+
+**Never ran on a card, and not in macOS yet. Tested only against a made-up card in a host program**: start with the real firmware files, scan,
+join, encrypted frames both ways, new keys in the middle of transfers, lost reports, interrupts and answers, firmware that crashes or stands
+still, an access point that vanishes. That proves the driver's own logic, not that a radio is heard.
+
+- Board data are chosen by the card's subsystem, and by the name some laptops give in their SMBIOS. If the exact one isn't in the file, the log
+  says which was looked for, and the general one is used: reach and transmit power may then be worse.
+- WPA2 with CCMP only. Power saving is off. Bluetooth on the same card isn't this driver's business.
+
 ## How it was written: clean room
 
 The native driver has to subclass and call Apple's private IO80211Family, IOSkywalkFamily and corecapture

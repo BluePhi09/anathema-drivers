@@ -30,6 +30,8 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 		return true;
 	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
 		lost_since = 0;
+		if (ar->state == ATH10K_STATE_ON)
+			napi_schedule(&ar->napi);	/* looks into the queues without being asked: a message interrupt can get lost, and nothing would call for them again */
 		if (ar->state == ATH10K_STATE_ON && rtw_os_now_ns() - echoed >= ECHO_NS) {
 			echoed = rtw_os_now_ns();
 			ath10k_wmi_echo(ar, ECHO_ID);	/* (sleeps while the card owes us answers, 3 s at most, and then starts it anew) */

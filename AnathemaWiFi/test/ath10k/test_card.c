@@ -271,6 +271,93 @@ static void test_dies(int how)
 	OK(died == 1);
 }
 
+/* ---- one fault each, in a run of its own (CASE=name): the driver must say so in finite time, give everything back and go on afterwards ---- */
+static u32 ms_of(u64 from) { return (u32)((rtw_os_now_ns() - from) / 1000000); }
+static int start_and_join(void) { int r; died = 0; OK((r = rtw_sta_start(NULL)) == 0); if (r) printf("  start: %d, last word: %s\n", r, host_last); else test_join(); return r; }
+static void end(void) { rtw_sta_stop(); rtw_os_bus_master(NULL, false); }
+/* a new key in the middle of transfers both ways: nothing is lost for good, and the packet numbers begin again with the new key */
+static void test_rekey(void)
+{
+	static const u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 }; u32 late = 0;
+	for (int k = 0; k < 20; k++) {
+		u8 key[16] = { (u8)k, 1, 2 }, gtk[16] = { (u8)k, 9 }, rsc[6] = { 0 }; u32 from = card_nsent, in, wire = 0;
+		rtw_os_lock(); for (int i = 0; i < 100; i++) { struct card_rx r = one(body, 100); card_receive(&r, 1); } rtw_os_unlock();
+		for (int i = 0; i < 100; i++) rtw_sta_tx(small, 60);
+		OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_set_key(0, k & 1 ? 1 : 2, gtk, rsc) == 0);
+		OK(!memcmp(card_key[0], key, 16));
+		pn = 0; usleep(2000); in = rx_got;
+		rtw_os_lock(); for (int i = 0; i < 50; i++) { struct card_rx r = one(body, 100); card_receive(&r, 1); } rtw_os_unlock();
+		for (int i = 0; i < 20000 && rx_got - in < 50; i++) usleep(100);
+		if (rx_got - in < 50) late++;
+		for (int i = 0; i < 20000 && (wire = card_nsent - from) < 100; i++) usleep(100);
+		OK(wire == 100);
+	}
+	OK(!late); if (late) printf("  after %u of 20 changes frames did not come in\n", late);
+}
+static void one_case(const char *c)
+{
+	int r; u64 t0; const struct rtw_sta_scan all = { 0 };
+	card_power_on(); t0 = rtw_os_now_ns();
+#define IS(x) (!strcmp(c, x))
+	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
+	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
+	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }
+	if (IS("noready")) card_sw.no_ready = true;
+	if (IS("dead")) card_sw.crash_loop = true, card_power_on(), card_sw.crash_loop = true;
+	if (IS("slow")) card_sw.slow = true;
+	host_quiet = 1;
+	r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+	host_quiet = 0;
+	printf("  %s: probe %d after %u ms, last word: %s\n", c, r, ms_of(t0), host_last);
+	if (IS("noready") || IS("dead")) {
+		OK(r < 0 && ms_of(t0) < 30000); gone(__LINE__);
+		card_power_on(); r = probe(); OK(r == 0); if (r) return;			/* the next try finds a sound card */
+		if (!start_and_join()) end();
+	} else if (IS("noboard")) {
+		OK(host_heard > 0); if (r) { gone(__LINE__); return; }
+		if (!start_and_join()) end();
+	} else if (r) { OK(!"probe"); return; }
+	else if (IS("variant") || IS("cut")) { OK(host_heard > 0); if (!start_and_join()) end(); }
+	else if (IS("slow")) { if (!start_and_join()) { test_transmit(300); test_receive(1000); test_rekey(); end(); } }
+	else if (IS("base")) { OK((r = rtw_sta_start(NULL)) == 0); test_scan(); test_join(); test_transmit(1500); test_receive(1500); test_refused(); test_vanished(); end(); }
+	else if (IS("crash") || IS("hung") || IS("stuck") || IS("hungstop")) {
+		if (!start_and_join()) { test_dies(IS("crash") ? 0 : IS("hung") ? 1 : IS("stuck") ? 2 : 3); end(); memset(&card_sw, 0, sizeof card_sw); if (!start_and_join()) end(); }
+	}
+	else if (IS("rekey")) { if (!start_and_join()) { test_rekey(); OK(!died); end(); } }
+	else if (IS("nokey")) {
+		if (!start_and_join()) {
+			u8 key[16] = { 5 }; card_sw.no_key_word = true; t0 = rtw_os_now_ns();
+			r = rtw_sta_set_key(1, 0, key, NULL); OK(r < 0 && ms_of(t0) < 10000); printf("  key: %d after %u ms\n", r, ms_of(t0));
+			end();
+		}
+	} else if (IS("noscanend")) {
+		OK((r = rtw_sta_start(NULL)) == 0);
+		card_sw.no_scan_end = true; scan_ends = 0; t0 = rtw_os_now_ns(); OK(rtw_sta_scan((void *)&all) == 0);
+		for (int i = 0; i < 60 && !scan_ends && !died; i++) seconds(1, true);
+		printf("  scan: ended %u with %d, after %u ms, died %u\n", scan_ends, scan_error, ms_of(t0), died); OK(scan_ends == 1 || died);
+		card_sw.no_scan_end = false;
+		if (died) { end(); died = 0; OK(rtw_sta_start(NULL) == 0); }
+		test_scan(); end();
+	} else if (IS("mute")) {
+		if (!start_and_join()) {			/* no interrupt comes any more: the clock must do, or the card is started anew */
+			u32 from = card_nsent; card_sw.mute = true;
+			for (int i = 0; i < 40 && !died; i++) { rtw_sta_tx(small, 60); seconds(1, true); }
+			printf("  without interrupts: %u of 40 frames sent, reports taken in %d, died %u\n", card_nsent - from, rtw_skb_outstanding(), died);
+			OK(!died && card_nsent - from == 40);
+			end(); card_sw.mute = false; if (!start_and_join()) end();
+		}
+	} else if (IS("loop")) {
+		if (!start_and_join()) {			/* it crashes, and then will not start for a while */
+			host_quiet = 1; card_sw.crash_loop = true; rtw_os_lock(); card_crash(); rtw_os_unlock();
+			for (int i = 0; i < 20000 && !died; i++) usleep(100);
+			OK(died == 1); end();
+			for (int k = 0; k < 3; k++) { died = 0; r = rtw_sta_start(NULL); OK(r < 0); if (!r) end(); }
+			host_quiet = 0; card_sw.crash_loop = false; if (!start_and_join()) end();
+		}
+	} else OK(!"no such case");
+	rtw_sta_remove(); gone(__LINE__);
+}
+
 int main(void)
 {
 	const char *want = getenv("CARD"); unsigned long t; int r;
@@ -284,6 +371,10 @@ int main(void)
 	host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, card_main, NULL); pthread_create(&t, NULL, irq_thread_main, NULL);
+	if (getenv("CASE")) {
+		one_case(getenv("CASE"));
+		printf("ath10k %s, %s: %d checks, %d failed, %u complaints of the card\n", card_type->name, getenv("CASE"), checks, bad, card_faults); exit(bad || card_faults);
+	}
 	r = probe();
 	OK(r == 0);
 	if (r || !S.hw) { printf("ath10k %s: not found (%d), last word: %s\n", card_type->name, r, host_last); exit(1); }
@@ -303,7 +394,7 @@ int main(void)
 			else { card_sw.lose_reports = true; for (int i = 0; i < 100; i++) rtw_sta_tx(small, 60); }	/* stopped out of the middle of it all */
 		}
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false);	/* as rtw_xnu_run(false) */
-		bool no_board = card_sw.no_board; memset(&card_sw, 0, sizeof card_sw); card_sw.no_board = no_board;
+		memset(&card_sw, 0, sizeof card_sw);
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("ath10k %s: %d checks, %d failed, %u complaints of the card; %u starts of the firmware, %u crashes\n", card_type->name, checks, bad, card_faults, card_n.boots, card_n.crashes);

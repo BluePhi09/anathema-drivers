@@ -328,7 +328,7 @@ static void bmi(const u8 *p, u32 len)
 		booting = true; credits = 4; card_n.boots++; htc_up(1, 0, &m, sizeof m); up = true; break; }
 	case BMI_READ_MEMORY: if (n > sizeof r) { FAULT("reads %u bytes at once", n); break; } if (mem) memcpy(r, dram + (a - 0x400000), n); give(1, r, n); break;
 	case BMI_WRITE_MEMORY: if (n + 12 > len) FAULT("writes %u bytes with a message of %u", n, len); else if (mem) { memcpy(dram + (a - 0x400000), p + 12, n); if (a >= 0x400000 + BOARD && a < 0x400000 + BOARD + 0x4000) card_n.board_bytes += n; } break;
-	case BMI_EXECUTE: put_unaligned_le32(card_sw.bad_status && !(n & 0x10) ? 1 : 0, r); give(1, r, 4); break;
+	case BMI_EXECUTE: put_unaligned_le32(0, r); give(1, r, 4); break;
 	case BMI_SET_APP_START: case BMI_WRITE_SOC_REGISTER: break;
 	case BMI_READ_SOC_REGISTER: give(1, r, 4); break;
 	case BMI_GET_TARGET_INFO: put_unaligned_le32(12, r); put_unaligned_le32(card_type->version, r + 4); put_unaligned_le32(6, r + 8); give(1, r, 12); break;
