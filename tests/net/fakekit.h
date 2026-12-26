@@ -113,7 +113,7 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand =
 	kIOPCIConfigBaseAddress5 = 0x24, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigSubSystemID = 0x2e,
 	kIOPCIConfigInterruptLine = 0x3c, kIOPCICommandBusLead = 4, kIOPCICommandMemorySpace = 2,
 	kIOPCICommandInterruptDisable = 0x400, kIOPCICapabilityIDPowerManagement = 1,
-	kIOPCICapabilityIDPCIExpress = 0x10, kIOPCIPCIExpressCapability = 0x10 };
+	kIOPCICapabilityIDPCIExpress = 0x10, kIOPCIPCIExpressCapability = 0x10, kIOPCIMSICapability = 5, kIOPCIMSIXCapability = 0x11 };
 enum { kIODirectionInOut = 3, kIODirectionIn = 1, kIODirectionOut = 2, kIOMemoryPhysicallyContiguous = 0x10, kIOMapInhibitCache = 0x100 };
 enum { kIONetworkLinkValid = 1, kIONetworkLinkActive = 2 };
 enum { kIOMediumEthernetAuto = 0x20, kIOMediumEthernetNone = 0x22, kIOMediumEthernet10BaseT, kIOMediumEthernet100BaseTX,
@@ -209,11 +209,6 @@ struct IOPCIDevice : IOService {
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }
 	IOReturn getInterruptType(int i, int *type) { if (i > 1) return kIOReturnNoResources; *type = i ? kIOInterruptTypePCIMessaged : 0; if (i && !findPCICapability(5)) return kIOReturnNoResources; return 0; }
 	IOReturn configureInterrupts(int, int, int, int = 0) { return 0; }
-	UInt32 kept[16], keptMSI[4]; bool keeps = false;    // the family's store: one restore uses it up
-	IOReturn saveDeviceState(IOOptionBits = 0) { for (int i = 0; i < 16; i++) kept[i] = cfg(i * 4, 4); UInt8 c = 0; findPCICapability(5, &c); if (c) for (int i = 0; i < 16; i += 4) keptMSI[i / 4] = cfg(c + i, 4); keeps = true; return 0; }
-	static inline bool restoring;                // the family writes the command back as it was: the chip is fresh from its reset then, its rings are off
-	IOReturn restoreDeviceState(IOOptionBits = 0) { if (!keeps) return kIOReturnError; keeps = false; for (int i = 4; i < 10; i++) cfgw(i * 4, kept[i], 4); restoring = true; cfgw(4, kept[1], 2); restoring = false;
-		UInt8 c = 0; findPCICapability(5, &c); if (c) { for (int i = 4; i < 16; i += 4) cfgw(c + i, keptMSI[i / 4], 4); cfgw(c, keptMSI[0], 4); } return 0; }
 	UInt8 getBusNumber() { return 0; } UInt8 getDeviceNumber() { return 4; } UInt8 getFunctionNumber() { return 0; }
 };
 

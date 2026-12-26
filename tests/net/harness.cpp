@@ -111,7 +111,7 @@ static const char *bootArg;   // what anx_off= says at this start
 int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
 static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
-	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on", IOPCIDevice::restoring); busOn = on; }
+	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	access(); if (fault != kFine && fault != kStale) return;
