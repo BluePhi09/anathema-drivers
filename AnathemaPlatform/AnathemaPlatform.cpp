@@ -1,11 +1,13 @@
 // AnathemaPlatform: what a PC laptop keeps behind ACPI.
 //   AnathemaEC        PNP0C09  serves the embedded controller's address space to the firmware's AML
-//   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar
-//   AnathemaLid       PNP0C0D  reports the lid switch to the root domain, which may sleep the machine (boot-arg anlid_sleep=0: it does not)
+//   AnathemaBattery   PNP0C0A  publishes an AppleSmartBattery power source for powerd and the menu bar, and an
+//                              AnathemaBatteryEmpty when it is time to shut down (launchd starts what does it)
+//   AnathemaLid       PNP0C0D  a closed lid turns the screen off, and the root domain is told of it, which sleeps the PC if
+//                              it can (boot-arg anlid_sleep=0: never)
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
-// nothing runs yet.
+// AnathemaEC runs only with boot-arg anec_query=<ms>.
 #include <IOKit/IOService.h>
 // RootDomain.h in this SDK uses these without declaring them
 typedef uint64_t IOPMDriverAssertionID;
@@ -25,6 +27,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
+#include "ec_query.h"
+#include "laptop_glue.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -102,12 +106,34 @@ private:
             p->ready();
         }
         p->poll();
-        if (p->period) p->timer->setTimeoutMS(p->period);
+        UInt32 next = p->hurry && (!p->period || p->hurry < p->period) ? p->hurry : p->period;
+        if (next) p->timer->setTimeoutMS(next);
     }
 protected:
+    UInt32 hurry;                   // for now more often than `period`; 0: no
     virtual void poll() = 0;
     virtual void ready() {}         // once, before the first poll: every device of the namespace exists by now
     void again() { if (timer) timer->setTimeoutMS(1); }
+    static void bootArg(const char *name, uint32_t *value) { PE_parse_boot_argn(name, value, sizeof(*value)); }
+    // in turn with poll()
+    void between(IOWorkLoop::Action action) { if (loop) loop->runAction(action, this); }
+    // setPowerState() is called around a sleep
+    void hearOfSleep(IOService *provider) {
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        registerPowerDriver(this, states, 2);
+        makeUsable();
+    }
+    static uint64_t uptime() {
+        clock_sec_t seconds;
+        clock_nsec_t rest;
+        clock_get_system_nanotime(&seconds, &rest);
+        return seconds;
+    }
     // `polling`: how often, in ms, where notifications are missing (an embedded controller, or no ACPI events)
     // and `anyway` what any machine does (0: nothing)
     bool run(UInt32 first, UInt32 polling, UInt32 anyway) {
@@ -147,27 +173,96 @@ private:
     IOLock *lock;
     uint16_t dataPort, commandPort;
     int failures;
-
-    bool wait(uint8_t mask, uint8_t want) {
-        for (int i = 0; i < 2000; i++, IODelay(i < 100 ? 2 : 50))
-            if ((inb_(commandPort) & mask) == want) return true;
-        return false;
+    // the protocol itself is in ec_query.h (host-tested against a model of the controller); these are its ports
+    EcPorts ports;
+    EcHealth health;
+    static uint8_t portIn(void *, uint16_t port) { return inb_(port); }
+    static void portOut(void *, uint16_t port, uint8_t value) { outb_(port, value); }
+    static void portDelay(void *, unsigned us) { if (us < 1000) IODelay(us); else IOSleep(us / 1000); }
+    static uint64_t now() {
+        uint64_t t, ns;
+        clock_get_uptime(&t);
+        absolutetime_to_nanoseconds(t, &ns);
+        return ns / 1000000;
     }
-    bool inputFree() { return wait(2, 0); }
-    bool outputReady() { return wait(1, 1); }
-    bool access(uint8_t address, uint8_t *value, bool write) {
-        if (!inputFree()) return false;
-        outb_(commandPort, write ? 0x81 : 0x80);
-        if (!inputFree()) return false;
-        outb_(dataPort, address);
-        if (write) {
-            if (!inputFree()) return false;
-            outb_(dataPort, *value);
-            return inputFree();
+    // after every transaction, under the lock
+    void result(bool ok, const char *what, unsigned address) {
+        if (!ok && failures++ < 8)
+            IOLog("AnathemaEC: %s 0x%02x timed out (status 0x%02x)\n", what, address, inb_(commandPort));
+        int change = ec_result(&health, now(), ok);
+        if (change == 1) IOLog("AnathemaEC: the controller does not answer (status 0x%02x): left alone, tried again now and then\n", inb_(commandPort));
+        if (change == 2) IOLog("AnathemaEC: the controller answers again\n");
+        if (change) setProperty("AnathemaECSilent", change == 1);
+    }
+
+    // ---- events: the controller's SCI_EVT, answered with a query and the firmware's _Qxx for it
+    IOACPIPlatformDevice *device;
+    IOWorkLoop *queryLoop;
+    IOTimerEventSource *queryTimer;
+    EcBudget budget;
+    uint32_t queryPeriod, trace, skip;
+    uint64_t queries;
+    bool held;
+    uint8_t lastQuery;
+    uint8_t seen[256];          // how often each query came in, for the log
+    void runQuery(uint8_t query) {
+        char name[5];
+        ec_query_method(query, name);
+        bool skipped = ec_skipped(skip, query);
+        // firmware also queries numbers it has no method for: those are ignored
+        bool has = !skipped && device->validateObject(name) == kIOReturnSuccess;
+        IOReturn r = has ? device->evaluateObject(name) : kIOReturnNotFound;
+        queries++;
+        uint8_t n = seen[query] < 255 ? ++seen[query] : 255;
+        // the first four of each (a repeating one would fill the log), every one with anec_trace=1
+        if (trace || n <= 4)
+            IOLog("AnathemaEC: event 0x%02x, %s%s: 0x%x%s\n", query, name,
+                  skipped ? " (not run: anec_skip)" : has ? "" : " (no such method)", r, !trace && n == 4 ? " (not logged again)" : "");
+        setProperty("AnathemaECQueries", queries, 64);
+        setProperty("AnathemaECLastQuery", query, 32);
+    }
+    static void queryFired(OSObject *owner, IOTimerEventSource *) {
+        AnathemaEC *ec = (AnathemaEC *)owner;
+        // a few in a row: the firmware queues several at once (plugging in the adapter: its own, then the battery's)
+        for (int n = 0; n < 16; n++) {
+            uint8_t query = 0;
+            int r = 0;
+            IOLockLock(ec->lock);
+            if (!ec_quiet(&ec->health, now()) && ec_event_pending(&ec->ports)) {
+                if (ec_may_query(&ec->budget, now())) {
+                    r = ec_query(&ec->ports, &query);
+                    ec->result(r >= 0, "query", EC_QUERY);
+                } else if (!ec->held) {
+                    ec->held = true;
+                    IOLog("AnathemaEC: events without end (the last one 0x%02x): %d a second are answered\n",
+                          ec->lastQuery, EC_QUERIES_PER_SECOND);
+                }
+            }
+            IOLockUnlock(ec->lock);
+            if (r <= 0) break;
+            ec->lastQuery = query;
+            ec->runQuery(query);        // not under the lock: the method reads and writes the controller through handle()
         }
-        if (!outputReady()) return false;
-        *value = inb_(dataPort);
-        return true;
+        ec->queryTimer->setTimeoutMS(ec->queryPeriod);
+    }
+    void startQueries() {
+        uint32_t ms = 0;
+        bool given = PE_parse_boot_argn("anec_query", &ms, sizeof(ms));
+        queryPeriod = ec_query_period(given, ms, 0);
+        PE_parse_boot_argn("anec_trace", &trace, sizeof(trace));
+        PE_parse_boot_argn("anec_skip", &skip, sizeof(skip));
+        if (!queryPeriod) { IOLog("AnathemaEC: events not queried (anec_query=<ms> turns it on)\n"); return; }
+        queryLoop = IOWorkLoop::workLoop();
+        queryTimer = queryLoop ? IOTimerEventSource::timerEventSource(this, queryFired) : nullptr;
+        if (!queryTimer || queryLoop->addEventSource(queryTimer) != kIOReturnSuccess) {
+            IOLog("AnathemaEC: no work loop for events\n");
+            OSSafeReleaseNULL(queryTimer);
+            OSSafeReleaseNULL(queryLoop);
+            return;
+        }
+        setProperty("AnathemaECQueryPeriod", queryPeriod, 32);
+        IOLog("AnathemaEC: events queried every %u ms%s\n", queryPeriod, ec_event_pending(&ports) ? ", one pending" : "");
+        queryTimer->setTimeoutMS(1);
     }
     static IOReturn handle(UInt32 operation, IOACPIAddress address, UInt64 *value, UInt32 bitWidth, UInt32,
                            void *context) {
@@ -177,14 +272,13 @@ private:
         if (!write && bitWidth <= 64) *value = 0;
         IOReturn r = kIOReturnSuccess;
         IOLockLock(ec->lock);
-        for (UInt32 i = 0; i < (bitWidth + 7) / 8; i++)
-            if (!ec->access((uint8_t)(address.addr64 + i), bytes + i, write)) {
-                if (ec->failures++ < 8)
-                    IOLog("AnathemaEC: %s 0x%02llx timed out (status 0x%02x)\n", write ? "write" : "read",
-                          address.addr64 + i, inb_(ec->commandPort));
-                r = kIOReturnTimeout;
-                break;
-            }
+        for (UInt32 i = 0; i < (bitWidth + 7) / 8 && r == kIOReturnSuccess; i++) {
+            uint8_t at = (uint8_t)(address.addr64 + i);
+            if (ec_quiet(&ec->health, now())) { r = kIOReturnNotResponding; break; }
+            bool ok = ec_access(&ec->ports, at, bytes + i, write);
+            ec->result(ok, write ? "write" : "read", at);
+            if (!ok) r = kIOReturnTimeout;
+        }
         IOLockUnlock(ec->lock);
         return r;
     }
@@ -199,6 +293,8 @@ public:
         if (OSData *crs = OSDynamicCast(OSData, o))
             ec_ports((const uint8_t *)crs->getBytesNoCopy(), crs->getLength(), &dataPort, &commandPort);
         OSSafeReleaseNULL(o);
+        ports = EcPorts{this, portIn, portOut, portDelay, dataPort, commandPort};
+        device = d;
         IOReturn r = d->registerAddressSpaceHandler(kIOACPIAddressSpaceIDEmbeddedController, handle, this, 0);
         IOLog("AnathemaEC: ports 0x%x/0x%x, address space handler 0x%x\n", dataPort, commandPort, r);
         if (r != kIOReturnSuccess) return false;
@@ -209,6 +305,7 @@ public:
         OSSafeReleaseNULL(args[0]);
         OSSafeReleaseNULL(args[1]);
         registerService();
+        startQueries();
         return true;
     }
 };
@@ -268,141 +365,230 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
+// There while the battery is empty: launchd starts net.summyt.anathema.battery-empty on it, which warns and shuts down.
+class AnathemaBatteryEmpty : public IOService {
+    OSDeclareDefaultStructors(AnathemaBatteryEmpty)
+};
+OSDefineMetaClassAndStructors(AnathemaBatteryEmpty, IOService)
+
 class AnathemaBattery : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaBattery)
-    IOACPIPlatformDevice *device, *adapter;
+    // what poll() decides, and when: laptop_glue.h
+    friend struct BatteryGlue;
+    static Charges charges;             // the batteries poll on work loops of their own; a torn read costs one poll
+    static SInt32 slots, empties;       // empties: batteries with a notice up
+    BatteryGlue glue;
+    AnathemaBatteryEmpty *up;
+
+    bool value(const char *method, uint64_t *out) { return integer(device, method, out); }
+    size_t package(const char *method, uint64_t *out, size_t max) { return numbers(device, method, out, max); }
+    bool adapter(uint64_t *online) { return ac && integer(ac, "_PSR", online); }
+    uint64_t seconds() { return uptime(); }
+    void pace(unsigned ms) { hurry = ms; }
+    // On the adapter a closed lid does not put a PC with another screen to sleep; on the battery it does.
+    void charger(bool in) {
+        enum { kIOPMSetValue = 1 << 16, kIOPMSetACAdaptorConnected = 1 << 18 };     // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
+        if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMSetACAdaptorConnected | (in ? kIOPMSetValue : 0));
+    }
+    void notice(bool is) {
+        if (is && !up) {
+            up = OSTypeAlloc(AnathemaBatteryEmpty);
+            if (up && up->init() && up->attach(this)) {
+                up->start(this);
+                up->registerService();
+                OSIncrementAtomic(&empties);
+                IOLog("AnathemaBattery: empty, time to shut down\n");
+            } else OSSafeReleaseNULL(up);
+        } else if (!is && up) {
+            up->terminate();
+            OSDecrementAtomic(&empties);
+            OSSafeReleaseNULL(up);
+            IOLog("AnathemaBattery: no longer empty\n");
+        }
+    }
+    IOACPIPlatformDevice *device, *ac;
     AppleSmartBattery *source;
-    BatteryInfo info;
-    bool haveInfo, newInfo, logged;
+    bool logged;
 
     static bool isAdapter(IOACPIPlatformDevice *d) { return d->validateObject("_PSR") == kIOReturnSuccess; }
 
     void ready() override {
-        adapter = findDevice(isAdapter);
-        if (adapter) follow(adapter);       // plugging it in or out changes what the battery does
+        ac = findDevice(isAdapter);
+        if (ac) follow(ac);       // plugging it in or out changes what the battery does
     }
-    void poll() override {
-        uint64_t status = 0;
-        uint64_t n[24];
-        if (integer(device, "_STA", &status) && !(status & 0x10)) {       // slot empty
-            if (source && source->batteryInstalled()) {
-                // powerd goes on showing the last state: no Mac has a battery that comes out while it runs. Taking the
-                // power source away does not help, the next one is then called InternalBattery-1.
-                uint64_t online = 1;
-                if (adapter) integer(adapter, "_PSR", &online);
-                source->removed(online);
-                IOLog("AnathemaBattery: removed\n");
-            }
-            haveInfo = logged = false;
-            return;
-        }
-        if (!haveInfo || newInfo) {
-            newInfo = false;
-            size_t c = numbers(device, "_BIX", n, 24);
-            haveInfo = c && battery_info(n, c, 1, &info);
-            if (!haveInfo) {
-                c = numbers(device, "_BIF", n, 24);
-                haveInfo = c && battery_info(n, c, 0, &info);
-            }
-            if (!haveInfo) return;
-        }
-        uint64_t online = 0;
-        bool knowAC = adapter && integer(adapter, "_PSR", &online);
-        BatteryState s;
-        size_t c = numbers(device, "_BST", n, 4);
-        if (!battery_state(n, c, &info, (int)online, &s)) return;
-        if (!knowAC) online = !s.discharging;
-        if (!source) {
+    void poll() override { glue.poll(*this, charges); }
+    void removed(bool online) {
+        // powerd goes on showing the last state: no Mac has a battery that comes out while it runs. Taking the
+        // power source away does not help, the next one is then called InternalBattery-1.
+        if (source) source->removed(online);
+        logged = false;
+        IOLog("AnathemaBattery: removed\n");
+    }
+    void publish(const BatteryInfo &info, const BatteryState &s, bool online) {
+        bool first = !source;
+        if (first) {
             source = OSTypeAlloc(AppleSmartBattery);
             if (!source || !source->init() || !source->attach(this)) { OSSafeReleaseNULL(source); return; }
             source->start(this);
-            source->publish(info, s, online);
-            source->registerService();
-        } else {
-            source->publish(info, s, online);
         }
+        source->publish(info, s, online);
+        if (first) source->registerService();
         if (!logged) {
             logged = true;
-            IOLog("AnathemaBattery: %u%%, %u/%u mAh, %s\n", s.percent, s.current_mah, info.full_mah,
-                  online ? "on ac" : "on battery");
+            IOLog("AnathemaBattery: %u%%, %u/%u mAh%s, %s\n", s.percent, s.current_mah, info.full_mah,
+                  info.guessed ? " (by design)" : "", online ? "on ac" : "on battery");
         }
+    }
+    static IOReturn sleeping(OSObject *me, void *, void *, void *, void *) {
+        AnathemaBattery *b = (AnathemaBattery *)me;
+        b->glue.sleeps(*b);
+        return kIOReturnSuccess;
     }
 
 public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
+        glue = BatteryGlue();
+        glue.begin(*this, OSIncrementAtomic(&slots));
+        hearOfSleep(provider);
         registerService();
         return run(1000, 10000, 60000);
     }
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         // 0x80: the state changed; 0x81: the information (another battery, another full charge)
-        if (type == kIOACPIMessageDeviceNotification && argument && *(UInt32 *)argument == 0x81) newInfo = true;
+        if (type == kIOACPIMessageDeviceNotification && argument && *(UInt32 *)argument == 0x81) glue.newInfo = true;
         return AnathemaPolled::message(type, provider, argument);
     }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (state) again();
+        else between(sleeping);
+        return IOPMAckImplied;
+    }
+    static bool anyEmpty() { return empties > 0; }
 };
 OSDefineMetaClassAndStructors(AnathemaBattery, AnathemaPolled)
+Charges AnathemaBattery::charges;
+SInt32 AnathemaBattery::slots, AnathemaBattery::empties;
 
 // ---------------------------------------------------------------- lid
+
+// To the panel's AnathemaBacklight: the lid closed (argument not null) or opened.
+enum { kAnathemaMessageLid = iokit_vendor_specific_msg(0x1d) };
 
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
     enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
-    int closed;
-    bool maySleep, woke, asleep;
+    // what poll() decides: laptop_glue.h
+    friend struct LidGlue;
+    LidGlue glue;
+    volatile SInt32 wakes;              // counted by the power management's thread
+    SInt32 wakesSeen;
+    bool asleep;
+
+    bool lid(uint64_t *open) { return integer(device, "_LID", open); }
+    uint64_t seconds() { return uptime(); }
+    bool batteryEmpty() { return AnathemaBattery::anyEmpty(); }
+
+    bool external() {
+        Screen screens[8] = {};
+        int count = 0;
+        OSDictionary *match = serviceMatching("IODisplay");
+        OSIterator *it = match ? getMatchingServices(match) : nullptr;
+        while (OSObject *o = it && count < 8 ? it->getNextObject() : nullptr) {
+            Screen &screen = screens[count++];
+            screen.builtIn = o->metaCast("IOBacklightDisplay") != nullptr;
+            OSObject *property = ((IORegistryEntry *)o)->copyProperty(kIODisplayEDIDKey);
+            if (OSData *edid = OSDynamicCast(OSData, property))
+                screen.external = edid_external((const uint8_t *)edid->getBytesNoCopy(), edid->getLength());
+            OSSafeReleaseNULL(property);
+            for (IORegistryEntry *e = (IORegistryEntry *)o; e; e = e->getParentEntry(gIOServicePlane))
+                if (e->metaCast("IONDRVFramebuffer") || e->metaCast("IOBootFramebuffer")) screen.firmware = true;
+        }
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(match);
+        return other_screen(screens, count);
+    }
+    // What the display idle timer does, now: every display goes dark, loginwindow locks if the user's settings say so.
+    // Until it lights again, by a key or by us.
+    void darken(bool dark) {
+        IOService *wrangler = nullptr;
+        if (OSDictionary *match = serviceMatching("IODisplayWrangler")) {
+            wrangler = copyMatchingService(match);
+            match->release();
+        }
+        OSDictionary *request = wrangler ? OSDictionary::withCapacity(1) : nullptr;
+        // a number: for so many ms nothing lights it, since a lid touches keys and pad when it closes. 15 s is the most
+        // IOGraphics grants. false: light, and forget the rest of them.
+        OSNumber *hold = OSNumber::withNumber(15000, 32);
+        if (request && hold) {
+            request->setObject("IORequestIdle", dark ? (OSObject *)hold : kOSBooleanFalse);
+            IOReturn r = wrangler->setProperties(request);
+            IOLog("AnathemaLid: display %s, 0x%x\n", dark ? "off" : "on", r);
+        }
+        OSSafeReleaseNULL(hold);
+        OSSafeReleaseNULL(request);
+        OSSafeReleaseNULL(wrangler);
+        panel(dark);
+    }
+    // On the firmware's screen "display off" stops nothing: the panel goes on showing the last picture.
+    void panel(bool dark) {
+        OSDictionary *match = serviceMatching("AnathemaBacklight");
+        IOService *b = match ? copyMatchingService(match) : nullptr;
+        if (b) messageClient(kAnathemaMessageLid, b, (void *)(uintptr_t)dark);
+        OSSafeReleaseNULL(b);
+        OSSafeReleaseNULL(match);
+    }
+    unsigned long screenPower() {               // IODisplayWrangler.cpp: 0 and 1 are dark
+        unsigned long power = 0;
+        if (OSDictionary *match = serviceMatching("IODisplayWrangler")) {
+            if (IOService *wrangler = copyMatchingService(match)) {
+                power = wrangler->getPowerState();
+                wrangler->release();
+            }
+            match->release();
+        }
+        return power;
+    }
 
     void poll() override {
-        uint64_t open = 1;
-        if (!integer(device, "_LID", &open)) return;
-        int now = open == 0;
-        bool opened = closed == 1 && !now, said = !woke && now == closed;
-        woke = false;
-        if (said) return;
-        closed = now;
-        setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
+        if (wakes != wakesSeen) { wakesSeen = wakes; glue.woke(); }
+        glue.poll(*this);
+    }
+    void root(RootWord word, bool closed) {
+        setProperty("AppleClamshellState", closed ? kOSBooleanTrue : kOSBooleanFalse);
         IOPMrootDomain *root = getPMRootDomain();
-        if (root && maySleep) {
+        if (root && word != kRootNotTold) {
             // IOGraphics waits for this resource (IOFramebuffer.cpp, clamshellHandler) and only then tells the root domain
             // that a closed lid may sleep the machine (kIOPMEnableClamshell); without it the lid never counts
-            publishResource(kAppleClamshellStateKey, now ? kOSBooleanTrue : kOSBooleanFalse);
+            publishResource(kAppleClamshellStateKey, closed ? kOSBooleanTrue : kOSBooleanFalse);
             // with kIOPMSetValue somebody opened it, which counts as the user and lights the display; without, it is open
-            root->receivePowerNotification(now ? kIOPMClamshellClosed : kIOPMClamshellOpened | (opened ? kIOPMSetValue : 0));
+            root->receivePowerNotification(word == kRootClosed ? kIOPMClamshellClosed
+                                                               : kIOPMClamshellOpened | (word == kRootOpened ? kIOPMSetValue : 0));
         } else if (root) {
-            // What the root domain would publish and tell its clients, without it taking part: once it knows of a lid it
-            // sleeps when that closes. kIOPMDisableClamshell does not hold it back, since IOGraphics turns that off
-            // again for a built-in display.
-            root->setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
+            // What the root domain would publish and tell its clients, without it taking part: it sleeps on a closed lid.
+            // kIOPMDisableClamshell does not hold it back, since IOGraphics turns that off again for a built-in display.
+            root->setProperty("AppleClamshellState", closed ? kOSBooleanTrue : kOSBooleanFalse);
             root->setProperty("AppleClamshellCausesSleep", kOSBooleanFalse);
-            root->messageClients(kIOPMMessageClamshellStateChange, (void *)(uintptr_t)(now ? kClamshellStateBit : 0));
+            root->messageClients(kIOPMMessageClamshellStateChange, (void *)(uintptr_t)(closed ? kClamshellStateBit : 0));
         }
-        IOLog("AnathemaLid: lid %s\n", now ? "closed" : "open");
+        IOLog("AnathemaLid: lid %s%s\n", closed ? "closed" : "open", closed && word == kRootNotTold ? ", not for sleep" : "");
     }
 
 public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
-        closed = -1;
-        // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
-        // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
-        uint32_t on = 1;
-        PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
-        maySleep = on;
-        static IOPMPowerState states[2] = {
-            {kIOPMPowerStateVersion1, 0, 0, 0},
-            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
-        };
-        PMinit();
-        provider->joinPMtree(this);
-        registerPowerDriver(this, states, 2);
-        makeUsable();
+        glue = LidGlue();
+        glue.begin(*this);
+        hearOfSleep(provider);
         registerService();
         return run(1000, 1000, 0);
     }
     // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (state && asleep) { woke = true; again(); }
+        if (state && asleep) { OSIncrementAtomic(&wakes); again(); }
         asleep = state == 0;
         return IOPMAckImplied;
     }
@@ -568,6 +754,15 @@ public:
         return true;
     }
     bool setDisplay(IODisplay *d) override { display = d; return true; }
+    // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override {
+        if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
+        if (display) return kIOReturnSuccess;
+        power = argument ? kIODisplayPowerStateOff : kIODisplayPowerStateOn;
+        apply();
+        IOLog("AnathemaBacklight: panel %s with the lid\n", argument ? "off" : "on");
+        return kIOReturnSuccess;
+    }
     bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 v) override {
         if (name == powerKey) { power = v; apply(); return true; }
         if (name != brightnessKey) return false;
