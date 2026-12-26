@@ -2140,6 +2140,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		f->ring = ring;
 		IOLockUnlock(lock);
 		VReq *r = vgReqGet(g);
+		vgAwake(g);                  // before the number is given: a fence is queued in the order of the numbers
 		f->id = ++g->nextFence;
 		ReqSubmit *s = (ReqSubmit *)r->va;
 		bzero(s, sizeof *s);
@@ -2158,7 +2159,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		ctx->pending++;
 		*fenceOut = f->id;
 		f = nullptr;                 // the request owns it now
-		if (!vgPost(g, r)) {
+		if (ctx->gen != g->generation || !vgPost(g, r)) {
 			// not queued (the device went away): finished as failed, so its syncs still go up
 			r->respType = 0;
 			vg3dComplete(g, r);

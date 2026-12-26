@@ -74,6 +74,9 @@ struct VGPU {
 	volatile SInt32 nextRes;
 	uint32_t refs;                   // framebuffers sharing this device
 	bool asleep;                     // S3: the device is off until the first output wakes it
+	uint8_t pmcsr;                   // the power register of a device that keeps its state over a sleep (virtio_park.h), or 0
+	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
+	bool keptState;                  // the last wake found the state still there
 	IOLock *wakeLock;
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
@@ -208,6 +211,7 @@ struct VRes {
 VReq *vgReqGet(VGPU *g);                                                  // waits for a free page
 void vgReqPut(VGPU *g, VReq *r);
 bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
+void vgAwake(VGPU *g);                            // waits while the device rests with its state (S3)
 bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)
 void vgReap(VGPU *g);
 // one command, waited for (takes the lock itself); the response is copied to out (respLen bytes). gotType: the response's
