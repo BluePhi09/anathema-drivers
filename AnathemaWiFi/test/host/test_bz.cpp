@@ -429,6 +429,17 @@ int main()
 		if (!on) NEED(!chip.reads && kitLogs == 1 && !chip.pci->master(), "left alone, but %d reads, %d lines", chip.reads, kitLogs);
 		if (w) drop((IwlBackend *)w);
 	}
+	/* every id of the two: shared/tests/run.sh lets them be without a firmware list for this reason only */
+	for (uint16_t id : { 0x272b, 0xa840, 0x7740, 0x4d40 })
+		for (int arg = -1; arg < 1; arg++) {
+			FakeClient c2;
+			chip.pci = fakePci({ "", 0x2725, 0x420, 0x10d000 });
+			chip.pci->configWrite16(kIOPCIConfigDeviceID, id);
+			chipReset(); chip.reads = 0; kitBootArg = arg >= 0 ? "anxwifi7" : nullptr; kitBootVal = 0;
+			auto *w = anxwifi_intel_create((IOService *)chip.pci, chip.pci, &c2);
+			NEED(!w && !chip.reads && !chip.pci->master(), "8086:%04x without anxwifi7=1: %s, %d reads", id, w ? "taken" : "not taken", chip.reads);
+			if (w) drop((IwlBackend *)w);
+		}
 	commands(5, 8);
 	commands(4, 6);
 	switchBack();
