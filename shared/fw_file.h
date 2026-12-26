@@ -5,7 +5,7 @@
  * A driver asks anx_fw_need() for every file its card wants, before it touches the card. If one is not in memory, the
  * driver's start() gives up as it does without firmware, and calls anxFwAwait(). A thread then waits for the files
  * (the Data volume comes later than the drivers, and the companion app may fetch them days later), checks size and
- * SHA-256 against the table the kext was built with, keeps them in memory for good and has the card matched again: the
+ * SHA-256 against the table the kext was built with, keeps them in memory until the kext is unloaded and has the card matched again: the
  * next start() finds them. So nothing in a driver waits, and no lock is held while a disk is read.
  * While files are missing, the card's IOPCIDevice has the property AnathemaFirmwareMissing with their names.
  */
@@ -38,6 +38,8 @@ void anx_fw_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 bool anx_fw_get(const char *name, const uint8_t **data, size_t *len);
 /* true: all of them are in memory. false: the missing ones are noted for anxFwAwait() */
 bool anx_fw_need(const char *const *names, unsigned count);
+/* from the kext's stop routine, when no object of the driver is left: ends the waiting threads and frees the files */
+void anxFwStop(void);
 #ifdef __cplusplus
 }
 #ifdef KERNEL
@@ -45,6 +47,11 @@ class IOService;
 /* after a start() that failed, on the same thread: if its anx_fw_need() found files missing, wait for them and register
  * `nub` again. Each card waits for its own files only, whatever another one lacks; true: somebody waits */
 bool anxFwAwait(IOService *nub, const char *driver);
+/* `nub` is inactive (from its stop()): returns once no thread waits for it or holds it any more */
+void anxFwGone(IOService *nub);
+/* `nub` is matched again after MS, by a thread that ends as those above do (start_again.h) */
+bool anxFwLater(IOService *nub, uint32_t ms);
+static const char kAnxStartTries[] = "AnathemaStartTries";      /* on the card: how often start_again.h has tried */
 #endif
 #endif
 #endif

@@ -191,7 +191,7 @@ static void test_helpers(void)
 	complete_all(&c); OK(wait_for_completion_timeout(&c, 1) > 0 && completion_done(&c));
 
 	INIT_WORK(&w1, f1); INIT_DELAYED_WORK(&w2, f2); wiphy_work_init(&w3, f3);
-	queue_work(NULL, &w1); OK(!queue_work(NULL, &w1)); queue_delayed_work(NULL, &w2, 30); wiphy_work_queue(NULL, &w3);
+	queue_work(NULL, &w1); OK(!queue_work(NULL, &w1)); queue_delayed_work(NULL, &w2, 100000); wiphy_work_queue(NULL, &w3);
 	flush_work(&w1); while (w1.pending) flush_work(&w1);
 	OK(ran[0] == 3 && ran[1] == 0);
 	flush_work(&w2.work); OK(ran[1] == 4);

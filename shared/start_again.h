@@ -18,30 +18,8 @@ static inline int anxStartPause(unsigned n)
 #ifdef KERNEL
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
-#include <kern/thread.h>
-#include <libkern/OSKextLib.h>
 #include <libkern/c++/OSNumber.h>
-
-static const char kAnxStartTries[] = "AnathemaStartTries";
-
-struct AnxStartAgain {
-	IOService *nub;
-	int ms;
-	OSKextLoadTag kext;
-};
-
-static void anxStartAgainMain(void *arg, wait_result_t)
-{
-	AnxStartAgain w = *(AnxStartAgain *)arg;
-	IOFree(arg, sizeof w);
-	for (int left = w.ms; left > 0 && !w.nub->isInactive(); left -= 500)
-		IOSleep(500);
-	if (!w.nub->isInactive())
-		w.nub->registerService();
-	w.nub->release();
-	OSKextReleaseKextWithLoadTag(w.kext);           /* held, or an unload by hand would take this code away under us */
-	thread_terminate(current_thread());
-}
+#include "fw_file.h"
 
 /* at the end of a start() that failed for the card's sake: `nub` is matched again after a pause; false: that was the last try */
 static inline bool anxStartAgain(IOService *nub, const char *driver)
@@ -55,23 +33,9 @@ static inline bool anxStartAgain(IOService *nub, const char *driver)
 		IOLog("%s: the card did not start in %u tries: giving up until the next restart\n", driver, n + 1);
 		return false;
 	}
-	AnxStartAgain *w = (AnxStartAgain *)IOMalloc(sizeof *w);
-	if (!w)
-		return false;
-	w->nub = nub;
-	w->ms = ms;
-	w->kext = OSKextGetCurrentLoadTag();
 	nub->setProperty(kAnxStartTries, n + 1, 32);
-	nub->retain();
-	OSKextRetainKextWithLoadTag(w->kext);
-	thread_t t;
-	if (kernel_thread_start(anxStartAgainMain, w, &t) != KERN_SUCCESS) {
-		OSKextReleaseKextWithLoadTag(w->kext);
-		nub->release();
-		IOFree(w, sizeof *w);
+	if (!anxFwLater(nub, (uint32_t)ms))             /* its thread ends with the driver: an unload by hand goes through in the pause */
 		return false;
-	}
-	thread_deallocate(t);
 	IOLog("%s: the card did not start: once more in %d ms\n", driver, ms);
 	return true;
 }

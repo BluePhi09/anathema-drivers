@@ -25,3 +25,4 @@ for k in ("AnathemaWiFi", "AnxWiFi80211"):
     assert ids == want, (k, ids ^ want)
 print("ok,", len(have), "cards,", len(files), "files")
 P
+bash fw_file_test.sh "$t/file"

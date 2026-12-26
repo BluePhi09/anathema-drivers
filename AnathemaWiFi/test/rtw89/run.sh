@@ -2,8 +2,8 @@
 # host tests of the Realtek driver, for the RTL8852CE and the RTL8852AE. RTW89_FW=directory with linux-firmware's
 # rtw89/rtw8852c_fw-2.bin and rtw8852a_fw-1.bin (unpacked): without a chip's file only our helpers are tested. O=directory for the
 # objects (kept, so that a second run is quick)
-set -e
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
+. test/red.sh; trap 'red_end test/rtw89/run.sh; exit $?' EXIT
 R=src/rtw89; O=${O:-$(mktemp -d)}; mkdir -p "$O"
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer -I$R/include
  -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-address-of-packed-member
@@ -17,6 +17,7 @@ for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o 
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
 sh test/host/forward.sh "$O/inc"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$O"
+bash ../AnxWiFi80211/test/test_unload.sh "$O"
 nice -n 39 clang -g -O1 -w -fsanitize=address,undefined -c src/iwl/bss_params.c -o "$O/bss_params.o"
 export ASAN_OPTIONS=detect_leaks=0
 # the list of cards, against Realtek's tables and the Info.plists

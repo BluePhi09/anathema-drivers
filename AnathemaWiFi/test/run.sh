@@ -1,9 +1,9 @@
 #!/bin/bash
 # host tests: the firmware file parser, the device table and firmware names, the PNVM section finder, the byte-count table entries, the WPA2 station logic (with the OpenBSD crypto it uses) and the CCMP
 # replay counters
-set -e
-cd "$(dirname "$0")/.."
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+cd "$(dirname "$0")/.." || exit 1
+t=$(mktemp -d) || exit 1
+. test/red.sh; trap 'red_end test/run.sh; r=$?; rm -rf "$t"; exit $r' EXIT
 CF="-Wno-pointer-sign -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -g -fsanitize=address,undefined"
 clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c test/test_wpa.c -o "$t/test_wpa"
 "$t/test_wpa"
@@ -38,13 +38,14 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)
-for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; false; }; done
 "$t/test_scan_plan"
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
@@ -79,7 +80,7 @@ sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
 # its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
-bash test/rtw88/run.sh || { [ $? = 2 ] && [ -z "${RTW88_FW:-}" ] || exit 1; }	# 2: only compiled, for want of the firmware; it has said so
+bash test/rtw88/run.sh || { [ $? = 2 ] && [ -z "${RTW88_FW:-}" ]; }	# 2: only compiled, for want of the firmware; it has said so
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"

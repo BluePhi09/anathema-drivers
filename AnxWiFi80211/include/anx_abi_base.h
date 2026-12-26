@@ -32,6 +32,19 @@ public:
 };
 extern "C++" IO80211WorkQueue *anx_IO80211WorkQueue_workQueue() __asm__("__ZN16IO80211WorkQueue9workQueueEv");
 
+/*
+ * Two objects the family makes and never lets go of. The glue (one per interface) and its event sources hold each other:
+ * the family's stop() ends two of the four, only freeResources() the rest. The agent (one per controller) keeps our log
+ * stream. The glue has no getter.
+ */
+extern "C++" void anx_IO80211Glue_freeResources(OSObject *self) __asm__("__ZN11IO80211Glue13freeResourcesEv");
+extern "C" uintptr_t anx_IO80211Glue_vtable[] __asm__("__ZTV11IO80211Glue");
+extern "C" uint64_t kvtophys(uintptr_t va);
+extern "C++" void anx_IO80211RNGAgent_stop(OSObject *self) __asm__("__ZN15IO80211RNGAgent4stopEv");
+extern "C++" void anx_IO80211RNGAgent_freeResources(OSObject *self) __asm__("__ZN15IO80211RNGAgent13freeResourcesEv");
+extern "C++" OSObject *anx_IO80211Controller_getRNGAgent(IO80211Controller *self)
+    __asm__("__ZN17IO80211Controller11getRNGAgentEv");
+
 /* ---- corecapture (06 §3) ---- */
 class CCPipe : public OSObject {};
 class CCLogPipe : public CCPipe {};
@@ -48,6 +61,8 @@ extern "C++" CCStream *anx_CCStream_withPipeAndName(CCPipe *pipe, const char *na
     __asm__("__ZN8CCStream15withPipeAndNameEP6CCPipePKcPK15CCStreamOptions");
 extern "C++" CCFaultReporter *anx_CCFaultReporter_withStreamWorkloop(CCDataStream *s, IOWorkLoop *wl)
     __asm__("__ZN15CCFaultReporter18withStreamWorkloopEP12CCDataStreamP10IOWorkLoop");
+/* gives back what the reporter holds: its data stream and its sources on the work loop */
+extern "C++" void anx_CCFaultReporter_freeResources(CCFaultReporter *self) __asm__("__ZN15CCFaultReporter13freeResourcesEv");
 /* 06 §3.1 step 7 / 01 §6.3: CCPipe slots 269/270, not overridden by CCLogPipe/CCDataPipe, so direct calls. A data pipe
  * that is never started has no notify timer, and the first fault report panics in enqueueBlob (06 §3.4). */
 extern "C++" bool anx_CCPipe_startPipe(CCPipe *self) __asm__("__ZN6CCPipe9startPipeEv");

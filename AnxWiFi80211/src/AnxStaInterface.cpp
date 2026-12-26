@@ -6,6 +6,7 @@
  */
 #include "AnxStaInterface.h"
 #include "AnxWiFiController.h"
+#include "anx_sleep_open.h"
 
 #define super IO80211InfraProtocol
 OSDefineMetaClassAndStructors(AnxStaInterface, IO80211InfraProtocol)
@@ -103,6 +104,41 @@ bool AnxStaInterface::start(IOService *provider)
 	return true;
 }
 
+/*
+ * The glue the family made for this interface, retained, or null. The family has no getter for it, so this reads the
+ * private field where a scan of a running 27.3 (26C62) found it. Each step is checked; with another family it finds
+ * nothing, and the driver merely can't be unloaded.
+ */
+enum { kFamilyPart = 0x130, kFamilyVars = 0x120, kGlueInVars = 0xd8 };
+
+static OSObject *takeGlue(OSObject *iface)
+{
+	if (IO80211InfraProtocol::metaClass->getClassSize() != kFamilyPart)
+		return nullptr;
+	uintptr_t vars = *(uintptr_t *)((uint8_t *)iface + kFamilyVars);
+	if (!vars || (vars & 7) || !kvtophys(vars + kGlueInVars))
+		return nullptr;
+	uintptr_t glue = *(uintptr_t *)(vars + kGlueInVars);
+	if (!glue || (glue & 7) || !kvtophys(glue) || *(uintptr_t *)glue != (uintptr_t)(anx_IO80211Glue_vtable + 2))
+		return nullptr;
+	((OSObject *)glue)->retain();
+	return (OSObject *)glue;
+}
+
+/*
+ * The family's interface stop() queues the glue's stop() for the work loop, which ends two of its four event sources.
+ * The other two go in its freeResources(), which only its free() calls: but they hold it, so that never comes, and
+ * with the glue stay its log pipe and the controller. Break the circle, once the queued stop has run.
+ */
+static void endGlue(OSObject *glue, IOWorkLoop *wl)
+{
+	if (!wl || !anxLoopTurn(wl))                    /* taking it apart under a stop still to come is a page fault */
+		ALOG("iface: the work loop does not turn; the family's glue stays, and the driver can't be unloaded");
+	else
+		anx_IO80211Glue_freeResources(glue);
+	glue->release();
+}
+
 void AnxStaInterface::stop(IOService *provider)
 {
 	IOWorkLoop *wl = ctl ? (IOWorkLoop *)ctl->getWorkQueue() : nullptr;
@@ -121,7 +157,12 @@ void AnxStaInterface::stop(IOService *provider)
 		return;
 	}
 	baseStarted = false;
+	OSObject *glue = takeGlue(this);
 	super::stop(provider);
+	if (glue)
+		endGlue(glue, wl);
+	else
+		ALOG("iface: the family's glue was not found; the driver can't be unloaded");
 }
 
 void AnxStaInterface::free()
