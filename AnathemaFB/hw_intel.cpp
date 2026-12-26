@@ -63,6 +63,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
 	AnaBusyMarks marks;                    // surfaces the 3D side still draws into
 };
@@ -433,6 +434,7 @@ static bool readSurface(void *c, uint64_t at, void *to, uint32_t n)     // by th
 static bool flipMake(FBHW *h)          // flipLock held
 {
 	Intel *in = I(h);
+	if (in->stopped) return false;
 	if (in->flip.n) return true;
 	if (h->kind != kFBIntelHSW || in->flipBytes) return false;            // tried before
 	if (!in->flipLine && !(in->flipLine = (uint32_t *)IOMalloc(FLIP_LINE))) return false;
@@ -726,10 +728,18 @@ void intelStop(FBHW *h)
 	OSSafeReleaseNULL(h->curBuf);
 	Intel *in = I(h);
 	if (!in) return;
-	intelFlipHome(h, true);
-	if (in->flip.n) {
+	if (!in->flipLock) return;
+	// the pipe's thread may still come: from here on it finds no screens
+	FlipPlane p = plane(h);
+	IOLockLock(in->flipLock);
+	flipHome(&in->flip, &p, planeRuns(h));
+	const int n = in->flip.n;
+	in->flip.n = 0;
+	in->stopped = true;
+	IOLockUnlock(in->flipLock);
+	if (n) {
 		IOSleep(50);                               // three blanks: the chip has left our screens
-		for (int i = 0; i < in->flip.n; i++) {
+		for (int i = 0; i < n; i++) {
 			ggttUnbind(h, in->flip.addr[i], (uint32_t)(in->flipBytes / 4096), SCREEN_GUARD);
 			OSSafeReleaseNULL(in->flipMem[i]);
 		}
