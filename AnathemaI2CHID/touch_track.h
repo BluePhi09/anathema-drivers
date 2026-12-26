@@ -33,7 +33,6 @@ struct TouchTrack {
     // what the pad does while a finger rests: known only once one did
     enum Rest : uint8_t { kUnknown, kReports, kSays0 } rest;
     uint16_t doubt;                         // places given up because the pad fell silent
-    bool doubtButton;
     uint32_t stillSince;
     int32_t stillX, stillY;
 
@@ -45,7 +44,7 @@ struct TouchTrack {
         uint32_t t = started ? passed(in) : (uint32_t)kLeast;
         if (!started) { lastScan = in.scan; lastClock = in.clock; }
         started = true;
-        if (doubt && continues(doubt, doubtButton, in)) rest = kSays0;      // it was not gone
+        if (doubt && continues(doubt, false, in)) rest = kSays0;      // it was not gone
         const uint32_t gap = t + ahead;
         ahead = 0;
         if (down() && in.count && gap > kGap) {
@@ -85,15 +84,15 @@ struct TouchTrack {
 
     // It was read and had nothing new. repeats: it said its last report again. gone: it does not answer any more.
     // Fingers at rest, or was the report of their end lost? Only a pad known to go on while they rest tells by its silence;
-    // on the others the next touch ends the lost one
+    // on the others the next touch ends the lost one. Never with the button held: some report for a while, then fall asleep, and a
+    // drag dropped halfway is worse than a button that the next touch lets go
     template <class Hand> void nothing(uint32_t clock, bool repeats, bool gone, Hand hand) {
         if (repeats) heardClock = clock;
         if (!down()) return;
-        if (clock - heardClock > kSilent && (gone || rest == kReports)) {
+        if (clock - heardClock > kSilent && (gone || (rest == kReports && !told.button))) {
             const uint16_t was = mask;
-            const bool held = told.button;
             giveUp(hand);
-            if (!gone) { doubt = was; doubtButton = held; }
+            if (!gone) doubt = was;
             return;
         }
         // still there: without a word for long the touch would count as over

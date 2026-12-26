@@ -198,22 +198,32 @@ static void rests(const Touchpad &t, bool scans, unsigned look) {
         assert(!s.down && !s.button);
         ms += 1000;
     }
-    // the lift is lost. A pad known to go on at rest: over after 0.5 s
+    // the lift is lost, no button held. A pad known to go on at rest: over after 0.5 s
     Chain c(t);
     Seen &s = c.s;
-    for (int i = 0; i < 200; i++) put(c, 1000 + i % 2, true);
+    for (int i = 0; i < 200; i++) put(c, 1000 + i % 2, false);
     assert(c.track.rest == TouchTrack::kReports);
-    c.nothing(ms + 400); assert(s.down && s.button);
-    c.nothing(ms += 600); assert(!s.down && !s.button && s.stops == 1);
+    c.nothing(ms + 400); assert(s.down);
+    c.nothing(ms += 600); assert(!s.down && s.stops == 1);
+    // it reports a resting finger for seconds, then falls asleep over it: a drag goes on, without a button the touch ends
+    for (int button = 0; button < 2; button++) {
+        Chain e(t);
+        for (int i = 0; i < 300; i++) put(e, 1000, button);
+        assert(e.track.rest == TouchTrack::kReports && e.s.down);
+        for (int i = 0; i < 400; i++) e.nothing(ms += 8);
+        assert(e.s.button == !!button && !!e.s.down == !!button && e.s.stops == (button ? 0u : 1u));
+        put(e, 1000, false);                // let go at last
+        assert(!e.s.button);
+    }
     // the same pad with equal reports held back by the driver: they are a sign of life
     {
         Chain e(t);
-        for (int i = 0; i < 200; i++) put(e, 1000 + i % 2, true);
+        for (int i = 0; i < 200; i++) put(e, 1000 + i % 2, false);
         for (int i = 0; i < 300; i++) e.nothing(ms += 8, true);
-        assert(e.s.down && e.s.button && !e.s.stops);
+        assert(e.s.down && !e.s.stops);
     }
     // it was wrong: the finger is still there. Not again
-    put(c, 1000, true);
+    put(c, 1000, false);
     assert(c.track.rest == TouchTrack::kSays0 && s.starts == 2);
     c.nothing(ms + 5000); assert(s.down);
     c.nothing(ms += 5000, false, true); assert(!s.down && !c.track.down());        // the pad does not answer any more
