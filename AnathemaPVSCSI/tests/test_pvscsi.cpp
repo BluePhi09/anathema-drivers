@@ -187,7 +187,7 @@ struct Device {
 		size_t i = which >= 0 ? (size_t)which : rnd() % work.size();
 		pvscsi_ring_req_desc r = work[i]; work.erase(work.begin() + i);
 		if (r.target >= TARGETS || r.lun[1]) { complete(r.context, 0, 0, BTSTAT_SELTIMEO, 0); return true; }
-		if (faults) { faults--; if (scsi == 2) { auto *s = (uint8_t *)at(r.sense_addr, r.sense_len); memset(s, 0, r.sense_len); s[0] = code; s[(code & 0x7e) == 0x72 ? 1 : 2] = key; s[12] = 0x11; } complete(r.context, moved < 0 ? 0 : moved, senseLen, host, scsi); return true; }
+		if (faults) { faults--; if (scsi == 2 || host == 0x12) { auto *s = (uint8_t *)at(r.sense_addr, r.sense_len); memset(s, 0, r.sense_len); s[0] = code; if (code != 0x70 && code != 0xf0) s[1] = key; if ((code & 0x7e) != 0x72) s[2] = key; s[12] = 0x11; } complete(r.context, moved < 0 ? 0 : moved, senseLen, host, scsi); return true; }
 		uint32_t lba = r.cdb[2] << 24 | r.cdb[3] << 16 | r.cdb[4] << 8 | r.cdb[5], n = r.cdb[7] << 8 | r.cdb[8];
 		uint8_t *d = cache[r.target].data() + (uint64_t)lba * BLOCK;
 		switch (r.cdb[0]) {
