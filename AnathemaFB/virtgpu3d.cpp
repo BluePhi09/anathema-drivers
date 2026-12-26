@@ -1897,7 +1897,12 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			u.id = e->res->id;
 			unmapped = vgCommand(g, &u, sizeof u, sizeof(Hdr), OK_NODATA, "unmap blob");
 		}
-		if (e->kept || e->inherited) {
+		const VRangeNext next = rangeNext(!unmapped, e->kept || e->inherited);
+		if (next == RANGE_LOST) {
+			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, 0, 0, e->inherited);
+			e->hostMd = nullptr;
+			e->inherited = nullptr;
+		} else if (next == RANGE_WAITS) {
 			// its object (or an older one on the range) may still be mapped somewhere: the range waits (keepRange
 			// takes the descriptor and the older ones)
 			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, e->refsAtMap > 0 ? e->refsAtMap : 0,
@@ -1906,7 +1911,7 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			e->inherited = nullptr;
 		} else {
 			IOLockLock(g->lock);
-			if (unmapped) holeFree(g, e->shmOff, e->rangeLen);
+			holeFree(g, e->shmOff, e->rangeLen);
 			IOLockUnlock(g->lock);
 			OSSafeReleaseNULL(e->hostMd);
 		}
@@ -2003,8 +2008,12 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			m.id = e->res->id;
 			m.offset = off;
 			RespMapInfo mi = {};
-			if (!vgCommand(g, &m, sizeof m, sizeof mi, OK_MAP_INFO, "map blob", &mi)) {
-				if (reuse) {
+			uint32_t type = 0;
+			if (!vgCommand(g, &m, sizeof m, sizeof mi, OK_MAP_INFO, "map blob", &mi, nullptr, 0, &type)) {
+				const VRangeNext next = rangeNext(!type, reuse != nullptr);
+				if (next == RANGE_LOST) {
+					keepRange(g, nullptr, off, rangeLen, 0, 0, reuse);
+				} else if (next == RANGE_WAITS) {
 					// back on the list as it was
 					IOLockLock(g->lock);
 					reuse->next = g->kept;

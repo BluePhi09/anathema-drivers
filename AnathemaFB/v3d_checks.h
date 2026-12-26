@@ -17,3 +17,11 @@ template <class F> static inline uint32_t askCapsets(uint32_t n, uint32_t max, F
 	}
 	return kept;
 }
+
+// What becomes of a range of the host-visible region. hostHas: an unmap or a map was not answered, so the host may have, or yet get,
+// the old blob there: nobody may have the range again. taskHas: a program may still have it mapped, so it waits for that to end.
+enum VRangeNext { RANGE_FREE, RANGE_WAITS, RANGE_LOST };
+static inline VRangeNext rangeNext(bool hostHas, bool taskHas)
+{
+	return hostHas ? RANGE_LOST : taskHas ? RANGE_WAITS : RANGE_FREE;
+}

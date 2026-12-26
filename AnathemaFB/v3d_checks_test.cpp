@@ -18,6 +18,9 @@ int main()
 	CHECK(askCapsets(~0u, 16, [&](uint32_t, uint32_t) { return ++asked > 1000 ? 1 : 0; }) == 0 && asked == CAPSETS_ASKED);
 	CHECK(askCapsets(~0u, 16, [&](uint32_t, uint32_t k) { CHECK(k < 16); return 1; }) == 16);
 	CHECK(askCapsets(0, 16, [&](uint32_t, uint32_t) { return 1; }) == 0);
+	// a range goes back only when neither the host nor a program can still have it
+	CHECK(rangeNext(false, false) == RANGE_FREE && rangeNext(false, true) == RANGE_WAITS);
+	CHECK(rangeNext(true, false) == RANGE_LOST && rangeNext(true, true) == RANGE_LOST);
 	puts(bad ? "3d checks: FAILED" : "3d checks: ok");
 	return bad != 0;
 }
