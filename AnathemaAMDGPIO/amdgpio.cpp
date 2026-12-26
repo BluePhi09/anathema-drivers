@@ -74,6 +74,7 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	uint32_t sc_count;		/* interrupts so far */
 	uint32_t sc_pin_count[kMaxPins];
 	uint32_t sc_flags[kMaxPins];	/* GpioInt flags of each pin's handler */
+	bool sc_missed[kMaxPins];	/* an edge came while disabled */
 	uint32_t sc_pin_cfg[kMaxPins];	/* saved over a sleep */
 	struct amdgpio_regs sc_regs;
 
@@ -126,7 +127,9 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	}
 
 	bool pin_wanted(int pin);
+	void pin_call(int pin);
 	int amdgpio_pin_intr(int pin);
+	void amdgpio_missed();
 	static int
 	pin_intr_cb(void *arg, int pin)
 	{
@@ -348,6 +351,7 @@ void
 AnathemaAMDGPIO::initVector(IOInterruptVectorNumber pin, IOInterruptVector *)
 {
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+	sc_missed[pin] = false;		/* the last client's */
 	write4(pin * 4, amdgpio_intr_conf(read4(pin * 4), sc_flags[pin]));
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 }
@@ -383,6 +387,8 @@ struct AnInterruptSources : IOService {
  * IOInterruptController's own clears the soft mark and then looks whether the
  * interrupt routine is at work. On x86 the look can be over before the other
  * CPU sees the mark: it then masks the pin, and nobody unmasks it any more.
+ * An edge that came meanwhile has been taken from the pin and is not repeated:
+ * the interrupt routine is sent for once more, and finds it in the notes.
  */
 IOReturn
 AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
@@ -399,7 +405,10 @@ AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
 			    AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN);
 		}
 	}
+	bool again = sc_missed[pin];
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	if (again)
+		getProvider()->causeInterrupt(0);
 	return kIOReturnSuccess;
 }
 
@@ -427,12 +436,46 @@ AnathemaAMDGPIO::pin_wanted(int pin)
 	bool open = reg & AMDGPIO_CONF_INT_MASK;
 	bool wanted = open && !vector->interruptDisabledSoft;
 
+	if (wanted)
+		sc_missed[pin] = false;
 	if (open && !wanted) {
 		vector->interruptDisabledHard = 1;
+		if (sc_flags[pin] & LR_GPIO_MODE)
+			sc_missed[pin] = true;
 		write4(pin * 4, reg & ~AMDGPIO_CONF_INT_MASK);
 	}
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	return wanted;
+}
+
+void
+AnathemaAMDGPIO::pin_call(int pin)
+{
+	IOInterruptVector *vector = &vectors[pin];
+
+	vector->interruptActive = 1;
+	__asm__ volatile("mfence" ::: "memory");
+	if (pin_wanted(pin)) {
+		vector->handler(vector->target, vector->refCon,
+		    vector->nub, vector->source);
+		/*
+		 * IOInterruptEventSource disables a level interrupt until its
+		 * work loop has run: it would come back at once if left
+		 * unmasked.
+		 */
+		if (!(sc_flags[pin] & LR_GPIO_MODE))
+			pin_wanted(pin);
+	}
+	vector->interruptActive = 0;
+}
+
+/* the edges enableInterrupt has sent for */
+void
+AnathemaAMDGPIO::amdgpio_missed()
+{
+	for (int pin = 0; pin < sc_npins; pin++)
+		if (sc_missed[pin] && !vectors[pin].interruptDisabledSoft)
+			pin_call(pin);
 }
 
 int
@@ -450,20 +493,7 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 	if (vector->interruptRegistered) {
 		if (!(reg & AMDGPIO_CONF_INT_MASK))
 			return 0;	/* masked: enableVector brings it back */
-		vector->interruptActive = 1;
-		__asm__ volatile("mfence" ::: "memory");
-		if (pin_wanted(pin)) {
-			vector->handler(vector->target, vector->refCon,
-			    vector->nub, vector->source);
-			/*
-			 * IOInterruptEventSource disables a level interrupt
-			 * until its work loop has run: it would come back at
-			 * once if left unmasked.
-			 */
-			if (!(sc_flags[pin] & LR_GPIO_MODE))
-				pin_wanted(pin);
-		}
-		vector->interruptActive = 0;
+		pin_call(pin);
 
 		/* Clear interrupt */
 		update4(pin, 0, 0);
@@ -493,6 +523,7 @@ AnathemaAMDGPIO::handleInterrupt(void *, IOService *, int)
 {
 	sc_count++;
 	amdgpio_intr(&sc_regs, sc_npins, pin_intr_cb, this);
+	amdgpio_missed();
 	return kIOReturnSuccess;
 }
 
