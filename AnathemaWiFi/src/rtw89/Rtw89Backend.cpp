@@ -1,5 +1,6 @@
 /*
- * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE (10ec:c852), behind include/wifi_backend.h.
+ * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE and RTL8852AE (rtw89_cards.h), behind
+ *  include/wifi_backend.h.
  *
  *  - The chip code is Realtek's rtw89 (linux/), driven by rtw89_sta.c, which is the only thing this file talks to.
  *    rtw89_xnu.cpp has the IOKit side.
@@ -32,6 +33,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "rtw89_sta.h"
 #include "rtw89_xnu.h"
+#include "rtw89_cards.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
 #include "../../../shared/fw_file.h"
@@ -111,7 +113,7 @@ int wifiErr(int e)
 
 class Rtw89Backend : public WiFiBackend {
 public:
-	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c) : pci(p), client(c) { bzero(&wpa, sizeof wpa); }
+	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
 	~Rtw89Backend() override;
 	bool attach();
 
@@ -139,6 +141,7 @@ public:
 private:
 	IOPCIDevice *pci;
 	WiFiBackendClient *client;
+	const struct rtw89_card *card;
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false, startAnew = false;
 	IONotifier *sleepWake = nullptr;
@@ -647,7 +650,8 @@ int Rtw89Backend::probe()
 	char fw[33] = {};
 	rtw_sta_info(permMac, fw, &bands);
 	fw[32] = 0;
-	snprintf(fwName, sizeof fwName, "rtw8852c_fw-2 %s", fw);
+	const char *file = card->firmware;
+	snprintf(fwName, sizeof fwName, "%.*s %s", (int)(strlen(file) - 4) /* without .bin */, file, fw);
 	memcpy(mac, userMacSet ? userMac : permMac, 6);
 	return 0;
 }
@@ -744,7 +748,7 @@ void Rtw89Backend::getCapabilities(WiFiCapabilities *c) const
 	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
 	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
 	c->maxScanSSIDs = 1;
-	strlcpy(c->chip, "Realtek RTL8852CE Wi-Fi 6E", sizeof c->chip);
+	strlcpy(c->chip, card->chip, sizeof c->chip);
 	strlcpy(c->firmware, fwName, sizeof c->firmware);
 }
 
@@ -1517,20 +1521,20 @@ anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *, void *pciv, anxwifi::WiF
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x10ec)
 		return nullptr;
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-	if (dev != 0xc852) {
-		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE only)\n", dev);
+	const struct rtw89_card *card = rtw89_card_find(dev);
+	if (!card) {
+		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE and RTL8852AE only)\n", dev);
 		return nullptr;
 	}
 	rtw_xnu_reserve();
 	const uint8_t *fw;
 	size_t fwLen;
-	if (rtw_os_firmware("rtw89/rtw8852c_fw-2.bin", &fw, &fwLen)) {
-		static const char *const files[] = { "rtw8852c_fw-2.bin" };
-		anx_fw_need(files, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
+	if (rtw_os_firmware(card->firmware, &fw, &fwLen)) {
+		anx_fw_need(&card->firmware, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
 		IOLog("AnathemaWiFi: no Realtek firmware for 10ec:%04x in this build, nor read from the disk yet\n", dev);
 		return nullptr;
 	}
-	Rtw89Backend *b = new Rtw89Backend(pci, client);
+	Rtw89Backend *b = new Rtw89Backend(pci, client, card);
 	if (b && !b->attach()) {
 		delete b;
 		b = nullptr;

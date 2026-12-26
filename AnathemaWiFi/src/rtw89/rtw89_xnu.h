@@ -1,5 +1,5 @@
 /*
- * rtw89_xnu.h: the IOKit side of the RTL8852CE driver (rtw89_xnu.cpp), for Rtw89Backend.cpp: the card's registers, its
+ * rtw89_xnu.h: the IOKit side of the Realtek driver (rtw89_xnu.cpp), for Rtw89Backend.cpp: the card's registers, its
  * interrupt, the card lock, DMA memory, the two worker threads, time.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause

@@ -49,7 +49,7 @@ python3 -I $INTEL/../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I$INTEL/../sh
 cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/../shared/fw_file.cpp fw_file; F=$F0
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
-# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's file: Realtek RTL8852CE
+# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's files: Realtek RTL8852CE, RTL8852AE
 [ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 # RTW88_FW_DIR=dir with linux-firmware's rtw88/*_fw.bin, unpacked: RTL8821CE, 8822BE, 8822CE, 8723DE
 [ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }

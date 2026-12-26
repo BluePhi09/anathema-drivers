@@ -2033,12 +2033,12 @@ static int associated(u16 aid, const u8 *ies, int len)
 #define ENTER() do { rtw_os_lock(); wiphy_lock(rtw_wiphy); } while (0)
 #define LEAVE() do { wiphy_unlock(rtw_wiphy); rtw_os_unlock(); } while (0)
 
-extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver;
+extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver;
 
 int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor, uint16_t subdevice,
     const struct rtw_sta_events *ev, void *ctx)
 {
-	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver };
+	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver };
 	const struct pci_device_id *id = NULL;
 	int ret = -ENODEV;
 	rtw_os_lock();

@@ -93,6 +93,7 @@
 #define anxwifi_rtw89_create ath9k_only_rtw89_create	/* not used */
 #else	/* (IOKit has methods of these names) */
 #define rtw_pci_driver_rtw89_8852ce_driver ath9k_pci_driver_any
+#define rtw_pci_driver_rtw89_8852ae_driver ath9k_pci_driver_any
 #define alloc_workqueue k9_alloc_workqueue
 #define bitmap_fill k9_bitmap_fill
 #define bitmap_or k9_bitmap_or
