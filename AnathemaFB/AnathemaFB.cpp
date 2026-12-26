@@ -23,6 +23,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
+#include "sleep_order.h"
 #include "virtio_gpu.h"
 #include "refresh_pace.h"
 #include "vmrpc_core.h"
@@ -311,7 +312,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
 	if (hw.kind == kFBSvga) startTools();
-	sleepWake = registerSleepWakeInterest(systemPower, this);
+	sleepWake = registerPrioritySleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
 	return true;
@@ -797,6 +798,7 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
+	FB_LOG("sleep: output %u off", hw.head);
 }
 
 void AnathemaFB::hardwareWake()
@@ -813,12 +815,14 @@ void AnathemaFB::hardwareWake()
 
 // Before anything has opened the framebuffer (no WindowServer: a headless machine) the family does not manage its
 // power, and the kernel's console would stay dark after a sleep.
-IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t)
+IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService *, void *argument, vm_size_t)
 {
 	AnathemaFB *fb = (AnathemaFB *)target;
-	if (fb->managed) return kIOReturnUnsupported;
-	if (message == kIOMessageSystemWillSleep) fb->hardwareSleep();
-	else if (message == kIOMessageSystemHasPoweredOn) fb->hardwareWake();
+	if (fb->managed || message != kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
+	const IOPMSystemCapabilityChangeParameters *c = (const IOPMSystemCapabilityChangeParameters *)argument;
+	const PowerStep step = powerStep(c->changeFlags, c->fromCapabilities, c->toCapabilities);
+	if (step == PowerStep::off) fb->hardwareSleep();
+	else if (step == PowerStep::on) fb->hardwareWake();
 	return kIOReturnSuccess;        // acknowledged: nothing to wait for
 }
 
