@@ -74,7 +74,8 @@ struct VGPU {
 
 	volatile SInt32 nextRes;
 	uint32_t refs;                   // framebuffers sharing this device
-	bool asleep;                     // S3: the device is off until the first output wakes it
+	bool asleep;                     // S3: the device is off until the first output wakes it (written under lock too)
+	bool stopped;                    // output 0 stopped: the device is reset for good (under lock)
 	IOLock *wakeLock;
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
@@ -139,6 +140,8 @@ struct VGPU {
 	IOService *marks;                // AnathemaDisplayMarks, without a 3D side
 	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
 	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
+	bool silent;                     // a command was waited for in vain: the next ones wait less (cleared by any answer)
+	uint64_t triedAt;                // when a frame was last sent into that silence
 	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
 };
 enum { SURF_BLOBS = 8 };

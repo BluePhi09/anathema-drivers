@@ -236,6 +236,28 @@ static bool findCaps(VGPU *g)
 	return g->common && g->notify && g->devcfg;
 }
 
+// The device lets go of the queues and of all guest memory once its status reads 0 (4.1.4.3.2). All ones: it is not there.
+static bool resetDevice(VGPU *g)
+{
+	w8(g, C_STATUS, 0);
+	for (int i = 0; i < 1000; i++) {
+		uint8_t s = c8(g, C_STATUS);
+		if (!s) return true;
+		if (s == 0xff) return false;
+		if (i < 100) IODelay(10);
+		else IOSleep(1);
+	}
+	return false;
+}
+
+// before memory the device was given is freed: reset, and no bus mastering even if the reset went unanswered
+static void deviceOff(VGPU *g)
+{
+	if (!g->common) return;
+	resetDevice(g);
+	g->pci->setBusMasterEnable(false);
+}
+
 // ---- the queue -------------------------------------------------------------------------------------------------
 
 static Desc *descs(VGPU *g) { return (Desc *)g->qva; }
@@ -280,8 +302,10 @@ static bool setupControlQueue(VGPU *g)
 	if (!g->qmem) return false;
 	if (!g->inflight) g->inflight = IONew(VReq *, QMAX);
 	if (!g->inflight) return false;
+	IOLockLock(g->lock);                                     // (after a wake: threads look for answers meanwhile)
 	bzero(g->inflight, sizeof(VReq *) * QMAX);
 	resetQueueState(g);
+	IOLockUnlock(g->lock);
 	w64(g, C_QDESC, g->qpa);
 	w64(g, C_QDRV, g->qpa + g->availOff);
 	w64(g, C_QDEV, g->qpa + g->usedOff);
@@ -339,7 +363,7 @@ static bool setupCursorQueue(VGPU *g)
 static bool cursorPost(VGPU *g, uint32_t type, uint32_t scanout, int32_t x, int32_t y, uint32_t res, uint32_t hotX,
                        uint32_t hotY)
 {
-	if (!g->cqOK || g->asleep) return false;
+	if (!g->cqOK || g->asleep || g->stopped) return false;
 	uint16_t q = g->cqSize;
 	uint32_t availOff = 16u * q, usedOff = (availOff + 6 + 2u * q + 3) & ~3u;
 	volatile uint16_t *a = (volatile uint16_t *)(g->cqva + availOff);
@@ -468,6 +492,7 @@ static uint32_t extraRuns(VReq *r, Desc *d, uint16_t *ids)
 // the queue. Waits for free descriptors when the queue is full.
 bool vgPost(VGPU *g, VReq *r)
 {
+	if (g->asleep || g->stopped) return false;
 	uint32_t runs = r->extra ? extraRuns(r, nullptr, nullptr) : 0;
 	uint32_t total = runs + 2;
 	bool ind = g->indirect && runs;
@@ -491,7 +516,7 @@ bool vgPost(VGPU *g, VReq *r)
 			return false;
 		}
 		sleepShort(g, 1000);
-		if (gen != g->generation || g->asleep) return false;
+		if (gen != g->generation || g->asleep || g->stopped) return false;
 	}
 	Desc *d = descs(g);
 	uint16_t ids[QMAX];
@@ -737,8 +762,7 @@ static bool headAlloc(FBHW *h, uint32_t index)
 // wake (again) only if it was taken at the first bring-up, so the decision and its log line are made once.
 static bool bringUp(VGPU *g, bool again)
 {
-	w8(g, C_STATUS, 0);
-	for (int i = 0; i < 1000 && c8(g, C_STATUS); i++) IODelay(10);
+	if (!resetDevice(g)) { FB_LOG("virtio: the device does not answer (status %02x)", c8(g, C_STATUS)); return false; }
 	w8(g, C_STATUS, ST_ACK);
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER);
 	w32(g, C_DFSEL, 0); uint32_t f0 = c32(g, C_DF);
@@ -1566,7 +1590,12 @@ void virtioStop(FBHW *h)
 	VHead *v = headOf(h);
 	if (!g || !g->common) return;
 	if (h->head == 0) {
-		w8(g, C_STATUS, 0);
+		IOLockLock(g->lock);
+		bool again = g->stopped;
+		g->stopped = true;                               // (vgPost: nothing more is queued)
+		IOLockUnlock(g->lock);
+		if (again) return;
+		deviceOff(g);
 		IOLockLock(g->lock);
 		abandonAll(g);
 		g->generation++;
@@ -1585,7 +1614,9 @@ void virtioSleep(FBHW *h)
 	VHead *v = headOf(h);
 	if (!g || !v) return;
 	IOLockLock(g->wakeLock);
+	IOLockLock(g->lock);
 	g->asleep = true;
+	IOLockUnlock(g->lock);
 	IOLockUnlock(g->wakeLock);
 	IOLockLock(v->modeLock);                                 // a refresh that had begun is through
 	IOLockUnlock(v->modeLock);
@@ -1599,9 +1630,10 @@ bool virtioWake(FBHW *h)
 	VHead *v = headOf(h);
 	if (!g || !v) return false;
 	IOLockLock(g->wakeLock);
-	bool ok = true;
-	if (g->asleep) {
+	bool ok = !g->stopped;
+	if (ok && g->asleep) {
 		g->pci->setMemoryEnable(true);
+		resetDevice(g);                                  // before the pages of what was on the queue are used again
 		g->pci->setBusMasterEnable(true);
 		IOLockLock(g->lock);
 		abandonAll(g);
@@ -1609,8 +1641,11 @@ bool virtioWake(FBHW *h)
 		vg3dDeviceLost(g);
 		IOLockUnlock(g->lock);
 		ok = bringUp(g, true);
+		IOLockLock(g->lock);
+		g->asleep = !ok;                                 // still true: nothing is sent, so nobody waits for an answer
+		g->stuck = g->silent = false;
+		IOLockUnlock(g->lock);
 		if (ok && g->virgl) vg3dDeviceUp(g);
-		g->asleep = !ok;
 	}
 	IOLockUnlock(g->wakeLock);
 	if (!ok) return false;
@@ -1632,6 +1667,7 @@ void virtioFree(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
+	if (g && g->refs == 1 && !g->stopped) deviceOff(g);      // a start that failed has no stop
 	if (v) {
 		if (g && v->index < 16 && g->heads[v->index] == v) g->heads[v->index] = nullptr;
 		if (g && g->lock && g->inflight) {
