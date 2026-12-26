@@ -1,0 +1,150 @@
+// Host test of AnathemaFB.cpp's own functions: test.sh cuts them out of the file (fb_parts.inc: the bodies, fb_client.inc: who
+// listens to interrupts) and they run here in a class with the same members and as much of IOKit as they touch.
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <atomic>
+#include <thread>
+#if __has_include("irq_client.h")
+#include "irq_client.h"
+#endif
+
+#pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+
+typedef int IOReturn;
+typedef uint32_t UInt32, IOSelect, IOOptionBits;
+typedef int32_t SInt32, IOIndex;
+typedef uint8_t UInt8;
+typedef uint64_t IOByteCount;
+enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
+enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
+enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kANFBNoCursor = 4 };
+enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
+#define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
+
+static thread_local bool spinLock;       // IOFramebuffer holds one around the cursor calls
+static bool noMemory;
+static void *kitNew(size_t n)
+{
+	CHECK(!spinLock);                    // may block
+	if (noMemory) return nullptr;
+	return malloc(n);
+}
+#define IONew(T, n) ((T *)kitNew(sizeof(T) * (n)))
+static void kitDelete(void *p) { CHECK(!spinLock); free(p); }
+#define IODelete(p, T, n) kitDelete(p)
+#define bzero(p, n) memset(p, 0, n)
+#define OSSafeReleaseNULL(x) ((x) = nullptr)
+static void IODelay(unsigned us) { usleep(us); }
+static void IOSleep(unsigned) {}
+static uint64_t mach_absolute_time() { return 1; }
+
+struct OSObject {};
+struct IOService : OSObject {};
+typedef void (*IOFBInterruptProc)(OSObject *, void *);
+struct IOInterruptEventSource {};
+struct IOFilterInterruptEventSource : IOInterruptEventSource {};
+struct IOTimerEventSource { uint32_t ms = 0; void setTimeoutMS(uint32_t v) { ms = v; } };
+struct IOWorkLoop {
+	template <typename F> IOReturn runAction(F f, OSObject *o, void *a = nullptr, void *b = nullptr) { return f(o, a, b, nullptr, nullptr); }
+};
+struct IOHardwareCursorDescriptor { int majorVersion, width, height, bitDepth; };
+struct IOHardwareCursorInfo { int majorVersion; uint32_t cursorWidth, cursorHeight, cursorHotSpotX, cursorHotSpotY; UInt8 *hardwareCursorData; };
+
+struct IOPCIDevice { uint64_t getRegistryEntryID() { return 1; } };
+struct FBHW {
+	FBKind kind;
+	IOPCIDevice *pci;
+	uint32_t head;
+	void *intel;
+	uint32_t flags, modeCount, edidLen;
+	bool hwCursor;
+	uint8_t edid[256];
+};
+static int stops, replugs, replugSays = 3, shown;
+static uint32_t plane[64 * 64];
+static bool intelStart(FBHW *h) { h->hwCursor = !(h->flags & kANFBNoCursor); return true; }
+static bool svgaStart(FBHW *) { return true; }
+static bool bochsStart(FBHW *) { return true; }
+static bool virtioStart(FBHW *) { return true; }
+static uint32_t virtioScanouts(FBHW *) { return 1; }
+static void virtioCursorHide(FBHW *) {}
+static void intelStop(FBHW *) { stops++; }
+static void svgaStop(FBHW *) { stops += 100; }
+static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
+static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
+
+struct IOFramebuffer : IOService {
+	bool startsUp = true;
+	bool start(IOService *) { return startsUp; }
+	bool convertCursorImage(void *, IOHardwareCursorDescriptor *d, IOHardwareCursorInfo *i)
+	{
+		CHECK(d->width == 64);
+		i->cursorWidth = 2;
+		i->cursorHeight = 2;
+		for (uint32_t k = 0; k < 4; k++) ((uint32_t *)i->hardwareCursorData)[k] = k + 1;
+		return true;
+	}
+	IOReturn registerForInterruptType(IOSelect, IOFBInterruptProc, OSObject *, void *, void **) { return kIOReturnUnsupported; }
+	IOReturn unregisterInterrupt(void *) { return kIOReturnBadArgument; }
+};
+struct AnathemaFB : IOFramebuffer {
+	FBHW hw = {};
+	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
+#include "fb_client.inc"
+	IOFilterInterruptEventSource *irqSource = nullptr;
+	IOTimerEventSource *plugTimer = nullptr;
+	IOWorkLoop loop;
+	uint64_t vblanks = 0, vblankAt = 0;
+	bool poweredOff = false;
+	IOWorkLoop *getWorkLoop() { return &loop; }
+	void setProperty(const char *, unsigned long long, int = 0) {}
+	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
+	bool start(IOService *provider);
+	IOReturn setCursorImage(void *cursorImage);
+	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *);
+	static void plugSettled(OSObject *owner, IOTimerEventSource *);
+	IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
+	IOReturn unregisterInterrupt(void *interruptRef);
+	IOReturn getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length);
+	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;      // virtio's
+	uint32_t curLogN = 0, curLogDone = 0;
+	struct Priv { struct { int width, height; } cursorSize[2]; struct { int x, y; } hotSpot[2]; } *priv = nullptr;
+	AnathemaFB() { memset((void *)irqClient, 0, sizeof irqClient); }
+};
+#include "fb_parts.inc"
+
+static void testCursor()
+{
+	AnathemaFB fb;
+	IOService pci;
+	int chip;
+	fb.hw.kind = kFBIntelHSW;
+	fb.hw.intel = &chip;
+	CHECK(fb.start(&pci) && fb.hw.hwCursor);
+	spinLock = true;
+	CHECK(fb.setCursorImage(nullptr) == kIOReturnSuccess);
+	spinLock = false;
+	CHECK(shown == 1 && plane[0] == 1 && plane[1] == 2 && plane[2] == 0 && plane[64] == 3 && plane[65] == 4 && plane[128] == 0);
+	AnathemaFB none;                      // no memory: macOS draws the pointer itself
+	none.hw = FBHW{};
+	none.hw.kind = kFBIntelHSW;
+	none.hw.intel = &chip;
+	noMemory = true;
+	CHECK(none.start(&pci) && none.setCursorImage(nullptr) == kIOReturnUnsupported);
+	noMemory = false;
+	free(fb.cursorPlane);
+}
+
+int main()
+{
+	testCursor();
+	printf("glue: ok\n");
+}

@@ -85,7 +85,7 @@ class AnathemaFB : public IOFramebuffer {
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
 	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
-	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
+	uint32_t *cursorPlane;         // 64x64 the plane gets, Intel's too (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
@@ -271,6 +271,8 @@ void AnathemaFB::startHeads(IOService *provider)
 
 bool AnathemaFB::start(IOService *provider)
 {
+	// setCursorImage is called holding a spin lock: its memory must be there before
+	if (hw.intel && !cursorPlane && !(cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM))) hw.flags |= kANFBNoCursor;
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) :
 	          hw.kind == kFBSvga ? svgaStart(&hw) : intelStart(&hw);
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
@@ -1020,8 +1022,8 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 		}
 		return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 	}
-	uint32_t *tmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
-	if (!tmp) return kIOReturnNoMemory;
+	uint32_t *tmp = cursorPlane;
+	if (!tmp) return kIOReturnUnsupported;
 	bzero(tmp, FB_CURSOR_DIM * FB_CURSOR_DIM * 4);
 	IOHardwareCursorDescriptor desc = {};
 	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
@@ -1041,7 +1043,6 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 			}
 		ok = intelCursorImage(&hw, tmp);
 	}
-	IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
