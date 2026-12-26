@@ -73,15 +73,30 @@ void AnxWiFiController::free()
 	bss = nullptr;
 	if (evLock) IOLockFree(evLock);
 	evLock = nullptr;
-	OSSafeReleaseNULL(faultWrapper);
-	OSSafeReleaseNULL(faultReporter);
-	OSSafeReleaseNULL(dataStream);
-	OSSafeReleaseNULL(dataPipe);
-	OSSafeReleaseNULL(logStream);
-	OSSafeReleaseNULL(logPipe);
-	OSSafeReleaseNULL(wq);
 	OSSafeReleaseNULL(pci);
+	/* The base's free gives back the logger and the fault reporter, so ours go after it. */
+	IO80211FaultReporter *wrapper = faultWrapper;
+	CCFaultReporter *reporter = faultReporter;
+	CCStream *ds = dataStream, *ls = logStream;
+	CCPipe *dp = dataPipe, *lp = logPipe;
+	IO80211WorkQueue *q = wq;
+	faultWrapper = nullptr;
+	faultReporter = nullptr;
+	dataStream = logStream = nullptr;
+	dataPipe = logPipe = nullptr;
+	wq = nullptr;
 	super::free();
+	OSSafeReleaseNULL(wrapper);
+	/* The family's wrapper keeps its reference to the reporter even when it is freed itself. Without this the reporter
+	 * would hold data stream, data pipe and the pipe's owner for ever, and the kext could not be unloaded. */
+	if (reporter)
+		anx_CCFaultReporter_freeResources(reporter);
+	OSSafeReleaseNULL(reporter);
+	OSSafeReleaseNULL(ds);
+	OSSafeReleaseNULL(dp);
+	OSSafeReleaseNULL(ls);
+	OSSafeReleaseNULL(lp);
+	OSSafeReleaseNULL(q);
 }
 
 bool AnxWiFiController::createWorkQueue()
@@ -94,7 +109,13 @@ bool AnxWiFiController::createWorkQueue()
 	return wq != nullptr;
 }
 
-/* CoreCapture objects (06 §3.1): logger and fault reporter, both required by the base start */
+/*
+ * CoreCapture objects (06 §3.1): logger and fault reporter, both required by the base start.
+ * The pipes belong to the bus, not to the controller. A pipe holds its owner until it is freed, and the family holds our
+ * log stream, and with it the pipe, until the controller is freed: owned by the controller, neither would ever go.
+ */
+enum { kPipeNotifyMs = 1000 };          /* 06 §3.2, +0x20 */
+
 bool AnxWiFiController::createCoreCapture()
 {
 	static const char *owner = "net.summyt.anathema.io80211";
@@ -105,13 +126,13 @@ bool AnxWiFiController::createCoreCapture()
 	*(uint32_t *)(po.b + 0x08) = 1;
 	*(uint64_t *)(po.b + 0x10) = 0x40000;    /* ring size: smaller than Apple's, allowed (06 §3.2) */
 	*(uint64_t *)(po.b + 0x18) = 0x20000;
-	*(uint32_t *)(po.b + 0x20) = 1000;
+	*(uint32_t *)(po.b + 0x20) = kPipeNotifyMs;
 	strlcpy((char *)po.b + 0x24, "AnxWiFi_Logs", 0x100);
 	strlcpy((char *)po.b + 0x124, "wlan0", 0x100);
 	*(uint32_t *)(po.b + 0x224) = 0x100000;
 	*(uint32_t *)(po.b + 0x228) = 2;
 	strlcpy((char *)po.b + 0x244, "WiFi", 0x100);
-	logPipe = anx_CCPipe_withOwnerNameCapacity(this, owner, "DriverLogs", &po);
+	logPipe = anx_CCPipe_withOwnerNameCapacity(bus, owner, "DriverLogs", &po);
 	if (!logPipe) { ALOG("CoreCapture log pipe failed"); return false; }
 
 	CCStreamOptions so;
@@ -121,7 +142,10 @@ bool AnxWiFiController::createCoreCapture()
 	*(uint32_t *)(so.b + 0x0c) = 1;
 	strlcpy((char *)so.b + 0x58, "wlan0", 0xf0);
 	logStream = anx_CCStream_withPipeAndName(logPipe, "loggerstream", &so);
-	if (!logStream) { ALOG("CoreCapture log stream failed"); return false; }
+	/* started at once (06 §3.1 step 7; the bus already has the work loop for its timer): stopCoreCapture() can only take
+	 * back a pipe that was started */
+	logStarted = anx_CCPipe_startPipe(logPipe);
+	if (!logStream || !logStarted) { ALOG("CoreCapture log stream failed"); return false; }
 
 	bzero(&po, sizeof po);
 	*(uint32_t *)(po.b + 0x00) = 1;          /* data pipe */
@@ -130,14 +154,50 @@ bool AnxWiFiController::createCoreCapture()
 	*(uint64_t *)(po.b + 0x10) = 0x80;
 	strlcpy((char *)po.b + 0x124, "wlan0", 0x100);
 	strlcpy((char *)po.b + 0x244, "WiFi", 0x100);
-	dataPipe = anx_CCPipe_withOwnerNameCapacity(this, owner, "StateSnapshots", &po);
+	dataPipe = anx_CCPipe_withOwnerNameCapacity(bus, owner, "StateSnapshots", &po);
 	if (!dataPipe) { ALOG("CoreCapture data pipe failed"); return false; }
 	bzero(&so, sizeof so);
 	*(uint32_t *)(so.b + 0x00) = 1;
 	*(uint64_t *)(so.b + 0x08) = ~0ull;
 	dataStream = anx_CCStream_withPipeAndName(dataPipe, "FaultReporter", &so);
-	if (!dataStream) { ALOG("CoreCapture data stream failed"); return false; }
+	/* an unstarted data pipe page-faulted at corecapture + 0x8aaf on the first fault report (runs clean-r2/r3) */
+	dataStarted = anx_CCPipe_startPipe(dataPipe);
+	if (!dataStream || !dataStarted) { ALOG("CoreCapture data stream failed"); return false; }
 	return true;
+}
+
+/*
+ * Pipes and streams are registered services. IOKit forgets one only when it is detached after its termination, and
+ * stopPipe() detaches only: without terminate() every failed start would leave a set behind. After an unload or an
+ * unplugged card they are terminated already (as clients of the bus), and terminate() does nothing.
+ */
+static void terminatePipes(IOService *owner)
+{
+	OSIterator *it = owner->getClientIterator();
+	if (!it)
+		return;
+	while (OSObject *o = it->getNextObject()) {
+		IOService *s = OSDynamicCast(IOService, o);
+		if (s && s->metaCast("CCPipe"))
+			s->terminate();
+	}
+	it->release();
+}
+
+void AnxWiFiController::stopCoreCapture()
+{
+	if (dataStarted) {
+		if (IOService *s = OSDynamicCast(IOService, dataPipe))
+			s->terminate();
+		anx_CCPipe_stopPipe(dataPipe);
+		dataStarted = false;
+	}
+	if (logStarted) {
+		if (IOService *s = OSDynamicCast(IOService, logPipe))
+			s->terminate();
+		anx_CCPipe_stopPipe(logPipe);
+		logStarted = false;
+	}
 }
 
 IO80211FaultReporter *AnxWiFiController::getFaultReporterFromDriver()
@@ -161,8 +221,8 @@ template <class T> static bool addSource(IO80211WorkQueue *wq, T *&src)
 
 /*
  * IOKit does not call stop() when start() returns false, so every failure below undoes what start() did so far.
- * Up to and including a failed base start that is nothing: only references are held (the PCI device, the work
- * queue, the CoreCapture objects), and free() drops those. After the base start it is teardown(), which stop()
+ * Up to and including a failed base start that is the CoreCapture pipes (stopCoreCapture()); the rest are references
+ * (the PCI device, the work queue, the CoreCapture objects), and free() drops those. After the base start it is teardown(), which stop()
  * runs too and which goes by what is actually set up.
  */
 bool AnxWiFiController::start(IOService *provider)
@@ -180,24 +240,16 @@ bool AnxWiFiController::start(IOService *provider)
 	/* the work queue first, so the fault reporter can be made before the base start asks for it (06 §3.1) */
 	if (!createWorkQueue() || !createCoreCapture() || !getFaultReporterFromDriver()) {
 		ALOG("work queue / CoreCapture setup failed");
+		stopCoreCapture();
 		return false;
 	}
 	if (!super::start(provider)) {                                 /* 05 §1 step 5 */
 		ALOG("IO80211Controller::start failed");
+		stopCoreCapture();
 		return false;
 	}
 	baseStarted = true;
 	ALOG("IO80211Controller::start ok");
-	/* 06 §3.1 step 7: the pipe's start adds its notify timer to owner->getWorkLoop(), which must be the queue by now.
-	 * An unstarted data pipe page-faulted at corecapture + 0x8aaf on the first fault report (runs clean-r2/r3). */
-	{
-		IOWorkLoop *owl = getWorkLoop();
-		bool lp = anx_CCPipe_startPipe(logPipe);
-		bool dp = anx_CCPipe_startPipe(dataPipe);
-		pipesStarted = true;
-		ALOG("CoreCapture: startPipe log %d, data %d (owner work loop %s the queue)", lp, dp,
-		    owl == (IOWorkLoop *)wq ? "is" : "IS NOT");
-	}
 
 	evSource = IOInterruptEventSource::interruptEventSource(this,
 	    OSMemberFunctionCast(IOInterruptEventSource::Action, this, &AnxWiFiController::drain));
@@ -387,15 +439,24 @@ void AnxWiFiController::teardown(IOService *provider)
 		OSSafeReleaseNULL(evSource);
 	}
 	if (baseStarted) {
+		OSObject *rng = anx_IO80211Controller_getRNGAgent(this);
+		if (rng) {
+			rng->retain();
+			anx_IO80211RNGAgent_stop(rng);
+		}
+		/* A log pipe written to within the last second has its notify timer (1000 ms) running, and CoreCapture
+		 * does not end that timer when the pipe is terminated: it then fired on the dismantled pipe (page fault in
+		 * CCLogPipe::notifyTimeout after a start that failed quickly). Let it run out; nobody logs any more. */
+		IOSleep(kPipeNotifyMs + 200);
+		terminatePipes(this);           /* the family's own: its stop() only stops them */
 		super::stop(provider);
+		if (rng) {                      /* the family forgets this object; it must not keep our log stream */
+			anx_IO80211RNGAgent_freeResources(rng);
+			rng->release();
+		}
 		baseStarted = false;
 	}
-	if (pipesStarted) {
-		/* 06 §3.1: stop before release (free) */
-		anx_CCPipe_stopPipe(dataPipe);
-		anx_CCPipe_stopPipe(logPipe);
-		pipesStarted = false;
-	}
+	stopCoreCapture();                       /* 06 §3.1: stop before release (free) */
 }
 
 /* ---- backend callbacks: any thread -> ring -> work loop ----------------------------------------------------- */

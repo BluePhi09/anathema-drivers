@@ -131,6 +131,7 @@ private:
 	void postJoinFailure(uint16_t status, int linkDownReason);
 	void postDriverAvailable(bool up);
 	bool createCoreCapture();
+	void stopCoreCapture();
 	void channelList(uint8_t *out, int *n) const;
 
 	AnxWiFiBus *bus = nullptr;
@@ -159,7 +160,7 @@ private:
 	void radioIsUp();
 	anxwifi::WiFiStats lqmPrev{};
 	uint32_t lqmCount = 0;
-	bool pipesStarted = false;
+	bool logStarted = false, dataStarted = false;   /* the CoreCapture pipes */
 	/* how far start() got, for teardown() */
 	bool baseStarted = false, ifaceAttached = false, ifaceInFamily = false, ifaceStarted = false;
 	void teardown(IOService *provider);
