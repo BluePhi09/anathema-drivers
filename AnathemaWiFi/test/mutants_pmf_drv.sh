@@ -61,6 +61,9 @@ try $B 'the pairwise key without the mark' 'pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);'
 try $B 'the wrong key flags' 'IWL_SEC_KEY_FLAG_MCAST_KEY | IWL_SEC_KEY_FLAG_MFP;' 'IWL_SEC_KEY_FLAG_MFP;'
 try $B 'the key without its number' '	memcpy(&k.u.add.rx_seq, ipn, 6);
 	int r' '	int r'
+try $B 'a machine that stood still loses the link' 'still += took - wait;' ';'
+try $B 'and for ever after waits longer' '			still = 0;
+' ''
 try $G '9260: the pairwise key without the mark' 'pmf.on ? STA_KEY_MFP : 0' '0'
 try $G '9260: the key without its number' 'k.receive_seq_cnt = anx_ccmp_pn_le(ipn);' ''
 try $M 'the station command says nothing' 's.mfp = pmf.on && ' 's.mfp = false && '

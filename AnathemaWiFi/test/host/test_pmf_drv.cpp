@@ -310,6 +310,29 @@ static void joins(const FakeCard &c)
 	}
 }
 
+/* silence of the access point ends the link after 8 s; a machine that stood still heard nothing either and has to listen first */
+static void silence(const FakeCard &c)
+{
+	Ap a(c, kPlain, -1);
+	const Bytes beacon = Ap::frame(0x80, Bytes(8, 0) + B({ 100, 0, 0x11, 0, 0, 3, 'n', 'e', 't' }), kAll);
+	auto beacons = [&](unsigned from, unsigned to) { for (unsigned t = from; t < to; t += 100) a.in(t, [&] { a.rx(beacon); }); };
+	auto stall = [&](unsigned at, unsigned ms) { a.in(at, [ms] { kitNs += ms * 1000000ull; }); };
+	T(a.join() == kWiFiOK, "join");
+	beacons(0, 5000); a.run(12000); T(a.joined(), "lost after 7 s of silence");
+	a.run(9500); T(!a.joined(), "8 s of silence and still up");
+	for (unsigned ms : { 9000u, 60000u }) {
+		T(a.join() == kWiFiOK, "join");
+		beacons(0, 500); stall(500, ms); beacons(ms + 1700, ms + 3000);     /* the first one a moment after the driver looks */
+		a.in(ms + 3000, [&] { T(a.joined(), "the machine stood still for %u ms and the link is lost: %s", ms, kitLastLog); });
+		a.run(ms + 12500); T(!a.joined(), "silence after the stand is not noticed");
+		T(a.join() == kWiFiOK, "join");
+		stall(500, ms); a.run(ms + 10500); T(!a.joined(), "the access point was gone after a stand of %u ms, not noticed", ms);
+	}
+	T(a.join() == kWiFiOK, "join");
+	for (unsigned t = 500; t < 40000; t += 4000) stall(t, 2500);        /* again and again: it still ends */
+	a.run(40000); T(!a.joined(), "a machine that stands still often never notices");
+}
+
 static void forged(const FakeCard &c)
 {
 	Ap a(c, kRequired, 1);
@@ -483,7 +506,7 @@ int main()
 		T(off.size() > 2000 && off == plain(c, kPlain, 1), "a plain network sees the switch");
 		T(off == plain(c, kPlain, 0), "anxwifi_pmf=0");
 		T(plain(c, kOptional, -1).size() == off.size(), "a network with optional protection, switch off");
-		joins(c); forged(c); group(c); leaving(c); forgotten(c); scanning(c); again(c); refused(c); station(c);
+		joins(c); silence(c); forged(c); group(c); leaving(c); forgotten(c); scanning(c); again(c); refused(c); station(c);
 #endif
 	}
 	printf("test_pmf_drv: %s\n", bad ? "FAILED" : "ok");

@@ -3856,6 +3856,7 @@ void IwlBackend::periodic()
 
 void IwlBackend::ctlLoop()
 {
+	uint64_t heard = 0, still = 0;  /* the last beacon seen here, and how long the machine has stood still since */
 	while (!quitting) {
 		uint32_t wait = tickMs;
 		uint64_t sw = csaAt, now = nowMs();
@@ -3865,6 +3866,7 @@ void IwlBackend::ctlLoop()
 			wait = 50;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
 		    EV_CT_KILL | EV_COUNTRY | EV_WOKE | EV_SA_REPLY | EV_SA_ASK, wait);
+		const uint64_t took = nowMs() - now;
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_WOKE) {
@@ -3948,8 +3950,17 @@ void IwlBackend::ctlLoop()
 		}
 		/* no beacon from our AP for a while (the AP is gone or out of range): drop the link so the front end
 		 * rejoins (or the IO80211 side roams) instead of sending into the void */
-		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
+		if (heard != lastBeaconMs) {
+			heard = lastBeaconMs;
+			still = 0;
+		}
+		/* a wait that took much longer than asked for: the whole machine stood still (a paused VM, a firmware that kept the
+		 * processors). Beacons of that time may still lie in the ring, so it is not the access point's silence */
+		if (took > wait + 500)
+			still += took - wait;
+		const uint64_t silent = nowMs() - heard;        /* (read after heard: a beacon may come at any time) */
+		if (linkState == kLinkUp && heard && silent > kBeaconLossMs + still) {
+			LOG("no beacon from the access point for %llu ms: link lost", silent);
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
