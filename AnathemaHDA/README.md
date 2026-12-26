@@ -25,8 +25,13 @@ Build into the stick: `M27_HDA=1` with `70-stick.sh` or `70-stick-portable.sh` (
 
 After a sleep the controller, the rings and the codec are set up again, with the volumes as they were.
 
-Not done: HDMI/DisplayPort audio (needs a graphics driver to power the display codec), front panels that
-need their own jack logic, more than one codec, compressed S/PDIF.
+Sound over HDMI and DisplayPort (`hdmi.cpp`): each screen that takes it is an output of its own with the screen's
+name, 2 channels at 48 kHz, and comes and goes with the cable. This side needs a display driver that hands the
+screen's description (ELD) to the sound codec and turns sound on in its mode; with only the firmware's picture no
+screen is offered. Intel's Skylake codec (8086:2809) so far; graphics cards only with the boot argument
+`anahda_gpu=1`. Shown on a made-up codec only, on no real one yet (`test/screens.h`, `test/laptops.sh screens`).
+
+Not done: front panels that need their own jack logic, a second analog codec, surround and compressed formats.
 
 `test/run.sh` runs `azalia/` on the build host against a recorded codec (`/proc/asound/card*/codec#*` of a Linux system)
 and prints which DAC, ADC and amplifier it picks for each jack: a quick look at another board's codec.

@@ -19,14 +19,15 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
 #include "azalia/azalia.h"
+#include "hdmi.h"
 
 class AnathemaHDAEngine;
 
-enum AnaHDAKind { kAnaHDAOutput, kAnaHDADigital, kAnaHDAInput };
-
-// engines: analog output, S/PDIF, and one for every input jack
+// engines: analog output, S/PDIF, one for every input jack, and one for every screen with sound
 #define ANA_HDA_INPUTS	4
-#define ANA_HDA_ENGINES	(kAnaHDAInput + ANA_HDA_INPUTS)
+#define ANA_HDA_SCREENS	4
+enum AnaHDAKind { kAnaHDAOutput, kAnaHDADigital, kAnaHDAInput, kAnaHDAScreen = kAnaHDAInput + ANA_HDA_INPUTS };
+#define ANA_HDA_ENGINES	(kAnaHDAScreen + ANA_HDA_SCREENS)
 
 class AnathemaHDADevice : public IOAudioDevice {
 	OSDeclareDefaultStructors(AnathemaHDADevice)
@@ -38,8 +39,9 @@ public:
 	void free() override;
 	IOReturn performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *microseconds) override;
 
-	// one verb to the codec; azalia's azalia_comresp ends here
-	bool command(UInt32 verb, UInt32 *resp);
+	// one verb to the codec; azalia's azalia_comresp ends here. A spare one may stay unanswered without the driver
+	// taking the command rings for broken: the display codec must not cost the analog one anything
+	bool command(UInt32 verb, UInt32 *resp, bool spare = false);
 
 	// register access
 	UInt8 r8(UInt32 o) { return *(volatile UInt8 *)(regs + o); }
@@ -66,11 +68,24 @@ private:
 		bool muted;
 	};
 
+	struct Screen {
+		int pin;		// place in hdmi.pins
+		UInt64 until;		// not there: kept until then, 0: there
+		AnaHDMIScreen is;
+	};
+
 	void setUpPCI();
 	bool resetController();
 	bool setupRings();
-	bool pollRing(UInt32 *resp);
+	bool pollRing(UInt32 *resp, UInt32 from = 0);
 	bool openCodec();
+	void openHDMI();
+	bool wakeHDMI(bool ok);
+	void screensChanged();
+	bool showScreen(int pin, const AnaHDMIScreen &is);
+	void dropScreen(int slot);
+	static bool hdmiCommand(void *to, UInt32 verb, UInt32 *resp);
+	static void screenTimer(OSObject *owner, IOTimerEventSource *src);
 	void eapdToVerb();
 	void setUpRouting();
 	void askForJackEvents();
@@ -90,7 +105,7 @@ private:
 	static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
 	static void jackTimer(OSObject *owner, IOTimerEventSource *src);
 	void streamInterrupt(UInt32 index, bool on);
-	void freeDMA(IOBufferMemoryDescriptor *&m);
+	static void freeDMA(IOBufferMemoryDescriptor *&m);
 	IOBufferMemoryDescriptor *allocDMA(UInt32 size, UInt64 *phys);
 
 	IOPCIDevice *pci = nullptr;
@@ -100,6 +115,7 @@ private:
 	UInt32 intctl = 0;
 	IOFilterInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *jackDelay = nullptr;
+	IOTimerEventSource *screenDelay = nullptr;
 
 	IOLock *cmdLock = nullptr;
 	IOBufferMemoryDescriptor *ringMem = nullptr;	// CORB (1 KiB) then RIRB (2 KiB)
@@ -112,6 +128,7 @@ private:
 	bool waking = false;
 	UInt32 unanswered = 0;	// verbs in a row
 	UInt32 unsol[16];	// unsolicited responses not looked at yet
+	UInt8 unsolFrom[16] = {};	// and the codecs they came from
 	UInt32 unsolWrite = 0, unsolRead = 0;
 
 	codec_t codec;
@@ -130,6 +147,12 @@ private:
 	int nInputs = 0;
 	uint32_t adcCaps = 0;
 
+	// screens: the display codec beside the analog one, or alone
+	AnaHDMICodec hdmi;
+	bool mixed = false;	// more than one codec has been spoken to: look at who answers
+	Screen screens[ANA_HDA_SCREENS] = {};
+	int unread = 0;		// looks in a row that found a description being written
+
 	AnathemaHDAEngine *engines[ANA_HDA_ENGINES] = {};
 };
 
@@ -141,6 +164,7 @@ public:
 	bool initWithDevice(AnathemaHDADevice *dev, AnaHDAKind kind, int jack, UInt32 sdIndex, UInt8 tag);
 	bool initHardware(IOService *provider) override;
 	void free() override;
+	void setIndex(UInt32 index) override;
 
 	UInt32 getCurrentSampleFrame() override;
 	IOReturn performAudioEngineStart() override;
@@ -152,6 +176,7 @@ public:
 				     const IOAudioStreamFormat *fmt, IOAudioStream *stream) override;
 
 	void streamInterrupt();		// in interrupt context
+	bool connectScreen();		// the way from the stream to the screen
 	void showOutput();		// another jack plays now: its name and its volume
 
 private:
@@ -164,13 +189,15 @@ private:
 	void stopStream();
 	UInt32 sd(UInt32 o) const { return 0x80 + 0x20 * index + o; }
 	bool input() const { return kind == kAnaHDAInput; }
+	bool mine() const { return kind != kAnaHDAScreen || hda->engines[kind + jack] == this; }
 
 	static IOReturn volumeChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
 	static IOReturn muteChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
 
 	AnathemaHDADevice *hda = nullptr;
 	AnaHDAKind kind = kAnaHDAOutput;
-	int jack = 0;		// input: which
+	int jack = 0;		// input or screen: which
+	char screenName[17] = {};
 	UInt32 index = 0;	// stream descriptor
 	UInt8 tag = 0;
 	IOBufferMemoryDescriptor *bufMem = nullptr;	// the sample buffer the controller DMAs from or to

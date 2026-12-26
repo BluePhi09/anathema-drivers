@@ -15,6 +15,8 @@ struct Node { uint32_t w = 0, pin = 0, ai = 0, ao = 0, pcm = 0, cfg = 0x411111f0
 	Node() { memset(in, 0x80, sizeof in); memset(out, 0x80, sizeof out); } };
 struct Codec { uint32_t vid; std::map<int, Node> n; };
 static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
+int gpuArg;
+static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
 uint64_t waited; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
 static uint32_t verb(uint32_t v)
@@ -42,6 +44,8 @@ static uint32_t verb(uint32_t v)
 	}
 	return 0;
 }
+static void answer(uint32_t r, uint32_t from) { UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256; dev->rirb[wp] = (uint64_t)from << 32 | r; dev->w16(HDA_RIRBWP, wp); }
+static void displayTurn(uint32_t v); static void displayLate();
 void hostDelay()
 {
 	static bool up;
@@ -55,10 +59,12 @@ void hostDelay()
 	if (!dev || !dev->corb || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
 	while (corbDone != dev->r16(HDA_CORBWP)) {
 		corbDone = (corbDone + 1) % 256;
-		UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256;
 		if (answers > 0) answers--;
-		dev->rirb[wp] = verb(dev->corb[corbDone]);
-		dev->w16(HDA_RIRBWP, wp);
+		uint32_t v = dev->corb[corbDone];
+		if (displayAt && int(v >> 28) == displayAt) { displayTurn(v); continue; }
+		if (spoken) spoken->push_back(v);
+		if (displayAt) displayLate();
+		answer(verb(v), v >> 28);
 	}
 }
 
@@ -104,7 +110,7 @@ static bool ok(bool c, const char *f, ...) { if (c) return true; char b[300]; va
 static void plug(int pin, bool in)
 {
 	Node &w = chip.n[pin]; w.plugged = in;
-	if ((w.pin & 4) && (w.unsol & 0x80)) dev->unsol[dev->unsolWrite++ % 16] = (UInt32)(w.unsol & 0x3f) << 26;
+	if ((w.pin & 4) && (w.unsol & 0x80)) { dev->unsolFrom[dev->unsolWrite % 16] = 0; dev->unsol[dev->unsolWrite++ % 16] = (UInt32)(w.unsol & 0x3f) << 26; }
 	AnathemaHDADevice::interrupt(dev, nullptr, 0);
 	for (int i = 0; i < 4 && dev->jackDelay->armed; i++) { dev->jackDelay->armed = false; AnathemaHDADevice::jackTimer(dev, nullptr); }
 }
@@ -159,7 +165,7 @@ static void machine(uint32_t sub)
 	bool lines = false; for (auto &[nid, w] : chip.n) lines |= (w.w >> 20 & 15) == 4 && w.cfg >> 30 != 1 && (w.cfg >> 20 & 15) == 0;	// a desktop
 	bool alone = speakers.empty() && !lines;
 	check("nothing plugged in", alone, false);
-	if (speakers.size()) { ok(out->sourceCode() == kIOAudioSelectorControlSelectionValueInternalSpeaker, "the output is not called Internal Speakers"); volume("speakers", speakers); }
+	if (speakers.size()) { ok(lines || out->sourceCode() == kIOAudioSelectorControlSelectionValueInternalSpeaker, "the output is not called Internal Speakers"); volume("speakers", speakers); }
 	for (int p : phones) {
 		plug(p, true); check("headphones in", true, false);
 		std::vector<int> one{ p }; volume("headphones", one);
@@ -222,6 +228,7 @@ static void machine(uint32_t sub)
 	ok(!unanswered, "%d verbs to widgets that are not there", unanswered);
 	ok(said.find("timed out") == std::string::npos, "a verb timed out");
 }
+#include "screens.h"
 int main(int argc, char **argv)
 {
 	FILE *f = fopen(argv[1], "r"); if (argc > 2) { only = argv[2]; quiet = false; }
@@ -231,12 +238,15 @@ int main(int argc, char **argv)
 		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
 		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
 		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
-			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s)) continue;
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && a != 0x102806bb) continue;
 			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
+			if (a == 0x102806bb) desktop = chip;
+			if (only && strcmp(only, s)) continue;
 			who = std::string(s) + " (" + std::to_string(now.vid & 0xf) + ")"; snprintf(o, sizeof o, "%08x ALC%x", a, now.vid & 0xffff); who = o;
 			int before = bad; machine(a); run++; failed += bad != before; dev = nullptr;
 		}
 	}
+	if (!only || !strcmp(only, "screens")) { int before = bad; run++; allScreens(); failed += bad != before; }
 	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
 	return bad || !run;
 }

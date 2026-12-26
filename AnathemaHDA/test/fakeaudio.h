@@ -23,7 +23,7 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystem
 enum : UInt32 { kIOAudioSelectorControlSelectionValueInternalSpeaker = FOURCC('i','s','p','k'),
 	kIOAudioSelectorControlSelectionValueHeadphones = FOURCC('h','d','p','n'), kIOAudioSelectorControlSelectionValueLine = FOURCC('l','i','n','e'),
 	kIOAudioSelectorControlSelectionValueInternalMicrophone = FOURCC('i','m','i','c'),
-	kIOAudioSelectorControlSelectionValueExternalMicrophone = FOURCC('e','m','i','c'), kIOAudioDeviceTransportTypeBuiltIn = FOURCC('b','l','t','n') };
+	kIOAudioSelectorControlSelectionValueExternalMicrophone = FOURCC('e','m','i','c'), kIOAudioDeviceTransportTypeBuiltIn = FOURCC('b','l','t','n'), kIOAudioDeviceTransportTypeHdmi = FOURCC('h','d','m','i') };
 enum { kIOAudioStreamDirectionOutput, kIOAudioStreamDirectionInput, kIOAudioControlUsageOutput, kIOAudioControlUsageInput,
 	kIOAudioControlChannelIDAll = 0, kIOAudioStreamSampleFormatLinearPCM = 1, kIOAudioStreamNumericRepresentationSignedInt = 1,
 	kIOAudioStreamAlignmentHighByte = 1, kIOAudioStreamByteOrderLittleEndian = 1 };
@@ -48,7 +48,7 @@ static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
 #define bzero bzero_
 #undef bcopy
 #define bcopy(a, b, n) memmove(b, a, n)
-static inline void clock_get_uptime(AbsoluteTime *t) { static AbsoluteTime n; *t = n += 1000; }
+static inline void clock_get_uptime(AbsoluteTime *t) { static AbsoluteTime n; *t = waited * 1000 + (n += 1); }	// nanoseconds
 static inline void nanoseconds_to_absolutetime(UInt64 n, UInt64 *t) { *t = n; }
 
 struct OSObject { int refs = 1; virtual ~OSObject() {} virtual void free() { delete this; } void retain() { refs++; } void release() { if (!--refs) free(); }
@@ -73,8 +73,10 @@ struct IOWorkLoop { IOReturn addEventSource(IOEventSource *) { return 0; } void 
 struct IOFilterInterruptEventSource : IOInterruptEventSource { int pending;
 	template <class A, class B, class C, class D> static IOFilterInterruptEventSource *filterInterruptEventSource(A, B, C, D, int) { return new IOFilterInterruptEventSource; }
 	void signalInterrupt() { pending = 1; } };
-struct IOTimerEventSource : IOEventSource { bool armed; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return new IOTimerEventSource; }
-	void setTimeoutMS(int) { armed = true; } void cancelTimeout() { armed = false; } };
+extern int gpuArg;
+static inline bool PE_parse_boot_argn(const char *, void *v, int) { *(int *)v = gpuArg; return gpuArg; }
+struct IOTimerEventSource : IOEventSource { bool armed; int ms; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return new IOTimerEventSource; }
+	void setTimeoutMS(int t) { armed = true; ms = t; } void cancelTimeout() { armed = false; } };
 struct IOMemoryMap : OSObject { uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
 struct IOService : OSObject {};
 struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
@@ -94,14 +96,19 @@ struct IOAudioToggleControl : IOAudioControl { static IOAudioToggleControl *crea
 struct IOAudioSelectorControl : IOAudioControl { static IOAudioSelectorControl *make(SInt32 v) { auto *c = new IOAudioSelectorControl; c->v = v; c->kind = 3; return c; }
 	static IOAudioSelectorControl *createInputSelector(SInt32 v, UInt32, const char *) { return make(v); } static IOAudioSelectorControl *createOutputSelector(SInt32 v, UInt32, const char *) { return make(v); }
 	void addAvailableSelection(SInt32, const char *) {} void removeAvailableSelection(SInt32) {} };
-struct IOAudioEngine : IOService { std::vector<IOAudioControl *> *controls;
+struct OSArray { std::vector<OSObject *> v; unsigned getCount() { return v.size(); } OSObject *getObject(unsigned i) { return v[i]; }
+	void setObject(OSObject *o) { o->retain(); v.push_back(o); } void removeObject(unsigned i) { OSObject *o = v[i]; v.erase(v.begin() + i); o->release(); } };
+struct IOAudioEngine : IOService { std::vector<IOAudioControl *> *controls; UInt32 index_; bool started, inactive; std::string *description;
+	virtual void setIndex(UInt32 i) { index_ = i; } virtual IOReturn performAudioEngineStart() { return 0; } virtual IOReturn performAudioEngineStop() { return 0; }
+	IOReturn startAudioEngine() { IOReturn r = performAudioEngineStart(); started = !r; return r; } void stopAudioEngine() { if (started) performAudioEngineStop(); started = false; }
+	void terminate() { inactive = true; release(); }	// the reference of its place in the registry
 	bool init(void *) { return true; } virtual bool initHardware(IOService *) { return true; }
-	void setSampleRate(IOAudioSampleRate *) {} void setNumSampleFramesPerBuffer(UInt32) {} void setClockIsStable(bool) {} void setDescription(const char *) {} void setSampleOffset(UInt32) {}
+	void setSampleRate(IOAudioSampleRate *) {} void setNumSampleFramesPerBuffer(UInt32) {} void setClockIsStable(bool) {} void setDescription(const char *s) { description = new std::string(s); } void setSampleOffset(UInt32) {}
 	IOReturn addAudioStream(IOAudioStream *) { return 0; } void takeTimeStamp(bool = true, AbsoluteTime * = nullptr) {}
 	void addDefaultAudioControl(IOAudioControl *c) { c->retain(); if (!controls) controls = new std::vector<IOAudioControl *>; controls->push_back(c); } };
-struct IOAudioDevice : IOService { IOWorkLoop loop; virtual bool initHardware(IOService *) { return true; } virtual void stop(IOService *) {} IOWorkLoop *getWorkLoop() { return &loop; }
-	IOReturn activateAudioEngine(IOAudioEngine *e) { return e->initHardware(this) ? 0 : -1; }
-	void setDeviceName(const char *) {} void setDeviceShortName(const char *) {} void setManufacturerName(const char *) {} void setDeviceModelName(const char *) {} void setDeviceTransportType(UInt32) {} };
+struct IOAudioDevice : IOService { IOWorkLoop loop; OSArray *audioEngines; std::string *deviceName; virtual bool initHardware(IOService *) { return true; } virtual void stop(IOService *) {} IOWorkLoop *getWorkLoop() { return &loop; }
+	IOReturn activateAudioEngine(IOAudioEngine *e) { if (!e->initHardware(this)) return -1; if (!audioEngines) audioEngines = new OSArray; e->retain(); audioEngines->setObject(e); e->setIndex(audioEngines->getCount() - 1); return 0; }
+	void setDeviceName(const char *s) { deviceName = new std::string(s); } void setDeviceShortName(const char *) {} void setManufacturerName(const char *) {} void setDeviceModelName(const char *) {} void setDeviceTransportType(UInt32) {} };
 template <class... A> static inline void IOAF_Float32ToNativeInt16(A...) {}
 template <class... A> static inline void IOAF_Float32ToNativeInt32(A...) {}
 template <class... A> static inline void IOAF_NativeInt16ToFloat32(A...) {}
