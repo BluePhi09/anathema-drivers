@@ -1,4 +1,4 @@
-/*	$OpenBSD: sdhcvar.h,v 1.18 2024/08/06 14:33:50 kettenis Exp $	*/
+/*	$OpenBSD: sdhcvar.h,v 1.18 2025/12/24 12:34:15 kettenis Exp $	*/
 
 /*
  * Copyright (c) 2006 Uwe Stuehler <uwe@openbsd.org>

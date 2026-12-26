@@ -1,4 +1,4 @@
-/*	$OpenBSD: sdmmcvar.h,v 1.34 2022/01/10 18:23:39 tobhe Exp $	*/
+/*	$OpenBSD: sdmmcvar.h,v 1.34 2020/08/14 14:49:04 kettenis Exp $	*/
 
 /*
  * Copyright (c) 2006 Uwe Stuehler <uwe@openbsd.org>

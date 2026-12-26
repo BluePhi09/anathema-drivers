@@ -1,4 +1,4 @@
-/*	$OpenBSD: rtsxvar.h,v 1.6 $	*/
+/*	$OpenBSD: rtsxvar.h,v 1.6 2017/10/09 16:12:20 stsp Exp $	*/
 
 /*
  * Copyright (c) 2006 Uwe Stuehler <uwe@openbsd.org>
