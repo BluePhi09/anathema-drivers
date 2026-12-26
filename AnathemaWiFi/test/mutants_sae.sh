@@ -14,7 +14,10 @@ one() {         # N FILE WHAT FROM TO
 	*) nice -n 39 clang -w -O1 -g -fsanitize=address,undefined -c "$t/$W" -o "$d/$1.o" &&
 	   nice -n 39 clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_sae_drv.cpp" $(echo $OBJS | tr ' ' '\n' | grep -v '/wpa\.c\.o$') "$d/$1.o" -o "$d/$1.x" || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
 	esac
-	ASAN_OPTIONS=detect_leaks=0 timeout 300 "$d/$1.x" > /dev/null 2>&1 && echo "NOT caught: $3" > "$d/$1.bad"
+	ASAN_OPTIONS=detect_leaks=0 timeout 240 "$d/$1.x" > /dev/null 2>&1; r=$?
+	[ $r = 0 ] && echo "NOT caught: $3" > "$d/$1.bad"
+	# a slow computer isn't a test that noticed: only a mutant that waits for ever by design may end this way
+	case $r,$3 in 124,*'without end'*) ;; 124,*) echo "ran out of time, nothing shown: $3" > "$d/$1.bad" ;; esac
 	rm -rf "$d/$1" "$d/$1.x"
 }
 try() { n=$((n + 1)); while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-6}" ]; do wait -n; done; one $n "$@" & }
@@ -36,7 +39,11 @@ try $S 'the sign of y' 'x, seed[31] & 1)' 'x, 0)'
 try $S 'scalar 0 and 1 of our own' 'if (!scalar_good(s->scalar))' 'if (0)'
 try $S 'the carry of the sum' 'pick(c | (less ^ 1)' 'pick((less ^ 1)'
 try $S 'not wiped' '	explicit_bzero(s, sizeof *s);' ''
-try $S 'a sum of nothing' 'ok &= br_ec_p256_m31.add(a, b, 65, GROUP);' 'br_ec_p256_m31.add(a, b, 65, GROUP);'
+# (add() and the mul() after it both say no: only without the two is it open)
+try $S 'a sum of nothing' 'ok &= br_ec_p256_m31.add(a, b, 65, GROUP);
+	if (ok & 1)
+		ok &= br_ec_p256_m31.mul(a, 65, s->rand, 32, GROUP);' 'br_ec_p256_m31.add(a, b, 65, GROUP);
+		br_ec_p256_m31.mul(a, 65, s->rand, 32, GROUP);'
 try $E 'u = 0' 'CCOPY(zero, x1, t, sizeof t);' ''
 try $E 'x beyond the prime' 'ok = reduce_final_f256(x) ^ 1;' 'reduce_final_f256(x); ok = 1;'
 try $W 'the offer taken out of the beacon' 'n != (size_t)w->ap_xe_len' '0'

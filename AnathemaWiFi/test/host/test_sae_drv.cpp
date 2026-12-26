@@ -76,6 +76,10 @@ struct Wpa3 : Ap {
 	{
 		static const uint8_t zero[sizeof(struct anx_sae)] = {};
 		T(!memcmp(&b->sae, zero, sizeof zero) && !b->saeWanted, "%s: the exchange is still in memory", what);
+		const char *o = (const char *)b; size_t i = 0;
+		while (i + 13 <= sizeof *b && memcmp(o + i, "correct horse", 13) && memcmp(o + i, "wrong horse", 11)) i++;
+		T(i + 13 > sizeof *b, "%s: the password is still in the driver", what);
+		T(!strstr(kitLastLog, "horse"), "%s: the password is in the log", what);
 		if (!joined()) T(!memcmp(b->wpa.pmk, zero, 32), "%s: the key is still in memory", what);
 	}
 };
@@ -136,6 +140,7 @@ int main()
 			WiFiCapabilities q; a.b->getCapabilities(&q); T(!(q.securities & kWiFiSecWPA3SAE), "announced without the switches (%d)", sw);
 		}
 		{ Wpa3 a(c, false, 0); a.xe3 = B({ 244, 1, 0x20 }); T(a.go() == kWiFiErrAuth && !a.joined(), "the offer of hash-to-element was taken out of the beacon"); a.clean("downgrade"); }
+		{ Wpa3 a(c, true, 0); a.xe3.clear(); T(a.go() == kWiFiErrAuth && !a.joined(), "message 3 has no such offer though the beacon had one"); a.clean("forged offer"); }
 		{ Wpa3 a(c, false, kNoCommit); a.in(300, [&a] { a.b->post(EV_QUIT); }); T(a.go() == kWiFiErrNotUp && nowMs() - a.t0 < 1000, "quitting in between"); a.clean("quit"); }
 		{ Wpa3 a(c, false, kNoCommit); a.in(300, [&a] { a.b->fwFailed("test"); }); int r = a.go(); T(r != kWiFiOK && nowMs() - a.t0 < 8000, "dead firmware: %d, %llu ms", r, (unsigned long long)(nowMs() - a.t0)); }
 	}

@@ -756,7 +756,7 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 		iface->post(kEvConnectComplete, &c, sizeof c);
 		phase = kConnected;
 		joinTimer->cancelTimeout();
-		ALOG("joined (%s)", joinSecured ? "WPA2-PSK" : "open");
+		ALOG("joined (%s)", !joinSecured ? "open" : joinSAE ? "WPA3" : "WPA2-PSK");
 		lqmStart();
 		if (testJoined) {
 			/* the base 454 handler sends synchronously, which panics on the work loop thread (IO80211Glue, like
@@ -903,6 +903,7 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 		return;
 	bzero(joinBssid, 6);
 	joinSecured = p.security != kWiFiSecOpen;
+	joinSAE = p.security == kWiFiSecWPA3SAE;
 	sent211 = false;
 	leaving = false;
 	testJoined = true;
@@ -1303,6 +1304,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	}
 	memcpy(joinBssid, p.bssid, 6);
 	joinSecured = p.security != kWiFiSecOpen;
+	joinSAE = p.security == kWiFiSecWPA3SAE;
 	sent211 = false;
 	phase = kJoining;
 	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */

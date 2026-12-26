@@ -52,9 +52,11 @@ static void vectors(void)
 	memcpy(u + 16, P1, 32); for (int i = 47; !++u[i]; i--) ;
 	anx_p256_map(b, u); T(!memcmp(a, b, 65), "u modulo p");
 	memset(u, 0, 48); anx_p256_map(a, u);
-	T(br_ec_p256_m31.mul(a, 65, J10_RAND, 32, 19) == 1, "u = 0 is on the curve");
+	T(a[0] == 4 && !memcmp(a + 1, MAP_ZERO, 64), "u = 0");
 	memcpy(u + 16, P1, 32); anx_p256_map(a, u); memset(u, 0, 48); anx_p256_map(b, u); T(!memcmp(a, b, 65), "u = p is u = 0");
 	T(!anx_p256_from_x(a, P1, 0), "x = p is refused");
+	for (size_t i = 0; i < sizeof HUNT / sizeof *HUNT; i++)
+		T(!anx_sae_start(&s, 0, J10_A, J10_B, NAME, 6, HUNT[i].pass, strlen(HUNT[i].pass)) && !memcmp(s.pwe + 1, HUNT[i].p, 64), "hunting for '%s'", HUNT[i].pass);
 	/* SHA-256 of a long text that ends anywhere in a block, against itself in pieces */
 	uint8_t text[300], d1[32], d2[32]; SHA2_CTX c; rnd(text, 300);
 	for (int n = 0; n < 300; n++) {

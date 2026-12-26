@@ -52,11 +52,21 @@ static bool masked(const void *mem, size_t n)
 }
 static bool secret(const void *mem, size_t n) { return holds(mem, n, kPass, sizeof kPass - 1) || holds(mem, n, kPmk, 32); }
 
+#if defined(INTEL)
+static int saeForm = -1; static bool saeStarted; static struct anx_sae sae;
+static const uint8_t kSaeUs[6] = { 2, 0, 0, 0, 0, 1 }, kSaeAp[6] = { 2, 0, 0, 0, 0, 2 };
+#endif
 /* (the room above: a thread that ends writes over the upper part of its stack, and with it over what the loop left there) */
 __attribute__((noinline)) static void *thread(void *derive)
 {
 	volatile uint8_t room[64 << 10];
 	room[0] = room[sizeof room - 1] = 1;
+#if defined(INTEL)
+	if (saeForm >= 0) {
+		static char pass[64]; memcpy(pass, kPass, sizeof kPass);
+		saeStarted = anx_sae_start(&sae, saeForm, kSaeUs, kSaeAp, (const uint8_t *)"nowhere", 7, pass, sizeof kPass - 1) == 0;
+	} else
+#endif
 	if (derive) {
 		static char pass[64]; memcpy(pass, kPass, sizeof kPass);
 		anx_wpa_pmk_from_passphrase((uint8_t *)derive, pass, (const uint8_t *)"nowhere", 7);
@@ -103,6 +113,30 @@ static void derived()
 	munmap(stack, n);
 }
 
+#if defined(INTEL)
+/* WPA3: the password element made of the password, both ways. The element is as good as the password for this network */
+static void element(int form)
+{
+	const size_t n = 1 << 20;
+	uint8_t *stack = (uint8_t *)mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	pthread_attr_t a; pthread_t t;
+	saeForm = form;
+	pthread_attr_init(&a); pthread_attr_setstack(&a, stack, n);
+	pthread_create(&t, &a, thread, nullptr); pthread_join(t, nullptr);
+	saeForm = -1;
+	const char *what = form ? "hash-to-element" : "hunting";
+	CHECK(saeStarted, "%s: no element came out", what);
+	CHECK(!secret(stack, n) && !secret(&sae, sizeof sae), "%s: the password is still there after its element was made", what);
+	CHECK(!masked(stack, n), "%s: the password is still on the stack as the key of an HMAC", what);
+	CHECK(!holds(stack, n, sae.pwe + 1, 64), "%s: the element is still on the stack", what);
+	uint8_t pt[65];                         /* the same for every station of the network */
+	CHECK(!anx_sae_pt(pt, (const uint8_t *)"nowhere", 7, kPass, sizeof kPass - 1, nullptr, 0), "no element of the network");
+	CHECK(!holds(stack, n, pt + 1, 64), "%s: the network's element is still on the stack", what);
+	anx_sae_wipe(&sae);
+	munmap(stack, n);
+}
+#endif
+
 int main()
 {
 	static Quits host;
@@ -132,6 +166,9 @@ int main()
 	unknown(false);
 	unknown(true);
 	derived();
+#if defined(INTEL)
+	element(0); element(1);
+#endif
 	/* the link of a network goes down */
 	memcpy(drv->wpa.pmk, kPmk, 32); memcpy(drv->wpa.ptk, kPmk, 32); drv->wpa.ptk_set = 1; drv->linkState = kLinkUp;
 	drv->setLink(kLinkDown, 3);

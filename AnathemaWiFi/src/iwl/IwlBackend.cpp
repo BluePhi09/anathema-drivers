@@ -3207,10 +3207,10 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
-	if (state == kLinkDown) {
+	if (state == kLinkDown)
 		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
+	if (state == kLinkDown)
 		anxWipe(&sae, sizeof sae);
-	}
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkKeying)

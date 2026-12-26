@@ -188,7 +188,7 @@ private:
 	AnxScanPlan scanPlan{};              /* the names macOS asked for, and which scan of the card comes next */
 	anxwifi::WiFiScanRequest scanReq{};
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
-	bool joinSecured = false, sent211 = false, leaving = false;
+	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
 	uint8_t joinBssid[6] = {};
 	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;
