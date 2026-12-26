@@ -2,7 +2,7 @@
 #pragma once
 #include <IOKit/IOService.h>
 /* The SDK's IOPM.h leaves these three out; xnu's published source has them. The class size check at run time covers a mistake. */
-typedef uint32_t IOPMDriverAssertionType;
+typedef uint64_t IOPMDriverAssertionType;
 typedef uint32_t IOPMDriverAssertionLevel;
 typedef uint64_t IOPMDriverAssertionID;
 #include <IOKit/pwr_mgt/RootDomain.h>
