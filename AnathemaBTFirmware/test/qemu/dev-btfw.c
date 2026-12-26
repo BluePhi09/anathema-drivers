@@ -30,8 +30,9 @@ struct BTFW {
     FILE *out;
     char *bytes, *bytes2;
     QEMUTimer *timer, *back;
-    bool was_running, said, cut, composite, trace;
+    bool was_running, said, cut, composite, trace, held;
     Notifier suspend;
+    uint64_t accept;
     unsigned commands, pieces, last_reset;
 };
 
@@ -106,6 +107,7 @@ static void tick(void *opaque)
     if (s->dev.attached) {
         usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 1), 0);
         usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 2), 0);
+        usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_OUT, 2), 0);
     }
 }
 
@@ -194,6 +196,17 @@ static void btfw_data(USBDevice *dev, USBPacket *p)
     int n;
     now(s);
     if (p->pid == USB_TOKEN_OUT && p->ep->nr == 2) {
+        if (s->m.kind == M_QCA && s->m.delay && !s->held) {        /* there is no answer that could be late: the piece is */
+            s->accept = s->m.now + s->m.delay;
+            s->held = true;
+        } else {
+            s->held = s->held && s->m.now < s->accept;
+        }
+        if (s->held) {
+            p->status = USB_RET_NAK;
+            timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->accept - s->m.now);
+            return;
+        }
         usb_packet_copy(p, b, p->iov.size);
         s->pieces++;
         n = s->m.running ? 0 : model_bulk_out(&s->m, b, p->iov.size);
