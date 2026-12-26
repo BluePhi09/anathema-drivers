@@ -4,14 +4,17 @@
 # for ever after its card or adapter was pulled out, and the slot or USB port stays busy.
 cd "$(dirname "$0")/.." || exit 1
 bad=0 n=0
+body() { awk -v fn="[ *:]($1)[(]" '{ sub(/\/\/.*/, "") } !on && $0 ~ fn && (/\{/ || !/;[ \t]*$/) && !/^(\t\t|     )|^[ \t]*(if|for|while|return|else|switch)/ { on = 1; if (/\}[ \t]*$/) { print; on = 0; next } } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$2"; }
 while IFS= read -r f; do
 	n=$((n + 1))
 	# one that only looks at the device in probe(), and closes it there, holds nothing afterwards (AnathemaDriveGuard)
 	awk '/[ *]probe\(/ { on = 1 } !on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q -e '->open(this' ||
 		{ awk '/[ *]probe\(/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
 			{ echo "$f: probe() opens its device and never closes it"; bad=1; }; continue; }
-	# the function that IOKit calls then, up to its closing brace, or a helper of ours that it names
-	awk '/(didTerminate|willTerminate|shutDownGated)\(/ && /\{/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
+	# the functions that IOKit calls then, up to the closing brace, or a helper of ours that they call; not stop() and free(), which come too late
+	gone=$(body 'didTerminate|willTerminate|shutDownGated' "$f")
+	helpers=$(grep -oE '\b[A-Za-z_]+\(' <<< "$gone" | tr -d '(' | sort -u | grep -vxE 'didTerminate|willTerminate|stop|free|start|probe|close|if|for|while|switch|return' | paste -sd '|')
+	{ echo "$gone"; [ -z "$helpers" ] || body "$helpers" "$f"; } | grep -q 'close(this)' ||
 		{ echo "$f: closes its device only in stop()"; bad=1; }
 done < <(grep -rlE --include='*.cpp' -e '->open\(this' Anathema*/)
 [ "$n" -gt 0 ] || { echo "no driver found"; exit 1; }

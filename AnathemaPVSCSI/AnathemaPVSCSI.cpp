@@ -82,12 +82,12 @@ private:
 	IOBufferMemoryDescriptor *fRings, *fSlots;
 	IOTimerEventSource *fTick;
 	thread_call_t fHotCall;
-	volatile UInt32 fTickArmed, fHotNew[PV_TARGETS / 32], fHotGone[PV_TARGETS / 32];
-	volatile bool fRegistered, fGoing;
+	volatile UInt32 fTickArmed, fHotNew[PV_TARGETS / 32], fHotGone[PV_TARGETS / 32], fHung[PV_TARGETS / 32];
+	volatile bool fRegistered, fGoing, fLost;
 	bool fMessageInterrupt, fPolling, fPowered, fPM;
 	UInt64 fInterrupts, fInterruptsAtTick, fFoundByClock, fTimeouts, fErrors;
 
-	bool bringUp();
+	bool holdsStartDisk(UInt32 id);
 	void bringDown(bool flush);
 	void arm(UInt32 ms);
 	void tick(IOTimerEventSource *);
@@ -136,7 +136,11 @@ IOInterruptEventSource *AnathemaPVSCSI::CreateDeviceInterrupt(IOInterruptEventSo
 	if (!fPCI) return NULL;
 	anaPCIMaster(fPCI, false);
 	fPCI->setMemoryEnable(true);
-	fBar = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+	// QEMU's device has its registers in BAR0; VMware's own has I/O ports there and the registers in a later one
+	uint32_t bars[6];
+	for (int i = 0; i < 6; i++) bars[i] = fPCI->configRead32(kIOPCIConfigBaseAddress0 + 4 * i);
+	int bar = pvMemoryBar(bars);
+	if (bar >= 0) fBar = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + 4 * bar, kIOMapInhibitCache);
 	if (!fBar || fBar->getLength() < PVSCSI_REG_OFFSET_KICK_RW_IO + 4) { LOG("no registers"); return NULL; }
 
 	fLock = IOLockAlloc();
@@ -153,6 +157,19 @@ IOInterruptEventSource *AnathemaPVSCSI::CreateDeviceInterrupt(IOInterruptEventSo
 		AnathemaPVSCSI *me = (AnathemaPVSCSI *)c;
 		LOG("target %u: %s", target, added ? "new disk" : "disk taken out");
 		OSBitOrAtomic(1u << (target & 31), added ? &me->fHotNew[target / 32] : &me->fHotGone[target / 32]);
+		me->kickHot();
+	};
+	os.master = [](void *c, bool on) { anaPCIMaster(((AnathemaPVSCSI *)c)->fPCI, on); };
+	// All disks go with it: a disk that only fails keeps its volume, and whoever touches that waits.
+	os.lost = [](void *c) {
+		AnathemaPVSCSI *me = (AnathemaPVSCSI *)c;
+		me->fLost = true;
+		for (auto &g : me->fHotGone) g = ~0u;
+		me->kickHot();
+	};
+	os.hung = [](void *c, uint32_t target) {
+		AnathemaPVSCSI *me = (AnathemaPVSCSI *)c;
+		OSBitOrAtomic(1u << (target & 31), &me->fHung[target / 32]);
 		me->kickHot();
 	};
 	os.log = say;
@@ -185,7 +202,7 @@ bool AnathemaPVSCSI::InitializeController()
 	if (!fTick || !fHotCall || GetWorkLoop()->addEventSource(fTick) != kIOReturnSuccess) { stopTick(); return false; }
 
 	// the family asks how many targets there are before it calls StartController()
-	if (!bringUp()) { stopTick(); return false; }
+	if (!fPV.bringUp(0)) { stopTick(); return false; }
 
 	const struct { const char *key; UInt64 value; UInt8 bits; } limits[] = {
 		{ kIOMaximumByteCountReadKey, MAX_BYTES, 64 }, { kIOMaximumByteCountWriteKey, MAX_BYTES, 64 },
@@ -231,16 +248,6 @@ bool AnathemaPVSCSI::InitializeDMASpecification(IODMACommand *command)
 	return command->initWithSpecification(kIODMACommandOutputHost64, 64, MAX_BYTES, IODMACommand::kMapped, MAX_BYTES, 1);
 }
 
-// Bus mastering first: the controller writes into the rings while it takes them. The reset made it forget all others.
-bool AnathemaPVSCSI::bringUp()
-{
-	fPV.silence();
-	anaPCIMaster(fPCI, true);
-	if (fPV.start()) return true;
-	anaPCIQuiet(fPCI);
-	return false;
-}
-
 // Afterwards the device touches nothing of ours. In the gate, or when nobody else is left.
 void AnathemaPVSCSI::bringDown(bool flush)
 {
@@ -250,7 +257,6 @@ void AnathemaPVSCSI::bringDown(bool flush)
 		(void)fPV.flush(10000);
 	}
 	fPV.stop();
-	anaPCIQuiet(fPCI);
 }
 
 bool AnathemaPVSCSI::StartController()
@@ -288,17 +294,18 @@ void AnathemaPVSCSI::TerminateController()
 	stopTick();
 }
 
+// The object stays until detach(): a command sent just before on another thread still sets it (which then does nothing).
 void AnathemaPVSCSI::stopTick()
 {
 	if (!fTick) return;
 	fTick->cancelTimeout();
 	if (fTick->getWorkLoop()) fTick->getWorkLoop()->removeEventSource(fTick);
-	OSSafeReleaseNULL(fTick);
 }
 
 void AnathemaPVSCSI::freeAll()
 {
 	if (fHotCall) { thread_call_cancel_wait(fHotCall); thread_call_free(fHotCall); fHotCall = NULL; }
+	OSSafeReleaseNULL(fTick);
 	OSSafeReleaseNULL(fRings);
 	OSSafeReleaseNULL(fSlots);
 	OSSafeReleaseNULL(fBar);
@@ -327,8 +334,20 @@ IOReturn AnathemaPVSCSI::setPowerState(unsigned long state, IOService *)
 		AnathemaPVSCSI *me = (AnathemaPVSCSI *)o;
 		if (!on && me->fPowered) { me->bringDown(true); me->fPowered = false; }
 		else if (on && !me->fPowered) {
-			if (me->bringUp()) { me->fPowered = true; me->fPV.enableInterrupts(); }
-			else LOG("the controller didn't come back after sleep");
+			if (me->fPV.bringUp(3000)) {
+				me->fPowered = true;
+				me->fPV.enableInterrupts();
+				if (me->fLost) {        // it had been given up before; its disks are looked for anew
+					me->fLost = false;
+					for (auto &n : me->fHotNew) n = ~0u;
+					me->kickHot();
+				}
+			} else {
+				LOG("the controller didn't come back after sleep");
+				me->fLost = true;
+				for (auto &g : me->fHotGone) g = ~0u;
+				me->kickHot();
+			}
 		}
 		return kIOReturnSuccess;
 	}, this, (void *)state);
@@ -373,6 +392,7 @@ void AnathemaPVSCSI::tick(IOTimerEventSource *)
 		if (++fFoundByClock == 3 && !fInterrupts) { fPolling = true; LOG("no interrupt ever came, asking every millisecond"); }
 		else if (fFoundByClock == 1) LOG("an answer without its interrupt");
 	}
+	if (fPV.busy()) (void)fPV.lose();       // pulled out: no interrupt and no answer will say so
 	if (fPolling && fInterrupts) { fPolling = false; LOG("interrupts come after all"); }
 	if (fPV.busy()) arm(fPolling ? 1 : TICK_MS);
 }
@@ -417,7 +437,7 @@ SCSIServiceResponse AnathemaPVSCSI::ProcessParallelTask(SCSIParallelTaskIdentifi
 
 	int slot = fPV.take(task);
 	if (slot < 0) {                         // the family has no more tasks than there are slots: the controller is off
-		fail(task, fPowered ? kSCSITaskStatus_TASK_SET_FULL : kSCSITaskStatus_DeliveryFailure);
+		fail(task, fLost ? kSCSITaskStatus_DeviceNotPresent : fPowered ? kSCSITaskStatus_TASK_SET_FULL : kSCSITaskStatus_DeliveryFailure);
 		return kSCSIServiceResponse_Request_In_Process;
 	}
 	IODMACommand *dma = GetDMACommand(task);
@@ -489,13 +509,36 @@ void AnathemaPVSCSI::kickHot()
 	if (fRegistered && !fGoing && fHotCall) thread_call_enter(fHotCall);
 }
 
+// Without its start disk the system stops at the first page it needs; while the disk may still answer again it stays.
+bool AnathemaPVSCSI::holdsStartDisk(UInt32 id)
+{
+	IORegistryEntry *target = (IOService *)GetTargetForID(id);
+	OSObject *o = getResourceService()->copyProperty("boot-uuid-media");
+	IORegistryEntry *root = OSDynamicCast(IORegistryEntry, o);
+	bool yes = false;
+	if (root && target)
+		if (IORegistryIterator *it = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateParents | kIORegistryIterateRecursively)) {
+			if (OSOrderedSet *all = it->iterateAll()) {
+				yes = all->containsObject(target);
+				all->release();
+			}
+			it->release();
+		}
+	OSSafeReleaseNULL(o);
+	return yes;
+}
+
 // Disks that came or went, on a thread of its own: making a target sends it commands and waits for them.
 void AnathemaPVSCSI::hot()
 {
 	for (UInt32 id = 0; id < fPV.maxTargets() && !fGoing; id++) {
 		const UInt32 bit = 1u << (id & 31);
 		bool gone = OSBitAndAtomic(~bit, &fHotGone[id / 32]) & bit, fresh = OSBitAndAtomic(~bit, &fHotNew[id / 32]) & bit;
-		if (gone) DestroyTargetForID(id);
+		if (OSBitAndAtomic(~bit, &fHung[id / 32]) & bit) {
+			gone = gone || !holdsStartDisk(id);
+			LOG("target %u: %s", id, gone ? "taken away" : "holds the start disk and stays");
+		}
+		if (gone && GetTargetForID(id)) DestroyTargetForID(id);
 		if (!fresh) continue;
 		// The target object of an empty place stays; only a new one looks for a disk again. One with a disk is left alone.
 		IOService *there = (IOService *)GetTargetForID(id);

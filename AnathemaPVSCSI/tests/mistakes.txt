@@ -41,10 +41,10 @@ pvscsi.cpp	ppn + 1 + PV_RING_PAGES + i	ppn + PV_RING_PAGES + i
 pvscsi.cpp	os.write(os.ctx, PVSCSI_REG_OFFSET_INTR_MASK, 0);	;
 pvscsi.cpp	command(PVSCSI_CMD_ADAPTER_RESET, NULL, 0);	;
 pvscsi.cpp	fBroken ? 0 : collect(fAll, PV_SLOTS)	0
-pvscsi.cpp	return n + collectLost(fAll + n, PV_SLOTS - n);	return n;
+pvscsi.cpp	return n + collectLost(fAll + n, PV_SLOTS - n, dead);	return n;
 pvscsi.cpp	t.late ? PV_TIMED_OUT : PV_LOST	PV_LOST
 pvscsi.cpp	t.late ? PV_TIMED_OUT : PV_LOST	PV_DONE
-pvscsi.cpp	if (ok) enableInterrupts(); else silence();	;
+pvscsi.cpp	if (ok) enableInterrupts();	if (ok) ;
 pvscsi.cpp	hand(fAll, n);\n\treturn ok;	return ok;
 pvscsi.cpp	(void)service();                        // the answer	// the answer
 pvscsi.cpp	 || t.owner != owner	
@@ -54,10 +54,9 @@ pvscsi.cpp	if (gone(s, serial, 1000)) return true;	(void)gone(s, serial, 1000);
 pvscsi.cpp	if (gone(s, serial, 2000)) return true;	return true;
 pvscsi.cpp	(void)restart();\n\treturn true;	return true;
 pvscsi.cpp	if (gone(s, serial, 1000)) return true;	if (fSlot[s].state != POSTED) return true;
-pvscsi.cpp	if (fWrites[target] == fFlushed[target]) continue;	;
-pvscsi.cpp	if (!fOwnResult) {	if (0) {
-pvscsi.cpp	if (!gone(s, serial, ms)) (void)recover(s, NULL);	(void)gone(s, serial, ms);
-pvscsi.cpp	d[i].scsi == SCSI_GOOD ? 1 : 0	true ? 1 : 1
+pvscsi.cpp	fWrites[target] == fFlushed[target] || 	
+pvscsi.cpp	if (fWrites[target] != fFlushed[target]) { os.log	if (0) { os.log
+pvscsi.cpp	for (int s; up() && (s = ownOut(true)) >= 0;) (void)recover(s, NULL);	;
 pvscsi.cpp	release(d[i].slot);	;
 pvscsi.cpp	if (fSlot[s].state == TAKEN || fSlot[s].state == ENDED) freeSlot(s);	freeSlot(s);
 pvscsi.cpp	t.serial = ++fSerial;	t.serial = 1;
@@ -73,3 +72,31 @@ pvscsi.cpp	(fixed || desc) && key > 1	(fixed || desc)
 pvscsi.cpp	(fixed || desc) && key > 1	key > 1
 pvscsi.cpp	fixed ? d.sense[2] : d.sense[1]	d.sense[2]
 pvscsi.cpp	d.moved = 0;\n\t\tbreak;	break;
+pvscsi.cpp	if (bars[i] & 1) continue;	;
+pvscsi.cpp	(wide && bars[i + 1])	false
+pvscsi.cpp	if (!fUp || !absent()) {	if (true) {
+pvscsi.cpp	i < 3; i++) if (os.read	i < 1; i++) if (os.read
+pvscsi.cpp	os.master(os.ctx, false);\n\tuint32_t n = endAll(true);	uint32_t n = endAll(true);
+pvscsi.cpp	uint32_t n = endAll(true);	uint32_t n = endAll();
+pvscsi.cpp	if (!there || lose()) return true;	if (!there) return true;
+pvscsi.cpp	(void)service();                        // the answer may be there and only its interrupt missing\n\tif (lose()) return true;	(void)service();
+pvscsi.cpp	if (!busy() || lose()) return true;	if (!busy()) return true;
+pvscsi.cpp	t < ms && absent(); t += 10	false; t += 10
+pvscsi.cpp	i < 2 && !absent(); i++	i < 1 && !absent(); i++
+pvscsi.cpp	os.master(os.ctx, false);\n\t\tos.sleepMs(os.ctx, 100);	os.sleepMs(os.ctx, 100);
+pvscsi.cpp	silence();\n\t\tos.master(os.ctx, false);\n\t\tos.lost(os.ctx);	silence();\n\t\tos.lost(os.ctx);
+pvscsi.cpp	os.master(os.ctx, false);\n\t\tos.lost(os.ctx);	os.master(os.ctx, false);
+pvscsi.cpp	n += collectLost(fAll + n, PV_SLOTS - n, !ok);	n += collectLost(fAll + n, PV_SLOTS - n, false);
+pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	;
+pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	if (d.what == PV_DONE) memset(fHangs, 0, sizeof(fHangs));
+pvscsi.cpp	if (fHangs[target] && (int32_t)(serial - fHangSerial[target]) <= 0) return false;	;
+pvscsi.cpp	silence();\n\tos.master(os.ctx, false);\n\tuint32_t n = was	silence();\n\tuint32_t n = was
+pvscsi.cpp	if (fHangs[target] <= PV_HUNG) fHangs[target]++;	fHangs[target] = fHangs[target] >= PV_HUNG ? 1 : fHangs[target] + 1;
+pvscsi.cpp	tries[target] >= 2) continue	tries[target] >= 1) continue
+pvscsi.cpp	ownOut(t < ms / 10) < 0	ownOut(true) < 0
+pvscsi.cpp	ownOut(t < ms / 10) < 0	ownOut(false) < 0
+pvscsi.cpp	if (fOwnEnd[target]) tries[target] = 2;	;
+pvscsi.cpp	fMsgCons = prod; all = fMaxTargets;	fMsgCons = prod;
+pvscsi.cpp	fMsgCons = prod; all = fMaxTargets;	all = fMaxTargets;
+pvscsi.cpp	for (int i = 0; i < 2 && !ok; i++) { silence(); ok = setup(); }	;
+pvscsi.cpp	m[n++].added = e.type == PVSCSI_MSG_DEV_ADDED;\n\t\t\t}\n\t\t\t__atomic_store_n(&fState->msg_cons_idx, fMsgCons, __ATOMIC_RELEASE);	m[n++].added = e.type == PVSCSI_MSG_DEV_ADDED;\n\t\t\t}
