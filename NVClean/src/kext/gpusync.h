@@ -52,6 +52,7 @@ bool gsync_fence_complete(GFenceCtx *c, uint64_t seq);
 uint64_t gsync_fence_completed(GFenceCtx *c);
 bool gsync_fence_lost(GFenceCtx *c);                // true: as above, the rest with gsync_fence_complete
 bool gsync_fence_is_lost(GFenceCtx *c);
+uint32_t gsync_fence_pending(GFenceCtx *c);         // points bound to it that aren't signalled yet: each is kernel memory
 bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq);  // false: no memory: then nothing will signal it, the caller has to
 // Waits for seq on c (BO_WAIT, CTX idle): kIOReturnSuccess, kIOReturnTimeout, kIOReturnAborted (lost, or interrupted)
 IOReturn gsync_fence_wait(GFenceCtx *c, uint64_t seq, uint64_t timeout_ns);
