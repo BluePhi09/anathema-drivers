@@ -99,6 +99,7 @@ struct BufPool {
     uint8_t *va(uint32_t i) const { uint32_t n = kPiece / size; return piece[i / n].va + (i % n) * size; }
     uint64_t pa(uint32_t i) const { uint32_t n = kPiece / size; return piece[i / n].pa + (i % n) * size; }
 };
+static_assert(kNumTx * kTxBuf <= BufPool::kMaxPieces * BufPool::kPiece && kNumRx * kBodyBuf <= BufPool::kMaxPieces * BufPool::kPiece, "pool");
 
 struct RxRing {
     struct vmxnet3_rxdesc *d;
@@ -180,6 +181,7 @@ private:
     uint32_t segs, segBytes;
     int rxUsed[2];       /* per ring: the last descriptor this frame used, else -1 */
     bool rxDropping;
+    uint32_t rxLost[3], rxLostSaid;   /* marked bad or broken off, too long, no memory; and the sum when it was last logged */
 
     uint8_t mac[ETHER_ADDR_LEN];
     uint32_t mcCount, mtu;
@@ -670,9 +672,10 @@ mbuf_t AnathemaVMX::assemble() {
 
 /* one whole frame (the second half of vmxnet3_isc_rxd_pkt_get): the last completion says whether it is good */
 void AnathemaVMX::deliver(const struct vmxnet3_rxcompdesc &last, uint32_t &queued, uint32_t &bytes, uint32_t &errs) {
-    if (last.error || rxDropping || segBytes < ETHER_HDR_LEN) { errs++; return; }
+    if (last.error || segBytes < ETHER_HDR_LEN) { rxLost[0]++; errs++; return; }
+    if (rxDropping) { rxLost[1]++; errs++; return; }
     mbuf_t m = assemble();
-    if (!m) { errs++; return; }
+    if (!m) { rxLost[2]++; errs++; return; }
     if (!last.no_csum) {
         /* only what the device found good: the rest is checked again by the system */
         UInt32 good = 0;
@@ -702,6 +705,7 @@ bool AnathemaVMX::rxeof() {
         done++;
 
         if (d.sop && (segs || rxDropping)) {   /* the last frame never ended */
+            rxLost[0]++;
             errs++;
             frameDone(moved);
         }
@@ -772,6 +776,15 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
             LOG("watchdog: nothing sent for %d s, head %u tail %u: the device is set up again", ANA_TX_TIMEOUT, txProd, txCons);
             if (stats) stats->outputErrors++;
             needReset = true;
+        }
+        uint32_t lost = rxLost[0] + rxLost[1] + rxLost[2];
+        if (lost && lost >= 2 * rxLostSaid) {   /* at 1, 2, 4... so that a bad cable doesn't fill the log */
+            writeCmd(VMXNET3_CMD_GET_STATS);
+            ringBarrier();
+            const struct UPT1_RxStats &d = rs->stats;
+            LOG("received frames dropped: %u by the device, %u too long, %u for want of memory; its own count: no buffer %llu, damaged %llu, merged %llu",
+                rxLost[0], rxLost[1], rxLost[2], d.nobuffer, d.error, d.LRO_packets);
+            rxLostSaid = lost;
         }
         if (lro != wantLro()) { LOG("large receive %s", lro ? "off: frames are sent on" : "on again"); needReset = true; }
     }

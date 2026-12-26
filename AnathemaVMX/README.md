@@ -18,3 +18,14 @@ Boot arguments: `anvmxtso=0` and `anvmxlro=0` turn segmentation and large receiv
 
 Tests: `tests/net/run.py vmxnet3 vmxnet3-tap` (`--mutate` for deliberate mistakes). QEMU makes the pseudo header sums again
 itself, so the test also reads the descriptors and headers before QEMU gets them.
+
+From inside macOS: `tests/` here (`qemu-tap.sh` is QEMU with two taps and MTU 9000, `peer.py` the other end, `net.sh` and
+`net.pl` the guest's side).
+
+State (2026-12-25): works in macOS 27.3 on QEMU's vmxnet3 (5 GB of memory; 256 MB each way with the right MD5 over IPv4 and
+IPv6 at MTU 1500 and 9000; both ways at once; five times down and up during a transfer). There it moved 616 to 1184 MB/s down
+and 773 to 1574 up, AnathemaEM on an e1000e in the same machine 273 to 390 and 361 to 493 (a busy host, 2 runs of 2 rounds).
+Never run on VMware. Sleep, unload and shutdown: only without macOS (`tests/net/run.py`).
+
+A few received frames in ten thousand are dropped under load because the device finds no free buffer; the log says so and
+why. Twice as many buffers made no clear difference.
