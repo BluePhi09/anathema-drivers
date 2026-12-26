@@ -57,6 +57,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -175,6 +176,10 @@ private:
     bool enabled, promisc, allMulti;
     AnaCard card;            /* is it there, how long may a call wait for it */
     struct AnaHole hole;
+    struct AnaStorm storm;
+    bool irqOff;             /* interrupts without end: ours is off, see rest() */
+    uint16_t msiControl;
+    uint32_t polls;          /* looks at the rings meanwhile */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     IntrMode intrMode;
     volatile uint32_t pendingEicr;
@@ -211,6 +216,8 @@ private:
     bool holdsRings();
     uint32_t rxCtrl;           /* FCTRL as set up, without the promiscuous bits */
     void hwStop();
+    void irqOn(bool on);
+    void rest(const char *why);
     void linkCauses(uint32_t eicr);
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
@@ -616,6 +623,7 @@ bool AnathemaIX::hwInit() {
     hw.mac.ops.start_hw(&hw);
 
     enabled = true;
+    irqOn(true);
     enableIntr();
     enableQueue();
     updateLinkStatus();
@@ -657,6 +665,27 @@ void AnathemaIX::hwStop() {
     /* reprogram the RAR[0] in case user changed it. */
     ixgbe_set_rar(&hw, 0, hw.mac.addr, 0, IXGBE_RAH_AV);
     updateLinkStatus();
+}
+
+/* our interrupt: the wired line at IOKit, messages at the card's PCI side */
+void AnathemaIX::irqOn(bool on) {
+    if (!irq || on != irqOff) return;
+    irqOff = !on;
+    if (intrMode != kIntrLegacy) anaPCIMute(pci, !on, &msiControl);
+    else if (on) irq->enable();
+    else irq->disable();
+    if (on) anaStormFrom(&storm);
+}
+
+/* Interrupts without end: do without them for a while, tick() looks at the rings. A card that isn't running stays without
+ * them until bringUp() starts it again. */
+void AnathemaIX::rest(const char *why) {
+    irqOn(false);
+    if (!enabled) return;
+    anaRest(&card);
+    if (card.lull == 1) LOG("%s, doing without it for now", why);
+    polls = 0;
+    timer->setTimeoutMS(ANA_POLL_MS);
 }
 
 /* ---- data path */
@@ -896,9 +925,10 @@ void AnathemaIX::handleMsf() {
 
 /* MSI-X: our own vector, its cause cleared as the message went out. MSI or legacy: read (and so clear) EICR. */
 bool AnathemaIX::queueFilter(IOFilterInterruptEventSource *) {
-    if (msix()) return true;
+    if (msix()) { anaCame(&storm); return true; }
     uint32_t eicr = IXGBE_READ_REG(&hw, IXGBE_EICR);
-    if (eicr == 0 || eicr == 0xFFFFFFFF) return false;   /* a shared line, not ours */
+    if (eicr == 0 || eicr == 0xFFFFFFFF) return anaNotOurs(&card);   /* a shared line, not ours */
+    anaCame(&storm);
     IXGBE_WRITE_REG(&hw, IXGBE_EIMC, 0xFFFFFFFF);
     __sync_fetch_and_or(&pendingEicr, eicr);
     return true;
@@ -906,9 +936,10 @@ bool AnathemaIX::queueFilter(IOFilterInterruptEventSource *) {
 
 /* ixgbe_queue_intr (and with one vector or no MSI-X, ixgbe_intr / ixgbe_legacy_intr too) */
 void AnathemaIX::queueInterrupt(IOInterruptEventSource *, int) {
+    uint32_t tx = txCons, rxAt = rxNext;
+    if (enabled) { txeof(); rxeof(); }
+    if (anaLook(&card) | anaStorm(&storm, tx != txCons || rxAt != rxNext)) { rest("interrupts without end"); return; }
     if (!enabled) return;
-    txeof();
-    rxeof();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
 
     if (intrMode == kIntrMSIX1) {
@@ -924,10 +955,11 @@ void AnathemaIX::queueInterrupt(IOInterruptEventSource *, int) {
     enableQueue();
 }
 
-bool AnathemaIX::linkFilter(IOFilterInterruptEventSource *) { return true; }
+bool AnathemaIX::linkFilter(IOFilterInterruptEventSource *) { anaCame(&storm); return true; }
 
 /* ixgbe_link_intr -> ixgbe_intr, MSI-X part */
-void AnathemaIX::linkInterrupt(IOInterruptEventSource *, int) {
+void AnathemaIX::linkInterrupt(IOInterruptEventSource *src, int) {
+    if (src && anaStorm(&storm, false)) { rest("interrupts without end"); return; }
     /* Pause other interrupts */
     IXGBE_WRITE_REG(&hw, IXGBE_EIMC, IXGBE_EIMC_OTHER);
     /* First get the cause; be sure the queue bits are not cleared; clear with a write */
@@ -940,7 +972,14 @@ void AnathemaIX::linkInterrupt(IOInterruptEventSource *, int) {
 /* once a second: link changes and anything a lost interrupt left behind (ixgbe_watchdog's place) */
 void AnathemaIX::tick(IOTimerEventSource *src) {
     if (!up) return;
-    src->setTimeoutMS(1000);
+    src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
+    if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
+        txeof();
+        rxeof();
+        if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
+        return;
+    }
+    if (anaRested(&card)) { irqOn(true); src->setTimeoutMS(1000); }
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) {
         if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
@@ -949,7 +988,7 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
         if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
     }
     /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled && !irqOff)) card.next = 0;
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -959,7 +998,7 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
     /* As if its interrupt had come: a message that got lost leaves its cause latched and its vector masked, and then the
      * card never sends another. */
     if (intrMode == kIntrMSI) queueFilter(irq);
-    if (intrMode == kIntrMSIX2) linkInterrupt(linkIrq, 0);
+    if (intrMode == kIntrMSIX2) linkInterrupt(NULL, 0);
     queueInterrupt(irq, 0);
     if (anaHole(&hole, rxNext, passedBy())) {
         LOG("receive reports got lost at buffer %u: chip reset", rxNext);
@@ -1216,6 +1255,7 @@ void AnathemaIX::stop(IOService *provider) {
         IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) & ~IXGBE_CTRL_EXT_DRV_LOAD);
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    irqOn(true);             /* the next driver finds the card's messages as we did */
     if (linkIrq) { linkIrq->disable(); workLoop->removeEventSource(linkIrq); linkIrq->release(); linkIrq = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);

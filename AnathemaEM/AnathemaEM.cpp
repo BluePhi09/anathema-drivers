@@ -62,6 +62,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -246,7 +247,9 @@ private:
     bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti;
     bool msiAllowed;         /* em_attach's PCI_FLAGS_MSI_ENABLED */
-    bool irqOff;             /* a wired line that somebody holds, see cardLost() */
+    struct AnaStorm storm;
+    bool irqOff;             /* a line that somebody holds, or messages without end: ours is off, see rest() */
+    uint16_t msiControl;
     uint32_t polls;          /* looks at the rings while the line is off, see shared/net_card.h */
     bool legacyIrq;          /* sc->legacy_irq */
     IntrMode intrMode;
@@ -286,6 +289,7 @@ private:
     uint32_t rxCtrl;           /* RCTL as set up, without the promiscuous bits */
     bool listens();
     void irqOn(bool on);
+    void rest(const char *why);
     void cardLost();
     void watchdog();
     bool hwInit();
@@ -794,11 +798,25 @@ bool AnathemaEM::listens() {
     return off && (E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK) == IMS_ENABLE_MASK;
 }
 
-/* a message is sent once; only a wired line can stay held */
+/* our interrupt: the wired line at IOKit, messages at the card's PCI side */
 void AnathemaEM::irqOn(bool on) {
-    if (intrMode != kIntrLegacy || !irq || on != irqOff) return;
+    if (!irq || on != irqOff) return;
     irqOff = !on;
-    if (on) irq->enable(); else irq->disable();
+    if (intrMode != kIntrLegacy) anaPCIMute(pci, !on, &msiControl);
+    else if (on) irq->enable();
+    else irq->disable();
+    if (on) anaStormFrom(&storm);
+}
+
+/* Interrupts without end: do without them for a while, tick() looks at the rings. A card that isn't running stays without
+ * them until tick() starts it again. */
+void AnathemaEM::rest(const char *why) {
+    irqOn(false);
+    if (!enabled) return;
+    anaRest(&card);
+    if (card.lull == 1) LOG("%s, doing without it for now", why);
+    polls = 0;
+    timer->setTimeoutMS(ANA_POLL_MS);
 }
 
 /* It is gone, forgot our settings, or interrupts without end: leave it alone until tick() starts it again. */
@@ -1151,15 +1169,16 @@ bool AnathemaEM::passedBy() {
 /* the first half of em_intr, at interrupt time: whether the interrupt is ours. The rest runs on the work loop. */
 bool AnathemaEM::interruptFilter(IOFilterInterruptEventSource *) {
     struct em_hw *hw = &sc.hw;
-    if (intrMode == kIntrMSIX) return true;   /* our own vector; EIAC already cleared its cause */
+    if (intrMode == kIntrMSIX) { anaCame(&storm); return true; }   /* our own vector; EIAC already cleared its cause */
     /* a shared line can fire while the work loop has our causes masked: reading ICR then would throw away causes
      * latched in the meantime, so leave it alone */
     if (intrMode == kIntrLegacy && !(E1000_READ_REG(hw, IMS) & IMS_ENABLE_MASK)) return anaNotOurs(&card);
     uint32_t icr = E1000_READ_REG(hw, ICR);   /* reading clears */
-    if (icr == 0xFFFFFFFF) return intrMode == kIntrLegacy && anaNotOurs(&card);
+    if (icr == 0xFFFFFFFF) return anaNotOurs(&card);
     uint32_t test = icr;
     if (hw->mac_type >= em_82571) test = icr & E1000_ICR_INT_ASSERTED;
-    if (!test) return intrMode == kIntrLegacy && anaNotOurs(&card);
+    if (!test) return anaNotOurs(&card);
+    anaCame(&storm);
     E1000_WRITE_REG(hw, IMC, 0xFFFFFFFF);
     __sync_fetch_and_or(&pendingIcr, icr);
     return true;
@@ -1172,19 +1191,16 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
     if (intrMode == kIntrMSIX) icr |= E1000_READ_REG(hw, ICR);
     if (anaLook(&card)) {
         if (!(enabled && holdsRings() && listens())) { cardLost(); return; }
-        /* the card is fine and somebody holds the line: do without it for a while, tick() looks at the rings */
-        irqOn(false);
-        anaRest(&card);
-        if (card.lull == 1) LOG("its interrupt line is held, doing without it for now");
-        polls = 0;
-        timer->setTimeoutMS(ANA_POLL_MS);
+        /* the card is fine */
+        rest(intrMode == kIntrLegacy ? "its interrupt line is held" : "interrupts without end");
         return;
     }
-    if (!enabled) return;
     uint32_t tx = txCons, rxAt = rxNext;
-    txeof();
-    rxeof();
-    if (intrMode == kIntrLegacy && anaIdle(&card, tx != txCons || rxAt != rxNext)) { cardLost(); return; }
+    if (enabled) { txeof(); rxeof(); }
+    bool worked = tx != txCons || rxAt != rxNext;
+    if (intrMode != kIntrLegacy && anaStorm(&storm, worked)) { rest("interrupts without end"); return; }
+    if (!enabled) return;
+    if (intrMode == kIntrLegacy && anaIdle(&card, worked)) { cardLost(); return; }
     if (icr != 0xFFFFFFFF && (icr & (E1000_ICR_RXSEQ | E1000_ICR_LSC))) {
         anaBegin(&card, 2000);
         hw->get_link_status = 1;
@@ -1215,7 +1231,7 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) cardLost();
     /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled && !irqOff)) card.next = 0;
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -1507,6 +1523,7 @@ void AnathemaEM::stop(IOService *provider) {
     up = false;
     if (osdep.mem_bus_space_handle && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    irqOn(true);             /* the next driver finds the card's messages as we did */
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);

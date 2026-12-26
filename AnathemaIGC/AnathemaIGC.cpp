@@ -49,6 +49,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -155,6 +156,10 @@ private:
     bool enabled, promisc, allMulti, asleep;
     AnaCard card;            /* is it there, how long may a call wait for it */
     struct AnaHole hole;
+    struct AnaStorm storm;
+    bool irqOff;             /* interrupts without end: ours is off, see rest() */
+    uint16_t msiControl;
+    uint32_t polls;          /* looks at the rings meanwhile */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     IntrMode intrMode;
     int intrIndex;
@@ -180,6 +185,8 @@ private:
     bool holdsRings();
     uint32_t rxCtrl;           /* RCTL as set up, without the promiscuous bits */
     void hwStop();
+    void irqOn(bool on);
+    void rest(const char *why);
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
     bool txContext(const uint8_t *frame, size_t len, UInt32 demand, uint32_t *cmd, uint32_t *olinfo, uint32_t slot);
@@ -441,6 +448,7 @@ bool AnathemaIGC::hwInit() {
     IGC_WRITE_REG(&hw, IGC_RDT(0), kNumRx - 1);
 
     enabled = true;
+    irqOn(true);
     enableIntr();
     return true;
 }
@@ -464,6 +472,27 @@ void AnathemaIGC::hwStop() {
     anaPCIQuiet(pci);
     IGC_WRITE_REG(&hw, IGC_WUC, 0);
     updateLinkStatus();
+}
+
+/* our interrupt: the wired line at IOKit, messages at the card's PCI side */
+void AnathemaIGC::irqOn(bool on) {
+    if (!irq || on != irqOff) return;
+    irqOff = !on;
+    if (intrMode != kIntrLegacy) anaPCIMute(pci, !on, &msiControl);
+    else if (on) irq->enable();
+    else irq->disable();
+    if (on) anaStormFrom(&storm);
+}
+
+/* Interrupts without end: do without them for a while, tick() looks at the rings. A card that isn't running stays without
+ * them until bringUp() starts it again. */
+void AnathemaIGC::rest(const char *why) {
+    irqOn(false);
+    if (!enabled) return;
+    anaRest(&card);
+    if (card.lull == 1) LOG("%s, doing without it for now", why);
+    polls = 0;
+    timer->setTimeoutMS(ANA_POLL_MS);
 }
 
 /* ---- data path */
@@ -675,10 +704,11 @@ bool AnathemaIGC::passedBy() {
 }
 
 bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
-    if (intrMode == kIntrMSIX) return true;   /* our own vector; EIAC already cleared its cause */
+    if (intrMode == kIntrMSIX) { anaCame(&storm); return true; }   /* our own vector; EIAC already cleared its cause */
     uint32_t icr = IGC_READ_REG(&hw, IGC_ICR);   /* reading clears */
-    if (icr == 0 || icr == 0xFFFFFFFF) return false;
-    if (intrMode == kIntrLegacy && !(icr & IGC_ICR_INT_ASSERTED)) return false;   /* a shared line, not ours */
+    if (icr == 0 || icr == 0xFFFFFFFF) return anaNotOurs(&card);
+    if (intrMode == kIntrLegacy && !(icr & IGC_ICR_INT_ASSERTED)) return anaNotOurs(&card);   /* a shared line, not ours */
+    anaCame(&storm);
     IGC_WRITE_REG(&hw, IGC_IMC, 0xFFFFFFFF);
     __sync_fetch_and_or(&pendingIcr, icr);
     return true;
@@ -688,9 +718,10 @@ bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
 void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
     uint32_t icr = __sync_fetch_and_and(&pendingIcr, 0);
     if (intrMode == kIntrMSIX) icr |= IGC_READ_REG(&hw, IGC_ICR);
+    uint32_t tx = txCons, rxAt = rxNext;
+    if (enabled) { txeof(); rxeof(); }
+    if (anaLook(&card) | anaStorm(&storm, tx != txCons || rxAt != rxNext)) { rest("interrupts without end"); return; }
     if (!enabled) return;
-    txeof();
-    rxeof();
     if (icr != 0xFFFFFFFF && (icr & IGC_ICR_LSC)) {
         anaBegin(&card, 2000);
         hw.mac.get_link_status = true;
@@ -708,7 +739,14 @@ void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
 /* once a second: link changes and anything a lost interrupt left behind (igc_watchdog's place) */
 void AnathemaIGC::tick(IOTimerEventSource *src) {
     if (!up) return;
-    src->setTimeoutMS(1000);
+    src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
+    if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
+        txeof();
+        rxeof();
+        if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
+        return;
+    }
+    if (anaRested(&card)) { irqOn(true); src->setTimeoutMS(1000); }
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) {
         if (anaFailed(&card)) LOG("the card %s", card.gone ? "does not answer any more" : "lost its settings, starting it again");
@@ -716,7 +754,7 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
         if (linkActive) { linkActive = false; setLinkStatus(kIONetworkLinkValid); }
     }
     /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled && !irqOff)) card.next = 0;
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -910,6 +948,7 @@ void AnathemaIGC::stop(IOService *provider) {
         IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_REG(&hw, IGC_CTRL_EXT) & ~IGC_CTRL_EXT_DRV_LOAD);
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    irqOn(true);             /* the next driver finds the card's messages as we did */
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);
