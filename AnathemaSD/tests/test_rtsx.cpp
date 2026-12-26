@@ -10,7 +10,8 @@
 #include <vector>
 
 static const char *test = "";
-#define NEED(c) do { if (!(c)) { printf("FAIL %s: line %d: %s\n", test, __LINE__, #c); exit(1); } } while (0)
+#define FAULTS_FIRST
+#include "faults.h"
 static const uint32_t DATAPA = 0x10000000, LISTPA = 0x20000000;
 static const uint64_t NEVER = ~0ULL;
 
@@ -18,7 +19,7 @@ struct sd_os {
 	// what this machine is like
 	uint32_t flags = RTSX_F_525A | RTSX_F_BOARD, cfg1c = 0, board = 0, wiring = 0;   // wiring: what config 0x814 says
 	uint8_t rev = 0;
-	bool in = true, writable = true, sdhc = true, v2 = true, hs = true, okTwice = false, noDone = false, lostIrq = false, swap = false;
+	bool in = true, writable = true, sdhc = true, v2 = true, hs = true, hsNot = false, okTwice = false, noDone = false, busyStays = false, lostIrq = false, swap = false;
 	int crcAnswer = 0, crcRead = 0, crcWrite = 0, quietCrc = 0, hang = 0, noOk = 0, spurious = 0, otherAnswer = 0, eccHit = 0, wpHit = 0, refuse = 0, pullIn = -1, slowWrite = 0, stuckIn = -1;
 	bool stuckForEver = false; int fresh = 0;
 	uint32_t serial = 0x1234, dmaLag = 30;
@@ -99,7 +100,7 @@ static void cardCommand(sd_os *o) {
 	if (op == 16) { NEED(!o->sdhc && arg == 512); return done(r1(o), R1); }
 	if (app && op == 51) { uint8_t scr[8] = { (uint8_t)(o->v2 ? 2 : 1), 5 }; done(r1(o), R1); return send(scr, 8); }
 	if (app && op == 6) { o->wide = arg == 2; return done(r1(o), R1); }
-	if (op == 6) { uint8_t s[64] = {}; s[13] = o->hs ? 3 : 1; s[16] = o->hs ? 1 : 15; if (o->hs && arg >> 31) o->hsOn = true; done(r1(o), R1); return send(s, 64); }
+	if (op == 6) { uint8_t s[64] = {}; s[13] = o->hs ? 3 : 1; s[16] = o->hs && !o->hsNot ? 1 : 15; if (o->hs && !o->hsNot && arg >> 31) o->hsOn = true; done(r1(o), R1); return send(s, 64); }
 	NEED(!app); NEED(op == 17 || op == 18 || op == 24 || op == 25);
 	if (o->refuse) { o->refuse--; return done(r1(o) | 1U << 19, R1); }
 	o->pos = o->sdhc ? (uint64_t)arg * 512 : arg; NEED(o->pos % 512 == 0 && o->pos / 512 < o->blocks());
@@ -164,7 +165,7 @@ static void tick(sd_os *o) {
 		o->r[RTSX_SD_TRANSFER] = 0x40 | 0x20; o->dmaAt = now + o->dmaLag; runList(o);
 	}
 	if (now >= o->dmaAt) {                                                  // only now is all of it in memory
-		o->dmaAt = NEVER; o->dmaOn = false; o->r[RTSX_DMACTL] &= ~RTSX_DMA_BUSY; if (!o->noDone) o->r[RTSX_IRQSTAT0] |= RTSX_DMA_DONE_INT;
+		o->dmaAt = NEVER; o->dmaOn = false; if (!o->busyStays) o->r[RTSX_DMACTL] &= ~RTSX_DMA_BUSY; if (!o->noDone) o->r[RTSX_IRQSTAT0] |= RTSX_DMA_DONE_INT;
 		if (o->rd) memcpy(o->data, o->want ? o->fifo.data() : &o->mem[o->pos], o->left);
 		if (o->okTwice && !o->listOn) { if (o->noOk) o->noOk--; else raise(o, RTSX_TRANS_OK_INT); }
 	}
@@ -176,7 +177,13 @@ static void tick(sd_os *o) {
 
 uint64_t sdNow() { return now; }
 static sd_os *here;
-void sdDelay(uint32_t us) { while (us--) { now++; tick(here); } }
+void sdDelay(uint32_t us) {                                                // from event to event
+	for (uint64_t end = now + us; now < end; tick(here)) {
+		uint64_t next = end;
+		for (uint64_t t : { here->moveAt, here->dmaAt, here->listAt }) if (t > now && t < next) next = t;
+		now = next;
+	}
+}
 void sdSleep(uint32_t ms) { NEED(ms); now += ms * 1000; tick(here); }
 void sdWaitIrq(sd_os *o, uint32_t ms) {
 	o->waits++;
@@ -245,6 +252,11 @@ struct Bench {
 };
 #define T(name) test = name; for (Bench *B = new Bench; B; delete B, B = nullptr, printf("ok   %s\n", name))
 
+#define MEMORY B->list
+#include "faults.h"
+static void lost(sd_os *o) { fail(o); }
+static void restart(sd_os *o) { o->reset(); o->stuck = false; o->haimrAt = 0; o->error = false; }
+
 int main() {
 	T("525A, high speed") { NEED(B->up() == 0); NEED(B->c.blocks() == 65536 && B->c.khz() == 50000 && B->c.wide() && !strcmp(B->c.name(), "SD32M")); NEED(!B->o.writes);
 		NEED(B->c.cid()[0] >> 16 == 0x1234); B->sweep(); NEED(B->o.maxKHz == 50000 && !B->c.retries() && !said); NEED(B->o.stops == 30); }
@@ -256,19 +268,22 @@ int main() {
 	T("no asic") { B->o.cfg1c = 0x10; NEED(B->up() == SD_ENXIO); }
 	T("sdsc, spec 1") { B->o.sdhc = B->o.v2 = false; NEED(B->up() == 0); NEED(B->c.blocks() == 65536); B->sweep(); }
 	T("no high speed in the card") { B->o.hs = false; NEED(B->up() == 0); NEED(B->c.khz() == 25000); B->sweep(); }
+	T("the card offers high speed and then refuses it") { B->o.hsNot = true; NEED(B->up() == 0); NEED(B->c.khz() == 25000); B->sweep(); }
 	T("write protected") { B->o.writable = false; NEED(B->up() == 0); NEED(B->c.readOnly() && B->c.transfer(true, 5, 9) == SD_EROFS && !B->o.writes); NEED(B->c.transfer(false, 5, 9) == 0); }
 	for (uint32_t f : { (uint32_t)RTSX_F_BOARD, (uint32_t)RTSX_F_5229 | RTSX_F_BOARD, (uint32_t)RTSX_F_525A | RTSX_F_BOARD }) for (int k = 0; k < 16; k++) {
 		static char nm[96]; snprintf(nm, sizeof(nm), "switches: chip %u, wp %s, cd %s, lock %s, slot %s", f, k & 1 ? "reversed" : "normal", k & 2 ? "reversed" : "normal", k & 4 ? "on" : "off", k & 8 ? "empty" : "full");
 		T(nm) { B->o.flags = f; B->o.wpWired = k & 1; B->o.cdWired = k & 2; B->o.writable = !(k & 4); B->o.in = !(k & 8); B->o.wiring = 0x00300000 | (k & 1) << 22 | (k >> 1 & 1) << 23;
 			int e = B->up(); NEED(B->h.present() == !(k & 8)); NEED(B->h.writable() == !(k & 4)); NEED(k & 8 ? e == SD_ENXIO || e == SD_ETIMEDOUT : e == 0 && B->c.readOnly() == !!(k & 4)); NEED(said == !!(k & 3) || k & 8);
 			if (!e) { B->h.quiet(); B->o.reset(); NEED(B->h.start() == 0 && B->h.present() && B->h.writable() == !(k & 4)); } } }
-	T("the maker said nothing about the switches") { B->o.board = 1 << 24; B->o.wiring = 0xffffffff; NEED(B->up() == 0); NEED(!B->c.readOnly()); }
+	T("the maker said nothing about the switches") { B->o.board = 1 << 24; B->o.wiring = 0xffffffff; NEED(B->up() == 0); NEED(!B->c.readOnly()); B->o.wiring = 0x00c00000; B->o.haimrAt = 0; NEED(B->up() == 0); NEED(!B->c.readOnly() && !said); }
 	T("somebody turned a switch before us") { B->o.reset(); B->o.r[0xff03] = 0x30; now = 1; here = &B->o; B->o.data = B->buf.data(); B->o.list = B->list; B->h.init(&B->o, B->o.flags, B->buf.data(), DATAPA, B->list, LISTPA); B->c.init(&B->h);
 		NEED(B->h.attach() == 0 && B->h.start() == 0 && B->h.present() && B->h.writable()); }
 	T("ok for the list and ok for the data") { B->o.okTwice = true; B->o.dmaLag = 400; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
 	T("the same, no DMA done bit") { B->o.okTwice = B->o.noDone = true; B->o.dmaLag = 4000; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
+	T("the same, DMA done and still busy") { B->o.busyStays = true; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
 	T("ok left over from before") { B->o.spurious = 1 << 30; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
 	T("interrupt never comes") { B->o.lostIrq = true; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
+	T("interrupts are used") { NEED(B->up() == 0); uint64_t t = now; for (int i = 0; i < 20; i++) NEED(B->c.transfer(i & 1, i * 128, 128) == 0); NEED(now - t < 20 * 6000); }
 	T("ok gets lost") { NEED(B->up() == 0); B->o.noOk = 1; NEED(B->c.transfer(false, 9, 64) == 0); NEED(!memcmp(B->buf.data(), &B->o.mem[9 * 512], 64 * 512)); NEED(B->c.retries() == 1); }
 	T("one checksum error of each kind") { NEED(B->up() == 0); int *k[] = { &B->o.crcAnswer, &B->o.crcRead, &B->o.crcWrite, &B->o.quietCrc, &B->o.hang, &B->o.refuse, &B->o.otherAnswer };
 		uint32_t n = 0; for (int *x : k) for (int w = 0; w < 2; w++) { if ((x == &B->o.crcRead) == (w == 1) && (x == &B->o.crcRead || x == &B->o.crcWrite)) continue; if (x == &B->o.crcWrite && !w) continue;
@@ -281,6 +296,10 @@ int main() {
 		B->h.quiet(); NEED(now - t < 5000000); delete B; }
 	printf("ok   a register access that never ends, at 60 places\n");
 	T("started again while an access hangs") { NEED(B->up() == 0); B->o.stuck = true; uint64_t t = now; NEED(B->h.start() == SD_ETIMEDOUT && said == 1); NEED(now - t < 50000); NEED(B->c.identify() != 0); B->o.reset(); B->o.stuck = false; NEED(B->h.start() == 0 && B->c.identify() == 0); B->sweep(); }
+	T("an access hangs, ends, and another one hangs") { NEED(B->up() == 0); for (int i = 1; i < 4; i++) { B->o.stuckIn = 0; B->o.stuckForEver = true; NEED(B->h.clock(25000, false) != 0); NEED(said == i);
+		B->o.stuck = B->o.stuckForEver = false; B->o.stuckIn = -1; NEED(B->h.clock(25000, false) == 0); } }
+	for (int k = 0; k < 40; k++) { test = "no word while it is only tried again"; Bench *B = new Bench; NEED(B->up() == 0); said = 0; B->h.hush(true); B->o.stuckForEver = true; B->o.stuckIn = k; (void)B->h.start(); NEED(!said); delete B; }
+	printf("ok   no word while it is only tried again\n");
 	T("a command over an error that couldn't be cleared") { NEED(B->up() == 0); B->o.stuckIn = 0; B->o.noOk = 1000; NEED(B->c.transfer(false, 9, 64) != 0); int n = B->o.noOk; uint64_t t = now; NEED(B->c.transfer(false, 9, 64) != 0); if (getenv("SHOW")) printf("%d %llu\n", n - B->o.noOk, (unsigned long long)(now - t)); NEED(B->o.noOk == n && now - t < 300000); }
 	T("somebody else's access is running at the start") { B->o.haimrAt = 3000; NEED(B->up() == 0); B->sweep(); NEED(!said); }
 	for (int k = 0; k < 40; k++) { test = "pulled"; Bench *B = new Bench; B->o.pullIn = k; int e = B->up(); uint64_t t = now; if (!e) for (int i = 0; i < 40 && !e; i++) e = B->c.transfer(i & 1, i * 64, 64);
@@ -294,5 +313,6 @@ int main() {
 	T("interrupt: ours, once") { NEED(B->up() == 0); (void)B->h.cardChanged(); B->h.idleWait(1); NEED(!B->h.interrupted()); B->o.bier = 0; pull(&B->o); NEED(!B->h.interrupted()); B->o.bier = RTSX_SD_INT; NEED(B->h.interrupted()); NEED(!B->o.bier && !B->h.interrupted()); NEED(B->h.cardChanged()); }
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); B->o.reset(); NEED(B->h.start() == 0); NEED(B->c.identify() == 0 && B->c.sameCard(cid)); B->sweep(); }
 	T("somebody else's transfer is running") { B->o.reset(); NEED(B->up() == 0); B->o.listOn = B->o.dmaOn = true; NEED(B->h.start() == 0); NEED(!B->o.listOn && !B->o.dmaOn); NEED(B->c.identify() == 0); }
+	faults();
 	puts("all good");
 }

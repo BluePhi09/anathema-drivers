@@ -19,6 +19,7 @@ uint64_t sdNow() { return now; }
 void sdDelay(uint32_t us) { now += us; }
 void sdSleep(uint32_t ms) { now += ms * 1000; }
 void sdLog(const char *, ...) {}
+bool sdHurry(struct sd_os *) { return false; }
 
 typedef std::vector<uint8_t> Bytes;
 struct Host : SDHost {
@@ -28,7 +29,7 @@ struct Host : SDHost {
 	bool present() override { return !out; } bool cardChanged() override { return false; } bool writable() override { return true; }
 	int power(bool) override { return 0; } int clock(uint32_t, bool) override { return 0; } void width4(bool) override {}
 	uint8_t *buffer() override { return buf.data(); } uint32_t maxBytes() override { return max * 512; } bool canHighSpeed() override { return false; }
-	int attach() override { return 0; } int start() override { return 0; } void quiet() override {} void idleWait(uint32_t) override {} bool interrupted() override { return false; }
+	int attach() override { return 0; } int start() override { return 0; } bool answers() override { return true; } bool started() override { return true; } void quiet() override {} void idleWait(uint32_t) override {} bool interrupted() override { return false; }
 	uint32_t blocks() const { return (uint32_t)(mem.size() / 512); }
 	int command(sd_cmd *c) override {
 		auto put = [&](int s, int l, uint32_t v) { for (int i = 0; i < l; i++) if (v >> i & 1) c->resp[(s + i - 8) / 32] |= 1U << (s + i - 8) % 32; };

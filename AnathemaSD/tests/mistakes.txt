@@ -26,18 +26,16 @@ rtsx.cpp	if (e) softReset();	;
 rtsx.cpp	(b[1] & 0x3f) != op	false
 rtsx.cpp	if (!e && bytes && (c->resp[0] & R1_ERRORS)) return SD_EIO;	;
 rtsx.cpp	c->stopResp = stop[0];	;
-rtsx.cpp	if (now > end) {\n\t\t\tif (fStatus)	if (0) {\nif (fStatus)
-rtsx.cpp	if (now > end) {\n\t\t\tif (!fStuck)	if (0) {\nif (!fStuck)
+rtsx.cpp	if (now > end || sdHurry(fOS)) {\n\t\t\tif (fStatus)	if (0) {\nif (fStatus)
+rtsx.cpp	if (now > end) {\n\t\t\tif (!fStuck &&	if (0) {\nif (!fStuck &&
 rtsx.cpp	if (fStuck && (e = settle(val))) return e;	
 rtsx.cpp	int e = settle(&old);	int e = 0; (void)old; fStuck = false;
 rtsx.cpp	{ fStuck = false; *val = (uint8_t)v; return SD_OK; }	{ *val = (uint8_t)v; return SD_OK; }
 rtsx.cpp	fTypeC ? RTSX_PULL_CTL_ENABLE3_TYPE_C : 	
 rtsx.cpp	write(RTSX_LDO_VCC_CFG1, RTSX_LDO_VCC_TUNE_MASK, RTSX_LDO_VCC_3V3)	0
-rtsx.cpp	STEP(set(RTSX_PWR_GATE_CTRL, RTSX_LDO3318_SUSPEND))	(void)0
 rtsx.cpp	clear(RTSX_NFTS_TX_CTRL, RTSX_INT_READ_CLR)	0
 rtsx.cpp	slow ? RTSX_CLK_DIVIDE_128 : RTSX_CLK_DIVIDE_0	RTSX_CLK_DIVIDE_0
 rtsx.cpp	khz < 50000 ? RTSX_CLK_DIV_4	khz < 25000 ? RTSX_CLK_DIV_4
-rtsx.cpp	fGone = fChanged = true; return; }	}
 rtsx.cpp	\tif (s & RTSX_SD_INT) fChanged = true;	
 rtsx.cpp	if (s & BIPR_WANT) sdWrite(fOS, RTSX_BIPR, 4, s & BIPR_WANT);	;
 rtsx.cpp	\tfStatus = 0;\n\t__sync	__sync
@@ -80,3 +78,22 @@ witness.cpp	if (sdNow() > end) return SD_ETIMEDOUT;	;
 witness.cpp	if (e) return e;\n\t\tif (sum	if (e) { *same = true; return e; }\n\t\tif (sum
 witness.cpp	!= fItem[i].hash) return SD_OK;	!= fItem[i].hash) break;
 witness.cpp	fKnown = false;                                         /* good for one sleep */	;
+rtsx.cpp	if (now > end || sdHurry(fOS)) {	if (now > end) {
+rtsx.cpp	if (++turns > 64) sdSleep(1); 	;
+rtsx.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
+rtsx.cpp	if (!fHush) sdLog("cannot write phy register");	sdLog("cannot write phy register");
+rtsx.cpp	if (!fStuck && !fHush) sdLog("a register	sdLog("a register
+rtsx.cpp	if (s == 0xffffffff) { fLevels = 0; fGone = fChanged = true; return; }	;
+sdhc.cpp	if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (sdNow() > end) return SD_ETIMEDOUT;
+sdhc.cpp	if (now > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (now > end) return SD_ETIMEDOUT;
+sdhc.cpp	if (++turns > 64) sdSleep(1); 	;
+sdhc.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
+sdhc.cpp	\tif (!answers()) return SD_ENXIO;\n	;
+sdhc.cpp	if (!(fEnabled & SDHC_COMMAND_COMPLETE) || !answers()) return SD_ENXIO;	;
+sdhc.cpp	return sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled;	return true;
+sdcard.cpp	for (int i = 0; i < 3; i++) if (host->answers()	for (int i = 0; i < 1; i++) if (host->answers()
+sdcard.cpp	fUp = host->answers() && !host->start();	fUp = host->answers();
+sdcard.cpp	\thost->hush(true);	;
+sdcard.cpp	if (fLooks < 20) fLooks++; else fPause = 1;	fPause = 1;
+sdcard.cpp	if (fPause < 64) fPause *= 2;	fPause *= 2;
+sdcard.cpp	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;	;

@@ -9,14 +9,15 @@
 #include <vector>
 
 static const char *test = "";
-#define NEED(c) do { if (!(c)) { printf("FAIL %s: line %d: %s\n", test, __LINE__, #c); exit(1); } } while (0)
+#define FAULTS_FIRST
+#include "faults.h"
 
 struct sd_os {
 	// what this machine is like
 	uint32_t caps = 0x01e80000 | 50 << 8, version = 1;
-	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true;
+	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
-	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0;
+	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -32,6 +33,7 @@ struct sd_os {
 	uint64_t blocks() const { return sdhc ? 131072 : 65536; }
 };
 static uint64_t now = 1;
+static int said;
 static const uint32_t DATAPA = 0x10000000, DESCPA = 0x20000000;
 uint64_t sdNow() { return now; }
 void sdDelay(uint32_t us) { now += us; }
@@ -41,7 +43,7 @@ void sdWaitIrq(struct sd_os *o, uint32_t ms) {
 	if (!o->lostIrq && (o->status & o->sig)) { o->sig = 0; now += 5; return; }
 	o->sig = 0; now += ms * 1000;
 }
-void sdLog(const char *f, ...) { if (getenv("V")) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
+void sdLog(const char *f, ...) { said++; if (getenv("V")) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
 uint32_t sdCfgRead(sd_os *o, uint32_t reg, int) { return o->cfg[reg / 4]; }
 void sdCfgWrite(sd_os *o, uint32_t reg, int n, uint32_t v) { if (n == 4) { if (reg != 0x800) NEED(o->cfg[0x200] & 1); o->cfg[reg / 4] = v; } }
 
@@ -86,7 +88,7 @@ static void command(sd_os *o, uint32_t v) {
 	if (op == 16) { NEED(!o->sdhc && o->arg == 512); done(r1(o), R1); return; }
 	if (app && op == 51) { uint8_t scr[8] = { (uint8_t)(o->v2 ? 2 : 1), 5 }; done(r1(o), R1); bytes(scr, 8); return; }
 	if (app && op == 6) { o->wide = o->arg == 2; done(r1(o), R1); return; }
-	if (op == 6) { uint8_t s[64] = {}; s[13] = o->hs ? 3 : 1; s[16] = o->hs ? 1 : 15; if (o->hs && o->arg >> 31) o->hsOn = true; done(r1(o), R1); bytes(s, 64); return; }
+	if (op == 6) { uint8_t s[64] = {}; s[13] = o->hs ? 3 : 1; s[16] = o->hs && !o->hsNot ? 1 : 15; if (o->hs && !o->hsNot && o->arg >> 31) o->hsOn = true; done(r1(o), R1); bytes(s, 64); return; }
 	NEED(!app); NEED(op == 17 || op == 18 || op == 24 || op == 25); NEED(data && blklen == 512 && n >= 1 && n <= 512);
 	NEED(rd == (op < 20)); NEED((n > 1) == (op & 1) || op == 18 || op == 17); NEED(op == 17 || op == 24 ? n == 1 : (o->mode & 0x26) == 0x26);
 	NEED(!!(o->hc & 2) == o->wide); NEED(!o->locked);
@@ -100,6 +102,7 @@ static void command(sd_os *o, uint32_t v) {
 	if (o->eccHit) { o->eccHit--; stop |= 1 << 21; }
 	if (o->noStop) stop = 0xffffffff & ~(15 << 9);
 	if (n > 1) r[3] = stop;
+	if (o->hang) { o->hang--; return; }
 	if (o->mode & 1) {
 		uint32_t left = n * 512, *d = o->desc; NEED(o->adma == DESCPA && (o->hc & 0x18) == 0x10);
 		for (;; d += 2) { uint32_t len = d[0] >> 16; NEED((d[0] & 0x31) == 0x21 && len && len <= left && d[1] >= DATAPA && d[1] + len <= DATAPA + SDCARD_CHUNK);
@@ -127,6 +130,7 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	case 0x2c: return o->clk | (o->clk & 1 ? 2 : 0);
 	case 0x2f: return 0;
 	case 0x30: return o->status;
+	case 0x34: return o->sen;
 	case 0x38: return o->sig;
 	case 0x40: return o->caps;
 	case 0xfe: return o->version;
@@ -182,6 +186,11 @@ struct Bench {
 };
 #define T(name) test = name; for (Bench *B = new Bench; B; delete B, B = nullptr, printf("ok   %s\n", name))
 
+#define MEMORY B->desc
+#include "faults.h"
+static void lost(sd_os *o) { (void)o; }
+static void restart(sd_os *o) { o->pwr = o->clk = o->hc = o->sen = o->sig = o->status = o->state = o->busy = 0; o->inhibit = o->selected = o->hsOn = o->wide = o->app = o->pioWrite = false; o->pioBlocks = 0; o->fifo.clear(); }
+
 int main() {
 	T("sdhc, dma, high speed") { NEED(B->up() == 0); NEED(B->c.blocks() == 131072 && B->c.khz() == 50000 && B->c.wide() && !strcmp(B->c.name(), "SD64M")); NEED(B->o.writes == 0); NEED(B->h.usesDMA()); B->sweep(); NEED(B->o.maxKHz == 50000 && B->c.retries() == 0); }
 	T("no dma") { B->flags = SDHC_F_NODMA; NEED(B->up() == 0); NEED(!B->h.usesDMA()); B->sweep(); NEED(B->c.retries() == 0); }
@@ -189,6 +198,7 @@ int main() {
 	T("odd base clock") { B->o.version = 2; B->o.caps = 0x01e80000 | 208 << 8; NEED(B->up() == 0); NEED(B->o.maxKHz <= 50000 && B->o.maxKHz == 34666); }
 	T("sdsc, spec 1") { B->o.sdhc = B->o.v2 = false; NEED(B->up() == 0); NEED(B->c.blocks() == 65536); B->sweep(); }
 	T("no high speed in the card") { B->o.hs = false; NEED(B->up() == 0); NEED(B->c.khz() == 25000); B->sweep(); }
+	T("the card offers high speed and then refuses it") { B->o.hsNot = true; NEED(B->up() == 0); NEED(B->c.khz() == 25000); B->sweep(); }
 	T("gl9755") { B->flags = SDHC_F_GL9755; NEED(B->up() == 0); NEED((B->o.cfg[0x64 / 4] & 0xffff) == (0x244 | 3 << 12 | 1 << 15)); NEED(B->o.cfg[0x200] == 0); B->sweep(); }
 	T("interrupt never comes") { B->o.lostIrq = true; NEED(B->up() == 0); B->sweep(); }
 	T("mmc is left alone") { B->o.mmc = true; NEED(B->up() == SD_EINVAL); NEED(B->o.writes == 0 && B->c.blocks() == 0); }
@@ -217,5 +227,6 @@ int main() {
 	printf("ok   swapped inside a command\n");
 	T("controller gone") { NEED(B->up() == 0); B->o.gone = true; uint64_t t = now; NEED(B->c.transfer(false, 0, 8) == SD_ENXIO); NEED(!B->h.present()); B->h.quiet(); NEED(now - t < 1000000); }
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); NEED(!B->o.pwr && !B->o.sig && !B->o.clk); NEED(B->h.start() == 0); NEED(B->c.identify() == 0); NEED(B->c.sameCard(cid)); B->sweep(); }
+	faults();
 	puts("all good");
 }
