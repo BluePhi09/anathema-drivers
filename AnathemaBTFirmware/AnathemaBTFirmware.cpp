@@ -89,6 +89,7 @@ public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+	bool finalize(IOOptionBits options) override;
 	void stop(IOService *provider) override;
 
 private:
@@ -98,6 +99,8 @@ private:
 	IOBufferMemoryDescriptor *evtBuf, *ioBuf;
 	IOLock *lock;
 	bool devOpen, intfOpen, gone;
+	bool loading, unloaded;         /* unloaded: by hand, in the middle of a load */
+	IOOptionBits later;
 	/* the read of the interrupt endpoint: it stays posted until something comes */
 	bool posted, arrived;
 	IOReturn evtStatus;
@@ -107,6 +110,7 @@ private:
 
 	bool take(IOUSBHostDevice *d);
 	void letGo();
+	bool endLoad();
 	void giveBack();
 	void quiet();
 	bool haveFiles();
@@ -498,12 +502,38 @@ bool AnathemaBTFirmware::start(IOService *provider)
 void AnathemaBTFirmware::worker(void *me, wait_result_t)
 {
 	((AnathemaBTFirmware *)me)->work();
+	if (((AnathemaBTFirmware *)me)->endLoad()) {
+		((AnathemaBTFirmware *)me)->letGo();
+		((AnathemaBTFirmware *)me)->super::finalize(((AnathemaBTFirmware *)me)->later);
+	}
 	/* once the last object is gone the kext may be unloaded, with this thread still in it. Held any earlier, macOS would
 	 * not ask us to stop: a driver that waits for its file could not be unloaded (26C62) */
 	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
 	((AnathemaBTFirmware *)me)->release();
 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 	thread_terminate(current_thread());
+}
+
+bool AnathemaBTFirmware::endLoad()
+{
+	IOLockLock(lock);
+	loading = false;
+	bool u = unloaded;
+	IOLockUnlock(lock);
+	return u;
+}
+
+/* The kext unloaded by hand: macOS comes here without didTerminate(), and from here stops, closes and detaches at once
+ * (26C62). In the middle of a load that waits for its end, a few seconds: cut off, the chip keeps half a firmware and takes
+ * the next driver's questions for more of it, and a reset is refused by then ("not ready"). The unload is refused until then */
+bool AnathemaBTFirmware::finalize(IOOptionBits options)
+{
+	IOLockLock(lock);
+	unloaded = loading && !dev->isInactive();
+	later = options;
+	bool wait = unloaded;
+	IOLockUnlock(lock);
+	return wait ? true : super::finalize(options);
 }
 
 void AnathemaBTFirmware::work()
@@ -515,6 +545,7 @@ void AnathemaBTFirmware::work()
 		IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT);
 	}
 	bool off = gone;
+	loading = !off;
 	IOLockUnlock(lock);
 	if (off)
 		return;
@@ -535,7 +566,7 @@ void AnathemaBTFirmware::work()
 		remember({ location, ids, 0, 0, 0 });
 		dev->setProperty(kReady, kOSBooleanTrue);
 		giveBack();
-		if (terminate(kIOServiceSynchronous))
+		if (!endLoad() && terminate(kIOServiceSynchronous))
 			dev->registerService();
 		return;
 	}
@@ -549,12 +580,14 @@ void AnathemaBTFirmware::work()
 	p.at = nowMs();
 	remember(p);
 	if (leaves) {
-		uint64_t end;
-		clock_interval_to_deadline(kLeaveMs, kMillisecondScale, &end);
+		/* looked at as well: once the kext was unloaded, nobody tells us that the device went */
 		IOLockLock(lock);
-		while (!gone && IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT) != THREAD_TIMED_OUT)
-			;
-		off = gone;
+		for (uint64_t t0 = nowMs(); !gone && !dev->isInactive() && nowMs() - t0 < kLeaveMs;) {
+			uint64_t end;
+			clock_interval_to_deadline(100, kMillisecondScale, &end);
+			IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT);
+		}
+		off = gone || dev->isInactive();
 		IOLockUnlock(lock);
 		if (off)
 			return;
@@ -568,7 +601,7 @@ void AnathemaBTFirmware::work()
 	LOG("the device could not be reset: %x", e);
 	letGo();
 	/* somebody else may want it as it is; one that is gone takes no notice of this */
-	if (terminate(kIOServiceSynchronous))
+	if (!endLoad() && terminate(kIOServiceSynchronous))
 		dev->registerService();
 }
 

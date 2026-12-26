@@ -97,7 +97,8 @@ Bluetooth USB class. It is no Bluetooth driver.
 - `test/model.c`: controllers that refuse what a real one would. `test/run.sh` tests against them, `test/run.sh FIRMWARE`
   with the real files too, `test/oracle` runs FreeBSD's own programs on the same model, `test/mutate.py` breaks the code in
   100 places and wants every one found, `test/qemu/dev-btfw.c` is the model as a USB device of QEMU.
-- `ids.py` writes the USB ids into Info.plist: Intel's and Qualcomm's one by one, Realtek's and its customers' by id or class.
+- `ids.py` writes the USB ids into Info.plist, one entry a vendor and maker: Realtek's and MediaTek's own by class, all others by id.
+- Unloaded by hand in the middle of a load it finishes the load first; `kmutil unload` is refused for these seconds.
 - Refused with a line in the log: Realtek files with a security key, Intel controllers that want an `-iml` file first.
 - `ioreg -rc AnathemaBTFirmware` shows `AnathemaBTState`; boot argument `anx_off=btfirmware` leaves it out.
 
