@@ -672,10 +672,12 @@ static void *sender(void *x)
 	return x;
 }
 /* as in life, a frame is out some time after it was handed over */
+static volatile bool jam;	/* the air is taken: nothing gets out */
 static void *slow_air(void *x)
 {
 	while (keep_sending) {
 		usleep(1500);
+		if (jam) continue;
 		rtw_os_lock(); hold = false; card_release(); hold = keep_sending; rtw_os_unlock();
 	}
 	return x;
@@ -685,13 +687,14 @@ static void test_scan_joined(void)
 	static const u8 body[4] = { 3, 0, 1, 2 };
 	struct rtw_sta_scan all = { 0 };
 	unsigned long t;
-	u32 first = scans, from, pieces = 0, moved = 0;
+	u32 first = scans, from, pieces = 0, moved = 0, late = 0, tries = 0;
 	keep_sending = true;
 	pthread_create(&t, NULL, slow_air, NULL); pthread_create(&t, NULL, sender, NULL);
 	usleep(20000);
 	scan_ends = 0;
 	OK(rtw_sta_scan(&all) == 0);
 	for (int i = 0; i < 400000 && !scan_ends; i++) {
+		if (jam && S.scan_tries > tries) { jam = false; late++; }	/* this piece had to wait: the next try finds the card empty */
 		if (away) {
 			from = nsent;
 			if (pieces == 2) OK(rtw_sta_tx_mgmt(0xd0, body, 4) == 0);	/* waits like the others */
@@ -704,12 +707,15 @@ static void test_scan_joined(void)
 			pieces++;
 			for (int k = 0; k < 20000 && nsent == from && !scan_ends; k++) usleep(50);
 			moved += nsent != from;
+			tries = S.scan_tries;
+			jam = pieces >= 4 && pieces < 16;
 		}
 		usleep(50);
 	}
-	keep_sending = false; usleep(20000); hold = false; rtw_os_lock(); card_release(); rtw_os_unlock();
+	jam = false; keep_sending = false; usleep(20000); hold = false; rtw_os_lock(); card_release(); rtw_os_unlock();
+	OK(late == 12);						/* more than ten late pieces in one scan don't end it */
 	OK(scan_ends == 1 && scan_error == 0);
-	OK(pieces == scans - first && pieces == 2 + 9);		/* 11 channels with probes in two, 27 without in nine */
+	OK(pieces == scans - first && pieces == 6 + 27);	/* 11 channels with probes two by two, 27 without one by one: nobody waits for more */
 	OK(moved >= pieces - 1);				/* frames went out after each */
 	printf("  a scan while sending: %u pieces, %u frames taken meanwhile\n", pieces, taken);
 	/* and called off in the middle, between two pieces too */

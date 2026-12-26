@@ -1395,12 +1395,14 @@ static void scan_finish(int error)
 		S.ev.scan_done(S.evctx, error);
 }
 
-/* the next channels of one kind (with or without probes). Not joined: all of them. Joined: a third of a second's worth, so that the
- * frames that wait meanwhile don't wait long; nothing goes out from the moment the card may leave its channel (hold_begin()) */
+/* the next channels of one kind (with or without probes). Not joined: all of them. Joined: a tenth of a second's worth (two channels
+ * with probes, or one that is only listened to), so that a call goes on: with six and three, whatever macOS sent meanwhile waited for
+ * half a second, again and again while the list of networks is open. Nothing goes out from the moment the card may leave its channel
+ * (hold_begin()) */
 static int scan_pass(void)
 {
 	bool probe = S.todo[S.todo_at].probe;
-	u32 n = 0, most = !S.joined ? ARRAY_SIZE(S.todo) : probe ? 6 : 3;
+	u32 n = 0, most = !S.joined ? ARRAY_SIZE(S.todo) : probe ? 2 : 1;
 	struct ieee80211_scan_request *r;
 	struct wiphy *w = S.hw->wiphy;
 	int ret;
@@ -1436,6 +1438,7 @@ static int scan_pass(void)
 		kfree(r);
 	} else {
 		S.todo_at += n;
+		S.scan_tries = 0;	/* ten for each piece */
 	}
 	return ret > 0 ? -EOPNOTSUPP : ret;
 }
@@ -1458,12 +1461,12 @@ static void scan_worker(struct wiphy *w, struct wiphy_work *x)
 		scan_finish(-ECANCELED);
 	} else if (S.scan && S.todo_at < S.ntodo && S.joined) {
 		/* A piece is done and the card back on its channel: the frames that waited have a turn before the next. Every other time a
-		 * longer one: an access point repeats its key messages every second, and a rhythm of half a second, a piece and
-		 * 150 ms, hid all four from us */
+		 * longer one: an access point repeats its key messages every second, and an even rhythm (half a second, a piece
+		 * and 150 ms) hid all four from us. 60 and 300 do that more seldom by calculation than any other pair tried */
 		kfree(S.scan);
 		S.scan = NULL;
 		hold_end();
-		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, (S.pieces++ & 1) ? 400 : 150);
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, (S.pieces++ & 1) ? 300 : 60);
 	} else {
 		kfree(S.scan);
 		S.scan = NULL;
