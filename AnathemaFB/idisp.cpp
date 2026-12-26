@@ -266,6 +266,7 @@ void readState(IDisp *d, IDState *s)
 		s->msa = rd(d, MSA_MISC + t);
 		s->rateKHz = sel == 0 ? 540000 : sel == 1 ? 270000 : sel == 2 ? 162000 : 0;
 		s->lanes = ((s->funcCtl >> 1) & 7) + 1;
+		if (s->lanes > 4) s->lanes = 4;            // there are no more: the training's tables end there
 		s->enhanced = s->dpTpCtl & TP_ENHANCED;
 		if (s->linkN) s->pclkKHz = (uint32_t)((uint64_t)s->rateKHz * s->linkM / s->linkN);
 	}
@@ -771,6 +772,7 @@ bool idProbe(IDisp *d)
 	for (int t : order) {
 		uint32_t to = t == 3 ? 0xF000 : (uint32_t)t * 0x1000, func = rd(d, FUNC_CTL + to);
 		if (func == 0xffffffff || !(func & ON) || !(rd(d, CONF + to) & ON)) continue;
+		if (t != 3 && ((func >> 28) & 7) > 4) continue;      // ports A to E
 		uint32_t in = (func >> 12) & 7;
 		int p = t < 3 ? t : in == 5 ? 1 : in == 6 ? 2 : 0;
 		d->pipes++;

@@ -543,6 +543,23 @@ static void testStorm()
 	CHECK(!s.r[0x4400C], "on again");
 }
 
+// a function control register with values no chip has: eight lanes, port H
+static void testOddFirmware()
+{
+	Sim s;
+	IDisp d = {};
+	d.io = simIO(&s);
+	d.gen = kIDHaswell;
+	firmware(&s, true);
+	s.r[0x60400] |= 7u << 1;
+	CHECK(idProbe(&d) && d.fw.lanes <= 4, "%u lanes", d.fw.lanes);
+	d = IDisp{};
+	d.io = simIO(&s);
+	d.gen = kIDHaswell;
+	s.r[0x60400] |= 7u << 28;
+	CHECK(!idProbe(&d), "port %d", d.ddi);
+}
+
 int main()
 {
 	FBMode m[FB_MAX_MODES];
@@ -557,6 +574,7 @@ int main()
 	testHalfDead(m, n);
 	testKeepFirmware();
 	testIrq();
+	testOddFirmware();
 	testStorm();
 	testGen9();
 	puts("idisp: ok");
