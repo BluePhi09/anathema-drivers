@@ -44,6 +44,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 #include "../iwl/bss_params.h"
 #include "../mlme/card_back.h"
 #include "../mlme/join_tries.h"
@@ -86,6 +87,7 @@ enum : uint32_t {
 	EV_REG = 1u << 13,        /* a country or radio rules to hand on */
 	EV_BSS = 1u << 14,        /* the AP's beacon asks for something new */
 	EV_WOKE = 1u << 15,       /* the machine was asleep, and the card in use before */
+	EV_NUMBERS = 1u << 16,    /* the packet numbers are lost (replay_row.h) */
 	EV_QUIT = 1u << 31,
 };
 
@@ -241,6 +243,7 @@ public:
 	uint64_t keyingSince = 0;
 	uint64_t gtkStart[4] = {};
 	uint16_t rxSeq[17];                                     /* the work loop's: the last sequence control, by TID */
+	struct anx_replay_row row{};                            /* the work loop's */
 	struct anx_ccmp_replay rxPtk{};                         /* and frames no reorder queue has checked (joinEpoch) */
 	struct KeyInUse { bool set; uint8_t key[16]; } inUse[5] = {};  /* the group keys by number, then the pairwise one */
 	volatile uint32_t joinEpoch = 0;
@@ -275,6 +278,17 @@ public:
 	int slotFor(const WiFiScanResult &r) const;
 	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
+	/* a frame whose number has to be new. Said when nothing gets in any more: the link has to be made anew */
+	bool numberFresh(struct anx_ccmp_replay *r, bool group, int counter, uint64_t pn)
+	{
+		if (anx_ccmp_replay_check(r, counter, pn)) {
+			anx_replay_row_note(&row, group, counter, 1);
+			return true;
+		}
+		if (anx_replay_row_refused(&row, group, counter, nowMs()))
+			post(EV_NUMBERS);
+		return false;
+	}
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
 	void channelSwitch();
@@ -1248,6 +1262,7 @@ void QwxBackend::handleData(const uint8_t *f, uint32_t len, uint32_t flags, cons
 		__sync_synchronize();
 		memset(rxSeq, 0xff, sizeof rxSeq);              /* (no frame without fragments has this) */
 		anx_ccmp_replay_reset(&rxPtk, 0);
+		anx_replay_row_anew(&row);
 	}
 	if (f[4] & 1) {
 		/* our own broadcast, which the AP sends on to all its stations */
@@ -1284,11 +1299,11 @@ void QwxBackend::handleData(const uint8_t *f, uint32_t len, uint32_t flags, cons
 				anx_ccmp_replay_reset(&rxGtk[k], gtkStart[k]);
 				gtkSeen[k] = epoch;
 			}
-			if (!anx_ccmp_replay_check(&rxGtk[k], anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv))) {
+			if (!numberFresh(&rxGtk[k], true, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv))) {
 				stats.rxDropped++;
 				return;
 			}
-		} else if (iv && (iv[3] >> 6 || !anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv)))) {
+		} else if (iv && (iv[3] >> 6 || !numberFresh(&rxPtk, false, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv)))) {
 			/* (under a group key, which everybody on the network has, or a replay; qwx_rxkey.h for the usual frames) */
 			stats.rxDropped++;
 			return;
@@ -1758,7 +1773,7 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 	joinEpoch++;
 	bzero(inUse, sizeof inUse);
 	IOLockLock(evLock);
-	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_BEACON_MISS);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_BEACON_MISS | EV_NUMBERS);
 	earlyEapolLen = 0;
 	heard = says;
 	csaAt = 0;
@@ -2157,7 +2172,7 @@ void QwxBackend::ctlLoop()
 {
 	while (!quitting) {
 		uint64_t sw = csaAt, t = nowMs();
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_REG |
 		    EV_BSS | EV_WOKE, !sw || sw > t + 1000 ? 1000 : sw > t ? (uint32_t)(sw - t) : 1);
 		showNotes(pci);
 		if (quitting || (got & EV_QUIT))
@@ -2192,6 +2207,10 @@ void QwxBackend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown)
 			doDisconnect(deauthReason, false);
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
+		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			rekey();
 		if (csaAt && nowMs() >= csaAt)

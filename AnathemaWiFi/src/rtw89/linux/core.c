@@ -7337,6 +7337,16 @@ static bool rtw89_core_rfkill_get(struct rtw89_dev *rtwdev)
 	return !rtw89_read8_mask(rtwdev, reg->addr, reg->mask);
 }
 
+/* The answer counts only while the pin is still the input we made of it. A card that reads as zeros for a moment, or that lost its
+ * settings, looks like a switch that is off, and the user has no Wi-Fi for a switch that nobody touched */
+static bool rtw89_core_rfkill_wired(struct rtw89_dev *rtwdev)
+{
+	const struct rtw89_rfkill_regs *regs = rtwdev->chip->rfkill_init;
+
+	return rtw89_read16_mask(rtwdev, regs->pinmux.addr, regs->pinmux.mask) ==
+	       regs->pinmux.data;
+}
+
 static void rtw89_rfkill_polling_init(struct rtw89_dev *rtwdev)
 {
 	if (!rtw89_chip_has_rfkill(rtwdev))
@@ -7364,6 +7374,13 @@ void rtw89_core_rfkill_poll(struct rtw89_dev *rtwdev, bool force)
 
 	prev = test_bit(RTW89_FLAG_HW_RFKILL_STATE, rtwdev->flags);
 	blocked = rtw89_core_rfkill_get(rtwdev);
+
+	if (blocked && !rtw89_core_rfkill_wired(rtwdev)) {	/* read after the switch: a card that fails in between counts as failed */
+		rtw89_core_rfkill_init(rtwdev);
+		if (!force)
+			return;
+		blocked = false;
+	}
 
 	if (!force && prev == blocked)
 		return;

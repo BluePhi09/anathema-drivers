@@ -78,6 +78,7 @@
 #define rtw_sta_info a10_rtw_sta_info
 #define rtw_sta_join a10_rtw_sta_join
 #define rtw_sta_leave a10_rtw_sta_leave
+#define rtw_sta_numbers_lost a10_rtw_sta_numbers_lost
 #define rtw_sta_poll a10_rtw_sta_poll
 #define rtw_sta_probe a10_rtw_sta_probe
 #define rtw_sta_radio_off a10_rtw_sta_radio_off

@@ -114,6 +114,7 @@ int main()
 	IOPCIDevice *pci = new IOPCIDevice;
 	B *b = new B((IOService *)pci, pci, &host);
 	const int ways = 1;
+	b->evLock = IOLockAlloc();
 #endif
 	memcpy(b->mac, me, 6);
 	memcpy(b->cur.r.bssid, ap, 6);
@@ -142,6 +143,28 @@ int main()
 		T(good == 40, "way %d: %u of 40 group frames, under the old and the new key", way, good);
 		T(rx(b, me, 0, base + 20, way) == 0 && rx(b, all, 1, base + 20, way) == 0, "way %d: a replay was handed on", way);
 	}
+#if !defined(INTEL)
+	/* one frame whose number was damaged, far too high: all after it are refused, for ever. Said once after 5 s, never before, and one good
+	 * frame in between starts the count anew. Pairwise and group alike */
+	for (int group = 0; group < 2; group++) {
+		const uint8_t *to = group ? all : me;
+		unsigned key = group ? 2 : 0, taken = 0, said = 0, early = 0;
+		uint64_t pn = 100000 * (group + 1);
+		auto second = [&](unsigned frames) {
+			b->row.at -= 1000; b->events = 0;
+			for (unsigned i = 0; i < frames; i++) taken += rx(b, to, key, pn++);
+			return !!(b->events & EV_NUMBERS);
+		};
+		anx_replay_row_anew(&b->row); b->row.wait = 0;
+		for (int i = 0; i < 10; i++) said += second(20);
+		T(taken == 200 && !said, "group %d: %u of 200 frames, said %u times", group, taken, said);
+		T(rx(b, to, key, pn | 1ull << 40) == 1, "group %d: the damaged one", group);
+		taken = 0;
+		for (int i = 0; i < 4; i++) early += second(20);
+		for (int i = 0; i < 5; i++) said += second(20);
+		T(!taken && !early && said == 1, "group %d: after a damaged number %u taken, said %u times too early, %u times then", group, taken, early, said);
+	}
+#endif
 #if defined(MEDIATEK)
 	/* last: after such a number the driver doesn't believe this chip's numbers until the next join */
 	T(rx(b, all, 3, 5000) == 0, "a group frame under a key nobody gave was handed on");
