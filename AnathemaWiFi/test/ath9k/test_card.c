@@ -475,6 +475,20 @@ static void test_receive(u32 frames)
 	rtw_os_unlock();
 	usleep(20000);
 	OK(rx_got == frames && !rx_wrong);
+	/* to us alone but with a group key's number and a high packet number, said to be decrypted (this card itself picks the key by the
+	 * sender and would not, no reason to rely on it): refused, and what comes under our own key still does */
+	rtw_os_lock();
+	for (u32 k = 1; k < 4; k++) { u32 l = data_in(f, frames, in_sn, 0x7fffffffff00ull + k, false); f[31] |= (u8)(k << 6); card_rx_as(f, l, 0x80, key_word(ptk), 0, false); }
+	rtw_os_unlock();
+	usleep(20000);
+	OK(rx_got == frames);
+	for (u32 k = 0; k < 20; k++) {
+		rtw_os_lock(); card_rx_as(f, data_in(f, frames + k, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 0, false); rtw_os_unlock();
+		in_pn++; in_sn = (in_sn + 1) & 0xfff; usleep(500);
+	}
+	for (int k = 0; k < 3000 && rx_got < frames + 20; k++) usleep(100);
+	if (rx_got != frames + 20) printf("  frames to us under the group key: %u of 20 of our own came afterwards\n", rx_got - frames);
+	OK(rx_got == frames + 20 && !rx_wrong);
 }
 static void test_status_lost(void)						/* a receive buffer whose report never comes must not stop those behind it */
 {

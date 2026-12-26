@@ -566,6 +566,17 @@ static void test_receive(void)
 	}
 	for (int k = 0; k < 30000 && rx_got < 5000; k++) usleep(100);
 	OK(rx_got == 5000); OK(rx_wrong == 0 && full);
+	/* to us alone but under a group key, with a high number: refused, and what comes under our own key still does */
+	for (u32 k = 1; k < 24; k++) {
+		bool own = k > 3; u32 pn = own ? i + 1 : 0x7fffff00 + k, len = 4 + i % 1500;
+		put_unaligned_le16((u16)(i << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); f[29] = own ? 0x20 : (u8)(0x20 | k << 6); put_unaligned_le32(pn >> 16, f + 30);
+		put_unaligned_le32(i, f + 42); for (u32 b = 4; b < len; b++) f[42 + b] = (u8)(i * 7 + b);
+		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + len + 8 + 4)); rtw_os_unlock(); i += own; usleep(own ? 500 : 20000);
+		if (k == 3) OK(rx_got == 5000);
+	}
+	for (int k = 0; k < 3000 && rx_got < 5020; k++) usleep(100);
+	if (rx_got != 5020) printf("  frames to us under the group key: %u frames instead of 5020\n", rx_got);
+	OK(rx_got == 5020 && rx_wrong == 0);
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
 }
 
