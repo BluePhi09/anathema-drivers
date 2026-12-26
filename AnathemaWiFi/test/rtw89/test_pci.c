@@ -1002,7 +1002,8 @@ int main(void)
 	}
 	/* the card vanishes in the middle of a transfer. What it had read as an index into a ring was all ones, far behind the ring's end */
 	OK(rtw_sta_start(NULL) == 0);
-	OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	a_beacon();
+	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d\n", r); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
 	test_receive();
 	rtw_os_lock(); last_irqs = 50; vanished = true; u32 were = n.irqs; rtw_os_unlock();
 	for (int i = 0; i < 300; i++) { u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 }; rtw_sta_tx(eth, 60); host_kicked = 1; usleep(1000); }
