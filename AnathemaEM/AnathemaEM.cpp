@@ -237,6 +237,7 @@ private:
     uint32_t rxAsmLen;
     AnaTxWatch txWatch;      /* in place of ifp->if_timer */
     AnaCard card;            /* is it there, how long may a call wait for it */
+    struct AnaHole hole;
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
@@ -299,6 +300,7 @@ private:
     void txeof();
     void receiveChecksum(uint8_t status, uint8_t errors, const uint8_t *data, uint32_t len, mbuf_t m);
     void rxeof();
+    bool passedBy();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
@@ -1137,6 +1139,15 @@ void AnathemaEM::rxeof() {
     if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 }
 
+/* the card has filled buffers behind the one we wait at, or has none left (its head at its tail) */
+bool AnathemaEM::passedBy() {
+    bool ahead = E1000_READ_REG(&sc.hw, RDH(0)) == E1000_READ_REG(&sc.hw, RDT(0));
+    for (uint32_t i = 0; i < kNumRx && !ahead; i++) ahead = (rx[i].status & E1000_RXD_STAT_DD) != 0;
+    __sync_synchronize();
+    uint32_t i = rxNext;
+    return ahead && !(rx[i].status & E1000_RXD_STAT_DD);
+}
+
 /* the first half of em_intr, at interrupt time: whether the interrupt is ours. The rest runs on the work loop. */
 bool AnathemaEM::interruptFilter(IOFilterInterruptEventSource *) {
     struct em_hw *hw = &sc.hw;
@@ -1217,11 +1228,15 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
-    readCounters();
+    if (anaHole(&hole, rxNext, passedBy())) {
+        LOG("receive reports got lost at buffer %u: chip reset", rxNext);
+        if (stats) stats->inputErrors++;
+        bringUp();
+    }
     /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
-     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+     * the ring holds frames that left long ago. If it is full of those, a report got lost. A transmitter that pause frames hold back is no reason for a reset. */
     uint32_t sent = E1000_READ_REG(&sc.hw, TDH(0));
-    if (txWatch.stalled(sent != txProd, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
+    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
         watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
 }

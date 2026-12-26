@@ -154,6 +154,7 @@ private:
     bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti, asleep;
     AnaCard card;            /* is it there, how long may a call wait for it */
+    struct AnaHole hole;
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     IntrMode intrMode;
     int intrIndex;
@@ -185,6 +186,7 @@ private:
     void txeof();
     void kickTx(IOInterruptEventSource *src, int count);
     void rxeof();
+    bool passedBy();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
@@ -663,6 +665,15 @@ void AnathemaIGC::rxeof() {
     if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 }
 
+/* the card has filled buffers behind the one we wait at, or has none left (its head at its tail) */
+bool AnathemaIGC::passedBy() {
+    bool ahead = IGC_READ_REG(&hw, IGC_RDH(0)) == IGC_READ_REG(&hw, IGC_RDT(0));
+    for (uint32_t i = 0; i < kNumRx && !ahead; i++) ahead = (rx[i].wb.upper.status_error & IGC_RXD_STAT_DD) != 0;
+    __sync_synchronize();
+    uint32_t i = rxNext;
+    return ahead && !(rx[i].wb.upper.status_error & IGC_RXD_STAT_DD);
+}
+
 bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
     if (intrMode == kIntrMSIX) return true;   /* our own vector; EIAC already cleared its cause */
     uint32_t icr = IGC_READ_REG(&hw, IGC_ICR);   /* reading clears */
@@ -715,10 +726,15 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
+    if (anaHole(&hole, rxNext, passedBy())) {
+        LOG("receive reports got lost at buffer %u: chip reset", rxNext);
+        if (stats) stats->inputErrors++;
+        bringUp();
+    }
     /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
-     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+     * the ring holds frames that left long ago. If it is full of those, a report got lost. A transmitter that pause frames hold back is no reason for a reset. */
     uint32_t sent = IGC_READ_REG(&hw, IGC_TDH(0));
-    if (txWatch.stalled(sent != txProd, sent, !linkActive || (IGC_READ_REG(&hw, IGC_STATUS) & IGC_STATUS_TXOFF))) {
+    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (IGC_READ_REG(&hw, IGC_STATUS) & IGC_STATUS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IGC_READ_REG(&hw, IGC_TDH(0)), IGC_READ_REG(&hw, IGC_TDT(0)));
         if (stats) stats->outputErrors++;

@@ -91,6 +91,20 @@ static inline bool anaIdle(struct AnaCard *c, bool worked) { c->idle = worked ? 
 static inline void anaRest(struct AnaCard *c) { c->lull = !c->lull ? 1 : c->lull < 16 ? c->lull * 2 : 16; c->rest = c->lull; c->quiet = 0; }
 static inline bool anaRested(struct AnaCard *c) { return c->rest && !--c->rest; }
 
+/* A receive report that never arrived, or an old one written once more, puts the driver and the card at different places of
+ * the ring: the driver waits at `next` while the card fills what comes behind it, or has nothing left to fill. No interrupt
+ * and no look at `next` ends that. Once a second, after the ring was emptied: `ahead` says whether the card has gone past
+ * `next`; true when it still has a second later: start the card again. */
+struct AnaHole { uint32_t at, seen; };
+static inline bool anaHole(struct AnaHole *h, uint32_t next, bool ahead)
+{
+	if (!ahead || h->at != next) h->seen = 0;
+	h->at = next;
+	if (!ahead || ++h->seen < 2) return false;
+	h->seen = 0;
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

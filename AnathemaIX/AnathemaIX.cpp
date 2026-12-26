@@ -174,6 +174,7 @@ private:
     bool lost;               /* it was without power: what start() did to the chip as a whole comes first */
     bool enabled, promisc, allMulti;
     AnaCard card;            /* is it there, how long may a call wait for it */
+    struct AnaHole hole;
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     IntrMode intrMode;
     volatile uint32_t pendingEicr;
@@ -216,6 +217,7 @@ private:
     bool txContext(const uint8_t *frame, size_t len, UInt32 demand, uint32_t *olinfo, uint32_t slot);
     void txeof();
     void rxeof();
+    bool passedBy();
     bool queueFilter(IOFilterInterruptEventSource *src);
     void queueInterrupt(IOInterruptEventSource *src, int count);
     bool linkFilter(IOFilterInterruptEventSource *src);
@@ -815,6 +817,15 @@ void AnathemaIX::rxeof() {
     if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 }
 
+/* the card has filled buffers behind the one we wait at, or has none left (its head at its tail) */
+bool AnathemaIX::passedBy() {
+    bool ahead = IXGBE_READ_REG(&hw, IXGBE_RDH(0)) == IXGBE_READ_REG(&hw, IXGBE_RDT(0));
+    for (uint32_t i = 0; i < kNumRx && !ahead; i++) ahead = (letoh32(rx[i].wb.upper.status_error) & IXGBE_RXD_STAT_DD) != 0;
+    __sync_synchronize();
+    uint32_t i = rxNext;
+    return ahead && !(letoh32(rx[i].wb.upper.status_error) & IXGBE_RXD_STAT_DD);
+}
+
 /* ixgbe_intr's link and other-cause part (LSC, ECC, over-temperature) */
 void AnathemaIX::linkCauses(uint32_t eicr) {
     if (!eicr || !anaBegin(&card, 2000)) return;   /* gone: all ones, and none of it means anything */
@@ -947,10 +958,15 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
+    if (anaHole(&hole, rxNext, passedBy())) {
+        LOG("receive reports got lost at buffer %u: chip reset", rxNext);
+        if (stats) stats->inputErrors++;
+        bringUp();
+    }
     /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
-     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+     * the ring holds frames that left long ago. If it is full of those, a report got lost. A transmitter that pause frames hold back is no reason for a reset. */
     uint32_t sent = IXGBE_READ_REG(&hw, IXGBE_TDH(0));
-    if (txWatch.stalled(sent != txProd, sent, !linkUp || (IXGBE_READ_REG(&hw, IXGBE_TFCS) & IXGBE_TFCS_TXOFF))) {
+    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkUp || (IXGBE_READ_REG(&hw, IXGBE_TFCS) & IXGBE_TFCS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IXGBE_READ_REG(&hw, IXGBE_TDH(0)), IXGBE_READ_REG(&hw, IXGBE_TDT(0)));
         if (stats) stats->outputErrors++;
