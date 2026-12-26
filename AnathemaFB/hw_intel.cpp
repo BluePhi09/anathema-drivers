@@ -289,10 +289,12 @@ static void listModes(FBHW *h)
 	FBMode all[FB_MAX_MODES - 1];
 	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, all, FB_MAX_MODES - 1);
 	const FBMode &fw = h->native;
+	// the screen memory is as large as the first monitor's modes needed: another one gets what fits into it
+	const uint64_t room = in->fb ? in->fbBytes : h->apertureLen / 4;
 	h->modeCount = 0;
 	in->fwMode = in->d.cold ? 0 : ~0u;              // cold: the firmware has none
 	for (uint32_t i = 0; i < n; i++) {
-		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > h->apertureLen / 4) continue;
+		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > room) continue;
 		uint32_t a = all[i].refreshMilliHz(), b = fw.refreshMilliHz();
 		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500 && !in->d.cold)
 			in->fwMode = h->modeCount;
@@ -655,7 +657,9 @@ int intelReplug(FBHW *h)
 	for (uint32_t i = 0; i < h->modeCount; i++)
 		if (h->modes[i].hActive == running.hActive && h->modes[i].vActive == running.vActive &&
 		    h->modes[i].refreshMilliHz() / 1000 == running.refreshMilliHz() / 1000) { h->curMode = i; return 3; }
-	if (h->modeCount < FB_MAX_MODES) { h->curMode = h->modeCount; h->modes[h->modeCount++] = running; }
+	if (h->modeCount < FB_MAX_MODES) h->modeCount++;           // what runs is always in the list, on a full one in another's place
+	h->curMode = h->modeCount - 1 - (h->modeCount - 1 == in->fwMode);
+	h->modes[h->curMode] = running;
 	return 3;
 }
 
