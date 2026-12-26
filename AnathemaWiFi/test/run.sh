@@ -36,7 +36,8 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_sca
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
-for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
+# (ath9k and rtw88 are Rtw89Backend.cpp under another name)
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
@@ -66,6 +67,8 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
+# its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
+bash test/rtw88/run.sh
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"
@@ -84,6 +87,10 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# the same source when macOS has only small pieces of memory left, as with firmware that comes long after the start
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_pieces.cpp $O -o "$t/test_pieces"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_pieces"
+OBJS=$O INC=$t/rekey bash test/mutants_pieces.sh
 # and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
 O=
 for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
@@ -91,3 +98,12 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# all four makers' own sources there: when the card may use the bus
+sh test/host/forward.sh "$t/rekey"
+OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,wpa,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
+for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89"; do
+	set -- $m; def=$1 dir=$2; shift 2
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+done
+OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh

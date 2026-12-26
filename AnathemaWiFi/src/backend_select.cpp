@@ -23,9 +23,21 @@ anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pciv, anxwi
 	case 0x14c3:
 		return anxwifi_mt76_create(owner, pciv, client);
 #endif
+#ifdef ANX_HAVE_ATH9K
+	case 0x168c:
+		return anxwifi_ath9k_create(owner, pciv, client);
+#endif
+#if defined ANX_HAVE_RTW88 || defined ANX_HAVE_RTW89
+	case 0x10ec:	/* two generations: Wi-Fi 6 and Wi-Fi 5 */
 #ifdef ANX_HAVE_RTW89
-	case 0x10ec:
-		return anxwifi_rtw89_create(owner, pciv, client);
+#ifdef ANX_HAVE_RTW88
+		if (pci->configRead16(kIOPCIConfigDeviceID) == 0xc852)
+#endif
+			return anxwifi_rtw89_create(owner, pciv, client);
+#endif
+#ifdef ANX_HAVE_RTW88
+		return anxwifi_rtw88_create(owner, pciv, client);
+#endif
 #endif
 	default:
 		IOLog("AnathemaWiFi: this build has no driver for cards of PCI vendor %04x\n", vendor);

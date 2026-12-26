@@ -1,0 +1,44 @@
+#!/bin/bash
+# mutants_master.sh: bus mastering at the wrong moment, in every maker's driver; test/host/test_master must notice each time.
+# From run.sh: OI OM OQ OR (the C objects per maker), INC (the forwarding headers)
+cd "$(dirname "$0")/.." || exit 1
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
+mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
+bad=0; n=0
+build() { clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -D$1 -I"$INC" -I"$t/src/crypto" -I"$t/src/$2" "$t/test/host/test_master.cpp" $3 -o "$t/m"; }
+run() { ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > "$t/out" 2>&1; }
+try() {         # MAKER FILE, the text, what it becomes, [which occurrence]
+	local k=${5:-1} dir o; dir=$(cut -d/ -f2 <<< "$2")
+	case $1 in INTEL) o=$OI;; MEDIATEK) o=$OM;; QUALCOMM) o=$OQ;; *) o=$OR;; esac
+	F=$3 T=$4 K=$k perl -0pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T}; $k = $ENV{K} } $i = -1; while ($k--) { $i = index($_, $f, $i + 1); last if $i < 0 } $i >= 0 or die "not there\n"; substr($_, $i, length $f) = $t' "$2" > "$t/$2" ||
+	    { echo "mutants_master: '$3' ($k) is not in $2"; bad=1; cp "$2" "$t/$2"; return; }
+	n=$((n + 1))
+	if ! build $1 $dir "$o"; then echo "does not build: $1 $3 ($k)"; bad=1
+	elif run; then echo "NOT caught: $1 '$3' ($k)"; bad=1; fi
+	cp "$2" "$t/$2"
+}
+# without a mutant every one passes, or "caught" would mean nothing
+for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89 $OR"; do
+	set -- $m; def=$1 dir=$2; shift 2
+	build $def $dir "$*" && run || { echo "mutants_master: $def fails without a mutant"; exit 1; }
+done
+I=src/iwl/IwlBackend.cpp M=src/mt76/Mt76Backend.cpp Q=src/qwx/QwxBackend.cpp R=src/rtw89/rtw89_xnu.cpp
+G='anaPCIQuiet(pci);'
+try INTEL $I $'	stopMaster();\n	swReset();\n	if (irqIndex' '	if (irqIndex'
+for k in 2 3 4 5; do try INTEL $I "$G" ';' $k; done
+try INTEL $I 'anaPCIMaster(pci, true);' ';'
+try INTEL $I $'	irqSwitch(true);\n	poller' $'	anaPCIMaster(pci, true);\n	irqSwitch(true);\n	poller'
+try INTEL src/iwl/gen1/IwlGen1.inc "$G" ';'
+try MEDIATEK $M $'		wfsysReset();\n		wr(MT' '		wr(MT'
+for k in 2 3 4 5; do try MEDIATEK $M "$G" ';' $k; done
+try MEDIATEK $M $'	resetRings();\n	anaPCIMaster(pci, true);' $'	anaPCIMaster(pci, true);\n	resetRings();'
+try MEDIATEK $M 'case kIOMessageSystemWillRestart:' ''
+try MEDIATEK $M $'	if (asleep) {' '	if (false) {'
+try QUALCOMM $Q '*reset = was | 1;' ''
+try QUALCOMM $Q $'*reset = was & ~1u;' ''
+for k in 2 4 6; do try QUALCOMM $Q "$G" ';' $k; done
+try REALTEK $R '*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);' ''
+try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 2
+try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 3
+[ $bad = 0 ] && echo "mutants_master: $n of $n caught"
+exit $bad

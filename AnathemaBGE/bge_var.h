@@ -152,7 +152,6 @@ struct bge_softc {
     int sc_allmulti;
     int sc_mcast_cnt;
     uint8_t sc_mcast[BGE_MAX_MCAST][ETHER_ADDR_LEN];
-    int sc_timer;                   /* if_timer (watchdog, seconds) */
     uint32_t sc_collisions;
     uint32_t sc_ierrors;
 
@@ -175,6 +174,7 @@ struct bge_softc {
     void *sc_ctx;
     void (*sc_input)(void *ctx, const uint8_t *data, int len, int csum);
     void (*sc_txdone)(void *ctx);
+    void (*sc_busmaster)(void *ctx, int on);    /* PCI bus mastering: on only while the chip has our addresses */
     void (*sc_linkchg)(void *ctx);
 };
 

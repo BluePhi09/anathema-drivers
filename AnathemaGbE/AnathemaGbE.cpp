@@ -5,7 +5,7 @@
  * Design: legacy descriptors, one TX and one RX ring, frames copied through preallocated contiguous DMA buffers
  * (no mbuf segment walking). The PHY is left as the firmware set it up and only autonegotiation is restarted, so the
  * driver never has to replay the PHY configuration stored in the platform flash. No TX checksum offload, no TSO, no
- * jumbo frames, no flow control, no sleep/wake. */
+ * jumbo frames, no flow control. Over a system sleep the whole chip is set up again; no Wake on LAN. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -13,6 +13,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -65,6 +67,13 @@ public:
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        if (pci && keepsMaster() && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -103,8 +112,11 @@ private:
     uint32_t mtaRegs;
     uint16_t advertise, advertise1000;
     volatile uint32_t pendingCause;
-    bool enabled, promisc, allMulti, msi;
+    /* the I219 may need transfers until its reset is done: on from start() to stop() or shutdown, see AnathemaEM */
+    bool keepsMaster() const { return hw.mac == kMacSPT || hw.mac == kMacCNP; }
+    bool enabled, promisc, allMulti, msi, asleep;
     bool linkUp;
+    AnaTxWatch txWatch;
     uint32_t linkSpeed;
     bool linkFull;
 
@@ -347,6 +359,8 @@ void AnathemaGbE::startHardware() {
 
     initRings();
     hw.programRings(txRing.pa, rxRing.pa);
+    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+
     enabled = true;
     writeFilters();
     wr(R_RDT, kNumRx - 1);
@@ -359,6 +373,7 @@ void AnathemaGbE::stopHardware() {
     enabled = false;
     hw.disableInterrupts();
     hw.resetMac();
+    if (!keepsMaster()) anaPCIQuiet(pci);
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
     linkUp = false;
 }
@@ -500,6 +515,15 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
     checkLink();
     receive();
     reclaimTx();
+    /* a transmitter that pause frames hold back is no reason for a reset */
+    if (txWatch.stalled(txHead != txTail, txHead, !linkUp || (rr(R_STATUS) & STATUS_TXOFF))) {
+        LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txTail, txHead,
+            rr(R_TDH), rr(R_TDT));
+        if (stats) stats->outputErrors++;
+        stopHardware();
+        startHardware();
+        checkLink();
+    }
     if (queue && txFree() > 0) queue->service(IOBasicOutputQueue::kServiceAsync);
     wr(R_IMS, INT_ENABLE_MASK);
     src->setTimeoutMS(1000);
@@ -529,7 +553,8 @@ bool AnathemaGbE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    if (keepsMaster()) pci->setBusMasterEnable(true);
+    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -563,6 +588,7 @@ bool AnathemaGbE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
     irq->enable();
+    if (!keepsMaster()) anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaGbE::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }
@@ -613,6 +639,7 @@ void AnathemaGbE::stop(IOService *provider) {
     if (hw.regs && enabled) stopHardware();
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     super::stop(provider);
 }
@@ -657,6 +684,31 @@ IOReturn AnathemaGbE::disable(IONetworkInterface *) {
     stopHardware();
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the whole chip up from nothing. Without them it
+ * does neither: the driver would go on with a chip that has forgotten its rings.
+ */
+IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
+    if (state && pci && asleep) {
+        pci->setMemoryEnable(true);
+        if (keepsMaster()) pci->setBusMasterEnable(true);
+        LOG("awake");
+    } else if (!state && !asleep) {
+        LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+    }
+    asleep = state == 0;
+    return IOPMAckImplied;
 }
 
 IOReturn AnathemaGbE::getHardwareAddress(IOEthernetAddress *addr) {

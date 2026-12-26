@@ -107,6 +107,7 @@
 /* STATUS */
 #define STATUS_FD          (1u << 0)
 #define STATUS_LU          (1u << 1)
+#define STATUS_TXOFF       (1u << 4)   /* paused by the other side */
 #define STATUS_SPEED_MASK  (3u << 6)
 #define STATUS_SPEED_100   (1u << 6)
 #define STATUS_SPEED_1000  (2u << 6)

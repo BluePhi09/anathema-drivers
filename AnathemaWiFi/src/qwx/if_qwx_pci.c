@@ -1561,6 +1561,7 @@ qwx_pci_power_up(struct qwx_softc *sc)
 	qwx_pci_alloc_msi(sc);
 	qwx_pci_msi_enable(sc);
 
+	qwx_glue_bus_master(sc->sc_os);
 	error = qwx_mhi_start(psc);
 	if (error)
 		return error;

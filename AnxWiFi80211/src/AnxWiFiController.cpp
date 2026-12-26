@@ -14,6 +14,7 @@
 #include "AnxStaInterface.h"
 #include "../../shared/fw_file.h"
 #include "../../shared/anx_off.h"
+#include "../../shared/pci_quiet.h"
 
 using namespace anxwifi;
 
@@ -236,7 +237,7 @@ bool AnxWiFiController::start(IOService *provider)
 		be = anxwifi_mock_create(this, &client);
 	} else {
 		pci->setMemoryEnable(true);
-		pci->setBusMasterEnable(true);
+		anaPCIQuiet(pci);               /* the back end switches it on, once the card has our addresses only */
 		be = anxwifi_backend_create(this, pci, &client);
 	}
 	if (!be) {

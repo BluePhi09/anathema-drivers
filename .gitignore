@@ -4,8 +4,11 @@ __pycache__/
 *.kext/
 *.o
 AnathemaPS2/AnathemaPS2
+AnathemaVMX/AnathemaVMX
 AnathemaPlatform/AnathemaPlatform
 AnathemaI2CHID/AnathemaI2CHID
 AnathemaDriveGuard/AnathemaDriveGuard
+AnathemaVMD/AnathemaVMD
 AnathemaAMDGPIO/AnathemaAMDGPIO
 AnathemaCPPC/AnathemaCPPC
+AnathemaPVSCSI/AnathemaPVSCSI

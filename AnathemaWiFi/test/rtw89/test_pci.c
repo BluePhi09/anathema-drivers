@@ -64,7 +64,7 @@ static bool card_rx(int q, u32 type, u32 dw1, u32 dw3, const void *p, u32 len)
 		irq_raise(1u << 19);
 		return false;
 	}
-	if (!(bd = host_dma((u64)R(rxr[q].base + 4) << 32 | (R(rxr[q].base) + rxhw[q] * 8), 8))) {
+	if (!host_master || !(bd = host_dma((u64)R(rxr[q].base + 4) << 32 | (R(rxr[q].base) + rxhw[q] * 8), 8))) {
 		FAULT("receive queue %d: descriptor %u isn't in memory", q, rxhw[q]);
 		return false;
 	}
@@ -213,7 +213,7 @@ static void card_tx(int ch)
 		const u8 *bd = host_dma((u64)R(txr[ch].base + 4) << 32 | (R(txr[ch].base) + txhw[ch] * 8), 8), *b;
 		u16 len = bd ? get_unaligned_le16(bd) : 0, opt = bd ? get_unaligned_le16(bd + 2) : 0;
 		u32 size, off, np, got = 0;
-		if (!bd || !(opt & 1u << 14) || !(b = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(bd + 4), len)) || len < 16) {
+		if (!host_master || !bd || !(opt & 1u << 14) || !(b = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(bd + 4), len)) || len < 16) {
 			FAULT("channel %d: descriptor %u, %u bytes, options %x", ch, txhw[ch], len, opt);
 			return;
 		}
@@ -414,7 +414,8 @@ static volatile u32 died;
 static void ev_fatal(void *c) { died++; }
 static volatile int space;
 static void ev_space(void *c) { space = 1; }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+static u32 lost; static void ev_lost(void *c) { lost++; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .beacon_loss = ev_lost, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
 
 static void make_efuse(void)
 {
@@ -445,13 +446,26 @@ static int probe(void)
 }
 
 
+/* the card may use the bus only while its rings are memory of ours: switched on behind them, off before they go */
+static unsigned master_on, master_off;
+static void on_master(int on)
+{
+	on ? master_on++ : master_off++;
+	for (int i = 0; i < 15 && (on || R(0x1220)); i++) {
+		u32 base = i < 13 ? txr[i].base : rxr[i - 13].base;
+		if (!host_dma((u64)R(base + 4) << 32 | R(base), 8)) {
+			bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", on ? "on" : "off too late", base);
+		}
+	}
+}
+
 /* everything the driver had is given back */
 static void gone(int line)
 {
 	rtw_os_lock();
 	bool ok = rtw_skb_outstanding() == 0;
 	rtw_skb_free_all();
-	ok &= host_dma_blocks == 0;
+	ok &= host_dma_blocks == 0 && !host_master;
 	if (!ok) printf("  left behind: %u packets, %u blocks\n", rtw_skb_outstanding(), host_dma_blocks);
 	rtw_os_unlock();
 	checks++;
@@ -760,6 +774,48 @@ static void test_rekey(void)
 }
 
 /* what Linux did in the reference run: up, two scans, WPA2 on channel 36, some data, away and down */
+/* The access point falls silent. This firmware counts beacons itself and reports it, once for each time it is told to watch: we pass
+ * it on, have it watch again, and don't count a second time */
+static void firmware_missed(u32 macid, u32 type)
+{
+	u32 c[3] = { 1 | 1u << 2 | 0xdu << 8, 12, macid | type << 8 };	/* MAC, offload, beacon filter */
+	rtw_os_lock(); card_rx(0, 10, 0, 0, c, 12); rtw_os_unlock();
+	usleep(20000);
+}
+static void test_ap_silent(void)
+{
+	u32 me, commands;
+	rtw_os_lock(); me = S_MACID(dev); rtw_os_unlock();
+	lost = 0;
+	for (int i = 0; i < 20; i++) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+	OK(!lost);
+	firmware_missed(me + 1, RTW89_BCN_FLTR_BEACON_LOSS); OK(!lost);	/* somebody else's */
+	firmware_missed(me, RTW89_BCN_FLTR_NOTIFY); OK(!lost);
+	commands = n.h2c;
+	firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); OK(lost == 1); OK(n.h2c > commands);
+	firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); OK(lost == 2);
+	printf("  an access point without power: the firmware's report passed on %u of 2 times\n", lost);
+}
+
+/* a block ack session is asked for with frames on their way: not before they are out, else the access point drops them */
+static u32 requests(u32 from) { u32 k = 0; for (; from != nsent; from++) k += sent[from % 2048].d[0] == 0xd0 && sent[from % 2048].d[24] == 3 && !sent[from % 2048].d[25]; return k; }
+static void test_session(void)
+{
+	u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u32 from = nsent, early;
+	hold = true;
+	rtw_os_lock(); S.sta->deflink.ht_cap.ht_supported = true;	/* (it was joined without, so the driver doesn't ask any more) */
+	clear_bit(RTW89_TXQ_F_BLOCK_BA, &((struct rtw89_txq *)S.sta->txq[0]->drv_priv)->flags); rtw_os_unlock();
+	for (int i = 0; i < 20; i++) rtw_sta_tx(eth, 60);
+	for (int i = 0; i < 20000 && !S.tx_ba[0].late && !requests(from); i++) usleep(100);
+	early = requests(from);
+	OK(!early && S.tx_ba[0].state == BA_NONE && S.tx_ba[0].late);
+	rtw_os_lock(); hold = false; card_release(); rtw_os_delay_us(6000000); rtw_os_unlock();
+	for (int i = 0; i < 20000 && !requests(from); i++) { if (i % 20 == 0) rtw_sta_tx(eth, 60); usleep(100); }
+	OK(requests(from) == early + 1);
+	printf("  a block ack session: %u requests with frames on their way, %u after them\n", early, requests(from) - early);
+}
+
 static void finish_scan(void)
 {
 	for (int p = 0; p < 2; p++) {
@@ -816,7 +872,7 @@ int main(void)
 	host_fw_dir = getenv("RTW89_FW");
 	if (!host_fw_dir)
 		return 0;
-	make_efuse();
+	make_efuse(); host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread_main, NULL);
 	if (getenv("RTW89_TRACE")) {
@@ -840,16 +896,16 @@ int main(void)
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
 			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
-			test_transmit(); test_scan_joined(); test_receive(); test_rekey();
+			test_transmit(); test_scan_joined(); test_receive(); test_rekey(); test_ap_silent(); test_session();
 			/* and out of the middle of it all */
 			hold = true;
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
 		}
-		rtw_sta_stop();
+		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
 		hold = false;
 	}
-	rtw_sta_remove(); gone(__LINE__);
+	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 	exit(bad || faults);
 }

@@ -488,6 +488,7 @@ void IwlGen1Backend::transStop()
 	stopMaster();
 	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	swReset();
+	anaPCIQuiet(pci);
 	alive = false;
 	dataQueueOn = false;
 	IOSimpleLockLock(txLock);

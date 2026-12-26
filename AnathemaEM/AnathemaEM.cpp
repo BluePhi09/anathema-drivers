@@ -88,8 +88,9 @@ static const DevId kDevices[] = {
     {E1000_DEV_ID_I350_COPPER, "I350"},
     {E1000_DEV_ID_82576, "82576"}, {E1000_DEV_ID_82576_QUAD_COPPER, "82576 (quad copper)"},
     {E1000_DEV_ID_82576_QUAD_CU_ET2, "82576 (quad copper ET2)"}, {E1000_DEV_ID_82576_NS, "82576NS"},
-    /* em_82540, em_82574 */
+    /* em_82540, em_82545, em_82574 */
     {E1000_DEV_ID_82540EM, "82540EM"},
+    {E1000_DEV_ID_82545EM_COPPER, "82545EM"},
     {E1000_DEV_ID_82574L, "82574L"}, {E1000_DEV_ID_82574LA, "82574LA"},
     /* em_pchlan (Ibex Peak), em_pch2lan (Cougar/Panther Point) */
     {E1000_DEV_ID_PCH_M_HV_LM, "82577LM"}, {E1000_DEV_ID_PCH_M_HV_LC, "82577LC"},
@@ -1219,7 +1220,7 @@ bool AnathemaEM::start(IOService *provider) {
     else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     if (hw->mac_type == em_pchlan) hw->revision_id = dev & 0x0f;
     switch (hw->mac_type) {
-    case em_82540: case em_82574: case em_82576: case em_i350: case em_i210:
+    case em_82540: case em_82545: case em_82574: case em_82576: case em_i350: case em_i210:
     case em_pchlan: case em_pch2lan: case em_pch_lpt: case em_pch_spt: case em_pch_cnp:
     case em_pch_tgp: case em_pch_adp: case em_pch_mtp: case em_pch_ptp:
         break;

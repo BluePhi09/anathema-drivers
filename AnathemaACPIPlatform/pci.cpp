@@ -1,6 +1,7 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
+#include "rootread.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -375,9 +376,20 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
 }
 
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
+
+static AnRootKnown gKnown;
+
+static uint32_t rootRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width) {
+    return anRootRead(gKnown, bus, dev, fn, reg, width, anacpiConfigRead, [=](unsigned behind) {
+        static volatile uint32_t said;
+        if (!__sync_fetch_and_or(&said, 1))
+            kprintf("AnathemaPCIRoot: QEMU's port %02x:%02x.%x says it has no card, but one answers on bus %02x: such ports are "
+                    "reported with their card (said once)\n", bus, dev, fn, behind);
+    });
+}
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfc), 32); }
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfe), 16); }
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return rootRead(ADDR(s, o), 8); }
 void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
 void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
 void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }

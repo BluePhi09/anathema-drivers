@@ -12,7 +12,14 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <net/if.h>
+#include <linux/if_packet.h>
+#include <linux/if_ether.h>
+// linux/virtio_net.h is not C++
+struct virtio_net_hdr { uint8_t flags, gso_type; uint16_t hdr_len, gso_size, csum_start, csum_offset; };
+enum { VIRTIO_NET_HDR_F_NEEDS_CSUM = 1, VIRTIO_NET_HDR_GSO_TCPV4 = 1, VIRTIO_NET_HDR_GSO_TCPV6 = 4 };
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -25,7 +32,10 @@ struct Chip {
 	uint32_t rst; uint32_t rstMask;      // the write that resets it
 	uint32_t pause; uint32_t pauseMask;  // reads as "the other side told us to wait"
 	bool keeps;                          // must be able to transfer until its reset is done: bus mastering on from start() to stop() or shutdown
+	bool rstWhole;                       // the reset is a command: the whole value counts, not a bit
+	bool offloads;                       // the scenarios offload and jumbo
 };
+enum : uint32_t { BAR1 = 1u << 24 };     // a register in another window than the first
 static const Chip chips[] = {
 	{"e1000", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
 	{"i219", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, true},
@@ -38,6 +48,7 @@ static const Chip chips[] = {
 	{"alc", 0x1969, {{0x1580, 0x1544}, {0x1550, 0x1540}, {0x1568, 0x1540}}, 0x15f2, 2, 0x1400, 1, 0, 0},
 	{"re", 0x10ec, {{0x20, 0x24}, {0xe4, 0xe8}}, 0x38, 1, 0x37, 0x10, 0, 0},
 	{"rge", 0x10ec, {{0x20, 0x24}, {0xe4, 0xe8}}, 0x90, 2, 0x37, 0x10, 0, 0},
+	{"vmx", 0x15ad, {{BAR1 | 0x10, BAR1 | 0x18}}, 0x600, 4, BAR1 | 0x20, 0xcafe0002, 0, 0, false, true, true},
 };
 static const Chip *chip;
 static int qs = -1, qmp = -1, net = -1, bad, checks;
@@ -71,27 +82,39 @@ static uint32_t ccfg(unsigned off, int size) { qt("outl 0xcf8 0x%x", 0x80002000u
 static void ccfgw(unsigned off, uint32_t v, int size) { qt("outl 0xcf8 0x%x", 0x80002000u | (off & 0xfc)); qt("out%c 0x%x 0x%x", rw[size], 0xcfc + (off & 3), v); }
 static bool master() { return ccfg(4, 2) & 4; }
 static bool ours(uint64_t pa) { auto i = live.upper_bound(pa); return i != live.begin() && pa < std::prev(i)->first + std::prev(i)->second; }
+static std::map<uint32_t, uint32_t> noted;   // what the driver last wrote to the registers that hold addresses
 static void rule(const char *when, bool noneIsFine = false) {   // the one rule: may transfer only with our own addresses in
 	if (chip->keeps) return;
 	for (auto &r : chip->ring) if (r.lo) {
-		uint64_t a = mrd(barPA + r.lo, 4) | mrd(barPA + r.hi, 4) << 32;
+		auto at = [](uint32_t x) { return barAt[regs + (x >> 24)] + (x & 0xffffff); };
+		uint64_t a = chip->rstWhole ? noted[r.lo] | (uint64_t)noted[r.hi] << 32 : mrd(at(r.lo), 4) | mrd(at(r.hi), 4) << 32;   // vmxnet3's can only be written
 		if (noneIsFine && !a) continue;      // fresh from its reset: receiver and transmitter off, no address in
 		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
 	}
 }
+static std::map<uint32_t, unsigned> told;         // writes per register of the first window
+static std::function<void()> atBell;   // a look at the ring before the chip gets it
+static unsigned touched;      // accesses of the driver to its card
+static const char *bootArg;   // what anx_off= says at this start
+int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
 static void noteCfg(unsigned off, uint32_t v, int size) {
+	touched++;
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
+	touched++;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
+	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
+	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
 	if (b == regs) {
-		if (off == chip->rst && (v & chip->rstMask)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
-		if (off == chip->bell) { bells++; if (bellStuck || pausedNow) return; }
+		told[off]++;
+		if (off == chip->bell) { bells++; if (atBell) atBell(); noted[off] = (uint32_t)v; if (bellStuck || pausedNow) return; }
 	}
 	mwr(barAt[b] + off, v, size);
 }
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
+	touched++;
 	uint64_t v = mrd(barAt[b] + off, size);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
@@ -130,10 +153,21 @@ void IOFree(void *p, size_t) { free(p); }
 #if !__GLIBC_PREREQ(2, 38)
 size_t strlcpy(char *d, const char *s, size_t n) { return snprintf(d, n, "%s", s); }
 #endif
-struct fake_mbuf { std::vector<uint8_t> d; };
+struct fake_mbuf { std::vector<uint8_t> d; fake_mbuf *next = NULL; size_t max = 0; uint32_t tso = 0, mss = 0, demand = 0, good = 0; };
 size_t mbuf_pkthdr_len(mbuf_t m) { return m->d.size(); }
 int mbuf_copydata(mbuf_t m, size_t o, size_t n, void *out) { if (o + n > m->d.size()) return 1; memcpy(out, &m->d[o], n); return 0; }
 int mbuf_copyback(mbuf_t m, size_t o, size_t n, const void *in, int) { if (o + n > m->d.size()) m->d.resize(o + n); memcpy(&m->d[o], in, n); return 0; }
+int mbuf_allocpacket(int, size_t n, unsigned *, mbuf_t *m) { fake_mbuf **p = m; do { *p = new fake_mbuf; (*p)->max = 4096; (*p)->d.resize(4096); p = &(*p)->next; n -= n < 4096 ? n : 4096; } while (n); return 0; }
+mbuf_t mbuf_next(mbuf_t m) { return m->next; }
+void *mbuf_data(mbuf_t m) { return &m->d[0]; }
+size_t mbuf_maxlen(mbuf_t m) { return m->max; }
+void mbuf_setlen(mbuf_t m, size_t n) { m->d.resize(n); }
+void mbuf_pkthdr_setlen(mbuf_t m, size_t n) { size_t have = 0; for (mbuf_t x = m; x; x = x->next) have += x->d.size(); if (have != n) { printf("FAIL  a chain of %zu bytes says it has %zu\n", have, n); _exit(4); } }
+int mbuf_get_tso_requested(mbuf_t m, mbuf_tso_request_flags_t *r, u_int32_t *mss) { *r = m->tso; *mss = m->mss; return 0; }
+uint32_t fakeDemand(mbuf_t m) { return m->demand; }
+void fakeResult(mbuf_t m, uint32_t good) { m->good = good; }
+static int forwards;
+int sysctlbyname(const char *name, void *out, size_t *, void *, size_t) { *(int *)out = !strcmp(name, "net.inet.ip.forwarding") && forwards; return 0; }
 }
 static const uint8_t POISON = 0xa7;
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::make(uint64_t n, uint64_t align) {
@@ -163,17 +197,20 @@ void IOFilterInterruptEventSource::enable() { enabled = true; }
 void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi) return; uint32_t c = ccfg(4, 2); if (trace) fprintf(trace, "== macOS registers the interrupt\n"); if (!(c & 4)) rule("by macOS, for the interrupt", true); ccfgw(4, c | 0x404, 2); busOn = true; }
 
 static IOPCIDevice *nub; static IOEthernetController *drv; static IONetworkInterface *nif;
-static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up;
+static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up; static std::vector<uint32_t> upGood;
 mbuf_t IOEthernetController::allocatePacket(UInt32 n) { auto *m = new fake_mbuf; m->d.resize(n); return m; }
 void IOEthernetController::freePacket(mbuf_t m, IOOptionBits) { delete m; }
 bool IOEthernetController::attachInterface(IONetworkInterface **i, bool) { auto *n = new IOEthernetInterface; if (!configureInterface(n)) return false; *i = nif = n; return true; }
-UInt32 IONetworkInterface::inputPacket(mbuf_t m, UInt32 n, IOOptionBits, void *) { if (n) m->d.resize(n); up.push_back(m->d); delete m; return 1; }
+UInt32 IONetworkInterface::inputPacket(mbuf_t m, UInt32 n, IOOptionBits, void *) { if (n) m->d.resize(n); upGood.push_back(m->good); up.emplace_back(); while (m) { mbuf_t x = m->next; up.back().insert(up.back().end(), m->d.begin(), m->d.end()); delete m; m = x; } return 1; }
 UInt32 IOOutputQueue::flush() { unsigned n = waiting.size(); for (auto m : waiting) delete m; waiting.clear(); return n; }
 bool IOOutputQueue::service(IOOptionBits) { stalled = false; serviceAsked = true; return true; }
 UInt32 IOBasicOutputQueue::getSize() const { return waiting.size(); }
 static void drain() { serviceAsked = false; auto *q = drv->fq; while (q && q->running && !q->stalled && !waiting.empty()) { UInt32 r = drv->outputPacket(waiting.front(), NULL); if (r == kIOReturnOutputStall) { q->stalled = true; break; } waiting.pop_front(); } }
 
-static void pump() { uint8_t b[20000]; ssize_t n; while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > 0) wire.emplace_back(b, b + n); }
+static bool tap;                                  // on a tap device: each frame has a virtio_net_hdr in front, saying what is left to do or already checked
+static std::vector<virtio_net_hdr> wireHdr;
+static void pump() { static uint8_t b[70000]; ssize_t n; const size_t h = tap ? sizeof(virtio_net_hdr) : 0;
+	while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > (ssize_t)h) { wire.emplace_back(b + h, b + n); if (tap) { wireHdr.emplace_back(); memcpy(&wireHdr.back(), b, h); } } }
 static bool irqUp() {
 	if (irqMsi) { volatile uint32_t *p = (volatile uint32_t *)(ram + msiPage); if (!*p) return false; *p = 0; return true; }
 	uint32_t c = ccfg(4, 4); return (c & (1u << 19)) && !(c & 0x400);
@@ -198,7 +235,11 @@ static void queueFrame(uint32_t n) { auto *m = new fake_mbuf; m->d = frame(true,
 static unsigned countGood(std::vector<std::vector<uint8_t>> &v, bool out, uint32_t from, uint32_t to) { unsigned k = 0; for (uint32_t n = from; n < to; n++) { auto f = frame(out, n); for (auto &g : v) if (g.size() >= f.size() && !memcmp(&g[0], &f[0], f.size())) { k++; break; } } return k; }
 static bool linkWait(unsigned ms) { for (unsigned i = 0; i < ms; i += 50) { if (drv->link & kIONetworkLinkActive) return true; go(50); } return drv->link & kIONetworkLinkActive; }
 static struct sockaddr_un peerAddr;
-static void inject(uint32_t n) { auto f = frame(false, n); sendto(net, &f[0], f.size(), MSG_DONTWAIT, (sockaddr *)&peerAddr, sizeof(peerAddr)); }
+static void toCard(const std::vector<uint8_t> &f, virtio_net_hdr h = {}) {
+	if (!tap) { if (sendto(net, &f[0], f.size(), MSG_DONTWAIT, (sockaddr *)&peerAddr, sizeof(peerAddr)) < 0 && f.size() > 2000) perror("sendto"); return; }
+	std::vector<uint8_t> b(sizeof(h)); memcpy(&b[0], &h, sizeof(h)); b.insert(b.end(), f.begin(), f.end()); if (write(net, &b[0], b.size()) < 0) perror("write to the tap");
+}
+static void inject(uint32_t n) { toCard(frame(false, n)); }
 static void traffic(const char *what, unsigned n = 60) {
 	if (!linkWait(12000)) { check(false, "%s: no link", what); return; }
 	go(1200); wire.clear(); up.clear(); uint32_t a = serial; serial += n;
@@ -206,6 +247,48 @@ static void traffic(const char *what, unsigned n = 60) {
 	for (int i = 0; i < 40 && (countGood(wire, true, a, serial) < n || countGood(up, false, a, serial) < n); i++) { go(50); usleep(2000); }
 	unsigned o = countGood(wire, true, a, serial), in = countGood(up, false, a, serial);
 	check(o == n && in == n, "%s: %u of %u frames sent, %u of %u received", what, o, n, in, n);
+}
+// ---- segmentation and checksums: TCP and UDP frames as macOS hands them over, and what must come out on the wire
+static uint32_t sum16(const uint8_t *p, size_t n, uint32_t s) { for (size_t i = 0; i < n; i++) s += i & 1 ? p[i] : p[i] << 8; while (s >> 16) s = (s & 0xffff) + (s >> 16); return s; }
+struct L4 { bool v6, udp; unsigned vlan, opts, ext; size_t l3() const { return 14 + vlan; } size_t l4() const { return l3() + (v6 ? 40 : 20) + ext; } size_t data() const { return l4() + (udp ? 8 : 20 + opts); } };
+static uint32_t pseudo(const L4 &k, const uint8_t *f, size_t n) { const uint8_t *ip = f + k.l3(); return sum16(ip + (k.v6 ? 8 : 12), k.v6 ? 32 : 8, (k.udp ? 17 : 6) + (uint32_t)(n - k.l4())); }
+static std::vector<uint8_t> packet(const L4 &k, size_t payload, bool out, bool whole) {   // whole: with its checksum; else with the pseudo header's sum
+	std::vector<uint8_t> f(k.data() + payload); size_t n = f.size(); for (size_t i = k.data(); i < n; i++) f[i] = (uint8_t)(i * 31 + (i >> 8) * 5 + 1);
+	static const uint8_t peer[6] = {2, 0, 0, 0, 0, 9}; memcpy(&f[0], out ? peer : mac, 6); memcpy(&f[6], out ? mac : peer, 6);
+	uint8_t *t = &f[12]; if (k.vlan) { t[0] = 0x81; t[1] = 0; t[2] = 0; t[3] = 5; t += 4; } t[0] = k.v6 ? 0x86 : 8; t[1] = k.v6 ? 0xdd : 0;
+	uint8_t *ip = &f[k.l3()], *l4 = &f[k.l4()]; uint8_t proto = k.udp ? 17 : 6; size_t len = n - k.l3();
+	if (k.v6) { ip[0] = 0x60; ip[4] = (len - 40) >> 8; ip[5] = len - 40; ip[6] = k.ext ? 60 : proto; ip[7] = 64; if (k.ext) { ip[40] = proto; ip[41] = k.ext / 8 - 1; ip[42] = 1; ip[43] = k.ext - 4; } ip[8] = ip[24] = 0xfd; ip[23] = 1; ip[39] = 2; }
+	else { ip[0] = 0x45; ip[2] = len >> 8; ip[3] = len; ip[5] = 7; ip[8] = 64; ip[9] = proto; ip[12] = ip[16] = 10; ip[15] = 1; ip[19] = 2; uint32_t c = ~sum16(ip, 20, 0); ip[10] = c >> 8; ip[11] = c; }
+	l4[0] = 0x12; l4[1] = 0x34; l4[2] = 0x56; l4[3] = 0x78; uint8_t *c;
+	if (k.udp) { l4[4] = (n - k.l4()) >> 8; l4[5] = n - k.l4(); c = l4 + 6; } else { l4[7] = 100; l4[12] = (20 + k.opts) / 4 << 4; l4[13] = 0x18; l4[14] = 0xff; memset(l4 + 20, 1, k.opts); c = l4 + 16; }
+	uint32_t s = pseudo(k, &f[0], n); if (whole) s = (uint16_t)~sum16(l4, n - k.l4(), s); c[0] = s >> 8; c[1] = s; return f;
+}
+static bool goodSums(const L4 &k, const std::vector<uint8_t> &f, size_t n) {
+	const uint8_t *ip = &f[k.l3()]; return (k.v6 || sum16(ip, 20, 0) == 0xffff) && sum16(&f[k.l4()], n - k.l4(), pseudo(k, &f[0], n)) == 0xffff;
+}
+// vmxnet3 is told where the headers end and gets the pseudo header's sum, without the length if it is to cut the frame. QEMU
+// makes that sum again and wouldn't notice a wrong one, and writes the finished sum into the driver's buffer: so look first at what the driver wrote (layout: FreeBSD's if_vmxreg.h).
+static void lookAtDescriptor(const char *what, const L4 &k, const std::vector<uint8_t> &f, uint32_t first, bool cut, uint32_t mss) {
+	auto at64 = [](uint64_t pa) { uint64_t v; memcpy(&v, ram + pa, 8); return v; };
+	uint64_t ds = noted[BAR1 | 0x10], ring = at64(at64(ds + 40) + 16); const uint8_t *d = ram + ring + first * 16; uint32_t w2, w3; memcpy(&w2, d + 8, 4); memcpy(&w3, d + 12, 4);
+	const uint8_t *b = ram + at64(ring + first * 16); size_t field = k.l4() + (k.udp ? 6 : 16); uint32_t sum = b[field] << 8 | b[field + 1], want = pseudo(k, &f[0], cut ? k.l4() : f.size());
+	uint32_t hlen = w3 & 0x3ff, mode = w3 >> 10 & 3, pos = w2 >> 18; check(sum == want && mode == (cut ? 3 : 2) && hlen == (cut ? k.data() : k.l4()) && pos == (cut ? mss : field), "%s, %zu bytes: sum %04x of %04x, mode %u, headers %u, %u", what, f.size(), sum, want, mode, hlen, pos);
+}
+static void sendOffloaded(const char *what, const L4 &k, size_t payload, uint32_t mss) {
+	auto f = packet(k, payload, true, false); wire.clear(); auto *m = new fake_mbuf; m->d = f; m->demand = k.v6 ? (k.udp ? 0x40 : 0x20) : (k.udp ? 4 : 2);
+	if (mss) { m->tso = k.v6 ? MBUF_TSO_IPV6 : MBUF_TSO_IPV4; m->mss = mss; }
+	atBell = [&] { lookAtDescriptor(what, k, f, noted[0x600], payload > mss && mss, mss); }; waiting.push_back(m); drain(); atBell = nullptr; size_t got = 0; unsigned parts = 0, wrong = 0;
+	for (int i = 0; i < 40 && got < payload; i++) { go(5); usleep(1000); got = 0; for (auto &g : wire) if (g.size() > k.data() && g[k.l4()] == 0x12) got += (g[k.l3() + (k.v6 ? 4 : 2)] << 8 | g[k.l3() + (k.v6 ? 5 : 3)]) + (k.v6 ? 40 : 0) + k.l3() - k.data(); }
+	size_t at = 0; for (auto &g : wire) { if (g.size() <= k.data() || g[k.l4()] != 0x12) continue; const uint8_t *ip = &g[k.l3()]; size_t n = k.l3() + (k.v6 ? 40 + (ip[4] << 8 | ip[5]) : (ip[2] << 8 | ip[3])), d = n - k.data(); parts++;
+		uint32_t seq = k.udp ? 100 : g[k.l4() + 4] << 24 | g[k.l4() + 5] << 16 | g[k.l4() + 6] << 8 | g[k.l4() + 7];
+		if (n > g.size() || !goodSums(k, g, n) || seq != 100 + at || at + d > payload || memcmp(&g[k.data()], &f[k.data() + at], d) || (mss && d > mss)) wrong++; at += d; }
+	unsigned need = mss ? (payload + mss - 1) / mss : 1;
+	check(got == payload && parts == need && !wrong, "%s, %zu bytes: %zu bytes in %u of %u packets, %u wrong", what, payload, got, parts, need, wrong);
+}
+static void receive(const char *what, const std::vector<uint8_t> &f, uint32_t good, virtio_net_hdr h = {}) {
+	up.clear(); upGood.clear(); toCard(f, h); if (!h.flags) good = 0; /* QEMU looks at them only where the other side says so */ for (int i = 0; i < 40 && up.empty(); i++) { go(5); usleep(1000); }
+	auto g = f; if (h.csum_start && !up.empty() && up[0].size() >= f.size()) memcpy(&g[h.csum_start + h.csum_offset], &up[0][h.csum_start + h.csum_offset], 2);   // QEMU completes the sum
+	bool same = up.size() == 1 && up[0].size() >= g.size() && !memcmp(&up[0][0], &g[0], g.size()); check(same && upGood[0] == good, "%s: %zu frames, the first %zu of %zu bytes, %s, checksums found good %#x of %#x", what, up.size(), up.empty() ? 0 : up[0].size(), f.size(), same ? "whole" : "NOT WHOLE", same ? upGood[0] : 0, good);
 }
 static bool foreign(const char *what) {   // everything outside our drivers' memory is somebody else's
 	uint64_t p = 1u << 20; for (;; ) { auto i = live.lower_bound(p); uint64_t end = i == live.end() ? heap : i->first; if (end < p) end = p;
@@ -238,7 +321,10 @@ int main(int argc, char **argv) {
 	setvbuf(stdout, NULL, _IOLBF, 0); verbose = getenv("V") != NULL; netDir = argv[4];
 	auto conn = [](const char *p) { sockaddr_un a{}; a.sun_family = AF_UNIX; strlcpy(a.sun_path, p, sizeof(a.sun_path)); int s = socket(AF_UNIX, SOCK_STREAM, 0); for (int i = 0; i < 200; i++) { if (!connect(s, (sockaddr *)&a, sizeof(a))) return s; usleep(50000); } _exit(3); };
 	qs = conn(argv[2]); qmp = conn(argv[3]); line(qmp); qmpDo("\"qmp_capabilities\"");
-	net = socket(AF_UNIX, SOCK_DGRAM, 0); sockaddr_un me{}; me.sun_family = peerAddr.sun_family = AF_UNIX; snprintf(me.sun_path, sizeof(me.sun_path), "%s/us", argv[4]); snprintf(peerAddr.sun_path, sizeof(peerAddr.sun_path), "%s/qemu", argv[4]); if (bind(net, (sockaddr *)&me, sizeof(me))) return 3;
+	tap = getenv("TAP") != NULL;
+	if (tap) { net = socket(AF_PACKET, SOCK_RAW, htobe16(ETH_P_ALL)); sockaddr_ll a{}; a.sll_family = AF_PACKET; a.sll_protocol = htobe16(ETH_P_ALL); a.sll_ifindex = if_nametoindex("t0"); int one = 1;
+		if (setsockopt(net, SOL_PACKET, PACKET_VNET_HDR, &one, sizeof(one)) || setsockopt(net, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one, sizeof(one)) || bind(net, (sockaddr *)&a, sizeof(a))) { perror("FAIL  tap"); return 3; } }
+	else net = socket(AF_UNIX, SOCK_DGRAM, 0); sockaddr_un me{}; me.sun_family = peerAddr.sun_family = AF_UNIX; snprintf(me.sun_path, sizeof(me.sun_path), "%s/us", argv[4]); snprintf(peerAddr.sun_path, sizeof(peerAddr.sun_path), "%s/qemu", argv[4]); if (!tap && bind(net, (sockaddr *)&me, sizeof(me))) return 3;
 	int fd = open(argv[5], O_RDWR); ram = (uint8_t *)mmap(NULL, ramSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); memset(ram + heapBase, POISON, ramSize - heapBase);
 	struct sigaction sa{}; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sa.sa_sigaction = segv; sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sa.sa_sigaction = trap; sigaction(SIGTRAP, &sa, NULL);
 	std::vector<std::string> want; for (int i = 6; i < argc; i++) if (!strcmp(argv[i], "--trace")) trace = fopen(argv[++i], "w"); else want.push_back(argv[i]);
@@ -246,6 +332,10 @@ int main(int argc, char **argv) {
 	nub = new IOPCIDevice; setupDevice(2);
 	auto T = [&](const char *m) { if (trace) fprintf(trace, "== %s\n", m); };
 
+	if (!trace && strstr(",alc,aq,bge,ix,msk,vmx,", (std::string(",") + chip->name + ",").c_str()) && on("switched-off")) {   // anx_off: the card stays as it is
+		bootArg = chip->name; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0;
+		check(drv->probe(nub, &s) && !drv->start(nub), "anx_off=%s: start() refuses", chip->name); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", chip->name, touched);
+		drv->release(); drv = NULL; bootArg = NULL; }
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");
 	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
@@ -264,6 +354,42 @@ int main(int argc, char **argv) {
 		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
 		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
+	if (on("lost-irq")) { unsigned r = resets; uint32_t a = serial; serial += 20; wire.clear(); up.clear();   // the second look, once a second, finds what no interrupt announced
+		for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3, false); usleep(300); } go(8000, false); unsigned o = countGood(wire, true, a, serial), in = countGood(up, false, a, serial);
+		check(resets == r && o == 20 && in == 20, "no interrupt arrives: %u of 20 frames sent, %u received, %u resets", o, in, resets - r);
+		if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0; traffic("after lost interrupts"); }
+	if (on("large") && tap) {      // frames of 64 KB go down whole and come up whole
+		static const L4 t4 = {false, false, 0, 12, 0}, t6 = {true, false, 0, 12, 0}; linkWait(12000);
+		for (auto &k : {t4, t6}) for (size_t n : {3000, 20000, 65000}) {
+			auto f = packet(k, n, true, false); wire.clear(); wireHdr.clear(); auto *m = new fake_mbuf; m->d = f; m->tso = k.v6 ? MBUF_TSO_IPV6 : MBUF_TSO_IPV4; m->mss = 1400; waiting.push_back(m); drain(); go(20); usleep(3000); go(5);
+			bool one = wire.size() == 1 && wire[0].size() == f.size() && !memcmp(&wire[0][k.data()], &f[k.data()], n); auto h = one ? wireHdr[0] : virtio_net_hdr{};
+			check(one && h.gso_size == 1400 && h.gso_type == (k.v6 ? VIRTIO_NET_HDR_GSO_TCPV6 : VIRTIO_NET_HDR_GSO_TCPV4) && h.csum_start == k.l4() && h.csum_offset == 16, "%zu bytes over IPv%d sent whole: %zu frames, segments of %u, type %u, sum from %u at %u", n, k.v6 ? 6 : 4, wire.size(), h.gso_size, h.gso_type, h.csum_start, h.csum_offset);
+			h = {}; h.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM; h.gso_type = k.v6 ? VIRTIO_NET_HDR_GSO_TCPV6 : VIRTIO_NET_HDR_GSO_TCPV4; h.hdr_len = k.data(); h.gso_size = 1400; h.csum_start = k.l4(); h.csum_offset = 16;
+			receive(k.v6 ? "large TCP over IPv6" : "large TCP over IPv4", packet(k, n, false, false), k.v6 ? 0x20 : 3, h);
+			drv->setPromiscuousMode(true); up.clear(); toCard(packet(k, n, false, false), h); go(30); usleep(3000); go(10); size_t longest = 0; for (auto &u : up) longest = std::max(longest, u.size());
+			check(up.size() == (n + 1399) / 1400 && longest <= 1514, "in a bridge: %zu frames, the longest %zu", up.size(), longest); drv->setPromiscuousMode(false); go(1100); }
+		for (auto &k : {t4, t6, L4{false, true}, L4{true, true}}) { virtio_net_hdr h = {}; h.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM; h.csum_start = k.l4(); h.csum_offset = k.udp ? 6 : 16;
+			receive(k.udp ? "UDP with its sum checked" : "TCP with its sum checked", packet(k, 1000, false, false), k.udp ? (k.v6 ? 0x40 : 5) : k.v6 ? 0x20 : 3, h); }
+		traffic("after the large ones"); }
+	if (on("offload") && chip->offloads && !tap) {
+		static const L4 t4 = {}, t4o = {false, false, 0, 12, 0}, t6 = {true}, t6o = {true, false, 0, 12, 0}, u4 = {false, true}, u6 = {true, true}, v4 = {false, false, 4, 12, 0}, v6 = {true, false, 4, 12, 0}, e6 = {true, true, 0, 0, 8};
+		linkWait(12000);
+		for (size_t n : {1449, 2896, 4042, 4043, 30000, 65535 - 52}) { sendOffloaded("TCP over IPv4 to cut", t4o, n, 1448); sendOffloaded("TCP over IPv6 to cut", t6o, n - (n > 65000 ? 20 : 0), 1428); }
+		sendOffloaded("TCP over IPv4 to cut, no options", t4, 9000, 1460); sendOffloaded("less than one segment", t4o, 1000, 1448); sendOffloaded("exactly one segment", t6o, 1428, 1428);
+		for (int i = 0; i < 40; i++) sendOffloaded("once round the ring", t4o, 65000, 1448);
+		sendOffloaded("VLAN and IPv4 to cut", v4, 20000, 1448); sendOffloaded("VLAN and IPv6 to cut", v6, 20000, 1428);
+		for (size_t n : {1, 6, 7, 100, 1400}) { sendOffloaded("TCP over IPv4", t4o, n, 0); sendOffloaded("TCP over IPv6", t6, n, 0); sendOffloaded("UDP over IPv4", u4, n, 0); sendOffloaded("UDP over IPv6", u6, n, 0); sendOffloaded("VLAN, TCP over IPv4", v4, n, 0); sendOffloaded("IPv6 with an option header", e6, n, 0); }
+		struct { const char *n; L4 k; uint32_t good; } in[] = {{"TCP over IPv4", t4o, 3}, {"TCP over IPv6", t6, 0x20}, {"UDP over IPv4", u4, 5}, {"UDP over IPv6", u6, 0x40}};
+		for (auto &i : in) { auto f = packet(i.k, 1000, false, true); receive(i.n, f, i.good); f[500] ^= 1; receive((std::string(i.n) + ", damaged").c_str(), f, i.good & 1); }
+		traffic("after the offloads"); }
+	if (on("jumbo") && chip->offloads && !tap) {
+		static const L4 t4 = {false, false, 0, 12, 0}; unsigned r = resets; check(drv->setMaxPacketSize(9018) == kIOReturnSuccess && resets > r, "MTU 9000"); traffic("with MTU 9000");
+		for (size_t n : {1982, 1983, 6078, 6079, 8948}) { sendOffloaded("long TCP frame", t4, n, 0); receive("long TCP frame", packet(t4, n, false, true), 3); }
+		unsigned t1 = told[0x800], t2 = told[0xa00];   // QEMU takes a returned buffer by its generation alone, the real device wants the index too
+		for (int i = 0; i < 600; i++) receive("once round the ring", packet(t4, 8948, false, true), 3);
+		check(told[0x800] - t1 >= 600 && told[0xa00] - t2 >= 600, "the device is told of returned buffers (%u and %u times)", told[0x800] - t1, told[0xa00] - t2);
+		check(drv->setMaxPacketSize(20000) != kIOReturnSuccess, "MTU 19982 is refused"); drv->setMaxPacketSize(1518); traffic("MTU 1500 again"); }
+	if (on("forwarding") && chip->offloads) { unsigned r = resets; forwards = 1; go(3000); check(resets > r, "large receive goes off when the system forwards"); traffic("while forwarding"); r = resets; forwards = 0; go(3000); check(resets > r, "and on again"); traffic("not forwarding"); }
 	if (on("restart")) { unsigned r = resets; drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); if (chip->keeps) check(resets > r, "told to restart: the chip is reset"); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
 		for (int i = 0; i < 8; i++) inject(900000 + i); go(100, false, false); usleep(20000); foreign("after the restart");
 		if (!up1()) return 1; enable(); traffic("the next system"); }

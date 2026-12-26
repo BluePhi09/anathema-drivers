@@ -923,9 +923,6 @@ msk_txstart(struct sk_if_softc *sc_if, uint32_t prod)
 	/* Transmit */
 	sc_if->sk_cdata.sk_tx_prod = prod;
 	SK_IF_WRITE_2(sc_if, 1, SK_TXQA1_Y2_PREF_PUTIDX, prod);
-
-	/* Set a timeout in case the chip goes out to lunch. */
-	sc_if->if_timer = MSK_TX_TIMEOUT;
 }
 
 void
@@ -1014,9 +1011,6 @@ msk_txeof(struct sk_if_softc *sc_if, unsigned int prod)
 		sc_if->sk_cdata.sk_tx_busy[cons] = 0;
 		SK_INC(cons, MSK_TX_RING_CNT);
 	}
-	if (cons == sc_if->sk_cdata.sk_tx_prod)
-		sc_if->if_timer = 0;
-
 	sc_if->sk_cdata.sk_tx_cons = cons;
 
 	if (sc_if->sk_txdone)
@@ -1345,6 +1339,9 @@ msk_init(struct sk_if_softc *sc_if)
 	    (uint32_t)MSK_TX_RING_ADDR(sc_if, 0));
 	SK_IF_WRITE_4(sc_if, 1, SK_TXQA1_Y2_PREF_ADDRHI,
 	    (u_int64_t)MSK_TX_RING_ADDR(sc_if, 0) >> 32);
+	/* Both rings' and the status list's (mskc_reset) addresses are ours; the units fetch once they have a put index. */
+	if (sc_if->sk_busmaster)
+		sc_if->sk_busmaster(sc_if->sk_ctx, 1);
 	SK_IF_WRITE_4(sc_if, 1, SK_TXQA1_Y2_PREF_CSR, 0x00000008);
 	SK_IF_READ_4(sc_if, 1, SK_TXQA1_Y2_PREF_CSR);
 
@@ -1375,7 +1372,6 @@ msk_stop(struct sk_if_softc *sc_if, int softonly)
 	struct sk_softc		*sc = sc_if->sk_softc;
 
 	sc_if->if_flags &= ~IFF_RUNNING;
-	sc_if->if_timer = 0;
 
 	/* Stop transfer of Tx descriptors */
 
@@ -1405,6 +1401,8 @@ msk_stop(struct sk_if_softc *sc_if, int softonly)
 			sc->sk_intrmask &= ~SK_Y2_INTRS2;
 		CSR_WRITE_4(sc, SK_IMR, sc->sk_intrmask);
 	}
+	if (sc_if->sk_busmaster)
+		sc_if->sk_busmaster(sc_if->sk_ctx, 0);
 
 	/* Free RX and TX mbufs still in the queues. */
 	memset(sc_if->sk_cdata.sk_rx_busy, 0, sizeof(sc_if->sk_cdata.sk_rx_busy));
