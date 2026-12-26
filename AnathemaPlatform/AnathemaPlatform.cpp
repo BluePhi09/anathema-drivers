@@ -467,6 +467,9 @@ SInt32 AnathemaBattery::charges[kSlots], AnathemaBattery::slots;
 
 // ---------------------------------------------------------------- lid
 
+// To the panel's AnathemaBacklight: the lid closed (argument not null) or opened.
+enum { kAnathemaMessageLid = iokit_vendor_specific_msg(0x1d) };
+
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
     enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
@@ -504,6 +507,15 @@ class AnathemaLid : public AnathemaPolled {
         OSSafeReleaseNULL(hold);
         OSSafeReleaseNULL(request);
         OSSafeReleaseNULL(wrangler);
+        panel(what == kLidDark);
+    }
+    // On the firmware's screen "display off" stops nothing: the panel goes on showing the last picture.
+    void panel(bool dark) {
+        OSDictionary *match = serviceMatching("AnathemaBacklight");
+        IOService *b = match ? copyMatchingService(match) : nullptr;
+        if (b) messageClient(kAnathemaMessageLid, b, (void *)(uintptr_t)dark);
+        OSSafeReleaseNULL(b);
+        OSSafeReleaseNULL(match);
     }
     static bool lit() {
         bool on = false;
@@ -740,6 +752,15 @@ public:
         return true;
     }
     bool setDisplay(IODisplay *d) override { display = d; return true; }
+    // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override {
+        if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
+        if (display) return kIOReturnSuccess;
+        power = argument ? kIODisplayPowerStateOff : kIODisplayPowerStateOn;
+        apply();
+        IOLog("AnathemaBacklight: panel %s with the lid\n", argument ? "off" : "on");
+        return kIOReturnSuccess;
+    }
     bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 v) override {
         if (name == powerKey) { power = v; apply(); return true; }
         if (name != brightnessKey) return false;
