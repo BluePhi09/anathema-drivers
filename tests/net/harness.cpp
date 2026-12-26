@@ -95,7 +95,7 @@ static void rule(const char *when, bool noneIsFine = false) {   // the one rule:
 }
 static std::map<uint32_t, unsigned> told;         // writes per register of the first window
 static std::function<void()> atBell;   // a look at the ring before the chip gets it
-static unsigned touched;
+static unsigned touched, regHits;
 // faults (faults.h): what the card answers instead of the truth, and what our driver spends on it
 enum Fault { kFine, kOnes, kFrozen, kStale, kRandom, kSome };   // frozen takes no writes either, stale does; some: one read in 50 is nonsense
 static Fault fault; static unsigned faultAt; static void faultNow();
@@ -116,7 +116,7 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 }
 #include "nvm.h"
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
-	access(); if (fault != kFine && fault != kStale && fault != kSome) return;
+	access(); regHits++; if (fault != kFine && fault != kStale && fault != kSome) return;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
@@ -128,7 +128,7 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	mwr(barAt[b] + off, v, size);
 }
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
-	access();
+	access(); regHits++;
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
 	if (nvmBadOf100 && nvmReg(b, off) && rnd() % 100 < nvmBadOf100) return rnd() & (size == 4 ? ~0u : size == 2 ? 0xffffu : 0xffu);
 	if (nvmAt && nvmReg(b, off) && !--nvmAt) return size == 4 ? nvmOdd : off & 2 ? nvmOdd >> 16 : nvmOdd & 0xffff;
@@ -140,7 +140,7 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
 static bool port(mcontext_t &m) {         // inl and outl trap too: the chip's I/O ports, at the same faults as its registers
 	uint8_t *p = (uint8_t *)m.gregs[REG_RIP]; uint32_t at = (uint16_t)m.gregs[REG_RDX]; if ((*p != 0xed && *p != 0xef) || at < 0xc000 || at >= 0xc600) return false;
-	access(); if (*p == 0xef) { if (fault == kFine || fault == kStale || fault == kSome) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
+	access(); regHits++; if (*p == 0xef) { if (fault == kFine || fault == kStale || fault == kSome) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
 	else m.gregs[REG_RAX] = mangle(0xf0000000u | at, (uint32_t)qt("inl 0x%x", at), 4);
 	m.gregs[REG_RIP]++; return true;
 }
