@@ -246,7 +246,7 @@ static void odd_memory(void)
 {
 	int k; bool all;
 	begin("no memory in use");
-	for (k = 1; k < 60; k++) { lines = host_logs; no_memory = k; traffic(20); scan(); look(2); on_again(); if (!rtw_sta_start(NULL)) { seen(); if (odd_join()) { traffic(20); look(2); } } well(); }
+	for (k = 1; k < 60; k++) { lines = host_logs; no_memory = k; traffic(20); scan(); look(2); on_again(); if (!rtw_sta_start(NULL)) { seen(); if (odd_join()) { traffic(20); look(2); } } well(); if (k % 10 == 0) { on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well(); } }
 	begin("no blocks in use");
 	for (k = 1; k < 12; k++) { lines = host_logs; host_dma_fail = k; for (int i = 0; i < 40; i++) traffic(50); scan(); on_again(); if (!rtw_sta_start(NULL)) { seen(); odd_join(); traffic(50); } well();
 		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well(); if (getenv("DBG")) printf("k %d bad %d\n", k, bad); }
@@ -263,10 +263,20 @@ static void odd_memory(void)
 	lines = host_logs; OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
 }
 
+/* no memory for one piece of a scan: the 8822C hands its firmware a list of packets, and every one of them comes back */
+static void odd_short(void)
+{
+	begin("no memory for a scan");
+	for (int k = 1; k < 16; k++) {
+		lines = host_logs; no_memory = k; scan(); no_memory = 0;
+		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
+	}
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*run)(void); } parts[] = { { "messages", odd_messages }, { "frames", odd_frames }, { "indexes", odd_indexes },
-		{ "registers", odd_registers }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "memory", odd_memory } };
+		{ "registers", odd_registers }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
 	const char *want = getenv("CHIP"), *only = getenv("ODD"); unsigned long t;
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }

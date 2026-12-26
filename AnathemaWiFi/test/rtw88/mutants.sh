@@ -49,5 +49,7 @@ ODDLY=frames try src/rtw88/rtw88_card.c 'every complaint is written down' 'if (s
 ODDLY=slow try src/rtw88/linux/efuse.c 'every byte of the fuses may take its time' '|| --left == 0' ''
 ODDLY=lost try src/rtw88/linux/pci.c 'after a lost frame every frame is a mismatch' '(total_pkt_size + 1) % RX_TAG_MAX' '(rtwpci->rx_tag + 1) % RX_TAG_MAX'
 ODDLY=scan CHIP_=8822c try src/rtw88/linux/mac80211.c 'a scan of a card given up is never over' 'clear_bit(RTW_FLAG_SCANNING, rtwdev->flags);' ''
+ODDLY=short CHIP_=8822c try src/rtw88/linux/fw.c 'no memory for a copy of the scan packet leaves the packet' 'kfree_skb(skb);			/* ANX: after a failure too */' 'if (!ret) kfree_skb(skb);'
+ODDLY=short CHIP_=8822c try src/rtw88/linux/fw.c 'no memory for the page of scan packets leaves them all' 'goto out;		/* ANX: the list is ours to free */' 'return ret;'
 wait; ok=$(ls "$r" | grep -c 'ok$')
 echo "rtw88 mutants: $ok of $n caught"; [ "$ok" = "$n" ]
