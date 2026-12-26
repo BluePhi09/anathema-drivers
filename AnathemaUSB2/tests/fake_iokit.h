@@ -33,6 +33,7 @@ static const task_t kernel_task = 1;
 
 // ---- what the test sets and reads
 static std::atomic<int> gNoMemory, gHighMemory, gAllocs, gLive;
+static std::atomic<uint64_t> gLargest{~0ULL};     // the largest piece in a row that is left
 static std::vector<std::string> gLog;
 static std::mutex gLogLock;
 static thread_local int tLocks;          // locks this thread holds: an allocation may wait, so none is allowed then
@@ -74,7 +75,7 @@ public:
 		assert(tLocks == 0 && "allocation with a lock held");
 		static std::atomic<uint64_t> next{1 << 20};
 		gAllocs++;
-		if (gNoMemory) return false;
+		if (gNoMemory || n > gLargest) return false;
 		assert(posix_memalign((void **)&bytes, PAGE_SIZE, n) == 0); memset(bytes, 0xa5, n);
 		cap = len = n; pa = gHighMemory ? (5ULL << 32) : next.fetch_add(n) % (3ULL << 30); return true;
 	}

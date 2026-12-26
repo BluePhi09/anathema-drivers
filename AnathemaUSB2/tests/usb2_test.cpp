@@ -44,7 +44,7 @@ static void none()
 	}
 	assert(!IOBufferMemoryDescriptorLow::inTaskWithPhysicalMask(1, 0, 4096, 0xFFFFFFFF) && !AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptionsLo(1, 0, 4096, 1, 0, NULL));
 	Cmd low(1 << 30, 70000, 32); assert(lowPrepare(&low, 0, 0, true, true) == 0 && !low.copy); lowComplete(&low, true, true);       // memory below the line needs no copy
-	assert(gLog.size() == 1 && lines("no 131072 bytes in a row below 4 GB") == 1);
+	assert(gLog.size() == 2 && lines("transfer refused at copy") == 1 && lines("no 131072 bytes in a row below 4 GB") == 1);
 	for (auto s : switching) assert(!s);
 	gNoMemory = 0; Cmd c(HIGH, 70000, 64); assert(lowPrepare(&c, 0, 0, true, true) == 0 && c.low() && c.copy); lowComplete(&c, true, true);
 }
@@ -53,6 +53,21 @@ static void keptHelps()          // memory that runs out later: what was kept st
 	drop(); assert(usb2_start(NULL, NULL) == KERN_SUCCESS); gNoMemory = 1;
 	for (int i = 0; i < 100; i++) { Cmd c(HIGH, 1 << 20, 64); assert(lowPrepare(&c, 0, 0, true, true) == 0 && c.low()); lowComplete(&c, true, true); }
 	gNoMemory = 0;
+}
+static void bigPieces()          // a camera's raw 720p pictures, three on their way at once, when the memory is in small pieces
+{
+	const uint64_t picture = 2150400;
+	drop(); assert(usb2_start(NULL, NULL) == KERN_SUCCESS);
+	IOBufferMemoryDescriptor *list = IOBufferMemoryDescriptorLow::inTaskWithPhysicalMask(1, 0, 4096, 0xFFFFFFFF); assert(list); list->release();   // Apple's driver starts
+	gLargest = 1 << 20;
+	for (int i = 0; i < 50; i++) {
+		Cmd a(HIGH, picture, 64), b(HIGH, picture, 64), c(HIGH, picture, 64);
+		for (Cmd *x : { &a, &b, &c }) assert(lowPrepare(x, 0, 0, true, true) == 0 && x->low() && x->copy);
+		for (Cmd *x : { &a, &b, &c }) assert(lowComplete(x, true, true) == 0);
+	}
+	drop(); gLargest = picture + 0x10000;      // nothing put aside: no more than needed is asked for
+	{ Cmd c(HIGH, picture, 64); assert(lowPrepare(&c, 0, 0, true, true) == 0 && c.low()); lowComplete(&c, true, true); }
+	gLargest = ~0ULL;
 }
 static void high()
 {
@@ -88,4 +103,4 @@ static void threads()
 	for (auto &x : t) x.join();
 	gNoMemory = 0; printf("threads: %d transfers, %d refused without memory\n", ok.load(), failed.load()); assert(ok > 1000);
 }
-int main() { keptLock = IOLockAlloc(); enough(); none(); keptHelps(); high(); startWithout(); switchedOff(); threads(); drop(); assert(gLive == 0); puts("AnathemaUSB2: all passed"); }
+int main() { keptLock = IOLockAlloc(); enough(); none(); keptHelps(); bigPieces(); high(); startWithout(); switchedOff(); threads(); drop(); assert(gLive == 0); puts("AnathemaUSB2: all passed"); }
