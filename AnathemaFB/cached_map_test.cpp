@@ -134,6 +134,16 @@ int main()
 		Result r = make(f, VA, PA, 500);
 		CHECK(!r.why && r.pages == 500 && f.touched == 500 && f.stops == 4);   // two tables, each: nothing there, then all
 	}
+	{	// a program that lets only the next page be there at each look: not one stop of all processors per page for that
+		Fake f;
+		f.onTouch = [&] { f.e(f.cased) = (PA + f.cased * 4096ull) | NEW; };
+		Result r = make(f, VA, PA, 4096);
+		CHECK(r.why && r.pages > 8 && r.pages == (uint32_t)f.cased && f.stops < 120);
+		Fake g;                                         // the same size without that program: all of it
+		g.onTouch = [&] { uint32_t i = g.touched - 1; g.e(i) = (PA + i * 4096ull) | NEW; };
+		r = make(g, VA, PA, 4096);
+		CHECK(!r.why && r.pages == 4096 && g.stops < 20);
+	}
 	{	// the first page comes, the second can't be read: the first is still done
 		Fake f;
 		f.onTouch = [&] { if (f.touched == 1) f.e(0) = PA | NEW; else f.readable = false; };

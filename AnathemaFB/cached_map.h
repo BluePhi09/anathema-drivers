@@ -83,12 +83,16 @@ template <class M> Result make(M &m, uint64_t va, uint64_t pa, uint32_t pages)
 		r.why = "page tables or memory types are not as expected";
 		return r;
 	}
+	// A new mapping takes one or two stops a table. A program that takes its pages away and gives them back meanwhile could
+	// ask for one a page (262144 for 1 GB) in a call that can't be interrupted: it gets no more than this.
+	uint32_t stops = 64 + 4 * (pages / 512 + 2);
 	for (uint32_t tries = 0; r.pages < pages;) {
 		uint32_t n = 0, left = pages - r.pages;
 		uint64_t at = va + r.pages * 4096ull;
 		uint32_t room = 512 - ((at >> 12) & 511);                                        // to the end of the table
 		if (left > room) left = room;
 		Step s = ODD;
+		if (!stops--) { r.why = "it kept changing"; return r; }
 		m.alone([&] { s = stretch(m, at, pa + r.pages * 4096ull, left, &n, &r.entry); });
 		r.pages += n;
 		if (s == OK) { tries = 0; continue; }
