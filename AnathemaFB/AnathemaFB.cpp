@@ -290,6 +290,9 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
+		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
+		if (hw.intel) intelStop(&hw);
+		if (hw.kind == kFBSvga) svgaStop(&hw);
 		return false;
 	}
 	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {

@@ -143,6 +143,24 @@ static void testCursor()
 	free(fb.cursorPlane);
 }
 
+static void testStartRefused()
+{
+	IOService pci;
+	int chip;
+	AnathemaFB fb;
+	fb.startsUp = false;
+	fb.hw.kind = kFBIntelHSW;
+	fb.hw.intel = &chip;
+	stops = 0;
+	CHECK(!fb.start(&pci) && stops == 1);
+	free(fb.cursorPlane);
+	AnathemaFB vm;
+	vm.startsUp = false;
+	vm.hw.kind = kFBSvga;
+	stops = 0;
+	CHECK(!vm.start(&pci) && stops == 100);
+}
+
 struct Listener : OSObject { std::atomic<bool> alive{true}; std::atomic<int> calls{0}; };
 static std::atomic<int> deadCalls;
 static void vblank(OSObject *t, void *)
@@ -178,5 +196,6 @@ int main()
 {
 	testCursor();
 	testClient();
+	testStartRefused();
 	printf("glue: ok\n");
 }
