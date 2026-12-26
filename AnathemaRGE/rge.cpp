@@ -1310,6 +1310,10 @@ rge_write_phy_ocp(struct rge_softc *sc, uint16_t reg, uint16_t val)
 	uint32_t tmp;
 	int i;
 
+	/* time is up: thousands of patch words would follow, and the version that calls them complete */
+	if (rge_dead(sc) || !anaInTime(&sc->sc_card))
+		return;
+
 	tmp = (reg >> 1) << RGE_PHYOCP_ADDR_SHIFT;
 	tmp |= RGE_PHYOCP_BUSY | val;
 	RGE_WRITE_4(sc, RGE_PHYOCP, tmp);

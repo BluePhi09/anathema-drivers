@@ -10,10 +10,12 @@
 #pragma once
 #include <stdint.h>
 #include <IOKit/IOLib.h>
+#include <mach/mach_time.h>
 
 struct AnaCard {
 	volatile uint32_t *alive;    // a register that is never all ones: the status register of all of Intel's chips
 	uint32_t left, spun, busy;   // microseconds: this call may still wait, spun since the last look, spun in this call
+	uint64_t last;               // when the last wait ended: what the registers cost since then counts too
 	uint32_t pause, next, fine;  // seconds: between tries, until the next one, since the last trouble
 	bool gone;
 };
@@ -28,6 +30,7 @@ static inline bool anaBegin(struct AnaCard *c, uint32_t milliseconds)
 {
 	c->left = milliseconds * 1000;
 	c->spun = c->busy = 0;
+	c->last = mach_absolute_time();
 	c->gone = !anaAnswers(c);
 	return !c->gone;
 }
@@ -46,17 +49,31 @@ static inline bool anaSteady(const volatile uint32_t *reg, uint32_t *value)
 	return false;
 }
 
+/* A loop of register accesses with short waits lasts much longer than the waits it asks for: bge's 1.7 s for the firmware were
+ * 90,000 rounds of 10 us with three configuration accesses each, about 8 s of macOS's wake-up in a VM. The time between two
+ * waits counts, at most 20 ms of it: more is a processor that had other things to do. The pauses count as
+ * asked for; time slept too long doesn't. */
+static inline uint32_t anaSpent(struct AnaCard *c)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time() - c->last, &ns);
+	return ns < 20000000 ? (uint32_t)(ns / 1000) : 20000;
+}
+
 /* only in thread context: it may sleep */
 static inline void anaWait(struct AnaCard *c, uint32_t us)
 {
 	if (!anaInTime(c)) return;
-	c->left -= us < c->left ? us : c->left;
-	if (us >= 1000) { IOSleep((us + 999) / 1000); return; }
+	uint32_t used = us + anaSpent(c);
+	c->left -= used < c->left ? used : c->left;
+	if (us >= 1000) { IOSleep((us + 999) / 1000); c->last = mach_absolute_time(); return; }
 	IODelay(us);
-	if ((c->spun += us) < 1000) return;
-	c->spun = 0;
-	c->gone = !anaAnswers(c);
-	if (!c->gone && ++c->busy > 20) IOSleep(1);
+	if ((c->spun += used) >= 1000) {
+		c->spun = 0;
+		c->gone = !anaAnswers(c);
+		if (!c->gone && ++c->busy > 20) { IOSleep(1); c->left -= c->left < 1000 ? c->left : 1000; }
+	}
+	c->last = mach_absolute_time();
 }
 
 /* it did not start, or stopped answering; true: say so in the log */

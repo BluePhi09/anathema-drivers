@@ -105,7 +105,8 @@ static uint32_t oddValue(uint32_t truth) { switch (rnd() & 7) { case 0: case 1: 
 static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
 	uint32_t v = fault == kOnes ? ~0u : fault == kRandom ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
-static void access() { touched++; asked++; if (faultAt && !--faultAt) faultNow(); }
+static unsigned dear = 1;             // what a register access costs, in microseconds
+static void access() { touched++; asked += dear; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
 static const char *bootArg;   // what anx_off= says at this start
 int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
@@ -162,6 +163,7 @@ static void clockStep(uint64_t ns) { if (!ns) return; qt("clock_step %llu", (uns
 extern "C" {
 static void stretch() { uint64_t n = spun - sinceSleep + asked - askedThen; if (n > longest) longest = n; }   // a register access is about a microsecond
 void IOSleep(unsigned ms) { stretch(); sinceSleep = spun; askedThen = asked; slept += ms * 1000ull; clockStep(ms * 1000000ull); }
+uint64_t mach_absolute_time(void) { return now + asked * 1000; } void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 void IODelay(unsigned us) { spun += us; clockStep(us * 1000ull); }
 void IOLog(const char *fmt, ...) { logged++; va_list a; va_start(a, fmt); if (verbose) { printf("      [%8.3f] ", now / 1e9); vprintf(fmt, a); } va_end(a); }
 static unsigned failAt, failed;   // the failAt-th thing asked of the system from now on is refused
@@ -385,7 +387,7 @@ int main(int argc, char **argv) {
 	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(21000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 21 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
 	if (on("paused") && chip->pauseMask) { unsigned r = resets; pausedNow = true; keepQueueing(12000); check(resets == r, "a paused link is no fault (%u resets)", resets - r); pausedNow = false; keepQueueing(200); go(7000); drv->fq->flush(); traffic("after the pause"); }
 	if (on("cable")) { bellStuck = true; for (int i = 0; i < 3; i++) queueFrame(serial++);   // frames are left in the ring when the link goes
-		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
+		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 3), "no resets without a cable (%u)", resets - r);   // RE gives up its frames, at most every 4 s after earlier stalls (anaTrouble)
 		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
 	if (on("lost-irq")) { unsigned r = resets; uint32_t a = serial; serial += 20; wire.clear(); up.clear();   // the second look, once a second, finds what no interrupt announced

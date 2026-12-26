@@ -20,6 +20,7 @@ extern "C" {
 int fakeFail(void);   /* is this one refused? */
 void IOSleep(unsigned ms);
 void IODelay(unsigned us);
+uint64_t mach_absolute_time(void); void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns);
 void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void *IOMalloc(size_t n);
 void IOFree(void *p, size_t n);

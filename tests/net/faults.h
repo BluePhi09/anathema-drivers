@@ -5,7 +5,9 @@
 // once the card does. Run by name: run.py -s gone,frozen,odd,nomem,twice [MODEL...]; SEED=n for other nonsense.
 #include <execinfo.h>
 
+static uint64_t usualHeld, usualSpin;  // what enable() costs on a healthy card, when registers are slow
 static void costs(const char *when, uint64_t heldMax = kMaxHeld) {
+	heldMax += usualHeld; const uint64_t kMaxSpin = ::kMaxSpin + usualSpin;
 	for (auto &w : worst) check(w.second.spun <= kMaxSpin && w.second.held <= heldMax, "%s, %s: at most %.1f ms spinning without a pause, %.1f ms in all, %llu accesses", when, w.first.c_str(), w.second.spun / 1e3, w.second.held / 1e3, (unsigned long long)w.second.asked);
 	worst.clear();
 }
@@ -85,6 +87,12 @@ static void failing(Fault f, const char *name) {
 	for (unsigned k = 0; k < 5; k++) { fresh(); if (!startIt()) { check(false, "start() after a failed stop()"); continue; } upDown(true); go(50); upDown(false); faultAt = 1 + (uint64_t)inStop * k / 5; stopIt((n + " during stop()").c_str()); powerCycle(); }
 	costs((n + " during stop()").c_str());
 	fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "%s: works at the end", name); worst.clear(); alarm(0);
+}
+// Every register access takes 30 us (a VM, a busy bus, a card that answers late): a wait that counts only what it asked for lasts many times longer.
+static void dearAccess() {
+	dear = 30; if (!drv && !startIt()) return check(false, "start() with slow registers"); upDown(false); worst.clear(); upDown(true);
+	usualHeld = worst["enable"].asked; usualSpin = worst["enable"].spun; printf("note  dear: a healthy enable() spends %.1f ms on registers, %.1f ms at a time\n", usualHeld / 1e3, usualSpin / 1e3); worst.clear();
+	failing(kFrozen, "nothing changes, slow registers"); dear = 1; usualHeld = usualSpin = 0;
 }
 static void noMemory() {
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (drv) { upDown(false); stopIt("stop()"); } unsigned k = 1, refused = 0;
@@ -171,5 +179,5 @@ static void permanent() {
 	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
 };
