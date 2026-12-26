@@ -962,7 +962,7 @@ IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute
 IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
 	// block numbers start at 1
-	if (!data || !length || block < 1 || block * 128 > hw.edidLen) return kIOReturnBadArgument;
+	if (!data || !length || block < 1 || block > hw.edidLen / 128) return kIOReturnBadArgument;
 	IOByteCount n = *length < 128 ? *length : 128;
 	memcpy(data, hw.edid + (block - 1) * 128, n);
 	*length = n;

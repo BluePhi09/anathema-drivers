@@ -207,11 +207,23 @@ static void testPlugAsleep()
 	CHECK(replugs == 1 && !t.ms);
 }
 
+static void testEdidBlock()
+{
+	AnathemaFB fb;
+	uint8_t d[128];
+	IOByteCount n = 128;
+	fb.hw.edidLen = 256;
+	CHECK(fb.getDDCBlock(0, 2, 0, 0, d, &n) == kIOReturnSuccess && n == 128);
+	CHECK(fb.getDDCBlock(0, 3, 0, 0, d, &n) == kIOReturnBadArgument);
+	CHECK(fb.getDDCBlock(0, 0x2000000, 0, 0, d, &n) == kIOReturnBadArgument);       // * 128 is 0 in 32 bits
+}
+
 int main()
 {
 	testCursor();
 	testClient();
 	testStartRefused();
 	testPlugAsleep();
+	testEdidBlock();
 	printf("glue: ok\n");
 }
