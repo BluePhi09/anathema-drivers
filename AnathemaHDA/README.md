@@ -23,7 +23,9 @@ Logs the codec, every jack with its DAC or ADC, plugs going in and out, and each
 
 Build into the stick: `M27_HDA=1` with `70-stick.sh` or `70-stick-portable.sh` (off by default).
 
-Not done: sleep/wake, HDMI/DisplayPort audio (needs a graphics driver to power the display codec), front panels that
+After a sleep the controller, the rings and the codec are set up again, with the volumes as they were.
+
+Not done: HDMI/DisplayPort audio (needs a graphics driver to power the display codec), front panels that
 need their own jack logic, more than one codec, compressed S/PDIF.
 
 `test/run.sh` runs `azalia/` on the build host against a recorded codec (`/proc/asound/card*/codec#*` of a Linux system)

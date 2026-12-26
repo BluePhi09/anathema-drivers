@@ -36,6 +36,7 @@ public:
 	bool initHardware(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free() override;
+	IOReturn performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *microseconds) override;
 
 	// one verb to the codec; azalia's azalia_comresp ends here
 	bool command(UInt32 verb, UInt32 *resp);
@@ -72,6 +73,8 @@ private:
 	bool openCodec();
 	void eapdToVerb();
 	void setUpRouting();
+	void askForJackEvents();
+	bool wakeCodec();
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
 	void setOutputPin(nid_t pin, bool on);
 	void applyOutput();

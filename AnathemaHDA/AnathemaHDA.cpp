@@ -103,7 +103,8 @@ static UInt16 ringSize(UInt8 reg, UInt8 *sel)
 
 bool AnathemaHDADevice::setupRings()
 {
-	ringMem = allocDMA(4096, &ringPhys);
+	if (!ringMem)	// kept over a system sleep
+		ringMem = allocDMA(4096, &ringPhys);
 	if (!ringMem)
 		return false;
 	corb = (volatile UInt32 *)ringMem->getBytesNoCopy();
@@ -643,6 +644,14 @@ void AnathemaHDADevice::jacksChanged(bool first)
 	}
 }
 
+void AnathemaHDADevice::askForJackEvents()
+{
+	for (int i = 0; i < codec.nsense_pins; i++)	// azalia has asked for those that mute a speaker
+		if (!(codec.spkr_muters & (1 << i)) && (codec.w[codec.sense_pins[i]].widgetcap & COP_AWCAP_UNSOL))
+			azalia_comresp(&codec, codec.sense_pins[i], CORB_SET_UNSOLICITED_RESPONSE,
+				       CORB_UNSOL_ENABLE | kJackTag, nullptr);
+}
+
 // --- device -----------------------------------------------------------------
 
 // a stream descriptor and a stream tag for each engine; inputs and outputs have their own of both
@@ -725,10 +734,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	eapdToVerb();
 	setUpRouting();
 	jacksChanged(true);
-	for (int i = 0; i < codec.nsense_pins; i++)	// azalia has asked for those that mute a speaker
-		if (!(codec.spkr_muters & (1 << i)) && (codec.w[codec.sense_pins[i]].widgetcap & COP_AWCAP_UNSOL))
-			azalia_comresp(&codec, codec.sense_pins[i], CORB_SET_UNSOLICITED_RESPONSE,
-				       CORB_UNSOL_ENABLE | kJackTag, nullptr);
+	askForJackEvents();
 
 	setDeviceName("Built-in Audio");
 	setDeviceShortName("Built-in");
@@ -748,6 +754,58 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		publish(kAnaHDADigital, 0);
 	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
 	return true;
+}
+
+// after its power was gone: what openCodec and initHardware did, with the volumes macOS has set since
+bool AnathemaHDADevice::wakeCodec()
+{
+	if (azalia_resume_codec(&codec) || azalia_mixer_default(&codec))
+		return false;
+	eapdToVerb();
+	SInt32 volume[2] = { volumes[0], volumes[1] };
+	Input was[ANA_HDA_INPUTS];
+	bcopy(inputs, was, sizeof(was));
+	nMain = nHP = nInputs = 0;
+	setUpRouting();
+	volumes[0] = volume[0];
+	volumes[1] = volume[1];
+	for (int i = 0; i < nInputs; i++) {
+		inputs[i].gain = was[i].gain;
+		inputs[i].muted = was[i].muted;
+	}
+	jacksChanged(true);	// plugs may have moved in the meantime
+	askForJackEvents();
+	return true;
+}
+
+// System sleep takes the controller's and the codec's power. The family stops the engines before this and starts them
+// again after it, which programs the streams; the link, the rings and the codec are set up here. Idle and active are
+// the same to us.
+IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *)
+{
+	if (!irq || (from == kIOAudioDeviceSleep) == (to == kIOAudioDeviceSleep))
+		return kIOReturnSuccess;
+	if (to == kIOAudioDeviceSleep) {
+		jackDelay->cancelTimeout();
+		w32(HDA_INTCTL, 0);
+		w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_UNSOL);
+		w8(HDA_CORBCTL, 0);
+		w8(HDA_RIRBCTL, 0);
+		return kIOReturnSuccess;
+	}
+	setUpPCI();
+	bool ok = resetController();
+	w32(HDA_INTCTL, 0);
+	unsolRead = unsolWrite;
+	ok = ok && (r16(HDA_STATESTS) & (1u << codec.address)) && setupRings() && wakeCodec();
+	if (ok) {
+		w32(HDA_INTCTL, intctl);
+		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
+		LOG("wake: codec %d set up again", codec.address);
+	} else {
+		LOG("wake: the codec did not come back (GCTL %08x, STATESTS %04x)", r32(HDA_GCTL), r16(HDA_STATESTS));
+	}
+	return kIOReturnSuccess;	// an error here would hold up the machine's wake
 }
 
 void AnathemaHDADevice::stop(IOService *provider)

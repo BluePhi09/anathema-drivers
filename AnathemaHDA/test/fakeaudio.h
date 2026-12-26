@@ -27,6 +27,7 @@ enum : UInt32 { kIOAudioSelectorControlSelectionValueInternalSpeaker = FOURCC('i
 enum { kIOAudioStreamDirectionOutput, kIOAudioStreamDirectionInput, kIOAudioControlUsageOutput, kIOAudioControlUsageInput,
 	kIOAudioControlChannelIDAll = 0, kIOAudioStreamSampleFormatLinearPCM = 1, kIOAudioStreamNumericRepresentationSignedInt = 1,
 	kIOAudioStreamAlignmentHighByte = 1, kIOAudioStreamByteOrderLittleEndian = 1 };
+enum IOAudioDevicePowerState { kIOAudioDeviceSleep, kIOAudioDeviceIdle, kIOAudioDeviceActive };
 #define kIOAudioControlChannelNameAll "All"
 #define override
 #define OSDeclareDefaultStructors(c)
@@ -44,6 +45,8 @@ static inline void IOFree(void *p, size_t) { free(p); }
 static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
 #undef bzero
 #define bzero bzero_
+#undef bcopy
+#define bcopy(a, b, n) memmove(b, a, n)
 static inline void clock_get_uptime(AbsoluteTime *t) { static AbsoluteTime n; *t = n += 1000; }
 static inline void nanoseconds_to_absolutetime(UInt64 n, UInt64 *t) { *t = n; }
 

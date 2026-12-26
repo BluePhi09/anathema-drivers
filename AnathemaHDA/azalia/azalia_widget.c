@@ -374,6 +374,66 @@ azalia_codec_init(codec_t *this)
 }
 
 int
+azalia_resume_codec(codec_t *this)
+{
+	widget_t *w;
+	uint32_t result, config;
+	int i, j, err;
+
+	err = azalia_comresp(this, this->audiofunc, CORB_SET_POWER_STATE,
+ 	    CORB_PS_D0, &result);
+	if (err) {
+		DPRINTF(("%s: power audio func error: result=0x%8.8x\n",
+		    __func__, result));
+	}
+	DELAY(100);
+
+	if (this->qrks & AZ_QRK_DOLBY_ATMOS)
+		azalia_codec_init_dolby_atmos(this);
+
+	FOR_EACH_WIDGET(this, i) {
+		w = &this->w[i];
+		if (w->widgetcap & COP_AWCAP_POWER) {
+			azalia_comresp(this, w->nid, CORB_SET_POWER_STATE,
+			    CORB_PS_D0, &result);
+			DELAY(100);
+		}
+		if (w->type == COP_AWTYPE_PIN_COMPLEX) {
+			/*
+			 * Anathema: what is connected to the pin is the
+			 * firmware's to say, and is lost with the power.
+			 * Where it was not written again, put back what
+			 * the pin said at boot.
+			 */
+			config = w->d.pin.config;
+			if (!azalia_comresp(this, w->nid,
+			    CORB_GET_CONFIGURATION_DEFAULT, 0, &result) &&
+			    result != config)
+				for (j = 0; j < 4; j++)
+					azalia_comresp(this, w->nid,
+					    CORB_SET_CONFIGURATION_DEFAULT_1 + j,
+					    (config >> (8 * j)) & 0xff, NULL);
+			azalia_widget_init_pin(w, this);
+		}
+		/* Anathema: azalia_codec_init chose a DAC for each jack */
+		if (w->selected >= 0 && w->nconnections > 1)
+			azalia_comresp(this, w->nid,
+			    CORB_SET_CONNECTION_SELECT_CONTROL, w->selected,
+			    NULL);
+		if (this->qrks & AZ_QRK_WID_MASK)
+			azalia_codec_widget_quirks(this, w->nid);
+	}
+
+	if (this->qrks & AZ_QRK_GPIO_MASK) {
+		err = azalia_codec_gpio_quirks(this);
+		if (err)
+			return err;
+	}
+
+	return(0);
+}
+
+int
 azalia_codec_find_inputmixer(codec_t *this)
 {
 	widget_t *w;

@@ -12,4 +12,6 @@ for want in "init 0: Realtek ALC1220" "out 14 dac 02" "out 15 dac 03" "out 16 da
             "dacs0: 02 04 03 05" "dacs1: 06" "fhp 1b dac 05" "volume group: 02 05 14 1b"; do
   grep -q "^$want" "$T/out" || { echo "FAILED: no '$want'" >&2; exit 1; }
 done
+# every widget is as it was before the sleep
+if ! diff <(sed -n '/^mixers/,/^resume/p' "$T/out" | grep cfg) <(sed -n '/^resume/,$p' "$T/out" | grep cfg) >&2; then echo "FAILED: the codec is not the same after a sleep" >&2; exit 1; fi
 echo "ok"

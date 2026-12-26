@@ -27,6 +27,7 @@ static uint32_t verb(uint32_t v)
 	case 0xf00: switch (p) { case 9: return w.w; case 0xa: return w.pcm; case 0xb: return 1; case 0xc: return w.pin; case 0xd: return w.ai; case 0x12: return w.ao; case 0xe: return w.c.size(); } return 0;
 	case 0xf02: for (int i = 0; i < 4 && p + i < w.c.size(); i++) x |= w.c[p + i] << 8 * i; return x;
 	case 0xf01: return w.sel; case 0x701: if (p < w.c.size()) w.sel = p; return 0;
+	case 0x71c: case 0x71d: case 0x71e: case 0x71f: x = 8 * (id - 0x71c); w.cfg = (w.cfg & ~(0xffu << x)) | p << x; return 0;
 	case 0xf1c: return w.cfg; case 0xf07: return w.ctl; case 0x707: w.ctl = p; return 0;
 	case 0xf0c: return w.eapd; case 0x70c: w.eapd = p; return 0;
 	case 0xf05: return w.power * 0x11; case 0x705: w.power = p; return 0;
@@ -99,6 +100,18 @@ static void plug(int pin, bool in)
 static IOAudioControl *control(AnathemaHDAEngine *e, int kind) { if (e && e->controls) for (auto *c : *e->controls) if (c->kind == kind) return c; return nullptr; }
 static void turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; c->v = v; c->h(c->t, c, o, v); }
 
+static void nap(uint16_t *statests)	// macOS stops the engines first and starts them again afterwards
+{
+	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
+	out->performAudioEngineStop();
+	dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr);
+	memset((void *)dev->regs, 0, 0x100); *(UInt16 *)(dev->regs + HDA_GCAP) = 0x4401; *statests = 1; dev->regs[HDA_CORBSIZE] = dev->regs[HDA_RIRBSIZE] = 0x42; corbDone = 0;
+	dev->pci->cfg[0x42] = 0x51;
+	for (auto &[nid, w] : chip.n) { Node f; f.w = w.w; f.pin = w.pin; f.ai = w.ai; f.ao = w.ao; f.pcm = w.pcm; f.c = w.c; f.plugged = w.plugged; w = f; }
+	dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
+	out->performAudioEngineStart();
+}
+
 static void machine(uint32_t sub)
 {
 	std::vector<int> speakers, phones, inmics, exmics;
@@ -149,12 +162,20 @@ static void machine(uint32_t sub)
 			AnathemaHDAEngine *e = dev->engines[kAnaHDAInput + i];
 			if (!ok(e && e->performAudioEngineStart() == 0, "%s %02x does not start", what, pin)) return;
 			ok(hears(dev->inputs[i].adc, pin), "%s %02x records silence", what, pin);
+			IOAudioControl *m = control(e, 2); if (ok(m, "%s %02x has no mute", what, pin)) { turn(m, 1); ok(!hears(dev->inputs[i].adc, pin), "%s %02x muted: still records", what, pin); turn(m, 0); ok(hears(dev->inputs[i].adc, pin), "%s %02x unmuted: records silence", what, pin); }
 			if (!internal && (chip.n[pin].pin & 0x1700)) ok(chip.n[pin].ctl & 7, "%s %02x has no bias voltage", what, pin);
 			e->performAudioEngineStop();
 			return;
 		}
 		ok(false, "%s %02x is not offered", what, pin);
 	};
+	if (vol) turn(vol, vol->hi - 9);
+	int gains[2] = { alone ? 0 : heardAt(speakers[0]), 0 };
+	nap((uint16_t *)(regs + HDA_STATESTS)); check("after sleep", alone, false);
+	ok(pci->cfg[0x42] == 0x52, "after sleep: the AMD controller does not snoop");
+	if (!alone) ok(heardAt(speakers[0]) == gains[0], "after sleep: the speakers' volume was %d, is %d", gains[0], heardAt(speakers[0]));
+	for (int p : phones) { plug(p, true); check("after sleep, headphones in", true, false); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept with headphones in", true, false); plug(p, false); check("after sleep, headphones out", alone, false); }
+	if (phones.size()) { chip.n[phones[0]].plugged = false; turn(mute, 1); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept muted", false, true); turn(mute, 0); check("slept muted, then unmuted", alone, false); }
 	for (int p : inmics) records(p, "internal microphone", true);
 	for (int p : exmics) records(p, "microphone jack", false);
 	for (int i = 0; i < dev->nInputs; i++) for (int k = 0; k < i; k++) ok(dev->inputs[i].pin != dev->inputs[k].pin, "pin %02x is offered twice", dev->inputs[i].pin);
