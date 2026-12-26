@@ -31,6 +31,13 @@
 #include "probe_policy.h"
 #include "virtio_park.h"
 #include <pexpert/pexpert.h>
+// The SDK's IOPMAssertionTypes.h is empty but for its licence, and RootDomain.h needs these names. The widths are those in
+// the kernel's own symbols (createPMAssertion(y, j, ...), setPMAssertionLevel(y, j)); on is 255 as in the public IOPMLib.h
+typedef uint64_t IOPMDriverAssertionType, IOPMDriverAssertionID;
+typedef uint32_t IOPMDriverAssertionLevel;
+enum : uint32_t { kIOPMDriverAssertionLevelOff = 0, kIOPMDriverAssertionLevelOn = 255 };
+enum : uint64_t { kIOPMUndefinedDriverAssertionID = 0 };
+#include <IOKit/pwr_mgt/RootDomain.h>
 
 bool anvgpu3dOn(bool offered)
 {
@@ -813,7 +820,8 @@ bool virtioProbe(FBHW *h)
 	g->lock = IOLockAlloc();
 	g->wakeLock = IOLockAlloc();
 	g->importLock = IOLockAlloc();
-	if (!g->lock || !g->wakeLock || !g->importLock) return false;
+	g->awakeLock = IOLockAlloc();
+	if (!g->lock || !g->wakeLock || !g->importLock || !g->awakeLock) return false;
 	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
 	ParkIO io = {g};
 	g->pmcsr = parkOffered(io);
@@ -1633,6 +1641,8 @@ static bool unpark(VGPU *g)
 	uint64_t queues[2] = {g->qpa, g->cqOK ? g->cqpa : 0};
 	if (!parkUp(io, g->pmcsr, queues, 2)) {
 		FB_LOG("virtio: wake: the device promised to keep its state and has not (status 0x%x)", c8(g, C_STATUS));
+		g->pmcsr = 0;                                    // no second try with the programs' 3D: they keep the machine awake
+		vgAwake3D(g, 0);
 		return false;
 	}
 	if (g->irqMode == VGPU_IRQ_MSI) vgSetQueueVector(g, 0);
@@ -1643,6 +1653,36 @@ static bool unpark(VGPU *g)
 	IOLockUnlock(g->lock);
 	FB_LOG("virtio: wake: the device kept its state, 3D contexts go on");
 	return true;
+}
+
+// A 3D context comes (1) or is gone (-1), or the device's promise has changed (0): sleep is refused while a sleep would
+// take contexts away. The assertion holds against every kind of sleep but the ones for heat and an empty battery.
+struct AwakeIO {
+	VGPU *g;
+	bool prevent(bool on)
+	{
+		IOPMrootDomain *rd = IOService::getPMRootDomain();
+		const IOPMDriverAssertionLevel level = on ? kIOPMDriverAssertionLevelOn : kIOPMDriverAssertionLevelOff;
+		if (!rd) return false;
+		if (g->awakeId) return rd->setPMAssertionLevel(g->awakeId, level) == kIOReturnSuccess;
+		g->awakeId = rd->createPMAssertion(kIOPMDriverAssertionCPUBit, level, g->pci, "net.anathema.fb.virtio-3d-lost-in-sleep");
+		return g->awakeId != kIOPMUndefinedDriverAssertionID;
+	}
+	void say()
+	{
+		FB_LOG("virtio: no sleep while a program uses 3D: this virtual graphics card would lose the program's state (QEMU: "
+		       "x-pcie-pm-no-soft-reset=on behind a pcie-root-port keeps it)");
+	}
+};
+
+void vgAwake3D(VGPU *g, int change)
+{
+	AwakeIO io = {g};
+	IOLockLock(g->awakeLock);
+	if (change > 0) awakeTake(io, g->awake, g->pmcsr != 0);
+	else if (change < 0) awakeDrop(io, g->awake, g->pmcsr != 0);
+	else awakeSettle(io, g->awake, g->pmcsr != 0);
+	IOLockUnlock(g->awakeLock);
 }
 
 // S3, each output in turn: nothing is sent from here on
@@ -1748,6 +1788,8 @@ void virtioFree(FBHW *h)
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	if (g->importLock) IOLockFree(g->importLock);
+	if (g->awakeId) IOService::getPMRootDomain()->releasePMAssertion(g->awakeId);
+	if (g->awakeLock) IOLockFree(g->awakeLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
 	IODelete(g, VGPU, 1);

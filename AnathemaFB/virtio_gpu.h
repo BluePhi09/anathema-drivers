@@ -4,6 +4,7 @@
 #pragma once
 #include "hw.h"
 #include "AnaBusyMarks.h"
+#include "virtio_awake.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -78,6 +79,9 @@ struct VGPU {
 	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
 	bool keptState;                  // the last wake found the state still there
 	IOLock *wakeLock;
+	IOLock *awakeLock;               // for the two below; taken last, the kernel is called with it held
+	AwakeHold awake;                 // 3D contexts, and whether they keep the machine awake (virtio_awake.h)
+	uint64_t awakeId;                // the kernel's assertion against sleep, 0 before the first
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
 	void *scanoutOwner[16];          // the 3D connection showing its own blob on that output (direct scanout)
@@ -258,3 +262,4 @@ void vg3dComplete(VGPU *g, VReq *r);                                      // a f
 void vg3dPublish(IOService *fb, VGPU *g);                                 // the user-visible service
 void vg3dUnpublish(VGPU *g);
 void vg3dDeviceLost(VGPU *g);                                             // S3: every context is gone
+void vgAwake3D(VGPU *g, int change);                                      // a 3D context comes (1) or is gone (-1): may the machine sleep?

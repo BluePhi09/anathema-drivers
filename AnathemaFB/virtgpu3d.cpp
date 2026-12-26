@@ -1670,7 +1670,9 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 	rq.contextInit = capset & 0xff;
 	snprintf(rq.name, sizeof rq.name, "anvgpu-%u", c->id);
 	rq.nlen = (uint32_t)strlen(rq.name);
+	vgAwake3D(g, 1);
 	if (!vgCommand(g, &rq, sizeof rq, sizeof(Hdr), OK_NODATA, "context create")) {
+		vgAwake3D(g, -1);
 		IODelete(c, VCtx, 1);
 		IOLockUnlock(lock);
 		return kIOReturnIOError;
@@ -2689,6 +2691,7 @@ void AnathemaVirtGPUUserClient::teardown()
 			d.h = vgHdr(CTX_DESTROY, c->id);
 			vgCommand(g, &d, sizeof(Hdr), sizeof(Hdr), OK_NODATA, "context destroy");
 		}
+		vgAwake3D(g, -1);
 		IOLockLock(g->lock);
 		ctxUnref(c);
 		IOLockUnlock(g->lock);
