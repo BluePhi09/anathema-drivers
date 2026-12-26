@@ -35,7 +35,7 @@ struct buf {
 	void *desc;
 };
 struct list { struct buf *first, *last; };
-struct ppdu { struct buf *first; u8 n; bool aggr; u16 id; struct a9k_choice c; u64 since; };	/* what gets one report */
+struct ppdu { struct buf *first; u8 n; bool aggr; u16 id; struct a9k_choice c; u64 since; };	/* what gets one report. SINCE: when it was queued, or the one before it was done */
 struct queue { int hw; struct ppdu p[A9K_FIFO]; u8 head, n, aggrs; struct list pending; u8 turn; int aifs, cw_min, cw_max, txop; };
 struct tid {
 	struct ieee80211_txq *txq;
@@ -443,6 +443,8 @@ static void ppdu_done(u8 ac, const struct a9k_tx_report *r)
 	bool ok = r && r->ok;
 	q->head = (q->head + 1) % A9K_FIFO;
 	q->n--;
+	if (q->n)						/* its turn begins now: eight slow ones in a row take longer than STUCK_MS */
+		q->p[q->head].since = rtw_os_now_ns();
 	q->aggrs -= p.aggr;
 	if (ok && p.aggr && (!r->ba || r->tid != b->tid))
 		ok = false;					/* somebody else's block ack */

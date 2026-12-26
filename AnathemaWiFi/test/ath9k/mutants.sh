@@ -28,6 +28,7 @@ try 'frames before a lost report stay' 'for (; k; k--) {' 'for (; false; k--) {'
 try 'a receive buffer without a report stops the ring' 'if (k >= last)' 'if (true)'
 try 'only the next receive buffer is looked at' 'last = far ? g->in : min(g->in, 2)' 'last = min(g->in, 2)'
 try 'a stuck queue is not noticed' 'if (!q->n || ms_since(q->p[q->head].since) < STUCK_MS)' 'if (true)'
+try 'a slow link counts as a card that stands still' '		q->p[q->head].since = rtw_os_now_ns();' '		;'
 try 'never given up' 'if (++A->futile > 4)' 'if (false)'
 try 'a card given up goes on' 'if (!A->gone && a9k_hal_there(A->hal)) {' 'if (false) {'
 try 'a pulled card is not noticed' '	if (!a9k_hal_there(A->hal))

@@ -23,7 +23,7 @@ static u32 regs[sizeof host_bar / 4], srev, outside, faults;
 #define FAULT(f, ...) do { if (faults++ < 20) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
 static u32 txq[10][8], txn[10], tx_wait, ts_at, rxq[2][256], rxn[2], isr;		/* the queues are first in, first out */
 static struct { u8 d[2400]; u32 len, key, air, aes; bool has_key; } sent[2048]; static u32 nsent, received, no_room;
-static bool answers = true, no_irq, stuck, stuck_for_good, dead; static u32 lose_report, lose_status, lost_reports, seed = 1, slow = 3;
+static bool answers = true, no_irq, stuck, stuck_for_good, dead; static u32 lose_report, lose_status, lost_reports, seed = 1, slow = 3, pace;	/* PACE: turns per chain */
 static u32 rnd(u32 n) { seed = seed * 1103515245 + 12345; return (seed >> 16 & 0x7fff) % n; }
 static void give(u32 *q, u32 *n, u32 max, u32 v, const char *what)
 {
@@ -140,7 +140,7 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 	int q = 9;
 	while (q >= 0 && !txn[q]) q--;
 	if (stuck || q < 0 || tx_wait--) return;
-	tx_wait = rnd(slow);
+	tx_wait = pace ? pace : rnd(slow);
 	if (!host_master) { FAULT("sends without the bus"); txn[q] = 0; return; }
 	away = net.lose && rnd(12) == 0;
 	u32 id = 0, claimed = 0, bytes = 0, parts = 0, taken = 0, tid = 0; u16 first = 0, before = 0; bool aggr = false, last = false;
@@ -472,6 +472,17 @@ static u32 data_in(u8 *f, u32 i, u32 sn, u64 pn, bool retry)
 	return 44 + len + 8;
 }
 static u32 in_sn, in_group; static u64 in_pn;
+/* far away on a full channel: each frame takes 0.3 s, and every one is reported. That's slow, and no card that stands still */
+static void test_slow_link(void)
+{
+	const u32 logs = host_logs;
+	OK(drained(3000)); fresh();
+	pace = 300000 / TURN_US;
+	OK(send_many(16, 0)); OK(drained(8000));
+	pace = 0;
+	if (host_logs != logs) printf("  a slow link: %s", host_last);
+	OK(host_logs == logs); OK(net.frames == 16 && !net.holes && !net.wrong && !died); OK(drained(3000));
+}
 static void test_receive(u32 frames)
 {
 	static u8 f[1700]; u32 i = 0, full = no_room, bad_ones = 0;
@@ -696,7 +707,7 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
 		if (begin()) end();
 		if (begin()) { test_scan(); end(); }
-		if (begin()) { test_join(false); if (joined) { test_transmit(1500); test_receive(1000); } end(); }
+		if (begin()) { test_join(false); if (joined) { test_transmit(1500); test_receive(1000); test_slow_link(); } end(); }
 		if (begin()) {
 			test_join(true);
 			if (joined) {
