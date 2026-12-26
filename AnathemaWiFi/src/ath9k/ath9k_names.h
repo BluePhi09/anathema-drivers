@@ -14,6 +14,7 @@
 #define rtw_devm k9_rtw_devm
 #define rtw_devm_free_all k9_rtw_devm_free_all
 #define rtw_firmware_silent k9_rtw_firmware_silent
+#define rtw_firmware_scans k9_rtw_firmware_scans
 #define rtw_first_sta k9_rtw_first_sta
 #define rtw_kzalloc k9_rtw_kzalloc
 #define rtw_lnx_interrupt k9_rtw_lnx_interrupt
@@ -92,6 +93,7 @@
 #define anxwifi_rtw89_create ath9k_only_rtw89_create	/* not used */
 #else	/* (IOKit has methods of these names) */
 #define rtw_pci_driver_rtw89_8852ce_driver ath9k_pci_driver_any
+#define rtw_pci_driver_rtw89_8852ae_driver ath9k_pci_driver_any
 #define alloc_workqueue k9_alloc_workqueue
 #define bitmap_fill k9_bitmap_fill
 #define bitmap_or k9_bitmap_or

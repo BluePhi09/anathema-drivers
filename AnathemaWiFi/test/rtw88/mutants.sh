@@ -30,7 +30,7 @@ try src/rtw88/rtw88_sta.c 'a card given up keeps the station' 'rtw88_given_up(S.
 try $C 'a dead firmware is never noticed' 'W.failed >= COMMANDS_MIN' 'false'
 try $C 'a lost interrupt is never looked for' 'n = rtw_pci_look_at_rings(dev);' 'n = 0;'
 try $C 'a busy card counts as idle' 'idle = rtw_pci_rings_sent(dev);' 'idle = true;'
-try $M 'every frame has the same number' 'atomic64_inc_return(&k->tx_pn)' '1'
+try src/rtw89/rtw89_sta.c 'every frame has the same number' 'atomic64_inc_return(&key->tx_pn)' '1'
 try $M 'a stopped queue never goes on' 'M.wake |= BIT(ac);' ''
 T=src/rtw89/rtw89_sta.c
 try $T 'nobody listens for the access point' '++S.ap.quiet >= QUIET' 'false'

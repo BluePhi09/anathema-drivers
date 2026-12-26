@@ -56,6 +56,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
@@ -164,6 +165,8 @@ public:
 	virtual bool attach();
 
 	int powerOn() override;
+	int start();
+	void stopCard();
 	void powerOff() override;
 	bool isPoweredOn() const override { return up; }
 	void getCapabilities(WiFiCapabilities *caps) const override;
@@ -232,6 +235,7 @@ public:
 	volatile bool quitting = false;
 	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                   /* ... and the front end wants it back afterwards */
+	StartGate gate;                       /* powerOn() or powerOff() runs */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	Req req = REQ_NONE;
@@ -970,10 +974,16 @@ IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, v
 	case kIOMessageSystemWillSleep:
 	case kIOMessageSystemWillPowerOff:
 	case kIOMessageSystemWillRestart:
-		b->slept = b->up || b->blocked;
 		b->asleep = true;
 		__sync_synchronize();
-		b->powerOff();
+		if (b->gate.wait()) {                    /* a start or stop that runs ends first */
+			b->slept |= b->up || b->blocked;
+			b->stopCard();
+		} else {
+			LOG("the card is still being started or stopped as the machine goes down");
+			b->slept = true;
+			anaPCIQuiet(b->pci);
+		}
 		break;
 	case kIOMessageSystemHasPoweredOn:
 		b->asleep = false;
@@ -993,13 +1003,16 @@ IwlBackend::~IwlBackend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
 		for (int i = 0; i < 200 && ctlThread; i++)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -1089,7 +1102,7 @@ bool IwlBackend::transInit()
  * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
-	anaPCIMaster(pci, true);
+	anaPCIMaster(pci, !gate.late());
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
@@ -1249,6 +1262,16 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
 	if (irq)
 		irqCount++;
+	if (fh == 0xffffffff && hw == 0xffffffff) {
+		/* no card answers (pulled, or without power): these are no causes, and too hot or RF-kill would be read
+		 * out of them. One end for all; pollTick() comes by every 5 ms until the control thread has acted on it */
+		if (!fwDead) {
+			LOG("the card does not answer (all ones)");
+			fwDead = true;
+			post(EV_FW_ERROR);
+		}
+		return;
+	}
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, fh);
 	wr(CSR_MSIX_HW_INT_CAUSES_AD, hw);
 	if (hw & MSIX_HW_INT_CAUSES_REG_RESET_DONE)
@@ -1276,7 +1299,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
-	if (inReset || asleep) {
+	if (inReset || (asleep && !gate.busy())) {
 		/* next time */
 	} else if (!irq) {
 		interrupt(nullptr, 0);          /* nobody else reads the causes */
@@ -1525,11 +1548,13 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 	uint16_t status = le16(p + TX_RESP_STATUS_OFF);
 	uint32_t ssn = le32(p + TX_RESP_SSN_OFF);
 	IOSimpleLockLock(txLock);
-	/* everything before the scheduler's SSN is done */
-	uint32_t was = txWaiting();
-	dataRead = ssn & (kDataQueueSize - 1);
+	/* everything before the scheduler's SSN is done. A place outside what is queued is not believed: the ring would
+	 * count as full of frames that nobody sent */
+	uint32_t was = txWaiting(), to = ssn & (kDataQueueSize - 1);
+	if (((to - dataRead) & (kDataQueueSize - 1)) <= was)
+		dataRead = to;
 	txProgressMs = nowMs();
-	anx_tx_meter_done(&txMeter, was > txWaiting() ? was - txWaiting() : 0, txWaiting(), txProgressMs);
+	anx_tx_meter_done(&txMeter, was - txWaiting(), txWaiting(), txProgressMs);
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);
@@ -1797,6 +1822,11 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 		const uint8_t *ch = f + hl;
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!(f[4] & 1) && ch[3] >> 6) {
+			stats.rxDropped++;
+			return;
+		}
 		/* per key (a rekeyed group key starts again from its RSC) and, within a key, per TID: PNs of different
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
@@ -2231,14 +2261,15 @@ int IwlBackend::setCountry(const char cc[2])
 
 int IwlBackend::powerOn()
 {
+	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+}
+
+int IwlBackend::start()
+{
 	if (up)
 		return kWiFiOK;
 	if (!fwParsed)
 		return kWiFiErrIO;
-	if (asleep) {                           /* the front end tries again after an error: not now */
-		slept = true;
-		return kWiFiErrIO;
-	}
 	irqSwitch(true);
 	poller->setTimeoutMS(5);
 	IOLockLock(evLock);
@@ -2266,6 +2297,11 @@ int IwlBackend::powerOn()
 }
 
 void IwlBackend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [] {});
+}
+
+void IwlBackend::stopCard()
 {
 	if (blocked) {
 		/* stopped already, listening for the radio switch or cooling down: not any more */

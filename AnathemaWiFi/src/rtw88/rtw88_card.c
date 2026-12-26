@@ -50,6 +50,7 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 static struct rtw_dev *asked;
 u8 rtw_command_number(struct ieee80211_hw *hw) { asked = hw->priv; return 0; }
 bool rtw_address_speaks(void) { return true; }
+bool rtw_firmware_scans(struct ieee80211_hw *hw) { return hw->ops->hw_scan != NULL; }
 bool rtw_address_told(u8 since) { (void)since; return asked && !(rtw_read32(asked, CAM_CMD) & BIT(31)); }
 
 /* ---- sending ---- */

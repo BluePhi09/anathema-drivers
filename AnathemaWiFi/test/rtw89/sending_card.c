@@ -53,13 +53,17 @@ static unsigned dice(void) { static unsigned x = 1; return (x = x * 1103515245 +
 /* up to N frames go out, or are thrown away unsent */
 static void out(unsigned n, bool sent)
 {
-	if (sent && !(regs[R_AX_CTN_DRV_TXEN / 4] & B_AX_CTN_TXEN_ALL_MASK_V1))
+	if (sent && !(regs[TXEN / 4] & TXEN_ALL))
 		return;							/* it was told to send nothing */
 	for (; n && from != to; n--, from++) {
 		struct sk_buff *s = has[from % ARRAY_SIZE(has)].s;
 		bool enc = has[from % ARRAY_SIZE(has)].enc;
 		const struct ieee80211_hdr *h = (const void *)s->data;
 		unsigned at = ieee80211_is_data_qos(h->frame_control) ? 26 : 24;
+		if (IV && enc && ieee80211_is_data(h->frame_control)) {		/* without its header nobody can decrypt it */
+			card_seen.clear += s->data[at + 3] != 0x20 || s->data[at + 2];
+			at += IV;
+		}
 		if (sent && (h->frame_control & 0xfc) == 0xc0)
 			card_seen.bye++;
 		if (sent && ieee80211_is_data(h->frame_control)) {
@@ -112,7 +116,7 @@ void card_second(void) { rtw_sta_poll(); }
 bool card_given_up(void) { return S.dead; }
 unsigned card_limit(unsigned set) { return set ? S.meter.limit = set : S.meter.limit; }
 /* power off and on */
-void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[R_AX_CTN_DRV_TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
+void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
 
 int card_begin(void)
 {

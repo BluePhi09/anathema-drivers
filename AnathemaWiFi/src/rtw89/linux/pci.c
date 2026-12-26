@@ -70,6 +70,8 @@ static u32 rtw89_pci_dma_recalc(struct rtw89_dev *rtwdev,
 	len = bd_ring->len;
 
 	cur_rp = FIELD_GET(TXBD_HW_IDX_MASK, cur_idx);
+	if (cur_rp >= len)	/* ANX: a card that is gone reads as all ones */
+		return 0;
 	if (tx) {
 		cnt = cur_rp >= rp ? cur_rp - rp : len - (rp - cur_rp);
 	} else {
@@ -194,6 +196,8 @@ static void rtw89_pci_rxbd_info_update(struct rtw89_dev *rtwdev,
 	rx_info->ls = le32_get_bits(info, RTW89_PCI_RXBD_LS);
 	rx_info->len = le32_get_bits(info, RTW89_PCI_RXBD_WRITE_SIZE);
 	rx_info->tag = le32_get_bits(info, RTW89_PCI_RXBD_TAG);
+	if (rx_info->len > RTW89_PCI_RX_BUF_SIZE)	/* ANX: more than the card was given room for: nothing in it counts */
+		rx_info->len = 0;
 }
 
 static int rtw89_pci_validate_rx_tag(struct rtw89_dev *rtwdev,
@@ -282,6 +286,11 @@ rtw89_skb_put_rx_data(struct rtw89_dev *rtwdev, bool fs, bool ls,
 		      const struct rtw89_rx_desc_info *desc_info)
 {
 	u32 copy_len = rx_info->len - offset;
+
+	if (unlikely(offset > rx_info->len)) {	/* ANX: shorter than its own headers */
+		rtw89_debug(rtwdev, RTW89_DBG_UNEXP, "rx data of %d bytes, offset %d\n", rx_info->len, offset);
+		return false;
+	}
 
 	if (unlikely(skb_tailroom(new) < copy_len)) {
 		rtw89_debug(rtwdev, RTW89_DBG_TXRX,

@@ -9,6 +9,11 @@ enum { kIOPCIConfigSubSystemVendorID = 0x2c };
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
 #include "../../src/rtw89/Rtw89Backend.cpp"
+#ifdef CARD_8852A
+enum { DEVICE = 0x8852 };
+#else
+enum { DEVICE = 0xc852 };
+#endif
 #include <unistd.h>
 #ifdef OLD_DRIVER                                       /* a driver from before send(): shows what this test finds in it */
 #define SEND tx
@@ -112,7 +117,7 @@ int main()
 	kitQuiet = !getenv("LOUD");
 	if (!card_begin()) { puts("test_sending: not run (RTW89_FW not set)"); return 0; }
 	IOPCIDevice pci;
-	b = new Rtw89Backend(&pci, &cl);
+	b = new Rtw89Backend(&pci, &cl, rtw89_card_find(DEVICE));
 	KIT_CHECK(b->attach(), "attach");
 	kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
 	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
@@ -176,7 +181,7 @@ int main()
 		{ "one report in ten lost", 10, 0, 40, 1, true, false, 700 },
 		{ "all reports lost", 1, 0, 40, 1, true, false, 700 },
 		{ "one in ten lost, no word from the card", 10, 1, 40, 1, false, false, 1700 },
-		{ "a full queue, 4 ms a frame", 0, 0, 1, 4, true, false, 3300 },
+		{ "a full queue, 3 ms a frame", 0, 0, 1, 3, true, false, 3300 },
 		{ "a full queue, 30 ms a frame", 0, 0, 1, 30, true, true, 2700 },
 	};
 	for (auto &o : odd) {
@@ -256,6 +261,20 @@ int main()
 		for (int j = 0; j < 2000; j++) IOSleep(1);
 		T(card_limit(0) >= 60, "fast again, but only %u frames at once", card_limit(0));
 		clean("a slow link");
+	}
+	{       /* more than the card may have at once, and then macOS sends nothing any more: the rest goes out all the same */
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		memset(&card_seen, 0, sizeof card_seen);
+		card_limit(16);
+		unsigned long before = offered;
+		load = true; offer(300); load = false; b->service();
+		before = offered - before;
+		uint64_t since = nowMs();
+		for (int i = 0; i < 5000 && card_seen.data < before; i++) IOSleep(1);
+		printf("%lu frames at once, then none: sent in %llu ms\n", card_seen.data, (unsigned long long)(nowMs() - since));
+		T(before > 100 && card_seen.data == before, "of %lu frames sent at once only %lu went out", before, card_seen.data);
+		clean("many frames at once, then none");
 	}
 	joined();
 	fill();                                                 /* up, but no key was ever set */

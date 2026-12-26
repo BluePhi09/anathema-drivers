@@ -6,7 +6,8 @@ past the end of a damaged or cut one.
 The one exception is a stand-in: a file of the right size that is PLACE, the name, a line end and then zeros. It makes a driver to
 hand out without anybody's firmware in it: the user's own PC puts the real file there. Until then the driver refuses to start.
 
-usage: fw_blob.py FWDIR OUTDIR     FWDIR: what tools/m27/drivers/wifi/fetch_firmware_rtw89.py made
+usage: fw_blob.py FWDIR OUTDIR     FWDIR: what tools/m27/drivers/wifi/fetch_firmware_rtw89.py made. Of the files below, those
+that are there go in, at least one; a card whose file is not among them is left alone.
 """
 import hashlib
 import os
@@ -16,6 +17,7 @@ import sys
 PLACE = b"ANATHEMA-FIRMWARE-GOES-HERE:"
 FILES = {
     "rtw89/rtw8852c_fw-2.bin": ("b370e235c09816cde0ef466729a2c7b89fd8056a2a3fad8d1c1261026a57425f", 2719574),
+    "rtw89/rtw8852a_fw-1.bin": ("fdb5513cf7372440d7980a61aa4b753b192b056734a978458ae4a4ef7f4b2c1e", 1958648),
 }
 
 
@@ -30,6 +32,9 @@ def main():
         try:
             with open(path, "rb") as f:
                 data = f.read()
+        except FileNotFoundError:
+            print(f"Realtek firmware: no {name} here, its cards stay without a driver")
+            continue
         except OSError as e:
             sys.exit(f"Realtek firmware: {e}")
         mark = PLACE + name.encode() + b"\n"
@@ -44,6 +49,8 @@ def main():
                 '\t.incbin "%s"' % os.path.abspath(os.path.join(out, f"rtw89_fw{i}.bin"))]
         ext.append(f'extern "C" const uint8_t rtw89_fw{i}[];')
         rows.append('\t{ "%s", rtw89_fw%d, %d },' % (name, i, len(data)))
+    if not rows:
+        sys.exit(f"Realtek firmware: none of {', '.join(map(os.path.basename, FILES))} in {src}")
     with open(os.path.join(out, "rtw89_fw_blob.S"), "w") as f:
         f.write("\n".join(asm) + "\n")
     with open(os.path.join(out, "rtw89_fw_table.cpp"), "w") as f:

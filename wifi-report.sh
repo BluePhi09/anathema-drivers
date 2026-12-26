@@ -20,7 +20,7 @@ facts() { awk '
 /rtw89: / && !/AnathemaWiFi: / { sub(/^.*rtw89: /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); gsub(/[^ -~]/, ""); say("realtek: " substr($0, 1, 170)); next }
 { if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
-/^rtw8852c_fw-2 [0-9. ]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
+/^rtw8852(c_fw-2|a_fw-1) [0-9. ]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
 /^scan: [0-9]+ networks, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm$/ { scans++; last = $2 + 0; if (last > most) most = last; strong = " (" $4 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
 /^scan: no network$/ { scans++; last = 0; strong = ""; next }
 /^link up \((open network|WPA2-PSK, CCMP keys in the card)\)$/ { ups++; say("joined, channel " ch ": " $0); next }

@@ -37,31 +37,6 @@ void mutex_lock(struct rtw88_mutex *m)
 void mutex_unlock(struct rtw88_mutex *m) { m->owner = NULL; rtw_os_wake(m); }
 
 /* ---- frames ---- */
-/* The card encrypts and makes the MIC, but the CCMP header with the packet number has to be there (802.11-2024, 12.5.2.2) */
-static bool ccmp_header(struct sk_buff *s)
-{
-	struct ieee80211_key_conf *k = IEEE80211_SKB_CB(s)->control.hw_key;
-	unsigned int h;
-	u64 pn;
-	u8 *p;
-	if (!k || k->cipher != WLAN_CIPHER_SUITE_CCMP || !(k->flags & IEEE80211_KEY_FLAG_GENERATE_IV))
-		return true;
-	if (WARN_ON(skb_headroom(s) < M.hw->extra_tx_headroom + 8))	/* the station code leaves 32 */
-		return false;
-	h = ieee80211_get_hdrlen_from_skb(s);
-	p = skb_push(s, 8);
-	memmove(p, p + 8, h);
-	p += h;
-	pn = atomic64_inc_return(&k->tx_pn);
-	p[0] = (u8)pn;
-	p[1] = (u8)(pn >> 8);
-	p[2] = 0;
-	p[3] = (u8)(0x20 | k->keyidx << 6);
-	for (int i = 4; i < 8; i++)
-		p[i] = (u8)(pn >> 8 * (i - 2));
-	return true;
-}
-
 void rtw88_tx_status(struct ieee80211_hw *hw, struct sk_buff *s)
 {
 	if (IEEE80211_SKB_CB(s)->flags & OURS)
@@ -80,12 +55,8 @@ void rtw88_free_txskb(struct ieee80211_hw *hw, struct sk_buff *s)
 struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw, struct ieee80211_txq *q)
 {
 	struct sk_buff *s;
-	while (!(M.stopped & BIT(q->ac)) && (s = ieee80211_tx_dequeue_ni(hw, q))) {
-		if (ccmp_header(s))
-			return s;
-		ieee80211_free_txskb(hw, s);
-	}
-	return NULL;
+	/* the CCMP header is there already: the station code writes it for every card that wants it (set_cb) */
+	return M.stopped & BIT(q->ac) ? NULL : ieee80211_tx_dequeue_ni(hw, q);
 }
 
 void ieee80211_stop_queue(struct ieee80211_hw *hw, int ac)
@@ -121,10 +92,7 @@ static void op_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *c, struc
 {
 	struct ieee80211_tx_control known = { M.added };		/* (NULL: Realtek's code takes the interface's numbers) */
 	(void)c;
-	if (ccmp_header(s))
-		M.ops->tx(hw, &known, s);
-	else
-		rtw88_free_txskb(hw, s);
+	M.ops->tx(hw, &known, s);
 }
 static void op_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *q)
 {

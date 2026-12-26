@@ -14,6 +14,7 @@
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
 #include "anx_beacon.h"
+#include "anx_restart.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -151,7 +152,8 @@ private:
 	IOTimerEventSource *lqmTimer = nullptr;
 	IOTimerEventSource *restartTimer = nullptr;
 	int restartFails = 0;
-	void restartLater();
+	AnxShortRuns shortRuns;
+	void restartLater(bool failed);
 	void restartTick(IOTimerEventSource *t);
 	void stopScan();
 	void radioIsUp();

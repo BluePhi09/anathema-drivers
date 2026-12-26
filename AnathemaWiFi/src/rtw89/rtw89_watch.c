@@ -88,6 +88,13 @@ void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h)
 	W.words++;
 }
 
+/* scans go to the firmware as a whole; what is too old for that is of no use here */
+bool rtw_firmware_scans(struct ieee80211_hw *hw)
+{
+	struct rtw89_dev *dev = hw->priv;
+	return RTW89_CHK_FW_FEATURE(SCAN_OFFLOAD, &dev->fw);
+}
+
 /* every second */
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {

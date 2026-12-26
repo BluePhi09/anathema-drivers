@@ -1529,6 +1529,7 @@ void ath9k_given_up(struct ieee80211_hw *hw)
 /* ---- what the station asks about the card ---- */
 void rtw_watch_start(struct ieee80211_hw *hw);
 bool rtw_firmware_silent(struct ieee80211_hw *hw);
+bool rtw_firmware_scans(struct ieee80211_hw *hw);
 u8 rtw_command_number(struct ieee80211_hw *hw);
 bool rtw_address_told(u8 since);
 bool rtw_address_speaks(void);
@@ -1537,6 +1538,7 @@ bool rtw_tx_idle(struct ieee80211_hw *hw);
 u32 rtw_take_back(struct ieee80211_hw *hw);
 void rtw_watch_start(struct ieee80211_hw *hw) { (void)hw; }
 bool rtw_firmware_silent(struct ieee80211_hw *hw) { (void)hw; return A && A->gone; }	/* it has none; but it can stop answering */
+bool rtw_firmware_scans(struct ieee80211_hw *hw) { return hw->ops->hw_scan != NULL; }
 u8 rtw_command_number(struct ieee80211_hw *hw) { (void)hw; return 0; }
 bool rtw_address_told(u8 since) { (void)since; return true; }			/* a key is a few registers: it counts at once */
 bool rtw_address_speaks(void) { return true; }
