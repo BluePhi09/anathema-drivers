@@ -194,7 +194,7 @@ static void test_transmit(void)						/* every frame once, in order, encrypted, t
 {
 	enum { FRAMES = 3000 };
 	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 2, 3, 4, 5, 6, 8, 0, 0x45 };
-	u32 from = nsent, next = 0, busy = 0, left = 0, waited = 0; u64 last_pn = 0;
+	u32 from = nsent, next = 0, busy = 0, left = 0, waited = 0, looks = 0; u64 last_pn = 0;
 	for (u32 i = 0; i < FRAMES || from != nsent || (left && waited < 5000); ) {
 		if (i < FRAMES) {
 			u32 len = 60 + i % 1455;
@@ -217,6 +217,7 @@ static void test_transmit(void)						/* every frame once, in order, encrypted, t
 			next++;
 		}
 		left = S.queued + S.in_flight;
+		if (++looks % 20000 == 0) printf("  at %u of %u, %u on the air, %u queued, %u in flight, %u interrupts\n", i, next, nsent, (u32)S.queued, (u32)S.in_flight, interrupts);
 		rtw_os_unlock();
 		if (i == FRAMES) { usleep(1000); waited++; }
 	}
@@ -226,15 +227,17 @@ static void test_transmit(void)						/* every frame once, in order, encrypted, t
 	OK(idle);
 	printf("  joined: %u frames out in order, %u left\n", next, left);
 }
+extern void *stdout; int setvbuf(void *, char *, int, size_t);
 int main(void)
 {
+	setvbuf(stdout, NULL, 2, 0);
 	unsigned long t;
 	host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread, NULL);
 	for (unsigned c = 0; c < ARRAY_SIZE(cards_known); c++) {
 		int r;
-		alarm(60);
+		alarm(20);
 		memset(regs, 0, sizeof regs); srev = cards_known[c].srev; master_on = 0;
 		r = rtw_sta_probe(NULL, 0x168c, cards_known[c].id, 0x168c, cards_known[c].id, &ev, NULL);
 		OK(r == 0);
