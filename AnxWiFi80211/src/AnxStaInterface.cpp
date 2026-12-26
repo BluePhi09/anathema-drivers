@@ -35,6 +35,7 @@ bool AnxStaInterface::start(IOService *provider)
 		ALOG("iface: IO80211InfraInterface::start failed");
 		return false;
 	}
+	baseStarted = true;
 	ALOG("iface: base start ok");
 
 	/* step 3: pool and queues (04 §2-3) */
@@ -112,6 +113,14 @@ void AnxStaInterface::stop(IOService *provider)
 		if (rxComp) wl->removeEventSource(rxComp);
 		queuesOnLoop = false;
 	}
+	/* When macOS takes the card away or the driver is unloaded, IOKit stops this interface itself, and then the
+	 * controller, whose teardown() stops the interface again. A second stop of the base class is a page fault in
+	 * IO80211Family (27.3). */
+	if (!baseStarted) {
+		ALOG("iface: already stopped");
+		return;
+	}
+	baseStarted = false;
 	super::stop(provider);
 }
 
