@@ -128,14 +128,21 @@ static OSObject *takeGlue(OSObject *iface)
 /*
  * The family's interface stop() queues the glue's stop() for the work loop, which ends two of its four event sources.
  * The other two go in its freeResources(), which only its free() calls: but they hold it, so that never comes, and
- * with the glue stay its log pipe and the controller. Break the circle, once the queued stop has run.
+ * with the glue stay its log pipe and the controller. Break the circle, once the queued stop has run, and with the gate
+ * closed: after a failed start the work loop's thread may be in one of those sources.
  */
+static IOReturn emptyGlue(OSObject *glue, void *, void *, void *, void *)
+{
+	anx_IO80211Glue_freeResources(glue);
+	return kIOReturnSuccess;
+}
+
 static void endGlue(OSObject *glue, IOWorkLoop *wl)
 {
 	if (!wl || !anxLoopTurn(wl))                    /* taking it apart under a stop still to come is a page fault */
 		ALOG("iface: the work loop does not turn; the family's glue stays, and the driver can't be unloaded");
 	else
-		anx_IO80211Glue_freeResources(glue);
+		wl->runAction(emptyGlue, glue);
 	glue->release();
 }
 

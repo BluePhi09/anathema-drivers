@@ -39,7 +39,8 @@ agent keeps the log stream|s/\t\t\tanx_IO80211RNGAgent_freeResources\(rng\);\n//
 no wait before the family's pipes end|s/\t\tanxSleepOpen\(wq, kPipeNotifyMs \+ 200\);\n(\t\tterminatePipes)/$1/
 no wait before our log pipe ends|s/\tif \(logStarted\)[^\n]*\n\t\tanxSleepOpen\(wq, kPipeNotifyMs \+ 200\);\n//
 the wait is shorter than the timer|s/kPipeNotifyMs \+ 200/kPipeNotifyMs - 200/g
-glue left alone|I:s/\t\tanx_IO80211Glue_freeResources\(glue\);/\t\t(void)0;/
+glue left alone|I:s/\t\twl->runAction\(emptyGlue, glue\);/\t\t(void)0;/
+glue emptied with the gate open|I:s/wl->runAction\(emptyGlue, glue\)/emptyGlue(glue, 0, 0, 0, 0)/
 glue taken apart before its queued stop|I:s/!anxLoopTurn\(wl\)/false/
 glue reference not given back|I:s/\tglue->release\(\);\n//
 sleeps with the gate closed|O:s/IOCommandGate \*gate = wl && wl->inGate\(\) \?/IOCommandGate *gate = false ?/
@@ -50,7 +51,7 @@ M
 	echo "unload mutants: $i tried, $missed missed"; exit $((missed != 0))
 fi
 grep -v '^#' "$osrc" > "$t/sleep_open.inc"
-{ grep '^enum { kPipeNotifyMs' "$src" || true; body "$isrc" 'static void endGlue(' || true; body "$isrc" 'void AnxStaInterface::stop('
+{ grep '^enum { kPipeNotifyMs' "$src" || true; body "$isrc" 'static IOReturn emptyGlue(' || true; body "$isrc" 'static void endGlue(' || true; body "$isrc" 'void AnxStaInterface::stop('
   body "$src" 'static void terminatePipes(' || true
   body "$src" 'void AnxWiFiController::free('; body "$src" 'bool AnxWiFiController::createWorkQueue('; body "$src" 'bool AnxWiFiController::createCoreCapture('
   body "$src" 'void AnxWiFiController::stopCoreCapture(' || true
