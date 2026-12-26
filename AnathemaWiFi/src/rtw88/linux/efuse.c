@@ -150,6 +150,7 @@ static int rtw_dump_physical_efuse_map(struct rtw_dev *rtwdev, u8 *map)
 	u32 efuse_ctl, other;
 	u32 addr;
 	u32 cnt, odd;
+	u32 left = 1000000;	/* ANX: for all of them together, or a slow card takes minutes */
 	int ret;
 
 	rtw_chip_efuse_grant_on(rtwdev);
@@ -166,12 +167,12 @@ static int rtw_dump_physical_efuse_map(struct rtw_dev *rtwdev, u8 *map)
 	for (addr = 0; addr < size; addr++) {
 		rtw_efuse_ask(rtwdev, other, addr);
 
-		cnt = 1000000;
+		cnt = 100000;
 		odd = 0;
 		do {
 			udelay(1);
 			efuse_ctl = rtw_read32(rtwdev, REG_EFUSE_CTRL);
-			if (--cnt == 0) {
+			if (--cnt == 0 || --left == 0) {
 				ret = -EBUSY;
 				goto out;
 			}
