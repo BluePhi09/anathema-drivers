@@ -177,6 +177,7 @@ private:
     bool hwInit();
     void bringUp();
     bool holdsRings();
+    uint32_t rxCtrl;           /* RCTL as set up, without the promiscuous bits */
     void hwStop();
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
@@ -310,8 +311,9 @@ void AnathemaIGC::initReceiveUnit() {
     rxdctl |= IGC_RX_WTHRESH << 16;
     IGC_WRITE_REG(&hw, IGC_RXDCTL(0), rxdctl);
 
-    rctl &= ~IGC_RCTL_VFE;
+    rctl &= ~(IGC_RCTL_VFE | IGC_RCTL_UPE | IGC_RCTL_MPE);
     IGC_WRITE_REG(&hw, IGC_RCTL, rctl);
+    rxCtrl = rctl;
 }
 
 /* igc_configure_queues and igc_set_queues, with queue 0's Rx, Tx and the link cause all on vector 0 */
@@ -356,8 +358,7 @@ void AnathemaIGC::disableIntr() {
 
 /* igc_iff */
 void AnathemaIGC::iff() {
-    uint32_t rctl = IGC_READ_REG(&hw, IGC_RCTL);
-    rctl &= ~(IGC_RCTL_UPE | IGC_RCTL_MPE);
+    uint32_t rctl = rxCtrl;   /* what we wrote, not what the card says: one wrong answer would stay in it for good */
     if (promisc || allMulti) {
         rctl |= IGC_RCTL_MPE;
         if (promisc) rctl |= IGC_RCTL_UPE;

@@ -281,6 +281,7 @@ private:
     void updateLinkStatus();
     void readCounters();
     bool holdsRings();
+    uint32_t rxCtrl;           /* RCTL as set up, without the promiscuous bits */
     bool listens();
     void irqOn(bool on);
     void cardLost();
@@ -552,6 +553,7 @@ void AnathemaEM::initReceiveUnit() {
         E1000_WRITE_REG(hw, RXDCTL(0), E1000_READ_REG(hw, RXDCTL(0)) | E1000_RXDCTL_QUEUE_ENABLE);
 
     E1000_WRITE_REG(hw, RCTL, rctl);
+    rxCtrl = rctl;
     E1000_WRITE_REG(hw, RDH(0), 0);
     E1000_WRITE_REG(hw, RDT(0), 0);
 }
@@ -603,8 +605,7 @@ void AnathemaEM::disableIntr() {
 /* em_iff */
 void AnathemaEM::iff() {
     struct em_hw *hw = &sc.hw;
-    uint32_t rctl = E1000_READ_REG(hw, RCTL);
-    rctl &= ~(E1000_RCTL_MPE | E1000_RCTL_UPE);
+    uint32_t rctl = rxCtrl;   /* what we wrote, not what the card says: one wrong answer would stay in it for good */
     if (promisc || allMulti) {
         rctl |= E1000_RCTL_MPE;
         if (promisc) rctl |= E1000_RCTL_UPE;

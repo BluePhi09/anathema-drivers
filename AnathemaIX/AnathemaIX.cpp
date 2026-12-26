@@ -208,6 +208,7 @@ private:
     void bringUp();
     void wakeChip();
     bool holdsRings();
+    uint32_t rxCtrl;           /* FCTRL as set up, without the promiscuous bits */
     void hwStop();
     void linkCauses(uint32_t eicr);
 
@@ -303,7 +304,8 @@ void AnathemaIX::initReceiveUnits() {
     ixgbe_disable_rx(&hw);
 
     /* Enable broadcasts */
-    IXGBE_WRITE_REG(&hw, IXGBE_FCTRL, IXGBE_READ_REG(&hw, IXGBE_FCTRL) | IXGBE_FCTRL_BAM);
+    rxCtrl = (IXGBE_READ_REG(&hw, IXGBE_FCTRL) | IXGBE_FCTRL_BAM) & ~(IXGBE_FCTRL_MPE | IXGBE_FCTRL_UPE);
+    IXGBE_WRITE_REG(&hw, IXGBE_FCTRL, rxCtrl);
 
     /* Always enable CRC stripping; no jumbo frames with 2 KB buffers (OpenBSD sets JUMBOEN) */
     uint32_t hlreg = IXGBE_READ_REG(&hw, IXGBE_HLREG0);
@@ -483,8 +485,7 @@ void AnathemaIX::enableQueue() {
 
 /* ixgbe_iff */
 void AnathemaIX::iff() {
-    uint32_t fctrl = IXGBE_READ_REG(&hw, IXGBE_FCTRL);
-    fctrl &= ~(IXGBE_FCTRL_MPE | IXGBE_FCTRL_UPE);
+    uint32_t fctrl = rxCtrl;   /* what we wrote, not what the card says: one wrong answer would stay in it for good */
     if (promisc || allMulti) {
         fctrl |= IXGBE_FCTRL_MPE;
         if (promisc) fctrl |= IXGBE_FCTRL_UPE;
