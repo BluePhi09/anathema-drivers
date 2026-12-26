@@ -2018,7 +2018,7 @@ int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor
 	S.evctx = ctx;
 	S.pdev = (struct pci_dev){ .dev = { .os = os, .name = "rtw89" }, .vendor = vendor, .device = device,
 		.subsystem_vendor = subvendor, .subsystem_device = subdevice, .os = os };
-	for (unsigned i = 0; i < ARRAY_SIZE(all) && !id; i++)
+	for (unsigned i = 0; i < ARRAY_SIZE(all) && !(id && id->vendor); i++)	/* (an empty row ends each table) */
 		for (id = all[i]->id_table, S.drv = all[i]; id && id->vendor; id++)
 			if (id->vendor == vendor && id->device == device)
 				break;
