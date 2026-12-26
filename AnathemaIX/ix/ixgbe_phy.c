@@ -458,7 +458,7 @@ int32_t ixgbe_check_reset_blocked(struct ixgbe_hw *hw)
 	if (hw->mac.type == ixgbe_mac_82598EB)
 		return FALSE;
 
-	mmngc = IXGBE_READ_REG(hw, IXGBE_MMNGC);
+	mmngc = IXGBE_READ_SET(hw, IXGBE_MMNGC);
 	if (mmngc & IXGBE_MMNGC_MNG_VETO) {
 		ERROR_REPORT1(IXGBE_ERROR_SOFTWARE,
 			      "MNG_VETO bit detected.\n");
@@ -674,7 +674,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -705,7 +705,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -720,7 +720,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * Read operation is complete.  Get the data
 	 * from MSRWD
 	 */
-	data = IXGBE_READ_REG(hw, IXGBE_MSRWD);
+	data = IXGBE_READ_SET(hw, IXGBE_MSRWD);
 	data >>= IXGBE_MSRWD_READ_DATA_SHIFT;
 	*phy_data = (uint16_t)(data);
 
@@ -785,7 +785,7 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -814,7 +814,7 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}

@@ -212,6 +212,9 @@
  */
 #define IGC_READ_REG(a, reg)						\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)))
+/* AnathemaIGC: a setting, to be changed and written back (shared/net_card.h) */
+#define IGC_READ_SET(a, reg)						\
+	anaSettled((a)->card, (volatile uint32_t *)((a)->hw_addr + (reg)))
 #define IGC_WRITE_REG(a, reg, value)					\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)) = (value))
 #define IGC_READ_REG_ARRAY(a, reg, off)					\

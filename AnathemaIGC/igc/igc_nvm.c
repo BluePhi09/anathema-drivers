@@ -71,7 +71,7 @@ igc_reload_nvm_generic(struct igc_hw *hw)
 	DEBUGFUNC("igc_reload_nvm_generic");
 
 	usec_delay(10);
-	ctrl_ext = IGC_READ_REG(hw, IGC_CTRL_EXT);
+	ctrl_ext = IGC_READ_SET(hw, IGC_CTRL_EXT);
 	ctrl_ext |= IGC_CTRL_EXT_EE_RST;
 	IGC_WRITE_REG(hw, IGC_CTRL_EXT, ctrl_ext);
 	IGC_WRITE_FLUSH(hw);

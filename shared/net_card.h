@@ -17,7 +17,7 @@ struct AnaCard {
 	uint32_t pause, next, fine;  // seconds: between tries, until the next one, since the last trouble
 	uint32_t strange, idle;      // interrupts this second that were not ours, and in a row that brought no work
 	uint32_t rest, lull, quiet;  // seconds: our line is off for so long, the last time it was, since then without a storm
-	bool gone;
+	bool gone, odd;              // odd: looks at a setting did not agree (anaSettled)
 };
 
 #ifdef __cplusplus
@@ -50,6 +50,21 @@ static inline void anaWait(struct AnaCard *c, uint32_t us)
 	if (c->gone || ++c->busy <= 20) return;
 	c->left -= 1000 < c->left ? 1000 : c->left;
 	IOSleep(1);
+}
+
+/* For a register that holds what it was told, before it is changed and written back: a single wrong answer would stay in it
+ * long after the card answers right again. So three equal answers in a row. Not for registers that a look changes. */
+static inline uint32_t anaSettled(struct AnaCard *c, volatile uint32_t *reg)
+{
+	uint32_t was = *reg;
+	for (int i = 0, same = 1; i < 12 && same < 3; i++) {
+		uint32_t now = *reg;
+		if (now == was) { same++; continue; }
+		c->odd = true;
+		same = 1;
+		was = now;
+	}
+	return was;
 }
 
 /* it did not start, or stopped answering; true: say so in the log */

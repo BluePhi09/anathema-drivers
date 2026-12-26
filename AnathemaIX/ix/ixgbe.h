@@ -104,6 +104,9 @@ extern void ixgbe_write_pci_cfg(struct ixgbe_hw *, uint32_t, uint16_t);
 	IXGBE_READ_REG(a, IXGBE_STATUS)
 #define IXGBE_READ_REG(a, reg)						\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)))
+/* AnathemaIX: a setting, to be changed and written back (shared/net_card.h) */
+#define IXGBE_READ_SET(a, reg)						\
+	anaSettled((a)->card, (volatile uint32_t *)((a)->hw_addr + (reg)))
 #define IXGBE_WRITE_REG(a, reg, value)					\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)) = (value))
 #define IXGBE_READ_REG_ARRAY(a, reg, offset)				\

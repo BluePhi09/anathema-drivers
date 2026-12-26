@@ -235,7 +235,7 @@ void AnathemaIGC::reset() {
     uint16_t rx_buffer_size = (pba & 0xffff) << 10;
 
     /* igc_get_hw_control */
-    IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_REG(&hw, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRV_LOAD);
+    IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_SET(&hw, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRV_LOAD);
 
     hw.fc.high_water = rx_buffer_size - roundup2(hw.mac.max_frame_size, 1024);
     hw.fc.low_water = hw.fc.high_water - 16;
@@ -274,7 +274,7 @@ void AnathemaIGC::initTransmitUnit() {
     txdctl |= 1 << 25;       /* LWTHRESH */
     IGC_WRITE_REG(&hw, IGC_TXDCTL(0), txdctl);
 
-    uint32_t tctl = IGC_READ_REG(&hw, IGC_TCTL);
+    uint32_t tctl = IGC_READ_SET(&hw, IGC_TCTL);
     tctl &= ~IGC_TCTL_CT;
     tctl |= (IGC_TCTL_PSP | IGC_TCTL_RTLC | IGC_TCTL_EN | (IGC_COLLISION_THRESHOLD << IGC_CT_SHIFT));
     IGC_WRITE_REG(&hw, IGC_TCTL, tctl);
@@ -282,7 +282,7 @@ void AnathemaIGC::initTransmitUnit() {
 
 /* igc_initialize_receive_unit, for queue 0 and 2 KB buffers */
 void AnathemaIGC::initReceiveUnit() {
-    uint32_t rctl = IGC_READ_REG(&hw, IGC_RCTL);
+    uint32_t rctl = IGC_READ_SET(&hw, IGC_RCTL);
     IGC_WRITE_REG(&hw, IGC_RCTL, rctl & ~IGC_RCTL_EN);
 
     rctl &= ~(3 << IGC_RCTL_MO_SHIFT);
@@ -295,7 +295,7 @@ void AnathemaIGC::initReceiveUnit() {
     IGC_WRITE_REG(&hw, IGC_ITR, DEFAULT_ITR);
 
     /* one queue: keep the packet checksum (PCSD clear) rather than the RSS hash in the descriptors */
-    uint32_t rxcsum = IGC_READ_REG(&hw, IGC_RXCSUM);
+    uint32_t rxcsum = IGC_READ_SET(&hw, IGC_RXCSUM);
     rxcsum &= ~IGC_RXCSUM_PCSD;
     rxcsum |= IGC_RXCSUM_IPOFL | IGC_RXCSUM_TUOFL;
     IGC_WRITE_REG(&hw, IGC_RXCSUM, rxcsum);
@@ -312,7 +312,7 @@ void AnathemaIGC::initReceiveUnit() {
     IGC_WRITE_REG(&hw, IGC_RDH(0), 0);
     IGC_WRITE_REG(&hw, IGC_RDT(0), 0);
 
-    uint32_t rxdctl = IGC_READ_REG(&hw, IGC_RXDCTL(0));
+    uint32_t rxdctl = IGC_READ_SET(&hw, IGC_RXDCTL(0));
     rxdctl |= IGC_RXDCTL_QUEUE_ENABLE;
     rxdctl &= 0xFFF00000;
     rxdctl |= IGC_RX_PTHRESH;
@@ -381,7 +381,7 @@ void AnathemaIGC::iff() {
 void AnathemaIGC::updateLinkStatus() {
     if (hw.mac.get_link_status) igc_check_for_link(&hw);
 
-    uint32_t status = IGC_READ_REG(&hw, IGC_STATUS);
+    uint32_t status = IGC_READ_SET(&hw, IGC_STATUS);
     bool link = status != 0xFFFFFFFF && (status & IGC_STATUS_LU);
     if (link == linkActive) return;
     if (link) {
@@ -441,7 +441,7 @@ bool AnathemaIGC::hwInit() {
     IGC_READ_REG(&hw, IGC_ICR);
     IGC_WRITE_REG(&hw, IGC_ICS, IGC_ICS_LSC);
 
-    IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_REG(&hw, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRV_LOAD);
+    IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_SET(&hw, IGC_CTRL_EXT) | IGC_CTRL_EXT_DRV_LOAD);
     igc_set_eee_i225(&hw, true, true, true);   /* eee_disable is set: this turns EEE off */
 
     __sync_synchronize();
@@ -778,7 +778,7 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
     /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
      * the ring holds frames that left long ago. If it is full of those, a report got lost. A transmitter that pause frames hold back is no reason for a reset. */
     uint32_t sent = IGC_READ_REG(&hw, IGC_TDH(0));
-    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (IGC_READ_REG(&hw, IGC_STATUS) & IGC_STATUS_TXOFF))) {
+    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (IGC_READ_SET(&hw, IGC_STATUS) & IGC_STATUS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IGC_READ_REG(&hw, IGC_TDH(0)), IGC_READ_REG(&hw, IGC_TDT(0)));
         if (stats) stats->outputErrors++;
@@ -945,7 +945,7 @@ void AnathemaIGC::stop(IOService *provider) {
     up = false;
     if (hw.hw_addr && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (hw.hw_addr) {   /* igc_release_hw_control */
-        IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_REG(&hw, IGC_CTRL_EXT) & ~IGC_CTRL_EXT_DRV_LOAD);
+        IGC_WRITE_REG(&hw, IGC_CTRL_EXT, IGC_READ_SET(&hw, IGC_CTRL_EXT) & ~IGC_CTRL_EXT_DRV_LOAD);
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     irqOn(true);             /* the next driver finds the card's messages as we did */

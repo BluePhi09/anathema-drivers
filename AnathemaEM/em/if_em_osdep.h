@@ -109,6 +109,11 @@ struct em_osdep {
 			 ((struct em_osdep *)(hw)->back)->mem_bus_space_handle, \
 			  E1000_REG_TR(hw, E1000_##reg))
 
+/* AnathemaEM: a setting, to be changed and written back (shared/net_card.h) */
+#define EM_READ_SET(hw, reg) anaSettled((hw)->card, (volatile uint32_t *) \
+	(((struct em_osdep *)(hw)->back)->mem_bus_space_handle + (reg)))
+#define E1000_READ_SET(hw, reg) EM_READ_SET(hw, E1000_REG_TR(hw, E1000_##reg))
+
 #define E1000_WRITE_REG(hw, reg, value) \
 	bus_space_write_4(((struct em_osdep *)(hw)->back)->mem_bus_space_tag, \
 			  ((struct em_osdep *)(hw)->back)->mem_bus_space_handle, \

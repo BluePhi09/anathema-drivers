@@ -118,7 +118,7 @@ igc_check_reset_block_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_check_reset_block");
 
-	manc = IGC_READ_REG(hw, IGC_MANC);
+	manc = IGC_READ_SET(hw, IGC_MANC);
 
 	return (manc & IGC_MANC_BLK_PHY_RST_ON_IDE) ?
 	    IGC_BLK_PHY_RESET : IGC_SUCCESS;
@@ -196,7 +196,7 @@ igc_read_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t *data)
 	 */
 	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
 		usec_delay(50);
-		mdic = IGC_READ_REG(hw, IGC_MDIC);
+		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)
 			break;
 	}
@@ -254,7 +254,7 @@ igc_write_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t data)
 	 */
 	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
 		usec_delay(50);
-		mdic = IGC_READ_REG(hw, IGC_MDIC);
+		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)
 			break;
 	}
@@ -712,9 +712,9 @@ igc_phy_hw_reset_generic(struct igc_hw *hw)
 	if (ret_val)
 		return ret_val;
 
-	phpm = IGC_READ_REG(hw, IGC_I225_PHPM);
+	phpm = IGC_READ_SET(hw, IGC_I225_PHPM);
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl | IGC_CTRL_PHY_RST);
 	IGC_WRITE_FLUSH(hw);
 
@@ -726,7 +726,7 @@ igc_phy_hw_reset_generic(struct igc_hw *hw)
 	usec_delay(150);
 
 	do {
-		phpm = IGC_READ_REG(hw, IGC_I225_PHPM);
+		phpm = IGC_READ_SET(hw, IGC_I225_PHPM);
 		timeout--;
 		usec_delay(1);
 	} while (!(phpm & IGC_I225_PHPM_RST_COMPL) && timeout);

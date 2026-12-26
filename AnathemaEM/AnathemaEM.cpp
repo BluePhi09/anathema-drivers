@@ -239,6 +239,7 @@ private:
     AnaTxWatch txWatch;      /* in place of ifp->if_timer */
     AnaCard card;            /* is it there, how long may a call wait for it */
     struct AnaHole hole;
+    uint32_t oddDown;        /* seconds without a link since the card read nonsense */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
@@ -380,8 +381,8 @@ void AnathemaEM::freeDma(DmaBlock &b) {
 void AnathemaEM::legacyIrqQuirkSpt() {
     struct em_hw *hw = &sc.hw;
     if (hw->mac_type < em_pch_spt || !legacyIrq) return;
-    EM_WRITE_REG(hw, E1000_FEXTNVM7, EM_READ_REG(hw, E1000_FEXTNVM7) | E1000_FEXTNVM7_SIDE_CLK_UNGATE);
-    EM_WRITE_REG(hw, E1000_FEXTNVM9, EM_READ_REG(hw, E1000_FEXTNVM9) |
+    EM_WRITE_REG(hw, E1000_FEXTNVM7, EM_READ_SET(hw, E1000_FEXTNVM7) | E1000_FEXTNVM7_SIDE_CLK_UNGATE);
+    EM_WRITE_REG(hw, E1000_FEXTNVM9, EM_READ_SET(hw, E1000_FEXTNVM9) |
                  E1000_FEXTNVM9_IOSFSB_CLKGATE_DIS | E1000_FEXTNVM9_IOSFSB_CLKREQ_DIS);
 }
 
@@ -400,7 +401,7 @@ void AnathemaEM::disableAspm() {
 /* em_flush_tx_ring: one dummy descriptor, whose data is the ring itself, empties the transmit ring */
 void AnathemaEM::flushTxRing() {
     struct em_hw *hw = &sc.hw;
-    EM_WRITE_REG(hw, E1000_TCTL, EM_READ_REG(hw, E1000_TCTL) | E1000_TCTL_EN);
+    EM_WRITE_REG(hw, E1000_TCTL, EM_READ_SET(hw, E1000_TCTL) | E1000_TCTL_EN);
     struct em_tx_desc *txd = &tx[txProd];
     txd->buffer_addr = txRing.pa;
     txd->lower.data = E1000_TXD_CMD_IFCS | 512;
@@ -415,11 +416,11 @@ void AnathemaEM::flushTxRing() {
 /* em_flush_rx_ring: thresholds that let the ring drain, then the receive unit off */
 void AnathemaEM::flushRxRing() {
     struct em_hw *hw = &sc.hw;
-    uint32_t rctl = EM_READ_REG(hw, E1000_RCTL);
+    uint32_t rctl = EM_READ_SET(hw, E1000_RCTL);
     EM_WRITE_REG(hw, E1000_RCTL, rctl & ~E1000_RCTL_EN);
     E1000_WRITE_FLUSH(hw);
     IODelay(150);
-    uint32_t rxdctl = EM_READ_REG(hw, E1000_RXDCTL(0));
+    uint32_t rxdctl = EM_READ_SET(hw, E1000_RXDCTL(0));
     rxdctl &= 0xffffc000;   /* prefetch and host thresholds */
     rxdctl |= 0x1F | (1 << 8) | E1000_RXDCTL_THRESH_UNIT_DESC;
     EM_WRITE_REG(hw, E1000_RXDCTL(0), rxdctl);
@@ -432,7 +433,7 @@ void AnathemaEM::flushRxRing() {
 /* em_flush_desc_rings: on the I219 the rings must be empty before a reset, or the MAC hangs until a PCI reset */
 void AnathemaEM::flushDescRings() {
     struct em_hw *hw = &sc.hw;
-    EM_WRITE_REG(hw, E1000_FEXTNVM11, EM_READ_REG(hw, E1000_FEXTNVM11) | E1000_FEXTNVM11_DISABLE_MULR_FIX);
+    EM_WRITE_REG(hw, E1000_FEXTNVM11, EM_READ_SET(hw, E1000_FEXTNVM11) | E1000_FEXTNVM11_DISABLE_MULR_FIX);
     uint32_t tdlen = EM_READ_REG(hw, E1000_TDLEN(0));
     uint16_t hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (!(hangState & FLUSH_DESC_REQUIRED) || !tdlen) return;
@@ -510,7 +511,7 @@ void AnathemaEM::initTransmitUnit() {
     txdCmd = E1000_TXD_CMD_IFCS;
     if (igbFamily(hw->mac_type)) {
         /* the 82575 and later need their Tx queue enabled and lack the IDE bit */
-        E1000_WRITE_REG(hw, TXDCTL(0), E1000_READ_REG(hw, TXDCTL(0)) | E1000_TXDCTL_QUEUE_ENABLE);
+        E1000_WRITE_REG(hw, TXDCTL(0), E1000_READ_SET(hw, TXDCTL(0)) | E1000_TXDCTL_QUEUE_ENABLE);
     } else if (EM_TIDV > 0) {
         txdCmd |= E1000_TXD_CMD_IDE;
     }
@@ -523,8 +524,8 @@ void AnathemaEM::initTransmitUnit() {
 
     /* SPT Si errata workaround to avoid data corruption (I218/I219 specification update 1.5.4.5) */
     if (hw->mac_type == em_pch_spt) {
-        EM_WRITE_REG(hw, E1000_IOSFPC, EM_READ_REG(hw, E1000_IOSFPC) | E1000_RCTL_RDMTS_HEX);
-        uint32_t tarc0 = E1000_READ_REG(hw, TARC0);
+        EM_WRITE_REG(hw, E1000_IOSFPC, EM_READ_SET(hw, E1000_IOSFPC) | E1000_RCTL_RDMTS_HEX);
+        uint32_t tarc0 = E1000_READ_SET(hw, TARC0);
         tarc0 &= ~E1000_TARC0_CB_MULTIQ_3_REQ;
         tarc0 |= E1000_TARC0_CB_MULTIQ_2_REQ;
         E1000_WRITE_REG(hw, TARC0, tarc0);
@@ -551,13 +552,13 @@ void AnathemaEM::initReceiveUnit() {
     if (hw->max_frame_size != ETHER_MAX_LEN) rctl |= E1000_RCTL_LPE;
 
     if (hw->mac_type >= em_82543)
-        E1000_WRITE_REG(hw, RXCSUM, E1000_READ_REG(hw, RXCSUM) | E1000_RXCSUM_IPOFL | E1000_RXCSUM_TUOFL);
+        E1000_WRITE_REG(hw, RXCSUM, E1000_READ_SET(hw, RXCSUM) | E1000_RXCSUM_IPOFL | E1000_RXCSUM_TUOFL);
 
     E1000_WRITE_REG(hw, RDLEN(0), kNumRx * sizeof(struct em_rx_desc));
     E1000_WRITE_REG(hw, RDBAH(0), (uint32_t)(rxRing.pa >> 32));
     E1000_WRITE_REG(hw, RDBAL(0), (uint32_t)rxRing.pa);
     if (igbFamily(hw->mac_type))   /* 82575/6 need to enable the RX queue */
-        E1000_WRITE_REG(hw, RXDCTL(0), E1000_READ_REG(hw, RXDCTL(0)) | E1000_RXDCTL_QUEUE_ENABLE);
+        E1000_WRITE_REG(hw, RXDCTL(0), E1000_READ_SET(hw, RXDCTL(0)) | E1000_RXDCTL_QUEUE_ENABLE);
 
     E1000_WRITE_REG(hw, RCTL, rctl);
     rxCtrl = rctl;
@@ -625,7 +626,7 @@ void AnathemaEM::iff() {
 /* em_update_link_status */
 void AnathemaEM::updateLinkStatus() {
     struct em_hw *hw = &sc.hw;
-    uint32_t status = E1000_READ_REG(hw, STATUS);
+    uint32_t status = E1000_READ_SET(hw, STATUS);
     bool up = status != 0xFFFFFFFF && (status & E1000_STATUS_LU);
     if (up == linkActive) return;
     if (up) {
@@ -633,7 +634,7 @@ void AnathemaEM::updateLinkStatus() {
         /* check if we may set SPEED_MODE bit on PCI-E */
         if (linkSpeed == SPEED_1000 && (hw->mac_type == em_82571 || hw->mac_type == em_82572 ||
             hw->mac_type == em_82575 || hw->mac_type == em_82576 || hw->mac_type == em_82580))
-            E1000_WRITE_REG(hw, TARC0, E1000_READ_REG(hw, TARC0) | SPEED_MODE_BIT);
+            E1000_WRITE_REG(hw, TARC0, E1000_READ_SET(hw, TARC0) | SPEED_MODE_BIT);
         linkActive = true;
         bool full = linkDuplex == FULL_DUPLEX;
         const IONetworkMedium *m = linkSpeed == SPEED_1000 ? medium1000 :
@@ -1239,9 +1240,19 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     anaFine(&card);
     /* em_media_status's em_check_for_link; a link change without its interrupt is treated as a missed LSC. Forcing
      * the full check every second would rerun the PCH link workarounds (the 82578's sleeps 200 ms) each time. */
-    if (((E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_LU) != 0) != linkActive) sc.hw.get_link_status = 1;
+    if (((E1000_READ_SET(&sc.hw, STATUS) & E1000_STATUS_LU) != 0) != linkActive) sc.hw.get_link_status = 1;
     em_check_for_link(&sc.hw);
     updateLinkStatus();
+    /* it read nonsense, and what we then told the PHY keeps the link down: start again, the PHY too */
+    if (!card.odd || linkActive) oddDown = 0;
+    else if (++oddDown >= 5) {
+        LOG("no link after wrong answers: chip reset");
+        card.odd = false;
+        oddDown = 0;
+        sc.hw.phy_reset_disable = FALSE;
+        bringUp();
+        return;
+    }
     /* As if its interrupt had come: a message that got lost leaves its cause latched and its vector masked, and then the
      * card never sends another. */
     if (intrMode == kIntrMSI) {
@@ -1259,7 +1270,7 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
      * the ring holds frames that left long ago. If it is full of those, a report got lost. A transmitter that pause frames hold back is no reason for a reset. */
     uint32_t sent = E1000_READ_REG(&sc.hw, TDH(0));
-    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
+    if (txWatch.stalled(sent != txProd || txFree() < kTxDescPerPacket, sent, !linkActive || (E1000_READ_SET(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
         watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
 }
@@ -1439,7 +1450,7 @@ bool AnathemaEM::start(IOService *provider) {
     if (hw->media_type != em_media_type_copper) { LOG("not a copper port (media type %d)", hw->media_type); goto fail; }
 
     if (igbFamily(hw->mac_type) || hw->mac_type == em_80003es2lan) {
-        uint32_t reg = E1000_READ_REG(hw, STATUS);
+        uint32_t reg = E1000_READ_SET(hw, STATUS);
         hw->bus_func = (reg & E1000_STATUS_FUNC_MASK) >> E1000_STATUS_FUNC_SHIFT;
         hw->swfw = kSwfwPhy[hw->bus_func & 3];
     } else {
@@ -1490,7 +1501,7 @@ bool AnathemaEM::start(IOService *provider) {
 
     if (em_check_phy_reset_block(hw)) LOG("PHY reset is blocked due to SOL/IDER session");
     if (hw->mac_type == em_i210 || hw->mac_type == em_i350) {
-        uint32_t manc = E1000_READ_REG(hw, MANC);
+        uint32_t manc = E1000_READ_SET(hw, MANC);
         if ((manc & E1000_MANC_RCV_TCO_EN) && (manc & E1000_MANC_EN_BMC2NET))
             LOG("warning - BMC is enabled on this interface");
     }

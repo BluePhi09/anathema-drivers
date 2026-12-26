@@ -292,11 +292,11 @@ void AnathemaIX::initTransmitUnits() {
     txctrl &= ~IXGBE_DCA_TXCTRL_DESC_WRO_EN;
     IXGBE_WRITE_REG(&hw, IXGBE_DCA_TXCTRL_82599(0), txctrl);
 
-    uint32_t dmatxctl = IXGBE_READ_REG(&hw, IXGBE_DMATXCTL);
+    uint32_t dmatxctl = IXGBE_READ_SET(&hw, IXGBE_DMATXCTL);
     dmatxctl |= IXGBE_DMATXCTL_TE;
     IXGBE_WRITE_REG(&hw, IXGBE_DMATXCTL, dmatxctl);
     /* Disable arbiter to set MTQC */
-    uint32_t rttdcs = IXGBE_READ_REG(&hw, IXGBE_RTTDCS);
+    uint32_t rttdcs = IXGBE_READ_SET(&hw, IXGBE_RTTDCS);
     rttdcs |= IXGBE_RTTDCS_ARBDIS;
     IXGBE_WRITE_REG(&hw, IXGBE_RTTDCS, rttdcs);
     IXGBE_WRITE_REG(&hw, IXGBE_MTQC, IXGBE_MTQC_64Q_1PB);
@@ -304,7 +304,7 @@ void AnathemaIX::initTransmitUnits() {
     IXGBE_WRITE_REG(&hw, IXGBE_RTTDCS, rttdcs);
 
     /* Enable TCP/UDP padding when using TSO */
-    IXGBE_WRITE_REG(&hw, IXGBE_HLREG0, IXGBE_READ_REG(&hw, IXGBE_HLREG0) | IXGBE_HLREG0_TXPADEN);
+    IXGBE_WRITE_REG(&hw, IXGBE_HLREG0, IXGBE_READ_SET(&hw, IXGBE_HLREG0) | IXGBE_HLREG0_TXPADEN);
 }
 
 /* ixgbe_initialize_receive_units, for queue 0, 2 KB buffers and no RSS */
@@ -313,11 +313,11 @@ void AnathemaIX::initReceiveUnits() {
     ixgbe_disable_rx(&hw);
 
     /* Enable broadcasts */
-    rxCtrl = (IXGBE_READ_REG(&hw, IXGBE_FCTRL) | IXGBE_FCTRL_BAM) & ~(IXGBE_FCTRL_MPE | IXGBE_FCTRL_UPE);
+    rxCtrl = (IXGBE_READ_SET(&hw, IXGBE_FCTRL) | IXGBE_FCTRL_BAM) & ~(IXGBE_FCTRL_MPE | IXGBE_FCTRL_UPE);
     IXGBE_WRITE_REG(&hw, IXGBE_FCTRL, rxCtrl);
 
     /* Always enable CRC stripping; no jumbo frames with 2 KB buffers (OpenBSD sets JUMBOEN) */
-    uint32_t hlreg = IXGBE_READ_REG(&hw, IXGBE_HLREG0);
+    uint32_t hlreg = IXGBE_READ_SET(&hw, IXGBE_HLREG0);
     hlreg &= ~IXGBE_HLREG0_JUMBOEN;
     hlreg |= IXGBE_HLREG0_RXCRCSTRP;
     IXGBE_WRITE_REG(&hw, IXGBE_HLREG0, hlreg);
@@ -334,7 +334,7 @@ void AnathemaIX::initReceiveUnits() {
     IXGBE_WRITE_REG(&hw, IXGBE_PSRTYPE(0), psrtype);
 
     /* one queue: the descriptors carry the packet checksum (PCSD clear), not an RSS hash */
-    uint32_t rxcsum = IXGBE_READ_REG(&hw, IXGBE_RXCSUM);
+    uint32_t rxcsum = IXGBE_READ_SET(&hw, IXGBE_RXCSUM);
     rxcsum &= ~IXGBE_RXCSUM_PCSD;
     rxcsum |= IXGBE_RXCSUM_IPPCSE;
     IXGBE_WRITE_REG(&hw, IXGBE_RXCSUM, rxcsum);
@@ -343,7 +343,7 @@ void AnathemaIX::initReceiveUnits() {
 
 /* ixgbe_config_gpie */
 void AnathemaIX::configGpie() {
-    uint32_t gpie = IXGBE_READ_REG(&hw, IXGBE_GPIE);
+    uint32_t gpie = IXGBE_READ_SET(&hw, IXGBE_GPIE);
     if (hw.mac.type == ixgbe_mac_82599EB) {
         /* Add for Module detection */
         gpie |= IXGBE_SDP2_GPIEN;
@@ -509,7 +509,7 @@ void AnathemaIX::updateLinkStatus() {
     ixgbe_link_speed speed = 0;
     bool up = false;
     ixgbe_check_link(&hw, &speed, &up, FALSE);
-    if (up && IXGBE_READ_REG(&hw, IXGBE_STATUS) == 0xffffffff) up = false;   /* gone: all ones also say "link up" */
+    if (up && IXGBE_READ_SET(&hw, IXGBE_STATUS) == 0xffffffff) up = false;   /* gone: all ones also say "link up" */
     if (up == linkUp && (!up || speed == linkSpeed)) return;
     linkUp = up;
     linkSpeed = up ? speed : 0;
@@ -571,21 +571,21 @@ bool AnathemaIX::hwInit() {
     iff();
 
     /* Set MRU size */
-    uint32_t mhadd = IXGBE_READ_REG(&hw, IXGBE_MHADD);
+    uint32_t mhadd = IXGBE_READ_SET(&hw, IXGBE_MHADD);
     mhadd &= ~IXGBE_MHADD_MFS_MASK;
     mhadd |= maxFrameSize << IXGBE_MHADD_MFS_SHIFT;
     IXGBE_WRITE_REG(&hw, IXGBE_MHADD, mhadd);
 
     /* Now enable the queues: WTHRESH 8 (burst write-back), PTHRESH 16, HTHRESH 1, as OpenBSD */
-    uint32_t txdctl = IXGBE_READ_REG(&hw, IXGBE_TXDCTL(0));
+    uint32_t txdctl = IXGBE_READ_SET(&hw, IXGBE_TXDCTL(0));
     txdctl |= IXGBE_TXDCTL_ENABLE | (8 << 16) | (16 << 0) | (1 << 8);
     IXGBE_WRITE_REG(&hw, IXGBE_TXDCTL(0), txdctl);
 
-    uint32_t rxdctl = IXGBE_READ_REG(&hw, IXGBE_RXDCTL(0));
+    uint32_t rxdctl = IXGBE_READ_SET(&hw, IXGBE_RXDCTL(0));
     rxdctl |= IXGBE_RXDCTL_ENABLE;
     IXGBE_WRITE_REG(&hw, IXGBE_RXDCTL(0), rxdctl);
     for (int k = 0; k < 10; k++) {
-        if (IXGBE_READ_REG(&hw, IXGBE_RXDCTL(0)) & IXGBE_RXDCTL_ENABLE) break;
+        if (IXGBE_READ_SET(&hw, IXGBE_RXDCTL(0)) & IXGBE_RXDCTL_ENABLE) break;
         IOSleep(1);
     }
     IXGBE_WRITE_FLUSH(&hw);
@@ -595,7 +595,7 @@ bool AnathemaIX::hwInit() {
     IXGBE_WRITE_REG(&hw, IXGBE_RDT(0), kNumRx - 1);
 
     /* Enable Receive engine */
-    uint32_t rxctrl = IXGBE_READ_REG(&hw, IXGBE_RXCTRL);
+    uint32_t rxctrl = IXGBE_READ_SET(&hw, IXGBE_RXCTRL);
     rxctrl |= IXGBE_RXCTRL_RXEN;
     hw.mac.ops.enable_rx_dma(&hw, rxctrl);
 
@@ -647,7 +647,7 @@ void AnathemaIX::wakeChip() {
     if (hw.mac.ops.enable_tx_laser) hw.mac.ops.enable_tx_laser(&hw);
     if (hw.phy.ops.set_phy_power) hw.phy.ops.set_phy_power(&hw, TRUE);
     hw.mac.ops.get_bus_info(&hw);
-    IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
+    IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_SET(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
     lost = !anaInTime(&card);
 }
 
@@ -1219,7 +1219,7 @@ bool AnathemaIX::start(IOService *provider) {
     hw.mac.ops.get_bus_info(&hw);
 
     /* let hardware know driver is loaded */
-    IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
+    IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_SET(&hw, IXGBE_CTRL_EXT) | IXGBE_CTRL_EXT_DRV_LOAD);
 
     queue = getOutputQueue();
     if (!queue) { LOG("no output queue"); goto fail; }
@@ -1252,7 +1252,7 @@ void AnathemaIX::stop(IOService *provider) {
     up = false;
     if (hw.hw_addr && enabled) { anaBegin(&card, 2000); hwStop(); }
     if (hw.hw_addr) {   /* let hardware know driver is unloaded */
-        IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_REG(&hw, IXGBE_CTRL_EXT) & ~IXGBE_CTRL_EXT_DRV_LOAD);
+        IXGBE_WRITE_REG(&hw, IXGBE_CTRL_EXT, IXGBE_READ_SET(&hw, IXGBE_CTRL_EXT) & ~IXGBE_CTRL_EXT_DRV_LOAD);
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     irqOn(true);             /* the next driver finds the card's messages as we did */
