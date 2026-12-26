@@ -46,6 +46,36 @@ static F finger(const AppleTrackpad::Reports &r, unsigned k, unsigned i) {
 }
 static unsigned fingers(const AppleTrackpad::Reports &r, unsigned k) { return (r.length[k] - AppleTrackpad::kHeader) / AppleTrackpad::kFinger; }
 
+static uint32_t stamp(const AppleTrackpad::Reports &r, unsigned k) { return (uint32_t)(r.bytes[k][9] | r.bytes[k][10] << 8 | r.bytes[k][11] << 16) >> 3; }
+
+// Pads whose scan time is of no use: it never changes, or only counts the reports. macOS makes no movement out of frames with
+// one time stamp, so the stamps have to follow the clock. A scan time that works is kept, however late the reports are read.
+static void clocks(const Touchpad &t) {
+    enum { kStill, kCounts, kGood, kLate };
+    for (int kind = kStill; kind <= kLate; kind++) {
+        TouchAssembler a;
+        AppleTrackpad m;
+        AppleTrackpad::Reports r;
+        m.pad = t;
+        uint8_t p[20];
+        uint32_t clock = 65000, first = 0, last = 0;        // 100 us; its low 16 bits wrap on the way
+        for (int i = 0; i < 50; i++, clock += 80) {
+            const unsigned scan = kind == kStill ? 1234 : kind == kCounts ? 7 + (unsigned)i : (unsigned)(500 + 80 * i);
+            const uint32_t read = kind == kLate && i >= 20 && i < 40 ? 65000 + 80 * 40 + (uint32_t)i : clock;   // 20 at once
+            report(p, {{0, 1000 + 20 * i, 900}}, scan, 1);
+            assert(a.take(t, p, 20, read));
+            m.convert(a.frame, r);
+            assert(r.count == 1 && finger(r, 0, 0).state == (i ? 4u : 3u));
+            const uint32_t ms = stamp(r, 0);
+            if (i) assert(ms > last);
+            if (i && kind != kCounts) assert(ms - last == 8);
+            if (!i) first = ms;
+            last = ms;
+        }
+        assert(last - first >= 49 * 8 - 40 && last - first <= 49 * 8);
+    }
+}
+
 int main() {
     uint8_t d[1024], p[20], out[80];
     const size_t n = bytes(kCirque, d);
@@ -58,6 +88,8 @@ int main() {
     const uint8_t mouse[] = {0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01, 0xc0};
     Touchpad none;
     assert(!touchpad_parse(mouse, sizeof(mouse), &none));
+
+    clocks(t);
 
     // the input mode and the two switches, as set report commands to command register 5, data register 6
     const uint8_t on[] = {5, 0, 0x34, 3, 6, 0, 4, 0, 4, 3}, off[] = {5, 0, 0x34, 3, 6, 0, 4, 0, 4, 0}, sw[] = {5, 0, 0x35, 3, 6, 0, 4, 0, 5, 3};
