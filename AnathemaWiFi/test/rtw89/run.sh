@@ -49,7 +49,7 @@ for card in 8852C 8852A; do
 	env ${fw:+RTW89_FW="$fw"} "$O/test_sending"
 	# no password and no key stays in memory
 	S="-DREALTEK -DRTW_HOST_MMIO $D -I$O/inc -Isrc/iwl"; L="$OBJ $O/sending_card.o $O/bss_params.o"
-	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2} wpa/wpa; do
+	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31} wpa/{wpa,sae}; do
 		nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; L="$L $O/wpa_${f##*/}.o"; done
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $S test/host/test_secrets.cpp $L -lpthread -o "$O/test_secrets"
 	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"

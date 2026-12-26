@@ -10,6 +10,7 @@
 #include <vector>
 #include "../../src/iwl/IwlBackend.cpp"
 #include "../../src/crypto/crypto.h"
+#include "../../src/crypto/cmac.h"
 #include "fake_card.h"
 
 static int bad;
@@ -43,6 +44,9 @@ struct Ap {
 	Bytes refuseIes;
 	uint32_t from = 0;
 	bool busy = false, answers = true, up = false, refuseIgtk = false;
+	int akm = 2;                                    /* 8: WPA3 (test_sae_drv.cpp), with this RSN extension element */
+	Bytes xe, xe3;
+	std::function<bool(uint8_t, const uint8_t *, uint32_t)> first;          /* hears a frame before the access point; true: it was for him */
 
 	Ap(const FakeCard &c, Net n, int sw) : gen1(c.device == 0x2526), net(n)
 	{
@@ -90,7 +94,7 @@ struct Ap {
 	/* ---- the access point ---- */
 	Bytes rsn()
 	{
-		Bytes r = B({ 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, net == kRequired ? 0xc0 : net ? 0x80 : 0, 0 });
+		Bytes r = B({ 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, akm, net == kRequired ? 0xc0 : net ? 0x80 : 0, 0 });
 		if (net) r += B({ 0, 0, 0, 0x0f, 0xac, 6 });
 		return B({ 48, (int)r.size() }) + r;
 	}
@@ -106,10 +110,13 @@ struct Ap {
 			aes_key_wrap(&c, (const uint8_t *)kd.data(), kd.size() / 8, p + 99);
 			n = kd.size() + 8;
 		}
+		if (akm == 8) info &= ~7;
 		p[3] = (uint8_t)(95 + n); p[4] = 2; p[5] = (uint8_t)(info >> 8); p[6] = (uint8_t)info; p[8] = 16; p[16] = ++replay;
 		if (nonce) memset(p + 17, 0x33 + kid, 32);
 		p[98] = (uint8_t)n;
-		if (info & 0x100) {
+		if ((info & 0x100) && akm == 8) {
+			AES_CMAC_CTX h; AES_CMAC_Init(&h); AES_CMAC_SetKey(&h, ptk); AES_CMAC_Update(&h, p, (unsigned)(99 + n)); AES_CMAC_Final(p + 81, &h);
+		} else if (info & 0x100) {
 			HMAC_SHA1_CTX h; HMAC_SHA1_Init(&h, ptk, 16); HMAC_SHA1_Update(&h, p, (unsigned)(99 + n)); HMAC_SHA1_Final(d, &h);
 			memcpy(p + 81, d, 16);
 		}
@@ -128,6 +135,7 @@ struct Ap {
 	void heard(uint8_t sub, bool marked, bool enc, const uint8_t *q, uint32_t n)
 	{
 		if ((sub & 0x0c) == 0) sent.push_back({ sub, marked, enc, Bytes((const char *)q, n), nowMs() });
+		if (first && first(sub, q, n)) return;
 		if (sub == 0xb0) clear(0xb0, B({ 0, 0, 2, 0, 0, 0 }));
 		else if (sub == 0x00) {
 			if (refuse) { refuse--; clear(0x10, B({ 0x11, 0, (int)refuseSt, 0, 0, 0 }) + refuseIes); return; }
@@ -142,9 +150,10 @@ struct Ap {
 			memcpy(ctx, kUs, 6); memcpy(ctx + 6, kAp, 6);                          /* ours is the smaller */
 			bool less = memcmp(sn, an, 32) < 0;
 			memcpy(ctx + 12, less ? sn : an, 32); memcpy(ctx + 44, less ? an : sn, 32);
-			anx_wpa_prf(pmk, 32, (const uint8_t *)"Pairwise key expansion", 23 /* with its 0 */, ctx, 76, ptk, 48);
+			if (akm == 8) anx_kdf_sha256(pmk, 32, "Pairwise key expansion", ctx, 76, ptk, 48);
+			else anx_wpa_prf(pmk, 32, (const uint8_t *)"Pairwise key expansion", 23 /* with its 0 */, ctx, 76, ptk, 48);
 			up = true;
-			eapol(0x13ca, true, rsn() + groupKeys());
+			eapol(0x13ca, true, rsn() + xe3 + groupKeys());
 		}
 	}
 
@@ -211,7 +220,7 @@ struct Ap {
 		b->quitting = false;
 	}
 
-	int join(uint32_t flags = 0)
+	int join(uint32_t flags = 0, const char *pass = nullptr)
 	{
 		Bss &s = b->bss[0];
 		memset(&s, 0, sizeof s);
@@ -219,13 +228,14 @@ struct Ap {
 		memcpy(s.r.bssid, kAp, 6);
 		memcpy(s.r.ssid, "net", 3); s.r.ssidLen = 3;
 		s.r.channel = 6; s.r.rssi = -50; s.r.security = kWiFiSecWPA2PSK; s.r.beaconInterval = 100; s.r.capability = 0x11;
-		Bytes r = rsn();
+		Bytes r = rsn() + xe;
 		memcpy(s.ies, r.data(), r.size()); s.r.iesLen = (uint16_t)r.size();
 		s.seenAt = nowMs();
 		WiFiJoinParams p;
 		memset(&p, 0, sizeof p);
 		memcpy(p.ssid, "net", 3); p.ssidLen = 3; p.security = kWiFiSecWPA2PSK; p.flags = flags; p.hasPMK = true;
 		memcpy(p.pmk, pmk, 32);
+		if (pass) { p.hasPMK = false; p.security = akm == 8 ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK; strlcpy(p.passphrase, pass, sizeof p.passphrase); }
 		up = false; replay = 0; kid = 0;
 		return b->doJoin(p);
 	}

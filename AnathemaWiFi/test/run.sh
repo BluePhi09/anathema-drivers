@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.." || exit 1
 t=$(mktemp -d) || exit 1
 . test/red.sh; trap 'red_end test/run.sh; r=$?; rm -rf "$t"; exit $r' EXIT
 CF="-Wno-pointer-sign -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -g -fsanitize=address,undefined"
-clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c test/test_wpa.c -o "$t/test_wpa"
-clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c test/test_pmf.c -o "$t/test_pmf"
+clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c test/test_wpa.c -o "$t/test_wpa"
+clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c test/test_pmf.c -o "$t/test_pmf"
 "$t/test_pmf"
 "$t/test_wpa"
 clang $CF test/test_ccmp_replay.c -o "$t/test_ccmp_replay"
@@ -53,7 +53,7 @@ for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw8
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/$(basename $f).o"; O="$O $t/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
@@ -66,7 +66,7 @@ clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_
 # the Intel driver's own source on a stand-in for IOKit (test/host): management frames anybody can write
 sh test/host/forward.sh "$t/mgmt"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/mgmt/$(basename $f).o"; O="$O $t/mgmt/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_mgmt.cpp $O -o "$t/test_mgmt"
@@ -90,7 +90,7 @@ clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 # the Intel driver's own source on a stand-in for IOKit (test/host): a new key waits until the card has sent what it holds
 sh test/host/forward.sh "$t/rekey"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/$(basename $f).o"; O="$O $t/rekey/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
@@ -99,9 +99,14 @@ OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_pmf_drv.cpp $O -o "$t/test_pmf_drv"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_pmf_drv"
 OBJS=$O INC=$t/rekey bash test/mutants_pmf_drv.sh
+clang $CF -O1 src/crypto/{sha2,sha1,hmac,ec_p256_m31}.c src/wpa/sae.c test/host/test_sae.c -o "$t/test_sae"
+"$t/test_sae"
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_sae_drv.cpp $O -o "$t/test_sae_drv"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_sae_drv"
+OBJS=$O INC=$t/rekey bash test/mutants_sae.sh
 # the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt76/{mt76_fw,mt76_air}.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c src/mt76/{mt76_fw,mt76_air}.c; do
 	clang $CF -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
@@ -116,7 +121,7 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_groupkey"
 OBJS=$O INC=$t/rekey bash test/mutants_groupkey.sh
 # and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c src/iwl/bss_params.c; do
 	clang $CF -w -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/q-$(basename $f).o"; O="$O $t/rekey/q-$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
@@ -125,7 +130,7 @@ OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
 bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
 sh test/host/forward.sh "$t/rekey"
-OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,wpa,pmf,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
+OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31,wpa,pmf,sae,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
 for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89"; do
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"

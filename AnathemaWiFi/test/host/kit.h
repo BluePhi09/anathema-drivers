@@ -44,8 +44,10 @@ static inline void IOLog(const char *fmt, ...)
 }
 /* the boot arguments of the made-up PC: none, unless a test names one with a number */
 inline const char *kitBootArg = nullptr; inline uint32_t kitBootVal = 0;
+inline const char *kitBootArg2 = nullptr;       /* a second one, always 1 */
 static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
 {
+	if (kitBootArg2 && !strcmp(n, kitBootArg2) && len == 4) { *(uint32_t *)v = 1; return true; }
 	if (!kitBootArg || strcmp(n, kitBootArg) || len != 4) return false;
 	memcpy(v, &kitBootVal, 4); return true;
 }

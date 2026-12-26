@@ -32,6 +32,13 @@ int main()
 	/* nor a key that merely looks like text, of the finished kind too */
 	for (uint32_t c = 0; c < 20; c++) if (c != 10) { WiFiJoinParams p{}; CHECK(!anxJoinKeyPSK(p, c, n, key, 0, none) && !p.hasPMK && !p.passphrase[0]); }
 	{ WiFiJoinParams p{}; memcpy(p.passphrase, pw, n); memcpy(p.pmk, pmk, 32); anxWipe(&p, sizeof p); WiFiJoinParams z{}; CHECK(!memcmp(&p, &z, sizeof p)); }
+	/* WPA3: the password alone, as short as one byte, and UTF-8; never a finished key */
+	{ WiFiJoinParams p{}; set("\xc3\xa4"); CHECK(anxJoinPasswordSAE(p, 10, 2, key) && !p.hasPMK && !strcmp(p.passphrase, "\xc3\xa4")); }
+	{ WiFiJoinParams p{}; memset(key, 'x', sizeof key); CHECK(anxJoinPasswordSAE(p, 10, 63, key) && strlen(p.passphrase) == 63); }
+	const uint32_t wrong3[] = { 0, 64, 0xffffffffu };
+	for (uint32_t l : wrong3) { WiFiJoinParams p{}; CHECK(!anxJoinPasswordSAE(p, 10, l, key) && !p.passphrase[0]); }
+	key[3] = 0; { WiFiJoinParams p{}; CHECK(!anxJoinPasswordSAE(p, 10, 12, key) && !p.passphrase[0]); }
+	{ WiFiJoinParams p{}; CHECK(!anxJoinPasswordSAE(p, 6, 32, pmk) && !p.hasPMK && !p.passphrase[0]); }
 	if (!bad) printf("test_join_key: ok\n");
 	return bad;
 }

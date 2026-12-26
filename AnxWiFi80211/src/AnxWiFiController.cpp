@@ -1004,6 +1004,9 @@ IOReturn AnxWiFiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
 	/* protected management frames (802.11w). Never announced for a card whose driver does not check them */
 	if (caps.flags & kCapProtectedMgmt)
 		d->caps[52 / 8] |= 1 << (52 % 8);
+	/* WPA3-Personal: only a driver that does the authentication itself, which so far needs a boot argument (anxwifi_sae=1) */
+	if ((caps.securities & kWiFiSecWPA3SAE) && (caps.flags & kCapProtectedMgmt))
+		d->caps[75 / 8] |= 1 << (75 % 8);
 	return kIOReturnSuccess;
 }
 
@@ -1277,6 +1280,12 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 			return kAnxBadArgument;
 		}
 		p.security = kWiFiSecWPA2PSK;
+	} else if (authUpper == kAuthUpperWPA3SAE && (caps.securities & kWiFiSecWPA3SAE)) {
+		if (!anxJoinPasswordSAE(p, key->cipher, key->key_len, key->key)) {
+			ALOG("WCL_ASSOCIATE: no usable password for a WPA3 network (cipher %u len %u)", key->cipher, key->key_len);
+			return kAnxBadArgument;
+		}
+		p.security = kWiFiSecWPA3SAE;
 	} else {
 		ALOG("WCL_ASSOCIATE: auth_upper 0x%x not supported", authUpper);
 		return kAnxUnsupported;

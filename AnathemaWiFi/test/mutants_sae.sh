@@ -1,0 +1,62 @@
+#!/bin/bash
+# mutants_sae.sh: each check of WPA3-Personal taken out once; test_sae (sae.c, the curve) or test_sae_drv (wpa.c, the driver)
+# must notice every time. From run.sh: OBJS (the driver's C objects), INC (the forwarding headers). JOBS at a time
+cd "$(dirname "$0")/.." || exit 1
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+C="src/crypto/sha2.c src/crypto/sha1.c src/crypto/hmac.c src/crypto/ec_p256_m31.c src/wpa/sae.c test/host/test_sae.c"
+S=src/wpa/sae.c; W=src/wpa/wpa.c; B=src/iwl/IwlBackend.cpp; E=src/crypto/ec_p256_m31.c; n=0
+one() {         # N FILE WHAT FROM TO
+	t=$d/$1/AnathemaWiFi; mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/$1/"
+	grep -qF -- "$4" "$2" || { echo "'$4' is not in $2" > "$d/$1.bad"; return; }
+	F=$4 T=$5 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t' "$2" > "$t/$2"
+	case $2 in
+	$S|$E) (cd "$t" && nice -n 39 clang -w -O2 $C -o "$d/$1.x") || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
+	*) nice -n 39 clang -w -O1 -g -fsanitize=address,undefined -c "$t/$W" -o "$d/$1.o" &&
+	   nice -n 39 clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_sae_drv.cpp" $(echo $OBJS | tr ' ' '\n' | grep -v '/wpa\.c\.o$') "$d/$1.o" -o "$d/$1.x" || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
+	esac
+	ASAN_OPTIONS=detect_leaks=0 timeout 300 "$d/$1.x" > /dev/null 2>&1 && echo "NOT caught: $3" > "$d/$1.bad"
+	rm -rf "$d/$1" "$d/$1.x"
+}
+try() { n=$((n + 1)); while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-6}" ]; do wait -n; done; one $n "$@" & }
+try $S 'its scalar out of range' '!scalar_good(scalar) || !timing' '!timing'
+try $S 'our scalar sent back' '!timingsafe_bcmp(scalar, s->scalar, 32) || ' ''
+try $S 'our element sent back' ' || !timingsafe_bcmp(element, s->element, 64)' ''
+try $S 'the confirm is not compared' '	if (!same)' '	if (0)'
+try $S 'a confirm compared in part' 'timingsafe_bcmp(mac, f + 2, 32)' 'timingsafe_bcmp(mac, f + 2, 31)'
+try $S 'a second commit' 'if (s->state != ANX_SAE_COMMITTED)
+			return ANX_SAE_IGNORED;' ''
+try $S 'the other form' 'st != (s->h2e ? ST_H2E : ST_OK) || ' ''
+try $S 'another group' ' || le16(f) != GROUP || !tail' ' || !tail'
+try $S 'rejected groups' '			return 0;
+		n -= 2u' '			;
+		n -= 2u'
+try $S 'tokens without end' 's->tokens >= ANX_SAE_TOKENS' '0'
+try $S 'the first good try does not stay' 'good & (found ^ 1)' 'good'
+try $S 'the sign of y' 'x, seed[31] & 1)' 'x, 0)'
+try $S 'scalar 0 and 1 of our own' 'if (!scalar_good(s->scalar))' 'if (0)'
+try $S 'the carry of the sum' 'pick(c | (less ^ 1)' 'pick((less ^ 1)'
+try $S 'not wiped' '	explicit_bzero(s, sizeof *s);' ''
+try $S 'a sum of nothing' 'ok &= br_ec_p256_m31.add(a, b, 65, GROUP);' 'br_ec_p256_m31.add(a, b, 65, GROUP);'
+try $E 'u = 0' 'CCOPY(zero, x1, t, sizeof t);' ''
+try $E 'x beyond the prime' 'ok = reduce_final_f256(x) ^ 1;' 'reduce_final_f256(x); ok = 1;'
+try $W 'the offer taken out of the beacon' 'n != (size_t)w->ap_xe_len' '0'
+try $W 'required, not said' '	if (required)' '	if (0)'
+try $W 'the MIC of WPA2' '	if (sae) {
+		AES_CMAC' '	if (0) {
+		AES_CMAC'
+try $B 'the switch does nothing' 'wpa3 && saeCan' 'wpa3'
+try $B 'announced without the switch' '(saeCan ? kWiFiSecWPA3SAE : 0)' 'kWiFiSecWPA3SAE'
+try $B 'without the other switch' 'saeCan = pmfCan && ' 'saeCan = '
+try $B 'without protected management frames' '!(p.flags & kJoinExternalSupplicant), wpa3);' '!(p.flags & kJoinExternalSupplicant), 0);'
+try $B 'where it is not offered' 'if (!anx_sae_offered(' 'if (0 && !anx_sae_offered('
+try $B 'our confirm is forgotten' 'if (saeGot && send) {' 'if (0) {'
+try $B 'commits without end' 'commits >= 3 + (int)sae.tokens' 'false'
+try $B 'the exchange stays in memory' '		anxWipe(&sae, sizeof sae);
+		if (r) {' '		if (r) {'
+try $B 'the first frame counts' '		if (saeWanted && sub == 0xb0) {' '		if (saeWanted && sub == 0xb0 && !saeGot) {'
+try $B 'a full queue' 'saeGot < 4 && ' ''
+try $B 'quitting' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (false)'
+try $B 'a wrong password is not named' '	if (wrong) {' '	if (false) {'
+wait
+r=0; for i in $(seq 1 $n); do [ -f "$d/$i.bad" ] && { r=1; echo "mutants_sae: $(cat "$d/$i.bad")"; }; done
+[ $r = 0 ] && echo "mutants_sae: all $n caught"; exit $r

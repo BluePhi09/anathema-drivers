@@ -32,3 +32,16 @@ static inline bool anxJoinKeyPSK(WiFiJoinParams &p, uint32_t cipher, uint32_t le
 	p.passphrase[len] = 0;
 	return true;
 }
+
+/* the password of a WPA3 network (SAE has no finished key): 1 to 63 bytes, any of them but 0. UTF-8 stays as macOS wrote it */
+static inline bool anxJoinPasswordSAE(WiFiJoinParams &p, uint32_t cipher, uint32_t len, const uint8_t *key)
+{
+	if (cipher != kAnxCipherPassword || !len || len > kWiFiMaxPassphrase)
+		return false;
+	for (uint32_t i = 0; i < len; i++)
+		if (!key[i])
+			return false;
+	memcpy(p.passphrase, key, len);
+	p.passphrase[len] = 0;
+	return true;
+}

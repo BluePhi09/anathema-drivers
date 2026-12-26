@@ -61,7 +61,7 @@ enum WiFiSecurity : uint32_t {
 	kWiFiSecWPAPSK = 1u << 1,     /* reported in scans only (WPA1/TKIP) */
 	kWiFiSecWPA2PSK = 1u << 2,    /* RSN, AKM PSK, CCMP */
 	kWiFiSecWPA2Enterprise = 1u << 3, /* RSN, AKM 802.1X: needs kJoinExternalSupplicant */
-	kWiFiSecWPA3SAE = 1u << 4,    /* reported in scans only for now */
+	kWiFiSecWPA3SAE = 1u << 4,    /* reported in scans; joins only by a driver that lists it in its securities, with passphrase */
 };
 
 enum WiFiBand : uint8_t { kWiFiBand2GHz = 0, kWiFiBand5GHz = 1, kWiFiBand6GHz = 2 };

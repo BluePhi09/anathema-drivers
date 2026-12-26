@@ -9,7 +9,7 @@ while IFS='@' read -r file from to; do
 	[ -n "$file" ] || continue
 	cp src/wpa/pmf.c src/wpa/wpa.c "$t/src/wpa/"
 	F=$from T=$to perl -0pi -e 'BEGIN{($f,$r)=@ENV{qw(F T)}} $c=s/\Q$f\E/$r/; END{exit !$c}' "$t/src/wpa/$file" || { echo "NOT FOUND $from"; bad=1; continue; }
-	(cd "$t"; clang -w -fsanitize=address -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c test/test_pmf.c -o m) || { echo "DOES NOT BUILD $from"; bad=1; continue; }
+	(cd "$t"; clang -w -fsanitize=address -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c test/test_pmf.c -o m) || { echo "DOES NOT BUILD $from"; bad=1; continue; }
 	n=$((n + 1))
 	if "$t/m" >"$t/out"; then echo "NOT NOTICED $from"; bad=1; fi
 done <<'M'
