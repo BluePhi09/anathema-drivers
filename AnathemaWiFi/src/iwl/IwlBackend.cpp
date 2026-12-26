@@ -315,6 +315,15 @@ public:
 	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
 	volatile bool irqOn = false;
 	volatile bool irqHeld = false;        /* switched off by interrupt() for a moment, pollTick() switches it on again */
+	uint8_t msixAt = 0;                   /* where the PCI configuration has the MSI-X control word */
+	/* the mask over all vectors: the card then keeps its messages to itself, one waits until the mask is gone */
+	void irqMask(bool closed)
+	{
+		uint16_t c = msixAt ? pci->configRead16(msixAt + 2) : 0xffff;
+		if (c == 0xffff || !(c & 0x8000) || !!(c & 0x4000) == closed)
+			return;                 /* no card there, MSI-X off, or nothing to change */
+		pci->configWrite16(msixAt + 2, closed ? c | 0x4000 : c & ~0x4000);
+	}
 	void irqSwitch(bool on)
 	{
 		if (!irq || on == irqOn)
@@ -322,6 +331,8 @@ public:
 		irqOn = on;
 		__sync_synchronize();
 		irqHeld = false;
+		if (on)
+			irqMask(false);         /* also one that a sleep brought back, or a hold just before the switch */
 		if (on) irq->enable(); else irq->disable();
 	}
 	void irqRelease()
@@ -330,6 +341,7 @@ public:
 			return;
 		irqHeld = false;
 		irq->enable();
+		irqMask(false);
 		__sync_synchronize();
 		if (!irqOn) {                   /* the control thread switched it off meanwhile */
 			irq->disable();
@@ -974,6 +986,8 @@ bool IwlBackend::attach()
 	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
 	stopMaster();
 	swReset();
+	if (irqIndex >= 0 && !pci->findPCICapability(kIOPCIMSIXCapability, &msixAt))
+		msixAt = 0;
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
@@ -1353,13 +1367,15 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	/* MSI-X auto-masks the vector after it fires: unmask vector 0. But not at once if nothing came of it time and
 	 * again: a card whose causes read as zero, or as some old value, never gets them taken back, sends the next message
 	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then. A card that
-	 * sends messages whether its vector is closed or not (20000 in a second kept 1.3 processors busy) is not listened
-	 * to at all until then: a message nobody waits for costs next to nothing, the thread and the registers cost it all */
+	 * sends messages whether its vector is closed or not (20000 in a second kept 1.3 processors busy) has all
+	 * its messages masked in the PCI configuration until then. To stop listening alone saves nothing: measured, the
+	 * delivery costs a whole processor */
 	irqEmpty = rxRead != before ? 0 : irqEmpty + 1;
 	if (irq && irqEmpty >= kEmptyIrqs) {
 		if (irqOn && !irqHeld) {
 			irqHeld = true;
 			irq->disable();
+			irqMask(true);
 		}
 		return;
 	}

@@ -236,23 +236,38 @@ static void lostMessage(IwlBackend *b)
 		CHECK(wait() == 5, "causes always read %u: next look only in %u ms", stale, wait());
 		b->irqEmpty = 0;
 	}
-	/* messages without end, whatever the vector: only a source that is switched off keeps the thread out of it */
+	/* messages without end, whatever the vector: the source is switched off, and the card's messages are masked in the
+	 * PCI configuration, or their delivery alone costs a processor */
 	{
 		uint32_t n = b->irqCount;
+		const uint8_t at = 0xb0, oldAt = b->msixAt;
+		auto control = [&] { return b->pci->configRead16(at + 2); };
+		b->msixAt = at;
+		b->pci->configWrite16(at + 2, 0x800f);
 		for (int look = 0; look < 200; look++) {
 			for (int i = 0; i < 100; i++) if (b->irq->on) b->interrupt(nullptr, 0);
 			b->pollTick(b->poller);
 			CHECK(b->irq->on, "messages without end: not listened to after look %d", look);
+			CHECK(control() == 0x800f, "messages without end: control word 0x%04x after look %d", control(), look);
 			CHECK(wait() == 5, "messages without end: next look only in %u ms", wait());
 		}
 		CHECK(b->irqCount - n < 1000, "messages without end: the thread ran %u times in a second", b->irqCount - n);
 		while (b->irq->on && b->irqCount - n < 100000) b->interrupt(nullptr, 0);
 		CHECK(!b->irq->on, "messages without end: still listened to");
+		CHECK(control() == 0xc00f, "messages without end: the card still sends them, control word 0x%04x", control());
 		b->irqSwitch(false);
 		for (int i = 0; i < 3; i++) b->pollTick(b->poller);
 		CHECK(!b->irq->on, "the poll switched on what the control thread switched off");
 		b->irqSwitch(true);
 		CHECK(b->irq->on, "switched on, and not listened to");
+		CHECK(control() == 0x800f, "switched on, and still masked: control word 0x%04x", control());
+		for (uint16_t gone : { (uint16_t)0xffff, (uint16_t)0x000f }) {  /* no card there, or one that lost its configuration */
+			b->pci->configWrite16(at + 2, gone);
+			b->irqMask(true); b->irqMask(false);
+			CHECK(control() == gone, "control word 0x%04x became 0x%04x", gone, control());
+		}
+		b->pci->configWrite16(at + 2, 0);
+		b->msixAt = oldAt;
 		b->irqEmpty = 0;
 	}
 	b->irqSwitch(false);
