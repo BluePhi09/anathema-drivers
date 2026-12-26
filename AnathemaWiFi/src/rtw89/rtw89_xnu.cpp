@@ -82,7 +82,8 @@ bool work(bool hard)
 	return all & RTW_LNX_WORK;
 }
 
-void onIrq(OSObject *, IOInterruptEventSource *, int)
+/* COUNT: macOS makes one call of the interrupts that came since the last one */
+void onIrq(OSObject *, IOInterruptEventSource *, int count)
 {
 	uint64_t now = rtw_os_now_ns();
 	card.irqs++;
@@ -90,7 +91,8 @@ void onIrq(OSObject *, IOInterruptEventSource *, int)
 		card.burstAt = now;
 		card.burst = 0;
 	}
-	if (++card.burst > kStormIrqs && card.polling && card.irq && !card.stormEnd) {
+	card.burst += count > 0 ? (uint32_t)count : 1;
+	if (card.burst > kStormIrqs && card.polling && card.irq && !card.stormEnd) {
 		card.stormEnd = now + kStormSeconds * 1000000000ull;
 		card.irq->disable();
 		card.poller->setTimeoutMS(kStormMs);
