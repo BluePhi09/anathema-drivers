@@ -65,7 +65,7 @@ def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
                 if (n / "qt").exists(): break
                 time.sleep(0.1)
         r = subprocess.run((["nsenter", "-t", str(q.pid), "-U", "-n", "--preserve-credentials", "env", "TAP=1"] if tap else []) + [exe, row, n / "qt", n / "qmp", n, ram, *args], stdout=subprocess.PIPE, text=True, errors="replace", timeout=limit)
-        return r.returncode, r.stdout + ("" if r.stdout else (n / "err").read_text()[:400])
+        return r.returncode, r.stdout + ("" if r.stdout and "QEMU went away" not in r.stdout else (n / "err").read_text()[-400:])
     except subprocess.TimeoutExpired as e: return 99, (e.stdout or b"").decode(errors="replace") + "FAIL  no end\n"
     finally: q.kill(); q.wait(); ram.unlink(); shutil.rmtree(n)
 

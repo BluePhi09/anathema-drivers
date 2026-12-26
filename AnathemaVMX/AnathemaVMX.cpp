@@ -42,6 +42,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -200,6 +201,10 @@ private:
     bool counts;         /* it has written its counters for us before, see askCounters() */
     uint32_t silent;     /* seconds in a row it did not */
     AnaCard card;        /* is it there, when to try again */
+    AnaStorm storm;
+    bool irqOff;             /* interrupts without end: ours is off, see rest() */
+    uint16_t msiControl;
+    uint32_t polls;          /* looks at the rings meanwhile */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     const char *intrName;
 
@@ -234,6 +239,8 @@ private:
     void hwStop();
     void maskIntr();
     void unmaskIntr();
+    void irqOn(bool on);
+    void rest();
     void events();
 
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
@@ -465,6 +472,28 @@ void AnathemaVMX::maskIntr() {
     wr0(VMXNET3_BAR0_IMASK(0), 1);
 }
 
+/* Our interrupt: the wired line at IOKit, messages at the device's PCI side. The device is masked first and stays so: with
+ * its messages off it would raise its wired line, and QEMU ends the whole VM when they come back on while that is up. */
+void AnathemaVMX::irqOn(bool on) {
+    if (!irq || on != irqOff) return;
+    irqOff = !on;
+    if (!on) wr0(VMXNET3_BAR0_IMASK(0), 1);
+    if (!legacy) anaPCIMute(pci, !on, &msiControl);
+    else if (on) irq->enable();
+    else irq->disable();
+    if (on) anaStormFrom(&storm);
+}
+
+/* Interrupts without end: do without them for a while, tick() looks at the rings. */
+void AnathemaVMX::rest() {
+    irqOn(false);
+    if (!running) return;
+    anaRest(&card);
+    if (card.lull == 1) LOG("interrupts without end, doing without it for now");
+    polls = 0;
+    timer->setTimeoutMS(ANA_POLL_MS);
+}
+
 /*
  * Does the device still work for us? Its registers can't tell: what we gave it can't be read back, and one that lost its power
  * for a moment, or whose registers never change again, answers like a healthy one. But only a device that knows where our memory
@@ -559,6 +588,7 @@ bool AnathemaVMX::hwInit() {
     wr0(VMXNET3_BAR0_RXH2(0), rx[1].fill);
     setFilter(true);
     updateLink();
+    irqOn(true);
     unmaskIntr();
     return true;
 }
@@ -829,18 +859,21 @@ bool AnathemaVMX::filter(IOFilterInterruptEventSource *) {
         uint32_t ours = rd1(VMXNET3_BAR1_INTR);
         if (!ours || ours == 0xFFFFFFFF) return false;   /* a shared line, not ours; or the device is gone */
     }
+    anaCame(&storm);
     if (activeMask) wr0(VMXNET3_BAR0_IMASK(0), 1);
     return true;
 }
 
 void AnathemaVMX::interrupt(IOInterruptEventSource *, int) {
+    uint32_t sent = txDone, got = rxDone;
+    bool more = false;
+    if (running) { txeof(); more = rxeof(); events(); }
+    /* only those for nothing count: the device sets its own pace, there is no most for the others */
+    if (!irqOff && anaStorm(&storm, more || sent != txDone || got != rxDone, 0)) rest();
     if (!running) return;
-    txeof();
-    bool more = rxeof();
-    events();
     if (queue && txFree() >= kMaxTxDesc) queue->service(IOBasicOutputQueue::kServiceAsync);
     if (more) irq->signalInterrupt();   /* let others have the work loop, the interrupt stays masked */
-    else wr0(VMXNET3_BAR0_IMASK(0), 0);
+    else if (!irqOff) wr0(VMXNET3_BAR0_IMASK(0), 0);
 }
 
 /* does the system send on what arrives here? */
@@ -857,6 +890,12 @@ bool AnathemaVMX::isForwarding() {
  * card would stay silent for ever), and everything that needs the device set up again. */
 void AnathemaVMX::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
+        if (running) interrupt(NULL, 0);
+        src->setTimeoutMS(ANA_POLL_MS);
+        return;
+    }
+    if (anaRested(&card)) irqOn(true);
     forwarding = isForwarding();
     if (running && !anaAnswers(&card)) {
         if (anaFailed(&card)) LOG("the device does not answer any more");
@@ -901,14 +940,14 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
         if (lro != wantLro()) { LOG("large receive %s", lro ? "off: frames are sent on" : "on again"); needReset = true; }
     }
     /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress1, running && !needReset)) card.next = 0;
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress1, running && !needReset && !irqOff)) card.next = 0;
     if (running && !needReset) {
         anaFine(&card);
     } else if (anaAgain(&card)) {
         hwInit();
         if (queue && running) queue->service(IOBasicOutputQueue::kServiceAsync);
     }
-    src->setTimeoutMS(1000);
+    src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
 }
 
 /* ---- IOKit glue */
@@ -1049,6 +1088,7 @@ void AnathemaVMX::stop(IOService *provider) {
     if (bar0 && ds) hwStop();
     enabled = false;
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
+    irqOn(true);             /* the next driver finds the device's messages as we did */
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
     if (pci) pci->close(this);
