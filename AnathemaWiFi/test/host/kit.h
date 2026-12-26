@@ -15,6 +15,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/types.h>
+#include <map>
 
 typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef int32_t SInt32;
 typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size_t; typedef int kern_return_t; typedef int wait_result_t;
@@ -28,6 +29,7 @@ inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
+inline bool kitDmaPageHigh = false;             /* a piece of one page or less lies above 4 GiB, whatever the mask (as in macOS 27.3) */
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
 inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to answer while the driver waits */
@@ -124,6 +126,8 @@ static inline IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHan
 struct sleepWakeNote { unsigned long returnValue; };
 
 inline void *kernel_task = nullptr;
+struct IOBufferMemoryDescriptor;
+inline std::map<uint64_t, IOBufferMemoryDescriptor *> kitDmaAt;         /* by the address the card uses */
 struct IOBufferMemoryDescriptor : OSObject {
 	uint8_t *va = nullptr; uint64_t pa = 0; size_t len = 0;
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t)
@@ -132,14 +136,24 @@ struct IOBufferMemoryDescriptor : OSObject {
 		if (++kitDmaCalls == kitDmaFail || n > kitDmaMax) return nullptr;
 		auto *m = new IOBufferMemoryDescriptor;
 		m->va = (uint8_t *)aligned_alloc(4096, (n + 4095) & ~4095ull); m->len = n; m->pa = next; next += (n + 8191) & ~4095ull;
+		if (kitDmaPageHigh && n <= 4096) m->pa += 1ull << 32;
+		kitDmaAt[m->pa] = m;
 		kitDmaLive++;
 		return m;
 	}
-	~IOBufferMemoryDescriptor() override { ::free(va); kitDmaLive--; }
+	~IOBufferMemoryDescriptor() override { kitDmaAt.erase(pa); ::free(va); kitDmaLive--; }
 	IOReturn prepare() { return 0; } IOReturn complete() { return 0; }
 	void *getBytesNoCopy() { return va; } uint64_t getLength() { return len; }
 	uint64_t getPhysicalSegment(uint64_t o, uint64_t *n, unsigned) { *n = len - o; return pa + o; }
 };
+/* what the card finds at an address: null when not all of it lies in one piece */
+static inline uint8_t *kitDma(uint64_t pa, size_t n)
+{
+	auto i = kitDmaAt.upper_bound(pa);
+	if (i == kitDmaAt.begin()) return nullptr;
+	auto *m = (--i)->second;
+	return pa + n <= m->pa + m->len ? m->va + (pa - m->pa) : nullptr;
+}
 typedef uint64_t IOByteCount, mach_vm_address_t; typedef void *event_t;
 static inline void clock_absolutetime_interval_to_deadline(uint64_t n, uint64_t *d) { *d = kitNs + n; }
 enum { kIODMACommandOutputHost64 = 1 };

@@ -99,6 +99,17 @@ struct DmaBlock {
 	size_t len;
 };
 
+/* A ring's packet buffers. Each one has its own address in its descriptor, so only each by itself has to be in one piece:
+ * they come in pieces of two pages. The firmware may be read from the disk long after the start, and by then macOS has
+ * no 512 KB in a row below 4 GiB left (seen on 4 GB). Two pages, not one: see allocDma */
+struct BufPool {
+	enum { kPiece = 8192, kPieces = 128 };
+	DmaBlock piece[kPieces];
+	uint32_t size;              /* of a buffer; kPiece is a multiple of it */
+	uint8_t *va(uint32_t i) const { return piece[i / (kPiece / size)].va + i % (kPiece / size) * size; }
+	uint32_t pa(uint32_t i) const { return (uint32_t)piece[i / (kPiece / size)].pa + i % (kPiece / size) * size; }
+};
+
 struct MtDesc {                     /* struct mt76_desc */
 	volatile uint32_t buf0, ctrl, buf1, info;
 };
@@ -106,7 +117,8 @@ struct MtDesc {                     /* struct mt76_desc */
 #include "mt76_diag.h"
 
 struct RxRing {
-	DmaBlock desc, bufs;
+	DmaBlock desc;
+	BufPool bufs;
 	uint32_t n, tail;
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
@@ -216,9 +228,10 @@ public:
 	char regCountry[2] = { '0', '0' };      /* what the firmware was given */
 
 	/* DMA: the rings live as long as the object once allocated */
-	DmaBlock descPool{};                /* every descriptor ring, in one block */
-	DmaBlock txDesc{}, tokenBufs{}, fwdlDesc{}, fwdlBufs{}, mcuDesc{}, mcuBufs{};
-	RxRing rx[3];                       /* events before the firmware runs, frames, events after */
+	DmaBlock descPool{};                /* the short descriptor rings, in one block */
+	DmaBlock txDesc{}, fwdlDesc{}, mcuDesc{};
+	BufPool tokenBufs{}, fwdlBufs{}, mcuBufs{};
+	RxRing rx[3]{};                      /* events before the firmware runs, frames, events after */
 	uint32_t txCpu = 0, fwdlCpu = 0, mcuCpu = 0;
 	uint16_t tokenFree[kTokens];
 	uint32_t tokenFreeN = 0;
@@ -320,6 +333,8 @@ public:
 
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
+	bool allocBufs(BufPool &p, uint32_t n, uint32_t size);
+	void freeBufs(BufPool &p);
 	bool allocRings();
 
 	bool ownChip(bool host);
@@ -489,7 +504,7 @@ bool Mt76Backend::allocDma(DmaBlock &b, size_t len)
 {
 	/* the descriptors take 32-bit addresses (Linux: dma_set_mask 32): below 4 GiB by the mask, and contiguous. Only for
 	 * buffers of several pages: 27.3 ignores the mask for one page or less (seen: 4096 bytes at 0x13992f000), which is
-	 * why the rings share one block (allocRings) */
+	 * why the short rings share one block (allocRings) */
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg = {};
 	UInt32 n = 1;
@@ -520,7 +535,26 @@ void Mt76Backend::freeDma(DmaBlock &b)
 	b.va = nullptr;
 }
 
-/* a ring's descriptors, from the shared block (its size is known: a constant of this file) */
+bool Mt76Backend::allocBufs(BufPool &p, uint32_t n, uint32_t size)
+{
+	uint32_t per = BufPool::kPiece / size;
+
+	if (BufPool::kPiece % size || n > per * BufPool::kPieces)
+		return false;
+	p.size = size;
+	for (uint32_t i = 0; i * per < n; i++)
+		if (!allocDma(p.piece[i], BufPool::kPiece))
+			return false;
+	return true;
+}
+
+void Mt76Backend::freeBufs(BufPool &p)
+{
+	for (auto &b : p.piece)
+		freeDma(b);
+}
+
+/* a short ring's descriptors, from the shared block (its size is known: a constant of this file) */
 static bool carve(DmaBlock &pool, size_t &at, DmaBlock &out, size_t len)
 {
 	if (!pool.va || at + len > pool.len)
@@ -534,6 +568,8 @@ static bool carve(DmaBlock &pool, size_t &at, DmaBlock &out, size_t len)
 	return true;
 }
 
+/* A descriptor ring has one base address and must be in one piece: the two long ones take two pages each, the four short
+ * ones share two. So nothing here asks for more than two pages in a row */
 bool Mt76Backend::allocRings()
 {
 	if (txDesc.va)
@@ -542,17 +578,19 @@ bool Mt76Backend::allocRings()
 		{ kRxEventRing, MT7921_RXQ_MCU_WM }, { kRxDataRing, MT7921_RXQ_DATA }, { kRxEventRing, MT7921_RXQ_MCU_WM2 },
 	};
 	size_t at = 0;
-	if (!allocDma(descPool, 64 * 1024) || !carve(descPool, at, txDesc, kTxRingSize * sizeof(MtDesc)) ||
+	static_assert(kTxRingSize * sizeof(MtDesc) == 8192 && kRxDataRing * sizeof(MtDesc) == 8192, "two pages, not one");
+	if (!allocDma(descPool, 8192) || !allocDma(txDesc, kTxRingSize * sizeof(MtDesc)) ||
 	    !carve(descPool, at, fwdlDesc, kFwdlRingSize * sizeof(MtDesc)) ||
 	    !carve(descPool, at, mcuDesc, kMcuRingSize * sizeof(MtDesc)) ||
-	    !allocDma(tokenBufs, (size_t)kTokens * kTokenBuf) || !allocDma(fwdlBufs, (size_t)kFwdlRingSize * kFwdlChunk) ||
-	    !allocDma(mcuBufs, (size_t)kMcuRingSize * kMcuBuf))
+	    !allocBufs(tokenBufs, kTokens, kTokenBuf) || !allocBufs(fwdlBufs, kFwdlRingSize, kFwdlChunk) ||
+	    !allocBufs(mcuBufs, kMcuRingSize, kMcuBuf))
 		return false;
 	for (int i = 0; i < 3; i++) {
+		size_t len = rxs[i].n * sizeof(MtDesc);
 		rx[i].n = rxs[i].n;
 		rx[i].reg = MT_RX_RING(rxs[i].ring);
-		if (!carve(descPool, at, rx[i].desc, rx[i].n * sizeof(MtDesc)) ||
-		    !allocDma(rx[i].bufs, (size_t)rx[i].n * kRxBuf))
+		if (!(rxs[i].n == kRxDataRing ? allocDma(rx[i].desc, len) : carve(descPool, at, rx[i].desc, len)) ||
+		    !allocBufs(rx[i].bufs, rx[i].n, kRxBuf))
 			return false;
 	}
 	return true;
@@ -665,8 +703,8 @@ Mt76Backend::~Mt76Backend()
 	anaPCIQuiet(pci);
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
-	for (auto &r : rx) freeDma(r.bufs);
-	freeDma(tokenBufs); freeDma(fwdlBufs); freeDma(mcuBufs); freeDma(descPool);
+	for (auto &r : rx) { freeBufs(r.bufs); freeDma(r.desc); }
+	freeBufs(tokenBufs); freeBufs(fwdlBufs); freeBufs(mcuBufs); freeDma(txDesc); freeDma(descPool);
 	OSSafeReleaseNULL(map);
 	if (mcuLock) IOLockFree(mcuLock);
 	if (evLock) IOLockFree(evLock);
@@ -758,7 +796,7 @@ void Mt76Backend::resetRings()
 	for (auto &r : rx) {
 		MtDesc *d = (MtDesc *)r.desc.va;
 		for (uint32_t i = 0; i < r.n; i++) {
-			d[i].buf0 = (uint32_t)(r.bufs.pa + (uint64_t)i * kRxBuf);
+			d[i].buf0 = r.bufs.pa(i);
 			d[i].buf1 = 0;
 			d[i].info = 0;
 			d[i].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);
@@ -870,10 +908,10 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		/* one buffer per packet: the MAC was told to keep frames below 1536 bytes. A longer one is dropped whole: what
 		 * its later buffers hold is frame, not a packet's head */
 		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
-		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va + (size_t)i * kRxBuf,
+		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va(i),
 		    len <= kRxBuf ? len : kRxBuf, 24);
 		if (last && !r.skip && len >= 4 && len <= kRxBuf)
-			handlePacket(r.bufs.va + (size_t)i * kRxBuf, len);
+			handlePacket(r.bufs.va(i), len);
 		else if (last)
 			stats.rxErrors++;
 		r.skip = !last;
@@ -963,7 +1001,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		IOSleep(1);
 	}
 	uint32_t i = mcuCpu;
-	uint8_t *b = mcuBufs.va + (size_t)i * kMcuBuf;
+	uint8_t *b = mcuBufs.va(i);
 	MtDesc *d = (MtDesc *)mcuDesc.va + i;
 
 	mcuSeq = (uint8_t)((mcuSeq + 1) & 0xf);
@@ -1010,7 +1048,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 	mcuRespLen = 0;
 	IOLockUnlock(evLock);
 
-	d->buf0 = (uint32_t)(mcuBufs.pa + (uint64_t)i * kMcuBuf);
+	d->buf0 = mcuBufs.pa(i);
 	d->buf1 = 0;
 	d->info = 0;
 	d->ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, hdr + len) | MT_DMA_CTL_LAST_SEC0;
@@ -1068,9 +1106,9 @@ bool Mt76Backend::sendChunk(const uint8_t *data, uint32_t len)
 			return false;
 		IOSleep(1);
 	}
-	memcpy(fwdlBufs.va + (size_t)fwdlCpu * kFwdlChunk, data, len);
+	memcpy(fwdlBufs.va(fwdlCpu), data, len);
 	MtDesc *d = (MtDesc *)fwdlDesc.va + fwdlCpu;
-	d->buf0 = (uint32_t)(fwdlBufs.pa + (uint64_t)fwdlCpu * kFwdlChunk);
+	d->buf0 = fwdlBufs.pa(fwdlCpu);
 	d->buf1 = 0;
 	d->info = 0;
 	d->ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, len) | MT_DMA_CTL_LAST_SEC0;
@@ -2210,9 +2248,9 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	uint16_t seq = (uint16_t)((txSeq++ & 0xfff) << 4);
 	IOSimpleLockUnlock(txLock);
 
-	uint8_t *b = tokenBufs.va + (size_t)t * kTokenBuf;
+	uint8_t *b = tokenBufs.va(t);
 	uint8_t *fr = b + MT_TXD_SIZE + sizeof(struct mt76_connac_hw_txp);
-	uint32_t pa = (uint32_t)(tokenBufs.pa + (uint64_t)t * kTokenBuf);
+	uint32_t pa = tokenBufs.pa(t);
 	memcpy(fr, frame, len);
 	wle16(fr + 22, seq);
 

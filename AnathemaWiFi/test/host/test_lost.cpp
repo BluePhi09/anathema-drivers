@@ -65,7 +65,7 @@ struct Card {
 	{
 		for (; rd != b->txCpu; rd = (rd + 1) % kTxRingSize) {
 			const MtDesc *d = (const MtDesc *)b->txDesc.va + rd;
-			const uint8_t *p = b->tokenBufs.va + (d->buf0 - (uint32_t)b->tokenBufs.pa);
+			const uint8_t *p = kitDma(d->buf0, kTokenBuf);
 			const auto *x = (const struct mt76_connac_hw_txp *)(p + MT_TXD_SIZE);
 			const uint8_t *f = p + MT_TXD_SIZE + sizeof *x;
 			has.push_back({ (uint16_t)(x->msdu_id[0] & 0x7fff), (f[0] & 0x0c) == 8, f[0] == 0x48, ++seen });
