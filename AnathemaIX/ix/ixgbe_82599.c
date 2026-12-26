@@ -233,7 +233,12 @@ int32_t ixgbe_setup_sfp_modules_82599(struct ixgbe_hw *hw)
 
 		if (hw->eeprom.ops.read(hw, ++data_offset, &data_value))
 			goto setup_sfp_err;
+		/* A card that always reads the same never gives the end mark: ended by the time, and not in one go. */
 		while (data_value != 0xffff) {
+			if (!anaInTime(hw->card))
+				goto setup_sfp_err;
+			if (data_offset % 128 == 0)
+				msec_delay(1);
 			IXGBE_WRITE_REG(hw, IXGBE_CORECTL, data_value);
 			IXGBE_WRITE_FLUSH(hw);
 			if (hw->eeprom.ops.read(hw, ++data_offset, &data_value))

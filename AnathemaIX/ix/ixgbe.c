@@ -545,6 +545,10 @@ int32_t ixgbe_init_hw_generic(struct ixgbe_hw *hw)
 	/* Reset the hardware */
 	status = hw->mac.ops.reset_hw(hw);
 
+	/* no time left for some thousand registers: the caller asks the same */
+	if (!anaInTime(hw->card))
+		return IXGBE_ERR_RESET_FAILED;
+
 	if (status == IXGBE_SUCCESS || status == IXGBE_ERR_SFP_NOT_PRESENT) {
 		/* Start the HW */
 		status = hw->mac.ops.start_hw(hw);

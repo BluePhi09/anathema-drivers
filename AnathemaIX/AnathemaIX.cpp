@@ -544,7 +544,7 @@ bool AnathemaIX::hwInit() {
     if (lost) wakeChip();
     hwStop();
     IXGBE_WRITE_REG(&hw, IXGBE_TDLEN(0), 0);
-    if (holdsRings()) return false;   /* it takes nothing from us: old values, and we would build on them */
+    if (holdsRings() || !anaInTime(&card)) return false;   /* it takes nothing from us: old values, and we would build on them */
 
     /* reprogram the RAR[0] in case the address was changed (setHardwareAddress) */
     ixgbe_set_rar(&hw, 0, hw.mac.addr, 0, IXGBE_RAH_AV);
@@ -556,6 +556,7 @@ bool AnathemaIX::hwInit() {
     txProd = txCons = 0;
 
     ixgbe_init_hw(&hw);
+    if (!anaInTime(&card)) return false;   /* the tables that follow are some thousand registers */
     initTransmitUnits();
 
     /* ixgbe_setup_receive_ring and ixgbe_rxfill: every descriptor gets its own fixed buffer */

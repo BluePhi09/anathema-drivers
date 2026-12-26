@@ -425,6 +425,14 @@ int main(int argc, char **argv) {
 		linkWait(12000); for (auto &k : kinds) { lose(k.n, k.twice); for (int i = 0; i < 4; i++) { go(700); inject(950000 + i); usleep(2000); } go(3000); traffic(k.what); }
 	}
 	if (on("lost-irq")) { linkWait(12000); go(1200); inject(960000); usleep(5000); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0; go(1200, false); unsigned n = isrs; for (int i = 0; i < 5; i++) { inject(960001 + i); usleep(3000); go(20, true, false); } check(isrs >= n + 3, "interrupts go on after one that was lost (%u for 5 frames)", isrs - n); }
+	if (on("tx-hole")) {   // the frames leave, but what the card reports about them never arrives in memory
+		auto lose = [&](unsigned n) { std::vector<uint8_t> was; atBell = [&] { was.assign(ram + heapBase, ram + heap); }; unsigned i = 0;
+			for (; i < n && waiting.empty(); i++) { was.clear(); queueFrame(serial++); usleep(300); if (!was.empty()) memcpy(ram + heapBase, &was[0], was.size()); }
+			atBell = nullptr; return i; };
+		linkWait(12000);
+		for (unsigned n : {1u, 100u, 20000u}) { go(1200); unsigned r = resets, sent = lose(n); bool full = !waiting.empty(); if (full != (n == 20000)) printf("note  tx-hole: %u frames, the ring is %sfull\n", sent, full ? "" : "not ");   // AQ and RGE never fill it
+			for (int i = 0; i < 9; i++) go(1000); check(waiting.empty(), "%u reports lost: the frames that waited are sent 9 s later (%zu left, %u resets)", sent, waiting.size(), resets - r); traffic("after lost transmit reports"); }
+	}
 	if (on("large") && tap) {      // frames of 64 KB go down whole and come up whole
 		static const L4 t4 = {false, false, 0, 12, 0}, t6 = {true, false, 0, 12, 0}; linkWait(12000);
 		for (auto &k : {t4, t6}) for (size_t n : {3000, 20000, 65000}) {
