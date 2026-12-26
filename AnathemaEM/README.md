@@ -6,7 +6,7 @@ An `IOEthernetController` for Intel's gigabit parts that OpenBSD's em(4) drives,
 |---|---|---|
 | `em_i210` | I210, I211 | 1533, 1534, 1535, 157b (flashless), 1539 (I211) |
 | `em_i350`, `em_82576` | I350, 82576 | 1521; 10c9, 10e8, 1526, 150a |
-| `em_82574`, `em_82540` | 82574L/LA, 82540EM | 10d3, 10f6; 100e |
+| `em_82574`, `em_82540`, `em_82545` | 82574L/LA, 82540EM, 82545EM (copper) | 10d3, 10f6; 100e; 100f |
 | `em_pchlan`, `em_pch2lan` | 82577LM/LC, 82578DM/DC (Ibex Peak), 82579LM/V (Cougar/Panther Point) | 10ea, 10eb, 10ef, 10f0; 1502, 1503 |
 | `em_pch_lpt` | I217-LM/V, I218-LM/V (Lynx Point, Wildcat Point) | 153a, 153b, 155a, 1559, 15a0-15a3 |
 | `em_pch_spt` | I219 on Sunrise Point and Lewisburg, two Comet Point IDs | 156f, 1570, 15b7, 15b8, 15b9, 15d6, 15d7, 15d8, 15e3, 0d53, 0d55 |
