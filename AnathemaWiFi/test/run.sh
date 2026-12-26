@@ -89,6 +89,10 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# a new group key there, on a chip that says which key a frame was under, one that doesn't, and one that is wrong
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_groupkey.cpp $O -o "$t/test_groupkey"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_groupkey"
+OBJS=$O INC=$t/rekey bash test/mutants_groupkey.sh
 # and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
 O=
 for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
