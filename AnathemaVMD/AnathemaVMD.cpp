@@ -40,6 +40,9 @@
 #define LOG(f, ...) IOLog("AnathemaVMD: " f "\n", ##__VA_ARGS__)
 
 enum { kChildVectors = 128, kMostPerDevice = 8, kMostOwn = 8 };
+/* Our vectors are numbered after the last one the processors have. With 0 for "no number" AnathemaACPIPlatform handed us its
+ * vectors from 0x70 on, those of the PC's own drives among them, and every drive timed out. */
+enum { kVectorBase = 0x200 };
 
 /* Interrupt messages of the devices behind the VMD end in the VMD, which fires one of its own MSI-X vectors. Several devices
  * can share one, and nothing says who it was: all of them are asked. */
@@ -74,7 +77,7 @@ AnathemaVMDInterrupts *AnathemaVMDInterrupts::make(unsigned first, unsigned coun
 	char n[48]; snprintf(n, sizeof n, "AnathemaVMDInterrupts-%llx", id);
 	c->name = OSSymbol::withCString(n); c->first = first; c->count = count;
 	memset(c->route, 0xff, sizeof c->route);
-	if (!c->name || !c->init(kChildVectors, 0, 0)) { c->release(); return nullptr; }
+	if (!c->name || !c->init(kChildVectors, kVectorBase, 0)) { c->release(); return nullptr; }
 	return c;
 }
 const OSSymbol *AnathemaVMDInterrupts::copyName(const IORegistryPlane *) const { name->retain(); return name; }
@@ -264,7 +267,7 @@ public:
 		if (f->isEqualTo("GetMessagedInterruptController")) { *(IOPCIMessagedInterruptController **)b = vmd->interrupts; return kIOReturnSuccess; }
 		if (f->isEqualTo("GetMessagedInterruptAddress")) {
 			uint32_t *m = (uint32_t *)d;
-			m[0] = vmd->interrupts->message((unsigned)(uintptr_t)c); m[1] = m[2] = 0;
+			m[0] = vmd->interrupts->message((unsigned)(uintptr_t)c - kVectorBase); m[1] = m[2] = 0;
 			return kIOReturnSuccess;
 		}
 		if (f->isEqualTo("ResolvePCIInterrupt") || f->isEqualTo("SetDeviceInterrupts")) return kIOReturnUnsupported;
