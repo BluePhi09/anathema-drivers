@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+// Memory below 4 GB for Apple's AppleUSBEHCI on PCs.
+//
+// 27.3's kernel has no pool of low pages any more (shared/dma_low.h), and Macs hide that behind their IOMMU: AppleUSBEHCI
+// gets its lists and descriptors from anywhere and writes the lower halves of their addresses into the controller, which
+// then reads and writes foreign memory. Five imports of AppleUSBEHCI (two allocators; prepare, complete and
+// createCopyBuffer of its DMA commands) have to be bound to the functions below, for that kext only. The linker has no
+// rule for that yet: so far a test copy of the kext with changed import names does it.
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMapper.h>
+#include "../shared/dma_low.h"
+
+static IOBufferMemoryDescriptor *checked(IOBufferMemoryDescriptor *md, vm_size_t capacity, const char *who)
+{
+	IOByteCount seg = 0;
+	addr64_t pa = md ? md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone) : 0;
+	if (md && (seg < capacity || !anaDmaIsBelow(ANA_DMA_4G, pa, capacity))) {
+		IOLog("AnathemaUSB2: %s: %llu bytes at 0x%llx, not below 4 GB\n", who, (uint64_t)capacity, pa);
+		OSSafeReleaseNULL(md);
+	}
+	return md;
+}
+
+// what the linker binds in place of IOBufferMemoryDescriptor::inTaskWithPhysicalMask
+class IOBufferMemoryDescriptorLow {
+public:
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t task, IOOptionBits options, mach_vm_size_t capacity,
+	    mach_vm_address_t mask) __asm__("_AnathemaUSB2_inTaskWithPhysicalMask");
+};
+IOBufferMemoryDescriptor *IOBufferMemoryDescriptorLow::inTaskWithPhysicalMask(task_t task, IOOptionBits options,
+    mach_vm_size_t capacity, mach_vm_address_t mask)
+{
+	IOLog("AnathemaUSB2: mask task %d options 0x%x capacity 0x%llx mask 0x%llx\n", task == kernel_task, options, capacity, mask);
+	mach_vm_size_t bytes = capacity < 2 * PAGE_SIZE ? 2 * PAGE_SIZE : capacity;
+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(task, options | kIOMemoryPhysicallyContiguous,
+	    bytes, mask & 0xFFFFFFFFULL & ~(uint64_t)PAGE_MASK);
+	if (md) md->setLength(capacity);
+	return checked(md, capacity, "mask");
+}
+
+// The class is Apple's; only the public initialiser of its superclass is used on a fresh object. It is all that is left
+// of it without an IOMMU.
+class AppleUSBHostDMABufferMemoryDescriptor : public IOBufferMemoryDescriptor {
+public:
+	static IOBufferMemoryDescriptor *inTaskWithOptionsLo(task_t task, IOOptionBits options, vm_size_t capacity,
+	    vm_offset_t alignment, unsigned int spec, IOMapper *mapper)
+	    __asm__("_AnathemaUSB2_buffer_inTaskWithOptions");
+	static bool initLow(IOBufferMemoryDescriptor *md, task_t task, IOOptionBits options, vm_size_t bytes, vm_offset_t alignment)
+	{
+		return static_cast<AppleUSBHostDMABufferMemoryDescriptor *>(md)->initWithPhysicalMask(task, options, bytes, alignment,
+		    0xFFFFFFFFULL & ~(uint64_t)PAGE_MASK);
+	}
+};
+IOBufferMemoryDescriptor *AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptionsLo(task_t task, IOOptionBits options,
+    vm_size_t capacity, vm_offset_t alignment, unsigned int spec, IOMapper *mapper)
+{
+	IOLog("AnathemaUSB2: options task %d options 0x%x capacity 0x%lx alignment 0x%lx spec 0x%x mapper %d\n", task == kernel_task,
+	    options, capacity, alignment, spec, mapper != NULL);
+	OSObject *o = OSMetaClass::allocClassWithName("AppleUSBHostDMABufferMemoryDescriptor");
+	IOBufferMemoryDescriptor *md = OSDynamicCast(IOBufferMemoryDescriptor, o);
+	if (!md) {
+		OSSafeReleaseNULL(o);
+		return NULL;
+	}
+	vm_size_t bytes = capacity < 2 * PAGE_SIZE ? 2 * PAGE_SIZE : capacity;
+	if (!initLow(md, task, options | kIOMemoryPhysicallyContiguous, bytes, alignment)) {
+		md->release();
+		return NULL;
+	}
+	md->setLength(capacity);
+	return checked(md, capacity, "options");
+}
+
+// Data. Pages above 4 GB go through a copy; IODMACommand makes it from KMA_LOMEM pages, which are not low either. So a
+// command whose memory reaches above 4 GB is told to copy everything (synchronize(kForceDoubleBuffer), public), and the
+// buffer for that comes from here: AppleUSBEHCI's own command classes inherit both functions through imports.
+// Buffers are kept and used again: a paging transfer must not have to look for contiguous memory.
+#define KEEP 64
+static struct { IOBufferMemoryDescriptor *md; } kept[KEEP];
+static IOLock *keptLock;
+
+static IOBufferMemoryDescriptor *takeKept(IODirection direction, uint64_t length)
+{
+	int best = -1;
+	for (int i = 0; i < KEEP; i++) {
+		IOBufferMemoryDescriptor *md = kept[i].md;
+		// ours is the only reference left: the command that had it has let go
+		if (md && md->getRetainCount() == 1 && md->getCapacity() >= length &&
+		    (best < 0 || md->getCapacity() < kept[best].md->getCapacity())) best = i;
+	}
+	if (best < 0) return NULL;
+	kept[best].md->retain();
+	kept[best].md->setLength(length);
+	kept[best].md->setDirection(direction);
+	return kept[best].md;
+}
+
+extern "C" IOBufferMemoryDescriptor *copyBuffer(IODMACommand *, IODirection direction, UInt64 length)
+    __asm__("_AnathemaUSB2_createCopyBuffer");
+extern "C" IOBufferMemoryDescriptor *copyBuffer(IODMACommand *, IODirection direction, UInt64 length)
+{
+	if (!length || length > (32ULL << 20)) return NULL;
+	IOLockLock(keptLock);
+	IOBufferMemoryDescriptor *md = takeKept(direction, length);
+	if (!md) {
+		uint64_t bytes = 2 * PAGE_SIZE;
+		while (bytes < length) bytes *= 2;
+		md = checked(anaDmaBelow(ANA_DMA_4G, bytes), bytes, "copy buffer");
+		if (md) {
+			md->setLength(length);
+			md->setDirection(direction);
+			for (int i = 0; i < KEEP; i++)
+				if (!kept[i].md) {
+					md->retain();
+					kept[i].md = md;
+					break;
+				}
+		}
+	}
+	IOLockUnlock(keptLock);
+	// a short read hands the whole buffer back: nothing of the last transfer may be in it
+	if (md && direction != kIODirectionOut) bzero(md->getBytesNoCopy(), length);
+	return md;
+}
+
+extern "C" {
+IOReturn applePrepare(IODMACommand *, UInt64 offset, UInt64 length, bool flush, bool sync)
+    __asm__("__ZN22AppleUSBHostDMACommand7prepareEyybb");
+IOReturn appleComplete(IODMACommand *, bool invalidate, bool sync) __asm__("__ZN22AppleUSBHostDMACommand8completeEbb");
+IOReturn lowPrepare(IODMACommand *, UInt64 offset, UInt64 length, bool flush, bool sync) __asm__("_AnathemaUSB2_prepare");
+IOReturn lowComplete(IODMACommand *, bool invalidate, bool sync) __asm__("_AnathemaUSB2_complete");
+}
+
+// commands that are being switched to a full copy: synchronize() calls complete() and prepare() again
+static IODMACommand *switching[16];
+static bool isSwitching(IODMACommand *c)
+{
+	for (auto &s : switching)
+		if (__atomic_load_n(&s, __ATOMIC_ACQUIRE) == c) return true;
+	return false;
+}
+
+static bool reachesAbove(const IOMemoryDescriptor *m, uint64_t offset, uint64_t length)
+{
+	IOMemoryDescriptor *md = const_cast<IOMemoryDescriptor *>(m);
+	uint64_t end = length ? offset + length : md->getLength();
+	while (offset < end) {
+		IOByteCount seg = 0;
+		addr64_t pa = md->getPhysicalSegment(offset, &seg, kIOMemoryMapperNone);
+		if (!pa || !seg) return false;
+		if (seg > end - offset) seg = end - offset;
+		if (!anaDmaIsBelow(ANA_DMA_4G, pa, seg)) return true;
+		offset += seg;
+	}
+	return false;
+}
+
+IOReturn lowPrepare(IODMACommand *c, UInt64 offset, UInt64 length, bool flush, bool sync)
+{
+	IOReturn ret = applePrepare(c, offset, length, flush, sync);
+	const IOMemoryDescriptor *md = c->getMemoryDescriptor();
+	if (ret != kIOReturnSuccess || isSwitching(c) || !md || !reachesAbove(md, offset, length)) return ret;
+	for (auto &s : switching) {
+		IODMACommand *none = NULL;
+		if (!__atomic_compare_exchange_n(&s, &none, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+		ret = c->synchronize(IODMACommand::kForceDoubleBuffer);
+		__atomic_store_n(&s, (IODMACommand *)NULL, __ATOMIC_RELEASE);
+		return ret;
+	}
+	appleComplete(c, false, false);
+	return kIOReturnNoResources;
+}
+
+IOReturn lowComplete(IODMACommand *c, bool invalidate, bool sync)
+{
+	// nothing was transferred yet: the first copy's pages hold whatever was in them
+	return appleComplete(c, invalidate, sync && !isSwitching(c));
+}
+
+extern "C" kern_return_t usb2_start(kmod_info_t *, void *)
+{
+	keptLock = IOLockAlloc();
+	if (!keptLock) return KERN_RESOURCE_SHORTAGE;
+	// so that a full, scattered memory later on does not stop a root disk behind such a controller
+	static const uint32_t early[] = { 8192, 8192, 8192, 8192, 65536, 65536, 131072, 131072, 1 << 20, 1 << 20 };
+	for (unsigned i = 0; i < sizeof(early) / sizeof(early[0]); i++) kept[i].md = checked(anaDmaBelow(ANA_DMA_4G, early[i]), early[i], "start");
+	return KERN_SUCCESS;
+}
+
+extern "C" kern_return_t usb2_stop(kmod_info_t *, void *)
+{
+	return KERN_FAILURE; // AppleUSBEHCI's classes point into this kext
+}
