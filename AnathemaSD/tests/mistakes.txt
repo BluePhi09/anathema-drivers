@@ -1,0 +1,112 @@
+sdhc.cpp	if (fChanged) return SD_ENXIO;	;
+sdhc.cpp	if (fChanged) { e = SD_ENXIO; goto out; }	;
+sdhc.cpp	if (e) softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);	;
+sdhc.cpp	(left ? 0 : SDHC_ADMA2_END)	0
+sdhc.cpp	fBaseKHz / div > khz; div *= 2	fBaseKHz / div / 2 > khz; div *= 2
+sdhc.cpp	if (fCaps >> 30 == 1) return SD_ENXIO;	;
+sdhc.cpp	(fStatus & SDHC_TRANSFER_COMPLETE)	false
+sdcard.cpp	if (write && fReadOnly) return SD_EROFS;	;
+sdcard.cpp	fHC ? block : block << 9	block
+sdcard.cpp	count > fBlocks - block	false
+sdcard.cpp	errors |= c.stopResp & R1_ERRORS;	;
+sdcard.cpp	if (st == STATE_DATA || st == STATE_RCV || st == STATE_PRG)	if (st || !st)
+sdcard.cpp	if (errors & R1_WP_VIOLATION) return SD_EROFS;	;
+sdcard.cpp	fKHz = 25000;\n\t\t\t(void)fHost->clock(fKHz, true);	;
+sdcard.cpp	e = waitReady(write ? 2000 : 500, &errors);	;
+sdcard.cpp	(b[16] & 15) == SD_ACCESS_MODE_SDR25	true
+sdcard.cpp	if (cmd(MMC_STOP_TRANSMISSION, 0, SD_R1, NULL) == SD_ENXIO) return SD_ENXIO;	;
+sdcard.cpp	if (w) return w == SD_ENXIO ? w : e;	;
+rtsx.cpp	if (fChanged) return SD_ENXIO;\n\t\tif (fStatus	;\nif (fStatus
+rtsx.cpp	if ((*(volatile uint8_t *)fList & want) != want) return false;	;
+rtsx.cpp	return (irq & RTSX_DMA_DONE_INT) || !(dma & RTSX_DMA_BUSY);	return true;
+rtsx.cpp	(irq & RTSX_DMA_DONE_INT) || 	
+rtsx.cpp	return (stat1 & (in ? RTSX_SD_CRC16_ERR : RTSX_SD_CRC_WRITE_ERR)) ? SD_EIO : SD_OK;	return SD_OK;
+rtsx.cpp	if (e) softReset();	;
+rtsx.cpp	(b[1] & 0x3f) != op	false
+rtsx.cpp	if (!e && bytes && (c->resp[0] & R1_ERRORS)) return SD_EIO;	;
+rtsx.cpp	c->stopResp = stop[0];	;
+rtsx.cpp	if (now > end || sdHurry(fOS)) {\n\t\t\tif (fStatus)	if (0) {\nif (fStatus)
+rtsx.cpp	if (now > end) {\n\t\t\tif (!fStuck &&	if (0) {\nif (!fStuck &&
+rtsx.cpp	if (fStuck && (e = settle(val))) return e;	
+rtsx.cpp	int e = settle(&old);	int e = 0; (void)old; fStuck = false;
+rtsx.cpp	{ fStuck = false; *val = (uint8_t)v; return SD_OK; }	{ *val = (uint8_t)v; return SD_OK; }
+rtsx.cpp	fTypeC ? RTSX_PULL_CTL_ENABLE3_TYPE_C : 	
+rtsx.cpp	write(RTSX_LDO_VCC_CFG1, RTSX_LDO_VCC_TUNE_MASK, RTSX_LDO_VCC_3V3)	0
+rtsx.cpp	clear(RTSX_NFTS_TX_CTRL, RTSX_INT_READ_CLR)	0
+rtsx.cpp	slow ? RTSX_CLK_DIVIDE_128 : RTSX_CLK_DIVIDE_0	RTSX_CLK_DIVIDE_0
+rtsx.cpp	khz < 50000 ? RTSX_CLK_DIV_4	khz < 25000 ? RTSX_CLK_DIV_4
+rtsx.cpp	\tif (s & RTSX_SD_INT) fChanged = true;	
+rtsx.cpp	if (s & BIPR_WANT) sdWrite(fOS, RTSX_BIPR, 4, s & BIPR_WANT);	;
+rtsx.cpp	\tfStatus = 0;\n\t__sync	__sync
+rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, 0);\n\treturn true;	return true;
+rtsx.cpp	|| !(s & RTSX_SD_INT)) sdWaitIrq	&& !(s & RTSX_SD_INT)) sdWaitIrq
+rtsx.cpp	int e = wait(RTSX_SD_TRANSFER_END, true, 5000);	int e = wait(RTSX_SD_TRANSFER_END, false, 5000);
+rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, BIPR_WANT);	;
+rtsx.cpp	!(sdCfgRead(fOS, RTSX_CFG_BOARD, 4) & RTSX_CFG_BOARD_UNSET)	true
+rtsx.cpp	RTSX_CFG_WP_REVERSED ? RTSX_WP_TURN	RTSX_CFG_CD_REVERSED ? RTSX_WP_TURN
+rtsx.cpp	RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0	RTSX_CFG_CD_REVERSED ? 0 : 0
+rtsx.cpp	RTSX_PETXCFG_SW, RTSX_WP	RTSX_PETXCFG, RTSX_WP
+rtsx.cpp	RTSX_WP_TURN | RTSX_CD_TURN, turn	turn, turn
+rtsx.cpp	{ 0x522a, RTSX_F_BOARD	{ 0x522a, 0
+rtsx.cpp	if (fUnclean) return fGone	if (false) return fGone
+rtsx.cpp	fUnclean = e != 0;	fUnclean = false;
+witness.cpp	h ^= h >> 32;	return h;
+witness.cpp	for (int i = 0; i < SMALL; i++) fSmall[i].piece = fSmall[i].when = 0;	;
+witness.cpp	fLarge[fNextLarge++ % LARGE] = z;	;
+witness.cpp	if (count > 128) {	if (0) {
+witness.cpp	if (fSmall[i].when < fSmall[at].when) at = i;	;
+witness.cpp	if (count > size - block) count = size - block;	;
+witness.cpp	count < fMax ? (uint32_t)count : fMax;	(uint32_t)count;
+witness.cpp	sdNow() > fEnd	0
+witness.cpp	fItems == ITEMS ||	
+witness.cpp	if (count > fLeft) count = fLeft;	;
+witness.cpp	if (!(n >> 31) && base < 1ULL << 32) region	;if (0) region
+witness.cpp	if (n > fMax) n = fMax;	;
+witness.cpp	(uint64_t)(root - 2) * cluster, n)	(uint64_t)root * cluster, n)
+witness.cpp	i < maps; i++	i < 0; i++
+witness.cpp	region(fat, size * sector);	;
+witness.cpp	(void)add(fat + size * tables * sector,	(void)add(fat + size * sector,
+witness.cpp	if (root >= 2) (void)add(data	if (0) (void)add(data
+witness.cpp	if (next < half || next >= size) next = half;	next = half;
+witness.cpp	if (journal < 1ULL << 32) (void)add(at + journal, 8);	;
+witness.cpp	n < VOLUMES; i += size	n < 99; i += size
+witness.cpp	a + PIECE <= (uint64_t)fItem[i].block + fItem[i].count) return;	0) return;
+witness.cpp	fKnown = !fError && fItems;	fKnown = true;
+witness.cpp	if (sdNow() > end) return SD_ETIMEDOUT;	;
+witness.cpp	if (e) return e;\n\t\tif (sum	if (e) { *same = true; return e; }\n\t\tif (sum
+witness.cpp	!= fItem[i].hash) return SD_OK;	!= fItem[i].hash) break;
+witness.cpp	fKnown = false;                                         /* good for one sleep */	;
+rtsx.cpp	if (now > end || sdHurry(fOS)) {	if (now > end) {
+rtsx.cpp	if (++turns > 64) sdSleep(1); 	;
+rtsx.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
+rtsx.cpp	if (!fHush) sdLog("cannot write phy register");	sdLog("cannot write phy register");
+rtsx.cpp	if (!fStuck && !fHush) sdLog("a register	sdLog("a register
+sdhc.cpp	if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (sdNow() > end) return SD_ETIMEDOUT;
+sdhc.cpp	if (now > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (now > end) return SD_ETIMEDOUT;
+sdhc.cpp	if (++turns > 64) sdSleep(1); 	;
+sdhc.cpp	if (sdHurry(fOS) || !fEnabled) return SD_ETIMEDOUT;	if (!fEnabled) return SD_ETIMEDOUT;
+sdhc.cpp	if (sdHurry(fOS) || !fEnabled) return SD_ETIMEDOUT;	if (sdHurry(fOS)) return SD_ETIMEDOUT;
+sdhc.cpp	\tif (!answers()) return SD_ENXIO;\n	;
+sdhc.cpp	if (!(fEnabled & SDHC_COMMAND_COMPLETE) || !answers()) return SD_ENXIO;	;
+sdhc.cpp	return fEnabled && sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled;	return true;
+sdhc.cpp	return fEnabled && sdRead(	return sdRead(
+sdcard.cpp	for (int i = 0; i < 3; i++) if (fit(host))	for (int i = 0; i < 1; i++) if (fit(host))
+sdcard.cpp	fUp = host->answers() && !host->start();	fUp = host->answers();
+sdcard.cpp	\thost->hush(true);	;
+sdcard.cpp	if (fLooks < 20) fLooks++; else fPause = 1;	fPause = 1;
+sdcard.cpp	if (fPause < 64) fPause *= 2;	fPause *= 2;
+sdcard.cpp	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;	;
+sdcard.h	fTries < 3 ? fPauses[fTries++] : 0	fPauses[0]
+sdcard.h	return fWait && !--fWait;	return !fWait || !--fWait;
+sdcard.h	void init() { fTries = fWait = 0; }	void init() { fWait = 0; }
+sdhc.cpp	turns++ < 20	true
+sdhc.cpp	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) fEnabled = 0;	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) ;
+sdhc.cpp	e == SD_ETIMEDOUT && !sdHurry(fOS) &&	
+sdhc.cpp	sdHurry(fOS) || !fEnabled	sdHurry(fOS)
+sdcard.cpp	if (r[i] != fCSD[i]) return SD_EIO;	;
+sdcard.cpp	if (!sameCard(r)) return SD_EIO;	;
+sdcard.cpp	open < 2	open < 3
+sdcard.cpp	fSince < 3000000 ? fShort + 1 : 0	fSince < 3000000 ? fShort + 1 : fShort
+sdcard.cpp	fShort > 3 ? fShort - 3 : 0	fShort
+sdcard.cpp	n < 4 ? 1000000ULL << n : 8000000	1000000ULL << n
+sdcard.h	return fUp && host->answers() && host->started()	return host->answers() && host->started()
