@@ -16,7 +16,8 @@ Q=src/qwx/qwx.c; bad=0; n=0
 try() {         # WHAT, the text, what it becomes
 	F1=$2 T=$3 perl -0pe '$f = quotemeta $ENV{F1}; s/$f/$ENV{T}/' "$Q" > "$t/$Q"
 	cmp -s "$Q" "$t/$Q" && { echo "nomem_qwx: '$2' is not in $Q"; bad=1; return; }
-	n=$((n + 1)); run 1 0; grep -q '^FAIL' "$t/out" || { echo "NOT caught: $1"; bad=1; }
+	n=$((n + 1)); run 1 0; rc=$?; grep -q '^FAIL' "$t/out" && return
+	bad=1; [ $rc = 124 ] && echo "no result, not over after 900 s: $1" || echo "NOT caught: $1"
 }
 try 'send places' 'if (tx_ring->data == NULL)
 		return ENOMEM;' ''
@@ -32,7 +33,9 @@ try 'arrays of the pipes to the card left behind' 'pipe->src_ring && pipe->src_r
 try 'arrays of the pipes from the card left behind' 'pipe->dest_ring && pipe->dest_ring->per_transfer_context[0]' '0'
 try 'no refill without a whole packet' '	/* (no whole packet among them' '	if (!total_msdu_reaped) return 0;
 	/* (no whole packet among them'
-try 'pieces without an end left behind' 'if (purge || !total_msdu_reaped)' 'if (purge)'
+try 'pieces without an end left behind' 'if (purge || !total_msdu_reaped) {
+			while (' 'if (purge || !total_msdu_reaped) {
+			while (purge && '
 try 'places without memory forgotten' 'rx_ring->missing = num_remain;' ''
 try 'missing places never asked for again' 'req_entries + rx_ring->missing' 'req_entries'
 try 'a ring timer that is stopped never starts again' '	update_timer->started = 0;
