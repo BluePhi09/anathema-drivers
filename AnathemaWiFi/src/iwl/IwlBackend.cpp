@@ -311,13 +311,28 @@ public:
 	uint32_t irqCount = 0, pollFound = 0;
 	uint32_t irqEmpty = 0;                /* interrupts in a row that brought nothing received */
 	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
-	bool irqOn = false;
+	volatile bool irqOn = false;
+	volatile bool irqHeld = false;        /* switched off by interrupt() for a moment, pollTick() switches it on again */
 	void irqSwitch(bool on)
 	{
 		if (!irq || on == irqOn)
 			return;
 		irqOn = on;
+		__sync_synchronize();
+		irqHeld = false;
 		if (on) irq->enable(); else irq->disable();
+	}
+	void irqRelease()
+	{
+		if (!irqHeld || !irqOn)
+			return;
+		irqHeld = false;
+		irq->enable();
+		__sync_synchronize();
+		if (!irqOn) {                   /* the control thread switched it off meanwhile */
+			irq->disable();
+			irqHeld = true;
+		}
 	}
 
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
@@ -1334,10 +1349,17 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	rxHandle();
 	/* MSI-X auto-masks the vector after it fires: unmask vector 0. But not at once if nothing came of it time and
 	 * again: a card whose causes read as zero, or as some old value, never gets them taken back, sends the next message
-	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then */
+	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then. A card that
+	 * sends messages whether its vector is closed or not (20000 in a second kept 1.3 processors busy) is not listened
+	 * to at all until then: a message nobody waits for costs next to nothing, the thread and the registers cost it all */
 	irqEmpty = rxRead != before ? 0 : irqEmpty + 1;
-	if (irq && irqEmpty >= kEmptyIrqs)
+	if (irq && irqEmpty >= kEmptyIrqs) {
+		if (irqOn && !irqHeld) {
+			irqHeld = true;
+			irq->disable();
+		}
 		return;
+	}
 	wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
 }
 
@@ -1371,6 +1393,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		else if (pollSoon)
 			pollSoon--;
 		irqSeen = n;
+		irqRelease();
 	}
 	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
 }

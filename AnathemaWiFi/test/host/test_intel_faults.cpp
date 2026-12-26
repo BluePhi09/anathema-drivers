@@ -5,6 +5,8 @@
  *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with;
  *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened;
  *  - the card reads as zeros or as some old value, its causes too, so that they cannot be taken back: no endless interrupt;
+ *  - the card sends messages without end, its vector closed or not: they are not listened to until the next look;
+ *  - one frame's packet number is damaged, far too high: all after it are refused, and the link has to be made anew;
  *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
@@ -228,6 +230,25 @@ static void lostMessage(IwlBackend *b)
 		CHECK(b->irqCount - n < 200, "causes always read %u: %u interrupts in 20 looks, a processor does nothing else", stale, b->irqCount - n);
 		CHECK(!masked, "causes always read %u: the vector stays closed for good", stale);
 		CHECK(wait() == 5, "causes always read %u: next look only in %u ms", stale, wait());
+		b->irqEmpty = 0;
+	}
+	/* messages without end, whatever the vector: only a source that is switched off keeps the thread out of it */
+	{
+		uint32_t n = b->irqCount;
+		for (int look = 0; look < 200; look++) {
+			for (int i = 0; i < 100; i++) if (b->irq->on) b->interrupt(nullptr, 0);
+			b->pollTick(b->poller);
+			CHECK(b->irq->on, "messages without end: not listened to after look %d", look);
+			CHECK(wait() == 5, "messages without end: next look only in %u ms", wait());
+		}
+		CHECK(b->irqCount - n < 1000, "messages without end: the thread ran %u times in a second", b->irqCount - n);
+		while (b->irq->on && b->irqCount - n < 100000) b->interrupt(nullptr, 0);
+		CHECK(!b->irq->on, "messages without end: still listened to");
+		b->irqSwitch(false);
+		for (int i = 0; i < 3; i++) b->pollTick(b->poller);
+		CHECK(!b->irq->on, "the poll switched on what the control thread switched off");
+		b->irqSwitch(true);
+		CHECK(b->irq->on, "switched on, and not listened to");
 		b->irqEmpty = 0;
 	}
 	b->irqSwitch(false);
