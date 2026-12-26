@@ -90,6 +90,13 @@ static void stormy() {                // the card holds its line and reads nonse
 		check(a < 40000, "%s, line held for 10 s: %llu interrupts, at most 40000", n, (unsigned long long)a); again(n); costs(n);
 	}
 }
+static void heldLine() {              // the card is fine, only the line is held: by a broken neighbour, or by itself
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (irqMsi) { printf("note  its interrupts are messages, no line to hold\n"); return; }
+	check(works(), "before it"); uint64_t l = logged, a = filtered; storm = stuckIrq = true; use(30000); a = filtered - a; quietLog("line held", l, 3);
+	check(a < 40000, "line held for 30 s: %llu interrupts, at most 40000", (unsigned long long)a);
+	storm = false; check(works(), "works while the line is held"); stuckIrq = false; go(20000); a = isrs; check(works(), "works afterwards"); check(isrs > a, "and takes interrupts again"); costs("line held");
+	storm = stuckIrq = true; use(3000); upDown(false); upDown(true); storm = stuckIrq = false; check(works(), "down and up while the line is held"); alarm(0);
+}
 static void failing(Fault f, const char *name) {
 	guards = true; signal(SIGALRM, noEnd); nextFault = f; command = ccfg(4, 2) & ~4u; std::string n = name; bool odd = f == kRandom; unsigned tries = odd ? 24 : 10;
 	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
@@ -131,5 +138,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"held", heldLine}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };

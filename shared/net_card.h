@@ -15,7 +15,8 @@ struct AnaCard {
 	volatile uint32_t *alive;    // a register that is never all ones: the status register of all of Intel's chips
 	uint32_t left, spun, busy;   // microseconds: this call may still wait, spun since the last look, spun in this call
 	uint32_t pause, next, fine;  // seconds: between tries, until the next one, since the last trouble
-	uint32_t strange, idle;      // interrupts in a row that were not ours, and that brought no work
+	uint32_t strange, idle;      // interrupts this second that were not ours, and in a row that brought no work
+	uint32_t rest, lull, quiet;  // seconds: our line is off for so long, the last time it was, since then without a storm
 	bool gone;
 };
 
@@ -57,7 +58,7 @@ static inline bool anaFailed(struct AnaCard *c)
 	bool say = !c->pause;
 	c->pause = !c->pause ? 1 : c->pause < 16 ? c->pause * 2 : 16;
 	c->next = c->pause;
-	c->fine = c->strange = c->idle = 0;
+	c->fine = c->strange = c->idle = c->rest = 0;
 	return say;
 }
 
@@ -72,17 +73,23 @@ static inline bool anaAgain(struct AnaCard *c)
 static inline void anaFine(struct AnaCard *c)
 {
 	if (c->pause && ++c->fine >= 60) c->pause = 0;
+	if (c->lull && !c->rest && ++c->quiet >= 60) c->lull = 0;
 	c->strange = c->idle = 0;
 }
 
 /* A card that reads nonsense can hold its interrupt line for ever: nothing takes the cause away, and the interrupts keep a
  * processor or three busy and the timer from running. On a line (a message is sent once, it cannot get stuck):
- * the filter returns anaNotOurs() for an interrupt that is none of ours, so that after 5000 in a second the work loop looks;
+ * the filter returns anaNotOurs() for an interrupt that is none of ours, so that after 2000 in a second the work loop looks;
  * the work loop asks anaLook() at the start, and anaIdle() at the end with whether there was anything to do. If the card is
- * wrong its interrupt goes off until it runs again. */
-static inline bool anaNotOurs(struct AnaCard *c) { return ++c->strange >= 5000; }
-static inline bool anaLook(struct AnaCard *c) { bool look = c->strange >= 5000; c->strange = 0; return look; }
+ * wrong its interrupt goes off until it runs again. If the card is fine and only the line is held, anaRest(): the interrupt is
+ * off for 1 to 16 s, the timer looks at the rings every ANA_POLL_MS meanwhile, and anaRested() once a second says when the
+ * line gets its next chance. */
+#define ANA_POLL_MS 2
+static inline bool anaNotOurs(struct AnaCard *c) { return ++c->strange >= 2000; }
+static inline bool anaLook(struct AnaCard *c) { bool look = c->strange >= 2000; c->strange = 0; return look; }
 static inline bool anaIdle(struct AnaCard *c, bool worked) { c->idle = worked ? 0 : c->idle + 1; return c->idle >= 1000; }
+static inline void anaRest(struct AnaCard *c) { c->lull = !c->lull ? 1 : c->lull < 16 ? c->lull * 2 : 16; c->rest = c->lull; c->quiet = 0; }
+static inline bool anaRested(struct AnaCard *c) { return c->rest && !--c->rest; }
 
 #ifdef __cplusplus
 }

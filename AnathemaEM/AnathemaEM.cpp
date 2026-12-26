@@ -246,6 +246,7 @@ private:
     bool enabled, promisc, allMulti;
     bool msiAllowed;         /* em_attach's PCI_FLAGS_MSI_ENABLED */
     bool irqOff;             /* a wired line that somebody holds, see cardLost() */
+    uint32_t polls;          /* looks at the rings while the line is off, see shared/net_card.h */
     bool legacyIrq;          /* sc->legacy_irq */
     IntrMode intrMode;
     int intrIndex;
@@ -758,6 +759,7 @@ bool AnathemaEM::hwInit() {
     E1000_WRITE_REG(hw, RDT(0), kNumRx - 1);
 
     enabled = true;
+    card.rest = 0;
     irqOn(true);
     enableIntr();
 
@@ -1157,7 +1159,16 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
     struct em_hw *hw = &sc.hw;
     uint32_t icr = __sync_fetch_and_and(&pendingIcr, 0);
     if (intrMode == kIntrMSIX) icr |= E1000_READ_REG(hw, ICR);
-    if (anaLook(&card) && !(enabled && holdsRings() && listens())) { cardLost(); return; }
+    if (anaLook(&card)) {
+        if (!(enabled && holdsRings() && listens())) { cardLost(); return; }
+        /* the card is fine and somebody holds the line: do without it for a while, tick() looks at the rings */
+        irqOn(false);
+        anaRest(&card);
+        if (card.lull == 1) LOG("its interrupt line is held, doing without it for now");
+        polls = 0;
+        timer->setTimeoutMS(ANA_POLL_MS);
+        return;
+    }
     if (!enabled) return;
     uint32_t tx = txCons, rxAt = rxNext;
     txeof();
@@ -1182,7 +1193,14 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
  * behind, since nothing on macOS polls the link the way ifconfig does on OpenBSD */
 void AnathemaEM::tick(IOTimerEventSource *src) {
     if (!up) return;
-    src->setTimeoutMS(1000);
+    src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
+    if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
+        txeof();
+        rxeof();
+        if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
+        return;
+    }
+    if (anaRested(&card)) { irqOn(true); src->setTimeoutMS(1000); }
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) cardLost();
     /* it was without power: its addresses are written back, and the next try is now */
