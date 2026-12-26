@@ -74,6 +74,7 @@ public:
 	void init() { fUp = true; fLooks = 0; fWait = 0; fPause = 1; }
 	void lost() { fUp = false; fWait = 0; }
 	bool up() const { return fUp; }
+	bool fit(SDHost *host) const { return fUp && host->answers() && host->started(); }      /* one that failed isn't, whatever it answers: without addresses some buses give zeros, not ones */
 	State look(SDHost *host);
 private:
 	bool fUp;

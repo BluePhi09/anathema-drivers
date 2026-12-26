@@ -16,7 +16,7 @@ p, a, b = sys.argv[1:]; a, b = a.replace('\\n', '\n').replace('\\t', '\t'), b.re
 sys.exit(1) if s.count(a) < 1 else open(p, 'w').write(s.replace(a, b, 1))
 P
 	[ "$2" = rtsx.cpp ] && t=rtsx h=rtsx; [ "$2" = witness.cpp ] && t=witness h=witness s=$SAN      # its mistakes are mostly steps past an end
-	[ "$2" = sdcard.cpp ] && more=rtsx:rtsx
+	case $2 in sdcard.*) more=rtsx:rtsx;; esac
 	for k in $t:$h ${more}; do      # the part both kinds share: what one test lets through, the other may catch
 		(cd "$d/tests" && $CXX $s test_${k%:*}.cpp ../src/${k#*:}.cpp ../src/sdcard.cpp -o m 2>m.log) || { echo "DOESN'T COMPILE: $3 -> $4"; return; }
 		(cd "$d/tests" && ulimit -t "${LIMIT:-60}"; $RUN ./m >m.log 2>&1) || { r=$?; break; }

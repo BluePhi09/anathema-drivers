@@ -82,7 +82,7 @@ SDAlive::State SDAlive::look(SDHost *host)
 {
 	if (fUp) {
 		/* One odd value is no proof. */
-		for (int i = 0; i < 3; i++) if (host->answers() && host->started()) {
+		for (int i = 0; i < 3; i++) if (fit(host)) {
 			if (fLooks < 20) fLooks++; else fPause = 1;
 			return UP;
 		}

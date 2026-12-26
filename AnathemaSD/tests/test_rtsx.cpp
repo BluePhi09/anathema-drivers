@@ -27,7 +27,7 @@ struct sd_os {
 	uint8_t r[0x10000];
 	uint32_t bipr = 0, bier = 0, hcbar = 0, hdbar = 0, hdctl = 0, haimr = 0;
 	uint64_t haimrAt = 0, moveAt = NEVER, dmaAt = NEVER, listAt = NEVER;
-	bool stuck = false, listOn = false, dmaOn = false, error = false, partial = false, gone = false, off = false;
+	bool stuck = false, listOn = false, dmaOn = false, error = false, partial = false, gone = false, off = false, blank = false;
 	std::vector<uint32_t> l; size_t at = 0; std::vector<uint8_t> back, fifo;
 	uint8_t *data; uint32_t *list;
 	// the card
@@ -197,6 +197,7 @@ void sdCfgWrite(sd_os *, uint32_t, int, uint32_t) { NEED(!"config write"); }
 uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	NEED(n == 4); now++; tick(o);
 	if (o->gone) return 0xffffffff;
+	if (o->blank) return 0;         /* no addresses, on a bus that gives zeros */
 	if (reg == RTSX_HAIMR) { if (o->stuck || now < o->haimrAt) return RTSX_HAIMR_BUSY; return o->haimr; }
 	if (reg == RTSX_BIER) return o->bier;
 	if (reg == RTSX_BIPR) { uint32_t v = o->bipr | (o->pinCard() ? RTSX_SD_EXIST : 0) | (o->pinLock() ? RTSX_SD_WRITE_PROTECT : 0); if (o->r[RTSX_NFTS_TX_CTRL] & 2) o->bipr = 0; return v; }
@@ -204,7 +205,7 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 }
 void sdWrite(sd_os *o, uint32_t reg, int n, uint32_t v) {
 	NEED(n == 4); now++; tick(o);
-	if (o->gone) return;
+	if (o->gone || o->blank) return;
 	switch (reg) {
 	case RTSX_BIER: o->bier = v; return;
 	case RTSX_BIPR: o->bipr &= ~v; return;
@@ -310,6 +311,9 @@ int main() {
 	printf("ok   pulled and swapped at 60 places\n");
 	T("pulled in the middle of the data") { NEED(B->up() == 0); B->o.hang = 1; B->o.lostIrq = true; struct Out { static void cut(sd_os *o) { o->in = false; } }; NEED(B->c.transfer(false, 0, 1) == 0 || true);
 		Out::cut(&B->o); uint64_t t = now; NEED(B->c.transfer(false, 0, 64) == SD_ENXIO); NEED(now - t < 100000); }
+	T("addresses lost, bus gives zeros") { SDAlive a; a.init(); NEED(B->up() == 0 && a.fit(&B->h)); B->o.blank = true; NEED(B->h.start() != 0); a.lost();
+		NEED(!a.fit(&B->h) && a.look(&B->h) == SDAlive::DOWN && !a.fit(&B->h));         /* so AnathemaSD.cpp puts the addresses back */
+		B->o.blank = false; NEED(!a.fit(&B->h)); int n = 0; while (a.look(&B->h) != SDAlive::AGAIN) NEED(++n < 5); NEED(a.fit(&B->h)); }
 	T("reader gone") { NEED(B->up() == 0); B->o.gone = true; uint64_t t = now; NEED(B->c.transfer(false, 0, 8) == SD_ENXIO); NEED(!B->h.present() && !B->h.interrupted()); B->h.quiet(); B->h.idleWait(500); NEED(now - t > 400000 && now - t < 700000); }
 	T("interrupt: ours, once") { NEED(B->up() == 0); (void)B->h.cardChanged(); B->h.idleWait(1); NEED(!B->h.interrupted()); B->o.bier = 0; pull(&B->o); NEED(!B->h.interrupted()); B->o.bier = RTSX_SD_INT; NEED(B->h.interrupted()); NEED(!B->o.bier && !B->h.interrupted()); NEED(B->h.cardChanged()); }
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); B->o.reset(); NEED(B->h.start() == 0); NEED(B->c.identify() == 0 && B->c.sameCard(cid)); B->sweep(); }

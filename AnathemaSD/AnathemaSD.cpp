@@ -385,10 +385,10 @@ void AnathemaSDSlot::goOffline(const char *why) {
     removeProperty("Card Clock (kHz)");
 }
 
-// Only while the registers read all ones: see shared/pci_back.h.
+// Until the controller works: see shared/pci_back.h.
 void AnathemaSDSlot::configBack() {
     // Without its addresses it isn't asked at all, and then a bus gives ones or, in some virtual machines, zeros.
-    if (!(host->answers() && host->started()) && anaPCIBack(os.pci, &kept) && standard) SDHCHost::pciQuirks(&os, pciFlags);
+    if (!alive.fit(host) && anaPCIBack(os.pci, &kept) && standard) SDHCHost::pciQuirks(&os, pciFlags);
 }
 
 void AnathemaSDSlot::look() {
