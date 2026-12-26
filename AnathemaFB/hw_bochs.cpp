@@ -42,6 +42,10 @@ bool bochsProbe(FBHW *h)
 	m.pclkKHz = (uint32_t)((uint64_t)(m.srcW + m.hBlank) * (m.srcH + m.vBlank) * 60 / 1000);
 	h->native = m;
 	h->stride = dr(h, VIRT_W) * 4;
+	if (h->stride < m.srcW * 4 || (uint64_t)h->stride * m.srcH > h->apertureLen) {
+		FB_LOG("bochs: firmware mode %ux%u with stride %u is not inside the memory", m.srcW, m.srcH, h->stride);
+		return false;
+	}
 	FB_LOG("bochs: id 0x%x, vram %llu MiB at 0x%llx, firmware mode %ux%u stride %u", id,
 	       h->apertureLen >> 20, (unsigned long long)h->apertureBase, m.srcW, m.srcH, h->stride);
 	return true;

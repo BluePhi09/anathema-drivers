@@ -71,6 +71,8 @@ struct Sim {
 	uint8_t dpcd[0x700] = {};
 	std::string log;
 	int badOrder = 0, hung = 0;
+	bool deaf = false;                     // a DisplayPort receiver whose equalization never succeeds
+	bool gone = false;                     // every register reads as ones
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
@@ -99,6 +101,7 @@ struct Sim {
 	}
 	uint32_t rd(uint32_t a)
 	{
+		if (gone) return ~0u;
 		// a pipe that is on without its PLL: reading its registers may hang the machine
 		uint32_t cs = get(0x46104) >> 29;
 		if (a >= 0x60000 && a < 0x74000 && !(a >= 0x64000 && a < 0x65000) && get(0x70008) >> 31 && (cs == 4 || cs == 5) &&
@@ -126,7 +129,7 @@ struct Sim {
 		if (cmd == 8) for (uint32_t i = 0; i < len; i++) dpcd[addr + i] = b[4 + i];
 		if (cmd == 9) {
 			// lanes lock once the port drives with swing 1; equalization needs pattern 2 or 3
-			bool lane = (get(0x64100) >> 24 & 15) >= 4 && dpcd[0x100] * 27000u != dpFailRate, eq = lane && (dpcd[0x102] & 3) >= 2;
+			bool lane = (get(0x64100) >> 24 & 15) >= 4 && dpcd[0x100] * 27000u != dpFailRate, eq = lane && !deaf && (dpcd[0x102] & 3) >= 2;
 			for (int i = 0; i < 2; i++) dpcd[0x202 + i] = eq ? 0x77 : lane ? 0x11 : 0;
 			dpcd[0x204] = eq;
 			dpcd[0x206] = dpcd[0x207] = 0x11;
@@ -380,6 +383,13 @@ static void testDP(const FBMode *m, uint32_t n)
 	s.dpFailRate = 162000;
 	CHECK(idCompute(&d, w, IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st), "%s", s.log.c_str());
 	CHECK(st.rateKHz == 270000 && s.dpcd[0x100] == 10 && s.runs(), "%u", st.rateKHz);
+	// a receiver that names a waiting time no receiver has (4 is the most) and never locks: IOFramebuffer's lock is held meanwhile
+	d.sink.dpcd[14] = 0x7f;
+	s.deaf = true;
+	const double from = s.us;
+	CHECK(!idSetMode(&d, &st) && s.us - from < 6e6, "%.1f s", (s.us - from) / 1e6);
+	d.sink.dpcd[14] = 0;
+	s.deaf = false;
 	// data rate / link symbol rate and pixel rate / symbol rate (i915's intel_link_compute_m_n)
 	uint32_t dm, dn, lm, ln;
 	idDpMN(148500, IDDpLink{270000, 4}, &dm, &dn, &lm, &ln);
@@ -471,6 +481,12 @@ static void testIrq()
 	s.r[0x44014] = ~0u;
 	idIrqGT(&d, [](void *) { inGT++; masterThen = sim->r[0x4400C] >> 31; }, nullptr);
 	CHECK(s.r[0x44014] == ~1u && s.r[0x4401C] == 1 && s.r[0x4400C] == 0x90000001, "%08x", s.r[0x4400C]);
+	// a chip that is gone reads as ones (the line may be another device's): no vblank, no hot plug, no 3D event
+	const uint32_t was = inGT;
+	s.gone = true;
+	CHECK(idIrq(&d) == 0 && inGT == was, "events of a chip that is gone");
+	s.gone = false;
+	CHECK(s.r[0x4400C] == 0x90000001, "off for ever: %08x", s.r[0x4400C]);
 	idIrqDisable(&d);
 	CHECK(s.r[0x4400C] == 1u << 31 && s.r[0x44004] == ~0u, "the 3D driver's interrupt went with the display's");
 	CHECK(idIrq(&d) == 0 && inGT == 1 && !masterThen && s.r[0x4400C] == 1u << 31, "%u calls", inGT);
@@ -506,6 +522,44 @@ static void testGen9()
 	CHECK(idReadSink(&d) && !memcmp(d.sink.edid, kEdid, 128), "no EDID");
 }
 
+// a cause that doesn't clear: the interrupt comes again at once, for ever
+static void testStorm()
+{
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	idIrqEnable(&d, true, true);
+	for (uint32_t i = 0; i < 200000; i++) {        // 144 a second for a long time is none
+		s.r[0x44008] = 1;
+		CHECK(idIrq(&d, i * 7) == kIDEvVblank, "%u", i);
+	}
+	uint32_t n = 0, ev = 0;
+	for (; n < 100000 && s.r[0x4400C] >> 31; n++) {
+		s.r[0x44008] = 1;
+		ev = idIrq(&d, 2000000 + n / 100);
+	}
+	CHECK(n > 1000 && n < 10000 && (ev & kIDEvStorm) && !s.r[0x4400C] && s.r[0x44004] == ~0u, "%u interrupts", n);
+	idIrqEnable(&d, true, true);
+	CHECK(!s.r[0x4400C], "on again");
+}
+
+// a function control register with values no chip has: eight lanes, port H
+static void testOddFirmware()
+{
+	Sim s;
+	IDisp d = {};
+	d.io = simIO(&s);
+	d.gen = kIDHaswell;
+	firmware(&s, true);
+	s.r[0x60400] |= 7u << 1;
+	CHECK(idProbe(&d) && d.fw.lanes <= 4, "%u lanes", d.fw.lanes);
+	d = IDisp{};
+	d.io = simIO(&s);
+	d.gen = kIDHaswell;
+	s.r[0x60400] |= 7u << 28;
+	CHECK(!idProbe(&d), "port %d", d.ddi);
+}
+
 int main()
 {
 	FBMode m[FB_MAX_MODES];
@@ -520,6 +574,8 @@ int main()
 	testHalfDead(m, n);
 	testKeepFirmware();
 	testIrq();
+	testOddFirmware();
+	testStorm();
 	testGen9();
 	puts("idisp: ok");
 	return 0;

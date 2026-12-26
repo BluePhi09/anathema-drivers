@@ -19,8 +19,9 @@ struct Card {
 		reg[kSvgaRegID] = 0x90000000; reg[kSvgaRegMaxWidth] = 2560; reg[kSvgaRegMaxHeight] = 1600; reg[kSvgaRegVramSize] = 16 << 20;
 		reg[kSvgaRegCaps] = 0x200 | 0x8000 | 0x20000 | 0x200000; reg[kSvgaRegMemSize] = fifoBytes; reg[kSvgaRegMemRegs] = 293;
 	}
-	void barrier() {} void wait() {}
-	uint32_t rd(uint32_t r) { CHECK(r < 128); if (r == 12) return lock ? lock : (reg[kSvgaRegWidth] + pad) * 4; return reg[r]; }
+	uint32_t waits = 0; bool gone = false;
+	void barrier() {} void wait() { waits++; }
+	uint32_t rd(uint32_t r) { CHECK(r < 128); if (gone) return ~0u; if (r == 12) return lock ? lock : (reg[kSvgaRegWidth] + pad) * 4; return reg[r]; }
 	void wr(uint32_t r, uint32_t v)
 	{
 		CHECK(r < 128);
@@ -140,6 +141,11 @@ int main(int argc, char **argv)
 	{ Card c(16); SvgaCore<Card> s(c); CHECK(s.probe() && !s.setMode(800, 600)); }            // ring too small
 	{ Card c; c.stuck = true; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); bool ok = true; int n = 0;
 	  while (ok && n < 100000) { ok = s.update({0, 0, 1, 1}); n++; } CHECK(!ok && n == (65536 - 4096) / 20 + 0 + ((65536 - 4096) % 20 != 0)); }   // a card that stands still: refused, no endless loop
+	for (uint32_t next : {0u, 65536u, 0x7ffffffcu, 0xffffffffu, 293 * 4 + 1u}) {      // the ring's own write pointer comes from the card's memory
+		Card c; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); c.stuck = true;
+		c.ring[2] = next; CHECK(!s.update({0, 0, 1, 1}) && c.ring[2] == next); }
+	{ Card c; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); c.gone = true;      // no card behind the ports: not busy for ever
+	  CHECK(!s.drain() && !c.waits); }
 	srand(1);
 	for (uint32_t pad : {0u, 13u}) {
 		Card c; c.pad = pad; SvgaCore<Card> s(c); CHECK(s.probe());

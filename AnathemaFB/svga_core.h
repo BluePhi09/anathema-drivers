@@ -84,7 +84,12 @@ template <class Io> struct SvgaCore {
 	bool drain()
 	{
 		io.wr(kSvgaRegSync, 1);
-		for (int i = 0; i < 100000; i++) { if (!io.rd(kSvgaRegBusy)) return true; io.wait(); }
+		for (int i = 0; i < 100000; i++) {
+			const uint32_t busy = io.rd(kSvgaRegBusy);
+			if (!busy) return true;
+			if (busy == ~0u) return false;                    // nobody answers
+			io.wait();
+		}
 		return false;
 	}
 
@@ -94,7 +99,8 @@ template <class Io> struct SvgaCore {
 		if (!up) return false;
 		const uint32_t bytes = (nh + nb) * 4;
 		if (bytes >= max - min) return false;
-		uint32_t next = io.fifo[kSvgaFifoNext];
+		uint32_t next = io.fifo[kSvgaFifoNext];                   // the card's memory: where we write must be in the ring
+		if (next < min || next >= max || next & 3) return false;
 		for (int tries = 0;; tries++) {
 			const uint32_t stop = io.fifo[kSvgaFifoStop];
 			if (stop < min || stop >= max) return false;

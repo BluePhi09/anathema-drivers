@@ -266,6 +266,7 @@ void readState(IDisp *d, IDState *s)
 		s->msa = rd(d, MSA_MISC + t);
 		s->rateKHz = sel == 0 ? 540000 : sel == 1 ? 270000 : sel == 2 ? 162000 : 0;
 		s->lanes = ((s->funcCtl >> 1) & 7) + 1;
+		if (s->lanes > 4) s->lanes = 4;            // there are no more: the training's tables end there
 		s->enhanced = s->dpTpCtl & TP_ENHANCED;
 		if (s->linkN) s->pclkKHz = (uint32_t)((uint64_t)s->rateKHz * s->linkM / s->linkN);
 	}
@@ -373,7 +374,7 @@ bool dpTrain(IDisp *d, const IDState *s)
 		bool tps3 = d->sink.dpcd[2] & 0x40;
 		wr(d, tp, ctl | (tps3 ? TP_PAT3 : TP_PAT2));
 		post(d, tp);
-		uint32_t us = (d->sink.dpcd[14] & 0x7f) ? 4000u * (d->sink.dpcd[14] & 0x7f) : 400;
+		uint32_t w = d->sink.dpcd[14] & 0x7f, us = w ? 4000u * (w < 4 ? w : 4) : 400;      // 4 is the most there is
 		for (int i = 0; i < 6 && !eq; i++) {
 			if (!dpDrive(d, s, tps3 ? 0x23 : 0x22, swing, pre)) return false;
 			usleep_(d, us);
@@ -771,6 +772,7 @@ bool idProbe(IDisp *d)
 	for (int t : order) {
 		uint32_t to = t == 3 ? 0xF000 : (uint32_t)t * 0x1000, func = rd(d, FUNC_CTL + to);
 		if (func == 0xffffffff || !(func & ON) || !(rd(d, CONF + to) & ON)) continue;
+		if (t != 3 && ((func >> 28) & 7) > 4) continue;      // ports A to E
 		uint32_t in = (func >> 12) & 7;
 		int p = t < 3 ? t : in == 5 ? 1 : in == 6 ? 2 : 0;
 		d->pipes++;
@@ -1001,7 +1003,7 @@ static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
-	if (d->gen != kIDHaswell || d->pipe < 0) return;
+	if (d->gen != kIDHaswell || d->pipe < 0 || d->irqOff) return;
 	hotplug = hotplug && d->ddi >= 1 && d->ddi <= 3;
 	uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0), sde = hotplug ? 1u << (20 + d->ddi) : 0;
 	wr(d, DEIER, 0);
@@ -1048,7 +1050,7 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	post(d, DEIER);
 }
 
-uint32_t idIrq(IDisp *d)
+uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
 	if (!ier) return 0;
@@ -1056,8 +1058,9 @@ uint32_t idIrq(IDisp *d)
 	post(d, DEIER);
 	// the PCH interrupt is one level into the CPU's: off while its cause is cleared, or an edge can get lost
 	if (d->irqHpd) wr(d, SDEIER, 0);
-	uint32_t iir = rd(d, DEIIR) & ier;
-	if (iir) {
+	const uint32_t raw = rd(d, DEIIR), iir = raw & ier;
+	const bool gone = raw == ~0u;                  // no chip answers: these are no events
+	if (iir && !gone) {
 		if (iir & DE_PCH) {
 			uint32_t s = rd(d, SDEIIR);
 			if (s & d->irqHpd) {
@@ -1069,7 +1072,13 @@ uint32_t idIrq(IDisp *d)
 		wr(d, DEIIR, iir);
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
 	}
-	if (d->gt) d->gt(d->gtCtx);
+	if (d->gt && !gone) d->gt(d->gtCtx);
+	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
+	if (iir && !gone && ++d->irqCount > 5000) {    // vblanks come 240 times a second at most: rather none than a CPU that does nothing else
+		idIrqDisable(d);
+		d->irqOff = true;
+		return kIDEvStorm;
+	}
 	wr(d, DEIER, ier);
 	post(d, DEIER);
 	if (d->irqHpd) wr(d, SDEIER, d->irqHpd);

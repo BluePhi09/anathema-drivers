@@ -27,6 +27,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "refresh_pace.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
+#include "irq_client.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
@@ -85,7 +86,7 @@ class AnathemaFB : public IOFramebuffer {
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
 	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
-	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
+	uint32_t *cursorPlane;         // 64x64 the plane gets, Intel's too (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
@@ -100,7 +101,8 @@ class AnathemaFB : public IOFramebuffer {
 	uint32_t headCount;
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
-	struct IrqClient { IOSelect type; IOFBInterruptProc proc; OSObject *target; void *ref; bool on; } irqClient[2];
+	typedef FBIrqClient<IOFBInterruptProc, OSObject> IrqClient;
+	IrqClient irqClient[2];
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
@@ -271,6 +273,8 @@ void AnathemaFB::startHeads(IOService *provider)
 
 bool AnathemaFB::start(IOService *provider)
 {
+	// setCursorImage is called holding a spin lock: its memory must be there before
+	if (hw.intel && !cursorPlane && !(cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM))) hw.flags |= kANFBNoCursor;
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) :
 	          hw.kind == kFBSvga ? svgaStart(&hw) : intelStart(&hw);
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
@@ -286,6 +290,9 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
+		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
+		if (hw.intel) intelStop(&hw);
+		if (hw.kind == kFBSvga) svgaStop(&hw);
 		return false;
 	}
 	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
@@ -409,15 +416,16 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 	if (ev & kIDEvVblank) {
 		fb->vblanks++;
 		fb->vblankAt = mach_absolute_time();
-		const IrqClient &c = fb->irqClient[0];
-		if (c.proc && c.on) c.proc(c.target, c.ref);
+		fb->irqClient[0].call();
 	}
-	return ev & kIDEvHotplug;
+	return ev & (kIDEvHotplug | kIDEvStorm);
 }
 
 void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 {
-	((AnathemaFB *)owner)->plugTimer->setTimeoutMS(500);
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (intelIrqOff(&fb->hw)) FB_LOG("intel: the display interrupt doesn't stop: off, no vblank or hot plug events any more");
+	fb->plugTimer->setTimeoutMS(500);
 }
 
 void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
@@ -426,16 +434,17 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
 	int r = 0;
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
-		*(int *)res = intelReplug(&((AnathemaFB *)o)->hw);
+		AnathemaFB *fb = (AnathemaFB *)o;
+		if (!fb->poweredOff) *(int *)res = intelReplug(&fb->hw);
 		return kIOReturnSuccess;
 	};
 	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
 	else look(fb, &r, nullptr, nullptr, nullptr);
+	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
 	if (r == 3) {
 		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
-		const IrqClient &c = fb->irqClient[1];
-		if (c.proc && c.on) c.proc(c.target, c.ref);
+		fb->irqClient[1].call();
 	}
 }
 
@@ -444,13 +453,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
 	if (i < 0 || !(irqSource || (i == 1 && hw.kind == kFBSvga))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
-	if (irqClient[i].proc) return kIOReturnBusy;
-	irqClient[i].type = type;
-	irqClient[i].target = target;
-	irqClient[i].ref = ref;
-	irqClient[i].on = true;
-	__sync_synchronize();
-	irqClient[i].proc = proc;
+	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
 	return kIOReturnSuccess;
 }
@@ -458,7 +461,10 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
 IOReturn AnathemaFB::unregisterInterrupt(void *interruptRef)
 {
 	for (IrqClient &c : irqClient)
-		if (interruptRef == &c) { c.on = false; c.proc = nullptr; return kIOReturnSuccess; }
+		if (interruptRef == &c) {
+			if (!c.drop(IODelay)) FB_LOG("an interrupt client was let go while its call still ran");
+			return kIOReturnSuccess;
+		}
 	return IOFramebuffer::unregisterInterrupt(interruptRef);
 }
 
@@ -569,8 +575,7 @@ bool AnathemaFB::offerSize(uint32_t w, uint32_t h)
 	FB_LOG("svga: size %ux%u asked for: %s", w, h, ok ? "offered" : "refused");
 	if (!ok) return false;
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
-	const IrqClient &c = irqClient[1];
-	if (c.proc && c.on) c.proc(c.target, c.ref);
+	irqClient[1].call();
 	return true;
 }
 
@@ -960,7 +965,7 @@ IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute
 IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
 	// block numbers start at 1
-	if (!data || !length || block < 1 || block * 128 > hw.edidLen) return kIOReturnBadArgument;
+	if (!data || !length || block < 1 || block > hw.edidLen / 128) return kIOReturnBadArgument;
 	IOByteCount n = *length < 128 ? *length : 128;
 	memcpy(data, hw.edid + (block - 1) * 128, n);
 	*length = n;
@@ -1021,8 +1026,8 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 		}
 		return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 	}
-	uint32_t *tmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
-	if (!tmp) return kIOReturnNoMemory;
+	uint32_t *tmp = cursorPlane;
+	if (!tmp) return kIOReturnUnsupported;
 	bzero(tmp, FB_CURSOR_DIM * FB_CURSOR_DIM * 4);
 	IOHardwareCursorDescriptor desc = {};
 	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
@@ -1042,7 +1047,6 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 			}
 		ok = intelCursorImage(&hw, tmp);
 	}
-	IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
