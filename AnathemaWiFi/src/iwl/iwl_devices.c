@@ -108,16 +108,26 @@ static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t 
 	case IWL_MAC_TYPE_MA:
 		mac = "ma";                     /* by step: linux-firmware has ma-b0 */
 		break;
+	case IWL_MAC_TYPE_BZ:
+	case IWL_MAC_TYPE_BZ_W:
+		mac = "bz";
+		break;
+	case IWL_MAC_TYPE_GL:
+		mac = "gl";
+		break;
 	default:
 		return 0;
 	}
 	/* the MAC must be one of the row's transport generation */
 	if ((d->gen == IWL_GEN3) != (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SO ||
 	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SOF || IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_TY ||
-	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA))
+	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA || iwl_mac_is_bz(IWL_HW_REV_TYPE(hw_rev))))
 		return 0;
-	/* the file's API version and the row's commands go together: Ma only with an MLD row, So/Ty only without */
-	if (d->gen == IWL_GEN3 && (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA) != ((d->flags & IWL_DEV_MLD) != 0))
+	/* the file's API version and the row's commands go together: Ma, Bz and Gl only with an MLD row, So/Ty only
+	 * without; and a Bz row is for nothing else */
+	if (((d->flags & IWL_DEV_BZ) != 0) != iwl_mac_is_bz(IWL_HW_REV_TYPE(hw_rev)))
+		return 0;
+	if (d->gen == IWL_GEN3 && (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA || (d->flags & IWL_DEV_BZ)) != ((d->flags & IWL_DEV_MLD) != 0))
 		return 0;
 	o = put(buf, len, 0, "iwlwifi-");
 	if (!mac) {
@@ -129,6 +139,18 @@ static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t 
 		uint32_t rf = IWL_HW_RFID_TYPE(hw_rf_id);
 		bool jf = d->gen == IWL_GEN2 && (rf == IWL_RF_TYPE_JF1 || rf == IWL_RF_TYPE_JF2);
 		bool gf = d->gen == IWL_GEN3 && rf == IWL_RF_TYPE_GF;
+		if (d->flags & IWL_DEV_BZ) {
+			/* the FM radio (BE200, BE201) by its step; the others a Bz can have are not driven */
+			const char rfStep[2] = { (char)('a' + IWL_HW_RFID_STEP(hw_rf_id)), 0 };
+			if (rf != IWL_RF_TYPE_FM || IWL_HW_RFID_IS_CDB(hw_rf_id))
+				return 0;
+			o = put(buf, len, o, mac);
+			o = put(buf, len, o, "-");
+			o = put(buf, len, o, step);
+			o = put(buf, len, o, "-fm-");
+			o = put(buf, len, o, rfStep);
+			return put(buf, len, o, "0");
+		}
 		if (!jf && !gf && rf != IWL_RF_TYPE_HR1 && rf != IWL_RF_TYPE_HR2)
 			return 0;
 		o = put(buf, len, o, mac);
@@ -164,7 +186,7 @@ const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uin
 {
 	size_t o = fwname_pre(d, hw_rev, hw_rf_id, buf, len);
 
-	if (!o || d->gen != IWL_GEN3 || IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_GF)
+	if (!o || d->gen != IWL_GEN3 || (IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_GF && !(d->flags & IWL_DEV_BZ)))
 		return NULL;
 	put(buf, len, o, ".pnvm");
 	return buf;

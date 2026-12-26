@@ -127,6 +127,8 @@ enum Req { REQ_NONE, REQ_SCAN, REQ_JOIN, REQ_DISCONNECT };
 /* the transmit FIFO of an access category, as the firmware's EDCA tables name it. ac[] goes BK, BE, VI, VO and the FIFOs
  * of these devices are 1 to 4 for them (enum iwl_gen2_tx_fifo): FIFO 0 is the command queue's */
 static inline uint8_t acFifoMask(int ac) { return (uint8_t)(2u << ac); }
+/* (enum iwl_bz_tx_fifo) on Bz the four are 0 to 3 */
+static inline uint8_t bzAcFifoMask(int ac) { return (uint8_t)(1u << ac); }
 
 static inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -346,9 +348,15 @@ public:
 	bool rxGateWarned = false, scanThreadWarned = false;
 
 	/* helpers */
+#if defined(ANX_IWL_FAKE_REGS)                  /* host tests with a chip that answers every access */
+	uint32_t rd(uint32_t r) const { return fakeRd(r); }
+	void wr(uint32_t r, uint32_t v) { fakeWr(r, v); }
+	void wr8(uint32_t r, uint8_t v) { fakeWr8(r, v); }
+#else
 	uint32_t rd(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
 	void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
 	void wr8(uint32_t r, uint8_t v) { *(volatile uint8_t *)(regs + r) = v; }
+#endif
 	void setBit(uint32_t r, uint32_t m) { wr(r, rd(r) | m); }
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
 	bool grabNic();
@@ -376,6 +384,19 @@ public:
 	bool loadFirmware();
 	/* where the device may fill to: inside the ring, in steps of 8 (iwl_pcie_rxq_inc_wr_ptr, iwm, iwx) */
 	uint32_t rxWidx() const { return rxWrite & (kRxQueueSize - 1) & ~7u; }
+	void rxKick()
+	{
+		if (bz)
+			wr(HBUS_TARG_WRPTR, rxWidx() | HBUS_TARG_WRPTR_RX_Q0);
+		else
+			wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	}
+	uint32_t fwErrCauses() const
+	{
+		return MSIX_HW_INT_CAUSES_REG_HW_ERR | (bz ? MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ |
+		    MSIX_HW_INT_CAUSES_REG_TOP_FATAL_ERR : MSIX_HW_INT_CAUSES_REG_SW_ERR);
+	}
+	bool bzPowerLost() const;
 	void rxRestock();
 	void rxHandle();
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
@@ -411,7 +432,7 @@ public:
 	void removeDataQueue();
 	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
-	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
+	virtual uint8_t txFifoMask(int ac) const { return bz ? bzAcFifoMask(ac) : acFifoMask(ac); }
 	virtual void setAssociated();
 	/* called by the control thread while the device is up, after every event and at least every tickMs */
 	virtual void periodic();
@@ -478,6 +499,8 @@ public:
 	/* gen3 { the AX210 generation: its state and its methods, which are in gen3/IwlGen3.inc. The inline helpers
 	 * pick the ring and register formats; with gen3 false they are the 22000 family's, as before. */
 	bool gen3;
+	bool bz = false;                        /* gen3 with the Bz transport; known once CSR_HW_REV is read */
+	void bzStep();
 	uint32_t cmdQueueSize;                /* TFDs: 32, gen3 at least 128 (ax210.c min_txq_size) */
 	DmaBlock prphScratch{}, prphInfo{}, iml{}, pnvmBuf{}, pnvmDesc{}, pnvmSeg[IWL_PNVM_MAX_SEGS]{};
 	char pnvmName[48] = {};
@@ -535,13 +558,19 @@ bool IwlBackend::poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
 /* peripheral registers need the MAC awake (iwl_trans_pcie_grab_nic_access) */
 bool IwlBackend::grabNic()
 {
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ);
+		IODelay(2);
+		return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, 15000);
+	}
 	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
 	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 15000);
 }
 
 void IwlBackend::releaseNic()
 {
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ :
+	    CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ));
 }
 
 void IwlBackend::wrPrph(uint32_t a, uint32_t v)
@@ -576,6 +605,12 @@ bool IwlBackend::wakeMac()
 {
 	if (dev->bisr_workaround)
 		IOSleep(2);                     /* AX200: let the TOP FSM leave the reset */
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ | CSR_GP_CNTRL_REG_FLAG_MAC_INIT);
+		/* a card that is gone reads all ones, the ready bit among them */
+		return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, 25000) &&
+		    rd(CSR_GP_CNTRL) != 0xffffffff;
+	}
 	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000);
 }
@@ -588,8 +623,13 @@ void IwlBackend::swReset()
 	inReset = true;
 	if (wl && target)
 		wl->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn { return kIOReturnSuccess; }, target);
-	setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-	IOSleep(6);
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);
+		IOSleep(20);
+	} else {
+		setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+		IOSleep(6);
+	}
 	inReset = false;
 }
 
@@ -657,6 +697,15 @@ void IwlBackend::stopRxDma()
 /* iwl_pcie_apm_stop_master */
 void IwlBackend::stopMaster()
 {
+	if (bz) {
+		/* (Linux waits 100 us and iwx 5 ms for the answer, both then 10 to 20 ms more) */
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ);
+		if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS,
+		    CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, 5000))
+			LOG("the bus master did not stop");
+		IOSleep(20);
+		return;
+	}
 	setBit(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
 	if (!poll(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100))
 		LOG("the bus master did not stop");
@@ -674,11 +723,13 @@ bool IwlBackend::readRfId()
 		    150000))
 			LOG("NIC not ready at probe (HW_IF_CONFIG 0x%08x): RF id read anyway", rd(CSR_HW_IF_CONFIG_REG));
 	}
-	if (dev->bisr_workaround)
-		IOSleep(2);
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
-	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000))
+	if (!wakeMac()) {
 		LOG("MAC clock not ready at probe (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
+		if (bz)
+			return false;           /* its step is behind the MAC, and without that no firmware */
+	}
+	if (bz)
+		bzStep();
 	rfId = rd(CSR_HW_RF_ID);
 	if (!IWL_HW_RFID_TYPE(rfId))
 		rfId = crfRfId();               /* a blank OTP: the radio module says what it is */
@@ -784,7 +835,7 @@ bool IwlBackend::allocRings()
 {
 	return allocRx() && allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) &&
 	    allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize) &&
-	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, 4096) &&
+	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, bz ? 4096 * 2 : 4096) &&
 	    allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize);
 }
 
@@ -820,6 +871,7 @@ bool IwlBackend::attach()
 	}
 	regs = (volatile uint8_t *)map->getVirtualAddress();
 	hwRev = rd(CSR_HW_REV);
+	bz = gen3 && iwl_mac_is_bz(IWL_HW_REV_TYPE(hwRev));
 	subdev = pci->configRead16(kIOPCIConfigSubSystemID);
 	if (!readRfId())
 		return false;
@@ -1042,11 +1094,11 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 	for (int i = 0; i < 48; i++)
 		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
-	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
+	if ((hw & fwErrCauses()) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
 		LOG("causes from before the reset: hw 0x%08x, fh 0x%08x", hw, fh);
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_FH_ERR);
-	wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
-	hwErrOn = hwOn & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	wr(CSR_MSIX_HW_INT_CAUSES_AD, fwErrCauses());
+	hwErrOn = hwOn & fwErrCauses();
 	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
 	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
 }
@@ -1055,17 +1107,20 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
  * (iwl_enable_fw_load_int_ctx_info) and the rest after it */
 void IwlBackend::watchErrors()
 {
-	hwErrOn = MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	hwErrOn = fwErrCauses();
 	wr(CSR_MSIX_HW_INT_MASK_AD, rd(CSR_MSIX_HW_INT_MASK_AD) & ~hwErrOn);
 }
 
 /* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
 void IwlBackend::readMac()
 {
-	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP), a1 = rd(CSR_MAC_ADDR1_STRAP);
-	if ((!a0 && !a1) || (a0 == 0xffffffff)) {
-		a0 = rd(CSR_MAC_ADDR0_OTP);
-		a1 = rd(CSR_MAC_ADDR1_OTP);
+	const uint32_t at = bz ? CSR_MAC_ADDR_BASE_BZ - CSR_MAC_ADDR0_OTP : 0;
+	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP + at), a1 = rd(CSR_MAC_ADDR1_STRAP + at);
+	/* (Bz has the second strap word where CSR_GIO_REG is, and apmInit() sets a bit there: a strap without its first four
+	 * bytes is an empty one) */
+	if ((!a0 && (!a1 || bz)) || (a0 == 0xffffffff)) {
+		a0 = rd(CSR_MAC_ADDR0_OTP + at);
+		a1 = rd(CSR_MAC_ADDR1_OTP + at);
 	}
 	permMac[0] = a0 >> 24; permMac[1] = a0 >> 16; permMac[2] = a0 >> 8; permMac[3] = a0; permMac[4] = a1 >> 8;
 	permMac[5] = a1;
@@ -1108,7 +1163,7 @@ bool IwlBackend::loadFirmware()
 	wrPrph(UREG_CPU_INIT_RUN, 1);
 	/* hand the device its free RBs (the write index must be a multiple of 8 on the 22000 family) */
 	rxWrite = kRxQueueSize - 8;
-	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	rxKick();
 	return true;
 }
 
@@ -1128,7 +1183,7 @@ void IwlBackend::transStop()
 	releaseNic();
 	stopMaster();
 	swReset();
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_MAC_INIT : CSR_GP_CNTRL_REG_FLAG_INIT_DONE));
 	anaPCIQuiet(pci);
 	alive = false;
 	IOSimpleLockLock(txLock);
@@ -1181,7 +1236,7 @@ void IwlBackend::rxHandle()
 	}
 	if (n) {
 		__sync_synchronize();
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+		rxKick();
 	}
 }
 
@@ -1200,7 +1255,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		imlDone = true;
 	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
+		rxKick();                       /* the RFH is configured now: restock (rx.c) */
 	if ((hw & hwErrOn) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
 		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
 		fwDead = true;
