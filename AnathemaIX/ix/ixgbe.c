@@ -1585,6 +1585,12 @@ void ixgbe_shift_out_eeprom_bits(struct ixgbe_hw *hw, uint16_t data,
 	DEBUGFUNC("ixgbe_shift_out_eeprom_bits");
 
 	eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
+	/*
+	 * The chip is selected (CS low) and the clock is low here, whatever the
+	 * register said: else the EEPROM sees only a part of a command, and an
+	 * address alone can be "enable writing".
+	 */
+	eec &= ~(IXGBE_EEC_CS | IXGBE_EEC_SK);
 
 	/*
 	 * Mask is used to shift "count" bits of "data" out to the EEPROM

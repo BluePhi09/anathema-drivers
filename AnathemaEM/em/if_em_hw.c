@@ -6397,7 +6397,7 @@ em_init_eeprom_params(struct em_hw *hw)
 			 * cleared due to Flash update issue on parts which
 			 * use a FLASH for NVM.
 			 */
-			eecd &= ~E1000_EECD_AUPDEN;
+			eecd &= ~(E1000_EECD_AUPDEN | E1000_EECD_FLUPD);
 			E1000_WRITE_REG(hw, EECD, eecd);
 		}
 		if (em_get_flash_presence_i210(hw) == FALSE) {
@@ -6595,10 +6595,18 @@ em_shift_out_ee_bits(struct em_hw *hw, uint16_t data, uint16_t count)
 	 */
 	mask = 0x01 << (count - 1);
 	eecd = E1000_READ_REG(hw, EECD);
+	/*
+	 * Chip select and clock are what they must be here, whatever the
+	 * register said: with a wrong answer the EEPROM saw only a part of the
+	 * command, and an address alone can be "enable writing" or "erase".
+	 */
+	eecd &= ~E1000_EECD_SK;
 	if (eeprom->type == em_eeprom_microwire) {
 		eecd &= ~E1000_EECD_DO;
+		eecd |= E1000_EECD_CS;
 	} else if (eeprom->type == em_eeprom_spi) {
 		eecd |= E1000_EECD_DO;
+		eecd &= ~E1000_EECD_CS;
 	}
 	do {
 		/*
