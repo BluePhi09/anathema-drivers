@@ -87,7 +87,17 @@ int main()
 #elif defined(MEDIATEK)
 	IOPCIDevice *pci = new IOPCIDevice;
 	B *b = new B((IOService *)pci, pci, &host, 0x7961);
-	b->pnLock = IOSimpleLockAlloc();
+	alignas(4096) static uint8_t regs[0x200000];
+	b->regs = regs;
+	b->wl = IOWorkLoop::workLoop();
+	b->txLock = IOSimpleLockAlloc(); b->pnLock = IOSimpleLockAlloc(); b->remapLock = IOSimpleLockAlloc();
+	KIT_CHECK(b->allocRings(), "no rings");
+	b->resetRings();
+	/* only a group key that was put in counts (startGroupKey): number 1 now, number 2 beside it below */
+	static const uint8_t gtk1[16] = { 1 }, gtk2[16] = { 2 };
+	bool beside;
+	KIT_CHECK(b->startGroupKey(1, gtk1, NULL, &beside) && !beside, "the first group key");
+	b->gtkIn = true;                        /* the chip took it */
 	const int ways = 2;
 #else
 	IOPCIDevice *pci = new IOPCIDevice;
@@ -105,6 +115,15 @@ int main()
 		T(rx(b, all, 1, base, way) == 1, "way %d: a group frame", way);
 		for (unsigned key = 1; key < 4; key++)
 			T(rx(b, me, key, 0x7fffffffff00ull + key, way) == 0, "way %d: a frame to us alone under group key %u was handed on", way, key);
+#if defined(MEDIATEK)
+		if (!way) {
+			T(rx(b, all, 2, base, way) == 0, "a group frame under a key that is not in yet was handed on");
+			b->gtkSays = B::kGtkNamed;         /* that frame was a made-up one: the chip itself names its keys */
+			KIT_CHECK(b->startGroupKey(2, gtk2, NULL, &beside) && beside, "the second group key goes beside the first");
+			b->openGroupKey(2, gtk2, NULL, true);
+		}
+		T(rx(b, all, 3, base, way) == 0, "way %d: a group frame under a key that was never given was handed on", way);
+#endif
 		unsigned good = 0;
 		for (int i = 1; i <= 20; i++)
 			good += rx(b, me, 0, base + i, way);
