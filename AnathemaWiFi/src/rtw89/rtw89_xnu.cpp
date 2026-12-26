@@ -27,6 +27,7 @@
 #include "../../../shared/pci_quiet.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+extern "C" uint64_t rtw_os_now_ns(void);
 
 /* IOKit's event sources want an OSObject */
 class AnxRtw89Target : public OSObject {
@@ -52,11 +53,17 @@ struct Os {
 	volatile bool polling;
 	bool irqDead;
 	uint32_t irqs, polled;
+	uint32_t burst;			/* interrupts since burstAt */
+	uint64_t burstAt, stormEnd;	/* until then the interrupt is off, 0: it isn't */
+	bool stormSaid;
 } card;
 
 volatile UInt32 taken;
 
-enum { kPollMs = 100, kPollOnlyMs = 5 };
+enum { kPollMs = 100, kPollOnlyMs = 5, kStormMs = 1 };
+/* A card that interrupts without end, masked or not, costs two processors. More than this in a second is no Wi-Fi traffic we know of; if it
+ * is, reading the rings every millisecond is quick enough for it */
+enum { kStormIrqs = 8000, kStormSeconds = 5 };
 
 struct DmaMem { IOBufferMemoryDescriptor *md; IODMACommand *cmd; };
 
@@ -77,7 +84,20 @@ bool work(bool hard)
 
 void onIrq(OSObject *, IOInterruptEventSource *, int)
 {
+	uint64_t now = rtw_os_now_ns();
 	card.irqs++;
+	if (now - card.burstAt >= 1000000000ull) {
+		card.burstAt = now;
+		card.burst = 0;
+	}
+	if (++card.burst > kStormIrqs && card.polling && card.irq && !card.stormEnd) {
+		card.stormEnd = now + kStormSeconds * 1000000000ull;
+		card.irq->disable();
+		card.poller->setTimeoutMS(kStormMs);
+		if (!card.stormSaid)
+			LOG("the card interrupts without end: polling for %d s each time", kStormSeconds);
+		card.stormSaid = true;
+	}
 	work(true);
 }
 
@@ -92,8 +112,15 @@ void onTimer(OSObject *, IOTimerEventSource *)
 		card.irqDead = true;
 		LOG("the card has had work %u times and never interrupted: polling only", card.polled);
 	}
+	if (card.stormEnd && rtw_os_now_ns() >= card.stormEnd) {
+		card.stormEnd = 0;
+		card.burst = 0;
+		card.burstAt = rtw_os_now_ns();
+		if (card.irq)
+			card.irq->enable();
+	}
 	if (card.polling)
-		card.poller->setTimeoutMS(card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
+		card.poller->setTimeoutMS(card.stormEnd ? kStormMs : card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
 }
 
 void worker(void *which, wait_result_t)
