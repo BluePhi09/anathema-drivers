@@ -167,6 +167,13 @@ static void acceleratorsComeAndGo()
 	assert(!anaListHas(list, (int *)nullptr));
 }
 
+static void noMemoryForStamps()
+{
+	int page = 0;
+	assert(anaStampsReady(true, &page));
+	assert(!anaStampsReady(true, nullptr) && !anaStampsReady(false, &page));
+}
+
 int main()
 {
 	unloadRefused();
@@ -176,5 +183,6 @@ int main()
 	sizes();
 	pipeEnds();
 	acceleratorsComeAndGo();
+	noMemoryForStamps();
 	puts("AnathemaAccel faults: ok");
 }

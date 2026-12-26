@@ -788,7 +788,7 @@ typedef void (*em_setbase_fn)(void *, volatile unsigned int *);
 
 static uintptr_t em_init(void *self, uintptr_t accel, uintptr_t channels, uintptr_t arg, uintptr_t, uintptr_t)
 {
-	bool ok = ((em_init_fn)emVT.family[2 + 35])(self, (void *)accel, (unsigned int)channels, (int)arg);
+	const bool ok = ((em_init_fn)emVT.family[2 + 35])(self, (void *)accel, (unsigned int)channels, (int)arg);
 	IOBufferMemoryDescriptor *&stampPage = ((AnaEventMachine *)self)->stampPage;
 	if (ok && !stampPage) {
 		stampPage = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, 16 * 4096, 4096);
@@ -801,7 +801,7 @@ static uintptr_t em_init(void *self, uintptr_t accel, uintptr_t channels, uintpt
 	}
 	IOLog("anathema-ga: em.init(channels %lu, %ld) -> %d, %d stamp channels\n", channels, (long)arg, ok,
 	      *(int *)((char *)self + 0x30));
-	return ok;
+	return anaStampsReady(ok, stampPage);
 }
 
 static uintptr_t em_writeStamp(void *self, uintptr_t channel, uintptr_t cmd, uintptr_t value, uintptr_t, uintptr_t)

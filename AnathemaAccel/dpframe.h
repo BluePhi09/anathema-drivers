@@ -85,3 +85,6 @@ template <class T, unsigned N> static inline bool anaListHas(T *const (&list)[N]
 		if (one && slot == one) return true;
 	return false;
 }
+
+// The event machine may start only with its stamps' memory: without it the family would wait on stamps nobody can write.
+static inline bool anaStampsReady(bool familyOk, const void *page) { return familyOk && page; }
