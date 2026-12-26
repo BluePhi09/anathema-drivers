@@ -670,6 +670,18 @@ static PE_Video screenNew;
 static bool screenMove;
 
 // 0 when nothing draws any more; -1, with nothing held, when the framebuffer is open already.
+void mk_screen_hold_asleep(void)
+{
+    if (!screenLock) return;
+    IOLockLock(screenLock);
+    if (screenHolds++ == 0) {
+        IOService::getPlatform()->setConsoleInfo(nullptr, kPEDisableScreen);
+        screenHeldNs = mk_now_ns();
+    }
+    IOLockUnlock(screenLock);
+    IOSleep(20);            // writes still in other CPUs' write-combining buffers
+}
+
 int mk_screen_hold(void)
 {
     if (!screenLock) return 0;

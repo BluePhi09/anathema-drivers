@@ -354,7 +354,7 @@ void NVCleanGPU::thread(void *arg)
         ok = nvc_gpu_start(&g->desc, progress, g) == 0;
         if (!ok) persist_result("failed");
     }
-    const bool clients = ok && gpuclient_init();
+    const bool clients = ok && !g->noClients && gpuclient_init();
     g->up = ok;
     if (ok) {
         nvc_power_watch();
@@ -392,6 +392,29 @@ void NVCleanGPU::thread(void *arg)
     panic_watch_end();
     persist_close();
     g->release();
+}
+
+// nvc_sleep=1 only. There are no clients (noClients), so nothing but the display used the card, and that is off.
+void NVCleanGPU::rest()
+{
+    up = false;
+    nvc_gpu_stop();         // RM still takes interrupts while it stops the card
+    if (irqBack) irqBack->cancelTimeout();
+    if (irq) irq->disable();
+}
+
+bool NVCleanGPU::startAgain()
+{
+    // IOPCIFamily has put the config space back, MSI included; these two are ours
+    pci->setMemoryEnable(true);
+    pci->setBusMasterEnable(true);
+    if (irq) irq->enable();
+    up = nvc_gpu_start(&desc, progress, this) == 0;
+    if (!up) {
+        if (irqBack) irqBack->cancelTimeout();
+        if (irq) irq->disable();
+    }
+    return up;
 }
 
 // No new connections. Those there are hold nothing of this object, and what they do hold, RM, goes on (nvc_gpu_start).

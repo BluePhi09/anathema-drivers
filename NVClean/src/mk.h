@@ -146,6 +146,7 @@ int mk_boot_screen(mk_screen *s);       /* the firmware framebuffer macOS booted
 /* Stop everything that draws on the boot screen (kernel text and cursor, progress bar; a framebuffer open by
  * WindowServer waits), as Linux's console_lock does for RM. Counted: drawing resumes at the last release. Text printed
  * meanwhile still goes to the kernel log. From a thread that can block. */
+void mk_screen_hold_asleep(void);  /* the same with the framebuffer open: the caller knows that nobody draws (system sleep) */
 int mk_screen_hold(void);         /* -1: the framebuffer is open already, nothing held */
 void mk_screen_release(void);
 /* The picture from before the start and a line of text, on a surface that was just cleared: before it is shown. text NULL:
@@ -271,6 +272,7 @@ typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);
  * nvc_display_start next. */
 int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx);
 void nvc_gpu_stop(void);
+int nvc_start_late(void);               /* 1: the start's time limit passed; what is stuck may still use the card */
 /* From the panic callback only (gpu.c, kms.c): the start's state, BAR1's two mode registers as found and now. */
 typedef struct nvc_panic_state { uint32_t vf, bus, vf_now, bus_now; int virt; } nvc_panic_state;
 enum { NVC_PANIC_BEFORE, NVC_PANIC_STARTING, NVC_PANIC_DONE, NVC_PANIC_LATE };
