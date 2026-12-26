@@ -43,6 +43,7 @@ try 'the filler stays in the frame' 'd += hl & 3;' ';'
 try 'frames wait through a change of keys' 'if (pair && A->keys[slot].on)
 		drop_all("key");' ''
 try 'the group key is found by address' 'A->keys[slot].mac[0] |= 1;' ';'
+try 'a session is asked for with frames still under way' 'if (under_way(p->tid & 15)) {' 'if (false) {'
 try 'a used receive buffer never goes back to the card' 'while (g->in < g->depth) {' 'while (false) {'
 try 'the header says a wrong key number' '0x20 | key->keyidx << 6' '0x20 | 1 << 6'
 H="-O1 -g -std=gnu11 -w -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -I src/ath9k/hal -I src/ath9k/hal/ar9300 -I src/ath9k"

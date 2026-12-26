@@ -411,6 +411,20 @@ static void test_aggregates(u32 frames, u32 lose, u32 reports)
 	printf("  aggregates, one frame in %u lost, one report in %u: %u frames in %u aggregates (%u at most), %u given up, %u twice, %u block ack requests, %u reports lost\n",
 	       lose, reports, in, a, net.most, net.holes, net.dups - dups, net.bars - bars, lost_reports - was);
 }
+/* the first frames take longer on the air than the driver waits before it asks for a session: none of them may get lost through it */
+static void test_session_late(void)
+{
+	u32 a = net.aggrs, dups = net.dups, n = 0;
+	fresh();
+	rtw_os_lock(); stuck = true; rtw_os_unlock();
+	for (; n < 6; n++) if (send_one(0)) break;
+	OK(n == 6); usleep(900000);
+	rtw_os_lock(); stuck = false; rtw_os_unlock();
+	for (int k = 0; k < 400 && net.aggrs == a; k++) { OK(send_many(20, 0)); usleep(10000); }
+	OK(drained(5000));
+	OK(net.aggrs > a); OK(net.frames == tx_next[0] && !net.holes && !net.wrong && net.dups == dups);
+	printf("  a session asked for with six frames under way for long: %u frames, %u given up, %u twice, %u aggregates\n", net.frames, net.holes, net.dups - dups, net.aggrs - a);
+}
 static u32 data_in(u8 *f, u32 i, u32 sn, u64 pn, bool retry)
 {
 	u32 len = 4 + i % 1500;
@@ -657,6 +671,7 @@ int main(void)							/* CARDS=n: only the first n cards */
 			}
 			end();
 		}
+		if (begin()) { test_join(true); if (joined) test_session_late(); end(); }
 		if (begin()) { test_join(true); if (joined) test_sessions_refused(); end(); }
 		OK(master_on >= 4); OK(!died);
 		rtw_sta_remove(); gone(__LINE__);

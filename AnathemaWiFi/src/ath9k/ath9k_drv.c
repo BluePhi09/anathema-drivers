@@ -43,6 +43,7 @@ struct tid {
 	struct a9k_window w;
 	u16 next_sn;
 	bool on, more, bar, hold;		/* hold: nothing new until what is under way is through */
+	u64 late_ns;				/* when that took too long for a session, last time */
 	u8 bar_tries, ac;
 };
 struct rx_buf { u8 *va; u32 bus; };
@@ -351,7 +352,7 @@ static bool send_tid(u8 tid)
 		return false;				/* more of it comes together meanwhile */
 	b = take_first(&t->waiting);
 	b->next = NULL;
-	if (tid < NO_TID && !t->on && A->sta && A->sta->deflink.ht_cap.ht_supported && t->ac != A9K_AC_VO)
+	if (tid < NO_TID && !t->on && A->sta && A->sta->deflink.ht_cap.ht_supported && t->ac != A9K_AC_VO && ms_since(t->late_ns) >= 1000)
 		ieee80211_start_tx_ba_session(A->sta, tid, 0);
 	if (!t->on || !b->counted) {
 		a9k_rates_pick(&A->rates, false, &c);
@@ -1175,6 +1176,10 @@ static int op_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct i
 			pump();
 		}
 		t->hold = false;
+		if (under_way(p->tid & 15)) {		/* a slow link: no request now, asked for again with a later frame */
+			t->late_ns = rtw_os_now_ns();
+			return -EAGAIN;
+		}
 		return 0;
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		/* (four places less: the station's own frames with keys count in the same numbers) */
