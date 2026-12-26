@@ -44,7 +44,7 @@ struct ath_tx_status {
 					/* 802.11n status */
 	uint8_t		ts_flags;	/* misc flags */
 	uint8_t		ts_queue_id;	/* AR9300: TX queue id */
-	uint8_t		ts_desc_id;	/* AR9300: TX descriptor id */
+	uint16_t		ts_desc_id;	/* AR9300: TX descriptor id; ANX: 16 bits, as the card has it (was 8) */
 	uint8_t		ts_tid;		/* TID */
 /* #define ts_rssi ts_rssi_combined */
 	uint32_t	ts_ba_low;	/* blockack bitmap low */
