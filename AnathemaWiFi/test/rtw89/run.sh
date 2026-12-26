@@ -17,6 +17,7 @@ for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o 
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
 sh test/host/forward.sh "$O/inc"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$O"
+bash ../AnxWiFi80211/test/test_unload.sh "$O"
 nice -n 39 clang -g -O1 -w -fsanitize=address,undefined -c src/iwl/bss_params.c -o "$O/bss_params.o"
 export ASAN_OPTIONS=detect_leaks=0
 # the list of cards, against Realtek's tables and the Info.plists
