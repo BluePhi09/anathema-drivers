@@ -61,11 +61,13 @@ __asm__(
 "   addl $16, %ebp\n decl %edx\n jmp 1b\n"
 "2: wbinvd\n"
 "   movl 16(%ebx), %edx\n movl 20(%ebx), %eax\n outw %ax, %dx\n"
+"   movl $5000000, %esi\n"                       // reads of a port take most of a microsecond: some seconds
 "   movl 24(%ebx), %edx\n testl %edx, %edx\n jz 3f\n movl 28(%ebx), %eax\n outw %ax, %dx\n"
-"3: pause\n"                                    // still here: WAK_STS says a wake event was there first
+"3: pause\n"                                    // still here: WAK_STS says a wake event was there first, or this PC
+                                               // does not do what its _S3 says: awake again, not dark for ever
 "   movl 32(%ebx), %edx\n inw %dx, %ax\n movl %eax, %ecx\n"
 "   movl 36(%ebx), %edx\n testl %edx, %edx\n jz 4f\n inw %dx, %ax\n orl %eax, %ecx\n"
-"4: testl $0x8000, %ecx\n jz 3b\n"
+"4: testl $0x8000, %ecx\n jnz Lwake\n decl %esi\n jnz 3b\n"
 "Lwake:\n"
 "   cld\n"
 "   leal 48(%ebx), %ebp\n movl 40(%ebx), %edx\n"
