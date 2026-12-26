@@ -1,6 +1,7 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
 #include "irq.h"
+#include "vectors.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -173,7 +174,9 @@ extern "C" void anathema_sse_start(void);        // ssealign/trap.c
 
 bool AnathemaPlatform::start(IOService *provider) {
     ioapicName = OSSymbol::withCString("io-apic");
-    nextMessagedVector = 0x70;
+    vectorsLock = IOLockAlloc();
+    vectorsBeyond = kAnVectors;
+    if (!vectorsLock) return false;
     if (!initACPI()) return false;
     publishTables();
     if (!super::start(provider)) return false;      // calls configure()
@@ -210,6 +213,15 @@ bool AnathemaPlatform::getModelName(char *name, int max) { strlcpy(name, "Anathe
 // Apple's NVMe driver calls a drive external unless its PCI device has "built-in". The loader's /anathema-start-drive
 // says which drive is macOS's own and inside the PC, if one is: pci-path is the number of the root bus, then device and
 // function of each bridge on the way and of the drive (crates/anathema-xboot/src/builtin.rs).
+static bool isVMD(IOPCIDevice *device) {
+    return device->configRead16(kIOPCIConfigVendorID) == 0x8086 && device->configRead32(kIOPCIConfigRevisionID) >> 16 == 0x0104;
+}
+// A PCI Express port with a slot for plugging while the PC runs (surprise or hot-plug), as port() in builtin.rs tells it.
+static bool canBePlugged(IOPCIDevice *bridge) {
+    IOByteCount at = 0;
+    if (!bridge->extendedFindPCICapability(kIOPCIPCIExpressCapability, &at) || !at) return false;
+    return (bridge->configRead16(at + 2) & 0x100) && (bridge->configRead32(at + 0x14) & 0x60);
+}
 static bool isStartDrive(IOPCIDevice *device) {
     IORegistryEntry *node = IORegistryEntry::fromPath("/anathema-start-drive", gIODTPlane);
     if (!node) return false;
@@ -219,15 +231,25 @@ static bool isStartDrive(IOPCIDevice *device) {
     unsigned at = data ? data->getLength() : 0;
     const uint8_t *path = at ? (const uint8_t *)data->getBytesNoCopy() : NULL;
     bool same = at >= 3 && at % 2;
+    bool behindVMD = false, plugged = false;
     while (same && at > 1) {
         at -= 2;
         same = device && device->getDeviceNumber() == path[at] && device->getFunctionNumber() == path[at + 1] &&
                (at > 1 || device->getBusNumber() == path[0]);
         IOService *bus = device ? device->getProvider() : NULL;
-        device = bus ? OSDynamicCast(IOPCIDevice, bus->getProvider()) : NULL;
+        IOService *above = bus ? bus->getProvider() : NULL;
+        device = OSDynamicCast(IOPCIDevice, above);
+        // the bus behind Intel VMD: its host bridge is on a nub of AnathemaVMD, which is on the VMD's PCI device. Its ports
+        // were not looked at by the loader if the firmware keeps them to itself, so it is done here
+        for (int i = 0; above && !device && i < 2; i++) {
+            above = above->getProvider();
+            device = OSDynamicCast(IOPCIDevice, above);
+        }
+        behindVMD = behindVMD || (device && device != (bus ? bus->getProvider() : NULL));
+        if (at > 1 && device && !isVMD(device)) plugged = plugged || canBePlugged(device);
     }
     OSSafeReleaseNULL(value);
-    return same && !device;     // the last one was on the root bus
+    return same && !device && !(behindVMD && plugged);     // the last one was on the root bus
 }
 
 // the kernel asks for every service just before it looks for a driver
@@ -401,12 +423,20 @@ IOReturn AnathemaPlatform::registerInterruptController(OSSymbol *name, IOInterru
     OSNumber *base = OSDynamicCast(OSNumber, ic->getProperty("Base Vector Number"));
     OSNumber *count = OSDynamicCast(OSNumber, ic->getProperty("Vector Count"));
     UInt32 first = base ? base->unsigned32BitValue() : 0, n = count ? count->unsigned32BitValue() : 0;
-    if (n && !first) {
-        first = nextMessagedVector;
-        nextMessagedVector += n;
-        ic->setProperty("Base Vector Number", first, 32);
+    UInt32 asked = first;
+    IOLockLock(vectorsLock);
+    AnVectorVerdict verdict = anClaimVectors(dispatch, (uint32_t)kAnVectors, &vectorsBeyond, ic, &first, n);
+    IOLockUnlock(vectorsLock);
+    if (verdict == kAnVectorsRefused) {
+        IOLog("AnathemaACPI: interrupt controller %s refused: it wants numbers 0x%x to 0x%x, and others have some of them\n",
+              name->getCStringNoCopy(), (unsigned)asked, (unsigned)(asked + n - 1));
+        return kIOReturnNoResources;
     }
-    for (UInt32 v = first; first && v < first + n && v < kAnVectors; v++) dispatch[v] = ic;
+    if (verdict != kAnVectorsGiven)
+        IOLog("AnathemaACPI: interrupt controller %s has numbers 0x%x to 0x%x, %s\n", name->getCStringNoCopy(),
+              (unsigned)first, (unsigned)(first + n - 1), verdict == kAnVectorsMoved ?
+              "after the processors' own, which are taken" : "which were given out before (no processor has them)");
+    if (first != asked) ic->setProperty("Base Vector Number", first, 32);     // it reads its numbers there
     return super::registerInterruptController(name, ic);
 }
 

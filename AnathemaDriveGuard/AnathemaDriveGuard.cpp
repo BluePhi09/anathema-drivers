@@ -2,10 +2,12 @@
 // macOS knows nothing of such a RAID. It sees the drives behind it one by one, and each half of a mirror holds whole volumes: macOS
 // mounted both, and writes its own files on each at once, so the halves no longer matched (measured, 2026-12-24). This sets
 // "autodiskmount" = false on the drive, the property with which macOS's own disk service leaves a disk alone (diskarbitrationd,
-// DADisk.c; it looks at all of a volume's parents). Nothing else is touched: the drive is there, and whoever wants a volume of it can
-// mount it in Disk Utility or with "diskutil mount".
-// The drive that macOS started from is exempt: an old mark can stay on a drive that left its RAID long ago. A drive that can't be
-// read is treated as if there were no guard. Boot argument andriveguard=0: off.
+// DADisk.c; it looks at all of a volume's parents). And nothing can write to the drive: a volume mounted by hand (Disk Utility,
+// "diskutil mount") was writable, and one file on one half is enough to break a mirror (measured, 2026-12-25). So the drive and all
+// that lies on it say that they aren't writable, as a write-protected drive does; such a volume can be mounted, to read.
+// The drive that macOS started from is exempt: an old mark can stay on a drive that left its RAID long ago. Which drive that is, the
+// kernel knows only once it has found the system's volume; the drives seen before wait for that in early[], and no program runs yet.
+// A drive that can't be read is treated as if there were no guard. Boot argument andriveguard=0: off.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -17,6 +19,39 @@
 
 #define LOG(fmt, ...) IOLog("AnathemaDriveGuard: " fmt "\n", ##__VA_ARGS__)
 static const char kMount[] = "autodiskmount", kWhose[] = "AnathemaRAIDMember", kBootMedia[] = "boot-uuid-media";
+static const char kLocked[] = "AnathemaRAIDReadOnly";
+
+static IOLock *gLock;                         // for early and rootKnown
+static OSArray *early;                        // marked drives that may still turn out to be the start drive
+static bool rootKnown;
+__attribute__((constructor)) static void setUp() { gLock = IOLockAlloc(); early = OSArray::withCapacity(2); }
+__attribute__((destructor)) static void tearDown() { OSSafeReleaseNULL(early); if (gLock) IOLockFree(gLock); }
+
+// IOMedia takes this only in init(). Everything asks it there: open() for writing, write(), unmap(), DKIOCISWRITABLE.
+struct Writable : IOMedia { static bool IOMedia::*flag() { return &Writable::_isWritable; } };
+static void lockOne(IOMedia *m)
+{
+	if (!m->isWritable()) return;
+	m->*Writable::flag() = false;
+	m->setProperty(kIOMediaWritableKey, false);
+	if (m->isWritable()) LOG("%s can't be made read-only", m->getName());
+}
+
+// The mark first, then what is there already. A partition that appears meanwhile is in the tree before its probe() looks for the mark,
+// so one of the two finds the other.
+static void lockDrive(IOMedia *drive)
+{
+	drive->setProperty(kLocked, kOSBooleanTrue);
+	lockOne(drive);
+	if (IORegistryIterator *it = IORegistryIterator::iterateOver(drive, gIOServicePlane, kIORegistryIterateRecursively)) {
+		if (OSOrderedSet *all = it->iterateAll()) {  // begins again when the tree changes under it
+			for (unsigned i = 0; OSObject *o = all->getObject(i); i++) if (IOMedia *m = OSDynamicCast(IOMedia, o)) lockOne(m);
+			all->release();
+		}
+		it->release();
+	}
+	LOG("%s: nothing can write to it", drive->getName());
+}
 
 // takes the guard off every drive that the system's volume lies on
 static void spareStartDrive()
@@ -24,7 +59,10 @@ static void spareStartDrive()
 	OSObject *o = IOService::getResourceService()->copyProperty(kBootMedia);
 	if (IORegistryEntry *root = OSDynamicCast(IORegistryEntry, o)) {
 		IORegistryIterator *it = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateParents | kIORegistryIterateRecursively);
-		while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
+		OSOrderedSet *all = it ? it->iterateAll() : nullptr;
+		for (unsigned i = 0; all && i < all->getCount(); i++) {
+			IORegistryEntry *e = OSDynamicCast(IORegistryEntry, all->getObject(i));
+			if (!e) continue;
 			OSObject *w = e->copyProperty(kWhose);
 			if (OSString *s = OSDynamicCast(OSString, w)) {
 				e->removeProperty(kMount);
@@ -33,9 +71,17 @@ static void spareStartDrive()
 			}
 			OSSafeReleaseNULL(w);
 		}
+		OSSafeReleaseNULL(all);
 		OSSafeReleaseNULL(it);
 	}
 	OSSafeReleaseNULL(o);
+}
+
+// the start drive is known: is it this one?
+static void settle(IOMedia *drive)
+{
+	spareStartDrive();
+	if (OSObject *w = drive->copyProperty(kWhose)) { lockDrive(drive); w->release(); }
 }
 
 class AnathemaDriveGuard : public IOService {
@@ -67,6 +113,11 @@ public:
 		uint32_t on = 1;
 		PE_parse_boot_argn("andriveguard", &on, sizeof on);
 		media = OSDynamicCast(IOMedia, p);
+		if (on && media && !(media->isWhole() && OSDynamicCast(IOBlockStorageDriver, media->getProvider()))) {
+			// a partition, or a disk that APFS makes up out of one
+			if (OSObject *o = media->copyProperty(kLocked, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents)) { lockOne(media); o->release(); }
+			return nullptr;
+		}
 		// real drives only: not the disks that APFS or a disk image makes up on top of others, nothing a person puts in and takes out
 		if (!on || !media || !media->isWhole() || media->isEjectable() || !media->getSize() || !OSDynamicCast(IOBlockStorageDriver, media->getProvider())) return nullptr;
 		block = media->getPreferredBlockSize();
@@ -81,7 +132,11 @@ public:
 			media->setProperty(kWhose, whose);
 			media->setProperty(kMount, kOSBooleanFalse);
 			LOG("%s is a member of a RAID (%s): its volumes aren't mounted by themselves", media->getName(), whose);
-			spareStartDrive();                      // if that is known already; else AnathemaDriveGuardRoot does it
+			IOLockLock(gLock);
+			const bool known = rootKnown;
+			if (!known) early->setObject(media);     // AnathemaDriveGuardRoot goes on with it
+			IOLockUnlock(gLock);
+			if (known) settle(media);
 		}
 		return nullptr;                             // done: nothing of us stays on the drive
 	}
@@ -93,6 +148,16 @@ OSDefineMetaClassAndStructors(AnathemaDriveGuard, IOService)
 class AnathemaDriveGuardRoot : public IOService {
 	OSDeclareDefaultStructors(AnathemaDriveGuardRoot)
 public:
-	bool start(IOService *p) override { if (!IOService::start(p)) return false; spareStartDrive(); return true; }
+	bool start(IOService *p) override {
+		if (!IOService::start(p)) return false;
+		IOLockLock(gLock);
+		rootKnown = true;
+		OSArray *a = early;
+		early = nullptr;
+		IOLockUnlock(gLock);
+		for (unsigned i = 0; a && i < a->getCount(); i++) settle((IOMedia *)a->getObject(i));
+		OSSafeReleaseNULL(a);
+		return true;
+	}
 };
 OSDefineMetaClassAndStructors(AnathemaDriveGuardRoot, IOService)
