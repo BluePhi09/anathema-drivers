@@ -451,7 +451,7 @@ int32_t ixgbe_start_hw_generic(struct ixgbe_hw *hw)
 	hw->mac.ops.clear_hw_cntrs(hw);
 
 	/* Set No Snoop Disable */
-	ctrl_ext = IXGBE_READ_REG(hw, IXGBE_CTRL_EXT);
+	ctrl_ext = IXGBE_READ_SET(hw, IXGBE_CTRL_EXT);
 	ctrl_ext |= IXGBE_CTRL_EXT_NS_DIS;
 	IXGBE_WRITE_REG(hw, IXGBE_CTRL_EXT, ctrl_ext);
 	IXGBE_WRITE_FLUSH(hw);
@@ -545,6 +545,10 @@ int32_t ixgbe_init_hw_generic(struct ixgbe_hw *hw)
 	/* Reset the hardware */
 	status = hw->mac.ops.reset_hw(hw);
 
+	/* no time left for some thousand registers: the caller asks the same */
+	if (!anaInTime(hw->card))
+		return IXGBE_ERR_RESET_FAILED;
+
 	if (status == IXGBE_SUCCESS || status == IXGBE_ERR_SFP_NOT_PRESENT) {
 		/* Start the HW */
 		status = hw->mac.ops.start_hw(hw);
@@ -576,8 +580,8 @@ int32_t ixgbe_clear_hw_cntrs_generic(struct ixgbe_hw *hw)
 	for (i = 0; i < 8; i++)
 		IXGBE_READ_REG(hw, IXGBE_MPC(i));
 
-	IXGBE_READ_REG(hw, IXGBE_MLFC);
-	IXGBE_READ_REG(hw, IXGBE_MRFC);
+	IXGBE_READ_SET(hw, IXGBE_MLFC);
+	IXGBE_READ_SET(hw, IXGBE_MRFC);
 	IXGBE_READ_REG(hw, IXGBE_RLEC);
 	IXGBE_READ_REG(hw, IXGBE_LXONTXC);
 	IXGBE_READ_REG(hw, IXGBE_LXOFFTXC);
@@ -800,7 +804,7 @@ void ixgbe_set_lan_id_multi_port_pcie(struct ixgbe_hw *hw)
 
 	DEBUGFUNC("ixgbe_set_lan_id_multi_port_pcie");
 
-	reg = IXGBE_READ_REG(hw, IXGBE_STATUS);
+	reg = IXGBE_READ_SET(hw, IXGBE_STATUS);
 	bus->func = (reg & IXGBE_STATUS_LAN_ID) >> IXGBE_STATUS_LAN_ID_SHIFT;
 	bus->lan_id = bus->func;
 
@@ -854,7 +858,7 @@ int32_t ixgbe_stop_adapter_generic(struct ixgbe_hw *hw)
 
 	/* Disable the receive unit by stopping each queue */
 	for (i = 0; i < hw->mac.max_rx_queues; i++) {
-		reg_val = IXGBE_READ_REG(hw, IXGBE_RXDCTL(i));
+		reg_val = IXGBE_READ_SET(hw, IXGBE_RXDCTL(i));
 		reg_val &= ~IXGBE_RXDCTL_ENABLE;
 		reg_val |= IXGBE_RXDCTL_SWFLSH;
 		IXGBE_WRITE_REG(hw, IXGBE_RXDCTL(i), reg_val);
@@ -878,7 +882,7 @@ int32_t ixgbe_stop_adapter_generic(struct ixgbe_hw *hw)
  **/
 int32_t ixgbe_led_on_generic(struct ixgbe_hw *hw, uint32_t index)
 {
-	uint32_t led_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	uint32_t led_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 
 	DEBUGFUNC("ixgbe_led_on_generic");
 
@@ -901,7 +905,7 @@ int32_t ixgbe_led_on_generic(struct ixgbe_hw *hw, uint32_t index)
  **/
 int32_t ixgbe_led_off_generic(struct ixgbe_hw *hw, uint32_t index)
 {
-	uint32_t led_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	uint32_t led_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 
 	DEBUGFUNC("ixgbe_led_off_generic");
 
@@ -1316,7 +1320,7 @@ int32_t ixgbe_poll_eerd_eewr_done(struct ixgbe_hw *hw, uint32_t ee_reg)
 
 	DEBUGFUNC("ixgbe_poll_eerd_eewr_done");
 
-	for (i = 0; i < IXGBE_EERD_EEWR_ATTEMPTS; i++) {
+	for (i = 0; i < IXGBE_EERD_EEWR_ATTEMPTS; i = anaTurn(hw->card, i, IXGBE_EERD_EEWR_ATTEMPTS)) {
 		if (ee_reg == IXGBE_NVM_POLL_READ)
 			reg = IXGBE_READ_REG(hw, IXGBE_EERD);
 		else
@@ -1359,10 +1363,12 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 		eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
 
 		/* Request EEPROM Access */
-		eec |= IXGBE_EEC_REQ;
+		/* not selected, clock low, whatever the register said */
+		eec |= IXGBE_EEC_REQ | IXGBE_EEC_CS;
+		eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
 		IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 
-		for (i = 0; i < IXGBE_EEPROM_GRANT_ATTEMPTS; i++) {
+		for (i = 0; i < IXGBE_EEPROM_GRANT_ATTEMPTS; i = anaTurn(hw->card, i, IXGBE_EEPROM_GRANT_ATTEMPTS)) {
 			eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
 			if (eec & IXGBE_EEC_GNT)
 				break;
@@ -1371,7 +1377,8 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 
 		/* Release if grant not acquired */
 		if (!(eec & IXGBE_EEC_GNT)) {
-			eec &= ~IXGBE_EEC_REQ;
+			eec |= IXGBE_EEC_CS;
+			eec &= ~(IXGBE_EEC_REQ | IXGBE_EEC_SK | IXGBE_EEC_DI);
 			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 			DEBUGOUT("Could not acquire EEPROM grant\n");
 
@@ -1381,6 +1388,11 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 
 		/* Setup EEPROM for Read/Write */
 		if (status == IXGBE_SUCCESS) {
+			eec |= IXGBE_EEC_CS;
+			eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
+			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
+			IXGBE_WRITE_FLUSH(hw);
+			usec_delay(1);
 			/* Clear CS and SK */
 			eec &= ~(IXGBE_EEC_CS | IXGBE_EEC_SK);
 			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
@@ -1407,8 +1419,11 @@ int32_t ixgbe_get_eeprom_semaphore(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_get_eeprom_semaphore");
 
 
+	if (!anaInTime(hw->card))	/* gone or frozen: the waits below no longer wait, thousands of tries without a pause */
+		return IXGBE_ERR_EEPROM;
+
 	/* Get SMBI software semaphore between device drivers first */
-	for (i = 0; i < timeout; i++) {
+	for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 		/*
 		 * If the SMBI bit is 0 when we read it, then the bit will be
 		 * set and we have the semaphore
@@ -1445,7 +1460,7 @@ int32_t ixgbe_get_eeprom_semaphore(struct ixgbe_hw *hw)
 
 	/* Now get the semaphore between SW/FW through the SWESMBI bit */
 	if (status == IXGBE_SUCCESS) {
-		for (i = 0; i < timeout; i++) {
+		for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 			swsm = IXGBE_READ_REG(hw, IXGBE_SWSM_BY_MAC(hw));
 
 			/* Set the SW EEPROM semaphore bit to request access */
@@ -1557,6 +1572,7 @@ void ixgbe_standby_eeprom(struct ixgbe_hw *hw)
 
 	/* Toggle CS to flush commands */
 	eec |= IXGBE_EEC_CS;
+	eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
 	IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 	IXGBE_WRITE_FLUSH(hw);
 	usec_delay(1);
@@ -1582,6 +1598,12 @@ void ixgbe_shift_out_eeprom_bits(struct ixgbe_hw *hw, uint16_t data,
 	DEBUGFUNC("ixgbe_shift_out_eeprom_bits");
 
 	eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
+	/*
+	 * The chip is selected (CS low) and the clock is low here, whatever the
+	 * register said: else the EEPROM sees only a part of a command, and an
+	 * address alone can be "enable writing".
+	 */
+	eec &= ~(IXGBE_EEC_CS | IXGBE_EEC_SK);
 
 	/*
 	 * Mask is used to shift "count" bits of "data" out to the EEPROM
@@ -2302,10 +2324,10 @@ int32_t ixgbe_fc_enable_generic(struct ixgbe_hw *hw)
 	hw->mac.ops.fc_autoneg(hw);
 
 	/* Disable any previous flow control settings */
-	mflcn_reg = IXGBE_READ_REG(hw, IXGBE_MFLCN);
+	mflcn_reg = IXGBE_READ_SET(hw, IXGBE_MFLCN);
 	mflcn_reg &= ~(IXGBE_MFLCN_RPFCE_MASK | IXGBE_MFLCN_RFCE);
 
-	fccfg_reg = IXGBE_READ_REG(hw, IXGBE_FCCFG);
+	fccfg_reg = IXGBE_READ_SET(hw, IXGBE_FCCFG);
 	fccfg_reg &= ~(IXGBE_FCCFG_TFCE_802_3X | IXGBE_FCCFG_TFCE_PRIORITY);
 
 	/*
@@ -2505,7 +2527,7 @@ int32_t ixgbe_fc_autoneg_backplane(struct ixgbe_hw *hw)
 	 * - backplane autoneg was not completed, or if
 	 * - we are 82599 and link partner is not AN enabled
 	 */
-	links = IXGBE_READ_REG(hw, IXGBE_LINKS);
+	links = IXGBE_READ_SET(hw, IXGBE_LINKS);
 	if ((links & IXGBE_LINKS_KX_AN_COMP) == 0) {
 		DEBUGOUT("Auto-Negotiation did not complete\n");
 		goto out;
@@ -2522,7 +2544,7 @@ int32_t ixgbe_fc_autoneg_backplane(struct ixgbe_hw *hw)
 	 * Read the 10g AN autoc and LP ability registers and resolve
 	 * local flow control settings accordingly
 	 */
-	autoc_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	autoc_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 	anlp1_reg = IXGBE_READ_REG(hw, IXGBE_ANLP1);
 
 	ret_val = ixgbe_negotiate_fc(hw, autoc_reg,
@@ -2691,14 +2713,14 @@ int32_t ixgbe_disable_pcie_master(struct ixgbe_hw *hw)
 	IXGBE_WRITE_REG(hw, IXGBE_CTRL, IXGBE_CTRL_GIO_DIS);
 
 	/* Exit if master requests are blocked */
-	if (!(IXGBE_READ_REG(hw, IXGBE_STATUS) & IXGBE_STATUS_GIO) ||
+	if (!(IXGBE_READ_SET(hw, IXGBE_STATUS) & IXGBE_STATUS_GIO) ||
 	    IXGBE_REMOVED(hw->hw_addr))
 		goto out;
 
 	/* Poll for master request bit to clear */
 	for (i = 0; i < IXGBE_PCI_MASTER_DISABLE_TIMEOUT; i++) {
 		usec_delay(100);
-		if (!(IXGBE_READ_REG(hw, IXGBE_STATUS) & IXGBE_STATUS_GIO))
+		if (!(IXGBE_READ_SET(hw, IXGBE_STATUS) & IXGBE_STATUS_GIO))
 			goto out;
 	}
 
@@ -2764,7 +2786,7 @@ int32_t ixgbe_acquire_swfw_sync(struct ixgbe_hw *hw, uint32_t mask)
 		if (ixgbe_get_eeprom_semaphore(hw))
 			return IXGBE_ERR_SWFW_SYNC;
 
-		gssr = IXGBE_READ_REG(hw, IXGBE_GSSR);
+		gssr = IXGBE_READ_SET(hw, IXGBE_GSSR);
 		if (!(gssr & (fwmask | swmask))) {
 			gssr |= swmask;
 			IXGBE_WRITE_REG(hw, IXGBE_GSSR, gssr);
@@ -2773,6 +2795,8 @@ int32_t ixgbe_acquire_swfw_sync(struct ixgbe_hw *hw, uint32_t mask)
 		} else {
 			/* Resource is currently in use by FW or SW */
 			ixgbe_release_eeprom_semaphore(hw);
+			if (!anaInTime(hw->card))	/* not the firmware's fault: don't take its lock away below */
+				return IXGBE_ERR_SWFW_SYNC;
 			msec_delay(5);
 		}
 	}
@@ -2802,7 +2826,7 @@ void ixgbe_release_swfw_sync(struct ixgbe_hw *hw, uint32_t mask)
 
 	ixgbe_get_eeprom_semaphore(hw);
 
-	gssr = IXGBE_READ_REG(hw, IXGBE_GSSR);
+	gssr = IXGBE_READ_SET(hw, IXGBE_GSSR);
 	gssr &= ~swmask;
 	IXGBE_WRITE_REG(hw, IXGBE_GSSR, gssr);
 
@@ -2826,7 +2850,7 @@ int32_t ixgbe_disable_sec_rx_path_generic(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_disable_sec_rx_path_generic");
 
 
-	secrxreg = IXGBE_READ_REG(hw, IXGBE_SECRXCTRL);
+	secrxreg = IXGBE_READ_SET(hw, IXGBE_SECRXCTRL);
 	secrxreg |= IXGBE_SECRXCTRL_RX_DIS;
 	IXGBE_WRITE_REG(hw, IXGBE_SECRXCTRL, secrxreg);
 	for (i = 0; i < IXGBE_MAX_SECRX_POLL; i++) {
@@ -2858,7 +2882,7 @@ int32_t prot_autoc_read_generic(struct ixgbe_hw *hw, bool *locked,
 				uint32_t *reg_val)
 {
 	*locked = FALSE;
-	*reg_val = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	*reg_val = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 	return IXGBE_SUCCESS;
 }
 
@@ -2890,7 +2914,7 @@ int32_t ixgbe_enable_sec_rx_path_generic(struct ixgbe_hw *hw)
 
 	DEBUGFUNC("ixgbe_enable_sec_rx_path_generic");
 
-	secrxreg = IXGBE_READ_REG(hw, IXGBE_SECRXCTRL);
+	secrxreg = IXGBE_READ_SET(hw, IXGBE_SECRXCTRL);
 	secrxreg &= ~IXGBE_SECRXCTRL_RX_DIS;
 	IXGBE_WRITE_REG(hw, IXGBE_SECRXCTRL, secrxreg);
 	IXGBE_WRITE_FLUSH(hw);
@@ -2927,7 +2951,7 @@ int32_t ixgbe_blink_led_start_generic(struct ixgbe_hw *hw, uint32_t index)
 	ixgbe_link_speed speed = 0;
 	bool link_up = 0;
 	uint32_t autoc_reg = 0;
-	uint32_t led_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	uint32_t led_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 	int32_t ret_val = IXGBE_SUCCESS;
 	bool locked = FALSE;
 
@@ -2975,7 +2999,7 @@ out:
 int32_t ixgbe_blink_led_stop_generic(struct ixgbe_hw *hw, uint32_t index)
 {
 	uint32_t autoc_reg = 0;
-	uint32_t led_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	uint32_t led_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 	int32_t ret_val = IXGBE_SUCCESS;
 	bool locked = FALSE;
 
@@ -3372,7 +3396,7 @@ int32_t ixgbe_set_vlvf_generic(struct ixgbe_hw *hw, uint32_t vlan, uint32_t vind
 	 *   Or !vlan_on
 	 *     clear the pool bit and possibly the vind
 	 */
-	if (!(IXGBE_READ_REG(hw, IXGBE_VT_CTL) & IXGBE_VT_CTL_VT_ENABLE))
+	if (!(IXGBE_READ_SET(hw, IXGBE_VT_CTL) & IXGBE_VT_CTL_VT_ENABLE))
 		return IXGBE_SUCCESS;
 
 	vlvf_index = ixgbe_find_vlvf_slot(hw, vlan, vlvf_bypass);
@@ -3504,12 +3528,12 @@ int32_t ixgbe_check_mac_link_generic(struct ixgbe_hw *hw, ixgbe_link_speed *spee
 
 		switch (hw->mac.type) {
 		case ixgbe_mac_82599EB:
-			sfp_cage_full = IXGBE_READ_REG(hw, IXGBE_ESDP) &
+			sfp_cage_full = IXGBE_READ_SET(hw, IXGBE_ESDP) &
 					IXGBE_ESDP_SDP2;
 			break;
 		case ixgbe_mac_X550EM_x:
 		case ixgbe_mac_X550EM_a:
-			sfp_cage_full = IXGBE_READ_REG(hw, IXGBE_ESDP) &
+			sfp_cage_full = IXGBE_READ_SET(hw, IXGBE_ESDP) &
 					IXGBE_ESDP_SDP0;
 			break;
 		default:
@@ -3526,9 +3550,9 @@ int32_t ixgbe_check_mac_link_generic(struct ixgbe_hw *hw, ixgbe_link_speed *spee
 	}
 
 	/* clear the old state */
-	links_orig = IXGBE_READ_REG(hw, IXGBE_LINKS);
+	links_orig = IXGBE_READ_SET(hw, IXGBE_LINKS);
 
-	links_reg = IXGBE_READ_REG(hw, IXGBE_LINKS);
+	links_reg = IXGBE_READ_SET(hw, IXGBE_LINKS);
 
 	if (links_orig != links_reg) {
 		DEBUGOUT2("LINKS changed from %08X to %08X\n",
@@ -3544,7 +3568,7 @@ int32_t ixgbe_check_mac_link_generic(struct ixgbe_hw *hw, ixgbe_link_speed *spee
 				*link_up = FALSE;
 			}
 			msec_delay(100);
-			links_reg = IXGBE_READ_REG(hw, IXGBE_LINKS);
+			links_reg = IXGBE_READ_SET(hw, IXGBE_LINKS);
 		}
 	} else {
 		if (links_reg & IXGBE_LINKS_UP)
@@ -3681,7 +3705,7 @@ int32_t ixgbe_hic_unlocked(struct ixgbe_hw *hw, uint32_t *buffer, uint32_t lengt
 	/* Setting this bit tells the ARC that a new command is pending. */
 	IXGBE_WRITE_REG(hw, IXGBE_HICR, hicr | IXGBE_HICR_C);
 
-	for (i = 0; i < timeout; i++) {
+	for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 		hicr = IXGBE_READ_REG(hw, IXGBE_HICR);
 		if (!(hicr & IXGBE_HICR_C))
 			break;
@@ -3820,7 +3844,7 @@ void ixgbe_clear_tx_pending(struct ixgbe_hw *hw)
 	 * should the link come up.  This assumes that the RXCTRL.RXEN bit
 	 * has already been cleared.
 	 */
-	hlreg0 = IXGBE_READ_REG(hw, IXGBE_HLREG0);
+	hlreg0 = IXGBE_READ_SET(hw, IXGBE_HLREG0);
 	IXGBE_WRITE_REG(hw, IXGBE_HLREG0, hlreg0 | IXGBE_HLREG0_LPBK);
 
 	/* Wait for a last completion before clearing buffers */
@@ -3843,7 +3867,7 @@ void ixgbe_clear_tx_pending(struct ixgbe_hw *hw)
 
 out:
 	/* initiate cleaning flow for buffers in the PCIe transaction layer */
-	gcr_ext = IXGBE_READ_REG(hw, IXGBE_GCR_EXT);
+	gcr_ext = IXGBE_READ_SET(hw, IXGBE_GCR_EXT);
 	IXGBE_WRITE_REG(hw, IXGBE_GCR_EXT,
 			gcr_ext | IXGBE_GCR_EXT_BUFFERS_CLEAR);
 
@@ -3861,7 +3885,7 @@ void ixgbe_disable_rx_generic(struct ixgbe_hw *hw)
 	uint32_t pfdtxgswc;
 	uint32_t rxctrl;
 
-	rxctrl = IXGBE_READ_REG(hw, IXGBE_RXCTRL);
+	rxctrl = IXGBE_READ_SET(hw, IXGBE_RXCTRL);
 	if (rxctrl & IXGBE_RXCTRL_RXEN) {
 		if (hw->mac.type != ixgbe_mac_82598EB) {
 			pfdtxgswc = IXGBE_READ_REG(hw, IXGBE_PFDTXGSWC);
@@ -3883,7 +3907,7 @@ void ixgbe_enable_rx_generic(struct ixgbe_hw *hw)
 	uint32_t pfdtxgswc;
 	uint32_t rxctrl;
 
-	rxctrl = IXGBE_READ_REG(hw, IXGBE_RXCTRL);
+	rxctrl = IXGBE_READ_SET(hw, IXGBE_RXCTRL);
 	IXGBE_WRITE_REG(hw, IXGBE_RXCTRL, (rxctrl | IXGBE_RXCTRL_RXEN));
 
 	if (hw->mac.type != ixgbe_mac_82598EB) {
@@ -3926,7 +3950,7 @@ bool ixgbe_mng_enabled(struct ixgbe_hw *hw)
 	if ((fwsm & IXGBE_FWSM_MODE_MASK) != IXGBE_FWSM_FW_MODE_PT)
 		return FALSE;
 
-	manc = IXGBE_READ_REG(hw, IXGBE_MANC);
+	manc = IXGBE_READ_SET(hw, IXGBE_MANC);
 	if (!(manc & IXGBE_MANC_RCV_TCO_EN))
 		return FALSE;
 

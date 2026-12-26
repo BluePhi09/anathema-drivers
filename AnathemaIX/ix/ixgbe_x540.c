@@ -235,7 +235,7 @@ mac_reset_top:
 		return IXGBE_ERR_SWFW_SYNC;
 	}
 	ctrl = IXGBE_CTRL_RST;
-	ctrl |= IXGBE_READ_REG(hw, IXGBE_CTRL);
+	ctrl |= IXGBE_READ_SET(hw, IXGBE_CTRL);
 	IXGBE_WRITE_REG(hw, IXGBE_CTRL, ctrl);
 	IXGBE_WRITE_FLUSH(hw);
 	hw->mac.ops.release_swfw_sync(hw, swfw_mask);
@@ -243,7 +243,7 @@ mac_reset_top:
 	/* Poll for reset bit to self-clear indicating reset is complete */
 	for (i = 0; i < 10; i++) {
 		usec_delay(1);
-		ctrl = IXGBE_READ_REG(hw, IXGBE_CTRL);
+		ctrl = IXGBE_READ_SET(hw, IXGBE_CTRL);
 		if (!(ctrl & IXGBE_CTRL_RST_MASK))
 			break;
 	}
@@ -664,7 +664,7 @@ int32_t ixgbe_poll_flash_update_done_X540(struct ixgbe_hw *hw)
 
 	DEBUGFUNC("ixgbe_poll_flash_update_done_X540");
 
-	for (i = 0; i < IXGBE_FLUDONE_ATTEMPTS; i++) {
+	for (i = 0; i < IXGBE_FLUDONE_ATTEMPTS; i = anaTurn(hw->card, i, IXGBE_FLUDONE_ATTEMPTS)) {
 		reg = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
 		if (reg & IXGBE_EEC_FLUDONE) {
 			status = IXGBE_SUCCESS;
@@ -734,6 +734,8 @@ int32_t ixgbe_acquire_swfw_sync_X540(struct ixgbe_hw *hw, uint32_t mask)
 		 * thread currently using resource (swmask)
 		 */
 		ixgbe_release_swfw_sync_semaphore(hw);
+		if (!anaInTime(hw->card))	/* not the firmware's fault: don't take its lock away below */
+			return IXGBE_ERR_SWFW_SYNC;
 		msec_delay(5);
 	}
 
@@ -820,7 +822,7 @@ int32_t ixgbe_get_swfw_sync_semaphore(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_get_swfw_sync_semaphore");
 
 	/* Get SMBI software semaphore between device drivers first */
-	for (i = 0; i < timeout; i++) {
+	for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 		/*
 		 * If the SMBI bit is 0 when we read it, then the bit will be
 		 * set and we have the semaphore
@@ -835,7 +837,7 @@ int32_t ixgbe_get_swfw_sync_semaphore(struct ixgbe_hw *hw)
 
 	/* Now get the semaphore between SW/FW through the REGSMP bit */
 	if (status == IXGBE_SUCCESS) {
-		for (i = 0; i < timeout; i++) {
+		for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 			swsm = IXGBE_READ_REG(hw, IXGBE_SWFW_SYNC_BY_MAC(hw));
 			if (!(swsm & IXGBE_SWFW_REGSMP))
 				break;
@@ -944,12 +946,12 @@ int32_t ixgbe_blink_led_start_X540(struct ixgbe_hw *hw, uint32_t index)
 	 */
 	hw->mac.ops.check_link(hw, &speed, &link_up, FALSE);
 	if (link_up == FALSE) {
-		macc_reg = IXGBE_READ_REG(hw, IXGBE_MACC);
+		macc_reg = IXGBE_READ_SET(hw, IXGBE_MACC);
 		macc_reg |= IXGBE_MACC_FLU | IXGBE_MACC_FSV_10G | IXGBE_MACC_FS;
 		IXGBE_WRITE_REG(hw, IXGBE_MACC, macc_reg);
 	}
 	/* Set the LED to LINK_UP + BLINK. */
-	ledctl_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	ledctl_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 	ledctl_reg &= ~IXGBE_LED_MODE_MASK(index);
 	ledctl_reg |= IXGBE_LED_BLINK(index);
 	IXGBE_WRITE_REG(hw, IXGBE_LEDCTL, ledctl_reg);
@@ -977,14 +979,14 @@ int32_t ixgbe_blink_led_stop_X540(struct ixgbe_hw *hw, uint32_t index)
 	DEBUGFUNC("ixgbe_blink_led_stop_X540");
 
 	/* Restore the LED to its default value. */
-	ledctl_reg = IXGBE_READ_REG(hw, IXGBE_LEDCTL);
+	ledctl_reg = IXGBE_READ_SET(hw, IXGBE_LEDCTL);
 	ledctl_reg &= ~IXGBE_LED_MODE_MASK(index);
 	ledctl_reg |= IXGBE_LED_LINK_ACTIVE << IXGBE_LED_MODE_SHIFT(index);
 	ledctl_reg &= ~IXGBE_LED_BLINK(index);
 	IXGBE_WRITE_REG(hw, IXGBE_LEDCTL, ledctl_reg);
 
 	/* Unforce link and speed in the MAC. */
-	macc_reg = IXGBE_READ_REG(hw, IXGBE_MACC);
+	macc_reg = IXGBE_READ_SET(hw, IXGBE_MACC);
 	macc_reg &= ~(IXGBE_MACC_FLU | IXGBE_MACC_FSV_10G | IXGBE_MACC_FS);
 	IXGBE_WRITE_REG(hw, IXGBE_MACC, macc_reg);
 	IXGBE_WRITE_FLUSH(hw);

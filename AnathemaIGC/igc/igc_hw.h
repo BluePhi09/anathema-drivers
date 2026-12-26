@@ -321,8 +321,11 @@ struct igc_dev_spec_i225 {
 	uint32_t	mtu;
 };
 
+struct AnaCard;
+
 struct igc_hw {
 	void			*back;
+	struct AnaCard		*card;	/* AnathemaIGC: is it there, how long may this call wait */
 
 	uint8_t			*hw_addr;
 

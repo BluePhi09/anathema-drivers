@@ -70,8 +70,8 @@ igc_reload_nvm_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_reload_nvm_generic");
 
-	DELAY(10);
-	ctrl_ext = IGC_READ_REG(hw, IGC_CTRL_EXT);
+	usec_delay(10);
+	ctrl_ext = IGC_READ_SET(hw, IGC_CTRL_EXT);
 	ctrl_ext |= IGC_CTRL_EXT_EE_RST;
 	IGC_WRITE_REG(hw, IGC_CTRL_EXT, ctrl_ext);
 	IGC_WRITE_FLUSH(hw);
@@ -117,7 +117,9 @@ igc_poll_eerd_eewr_done(struct igc_hw *hw, int ee_reg)
 		if (reg & IGC_NVM_RW_REG_DONE)
 			return IGC_SUCCESS;
 
-		DELAY(5);
+		usec_delay(5);
+		if (!anaInTime(hw->card))
+			break;
 	}
 
 	return -IGC_ERR_NVM;

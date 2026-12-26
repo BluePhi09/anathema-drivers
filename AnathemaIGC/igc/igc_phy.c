@@ -118,7 +118,7 @@ igc_check_reset_block_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_check_reset_block");
 
-	manc = IGC_READ_REG(hw, IGC_MANC);
+	manc = IGC_READ_SET(hw, IGC_MANC);
 
 	return (manc & IGC_MANC_BLK_PHY_RST_ON_IDE) ?
 	    IGC_BLK_PHY_RESET : IGC_SUCCESS;
@@ -148,7 +148,7 @@ igc_get_phy_id(struct igc_hw *hw)
 		return ret_val;
 
 	phy->id = (uint32_t)(phy_id << 16);
-	DELAY(200);
+	usec_delay(200);
 	ret_val = phy->ops.read_reg(hw, PHY_ID2, &phy_id);
 	if (ret_val)
 		return ret_val;
@@ -194,9 +194,9 @@ igc_read_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t *data)
 	 * Increasing the time out as testing showed failures with
 	 * the lower time out
 	 */
-	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
-		DELAY(50);
-		mdic = IGC_READ_REG(hw, IGC_MDIC);
+	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i = anaTurn(hw->card, i, IGC_GEN_POLL_TIMEOUT * 3)) {
+		usec_delay(50);
+		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)
 			break;
 	}
@@ -252,9 +252,9 @@ igc_write_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t data)
 	 * Increasing the time out as testing showed failures with
 	 * the lower time out
 	 */
-	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
-		DELAY(50);
-		mdic = IGC_READ_REG(hw, IGC_MDIC);
+	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i = anaTurn(hw->card, i, IGC_GEN_POLL_TIMEOUT * 3)) {
+		usec_delay(50);
+		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)
 			break;
 	}
@@ -666,7 +666,7 @@ igc_phy_has_link_generic(struct igc_hw *hw, uint32_t iterations,
 			if (usec_interval >= 1000)
 				msec_delay(usec_interval/1000);
 			else
-				DELAY(usec_interval);
+				usec_delay(usec_interval);
 		}
 		ret_val = hw->phy.ops.read_reg(hw, PHY_STATUS, &phy_status);
 		if (ret_val)
@@ -676,7 +676,7 @@ igc_phy_has_link_generic(struct igc_hw *hw, uint32_t iterations,
 		if (usec_interval >= 1000)
 			msec_delay(usec_interval/1000);
 		else
-			DELAY(usec_interval);
+			usec_delay(usec_interval);
 	}
 
 	*success = (i < iterations);
@@ -712,23 +712,23 @@ igc_phy_hw_reset_generic(struct igc_hw *hw)
 	if (ret_val)
 		return ret_val;
 
-	phpm = IGC_READ_REG(hw, IGC_I225_PHPM);
+	phpm = IGC_READ_SET(hw, IGC_I225_PHPM);
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl | IGC_CTRL_PHY_RST);
 	IGC_WRITE_FLUSH(hw);
 
-	DELAY(phy->reset_delay_us);
+	usec_delay(phy->reset_delay_us);
 
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl);
 	IGC_WRITE_FLUSH(hw);
 
-	DELAY(150);
+	usec_delay(150);
 
 	do {
-		phpm = IGC_READ_REG(hw, IGC_I225_PHPM);
+		phpm = IGC_READ_SET(hw, IGC_I225_PHPM);
 		timeout--;
-		DELAY(1);
+		usec_delay(1);
 	} while (!(phpm & IGC_I225_PHPM_RST_COMPL) && timeout);
 
 	if (!timeout)
@@ -756,7 +756,7 @@ igc_power_up_phy_copper(struct igc_hw *hw)
 	hw->phy.ops.read_reg(hw, PHY_CONTROL, &mii_reg);
 	mii_reg &= ~MII_CR_POWER_DOWN;
 	hw->phy.ops.write_reg(hw, PHY_CONTROL, mii_reg);
-	DELAY(300);
+	usec_delay(300);
 }
 
 /**

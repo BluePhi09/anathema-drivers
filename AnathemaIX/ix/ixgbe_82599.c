@@ -162,7 +162,7 @@ int32_t ixgbe_init_phy_ops_82599(struct ixgbe_hw *hw)
 		hw->phy.qsfp_shared_i2c_bus = TRUE;
 
 		/* Initialize access to QSFP+ I2C bus */
-		esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+		esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 		esdp |= IXGBE_ESDP_SDP0_DIR;
 		esdp &= ~IXGBE_ESDP_SDP1_DIR;
 		esdp &= ~IXGBE_ESDP_SDP0;
@@ -233,7 +233,12 @@ int32_t ixgbe_setup_sfp_modules_82599(struct ixgbe_hw *hw)
 
 		if (hw->eeprom.ops.read(hw, ++data_offset, &data_value))
 			goto setup_sfp_err;
+		/* A card that always reads the same never gives the end mark: ended by the time, and not in one go. */
 		while (data_value != 0xffff) {
+			if (!anaInTime(hw->card))
+				goto setup_sfp_err;
+			if (data_offset % 128 == 0)
+				msec_delay(1);
 			IXGBE_WRITE_REG(hw, IXGBE_CORECTL, data_value);
 			IXGBE_WRITE_FLUSH(hw);
 			if (hw->eeprom.ops.read(hw, ++data_offset, &data_value))
@@ -299,7 +304,7 @@ int32_t prot_autoc_read_82599(struct ixgbe_hw *hw, bool *locked,
 		*locked = TRUE;
 	}
 
-	*reg_val = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	*reg_val = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 	return IXGBE_SUCCESS;
 }
 
@@ -459,7 +464,7 @@ int32_t ixgbe_get_link_capabilities_82599(struct ixgbe_hw *hw,
 	if (hw->mac.orig_link_settings_stored)
 		autoc = hw->mac.orig_autoc;
 	else
-		autoc = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+		autoc = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 
 	switch (autoc & IXGBE_AUTOC_LMS_MASK) {
 	case IXGBE_AUTOC_LMS_1G_LINK_NO_AN:
@@ -612,7 +617,7 @@ void ixgbe_stop_mac_link_on_d3_82599(struct ixgbe_hw *hw)
 
 	if (!ixgbe_mng_present(hw) && !hw->wol_enabled &&
 	    ee_ctrl_2 & IXGBE_EEPROM_CCD_BIT) {
-		autoc2_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC2);
+		autoc2_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC2);
 		autoc2_reg |= IXGBE_AUTOC2_LINK_DISABLE_ON_D3_MASK;
 		IXGBE_WRITE_REG(hw, IXGBE_AUTOC2, autoc2_reg);
 	}
@@ -658,7 +663,7 @@ int32_t ixgbe_start_mac_link_82599(struct ixgbe_hw *hw,
 
 	/* Only poll for autoneg to complete if specified to do so */
 	if (autoneg_wait_to_complete) {
-		autoc_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+		autoc_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 		if ((autoc_reg & IXGBE_AUTOC_LMS_MASK) ==
 		     IXGBE_AUTOC_LMS_KX4_KX_KR ||
 		    (autoc_reg & IXGBE_AUTOC_LMS_MASK) ==
@@ -667,7 +672,7 @@ int32_t ixgbe_start_mac_link_82599(struct ixgbe_hw *hw,
 		     IXGBE_AUTOC_LMS_KX4_KX_KR_SGMII) {
 			links_reg = 0; /* Just in case Autoneg time = 0 */
 			for (i = 0; i < IXGBE_AUTO_NEG_TIME; i++) {
-				links_reg = IXGBE_READ_REG(hw, IXGBE_LINKS);
+				links_reg = IXGBE_READ_SET(hw, IXGBE_LINKS);
 				if (links_reg & IXGBE_LINKS_KX_AN_COMP)
 					break;
 				msec_delay(100);
@@ -696,7 +701,7 @@ out:
  **/
 void ixgbe_disable_tx_laser_multispeed_fiber(struct ixgbe_hw *hw)
 {
-	uint32_t esdp_reg = IXGBE_READ_REG(hw, IXGBE_ESDP);
+	uint32_t esdp_reg = IXGBE_READ_SET(hw, IXGBE_ESDP);
 
 	/* Blocked by MNG FW so bail */
 	if (ixgbe_check_reset_blocked(hw))
@@ -719,7 +724,7 @@ void ixgbe_disable_tx_laser_multispeed_fiber(struct ixgbe_hw *hw)
  **/
 void ixgbe_enable_tx_laser_multispeed_fiber(struct ixgbe_hw *hw)
 {
-	uint32_t esdp_reg = IXGBE_READ_REG(hw, IXGBE_ESDP);
+	uint32_t esdp_reg = IXGBE_READ_SET(hw, IXGBE_ESDP);
 
 	/* Enable Tx laser; allow 100ms to light up */
 	esdp_reg &= ~IXGBE_ESDP_SDP3;
@@ -765,7 +770,7 @@ void ixgbe_flap_tx_laser_multispeed_fiber(struct ixgbe_hw *hw)
 void ixgbe_set_hard_rate_select_speed(struct ixgbe_hw *hw,
 				      ixgbe_link_speed speed)
 {
-	uint32_t esdp_reg = IXGBE_READ_REG(hw, IXGBE_ESDP);
+	uint32_t esdp_reg = IXGBE_READ_SET(hw, IXGBE_ESDP);
 
 	switch (speed) {
 	case IXGBE_LINK_SPEED_10GB_FULL:
@@ -800,7 +805,7 @@ int32_t ixgbe_setup_mac_link_smartspeed(struct ixgbe_hw *hw,
 	ixgbe_link_speed link_speed = IXGBE_LINK_SPEED_UNKNOWN;
 	int32_t i, j;
 	bool link_up = FALSE;
-	uint32_t autoc_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	uint32_t autoc_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 
 	DEBUGFUNC("ixgbe_setup_mac_link_smartspeed");
 
@@ -912,12 +917,12 @@ int32_t ixgbe_setup_mac_link_82599(struct ixgbe_hw *hw,
 	int32_t status = IXGBE_SUCCESS;
 	uint32_t pma_pmd_1g, link_mode;
 	/* holds the value of AUTOC register at this current point in time */
-	uint32_t current_autoc = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	uint32_t current_autoc = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 	/* holds the cached value of AUTOC register */
 	uint32_t orig_autoc = 0;
 	/* Temporary variable used for comparison purposes */
 	uint32_t autoc = current_autoc;
-	uint32_t autoc2 = IXGBE_READ_REG(hw, IXGBE_AUTOC2);
+	uint32_t autoc2 = IXGBE_READ_SET(hw, IXGBE_AUTOC2);
 	uint32_t pma_pmd_10g_serial = autoc2 & IXGBE_AUTOC2_10G_SERIAL_PMA_PMD_MASK;
 	uint32_t links_reg;
 	uint32_t i;
@@ -997,7 +1002,7 @@ int32_t ixgbe_setup_mac_link_82599(struct ixgbe_hw *hw,
 				links_reg = 0; /*Just in case Autoneg time=0*/
 				for (i = 0; i < IXGBE_AUTO_NEG_TIME; i++) {
 					links_reg =
-					       IXGBE_READ_REG(hw, IXGBE_LINKS);
+					       IXGBE_READ_SET(hw, IXGBE_LINKS);
 					if (links_reg & IXGBE_LINKS_KX_AN_COMP)
 						break;
 					msec_delay(100);
@@ -1092,7 +1097,7 @@ int32_t ixgbe_reset_hw_82599(struct ixgbe_hw *hw)
 		hw->phy.ops.reset(hw);
 
 	/* remember AUTOC from before we reset */
-	curr_lms = IXGBE_READ_REG(hw, IXGBE_AUTOC) & IXGBE_AUTOC_LMS_MASK;
+	curr_lms = IXGBE_READ_SET(hw, IXGBE_AUTOC) & IXGBE_AUTOC_LMS_MASK;
 
 mac_reset_top:
 	/*
@@ -1108,14 +1113,14 @@ mac_reset_top:
 			ctrl = IXGBE_CTRL_RST;
 	}
 
-	ctrl |= IXGBE_READ_REG(hw, IXGBE_CTRL);
+	ctrl |= IXGBE_READ_SET(hw, IXGBE_CTRL);
 	IXGBE_WRITE_REG(hw, IXGBE_CTRL, ctrl);
 	IXGBE_WRITE_FLUSH(hw);
 
 	/* Poll for reset bit to self-clear meaning reset is complete */
 	for (i = 0; i < 10; i++) {
 		usec_delay(1);
-		ctrl = IXGBE_READ_REG(hw, IXGBE_CTRL);
+		ctrl = IXGBE_READ_SET(hw, IXGBE_CTRL);
 		if (!(ctrl & IXGBE_CTRL_RST_MASK))
 			break;
 	}
@@ -1142,8 +1147,8 @@ mac_reset_top:
 	 * stored off yet.  Otherwise restore the stored original
 	 * values since the reset operation sets back to defaults.
 	 */
-	autoc = IXGBE_READ_REG(hw, IXGBE_AUTOC);
-	autoc2 = IXGBE_READ_REG(hw, IXGBE_AUTOC2);
+	autoc = IXGBE_READ_SET(hw, IXGBE_AUTOC);
+	autoc2 = IXGBE_READ_SET(hw, IXGBE_AUTOC2);
 
 	/* Enable link if disabled in NVM */
 	if (autoc2 & IXGBE_AUTOC2_LINK_DISABLE_MASK) {
@@ -1221,7 +1226,7 @@ int32_t ixgbe_read_analog_reg8_82599(struct ixgbe_hw *hw, uint32_t reg,
 			(reg << 8));
 	IXGBE_WRITE_FLUSH(hw);
 	usec_delay(10);
-	core_ctl = IXGBE_READ_REG(hw, IXGBE_CORECTL);
+	core_ctl = IXGBE_READ_SET(hw, IXGBE_CORECTL);
 	*val = (uint8_t)core_ctl;
 
 	return IXGBE_SUCCESS;
@@ -1327,8 +1332,8 @@ int32_t ixgbe_identify_phy_82599(struct ixgbe_hw *hw)
 uint64_t ixgbe_get_supported_physical_layer_82599(struct ixgbe_hw *hw)
 {
 	uint64_t physical_layer = IXGBE_PHYSICAL_LAYER_UNKNOWN;
-	uint32_t autoc = IXGBE_READ_REG(hw, IXGBE_AUTOC);
-	uint32_t autoc2 = IXGBE_READ_REG(hw, IXGBE_AUTOC2);
+	uint32_t autoc = IXGBE_READ_SET(hw, IXGBE_AUTOC);
+	uint32_t autoc2 = IXGBE_READ_SET(hw, IXGBE_AUTOC2);
 	uint32_t pma_pmd_10g_serial = autoc2 & IXGBE_AUTOC2_10G_SERIAL_PMA_PMD_MASK;
 	uint32_t pma_pmd_10g_parallel = autoc & IXGBE_AUTOC_10G_PMA_PMD_MASK;
 	uint32_t pma_pmd_1g = autoc & IXGBE_AUTOC_1G_PMA_PMD_MASK;
@@ -1590,14 +1595,14 @@ int32_t ixgbe_reset_pipeline_82599(struct ixgbe_hw *hw)
 	uint32_t i, autoc_reg, autoc2_reg;
 
 	/* Enable link if disabled in NVM */
-	autoc2_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC2);
+	autoc2_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC2);
 	if (autoc2_reg & IXGBE_AUTOC2_LINK_DISABLE_MASK) {
 		autoc2_reg &= ~IXGBE_AUTOC2_LINK_DISABLE_MASK;
 		IXGBE_WRITE_REG(hw, IXGBE_AUTOC2, autoc2_reg);
 		IXGBE_WRITE_FLUSH(hw);
 	}
 
-	autoc_reg = IXGBE_READ_REG(hw, IXGBE_AUTOC);
+	autoc_reg = IXGBE_READ_SET(hw, IXGBE_AUTOC);
 	autoc_reg |= IXGBE_AUTOC_AN_RESTART;
 	/* Write AUTOC register with toggled LMS[2] bit and Restart_AN */
 	IXGBE_WRITE_REG(hw, IXGBE_AUTOC,
@@ -1647,13 +1652,13 @@ int32_t ixgbe_read_i2c_byte_82599(struct ixgbe_hw *hw, uint8_t byte_offset,
 
 	if (hw->phy.qsfp_shared_i2c_bus == TRUE) {
 		/* Acquire I2C bus ownership. */
-		esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+		esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 		esdp |= IXGBE_ESDP_SDP0;
 		IXGBE_WRITE_REG(hw, IXGBE_ESDP, esdp);
 		IXGBE_WRITE_FLUSH(hw);
 
 		while (timeout) {
-			esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+			esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 			if (esdp & IXGBE_ESDP_SDP1)
 				break;
 
@@ -1675,7 +1680,7 @@ release_i2c_access:
 
 	if (hw->phy.qsfp_shared_i2c_bus == TRUE) {
 		/* Release I2C bus ownership. */
-		esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+		esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 		esdp &= ~IXGBE_ESDP_SDP0;
 		IXGBE_WRITE_REG(hw, IXGBE_ESDP, esdp);
 		IXGBE_WRITE_FLUSH(hw);
@@ -1705,13 +1710,13 @@ int32_t ixgbe_write_i2c_byte_82599(struct ixgbe_hw *hw, uint8_t byte_offset,
 
 	if (hw->phy.qsfp_shared_i2c_bus == TRUE) {
 		/* Acquire I2C bus ownership. */
-		esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+		esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 		esdp |= IXGBE_ESDP_SDP0;
 		IXGBE_WRITE_REG(hw, IXGBE_ESDP, esdp);
 		IXGBE_WRITE_FLUSH(hw);
 
 		while (timeout) {
-			esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+			esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 			if (esdp & IXGBE_ESDP_SDP1)
 				break;
 
@@ -1733,7 +1738,7 @@ release_i2c_access:
 
 	if (hw->phy.qsfp_shared_i2c_bus == TRUE) {
 		/* Release I2C bus ownership. */
-		esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+		esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 		esdp &= ~IXGBE_ESDP_SDP0;
 		IXGBE_WRITE_REG(hw, IXGBE_ESDP, esdp);
 		IXGBE_WRITE_FLUSH(hw);

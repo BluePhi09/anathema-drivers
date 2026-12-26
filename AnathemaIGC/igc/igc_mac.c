@@ -421,7 +421,7 @@ igc_config_collision_dist_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_config_collision_dist_generic");
 
-	tctl = IGC_READ_REG(hw, IGC_TCTL);
+	tctl = IGC_READ_SET(hw, IGC_TCTL);
 
 	tctl &= ~IGC_TCTL_COLD;
 	tctl |= IGC_COLLISION_DISTANCE << IGC_COLD_SHIFT;
@@ -485,7 +485,7 @@ igc_force_mac_fc_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_force_mac_fc_generic");
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 
 	/* Because we didn't get link via the internal auto-negotiation
 	 * mechanism (we either forced link or we got link via PHY
@@ -713,7 +713,7 @@ igc_get_speed_and_duplex_copper_generic(struct igc_hw *hw, uint16_t *speed,
 
 	DEBUGFUNC("igc_get_speed_and_duplex_copper_generic");
 
-	status = IGC_READ_REG(hw, IGC_STATUS);
+	status = IGC_READ_SET(hw, IGC_STATUS);
 	if (status & IGC_STATUS_SPEED_1000) {
 		/* For I225, STATUS will indicate 1G speed in both 1 Gbps
 		 * and 2.5 Gbps link modes. An additional bit is used
@@ -779,7 +779,7 @@ igc_get_auto_rd_done_generic(struct igc_hw *hw)
 	DEBUGFUNC("igc_get_auto_rd_done_generic");
 
 	while (i < AUTO_READ_DONE_TIMEOUT) {
-		if (IGC_READ_REG(hw, IGC_EECD) & IGC_EECD_AUTO_RD)
+		if (IGC_READ_SET(hw, IGC_EECD) & IGC_EECD_AUTO_RD)
 			break;
 		msec_delay(1);
 		i++;
@@ -812,16 +812,16 @@ igc_disable_pcie_master_generic(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_disable_pcie_master_generic");
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 	ctrl |= IGC_CTRL_GIO_MASTER_DISABLE;
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl);
 
 	while (timeout) {
-		if (!(IGC_READ_REG(hw, IGC_STATUS) &
+		if (!(IGC_READ_SET(hw, IGC_STATUS) &
 		    IGC_STATUS_GIO_MASTER_ENABLE))
 			break;
-		DELAY(100);
-		timeout--;
+		usec_delay(100);
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {

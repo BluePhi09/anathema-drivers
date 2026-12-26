@@ -37,11 +37,13 @@ POSSIBILITY OF SUCH DAMAGE.
 #ifndef _EM_OPENBSD_OS_H_
 #define _EM_OPENBSD_OS_H_
 
-#define usec_delay(x)		DELAY(x)
+/* AnathemaEM: every wait looks whether the card is still there and has an end (shared/net_card.h) */
+#include "../../shared/net_card.h"
+#define usec_delay(x)		anaWait(hw->card, x)
 /* AnathemaEM: sleep rather than spin; AnathemaEM only calls the shared code in thread context */
-#define msec_delay(x)		IOSleep(x)
+#define msec_delay(x)		anaWait(hw->card, 1000 * (x))
 /* TODO: Should we be paranoid about delaying in interrupt context? */
-#define msec_delay_irq(x)	DELAY(1000*(x))
+#define msec_delay_irq(x)	msec_delay(x)	/* nor is it called at interrupt time */
 
 #define MSGOUT(S, A, B)		printf(S "\n", A, B)
 #define DEBUGFUNC(F)		DEBUGOUT(F);
@@ -106,6 +108,11 @@ struct em_osdep {
 	bus_space_read_4(((struct em_osdep *)(hw)->back)->mem_bus_space_tag, \
 			 ((struct em_osdep *)(hw)->back)->mem_bus_space_handle, \
 			  E1000_REG_TR(hw, E1000_##reg))
+
+/* AnathemaEM: a setting, to be changed and written back (shared/net_card.h) */
+#define EM_READ_SET(hw, reg) anaSettled((hw)->card, (volatile uint32_t *) \
+	(((struct em_osdep *)(hw)->back)->mem_bus_space_handle + (reg)))
+#define E1000_READ_SET(hw, reg) EM_READ_SET(hw, E1000_REG_TR(hw, E1000_##reg))
 
 #define E1000_WRITE_REG(hw, reg, value) \
 	bus_space_write_4(((struct em_osdep *)(hw)->back)->mem_bus_space_tag, \

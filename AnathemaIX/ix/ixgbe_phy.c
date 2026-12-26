@@ -127,6 +127,8 @@ int32_t ixgbe_read_i2c_combined_generic_int(struct ixgbe_hw *hw, uint8_t addr,
 	csum = ixgbe_ones_comp_byte_add(reg_high, reg & 0xFF);
 	csum = ~csum;
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 		ixgbe_i2c_start(hw);
@@ -235,6 +237,8 @@ int32_t ixgbe_write_i2c_combined_generic_int(struct ixgbe_hw *hw, uint8_t addr,
 	csum = ixgbe_ones_comp_byte_add(csum, val & 0xFF);
 	csum = ~csum;
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 		ixgbe_i2c_start(hw);
@@ -454,7 +458,7 @@ int32_t ixgbe_check_reset_blocked(struct ixgbe_hw *hw)
 	if (hw->mac.type == ixgbe_mac_82598EB)
 		return FALSE;
 
-	mmngc = IXGBE_READ_REG(hw, IXGBE_MMNGC);
+	mmngc = IXGBE_READ_SET(hw, IXGBE_MMNGC);
 	if (mmngc & IXGBE_MMNGC_MNG_VETO) {
 		ERROR_REPORT1(IXGBE_ERROR_SOFTWARE,
 			      "MNG_VETO bit detected.\n");
@@ -667,10 +671,10 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * The MDI Command bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -698,10 +702,10 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * completed. The MDI Command bit will clear when the
 	 * operation is complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -716,7 +720,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * Read operation is complete.  Get the data
 	 * from MSRWD
 	 */
-	data = IXGBE_READ_REG(hw, IXGBE_MSRWD);
+	data = IXGBE_READ_SET(hw, IXGBE_MSRWD);
 	data >>= IXGBE_MSRWD_READ_DATA_SHIFT;
 	*phy_data = (uint16_t)(data);
 
@@ -778,10 +782,10 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * The MDI Command bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -807,10 +811,10 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * completed. The MDI Command bit will clear when the
 	 * operation is complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
-		command = IXGBE_READ_REG(hw, IXGBE_MSCA);
+		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
 		if ((command & IXGBE_MSCA_MDI_COMMAND) == 0)
 			break;
 	}
@@ -2063,6 +2067,8 @@ int32_t ixgbe_read_i2c_byte_generic_int(struct ixgbe_hw *hw, uint8_t byte_offset
 		max_retry = IXGBE_SFP_DETECT_RETRIES;
 
 	do {
+		if (!anaInTime(hw->card))	/* gone or frozen: hundreds of clock edges per byte for nothing */
+			return IXGBE_ERR_I2C;
 		if (lock && hw->mac.ops.acquire_swfw_sync(hw, swfw_mask))
 			return IXGBE_ERR_SWFW_SYNC;
 

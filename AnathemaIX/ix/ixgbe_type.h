@@ -6248,9 +6248,12 @@ struct ixgbe_hw_func_caps {
 	bool no_drop_policy_ena;
 };
 
+struct AnaCard;
+
 struct ixgbe_hw {
 	uint8_t *hw_addr;
 	void *back;
+	struct AnaCard *card;	/* AnathemaIX: is it there, how long may this call wait */
 	struct ixgbe_mac_info mac;
 	struct ixgbe_addr_filter_info addr_ctrl;
 	struct ixgbe_fc_info fc;

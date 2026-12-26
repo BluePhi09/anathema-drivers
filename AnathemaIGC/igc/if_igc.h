@@ -194,8 +194,11 @@
 
 /* Compatibility glue. */
 #define roundup2(size, unit)	(((size) + (unit) - 1) & ~((unit) - 1))
-/* AnathemaIGC: sleep rather than spin; the shared code only runs in thread context */
-#define msec_delay(x)		IOSleep(x)
+/* AnathemaIGC: every wait looks whether the card is still there and has an end (shared/net_card.h); it sleeps rather than
+ * spins: the shared code only runs in thread context */
+#include "../../shared/net_card.h"
+#define msec_delay(x)		anaWait(hw->card, 1000 * (x))
+#define usec_delay(x)		anaWait(hw->card, x)
 
 #define IGC_MAX_SCATTER		40
 #define IGC_TSO_SIZE		65535
@@ -209,6 +212,9 @@
  */
 #define IGC_READ_REG(a, reg)						\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)))
+/* AnathemaIGC: a setting, to be changed and written back (shared/net_card.h) */
+#define IGC_READ_SET(a, reg)						\
+	anaSettled((a)->card, (volatile uint32_t *)((a)->hw_addr + (reg)))
 #define IGC_WRITE_REG(a, reg, value)					\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)) = (value))
 #define IGC_READ_REG_ARRAY(a, reg, off)					\

@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
 MODELS = {
     "e1000e": ("EM", "", "e1000"), "i219": ("EM", "", "i219"), "i219-flush": ("EM", "device-id=0x156f,x-flush-required=on", "i219"), "i219-lpt": ("EM", "device-id=0x153a", "e1000"),
     "igb": ("EM", "", "igb"), "i210": ("EM", "", "igb"),
-    "e1000": ("GbE", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
+    "e1000": ("GbE", "", "e1000"), "e1000-em": ("EM", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
     "igc": ("IGC", "", "igc"), "x520": ("IX", "", "ix"), "x550": ("IX", "", "ix"),
     "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
     "rtl8168": ("RE", "", "re"), "rtl8125": ("RGE", "", "rge"), "rtl8126": ("RGE", "", "rge"), "ar8171": ("ALC", "", "alc"),
@@ -36,14 +36,18 @@ def build(tree, drv, tmp, edits=()):
     k = d / f"Anathema{drv}"; src = [k / f"Anathema{drv}.cpp"]
     if drv in SUB: src += sorted((k / SUB[drv]).glob("*.c")) + sorted((k).glob("ix_glue.c"))
     else: src += [k / s for s in SHARED.get(drv) or []]
-    objs = []; flags = ["-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
+    objs = []; san = ["-fsanitize=address,bounds,shift-exponent,integer-divide-by-zero", "-fno-sanitize-recover=all"] if os.getenv("SAN") else []
+    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
     for s in src + [HERE / "harness.cpp"]:
         o = tmp / (s.name + ".o"); c = s.suffix == ".c"
         r = subprocess.run([os.getenv("CC", "clang") if c else os.getenv("CXX", "clang++"), *([] if c else ["-std=gnu++17", "-fpermissive"]), *flags, "-c", s, "-o", o], capture_output=True, text=True)
         if r.returncode: raise SystemExit(f"{drv}: {s.name} does not compile\n" + "\n".join(re.sub(r"^/.*/src/", "", l) for l in r.stderr.splitlines() if "error:" in l) + "\n"[:3000])
         objs.append(o)
-    subprocess.run([os.getenv("CXX", "clang++"), *objs, "-o", tmp / "t"], check=True)
+    subprocess.run([os.getenv("CXX", "clang++"), *objs, *san, "-rdynamic", "-o", tmp / "t"], check=True)
     return tmp / "t"
+
+
+os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0")   # the fake media dictionary keeps none
 
 
 def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
@@ -61,7 +65,7 @@ def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
                 if (n / "qt").exists(): break
                 time.sleep(0.1)
         r = subprocess.run((["nsenter", "-t", str(q.pid), "-U", "-n", "--preserve-credentials", "env", "TAP=1"] if tap else []) + [exe, row, n / "qt", n / "qmp", n, ram, *args], stdout=subprocess.PIPE, text=True, errors="replace", timeout=limit)
-        return r.returncode, r.stdout + ("" if r.stdout else (n / "err").read_text()[:400])
+        return r.returncode, r.stdout + ("" if r.stdout and "QEMU went away" not in r.stdout else (n / "err").read_text()[-400:])
     except subprocess.TimeoutExpired as e: return 99, (e.stdout or b"").decode(errors="replace") + "FAIL  no end\n"
     finally: q.kill(); q.wait(); ram.unlink(); shutil.rmtree(n)
 

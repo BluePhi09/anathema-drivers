@@ -57,19 +57,17 @@ static void	em_release_software_semaphore(struct em_hw *);
 static int32_t	em_check_downshift(struct em_hw *);
 static void	em_clear_vfta(struct em_hw *);
 void		em_clear_vfta_i350(struct em_hw *);
-static int32_t	em_commit_shadow_ram(struct em_hw *);
 static int32_t	em_config_dsp_after_link_change(struct em_hw *, boolean_t);
 static int32_t	em_config_fc_after_link_up(struct em_hw *);
 static int32_t	em_match_gig_phy(struct em_hw *);
 static int32_t	em_detect_gig_phy(struct em_hw *);
-static int32_t	em_erase_ich8_4k_segment(struct em_hw *, uint32_t);
 static int32_t	em_get_auto_rd_done(struct em_hw *);
 static int32_t	em_get_cable_length(struct em_hw *, uint16_t *, uint16_t *);
 static int32_t	em_get_hw_eeprom_semaphore(struct em_hw *);
 static int32_t	em_get_phy_cfg_done(struct em_hw *);
 static int32_t	em_get_software_flag(struct em_hw *);
 static int32_t	em_ich8_cycle_init(struct em_hw *);
-static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t);
+static int32_t	em_ich8_flash_cycle(struct em_hw *, uint32_t, uint32_t);
 static int32_t	em_id_led_init(struct em_hw *);
 static int32_t	em_init_lcd_from_nvm_config_region(struct em_hw *,  uint32_t,
 		    uint32_t);
@@ -84,22 +82,14 @@ static int32_t	em_kumeran_lock_loss_workaround(struct em_hw *);
 static int32_t	em_mng_enable_host_if(struct em_hw *);
 static int32_t	em_read_eeprom_eerd(struct em_hw *, uint16_t, uint16_t, 
 		    uint16_t *);
-static int32_t	em_write_eeprom_eewr(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *data);
 static int32_t	em_poll_eerd_eewr_done(struct em_hw *, int);
 static void	em_put_hw_eeprom_semaphore(struct em_hw *);
 static int32_t	em_read_ich8_byte(struct em_hw *, uint32_t, uint8_t *);
-static int32_t	em_verify_write_ich8_byte(struct em_hw *, uint32_t, uint8_t);
-static int32_t	em_write_ich8_byte(struct em_hw *, uint32_t, uint8_t);
 static int32_t	em_read_ich8_word(struct em_hw *, uint32_t, uint16_t *);
 static int32_t	em_read_ich8_dword(struct em_hw *, uint32_t, uint32_t *);
 static int32_t	em_read_ich8_data(struct em_hw *, uint32_t, uint32_t,
 		    uint16_t *);
-static int32_t	em_write_ich8_data(struct em_hw *, uint32_t, uint32_t,
-		    uint16_t);
 static int32_t	em_read_eeprom_ich8(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
-static int32_t	em_write_eeprom_ich8(struct em_hw *, uint16_t, uint16_t,
 		    uint16_t *);
 static int32_t	em_read_invm_i210(struct em_hw *, uint16_t, uint16_t,
 		    uint16_t *);
@@ -124,10 +114,6 @@ static void	em_lower_mdi_clk(struct em_hw *, uint32_t *);
 static void	em_shift_out_mdi_bits(struct em_hw *, uint32_t, uint16_t);
 static uint16_t	em_shift_in_mdi_bits(struct em_hw *);
 static int32_t	em_phy_reset_dsp(struct em_hw *);
-static int32_t	em_write_eeprom_spi(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
-static int32_t	em_write_eeprom_microwire(struct em_hw *, uint16_t, uint16_t,
-		    uint16_t *);
 static int32_t	em_spi_eeprom_ready(struct em_hw *);
 static void	em_raise_ee_clk(struct em_hw *, uint32_t *);
 static void	em_lower_ee_clk(struct em_hw *, uint32_t *);
@@ -748,7 +734,7 @@ STATIC int32_t em_set_sfp_media_type_82575(struct em_hw *hw)
 	int32_t timeout = 3;
 
 	/* Turn I2C interface ON and power on sfp cage */
-	ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+	ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 	ctrl_ext &= ~E1000_CTRL_EXT_SDP3_DATA;
 	E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext | E1000_CTRL_I2C_ENA);
 
@@ -823,14 +809,14 @@ em_set_media_type(struct em_hw *hw)
 		hw->media_type = em_media_type_copper;
 		hw->sgmii_active = FALSE;
 
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		switch (ctrl_ext & E1000_CTRL_EXT_LINK_MODE_MASK) {
 		case E1000_CTRL_EXT_LINK_MODE_1000BASE_KX:
 			hw->media_type = em_media_type_internal_serdes;
 			ctrl_ext |= E1000_CTRL_I2C_ENA;
 			break;
 		case E1000_CTRL_EXT_LINK_MODE_SGMII:
-			mdic = EM_READ_REG(hw, E1000_MDICNFG);
+			mdic = EM_READ_SET(hw, E1000_MDICNFG);
 			ctrl_ext |= E1000_CTRL_I2C_ENA;
 			if (mdic & E1000_MDICNFG_EXT_MDIO) {
 				hw->media_type = em_media_type_copper;
@@ -908,7 +894,7 @@ em_set_media_type(struct em_hw *hw)
 			hw->media_type = em_media_type_copper;
 			break;
 		default:
-			status = E1000_READ_REG(hw, STATUS);
+			status = E1000_READ_SET(hw, STATUS);
 			if (status & E1000_STATUS_TBIMODE) {
 				hw->media_type = em_media_type_fiber;
 				/* tbi_compatibility not valid on fiber */
@@ -986,7 +972,7 @@ em_reset_hw(struct em_hw *hw)
 	 */
 	msec_delay(10);
 
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 
 	/* Must reset the PHY before resetting the MAC */
 	if ((hw->mac_type == em_82541) || (hw->mac_type == em_82547)) {
@@ -1000,12 +986,12 @@ em_reset_hw(struct em_hw *hw)
 	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
 		timeout = 10;
 
-		extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+		extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 		extcnf_ctrl |= E1000_EXTCNF_CTRL_MDIO_SW_OWNERSHIP;
 
 		do {
 			E1000_WRITE_REG(hw, EXTCNF_CTRL, extcnf_ctrl);
-			extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+			extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 
 			if (extcnf_ctrl & E1000_EXTCNF_CTRL_MDIO_SW_OWNERSHIP)
 				break;
@@ -1076,7 +1062,7 @@ em_reset_hw(struct em_hw *hw)
 			 * non-managed 82579
 			 */
 			if ((hw->mac_type == em_pch2lan) &&
-				!(E1000_READ_REG(hw, FWSM) & E1000_FWSM_FW_VALID)) {
+				!(E1000_READ_SET(hw, FWSM) & E1000_FWSM_FW_VALID)) {
 				em_gate_hw_phy_config_ich8lan(hw, TRUE);
 			}
 		}
@@ -1088,7 +1074,7 @@ em_reset_hw(struct em_hw *hw)
 
 		/* Ungate automatic PHY configuration on non-managed 82579 */
 		if (hw->mac_type == em_pch2lan && !hw->phy_reset_disable &&
-		    !(E1000_READ_REG(hw, FWSM) & E1000_FWSM_FW_VALID)) {
+		    !(E1000_READ_SET(hw, FWSM) & E1000_FWSM_FW_VALID)) {
 			msec_delay(10);
 			em_gate_hw_phy_config_ich8lan(hw, FALSE);
 		}
@@ -1123,7 +1109,7 @@ em_reset_hw(struct em_hw *hw)
 	case em_82544:
 		/* Wait for reset to complete */
 		usec_delay(10);
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		ctrl_ext |= E1000_CTRL_EXT_EE_RST;
 		E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
 		E1000_WRITE_FLUSH(hw);
@@ -1141,7 +1127,7 @@ em_reset_hw(struct em_hw *hw)
 	case em_82574:
 		if (em_is_onboard_nvm_eeprom(hw) == FALSE) {
 			usec_delay(10);
-			ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+			ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 			ctrl_ext |= E1000_CTRL_EXT_EE_RST;
 			E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
 			E1000_WRITE_FLUSH(hw);
@@ -1162,7 +1148,7 @@ em_reset_hw(struct em_hw *hw)
 	/* Disable HW ARPs on ASF enabled adapters */
 	if (hw->mac_type >= em_82540 && hw->mac_type <= em_82547_rev_2 &&
 	    hw->mac_type != em_icp_xxxx) {
-		manc = E1000_READ_REG(hw, MANC);
+		manc = E1000_READ_SET(hw, MANC);
 		manc &= ~(E1000_MANC_ARP_EN);
 		E1000_WRITE_REG(hw, MANC, manc);
 	}
@@ -1170,7 +1156,7 @@ em_reset_hw(struct em_hw *hw)
 		em_phy_init_script(hw);
 
 		/* Configure activity LED after PHY reset */
-		led_ctrl = E1000_READ_REG(hw, LEDCTL);
+		led_ctrl = E1000_READ_SET(hw, LEDCTL);
 		led_ctrl &= IGP_ACTIVITY_LED_MASK;
 		led_ctrl |= (IGP_ACTIVITY_LED_ENABLE | IGP_LED3_MODE);
 		E1000_WRITE_REG(hw, LEDCTL, led_ctrl);
@@ -1197,12 +1183,12 @@ em_reset_hw(struct em_hw *hw)
 			em_pci_set_mwi(hw);
 	}
 	if (IS_ICH8(hw->mac_type)) {
-		uint32_t reg = E1000_READ_REG(hw, KABGTXD);
+		uint32_t reg = E1000_READ_SET(hw, KABGTXD);
 		reg |= E1000_KABGTXD_BGSQLBIAS;
 		E1000_WRITE_REG(hw, KABGTXD, reg);
 
 		if (hw->mac_type >= em_pch_ptp) {
-			reg = E1000_READ_REG(hw, CTRL_EXT);
+			reg = E1000_READ_SET(hw, CTRL_EXT);
 			reg &= ~E1000_CTRL_EXT_DPG_EN;
 			E1000_WRITE_REG(hw, CTRL_EXT, reg);
 		}
@@ -1219,7 +1205,7 @@ em_reset_hw(struct em_hw *hw)
 		    NVM_82580_LAN_FUNC_OFFSET(hw->bus_func), 1,
 		    &nvm_data);
 
-		mdicnfg = EM_READ_REG(hw, E1000_MDICNFG);
+		mdicnfg = EM_READ_SET(hw, E1000_MDICNFG);
 		if (nvm_data & NVM_WORD24_EXT_MDIO)
 			mdicnfg |= E1000_MDICNFG_EXT_MDIO;
 		if (nvm_data & NVM_WORD24_COM_MDIO)
@@ -1254,7 +1240,7 @@ em_initialize_hardware_bits(struct em_softc *sc)
 		uint32_t reg_tarc0, reg_tarc1;
 		uint32_t reg_tctl;
 		uint32_t reg_txdctl;
-		reg_tarc0 = E1000_READ_REG(hw, TARC0);
+		reg_tarc0 = E1000_READ_SET(hw, TARC0);
 		reg_tarc0 &= ~0x78000000;	/* Clear bits 30, 29, 28, and
 						 * 27 */
 		FOREACH_QUEUE(sc, que) {
@@ -1268,7 +1254,7 @@ em_initialize_hardware_bits(struct em_softc *sc)
 		 * even when unused, keep behaviour
 		 */
 		if (sc->num_queues == 1) {
-			reg_txdctl = E1000_READ_REG(hw, TXDCTL(1));
+			reg_txdctl = E1000_READ_SET(hw, TXDCTL(1));
 			reg_txdctl |= E1000_TXDCTL_COUNT_DESC;
 			E1000_WRITE_REG(hw, TXDCTL(1), reg_txdctl);
 		}
@@ -1276,8 +1262,8 @@ em_initialize_hardware_bits(struct em_softc *sc)
 		switch (hw->mac_type) {
 		case em_82571:
 		case em_82572:
-			reg_tarc1 = E1000_READ_REG(hw, TARC1);
-			reg_tctl = E1000_READ_REG(hw, TCTL);
+			reg_tarc1 = E1000_READ_SET(hw, TARC1);
+			reg_tctl = E1000_READ_SET(hw, TCTL);
 
 			/* Set the phy Tx compatible mode bits */
 			reg_tarc1 &= ~0x60000000; /* Clear bits 30 and 29 */
@@ -1296,8 +1282,8 @@ em_initialize_hardware_bits(struct em_softc *sc)
 			break;
 		case em_82573:
 		case em_82574:
-			reg_ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
-			reg_ctrl = E1000_READ_REG(hw, CTRL);
+			reg_ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
+			reg_ctrl = E1000_READ_SET(hw, CTRL);
 
 			reg_ctrl_ext &= ~0x00800000;	/* Clear bit 23 */
 			reg_ctrl_ext |= 0x00400000;	/* Set bit 22 */
@@ -1312,8 +1298,8 @@ em_initialize_hardware_bits(struct em_softc *sc)
 				/* Clear bit 20 */
 				reg_tarc0 &= ~0x00100000;
 			}
-			reg_tctl = E1000_READ_REG(hw, TCTL);
-			reg_tarc1 = E1000_READ_REG(hw, TARC1);
+			reg_tctl = E1000_READ_SET(hw, TCTL);
+			reg_tarc1 = E1000_READ_SET(hw, TARC1);
 			if (reg_tctl & E1000_TCTL_MULR)
 				/* Clear bit 28 if MULR is 1b */
 				reg_tarc1 &= ~0x10000000;
@@ -1339,7 +1325,7 @@ em_initialize_hardware_bits(struct em_softc *sc)
 				/* Set TARC0 bits 29 and 28 */
 				reg_tarc0 |= 0x30000000;
 
-			reg_ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+			reg_ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 			reg_ctrl_ext |= 0x00400000;	/* Set bit 22 */
 			/* Enable PHY low-power state when MAC is at D3 w/o WoL */
 			if (hw->mac_type >= em_pchlan)
@@ -1349,8 +1335,8 @@ em_initialize_hardware_bits(struct em_softc *sc)
 			reg_tarc0 |= 0x0d800000;	/* Set TARC0 bits 23,
 							 * 24, 26, 27 */
 
-			reg_tarc1 = E1000_READ_REG(hw, TARC1);
-			reg_tctl = E1000_READ_REG(hw, TCTL);
+			reg_tarc1 = E1000_READ_SET(hw, TARC1);
+			reg_tctl = E1000_READ_SET(hw, TCTL);
 
 			if (reg_tctl & E1000_TCTL_MULR)
 				/* Clear bit 28 if MULR is 1b */
@@ -1387,13 +1373,13 @@ em_toggle_lanphypc_pch_lpt(struct em_hw *hw)
 	DEBUGFUNC("e1000_toggle_lanphypc_pch_lpt");
 
 	/* Set Phy Config Counter to 50msec */
-	mac_reg = E1000_READ_REG(hw, FEXTNVM3);
+	mac_reg = E1000_READ_SET(hw, FEXTNVM3);
 	mac_reg &= ~E1000_FEXTNVM3_PHY_CFG_COUNTER_MASK;
 	mac_reg |= E1000_FEXTNVM3_PHY_CFG_COUNTER_50MSEC;
 	E1000_WRITE_REG(hw, FEXTNVM3, mac_reg);
 
 	/* Toggle LANPHYPC Value bit */
-	mac_reg = E1000_READ_REG(hw, CTRL);
+	mac_reg = E1000_READ_SET(hw, CTRL);
 	mac_reg |= E1000_CTRL_LANPHYPC_OVERRIDE;
 	mac_reg &= ~E1000_CTRL_LANPHYPC_VALUE;
 	E1000_WRITE_REG(hw, CTRL, mac_reg);
@@ -1410,7 +1396,7 @@ em_toggle_lanphypc_pch_lpt(struct em_hw *hw)
 
 		do {
 			msec_delay(5);
-		} while (!(E1000_READ_REG(hw, CTRL_EXT) &
+		} while (!(E1000_READ_SET(hw, CTRL_EXT) &
 		    E1000_CTRL_EXT_LPCD) && count--);
 
 		msec_delay(30);
@@ -1447,7 +1433,7 @@ em_disable_ulp_lpt_lp(struct em_hw *hw, bool force)
 	    (hw->device_id == E1000_DEV_ID_PCH_I218_V2))
 		return 0;
 
-	if (E1000_READ_REG(hw, FWSM) & E1000_FWSM_FW_VALID) {
+	if (E1000_READ_SET(hw, FWSM) & E1000_FWSM_FW_VALID) {
 		if (force) {
 			/* Request ME un-configure ULP mode in the PHY */
 			mac_reg = E1000_READ_REG(hw, H2ME);
@@ -1457,7 +1443,7 @@ em_disable_ulp_lpt_lp(struct em_hw *hw, bool force)
 		}
 
 		/* Poll up to 300msec for ME to clear ULP_CFG_DONE. */
-		while (E1000_READ_REG(hw, FWSM) & E1000_FWSM_ULP_CFG_DONE) {
+		while (E1000_READ_SET(hw, FWSM) & E1000_FWSM_ULP_CFG_DONE) {
 			if (i++ == 30) {
 				ret_val = -E1000_ERR_PHY;
 				goto out;
@@ -1495,7 +1481,7 @@ em_disable_ulp_lpt_lp(struct em_hw *hw, bool force)
 		/* The MAC might be in PCIe mode, so temporarily force to
 		 * SMBus mode in order to access the PHY.
 		 */
-		mac_reg = E1000_READ_REG(hw, CTRL_EXT);
+		mac_reg = E1000_READ_SET(hw, CTRL_EXT);
 		mac_reg |= E1000_CTRL_EXT_FORCE_SMBUS;
 		E1000_WRITE_REG(hw, CTRL_EXT, mac_reg);
 
@@ -1509,7 +1495,7 @@ em_disable_ulp_lpt_lp(struct em_hw *hw, bool force)
 	em_write_phy_reg(hw, CV_SMB_CTRL, phy_reg);
 
 	/* Unforce SMBus mode in MAC */
-	mac_reg = E1000_READ_REG(hw, CTRL_EXT);
+	mac_reg = E1000_READ_SET(hw, CTRL_EXT);
 	mac_reg &= ~E1000_CTRL_EXT_FORCE_SMBUS;
 	E1000_WRITE_REG(hw, CTRL_EXT, mac_reg);
 
@@ -1541,7 +1527,7 @@ em_disable_ulp_lpt_lp(struct em_hw *hw, bool force)
 	em_write_phy_reg(hw, I218_ULP_CONFIG1, phy_reg);
 
 	/* Clear Disable SMBus Release on PERST# in MAC */
-	mac_reg = E1000_READ_REG(hw, FEXTNVM7);
+	mac_reg = E1000_READ_SET(hw, FEXTNVM7);
 	mac_reg &= ~E1000_FEXTNVM7_DISABLE_SMB_PERST;
 	E1000_WRITE_REG(hw, FEXTNVM7, mac_reg);
 
@@ -1572,12 +1558,12 @@ em_reconfigure_k1_exit_timeout(struct em_hw *hw)
 	if (hw->mac_type < em_pch_mtp)
 		return E1000_SUCCESS;
 
-	fextnvm12 = E1000_READ_REG(hw, FEXTNVM12);
+	fextnvm12 = E1000_READ_SET(hw, FEXTNVM12);
 	fextnvm12 &= ~E1000_FEXTNVM12_PHYPD_CTRL_MASK;
 	fextnvm12 |= E1000_FEXTNVM12_PHYPD_CTRL_P1;
 	E1000_WRITE_REG(hw, FEXTNVM12, fextnvm12);
 
-	DELAY(1000);
+	usec_delay(1000);
 
 	r = em_read_phy_reg(hw, E1000_PHY_TIMEOUTS_REG, &phy_timeout);
 	if (r)
@@ -1620,7 +1606,7 @@ em_init_hw(struct em_softc *sc)
 
 	/* force full DMA clock frequency for ICH8 */
 	if (hw->mac_type == em_ich8lan) {
-		reg_data = E1000_READ_REG(hw, STATUS);
+		reg_data = E1000_READ_SET(hw, STATUS);
 		reg_data &= ~0x80000000;
 		E1000_WRITE_REG(hw, STATUS, reg_data);
 	}
@@ -1632,9 +1618,9 @@ em_init_hw(struct em_softc *sc)
 		 * the interconnect to PCIe mode, but only if there is no
 		 * firmware present otherwise firmware will have done it.
 		 */
-		fwsm = E1000_READ_REG(hw, FWSM);
+		fwsm = E1000_READ_SET(hw, FWSM);
 		if ((fwsm & E1000_FWSM_FW_VALID) == 0) {
-			ctrl = E1000_READ_REG(hw, CTRL);
+			ctrl = E1000_READ_SET(hw, CTRL);
 			ctrl |=  E1000_CTRL_LANPHYPC_OVERRIDE;
 			ctrl &= ~E1000_CTRL_LANPHYPC_VALUE;
 			E1000_WRITE_REG(hw, CTRL, ctrl);
@@ -1736,7 +1722,7 @@ em_init_hw(struct em_softc *sc)
 	 * 82542 and 82543 silicon.
 	 */
 	if (hw->dma_fairness && hw->mac_type <= em_82543) {
-		ctrl = E1000_READ_REG(hw, CTRL);
+		ctrl = E1000_READ_SET(hw, CTRL);
 		E1000_WRITE_REG(hw, CTRL, ctrl | E1000_CTRL_PRIOR);
 	}
 	switch (hw->mac_type) {
@@ -1809,18 +1795,18 @@ em_init_hw(struct em_softc *sc)
 		break;
 	case em_80003es2lan:
 		/* Enable retransmit on late collisions */
-		reg_data = E1000_READ_REG(hw, TCTL);
+		reg_data = E1000_READ_SET(hw, TCTL);
 		reg_data |= E1000_TCTL_RTLC;
 		E1000_WRITE_REG(hw, TCTL, reg_data);
 
 		/* Configure Gigabit Carry Extend Padding */
-		reg_data = E1000_READ_REG(hw, TCTL_EXT);
+		reg_data = E1000_READ_SET(hw, TCTL_EXT);
 		reg_data &= ~E1000_TCTL_EXT_GCEX_MASK;
 		reg_data |= DEFAULT_80003ES2LAN_TCTL_EXT_GCEX;
 		E1000_WRITE_REG(hw, TCTL_EXT, reg_data);
 
 		/* Configure Transmit Inter-Packet Gap */
-		reg_data = E1000_READ_REG(hw, TIPG);
+		reg_data = E1000_READ_SET(hw, TIPG);
 		reg_data &= ~E1000_TIPG_IPGT_MASK;
 		reg_data |= DEFAULT_80003ES2LAN_TIPG_IPGT_1000;
 		E1000_WRITE_REG(hw, TIPG, reg_data);
@@ -1853,7 +1839,7 @@ em_init_hw(struct em_softc *sc)
 		 * even when unused, keep behaviour
 		 */
 		if (sc->num_queues == 1) {
-			ctrl = E1000_READ_REG(hw, TXDCTL(1));
+			ctrl = E1000_READ_SET(hw, TXDCTL(1));
 			ctrl = (ctrl & ~E1000_TXDCTL_WTHRESH) | 
 			    E1000_TXDCTL_FULL_TX_DESC_WB;
 			E1000_WRITE_REG(hw, TXDCTL(1), ctrl);
@@ -1862,7 +1848,7 @@ em_init_hw(struct em_softc *sc)
 	}
 
 	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
-		uint32_t gcr = E1000_READ_REG(hw, GCR);
+		uint32_t gcr = E1000_READ_SET(hw, GCR);
 		gcr |= E1000_GCR_L1_ACT_WITHOUT_L0S_RX;
 		E1000_WRITE_REG(hw, GCR, gcr);
 	}
@@ -1895,7 +1881,7 @@ em_init_hw(struct em_softc *sc)
 
 	if (hw->device_id == E1000_DEV_ID_82546GB_QUAD_COPPER ||
 	    hw->device_id == E1000_DEV_ID_82546GB_QUAD_COPPER_KSP3) {
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		/*
 		 * Relaxed ordering must be disabled to avoid a parity error
 		 * crash in a PCI slot.
@@ -2140,12 +2126,12 @@ em_power_up_serdes_link_82575(struct em_hw *hw)
 		return;
 
 	/* Enable PCS to turn on link */
-	reg = E1000_READ_REG(hw, PCS_CFG0);
+	reg = E1000_READ_SET(hw, PCS_CFG0);
 	reg |= E1000_PCS_CFG_PCS_EN;
 	E1000_WRITE_REG(hw, PCS_CFG0, reg);
 
 	/* Power up the laser */
-	reg = E1000_READ_REG(hw, CTRL_EXT);
+	reg = E1000_READ_SET(hw, CTRL_EXT);
 	reg &= ~E1000_CTRL_EXT_SDP3_DATA;
 	E1000_WRITE_REG(hw, CTRL_EXT, reg);
 
@@ -2199,7 +2185,7 @@ em_setup_fiber_serdes_link(struct em_hw *hw)
 	 * we're on serdes media, adjust the output amplitude to value set in
 	 * the EEPROM.
 	 */
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	if (hw->media_type == em_media_type_fiber)
 		signal = (hw->mac_type > em_82544) ? E1000_CTRL_SWDPIN1 : 0;
 
@@ -2214,12 +2200,12 @@ em_setup_fiber_serdes_link(struct em_hw *hw)
 		/* set both sw defined pins on 82575/82576*/
 		ctrl |= E1000_CTRL_SWDPIN0 | E1000_CTRL_SWDPIN1;
 
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		switch (ctrl_ext & E1000_CTRL_EXT_LINK_MODE_MASK) {
 		case E1000_CTRL_EXT_LINK_MODE_1000BASE_KX:
 		case E1000_CTRL_EXT_LINK_MODE_PCIE_SERDES:
 			/* the backplane is always connected */
-			reg = E1000_READ_REG(hw, PCS_LCTL);
+			reg = E1000_READ_SET(hw, PCS_LCTL);
 			reg |= E1000_PCS_LCTL_FORCE_FCTRL;
 			reg |= E1000_PCS_LCTL_FSV_1000 | E1000_PCS_LCTL_FDV_FULL;
 			reg |= E1000_PCS_LCTL_FSD;        /* Force Speed */
@@ -2231,7 +2217,7 @@ em_setup_fiber_serdes_link(struct em_hw *hw)
 			break;
 		default:
 			/* Set switch control to serdes energy detect */
-			reg = E1000_READ_REG(hw, CONNSW);
+			reg = E1000_READ_SET(hw, CONNSW);
 			reg |= E1000_CONNSW_ENRGSRC;
 			E1000_WRITE_REG(hw, CONNSW, reg);
 			break;
@@ -2325,11 +2311,11 @@ em_setup_fiber_serdes_link(struct em_hw *hw)
 	 * signal is present, then poll.
 	 */
 	if (hw->media_type == em_media_type_internal_serdes ||
-	    (E1000_READ_REG(hw, CTRL) & E1000_CTRL_SWDPIN1) == signal) {
+	    (E1000_READ_SET(hw, CTRL) & E1000_CTRL_SWDPIN1) == signal) {
 		DEBUGOUT("Looking for Link\n");
 		for (i = 0; i < (LINK_UP_TIMEOUT / 10); i++) {
 			msec_delay(10);
-			status = E1000_READ_REG(hw, STATUS);
+			status = E1000_READ_SET(hw, STATUS);
 			if (status & E1000_STATUS_LU)
 				break;
 		}
@@ -2372,7 +2358,7 @@ em_copper_link_preconfig(struct em_hw *hw)
 	uint16_t phy_data;
 	DEBUGFUNC("em_copper_link_preconfig");
 
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	/*
 	 * With 82543, we need to force speed and duplex on the MAC equal to
 	 * what the PHY speed and duplex configuration is. In addition, we
@@ -2454,7 +2440,7 @@ em_copper_link_igp_setup(struct em_hw *hw)
 	    hw->mac_type != em_ich9lan &&
 	    hw->mac_type != em_ich10lan) {
 		/* Configure activity LED after PHY reset */
-		led_ctrl = E1000_READ_REG(hw, LEDCTL);
+		led_ctrl = E1000_READ_SET(hw, LEDCTL);
 		led_ctrl &= IGP_ACTIVITY_LED_MASK;
 		led_ctrl |= (IGP_ACTIVITY_LED_ENABLE | IGP_LED3_MODE);
 		E1000_WRITE_REG(hw, LEDCTL, led_ctrl);
@@ -2673,7 +2659,7 @@ em_copper_link_ggp_setup(struct em_hw *hw)
 		if (ret_val)
 			return ret_val;
 
-		reg_data = E1000_READ_REG(hw, CTRL_EXT);
+		reg_data = E1000_READ_SET(hw, CTRL_EXT);
 		reg_data &= ~(E1000_CTRL_EXT_LINK_MODE_MASK);
 		E1000_WRITE_REG(hw, CTRL_EXT, reg_data);
 
@@ -3359,7 +3345,7 @@ em_configure_kmrn_for_10_100(struct em_hw *hw, uint16_t duplex)
 		return ret_val;
 
 	/* Configure Transmit Inter-Packet Gap */
-	tipg = E1000_READ_REG(hw, TIPG);
+	tipg = E1000_READ_SET(hw, TIPG);
 	tipg &= ~E1000_TIPG_IPGT_MASK;
 	tipg |= DEFAULT_80003ES2LAN_TIPG_IPGT_10_100;
 	E1000_WRITE_REG(hw, TIPG, tipg);
@@ -3394,7 +3380,7 @@ em_configure_kmrn_for_1000(struct em_hw *hw)
 		return ret_val;
 
 	/* Configure Transmit Inter-Packet Gap */
-	tipg = E1000_READ_REG(hw, TIPG);
+	tipg = E1000_READ_SET(hw, TIPG);
 	tipg &= ~E1000_TIPG_IPGT_MASK;
 	tipg |= DEFAULT_80003ES2LAN_TIPG_IPGT_1000;
 	E1000_WRITE_REG(hw, TIPG, tipg);
@@ -3580,7 +3566,7 @@ em_phy_force_speed_duplex(struct em_hw *hw)
 	DEBUGOUT1("hw->fc = %d\n", hw->fc);
 
 	/* Read the Device Control Register. */
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 
 	/* Set the bits to Force Speed and Duplex in the Device Ctrl Reg. */
 	ctrl |= (E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPX);
@@ -3909,7 +3895,7 @@ em_config_collision_dist(struct em_hw *hw)
 	else
 		coll_dist = E1000_COLLISION_DISTANCE;
 
-	tctl = E1000_READ_REG(hw, TCTL);
+	tctl = E1000_READ_SET(hw, TCTL);
 
 	tctl &= ~E1000_TCTL_COLD;
 	tctl |= coll_dist << E1000_COLD_SHIFT;
@@ -3945,7 +3931,7 @@ em_config_mac_to_phy(struct em_hw *hw)
 	 * Read the Device Control Register and set the bits to Force Speed
 	 * and Duplex.
 	 */
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	ctrl |= (E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPX);
 	ctrl &= ~(E1000_CTRL_SPD_SEL | E1000_CTRL_ILOS);
 	/*
@@ -3994,7 +3980,7 @@ em_force_mac_fc(struct em_hw *hw)
 	DEBUGFUNC("em_force_mac_fc");
 
 	/* Get the current configuration of the Device Control Register */
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	/*
 	 * Because we didn't get link via the internal auto-negotiation
 	 * mechanism (we either forced link or we got link via PHY auto-neg),
@@ -4299,8 +4285,8 @@ em_check_for_link(struct em_hw *hw)
 		return (ret_val);
 	}
 
-	ctrl = E1000_READ_REG(hw, CTRL);
-	status = E1000_READ_REG(hw, STATUS);
+	ctrl = E1000_READ_SET(hw, CTRL);
+	status = E1000_READ_SET(hw, STATUS);
 	/*
 	 * On adapters with a MAC newer than 82544, SW Definable pin 1 will
 	 * be set when the optics detect a signal. On older adapters, it will
@@ -4481,7 +4467,7 @@ em_check_for_link(struct em_hw *hw)
 					 * If we previously were in the mode,
 					 * turn it off.
 					 */
-					rctl = E1000_READ_REG(hw, RCTL);
+					rctl = E1000_READ_SET(hw, RCTL);
 					rctl &= ~E1000_RCTL_SBP;
 					E1000_WRITE_REG(hw, RCTL, rctl);
 					hw->tbi_compatibility_on = FALSE;
@@ -4497,7 +4483,7 @@ em_check_for_link(struct em_hw *hw)
 				 */
 				if (!hw->tbi_compatibility_on) {
 					hw->tbi_compatibility_on = TRUE;
-					rctl = E1000_READ_REG(hw, RCTL);
+					rctl = E1000_READ_SET(hw, RCTL);
 					rctl |= E1000_RCTL_SBP;
 					E1000_WRITE_REG(hw, RCTL, rctl);
 				}
@@ -4526,7 +4512,7 @@ em_check_for_link(struct em_hw *hw)
 		E1000_WRITE_REG(hw, TXCW, (hw->txcw & ~E1000_TXCW_ANE));
 
 		/* Force link-up and also force full-duplex. */
-		ctrl = E1000_READ_REG(hw, CTRL);
+		ctrl = E1000_READ_SET(hw, CTRL);
 		ctrl |= (E1000_CTRL_SLU | E1000_CTRL_FD);
 		E1000_WRITE_REG(hw, CTRL, ctrl);
 
@@ -4574,7 +4560,7 @@ em_check_for_link(struct em_hw *hw)
 	if ((hw->media_type == em_media_type_internal_serdes) &&
 	    (E1000_TXCW_ANE & E1000_READ_REG(hw, TXCW))) {
 		hw->serdes_link_down = !(E1000_STATUS_LU & 
-		    E1000_READ_REG(hw, STATUS));
+		    E1000_READ_SET(hw, STATUS));
 	}
 	return E1000_SUCCESS;
 }
@@ -4594,7 +4580,7 @@ em_get_pcs_speed_and_duplex_82575(struct em_hw *hw, uint16_t *speed,
 	 * the status register is not accurate. The PCS status register is
 	 * used instead.
 	 */
-	pcs = E1000_READ_REG(hw, PCS_LSTAT);
+	pcs = E1000_READ_SET(hw, PCS_LSTAT);
 
 	/*
 	 * The link up bit determines when link is up on autoneg. The sync ok
@@ -4644,7 +4630,7 @@ em_get_speed_and_duplex(struct em_hw *hw, uint16_t *speed, uint16_t *duplex)
 		return em_get_pcs_speed_and_duplex_82575(hw, speed, duplex);
 
 	if (hw->mac_type >= em_82543) {
-		status = E1000_READ_REG(hw, STATUS);
+		status = E1000_READ_SET(hw, STATUS);
 		if (status & E1000_STATUS_SPEED_1000) {
 			*speed = SPEED_1000;
 			DEBUGOUT("1000 Mbs, ");
@@ -4805,7 +4791,7 @@ em_shift_out_mdi_bits(struct em_hw *hw, uint32_t data, uint16_t count)
 	mask = 0x01;
 	mask <<= (count - 1);
 
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 
 	/* Set MDIO_DIR and MDC_DIR direction bits to be used as output 
 	 * pins. 
@@ -4858,7 +4844,7 @@ em_shift_in_mdi_bits(struct em_hw *hw)
 	 * Management Data Clock (setting the MDC bit), and then reading the
 	 * value of the MDIO bit.
 	 */
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	/*
 	 * Clear MDIO_DIR (SWDPIO1) to indicate this bit is to be used as
 	 * input.
@@ -4879,7 +4865,7 @@ em_shift_in_mdi_bits(struct em_hw *hw)
 	for (data = 0, i = 0; i < 16; i++) {
 		data = data << 1;
 		em_raise_mdi_clk(hw, &ctrl);
-		ctrl = E1000_READ_REG(hw, CTRL);
+		ctrl = E1000_READ_SET(hw, CTRL);
 		/* Check to see if we shifted in a "1". */
 		if (ctrl & E1000_CTRL_MDIO)
 			data |= 1;
@@ -4911,7 +4897,7 @@ em_swfw_sync_acquire(struct em_hw *hw, uint16_t mask)
 		if (em_get_hw_eeprom_semaphore(hw))
 			return -E1000_ERR_SWFW_SYNC;
 
-		swfw_sync = E1000_READ_REG(hw, SW_FW_SYNC);
+		swfw_sync = E1000_READ_SET(hw, SW_FW_SYNC);
 		if (!(swfw_sync & (fwmask | swmask))) {
 			break;
 		}
@@ -4921,7 +4907,7 @@ em_swfw_sync_acquire(struct em_hw *hw, uint16_t mask)
 		 */
 		em_put_hw_eeprom_semaphore(hw);
 		msec_delay_irq(5);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -4954,10 +4940,11 @@ em_swfw_sync_release(struct em_hw *hw, uint16_t mask)
 	/*
 	 * if (em_get_hw_eeprom_semaphore(hw)) return -E1000_ERR_SWFW_SYNC;
 	 */
-	while (em_get_hw_eeprom_semaphore(hw) != E1000_SUCCESS);
+	while (em_get_hw_eeprom_semaphore(hw) != E1000_SUCCESS &&
+	    anaInTime(hw->card));
 	/* empty */
 
-	swfw_sync = E1000_READ_REG(hw, SW_FW_SYNC);
+	swfw_sync = E1000_READ_SET(hw, SW_FW_SYNC);
 	swfw_sync &= ~swmask;
 	E1000_WRITE_REG(hw, SW_FW_SYNC, swfw_sync);
 
@@ -5170,7 +5157,7 @@ em_read_phy_reg(struct em_hw *hw, uint32_t reg_addr, uint16_t *phy_data)
 
 	if (((hw->mac_type == em_80003es2lan) || (hw->mac_type == em_82575) ||
 	    (hw->mac_type == em_82576)) &&
-	    (E1000_READ_REG(hw, STATUS) & E1000_STATUS_FUNC_1)) {
+	    (E1000_READ_SET(hw, STATUS) & E1000_STATUS_FUNC_1)) {
 		swfw = E1000_SWFW_PHY1_SM;
 	} else {
 		swfw = E1000_SWFW_PHY0_SM;
@@ -5271,9 +5258,9 @@ em_read_phy_reg_ex(struct em_hw *hw, uint32_t reg_addr, uint16_t *phy_data)
 		 * Increasing the time out as testing showed failures with
 		 * the lower time out (from FreeBSD driver)
 		 */
-		for (i = 0; i < 1960; i++) {
+		for (i = 0; i < 1960; i = anaTurn(hw->card, i, 1960)) {
 			usec_delay(50);
-			mdic = E1000_READ_REG(hw, MDIC);
+			mdic = E1000_READ_SET(hw, MDIC);
 			if (mdic & E1000_MDIC_READY)
 				break;
 		}
@@ -5433,9 +5420,9 @@ em_write_phy_reg_ex(struct em_hw *hw, uint32_t reg_addr, uint16_t phy_data)
 		E1000_WRITE_REG(hw, MDIC, mdic);
 
 		/* Poll the ready bit to see if the MDI read completed */
-		for (i = 0; i < 641; i++) {
+		for (i = 0; i < 641; i = anaTurn(hw->card, i, 641)) {
 			usec_delay(5);
-			mdic = E1000_READ_REG(hw, MDIC);
+			mdic = E1000_READ_SET(hw, MDIC);
 			if (mdic & E1000_MDIC_READY)
 				break;
 		}
@@ -5492,7 +5479,7 @@ em_read_kmrn_reg(struct em_hw *hw, uint32_t reg_addr, uint16_t *data)
 	usec_delay(2);
 
 	/* Read the data returned */
-	reg_val = E1000_READ_REG(hw, KUMCTRLSTA);
+	reg_val = E1000_READ_SET(hw, KUMCTRLSTA);
 	*data = (uint16_t) reg_val;
 
 	em_swfw_sync_release(hw, hw->swfw);
@@ -5536,13 +5523,13 @@ em_sgmii_uses_mdio_82575(struct em_hw *hw)
 	switch (hw->mac_type) {
 	case em_82575:
 	case em_82576:
-		reg = E1000_READ_REG(hw, MDIC);
+		reg = E1000_READ_SET(hw, MDIC);
 		ext_mdio = !!(reg & E1000_MDIC_DEST);
 		break;
 	case em_82580:
 	case em_i350:
 	case em_i210:
-		reg = E1000_READ_REG(hw, MDICNFG);
+		reg = E1000_READ_SET(hw, MDICNFG);
 		ext_mdio = !!(reg & E1000_MDICNFG_EXT_MDIO);
 		break;
 	default:
@@ -5578,7 +5565,7 @@ em_read_phy_reg_i2c(struct em_hw *hw, uint32_t offset, uint16_t *data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		i2ccmd = E1000_READ_REG(hw, I2CCMD);
 		if (i2ccmd & E1000_I2CCMD_READY)
@@ -5637,7 +5624,7 @@ em_write_phy_reg_i2c(struct em_hw *hw, uint32_t offset, uint16_t data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		i2ccmd = E1000_READ_REG(hw, I2CCMD);
 		if (i2ccmd & E1000_I2CCMD_READY)
@@ -5692,7 +5679,7 @@ em_read_sfp_data_byte(struct em_hw *hw, uint16_t offset, uint8_t *data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		data_local = E1000_READ_REG(hw, I2CCMD);
 		if (data_local & E1000_I2CCMD_READY)
@@ -5746,7 +5733,7 @@ em_phy_hw_reset(struct em_hw *hw)
 		 * instead delay for 50us between and 10ms after the
 		 * deassertion.
 		 */
-		ctrl = E1000_READ_REG(hw, CTRL);
+		ctrl = E1000_READ_SET(hw, CTRL);
 		E1000_WRITE_REG(hw, CTRL, ctrl | E1000_CTRL_PHY_RST);
 		E1000_WRITE_FLUSH(hw);
 
@@ -5771,7 +5758,7 @@ em_phy_hw_reset(struct em_hw *hw)
 		 * PHY_RESET_DIR bit to put the PHY into reset. Then, take it
 		 * out of reset.
 		 */
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		ctrl_ext |= E1000_CTRL_EXT_SDP4_DIR;
 		ctrl_ext &= ~E1000_CTRL_EXT_SDP4_DATA;
 		E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
@@ -5785,7 +5772,7 @@ em_phy_hw_reset(struct em_hw *hw)
 
 	if ((hw->mac_type == em_82541) || (hw->mac_type == em_82547)) {
 		/* Configure activity LED after PHY reset */
-		led_ctrl = E1000_READ_REG(hw, LEDCTL);
+		led_ctrl = E1000_READ_SET(hw, LEDCTL);
 		led_ctrl &= IGP_ACTIVITY_LED_MASK;
 		led_ctrl |= (IGP_ACTIVITY_LED_ENABLE | IGP_LED3_MODE);
 		E1000_WRITE_REG(hw, LEDCTL, led_ctrl);
@@ -5824,16 +5811,16 @@ em_oem_bits_config_pchlan(struct em_hw *hw, boolean_t d0_state)
 		return ret_val;
 
 	if (hw->mac_type == em_pchlan) {
-		mac_reg = E1000_READ_REG(hw, EXTCNF_CTRL);
+		mac_reg = E1000_READ_SET(hw, EXTCNF_CTRL);
 		if (mac_reg & E1000_EXTCNF_CTRL_OEM_WRITE_ENABLE)
 			goto out;
 	}
 
-	mac_reg = E1000_READ_REG(hw, FEXTNVM);
+	mac_reg = E1000_READ_SET(hw, FEXTNVM);
 	if (!(mac_reg & FEXTNVM_SW_CONFIG_ICH8M))
 		goto out;
 
-	mac_reg = E1000_READ_REG(hw, PHY_CTRL);
+	mac_reg = E1000_READ_SET(hw, PHY_CTRL);
 
 	ret_val = em_read_phy_reg(hw, HV_OEM_BITS, &oem_reg);
 	if (ret_val)
@@ -5942,7 +5929,7 @@ em_phy_reset(struct em_hw *hw)
 
 	/* Ungate automatic PHY configuration on non-managed 82579 */
 	if ((hw->mac_type == em_pch2lan) &&
-	    !(E1000_READ_REG(hw, FWSM) & E1000_FWSM_FW_VALID)) {
+	    !(E1000_READ_SET(hw, FWSM) & E1000_FWSM_FW_VALID)) {
 		msec_delay(10);
 		em_gate_hw_phy_config_ich8lan(hw, FALSE);
 	}
@@ -6007,7 +5994,7 @@ em_kumeran_lock_loss_workaround(struct em_hw *hw)
 			msec_delay_irq(5);
 		}
 		/* Disable GigE link negotiation */
-		reg = E1000_READ_REG(hw, PHY_CTRL);
+		reg = E1000_READ_SET(hw, PHY_CTRL);
 		E1000_WRITE_REG(hw, PHY_CTRL, reg | E1000_PHY_CTRL_GBE_DISABLE
 		    | E1000_PHY_CTRL_NOND0A_GBE_DISABLE);
 
@@ -6097,7 +6084,7 @@ em_match_gig_phy(struct em_hw *hw)
 		    hw->phy_id == M88E1512_E_PHY_ID) {
 			uint32_t mdic;
 
-			mdic = EM_READ_REG(hw, E1000_MDICNFG);
+			mdic = EM_READ_SET(hw, E1000_MDICNFG);
 			if (mdic & E1000_MDICNFG_EXT_MDIO) {
 				mdic &= E1000_MDICNFG_PHY_MASK;
 				hw->phy_addr = mdic >> E1000_MDICNFG_PHY_SHIFT;
@@ -6301,7 +6288,7 @@ int32_t
 em_init_eeprom_params(struct em_hw *hw)
 {
 	struct em_eeprom_info *eeprom = &hw->eeprom;
-	uint32_t eecd = E1000_READ_REG(hw, EECD);
+	uint32_t eecd = E1000_READ_SET(hw, EECD);
 	int32_t  ret_val = E1000_SUCCESS;
 	uint16_t eeprom_size;
 	DEBUGFUNC("em_init_eeprom_params");
@@ -6410,7 +6397,7 @@ em_init_eeprom_params(struct em_hw *hw)
 			 * cleared due to Flash update issue on parts which
 			 * use a FLASH for NVM.
 			 */
-			eecd &= ~E1000_EECD_AUPDEN;
+			eecd &= ~(E1000_EECD_AUPDEN | E1000_EECD_FLUPD);
 			E1000_WRITE_REG(hw, EECD, eecd);
 		}
 		if (em_get_flash_presence_i210(hw) == FALSE) {
@@ -6607,11 +6594,19 @@ em_shift_out_ee_bits(struct em_hw *hw, uint16_t data, uint16_t count)
 	 * time. In order to do this, "data" must be broken down into bits.
 	 */
 	mask = 0x01 << (count - 1);
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
+	/*
+	 * Chip select and clock are what they must be here, whatever the
+	 * register said: with a wrong answer the EEPROM saw only a part of the
+	 * command, and an address alone can be "enable writing" or "erase".
+	 */
+	eecd &= ~E1000_EECD_SK;
 	if (eeprom->type == em_eeprom_microwire) {
 		eecd &= ~E1000_EECD_DO;
+		eecd |= E1000_EECD_CS;
 	} else if (eeprom->type == em_eeprom_spi) {
 		eecd |= E1000_EECD_DO;
+		eecd &= ~E1000_EECD_CS;
 	}
 	do {
 		/*
@@ -6662,7 +6657,7 @@ em_shift_in_ee_bits(struct em_hw *hw, uint16_t count)
 	 * process the "DI" bit should always be clear.
 	 */
 
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
 
 	eecd &= ~(E1000_EECD_DO | E1000_EECD_DI);
 	data = 0;
@@ -6671,7 +6666,7 @@ em_shift_in_ee_bits(struct em_hw *hw, uint16_t count)
 		data = data << 1;
 		em_raise_ee_clk(hw, &eecd);
 
-		eecd = E1000_READ_REG(hw, EECD);
+		eecd = E1000_READ_SET(hw, EECD);
 
 		eecd &= ~(E1000_EECD_DI);
 		if (eecd & E1000_EECD_DO)
@@ -6682,6 +6677,22 @@ em_shift_in_ee_bits(struct em_hw *hw, uint16_t count)
 
 	return data;
 }
+/*
+ * The EEPROM is not selected and the clock is low. EECD is read back before
+ * it is written, and one wrong answer (all ones, say) would give the EEPROM a
+ * start bit of its own: the read command after it is then an erase command.
+ */
+static uint32_t
+em_eecd_idle(struct em_hw *hw, uint32_t eecd)
+{
+	eecd &= ~(E1000_EECD_SK | E1000_EECD_DI);
+	if (hw->eeprom.type == em_eeprom_microwire)
+		eecd &= ~E1000_EECD_CS;
+	else if (hw->eeprom.type == em_eeprom_spi)
+		eecd |= E1000_EECD_CS;
+	return eecd;
+}
+
 /******************************************************************************
  * Prepares EEPROM for access
  *
@@ -6699,22 +6710,22 @@ em_acquire_eeprom(struct em_hw *hw)
 
 	if (em_swfw_sync_acquire(hw, E1000_SWFW_EEP_SM))
 		return -E1000_ERR_SWFW_SYNC;
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
 
 	if ((hw->mac_type != em_82573) && (hw->mac_type != em_82574)) {
 		/* Request EEPROM Access */
 		if (hw->mac_type > em_82544) {
-			eecd |= E1000_EECD_REQ;
+			eecd = em_eecd_idle(hw, eecd) | E1000_EECD_REQ;
 			E1000_WRITE_REG(hw, EECD, eecd);
-			eecd = E1000_READ_REG(hw, EECD);
+			eecd = E1000_READ_SET(hw, EECD);
 			while ((!(eecd & E1000_EECD_GNT)) &&
 			    (i < E1000_EEPROM_GRANT_ATTEMPTS)) {
-				i++;
+				i = anaTurn(hw->card, i, E1000_EEPROM_GRANT_ATTEMPTS);
 				usec_delay(5);
-				eecd = E1000_READ_REG(hw, EECD);
+				eecd = E1000_READ_SET(hw, EECD);
 			}
 			if (!(eecd & E1000_EECD_GNT)) {
-				eecd &= ~E1000_EECD_REQ;
+				eecd = em_eecd_idle(hw, eecd) & ~E1000_EECD_REQ;
 				E1000_WRITE_REG(hw, EECD, eecd);
 				DEBUGOUT("Could not acquire EEPROM grant\n");
 				em_swfw_sync_release(hw, E1000_SWFW_EEP_SM);
@@ -6725,14 +6736,20 @@ em_acquire_eeprom(struct em_hw *hw)
 
 	/* Setup EEPROM for Read/Write */
 	if (eeprom->type == em_eeprom_microwire) {
-		/* Clear SK and DI */
-		eecd &= ~(E1000_EECD_DI | E1000_EECD_SK);
+		/* Clear CS, SK and DI */
+		eecd = em_eecd_idle(hw, eecd);
 		E1000_WRITE_REG(hw, EECD, eecd);
+		E1000_WRITE_FLUSH(hw);
+		usec_delay(1);
 
 		/* Set CS */
 		eecd |= E1000_EECD_CS;
 		E1000_WRITE_REG(hw, EECD, eecd);
 	} else if (eeprom->type == em_eeprom_spi) {
+		eecd = em_eecd_idle(hw, eecd);
+		E1000_WRITE_REG(hw, EECD, eecd);
+		E1000_WRITE_FLUSH(hw);
+		usec_delay(1);
 		/* Clear SK and CS */
 		eecd &= ~(E1000_EECD_CS | E1000_EECD_SK);
 		E1000_WRITE_REG(hw, EECD, eecd);
@@ -6751,7 +6768,7 @@ em_standby_eeprom(struct em_hw *hw)
 {
 	struct em_eeprom_info *eeprom = &hw->eeprom;
 	uint32_t eecd;
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
 
 	if (eeprom->type == em_eeprom_microwire) {
 		eecd &= ~(E1000_EECD_CS | E1000_EECD_SK);
@@ -6778,7 +6795,7 @@ em_standby_eeprom(struct em_hw *hw)
 		usec_delay(eeprom->delay_usec);
 	} else if (eeprom->type == em_eeprom_spi) {
 		/* Toggle CS to flush commands */
-		eecd |= E1000_EECD_CS;
+		eecd = em_eecd_idle(hw, eecd);
 		E1000_WRITE_REG(hw, EECD, eecd);
 		E1000_WRITE_FLUSH(hw);
 		usec_delay(eeprom->delay_usec);
@@ -6800,7 +6817,7 @@ em_release_eeprom(struct em_hw *hw)
 	uint32_t eecd;
 	DEBUGFUNC("em_release_eeprom");
 
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
 
 	if (hw->eeprom.type == em_eeprom_spi) {
 		eecd |= E1000_EECD_CS;	/* Pull CS high */
@@ -6893,6 +6910,10 @@ em_read_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
 	struct em_eeprom_info *eeprom = &hw->eeprom;
 	uint32_t i = 0;
 	DEBUGFUNC("em_read_eeprom");
+
+	/* AnathemaEM: gone or out of time; the caller's loop over all words ends here */
+	if (!anaInTime(hw->card))
+		return -E1000_ERR_EEPROM;
 
 	/* If eeprom is not yet detected, do so now */
 	if (eeprom->word_size == 0)
@@ -7020,45 +7041,6 @@ em_read_eeprom_eerd(struct em_hw *hw, uint16_t offset, uint16_t words,
 	return error;
 }
 
-/******************************************************************************
- * Writes a 16 bit word from the EEPROM using the EEWR register.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of  word in the EEPROM to read
- * data - word read from the EEPROM
- * words - number of words to read
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_eewr(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	uint32_t register_value = 0;
-	uint32_t i = 0;
-	int32_t  error = 0;
-	if (em_swfw_sync_acquire(hw, E1000_SWFW_EEP_SM))
-		return -E1000_ERR_SWFW_SYNC;
-
-	for (i = 0; i < words; i++) {
-		register_value = (data[i] << E1000_EEPROM_RW_REG_DATA) |
-		    ((offset + i) << E1000_EEPROM_RW_ADDR_SHIFT) |
-		    E1000_EEPROM_RW_REG_START;
-
-		error = em_poll_eerd_eewr_done(hw, E1000_EEPROM_POLL_WRITE);
-		if (error) {
-			break;
-		}
-		E1000_WRITE_REG(hw, EEWR, register_value);
-
-		error = em_poll_eerd_eewr_done(hw, E1000_EEPROM_POLL_WRITE);
-
-		if (error) {
-			break;
-		}
-	}
-
-	em_swfw_sync_release(hw, E1000_SWFW_EEP_SM);
-	return error;
-}
 
 /******************************************************************************
  * Polls the status bit (bit 1) of the EERD to determine when the read is done.
@@ -7082,6 +7064,8 @@ em_poll_eerd_eewr_done(struct em_hw *hw, int eerd)
 			break;
 		}
 		usec_delay(5);
+		if (!anaInTime(hw->card))
+			break;
 	}
 
 	return done;
@@ -7102,7 +7086,7 @@ em_is_onboard_nvm_eeprom(struct em_hw *hw)
 		return FALSE;
 
 	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
-		eecd = E1000_READ_REG(hw, EECD);
+		eecd = E1000_READ_SET(hw, EECD);
 
 		/* Isolate bits 15 & 16 */
 		eecd = ((eecd >> 15) & 0x03);
@@ -7129,7 +7113,7 @@ em_get_flash_presence_i210(struct em_hw *hw)
 	if (hw->mac_type != em_i210)
 		return TRUE;
 
-	eecd = E1000_READ_REG(hw, EECD);
+	eecd = E1000_READ_SET(hw, EECD);
 
 	if (eecd & E1000_EECD_FLUPD)
 		return TRUE;
@@ -7164,33 +7148,28 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 		 * Check bit 4 of word 10h.  If it is 0, firmware is done
 		 * updating 10h-12h.  Checksum may need to be fixed.
 		 */
-		em_read_eeprom(hw, 0x10, 1, &eeprom_data);
+		if (em_read_eeprom(hw, 0x10, 1, &eeprom_data) < 0)
+			return -E1000_ERR_EEPROM;
 		if ((eeprom_data & 0x10) == 0) {
 			/*
 			 * Read 0x23 and check bit 15.  This bit is a 1 when
-			 * the checksum has already been fixed.  If the
-			 * checksum is still wrong and this bit is a 1, we
-			 * need to return bad checksum.  Otherwise, we need
-			 * to set this bit to a 1 and update the checksum.
+			 * the checksum has already been fixed.  If it is a 0,
+			 * nobody has computed the checksum yet.  OpenBSD does
+			 * so here and writes it to the EEPROM; Anathema never
+			 * writes an EEPROM or flash (one wrong answer of the
+			 * card would be enough) and takes the card as it is.
 			 */
-			em_read_eeprom(hw, 0x23, 1, &eeprom_data);
-			if ((eeprom_data & 0x8000) == 0) {
-				eeprom_data |= 0x8000;
-				em_write_eeprom(hw, 0x23, 1, &eeprom_data);
-				em_update_eeprom_checksum(hw);
-			}
+			if (em_read_eeprom(hw, 0x23, 1, &eeprom_data) < 0)
+				return -E1000_ERR_EEPROM;
+			if ((eeprom_data & 0x8000) == 0)
+				return E1000_SUCCESS;
 		}
 	}
 	if (IS_ICH8(hw->mac_type)) {
 		uint16_t word;
 		uint16_t valid_csum_mask;
 		
-		/*
-		 * Drivers must allocate the shadow ram structure for the
-		 * EEPROM checksum to be updated.  Otherwise, this bit as
-		 * well as the checksum must both be set correctly for this
-		 * validation to pass.
-		 */
+		/* A clear bit: the checksum was never computed. Not written either. */
 		switch (hw->mac_type) {
 		case em_pch_lpt:
 		case em_pch_spt:
@@ -7207,12 +7186,10 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 			valid_csum_mask = EEPROM_FUTURE_INIT_WORD1_VALID_CSUM;
 			break;
 		}
-		em_read_eeprom(hw, word, 1, &eeprom_data);
-		if ((eeprom_data & valid_csum_mask) == 0) {
-			eeprom_data |= valid_csum_mask;
-			em_write_eeprom(hw, word, 1, &eeprom_data);
-			em_update_eeprom_checksum(hw);
-		}
+		if (em_read_eeprom(hw, word, 1, &eeprom_data) < 0)
+			return -E1000_ERR_EEPROM;
+		if ((eeprom_data & valid_csum_mask) == 0)
+			return E1000_SUCCESS;
 	}
 	for (i = 0; i < (checksum_reg + 1); i++) {
 		if (em_read_eeprom(hw, i, 1, &eeprom_data) < 0) {
@@ -7230,448 +7207,10 @@ em_validate_eeprom_checksum(struct em_hw *hw)
 	}
 }
 
-/******************************************************************************
- * Calculates the EEPROM checksum and writes it to the EEPROM
- *
- * hw - Struct containing variables accessed by shared code
- *
- * Sums the first 63 16 bit words of the EEPROM. Subtracts the sum from 0xBABA.
- * Writes the difference to word offset 63 of the EEPROM.
- *****************************************************************************/
-int32_t
-em_update_eeprom_checksum(struct em_hw *hw)
-{
-	uint32_t ctrl_ext;
-	uint16_t checksum = 0;
-	uint16_t i, eeprom_data;
-	DEBUGFUNC("em_update_eeprom_checksum");
 
-	for (i = 0; i < EEPROM_CHECKSUM_REG; i++) {
-		if (em_read_eeprom(hw, i, 1, &eeprom_data) < 0) {
-			DEBUGOUT("EEPROM Read Error\n");
-			return -E1000_ERR_EEPROM;
-		}
-		checksum += eeprom_data;
-	}
-	checksum = (uint16_t) EEPROM_SUM - checksum;
-	if (em_write_eeprom(hw, EEPROM_CHECKSUM_REG, 1, &checksum) < 0) {
-		DEBUGOUT("EEPROM Write Error\n");
-		return -E1000_ERR_EEPROM;
-	} else if (hw->eeprom.type == em_eeprom_flash) {
-		em_commit_shadow_ram(hw);
-	} else if (hw->eeprom.type == em_eeprom_ich8) {
-		em_commit_shadow_ram(hw);
-		/*
-		 * Reload the EEPROM, or else modifications will not appear
-		 * until after next adapter reset.
-		 */
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
-		ctrl_ext |= E1000_CTRL_EXT_EE_RST;
-		E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
-		msec_delay(10);
-	}
-	return E1000_SUCCESS;
-}
 
-/******************************************************************************
- * Parent function for writing words to the different EEPROM types.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - 16 bit word to be written to the EEPROM
- *
- * If em_update_eeprom_checksum is not called after this function, the
- * EEPROM will most likely contain an invalid checksum.
- *****************************************************************************/
-int32_t
-em_write_eeprom(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	int32_t status = 0;
-	DEBUGFUNC("em_write_eeprom");
 
-	/* If eeprom is not yet detected, do so now */
-	if (eeprom->word_size == 0)
-		em_init_eeprom_params(hw);
-	/*
-	 * A check for invalid values:  offset too large, too many words, and
-	 * not enough words.
-	 */
-	if ((offset >= eeprom->word_size) ||
-	    (words > eeprom->word_size - offset) ||
-	    (words == 0)) {
-		DEBUGOUT("\"words\" parameter out of bounds\n");
-		return -E1000_ERR_EEPROM;
-	}
-	/* 82573/4 writes only through eewr */
-	if (eeprom->use_eewr == TRUE)
-		return em_write_eeprom_eewr(hw, offset, words, data);
 
-	if (eeprom->type == em_eeprom_ich8)
-		return em_write_eeprom_ich8(hw, offset, words, data);
-
-	/* Prepare the EEPROM for writing  */
-	if (em_acquire_eeprom(hw) != E1000_SUCCESS)
-		return -E1000_ERR_EEPROM;
-
-	if (eeprom->type == em_eeprom_microwire) {
-		status = em_write_eeprom_microwire(hw, offset, words, data);
-	} else {
-		status = em_write_eeprom_spi(hw, offset, words, data);
-		msec_delay(10);
-	}
-
-	/* Done with writing */
-	em_release_eeprom(hw);
-
-	return status;
-}
-
-/******************************************************************************
- * Writes a 16 bit word to a given offset in an SPI EEPROM.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - pointer to array of 8 bit words to be written to the EEPROM
- *
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_spi(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	uint16_t widx = 0;
-	DEBUGFUNC("em_write_eeprom_spi");
-
-	while (widx < words) {
-		uint8_t write_opcode = EEPROM_WRITE_OPCODE_SPI;
-		if (em_spi_eeprom_ready(hw))
-			return -E1000_ERR_EEPROM;
-
-		em_standby_eeprom(hw);
-
-		/* Send the WRITE ENABLE command (8 bit opcode )  */
-		em_shift_out_ee_bits(hw, EEPROM_WREN_OPCODE_SPI,
-		    eeprom->opcode_bits);
-
-		em_standby_eeprom(hw);
-		/*
-		 * Some SPI eeproms use the 8th address bit embedded in the
-		 * opcode
-		 */
-		if ((eeprom->address_bits == 8) && (offset >= 128))
-			write_opcode |= EEPROM_A8_OPCODE_SPI;
-
-		/* Send the Write command (8-bit opcode + addr) */
-		em_shift_out_ee_bits(hw, write_opcode, eeprom->opcode_bits);
-
-		em_shift_out_ee_bits(hw, (uint16_t) ((offset + widx) * 2),
-		    eeprom->address_bits);
-
-		/* Send the data */
-		/*
-		 * Loop to allow for up to whole page write (32 bytes) of
-		 * eeprom
-		 */
-		while (widx < words) {
-			uint16_t word_out = data[widx];
-			word_out = (word_out >> 8) | (word_out << 8);
-			em_shift_out_ee_bits(hw, word_out, 16);
-			widx++;
-			/*
-			 * Some larger eeprom sizes are capable of a 32-byte
-			 * PAGE WRITE operation, while the smaller eeproms
-			 * are capable of an 8-byte PAGE WRITE operation.
-			 * Break the inner loop to pass new address
-			 */
-			if ((((offset + widx) * 2) % eeprom->page_size) == 0) {
-				em_standby_eeprom(hw);
-				break;
-			}
-		}
-	}
-
-	return E1000_SUCCESS;
-}
-
-/******************************************************************************
- * Writes a 16 bit word to a given offset in a Microwire EEPROM.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset within the EEPROM to be written to
- * words - number of words to write
- * data - pointer to array of 16 bit words to be written to the EEPROM
- *
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_microwire(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	struct em_eeprom_info *eeprom = &hw->eeprom;
-	uint32_t eecd;
-	uint16_t words_written = 0;
-	uint16_t i = 0;
-	DEBUGFUNC("em_write_eeprom_microwire");
-	/*
-	 * Send the write enable command to the EEPROM (3-bit opcode plus
-	 * 6/8-bit dummy address beginning with 11).  It's less work to
-	 * include the 11 of the dummy address as part of the opcode than it
-	 * is to shift it over the correct number of bits for the address.
-	 * This puts the EEPROM into write/erase mode.
-	 */
-	em_shift_out_ee_bits(hw, EEPROM_EWEN_OPCODE_MICROWIRE,
-	    (uint16_t) (eeprom->opcode_bits + 2));
-
-	em_shift_out_ee_bits(hw, 0, (uint16_t) (eeprom->address_bits - 2));
-
-	/* Prepare the EEPROM */
-	em_standby_eeprom(hw);
-
-	while (words_written < words) {
-		/* Send the Write command (3-bit opcode + addr) */
-		em_shift_out_ee_bits(hw, EEPROM_WRITE_OPCODE_MICROWIRE,
-		    eeprom->opcode_bits);
-
-		em_shift_out_ee_bits(hw, (uint16_t) (offset + words_written),
-		    eeprom->address_bits);
-
-		/* Send the data */
-		em_shift_out_ee_bits(hw, data[words_written], 16);
-		/*
-		 * Toggle the CS line.  This in effect tells the EEPROM to
-		 * execute the previous command.
-		 */
-		em_standby_eeprom(hw);
-		/*
-		 * Read DO repeatedly until it is high (equal to '1').  The
-		 * EEPROM will signal that the command has been completed by
-		 * raising the DO signal. If DO does not go high in 10
-		 * milliseconds, then error out.
-		 */
-		for (i = 0; i < 200; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if (eecd & E1000_EECD_DO)
-				break;
-			usec_delay(50);
-		}
-		if (i == 200) {
-			DEBUGOUT("EEPROM Write did not complete\n");
-			return -E1000_ERR_EEPROM;
-		}
-		/* Recover from write */
-		em_standby_eeprom(hw);
-
-		words_written++;
-	}
-	/*
-	 * Send the write disable command to the EEPROM (3-bit opcode plus
-	 * 6/8-bit dummy address beginning with 10).  It's less work to
-	 * include the 10 of the dummy address as part of the opcode than it
-	 * is to shift it over the correct number of bits for the address.
-	 * This takes the EEPROM out of write/erase mode.
-	 */
-	em_shift_out_ee_bits(hw, EEPROM_EWDS_OPCODE_MICROWIRE,
-	    (uint16_t) (eeprom->opcode_bits + 2));
-
-	em_shift_out_ee_bits(hw, 0, (uint16_t) (eeprom->address_bits - 2));
-
-	return E1000_SUCCESS;
-}
-
-/******************************************************************************
- * Flushes the cached eeprom to NVM. This is done by saving the modified values
- * in the eeprom cache and the non modified values in the currently active bank
- * to the new bank.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of  word in the EEPROM to read
- * data - word read from the EEPROM
- * words - number of words to read
- *****************************************************************************/
-STATIC int32_t
-em_commit_shadow_ram(struct em_hw *hw)
-{
-	uint32_t  attempts = 100000;
-	uint32_t  eecd = 0;
-	uint32_t  flop = 0;
-	uint32_t  i = 0;
-	int32_t   error = E1000_SUCCESS;
-	uint32_t  old_bank_offset = 0;
-	uint32_t  new_bank_offset = 0;
-	uint8_t   low_byte = 0;
-	uint8_t   high_byte = 0;
-	boolean_t sector_write_failed = FALSE;
-	if ((hw->mac_type == em_82573) || (hw->mac_type == em_82574)) {
-		/*
-		 * The flop register will be used to determine if flash type
-		 * is STM
-		 */
-		flop = E1000_READ_REG(hw, FLOP);
-		for (i = 0; i < attempts; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if ((eecd & E1000_EECD_FLUPD) == 0) {
-				break;
-			}
-			usec_delay(5);
-		}
-
-		if (i == attempts) {
-			return -E1000_ERR_EEPROM;
-		}
-		/* 
-		 * If STM opcode located in bits 15:8 of flop, reset firmware
-		 */
-		if ((flop & 0xFF00) == E1000_STM_OPCODE) {
-			E1000_WRITE_REG(hw, HICR, E1000_HICR_FW_RESET);
-		}
-		/* Perform the flash update */
-		E1000_WRITE_REG(hw, EECD, eecd | E1000_EECD_FLUPD);
-
-		for (i = 0; i < attempts; i++) {
-			eecd = E1000_READ_REG(hw, EECD);
-			if ((eecd & E1000_EECD_FLUPD) == 0) {
-				break;
-			}
-			usec_delay(5);
-		}
-
-		if (i == attempts) {
-			return -E1000_ERR_EEPROM;
-		}
-	}
-	if ((hw->mac_type == em_ich8lan || hw->mac_type == em_ich9lan) &&
-	    hw->eeprom_shadow_ram != NULL) {
-		/*
-		 * We're writing to the opposite bank so if we're on bank 1,
-		 * write to bank 0 etc.  We also need to erase the segment
-		 * that is going to be written
-		 */
-		if (!(E1000_READ_REG(hw, EECD) & E1000_EECD_SEC1VAL)) {
-			new_bank_offset = hw->flash_bank_size * 2;
-			old_bank_offset = 0;
-			em_erase_ich8_4k_segment(hw, 1);
-		} else {
-			old_bank_offset = hw->flash_bank_size * 2;
-			new_bank_offset = 0;
-			em_erase_ich8_4k_segment(hw, 0);
-		}
-
-		sector_write_failed = FALSE;
-		/*
-		 * Loop for every byte in the shadow RAM, which is in units
-		 * of words.
-		 */
-		for (i = 0; i < E1000_SHADOW_RAM_WORDS; i++) {
-			/*
-			 * Determine whether to write the value stored in the
-			 * other NVM bank or a modified value stored in the
-			 * shadow RAM
-			 */
-			if (hw->eeprom_shadow_ram[i].modified == TRUE) {
-				low_byte = (uint8_t) 
-				    hw->eeprom_shadow_ram[i].eeprom_word;
-				usec_delay(100);
-				error = em_verify_write_ich8_byte(hw,
-				    (i << 1) + new_bank_offset, low_byte);
-
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-				else {
-					high_byte = (uint8_t)
-					    (hw->eeprom_shadow_ram
-					    [i].eeprom_word >> 8);
-					usec_delay(100);
-				}
-			} else {
-				em_read_ich8_byte(hw, (i << 1) + 
-				    old_bank_offset, &low_byte);
-				usec_delay(100);
-				error = em_verify_write_ich8_byte(hw,
-				      (i << 1) + new_bank_offset, low_byte);
-
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-				else {
-					em_read_ich8_byte(hw, (i << 1) +
-					    old_bank_offset + 1, &high_byte);
-					usec_delay(100);
-				}
-			}
-			/*
-			 * If the write of the low byte was successful, go
-			 * ahread and write the high byte while checking to
-			 * make sure that if it is the signature byte, then
-			 * it is handled properly
-			 */
-			if (sector_write_failed == FALSE) {
-				/*
-				 * If the word is 0x13, then make sure the
-				 * signature bits (15:14) are 11b until the
-				 * commit has completed. This will allow us
-				 * to write 10b which indicates the signature
-				 * is valid.  We want to do this after the
-				 * write has completed so that we don't mark
-				 * the segment valid while the write is still
-				 * in progress
-				 */
-				if (i == E1000_ICH_NVM_SIG_WORD)
-					high_byte = E1000_ICH_NVM_VALID_SIG_MASK |
-					    high_byte;
-
-				error = em_verify_write_ich8_byte(hw, (i << 1)
-				    + new_bank_offset + 1, high_byte);
-				if (error != E1000_SUCCESS)
-					sector_write_failed = TRUE;
-
-			} else {
-				/*
-				 * If the write failed then break from the
-				 * loop and return an error
-				 */
-				break;
-			}
-		}
-		/*
-		 * Don't bother writing the segment valid bits if sector
-		 * programming failed.
-		 */
-		if (sector_write_failed == FALSE) {
-			/*
-			 * Finally validate the new segment by setting bit
-			 * 15:14 to 10b in word 0x13 , this can be done
-			 * without an erase as well since these bits are 11
-			 * to start with and we need to change bit 14 to 0b
-			 */
-			em_read_ich8_byte(hw, E1000_ICH_NVM_SIG_WORD * 2 + 1 +
-			    new_bank_offset, &high_byte);
-			high_byte &= 0xBF;
-			error = em_verify_write_ich8_byte(hw,
-			    E1000_ICH_NVM_SIG_WORD * 2 + 1 + new_bank_offset,
-			    high_byte);
-			/*
-			 * And invalidate the previously valid segment by
-			 * setting its signature word (0x13) high_byte to 0b.
-			 * This can be done without an erase because flash
-			 * erase sets all bits to 1's. We can write 1's to
-			 * 0's without an erase
-			 */
-			if (error == E1000_SUCCESS) {
-				error = em_verify_write_ich8_byte(hw,
-				    E1000_ICH_NVM_SIG_WORD * 2 + 1 +
-				    old_bank_offset, 0);
-			}
-			/* Clear the now not used entry in the cache */
-			for (i = 0; i < E1000_SHADOW_RAM_WORDS; i++) {
-				hw->eeprom_shadow_ram[i].modified = FALSE;
-				hw->eeprom_shadow_ram[i].eeprom_word = 0xFFFF;
-			}
-		}
-	}
-	return error;
-}
 
 /******************************************************************************
  * Reads the adapter's part number from the EEPROM
@@ -7745,7 +7284,7 @@ em_read_mac_addr(struct em_hw *hw)
 	case em_82575:
 	case em_82576:
 	case em_80003es2lan:
-		if (E1000_READ_REG(hw, STATUS) & E1000_STATUS_FUNC_1)
+		if (E1000_READ_SET(hw, STATUS) & E1000_STATUS_FUNC_1)
 			hw->perm_mac_addr[5] ^= 0x01;
 		break;
 	}
@@ -7781,7 +7320,7 @@ em_phy_no_cable_workaround(struct em_hw *hw) {
 	mac_reg &= ~(0xF << 14);
 	E1000_WRITE_REG(hw, FFLT_DBG, mac_reg);
 
-	mac_reg = E1000_READ_REG(hw, RCTL);
+	mac_reg = E1000_READ_SET(hw, RCTL);
 	mac_reg &= ~E1000_RCTL_SECRC;
 	E1000_WRITE_REG(hw, RCTL, mac_reg);
 
@@ -8205,7 +7744,7 @@ em_id_led_init(struct em_hw *hw)
 		/* Nothing to do */
 		return E1000_SUCCESS;
 	}
-	ledctl = E1000_READ_REG(hw, LEDCTL);
+	ledctl = E1000_READ_SET(hw, LEDCTL);
 	hw->ledctl_default = ledctl;
 	hw->ledctl_mode1 = hw->ledctl_default;
 	hw->ledctl_mode2 = hw->ledctl_default;
@@ -8449,7 +7988,7 @@ em_get_bus_info(struct em_hw *hw)
 		hw->bus_width = em_bus_width_pciex_1;
 		break;
 	default:
-		status = E1000_READ_REG(hw, STATUS);
+		status = E1000_READ_SET(hw, STATUS);
 		hw->bus_type = (status & E1000_STATUS_PCIX_MODE) ?
 		    em_bus_type_pcix : em_bus_type_pci;
 
@@ -9025,7 +8564,7 @@ em_set_d3_lplu_state(struct em_hw *hw, boolean_t active)
 		 * and start auto-negotiation. SW driver can overwrite the
 		 * settings in CSR PHY power control E1000_PHY_CTRL register.
 		 */
-		phy_ctrl = E1000_READ_REG(hw, PHY_CTRL);
+		phy_ctrl = E1000_READ_SET(hw, PHY_CTRL);
 	} else {
 		ret_val = em_read_phy_reg(hw, IGP02E1000_PHY_POWER_MGMT,
 		    &phy_data);
@@ -9147,7 +8686,7 @@ em_set_d0_lplu_state(struct em_hw *hw, boolean_t active)
 		return E1000_SUCCESS;
 
 	if (IS_ICH8(hw->mac_type)) {
-		phy_ctrl = E1000_READ_REG(hw, PHY_CTRL);
+		phy_ctrl = E1000_READ_SET(hw, PHY_CTRL);
 	} else {
 		ret_val = em_read_phy_reg(hw, IGP02E1000_PHY_POWER_MGMT,
 		    &phy_data);
@@ -9383,7 +8922,7 @@ boolean_t
 em_check_mng_mode(struct em_hw *hw)
 {
 	uint32_t fwsm;
-	fwsm = E1000_READ_REG(hw, FWSM);
+	fwsm = E1000_READ_SET(hw, FWSM);
 
 	if (IS_ICH8(hw->mac_type)) {
 		if ((fwsm & E1000_FWSM_MODE_MASK) ==
@@ -9557,7 +9096,7 @@ em_set_pci_express_master_disable(struct em_hw *hw)
 	if (hw->bus_type != em_bus_type_pci_express)
 		return;
 
-	ctrl = E1000_READ_REG(hw, CTRL);
+	ctrl = E1000_READ_SET(hw, CTRL);
 	ctrl |= E1000_CTRL_GIO_MASTER_DISABLE;
 	E1000_WRITE_REG(hw, CTRL, ctrl);
 }
@@ -9586,12 +9125,12 @@ em_disable_pciex_master(struct em_hw *hw)
 	em_set_pci_express_master_disable(hw);
 
 	while (timeout) {
-		if (!(E1000_READ_REG(hw, STATUS) & 
+		if (!(E1000_READ_SET(hw, STATUS) & 
 		    E1000_STATUS_GIO_MASTER_ENABLE))
 			break;
 		else
 			usec_delay(100);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -9644,11 +9183,11 @@ em_get_auto_rd_done(struct em_hw *hw)
 	case em_pch_mtp:
 	case em_pch_ptp:
 		while (timeout) {
-			if (E1000_READ_REG(hw, EECD) & E1000_EECD_AUTO_RD)
+			if (E1000_READ_SET(hw, EECD) & E1000_EECD_AUTO_RD)
 				break;
 			else
 				msec_delay(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 
 		if (!timeout) {
@@ -9713,7 +9252,7 @@ em_get_phy_cfg_done(struct em_hw *hw)
 				break;
 			else
 				msec_delay(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 		if (!timeout) {
 			DEBUGOUT("MNG configuration cycle has not completed."
@@ -9763,7 +9302,7 @@ em_get_hw_eeprom_semaphore(struct em_hw *hw)
 			break;
 
 		usec_delay(50);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -9831,7 +9370,7 @@ em_get_software_semaphore(struct em_hw *hw)
 		if (!(swsm & E1000_SWSM_SMBI))
 			break;
 		msec_delay_irq(1);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -9885,7 +9424,7 @@ em_check_phy_reset_block(struct em_hw *hw)
 		int i = 0;
 		int blocked = 0;
 		do {
-			fwsm = E1000_READ_REG(hw, FWSM);
+			fwsm = E1000_READ_SET(hw, FWSM);
 			if (!(fwsm & E1000_FWSM_RSPCIPHY)) {
 				blocked = 1;
 				msec_delay(10);
@@ -9896,7 +9435,7 @@ em_check_phy_reset_block(struct em_hw *hw)
 		return blocked ? E1000_BLK_PHY_RESET : E1000_SUCCESS;
 	}
 	if (hw->mac_type > em_82547_rev_2)
-		manc = E1000_READ_REG(hw, MANC);
+		manc = E1000_READ_SET(hw, MANC);
 	return (manc & E1000_MANC_BLK_PHY_RST_ON_IDE) ?
 	    E1000_BLK_PHY_RESET : E1000_SUCCESS;
 }
@@ -9923,14 +9462,14 @@ em_set_pci_ex_no_snoop(struct em_hw *hw, uint32_t no_snoop)
 		return E1000_SUCCESS;
 
 	if (no_snoop) {
-		gcr_reg = E1000_READ_REG(hw, GCR);
+		gcr_reg = E1000_READ_SET(hw, GCR);
 		gcr_reg &= ~(PCI_EX_NO_SNOOP_ALL);
 		gcr_reg |= no_snoop;
 		E1000_WRITE_REG(hw, GCR, gcr_reg);
 	}
 	if (IS_ICH8(hw->mac_type)) {
 		uint32_t ctrl_ext;
-		ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
+		ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
 		ctrl_ext |= E1000_CTRL_EXT_RO_DIS;
 		E1000_WRITE_REG(hw, CTRL_EXT, ctrl_ext);
 	}
@@ -9959,15 +9498,14 @@ em_get_software_flag(struct em_hw *hw)
 			return E1000_SUCCESS;
 		}
 		while (timeout) {
-			extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+			extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 			if (!(extcnf_ctrl & E1000_EXTCNF_CTRL_SWFLAG))
 				break;
 			msec_delay_irq(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 		if (!timeout) {
-			printf("%s: SW has already locked the resource?\n",
-			    __func__);
+			DEBUGOUT("SW has already locked the resource?");
 			return -E1000_ERR_CONFIG;
 		}
 		timeout = SW_FLAG_TIMEOUT;
@@ -9975,17 +9513,17 @@ em_get_software_flag(struct em_hw *hw)
 		E1000_WRITE_REG(hw, EXTCNF_CTRL, extcnf_ctrl);
 
 		while (timeout) {
-			extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+			extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 			if (extcnf_ctrl & E1000_EXTCNF_CTRL_SWFLAG)
 				break;
 			msec_delay_irq(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 
 		if (!timeout) {
-			printf("Failed to acquire the semaphore, FW or HW "
-			    "has it: FWSM=0x%8.8x EXTCNF_CTRL=0x%8.8x)\n",
-			    E1000_READ_REG(hw, FWSM), extcnf_ctrl);
+			DEBUGOUT2("Failed to acquire the semaphore, FW or HW "
+			    "has it: FWSM=0x%8.8x EXTCNF_CTRL=0x%8.8x)",
+			    E1000_READ_SET(hw, FWSM), extcnf_ctrl);
 			extcnf_ctrl &= ~E1000_EXTCNF_CTRL_SWFLAG;
 			E1000_WRITE_REG(hw, EXTCNF_CTRL, extcnf_ctrl);
 			return -E1000_ERR_CONFIG;
@@ -10014,7 +9552,7 @@ em_release_software_flag(struct em_hw *hw)
 		KASSERT(hw->sw_flag > 0);
 		if (--hw->sw_flag > 0)
 			return;
-		extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+		extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 		extcnf_ctrl &= ~E1000_EXTCNF_CTRL_SWFLAG;
 		E1000_WRITE_REG(hw, EXTCNF_CTRL, extcnf_ctrl);
 	}
@@ -10081,7 +9619,7 @@ em_valid_nvm_bank_detect_ich8lan(struct em_hw *hw, uint32_t *bank)
 		return -1;
 	case em_ich8lan:
 	case em_ich9lan:
-		eecd = E1000_READ_REG(hw, EECD);
+		eecd = E1000_READ_SET(hw, EECD);
 		if ((eecd & E1000_EECD_SEC1VAL_VALID_MASK) ==
 		    E1000_EECD_SEC1VAL_VALID_MASK) {
 			if (eecd & E1000_EECD_SEC1VAL)
@@ -10276,59 +9814,6 @@ em_read_eeprom_ich8(struct em_hw *hw, uint16_t offset, uint16_t words,
 	return error;
 }
 
-/******************************************************************************
- * Writes a 16 bit word or words to the EEPROM using the ICH8's flash access
- * register.  Actually, writes are written to the shadow ram cache in the hw
- * structure hw->em_shadow_ram.  em_commit_shadow_ram flushes this to
- * the NVM, which occurs when the NVM checksum is updated.
- *
- * hw - Struct containing variables accessed by shared code
- * offset - offset of word in the EEPROM to write
- * words - number of words to write
- * data - words to write to the EEPROM
- *****************************************************************************/
-STATIC int32_t
-em_write_eeprom_ich8(struct em_hw *hw, uint16_t offset, uint16_t words,
-    uint16_t *data)
-{
-	uint32_t i = 0;
-	int32_t  error = E1000_SUCCESS;
-	error = em_get_software_flag(hw);
-	if (error != E1000_SUCCESS)
-		return error;
-	/*
-	 * A driver can write to the NVM only if it has eeprom_shadow_ram
-	 * allocated.  Subsequent reads to the modified words are read from
-	 * this cached structure as well.  Writes will only go into this
-	 * cached structure unless it's followed by a call to
-	 * em_update_eeprom_checksum() where it will commit the changes and
-	 * clear the "modified" field.
-	 */
-	if (hw->eeprom_shadow_ram != NULL) {
-		for (i = 0; i < words; i++) {
-			if ((offset + i) < E1000_SHADOW_RAM_WORDS) {
-				hw->eeprom_shadow_ram[offset + i].modified =
-				    TRUE;
-				hw->eeprom_shadow_ram[offset + i].eeprom_word =
-				    data[i];
-			} else {
-				error = -E1000_ERR_EEPROM;
-				break;
-			}
-		}
-	} else {
-		/*
-		 * Drivers have the option to not allocate eeprom_shadow_ram
-		 * as long as they don't perform any NVM writes.  An attempt
-		 * in doing so will result in this error.
-		 */
-		error = -E1000_ERR_EEPROM;
-	}
-
-	em_release_software_flag(hw);
-
-	return error;
-}
 
 /******************************************************************************
  * This function does initial flash setup so that a new read/write/erase cycle
@@ -10398,7 +9883,7 @@ em_ich8_cycle_init(struct em_hw *hw)
 		 * otherwise poll for sometime so the current cycle has a
 		 * chance to end before giving up.
 		 */
-		for (i = 0; i < ICH_FLASH_COMMAND_TIMEOUT; i++) {
+		for (i = 0; i < ICH_FLASH_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, ICH_FLASH_COMMAND_TIMEOUT)) {
 			if (hw->mac_type >= em_pch_spt)
 				hsfsts.regval = E1000_READ_ICH_FLASH_REG32(
 				    hw, ICH_FLASH_HSFSTS) & 0xFFFFUL;
@@ -10436,20 +9921,21 @@ em_ich8_cycle_init(struct em_hw *hw)
  * hw - The pointer to the hw structure
  *****************************************************************************/
 STATIC int32_t
-em_ich8_flash_cycle(struct em_hw *hw, uint32_t timeout)
+em_ich8_flash_cycle(struct em_hw *hw, uint32_t size, uint32_t timeout)
 {
 	union ich8_hws_flash_ctrl hsflctl;
 	union ich8_hws_flash_status hsfsts;
 	int32_t  error = E1000_ERR_EEPROM;
 	uint32_t i = 0;
 
-	/* Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control */
-	if (hw->mac_type >= em_pch_spt)
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
-	else
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+	/*
+	 * Start a cycle by writing 1 in Flash Cycle Go in Hw Flash Control.
+	 * The whole register comes from us: OpenBSD reads it back and sets
+	 * the bit, and a wrong answer there turns the read into an erase.
+	 */
+	hsflctl.regval = 0;
+	hsflctl.hsf_ctrl.fldbcount = size - 1;
+	hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
 	hsflctl.hsf_ctrl.flcgo = 1;
 
 	if (hw->mac_type >= em_pch_spt)
@@ -10470,7 +9956,7 @@ em_ich8_flash_cycle(struct em_hw *hw, uint32_t timeout)
 		if (hsfsts.hsf_status.flcdone == 1)
 			break;
 		usec_delay(1);
-		i++;
+		i = anaTurn(hw->card, i, timeout);
 	} while (i < timeout);
 	if (hsfsts.hsf_status.flcdone == 1 && hsfsts.hsf_status.flcerr == 0) {
 		error = E1000_SUCCESS;
@@ -10512,8 +9998,7 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		if (error != E1000_SUCCESS)
 			break;
 
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
+		hsflctl.regval = 0;
 		/* 0b/1b corresponds to 1 or 2 byte size, respectively. */
 		hsflctl.hsf_ctrl.fldbcount = size - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
@@ -10528,7 +10013,7 @@ em_read_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, size, ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10592,9 +10077,7 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 			break;
 
 		/* 32 bit accesses in SPT. */
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG32(hw,
-		    ICH_FLASH_HSFSTS) >> 16;
-
+		hsflctl.regval = 0;
 		hsflctl.hsf_ctrl.fldbcount = sizeof(uint32_t) - 1;
 		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_READ;
 
@@ -10609,7 +10092,8 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
 		    flash_linear_address);
 
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
+		error = em_ich8_flash_cycle(hw, sizeof(uint32_t),
+		    ICH_FLASH_COMMAND_TIMEOUT);
 		/*
 		 * Check if FCERR is set to 1, if set to 1, clear it and try
 		 * the whole sequence a few more times, else read in (shift
@@ -10644,91 +10128,6 @@ em_read_ich8_data32(struct em_hw *hw, uint32_t offset, uint32_t *data)
 }
 
 
-/******************************************************************************
- * Writes One /two bytes to the NVM using the ICH8 flash access registers.
- *
- * hw - The pointer to the hw structure
- * index - The index of the byte/word to write.
- * size - Size of data to read, 1=byte 2=word
- * data - The byte(s) to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_write_ich8_data(struct em_hw *hw, uint32_t index, uint32_t size,
-    uint16_t data)
-{
-	union ich8_hws_flash_status hsfsts;
-	union ich8_hws_flash_ctrl hsflctl;
-	uint32_t flash_linear_address;
-	uint32_t flash_data = 0;
-	int32_t  error = -E1000_ERR_EEPROM;
-	int32_t  count = 0;
-	DEBUGFUNC("em_write_ich8_data");
-
-	if (hw->mac_type >= em_pch_spt)
-		return -E1000_ERR_EEPROM;
-	if (size < 1 || size > 2 || data > size * 0xff ||
-	    index > ICH_FLASH_LINEAR_ADDR_MASK)
-		return error;
-
-	flash_linear_address = (ICH_FLASH_LINEAR_ADDR_MASK & index) +
-	    hw->flash_base_addr;
-
-	do {
-		usec_delay(1);
-		/* Steps */
-		error = em_ich8_cycle_init(hw);
-		if (error != E1000_SUCCESS)
-			break;
-
-		hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-		    ICH_FLASH_HSFCTL);
-		/* 0b/1b corresponds to 1 or 2 byte size, respectively. */
-		hsflctl.hsf_ctrl.fldbcount = size - 1;
-		hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_WRITE;
-		E1000_WRITE_ICH_FLASH_REG16(hw, ICH_FLASH_HSFCTL,
-		    hsflctl.regval);
-		/*
-		 * Write the last 24 bits of index into Flash Linear address
-		 * field in Flash Address
-		 */
-		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
-		    flash_linear_address);
-
-		if (size == 1)
-			flash_data = (uint32_t) data & 0x00FF;
-		else
-			flash_data = (uint32_t) data;
-
-		E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FDATA0, flash_data);
-		/*
-		 * check if FCERR is set to 1 , if set to 1, clear it and try
-		 * the whole sequence a few more times else done
-		 */
-		error = em_ich8_flash_cycle(hw, ICH_FLASH_COMMAND_TIMEOUT);
-		if (error == E1000_SUCCESS) {
-			break;
-		} else {
-			/*
-			 * If we're here, then things are most likely
-			 * completely hosed, but if the error condition is
-			 * detected, it won't hurt to give it another
-			 * try...ICH_FLASH_CYCLE_REPEAT_COUNT times.
-			 */
-			hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw,
-			    ICH_FLASH_HSFSTS);
-			if (hsfsts.hsf_status.flcerr == 1) {
-				/* Repeat for some time before giving up. */
-				continue;
-			} else if (hsfsts.hsf_status.flcdone == 0) {
-				DEBUGOUT("Timeout error - flash cycle did not"
-				    " complete.");
-				break;
-			}
-		}
-	} while (count++ < ICH_FLASH_CYCLE_REPEAT_COUNT);
-
-	return error;
-}
 
 /******************************************************************************
  * Reads a single byte from the NVM using the ICH8 flash access registers.
@@ -10753,57 +10152,7 @@ em_read_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t *data)
 	return status;
 }
 
-/******************************************************************************
- * Writes a single byte to the NVM using the ICH8 flash access registers.
- * Performs verification by reading back the value and then going through
- * a retry algorithm before giving up.
- *
- * hw - pointer to em_hw structure
- * index - The index of the byte to write.
- * byte - The byte to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_verify_write_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t byte)
-{
-	int32_t error = E1000_SUCCESS;
-	int32_t program_retries = 0;
-	DEBUGOUT2("Byte := %2.2X Offset := %d\n", byte, index);
 
-	error = em_write_ich8_byte(hw, index, byte);
-
-	if (error != E1000_SUCCESS) {
-		for (program_retries = 0; program_retries < 100;
-		    program_retries++) {
-			DEBUGOUT2("Retrying \t Byte := %2.2X Offset := %d\n",
-			    byte, index);
-			error = em_write_ich8_byte(hw, index, byte);
-			usec_delay(100);
-			if (error == E1000_SUCCESS)
-				break;
-		}
-	}
-	if (program_retries == 100)
-		error = E1000_ERR_EEPROM;
-
-	return error;
-}
-
-/******************************************************************************
- * Writes a single byte to the NVM using the ICH8 flash access registers.
- *
- * hw - pointer to em_hw structure
- * index - The index of the byte to read.
- * data - The byte to write to the NVM.
- *****************************************************************************/
-STATIC int32_t
-em_write_ich8_byte(struct em_hw *hw, uint32_t index, uint8_t data)
-{
-	int32_t  status = E1000_SUCCESS;
-	uint16_t word = (uint16_t) data;
-	status = em_write_ich8_data(hw, index, 1, word);
-
-	return status;
-}
 
 /******************************************************************************
  * Reads a dword from the NVM using the ICH8 flash access registers.
@@ -10835,151 +10184,6 @@ em_read_ich8_word(struct em_hw *hw, uint32_t index, uint16_t *data)
 	return status;
 }
 
-/******************************************************************************
- * Erases the bank specified. Each bank may be a 4, 8 or 64k block. Banks are 0
- * based.
- *
- * hw - pointer to em_hw structure
- * bank - 0 for first bank, 1 for second bank
- *
- * Note that this function may actually erase as much as 8 or 64 KBytes.  The
- * amount of NVM used in each bank is a *minimum* of 4 KBytes, but in fact the
- * bank size may be 4, 8 or 64 KBytes
- *****************************************************************************/
-int32_t
-em_erase_ich8_4k_segment(struct em_hw *hw, uint32_t bank)
-{
-	union ich8_hws_flash_status hsfsts;
-	union ich8_hws_flash_ctrl hsflctl;
-	uint32_t flash_linear_address;
-	int32_t  count = 0;
-	int32_t  error = E1000_ERR_EEPROM;
-	int32_t  iteration;
-	int32_t  sub_sector_size = 0;
-	int32_t  bank_size;
-	int32_t  j = 0;
-	int32_t  error_flag = 0;
-	hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw, ICH_FLASH_HSFSTS);
-	/*
-	 * Determine HW Sector size: Read BERASE bits of Hw flash Status
-	 * register
-	 */
-	/*
-	 * 00: The Hw sector is 256 bytes, hence we need to erase 16
-	 * consecutive sectors.  The start index for the nth Hw sector can be
-	 * calculated as bank * 4096 + n * 256 01: The Hw sector is 4K bytes,
-	 * hence we need to erase 1 sector. The start index for the nth Hw
-	 * sector can be calculated as bank * 4096 10: The HW sector is 8K
-	 * bytes 11: The Hw sector size is 64K bytes
-	 */
-	if (hsfsts.hsf_status.berasesz == 0x0) {
-		/* Hw sector size 256 */
-		sub_sector_size = ICH_FLASH_SEG_SIZE_256;
-		bank_size = ICH_FLASH_SECTOR_SIZE;
-		iteration = ICH_FLASH_SECTOR_SIZE / ICH_FLASH_SEG_SIZE_256;
-	} else if (hsfsts.hsf_status.berasesz == 0x1) {
-		bank_size = ICH_FLASH_SEG_SIZE_4K;
-		iteration = 1;
-	} else if (hsfsts.hsf_status.berasesz == 0x2) {
-		if (hw->mac_type == em_ich9lan) {
-			uint32_t gfpreg, sector_base_addr, sector_end_addr;
-			gfpreg = E1000_READ_ICH_FLASH_REG(hw,
-			    ICH_FLASH_GFPREG);
-			/*
-		         * sector_X_addr is a "sector"-aligned address (4096 bytes)
-		         * Add 1 to sector_end_addr since this sector is included in
-		         * the overall size.
-		         */
-			sector_base_addr = gfpreg & ICH_GFPREG_BASE_MASK;
-			sector_end_addr = 
-			    ((gfpreg >> 16) & ICH_GFPREG_BASE_MASK) + 1;
-
-			/*
-		         * find total size of the NVM, then cut in half since the total
-		         * size represents two separate NVM banks.
-		         */
-			bank_size = (sector_end_addr - sector_base_addr)
-			    << ICH_FLASH_SECT_ADDR_SHIFT;
-			bank_size /= 2;
-			/* Word align */
-			bank_size = 
-			    (bank_size / sizeof(uint16_t)) * sizeof(uint16_t);
-
-			sub_sector_size = ICH_FLASH_SEG_SIZE_8K;
-			iteration = bank_size / ICH_FLASH_SEG_SIZE_8K;
-		} else {
-			return error;
-		}
-	} else if (hsfsts.hsf_status.berasesz == 0x3) {
-		bank_size = ICH_FLASH_SEG_SIZE_64K;
-		iteration = 1;
-	} else {
-		return error;
-	}
-
-	for (j = 0; j < iteration; j++) {
-		do {
-			count++;
-			/* Steps */
-			error = em_ich8_cycle_init(hw);
-			if (error != E1000_SUCCESS) {
-				error_flag = 1;
-				break;
-			}
-			/*
-			 * Write a value 11 (block Erase) in Flash Cycle
-			 * field in Hw flash Control
-			 */
-			hsflctl.regval = E1000_READ_ICH_FLASH_REG16(hw,
-			    ICH_FLASH_HSFCTL);
-			hsflctl.hsf_ctrl.flcycle = ICH_CYCLE_ERASE;
-			E1000_WRITE_ICH_FLASH_REG16(hw, ICH_FLASH_HSFCTL,
-			    hsflctl.regval);
-			/*
-			 * Write the last 24 bits of an index within the
-			 * block into Flash Linear address field in Flash
-			 * Address.  This probably needs to be calculated
-			 * here based off the on-chip erase sector size and
-			 * the software bank size (4, 8 or 64 KBytes)
-			 */
-			flash_linear_address = 
-			    bank * bank_size + j * sub_sector_size;
-			flash_linear_address += hw->flash_base_addr;
-			flash_linear_address &= ICH_FLASH_LINEAR_ADDR_MASK;
-
-			E1000_WRITE_ICH_FLASH_REG32(hw, ICH_FLASH_FADDR,
-			    flash_linear_address);
-
-			error =
-			    em_ich8_flash_cycle(hw, ICH_FLASH_ERASE_TIMEOUT);
-			/*
-			 * Check if FCERR is set to 1.  If 1, clear it and
-			 * try the whole sequence a few more times else Done
-			 */
-			if (error == E1000_SUCCESS) {
-				break;
-			} else {
-				hsfsts.regval = E1000_READ_ICH_FLASH_REG16(hw,
-				    ICH_FLASH_HSFSTS);
-				if (hsfsts.hsf_status.flcerr == 1) {
-					/*
-					 * repeat for some time before giving
-					 * up
-					 */
-					continue;
-				} else if (hsfsts.hsf_status.flcdone == 0) {
-					error_flag = 1;
-					break;
-				}
-			}
-		} while ((count < ICH_FLASH_CYCLE_REPEAT_COUNT) && !error_flag);
-		if (error_flag == 1)
-			break;
-	}
-	if (error_flag != 1)
-		error = E1000_SUCCESS;
-	return error;
-}
 
 /******************************************************************************
  * Reads 16-bit words from the OTP. Return error when the word is not
@@ -11150,7 +10354,7 @@ em_init_lcd_from_nvm(struct em_hw *hw)
 	else
 		sw_cfg_mask = FEXTNVM_SW_CONFIG;
 
-	reg_data = E1000_READ_REG(hw, FEXTNVM);
+	reg_data = E1000_READ_SET(hw, FEXTNVM);
 	if (!(reg_data & sw_cfg_mask))
 		return E1000_SUCCESS;
 
@@ -11158,26 +10362,26 @@ em_init_lcd_from_nvm(struct em_hw *hw)
 	loop = 0;
 	do {
 		reg_data =
-		    E1000_READ_REG(hw, STATUS) & E1000_STATUS_LAN_INIT_DONE;
+		    E1000_READ_SET(hw, STATUS) & E1000_STATUS_LAN_INIT_DONE;
 		usec_delay(100);
 		loop++;
 	} while ((!reg_data) && (loop < 50));
 
 	/* Clear the Init Done bit for the next init event */
-	reg_data = E1000_READ_REG(hw, STATUS);
+	reg_data = E1000_READ_SET(hw, STATUS);
 	reg_data &= ~E1000_STATUS_LAN_INIT_DONE;
 	E1000_WRITE_REG(hw, STATUS, reg_data);
 	/*
 	 * Make sure HW does not configure LCD from PHY extended
 	 * configuration before SW configuration
 	 */
-	reg_data = E1000_READ_REG(hw, EXTCNF_CTRL);
+	reg_data = E1000_READ_SET(hw, EXTCNF_CTRL);
 	if ((reg_data & E1000_EXTCNF_CTRL_LCD_WRITE_ENABLE) == 0x0000) {
-		reg_data = E1000_READ_REG(hw, EXTCNF_SIZE);
+		reg_data = E1000_READ_SET(hw, EXTCNF_SIZE);
 		cnf_size = reg_data & E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH;
 		cnf_size >>= 16;
 		if (cnf_size) {
-			reg_data = E1000_READ_REG(hw, EXTCNF_CTRL);
+			reg_data = E1000_READ_SET(hw, EXTCNF_CTRL);
 			cnf_base_addr = reg_data & E1000_EXTCNF_CTRL_EXT_CNF_POINTER;
 			/* cnf_base_addr is in DWORD */
 			cnf_base_addr >>= 16;
@@ -11206,7 +10410,7 @@ em_init_lcd_from_nvm(struct em_hw *hw)
 int32_t
 em_set_pciex_completion_timeout(struct em_hw *hw)
 {
-	uint32_t gcr = E1000_READ_REG(hw, GCR);
+	uint32_t gcr = E1000_READ_SET(hw, GCR);
 	int32_t ret_val = E1000_SUCCESS;
 
 	/* Only take action if timeout value is not set by system BIOS */
@@ -11580,7 +10784,7 @@ em_k1_workaround_lv(struct em_hw *hw)
 				return ret_val;
 		}
 
-		mac_reg = E1000_READ_REG(hw, FEXTNVM4);
+		mac_reg = E1000_READ_SET(hw, FEXTNVM4);
 		mac_reg &= ~E1000_FEXTNVM4_BEACON_DURATION_MASK;
 
 		if (phy_data & HV_M_STATUS_SPEED_1000)
@@ -11606,8 +10810,8 @@ em_k1_workaround_lv(struct em_hw *hw)
 int32_t
 em_k1_workaround_lpt_lp(struct em_hw *hw, boolean_t link)
 {
-	uint32_t fextnvm6 = E1000_READ_REG(hw, FEXTNVM6);
-	uint32_t status = E1000_READ_REG(hw, STATUS);
+	uint32_t fextnvm6 = E1000_READ_SET(hw, FEXTNVM6);
+	uint32_t status = E1000_READ_SET(hw, STATUS);
 	int32_t ret_val = E1000_SUCCESS;
 	uint16_t reg;
 
@@ -11690,7 +10894,7 @@ em_gate_hw_phy_config_ich8lan(struct em_hw *hw, boolean_t gate)
        if (hw->mac_type != em_pch2lan)
                return;
 
-       extcnf_ctrl = E1000_READ_REG(hw, EXTCNF_CTRL);
+       extcnf_ctrl = E1000_READ_SET(hw, EXTCNF_CTRL);
 
        if (gate)
                extcnf_ctrl |= E1000_EXTCNF_CTRL_GATE_PHY_CFG;
@@ -11733,8 +10937,8 @@ em_configure_k1_ich8lan(struct em_hw *hw, boolean_t k1_enable)
 		goto out;
 
 	usec_delay(20);
-	ctrl_ext = E1000_READ_REG(hw, CTRL_EXT);
-	ctrl_reg = E1000_READ_REG(hw, CTRL);
+	ctrl_ext = E1000_READ_SET(hw, CTRL_EXT);
+	ctrl_reg = E1000_READ_SET(hw, CTRL);
 
 	reg = ctrl_reg & ~(E1000_CTRL_SPD_1000 | E1000_CTRL_SPD_100);
 	reg |= E1000_CTRL_FRCSPD;

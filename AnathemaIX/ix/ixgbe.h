@@ -82,9 +82,11 @@
 /* Compat glue */
 #define PCIR_BAR(_x)	(0x10 + (_x) * 4)
 #define roundup2(size, unit) (((size) + (unit) - 1) & ~((unit) - 1))
-/* AnathemaIX: busy-wait for microseconds, sleep for milliseconds (the shared code runs on the work loop) */
-#define usec_delay(x) IODelay(x)
-#define msec_delay(x) IOSleep(x)
+/* AnathemaIX: every wait looks whether the card is still there and has an end (shared/net_card.h); the shared code runs
+ * on the work loop and may sleep */
+#include "../../shared/net_card.h"
+#define usec_delay(x) anaWait(hw->card, x)
+#define msec_delay(x) anaWait(hw->card, 1000 * (x))
 
 /* This is needed by the shared code */
 struct ixgbe_hw;
@@ -102,6 +104,9 @@ extern void ixgbe_write_pci_cfg(struct ixgbe_hw *, uint32_t, uint16_t);
 	IXGBE_READ_REG(a, IXGBE_STATUS)
 #define IXGBE_READ_REG(a, reg)						\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)))
+/* AnathemaIX: a setting, to be changed and written back (shared/net_card.h) */
+#define IXGBE_READ_SET(a, reg)						\
+	anaSettled((a)->card, (volatile uint32_t *)((a)->hw_addr + (reg)))
 #define IXGBE_WRITE_REG(a, reg, value)					\
 	(*(volatile uint32_t *)((a)->hw_addr + (reg)) = (value))
 #define IXGBE_READ_REG_ARRAY(a, reg, offset)				\

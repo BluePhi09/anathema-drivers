@@ -401,7 +401,7 @@ out:
  **/
 void ixgbe_setup_mux_ctl(struct ixgbe_hw *hw)
 {
-	uint32_t esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+	uint32_t esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 
 	if (hw->bus.lan_id) {
 		esdp &= ~(IXGBE_ESDP_SDP1_NATIVE | IXGBE_ESDP_SDP1);
@@ -885,7 +885,7 @@ int32_t ixgbe_dmac_config_X550(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_dmac_config_X550");
 
 	/* Disable DMA coalescing before configuring */
-	reg = IXGBE_READ_REG(hw, IXGBE_DMACR);
+	reg = IXGBE_READ_SET(hw, IXGBE_DMACR);
 	reg &= ~IXGBE_DMACR_DMAC_EN;
 	IXGBE_WRITE_REG(hw, IXGBE_DMACR, reg);
 
@@ -896,7 +896,7 @@ int32_t ixgbe_dmac_config_X550(struct ixgbe_hw *hw)
 	ixgbe_dmac_config_tcs_X550(hw);
 
 	/* Configure DMA Coalescing Control Register */
-	reg = IXGBE_READ_REG(hw, IXGBE_DMACR);
+	reg = IXGBE_READ_SET(hw, IXGBE_DMACR);
 
 	/* Set the watchdog timer in units of 40.96 usec */
 	reg &= ~IXGBE_DMACR_DMACWT_MASK;
@@ -940,7 +940,7 @@ int32_t ixgbe_dmac_config_tcs_X550(struct ixgbe_hw *hw)
 		break;
 	}
 
-	maxframe_size_kb = ((IXGBE_READ_REG(hw, IXGBE_MAXFRS) >>
+	maxframe_size_kb = ((IXGBE_READ_SET(hw, IXGBE_MAXFRS) >>
 			     IXGBE_MHADD_MFS_SHIFT) / 1024);
 
 	/* Set the per Rx packet buffer receive threshold */
@@ -982,14 +982,14 @@ int32_t ixgbe_dmac_update_tcs_X550(struct ixgbe_hw *hw)
 	DEBUGFUNC("ixgbe_dmac_update_tcs_X550");
 
 	/* Disable DMA coalescing before configuring */
-	reg = IXGBE_READ_REG(hw, IXGBE_DMACR);
+	reg = IXGBE_READ_SET(hw, IXGBE_DMACR);
 	reg &= ~IXGBE_DMACR_DMAC_EN;
 	IXGBE_WRITE_REG(hw, IXGBE_DMACR, reg);
 
 	ixgbe_dmac_config_tcs_X550(hw);
 
 	/* Enable DMA coalescing after configuration */
-	reg = IXGBE_READ_REG(hw, IXGBE_DMACR);
+	reg = IXGBE_READ_SET(hw, IXGBE_DMACR);
 	reg |= IXGBE_DMACR_DMAC_EN;
 	IXGBE_WRITE_REG(hw, IXGBE_DMACR, reg);
 
@@ -1072,7 +1072,7 @@ int32_t ixgbe_iosf_wait(struct ixgbe_hw *hw, uint32_t *ctrl)
 	 * The SB IOSF BUSY bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		command = IXGBE_READ_REG(hw, IXGBE_SB_IOSF_INDIRECT_CTRL);
 		if ((command & IXGBE_SB_IOSF_CTRL_BUSY) == 0)
 			break;
@@ -2218,14 +2218,14 @@ void ixgbe_set_mdio_speed(struct ixgbe_hw *hw)
 	case IXGBE_DEV_ID_X550EM_A_SFP:
 	case IXGBE_DEV_ID_X550EM_A_QSFP:
 		/* Config MDIO clock speed before the first MDIO PHY access */
-		hlreg0 = IXGBE_READ_REG(hw, IXGBE_HLREG0);
+		hlreg0 = IXGBE_READ_SET(hw, IXGBE_HLREG0);
 		hlreg0 &= ~IXGBE_HLREG0_MDCSPD;
 		IXGBE_WRITE_REG(hw, IXGBE_HLREG0, hlreg0);
 		break;
 	case IXGBE_DEV_ID_X550EM_A_1G_T:
 	case IXGBE_DEV_ID_X550EM_A_1G_T_L:
 		/* Select fast MDIO clock speed for these devices */
-		hlreg0 = IXGBE_READ_REG(hw, IXGBE_HLREG0);
+		hlreg0 = IXGBE_READ_SET(hw, IXGBE_HLREG0);
 		hlreg0 |= IXGBE_HLREG0_MDCSPD;
 		IXGBE_WRITE_REG(hw, IXGBE_HLREG0, hlreg0);
 		break;
@@ -2321,7 +2321,7 @@ mac_reset_top:
 			"semaphore failed with %d", status);
 		return IXGBE_ERR_SWFW_SYNC;
 	}
-	ctrl |= IXGBE_READ_REG(hw, IXGBE_CTRL);
+	ctrl |= IXGBE_READ_SET(hw, IXGBE_CTRL);
 	IXGBE_WRITE_REG(hw, IXGBE_CTRL, ctrl);
 	IXGBE_WRITE_FLUSH(hw);
 	hw->mac.ops.release_swfw_sync(hw, swfw_mask);
@@ -2329,7 +2329,7 @@ mac_reset_top:
 	/* Poll for reset bit to self-clear meaning reset is complete */
 	for (i = 0; i < 10; i++) {
 		usec_delay(1);
-		ctrl = IXGBE_READ_REG(hw, IXGBE_CTRL);
+		ctrl = IXGBE_READ_SET(hw, IXGBE_CTRL);
 		if (!(ctrl & IXGBE_CTRL_RST_MASK))
 			break;
 	}
@@ -3494,7 +3494,7 @@ void ixgbe_disable_rx_x550(struct ixgbe_hw *hw)
 
 	DEBUGFUNC("ixgbe_enable_rx_dma_x550");
 
-	rxctrl = IXGBE_READ_REG(hw, IXGBE_RXCTRL);
+	rxctrl = IXGBE_READ_SET(hw, IXGBE_RXCTRL);
 	if (rxctrl & IXGBE_RXCTRL_RXEN) {
 		pfdtxgswc = IXGBE_READ_REG(hw, IXGBE_PFDTXGSWC);
 		if (pfdtxgswc & IXGBE_PFDTXGSWC_VT_LBEN) {
@@ -3516,7 +3516,7 @@ void ixgbe_disable_rx_x550(struct ixgbe_hw *hw)
 
 		/* If we fail - disable RX using register write */
 		if (status) {
-			rxctrl = IXGBE_READ_REG(hw, IXGBE_RXCTRL);
+			rxctrl = IXGBE_READ_SET(hw, IXGBE_RXCTRL);
 			if (rxctrl & IXGBE_RXCTRL_RXEN) {
 				rxctrl &= ~IXGBE_RXCTRL_RXEN;
 				IXGBE_WRITE_REG(hw, IXGBE_RXCTRL, rxctrl);
@@ -4003,7 +4003,7 @@ void ixgbe_set_mux(struct ixgbe_hw *hw, uint8_t state)
 
 	if (!hw->bus.lan_id)
 		return;
-	esdp = IXGBE_READ_REG(hw, IXGBE_ESDP);
+	esdp = IXGBE_READ_SET(hw, IXGBE_ESDP);
 	if (state)
 		esdp |= IXGBE_ESDP_SDP1;
 	else

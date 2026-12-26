@@ -17,8 +17,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+int fakeFail(void);   /* is this one refused? */
 void IOSleep(unsigned ms);
 void IODelay(unsigned us);
+uint64_t mach_absolute_time(void); void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns);
 void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void *IOMalloc(size_t n);
 void IOFree(void *p, size_t n);
@@ -112,7 +114,7 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand =
 	kIOPCIConfigBaseAddress5 = 0x24, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigSubSystemID = 0x2e,
 	kIOPCIConfigInterruptLine = 0x3c, kIOPCICommandBusLead = 4, kIOPCICommandMemorySpace = 2,
 	kIOPCICommandInterruptDisable = 0x400, kIOPCICapabilityIDPowerManagement = 1,
-	kIOPCICapabilityIDPCIExpress = 0x10, kIOPCIPCIExpressCapability = 0x10 };
+	kIOPCICapabilityIDPCIExpress = 0x10, kIOPCIPCIExpressCapability = 0x10, kIOPCIMSICapability = 5, kIOPCIMSIXCapability = 0x11 };
 enum { kIODirectionInOut = 3, kIODirectionIn = 1, kIODirectionOut = 2, kIOMemoryPhysicallyContiguous = 0x10, kIOMapInhibitCache = 0x100 };
 enum { kIONetworkLinkValid = 1, kIONetworkLinkActive = 2 };
 enum { kIOMediumEthernetAuto = 0x20, kIOMediumEthernetNone = 0x22, kIOMediumEthernet10BaseT, kIOMediumEthernet100BaseTX,
@@ -145,7 +147,7 @@ template <class F, class M> F fakeCast(M m) { union { M m; void *p; } u; u.m = m
 struct OSString : OSObject { char s[256]; static OSString *withCString(const char *c) { auto *o = new OSString; strlcpy(o->s, c, sizeof(o->s)); return o; } };
 struct OSNumber : OSObject { static OSNumber *withNumber(uint64_t, unsigned) { return new OSNumber; } };
 struct OSBoolean : OSObject {}; extern OSBoolean *const kOSBooleanTrue, *const kOSBooleanFalse;
-struct OSDictionary : OSObject { static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } bool setObject(const char *, const OSObject *) { return true; } };
+struct OSDictionary : OSObject { static OSDictionary *withCapacity(unsigned) { if (fakeFail()) return NULL; return new OSDictionary; } bool setObject(const char *, const OSObject *) { return true; } };
 
 struct IOWorkLoop;
 struct IOService : OSObject {
@@ -171,7 +173,7 @@ struct IOService : OSObject {
 struct IOPMPowerState { unsigned long version; IOPMPowerFlags capability, outputPower, inputPower; unsigned long rest[8]; };
 
 struct IOMemoryDescriptor : OSObject { uint64_t pa = 0, len = 0; void *va = NULL;
-	IOReturn prepare(int = 0) { return 0; } IOReturn complete(int = 0) { return 0; }
+	IOReturn prepare(int = 0) { if (fakeFail()) return kIOReturnNoMemory; return 0; } IOReturn complete(int = 0) { return 0; }
 	void *getBytesNoCopy() { return va; } uint64_t getLength() { return len; } uint64_t getPhysicalAddress() { return pa; } void setLength(uint64_t) {} };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	static IOBufferMemoryDescriptor *make(uint64_t n, uint64_t align);
@@ -187,11 +189,11 @@ enum { kIODMACommandOutputHost64 = 1 };
 struct IODMACommand : OSObject {
 	enum { kMapped = 0 }; struct Segment64 { uint64_t fIOVMAddr, fLength; };
 	IOMemoryDescriptor *md = NULL;
-	static IODMACommand *withSpecification(int, int, uint64_t, int, uint64_t, uint32_t) { return new IODMACommand; }
-	IOReturn setMemoryDescriptor(IOMemoryDescriptor *m, bool = true) { md = m; return 0; }
+	static IODMACommand *withSpecification(int, int, uint64_t, int, uint64_t, uint32_t) { if (fakeFail()) return NULL; return new IODMACommand; }
+	IOReturn setMemoryDescriptor(IOMemoryDescriptor *m, bool = true) { if (fakeFail()) return kIOReturnNoMemory; md = m; return 0; }
 	IOReturn clearMemoryDescriptor(bool = true) { md = NULL; return 0; }
 	IOReturn prepare(uint64_t = 0, uint64_t = 0) { return 0; } IOReturn complete() { return 0; }
-	template <class N> IOReturn gen64IOVMSegments(uint64_t *off, Segment64 *seg, N *n) { seg->fIOVMAddr = md->pa + *off; seg->fLength = md->len - *off; *n = 1; return 0; }
+	template <class N> IOReturn gen64IOVMSegments(uint64_t *off, Segment64 *seg, N *n) { if (fakeFail()) return kIOReturnNoMemory; seg->fIOVMAddr = md->pa + *off; seg->fLength = md->len - *off; *n = 1; return 0; }
 };
 struct IOMemoryMap : OSObject { uint64_t va, len; uint64_t getVirtualAddress() { return va; } uint64_t getAddress() { return va; } uint64_t getLength() { return len; } };
 struct IODeviceMemory : IOMemoryDescriptor {};
@@ -201,37 +203,38 @@ struct IOPCIDevice : IOService {
 	UInt32 configRead32(int o) { return cfg(o, 4); } UInt16 configRead16(int o) { return cfg(o, 2); } UInt8 configRead8(int o) { return cfg(o, 1); }
 	void configWrite32(int o, UInt32 v) { cfgw(o, v, 4); } void configWrite16(int o, UInt16 v) { cfgw(o, v, 2); } void configWrite8(int o, UInt8 v) { cfgw(o, v, 1); }
 	UInt32 extendedConfigRead32(uint64_t o) { return cfg(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { cfgw(o, v, 4); }
-	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool, bool = false) { return true; }
+	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool on, bool exclusive = false);
 	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } IOReturn enablePCIPowerManagement(IOOptionBits) { return 0; }
 	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; } bool isOpen(IOService * = NULL) override { return isopen; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int reg, IOOptionBits = 0); IODeviceMemory *getDeviceMemoryWithRegister(int reg);
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }
 	IOReturn getInterruptType(int i, int *type) { if (i > 1) return kIOReturnNoResources; *type = i ? kIOInterruptTypePCIMessaged : 0; if (i && !findPCICapability(5)) return kIOReturnNoResources; return 0; }
-	IOReturn configureInterrupts(int, int, int, int = 0) { return 0; }
+	IOReturn configureInterrupts(int type, int, int, int = 0) { return type == kIOInterruptTypePCIMessagedX ? kIOReturnUnsupported : 0; }
 	UInt8 getBusNumber() { return 0; } UInt8 getDeviceNumber() { return 4; } UInt8 getFunctionNumber() { return 0; }
 };
 
+void clock_get_uptime(uint64_t *t); uint64_t mach_absolute_time(void); void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns);
 struct IOEventSource : OSObject { IOService *owner = NULL; bool enabled = true, added = false; virtual void enable() { enabled = true; } virtual void disable() { enabled = false; } };
 struct IOTimerEventSource : IOEventSource {
 	typedef void (*Action)(OSObject *, IOTimerEventSource *); Action act; uint64_t due = 0;
-	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { auto *t = new IOTimerEventSource; t->owner = (IOService *)o; t->act = a; return t; }
+	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { if (fakeFail()) return NULL; auto *t = new IOTimerEventSource; t->owner = (IOService *)o; t->act = a; return t; }
 	IOReturn setTimeoutMS(UInt32 ms); IOReturn setTimeoutUS(UInt32 us); void cancelTimeout() { due = 0; }
 };
 void macosRegistersInterrupt(IOService *provider);   // as 27.3 does: a message interrupt switches the card's bus mastering on
 struct IOInterruptEventSource : IOEventSource {
 	typedef void (*Action)(OSObject *, IOInterruptEventSource *, int); Action act; IOService *prov = NULL; int index = 0; bool pending = false;
-	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *p = NULL, int i = 0) { auto *t = new IOInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->prov = p; t->index = i; t->enabled = !p; macosRegistersInterrupt(p); return t; }
+	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *p = NULL, int i = 0) { if (fakeFail()) return NULL; auto *t = new IOInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->prov = p; t->index = i; t->enabled = !p; macosRegistersInterrupt(p); return t; }
 	void interruptOccurred(void *, IOService *, int) { pending = true; }
 };
 struct IOFilterInterruptEventSource : IOInterruptEventSource {
 	typedef bool (*Filter)(OSObject *, IOFilterInterruptEventSource *); Filter filt;
-	static IOFilterInterruptEventSource *filterInterruptEventSource(OSObject *o, IOInterruptEventSource::Action a, Filter f, IOService *p, int i = 0) { auto *t = new IOFilterInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->filt = f; t->prov = p; t->index = i; t->enabled = false; macosRegistersInterrupt(p); return t; }
+	static IOFilterInterruptEventSource *filterInterruptEventSource(OSObject *o, IOInterruptEventSource::Action a, Filter f, IOService *p, int i = 0) { if (fakeFail()) return NULL; auto *t = new IOFilterInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->filt = f; t->prov = p; t->index = i; t->enabled = false; macosRegistersInterrupt(p); return t; }
 	void enable() override; void signalInterrupt() { pending = true; } bool getAutoDisable() { return false; }
 };
 typedef IOInterruptEventSource::Action IOInterruptEventAction; typedef IOFilterInterruptEventSource::Filter IOFilterInterruptAction;
 struct IOWorkLoop : OSObject {
 	IOEventSource *src[16] = {};
-	static IOWorkLoop *workLoop() { return new IOWorkLoop; }
+	static IOWorkLoop *workLoop() { if (fakeFail()) return NULL; return new IOWorkLoop; }
 	IOReturn addEventSource(IOEventSource *e) { for (auto &s : src) if (!s) { s = e; e->added = true; return 0; } return 1; }
 	IOReturn removeEventSource(IOEventSource *e) { for (auto &s : src) if (s == e) s = NULL; e->added = false; return 0; }
 	typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
@@ -246,7 +249,7 @@ struct IOEthernetStats { struct { UInt32 alignmentErrors, fcsErrors, singleColli
 	struct { UInt32 underruns, jabbers, phyErrors, timeouts, interrupts, resets, resourceErrors; } dot3TxExtraEntry; };
 struct IONetworkData : OSObject { uint64_t room[64] = {}; void *getBuffer() { return room; } };
 struct IONetworkMedium : OSObject { IOMediumType type; uint64_t speed; UInt32 index;
-	static IONetworkMedium *medium(IOMediumType t, uint64_t s, UInt32 = 0, UInt32 i = 0, const char * = 0) { auto *m = new IONetworkMedium; m->type = t; m->speed = s; m->index = i; return m; }
+	static IONetworkMedium *medium(IOMediumType t, uint64_t s, UInt32 = 0, UInt32 i = 0, const char * = 0) { if (fakeFail()) return NULL; auto *m = new IONetworkMedium; m->type = t; m->speed = s; m->index = i; return m; }
 	static bool addMedium(OSDictionary *, const IONetworkMedium *m) { const_cast<IONetworkMedium *>(m)->retain(); return true; }
 	IOMediumType getType() const { return type; } uint64_t getSpeed() const { return speed; } UInt32 getIndex() const { return index; } };
 struct ifnet_fake; typedef ifnet_fake *ifnet_t;
@@ -261,7 +264,7 @@ struct IOOutputQueue : OSObject { bool stalled = false, running = false; unsigne
 	virtual bool start() { running = true; stalled = false; return true; } virtual bool stop() { running = false; return true; }
 	virtual UInt32 flush(); virtual bool setCapacity(UInt32 n) { capacity = n; return true; } virtual bool service(IOOptionBits = 0); };
 struct IOBasicOutputQueue : IOOutputQueue { enum { kServiceAsync = 1 }; UInt32 getSize() const; };
-struct IOGatedOutputQueue : IOBasicOutputQueue { static IOGatedOutputQueue *withTarget(void *, IOWorkLoop *, UInt32 = 0) { return new IOGatedOutputQueue; } };
+struct IOGatedOutputQueue : IOBasicOutputQueue { static IOGatedOutputQueue *withTarget(void *, IOWorkLoop *, UInt32 = 0) { if (fakeFail()) return NULL; return new IOGatedOutputQueue; } };
 struct IOEthernetController : IOService {
 	enum { kChecksumFamilyTCPIP = 1, kChecksumIP = 1, kChecksumTCP = 2, kChecksumUDP = 4, kChecksumTCPNoPseudoHeader = 0x100, kChecksumUDPNoPseudoHeader = 0x200, kChecksumTCPSum16 = 0x1000, kChecksumTCPIPv6 = 0x20, kChecksumUDPIPv6 = 0x40 };
 	IOOutputQueue *fq = NULL; UInt32 link = 0; uint64_t speed = 0;

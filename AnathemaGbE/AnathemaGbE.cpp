@@ -15,6 +15,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -23,6 +25,9 @@
 
 #define LOG(fmt, ...) IOLog("AnathemaGbE: " fmt "\n", ##__VA_ARGS__)
 
+#define HW_DELAY(us) anaWait(card, us)            /* ends when the card is gone or the call has used up its time */
+#define HW_SLEEP(ms) anaWait(card, 1000 * (ms))
+#define HW_LOG(...) do { if (!card->pause) LOG(__VA_ARGS__); } while (0)   /* once, not at every try */
 #include "hardware.h"
 
 struct DevId { uint16_t id; Mac mac; const char *name; };
@@ -114,7 +119,10 @@ private:
     volatile uint32_t pendingCause;
     /* the I219 may need transfers until its reset is done: on from start() to stop() or shutdown, see AnathemaEM */
     bool keepsMaster() const { return hw.mac == kMacSPT || hw.mac == kMacCNP; }
-    bool enabled, promisc, allMulti, msi, asleep;
+    bool up;                 /* the interface is up; enabled: and the chip runs */
+    bool enabled, promisc, allMulti, msi, asleep, irqOff;
+    AnaCard card;            /* is it there, how long may a call wait for it */
+    AnaPCIBack back;         /* its configuration space, for when it comes back without */
     bool linkUp;
     AnaTxWatch txWatch;
     uint32_t linkSpeed;
@@ -140,7 +148,18 @@ private:
     void setK1(bool on);
     void writeFilters();
     void initRings();
-    void startHardware();
+    bool startHardware();
+    void bringUp();
+    void cardLost();
+    /* does it take what we write? The interrupt mask is the one register that can be tried at any time */
+    bool listens() {
+        wr(R_IMC, 0xFFFFFFFF);
+        bool off = !(rr(R_IMS) & INT_ENABLE_MASK);
+        wr(R_IMS, INT_ENABLE_MASK);
+        return off && (rr(R_IMS) & INT_ENABLE_MASK) == INT_ENABLE_MASK;
+    }
+    void irqOn(bool on) { if (!msi && irq && on == irqOff) { irqOff = !on; if (on) irq->enable(); else irq->disable(); } }
+    bool holdsRings() { return rr(R_TDLEN) == kNumTx * sizeof(TxDesc); }   /* false: gone, or it lost its power */
     void stopHardware();
 
     void checkLink();
@@ -192,13 +211,13 @@ bool AnathemaGbE::phyId(uint32_t *id) {
 void AnathemaGbE::kmrnWrite(uint32_t off, uint16_t val) {
     wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | val);
     flush();
-    IODelay(2);
+    hw.delay(2);
 }
 
 uint16_t AnathemaGbE::kmrnRead(uint32_t off) {
     wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | KUM_REN);
     flush();
-    IODelay(2);
+    hw.delay(2);
     return (uint16_t)rr(R_KUMCTRLSTA);
 }
 
@@ -209,11 +228,11 @@ void AnathemaGbE::toggleLanPhyPc() {
     uint32_t ctrl = rr(R_CTRL);
     wr(R_CTRL, (ctrl | CTRL_LANPHYPC_OVR) & ~CTRL_LANPHYPC_VAL);
     flush();
-    IODelay(10);
+    hw.delay(10);
     wr(R_CTRL, ctrl & ~CTRL_LANPHYPC_OVR);
     flush();
-    if (!hw.poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
-    IOSleep(30);
+    if (!hw.poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) if (!card.pause) LOG("PHY power cycle did not report done");
+    hw.sleep(30);
 }
 
 /* put the PHY <-> MAC link back on PCIe (it falls back to SMBus when the link is powered down). Caller holds SWFLAG */
@@ -221,7 +240,7 @@ void AnathemaGbE::unforceSmbus() {
     uint16_t v;
     wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_FORCE_SMBUS);   /* reach the PHY over SMBus to clear its own bit */
     flush();
-    IOSleep(50);
+    hw.sleep(50);
     if (hw.phyRead(HV_SMB_CTRL, &v)) hw.phyWrite(HV_SMB_CTRL, v & ~HV_SMB_FORCE);
     wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_FORCE_SMBUS);
     flush();
@@ -235,7 +254,7 @@ void AnathemaGbE::exitUlp() {
 
     if (rr(R_FWSM) & FWSM_FW_VALID) {
         wr(R_H2ME, (rr(R_H2ME) & ~H2ME_ULP) | H2ME_ENFORCE);
-        if (!hw.poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) LOG("ME did not leave ULP");
+        if (!hw.poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) if (!card.pause) LOG("ME did not leave ULP");
         wr(R_H2ME, rr(R_H2ME) & ~H2ME_ENFORCE);
         return;
     }
@@ -268,7 +287,7 @@ void AnathemaGbE::makePhyAccessible() {
         ok = phyId(&id);
     }
     hw.releaseSwflag();
-    if (!ok) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
+    if (!ok && !card.pause) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
 }
 
 void AnathemaGbE::configurePch() {
@@ -303,7 +322,7 @@ void AnathemaGbE::clearLowPower() {
         v &= ~(HV_OEM_LPLU | HV_OEM_GBE_DIS);
         if (rr(R_FWSM) & FWSM_RSPCIPHY) v |= HV_OEM_RESTART_AN;   /* only when the ME is not blocking PHY resets */
         hw.phyWrite(HV_OEM_BITS, v);
-        IOSleep(10);
+        hw.sleep(10);
     }
     hw.releaseSwflag();
 }
@@ -313,16 +332,16 @@ void AnathemaGbE::clearLowPower() {
 void AnathemaGbE::setK1(bool on) {
     uint16_t v = kmrnRead(KUM_K1_CONFIG);
     kmrnWrite(KUM_K1_CONFIG, on ? (v | KUM_K1_ENABLE) : (v & ~KUM_K1_ENABLE));
-    IODelay(20);
+    hw.delay(20);
     uint32_t ctrl = rr(R_CTRL), ext = rr(R_CTRL_EXT);
     wr(R_CTRL, (ctrl & ~CTRL_SPD_MASK) | CTRL_FRCSPD);
     wr(R_CTRL_EXT, ext | CTRL_EXT_SPD_BYPS);
     flush();
-    IODelay(20);
+    hw.delay(20);
     wr(R_CTRL, ctrl);
     wr(R_CTRL_EXT, ext);
     flush();
-    IODelay(20);
+    hw.delay(20);
 }
 
 void AnathemaGbE::writeFilters() {
@@ -345,8 +364,10 @@ void AnathemaGbE::initRings() {
     rxDropping = false;
 }
 
-void AnathemaGbE::startHardware() {
+bool AnathemaGbE::startHardware() {
     hw.resetMac();
+    wr(R_TDLEN, 0);                        /* the 82540's reset leaves it (QEMU's e1000 at least) */
+    if (holdsRings()) return false;       /* it takes nothing from us */
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_DRV_LOAD);
     if (hw.isPch()) {
         exitUlp();
@@ -359,7 +380,8 @@ void AnathemaGbE::startHardware() {
 
     initRings();
     hw.programRings(txRing.pa, rxRing.pa);
-    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+    if (!holdsRings() || !anaInTime(&card)) return false;   /* went away, or stopped listening, on the way here */
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     enabled = true;
     writeFilters();
@@ -367,6 +389,22 @@ void AnathemaGbE::startHardware() {
 
     linkUp = false;
     hw.setupLink(advertise, advertise1000);
+    return true;
+}
+
+/* set the chip up; if it does not take it (gone, no power, not awake yet) tick() tries again, less and less often */
+void AnathemaGbE::bringUp() {
+    if (anaBegin(&card, 2500) && startHardware()) {
+        irqOn(true);
+        wr(R_IMS, INT_ENABLE_MASK);
+        flush();
+        checkLink();
+        return;
+    }
+    enabled = false;
+    irqOn(false);
+    if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
+    if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
 
 void AnathemaGbE::stopHardware() {
@@ -382,16 +420,16 @@ void AnathemaGbE::stopHardware() {
 
 void AnathemaGbE::checkLink() {
     uint32_t status = rr(R_STATUS);
-    bool up = (status & STATUS_LU) != 0;
+    bool link = status != 0xFFFFFFFF && (status & STATUS_LU);
     uint32_t speed = (status & STATUS_SPEED_MASK) >= STATUS_SPEED_1000 ? 1000 :
                      (status & STATUS_SPEED_MASK) == STATUS_SPEED_100 ? 100 : 10;
     bool full = (status & STATUS_FD) != 0;
-    if (up == linkUp && (!up || (speed == linkSpeed && full == linkFull))) return;
-    linkUp = up;
+    if (link == linkUp && (!link || (speed == linkSpeed && full == linkFull))) return;
+    linkUp = link;
     linkSpeed = speed;
     linkFull = full;
 
-    if (!up) {
+    if (!link) {
         setLinkStatus(kIONetworkLinkValid);
         LOG("link down");
         return;
@@ -494,24 +532,46 @@ void AnathemaGbE::receive() {
 
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
     uint32_t icr = hw.claimInterrupt(msi);
-    if (!icr) return false;
+    if (!icr) return !msi && anaNotOurs(&card);
     __sync_fetch_and_or(&pendingCause, icr);
     return true;
 }
 
 void AnathemaGbE::interrupt(IOInterruptEventSource *, int) {
-    uint32_t cause = __sync_fetch_and_and(&pendingCause, 0);
+    uint32_t cause = __sync_fetch_and_and(&pendingCause, 0), rx = rxNext, tx = txHead;
+    if (anaLook(&card) && !(enabled && holdsRings() && listens())) { cardLost(); return; }
     if (!enabled) return;
     receive();
     reclaimTx();
-    if (cause & (INT_LSC | INT_RXSEQ)) checkLink();
+    if (!msi && anaIdle(&card, rx != rxNext || tx != txHead)) { cardLost(); return; }
+    if (cause & (INT_LSC | INT_RXSEQ)) { anaBegin(&card, 2000); checkLink(); }
     if (queue && txFree() > 0) queue->service(IOBasicOutputQueue::kServiceAsync);
     wr(R_IMS, INT_ENABLE_MASK);
 }
 
 /* a once-a-second backstop for link changes and anything a lost interrupt left behind */
-void AnathemaGbE::tick(IOTimerEventSource *src) {
+/* it is gone, forgot what we told it, or holds its interrupt line for nothing: off until tick() has started it again */
+void AnathemaGbE::cardLost() {
+    irqOn(false);
     if (!enabled) return;
+    enabled = false;
+    if (anaFailed(&card)) LOG("the card %s", !anaAnswers(&card) ? "does not answer any more" :
+        holdsRings() ? "interrupts for nothing, starting it again" : "lost its settings, starting it again");
+    if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
+}
+
+void AnathemaGbE::tick(IOTimerEventSource *src) {
+    if (!up) return;
+    src->setTimeoutMS(1000);
+    anaBegin(&card, 2000);
+    if (enabled && !holdsRings()) cardLost();
+    /* it was without power: its addresses are written back, and the next try is now */
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
+    if (!enabled) {
+        if (anaAgain(&card)) bringUp();
+        return;
+    }
+    anaFine(&card);
     checkLink();
     receive();
     reclaimTx();
@@ -521,12 +581,10 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
             rr(R_TDH), rr(R_TDT));
         if (stats) stats->outputErrors++;
         stopHardware();
-        startHardware();
-        checkLink();
+        bringUp();
     }
     if (queue && txFree() > 0) queue->service(IOBasicOutputQueue::kServiceAsync);
-    wr(R_IMS, INT_ENABLE_MASK);
-    src->setTimeoutMS(1000);
+    if (enabled) wr(R_IMS, INT_ENABLE_MASK);
 }
 
 /* ---- IOKit glue */
@@ -559,6 +617,9 @@ bool AnathemaGbE::start(IOService *provider) {
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
     hw.regs = (volatile uint8_t *)map->getVirtualAddress();
+    hw.card = &card;
+    card.alive = (volatile uint32_t *)(hw.regs + R_STATUS);
+    if (!anaBegin(&card, 5000)) { LOG("the card does not answer"); goto fail; }
 
     mtaRegs = hw.isPch() ? 32 : 128;
     advertise = ANAR_10HD | ANAR_10FD | ANAR_100HD | ANAR_100FD;
@@ -588,6 +649,7 @@ bool AnathemaGbE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
     irq->enable();
+    irqOff = false;
     if (!keepsMaster()) anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaGbE::tick));
@@ -617,6 +679,7 @@ bool AnathemaGbE::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("no output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -636,7 +699,8 @@ void AnathemaGbE::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (hw.regs && enabled) stopHardware();
+    up = false;
+    if (hw.regs && enabled) { anaBegin(&card, 2000); stopHardware(); }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
@@ -664,23 +728,23 @@ bool AnathemaGbE::configureInterface(IONetworkInterface *interface) {
 }
 
 IOReturn AnathemaGbE::enable(IONetworkInterface *) {
-    if (enabled) return kIOReturnSuccess;
-    startHardware();
-    wr(R_IMS, INT_ENABLE_MASK);
-    flush();
+    if (up) return kIOReturnSuccess;
+    up = true;
+    bringUp();
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
-    checkLink();
     return kIOReturnSuccess;
 }
 
 IOReturn AnathemaGbE::disable(IONetworkInterface *) {
-    if (!enabled) return kIOReturnSuccess;
+    if (!up) return kIOReturnSuccess;
+    up = false;
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
+    anaBegin(&card, 2000);
     stopHardware();
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
@@ -700,6 +764,7 @@ IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
+    anaPCIBackForget(&back);
     if (state && pci && asleep) {
         pci->setMemoryEnable(true);
         if (keepsMaster()) pci->setBusMasterEnable(true);
@@ -764,7 +829,7 @@ IOReturn AnathemaGbE::selectMedium(const IONetworkMedium *medium) {
         advertise1000 = medium == medium1000 ? GTCR_1000FD : 0;
     }
     setSelectedMedium(medium);
-    if (enabled) hw.setupLink(advertise, advertise1000);
+    if (enabled && anaBegin(&card, 2000)) hw.setupLink(advertise, advertise1000);
     return kIOReturnSuccess;
 }
 

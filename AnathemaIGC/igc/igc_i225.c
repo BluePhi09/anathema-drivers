@@ -25,7 +25,7 @@ int
 igc_init_nvm_params_i225(struct igc_hw *hw)
 {
 	struct igc_nvm_info *nvm = &hw->nvm;
-	uint32_t eecd = IGC_READ_REG(hw, IGC_EECD);
+	uint32_t eecd = IGC_READ_SET(hw, IGC_EECD);
 	uint16_t size;
 
 	DEBUGFUNC("igc_init_nvm_params_i225");
@@ -200,7 +200,7 @@ igc_reset_hw_i225(struct igc_hw *hw)
 
 	msec_delay(10);
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 
 	DEBUGOUT("Issuing a global reset to MAC\n");
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl | IGC_CTRL_DEV_RST);
@@ -283,7 +283,7 @@ igc_acquire_swfw_sync_i225(struct igc_hw *hw, uint16_t mask)
 			goto out;
 		}
 
-		swfw_sync = IGC_READ_REG(hw, IGC_SW_FW_SYNC);
+		swfw_sync = IGC_READ_SET(hw, IGC_SW_FW_SYNC);
 		if (!(swfw_sync & (fwmask | swmask)))
 			break;
 
@@ -292,7 +292,7 @@ igc_acquire_swfw_sync_i225(struct igc_hw *hw, uint16_t mask)
 		 */
 		igc_put_hw_semaphore_generic(hw);
 		msec_delay(5);
-		i++;
+		i = anaTurn(hw->card, i, timeout);
 	}
 
 	if (i == timeout) {
@@ -324,10 +324,10 @@ igc_release_swfw_sync_i225(struct igc_hw *hw, uint16_t mask)
 
 	DEBUGFUNC("igc_release_swfw_sync_i225");
 
-	while (igc_get_hw_semaphore_i225(hw) != IGC_SUCCESS)
+	while (igc_get_hw_semaphore_i225(hw) != IGC_SUCCESS && anaInTime(hw->card))
 		; /* Empty */
 
-	swfw_sync = IGC_READ_REG(hw, IGC_SW_FW_SYNC);
+	swfw_sync = IGC_READ_SET(hw, IGC_SW_FW_SYNC);
 	swfw_sync &= ~mask;
 	IGC_WRITE_REG(hw, IGC_SW_FW_SYNC, swfw_sync);
 
@@ -350,12 +350,12 @@ igc_setup_copper_link_i225(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_setup_copper_link_i225");
 
-	ctrl = IGC_READ_REG(hw, IGC_CTRL);
+	ctrl = IGC_READ_SET(hw, IGC_CTRL);
 	ctrl |= IGC_CTRL_SLU;
 	ctrl &= ~(IGC_CTRL_FRCSPD | IGC_CTRL_FRCDPX);
 	IGC_WRITE_REG(hw, IGC_CTRL, ctrl);
 
-	phpm_reg = IGC_READ_REG(hw, IGC_I225_PHPM);
+	phpm_reg = IGC_READ_SET(hw, IGC_I225_PHPM);
 	phpm_reg &= ~IGC_I225_PHPM_GO_LINKD;
 	IGC_WRITE_REG(hw, IGC_I225_PHPM, phpm_reg);
 
@@ -384,7 +384,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 		if (!(swsm & IGC_SWSM_SMBI))
 			break;
 
-		DELAY(50);
+		usec_delay(50);
+		if (!anaInTime(hw->card))
+			i = timeout - 1;	/* gone, or no time left */
 		i++;
 	}
 
@@ -400,7 +402,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 				if (!(swsm & IGC_SWSM_SMBI))
 					break;
 
-				DELAY(50);
+				usec_delay(50);
+				if (!anaInTime(hw->card))
+					i = timeout - 1;
 			}
 		}
 
@@ -421,7 +425,9 @@ igc_get_hw_semaphore_i225(struct igc_hw *hw)
 		if (IGC_READ_REG(hw, IGC_SWSM) & IGC_SWSM_SWESMBI)
 			break;
 
-		DELAY(50);
+		usec_delay(50);
+		if (!anaInTime(hw->card))
+			i = timeout - 1;
 	}
 
 	if (i == timeout) {
@@ -561,7 +567,7 @@ __igc_write_nvm_srwr(struct igc_hw *hw, uint16_t offset, uint16_t words,
 				ret_val = IGC_SUCCESS;
 				break;
 			}
-			DELAY(5);
+			usec_delay(5);
 		}
 
 		if (ret_val != IGC_SUCCESS) {
@@ -681,7 +687,7 @@ igc_get_flash_presence_i225(struct igc_hw *hw)
 
 	DEBUGFUNC("igc_get_flash_presence_i225");
 
-	eec = IGC_READ_REG(hw, IGC_EECD);
+	eec = IGC_READ_SET(hw, IGC_EECD);
 
 	if (eec & IGC_EECD_FLASH_DETECTED_I225)
 		ret_val = true;
@@ -736,7 +742,7 @@ igc_write_erase_flash_command_i225(struct igc_hw *hw, uint32_t opcode,
 	while (timeout) {
 		if (flswctl & IGC_FLSWCTL_DONE)
 			break;
-		DELAY(5);
+		usec_delay(5);
 		flswctl = IGC_READ_REG(hw, IGC_I225_FLSWCTL);
 		timeout--;
 	}
@@ -791,7 +797,7 @@ igc_update_flash_i225(struct igc_hw *hw)
 			goto out;
 		}
 
-		flup = IGC_READ_REG(hw, IGC_EECD) | IGC_EECD_FLUPD_I225;
+		flup = IGC_READ_SET(hw, IGC_EECD) | IGC_EECD_FLUPD_I225;
 		IGC_WRITE_REG(hw, IGC_EECD, flup);
 
 		ret_val = igc_pool_flash_update_done_i225(hw);
@@ -806,7 +812,7 @@ igc_update_flash_i225(struct igc_hw *hw)
 		 * base address remains 0x0. otherwise, sector 1 is
 		 * valid and its base address is 0x1000
 		 */
-		if (IGC_READ_REG(hw, IGC_EECD) & IGC_EECD_SEC1VAL_I225)
+		if (IGC_READ_SET(hw, IGC_EECD) & IGC_EECD_SEC1VAL_I225)
 			base_address = 0x1000;
 
 		/* Valid sector erase */
@@ -851,7 +857,7 @@ igc_update_flash_i225(struct igc_hw *hw)
 			if (ret_val)
 				break;
 
-			DELAY(1000);
+			usec_delay(1000);
 		}
 	}
 out:
@@ -870,12 +876,12 @@ igc_pool_flash_update_done_i225(struct igc_hw *hw)
 	DEBUGFUNC("igc_pool_flash_update_done_i225");
 
 	for (i = 0; i < IGC_FLUDONE_ATTEMPTS; i++) {
-		reg = IGC_READ_REG(hw, IGC_EECD);
+		reg = IGC_READ_SET(hw, IGC_EECD);
 		if (reg & IGC_EECD_FLUDONE_I225) {
 			ret_val = IGC_SUCCESS;
 			break;
 		}
-		DELAY(5);
+		usec_delay(5);
 	}
 
 	return ret_val;
@@ -908,16 +914,16 @@ igc_set_ltr_i225(struct igc_hw *hw, bool link)
 		    !(hw->dev_spec._i225.eee_disable) &&
 		     (speed != SPEED_10)) {
 			/* EEE enabled, so send LTRMAX threshold. */
-			ltrc = IGC_READ_REG(hw, IGC_LTRC) | IGC_LTRC_EEEMS_EN;
+			ltrc = IGC_READ_SET(hw, IGC_LTRC) | IGC_LTRC_EEEMS_EN;
 			IGC_WRITE_REG(hw, IGC_LTRC, ltrc);
 
 			/* Calculate tw_system (nsec). */
 			if (speed == SPEED_100) {
-				tw_system = ((IGC_READ_REG(hw, IGC_EEE_SU) &
+				tw_system = ((IGC_READ_SET(hw, IGC_EEE_SU) &
 				    IGC_TW_SYSTEM_100_MASK) >>
 				    IGC_TW_SYSTEM_100_SHIFT) * 500;
 			} else {
-				tw_system = (IGC_READ_REG(hw, IGC_EEE_SU) &
+				tw_system = (IGC_READ_SET(hw, IGC_EEE_SU) &
 				    IGC_TW_SYSTEM_1000_MASK) * 500;
 				}
 		} else {
@@ -928,8 +934,8 @@ igc_set_ltr_i225(struct igc_hw *hw, bool link)
 		size = IGC_READ_REG(hw, IGC_RXPBS) & IGC_RXPBS_SIZE_I225_MASK;
 
 		/* Calculations vary based on DMAC settings. */
-		if (IGC_READ_REG(hw, IGC_DMACR) & IGC_DMACR_DMAC_EN) {
-			size -= (IGC_READ_REG(hw, IGC_DMACR) &
+		if (IGC_READ_SET(hw, IGC_DMACR) & IGC_DMACR_DMAC_EN) {
+			size -= (IGC_READ_SET(hw, IGC_DMACR) &
 			    IGC_DMACR_DMACTHR_MASK) >> IGC_DMACR_DMACTHR_SHIFT;
 			/* Convert size to bits. */
 			size *= 1024 * 8;
@@ -1118,12 +1124,12 @@ igc_set_eee_i225(struct igc_hw *hw, bool adv2p5G, bool adv1G,
 	if (hw->mac.type != igc_i225 ||
 	    hw->phy.media_type != igc_media_type_copper)
 		goto out;
-	ipcnfg = IGC_READ_REG(hw, IGC_IPCNFG);
-	eeer = IGC_READ_REG(hw, IGC_EEER);
+	ipcnfg = IGC_READ_SET(hw, IGC_IPCNFG);
+	eeer = IGC_READ_SET(hw, IGC_EEER);
 
 	/* enable or disable per user setting */
 	if (!(hw->dev_spec._i225.eee_disable)) {
-		uint32_t eee_su = IGC_READ_REG(hw, IGC_EEE_SU);
+		uint32_t eee_su = IGC_READ_SET(hw, IGC_EEE_SU);
 
 		if (adv100M)
 			ipcnfg |= IGC_IPCNFG_EEE_100M_AN;
@@ -1154,8 +1160,8 @@ igc_set_eee_i225(struct igc_hw *hw, bool adv2p5G, bool adv1G,
 	}
 	IGC_WRITE_REG(hw, IGC_IPCNFG, ipcnfg);
 	IGC_WRITE_REG(hw, IGC_EEER, eeer);
-	IGC_READ_REG(hw, IGC_IPCNFG);
-	IGC_READ_REG(hw, IGC_EEER);
+	IGC_READ_SET(hw, IGC_IPCNFG);
+	IGC_READ_SET(hw, IGC_EEER);
 out:
 
 	return IGC_SUCCESS;
