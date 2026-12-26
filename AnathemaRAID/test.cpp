@@ -70,8 +70,15 @@ static void builtin()
 	CHECK(!r && a.self == 2 && a.vol[0].level == 0, "good stripe: %s", r ? r : "wrong place");
 	uint8_t d; uint64_t w, n = place(&a.vol[0], 16384 * 4 + 100, &d, &w);
 	CHECK(n == 16284 && d == 1 && w == 16384 + 100, "place: %llu bytes, drive %d at %llu", (unsigned long long)n, d, (unsigned long long)w);
-	CHECK(sameSerial((const uint8_t *)"WD-WCAV51234567\0", "     WD-WCAV51234567"), "leading blanks");
-	CHECK(sameSerial((const uint8_t *)"S2R5NX0H12345\0\0\0", "S2R5NX0H 12345      "), "blanks inside");
+	#define T(x) (const uint8_t *)x "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+	CHECK(sameSerial(T("WD-WCAV51234567"), "     WD-WCAV51234567"), "blanks in front");
+	CHECK(sameSerial(T("S2R5NX0H12345"), "S2R5NX0H12345       "), "blanks behind");
+	CHECK(sameSerial(T("5NX0H12345678901"), " S2R5NX0H12345678901 "), "the last 16 characters, counted without the padding");
+	CHECK(sameSerial(T("S2R5 0H12345"), "S2R5 0H12345"), "a blank inside that both have");
+	CHECK(!sameSerial(T("S2R5NX0H12345"), "S2R5NX0H 12345"), "a blank inside that only the drive has");
+	CHECK(!sameSerial(T("S2R5NX0H12345"), "S2R5NX0H123456"), "only the beginning is alike");
+	CHECK(!sameSerial(T("S2R5NX0H123456"), "S2R5NX0H12345"), "only the beginning is alike, the other way round");
+	CHECK(!sameSerial(T("123"), "123"), "too short to name one drive");
 	CHECK(!sameSerial((const uint8_t *)"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", ""), "empty serial numbers are alike");
 
 	n = place(&a.vol[0], 16384 * 3, &d, &w);

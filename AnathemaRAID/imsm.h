@@ -73,26 +73,20 @@ static inline bool marked(const uint8_t *anchor, uint32_t *size)
 // what doesn't fit into the first sector lies just BEFORE it on the drive
 static inline uint32_t restSectors(uint32_t size) { return (size - 1) / SECTOR; }
 
-static inline uint32_t squeeze(const uint8_t *s, uint32_t n, uint8_t *to)      // without blanks, returns the length
-{
-	uint32_t k = 0;
-	for (uint32_t i = 0; i < n && s[i]; i++) if (s[i] != ' ') to[k++] = s[i];
-	return k;
-}
-// The table holds the last 16 characters of a drive's serial number. Firmware leaves blanks out, before or after it cuts.
+// The table holds the last 16 characters of a drive's serial number, shorter ones end in zeros. A drive pads its number with blanks at either
+// end; without these the two must be alike, character by character. Both as in FreeBSD: g_raid_md_get_label() and intel_meta_find_disk() in
+// md_intel.c, on a number whose ends cam_strvis_sbuf() in sys/cam/cam.c has freed from blanks (the rule is from there, no code).
+// If a firmware changes blanks INSIDE a number, its array is refused here. No such drive has been seen, and no source says how they do it.
 static inline bool sameSerial(const uint8_t *table, const char *drive)
 {
-	uint8_t a[SERIAL], b[64], c[SERIAL];
-	uint32_t n = 0, m, k;
-	while (drive[n] && n < 64) n++;
-	if (n == 64) return false;
+	uint32_t n = 0, k = 0;
+	while (*drive == ' ') drive++;
+	while (drive[n]) n++;
 	while (n && drive[n - 1] == ' ') n--;
-	k = squeeze(table, SERIAL, a);
+	while (k < SERIAL && table[k]) k++;
 	if (k < 4) return false;                    // nothing that names one drive
-	m = squeeze((const uint8_t *)drive, n, b);
-	if (k == (m > SERIAL ? (uint32_t)SERIAL : m) && !memcmp(a, b + m - k, k)) return true;
 	const uint32_t cut = n > SERIAL ? n - SERIAL : 0;
-	return squeeze((const uint8_t *)drive + cut, n - cut, c) == k && !memcmp(a, c, k);
+	return n - cut == k && !memcmp(table, drive + cut, k);
 }
 
 // meta: `size` bytes, the first sector first, then the rest. sectors: of the drive. nullptr: good, a is filled in; else why not.
