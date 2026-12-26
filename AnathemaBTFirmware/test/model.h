@@ -43,7 +43,7 @@ struct model {
 	unsigned at_section, fetches;
 	bool asked, enabled;
 	uint8_t state;                  /* Qualcomm: what it answers when asked */
-	bool down, away;                /* Qualcomm: in the middle of a file; off the bus, to come back as another device */
+	bool down, away, hole;          /* Qualcomm: in the middle of a file; off the bus, to come back as another device; half a piece of the file got lost */
 	size_t want;
 	uint32_t reg_rst;
 	uint8_t reply[64];

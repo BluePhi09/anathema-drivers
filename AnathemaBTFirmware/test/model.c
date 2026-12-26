@@ -408,6 +408,7 @@ static int qualcomm(struct model *m, uint8_t type, uint8_t request, uint16_t val
 		if (f && (memcmp(buf, f, Q_HEAD) || m->want != fl - Q_HEAD))
 			violation(m, "not the head of the %s", second ? "settings" : "patch");
 		m->down = true;
+		m->hole = false;
 		m->got = 0;
 	} else if (request == 7) {
 		if ((m->state & (Q_PATCH | Q_SETTINGS)) != (Q_PATCH | Q_SETTINGS) || (m->state & Q_MODE) == Q_NORMAL)
@@ -441,11 +442,13 @@ static int qualcomm_data(struct model *m, const uint8_t *d, uint32_t len)
 		return M_TIMEOUT;
 	if (n == m->bad)
 		return M_STALL;
-	if (f && memcmp(f + Q_HEAD + m->got, d, len))
+	if (f && !m->hole && memcmp(f + Q_HEAD + m->got, d, len))
 		violation(m, "wrong bytes from %zu", m->got);
 	trace(m, 'b', d, len);
-	if (n == m->junk)
+	if (n == m->junk) {
 		len /= 2;
+		m->hole = true;         /* nobody can be told over USB: all that follows lies in the wrong place, and is not the driver's fault */
+	}
 	m->got += len;
 	m->pieces++;
 	if (m->got == m->want) {
