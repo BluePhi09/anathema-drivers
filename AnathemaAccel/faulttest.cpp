@@ -124,6 +124,10 @@ static void sizes()
 	assert(rows == 540 && (uint64_t)(rows - 1) * 15360 + 3840 * 4 <= size);
 	assert(anaRowsInside(2160, 3840 * 4, 7680, size) == 0);         // rows longer than their distance
 	assert(anaRowsInside(1, 4096, 4096, 4095) == 0 && anaRowsInside(5, 0, 0, 100) == 0);
+	assert(anaSurfaceInside(0, 1920, 1080, 7680, size) && !anaSurfaceInside(4096, 1920, 1080, 7680, size));
+	assert(!anaSurfaceInside(0, 1920, 1081, 7680, size) && !anaSurfaceInside(size + 1, 1, 1, 4, size));
+	assert(!anaSurfaceInside(0, 0x40000001, 1, 4, size));   // width * 4 is 4 in 32 bits
+	assert(!anaSurfaceInside(0, 0, 1, 4, size) && !anaSurfaceInside(0, 1, 0, 4, size));
 }
 
 int main()

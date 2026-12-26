@@ -1216,15 +1216,15 @@ static bool dp_flip(DPState &p, void *sfc, IOMemoryDescriptor *md, uint32_t off,
 	// mapper: plane 0's address format and compression type both 0, gpu-cleanroom spec 17); anything else is copied
 	bool linear = af == 0 && comp == 0;
 	bool fits = (p.ops->flags & kAnaScanoutShowCopies)
-	                ? linear && w && bpr >= w * 4    // the framebuffer decides on size and format (Unsupported: copied here)
-	                : linear && w == sc->width && h == sc->height && bpr >= w * 4 && (fmt == 'BGRA' || fmt == 'BGRX');
+	                ? linear        // the framebuffer decides on size and format (Unsupported: copied here)
+	                : linear && w == sc->width && h == sc->height && (fmt == 'BGRA' || fmt == 'BGRX');
 	uint64_t t0 = mach_absolute_time();
 	if (!p.hvAsked) {
 		p.hvAsked = true;
 		if (!p.ops->hostVisible || p.ops->hostVisible(fb, &p.hvBase, &p.hvLen) != kIOReturnSuccess)
 			p.hvBase = p.hvLen = 0;
 	}
-	if (!w || !h) return false;
+	if (!anaSurfaceInside(off, w, h, bpr, md->getLength())) return false;   // the hardware would read past the surface
 	AnaScanoutFrame f;
 	bzero(&f, sizeof f);
 	f.need = (uint64_t)bpr * (h - 1) + (uint64_t)w * 4;
