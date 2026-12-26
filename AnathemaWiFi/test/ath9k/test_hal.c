@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <signal.h>
 #include <unistd.h>
+#include "rom.h"
 static int bad, quiet = 1;
 #define CHECK(c) do { if (!(c)) { bad++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 static uint32_t reg[0x80000 / 4], reads[0x80000 / 4], srev;
@@ -24,12 +25,13 @@ uint32_t a9k_os_read32(void *os, unsigned off)
 	reads[off / 4]++;
 	switch (off) {
 	case 0x4020: return srev;
+	case 0x15f18: return 4;						/* the calibration's cells were read */
 	case 0x7044: return reg[0x7040 / 4] & 1 ? 2 : 1;		/* the clock domain: on, once it was let out of its reset */
 	case 0x7000: return reg[off / 4] & 3;
 	case 0xa2c4: return reg[off / 4] & ~3u;				/* calibrations are done at once */
 	case 0xa23c: return reg[0xa238 / 4] & 1;			/* the baseband lets go of the radio */
 	}
-	return reg[off / 4];
+	return rom_answers(off) ? rom_word : reg[off / 4];
 }
 void a9k_os_write32(void *os, unsigned off, uint32_t v) { (void)os; if (off >= 0x80000 || off & 3) { if (!outside++) printf("write outside: %x\n", off); } else reg[off / 4] = v; }
 void *a9k_os_zalloc(size_t n) { return calloc(1, n); }
@@ -62,6 +64,7 @@ int main(int argc, char **argv)
 		int r, n, failed = 0;
 		memset(reg, 0, sizeof reg); memset(reads, 0, sizeof reads);
 		srev = cards[c].version << 12 | cards[c].revision << 8 | 0xff | (c == 0 || c == 2 ? 0x1000 : 0);
+		rom_burn(cards[c].id);
 		total = waited = 0;
 		alarm(5);
 		r = a9k_hal_attach(&h, NULL, cards[c].id, &info);
@@ -70,6 +73,7 @@ int main(int argc, char **argv)
 		CHECK(r == 0);
 		if (r) { most_read(); continue; }
 		CHECK(info.mac_version == cards[c].version);
+		CHECK(!memcmp(info.mac, rom_mac, 6));
 		CHECK(info.rx_depth[0] >= 8 && info.rx_depth[1] >= 16);
 		n = a9k_hal_channels(h, ch, 80);
 		CHECK(n >= 11);

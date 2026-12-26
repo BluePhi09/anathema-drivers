@@ -34,7 +34,7 @@ static void raise(u32 bits) { isr |= bits; }
 static bool line(void) { return !dead && !no_irq && R(0x24) & 1 && isr & R(0xa0); }
 
 /* ---- the access point ---- */
-static const u8 ap[6] = { 2, 0, 0, 0, 0, 9 }, me[6] = { 0, 2, 3, 4, 5, 6 };
+static const u8 ap[6] = { 2, 0, 0, 0, 0, 9 }, me[6] = { 0, 3, 0x7f, 0x11, 0x22, 0x33 };
 static u32 key_word(const u8 *key) { return get_unaligned_le32(key); }
 struct session { bool on; u16 start, sb_start; u64 have, sb_map; struct { u32 index, key; u64 pn; } slot[64]; u16 last; bool any; u32 next, key; u64 pn; };
 static struct {
@@ -62,10 +62,11 @@ static void ap_window(struct session *t, u16 sn)					/* what is before SN won't 
 	ap_forward(t);
 }
 static void ap_answer(const u8 *f, u32 len) { if (net.nowed < 8) { memcpy(net.owed[net.nowed].d, f, len); net.owed[net.nowed++].len = len; } }
+static bool away;						/* it hears nothing of this chain */
 static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 {
 	const u32 hl = d[0] & 0x80 ? 26 : 24;
-	bool lost = net.lose && rnd(net.lose) == 0, ack_lost = lost && rnd(3) == 0;
+	bool lost = away || (net.lose && rnd(net.lose) == 0), ack_lost = lost && !away && rnd(3) == 0;
 	if (d[4] & 1) return true;
 	if (!answers || (lost && !ack_lost)) return false;
 	if (memcmp(d + 4, ap, 6)) { FAULT("a frame for somebody else"); return false; }
@@ -140,6 +141,7 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 	if (stuck || q < 0 || tx_wait--) return;
 	tx_wait = rnd(slow);
 	if (!host_master) { FAULT("sends without the bus"); txn[q] = 0; return; }
+	away = net.lose && rnd(12) == 0;
 	u32 id = 0, claimed = 0, bytes = 0, parts = 0, taken = 0, tid = 0; u16 first = 0, before = 0; bool aggr = false, last = false;
 	for (u32 at = get(txq[q], &txn[q]), n = 0; at; n++) {
 		const u32 *d = host_dma(at, 96);
@@ -179,7 +181,8 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 		if (bytes != claimed || !last || parts < 2) FAULT("an aggregate of %u frames, %u bytes, says %u", parts, bytes, claimed);
 		net.aggrs++; net.in_aggrs += parts; if (parts > net.most) net.most = parts;
 		struct session *t = &net.t[tid & 7];
-		if (taken) tx_report(q, id, 1u << 30, 1, (u32)t->sb_start << 1 | tid << 28, t->sb_map); else tx_report(q, id, 0, 2 | 3 << 8, 0, 0);
+		if (!taken && net.lose && rnd(2)) tx_report(q, id, 1u << 30, 1, (u32)t->sb_start << 1 | (tid ^ 1) << 28, ~0ull);	/* a block ack for others */
+		else if (taken) tx_report(q, id, 1u << 30, 1, (u32)t->sb_start << 1 | tid << 28, t->sb_map); else tx_report(q, id, 0, 2 | 3 << 8, 0, 0);
 	} else tx_report(q, id, 0, taken ? 1 : 2 | 3 << 8, 0, 0);
 }
 static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool high)	/* f without its checksum; WORD: the key it was encrypted with */
@@ -197,7 +200,7 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 		else for (u32 k = 0; k < 128 && slot == 128; k++)
 			if ((R(0x8814 + 32 * k) & 7) == 6 && (R(0x881c + 32 * k) & 0xffff) == (0x8000u | get_unaligned_le16(f + 14) >> 1) && R(0x8818 + 32 * k) == (get_unaligned_le32(f + 10) >> 1 | (u32)(f[14] & 1) << 31)) slot = k;
 		if (slot == 128) end |= 0x80000000;
-		else end = R(0x8800 + 32 * slot) == word ? 3 | 0x100 | slot << 9 : 1 | 8;
+		else end = R(0x8800 + 32 * slot) == word ? 3 | 0x100 | slot << 9 : 1 | 8 | 0x100 | slot << 9;	/* a wrong code: the key's number comes all the same */
 	}
 	memcpy(b + 12, f, len); memset((u8 *)(b + 12) + len, 0xfc, 4);
 	memset(b, 0, 48);
@@ -209,6 +212,7 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 }
 static void card_rx(const u8 *f, u32 len, u32 rate) { card_rx_as(f, len, rate, 0, 0, f[0] == 0x80 && received % 3 == 0); }
 static void off_with_you(void) { memset(txn, 0, sizeof txn); memset(rxn, 0, sizeof rxn); isr = 0; stuck &= stuck_for_good; }
+#include "rom.h"
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 off = (u32)((const char *)p - host_bar);
@@ -216,6 +220,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	if (dead) return ~0u;
 	switch (off) {
 	case 0x4020: return srev;
+	case 0x15f18: return 4;							/* the cells were read */
 	case 0x80: return isr;
 	case 0xc0: { u32 v = isr; isr = 0; return v; }
 	case 0x4038: return isr & R(0xa0) ? 2 : 0;
@@ -226,6 +231,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	case 0xa2c4: return regs[off / 4] & ~3u;
 	case 0xa23c: return regs[0xa238 / 4] & 1;
 	}
+	if (rom_answers(off)) return rom_word;
 	if (off >= 0xa00 && off < 0xa28) return txn[(off - 0xa00) / 4] ? 1 : 0;		/* chains that wait or go out */
 	return regs[off / 4];
 }
@@ -309,7 +315,7 @@ static void gone(int line)
 static void test_scan(void)
 {
 	struct rtw_sta_scan all = { 0 };
-	u32 from = nsent, probes = 0;
+	u32 from = nsent, probes = 0, before = received, full = no_room;
 	feed = true; scan_ends = 0; mgmt_seen = 0; interrupts = 0;
 	OK(rtw_sta_scan(&all) == 0);
 	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
@@ -317,7 +323,7 @@ static void test_scan(void)
 	OK(nsent - from < 256);
 	for (; from != nsent; from++) probes += sent[from % 2048].d[0] == 0x40;
 	OK(probes >= 11 && probes < 60);
-	printf("  a scan: %u probe requests, %u beacons came, %u passed on, %u without room, %u interrupts\n", probes, received, mgmt_seen, no_room, interrupts);
+	printf("  a scan: %u probe requests, %u beacons came, %u passed on, %u without room, %u interrupts\n", probes, received - before, mgmt_seen, no_room - full, interrupts);
 	scan_ends = 0;
 	OK(rtw_sta_scan(&all) == 0); usleep(1000); rtw_sta_scan_abort();
 	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
@@ -350,7 +356,7 @@ static void test_join(bool with_ht)
 static u32 tx_next[8];							/* each tid counts its own frames */
 static int send_one(u8 tid)
 {
-	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 2, 3, 4, 5, 6, 8, 0, 0x45, (u8)(tid << 5) };
+	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x11, 0x22, 0x33, 8, 0, 0x45, (u8)(tid << 5) };
 	const u32 i = tx_next[tid], len = 60 + i % 1455;
 	int r;
 	put_unaligned_le32(i, eth + 40);
@@ -381,7 +387,7 @@ static void test_transmit(u32 frames)						/* no aggregates: every frame once, i
 }
 static void eapol(void)
 {
-	static const u8 f[14 + 99] = { 2, 0, 0, 0, 0, 9, 0, 2, 3, 4, 5, 6, 0x88, 0x8e, 2, 3, 0, 95 };
+	static const u8 f[14 + 99] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x11, 0x22, 0x33, 0x88, 0x8e, 2, 3, 0, 95 };
 	OK(rtw_sta_tx(f, sizeof f) == 0);
 }
 /* an 802.11n network: aggregates, of which some frames get lost, on two tids, with key messages in between */
@@ -425,7 +431,7 @@ static void test_receive(u32 frames)
 		rtw_os_lock();
 		for (u32 k = rnd(200); k && i < frames; k--) {
 			u32 len = data_in(f, i, in_sn, in_pn + 1, false);
-			if (rnd(20) == 0) { card_rx_as(f, len, 0x87, key_word(ptk), rnd(2) ? 1 | 4 : 1 | 0x10, false); bad_ones++; continue; }	/* checksum wrong, noise */
+			if (rnd(20) == 0) { f[44 + rnd(len - 44)] ^= 0x40; card_rx_as(f, len, 0x87, key_word(ptk), rnd(2) ? 1 | 4 : 1 | 0x10, false); bad_ones++; continue; }	/* checksum wrong, noise */
 			if (rnd(40) == 0) { u8 g[24 + 8 + 48 + 8] = { 8, 0x42, 0, 0, 255, 255, 255, 255, 255, 255 }; memcpy(g + 10, ap, 6); memcpy(g + 16, ap, 6);
 				if (!rxn[0]) break;
 				in_group++; put_unaligned_le16((u16)((in_group & 0xfff) << 4), g + 22); g[24] = (u8)in_group; g[25] = (u8)(in_group >> 8); g[27] = 0x60;
@@ -447,7 +453,7 @@ static void test_receive(u32 frames)
 	{ u32 l = data_in(f, 9, in_sn, in_pn + 60, false); f[1] &= ~0x40; card_rx_as(f, l, 0x80, 0, 0, false); }
 	rtw_os_unlock();
 	usleep(20000);
-	OK(rx_got == frames);
+	OK(rx_got == frames && !rx_wrong);
 }
 static void test_status_lost(void)						/* a receive buffer whose report never comes must not stop those behind it */
 {
@@ -550,7 +556,12 @@ static void test_stuck(bool for_good)						/* the queue stands still: the chip i
 	for (int i = 0; i < 100; i++) send_one(0);
 	for (; (for_good ? !died : waiting()) && seconds < 60; seconds++) second();
 	host_quiet = 0;
-	if (for_good) OK(died == 1);
+	if (for_good) {
+		u32 from;
+		OK(died == 1);
+		rtw_os_lock(); from = nsent; stuck = false; rtw_os_unlock();	/* it could go on now: with frames nobody waits for */
+		usleep(5000); OK(nsent == from);
+	}
 	else {
 		OK(!waiting() && !died && !stuck);
 		send_many(100, 0); OK(drained(3000)); OK(!net.wrong && net.t[0].next == 200);
@@ -558,12 +569,12 @@ static void test_stuck(bool for_good)						/* the queue stands still: the chip i
 	printf("  sending stands still%s: %s after %u looks\n", for_good ? " for good" : "", for_good ? "given up" : "goes on", seconds);
 	stuck = stuck_for_good = false;
 }
-static void test_dead(bool at_once)							/* pulled out in the middle of it */
+static void test_dead(bool at_once, bool idle)					/* pulled out in the middle of it, or with nothing to do */
 {
 	u32 seconds = 0;
-	for (int i = 0; i < 300; i++) send_one(i % 3 ? 0 : 5);
+	if (idle) OK(drained(3000)); else for (int i = 0; i < 300; i++) send_one(i % 3 ? 0 : 5);
 	rtw_os_lock(); dead = true; rtw_os_unlock(); host_quiet = 1;
-	if (!at_once) { for (; !died && seconds < 60; seconds++) { send_one(0); second(); } OK(died == 1); }
+	if (!at_once) { for (; !died && seconds < 60; seconds++) { if (!idle) send_one(0); second(); } OK(died == 1 && seconds < 4); }			/* noticed at the next look, not when something else fails */
 	printf("  pulled out: given up after %u looks\n", seconds);
 }
 static void test_sessions_refused(void)					/* an access point that doesn't want them, or says nothing */
@@ -584,20 +595,41 @@ static bool begin(void)
 	return !r;
 }
 static void end(void) { rtw_sta_stop(); rtw_os_bus_master(NULL, false); feed = joined = false; no_irq = false; }
-static bool found(unsigned c)
+static int plug(unsigned c)
 {
 	int r;
 	rtw_os_lock();
 	dead = stuck = stuck_for_good = no_irq = false; lose_report = lose_status = 0; died = 0;
-	memset(regs, 0, sizeof regs); off_with_you(); srev = cards_known[c].srev; master_on = 0; memset(&net, 0, sizeof net);
+	memset(regs, 0, sizeof regs); off_with_you(); srev = cards_known[c].srev; rom_burn(cards_known[c].id); master_on = 0; memset(&net, 0, sizeof net);
 	rtw_os_unlock();
 	r = rtw_sta_probe(NULL, 0x168c, cards_known[c].id, 0x168c, cards_known[c].id, &ev, NULL);
+	return r;
+}
+static bool found(unsigned c)
+{
+	int r = plug(c);
 	OK(r == 0);
 	if (r) printf("  %s: %d, last word: %s\n", cards_known[c].name, r, host_last);
 	return !r;
 }
-int main(void)
+static void test_rom(unsigned c)			/* calibration nobody can read, and domains the list of 2009 doesn't know */
 {
+	static const u16 domains[] = { 0x60, 0x64, 0x65, 0x6a, 0x6c, 0x10, 0x30, 0x37, 0x8348, 0x8114, 0x8188, 0x6d, 0x14, 0x1ff, 0x83e7, 0xffff, 0 };
+	u8 mac[6]; char fw[32]; unsigned bands;
+	for (rom_kind = ROM_BLANK; rom_kind <= ROM_LONG; rom_kind++) { int r = plug(c); OK(r != 0); if (!r) rtw_sta_remove(); gone(__LINE__); }
+	rom_kind = ROM_GOOD;
+	for (unsigned i = 0; i < ARRAY_SIZE(domains); i++) {
+		rom_domain = domains[i];
+		if (!found(c)) { printf("  domain %x\n", rom_domain); continue; }
+		rtw_sta_info(mac, fw, &bands); OK(!memcmp(mac, rom_mac, 6)); OK(bands);
+		rtw_sta_remove(); gone(__LINE__);
+	}
+	rom_domain = 0x60;
+}
+extern char *getenv(const char *);
+int main(void)							/* CARDS=n: only the first n cards */
+{
+	const char *few = getenv("CARDS");
 	setvbuf(stdout, NULL, 2, 0);
 	unsigned long t;
 	memcpy(beacon_ht, beacon, sizeof beacon);
@@ -605,8 +637,9 @@ int main(void)
 	host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread, NULL);
-	for (unsigned c = 0; c < ARRAY_SIZE(cards_known); c++) {
+	for (unsigned c = 0; c < (few ? (unsigned)(*few - '0') : ARRAY_SIZE(cards_known)); c++) {
 		alarm(90);
+		test_rom(c);
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
 		if (begin()) end();
@@ -626,8 +659,10 @@ int main(void)
 		OK(master_on >= 4); OK(!died);
 		rtw_sta_remove(); gone(__LINE__);
 		/* the ways to an end */
-		if (found(c) && begin()) { test_join(true); test_dead(false); end(); rtw_sta_remove(); gone(__LINE__); }
-		if (found(c) && begin()) { test_join(true); test_dead(true); end(); rtw_sta_remove(); gone(__LINE__); host_quiet = 0; }
+		if (found(c) && begin()) { test_join(true); test_dead(false, true); end(); rtw_sta_remove(); gone(__LINE__); }
+		host_quiet = 0;
+		if (found(c) && begin()) { test_join(true); test_dead(false, false); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (found(c) && begin()) { test_join(true); test_dead(true, false); end(); rtw_sta_remove(); gone(__LINE__); host_quiet = 0; }
 		if (found(c) && begin()) { test_join(true); test_stuck(true); end(); rtw_sta_remove(); gone(__LINE__); }
 		host_quiet = 0;
 	}

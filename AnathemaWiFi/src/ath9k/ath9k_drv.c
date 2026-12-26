@@ -1435,7 +1435,7 @@ static int probe_card(struct pci_dev *pdev, const struct pci_device_id *id)
 	A->signal = -95;
 	pci_set_drvdata(pdev, hw);
 	if ((ret = a9k_hal_attach(&A->hal, pdev->os, pdev->device, &A->info))) {
-		LOG("the chip doesn't let itself be set up: %d\n", ret);
+		LOG("the chip doesn't let itself be set up: %d%s\n", ret, ret == -1003 ? " (no calibration data could be read)" : "");
 		A->hal = NULL;
 		clean_up();
 		return -EIO;

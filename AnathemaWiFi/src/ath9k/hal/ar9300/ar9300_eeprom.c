@@ -3957,6 +3957,8 @@ ar9300_eeprom_restore_internal_address(struct ath_hal *ah,
 
     restored = 0;
     for (it = 0; it < MSTATE; it++) {            
+        /* Anathema: a byte that can't be read counts as blank, not as what was on the stack */
+        memset(word, blank, sizeof(word));
         (void) ar9300_calibration_data_read_array(
             ah, cptr, word, compression_header_length);
         if (word[0] == blank && word[1] == blank && word[2] == blank && word[3] == blank)
@@ -3977,6 +3979,10 @@ ar9300_eeprom_restore_internal_address(struct ath_hal *ah,
         }
 #endif
         osize = length;                
+        /* Anathema: a damaged header can name up to 2047 bytes, which with header and sum is more than word has */
+        if (compression_header_length + osize + compression_checksum_length > (int) sizeof(word)) {
+            break;
+        }
         (void) ar9300_calibration_data_read_array(
             ah, cptr, word,
             compression_header_length + osize + compression_checksum_length);

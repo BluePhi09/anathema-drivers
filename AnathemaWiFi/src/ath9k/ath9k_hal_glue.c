@@ -15,6 +15,7 @@
 #include "ath9k_hal.h"
 
 #define CHANNELS_MAX 160
+#define WORLD_DOMAIN 0x6a	/* WORA_WORLD */
 #define TX_POWER_MAX 63		/* half dBm: "as much as the card's own tables allow". 0 would be taken literally */
 
 struct a9k_hal {
@@ -64,6 +65,11 @@ int a9k_hal_attach(struct a9k_hal **out, void *os, uint16_t device, struct a9k_i
 		a9k_os_free(h);
 		return st ? -(int)st - 1000 : -1000;
 	}
+	/* Without calibration the layer goes on with a template: an address that every such card shares, and unknown power. Not with us */
+	if (AH9300(h->ah)->calibration_data_source == calibration_data_none) {
+		a9k_hal_detach(h);
+		return -1003;
+	}
 	/* the system gives this card one message interrupt and no line */
 	h->ah->ah_config.ath_hal_enable_msi = 1;
 	memset(in, 0, sizeof *in);
@@ -89,7 +95,10 @@ int a9k_hal_attach(struct a9k_hal **out, void *os, uint16_t device, struct a9k_i
 		h->ah->ah_resetKeyCacheEntry(h->ah, (uint16_t)i);
 	for (int i = 0; i < A9K_QUEUES; i++)
 		h->queue_of[i] = -1;
-	if (ath_hal_init_channels(h->ah, h->chan, CHANNELS_MAX, &h->nchan, HAL_MODE_ALL, CTRY_DEFAULT, SKU_NONE, AH_TRUE) != HAL_OK || h->nchan <= 0) {
+	/* a domain or country the layer's list doesn't have (it is older than many cards): the same as for "the whole world", where
+	 * channels 12 and 13 and all of 5 GHz are only listened to until an access point is heard */
+	if ((ath_hal_init_channels(h->ah, h->chan, CHANNELS_MAX, &h->nchan, HAL_MODE_ALL, CTRY_DEFAULT, SKU_NONE, AH_TRUE) != HAL_OK || h->nchan <= 0) &&
+	    (ath_hal_init_channels(h->ah, h->chan, CHANNELS_MAX, &h->nchan, HAL_MODE_ALL, CTRY_DEFAULT, WORLD_DOMAIN, AH_TRUE) != HAL_OK || h->nchan <= 0)) {
 		a9k_hal_detach(h);
 		return -1002;
 	}
