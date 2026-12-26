@@ -92,6 +92,7 @@ static void rule(const char *when, bool noneIsFine = false) {   // the one rule:
 		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
 	}
 }
+static std::map<uint32_t, unsigned> told;         // writes per register of the first window
 static std::function<void()> atBell;   // a look at the ring before the chip gets it
 static unsigned touched;      // accesses of the driver to its card
 static const char *bootArg;   // what anx_off= says at this start
@@ -107,6 +108,7 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
 	if (b == regs) {
+		told[off]++;
 		if (off == chip->bell) { bells++; if (atBell) atBell(); noted[off] = (uint32_t)v; if (bellStuck || pausedNow) return; }
 	}
 	mwr(barAt[b] + off, v, size);
@@ -383,7 +385,9 @@ int main(int argc, char **argv) {
 	if (on("jumbo") && chip->offloads && !tap) {
 		static const L4 t4 = {false, false, 0, 12, 0}; unsigned r = resets; check(drv->setMaxPacketSize(9018) == kIOReturnSuccess && resets > r, "MTU 9000"); traffic("with MTU 9000");
 		for (size_t n : {1982, 1983, 6078, 6079, 8948}) { sendOffloaded("long TCP frame", t4, n, 0); receive("long TCP frame", packet(t4, n, false, true), 3); }
+		unsigned t1 = told[0x800], t2 = told[0xa00];   // QEMU takes a returned buffer by its generation alone, the real device wants the index too
 		for (int i = 0; i < 600; i++) receive("once round the ring", packet(t4, 8948, false, true), 3);
+		check(told[0x800] - t1 >= 600 && told[0xa00] - t2 >= 600, "the device is told of returned buffers (%u and %u times)", told[0x800] - t1, told[0xa00] - t2);
 		check(drv->setMaxPacketSize(20000) != kIOReturnSuccess, "MTU 19982 is refused"); drv->setMaxPacketSize(1518); traffic("MTU 1500 again"); }
 	if (on("forwarding") && chip->offloads) { unsigned r = resets; forwards = 1; go(3000); check(resets > r, "large receive goes off when the system forwards"); traffic("while forwarding"); r = resets; forwards = 0; go(3000); check(resets > r, "and on again"); traffic("not forwarding"); }
 	if (on("restart")) { unsigned r = resets; drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); if (chip->keeps) check(resets > r, "told to restart: the chip is reset"); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
