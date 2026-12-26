@@ -66,6 +66,8 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
+# its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
+bash test/rtw88/run.sh
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"
