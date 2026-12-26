@@ -24,6 +24,7 @@ static const SInt32 kStartQuarterDB = -80;	// volume before macOS has set one: -
 static const UInt32 kGiveUp = 8;		// verbs without an answer in a row: a codec that is gone would hold up the wake for 10 s
 
 static const UInt32 kStuckMs = 10, kStuckMostMs = 1000;
+static const UInt32 kPollMs = 10, kRestMs = 1000, kRestMostMs = 16000;	// interrupts without end
 static const UInt32 kAgainMs = 1000;		// after 1, 2, 4, 8 and 16 s it is looked for again
 static const UInt32 kAgainTimes = 5;
 
@@ -236,11 +237,12 @@ bool AnathemaHDADevice::interruptFilter(OSObject *owner, IOFilterInterruptEventS
 	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
 	bool codecToo = false;
 
+	anaCame(&d->storm);
 	// a message is sent when the status goes from nothing to something, so leave nothing behind
 	for (int i = 0; i < 8; i++) {
 		UInt32 raw = d->r32(HDA_INTSTS), sts = raw & d->intctl;
 		if (raw == 0xFFFFFFFF || !(sts & (HDA_INTSTS_SIS | HDA_INTSTS_CIS)))	// all ones: it has no power
-			return codecToo;
+			return codecToo || (!d->asleep && !d->resting && d->storm.came - d->storm.seen >= ANA_STORM_IDLE);
 		for (int k = 0; k < ANA_HDA_ENGINES; k++)
 			if (d->engines[k] && (sts & (1u << d->engines[k]->index)))
 				d->engines[k]->streamInterrupt();
@@ -273,6 +275,7 @@ void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int
 	IOLockLock(d->cmdLock);
 	d->pollRing(nullptr);
 	IOLockUnlock(d->cmdLock);
+	bool spoke = d->unsolRead != d->unsolWrite;
 	while (d->unsolRead != d->unsolWrite) {
 		UInt32 at = d->unsolRead++ % 16;
 		int t = RIRB_UNSOL_TAG(d->unsol[at]);
@@ -289,6 +292,34 @@ void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int
 		d->jackDelay->setTimeoutMS(kJackSettleMs);
 	if (screens)
 		d->screenDelay->setTimeoutMS(kJackSettleMs);
+	if (!d->resting && anaStorm(&d->storm, spoke))
+		d->rest();
+}
+
+// Interrupts without end, 20000 a second kept 2.7 processors busy: its messages go off for a while that grows, and the
+// timer looks after the streams and the codec, so the sound goes on.
+void AnathemaHDADevice::rest()
+{
+	UInt64 now = anaNow();
+
+	if (!restMs)
+		LOG("interrupts without end, doing without them for now");
+	restMs = restMs && now - restUntil < 60000000000ULL ? IOMin(restMs * 2, kRestMostMs) : kRestMs;
+	restUntil = now + restMs * 1000000ULL;
+	resting = true;
+	w32(HDA_INTCTL, 0);	// first: with its messages off it would use the wired line
+	anaPCIMute(pci, true, &msiControl);
+	again->setTimeoutMS(kPollMs);
+}
+
+// the caller switches HDA_INTCTL on again, if it wants to
+void AnathemaHDADevice::endRest()
+{
+	if (!resting)
+		return;
+	anaPCIMute(pci, false, &msiControl);
+	resting = false;
+	anaStormFrom(&storm);
 }
 
 void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
@@ -311,8 +342,14 @@ void AnathemaHDADevice::againTimer(OSObject *owner, IOTimerEventSource *)
 {
 	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
 
-	if (!d->asleep) {
-		d->w32(HDA_INTCTL, d->intctl);	// after a stuck interrupt
+	if (!d->asleep && d->resting && anaNow() < d->restUntil) {
+		if (interruptFilter(d, d->irq))
+			interrupt(d, d->irq, 1);
+		if (!d->asleep)		// else it was lost just now, and the timer is set for that
+			d->again->setTimeoutMS(kPollMs);
+	} else if (!d->asleep) {
+		d->endRest();
+		d->w32(HDA_INTCTL, d->intctl);	// after a stuck interrupt too
 	} else if (d->lost) {
 		if (d->bringBack(1)) {
 			for (int i = 0; i < ANA_HDA_ENGINES; i++)	// what played goes on
@@ -348,12 +385,14 @@ void AnathemaHDADevice::tearDownInterrupt()
 		getWorkLoop()->removeEventSource(screenDelay);
 		OSSafeReleaseNULL(screenDelay);
 	}
+	endRest();	// now nothing can ask for another; the next driver finds its messages as we did
 }
 
 void AnathemaHDADevice::streamInterrupt(UInt32 index, bool on)
 {
 	intctl = on ? intctl | (1u << index) : intctl & ~(1u << index);
-	w32(HDA_INTCTL, intctl);
+	if (!resting)
+		w32(HDA_INTCTL, intctl);
 }
 
 bool AnathemaHDADevice::setUpInterrupt()
@@ -374,7 +413,8 @@ bool AnathemaHDADevice::setUpInterrupt()
 	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(screenDelay) != kIOReturnSuccess)
 		return false;
-	stuckPause = 0;
+	stuckPause = restMs = 0;
+	anaStormFrom(&storm);
 	irq->enable();
 	intctl = HDA_INTCTL_GIE | HDA_INTCTL_CIE;
 	w32(HDA_INTCTL, intctl);
@@ -1048,6 +1088,7 @@ bool AnathemaHDADevice::bringBack(int times)
 	lost = !ok;
 	if (ok) {
 		stuck = false;
+		endRest();
 		w32(HDA_INTCTL, intctl);
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
 		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
@@ -1071,6 +1112,7 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 		again->cancelTimeout();
 		lost = false;
 		w32(HDA_INTCTL, 0);
+		endRest();	// macOS keeps its configuration space over the sleep
 		w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_UNSOL);
 		w8(HDA_CORBCTL, 0);
 		w8(HDA_RIRBCTL, 0);

@@ -37,6 +37,37 @@ static void allFaults()
 	ok(out->getCurrentSampleFrame() < 65536, "a position outside the ring");
 	*(UInt32 *)(bad_regs + HDA_INTSTS) = 0; memset((void *)(dev->regs + out->sd(0)), 0, 0x20);
 
+	// messages without end that announce nothing: they go off, sound and jacks go on by the timer, and they come on again
+	for (int how = 0; how < 4; how++) {
+		static const char *names[] = { "storm", "storm, then sleep", "storm, then stop", "storm, then lost" };
+		who = names[how]; chip = good; newMachine(); badPCI->msi = true; badPCI->configWrite16(0x62, 0x81);
+		ok(dev->initHardware(badPCI), "no start"); out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart(); on = dev->intctl; said.clear();
+		auto message = [&] { if (AnathemaHDADevice::interruptFilter(dev, dev->irq)) AnathemaHDADevice::interrupt(dev, dev->irq, 1); };
+		auto sent = [&] { return badPCI->configRead16(0x62) & 1; };
+		for (int i = 0; i < 3000; i++) { message(); waited += 1000; }	// 1000 a second for three seconds: no storm
+		ok(sent() && !lines("without end"), "1000 a second are taken for a storm");
+		int came = 0; while (came < 20000 && sent()) { message(); waited += 50; came++; }
+		ok(!sent() && !dev->r32(HDA_INTCTL) && came < 9000, "still on after %d messages", came);
+		if (how == 1) { dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr); ok(sent() && !dev->resting, "asleep with its messages off"); dev = nullptr; continue; }
+		if (how == 2) { dev->stop(badPCI); ok(sent(), "the next driver finds its messages off"); gone("after stop"); continue; }
+		if (how == 3) {
+			IOAudioControl *vol = control(out, 1); answers = 0; for (int i = 0; i < 50; i++) turn(vol, vol->hi - i % 5);
+			answers = -1; for (int i = 0; i < 5 && dev->asleep; i++) again();
+			ok(!dev->asleep && sent() && dev->r32(HDA_INTCTL) == dev->intctl, "back, but without its interrupt"); dev = nullptr; continue;
+		}
+		UInt32 turnsBefore = out->wraps; *(UInt32 *)(bad_regs + HDA_INTSTS) = 1u << out->index; bad_regs[out->sd(HDA_SD_STS)] = HDA_SD_STS_BCIS;
+		again(); ok(out->wraps > turnsBefore, "no time stamps while its messages are off");
+		*(UInt32 *)(bad_regs + HDA_INTSTS) = 0; bad_regs[out->sd(HDA_SD_STS)] = 0; dev->stuck = false;
+		out->performAudioEngineStop(); out->performAudioEngineStart(); ok(!dev->r32(HDA_INTCTL), "a new sound switches them on again");
+		int first = 0, second = 0;
+		while (!sent() && first < 5000) { waited += 10000; again(); first++; }
+		ok(sent() && dev->r32(HDA_INTCTL) == on && first > 50 && first < 150, "on again after %d looks", first);
+		for (came = 0; came < 20000 && sent(); came++) { message(); waited += 50; }
+		while (!sent() && second < 5000) { waited += 10000; again(); second++; }
+		ok(second > first * 3 / 2, "the second rest is not longer: %d, %d", first, second);
+		ok(!dev->again->armed && lines("without end") == 1, "timer %d, %d lines", dev->again->armed, lines("without end"));
+	}
+
 	// it is lost while it plays, and comes back after a while
 	for (int how = 0; how < 2; how++) {
 		who = how ? "lost for good" : "lost in use"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start");
