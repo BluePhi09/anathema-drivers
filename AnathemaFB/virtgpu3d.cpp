@@ -407,10 +407,10 @@ static void heldFree(VGPU *g, VGPU::VHeld *h)
 // nothing for 2 s (each such question costs the caller as much)
 static void askForHeld(VGPU *g)
 {
-	uint64_t pause;
-	nanoseconds_to_absolutetime(2000000000ull, &pause);
 	for (;;) {
 		IOLockLock(g->lock);
+		uint64_t pause;
+		nanoseconds_to_absolutetime(g->heldPause * 1000000000ull, &pause);
 		if (g->held) vgReap(g);              // any answer ends "stuck"
 		const bool ask = !g->stuck && (!g->heldAsked || mach_absolute_time() - g->heldAsked > pause);
 		VGPU::VHeld *h = ask ? g->held : nullptr;
@@ -420,6 +420,7 @@ static void askForHeld(VGPU *g)
 		const uint32_t res = h->res;
 		const bool gone = hostLetGo(g, res);
 		IOLockLock(g->lock);
+		g->heldPause = askAgainIn(g->heldPause, gone);
 		if (gone) heldFree(g, h);
 		else { askLast(&g->held, h); g->heldAsked = mach_absolute_time(); }
 		IOLockUnlock(g->lock);

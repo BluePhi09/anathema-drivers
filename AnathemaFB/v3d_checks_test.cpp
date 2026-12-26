@@ -39,6 +39,10 @@ int main()
 	CHECK(placeFor(t, 3, 1) == 0);
 	t[0].surface = t[2].surface = &t;
 	CHECK(placeFor(t, 3, 1) == 3);
+	// an hour with a resource the device never answers for: under a minute of it waiting
+	uint32_t waited = 0, pause = 0;
+	for (uint32_t now = 0; now < 3600; now += 2 + pause) { waited += 2; pause = askAgainIn(pause, false); }
+	CHECK(waited < 60 && askAgainIn(pause, true) == 2 && askAgainIn(1024, false) == 1024);
 	// closed by its program and by the device's end at the same time: both return after the work is done, which is done once
 	std::mutex m;
 	std::condition_variable cv;

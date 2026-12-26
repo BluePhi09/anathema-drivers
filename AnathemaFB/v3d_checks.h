@@ -58,3 +58,10 @@ template <class W, class C, class K> static inline void closeOnce(VCloseGate *ga
 	gate->closed = true;
 	wake();
 }
+
+// Seconds until the device is asked again about a resource it did not answer for. Each question without an answer holds whoever asks,
+// the display's frames among them, for 2 s: the pause doubles up to about 17 minutes; any answer starts it over (answered).
+static inline uint32_t askAgainIn(uint32_t pause, bool answered)
+{
+	return answered || !pause ? 2 : pause < 1024 ? pause * 2 : 1024;
+}

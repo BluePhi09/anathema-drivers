@@ -120,6 +120,7 @@ struct VGPU {
 	struct VHeld { IOMemoryDescriptor *md; uint64_t len; uint32_t res; VGuestAccount *account; VHeld *next; bool import; } *held;
 	IOLock *importLock;              // one program's memory is wired and looked at at a time (no other lock is held then)
 	uint64_t heldAsked;              // when it last left that question unanswered
+	uint32_t heldPause;              // seconds from then to the next question (askAgainIn)
 	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
 	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
 	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
