@@ -142,6 +142,18 @@ bge_writembx(struct bge_softc *sc, int off, int val)
 }
 
 /*
+ * At the start of whatever may wait for the chip: how long it may in all, and whether the card is there. The register is the
+ * mirror of a configuration word with the chip's revision in it, never all ones.
+ */
+bool
+bge_begin(struct bge_softc *sc, uint32_t milliseconds)
+{
+	sc->sc_card.alive = (volatile uint32_t *)(sc->bge_bhandle +
+	    BGE_PCI_MISC_CTL);
+	return (anaBegin(&sc->sc_card, milliseconds));
+}
+
+/*
  * Read a byte of data stored in the EEPROM at address 'addr.' The
  * BCM570x supports both the traditional bitbang interface and an
  * auto access interface for reading the EEPROM. We use the auto
@@ -168,14 +180,14 @@ bge_eeprom_getbyte(struct bge_softc *sc, int addr, u_int8_t *dest)
 	CSR_WRITE_4(sc, BGE_EE_ADDR, BGE_EE_READCMD | addr);
 
 	/* Wait for completion */
-	for(i = 0; i < BGE_TIMEOUT * 10; i++) {
+	for(i = 0; i < BGE_TIMEOUT * 10 && BGE_WAITS(sc); i++) {
 		DELAY(10);
 		if (CSR_READ_4(sc, BGE_EE_ADDR) & BGE_EEADDR_DONE)
 			break;
 	}
 
-	if (i == BGE_TIMEOUT * 10) {
-		printf("%s: eeprom read timed out\n", sc->bge_dev.dv_xname);
+	if (!(CSR_READ_4(sc, BGE_EE_ADDR) & BGE_EEADDR_DONE) || !BGE_WAITS(sc)) {
+		BGE_SAY(sc, "eeprom read timed out");
 		return (1);
 	}
 
@@ -233,10 +245,12 @@ bge_miibus_readreg(struct bge_softc *sc, int phy, int reg)
 	}
 
 	if (i == 200) {
-		printf("%s: PHY read timed out\n", sc->bge_dev.dv_xname);
+		if (sc->sc_waitfails++ == 0)
+			BGE_SAY(sc, "PHY read timed out");
 		val = 0;
 		goto done;
 	}
+	sc->sc_waitfails = 0;
 
 	val = CSR_READ_4(sc, BGE_MI_COMM);
 
@@ -286,7 +300,8 @@ bge_miibus_writereg(struct bge_softc *sc, int phy, int reg, int val)
 	}
 
 	if (i == 200) {
-		printf("%s: PHY read timed out\n", sc->bge_dev.dv_xname);
+		if (sc->sc_waitfails++ == 0)
+			BGE_SAY(sc, "PHY write timed out");
 	}
 }
 
@@ -654,8 +669,7 @@ bge_blockinit(struct bge_softc *sc)
 	}
 
 	if (i == 2000) {
-		printf("%s: buffer manager failed to start\n",
-		    sc->bge_dev.dv_xname);
+		BGE_SAY(sc, "buffer manager failed to start");
 		return (ENXIO);
 	}
 
@@ -671,8 +685,7 @@ bge_blockinit(struct bge_softc *sc)
 	}
 
 	if (i == 2000) {
-		printf("%s: flow-through queue init failed\n",
-		    sc->bge_dev.dv_xname);
+		BGE_SAY(sc, "flow-through queue init failed");
 		return (ENXIO);
 	}
 
@@ -827,8 +840,7 @@ bge_blockinit(struct bge_softc *sc)
 	}
 
 	if (i == 2000) {
-		printf("%s: host coalescing engine failed to idle\n",
-		    sc->bge_dev.dv_xname);
+		BGE_SAY(sc, "host coalescing engine failed to idle");
 		return (ENXIO);
 	}
 
@@ -845,7 +857,14 @@ bge_blockinit(struct bge_softc *sc)
 	CSR_WRITE_4(sc, BGE_HCC_STATUSBLK_ADDR_HI, taddr.bge_addr_hi);
 	CSR_WRITE_4(sc, BGE_HCC_STATUSBLK_ADDR_LO, taddr.bge_addr_lo);
 
-	/* Reset, and both rings' and the status block's addresses are ours: the DMA engines below may start. */
+	/* Reset, and both rings' and the status block's addresses are ours: the DMA engines below may start.
+	 * A card that takes no writes still has other addresses: it must not transfer. */
+	if (CSR_READ_4(sc, BGE_HCC_STATUSBLK_ADDR_HI) != taddr.bge_addr_hi ||
+	    CSR_READ_4(sc, BGE_HCC_STATUSBLK_ADDR_LO) != taddr.bge_addr_lo ||
+	    CSR_READ_4(sc, BGE_RX_STD_RCB_HADDR_HI) != rcb->bge_hostaddr.bge_addr_hi ||
+	    CSR_READ_4(sc, BGE_RX_STD_RCB_HADDR_LO) != rcb->bge_hostaddr.bge_addr_lo ||
+	    !anaInTime(&sc->sc_card))
+		return (ETIMEDOUT);
 	if (sc->sc_busmaster)
 		sc->sc_busmaster(sc->sc_ctx, 1);
 
@@ -972,7 +991,7 @@ bge_blockinit(struct bge_softc *sc)
 	return (0);
 }
 
-static void
+static int
 bge_reset(struct bge_softc *sc)
 {
 	struct pci_attach_args *pa = &sc->bge_pa;
@@ -980,6 +999,10 @@ bge_reset(struct bge_softc *sc)
 	u_int32_t reset, mac_mode, mac_mode_mask, val;
 	void (*write_op)(struct bge_softc *, int, int);
 	int i;
+
+	/* what is read below goes back into configuration space: never the all ones of a card that is gone */
+	if (!BGE_WAITS(sc) || !anaAnswers(&sc->sc_card))
+		return (-1);
 
 	mac_mode_mask = BGE_MACMODE_HALF_DUPLEX | BGE_MACMODE_PORTMODE;
 	mac_mode = CSR_READ_4(sc, BGE_MAC_MODE) & mac_mode_mask;
@@ -991,19 +1014,20 @@ bge_reset(struct bge_softc *sc)
 
 	if (!(sc->bge_flags & BGE_NO_EEPROM)) {
 		CSR_WRITE_4(sc, BGE_NVRAM_SWARB, BGE_NVRAMSWARB_SET1);
-		for (i = 0; i < 8000; i++) {
+		for (i = 0; i < 8000 && BGE_WAITS(sc); i++) {
 			if (CSR_READ_4(sc, BGE_NVRAM_SWARB) &
 			    BGE_NVRAMSWARB_GNT1)
 				break;
 			DELAY(20);
 		}
-		if (i == 8000)
-			printf("%s: nvram lock timed out\n",
-			    sc->bge_dev.dv_xname);
+		if (i == 8000 || !BGE_WAITS(sc))
+			BGE_SAY(sc, "nvram lock timed out");
 	}
 
 	cachesize = pci_conf_read(pa->pa_pc, pa->pa_tag, BGE_PCI_CACHESZ);
 	command = pci_conf_read(pa->pa_pc, pa->pa_tag, BGE_PCI_CMD);
+	if (command == 0xffffffff)
+		return (-1);
 
 	pci_conf_write(pa->pa_pc, pa->pa_tag, BGE_PCI_MISC_CTL,
 	    BGE_PCIMISCCTL_INDIRECT_ACCESS | BGE_PCIMISCCTL_MASK_PCI_INTR |
@@ -1030,6 +1054,8 @@ bge_reset(struct bge_softc *sc)
 		DELAY(100 * 1000);
 	else
 		DELAY(1000);
+	if (!anaAnswers(&sc->sc_card))
+		return (-1);
 
 	if (sc->bge_flags & BGE_PCIE) {
 		devctl = pci_conf_read(pa->pa_pc, pa->pa_tag, sc->bge_expcap +
@@ -1059,19 +1085,20 @@ bge_reset(struct bge_softc *sc)
 	CSR_WRITE_4(sc, BGE_MAC_MODE, val);
 	DELAY(40);
 
-	for (i = 0; i < BGE_TIMEOUT * 10; i++) {
+	/* a chip without firmware never answers and works all the same: one second, as in Linux, not ten */
+	for (i = 0; i < BGE_TIMEOUT && BGE_WAITS(sc); i++) {
 		val = bge_readmem_ind(sc, BGE_SOFTWARE_GENCOMM);
 		if (val == ~BGE_MAGIC_NUMBER)
 			break;
 		DELAY(10);
 	}
 
-	if ((i >= BGE_TIMEOUT * 10) &&
+	if ((val != ~BGE_MAGIC_NUMBER) &&
 	    (!(sc->bge_flags & BGE_NO_EEPROM)))
-		printf("%s: firmware handshake timed out\n",
-		   sc->bge_dev.dv_xname);
+		BGE_SAY(sc, "firmware handshake timed out");
 	if (sc->bge_chipid == BGE_CHIPID_BCM57765_A0)
 		DELAY(10 * 1000);       /* XXX */
+	return (BGE_WAITS(sc) ? 0 : -1);
 }
 
 /*
@@ -1093,11 +1120,16 @@ bge_attach_chip(struct bge_softc *sc)
 	 * We do not have memory-mapped registers in this state,
 	 * so force device into D0 state before starting initialization.
 	 */
+	bge_begin(sc, 3000);	/* false in D3, where the registers are off */
 	pm_ctl = pci_conf_read(pa->pa_pc, pa->pa_tag, BGE_PCI_PWRMGMT_CMD);
 	pm_ctl &= ~(PCI_PWR_D0|PCI_PWR_D1|PCI_PWR_D2|PCI_PWR_D3);
 	pm_ctl |= (1 << 8) | PCI_PWR_D0 ; /* D0 state */
 	pci_conf_write(pa->pa_pc, pa->pa_tag, BGE_PCI_PWRMGMT_CMD, pm_ctl);
-	DELAY(1000);	/* 27 usec is allegedly sufficient */
+	IOSleep(1);	/* 27 usec is allegedly sufficient */
+	if (!bge_begin(sc, 3000)) {
+		BGE_SAY(sc, "the card does not answer");
+		return (ENXIO);
+	}
 
 	/*
 	 * Save ASIC rev.
@@ -1112,8 +1144,7 @@ bge_attach_chip(struct bge_softc *sc)
 
 	if (BGE_ASICREV(sc->bge_chipid) != BGE_ASICREV_BCM57765 &&
 	    BGE_ASICREV(sc->bge_chipid) != BGE_ASICREV_BCM57766) {
-		printf("%s: chip id 0x%x is not a BCM57765/57766\n",
-		    sc->bge_dev.dv_xname, sc->bge_chipid);
+		BGE_SAY(sc, "chip id 0x%x is not a BCM57765/57766", sc->bge_chipid);
 		return (ENXIO);
 	}
 
@@ -1140,7 +1171,10 @@ bge_attach_chip(struct bge_softc *sc)
 
 	/* Try to reset the chip. */
 	bge_sig_pre_reset(sc, BGE_RESET_SHUTDOWN);
-	bge_reset(sc);
+	if (bge_reset(sc)) {
+		BGE_SAY(sc, "the reset does not end");
+		return (ENXIO);
+	}
 
 	bge_sig_legacy(sc, BGE_RESET_SHUTDOWN);
 	bge_sig_post_reset(sc, BGE_RESET_SHUTDOWN);
@@ -1168,8 +1202,7 @@ bge_attach_chip(struct bge_softc *sc)
 	}
 
 	if (!gotenaddr) {
-		printf("%s: failed to read station address\n",
-		    sc->bge_dev.dv_xname);
+		BGE_SAY(sc, "failed to read station address");
 		return (ENXIO);
 	}
 
@@ -1188,8 +1221,7 @@ bge_attach_chip(struct bge_softc *sc)
 	else if (!(sc->bge_flags & BGE_NO_EEPROM)) {
 		if (bge_read_eeprom(sc, (char *)&hwcfg, BGE_EE_HWCFG_OFFSET,
 		    sizeof(hwcfg))) {
-			printf("%s: failed to read media type\n",
-			    sc->bge_dev.dv_xname);
+			BGE_SAY(sc, "failed to read media type");
 			return (ENXIO);
 		}
 		hwcfg = ntohl(hwcfg);
@@ -1205,7 +1237,7 @@ bge_attach_chip(struct bge_softc *sc)
 	sc->bge_tx_saved_considx = BGE_TXCONS_UNSET;
 	brgphy_attach(sc);
 
-	return (0);
+	return (BGE_WAITS(sc) ? 0 : ENXIO);
 }
 
 /*
@@ -1377,6 +1409,9 @@ bge_stats_update_regs(struct bge_softc *sc)
 {
 	uint32_t collisions, discards, inerrors;
 
+	if (!anaAnswers(&sc->sc_card))	/* all ones are no numbers */
+		return;
+
 	collisions = CSR_READ_4(sc, BGE_MAC_STATS +
 	    offsetof(struct bge_mac_stats_regs, etherStatsCollisions));
 
@@ -1399,6 +1434,7 @@ bge_stats_update_regs(struct bge_softc *sc)
 void
 bge_tick(struct bge_softc *sc)
 {
+	bge_begin(sc, 200);
 	bge_stats_update_regs(sc);
 
 	if (!BGE_STS_BIT(sc, BGE_STS_LINK))
@@ -1470,23 +1506,29 @@ bge_tx_space(struct bge_softc *sc, int txinc)
 	return (sc->bge_txcnt + txinc + 1 + 16 < BGE_TX_RING_CNT);
 }
 
-void
+/* 0: it runs; else it is off, without the right to transfer */
+int
 bge_init(struct bge_softc *sc)
 {
 	u_int16_t m[3];
 	u_int32_t mode;
 
 	bge_stop(sc, 0);
+	sc->sc_waitfails = 0;
+	if (!bge_begin(sc, 1700))
+		return (-1);
 	bge_sig_pre_reset(sc, BGE_RESET_START);
-	bge_reset(sc);
+	if (bge_reset(sc))
+		return (-1);
 	bge_sig_legacy(sc, BGE_RESET_START);
 	bge_sig_post_reset(sc, BGE_RESET_START);
 
 	bge_chipinit(sc);
 
 	if (bge_blockinit(sc)) {
-		printf("%s: initialization failure\n", sc->bge_dev.dv_xname);
-		return;
+		if (sc->sc_busmaster)
+			sc->sc_busmaster(sc->sc_ctx, 0);
+		return (-1);
 	}
 
 	/* Specify MTU. */
@@ -1555,7 +1597,55 @@ bge_init(struct bge_softc *sc)
 
 	bge_ifmedia_upd(sc);
 
+	if (!BGE_WAITS(sc)) {
+		bge_stop(sc, 0);
+		return (-1);
+	}
 	sc->sc_running = 1;
+	return (0);
+}
+
+/*
+ * The running chip stands still: set it up again, at once the first time. If that did not help for a minute it stays off,
+ * and bge_recover tries again after growing pauses.
+ */
+void
+bge_fault(struct bge_softc *sc)
+{
+	if (anaFailed(&sc->sc_card))
+		bge_init(sc);
+	else
+		bge_stop(sc, 0);
+}
+
+/*
+ * Once a second while the interface is up. 0: nothing new; -1: the card is lost, said for the first time; 1: a minute without
+ * trouble; 2: set up again.
+ */
+int
+bge_recover(struct bge_softc *sc)
+{
+	int first;
+
+	if (sc->sc_running) {
+		/* and one whose registers stand still ends no PHY access any more */
+		if (bge_begin(sc, 200) && sc->sc_waitfails < BGE_DEAD_WAITS) {
+			anaFine(&sc->sc_card);
+			if (sc->sc_goneSaid && !sc->sc_card.pause) {
+				sc->sc_goneSaid = 0;
+				return (1);
+			}
+			return (0);
+		}
+		bge_stop(sc, 0);
+	} else if (!anaAgain(&sc->sc_card))
+		return (0);
+	else if (bge_init(sc) == 0)
+		return (2);
+	anaFailed(&sc->sc_card);
+	first = !sc->sc_goneSaid;
+	sc->sc_goneSaid = 1;
+	return (first ? -1 : 0);
 }
 
 /*
@@ -1578,7 +1668,7 @@ bge_stop_block(struct bge_softc *sc, bus_size_t reg, u_int32_t bit)
 
 	BGE_CLRBIT(sc, reg, bit);
 
-	for (i = 0; i < BGE_TIMEOUT; i++) {
+	for (i = 0; i < 1000 && BGE_WAITS(sc); i++) {	/* 100 ms, as in Linux */
 		if ((CSR_READ_4(sc, reg) & bit) == 0)
 			return;
 		delay(100);
@@ -1594,7 +1684,11 @@ bge_stop(struct bge_softc *sc, int softonly)
 {
 	sc->sc_running = 0;
 
-	if (!softonly) {
+	/* a card that is gone has no registers to write */
+	if (!bge_begin(sc, 200) && !softonly) {
+		if (sc->sc_busmaster)
+			sc->sc_busmaster(sc->sc_ctx, 0);
+	} else if (!softonly) {
 		bge_sig_pre_reset(sc, BGE_RESET_SHUTDOWN);
 
 		/*
@@ -1627,6 +1721,7 @@ bge_stop(struct bge_softc *sc, int softonly)
 		CSR_WRITE_4(sc, BGE_FTQ_RESET, 0xFFFFFFFF);
 		CSR_WRITE_4(sc, BGE_FTQ_RESET, 0);
 
+		bge_begin(sc, 600);	/* also when a block did not stop: the reset ends its transfers */
 		bge_reset(sc);
 		if (sc->sc_busmaster)
 			sc->sc_busmaster(sc->sc_ctx, 0);

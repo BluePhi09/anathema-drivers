@@ -19,7 +19,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "../shared/pci_quiet.h"
+#include "../shared/pci_back.h"
 #include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -93,6 +93,7 @@ public:
 private:
     struct bge_softc sc;
     IOPCIDevice *pci;
+    AnaPCIBack back;
     IOMemoryMap *map;
 
     IOWorkLoop *workLoop;
@@ -230,7 +231,7 @@ bool AnathemaBGE::interruptFilter(IOFilterInterruptEventSource *) {
 }
 
 void AnathemaBGE::interrupt(IOInterruptEventSource *, int) {
-    if (!enabled) return;
+    if (!enabled || !bge_begin(&sc, 200)) return;
     queued = queuedBytes = 0;
     bge_intr(&sc);
     if (queued) netif->flushInputQueue();
@@ -249,6 +250,17 @@ bool AnathemaBGE::paused() {
 
 void AnathemaBGE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, sc.sc_running)) LOG("the card lost its power, its settings are back");
+    if (int r = bge_recover(&sc)) {
+        if (r < 0) LOG("the card %s, trying again now and then", anaAnswers(&sc.sc_card) ? "cannot be set up" : "no longer answers");
+        else if (r == 1) LOG("the card works again");
+        txDone();
+    }
+    if (!sc.sc_running) {     /* nothing to serve, no register to ask */
+        updateLink();
+        src->setTimeoutMS(1000);
+        return;
+    }
     uint32_t coll = sc.sc_collisions;
     bge_tick(&sc);
     if (stats) stats->collisions += sc.sc_collisions - coll;
@@ -257,10 +269,10 @@ void AnathemaBGE::tick(IOTimerEventSource *src) {
     interrupt(NULL, 0);
     /* in place of OpenBSD's if_timer; a transmitter that pause frames hold back is no reason for a reset */
     if (txWatch.stalled(sc.bge_txcnt != 0, sc.bge_tx_saved_considx, !linkUp || paused())) {
-        LOG("watchdog: nothing sent for %d s, tail %u head %u, %d frames: chip reset", ANA_TX_TIMEOUT, sc.bge_tx_prodidx,
+        if (!sc.sc_card.pause) LOG("watchdog: nothing sent for %d s, tail %u head %u, %d frames: chip reset", ANA_TX_TIMEOUT, sc.bge_tx_prodidx,
             sc.bge_tx_saved_considx, sc.bge_txcnt);
         if (stats) stats->outputErrors++;
-        bge_init(&sc);
+        bge_fault(&sc);
     }
     updateLink();
     src->setTimeoutMS(1000);
@@ -391,6 +403,7 @@ bool AnathemaBGE::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -525,6 +538,7 @@ IOReturn AnathemaBGE::setPowerState(unsigned long state, IOService *) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
     asleep = state == 0;
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     return IOPMAckImplied;
 }
 
@@ -535,7 +549,7 @@ IOReturn AnathemaBGE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaBGE::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(sc.sc_enaddr, addr->bytes, ETHER_ADDR_LEN);
-    if (enabled) bge_init(&sc);   /* bge_init loads BGE_MAC_ADDR1 */
+    if (sc.sc_running) bge_init(&sc);   /* bge_init loads BGE_MAC_ADDR1; if it fails, tick() tries again */
     return kIOReturnSuccess;
 }
 
@@ -575,7 +589,7 @@ IOReturn AnathemaBGE::selectMedium(const IONetworkMedium *medium) {
         sc.mii_media_sel_fdx = medium == medium1000 || medium == medium100f || medium == medium10f;
     }
     setSelectedMedium(medium);
-    if (enabled) {
+    if (sc.sc_running && bge_begin(&sc, 1000)) {
         bge_ifmedia_upd(&sc);
         updateLink();
     }

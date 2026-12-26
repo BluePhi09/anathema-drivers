@@ -42,8 +42,6 @@ struct pci_attach_args {
     int pa_function;
 };
 
-#define DELAY(us)       IODelay(us)
-#define delay(us)       IODelay(us)
 #define printf          IOLog
 #define swap32(x)       OSSwapInt32(x)
 #ifndef htons
