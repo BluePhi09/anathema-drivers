@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* AnathemaBTFirmware: gives Intel's, Realtek's and MediaTek's USB Bluetooth controllers their firmware, then gets out of the way.
+/* AnathemaBTFirmware: gives Intel's, Realtek's, MediaTek's and Qualcomm's USB Bluetooth controllers their firmware, then gets out of the way.
  *
  * It takes the whole device (IOUSBHostDevice) before any other driver, asks the chip what it is (btfw.h) and
  *  - lets go at once when the chip runs already or there is nothing we could give it: start() returns false and the next
@@ -30,7 +30,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 
 #define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
 
-enum { kBuf = 1024, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda, kVendorMediaTek = 0x0e8d };
+enum { kBuf = 1024, kIo = 4096, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda, kVendorMediaTek = 0x0e8d };
 
 /* on the device object: it lives exactly as long as the chip keeps what we gave it */
 static const char kReady[] = "AnathemaBTReady";
@@ -54,7 +54,7 @@ struct Past {
 };
 static Past gPast[16];
 static IOLock *gPastLock;
-enum { kPastMs = 60000, kTries = 3 };
+enum { kPastMs = 60000, kTries = 3, kLeaveMs = 3000 };
 
 static Past past(uint32_t location, uint32_t ids)
 {
@@ -199,7 +199,7 @@ int AnathemaBTFirmware::opOut(void *c, const uint8_t *d, uint32_t n, uint32_t ms
 {
 	auto *me = (AnathemaBTFirmware *)c;
 	uint32_t done = 0;
-	if (n > kBuf || me->gone || !me->outPipe)
+	if (n > kIo || me->gone || !me->outPipe)
 		return -1;
 	memcpy(me->ioBuf->getBytesNoCopy(), d, n);
 	IOReturn r = me->outPipe->io(me->ioBuf, n, done, ms);
@@ -232,9 +232,9 @@ int AnathemaBTFirmware::opSetup(void *c, uint8_t type, uint8_t request, uint16_t
 	uint32_t done = 0;
 	if (n > kBuf || me->gone)
 		return -1;
-	if (!(type & 0x80))
+	if (n && !(type & 0x80))
 		memcpy(me->ioBuf->getBytesNoCopy(), buf, n);
-	IOReturn r = me->dev->deviceRequest(me, q, me->ioBuf, done, ms);
+	IOReturn r = me->dev->deviceRequest(me, q, n ? me->ioBuf : (IOMemoryDescriptor *)nullptr, done, ms);
 	if (r != kIOReturnSuccess && !me->gone)
 		LOG("request %02x %02x %04x %04x: %x", type, request, value, index, r);
 	if (r != kIOReturnSuccess || done > n)
@@ -301,7 +301,7 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 		return nullptr;
 	}
 	if (d->getProperty(kReady))
-		return nullptr;         /* MediaTek, loaded by us: the next driver's */
+		return nullptr;         /* we are through with it: the next driver's */
 	return anxOff("btfirmware") ? nullptr : this;
 }
 
@@ -312,7 +312,7 @@ bool AnathemaBTFirmware::take(IOUSBHostDevice *d)
 	const StandardUSB::EndpointDescriptor *ep;
 	OSIterator *it = nullptr;
 	evtBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBuf, PAGE_SIZE);
-	ioBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBuf, PAGE_SIZE);
+	ioBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kIo, PAGE_SIZE);
 	if (!evtBuf || !ioBuf)
 		return false;
 	d->retain();
@@ -432,13 +432,15 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		location = n->unsigned32BitValue();
 	enum btfw_state st = BTFW_FAILED;
 	if (take(d)) {
-		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : getProperty("AnathemaMediaTek") || vendor == kVendorMediaTek ? BTFW_MEDIATEK : BTFW_REALTEK, product);
+		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : getProperty("AnathemaQualcomm") ? BTFW_QUALCOMM :
+		    getProperty("AnathemaMediaTek") || vendor == kVendorMediaTek ? BTFW_MEDIATEK : BTFW_REALTEK, product);
+		core.release = OSSwapLittleToHostInt16(dd->bcdDevice);
 		st = btfw_identify(&core);
 		quiet();
 	}
 	Past p = past(location, ids);
 	const char *why = nullptr;
-	bool bootloader = core.maker == BTFW_MEDIATEK || (core.maker == BTFW_INTEL && !core.reset_first);       /* no Bluetooth at all without its firmware */
+	bool bootloader = core.maker == BTFW_MEDIATEK || core.maker == BTFW_QUALCOMM || (core.maker == BTFW_INTEL && !core.reset_first);       /* no Bluetooth at all without its firmware */
 	switch (st) {
 	case BTFW_RUNNING:
 		why = p.loads ? "runs with its new firmware" : "needs nothing from us";
@@ -519,11 +521,13 @@ void AnathemaBTFirmware::work()
 	enum btfw_state st = btfw_identify(&core);
 	int r = st == BTFW_NEEDS ? btfw_load(&core) : -1;
 	quiet();
-	if (gone)
+	bool leaves = !r && core.maker == BTFW_QUALCOMM;        /* the bus by itself, now or in a moment */
+	if (gone && !leaves)
 		return;                 /* unplugged, or asleep: whoever comes next starts from the beginning */
-	if (!r && core.maker == BTFW_MEDIATEK) {
-		/* a reset might switch it off again, and its own driver elsewhere sends none: hand it over as it is */
-		LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
+	if (r == BTFW_NOT_NEEDED || (!r && core.maker == BTFW_MEDIATEK)) {
+		/* MediaTek: a reset might switch it off again, and its own driver elsewhere sends none: hand it over as it is */
+		if (!r)
+			LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
 		remember({ location, ids, 0, 0, 0 });
 		dev->setProperty(kReady, kOSBooleanTrue);
 		giveBack();
@@ -540,6 +544,18 @@ void AnathemaBTFirmware::work()
 	}
 	p.at = nowMs();
 	remember(p);
+	if (leaves) {
+		uint64_t end;
+		clock_interval_to_deadline(kLeaveMs, kMillisecondScale, &end);
+		IOLockLock(lock);
+		while (!gone && IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT) != THREAD_TIMED_OUT)
+			;
+		off = gone;
+		IOLockUnlock(lock);
+		if (off)
+			return;
+		LOG("%04x:%04x did not leave by itself", ids >> 16, ids & 0xffff);
+	}
 	/* while the device is open: closed first, it answers "not ready" (26C62). The reset ends the device object, and with
 	 * it us; didTerminate() closes */
 	IOReturn e = dev->reset();

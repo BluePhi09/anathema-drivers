@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* btfw: what both makers share: commands, events, names. */
+/* btfw: what all makers share: commands, events, names. */
 #include "btfw.h"
 #include <stdarg.h>
 #ifdef KERNEL
@@ -35,17 +35,19 @@ enum btfw_state btfw_identify(struct btfw *b)
 	/* one lost or spoiled answer must not leave the chip off until somebody plugs it in again */
 	for (int i = 0;; i++) {
 		b->nfiles = 0;
-		st = b->maker == BTFW_INTEL ? btfw_intel_identify(b) : b->maker == BTFW_REALTEK ? btfw_rtl_identify(b) : btfw_mtk_identify(b);
+		st = b->maker == BTFW_INTEL ? btfw_intel_identify(b) : b->maker == BTFW_REALTEK ? btfw_rtl_identify(b) :
+		    b->maker == BTFW_MEDIATEK ? btfw_mtk_identify(b) : btfw_qca_identify(b);
 		if (st != BTFW_FAILED || i == 2)
 			return st;
-		while (b->maker != BTFW_MEDIATEK && btfw_event(b, 1000) > 0)
+		while ((b->maker == BTFW_INTEL || b->maker == BTFW_REALTEK) && btfw_event(b, 1000) > 0)
 			;               /* a late answer is not the next command's */
 	}
 }
 
 int btfw_load(struct btfw *b)
 {
-	return b->maker == BTFW_INTEL ? btfw_intel_load(b) : b->maker == BTFW_REALTEK ? btfw_rtl_load(b) : btfw_mtk_load(b);
+	return b->maker == BTFW_INTEL ? btfw_intel_load(b) : b->maker == BTFW_REALTEK ? btfw_rtl_load(b) :
+	    b->maker == BTFW_MEDIATEK ? btfw_mtk_load(b) : btfw_qca_load(b);
 }
 
 int btfw_event(struct btfw *b, uint32_t ms)
