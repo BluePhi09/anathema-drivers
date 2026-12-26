@@ -91,6 +91,21 @@ amdgpio_intr_conf(uint32_t reg, uint32_t flags)
 }
 
 /*
+ * Signal end of interrupt. The controller sends no other interrupt, of any
+ * pin, before it has seen one; one too many only makes it look at its pins
+ * again.
+ */
+static inline void
+amdgpio_eoi(const struct amdgpio_regs *r)
+{
+	uint32_t reg = amdgpio_read(r, AMDGPIO_IRQ_MASTER);
+
+	if (reg != 0xffffffff)		/* no answer */
+		amdgpio_write(r, AMDGPIO_IRQ_MASTER,
+		    reg | AMDGPIO_IRQ_MASTER_EOI);
+}
+
+/*
  * amdgpio_intr: one status bit for every four pins; pin_intr is called for
  * each pin of a group that has its bit, then the end of interrupt is
  * signalled. Returns whether pin_intr took any.
@@ -100,7 +115,6 @@ amdgpio_intr(const struct amdgpio_regs *r, int npins,
     int (*pin_intr)(void *, int), void *arg)
 {
 	uint64_t status;
-	uint32_t reg;
 	int rc = 0, pin = 0;
 	int i, j;
 
@@ -120,10 +134,7 @@ amdgpio_intr(const struct amdgpio_regs *r, int npins,
 		}
 	}
 
-	/* Signal end of interrupt */
-	reg = amdgpio_read(r, AMDGPIO_IRQ_MASTER);
-	reg |= AMDGPIO_IRQ_MASTER_EOI;
-	amdgpio_write(r, AMDGPIO_IRQ_MASTER, reg);
+	amdgpio_eoi(r);
 
 	return rc;
 }

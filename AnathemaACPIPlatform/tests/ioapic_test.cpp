@@ -343,6 +343,7 @@ static void fresh() {
     if (!pic) {
         pic = new PIC();
         pic->sc_npins = kAnIOAPICMaxGSI; pic->sc_lock = IOSimpleLockAlloc();
+        pic->sc_regs = {PIC::read4_cb, PIC::write4_cb, pic};
         pic->vectors = (IOInterruptVector *)calloc(kAnIOAPICMaxGSI, sizeof(IOInterruptVector));
     }
     pic->sc_lock->held = false;

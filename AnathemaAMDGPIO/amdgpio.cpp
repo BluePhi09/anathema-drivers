@@ -341,6 +341,8 @@ AnathemaAMDGPIO::amdgpio_restore()
 		write4(pin * 4, reg);
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
+	if (sc_established)
+		amdgpio_eoi(&sc_regs);	/* one may have been due at the save */
 }
 
 IOReturn
@@ -444,6 +446,10 @@ struct AnInterruptSources : IOService {
  * CPU sees the mark: it then masks the pin, and nobody unmasks it any more.
  * An edge that came meanwhile has been taken from the pin and is not repeated:
  * the interrupt routine is sent for once more, and finds it in the notes.
+ *
+ * The end of interrupt is written here too. It is the interrupt routine's, but
+ * if that one got lost the routine never runs again, for no pin, and a client
+ * that enables its pin once more is the only one left to say it.
  */
 IOReturn
 AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
@@ -452,7 +458,8 @@ AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
 	IOInterruptVector *vector = &vectors[pin];
 
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
-	if (vector->interruptDisabledSoft) {
+	bool was = vector->interruptDisabledSoft;
+	if (was) {
 		vector->interruptDisabledSoft = 0;
 		if (vector->interruptDisabledHard) {
 			vector->interruptDisabledHard = 0;
@@ -461,6 +468,8 @@ AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
 		}
 	}
 	bool again = sc_missed[pin];
+	if (was)
+		amdgpio_eoi(&sc_regs);
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	if (again)
 		getProvider()->causeInterrupt(0);

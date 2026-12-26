@@ -112,6 +112,21 @@ int main() {
     registers[9] = 0x1900 | AMDGPIO_CONF_INT_STS; registers[AMDGPIO_IRQ_STS / 4] = 1 << 2; registers[AMDGPIO_IRQ_STS / 4 + 1] = 0;
     d->handleInterrupt(nullptr, nullptr, 0);
     ok(calls == 1, "and its client is called");
+    // an end of interrupt that never arrives: the controller is silent for every pin from then on
+    IOInterruptSource wire; const uint64_t nine = 9; wire.vectorData = OSData::withBytes(&nine, 8); c[0]->_interruptSources = &wire;
+    uint32_t &master = registers[AMDGPIO_IRQ_MASTER / 4];
+    for (uint32_t trigger : {LR_GPIO_LEVEL, LR_GPIO_EDGE}) {
+        d->sc_flags[9] = trigger; registers[9] = 0x1900; v.interruptDisabledSoft = v.interruptDisabledHard = 0;
+        master = 0x8000; d->handleInterrupt(nullptr, nullptr, 0);
+        bool said = master == (0x8000 | AMDGPIO_IRQ_MASTER_EOI);
+        master = 0x8000;                                        // lost
+        d->disableInterrupt(c[0], 0); d->enableInterrupt(c[0], 0);
+        ok(said && master == (0x8000 | AMDGPIO_IRQ_MASTER_EOI), "a client that tries its pin again makes up for a lost end of interrupt");
+    }
+    master = 0x8000; d->setPowerState(0, d); d->setPowerState(1, d);
+    ok(master == (0x8000 | AMDGPIO_IRQ_MASTER_EOI), "and so does a wake");
+    master = 0xffffffff; d->disableInterrupt(c[0], 0); d->enableInterrupt(c[0], 0); d->handleInterrupt(nullptr, nullptr, 0);
+    ok(master == 0xffffffff, "none is written into a chip that does not answer");
     printf("amdgpio driver: %s\n", bad ? "FAILED" : "ok");
     return bad != 0;
 }
