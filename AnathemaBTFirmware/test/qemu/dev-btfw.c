@@ -29,7 +29,7 @@ struct BTFW {
     char *bytes;
     QEMUTimer *timer;
     bool was_running, said;
-    unsigned commands, pieces;
+    unsigned commands, pieces, last_reset;
 };
 
 static const USBDescStrings strings = { [1] = "Anathema", [2] = "Bluetooth controller (simulated)" };
@@ -94,6 +94,10 @@ static void btfw_reset(USBDevice *dev)
 {
     BTFW *s = USB_BTFW(dev);
     model_usb_reset(&s->m);
+    if (s->last_reset == s->commands && s->m.resets > 1) {
+        return;     /* macOS resets the port hundreds of times in one go here */
+    }
+    s->last_reset = s->commands;
     say(s, "usb reset %u (%s, %u commands so far)", s->m.resets, s->m.running ? "runs" : "in its ROM", s->commands);
 }
 

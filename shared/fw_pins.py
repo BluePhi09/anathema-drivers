@@ -6,7 +6,8 @@ import os
 import re
 import sys
 
-LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../crates/anathema-core/data/firmware.json")
+# FIRMWARE_JSON: for a build in a copy of this folder alone
+LIST = os.environ.get("FIRMWARE_JSON") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../crates/anathema-core/data/firmware.json")
 
 
 def main():

@@ -456,10 +456,16 @@ void AnathemaBTFirmware::work()
 	}
 	p.at = nowMs();
 	remember(p);
-	letGo();
+	/* while the device is open: closed first, it answers "not ready" (26C62). The reset ends the device object, and with
+	 * it us; didTerminate() closes */
 	IOReturn e = dev->reset();
-	if (e != kIOReturnSuccess)
-		LOG("the device could not be reset: %x", e);
+	if (e == kIOReturnSuccess)
+		return;
+	LOG("the device could not be reset: %x", e);
+	letGo();
+	/* somebody else may want it as it is; one that is gone takes no notice of this */
+	if (terminate(kIOServiceSynchronous))
+		dev->registerService();
 }
 
 bool AnathemaBTFirmware::didTerminate(IOService *provider, IOOptionBits options, bool *defer)
