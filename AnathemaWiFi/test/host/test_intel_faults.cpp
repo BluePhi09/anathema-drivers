@@ -45,7 +45,11 @@ static int bad;
 static const char *card;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL %s: ", card); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-struct Told : FakeClient { int fatal = 0; void wifiFatalError(int) override { fatal++; } };
+struct Told : FakeClient {
+	int fatal = 0, downs = 0; IwlBackend *leave = nullptr;
+	void wifiFatalError(int) override { fatal++; }
+	void wifiLinkChanged(uint32_t s, int) override { if (s == kLinkDown) { downs++; if (leave) leave->quitting = true; } }
+};
 
 struct Late : IwlBackend {
 	using IwlBackend::IwlBackend;
@@ -259,11 +263,57 @@ static void lostMessage(IwlBackend *b)
 	b->up = false;
 }
 
+/* one frame whose number was damaged, far too high: all after it are refused, for as long as the key lives. Said once after 5 s, never
+ * before, and nothing that was refused is ever handed on */
+static void numbers(IwlBackend *b, Told &cl)
+{
+	static const uint8_t me[6] = { 2, 0, 0, 0, 0, 1 }, ap[6] = { 2, 0, 0, 0, 0, 2 }, other[6] = { 2, 0, 0, 0, 0, 3 };
+	static const uint8_t all[6] = { 255, 255, 255, 255, 255, 255 }, llc[8] = { 0xaa, 0xaa, 3, 0, 0, 0, 8, 0 };
+	memcpy(b->mac, me, 6);
+	memcpy(b->cur.r.bssid, ap, 6);
+	b->linkState = kLinkUp;
+	b->keysSet = b->assocDone = true;
+	uint16_t seq = 0;
+	auto rx = [&](int group, uint64_t pn) {
+		uint8_t f[24 + 8 + 8 + 20] = { 0x08, 0x42 }, *iv = f + 24;
+		unsigned before = cl.packets;
+		memcpy(f + 4, group ? all : me, 6); memcpy(f + 10, ap, 6); memcpy(f + 16, other, 6);
+		seq += 16; f[22] = seq; f[23] = seq >> 8;
+		iv[0] = pn; iv[1] = pn >> 8; iv[3] = 0x20 | (group ? 2 << 6 : 0);
+		for (int i = 0; i < 4; i++) iv[4 + i] = pn >> (16 + 8 * i);
+		memcpy(f + 32, llc, 8);
+		b->handleData(f, sizeof f, IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK);
+		return cl.packets - before;
+	};
+	for (int group = 0; group < 2; group++) {
+		unsigned taken = 0, said = 0, early = 0;
+		uint64_t pn = 100000;
+		auto second = [&] {
+			kitNs += 1000000000ull; b->events = 0;
+			for (int i = 0; i < 20; i++) taken += rx(group, pn++);
+			return !!(b->events & EV_NUMBERS);
+		};
+		anx_replay_row_anew(&b->row); b->row.wait = 0;
+		for (int i = 0; i < 10; i++) said += second();
+		CHECK(taken == 200 && !said, "group %d: %u of 200 frames, said %u times", group, taken, said);
+		CHECK(rx(group, pn | 1ull << 40) == 1, "group %d: the damaged one", group);
+		taken = 0;
+		for (int i = 0; i < 4; i++) early += second();
+		for (int i = 0; i < 5; i++) said += second();
+		CHECK(!taken && !early && said == 1, "group %d: after a damaged number %u taken, said %u times too early, %u times then", group, taken, early, said);
+	}
+	/* the control thread makes the link anew: it leaves, and the front end hears of it */
+	b->up = true; b->events = 0; b->post(EV_NUMBERS);
+	cl.downs = 0; cl.leave = b;
+	b->ctlLoop();
+	CHECK(cl.downs == 1 && b->linkState == kLinkDown, "numbers lost: the front end heard %d times that the link is down", cl.downs);
+}
+
 int main()
 {
 	int all = 0;
 	for (auto &c : kCards)
-		for (int part = 0; part < 4; part++) {
+		for (int part = 0; part < 5; part++) {
 			fflush(stdout);
 			pid_t kid = fork();
 			if (!kid) {
@@ -276,7 +326,7 @@ int main()
 					Told cl;
 					auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 					if (!b) { printf("no backend: %s", kitLastLog); _exit(1); }
-					part == 1 ? address(b) : lostMessage(b);
+					part == 1 ? address(b) : part == 2 ? lostMessage(b) : numbers(b, cl);
 				} else lateDeath(pci, d);
 				fflush(stdout);
 				_exit(bad != 0);
