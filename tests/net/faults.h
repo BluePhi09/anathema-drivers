@@ -187,6 +187,15 @@ static void permanent() {
 	 printf("note  permanent storage: %u of %u starts came up, %llu writes looked at\n", ok, n, looked);
 	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
 }
+// AQtion: its firmware may take 10 to 20 s to start. start() waits for it; the work loop may not, and the card has to come up all the same.
+static void slowFirmware() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (strcmp(chip->name, "aq")) return check(true, "no such firmware"); if (drv) { upDown(false); stopIt("stop()"); }
+	fresh(); powerCycle(); worst.clear(); slowTill = mach_absolute_time() + 8000000000ull; bool ok = startIt(); check(ok, "start() waits 8 s for the firmware"); costs("slow firmware, start()", 9000000); if (!ok) return;
+	upDown(true); check(works(), "works after it");
+	uint64_t l = logged; powerCycle(); slowTill = mach_absolute_time() + 8000000000ull; use(14000); costs("slow firmware after a loss of power"); check(works(), "works again by itself"); quietLog("slow firmware", l, 12);
+	upDown(false); drv->setPowerState(0, drv); powerCycle(); drv->setPowerState(1, drv); slowTill = mach_absolute_time() + 8000000000ull; upDown(true); use(12000); costs("slow firmware after waking"); check(works(), "works after waking");
+	slowTill = 0; worst.clear(); alarm(0);
+}
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"storm", storm}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"storm", storm}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware},{"storage", permanent},
 };

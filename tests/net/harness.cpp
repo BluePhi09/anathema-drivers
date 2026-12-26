@@ -105,6 +105,8 @@ static uint32_t oddValue(uint32_t truth) { switch (rnd() & 7) { case 0: case 1: 
 static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
 	uint32_t v = fault == kOnes ? ~0u : fault == kRandom ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
+static uint64_t slowTill;             // the card's firmware (AQtion) is still starting: no version, no exit code, "started" but not "ready"
+static bool slowFw(uint32_t off) { return slowTill && mach_absolute_time() < slowTill && (off == 0x18 || off == 0x388 || off == 0x3040 || off == 0xf00); }
 static unsigned dear = 1;             // what a register access costs, in microseconds
 static void access() { touched++; asked += dear; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
@@ -130,6 +132,7 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	access();
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
+	if (b == regs && slowFw(off)) return off == 0x3040 ? 1u << 24 : 0;
 	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
 	if (seldom && rnd() % 50 == 0) return oddValue((uint32_t)v) & (size >= 4 ? ~0u : (1u << (8 * size)) - 1);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
