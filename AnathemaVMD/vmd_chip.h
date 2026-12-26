@@ -71,3 +71,13 @@ static inline unsigned vmdPick(const uint8_t *route, unsigned n, unsigned first,
 	}
 	return best;
 }
+/* A 16-bit register that isn't all ones: the first value read twice in a row, or -1 when 16 reads give none (chip gone, or nonsense). */
+template <class Read> static inline int vmdSteady(Read read) {
+	uint16_t was = read();
+	for (int i = 0; i < 15; i++) {
+		const uint16_t now = read();
+		if (now == was && now != 0xffff) return now;
+		was = now;
+	}
+	return -1;
+}

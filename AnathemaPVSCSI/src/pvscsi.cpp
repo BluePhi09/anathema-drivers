@@ -33,6 +33,16 @@
 #include "pvscsi.h"
 #include <string.h>
 
+int pvMemoryBar(const uint32_t bars[6])
+{
+	for (int i = 0; i < 6; i++) {
+		if (bars[i] & 1) continue;
+		bool wide = (bars[i] & 6) == 4 && i < 5;	// 64 bits: the next register is the upper half
+		if ((bars[i] & ~15u) || (wide && bars[i + 1])) return i;
+	}
+	return -1;
+}
+
 enum { SCSI_GOOD = 0, SCSI_BUSY = 8, SCSI_CHECK = 2, SCSI_FULL = 0x28, OP_SYNC_10 = 0x35, OP_SYNC_16 = 0x91 };
 enum { BATCH = 16 };
 
@@ -126,6 +136,42 @@ bool Pvscsi::setup()
 		(void)os.read(os.ctx, PVSCSI_REG_OFFSET_COMMAND_STATUS);
 		fMessages = fState->msg_num_entries_log2 < 32 && 1u << fState->msg_num_entries_log2 == PV_MSGS;
 	}
+	return true;
+}
+
+// Only the lowest four bits of this register exist, so ones are no answer of the device's. Three times: a single bad
+// read must cost nobody the disks.
+bool Pvscsi::absent()
+{
+	for (int i = 0; i < 3; i++) if (os.read(os.ctx, PVSCSI_REG_OFFSET_INTR_STATUS) != 0xffffffff) return false;
+	return true;
+}
+
+// After sleep a device can take a while until it answers, and its first try can fail.
+bool Pvscsi::bringUp(uint32_t ms)
+{
+	for (uint32_t t = 0; t < ms && absent(); t += 10) os.sleepMs(os.ctx, 10);
+	for (int i = 0; i < 2 && !absent(); i++) {
+		silence();
+		os.master(os.ctx, true);        // it writes into the rings while it takes them; the reset made it forget all others
+		if (start()) return true;
+		os.master(os.ctx, false);
+		os.sleepMs(os.ctx, 100);
+	}
+	return false;
+}
+
+bool Pvscsi::lose()
+{
+	os.lock(os.ctx);
+	if (!fUp || !absent()) { os.unlock(os.ctx); return false; }
+	os.log(os.ctx, "the controller is gone, %u commands under way", fBusy);
+	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
+	os.master(os.ctx, false);
+	uint32_t n = endAll(true);
+	os.lost(os.ctx);
+	os.unlock(os.ctx);
+	hand(fAll, n);
 	return true;
 }
 
@@ -268,6 +314,7 @@ bool Pvscsi::judge(const struct pvscsi_ring_cmp_desc &e, PvDone &d)
 	if (t.late && d.what != PV_DONE && d.what != PV_NO_DEVICE) d.what = PV_TIMED_OUT;
 
 	if (isWrite(t.op)) fWrites[t.target]++; // failed ones too: a part may be in the cache
+	if (d.what == PV_DONE) fHangs[t.target] = 0;
 	if ((t.op == OP_SYNC_10 || t.op == OP_SYNC_16) && d.what == PV_DONE && d.scsi == SCSI_GOOD) {
 		fFlushed[t.target] = t.writes;
 		count.flushes++;
@@ -298,7 +345,7 @@ uint32_t Pvscsi::collect(PvDone *out, uint32_t max)
 }
 
 // with the lock, after a reset: the device has forgotten these
-uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max)
+uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max, bool dead)
 {
 	uint32_t n = 0;
 	for (int s = 0; s < PV_SLOTS && n < max; s++) {
@@ -306,7 +353,7 @@ uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max)
 		if (t.state != POSTED) continue;
 		PvDone &d = out[n++];
 		memset(&d, 0, sizeof(d));
-		d.slot = s; d.owner = t.owner; d.what = t.late ? PV_TIMED_OUT : PV_LOST;
+		d.slot = s; d.owner = t.owner; d.what = dead ? PV_NO_DEVICE : t.late ? PV_TIMED_OUT : PV_LOST;
 		if (isWrite(t.op)) fWrites[t.target]++;
 		t.state = ENDED;
 		__atomic_store_n(&fBusy, fBusy - 1, __ATOMIC_RELAXED);
@@ -318,7 +365,7 @@ void Pvscsi::hand(const PvDone *d, uint32_t n)
 {
 	for (uint32_t i = 0; i < n; i++) {
 		if (fSlot[d[i].slot].own) {
-			fOwnResult = d[i].what == PV_DONE && d[i].scsi == SCSI_GOOD ? 1 : 0;
+			if (d[i].what != PV_LOST && d[i].what != PV_RETRY) fOwnEnd[fSlot[d[i].slot].target] = 1;        // the disk's own answer, or its own silence
 			release(d[i].slot);
 		} else os.done(os.ctx, d[i]);
 	}
@@ -327,11 +374,14 @@ void Pvscsi::hand(const PvDone *d, uint32_t n)
 void Pvscsi::messages()
 {
 	struct { uint32_t target; bool added; } m[PV_MSGS];
-	uint32_t n = 0;
+	uint32_t n = 0, all = 0;
 	os.lock(os.ctx);
 	if (fUp && fMessages) {
 		uint32_t prod = __atomic_load_n(&fState->msg_prod_idx, __ATOMIC_ACQUIRE);
-		if (prod - fMsgCons <= PV_MSGS) {
+		if (prod - fMsgCons > PV_MSGS) {        // messages were lost: go on from here, and look at every place
+			fMsgCons = prod; all = fMaxTargets;
+			__atomic_store_n(&fState->msg_cons_idx, fMsgCons, __ATOMIC_RELEASE);
+		} else {
 			for (; fMsgCons != prod; fMsgCons++) {
 				struct pvscsi_ring_msg_dev_status_changed e;
 				memcpy(&e, &fMsg[fMsgCons % PV_MSGS], sizeof(e));
@@ -343,6 +393,7 @@ void Pvscsi::messages()
 	}
 	os.unlock(os.ctx);
 	for (uint32_t i = 0; i < n; i++) os.changed(os.ctx, m[i].target, m[i].added);
+	for (uint32_t i = 0; i < all; i++) os.changed(os.ctx, i, true);
 }
 
 uint32_t Pvscsi::service()
@@ -364,10 +415,10 @@ uint32_t Pvscsi::service()
 }
 
 // With the lock, after silence(): the last answers from before the reset still count, all else is lost. Into fAll.
-uint32_t Pvscsi::endAll()
+uint32_t Pvscsi::endAll(bool dead)
 {
 	uint32_t n = fBroken ? 0 : collect(fAll, PV_SLOTS);
-	return n + collectLost(fAll + n, PV_SLOTS - n);
+	return n + collectLost(fAll + n, PV_SLOTS - n, dead);
 }
 
 // The controller starts anew. Nothing is handed back before it runs again: whoever gets a command back sends the next.
@@ -378,10 +429,17 @@ bool Pvscsi::restart()
 	os.log(os.ctx, "controller reset, %u commands under way", fBusy);
 	count.resets++;
 	silence();
-	uint32_t n = endAll();
+	uint32_t n = fBroken ? 0 : collect(fAll, PV_SLOTS);     // setup() clears the ring
 	bool ok = setup();
+	for (int i = 0; i < 2 && !ok; i++) { silence(); ok = setup(); }         // one bad try must cost nobody the disks
 	__atomic_store_n(&fUp, ok, __ATOMIC_RELAXED);
-	if (ok) enableInterrupts(); else silence();
+	if (ok) enableInterrupts();
+	else {                                  // it didn't take the reset, perhaps: keep it from the memory given back now
+		silence();
+		os.master(os.ctx, false);
+		os.lost(os.ctx);
+	}
+	n += collectLost(fAll + n, PV_SLOTS - n, !ok);
 	os.unlock(os.ctx);
 	hand(fAll, n);
 	return ok;
@@ -393,6 +451,7 @@ void Pvscsi::stop()
 	bool was = fUp;
 	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
 	silence();
+	os.master(os.ctx, false);
 	uint32_t n = was ? endAll() : 0;
 	os.unlock(os.ctx);
 	hand(fAll, n);
@@ -405,20 +464,32 @@ bool Pvscsi::gone(int s, uint32_t serial, uint32_t ms)
 		os.lock(os.ctx);
 		bool there = fSlot[s].state == POSTED && fSlot[s].serial == serial;
 		os.unlock(os.ctx);
-		if (!there || t >= ms) return !there;
+		if (!there || lose()) return true;
+		if (t >= ms) return false;
 		os.sleepMs(os.ctx, 1);
 	}
+}
+
+// With the lock. Commands sent together run out of time together: only one sent after the last count is a new one.
+bool Pvscsi::overdue(uint32_t target, uint32_t serial)
+{
+	if (fHangs[target] && (int32_t)(serial - fHangSerial[target]) <= 0) return false;
+	fHangSerial[target] = fSerial;
+	if (fHangs[target] <= PV_HUNG) fHangs[target]++;
+	return fHangs[target] == PV_HUNG;
 }
 
 // First the one command, then its disk, then the bus, then the controller. Never given back before the device let go.
 bool Pvscsi::recover(int s, void *owner)
 {
 	(void)service();                        // the answer may be there and only its interrupt missing
+	if (lose()) return true;
 	os.lock(os.ctx);
 	Slot &t = fSlot[s];
 	if (!fUp || t.state != POSTED || t.owner != owner) { os.unlock(os.ctx); return false; }
 	t.late = true;
 	uint32_t serial = t.serial, target = t.target;
+	bool hung = overdue(target, serial);
 	os.log(os.ctx, "target %u: command %02x took too long, taking it back", target, t.op);
 	struct pvscsi_cmd_desc_abort_cmd a;
 	memset(&a, 0, sizeof(a));
@@ -426,6 +497,7 @@ bool Pvscsi::recover(int s, void *owner)
 	count.aborts++;
 	command(PVSCSI_CMD_ABORT_CMD, &a, sizeof(a));
 	os.unlock(os.ctx);
+	if (hung) { os.log(os.ctx, "target %u: answers nothing any more, given up", target); os.hung(os.ctx, target); }
 	if (gone(s, serial, 1000)) return true;
 
 	os.lock(os.ctx);
@@ -460,26 +532,54 @@ bool Pvscsi::waitIdle(uint32_t ms)
 {
 	for (uint32_t t = 0;; t++) {
 		(void)service();
-		if (!busy() || t >= ms) return !busy();
+		if (!busy() || lose()) return true;
+		if (t >= ms) return false;
 		os.sleepMs(os.ctx, 1);
 	}
 }
 
+// All disks at once: before sleep, disks that hang mustn't add up. One that lost its flush to the reset for another is asked again.
 bool Pvscsi::flush(uint32_t ms)
 {
-	bool ok = true;
-	for (uint32_t target = 0; target < PV_TARGETS; target++) {
-		if (fWrites[target] == fFlushed[target]) continue;
-		int s = take(NULL);
-		if (s < 0) return false;
-		uint32_t serial = fSlot[s].serial;
-		PvCmd c;
-		memset(&c, 0, sizeof(c));
-		c.target = target; c.cdbLen = 10; c.cdb[0] = OP_SYNC_10; c.tag = 0x20; c.flags = PVSCSI_FLAG_CMD_DIR_NONE;
-		fSlot[s].own = true; fOwnResult = 0;
-		if (!post(s, c)) { release(s); return false; }
-		if (!gone(s, serial, ms)) (void)recover(s, NULL);
-		if (!fOwnResult) { os.log(os.ctx, "target %u: the last flush failed", target); ok = false; }
+	uint8_t tries[PV_TARGETS] = {};
+	for (;;) {
+		bool sent = false;
+		os.lock(os.ctx);
+		memset(fOwnEnd, 0, sizeof(fOwnEnd));
+		os.unlock(os.ctx);
+		for (uint32_t target = 0; target < PV_TARGETS; target++) {
+			if (fWrites[target] == fFlushed[target] || tries[target] >= 2) continue;
+			int s = take(NULL);
+			if (s < 0) break;               // no more at once; or the controller is off
+			PvCmd c;
+			memset(&c, 0, sizeof(c));
+			c.target = target; c.cdbLen = 10; c.cdb[0] = OP_SYNC_10; c.tag = 0x20; c.flags = PVSCSI_FLAG_CMD_DIR_NONE;
+			fSlot[s].own = true;
+			if (!post(s, c)) { release(s); break; }
+			tries[target]++; sent = true;
+		}
+		if (!sent) break;
+		// one given up is asked too, it may have written data in its cache, but not for long at every sleep
+		for (uint32_t t = 0;; t++) {
+			(void)service();
+			if (ownOut(t < ms / 10) < 0 || lose() || t >= ms) break;
+			os.sleepMs(os.ctx, 1);
+		}
+		for (int s; up() && (s = ownOut(true)) >= 0;) (void)recover(s, NULL);
+		for (uint32_t target = 0; target < PV_TARGETS; target++) if (fOwnEnd[target]) tries[target] = 2;
 	}
+	bool ok = true;
+	for (uint32_t target = 0; target < PV_TARGETS; target++)
+		if (fWrites[target] != fFlushed[target]) { os.log(os.ctx, "target %u: the last flush failed", target); ok = false; }
 	return ok;
+}
+
+// a command of our own the device still has, or -1; not all = none of a disk given up
+int Pvscsi::ownOut(bool all)
+{
+	int r = -1;
+	os.lock(os.ctx);
+	for (int s = 0; s < PV_SLOTS && r < 0; s++) if (fSlot[s].state == POSTED && fSlot[s].own && (all || fHangs[fSlot[s].target] < PV_HUNG)) r = s;
+	os.unlock(os.ctx);
+	return r;
 }

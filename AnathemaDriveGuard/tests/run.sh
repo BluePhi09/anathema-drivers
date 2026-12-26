@@ -5,9 +5,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export ASAN_OPTIONS=detect_leaks=0              # the made-up drives stay until the end
-build() { ${CXX:-clang++} -std=gnu++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"; }
-build -o "$T/marks" ../test.cpp; TMPDIR=$T "$T/marks"
-build -Ifake -o "$T/guard" guard_test.cpp; "$T/guard"
+LOW="nice -n 39"; command -v chrt >/dev/null && LOW="$LOW chrt -b 0"
+build() { $LOW ${CXX:-clang++} -std=gnu++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"; }
+build -o "$T/marks" ../test.cpp; TMPDIR=$T $LOW "$T/marks"
+build -Ifake -o "$T/guard" guard_test.cpp; $LOW "$T/guard"
 
 # NAME, FILE, SED: the file with that change must make guard_test.cpp fail (not crash, and not stay as it was)
 n=0
@@ -16,8 +17,8 @@ mistake() {
   sed -E "$3" "../$2" > "$T/src/$2"
   ! cmp -s "../$2" "$T/src/$2" || { echo "mistake '$1' changes nothing: adapt it to the source" >&2; exit 1; }
   build -w -Ifake "-DGUARD=\"$T/src/AnathemaDriveGuard.cpp\"" -o "$T/wrong" guard_test.cpp
-  rc=0; "$T/wrong" > "$T/out" 2>&1 || rc=$?
-  [ $rc = 1 ] && grep -q '^FAIL' "$T/out" || { echo "NOT NOTICED (exit $rc): $1" >&2; tail -5 "$T/out" >&2; exit 1; }
+  rc=0; $LOW "$T/wrong" > "$T/out" 2>&1 || rc=$?
+  [ $rc = 1 ] && grep -q '^FAIL' "$T/out" || { [ "${4:-}" = crash ] && [ $rc != 0 ]; } || { echo "NOT NOTICED (exit $rc): $1" >&2; tail -5 "$T/out" >&2; exit 1; }
   n=$((n + 1))
 }
 C=AnathemaDriveGuard.cpp
@@ -37,5 +38,7 @@ mistake "disk images are looked at" $C 's/^\treturn file;/\treturn false;/'
 mistake "asks a broken drive again and again" $C 's/if \(dead != ~0ull \|\| /if (/'
 mistake "andriveguard's serial numbers don't count" $C 's/if \(serialListed\(gArgument, serial\)\)/if (false)/'
 mistake "one serial number frees every drive" $C 's/if \(serialListed\(gArgument, serial\)\)/if (true)/'
+mistake "no list, no kernel" $C 's/early \&\& early->setObject/early->setObject/' crash
+mistake "no lock, no kernel" $C 's/^\t\t\tif \(!gLock\) return nullptr;//' crash
 mistake "Intel's mark one sector off" raid_marks.h 's/MARK\(2, 0, "496e74656c/MARK(3, 0, "496e74656c/'
 echo "$n deliberate mistakes, all noticed"

@@ -14,5 +14,11 @@ int main() {
 	uint8_t r[8]; memset(r, 0xff, 8);
 	assert(vmdPick(r, 8, 1, 3) == 1); r[0] = 1; assert(vmdPick(r, 8, 1, 3) == 2); r[1] = 2; r[2] = 1; assert(vmdPick(r, 8, 1, 3) == 2);
 	assert(vmdPick(r, 8, 1, 2) == 1);                                              /* only one: shared, never vector 0 */
+	/* all ones and a single odd value are never taken; a chip that is gone ends the reading */
+	static const uint16_t odd[] = { 0xffff, 0xffff, 0x1234, 0x0202, 0xffff, 0x0202, 0x0202, 0x5555 };
+	unsigned at = 0; assert(vmdSteady([&] { return odd[at++]; }) == 0x0202 && at == 7);
+	unsigned n = 0; assert(vmdSteady([&] { n++; return (uint16_t)0xffff; }) == -1 && n == 16);
+	n = 0; assert(vmdSteady([&] { return (uint16_t)n++; }) == -1 && n == 16);
+	assert(vmdSteady([] { return (uint16_t)0; }) == 0);
 	puts("ok");
 }

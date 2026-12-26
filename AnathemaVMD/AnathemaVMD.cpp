@@ -35,9 +35,11 @@
 #include "pcifamily.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "vmd_chip.h"
+#include "vmd_ring.h"
 #include "../shared/anx_off.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #define LOG(f, ...) IOLog("AnathemaVMD: " f "\n", ##__VA_ARGS__)
 
@@ -56,12 +58,19 @@ public:
 	void fired(unsigned own);
 	uint32_t message(unsigned vector) const { return vmdMessage(vector < kChildVectors && route[vector] != 0xff ? route[vector] : first); }
 	void deallocateInterrupt(UInt32 vector) override;
+	IOReturn unregisterInterrupt(IOService *, int) override;
+	IOReturn enableInterrupt(IOService *, int) override;
+	IOReturn disableInterrupt(IOService *, int) override;
 	uint32_t getDeviceMSILimit(IOPCIDevice *, uint32_t n) override { return n < kMostPerDevice ? n : (uint32_t)kMostPerDevice; }
 	void free(void) override;
 protected:
 	bool allocateInterruptVectors(IOService *, uint32_t, IORangeScalar *) override;
 private:
-	void ring(IOInterruptVector *);
+	IOInterruptVector *of(IOService *nub, int source, IOInterruptVectorNumber *place);
+	static void nothing(void *, void *, IOService *, int) {}
+	VMDInside inside;
+	/* taken at interrupt level too */
+	struct Lock { IOSimpleLock *l; IOInterruptState s; void take() { IOInterruptState was = IOSimpleLockLockDisableInterrupt(l); s = was; } void drop() { IOInterruptState was = s; IOSimpleLockUnlockEnableInterrupt(l, was); } } lock;
 	unsigned first, count;
 	const OSSymbol *name;
 	uint8_t route[kChildVectors];           /* own vector of each child vector, 0xff = none */
@@ -79,11 +88,11 @@ AnathemaVMDInterrupts *AnathemaVMDInterrupts::make(unsigned first, unsigned coun
 	char n[48]; snprintf(n, sizeof n, "AnathemaVMDInterrupts-%llx", id);
 	c->name = OSSymbol::withCString(n); c->first = first; c->count = count;
 	memset(c->route, 0xff, sizeof c->route);
-	if (!c->name || !c->init(kChildVectors, kVectorBase, 0)) { c->release(); return nullptr; }
+	if (!c->name || !(c->lock.l = IOSimpleLockAlloc()) || !c->init(kChildVectors, kVectorBase, 0)) { c->release(); return nullptr; }
 	return c;
 }
 const OSSymbol *AnathemaVMDInterrupts::copyName(const IORegistryPlane *) const { name->retain(); return name; }
-void AnathemaVMDInterrupts::free(void) { OSSafeReleaseNULL(name); IOPCIMessagedInterruptController::free(); }
+void AnathemaVMDInterrupts::free(void) { OSSafeReleaseNULL(name); if (lock.l) { IOSimpleLockFree(lock.l); lock.l = nullptr; } IOPCIMessagedInterruptController::free(); }
 bool AnathemaVMDInterrupts::allocateInterruptVectors(IOService *device, uint32_t n, IORangeScalar *start) {
 	if (!IOPCIMessagedInterruptController::allocateInterruptVectors(device, n, start)) return false;
 	unsigned own = vmdPick(route, kChildVectors, first, count);
@@ -91,28 +100,56 @@ bool AnathemaVMDInterrupts::allocateInterruptVectors(IOService *device, uint32_t
 	return true;
 }
 void AnathemaVMDInterrupts::deallocateInterrupt(UInt32 vector) {
-	if (vector < kChildVectors) route[vector] = 0xff;
+	if (vector < kChildVectors && route[vector] != 0xff) {
+		const unsigned own = route[vector];
+		route[vector] = 0xff;
+		inside.gone(own);           /* the family frees the device's list now; fired() may be reading it for another device's sake */
+	}
 	IOPCIMessagedInterruptController::deallocateInterrupt(vector);
 }
-/* As the family's own handler does it, except that a switched-off user is remembered: with a shared vector the call may not
- * be for it, and if it was, enableInterrupt() makes up for it. */
-void AnathemaVMDInterrupts::ring(IOInterruptVector *v) {
-	v->interruptActive = 1;
-	if (v->interruptRegistered) {
-		if (v->interruptDisabledSoft || v->interruptDisabledHard) { v->interruptDisabledHard = 1; v->interruptRegistered = 3; }
-		else v->handler(v->target, v->refCon, v->nub, v->source);
-	}
-	v->interruptActive = 0;
+/* The vector of a device's interrupt source: one of ours, or one in the device's own list (see fired()). */
+IOInterruptVector *AnathemaVMDInterrupts::of(IOService *nub, int source, IOInterruptVectorNumber *place) {
+	OSData *d = nub->_interruptSources ? nub->_interruptSources[source].vectorData : nullptr;
+	if (!d) return nullptr;
+	*place = *(const IOInterruptVectorNumber *)d->getBytesNoCopy();
+	if (*place < 0 || *place >= kChildVectors) return nullptr;
+	IOInterruptVector *v = &vectors[*place], *list = (IOInterruptVector *)v->sharedController;
+	if (!list) return v;
+	*place = source - v->source;
+	return &list[*place];
+}
+/* The family's own way takes for granted that a switched-off device no longer fires. Here its vector still does, for its neighbours: vmd_ring.h. */
+IOReturn AnathemaVMDInterrupts::disableInterrupt(IOService *nub, int source) {
+	IOReturn e = IOPCIMessagedInterruptController::disableInterrupt(nub, source);
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && !getPlatform()->atInterruptLevel()) vmdOff(v);
+	return e;
+}
+IOReturn AnathemaVMDInterrupts::enableInterrupt(IOService *nub, int source) {
+	IOReturn e = IOPCIMessagedInterruptController::enableInterrupt(nub, source);
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && v->interruptRegistered && vmdOn(v, lock)) enableVector(n, v);
+	return e;
+}
+IOReturn AnathemaVMDInterrupts::unregisterInterrupt(IOService *nub, int source) {
+	IOInterruptVectorNumber n;
+	IOInterruptVector *v = of(nub, source, &n);
+	if (v && v->interruptRegistered) { disableInterrupt(nub, source); vmdSilence(v, (IOInterruptHandler)&AnathemaVMDInterrupts::nothing); }
+	return IOPCIMessagedInterruptController::unregisterInterrupt(nub, source);
 }
 void AnathemaVMDInterrupts::fired(unsigned own) {
+	inside.enter(own);
 	for (unsigned i = 0; i < kChildVectors; i++) {
 		if (route[i] != own) continue;
 		/* A device with more vectors than it was given has a list of its own here, its length in refCon. */
 		if (IOInterruptVector *sub = (IOInterruptVector *)vectors[i].sharedController) {
 			unsigned n = (unsigned)(uintptr_t)vectors[i].refCon;
-			for (unsigned k = 0; k < n; k++) ring(&sub[k]);
-		} else ring(&vectors[i]);
+			for (unsigned k = 0; k < n; k++) vmdRing(&sub[k], lock);
+		} else vmdRing(&vectors[i], lock);
 	}
+	inside.leave(own);
 }
 
 /* What the host bridge sits on; IOPCIFamily doesn't take one directly on a PCI device. */
@@ -125,6 +162,8 @@ public:
 		return IOService::callPlatformFunction(f, wait, a, b, c, d);
 	}
 	using IOService::callPlatformFunction;
+	/* The bridge's power parent is the VMD: after sleep the chip comes back before anything behind it is asked. */
+	void joinPMtree(IOService *child) override { getProvider()->joinPMtree(child); }
 };
 OSDefineMetaClassAndStructors(AnathemaVMDNub, IOService)
 
@@ -132,8 +171,10 @@ class AnathemaVMD : public IOService {
 	OSDeclareDefaultStructors(AnathemaVMD)
 public:
 	bool start(IOService *) override;
+	bool didTerminate(IOService *, IOOptionBits, bool *) override;
 	void stop(IOService *) override;
 	void free(void) override;
+	IOReturn setPowerState(unsigned long, IOService *) override;
 	volatile uint8_t *at(IOPCIAddressSpace s, UInt8 reg) const {
 		uint64_t o = vmdConfigAt(first, last, s.es.busNum, s.es.deviceNum, s.es.functionNum, (s.es.registerNumExtended << 8) | reg);
 		return o < size ? config + o : nullptr;
@@ -145,12 +186,14 @@ public:
 private:
 	static void fired(OSObject *, void *, IOService *, int);
 	void undo();
+	bool wake();
+	int steady(UInt8 reg) { return vmdSteady([this, reg] { return pci->configRead16(reg); }); }
 	IOMemoryMap *map;
 	volatile uint8_t *config;
 	uint64_t size;
 	unsigned own; int firstSource;          /* our own vectors, and where they start among the interrupt sources */
 	AnathemaVMDNub *nub;
-	bool opened;
+	bool opened, managed, running;          /* running: it may write to memory and hands on interrupts */
 };
 OSDefineMetaClassAndStructors(AnathemaVMD, IOService)
 
@@ -171,6 +214,7 @@ bool AnathemaVMD::start(IOService *provider) {
 		m->release(); LOG("the PC's IOMMU is on (dart boot argument): not attaching"); setProperty("Refused", "IOMMU"); undo(); return false;
 	}
 	if (!(opened = pci->open(this))) { undo(); return false; }
+	running = true;
 	pci->setMemoryEnable(true); pci->setBusLeadEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
 	window[0] = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -179,9 +223,10 @@ bool AnathemaVMD::start(IOService *provider) {
 		LOG("%04x: memory missing (config %d, windows %d %d)", id, map != nullptr, window[0] != nullptr, window[1] != nullptr); undo(); return false;
 	}
 	config = (volatile uint8_t *)map->getVirtualAddress(); size = map->getLength();
-	first = vmdFirstBus(flags, pci->configRead16(kVMDCap), pci->configRead16(kVMDConfig));
+	const int can = steady(kVMDCap), is = steady(kVMDConfig);
+	first = can < 0 || is < 0 ? -1 : vmdFirstBus(flags, can, is);
 	last = vmdLastBus(first, size);
-	if (last < 0) { LOG("%04x: unknown first bus (%x %x) or no config space (%llx)", id, pci->configRead16(kVMDCap), pci->configRead16(kVMDConfig), size); undo(); return false; }
+	if (last < 0) { LOG("%04x: unknown first bus (%x %x) or no config space (%llx)", id, can, is, size); undo(); return false; }
 
 	/* Its own MSI-X vectors; on the client chips the first one is of no use to devices. */
 	unsigned skip = flags & kVMDVectorOffset ? 1 : 0, count = 0;
@@ -201,10 +246,16 @@ bool AnathemaVMD::start(IOService *provider) {
 		if (pci->registerInterrupt(firstSource + own, this, &AnathemaVMD::fired) != kIOReturnSuccess) { LOG("vector %u refused", own); undo(); return false; }
 		pci->enableInterrupt(firstSource + own);
 	}
-	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. */
-	pci->configWrite16(kVMDConfig, pci->configRead16(kVMDConfig) & ~kVMDConfigBypassMSI);
+	if (!wake()) { undo(); return false; }
 	LOG("%04x: buses %d-%d, windows %llx+%llx %llx+%llx, %u vectors", id, first, last, window[0]->getPhysicalAddress(), (uint64_t)window[0]->getLength(),
 	    window[1]->getPhysicalAddress(), (uint64_t)window[1]->getLength(), own);
+
+	static IOPMPowerState states[] = {
+		{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, 0, kIOPMSoftSleep, kIOPMSoftSleep, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ 1, kIOPMPowerOn | kIOPMInitialDeviceState, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	PMinit(); pci->joinPMtree(this); registerPowerDriver(this, states, 3); changePowerStateToPriv(2); managed = true;
 
 	nub = OSTypeAlloc(AnathemaVMDNub);
 	if (!nub || !nub->init() || !nub->attach(this)) { undo(); return false; }
@@ -216,9 +267,31 @@ bool AnathemaVMD::start(IOService *provider) {
 	registerService();
 	return true;
 }
+bool AnathemaVMD::wake() {
+	pci->setMemoryEnable(true); pci->setBusLeadEnable(true);
+	/* Messages through us, not past us: that needs nothing from the PC's interrupt remapping. The rest of the word stays as it is, so it
+	   is written back only when it was read right. */
+	const int c = steady(kVMDConfig);
+	if (c < 0) { LOG("the VMD doesn't answer: its drives won't either"); return false; }
+	pci->configWrite16(kVMDConfig, c & ~kVMDConfigBypassMSI);
+	return true;
+}
+/* IOPCIFamily has put back our BARs and vectors by now; the VMD's own register isn't among what it saves. */
+IOReturn AnathemaVMD::setPowerState(unsigned long state, IOService *) {
+	if (state == 2 && running && wake()) LOG("on");
+	return kIOPMAckImplied;
+}
 void AnathemaVMD::undo() {
+	if (managed) { managed = false; PMstop(); }
 	while (own) { own--; pci->disableInterrupt(firstSource + own); pci->unregisterInterrupt(firstSource + own); }
-	if (opened) { pci->close(this); opened = false; }
+	if (running) { running = false; pci->setBusLeadEnable(false); }                     /* nothing behind it writes to memory any more */
+	if (opened) { opened = false; pci->close(this); }
+}
+/* The VMD itself is going. IOKit calls stop() only once nobody holds the PCI device, so let go here. Interrupts and bus mastering stay until
+   stop(): it comes after the stop() of everything behind us, and those drivers may still be ending their commands. */
+bool AnathemaVMD::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+	if (opened && provider == pci) { opened = false; pci->close(this); }
+	return IOService::didTerminate(provider, options, defer);
 }
 void AnathemaVMD::stop(IOService *p) { undo(); IOService::stop(p); }
 void AnathemaVMD::free(void) {
@@ -237,10 +310,12 @@ public:
 	}
 	bool start(IOService *p) override {
 		vmd = OSDynamicCast(AnathemaVMD, p->getProvider());
+		if (vmd) vmd->retain();                 /* macOS may still read config space here while the VMD's own object goes */
 		bool ok = vmd && IOPCIHostBridge::start(p);
 		LOG("host bridge %s", ok ? "started" : "did not start");
 		return ok;
 	}
+	void free(void) override { OSSafeReleaseNULL(vmd); IOPCIHostBridge::free(); }
 	/* Addresses behind the VMD are the PC's own. The start of the second window is the VMD's interrupt table. */
 	bool configure(IOService *p) override {
 		IODeviceMemory *a = vmd->window[0], *b = vmd->window[1];

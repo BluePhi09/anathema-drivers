@@ -50,6 +50,20 @@ static bool ordinary(Drive &p) { return p.drive->isWritable() && p.part->isWrita
 int main()
 {
 	{
+		newStart();                             // no memory for the list when the kext was loaded
+		OSSafeReleaseNULL(early);
+		Drive start = make("start", false), a = make("member", true);
+		appears(start); appears(a);
+		startedFrom(start.vol);
+		T(a.drive->isWritable() && a.drive->props.count(kMount), "without memory: not mounted by itself, and not locked by guess");
+		IOLock *l = gLock; gLock = nullptr;
+		Drive b = make("member", true);
+		appears(b);
+		startedFrom(start.vol);
+		T(b.drive->props.count(kMount), "without a lock: not mounted by itself");
+		gLock = l;
+	}
+	{
 		newStart();
 		Drive start = make("start", false), a = make("member", true), b = make("member with blocks of 4096", true, 4096), c = make("plain", false);
 		for (auto *p : {&start, &a, &b, &c}) appears(*p);
