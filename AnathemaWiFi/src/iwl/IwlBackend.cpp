@@ -1200,6 +1200,16 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
 	if (irq)
 		irqCount++;
+	if (fh == 0xffffffff && hw == 0xffffffff) {
+		/* no card answers (pulled, or without power): these are no causes, and too hot or RF-kill would be read
+		 * out of them. One end for all; pollTick() comes by every 5 ms until the control thread has acted on it */
+		if (!fwDead) {
+			LOG("the card does not answer (all ones)");
+			fwDead = true;
+			post(EV_FW_ERROR);
+		}
+		return;
+	}
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, fh);
 	wr(CSR_MSIX_HW_INT_CAUSES_AD, hw);
 	if (hw & MSIX_HW_INT_CAUSES_REG_RESET_DONE)
@@ -1476,11 +1486,13 @@ void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
 	uint16_t status = le16(p + TX_RESP_STATUS_OFF);
 	uint32_t ssn = le32(p + TX_RESP_SSN_OFF);
 	IOSimpleLockLock(txLock);
-	/* everything before the scheduler's SSN is done */
-	uint32_t was = txWaiting();
-	dataRead = ssn & (kDataQueueSize - 1);
+	/* everything before the scheduler's SSN is done. A place outside what is queued is not believed: the ring would
+	 * count as full of frames that nobody sent */
+	uint32_t was = txWaiting(), to = ssn & (kDataQueueSize - 1);
+	if (((to - dataRead) & (kDataQueueSize - 1)) <= was)
+		dataRead = to;
 	txProgressMs = nowMs();
-	anx_tx_meter_done(&txMeter, was > txWaiting() ? was - txWaiting() : 0, txWaiting(), txProgressMs);
+	anx_tx_meter_done(&txMeter, was - txWaiting(), txWaiting(), txProgressMs);
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);

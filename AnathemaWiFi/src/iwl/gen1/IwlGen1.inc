@@ -838,7 +838,7 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 			len = max - got;
 		memcpy(out + got, r + sizeof *a, len);
 		got += len;
-		if (a->length < kNvmChunk)
+		if (a->length < kNvmChunk || !len)      /* (a length without data behind it would ask for ever) */
 			break;
 	}
 	return (int)got;
