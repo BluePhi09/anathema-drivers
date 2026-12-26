@@ -334,7 +334,8 @@ void AnathemaSDSlot::loop() {
         } else {
             look();
             // First the card, then the disk: a card that is in at the start is there from the beginning.
-            if (!registered) { registered = true; registerService(); }
+            // Not when the driver was unloaded while the card was being found: the slot is out of the registry then.
+            if (!registered && !stopping() && !isInactive()) { registered = true; registerService(); }
             host->idleWait(500);                         // cards are also found when the interrupt isn't
         }
         IOLockLock(os.lock);
