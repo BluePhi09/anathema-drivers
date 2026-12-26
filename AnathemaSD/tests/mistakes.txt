@@ -4,7 +4,6 @@ sdhc.cpp	if (e) softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);	;
 sdhc.cpp	(left ? 0 : SDHC_ADMA2_END)	0
 sdhc.cpp	fBaseKHz / div > khz; div *= 2	fBaseKHz / div / 2 > khz; div *= 2
 sdhc.cpp	if (fCaps >> 30 == 1) return SD_ENXIO;	;
-sdhc.cpp	if (s == 0xffffffff) { fChanged = true; fError |= 0xffff; return; }	;
 sdhc.cpp	(fStatus & SDHC_TRANSFER_COMPLETE)	false
 sdcard.cpp	if (write && fReadOnly) return SD_EROFS;	;
 sdcard.cpp	fHC ? block : block << 9	block
