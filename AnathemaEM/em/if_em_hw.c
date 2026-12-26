@@ -9980,8 +9980,7 @@ em_get_software_flag(struct em_hw *hw)
 			timeout--;
 		}
 		if (!timeout) {
-			printf("%s: SW has already locked the resource?\n",
-			    __func__);
+			DEBUGOUT("SW has already locked the resource?");
 			return -E1000_ERR_CONFIG;
 		}
 		timeout = SW_FLAG_TIMEOUT;
@@ -9997,8 +9996,8 @@ em_get_software_flag(struct em_hw *hw)
 		}
 
 		if (!timeout) {
-			printf("Failed to acquire the semaphore, FW or HW "
-			    "has it: FWSM=0x%8.8x EXTCNF_CTRL=0x%8.8x)\n",
+			DEBUGOUT2("Failed to acquire the semaphore, FW or HW "
+			    "has it: FWSM=0x%8.8x EXTCNF_CTRL=0x%8.8x)",
 			    E1000_READ_REG(hw, FWSM), extcnf_ctrl);
 			extcnf_ctrl &= ~E1000_EXTCNF_CTRL_SWFLAG;
 			E1000_WRITE_REG(hw, EXTCNF_CTRL, extcnf_ctrl);

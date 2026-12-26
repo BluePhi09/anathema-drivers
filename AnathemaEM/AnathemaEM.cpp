@@ -681,6 +681,8 @@ bool AnathemaEM::hwInit() {
     struct em_hw *hw = &sc.hw;
     if (!anaBegin(&card, 4000)) { enabled = false; return false; }
     hwStop();
+    E1000_WRITE_REG(hw, TDLEN(0), 0);
+    if (holdsRings()) return false;   /* it takes nothing from us: old values, and we would build on them */
 
     /*
      * Packet Buffer Allocation (PBA): the receive part, the rest is for transmit. Devices before the 82547 have
@@ -761,6 +763,7 @@ void AnathemaEM::bringUp() {
     if (hwInit()) return;
     enabled = false;
     sc.hw.phy_reset_disable = FALSE;
+    if (linkActive) { linkActive = false; setLinkStatus(kIONetworkLinkValid); }   /* whatever the chip says */
     if (anaFailed(&card)) LOG("the card %s, trying again now and then", card.gone ? "does not answer" : "does not start");
 }
 
