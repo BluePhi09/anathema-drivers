@@ -15,6 +15,7 @@ OSDefineMetaClassAndStructors(AnathemaHDAEngine, IOAudioEngine)
 static const UInt32 kFrames = 16384;
 static const UInt8 kJackTag = 0x10;		// unsolicited responses we ask for; azalia has 1 and 2
 static const UInt32 kJackSettleMs = 150;	// a plug being pushed in makes and breaks contact
+static const UInt32 kLineAgainMs = 2000;		// a loose plug must not make devices come and go all the time
 static const UInt32 kScreenGoneMs = 2000;	// a change of resolution takes the screen away for a moment
 static const UInt32 kScreenAgainMs = 300;	// its description is being written
 static const int kUnreadLooks = 10;
@@ -40,6 +41,8 @@ static const int kWaitSteps = 109;
 #define WAIT_FOR(cond) ({ for (int w_ = 0; w_ < kWaitSteps && !(cond); w_++) waitStep(w_); (cond); })
 
 // --- what azalia/ needs from us -----------------------------------------------
+
+extern "C" int azalia_codec_find_defdac(codec_t *, int, int);	// azalia.h leaves it out
 
 extern "C" void *az_alloc(size_t size)
 {
@@ -212,6 +215,8 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 		w16(HDA_IRS, HDA_IRS_ICB);
 		if ((ok = WAIT_FOR((r16(HDA_IRS) & (HDA_IRS_IRV | HDA_IRS_ICB)) == HDA_IRS_IRV)))
 			*resp = r32(HDA_IR);
+		else
+			w16(HDA_IRS, HDA_IRS_IRV);	// give it up, or it counts as busy for every later command
 	}
 	bool more = unsolRead != unsolWrite;
 	IOLockUnlock(cmdLock);
@@ -326,8 +331,10 @@ void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
 {
 	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
 
-	if (!d->asleep)	// a pin that doesn't answer counts as plugged in
+	if (!d->asleep) {	// a pin that doesn't answer counts as plugged in
 		d->jacksChanged(false);
+		d->showLine();
+	}
 }
 
 void AnathemaHDADevice::lookAgain()
@@ -494,28 +501,33 @@ void AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
 // sorts the jacks into what macOS is shown, and undoes what a mixer(1) user would have set up by hand
 void AnathemaHDADevice::setUpRouting()
 {
+	auto add = [&](AnaHDAWay to, nid_t pin) {
+		for (int i = 0; i < nOut[to]; i++)
+			if (outPins[to][i] == pin)
+				return;
+		if (nOut[to] < 8)
+			outPins[to][nOut[to]++] = pin;
+	};
 	for (int i = 0; i < codec.nopins; i++) {
 		nid_t pin = codec.opins[i].nid;
 		const widget_t *w = &codec.w[pin];
 		LOG("output pin %02x (%s, %08x) <- dac %02x", pin, w->name, w->d.pin.config, codec.opins[i].conv);
-		if (w->d.pin.device == CORB_CD_HEADPHONE) {
-			if (nHP < 4)
-				hpPins[nHP++] = pin;
-		} else if (w->d.pin.device == CORB_CD_LINEOUT || w->d.pin.device == CORB_CD_SPEAKER) {
-			if (nMain < 8)
-				mainPins[nMain++] = pin;
-		}
+		if (w->d.pin.device == CORB_CD_HEADPHONE)
+			add(kAnaHDAHeadphones, pin);
+		else if (w->d.pin.device == CORB_CD_LINEOUT || w->d.pin.device == CORB_CD_SPEAKER)
+			add(w->d.pin.device == CORB_CD_LINEOUT ? kAnaHDALineOut : kAnaHDASpeakers, pin);
 	}
-	if (codec.speaker != -1 && nMain < 8)
-		mainPins[nMain++] = codec.speaker;
-	if (codec.speaker2 != -1 && nMain < 8)
-		mainPins[nMain++] = codec.speaker2;
-	for (int i = 0; i < nHP; i++) {
+	if (codec.speaker != -1)
+		add(kAnaHDASpeakers, codec.speaker);
+	if (codec.speaker2 != -1)
+		add(kAnaHDASpeakers, codec.speaker2);
+	for (int i = 0; i < nOut[kAnaHDAHeadphones]; i++) {
 		mixer_ctrl_t mc = {};
+		nid_t pin = outPins[kAnaHDAHeadphones][i];
 		mc.type = AUDIO_MIXER_ENUM;
 		mc.un.ord = 1;
-		if (codec.w[hpPins[i]].d.pin.cap & COP_PINCAP_HEADPHONE)
-			azalia_mixer_set(&codec, hpPins[i], MI_TARGET_PINBOOST, &mc);
+		if (codec.w[pin].d.pin.cap & COP_PINCAP_HEADPHONE)
+			azalia_mixer_set(&codec, pin, MI_TARGET_PINBOOST, &mc);
 	}
 
 	// azalia leaves every input audible in the outputs: no microphone in the speakers here
@@ -538,14 +550,20 @@ void AnathemaHDADevice::setUpRouting()
 		}
 	}
 	SInt32 start = (SInt32)COP_AMPCAP_OFFSET(volCaps) + kStartQuarterDB / (SInt32)(COP_AMPCAP_STEPSIZE(volCaps) + 1);
-	volumes[0] = volumes[1] = start < 0 ? COP_AMPCAP_OFFSET(volCaps) : start;
-	setVolume(volumes[0]);
+	for (int i = 0; i < kAnaHDAWays; i++)
+		volumes[i] = start < 0 ? COP_AMPCAP_OFFSET(volCaps) : start;
+	split = canSplit();
+	applyVolume();
+	// azalia mutes the speakers by itself for every jack; here a line out has its own rules
+	for (int i = 0; nOut[kAnaHDASpeakers] && i < codec.nsense_pins; i++)
+		if (codec.w[codec.sense_pins[i]].d.pin.device == CORB_CD_LINEOUT)
+			codec.spkr_muters &= ~(1 << i);
 
 	if (codec.adcs.ngroups < 1 || (codec.w[codec.adcs.groups[0].conv[0]].widgetcap & COP_AWCAP_DIGITAL))
 		return;
 	adcCaps = codec.w[codec.adcs.groups[0].conv[0]].inamp_cap;
 	bool rearMic = false, builtIn = false;
-	auto add = [&](nid_t pin) {
+	auto addInput = [&](nid_t pin) {
 		const widget_t *w = &codec.w[pin];
 		// one ADC that hears it is enough: the first of a laptop's ALC256, 257 or 294 hears only the internal microphone
 		const convgroup_t *g = &codec.adcs.groups[0];
@@ -592,31 +610,96 @@ void AnathemaHDADevice::setUpRouting()
 			const widget_t *w = &codec.w[codec.ipins[k].nid];
 			if ((CORB_CD_PORT(w->d.pin.config) == CORB_CD_FIXED) == !!fixed &&
 			    (w->d.pin.device == CORB_CD_MICIN || w->d.pin.device == CORB_CD_LINEIN))
-				add(w->nid);
+				addInput(w->nid);
 		}
 	}
 }
 
 // --- what plays -----------------------------------------------------------------
 
-void AnathemaHDADevice::setVolume(SInt32 v)
+// Can the line out be a device beside the built-in output? Only with a speaker inside (without one there is nothing to
+// tell apart), in stereo, and if its converters serve nothing else and are where the volume is set.
+bool AnathemaHDADevice::canSplit()
+{
+	const convgroup_t *g = &codec.dacs.groups[0];
+	uint32_t of[kAnaHDAWays] = {}, steps = COP_AMPCAP_NUMSTEPS(volCaps);
+	auto dacs = [&](AnaHDAWay w) {
+		of[w] = 0;
+		for (int i = 0; i < nOut[w]; i++) {
+			int dac = azalia_codec_find_defdac(&codec, outPins[w][i], 0), k = 0;
+			while (k < g->nconv && g->conv[k] != dac)
+				k++;
+			if (k == g->nconv)
+				return false;
+			of[w] |= 1u << k;
+		}
+		return true;
+	};
+
+	lineDacs = 0;
+	if (!nOut[kAnaHDASpeakers] || !nOut[kAnaHDALineOut] || codec.nout_jacks >= 3 || !steps ||
+	    !dacs(kAnaHDASpeakers) || !dacs(kAnaHDALineOut) || (of[kAnaHDASpeakers] & of[kAnaHDALineOut]))
+		return false;
+	for (int i = 0; i < g->nconv; i++)
+		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) != steps)
+			return false;
+	for (int k = 0; k < codec.playvols.nslaves; k++) {
+		const widget_t *w = &codec.w[codec.playvols.slaves[k]];
+		if ((codec.playvols.cur & (1 << k)) && w->type != COP_AWTYPE_AUDIO_OUTPUT &&
+		    (COP_AMPCAP_NUMSTEPS(w->outamp_cap) || (w->type != COP_AWTYPE_PIN_COMPLEX && (w->outamp_cap & COP_AMPCAP_MUTE))))
+			return false;
+	}
+	// headphones that azalia gave the line out's converter: to another one, if they reach it
+	for (int i = 0; i < nOut[kAnaHDAHeadphones]; i++) {
+		widget_t *w = &codec.w[outPins[kAnaHDAHeadphones][i]];
+		bool own = false;
+		for (int c = -1; c < w->nconnections && !own; c++) {
+			int dac = azalia_codec_find_defdac(&codec, c < 0 ? w->nid : w->connections[c], c < 0 ? 0 : 1);
+			for (int k = 0; k < g->nconv; k++)
+				own |= g->conv[k] == dac && !(of[kAnaHDALineOut] & (1u << k));
+			if (own && c >= 0) {
+				if (azalia_comresp(&codec, w->nid, CORB_SET_CONNECTION_SELECT_CONTROL, c, nullptr))
+					return false;
+				w->selected = c;
+			}
+		}
+		if (!own)
+			return false;
+	}
+	lineDacs = of[kAnaHDALineOut];
+	return true;
+}
+
+void AnathemaHDADevice::setVolume(AnaHDAWay of, SInt32 v)
+{
+	volumes[of] = v;
+	applyVolume();
+}
+
+void AnathemaHDADevice::applyVolume()
 {
 	SInt32 steps = COP_AMPCAP_NUMSTEPS(volCaps);
+	const convgroup_t *g = &codec.dacs.groups[0];
 
-	volumes[useHP] = v;
 	if (!steps)
 		return;
 	// azalia counts in 255ths, of which a whole number make one of the amplifier's steps
 	mixer_ctrl_t mc = {};
 	mc.type = AUDIO_MIXER_VALUE;
 	mc.un.value.num_channels = 2;
-	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(IOMin(v, steps) * (AUDIO_MAX_GAIN / steps));
-	azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
+	auto level = [&](AnaHDAWay of) {
+		mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(IOMin(volumes[of], steps) * (AUDIO_MAX_GAIN / steps));
+	};
+	level(way);
+	if (!split)
+		azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
 	// the DACs of the surround jacks are not in azalia's group
-	const convgroup_t *g = &codec.dacs.groups[0];
-	for (int i = 1; i < g->nconv; i++)
+	for (int i = split ? 0 : 1; i < g->nconv; i++) {
+		if (split)
+			level(lineShown() && (lineDacs & (1u << i)) ? kAnaHDALineOut : way);
 		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps)
 			azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc);
+	}
 }
 
 void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
@@ -633,32 +716,77 @@ void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
 	azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
 }
 
-void AnathemaHDADevice::applyOutput()
+// is this way heard now, if nothing is muted
+bool AnathemaHDADevice::sounds(AnaHDAWay w) const
 {
-	// the pins that go silent first
-	for (int pass = 0; pass < 2; pass++) {
-		bool hp = pass ? useHP : !useHP;
-		for (int i = 0; i < (hp ? nHP : nMain); i++)
-			setOutputPin(hp ? hpPins[i] : mainPins[i], pass && !muted);
-	}
-	// a codec whose pins cannot mute does it at the DAC
-	bool changed = false;
-	for (int k = 0; k < codec.playvols.nslaves; k++) {
-		nid_t nid = codec.playvols.slaves[k];
-		if ((codec.playvols.cur & (1 << k)) && codec.w[nid].type != COP_AWTYPE_PIN_COMPLEX &&
-		    (codec.w[nid].outamp_cap & COP_AMPCAP_MUTE)) {
-			muteAmp(nid, true, 0, muted);
-			changed = true;
-		}
-	}
-	if (changed && !muted)
-		setVolume(volumes[useHP]);	// azalia does not move an amplifier that is muted
+	if (w == kAnaHDALineOut && lineShown())
+		return true;
+	if (w == way)
+		return true;
+	// A jack may be wrong, and then the PC would be silent: "empty" leaves the line out playing beside the speakers, and
+	// "plugged in" silences them only if the jack has ever said something else.
+	return (way == kAnaHDASpeakers && w == kAnaHDALineOut) || (way == kAnaHDALineOut && w == kAnaHDASpeakers && !lineEmpty);
 }
 
-void AnathemaHDADevice::setMute(bool m)
+void AnathemaHDADevice::applyOutput()
 {
-	muted = m;
+	auto on = [&](int w) { return sounds((AnaHDAWay)w) && !(w == kAnaHDALineOut && lineShown() ? lineMuted : muted); };
+
+	// the pins that go silent first
+	for (int pass = 0; pass < 2; pass++)
+		for (int w = 0; w < kAnaHDAWays; w++)
+			for (int i = 0; on(w) == !!pass && i < nOut[w]; i++)
+				setOutputPin(outPins[w][i], pass);
+	// a codec whose pins cannot mute does it at the DAC
+	bool changed = false;
+	if (split) {
+		const convgroup_t *g = &codec.dacs.groups[0];
+		for (int i = 0; i < g->nconv; i++)
+			if (codec.w[g->conv[i]].outamp_cap & COP_AMPCAP_MUTE) {
+				muteAmp(g->conv[i], true, 0, lineShown() && (lineDacs & (1u << i)) ? lineMuted : muted);
+				changed = true;
+			}
+	} else {
+		for (int k = 0; k < codec.playvols.nslaves; k++) {
+			nid_t nid = codec.playvols.slaves[k];
+			if ((codec.playvols.cur & (1 << k)) && codec.w[nid].type != COP_AWTYPE_PIN_COMPLEX &&
+			    (codec.w[nid].outamp_cap & COP_AMPCAP_MUTE)) {
+				muteAmp(nid, true, 0, muted);
+				changed = true;
+			}
+		}
+	}
+	if (changed && (!muted || (lineShown() && !lineMuted)))
+		applyVolume();	// azalia does not move an amplifier that is muted
+}
+
+void AnathemaHDADevice::setMute(bool line, bool m)
+{
+	(line ? lineMuted : muted) = m;
 	applyOutput();
+}
+
+bool AnathemaHDADevice::connectOutputs()
+{
+	const convgroup_t *g = &codec.dacs.groups[0];
+	bool ok = true;
+
+	for (int i = 0; i < g->nconv; i++) {
+		const AnathemaHDAEngine *e = engines[lineShown() && (lineDacs & (1u << i)) ? kAnaHDALine : kAnaHDAOutput];
+		uint16_t fmt = 0;
+		UInt32 want = 0;
+		if (e && e->running && !azalia_params2fmt(e->rate, e->bits, e->channels, &fmt))
+			want = (UInt32)e->tag << 20 | fmt;	// always the first two channels
+		if (want == connected[i])	// the other device may be playing
+			continue;
+		connected[i] = ~0U;
+		if ((!want || !azalia_comresp(&codec, g->conv[i], CORB_SET_CONVERTER_FORMAT, fmt, nullptr)) &&
+		    !azalia_comresp(&codec, g->conv[i], CORB_SET_CONVERTER_STREAM_CHANNEL, want >> 16, nullptr))
+			connected[i] = want;
+		else
+			ok = false;
+	}
+	return ok;
 }
 
 // --- what records -----------------------------------------------------------------
@@ -743,39 +871,68 @@ bool AnathemaHDADevice::present(nid_t pin)
 
 bool AnathemaHDADevice::headphonesIn()
 {
-	for (int i = 0; i < nHP; i++)
-		if (present(hpPins[i]))
+	for (int i = 0; i < nOut[kAnaHDAHeadphones]; i++)
+		if (present(outPins[kAnaHDAHeadphones][i]))
 			return true;
 	return false;
 }
 
-// a laptop: nothing but its own speakers to play besides the headphones
-bool AnathemaHDADevice::onlySpeakers() const
+// Is something in the line out? No answer changes nothing: it would silence the speakers or make a device. A jack that
+// cannot tell gets its device, but no device of its own means that the speakers are what is there for sure.
+void AnathemaHDADevice::lookAtLine()
 {
-	for (int i = 0; i < nMain; i++)
-		if (codec.w[mainPins[i]].d.pin.device != CORB_CD_SPEAKER)
-			return false;
-	return nMain > 0;
+	bool in = false, empty = false, silent = false, blind = false;
+
+	for (int i = 0; i < nOut[kAnaHDALineOut]; i++) {
+		nid_t pin = outPins[kAnaHDALineOut][i];
+		bool tells = false;
+		uint32_t v = 0;
+		for (int k = 0; k < codec.nsense_pins; k++)
+			tells |= codec.sense_pins[k] == pin;
+		if (!tells)
+			blind = true;
+		else if (azalia_comresp(&codec, pin, CORB_GET_PIN_SENSE, 0, &v))
+			silent = true;
+		else
+			(v & CORB_PS_PRESENCE ? in : empty) = true;
+	}
+	if (silent && !in)
+		return;
+	lineIn = in || (blind && split);
+	lineEmpty |= empty && !in;
 }
 
 void AnathemaHDADevice::jacksChanged(bool first)
 {
 	static const char *const in[] = { "out", "in" };
-	bool hp = headphonesIn(), want = (hp && nHP) || !nMain;
+	static const char *const plays[] = { "speakers play", "headphones play", "line outs play" };
+	bool hp = headphonesIn(), was = lineIn, both = nOut[kAnaHDASpeakers] && nOut[kAnaHDALineOut];
+	AnaHDAWay want = nOut[kAnaHDASpeakers] ? kAnaHDASpeakers : kAnaHDALineOut;
 
-	if (first || want != useHP) {
-		if (nHP)
-			LOG("headphones %s: the %s", in[hp], want ? "headphones play" : onlySpeakers() ? "speakers play" : "line outs play");
+	if (both) {
+		lookAtLine();
+		if (first || lineIn != was)
+			LOG("line out: %s", lineIn ? "plugged in" : "empty");
+		if (lineIn && !split)
+			want = kAnaHDALineOut;
+	}
+	if ((hp && nOut[kAnaHDAHeadphones]) || !nOut[want])
+		want = kAnaHDAHeadphones;
+	if (first || want != way) {
+		if (nOut[kAnaHDAHeadphones] || both)
+			LOG("headphones %s: the %s", in[hp], plays[want]);
 		// silent in between, and at the other one's own volume before it is heard
 		bool m = muted;
 		muted = true;
 		applyOutput();
-		useHP = want;
-		setVolume(volumes[useHP]);
+		way = want;
+		applyVolume();
 		muted = m;
 		applyOutput();
 		if (engines[kAnaHDAOutput])
 			engines[kAnaHDAOutput]->showOutput();
+	} else {
+		applyOutput();	// azalia switches the speakers at every event of a headphone jack, even when they are muted
 	}
 	for (int i = 0; i < nInputs; i++) {
 		bool p = present(inputs[i].pin);
@@ -783,6 +940,31 @@ void AnathemaHDADevice::jacksChanged(bool first)
 			LOG("%s %s", inputs[i].name, in[p]);
 		inputs[i].present = p;
 	}
+}
+
+// on the work loop: the line out as a device, while something is plugged in
+void AnathemaHDADevice::showLine()
+{
+	UInt64 now = anaNow();
+
+	if (!split || !irq || lineIn == lineShown())
+		return;
+	if (lineIn && lineGone && now - lineGone < kLineAgainMs * 1000000ULL) {
+		jackDelay->setTimeoutMS(kLineAgainMs - (UInt32)((now - lineGone) / 1000000));
+		return;
+	}
+	for (int i = 0; i < nOut[kAnaHDALineOut]; i++)	// silent until it has the right stream and volume
+		setOutputPin(outPins[kAnaHDALineOut][i], false);
+	if (!lineIn) {
+		dropEngine(kAnaHDALine);
+		lineGone = now;
+	} else if (!publish(kAnaHDALine, 0)) {
+		LOG("no stream is free for the line out");
+	}
+	LOG("the line out is %s", lineShown() ? "a device now" : "no device now");
+	connectOutputs();
+	applyVolume();
+	applyOutput();
 }
 
 void AnathemaHDADevice::askForJackEvents()
@@ -850,14 +1032,20 @@ bool AnathemaHDADevice::showScreen(int pin, const AnaHDMIScreen &is)
 // on the work loop
 void AnathemaHDADevice::dropScreen(int s)
 {
-	AnathemaHDAEngine *e = engines[kAnaHDAScreen + s];
-
 	LOG("%s is gone", screens[s].is.name);
+	dropEngine(kAnaHDAScreen + s);
+}
+
+void AnathemaHDADevice::dropEngine(int at)
+{
+	AnathemaHDAEngine *e = engines[at];
+
 	e->stopAudioEngine();
 	irq->disable();		// its filter may be looking at the engine right now
-	engines[kAnaHDAScreen + s] = nullptr;
+	engines[at] = nullptr;
 	irq->enable();
-	hdmi.leave(screens[s].pin);
+	if (e->kind == kAnaHDAScreen)
+		hdmi.leave(screens[e->jack].pin);
 	for (unsigned i = 0; audioEngines && i < audioEngines->getCount(); i++)
 		if (audioEngines->getObject(i) == e) {
 			audioEngines->removeObject(i);
@@ -919,8 +1107,14 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 {
 	UInt32 nin = HDA_GCAP_ISS(gcap), nout = HDA_GCAP_OSS(gcap), n = kind == kAnaHDAInput ? jack : kind, at = kind + jack;
 
-	if (kind == kAnaHDAScreen)	// behind what the analog codec can use
-		n = jack + (!codecOpen ? 0 : codec.dacs.ngroups > 1 ? 2 : 1);
+	if (kind == kAnaHDAScreen || kind == kAnaHDALine)	// the first free one behind what is always there
+		for (n = !codecOpen ? 0 : codec.dacs.ngroups > 1 ? 2 : 1;; n++) {
+			bool taken = false;
+			for (int i = kAnaHDAScreen; i < ANA_HDA_ENGINES; i++)
+				taken |= engines[i] && engines[i]->tag == n + 1;
+			if (!taken)
+				break;
+		}
 
 	if (n >= (kind == kAnaHDAInput ? nin : nout))
 		return false;
@@ -1035,7 +1229,10 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		publish(kAnaHDAInput, i);
 	if (analog && codec.dacs.ngroups > 1)
 		publish(kAnaHDADigital, 0);
-	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nMain, nHP, nInputs, engines[kAnaHDADigital] ? ", S/PDIF" : "");
+	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nOut[kAnaHDASpeakers] + nOut[kAnaHDALineOut], nOut[kAnaHDAHeadphones], nInputs,
+	    engines[kAnaHDADigital] ? ", S/PDIF" : "");
+	if (split)
+		jackDelay->setTimeoutMS(kJackSettleMs);
 	if (hdmi.there())
 		screenDelay->setTimeoutMS(kJackSettleMs);
 	anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
@@ -1046,24 +1243,28 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 bool AnathemaHDADevice::wakeCodec()
 {
 	uint32_t vid = 0;
-	if (azalia_comresp(&codec, CORB_NID_ROOT, CORB_GET_PARAMETER, COP_VENDOR_ID, &vid) || vid != codec.vid ||
-	    azalia_resume_codec(&codec) || azalia_mixer_default(&codec))
+	bool wasSplit = split;
+	if (azalia_comresp(&codec, CORB_NID_ROOT, CORB_GET_PARAMETER, COP_VENDOR_ID, &vid) || vid != codec.vid)
+		return false;
+	if (azalia_resume_codec(&codec) || azalia_mixer_default(&codec))
 		return false;
 	eapdToVerb();
-	SInt32 volume[2] = { volumes[0], volumes[1] };
+	SInt32 volume[kAnaHDAWays];
+	bcopy(volumes, volume, sizeof(volume));
 	Input was[ANA_HDA_INPUTS];
 	bcopy(inputs, was, sizeof(was));
-	nMain = nHP = nInputs = 0;
+	bzero(nOut, sizeof(nOut));
+	memset(connected, 0xff, sizeof(connected));
+	nInputs = 0;
 	setUpRouting();
-	volumes[0] = volume[0];
-	volumes[1] = volume[1];
+	bcopy(volume, volumes, sizeof(volume));
 	for (int i = 0; i < nInputs; i++) {
 		inputs[i].gain = was[i].gain;
 		inputs[i].muted = was[i].muted;
 	}
 	jacksChanged(true);	// plugs may have moved in the meantime
 	askForJackEvents();
-	return !asleep;
+	return !asleep && split == wasSplit;	// else a verb failed on the way
 }
 
 // the link, the rings and the codec from nothing
@@ -1097,6 +1298,8 @@ bool AnathemaHDADevice::bringBack(int times)
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
 		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
+		if (split)	// the line out's plug may have moved
+			jackDelay->setTimeoutMS(kJackSettleMs);
 		if (hdmi.there())	// a graphics driver needs its time after a wake, and the output should not go meanwhile
 			screenDelay->setTimeoutMS(kScreenGoneMs);
 	}
@@ -1190,28 +1393,30 @@ bool AnathemaHDAEngine::initWithDevice(AnathemaHDADevice *dev, AnaHDAKind k, int
 	return true;
 }
 
-// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it
+// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it, and so does
+// the line out
 void AnathemaHDAEngine::setIndex(UInt32 i)
 {
-	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : i);
+	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : kind == kAnaHDALine ? 15 : i);
 }
 
 const char *AnathemaHDAEngine::name() const
 {
-	return input() ? hda->inputs[jack].name : kind == kAnaHDAScreen ? screenName : kind == kAnaHDADigital ? "S/PDIF Output" : "Built-in Output";
+	return input() ? hda->inputs[jack].name : kind == kAnaHDAScreen ? screenName : kind == kAnaHDADigital ? "S/PDIF Output" :
+	       kind == kAnaHDALine ? "Line Out" : "Built-in Output";
 }
 
 // System Settings lists a built-in device once for each source it has, all under the name of the one in use: so there
 // is only ever the one in use
 UInt32 AnathemaHDAEngine::sourceCode() const
 {
-	return input() ? hda->inputs[jack].code : hda->useHP ? kIOAudioSelectorControlSelectionValueHeadphones :
-	       hda->onlySpeakers() ? kIOAudioSelectorControlSelectionValueInternalSpeaker : kIOAudioSelectorControlSelectionValueLine;
+	return input() ? hda->inputs[jack].code : kind == kAnaHDALine || hda->way == kAnaHDALineOut ? kIOAudioSelectorControlSelectionValueLine :
+	       hda->way == kAnaHDAHeadphones ? kIOAudioSelectorControlSelectionValueHeadphones : kIOAudioSelectorControlSelectionValueInternalSpeaker;
 }
 
 const char *AnathemaHDAEngine::sourceName() const
 {
-	return kind != kAnaHDAOutput ? name() : hda->useHP ? "Headphones" : hda->onlySpeakers() ? "Internal Speakers" : "Line Out";
+	return kind != kAnaHDAOutput ? name() : hda->way == kAnaHDAHeadphones ? "Headphones" : hda->way == kAnaHDALineOut ? "Line Out" : "Internal Speakers";
 }
 
 // every rate and size all converters of the group have: stereo, and 5.1 where there are the jacks for it
@@ -1298,7 +1503,7 @@ bool AnathemaHDAEngine::addControls()
 	if (kind == kAnaHDADigital || kind == kAnaHDAScreen)
 		return true;
 	if (steps)
-		level = IOAudioLevelControl::createVolumeControl(input() ? hda->inputs[jack].gain : hda->volumes[hda->useHP],
+		level = IOAudioLevelControl::createVolumeControl(input() ? hda->inputs[jack].gain : hda->volumes[way()],
 				0, steps, stepsToDB(caps, 0), stepsToDB(caps, steps), kIOAudioControlChannelIDAll,
 				kIOAudioControlChannelNameAll, 0, usage);
 	if (level) {
@@ -1306,8 +1511,12 @@ bool AnathemaHDAEngine::addControls()
 		addControl(level, volumeChanged);
 	}
 	if (!input() || (caps & COP_AMPCAP_MUTE))
-		addControl(IOAudioToggleControl::createMuteControl(false, kIOAudioControlChannelIDAll,
+		addControl(IOAudioToggleControl::createMuteControl(kind == kAnaHDALine && hda->lineMuted, kIOAudioControlChannelIDAll,
 				kIOAudioControlChannelNameAll, 0, usage), muteChanged);
+	// The same for a line out whose jack has never said "empty": it may always say "plugged in", and must not become the
+	// default output with nothing there. Who has loudspeakers there chooses it once.
+	if (kind == kAnaHDALine && !hda->lineEmpty)
+		return true;
 	source = input() ? IOAudioSelectorControl::createInputSelector(sourceCode(), kIOAudioControlChannelIDAll,
 								       kIOAudioControlChannelNameAll) :
 			   IOAudioSelectorControl::createOutputSelector(sourceCode(), kIOAudioControlChannelIDAll,
@@ -1350,7 +1559,7 @@ void AnathemaHDAEngine::showOutput()
 		source->removeAvailableSelection(was);
 		n->release();
 	}
-	if (level && (n = OSNumber::withNumber((UInt32)hda->volumes[hda->useHP], 32))) {
+	if (level && (n = OSNumber::withNumber((UInt32)hda->volumes[way()], 32))) {
 		level->hardwareValueChanged(n);
 		n->release();
 	}
@@ -1447,6 +1656,12 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	} else if (kind == kAnaHDAScreen) {
 		if (!connectScreen())
 			return kIOReturnError;
+	} else if (hda->split && kind != kAnaHDADigital) {
+		running = true;
+		if (!hda->connectOutputs()) {
+			running = false;
+			return kIOReturnError;
+		}
 	} else {
 		c->dacs.cur = kind == kAnaHDADigital ? 1 : 0;
 		if (azalia_codec_connect_stream(c, AUMODE_PLAY, tag, fmt))
@@ -1477,6 +1692,8 @@ IOReturn AnathemaHDAEngine::performAudioEngineStop()
 		hda->closeInput(jack);
 	} else if (kind == kAnaHDAScreen) {
 		hda->hdmi.stop(hda->screens[jack].pin);
+	} else if (hda->split && kind != kAnaHDADigital) {
+		hda->connectOutputs();
 	} else {
 		c->dacs.cur = kind == kAnaHDADigital ? 1 : 0;
 		azalia_codec_disconnect_stream(c, AUMODE_PLAY);
@@ -1544,7 +1761,7 @@ IOReturn AnathemaHDAEngine::volumeChanged(OSObject *target, IOAudioControl *, SI
 	if (e->input())
 		e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted);
 	else
-		e->hda->setVolume(v);
+		e->hda->setVolume(e->way(), v);
 	LOG("%s: volume %d", e->sourceName(), (int)v);
 	return kIOReturnSuccess;
 }
@@ -1556,7 +1773,7 @@ IOReturn AnathemaHDAEngine::muteChanged(OSObject *target, IOAudioControl *, SInt
 	if (e->input())
 		e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0);
 	else
-		e->hda->setMute(v != 0);
+		e->hda->setMute(e->kind == kAnaHDALine, v != 0);
 	LOG("%s: mute %d", e->sourceName(), (int)v);
 	return kIOReturnSuccess;
 }
