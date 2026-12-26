@@ -25,6 +25,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
 #include "refresh_pace.h"
+#include "vmrpc_core.h"
 #include "probe_policy.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -69,6 +70,14 @@ class AnathemaFB : public IOFramebuffer {
 	// only sees guest memory that is transferred, so the frame goes to the host on this timer
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
+	// VMware: the host tells the size of the VM's window (vmrpc_core.h). A loop of its own: offering a size waits for IOFramebuffer
+	IOWorkLoop *toolsLoop;
+	IOTimerEventSource *toolsTimer;
+	VmScreenTools *tools;
+	void startTools();
+	void stopTools();
+	static void toolsTick(OSObject *owner, IOTimerEventSource *t);
+	bool offerSize(uint32_t w, uint32_t h);
 	FBRefreshPace pace;
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
@@ -291,6 +300,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
+	if (hw.kind == kFBSvga) startTools();
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -329,6 +339,7 @@ void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	stopInterrupts();
+	stopTools();
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -459,6 +470,7 @@ void AnathemaFB::free()
 	intelFree(&hw);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
+	stopTools();
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	OSSafeReleaseNULL(hw.apertureMap);
@@ -522,22 +534,79 @@ IOReturn AnathemaFB::setProperties(OSObject *properties)
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaFBSize")) : nullptr;
 	if (hw.kind != kFBSvga || !n) return IOFramebuffer::setProperties(properties);
 	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
-	uint32_t size = n->unsigned32BitValue();
+	const uint32_t size = n->unsigned32BitValue();
+	return offerSize(size >> 16, size & 0xffff) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+}
+
+// a size nobody listed: the screen offers it as its own and says that it changed
+bool AnathemaFB::offerSize(uint32_t w, uint32_t h)
+{
+	uint32_t size[2] = {w, h};
 	bool ok = false;
 	auto ask = [](OSObject *o, void *sz, void *res, void *, void *) -> IOReturn {
-		const uint32_t v = *(uint32_t *)sz;
-		*(bool *)res = svgaAskSize(&((AnathemaFB *)o)->hw, v >> 16, v & 0xffff);
+		const uint32_t *v = (const uint32_t *)sz;
+		*(bool *)res = svgaAskSize(&((AnathemaFB *)o)->hw, v[0], v[1]);
 		return kIOReturnSuccess;
 	};
 	IOWorkLoop *wl = getWorkLoop();
-	if (!wl) return kIOReturnNotReady;
-	wl->runAction(ask, this, &size, &ok);
-	FB_LOG("svga: size %ux%u asked for: %s", size >> 16, size & 0xffff, ok ? "offered" : "refused");
-	if (!ok) return kIOReturnUnsupportedMode;
+	if (!wl) return false;
+	wl->runAction(ask, this, size, &ok);
+	FB_LOG("svga: size %ux%u asked for: %s", w, h, ok ? "offered" : "refused");
+	if (!ok) return false;
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	const IrqClient &c = irqClient[1];
 	if (c.proc && c.on) c.proc(c.target, c.ref);
-	return kIOReturnSuccess;
+	return true;
+}
+
+void AnathemaFB::startTools()
+{
+	uint32_t on = 1;
+	PE_parse_boot_argn("anvmtools", &on, sizeof on);
+	if (!on || !VmChannel::present()) {
+		FB_LOG("svga: %s: the screen keeps the size chosen in macOS", on ? "no VMware host behind the port" : "anvmtools=0");
+		return;
+	}
+	tools = IONew(VmScreenTools, 1);
+	if (!tools) return;
+	*tools = VmScreenTools();
+	toolsLoop = IOWorkLoop::workLoop();
+	toolsTimer = IOTimerEventSource::timerEventSource(this, toolsTick);
+	if (toolsLoop && toolsTimer && toolsLoop->addEventSource(toolsTimer) == kIOReturnSuccess) toolsTimer->setTimeoutMS(100);
+	else stopTools();
+}
+
+void AnathemaFB::stopTools()
+{
+	if (toolsTimer) {
+		toolsTimer->cancelTimeout();
+		if (toolsLoop) toolsLoop->removeEventSource(toolsTimer);      // waits for a tick that runs
+	}
+	OSSafeReleaseNULL(toolsTimer);
+	OSSafeReleaseNULL(toolsLoop);
+	if (tools) {
+		tools->in.stop();
+		IODelete(tools, VmScreenTools, 1);
+		tools = nullptr;
+	}
+}
+
+void AnathemaFB::toolsTick(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	VmScreenTools &v = *fb->tools;
+	if (fb->poweredOff) { t->setTimeoutMS(VmScreenTools::kErrorMs); return; }
+	const bool greeted = v.greeted, told = v.told;
+	const uint32_t ms = v.tick();
+	if (!greeted && v.greeted) FB_LOG("svga: VMware's message channel is open");
+	if (!told && v.told) {
+		FB_LOG("svga: the host sends the size of its window");
+		fb->setProperty("AnathemaFBFollowsWindow", true);
+	}
+	if (!ms) FB_LOG("svga: the host has no message channel: the screen keeps the size chosen in macOS");
+	uint32_t w, h;
+	if (v.size(&w, &h)) fb->offerSize(w < 640 ? 640 : w, h < 480 ? 480 : h);
+	if (ms) t->setTimeoutMS(ms);
 }
 
 // "AnathemaFBModeSize" = {Width, Height}: the current mode's size in pixels (IOFBCurrentPixelCount counts the
