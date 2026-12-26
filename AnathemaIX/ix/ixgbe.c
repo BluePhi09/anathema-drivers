@@ -1359,7 +1359,9 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 		eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
 
 		/* Request EEPROM Access */
-		eec |= IXGBE_EEC_REQ;
+		/* not selected, clock low, whatever the register said */
+		eec |= IXGBE_EEC_REQ | IXGBE_EEC_CS;
+		eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
 		IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 
 		for (i = 0; i < IXGBE_EEPROM_GRANT_ATTEMPTS; i++) {
@@ -1371,7 +1373,8 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 
 		/* Release if grant not acquired */
 		if (!(eec & IXGBE_EEC_GNT)) {
-			eec &= ~IXGBE_EEC_REQ;
+			eec |= IXGBE_EEC_CS;
+			eec &= ~(IXGBE_EEC_REQ | IXGBE_EEC_SK | IXGBE_EEC_DI);
 			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 			DEBUGOUT("Could not acquire EEPROM grant\n");
 
@@ -1381,6 +1384,11 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 
 		/* Setup EEPROM for Read/Write */
 		if (status == IXGBE_SUCCESS) {
+			eec |= IXGBE_EEC_CS;
+			eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
+			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
+			IXGBE_WRITE_FLUSH(hw);
+			usec_delay(1);
 			/* Clear CS and SK */
 			eec &= ~(IXGBE_EEC_CS | IXGBE_EEC_SK);
 			IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
@@ -1560,6 +1568,7 @@ void ixgbe_standby_eeprom(struct ixgbe_hw *hw)
 
 	/* Toggle CS to flush commands */
 	eec |= IXGBE_EEC_CS;
+	eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
 	IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 	IXGBE_WRITE_FLUSH(hw);
 	usec_delay(1);

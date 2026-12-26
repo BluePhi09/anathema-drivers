@@ -6677,6 +6677,22 @@ em_shift_in_ee_bits(struct em_hw *hw, uint16_t count)
 
 	return data;
 }
+/*
+ * The EEPROM is not selected and the clock is low. EECD is read back before
+ * it is written, and one wrong answer (all ones, say) would give the EEPROM a
+ * start bit of its own: the read command after it is then an erase command.
+ */
+static uint32_t
+em_eecd_idle(struct em_hw *hw, uint32_t eecd)
+{
+	eecd &= ~(E1000_EECD_SK | E1000_EECD_DI);
+	if (hw->eeprom.type == em_eeprom_microwire)
+		eecd &= ~E1000_EECD_CS;
+	else if (hw->eeprom.type == em_eeprom_spi)
+		eecd |= E1000_EECD_CS;
+	return eecd;
+}
+
 /******************************************************************************
  * Prepares EEPROM for access
  *
@@ -6699,7 +6715,7 @@ em_acquire_eeprom(struct em_hw *hw)
 	if ((hw->mac_type != em_82573) && (hw->mac_type != em_82574)) {
 		/* Request EEPROM Access */
 		if (hw->mac_type > em_82544) {
-			eecd |= E1000_EECD_REQ;
+			eecd = em_eecd_idle(hw, eecd) | E1000_EECD_REQ;
 			E1000_WRITE_REG(hw, EECD, eecd);
 			eecd = E1000_READ_REG(hw, EECD);
 			while ((!(eecd & E1000_EECD_GNT)) &&
@@ -6709,7 +6725,7 @@ em_acquire_eeprom(struct em_hw *hw)
 				eecd = E1000_READ_REG(hw, EECD);
 			}
 			if (!(eecd & E1000_EECD_GNT)) {
-				eecd &= ~E1000_EECD_REQ;
+				eecd = em_eecd_idle(hw, eecd) & ~E1000_EECD_REQ;
 				E1000_WRITE_REG(hw, EECD, eecd);
 				DEBUGOUT("Could not acquire EEPROM grant\n");
 				em_swfw_sync_release(hw, E1000_SWFW_EEP_SM);
@@ -6720,14 +6736,20 @@ em_acquire_eeprom(struct em_hw *hw)
 
 	/* Setup EEPROM for Read/Write */
 	if (eeprom->type == em_eeprom_microwire) {
-		/* Clear SK and DI */
-		eecd &= ~(E1000_EECD_DI | E1000_EECD_SK);
+		/* Clear CS, SK and DI */
+		eecd = em_eecd_idle(hw, eecd);
 		E1000_WRITE_REG(hw, EECD, eecd);
+		E1000_WRITE_FLUSH(hw);
+		usec_delay(1);
 
 		/* Set CS */
 		eecd |= E1000_EECD_CS;
 		E1000_WRITE_REG(hw, EECD, eecd);
 	} else if (eeprom->type == em_eeprom_spi) {
+		eecd = em_eecd_idle(hw, eecd);
+		E1000_WRITE_REG(hw, EECD, eecd);
+		E1000_WRITE_FLUSH(hw);
+		usec_delay(1);
 		/* Clear SK and CS */
 		eecd &= ~(E1000_EECD_CS | E1000_EECD_SK);
 		E1000_WRITE_REG(hw, EECD, eecd);
@@ -6773,7 +6795,7 @@ em_standby_eeprom(struct em_hw *hw)
 		usec_delay(eeprom->delay_usec);
 	} else if (eeprom->type == em_eeprom_spi) {
 		/* Toggle CS to flush commands */
-		eecd |= E1000_EECD_CS;
+		eecd = em_eecd_idle(hw, eecd);
 		E1000_WRITE_REG(hw, EECD, eecd);
 		E1000_WRITE_FLUSH(hw);
 		usec_delay(eeprom->delay_usec);
