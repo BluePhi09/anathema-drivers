@@ -344,8 +344,17 @@ void scan_destroy(ScanPipe *p)
     IOLockLock(p->lock);
     p->quit = true;
     IOLockWakeup(p->lock, &p->q, false);
-    while (!p->ended) IOLockSleep(p->lock, &p->ended, THREAD_UNINT);
+    // The thread copies with the card, inside NVIDIA's code. If that does not come back, the pipe stays: the kext is never
+    // unloaded (gpu.cpp), so the thread finds everything where it was.
+    const uint64_t end = mk_now_ns() + 10 * 1000000000ull;
+    while (!p->ended && mk_now_ns() < end) {
+        uint64_t until;
+        clock_interval_to_deadline(100, kMillisecondScale, &until);
+        IOLockSleepDeadline(p->lock, &p->ended, until, THREAD_UNINT);
+    }
+    const bool ended = p->ended;
     IOLockUnlock(p->lock);
+    if (!ended) { mk_log("display pipe: its thread has not ended in 10 s, it is left behind"); return; }
     scan_release(p);                                    // one that came in between
     card_copy_destroy(p->card);
     IOLockFree(p->lock);
@@ -451,6 +460,7 @@ IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg)
     if (!p) return kIOReturnNotReady;
     IOLockLock(p->lock);
     p->fn = nullptr;                                    // nobody is called with the old fn and the new arg
+    // no limit: the caller frees arg after this. fn is the accelerator's and only signals (dp_frameEvent), the card isn't in it
     while (p->calling) IOLockSleep(p->lock, &p->calling, THREAD_UNINT);
     p->arg = arg;
     p->fn = fn;
