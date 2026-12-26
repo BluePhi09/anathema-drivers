@@ -3395,7 +3395,7 @@ void IwlBackend::ctlLoop()
 		if (got & EV_WOKE) {
 			if (!up && !blocked) {
 				LOG("the machine is awake again: the card starts anew");
-				client->wifiFatalError(kWiFiErrIO);
+				client->wifiFatalError(kWiFiErrSlept);
 			}
 			continue;
 		}

@@ -14,6 +14,7 @@
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
 #include "anx_beacon.h"
+#include "../../shared/start_again.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -150,8 +151,12 @@ private:
 	/* event 39 every 5 s while connected (03 §3.15, 05 §4.2): without it WCL declares missed beacons after 60 s */
 	IOTimerEventSource *lqmTimer = nullptr;
 	IOTimerEventSource *restartTimer = nullptr;
-	int restartFails = 0;
-	void restartLater();
+	AnxRestartPlan plan;
+	bool startAgain = false;                /* start() failed for the card's sake */
+	IOReturn quietGated();
+	bool going = false;                     /* teardown() began: no handler starts anything any more */
+	void restartLater(bool failed = true);
+	void restartIn(int ms);
 	void restartTick(IOTimerEventSource *t);
 	void stopScan();
 	void radioIsUp();

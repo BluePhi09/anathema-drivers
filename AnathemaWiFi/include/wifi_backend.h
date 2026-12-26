@@ -30,6 +30,7 @@ namespace anxwifi {
 enum : int {
 	kWiFiOK = 0,
 	kWiFiErrIO = -5,          /* the device or its firmware failed */
+	kWiFiErrSlept = -4,       /* (1.7) wifiFatalError() only: nothing failed, the machine slept and the card has to be started again */
 	kWiFiErrNoMem = -12,
 	kWiFiErrBusy = -16,       /* another operation (scan, join) is in progress, or the TX ring is full */
 	kWiFiErrInval = -22,

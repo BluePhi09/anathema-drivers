@@ -45,7 +45,7 @@ W=src/mlme/start_gate.h
 for m in INTEL MEDIATEK QUALCOMM; do
 	try $m $W 'busy() && ms' 'false && ms'
 	try $m $W 'return state == kLate;' 'return false;'
-	try $m $W '			slept = true;' ''
+	for k in 1 2; do try $m $W '			slept = true;'  ';' $k; done
 	try $m $W '		if (!asleep)' '		if (true)'
 done
 for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do

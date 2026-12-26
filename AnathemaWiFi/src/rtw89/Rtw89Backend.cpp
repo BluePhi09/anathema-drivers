@@ -1342,7 +1342,7 @@ void Rtw89Backend::ctlLoop()
 		__sync_synchronize();
 		if ((got & EV_WOKE) && !up) {
 			ctlBusy = false;
-			client->wifiFatalError(kWiFiErrIO);
+			client->wifiFatalError(kWiFiErrSlept);
 			continue;
 		}
 		if (!up) {

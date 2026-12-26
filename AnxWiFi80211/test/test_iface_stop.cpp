@@ -13,8 +13,14 @@ static void thread_call_cancel_wait(thread_call_t) {}
 static void thread_call_free(thread_call_t) {}
 static void anx_CCPipe_stopPipe(void *) {}
 struct IOService {};
-struct Timer { void cancelTimeout() {} };
-struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; } };
+static bool gateShut;
+struct IOTimerEventSource { bool on = true; void cancelTimeout() {} void disable() { CHECK(gateShut); on = false; } };
+typedef IOTimerEventSource Timer;
+struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; }
+	template <class A, class T> int runAction(A a, T *me) { gateShut = true; int r = (me->*a)(); gateShut = false; return r; } };
+#define OSMemberFunctionCast(type, me, f) f
+#define kIOReturnSuccess 0
+typedef int IOReturn;
 
 struct AnxWiFiController;
 struct Family : IOService {
@@ -30,12 +36,14 @@ struct AnxStaInterface : Family {
 	void stop(IOService *provider);
 	void detach(IOService *) { detached++; }
 };
-struct Backend { void disconnect(int) {} void powerOff() {} };
+struct Backend { bool *quiet; Timer *t; void disconnect(int) { CHECK(*quiet && !t->on && !gateShut); } void powerOff() {} };
 struct Controller : IOService { void stop(IOService *) {} };
 struct AnxWiFiController : Controller {
 	typedef Controller super;
 	IOWorkLoop loop, *wq = &loop;
 	IOWorkLoop *getWorkQueue() { return wq; }
+	IOReturn quietGated();
+	bool going = false;
 	Backend *be = nullptr;
 	AnxStaInterface *iface = nullptr;
 	bool ifaceStarted = true, ifaceInFamily = true, ifaceAttached = true, baseStarted = true, pipesStarted = false;
@@ -66,6 +74,11 @@ int main()
 		AnxWiFiController c; AnxStaInterface i; IOService pci;
 		c.iface = &i; i.ctl = &c; c.ifaceStarted = c.ifaceInFamily = false; baseStops = letGo = detached = 0;
 		c.teardown(&pci); CHECK(baseStops == 0); CHECK(detached == 1); CHECK(letGo == 0);
+	}
+	{	/* a restart of the card may be waiting: it must not run while the interface and the backend go */
+		AnxWiFiController c; AnxStaInterface i; IOService pci; Timer t;
+		c.iface = &i; i.ctl = &c; c.restartTimer = &t; c.be = new Backend{&c.going, &t};
+		c.teardown(&pci); CHECK(c.going); CHECK(!t.on);
 	}
 	printf("interface stop: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;

@@ -125,6 +125,13 @@ template <class B> static void downsDuring(B *b)
 	for (int hangs = 0; hangs < 2; hangs++)
 		for (int n = 1; downDuring(b, n, hangs, true); n += 1 + n / 8) stops++;
 	NEED(stops > 1, "a stop has no waits");
+	/* the front end asks for a start in the middle of the sleep, for a card that was off before: refused, and made up for */
+	b->up = b->slept = false; b->events = 0;
+	kitSleepWake(kitSleepWakeOf, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+	NEED(b->powerOn() != kWiFiOK, "a start while the machine sleeps");
+	kitSleepWake(kitSleepWakeOf, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+	NEED(b->events & EV_WOKE, "a start that sleep refused is forgotten");
+	b->events = 0;
 	printf("sleep during a start: %d times, up to wait %d; during a stop: %d times\n", count, last, stops);
 }
 #endif

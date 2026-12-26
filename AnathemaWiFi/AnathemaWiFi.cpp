@@ -26,6 +26,7 @@
 #include "include/wifi_backend.h"
 #include "src/wpa/wpa.h"
 #include "../shared/fw_file.h"
+#include "../shared/start_again.h"
 #include <sys/random.h>
 
 extern "C" {
@@ -167,8 +168,12 @@ private:
 	volatile bool linkUp = false;
 	volatile bool joining = false;
 	uint32_t joinAttempts = 0;
+	bool startAgain = false;              /* start() failed for the card's sake */
 	volatile bool recovering = false;     /* the firmware died: power it on again from joinTick */
-	uint32_t recoveries = 0, restartFails = 0;
+	uint32_t recoveries = 0;
+	AnxRestartPlan plan;
+	void recoverLater();
+	static uint64_t uptimeMs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns / 1000000; }
 	volatile uint32_t txStalls = 0, txWakes = 0;   /* TX ring full (output queue stalled), restarts */
 	uint64_t joinStarted = 0;
 	uint8_t txBuf[2048];
@@ -242,7 +247,10 @@ bool AnathemaWiFi::start(IOService *provider)
 			LOG("the radio is switched off");
 		} else if (r) {
 			LOG("power on failed (%d)", r);
+			startAgain = true;
 			goto fail;
+		} else {
+			plan.up(uptimeMs());
 		}
 	}
 	{
@@ -339,13 +347,16 @@ bool AnathemaWiFi::start(IOService *provider)
 	/* join right away (configd brings the interface up later; DHCP starts once the link is active) */
 	if (haveJoin)
 		joinTimer->setTimeoutMS(100);
+	anxStarted(provider);
 	return true;
 
 fail:
 	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
 	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
-	anxFwAwait(provider, "AnathemaWiFi");   /* if only its firmware was missing, the card is matched again with it */
+	/* if only its firmware was missing, the card is matched again with it; a card that did not start, after a pause */
+	if (!anxFwAwait(provider, "AnathemaWiFi") && startAgain)
+		anxStartAgain(provider, "AnathemaWiFi");
 	return false;
 }
 
@@ -358,13 +369,13 @@ void AnathemaWiFi::stop(IOService *provider)
 	}
 	if (joinTimer) {
 		joinTimer->cancelTimeout();
-		workLoop->removeEventSource(joinTimer);
-		OSSafeReleaseNULL(joinTimer);
+		joinTimer->disable();
+		workLoop->removeEventSource(joinTimer);         /* released below: until it is deleted the backend sets it (fatalError()) */
 	}
 	if (eapolTimer) {
 		eapolTimer->cancelTimeout();
+		eapolTimer->disable();
 		workLoop->removeEventSource(eapolTimer);
-		OSSafeReleaseNULL(eapolTimer);
 	}
 	if (netif) {
 		detachInterface(netif, true);
@@ -375,6 +386,8 @@ void AnathemaWiFi::stop(IOService *provider)
 		delete be;
 		be = nullptr;
 	}
+	OSSafeReleaseNULL(joinTimer);
+	OSSafeReleaseNULL(eapolTimer);
 	if (pci)
 		pci->close(this);
 	super::stop(provider);
@@ -411,15 +424,10 @@ void AnathemaWiFi::joinTick(IOTimerEventSource *t)
 		if (r == kWiFiErrRadioOff)
 			return;                         /* radioBlocked(0) comes when it may */
 		if (r) {
-			if (++restartFails < 5) {
-				recovering = true;
-				t->setTimeoutMS(2000);
-			} else {
-				LOG("the firmware does not restart: giving up (net.anxwifi.power=1 tries again)");
-			}
+			recoverLater();
 			return;
 		}
-		restartFails = 0;
+		plan.up(uptimeMs());
 		joinAttempts = 0;
 	}
 	if (!haveJoin || !be->isPoweredOn())
@@ -952,6 +960,7 @@ IOReturn AnathemaWiFi::applyPower(void *onp)
 	if (!on) {
 		LOG("power off (sysctl)");
 		joinTimer->cancelTimeout();
+		recovering = false;
 		be->powerOff();
 		joining = false;
 		if (linkUp)
@@ -961,10 +970,15 @@ IOReturn AnathemaWiFi::applyPower(void *onp)
 		return kIOReturnSuccess;
 	}
 	LOG("power on (sysctl)");
+	plan.fresh();
 	int r = be->powerOn();
 	LOG("power on: %d", r);
-	if (r)
+	if (r) {
+		if (r != kWiFiErrRadioOff)
+			recoverLater();
 		return kIOReturnIOError;
+	}
+	plan.up(uptimeMs());
 	joinAttempts = 0;
 	if (haveJoin)
 		joinTimer->setTimeoutMS(100);
@@ -991,8 +1005,19 @@ void AnathemaWiFi::radioBlocked(int why)
 		linkChanged(kLinkDown, kWiFiErrRadioOff);
 		return;
 	}
-	recovering = true;
-	joinTimer->setTimeoutMS(500);
+	plan.fresh();
+	recoverLater();
+}
+
+/* the pauses grow and there is an end (start_again.h) */
+void AnathemaWiFi::recoverLater()
+{
+	int ms = plan.next(uptimeMs());
+	recovering = ms >= 0;
+	if (recovering)
+		joinTimer->setTimeoutMS(ms);
+	else
+		LOG("the firmware does not restart: giving up (net.anxwifi.power=1 tries again)");
 }
 
 /* the backend stopped after a firmware error (from its control thread): drop the link, restart from joinTick */
@@ -1000,6 +1025,7 @@ void AnathemaWiFi::fatalError(int code)
 {
 	LOG("backend stopped (%d): restarting the firmware", code);
 	linkChanged(kLinkDown, code);
-	recovering = true;
-	joinTimer->setTimeoutMS(500);
+	if (code == kWiFiErrSlept)
+		plan.fresh();
+	recoverLater();
 }

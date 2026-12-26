@@ -6,6 +6,7 @@
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSString.h>
 #include <sys/fcntl.h>
@@ -192,6 +193,7 @@ static bool publish(IOService *nub, uint64_t pins)
 struct Wait {
 	IOService *nub;
 	uint64_t pins;
+	OSKextLoadTag kext;     // held: nothing else keeps the driver loaded while only this thread runs in it
 };
 
 static void waiter(void *arg, wait_result_t)
@@ -219,6 +221,7 @@ static void waiter(void *arg, wait_result_t)
 			t += s;
 	}
 	w.nub->release();
+	OSKextReleaseKextWithLoadTag(w.kext);
 	thread_terminate(current_thread());
 }
 
@@ -238,12 +241,15 @@ bool anxFwAwait(IOService *nub, const char *driver)
 		return false;
 	w->nub = nub;
 	w->pins = pins;
+	w->kext = OSKextGetCurrentLoadTag();
 	nub->retain();
+	OSKextRetainKextWithLoadTag(w->kext);
 	publish(nub, pins);
 	thread_t t;
 	if (kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
 		nub->removeProperty(kMissing);
 		nub->release();
+		OSKextReleaseKextWithLoadTag(w->kext);
 		IOFree(w, sizeof *w);
 		return false;
 	}

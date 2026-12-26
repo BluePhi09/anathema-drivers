@@ -29,6 +29,9 @@ static inline void twoHand()
 static void *twoMain(void *)
 {
 	twoSecond = true;
+	pthread_mutex_lock(&twoLock);
+	while (!twoRuns) pthread_cond_wait(&twoTurn, &twoLock);
+	pthread_mutex_unlock(&twoLock);
 	twoWork();
 	pthread_mutex_lock(&twoLock);
 	twoLives = twoRuns = false; pthread_cond_broadcast(&twoTurn);
