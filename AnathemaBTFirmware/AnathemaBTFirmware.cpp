@@ -146,7 +146,9 @@ int AnathemaBTFirmware::opControl(void *c, const uint8_t *d, uint32_t n, uint32_
 	if (n > kBuf || me->gone)
 		return -1;
 	memcpy(me->ioBuf->getBytesNoCopy(), d, n);
-	IOReturn r = me->dev->deviceRequest(me, q, me->ioBuf, done, ms);
+	/* through the interface: the device keeps a reference to whoever asks it directly until it is unplugged, and we could
+	 * not be unloaded (26C62) */
+	IOReturn r = me->intf->deviceRequest(q, me->ioBuf, done, ms);
 	return r == kIOReturnSuccess && done == n ? (int)n : timedOut(r) ? BTFW_TIMEOUT : -1;
 }
 
@@ -234,7 +236,7 @@ int AnathemaBTFirmware::opSetup(void *c, uint8_t type, uint8_t request, uint16_t
 		return -1;
 	if (!(type & 0x80))
 		memcpy(me->ioBuf->getBytesNoCopy(), buf, n);
-	IOReturn r = me->dev->deviceRequest(me, q, me->ioBuf, done, ms);
+	IOReturn r = me->intf->deviceRequest(q, me->ioBuf, done, ms);
 	if (r != kIOReturnSuccess && !me->gone)
 		LOG("request %02x %02x %04x %04x: %x", type, request, value, index, r);
 	if (r != kIOReturnSuccess || done > n)
