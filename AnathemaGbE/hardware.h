@@ -1,7 +1,13 @@
 /* BAR0 and descriptor operations shared by the kext and the freestanding QEMU test.
- * The includer provides IODelay, IOSleep and LOG. */
+ * The includer provides LOG, and IODelay and IOSleep or, for waits that end when the card is gone (card), HW_DELAY and
+ * HW_SLEEP, and HW_LOG. */
 #pragma once
 #include "regs.h"
+#ifndef HW_DELAY
+#define HW_DELAY(us) IODelay(us)
+#define HW_SLEEP(ms) IOSleep(ms)
+#define HW_LOG LOG
+#endif
 
 enum { kNumTx = 256, kNumRx = 256, kBufSize = 2048, kRingBytes = 4096, kMaxFrame = 1522, kMaxMulticast = 64 };
 
@@ -10,26 +16,29 @@ enum Mac { kMac82540, kMac82574, kMacLPT, kMacSPT, kMacCNP };
 struct GbeHardware {
     volatile uint8_t *regs;
     Mac mac;
+    struct AnaCard *card;
 
     bool isPch() const { return mac != kMac82540 && mac != kMac82574; }
     uint32_t rr(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
     void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
     void flush() { (void)rr(R_STATUS); }
+    void delay(uint32_t us) { HW_DELAY(us); }
+    void sleep(uint32_t ms) { HW_SLEEP(ms); }
 
     bool poll(uint32_t reg, uint32_t mask, uint32_t want, uint32_t ms) {
         for (uint32_t i = 0; i <= ms * 10; i++) {
             if ((rr(reg) & mask) == want) return true;
-            IODelay(100);
+            HW_DELAY(100);
         }
         return false;
     }
 
     bool acquireSwflag() {
-        if (!poll(R_EXTCNF_CTRL, EXTCNF_SWFLAG, 0, 100)) { LOG("SWFLAG stuck held"); return false; }
+        if (!poll(R_EXTCNF_CTRL, EXTCNF_SWFLAG, 0, 100)) { HW_LOG("SWFLAG stuck held"); return false; }
         wr(R_EXTCNF_CTRL, rr(R_EXTCNF_CTRL) | EXTCNF_SWFLAG);
         if (!poll(R_EXTCNF_CTRL, EXTCNF_SWFLAG, EXTCNF_SWFLAG, 1000)) {
             releaseSwflag();
-            LOG("could not take SWFLAG (FWSM 0x%08x)", rr(R_FWSM));
+            HW_LOG("could not take SWFLAG (FWSM 0x%08x)", rr(R_FWSM));
             return false;
         }
         return true;
@@ -41,11 +50,11 @@ struct GbeHardware {
         wr(R_MDIC, (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_READ);
         uint32_t v = 0;
         for (int i = 0; i < 640; i++) {
-            IODelay(50);
+            HW_DELAY(50);
             v = rr(R_MDIC);
             if (v & MDIC_READY) break;
         }
-        if (isPch()) IODelay(100);   /* back-to-back MDIC cycles can corrupt the Kumeran in-band link */
+        if (isPch()) HW_DELAY(100);   /* back-to-back MDIC cycles can corrupt the Kumeran in-band link */
         if (!(v & MDIC_READY) || (v & MDIC_ERROR)) return false;
         *val = v & MDIC_DATA_MASK;
         return true;
@@ -55,11 +64,11 @@ struct GbeHardware {
         wr(R_MDIC, val | (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_WRITE);
         uint32_t v = 0;
         for (int i = 0; i < 640; i++) {
-            IODelay(50);
+            HW_DELAY(50);
             v = rr(R_MDIC);
             if (v & MDIC_READY) break;
         }
-        if (isPch()) IODelay(100);
+        if (isPch()) HW_DELAY(100);
         return (v & MDIC_READY) && !(v & MDIC_ERROR);
     }
 
@@ -95,24 +104,24 @@ struct GbeHardware {
         wr(R_RCTL, 0);
         wr(R_TCTL, TCTL_PSP);
         flush();
-        IOSleep(10);
+        HW_SLEEP(10);
 
         if (mac == kMac82540) {
             /* Conventional PCI has no PCIe master-disable handshake, SWFLAG or EECD.AUTO_RD.
              * Keep CTRL a single 32-bit write and allow time for the automatic EEPROM reload. */
             wr(R_CTRL, rr(R_CTRL) | CTRL_RST);
-            IOSleep(20);
+            HW_SLEEP(20);
             disableInterrupts();
             return;
         }
         wr(R_CTRL, rr(R_CTRL) | CTRL_GIO_MASTER_DIS);
-        if (!poll(R_STATUS, STATUS_GIO_MASTER_EN, 0, 100)) LOG("PCIe master did not go idle");
+        if (!poll(R_STATUS, STATUS_GIO_MASTER_EN, 0, 100)) HW_LOG("PCIe master did not go idle");
 
         bool flag = acquireSwflag();
         wr(R_CTRL, rr(R_CTRL) | CTRL_RST);   /* MAC only: the PHY keeps the firmware's configuration */
-        IOSleep(20);                         /* the PCH parts must not be touched while the reset runs */
+        HW_SLEEP(20);                         /* the PCH parts must not be touched while the reset runs */
         if (flag && (rr(R_EXTCNF_CTRL) & EXTCNF_SWFLAG)) releaseSwflag();
-        if (mac == kMac82574 && !poll(R_EECD, R_EECD_AUTO_RD, R_EECD_AUTO_RD, 200)) LOG("EEPROM auto read did not finish");
+        if (mac == kMac82574 && !poll(R_EECD, R_EECD_AUTO_RD, R_EECD_AUTO_RD, 200)) HW_LOG("EEPROM auto read did not finish");
 
         disableInterrupts();
     }
@@ -122,7 +131,7 @@ struct GbeHardware {
         if (mac != kMac82540 && !acquireSwflag()) return;
         phyWrite(MII_ANAR, advertise | ANAR_SEL_8023);   /* no PAUSE: flow control stays off */
         phyWrite(MII_GTCR, advertise1000);
-        if (!phyWrite(MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART)) LOG("could not restart autonegotiation");
+        if (!phyWrite(MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART)) HW_LOG("could not restart autonegotiation");
         if (mac != kMac82540) releaseSwflag();
     }
 
