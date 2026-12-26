@@ -46,6 +46,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/ccmp_replay.h"
 #include "../iwl/bss_params.h"
 #include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 
 extern "C" void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -272,6 +273,7 @@ public:
 	WiFiScanRequest wanted = {};                            /* the network last scanned for by name: kept in the list */
 	uint32_t scansShown = 0;
 	int slotFor(const WiFiScanResult &r) const;
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void apSays(const uint8_t *ies, uint32_t len, uint16_t capability);
@@ -1681,6 +1683,15 @@ int QwxBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	return kWiFiOK;
 }
 
+/* a leave, another join or the end of the driver came while we ask */
+bool QwxBackend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
+}
+
 int QwxBackend::doJoin(const WiFiJoinParams &p)
 {
 	if (linkState != kLinkDown)
@@ -1767,10 +1778,10 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 
 	/* authentication: open system */
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		static const uint8_t open[6] = { 0, 0, 1, 0, 0, 0 };    /* algorithm 0, transaction 1, status 0 */
 		sendMgmt(0x00b0, open, sizeof open);
-		if (waitEvents(EV_AUTH, 400) & EV_AUTH) {
+		if (waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH) {
 			IOLockLock(evLock);
 			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
 			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
@@ -1783,6 +1794,11 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("authentication timed out");
@@ -1799,9 +1815,9 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 		return wifiErr(r);
 	}
 	ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		sendAssoc(p);
-		if (waitEvents(EV_ASSOC, 400) & EV_ASSOC) {
+		if (waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
@@ -1813,6 +1829,11 @@ int QwxBackend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");

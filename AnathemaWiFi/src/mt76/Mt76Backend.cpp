@@ -54,6 +54,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -83,7 +84,7 @@ enum {
 	kBeaconLossMs = 8000,
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,
-	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
+	kJoinRocMs = 1000,          /* stay on the AP's channel; renewed while the AP is asked again (join_tries.h) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
 	kGroupKeyRestMs = 10,       /* from the old group key's end to the last frame it decrypted on the ring */
@@ -305,6 +306,7 @@ public:
 	volatile bool leaving = false;          /* the access point announced a move: this link is over */
 	uint16_t lastSeq[kNoTid + 1];
 	bool staAdded = false, bssSet = false, rocHeld = false;
+	uint64_t rocSince = 0;                /* when the firmware last granted the channel */
 	bool keysSet = false, externalSupplicant = false, openNet = false;
 	struct anx_wpa wpa;
 	uint8_t mgmtFrame[512];
@@ -420,6 +422,7 @@ public:
 	int sendMgmt(uint8_t fc0, const uint8_t *body, uint32_t len);
 
 	int doScan(const WiFiScanRequest &q);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void leave();
@@ -2658,6 +2661,7 @@ int Mt76Backend::roc(bool on)
 			LOG("join: the firmware did not grant the channel");
 			return kWiFiErrTimeout;
 		}
+		rocSince = nowMs();
 		return kWiFiOK;
 	}
 	if (!rocHeld)
@@ -2970,6 +2974,15 @@ void Mt76Backend::forgetBss(const uint8_t *bssid)
 			b.valid = false;
 }
 
+/* a leave, another join or the end of the driver came while we ask */
+bool Mt76Backend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
+}
+
 int Mt76Backend::doJoin(const WiFiJoinParams &p)
 {
 	if (linkState != kLinkDown)
@@ -3044,10 +3057,17 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		return r;
 	}
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		if (joinStayShort(nowMs(), rocSince, kJoinRocMs)) {
+			roc(false);
+			if ((r = roc(true))) {
+				doDisconnect(1, false);
+				return r;
+			}
+		}
 		uint8_t body[6] = { 0, 0, 1, 0, 0, 0 };         /* open system, first frame */
 		sendMgmt(0xb0, body, sizeof body);
-		if (waitEvents(EV_AUTH, 300) & EV_AUTH) {
+		if (waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH) {
 			IOLockLock(evLock);
 			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
 			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
@@ -3060,6 +3080,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("authentication timed out");
@@ -3097,9 +3122,16 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		return r;
 	}
 	ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		if (joinStayShort(nowMs(), rocSince, kJoinRocMs)) {
+			roc(false);
+			if ((r = roc(true))) {
+				doDisconnect(1, false);
+				return r;
+			}
+		}
 		sendMgmt(0x00, body, o);
-		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
+		if (waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
@@ -3111,6 +3143,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");

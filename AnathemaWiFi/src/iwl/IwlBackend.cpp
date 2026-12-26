@@ -57,6 +57,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../../shared/pci_quiet.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -79,6 +80,7 @@ enum {
 	kStaId = 0,               /* the AP station */
 	kMacId = 0, kPhyId = 0,
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
+	kSessionTu = 900,         /* the firmware stays on the channel for a join; renewed while the AP is asked again (join_tries.h) */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */      /* scan results older than this are not joined without a fresh scan */
 	kTxQuietMs = 100,         /* waiting for an empty queue: no report for so long, then an empty frame goes behind the last */
@@ -265,6 +267,7 @@ public:
 	uint8_t phyChannel = 0;
 	bool macAssoc = false;                /* the MAC context says associated */
 	bool sessionOn = false;               /* session protection asked for and not ended yet */
+	uint64_t sessionSince = 0;            /* when the firmware last began to stay on the channel */
 
 	/* what the AP asks for: told to the firmware, and what its last beacon said (evLock) */
 	anx_bss_params bssTold{}, bssNow{};
@@ -427,11 +430,13 @@ public:
 	    bool tlcRate = false);
 	/* hooks for a generation whose firmware does these differently (gen1/IwlGen1.inc) */
 	virtual int protectSession();
+	void stayOnChannel();
 	virtual void removePairwiseKey();
 	int finishScan(uint64_t scanStart);
 
 	virtual int fwInit();
 	virtual int doScan(const WiFiScanRequest &r);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	virtual int addContexts(const Bss &b);
@@ -2927,6 +2932,22 @@ void IwlBackend::setLink(uint32_t state, int reason)
 	client->wifiLinkChanged(state, reason);
 }
 
+/* before each try: a new stay when the running one ends within it. An answer that comes in between is kept (EV_AUTH, EV_ASSOC) */
+void IwlBackend::stayOnChannel()
+{
+	if (!joinStayShort(nowMs(), sessionSince, kSessionTu * 1024 / 1000))
+		return;
+	unprotectSession();
+	IOLockLock(evLock);
+	events &= ~EV_SESSION_START;
+	IOLockUnlock(evLock);
+	sessionOn = true;
+	int r = protectSession();
+	if (r || !(waitEvents(EV_SESSION_START, kJoinAnswerMs) & EV_SESSION_START))
+		LOG("join: the stay on the channel was not renewed (%d), going on", r);
+	sessionSince = nowMs();
+}
+
 int IwlBackend::protectSession()
 {
 	iwl_mvm_session_prot_cmd sp;
@@ -2934,8 +2955,17 @@ int IwlBackend::protectSession()
 	sp.id_and_color = kMacId;
 	sp.action = FW_CTXT_ACTION_ADD;
 	sp.conf_id = SESSION_PROTECT_CONF_ASSOC;
-	sp.duration_tu = 900;
+	sp.duration_tu = kSessionTu;
 	return sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp);
+}
+
+/* a leave, another join or the end of the driver came while we ask */
+bool IwlBackend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
 }
 
 int IwlBackend::doJoin(const WiFiJoinParams &p)
@@ -3013,12 +3043,14 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	if ((r = protectSession()) ||
 	    !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
 		LOG("join: no session protection start (%d), going on", r);
+	sessionSince = nowMs();
 
 	/* authentication: open system */
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		stayOnChannel();
 		sendAuth();
-		if (waitEvents(EV_AUTH, 300) & EV_AUTH) {
+		if (waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH) {
 			IOLockLock(evLock);
 			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
 			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
@@ -3033,6 +3065,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			}
 		}
 	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
+	}
 	if (!ok) {
 		LOG("authentication timed out");
 		forgetBss(cur.r.bssid);
@@ -3044,9 +3081,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	IOLockLock(evLock);
 	answerWanted = 0x10;
 	IOLockUnlock(evLock);
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		stayOnChannel();
 		sendAssoc(p);
-		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
+		if (waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
@@ -3058,6 +3096,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");

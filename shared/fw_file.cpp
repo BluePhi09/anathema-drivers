@@ -6,7 +6,6 @@
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <libkern/OSAtomic.h>
-#include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSString.h>
 #include <sys/fcntl.h>
@@ -15,7 +14,7 @@
 #include <sys/vnode_if.h>
 
 enum { kMaxPins = 64 };
-static const uint8_t *volatile gData[kMaxPins];  // set once, after the check, never freed: drivers keep pointers into it
+static const uint8_t *volatile gData[kMaxPins];  // set once, after the check, freed when the kext is unloaded: drivers keep pointers into it
 static uint8_t gSaid[kMaxPins];                  // what the waiting thread has logged about a file: 1 + the reason
 static const char *gDriver;
 static const char kMissing[] = "AnathemaFirmwareMissing";
@@ -27,6 +26,13 @@ struct Need {
 	uint64_t pins;
 };
 static Need gNeed[8];
+
+// The waiting threads run this kext's code and hold what they wait for, which can be an object of the driver: the kernel then
+// refuses to unload the kext. anxFwGone() ends the thread of one card, anxFwStop() all of them.
+static IOLock *volatile gLock;
+static unsigned gWaiters;       // under gLock, as all of these
+static IOService *gHeld[8];     // what they hold
+static bool gStop;
 
 static void noteNeed(uint64_t pins)
 {
@@ -193,20 +199,65 @@ static bool publish(IOService *nub, uint64_t pins)
 struct Wait {
 	IOService *nub;
 	uint64_t pins;
-	OSKextLoadTag kext;     // held: nothing else keeps the driver loaded while only this thread runs in it
+	uint32_t ms;            // 0: wait for the files `pins`. Otherwise a pause before the card is matched again
 };
+
+// gLock is held in both
+static bool enter(IOService *nub)
+{
+	for (auto &h : gHeld)
+		if (!h) {
+			h = nub;
+			gWaiters++;
+			return true;
+		}
+	return false;
+}
+
+static void leave(IOService *nub)
+{
+	for (auto &h : gHeld)
+		if (h == nub) {
+			h = nullptr;
+			gWaiters--;
+			return;
+		}
+}
+
+static bool stopped()
+{
+	IOLockLock(gLock);
+	bool s = gStop;
+	IOLockUnlock(gLock);
+	return s;
+}
+
+static void nap(IOService *nub, uint32_t ms)
+{
+	AbsoluteTime until;
+	clock_interval_to_deadline(ms, kMillisecondScale, reinterpret_cast<uint64_t *>(&until));
+	IOLockLock(gLock);
+	while (!gStop && !nub->isInactive() && IOLockSleepDeadline(gLock, &gStop, until, THREAD_UNINT) != THREAD_TIMED_OUT)
+		;
+	IOLockUnlock(gLock);
+}
 
 static void waiter(void *arg, wait_result_t)
 {
 	Wait w = *(Wait *)arg;
 	IOFree(arg, sizeof w);
-	for (uint32_t t = 0; !w.nub->isInactive();) {
+	if (w.ms) {
+		nap(w.nub, w.ms);
+		if (!w.nub->isInactive() && !stopped())
+			w.nub->registerService();
+	}
+	for (uint32_t t = 0; !w.ms && !w.nub->isInactive() && !stopped();) {
 		// before the root volume is there a path lookup in the kernel has nothing to start from
 		vnode_t root = vfs_rootvnode();
 		if (root) {
 			vnode_put(root);
 			for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
-				if ((w.pins >> i & 1) && !gData[i])
+				if ((w.pins >> i & 1) && !gData[i] && !stopped())
 					load(i);
 			if (!publish(w.nub, w.pins)) {
 				LOG("complete, starting the card");
@@ -216,13 +267,94 @@ static void waiter(void *arg, wait_result_t)
 		}
 		// the Data volume comes within the first minutes; later only the companion app can bring a file
 		uint32_t s = t < 180 ? 2 : 15;
-		IOSleep(s * 1000);
+		nap(w.nub, s * 1000);
 		if (t < 180)
 			t += s;
 	}
+	if (stopped())          // or the next load of the kext believes that somebody waits already, or that the tries are used up
+		w.nub->removeProperty(w.ms ? kAnxStartTries : kMissing);
 	w.nub->release();
-	OSKextReleaseKextWithLoadTag(w.kext);
-	thread_terminate(current_thread());
+	IOLockLock(gLock);
+	leave(w.nub);
+	IOLockWakeup(gLock, &gWaiters, false);
+	IOLockUnlock(gLock);
+	// returning ends the thread in the kernel's code, not in ours
+}
+
+void anxFwGone(IOService *nub)
+{
+	if (!gLock)
+		return;
+	IOLockLock(gLock);
+	IOLockWakeup(gLock, &gStop, false);
+	for (;;) {
+		bool held = false;
+		for (auto h : gHeld)
+			held |= h == nub;
+		if (!held)
+			break;
+		IOLockSleep(gLock, &gWaiters, THREAD_UNINT);
+	}
+	IOLockUnlock(gLock);
+}
+
+void anxFwStop()
+{
+	if (gLock) {
+		IOLockLock(gLock);
+		gStop = true;
+		IOLockWakeup(gLock, &gStop, false);
+		while (gWaiters)
+			IOLockSleep(gLock, &gWaiters, THREAD_UNINT);
+		gStop = false;
+		IOLockUnlock(gLock);
+		IOSleep(100);   // the last thread has a few instructions of ours left after its unlock
+		IOLockFree(gLock);
+		gLock = nullptr;
+	}
+	for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
+		if (gData[i]) {
+			IOFreeAligned(const_cast<uint8_t *>(gData[i]), anx_fw_pins[i].size);
+			gData[i] = nullptr;
+		}
+}
+
+// a thread that holds `nub` until it is done, or until anxFwGone() or anxFwStop()
+static bool hire(IOService *nub, uint64_t pins, uint32_t ms)
+{
+	if (!gLock) {           // two cards may be first at the same time
+		IOLock *l = IOLockAlloc();
+		if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gLock))
+			IOLockFree(l);
+		if (!gLock)
+			return false;
+	}
+	Wait *w = (Wait *)IOMalloc(sizeof *w);
+	if (!w)
+		return false;
+	w->nub = nub;
+	w->pins = pins;
+	w->ms = ms;
+	nub->retain();
+	if (pins)
+		publish(nub, pins);
+	IOLockLock(gLock);
+	bool room = enter(nub);
+	IOLockUnlock(gLock);
+	thread_t t;
+	if (!room || kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
+		IOLockLock(gLock);
+		if (room)
+			leave(nub);
+		IOLockUnlock(gLock);
+		if (pins)
+			nub->removeProperty(kMissing);
+		nub->release();
+		IOFree(w, sizeof *w);
+		return false;
+	}
+	thread_deallocate(t);
+	return true;
 }
 
 bool anxFwAwait(IOService *nub, const char *driver)
@@ -236,23 +368,7 @@ bool anxFwAwait(IOService *nub, const char *driver)
 		before->release();
 		return true;
 	}
-	Wait *w = (Wait *)IOMalloc(sizeof *w);
-	if (!w)
-		return false;
-	w->nub = nub;
-	w->pins = pins;
-	w->kext = OSKextGetCurrentLoadTag();
-	nub->retain();
-	OSKextRetainKextWithLoadTag(w->kext);
-	publish(nub, pins);
-	thread_t t;
-	if (kernel_thread_start(waiter, w, &t) != KERN_SUCCESS) {
-		nub->removeProperty(kMissing);
-		nub->release();
-		OSKextReleaseKextWithLoadTag(w->kext);
-		IOFree(w, sizeof *w);
-		return false;
-	}
-	thread_deallocate(t);
-	return true;
+	return hire(nub, pins, 0);
 }
+
+bool anxFwLater(IOService *nub, uint32_t ms) { return hire(nub, 0, ms ? ms : 1); }
