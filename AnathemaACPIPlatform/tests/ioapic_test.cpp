@@ -180,10 +180,16 @@ static bool masked(int gsi) { return hw.entry[2 * gsi] >> 16 & 1; }
 
 struct OSData { IOInterruptVectorNumber n; const void *getBytesNoCopy() const { return &n; } };
 struct IOInterruptSource { OSData *vectorData; };
-struct IOPlatformExpert { bool atInterruptLevel() { return atInterrupt(); } } gPlatform;
+static std::atomic<bool> sent{false};       // the code asked for client 0's interrupt again: it arrives like any other
+struct IOPlatformExpert {
+    bool atInterruptLevel() { return atInterrupt(); }
+    void send() { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } sent = true; }
+} gPlatform;
 struct IOService {
     virtual ~IOService() {}
     IOPlatformExpert *getPlatform() { return &gPlatform; }
+    IOService *getProvider() { return this; }
+    IOReturn causeInterrupt(int) { gPlatform.send(); return kIOReturnSuccess; }
     IOInterruptSource *_interruptSources = nullptr;
 };
 struct OSSymbol;
@@ -211,6 +217,7 @@ public:
     virtual void initVector(IOInterruptVectorNumber, IOInterruptVector *) = 0;
     virtual void disableVectorHard(IOInterruptVectorNumber, IOInterruptVector *) = 0;
     virtual void enableVector(IOInterruptVectorNumber, IOInterruptVector *) = 0;
+    virtual void causeVector(IOInterruptVectorNumber, IOInterruptVector *) {}
     virtual IOReturn handleInterrupt(void *, IOService *, int) = 0;
     virtual IOInterruptAction getInterruptHandlerAddress() = 0;
     virtual IOReturn unregisterInterrupt(IOService *nub, int source);
@@ -258,6 +265,7 @@ IOReturn IOInterruptController::unregisterInterrupt(IOService *nub, int source) 
 }
 #endif
 
+[[maybe_unused]] static void sendInterrupt(uint32_t, uint32_t vector) { if (vector == kAnIOAPICBase + 4u) gPlatform.send(); }     // client 0's
 #include "ioapic.inc"           // the code under test
 
 // ---------------------------------------------------------------- the clients
@@ -289,6 +297,17 @@ static void interrupt(int i) {
     pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[i].data.n);
 #endif
 }
+// the interrupt the code sent itself, if it did
+template <class P> auto missed(P *p, int) -> decltype(p->amdgpio_missed(), void()) { p->amdgpio_missed(); }
+template <class P> void missed(P *, long) {}
+static void again() {
+    if (!sent.exchange(false)) return;
+#ifdef AMD
+    missed(pic, 0);
+#else
+    pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[0].data.n);
+#endif
+}
 static void level(int i, bool yes) {
 #ifdef AMD
     pic->sc_flags[client[i].data.n] = yes ? LR_GPIO_LEVEL : LR_GPIO_EDGE;
@@ -297,7 +316,7 @@ static void level(int i, bool yes) {
 #endif
 }
 static void fresh() {
-    fault = nullptr;
+    fault = nullptr; sent = false;
     for (auto &c : cpus) { c.buffer.clear(); c.interruptsOff = false; }
 #ifdef AMD
     if (!pic) {
@@ -319,7 +338,7 @@ static void fresh() {
     memset((void *)pic->vectors, 0, kAnIOAPICMaxGSI * sizeof(IOInterruptVector));
     for (int i = 0; i < kAnIOAPICMaxGSI; i++) { hw.entry[2 * i] = 0x10000; hw.entry[2 * i + 1] = 0; pic->flags[i] = 0; }
 #endif
-    for (int i = 0; i < 4; i++) { client[i].make(4 + 5 * i); client[i].state = 0; client[i].disables = false; }
+    for (int i = 0; i < 4; i++) { client[i].make(4 + 5 * i); client[i].state = 0; client[i].disables = false; client[i].calls = 0; }
 }
 // what has to hold once everybody is done
 static const char *settled(int n) {
@@ -363,6 +382,9 @@ static void change0() { leave0(); client[0].state = 0; reg(client[0]); enable(cl
     v->interruptDisabledSoft = 1; v->interruptDisabledHard = 1; v->interruptRegistered = 1;
     if (!was) pic->enableInterrupt(&c, 0);
 }
+static void h0again() { h0(); again(); }
+static void enableToggle0() { enable0(); toggle0(); }
+static void enableLeave0() { enable0(); leave0(); }
 static void come1() { reg(client[1]); enable(client[1]); }
 static void leave1() { pic->unregisterInterrupt(&client[1], 0); }
 #ifdef AMD
@@ -385,7 +407,7 @@ static void nap() {             // sleepMachine: the boot CPU with its interrupt
 static void toggleNapToggle0() { toggle0(); nap(); toggle0(); }
 
 struct Player { int cpu; bool interrupt; void (*body)(); };
-struct Scene { const char *name; int clients, level; bool on, disables; int switches; std::vector<Player> players; bool calls = false; };
+struct Scene { const char *name; int clients, level; bool on, disables; int switches; std::vector<Player> players; bool calls = false, edge = false; };
 static void run1() {
     tasks[current].body();
     drain(tasks[current].cpu); changed();
@@ -427,6 +449,11 @@ static long play(const Scene &s, const char **why) {
         gOrders = false;
         n++;
         if (!fault && !s.calls) fault = settled(s.clients);
+        if (!fault && s.edge) {         // it came, and the pin is enabled now: its client has to hear of it
+            again();
+            if (!pic->vectors[client[0].data.n].interruptDisabledSoft && !client[0].calls) fault = "an edge is lost";
+            if (!fault) fault = settled(s.clients);
+        }
         if (fault) { *why = fault; return n; }
         while (!script.empty() && script.back() + 1 == width[script.size() - 1]) { script.pop_back(); width.pop_back(); }
         if (script.empty()) return n;
@@ -435,12 +462,15 @@ static long play(const Scene &s, const char **why) {
 }
 static int orders() {
     const Scene scenes[] = {
-        {"an interrupt of a disabled pin, while another CPU enables it", 1, 0, false, false, 4, {{0, true, h0}, {1, false, enable0}}},
-        {"the same, enabled at interrupt level", 1, 0, false, false, 4, {{0, true, h0}, {1, true, enable0}}},
-        {"the same on the CPU that enables it", 1, 0, false, false, 4, {{0, true, h0}, {0, false, enable0}}},
+        {"an interrupt of a disabled pin, while another CPU enables it", 1, 0, false, false, 4, {{0, true, h0}, {1, false, enable0}}, false, true},
+        {"the same, enabled at interrupt level", 1, 0, false, false, 4, {{0, true, h0}, {1, true, enable0}}, false, true},
+        {"the same on the CPU that enables it", 1, 0, false, false, 4, {{0, true, h0}, {0, false, enable0}}, false, true},
         {"a level interrupt whose handler disables it, while another CPU enables it", 1, 1, true, true, 4, {{0, true, h0}, {1, false, enable0}}},
         {"two pins, one masked by its interrupt, one enabled elsewhere", 2, 1, false, false, 4, {{0, true, h0}, {1, false, enable1}}},
         {"two pins on one CPU: the interrupt of one comes while the other is enabled", 2, 0, false, false, 4, {{0, true, h0}, {0, false, enable1}}},
+        {"an edge while another CPU disables and enables the pin", 1, 0, true, false, 4, {{0, true, h0}, {1, false, toggle0}}, false, true},
+        {"an edge of a disabled pin, enabled, and disabled and enabled as it comes again", 1, 0, false, false, 3, {{0, true, h0again}, {1, false, enableToggle0}}, false, true},
+        {"an edge of a disabled pin, whose client enables it and leaves", 1, 0, false, false, 4, {{0, true, h0again}, {1, false, enableLeave0}}},
         {"an interrupt while another CPU disables the pin", 1, 0, true, false, 4, {{0, true, h0}, {1, false, disable0}}},
         {"an interrupt while another CPU disables and enables the pin", 1, 1, true, false, 4, {{0, true, h0}, {1, false, toggle0}}},
         {"an interrupt while its client leaves", 1, 0, true, false, 4, {{0, true, h0}, {1, false, leave0}}},

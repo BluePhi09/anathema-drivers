@@ -170,6 +170,7 @@ public:
     // may be called with it held.
     IOSimpleLock *lock;
     volatile bool open[kAnIOAPICMaxGSI];    // the pin is not masked
+    bool missed[kAnIOAPICMaxGSI];           // an edge came while its client had it disabled; with the lock held
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
     void route(UInt32 gsi, bool masked);        // with the lock held
@@ -181,6 +182,7 @@ public:
     virtual void     initVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     enableVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
+    virtual void     causeVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual IOReturn enableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOReturn disableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source) APPLE_KEXT_OVERRIDE;
