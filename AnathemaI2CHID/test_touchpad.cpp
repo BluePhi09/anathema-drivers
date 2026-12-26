@@ -51,29 +51,151 @@ static uint32_t stamp(const AppleTrackpad::Reports &r, unsigned k) { return (uin
 // Pads whose scan time is of no use: it never changes, or only counts the reports. macOS makes no movement out of frames with
 // one time stamp, so the stamps have to follow the clock. A scan time that works is kept, however late the reports are read.
 static void clocks(const Touchpad &t) {
-    enum { kStill, kCounts, kGood, kLate };
-    for (int kind = kStill; kind <= kLate; kind++) {
+    enum { kStill, kCounts, kSteps, kGood, kLate, kStalls };       // kSteps: every fourth report
+    for (int kind = kStill; kind <= kStalls; kind++) {
         TouchAssembler a;
         AppleTrackpad m;
         AppleTrackpad::Reports r;
         m.pad = t;
         uint8_t p[20];
         uint32_t clock = 65000, first = 0, last = 0;        // 100 us; its low 16 bits wrap on the way
-        for (int i = 0; i < 50; i++, clock += 80) {
-            const unsigned scan = kind == kStill ? 1234 : kind == kCounts ? 7 + (unsigned)i : (unsigned)(500 + 80 * i);
-            const uint32_t read = kind == kLate && i >= 20 && i < 40 ? 65000 + 80 * 40 + (uint32_t)i : clock;   // 20 at once
-            report(p, {{0, 1000 + 20 * i, 900}}, scan, 1);
+        for (int i = 0; i < 98; i++, clock += 80) {
+            const unsigned scan = kind == kStill ? 1234 : kind == kCounts ? 7 + (unsigned)i : kind == kSteps ? 500 + 320 * (i / 4u) : (unsigned)(500 + 80 * i);
+            uint32_t read = clock;
+            if (kind == kLate && i >= 20 && i < 40) read = 65000 + 80 * 39 + (uint32_t)i;       // 20 at once
+            if (kind == kStalls && i % 14 >= 4) read = 65000 + 80 * (i - i % 14 + 13u) + i % 14;    // 10 at once, often
+            report(p, {{0, 1000 + 10 * i, 900}}, scan, 1);
             assert(a.take(t, p, 20, read));
             m.convert(a.frame, r);
             assert(r.count == 1 && finger(r, 0, 0).state == (i ? 4u : 3u));
             const uint32_t ms = stamp(r, 0);
             if (i) assert(ms > last);
-            if (i && kind != kCounts) assert(ms - last == 8);
+            if (i && kind != kCounts && kind != kSteps) assert(ms - last == 8);
             if (!i) first = ms;
             last = ms;
         }
-        assert(last - first >= 49 * 8 - 40 && last - first <= 49 * 8);
+        assert(last - first >= 97 * 8 - 40 && last - first <= 97 * 8 + 4);
     }
+}
+
+static TouchFrame frameOf(std::initializer_list<C> c, unsigned ms, bool button = false) {
+    TouchFrame f = {};
+    f.scan = (uint16_t)(ms * 10);
+    f.clock = ms * 10;
+    f.button = button;
+    for (const C &o : c) f.finger[f.count++] = {o.id, o.tip, !o.sure, o.x, o.y};
+    return f;
+}
+// what Apple's side takes from the reports: who is down, that each began and that no stamp is older than the last
+struct Seen {
+    unsigned down = 0, starts = 0, stops = 0, last = 0;
+    bool button = false;
+    void see(const AppleTrackpad::Reports &r) {
+        for (unsigned k = 0; k < r.count; k++) {
+            assert(stamp(r, k) > last);
+            last = stamp(r, k);
+            button = r.bytes[k][1];
+            for (unsigned i = 0; i < fingers(r, k); i++) {
+                const F f = finger(r, k, i);
+                const unsigned bit = 1u << f.id;
+                assert(f.id);
+                if (f.state == 3) { assert(!(down & bit)); down |= bit; starts++; }
+                else if (f.state == 4) assert(down & bit);
+                else { stops += f.state == 7; down &= ~bit; }
+            }
+        }
+    }
+};
+
+// contact IDs of any size, taps 8 ms apart, more fingers than there are places
+static void places(const Touchpad &t) {
+    AppleTrackpad m;
+    AppleTrackpad::Reports r;
+    Seen s;
+    m.pad = t;
+    unsigned ms = 1000;
+    for (unsigned id = 0; id < 300; id++, ms += 8) {
+        for (int i = 0; i < 5; i++, ms += 8) {
+            m.convert(frameOf({{id, 1000 + i, 900}}, ms), r);
+            assert(finger(r, 0, 0).type == 2 && finger(r, 0, 0).id == 1);      // an index finger, whatever its number
+            s.see(r);
+        }
+        m.convert(frameOf({}, ms), r); s.see(r);
+        assert(s.starts == id + 1 && s.stops == id + 1 && !s.down);
+    }
+    // the second of two stays what it was when the first goes, and a third takes the free place
+    m.convert(frameOf({{40, 1000, 900}, {41, 2000, 900}}, ms += 8), r); s.see(r);
+    m.convert(frameOf({{41, 2000, 900}, {42, 500, 900}}, ms += 8), r); s.see(r);
+    assert(fingers(r, 0) == 3 && finger(r, 0, 1).id == 2 && finger(r, 0, 1).state == 4 && finger(r, 0, 2).id == 3);
+    m.convert(frameOf({{41, 2000, 900}, {42, 500, 900}, {43, 100, 900}}, ms += 8), r); s.see(r);
+    assert(finger(r, 0, 0).state == 3 && s.down == 0xe);
+    m.convert(frameOf({}, ms += 8), r); s.see(r);
+    // ten go in the frame in which ten others come: these begin one frame later
+    TouchFrame ten = frameOf({}, ms += 8), other = frameOf({}, ms += 8);
+    for (unsigned i = 0; i < 10; i++) { ten.finger[ten.count++] = {i, true, false, 100 + 200 * (int)i, 500}; other.finger[other.count++] = {20 + i, true, false, 100 + 200 * (int)i, 500}; }
+    m.convert(ten, r); s.see(r); assert(s.down == 0x7fe);
+    m.convert(other, r); s.see(r); assert(!s.down);
+    other.scan = (uint16_t)((ms += 8) * 10); other.clock = ms * 10;
+    m.convert(other, r); s.see(r); assert(s.down == 0x7fe);
+    m.convert(frameOf({}, ms += 8), r); s.see(r); assert(!s.down && s.starts == s.stops);
+}
+
+// A drag that rests for 2.5 s keeps the button: the pad goes on, says nothing, gives equal reports the driver holds back, or
+// the driver is late and most reports are lost. A lift that is really lost ends, too.
+static void rests(const Touchpad &t, bool scans) {
+    AppleTrackpad::Reports r;
+    enum { kGoesOn, kSaysNothing, kRepeats, kLost };
+    for (int kind = kGoesOn; kind <= kLost; kind++) {
+        AppleTrackpad m;
+        Seen s;
+        m.pad = t;
+        unsigned ms = 1000;
+        auto put = [&](int x, bool button) {
+            TouchFrame f = frameOf({{0, x, 900}}, ms, button);
+            if (!scans) f.scan = 77;
+            m.heard(ms); m.convert(f, r); s.see(r); ms += 8;
+        };
+        put(1000, false);
+        for (int i = 0; i < 40; i++) put(1000 + 10 * i, true);
+        for (unsigned until = ms + 2500; ms < until;) {
+            if (kind == kGoesOn) { put(1390, true); continue; }
+            if (kind == kRepeats) m.heard(ms);
+            ms += 8;
+            if (kind != kLost && m.silent(ms, false, r)) s.see(r);
+        }
+        for (int i = 0; i < 40; i++) put(kind == kLost ? 1700 + 10 * i : 1395 + 10 * i, true);
+        assert(s.starts == 1 && !s.stops && s.button && s.down == 2);
+        m.convert(frameOf({}, ms), r); s.see(r);
+        assert(!s.down && !s.button);
+    }
+    // the lift is lost. A pad known to go on at rest: over after 0.5 s
+    AppleTrackpad m;
+    Seen s;
+    m.pad = t;
+    unsigned ms = 1000;
+    auto put = [&](int x, bool button) {
+        TouchFrame f = frameOf({{0, x, 900}}, ms, button);
+        if (!scans) f.scan = 77;
+        m.heard(ms); m.convert(f, r); s.see(r); ms += 8;
+    };
+    for (int i = 0; i < 200; i++) put(1000 + i % 2, true);
+    assert(m.rest == AppleTrackpad::kReports && !m.silent(ms + 400, false, r) && m.silent(ms += 600, false, r));
+    s.see(r);
+    assert(!s.down && !s.button && s.stops == 1);
+    // it was wrong: the finger is still there. Not again
+    put(1000, true);
+    assert(m.rest == AppleTrackpad::kSilent && s.starts == 2 && !m.silent(ms + 5000, false, r));
+    assert(m.silent(ms + 5000, true, r) && !m.down());          // the pad does not answer any more
+    s.see(r);
+    // a pad not known, or silent at rest: the next touch ends the lost one, and does not go on from its place
+    put(1000, false); put(1010, true); ms += 3000;
+    assert(!m.silent(ms, false, r));
+    const unsigned stops = s.stops;
+    put(2500, false);
+    assert(s.stops == stops + 1 && s.down && !s.button && r.count == 4 && finger(r, 3, 0).state == 3);
+    ms += 6550;                                                 // the scan time has gone round: that was no moment
+    put(500, false);
+    assert(s.stops == stops + 2 && r.count == 4);
 }
 
 int main() {
@@ -89,7 +211,26 @@ int main() {
     Touchpad none;
     assert(!touchpad_parse(mouse, sizeof(mouse), &none));
 
+    // a finger or the scan time in another report than the count of fingers: no pad for us, or one without a scan time
+    {
+        uint8_t c[1024]; Touchpad u;
+        memcpy(c, d, n);
+        size_t at = 0;
+        const uint8_t scan[] = {0x09, 0x56, 0x81, 0x02};
+        while (at < n && memcmp(d + at, scan, 4)) at++;
+        assert(at < n && touchpad_parse(c, n, &u) && u.scan.size);
+        memmove(c + at + 6, c + at + 4, n - at - 4);
+        const uint8_t other[] = {0x85, 0x09, 0x09, 0x56, 0x81, 0x02}; memcpy(c + at, other, 6);
+        // back to report 1 behind it
+        memmove(c + at + 8, c + at + 6, n - at - 4); c[at + 6] = 0x85; c[at + 7] = 1;
+        assert(touchpad_parse(c, n + 4, &u) && u.report == 1 && !u.scan.size && u.slots == 3 && u.button.size == 1);
+        c[at + 7] = 9;                                      // the count is in report 9, the fingers are in report 1
+        assert(!touchpad_parse(c, n + 4, &u));
+    }
     clocks(t);
+    places(t);
+    rests(t, true);
+    rests(t, false);
 
     // the input mode and the two switches, as set report commands to command register 5, data register 6
     const uint8_t on[] = {5, 0, 0x34, 3, 6, 0, 4, 0, 4, 3}, off[] = {5, 0, 0x34, 3, 6, 0, 4, 0, 4, 0}, sw[] = {5, 0, 0x35, 3, 6, 0, 4, 0, 5, 3};
@@ -137,7 +278,7 @@ int main() {
     feed({{1, 1570, 921}}, 1080);
     assert(r.count == 1 && r.length[0] == 21 && r.bytes[0][0] == 2 && r.bytes[0][7] == 3 && r.bytes[0][8] == 0x31);
     F f = finger(r, 0, 0);
-    assert(f.state == 3 && f.id == 2 && f.type == 3 && f.x > 100 && f.x < 115 && f.y > 30 && f.y < 45);
+    assert(f.state == 3 && f.id == 1 && f.type == 2 && f.x > 100 && f.x < 115 && f.y > 30 && f.y < 45);
     feed({{1, 1670, 821}}, 1160); f = finger(r, 0, 0);
     assert(r.count == 1 && f.state == 4 && f.x > 300 && f.y > 220);
     feed({{1, 1670, 821, false}}, 1240);                   // the pad says so with the tip switch off

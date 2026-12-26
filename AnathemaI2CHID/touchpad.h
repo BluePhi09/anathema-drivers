@@ -43,10 +43,11 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
     uint32_t usage[16], umin = 0, umax = 0, application = 0;
     uint16_t bits[2][256] = {};                             /* input, feature: how far each report has come */
     bool range = false;
+    uint8_t in[Touchpad::kSlots][5] = {}, scanIn = 0, buttonIn = 0;    /* the reports these fields are in */
     *t = Touchpad{};
     /* 0.01 mm */
     auto length = [&]() -> uint32_t {
-        int64_t v = (int64_t)(g.pmax - g.pmin) * ((g.unit & 0xff) == 0x11 ? 1000 : (g.unit & 0xff) == 0x13 ? 2540 : 0);
+        int64_t v = ((int64_t)g.pmax - g.pmin) * ((g.unit & 0xff) == 0x11 ? 1000 : (g.unit & 0xff) == 0x13 ? 2540 : 0);
         for (int e = g.exponent; e < 0; e++) v /= 10;
         for (int e = g.exponent; e > 0; e--) v *= 10;
         return v > 0 && v < 100000 ? (uint32_t)v : 0;
@@ -104,14 +105,15 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
                 } else if (!feature && application == 0x0d0005) {
                     if (finger) {
                         Touchpad::Slot *o = &t->slot[finger - 1];
-                        if (u == 0x0d0042) o->tip = f;
-                        else if (u == 0x0d0047) o->confidence = f;
-                        else if (u == 0x0d0051) o->id = f;
-                        else if (u == 0x010030) { o->x = f; t->minX = g.lmin; t->maxX = g.lmax; t->width = length(); }
-                        else if (u == 0x010031) { o->y = f; t->minY = g.lmin; t->maxY = g.lmax; t->height = length(); }
-                    } else if (u == 0x0d0056) t->scan = f;
+                        uint8_t *at = in[finger - 1];
+                        if (u == 0x0d0042) { o->tip = f; at[0] = (uint8_t)g.id; }
+                        else if (u == 0x0d0047) { o->confidence = f; at[1] = (uint8_t)g.id; }
+                        else if (u == 0x0d0051) { o->id = f; at[2] = (uint8_t)g.id; }
+                        else if (u == 0x010030) { at[3] = (uint8_t)g.id; o->x = f; t->minX = g.lmin; t->maxX = g.lmax; t->width = length(); }
+                        else if (u == 0x010031) { at[4] = (uint8_t)g.id; o->y = f; t->minY = g.lmin; t->maxY = g.lmax; t->height = length(); }
+                    } else if (u == 0x0d0056) { t->scan = f; scanIn = (uint8_t)g.id; }
                     else if (u == 0x0d0054) { t->count = f; t->report = (uint8_t)g.id; }
-                    else if (u == 0x090001) t->button = f;
+                    else if (u == 0x090001) { t->button = f; buttonIn = (uint8_t)g.id; }
                 }
             }
             *at = (uint16_t)(*at + g.size * g.count);
@@ -123,6 +125,13 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
     for (Touchpad::Setting &o : t->setting) o.bytes = (uint16_t)((bits[1][o.report] + 7) / 8);
     t->bytes = (uint16_t)((bits[0][t->report] + 7) / 8);
     if (!t->report || !t->slots || !t->setting[0].field.size || t->maxX <= t->minX || t->maxY <= t->minY) return 0;
+    /* the assembler reads one report: what is in another is not there */
+    if (scanIn != t->report) t->scan = {};
+    if (buttonIn != t->report) t->button = {};
+    for (unsigned k = 0; k < t->slots; k++) {
+        if (in[k][1] != t->report) t->slot[k].confidence = {};
+        for (unsigned part = 0; part < 5; part++) if (part != 1 && in[k][part] != t->report) return 0;
+    }
     for (unsigned k = 0; k < t->slots; k++)
         if (!t->slot[k].tip.size || !t->slot[k].id.size || !t->slot[k].x.size || !t->slot[k].y.size) return 0;
     if (!t->width || !t->height) {                          /* it does not say: a usual size */
@@ -157,8 +166,9 @@ static inline size_t touchpad_command(const Touchpad *t, unsigned which, int fin
 struct TouchFrame {
     unsigned count;
     bool button;
-    uint16_t scan;                  /* 100 us */
-    struct { uint8_t id; bool tip, palm; int32_t x, y; } finger[Touchpad::kSlots];
+    uint16_t scan;                  /* 100 us, by the pad */
+    uint32_t clock;                 /* 100 us, by us */
+    struct { uint32_t id; bool tip, palm; int32_t x, y; } finger[Touchpad::kSlots];
 };
 
 /* A pad whose report holds fewer fingers than there are sends the rest in more reports, with a count of 0. */
@@ -166,19 +176,20 @@ struct TouchAssembler {
     TouchFrame frame = {};
     unsigned missing = 0;
     /* true once the frame is whole; clock: 100 us, for a pad that does not send its own */
-    bool take(const Touchpad &t, const uint8_t *p, size_t n, uint16_t clock) {
+    bool take(const Touchpad &t, const uint8_t *p, size_t n, uint32_t clock) {
         if (n < t.bytes || p[0] != t.report) return false;
         const unsigned count = touch_get(p, n, t.count);
         if (count || !missing) {                            /* a new frame, also when the last one was never finished */
             frame = TouchFrame{};
             missing = count < Touchpad::kSlots ? count : (unsigned)Touchpad::kSlots;
             frame.button = touch_get(p, n, t.button);
-            frame.scan = t.scan.size ? (uint16_t)touch_get(p, n, t.scan) : clock;
+            frame.scan = t.scan.size ? (uint16_t)touch_get(p, n, t.scan) : (uint16_t)clock;
+            frame.clock = clock;
         }
         for (unsigned i = 0; i < t.slots && missing; i++, missing--) {
             const Touchpad::Slot &o = t.slot[i];
             auto &f = frame.finger[frame.count++];
-            f.id = (uint8_t)touch_get(p, n, o.id);
+            f.id = touch_get(p, n, o.id);
             f.tip = touch_get(p, n, o.tip);
             f.palm = o.confidence.size && !touch_get(p, n, o.confidence);
             f.x = (int32_t)touch_get(p, n, o.x);
