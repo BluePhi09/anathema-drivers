@@ -31,10 +31,20 @@ void rtw88_command_taken(bool taken)
 	else if (!W.failed++)
 		W.since = rtw_os_now_ns();
 }
+/* From here on the station code only throws things away: it frees the station without a word to the driver, whose list of queues with
+ * something to send and whose work every two seconds would go on with it */
+static void given_up(struct rtw_dev *dev)
+{
+	mutex_lock(&dev->mutex);
+	rtw88_lose_station(dev);
+	mutex_unlock(&dev->mutex);
+}
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
-	(void)hw;
-	return W.failed >= COMMANDS_MIN && rtw_os_now_ns() - W.since >= SILENT_NS;
+	if (W.failed < COMMANDS_MIN || rtw_os_now_ns() - W.since < SILENT_NS)
+		return false;
+	given_up(hw->priv);
+	return true;
 }
 
 /* ---- keys: this card has them in a memory the host writes itself, no command of the firmware ---- */
@@ -55,6 +65,8 @@ bool rtw_mute(struct ieee80211_hw *hw)
 	rtw_write8(dev, REG_TXPAUSE, 0xff);
 	there = rtw_read8(dev, REG_TXPAUSE) == 0xff && rtw_read32(dev, REG_SYS_CFG1) != 0xffffffff;
 	mutex_unlock(&dev->mutex);
+	if (!there)
+		given_up(dev);
 	return there;
 }
 
@@ -81,11 +93,12 @@ bool rtw_tx_idle(struct ieee80211_hw *hw)
 u32 rtw_take_back(struct ieee80211_hw *hw)
 {
 	struct rtw_dev *dev = hw->priv;
+	u32 n;
 	mutex_lock(&dev->mutex);
 	rtw_leave_lps_deep(dev);
-	rtw_pci_look_at_rings(dev);
+	n = rtw_pci_look_at_rings(dev);
 	mutex_unlock(&dev->mutex);
-	return rtw_tx_report_give_back(dev);
+	return n + rtw_tx_report_give_back(dev);
 }
 
 /* ---- the cards ---- */

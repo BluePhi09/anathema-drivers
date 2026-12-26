@@ -639,6 +639,15 @@ void rtw_fw_recovery(struct rtw_dev *rtwdev)
 }
 EXPORT_SYMBOL(rtw_fw_recovery);
 
+/* ANX: the station goes without sta_remove() once the card is given up, and its memory with it */
+void rtw88_lose_station(struct rtw_dev *rtwdev)
+{
+	lockdep_assert_held(&rtwdev->mutex);
+	rtw_iterate_stas_atomic(rtwdev, rtw_reset_sta_iter, rtwdev);
+	rtw_iterate_vifs_atomic(rtwdev, rtw_reset_vif_iter, rtwdev);
+	rtw88_station_lost();
+}
+
 static void __fw_recovery_work(struct rtw_dev *rtwdev)
 {
 	int ret = 0;
@@ -666,8 +675,7 @@ free:
 	rcu_read_lock();
 	rtw_iterate_keys_rcu(rtwdev, NULL, rtw_reset_key_iter, rtwdev);
 	rcu_read_unlock();
-	rtw_iterate_stas_atomic(rtwdev, rtw_reset_sta_iter, rtwdev);
-	rtw_iterate_vifs_atomic(rtwdev, rtw_reset_vif_iter, rtwdev);
+	rtw88_lose_station(rtwdev);	/* ANX: the two lines there */
 	bitmap_zero(rtwdev->hw_port, RTW_PORT_NUM);
 	rtw_enter_ips(rtwdev);
 }

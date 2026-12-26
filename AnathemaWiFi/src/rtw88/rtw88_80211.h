@@ -8,6 +8,14 @@
 #ifndef RTW88_80211_H
 #define RTW88_80211_H
 #include "rtw88_names.h"
+/* Linux says so on every little-endian machine. Without it main.h silently lays out the fuses' transmit power and the conditions in the
+ * register tables the other way round, and the tables' marks are taken for registers (test/rtw88 sees the writes) */
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "written for little-endian machines"
+#endif
+#ifndef __LITTLE_ENDIAN
+#define __LITTLE_ENDIAN 1234
+#endif
 #include "../rtw89/rtw89_80211.h"
 
 /* ---- frames and capabilities ---- */

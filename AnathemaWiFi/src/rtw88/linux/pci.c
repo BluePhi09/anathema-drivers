@@ -1036,11 +1036,19 @@ bool rtw_pci_rings_sent(struct rtw_dev *rtwdev)
 	return true;
 }
 
-void rtw_pci_look_at_rings(struct rtw_dev *rtwdev)
+u32 rtw_pci_look_at_rings(struct rtw_dev *rtwdev)
 {
-	for (u8 q = 0; q < RTK_MAX_TX_QUEUE_NUM; q++)
-		if (q != RTW_TX_QUEUE_BCN && q != RTW_TX_QUEUE_H2C)
-			rtw_pci_tx_isr(rtwdev, (struct rtw_pci *)rtwdev->priv, q);
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	u32 n = 0;
+
+	for (u8 q = 0; q < RTK_MAX_TX_QUEUE_NUM; q++) {
+		if (q == RTW_TX_QUEUE_BCN || q == RTW_TX_QUEUE_H2C)
+			continue;
+		n += skb_queue_len(&rtwpci->tx_rings[q].queue);
+		rtw_pci_tx_isr(rtwdev, rtwpci, q);
+		n -= skb_queue_len(&rtwpci->tx_rings[q].queue);
+	}
+	return n;
 }
 
 static void rtw_pci_rx_isr(struct rtw_dev *rtwdev)

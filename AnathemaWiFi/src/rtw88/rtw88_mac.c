@@ -135,6 +135,8 @@ static void op_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *q)
 /* ---- the station ---- */
 struct ieee80211_sta *rtw88_station(void) { return M.added; }
 
+void rtw88_station_lost(void) { M.added = NULL; }
+
 static int op_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_sta *sta, enum ieee80211_sta_state from,
     enum ieee80211_sta_state to)
 {
