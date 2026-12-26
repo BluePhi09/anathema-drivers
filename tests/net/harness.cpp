@@ -412,7 +412,21 @@ int main(int argc, char **argv) {
 	auto keepQueueing = [&](unsigned ms) { for (unsigned i = 0; i < ms; i += 100) { if (waiting.size() < 600) queueFrame(serial++); go(100); } };
 	if (on("stuck")) { unsigned r = resets; bellStuck = true; uint64_t t = now; while (now - t < 15000000000ull && resets == r) keepQueueing(100); double s = (now - t) / 1e9;
 		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }
-	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(21000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 21 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
+	// 25 s, not 21: since 7fbf0265 the second wait is 10 s, and MSK, AQ and ALC also need their link in between (measured: second reset after 21.1 to 22.7 s)
+	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(25000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 25 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
+	if (on("stuck-ends")) {   // the watchdog's waits grow (tx_watch.h), but only while its resets bring nothing
+		auto untilReset = [&] { unsigned r = resets; uint64_t t = now; while (now - t < 60000000000ull && resets == r) keepQueueing(100); return (now - t) / 1e9; };
+		bellStuck = true; untilReset(); linkWait(12000); wire.clear(); uint64_t h = now; while (now - h < 5000000000ull && wire.empty()) keepQueueing(100);   // until the first frame leaves: this one helped
+		check(!wire.empty(), "frames leave after the reset"); printf("note  helped after %.1f s, %zu frames\n", (now - h) / 1e9, wire.size()); drv->fq->flush();
+		bellStuck = true; double again = untilReset(); check(again <= 8, "after a reset that helped the next one comes after %.1f s, not later", again);
+		linkWait(12000); go(2000); drv->fq->flush(); traffic("after the second reset");
+		stuckForGood = bellStuck = true; untilReset(); double second = untilReset(); linkWait(12000);
+		for (int i = 0; i < 6000 && waiting.size() < 600; i++) queueFrame(serial++);   // the ring is full, new frames wait in the queue and ring no bell: only the watchdog can help
+		bool full = !waiting.empty(); go(1000); stuckForGood = bellStuck = false;   // the fault ends early in the long wait
+		// at most that one wait of 20 s and then the reset with its link, up to 5 s (MSK, AQ, ALC); the wait after it would be 40 s
+		wire.clear(); uint64_t t = now; while (now - t < 60000000000ull && wire.empty()) keepQueueing(100); double dead = (now - t) / 1e9;
+		printf("note  stuck-ends: again %.1f, second %.1f, dead %.1f s, ring %sfull\n", again, second, dead, full ? "" : "not ");
+		check(!wire.empty() && dead <= 25, "the fault is over: frames leave %.1f s later, within the wait that had begun", dead); linkWait(12000); go(2000); drv->fq->flush(); traffic("after a long wait"); }
 	if (on("paused") && chip->pauseMask) { unsigned r = resets; pausedNow = true; keepQueueing(12000); check(resets == r, "a paused link is no fault (%u resets)", resets - r); pausedNow = false; keepQueueing(200); go(7000); drv->fq->flush(); traffic("after the pause"); }
 	if (on("cable")) { bellStuck = true; for (int i = 0; i < 3; i++) queueFrame(serial++);   // frames are left in the ring when the link goes
 		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 3), "no resets without a cable (%u)", resets - r);   // RE gives up its frames, at most every 4 s after earlier stalls (anaTrouble)
