@@ -62,6 +62,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -236,6 +237,7 @@ private:
     uint32_t rxAsmLen;
     AnaTxWatch txWatch;      /* in place of ifp->if_timer */
     AnaCard card;            /* is it there, how long may a call wait for it */
+    AnaPCIBack back;         /* its configuration space, for when it comes back without */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
@@ -1182,6 +1184,8 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     src->setTimeoutMS(1000);
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) cardLost();
+    /* it was without power: its addresses are written back, and the next try is now */
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -1528,6 +1532,7 @@ IOReturn AnathemaEM::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
+    anaPCIBackForget(&back);
     if (state && asleep) {
         pci->setMemoryEnable(true);
         if (keepsMaster()) pci->setBusMasterEnable(true);
