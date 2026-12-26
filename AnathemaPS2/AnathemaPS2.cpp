@@ -22,39 +22,54 @@
 #include "../shared/input_watch.h"
 
 enum { kData = 0x60, kStatus = 0x64, kOutputFull = 1, kInputFull = 2, kFromMouse = 0x20 };
+enum { kNobody = 0xff };            // the status when no controller answers: power off, or not back yet after sleep
 enum { kPollMs = 8 };
+enum { kAgainMs = 250, kAgainMostMs = 8000 };       // the pauses between tries to get a lost controller back
+enum { kFullMost = 8 };             // full reads in a row. A device sends 2 bytes a ms at most, a read of 32 takes none
 
 static inline uint8_t inb_(uint16_t port) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void outb_(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
 
 static bool waitInput() {
-    for (int i = 0; i < 10000; i++, IODelay(10))
-        if (!(inb_(kStatus) & kInputFull)) return true;
+    for (int i = 0; i < 200; i++) {
+        uint8_t s = inb_(kStatus);
+        if (s == kNobody) return false;
+        if (!(s & kInputFull)) return true;
+        if (i < 100) IODelay(10); else IOSleep(1);              // a stuck controller must not cost a processor
+    }
     return false;
 }
-static int waitData(int ms = 50, uint8_t *status = nullptr) {
+/* left, if given: what is left of the ms after this wait */
+static int waitData(int ms = 50, uint8_t *status = nullptr, int *left = nullptr) {
     uint8_t s;
     if (!status) status = &s;
-    for (int i = 0; i < 100; i++, IODelay(10))
-        if ((*status = inb_(kStatus)) & kOutputFull) return inb_(kData);
-    for (int i = 0; i < ms; i++, IOSleep(1))                    // a device that isn't there must not cost a processor
-        if ((*status = inb_(kStatus)) & kOutputFull) return inb_(kData);
+    for (int i = 0; i < 100 + ms; i++) {
+        *status = inb_(kStatus);
+        if (*status == kNobody) return -1;
+        if (left) *left = i < 100 ? ms : ms + 99 - i;
+        if (*status & kOutputFull) return inb_(kData);
+        if (i < 100) IODelay(10); else IOSleep(1);              // nor may a device that isn't there
+    }
     return -1;
 }
 static bool command(uint8_t c) { if (!waitInput()) return false; outb_(kStatus, c); return true; }
 static bool data(uint8_t d) { if (!waitInput()) return false; outb_(kData, d); return true; }
-static void flush() { for (int i = 0; i < 64 && (inb_(kStatus) & kOutputFull); i++) { (void)inb_(kData); IODelay(50); } }
+static void flush() { for (int i = 0; i < 64; i++) {
+    uint8_t s = inb_(kStatus);
+    if (s == kNobody || !(s & kOutputFull)) return;
+    (void)inb_(kData); IODelay(50);
+} }
 /* the poll and the led write share the data port: without this the poll can take the led write's acknowledge */
 static IOLock *portLock;
 /* what the devices sent while one was being written to (a key going up, the pointer moving), for the next poll */
 static PS2Kept kept;
 
 /* sends a byte to the keyboard or (mouse) the auxiliary device and waits for its acknowledge */
-static bool device(bool mouse, uint8_t byte) {
-    return ps2_acknowledged([=] { return (!mouse || command(0xd4)) && data(byte); }, [=] {
+static bool device(bool mouse, uint8_t byte, int left = 500) {     // left: ms, for all of it
+    return ps2_acknowledged([=] { return (!mouse || command(0xd4)) && data(byte); }, [&] {
         for (int i = 0; i < 16; i++) {
             uint8_t status;
-            int b = waitData(500, &status);
+            int b = waitData(left, &status, &left);
             if (b < 0 || ((status & kFromMouse) != 0) == mouse) return b;
             ps2_keep(&kept, (uint8_t)b, status);                // of the other device
         }
@@ -89,7 +104,11 @@ class AnathemaPS2HID : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaPS2HID)
 public:
     bool mouse;
-    void wake();                // there is something to read that no interrupt will tell of
+    class AnathemaPS2 *owner;   // retained until this is freed: somebody may still ask when the driver has gone
+    bool reach();               // the controller can be written to. Holds portLock then
+    void leave();
+    int refused;                // light settings in a row the keyboard did not take
+    void free() override;
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         const uint8_t *bytes = mouse ? kMouseDescriptor : kKeyboardDescriptor;
         size_t n = mouse ? sizeof(kMouseDescriptor) : sizeof(kKeyboardDescriptor);
@@ -116,11 +135,11 @@ public:
         report->readBytes(0, b, 2);
         // hid: num, caps, scroll; ps/2: scroll, num, caps
         uint8_t leds = (uint8_t)(((b[1] & 1) << 1) | ((b[1] & 2) << 1) | ((b[1] & 4) >> 2));
-        IOLockLock(portLock);
-        bool ok = device(false, 0xed) && device(false, leds);
-        bool more = kept.n != 0;
-        IOLockUnlock(portLock);
-        if (more) wake();
+        // whoever sets them waits for it: a keyboard that never takes them is not asked again until the next start or wake
+        if (!reach()) return kIOReturnNotResponding;
+        bool ok = refused < 3 && device(false, 0xed, 200) && device(false, leds, 200);
+        refused = ok ? 0 : refused + (refused < 3);
+        leave();
         return ok ? kIOReturnSuccess : kIOReturnIOError;
     }
     void send(const void *bytes, size_t n) {
@@ -139,7 +158,15 @@ class AnathemaPS2 : public IOService {
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
-    bool polled, asleep, full, forced;
+    bool polled, asleep, forced;
+    bool ready;             // the devices are published
+    bool down;              // the controller is to be set up (first start, wake, or it was lost)
+    bool over;              // the driver goes: nothing touches the ports any more
+    uint32_t pause, tries;  // until the next try, and how many failed
+    uint32_t losses;
+    uint32_t again;         // when a silent device is looked for once more; 0: not
+    uint32_t lastLoss;
+    int full;               // full reads in a row
     uint8_t config;         // the controller's configuration byte, without
     uint8_t lines;          // the interrupts to have on, as bits of it
     IOACPIPlatformDevice *node[2];          // the keyboard's and the mouse's in ACPI, if it has them
@@ -152,6 +179,8 @@ class AnathemaPS2 : public IOService {
         AnathemaPS2HID *h = OSTypeAlloc(AnathemaPS2HID);
         if (!h) return nullptr;
         h->mouse = mouse;
+        h->owner = this;
+        retain();
         if (!h->init()) { h->release(); return nullptr; }
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
@@ -161,17 +190,59 @@ class AnathemaPS2 : public IOService {
         h->registerService();
         return h;
     }
+    static uint32_t uptime() {                  // ms, never 0
+        uint64_t t, ns;
+        clock_get_uptime(&t);
+        absolutetime_to_nanoseconds(t, &ns);
+        return (uint32_t)(ns / 1000000) | 1;
+    }
+    static uint32_t longer(uint32_t ms) { return ms * 2 > kAgainMostMs ? (uint32_t)kAgainMostMs : ms * 2; }
+    /* nothing is held any more: what goes up while nobody listens is never heard of */
+    void letGo() {
+        bzero(&packets.packet, sizeof(packets.packet));
+        packets.have = packets.sideButtons = 0;
+        bzero(&keys, sizeof(keys));
+        const uint8_t none[9] = {1}, no[2] = {2}, still[4] = {};
+        if (keyboard) { keyboard->send(none, sizeof(none)); keyboard->send(no, sizeof(no)); }
+        if (pointer) pointer->send(still, sizeof(still));
+    }
+    void listen(bool on) {
+        for (IOInterruptEventSource *s : source) if (s && !polled) { if (on) s->enable(); else s->disable(); }
+    }
+    /* The controller is to be set up again, after a pause */
+    void lost(const char *reason) {
+        const uint32_t now = uptime();
+        pause = losses && now - lastLoss < 10000 + pause ? longer(pause) : (uint32_t)kAgainMs;
+        lastLoss = now;
+        down = true;
+        tries = again = 0;
+        full = 0;
+        listen(false);                          // a line that stays up would fire for ever
+        letGo();
+        if (losses++ < 8) IOLog("AnathemaPS2: %s, set up again%s\n", reason, losses == 8 ? " (not said again)" : "");
+        timer->setTimeoutMS(pause);
+    }
     /* what arrived, by the device it came from: bit 0 the keyboard, bit 1 the mouse */
     int poll() {
         uint8_t got[32], status[32];
         int n = 0, from = 0;
+        bool nobody = false, same = true;
+        if (down || over) return 0;
         IOLockLock(portLock);
         if (asleep) { IOLockUnlock(portLock); return 0; }
         for (; n < kept.n; n++) { got[n] = kept.byte[n]; status[n] = kept.status[n]; }
         int before = kept.n;
         kept.n = 0;
-        for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) got[n] = inb_(kData);
+        for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) {
+            if ((nobody = status[n] == kNobody)) break;
+            got[n] = inb_(kData);
+            same &= got[n] == got[0];
+        }
         IOLockUnlock(portLock);
+        if (nobody) { lost("the controller is gone"); return 0; }
+        full = n == 32 ? full + 1 : 0;
+        if (full >= kFullMost) { lost("the controller never runs empty"); return 0; }
+        if (full && same) n = 0;                // no device sends that: not keys, not movement
         for (int i = 0; i < n; i++) {
             uint8_t b = got[i];
             int mouse = (status[i] & kFromMouse) != 0;
@@ -179,6 +250,7 @@ class AnathemaPS2 : public IOService {
             bytes[mouse]++;
             if (mouse) {
                 uint8_t r[4];
+                if (ps2_mouse_plugged(&packets, b)) { lost("a mouse was plugged in"); return 0; }
                 if (pointer && ps2_mouse_byte(&packets, b, r)) pointer->send(r, sizeof(r));
                 continue;
             }
@@ -192,14 +264,16 @@ class AnathemaPS2 : public IOService {
                 keyboard->send(r, sizeof(r));
             }
         }
-        full = n == 32;                         // an edge interrupt does not come again for what is left
+        // an edge interrupt does not come again for what is left
         if (full) timer->setTimeoutMS(1);
         return from;
     }
     /* the timer: every 8 ms when polled, else to watch the interrupts */
     void tick() {
+        if (over || asleep) return;             // setPowerState starts it again
+        if (down) { setUp(); return; }
         int from = poll();
-        if (asleep) return;                     // setPowerState starts it again
+        if (down) return;
         if (!polled) {
             uint32_t next = kWatchMs;
             for (int i = 0; i < 2; i++) {
@@ -210,6 +284,9 @@ class AnathemaPS2 : public IOService {
             if (!polled) timer->setTimeoutMS(full ? 1 : next);
         }
         if (polled) timer->setTimeoutMS(kPollMs);
+        if (again) {
+            if ((int32_t)(uptime() - again) >= 0) { again = 0; down = true; listen(false); letGo(); timer->setTimeoutMS(1); }
+        }
     }
     /* both or neither: the two share one data port */
     void giveUp(int which, const char *reason) {
@@ -230,7 +307,7 @@ class AnathemaPS2 : public IOService {
         int which = from == self->source[1];
         bool first = !self->watch[which].proven;
         bool data = self->poll() != 0;
-        if (self->asleep || self->polled) return;
+        if (self->asleep || self->polled || self->down) return;
         if (watch_interrupt(&self->watch[which], data)) {
             self->giveUp(which, "its interrupt does not stop");
             self->timer->setTimeoutMS(kPollMs);
@@ -262,6 +339,9 @@ class AnathemaPS2 : public IOService {
         OSSafeReleaseNULL(it);
         return found;
     }
+    void dropSources() {
+        for (IOInterruptEventSource *&s : source) if (s) { s->disable(); loop->removeEventSource(s); OSSafeReleaseNULL(s); }
+    }
     // both or neither: the two share one data port
     bool interrupts(bool kbd, bool mouse) {
         bool want[2] = {kbd, mouse}, ok = true;
@@ -275,7 +355,7 @@ class AnathemaPS2 : public IOService {
         }
         if (!ok || !enableLines()) {
             why = ok ? "the controller did not take its settings" : "no interrupt in ACPI";
-            for (IOInterruptEventSource *&s : source) if (s) { loop->removeEventSource(s); OSSafeReleaseNULL(s); }
+            dropSources();
             lines = 0;
             return false;
         }
@@ -352,14 +432,56 @@ class AnathemaPS2 : public IOService {
         why = reason;
         report();
         IOLog("AnathemaPS2: %s\n", reason);
-        for (IOACPIPlatformDevice *&d : node) OSSafeReleaseNULL(d);
         return true;
     }
 
+    /* The controller set up, for the first time or again. Here on the work loop and not in start or setPowerState: it takes
+     * seconds when nobody answers, and after sleep the controller may need some until it does */
+    void setUp() {
+        bool kbd = ready ? keyboard != nullptr : node[0] || forced, mouse = ready ? pointer != nullptr : node[1] || forced;
+        const bool wanted[2] = {kbd, mouse};
+        IOLockLock(portLock);
+        bool ok = configure(&kbd, &mouse);
+        IOLockUnlock(portLock);
+        if (over) return;
+        if (!ready) {
+            if (ok) { if (kbd || mouse) publishAll(kbd, mouse); else idle("nothing plugged in"); return; }
+            if (++tries >= 6) { idle("the controller does not answer"); return; }
+        } else if (ok && (kbd || mouse)) {
+            // a device that was there and is silent: a few more tries, while the other one works
+            bool missing = (wanted[0] && !kbd) || (wanted[1] && !mouse);
+            again = missing && tries < 5 ? (uptime() + (kAgainMs << tries)) | 1 : 0;
+            if (!again && losses <= 8)
+                IOLog("AnathemaPS2: set up again: keyboard %d, mouse %d (id %d), try %u\n", kbd, mouse, packets.id, tries + 1);
+            down = false;
+            full = 0;
+            if (keyboard) keyboard->refused = 0;
+            listen(true);
+            if (again) tries++; else tries = 0;
+            timer->setTimeoutMS(kPollMs);
+            return;
+        } else {
+            tries++;
+        }
+        timer->setTimeoutMS(pause);
+        pause = longer(pause);
+    }
+
 public:
-    void look() { if (timer) timer->setTimeoutMS(1); }
+    bool reach() {
+        if (over || down || asleep) return false;           // not waiting for a controller that is being looked for
+        IOLockLock(portLock);
+        if (!over && !down && !asleep) return true;
+        IOLockUnlock(portLock);
+        return false;
+    }
+    void leave() {
+        const bool more = kept.n != 0;                      // what came meanwhile: no interrupt will tell of it
+        if (more && !over && !asleep) timer->setTimeoutMS(1);
+        IOLockUnlock(portLock);
+    }
     bool serializeProperties(OSSerialize *s) const override {      // the counts as they are now
-        if (timer) const_cast<AnathemaPS2 *>(this)->report();
+        if (ready) const_cast<AnathemaPS2 *>(this)->report();
         return IOService::serializeProperties(s);
     }
     bool start(IOService *provider) override {
@@ -373,30 +495,24 @@ public:
         if (inb_(kStatus) == 0xff) return idle("no controller at port 0x64");       // reads as all ones
         if (!portLock && !(portLock = IOLockAlloc())) return false;
         forced = arg == 1;
-        // Not here: a port with nothing on it takes a second to say so, and matching on IOResources waits for this start,
-        // the root disk with it (10 s later in QEMU, when IOKit also tried again and again)
-        thread_t t;
-        retain();
-        if (kernel_thread_start(looking, this, &t) != KERN_SUCCESS) { release(); return idle("no thread"); }
-        thread_deallocate(t);
-        return true;
-    }
-    static void looking(void *self, wait_result_t) {
-        ((AnathemaPS2 *)self)->lookForDevices();
-        ((AnathemaPS2 *)self)->release();
-        thread_terminate(current_thread());
-    }
-    bool lookForDevices() {
-        bool kbd = node[0] || forced, mouse = node[1] || forced;
-        if (!configure(&kbd, &mouse)) return idle("the controller does not answer");
-        if (!kbd && !mouse) return idle("nothing plugged in");
-        if (kbd) keyboard = publish(false);
-        if (mouse) pointer = publish(true);
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
-        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return idle("no memory");
+        // The rest not here: a port with nothing on it takes a second to say so, and matching on IOResources waits for this
+        // start, the root disk with it (10 s later in QEMU, when IOKit also tried again and again)
+        down = true;
+        pause = kAgainMs;
+        timer->setTimeoutMS(1);
+        return true;
+    }
+    void publishAll(bool kbd, bool mouse) {
+        if (kbd) keyboard = publish(false);
+        if (mouse) pointer = publish(true);
         polled = !interrupts(kbd, mouse);
+        down = false;
+        tries = 0;
         timer->setTimeoutMS(kPollMs);       // also with interrupts: for what came while they were off, then to watch them
+        ready = true;
         report();
         IOLog("AnathemaPS2: keyboard %d, mouse %d (id %d, %d byte packets), %s%s%s\n", kbd, mouse, packets.id, packets.size(),
               polled ? "polled" : "interrupts", why ? ": " : "", why ? why : "");
@@ -409,31 +525,65 @@ public:
         registerPowerDriver(this, states, 2);
         makeUsable();
         registerService();
-        return true;
+    }
+
+    /* Nothing reads from here on. On the work loop, so what is under way ends first */
+    void quiet() {
+        loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn {
+            AnathemaPS2 *self = (AnathemaPS2 *)me;
+            self->timer->cancelTimeout();
+            self->listen(false);
+            return kIOReturnSuccess;
+        }, this);
+    }
+    /* before the two devices are stopped: no report may reach one that is */
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        over = true;
+        if (timer) quiet();
+        return IOService::willTerminate(provider, options);
+    }
+    void stop(IOService *provider) override {
+        over = true;
+        if (timer) quiet();
+        if (ready) PMstop();
+        ready = false;
+        OSSafeReleaseNULL(keyboard);            // they hold this driver until they are freed
+        OSSafeReleaseNULL(pointer);
+        IOService::stop(provider);
+    }
+    void free() override {
+        if (timer) { dropSources(); timer->cancelTimeout(); loop->removeEventSource(timer); }
+        OSSafeReleaseNULL(timer);
+        OSSafeReleaseNULL(loop);
+        for (IOACPIPlatformDevice *&d : node) OSSafeReleaseNULL(d);
+        if (portLock) { IOLockFree(portLock); portLock = nullptr; }
+        IOService::free();
     }
 
     /* the keyboard keeps scanning while the machine sleeps: a key may be what wakes it */
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (asleep == (state == 0)) return IOPMAckImplied;
-        IOLockLock(portLock);
-        bool kbd = keyboard != nullptr, mouse = pointer != nullptr, ok = true;
-        if (state) ok = configure(&kbd, &mouse);
-        asleep = state == 0;
-        IOLockUnlock(portLock);
-        if (asleep) { timer->cancelTimeout(); return IOPMAckImplied; }
-        IOLog("AnathemaPS2: wake: controller %d, keyboard %d, mouse %d (id %d)\n", ok, kbd, mouse, packets.id);
-        if (keyboard) {                                        // a key held into the sleep was never seen going up
-            uint8_t r[9] = {1};
-            keyboard->send(r, sizeof(r));
-        }
-        if (pointer) {
-            uint8_t r[4] = {};
-            pointer->send(r, sizeof(r));
-        }
-        timer->setTimeoutMS(kPollMs);
+        if (over) return IOPMAckImplied;
+        loop->runAction([](OSObject *me, void *on, void *, void *, void *) -> IOReturn {
+            AnathemaPS2 *self = (AnathemaPS2 *)me;
+            if (self->over || self->asleep == !on) return kIOReturnSuccess;
+            self->asleep = !on;
+            if (!on) {
+                self->timer->cancelTimeout();
+                self->listen(false);
+                return kIOReturnSuccess;
+            }
+            self->letGo();                      // a key held into the sleep was never seen going up
+            self->down = true;
+            self->tries = self->again = 0;
+            self->pause = kAgainMs;
+            self->timer->setTimeoutMS(1);
+            return kIOReturnSuccess;
+        }, this, (void *)(uintptr_t)state);
         return IOPMAckImplied;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaPS2, IOService)
 
-void AnathemaPS2HID::wake() { ((AnathemaPS2 *)getProvider())->look(); }
+bool AnathemaPS2HID::reach() { return owner->reach(); }
+void AnathemaPS2HID::leave() { owner->leave(); }
+void AnathemaPS2HID::free() { OSSafeReleaseNULL(owner); IOHIDDevice::free(); }
