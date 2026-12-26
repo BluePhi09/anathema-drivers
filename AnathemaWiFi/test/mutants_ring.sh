@@ -43,6 +43,22 @@ try ring $Q 'a bank without memory' 'b->mem == NULL || ' ''
 try ring $Q 'past the bank' 'paddr - b->paddr >= b->size' '0'
 try ring $Q 'in the middle of a descriptor' '(paddr - b->paddr) % HAL_LINK_DESC_SIZE' '0'
 try ring $Q 'distance times 8' '(caddr_t)b->vaddr +' 'b->vaddr +'
+try ring $Q 'an entry the card never wrote' 'if (!qwx_hal_srng_dst_next(sc, srng))
+		return NULL;' 'if (srng->u.dst_ring.tp == srng->u.dst_ring.cached_hp)
+		return NULL;'
+try ring $Q 'entries counted that are none' 'if (!qwx_hal_srng_dst_next(sc, srng))
+		return 0;' ''
+try ring $Q 'a used entry isn'"'"'t marked' 'srng->ring_base_vaddr[at] = QWX_UNWRITTEN;
+		if' 'if'
+try ring $Q 'only the first word looked at' 'for (i = 0; i < srng->entry_size; i++)
+		if (entry[i]' 'for (i = 0; i < 1; i++)
+		if (entry[i]'
+try ring $Q 'a lost entry holds the ring' 'n++;
+		at +=' 'return 0;
+		at +='
+try ring $Q 'a lost entry passed, nothing said' 'if (n > 0 && !(sc->hal.passed' 'if (0 && !(sc->hal.passed'
+try ring $Q 'a buffer by its number alone' ' ||
+	    (rx_data->map->dm_segs[0].ds_addr & 0xffffffffffULL) != paddr' ''
 try mhi $P 'control events: in the middle' 'if ((rp - base) % sizeof(*e))' 'if (0)' 1
 try mhi $P 'data events: in the middle' 'if ((rp - base) % sizeof(*e))' 'if (0)' 2
 try mhi $P 'messages: in the middle' '||

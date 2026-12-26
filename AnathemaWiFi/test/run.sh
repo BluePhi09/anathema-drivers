@@ -150,6 +150,8 @@ for x in ring mhi; do
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_${x}_qwx"
 done
 NOINC=$t/noinc bash test/mutants_ring.sh
+# no memory for the Qualcomm card's rings and buffers: each request refused once (qwx_xnu.c: its packets and its memory)
+NOINC=$t/noinc bash test/nomem_qwx.sh
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
 # the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"

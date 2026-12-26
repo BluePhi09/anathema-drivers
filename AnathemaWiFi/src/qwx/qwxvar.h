@@ -602,6 +602,7 @@ struct hal_srng {
 
 			/* tail pointer last written to the device */
 			uint32_t written_tp;
+			uint32_t marked_tp;	/* used entries are marked up to here */
 		} dst_ring;
 
 		struct {
@@ -773,6 +774,8 @@ struct ath11k_hal {
 	 */
 	struct hal_srng srng_list[HAL_SRNG_RING_ID_MAX];
 	uint32_t odd_places;	/* the card named that are none */
+	uint32_t passed;	/* entries the card went past without writing */
+	uint32_t odd_bufs;	/* receive buffers whose number and address differ */
 
 	/* SRNG configuration table */
 	struct hal_srng_config srng_config[QWX_NUM_SRNG_CFG];

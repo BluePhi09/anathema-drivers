@@ -26,6 +26,7 @@ void qwx_os_printf(const char *f, ...) { said++; }
 
 enum { WORDS = 4, N = 32, SIZE = WORDS * N };
 static struct qwx_softc *sc;
+static void none32(struct qwx_softc *s, uint32_t a, uint32_t v) { }
 static struct hal_srng *r;
 static uint32_t ring[SIZE], at;		/* the card's place in our memory */
 
@@ -87,6 +88,56 @@ int main(void)
 	begin(HAL_SRNG_DIR_DST); said = 0; at = 1;
 	for (int i = 0; i < 100000; i++) qwx_hal_srng_access_begin(sc, r);
 	T(said > 0 && said < 20, "said %d times", said);
+
+	/*
+	 * A place that is one, but not where the card is. It writes entry i as i + 1; what we hand out must be its entries, in
+	 * order, each once, and our place never past its own (one ahead of it means a full ring to the card: it stops for ever).
+	 */
+	sc->ops.write32 = none32;
+	for (int wrong = 0; wrong < N; wrong++) for (int lost = 0; lost < 2; lost++) {
+		begin(HAL_SRNG_DIR_DST);
+		for (int i = 0; i < SIZE; i++) ring[i] = QWX_UNWRITTEN;
+		uint32_t card = 0, next = 1, got = 0; said = 0; sc->hal.passed = 0;
+		for (int round = 0; round < 40; round++) {
+			for (int i = 0; i < 5; i++) {
+				if ((card + 1) % N == r->u.dst_ring.tp / WORDS) { T(0, "place %d believed: the card finds its ring full", wrong); goto out; }
+				if (!(lost && round == 20 && i == 2)) for (int w = 0; w < WORDS; w++) ring[card * WORDS + w] = next;
+				next++; card = (card + 1) % N;
+			}
+			at = (round == 20 ? wrong : card) * WORDS;
+			for (int again = 0; again < 2; again++) {
+				uint32_t *d; int n = 0;
+				qwx_hal_srng_access_begin(sc, r);
+				while (n++ <= N && (d = qwx_hal_srng_dst_get_next_entry(sc, r))) {
+					if (lost && got == 20 * 5 + 2) got++;
+					T(*d == got + 1, "place %d, lost %d: entry %u instead of %u", wrong, lost, *d, got + 1); got = *d;
+				}
+				T(n <= N, "place %d: endless", wrong);
+				T(qwx_hal_srng_dst_num_free(sc, r, 0) == 0, "place %d: entries counted that aren't there", wrong);
+				qwx_hal_srng_access_end(sc, r);
+			}
+		}
+		T(got == 200, "place %d, lost %d: %u of 200 entries", wrong, lost, got);
+		T((int)sc->hal.passed == lost && !!said == lost, "place %d: %u passed, said %d", wrong, sc->hal.passed, said);
+out:;
+	}
+	/* a new ring is all unwritten; an entry of which the card wrote one word only is written */
+	for (int i = 0; i < SIZE; i++) ring[i] = QWX_UNWRITTEN;
+	for (int w = 0; w < WORDS; w++) { ring[w] = 0; T(qwx_hal_srng_dst_written(r, 0), "word %d alone doesn't count", w); ring[w] = QWX_UNWRITTEN; }
+
+	/* receive buffers: number and address of the same one, or it stays the card's */
+	static struct qwx_rx_data rxd[8]; static struct qwx_dmamap maps[8]; static struct mbuf mb[8];
+	struct dp_rxdma_ring *rr = &sc->pdev_dp.rx_refill_buf_ring; struct ath11k_buffer_addr info;
+	rr->rx_data = rxd; rr->bufs_max = 8;
+	for (int i = 0; i < 8; i++) { rxd[i].map = &maps[i]; rxd[i].m = &mb[i]; maps[i].dm_segs[0].ds_addr = 0x1200000000ull + i * 0x1000; }
+#define NAME(p, i) qwx_hal_rx_buf_addr_info_set(&info, p, FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, i), 3)
+	said = 0;
+	NAME(0x1200003000ull, 5); T(!qwx_dp_rx_buf_take(sc, &info) && !rr->freemap[0], "buffer: another one's address");
+	NAME(0x1300003000ull, 3); T(!qwx_dp_rx_buf_take(sc, &info) && !rr->freemap[0], "buffer: another upper half");
+	NAME(0x1200003000ull, 3); T(qwx_dp_rx_buf_take(sc, &info) == &rxd[3] && rr->freemap[0] == 8, "buffer: the right one");
+	T(!qwx_dp_rx_buf_take(sc, &info), "buffer: twice");
+	NAME(0x1200008000ull, 8); T(!qwx_dp_rx_buf_take(sc, &info), "buffer: a number that is none");
+	T(said == 2, "buffer: said %d times", said);
 
 	/* link descriptors */
 	struct dp_link_desc_bank *b = &sc->dp.link_desc_banks[1];

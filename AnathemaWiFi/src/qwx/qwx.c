@@ -8750,6 +8750,69 @@ qwx_hal_srng_index(struct qwx_softc *sc, struct hal_srng *srng, uint32_t at,
 	return before;
 }
 
+/*
+ * What an entry from the card holds until the card writes it. The card's place alone doesn't say that there is an entry:
+ * one wrong bit in it can name another right place. One entry too far, and our own place would be just ahead of the
+ * card's: to the card the ring is full, it drops every packet, and nobody would ever say anything again. Further off,
+ * old entries would count as new ones, and they name buffers that the card has been given since.
+ */
+#define QWX_UNWRITTEN	0x9e5b3ac7u
+
+static int
+qwx_hal_srng_dst_written(struct hal_srng *srng, uint32_t at)
+{
+	volatile uint32_t *entry = srng->ring_base_vaddr + at;
+	uint32_t i;
+
+	for (i = 0; i < srng->entry_size; i++)
+		if (entry[i] != QWX_UNWRITTEN)
+			return 1;
+	return 0;
+}
+
+static void
+qwx_hal_srng_dst_mark(struct hal_srng *srng)
+{
+	uint32_t at = srng->u.dst_ring.marked_tp;
+
+	while (at != srng->u.dst_ring.tp) {
+		srng->ring_base_vaddr[at] = QWX_UNWRITTEN;
+		if (++at == srng->ring_size)
+			at = 0;
+	}
+	srng->u.dst_ring.marked_tp = at;
+}
+
+/*
+ * Moves our place to the next entry the card has written, 0 if there is none. An entry that never came to memory is
+ * passed as soon as there is a later one.
+ */
+static int
+qwx_hal_srng_dst_next(struct qwx_softc *sc, struct hal_srng *srng)
+{
+	uint32_t at = srng->u.dst_ring.tp, n = 0;
+
+	while (at != srng->u.dst_ring.cached_hp) {
+		if (qwx_hal_srng_dst_written(srng, at)) {
+			if (n > 0 && !(sc->hal.passed & (sc->hal.passed + 1)))
+				printf("%s: ring %d: the card went past place "
+				    "0x%x without an entry: skipped (%u so "
+				    "far)\n", sc->sc_dev.dv_xname,
+				    srng->ring_id, srng->u.dst_ring.tp,
+				    sc->hal.passed + 1);
+			if (n > 0)
+				sc->hal.passed++;
+			srng->u.dst_ring.tp = at;
+			return 1;
+		}
+		n++;
+		at += srng->entry_size;
+		if (at == srng->ring_size)
+			at = 0;
+	}
+	return 0;
+}
+
 uint32_t *
 qwx_hal_srng_dst_get_next_entry(struct qwx_softc *sc, struct hal_srng *srng)
 {
@@ -8757,7 +8820,7 @@ qwx_hal_srng_dst_get_next_entry(struct qwx_softc *sc, struct hal_srng *srng)
 #ifdef notyet
 	lockdep_assert_held(&srng->lock);
 #endif
-	if (srng->u.dst_ring.tp == srng->u.dst_ring.cached_hp)
+	if (!qwx_hal_srng_dst_next(sc, srng))
 		return NULL;
 
 	desc = srng->ring_base_vaddr + srng->u.dst_ring.tp;
@@ -8783,8 +8846,6 @@ qwx_hal_srng_dst_num_free(struct qwx_softc *sc, struct hal_srng *srng,
 #ifdef notyet
 	lockdep_assert_held(&srng->lock);
 #endif
-	tp = srng->u.dst_ring.tp;
-
 	if (sync_hw_ptr) {
 		hp = qwx_hal_srng_index(sc, srng, *srng->u.dst_ring.hp_addr,
 		    srng->u.dst_ring.cached_hp);
@@ -8792,6 +8853,10 @@ qwx_hal_srng_dst_num_free(struct qwx_softc *sc, struct hal_srng *srng,
 	} else {
 		hp = srng->u.dst_ring.cached_hp;
 	}
+
+	if (!qwx_hal_srng_dst_next(sc, srng))
+		return 0;
+	tp = srng->u.dst_ring.tp;
 
 	if (hp >= tp)
 		return (hp - tp) / srng->entry_size;
@@ -9084,6 +9149,10 @@ qwx_hal_srng_access_end(struct qwx_softc *sc, struct hal_srng *srng)
 #ifdef notyet
 	lockdep_assert_held(&srng->lock);
 #endif
+	/* (before the card hears that it may write there) */
+	if (srng->ring_dir != HAL_SRNG_DIR_SRC)
+		qwx_hal_srng_dst_mark(srng);
+
 	if (srng->flags & HAL_SRNG_FLAGS_LMAC_RING) {
 		/* For LMAC rings, ring pointer updates are done through FW and
 		 * hence written to a shared memory location that is read by FW
@@ -10210,6 +10279,9 @@ qwx_dp_tx_ring_alloc_tx_data(struct qwx_softc *sc, struct dp_tx_ring *tx_ring)
 
 	tx_ring->data = mallocarray(sc->hw_params.tx_ring_size,
 	   sizeof(struct qwx_tx_data), M_DEVBUF, M_WAITOK | M_ZERO);
+	/* (OpenBSD's M_WAITOK waits until there is memory; macOS may refuse. The same below) */
+	if (tx_ring->data == NULL)
+		return ENOMEM;
 
 	for (i = 0; i < sc->hw_params.tx_ring_size; i++) {
 		struct qwx_tx_data *tx_data = &tx_ring->data[i];
@@ -10283,6 +10355,10 @@ qwx_dp_alloc(struct qwx_softc *sc)
 		dp->tx_ring[i].tx_status_tail = DP_TX_COMP_RING_SIZE - 1;
 		dp->tx_ring[i].tx_status = malloc(size, M_DEVBUF,
 		    M_WAITOK | M_ZERO);
+		if (dp->tx_ring[i].tx_status == NULL) {
+			ret = ENOMEM;
+			goto fail_cmn_srng_cleanup;
+		}
 	}
 
 	for (i = 0; i < HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX; i++)
@@ -10424,6 +10500,8 @@ qwx_qmi_wlanfw_wlan_cfg_send(struct qwx_softc *sc)
 	svc_cfg	= sc->hw_params.svc_to_ce_map;
 
 	req = malloc(sizeof(*req), M_DEVBUF, M_WAITOK | M_ZERO);
+	if (req == NULL)
+		return ENOMEM;
 	req->host_version_valid = 1;
 	strlcpy(req->host_version, ATH11K_HOST_VERSION_STRING,
 	    sizeof(req->host_version));
@@ -14793,6 +14871,8 @@ qwx_dp_rxdma_ring_buf_setup(struct qwx_softc *sc,
 	KASSERT(rx_ring->rx_data == NULL);
 	rx_ring->rx_data = mallocarray(num_entries, sizeof(rx_ring->rx_data[0]),
 	    M_DEVBUF, M_WAITOK | M_ZERO);
+	if (rx_ring->rx_data == NULL)
+		return ENOMEM;
 
 	rx_ring->bufs_max = num_entries;
 	memset(rx_ring->freemap, 0xff, sizeof(rx_ring->freemap));
@@ -15907,26 +15987,56 @@ qwx_dp_rx_h_msdu_start_rx_bw(struct qwx_softc *sc, struct hal_rx_desc *desc)
 	return sc->hw_params.hw_ops->rx_desc_get_msdu_rx_bw(desc);
 }
 
+/*
+ * The receive buffer the card names by number and address, taken back from it, or NULL. Both have to be of the same
+ * buffer: by a wrong number alone we'd free one that the card still writes to.
+ */
+static struct qwx_rx_data *
+qwx_dp_rx_buf_take(struct qwx_softc *sc, struct ath11k_buffer_addr *info)
+{
+	struct dp_rxdma_ring *rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+	struct qwx_rx_data *rx_data;
+	uint64_t paddr;
+	uint32_t cookie;
+	uint8_t rbm;
+	int idx;
+
+	qwx_hal_rx_buf_addr_info_get(info, &paddr, &cookie, &rbm);
+	idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
+	if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
+		return NULL;
+
+	rx_data = &rx_ring->rx_data[idx];
+	if (rx_data->m == NULL ||
+	    (rx_data->map->dm_segs[0].ds_addr & 0xffffffffffULL) != paddr) {
+		if (!(sc->hal.odd_bufs & (sc->hal.odd_bufs + 1)))
+			printf("%s: the card names receive buffer %d by "
+			    "another one's address: not taken (%u so far)\n",
+			    sc->sc_dev.dv_xname, idx, sc->hal.odd_bufs + 1);
+		sc->hal.odd_bufs++;
+		return NULL;
+	}
+
+	bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+	setbit(rx_ring->freemap, idx);
+	return rx_data;
+}
+
 void
 qwx_dp_process_rx_err_buf(struct qwx_softc *sc, uint32_t *ring_desc,
-    int buf_id, int drop)
+    struct ath11k_buffer_addr *info, int drop)
 {
-	struct qwx_pdev_dp *dp = &sc->pdev_dp;
-	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
 	struct mbuf *m;
 	struct qwx_rx_data *rx_data;
 	struct hal_rx_desc *rx_desc;
 	uint16_t msdu_len;
 	uint32_t hal_rx_desc_sz = sc->hw_params.hal_desc_sz;
 
-	if (buf_id >= rx_ring->bufs_max || isset(rx_ring->freemap, buf_id))
+	rx_data = qwx_dp_rx_buf_take(sc, info);
+	if (rx_data == NULL)
 		return;
-
-	rx_data = &rx_ring->rx_data[buf_id];
-	bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 	m = rx_data->m;
 	rx_data->m = NULL;
-	setbit(rx_ring->freemap, buf_id);
 
 	if (drop) {
 		m_freem(m);
@@ -16032,15 +16142,14 @@ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
 		}
 
 		for (i = 0; i < num_msdus; i++) {
-			buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID,
-			    msdu_cookies[i]);
-
 			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
 			    msdu_cookies[i]);
 			if (mac_id >= sc->num_radios)
 				mac_id = 0;	/* there is one ring for all */
 
-			qwx_dp_process_rx_err_buf(sc, desc, buf_id, drop);
+			qwx_dp_process_rx_err_buf(sc, desc,
+			    &((struct hal_rx_msdu_link *)link_desc_va)->
+			    msdu_link[i].buf_addr_info, drop);
 			n_bufs_reaped[mac_id]++;
 			tot_n_bufs_reaped++;
 		}
@@ -16254,14 +16363,12 @@ qwx_dp_rx_process_wbm_err(struct qwx_softc *sc, int purge)
 			continue;
 	
 		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
-		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
+		rx_data = qwx_dp_rx_buf_take(sc,
+		    &((struct hal_wbm_release_ring *)rx_desc)->buf_addr_info);
+		if (rx_data == NULL)
 			continue;
-
-		rx_data = &rx_ring->rx_data[idx];
-		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 		m = rx_data->m;
 		rx_data->m = NULL;
-		setbit(rx_ring->freemap, idx);
 
 		num_buffs_reaped[mac_id]++;
 		total_num_buffs_reaped++;
@@ -17106,14 +17213,11 @@ try_again:
 			continue;
 
 		rx_ring = &pdev_dp->rx_refill_buf_ring;
-		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
+		rx_data = qwx_dp_rx_buf_take(sc, &desc->buf_addr_info);
+		if (rx_data == NULL)
 			continue;
-
-		rx_data = &rx_ring->rx_data[idx];
-		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 		m = rx_data->m;
 		rx_data->m = NULL;
-		setbit(rx_ring->freemap, idx);
 
 		num_buffs_reaped[mac_id]++;
 
@@ -17556,18 +17660,13 @@ qwx_dp_process_rxdma_err(struct qwx_softc *sc, int mac_id, int purge)
 		    msdu_cookies, &rbm);
 
 		for (i = 0; i < num_msdus; i++) {
-			idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID,
-			    msdu_cookies[i]);
-			if (idx >= rx_ring->bufs_max ||
-			    isset(rx_ring->freemap, idx))
+			rx_data = qwx_dp_rx_buf_take(sc,
+			    &((struct hal_rx_msdu_link *)link_desc_va)->
+			    msdu_link[i].buf_addr_info);
+			if (rx_data == NULL)
 				continue;
-
-			rx_data = &rx_ring->rx_data[idx];
-
-			bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 			m_freem(rx_data->m);
 			rx_data->m = NULL;
-			setbit(rx_ring->freemap, idx);
 
 			num_buf_freed++;
 		}
@@ -21420,6 +21519,9 @@ qwx_hal_srng_setup(struct qwx_softc *sc, enum hal_ring_type type,
 		srng->u.dst_ring.loop_cnt = 1;
 		srng->u.dst_ring.tp = 0;
 		srng->u.dst_ring.written_tp = 0;
+		srng->u.dst_ring.marked_tp = 0;
+		for (i = 0; i < srng->ring_size; i++)
+			srng->ring_base_vaddr[i] = QWX_UNWRITTEN;
 		srng->u.dst_ring.cached_hp = 0;
 		srng->u.dst_ring.hp_addr = (void *)(hal->rdp.vaddr + ring_id);
 		if (srng_config->lmac_ring) {
@@ -21866,12 +21968,31 @@ void
 qwx_ce_free_pipes(struct qwx_softc *sc)
 {
 	struct qwx_ce_pipe *pipe;
-	int i;
+	int i, j;
 
 	for (i = 0; i < sc->hw_params.ce_count; i++) {
 		pipe = &sc->ce.ce_pipe[i];
 		if (qwx_ce_need_shadow_fix(i))
 			qwx_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
+		/* (not OpenBSD's: its card never goes. One array for each ring, the first place names it) */
+		if (pipe->src_ring && pipe->src_ring->per_transfer_context[0]) {
+			struct qwx_tx_data *tx = pipe->src_ring->per_transfer_context[0];
+
+			for (j = 0; j < pipe->src_ring->nentries; j++) {
+				m_freem(tx[j].m);
+				bus_dmamap_destroy(sc->sc_dmat, tx[j].map);
+			}
+			free(tx, M_DEVBUF, sizeof(*tx) * pipe->src_ring->nentries);
+		}
+		if (pipe->dest_ring && pipe->dest_ring->per_transfer_context[0]) {
+			struct qwx_rx_data *rx = pipe->dest_ring->per_transfer_context[0];
+
+			for (j = 0; j < pipe->dest_ring->nentries; j++) {
+				m_freem(rx[j].m);
+				bus_dmamap_destroy(sc->sc_dmat, rx[j].map);
+			}
+			free(rx, M_DEVBUF, sizeof(*rx) * pipe->dest_ring->nentries);
+		}
 		if (pipe->src_ring) {
 			qwx_ce_free_ring(sc, pipe->src_ring);
 			pipe->src_ring = NULL;
@@ -21901,6 +22022,8 @@ qwx_ce_alloc_src_ring_transfer_contexts(struct qwx_ce_pipe *pipe,
 	/* Allocate an array of qwx_tx_data structures. */
 	txdata = mallocarray(pipe->src_ring->nentries, sizeof(*txdata),
 	    M_DEVBUF, M_WAITOK | M_ZERO);
+	if (txdata == NULL)
+		return ENOMEM;
 
 	size = sizeof(*txdata) * pipe->src_ring->nentries;
 
@@ -21914,6 +22037,7 @@ qwx_ce_alloc_src_ring_transfer_contexts(struct qwx_ce_pipe *pipe,
 			int j;
 			for (j = 0; j < i; j++) {
 				struct qwx_tx_data *ctx = &txdata[j];
+				pipe->src_ring->per_transfer_context[j] = NULL;
 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
 			}
 			free(txdata, M_DEVBUF, size);
@@ -21937,6 +22061,8 @@ qwx_ce_alloc_dest_ring_transfer_contexts(struct qwx_ce_pipe *pipe,
 	/* Allocate an array of qwx_rx_data structures. */
 	rxdata = mallocarray(pipe->dest_ring->nentries, sizeof(*rxdata),
 	    M_DEVBUF, M_WAITOK | M_ZERO);
+	if (rxdata == NULL)
+		return ENOMEM;
 
 	size = sizeof(*rxdata) * pipe->dest_ring->nentries;
 
@@ -21950,6 +22076,7 @@ qwx_ce_alloc_dest_ring_transfer_contexts(struct qwx_ce_pipe *pipe,
 			int j;
 			for (j = 0; j < i; j++) {
 				struct qwx_rx_data *ctx = &rxdata[j];
+				pipe->dest_ring->per_transfer_context[j] = NULL;
 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
 			}
 			free(rxdata, M_DEVBUF, size);
@@ -21970,6 +22097,8 @@ qwx_ce_alloc_ring(struct qwx_softc *sc, int nentries, size_t desc_sz)
 	bus_size_t dsize;
 
 	ce_ring = malloc(size, M_DEVBUF, M_WAITOK | M_ZERO);
+	if (ce_ring == NULL)
+		return NULL;
 	ce_ring->nentries = nentries;
 	ce_ring->nentries_mask = nentries - 1;
 	ce_ring->desc_sz = desc_sz;
