@@ -1,8 +1,7 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
-#include "capabilities.h"
-#include "ports.h"
+#include "rootread.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -378,42 +377,15 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
 
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
 
-// Which functions are virtio devices and which are QEMU's ports, one bit each, learnt from the reads of the vendor ID that
-// IOPCIFamily makes before anything else: a PC without such a device has no register read more often than before.
-static volatile uint32_t gVirtio[0x10000 / 32], gQemuPorts[0x10000 / 32];
-
-static void learn(volatile uint32_t *known, unsigned id, bool is) {
-    volatile uint32_t *word = &known[id / 32];
-    uint32_t bit = 1u << (id & 31);
-    if (is) __sync_fetch_and_or(word, bit);
-    else if (*word & bit) __sync_fetch_and_and(word, ~bit);
-}
-static bool knownAs(volatile uint32_t *known, unsigned id) { return known[id / 32] >> (id & 31) & 1; }
-
-// Whether a card answers behind one of QEMU's ports, now
-static bool cardBehind(unsigned bus, unsigned dev, unsigned fn) {
-    unsigned behind = anBusBehind(bus, [=](unsigned r) { return anacpiConfigRead(bus, dev, fn, r, 8); });
-    if (!behind || (anacpiConfigRead(behind, 0, 0, 0, 16) & 0xffff) == 0xffff) return false;
-    static volatile uint32_t said;
-    if (!__sync_fetch_and_or(&said, 1))
-        kprintf("AnathemaPCIRoot: QEMU's port %02x:%02x.%x says it has no card, but one answers on bus %02x: such ports are "
-                "reported with their card (said once)\n", bus, dev, fn, behind);
-    return true;
-}
+static AnRootKnown gKnown;
 
 static uint32_t rootRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width) {
-    uint32_t v = anacpiConfigRead(bus, dev, fn, reg, width);
-    unsigned id = bus << 8 | dev << 3 | fn;
-    // all ones is a device that doesn't answer now, not another one in its place
-    if (reg == 0 && width >= 16 && (v & 0xffff) != 0xffff) {
-        unsigned vendor = v & 0xffff;
-        learn(gVirtio, id, vendor == kAnVirtioVendor);
-        learn(gQemuPorts, id, vendor == (kAnQemuPort & 0xffff) && anacpiConfigRead(bus, dev, fn, 0, 32) == kAnQemuPort);
-    }
-    auto read8 = [=](unsigned r) { return anacpiConfigRead(bus, dev, fn, r, 8); };
-    if (knownAs(gVirtio, id)) return anOrderedCapabilities(reg, width, v, read8);
-    if (knownAs(gQemuPorts, id)) return anPortStatus(reg, width, v, read8, [=] { return cardBehind(bus, dev, fn); });
-    return v;
+    return anRootRead(gKnown, bus, dev, fn, reg, width, anacpiConfigRead, [=](unsigned behind) {
+        static volatile uint32_t said;
+        if (!__sync_fetch_and_or(&said, 1))
+            kprintf("AnathemaPCIRoot: QEMU's port %02x:%02x.%x says it has no card, but one answers on bus %02x: such ports are "
+                    "reported with their card (said once)\n", bus, dev, fn, behind);
+    });
 }
 UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfc), 32); }
 UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfe), 16); }
