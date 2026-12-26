@@ -94,7 +94,7 @@ void card_power_on(void) { memset(regs, 0, sizeof regs); R(CHIP_ID) = card_type-
 
 static void raise(int n) { R(CE(n) + IS) |= 1; if (R(CE(n) + IE) & 1) msi = true; }
 static u32 summary(void) { u32 s = 0; for (int i = 0; i < 8; i++) if (R(CE(i) + IS) & R(CE(i) + IE) & 1) s |= 256u << i; return s; }
-bool card_irq(void) { bool r = msi && !card_sw.mute; msi = false; card_n.irqs += r; return r; }
+bool card_irq(void) { bool r = msi && !card_sw.mute && !card_sw.gone; msi = false; card_n.irqs += r; return r; }
 void card_crash(void)
 {
 	card_n.crashes++; up = false; q_in = q_out = 0; memset(&scan, 0, sizeof scan);
@@ -119,6 +119,8 @@ static struct ce_desc *ring(int n, u32 base, u32 num, u32 at)
 	if (!d) FAULT("engine %d: ring %x is no memory of the driver", n, R(CE(n) + base));
 	return d;
 }
+static u32 odd_seed = 1; void card_seed(u32 s) { odd_seed = s; }
+static u32 odd_rnd(u32 n) { odd_seed = odd_seed * 1103515245 + 12345; return n ? (odd_seed >> 8 & 0xffffff) % n : 0; }
 /* into the next buffer of engine N; false: none there */
 static bool give(int n, const u8 *p, u32 len)
 {
@@ -126,7 +128,14 @@ static bool give(int n, const u8 *p, u32 len)
 	if (!R(CE(n) + DR) || at == R(CE(n) + DW) || !(d = ring(n, DR, DRN, at))) { SAY("engine %d: no room for %u bytes: ring %x of %u, %u of %u", n, len, R(CE(n) + DR), R(CE(n) + DRN), at, R(CE(n) + DW)); return false; }
 	if (up && len > get_unaligned_le32(dram + PIPES + 24 * (u32)n + 12)) FAULT("engine %d: %u bytes, more than the driver allowed", n, len);
 	if (!(to = ce_mem(le32_to_cpu(d->addr), len, "reception"))) return false;
-	memcpy(to, p, len); d->nbytes = cpu_to_le16(len);
+	memcpy(to, p, len);
+	if (up && card_sw.odd && odd_rnd(card_sw.odd) == 0) {	/* 1 to 4 bytes or a whole word of ones, anywhere, most of all near the front */
+		u32 k = odd_rnd(4) ? odd_rnd(min(len, 64u)) : odd_rnd(len);
+		if (odd_rnd(4) == 0) for (u32 i = k & ~3u; i < len && i < (k & ~3u) + 4; i++) to[i] = 0xff;
+		else for (u32 i = 1 + odd_rnd(4); i; i--, k = odd_rnd(min(len, 64u))) to[k] = (u8)odd_rnd(256);
+	}
+	if (up && card_sw.odd && odd_rnd(card_sw.odd * 2) == 0) len = odd_rnd(3) ? odd_rnd(len + 1) : odd_rnd(0x10000);
+	d->nbytes = cpu_to_le16(len);
 	R(CE(n) + DRRI) = (at + 1) & (R(CE(n) + DRN) - 1);
 	SAY("engine %d gives %u bytes at %u: %02x %02x %02x %02x | %08x", n, len, at, p[0], p[1], p[2], p[3], len >= 12 ? get_unaligned_le32(p + 8) : 0);
 	raise(n);
@@ -380,6 +389,7 @@ static void engine(int n)
 /* what the card does by itself; under the lock */
 void card_step(void)
 {
+	if (card_sw.gone) return;
 	if (!up) return;
 	for (int n = 0; n < 5; n++) if (R(CE(n) + SRN)) engine(n);
 	if (scan.on && !scan.wait--) {
@@ -458,6 +468,9 @@ u32 host_mmio_read(const volatile void *p, int size)
 	u32 a = (u32)((const volatile char *)p - host_bar);
 	if (!host_locked()) FAULT("read of %x without the lock", a);
 	if (size != 4 || a % 4 || a >= sizeof regs) { FAULT("read of %d bytes at %x", size, a); return ~0u; }
+	card_sw.nread++;
+	if (card_sw.dies_at && card_sw.nread >= card_sw.dies_at) card_sw.gone = true;
+	if (card_sw.gone) return ~0u;
 	if (a == RTC_STATE) return R(SOC_WAKE) & 1 ? 3 : 0;
 	if (a < 0x80000 && !(R(SOC_WAKE) & 1)) { FAULT("read of %x from a sleeping card", a); return 0xdeadbeef; }
 	switch (a) {
@@ -473,6 +486,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	u32 a = (u32)((volatile char *)p - host_bar), old;
 	if (!host_locked()) FAULT("write of %x without the lock", a);
 	if (size != 4 || a % 4 || a >= sizeof regs) { FAULT("write of %d bytes at %x", size, a); return; }
+	if (card_sw.gone) return;
 	if (a < 0x80000 && !(R(SOC_WAKE) & 1)) { FAULT("write of %x to a sleeping card", a); return; }
 	old = R(a);
 	if (a >= CE(0) && a < CE(8)) {

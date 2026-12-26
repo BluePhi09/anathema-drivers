@@ -395,11 +395,58 @@ static void test_rekey(void)
 	}
 	OK(!late); if (late) printf("  after %u of 20 changes frames did not come in\n", late);
 }
+/* it answers nothing but ones from one read on, tried at many places from the first of the probe to the running card: the driver must come to an
+ * end each time, give everything back, and find the card when it is there again */
+int fflush(void *);
+static void test_goes(void)
+{
+	u32 probed, started, n = 0, refused = 0, longest = 0;
+	host_quiet = 1;
+	card_power_on(); OK(rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL) == 0); probed = card_sw.nread;
+	OK(rtw_sta_start(NULL) == 0); started = card_sw.nread; rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__);
+	for (u32 k = 1; k < started + 20; k += 1 + started / 60, n++) {
+		u64 t0; int r;
+		card_power_on(); card_sw.dies_at = k; died = 0; t0 = rtw_os_now_ns();
+		r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+		if (r) refused++;
+		else { rtw_sta_start(NULL); for (int i = 0; i < 3 && !died; i++) seconds(1, true); rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); }
+		longest = max(longest, (u32)ms_of(t0)); gone(__LINE__);
+		if (getenv("LOUD")) { printf("read %u: %d, %u ms\n", k, r, (u32)ms_of(t0)); fflush(stdout); }
+	}
+	host_quiet = 0; OK(refused && refused < n); OK(longest < 60000);
+	printf("  gone from one of %u places on (%u reads for the probe, %u with the start): refused %u times, the longest took %u ms\n", n, probed, started, refused, longest);
+}
+/* the firmware's messages damaged in one place or another, while it starts, scans, is joined and sends both ways */
+static void test_nonsense(void)
+{
+	const char *few = getenv("ROUNDS"); u32 rounds = 15, refused = 0, given = 0, unjoined = 0;
+	const struct rtw_sta_scan all = { 0 };
+	if (few) for (rounds = 0; *few; few++) rounds = rounds * 10 + (u32)(*few - '0');
+	for (u32 k = 0; k < rounds; k++) {
+		int r;
+		if (getenv("LOUD")) { printf("round %u at %u ms\n", k, (u32)ms_of(0)); fflush(stdout); }
+		host_quiet = 1; card_power_on(); card_seed(k * 7919 + 1); died = 0;
+		if (k % 3 == 0) card_sw.odd = 4 << k % 4;
+		r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+		if (r) { refused++; gone(__LINE__); continue; }
+		if (k % 3 == 1) card_sw.odd = 4 << k % 4;
+		if (rtw_sta_start(NULL) == 0) {
+			if (k % 3 == 2) { int was = bad; if (k % 2) test_join(); unjoined += bad != was; bad = was; card_sw.odd = 4 << k % 5; }
+			rtw_sta_scan((void *)&all);
+			for (int i = 0; i < 400 && !died; i++) { rtw_sta_tx(small, 60); card_beacon_now(2412); if (i % 40 == 0) seconds(1, true); usleep(100); }
+			given += !!died;
+		} else refused++;
+		rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__);
+	}
+	host_quiet = 0; card_power_on();
+	printf("  damaged messages, %u rounds: refused %u times, given up %u times, not joined %u times\n", rounds, refused, given, unjoined);
+}
 static void one_case(const char *c)
 {
 	int r; u64 t0; const struct rtw_sta_scan all = { 0 };
 	card_power_on(); t0 = rtw_os_now_ns();
 #define IS(x) (!strcmp(c, x))
+	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
 	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }

@@ -1027,6 +1027,10 @@ static int _ath10k_ce_completed_send_next_nolock(struct ath10k_ce_pipe *ce_state
 			return -ENODEV;
 
 		read_index &= nentries_mask;
+		/* ANX: it can't have sent what it was never given; the places behind that hold no packet */
+		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))
+			return -EIO;
 		src_ring->hw_index = read_index;
 	}
 

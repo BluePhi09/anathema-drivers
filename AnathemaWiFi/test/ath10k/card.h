@@ -22,6 +22,9 @@ uint32_t card_odd(const void *ar), card_waiting(const void *ar);	/* what the dri
 int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room */
 struct card_switches {
 	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word, no_bmi;
+	uint32_t dies_at, nread;		/* DIES_AT: from this read on it answers nothing but ones, and does nothing any more */
+	uint32_t odd;				/* ODD: one of so many messages (and half as many lengths) is damaged on its way up */
+	bool gone;
 	uint32_t report;			/* REPORT: status of the next send reports */
 };
 extern struct card_switches card_sw;
@@ -31,4 +34,5 @@ extern unsigned card_faults;
 extern uint8_t card_mac[6]; extern const uint8_t *card_beacon; extern uint32_t card_beacon_len; extern uint32_t card_beacon_freq;
 void card_power_on(void); void card_crash(void); void card_ap_gone(void); bool card_irq(void); void card_step(void); void card_rings(const char *when); int card_left(void);
 void card_beacon_now(uint32_t freq);
+void card_seed(uint32_t s);
 uint32_t card_running(void);

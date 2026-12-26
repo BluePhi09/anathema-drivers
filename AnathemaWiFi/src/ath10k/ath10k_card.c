@@ -28,6 +28,10 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 	struct ath10k *ar = hw->priv;
 	if (ar->state == ATH10K_STATE_WEDGED)
 		return true;
+	if (ar->state == ATH10K_STATE_ON && ath10k_pci_read32(ar, FW_INDICATOR_ADDRESS) == 0xffffffff) {
+		ath10k_warn(ar, "it answers nothing but ones: the card is gone\n");
+		return true;
+	}
 	/* it named a buffer the driver doesn't know, or one it hadn't filled. ath10k takes no frame any more after that, for good; the card
 	 * goes on answering, so nothing else would notice */
 	if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {

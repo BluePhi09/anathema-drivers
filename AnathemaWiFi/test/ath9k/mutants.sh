@@ -1,6 +1,7 @@
 #!/bin/bash
 # each rule of the driver taken out once; the made-up card must notice every time. After run.sh with the same O (its objects).
 # ONLY=text runs those whose name has it. A mutant that only ends in a time-out is reported as such: then the test doesn't say why
+LOW="nice -n 39"; command -v chrt >/dev/null && LOW="$LOW chrt -b 0"	# right in front of the program: whoever starts this may have a priority of its own
 cd "$(dirname "$0")/../.." || exit 1
 O=${O:?the directory run.sh used}; m=$O/mutant; mkdir -p "$m"; bad=0; n=0
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer -include src/ath9k/ath9k_names.h -Isrc/rtw89/include -Isrc/ath9k"
@@ -12,7 +13,7 @@ try() {		# WHAT, the text, what it becomes. S: the file, H: its flags; an object
 	local o; o=$(basename $S .c).o
 	nice -n 39 clang $H -I"$(dirname $S)" -c "$m/$(basename $S)" -o "$m/new.o" &&
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/card/{rtw89_lnx,os_host,ath9k_drv,ath9k_rate,test_card}.o "$O"/hal/*.o | grep -v "/$o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
-	CARDS=1 ASAN_OPTIONS=detect_leaks=0 timeout ${T:-200} "$m/t" > "$m/log" 2>&1; local rc=$?
+	CARDS=1 ASAN_OPTIONS=detect_leaks=0 timeout ${T:-200} $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
 	case $rc in
 	0) echo "NOT caught: $1"; bad=1 ;;
 	*) grep -q 'FAIL\|FAULT\|^card:\|Sanitizer\|runtime error' "$m/log" && echo "caught: $1: $(grep -m1 'FAIL\|FAULT\|^card:\|Sanitizer\|runtime error' "$m/log" | cut -c1-110)" || { echo "ended with $rc, without a word: $1"; bad=1; } ;;

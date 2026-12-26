@@ -1,6 +1,7 @@
 #!/bin/bash
 # each rule of ours taken out once; the made-up card must notice every time, and say why. After run.sh with the same O (its objects in san/).
 # ONLY=text runs those whose name has it
+LOW="nice -n 39"; command -v chrt >/dev/null && LOW="$LOW chrt -b 0"	# right in front of the program: whoever starts this may have a priority of its own
 cd "$(dirname "$0")/../.." || exit 1
 O=${O:?the directory run.sh used}; m=$O/mutant; mkdir -p "$m"; bad=0; n=0
 exec 8> "$O/lock"; flock -n 8 || { echo "ath10k: $O is in use"; exit 1; }
@@ -18,7 +19,7 @@ try() {		# WHAT, the CASE that shows it, FILE, the text, what it becomes
 		nice -n 39 clang $B $N -c "$m/test/ath10k/test_card.c" -o "$m/new.o"
 	else nice -n 39 clang $B $D $x -I"$(dirname "$3")" -c "$m/$b.c" -o "$m/new.o"; fi &&
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/san/*.o | grep -v "/$b\.o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
-	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-100}" "$m/t" > "$m/log" 2>&1; local rc=$?
+	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-100}" $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
 	if [ $rc = 0 ]; then echo "NOT caught: $1"; bad=1
 	elif grep -q '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log"; then echo "caught: $1: $(grep -m1 '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log" | cut -c1-110)"
 	else echo "ended with $rc, without a word: $1"; bad=1; fi
@@ -67,6 +68,10 @@ try 'received frames without addresses' odd $K/htt_rx.c '		if (htt->rx_ring.in_o
 try 'more sent frames than the report holds' odd $K/htt_rx.c 'if (msdu_count > room) {' 'if (false) {'
 try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_bus(ar, false);
 		ath10k_ce_cancel_send_next(' '		ath10k_ce_cancel_send_next('
+try 'only ones is a crash of the firmware' goes $K/pci.c 'return val != 0xffffffff && (val' 'return (val'
+try 'a card that is gone is asked for ever' goes $K/pci.c '	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every' '	if (false) {	/* ANX: "every'
+try 'it has sent what it was never given' goes $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))' '		if (false)'
 }
 all
 echo "$n mutants$([ $bad = 0 ] && echo ', all caught')"

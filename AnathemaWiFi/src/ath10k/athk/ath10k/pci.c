@@ -2298,6 +2298,9 @@ static void ath10k_pci_bmi_send_done(struct ath10k_ce_pipe *ce_state)
 	if (ath10k_ce_completed_send_next(ce_state, (void **)&xfer))
 		return;
 
+	if (WARN_ON_ONCE(!xfer))	/* ANX: as below */
+		return;
+
 	xfer->tx_done = true;
 }
 
@@ -2323,6 +2326,7 @@ static void ath10k_pci_bmi_recv_data(struct ath10k_ce_pipe *ce_state)
 	xfer->rx_done = true;
 }
 
+static bool ath10k_pci_has_device_gone(struct ath10k *ar);
 static int ath10k_pci_bmi_wait(struct ath10k *ar,
 			       struct ath10k_ce_pipe *tx_pipe,
 			       struct ath10k_ce_pipe *rx_pipe,
@@ -2339,6 +2343,10 @@ static int ath10k_pci_bmi_wait(struct ath10k *ar,
 
 		if (xfer->tx_done && (xfer->rx_done == xfer->wait_for_resp)) {
 			ret = 0;
+			goto out;
+		}
+		if (ath10k_pci_has_device_gone(ar)) {	/* ANX: nobody left to answer */
+			ret = -ENODEV;
 			goto out;
 		}
 
@@ -2648,8 +2656,9 @@ int ath10k_pci_init_pipes(struct ath10k *ar)
 
 static bool ath10k_pci_has_fw_crashed(struct ath10k *ar)
 {
-	return ath10k_pci_read32(ar, FW_INDICATOR_ADDRESS) &
-	       FW_IND_EVENT_PENDING;
+	u32 val = ath10k_pci_read32(ar, FW_INDICATOR_ADDRESS);
+
+	return val != 0xffffffff && (val & FW_IND_EVENT_PENDING);	/* ANX: only ones: it is gone, there is nothing to ask it about */
 }
 
 static void ath10k_pci_fw_crashed_clear(struct ath10k *ar)
@@ -3256,6 +3265,10 @@ static int ath10k_pci_napi_poll(struct napi_struct *ctx, int budget)
 	struct ath10k *ar = container_of(ctx, struct ath10k, napi);
 	int done = 0;
 
+	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every engine has something" would be for ever; rtw_firmware_silent() says it */
+		napi_complete(ctx);
+		return done;
+	}
 	if (ath10k_pci_has_fw_crashed(ar)) {
 		ath10k_pci_fw_crashed_clear(ar);
 		ath10k_pci_fw_crashed_dump(ar);
@@ -3644,6 +3657,7 @@ void ath10k_pci_release_resource(struct ath10k *ar)
 
 	ath10k_pci_rx_retry_sync(ar);
 	netif_napi_del(&ar->napi);
+	cancel_work_sync(&ar_pci->dump_work);	/* ANX: a crash reported during a start that failed: hif_stop() never ran */
 	ath10k_pci_ce_deinit(ar);
 	ath10k_pci_free_pipes(ar);
 	kfree(ar_pci->attr);
