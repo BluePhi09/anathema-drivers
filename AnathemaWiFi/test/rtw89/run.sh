@@ -23,6 +23,8 @@ nice -n 39 clang $F -c $R/rtw89_sta.c -o "$O/sta.o"
 nice -n 39 clang $F -c test/rtw89/test_cards.c -o "$O/test.o"
 nice -n 39 clang -fsanitize=address,undefined $OBJ "$O/sta.o" "$O/test.o" -lpthread -o "$O/test_cards"
 "$O/test_cards"
+nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -I"$O/inc" test/rtw89/test_select.cpp -lpthread -o "$O/test_select"
+"$O/test_select"
 for card in 8852C 8852A; do
 	echo "RTL${card}E:"; D=-DCARD_$card; fw=
 	for f in ${FW:+"$FW/rtw${card,,}_fw"-*.bin}; do [ ! -f "$f" ] || fw=$FW; done

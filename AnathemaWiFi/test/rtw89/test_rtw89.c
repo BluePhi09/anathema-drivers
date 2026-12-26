@@ -681,6 +681,23 @@ static void test_join(void)
 	  OK(rtw_sta_join(&b) == 0); test_power("channel 11, 20 MHz"); rtw_sta_leave(0); }
 }
 
+/* A card with a blank or damaged memory still gets the address of one station, given locally, the same at every start */
+static void test_address(void)
+{
+	static const u8 of_nobody[3][6] = { { 255, 255, 255, 255, 255, 255 }, { 0 }, { 0x53, 0x54, 0, 0x12, 0x34, 0x57 } };
+	u8 own[6], first[6], *a = S.hw->wiphy->perm_addr;
+	memcpy(own, a, 6);
+	for (int i = 0; i < 3; i++) {
+		memcpy(a, of_nobody[i], 6);
+		OK(ieee80211_register_hw(S.hw) == 0);
+		OK((a[0] & 3) == 2); OK(memcmp(a, of_nobody[i], 6));
+		if (!i) memcpy(first, a, 6);
+		OK(!memcmp(a, first, 6));
+	}
+	memcpy(a, own, 6);
+	OK(ieee80211_register_hw(S.hw) == 0); OK(!memcmp(a, own, 6));	/* a card's own stays */
+}
+
 /* Realtek's code up to where rtw_sta_start() leaves it. Not without the firmware file */
 static bool begin(void)
 {
@@ -709,6 +726,7 @@ static bool begin(void)
 	dev->rfe_parms = rtw89_load_rfe_data_from_fw(dev, dev->chip->dflt_parms); OK(dev->rfe_parms != NULL);
 	test_boards();
 	OK(rtw89_core_register(dev) == 0);
+	test_address();
 	rtw_os_unlock();
 	regs[R_AX_DMAC_FUNC_EN / 4] = regs[R_AX_CMAC_FUNC_EN / 4] = regs[R_AX_CK_EN / 4] = ~0u;	/* everything switched on */
 	set_bit(RTW89_FLAG_DMAC_FUNC, dev->flags); set_bit(RTW89_FLAG_CMAC0_FUNC, dev->flags); set_bit(RTW89_FLAG_CMAC0_PWR, dev->flags);

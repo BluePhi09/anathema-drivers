@@ -7,6 +7,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../include/wifi_backend.h"
+#include "rtw89/rtw89_cards.h"
 
 anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pciv, anxwifi::WiFiBackendClient *client)
 {
@@ -31,7 +32,7 @@ anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pciv, anxwi
 	case 0x10ec:	/* two generations: Wi-Fi 6 and Wi-Fi 5 */
 #ifdef ANX_HAVE_RTW89
 #ifdef ANX_HAVE_RTW88
-		if (pci->configRead16(kIOPCIConfigDeviceID) == 0xc852)
+		if (rtw89_card_find(pci->configRead16(kIOPCIConfigDeviceID)))
 #endif
 			return anxwifi_rtw89_create(owner, pciv, client);
 #endif

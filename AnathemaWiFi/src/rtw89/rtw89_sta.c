@@ -267,6 +267,23 @@ static void reorder_timeout(struct wiphy *w, struct wiphy_work *x);
 static void mlme_worker(struct wiphy *w, struct wiphy_work *x);
 static void scan_worker(struct wiphy *w, struct wiphy_work *x);
 
+/* A card whose memory is blank or damaged names no address of one station (all ones, all zeros, a group's): with it a network is
+ * joined, but answers never arrive or go to everybody. It gets a made-up one, the same until the kext is loaded again */
+static void station_address(u8 *a)
+{
+	static u8 made_up[6];
+	if (!is_multicast_ether_addr(a) && !is_zero_ether_addr(a))
+		return;
+	if (is_zero_ether_addr(made_up)) {
+		u32 r[2] = { get_random_u32(), get_random_u32() };
+		memcpy(made_up, r, 6);
+		made_up[0] = (u8)((made_up[0] & 0xfc) | 2);	/* one station's, given locally */
+	}
+	rtw_os_log("AnathemaWiFi: the card's own address is unusable (%02x:%02x:%02x:%02x:%02x:%02x), it gets a made-up one\n",
+	    a[0], a[1], a[2], a[3], a[4], a[5]);
+	memcpy(a, made_up, 6);
+}
+
 int ieee80211_register_hw(struct ieee80211_hw *hw)
 {
 	struct regulatory_request r = { { '0', '0' }, NL80211_REGDOM_SET_BY_CORE };
@@ -274,6 +291,7 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		rtw_os_log("rtw89: this firmware can't scan by itself: too old for this driver\n");
 		return -EOPNOTSUPP;
 	}
+	station_address(hw->wiphy->perm_addr);
 	world_apply(hw->wiphy);
 	for (int i = 0; i < IEEE80211_NUM_ACS; i++)
 		INIT_LIST_HEAD(&S.sched[i]);
