@@ -1,6 +1,7 @@
 /*
- * test_rtw89.c: the parts of the RTL8852CE driver that need no card. Realtek's own code runs here, over a made-up bus that
- * keeps the commands it would send. RTW89_FW=dir with rtw8852c_fw-2.bin adds the tests that need the real firmware file.
+ * test_rtw89.c: the parts of the RTL8852CE driver, with -DCARD_8852A of the RTL8852AE one, that need no card. Realtek's own
+ * code runs here, over a made-up bus that keeps the commands it would send. RTW89_FW=dir with the chip's firmware file adds the
+ * tests that need it.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -12,7 +13,17 @@
 #include "../../src/rtw89/linux/efuse.h"
 #include "../../src/rtw89/linux/phy.h"
 #include "../../src/rtw89/linux/rtw8852c.h"
+#include "../../src/rtw89/linux/rtw8852a.h"
 #include "../../src/rtw89/linux/reg.h"
+#ifdef CARD_8852A			/* 80 MHz and Wi-Fi 6 without the 6 GHz band; the driver puts the CCMP header into each frame */
+enum { COUNTS_BEACONS = 0, WIDE = 80, IV = 8, FW_MINOR = 13, TXEN = R_AX_CTN_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK };
+#define EFUSE struct rtw8852a_efuse
+#define DRIVER rtw_pci_driver_rtw89_8852ae_driver
+#else
+enum { COUNTS_BEACONS = 1, WIDE = 160, IV = 0, FW_MINOR = 27, TXEN = R_AX_CTN_DRV_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK_V1 };
+#define EFUSE struct rtw8852c_efuse
+#define DRIVER rtw_pci_driver_rtw89_8852ce_driver
+#endif
 #include "os_host.h"
 int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
@@ -36,6 +47,8 @@ static u32 rd32(struct rtw89_dev *d, u32 a)
 	}
 	if (a == 0x1174c)				/* the serial bus to the radio: done, not busy */
 		return 1u << 26;
+	if (a == R_AX_LTE_CTRL)				/* the memory shared with the bluetooth side: ready */
+		return regs[a / 4] | 1u << 29;
 	return a < sizeof regs ? regs[a / 4] : 0;
 }
 static void wr32(struct rtw89_dev *d, u32 a, u32 v)
@@ -44,6 +57,14 @@ static void wr32(struct rtw89_dev *d, u32 a, u32 v)
 		v = u32_get_bits(v, B_AX_WL_XTAL_SI_MODE_MASK) != XTAL_SI_NORMAL_READ ? v & 0x7fffffff : (v & 0x7fff00ff) | ((v & 0xff) == XTAL_SI_READ_VAL ? 0xff00 : (v & 0xff) == XTAL_SI_CTRL ? XTAL_SI_RDY << 8 : 0);
 	if (a < sizeof regs)
 		regs[a / 4] = v;
+#ifdef CARD_8852A			/* who may send is asked of the firmware, through the mailbox */
+	if (a == 0x8160 && (v & 0xff) && (regs[0x8140 / 4] & 0x7f) == RTW89_FWCMD_H2CREG_FUNC_SCH_TX_EN) {
+		u32 mask = regs[0x8144 / 4] & 0xffff;
+		regs[TXEN / 4] = (regs[TXEN / 4] & ~mask) | (regs[0x8140 / 4] >> 16 & mask);
+		regs[0x8150 / 4] = RTW89_FWCMD_C2HREG_FUNC_TX_PAUSE_RPT | 2u << 8;
+		regs[0x8160 / 4] = 0; regs[0x8164 / 4] = 1;
+	}
+#endif
 }
 static u8 rd8(struct rtw89_dev *d, u32 a) { return (u8)(rd32(d, a & ~3u) >> 8 * (a & 3)); }
 static u16 rd16(struct rtw89_dev *d, u32 a) { return (u16)(rd32(d, a & ~3u) >> 8 * (a & 2)); }
@@ -205,7 +226,7 @@ static void test_channels(void)
 		112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165 };
 	struct wiphy *w = S.hw->wiphy;
 	int free_n = 0, listen_n = 0, radar = 0;
-	OK(w->bands[NL80211_BAND_6GHZ] != NULL);
+	OK(!w->bands[NL80211_BAND_6GHZ] == (WIDE == 80));
 	for (int b = 0; b < NUM_NL80211_BANDS; b++)
 		for (int i = 0; w->bands[b] && i < w->bands[b]->n_channels; i++) {
 			struct ieee80211_channel *c = &w->bands[b]->channels[i];
@@ -242,12 +263,12 @@ static void test_caps(void)
 	e = cfg80211_find_elem(45, buf, (int)o.n); OK(e && e->datalen == 26 && e->data[3] == 0xff && e->data[4] == 0xff && e->data[5] == 0 && (e->data[2] & 3) == 3);
 	OK(e && get_unaligned_le16(e->data) == 0x19ef);	/* what Linux sends with this driver: LDPC, 40 MHz, short guard interval 20 and 40, no SM power saving (bits 2-3) */
 	e = cfg80211_find_elem(191, buf, (int)o.n); OK(e && e->datalen == 12 && get_unaligned_le16(e->data + 4) == 0xfffa);
-	OK(e && (get_unaligned_le32(e->data) & 0x3f) == (2 | 4 | 0x10 | 0x20));	/* 11454 octets, 160 MHz, LDPC, short interval at 80 */
-	he = find_ext(35, buf, (int)o.n, &n); OK(he && n >= 17 + 8);
+	OK(e && (get_unaligned_le32(e->data) & 0x3f) == (2 | (WIDE == 160 ? 4 : 0) | 0x10 | 0x20));	/* 11454 octets, 160 MHz, LDPC, short interval at 80 */
+	he = find_ext(35, buf, (int)o.n, &n); OK(he && n == 17 + (WIDE == 160 ? 8 : 4));
 	if (!he)
 		return;
 	OK(hbit(he, 0));							/* +HTC-HE */
-	OK(hbit(he + 6, 2) && hbit(he + 6, 3) && !hbit(he + 6, 4));		/* 40 and 80 MHz, 160 MHz, not 80+80 */
+	OK(hbit(he + 6, 2) && hbit(he + 6, 3) == (WIDE == 160) && !hbit(he + 6, 4));	/* 40 and 80 MHz, 160 MHz, not 80+80 */
 	OK(hbit(he + 6, 13) && hbit(he + 6, 32));				/* LDPC; SU beamformee */
 	OK((he[6 + 9] >> 6) == 2);						/* nominal padding 16 us: bits 78 and 79 */
 	/* the whole element for a two-stream 160 MHz station, bit by bit as in 9.4.2.248. MAC: HTC; 16 us padding of trigger frames (10-11);
@@ -258,8 +279,12 @@ static void test_caps(void)
 	 * (64, 66-68, 70-71); long SIG-B, 1024-QAM on small units, full width as MU (72, 74-77), 16 us (78-79) */
 	static const u8 want[25] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x0c, 0x70, 0x1e, 0x1f, 0x6d, 0xc0, 0x27, 0x0e, 0x9d, 0xbd, 0x00,
 		0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff };
-	OK(n == 25 && !memcmp(he, want, 25));
-	OK(get_unaligned_le16(he + 17) == 0xfffa && get_unaligned_le16(he + 21) == 0xfffa);	/* two streams, MCS 0-11 */
+	/* 80 MHz: what is about 160 MHz is gone (3; streams above 80 MHz, 37-39; 20 and 80 in 160 MHz, 66 and 67; the second pair of rates), and
+	 * Ng 16 (46, 47), which Realtek takes away for revision B of the RTL8852A, the one of this test */
+	static const u8 want80[21] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x04, 0x70, 0x1e, 0x1f, 0x0d, 0x00, 0x27, 0x0e, 0x91, 0xbd, 0x00,
+		0xfa, 0xff, 0xfa, 0xff };
+	OK(WIDE == 160 ? n == 25 && !memcmp(he, want, 25) : n == 21 && !memcmp(he, want80, 21));
+	OK(get_unaligned_le16(he + 17) == 0xfffa && (WIDE == 80 || get_unaligned_le16(he + 21) == 0xfffa));	/* two streams, MCS 0-11 */
 }
 
 /* ---- efuse: Realtek's packed physical map to the logical one ---- */
@@ -299,16 +324,16 @@ static void test_efuse(void)
 	/* a header is two bytes: 0x3n with the block's upper bits, then its lower bits and a mask of the 16-bit words left out */
 	#define BLOCK(b, words) (block = (b), efuse_phy[o++] = (u8)(0x30 | block >> 4), efuse_phy[o++] = (u8)(block << 4 | (words)))
 	{
-		u32 at = offsetof(struct rtw8852c_efuse, e.mac_addr);
+		u32 at = offsetof(EFUSE, e.mac_addr);
 		for (u32 k = at / 8; k <= (at + 5) / 8; k++) {
 			BLOCK(k, 0);
 			for (u32 i = 0; i < 8; i++)
 				efuse_phy[o++] = k * 8 + i >= at && k * 8 + i < at + 6 ? mac[k * 8 + i - at] : 0xff;
 		}
-		at = offsetof(struct rtw8852c_efuse, rfe_type);
+		at = offsetof(EFUSE, rfe_type);
 		BLOCK(at / 8, 0xf & ~(1u << (at % 8 / 2)));		/* only the word that has it */
 		efuse_phy[o++] = at % 2 ? 0xff : 0x01; efuse_phy[o++] = at % 2 ? 0x01 : 0xff;
-		at = offsetof(struct rtw8852c_efuse, country_code);
+		at = offsetof(EFUSE, country_code);
 		OK(at != 0);
 	}
 	regs[8 / 4] = ~0u; regs[0] = ~0u;
@@ -326,8 +351,8 @@ static void test_firmware(void)
 	int ret = rtw89_fw_recognize(dev);
 	OK(ret == 0);
 	printf("  firmware %u.%u.%u.%u, %u of %zu bytes, format %d\n", s->major_ver, s->minor_ver, s->sub_ver, s->sub_idex, s->size, f->size, dev->fw.fw_format);
-	OK(s->major_ver == 0 && s->minor_ver == 27 && s->size > 100000 && s->size < f->size && s->data >= f->data && s->data + s->size <= f->data + f->size);
-	OK(RTW89_CHK_FW_FEATURE(SCAN_OFFLOAD, &dev->fw)); OK(RTW89_CHK_FW_FEATURE(BEACON_FILTER, &dev->fw));
+	OK(s->major_ver == 0 && s->minor_ver == FW_MINOR && s->size > 100000 && s->size < f->size && s->data >= f->data && s->data + s->size <= f->data + f->size);
+	OK(RTW89_CHK_FW_FEATURE(SCAN_OFFLOAD, &dev->fw)); OK(!RTW89_CHK_FW_FEATURE(BEACON_FILTER, &dev->fw) == !COUNTS_BEACONS);
 	ret = rtw89_fw_recognize_elements(dev);
 	OK(ret == 0);
 }
@@ -586,11 +611,12 @@ static void test_join(void)
 	b.channel = 36; f0 = nframes;
 	n = rtw_sta_join(&b); OK(n == 0);
 	if (n) { printf("  join: %d\n", n); return; }
-	OK(S.ctx->def.width == NL80211_CHAN_WIDTH_160 && S.ctx->def.center_freq1 == 5250);
+	OK(rtw89_chan_get(dev, RTW89_CHANCTX_0)->primary_channel == 36 && rtw89_chan_get(dev, RTW89_CHANCTX_0)->channel == (WIDE == 160 ? 50 : 42));	/* the driver is there, not only this file */
+	OK(WIDE == 160 ? S.ctx->def.width == NL80211_CHAN_WIDTH_160 && S.ctx->def.center_freq1 == 5250 : S.ctx->def.width == NL80211_CHAN_WIDTH_80 && S.ctx->def.center_freq1 == 5210);
 	OK(rtw_sta_tx_mgmt(IEEE80211_STYPE_ACTION, body, 30) == 0 && nframes == f0 + 1 && frame[f0].n == 54 && !memcmp(frame[f0].d + 4, ap, 6));
 	OK(frame[f0].di.pkt_size == 54 && frame[f0].di.use_rate);
 	/* the last word: were the channel to vanish from the table, nothing more goes out */
-	{ struct ieee80211_channel *c = channel_at(5300); c->flags |= IEEE80211_CHAN_DISABLED;
+	{ struct ieee80211_channel *c = channel_at(WIDE == 160 ? 5300 : 5220); c->flags |= IEEE80211_CHAN_DISABLED;
 	  OK(rtw_sta_tx_mgmt(IEEE80211_STYPE_ACTION, body, 30) == -ENOTCONN && nframes == f0 + 1); c->flags &= ~IEEE80211_CHAN_DISABLED; }
 	got_data = 0; rx(air(0x0208, me, ap, ap, 3, "\xaa\xaa\x03\0\0\0\x88\x8e\x02", 9, 0, 5180)); OK(got_data == 0);
 	OK(rtw_sta_authenticated() == 0);
@@ -598,14 +624,14 @@ static void test_join(void)
 	rx(air(0x0208, me, ap, ap, 4, "\xaa\xaa\x03\0\0\0\x88\x8e\x02", 9, 0, 5180)); OK(got_data == 1 && last_byte == 2);
 	rx(air(0x0208, me, ap, ap, 5, "\xaa\xaa\x03\0\0\0\x08\0\x02", 9, 0, 5180)); OK(got_data == 1);
 	n = rtw_sta_assoc_body(body, sizeof body, (const u8 *)"net", 3, (const u8 *)"\x30\x02\x01\x00", 4);
-	OK(n > 100 && cfg80211_find_elem(48, body + 4, n - 4) && cfg80211_find_elem(191, body + 4, n - 4) && cfg80211_find_elem(221, body + 4, n - 4));
+	OK(n > 90 && cfg80211_find_elem(48, body + 4, n - 4) && cfg80211_find_elem(191, body + 4, n - 4) && cfg80211_find_elem(221, body + 4, n - 4));
 	OK(rtw_sta_assoc_body(body, 50, (const u8 *)"net", 3, NULL, 0) == -ENOSPC);
 	OK(rtw_sta_associated(0xc005, ies80, sizeof ies80) == 0);
-	OK(S.sta->aid == 5 && S.sta->wme && S.sta->deflink.vht_cap.vht_supported && S.sta->deflink.rx_nss == 2 && S.sta->deflink.bandwidth == IEEE80211_STA_RX_BW_160);
+	OK(S.sta->aid == 5 && S.sta->wme && S.sta->deflink.vht_cap.vht_supported && S.sta->deflink.rx_nss == 2 && S.sta->deflink.bandwidth == (WIDE == 160 ? IEEE80211_STA_RX_BW_160 : IEEE80211_STA_RX_BW_80));
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);					/* the port is closed */
 	OK(rtw_sta_set_key(1, 0, key, NULL) == 0 && rtw_sta_set_key(0, 1, key, NULL) == 0);
 	OK(rtw_sta_authorize() == 0);
-	rtw_os_lock(); test_cams(c0, key); rtw_os_unlock(); test_power("channel 36, 160 MHz");
+	rtw_os_lock(); test_cams(c0, key); rtw_os_unlock(); test_power(WIDE == 160 ? "channel 36, 160 MHz" : "channel 36, 80 MHz");
 	f0 = nframes; OK(rtw_sta_tx(eth, 60) == 0);
 	for (int i = 0; i < 100000 && nframes < f0 + 2; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	/* ... and the driver asks for a block ack agreement for its TID; the two leave by different threads, in either order */
@@ -613,8 +639,9 @@ static void test_join(void)
 	  OK(nframes == f0 + 2 && d[0] == 0xd0 && d[24] == 3 && d[25] == 0 && (d[27] >> 2 & 15) == 5);
 	  f0 = q == f0 ? f0 + 1 : f0; }
 	{ const u8 *d = frame[f0 % 64].d; struct rtw89_tx_desc_info *i = &frame[f0 % 64].di;
-	  OK(d[0] == 0x88 && d[1] == 0x41 && !memcmp(d + 16, eth, 6) && d[24] == 5 && !memcmp(d + 26, "\xaa\xaa\x03\0\0\0\x08\0", 8));
-	  OK(i->sec_en && i->sec_seq[0] == 1 && !i->is_bmc && i->pkt_size == 26 + 8 + 46); }
+	  OK(d[0] == 0x88 && d[1] == 0x41 && !memcmp(d + 16, eth, 6) && d[24] == 5 && !memcmp(d + 26 + IV, "\xaa\xaa\x03\0\0\0\x08\0", 8));
+	  OK(!IV || !memcmp(d + 26, "\1\0\0\x20\0\0\0\0", 8));		/* the CCMP header: packet number 1, key 0, "extended" */
+	  OK(i->sec_en && (IV || i->sec_seq[0] == 1) && !i->is_bmc && i->pkt_size == 26 + IV + 8 + 46); }
 
 	/* reception: order, replay, repeats, the block ack window */
 	got_data = 0; rx_data(0, 1600, 1, 1); rx_data(0, 1601, 1, 2); OK(got_data == 1 && S.st.rx_replayed == 1 && last_eth[12] == 8 && last_byte == 1);
@@ -634,7 +661,7 @@ static void test_join(void)
 	test_strangers(); test_windows(); test_new_key();
 	rtw_sta_leave(0); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
-	OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0);				/* and again */
+	n = rtw_sta_join(&b); if (n) printf("  joined again: %d, %s\n", n, S.dead ? "the card is dead" : "it lives"); OK(n == 0); rtw_sta_leave(0);
 	/* heard while the driver still took the card to be on the channel before: it names channel 36 itself */
 	rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 1, beacon, sizeof beacon, 0, 2462));
 	OK(rtw_sta_join(&b) == 0); rtw_sta_leave(0);
@@ -657,7 +684,7 @@ static void test_join(void)
 /* Realtek's code up to where rtw_sta_start() leaves it. Not without the firmware file */
 static bool begin(void)
 {
-	const struct rtw89_driver_info *info = (void *)rtw_pci_driver_rtw89_8852ce_driver->id_table[0].driver_data;
+	const struct rtw89_driver_info *info = (void *)DRIVER->id_table[0].driver_data;
 	struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data };
 	static struct device d = { .name = "test" };
 	unsigned long t;
@@ -669,15 +696,16 @@ static bool begin(void)
 	S.ev = ev;
 	rtw_os_lock();
 	dev = rtw89_alloc_ieee80211_hw(&d, 65536, info);
-	OK(dev != NULL); OK(S.hw->ops->add_chanctx != NULL);
+	OK(dev != NULL); OK(!S.hw->ops->add_chanctx == !COUNTS_BEACONS);
 	dev->hci.ops = &bus; dev->hci.type = RTW89_HCI_TYPE_PCIE;
 	OK(rtw89_core_init(dev) == 0);
+	dev->hal.cv = CHIP_CBV;				/* as the card's own answer would say; the firmware file has images by revision */
 	rtw_os_unlock();
 	pthread_create(&t, NULL, firmware_thread, NULL);
 	test_firmware(); test_efuse();
 	rtw_os_lock();
 	set_bit(RTW89_FLAG_POWERON, dev->flags); set_bit(RTW89_FLAG_FW_RDY, dev->flags); set_bit(RTW89_FLAG_RUNNING, dev->flags);
-	dev->hal.cv = CHIP_CBV; dev->hal.rx_nss = dev->hal.tx_nss = 2;	/* as the card's own answer would say */
+	dev->hal.rx_nss = dev->hal.tx_nss = 2;
 	dev->rfe_parms = rtw89_load_rfe_data_from_fw(dev, dev->chip->dflt_parms); OK(dev->rfe_parms != NULL);
 	test_boards();
 	OK(rtw89_core_register(dev) == 0);

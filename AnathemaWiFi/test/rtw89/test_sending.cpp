@@ -9,6 +9,11 @@ enum { kIOPCIConfigSubSystemVendorID = 0x2c };
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
 #include "../../src/rtw89/Rtw89Backend.cpp"
+#ifdef CARD_8852A
+enum { DEVICE = 0x8852 };
+#else
+enum { DEVICE = 0xc852 };
+#endif
 #include <unistd.h>
 #ifdef OLD_DRIVER                                       /* a driver from before send(): shows what this test finds in it */
 #define SEND tx
@@ -112,7 +117,7 @@ int main()
 	kitQuiet = !getenv("LOUD");
 	if (!card_begin()) { puts("test_sending: not run (RTW89_FW not set)"); return 0; }
 	IOPCIDevice pci;
-	b = new Rtw89Backend(&pci, &cl);
+	b = new Rtw89Backend(&pci, &cl, rtw89_card_find(DEVICE));
 	KIT_CHECK(b->attach(), "attach");
 	kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
 	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
@@ -176,7 +181,7 @@ int main()
 		{ "one report in ten lost", 10, 0, 40, 1, true, false, 700 },
 		{ "all reports lost", 1, 0, 40, 1, true, false, 700 },
 		{ "one in ten lost, no word from the card", 10, 1, 40, 1, false, false, 1700 },
-		{ "a full queue, 4 ms a frame", 0, 0, 1, 4, true, false, 3300 },
+		{ "a full queue, 3 ms a frame", 0, 0, 1, 3, true, false, 3300 },
 		{ "a full queue, 30 ms a frame", 0, 0, 1, 30, true, true, 2700 },
 	};
 	for (auto &o : odd) {
