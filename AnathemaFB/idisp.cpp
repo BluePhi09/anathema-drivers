@@ -373,7 +373,7 @@ bool dpTrain(IDisp *d, const IDState *s)
 		bool tps3 = d->sink.dpcd[2] & 0x40;
 		wr(d, tp, ctl | (tps3 ? TP_PAT3 : TP_PAT2));
 		post(d, tp);
-		uint32_t us = (d->sink.dpcd[14] & 0x7f) ? 4000u * (d->sink.dpcd[14] & 0x7f) : 400;
+		uint32_t w = d->sink.dpcd[14] & 0x7f, us = w ? 4000u * (w < 4 ? w : 4) : 400;      // 4 is the most there is
 		for (int i = 0; i < 6 && !eq; i++) {
 			if (!dpDrive(d, s, tps3 ? 0x23 : 0x22, swing, pre)) return false;
 			usleep_(d, us);

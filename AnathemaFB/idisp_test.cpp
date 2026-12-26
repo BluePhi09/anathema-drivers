@@ -71,6 +71,7 @@ struct Sim {
 	uint8_t dpcd[0x700] = {};
 	std::string log;
 	int badOrder = 0, hung = 0;
+	bool deaf = false;                     // a DisplayPort receiver whose equalization never succeeds
 	bool gone = false;                     // every register reads as ones
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
@@ -128,7 +129,7 @@ struct Sim {
 		if (cmd == 8) for (uint32_t i = 0; i < len; i++) dpcd[addr + i] = b[4 + i];
 		if (cmd == 9) {
 			// lanes lock once the port drives with swing 1; equalization needs pattern 2 or 3
-			bool lane = (get(0x64100) >> 24 & 15) >= 4 && dpcd[0x100] * 27000u != dpFailRate, eq = lane && (dpcd[0x102] & 3) >= 2;
+			bool lane = (get(0x64100) >> 24 & 15) >= 4 && dpcd[0x100] * 27000u != dpFailRate, eq = lane && !deaf && (dpcd[0x102] & 3) >= 2;
 			for (int i = 0; i < 2; i++) dpcd[0x202 + i] = eq ? 0x77 : lane ? 0x11 : 0;
 			dpcd[0x204] = eq;
 			dpcd[0x206] = dpcd[0x207] = 0x11;
@@ -382,6 +383,13 @@ static void testDP(const FBMode *m, uint32_t n)
 	s.dpFailRate = 162000;
 	CHECK(idCompute(&d, w, IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st), "%s", s.log.c_str());
 	CHECK(st.rateKHz == 270000 && s.dpcd[0x100] == 10 && s.runs(), "%u", st.rateKHz);
+	// a receiver that names a waiting time no receiver has (4 is the most) and never locks: IOFramebuffer's lock is held meanwhile
+	d.sink.dpcd[14] = 0x7f;
+	s.deaf = true;
+	const double from = s.us;
+	CHECK(!idSetMode(&d, &st) && s.us - from < 6e6, "%.1f s", (s.us - from) / 1e6);
+	d.sink.dpcd[14] = 0;
+	s.deaf = false;
 	// data rate / link symbol rate and pixel rate / symbol rate (i915's intel_link_compute_m_n)
 	uint32_t dm, dn, lm, ln;
 	idDpMN(148500, IDDpLink{270000, 4}, &dm, &dn, &lm, &ln);
