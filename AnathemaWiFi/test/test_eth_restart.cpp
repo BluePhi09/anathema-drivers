@@ -16,21 +16,38 @@ static uint64_t uptimeMs() { return now; }
 static void clock_get_uptime(uint64_t *t) { *t = now * 1000000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 struct IOTimerEventSource {
-	uint64_t at = 0;
-	void setTimeoutMS(unsigned ms) { at = now + ms; }
+	uint64_t at = 0; bool onLoop = true, released = false;
+	void setTimeoutMS(unsigned ms) { if (released) after++; if (onLoop) at = now + ms; }
 	void cancelTimeout() { at = 0; }
+	void release() { if (onLoop) after++; released = true; }
+	static int after;                       /* used after its release, or released while on the work loop */
 };
+int IOTimerEventSource::after;
+class IOService { public: void stop(IOService *) {} };
+struct WorkLoop { void removeEventSource(IOTimerEventSource *t) { t->onLoop = false; } };
+struct Interface { bool gone = false; void release() { gone = true; } };
+struct Pci { void close(void *) {} };
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+static void anx_sysctl_unregister() {}
 struct AnathemaWiFi;
+[[maybe_unused]] static AnathemaWiFi *gAnxCtl;
 struct Backend {
 	AnathemaWiFi *ctl = nullptr;
 	bool on = true, says = false; int result = 0, starts = 0, joins = 0;
 	bool isPoweredOn() { return on; }
 	int powerOn();
-	void powerOff() { on = false; }
+	void powerOff();
+	~Backend();
 	int join(const WiFiJoinParams &) { joins++; return 0; }
 };
-struct AnathemaWiFi {
-	Backend card, *be = &card; IOTimerEventSource timer, *joinTimer = &timer;
+struct AnathemaWiFi : IOService {
+	typedef IOService super;
+	Backend &card = *new Backend, *be = &card; WorkLoop loop, *workLoop = &loop; Interface itf, *netif = &itf; Pci *pci = nullptr;
+	IOTimerEventSource etimer, *eapolTimer = &etimer; bool sysctlUp = false; int packets = 0;
+	void detachInterface(Interface *, bool) { if (card.on) packets++; }      /* a packet comes in just now */
+	void stop(IOService *provider);
+	~AnathemaWiFi() { delete be; }
+	 IOTimerEventSource timer, *joinTimer = &timer;
 	bool haveJoin = true, linkUp = false, joining = false; uint64_t joinStarted = 0; uint32_t joinAttempts = 0;
 	WiFiJoinParams joinParams = {};
 	volatile bool cardFailed = false, cardMayRun = false;
@@ -50,6 +67,12 @@ struct AnathemaWiFi {
 	}
 };
 int Backend::powerOn() { starts++; on = !result; if (result && says) ctl->fatalError(result); return result; }
+static bool failsWhileStopped;
+void Backend::powerOff() { on = false; if (failsWhileStopped) ctl->fatalError(-5); }
+Backend::~Backend()       /* its control thread, on its last way; it may be between its look at the timer and its use */
+{
+	if (failsWhileStopped) { ctl->fatalError(-5); if (ctl->timer.released || ctl->etimer.released) IOTimerEventSource::after++; }
+}
 #include "eth_restart.inc"
 
 int main()
@@ -96,6 +119,16 @@ int main()
 			uint64_t t = now; CHECK(c.nextStart(~0ull)); CHECK(now - t <= 501); now += 1000;
 		}
 		CHECK(c.shortRuns.count == 0);
+	}
+	{       /* the driver goes away while the card fails: nobody uses what is gone, and no try is left behind */
+		AnathemaWiFi c; now = 1000; c.timer.setTimeoutMS(500); failsWhileStopped = true;
+		c.stop(nullptr); failsWhileStopped = false;
+		CHECK(!c.be); CHECK(!c.joinTimer); CHECK(c.itf.gone); CHECK(c.packets == 0);
+		CHECK(c.timer.released); CHECK(c.etimer.released); CHECK(IOTimerEventSource::after == 0); CHECK(!c.timer.at);
+	}
+	{       /* it fails before start() has made the timer: start() sets the timer at its end, and the tick sees it */
+		AnathemaWiFi c; now = 1000; c.joinTimer = nullptr; c.haveJoin = false; c.fail();
+		c.joinTimer = &c.timer; c.timer.setTimeoutMS(100); CHECK(c.nextStart(now + 1000)); CHECK(c.card.on);
 	}
 	printf("eth restart: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;

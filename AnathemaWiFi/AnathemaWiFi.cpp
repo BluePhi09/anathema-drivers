@@ -342,9 +342,9 @@ bool AnathemaWiFi::start(IOService *provider)
 			gAnxCtl = nullptr;
 		}
 	}
-	/* join right away (configd brings the interface up later; DHCP starts once the link is active) */
-	if (haveJoin)
-		joinTimer->setTimeoutMS(100);
+	/* join right away (configd brings the interface up later; DHCP starts once the link is active); without a network
+	 * too: the card may have failed while there was no timer yet */
+	joinTimer->setTimeoutMS(100);
 	return true;
 
 fail:
@@ -362,25 +362,28 @@ void AnathemaWiFi::stop(IOService *provider)
 		sysctlUp = false;
 		gAnxCtl = nullptr;
 	}
+	/* first off the work loop: a try under way would switch the card on again behind us. The backend's own threads may
+	 * still set them until it is gone, so they are released after it */
 	if (joinTimer) {
 		joinTimer->cancelTimeout();
 		workLoop->removeEventSource(joinTimer);
-		OSSafeReleaseNULL(joinTimer);
 	}
 	if (eapolTimer) {
 		eapolTimer->cancelTimeout();
 		workLoop->removeEventSource(eapolTimer);
-		OSSafeReleaseNULL(eapolTimer);
 	}
+	if (be)
+		be->powerOff();                 /* no more packets for the interface */
 	if (netif) {
 		detachInterface(netif, true);
 		OSSafeReleaseNULL(netif);
 	}
 	if (be) {
-		be->powerOff();
-		delete be;
+		delete be;                      /* only now: until here the interface may still send */
 		be = nullptr;
 	}
+	OSSafeReleaseNULL(joinTimer);
+	OSSafeReleaseNULL(eapolTimer);
 	if (pci)
 		pci->close(this);
 	super::stop(provider);
@@ -1036,7 +1039,8 @@ void AnathemaWiFi::radioBlocked(int why)
 		return;
 	}
 	cardMayRun = true;
-	joinTimer->setTimeoutMS(1);
+	if (joinTimer)                          /* start() is still at work: it sets the timer itself */
+		joinTimer->setTimeoutMS(1);
 }
 
 /* the backend stopped after a firmware error (from its control thread): drop the link, restart from joinTick */
@@ -1045,5 +1049,6 @@ void AnathemaWiFi::fatalError(int code)
 	LOG("backend stopped (%d): restarting the firmware", code);
 	linkChanged(kLinkDown, code);
 	cardFailed = true;
-	joinTimer->setTimeoutMS(1);
+	if (joinTimer)
+		joinTimer->setTimeoutMS(1);
 }

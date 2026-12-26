@@ -6,7 +6,7 @@ set -e; cd "$(dirname "$0")"; t=$1; shift
 one() {         # SOURCE PROGRAM
 	body() { awk -v f="$1" 'index($0, f) == 1 {on=1} on {print} on && /^}/ {n++; exit} END {exit !n}' "$2"; }
 	{ for f in 'void AnathemaWiFi::joinTick(' 'IOReturn AnathemaWiFi::applyPower(' 'void AnathemaWiFi::radioBlocked(' \
-		'void AnathemaWiFi::fatalError('; do body "$f" "$1"; done; } > "$t/eth_restart.inc"
+		'void AnathemaWiFi::fatalError(' 'void AnathemaWiFi::stop('; do body "$f" "$1"; done; } > "$t/eth_restart.inc"
 	${CXX:-clang++} -std=gnu++17 -Wall -Werror "${flags[@]}" -I"$t" test_eth_restart.cpp -o "$2"
 }
 flags=("$@"); src=../AnathemaWiFi.cpp
@@ -28,3 +28,14 @@ mutant "switched off, and started again by us" '	if (!on)
 ' ''
 mutant "a failure from before the switch" 'cardFailed = cardMayRun = false;        /*' '/*'
 mutant "never tries again" 'unsigned wait = anxRestartWait(++restartFails);' 'unsigned wait = 0;'
+mutant "the timer released before the backend" '		workLoop->removeEventSource(joinTimer);
+' '		workLoop->removeEventSource(joinTimer);
+		OSSafeReleaseNULL(joinTimer);
+'
+mutant "a failure before there is a timer" '	cardFailed = true;
+	if (joinTimer)
+' '	cardFailed = true;
+'
+mutant "packets after the interface is gone" '		be->powerOff();                 /*' '		; /*'
+mutant "a try goes on while the driver goes away" '		workLoop->removeEventSource(joinTimer);
+' ''
