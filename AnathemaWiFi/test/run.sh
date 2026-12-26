@@ -145,3 +145,4 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
 OBJS=$OI INC=$t/rekey bash test/mutants_bz.sh
 # both front ends match the same cards, each Intel one has a row
 python3 -I test/test_ids.py
+python3 -I test/test_names.py

@@ -489,13 +489,6 @@ void AnxWiFiController::drain(IOInterruptEventSource *, int)
 	wq->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnxWiFiController::drainGated), this);
 }
 
-static uint64_t uptimeMs()
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / 1000000;
-}
-
 /*
  * The backend stopped (a firmware error): start it again and say the radio is back, so that airportd and WCL scan and
  * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Tries for ten

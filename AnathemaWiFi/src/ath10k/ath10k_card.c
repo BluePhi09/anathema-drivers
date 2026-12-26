@@ -23,6 +23,7 @@ struct device *ath10k_dev;		/* the one card (request_irq in ath10k_80211.h) */
 static u64 lost_since, echoed;
 
 void rtw_watch_start(struct ieee80211_hw *hw) { (void)hw; lost_since = 0; echoed = rtw_os_now_ns(); }
+bool rtw_firmware_scans(struct ieee80211_hw *hw) { return hw->ops->hw_scan != NULL; }
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
 	struct ath10k *ar = hw->priv;
