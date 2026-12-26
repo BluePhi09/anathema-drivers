@@ -294,17 +294,18 @@ void AnathemaPVSCSI::TerminateController()
 	stopTick();
 }
 
+// The object stays until detach(): a command sent just before on another thread still sets it (which then does nothing).
 void AnathemaPVSCSI::stopTick()
 {
 	if (!fTick) return;
 	fTick->cancelTimeout();
 	if (fTick->getWorkLoop()) fTick->getWorkLoop()->removeEventSource(fTick);
-	OSSafeReleaseNULL(fTick);
 }
 
 void AnathemaPVSCSI::freeAll()
 {
 	if (fHotCall) { thread_call_cancel_wait(fHotCall); thread_call_free(fHotCall); fHotCall = NULL; }
+	OSSafeReleaseNULL(fTick);
 	OSSafeReleaseNULL(fRings);
 	OSSafeReleaseNULL(fSlots);
 	OSSafeReleaseNULL(fBar);
