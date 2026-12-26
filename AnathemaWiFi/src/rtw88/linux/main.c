@@ -1408,7 +1408,7 @@ int rtw_power_on(struct rtw_dev *rtwdev)
 
 	ret = rtw_download_firmware(rtwdev, fw);
 	if (ret) {
-		rtw_err(rtwdev, "failed to download firmware\n");
+		rtw_err(rtwdev, "the card did not take its firmware, %s (%d)\n", rtwdev->chip->fw_name, ret);	/* ANX: which */
 		goto err_off;
 	}
 
@@ -1954,7 +1954,7 @@ static int rtw_chip_efuse_enable(struct rtw_dev *rtwdev)
 
 	ret = rtw_download_firmware(rtwdev, fw);
 	if (ret) {
-		rtw_err(rtwdev, "failed to download firmware\n");
+		rtw_err(rtwdev, "the card did not take its firmware, %s (%d)\n", rtwdev->chip->fw_name, ret);	/* ANX: which */
 		goto err_off;
 	}
 
@@ -2285,6 +2285,7 @@ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw)
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(hw, FETCHED_IS_DONE);	/* ANX */
 	ieee80211_hw_set(hw, SUPPORTS_PS);
 	ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
 	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);

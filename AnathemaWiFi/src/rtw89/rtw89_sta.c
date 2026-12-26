@@ -42,7 +42,8 @@ static struct sta_ctx {
 	/* transmission */
 	struct list_head sched[IEEE80211_NUM_ACS]; u16 round[IEEE80211_NUM_ACS], txq_round[NTIDS + 1];
 	bool stopped, was_full; u32 queued; u16 seq_tid[NTIDS], seq_other;
-	struct { u8 state, token, tries; u64 asked; } tx_ba[NTIDS]; struct wiphy_delayed_work ba_work;
+	struct { u8 state, token, tries; u64 asked, late; } tx_ba[NTIDS]; struct wiphy_delayed_work ba_work;
+	bool older_first;					/* older_out() */
 	/* keys */
 	struct ieee80211_key_conf *ptk, *gtk[4];
 	bool secure, keyless;				/* had a pairwise key since it joined; it is gone or going: no data frame is sent */
@@ -59,6 +60,7 @@ static struct sta_ctx {
 	bool changing;						/* a new pairwise key: what waits here goes out under that one */
 	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
+	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -528,7 +530,7 @@ struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw, struct ieee8021
 {
 	struct sk_buff *s;
 	(void)hw;
-	if (S.stopped || S.hold || S.keyless || S.changing || !tx_allowed())
+	if (S.stopped || S.hold || S.keyless || S.changing || S.older_first || !tx_allowed())
 		return NULL;
 	if (S.in_flight >= S.meter.limit) {
 		S.capped = true;				/* one_done() goes on */
@@ -695,6 +697,22 @@ static void send_held(void)
 		ieee80211_wake_queues(S.hw);
 }
 
+/* Every second. An access point that lost its power says nothing about it. Many firmwares count its beacons and report when they
+ * stop; for the others (all of RTL8821C's, RTL8852A's) nobody would notice, and the link would stay up for ever. Any frame of it will do.
+ * Whoever gets the report asks the access point before he leaves it */
+#define QUIET 5
+static void listen_for_ap(void)
+{
+	if (S.ap.heard || !S.assoc || S.scanning || ieee80211_hw_check(S.hw, CONNECTION_MONITOR) ||
+	    (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER)) {
+		S.ap.heard = false;
+		S.ap.quiet = 0;
+	} else if (++S.ap.quiet >= QUIET) {
+		S.ap.quiet = 0;						/* and again, should it stay */
+		ieee80211_beacon_loss(S.vif);
+	}
+}
+
 static int tx_mgmt(u16 fc, const u8 *body, size_t len)
 {
 	struct sk_buff *s;
@@ -779,7 +797,8 @@ int ieee80211_start_tx_ba_session(struct ieee80211_sta *s, u16 tid, u16 timeout)
 	(void)timeout;
 	if (s != S.sta || tid >= NTIDS || !s->wme || !s->deflink.ht_cap.ht_supported || S.tx_ba[tid].state == BA_NEVER)
 		return -EINVAL;
-	if (!S.authorized || S.tx_ba[tid].state != BA_NONE)
+	if (!S.authorized || S.tx_ba[tid].state != BA_NONE ||
+	    (S.tx_ba[tid].late && rtw_os_now_ns() - S.tx_ba[tid].late < 5 * NSEC_PER_SEC))
 		return -EAGAIN;
 	S.tx_ba[tid].state = BA_WANTED;
 	wiphy_delayed_work_queue(S.hw->wiphy, &S.ba_work, 0);
@@ -802,9 +821,30 @@ void ieee80211_stop_tx_ba_cb_irqsafe(struct ieee80211_vif *v, const u8 *ra, u16 
 		S.tx_ba[tid].state = BA_NONE;
 }
 
+/* The request for a session names the next number as its first and overtakes the data in the card: frames with lower numbers that are
+ * still in there would arrive after it, and the access point throws those away. So nothing new until they are out. The card goes on
+ * sending what it has meanwhile; where a frame counts as done once it is fetched, its word on what is left is asked for. False: a slow link, later */
+#define OLDER_MS 800
+static bool older_out(void)
+{
+	bool out = false;
+	S.older_first = true;
+	memset(&S.wait, 0, sizeof S.wait);
+	for (u64 since = rtw_os_now_ns(); rtw_os_now_ns() - since < OLDER_MS * NSEC_PER_MSEC && !S.dead && !S.changing; ) {
+		if (!S.in_flight && (!ieee80211_hw_check(S.hw, FETCHED_IS_DONE) || rtw_tx_idle(S.hw))) {
+			out = true;
+			break;
+		}
+		rtw_os_sleep_us(1000);
+		settle();
+	}
+	S.older_first = false;
+	return out;
+}
+
 static void ba_worker(struct wiphy *w, struct wiphy_work *x)
 {
-	bool again = false;
+	bool again = false, woken = false;
 	(void)x;
 	for (u8 t = 0; t < NTIDS && S.sta && S.assoc; t++) {
 		u8 b[9] = { 3, 0 };
@@ -828,6 +868,19 @@ static void ba_worker(struct wiphy *w, struct wiphy_work *x)
 			S.tx_ba[t].state = r == -EAGAIN ? BA_NONE : BA_NEVER;	/* not now: the driver asks again */
 			continue;
 		}
+		if (r == IEEE80211_AMPDU_TX_START_IMMEDIATE) {	/* else the driver has seen to the older frames itself */
+			if (S.hold) {				/* the card is on other channels */
+				again = true;
+				continue;
+			}
+			woken = true;
+			if (!older_out()) {
+				ampdu(IEEE80211_AMPDU_TX_STOP_CONT, t, 0, 0, false);
+				S.tx_ba[t].state = BA_NONE;
+				S.tx_ba[t].late = rtw_os_now_ns();
+				continue;
+			}
+		}
 		b[2] = ++S.tx_ba[t].token;
 		put_unaligned_le16((u16)(1 | 2 | t << 2 | (S.sta->deflink.he_cap.has_he ? 256 : 64) << 6), b + 3);
 		put_unaligned_le16(0, b + 5);
@@ -837,6 +890,8 @@ static void ba_worker(struct wiphy *w, struct wiphy_work *x)
 		again = true;
 		tx_mgmt(IEEE80211_STYPE_ACTION, b, sizeof b);
 	}
+	if (woken && !S.stopped)
+		ieee80211_wake_queues(S.hw);				/* what waited in older_out() */
 	if (again)
 		wiphy_delayed_work_queue(w, &S.ba_work, 1050);
 }
@@ -1115,6 +1170,8 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 	}
 	if (ieee80211_hw_check(hw, RX_INCLUDES_FCS))
 		skb_trim(s, s->len - FCS_LEN);
+	if (S.joined && s->len >= 16 && ether_addr_equal(h->addr2, S.sta->addr))
+		S.ap.heard = true;
 	fc = h->frame_control;
 	if ((fc & IEEE80211_FCTL_FTYPE) == IEEE80211_FTYPE_CTL) {
 		if ((fc & IEEE80211_FCTL_STYPE) == 0x0080 && s->len >= 20 && S.joined && ether_addr_equal(h->addr2, S.sta->addr)) {
@@ -1777,6 +1834,7 @@ static bool leave(int reason)
 			ampdu(IEEE80211_AMPDU_TX_STOP_FLUSH, t, 0, 0, false);
 		S.tx_ba[t].state = BA_NONE;
 		S.tx_ba[t].tries = 0;
+		S.tx_ba[t].late = 0;
 	}
 	skb_queue_purge(&S.mlme.q);
 	key_off(&S.ptk, true);
@@ -2088,6 +2146,8 @@ void rtw_sta_poll(void)
 	}
 	if (S.started && !S.dead)
 		look_after();
+	if (S.started && !S.dead)
+		listen_for_ap();
 	LEAVE();
 }
 

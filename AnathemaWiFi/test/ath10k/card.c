@@ -178,6 +178,12 @@ void card_beacon_now(uint32_t freq)
 	e.channel = cpu_to_le32(freq >= 5000 ? (freq - 5000) / 5 : (freq - 2407) / 5); e.snr = cpu_to_le32(40); e.rate = cpu_to_le32(60); e.phy_mode = 0; e.buf_len = cpu_to_le32(card_beacon_len);
 	wmi_up(WMI_TLV_MGMT_RX_EVENTID, WMI_TLV_TAG_STRUCT_MGMT_RX_HDR, &e, sizeof e, WMI_TLV_TAG_ARRAY_BYTE, card_beacon, card_beacon_len);
 }
+/* the firmware has missed too many beacons of the network it is in; it says so once, not again and again */
+void card_ap_gone(void)
+{
+	struct wmi_tlv_roam_ev e = { .vdev_id = 0, .reason = cpu_to_le32(WMI_ROAM_REASON_BEACON_MISS), .rssi = 0 };
+	wmi_up(WMI_TLV_ROAM_EVENTID, WMI_TLV_TAG_STRUCT_ROAM_EVENT, &e, sizeof e, 0, NULL, 0);
+}
 static void scan_says(u32 what, u32 why, u32 freq)
 {
 	struct wmi_scan_event e = { cpu_to_le32(what), cpu_to_le32(why), cpu_to_le32(freq), cpu_to_le32(scan.req), cpu_to_le32(scan.id), cpu_to_le32(scan.vdev) };

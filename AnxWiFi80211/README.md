@@ -265,6 +265,15 @@ Limits, besides those above for all cards:
 - The antenna isn't shared with Bluetooth: on the combined cards (AR9462, QCA9565) Wi-Fi may suffer while Bluetooth is busy.
 - Power saving is off. Neighbours with 802.11b only aren't protected by CTS.
 
+## Realtek RTL8821CE, 8822BE, 8822CE and 8723DE
+
+`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 with Wi-Fi 4). The chip code is
+Realtek's rtw88 from Linux 7.3.8, only files under "GPL-2.0 OR BSD-3-Clause", taken under BSD-3-Clause (`linux/LICENSE.BSD-3-Clause`). The
+station code and the IOKit side are the RTL8852CE's, compiled a second time under other names (`rtw88_names.h`).
+`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin` and `rtw8723d_fw.bin` builds it in.
+
+**State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
+
 ## How it was written: clean room
 
 The native driver has to subclass and call Apple's private IO80211Family, IOSkywalkFamily and corecapture

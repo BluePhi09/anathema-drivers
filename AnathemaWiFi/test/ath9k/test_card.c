@@ -396,7 +396,13 @@ static void test_aggregates(u32 frames, u32 lose, u32 reports)
 {
 	u32 a = net.aggrs, in = net.in_aggrs, bars = net.bars, dups = net.dups, was = lost_reports;
 	fresh();
-	OK(send_many(200, 5)); usleep(20000);				/* until the sessions stand */
+	bool on = false;						/* until the sessions stand: on a busy machine the first try can be too late, the next comes a second after */
+	for (int k = 0; k < 500 && !on; k++) {
+		if (k % 25 == 0) OK(send_many(k ? 8 : 200, 5));
+		usleep(20000);
+		rtw_os_lock(); on = S.tx_ba[0].state == BA_ON && S.tx_ba[5].state == BA_ON; rtw_os_unlock();
+	}
+	OK(on);
 	rtw_os_lock(); net.lose = lose; lose_report = reports; net.most = 0; rtw_os_unlock();
 	for (u32 i = 0; i < 10; i++) { bool ok = send_many((frames - 200) / 10, 5); OK(ok); if (!ok) break; if (i % 3 == 0) eapol(); }
 	rtw_os_lock(); net.lose = lose_report = 0; rtw_os_unlock();

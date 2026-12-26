@@ -78,6 +78,8 @@ static int tx_write(struct rtw89_dev *d, struct rtw89_core_tx_request *r)
 		frame[i].di = r->desc_info;
 		frame[i].n = s->len < 2400 ? s->len : 2400;
 		memcpy(frame[i].d, s->data, frame[i].n);
+		ieee80211_free_txskb(d->hw, s);			/* and it's out */
+		return 0;
 	}
 	kfree_skb(s);
 	return 0;
@@ -481,7 +483,7 @@ static void session(u16 ssn, u16 size)
 	u16 p = (u16)(3 | size << 6); unsigned before = nframes;
 	u8 a[9] = { 3, 0, 7, (u8)p, (u8)(p >> 8), 0, 0, (u8)(ssn << 4), (u8)(ssn >> 4) };
 	rx(air(0x00d0, me, ap, ap, 9, a, 9, 0, 5180));
-	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100);
+	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	OK(nframes == before + 1 && frame[before % 64].d[25] == 1 && !frame[before % 64].d[27] && !(frame[before % 64].d[29] & 1));	/* yes, but no A-MSDUs */
 	OK(S.rx_ba[0].r.on && S.rx_ba[0].r.head == ssn && S.rx_ba[0].r.size == size);
 }
@@ -563,7 +565,7 @@ static void test_new_key(void)
 	sending = true; OK(rtw_sta_set_key(1, 0, k2, NULL) == 0); OK(!sending);
 	OK(got_data == 2);						/* what waited is still the old key's */
 	rx_data(0, 103, 1, 4); rx_data(0, 105, 3, 6); rx_data(0, 104, 2, 5); OK(got_data == 5 && seen_seq[2] == 4 && seen_seq[4] == 6);
-	for (int i = 0; i < 100000 && nframes < f0 + 1 + 8; i++) usleep(100);
+	for (int i = 0; i < 100000 && nframes < f0 + 1 + 8; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	OK(nframes >= f0 + 1 + 8);
 	for (unsigned i = f0; i < nframes; i++) if ((frame[i % 64].d[0] & 0x0c) == 8 && (!(frame[i % 64].d[1] & 0x40) || !frame[i % 64].di.sec_en)) in_clear++;
 	OK(in_clear == 0);
@@ -605,7 +607,7 @@ static void test_join(void)
 	OK(rtw_sta_authorize() == 0);
 	rtw_os_lock(); test_cams(c0, key); rtw_os_unlock(); test_power("channel 36, 160 MHz");
 	f0 = nframes; OK(rtw_sta_tx(eth, 60) == 0);
-	for (int i = 0; i < 100000 && nframes < f0 + 2; i++) usleep(100);
+	for (int i = 0; i < 100000 && nframes < f0 + 2; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	/* ... and the driver asks for a block ack agreement for its TID; the two leave by different threads, in either order */
 	{ unsigned q = frame[f0 % 64].d[0] == 0xd0 ? f0 : f0 + 1; const u8 *d = frame[q % 64].d;
 	  OK(nframes == f0 + 2 && d[0] == 0xd0 && d[24] == 3 && d[25] == 0 && (d[27] >> 2 & 15) == 5);
@@ -619,7 +621,7 @@ static void test_join(void)
 	rx(air(0x4208, me, ap, ap, 5, "\0\0\0", 3, RX_FLAG_DECRYPTED, 5180)); OK(got_data == 1);
 	rx(air(0x0208, me, ap, ap, 6, "\xaa\xaa\x03\0\0\0\x08\0Z", 9, 0, 5180)); OK(got_data == 1);	/* in clear text: refused */
 	before = nframes; rx(air(0x00d0, me, ap, ap, 9, addba, 9, 0, 5180));
-	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100);
+	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	OK(nframes == before + 1 && frame[before % 64].d[24] == 3 && frame[before % 64].d[25] == 1 && frame[before % 64].d[26] == 7 && !frame[before % 64].d[27]);
 	got_data = 0;
 	rx_data(0, 1601, 12, 11); rx_data(0, 1602, 13, 12); OK(got_data == 0);	/* 1600 is missing */

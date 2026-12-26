@@ -39,7 +39,7 @@ static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = {
 static u32 txhw[7], rxhw, rxtag;
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
 static u32 old_at;				/* 8723D: the next byte of the firmware */
-static bool on, running, hung, stuck, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
+static bool on, running, hung, stuck, absent, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
 static int fw_fault;					/* 1: bad checksum, 2: the firmware doesn't start, 3: the packet buffer never answers */
 static u8 rep[256]; static u32 nrep, repout;
 static u32 cam[256];
@@ -192,6 +192,22 @@ static void fw_scan_step(void)
 	case 40: fws.step = 0; fws.left--; fws.at += l[3] & 0x80 ? 6u + l[5] : 4;
 	}
 }
+/* a slow link: frames stay in the packet memory, 30 at most, and leave it one by one. Management frames have a queue of their own and
+ * overtake them; an access point asked for a block ack session drops what comes later with a number from before it */
+static struct { bool on, sending; u32 ms, q[64], in, out, old, sessions, frames, gaps; u16 last; u64 due; } slow;
+
+static void slow_request(const u8 *d)
+{
+	u8 a[33 + 4] = { 0xd0, 0, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 3, 1, d[26] };
+	u16 ssn = get_unaligned_le16(d + 31) >> 4;
+	for (u32 i = slow.out; i != slow.in; i++) {
+		const u8 *f = sent[slow.q[i % 64]].d;
+		slow.old += f[0] == 0x88 && (f[24] & 7) == (d[27] >> 2 & 15) && ((get_unaligned_le16(f + 22) >> 4) - ssn & 0xfff) >= 2048;
+	}
+	put_unaligned_le16((u16)(2 | (d[27] & 0x3c) | 64 << 6), a + 29);
+	slow.sessions++;
+	card_rx(0, 0, 0, 4, a, sizeof a);
+}
 static void card_tx(int q)
 {
 	u32 host = R16(txr[q].idx) & 0xfff, count = R16(txr[q].num) & 0xfff;
@@ -201,7 +217,7 @@ static void card_tx(int q)
 	}
 	if (stuck && q != 6)					/* it answers, but fetches no frame any more */
 		return;
-	while (txhw[q] != host) {
+	while (txhw[q] != host && !(slow.on && q < 4 && slow.in - slow.out >= 30)) {
 		const u8 *bd = host_dma(R(txr[q].base) + txhw[q] * 16, 16), *d, *p;
 		u32 len = bd ? get_unaligned_le16(bd + 8) : 0, w[10];
 		if (!host_master || !bd || get_unaligned_le16(bd) != C->tx_desc || !(d = host_dma(get_unaligned_le32(bd + 4), C->tx_desc)) || !len || !(p = host_dma(get_unaligned_le32(bd + 12), len))) {
@@ -224,6 +240,11 @@ static void card_tx(int q)
 		sent[at].q = (u8)q; sent[at].len = len; sent[at].rpt = w[2] >> 19 & 1;
 		nsent++; n.frames++;
 		if (sent[at].rpt) rep[nrep++ % 256] = (u8)w[6];
+		if (slow.on && q < 4) {
+			if (slow.in == slow.out) slow.due = rtw_os_now_ns() + slow.ms * 1000000ull;
+			slow.q[slow.in++ % 64] = at;
+		}
+		if (slow.on && p[0] == 0xd0 && p[24] == 3 && p[25] == 0) slow_request(p);
 	}
 	R16(txr[q].idx + 2) = (u16)txhw[q];
 	if (q == 6) R(0x10bc) |= 1u << 16; else if (!lose) R(0xb4) |= 1u << txr[q].irq;
@@ -285,6 +306,26 @@ static void card_wrote(u32 a, u32 old)
 	}
 }
 
+static void slow_step(void)
+{
+	u64 now = rtw_os_now_ns();
+	for (; slow.in != slow.out && now >= slow.due; slow.due += slow.ms * 1000000ull) {
+		const u8 *f = sent[slow.q[slow.out++ % 64]].d;
+		u16 sn = get_unaligned_le16(f + 22) >> 4;
+		if (f[0] == 0x88) { slow.gaps += slow.frames && sn != ((slow.last + 1) & 0xfff); slow.last = sn; slow.frames++; }
+		for (int q = 0; q < 4; q++) if (txhw[q] != (R16(txr[q].idx) & 0xfff)) card_tx(q);
+	}
+	/* pages reserved and free: one less in the first class that has any, while something is left */
+	bool some = slow.in != slow.out;
+	if (C->old) { card[0x204] = card[0x200]; card[0x205] = card[0x201]; if (card[0x200]) card[0x204] -= some; else card[0x205] -= some; }
+	else for (int i = 0; i < 5; i++) { R16(0x232 + 4 * i) = R16(0x230 + 4 * i) - (some && R16(0x230 + 4 * i)); some &= !R16(0x230 + 4 * i); }
+}
+static void *slow_air(void *x)
+{
+	while (slow.sending) { rtw_os_lock(); slow_step(); rtw_os_unlock(); usleep(20); }
+	return x;
+}
+
 static u32 polled_at, polls;
 u32 host_mmio_read(const volatile void *p, int size)
 {
@@ -295,6 +336,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 		FAULT("read of %d bytes at %x", size, a);
 		return ~0u;
 	}
+	if (absent)						/* pulled out, or fallen off the bus */
+		return ~0u >> (32 - 8 * size);
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -318,6 +361,8 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 		FAULT("write of %d bytes at %x", size, a);
 		return;
 	}
+	if (absent)
+		return;
 	if (!on && !pcie(a))
 		return;
 	if (C->old && a >= 0x1000 && a < 0x2000 && R(0x80) & 1) {	/* the processor's memory, a page at a time, in order */
@@ -362,11 +407,12 @@ static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
 	for (size_t k = 4; k < len; k++) good &= p[k] == (u8)(i * 7 + k);
 	rx_wrong += !good; rx_next = i + 1; rx_got++;
 }
-static u32 mgmt_seen; static u32 mgmt_channels;
+static volatile u32 mgmt_seen; static u32 mgmt_channels;
 static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { mgmt_seen++; if (ch == 36) mgmt_channels |= 1; }
 static volatile u32 died; static void ev_fatal(void *c) { died++; }
 static volatile int space; static void ev_space(void *c) { space = 1; }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+static u32 lost; static void ev_lost(void *c) { lost++; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .beacon_loss = ev_lost, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
 
 static void efuse_put(u32 *o, u32 at, const u8 *p, u32 len)
 {
@@ -394,14 +440,21 @@ static int probe(void)
 }
 
 /* the card may use the bus only while its rings are memory of ours: switched on behind them, off before they go */
-static unsigned master_on, master_off;
+extern struct _IO_FILE *stdout; void setlinebuf(struct _IO_FILE *);
+static unsigned master_on, master_off, waiting;		/* frames the card had not fetched when it lost the bus */
 static void on_master(int m)
 {
 	m ? master_on++ : master_off++;
-	for (int i = 0; i < 8 && on && (m || R(RXBASE)); i++) {
+	for (int i = 0; i < 8 && (m || R(RXBASE)); i++) {		/* (they are in before the card has power) */
 		u32 base = i == 7 ? RXBASE : txr[i].base;
 		if (i == 6 && C->old) continue;
-		if (!host_dma(R(base), 8)) { bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", m ? "on" : "off too late", base); }
+		if (!host_dma(R(base), 8)) { bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", m ? "on" : "off too late", base); return; }
+		if (i >= 6 || m) continue;
+		for (u32 at = txhw[i], host = R16(txr[i].idx) & 0xfff, count = R16(txr[i].num) & 0xfff; at != host && host < count; at = (at + 1) % count) {
+			const u8 *bd = host_dma(R(base) + at * 16, 16);
+			waiting++;
+			if (!bd || !host_dma(get_unaligned_le32(bd + 12), get_unaligned_le16(bd + 8))) { bad++; printf("FAIL: bus mastering off too late, a frame of queue %s is gone\n", txr[i].name); return; }
+		}
 	}
 }
 static void gone(int line)
@@ -421,7 +474,9 @@ static void test_download(void)
 	int k = 1, r = -1, survived = 0;
 	host_quiet = 1;
 	for (fw_fault = 1; fw_fault <= 3; fw_fault++) {
+		host_awaits = C->fw; host_heard = 0;
 		r = probe(); OK(r < 0);
+		OK(host_heard == 1);				/* one line that names the file */
 		if (!r) rtw_sta_remove();
 		gone(__LINE__);
 	}
@@ -450,13 +505,17 @@ static void test_transmit(void)
 	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 	u32 from = nsent, next = 0, unread = 0, busy = 0; u64 last_pn = 0;
 	u32 left = 0, waited = 0;
-	/* to the last frame, and without the look every second, which would hide that the queue had stopped */
+	/* to the last frame, and without the look every second, which would hide that the queue had stopped. That it does stop: the card
+	 * is late with its first interrupt, and may have as many frames as its ring holds */
+	bool full = false;
+	rtw_os_lock(); lose = true; S.meter.limit = S.meter.most; rtw_os_unlock();
 	for (u32 i = 0; i < 6000 || from != nsent || (left && waited < 10000); ) {
 		if (i < 6000) {
 			u32 len = 60 + i % 1455;
 			put_unaligned_le32(i, eth + 40);
 			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
 			int r = rtw_sta_tx(eth, len);
+			if (r == -EBUSY && lose) { rtw_os_lock(); full = S.in_flight > 200; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; rtw_os_unlock(); }
 			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
 		}
 		rtw_os_lock();
@@ -477,7 +536,7 @@ static void test_transmit(void)
 		rtw_os_unlock();
 		if (i == 6000) { usleep(2000); waited++; }
 	}
-	OK(next == 6000 && !unread && !left);
+	OK(next == 6000 && !unread && !left && full);
 	if (left || unread) printf("  %u frames left after %u ms, %u not looked at\n", left, waited * 2, unread);
 	printf("  %u data frames out in order, %u ms after the last one was given, %u interrupts\n", next, waited * 2, n.irqs);
 	bool idle = false;
@@ -510,13 +569,13 @@ static void test_receive(void)
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
 }
 
-static bool feed;
+static bool feed, silent;
 static void *air(void *x)					/* a beacon from time to time */
 {
 	while (feed) {
 		rtw_os_lock();
 		u8 b[sizeof beacon + 4] = { 0 }; memcpy(b, beacon, sizeof beacon);
-		card_rx(0, 0, 0, 4, b, sizeof b);
+		if (!silent) card_rx(0, 0, 0, 4, b, sizeof b);
 		fw_scan_step();
 		rtw_os_unlock();
 		usleep(300);
@@ -563,6 +622,79 @@ static void test_interrupts_lost(void)
 	lose = false;
 }
 
+static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+static void second_with_beacon(void) { u32 m = mgmt_seen; for (int i = 0; i < 100000 && mgmt_seen == m; i++) usleep(100); second(); }
+/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it (the made-up one never
+ * does: then we must keep out of it); for all others the station code has to notice */
+static void test_ap_silent(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	unsigned long t; u32 seconds = 0;
+	bool own = S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER;
+	silent = false; feed = true; pthread_create(&t, NULL, air, NULL);
+	lost = 0;
+	for (int i = 0; i < 20; i++) second_with_beacon();
+	OK(!lost);						/* it is there */
+	silent = true; usleep(20000);
+	for (; !lost && seconds < 60; seconds++) second();
+	OK(own ? !lost : lost == 1 && seconds >= 3 && seconds <= 7);
+	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : own ? "left to the firmware" : "NOT noticed", seconds);
+	for (int i = 0; i < 10; i++) second();
+	OK(own ? !lost : lost >= 2);				/* and said again */
+	lost = 0; scan_ends = 0;				/* on other channels nobody can hear it */
+	OK(rtw_sta_scan(&all) == 0);
+	for (int i = 0; i < 30 && !scan_ends; i++) { rtw_os_lock(); if (S.scanning) for (int k = 0; k < 2; k++) listen_for_ap(); rtw_os_unlock(); usleep(500); }
+	OK(!lost);
+	silent = false;
+	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
+	OK(scan_ends == 1); lost = 0;
+	for (int i = 0; i < 10; i++) second_with_beacon();
+	OK(!lost);						/* it is back */
+	feed = false; usleep(2000);
+}
+
+static void slow_send(u32 frames, u64 for_ns)
+{
+	static u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u64 end = rtw_os_now_ns() + for_ns;
+	for (u32 i = 0; i < frames && rtw_os_now_ns() < end; ) if (!rtw_sta_tx(eth, 1514)) i++; else { usleep(50); rtw_os_lock(); rtw_os_delay_us(1000); rtw_os_unlock(); }
+}
+static void slow_empty(void)
+{
+	for (int i = 0; i < 40000; i++) {
+		rtw_os_lock(); bool left = S.queued + S.in_flight || slow.in != slow.out; rtw_os_delay_us(1000); rtw_os_unlock();
+		if (!left) return;
+		usleep(50);
+	}
+	OK(!"what waited is never sent"); printf("  %u waiting, %u in flight\n", S.queued, S.in_flight);
+}
+/* a block ack session begins on a slow link, 30 frames on their way: none of them may be left behind it */
+static void test_session(void)
+{
+	unsigned long t; u32 asked = 0; u64 last = 0, since;
+	memset(&slow, 0, sizeof slow);
+	slow.on = slow.sending = true; slow.ms = 60;		/* too slow: they take 1.8 seconds, nobody waits that long */
+	pthread_create(&t, NULL, slow_air, NULL);
+	/* it is full before the first session is asked for */
+	rtw_os_lock(); S.tx_ba[0].late = last = rtw_os_now_ns(); rtw_os_unlock();
+	for (int i = 0; i < 400 && slow.in - slow.out < 28; i++) slow_send(20, 50000000);
+	since = rtw_os_now_ns();
+	for (int i = 0; i < 400; i++) {
+		slow_send(20, 50000000);
+		rtw_os_lock(); if (S.tx_ba[0].late != last) { last = S.tx_ba[0].late; asked++; } rtw_os_unlock();
+	}
+	since = (rtw_os_now_ns() - since) / NSEC_PER_SEC;
+	printf("  a link much too slow: no session, tried %u times in %u s, %u requests, %u frames sent\n", asked, (u32)since, slow.sessions, slow.frames);
+	OK(!slow.old && !slow.sessions && slow.in - slow.out > 20 && asked && asked <= since / 5 + 1);
+	slow.ms = 8;						/* 240 ms, and as much again in the ring */
+	for (int i = 0; i < 400 && S.tx_ba[0].state != BA_ON; i++) slow_send(20, 100000000);
+	OK(S.tx_ba[0].state == BA_ON);
+	slow_send(200, 20ull * NSEC_PER_SEC); slow_empty();
+	OK(slow.sessions == 1 && !slow.old && !slow.gaps && slow.frames > 200);
+	printf("  a slow link: %u session, %u frames, %u from before it came too late, %u gaps\n", slow.sessions, slow.frames, slow.old, slow.gaps);
+	slow.sending = false; usleep(2000); rtw_os_lock(); slow.on = false; rtw_os_unlock();
+}
+
 static void test_hang(void)
 {
 	OK(!died);
@@ -595,6 +727,7 @@ int main(void)
 	for (unsigned i = 0; want && i < ARRAY_SIZE(chips); i++) if (!strcmp(chips[i].name, want)) C = &chips[i];
 	if (rtw_os_firmware(C->fw, &fwfile, &fwlen)) { printf("no %s\n", C->fw); return 1; }
 	if (C->id == 0xb822 || C->id == 0xc821) beacon[0] = 0x80;
+	setlinebuf(stdout);					/* a test that hangs has said why */
 	make_efuse(); host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread_main, NULL);
@@ -602,14 +735,22 @@ int main(void)
 	if (!S.hw) { printf("rtw88 %s: not found, last word: %s; register %x, %u times\n", C->name, host_last, polled_at, polls); exit(1); }
 	{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); OK(!memcmp(mac, mymac, 6)); printf("  firmware %s, bands %u\n", fw, bands); }
 	if (C->old) { b.channel = 1; }
-	for (int round = 0; round < 4; round++) {
+	for (int round = 0; round < 6; round++) {
 		died = 0;
+		if (round == 1) {				/* a start that fails leaves the bus alone */
+			fw_fault = 1; host_quiet = 1;
+			OK(rtw_sta_start(NULL) < 0); OK(!host_master);
+			fw_fault = 0; host_quiet = 0;
+		}
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
 		if (round == 0) test_scan(false);
 		if (round >= 2) {
+			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
+			memcpy(ht, beacon + 36, 36); ht[66] = (u8)b.channel;
+			b.ies = round == 3 ? ht : beacon + 36; b.ies_len = round == 3 ? sizeof ht : 36;
 			memcpy(b.bssid, ap, 6);
 			rtw_os_lock();
 			struct sk_buff *s = dev_alloc_skb(500);
@@ -617,21 +758,30 @@ int main(void)
 			memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = C->old ? 2412 : 5180; IEEE80211_SKB_RXCB(s)->band = C->old ? 0 : 1;
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
-			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0);
+			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, b.ies, b.ies_len) == 0);
 			u32 before = n.cam;
 			OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0); OK(rtw_sta_authorize() == 0);
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_hang(); }
-			else test_stuck();
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_ap_silent(); test_hang(); }
+			else if (round == 3) test_session();
+			else if (round == 4) test_stuck();
+			else stuck = true;
 			lose = true;					/* and out of the middle of it all */
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
 		}
-		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
-		OK(!rtw88_station());				/* its memory is gone, and the driver knows */
-		lose = stuck = false;
+		if (round == 5) {				/* a card that is pulled out with frames in it */
+			for (int i = 0; i < 1000 && !S.in_flight; i++) usleep(1000);
+			OK(S.in_flight); absent = true; host_quiet = 1;
+		}
+		if (round >= 3) {				/* the station's memory goes, and the driver has heard of it */
+			rtw_sta_leave(3); OK(!S.sta); OK(!rtw88_station());
+		}
+		rtw_sta_stop(); OK(!host_master); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
+		OK(!stuck || waiting);
+		lose = stuck = false; host_quiet = absent;		/* (one that is gone stays gone) */
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw88 %s: %d checks, %d failed, %u complaints of the card\n", C->name, checks, bad, faults);

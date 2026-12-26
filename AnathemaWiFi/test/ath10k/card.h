@@ -23,6 +23,6 @@ extern struct card_count { uint32_t boots, fw_bytes, board_bytes, wmi, htt, keys
 extern uint8_t card_key[4][16]; extern uint32_t card_key_len[4]; extern uint8_t card_key_peer[4][6];
 extern unsigned card_faults;
 extern uint8_t card_mac[6]; extern const uint8_t *card_beacon; extern uint32_t card_beacon_len; extern uint32_t card_beacon_freq;
-void card_power_on(void); void card_crash(void); bool card_irq(void); void card_step(void); void card_rings(const char *when); int card_left(void);
+void card_power_on(void); void card_crash(void); void card_ap_gone(void); bool card_irq(void); void card_step(void); void card_rings(const char *when); int card_left(void);
 void card_beacon_now(uint32_t freq);
 uint32_t card_running(void);

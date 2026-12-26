@@ -75,7 +75,8 @@ static u32 mgmt_seen, mgmt_channels;
 static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { mgmt_seen++; if (ch == 36) mgmt_channels |= 1; }
 static volatile u32 died; static void ev_fatal(void *c) { died++; }
 static void ev_space(void *c) { }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
+static volatile u32 lost; static void ev_lost(void *c) { lost++; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal, .beacon_loss = ev_lost };
 
 static unsigned master_on, master_off;
 static void on_master(int m) { m ? master_on++ : master_off++; card_rings(m ? "on" : "off"); }
@@ -241,6 +242,21 @@ static void test_refused(void)
 	rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1));	/* and it goes on */
 	printf("  refused %u, torn %u, put together %u\n", ath10k_mac_counts()->refused, ath10k_mac_counts()->torn, ath10k_mac_counts()->amsdu);
 }
+/* The router is gone: this firmware counts the beacons and says so once. The station above asks the router then; ath10k reports again
+ * after 3 s, unless a beacon came. The station's own count of beacons must stay out of it */
+static void test_vanished(void)
+{
+	lost = 0; seconds(12, true); OK(lost == 0);
+	rtw_os_lock(); card_ap_gone(); rtw_os_unlock();
+	for (int i = 0; i < 20000 && !lost; i++) usleep(100);
+	OK(lost == 1); seconds(5, true); OK(lost == 2); seconds(6, true); OK(lost == 2 && !died);
+	lost = 0;
+	rtw_os_lock(); card_ap_gone(); rtw_os_unlock();
+	for (int i = 0; i < 20000 && !lost; i++) usleep(100);
+	u32 heard = mgmt_seen; rtw_os_lock(); card_beacon_now(5180); rtw_os_unlock();
+	for (int i = 0; i < 20000 && mgmt_seen == heard; i++) usleep(100);
+	OK(mgmt_seen != heard); seconds(6, true); OK(lost == 1);
+}
 static const u8 small[60] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 static void test_dies(int how)
 {
@@ -282,7 +298,7 @@ int main(void)
 		if (round == 0) test_scan();
 		if (round >= 1) {
 			test_join();
-			if (round == 1) { test_transmit(5000); test_receive(5000); test_refused(); }
+			if (round == 1) { test_transmit(5000); test_receive(5000); test_refused(); test_vanished(); }
 			if (round >= 2) test_dies(round - 2);
 			else { card_sw.lose_reports = true; for (int i = 0; i < 100; i++) rtw_sta_tx(small, 60); }	/* stopped out of the middle of it all */
 		}
