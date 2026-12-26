@@ -11,7 +11,7 @@ apply. Everything is written from the security clean room's specs and public xnu
   and regex data) and walks it for one operation. Byte-identical profiles share one copy; a process keeps its profile
   over fork and exec; the same profile again is 0, a different one is EPERM when enforcing (`procs.h`).
 - Hooks that ask it: `vnode_check_open` (file-read-data / file-write-data), `create`, `unlink`, `rename`, `exec`,
-  `truncate`. Call 2 with an operation asks the TARGET process's profile (mach-lookup for launchd, preferences for
+  `truncate`, `file_check_mmap` (file-map-executable, only for a map that asks for PROT_EXEC). Call 2 with an operation asks the TARGET process's profile (mach-lookup for launchd, preferences for
   cfprefsd, notifications for notifyd: those daemons enforce the answer).
 - Report-only by default: a denial is logged and allowed. Each first (process name, operation, path) prints
   `AnathemaSandbox: would deny(errno) proc(pid) operation path | node N of own flags ... unsure ...`, rate-limited;
@@ -104,6 +104,8 @@ are Apple's bytes: they are never put in git, and phase 1 needs neither:
   The index is in memory only (not written to /private/var/db/Sandbox/containers) and nothing reads it yet.
 - the target filter (0x0e) is answered for a call 2 that a process asks about itself (self, its process group, its
   sandbox): siriactionsd's (allow mach-task-name (target self)) now matches. Other target questions stay false.
+- state flags (spec/14 e): not done. Call 65 is answered but sets nothing, and the state-flag filter is always false, so a
+  profile that closes rules with a flag stays as it started (WebKit's page process, `local:WebContentProcessLaunched`).
 
 ## Tests
 

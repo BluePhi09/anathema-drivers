@@ -26,6 +26,7 @@
 /* operation numbers this kext asks (spec/14 §2.6) */
 enum {
     ANX_OP_DEFAULT = 0,
+    ANX_OP_FILE_MAP_EXECUTABLE = 21,
     ANX_OP_FILE_READ_DATA = 26,
     ANX_OP_FILE_READ_METADATA = 27,
     ANX_OP_FILE_WRITE_CREATE = 36,

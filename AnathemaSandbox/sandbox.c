@@ -112,6 +112,8 @@ extern int restricted_execution_mode_state(void);
 extern int vnode_getfromfd(vfs_context_t ctx, int fd, struct vnode **vpp);
 extern void read_random(void *buffer, unsigned int numBytes);
 struct cs_blob;
+struct fileglob;
+extern struct vnode *fg_get_vnode(struct fileglob *fg); /* NULL: not a file (a socket, shared memory) */
 extern struct cs_blob *csvnode_get_blob(struct vnode *vp, off_t offset);
 extern int csblob_get_entitlements(struct cs_blob *csblob, void **out_start, size_t *out_length);
 extern unsigned int csblob_get_size(struct cs_blob *csblob);
@@ -970,6 +972,16 @@ static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *
     if (file) return 0; /* ftruncate: the open was asked. 27.3 lets a program that may only create files size the one it made */
     static const int ops[] = { ANX_OP_FILE_WRITE_DATA };
     return anx_file(ops, 1, vp, 0, 0, 0);
+}
+
+/* mmap of a file. dyld maps a library's code this way, so this is what stops one from a folder the profile does not name.
+ * As on 27.3, only a map that asks for PROT_EXEC is a question: read first and mprotect later is none there either. */
+#define ANX_PROT_EXEC 0x4
+static int anx_f_mmap(kauth_cred_t cred, struct fileglob *fg, void *label, int prot, int flags, uint64_t pos, int *maxprot) {
+    if (!anx_eval_on) return anx_h_file_check_mmap((uint64_t)cred, (uint64_t)fg, (uint64_t)label, (uint64_t)prot, (uint64_t)flags, pos);
+    struct vnode *vp = (prot & ANX_PROT_EXEC) && fg ? fg_get_vnode(fg) : 0;
+    static const int ops[] = { ANX_OP_FILE_MAP_EXECUTABLE };
+    return vp ? anx_file(ops, 1, vp, 0, 0, 0) : 0;
 }
 
 /* ---- call 0: load a profile ---- */
@@ -2219,6 +2231,7 @@ static const void *const anx_ops[512] = {
     [6] = (const void *)anx_c_check_execve,
     [18] = (const void *)anx_c_update_execve,
     [282] = (const void *)anx_v_truncate,
+    [36] = (const void *)anx_f_mmap,
     [158] = (const void *)anx_fork_check,
 #pragma clang diagnostic pop
 };
