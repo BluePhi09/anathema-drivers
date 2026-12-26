@@ -14,6 +14,7 @@
 #define rtw_devm r88_rtw_devm
 #define rtw_devm_free_all r88_rtw_devm_free_all
 #define rtw_firmware_silent r88_rtw_firmware_silent
+#define rtw_firmware_scans r88_rtw_firmware_scans
 #define rtw_first_sta r88_rtw_first_sta
 #define rtw_kzalloc r88_rtw_kzalloc
 #define rtw_lnx_interrupt r88_rtw_lnx_interrupt

@@ -25,7 +25,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
@@ -270,7 +270,7 @@ static void scan_worker(struct wiphy *w, struct wiphy_work *x);
 int ieee80211_register_hw(struct ieee80211_hw *hw)
 {
 	struct regulatory_request r = { { '0', '0' }, NL80211_REGDOM_SET_BY_CORE };
-	if (!hw->ops->add_chanctx || !hw->ops->assign_vif_chanctx || !hw->ops->hw_scan) {
+	if (!rtw_firmware_scans(hw) || !(hw->ops->add_chanctx ? hw->ops->assign_vif_chanctx != NULL : hw->ops->config != NULL)) {
 		rtw_os_log("rtw89: this firmware can't scan by itself: too old for this driver\n");
 		return -EOPNOTSUPP;
 	}
@@ -1548,6 +1548,39 @@ static void scan_stop(void)
 }
 
 /* ---- the network ---- */
+/* The card goes to the channel of S.ctx. With firmware that has no beacon filter (every one of the RTL8852A) the driver takes no channel
+ * contexts: one channel for the whole card, and it is in hw->conf */
+static int channel_take(struct ieee80211_bss_conf *bc)
+{
+	int ret;
+	if (!S.hw->ops->add_chanctx) {
+		S.hw->conf.chandef = S.ctx->def;
+		ret = S.hw->ops->config(S.hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+	} else if (!(ret = S.hw->ops->add_chanctx(S.hw, S.ctx)) && (ret = S.hw->ops->assign_vif_chanctx(S.hw, S.vif, bc, S.ctx))) {
+		S.hw->ops->remove_chanctx(S.hw, S.ctx);
+	}
+	if (ret) {
+		kfree(S.ctx);
+		S.ctx = NULL;
+		return ret;
+	}
+	bc->chanctx_conf = S.ctx;
+	return 0;
+}
+
+static void channel_leave(struct ieee80211_bss_conf *bc)
+{
+	if (!S.ctx)
+		return;
+	if (S.hw->ops->add_chanctx && !S.dead) {
+		S.hw->ops->unassign_vif_chanctx(S.hw, S.vif, bc, S.ctx);
+		S.hw->ops->remove_chanctx(S.hw, S.ctx);
+	}
+	bc->chanctx_conf = NULL;
+	kfree(S.ctx);
+	S.ctx = NULL;
+}
+
 struct net { bool ht, vht, he; u32 mhz, center; u8 color; bool color_on; u32 he_params; };
 
 static bool he_80(const struct ieee80211_supported_band *b)
@@ -1865,15 +1898,7 @@ static bool leave(int reason)
 	memset(S.vif->cfg.ap_addr, 0, 6);
 	if (!S.dead)
 		S.hw->ops->link_info_changed(S.hw, S.vif, &S.vif->bss_conf, BSS_CHANGED_BSSID);
-	if (S.ctx) {
-		if (S.vif->bss_conf.chanctx_conf && !S.dead)
-			S.hw->ops->unassign_vif_chanctx(S.hw, S.vif, &S.vif->bss_conf, S.ctx);
-		S.vif->bss_conf.chanctx_conf = NULL;
-		if (!S.dead)
-			S.hw->ops->remove_chanctx(S.hw, S.ctx);
-		kfree(S.ctx);
-		S.ctx = NULL;
-	}
+	channel_leave(&S.vif->bss_conf);
 	if (S.sta) {
 		for (int t = 0; t < NTIDS; t++)
 			kfree(S.sta->txq[t]);
@@ -1947,14 +1972,8 @@ static int join(const struct rtw_sta_bss *a)
 	bc->dtim_period = tim && tim->datalen >= 2 && tim->data[1] ? tim->data[1] : 1;
 	bc->basic_rates = rate_bits(b, a->ies, (int)a->ies_len, true);
 	bc->use_short_slot = c->band == NL80211_BAND_5GHZ || (a->capability & 0x0400);
-	if ((ret = S.hw->ops->add_chanctx(S.hw, S.ctx))) {
-		kfree(S.ctx);
-		S.ctx = NULL;
+	if ((ret = channel_take(bc)))
 		goto fail;
-	}
-	if ((ret = S.hw->ops->assign_vif_chanctx(S.hw, S.vif, bc, S.ctx)))
-		goto fail;
-	bc->chanctx_conf = S.ctx;
 	memcpy(S.sta->addr, a->bssid, 6);
 	memcpy(S.sta->deflink.addr, a->bssid, 6);
 	S.sta->deflink.sta = S.sta;

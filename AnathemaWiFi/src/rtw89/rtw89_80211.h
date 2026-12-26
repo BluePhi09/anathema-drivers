@@ -532,7 +532,7 @@ struct ieee80211_ops {
 	int (*change_sta_links)(struct ieee80211_hw *, struct ieee80211_vif *, struct ieee80211_sta *, u16, u16);
 	void (*rfkill_poll)(struct ieee80211_hw *);
 };
-/* rtw89 uses these when the firmware has no scan offload or beacon filter; the station code has to refuse such firmware */
+/* rtw89 uses these when the firmware has no scan offload or beacon filter; rtw89_sta.c does without the filter, and refuses firmware without the scan */
 #define ieee80211_emulate_add_chanctx NULL
 #define ieee80211_emulate_remove_chanctx NULL
 #define ieee80211_emulate_change_chanctx NULL
