@@ -1,0 +1,419 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+#include "model.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> 8 * i); }
+
+static void violation(struct model *m, const char *fmt, ...)
+{
+	va_list a;
+	if (m->violation[0])
+		return;
+	va_start(a, fmt);
+	vsnprintf(m->violation, sizeof m->violation, fmt, a);
+	va_end(a);
+}
+
+static void trace(struct model *m, char what, const uint8_t *d, uint32_t len)
+{
+	uint64_t h = 0xcbf29ce484222325u;
+	for (uint32_t i = 0; i < len; i++)
+		h = (h ^ d[i]) * 0x100000001b3u;
+	m->trace = (m->trace * 31 + (uint8_t)what) * 0x100000001b3u ^ h;
+	m->traced++;
+	if (m->log) {
+		char s[96];
+		snprintf(s, sizeof s, "%c %u %02x %02x %02x %02x %016llx", what, len, d[0], d[1], d[2], len > 3 ? d[3] : 0, (unsigned long long)h);
+		m->log(s);
+	}
+}
+
+void model_init(struct model *m)
+{
+	memset(m, 0, sizeof *m);
+	m->now = 1000;
+}
+
+static void hex(uint8_t *p, size_t n, const char *s)
+{
+	unsigned v;
+	for (size_t i = 0; i < n && sscanf(s + 2 * i, "%2x", &v) == 1; i++)
+		p[i] = (uint8_t)v;
+}
+
+bool model_set(struct model *m, const char *k, const char *s)
+{
+	unsigned long v = strtoul(s, 0, 0);
+#define IS(x) (!strcmp(k, #x))
+#define NUM(x) if (IS(x)) { m->x = (__typeof__(m->x))v; return true; }
+	if (IS(kind)) {
+		m->kind = !strcmp(s, "7260") ? M_7260 : !strcmp(s, "8260") ? M_8260 : !strcmp(s, "tlv") ? M_TLV : M_RTL;
+		return true;
+	}
+	if (IS(version)) { hex(m->version, 10, s); return true; }
+	NUM(vid) NUM(pid) NUM(revid) NUM(cnvi_top) NUM(cnvr_top) NUM(cnvi_bt) NUM(sbe) NUM(cce) NUM(lmp) NUM(hci_rev) NUM(hci_ver)
+	NUM(rom) NUM(key) NUM(packet) NUM(delay) NUM(stray) NUM(stubborn) NUM(lose) NUM(bad) NUM(junk) NUM(gone) NUM(running)
+	return false;
+}
+
+static void queue(struct model *m, struct m_event *q, unsigned *n, unsigned max, const uint8_t *b, uint32_t len)
+{
+	if (*n == max || len > sizeof q->b) {
+		violation(m, "more answers waiting than anybody reads");
+		return;
+	}
+	q[*n].due = m->now + m->delay;
+	q[*n].len = (uint16_t)len;
+	q[*n].at = 0;
+	memcpy(q[*n].b, b, len);
+	++*n;
+}
+
+static void event(struct model *m, uint8_t code, const uint8_t *d, uint32_t len)
+{
+	static const uint8_t other[] = { 0x0f, 4, 0, 1, 0x05, 0x04 };
+	uint8_t b[257] = { code, (uint8_t)len };
+	int n = (int)++m->answers;
+	memcpy(b + 2, d, len);
+	if (n == m->lose)
+		return;
+	if (m->stray)
+		queue(m, m->ev, &m->nev, 16, other, sizeof other);
+	if (n == m->bad)
+		b[2 + (code == 0x0e ? 3 : 0)] ^= 0x1f;
+	queue(m, m->ev, &m->nev, 16, b, len + 2 + (n == m->junk ? 1 : 0));
+}
+
+static void complete(struct model *m, uint16_t op, const uint8_t *ret, uint32_t len)
+{
+	uint8_t d[255] = { 1, (uint8_t)op, (uint8_t)(op >> 8) };
+	memcpy(d + 3, ret, len);
+	event(m, 0x0e, d, 3 + len);
+}
+
+static void status(struct model *m, uint16_t op, uint8_t s) { complete(m, op, &s, 1); }
+
+static uint32_t tlv(uint8_t *p, uint32_t n, uint8_t type, uint32_t v, uint8_t size)
+{
+	uint8_t b[4];
+	put32(b, v);
+	p[n] = type;
+	p[n + 1] = size;
+	memcpy(p + n + 2, b, size);
+	return n + 2 + size;
+}
+
+/* 7260: the file is a play for two, and the chip knows its part */
+static void play(struct model *m, const uint8_t *cmd, uint32_t len)
+{
+	const uint8_t *f = m->fw + m->played;
+	size_t left = m->fw_len - m->played;
+	if (left < len + 1 || f[0] != 1 || memcmp(f + 1, cmd, len)) {
+		violation(m, "command %04x is not the next one of the file (at %zu)", le16(cmd), m->played);
+		status(m, le16(cmd), 1);
+		return;
+	}
+	if (le16(cmd) == 0xfc8e)
+		m->loaded = true;
+	m->played += len + 1;
+	while (m->played + 3 <= m->fw_len && m->fw[m->played] == 2) {
+		const uint8_t *e = m->fw + m->played + 1;
+		event(m, e[0], e + 2, e[1]);
+		m->played += 3u + e[1];
+	}
+}
+
+static void intel(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t len)
+{
+	const uint8_t *d = cmd + 3;
+	uint8_t r[64] = { 0 };
+	uint32_t n;
+	switch (op) {
+	case 0x0c03:
+		status(m, op, 0);
+		return;
+	case 0xfc05:
+		if (len == 4 && d[0] != 0xff)
+			violation(m, "version asked for with %02x", d[0]);
+		if (m->kind != M_TLV) {
+			memcpy(r, m->version, 10);
+			if (m->running && m->kind == M_7260)
+				r[9] = 0x31;
+			else if (m->running)
+				r[4] = 0x23;
+			complete(m, op, r, 10);
+			return;
+		}
+		if (len != 4) {
+			violation(m, "the old question to a new chip");
+			status(m, op, 0x12);
+			return;
+		}
+		n = tlv(r, 1, 0x10, m->cnvi_top, 4);
+		n = tlv(r, n, 0x11, m->cnvr_top, 4);
+		n = tlv(r, n, 0x12, m->cnvi_bt, 4);
+		n = tlv(r, n, 0x16, 0x1234, 2);
+		n = tlv(r, n, 0x1c, m->running ? 3 : 1, 1);
+		n = tlv(r, n, 0x77, 0x01010101, 4);
+		n = tlv(r, n, 0x2e, m->cce, 1);
+		n = tlv(r, n, 0x2f, m->sbe, 1);
+		complete(m, op, r, n);
+		return;
+	case 0xfc0d:
+		if (m->kind != M_8260 || m->running)
+			violation(m, "boot parameters asked for at the wrong time");
+		r[4] = (uint8_t)m->revid;
+		r[5] = (uint8_t)(m->revid >> 8);
+		r[21] = m->cce;
+		complete(m, op, r, 23);
+		return;
+	case 0xfc11:
+		/* the files leave the mode themselves near their end; leaving it once more does no harm */
+		if (m->kind == M_7260 && m->fw && m->played < m->fw_len && m->fw_len - m->played > len && !memcmp(m->fw + m->played + 1, cmd, len)) {
+			m->manufacturer = d[0];
+			break;
+		}
+		if (m->kind != M_7260 || len != 5 || (d[0] && m->manufacturer) || d[1] > 2 || (d[0] && d[1])) {
+			violation(m, "fc11 %02x %02x out of place", d[0], d[1]);
+			break;
+		}
+		m->manufacturer = d[0];
+		if (!d[0] && d[1] == 1)
+			m->played = 0, m->loaded = m->running = false;
+		if (!d[0] && d[1] == 2) {
+			if (m->fw && (m->played != m->fw_len || !m->loaded))
+				violation(m, "patches switched on after %zu of %zu bytes", m->played, m->fw_len);
+			m->running = !m->stubborn;
+		}
+		status(m, op, 0);
+		return;
+	case 0xfc01:
+		if (m->kind == M_7260 || !m->loaded || m->running || len != 11 || memcmp(d, "\0\0\0\1", 4)) {
+			violation(m, "start out of place");
+			break;
+		}
+		if (m->fw && le32(d + 4) != m->boot) {
+			violation(m, "start at %08x instead of %08x", le32(d + 4), m->boot);
+			return;         /* never heard of again */
+		}
+		m->running = !m->stubborn;
+		m->booting = true;
+		r[0] = 2;
+		event(m, 0xff, r, 7);
+		return;
+	case 0xfc8b:
+		if (m->kind == M_7260 ? !m->manufacturer : !m->booting || len < 5 || d[0] != len - 4)
+			violation(m, "setting with a wrong length or before the start");
+		if (m->kind == M_7260)
+			break;
+		r[1] = d[1];
+		r[2] = d[2];
+		complete(m, op, r, 3);
+		return;
+	case 0xfc52:
+		if (len != 11 || (m->kind == M_7260 ? !m->manufacturer : !m->booting))
+			violation(m, "event mask out of place");
+		if (m->kind == M_7260 && m->fw && m->played != m->fw_len)
+			break;
+		m->masks++;
+		status(m, op, 0);
+		return;
+	}
+	if (m->kind == M_7260 && m->fw) {
+		play(m, cmd, len);
+		return;
+	}
+	violation(m, "command %04x out of place", op);
+	status(m, op, 1);
+}
+
+static void realtek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t len)
+{
+	const uint8_t *d = cmd + 3;
+	uint8_t r[9] = { 0 };
+	switch (op) {
+	case 0x1001: {
+		uint16_t lmp = m->running ? 0xd922 : m->lmp, rev = m->running ? 0x0999 : m->hci_rev;
+		if (m->pieces && !m->last)
+			violation(m, "a question in the middle of the firmware");
+		r[1] = m->hci_ver; r[2] = (uint8_t)rev; r[3] = (uint8_t)(rev >> 8); r[4] = m->hci_ver;
+		r[5] = 0x5d; r[7] = (uint8_t)lmp; r[8] = (uint8_t)(lmp >> 8);
+		complete(m, op, r, 9);
+		return;
+	}
+	case 0xfc6d:
+		r[1] = m->rom;
+		complete(m, op, r, 2);
+		return;
+	case 0xfc61:
+		if (len != 8 || memcmp(d, "\x10\xa4\x0d\x00\xb0", 5))
+			violation(m, "another register asked for");
+		r[1] = m->key;
+		complete(m, op, r, 3);
+		return;
+	case 0xfc20: {
+		unsigned want = m->pieces < 0x80 ? m->pieces : (m->pieces - 0x80) % 0x7f + 1;
+		if (len < 4 || len > 3 + 253 || m->running || m->last || (d[0] & 0x7f) != want || (len != 3 + 253 && !(d[0] & 0x80))) {
+			violation(m, "piece %u has number %02x and %u bytes", m->pieces, d[0], len - 4);
+			break;
+		}
+		m->pieces++;
+		m->last = d[0] & 0x80;
+		m->running = m->last && !m->stubborn;
+		r[1] = d[0];
+		complete(m, op, r, 2);
+		return;
+	}
+	}
+	violation(m, "command %04x out of place", op);
+	status(m, op, 1);
+}
+
+static bool gone(struct model *m)
+{
+	return m->gone && (int)++m->transfers >= m->gone;
+}
+
+int model_control(struct model *m, const uint8_t *cmd, uint32_t len)
+{
+	if (gone(m))
+		return M_GONE;
+	if (len < 3 || len != 3u + cmd[2]) {
+		violation(m, "a command of %u bytes", len);
+		return M_STALL;
+	}
+	uint16_t op = le16(cmd);
+	bool harmless = op == 0xfc05 || op == 0xfc0d || op == 0x1001 || op == 0x0c03 || op == 0xfc6d || op == 0xfc61;
+	if (m->nev && !m->stray && !m->delay && !m->bad && !m->junk)
+		violation(m, "command %04x before the last answer was read", op);
+	if (!harmless)
+		trace(m, 'c', cmd, len);
+	if (m->kind == M_RTL)
+		realtek(m, op, cmd, len);
+	else
+		intel(m, op, cmd, len);
+	return (int)len;
+}
+
+int model_event(struct model *m, uint8_t *buf, uint32_t size, uint32_t ms)
+{
+	if (gone(m))
+		return M_GONE;
+	if (!m->nev || m->ev[0].due > m->now + ms) {
+		m->now += ms;
+		return M_TIMEOUT;
+	}
+	struct m_event *e = &m->ev[0];
+	uint32_t n = (uint32_t)e->len - e->at;
+	if (e->due > m->now)
+		m->now = e->due;
+	if (m->packet && n > m->packet)
+		n = m->packet;
+	if (n > size) {
+		if (!m->junk)
+			violation(m, "room for %u bytes of an event, %u came", size, n);
+		return M_STALL;
+	}
+	memcpy(buf, e->b + e->at, n);
+	e->at += (uint16_t)n;
+	if (e->at == e->len)
+		memmove(m->ev, m->ev + 1, --m->nev * sizeof m->ev[0]);
+	return (int)n;
+}
+
+/* the bytes of the file that go to the chip, one after the other, and with which type */
+static bool expected(const struct model *m, size_t got, uint8_t *type, size_t *at, size_t *left)
+{
+	static const struct { uint16_t at, len; uint8_t type; } rsa[] = {
+		{ 0, 128, 0 }, { 128, 256, 3 }, { 388, 256, 2 } }, ec[] = { { 644, 128, 0 }, { 772, 96, 3 }, { 868, 96, 2 } };
+	for (int i = 0; i < 3; i++) {
+		uint32_t n = m->sbe ? ec[i].len : rsa[i].len;
+		if (got < n) {
+			*type = m->sbe ? ec[i].type : rsa[i].type;
+			*at = (m->sbe ? ec[i].at : rsa[i].at) + got;
+			*left = n - got;
+			return true;
+		}
+		got -= n;
+	}
+	*type = 1;
+	*at = (m->kind == M_TLV && (m->cnvi_bt >> 16 & 0x3f) >= 0x17 ? 964 : 644) + got;
+	*left = *at < m->fw_len ? m->fw_len - *at : 0;
+	return *left > 0;
+}
+
+int model_bulk_out(struct model *m, const uint8_t *d, uint32_t len)
+{
+	uint8_t r[6] = { 0x0e, 4, 1, 0x09, 0xfc, 0 }, type = 0;
+	size_t at = 0, left = 0;
+	int n = (int)++m->answers;
+	if (gone(m))
+		return M_GONE;
+	trace(m, 'b', d, len);
+	if (m->kind == M_RTL || m->kind == M_7260 || m->running || m->loaded)
+		violation(m, "bulk data out of place");
+	if (len < 5 || le16(d) != 0xfc09 || d[2] != len - 3 || (len - 4) % 4 || len > 256)
+		violation(m, "a piece of %u bytes", len);
+	if (m->nin)
+		violation(m, "a piece before the last answer was read");
+	len -= 4;
+	if (m->fw) {
+		if (!expected(m, m->got, &type, &at, &left) || type != d[3] || left < len || memcmp(m->fw + at, d + 4, len)) {
+			violation(m, "piece %u, type %u, %u bytes: expected type %u from %zu", m->pieces, d[3], len, type, at);
+			r[5] = 1;
+		}
+	}
+	m->got += len;
+	m->pieces++;
+	if (n == m->bad)
+		r[5] = 0x1f;
+	if (r[5])
+		m->failed = true;
+	if (n != m->lose)
+		queue(m, m->in, &m->nin, 4, r, sizeof r);
+	/* without a file to compare with: a short piece after the first ones could be the last, m->fw_len says */
+	if (!m->failed && (m->fw ? !expected(m, m->got, &type, &at, &left) : m->got >= m->fw_len && m->fw_len)) {
+		static const uint8_t done[] = { 6, 0, 0, 0, 0 };
+		m->loaded = true;
+		for (size_t i = m->kind == M_TLV && (m->cnvi_bt >> 16 & 0x3f) >= 0x17 ? 964 : 644; m->fw && i + 7 <= m->fw_len; i += 3u + m->fw[i + 2])
+			if (le16(m->fw + i) == 0xfc0e && m->fw[i + 2] >= 4)
+				m->boot = le32(m->fw + i + 3);
+		event(m, 0xff, done, sizeof done);
+	}
+	return (int)len + 4;
+}
+
+int model_bulk_in(struct model *m, uint8_t *buf, uint32_t size, uint32_t ms)
+{
+	if (gone(m))
+		return M_GONE;
+	if (!m->nin || m->in[0].due > m->now + ms) {
+		m->now += ms;
+		return M_TIMEOUT;
+	}
+	int n = m->in[0].len;
+	if (m->in[0].due > m->now)
+		m->now = m->in[0].due;
+	if ((uint32_t)n > size)
+		return M_STALL;
+	memcpy(buf, m->in[0].b, (size_t)n);
+	memmove(m->in, m->in + 1, --m->nin * sizeof m->in[0]);
+	return n;
+}
+
+void model_usb_reset(struct model *m)
+{
+	m->resets++;
+	m->nev = m->nin = 0;
+	if (m->running)
+		return;
+	/* half a firmware is none */
+	m->got = m->played = 0;
+	m->pieces = 0;
+	m->loaded = m->booting = m->manufacturer = m->last = m->failed = false;
+}
