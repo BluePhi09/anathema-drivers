@@ -24,6 +24,7 @@
 #include "../shared/screen_rights.h"
 #include "guest_account.h"
 #include "../shared/user_memory.h"
+#include "cached_map.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
@@ -881,53 +882,30 @@ static int refsNow(IOMemoryDescriptor *md)
 	return refs - 1;                   // without the probe
 }
 
-// Host memory the device calls cached (RESOURCE_MAP_BLOB's answer), mapped cached for the calling task. xnu can't be asked
-// for it: whatever cache mode a mapping names, pmap_enter ORs in pmap_get_cache_attributes(), and that is "not cacheable"
-// for every page that isn't the kernel's own memory (osfmk/i386/pmap_common.c). On a Radeon host that is real, because
-// KVM leaves the choice to the guest there (AMD64 manual volume 2, table 15-19: guest UC with host WB is UC): the processor
-// wrote 7 MB/s into Metal's shared buffers and into Venus' command ring. Guest WB with host WB is WB, the type the
-// host's own mapping has, so both sides stay coherent; Linux guests map these blobs the same way.
-// So the bits are taken out of the page table entries once the pages are there. Only entries of this new mapping that
-// point at exactly the page they should are touched, before the client knows the address. An entry xnu makes anew (after
-// vm_protect, in a forked child) is uncached again: slower, still coherent.
-static uint64_t entryAt(uint64_t va)           // the page table entry's physical address in the running task; 0: none
-{
-	uint64_t t, e;
-	__asm__ volatile("mov %%cr3, %0" : "=r"(t));
-	for (int shift = 39; shift > 12; shift -= 9) {
-		e = ml_phys_read_double_64((t & 0x000ffffffffff000ull) + ((va >> shift) & 511) * 8);
-		if (!(e & 1) || (shift < 39 && (e & 0x80))) return 0;      // not there, or a large page
-		t = e;
+// Host memory the device calls cached, mapped cached for the calling task: why and how is in cached_map.h.
+struct Machine {
+	uint64_t cr3() { uint64_t v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
+	uint64_t cr4() { uint64_t v; __asm__ volatile("mov %%cr4, %0" : "=r"(v)); return v; }
+	uint64_t pat() { uint32_t a, d; __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(0x277)); return (uint64_t)d << 32 | a; }
+	uint64_t read(uint64_t at) { return ml_phys_read_double_64(at); }
+	bool cas(uint64_t at, uint64_t was, uint64_t now)
+	{
+		return __atomic_compare_exchange_n((volatile uint64_t *)(physmap_base + at), &was, now, false, __ATOMIC_SEQ_CST,
+		                                   __ATOMIC_SEQ_CST);
 	}
-	uint64_t at = (t & 0x000ffffffffff000ull) + ((va >> 12) & 511) * 8;
-	return ml_phys_read_double_64(at) & 1 ? at : 0;
-}
+	void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
+	boolean_t irqOff() { return ml_set_interrupts_enabled(FALSE); }
+	void irqOn(boolean_t was) { ml_set_interrupts_enabled(was); }
+	bool touch(uint64_t va) { uint8_t c; return !copyin(va, &c, 1); }
+	void pause() { IODelay(2); }
+};
 
-static uint32_t mapCached(task_t task, uint64_t va, uint64_t pa, uint64_t size)
+static cachedmap::Result mapCached(task_t task, uint64_t va, uint64_t pa, uint32_t pages)
 {
-	const uint64_t WRITE = 2, UNCACHED = 0x98;     // PWT, PCD and the PAT bit of a small page: all clear is write-back
-	if (current_task() != task) return 0;
-	uint32_t done = 0;
-	for (uint64_t o = 0, at = 0; o < size; o += PAGE_SIZE, at += 8, done++) {
-		if (!at || !(at & PAGE_MASK) || !(ml_phys_read_double_64(at) & 1)) {
-			uint8_t c;                     // a read brings it in, and usually all of the mapping
-			if (!(at = entryAt(va + o)) && (copyin(va + o, &c, 1) || !(at = entryAt(va + o)))) break;
-		}
-		uint64_t e = ml_phys_read_double_64(at);
-		// (without the right to write, the first write would make the entry anew)
-		if ((e & 0x000ffffffffff000ull) != pa + o || !(e & WRITE)) break;
-		if (!(e & UNCACHED)) continue;
-		// Another thread of the program may unmap the range right now (the address can be guessed). A plain write could put
-		// back an entry xnu has just removed, and the program would keep memory that goes to somebody else next. So: only if
-		// the entry is still the one read. What the processor sets by itself (accessed, dirty) is worth another try.
-		volatile uint64_t *entry = (volatile uint64_t *)(physmap_base + at);
-		const uint64_t SEEN = 0x60;
-		uint64_t was = e;
-		while (!__atomic_compare_exchange_n(entry, &was, was & ~UNCACHED, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-			if ((was ^ e) & ~SEEN) return done;
-		__asm__ volatile("invlpg (%0)" :: "r"(va + o) : "memory");
-	}
-	return done;
+	// (the walk starts at the running task's table)
+	if (current_task() != task) return {0, "asked for by another task", 0};
+	Machine m;
+	return cachedmap::make(m, va, pa, pages);
 }
 
 // The client's mapping m of md is about to be released: true when nothing of it can outlive the release (see above).
@@ -2084,11 +2062,13 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
 		if (e->map && cache == MAP_CACHE_CACHED) {
-			uint32_t n = mapCached(task, e->map->getAddress(), g->shmPhys + e->shmOff, e->span), all = (uint32_t)(e->span >> PAGE_SHIFT);
+			uint32_t all = (uint32_t)(e->span >> PAGE_SHIFT);
+			cachedmap::Result c = mapCached(task, e->map->getAddress(), g->shmPhys + e->shmOff, all);
 			static uint32_t told;
-			if (told < 8 && (n != all || !told)) {
+			if (told < 8 && (c.why || !told)) {
 				told++;
-				FB_LOG("virtgpu: resource %u: %u of %u pages of cached host memory mapped cached", e->res->id, n, all);
+				FB_LOG("virtgpu: resource %u: %u of %u pages of cached host memory mapped cached%s%s (entry 0x%llx)", e->res->id,
+				       c.pages, all, c.why ? ", the rest stays slow: " : "", c.why ?: "", (unsigned long long)c.entry);
 			}
 		}
 		// What the mapping should add is one reference. Counted from the base, not just measured now: a blob mapped
