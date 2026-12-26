@@ -134,7 +134,8 @@ int main()
 	{ Card c; c.reg[30] = 0x40000001; SvgaCore<Card> s(c); CHECK(s.probe() && !s.setMode(800, 600)); }             // register words that wrap
 	{ Card c; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); for (uint32_t bad : {0u, 4092u, 65536u, 0xfffffffcu}) { c.ring[3] = bad; CHECK(!s.update({0, 0, 1, 1})); } }
 	{ Card c; c.lazy = true; SvgaCore<Card> s(c); CHECK(s.probe() && s.setMode(800, 600)); int n = 0; alarm(20);
-	  while (n < 100000 && s.update({0, 0, 1, 1})) n++; CHECK(n < 4000); alarm(0); }                                // says "done" and takes nothing
+	  while (n < 100000 && s.update({0, 0, 1, 1})) n++;
+	  CHECK(n < 4000); alarm(0); }                                // says "done" and takes nothing
 	{ // QEMU's card: neither traces nor row length nor an extended ring; its firmware leaves it in VGA mode
 	  Card c; c.reg[kSvgaRegCaps] = 0xe3; SvgaCore<Card> s(c);
 	  CHECK(s.probe() && !c.reg[kSvgaRegEnable] && s.setMode(1234, 777) && c.reg[kSvgaRegEnable] && !s.watch(true));
