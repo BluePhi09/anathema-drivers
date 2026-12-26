@@ -21,6 +21,7 @@
 #include "../shared/pci_quiet.h"
 #include "src/rtsx.h"
 #include "src/sdhc.h"
+#include "src/witness.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaSD: " fmt "\n", ##__VA_ARGS__)
 
@@ -86,7 +87,7 @@ public:
     bool run();
     bool interrupted();                                 // primary interrupt: only masks and says whether it was ours
     void wake();
-    void pause();                                       // returns with the slot quiet: no power, no transfer; requests wait
+    void pause(bool sleep);                             // returns with the slot quiet: no power, no transfer; requests wait
     void resume();
     void end();                                         // the thread is gone when this returns
     void free() override;
@@ -132,13 +133,15 @@ private:
     SDHCHost sdhc;
     RTSXHost rtsx;
     SDCard card;
+    SDWitness *witness;                                 // was the card written elsewhere while we slept?
     IOMemoryMap *map;
     IOBufferMemoryDescriptor *memory;
     int number;
     uint64_t blocks;
     SDRequest *first, *last;                            // under os.lock, like the next two lines
-    bool wantPause, paused, wantEnd, ended, running, registered;
+    bool wantPause, forSleep, paused, wantEnd, ended, running, registered;
     bool ejectWanted;
+    uint32_t witnessed, takeTime, checkTime, changedAsleep;     // for ioreg: blocks, microseconds before and after sleep, cards written elsewhere
     uint64_t busy, moved;                               // for ioreg: microseconds in transfers, bytes
     volatile bool online, readOnly, dead;
     bool ejected, failed;                               // the thread's own
@@ -153,7 +156,9 @@ bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, con
     os.regs = (volatile uint8_t *)map->getVirtualAddress();
     os.lock = IOLockAlloc();
     memory = anaDmaBelow(ANA_DMA_4G, SDCARD_CHUNK + PAGE_SIZE);
-    if (!os.lock || !memory) return false;
+    witness = (SDWitness *)IOMalloc(sizeof(*witness));
+    if (!os.lock || !memory || !witness) return false;
+    witness->forget();
     uint64_t pa = memory->getPhysicalAddress();
     uint8_t *va = (uint8_t *)memory->getBytesNoCopy();
     if (!anaDmaIsBelow(ANA_DMA_4G, pa, SDCARD_CHUNK + PAGE_SIZE)) {
@@ -214,9 +219,10 @@ void AnathemaSDSlot::wake() {
     IOLockUnlock(os.lock);
 }
 
-void AnathemaSDSlot::pause() {
+void AnathemaSDSlot::pause(bool sleep) {
     IOLockLock(os.lock);
     if (running && !wantEnd) {
+        forSleep = sleep;
         wantPause = true;
         os.woken = true;
         IOLockWakeup(os.lock, &os.woken, true);
@@ -246,6 +252,7 @@ void AnathemaSDSlot::end() {
 }
 
 void AnathemaSDSlot::free() {
+    if (witness) { IOFree(witness, sizeof(*witness)); witness = NULL; }
     OSSafeReleaseNULL(memory);
     OSSafeReleaseNULL(map);
     if (os.lock) { IOLockFree(os.lock); os.lock = NULL; }
@@ -261,6 +268,10 @@ bool AnathemaSDSlot::serializeProperties(OSSerialize *s) const {
     me->setProperty("Transfer Time (us)", busy, 64);
     me->setProperty("Bytes Moved", moved, 64);
     me->setProperty("Retries", card.retries(), 32);
+    me->setProperty("Sleep Check Blocks", witnessed, 32);
+    me->setProperty("Sleep Check Before (us)", takeTime, 32);
+    me->setProperty("Sleep Check After (us)", checkTime, 32);
+    me->setProperty("Changed Asleep", changedAsleep, 32);
     return IOBlockStorageDevice::serializeProperties(s);
 }
 
@@ -268,7 +279,14 @@ void AnathemaSDSlot::loop() {
     IOLockLock(os.lock);
     while (!wantEnd) {
         if (wantPause) {
+            bool sleep = forSleep;
             IOLockUnlock(os.lock);
+            if (sleep && online) {
+                uint64_t t0 = sdNow();
+                int e = witness->take(&card, host, 1000);
+                takeTime = (uint32_t)(sdNow() - t0); witnessed = witness->blocks();
+                if (e) LOG("slot %d: can't read the card before sleep (%d)", number, e);
+            }
             host->quiet();
             IOLockLock(os.lock);
             paused = true;
@@ -317,6 +335,7 @@ void AnathemaSDSlot::loop() {
 void AnathemaSDSlot::goOnline() {
     blocks = card.blocks();
     readOnly = card.readOnly();
+    witness->forget();
     online = true;
     LOG("slot %d: %s, %llu MB, %u bit at %u MHz%s", number, card.name(), blocks >> 11, card.wide() ? 4 : 1, card.khz() / 1000, readOnly ? ", read only" : "");
     setProperty("Card", card.name());
@@ -357,14 +376,26 @@ void AnathemaSDSlot::look() {
 void AnathemaSDSlot::afterSleep() {
     if (host->start()) { goOffline("the controller doesn't answer after sleep"); return; }
     if (!online) return;
-    // The same card goes on where it was, also under a mounted volume. Any other one is a new medium.
+    // The same card goes on where it was, also under a mounted volume. Any other one is a new medium, and so is ours if somebody wrote to it
+    // meanwhile: macOS still has the old tables in memory and would write them over the other PC's files. Requests wait until this is known.
     uint32_t cid[4];
     uint64_t was = blocks;
     bool ro = readOnly;
     memcpy(cid, card.cid(), sizeof(cid));
     for (int i = 0; i < 20 && !host->present(); i++) IOSleep(50);
-    for (int i = 0; i < 2; i++)
-        if (host->present() && !card.identify() && card.sameCard(cid) && card.blocks() == was && card.readOnly() == ro) return;
+    for (int i = 0; i < 2; i++) {
+        if (!host->present() || card.identify() || !card.sameCard(cid) || card.blocks() != was || card.readOnly() != ro) continue;
+        bool same;
+        uint64_t where, t0 = sdNow();
+        int e = witness->check(&card, host, 5000, &same, &where);
+        checkTime = (uint32_t)(sdNow() - t0);
+        LOG("slot %d: %u blocks read before sleep in %u ms, compared in %u ms: %s (%d, block %llu)", number, witnessed, takeTime / 1000, checkTime / 1000,
+            same ? "unchanged" : e ? "can't tell" : "changed", e, where);
+        if (same) return;
+        changedAsleep++;
+        goOffline("the card was written elsewhere during sleep, or can't be compared: it counts as a new one");
+        return;
+    }
     goOffline("not the same card after sleep");
 }
 
@@ -389,6 +420,7 @@ void AnathemaSDSlot::serve(SDRequest *r) {
             }
         }
         r->buffer->complete();
+        witness->used(r->block, done / SDCARD_BLOCK);
     }
     IOStorage::complete(&r->completion, ret, done);
     IOFree(r, sizeof(*r));
@@ -439,7 +471,7 @@ private:
     bool filter(IOFilterInterruptEventSource *);
     void interrupt(IOInterruptEventSource *, int);
     void tearDown();
-    void pauseAll();
+    void pauseAll(bool sleep);
     void resumeAll();
     void addSlot(uint32_t reg);
 
@@ -549,10 +581,10 @@ bool AnathemaSD::filter(IOFilterInterruptEventSource *) {
 
 void AnathemaSD::interrupt(IOInterruptEventSource *, int) { for (int i = 0; i < slots; i++) slot[i]->wake(); }
 
-void AnathemaSD::pauseAll() {
+void AnathemaSD::pauseAll(bool sleep) {
     if (asleep) return;
     asleep = true;
-    for (int i = 0; i < slots; i++) slot[i]->pause();
+    for (int i = 0; i < slots; i++) slot[i]->pause(sleep);
     if (irq) irq->disable();
     anaPCIQuiet(pci);
 }
@@ -574,13 +606,13 @@ void AnathemaSD::resumeAll() {
 
 IOReturn AnathemaSD::setPowerState(unsigned long state, IOService *) {
     if (!pci || down) return IOPMAckImplied;
-    if (state) resumeAll(); else pauseAll();
+    if (state) resumeAll(); else pauseAll(true);
     return IOPMAckImplied;
 }
 
 void AnathemaSD::systemWillShutdown(IOOptionBits specifier) {
     if (pci && !down && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) {
-        pauseAll();
+        pauseAll(false);
         down = true;
         LOG("quiet for shutdown");
     }

@@ -53,3 +53,30 @@ rtsx.cpp	RTSX_WP_TURN | RTSX_CD_TURN, turn	turn, turn
 rtsx.cpp	{ 0x522a, RTSX_F_BOARD	{ 0x522a, 0
 rtsx.cpp	if (fUnclean) return fGone	if (false) return fGone
 rtsx.cpp	fUnclean = e != 0;	fUnclean = false;
+witness.cpp	h ^= h >> 32;	return h;
+witness.cpp	for (int i = 0; i < SMALL; i++) fSmall[i].piece = fSmall[i].when = 0;	;
+witness.cpp	fLarge[fNextLarge++ % LARGE] = z;	;
+witness.cpp	if (count > 128) {	if (0) {
+witness.cpp	if (fSmall[i].when < fSmall[at].when) at = i;	;
+witness.cpp	if (count > size - block) count = size - block;	;
+witness.cpp	count < fMax ? (uint32_t)count : fMax;	(uint32_t)count;
+witness.cpp	sdNow() > fEnd	0
+witness.cpp	fItems == ITEMS ||	
+witness.cpp	if (count > fLeft) count = fLeft;	;
+witness.cpp	if (!(n >> 31) && base < 1ULL << 32) region	;if (0) region
+witness.cpp	if (n > fMax) n = fMax;	;
+witness.cpp	(uint64_t)(root - 2) * cluster, n)	(uint64_t)root * cluster, n)
+witness.cpp	i < maps; i++	i < 0; i++
+witness.cpp	region(fat, size * sector);	;
+witness.cpp	(void)add(fat + size * tables * sector,	(void)add(fat + size * sector,
+witness.cpp	if (root >= 2) (void)add(data	if (0) (void)add(data
+witness.cpp	if (next < half || next >= size) next = half;	next = half;
+witness.cpp	if (journal < 1ULL << 32) (void)add(at + journal, 8);	;
+witness.cpp	n < VOLUMES; i += size	n < 99; i += size
+witness.cpp	a + PIECE <= (uint64_t)fItem[i].block + fItem[i].count) return;	0) return;
+witness.cpp	(fSorted[k] - fSorted[i] + 1) * PIECE <= fMax	1
+witness.cpp	fKnown = !fError && fItems;	fKnown = true;
+witness.cpp	if (sdNow() > end) return SD_ETIMEDOUT;	;
+witness.cpp	if (e) return e;\n\t\tif (sum	if (e) { *same = true; return e; }\n\t\tif (sum
+witness.cpp	!= fItem[i].hash) return SD_OK;	!= fItem[i].hash) break;
+witness.cpp	fKnown = false;                                         /* good for one sleep */	;
