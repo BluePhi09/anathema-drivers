@@ -38,10 +38,12 @@ enum IOAudioDevicePowerState { kIOAudioDeviceSleep, kIOAudioDeviceIdle, kIOAudio
 extern bool quiet; extern std::string said;
 extern void hostDelay();	// the machine moves on whenever the driver waits
 static inline void IOLog(const char *f, ...) { char b[400]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); said += b; if (!quiet) fputs(b, stdout); }
-extern uint64_t waited;	// microseconds
-static inline void IODelay(unsigned us) { waited += us; hostDelay(); }
+extern uint64_t waited, spun;	// microseconds, and those with a processor kept busy
+extern int failAlloc;	// this many allocations from now on one fails
+static inline bool noMemory() { return failAlloc && !--failAlloc; }
+static inline void IODelay(unsigned us) { waited += us; spun += us; hostDelay(); }
 static inline void IOSleep(unsigned ms) { waited += ms * 1000; hostDelay(); }
-static inline void *IOMalloc(size_t n) { return malloc(n); }
+static inline void *IOMalloc(size_t n) { return noMemory() ? nullptr : malloc(n); }
 static inline void IOFree(void *p, size_t) { free(p); }
 static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
 #undef bzero
@@ -62,7 +64,7 @@ static inline void IOLockUnlock(IOLock *l) { l->held--; }
 static int kernel_task;
 struct IOBufferMemoryDescriptor : OSObject {
 	void *p; UInt64 pa;
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { static UInt64 next = 0x10000000; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { static UInt64 next = 0x10000000; if (noMemory()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
 	IOReturn prepare() { return 0; } void complete() {} void *getBytesNoCopy() { return p; }
 	UInt64 getPhysicalSegment(IOByteCount, IOByteCount *l, IOOptionBits) { *l = 0; return pa; }
 	void free() { ::free(p); OSObject::free(); }

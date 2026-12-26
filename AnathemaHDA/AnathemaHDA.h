@@ -90,6 +90,10 @@ private:
 	void setUpRouting();
 	void askForJackEvents();
 	bool wakeCodec();
+	bool bringBack(int times);
+	void lookAgain();
+	void quiet();
+	static void againTimer(OSObject *owner, IOTimerEventSource *src);
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
 	void setOutputPin(nid_t pin, bool on);
 	void applyOutput();
@@ -116,6 +120,7 @@ private:
 	IOFilterInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *jackDelay = nullptr;
 	IOTimerEventSource *screenDelay = nullptr;
+	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
 	IOLock *cmdLock = nullptr;
 	IOBufferMemoryDescriptor *ringMem = nullptr;	// CORB (1 KiB) then RIRB (2 KiB)
@@ -126,6 +131,11 @@ private:
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
+	bool lost = false;	// not asleep but gone: looked for again
+	UInt32 tries = 0;
+	bool over = false;	// stopped for good
+	volatile bool stuck = false;	// an interrupt that stayed up
+	UInt32 stuckPause = 0;
 	UInt32 unanswered = 0;	// verbs in a row
 	UInt32 unsol[16];	// unsolicited responses not looked at yet
 	UInt8 unsolFrom[16] = {};	// and the codecs they came from
