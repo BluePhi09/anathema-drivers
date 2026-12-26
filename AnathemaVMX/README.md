@@ -23,8 +23,9 @@ From inside macOS: `tests/` here (`qemu-tap.sh` is QEMU with two taps and MTU 90
 `net.pl` the guest's side).
 
 State (2026-12-25): works in macOS 27.3 on QEMU's vmxnet3 (5 GB of memory; 256 MB each way with the right MD5 over IPv4 and
-IPv6 at MTU 1500 and 9000; both ways at once; five times down and up during a transfer). There it moved 616 to 1184 MB/s down
-and 773 to 1574 up, AnathemaEM on an e1000e in the same machine 273 to 390 and 361 to 493 (a busy host, 2 runs of 2 rounds).
+IPv6 at MTU 1500 and 9000; both ways at once; five times down and up during a transfer). There it moved 447 to 1031 MB/s down
+and 594 to 1453 up, AnathemaEM on an e1000e in the same machine 194 to 364 and 125 to 433 (a busy host, 2 runs of 2 rounds).
+Single round trips are no faster (3181 to 7283 a second against 6478 to 8446).
 Never run on VMware. Sleep, unload and shutdown: only without macOS (`tests/net/run.py`).
 
 A few received frames in ten thousand are dropped under load because the device finds no free buffer; the log says so and
