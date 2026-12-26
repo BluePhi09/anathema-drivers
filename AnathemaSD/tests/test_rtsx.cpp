@@ -35,7 +35,7 @@ struct sd_os {
 	std::vector<uint8_t> mem = std::vector<uint8_t>(32 << 20);
 	uint32_t blocks() const { return 65536; }
 	bool cdWired = false, wpWired = false;                                  // how the switches really are
-	uint8_t turned() const { return r[flags & RTSX_F_525A ? 0xff03 : 0xfe49]; }
+	uint8_t turned() const { return r[0xff03]; }
 	bool pinCard() const { return in ^ cdWired ^ !!(turned() & 0x20); }
 	bool pinLock() const { return !writable ^ wpWired ^ !!(turned() & 0x10); }
 	uint32_t kHz() const {

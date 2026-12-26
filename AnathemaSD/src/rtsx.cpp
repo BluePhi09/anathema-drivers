@@ -137,7 +137,7 @@ int RTSXHost::chipInit()
 		uint32_t w = sdCfgRead(fOS, RTSX_CFG_SWITCHES, 4);
 		uint8_t turn = w == 0xffffffff ? 0 : (w & RTSX_CFG_WP_REVERSED ? RTSX_WP_TURN : 0) | (w & RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0);
 		if (turn) sdLog("switches reversed: %02x", turn);
-		if ((e = write((fFlags & RTSX_F_525A) ? RTSX_525A_PETXCFG : RTSX_PETXCFG, RTSX_WP_TURN | RTSX_CD_TURN, turn))) return e;
+		if ((e = write(RTSX_PETXCFG_SW, RTSX_WP_TURN | RTSX_CD_TURN, turn))) return e;
 	}
 	/* Clear any pending interrupts. */
 	sdWrite(fOS, RTSX_BIPR, 4, sdRead(fOS, RTSX_BIPR, 4));

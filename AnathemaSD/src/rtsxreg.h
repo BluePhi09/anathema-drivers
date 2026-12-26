@@ -398,7 +398,7 @@
 #define	RTSX_CFG_SWITCHES	0x814
 #define	RTSX_CFG_WP_REVERSED	(1U << 22)
 #define	RTSX_CFG_CD_REVERSED	(1U << 23)
-#define	RTSX_525A_PETXCFG	0xFF03
+#define	RTSX_PETXCFG_SW		0xFF03		/* the same place on every chip */
 #define	RTSX_WP_TURN		0x10
 #define	RTSX_CD_TURN		0x20
 
