@@ -28,6 +28,9 @@ static size_t my_strlcpy(char *d, const char *s, size_t n) { return (size_t)snpr
 static size_t my_strlcat(char *d, const char *s, size_t n) { const size_t l = strlen(d); return l + (size_t)snprintf(d + l, n - l, "%s", s); }
 
 static std::atomic<int> objects;
+// memory runs out: the refuseAt-th request gets nothing, with refuseOn also every one after it
+static long asked, refuseAt; static bool refuseOn, starting;
+static bool refused() { return starting && refuseAt && (++asked == refuseAt || (refuseOn && asked > refuseAt)); }
 struct OSObject {
     mutable std::atomic<int> refs;
     void *operator new(size_t n) { return calloc(1, n); }      // the kernel's is cleared too
@@ -42,17 +45,17 @@ struct OSObject {
 };
 #define OSDynamicCast(T, o) dynamic_cast<T *>((OSObject *)(o))
 #define OSSafeReleaseNULL(o) do { if (o) (o)->release(); (o) = nullptr; } while (0)
-#define OSTypeAlloc(T) new T
+#define OSTypeAlloc(T) (refused() ? nullptr : new T)
 #define OSDeclareDefaultStructors(T)
 #define OSDefineMetaClassAndStructors(T, S)
-struct OSString : OSObject { std::string s; static OSString *withCString(const char *c) { auto *o = new OSString; o->s = c; return o; } bool isEqualTo(const char *c) const { return s == c; } };
+struct OSString : OSObject { std::string s; static OSString *withCString(const char *c) { if (refused()) return nullptr; auto *o = new OSString; o->s = c; return o; } bool isEqualTo(const char *c) const { return s == c; } };
 struct OSSymbol : OSString {};
-struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { auto *o = new OSNumber; o->v = n; return o; } uint32_t unsigned32BitValue() const { return (uint32_t)v; } uint64_t unsigned64BitValue() const { return v; } };
-struct OSData : OSObject { std::vector<uint8_t> b; static OSData *withBytes(const void *p, size_t n) { auto *o = new OSData; o->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return o; } const void *getBytesNoCopy() const { return b.data(); } unsigned getLength() const { return (unsigned)b.size(); } };
+struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused()) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint32_t unsigned32BitValue() const { return (uint32_t)v; } uint64_t unsigned64BitValue() const { return v; } };
+struct OSData : OSObject { std::vector<uint8_t> b; static OSData *withBytes(const void *p, size_t n) { if (refused()) return nullptr; auto *o = new OSData; o->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return o; } const void *getBytesNoCopy() const { return b.data(); } unsigned getLength() const { return (unsigned)b.size(); } };
 struct OSArray : OSObject {
     std::vector<OSObject *> a;
-    static OSArray *withCapacity(unsigned) { return new OSArray; }
-    static OSArray *withObjects(const OSObject **o, unsigned n) { auto *r = new OSArray; for (unsigned i = 0; i < n; i++) { auto *x = const_cast<OSObject *>(o[i]); x->retain(); r->a.push_back(x); } return r; }
+    static OSArray *withCapacity(unsigned) { if (refused()) return nullptr; return new OSArray; }
+    static OSArray *withObjects(const OSObject **o, unsigned n) { if (refused()) return nullptr; auto *r = new OSArray; for (unsigned i = 0; i < n; i++) { auto *x = const_cast<OSObject *>(o[i]); x->retain(); r->a.push_back(x); } return r; }
     unsigned getCount() const { return (unsigned)a.size(); }
     OSObject *getObject(unsigned i) const { return i < a.size() ? a[i] : nullptr; }
     void free() override { for (auto *o : a) o->release(); OSObject::free(); }
@@ -113,15 +116,15 @@ static uint32_t registers[1024];
 struct IOMemoryMap : OSObject { uintptr_t getVirtualAddress() { return (uintptr_t)registers; } size_t getLength() { return sizeof(registers); } };
 struct IOMemoryDescriptor : OSObject {
     std::vector<uint8_t> b;
-    static IOMemoryDescriptor *withPhysicalAddress(uint32_t, size_t, int) { return new IOMemoryDescriptor; }
-    IOMemoryMap *map(int) { return new IOMemoryMap; }
+    static IOMemoryDescriptor *withPhysicalAddress(uint32_t, size_t, int) { if (refused()) return nullptr; return new IOMemoryDescriptor; }
+    IOMemoryMap *map(int) { if (refused()) return nullptr; return new IOMemoryMap; }
     int prepare() { return 0; } void complete() {}
     size_t readBytes(size_t at, void *p, size_t n) { if (at + n > b.size()) n = at < b.size() ? b.size() - at : 0; memcpy(p, b.data() + at, n); return n; }
     size_t writeBytes(size_t at, const void *p, size_t n) { if (at + n > b.size()) n = at < b.size() ? b.size() - at : 0; memcpy(b.data() + at, p, n); return n; }
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
-    static IOBufferMemoryDescriptor *withBytes(const void *p, size_t n, int) { auto *d = new IOBufferMemoryDescriptor; d->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return d; }
-    static IOBufferMemoryDescriptor *withCapacity(size_t n, int) { auto *d = new IOBufferMemoryDescriptor; d->b.resize(n); return d; }
+    static IOBufferMemoryDescriptor *withBytes(const void *p, size_t n, int) { if (refused()) return nullptr; auto *d = new IOBufferMemoryDescriptor; d->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return d; }
+    static IOBufferMemoryDescriptor *withCapacity(size_t n, int) { if (refused()) return nullptr; auto *d = new IOBufferMemoryDescriptor; d->b.resize(n); return d; }
     void *getBytesNoCopy() { return b.data(); } void setLength(size_t n) { b.resize(n); }
 };
 struct IOHIDDevice : IOService {
@@ -142,7 +145,7 @@ struct IOEventSource : OSObject { IOWorkLoop *in; bool on; void enable() { on = 
 struct IOWorkLoop : OSObject {
     typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
     std::recursive_mutex gate; std::set<IOEventSource *> sources;
-    static IOWorkLoop *workLoop() { return new IOWorkLoop; }
+    static IOWorkLoop *workLoop() { if (refused()) return nullptr; return new IOWorkLoop; }
     int addEventSource(IOEventSource *s) { s->in = this; s->retain(); sources.insert(s); return 0; }
     int removeEventSource(IOEventSource *s) { std::lock_guard<std::recursive_mutex> g(gate); if (sources.erase(s)) { s->in = nullptr; s->release(); } return 0; }
     IOReturn runAction(Action a, OSObject *t, void *x = nullptr, void *y = nullptr, void *z = nullptr, void *w = nullptr) { std::lock_guard<std::recursive_mutex> g(gate); return a(t, x, y, z, w); }
@@ -150,22 +153,22 @@ struct IOWorkLoop : OSObject {
 struct IOTimerEventSource : IOEventSource {
     typedef void (*Action)(OSObject *, IOTimerEventSource *);
     OSObject *owner; Action action; std::atomic<bool> armed;
-    static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { auto *t = new IOTimerEventSource; t->owner = o; t->action = a; return t; }
+    static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { if (refused()) return nullptr; auto *t = new IOTimerEventSource; t->owner = o; t->action = a; return t; }
     void setTimeoutMS(uint32_t) { armed = true; } void cancelTimeout() { armed = false; }
 };
 struct IOInterruptEventSource : IOEventSource {
     typedef void (*Action)(OSObject *, IOInterruptEventSource *, int);
     OSObject *owner; Action action;
-    static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *, int) { auto *t = new IOInterruptEventSource; t->owner = o; t->action = a; return t; }
+    static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *, int) { if (refused()) return nullptr; auto *t = new IOInterruptEventSource; t->owner = o; t->action = a; return t; }
 };
 struct IOLock { std::mutex m; };
 static std::atomic<int> locks;
 static thread_local std::function<void()> beforeLock;   // what happens at the next lock this thread takes
-static IOLock *IOLockAlloc() { locks++; return new IOLock; }
+static IOLock *IOLockAlloc() { if (refused()) return nullptr; locks++; return new IOLock; }
 static void IOLockFree(IOLock *l) { locks--; delete l; }
 static void IOLockLock(IOLock *l) { if (beforeLock) beforeLock(); l->m.lock(); }
 static void IOLockUnlock(IOLock *l) { l->m.unlock(); }
-static void *IOMallocData(size_t n) { return malloc(n); }
+static void *IOMallocData(size_t n) { if (refused()) return nullptr; return malloc(n); }
 static void IOFreeData(void *p, size_t) { free(p); }
 static void IOSleep(unsigned) {} static void IODelay(unsigned) {}
 static bool loud;
@@ -227,7 +230,7 @@ static void check(bool ok, const char *what) { printf("  %s: %s\n", ok ? "ok" : 
 
 struct Machine {
     IOACPIPlatformDevice *bus = new IOACPIPlatformDevice, *node = new IOACPIPlatformDevice;
-    AnathemaI2CHID *d;
+    AnathemaI2CHID *d; bool up = true;
     int before = objects, locked = locks;
     Machine() {
         clockNs = 1000000000;
@@ -247,6 +250,7 @@ struct Machine {
         registers[DW_COMP_TYPE / 4] = DW_MAGIC;
         d = new AnathemaI2CHID;
         d->attach(bus);
+        if (refuseAt) { starting = true; up = d->start(bus); starting = false; return; }
         if (!d->start(bus) || d->count != 1 || !d->devices[0]->trackpad) { printf("the driver did not start: %s\n", d->stage); exit(2); }
     }
     AnathemaI2CDevice *dev() { return d->devices[0]; }
@@ -435,6 +439,38 @@ int main(int argc, char **) {
         h->release(); t->release(); timer->release(); irq->release();
         check(objects == m.before && locks == m.locked, "nothing is left over");
         if (objects != m.before || locks != m.locked) printf("    %d objects, %d locks\n", objects - m.before, locks - m.locked);
+    }
+    puts("memory runs out in a start, at each place, once and from there on, and in use");
+    {
+        int starts = 0, without = 0, pads = 0, left = 0, silent = 0, places = 0;
+        for (int on = 0; on < 2; on++) for (long at = 1; ; at++) {
+            asked = 0; refuseAt = at; refuseOn = on;
+            Machine m; const bool hit = asked >= at; const long need = asked;
+            if (!hit) { m.d->release(); break; }
+            places++;
+            if (m.up) {
+                starts++;
+                if (m.track()) pads++; else without++;
+                asked = 0; refuseAt = 3; starting = refuseOn = true;       // and again while it runs
+                finger(true, 100, 0); m.tick(); m.d->setPowerState(0, nullptr); m.d->setPowerState(1, nullptr); m.tick();
+                refuseAt = 0; starting = false; pad.waiting.clear();
+                if (m.track()) m.multitouch(true);
+                const unsigned had = m.track() ? m.track()->got : m.dev()->got;
+                for (int i = 0; i < 5; i++) { if (m.track()) finger(true, 100 + i * 20, i * 80); else mouse(false); for (int k = 0; k < 20; k++) m.tick(); }
+                silent += (m.track() ? m.track()->got : m.dev()->got) == had;
+                AnathemaI2CDevice *h = m.dev(); AnathemaTrackpad *t = m.track();
+                m.d->willTerminate(m.bus, 0);
+                if (t) { t->stop(h); t->detach(h); }
+                h->stop(m.d); h->detach(m.d); m.d->stop(m.bus); m.d->detach(m.bus);
+            }
+            refuseAt = 0; m.d->release();
+            if (objects != m.before || locks != m.locked) { if (!left++) printf("    request %ld of %ld%s: %d objects, %d locks left\n", at, need, on ? " and all after" : "", objects - m.before, locks - m.locked); }
+        }
+        refuseAt = 0;
+        printf("    %d places, %d starts all the same: %d with the trackpad, %d as a mouse\n", places, starts, pads, without);
+        check(places > 40 && pads > 5 && without > 0, "the requests were refused, and it goes on without what it can do without");
+        check(!left, "nothing is left over, however far it came");
+        check(!silent, "what started gives reports once there is memory again");
     }
     puts(failed ? "driver: FAILED" : "driver: ok");
     fflush(stdout);
