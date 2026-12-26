@@ -14,7 +14,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "../shared/pci_quiet.h"
+#include "../shared/pci_back.h"
+#include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -84,6 +85,9 @@ public:
 private:
     struct rl_softc sc;
     IOPCIDevice *pci;
+    AnaPCIBack back;
+    AnaRxWatch rxWatch;
+    uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
     IOWorkLoop *workLoop;
@@ -310,7 +314,7 @@ bool AnathemaRE::lostInterrupt(bool confirm) {
 /* A chip that stands still: one line with what it says of itself, then start it anew, and the output queue too */
 void AnathemaRE::resetChip(const char *why) {
     unsigned int c = sc.rl_txq_considx;
-    LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
+    if (!sc.sc_card.pause) LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
         "imr %04x cmd %02x poll %02x txcfg %08x rxcfg %08x timer %08x/%08x phy %02x", why, sc.rl_txq_prodidx, c,
         OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked, kickPending ? " (pending)" : "",
         sc.rl_rx_considx, OSSwapLittleToHostInt32(sc.rl_rx_list[sc.rl_rx_considx].rl_cmdstat), CSR_READ_2(&sc, RL_ISR),
@@ -319,7 +323,7 @@ void AnathemaRE::resetChip(const char *why) {
         CSR_READ_1(&sc, RL_GMEDIASTAT));
     sc.sc_resets++;
     if (stats) stats->outputErrors++;
-    re_init(&sc);
+    re_fault(&sc);
     txUnkicked = 0;
     rxStuckTicks = 0;
     updateLink();   /* the link is being negotiated again: say so, even if it is back before the next tick */
@@ -336,6 +340,19 @@ void AnathemaRE::publishState() {
 
 void AnathemaRE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (anaPCIBack(&back, pci, bar, sc.sc_running)) LOG("the card lost its power, its settings are back");
+    if (int r = re_recover(&sc)) {
+        if (r < 0) LOG("the card %s, trying again now and then", re_gone(&sc) ? "no longer answers" : "cannot be set up");
+        else if (r == 1) LOG("the card works again");
+        txUnkicked = 0;
+        irqRecheck = false;
+        txDone();
+    }
+    if (!sc.sc_running) {     /* nothing to serve, no register to ask */
+        updateLink();
+        src->setTimeoutMS(1000);
+        return;
+    }
     bool polling = irqLossy >= kLossyMax;
     if (lostInterrupt(!polling)) {
         if (!polling) {
@@ -361,6 +378,11 @@ void AnathemaRE::tick(IOTimerEventSource *src) {
     re_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls re_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) resetChip("nothing sent for 5 s");
+    if (int look = anaRxLook(&rxWatch, sc.rl_rx_considx, sc.rl_rx_desc_cnt,
+            [this](uint32_t i) { return ((volatile struct rl_desc *)sc.rl_rx_list)[i].rl_cmdstat & OSSwapHostToLittleInt32(RL_RDESC_STAT_OWN); })) {
+        if (look == kRxServe) serve();
+        else resetChip("receiving stands still");
+    }
     updateLink();
     updateStats();
     /* the receiver has no timer in re(4): it stands still when the chip counts frames it had no place for, second after
@@ -401,6 +423,7 @@ bool AnathemaRE::start(IOService *provider) {
     pci->setMemoryEnable(true);
     /* re(4): the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    bar = map ? kIOPCIConfigBaseAddress2 : kIOPCIConfigBaseAddress1;
     if (!map) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
     if (!map) { LOG("cannot map the register BAR"); goto fail; }
 
@@ -445,7 +468,8 @@ bool AnathemaRE::start(IOService *provider) {
          * The chip's first reset comes BEFORE its interrupt: macOS 27.3 switches bus mastering on by itself while a driver
          * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
          */
-        re_attach(&sc);
+        if (re_gone(&sc)) { LOG("the card does not answer"); goto fail; }
+        if (re_attach(&sc) != 0) goto fail;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRE::interruptFilter),
@@ -487,6 +511,7 @@ bool AnathemaRE::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -646,6 +671,7 @@ IOReturn AnathemaRE::setPowerState(unsigned long state, IOService *) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
     asleep = state == 0;
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     return IOPMAckImplied;
 }
 
@@ -701,6 +727,7 @@ IOReturn AnathemaRE::selectMedium(const IONetworkMedium *medium) {
     }
     setSelectedMedium(medium);
     if (enabled) {
+        re_begin(&sc, 500);
         rgephy_service(&sc, MII_MEDIACHG);
         updateLink();
     }

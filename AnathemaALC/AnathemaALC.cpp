@@ -79,7 +79,10 @@
 #include "alc/if_alcreg.h"
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
+#include "../shared/net_card.h"
+#include "../shared/pci_back.h"
 #include "../shared/pci_quiet.h"
+#include "../shared/rx_watch.h"
 #include "../shared/tx_watch.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaALC: " fmt "\n", ##__VA_ARGS__)
@@ -219,6 +222,9 @@ struct alc_softc {
     int alc_int_tx_mod;
     int alc_buf_size;
     bool alc_running;       /* IFF_DRV_RUNNING */
+    struct AnaCard alc_card;
+    int alc_waitfails;      /* waits this call that ended without an answer */
+    bool alc_waitsaid;      /* one of them is in the log */
 
     /* alc_ring_data */
     struct tx_desc *alc_tx_ring;
@@ -255,14 +261,34 @@ static const uint32_t alc_dma_burst[] = { 128, 256, 512, 1024, 2048, 4096, 0, 0 
 #define CSR_WRITE_2(sc, reg, val)   (*(volatile uint16_t *)((sc)->alc_res + (reg)) = (uint16_t)(val))
 #define CSR_READ_2(sc, reg)         (*(volatile uint16_t *)((sc)->alc_res + (reg)))
 #define CSR_READ_4(sc, reg)         (*(volatile uint32_t *)((sc)->alc_res + (reg)))
-#define DELAY(us)                   IODelay(us)
+#define STEADY(sc, reg, v)          anaSteady((volatile uint32_t *)((sc)->alc_res + (reg)), v)   /* before a write back */
+#define DELAY(us)                   anaWait(&sc->alc_card, us)
+#define NEXT(i)                     (anaInTime(&sc->alc_card) ? (i) - 1 : 0)
 #define device_printf(sc, fmt, ...) LOG(fmt, ##__VA_ARGS__)
+/* a wait that ended without an answer: counted, and in the log once until the card has run well for a minute */
+#define wait_failed(sc, fmt, ...) do { \
+    (sc)->alc_waitfails++; \
+    if (anaInTime(&(sc)->alc_card) && !(sc)->alc_waitsaid) { (sc)->alc_waitsaid = true; LOG(fmt, ##__VA_ARGS__); } \
+} while (0)
+/* a healthy chip answers every wait; one that misses this many in one call stands still */
+#define ALC_DEAD_WAITS              3
+#define ALC_IDLE_INTRS              200     /* interrupts in a row that brought nothing */
 
 #define htole32(x) OSSwapHostToLittleInt32(x)
 #define le32toh(x) OSSwapLittleToHostInt32(x)
 #define htole64(x) OSSwapHostToLittleInt64(x)
 
 /* ------------------------------------------------------------------ */
+/* the start of every call that may wait: is it still there? Its revision (bits 31:16 of the master register) never changes. */
+static bool alc_begin(struct alc_softc *sc, uint32_t ms) {
+    sc->alc_waitfails = 0;
+    if (!anaBegin(&sc->alc_card, ms)) return false;
+    if (sc->alc_chip_rev && (CSR_READ_4(sc, ALC_MASTER_CFG) >> MASTER_CHIP_REV_SHIFT) != (uint32_t)sc->alc_chip_rev &&
+        (CSR_READ_4(sc, ALC_MASTER_CFG) >> MASTER_CHIP_REV_SHIFT) != (uint32_t)sc->alc_chip_rev)
+        sc->alc_card.gone = true;
+    return !sc->alc_card.gone;
+}
+
 /* PHY access: alc_mii_readreg_816x, alc_mii_writereg_816x, alc_miidbg_*, alc_miiext_* */
 
 static uint32_t alc_mii_readreg_816x(struct alc_softc *sc, int phy, int reg) {
@@ -274,14 +300,14 @@ static uint32_t alc_mii_readreg_816x(struct alc_softc *sc, int phy, int reg) {
     else
         clk = MDIO_CLK_25_4;
     CSR_WRITE_4(sc, ALC_MDIO, MDIO_OP_EXECUTE | MDIO_OP_READ | MDIO_SUP_PREAMBLE | clk | MDIO_REG_ADDR(reg));
-    for (i = ALC_PHY_TIMEOUT; i > 0; i--) {
+    for (i = ALC_PHY_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(5);
         v = CSR_READ_4(sc, ALC_MDIO);
         if ((v & MDIO_OP_BUSY) == 0)
             break;
     }
     if (i == 0) {
-        device_printf(sc, "phy read timeout : %d", reg);
+        wait_failed(sc, "phy read timeout : %d", reg);
         return (0);
     }
     return ((v & MDIO_DATA_MASK) >> MDIO_DATA_SHIFT);
@@ -297,14 +323,14 @@ static uint32_t alc_mii_writereg_816x(struct alc_softc *sc, int phy, int reg, in
         clk = MDIO_CLK_25_4;
     CSR_WRITE_4(sc, ALC_MDIO, MDIO_OP_EXECUTE | MDIO_OP_WRITE | ((val & MDIO_DATA_MASK) << MDIO_DATA_SHIFT) |
         MDIO_REG_ADDR(reg) | MDIO_SUP_PREAMBLE | clk);
-    for (i = ALC_PHY_TIMEOUT; i > 0; i--) {
+    for (i = ALC_PHY_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(5);
         v = CSR_READ_4(sc, ALC_MDIO);
         if ((v & MDIO_OP_BUSY) == 0)
             break;
     }
     if (i == 0)
-        device_printf(sc, "phy write timeout : %d", reg);
+        wait_failed(sc, "phy write timeout : %d", reg);
     return (0);
 }
 
@@ -339,14 +365,14 @@ static uint32_t alc_miiext_readreg(struct alc_softc *sc, int devaddr, int reg) {
     else
         clk = MDIO_CLK_25_4;
     CSR_WRITE_4(sc, ALC_MDIO, MDIO_OP_EXECUTE | MDIO_OP_READ | MDIO_SUP_PREAMBLE | clk | MDIO_MODE_EXT);
-    for (i = ALC_PHY_TIMEOUT; i > 0; i--) {
+    for (i = ALC_PHY_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(5);
         v = CSR_READ_4(sc, ALC_MDIO);
         if ((v & MDIO_OP_BUSY) == 0)
             break;
     }
     if (i == 0) {
-        device_printf(sc, "phy ext read timeout : %d, %d", devaddr, reg);
+        wait_failed(sc, "phy ext read timeout : %d, %d", devaddr, reg);
         return (0);
     }
     return ((v & MDIO_DATA_MASK) >> MDIO_DATA_SHIFT);
@@ -363,14 +389,14 @@ static uint32_t alc_miiext_writereg(struct alc_softc *sc, int devaddr, int reg, 
         clk = MDIO_CLK_25_4;
     CSR_WRITE_4(sc, ALC_MDIO, MDIO_OP_EXECUTE | MDIO_OP_WRITE | ((val & MDIO_DATA_MASK) << MDIO_DATA_SHIFT) |
         MDIO_SUP_PREAMBLE | clk | MDIO_MODE_EXT);
-    for (i = ALC_PHY_TIMEOUT; i > 0; i--) {
+    for (i = ALC_PHY_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(5);
         v = CSR_READ_4(sc, ALC_MDIO);
         if ((v & MDIO_OP_BUSY) == 0)
             break;
     }
     if (i == 0)
-        device_printf(sc, "phy ext write timeout : %d, %d", devaddr, reg);
+        wait_failed(sc, "phy ext write timeout : %d, %d", devaddr, reg);
     return (0);
 }
 
@@ -430,7 +456,7 @@ static void atphy_reset(struct alc_softc *sc) {
     /* Workaround F1 bug to reset phy. */
     atphy_setmedia(sc);
 
-    for (i = 0; i < 1000; i++) {
+    for (i = 1000; i > 0; i = NEXT(i)) {
         DELAY(1);
         if ((PHY_READ(sc, MII_BMCR) & BMCR_RESET) == 0)
             break;
@@ -523,15 +549,15 @@ static void alc_get_macaddr_816x(struct alc_softc *sc) {
 
     reloaded = 0;
     /* Try to reload station address via TWSI. */
-    for (i = 100; i > 0; i--) {
+    for (i = 100; i > 0; i = NEXT(i)) {
         reg = CSR_READ_4(sc, ALC_SLD);
         if ((reg & (SLD_PROGRESS | SLD_START)) == 0)
             break;
         DELAY(1000);
     }
-    if (i != 0) {
+    if (i != 0 && STEADY(sc, ALC_SLD, &reg)) {
         CSR_WRITE_4(sc, ALC_SLD, reg | SLD_START);
-        for (i = 100; i > 0; i--) {
+        for (i = 100; i > 0; i = NEXT(i)) {
             DELAY(1000);
             reg = CSR_READ_4(sc, ALC_SLD);
             if ((reg & SLD_START) == 0)
@@ -540,29 +566,29 @@ static void alc_get_macaddr_816x(struct alc_softc *sc) {
         if (i != 0)
             reloaded++;
         else
-            device_printf(sc, "reloading station address via TWSI timed out!");
+            wait_failed(sc, "reloading station address via TWSI timed out!");
     }
 
     /* Try to reload station address from EEPROM or FLASH. */
     if (reloaded == 0) {
         reg = CSR_READ_4(sc, ALC_EEPROM_LD);
         if ((reg & (EEPROM_LD_EEPROM_EXIST | EEPROM_LD_FLASH_EXIST)) != 0) {
-            for (i = 100; i > 0; i--) {
+            for (i = 100; i > 0; i = NEXT(i)) {
                 reg = CSR_READ_4(sc, ALC_EEPROM_LD);
                 if ((reg & (EEPROM_LD_PROGRESS | EEPROM_LD_START)) == 0)
                     break;
                 DELAY(1000);
             }
-            if (i != 0) {
+            if (i != 0 && STEADY(sc, ALC_EEPROM_LD, &reg)) {
                 CSR_WRITE_4(sc, ALC_EEPROM_LD, reg | EEPROM_LD_START);
-                for (i = 100; i > 0; i--) {
+                for (i = 100; i > 0; i = NEXT(i)) {
                     DELAY(1000);
                     reg = CSR_READ_4(sc, ALC_EEPROM_LD);
                     if ((reg & EEPROM_LD_START) == 0)
                         break;
                 }
             } else
-                device_printf(sc, "reloading EEPROM/FLASH timed out!");
+                wait_failed(sc, "reloading EEPROM/FLASH timed out!");
         }
     }
 
@@ -676,8 +702,9 @@ static void alc_init_pcie(struct alc_softc *sc) {
     val = CSR_READ_4(sc, ALC_PDLL_TRNS1);
     val &= ~PDLL_TRNS1_D3PLLOFF_ENB;
     CSR_WRITE_4(sc, ALC_PDLL_TRNS1, val);
-    val = CSR_READ_4(sc, ALC_MASTER_CFG);
-    if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
+    if (!STEADY(sc, ALC_MASTER_CFG, &val))   /* it also has MASTER_OTP_SEL */
+        ;
+    else if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
         if ((val & MASTER_WAKEN_25M) == 0 || (val & MASTER_CLK_SEL_DIS) == 0) {
             val |= MASTER_WAKEN_25M | MASTER_CLK_SEL_DIS;
             CSR_WRITE_4(sc, ALC_MASTER_CFG, val);
@@ -769,38 +796,38 @@ static void alc_reset(struct alc_softc *sc) {
             CSR_WRITE_4(sc, ALC_PM_CFG, pmcfg);
         }
     }
-    reg = CSR_READ_4(sc, ALC_MASTER_CFG);
+    if (!STEADY(sc, ALC_MASTER_CFG, &reg))
+        reg = 0;
     reg |= MASTER_OOB_DIS_OFF | MASTER_RESET;
     CSR_WRITE_4(sc, ALC_MASTER_CFG, reg);
 
-    for (i = ALC_RESET_TIMEOUT; i > 0; i--) {
+    for (i = ALC_RESET_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(10);
         if (CSR_READ_4(sc, ALC_MBOX_RD0_PROD_IDX) == 0)
             break;
     }
     if (i == 0)
-        device_printf(sc, "MAC reset timeout!");
-    for (i = ALC_RESET_TIMEOUT; i > 0; i--) {
+        wait_failed(sc, "MAC reset timeout!");
+    for (i = ALC_RESET_TIMEOUT; i > 0; i = NEXT(i)) {
         DELAY(10);
         if ((CSR_READ_4(sc, ALC_MASTER_CFG) & MASTER_RESET) == 0)
             break;
     }
     if (i == 0)
-        device_printf(sc, "master reset timeout!");
+        wait_failed(sc, "master reset timeout!");
 
-    for (i = ALC_RESET_TIMEOUT; i > 0; i--) {
+    for (i = ALC_RESET_TIMEOUT; i > 0; i = NEXT(i)) {
         reg = CSR_READ_4(sc, ALC_IDLE_STATUS);
         if ((reg & (IDLE_STATUS_RXMAC | IDLE_STATUS_TXMAC | IDLE_STATUS_RXQ | IDLE_STATUS_TXQ)) == 0)
             break;
         DELAY(10);
     }
     if (i == 0)
-        device_printf(sc, "reset timeout(0x%08x)!", reg);
+        wait_failed(sc, "reset timeout(0x%08x)!", reg);
 
     if (AR816X_REV(sc->alc_rev) <= AR816X_REV_A1 && (sc->alc_rev & 0x01) != 0) {
-        reg = CSR_READ_4(sc, ALC_MASTER_CFG);
-        reg |= MASTER_CLK_SEL_DIS;
-        CSR_WRITE_4(sc, ALC_MASTER_CFG, reg);
+        if (STEADY(sc, ALC_MASTER_CFG, &reg))
+            CSR_WRITE_4(sc, ALC_MASTER_CFG, reg | MASTER_CLK_SEL_DIS);
         /* Restore L0s/L1s config. */
         if ((pmcfg & (PM_CFG_ASPM_L0S_ENB | PM_CFG_ASPM_L1_ENB)) != 0)
             CSR_WRITE_4(sc, ALC_PM_CFG, pmcfg);
@@ -838,14 +865,14 @@ static void alc_stop_queue(struct alc_softc *sc) {
         CSR_WRITE_4(sc, ALC_TXQ_CFG, reg);
     }
     DELAY(40);
-    for (i = ALC_TIMEOUT; i > 0; i--) {
+    for (i = ALC_TIMEOUT; i > 0; i = NEXT(i)) {
         reg = CSR_READ_4(sc, ALC_IDLE_STATUS);
         if ((reg & (IDLE_STATUS_RXQ | IDLE_STATUS_TXQ)) == 0)
             break;
         DELAY(10);
     }
     if (i == 0)
-        device_printf(sc, "could not disable RxQ/TxQ (0x%08x)!", reg);
+        wait_failed(sc, "could not disable RxQ/TxQ (0x%08x)!", reg);
 }
 
 static void alc_start_queue(struct alc_softc *sc) {
@@ -872,14 +899,14 @@ static void alc_stop_mac(struct alc_softc *sc) {
         reg &= ~(MAC_CFG_TX_ENB | MAC_CFG_RX_ENB);
         CSR_WRITE_4(sc, ALC_MAC_CFG, reg);
     }
-    for (i = ALC_TIMEOUT; i > 0; i--) {
+    for (i = ALC_TIMEOUT; i > 0; i = NEXT(i)) {
         reg = CSR_READ_4(sc, ALC_IDLE_STATUS);
         if ((reg & (IDLE_STATUS_RXMAC | IDLE_STATUS_TXMAC)) == 0)
             break;
         DELAY(10);
     }
     if (i == 0)
-        device_printf(sc, "could not disable Rx/Tx MAC(0x%08x)!", reg);
+        wait_failed(sc, "could not disable Rx/Tx MAC(0x%08x)!", reg);
 }
 
 static void alc_mac_config(struct alc_softc *sc) {
@@ -1085,6 +1112,11 @@ private:
     bool promisc, allMulti, asleep;
     AnaTxWatch txWatch;   /* in place of alc_watchdog_timer */
     bool linkReported;
+    bool enabled, lost, cold;     /* lost: said in the log; cold: the chip lost its power since it was set up */
+    int idleIntrs;
+    AnaPCIBack back;
+    AnaRxWatch rxWatch;
+    int dryAt;                  /* second(): where we waited while the card had no buffer left, or -1 */
     const char *intrName;
 
     bool allocDma(DmaBlock &b, size_t bytes);
@@ -1094,18 +1126,23 @@ private:
     void alc_init_tx_ring();
     void alc_init_rx_ring();
     void alc_init_rr_ring();
-    void alc_init_locked();
+    bool alc_init_locked();
+    void fault(const char *why);
+    void recover();
+    void second();
+    void txDone() { if (queue && sc->alc_tx_cnt + 1 < ALC_TX_RING_CNT - 3) queue->service(IOBasicOutputQueue::kServiceAsync); }
     void alc_stop();
     void alc_mediachange();
     void alc_mii_tick();
-    void alc_txeof();
-    int alc_rxintr(int count);
+    int alc_txeof();
+    int alc_rxintr(int count, int *served);
     void alc_rxeof(struct rx_rdesc *rrd, uint32_t *queued, uint32_t *bytes, uint32_t *errs);
     void alc_watchdog();
     void alc_update_stats();
     void reportLink();
     void writeStationAddress();
-    void writeFilter() { alc_rxfilter(sc, promisc, allMulti, mchash); }
+    bool takesWrites();
+    void writeFilter() { if (sc->alc_running) alc_rxfilter(sc, promisc, allMulti, mchash); }
 
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
@@ -1174,14 +1211,31 @@ void AnathemaALC::writeStationAddress() {
     CSR_WRITE_4(sc, ALC_PAR1, eaddr[0] << 8 | eaddr[1]);
 }
 
+/* Does a write reach the chip? One that stands still answers reads, with what it held before: often our own address already,
+ * so something else first. */
+bool AnathemaALC::takesWrites() {
+    uint32_t want = CSR_READ_4(sc, ALC_PAR0) ^ 0xffffffff;
+    CSR_WRITE_4(sc, ALC_PAR0, want);
+    bool takes = CSR_READ_4(sc, ALC_PAR0) == want;
+    writeStationAddress();
+    const uint8_t *a = macAddr.bytes;
+    return takes && CSR_READ_4(sc, ALC_PAR0) == ((uint32_t)a[2] << 24 | (uint32_t)a[3] << 16 | (uint32_t)a[4] << 8 | a[5]);
+}
+
 /* alc_init_locked, the AR816x paths */
-void AnathemaALC::alc_init_locked() {
+bool AnathemaALC::alc_init_locked() {
     uint64_t paddr;
     uint32_t reg;
 
-    if (sc->alc_running) return;
+    if (sc->alc_running) return true;
+    if (!alc_begin(sc, 1000)) { anaPCIQuiet(pci); return false; }
     /* Cancel any pending I/O. */
     alc_stop();
+    if (cold) {     /* all that start() set up besides */
+        alc_init_pcie(sc);
+        alc_phy_reset_816x(sc);
+        alc_config_msi(sc);
+    }
     /* Reset the chip to a known state. */
     alc_reset(sc);
 
@@ -1200,6 +1254,12 @@ void AnathemaALC::alc_init_locked() {
 
     /* Reprogram the station address. */
     writeStationAddress();
+    /* what we write does not arrive, or it never finished what it was asked: it must not get at our memory */
+    if (sc->alc_waitfails >= ALC_DEAD_WAITS || !anaInTime(&sc->alc_card) || !takesWrites()) {
+        anaPCIQuiet(pci);
+        return false;
+    }
+    cold = false;
     /*
      * Clear WOL status and disable all WOL feature as WOL
      * would interfere Rx operation under normal environments.
@@ -1255,7 +1315,10 @@ void AnathemaALC::alc_init_locked() {
      * We don't want to automatic interrupt clear as task queue
      * for the interrupt should know interrupt status.
      */
-    reg = CSR_READ_4(sc, ALC_MASTER_CFG);
+    if (!STEADY(sc, ALC_MASTER_CFG, &reg)) {
+        wait_failed(sc, "master control register reads differently every time");
+        return false;
+    }
     reg &= ~(MASTER_IM_RX_TIMER_ENB | MASTER_IM_TX_TIMER_ENB);
     reg |= MASTER_SA_TIMER_ENB;
     if (ALC_USECS(sc->alc_int_rx_mod) != 0)
@@ -1380,7 +1443,7 @@ void AnathemaALC::alc_init_locked() {
     CSR_WRITE_4(sc, ALC_MAC_CFG, reg);
 
     /* Set up the receive filter. */
-    writeFilter();
+    alc_rxfilter(sc, promisc, allMulti, mchash);
     alc_rxvlan(sc);
 
     /* Acknowledge all pending interrupts and clear it. */
@@ -1389,10 +1452,59 @@ void AnathemaALC::alc_init_locked() {
     CSR_WRITE_4(sc, ALC_INTR_STATUS, 0);
 
     sc->alc_running = true;
+    idleIntrs = 0;
+    rxWatch = AnaRxWatch();
+    dryAt = -1;
 
     sc->alc_flags &= ~ALC_FLAG_LINK;
     /* Switch to the current media. */
     alc_mediachange();
+    if (sc->alc_waitfails < ALC_DEAD_WAITS && anaInTime(&sc->alc_card)) return true;
+    alc_stop();
+    return false;
+}
+
+/* The running chip stands still or wrote nonsense: set it up again, at once the first time. If that did not help for a
+ * minute it stays off, and recover() tries again after pauses of a few seconds. */
+void AnathemaALC::fault(const char *why) {
+    if (!sc->alc_card.pause) LOG("%s: chip reset", why);
+    bool now = anaTrouble(&sc->alc_card);
+    alc_begin(sc, 200);
+    alc_stop();
+    if (now) alc_init_locked();     /* if it fails, recover() tries again */
+    if (!sc->alc_running) reportLink();
+    txDone();
+}
+
+/* once a second while the interface is up: is the card still there, and if it is off, does it come back? */
+void AnathemaALC::recover() {
+    bool takes = true;
+
+    if (sc->alc_running) {
+        if (alc_begin(sc, 200)) {
+            anaFine(&sc->alc_card);
+            if (!sc->alc_card.pause) {
+                sc->alc_waitsaid = false;
+                if (lost) LOG("the card works again");
+                lost = false;
+            }
+            return;
+        }
+        cold = true;                /* it may have been without power */
+        alc_stop();
+        reportLink();
+    } else if (!anaAgain(&sc->alc_card)) {
+        return;
+    } else if (!(takes = takesWrites())) {      /* asked with four accesses, so it may be asked every few seconds */
+    } else if (alc_init_locked()) {
+        txDone();
+        return;
+    }
+    if (takes) anaFailed(&sc->alc_card);
+    else anaTrouble(&sc->alc_card);
+    if (!lost) LOG("the card %s, trying again now and then", anaAnswers(&sc->alc_card) ? "cannot be set up" : "no longer answers");
+    lost = true;
+    txDone();
 }
 
 /* alc_stop */
@@ -1500,19 +1612,24 @@ void AnathemaALC::reportLink() {
 /* ---- data path */
 
 /* alc_txeof, with the consumer index from the mailbox (ALC_FLAG_CMB_BUG) */
-void AnathemaALC::alc_txeof() {
+int AnathemaALC::alc_txeof() {
     uint32_t cons, prod;
+    int done = 0;
 
     if (sc->alc_tx_cnt == 0)
-        return;
+        return 0;
     prod = CSR_READ_2(sc, ALC_MBOX_TD_PRI0_CONS_IDX);
+    if (prod >= ALC_TX_RING_CNT)    /* no place of the ring: not an answer */
+        return 0;
     cons = sc->alc_tx_cons;
     for (; cons != prod; ALC_DESC_INC(cons, ALC_TX_RING_CNT)) {
         if (sc->alc_tx_cnt <= 0)
             break;
         sc->alc_tx_cnt--;
+        done++;
     }
     sc->alc_tx_cons = cons;
+    return done;
 }
 
 /* alc_encap and alc_start_tx for one frame, copied into the slot's buffer: one descriptor, EOP set */
@@ -1626,10 +1743,11 @@ void AnathemaALC::alc_rxeof(struct rx_rdesc *rrd, uint32_t *queued, uint32_t *by
 }
 
 /* alc_rxintr */
-int AnathemaALC::alc_rxintr(int count) {
+int AnathemaALC::alc_rxintr(int count, int *served) {
     struct rx_rdesc *rrd;
-    uint32_t nsegs, status, queued = 0, bytes = 0, errs = 0;
+    uint32_t nsegs, status, len, queued = 0, bytes = 0, errs = 0;
     int rr_cons, prog;
+    bool eio = false;
 
     rr_cons = sc->alc_rr_cons;
     for (prog = 0; sc->alc_running;) {
@@ -1641,10 +1759,11 @@ int AnathemaALC::alc_rxintr(int count) {
             break;
         __sync_synchronize();
         nsegs = RRD_RD_CNT(le32toh(rrd->rdinfo));
-        if (nsegs == 0) {
-            /* This should not happen! */
-            device_printf(sc, "unexpected segment count -- resetting");
-            return (EIO);
+        len = RRD_BYTES(status);
+        /* This should not happen! Counted on, the producer index would no longer be the card's. */
+        if (nsegs == 0 || ((status & (RRD_ERR_SUM | RRD_ERR_LENGTH)) == 0 && nsegs != (len + sc->alc_buf_size - 1) / sc->alc_buf_size)) {
+            eio = true;
+            break;
         }
         alc_rxeof(rrd, &queued, &bytes, &errs);
         /* Clear Rx return status. */
@@ -1667,24 +1786,22 @@ int AnathemaALC::alc_rxintr(int count) {
     /* IONetworkingFamily on 27 leaves the BSD input counters at 0, so count received frames there ourselves */
     if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 
-    return (count > 0 ? 0 : EAGAIN);
+    *served += prog;
+    return (eio ? EIO : count > 0 ? 0 : EAGAIN);
 }
 
 /* alc_watchdog, counted from the last frame sent: a timer set anew by every frame queued never ends */
 void AnathemaALC::alc_watchdog() {
     if (!txWatch.stalled(sc->alc_tx_cnt > 0, sc->alc_tx_cons, (sc->alc_flags & ALC_FLAG_LINK) == 0))
         return;
-    LOG("watchdog timeout -- resetting");
     if (stats) stats->outputErrors++;
-    sc->alc_running = false;
-    alc_init_locked();
-    if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+    fault("watchdog timeout");
 }
 
 /* alc_stats_update, folded into IONetworkStats (output packets are counted in outputPacket, input in alc_rxintr) */
 void AnathemaALC::alc_update_stats() {
     struct smb sb;
-    if (!sc->alc_res) return;
+    if (!sc->alc_res || sc->alc_card.gone) return;
     alc_stats_update(sc, &sb);
     if (!stats) return;
     stats->collisions += sb.tx_single_colls + sb.tx_multi_colls * 2 + sb.tx_late_colls +
@@ -1705,9 +1822,11 @@ bool AnathemaALC::interruptFilter(IOFilterInterruptEventSource *) {
 }
 
 /* alc_int_task */
-void AnathemaALC::interrupt(IOInterruptEventSource *, int) {
+void AnathemaALC::interrupt(IOInterruptEventSource *src, int) {
     uint32_t status;
-    int more = 0;
+    int more = 0, served = 0;
+
+    if (!sc->alc_running || !alc_begin(sc, 200)) return;    /* gone: the next tick sees it too */
 
     for (int pass = 0; pass < 8; pass++) {
         status = CSR_READ_4(sc, ALC_INTR_STATUS);
@@ -1724,34 +1843,33 @@ void AnathemaALC::interrupt(IOInterruptEventSource *, int) {
         more = 0;
         if (sc->alc_running) {
             if ((status & INTR_RX_PKT) != 0) {
-                more = alc_rxintr(sc->alc_process_limit);
+                more = alc_rxintr(sc->alc_process_limit, &served);
                 if (more == EAGAIN)
                     sc->alc_morework = 1;
                 else if (more == EIO) {
-                    sc->alc_running = false;
-                    alc_init_locked();
+                    fault("a received frame with an impossible number of pieces");
                     return;
                 }
             }
             if ((status & (INTR_DMA_RD_TO_RST | INTR_DMA_WR_TO_RST | INTR_TXQ_TO_RST)) != 0) {
-                if ((status & INTR_DMA_RD_TO_RST) != 0)
-                    device_printf(sc, "DMA read error! -- resetting");
-                if ((status & INTR_DMA_WR_TO_RST) != 0)
-                    device_printf(sc, "DMA write error! -- resetting");
-                if ((status & INTR_TXQ_TO_RST) != 0)
-                    device_printf(sc, "TxQ reset! -- resetting");
-                sc->alc_running = false;
-                alc_init_locked();
+                fault((status & INTR_DMA_RD_TO_RST) != 0 ? "DMA read error" :
+                    (status & INTR_DMA_WR_TO_RST) != 0 ? "DMA write error" : "transmit queue error");
                 return;
             }
-            alc_txeof();
-            if (queue && sc->alc_tx_cnt + 1 < ALC_TX_RING_CNT - 3)
-                queue->service(IOBasicOutputQueue::kServiceAsync);
+            served += alc_txeof();
+            txDone();
         }
         if (more != EAGAIN && (CSR_READ_4(sc, ALC_INTR_STATUS) & ALC_INTRS) == 0)
             break;
     }
 
+    /* A cause that never goes away calls us again at once, for ever, and a processor has nothing else to do. */
+    if (served) idleIntrs = 0;
+    else if (src && ++idleIntrs >= ALC_IDLE_INTRS) {
+        idleIntrs = 0;
+        fault("interrupts without end");
+        return;
+    }
     if (sc->alc_running) {
         /* Re-enable interrupts; causes still pending (not acknowledged above) raise a new one. */
         CSR_WRITE_4(sc, ALC_INTR_STATUS, 0);
@@ -1760,8 +1878,20 @@ void AnathemaALC::interrupt(IOInterruptEventSource *, int) {
 
 /* alc_tick */
 void AnathemaALC::tick(IOTimerEventSource *src) {
+    if (!enabled) return;
+    second();
+    src->setTimeoutMS(1000);
+}
+
+void AnathemaALC::second() {
+    if (anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, sc->alc_running)) {
+        LOG("the card lost its power, its settings are back");
+        cold = true;
+    }
+    recover();
     if (!sc->alc_running) return;
     alc_mii_tick();
+    if (sc->alc_waitfails >= ALC_DEAD_WAITS) { fault("the PHY does not answer"); return; }
     alc_update_stats();
     /*
      * alc(4) does not rely on Tx completion interrupts to reclaim
@@ -1771,10 +1901,25 @@ void AnathemaALC::tick(IOTimerEventSource *src) {
      * handler. This limits the maximum reclamation delay to a hz.
      */
     interrupt(NULL, 0);   /* anything a lost MSI left behind: without it, one lost and nothing is received any more */
+    if (!sc->alc_running) return;
     alc_txeof();
     alc_watchdog();
-    if (queue && sc->alc_tx_cnt + 1 < ALC_TX_RING_CNT - 3) queue->service(IOBasicOutputQueue::kServiceAsync);
-    src->setTimeoutMS(1000);
+    if (!sc->alc_running) return;
+    if (int look = anaRxLook(&rxWatch, (uint32_t)sc->alc_rr_cons, ALC_RR_RING_CNT,
+            [this](uint32_t i) { return !(le32toh(((volatile struct rx_rdesc *)sc->alc_rr_ring)[i].status) & RRD_VALID); })) {
+        if (look == kRxServe) { sc->alc_morework = 1; interrupt(NULL, 0); }
+        else fault("receiving stands still");
+        if (!sc->alc_running) return;
+    }
+    /* All reports lost: our ring looks idle for ever, but the card has taken every buffer it was given and waits for more.
+     * Only "every": a chip may count buffers it has merely fetched ahead. */
+    int at = CSR_READ_2(sc, ALC_MBOX_RD01_CONS_IDX) == sc->alc_rx_cons ? sc->alc_rr_cons : -1;
+    __sync_synchronize();
+    if (at >= 0 && (le32toh(((volatile struct rx_rdesc *)sc->alc_rr_ring)[at].status) & RRD_VALID) != 0) at = -1;
+    bool dry = at >= 0 && at == dryAt;
+    dryAt = dry ? -1 : at;
+    if (dry) { fault("receive reports got lost"); return; }
+    txDone();
 }
 
 /* ---- IOKit glue */
@@ -1857,6 +2002,8 @@ bool AnathemaALC::start(IOService *provider) {
     if (!map) { LOG("cannot map BAR0"); goto fail; }
     sc->alc_res = (volatile uint8_t *)map->getVirtualAddress();
     sc->alc_rev = pci->configRead8(kIOPCIConfigRevisionID);
+    sc->alc_card.alive = (volatile uint32_t *)(sc->alc_res + ALC_MASTER_CFG);
+    if (!alc_begin(sc, 2000)) { LOG("the card does not answer"); goto fail; }
 
     /* Set PHY address. */
     sc->alc_phyaddr = ALC_PHY_ADDR;
@@ -1924,6 +2071,7 @@ bool AnathemaALC::start(IOService *provider) {
     /* Reset the ethernet controller. */
     alc_stop_mac(sc);
     alc_reset(sc);
+    if (sc->alc_waitfails >= ALC_DEAD_WAITS || !anaInTime(&sc->alc_card)) { LOG("the card cannot be set up"); goto fail; }
 
     sc->alc_int_rx_mod = ALC_IM_RX_TIMER_DEFAULT;
     sc->alc_int_tx_mod = ALC_IM_TX_TIMER_DEFAULT;
@@ -1997,6 +2145,7 @@ bool AnathemaALC::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -2018,9 +2167,11 @@ void AnathemaALC::stop(IOService *provider) {
         netif->release();
         netif = NULL;
     }
-    if (sc && sc->alc_res && sc->alc_running) alc_stop();
+    enabled = false;
+    if (sc && sc->alc_card.alive) alc_begin(sc, 200);
+    if (sc && sc->alc_card.alive && sc->alc_running) alc_stop();
     /* alc_setwol_816x without wake-on-LAN: the PHY is powered down when the driver goes away */
-    if (sc && sc->alc_res) alc_phy_down(sc);
+    if (sc && sc->alc_card.alive && !sc->alc_card.gone) alc_phy_down(sc);
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
@@ -2052,8 +2203,15 @@ bool AnathemaALC::configureInterface(IONetworkInterface *interface) {
 
 /* alc_init */
 IOReturn AnathemaALC::enable(IONetworkInterface *) {
-    if (sc->alc_running) return kIOReturnSuccess;
-    alc_init_locked();
+    if (enabled) return kIOReturnSuccess;
+    enabled = true;
+    lost = false;
+    sc->alc_card.pause = sc->alc_card.next = 0;
+    if (!alc_init_locked()) {       /* the interface is up all the same, and recover() keeps trying */
+        anaFailed(&sc->alc_card);
+        LOG("the card %s, trying again now and then", anaAnswers(&sc->alc_card) ? "cannot be set up" : "no longer answers");
+        lost = true;
+    }
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -2061,11 +2219,13 @@ IOReturn AnathemaALC::enable(IONetworkInterface *) {
 }
 
 IOReturn AnathemaALC::disable(IONetworkInterface *) {
-    if (!sc->alc_running) return kIOReturnSuccess;
+    if (!enabled) return kIOReturnSuccess;
+    enabled = false;
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
+    alc_begin(sc, 200);
     alc_stop();
     linkReported = false;
     setLinkStatus(kIONetworkLinkValid);
@@ -2087,12 +2247,13 @@ IOReturn AnathemaALC::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaALC::setPowerState(unsigned long state, IOService *) {
     if (state && pci && asleep) {
         pci->setMemoryEnable(true);
-        if (sc && sc->alc_res) alc_phy_reset_816x(sc);   /* alc_resume */
+        cold = true;                 /* alc_resume: the PHY is reset by the next enable() */
         LOG("awake");
     } else if (!state && !asleep) {
-        LOG("going to sleep%s", sc && sc->alc_running ? " with the interface still enabled" : "");
+        LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
     asleep = state == 0;
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     return IOPMAckImplied;
 }
 
@@ -2103,7 +2264,7 @@ IOReturn AnathemaALC::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaALC::setHardwareAddress(const IOEthernetAddress *addr) {
     macAddr = *addr;
-    writeStationAddress();
+    if (sc->alc_running) writeStationAddress();
     return kIOReturnSuccess;
 }
 
@@ -2150,7 +2311,7 @@ IOReturn AnathemaALC::selectMedium(const IONetworkMedium *medium) {
         sc->mii_fdx_fixed = medium == medium100f || medium == medium10f;
     }
     setSelectedMedium(medium);
-    if (sc->alc_running) alc_mediachange();
+    if (sc->alc_running && alc_begin(sc, 300)) alc_mediachange();
     return kIOReturnSuccess;
 }
 

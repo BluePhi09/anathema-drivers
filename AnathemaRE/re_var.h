@@ -147,6 +147,15 @@ enum re_media { RE_MEDIA_AUTO, RE_MEDIA_10, RE_MEDIA_100, RE_MEDIA_1000, RE_MEDI
 #define RE_TXCSUM_TCP		0x02
 #define RE_TXCSUM_UDP		0x04
 
+#include "../shared/net_card.h"
+
+/* A PHY that never answers costs half a millisecond an access and is asked thousands of times: after this many
+ * it is not asked again until the next setup (re_recover starts one). */
+#define RE_DEAD_WAITS	4
+/* interrupts in a row that brought nothing: more than this is a stuck status bit, off until the next tick. In a row: with
+ * moderation by the chip's timer every second one is empty on a healthy link */
+#define RE_IDLE_INTRS	200
+
 struct rl_softc {
 	const char		*sc_name;	/* "AnathemaRE" in log lines */
 	volatile uint8_t	*rl_regs;	/* mapped register BAR */
@@ -176,6 +185,11 @@ struct rl_softc {
 	int			sc_running;	/* IFF_RUNNING */
 	int			sc_promisc;	/* IFF_PROMISC */
 	int			sc_allmulti;	/* IFF_ALLMULTI */
+	int			sc_waitfails;	/* PHY accesses that never ended, since a tick without one */
+	int			sc_waitseen;	/* as many as at the last tick */
+	int			sc_goneSaid;	/* the log has the line about it */
+	uint32_t		sc_idleintrs;	/* interrupts without work, in a row */
+	struct AnaCard		sc_card;	/* how long a call may still wait, and when to set a stopped chip up again */
 	int			sc_timer;	/* if_timer, the TX watchdog */
 	uint32_t		sc_resets;	/* chip resets because something went wrong */
 	uint32_t		sc_mcast_cnt;
@@ -239,10 +253,22 @@ struct rl_softc {
 /* seconds a queued frame may stand still before the chip is reset */
 #define RE_TX_TIMEOUT	5
 
+/* at the start of every call that waits: the card may keep it this many milliseconds; 0: the card no longer answers */
+int	re_gone(struct rl_softc *);
+static inline int re_begin(struct rl_softc *sc, uint32_t ms)
+{
+	sc->sc_card.alive = (volatile uint32_t *)(sc->rl_regs + RL_TXCFG);
+	return (anaBegin(&sc->sc_card, ms) && !re_gone(sc));
+}
+#define DELAY(us)	anaWait(&sc->sc_card, (us))
+
 /* re.cpp */
 int	re_attach(struct rl_softc *);
 void	re_reset(struct rl_softc *);
 int	re_init(struct rl_softc *);
+int	re_gone(struct rl_softc *);
+void	re_fault(struct rl_softc *);
+int	re_recover(struct rl_softc *);
 void	re_stop(struct rl_softc *);
 void	re_iff(struct rl_softc *);
 int	re_intr(struct rl_softc *);

@@ -5,6 +5,7 @@
 #define ANATHEMA_BGE_VAR_H
 
 #include "bge_osdep.h"
+#include "../shared/net_card.h"
 #include "if_bgereg.h"
 #include "bge_mii.h"
 #include "brgphyreg.h"
@@ -85,6 +86,13 @@ enum bge_media { BGE_MEDIA_NONE = 0, BGE_MEDIA_10, BGE_MEDIA_100, BGE_MEDIA_1000
 #define BGE_STS_CLRBIT(sc, x)   ((sc)->bge_sts &= ~(x))
 
 #define BGE_TIMEOUT             100000
+/* every wait of the port, bounded by bge_begin(): over at once when the card is gone or the time is up */
+#define DELAY(us)               anaWait(&sc->sc_card, (us))
+#define delay(us)               anaWait(&sc->sc_card, (us))
+#define BGE_DEAD_WAITS          16
+#define BGE_WAITS(sc)           anaInTime(&(sc)->sc_card)
+/* what went wrong in a set-up, only the first time: a dead card is tried again and again */
+#define BGE_SAY(sc, fmt, ...)   do { if (!(sc)->sc_card.pause) printf("%s: " fmt "\n", (sc)->bge_dev.dv_xname, ##__VA_ARGS__); } while (0)
 #define BGE_TXCONS_UNSET        0xFFFF
 
 #define BGE_IS_JUMBO_CAPABLE(sc)    ((sc)->bge_flags & BGE_JUMBO_CAPABLE)
@@ -97,6 +105,9 @@ enum bge_media { BGE_MEDIA_NONE = 0, BGE_MEDIA_10, BGE_MEDIA_100, BGE_MEDIA_1000
 #define BGE_IS_57765_PLUS(sc)       ((sc)->bge_flags & BGE_57765_PLUS)
 
 struct bge_softc {
+    struct AnaCard sc_card;
+    int sc_waitfails;               /* PHY accesses in a row that did not end */
+    int sc_goneSaid;                /* the log has the line about it */
     struct { char dv_xname[16]; } bge_dev;
     bus_space_tag_t bge_btag;
     bus_space_handle_t bge_bhandle;
@@ -181,7 +192,10 @@ struct bge_softc {
 /* bge.cpp (port of if_bge.c) */
 const char *bge_chipname(struct bge_softc *sc);
 int bge_attach_chip(struct bge_softc *sc);
-void bge_init(struct bge_softc *sc);
+bool bge_begin(struct bge_softc *sc, uint32_t milliseconds);
+int bge_init(struct bge_softc *sc);
+int bge_recover(struct bge_softc *sc);
+void bge_fault(struct bge_softc *sc);
 void bge_stop(struct bge_softc *sc, int softonly);
 int bge_intr(struct bge_softc *sc);
 void bge_tick(struct bge_softc *sc);

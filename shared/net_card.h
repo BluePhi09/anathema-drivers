@@ -40,6 +40,17 @@ static inline bool anaBegin(struct AnaCard *c, uint32_t milliseconds)
 /* the card is there and the call did not run out of time */
 static inline bool anaInTime(const struct AnaCard *c) { return !c->gone && c->left; }
 
+/* A control register that is read, changed and written back: one odd read (a card on its way out, a bad slot) must not become
+ * bits that start something, such as access to the card's EEPROM or flash. So the value has to come twice in a row, and
+ * all ones is no value. false: write nothing. */
+static inline bool anaSteady(const volatile uint32_t *reg, uint32_t *value)
+{
+	uint32_t last = 0xffffffffu, v;
+	for (int i = 0; i < 20; i++, last = v)
+		if ((v = *reg) != 0xffffffffu && v == last) { *value = v; return true; }
+	return false;
+}
+
 /* A loop of register accesses with short waits lasts much longer than the waits it asks for: bge's 1.7 s for the firmware were
  * 90,000 rounds of 10 us with three configuration accesses each, about 8 s of macOS's wake-up in a VM. The time between two
  * waits counts, at most 20 ms of it: more is a processor that had other things to do. The pauses count as
@@ -91,6 +102,17 @@ static inline bool anaFailed(struct AnaCard *c)
 {
 	bool say = !c->pause;
 	c->pause = !c->pause ? 1 : c->pause < 16 ? c->pause * 2 : 16;
+	c->next = c->pause;
+	c->fine = c->strange = c->idle = c->rest = 0;
+	return say;
+}
+
+/* it ran and then stood still or wrote nonsense: a card that starts again each time must not stay off longer and longer for it,
+ * so the pause stops growing at 4 s. true: restart it at once and say so in the log */
+static inline bool anaTrouble(struct AnaCard *c)
+{
+	bool say = !c->pause;
+	c->pause = !c->pause ? 1 : c->pause < 4 ? c->pause * 2 : 4;
 	c->next = c->pause;
 	c->fine = c->strange = c->idle = c->rest = 0;
 	return say;

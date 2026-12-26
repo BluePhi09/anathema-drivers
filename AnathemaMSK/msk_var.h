@@ -137,6 +137,7 @@ typedef volatile uint8_t *bus_space_handle_t;
 #define lemtoh64(p)		letoh64(*(p))
 #define nitems(a)		(sizeof(a) / sizeof((a)[0]))
 
+#include "../shared/net_card.h"
 #include "if_skreg.h"
 #include "mii.h"
 #include "eephyreg.h"
@@ -262,6 +263,13 @@ struct sk_softc {
 	uint64_t		*sk_status_ring;
 	uint64_t		 sk_status_pa;
 	int			sk_status_idx;
+
+	/* every wait ends when the chip is gone or the call's time is up (shared/net_card.h) */
+	struct AnaCard		sk_card;
+	int			sk_waitfails;	/* PHY accesses in a row the MAC never finished */
+	bool			sk_waitsaid;	/* that is in the log */
+	bool			sk_opsaid;	/* so is a status report of a kind nobody asked for */
+	int			sk_wrong;	/* status reports that cannot be: which buffer is whose is not certain any more */
 };
 
 /* the PHY (mii_softc + mii_data of one eephy instance) */
@@ -328,16 +336,19 @@ struct sk_if_softc {
 
 /* msk.cpp */
 int	mskc_attach(struct sk_softc *);
-void	mskc_reset(struct sk_softc *);
-void	msk_attach(struct sk_softc *, struct sk_if_softc *);
+int	mskc_reset(struct sk_softc *);
+int	msk_takes_writes(struct sk_softc *);
+int	msk_reported(struct sk_softc *, int);
+int	msk_reports_lost(struct sk_softc *);
+int	msk_frame_waits(struct sk_if_softc *);
+int	msk_attach(struct sk_softc *, struct sk_if_softc *);
 void	msk_reset(struct sk_if_softc *);
 int	msk_intr_filter(struct sk_softc *);
 int	msk_intr(struct sk_softc *);
-void	msk_init(struct sk_if_softc *);
+int	msk_init(struct sk_if_softc *);
 void	msk_stop(struct sk_if_softc *, int);
 void	msk_iff(struct sk_if_softc *);
 void	msk_tick(struct sk_if_softc *);
-void	msk_watchdog(struct sk_if_softc *);
 void	msk_fill_rx_tick(struct sk_if_softc *);
 unsigned int msk_tx_free(struct sk_if_softc *);
 unsigned int msk_encap(struct sk_if_softc *, uint32_t, unsigned int, unsigned int *);
@@ -348,7 +359,9 @@ void	msk_miibus_statchg(struct sk_if_softc *);
 void	msk_mediachg(struct sk_if_softc *);
 
 /* eephy.cpp */
+#define MSK_DEAD_WAITS	8	/* this many PHY accesses in a row without an answer: the chip needs a reset */
 int	eephy_attach(struct sk_if_softc *);
+void	eephy_reset(struct sk_if_softc *);
 int	eephy_service(struct sk_if_softc *, int);
 
 #define PHY_READ(sc, reg)	msk_miibus_readreg((sc), (sc)->sk_mii.mii_phy, (reg))

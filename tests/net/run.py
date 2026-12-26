@@ -53,7 +53,7 @@ os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0")   # the fake media dicti
 def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
     drv, props, row = MODELS[model]; n = tmp / "n"; n.mkdir(exist_ok=True); ram = n / "ram"
     with open(ram, "wb") as f: f.truncate(256 << 20)
-    dev = f"{model.split('-')[0]},netdev=n0,addr=04.0,mac=52:54:00:12:34:56,romfile=" + ("," + props if props else "")
+    dev = f"{model.split('-')[0]},netdev=n0,addr=04.0,id=dut,mac=52:54:00:12:34:56,romfile=" + ("," + props if props else "")
     tap = model.endswith("-tap");
     netdev = "tap,id=n0,ifname=t0,script=no,downscript=no,vnet_hdr=on" if tap else f"dgram,id=n0,local.type=unix,local.path={n}/qemu,remote.type=unix,remote.path={n}/us"
     q = subprocess.Popen(["unshare", "-rn", "sh", "-c", 'ip tuntap add t0 mode tap vnet_hdr && echo 1 > /proc/sys/net/ipv6/conf/t0/disable_ipv6 && ip link set t0 mtu 9000 up && exec "$@"', "sh"] * tap + [qemu, "-L", "/usr/share/qemu", "-machine", "q35,accel=qtest,memory-backend=m", "-nodefaults", "-display", "none", "-m", "256",

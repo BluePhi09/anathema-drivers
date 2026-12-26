@@ -45,6 +45,7 @@
 
 /* rge_mac_type and the descriptor/register definitions */
 #include "if_rgereg.h"
+#include "../shared/net_card.h"
 
 /* Ring sizes and buffers: OpenBSD uses 1024-entry rings with an mbuf cluster per RX slot; here every slot owns a
  * fixed 2 KB DMA buffer that frames are copied through. 1024 receive slots hold 5 ms of full frames at 2.5 Gbit/s
@@ -143,6 +144,10 @@ struct rge_softc {
 	uint32_t		(*sc_cfg_read32)(void *ctx, int off);
 	void			(*sc_cfg_write32)(void *ctx, int off, uint32_t val);
 	void			*sc_cfg_ctx;
+	int			sc_waitfails;	/* accesses of this setup that never ended: see rge_dead */
+	int			sc_goneSaid;	/* the log has the line about it */
+	uint32_t		sc_idleintrs;	/* interrupts without work, in a row */
+	struct AnaCard		sc_card;	/* how long a call may still wait, and when to set a stopped chip up again */
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
 
@@ -174,6 +179,14 @@ static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
 }
 
 /* rge.cpp */
+int rge_begin(struct rge_softc *sc, uint32_t ms);
+/* A PHY, CSI or EPHY access that never ends takes 20 ms, and a setup makes thousands of them. After this many in one setup
+ * the chip counts as dead: the rest return at once and rge_init fails. */
+#define RGE_DEAD_WAITS	8
+static inline int rge_dead(const struct rge_softc *sc) { return sc->sc_waitfails >= RGE_DEAD_WAITS; }
+/* interrupts in a row that brought nothing: more than this is a stuck status bit, off until the next tick. In a row: with
+ * moderation by the chip's timer every second one is empty on a healthy link */
+#define RGE_IDLE_INTRS	200
 /* seconds a queued frame may stand still before the chip is reset */
 #define RGE_TX_TIMEOUT	5
 
@@ -182,10 +195,14 @@ int	rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t),
 int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);
 int	rge_attach(struct rge_softc *);
 int	rge_init(struct rge_softc *);
+int	rge_gone(struct rge_softc *);
+void	rge_fault(struct rge_softc *);
+int	rge_recover(struct rge_softc *);
 void	rge_stop(struct rge_softc *);
 void	rge_iff(struct rge_softc *);
 int	rge_intr(struct rge_softc *);
 int	rge_rxeof(struct rge_softc *);
+uint32_t rge_rx_word(struct rge_softc *, int i);
 int	rge_txeof(struct rge_softc *);
 int	rge_encap(struct rge_softc *, int idx, int len);
 void	rge_txstart(struct rge_softc *);

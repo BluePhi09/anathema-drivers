@@ -163,6 +163,95 @@ static void twice() {
 	for (int i = 0; i < 5; i++) { fresh(); check(startIt(), "start %d", i); if (!drv) return; upDown(true); check(works(), "start %d works", i); if (i & 1) upDown(false); stopIt("stop()", i == 2); }
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
+// ---- the card writes nonsense, writes twice or late, or its registers read 0 for a while: by QEMU itself (property x-fault of
+// ~/anthem-work/driver-faults/HARNESS.md; without it this can't run), so index and descriptor go wrong as they do in macOS.
+static void xfault(const std::string &spec) { qmpDo(("\"qom-set\",\"arguments\":{\"path\":\"/machine/peripheral/dut\",\"property\":\"x-fault\",\"value\":\"" + spec + "\"}").c_str()); }
+static unsigned heardIn(unsigned ms) { up.clear(); uint32_t a = serial; serial += ms / 100; for (uint32_t i = a; i < serial; i++) { inject(i); go(100); usleep(500); } return countGood(up, false, a, serial); }
+static void badDma() {
+	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it");
+	std::vector<std::string> all; const char *one = getenv("XFAULT");
+	if (one) all.push_back(one); else {
+		for (int s = 1; s <= 6; s++) for (const char *k : {"dma=random,p=5", "dma=flip,p=20", "dma=random,p=30,len=1-16", "dma=ones,p=5"}) all.push_back(std::string(k) + ",seed=" + std::to_string(s));
+		for (const char *k : {"dma=twice:20", "dma=late:200", "dma=drop,p=20,seed=1", "dma=zero,p=10,seed=2", "reads=zero", "reads=last", "irq=drop,p=50,seed=1"}) all.push_back(k); }
+	for (auto &f : all) {
+		uint64_t l = logged; unsigned r = resets; alarm(120); xfault(f);
+		for (int i = 0; i < 1000; i++) { inject(9000000 + i); if (i % 4 == 0 && waiting.size() < 500) queueFrame(9000000 + i); go(10); if (i % 8 == 0) usleep(200); }
+		xfault(""); unsigned during = resets - r; r = resets; drv->fq->flush(); drv->fq->stalled = false;
+		// a trickle, as a quiet network has it: ten frames a second. How long is it deaf?
+		unsigned s = 0; while (s < 30 && heardIn(1000) < 10) s++;
+		check(s <= 8, "%s: hears again after %u s (%u resets during, %u after)", f.c_str(), s, during, resets - r);
+		if (s == 30) { upDown(false); upDown(true); check(works(), "%s: down and up helps", f.c_str()); } else check(works(), "%s: works again", f.c_str());
+		quietLog(f.c_str(), l, 14); if (verbose) printf("note  %-32s deaf %2u s, resets %u + %u, %llu log lines\n", f.c_str(), s, during, resets - r, (unsigned long long)(logged - l));
+	}
+	worst.clear(); alarm(0);
+}
+// A status bit that never goes away: the chip asks again as soon as it is served. That may not keep a processor busy.
+static void stuckBit() {
+	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); alarm(120);
+	for (const char *f : {"reads=last", "irq=stuck"}) {
+		for (int i = 0; i < 20; i++) { inject(9100000 + i); queueFrame(9100000 + i); go(1); } go(200);
+		// the last status served says "sent" only; a frame that comes now is never acknowledged
+		queueFrame(9100020); for (int i = 0; i < 4; i++) { clockStep(100000); pump(); sources(true, false); } xfault(f);
+		unsigned a = isrs; for (int i = 0; i < 20000; i++) { if (i % 400 == 0) inject(9200000 + i); clockStep(20000); sources(true, false); }
+		check(isrs - a < 4000, "%s: %u interrupts served in 0.4 s", f, isrs - a);
+		xfault(""); go(3000); drv->fq->flush(); drv->fq->stalled = false; check(works(), "%s: works again", f);
+	}
+	worst.clear(); alarm(0);
+}
+// 20000 messages a second that announce nothing: the filter turns them away, the work loop is not woken for each. Real frames still come through.
+// RGE takes every message and asks the chip on the work loop, as rge(4) does; irq=storm passes in macOS.
+static void empties() {
+	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); alarm(120); go(3000);
+	if (!irqMsi) return check(true, "no message interrupts here");
+	unsigned w = woken, a = isrs; for (int i = 0; i < 20000; i++) { *(volatile uint32_t *)(ram + msiPage) = 1; clockStep(50000); sources(true, i % 20 == 0); }
+	check(isrs - a >= 20000 && (woken - w < 1000 || !strcmp(chip->name, "rge")), "%u empty interrupts in a second wake the work loop %u times", isrs - a, woken - w);
+	check(works(), "works again"); worst.clear(); alarm(0);
+}
+// Five minutes without a single frame, then five with a few that aren't for us or are damaged: a healthy link, nothing may be restarted.
+static void quietLink() {
+	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); fresh();
+	go(70000);	// what an earlier scenario still has to say
+	unsigned r = resets; uint64_t l = logged; go(300000); check(resets == r && logged == l, "five quiet minutes: %u resets, %llu log lines", resets - r, (unsigned long long)(logged - l));
+	for (int i = 0; i < 300; i++) { std::vector<uint8_t> f = frame(false, i); f[0] = 0x02; f[5] ^= 0x5a; toCard(f); go(1000); if (i % 16 == 0) usleep(300); }
+	check(resets == r, "five minutes of other people's frames: %u resets", resets - r); check(works(), "works after it"); alarm(0);
+}
+// ---- one read in fifty is nonsense, and the driver writes the word back: no bit of it may start something in the card's permanent
+// storage (EEPROM, flash, eFuse) or give its firmware an order nobody meant. Judged by what the chip really holds at that moment.
+static const struct { const char *chip; uint32_t off, bits; char kind; const char *what; } stored[] = {   // a: any write; c: bits changed; w: a start that isn't a read
+	{"bge", 0x6838, 0, 'w', "EEPROM write command"}, {"bge", 0x6840, 0, 'a', "EEPROM pins by hand"}, {"bge", 0x7000, 0, 'a', "NVRAM command"}, {"bge", 0x6808, 0x1f800, 'c', "general purpose pins (write protection)"},
+	{"alc", 0x12c0, 0, 'a', "EEPROM access"}, {"alc", 0x1400, 1u << 31, 'c', "OTP selected"}, {"alc", 0x204, ~1u, 'c', "EEPROM load control"}, {"alc", 0x218, ~0x800u, 'c', "address load control"},
+	{"aq", 0x200, ~0x8100u, 'c', "firmware mailbox command"}, {"aq", 0x36c, 0xffbe0000u, 'c', "firmware order (eFuse agent, MAC stop, loopback, ...)"},
+	{"msk", 0x160, 0, 'a', "I2C command"}, {"msk", 0x164, 0, 'a', "I2C data"}, {"msk", 0x16c, 0, 'a', "I2C pins"}, {"msk", 0x120, 0, 'a', "flash address"},
+};
+static std::map<std::string, unsigned> hurt; static unsigned long long looked;
+static void storage(uint32_t off, int size, uint64_t v) {
+	for (auto &s : stored) if (!strcmp(s.chip, chip->name) && off <= s.off && off + size > s.off) {
+		uint32_t w = (uint32_t)(v >> (8 * (s.off - off))), now = (uint32_t)mrd(barAt[regs] + s.off, 4); looked++;
+		if (s.kind == 'a' || (s.kind == 'c' && ((w ^ now) & s.bits)) || (s.kind == 'w' && (w & 0x02000000) && !(w >> 31))) hurt[s.what]++;
+	}
+}
+static void permanent() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; hurt.clear(); looked = 0; unsigned ok = 0, n = getenv("STARTS") ? atoi(getenv("STARTS")) : 150;
+	if (drv) { upDown(false); stopIt("stop()"); }
+	for (unsigned i = 0; i < n; i++) {
+		powerCycle(); fresh(); seldom = true; bool up = startIt(); ok += up;
+		if (up) { upDown(true); go(3000); upDown(false); timed("setPowerState", [] { drv->setPowerState(0, drv); }); timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); go(2000); upDown(false); }
+		seldom = false; if (up) stopIt("stop()");
+	}
+	for (auto &h : hurt) check(false, "permanent storage: %s, %u times in %u starts", h.first.c_str(), h.second, n);
+	check(looked || !strcmp(chip->name, "msk") || !strcmp(chip->name, "aq"), "the scenario looked at something");   // our MSK never writes such a word, nor does the AQC113 have one
+	 printf("note  permanent storage: %u of %u starts came up, %llu writes looked at\n", ok, n, looked);
+	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
+}
+// AQtion: its firmware may take 10 to 20 s to start. start() waits for it; the work loop may not, and the card has to come up all the same.
+static void slowFirmware() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (strcmp(chip->name, "aq")) return check(true, "no such firmware"); if (drv) { upDown(false); stopIt("stop()"); }
+	fresh(); powerCycle(); worst.clear(); slowTill = mach_absolute_time() + 8000000000ull; bool ok = startIt(); check(ok, "start() waits 8 s for the firmware"); costs("slow firmware, start()", 9000000); if (!ok) return;
+	upDown(true); check(works(), "works after it");
+	uint64_t l = logged; powerCycle(); slowTill = mach_absolute_time() + 8000000000ull; use(14000); costs("slow firmware after a loss of power"); check(works(), "works again by itself"); quietLog("slow firmware", l, 12);
+	upDown(false); drv->setPowerState(0, drv); powerCycle(); drv->setPowerState(1, drv); slowTill = mach_absolute_time() + 8000000000ull; upDown(true); use(12000); costs("slow firmware after waking"); check(works(), "works after waking");
+	slowTill = 0; worst.clear(); alarm(0);
+}
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"empties", empties}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware}, {"storage", permanent},
 };

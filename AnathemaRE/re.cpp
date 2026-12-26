@@ -71,7 +71,6 @@ struct re_fifo {
 	const struct re_eri *eri;	/* when to fetch and to store, levels for pause frames */
 };
 
-#define DELAY(us)	IODelay(us)
 #define htole32(x)	OSSwapHostToLittleInt32(x)
 #define letoh32(x)	OSSwapLittleToHostInt32(x)
 #define swap32(x)	OSSwapInt32(x)
@@ -80,13 +79,11 @@ struct re_fifo {
 #define RL_NEXT_TX_DESC(sc, x)	(((x) + 1) % (sc)->rl_tx_desc_cnt)
 #define RL_NEXT_RX_DESC(sc, x)	(((x) + 1) % (sc)->rl_rx_desc_cnt)
 
-#define EE_SET(x)					\
-	CSR_WRITE_1(sc, RL_EECMD,			\
-		CSR_READ_1(sc, RL_EECMD) | x)
-
-#define EE_CLR(x)					\
-	CSR_WRITE_1(sc, RL_EECMD,			\
-		CSR_READ_1(sc, RL_EECMD) & ~x)
+/*
+ * AnathemaRE: the EEPROM's pins, always written as a whole. re(4) reads the register back and changes one bit: a wrong
+ * answer while the read command is clocked in turned it into an erase, a write or the unlock of the user's EEPROM.
+ */
+#define EE_PINS(x)	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_PROGRAM | (x))
 
 #define RL_FRAMELEN(mtu)				\
 	(mtu + ETHER_HDR_LEN + ETHER_CRC_LEN +		\
@@ -188,7 +185,7 @@ ether_crc32_be(const uint8_t *buf, size_t len)
 static void
 re_eeprom_putbyte(struct rl_softc *sc, int addr)
 {
-	int	d, i;
+	int	d, i, in;
 
 	d = addr | (RL_9346_READ << sc->rl_eewidth);
 
@@ -197,14 +194,12 @@ re_eeprom_putbyte(struct rl_softc *sc, int addr)
 	 */
 
 	for (i = 1 << (sc->rl_eewidth + 3); i; i >>= 1) {
-		if (d & i)
-			EE_SET(RL_EE_DATAIN);
-		else
-			EE_CLR(RL_EE_DATAIN);
+		in = RL_EE_SEL | ((d & i) ? RL_EE_DATAIN : 0);
+		EE_PINS(in);
 		DELAY(100);
-		EE_SET(RL_EE_CLK);
+		EE_PINS(in | RL_EE_CLK);
 		DELAY(150);
-		EE_CLR(RL_EE_CLK);
+		EE_PINS(in);
 		DELAY(100);
 	}
 }
@@ -227,11 +222,11 @@ re_eeprom_getword(struct rl_softc *sc, int addr, u_int16_t *dest)
 	 * Start reading bits from EEPROM.
 	 */
 	for (i = 0x8000; i; i >>= 1) {
-		EE_SET(RL_EE_CLK);
+		EE_PINS(RL_EE_SEL | RL_EE_CLK);
 		DELAY(100);
 		if (CSR_READ_1(sc, RL_EECMD) & RL_EE_DATAOUT)
 			word |= i;
-		EE_CLR(RL_EE_CLK);
+		EE_PINS(RL_EE_SEL);
 		DELAY(100);
 	}
 
@@ -247,18 +242,18 @@ re_read_eeprom(struct rl_softc *sc, uint8_t *dest, int off, int cnt)
 	int		i;
 	u_int16_t	word = 0;
 
-	CSR_SETBIT_1(sc, RL_EECMD, RL_EEMODE_PROGRAM);
+	EE_PINS(0);
 
 	DELAY(100);
 
 	for (i = 0; i < cnt; i++) {
-		CSR_SETBIT_1(sc, RL_EECMD, RL_EE_SEL);
+		EE_PINS(RL_EE_SEL);
 		re_eeprom_getword(sc, off + i, &word);
-		CSR_CLRBIT_1(sc, RL_EECMD, RL_EE_SEL);
+		EE_PINS(0);
 		memcpy(dest + (i * 2), &word, sizeof(word));
 	}
 
-	CSR_CLRBIT_1(sc, RL_EECMD, RL_EEMODE_PROGRAM);
+	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_OFF);
 }
 
 int
@@ -274,8 +269,10 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 
 	if (reg == RL_GMEDIASTAT) {
 		rval = CSR_READ_1(sc, RL_GMEDIASTAT);
-		return (rval);
+		return (rval == 0xff ? 0 : rval);	/* a card that is gone has no link */
 	}
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return (0);
 
 	CSR_WRITE_4(sc, RL_PHYAR, reg << 16);
 
@@ -287,7 +284,8 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 	}
 
 	if (i == RL_PHY_TIMEOUT) {
-		RE_LOG(sc, "PHY read failed");
+		if (sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
+			RE_LOG(sc, "PHY read failed");
 		return (0);
 	}
 
@@ -302,6 +300,8 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 	u_int32_t	rval;
 	int		i;
 
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return;
 	CSR_WRITE_4(sc, RL_PHYAR, (reg << 16) |
 	    (data & RL_PHYAR_PHYDATA) | RL_PHYAR_BUSY);
 
@@ -312,7 +312,7 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 		DELAY(25);
 	}
 
-	if (i == RL_PHY_TIMEOUT)
+	if (i == RL_PHY_TIMEOUT && sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
 		RE_LOG(sc, "PHY write failed");
 
 	DELAY(20);
@@ -405,6 +405,24 @@ re_iff(struct rl_softc *sc)
 	CSR_WRITE_4(sc, RL_RXCFG, rxfilt);
 }
 
+/* the card no longer answers: every register reads as ones; or it answers for no chip we know (all zeros, after a loss of
+ * power or behind a sick bridge): changing single bits of such registers would write the nonsense back. Read twice, so that
+ * one bad read does not stop a card that works. */
+int
+re_gone(struct rl_softc *sc)
+{
+	uint32_t v = 0;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		v = CSR_READ_4(sc, RL_TXCFG);
+		if (v != 0xffffffff && (!sc->sc_hwrev ||
+		    (v & RL_TXCFG_HWREV) == sc->sc_hwrev))
+			return (0);
+	}
+	return (1);
+}
+
 void
 re_reset(struct rl_softc *sc)
 {
@@ -417,7 +435,7 @@ re_reset(struct rl_softc *sc)
 		if (!(CSR_READ_1(sc, RL_COMMAND) & RL_CMD_RESET))
 			break;
 	}
-	if (i == RL_TIMEOUT)
+	if (i == RL_TIMEOUT && !re_gone(sc) && !sc->sc_goneSaid)
 		RE_LOG(sc, "reset never completed!");
 
 	if (sc->rl_flags & RL_FLAG_MACRESET)
@@ -438,6 +456,77 @@ re_load_rings(struct rl_softc *sc)
 }
 
 /*
+ * AnathemaRE: only the old kinds, by their PCI id, may have their address read from the EEPROM. The 8168/8111 family
+ * (Killer's E2500 and E2600 too) has it in its registers, whatever the revision says.
+ */
+static bool
+re_may_use_eeprom(struct rl_softc *sc)
+{
+	return (sc->sc_product != RT_DEVICEID_8168 && sc->sc_product != 0x8161 &&
+	    sc->sc_product != 0x2502 && sc->sc_product != 0x2600 && sc->sc_product != 0xffff);
+}
+
+/*
+ * AnathemaRE: TXCFG with the chip's revision; false: not a card to touch (all ones, all zeros, never the same twice).
+ * 0 is the first 8169's revision and all ones look like an 8169SBL's, so a card that is not there is told by the whole word.
+ * A revision we don't know has to stand still for five reads. On the 8168/8111 family it is taken, as re(4) does: a newer
+ * chip may work. On the old kinds it would lead to the EEPROM of a chip nobody knows: refused.
+ */
+static bool
+re_read_revision(struct rl_softc *sc, uint32_t *txcfg)
+{
+	const struct re_revision *rr;
+	uint32_t	v, last = 0xffffffff;
+	int		i, same = 0;
+
+	for (i = 0; i < 20; i++, last = v) {
+		v = CSR_READ_4(sc, RL_TXCFG);
+		if (i > 0)
+			DELAY(100);
+		same = v == last ? same + 1 : 1;
+		if (same < 2 || v == 0xffffffff)
+			continue;
+		if (v == 0 && (!re_may_use_eeprom(sc) || CSR_READ_4(sc, RL_IDR0) == 0))
+			continue;
+		for (rr = re_revisions; rr->re_name != NULL; rr++)
+			if ((rr->re_chipid & RL_TXCFG_HWREV) == (v & RL_TXCFG_HWREV))
+				break;
+		if (rr->re_name != NULL || (same >= 5 && !re_may_use_eeprom(sc))) {
+			*txcfg = v;
+			return (true);
+		}
+	}
+	*txcfg = v;
+	return (false);
+}
+
+/*
+ * AnathemaRE: the station address of an 8168/8111 for which re(4) asks the EEPROM (8168B, unknown revisions), from the
+ * registers the chip fills itself. The same valid address twice in a row, within 200 ms; false: it has none.
+ */
+static bool
+re_read_idr(struct rl_softc *sc, u_char *eaddr)
+{
+	u_char	last[ETHER_ADDR_LEN] = { 0 };
+	int	i, n, any;
+
+	for (n = 0; n < 20; n++) {
+		if (n > 1)
+			DELAY(10000);
+		any = 0;
+		for (i = 0; i < ETHER_ADDR_LEN; i++) {
+			eaddr[i] = CSR_READ_1(sc, RL_IDR0 + i);
+			any |= eaddr[i];
+		}
+		if (any != 0 && !(eaddr[0] & 1) &&	/* the group bit: all ones have it too */
+		    memcmp(eaddr, last, ETHER_ADDR_LEN) == 0)
+			return (true);
+		memcpy(last, eaddr, ETHER_ADDR_LEN);
+	}
+	return (false);
+}
+
+/*
  * Attach the interface: identify the chip and set its flags, reset it, read
  * the station address and wake the PHY. The DMA memory, the interrupt and the
  * network interface are the IOKit side's (AnathemaRE.cpp); it calls this with
@@ -453,8 +542,13 @@ re_attach(struct rl_softc *sc)
 	const struct re_revision *rr;
 	const char	*re_name = NULL;
 
-	sc->sc_hwrev = CSR_READ_4(sc, RL_TXCFG) & RL_TXCFG_HWREV;
-	sc->sc_fifo = re_fifo_find(CSR_READ_4(sc, RL_TXCFG));
+	uint32_t txcfg;
+	if (!re_read_revision(sc, &txcfg)) {
+		RE_LOG(sc, "%04x: chip revision 0x%08x is not one this driver can use, the card is left alone", sc->sc_product, txcfg);
+		return (-1);
+	}
+	sc->sc_hwrev = txcfg & RL_TXCFG_HWREV;
+	sc->sc_fifo = re_fifo_find(txcfg);
 
 	switch (sc->sc_hwrev) {
 	case RL_HWREV_8139CPLUS:
@@ -605,6 +699,7 @@ re_attach(struct rl_softc *sc)
 	 * Reset the adapter, then our (empty) rings in place of whatever addresses the last owner left: from here on it does
 	 * no harm if somebody else lets the chip transfer (macOS does while the interrupt is registered).
 	 */
+	re_begin(sc, 1000);
 	re_reset(sc);
 	re_load_rings(sc);
 
@@ -643,7 +738,13 @@ re_attach(struct rl_softc *sc)
 
 	re_config_imtype(sc, sc->rl_imtype);
 
-	if (sc->rl_flags & RL_FLAG_PAR) {
+	if (!(sc->rl_flags & RL_FLAG_PAR) && !re_may_use_eeprom(sc)) {
+		if (!re_read_idr(sc, eaddr)) {
+			RE_LOG(sc, "%04x: no valid address in the card's registers (%02x:%02x:%02x:%02x:%02x:%02x), it is not started",
+			    sc->sc_product, eaddr[0], eaddr[1], eaddr[2], eaddr[3], eaddr[4], eaddr[5]);
+			return (-1);
+		}
+	} else if (sc->rl_flags & RL_FLAG_PAR) {
 		/*
 		 * XXX Should have a better way to extract station
 		 * address from EEPROM.
@@ -1007,8 +1108,15 @@ re_txeof(struct rl_softc *sc)
 void
 re_tick(struct rl_softc *sc)
 {
+	re_begin(sc, 500);
+	if (sc->sc_waitfails == sc->sc_waitseen)
+		sc->sc_waitfails = 0;
+	sc->sc_waitseen = sc->sc_waitfails;
 	rgephy_service(sc, MII_TICK);
 
+	if (sc->sc_idleintrs > RE_IDLE_INTRS && sc->sc_running)
+		CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
+	sc->sc_idleintrs = 0;
 	if ((sc->rl_flags & RL_FLAG_LINK) == 0)
 		re_miibus_statchg(sc);
 }
@@ -1050,9 +1158,10 @@ re_intr(struct rl_softc *sc)
 
 		if (status & RL_ISR_SYSTEM_ERR) {
 			sc->sc_resets++;
-			RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
+			if (!sc->sc_card.pause)
+				RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
 			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
-			re_init(sc);
+			re_fault(sc);
 			/* an output queue that waited for the old ring goes on */
 			sc->sc_txdone(sc->sc_ctx);
 			claimed = 1;
@@ -1087,6 +1196,12 @@ re_intr(struct rl_softc *sc)
 		}
 	}
 
+	if (!sc->sc_running)
+		return (claimed);
+	if (tx | rx)
+		sc->sc_idleintrs = 0;
+	else if (++sc->sc_idleintrs > RE_IDLE_INTRS)
+		return (claimed);	/* a status bit that never clears: re_tick turns them on again */
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
 	return (claimed);
@@ -1274,7 +1389,10 @@ re_init(struct rl_softc *sc)
 	/*
 	 * Cancel pending I/O and free all RX/TX buffers.
 	 */
+	sc->sc_waitfails = 0;
 	re_stop(sc);
+	if (!re_begin(sc, 1500))
+		return (-1);
 
 	/* Put controller into known state. */
 	re_reset(sc);
@@ -1324,6 +1442,13 @@ re_init(struct rl_softc *sc)
 	re_tx_list_init(sc);
 
 	re_load_rings(sc);
+	/* a card that takes no writes still has other addresses: it must not transfer */
+	if (CSR_READ_4(sc, RL_RXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_RXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_tx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_tx_list_pa) ||
+	    !anaInTime(&sc->sc_card))
+		return (-1);
 
 	/*
 	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
@@ -1400,8 +1525,51 @@ re_init(struct rl_softc *sc)
 
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	rgephy_service(sc, MII_MEDIACHG);
+	if (sc->sc_waitfails >= RE_DEAD_WAITS || !anaInTime(&sc->sc_card)) {
+		re_stop(sc);
+		return (-1);
+	}
 
 	return (0);
+}
+
+/* The running chip reports a bus error or stands still: set it up again, at once the first time. If that did not help for
+ * a minute it stays off, and re_recover tries again after growing pauses. */
+void
+re_fault(struct rl_softc *sc)
+{
+	if (anaTrouble(&sc->sc_card))
+		re_init(sc);
+	else
+		re_stop(sc);
+}
+
+/* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
+ * when it runs again, 1 when it has for a minute after the log said it does not, -1 when the log should say that (once). */
+int
+re_recover(struct rl_softc *sc)
+{
+	int first;
+
+	if (sc->sc_running) {
+		/* no PHY access ends any more: the registers stand still */
+		if (!re_gone(sc) && sc->sc_waitfails < RE_DEAD_WAITS) {
+			anaFine(&sc->sc_card);
+			if (sc->sc_goneSaid && !sc->sc_card.pause) {
+				sc->sc_goneSaid = 0;
+				return (1);
+			}
+			return (0);
+		}
+		re_stop(sc);
+	} else if (!anaAgain(&sc->sc_card))
+		return (0);
+	else if (re_init(sc) == 0)
+		return (2);
+	anaFailed(&sc->sc_card);
+	first = !sc->sc_goneSaid;
+	sc->sc_goneSaid = 1;
+	return (first ? -1 : 0);
 }
 
 /*
@@ -1413,6 +1581,7 @@ re_stop(struct rl_softc *sc)
 {
 	int	i;
 
+	re_begin(sc, 500);
 	sc->sc_timer = 0;
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	sc->rl_timerintr = 0;
@@ -1436,7 +1605,7 @@ re_stop(struct rl_softc *sc)
 				break;
 			DELAY(20);
 		}
-		if (i == 0)
+		if (i == 0 && !re_gone(sc) && !sc->sc_goneSaid)
 			RE_LOG(sc, "stopping TX poll timed out!");
 		CSR_WRITE_1(sc, RL_COMMAND, 0x00);
 	} else if (sc->rl_flags & RL_FLAG_CMDSTOP) {
@@ -1449,7 +1618,7 @@ re_stop(struct rl_softc *sc)
 					break;
 				DELAY(100);
 			}
-			if (i == 0)
+			if (i == 0 && !sc->sc_goneSaid)
 				RE_LOG(sc, "stopping TXQ timed out!");
 		}
 	} else

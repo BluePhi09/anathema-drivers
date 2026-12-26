@@ -112,7 +112,7 @@ mii_phy_reset(struct bge_softc *sc)
 	delay(500);
 
 	/* Wait another 100ms for it to complete. */
-	for (i = 0; i < 100; i++) {
+	for (i = 0; i < 100 && BGE_WAITS(sc); i++) {
 		reg = PHY_READ(sc, MII_BMCR);
 		if ((reg & BMCR_RESET) == 0)
 			break;
@@ -276,7 +276,7 @@ brgphy_loop(struct bge_softc *sc)
 	int i;
 
 	PHY_WRITE(sc, MII_BMCR, BMCR_LOOP);
-	for (i = 0; i < 15000; i++) {
+	for (i = 0; i < 15000 && BGE_WAITS(sc); i++) {
 		bmsr = PHY_READ(sc, MII_BMSR);
 		if (!(bmsr & BMSR_LINK))
 			break;

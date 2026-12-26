@@ -15,12 +15,18 @@ static int inputs, inputLen, inputCsum, errors, failures;
 
 #define CHECK(c) do { if (!(c)) { failures++; printf("FAIL %s:%d: %s (rev %08x)\n", __FILE__, __LINE__, #c, hwrev); } } while (0)
 
-void IODelay(unsigned us) { (void)us; }
+static uint64_t waited;				/* microseconds the driver has spun, with the work loop held */
+static int gone, frozen; static uint32_t syserr;	/* the card is pulled or without power; its registers stand still; status bits that never clear */
+static unsigned long resets; static uint32_t alive;
+void IODelay(unsigned us) { waited += us; }
+void IOSleep(unsigned ms) { waited += ms * 1000; }
 static int page() { return mac[0][0xe446 >> 1] & 3; }
 static uint16_t *macreg(uint32_t reg) { int p = reg >= 0xf800 && reg < 0xfa00 ? page() : 0; return &mac[p > 2 ? 2 : p][reg >> 1]; }
 
 uint32_t fake_read(uint32_t reg, int size) {
 	uint32_t v = 0;
+	if (gone) return size == 4 ? 0xffffffff : size == 2 ? 0xffff : 0xff;
+	if (reg == RGE_ISR && syserr) return syserr;
 	if (reg == RGE_MACOCP) return *macreg((macocp >> 16 & 0x7fff) << 1);
 	if (reg == RGE_PHYOCP) return phyocp;
 	if (reg == RGE_EPHYAR) return ephyar;
@@ -33,6 +39,8 @@ uint32_t fake_read(uint32_t reg, int size) {
 	return v;
 }
 void fake_write(uint32_t reg, uint32_t val, int size) {
+	if (gone || frozen) return;
+	if (reg == RGE_CMD && (val & RGE_CMD_RESET)) resets++;
 	if (reg == RGE_MACOCP) {
 		macocp = val;
 		if (val & RGE_MACOCP_BUSY) {
@@ -97,7 +105,7 @@ static void powerTest() {
 
 static uint8_t perm[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, live[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static int bring(uint32_t rev) {
-	memset(R, 0, sizeof R); memset(mac, 0, sizeof mac); memset(phy, 0, sizeof phy); memset(&sc, 0, sizeof sc);
+	memset(R, 0, sizeof R); memset(mac, 0, sizeof mac); memset(phy, 0, sizeof phy); memset(&sc, 0, sizeof sc); sc.sc_card.alive = &alive;
 	hwrev = rev; macwrites = badmac = 0;
 	memcpy(R + 0x19e0, perm, 6); memcpy(R, live, 6);
 	sc.sc_dev.dv_xname = "test"; sc.sc_input = in; sc.sc_ierror = ierr; sc.sc_oerror = oerr; sc.sc_txdone = txdone;
@@ -132,6 +140,52 @@ static int sent(int len, int port) {
 	b[12] = 0x08; b[14] = 0x45; b[23] = 17; b[36] = port >> 8; b[37] = port;
 	rge_encap(&sc, 0, len);
 	return txcmd(0) & 0xffff;
+}
+
+/* The faults a PC sees: a card that is pulled, loses its power or stands still, at every moment; and one that comes back.
+ * Nothing may hold the work loop for long (a whole setup of a healthy chip spins a few ms), and the pauses must grow. */
+static void faultTest(uint32_t rev) {
+	CHECK(bring(rev) == 0 && rge_init(&sc) == 0 && sc.sc_running);
+	uint16_t st = RGE_PHYSTAT_LINK | RGE_PHYSTAT_1000MBPS; memcpy(R + RGE_PHYSTAT, &st, 2);
+	int fdx = 0; CHECK(rge_link_speed(&sc, &fdx) == 1000);
+	/* pulled while running */
+	gone = 1; alive = ~0u; waited = 0;
+	CHECK(!rge_get_link_status(&sc) && rge_link_speed(&sc, &fdx) == 0);
+	CHECK(rge_recover(&sc) == -1 && !sc.sc_running);
+	int lines = 0, tries = 0;
+	for (int t = 0; t < 600; t++) { uint64_t w = waited; lines += rge_recover(&sc) != 0; tries += waited != w; CHECK(waited - w < 100000); }
+	CHECK(lines == 0 && tries == 0);	/* one look at a register a second, no setup */
+	CHECK(rge_init(&sc) != 0 && !sc.sc_running);			/* enable() or wake without a card */
+	gone = 0; alive = 0;
+	int back = 0; for (int t = 0; t < 61 && !back; t++) back = rge_recover(&sc) == 2;
+	CHECK(back && sc.sc_running);
+	int said = 0; for (int t = 0; t < 90; t++) said += rge_recover(&sc) == 1;
+	CHECK(said == 1 && !sc.sc_card.pause);
+	/* standing still, before and in the middle of a setup, with either answer of the PHY */
+	for (int busy = 0; busy < 2; busy++) {
+		phyocp = busy ? RGE_PHYOCP_BUSY : 0; frozen = 1; waited = 0;
+		CHECK(rge_init(&sc) != 0 && !sc.sc_running);
+		if (waited > 2500000) printf("  frozen (busy %d): %llu ms\n", busy, (unsigned long long)waited / 1000);
+		CHECK(waited < 2500000);
+		lines = tries = 0; sc.sc_card.pause = sc.sc_card.next = 0; sc.sc_goneSaid = 0;
+		for (int t = 0; t < 600; t++) { uint64_t w = waited; lines += rge_recover(&sc) != 0; tries += waited != w; }
+		CHECK(lines == 1 && tries > 5 && tries < 20);
+		frozen = 0; CHECK(rge_init(&sc) == 0 && sc.sc_running); sc.sc_card.pause = 0; sc.sc_goneSaid = 0;
+	}
+	/* a bus error that never clears: set up again once at once, then after pauses */
+	resets = 0; sc.sc_card.pause = 0; syserr = RGE_ISR_SYSTEM_ERR; sc.rge_intrs |= RGE_ISR_SYSTEM_ERR;
+	for (int t = 0; t < 120; t++) { for (int i = 0; i < 100; i++) { rge_intr(&sc); sc.rge_intrs |= RGE_ISR_SYSTEM_ERR; } rge_recover(&sc); }
+	if (!(resets > 4 && resets < 130)) printf("  %d resets\n", resets);
+	CHECK(resets > 4 && resets < 130);
+	/* a status bit that never clears and brings nothing: off after a while, on again with the tick */
+	syserr = 0; sc.sc_card.pause = 0; CHECK(rge_init(&sc) == 0);
+	syserr = RGE_ISR_PCS_TIMEOUT | (sc.rge_intrs & ~(RGE_ISR_SYSTEM_ERR | RGE_ISR_LINKCHG));
+	uint32_t imr = 1; int n = 0;
+	for (; n < 200000 && imr; n++) { rge_intr(&sc); memcpy(&imr, R + RGE_IMR, 4); }
+	CHECK(n < 1000);
+	syserr = 0; rge_tick(&sc); memcpy(&imr, R + RGE_IMR, 4); CHECK(imr == sc.rge_intrs);
+	/* stop twice, and with the card gone */
+	rge_stop(&sc); rge_stop(&sc); gone = 1; alive = ~0u; waited = 0; rge_stop(&sc); CHECK(waited < 100000); gone = 0; alive = 0;
 }
 
 int main() {
@@ -279,6 +333,7 @@ int main() {
 	CHECK(bring(0x64100000) == 0 && !memcmp(sc.sc_enaddr, made, 6) && !memcmp(R, made, 6));
 	memcpy(perm, good, 6); memcpy(live, good, 6);
 	powerTest();
+	for (auto &c : chip) faultTest(c.rev);
 
 	CHECK(!rge_known(0x70800000));	/* RTL8125CP: Apple's driver */
 	CHECK(!rge_known(0x54100000));	/* an RTL8168 */

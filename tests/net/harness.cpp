@@ -59,7 +59,7 @@ static uint64_t now, heap = heapBase; static const uint32_t barPA = 0xc0000000u;
 void clock_get_uptime(uint64_t *t) { *t = now; }
 static FILE *trace; static std::string netDir;
 static uint8_t *bar[6]; static uint64_t barLen[6]; static uint32_t barAt[6]; static unsigned regs = 9;   // regs: the window with the registers
-static unsigned resets, bells, busOn, isrs; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
+static unsigned resets, bells, busOn, isrs, woken; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
 static std::map<uint64_t, uint64_t> live;     // our drivers' memory: address, length
 static std::string phase = "start";
 
@@ -109,6 +109,8 @@ static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	static std::map<uint32_t, uint32_t> kept; if (fault == kFine) { kept.clear(); return truth; }
 	if (fault == kSome) { if (rnd() % 50) return truth; if (getenv("SOME")) printf("note  nonsense from %08x\n", key); }
 	uint32_t v = fault == kOnes ? ~0u : fault == kRandom || fault == kSome ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
+static uint64_t slowTill;             // the card's firmware (AQtion) is still starting: no version, no exit code, "started" but not "ready"
+static bool slowFw(uint32_t off) { return slowTill && mach_absolute_time() < slowTill && (off == 0x18 || off == 0x388 || off == 0x3040 || off == 0xf00); }
 static unsigned dear = 1;             // what a register access costs, in microseconds
 static void access() { touched++; asked += dear; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
@@ -118,10 +120,12 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
+static bool seldom; static void storage(uint32_t off, int size, uint64_t v);   // seldom: 1 of 50 reads is nonsense, all else is fine
 #include "nvm.h"
 static void wasReset() { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	access(); regHits++; if (fault != kFine && fault != kStale && fault != kSome) return;
+	if (seldom && b == regs) storage(off, size, v);
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
 	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) wasReset();
@@ -137,7 +141,9 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
 	if (nvmBadOf100 && nvmReg(b, off) && rnd() % 100 < nvmBadOf100) return rnd() & (size == 4 ? ~0u : size == 2 ? 0xffffu : 0xffu);
 	if (nvmAt && nvmReg(b, off) && !--nvmAt) return size == 4 ? nvmOdd : off & 2 ? nvmOdd >> 16 : nvmOdd & 0xffff;
+	if (b == regs && slowFw(off)) return off == 0x3040 ? 1u << 24 : 0;
 	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
+	if (seldom && rnd() % 50 == 0) return oddValue((uint32_t)v) & (size >= 4 ? ~0u : (1u << (8 * size)) - 1);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
 	return v;
@@ -274,7 +280,7 @@ static bool irqUp() {
 static void sources(bool interrupts, bool timers) {
 	if (!drv) return; auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
 	for (unsigned i = 0; i < 16; i++) { auto *e = wl->src[i]; if (!e || !e->enabled) continue;
-		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq) filtered++; if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
+		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq) filtered++; if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; woken++; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
 		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; timed("interrupt", [&] { k->act(k->owner, k, 1); }); } }
 		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; timed("timer", [&] { t->act(t->owner, t); }); } }
 	}
@@ -409,7 +415,7 @@ int main(int argc, char **argv) {
 	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(21000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 21 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
 	if (on("paused") && chip->pauseMask) { unsigned r = resets; pausedNow = true; keepQueueing(12000); check(resets == r, "a paused link is no fault (%u resets)", resets - r); pausedNow = false; keepQueueing(200); go(7000); drv->fq->flush(); traffic("after the pause"); }
 	if (on("cable")) { bellStuck = true; for (int i = 0; i < 3; i++) queueFrame(serial++);   // frames are left in the ring when the link goes
-		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
+		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 3), "no resets without a cable (%u)", resets - r);   // RE gives up its frames, at most every 4 s after earlier stalls (anaTrouble)
 		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
 	if (on("lost-irq")) { unsigned r = resets; uint32_t a = serial; serial += 20; wire.clear(); up.clear();   // the second look, once a second, finds what no interrupt announced
