@@ -51,13 +51,26 @@ static void t_mute()
 {
 	for (int m = 1; m <= 3; m++) { Rig r(ohci); auto *k = FakeDev::make("kbd", true), *o = FakeDev::make("mouse", true); r.h->plug(2, o); r.run(1000); k->mute = m; r.h->plug(1, k);
 		uint64_t t = 0; for (int i = 0; i < 100; i++) { o->in.push_back(move((uint8_t)i)); r.run(100); if (o->in.size() > t) t = o->in.size(); }
-		CHECK(r.h->hid(2)->got.size() == 100 && t < 4); CHECK(k->resets <= (m == 3 ? 40 : 3)); r.h->unplug(1); r.run(500); k->mute = 0; r.h->plug(1, k); r.run(1000); type(r, k, 5); }
+		CHECK(r.h->hid(2)->got.size() == 100 && t < 4); CHECK(k->resets <= (m == 3 ? 40 : 4)); r.h->unplug(1); r.run(500); k->mute = 0; r.h->plug(1, k); r.run(1000); type(r, k, 5); }
 }
 static void t_stall() { Rig r(ohci); auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(1000); for (int i = 0; i < 10; i++) { k->stallIn = true; r.run(500); CHECK(!k->stallIn); type(r, k, 8); } k->mute = 1; r.run(100); k->mute = 0; r.run(800); type(r, k, 9); }
 static void t_silent() { Rig r(ohci); auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(1000); k->mute = 1; r.run(20000); k->mute = 0; r.h->unplug(1); r.run(300); r.h->plug(1, k); r.run(1500); type(r, k, 9); }
+static void t_sick()      // a device that fails for a while works again by itself, straight and behind a hub, and never disturbs its neighbour
+{
+	for (int hubbed = 0; hubbed < 2; hubbed++) {
+		Rig r(ohci); auto *k = FakeDev::make("kbd", true), *o = FakeDev::make("kbd", true); o->pid = o->dev[10] = 9;
+		if (hubbed) { auto *hub = FakeDev::make("hub", false); hub->kid[1] = k; hub->kid[2] = o; r.h->plug(1, hub); } else { r.h->plug(1, k); r.h->plug(2, o); }
+		r.run(3000); CHECK(r.h->alive() == 2);
+		k->mute = 1; r.run(20000); CHECK(r.h->alive() == 1);
+		size_t l = r.h->logs.size();
+		for (int i = 0; i < 6; i++) { type(r, o, 5); r.run(3000); }
+		CHECK(r.h->logs.size() - l < 2);
+		k->mute = 0; r.run(12000); CHECK(r.h->alive() == 2); type(r, k, 9); type(r, o, 6);
+	}
+}
 static void t_dead()      // the controller answers nothing, or zero, or stands still; then it comes back
 {
-	for (int f : { 1, 2, 4 }) { Rig r(ohci); auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(1000); void *was = r.h->hid(1); r.h->fault = f; r.run(1500); CHECK(!r.u->up); size_t l = r.h->logs.size(); r.run(100000); CHECK(r.h->logs.size() - l < 4); r.h->fault = 0; r.run(63000); (void)was; type(r, k, 5); }
+	for (int f : { 1, 2, 4 }) { Rig r(ohci); auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(1000); void *was = r.h->hid(1); r.h->fault = f; r.run(1500); CHECK(!r.u->up); size_t l = r.h->logs.size(); r.run(100000); CHECK(r.h->logs.size() - l < 4); r.h->fault = 0; r.run(8000); (void)was; type(r, k, 5); }
 	Rig r(ohci); auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(1000); void *was = r.h->hid(1); r.h->fault = 1; r.run(200); r.h->fault = 0; r.run(2500); CHECK(r.h->hid(1) == was); type(r, k, 5);
 }
 static void t_irq() { for (int m = 0; m < 2; m++) { Rig r(ohci); (m ? r.h->stuckIrq : r.h->noIrq) = true; auto *k = FakeDev::make("kbd", true); r.h->plug(1, k); r.run(2000); for (int i = 0; i < 10; i++) type(r, k, 5); if (!m) CHECK(r.u->clocked); } }
@@ -151,7 +164,7 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	struct { const char *n; void (*f)(); } all[] = { { "hand", t_hand }, { "sizes", t_sizes }, { "parse", t_parse }, { "deep", t_deep }, { "who", t_who }, { "packet", t_packet }, { "start", t_start }, { "keys", t_keys }, { "mouse", t_mouse }, { "two", t_two }, { "replug", t_replug }, { "hub", t_hub }, { "light", t_light }, { "stick", t_stick },
-		{ "sleep", t_sleep }, { "mute", t_mute }, { "stall", t_stall }, { "silent", t_silent }, { "dead", t_dead }, { "irq", t_irq }, { "pull", t_pull }, { "stop", t_stop }, { "lost", t_lost }, { "many", t_many }, { "odd", t_odd }, { "chaos", t_chaos } };
+		{ "sleep", t_sleep }, { "mute", t_mute }, { "stall", t_stall }, { "silent", t_silent }, { "dead", t_dead }, { "sick", t_sick }, { "irq", t_irq }, { "pull", t_pull }, { "stop", t_stop }, { "lost", t_lost }, { "many", t_many }, { "odd", t_odd }, { "chaos", t_chaos } };
 	int n = 0; verbose = getenv("V");
 	for (int o = 0; o < 2; o++) for (auto &t : all) { if (argc > 1 && strcmp(argv[1], t.n)) continue; if (argc > 2 && atoi(argv[2]) != o) continue; ohci = o; printf("%s %s\n", o ? "OHCI" : "UHCI", t.n); t.f(); n++; }
 	if (!n) DIE("no such test");

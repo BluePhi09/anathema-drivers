@@ -292,7 +292,8 @@
 		}
 	}
 
-	// `tries` counts per port until something else is plugged in
+	// `tries` counts per port until something else is plugged in: 3 = failed, from now on once in ten seconds; kNotOurs = works, but is nothing for us
+	enum { kNotOurs = 255 };
 	void port(uint8_t parent, unsigned n, uint8_t &tries)
 	{
 		unsigned s = portState(parent, n);
@@ -300,14 +301,14 @@
 		Dev *d = child(parent, n);
 		if (d && (!(s & kPortOn) || !(s & kPortEnabled))) { drop(*d); d = NULL; tries = 0; if (!up) return; }
 		if (!(s & kPortOn)) { tries = 0; return; }
-		if (d || tries >= 3) return;
+		if (d || tries == kNotOurs || (tries >= 3 && !again)) return;
 		sleepFull(100);                                 // the plug bounces
 		if (!up || !(portState(parent, n) & kPortOn)) return;
 		int r = attach(parent, n);
 		if (r == 1) { tries = 0; return; }
 		if (!up) return;
-		if (r == 0) { tries = 3; return; }
-		if (++tries == 3) hostLog(h, "a device in port %u can't be set up (%d): left alone until it is plugged in again", n, r);
+		if (r == 0) { tries = kNotOurs; return; }
+		if (tries < 4 && ++tries == 3) hostLog(h, "a device in port %u can't be set up (%d): tried again every 10 seconds", n, r);
 	}
 
 	bool stillUp()
@@ -342,6 +343,12 @@
 				break;
 			}
 		mend();
+		again = up && hostNow(h) >= againAt;
+		if (again) {
+			againAt = hostNow(h) + 10000;
+			portsAt = 0;
+			for (auto &d : dev) if (d.used && d.hub) for (unsigned n = 1; n <= d.nports; n++) if (d.tries[n] >= 3 && d.tries[n] != kNotOurs) d.check |= 1u << n;
+		}
 		if (up && hostNow(h) >= portsAt) {
 			portsAt = hostNow(h) + 100;
 			for (unsigned n = 1; n <= nports && up && !hostStopping(h); n++) port(0xff, n, rootTries[n]);

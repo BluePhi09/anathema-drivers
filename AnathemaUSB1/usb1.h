@@ -116,7 +116,8 @@ struct Usb1 {
 	Host *h;
 	Usb1Mem *m;
 	uint32_t pa;
-	bool ohci, up, gone, asleep, clocked, saidOdd;
+	bool ohci, up, gone, asleep, clocked, saidOdd, again;
+	uint64_t againAt;
 	unsigned nports, broken;
 	uint64_t recoverAt, parkedUntil, portsAt, upSince, frameAt;
 	uint32_t frame;
@@ -169,10 +170,10 @@ struct Usb1 {
 		gone = !answers();
 		broken++;
 		// one line for each trouble, not one for each try
-		if (broken <= 1 || broken == 5) hostLog(h, "%s%s", gone ? "the controller does not answer any more" : why, broken == 5 ? ", given up: one try a minute from now on" : ", set up anew");
+		if (broken <= 1 || broken == 5) hostLog(h, "%s%s", gone ? "the controller does not answer any more" : why, broken == 5 ? ", one try every 5 seconds from now on" : ", set up anew");
 		halt();
 		park(8000);
-		recoverAt = hostNow(h) + (broken >= 5 ? 60000 : 500u * broken);
+		recoverAt = hostNow(h) + (broken >= 5 ? 5000 : 500u * broken);      // a try costs little, and somebody waits for his keyboard
 	}
 
 	// the controller has begun `n` more frames, so it no longer holds what was taken out of its lists

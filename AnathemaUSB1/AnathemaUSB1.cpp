@@ -33,6 +33,9 @@ struct Host {
 	IOMemoryMap *map;
 	bool ohci;
 	volatile bool live;             // the controller may raise interrupts, and its registers may be read
+	volatile uint32_t stuck;        // interrupts in a row that could not be switched off or cleared
+	bool off;                       // the interrupt is switched off at the interrupt controller, for good: the clock does the work
+	uint32_t bar, line;             // configuration space, for a controller that lost its power
 	volatile uint32_t storm;        // interrupts since the thread last looked
 	IOLock *lock;
 	bool kick, stop, sleep, running;        // under the lock
@@ -161,6 +164,11 @@ bool hostBack(Host *h)
 {
 	if (h->pci->isInactive() || h->pci->configRead32(kIOPCIConfigVendorID) == 0xffffffff) return false;
 	anaPCIQuiet(h->pci);
+	uint8_t bar = h->ohci ? kIOPCIConfigBaseAddress0 : kIOPCIConfigBaseAddress4;
+	if (h->pci->configRead32(bar) != h->bar) {      // it was without power, and nobody else puts its address back
+		h->pci->configWrite32(bar, h->bar);
+		h->pci->configWrite8(kIOPCIConfigInterruptLine, (uint8_t)h->line);
+	}
 	h->pci->setMemoryEnable(h->ohci);
 	h->pci->setIOEnable(!h->ohci);
 	if (!h->ohci) {
@@ -328,10 +336,12 @@ class AnathemaUSB1 : public IOService {
 			uint32_t on = hostRead(&h, OHCI_INTERRUPT_ENABLE, 4), st = hostRead(&h, OHCI_INTERRUPT_STATUS, 4);
 			if (st == 0xffffffff || !(on & OHCI_MIE) || !(st & on & (OHCI_WDH | OHCI_UE))) return false;
 			*(volatile uint32_t *)(h.map->getVirtualAddress() + OHCI_INTERRUPT_DISABLE) = OHCI_MIE;         // on again in doneQueue()
+			h.stuck = hostRead(&h, OHCI_INTERRUPT_ENABLE, 4) & OHCI_MIE ? h.stuck + 1 : 0;
 		} else {
 			uint32_t st = hostRead(&h, UHCI_STS, 2);
 			if (st == 0xffff || !(st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH)) return false;
 			hostWrite(&h, UHCI_STS, 2, st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH);
+			h.stuck = hostRead(&h, UHCI_STS, 2) & st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH ? h.stuck + 1 : 0;
 		}
 		h.u->irqs++;
 		if (++h.storm > 10000) {                // never comes to rest: from now on by the clock
@@ -340,7 +350,16 @@ class AnathemaUSB1 : public IOService {
 		}
 		return true;
 	}
-	static void action(OSObject *o, IOInterruptEventSource *, int) { ((AnathemaUSB1 *)o)->h.poke(); }
+	static void action(OSObject *o, IOInterruptEventSource *src, int)
+	{
+		Host &h = ((AnathemaUSB1 *)o)->h;
+		if (h.stuck > 100 && !h.off) {  // the controller takes no orders: only the interrupt controller can stop it now
+			h.off = h.u->clocked = true;
+			src->disable();
+			hostLog(&h, "the interrupt can't be cleared: switched off, looking by the clock");
+		}
+		h.poke();
+	}
 
 	void publish()
 	{
@@ -437,7 +456,7 @@ public:
 		PMinit();
 		provider->joinPMtree(this);
 		registerPowerDriver(this, const_cast<IOPMPowerState *>(states), 2);
-		hostLog(&h, "version 1.0.1, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
+		hostLog(&h, "version 1.0.3, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
 		registerService();
 		return true;
 	}
@@ -448,6 +467,8 @@ public:
 		opened = true;
 		h.pci->setMemoryEnable(h.ohci);
 		h.pci->setIOEnable(!h.ohci);
+		h.bar = h.pci->configRead32(h.ohci ? kIOPCIConfigBaseAddress0 : kIOPCIConfigBaseAddress4);
+		h.line = h.pci->configRead8(kIOPCIConfigInterruptLine);
 		h.map = h.pci->mapDeviceMemoryWithRegister(h.ohci ? kIOPCIConfigBaseAddress0 : kIOPCIConfigBaseAddress4);
 		if (!h.map || h.map->getLength() < (h.ohci ? 0x90u : 0x14u)) return "no registers";
 		pool = anaDmaBelow(ANA_DMA_4G, USB1_POOL);
