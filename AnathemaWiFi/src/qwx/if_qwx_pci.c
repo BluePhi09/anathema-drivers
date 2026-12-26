@@ -3163,6 +3163,8 @@ qwx_pci_intr_ctrl_event(struct qwx_pci_softc *psc,
 	base = QWX_DMA_DVA(ring->dmamem);
 	if (ring->rp == rp || rp < base || rp >= base + ring->size)
 		return 0;
+	if ((rp - base) % sizeof(*e))	/* the walk below would pass it, for ever */
+		return 0;
 	if (wp < base || wp >= base + ring->size)
 		return 0;
 
@@ -3256,7 +3258,8 @@ qwx_pci_intr_data_event_tx(struct qwx_pci_softc *psc, struct qwx_mhi_ring_elemen
 		/* PTR contains the entry that was last written */
 		evrp = letoh64(e->ptr);
 		rp = evrp;
-		if (rp < base || rp >= base + ring->size) {
+		if (rp < base || rp >= base + ring->size ||
+		    (rp - base) % sizeof(*e)) {
 			printf("%s: invalid ptr 0x%llx\n",
 			    __func__, rp);
 			break;
@@ -3273,6 +3276,12 @@ qwx_pci_intr_data_event_tx(struct qwx_pci_softc *psc, struct qwx_mhi_ring_elemen
 			    __LINE__, ring->rp, ring->wp, rp);
 			e = qwx_pci_xfer_ring_get_elem(ring, ring->rp);
 			xfer = qwx_pci_xfer_ring_get_data(ring, ring->rp);
+			if (xfer->m == NULL) {
+				/* Never sent: the card named a place ahead */
+				printf("%s: channel %u: nothing at 0x%llx\n",
+				    __func__, chid, ring->rp);
+				break;
+			}
 
 			if (ring->rp == evrp)
 				len = evlen;
@@ -3387,6 +3396,8 @@ qwx_pci_intr_data_event(struct qwx_pci_softc *psc,
 
 	base = QWX_DMA_DVA(ring->dmamem);
 	if (ring->rp == rp || rp < base || rp >= base + ring->size)
+		return 0;
+	if ((rp - base) % sizeof(*e))	/* the walk below would pass it, for ever */
 		return 0;
 
 	bus_dmamap_sync(sc->sc_dmat, QWX_DMA_MAP(ring->dmamem),

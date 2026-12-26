@@ -772,6 +772,7 @@ struct ath11k_hal {
 	/* HAL internal state for all SRNG rings.
 	 */
 	struct hal_srng srng_list[HAL_SRNG_RING_ID_MAX];
+	uint32_t odd_places;	/* the card named that are none */
 
 	/* SRNG configuration table */
 	struct hal_srng_config srng_config[QWX_NUM_SRNG_CFG];

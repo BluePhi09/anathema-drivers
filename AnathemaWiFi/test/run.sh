@@ -143,6 +143,13 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
 clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
+# and the places in the rings that the card names, right and wrong ones
+for x in ring mhi; do
+	clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_${x}_qwx.c \
+		-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_${x}_qwx"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_${x}_qwx"
+done
+NOINC=$t/noinc bash test/mutants_ring.sh
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
 # the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"

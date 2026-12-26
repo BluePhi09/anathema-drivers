@@ -8726,6 +8726,30 @@ qwx_hal_srng_get_max_entries(struct qwx_softc *sc, uint32_t ring_type)
 	return (srng_config->max_size / srng_config->entry_size);
 }
 
+/*
+ * Where the card is in a ring, which it writes to our memory. Everything that walks a ring ends when it gets to exactly
+ * this place: one that is none (outside the ring, or in the middle of an entry) must not get that far, or the walk never
+ * ends. In a ring to the card it can't be past what we wrote either: the entries there are in use. What was there before
+ * stays; the card writes the next one with its next entry.
+ */
+static uint32_t
+qwx_hal_srng_index(struct qwx_softc *sc, struct hal_srng *srng, uint32_t at,
+    uint32_t before)
+{
+	if (at < srng->ring_size && at % srng->entry_size == 0 &&
+	    (srng->ring_dir != HAL_SRNG_DIR_SRC ||
+	    (at + srng->ring_size - before) % srng->ring_size <=
+	    (srng->u.src_ring.hp + srng->ring_size - before) % srng->ring_size))
+		return at;
+	if (!(sc->hal.odd_places & (sc->hal.odd_places + 1)))
+		printf("%s: ring %d: the card says it is at 0x%x of 0x%x: "
+		    "not believed (%u so far)\n", sc->sc_dev.dv_xname,
+		    srng->ring_id, at, srng->ring_size,
+		    sc->hal.odd_places + 1);
+	sc->hal.odd_places++;
+	return before;
+}
+
 uint32_t *
 qwx_hal_srng_dst_get_next_entry(struct qwx_softc *sc, struct hal_srng *srng)
 {
@@ -8762,7 +8786,8 @@ qwx_hal_srng_dst_num_free(struct qwx_softc *sc, struct hal_srng *srng,
 	tp = srng->u.dst_ring.tp;
 
 	if (sync_hw_ptr) {
-		hp = *srng->u.dst_ring.hp_addr;
+		hp = qwx_hal_srng_index(sc, srng, *srng->u.dst_ring.hp_addr,
+		    srng->u.dst_ring.cached_hp);
 		srng->u.dst_ring.cached_hp = hp;
 	} else {
 		hp = srng->u.dst_ring.cached_hp;
@@ -9040,11 +9065,13 @@ qwx_hal_srng_access_begin(struct qwx_softc *sc, struct hal_srng *srng)
 	lockdep_assert_held(&srng->lock);
 #endif
 	if (srng->ring_dir == HAL_SRNG_DIR_SRC) {
-		srng->u.src_ring.cached_tp =
-			*(volatile uint32_t *)srng->u.src_ring.tp_addr;
+		srng->u.src_ring.cached_tp = qwx_hal_srng_index(sc, srng,
+		    *(volatile uint32_t *)srng->u.src_ring.tp_addr,
+		    srng->u.src_ring.cached_tp);
 	} else {
-		srng->u.dst_ring.cached_hp =
-			*(volatile uint32_t *)srng->u.dst_ring.hp_addr;
+		srng->u.dst_ring.cached_hp = qwx_hal_srng_index(sc, srng,
+		    *(volatile uint32_t *)srng->u.dst_ring.hp_addr,
+		    srng->u.dst_ring.cached_hp);
 
 		bus_dmamap_sync(sc->sc_dmat, QWX_DMA_MAP(sc->hal.rdpmem), 0,
 		    QWX_DMA_LEN(sc->hal.rdpmem), BUS_DMASYNC_POSTREAD);
@@ -15754,6 +15781,25 @@ qwx_hal_desc_reo_parse_err(struct qwx_softc *sc, uint32_t *rx_desc,
 	return 0;
 }
 
+/*
+ * The link descriptor the card names by bank and address, or NULL when there is none: both come out of memory the card
+ * writes. (vaddr is declared as caddr_t *, so the distance has to be added to a caddr_t.)
+ */
+static void *
+qwx_dp_link_desc_va(struct qwx_softc *sc, uint32_t bank, uint64_t paddr)
+{
+	struct dp_link_desc_bank *b;
+
+	if (bank >= DP_LINK_DESC_BANKS_MAX)
+		return NULL;
+	b = &sc->dp.link_desc_banks[bank];
+	/* (an address before the bank gives a huge distance) */
+	if (b->mem == NULL || paddr - b->paddr >= b->size ||
+	    (paddr - b->paddr) % HAL_LINK_DESC_SIZE)
+		return NULL;
+	return (caddr_t)b->vaddr + (paddr - b->paddr);
+}
+
 void
 qwx_hal_rx_msdu_link_info_get(void *link_desc, uint32_t *num_msdus,
     uint32_t *msdu_cookies, enum hal_rx_buf_return_buf_manager *rbm)
@@ -15916,7 +15962,6 @@ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
-	struct dp_link_desc_bank *link_desc_banks;
 	enum hal_rx_buf_return_buf_manager rbm;
 	int tot_n_bufs_reaped, ret, i;
 	int n_bufs_reaped[MAX_RADIOS] = {0};
@@ -15936,7 +15981,6 @@ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
 
 	dp = &sc->dp;
 	reo_except = &dp->reo_except_ring;
-	link_desc_banks = dp->link_desc_banks;
 
 	srng = &sc->hal.srng_list[reo_except->ring_id];
 #ifdef notyet
@@ -15956,8 +16000,9 @@ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
 			    sc->sc_dev.dv_xname, ret);
 			continue;
 		}
-		link_desc_va = link_desc_banks[desc_bank].vaddr +
-		    (paddr - link_desc_banks[desc_bank].paddr);
+		link_desc_va = qwx_dp_link_desc_va(sc, desc_bank, paddr);
+		if (link_desc_va == NULL)
+			continue;
 		qwx_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
 		    msdu_cookies, &rbm);
 		if (rbm != HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST &&
@@ -15992,6 +16037,8 @@ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
 
 			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
 			    msdu_cookies[i]);
+			if (mac_id >= sc->num_radios)
+				mac_id = 0;	/* there is one ring for all */
 
 			qwx_dp_process_rx_err_buf(sc, desc, buf_id, drop);
 			n_bufs_reaped[mac_id]++;
@@ -17467,7 +17514,6 @@ qwx_dp_process_rxdma_err(struct qwx_softc *sc, int mac_id, int purge)
 	struct ifnet *ifp = &ic->ic_if;
 	struct dp_srng *err_ring;
 	struct dp_rxdma_ring *rx_ring;
-	struct dp_link_desc_bank *link_desc_banks = sc->dp.link_desc_banks;
 	struct hal_srng *srng;
 	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
 	enum hal_rx_buf_return_buf_manager rbm;
@@ -17503,8 +17549,9 @@ qwx_dp_process_rxdma_err(struct qwx_softc *sc, int mac_id, int purge)
 #if 0
 		ab->soc_stats.rxdma_error[rxdma_err_code]++;
 #endif
-		link_desc_va = link_desc_banks[desc_bank].vaddr +
-		     (paddr - link_desc_banks[desc_bank].paddr);
+		link_desc_va = qwx_dp_link_desc_va(sc, desc_bank, paddr);
+		if (link_desc_va == NULL)
+			continue;
 		qwx_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
 		    msdu_cookies, &rbm);
 
@@ -21488,6 +21535,8 @@ qwx_ce_tx_process_cb(struct qwx_ce_pipe *pipe)
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m = tx_data->m;
 		tx_data->m = NULL;
+		if (m == NULL)
+			continue;
 
 		if ((!pipe->send_cb) || sc->hw_params.credit_flow) {
 			m_freem(m);
@@ -22258,7 +22307,8 @@ qwx_hal_srng_src_num_free(struct qwx_softc *sc, struct hal_srng *srng,
 	hp = srng->u.src_ring.hp;
 
 	if (sync_hw_ptr) {
-		tp = *srng->u.src_ring.tp_addr;
+		tp = qwx_hal_srng_index(sc, srng, *(volatile uint32_t *)
+		    srng->u.src_ring.tp_addr, srng->u.src_ring.cached_tp);
 		srng->u.src_ring.cached_tp = tp;
 	} else {
 		tp = srng->u.src_ring.cached_tp;
@@ -22476,6 +22526,9 @@ qwx_ce_recv_process_cb(struct qwx_ce_pipe *pipe)
 	    &nbytes) == 0) {
 		struct qwx_rx_data *rx_data = transfer_context;
 
+		/* A place without a buffer: the card is further than it can be */
+		if (rx_data == NULL || rx_data->m == NULL)
+			continue;
 		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 		m = rx_data->m;
 		rx_data->m = NULL;
