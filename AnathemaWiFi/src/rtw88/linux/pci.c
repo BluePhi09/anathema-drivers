@@ -14,6 +14,7 @@
 #include "ps.h"
 #include "debug.h"
 #include "mac.h"
+#include "../rtw88_card.h"	/* ANX */
 
 static bool rtw_disable_msi;
 static bool rtw_pci_disable_aspm;
@@ -525,12 +526,19 @@ static void rtw_pci_dma_reset(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtwpci->rx_tag = 0;
 }
 
+/* ANX: may the card use the bus */
+void rtw88_bus(struct rtw_dev *rtwdev, bool on)
+{
+	rtw_os_bus_master(((struct rtw_pci *)rtwdev->priv)->pdev->os, on);
+}
+
 static int rtw_pci_setup(struct rtw_dev *rtwdev)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 
 	rtw_pci_reset_trx_ring(rtwdev);
 	rtw_pci_dma_reset(rtwdev, rtwpci);
+	rtw88_bus(rtwdev, true);	/* ANX: not before it has our rings */
 
 	return 0;
 }
@@ -594,6 +602,7 @@ static void rtw_pci_stop(struct rtw_dev *rtwdev)
 
 	synchronize_irq(pdev->irq);
 	rtw_pci_napi_stop(rtwdev);
+	rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */
 
 	spin_lock_bh(&rtwpci->irq_lock);
 	rtw_pci_dma_release(rtwdev, rtwpci);
@@ -957,6 +966,8 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	bd_idx = rtw_read32(rtwdev, bd_idx_addr);
 	cur_rp = bd_idx >> 16;
 	cur_rp &= TRX_BD_IDX_MASK;
+	if (cur_rp >= ring->r.len)	/* ANX: a card that is gone reads as all ones */
+		return;
 	rp_idx = ring->r.rp;
 	if (cur_rp >= ring->r.rp)
 		count = cur_rp - ring->r.rp;
@@ -1011,6 +1022,33 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	}
 
 	ring->r.rp = cur_rp;
+}
+
+/* ANX: the station code's questions (rtw88_card.c). Not the beacon's queue and the commands', which have none of its frames */
+bool rtw_pci_rings_sent(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+
+	for (u8 q = 0; q < RTK_MAX_TX_QUEUE_NUM; q++)
+		if (q != RTW_TX_QUEUE_BCN && q != RTW_TX_QUEUE_H2C &&
+		    __pci_get_hw_tx_ring_rp(rtwdev, q) != rtwpci->tx_rings[q].r.wp)
+			return false;
+	return true;
+}
+
+u32 rtw_pci_look_at_rings(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	u32 n = 0;
+
+	for (u8 q = 0; q < RTK_MAX_TX_QUEUE_NUM; q++) {
+		if (q == RTW_TX_QUEUE_BCN || q == RTW_TX_QUEUE_H2C)
+			continue;
+		n += skb_queue_len(&rtwpci->tx_rings[q].queue);
+		rtw_pci_tx_isr(rtwdev, rtwpci, q);
+		n -= skb_queue_len(&rtwpci->tx_rings[q].queue);
+	}
+	return n;
 }
 
 static void rtw_pci_rx_isr(struct rtw_dev *rtwdev)
@@ -1598,6 +1636,7 @@ err_out:
 
 static void rtw_pci_destroy(struct rtw_dev *rtwdev, struct pci_dev *pdev)
 {
+	rtw88_bus(rtwdev, false);	/* ANX */
 	rtw_pci_deinit(rtwdev);
 	rtw_pci_io_unmapping(rtwdev, pdev);
 }

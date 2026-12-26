@@ -16,6 +16,7 @@
 #include "ps.h"
 #include "phy.h"
 #include "mac.h"
+#include "../rtw88_card.h"	/* ANX */
 
 static const struct rtw_hw_reg_desc fw_h2c_regs[] = {
 	{REG_FWIMR, MASKDWORD, "FWIMR"},
@@ -431,6 +432,7 @@ static void rtw_fw_send_h2c_command_register(struct rtw_dev *rtwdev,
 				       !((box_state >> box) & 0x1), 100, 3000,
 				       false, rtwdev, REG_HMETFR);
 
+	rtw88_command_taken(!ret);	/* ANX */
 	if (ret) {
 		rtw_err(rtwdev, "failed to send h2c command\n");
 		rtw_fw_dump_dbg_info(rtwdev);
@@ -487,6 +489,7 @@ static void rtw_fw_send_h2c_command(struct rtw_dev *rtwdev,
 				       !((box_state >> box) & 0x1), 100, 3000,
 				       false, rtwdev, REG_HMETFR);
 
+	rtw88_command_taken(!ret);	/* ANX */
 	if (ret) {
 		rtw_err(rtwdev, "failed to send h2c command\n");
 		return;

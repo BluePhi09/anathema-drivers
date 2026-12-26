@@ -20,6 +20,7 @@
 #include "sar.h"
 #include "sdio.h"
 #include "led.h"
+#include "../rtw88_card.h"	/* ANX */
 
 bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
@@ -638,6 +639,15 @@ void rtw_fw_recovery(struct rtw_dev *rtwdev)
 }
 EXPORT_SYMBOL(rtw_fw_recovery);
 
+/* ANX: the station goes without sta_remove() once the card is given up, and its memory with it */
+void rtw88_lose_station(struct rtw_dev *rtwdev)
+{
+	lockdep_assert_held(&rtwdev->mutex);
+	rtw_iterate_stas_atomic(rtwdev, rtw_reset_sta_iter, rtwdev);
+	rtw_iterate_vifs_atomic(rtwdev, rtw_reset_vif_iter, rtwdev);
+	rtw88_station_lost();
+}
+
 static void __fw_recovery_work(struct rtw_dev *rtwdev)
 {
 	int ret = 0;
@@ -665,8 +675,7 @@ free:
 	rcu_read_lock();
 	rtw_iterate_keys_rcu(rtwdev, NULL, rtw_reset_key_iter, rtwdev);
 	rcu_read_unlock();
-	rtw_iterate_stas_atomic(rtwdev, rtw_reset_sta_iter, rtwdev);
-	rtw_iterate_vifs_atomic(rtwdev, rtw_reset_vif_iter, rtwdev);
+	rtw88_lose_station(rtwdev);	/* ANX: the two lines there */
 	bitmap_zero(rtwdev->hw_port, RTW_PORT_NUM);
 	rtw_enter_ips(rtwdev);
 }
@@ -1340,7 +1349,7 @@ int rtw_wait_firmware_completion(struct rtw_dev *rtwdev)
 	if (!fw->firmware)
 		ret = -EINVAL;
 
-	if (chip->wow_fw_name) {
+	if (0) {	/* ANX: that one is never loaded (rtw_core_init) */
 		fw = &rtwdev->wow_fw;
 		wait_for_completion(&fw->completion);
 		if (!fw->firmware)
@@ -1399,7 +1408,7 @@ int rtw_power_on(struct rtw_dev *rtwdev)
 
 	ret = rtw_download_firmware(rtwdev, fw);
 	if (ret) {
-		rtw_err(rtwdev, "failed to download firmware\n");
+		rtw_err(rtwdev, "the card did not take its firmware, %s (%d)\n", rtwdev->chip->fw_name, ret);	/* ANX: which */
 		goto err_off;
 	}
 
@@ -1438,6 +1447,7 @@ err_off:
 	rtw_mac_power_off(rtwdev);
 
 err:
+	rtw88_bus(rtwdev, false);	/* ANX */
 	return ret;
 }
 EXPORT_SYMBOL(rtw_power_on);
@@ -1944,7 +1954,7 @@ static int rtw_chip_efuse_enable(struct rtw_dev *rtwdev)
 
 	ret = rtw_download_firmware(rtwdev, fw);
 	if (ret) {
-		rtw_err(rtwdev, "failed to download firmware\n");
+		rtw_err(rtwdev, "the card did not take its firmware, %s (%d)\n", rtwdev->chip->fw_name, ret);	/* ANX: which */
 		goto err_off;
 	}
 
@@ -1954,6 +1964,7 @@ err_off:
 	rtw_mac_power_off(rtwdev);
 
 err:
+	rtw88_bus(rtwdev, false);	/* ANX */
 	return ret;
 }
 
@@ -2199,7 +2210,7 @@ int rtw_core_init(struct rtw_dev *rtwdev)
 		goto out;
 	}
 
-	if (chip->wow_fw_name) {
+	if (0) {	/* ANX: macOS never asks this card to wake it, so its other firmware isn't needed */
 		ret = rtw_load_firmware(rtwdev, RTW_WOWLAN_FW);
 		if (ret) {
 			rtw_warn(rtwdev, "no wow firmware loaded\n");
@@ -2274,6 +2285,7 @@ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw)
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(hw, FETCHED_IS_DONE);	/* ANX */
 	ieee80211_hw_set(hw, SUPPORTS_PS);
 	ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
 	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);

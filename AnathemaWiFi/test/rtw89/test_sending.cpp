@@ -223,6 +223,21 @@ int main()
 		for (s = 0; s < 20 && !card_given_up(); s++) { for (int i = 0; i < 1000; i++) IOSleep(1); card_second(); }
 		T(s >= 10 && s <= 15, "a card that sends nothing: %d s", s);
 	}
+	{       /* more at once than the card may have, and then macOS has nothing more: no later frame pushes them along */
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		unsigned long all = 0; unsigned ms = 0;
+		for (int i = 0; i < 10; i++) {
+			memset(&card_seen, 0, sizeof card_seen);
+			card_limit(32); was = offered;
+			load = true; offer(300); load = false; b->service();
+			all = offered - was;
+			for (ms = 0; ms < 200 && card_seen.data < all; ms++) IOSleep(1);
+			if (card_seen.data != all) break;
+		}
+		T(all > 100 && card_seen.data == all, "of %lu frames handed over at once %lu are sent after %u ms", all, card_seen.data, ms);
+		clean("many at once");
+	}
 	{       /* a slow link, sending all the time: the answer to message 1 finds few frames before it */
 		joined(); clean("before the slow link");
 		per = 1; every = 30; load = true;

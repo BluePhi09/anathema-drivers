@@ -36,7 +36,8 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_sca
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
-for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
+# (ath9k and rtw88 are Rtw89Backend.cpp under another name)
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
@@ -66,6 +67,8 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
+# its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
+bash test/rtw88/run.sh
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"

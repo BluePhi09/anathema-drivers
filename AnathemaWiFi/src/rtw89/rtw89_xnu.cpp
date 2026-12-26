@@ -113,6 +113,26 @@ uint64_t deadlineIn(uint64_t ns)
 	return at;
 }
 
+#ifdef RTW_XNU_CHIP_H                           /* other chips on the same glue (rtw88) */
+#include RTW_XNU_CHIP_H
+#else
+constexpr size_t kBarNeeded = 0x20000;
+constexpr uint8_t kBar = kIOPCIConfigBaseAddress2;
+constexpr const char *kMaker = "Realtek";
+
+/* the card's transfers off (R_AX_HAXI_INIT_CFG1: B_AX_STOP_AXI_MST, B_AX_RXHCI_EN_V1, B_AX_TXHCI_EN_V1) */
+void haltTransfers(volatile uint8_t *bar)
+{
+	volatile uint32_t *haxi = (volatile uint32_t *)(bar + 0x1000);
+	uint32_t was = *haxi;
+	if (was != 0xffffffff) {
+		*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);
+		(void)*haxi;
+		IOSleep(1);
+	}
+}
+#endif
+
 bool start()
 {
 	card.lock = IOLockAlloc();
@@ -122,20 +142,13 @@ bool start()
 		return false;
 	anaPCIQuiet(card.pci);                  /* (on: rtw89_pci_ops_mac_pre_init_ax()) */
 	card.pci->setMemoryEnable(true);
-	card.map = card.pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
-	if (!card.map || card.map->getLength() < 0x20000) {
-		LOG("no usable BAR2");
+	card.map = card.pci->mapDeviceMemoryWithRegister(kBar);
+	if (!card.map || card.map->getLength() < kBarNeeded) {
+		LOG("no usable BAR%u (%llu bytes)", (kBar - kIOPCIConfigBaseAddress0) / 4u, card.map ? (unsigned long long)card.map->getLength() : 0ULL);
 		return false;
 	}
-	/* registering a message interrupt switches bus mastering on, and the card may hold the rings of an earlier system:
-	 * its transfers off before that (R_AX_HAXI_INIT_CFG1: B_AX_STOP_AXI_MST, B_AX_RXHCI_EN_V1, B_AX_TXHCI_EN_V1) */
-	volatile uint32_t *haxi = (volatile uint32_t *)(card.map->getVirtualAddress() + 0x1000);
-	uint32_t was = *haxi;
-	if (was != 0xffffffff) {
-		*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);
-		(void)*haxi;
-		IOSleep(1);
-	}
+	/* registering a message interrupt switches bus mastering on, and the card may hold the rings of an earlier system */
+	haltTransfers((volatile uint8_t *)card.map->getVirtualAddress());
 	/* before the card's own interrupt: whatever that starts may kick */
 	card.soft = IOInterruptEventSource::interruptEventSource(card.target, onSoft);
 	card.poller = IOTimerEventSource::timerEventSource(card.target, onTimer);
@@ -188,7 +201,7 @@ void rtw_xnu_reserve(void)
 bool rtw_xnu_attach(IOPCIDevice *pci, void (*service)(void *), void *ctx)
 {
 	if (!OSCompareAndSwap(0, 1, &taken)) {
-		LOG("a second Realtek card: only one is driven");
+		LOG("a second %s card: only one is driven", kMaker);
 		return false;
 	}
 	bzero(&card, sizeof card);

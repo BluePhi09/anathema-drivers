@@ -7,6 +7,15 @@
  */
 #ifndef RTW88_80211_H
 #define RTW88_80211_H
+#include "rtw88_names.h"
+/* Linux says so on every little-endian machine. Without it main.h silently lays out the fuses' transmit power and the conditions in the
+ * register tables the other way round, and the tables' marks are taken for registers (test/rtw88 sees the writes) */
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "written for little-endian machines"
+#endif
+#ifndef __LITTLE_ENDIAN
+#define __LITTLE_ENDIAN 1234
+#endif
 #include "../rtw89/rtw89_80211.h"
 
 /* ---- frames and capabilities ---- */
@@ -43,8 +52,9 @@ _Static_assert(offsetof(struct ieee80211_tx_info, status.ampdu_len) < offsetof(s
 /* ---- calls into the station code ---- */
 struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw, struct ieee80211_txq *q);
 void ieee80211_stop_queue(struct ieee80211_hw *hw, int ac); void ieee80211_wake_queue(struct ieee80211_hw *hw, int ac);
+struct ieee80211_sta *rtw88_station(void);		/* while rtw88 knows it (sta_add) */
 static inline struct ieee80211_sta *ieee80211_find_sta_by_ifaddr(struct ieee80211_hw *hw, const u8 *addr, const u8 *own)
-{ struct ieee80211_sta *s = rtw_first_sta(hw); (void)own; return s && ether_addr_equal(s->addr, addr) ? s : NULL; }
+{ struct ieee80211_sta *s = rtw88_station(); (void)hw; (void)own; return s && ether_addr_equal(s->addr, addr) ? s : NULL; }
 
 /* ---- locks, waiting, timers ---- */
 /* rtw88 holds this one while it sleeps, unlike the spin locks: so it has to be real */
@@ -80,15 +90,16 @@ struct seq_file;
 static inline void rtw88_random_addr(u8 *a)
 { u32 r[2] = { get_random_u32(), get_random_u32() }; memcpy(a, r, 6); a[0] = (u8)((a[0] & 0xfe) | 2); }	/* not a group, locally given */
 #define is_valid_ether_addr(a) (!is_multicast_ether_addr(a) && !is_zero_ether_addr(a))
+int strncmp(const char *a, const char *b, size_t n);
 /* the files are in the kext or on the disk already: nothing to wait for */
 static inline int rtw88_firmware_now(const char *name, struct device *d, void *ctx, void (*done)(const struct firmware *, void *))
-{ const struct firmware *fw = NULL; if (request_firmware(&fw, name, d)) fw = NULL; done(fw, ctx); return 0; }
+{ const struct firmware *fw = NULL; if (request_firmware(&fw, strncmp(name, "rtw88/", 6) ? name : name + 6, d)) fw = NULL; done(fw, ctx); return 0; }
 #define request_firmware_nowait(m, uevent, name, d, g, ctx, done) rtw88_firmware_now(name, d, ctx, done)
 /* one antenna only, for the sake of Bluetooth: the station code has no action frame for it, and the rates see to it */
 enum { IEEE80211_SMPS_OFF, IEEE80211_SMPS_STATIC };
 #define ieee80211_request_smps(v, link, mode) ((void)(v))
 
-/* rtw88 is written for mac80211's older calls: its table has a type of its own, and rtw88_extra.c puts one of rtw89's in front */
+/* rtw88 is written for mac80211's older calls: its table has a type of its own, and rtw88_mac.c puts one of rtw89's in front */
 #define RTW88_SAME(f) __typeof__(((struct ieee80211_ops *)NULL)->f) f
 struct rtw88_mac_ops {
 	RTW88_SAME(add_chanctx); RTW88_SAME(remove_chanctx); RTW88_SAME(change_chanctx); RTW88_SAME(switch_vif_chanctx);
@@ -109,9 +120,19 @@ void rtw88_tx_status(struct ieee80211_hw *hw, struct sk_buff *s);	/* probes of o
 void rtw88_free_txskb(struct ieee80211_hw *hw, struct sk_buff *s);
 #ifndef RTW88_EXTRA_C
 #define ieee80211_ops rtw88_mac_ops
+#undef rtw_sta_remove			/* Realtek has one, and the station code another */
+#define rtw_sta_remove rtw88_core_sta_remove
+#undef rtw_first_sta
+#undef ieee80211_find_sta
+#undef ieee80211_iterate_stations_atomic
+#define rtw_first_sta(hw) rtw88_station()
+#define ieee80211_find_sta(vif, addr) ((void)(vif), ieee80211_find_sta_by_ifaddr(NULL, addr, NULL))
+#define ieee80211_iterate_stations_atomic(hw, f, arg) do { struct ieee80211_sta *s__ = rtw88_station(); if (s__) f(arg, s__); } while (0)
+#undef ieee80211_alloc_hw
 #define ieee80211_alloc_hw rtw88_alloc_hw
 #undef ieee80211_tx_status_irqsafe
 #define ieee80211_tx_status_irqsafe(h, s) rtw88_tx_status(h, s)
+#undef ieee80211_free_txskb
 #define ieee80211_free_txskb rtw88_free_txskb
 #endif
 #endif

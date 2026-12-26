@@ -3,6 +3,7 @@
 #include <stdint.h>
 extern size_t host_mem; extern int host_quiet; extern uint8_t host_cfg[4096]; extern const char *host_fw_dir;
 extern unsigned host_logs; extern char host_last[512];	/* messages of the driver, and the last one */
+extern const char *host_awaits; extern unsigned host_heard;	/* how many held this text */
 void host_threads(void);
 /* the made-up card (test_pci.c): its registers are functions, and it finds the driver's memory by bus address only */
 extern char host_bar[1 << 20]; extern volatile int host_kicked; extern int host_dma_fail; extern unsigned host_dma_blocks;

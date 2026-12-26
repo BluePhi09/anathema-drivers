@@ -7,6 +7,7 @@
 #include "fw.h"
 #include "ps.h"
 #include "debug.h"
+#include "../rtw88_card.h"	/* ANX */
 
 static
 void rtw_tx_stats(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
@@ -181,16 +182,13 @@ void rtw_tx_report_purge_timer(struct timer_list *t)
 	struct rtw_dev *rtwdev = timer_container_of(rtwdev, t,
 						    tx_report.purge_timer);
 	struct rtw_tx_report *tx_report = &rtwdev->tx_report;
-	unsigned long flags;
 
 	if (skb_queue_len(&tx_report->queue) == 0)
 		return;
 
 	rtw_warn(rtwdev, "failed to get tx report from firmware\n");
 
-	spin_lock_irqsave(&tx_report->q_lock, flags);
-	skb_queue_purge(&tx_report->queue);
-	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+	rtw_tx_report_give_back(rtwdev);	/* ANX: was skb_queue_purge(); the station code counts them */
 }
 
 void rtw_tx_report_enqueue(struct rtw_dev *rtwdev, struct sk_buff *skb, u8 sn)
@@ -230,6 +228,19 @@ static void rtw_tx_report_tx_status(struct rtw_dev *rtwdev,
 		info->flags &= ~IEEE80211_TX_STAT_ACK;
 
 	ieee80211_tx_status_irqsafe(rtwdev->hw, skb);
+}
+
+/* ANX */
+u32 rtw_tx_report_give_back(struct rtw_dev *rtwdev)
+{
+	struct sk_buff *skb;
+	u32 n = 0;
+
+	while ((skb = skb_dequeue(&rtwdev->tx_report.queue))) {
+		rtw_tx_report_tx_status(rtwdev, skb, false);
+		n++;
+	}
+	return n;
 }
 
 void rtw_tx_report_handle(struct rtw_dev *rtwdev, struct sk_buff *skb, int src)
