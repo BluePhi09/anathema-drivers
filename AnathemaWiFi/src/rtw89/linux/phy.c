@@ -3505,7 +3505,7 @@ void rtw89_phy_c2h_rfk_tas_pwr(struct rtw89_dev *rtwdev,
 	if (!tas->enable || src == RTW89_SAR_SOURCE_NONE)
 		return;
 
-	cur_idx = le32_to_cpu(content->cur_idx);
+	cur_idx = min_t(u32, le32_to_cpu(content->cur_idx), ARRAY_SIZE(content->txpwr_history));	/* ANX: bounded */
 	for (i = 0; i < cur_idx; i++) {
 		txpwr = le16_to_cpu(content->txpwr_history[i]);
 		linear += rtw89_db_quarter_to_linear(txpwr);
@@ -3854,7 +3854,7 @@ static void rtw89_phy_c2h_rfk_log(struct rtw89_dev *rtwdev, struct sk_buff *c2h,
 	struct rtw89_c2h_rf_log_hdr *log_hdr;
 	void *log_ptr = c2h_hdr;
 	u16 content_len;
-	u16 chunk_len;
+	u32 chunk_len;		/* ANX: was u16: 0xfffc and the header made 0, and the loop below never ended */
 	bool handled;
 
 	log_ptr += sizeof(*c2h_hdr);

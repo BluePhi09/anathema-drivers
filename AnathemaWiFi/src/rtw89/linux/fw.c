@@ -9082,6 +9082,11 @@ static void rtw89_fw_c2h_parse_attr(struct sk_buff *c2h)
 	attr->class = le32_get_bits(hdr->w0, RTW89_C2H_HDR_W0_CLASS);
 	attr->func = le32_get_bits(hdr->w0, RTW89_C2H_HDR_W0_FUNC);
 	attr->len = le32_get_bits(hdr->w1, RTW89_C2H_HDR_W1_LEN);
+	/* ANX: the handlers take the header off this length and read their structures without looking: no longer than what
+	 * the card sent, no shorter than the header, and what is missing at the end reads as zeros
+	 */
+	attr->len = clamp_t(u32, attr->len, sizeof(*hdr), c2h->len);
+	memset(skb_tail_pointer(c2h), 0, min_t(u32, skb_tailroom(c2h), 256));
 }
 
 static bool rtw89_fw_c2h_chk_atomic(struct rtw89_dev *rtwdev,
@@ -9105,6 +9110,10 @@ static bool rtw89_fw_c2h_chk_atomic(struct rtw89_dev *rtwdev,
 void rtw_firmware_spoke(struct rtw89_dev *rtwdev, const struct sk_buff *c2h);	/* ANX: rtw89_watch.c */
 void rtw89_fw_c2h_irqsafe(struct rtw89_dev *rtwdev, struct sk_buff *c2h)
 {
+	if (c2h->len < sizeof(struct rtw89_c2h_hdr)) {	/* ANX */
+		dev_kfree_skb_any(c2h);
+		return;
+	}
 	rtw_firmware_spoke(rtwdev, c2h);	/* ANX */
 	rtw89_fw_c2h_parse_attr(c2h);
 	if (!rtw89_fw_c2h_chk_atomic(rtwdev, c2h))

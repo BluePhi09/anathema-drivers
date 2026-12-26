@@ -16717,6 +16717,7 @@ qwx_dp_rx_h_mpdu(struct qwx_softc *sc, struct qwx_rx_msdu *msdu,
 	struct ath11k_peer *peer;
 	struct rx_attention *rx_attention;
 	uint32_t err_bitmap;
+	uint8_t *hdr;
 
 	/* PN for multicast packets will be checked in net80211 */
 	fill_crypto_hdr = qwx_dp_rx_h_attn_is_mcbc(sc, rx_desc);
@@ -16784,6 +16785,11 @@ qwx_dp_rx_h_mpdu(struct qwx_softc *sc, struct qwx_rx_msdu *msdu,
 #if 0
 	ath11k_dp_rx_h_csum_offload(ar, msdu);
 #endif
+	hdr = qwx_dp_rx_h_80211_hdr(sc, rx_desc);
+	if (!qwx_rx_key_ok(&sc->sc_rx_mpdu[msdu->ring], msdu->is_first_msdu,
+	    hdr, ieee80211_get_hdrlen((struct ieee80211_frame *)hdr),
+	    msdu->seq_no, msdu->peer_id, msdu->tid) && is_decrypted)
+		return EPERM;
 	if (is_decrypted && (msdu->is_mcbc || msdu->keep_iv)) {
 		/*
 		 * The packet number of a group frame is the host's to check
@@ -16791,8 +16797,6 @@ qwx_dp_rx_h_mpdu(struct qwx_softc *sc, struct qwx_rx_msdu *msdu,
 		 * on the air is in the descriptor: keep its CCMP header for
 		 * qwx_glue_data_rx().
 		 */
-		uint8_t *hdr = qwx_dp_rx_h_80211_hdr(sc, rx_desc);
-
 		memcpy(&msdu->m->m_aux[0], hdr +
 		    ieee80211_get_hdrlen((struct ieee80211_frame *)hdr), 8);
 		msdu->m->m_aux[1] = 1;
@@ -16901,6 +16905,7 @@ qwx_dp_rx_h_null_q_desc(struct qwx_softc *sc, struct qwx_rx_msdu *msdu,
 	msdu->seq_no = qwx_dp_rx_h_mpdu_start_seq_no(sc, msdu->rx_desc);
 	msdu->tid = qwx_dp_rx_h_mpdu_start_tid(sc, msdu->rx_desc);
 	msdu->keep_iv = 1;	/* no reorder queue has checked its PN */
+	msdu->ring = DP_REO_DST_RING_MAX;
 
 	return qwx_dp_rx_h_mpdu(sc, msdu, msdu->rx_desc);
 }
@@ -17093,6 +17098,7 @@ try_again:
 		    desc->info0);
 
 		msdu->keep_iv = 0;
+		msdu->ring = ring_id;
 		msdu->mac_id = mac_id;
 		TAILQ_INSERT_TAIL(&msdu_list[mac_id], msdu, entry);
 

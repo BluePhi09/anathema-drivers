@@ -26,6 +26,9 @@ clang $CF test/test_rx_frame.c -o "$t/test_rx_frame"
 "$t/test_rx_frame"
 clang++ -std=gnu++17 $CF test/test_scan_channel.cpp -o "$t/test_scan_channel"
 "$t/test_scan_channel"
+clang $CF -c src/iwl/fw.c -o "$t/fw_versions.o"
+clang++ -std=gnu++17 $CF "$t/fw_versions.o" test/test_fw_versions.cpp -o "$t/test_fw_versions"
+"$t/test_fw_versions" ${BE_FW:-}                  # real files, optional: BE_FW="FILE..."
 clang++ -std=gnu++17 $CF test/test_scd_queue.cpp -o "$t/test_scd_queue"
 "$t/test_scd_queue"
 clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
@@ -34,6 +37,10 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
+MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)
@@ -63,12 +70,16 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_scan_key.cpp $O -o "$t/test_scan_key"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
+# and numbers out of range from a card, or one that is gone
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_bounds.cpp $O -o "$t/test_bounds"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_bounds"
 # the tester report: no names, no addresses
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
 # its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
-bash test/rtw88/run.sh
+bash test/rtw88/run.sh || { [ $? = 2 ] && [ -z "${RTW88_FW:-}" ] || exit 1; }	# 2: only compiled, for want of the firmware; it has said so
 # the gate every frame passes, with real threads
 clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 "$t/test_gate"
@@ -91,6 +102,10 @@ OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_pieces.cpp $O -o "$t/test_pieces"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_pieces"
 OBJS=$O INC=$t/rekey bash test/mutants_pieces.sh
+# a new group key there, on a chip that says which key a frame was under, one that doesn't, and one that is wrong
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_groupkey.cpp $O -o "$t/test_groupkey"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_groupkey"
+OBJS=$O INC=$t/rekey bash test/mutants_groupkey.sh
 # and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
 O=
 for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
@@ -98,6 +113,8 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# a slot that lost its power: what is kept and when it is written back
+bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
 sh test/host/forward.sh "$t/rekey"
 OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,wpa,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
@@ -105,5 +122,27 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
 done
+# and through qwx.c itself, from the chip's descriptor on
+mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_rxkey_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_rxkey_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
+# and the register of the fuse power, with answers that cannot be right
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
+# the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_bz"
+# a wrong answer about the country, on every generation: the card's own channels, one line, and it goes on
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_country.cpp $OI -o "$t/test_country"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
+OBJS=$OI INC=$t/rekey bash test/mutants_bz.sh
+# both front ends match the same cards, each Intel one has a row
+python3 -I test/test_ids.py
+python3 -I test/test_names.py

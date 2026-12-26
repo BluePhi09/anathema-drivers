@@ -4,6 +4,7 @@
 #   bash tools/m27/kext/portable/build.sh tools/m27/kext/AnxWiFi80211
 #   IWL_FW_DIR=dir with the Intel firmware files (default /usr/lib/firmware), or IWL_FW=one file: as
 #   ../AnathemaWiFi/build.sh; embedded in the local build only.
+#   WIFI7=1 embeds the BE200's and BE201's files too, as there.
 #   NO_INTEL=1 builds without the Intel backend (mock only).
 set -e
 cd "$(dirname "$0")"
@@ -26,7 +27,7 @@ if [ -z "${NO_INTEL:-}" ]; then
 	# WIFI_FW=files: as ../AnathemaWiFi/build.sh
 	if [ "${WIFI_FW:-}" = files ]; then MT76_FW_DIR=none; RTW89_FW_DIR=none; RTW88_FW_DIR=none; QWX_FW_DIR=none
 	elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
-	else for n in $(python3 -I $INTEL/src/iwl/fw_blob.py --names); do
+	else for n in $(python3 -I $INTEL/src/iwl/fw_blob.py --names; [ -z "${WIFI7:-}" ] || python3 -I $INTEL/src/iwl/fw_blob.py --names-wifi7); do
 		for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
 	done; fi
 	[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW, or NO_INTEL=1)" >&2; exit 1; }
@@ -49,12 +50,14 @@ python3 -I $INTEL/../shared/fw_pins.py $B/fw_pins.c; F0=$F; F="$F -I$INTEL/../sh
 cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/../shared/fw_file.cpp fw_file; F=$F0
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
-# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's file: Realtek RTL8852CE
+# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's files: Realtek RTL8852CE, RTL8852AE
 [ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 # RTW88_FW_DIR=dir with linux-firmware's rtw88/*_fw.bin, unpacked: RTL8821CE, 8822BE, 8822CE, 8723DE
 [ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }
 # Atheros AR9380, 9485, 9580, 9462, QCA9565, AR1111: no firmware, always in
 [ -n "${NO_INTEL:-}" ] || { . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"; }
+# Qualcomm QCA6164, 6174, 9377: their firmware always from the disk
+[ -n "${NO_INTEL:-}" ] || { . $SRC/ath10k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH10K"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue

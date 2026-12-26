@@ -13,10 +13,18 @@
 #include "AnxWiFiController.h"
 #include "AnxStaInterface.h"
 #include "../../shared/fw_file.h"
+#include "../../shared/start_again.h"
 #include "../../shared/anx_off.h"
 #include "../../shared/pci_quiet.h"
 
 using namespace anxwifi;
+
+static uint64_t uptimeMs()
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000;
+}
 
 OSDefineMetaClassAndStructors(AnxWiFiBus, IOService)
 
@@ -262,6 +270,7 @@ bool AnxWiFiController::start(IOService *provider)
 			ALOG("the radio is switched off");
 		} else if (r) {
 			ALOG("backend power on failed (%d)", r);
+			startAgain = !useMock;
 			goto fail;
 		}
 	}
@@ -304,19 +313,33 @@ bool AnxWiFiController::start(IOService *provider)
 		else
 			reregistered = true;
 	}
+	if (!useMock)
+		anxStarted(provider);
 	ALOG("started; radio off until userspace turns it on");
 	return true;
 
 fail:
 	ALOG("start failed: undoing the setup");
 	teardown(provider);
-	anxFwAwait(provider, "AnxWiFi80211");   /* if only its firmware was missing, it is matched again with it */
+	/* if only its firmware was missing, it is matched again with it; a card that did not start, after a pause */
+	if (!anxFwAwait(provider, "AnxWiFi80211") && startAgain)
+		anxStartAgain(provider, "AnxWiFi80211");
 	return false;
 }
 
 void AnxWiFiController::stop(IOService *provider)
 {
 	teardown(provider);
+}
+
+IOReturn AnxWiFiController::quietGated()
+{
+	going = true;
+	IOTimerEventSource *t[] = { nameTimer, repostTimer, joinTimer, testTimer, restartTimer, lqmTimer };
+	for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++)
+		if (t[i])
+			t[i]->disable();
+	return kIOReturnSuccess;
 }
 
 /*
@@ -327,6 +350,10 @@ void AnxWiFiController::stop(IOService *provider)
  */
 void AnxWiFiController::teardown(IOService *provider)
 {
+	/* their handlers use the interface and the backend, which go below: one that runs ends first (a restart of the card takes
+	 * seconds), none begins after. They are released further down, as the backend signals evSource until it is deleted */
+	if (wq)
+		wq->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnxWiFiController::quietGated), this);
 	if (be) {
 		be->disconnect(3);
 		be->powerOff();
@@ -464,19 +491,35 @@ void AnxWiFiController::drain(IOInterruptEventSource *, int)
 
 /*
  * The backend stopped (a firmware error): start it again and say the radio is back, so that airportd and WCL scan and
- * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Five tries in
- * a row; a switch off and on by the user tries again.
+ * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Tries for ten
+ * minutes (anx_restart.h); a switch off and on by the user begins anew. failed: the running card failed, else it may
+ * run again (radio switch, heat, the machine slept).
  */
-void AnxWiFiController::restartLater()
+void AnxWiFiController::restartLater(bool failed)
 {
 	stopScan();
-	if (!radioOn || restartFails >= 5)
+	if (!failed)
+		restartFails = 0;
+	/* restartFails: the start itself failed, and said so here too */
+	unsigned wait = failed && !restartFails ? shortRuns.failed(uptimeMs()) : anxRestartWait(restartFails);
+	if (!radioOn || !wait)
 		return;
+	if (failed && !restartFails && shortRuns.count)
+		ALOG("the card failed again soon after its restart (%d in a row): next start in %u s", shortRuns.count, wait / 1000);
 	postDriverAvailable(false);
-	restartTimer->setTimeoutMS(500);
+	restartTimer->setTimeoutMS(wait);
 }
 
-void AnxWiFiController::restartTick(IOTimerEventSource *t)
+/* a start failed: the next one after a longer pause */
+void AnxWiFiController::startFailed()
+{
+	if (unsigned wait = anxRestartWait(++restartFails))
+		restartTimer->setTimeoutMS(wait);
+	else
+		ALOG("the card does not restart: giving up until Wi-Fi is switched off and on");
+}
+
+void AnxWiFiController::restartTick(IOTimerEventSource *)
 {
 	if (!radioOn || !iface || be->isPoweredOn())
 		return;
@@ -485,13 +528,11 @@ void AnxWiFiController::restartTick(IOTimerEventSource *t)
 	if (r == kWiFiErrRadioOff)
 		return;                                 /* wifiRadioBlocked(0) comes when it may */
 	if (r) {
-		if (++restartFails < 5)
-			t->setTimeoutMS(2000);
-		else
-			ALOG("the card does not restart: giving up until Wi-Fi is switched off and on");
+		startFailed();
 		return;
 	}
 	restartFails = 0;
+	shortRuns.startedWell(uptimeMs());
 	radioIsUp();
 	iface->post(kEvPowerChanged, nullptr, 0);
 }
@@ -521,6 +562,8 @@ void AnxWiFiController::radioIsUp()
 
 IOReturn AnxWiFiController::drainGated()
 {
+	if (going)
+		return kIOReturnSuccess;
 	for (;;) {
 		IOLockLock(evLock);
 		if (ringTail == ringHead) {
@@ -536,7 +579,7 @@ IOReturn AnxWiFiController::drainGated()
 		case kEvqLink: onLink(s->b, s->a); break;
 		case kEvqRx: if (iface) iface->deliverRx(s->data, s->len); break;
 		case kEvqBeacon: if (phase != kIdle) beacon.heard(s->data, s->len, joinBssid); break;
-		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(); break;
+		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(s->a != kWiFiErrSlept); break;
 		case kEvqBlocked:
 			/* the radio switch, or the heat: the backend is stopped, and says when it may start again */
 			ALOG("radio %s", s->a == kRadioFree ? "free again" : s->a == kRadioTooHot ? "off: the card is too hot" :
@@ -547,7 +590,7 @@ IOReturn AnxWiFiController::drainGated()
 				if (radioOn)
 					postDriverAvailable(false);
 			} else {
-				restartLater();
+				restartLater(false);
 			}
 			break;
 		}
@@ -614,13 +657,6 @@ void AnxWiFiController::onScanResult(const WiFiScanResult &r, const uint8_t *ies
 	fillBeaconMeta((BeaconMetaData *)buf, r, iesLen);
 	memcpy(buf + sizeof(BeaconMetaData), ies, iesLen);
 	iface->post(kEvScanResult, buf, sizeof(BeaconMetaData) + iesLen);
-}
-
-static uint64_t uptimeMs()
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / 1000000;
 }
 
 void AnxWiFiController::onScanDone(int status)
@@ -992,6 +1028,8 @@ IOReturn AnxWiFiController::setPOWER(IO80211SkywalkInterface *, apple80211_power
 {
 	bool on = d->power_state[0] != 0;
 	ALOG("setPOWER %d (was %d)", on, radioOn);
+	if (going || !be)
+		return kAnxError;
 	waitForInterfaceName(nullptr);
 	if (on == radioOn) {
 		/* 06 §8.5: airportd publishes its interface state only on 55/1, so answer every set POWER with them */
@@ -1025,12 +1063,15 @@ IOReturn AnxWiFiController::setPOWER(IO80211SkywalkInterface *, apple80211_power
 	} else {
 		/* the firmware stays loaded while "off" (07 §5); on = accept scans and joins again */
 		restartFails = 0;
+		shortRuns.anew();
 		if (!be->isPoweredOn()) {
 			int r = be->powerOn();
-			if (r && r != kWiFiErrRadioOff)
-				return kAnxError;
 			if (r) {
-				radioOn = true;         /* wanted: wifiRadioBlocked(0) starts it */
+				radioOn = true;         /* wanted: wifiRadioBlocked(0) starts it, or the next try */
+				if (r != kWiFiErrRadioOff) {
+					ALOG("the card did not start (%d)", r);
+					startFailed();
+				}
 				return kIOReturnSuccess;
 			}
 		}

@@ -434,8 +434,10 @@ void rtw_os_cfg_write(void *, int off, int size, uint32_t v)
 
 int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 {
+	/* with linux-firmware's folder (Realtek's code) or without (the list of cards) */
+	const char *file = strncmp(name, "rtw89/", 6) ? name : name + 6;
 	for (const struct rtw89_fw_image *i = rtw89_fw_images; i->name; i++)
-		if (!strcmp(i->name, name)) {
+		if (!strcmp(strncmp(i->name, "rtw89/", 6) ? i->name : i->name + 6, file)) {
 			static const char place[] = "ANATHEMA-FIRMWARE-GOES-HERE:";     /* fw_blob.py */
 			if (i->len > sizeof place && !memcmp(i->data, place, sizeof place - 1)) {
 				LOG("no firmware in this driver yet: run get-firmware first");
@@ -445,11 +447,12 @@ int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 			*n = i->len;
 			return 0;
 		}
-	/* or read from the disk (shared/fw_file.h), where it lies without linux-firmware's folder; it stays in memory */
-	return anx_fw_get(strncmp(name, "rtw89/", 6) ? name : name + 6, p, n) ? 0 : -1;
+	/* or read from the disk (shared/fw_file.h), where it lies without the folder; it stays in memory */
+	return anx_fw_get(file, p, n) ? 0 : -1;
 }
 
 void rtw_os_kick(void) { rtw_xnu_kick(); }
-void rtw_os_bus_master(void *, bool on) { anaPCIMaster(card.pci, on); }
+/* (polling: not for a start that goes on after rtw_xnu_run(false), as the machine goes down) */
+void rtw_os_bus_master(void *, bool on) { anaPCIMaster(card.pci, on && card.polling); }
 
 } /* extern "C" */

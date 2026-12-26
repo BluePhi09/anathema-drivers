@@ -53,6 +53,8 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/card_back.h"
+#include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/rx_rules.h"
@@ -84,6 +86,7 @@ enum {
 	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
+	kGroupKeyRestMs = 10,       /* from the old group key's end to the last frame it decrypted on the ring */
 	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
 	                             * one that nothing has overtaken gets an empty frame sent behind it */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
@@ -188,6 +191,8 @@ public:
 	bool attach();
 
 	int powerOn() override;
+	int start();
+	void stopCard();
 	void powerOff() override;
 	bool isPoweredOn() const override { return up; }
 	void getCapabilities(WiFiCapabilities *caps) const override;
@@ -280,6 +285,8 @@ public:
 	volatile bool radioOff = false;         /* the machine's radio switch */
 	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                     /* ... and the front end wants it back afterwards */
+	StartGate gate;                         /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
@@ -314,7 +321,16 @@ public:
 	uint32_t lastRxKbps = 0;
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
-	struct anx_ccmp_replay rxGtk[4] = {};
+	struct anx_ccmp_replay rxGtk[4] = {};   /* by the group key's number */
+	int gtkIdx = -1;                        /* the newest group key, -1 for none */
+	/* does the chip say which key it used? Nothing yet, this key by its number, or something else once since the join */
+	enum { kGtkSilent, kGtkNamed, kGtkStrict } gtkSays = kGtkSilent;
+	enum { kGtkAlone, kGtkSame, kGtkGoOn, kGtkBeside };     /* startGroupNumbers */
+	bool gtkBeside = false;                 /* older group keys may be in the chip too: a frame counts by its number only */
+	uint8_t gtkGiven = 0, gtkOpen = 0;      /* bit per number: a key was given since the join; its frames are taken */
+	uint8_t gtk[16] = {};
+	bool gtkIn = false;                     /* the chip took it */
+	bool gtkSeen = false, gtkOdd = false;   /* what the chip calls this key was logged */
 
 	WiFiStats stats{};
 	/* only the RX path (the work loop, gate closed) uses this; like the Intel backend's rxEth */
@@ -414,6 +430,10 @@ public:
 	int roc(bool on);
 	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	bool startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool *beside);
+	void openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken);
+	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
+	bool groupFresh(int keyId, int ctr, uint64_t pn);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -668,10 +688,16 @@ IOReturn Mt76Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, 
 	case kIOMessageSystemWillSleep:
 	case kIOMessageSystemWillPowerOff:
 	case kIOMessageSystemWillRestart:
-		b->slept = b->up || b->parked;
 		b->asleep = true;
 		__sync_synchronize();
-		b->powerOff();
+		if (b->gate.wait()) {                    /* a start or stop that runs ends first */
+			b->slept |= b->up || b->parked;
+			b->stopCard();
+		} else {
+			LOG("the card is still being started or stopped as the machine goes down");
+			b->slept = true;
+			anaPCIQuiet(b->pci);
+		}
 		break;
 	case kIOMessageSystemHasPoweredOn:
 		b->asleep = false;
@@ -691,13 +717,16 @@ Mt76Backend::~Mt76Backend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
 		for (int i = 0; i < 200 && ctlThread; i++)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -1535,16 +1564,17 @@ void Mt76Backend::stopDevice()
 
 int Mt76Backend::powerOn()
 {
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
+}
+
+int Mt76Backend::start()
+{
 	if (up)
 		return kWiFiOK;
 	if (parked)
 		return kWiFiErrRadioOff;
 	if (!patchFile || !ramFile)
 		return kWiFiErrUnsupported;
-	if (asleep) {                           /* the front end tries again after an error: not now */
-		slept = true;
-		return kWiFiErrIO;
-	}
 	IOLockLock(evLock);
 	events = 0;
 	IOLockUnlock(evLock);
@@ -1569,7 +1599,7 @@ int Mt76Backend::powerOn()
 	if (!dmaDisable())
 		goto out;
 	resetRings();
-	anaPCIMaster(pci, true);
+	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	if (irq)
 		irq->enable();
@@ -1597,6 +1627,11 @@ out:
 }
 
 void Mt76Backend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [] {});
+}
+
+void Mt76Backend::stopCard()
 {
 	if (!up && !parked)
 		return;
@@ -2163,6 +2198,31 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 	deliver(rxEth, 14 + payload, f[4] & 1, qos ? f[24] & 0x0f : 0, qos, decrypted, keyId, pn, havePn);
 }
 
+/* Is this group frame new? With one group key in the chip (startGroupKey) its counter is the right one also when the chip
+ * does not say which key it used: 0 is never a group key's number. With an older one beside it, only the number tells them
+ * apart, and a frame without one is dropped. A chip that names a key it was not given is not believed either. */
+bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
+{
+	keyId &= 3;
+	IOSimpleLockLock(pnLock);
+	int idx = gtkIdx;
+	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
+	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
+	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
+	if (idx >= 0 && odd)
+		gtkSays = kGtkStrict;                   /* until the next join */
+	else if (fresh && keyId == idx && gtkSays == kGtkSilent)
+		gtkSays = kGtkNamed;
+	bool &said = known ? gtkSeen : gtkOdd;
+	bool tell = idx >= 0 && !said && (odd || keyId == idx);
+	if (tell)
+		said = true;
+	IOSimpleLockUnlock(pnLock);
+	if (tell)
+		LOG("group key %d: the chip marks its frames with key number %d%s", idx, keyId, known ? "" : ", dropped");
+	return fresh;
+}
+
 /* an Ethernet frame from the access point: replay check, then EAPOL to the key agreement and the rest to the host */
 void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted,
     int keyId, uint64_t pn, bool havePn)
@@ -2177,10 +2237,20 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;                      /* without its number a replay could not be told */
 			return;
 		}
-		struct anx_ccmp_replay *rc = multicast ? &rxGtk[keyId & 3] : &rxPtk;
-		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, qos ? tid : ANX_CCMP_CTR_NONQOS, pn);
-		IOSimpleLockUnlock(pnLock);
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!multicast && keyId) {
+			stats.rxDropped++;
+			return;
+		}
+		int ctr = qos ? tid : ANX_CCMP_CTR_NONQOS;
+		bool fresh;
+		if (multicast) {
+			fresh = groupFresh(keyId, ctr, pn);
+		} else {
+			IOSimpleLockLock(pnLock);
+			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
+			IOSimpleLockUnlock(pnLock);
+		}
 		if (!fresh) {
 			stats.rxDropped++;
 			return;
@@ -2629,19 +2699,108 @@ int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint
 	s->key[0].key_id = idx;
 	s->key[0].key_len = 16;
 	memcpy(s->key[0].key, key, len > 16 ? 16 : len);
-	if (pairwise) {
+	bool beside = false;
+	if (pairwise)
 		ptkCmd = c.d;
-	} else {
-		IOSimpleLockLock(pnLock);
-		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
-		IOSimpleLockUnlock(pnLock);
-	}
+	else if (!startGroupKey(idx, s->key[0].key, rsc, &beside))
+		return kWiFiOK;
 	int r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
 	if (pairwise)
 		ptkCmd = nullptr;
+	else if (beside)
+		openGroupKey(idx, s->key[0].key, rsc, !r);
+	else
+		gtkIn = !r;
 	bzero(c.d, sizeof c.d);
-	LOG("%s key %u installed in the chip (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
+	LOG("%s key %u installed in the chip%s (%s)", pairwise ? "pairwise" : "group", idx, beside ? " beside the old one" : "",
+	    r ? "failed" : "ok");
 	return r;
+}
+
+/* HOW: the only key in the chip, with its own numbers (kGtkAlone), with those it had under another key number (kGtkSame), or
+ * above all there were (kGtkGoOn); or kGtkBeside the old one */
+IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *how)
+{
+	Mt76Backend *b = (Mt76Backend *)(void *)self;
+	uint64_t from = *(uint64_t *)start;
+	int i = (int)(uintptr_t)idx & 3;
+	uintptr_t way = (uintptr_t)how;
+	bool beside = way == kGtkBeside;
+
+	b->rxRing(b->rx[1]);            /* still by the old numbers */
+	IOSimpleLockLock(b->pnLock);
+	if (!beside)
+		for (auto &g : b->rxGtk) {
+			if (way == kGtkGoOn || (way == kGtkSame && &g == &b->rxGtk[b->gtkIdx]))
+				for (uint64_t last : g.last)
+					from = last > from ? last : from;
+			anx_ccmp_replay_reset(&g, 0);
+		}
+	anx_ccmp_replay_reset(&b->rxGtk[i], from);
+	b->gtkIdx = i;
+	b->gtkBeside = beside;
+	b->gtkGiven |= 1 << i;
+	b->gtkOpen = (beside ? b->gtkOpen : 0) | 1 << i;
+	memcpy(b->gtk, key, sizeof b->gtk);
+	b->gtkIn = beside;              /* else the chip gets it now */
+	if (b->gtkSays == kGtkNamed)
+		b->gtkSays = kGtkSilent;        /* a chip that says one number for all keys is found out at the second */
+	b->gtkSeen = b->gtkOdd = false;
+	IOSimpleLockUnlock(b->pnLock);
+	return kIOReturnSuccess;
+}
+
+/* Before the chip gets a group key. False: it has this very key already.
+ * A chip that has said the old key's number, and no other since the join, keeps that key beside the new one, as with Linux:
+ * the number tells their frames apart. An older key of the new one's number may still be in the chip, so frames of
+ * that number wait until the chip has the new key (openGroupKey).
+ * From any other chip the old key is taken out, and what it decrypted leaves the ring by the old numbers; only then may the
+ * numbers start at those of the new key. They never go back for a key that was in use, nor when the chip did not confirm
+ * that the old one is gone: a frame recorded earlier would be taken a second time. */
+bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool *beside)
+{
+	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
+	bool had = gtkIdx >= 0, same = had && !memcmp(gtk, key, sizeof gtk);
+	bool gone = true;
+
+	if (same && idx == gtkIdx && gtkIn)
+		return false;
+	IOSimpleLockLock(pnLock);
+	*beside = had && !same && gtkIn && idx && idx < 4 && idx != gtkIdx && gtkSays == kGtkNamed;
+	if (*beside) {
+		gtkBeside = true;
+		gtkOpen &= ~(1 << idx);
+		gtkGiven |= 1 << idx;
+	}
+	IOSimpleLockUnlock(pnLock);
+	if (*beside)
+		return true;
+	if (had) {
+		gone = removeGroupKey() == kWiFiOK;
+		IOSleep(kGroupKeyRestMs);       /* a frame that was on its way through the chip */
+	}
+	/* on the work loop, as the interrupt: nothing else reads the ring meanwhile */
+	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
+	    (void *)(uintptr_t)(!gone || (same && gtkSays != kGtkNamed) ? kGtkGoOn : same ? kGtkSame : kGtkAlone));
+	if (!gone)
+		LOG("the old group key did not leave the chip: the packet numbers go on");
+	return true;
+}
+
+/* The chip answered to a group key put in beside the old one. One it did not take stays closed, and the next goes the other way. */
+void Mt76Backend::openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken)
+{
+	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
+
+	if (!taken) {
+		IOSimpleLockLock(pnLock);
+		gtkSays = kGtkStrict;
+		IOSimpleLockUnlock(pnLock);
+		return;
+	}
+	IOSleep(kGroupKeyRestMs);               /* a frame of an older key with this number, on its way through the chip */
+	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
+	    (void *)(uintptr_t)kGtkBeside);
 }
 
 int Mt76Backend::removeGroupKey()
@@ -2846,6 +3005,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
+	gtkIdx = -1;
+	gtkSays = kGtkSilent;
+	gtkBeside = false;
+	gtkGiven = gtkOpen = 0;
+	bzero(gtk, sizeof gtk);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
@@ -3213,7 +3377,7 @@ void Mt76Backend::ctlLoop()
 		if (quitting || (got & EV_QUIT))
 			break;
 		if ((got & EV_WOKE) && !up && !parked)
-			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
+			client->wifiFatalError(kWiFiErrSlept);  /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");

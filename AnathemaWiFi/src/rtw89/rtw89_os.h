@@ -469,15 +469,18 @@ struct pci_dev;
 #define dev_name(d) ((d)->name ? (d)->name : "rtw89")
 #define dev_get_drvdata(d) ((d)->drvdata)
 #define dev_set_drvdata(d, p) ((void)((d)->drvdata = (p)))
-#define dev_err(d, f, a...) rtw_os_log("rtw89: " f, ##a)
-#define dev_warn(d, f, a...) rtw_os_log("rtw89: " f, ##a)
-#define dev_info(d, f, a...) rtw_os_log("rtw89: " f, ##a)
-#define dev_info_once(d, f, a...) rtw_os_log("rtw89: " f, ##a)
+#ifndef RTW_LOG_NAME				/* what the lines in the log begin with; the other chips on these sources have their own */
+#define RTW_LOG_NAME "rtw89"
+#endif
+#define dev_err(d, f, a...) rtw_os_log(RTW_LOG_NAME ": " f, ##a)
+#define dev_warn(d, f, a...) rtw_os_log(RTW_LOG_NAME ": " f, ##a)
+#define dev_info(d, f, a...) rtw_os_log(RTW_LOG_NAME ": " f, ##a)
+#define dev_info_once(d, f, a...) rtw_os_log(RTW_LOG_NAME ": " f, ##a)
 #define dev_dbg(d, f, a...) ((void)0)
-#define pr_err(f, a...) rtw_os_log("rtw89: " f, ##a)
+#define pr_err(f, a...) rtw_os_log(RTW_LOG_NAME ": " f, ##a)
 #define print_hex_dump_bytes(a, b, c, d) ((void)0)
 #define dump_stack() ((void)0)
-#define WARN(c, f, a...) ({ bool __w = !!(c); if (__w) rtw_os_log("rtw89: warning at %s:%d: " f, __func__, __LINE__, ##a); __w; })
+#define WARN(c, f, a...) ({ bool __w = !!(c); if (__w) rtw_os_log(RTW_LOG_NAME ": warning at %s:%d: " f, __func__, __LINE__, ##a); __w; })
 #define WARN_ON(c) WARN(c, "%s\n", #c)
 #define WARN_ONCE(c, f, a...) ({ static bool __once; bool __w1 = !!(c); if (__w1 && !__once) { __once = true; WARN(1, f, ##a); } __w1; })
 #define WARN_ON_ONCE(c) WARN_ONCE(c, "%s\n", #c)
@@ -621,7 +624,7 @@ struct pci_driver { const char *name; const struct pci_device_id *id_table; int 
 #define pci_resource_len(p, b) rtw_os_bar_len((p)->os)
 #define pci_iomap(p, b, n) rtw_os_bar((p)->os)
 #define pci_iounmap(p, m) ((void)(m))
-#define pci_upstream_bridge(p) ((struct pci_dev *)NULL)	/* asked only for the 8852A, B and 8851B: look here when adding them */
+#define pci_upstream_bridge(p) ((struct pci_dev *)NULL)	/* asked for the 8852A: "none" keeps it at 32-bit addresses, and rtw_os_dma_alloc() gives no others */
 #define pci_enable_wake(p, s, e) 0
 static inline int pci_read_config_byte(struct pci_dev *p, int o, u8 *v) { *v = (u8)rtw_os_cfg_read(p->os, o, 1); return 0; }
 static inline int pci_read_config_word(struct pci_dev *p, int o, u16 *v) { *v = (u16)rtw_os_cfg_read(p->os, o, 2); return 0; }

@@ -253,6 +253,9 @@ static void card_tx(int q)
 
 /* the PCI Express side with the rings has power without the rest: the driver writes the addresses before it switches the card on */
 static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >= 0x1320 && a < 0x1334); }
+#define FUSE_OTHER 0x05a40000u
+#define LDO25 R(C->id == 0xc822 ? 0x28 : 0x34)
+#define LDO25_ON (C->id == 0xc822 ? 1u << 8 : 1u << 31)
 static void reset_card(void)
 {
 	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
@@ -267,8 +270,11 @@ static void card_wrote(u32 a, u32 old)
 		if (a == C->sipi[p] && C->rf[p]) { R(C->rf[p] + (R(a) >> 20 & 0xff) * 4) = R(a) & 0xfffff; return; }
 	switch (a) {
 	case 0x04:
-		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; } R(a) &= ~0x100u; }		/* on, and at once */
+		if (R(a) >> 8 & 1) { if (!on) { reset_card(); on = true; R(0x30) = FUSE_OTHER; LDO25 |= LDO25_ON; } R(a) &= ~0x100u; }		/* on, and at once */
 		if (R(a) >> 9 & 1) { on = false; reset_card(); R(a) &= ~0x200u; }			/* off */
+		break;
+	case 0x30:						/* the fuses: never the command that burns, never with the voltage on */
+		if (R(a) >> 31 || (R(a) & 0x7ffc0000) != FUSE_OTHER || LDO25 & LDO25_ON) FAULT("fuse command %08x, voltage %x", R(a), LDO25 & LDO25_ON);
 		break;
 	case 0x00:
 		if ((old ^ R(a)) >> 26 & 1) card_cpu(R(a) >> 26 & 1);
@@ -388,7 +394,9 @@ static void *irq_thread_main(void *x)
 			host_kicked = 0;
 			n.irqs += line;
 			r = rtw_lnx_interrupt(line);
-			while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			int again = 0;			/* (512 places in the ring, 64 frames a time) */
+			while (r & RTW_LNX_MORE && ++again < 10000) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			if (again == 10000) { printf("FAIL the interrupt thread does not come to an end%s\n", absent ? ", the card is gone" : ""); exit(1); }
 		}
 		rtw_os_unlock();
 		usleep(20);
@@ -500,24 +508,34 @@ static u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
 static u8 beacon[24 + 12 + 36] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
 	[36] = 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
 
+/* the driver's own word that a ring is full (the linker sends the call by here) */
+static bool ring_full;
+void __real_ieee80211_stop_queue(struct ieee80211_hw *hw, int ac);
+void __wrap_ieee80211_stop_queue(struct ieee80211_hw *hw, int ac) { ring_full = true; __real_ieee80211_stop_queue(hw, ac); }
+static u32 numbered(u8 *eth, u32 i)
+{
+	const u32 len = 60 + i % 1455;
+	put_unaligned_le32(i, eth + 40);
+	for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+	return len;
+}
 static void test_transmit(void)
 {
 	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 	u32 from = nsent, next = 0, unread = 0, busy = 0; u64 last_pn = 0;
 	u32 left = 0, waited = 0;
 	/* to the last frame, and without the look every second, which would hide that the queue had stopped. That it does stop: the card
-	 * is late with its first interrupt, and may have as many frames as its ring holds */
-	bool full = false;
-	rtw_os_lock(); lose = true; S.meter.limit = S.meter.most; rtw_os_unlock();
-	for (u32 i = 0; i < 6000 || from != nsent || (left && waited < 10000); ) {
+	 * reports nothing until the driver says that the ring is full, and may have as many frames as it holds. No room at the station alone
+	 * doesn't mean that: on a busy PC it's there before the driver's thread gets a turn, and so it is here, every time */
+	bool full = false; u32 i = 0;
+	rtw_os_lock(); lose = true; ring_full = false; S.meter.limit = S.meter.most;
+	while (i < 6000 && !tx_eth(eth, numbered(eth, i))) i++;
+	rtw_os_unlock();
+	for (; i < 6000 || from != nsent || (left && waited < 10000); ) {
 		if (i < 6000) {
-			u32 len = 60 + i % 1455;
-			put_unaligned_le32(i, eth + 40);
-			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
-			int r = rtw_sta_tx(eth, len);
-			/* (busy is the queue in front of the ring: on a full machine it is, before the worker has put anything in the ring) */
-			if (r == -EBUSY && lose) { rtw_os_lock(); if (S.in_flight > 200) { full = true; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; } rtw_os_unlock(); }
-			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
+			int r = rtw_sta_tx(eth, numbered(eth, i));
+			if (r == -EBUSY && lose && ring_full) { rtw_os_lock(); full = S.in_flight > 200; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; rtw_os_unlock(); }
+			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 200000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
 		}
 		rtw_os_lock();
 		for (; from != nsent; from++) {
@@ -567,6 +585,17 @@ static void test_receive(void)
 	}
 	for (int k = 0; k < 30000 && rx_got < 5000; k++) usleep(100);
 	OK(rx_got == 5000); OK(rx_wrong == 0 && full);
+	/* to us alone but under a group key, with a high number: refused, and what comes under our own key still does */
+	for (u32 k = 1; k < 24; k++) {
+		bool own = k > 3; u32 pn = own ? i + 1 : 0x7fffff00 + k, len = 4 + i % 1500;
+		put_unaligned_le16((u16)(i << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); f[29] = own ? 0x20 : (u8)(0x20 | k << 6); put_unaligned_le32(pn >> 16, f + 30);
+		put_unaligned_le32(i, f + 42); for (u32 b = 4; b < len; b++) f[42 + b] = (u8)(i * 7 + b);
+		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + len + 8 + 4)); rtw_os_unlock(); i += own; usleep(own ? 500 : 20000);
+		if (k == 3) OK(rx_got == 5000);
+	}
+	for (int k = 0; k < 3000 && rx_got < 5020; k++) usleep(100);
+	if (rx_got != 5020) printf("  frames to us under the group key: %u frames instead of 5020\n", rx_got);
+	OK(rx_got == 5020 && rx_wrong == 0);
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
 }
 
@@ -721,10 +750,10 @@ int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
 	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 };
-	unsigned long t; int r;
+	unsigned long t; int r; u32 before_gone;
 	const char *want = getenv("CHIP");
 	host_fw_dir = getenv("RTW88_FW");
-	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 0; }
+	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }
 	for (unsigned i = 0; want && i < ARRAY_SIZE(chips); i++) if (!strcmp(chips[i].name, want)) C = &chips[i];
 	if (rtw_os_firmware(C->fw, &fwfile, &fwlen)) { printf("no %s\n", C->fw); return 1; }
 	if (C->id == 0xb822 || C->id == 0xc821) beacon[0] = 0x80;
@@ -747,6 +776,7 @@ int main(void)
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
+		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
 		if (round == 0) test_scan(false);
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
@@ -775,7 +805,10 @@ int main(void)
 		}
 		if (round == 5) {				/* a card that is pulled out with frames in it */
 			for (int i = 0; i < 1000 && !S.in_flight; i++) usleep(1000);
-			OK(S.in_flight); absent = true; host_quiet = 1;
+			OK(S.in_flight); host_quiet = 1;
+			rtw_os_lock(); absent = true; R(0xb4) |= 1; R(0xb0) |= 1; before_gone = n.irqs; rtw_os_unlock();	/* and an interrupt for a received frame */
+			for (int i = 0; i < 1000 && n.irqs == before_gone; i++) usleep(1000);
+			OK(n.irqs != before_gone);
 		}
 		if (round >= 3) {				/* the station's memory goes, and the driver has heard of it */
 			rtw_sta_leave(3); OK(!S.sta); OK(!rtw88_station());

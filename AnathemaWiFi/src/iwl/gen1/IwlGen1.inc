@@ -838,7 +838,7 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 			len = max - got;
 		memcpy(out + got, r + sizeof *a, len);
 		got += len;
-		if (a->length < kNvmChunk)
+		if (a->length < kNvmChunk || !len)      /* (a length without data behind it would ask for ever) */
 			break;
 	}
 	return (int)got;
@@ -870,6 +870,7 @@ int IwlGen1Backend::readNvm()
 		flags[n] = le16(reg + 2 * (NVM_CHANNELS_EXTENDED + n));
 	skuFlags = skuCaps;
 	setChannelMap(flags, n);                        /* (the same order; it leaves out the bands the SKU has not) */
+	keepChannelMap();
 	for (uint8_t ch : nvmChannels)
 		if (n && channelOk(ch))
 			chan[nChan++] = ch;
@@ -1082,17 +1083,18 @@ int IwlGen1Backend::updateCountry(uint16_t mcc, uint8_t source)
 	uint8_t rsp[16 + 4 * 64];
 	uint32_t n = sizeof rsp;
 	int e = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-	if (e || n < 16) {
-		LOG("LAR: country \"%c%c\" failed (%d, %u bytes): scans may stay passive", mcc >> 8, mcc & 0xff, e, n);
+	/* the count is the device's: more than arrived, or none, is no answer */
+	uint32_t count = !e && n >= 16 ? le32(rsp + 12) : 0, flags[64];
+	if (e || !count || count > (n - 16) / 4 || count > 64) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, %u channels): the card's own channels, scans may stay passive", mcc >> 8,
+		    mcc & 0xff, e, n, count);
+		ownChannelMap();
 		return e ? e : kWiFiErrIO;
 	}
-	uint32_t count = le32(rsp + 12), flags[64];
 	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", rsp[5], rsp[4], le32(rsp), rsp[7], count);
-	if (count <= (n - 16) / 4 && count <= 64) {
-		for (uint32_t i = 0; i < count; i++)
-			flags[i] = le32(rsp + 16 + 4 * i);
-		setChannelMap(flags, count);
-	}
+	for (uint32_t i = 0; i < count; i++)
+		flags[i] = le32(rsp + 16 + 4 * i);
+	setChannelMap(flags, count);
 	return kWiFiOK;
 }
 

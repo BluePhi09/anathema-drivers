@@ -30,6 +30,7 @@ namespace anxwifi {
 enum : int {
 	kWiFiOK = 0,
 	kWiFiErrIO = -5,          /* the device or its firmware failed */
+	kWiFiErrSlept = -4,       /* (1.7) wifiFatalError() only: nothing failed, the machine slept and the card has to be started again */
 	kWiFiErrNoMem = -12,
 	kWiFiErrBusy = -16,       /* another operation (scan, join) is in progress, or the TX ring is full */
 	kWiFiErrInval = -22,
@@ -304,6 +305,7 @@ anxwifi::WiFiBackend *anxwifi_mt76_create(IOService *owner, void *pci, anxwifi::
 anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 anxwifi::WiFiBackend *anxwifi_rtw88_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 anxwifi::WiFiBackend *anxwifi_ath9k_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
+anxwifi::WiFiBackend *anxwifi_ath10k_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);
 /* (1.4) the backend for whatever card PCI is, among those this kext was built with (src/backend_select.cpp): what a
  * front end calls */
 anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pci, anxwifi::WiFiBackendClient *client);

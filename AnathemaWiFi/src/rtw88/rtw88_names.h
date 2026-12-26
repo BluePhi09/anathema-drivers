@@ -7,6 +7,7 @@
  */
 #ifndef RTW88_NAMES_H
 #define RTW88_NAMES_H
+#define RTW_LOG_NAME "rtw88"
 #define rtw89_fw_images r88_rtw89_fw_images
 #define rtw_address_speaks r88_rtw_address_speaks
 #define rtw_address_told r88_rtw_address_told
@@ -14,6 +15,7 @@
 #define rtw_devm r88_rtw_devm
 #define rtw_devm_free_all r88_rtw_devm_free_all
 #define rtw_firmware_silent r88_rtw_firmware_silent
+#define rtw_firmware_scans r88_rtw_firmware_scans
 #define rtw_first_sta r88_rtw_first_sta
 #define rtw_kzalloc r88_rtw_kzalloc
 #define rtw_lnx_interrupt r88_rtw_lnx_interrupt
@@ -92,6 +94,7 @@
 #define anxwifi_rtw89_create rtw88_only_rtw89_create	/* not used */
 #else	/* (IOKit has methods of these names) */
 #define rtw_pci_driver_rtw89_8852ce_driver rtw88_pci_driver_any
+#define rtw_pci_driver_rtw89_8852ae_driver rtw88_pci_driver_any
 #define alloc_workqueue r88_alloc_workqueue
 #define bitmap_fill r88_bitmap_fill
 #define bitmap_or r88_bitmap_or

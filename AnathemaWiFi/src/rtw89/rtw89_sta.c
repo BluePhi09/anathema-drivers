@@ -25,8 +25,11 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
+#ifndef rtw_given_up			/* the other drivers have their own */
+void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
+#endif
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
 struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
@@ -249,6 +252,9 @@ struct ieee80211_hw *ieee80211_alloc_hw(size_t priv, const struct ieee80211_ops 
 	hw->ops = ops;
 	rtw_wiphy = hw->wiphy;
 	S.hw = hw;
+	/* here, not when it registers: a driver that starts its firmware before that may already ask for frames */
+	for (int i = 0; i < IEEE80211_NUM_ACS; i++)
+		INIT_LIST_HEAD(&S.sched[i]);
 	return hw;
 }
 
@@ -267,16 +273,32 @@ static void reorder_timeout(struct wiphy *w, struct wiphy_work *x);
 static void mlme_worker(struct wiphy *w, struct wiphy_work *x);
 static void scan_worker(struct wiphy *w, struct wiphy_work *x);
 
+/* A card whose memory is blank or damaged names no address of one station (all ones, all zeros, a group's): with it a network is
+ * joined, but answers never arrive or go to everybody. It gets a made-up one, the same until the kext is loaded again */
+static void station_address(u8 *a)
+{
+	static u8 made_up[6];
+	if (!is_multicast_ether_addr(a) && !is_zero_ether_addr(a))
+		return;
+	if (is_zero_ether_addr(made_up)) {
+		u32 r[2] = { get_random_u32(), get_random_u32() };
+		memcpy(made_up, r, 6);
+		made_up[0] = (u8)((made_up[0] & 0xfc) | 2);	/* one station's, given locally */
+	}
+	rtw_os_log("AnathemaWiFi: the card's own address is unusable (%02x:%02x:%02x:%02x:%02x:%02x), it gets a made-up one\n",
+	    a[0], a[1], a[2], a[3], a[4], a[5]);
+	memcpy(a, made_up, 6);
+}
+
 int ieee80211_register_hw(struct ieee80211_hw *hw)
 {
 	struct regulatory_request r = { { '0', '0' }, NL80211_REGDOM_SET_BY_CORE };
-	if (!hw->ops->add_chanctx || !hw->ops->assign_vif_chanctx || !hw->ops->hw_scan) {
-		rtw_os_log("rtw89: this firmware can't scan by itself: too old for this driver\n");
+	if (!rtw_firmware_scans(hw) || !(hw->ops->add_chanctx ? hw->ops->assign_vif_chanctx != NULL : hw->ops->config != NULL)) {
+		rtw_os_log(RTW_LOG_NAME ": this firmware can't scan by itself: too old for this driver\n");
 		return -EOPNOTSUPP;
 	}
+	station_address(hw->wiphy->perm_addr);
 	world_apply(hw->wiphy);
-	for (int i = 0; i < IEEE80211_NUM_ACS; i++)
-		INIT_LIST_HEAD(&S.sched[i]);
 	skb_queue_head_init(&S.mlme.q);
 	wiphy_work_init(&S.mlme.work, mlme_worker);
 	skb_queue_head_init(&S.held);
@@ -515,7 +537,17 @@ static void set_cb(struct sk_buff *s, struct ieee80211_key_conf *key)
 	i->band = (u8)S.ctx->def.chan->band;
 	i->hw_queue = tid_ac((u8)s->priority);
 	if (key)
-		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself inserts the CCMP header and the MIC */
+		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself appends the MIC ... */
+	if (key && key->flags & IEEE80211_KEY_FLAG_GENERATE_IV) {	/* ... but the 8852A leaves the CCMP header to us (802.11, 12.5.3.2) */
+		unsigned n = ieee80211_hdrlen(h->frame_control);
+		u64 pn = (u64)atomic64_inc_return(&key->tx_pn);
+		u8 *c = skb_push(s, 8);
+		memmove(c, c + 8, n);
+		c += n;
+		c[0] = (u8)pn; c[1] = (u8)(pn >> 8); c[2] = 0; c[3] = (u8)(0x20 | key->keyidx << 6);
+		for (int k = 4; k < 8; k++)
+			c[k] = (u8)(pn >> 8 * (k - 2));
+	}
 }
 
 static u64 now_ms(void) { return rtw_os_now_ns() / NSEC_PER_MSEC; }
@@ -623,7 +655,7 @@ static void settle(void)
 		S.wait.idle = 0;
 	} else if (++S.wait.idle >= SETTLE / 10) {
 		S.wait.idle = 0;
-		rtw_os_log("rtw89: %u sent frames were never reported done\n", rtw_take_back(S.hw));
+		rtw_os_log(RTW_LOG_NAME ": %u sent frames were never reported done\n", rtw_take_back(S.hw));
 	}
 }
 
@@ -641,13 +673,13 @@ static void look_after(void)
 	} else if (++S.look.still, rtw_tx_idle(S.hw)) {
 		if (++S.look.idle < 2)
 			return;
-		rtw_os_log("rtw89: %u sent frames were never reported done, the card goes on\n", rtw_take_back(S.hw));
+		rtw_os_log(RTW_LOG_NAME ": %u sent frames were never reported done, the card goes on\n", rtw_take_back(S.hw));
 	} else {
 		S.look.idle = 0;
 		if (S.look.still == STUCK) {
 			card_drop();
 		} else if (S.look.still == STUCK + 3) {
-			rtw_os_log("rtw89: the card keeps %u frames and sends nothing\n", S.in_flight);
+			rtw_os_log(RTW_LOG_NAME ": the card keeps %u frames and sends nothing\n", S.in_flight);
 			ieee80211_restart_hw(S.hw);
 		}
 	}
@@ -988,6 +1020,11 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	if (!ieee80211_has_protected(h->frame_control) && !S.secure)
 		return true;
 	if (!ieee80211_has_protected(h->frame_control) || !(IEEE80211_SKB_RXCB(s)->flag & RX_FLAG_DECRYPTED) || s->len < hl + 16) {
+		S.st.rx_dropped++;
+		return false;
+	}
+	/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+	if (!(h->addr1[0] & 1) && iv[3] >> 6) {
 		S.st.rx_dropped++;
 		return false;
 	}
@@ -1387,6 +1424,8 @@ static void put_caps(struct out *o, const struct ieee80211_supported_band *b, bo
 static void scan_finish(int error)
 {
 	struct ieee80211_scan_request *r = S.scan;
+	if (S.dead)
+		rtw_given_up(S.hw, S.sta);
 	S.scan = NULL;
 	S.scanning = false;
 	kfree(r);
@@ -1395,12 +1434,14 @@ static void scan_finish(int error)
 		S.ev.scan_done(S.evctx, error);
 }
 
-/* the next channels of one kind (with or without probes). Not joined: all of them. Joined: a third of a second's worth, so that the
- * frames that wait meanwhile don't wait long; nothing goes out from the moment the card may leave its channel (hold_begin()) */
+/* the next channels of one kind (with or without probes). Not joined: all of them. Joined: a tenth of a second's worth (two channels
+ * with probes, or one that is only listened to), so that a call goes on: with six and three, whatever macOS sent meanwhile waited for
+ * half a second, again and again while the list of networks is open. Nothing goes out from the moment the card may leave its channel
+ * (hold_begin()) */
 static int scan_pass(void)
 {
 	bool probe = S.todo[S.todo_at].probe;
-	u32 n = 0, most = !S.joined ? ARRAY_SIZE(S.todo) : probe ? 6 : 3;
+	u32 n = 0, most = !S.joined ? ARRAY_SIZE(S.todo) : probe ? 2 : 1;
 	struct ieee80211_scan_request *r;
 	struct wiphy *w = S.hw->wiphy;
 	int ret;
@@ -1436,6 +1477,7 @@ static int scan_pass(void)
 		kfree(r);
 	} else {
 		S.todo_at += n;
+		S.scan_tries = 0;	/* ten for each piece */
 	}
 	return ret > 0 ? -EOPNOTSUPP : ret;
 }
@@ -1458,12 +1500,12 @@ static void scan_worker(struct wiphy *w, struct wiphy_work *x)
 		scan_finish(-ECANCELED);
 	} else if (S.scan && S.todo_at < S.ntodo && S.joined) {
 		/* A piece is done and the card back on its channel: the frames that waited have a turn before the next. Every other time a
-		 * longer one: an access point repeats its key messages every second, and a rhythm of half a second, a piece and
-		 * 150 ms, hid all four from us */
+		 * longer one: an access point repeats its key messages every second, and an even rhythm (half a second, a piece
+		 * and 150 ms) hid all four from us. 60 and 300 do that more seldom by calculation than any other pair tried */
 		kfree(S.scan);
 		S.scan = NULL;
 		hold_end();
-		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, (S.pieces++ & 1) ? 400 : 150);
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, (S.pieces++ & 1) ? 300 : 60);
 	} else {
 		kfree(S.scan);
 		S.scan = NULL;
@@ -1538,6 +1580,39 @@ static void scan_stop(void)
 }
 
 /* ---- the network ---- */
+/* The card goes to the channel of S.ctx. With firmware that has no beacon filter (every one of the RTL8852A) the driver takes no channel
+ * contexts: one channel for the whole card, and it is in hw->conf */
+static int channel_take(struct ieee80211_bss_conf *bc)
+{
+	int ret;
+	if (!S.hw->ops->add_chanctx) {
+		S.hw->conf.chandef = S.ctx->def;
+		ret = S.hw->ops->config(S.hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+	} else if (!(ret = S.hw->ops->add_chanctx(S.hw, S.ctx)) && (ret = S.hw->ops->assign_vif_chanctx(S.hw, S.vif, bc, S.ctx))) {
+		S.hw->ops->remove_chanctx(S.hw, S.ctx);
+	}
+	if (ret) {
+		kfree(S.ctx);
+		S.ctx = NULL;
+		return ret;
+	}
+	bc->chanctx_conf = S.ctx;
+	return 0;
+}
+
+static void channel_leave(struct ieee80211_bss_conf *bc)
+{
+	if (!S.ctx)
+		return;
+	if (S.hw->ops->add_chanctx && !S.dead) {
+		S.hw->ops->unassign_vif_chanctx(S.hw, S.vif, bc, S.ctx);
+		S.hw->ops->remove_chanctx(S.hw, S.ctx);
+	}
+	bc->chanctx_conf = NULL;
+	kfree(S.ctx);
+	S.ctx = NULL;
+}
+
 struct net { bool ht, vht, he; u32 mhz, center; u8 color; bool color_on; u32 he_params; };
 
 static bool he_80(const struct ieee80211_supported_band *b)
@@ -1787,7 +1862,7 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 	if (!S.dead)
 		S.hw->ops->set_key(S.hw, DISABLE_KEY, S.vif, pairwise ? S.sta : NULL, old);
 	if (!card_done(since) && !S.dead)
-		rtw_os_log("rtw89: no answer to the removal of a key\n");
+		rtw_os_log(RTW_LOG_NAME ": no answer to the removal of a key\n");
 	rtw_os_sleep_us(2000);				/* (a frame may be a little behind that answer) */
 	rtw_lnx_receive_all();
 	for (int t = 0; t < NTIDS && pairwise; t++) {
@@ -1836,6 +1911,8 @@ static bool leave(int reason)
 		S.tx_ba[t].late = 0;
 	}
 	skb_queue_purge(&S.mlme.q);
+	if (S.dead)
+		rtw_given_up(S.hw, S.sta);		/* while the keys and the station are still there */
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
 		key_off(&S.gtk[i], false);
@@ -1855,15 +1932,7 @@ static bool leave(int reason)
 	memset(S.vif->cfg.ap_addr, 0, 6);
 	if (!S.dead)
 		S.hw->ops->link_info_changed(S.hw, S.vif, &S.vif->bss_conf, BSS_CHANGED_BSSID);
-	if (S.ctx) {
-		if (S.vif->bss_conf.chanctx_conf && !S.dead)
-			S.hw->ops->unassign_vif_chanctx(S.hw, S.vif, &S.vif->bss_conf, S.ctx);
-		S.vif->bss_conf.chanctx_conf = NULL;
-		if (!S.dead)
-			S.hw->ops->remove_chanctx(S.hw, S.ctx);
-		kfree(S.ctx);
-		S.ctx = NULL;
-	}
+	channel_leave(&S.vif->bss_conf);
 	if (S.sta) {
 		for (int t = 0; t < NTIDS; t++)
 			kfree(S.sta->txq[t]);
@@ -1937,14 +2006,8 @@ static int join(const struct rtw_sta_bss *a)
 	bc->dtim_period = tim && tim->datalen >= 2 && tim->data[1] ? tim->data[1] : 1;
 	bc->basic_rates = rate_bits(b, a->ies, (int)a->ies_len, true);
 	bc->use_short_slot = c->band == NL80211_BAND_5GHZ || (a->capability & 0x0400);
-	if ((ret = S.hw->ops->add_chanctx(S.hw, S.ctx))) {
-		kfree(S.ctx);
-		S.ctx = NULL;
+	if ((ret = channel_take(bc)))
 		goto fail;
-	}
-	if ((ret = S.hw->ops->assign_vif_chanctx(S.hw, S.vif, bc, S.ctx)))
-		goto fail;
-	bc->chanctx_conf = S.ctx;
 	memcpy(S.sta->addr, a->bssid, 6);
 	memcpy(S.sta->deflink.addr, a->bssid, 6);
 	S.sta->deflink.sta = S.sta;
@@ -2004,12 +2067,12 @@ static int associated(u16 aid, const u8 *ies, int len)
 #define ENTER() do { rtw_os_lock(); wiphy_lock(rtw_wiphy); } while (0)
 #define LEAVE() do { wiphy_unlock(rtw_wiphy); rtw_os_unlock(); } while (0)
 
-extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver;
+extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver;
 
 int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor, uint16_t subdevice,
     const struct rtw_sta_events *ev, void *ctx)
 {
-	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver };
+	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver };
 	const struct pci_device_id *id = NULL;
 	int ret = -ENODEV;
 	rtw_os_lock();
@@ -2018,7 +2081,7 @@ int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor
 	S.evctx = ctx;
 	S.pdev = (struct pci_dev){ .dev = { .os = os, .name = "rtw89" }, .vendor = vendor, .device = device,
 		.subsystem_vendor = subvendor, .subsystem_device = subdevice, .os = os };
-	for (unsigned i = 0; i < ARRAY_SIZE(all) && !id; i++)
+	for (unsigned i = 0; i < ARRAY_SIZE(all) && !(id && id->vendor); i++)	/* (an empty row ends each table) */
 		for (id = all[i]->id_table, S.drv = all[i]; id && id->vendor; id++)
 			if (id->vendor == vendor && id->device == device)
 				break;
@@ -2140,7 +2203,7 @@ void rtw_sta_poll(void)
 	if (S.registered && !S.dead && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
 	if (S.started && !S.dead && rtw_firmware_silent(S.hw)) {
-		rtw_os_log("rtw89: the firmware has stopped answering\n");
+		rtw_os_log(RTW_LOG_NAME ": the firmware has stopped answering\n");
 		ieee80211_restart_hw(S.hw);
 	}
 	if (S.started && !S.dead)
@@ -2266,7 +2329,7 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 		*slot = k;					/* (frames under it may come at once) */
 	/* nothing is sent before the card has it. A firmware that never says so is taken at its silence */
 	if (!ret && pairwise && !card_done(since)) {
-		rtw_os_log("rtw89: no answer to a new key\n");
+		rtw_os_log(RTW_LOG_NAME ": no answer to a new key\n");
 		if (rtw_address_speaks() || S.dead)
 			ret = -ETIMEDOUT;
 	}

@@ -1,5 +1,6 @@
 /*
- * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE (10ec:c852), behind include/wifi_backend.h.
+ * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE and RTL8852AE (rtw89_cards.h), behind
+ *  include/wifi_backend.h.
  *
  *  - The chip code is Realtek's rtw89 (linux/), driven by rtw89_sta.c, which is the only thing this file talks to.
  *    rtw89_xnu.cpp has the IOKit side.
@@ -32,8 +33,11 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "rtw89_sta.h"
 #include "rtw89_xnu.h"
+#include "rtw89_cards.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/card_back.h"
+#include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
 
@@ -48,7 +52,8 @@ enum {
 	kMaxIes = 2048,           /* elements kept of each */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
-	kScanMs = 20000,          /* two firmware scans, of 11 and 27 channels, take about five seconds */
+	kScanMs = 40000,          /* 38 channels take about five seconds; joined eleven, in 33 pieces, and on a slow link each piece
+	                           * first waits up to half a second for the frames the card still has */
 	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
 	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
@@ -111,7 +116,7 @@ int wifiErr(int e)
 
 class Rtw89Backend : public WiFiBackend {
 public:
-	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c) : pci(p), client(c) { bzero(&wpa, sizeof wpa); }
+	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
 	~Rtw89Backend() override;
 	bool attach();
 
@@ -139,12 +144,15 @@ public:
 private:
 	IOPCIDevice *pci;
 	WiFiBackendClient *client;
+	const struct rtw89_card *card;
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false, startAnew = false;
 	IONotifier *sleepWake = nullptr;
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
+	StartGate gate;                                         /* powerOn() or powerOff() runs: the driver may not be freed */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -206,6 +214,8 @@ private:
 	bool txDrained(uint32_t ms);
 	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || (rtw_sta_drop(), txDrained(500))); }
 
+	int start();
+	void stopCard();
 	int probe();
 	void unprobe();
 	int restartIfNeeded();
@@ -614,13 +624,16 @@ Rtw89Backend::~Rtw89Backend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlRunning) {
 		quitting = true;
 		post(EV_QUIT);
 		while (ctlRunning)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	unprobe();
 	if (osUp)
 		rtw_xnu_detach();
@@ -647,7 +660,8 @@ int Rtw89Backend::probe()
 	char fw[33] = {};
 	rtw_sta_info(permMac, fw, &bands);
 	fw[32] = 0;
-	snprintf(fwName, sizeof fwName, "rtw8852c_fw-2 %s", fw);
+	const char *file = card->firmware;
+	snprintf(fwName, sizeof fwName, "%.*s %s", (int)(strlen(file) - 4) /* without .bin */, file, fw);
 	memcpy(mac, userMacSet ? userMac : permMac, 6);
 	return 0;
 }
@@ -662,12 +676,13 @@ void Rtw89Backend::unprobe()
 
 int Rtw89Backend::powerOn()
 {
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
+}
+
+int Rtw89Backend::start()
+{
 	if (up)
 		return kWiFiOK;
-	if (asleep) {                           /* the front end tries again after an error: not now */
-		slept = true;
-		return kWiFiErrIO;
-	}
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -686,9 +701,9 @@ int Rtw89Backend::powerOn()
 			return kWiFiErrRadioOff;
 		}
 		r = rtw_sta_start(userMacSet ? userMac : nullptr);
-		if (r && again) {
+		if (r && again && !asleep) {
 			/* the card may have been without power, or its firmware dead: from the beginning, once */
-			LOG("the Realtek card did not start (%d): once more from its reset", r);
+			LOG("the card did not start (%d): once more from its reset", r);
 			unprobe();
 			r = probe();
 			if (!r)
@@ -696,7 +711,7 @@ int Rtw89Backend::powerOn()
 		}
 	}
 	if (r) {
-		LOG("the Realtek card did not start (%d)", r);
+		LOG("the card did not start (%d)", r);
 		unprobe();
 		rtw_xnu_run(false);
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
@@ -706,13 +721,20 @@ int Rtw89Backend::powerOn()
 	dropTx();
 	struct rtw_xnu_counts c;
 	rtw_xnu_counts(&c);
-	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
+	WiFiCapabilities who;			/* asked for, not fwName: the other chips on this code have files of their own, or none */
+	getCapabilities(&who);
+	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", strcmp(who.firmware, "none") ? who.firmware : who.chip, nowMs() - t0,
 	    c.msi ? "MSI" : "no MSI", c.irqs, c.polled);
 	up = true;
 	return kWiFiOK;
 }
 
 void Rtw89Backend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [this] { unprobe(); });
+}
+
+void Rtw89Backend::stopCard()
 {
 	awaitRadio = false;
 	if (!up)
@@ -744,7 +766,7 @@ void Rtw89Backend::getCapabilities(WiFiCapabilities *c) const
 	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
 	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
 	c->maxScanSSIDs = 1;
-	strlcpy(c->chip, "Realtek RTL8852CE Wi-Fi 6E", sizeof c->chip);
+	strlcpy(c->chip, card->chip, sizeof c->chip);
 	strlcpy(c->firmware, fwName, sizeof c->firmware);
 }
 
@@ -1244,17 +1266,27 @@ void Rtw89Backend::fatal()
 }
 
 /* Asleep the card has no power: its firmware and all its registers are gone. So it is stopped before and given up entirely; on
- * waking the front end hears of a fatal error, which it answers with powerOn(), and that begins with the card's reset. */
+ * waking the front end hears of a fatal error, which it answers with powerOn(), and that begins with the card's reset. A start or
+ * stop that runs, or the control thread giving up a dead card, ends first: what they use is freed here. */
 IOReturn Rtw89Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
 {
 	Rtw89Backend *b = (Rtw89Backend *)self;
 	if (what == kIOMessageSystemWillSleep || what == kIOMessageSystemWillPowerOff || what == kIOMessageSystemWillRestart) {
-		b->slept = b->up || b->awaitRadio;
 		b->asleep = true;
 		__sync_synchronize();
-		b->powerOff();
+		bool over = b->gate.wait();
+		b->slept |= !over || b->up || b->awaitRadio;
+		if (over) {
+			b->stopCard();
+			__sync_synchronize();
+			for (int i = 0; i < 300 && b->ctlBusy; i++)
+				IOSleep(10);
+		}
 		rtw_xnu_run(false);
-		b->unprobe();
+		if (over && !b->ctlBusy)
+			b->unprobe();
+		else
+			LOG("the card is still being %s as the machine goes down: its memory is left alone", over ? "stopped" : "started or stopped");
 	} else if (what == kIOMessageSystemHasPoweredOn) {
 		b->asleep = false;
 		if (b->slept)
@@ -1317,7 +1349,7 @@ void Rtw89Backend::ctlLoop()
 		__sync_synchronize();
 		if ((got & EV_WOKE) && !up) {
 			ctlBusy = false;
-			client->wifiFatalError(kWiFiErrIO);
+			client->wifiFatalError(kWiFiErrSlept);
 			continue;
 		}
 		if (!up) {
@@ -1517,20 +1549,20 @@ anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *, void *pciv, anxwifi::WiF
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x10ec)
 		return nullptr;
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-	if (dev != 0xc852) {
-		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE only)\n", dev);
+	const struct rtw89_card *card = rtw89_card_find(dev);
+	if (!card) {
+		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE and RTL8852AE only)\n", dev);
 		return nullptr;
 	}
 	rtw_xnu_reserve();
 	const uint8_t *fw;
 	size_t fwLen;
-	if (rtw_os_firmware("rtw89/rtw8852c_fw-2.bin", &fw, &fwLen)) {
-		static const char *const files[] = { "rtw8852c_fw-2.bin" };
-		anx_fw_need(files, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
+	if (rtw_os_firmware(card->firmware, &fw, &fwLen)) {
+		anx_fw_need(&card->firmware, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
 		IOLog("AnathemaWiFi: no Realtek firmware for 10ec:%04x in this build, nor read from the disk yet\n", dev);
 		return nullptr;
 	}
-	Rtw89Backend *b = new Rtw89Backend(pci, client);
+	Rtw89Backend *b = new Rtw89Backend(pci, client, card);
 	if (b && !b->attach()) {
 		delete b;
 		b = nullptr;

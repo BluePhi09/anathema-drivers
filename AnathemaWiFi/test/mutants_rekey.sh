@@ -26,7 +26,7 @@ try $B 'a frame that stays is not thrown away' '(txDrained(2000) || txEmpty())' 
 try $B 'a second is all a new key gets' 'txDrained(2000)' 'txDrained(1000)'
 try $B 'what stays after that is taken as gone' 'return txDrained(300);' 'txDrained(300); return true;'
 try $B 'the queue gets as long as it likes' '(data && txWaiting() >= txMeter.limit)' 'false'
-try $B 'the queue is never measured' '	anx_tx_meter_done(&txMeter, was > txWaiting() ? was - txWaiting() : 0, txWaiting(), txProgressMs);' ''
+try $B 'the queue is never measured' '	anx_tx_meter_done(&txMeter, was - txWaiting(), txWaiting(), txProgressMs);' ''
 try $B 'a key message waits for the end of a scan' '(keys ? EV_EAPOL : 0)' '0'
 try $B 'a key message ends a scan and is forgotten' '	post(EV_EAPOL);' ''
 try $B 'one lost report starts the card anew' 'if (txDrained(300))' 'if (false)'
@@ -40,5 +40,14 @@ open(sys.argv[2], "w").write(s.replace(a + b, b + "\t\tfor (int i = 0; i < 100; 
 P
 n=$((n + 1))
 if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: the gate is looked at before the frame is counted"; bad=1; fi
+# a frame that is never counted out: the wait must end, and say so
+python3 - "$H" "$t/$H" <<'P'
+import sys
+s = open(sys.argv[1]).read(); a = "__sync_fetch_and_sub(&txInside, 1);"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "if (eth[0] || g != kGateKeyed || ++gone % 1000) " + a).replace("txInside = 0;", "txInside = 0, gone = 0;"))
+P
+n=$((n + 1))
+if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: a frame is never counted out of the gate"; bad=1; fi
 [ $bad = 0 ] && echo "mutants_rekey: $n of $n caught"
 exit $bad

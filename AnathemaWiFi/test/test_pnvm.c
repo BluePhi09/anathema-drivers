@@ -47,9 +47,9 @@ int main(int argc, char **argv)
 		static uint8_t file[1 << 20];
 		size_t n = f ? fread(file, 1, sizeof file, f) : 0;
 		const char *base = strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1];
-		int ty = strstr(base, "ty-") != NULL;
-		uint32_t sku[3] = { ty ? 0x610d0 : 0x610d1, 0, 0 };
-		int r = iwl_pnvm_find(file, n, sku, ty ? 0x42 : 0x37, 0x10d, &p);
+		int ty = strstr(base, "ty-") != NULL, gl = strstr(base, "gl-") != NULL, bz = strstr(base, "bz-") != NULL;
+		uint32_t sku[3] = { gl || bz ? 0x51120 : ty ? 0x610d0 : 0x610d1, 0, 0 };
+		int r = iwl_pnvm_find(file, n, sku, gl ? 0x47 : bz ? 0x46 : ty ? 0x42 : 0x37, gl || bz ? 0x112 : 0x10d, &p);
 		printf("%s: sku 0x%x -> %d, version %08x, %u segments, %u bytes\n", base, sku[0], r, p.version, p.n, p.total);
 		if (r != IWL_PNVM_OK)
 			fails++;

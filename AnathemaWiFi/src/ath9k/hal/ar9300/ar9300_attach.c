@@ -579,6 +579,18 @@ ar9300_read_revisions(struct ath_hal *ah)
          */
         AH_PRIVATE(ah)->ah_macVersion =
             (val & AR_SREV_VERSION2) >> AR_SREV_TYPE2_S;
+        /*
+         * Anathema: these are parts of a system on a chip, never cards. A card that
+         * says so answers nonsense, and what follows would read physical addresses
+         * of that system: no version we know, attach refuses it.
+         */
+        switch (AH_PRIVATE(ah)->ah_macVersion) {
+        case AR_SREV_VERSION_HORNET:
+        case AR_SREV_VERSION_WASP:
+        case AR_SREV_VERSION_SCORPION:
+        case AR_SREV_VERSION_HONEYBEE:
+            AH_PRIVATE(ah)->ah_macVersion = 0;
+        }
     }
 
 

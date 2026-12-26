@@ -1,0 +1,7 @@
+AnathemaWiFi: WLAN.RM.4.4.1-00309- up in 773 ms, MSI: 68 interrupts, 0 times work found by polling
+AnathemaWiFi: Qualcomm QCA6174 Wi-Fi 5, firmware WLAN.RM.4.4.1-00309-: started
+AnathemaWiFi: scan: 4 networks, 2 of them on 5 GHz, strongest -40 dBm
+AnathemaWiFi: will join "Nachbar ath10k: Geheim" (WPA2-PSK, sysctl)
+ath10k: error: firmware crashed! (guid n/a)
+ath10k: warning: removing stale peer 02:61:6e:61:74:03 from vdev_id 0
+AnathemaWiFi: the card did not start (-110)

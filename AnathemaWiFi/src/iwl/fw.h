@@ -5,7 +5,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define IWL_FW_MAX_SECTIONS 64
+#define IWL_FW_MAX_SECTIONS 80      /* all three parts together: the BE200's and BE201's files have 69 and 71 */
+#define IWL_FW_MAX_PART     64      /* one part: the entries each list of the context info has (IWL_MAX_DRAM_ENTRY) */
 
 /* a section whose load address is one of these is a marker, not code */
 #define IWL_SEP_CPU1_CPU2 0xffffccccu
@@ -50,6 +51,11 @@ extern "C"
 #endif
 /* the version of a command the firmware takes (its TLV 48), or def when it does not say */
 uint8_t iwl_fw_cmd_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, uint8_t def);
+#ifdef __cplusplus
+extern "C"
+#endif
+/* the same for the answer or notification with this id */
+uint8_t iwl_fw_notif_version(const struct iwl_fw *fw, uint8_t group, uint8_t cmd, uint8_t def);
 
 /* the firmware files embedded at build time (fw_blob.py writes the table; never committed) */
 struct anx_iwl_fw_image {

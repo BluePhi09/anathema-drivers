@@ -7,6 +7,7 @@
 #include "reg.h"
 #include "fw.h"
 #include "debug.h"
+#include "efuse.h"
 #include "sdio.h"
 
 void rtw_set_channel_mac(struct rtw_dev *rtwdev, u8 channel, u8 bw,
@@ -401,6 +402,12 @@ int rtw_mac_power_on(struct rtw_dev *rtwdev)
 	ret = rtw_mac_init_system_cfg(rtwdev);
 	if (ret)
 		goto err;
+
+	ret = rtw_efuse_ldo25_off(rtwdev);	/* ANX: at every start */
+	if (ret) {
+		rtw_mac_power_switch(rtwdev, false);
+		goto err;
+	}
 
 	return 0;
 

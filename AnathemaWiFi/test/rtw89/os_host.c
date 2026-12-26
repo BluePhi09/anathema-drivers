@@ -20,6 +20,8 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;	/* one for all: whoever wak
 static uint64_t skipped, generation;
 static __thread int have_lock;
 __thread void (*host_on_sleep)(void);
+void (*host_on_worker_sleep)(void);			/* the same for the driver's own threads */
+static __thread int is_worker;
 unsigned host_logs; char host_last[512];
 const char *host_awaits; unsigned host_heard;		/* lines with this text */
 size_t host_mem; int host_quiet; uint8_t host_cfg[4096];
@@ -42,6 +44,7 @@ void rtw_os_log(const char *f, ...)
 void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
 uint64_t (*host_clock)(void);				/* the test's own clock instead of the real one */
+bool (*host_sleeps)(uint64_t us);			/* a sleep on that clock, without the lock. false: not here, skip the time as usual */
 uint64_t rtw_os_now_ns(void)
 {
 	struct timespec t;
@@ -57,12 +60,19 @@ void rtw_os_sleep_us(uint64_t us)
 	if (!have_lock)
 		abort();
 	rtw_os_unlock();
-	__atomic_add_fetch(&skipped, us * 1000, __ATOMIC_RELAXED);
-	usleep(5);
+	if (!host_sleeps || !host_sleeps(us)) {
+		__atomic_add_fetch(&skipped, us * 1000, __ATOMIC_RELAXED);
+		usleep(5);
+	}
 	if (host_on_sleep)
 		host_on_sleep();
+	else if (is_worker && host_on_worker_sleep)
+		host_on_worker_sleep();
 	rtw_os_lock();
 }
+/* The driver's own threads: how many there are, and how many wait and haven't been woken since. All of them: nothing goes on by itself */
+static int workers, resting;
+static pthread_cond_t rests = PTHREAD_COND_INITIALIZER;
 int rtw_os_wait(void *chan, uint64_t ns)
 {
 	struct timespec t;
@@ -75,11 +85,17 @@ int rtw_os_wait(void *chan, uint64_t ns)
 	ns += (uint64_t)t.tv_nsec;
 	t.tv_sec += (time_t)(ns / 1000000000);
 	t.tv_nsec = (long)(ns % 1000000000);
+	if (is_worker) {
+		resting++;
+		pthread_cond_broadcast(&rests);
+	}
 	while (g == generation && !r)
 		r = pthread_cond_timedwait(&cv, &lock, &t);
+	if (is_worker && g == generation)
+		resting--;					/* (rtw_os_wake() has counted the others) */
 	return r;
 }
-void rtw_os_wake(void *chan) { (void)chan; generation++; pthread_cond_broadcast(&cv); }
+void rtw_os_wake(void *chan) { (void)chan; generation++; resting = 0; pthread_cond_broadcast(&cv); }
 void *rtw_os_self(void) { static __thread char me; return &me; }
 static struct { uint64_t bus; size_t n; char *p; } dma[4096];
 int host_dma_fail; unsigned host_dma_blocks;		/* FAIL: count down to an allocation that fails, 0 never, -1 all of them */
@@ -156,16 +172,36 @@ void rtw_os_kick(void) { host_kicked = 1; }
 int host_master; void (*host_on_master)(int on);
 void rtw_os_bus_master(void *os, bool on) { (void)os; host_master = on; if (host_on_master) host_on_master(on); }
 
+/* until those threads have done all that is due by the test's clock, however busy the PC is. Not with the lock held */
+void host_settle(void)
+{
+	struct timespec t;
+	rtw_os_lock();
+	rtw_os_wake(NULL);					/* the clock may have moved: they look again */
+	clock_gettime(CLOCK_REALTIME, &t);
+	t.tv_sec += 60;
+	while (resting < workers)
+		if (pthread_cond_timedwait(&rests, &lock, &t)) {
+			fprintf(stderr, "FAIL: the driver's threads don't come to rest\n");
+			abort();
+		}
+	rtw_os_unlock();
+}
+
 static void *worker(void *a)
 {
+	is_worker = 1;
 	rtw_os_lock();
 	rtw_lnx_worker(a != NULL);
+	workers--;
+	pthread_cond_broadcast(&rests);
 	rtw_os_unlock();
 	return NULL;
 }
 void host_threads(void)
 {
 	pthread_t t;
+	__atomic_add_fetch(&workers, 2, __ATOMIC_RELAXED);
 	pthread_create(&t, NULL, worker, NULL);
 	pthread_detach(t);
 	pthread_create(&t, NULL, worker, (void *)1);
