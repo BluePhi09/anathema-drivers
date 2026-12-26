@@ -18,12 +18,14 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
 #include "refresh_pace.h"
+#include "vmrpc_core.h"
 #include "probe_policy.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -68,6 +70,17 @@ class AnathemaFB : public IOFramebuffer {
 	// only sees guest memory that is transferred, so the frame goes to the host on this timer
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
+	// VMware: the host tells the size of the VM's window (vmrpc_core.h). A loop of its own: offering a size waits for IOFramebuffer
+	IOWorkLoop *toolsLoop;
+	IOTimerEventSource *toolsTimer;
+	VmScreenTools *tools;
+	void startTools();
+	void stopTools();
+	static void toolsTick(OSObject *owner, IOTimerEventSource *t);
+	bool offerSize(uint32_t w, uint32_t h);
+	// WindowServer keeps the mode it remembers as long as the screen lists it: once a size came from outside, only that one is listed
+	uint32_t onlyMode;             // its id, 0: the whole list
+	uint32_t listedModes() const { return onlyMode ? 1 : hw.modeCount; }
 	FBRefreshPace pace;
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
@@ -106,13 +119,15 @@ class AnathemaFB : public IOFramebuffer {
 	void hardwareWake();
 	bool initHead(AnathemaFB *primary, uint32_t index);
 	void startHeads(IOService *provider);
+	uint64_t updatesAt, updatesSeen;   // VMware: when "AnathemaFBUpdates" was published last, and how many frames it said
+	void publishUpdates(uint64_t now);
 
 	uint32_t modeStride(uint32_t idx) const
 	{
 		if (idx == hw.curMode) return hw.stride;
 		uint32_t w = hw.modes[idx].srcW * 4;
 		if (hw.kind == kFBVirtio) return virtioStride(hw.modes[idx].srcW);
-		return hw.kind == kFBBochs ? w : (w + 63) & ~63u;
+		return hw.kind == kFBBochs || hw.kind == kFBSvga ? w : (w + 63) & ~63u;
 	}
 	bool validMode(IODisplayModeID id) const { return id >= 1 && (uint32_t)id <= hw.modeCount; }
 	IODeviceMemory *vramRange(uint64_t bytes)
@@ -130,8 +145,9 @@ public:
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-	IOItemCount getDisplayModeCount() override { return hw.modeCount; }
+	IOItemCount getDisplayModeCount() override { return listedModes(); }
 	IOReturn getDisplayModes(IODisplayModeID *ids) override;
+	IOReturn setProperties(OSObject *properties) override;
 	IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
 	UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
 	IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
@@ -214,9 +230,13 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	} else if (fbIsVirtioGPU(vendor, hw.deviceID)) {
 		hw.kind = kFBVirtio;
 		ok = virtioProbe(&hw);
+	} else if (fbIsSvga(vendor, hw.deviceID)) {
+		hw.kind = kFBSvga;
+		ok = svgaProbe(&hw);
 	}
 	if (!ok) {
 		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
+		svgaFree(&hw);
 		intelFree(&hw);
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
@@ -251,7 +271,8 @@ void AnathemaFB::startHeads(IOService *provider)
 
 bool AnathemaFB::start(IOService *provider)
 {
-	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) :
+	          hw.kind == kFBSvga ? svgaStart(&hw) : intelStart(&hw);
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -267,7 +288,7 @@ bool AnathemaFB::start(IOService *provider)
 		FB_LOG("IOFramebuffer::start failed");
 		return false;
 	}
-	if (hw.kind == kFBVirtio) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
@@ -282,6 +303,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
+	if (hw.kind == kFBSvga) startTools();
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -299,8 +321,14 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
-	virtioRefresh(&fb->hw, &sent);
-	virtioCollect(&fb->hw);
+	if (fb->hw.kind == kFBSvga) {
+		svgaRefresh(&fb->hw, &sent);
+		fb->publishUpdates(t0);
+	}
+	else {
+		virtioRefresh(&fb->hw, &sent);
+		virtioCollect(&fb->hw);
+	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	const uint32_t us = fb->pace.sleepUS(sent, ns / 1000);
@@ -314,6 +342,7 @@ void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	stopInterrupts();
+	stopTools();
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -327,6 +356,7 @@ void AnathemaFB::stop(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
+	else if (hw.kind == kFBSvga) svgaStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
@@ -412,7 +442,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	if (i < 0 || !irqSource) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (i < 0 || !(irqSource || (i == 1 && hw.kind == kFBSvga))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (irqClient[i].proc) return kIOReturnBusy;
 	irqClient[i].type = type;
 	irqClient[i].target = target;
@@ -443,11 +473,13 @@ void AnathemaFB::free()
 	intelFree(&hw);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
+	stopTools();
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
+	svgaFree(&hw);
 	IOFramebuffer::free();
 }
 
@@ -468,12 +500,127 @@ IOReturn AnathemaFB::enableController()
 		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || (hw.flags & kANFBSleep);
+	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep);
 	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
 	managed = true;
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
 	return kIOReturnSuccess;
+}
+
+// "AnathemaFBUpdates": how often the picture was looked at, and what was sent to the card; at most once a second
+void AnathemaFB::publishUpdates(uint64_t now)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - updatesAt, &ns);
+	if (updatesAt && ns < 1000000000ull) return;
+	SvgaStats st;
+	svgaStats(&hw, &st);
+	updatesAt = now;
+	if (st.frames == updatesSeen) return;
+	updatesSeen = st.frames;
+	OSDictionary *d = OSDictionary::withCapacity(5);
+	if (!d) return;
+	const struct { const char *key; uint64_t v; } list[] = {{"Looks", st.looks}, {"Frames", st.frames}, {"Rects", st.rects},
+	                                                        {"Pixels", st.pixels}, {"Microseconds", st.us}};
+	for (auto &e : list)
+		if (OSNumber *n = OSNumber::withNumber(e.v, 64)) { d->setObject(e.key, n); n->release(); }
+	setProperty("AnathemaFBUpdates", d);
+	d->release();
+}
+
+// "AnathemaFBSize" = width << 16 | height (administrators only, VMware's card only): this size and no other; 0: the whole list again. The VM's window
+// can have any size; whoever learns it from the host (VMware's guest tools) says it here, and WindowServer reads the modes again.
+// "AnathemaFBOwnWatch" = true | false (the same people and card): the card watches its memory by itself, or we compare.
+IOReturn AnathemaFB::setProperties(OSObject *properties)
+{
+	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaFBSize")) : nullptr;
+	OSBoolean *own = d ? OSDynamicCast(OSBoolean, d->getObject("AnathemaFBOwnWatch")) : nullptr;
+	if (hw.kind != kFBSvga || (!n && !own)) return IOFramebuffer::setProperties(properties);
+	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+	if (own) {
+		const bool ok = svgaOwnWatch(&hw, own->isTrue());
+		FB_LOG("svga: the card %s: %s", own->isTrue() ? "looks for changes itself" : "is told what changed", ok ? "done" : "it can't");
+		if (!ok || !n) return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+	}
+	const uint32_t size = n->unsigned32BitValue();
+	return offerSize(size >> 16, size & 0xffff) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+}
+
+// a size nobody listed: the screen offers it as its own and says that it changed
+bool AnathemaFB::offerSize(uint32_t w, uint32_t h)
+{
+	uint32_t size[2] = {w, h};
+	bool ok = false;
+	auto ask = [](OSObject *o, void *sz, void *res, void *, void *) -> IOReturn {
+		const uint32_t *v = (const uint32_t *)sz;
+		AnathemaFB *fb = (AnathemaFB *)o;
+		const bool whole = !v[0] && !v[1];
+		if (!whole && !svgaAskSize(&fb->hw, v[0], v[1])) return kIOReturnSuccess;
+		fb->onlyMode = whole ? 0 : fb->hw.defMode + 1;
+		*(bool *)res = true;
+		return kIOReturnSuccess;
+	};
+	IOWorkLoop *wl = getWorkLoop();
+	if (!wl) return false;
+	wl->runAction(ask, this, size, &ok);
+	FB_LOG("svga: size %ux%u asked for: %s", w, h, ok ? "offered" : "refused");
+	if (!ok) return false;
+	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	const IrqClient &c = irqClient[1];
+	if (c.proc && c.on) c.proc(c.target, c.ref);
+	return true;
+}
+
+void AnathemaFB::startTools()
+{
+	uint32_t on = 1;
+	PE_parse_boot_argn("anvmtools", &on, sizeof on);
+	if (!on || !VmChannel::present()) {
+		FB_LOG("svga: %s: the screen keeps the size chosen in macOS", on ? "no VMware host behind the port" : "anvmtools=0");
+		return;
+	}
+	tools = IONew(VmScreenTools, 1);
+	if (!tools) return;
+	*tools = VmScreenTools();
+	toolsLoop = IOWorkLoop::workLoop();
+	toolsTimer = IOTimerEventSource::timerEventSource(this, toolsTick);
+	if (toolsLoop && toolsTimer && toolsLoop->addEventSource(toolsTimer) == kIOReturnSuccess) toolsTimer->setTimeoutMS(100);
+	else stopTools();
+}
+
+void AnathemaFB::stopTools()
+{
+	if (toolsTimer) {
+		toolsTimer->cancelTimeout();
+		if (toolsLoop) toolsLoop->removeEventSource(toolsTimer);      // waits for a tick that runs
+	}
+	OSSafeReleaseNULL(toolsTimer);
+	OSSafeReleaseNULL(toolsLoop);
+	if (tools) {
+		tools->in.stop();
+		IODelete(tools, VmScreenTools, 1);
+		tools = nullptr;
+	}
+}
+
+void AnathemaFB::toolsTick(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	VmScreenTools &v = *fb->tools;
+	if (fb->poweredOff) { t->setTimeoutMS(VmScreenTools::kErrorMs); return; }
+	const bool greeted = v.greeted, told = v.told;
+	const uint32_t ms = v.tick();
+	if (!greeted && v.greeted) FB_LOG("svga: VMware's message channel is open");
+	if (!told && v.told) {
+		FB_LOG("svga: the host sends the size of its window");
+		fb->setProperty("AnathemaFBFollowsWindow", true);
+	}
+	if (!ms) FB_LOG("svga: the host has no message channel: the screen keeps the size chosen in macOS");
+	uint32_t w, h;
+	if (v.size(&w, &h)) fb->offerSize(w < 640 ? 640 : w, h < 480 ? 480 : h);
+	if (ms) t->setTimeoutMS(ms);
 }
 
 // "AnathemaFBModeSize" = {Width, Height}: the current mode's size in pixels (IOFBCurrentPixelCount counts the
@@ -514,8 +661,8 @@ IODeviceMemory *AnathemaFB::getVRAMRange()
 
 IOReturn AnathemaFB::getDisplayModes(IODisplayModeID *ids)
 {
-	MODE_QUERY_LOG("getDisplayModes", "%u modes", hw.modeCount);
-	for (uint32_t i = 0; i < hw.modeCount; i++) ids[i] = (IODisplayModeID)(i + 1);
+	MODE_QUERY_LOG("getDisplayModes", "%u modes", listedModes());
+	for (uint32_t i = 0; i < listedModes(); i++) ids[i] = (IODisplayModeID)(onlyMode ? onlyMode : i + 1);
 	return kIOReturnSuccess;
 }
 
@@ -528,7 +675,7 @@ IOReturn AnathemaFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayM
 	info->nominalHeight = m.srcH;
 	info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz() << 16) / 1000);
 	info->maxDepthIndex = 0;
-	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (id == 1 ? kDisplayModeDefaultFlag : 0);
+	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((uint32_t)id == hw.defMode + 1 ? kDisplayModeDefaultFlag : 0);
 	MODE_QUERY_LOG("getInformationForDisplayMode", "mode %d: %ux%u, refresh 0x%x, flags 0x%x", (int)id,
 	               info->nominalWidth, info->nominalHeight, (unsigned)info->refreshRate, (unsigned)info->flags);
 	return kIOReturnSuccess;
@@ -570,7 +717,7 @@ IOReturn AnathemaFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
 IOReturn AnathemaFB::getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth)
 {
 	// with real mode sets the console keeps the firmware's mode; WindowServer then picks the monitor's own (mode 1)
-	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : 1;
+	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : onlyMode ? (IODisplayModeID)onlyMode : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }
@@ -580,7 +727,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (!validMode(id) || depth != 0) return kIOReturnUnsupportedMode;
 	uint32_t idx = (uint32_t)id - 1;
 	if (idx == hw.curMode) return kIOReturnSuccess;
-	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
+	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx) : hw.kind == kFBSvga ? svgaSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
@@ -641,6 +788,7 @@ void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
+	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 }
@@ -650,7 +798,7 @@ void AnathemaFB::hardwareWake()
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
 	// unless it sets modes itself (idisp); otherwise the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) :
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) :
 	          intelSetsModes(&hw) && intelPower(&hw, true);
 	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;

@@ -1,0 +1,173 @@
+// The parts of the VMware SVGA II card (15ad:0405) that need no kernel: start, mode, command ring, changed rectangles, cursor.
+// Header-only so the host test (svga_test.cpp) runs the same code as the kext. Register and command numbers: VMware's svga_reg.h
+// (Copyright 1998-2021 VMware, Inc., "GPL-2.0 OR MIT", taken under MIT).
+#pragma once
+#include <stdint.h>
+#include <string.h>
+
+enum {
+	kSvgaRegID = 0, kSvgaRegEnable = 1, kSvgaRegWidth = 2, kSvgaRegHeight = 3, kSvgaRegMaxWidth = 4, kSvgaRegMaxHeight = 5, kSvgaRegBpp = 7,
+	kSvgaRegStride = 12, kSvgaRegFBOffset = 14, kSvgaRegVramSize = 15, kSvgaRegCaps = 17, kSvgaRegMemSize = 19, kSvgaRegConfigDone = 20,
+	kSvgaRegSync = 21, kSvgaRegBusy = 22, kSvgaRegMemRegs = 30, kSvgaRegPitchLock = 32, kSvgaRegTraces = 45,
+};
+enum { kSvgaCapAlphaCursor = 0x200, kSvgaCapExtendedFifo = 0x8000, kSvgaCapPitchLock = 0x20000, kSvgaCapTraces = 0x200000 };
+enum { kSvgaFifoMin = 0, kSvgaFifoMax = 1, kSvgaFifoNext = 2, kSvgaFifoStop = 3 };
+enum { kSvgaCmdUpdate = 1, kSvgaCmdAlphaCursor = 22 };
+static const uint32_t kSvgaID2 = 0x90000002;
+
+struct SvgaRect { uint32_t x, y, w, h; };
+
+// Io: uint32_t rd(reg); void wr(reg, value); volatile uint32_t *fifo; uint32_t fifoBytes (mapped); void barrier(); void wait() (a short pause)
+template <class Io> struct SvgaCore {
+	Io &io;
+	uint32_t caps = 0, width = 0, height = 0, stride = 0, vram = 0, min = 0, max = 0;
+	bool up = false;
+	explicit SvgaCore(Io &i) : io(i) {}
+
+	bool probe()
+	{
+		io.wr(kSvgaRegID, kSvgaID2);
+		if (io.rd(kSvgaRegID) != kSvgaID2) return false;
+		caps = io.rd(kSvgaRegCaps);
+		vram = io.rd(kSvgaRegVramSize);
+		return vram != 0;
+	}
+
+	bool fits(uint32_t w, uint32_t h) const
+	{
+		return w >= 640 && h >= 480 && w <= 16384 && h <= 16384 && w <= io.rd(kSvgaRegMaxWidth) && h <= io.rd(kSvgaRegMaxHeight) && (uint64_t)w * h * 4 <= vram;
+	}
+
+	// The ring is set up again with each mode: the card forgets it while disabled.
+	bool setMode(uint32_t w, uint32_t h)
+	{
+		if (!fits(w, h)) return false;
+		if (up) drain();
+		up = false;
+		io.wr(kSvgaRegConfigDone, 0);
+		if (caps & kSvgaCapPitchLock) io.wr(kSvgaRegPitchLock, w * 4);   // macOS is told the row length before the mode is set
+		io.wr(kSvgaRegWidth, w);
+		io.wr(kSvgaRegHeight, h);
+		io.wr(kSvgaRegBpp, 32);
+		io.wr(kSvgaRegEnable, 1);
+		const uint32_t s = io.rd(kSvgaRegStride);
+		if (io.rd(kSvgaRegWidth) != w || io.rd(kSvgaRegHeight) != h || s != w * 4 || io.rd(kSvgaRegFBOffset) != 0 || (uint64_t)s * h > vram) return false;
+		uint32_t regs = caps & kSvgaCapExtendedFifo ? io.rd(kSvgaRegMemRegs) : 4;
+		if (regs > io.fifoBytes / 4) return false;
+		regs *= 4;
+		uint32_t size = io.rd(kSvgaRegMemSize) & ~3u;
+		if (size > io.fifoBytes) size = io.fifoBytes & ~3u;
+		min = regs < 4096 ? 4096 : regs;
+		max = size;
+		if (max < min || max - min < 32768) return false;        // room for a 64x64 cursor and more
+		io.fifo[kSvgaFifoMin] = min;
+		io.fifo[kSvgaFifoMax] = max;
+		io.barrier();
+		io.fifo[kSvgaFifoNext] = min;
+		io.fifo[kSvgaFifoStop] = min;
+		io.barrier();
+		io.wr(kSvgaRegConfigDone, 1);
+		watch(false);                                            // we say what changed
+		width = w; height = h; stride = s; up = true;
+		return true;
+	}
+
+	// the card's own watch over its memory; a card without that ability (QEMU's) shows only what is announced
+	bool watch(bool on)
+	{
+		if (caps & kSvgaCapTraces) io.wr(kSvgaRegTraces, on);
+		return caps & kSvgaCapTraces;
+	}
+
+	void off() { if (up) drain(); up = false; io.wr(kSvgaRegConfigDone, 0); io.wr(kSvgaRegEnable, 0); }
+
+	bool drain()
+	{
+		io.wr(kSvgaRegSync, 1);
+		for (int i = 0; i < 100000; i++) { if (!io.rd(kSvgaRegBusy)) return true; io.wait(); }
+		return false;
+	}
+
+	// one command: head words, then body words. The ring is never filled to the last word: full would look like empty.
+	bool put(const uint32_t *head, uint32_t nh, const uint32_t *body, uint32_t nb)
+	{
+		if (!up) return false;
+		const uint32_t bytes = (nh + nb) * 4;
+		if (bytes >= max - min) return false;
+		uint32_t next = io.fifo[kSvgaFifoNext];
+		for (int tries = 0;; tries++) {
+			const uint32_t stop = io.fifo[kSvgaFifoStop];
+			if (stop < min || stop >= max) return false;
+			const uint32_t used = next >= stop ? next - stop : max - min - (stop - next);
+			if (max - min - used > bytes) break;
+			if (tries || !drain()) return false;
+		}
+		for (uint32_t i = 0; i < nh + nb; i++) {
+			io.fifo[next / 4] = i < nh ? head[i] : body[i - nh];
+			next += 4;
+			if (next == max) next = min;
+		}
+		io.barrier();                                             // the words before the pointer that shows them
+		io.fifo[kSvgaFifoNext] = next;
+		return true;
+	}
+
+	bool update(const SvgaRect &r)
+	{
+		if (!r.w || !r.h || r.x >= width || r.y >= height || r.w > width - r.x || r.h > height - r.y) return false;
+		const uint32_t c[5] = { kSvgaCmdUpdate, r.x, r.y, r.w, r.h };
+		return put(c, 5, nullptr, 0);
+	}
+
+	void kick() { io.wr(kSvgaRegSync, 1); }
+
+	// premultiplied ARGB, w*h words without gaps
+	bool cursor(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t hotX, uint32_t hotY)
+	{
+		if (!(caps & kSvgaCapAlphaCursor) || !w || !h || w > 64 || h > 64 || hotX >= w || hotY >= h) return false;
+		const uint32_t c[6] = { kSvgaCmdAlphaCursor, 0, hotX, hotY, w, h };
+		return put(c, 6, argb, w * h);
+	}
+};
+
+// Two rows alike? The kernel's memcmp goes byte by byte: it took 4.5 ms for an unchanged 1280x800 screen, at every look.
+static inline bool svgaSame(const uint32_t *a, const uint32_t *b, uint32_t w)
+{
+	typedef uint64_t __attribute__((aligned(4), may_alias)) Q;
+	const Q *p = (const Q *)a, *q = (const Q *)b;
+	uint32_t n = w / 2;
+	for (; n >= 8; n -= 8, p += 8, q += 8)
+		if ((p[0] ^ q[0]) | (p[1] ^ q[1]) | (p[2] ^ q[2]) | (p[3] ^ q[3]) | (p[4] ^ q[4]) | (p[5] ^ q[5]) | (p[6] ^ q[6]) | (p[7] ^ q[7])) return false;
+	for (; n; n--, p++, q++)
+		if (*p != *q) return false;
+	return !(w & 1) || a[w - 1] == b[w - 1];
+}
+
+// What changed since the last look, in bands of 16 rows with the columns that differ; neighbours with the same columns become one.
+// `shadow` (width*height words) is brought up to date. Returns the number of rectangles; a full list gets one that covers the rest.
+static inline uint32_t svgaChanged(const uint8_t *fb, uint32_t stride, uint32_t *shadow, uint32_t w, uint32_t h, SvgaRect *out, uint32_t room)
+{
+	uint32_t n = 0;
+	for (uint32_t y = 0; y < h; y += 16) {
+		const uint32_t rows = h - y < 16 ? h - y : 16;
+		uint32_t lo = w, hi = 0;
+		for (uint32_t r = y; r < y + rows; r++) {
+			const uint32_t *a = (const uint32_t *)(fb + (uint64_t)r * stride);
+			uint32_t *b = shadow + (uint64_t)r * w;
+			if (svgaSame(a, b, w)) continue;
+			uint32_t l = 0, e = w;
+			while (l < w && a[l] == b[l]) l++;
+			while (e > l && a[e - 1] == b[e - 1]) e--;
+			memcpy(b + l, a + l, (e - l) * 4);
+			if (l < lo) lo = l;
+			if (e > hi) hi = e;
+		}
+		if (hi <= lo) continue;
+		SvgaRect *p = n ? &out[n - 1] : nullptr;
+		if (p && p->y + p->h == y && p->x == lo && p->w == hi - lo) { p->h += rows; continue; }
+		if (n < room) { out[n++] = { lo, y, hi - lo, rows }; continue; }
+		const uint32_t x0 = lo < p->x ? lo : p->x, x1 = hi > p->x + p->w ? hi : p->x + p->w;
+		*p = { x0, p->y, x1 - x0, y + rows - p->y };
+	}
+	return n;
+}
