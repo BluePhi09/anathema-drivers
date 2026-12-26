@@ -1072,7 +1072,7 @@ int32_t ixgbe_iosf_wait(struct ixgbe_hw *hw, uint32_t *ctrl)
 	 * The SB IOSF BUSY bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		command = IXGBE_READ_REG(hw, IXGBE_SB_IOSF_INDIRECT_CTRL);
 		if ((command & IXGBE_SB_IOSF_CTRL_BUSY) == 0)
 			break;

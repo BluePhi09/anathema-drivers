@@ -292,7 +292,7 @@ igc_acquire_swfw_sync_i225(struct igc_hw *hw, uint16_t mask)
 		 */
 		igc_put_hw_semaphore_generic(hw);
 		msec_delay(5);
-		i++;
+		i = anaTurn(hw->card, i, timeout);
 	}
 
 	if (i == timeout) {

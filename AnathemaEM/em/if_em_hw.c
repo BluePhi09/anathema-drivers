@@ -4907,7 +4907,7 @@ em_swfw_sync_acquire(struct em_hw *hw, uint16_t mask)
 		 */
 		em_put_hw_eeprom_semaphore(hw);
 		msec_delay_irq(5);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -5258,7 +5258,7 @@ em_read_phy_reg_ex(struct em_hw *hw, uint32_t reg_addr, uint16_t *phy_data)
 		 * Increasing the time out as testing showed failures with
 		 * the lower time out (from FreeBSD driver)
 		 */
-		for (i = 0; i < 1960; i++) {
+		for (i = 0; i < 1960; i = anaTurn(hw->card, i, 1960)) {
 			usec_delay(50);
 			mdic = E1000_READ_SET(hw, MDIC);
 			if (mdic & E1000_MDIC_READY)
@@ -5420,7 +5420,7 @@ em_write_phy_reg_ex(struct em_hw *hw, uint32_t reg_addr, uint16_t phy_data)
 		E1000_WRITE_REG(hw, MDIC, mdic);
 
 		/* Poll the ready bit to see if the MDI read completed */
-		for (i = 0; i < 641; i++) {
+		for (i = 0; i < 641; i = anaTurn(hw->card, i, 641)) {
 			usec_delay(5);
 			mdic = E1000_READ_SET(hw, MDIC);
 			if (mdic & E1000_MDIC_READY)
@@ -5565,7 +5565,7 @@ em_read_phy_reg_i2c(struct em_hw *hw, uint32_t offset, uint16_t *data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		i2ccmd = E1000_READ_REG(hw, I2CCMD);
 		if (i2ccmd & E1000_I2CCMD_READY)
@@ -5624,7 +5624,7 @@ em_write_phy_reg_i2c(struct em_hw *hw, uint32_t offset, uint16_t data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		i2ccmd = E1000_READ_REG(hw, I2CCMD);
 		if (i2ccmd & E1000_I2CCMD_READY)
@@ -5679,7 +5679,7 @@ em_read_sfp_data_byte(struct em_hw *hw, uint16_t offset, uint8_t *data)
 	E1000_WRITE_REG(hw, I2CCMD, i2ccmd);
 
 	/* Poll the ready bit to see if the I2C read completed */
-	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i++) {
+	for (i = 0; i < E1000_I2CCMD_PHY_TIMEOUT; i = anaTurn(hw->card, i, E1000_I2CCMD_PHY_TIMEOUT)) {
 		usec_delay(50);
 		data_local = E1000_READ_REG(hw, I2CCMD);
 		if (data_local & E1000_I2CCMD_READY)
@@ -6720,7 +6720,7 @@ em_acquire_eeprom(struct em_hw *hw)
 			eecd = E1000_READ_SET(hw, EECD);
 			while ((!(eecd & E1000_EECD_GNT)) &&
 			    (i < E1000_EEPROM_GRANT_ATTEMPTS)) {
-				i++;
+				i = anaTurn(hw->card, i, E1000_EEPROM_GRANT_ATTEMPTS);
 				usec_delay(5);
 				eecd = E1000_READ_SET(hw, EECD);
 			}
@@ -9130,7 +9130,7 @@ em_disable_pciex_master(struct em_hw *hw)
 			break;
 		else
 			usec_delay(100);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {
@@ -9187,7 +9187,7 @@ em_get_auto_rd_done(struct em_hw *hw)
 				break;
 			else
 				msec_delay(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 
 		if (!timeout) {
@@ -9252,7 +9252,7 @@ em_get_phy_cfg_done(struct em_hw *hw)
 				break;
 			else
 				msec_delay(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 		if (!timeout) {
 			DEBUGOUT("MNG configuration cycle has not completed."
@@ -9502,7 +9502,7 @@ em_get_software_flag(struct em_hw *hw)
 			if (!(extcnf_ctrl & E1000_EXTCNF_CTRL_SWFLAG))
 				break;
 			msec_delay_irq(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 		if (!timeout) {
 			DEBUGOUT("SW has already locked the resource?");
@@ -9517,7 +9517,7 @@ em_get_software_flag(struct em_hw *hw)
 			if (extcnf_ctrl & E1000_EXTCNF_CTRL_SWFLAG)
 				break;
 			msec_delay_irq(1);
-			timeout--;
+			timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 		}
 
 		if (!timeout) {
@@ -9883,7 +9883,7 @@ em_ich8_cycle_init(struct em_hw *hw)
 		 * otherwise poll for sometime so the current cycle has a
 		 * chance to end before giving up.
 		 */
-		for (i = 0; i < ICH_FLASH_COMMAND_TIMEOUT; i++) {
+		for (i = 0; i < ICH_FLASH_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, ICH_FLASH_COMMAND_TIMEOUT)) {
 			if (hw->mac_type >= em_pch_spt)
 				hsfsts.regval = E1000_READ_ICH_FLASH_REG32(
 				    hw, ICH_FLASH_HSFSTS) & 0xFFFFUL;
@@ -9956,7 +9956,7 @@ em_ich8_flash_cycle(struct em_hw *hw, uint32_t size, uint32_t timeout)
 		if (hsfsts.hsf_status.flcdone == 1)
 			break;
 		usec_delay(1);
-		i++;
+		i = anaTurn(hw->card, i, timeout);
 	} while (i < timeout);
 	if (hsfsts.hsf_status.flcdone == 1 && hsfsts.hsf_status.flcerr == 0) {
 		error = E1000_SUCCESS;

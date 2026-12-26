@@ -1316,7 +1316,7 @@ int32_t ixgbe_poll_eerd_eewr_done(struct ixgbe_hw *hw, uint32_t ee_reg)
 
 	DEBUGFUNC("ixgbe_poll_eerd_eewr_done");
 
-	for (i = 0; i < IXGBE_EERD_EEWR_ATTEMPTS; i++) {
+	for (i = 0; i < IXGBE_EERD_EEWR_ATTEMPTS; i = anaTurn(hw->card, i, IXGBE_EERD_EEWR_ATTEMPTS)) {
 		if (ee_reg == IXGBE_NVM_POLL_READ)
 			reg = IXGBE_READ_REG(hw, IXGBE_EERD);
 		else
@@ -1364,7 +1364,7 @@ int32_t ixgbe_acquire_eeprom(struct ixgbe_hw *hw)
 		eec &= ~(IXGBE_EEC_SK | IXGBE_EEC_DI);
 		IXGBE_WRITE_REG(hw, IXGBE_EEC_BY_MAC(hw), eec);
 
-		for (i = 0; i < IXGBE_EEPROM_GRANT_ATTEMPTS; i++) {
+		for (i = 0; i < IXGBE_EEPROM_GRANT_ATTEMPTS; i = anaTurn(hw->card, i, IXGBE_EEPROM_GRANT_ATTEMPTS)) {
 			eec = IXGBE_READ_REG(hw, IXGBE_EEC_BY_MAC(hw));
 			if (eec & IXGBE_EEC_GNT)
 				break;
@@ -1419,7 +1419,7 @@ int32_t ixgbe_get_eeprom_semaphore(struct ixgbe_hw *hw)
 		return IXGBE_ERR_EEPROM;
 
 	/* Get SMBI software semaphore between device drivers first */
-	for (i = 0; i < timeout; i++) {
+	for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 		/*
 		 * If the SMBI bit is 0 when we read it, then the bit will be
 		 * set and we have the semaphore
@@ -1456,7 +1456,7 @@ int32_t ixgbe_get_eeprom_semaphore(struct ixgbe_hw *hw)
 
 	/* Now get the semaphore between SW/FW through the SWESMBI bit */
 	if (status == IXGBE_SUCCESS) {
-		for (i = 0; i < timeout; i++) {
+		for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 			swsm = IXGBE_READ_REG(hw, IXGBE_SWSM_BY_MAC(hw));
 
 			/* Set the SW EEPROM semaphore bit to request access */
@@ -2791,6 +2791,8 @@ int32_t ixgbe_acquire_swfw_sync(struct ixgbe_hw *hw, uint32_t mask)
 		} else {
 			/* Resource is currently in use by FW or SW */
 			ixgbe_release_eeprom_semaphore(hw);
+			if (!anaInTime(hw->card))	/* not the firmware's fault: don't take its lock away below */
+				return IXGBE_ERR_SWFW_SYNC;
 			msec_delay(5);
 		}
 	}
@@ -3699,7 +3701,7 @@ int32_t ixgbe_hic_unlocked(struct ixgbe_hw *hw, uint32_t *buffer, uint32_t lengt
 	/* Setting this bit tells the ARC that a new command is pending. */
 	IXGBE_WRITE_REG(hw, IXGBE_HICR, hicr | IXGBE_HICR_C);
 
-	for (i = 0; i < timeout; i++) {
+	for (i = 0; i < timeout; i = anaTurn(hw->card, i, timeout)) {
 		hicr = IXGBE_READ_REG(hw, IXGBE_HICR);
 		if (!(hicr & IXGBE_HICR_C))
 			break;

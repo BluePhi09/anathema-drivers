@@ -194,7 +194,7 @@ igc_read_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t *data)
 	 * Increasing the time out as testing showed failures with
 	 * the lower time out
 	 */
-	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
+	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i = anaTurn(hw->card, i, IGC_GEN_POLL_TIMEOUT * 3)) {
 		usec_delay(50);
 		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)
@@ -252,7 +252,7 @@ igc_write_phy_reg_mdic(struct igc_hw *hw, uint32_t offset, uint16_t data)
 	 * Increasing the time out as testing showed failures with
 	 * the lower time out
 	 */
-	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i++) {
+	for (i = 0; i < (IGC_GEN_POLL_TIMEOUT * 3); i = anaTurn(hw->card, i, IGC_GEN_POLL_TIMEOUT * 3)) {
 		usec_delay(50);
 		mdic = IGC_READ_SET(hw, IGC_MDIC);
 		if (mdic & IGC_MDIC_READY)

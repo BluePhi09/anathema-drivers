@@ -821,7 +821,7 @@ igc_disable_pcie_master_generic(struct igc_hw *hw)
 		    IGC_STATUS_GIO_MASTER_ENABLE))
 			break;
 		usec_delay(100);
-		timeout--;
+		timeout = anaInTime(hw->card) ? timeout - 1 : 0;
 	}
 
 	if (!timeout) {

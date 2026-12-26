@@ -671,7 +671,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * The MDI Command bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
 		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
@@ -702,7 +702,7 @@ int32_t ixgbe_read_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * completed. The MDI Command bit will clear when the
 	 * operation is complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
 		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
@@ -782,7 +782,7 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * The MDI Command bit will clear when the operation is
 	 * complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
 		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
@@ -811,7 +811,7 @@ int32_t ixgbe_write_phy_reg_mdi(struct ixgbe_hw *hw, uint32_t reg_addr,
 	 * completed. The MDI Command bit will clear when the
 	 * operation is complete
 	 */
-	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i++) {
+	for (i = 0; i < IXGBE_MDIO_COMMAND_TIMEOUT; i = anaTurn(hw->card, i, IXGBE_MDIO_COMMAND_TIMEOUT)) {
 		usec_delay(10);
 
 		command = IXGBE_READ_SET(hw, IXGBE_MSCA);
