@@ -110,3 +110,6 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
 done
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
+# a wrong answer about the country, on every generation: the card's own channels, one line, and it goes on
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_country.cpp $OI -o "$t/test_country"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_country"

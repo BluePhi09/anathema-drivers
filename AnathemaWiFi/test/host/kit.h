@@ -27,6 +27,7 @@ inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
+inline int kitLogs = 0;                          /* lines the driver has logged */
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
 inline bool kitDmaPageHigh = false;             /* a piece of one page or less lies above 4 GiB, whatever the mask (as in macOS 27.3) */
@@ -38,7 +39,7 @@ inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to ans
 static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static inline void IOLog(const char *fmt, ...)
 {
-	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a);
+	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }

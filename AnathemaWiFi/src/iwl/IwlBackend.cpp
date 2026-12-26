@@ -270,6 +270,8 @@ public:
 	/* the channels this card may use here: the NVM's, then what the firmware answers for a country */
 	uint32_t chFlags[51] = {};
 	bool chKnown = false;
+	uint32_t nvmFlags[51] = {};             /* the same from the card's own memory: what counts while no country is known */
+	bool nvmKnown = false;
 	uint32_t skuFlags = 0;
 	bool lar = false;
 	char country[2] = { '0', '0' };       /* setCountry(): "00", nobody said */
@@ -425,6 +427,8 @@ public:
 	void ownBeacon(const uint8_t *f, uint32_t len, uint8_t channel);
 	void announceSwitch(const anx_bss_params &p);
 	void setChannelMap(const uint32_t *flags, uint32_t n);
+	void keepChannelMap();
+	void ownChannelMap();
 	bool channelOk(uint8_t ch) const;
 	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
@@ -1993,6 +1997,7 @@ int IwlBackend::fwInit()
 	skuFlags = nvm.mac_sku_flags;
 	lar = nvm.lar_enabled != 0;
 	setChannelMap(nvm.channel_profile, nvm.n_channels);
+	keepChannelMap();
 
 	if (userMacSet) {
 		LOG("station address %02x:%02x:%02x:%02x:%02x:%02x (set by the client)", mac[0], mac[1], mac[2], mac[3],
@@ -2073,6 +2078,21 @@ void IwlBackend::askCountry()
 		    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW);
 }
 
+/* the list just set is the card's own */
+void IwlBackend::keepChannelMap()
+{
+	memcpy(nvmFlags, chFlags, sizeof nvmFlags);
+	nvmKnown = chKnown;
+}
+
+/* no usable answer about a country: the card's own list again, not that of the country before (the firmware keeps to its own
+ * rules in any case). Without a line: whoever calls this has said why */
+void IwlBackend::ownChannelMap()
+{
+	memcpy(chFlags, nvmFlags, sizeof chFlags);
+	chKnown = nvmKnown;
+}
+
 /* tell the firmware the country; its answer is the list of channels with what is allowed on them */
 int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 {
@@ -2085,8 +2105,11 @@ int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 	const uint8_t ver = iwl_fw_notif_version(&fw, LONG_GROUP, MCC_UPDATE_CMD, 4);
 	iwl_mcc_answer a;
 	int rc = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-	if (rc || !iwl_mcc_parse(ver, rsp, n, &a)) {
-		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, version %u): scans may stay passive", mcc >> 8, mcc & 0xff, rc, n, ver);
+	/* (no channels at all would read as "nothing known, all allowed") */
+	if (rc || !iwl_mcc_parse(ver, rsp, n, &a) || !a.n_channels) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, version %u): the card's own channels, scans may stay passive", mcc >> 8,
+		    mcc & 0xff, rc, n, ver);
+		ownChannelMap();
 		return rc ? rc : kWiFiErrIO;
 	}
 	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", a.mcc >> 8, a.mcc & 0xff,
