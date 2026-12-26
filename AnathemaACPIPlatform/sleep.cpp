@@ -230,6 +230,8 @@ static void enterS3(void *) {       // interrupts are off and stay off
     kprintf("AnathemaACPI: still awake after the S3 request: %s\n", AcpiFormatException(s));
 }
 
+static void stayUp(void *) {}
+
 void AnathemaPlatform::sleepMachine(void) {
     static unsigned cycle;
     cycle++;
@@ -243,6 +245,13 @@ void AnathemaPlatform::sleepMachine(void) {
     ACPI_STATUS s = vector ? AcpiEnterSleepStatePrep(ACPI_STATE_S3) : AE_NOT_FOUND;     // _PTS
     if (ACPI_FAILURE(s)) {
         kprintf("AnathemaACPI: cannot sleep: %s\n", AcpiFormatException(s));
+        // The kernel has halted the other CPUs, and only its own way out of a sleep gets them ready to start again: without
+        // it the PC restarted as they came back.
+        boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+        if (ioapic) ioapic->save();
+        acpi_sleep_kernel(stayUp, NULL);
+        if (ioapic) ioapic->restore();
+        ml_set_interrupts_enabled(interrupts);
         if (vector) { AcpiLeaveSleepStatePrep(ACPI_STATE_S3); AcpiLeaveSleepState(ACPI_STATE_S3); }     // _WAK undoes half a _PTS
         restoreLinks(); armDevices(false);
         tried(false);
