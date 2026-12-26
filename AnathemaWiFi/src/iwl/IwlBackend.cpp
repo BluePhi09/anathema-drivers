@@ -415,6 +415,7 @@ public:
 	virtual void periodic();
 	uint32_t tickMs = 1000;
 	virtual int movePhyContext(uint8_t channel);
+	uint8_t phyCtxtVer() const { return iwl_phy_context_version(iwl_fw_cmd_version(&fw, LONG_GROUP, PHY_CONTEXT_CMD, 4)); }
 	int sendRlc();
 	virtual void flushStation();
 	virtual void unprotectSession();
@@ -2079,19 +2080,18 @@ int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 	bzero(&mc, sizeof mc);
 	mc.mcc = mcc;
 	mc.source_id = source;
-	uint8_t rsp[sizeof(iwl_mcc_update_resp_v4) + 4 * 110];
+	uint8_t rsp[sizeof(iwl_mcc_update_resp_v8) + 4 * 110];
 	uint32_t n = sizeof rsp;
+	const uint8_t ver = iwl_fw_notif_version(&fw, LONG_GROUP, MCC_UPDATE_CMD, 4);
+	iwl_mcc_answer a;
 	int rc = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-	if (rc || n < sizeof(iwl_mcc_update_resp_v4)) {
-		LOG("LAR: country \"%c%c\" failed (%d, %u bytes): scans may stay passive", mcc >> 8, mcc & 0xff, rc, n);
+	if (rc || !iwl_mcc_parse(ver, rsp, n, &a)) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, version %u): scans may stay passive", mcc >> 8, mcc & 0xff, rc, n, ver);
 		return rc ? rc : kWiFiErrIO;
 	}
-	const iwl_mcc_update_resp_v4 *mr = (const iwl_mcc_update_resp_v4 *)rsp;
-	uint32_t have = (n - (uint32_t)sizeof *mr) / 4;
-	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", mr->mcc >> 8, mr->mcc & 0xff,
-	    mr->status, mr->source_id, mr->n_channels);
-	if (mr->n_channels <= have)
-		setChannelMap((const uint32_t *)(rsp + sizeof *mr), mr->n_channels);
+	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", a.mcc >> 8, a.mcc & 0xff,
+	    a.status, a.source_id, a.n_channels);
+	setChannelMap((const uint32_t *)(rsp + a.channels), a.n_channels);
 	return kWiFiOK;
 }
 
@@ -2392,7 +2392,7 @@ int IwlBackend::addPhyContext(uint8_t channel)
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
 	phy.lmac_id = 0;                        /* the only one, but for CDB parts (AX411), which we do not drive */
-	if ((r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy))) return r;
+	if ((r = sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy))) return r;
 	phyAdded = true;
 	phyChannel = channel;
 	return sendRlc();
@@ -2421,7 +2421,7 @@ void IwlBackend::removePhyContext()
 	phy.ci.band = phyChannel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy);
 	phyAdded = false;
 }
 
@@ -2437,7 +2437,7 @@ int IwlBackend::movePhyContext(uint8_t channel)
 	phy.ci.band = channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	int r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	int r = sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy);
 	if (r) return r;
 	phyChannel = channel;
 	return sendRlc();
