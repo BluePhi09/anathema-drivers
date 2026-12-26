@@ -72,6 +72,7 @@ void rtw_os_sleep_us(uint64_t us)
 }
 /* The driver's own threads: how many there are, and how many wait and haven't been woken since. All of them: nothing goes on by itself */
 static int workers, resting;
+volatile unsigned host_worker_nap;				/* us they get no processor for after each wake-up, as on a busy PC */
 static pthread_cond_t rests = PTHREAD_COND_INITIALIZER;
 int rtw_os_wait(void *chan, uint64_t ns)
 {
@@ -93,6 +94,11 @@ int rtw_os_wait(void *chan, uint64_t ns)
 		r = pthread_cond_timedwait(&cv, &lock, &t);
 	if (is_worker && g == generation)
 		resting--;					/* (rtw_os_wake() has counted the others) */
+	if (is_worker && host_worker_nap) {
+		rtw_os_unlock();
+		usleep(host_worker_nap);
+		rtw_os_lock();
+	}
 	return r;
 }
 void rtw_os_wake(void *chan) { (void)chan; generation++; resting = 0; pthread_cond_broadcast(&cv); }

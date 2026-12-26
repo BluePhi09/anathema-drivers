@@ -35,14 +35,16 @@ static u8 beacon[24 + 12 + 36] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 
 	48, 18, 1, 0, 0, 0x0f, 0xac, 4 };
 
 /* the card's own life, and the interrupt thread, as in rtw89_xnu.cpp */
+static volatile u32 card_turns, irq_turns, second; static bool starved;
 static void *card_main(void *x)
 {
-	for (;;) { rtw_os_lock(); card_step(); rtw_os_unlock(); usleep(10); }
+	for (;;) { rtw_os_lock(); card_step(); rtw_os_unlock(); __sync_fetch_and_add(&card_turns, 1); usleep(10); }
 	return x;
 }
 static void *irq_thread_main(void *x)
 {
-	for (;;) {
+	for (u32 was = 0;;) {
+		if (starved && was != second) { was = second; usleep(20000); }
 		rtw_os_lock();
 		bool line = card_irq();
 		if (line || host_kicked) {
@@ -52,6 +54,7 @@ static void *irq_thread_main(void *x)
 			while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
 		}
 		rtw_os_unlock();
+		__sync_fetch_and_add(&irq_turns, 1);
 		usleep(20);
 	}
 	return x;
@@ -98,7 +101,19 @@ static int probe(void)
 	card_power_on();
 	return rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
 }
-static void seconds(int n, bool look) { for (int i = 0; i < n && !died; i++) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); if (look) rtw_sta_poll(); } }
+/* the time is made up, the threads are not: on a busy PC they may get no processor for longer than the pause here. A second is over only when
+ * the card, the interrupt thread and the driver's own threads had their turns in it, or what is due after 3 s comes after 6 */
+static void seconds(int n, bool look)
+{
+	host_worker_nap = starved ? 20000 : 0;		/* not elsewhere: this card's scans are over in less, and the driver calls a scan that ended before it looked a failed one */
+	for (int i = 0; i < n && !died; i++) {
+		rtw_os_lock(); rtw_os_delay_us(1000000); second++; u32 c = card_turns, q = irq_turns; rtw_os_unlock();
+		usleep(3000); host_settle();
+		for (int k = 0; k < 100000 && !died && (card_turns - c < 3 || irq_turns - q < 3); k++) usleep(100);
+		if (look) { rtw_sta_poll(); host_settle(); }
+	}
+	host_worker_nap = 0;
+}
 
 /* ---- the tests ---- */
 static void test_scan(void)
@@ -541,6 +556,7 @@ int main(void)
 	card_beacon = beacon; card_beacon_len = sizeof beacon - 4;
 	host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
+	starved = getenv("STARVED") != NULL;	/* a busy PC: while seconds go by, no processor for 20 ms: the interrupt thread in each of them, the driver's threads after each wake-up */
 	pthread_create(&t, NULL, card_main, NULL); pthread_create(&t, NULL, irq_thread_main, NULL);
 	if (getenv("CASE")) {
 		one_case(getenv("CASE"));

@@ -36,4 +36,4 @@ run() {
 	for c in ${CASES-variant cut noboard noready dead slow rekey nokey noscanend mute loop again odd stray undone nobmi ahead goes nonsense}; do CARD=6174 CASE=$c one "$1"; done
 }
 build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; said "$O/san"; run "$O/san"
-[ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; }
+[ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; [ -n "$CASES" ] || STARVED=1 CARD=6174old one "$O/o2"; }	# last: a PC so busy that threads stand still
