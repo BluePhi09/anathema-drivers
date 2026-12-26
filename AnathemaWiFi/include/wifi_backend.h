@@ -74,6 +74,7 @@ enum : uint32_t {
 	kCapHardwareCrypto = 1u << 0,   /* CCMP runs in the device */
 	kCapInternalSupplicant = 1u << 1, /* the backend can do WPA2-PSK itself */
 	kCapExternalSupplicant = 1u << 2, /* EAPOL can be passed to the front end */
+	kCapProtectedMgmt = 1u << 3,    /* 802.11w: protected management frames, with its own supplicant */
 };
 
 struct WiFiScanRequest {

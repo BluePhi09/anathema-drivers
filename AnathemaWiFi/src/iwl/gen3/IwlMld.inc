@@ -65,6 +65,8 @@ int IwlBackend::mldStaConfig(bool assoc)
 	memcpy(s.peer_link_address, cur.r.bssid, 6);
 	s.station_type = STATION_TYPE_PEER;
 	s.assoc_id = assoc ? aid : 0;
+	/* (iwl_mvm_mld_cfg_sta) firmware that knows the field drops frames in clear that should have come protected */
+	s.mfp = pmf.on && (fw.capa[IWL_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT / 32] & 1u << IWL_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT % 32);
 	int r = sendCmd(WIDE_ID(MAC_CONF_GROUP, STA_CONFIG_CMD), 0, &s, sizeof s);
 	if (!r)
 		staAdded = true;

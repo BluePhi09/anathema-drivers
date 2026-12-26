@@ -51,7 +51,7 @@ for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw8
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/$(basename $f).o"; O="$O $t/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
@@ -64,7 +64,7 @@ clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_
 # the Intel driver's own source on a stand-in for IOKit (test/host): management frames anybody can write
 sh test/host/forward.sh "$t/mgmt"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/mgmt/$(basename $f).o"; O="$O $t/mgmt/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_mgmt.cpp $O -o "$t/test_mgmt"
@@ -88,11 +88,15 @@ clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
 # the Intel driver's own source on a stand-in for IOKit (test/host): a new key waits until the card has sent what it holds
 sh test/host/forward.sh "$t/rekey"
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
 	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/$(basename $f).o"; O="$O $t/rekey/$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
 OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh
+# protected management frames in the same driver: forged goodbyes, the access point's own ones, an old association, plain networks as before
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_pmf_drv.cpp $O -o "$t/test_pmf_drv"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_pmf_drv"
+OBJS=$O INC=$t/rekey bash test/mutants_pmf_drv.sh
 # the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
 O=
 for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt76/{mt76_fw,mt76_air}.c; do
@@ -119,7 +123,7 @@ OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
 bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
 sh test/host/forward.sh "$t/rekey"
-OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,wpa,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
+OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,wpa,pmf,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
 for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89"; do
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"

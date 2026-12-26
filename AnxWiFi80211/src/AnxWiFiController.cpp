@@ -1000,6 +1000,9 @@ IOReturn AnxWiFiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
 		d->caps[b / 8] |= (uint8_t)(1 << (b % 8));
 	if (caps.bands & (1 << kWiFiBand5GHz))
 		d->caps[29 / 8] |= 1 << (29 % 8);
+	/* protected management frames (802.11w). Never announced for a card whose driver does not check them */
+	if (caps.flags & kCapProtectedMgmt)
+		d->caps[52 / 8] |= 1 << (52 % 8);
 	return kIOReturnSuccess;
 }
 
