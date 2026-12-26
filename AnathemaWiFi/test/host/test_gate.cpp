@@ -8,11 +8,12 @@
 #include <atomic>
 #include <stdio.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 using namespace anxwifi;
 
 struct Gate : WiFiBackend {
-	std::atomic<bool> changing{false}, stop{false};
+	std::atomic<bool> changing{false}, stop{false}, napped{false};
 	std::atomic<unsigned long> sent{0}, wrong{0}, busy{0}, late{0};
 	int tx(const void *, size_t) override
 	{
@@ -20,6 +21,7 @@ struct Gate : WiFiBackend {
 			if (changing) { wrong++; break; }
 			__builtin_ia32_pause();
 		}
+		if (sent >= 5000 && !napped.exchange(true)) usleep(300000);	/* as on a busy PC: no processor, in the middle of it */
 		sent++;
 		return 0;
 	}
@@ -33,8 +35,14 @@ struct Gate : WiFiBackend {
 	{
 		for (int i = 0; i < n; i++) {
 			txOpen(kGateKeyed);
-			for (unsigned long s = sent; sent < s + 20;) sched_yield();
-			if (!txStop(kGateHeld, [] { usleep(50); })) late++;
+			time_t t = time(NULL);
+			for (unsigned long s = sent; sent < s + 20;) {
+				if (time(NULL) - t > 60) { printf("an open gate lets nothing through\n"); late++; return; }
+				sched_yield();
+			}
+			/* it ends as soon as the last sender is out. A sender may get no processor for long: half a minute in all, not txStop()'s thousand short sleeps */
+			int k = 0;
+			if (!txStop(kGateHeld, [&k] { usleep(k++ < 500 ? 50 : 60000); })) { late++; return; }
 			changing = true;
 			for (int j = 0; j < 200; j++) __builtin_ia32_pause();
 			changing = false;

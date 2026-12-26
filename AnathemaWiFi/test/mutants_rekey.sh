@@ -40,5 +40,14 @@ open(sys.argv[2], "w").write(s.replace(a + b, b + "\t\tfor (int i = 0; i < 100; 
 P
 n=$((n + 1))
 if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: the gate is looked at before the frame is counted"; bad=1; fi
+# a frame that is never counted out: the wait must end, and say so
+python3 - "$H" "$t/$H" <<'P'
+import sys
+s = open(sys.argv[1]).read(); a = "__sync_fetch_and_sub(&txInside, 1);"
+assert s.count(a) == 1
+open(sys.argv[2], "w").write(s.replace(a, "if (eth[0] || g != kGateKeyed || ++gone % 1000) " + a).replace("txInside = 0;", "txInside = 0, gone = 0;"))
+P
+n=$((n + 1))
+if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: a frame is never counted out of the gate"; bad=1; fi
 [ $bad = 0 ] && echo "mutants_rekey: $n of $n caught"
 exit $bad
