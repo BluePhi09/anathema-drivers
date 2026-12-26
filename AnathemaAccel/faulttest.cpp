@@ -151,6 +151,22 @@ static void pipeEnds()
 	assert(!e.events && !e.vbl && !e.poll && !e.frame && !e.mapped);
 }
 
+static void acceleratorsComeAndGo()
+{
+	int one[20];
+	int *list[8] = {};
+	for (int &a : one) {
+		assert(anaListAdd(list, &a) && anaListHas(list, &a));
+		anaListRemove(list, &a);
+		assert(!anaListHas(list, &a));          // never found again: its memory is another object's
+	}
+	for (int i = 0; i < 8; i++) assert(anaListAdd(list, &one[i]));
+	assert(!anaListAdd(list, &one[8]));
+	anaListRemove(list, &one[8]);                   // one that was never listed takes nobody out
+	for (int i = 0; i < 8; i++) assert(anaListHas(list, &one[i]));
+	assert(!anaListHas(list, (int *)nullptr));
+}
+
 int main()
 {
 	unloadRefused();
@@ -159,5 +175,6 @@ int main()
 	frameNeverDone();
 	sizes();
 	pipeEnds();
+	acceleratorsComeAndGo();
 	puts("AnathemaAccel faults: ok");
 }

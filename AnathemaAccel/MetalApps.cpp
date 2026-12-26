@@ -31,7 +31,7 @@ OSDefineMetaClassAndStructors(AnathemaMetalApps, IOAccelerator)
 static IOLock *gLock = IOLockAlloc();
 static uint32_t gCards;                                 // accelerators with Metal of their own
 static bool gNoLayer;
-static IOService *gNub, *gDisplay, *gNamed;             // none of them is ever stopped
+static IOService *gNub, *gDisplay, *gNamed;             // ours are never stopped; an accelerator says when it goes (anathemaMetalGone)
 static IOService *gOnCard, *gScreen;                    // our service on a graphics card, made by decide(); the card that shows the first framebuffer
 static struct { IOService *pci; bool named, decided; } gAccel[8];       // graphics cards; the framebuffer names AnathemaGA; AnathemaGA has decided
 static bool gNoDisplay;                                 // kAnaAppsNoDisplaySeconds are over
@@ -137,6 +137,14 @@ void anathemaMetalDisplay(IOService *accel)
 	IOLockLock(gLock);
 	if (!gDisplay) gDisplay = accel;
 	decide();
+	IOLockUnlock(gLock);
+}
+// this accelerator is being freed: never touched again. (The next one that comes names the layer again.)
+void anathemaMetalGone(IOService *accel)
+{
+	IOLockLock(gLock);
+	if (gDisplay == accel) gDisplay = nullptr;
+	if (gNamed == accel) gNamed = nullptr;
 	IOLockUnlock(gLock);
 }
 // AnathemaGA's start on this card is over: it took the card (then one of the two above came first), or it didn't

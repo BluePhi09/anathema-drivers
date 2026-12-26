@@ -169,6 +169,7 @@ typedef bool (*start_fn)(void *, IOService *);
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
 // An object's free() in its class's table (a virtual function's member pointer is 1 + its offset in the table)
+typedef void (*dp_void_fn)(void *);
 struct AnaFree : OSObject {
 	static int slot()
 	{
@@ -197,6 +198,7 @@ static bool metalOn(AnathemaGA *ga) { return ga && ga->st.metal && !metalTurnedO
 void anathemaMetalCard(bool has);
 void anathemaMetalDisplay(IOService *accel);
 void anathemaMetalNoLayer();
+void anathemaMetalGone(IOService *accel);
 void anathemaMetalDecided(IOService *pci);
 // A card's Metal is off, whoever turned it off (this kext, the gate, or the card's own driver, which only marks the PCI device
 // and takes the names away): from here on this display is one without Metal, and its programs may still get the processor's.
@@ -744,15 +746,34 @@ static uintptr_t ga_resourceTypeForIOSurface(void *self, uintptr_t surface, uint
 }
 ANA_STUB(ga_newVidMemory, "newVidMemory", 0)
 
+// The accelerator goes (its card is gone, or its start failed): nothing finds it any more, and its timer is off the loop.
+// (Its stamp memory stays: the family may still hold it.)
+static uintptr_t ga_free(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	AnathemaGA *ga = (AnathemaGA *)self;
+	GAState &st = ga->st;
+	anaListRemove(gAccels, ga);
+	anathemaMetalGone((IOService *)self);
+	if (st.counted && OSCompareAndSwap(0, 1, &st.left)) anathemaMetalCard(false);
+	if (st.vblTimer) {
+		st.vblTimer->cancelTimeout();
+		st.loop->removeEventSource(st.vblTimer);
+	}
+	OSSafeReleaseNULL(st.vblTimer);
+	OSSafeReleaseNULL(st.loop);
+	IOLog("anathema-ga: accelerator %p ends\n", self);
+	((dp_void_fn)gaVT.family[2 + AnaFree::slot()])(self);
+	return 0;
+}
 void AnathemaGA::installVT()
 {
 	bzero(&st, sizeof st);
-	const int slots[] = {setPropertiesSlot(), 239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
+	const int slots[] = {setPropertiesSlot(), 239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288, AnaFree::slot()};
 	static void *const fns[] = {(void *)ga_setProperties, (void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
 		(void *)ga_newTask, (void *)ga_populateAccelConfig, (void *)ga_configureDevice, (void *)ga_teardownDevice,
 		(void *)ga_newTask, (void *)ga_new<AnaDisplayMachine>, (void *)ga_newGLContext, (void *)ga_newCLContext,
 		(void *)ga_new<AnaSurface>, (void *)ga_new2DContext, (void *)ga_newVideoContext, (void *)ga_new<AnaSysMemory>,
-		(void *)ga_newVidMemory, (void *)ga_new<AnaResource>, (void *)ga_new<AnaMemoryMap>, (void *)ga_resourceTypeForIOSurface};
+		(void *)ga_newVidMemory, (void *)ga_new<AnaResource>, (void *)ga_new<AnaMemoryMap>, (void *)ga_resourceTypeForIOSurface, (void *)ga_free};
 	anaInstallVT(this, gaVT, slots, fns, sizeof(slots) / sizeof(slots[0]));
 }
 ANA_DEFINE_CLASS(AnathemaGA, IOGraphicsAccelerator2)
@@ -1839,7 +1860,6 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 	}
 	return r;
 }
-typedef void (*dp_void_fn)(void *);
 #define DP_LOGGED(fn, slot, label)                                                                  \
 	static uintptr_t fn(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)    \
 	{                                                                                         \
