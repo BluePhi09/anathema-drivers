@@ -25,17 +25,30 @@ struct DWBus {
     void (*delay)(void *, uint32_t us);
     void *ctx;
     const DWTiming *timing;             /* none: fast mode with the firmware's counts */
+    bool patient;                       /* nobody waits for this read: sleep while the bus works, too */
+    bool stuck;                         /* out: the last transfer ran out of time, it was not refused */
 };
 
 static inline uint32_t dw_r(DWBus *b, uint32_t r) { return b->read(b->ctx, r); }
 static inline void dw_w(DWBus *b, uint32_t r, uint32_t v) { b->write(b->ctx, r, v); }
 
+/* One wait for the bus. A transfer moves a byte every 25 to 90 us, so the first waits are short and `delay` spins; a bus
+ * where nothing has moved for 2 ms is stuck more often than not, and spinning out its time limit would keep a processor
+ * busy for 100 ms at every read. From DW_NAP_US on `delay` is to sleep. Returns the time waited so far. */
+enum { DW_SPIN_US = 25, DW_SPIN_FOR_US = 2000, DW_NAP_US = 1000, DW_ENABLE_LIMIT_US = 12500, DW_TRANSFER_LIMIT_US = 100000 };
+static inline uint32_t dw_wait(DWBus *b, uint32_t waited) {
+    uint32_t us = b->patient || waited >= DW_SPIN_FOR_US ? DW_NAP_US : DW_SPIN_US;
+    b->delay(b->ctx, us);
+    return waited + us;
+}
+
+/* a controller in the middle of a transfer that does not end can't be switched off either */
 static inline int dw_enable(DWBus *b, int on) {
-    for (int i = 0; i < 500; i++) {
+    for (uint32_t waited = 0; waited < DW_ENABLE_LIMIT_US; waited = dw_wait(b, waited)) {
         dw_w(b, DW_ENABLE, (uint32_t)on);
         if ((int)(dw_r(b, DW_ENABLE_STATUS) & 1) == on) return 1;
-        b->delay(b->ctx, 25);
     }
+    b->stuck = true;
     return 0;
 }
 
@@ -44,6 +57,7 @@ static inline int dw_enable(DWBus *b, int on) {
 static inline int dw_init(DWBus *b, uint8_t address) {
     const DWTiming *t = b->timing;
     int standard = t && t->standard;
+    b->stuck = false;
     if (dw_r(b, DW_COMP_TYPE) != DW_MAGIC) return 0;
     if (!dw_enable(b, 0)) return 0;
     dw_w(b, DW_CON, standard ? 0x63 : 0x65);     /* master, standard or fast, restart, slave off */
@@ -62,9 +76,10 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
     size_t total = wn + rn, sent = 0, got = 0;
     uint32_t param = dw_r(b, DW_COMP_PARAM);
     uint32_t tx_depth = ((param >> 16) & 0xff) + 1, rx_depth = ((param >> 8) & 0xff) + 1;
+    b->stuck = false;
     if (!total) return 0;
     (void)dw_r(b, DW_CLR_INTR);
-    for (int idle = 0; idle < 4000;) {
+    for (uint32_t waited = 0; waited < DW_TRANSFER_LIMIT_US;) {
         int moved = 0;
         while (sent < total && dw_r(b, DW_TXFLR) < tx_depth) {
             uint32_t cmd;
@@ -82,10 +97,46 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
         while (got < rn && dw_r(b, DW_RXFLR)) { r[got++] = (uint8_t)dw_r(b, DW_DATA_CMD); moved = 1; }
         if (dw_r(b, DW_TX_ABRT_SOURCE)) { (void)dw_r(b, DW_CLR_INTR); return 0; }    /* no acknowledge etc */
         if (sent == total && got == rn && !(dw_r(b, DW_STATUS) & 1)) return 1;
-        if (moved) idle = 0;
-        else { idle++; b->delay(b->ctx, 25); }
+        waited = moved ? 0 : dw_wait(b, waited);
     }
+    b->stuck = true;
     return 0;
+}
+
+/* What to do about a device that does not answer: a few tries at the usual pace (a dozing touchpad may refuse the first
+ * access and wakes up on it), then pauses that double. A refusal costs next to nothing and the pad may only be asleep, so
+ * those end at 64 ms; a bus that ran out of time blocks everything on it for 100 ms, so there at 2 s. The first answer
+ * brings the usual pace back. Only the first silences are logged, the counts go on. */
+enum BusAnswer { kBusAnswers, kBusRefuses, kBusNonsense, kBusStuck };
+enum { kPauseTries = 3, kPauseFirstMs = 16, kPauseMs = 64, kPauseStuckMs = 2048, kPauseLong = 16, kPauseSays = 4 };
+enum { kPauseSay = 1,       /* it fell silent, or it is back: worth a line */
+       kPauseSetUp = 2 };   /* it may have lost its state: power it up and reset it again */
+
+struct BusPause {
+    uint32_t run;           /* failed reads in a row */
+    uint32_t ms;            /* the pause before the next one, 0: the usual pace */
+    uint32_t failed, stuck, silences;   /* reads that failed, those of them that ran out of time, times it fell silent */
+    bool lost;              /* this silence was more than refusals */
+};
+
+static inline int pause_read(BusPause *p, BusAnswer answer) {
+    int say = p->silences <= kPauseSays ? kPauseSay : 0;
+    if (answer == kBusAnswers) {
+        int what = (p->run >= kPauseTries ? say : 0) | (p->lost && p->run >= kPauseLong ? kPauseSetUp : 0);
+        p->run = p->ms = 0;
+        p->lost = false;
+        return what;
+    }
+    uint32_t most = answer == kBusStuck ? kPauseStuckMs : kPauseMs;
+    p->failed++;
+    p->stuck += answer == kBusStuck;
+    p->lost |= answer != kBusRefuses;
+    if (++p->run < kPauseTries) return 0;
+    p->ms = p->ms ? p->ms * 2 : kPauseFirstMs;
+    if (p->ms > most) p->ms = most;
+    if (p->run == kPauseTries) return ++p->silences <= kPauseSays ? kPauseSay : 0;
+    /* 0xffff for a length: nobody is listening there. Refusals and a stuck bus would not take the commands */
+    return answer == kBusNonsense && (p->run == kPauseLong || p->run % 64 == 0) ? kPauseSetUp : 0;
 }
 
 /* Intel's LPSS functions can come out of the firmware asleep (D3hot), where every register reads as ones; an HP laptop

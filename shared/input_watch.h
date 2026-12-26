@@ -74,7 +74,10 @@ static inline int input_read(InputRepeat *r, InputWatch *w, const uint8_t *repor
     } else if (same) {
         r->run = how == kInputClock || quick ? r->run + 1 : 0;
         if (r->run >= kRepeatDoubt) r->honest = false;          /* no hand is that steady */
-        pass = r->honest || (how == kInputInterrupt && !quick);
+        /* an honest device whose interrupt has worked would have asked for it: a pad that gets stuck on its last report
+         * must not walk the pointer nor prove the interrupt broken. A lost interrupt costs one step of a steady movement */
+        bool asked = how == kInputInterrupt || !w || !w->proven;
+        pass = r->honest ? asked : how == kInputInterrupt && !quick;
         r->dropped += !pass;
     } else if (size > 0) {
         r->size = size <= (int)sizeof(r->last) ? size : 0;

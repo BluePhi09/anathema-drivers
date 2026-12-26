@@ -6,7 +6,8 @@
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
 // else it is polled every 8 ms, as is one whose interrupt never comes or never stops. A device that repeats its last
-// report when it has none does not move the pointer with it (input_watch.h, for both). A precision
+// report when it has none does not move the pointer with it (input_watch.h, for both). One that does not answer is
+// tried again after pauses that grow (pause_read in i2chid.h), its interrupt switched off meanwhile. A precision
 // touchpad stays in its mouse mode. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
 // these controllers too. "AnathemaI2CHID state" in the registry, on the controller's nub, says how far it came.
 #include <IOKit/IOService.h>
@@ -58,11 +59,14 @@ struct Controller {
 };
 static uint32_t mmioRead(void *c, uint32_t r) { return *(volatile uint32_t *)(((Controller *)c)->base + r); }
 static void mmioWrite(void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)(((Controller *)c)->base + r) = v; }
-static void mmioDelay(void *, uint32_t us) { IODelay(us); }
+static void mmioDelay(void *, uint32_t us) { if (us < DW_NAP_US) IODelay(us); else IOSleep(us / 1000); }
 
-static bool transfer(Controller *c, uint8_t address, const uint8_t *w, size_t wn, uint8_t *r, size_t rn) {
+static bool transfer(Controller *c, uint8_t address, const uint8_t *w, size_t wn, uint8_t *r, size_t rn,
+                     bool patient = false, bool *stuck = nullptr) {
     IOLockLock(c->lock);
+    c->bus.patient = patient;
     bool ok = dw_init(&c->bus, address) && dw_transfer(&c->bus, w, wn, r, rn);
+    if (stuck) *stuck = c->bus.stuck;
     IOLockUnlock(c->lock);
     return ok;
 }
@@ -83,6 +87,8 @@ public:
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
     bool polled;
+    bool paused;                    // its interrupt is off until it answers again
+    BusPause pause;
     InputWatch watch;
     InputRepeat repeat;
     uint64_t lastRead;              // when the last read ended, in absolute time
@@ -122,16 +128,18 @@ public:
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
     }
-    /* true: its interrupt does not work */
-    bool poll(InputHow how) {
+    /* kInputGiveUp: its interrupt does not work. told: what pause_read says of the answer */
+    int poll(InputHow how, int *told) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
         uint64_t quiet, now;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now - lastRead, &quiet);
-        int n = transfer(controller, address, nullptr, 0, buffer, max) ? hid_input(buffer, max) : (int)kInputBad;
+        bool stuck = false, ok = transfer(controller, address, nullptr, 0, buffer, max, polled || paused, &stuck);
+        int n = ok ? hid_input(buffer, max) : (int)kInputBad;
+        *told = pause_read(&pause, n >= 0 ? kBusAnswers : stuck ? kBusStuck : ok ? kBusNonsense : kBusRefuses);
         clock_get_uptime(&lastRead);
         if (!n) empty++; else if (n < 0) bad++;
-        int what = input_read(&repeat, polled ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
+        int what = input_read(&repeat, polled || paused ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
         if (what & kInputPass) {
             reports++;
             if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
@@ -140,6 +148,13 @@ public:
             }
         }
         return what & kInputGiveUp;
+    }
+    /* until the next read by the clock */
+    uint32_t next() const {
+        if (polled || paused) return pause.ms > kPollMs ? pause.ms : (uint32_t)kPollMs;
+        if (pause.run && !pause.ms) return kPollMs;
+        uint32_t ms = watch_ms(&watch);
+        return pause.ms > ms ? pause.ms : ms;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CDevice, IOHIDDevice)
@@ -474,14 +489,14 @@ class AnathemaI2CHID : public IOService {
         now += slept;
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
-            if (d->polled) {
-                d->poll(kInputClock);
-            } else if ((int32_t)(now - d->due) >= 0) {
-                if (d->poll(kInputClock)) giveUp(d, "its interrupt does not come");
-                d->due = now + watch_ms(&d->watch);
+            if ((int32_t)(now - d->due) >= 0) {
+                int told, broken = d->poll(kInputClock, &told);
+                if (broken) giveUp(d, "its interrupt does not come");
+                if (d->paused && !d->pause.run) { d->paused = false; d->interrupt->enable(); }
+                tell(d, told);
+                d->due = now + d->next();
             }
-            uint32_t wait = d->polled ? kPollMs : d->due - now;
-            if (wait < next) next = wait;
+            if (d->due - now < next) next = d->due - now;
         }
         timer->setTimeoutMS(slept = next);
     }
@@ -491,14 +506,39 @@ class AnathemaI2CHID : public IOService {
         if (self->asleep) return;
         for (int i = 0; i < self->count; i++) {
             AnathemaI2CDevice *d = self->devices[i];
-            if (d->interrupt == source && !d->polled && d->poll(kInputInterrupt))
-                self->giveUp(d, "its interrupt does not stop");
+            if (d->interrupt != source || d->polled || d->paused) continue;
+            int told, broken = d->poll(kInputInterrupt, &told);
+            if (broken) self->giveUp(d, "its interrupt does not stop");
+            else if (d->pause.ms) self->hold(d);
+            self->tell(d, told);
         }
+    }
+    /* the interrupt asks for reads that fail: a line that stays up would ask again at once, so the clock does from here */
+    void hold(AnathemaI2CDevice *d) {
+        d->interrupt->disable();
+        d->paused = true;
+        wakeIn(d, d->pause.ms);
+    }
+    void wakeIn(AnathemaI2CDevice *d, uint32_t ms) {
+        d->due = now + ms;
+        if (ms < slept) slept = ms;
+        timer->setTimeoutMS(slept);
+    }
+    void tell(AnathemaI2CDevice *d, int told) {
+        if (told & kPauseSay) {
+            const char *last = !d->pause.run && d->pause.silences == kPauseSays ? " (the last time this is said, \"AnathemaI2CHID state\" counts on)" : "";
+            if (d->pause.run)
+                IOLog("AnathemaI2CHID: %04x:%04x does not answer (%s), tried again more and more slowly%s\n", d->hid.vendor,
+                      d->hid.product, d->pause.lost ? "bus stuck or senseless answers" : "refuses", last);
+            else
+                IOLog("AnathemaI2CHID: %04x:%04x answers again%s\n", d->hid.vendor, d->hid.product, last);
+        }
+        if (told & kPauseSetUp) d->startUp();
     }
     void giveUp(AnathemaI2CDevice *d, const char *reason) {
         d->interrupt->disable();            // not released: this can run in its handler. Switched off here it stays off
         d->polled = true;
-        timer->setTimeoutMS(kPollMs);
+        wakeIn(d, kPollMs);
         strlcat(d->wired, " (", sizeof(d->wired));
         strlcat(d->wired, reason, sizeof(d->wired));
         strlcat(d->wired, ")", sizeof(d->wired));
@@ -513,17 +553,19 @@ class AnathemaI2CHID : public IOService {
         va_end(a);
     }
     void report() {
-        char s[1000];
+        char s[1400];
         size_t n = strlcpy(s, count ? "working" : stage, sizeof(s));
-        for (int i = 0; i < count && n < sizeof(s) - 330; i++) {
+        for (int i = 0; i < count && n < sizeof(s) - 440; i++) {
             AnathemaI2CDevice *d = devices[i];
             // what it does at rest: two looks some seconds apart, hands off, and the counts tell who moves the pointer
             n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts, %u repeats "
-                          "dropped, %u empty, %u bad, %s",
+                          "dropped, %u empty, %u bad, %s, %u not answered (%u timed out) in %u silences, pause %u ms",
                           d->node->getName(), d->hid.vendor, d->hid.product, d->address, d->wired,
                           d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts,
                           (unsigned)d->repeat.dropped, (unsigned)d->empty, (unsigned)d->bad,
-                          d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known");
+                          d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known",
+                          (unsigned)d->pause.failed, (unsigned)d->pause.stuck, (unsigned)d->pause.silences,
+                          (unsigned)d->pause.ms);
         }
         setProperty("AnathemaI2CHID state", s);
         if (IOService *p = getProvider()) p->setProperty("AnathemaI2CHID state", s);
@@ -603,7 +645,13 @@ public:
         leaveReset();
         for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
         IOSleep(60);
-        for (int i = 0; i < count; i++) devices[i]->startUp();
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            d->startUp();
+            d->paused = false;              // a new start for one that did not answer
+            d->pause.run = d->pause.ms = 0;
+            d->due = now;
+        }
         asleep = false;
         for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->enable();
         timer->setTimeoutMS(kPollMs);
