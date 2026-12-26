@@ -462,17 +462,28 @@ void AnxWiFiController::drain(IOInterruptEventSource *, int)
 	wq->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnxWiFiController::drainGated), this);
 }
 
+static uint64_t uptimeMs()
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000;
+}
+
 /*
  * The backend stopped (a firmware error): start it again and say the radio is back, so that airportd and WCL scan and
  * join as after a power-on (05 §7, "hardware lost / fatal error"; AnathemaWiFi::joinTick does the same). Tries for ten
- * minutes (anx_restart.h); a switch off and on by the user begins anew.
+ * minutes (anx_restart.h); a switch off and on by the user begins anew. failed: the running card failed, else it may
+ * run again (radio switch, heat).
  */
-void AnxWiFiController::restartLater()
+void AnxWiFiController::restartLater(bool failed)
 {
 	stopScan();
-	unsigned wait = anxRestartWait(restartFails);
+	/* restartFails: the start itself failed, and said so here too */
+	unsigned wait = failed && !restartFails ? shortRuns.failed(uptimeMs()) : anxRestartWait(restartFails);
 	if (!radioOn || !wait)
 		return;
+	if (failed && !restartFails && shortRuns.count)
+		ALOG("the card failed again soon after its restart (%d in a row): next start in %u s", shortRuns.count, wait / 1000);
 	postDriverAvailable(false);
 	restartTimer->setTimeoutMS(wait);
 }
@@ -493,6 +504,7 @@ void AnxWiFiController::restartTick(IOTimerEventSource *t)
 		return;
 	}
 	restartFails = 0;
+	shortRuns.startedWell(uptimeMs());
 	radioIsUp();
 	iface->post(kEvPowerChanged, nullptr, 0);
 }
@@ -537,7 +549,7 @@ IOReturn AnxWiFiController::drainGated()
 		case kEvqLink: onLink(s->b, s->a); break;
 		case kEvqRx: if (iface) iface->deliverRx(s->data, s->len); break;
 		case kEvqBeacon: if (phase != kIdle) beacon.heard(s->data, s->len, joinBssid); break;
-		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(); break;
+		case kEvqFatal: ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(true); break;
 		case kEvqBlocked:
 			/* the radio switch, or the heat: the backend is stopped, and says when it may start again */
 			ALOG("radio %s", s->a == kRadioFree ? "free again" : s->a == kRadioTooHot ? "off: the card is too hot" :
@@ -548,7 +560,7 @@ IOReturn AnxWiFiController::drainGated()
 				if (radioOn)
 					postDriverAvailable(false);
 			} else {
-				restartLater();
+				restartLater(false);
 			}
 			break;
 		}
@@ -615,13 +627,6 @@ void AnxWiFiController::onScanResult(const WiFiScanResult &r, const uint8_t *ies
 	fillBeaconMeta((BeaconMetaData *)buf, r, iesLen);
 	memcpy(buf + sizeof(BeaconMetaData), ies, iesLen);
 	iface->post(kEvScanResult, buf, sizeof(BeaconMetaData) + iesLen);
-}
-
-static uint64_t uptimeMs()
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / 1000000;
 }
 
 void AnxWiFiController::onScanDone(int status)
@@ -1026,6 +1031,7 @@ IOReturn AnxWiFiController::setPOWER(IO80211SkywalkInterface *, apple80211_power
 	} else {
 		/* the firmware stays loaded while "off" (07 §5); on = accept scans and joins again */
 		restartFails = 0;
+		shortRuns.anew();
 		if (!be->isPoweredOn()) {
 			int r = be->powerOn();
 			if (r && r != kWiFiErrRadioOff)

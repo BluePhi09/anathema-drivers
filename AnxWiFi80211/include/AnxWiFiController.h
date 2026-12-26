@@ -152,7 +152,8 @@ private:
 	IOTimerEventSource *lqmTimer = nullptr;
 	IOTimerEventSource *restartTimer = nullptr;
 	int restartFails = 0;
-	void restartLater();
+	AnxShortRuns shortRuns;
+	void restartLater(bool failed);
 	void restartTick(IOTimerEventSource *t);
 	void stopScan();
 	void radioIsUp();
