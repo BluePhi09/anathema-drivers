@@ -5,6 +5,7 @@
 //   ioapic_test threads   the same code on real threads, for some seconds
 // The part of IOInterruptController it stands on is written here in our own words, with the same steps in the same order;
 // ioapic.sh takes Apple's published functions instead if XNU names a copy of that source.
+// AMD: the same scenes with AnathemaAMDGPIO's real code and a pin's register of its own (../../AnathemaAMDGPIO/irq_test.sh).
 #undef NDEBUG
 #include <atomic>
 #include <cassert>
@@ -23,7 +24,18 @@ typedef uint32_t UInt32;
 typedef int IOReturn, IOInterruptVectorNumber;
 typedef unsigned long IOInterruptState;
 enum { kIOReturnSuccess = 0, kIOInterruptTypeEdge = 0, kIOInterruptTypeLevel = 1 };
+#ifdef AMD
+#include "amdgpio.h"
+#define kAnIOAPICBase 0
+#define PIC AnathemaAMDGPIO
+#define OF "amdgpio"
+enum { kMaxPins = 184 };
+#define override
+#else
 #define kAnIOAPICBase 0x40
+#define PIC AnathemaIOAPIC
+#define OF "ioapic"
+#endif
 #define kAnIOAPICMaxPins 240
 #define kAnIOAPICMaxGSI 0x30
 #define OSDeclareDefaultStructors(x)
@@ -139,10 +151,16 @@ struct IOSimpleLock { std::atomic<bool> held; };
 // ---------------------------------------------------------------- the made-up I/O APIC: a register is chosen, then accessed
 
 struct Hardware { std::atomic<uint32_t> select, entry[2 * kAnIOAPICMaxGSI]; } hw;
-static uint32_t hwRead() {
+[[maybe_unused]] static uint32_t hwRead() {
     uint32_t r = hw.select;
     return r == 1 ? (kAnIOAPICMaxGSI - 1) << 16 : r >= 0x10 && r < 0x10 + 2 * kAnIOAPICMaxGSI ? hw.entry[r - 0x10].load() : 0;
 }
+#ifdef AMD
+#define PIN_OPEN (AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN)
+static uint32_t pinRead(uint32_t off) { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } return hw.entry[off / 4]; }
+static void pinWrite(uint32_t off, uint32_t v) { if (gOrders) { pass(); drain(tasks[current].cpu); changed(); } hw.entry[off / 4] = v; }
+static bool masked(int pin) { return !(hw.entry[pin] & AMDGPIO_CONF_INT_MASK); }
+#else
 struct Regs {
     struct At {
         int i;
@@ -156,6 +174,7 @@ struct Regs {
     At operator[](int i) { return {i}; }
 };
 static bool masked(int gsi) { return hw.entry[2 * gsi] >> 16 & 1; }
+#endif
 
 // ---------------------------------------------------------------- as much of IOKit as the code asks for
 
@@ -250,7 +269,7 @@ struct Client : IOService {
     bool disables = false;              // from its handler, as a level interrupt's does
     void make(int gsi) { data.n = gsi; one.vectorData = &data; _interruptSources = &one; }
 };
-static AnathemaIOAPIC *pic;
+static PIC *pic;
 static Client client[4];
 static void called(void *target, void *refCon, IOService *nub, int) {
     Client *c = (Client *)target;
@@ -262,9 +281,34 @@ static void called(void *target, void *refCon, IOService *nub, int) {
 static void reg(Client &c) { pic->registerInterrupt(&c, 0, &c, called, &c); }
 static void enable(Client &c) { c.state = 1; pic->enableInterrupt(&c, 0); }
 static void disable(Client &c) { pic->disableInterrupt(&c, 0); c.state = 2; pass(); }
+static void interrupt(int i) {
+#ifdef AMD
+    hw.entry[client[i].data.n] |= AMDGPIO_CONF_INT_STS;
+    pic->amdgpio_pin_intr(client[i].data.n);
+#else
+    pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[i].data.n);
+#endif
+}
+static void level(int i, bool yes) {
+#ifdef AMD
+    pic->sc_flags[client[i].data.n] = yes ? LR_GPIO_LEVEL : LR_GPIO_EDGE;
+#else
+    pic->flags[client[i].data.n] = yes ? 3 : 0;
+#endif
+}
 static void fresh() {
     fault = nullptr;
     for (auto &c : cpus) { c.buffer.clear(); c.interruptsOff = false; }
+#ifdef AMD
+    if (!pic) {
+        pic = new PIC();
+        pic->sc_npins = kAnIOAPICMaxGSI; pic->sc_lock = IOSimpleLockAlloc();
+        pic->vectors = (IOInterruptVector *)calloc(kAnIOAPICMaxGSI, sizeof(IOInterruptVector));
+    }
+    pic->sc_lock->held = false;
+    memset((void *)pic->vectors, 0, kAnIOAPICMaxGSI * sizeof(IOInterruptVector));
+    for (int i = 0; i < kAnIOAPICMaxGSI; i++) hw.entry[i] = 0;
+#else
     if (!pic) {
         pic = (AnathemaIOAPIC *)new AnathemaIOAPIC();
         pic->nchips = 1; pic->count = kAnIOAPICMaxGSI; pic->chips[0].pins = kAnIOAPICMaxGSI; pic->chips[0].gsiBase = 0;
@@ -274,6 +318,7 @@ static void fresh() {
     UNLOCK_IT(pic);
     memset((void *)pic->vectors, 0, kAnIOAPICMaxGSI * sizeof(IOInterruptVector));
     for (int i = 0; i < kAnIOAPICMaxGSI; i++) { hw.entry[2 * i] = 0x10000; hw.entry[2 * i + 1] = 0; pic->flags[i] = 0; }
+#endif
     for (int i = 0; i < 4; i++) { client[i].make(4 + 5 * i); client[i].state = 0; client[i].disables = false; }
 }
 // what has to hold once everybody is done
@@ -282,21 +327,23 @@ static const char *settled(int n) {
     for (int i = 0; i < n; i++) {
         int gsi = client[i].data.n;
         IOInterruptVector &v = pic->vectors[gsi];
-        uint32_t low = hw.entry[2 * gsi];
         if (v.interruptRegistered && !v.interruptDisabledSoft && masked(gsi)) {
             snprintf(text, sizeof(text), "a pin stays masked for ever: enabled, hard mark %d", (int)v.interruptDisabledHard); return text; }
         if (v.interruptRegistered && !v.interruptDisabledSoft && v.interruptDisabledHard) return "a pin is open and marked as masked";
         if (!v.interruptRegistered && !masked(gsi)) return "a pin nobody has is open";
+#ifndef AMD
+        uint32_t low = hw.entry[2 * gsi];
         if ((int)(low & 0xff) != kAnIOAPICBase + gsi) {
             snprintf(text, sizeof(text), "a pin has another one's vector: %u instead of %d", low & 0xff, kAnIOAPICBase + gsi); return text; }
+#endif
     }
     return nullptr;
 }
 
 // ---------------------------------------------------------------- orders
 
-static void h0() { pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[0].data.n); }
-static void h0twice() { h0(); if (!masked(client[0].data.n)) h0(); }
+static void h0() { interrupt(0); }
+[[maybe_unused]] static void h0twice() { h0(); if (!masked(client[0].data.n)) h0(); }
 static void enable0() { enable(client[0]); }
 static void enable1() { enable(client[1]); }
 static void disable0() { disable(client[0]); }
@@ -304,7 +351,7 @@ static void toggle0() { disable(client[0]); enable(client[0]); }
 static void leave0() { pic->unregisterInterrupt(&client[0], 0); client[0].state = 2; pass(); }
 static void change0() { leave0(); client[0].state = 0; reg(client[0]); enable(client[0]); }
 // registerInterrupt of a second client: the pin goes over to a controller that serves both (client 1 stands for it)
-static void share0() {
+[[maybe_unused]] static void share0() {
     int n = client[0].data.n;
     IOInterruptVector *v = &pic->vectors[n];
     pic->disableVectorHard(n, v);
@@ -318,6 +365,14 @@ static void share0() {
 }
 static void come1() { reg(client[1]); enable(client[1]); }
 static void leave1() { pic->unregisterInterrupt(&client[1], 0); }
+#ifdef AMD
+// its setPowerState: the other CPUs still run at the first half and run again at the second
+static void save() { pic->amdgpio_save(); }
+static void wake() { for (int i = 0; i < kAnIOAPICMaxGSI; i++) hw.entry[i] = 0; pic->amdgpio_restore(); }
+static void nap() { save(); wake(); }
+static void saveEnableWake0() { save(); enable0(); wake(); }
+static void saveWakeEnable0() { save(); for (int i = 0; i < kAnIOAPICMaxGSI; i++) hw.entry[i] = 0; enable0(); pic->amdgpio_restore(); }
+#else
 static void nap() {             // sleepMachine: the boot CPU with its interrupts off, and what S3 does to the I/O APIC
     bool was = cpus[tasks[current].cpu].interruptsOff;
     cpus[tasks[current].cpu].interruptsOff = true;
@@ -326,6 +381,7 @@ static void nap() {             // sleepMachine: the boot CPU with its interrupt
     pic->restore();
     cpus[tasks[current].cpu].interruptsOff = was;
 }
+#endif
 static void toggleNapToggle0() { toggle0(); nap(); toggle0(); }
 
 struct Player { int cpu; bool interrupt; void (*body)(); };
@@ -346,7 +402,7 @@ static long play(const Scene &s, const char **why) {
         gOrders = false;
         fresh();
         for (int i = 0; i < s.clients; i++) {
-            pic->flags[client[i].data.n] = s.level ? 3 : 0;
+            level(i, s.level);
             reg(client[i]);
             if (i) continue;            // the second one is new: masked, and about to be enabled
             enable(client[i]);
@@ -391,9 +447,14 @@ static int orders() {
         {"an interrupt while its client leaves and comes back", 1, 0, true, false, 3, {{0, true, h0}, {1, false, change0}}},
         {"two pins, one masked by its interrupt, the other's client comes elsewhere", 2, 1, false, false, 3, {{0, true, h0}, {1, false, come1}}},
         {"two pins, one masked by its interrupt, the other's client leaves elsewhere", 2, 1, false, false, 3, {{0, true, h0}, {1, false, leave1}}},
+#ifdef AMD
+        {"a pin its interrupt masked is enabled between the save and the sleep", 1, 1, false, false, 3, {{0, true, h0}, {1, false, saveEnableWake0}}},
+        {"a pin its interrupt masked is enabled after the sleep, before the controller is back", 1, 1, false, false, 3, {{0, true, h0}, {1, false, saveWakeEnable0}}},
+#else
         {"an interrupt while a second client comes to the pin", 1, 1, true, false, 4, {{0, true, h0}, {1, false, share0}}},
         // only what is called: whether the pin ends open is up to registerInterrupt, which has no lock against the first client
         {"the same, and the first one enables it meanwhile", 1, 1, false, false, 3, {{0, true, h0twice}, {1, false, share0}, {2, false, enable0}}, true},
+#endif
         {"disabled and enabled, a sleep, and again", 1, 1, true, false, 3, {{0, true, h0}, {0, false, toggleNapToggle0}}},
     };
     int bad = 0;
@@ -411,7 +472,7 @@ static int orders() {
 
 static int threads(int seconds, int drivers) {
     fresh();
-    for (int i = 0; i < drivers; i++) { pic->flags[client[i].data.n] = 3; reg(client[i]); enable(client[i]); }
+    for (int i = 0; i < drivers; i++) { level(i, true); reg(client[i]); enable(client[i]); }
     std::atomic<bool> stop{false};
     std::atomic<int> round{0}, ready{0};
     long lost = 0, rounds = 0, wrong = 0;
@@ -422,7 +483,7 @@ static int threads(int seconds, int drivers) {
                 x = x * 1103515245 + 12345;
                 if (masked(client[i].data.n)) continue;
                 for (volatile unsigned k = 0; k < (x >> 16) % 60; k++) {}      // on its way
-                pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[i].data.n);
+                interrupt(i);
             }
         }
     });
@@ -449,8 +510,12 @@ static int threads(int seconds, int drivers) {
             const int gsi = client[i].data.n;
             bool stays = true;
             for (int k = 0; k < 2000 && stays; k++) { stays = masked(gsi); if (stays) std::this_thread::yield(); }
+#ifdef AMD
+            if (stays) { lost++; pic->vectors[gsi].interruptDisabledHard = 0; hw.entry[gsi] |= PIN_OPEN; }
+#else
             if (stays) { lost++; pic->vectors[gsi].interruptDisabledHard = 0; hw.entry[2 * gsi] = (kAnIOAPICBase + gsi) | 0xa000; }
             if ((int)(hw.entry[2 * gsi] & 0xff) != kAnIOAPICBase + gsi) { wrong++; hw.entry[2 * gsi] = (kAnIOAPICBase + gsi) | 0xa000; }
+#endif
         }
         rounds++;
         ready = 0;
@@ -470,6 +535,6 @@ static int threads(int seconds, int drivers) {
 int main(int argc, char **argv) {
     std::string how = argc > 1 ? argv[1] : "orders";
     int bad = how == "threads" ? threads(argc > 2 ? atoi(argv[2]) : 3, 1) + threads(argc > 2 ? atoi(argv[2]) : 3, 2) : orders();
-    printf("ioapic %s: %s\n", how.c_str(), bad ? "FAILED" : "ok");
+    printf("%s %s: %s\n", OF, how.c_str(), bad ? "FAILED" : "ok");
     return bad != 0;
 }
