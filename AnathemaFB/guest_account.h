@@ -71,6 +71,13 @@ static inline void fenceBack(VGuestAccount *a, uint32_t *queued, uint32_t *stran
 	if (closed && *stranded) --*stranded;
 }
 
+// May len bytes of the host-visible region's free ones go to this program? The last eighth stays for WindowServer and root: one
+// program (a game with many buffers) can use up the rest, and the desktop is drawn from there, too.
+static inline bool regionRoom(const VGuestAccount *a, uint64_t free, uint64_t total, uint64_t len)
+{
+	return len <= free && (systemsOwn(a) || free - len >= total / 8);
+}
+
 // Puts a resource the device did not answer for behind the others that wait: the next question is about another one, so that
 // one that is never answered holds back none of them.
 template <class T> static inline void askLast(T **list, T *h)

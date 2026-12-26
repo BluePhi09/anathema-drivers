@@ -2005,7 +2005,9 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			} else {
 				reclaimKept(g);
 				IOLockLock(g->lock);
-				off = holeAlloc(g, e->span);
+				uint64_t left = 0;
+				for (uint32_t i = 0; i < g->holeCount; i++) left += g->holes[i].len;
+				if (regionRoom(account, left, g->shmLen, e->span)) off = holeAlloc(g, e->span);
 				IOLockUnlock(g->lock);
 			}
 			if (off == ~0ull) { IOLockUnlock(lock); return kIOReturnNoResources; }

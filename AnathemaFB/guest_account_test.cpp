@@ -63,6 +63,11 @@ int main()
 	a.fences = b.fences = c.fences = d.fences = 0;
 	for (queued = 0; fenceRoom(&e, &a, queued, most); queued++) a.fences++;        // one alone: half
 	CHECK(a.fences == most / 2 && fenceRoom(&e, &b, queued, most));
+	// the host-visible region: a program takes all it can get, the desktop still gets some
+	uint64_t left = 256 * M;
+	while (regionRoom(&a, left, 256 * M, 4 * M)) left -= 4 * M;
+	CHECK(left == 32 * M && regionRoom(&server, left, 256 * M, 32 * M) && !regionRoom(&server, left, 256 * M, 33 * M));
+	CHECK(!regionRoom(&a, left, 256 * M, ~0ull) && !regionRoom(&server, left, 256 * M, ~0ull));
 	// resources the device did not answer for: 1 never gets an answer, 2 and 3 do, and all three are asked for
 	struct Held { int res; Held *next; } h3 = {3, nullptr}, h2 = {2, &h3}, h1 = {1, &h2}, *held = &h1;
 	int asked = 0;
