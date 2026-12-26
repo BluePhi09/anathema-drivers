@@ -42,7 +42,6 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
-#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -194,7 +193,6 @@ private:
     bool legacy, activeMask, needReset, saidOdd;
     bool versions;       /* the device was told which versions we speak; it forgets that when it loses its power */
     AnaCard card;        /* is it there, when to try again */
-    AnaPCIBack back;         /* its configuration space, for when it comes back without */
     const char *intrName;
 
     uint32_t rd1(uint32_t r) { return OSReadLittleInt32(bar1, r); }
@@ -817,8 +815,6 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
         }
         if (lro != wantLro()) { LOG("large receive %s", lro ? "off: frames are sent on" : "on again"); needReset = true; }
     }
-    /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress1, running && !needReset)) card.next = 0;
     if (running && !needReset) {
         anaFine(&card);
     } else if (anaAgain(&card)) {
@@ -1035,7 +1031,6 @@ IOReturn AnathemaVMX::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaVMX::setPowerState(unsigned long state, IOService *) {
-    anaPCIBackForget(&back);
     if (state && asleep) {
         pci->setMemoryEnable(true);
         versions = false;   /* enable() comes next and says them again, or tick() once the device answers */

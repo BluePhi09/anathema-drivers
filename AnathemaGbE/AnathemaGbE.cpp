@@ -16,7 +16,6 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
-#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -122,7 +121,6 @@ private:
     bool up;                 /* the interface is up; enabled: and the chip runs */
     bool enabled, promisc, allMulti, msi, asleep;
     AnaCard card;            /* is it there, how long may a call wait for it */
-    AnaPCIBack back;         /* its configuration space, for when it comes back without */
     bool linkUp;
     AnaTxWatch txWatch;
     uint32_t linkSpeed;
@@ -545,8 +543,6 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
         enabled = false;
         if (linkUp) { linkUp = false; setLinkStatus(kIONetworkLinkValid); }
     }
-    /* it was without power: its addresses are written back, and the next try is now */
-    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, enabled)) card.next = 0;
     if (!enabled) {
         if (anaAgain(&card)) bringUp();
         return;
@@ -743,7 +739,6 @@ IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
-    anaPCIBackForget(&back);
     if (state && pci && asleep) {
         pci->setMemoryEnable(true);
         if (keepsMaster()) pci->setBusMasterEnable(true);
