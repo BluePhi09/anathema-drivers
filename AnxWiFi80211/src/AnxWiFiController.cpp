@@ -11,6 +11,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "AnxWiFiController.h"
+#include "anx_sleep_open.h"
 #include "AnxStaInterface.h"
 #include "../../shared/fw_file.h"
 #include "../../shared/anx_off.h"
@@ -447,7 +448,7 @@ void AnxWiFiController::teardown(IOService *provider)
 		/* A log pipe written to within the last second has its notify timer (1000 ms) running, and CoreCapture
 		 * does not end that timer when the pipe is terminated: it then fired on the dismantled pipe (page fault in
 		 * CCLogPipe::notifyTimeout after a start that failed quickly). Let it run out; nobody logs any more. */
-		IOSleep(kPipeNotifyMs + 200);
+		anxSleepOpen(wq, kPipeNotifyMs + 200);
 		terminatePipes(this);           /* the family's own: its stop() only stops them */
 		super::stop(provider);
 		if (rng) {                      /* the family forgets this object; it must not keep our log stream */

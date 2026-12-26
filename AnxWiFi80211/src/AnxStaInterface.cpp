@@ -6,6 +6,7 @@
  */
 #include "AnxStaInterface.h"
 #include "AnxWiFiController.h"
+#include "anx_sleep_open.h"
 
 #define super IO80211InfraProtocol
 OSDefineMetaClassAndStructors(AnxStaInterface, IO80211InfraProtocol)
@@ -129,18 +130,12 @@ static OSObject *takeGlue(OSObject *iface)
  * The other two go in its freeResources(), which only its free() calls: but they hold it, so that never comes, and
  * with the glue stay its log pipe and the controller. Break the circle, once the queued stop has run.
  */
-static void endGlue(OSObject *glue, int before)
+static void endGlue(OSObject *glue, IOWorkLoop *wl)
 {
-	int now = before;
-	for (int ms = 0; ms < 1000; ms += 10) {
-		int n = glue->getRetainCount();
-		if (n != now)
-			ALOG("iface: glue %d -> %d after %d ms", now, n, ms);
-		now = n;
-		IOSleep(10);
-	}
-	anx_IO80211Glue_freeResources(glue);
-	ALOG("iface: glue %d at last", glue->getRetainCount());
+	if (!wl || !anxLoopTurn(wl))                    /* taking it apart under a stop still to come is a page fault */
+		ALOG("iface: the work loop does not turn; the family's glue stays, and the driver can't be unloaded");
+	else
+		anx_IO80211Glue_freeResources(glue);
 	glue->release();
 }
 
@@ -163,10 +158,9 @@ void AnxStaInterface::stop(IOService *provider)
 	}
 	baseStarted = false;
 	OSObject *glue = takeGlue(this);
-	int held = glue ? glue->getRetainCount() : 0;
 	super::stop(provider);
 	if (glue)
-		endGlue(glue, held);
+		endGlue(glue, wl);
 	else
 		ALOG("iface: the family's glue was not found; the driver can't be unloaded");
 }

@@ -33,8 +33,9 @@ public:
 extern "C++" IO80211WorkQueue *anx_IO80211WorkQueue_workQueue() __asm__("__ZN16IO80211WorkQueue9workQueueEv");
 
 /*
- * Two objects the family makes for every interface and controller hold themselves through their own event sources
- * until stop() ends them, and the family never calls it: its own driver is never unloaded. The glue has no getter.
+ * Two objects the family makes and never lets go of. The glue (one per interface) and its event sources hold each other:
+ * the family's stop() ends two of the four, only freeResources() the rest. The agent (one per controller) keeps our log
+ * stream. The glue has no getter.
  */
 extern "C++" void anx_IO80211Glue_freeResources(OSObject *self) __asm__("__ZN11IO80211Glue13freeResourcesEv");
 extern "C" uintptr_t anx_IO80211Glue_vtable[] __asm__("__ZTV11IO80211Glue");
