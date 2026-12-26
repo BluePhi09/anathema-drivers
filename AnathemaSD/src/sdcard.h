@@ -1,0 +1,79 @@
+/*	$OpenBSD: sdmmcvar.h,v 1.34 2022/01/10 18:23:39 tobhe Exp $	*/
+
+/*
+ * Copyright (c) 2006 Uwe Stuehler <uwe@openbsd.org>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/* An SD memory card, over any host that can send commands. Derived from OpenBSD's sdmmc(4). */
+#pragma once
+#include "sd_os.h"
+
+#define SDCARD_BLOCK	512
+#define SDCARD_CHUNK	(512 * SDCARD_BLOCK)	/* one command's worth: SDHC_BLOCK_COUNT_MAX blocks */
+
+enum {
+	SD_RSP_PRESENT = 1, SD_RSP_136 = 2, SD_RSP_CRC = 4, SD_RSP_IDX = 8,
+	SD_R0 = 0, SD_R1 = SD_RSP_PRESENT | SD_RSP_CRC | SD_RSP_IDX, SD_R2 = SD_RSP_PRESENT | SD_RSP_136 | SD_RSP_CRC,
+	SD_R3 = SD_RSP_PRESENT, SD_R6 = SD_R1, SD_R7 = SD_R1,
+	SD_CMD_READ = 16,
+};
+
+struct sd_cmd {
+	uint32_t op, arg, flags;
+	uint32_t resp[4];               /* 136 bits: without the checksum byte, as sdmmcreg.h's MMC_RSP_BITS wants them */
+	uint32_t blklen, blocks;        /* data goes through the host's buffer() */
+	uint32_t stopResp;              /* R1 of the command that ended a transfer of several blocks */
+};
+
+class SDHost {
+public:
+	virtual bool present() = 0;
+	virtual bool cardChanged() = 0; /* was the card out since the last call? also when another one is in already */
+	virtual bool writable() = 0;    /* the card's little switch */
+	virtual int  power(bool on) = 0;
+	virtual int  clock(uint32_t khz, bool highSpeed) = 0;
+	virtual void width4(bool on) = 0;
+	virtual int  command(struct sd_cmd *c) = 0;
+	virtual uint8_t *buffer() = 0;
+	virtual bool canHighSpeed() = 0;
+};
+
+class SDCard {
+public:
+	void init(SDHost *host) { fHost = host; fBlocks = 0; fRetries = 0; }
+	int  identify();                /* power, find out what it is, fastest mode without 1.8 V. Never writes to the card. */
+	int  transfer(bool write, uint64_t block, uint32_t count);      /* up to SDCARD_CHUNK, through the host's buffer() */
+	void forget() { fBlocks = 0; }
+	uint64_t blocks() const { return fBlocks; }
+	bool readOnly() const { return fReadOnly; }
+	bool sameCard(const uint32_t cid[4]) const;
+	const uint32_t *cid() const { return fCID; }
+	const char *name() const { return fName; }
+	uint32_t khz() const { return fKHz; }
+	bool wide() const { return fWide; }
+	uint32_t retries() const { return fRetries; }
+
+private:
+	int  cmd(uint32_t op, uint32_t arg, uint32_t flags, uint32_t *resp);
+	int  acmd(uint32_t op, uint32_t arg, uint32_t flags, uint32_t *resp);
+	int  readRegister(bool app, uint32_t op, uint32_t arg, uint32_t bytes);
+	int  waitReady(uint32_t ms, uint32_t *errors);
+	int  once(bool write, uint64_t block, uint32_t count);
+	SDHost *fHost;
+	uint32_t fRCA, fCID[4], fCSD[4], fKHz, fRetries;
+	uint64_t fBlocks;
+	bool fHC, fReadOnly, fWide;
+	char fName[8];
+};

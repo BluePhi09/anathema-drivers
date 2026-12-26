@@ -1,0 +1,19 @@
+sdhc.cpp	if (fChanged) return SD_ENXIO;	;
+sdhc.cpp	if (fChanged) { e = SD_ENXIO; goto out; }	;
+sdhc.cpp	if (e) softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);	;
+sdhc.cpp	(left ? 0 : SDHC_ADMA2_END)	0
+sdhc.cpp	fBaseKHz / div > khz; div *= 2	fBaseKHz / div / 2 > khz; div *= 2
+sdhc.cpp	if (fCaps >> 30 == 1) return SD_ENXIO;	;
+sdhc.cpp	if (s == 0xffffffff) { fChanged = true; fError |= 0xffff; return; }	;
+sdhc.cpp	(fStatus & SDHC_TRANSFER_COMPLETE)	false
+sdcard.cpp	if (write && fReadOnly) return SD_EROFS;	;
+sdcard.cpp	fHC ? block : block << 9	block
+sdcard.cpp	count > fBlocks - block	false
+sdcard.cpp	errors |= c.stopResp & R1_ERRORS;	;
+sdcard.cpp	if (st == STATE_DATA || st == STATE_RCV || st == STATE_PRG)	if (st || !st)
+sdcard.cpp	if (errors & R1_WP_VIOLATION) return SD_EROFS;	;
+sdcard.cpp	fKHz = 25000;\n\t\t\t(void)fHost->clock(fKHz, true);	;
+sdcard.cpp	e = waitReady(write ? 2000 : 500, &errors);	;
+sdcard.cpp	(b[16] & 15) == SD_ACCESS_MODE_SDR25	true
+sdcard.cpp	if (cmd(MMC_STOP_TRANSMISSION, 0, SD_R1, NULL) == SD_ENXIO) return SD_ENXIO;	;
+sdcard.cpp	if (w) return w == SD_ENXIO ? w : e;	;
