@@ -7687,6 +7687,8 @@ qwx_qmi_host_cap_send(struct qwx_softc *sc)
 	return 0;
 }
 
+#define QWX_FWMEM_MAX	(64 * 1024 * 1024)
+
 int
 qwx_qmi_mem_seg_send(struct qwx_softc *sc)
 {
@@ -7723,9 +7725,12 @@ qwx_qmi_mem_seg_send(struct qwx_softc *sc)
 
 	total_size = 0;
 	for (i = 0; i < mem_seg_len; i++) {
-		if (ind->mem_seg[i].size == 0) {
-			printf("%s: firmware requested zero-sized "
-			    "memory segment %u\n", sc->sc_dev.dv_xname, i);
+		/* (its files ask for some megabytes: far more is no request) */
+		if (ind->mem_seg[i].size == 0 ||
+		    le32toh(ind->mem_seg[i].size) > QWX_FWMEM_MAX - total_size) {
+			printf("%s: firmware requested %u bytes in memory "
+			    "segment %u: refused\n", sc->sc_dev.dv_xname,
+			    le32toh(ind->mem_seg[i].size), i);
 			free(sc->sc_req_mem_ind, M_DEVBUF,
 			    sizeof(*sc->sc_req_mem_ind));
 			sc->sc_req_mem_ind = NULL;
@@ -9624,6 +9629,8 @@ qwx_dp_shadow_stop_timer(struct qwx_softc *sc,
 		return;
 
 	timeout_del(&update_timer->timer);
+	/* else a timer stopped while it ran never runs again, not after a new start of the card either */
+	update_timer->started = 0;
 }
 
 void
@@ -14788,7 +14795,9 @@ qwx_dp_rxbufs_replenish(struct qwx_softc *sc, int mac_id,
 	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
 		req_entries = num_free;
 
-	req_entries = MIN(num_free, req_entries);
+	/* (what a shortage of memory left out before is asked for again) */
+	req_entries = MIN(num_free, req_entries + rx_ring->missing);
+	rx_ring->missing = 0;
 	num_remain = req_entries;
 
 	while (num_remain > 0) {
@@ -14850,11 +14859,23 @@ fail_dma_unmap:
 fail_free_mbuf:
 	m_free(m);
 
+	rx_ring->missing = num_remain;
 	qwx_hal_srng_access_end(sc, srng);
 #ifdef notyet
 	spin_unlock_bh(&srng->lock);
 #endif
 	return ENOBUFS;
+}
+
+/* From the timer: no packet comes in to ask for buffers any more once the ring has none. */
+void
+qwx_dp_rx_refill_missing(struct qwx_softc *sc)
+{
+	struct dp_rxdma_ring *rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+
+	if (rx_ring->rx_data != NULL && rx_ring->missing > 0)
+		qwx_dp_rxbufs_replenish(sc, sc->pdev_dp.mac_id, rx_ring, 0,
+		    sc->hw_params.hal_params->rx_buf_rbm);
 }
 
 int
@@ -14875,6 +14896,7 @@ qwx_dp_rxdma_ring_buf_setup(struct qwx_softc *sc,
 		return ENOMEM;
 
 	rx_ring->bufs_max = num_entries;
+	rx_ring->missing = 0;
 	memset(rx_ring->freemap, 0xff, sizeof(rx_ring->freemap));
 
 	for (i = 0; i < num_entries; i++) {
@@ -17209,7 +17231,7 @@ try_again:
 		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
 
-		if (mac_id >= MAX_RADIOS)
+		if (mac_id >= MIN(sc->num_radios, MAX_RADIOS))
 			continue;
 
 		rx_ring = &pdev_dp->rx_refill_buf_ring;
@@ -17276,31 +17298,29 @@ try_again:
 #ifdef notyet
 	spin_unlock_bh(&srng->lock);
 #endif
-	if (!total_msdu_reaped)
-		goto exit;
-
+	/* (no whole packet among them: their buffers are given back to the card all the same, or its ring runs dry) */
 	for (i = 0; i < sc->num_radios; i++) {
 		if (!num_buffs_reaped[i])
 			continue;
 
-		if (purge) {
+		if (purge || !total_msdu_reaped) {
 			while ((msdu = TAILQ_FIRST(&msdu_list[i]))) {
 				TAILQ_REMOVE(&msdu_list[i], msdu, entry);
 				m_freem(msdu->m);
 				msdu->m = NULL;
 			}
 
-			continue;
-		}
-
-		qwx_dp_rx_process_received_packets(sc, &msdu_list[i], i);
+			if (purge)
+				continue;
+		} else
+			qwx_dp_rx_process_received_packets(sc, &msdu_list[i],
+			    i);
 
 		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
 
 		qwx_dp_rxbufs_replenish(sc, i, rx_ring, num_buffs_reaped[i],
 		    sc->hw_params.hal_params->rx_buf_rbm);
 	}
-exit:
 	return total_msdu_reaped;
 }
 

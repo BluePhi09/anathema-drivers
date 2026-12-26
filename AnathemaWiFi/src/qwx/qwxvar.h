@@ -1461,6 +1461,7 @@ struct dp_rxdma_ring {
 	struct qwx_rx_data *rx_data;
 #endif
 	int bufs_max;
+	int missing;		/* places without a buffer, no memory then */
 	uint8_t freemap[howmany(DP_RXDMA_BUF_RING_SIZE, 8)];
 };
 
