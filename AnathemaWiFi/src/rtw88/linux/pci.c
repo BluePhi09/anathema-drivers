@@ -708,7 +708,8 @@ static void rtw_pci_dma_check(struct rtw_dev *rtwdev,
 	if (total_pkt_size != rtwpci->rx_tag)
 		rtw_warn(rtwdev, "pci bus timeout, check dma status\n");
 
-	rtwpci->rx_tag = (rtwpci->rx_tag + 1) % RX_TAG_MAX;
+	/* ANX: on from the card's own number, or one lost frame makes every later one a mismatch */
+	rtwpci->rx_tag = (total_pkt_size + 1) % RX_TAG_MAX;
 }
 
 static u32 __pci_get_hw_tx_ring_rp(struct rtw_dev *rtwdev, u8 pci_q)
