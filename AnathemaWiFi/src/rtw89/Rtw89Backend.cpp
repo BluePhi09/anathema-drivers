@@ -52,7 +52,8 @@ enum {
 	kMaxIes = 2048,           /* elements kept of each */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
-	kScanMs = 20000,          /* two firmware scans, of 11 and 27 channels, take about five seconds */
+	kScanMs = 40000,          /* 38 channels take about five seconds; joined eleven, in 33 pieces, and on a slow link each piece
+	                           * first waits up to half a second for the frames the card still has */
 	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
 	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
