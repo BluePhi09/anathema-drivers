@@ -23,7 +23,8 @@ struct Svga {
 	SvgaCore<SvgaPorts> card;
 	IOLock *lock;                  // the port pair, the ring and the shadow
 	IOMemoryMap *vramMap;
-	const uint8_t *vram;
+	uint8_t *vram;
+	uint32_t drawnW, drawnH;       // the size the picture in memory was drawn for
 	uint32_t *shadow;
 	uint64_t shadowBytes;
 	bool wasOn, compare, watching; // the card was in its own mode at the start; compare with the shadow; the card watches by itself
@@ -31,7 +32,7 @@ struct Svga {
 	uint32_t last;                 // which of them was used last
 	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
 	SvgaStats st;
-	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
+	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), drawnW(0), drawnH(0), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
 	         watching(false), asked(0), last(2), again(0), resets(0), st() {}
 };
 
@@ -83,7 +84,8 @@ bool svgaProbe(FBHW *h)
 	} else if (s->wasOn) {
 		w = s->io.rd(kSvgaRegWidth); hh = s->io.rd(kSvgaRegHeight); from = "the card";
 	}
-	if (!s->card.fits(w, hh)) { w = 1024; hh = 768; from = "a default"; }
+	if (s->card.fits(w, hh)) { s->drawnW = w; s->drawnH = hh; }
+	else { w = 1024; hh = 768; from = "a default"; }
 	FB_LOG("svga: caps 0x%x, vram %llu MiB, ring %u KiB, largest %ux%u, %s; %ux%u from %s", s->card.caps, h->apertureLen >> 20,
 	       s->io.rd(kSvgaRegMemSize) >> 10, s->io.rd(kSvgaRegMaxWidth), s->io.rd(kSvgaRegMaxHeight), s->wasOn ? "on" : "in VGA mode", w, hh, from);
 	if (!s->card.fits(w, hh)) return false;
@@ -101,6 +103,11 @@ static bool setMode(FBHW *h, uint32_t idx)
 	if (!s->card.setMode(m.srcW, m.srcH)) { FB_LOG("svga: mode %ux%u refused", m.srcW, m.srcH); return false; }
 	h->stride = s->card.stride;
 	h->curMode = idx;
+	// Rows of another width would stand there torn until WindowServer draws, and with the display dark it doesn't.
+	// Waking up in the same size keeps the picture.
+	if (s->vram && (s->drawnW != m.srcW || s->drawnH != m.srcH)) bzero(s->vram, (size_t)m.srcW * m.srcH * 4);
+	s->drawnW = m.srcW;
+	s->drawnH = m.srcH;
 	const uint64_t need = s->compare ? (uint64_t)m.srcW * m.srcH * 4 : 0;
 	if (need != s->shadowBytes) {
 		if (s->shadow) IOFreePageable(s->shadow, s->shadowBytes);
@@ -140,7 +147,7 @@ bool svgaStart(FBHW *h)
 	s->asked = h->modeCount;                                       // three places behind the list for sizes asked for at run time
 	h->curMode = 0;
 	s->vramMap = h->pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1, kIOMapWriteCombineCache);
-	s->vram = s->vramMap && s->vramMap->getLength() >= h->surfMax ? (const uint8_t *)s->vramMap->getVirtualAddress() : nullptr;
+	s->vram = s->vramMap && s->vramMap->getLength() >= h->surfMax ? (uint8_t *)s->vramMap->getVirtualAddress() : nullptr;
 	IOLockLock(s->lock);
 	s->compare = s->vram && h->surfMax >= 1u << 20 && readsFast(s);
 	const bool ok = setMode(h, 0);
