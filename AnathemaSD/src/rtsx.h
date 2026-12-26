@@ -25,6 +25,7 @@
 #define RTSX_F_5209	(1 << 0)
 #define RTSX_F_5229	(1 << 1)	/* has the revision in DUMMY_REG */
 #define RTSX_F_525A	(1 << 2)
+#define RTSX_F_BOARD	(1 << 3)	/* config space says how the switches are wired */
 
 #define RTSX_LIST_BYTES	1024
 #define RTSX_DATA_BYTES	0x10000		/* OpenBSD's MAXPHYS: more in one piece nobody has tried */

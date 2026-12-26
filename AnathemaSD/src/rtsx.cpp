@@ -34,11 +34,11 @@ const RTSXChip *RTSXHost::find(uint32_t device)
 {
 	static const RTSXChip chips[] = {
 		{ 0x5209, RTSX_F_5209, 0x10, "RTS5209" },
-		{ 0x5227, 0, 0x10, "RTS5227" },
+		{ 0x5227, RTSX_F_BOARD, 0x10, "RTS5227" },
 		{ 0x5229, RTSX_F_5229, 0x10, "RTS5229" },
-		{ 0x522a, 0, 0x10, "RTS522A" },
-		{ 0x5249, RTSX_F_5229, 0x10, "RTS5249" },
-		{ 0x525a, RTSX_F_525A, 0x14, "RTS525A" },
+		{ 0x522a, RTSX_F_BOARD, 0x10, "RTS522A" },
+		{ 0x5249, RTSX_F_5229 | RTSX_F_BOARD, 0x10, "RTS5249" },
+		{ 0x525a, RTSX_F_525A | RTSX_F_BOARD, 0x14, "RTS525A" },
 		{ 0x5286, 0, 0x10, "RTL8402" },
 		{ 0x5287, 0, 0x10, "RTL8411B" },
 		{ 0x5289, 0, 0x10, "RTL8411" },
@@ -132,6 +132,13 @@ int RTSXHost::chipInit()
 
 	/* Enable interrupt write-clear (default is read-clear). */
 	if ((e = clear(RTSX_NFTS_TX_CTRL, RTSX_INT_READ_CLR))) return e;
+	/* Some makers wire the switches the other way round: without this a writable card is read-only, or an empty slot has a card. */
+	if ((fFlags & RTSX_F_BOARD) && !(sdCfgRead(fOS, RTSX_CFG_BOARD, 4) & RTSX_CFG_BOARD_UNSET)) {
+		uint32_t w = sdCfgRead(fOS, RTSX_CFG_SWITCHES, 4);
+		uint8_t turn = w == 0xffffffff ? 0 : (w & RTSX_CFG_WP_REVERSED ? RTSX_WP_TURN : 0) | (w & RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0);
+		if (turn) sdLog("switches reversed: %02x", turn);
+		if ((e = write((fFlags & RTSX_F_525A) ? RTSX_525A_PETXCFG : RTSX_PETXCFG, RTSX_WP_TURN | RTSX_CD_TURN, turn))) return e;
+	}
 	/* Clear any pending interrupts. */
 	sdWrite(fOS, RTSX_BIPR, 4, sdRead(fOS, RTSX_BIPR, 4));
 

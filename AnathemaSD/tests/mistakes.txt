@@ -42,3 +42,9 @@ rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, 0);\n\treturn true;	return true;
 rtsx.cpp	|| !(s & RTSX_SD_INT)) sdWaitIrq	&& !(s & RTSX_SD_INT)) sdWaitIrq
 rtsx.cpp	int e = wait(RTSX_SD_TRANSFER_END, true, 5000);	int e = wait(RTSX_SD_TRANSFER_END, false, 5000);
 rtsx.cpp	sdWrite(fOS, RTSX_BIER, 4, BIPR_WANT);	;
+rtsx.cpp	!(sdCfgRead(fOS, RTSX_CFG_BOARD, 4) & RTSX_CFG_BOARD_UNSET)	true
+rtsx.cpp	RTSX_CFG_WP_REVERSED ? RTSX_WP_TURN	RTSX_CFG_CD_REVERSED ? RTSX_WP_TURN
+rtsx.cpp	RTSX_CFG_CD_REVERSED ? RTSX_CD_TURN : 0	RTSX_CFG_CD_REVERSED ? 0 : 0
+rtsx.cpp	(fFlags & RTSX_F_525A) ? RTSX_525A_PETXCFG : RTSX_PETXCFG	RTSX_PETXCFG
+rtsx.cpp	RTSX_WP_TURN | RTSX_CD_TURN, turn	turn, turn
+rtsx.cpp	{ 0x522a, RTSX_F_BOARD	{ 0x522a, 0

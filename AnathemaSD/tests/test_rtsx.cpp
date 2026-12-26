@@ -16,7 +16,7 @@ static const uint64_t NEVER = ~0ULL;
 
 struct sd_os {
 	// what this machine is like
-	uint32_t flags = RTSX_F_525A, cfg1c = 0;
+	uint32_t flags = RTSX_F_525A | RTSX_F_BOARD, cfg1c = 0, board = 0, wiring = 0;   // wiring: what config 0x814 says
 	uint8_t rev = 0;
 	bool in = true, writable = true, sdhc = true, v2 = true, hs = true, okTwice = false, noDone = false, lostIrq = false, swap = false;
 	int crcAnswer = 0, crcRead = 0, crcWrite = 0, quietCrc = 0, hang = 0, noOk = 0, spurious = 0, otherAnswer = 0, eccHit = 0, wpHit = 0, refuse = 0, pullIn = -1, slowWrite = 0, stuckIn = -1;
@@ -34,6 +34,10 @@ struct sd_os {
 	uint64_t pos = 0; bool app = false, hsOn = false, wide = false, selected = false, rd = false, multi = false;
 	std::vector<uint8_t> mem = std::vector<uint8_t>(32 << 20);
 	uint32_t blocks() const { return 65536; }
+	bool cdWired = false, wpWired = false;                                  // how the switches really are
+	uint8_t turned() const { return r[flags & RTSX_F_525A ? 0xff03 : 0xfe49]; }
+	bool pinCard() const { return in ^ cdWired ^ !!(turned() & 0x20); }
+	bool pinLock() const { return !writable ^ wpWired ^ !!(turned() & 0x10); }
 	uint32_t kHz() const {
 		if (!(r[RTSX_SSC_CTL1] & 0x80) || (r[RTSX_FPDCTL] & 1) || !(r[RTSX_CARD_CLK_EN] & 4)) return 0;
 		uint32_t f = r[RTSX_SSC_DIV_N_0] * 1000 >> ((r[RTSX_CLK_DIV] >> 4) - 1);
@@ -179,7 +183,7 @@ void sdWaitIrq(sd_os *o, uint32_t ms) {
 	for (uint64_t end = now + ms * 1000; now < end; now++) { tick(o); if (!o->lostIrq && (o->bipr & o->bier)) { o->bier = 0; now += 5; return; } }
 }
 void sdLog(const char *f, ...) { said++; if (getenv("V")) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
-uint32_t sdCfgRead(sd_os *o, uint32_t reg, int n) { NEED(reg == 0x1c && n == 4); return o->cfg1c; }
+uint32_t sdCfgRead(sd_os *o, uint32_t reg, int n) { NEED(n == 4); if (reg == 0x1c) return o->cfg1c; NEED(o->flags & RTSX_F_BOARD); if (reg == 0x724) return o->board; NEED(reg == 0x814); return o->wiring; }
 void sdCfgWrite(sd_os *, uint32_t, int, uint32_t) { NEED(!"config write"); }
 
 uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
@@ -187,7 +191,7 @@ uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	if (o->gone) return 0xffffffff;
 	if (reg == RTSX_HAIMR) { if (o->stuck || now < o->haimrAt) return RTSX_HAIMR_BUSY; return o->haimr; }
 	if (reg == RTSX_BIER) return o->bier;
-	if (reg == RTSX_BIPR) { uint32_t v = o->bipr | (o->in ? RTSX_SD_EXIST : 0) | (o->writable ? 0 : RTSX_SD_WRITE_PROTECT); if (o->r[RTSX_NFTS_TX_CTRL] & 2) o->bipr = 0; return v; }
+	if (reg == RTSX_BIPR) { uint32_t v = o->bipr | (o->pinCard() ? RTSX_SD_EXIST : 0) | (o->pinLock() ? RTSX_SD_WRITE_PROTECT : 0); if (o->r[RTSX_NFTS_TX_CTRL] & 2) o->bipr = 0; return v; }
 	printf("FAIL %s: read of 0x%x\n", test, reg); exit(1);
 }
 void sdWrite(sd_os *o, uint32_t reg, int n, uint32_t v) {
@@ -245,7 +249,7 @@ int main() {
 	T("525A, high speed") { NEED(B->up() == 0); NEED(B->c.blocks() == 65536 && B->c.khz() == 50000 && B->c.wide() && !strcmp(B->c.name(), "SD32M")); NEED(!B->o.writes);
 		NEED(B->c.cid()[0] >> 16 == 0x1234); B->sweep(); NEED(B->o.maxKHz == 50000 && !B->c.retries() && !said); NEED(B->o.stops == 30); }
 	struct { uint32_t id; uint8_t rev; } all[] = { {0x5209,0}, {0x5227,0}, {0x5229,0}, {0x5229,1}, {0x5229,2}, {0x5229,3}, {0x522a,0}, {0x5249,2}, {0x525a,1}, {0x5286,0}, {0x5287,0}, {0x5289,0} };
-	for (auto &x : all) { static char nm[32]; const RTSXChip *c = RTSXHost::find(x.id); NEED(c); NEED(c->bar == (x.id == 0x525a ? 0x14 : 0x10)); snprintf(nm, sizeof(nm), "%s revision %u", c->name, x.rev);
+	for (auto &x : all) { static char nm[32]; const RTSXChip *c = RTSXHost::find(x.id); NEED(c); NEED(c->bar == (x.id == 0x525a ? 0x14 : 0x10)); NEED(!!(c->flags & RTSX_F_BOARD) == (x.id == 0x5227 || x.id == 0x522a || x.id == 0x5249 || x.id == 0x525a)); snprintf(nm, sizeof(nm), "%s revision %u", c->name, x.rev);
 		T(nm) { B->o.flags = c->flags; B->o.rev = x.rev; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); B->h.quiet(); NEED(!B->o.powered() && !B->o.bier && !B->o.r[RTSX_CARD_OE]); } }
 	NEED(!RTSXHost::find(0x5260) && !RTSXHost::find(0x8168));
 	T("unknown revision") { B->o.flags = RTSX_F_5229; B->o.rev = 9; NEED(B->up() == SD_ENXIO); NEED(!B->o.cmds); }
@@ -253,6 +257,14 @@ int main() {
 	T("sdsc, spec 1") { B->o.sdhc = B->o.v2 = false; NEED(B->up() == 0); NEED(B->c.blocks() == 65536); B->sweep(); }
 	T("no high speed in the card") { B->o.hs = false; NEED(B->up() == 0); NEED(B->c.khz() == 25000); B->sweep(); }
 	T("write protected") { B->o.writable = false; NEED(B->up() == 0); NEED(B->c.readOnly() && B->c.transfer(true, 5, 9) == SD_EROFS && !B->o.writes); NEED(B->c.transfer(false, 5, 9) == 0); }
+	for (uint32_t f : { (uint32_t)RTSX_F_BOARD, (uint32_t)RTSX_F_5229 | RTSX_F_BOARD, (uint32_t)RTSX_F_525A | RTSX_F_BOARD }) for (int k = 0; k < 16; k++) {
+		static char nm[96]; snprintf(nm, sizeof(nm), "switches: chip %u, wp %s, cd %s, lock %s, slot %s", f, k & 1 ? "reversed" : "normal", k & 2 ? "reversed" : "normal", k & 4 ? "on" : "off", k & 8 ? "empty" : "full");
+		T(nm) { B->o.flags = f; B->o.wpWired = k & 1; B->o.cdWired = k & 2; B->o.writable = !(k & 4); B->o.in = !(k & 8); B->o.wiring = 0x00300000 | (k & 1) << 22 | (k >> 1 & 1) << 23;
+			int e = B->up(); NEED(B->h.present() == !(k & 8)); NEED(B->h.writable() == !(k & 4)); NEED(k & 8 ? e == SD_ENXIO || e == SD_ETIMEDOUT : e == 0 && B->c.readOnly() == !!(k & 4)); NEED(said == !!(k & 3) || k & 8);
+			if (!e) { B->h.quiet(); B->o.reset(); NEED(B->h.start() == 0 && B->h.present() && B->h.writable() == !(k & 4)); } } }
+	T("the maker said nothing about the switches") { B->o.board = 1 << 24; B->o.wiring = 0xffffffff; NEED(B->up() == 0); NEED(!B->c.readOnly()); }
+	T("somebody turned a switch before us") { B->o.reset(); B->o.r[0xff03] = 0x30; now = 1; here = &B->o; B->o.data = B->buf.data(); B->o.list = B->list; B->h.init(&B->o, B->o.flags, B->buf.data(), DATAPA, B->list, LISTPA); B->c.init(&B->h);
+		NEED(B->h.attach() == 0 && B->h.start() == 0 && B->h.present() && B->h.writable()); }
 	T("ok for the list and ok for the data") { B->o.okTwice = true; B->o.dmaLag = 400; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
 	T("the same, no DMA done bit") { B->o.okTwice = B->o.noDone = true; B->o.dmaLag = 4000; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }
 	T("ok left over from before") { B->o.spurious = 1 << 30; NEED(B->up() == 0); B->sweep(); NEED(!B->c.retries()); }

@@ -392,6 +392,16 @@
 #define	RTSX_CFG_PCI		0x1C
 #define	RTSX_CFG_ASIC		0x10
 
+/* How the maker wired the slot's switches (not in OpenBSD), and where the chip turns them round. */
+#define	RTSX_CFG_BOARD		0x724
+#define	RTSX_CFG_BOARD_UNSET	(1U << 24)	/* the maker said nothing: 0x814 means nothing */
+#define	RTSX_CFG_SWITCHES	0x814
+#define	RTSX_CFG_WP_REVERSED	(1U << 22)
+#define	RTSX_CFG_CD_REVERSED	(1U << 23)
+#define	RTSX_525A_PETXCFG	0xFF03
+#define	RTSX_WP_TURN		0x10
+#define	RTSX_CD_TURN		0x20
+
 #define	RTSX_IRQEN0		0xFE20
 #define	RTSX_LINK_DOWN_INT_EN	0x10
 #define	RTSX_LINK_READY_INT_EN	0x20
