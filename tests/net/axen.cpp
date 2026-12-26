@@ -8,7 +8,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
-enum { kIOReturnNotResponding = 201, kIOReturnUnderrun, kIOReturnAborted, kUSBHostReturnPipeStalled, kIOReturnNotOpen };
+enum { kIOReturnNotResponding = 201, kIOReturnUnderrun, kIOReturnAborted, kUSBHostReturnPipeStalled, kIOReturnNotOpen, kIOReturnNotPermitted };
 typedef int IOSimpleLock; inline IOSimpleLock *IOSimpleLockAlloc() { return fakeFail() ? NULL : new IOSimpleLock(0); } inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 static void bug(const char *f, ...);
 inline void IOSimpleLockLock(IOSimpleLock *l) { if ((*l)++) bug("a lock taken twice"); } inline void IOSimpleLockUnlock(IOSimpleLock *l) { (*l)--; }
@@ -56,7 +56,11 @@ struct IOUSBHostPipe : IOUSBHostIOSource {
 		chip.armed++; q.push_back({md, len, c, now + 50000, ms ? now + ms * 1000000ull : ~0ull}); return 0; }
 	void end(IOReturn r, uint32_t n) { Io i = q.front(); q.pop_front(); i.c->action(i.c->owner, i.c->parameter, r, n); }
 	IOReturn abort(IOOptionBits, IOReturn r, IOService * = NULL) { for (size_t n = q.size(); n--; ) end(r, 0); return 0; }
-	IOReturn clearStall(bool) { halted = false; return 0; }
+	// what IOUSBHostPipe.h promises: aborts what is pending; with a request it asks the chip too, and the kernel's own request waits five seconds
+	IOReturn clearStall(bool ask) {
+		abort(0, kIOReturnAborted); if (chip.gone) return kIOReturnNoDevice; halted = false; if (!ask) return 0;
+		chip.requests++; if (chip.silent || chip.slow > 5000) { pass(5000000000ull); return kIOReturnTimeout; } pass(chip.slow ? chip.slow * 1000000ull : 100000);
+		if (chip.odd == 4) return kUSBHostReturnPipeStalled; chipHalted = false; return 0; }
 	void fail(IOReturn r) { halted = true; if (r == kUSBHostReturnPipeStalled) chipHalted = true; end(r, 0); }
 };
 static IOUSBHostPipe *pipes[3]; static std::deque<std::vector<uint8_t>> toHost; static std::vector<std::vector<uint8_t>> up, wire; static std::deque<mbuf_t> waiting; static bool serviceAsked;
@@ -67,9 +71,9 @@ struct IOUSBHostInterface : IOService {
 	IOUSBHostPipe *copyPipe(uint8_t a) { if (fakeFail()) return NULL; for (int i = 0; i < 3; i++) if (StandardUSB::eps[i].bEndpointAddress == a) { pipes[i] = new IOUSBHostPipe; pipes[i]->address = a; pipes[i]->retain(); return pipes[i]; } return NULL; }
 	IOReturn deviceRequest(StandardUSB::DeviceRequest &r, void *p, uint32_t &n, uint32_t ms) {
 		chip.requests++; n = 0; if (!isopen) return kIOReturnNotOpen; if (chip.gone) return kIOReturnNoDevice;
+		if (!(r.bmRequestType & 0x60) && r.bRequest == kDeviceRequestClearFeature) return kIOReturnNotPermitted;	// 0xe00002e2: macOS keeps this one to itself, clearStall(true) sends it
 		if (chip.silent || chip.slow > (int)ms) { pass(ms * 1000000ull); return kIOReturnTimeout; }
 		pass(chip.slow ? chip.slow * 1000000ull : 100000);
-		if ((r.bmRequestType & 0x7f) == 2) { for (auto *q : pipes) if (q && q->address == r.wIndex) q->chipHalted = false; return 0; }
 		if (chip.odd == 4) return kUSBHostReturnPipeStalled;
 		if (r.bmRequestType & 0x80) chip.get(r.bRequest, r.wValue, r.wIndex, (uint8_t *)p, r.wLength); else chip.put(r.bRequest, r.wValue, r.wIndex, (uint8_t *)p, r.wLength);
 		n = r.wLength; return 0; }

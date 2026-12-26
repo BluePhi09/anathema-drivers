@@ -183,6 +183,7 @@ private:
     /* chip access (ported from axen_cmd and friends) */
     void begin(uint32_t ms) { leftMs = ms; cut = gone || asleep; }
     void nap(uint32_t ms);
+    void spent(uint64_t since);
     IOReturn request(StandardUSB::DeviceRequest &req, void *buf);
     IOReturn cmd(uint16_t c, uint16_t index, uint16_t val, void *buf);
     uint8_t read1(uint8_t reg);
@@ -230,15 +231,20 @@ void AnathemaAXEN::nap(uint32_t ms) {
     leftMs -= ms < leftMs ? ms : leftMs;
 }
 
+void AnathemaAXEN::spent(uint64_t since) {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+    uint64_t ms = ns / 1000000;
+    leftMs -= ms < leftMs ? (uint32_t)ms : leftMs;
+}
+
 IOReturn AnathemaAXEN::request(StandardUSB::DeviceRequest &req, void *buf) {
     if (gone || asleep || !leftMs) cut = true;
     if (cut) return kIOReturnNotResponding;
     uint32_t done = 0;
-    uint64_t t = mach_absolute_time(), ns;
+    uint64_t t = mach_absolute_time();
     IOReturn r = intf->deviceRequest(req, buf, done, leftMs < kCtrlTimeoutMs ? leftMs : kCtrlTimeoutMs);
-    absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
-    uint32_t ms = (uint32_t)(ns / 1000000);
-    leftMs -= ms < leftMs ? ms : leftMs;
+    spent(t);
     if (r == kIOReturnSuccess && done != req.wLength) r = kIOReturnUnderrun;
     if (r == kIOReturnSuccess) return r;
     /* "I do not know this one" costs nothing and says nothing about the next request. Anything else does. */
@@ -609,16 +615,20 @@ void AnathemaAXEN::intrDone(void *owner, void *, IOReturn status, uint32_t bytes
 
 /* ---- trouble: everything here runs on our work loop */
 
-/* a halted pipe: the chip's end with a request of ours (the kernel's own waits five seconds), then the controller's */
+/* A halted pipe, the chip's end and the controller's. macOS refuses CLEAR_FEATURE(ENDPOINT_HALT) from a driver
+ * (kIOReturnNotPermitted): only clearStall(true) may send it, and that one waits five seconds for a chip that is
+ * silent. So a question of ours, with our own short time-out, goes first. */
 bool AnathemaAXEN::unhalt(IOUSBHostPipe *pipe, uint8_t address) {
-    StandardUSB::DeviceRequest req;
-    req.bmRequestType = kDeviceRequestDirectionOut | kDeviceRequestTypeStandard | kDeviceRequestRecipientEndpoint;
-    req.bRequest = kDeviceRequestClearFeature;
-    req.wValue = 0;     /* ENDPOINT_HALT */
-    req.wIndex = address;
-    req.wLength = 0;
-    pipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
-    return request(req, NULL) == kIOReturnSuccess && pipe->clearStall(false) == kIOReturnSuccess;
+    (void)read2(AX_REG_RX_CTL);
+    if (cut) return false;
+    uint64_t t = mach_absolute_time();
+    IOReturn r = pipe->clearStall(true);    /* gives every pending transfer back, too */
+    spent(t);
+    if (r == kIOReturnSuccess) return true;
+    if (r != kUSBHostReturnPipeStalled) cut = true;
+    if (!said && !gone && !asleep) LOG("endpoint 0x%02x stays halted: 0x%x", address, r);
+    said = true;
+    return false;
 }
 
 /* false: this does not help any more */
