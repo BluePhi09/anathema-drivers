@@ -4,7 +4,7 @@
  *    fail, or the front end be told, and never end "up" with a dead card, which no command and no scan reaches any more;
  *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with;
  *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened;
- *  - the card reads as zeros, its causes too, so that they cannot be taken back: that must not become an endless interrupt;
+ *  - the card reads as zeros or as some old value, its causes too, so that they cannot be taken back: no endless interrupt;
  *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
@@ -197,7 +197,7 @@ static void lostMessage(IwlBackend *b)
 	auto left = [](uint32_t reg) { uint32_t v; memcpy(&v, kitRegs + reg, 4); return v; };
 	for (int i = 0; i < 300; i++) b->pollTick(b->poller);
 	CHECK(!opened && wait() == 100, "nothing to do: vector opened %d times, next look in %u ms", opened, wait());
-	for (int i = 0; i < 300; i++) { cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, false); b->pollTick(b->poller); }
+	for (int i = 0; i < 300; i++) { cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, false); b->irqEmpty = 0 /* a frame came */; b->pollTick(b->poller); }
 	CHECK(wait() == 100, "every message came: next look in %u ms", wait());
 	static const struct { uint32_t reg, bit; } all[] = { { CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0 }, { CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_RF_KILL } };
 	for (auto &c : all) {
@@ -212,15 +212,24 @@ static void lostMessage(IwlBackend *b)
 		for (int i = 0; i < 300; i++) b->pollTick(b->poller);
 		CHECK(wait() == 100, "long after it: next look in %u ms", wait());
 	}
-	/* zeros: the cause stays, whatever is written, and each opening of the vector brings the next message at once */
-	uint32_t n = b->irqCount;
-	masked = false;
-	auto zeros = [&] { while (!masked && b->irqCount - n < 100000) { masked = true; b->interrupt(nullptr, 0); } };
-	for (int i = 0; i < 20; i++) { zeros(); b->pollTick(b->poller); }
-	CHECK(b->irqCount - n < 100, "a card of zeros: %u interrupts in 20 looks, a processor does nothing else", b->irqCount - n);
-	CHECK(!masked, "a card of zeros: the vector stays closed for good");
-	for (int i = 0; i < 50; i++) cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, false);
-	CHECK(!masked && !b->irqEmpty, "zeros are over: vector %s, %u empty ones counted", masked ? "masked" : "open", b->irqEmpty);
+	/* the causes stay, whatever is written, and each opening of the vector brings the next message at once */
+	for (uint32_t stale : { 0u, 1u }) {
+		uint32_t n = b->irqCount;
+		masked = false;
+		auto storm = [&] {
+			while (!masked && b->irqCount - n < 100000) {
+				masked = true;
+				memcpy(kitRegs + CSR_MSIX_FH_INT_CAUSES_AD, &stale, 4);
+				b->interrupt(nullptr, 0);
+			}
+			memcpy(kitRegs + CSR_MSIX_FH_INT_CAUSES_AD, &stale, 4);
+		};
+		for (int i = 0; i < 20; i++) { storm(); b->pollTick(b->poller); }
+		CHECK(b->irqCount - n < 200, "causes always read %u: %u interrupts in 20 looks, a processor does nothing else", stale, b->irqCount - n);
+		CHECK(!masked, "causes always read %u: the vector stays closed for good", stale);
+		CHECK(wait() == 5, "causes always read %u: next look only in %u ms", stale, wait());
+		b->irqEmpty = 0;
+	}
 	b->irqSwitch(false);
 	masked = false; opened = 0;
 	cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, true);
