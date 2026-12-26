@@ -14,35 +14,42 @@
 // Not IOPCIDevice's own saveDeviceState(): it also marks the device as dozing until restoreDeviceState(). The driver runs on,
 // but once it is unloaded nothing can be loaded on the card again: "nub ethernet is not powered, retrying matching", then
 // "did not power on, giving up matching" (27.3, 10 of 10; without the call 2 of 2 load). Restoring at once uses the copy up.
-// Covers: cards on MSI or a wired interrupt. Not covered: a card with MSI-X switched on. Its table lies in the card's memory and
-// is lost as well, so nothing is kept or written back; one log line says so, and after a power loss it stays off until a restart.
+// MSI-X (RTL8125, I225, 82599, AR8171, AQC, vmxnet3): the table with every interrupt's address and mask lies in the card's
+// memory and is lost as well. Its first 32 entries (macOS gives a driver the first ones) are copied and written back too, mapped
+// only for that moment; the card's own registers are not touched.
 #pragma once
 #include <IOKit/IOLib.h>
 #include "pci_quiet.h"
 
 struct AnaPCIBack {
 	uint32_t id, subsystem, address;    // as read while the card ran
-	uint32_t head[16], msi[5];          // standard registers; message interrupt: control, address, data, mask
-	uint16_t command, device, link, device2;
-	uint8_t bar, msiAt, msiWords, pcieAt;
-	bool saved, refused;
+	uint32_t head[16], msi[5], tableAt; // standard registers; message interrupt: control, address, data, mask
+	uint32_t vector[32][4];             // MSI-X: address, address, data, mask
+	uint16_t command, device, link, device2, msixControl;
+	uint8_t bar, msiAt, msiWords, pcieAt, msixAt, vectors;
+	bool saved;
 };
 
-static inline void anaPCIBackForget(AnaPCIBack *b) { b->saved = b->refused = false; }
+static inline void anaPCIBackForget(AnaPCIBack *b) { b->saved = false; }
 
 static inline bool anaPCIBackSame(const AnaPCIBack *b, IOPCIDevice *pci)
 {
 	return pci->configRead32(kIOPCIConfigVendorID) == b->id && pci->configRead32(kIOPCIConfigSubSystemVendorID) == b->subsystem;
 }
 
+// Where macOS mapped the MSI-X table, for as long as the caller keeps the map. "where": which BAR, and the place in it.
+static inline IOMemoryMap *anaPCIBackTable(IOPCIDevice *pci, uint32_t where, uint32_t vectors, volatile uint32_t **table)
+{
+	IOMemoryMap *map = pci->mapDeviceMemoryWithRegister((uint8_t)(kIOPCIConfigBaseAddress0 + (where & 7) * 4));
+	if (!map) return NULL;
+	uint64_t at = where & ~7u;
+	if (at + vectors * 16 > map->getLength()) { map->release(); return NULL; }
+	*table = (volatile uint32_t *)(map->getVirtualAddress() + at);
+	return map;
+}
+
 static inline void anaPCIBackKeep(AnaPCIBack *b, IOPCIDevice *pci, uint8_t bar)
 {
-	uint8_t at = 0;
-	if (pci->findPCICapability(kIOPCIMSIXCapability, &at) && (pci->configRead16(at + 2) & 0x8000)) {
-		b->refused = true;
-		IOLog("Anathema: card %08x uses MSI-X: its settings can't be put back after a power loss\n", pci->configRead32(kIOPCIConfigVendorID));
-		return;
-	}
 	b->bar = bar;
 	b->id = pci->configRead32(kIOPCIConfigVendorID);
 	b->subsystem = pci->configRead32(kIOPCIConfigSubSystemVendorID);
@@ -60,6 +67,16 @@ static inline void anaPCIBackKeep(AnaPCIBack *b, IOPCIDevice *pci, uint8_t bar)
 		b->link = pci->configRead16(b->pcieAt + 0x10);
 		b->device2 = (pci->configRead16(b->pcieAt + 2) & 15) > 1 ? pci->configRead16(b->pcieAt + 0x28) : 0;
 	}
+	b->vectors = 0;
+	if (pci->findPCICapability(kIOPCIMSIXCapability, &b->msixAt) && ((b->msixControl = pci->configRead16(b->msixAt + 2)) & 0x8000)) {
+		uint32_t n = (b->msixControl & 0x7ff) + 1;
+		b->vectors = (uint8_t)(n < 32 ? n : 32);
+		volatile uint32_t *table;
+		IOMemoryMap *map = anaPCIBackTable(pci, b->tableAt = pci->configRead32(b->msixAt + 4), b->vectors, &table);
+		if (!map) return;               // no memory just now: again in a second
+		for (int i = 0; i < b->vectors * 4; i++) b->vector[i / 4][i % 4] = table[i];
+		map->release();
+	}
 	// asked again afterwards: a card that went away in between left all ones in the copy
 	b->saved = anaPCIBackSame(b, pci) && pci->configRead32(bar) == b->address;
 }
@@ -67,10 +84,13 @@ static inline void anaPCIBackKeep(AnaPCIBack *b, IOPCIDevice *pci, uint8_t bar)
 static inline bool anaPCIBack(AnaPCIBack *b, IOPCIDevice *pci, uint8_t bar, bool runs)
 {
 	if (runs) {
-		if (!b->saved && !b->refused) anaPCIBackKeep(b, pci, bar);
+		if (!b->saved) anaPCIBackKeep(b, pci, bar);
 		return false;
 	}
 	if (!b->saved || !anaPCIBackSame(b, pci) || (pci->configRead32(b->bar) & ~0xfu)) return false;
+	volatile uint32_t *table = NULL;
+	IOMemoryMap *map = b->vectors ? anaPCIBackTable(pci, b->tableAt, b->vectors, &table) : NULL;
+	if (b->vectors && !map) return false;
 	anaPCIMaster(pci, false);
 	pci->setMemoryEnable(false);
 	if (b->pcieAt) {
@@ -86,7 +106,15 @@ static inline bool anaPCIBack(AnaPCIBack *b, IOPCIDevice *pci, uint8_t bar, bool
 		for (int i = 1; i < b->msiWords; i++) pci->configWrite32(b->msiAt + i * 4, b->msi[i]);
 		pci->configWrite16(b->msiAt + 2, (uint16_t)(b->msi[0] >> 16));  // last: it switches the interrupt on
 	}
-	if (!anaPCIBackSame(b, pci) || pci->configRead32(b->bar) != b->address) return false;
-	pci->configWrite16(kIOPCIConfigCommand, (uint16_t)(b->command & ~4));    // memory on, bus mastering off
-	return true;
+	bool took = anaPCIBackSame(b, pci) && pci->configRead32(b->bar) == b->address;
+	if (took) pci->configWrite16(kIOPCIConfigCommand, (uint16_t)(b->command & ~4));    // memory on, bus mastering off
+	if (took && map) {
+		pci->configWrite16(b->msixAt + 2, b->msixControl | 0x4000);     // on, all masked: some cards have no table before
+		for (int i = 0; i < b->vectors; i++)
+			for (int k = 0; k < 4; k++) table[i * 4 + k] = b->vector[i][k];     // the mask last
+		(void)table[0];
+		pci->configWrite16(b->msixAt + 2, b->msixControl);
+	}
+	if (map) map->release();
+	return took;
 }
