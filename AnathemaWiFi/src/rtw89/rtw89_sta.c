@@ -32,7 +32,7 @@ void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the s
 #endif
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
-struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
+struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; u8 behind; };	/* BAR: see bar() */
 struct mlme { struct sk_buff_head q; struct wiphy_work work; };
 
 static struct sta_ctx {
@@ -1014,7 +1014,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	struct ieee80211_hdr *h = (void *)s->data;
 	u32 hl = ieee80211_hdrlen(h->frame_control);
 	const u8 *iv = s->data + hl;
-	const struct anx_ccmp_replay *r;
+	struct anx_ccmp_replay *r;
 	int c;
 	*pn = 0;
 	if (!ieee80211_has_protected(h->frame_control) && !S.secure)
@@ -1031,7 +1031,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	r = h->addr1[0] & 1 ? &S.rx_gtk[iv[3] >> 6] : &S.rx_ptk;
 	c = anx_ccmp_replay_counter(s->data, s->len);
 	*pn = anx_ccmp_hdr_pn(iv);
-	if (c >= 0 && *pn > r->last[c])
+	if (c >= 0 && (*pn > r->last[c] || anx_ccmp_replay_stray(r, c, *pn)))
 		return true;
 	S.st.rx_replayed++;
 	return false;
@@ -1082,6 +1082,15 @@ static void reorder(u8 tid, struct sk_buff *s, u64 pn)
 	}
 	while ((at = anx_reorder_rx(&b->r, sn, now_ms())) == ANX_REORDER_MOVED)
 		drain(b);
+	/* Behind the window, yet with packet numbers that are new, one after the other: one wrong number has put the window too far ahead */
+	if (at == ANX_REORDER_DROP && sn_behind(b->r.head, sn) && ++b->behind >= (pn ? 3 : 16)) {
+		anx_reorder_flush(&b->r);
+		drain(b);
+		anx_reorder_start(&b->r, sn, b->r.size);
+		at = anx_reorder_rx(&b->r, sn, now_ms());
+	}
+	if (at != ANX_REORDER_DROP)
+		b->behind = 0;
 	if (at == ANX_REORDER_DROP) {
 		drop(s);				/* it came already, or too late */
 		return;

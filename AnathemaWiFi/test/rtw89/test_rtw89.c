@@ -438,7 +438,7 @@ static struct sk_buff *air(u16 fc, const u8 *a1, const u8 *a2, const u8 *a3, u16
 static void rx(struct sk_buff *s) { rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock(); }
 static void rx_data(u8 tid, u16 sn, u64 pn, u8 mark)
 {
-	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), 0, 0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
+	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), (u8)(pn >> 24), (u8)(pn >> 32), (u8)(pn >> 40), 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
 	rx(air(0x4288, me, ap, ap, sn, b, sizeof b, RX_FLAG_DECRYPTED, 5180));
 }
 
@@ -522,6 +522,24 @@ static void forged(u16 fc, u16 sn, u64 pn, u32 flags)			/* a frame in the access
 {
 	u8 b[2 + 8 + 8 + 1 + 8] = { 0, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), 0, 0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 66 };
 	rx(air(fc, me, ap, ap, sn, b, sizeof b, flags, 5180));
+}
+
+/* One wrong bit in the numbers of one frame, as a failing card or bus leaves it: a few frames are lost, not everything until the next key */
+static void test_wrong_bit(void)
+{
+	u64 pn = S.rx_ptk.last[0] + 1000; u16 sn = 300; unsigned worst = 0;
+	session(sn, 64);
+	for (int bit = 0; bit < 7 + 12; bit++) {
+		unsigned from = got_data, lost;
+		for (int i = 0; i < 40; i++, sn++, pn++)
+			rx_data(0, i == 5 && bit >= 7 ? sn ^ (u16)(1 << (bit - 7)) : sn & 0xfff, i == 5 && bit < 7 ? pn ^ 1ull << (14 + 5 * bit) : pn, 1);
+		usleep(150000); rtw_os_lock(); rtw_os_unlock();
+		lost = 40 - min_t(unsigned, got_data - from, 40);
+		if (lost > 5) printf("  %s, bit %d: %u of 40 frames lost\n", bit < 7 ? "packet number" : "sequence number", bit < 7 ? 14 + 5 * bit : bit - 7, lost);
+		worst = max_t(unsigned, worst, lost);
+	}
+	printf("  one wrong bit in a frame's numbers: at most %u of 40 frames lost\n", worst);
+	OK(worst <= 5);
 }
 
 /* A stranger can send in the access point's name, repeat what he heard under another number, and ask for the window to move.
@@ -684,7 +702,7 @@ static void test_join(void)
 	for (int i = 0; i < 20000 && got_data == 3; i++) usleep(100);
 	OK(got_data == 4 && S.rx_ba[0].r.head == 1605);				/* after the wait it goes on without 1603 */
 	rx_data(0, 1605 + 70, 90, 15); OK(got_data == 4 && S.rx_ba[0].r.head == 1605 + 70 - 63);
-	test_strangers(); test_windows(); test_key_number(); test_new_key();
+	test_strangers(); test_windows(); test_key_number(); test_new_key(); test_wrong_bit();
 	rtw_sta_leave(0); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
 	n = rtw_sta_join(&b); if (n) printf("  joined again: %d, %s\n", n, S.dead ? "the card is dead" : "it lives"); OK(n == 0); rtw_sta_leave(0);
