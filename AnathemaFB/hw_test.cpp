@@ -243,5 +243,6 @@ int main(int argc, char **argv)
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
+	if (!only || only == 3) testClockRace();
 	printf("hw: ok\n");
 }

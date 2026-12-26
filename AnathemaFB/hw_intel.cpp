@@ -419,11 +419,19 @@ static void showing(FBHW *h, bool ours, uint32_t idx, uint32_t stride)
 }
 
 // ---- the display pipe's frames (flip.h): Haswell only
-static uint32_t planeLive(void *c) { return iRd((FBHW *)c, PLANE_SURFLIVE + pipeOff(((FBHW *)c)->pipe)); }
-static void planeSet(void *c, uint32_t a) { iWr((FBHW *)c, PLANE_SURF + pipeOff(((FBHW *)c)->pipe), a); }
+static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
+// Another CPU may turn the display off at any time, and a register of a pipe without a clock may never answer: the look at the
+// clock and the access are one, under the lock
+static uint32_t planeRd(FBHW *h, uint32_t r) { RegLock l(h); return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : (uint32_t)h->surfOffset; }
+static uint32_t planeLive(void *c) { return planeRd((FBHW *)c, PLANE_SURFLIVE); }
+static void planeSet(void *c, uint32_t a)
+{
+	FBHW *h = (FBHW *)c;
+	RegLock l(h);
+	if (planeRuns(h)) iWr(h, PLANE_SURF + pipeOff(h->pipe), a);
+}
 static FlipPlane plane(FBHW *h) { return FlipPlane{h, planeLive, planeSet}; }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
-static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
 
 static const uint32_t FLIP_LINE = 8192 * 4;     // the plane's widest
 struct Surface { IOMemoryDescriptor *md; uint64_t base; };
@@ -549,7 +557,7 @@ IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f)
 			OSSynchronizeIO();                                              // write combining buffers out before the plane may read
 			__asm__ volatile("sfence" ::: "memory");
 			// monitor off: nothing to show it on, and the mode set that turns it on begins with software's screen
-			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, iRd(h, PLANE_SURF + pipeOff(h->pipe)), nowNS()) : 0;
+			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, planeRd(h, PLANE_SURF), nowNS()) : 0;
 			r = kIOReturnSuccess;
 		}
 	}
@@ -710,6 +718,7 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 {
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
+	RegLock l(h);                                  // the clock must not go between the look at it and the last access
 	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
