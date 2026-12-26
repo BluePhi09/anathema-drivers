@@ -137,7 +137,7 @@ int main()
 	// only the layer of this kext's own build counts, bundle and drivers
 	assert(!strcmp(kAnaMetalPlugin, "AnathemaMetal-0123456789abcdef"));
 	assert(!strcmp(kAnaMetalLayerPath, "/System/Library/Extensions/AnathemaMetal-0123456789abcdef.bundle/Contents/MacOS/AnathemaMetalGate"));
-	assert(!strcmp(kAnaMetalDriverDir, "/Library/Anathema/Vulkan-0123456789abcdef/lib"));
+	assert(!strcmp(kAnaMetalDriverDir, "/System/Library/Extensions/AnathemaMetal-0123456789abcdef.bundle/Contents/Resources/Vulkan/lib"));
 	assert(!anaMetalLayerMissing(true, true));
 	assert(strstr(anaMetalLayerMissing(false, true), kAnaMetalPlugin) && strstr(anaMetalLayerMissing(true, false), kAnaMetalDriverDir));
 	// the switch: only the WindowServer that holds the pipes, not other programs of root's or the user's, nor before there is one

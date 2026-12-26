@@ -119,7 +119,8 @@ static inline bool anaPipeClientRefused(uint32_t type, bool pipesOffered) { retu
 static_assert(sizeof ANA_METAL_MARK == 17, "the mark is 16 hex digits");
 #define kAnaMetalPlugin "AnathemaMetal-" ANA_METAL_MARK
 #define kAnaMetalLayerPath "/System/Library/Extensions/" kAnaMetalPlugin ".bundle/Contents/MacOS/AnathemaMetalGate"
-#define kAnaMetalDriverDir "/Library/Anathema/Vulkan-" ANA_METAL_MARK "/lib"
+// in the bundle: sandboxed programs may not read /Library/Anathema (the layer's runtime/drivers.h says the same place)
+#define kAnaMetalDriverDir "/System/Library/Extensions/" kAnaMetalPlugin ".bundle/Contents/Resources/Vulkan/lib"
 // Why Metal must go off, or null when both parts of the layer are there.
 static inline const char *anaMetalLayerMissing(bool bundle, bool drivers)
 {
