@@ -158,7 +158,8 @@ static void htc_up(int pipe, u8 eid, const void *p, u32 len)
 }
 static void htt_up(const void *p, u32 len) { htc_up(htt_in, ep_htt, p, len); }
 void card_htt(const void *p, u32 len) { htt_up(p, len); }
-const struct card_msg card_msg = { HTT_TLV_T2H_MSG_TYPE_RX_IND, HTT_TLV_T2H_MSG_TYPE_RX_FRAG_IND, HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND };
+const struct card_msg card_msg = { HTT_TLV_T2H_MSG_TYPE_RX_IND, HTT_TLV_T2H_MSG_TYPE_RX_FRAG_IND, HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND, HTT_TLV_T2H_MSG_TYPE_PKTLOG };
+void card_counts_sendings(void *ar) { set_bit(WMI_SERVICE_PEER_STATS, ((struct ath10k *)ar)->wmi.svc_map); }
 u32 card_odd(const void *ar) { return ((const struct ath10k *)ar)->htt.rx_odd; }
 u32 card_waiting(const void *ar) { return (u32)atomic_read(&((struct ath10k *)ar)->htt.num_mpdus_ready); }
 static void wmi_up(u32 id, u16 tag, const void *p, u32 len, u16 tag2, const void *p2, u32 len2)

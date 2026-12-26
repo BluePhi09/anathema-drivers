@@ -4197,24 +4197,36 @@ out:
 	rcu_read_unlock();
 }
 
-static void ath10k_fetch_10_2_tx_stats(struct ath10k *ar, u8 *data)
+static void ath10k_fetch_10_2_tx_stats(struct ath10k *ar, u8 *data, size_t len)	/* ANX: len, the bytes at DATA */
 {
 	struct ath10k_pktlog_hdr *hdr = (struct ath10k_pktlog_hdr *)data;
 	struct ath10k_per_peer_tx_stats *p_tx_stats = &ar->peer_tx_stats;
 	struct ath10k_10_2_peer_tx_stats *tx_stats;
 	struct ieee80211_sta *sta;
 	struct ath10k_peer *peer;
-	u16 log_type = __le16_to_cpu(hdr->log_type);
+	u16 log_type;
 	u32 peer_id = 0, i;
 
+	if (len < sizeof(*hdr))		/* ANX */
+		return;
+	log_type = __le16_to_cpu(hdr->log_type);
 	if (log_type != ATH_PKTLOG_TYPE_TX_STAT)
 		return;
+	/* ANX: the numbers must lie within the message, and there is room for four sendings: the card names how many there are */
+	if (len < sizeof(*hdr) + ATH10K_10_2_TX_STATS_OFFSET + sizeof(*tx_stats)) {
+		ath10k_htt_rx_odd(ar, "sending statistics shorter than they are", len);
+		return;
+	}
 
 	tx_stats = (struct ath10k_10_2_peer_tx_stats *)((hdr->payload) +
 		    ATH10K_10_2_TX_STATS_OFFSET);
 
 	if (!tx_stats->tx_ppdu_cnt)
 		return;
+	if (tx_stats->tx_ppdu_cnt > PEER_STATS_FOR_NO_OF_PPDUS) {	/* ANX */
+		ath10k_htt_rx_odd(ar, "statistics of more sendings than there is room for", tx_stats->tx_ppdu_cnt);
+		return;
+	}
 
 	peer_id = tx_stats->peer_id;
 
@@ -4455,7 +4467,9 @@ bool ath10k_htt_t2h_msg_handler(struct ath10k *ar, struct sk_buff *skb)
 
 		if (ath10k_peer_stats_enabled(ar))
 			ath10k_fetch_10_2_tx_stats(ar,
-						   resp->pktlog_msg.payload);
+						   resp->pktlog_msg.payload,
+						   skb->len > offsetof(struct htt_resp, pktlog_msg.payload) ?
+						   skb->len - offsetof(struct htt_resp, pktlog_msg.payload) : 0);
 		break;
 	}
 	case HTT_T2H_MSG_TYPE_RX_FLUSH: {

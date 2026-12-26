@@ -67,6 +67,8 @@ try 'a fragment without an address' odd $K/htt_rx.c '		if (htt->rx_ring.in_ord_r
 			ath10k_htt_rx_odd('
 try 'received frames without addresses' odd $K/htt_rx.c '		if (htt->rx_ring.in_ord_rx) {	/* ANX' '		if (false) {	/* ANX'
 try 'more sent frames than the report holds' odd $K/htt_rx.c 'if (msdu_count > room) {' 'if (false) {'
+try 'statistics of more sendings than there is room for' odd $K/htt_rx.c 'if (tx_stats->tx_ppdu_cnt > PEER_STATS_FOR_NO_OF_PPDUS) {' 'if (false) {'
+try 'statistics shorter than they are' odd $K/htt_rx.c 'if (len < sizeof(*hdr) + ATH10K_10_2_TX_STATS_OFFSET + sizeof(*tx_stats)) {' 'if (false) {'
 try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_bus(ar, false);
 		ath10k_ce_cancel_send_next(' '		ath10k_ce_cancel_send_next('
 # ("only ones is no crash of the firmware" can't be seen alone: the poll looks for a card that is gone first, and the dump is waited for before the queues go)

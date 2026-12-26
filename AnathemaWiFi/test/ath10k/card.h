@@ -17,7 +17,8 @@ struct card_rx {					/* one part (MSDU) of a received frame */
 	uint32_t says; bool stray, undone, llc, offload;
 };
 void card_htt(const void *p, uint32_t len);			/* any message of the data path */
-extern const struct card_msg { uint8_t rx_ind, frag_ind, tx_done; } card_msg;
+extern const struct card_msg { uint8_t rx_ind, frag_ind, tx_done, log; } card_msg;
+void card_counts_sendings(void *ar);				/* the firmware says it can report statistics of each peer */
 uint32_t card_odd(const void *ar), card_waiting(const void *ar);	/* what the driver AR has counted, and frames it believes to be there */
 int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room */
 struct card_switches {

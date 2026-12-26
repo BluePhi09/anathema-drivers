@@ -277,8 +277,9 @@ static void test_key_number(void)
 			if (ieee80211_hw_check(S.hw, RX_INCLUDES_FCS)) memset(skb_put(s, 4), 0, 4);
 			rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock();
 		}
+		u32 now = refused;
+		for (int i = 0; i < 50000 && now == refused; i++) { usleep(100); now = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped; }
 		OK(quiet(0)); OK(SAME());
-		u32 now = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped;
 		if (now == refused) printf("  key number %u, way %d: not refused where it should be\n", k, way);
 		OK(now > refused);
 	}
@@ -294,7 +295,7 @@ static void test_odd(void)
 	NEXT();
 	for (u32 i = 0; i < ARRAY_SIZE(lengths); i++) {
 		odd = card_odd(S.hw->priv); rx_got = 0; r = one(body, 1300); r.says = lengths[i] + 1; OK(give(&r, 1) == 0); OK(quiet(0));
-		OK(card_odd(S.hw->priv) == odd + (lengths[i] != 0)); NEXT();
+		NEXT(); OK(card_odd(S.hw->priv) == odd + (lengths[i] != 0));	/* after the next frame: reports are taken in order */
 	}
 	rx_got = 0; r = one(body, 100); r.raw = true; r.says = 27 + 1; OK(give(&r, 1) == 0); OK(quiet(0)); NEXT();
 	r = one(body, 100); hdr[24] |= 0x80;				/* the middle one of three, and the frame that follows in the same message */
@@ -331,6 +332,13 @@ static void test_odd(void)
 	memset(e, 0xff, sizeof e); e[0] = card_msg.tx_done; e[1] = 0; e[2] = 255; e[3] = 0xff; rtw_os_lock(); card_htt(e, 8); rtw_os_unlock();
 	for (int i = 0; i < 5000 && card_odd(S.hw->priv) == odd; i++) usleep(100);
 	OK(card_odd(S.hw->priv) == odd + 1); NEXT();
+	/* statistics of what was sent: of more sendings than there is room for, and shorter than they are; then right ones, and a log of another kind */
+	static u8 l[4 + 12 + 136 + 50]; card_counts_sendings(S.hw->priv);
+	for (int i = 0; i < 4; i++) {
+		memset(l, 0, sizeof l); l[0] = card_msg.log; l[4 + 4] = i == 3 ? 1 : 2; l[4 + 12 + 136 + 48] = i ? 4 : 255; host_quiet = i < 2;
+		odd = card_odd(S.hw->priv); rtw_os_lock(); card_htt(l, i == 1 || i == 3 ? 40 : sizeof l); rtw_os_unlock(); NEXT(); host_quiet = 0;
+		OK(card_odd(S.hw->priv) == odd + (i < 2));
+	}
 	seconds(12, true); OK(!died); NEXT();
 	printf("  %u reports that could not be right, refused %u\n", card_odd(S.hw->priv), ath10k_mac_counts()->refused);
 }
