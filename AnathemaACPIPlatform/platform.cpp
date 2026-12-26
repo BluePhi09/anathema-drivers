@@ -1,6 +1,7 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
 #include "irq.h"
+#include "vectors.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -173,7 +174,9 @@ extern "C" void anathema_sse_start(void);        // ssealign/trap.c
 
 bool AnathemaPlatform::start(IOService *provider) {
     ioapicName = OSSymbol::withCString("io-apic");
-    nextMessagedVector = 0x70;
+    vectorsLock = IOLockAlloc();
+    vectorsBeyond = kAnVectors;
+    if (!vectorsLock) return false;
     if (!initACPI()) return false;
     publishTables();
     if (!super::start(provider)) return false;      // calls configure()
@@ -401,12 +404,20 @@ IOReturn AnathemaPlatform::registerInterruptController(OSSymbol *name, IOInterru
     OSNumber *base = OSDynamicCast(OSNumber, ic->getProperty("Base Vector Number"));
     OSNumber *count = OSDynamicCast(OSNumber, ic->getProperty("Vector Count"));
     UInt32 first = base ? base->unsigned32BitValue() : 0, n = count ? count->unsigned32BitValue() : 0;
-    if (n && !first) {
-        first = nextMessagedVector;
-        nextMessagedVector += n;
-        ic->setProperty("Base Vector Number", first, 32);
+    UInt32 asked = first;
+    IOLockLock(vectorsLock);
+    AnVectorVerdict verdict = anClaimVectors(dispatch, (uint32_t)kAnVectors, &vectorsBeyond, ic, &first, n);
+    IOLockUnlock(vectorsLock);
+    if (verdict == kAnVectorsRefused) {
+        IOLog("AnathemaACPI: interrupt controller %s refused: it wants numbers 0x%x to 0x%x, and others have some of them\n",
+              name->getCStringNoCopy(), (unsigned)asked, (unsigned)(asked + n - 1));
+        return kIOReturnNoResources;
     }
-    for (UInt32 v = first; first && v < first + n && v < kAnVectors; v++) dispatch[v] = ic;
+    if (verdict != kAnVectorsGiven)
+        IOLog("AnathemaACPI: interrupt controller %s has numbers 0x%x to 0x%x, %s\n", name->getCStringNoCopy(),
+              (unsigned)first, (unsigned)(first + n - 1), verdict == kAnVectorsMoved ?
+              "after the processors' own, which are taken" : "which were given out before (no processor has them)");
+    if (first != asked) ic->setProperty("Base Vector Number", first, 32);     // it reads its numbers there
     return super::registerInterruptController(name, ic);
 }
 
