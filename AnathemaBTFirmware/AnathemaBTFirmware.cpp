@@ -293,6 +293,8 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
 	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek)
 		return nullptr;
+	if (getProperty("AnathemaLookInside") && vendor != kVendorMediaTek)
+		return nullptr;         /* this personality is offered every device with several functions, webcams too */
 	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d)) {
 		LOG("%04x:%04x is not a Bluetooth controller first of all, left alone", vendor, OSSwapLittleToHostInt16(dd->idProduct));
 		return nullptr;

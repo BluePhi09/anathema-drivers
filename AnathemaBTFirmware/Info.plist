@@ -303,8 +303,6 @@
 			<integer>1</integer>
 			<key>bDeviceSubClass</key>
 			<integer>2</integer>
-			<key>idVendor</key>
-			<integer>3725</integer>
 		</dict>
 		<key>Realtek 0489:e085</key>
 		<dict>

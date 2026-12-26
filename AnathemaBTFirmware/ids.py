@@ -27,7 +27,8 @@ def plist():
     for i, chip in MEDIATEK.items():
         p[f'MediaTek {i}'] = row(idVendor=int(i[:4], 16), idProduct=int(i[5:], 16), AnathemaMediaTek=True)
     p['Realtek and MediaTek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaOwnIdsOnly=True)
-    p['MediaTek, class told by the interfaces'] = row(idVendor=0x0e8d, bDeviceClass=0xef, bDeviceSubClass=2, bDeviceProtocol=1, AnathemaLookInside=True)
+    # a row with idVendor and a class is never matched (26C62), so probe() looks at the vendor
+    p['MediaTek, class told by the interfaces'] = row(bDeviceClass=0xef, bDeviceSubClass=2, bDeviceProtocol=1, AnathemaLookInside=True)
     lib = {'com.apple.iokit.IOUSBHostFamily': '1.0.1'}
     lib.update({'com.apple.kpi.' + k: '9.0' for k in ('bsd', 'iokit', 'libkern', 'mach', 'unsupported')})
     return {'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'AnathemaBTFirmware', 'CFBundleIdentifier': ID, 'CFBundleInfoDictionaryVersion': '6.0',
