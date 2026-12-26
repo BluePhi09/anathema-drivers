@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // idisp on the real chip from a Linux program, without macOS.
-//   c++ -std=gnu++17 -O2 -I.. idisp_vfio.cpp ../idisp.cpp ../idisp_edid.cpp -o idisp_vfio
+//   c++ -std=gnu++17 -O2 -I.. idisp_vfio.cpp ../idisp.cpp ../idisp_edid.cpp ../idisp_gen9.cpp -o idisp_vfio
 //   idisp_vfio read 0000:00:02.0              any driver may stay loaded: only reads registers (a write ends the program),
 //                                             and compares what idisp would program for the running mode with what is there
 //   idisp_vfio set 0000:00:02.0 [crc=FILE] [show=SECONDS] [WxH@HZ]...
@@ -14,6 +14,14 @@
 //   idisp_vfio frozen 0000:00:02.0            the watchdog: a mode whose frame counter seems to stand still (reads of it are
 //                                             faked, the clock runs: a pipe without a clock can hang the whole machine),
 //                                             with and without a mode to go back to
+//   idisp_vfio arm 0000:00:02.0               Gen9: would idisp turn this output off? Prints every register it looked at; only reads
+//   idisp_vfio off 0000:00:02.0 [SECONDS] [TIMES]  Gen9: the firmware's picture off for so long and on again, then every register
+//                                             against what it was. NO driver may be bound, also not vfio-pci (it resets the chip,
+//                                             and Gen9 can't start from nothing yet): start Linux with module_blacklist=i915
+//   idisp_vfio arm 0000:00:02.0               Gen9: would idisp turn this output off? Prints every register it looked at; only reads
+//   idisp_vfio off 0000:00:02.0 [SECONDS] [TIMES]  Gen9: the firmware's picture off for so long and on again, then every register
+//                                             against what it was. NO driver may be bound, not even vfio-pci (it resets the chip,
+//                                             and Gen9 can't start from nothing yet): start Linux with module_blacklist=i915
 //   trace as the first word                   every register access is printed BEFORE it is done, and waits for a byte on
 //                                             standard input: whoever reads the output has the last access on record when the
 //                                             machine hangs. "@W reg value", "@R reg" and "=value" after it, "@S step"
@@ -28,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <map>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -42,6 +51,8 @@ static IDisp d;
 [[noreturn]] static void die(const char *what) { fprintf(stderr, "%s: %s\n", what, strerror(errno)); exit(1); }
 static bool trace, frozen;
 static uint32_t frozenAt;
+static std::map<uint32_t, uint32_t> seen;     // gen9Mode: every register read while listing
+static bool listing;
 
 // says what comes next and waits until that is recorded. Nobody there any more: no access either
 static void before(const char *fmt, ...)
@@ -61,6 +72,7 @@ static uint32_t ioRd(void *, uint32_t r)
 	before("@R %06x\n", r);
 	uint32_t v = *(volatile uint32_t *)(mmio + r);
 	if (trace) printf("=%08x\n", v);
+	if (listing) seen[r] = v;
 	if (frozen && r == 0x70040) return frozenAt;
 	return v;
 }
@@ -111,6 +123,52 @@ static int readMode(const std::string &sys)
 
 static volatile sig_atomic_t stop;
 static void onSignal(int) { stop = 1; }
+
+// ---- Gen9 off and on. What idGen9Arm looks at is the list of what must be back in the end
+static int gen9Mode(const std::string &sys, bool off, int seconds, int times)
+{
+	readOnly = !off;
+	if (off && access((sys + "/driver").c_str(), F_OK) == 0) { puts("a driver holds the graphics: nothing done"); return 2; }
+	int fd = open((sys + "/resource0").c_str(), (off ? O_RDWR : O_RDONLY) | O_SYNC);
+	if (fd < 0) die("resource0");
+	mmio = (volatile uint8_t *)mmap(nullptr, 0x200000, off ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
+	if (mmio == MAP_FAILED) die("mmap");
+	d.io = IDIO{nullptr, ioRd, ioWr, ioDelay, ioLog};
+	d.gen = kIDGen9;
+	if (!idProbe(&d)) { puts("no pipe is running"); return 1; }
+	uint32_t hz = 0;
+	bool run = idRunning(&d, &hz);
+	printf("pipe %c, port %c, link %d: %ux%u, %u mHz, running %d\n", 'A' + d.pipe, 'A' + d.ddi, d.link, d.fwMode.hActive, d.fwMode.vActive, hz, run);
+	listing = true;
+	bool armed = idGen9Arm(&d);
+	listing = false;
+	for (auto &e : seen) printf("reg %05x %08x\n", e.first, e.second);
+	printf("armed %d\n", armed);
+	if (!armed || !off) return !armed;
+	int bad = 0;
+	for (int i = 0; i < times && !stop; i++) {
+		before("@S off %d\n", i + 1);
+		if (!idSetPower(&d, false)) { puts("NOT OFF"); return 1; }
+		printf("OFF %d\n", i + 1);
+		for (int s = 0; s < seconds && !stop; s++) sleep(1);
+		before("@S on %d\n", i + 1);
+		bool on = false;
+		for (int t = 0; t < 6 && !(on = idSetPower(&d, true)); t++) sleep(2);
+		if (!on) { puts("STAYS DARK"); return 1; }
+		run = idRunning(&d, &hz);
+		int differ = 0;
+		for (auto &e : seen) {
+			uint32_t v = ioRd(nullptr, e.first);
+			if (v == e.second) continue;
+			differ++;
+			printf("differs: %05x was %08x, is %08x\n", e.first, e.second, v);
+		}
+		printf("ON %d: running %d, %u mHz, %d of %zu registers differ\n", i + 1, run, hz, differ, seen.size());
+		bad += !run || differ;
+		sleep(2);
+	}
+	return bad != 0;
+}
 
 static void openDevice(const std::string &sys, const char *bdf, int *contOut)
 {
@@ -403,7 +461,13 @@ int main(int c, char **v)
 	if (c > 1 && !strcmp(v[1], "trace")) { trace = true; c--; v++; }
 	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), ice = c > 2 && !strcmp(v[1], "frozen"),
 	     cur = c > 4 && !strcmp(v[1], "cursor");
-	if (!read && !set && !ice && !cur) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n"); return 2; }
+	if (c > 2 && (!strcmp(v[1], "arm") || !strcmp(v[1], "off"))) {
+		setvbuf(stdout, nullptr, _IOLBF, 0);
+		for (int s : {SIGINT, SIGTERM, SIGHUP}) signal(s, onSignal);      // the picture comes back first
+		int sec = c > 3 ? atoi(v[3]) : 3, times = c > 4 ? atoi(v[4]) : 1;
+		return gen9Mode(std::string("/sys/bus/pci/devices/") + v[2], v[1][0] == 'o', sec, times);
+	}
+	if (!read && !set && !ice && !cur) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n       idisp_vfio [trace] arm|off BDF [SECONDS] [TIMES]\n"); return 2; }
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	std::string sys = std::string("/sys/bus/pci/devices/") + v[2];
 	if (read) return readMode(sys);
