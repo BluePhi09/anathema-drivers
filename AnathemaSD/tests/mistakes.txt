@@ -98,3 +98,4 @@ sdcard.cpp	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;
 sdcard.h	fTries < 3 ? fPauses[fTries++] : 0	fPauses[0]
 sdcard.h	return fWait && !--fWait;	return !fWait || !--fWait;
 sdcard.h	void init() { fTries = fWait = 0; }	void init() { fWait = 0; }
+sdhc.cpp	turns++ < 20	true

@@ -240,10 +240,11 @@ void SDHCHost::intr()
 int SDHCHost::waitState(uint32_t mask, uint32_t ms)
 {
 	uint64_t end = sdNow() + ms * 1000ULL;
+	int turns = 0;
 	while (sdRead(fOS, SDHC_PRESENT_STATE, 4) & mask) {
 		if (!present()) return SD_ENXIO;
 		if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;
-		sdDelay(10);
+		if (turns++ < 20) sdDelay(10); else sdSleep(1);         /* a busy that stays up must not take the whole CPU */
 	}
 	return SD_OK;
 }

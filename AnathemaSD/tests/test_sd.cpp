@@ -37,7 +37,8 @@ static uint64_t now = 1;
 static int said;
 static const uint32_t DATAPA = 0x10000000, DESCPA = 0x20000000;
 uint64_t sdNow() { return now; }
-void sdDelay(uint32_t us) { now += us; }
+static uint64_t spun;                                   // microseconds of processor taken by waiting
+void sdDelay(uint32_t us) { now += us; spun += us; }
 void sdSleep(uint32_t ms) { now += ms * 1000; }
 void sdWaitIrq(struct sd_os *o, uint32_t ms) {
 	o->waits++;
@@ -207,6 +208,7 @@ int main() {
 	T("soldered in is left alone") { B->o.caps |= 1 << 30; NEED(B->up() == SD_ENXIO); NEED(B->o.cmds == 0); }
 	for (int k = 0; k < 2; k++) { T("size and answer disagree about blocks or bytes") { B->o.sdhc = k; B->o.csdLies = true; NEED(B->up() == SD_EIO); NEED(B->c.blocks() == 0 && B->o.writes == 0); } }
 	T("a status bit that stays up doesn't take the processor") { NEED(B->up() == 0); B->o.statusStays = true; B->o.hang = 1; uint32_t w = B->o.waits; uint64_t t = now; (void)B->c.transfer(false, 0, 8); NEED(B->o.waits - w < 20000 && now - t < 30000000); }
+	T("a busy that stays up doesn't take the processor") { NEED(B->up() == 0); B->o.taken = true; uint64_t t = now, s = spun; NEED(B->c.transfer(false, 0, 8)); NEED(now - t > 900000 && spun - s < (now - t) / 20); }
 	T("sleep doesn't wait for a controller that stays busy") { NEED(B->up() == 0); B->o.taken = true; uint64_t t = now; hurry = now + 100000; NEED(B->c.transfer(false, 0, 8)); hurry = 0; NEED(now - t < 400000); }
 	T("locked card") { B->o.locked = true; NEED(B->up() == SD_EINVAL); }
 	T("switch says read only") { B->o.writable = false; NEED(B->up() == 0); NEED(B->c.readOnly()); NEED(B->c.transfer(false, 5, 9) == 0); NEED(B->c.transfer(true, 5, 9) == SD_EROFS); NEED(B->o.writes == 0); }
