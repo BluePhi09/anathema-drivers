@@ -27,10 +27,23 @@ typedef struct fake_mbuf *mbuf_t;
 size_t mbuf_pkthdr_len(mbuf_t m);
 int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *out);
 int mbuf_copyback(mbuf_t m, size_t off, size_t len, const void *in, int how);
+int mbuf_allocpacket(int how, size_t len, unsigned *chunks, mbuf_t *m);   /* a chain of 4 KB pieces */
+mbuf_t mbuf_next(mbuf_t m);
+void *mbuf_data(mbuf_t m);
+size_t mbuf_maxlen(mbuf_t m);
+void mbuf_setlen(mbuf_t m, size_t n);
+void mbuf_pkthdr_setlen(mbuf_t m, size_t n);
+typedef uint32_t mbuf_tso_request_flags_t;
+int mbuf_get_tso_requested(mbuf_t m, mbuf_tso_request_flags_t *request, u_int32_t *mss);
+uint32_t fakeDemand(mbuf_t m); void fakeResult(mbuf_t m, uint32_t good);
+int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 #ifdef __cplusplus
 }
 #endif
 #define MBUF_DONTWAIT 1
+#define MBUF_TSO_IPV4 0x100000
+#define MBUF_TSO_IPV6 0x200000
+enum { kIONetworkFeatureMultiPages = 8, kIONetworkFeatureTSOIPv4 = 0x10, kIONetworkFeatureTSOIPv6 = 0x20 };
 
 typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef int32_t SInt32;
 typedef int IOReturn; typedef UInt32 IOOptionBits; typedef uint64_t IOByteCount; typedef uint64_t IOPhysicalAddress;
@@ -266,7 +279,7 @@ struct IOEthernetController : IOService {
 	bool attachInterface(IONetworkInterface **i, bool = true); void detachInterface(IONetworkInterface *, bool = true) {}
 	bool publishMediumDictionary(const OSDictionary *) { return true; } bool setLinkStatus(UInt32 s, const IONetworkMedium * = NULL, uint64_t sp = 0, OSObject * = NULL) { link = s; speed = sp; return true; }
 	bool setSelectedMedium(const IONetworkMedium *) { return true; } bool setCurrentMedium(const IONetworkMedium *) { return true; } const IONetworkMedium *getCurrentMedium() { return NULL; } const IONetworkMedium *getSelectedMedium() { return NULL; }
-	void getPacketBufferConstraints(void *) {} void getChecksumDemand(const mbuf_t, UInt32, UInt32 *d, void * = NULL) { *d = 0; } bool setChecksumResult(mbuf_t, UInt32, UInt32, UInt32, UInt32 = 0, UInt32 = 0) { return true; }
+	void getPacketBufferConstraints(void *) {} void getChecksumDemand(const mbuf_t m, UInt32, UInt32 *d, void * = NULL) { *d = fakeDemand(m); } bool setChecksumResult(mbuf_t m, UInt32, UInt32, UInt32 good, UInt32 = 0, UInt32 = 0) { fakeResult(m, good); return true; }
 };
 IOEthernetController *fakeDriver();
 #endif
