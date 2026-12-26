@@ -98,6 +98,7 @@ void	qwx_glue_tx_done(void *os);				/* the TX ring has room */
 void	qwx_glue_beacon_miss(void *os);
 void	qwx_glue_reg_changed(void *os);				/* qwx_card_reg_update() has something to do */
 void	qwx_glue_fw_crash(void *os);
+void	qwx_glue_bus_master(void *os);				/* the card is reset: it may use the bus from here on */
 
 #ifdef __cplusplus
 }

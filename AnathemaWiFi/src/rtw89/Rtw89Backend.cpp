@@ -35,6 +35,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/pci_quiet.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -143,6 +144,7 @@ private:
 	IONotifier *sleepWake = nullptr;
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
+	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -662,6 +664,10 @@ int Rtw89Backend::powerOn()
 {
 	if (up)
 		return kWiFiOK;
+	if (asleep) {                           /* the front end tries again after an error: not now */
+		slept = true;
+		return kWiFiErrIO;
+	}
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -675,6 +681,7 @@ int Rtw89Backend::powerOn()
 			rtw_sta_poll();                 /* the radio switch may have moved since */
 		if (rtw_sta_radio_off()) {
 			LOG("the radio is switched off");
+			anaPCIQuiet(pci);
 			awaitRadio = true;
 			return kWiFiErrRadioOff;
 		}
@@ -1241,14 +1248,18 @@ void Rtw89Backend::fatal()
 IOReturn Rtw89Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
 {
 	Rtw89Backend *b = (Rtw89Backend *)self;
-	if (what == kIOMessageSystemWillSleep) {
+	if (what == kIOMessageSystemWillSleep || what == kIOMessageSystemWillPowerOff || what == kIOMessageSystemWillRestart) {
 		b->slept = b->up || b->awaitRadio;
+		b->asleep = true;
+		__sync_synchronize();
 		b->powerOff();
 		rtw_xnu_run(false);
 		b->unprobe();
-	} else if (what == kIOMessageSystemHasPoweredOn && b->slept) {
+	} else if (what == kIOMessageSystemHasPoweredOn) {
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
 		b->slept = false;
-		b->post(EV_WOKE);
 	} else {
 		return kIOReturnUnsupported;
 	}
@@ -1270,6 +1281,7 @@ void Rtw89Backend::radioMoved()
 			bzero(inUse, sizeof inUse);
 		}
 		rtw_sta_stop();
+		anaPCIQuiet(pci);
 		scanning = keysSet = false;
 		awaitRadio = true;
 		if (linkState != kLinkDown)

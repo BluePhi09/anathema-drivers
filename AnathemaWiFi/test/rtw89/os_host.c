@@ -6,6 +6,7 @@
  */
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,6 +150,8 @@ int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 }
 volatile int host_kicked;
 void rtw_os_kick(void) { host_kicked = 1; }
+int host_master; void (*host_on_master)(int on);
+void rtw_os_bus_master(void *os, bool on) { (void)os; host_master = on; if (host_on_master) host_on_master(on); }
 
 static void *worker(void *a)
 {

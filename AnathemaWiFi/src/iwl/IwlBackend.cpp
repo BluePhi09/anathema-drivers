@@ -53,6 +53,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/pci_quiet.h"
 #include "../mlme/tx_meter.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -805,7 +806,7 @@ bool IwlBackend::attach()
 	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x4000) {
@@ -867,6 +868,9 @@ bool IwlBackend::attach()
 	target = OSTypeAlloc(AnxIwlTarget);
 	if (!target || !target->initTarget(this))
 		return false;
+	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
+	stopMaster();
+	swReset();
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
@@ -878,6 +882,7 @@ bool IwlBackend::attach()
 	} else {
 		LOG("no MSI-X interrupt: polling only");
 	}
+	anaPCIQuiet(pci);
 	/* a backstop for lost interrupts, and the only RX path when there is no interrupt */
 	poller = IOTimerEventSource::timerEventSource(target,
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxIwlTarget *)o)->be->pollTick(t); });
@@ -938,6 +943,7 @@ IwlBackend::~IwlBackend()
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
@@ -1020,9 +1026,11 @@ bool IwlBackend::transInit()
 
 /* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
  * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
- * ever left over on the real card so far (it would be logged) */
+ * ever left over on the real card so far (it would be logged). Only after a reset, so this is also where the card may
+ * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
+	anaPCIMaster(pci, true);
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
@@ -1116,6 +1124,7 @@ void IwlBackend::transStop()
 	stopMaster();
 	swReset();
 	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	anaPCIQuiet(pci);
 	alive = false;
 	IOSimpleLockLock(txLock);
 	dataQueue = -1;
@@ -2150,7 +2159,6 @@ int IwlBackend::powerOn()
 		slept = true;
 		return kWiFiErrIO;
 	}
-	pci->setBusMasterEnable(true);
 	irqSwitch(true);
 	poller->setTimeoutMS(5);
 	IOLockLock(evLock);
@@ -2185,6 +2193,7 @@ void IwlBackend::powerOff()
 		if (regs)
 			wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
 		irqSwitch(false);
+		anaPCIQuiet(pci);
 	}
 	if (!up)
 		return;

@@ -15,7 +15,8 @@ struct FakeClient : WiFiBackendClient {
 	void wifiScanDone(int) override {}
 	void wifiLinkChanged(uint32_t, int) override {}
 	void wifiRxPacket(const uint8_t *, size_t) override {}
-	void wifiFatalError(int) override {}
+	void (*fatal)(int) = nullptr;
+	void wifiFatalError(int e) override { if (fatal) fatal(e); }
 	void wifiTxSpace() override {}
 };
 static int bad;
@@ -85,15 +86,16 @@ void qwx_card_down(struct qwx_softc *) { }
 uint32_t qwx_card_fwver(struct qwx_softc *) { return {}; }
 int qwx_card_has_5ghz(struct qwx_softc *) { return {}; }
 int qwx_card_intr(struct qwx_softc *) { return {}; }
-const uint8_t *qwx_card_mac(struct qwx_softc *) { return {}; }
-const char *qwx_card_name(struct qwx_softc *) { return {}; }
+const uint8_t *qwx_card_mac(struct qwx_softc *) { static uint8_t m[6]; return m; }
+const char *qwx_card_name(struct qwx_softc *) { return ""; }
 int qwx_card_rssi(struct qwx_softc *) { return {}; }
 void qwx_card_scan_abort(struct qwx_softc *) { }
 void qwx_card_set_country(struct qwx_softc *, const char cc[2]) { }
 void qwx_card_timeouts(struct qwx_softc *, uint64_t now_ms) { }
 uint64_t qwx_card_tx_errors(struct qwx_softc *) { return {}; }
 int qwx_card_tx_rate(struct qwx_softc *) { return {}; }
-int qwx_card_up(struct qwx_softc *, const uint8_t *mac) { return {}; }
+int (*cardUp)();	/* test_master.cpp */
+int qwx_card_up(struct qwx_softc *, const uint8_t *mac) { return cardUp ? cardUp() : 0; }
 uint8_t *qwx_frame_data(struct mbuf *, int *len) { return {}; }
 void qwx_frame_free(struct mbuf *) { }
 const uint8_t *qwx_frame_iv(struct mbuf *) { return {}; }
