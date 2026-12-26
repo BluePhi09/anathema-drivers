@@ -245,6 +245,7 @@ int SDHCHost::waitState(uint32_t mask, uint32_t ms)
 int SDHCHost::waitIntr(uint32_t want, uint32_t ms)
 {
 	uint64_t t0 = sdNow(), end = t0 + ms * 1000ULL;
+	int turns = 0;
 	for (;;) {
 		uint64_t now = sdNow();                                 /* before the look: a slow thread still sees a late answer */
 		intr();
@@ -258,6 +259,7 @@ int SDHCHost::waitIntr(uint32_t want, uint32_t ms)
 		if (now - t0 < 20) { sdDelay(2); continue; }            /* most commands are answered by then */
 		sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, SIGNALS);
 		sdWaitIrq(fOS, 10);
+		if (++turns > 64) sdSleep(1);                           /* a state that stays up must not take the whole CPU */
 	}
 }
 

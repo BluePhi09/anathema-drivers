@@ -406,6 +406,7 @@ bool RTSXHost::finished(uint8_t want, bool data)
 int RTSXHost::wait(uint8_t want, bool data, uint32_t ms)
 {
 	uint64_t t0 = sdNow(), end = t0 + ms * 1000ULL;
+	int turns = 0;
 	for (;;) {
 		uint64_t now = sdNow();                                 /* before the look: a slow thread still sees a late answer */
 		intr();
@@ -424,6 +425,7 @@ int RTSXHost::wait(uint8_t want, bool data, uint32_t ms)
 		sdWrite(fOS, RTSX_BIER, 4, BIPR_WANT);
 		/* Whether the chip announces what came before it was asked to, nobody has written down. */
 		if (!(sdRead(fOS, RTSX_BIPR, 4) & BIPR_WANT)) sdWaitIrq(fOS, 10);
+		if (++turns > 64) sdSleep(1);                           /* a state that stays up must not take the whole CPU */
 	}
 }
 
