@@ -174,6 +174,12 @@ static void noMemoryForStamps()
 	assert(!anaStampsReady(true, nullptr) && !anaStampsReady(false, &page));
 }
 
+static void sixtyHz()
+{
+	assert(anaSixtyHzClass("IONDRVFramebuffer"));
+	for (const char *other : {"AnathemaFB", "NVCleanFB", "IONDRVFramebufferX", "IONDRV", ""}) assert(!anaSixtyHzClass(other));
+}
+
 int main()
 {
 	unloadRefused();
@@ -184,5 +190,6 @@ int main()
 	pipeEnds();
 	acceleratorsComeAndGo();
 	noMemoryForStamps();
+	sixtyHz();
 	puts("AnathemaAccel faults: ok");
 }

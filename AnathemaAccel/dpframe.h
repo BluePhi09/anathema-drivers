@@ -88,3 +88,12 @@ template <class T, unsigned N> static inline bool anaListHas(T *const (&list)[N]
 
 // The event machine may start only with its stamps' memory: without it the family would wait on stamps nobody can write.
 static inline bool anaStampsReady(bool familyOk, const void *page) { return familyOk && page; }
+
+// The 60 Hz answer's copied table is IONDRVFramebuffer's own. Another class has a table of another length and other functions
+// in it, and there is one copy for all: it is never read for, or put on, an object of another class.
+static inline bool anaSixtyHzClass(const char *name)
+{
+	const char *want = "IONDRVFramebuffer";
+	while (*want && *name == *want) name++, want++;
+	return *name == *want;
+}

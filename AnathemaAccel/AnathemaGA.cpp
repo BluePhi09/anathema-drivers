@@ -1701,7 +1701,7 @@ static IOReturn fb_getInformationForDisplayMode(void *fb, IODisplayModeID mode, 
 }
 static void fb_install60Hz(IOFramebuffer *fb)
 {
-	if (!fb || gFbVT[0])
+	if (!fb || !anaSixtyHzClass(fb->getMetaClass()->getClassName()) || *(void ***)fb == &gFbVT[2])
 		return;
 	void **orig = *(void ***)fb;
 	int slot = -1;
