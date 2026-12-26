@@ -339,6 +339,7 @@ class AnathemaBattery : public AnathemaPolled {
     AppleSmartBattery *source;
     BatteryInfo info;
     bool haveInfo, newInfo, logged;
+    int lastFlow;                       // charging, discharging or neither, and on the adapter, at the last poll
 
     static bool isAdapter(IOACPIPlatformDevice *d) { return d->validateObject("_PSR") == kIOReturnSuccess; }
 
@@ -377,6 +378,11 @@ class AnathemaBattery : public AnathemaPolled {
         size_t c = numbers(device, "_BST", n, 4);
         if (!battery_state(n, c, &info, (int)online, &s)) return;
         if (!knowAC) online = !s.discharging;
+        // The firmware measures a new full charge when the battery stops charging, and says so with an event (0x81) that
+        // may never arrive: look again after every change.
+        int flow = 1 + s.charging + 2 * s.discharging + 4 * (online != 0);
+        if (lastFlow && flow != lastFlow) newInfo = true;
+        lastFlow = flow;
         if (!source) {
             source = OSTypeAlloc(AppleSmartBattery);
             if (!source || !source->init() || !source->attach(this)) { OSSafeReleaseNULL(source); return; }
