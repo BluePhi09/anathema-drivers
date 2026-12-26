@@ -226,8 +226,22 @@ static void checkRest() {
     assert(!input_read(&r, nullptr, report, 4, kInputClock, 8000) && r.dropped == 1);
 }
 
+// a pad with room for 32 reports, read by the clock alone for a minute: every tick comes late by so much
+static unsigned lostByClock(unsigned every_ms, unsigned late_ms) {
+    unsigned waiting = 0, lost = 0, look = 0;
+    for (unsigned ms = 0; ms < 60000; ms++) {
+        if (ms % every_ms == 0) { if (waiting == 32) lost++; else waiting++; }
+        if (ms < look) continue;
+        const bool data = waiting;
+        waiting -= data;
+        look = ms + poll_ms(data) + late_ms;
+    }
+    return lost;
+}
+
 int main() {
     checkWake();
+    assert(!lostByClock(7, 0) && !lostByClock(10, 3) && !lostByClock(7, 4));
     checkRest();
     checkPause();
     Fake f;

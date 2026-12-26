@@ -30,7 +30,7 @@
 #include "apple_trackpad.h"
 #include "../shared/input_watch.h"
 
-enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
+enum { kMaxDevices = 4, kMaxInput = 1024 };
 
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
@@ -175,6 +175,7 @@ public:
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
     bool polled;
+    bool brought;                           // the last read did
     bool paused;                    // its interrupt is off until it answers again
     BusPause pause;
     InputWatch watch;
@@ -271,7 +272,8 @@ public:
         clock_get_uptime(&lastRead);
         if (!n) empty++; else if (n < 0) bad++;
         int what = input_read(&repeat, polled || paused ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
-        if (what & kInputPass) {
+        brought = what & kInputPass;
+        if (brought) {
             reports++;
             if (trackpad && buffer[2] == trackpad->mt.pad.report)
                 trackpad->feed(buffer + 2, (size_t)n);
@@ -288,7 +290,10 @@ public:
     }
     /* until the next read by the clock */
     uint32_t next() const {
-        if (polled || paused) return pause.ms > kPollMs ? pause.ms : (uint32_t)kPollMs;
+        if (polled || paused) {
+            const uint32_t ms = poll_ms(brought);
+            return pause.ms > ms ? pause.ms : ms;
+        }
         if (pause.run && !pause.ms) return kPollMs;
         uint32_t ms = watch_ms(&watch);
         // with a finger down a lost interrupt or a lost lift is felt at once: look more often

@@ -34,6 +34,12 @@ static inline bool watch_clock(InputWatch *w, bool data) { return data && ++w->l
 /* when to read by the clock next */
 static inline uint32_t watch_ms(const InputWatch *w) { return w->proven ? kWatchMs : kWatchNewMs; }
 
+/* A device read by the clock alone: when to look again, ms. One read a tick is too few for a pad that reports every 7 ms, and
+ * on a busy machine, where each tick comes late, for one that does every 10: what waits in the device grows until it drops
+ * some. So soon after a read that brought something new, until it has nothing. */
+enum { kPollMs = 8, kPollMoreMs = 2 };
+static inline uint32_t poll_ms(bool data) { return data ? kPollMoreMs : kPollMs; }
+
 /* What a HID-over-I2C device answers when it is read with nothing to report is left open by the specification. Most say
  * "length 0". Some give their last report again, for ever (FreeBSD's iichid(4), commit 8c86b9812403, met them). Absolute
  * coordinates don't mind; a pad in its mouse mode would move the pointer by its last step at every read, and prove an
