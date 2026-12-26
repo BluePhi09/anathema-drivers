@@ -41,6 +41,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -190,6 +192,9 @@ private:
     bool promisc, allMulti, asleep, linkUp, linkKnown;
     bool noTso, noLro, forwarding, lro;
     bool legacy, activeMask, needReset, saidOdd;
+    bool versions;       /* the device was told which versions we speak; it forgets that when it loses its power */
+    AnaCard card;        /* is it there, when to try again */
+    AnaPCIBack back;         /* its configuration space, for when it comes back without */
     const char *intrName;
 
     uint32_t rd1(uint32_t r) { return OSReadLittleInt32(bar1, r); }
@@ -279,12 +284,18 @@ void AnathemaVMX::freePool(BufPool &p) {
 /* the version check of vmxnet3_attach_pre: revision 1 and UPT version 1 are what this driver speaks */
 bool AnathemaVMX::pickVersion() {
     uint32_t version = rd1(VMXNET3_BAR1_VRRS);
-    if (version == 0xFFFFFFFF || !(version & 1)) { LOG("unsupported device versions 0x%x", version); return false; }
+    if (version == 0xFFFFFFFF || !(version & 1)) {
+        if (!card.pause) LOG("unsupported device versions 0x%x", version);
+        return false;
+    }
     wr1(VMXNET3_BAR1_VRRS, 1);
     version = rd1(VMXNET3_BAR1_UVRS);
-    if (!(version & 1)) { LOG("unsupported UPT versions 0x%x", version); return false; }
+    if (!(version & 1)) {
+        if (!card.pause) LOG("unsupported UPT versions 0x%x", version);
+        return false;
+    }
     wr1(VMXNET3_BAR1_UVRS, 1);
-    return true;
+    return versions = true;
 }
 
 /* vmxnet3_init_shared_data */
@@ -452,18 +463,26 @@ void AnathemaVMX::hwStop() {
     anaPCIQuiet(pci);
 }
 
-/* vmxnet3_init */
+/* vmxnet3_init. If the device does not take it (gone, no power, not awake yet) tick() tries again, less and less often. */
 bool AnathemaVMX::hwInit() {
-    hwStop();
     needReset = false;
+    if (!anaBegin(&card, 1000) || (!versions && !pickVersion())) {
+        running = versions = false;
+        updateLink();
+        if (anaFailed(&card)) LOG("the device does not answer, trying again now and then");
+        return false;
+    }
+    hwStop();
+    initShared();   /* the device can write there: what it broke would stay broken */
     initRings();
     setAddress();
     loadShared();
     anaPCIMaster(pci, true);   /* the device was reset and has our addresses */
     uint32_t err = readCmd(VMXNET3_CMD_ENABLE);
     if (err) {
-        LOG("the device refuses our settings (0x%x)", err);
+        if (anaFailed(&card)) LOG("the device refuses our settings (0x%x), trying again now and then", err);
         hwStop();
+        versions = false;
         updateLink();
         return false;
     }
@@ -489,10 +508,10 @@ void AnathemaVMX::events() {
         writeCmd(VMXNET3_CMD_GET_STATUS);
         (void)rd1(VMXNET3_BAR1_CMD);
         ringBarrier();
-        if (ts->stopped) LOG("transmit queue error 0x%x", ts->error);
-        if (rs->stopped) LOG("receive queue error 0x%x", rs->error);
-        LOG("queue error event 0x%x: the device is set up again", ev);
-        needReset = true;    /* by the timer, so once a second at most */
+        if (needReset) return;
+        needReset = true;    /* by the timer, so once a second at most, and less and less often if that brings nothing */
+        if (anaFailed(&card)) LOG("queue error event 0x%x, transmit 0x%x, receive 0x%x: the device is set up again", ev,
+            ts->stopped ? ts->error : 0, rs->stopped ? rs->error : 0);
     }
 }
 
@@ -626,13 +645,14 @@ UInt32 AnathemaVMX::outputPacket(mbuf_t m, void *) {
 
 /* vmxnet3_isc_txd_credits_update */
 void AnathemaVMX::txeof() {
-    for (;;) {
+    for (uint32_t n = 0; n < kNumTx; n++) {
         struct vmxnet3_txcompdesc *c = &txc[txcNext];
         ringBarrier();
         if (c->gen != txcGen) break;
         ringBarrier();
         uint32_t last = c->eop_idx;
-        if (last < kNumTx) txCons = (last + 1) % kNumTx;
+        /* only what is under way can be done: with another index buffers still being sent would be filled again */
+        if (last < kNumTx && (last + kNumTx - txCons) % kNumTx < (txProd + kNumTx - txCons) % kNumTx) txCons = (last + 1) % kNumTx;
         txDone++;
         if (++txcNext == kNumTx) { txcNext = 0; txcGen ^= 1; }
     }
@@ -713,7 +733,7 @@ bool AnathemaVMX::rxeof() {
             uint8_t ring = d.qid >= 1;
             uint32_t idx = d.rxd_idx, room = ring ? kBodyBuf : kHeadBuf;
             if (idx < kNumRx) rxUsed[ring] = (int)idx;
-            if (idx >= kNumRx || segs == kMaxRxSegs || d.len > room) {
+            if (idx >= kNumRx || segs == kMaxRxSegs || d.len > room || segBytes + d.len > kMaxTso) {
                 rxDropping = true;
             } else {
                 seg[segs].idx = (uint16_t)idx;
@@ -739,7 +759,10 @@ bool AnathemaVMX::rxeof() {
 
 /* vmxnet3_rxq_intr's and vmxnet3_event_intr's first lines */
 bool AnathemaVMX::filter(IOFilterInterruptEventSource *) {
-    if (legacy && !rd1(VMXNET3_BAR1_INTR)) return false;   /* a shared line, not ours */
+    if (legacy) {
+        uint32_t ours = rd1(VMXNET3_BAR1_INTR);
+        if (!ours || ours == 0xFFFFFFFF) return false;   /* a shared line, not ours; or the device is gone */
+    }
     if (activeMask) wr0(VMXNET3_BAR0_IMASK(0), 1);
     return true;
 }
@@ -769,6 +792,11 @@ bool AnathemaVMX::isForwarding() {
 void AnathemaVMX::tick(IOTimerEventSource *src) {
     if (!enabled) return;
     forwarding = isForwarding();
+    if (running && !anaAnswers(&card)) {
+        if (anaFailed(&card)) LOG("the device does not answer any more");
+        running = versions = false;
+        updateLink();
+    }
     if (running) {
         interrupt(NULL, 0);
         updateLink();
@@ -776,6 +804,7 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
             LOG("watchdog: nothing sent for %d s, head %u tail %u: the device is set up again", ANA_TX_TIMEOUT, txProd, txCons);
             if (stats) stats->outputErrors++;
             needReset = true;
+            versions = false;   /* perhaps it lost its power for a moment */
         }
         uint32_t lost = rxLost[0] + rxLost[1] + rxLost[2];
         if (lost && lost >= 2 * rxLostSaid) {   /* at 1, 2, 4... so that a bad cable doesn't fill the log */
@@ -788,7 +817,11 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
         }
         if (lro != wantLro()) { LOG("large receive %s", lro ? "off: frames are sent on" : "on again"); needReset = true; }
     }
-    if (needReset || !running) {
+    /* it was without power: its addresses are written back, and the next try is now */
+    if (!asleep && anaPCIBack(&back, pci, kIOPCIConfigBaseAddress1, running && !needReset)) card.next = 0;
+    if (running && !needReset) {
+        anaFine(&card);
+    } else if (anaAgain(&card)) {
         hwInit();
         if (queue && running) queue->service(IOBasicOutputQueue::kServiceAsync);
     }
@@ -860,6 +893,7 @@ bool AnathemaVMX::start(IOService *provider) {
     if (!map0 || !map1) { LOG("cannot map the registers"); goto fail; }
     bar0 = (volatile void *)map0->getVirtualAddress();
     bar1 = (volatile void *)map1->getVirtualAddress();
+    card.alive = (volatile uint32_t *)((volatile uint8_t *)bar1 + VMXNET3_BAR1_VRRS);   /* a bit per version it speaks */
     if (!pickVersion()) goto fail;
     writeCmd(VMXNET3_CMD_DISABLE);
     writeCmd(VMXNET3_CMD_RESET);
@@ -908,6 +942,7 @@ bool AnathemaVMX::start(IOService *provider) {
     setCurrentMedium(mediumAuto);
 
     queue = getOutputQueue();
+    if (!queue) { LOG("no output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -989,7 +1024,7 @@ IOReturn AnathemaVMX::disable(IONetworkInterface *) {
 
 /*
  * System sleep takes the device's settings. With power states registered the family calls disable() before that and enable()
- * after it, for an interface that is up, and enable() sets everything up again but the versions, which attach chose.
+ * after it, for an interface that is up, and enable() sets everything up again, the versions too.
  */
 IOReturn AnathemaVMX::registerWithPolicyMaker(IOService *policyMaker) {
     static IOPMPowerState states[2] = {
@@ -1000,9 +1035,10 @@ IOReturn AnathemaVMX::registerWithPolicyMaker(IOService *policyMaker) {
 }
 
 IOReturn AnathemaVMX::setPowerState(unsigned long state, IOService *) {
+    anaPCIBackForget(&back);
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        if (bar1) pickVersion();
+        versions = false;   /* enable() comes next and says them again, or tick() once the device answers */
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
