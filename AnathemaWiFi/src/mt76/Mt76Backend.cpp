@@ -2139,6 +2139,11 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;                      /* without its number a replay could not be told */
 			return;
 		}
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!multicast && keyId) {
+			stats.rxDropped++;
+			return;
+		}
 		struct anx_ccmp_replay *rc = multicast ? &rxGtk[keyId & 3] : &rxPtk;
 		IOSimpleLockLock(pnLock);
 		int fresh = anx_ccmp_replay_check(rc, qos ? tid : ANX_CCMP_CTR_NONQOS, pn);

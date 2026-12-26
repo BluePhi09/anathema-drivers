@@ -1271,7 +1271,8 @@ void QwxBackend::handleData(const uint8_t *f, uint32_t len, uint32_t flags, cons
 				stats.rxDropped++;
 				return;
 			}
-		} else if (iv && !anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv))) {
+		} else if (iv && (iv[3] >> 6 || !anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(iv)))) {
+			/* (under a group key, which everybody on the network has, or a replay; qwx_rxkey.h for the usual frames) */
 			stats.rxDropped++;
 			return;
 		}
