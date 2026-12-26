@@ -11,12 +11,17 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMapper.h>
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
+
+// anx_off=usb2: no memory at all, so Apple's driver gives up at its start and leaves the controller alone
+static bool off;
 
 // Whoever gets NULL lets that one transfer fail. One line in all for each reason: a machine short of memory gets here with every transfer.
 static IOBufferMemoryDescriptor *checked(IOBufferMemoryDescriptor *md, vm_size_t capacity, const char *who)
 {
 	static uint32_t saidNone, saidHigh;
+	if (off) { OSSafeReleaseNULL(md); return NULL; }
 	if (!md) {
 		if (!__atomic_exchange_n(&saidNone, 1, __ATOMIC_RELAXED))
 			IOLog("AnathemaUSB2: %s: no %llu bytes in a row below 4 GB\n", who, (uint64_t)capacity);
@@ -107,7 +112,7 @@ extern "C" IOBufferMemoryDescriptor *copyBuffer(IODMACommand *, IODirection dire
     __asm__("_AnathemaUSB2_createCopyBuffer");
 extern "C" IOBufferMemoryDescriptor *copyBuffer(IODMACommand *, IODirection direction, UInt64 length)
 {
-	if (!length || length > (32ULL << 20)) return NULL;
+	if (off || !length || length > (32ULL << 20)) return NULL;
 	IOLockLock(keptLock);
 	IOBufferMemoryDescriptor *md = takeKept(direction, length);
 	IOLockUnlock(keptLock);
@@ -232,6 +237,8 @@ extern "C" kern_return_t usb2_start(kmod_info_t *, void *)
 {
 	keptLock = IOLockAlloc();
 	if (!keptLock) return KERN_RESOURCE_SHORTAGE;
+	off = anxOff("usb2");
+	if (off) return KERN_SUCCESS;
 	// so that a full, scattered memory later on does not stop a root disk behind such a controller
 	static const uint32_t early[] = { 8192, 8192, 8192, 8192, 65536, 65536, 131072, 131072, 1 << 20, 1 << 20 };
 	for (unsigned i = 0; i < sizeof(early) / sizeof(early[0]); i++) kept[i].md = checked(anaDmaBelow(ANA_DMA_4G, early[i]), early[i], "start");
