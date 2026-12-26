@@ -1,6 +1,7 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
+#include "capabilities.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -375,9 +376,28 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
 }
 
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
+
+// Which functions are virtio devices, one bit each, learnt from the reads of the vendor ID that IOPCIFamily makes before
+// anything else: a PC without such a device has no register read more often than before.
+static volatile uint32_t gVirtio[0x10000 / 32];
+
+static uint32_t rootRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width) {
+    uint32_t v = anacpiConfigRead(bus, dev, fn, reg, width);
+    unsigned id = bus << 8 | dev << 3 | fn;
+    volatile uint32_t *word = &gVirtio[id / 32];
+    uint32_t bit = 1u << (id & 31);
+    if (reg == 0 && width >= 16) {
+        unsigned vendor = v & 0xffff;
+        // all ones is a device that doesn't answer now, not another one in its place
+        if (vendor == kAnVirtioVendor) __sync_fetch_and_or(word, bit);
+        else if (vendor != 0xffff && (*word & bit)) __sync_fetch_and_and(word, ~bit);
+    }
+    if (!(*word & bit)) return v;
+    return anOrderedCapabilities(reg, width, v, [=](unsigned r) { return anacpiConfigRead(bus, dev, fn, r, 8); });
+}
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfc), 32); }
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfe), 16); }
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return rootRead(ADDR(s, o), 8); }
 void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
 void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
 void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }
