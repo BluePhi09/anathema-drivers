@@ -84,7 +84,8 @@ rtsx.cpp	if (!fStuck && !fHush) sdLog("a register	sdLog("a register
 sdhc.cpp	if (sdNow() > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (sdNow() > end) return SD_ETIMEDOUT;
 sdhc.cpp	if (now > end || sdHurry(fOS)) return SD_ETIMEDOUT;	if (now > end) return SD_ETIMEDOUT;
 sdhc.cpp	if (++turns > 64) sdSleep(1); 	;
-sdhc.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
+sdhc.cpp	if (sdHurry(fOS) || !fEnabled) return SD_ETIMEDOUT;	if (!fEnabled) return SD_ETIMEDOUT;
+sdhc.cpp	if (sdHurry(fOS) || !fEnabled) return SD_ETIMEDOUT;	if (sdHurry(fOS)) return SD_ETIMEDOUT;
 sdhc.cpp	\tif (!answers()) return SD_ENXIO;\n	;
 sdhc.cpp	if (!(fEnabled & SDHC_COMMAND_COMPLETE) || !answers()) return SD_ENXIO;	;
 sdhc.cpp	return fEnabled && sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled;	return true;
