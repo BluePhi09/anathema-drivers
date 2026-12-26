@@ -29,6 +29,8 @@ struct sd_os {
     IOLock *lock;
     bool woken;                 // by the interrupt, a request or the controller; under `lock`
     uint32_t misses;            // waits in a row that no interrupt ended
+    uint32_t irqs, waits, late; // for ioreg: interrupts of ours, waits for one while working, those that ran out
+    uint64_t waited;            // microseconds in them
 };
 
 uint32_t sdRead(sd_os *os, uint32_t reg, int n) {
@@ -55,12 +57,16 @@ void sdLog(const char *fmt, ...) {
 void sdWaitIrq(sd_os *os, uint32_t ms) {
     // Interrupts that never come (some laptops route them wrongly) would cost 10 ms a step: look every millisecond then.
     if (ms == 10 && os->misses > 16) ms = 1;
+    uint64_t t0 = sdNow();
     AbsoluteTime end;
     clock_interval_to_deadline(ms, kMillisecondScale, &end);
     IOLockLock(os->lock);
-    if (!os->woken && IOLockSleepDeadline(os->lock, &os->woken, end, THREAD_UNINT) == THREAD_TIMED_OUT) os->misses++;
-    else os->misses = 0;
+    bool late = !os->woken && IOLockSleepDeadline(os->lock, &os->woken, end, THREAD_UNINT) == THREAD_TIMED_OUT;
     os->woken = false;
+    if (ms <= 10) {                                     // the long ones are for a card to come
+        os->misses = late ? os->misses + 1 : 0;
+        os->waits++; os->late += late; os->waited += sdNow() - t0;
+    }
     IOLockUnlock(os->lock);
 }
 
@@ -83,6 +89,7 @@ public:
     void resume();
     void end();                                         // the thread is gone when this returns
     void free() override;
+    bool serializeProperties(OSSerialize *s) const override;
 
     // the disk
     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
@@ -129,6 +136,7 @@ private:
     SDRequest *first, *last;                            // under os.lock, like the next two lines
     bool wantPause, paused, wantEnd, ended, running, registered;
     bool ejectWanted;
+    uint64_t busy, moved;                               // for ioreg: microseconds in transfers, bytes
     volatile bool online, readOnly, dead;
     bool ejected, failed;                               // the thread's own
 };
@@ -185,6 +193,7 @@ bool AnathemaSDSlot::run() {
 bool AnathemaSDSlot::interrupted() {
     uint32_t s = sdRead(&os, 0x30, 4);
     if (s == 0xffffffff || !(s & sdRead(&os, 0x38, 4))) return false;
+    os.irqs++;
     sdWrite(&os, 0x38, 4, 0);                           // the thread asks for the next one itself
     return true;
 }
@@ -232,6 +241,18 @@ void AnathemaSDSlot::free() {
     OSSafeReleaseNULL(map);
     if (os.lock) { IOLockFree(os.lock); os.lock = NULL; }
     IOBlockStorageDevice::free();
+}
+
+bool AnathemaSDSlot::serializeProperties(OSSerialize *s) const {
+    AnathemaSDSlot *me = const_cast<AnathemaSDSlot *>(this);
+    me->setProperty("Interrupts", os.irqs, 32);
+    me->setProperty("Waits", os.waits, 32);
+    me->setProperty("Waits Without Interrupt", os.late, 32);
+    me->setProperty("Wait Time (us)", os.waited, 64);
+    me->setProperty("Transfer Time (us)", busy, 64);
+    me->setProperty("Bytes Moved", moved, 64);
+    me->setProperty("Retries", card.retries(), 32);
+    return IOBlockStorageDevice::serializeProperties(s);
 }
 
 void AnathemaSDSlot::loop() {
@@ -346,7 +367,9 @@ void AnathemaSDSlot::serve(SDRequest *r) {
         while (done < bytes && ret == kIOReturnSuccess) {
             uint32_t n = (uint32_t)(bytes - done < SDCARD_CHUNK ? bytes - done : SDCARD_CHUNK);
             if (write && r->buffer->readBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
+            uint64_t t0 = sdNow();
             int e = card.transfer(write, r->block + done / SDCARD_BLOCK, n / SDCARD_BLOCK);
+            busy += sdNow() - t0; moved += n;
             if (!e && !write && r->buffer->writeBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
             switch (e) {
             case SD_OK:     done += n; break;
