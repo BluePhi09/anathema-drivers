@@ -4,8 +4,8 @@
 // 27.3's kernel has no pool of low pages any more (shared/dma_low.h), and Macs hide that behind their IOMMU: AppleUSBEHCI
 // gets its lists and descriptors from anywhere and writes the lower halves of their addresses into the controller, which
 // then reads and writes foreign memory. Five imports of AppleUSBEHCI (two allocators; prepare, complete and
-// createCopyBuffer of its DMA commands) have to be bound to the functions below, for that kext only. The linker has no
-// rule for that yet: so far a test copy of the kext with changed import names does it.
+// createCopyBuffer of its DMA commands) are bound to the functions below, for that kext only: crates/anathema-kc/src/rebind.rs
+// and tools/kcbuild.py have the rule, and leave AppleUSBEHCI out of the collection when it doesn't fit.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
@@ -33,7 +33,6 @@ public:
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptorLow::inTaskWithPhysicalMask(task_t task, IOOptionBits options,
     mach_vm_size_t capacity, mach_vm_address_t mask)
 {
-	IOLog("AnathemaUSB2: mask task %d options 0x%x capacity 0x%llx mask 0x%llx\n", task == kernel_task, options, capacity, mask);
 	mach_vm_size_t bytes = capacity < 2 * PAGE_SIZE ? 2 * PAGE_SIZE : capacity;
 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(task, options | kIOMemoryPhysicallyContiguous,
 	    bytes, mask & 0xFFFFFFFFULL & ~(uint64_t)PAGE_MASK);
@@ -57,8 +56,6 @@ public:
 IOBufferMemoryDescriptor *AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptionsLo(task_t task, IOOptionBits options,
     vm_size_t capacity, vm_offset_t alignment, unsigned int spec, IOMapper *mapper)
 {
-	IOLog("AnathemaUSB2: options task %d options 0x%x capacity 0x%lx alignment 0x%lx spec 0x%x mapper %d\n", task == kernel_task,
-	    options, capacity, alignment, spec, mapper != NULL);
 	OSObject *o = OSMetaClass::allocClassWithName("AppleUSBHostDMABufferMemoryDescriptor");
 	IOBufferMemoryDescriptor *md = OSDynamicCast(IOBufferMemoryDescriptor, o);
 	if (!md) {
