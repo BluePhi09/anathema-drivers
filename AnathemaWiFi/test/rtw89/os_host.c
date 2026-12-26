@@ -42,6 +42,7 @@ void rtw_os_log(const char *f, ...)
 void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
 uint64_t (*host_clock)(void);				/* the test's own clock instead of the real one */
+bool (*host_sleeps)(uint64_t us);			/* a sleep on that clock, without the lock. false: not here, skip the time as usual */
 uint64_t rtw_os_now_ns(void)
 {
 	struct timespec t;
@@ -57,8 +58,10 @@ void rtw_os_sleep_us(uint64_t us)
 	if (!have_lock)
 		abort();
 	rtw_os_unlock();
-	__atomic_add_fetch(&skipped, us * 1000, __ATOMIC_RELAXED);
-	usleep(5);
+	if (!host_sleeps || !host_sleeps(us)) {
+		__atomic_add_fetch(&skipped, us * 1000, __ATOMIC_RELAXED);
+		usleep(5);
+	}
 	if (host_on_sleep)
 		host_on_sleep();
 	rtw_os_lock();
