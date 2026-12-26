@@ -33,18 +33,16 @@ void rtw88_command_taken(bool taken)
 }
 /* From here on the station code only throws things away: it frees the station without a word to the driver, whose list of queues with
  * something to send and whose work every two seconds would go on with it */
-static void given_up(struct rtw_dev *dev)
+void rtw88_given_up(struct ieee80211_hw *hw)
 {
+	struct rtw_dev *dev = hw->priv;
 	mutex_lock(&dev->mutex);
 	rtw88_lose_station(dev);
 	mutex_unlock(&dev->mutex);
 }
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
-	if (W.failed < COMMANDS_MIN || rtw_os_now_ns() - W.since < SILENT_NS)
-		return false;
-	given_up(hw->priv);
-	return true;
+	return W.failed >= COMMANDS_MIN && rtw_os_now_ns() - W.since >= SILENT_NS;
 }
 
 /* ---- keys: this card has them in a memory the host writes itself, no command of the firmware ---- */
@@ -66,7 +64,7 @@ bool rtw_mute(struct ieee80211_hw *hw)
 	there = rtw_read8(dev, REG_TXPAUSE) == 0xff && rtw_read32(dev, REG_SYS_CFG1) != 0xffffffff;
 	mutex_unlock(&dev->mutex);
 	if (!there)
-		given_up(dev);
+		rtw88_given_up(hw);
 	return there;
 }
 

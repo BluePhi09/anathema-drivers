@@ -7,7 +7,7 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
-#include "../../src/rtw89/rtw89_sta.c"
+#include "../../src/rtw88/rtw88_sta.c"
 #include "../rtw89/os_host.h"
 int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned); int strcmp(const char *, const char *);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
@@ -38,7 +38,8 @@ static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = {
 #define RXIDX 0x3b4
 static u32 txhw[7], rxhw, rxtag;
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
-static bool on, running, hung, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
+static u32 old_at;				/* 8723D: the next byte of the firmware */
+static bool on, running, hung, stuck, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
 static int fw_fault;					/* 1: bad checksum, 2: the firmware doesn't start, 3: the packet buffer never answers */
 static u8 rep[256]; static u32 nrep, repout;
 static u32 cam[256];
@@ -109,7 +110,7 @@ static void card_page(void)
 
 static u8 *cpu_memory(u32 a, u32 len)
 {
-	static const u32 at[3] = { 0x30000, 0x200000, 0x100000 };
+	static const u32 at[3] = { 0, 0x200000, 0x100000 };		/* as the headers of the firmware files have them */
 	for (int i = 0; i < 3; i++)
 		if (a >= at[i] && a + len <= at[i] + sizeof fwmem[0])
 			return fwmem[i] + (a - at[i]);
@@ -139,7 +140,13 @@ static void features(void) { static const u8 r[15] = { 0x19, 0, 0, 0, 0, 0, 0, 0
 static void card_cpu(bool run)
 {
 	if (!run) { running = false; return; }
-	if (C->old) return;
+	if (C->old) {
+		if ((R16(0x80) & 3) != 2) return;
+		n.downloads++;
+		if (memcmp(fwmem[0], fwfile + 32, fwlen - 32)) { FAULT("the firmware in the card's memory isn't the file"); return; }
+		if (fw_fault != 2) { running = true; R16(0x80) |= 0xc0; features(); }
+		return;
+	}
 	if (!(R16(0x80) & 0x4000))
 		return;
 	n.downloads++;
@@ -150,6 +157,41 @@ static void card_cpu(bool run)
 	features();
 }
 
+/* the 8822C's firmware scans by itself: a list of channels and the probe requests lie in the packet memory, each behind a descriptor's
+ * place, and it tells which channel it goes to, which it is on, and when it is done. One step each time the air thread comes by */
+static struct { bool on, told; u8 list[256], left, seq; u32 at, step, used; const u8 *probe; } fws;
+static void scan_say(u8 what, u8 a, u8 b, u8 c)
+{
+	u8 m[14] = { 0xff, fws.seq++, what, 0, a, b, c };
+	card_rx(0, 0, 1u << 28, 0, m, sizeof m);
+}
+static void fw_scan(const u8 *p, u32 len)
+{
+	u32 base = R16(0x204) & 0xfff, size = get_unaligned_le16(p + 10), sum = 0, k = 0;
+	const u8 *l = txbuf + (base + p[12]) * 128 + C->tx_desc;
+	if (!(p[8] & 1)) { fws.on = false; return; }
+	fws.probe = txbuf + (base + p[21]) * 128 + C->tx_desc;
+	if (len < 24 || fws.on || !p[9] || size > sizeof fws.list) { FAULT("scan: %u channels in %u bytes, running %d", p[9], size, fws.on); return; }
+	for (; k < p[9] && sum < size; k++) {
+		if (!l[sum] || l[sum] > 177 || (l[sum] > 14 && l[sum] < 36) || !l[sum + 2]) FAULT("scan: channel %u, %u ms", l[sum], l[sum + 2]);
+		sum += l[sum + 3] & 0x80 ? 6u + l[sum + 5] : 4;
+	}
+	if (k != p[9] || sum != size) FAULT("scan: %u channels said, %u found, %u of %u bytes", p[9], k, sum, size);
+	if (p[20] >> 4 && fws.probe[0] != 0x40) FAULT("scan: no probe request at page %u: %02x", p[21], fws.probe[0]);
+	memcpy(fws.list, l, size); fws.left = p[9]; fws.at = fws.step = 0; fws.on = true; fws.used++;
+}
+static void fw_scan_step(void)
+{
+	const u8 *l = fws.list + fws.at;
+	if (!fws.on || hung) return;
+	if (!fws.left) { fws.on = false; if (!hold) scan_say(3, 0, 0, 0); return; }
+	switch (fws.step++) {
+	case 0: scan_say(0x22, l[0], 0, 0); break;
+	case 1: scan_say(0x22, l[0], 1, 0); break;
+	case 2: if ((l[3] & 0x7f) == 1) { sent[nsent % 2048].len = 24; memcpy(sent[nsent % 2048].d, fws.probe, 24); nsent++; } break;
+	case 40: fws.step = 0; fws.left--; fws.at += l[3] & 0x80 ? 6u + l[5] : 4;
+	}
+}
 static void card_tx(int q)
 {
 	u32 host = R16(txr[q].idx) & 0xfff, count = R16(txr[q].num) & 0xfff;
@@ -157,6 +199,8 @@ static void card_tx(int q)
 		FAULT("queue %s: index %u of %u, CR %x", txr[q].name, host, count, R(0x100));
 		return;
 	}
+	if (stuck && q != 6)					/* it answers, but fetches no frame any more */
+		return;
 	while (txhw[q] != host) {
 		const u8 *bd = host_dma(R(txr[q].base) + txhw[q] * 16, 16), *d, *p;
 		u32 len = bd ? get_unaligned_le16(bd + 8) : 0, w[10];
@@ -171,6 +215,7 @@ static void card_tx(int q)
 		if (q == 6) {
 			if (!running) FAULT("a command without firmware");
 			n.h2c++;
+			if (len >= 8 && p[0] == 1 && p[1] == 0xff && p[2] == 0x19) fw_scan(p, len);
 			if (len >= 8 && p[0] == 1 && p[1] == 0xff && p[2] == 0xe && !hung) R(C->rf[0] + 4 * 8) = 0xabcde;	/* calibrated */
 			continue;
 		}
@@ -189,7 +234,7 @@ static void card_tx(int q)
 static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >= 0x1320 && a < 0x1334); }
 static void reset_card(void)
 {
-	running = false; nrep = repout = 0;
+	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
 	for (u32 a = 0; a < sizeof card; a += 4) if (!pcie(a)) R(a) = 0;
 	R16(0x80) = 0;
 }
@@ -216,7 +261,10 @@ static void card_wrote(u32 a, u32 old)
 		n.boxes++;
 		R(0x1cc) |= 1u << (a - 0x1d0) / 4;
 		break;
-	case 0x204: R(a) = (R(a) & ~0x8000u) | (old & ~R(a) & 0x8000); break;
+	case 0x200:						/* pages for each queue, and all of them free */
+		if (C->old && R(a) >> 31) { R16(0x204) = R16(a); card[0x215] = card[0x214]; card[0x217] = card[0x216]; }
+		break;
+	case 0x204: if (C->old) R16(a) = (u16)old; else R(a) = (R(a) & ~0x8000u) | (old & ~R(a) & 0x8000); break;
 	case 0x208: if (!C->old) R(a) &= ~1u; else R(a) = (R(a) & ~0x10000u) | (old & ~R(a) & 0x10000); break;
 	case 0x224: R(a) &= ~0x10000u; break;
 	case 0x22c: for (int i = 0; i < 5; i++) R16(0x232 + 4 * i) = R16(0x230 + 4 * i); break;
@@ -252,6 +300,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
 	switch (a & ~3u) {
 	case 0x04: R(4) |= 1u << 17; break;					/* the clock is there */
+	case 0x80: if (C->old && (R(0x80) & 1) && old_at + 32 == fwlen && fw_fault != 1 && fw_fault != 3) R(0x80) |= 4; break;	/* all there */
 	case 0x30: R(0x30) = (R(0x30) & ~0xffu) | 1u << 31 | efuse[(R(0x30) >> 8 & 0x3ff) % C->efuse_size]; break;
 	case 0x1cc: if (running && !hung && polls > 1) R(0x1cc) = 0; break;
 	case 0x1700: R(0x1700) |= 1u << 29; break;
@@ -271,8 +320,15 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	}
 	if (!on && !pcie(a))
 		return;
+	if (C->old && a >= 0x1000 && a < 0x2000 && R(0x80) & 1) {	/* the processor's memory, a page at a time, in order */
+		u32 to = (R(0x80) >> 16 & 7) * 0x1000 + a - 0x1000;
+		if (to != old_at) FAULT("firmware: %u bytes to %x, expected at %x", size, to, old_at);
+		memcpy(fwmem[0] + to, &v, (size_t)size); old_at = to + (u32)size; n.fw_bytes += (u32)size;
+		return;
+	}
 	old = R(a & ~3u);
 	memcpy(card + a, &v, (size_t)size);
+	if (C->old && (a & ~3u) == 0x80 && R(0x80) & 1) { R(0x80) &= ~4u; if (!(old & 1)) old_at = 0; }	/* bit 2 is the card's word */
 	card_wrote(a & ~3u, old);
 }
 
@@ -329,6 +385,7 @@ static void make_efuse(void)
 	efuse_put(&o, C->rfe_at, &C->rfe, 1);
 	efuse_put(&o, C->mac_at, mymac, 6);
 }
+struct ieee80211_sta *rtw88_station(void);
 static int probe(void)
 {
 	on = false; memset(card, 0, sizeof card); reset_card(); memset(txhw, 0, sizeof txhw); rxhw = 0;
@@ -380,7 +437,7 @@ static void test_download(void)
 	OK(r == 0 && k > 10); OK(survived == 1);
 	printf("  probe needs %d blocks of memory; without one it fails cleanly\n", k - 1);
 	host_quiet = 0; memset(&n, 0, sizeof n);
-	OK(probe() == 0); OK(n.downloads == 1 && n.fw_bytes == fwlen - 64); OK(!faults);
+	OK(probe() == 0); OK(n.downloads == 1 && n.fw_bytes == fwlen - (C->old ? 32 : 64)); OK(!faults);
 	printf("  firmware: %u bytes in %u pages\n", n.fw_bytes, n.pages);
 }
 
@@ -460,6 +517,7 @@ static void *air(void *x)					/* a beacon from time to time */
 		rtw_os_lock();
 		u8 b[sizeof beacon + 4] = { 0 }; memcpy(b, beacon, sizeof beacon);
 		card_rx(0, 0, 0, 4, b, sizeof b);
+		fw_scan_step();
 		rtw_os_unlock();
 		usleep(300);
 	}
@@ -481,7 +539,7 @@ static void test_scan(bool joined)
 		if (d[0] == 0x48 || d[0] == 0xc8) nulls[d[1] >> 4 & 1]++;
 	}
 	OK(probes >= 11 && probes < 40);
-	if (joined) OK(nulls[1] >= 1 && nulls[0] >= 1);		/* told the access point: away, back again */
+	if (joined && !fws.used) OK(nulls[1] >= 1 && nulls[0] >= 1);	/* told the access point: away, back again */
 	printf("  a scan%s: %u probe requests, %u beacons passed on\n", joined ? " while joined" : "", probes, mgmt_seen);
 	scan_ends = 0;						/* called off in the middle */
 	OK(rtw_sta_scan(&all) == 0); usleep(1000); rtw_sta_scan_abort();
@@ -516,6 +574,15 @@ static void test_hang(void)
 	OK(died == 1);
 	hung = false;
 }
+/* the firmware answers, the rings stand still: the station code gives up by itself, without asking the driver */
+static void test_stuck(void)
+{
+	u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	stuck = true; host_quiet = 1;
+	for (int i = 0; i < 60 && !died; i++) { rtw_sta_tx(eth, 60); rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+	host_quiet = 0;
+	OK(died == 1);
+}
 
 int main(void)
 {
@@ -535,14 +602,14 @@ int main(void)
 	if (!S.hw) { printf("rtw88 %s: not found, last word: %s; register %x, %u times\n", C->name, host_last, polled_at, polls); exit(1); }
 	{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); OK(!memcmp(mac, mymac, 6)); printf("  firmware %s, bands %u\n", fw, bands); }
 	if (C->old) { b.channel = 1; }
-	for (int round = 0; round < 3; round++) {
+	for (int round = 0; round < 4; round++) {
 		died = 0;
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
 		if (round == 0) test_scan(false);
-		if (round == 2) {
+		if (round >= 2) {
 			memcpy(b.bssid, ap, 6);
 			rtw_os_lock();
 			struct sk_buff *s = dev_alloc_skb(500);
@@ -556,13 +623,15 @@ int main(void)
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_hang();
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_hang(); }
+			else test_stuck();
 			lose = true;					/* and out of the middle of it all */
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
 		}
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
-		lose = false;
+		OK(!rtw88_station());				/* its memory is gone, and the driver knows */
+		lose = stuck = false;
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw88 %s: %d checks, %d failed, %u complaints of the card\n", C->name, checks, bad, faults);
