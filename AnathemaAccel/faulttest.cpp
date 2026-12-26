@@ -130,6 +130,27 @@ static void sizes()
 	assert(!anaSurfaceInside(0, 0, 1, 4, size) && !anaSurfaceInside(0, 1, 0, 4, size));
 }
 
+// A pipe that ends while its framebuffer, both timers and the family are busy: nothing reaches it afterwards.
+struct Ending {
+	bool events = true, vbl = true, poll = true, armed = true, frame = true, mapped = true;
+	void busy()             // what may happen between two steps
+	{
+		if (events) armed = true;                       // an event: the family asks, the poll is started
+		if (poll && armed && frame) assert(mapped);     // the poll copies the held frame
+	}
+	void eventsOff() { busy(); events = false; }
+	void vblOff() { busy(); vbl = false; }
+	void pollOff() { busy(); assert(!events); poll = false; }
+	void frameOff() { busy(); assert(!poll); frame = false; }
+	void unmap() { busy(); assert(!frame); mapped = false; busy(); }
+};
+static void pipeEnds()
+{
+	Ending e;
+	anaPipeEnd(e);
+	assert(!e.events && !e.vbl && !e.poll && !e.frame && !e.mapped);
+}
+
 int main()
 {
 	unloadRefused();
@@ -137,5 +158,6 @@ int main()
 	heldFrames();
 	frameNeverDone();
 	sizes();
+	pipeEnds();
 	puts("AnathemaAccel faults: ok");
 }

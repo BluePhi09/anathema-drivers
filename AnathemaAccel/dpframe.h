@@ -56,3 +56,32 @@ static inline bool anaFlipOver(bool done, uint64_t nowNs, uint64_t atNs)
 {
 	return done || (nowNs > atNs && nowNs - atNs >= kAnaFlipMaxNs);
 }
+
+// The end of a pipe: everything that could still call into it or write for it stops first, in an order in which nothing comes
+// back (the framebuffer's event and the poll start each other), and only then its frame and its mapping go.
+template <class Env> static inline void anaPipeEnd(Env &env)
+{
+	env.eventsOff();        // the framebuffer calls no more, and is not calling now
+	env.vblOff();           // the accelerator's timer signals this pipe no more
+	env.pollOff();          // our own timer is gone, and is not running now
+	env.frameOff();         // no frame is held
+	env.unmap();
+}
+
+// The list of accelerators, looked up without a lock: a slot holds one from its start until it is freed.
+template <class T, unsigned N> static inline bool anaListAdd(T *(&list)[N], T *one)
+{
+	for (T *&slot : list)
+		if (__sync_bool_compare_and_swap(&slot, (T *)nullptr, one)) return true;
+	return false;
+}
+template <class T, unsigned N> static inline void anaListRemove(T *(&list)[N], T *one)
+{
+	for (T *&slot : list) __sync_bool_compare_and_swap(&slot, one, (T *)nullptr);
+}
+template <class T, unsigned N> static inline bool anaListHas(T *const (&list)[N], const T *one)
+{
+	for (T *const &slot : list)
+		if (one && slot == one) return true;
+	return false;
+}

@@ -145,6 +145,7 @@ struct DPState {
 	AnaHeld<OSObject> held;         // the live transaction's surface, held back while the GPU still draws it (dp_showHeld)
 	IOLock *showLock;               // one thread at a time shows a frame here (null, no memory: no frame is held)
 	uint64_t heldMark, heldAt;      // the newest submission into its surface when it came, and when
+	IOWorkLoop *loop;               // the accelerator's, with a reference: the poll is taken off it at the end
 	IOTimerEventSource *txPoll;     // asks done() until the frame is shown (on the accelerator's loop)
 	thread_call_t announce;
 	int announceTries;
@@ -167,6 +168,15 @@ typedef bool (*start_fn)(void *, IOService *);
 
 // Every accelerator, so the display machine and the AGDC service find the one of their PCI device.
 static AnathemaGA *gAccels[8];
+// An object's free() in its class's table (a virtual function's member pointer is 1 + its offset in the table)
+struct AnaFree : OSObject {
+	static int slot()
+	{
+		union { void (OSObject::*f)(); uintptr_t p; } u;
+		u.f = &AnaFree::free;
+		return (u.p & 1) ? (int)((u.p - 1) / sizeof(void *)) : -1;
+	}
+};
 // Until the first pipe client finds no Metal layer installed (metalOffWithoutLayer), or the layer's gate in WindowServer
 // finds that it can't draw: no driver may be used, none works, or the Vulkan device is the host's CPU, none of which the
 // kernel can see. The gate says so here (ga_setProperties, whatever the display's driver is). metalOffNow marks the PCI
@@ -211,8 +221,7 @@ static AnathemaGA *gaFor(IOService *pci)
 }
 static void gaRegister(AnathemaGA *ga)
 {
-	for (AnathemaGA *&slot : gAccels)
-		if (OSCompareAndSwapPtr(nullptr, ga, (void *volatile *)&slot)) return;
+	if (anaListAdd(gAccels, ga)) return;
 	IOLog("anathema-ga: more than 8 accelerators: %p is not listed\n", ga);
 }
 // Is any accelerator's display pipe on? The memory-map hooks have no way to their accelerator; every accelerator here has
@@ -1327,6 +1336,9 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 		return;
 	}
 	if (fb != p.fb) {       // (the family's pipe keeps its framebuffer; this would be a new one)
+		fb->retain();
+		if (p.contract && p.ops->setEvents) p.ops->setEvents(p.fb, nullptr, nullptr);
+		if (p.fb) p.fb->release();
 		p.fb = fb;
 		p.ops = anaScanoutOpsOf(fb, &p.contract);
 		p.remap = true;
@@ -1728,20 +1740,45 @@ static uintptr_t dp_destroyFramebufferResource(void *self, uintptr_t index, uint
 
 // with anametal: a second after the pipe exists, the framebuffer announces its current mode (AnaScanoutOps.announceMode),
 // so the accelerator is enabled and the pipe active without waiting for a mode set. One per pipe.
-static void dp_announce(thread_call_param_t pipe, thread_call_param_t)
+// The call that waits or runs holds the pipe, its accelerator and its framebuffer.
+static void dp_announceLater(void *pipe, uint32_t seconds)
 {
 	DPState &p = dps(pipe);
+	uint64_t deadline;
+	clock_interval_to_deadline(seconds, kSecondScale, &deadline);
+	IOFramebuffer *fb = p.fb;
+	AnathemaGA *ga = p.ga;
+	fb->retain();
+	((OSObject *)ga)->retain();
+	((OSObject *)pipe)->retain();
+	if (thread_call_enter_delayed(p.announce, deadline)) {  // it was waiting already, with its own references
+		((OSObject *)pipe)->release();
+		((OSObject *)ga)->release();
+		fb->release();
+	}
+}
+static void dp_announceOnce(void *pipe)
+{
+	DPState &p = dps(pipe);
+	if (((IOService *)pipe)->isInactive() || p.fb->isInactive()) return;
 	IOReturn r = p.fb && p.ops && p.ops->announceMode ? p.ops->announceMode(p.fb) : kIOReturnUnsupported;
 	p.announceTries++;
 	// the framebuffer has no work loop until it is first opened: try again every 2 s for a minute
 	if (r == kIOReturnNotReady && p.announceTries < 30 && p.announce) {
-		uint64_t deadline;
-		clock_interval_to_deadline(2, kSecondScale, &deadline);
-		thread_call_enter_delayed(p.announce, deadline);
+		dp_announceLater(pipe, 2);
 		if (p.announceTries == 1) IOLog("anathema-dp: mode announce: framebuffer not open yet, trying again\n");
 		return;
 	}
 	IOLog("anathema-dp: mode announce for %s (try %d) -> 0x%x\n", p.fb ? p.fb->getName() : "?", p.announceTries, r);
+}
+static void dp_announce(thread_call_param_t pipe, thread_call_param_t)
+{
+	IOFramebuffer *fb = dps(pipe).fb;
+	OSObject *ga = (OSObject *)dps(pipe).ga;
+	dp_announceOnce(pipe);
+	((OSObject *)pipe)->release();
+	ga->release();
+	fb->release();
 }
 
 typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -1754,6 +1791,7 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 	AnathemaGA *ga = OSDynamicCast(AnathemaGA, (OSObject *)accel);
 	p.ga = ga;
 	p.fb = (IOFramebuffer *)fb;
+	if (p.fb) p.fb->retain();       // (until dp_free: its events are turned off there)
 	if (!p.showLock) p.showLock = IOLockAlloc();
 	p.ops = fb ? anaScanoutOpsOf(p.fb, &p.contract) : &legacyOps;
 	if (fb)
@@ -1761,9 +1799,7 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 		      p.contract ? "framebuffer contract" : "no contract (platform functions)", p.ops->flags);
 	if (ok && metalOn(ga) && fb) {
 		if (!p.announce) p.announce = thread_call_allocate(dp_announce, (thread_call_param_t)self);
-		uint64_t deadline;
-		clock_interval_to_deadline(1, kSecondScale, &deadline);
-		if (p.announce) thread_call_enter_delayed(p.announce, deadline);
+		if (p.announce) dp_announceLater(self, 1);
 	}
 	if (ok)
 		fb_install60Hz((IOFramebuffer *)fb);
@@ -1775,6 +1811,8 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 		if (!st.loop) st.loop = IOWorkLoop::workLoop();
 		// this pipe's own poll of its frames (before: one poll, for the first pipe only)
 		if (st.loop && !p.txPoll) {
+			p.loop = st.loop;
+			p.loop->retain();
 			p.txPoll = IOTimerEventSource::timerEventSource((OSObject *)self, dp_txPoll);
 			if (p.txPoll && st.loop->addEventSource(p.txPoll) != kIOReturnSuccess) OSSafeReleaseNULL(p.txPoll);
 		}
@@ -1817,17 +1855,59 @@ DP_LOGGED(dp_disableVBL, 272, "disableVBLInterrupt")
 DP_LOGGED(dp_enableTxInt, 273, "enableTransactionInterrupt")
 DP_LOGGED(dp_disableTxInt, 274, "disableTransactionInterrupt")
 
+static IOReturn dp_vblForget(OSObject *ga, void *pipe, void *, void *, void *)    // on the loop: no tick is running
+{
+	GAState &st = ((AnathemaGA *)ga)->st;
+	if (st.vblPipe != pipe) return kIOReturnSuccess;
+	st.vblPipe = nullptr;           // the accelerator's next pipe may take the timer
+	if (st.vblTimer) st.vblTimer->cancelTimeout();
+	return kIOReturnSuccess;
+}
+struct DPEnd {
+	void *pipe;
+	DPState &p;
+	void eventsOff() { if (p.fb && p.contract && p.ops->setEvents) p.ops->setEvents(p.fb, nullptr, nullptr); }
+	void vblOff() { if (p.loop && anaListHas(gAccels, p.ga)) p.loop->runAction(dp_vblForget, (OSObject *)p.ga, pipe); }
+	void pollOff()
+	{
+		if (p.txPoll) {
+			p.txPoll->cancelTimeout();
+			p.loop->removeEventSource(p.txPoll);
+		}
+		OSSafeReleaseNULL(p.txPoll);
+		OSSafeReleaseNULL(p.loop);
+	}
+	void frameOff()
+	{
+		DPEnv env{pipe, p};
+		anaFrameDrop(p.held, env);
+	}
+	void unmap() { OSSafeReleaseNULL(p.sc.vram); }
+};
+static uintptr_t dp_free(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	DPState &p = dps(self);
+	DPEnd end{self, p};
+	anaPipeEnd(end);
+	if (p.announce) thread_call_free(p.announce);   // (not waiting: that would hold a reference)
+	if (p.showLock) IOLockFree(p.showLock);
+	OSSafeReleaseNULL(p.fb);
+	IOLog("anathema-dp: AnaDisplayPipe %p ends\n", self);
+	((dp_void_fn)dpVT.family[2 + AnaFree::slot()])(self);
+	return 0;
+}
+
 void AnaDisplayPipe::installVT()
 {
 	bzero(&st, sizeof st);
-	static const int slots[] = {277, 278, 276, 279, 283, 266, 271, 272, 273, 274, 267, 268};
+	const int slots[] = {277, 278, 276, 279, 283, 266, 271, 272, 273, 274, 267, 268, AnaFree::slot()};
 	static void *const fns[] = {(void *)dp_performTransaction, (void *)dp_isTransactionComplete,
 		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction, (void *)dp_init,
 		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt,
-		(void *)dp_initFramebufferResource, (void *)dp_destroyFramebufferResource};
+		(void *)dp_initFramebufferResource, (void *)dp_destroyFramebufferResource, (void *)dp_free};
 	// the framebuffer resource hooks (spec 09) too: a pipe exists only where its accelerator offers pipes
 	// (dm_foundFramebuffer), which is where they were installed before as well
-	anaInstallVT(this, dpVT, slots, fns, 12);
+	anaInstallVT(this, dpVT, slots, fns, 13);
 	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
 }
 ANA_DEFINE_CLASS(AnaDisplayPipe, IOAccelDisplayPipe)
