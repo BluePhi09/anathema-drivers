@@ -161,7 +161,7 @@ private:
 	uint32_t fWrites[PV_TARGETS], fFlushed[PV_TARGETS], fHangSerial[PV_TARGETS];
 	uint8_t fHangs[PV_TARGETS];
 	bool fUp, fMessages, fBroken;
-	int fOwnResult;
+	uint8_t fOwnEnd[PV_TARGETS];
 	PvDone fAll[PV_SLOTS];                   // too large for a kernel stack
 
 	void command(uint32_t cmd, const void *data, uint32_t bytes);
@@ -176,5 +176,6 @@ private:
 	void hand(const PvDone *d, uint32_t n);
 	void messages();
 	bool gone(int slot, uint32_t serial, uint32_t ms);
+	int ownOut(bool all);
 	void freeSlot(int slot);
 };

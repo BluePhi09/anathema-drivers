@@ -54,10 +54,9 @@ pvscsi.cpp	if (gone(s, serial, 1000)) return true;	(void)gone(s, serial, 1000);
 pvscsi.cpp	if (gone(s, serial, 2000)) return true;	return true;
 pvscsi.cpp	(void)restart();\n\treturn true;	return true;
 pvscsi.cpp	if (gone(s, serial, 1000)) return true;	if (fSlot[s].state != POSTED) return true;
-pvscsi.cpp	if (fWrites[target] == fFlushed[target]) continue;	;
-pvscsi.cpp	if (!fOwnResult) {	if (0) {
-pvscsi.cpp	if (!gone(s, serial, fHangs[target] >= PV_HUNG ? ms / 10 : ms)) (void)recover(s, NULL);	(void)gone(s, serial, ms);
-pvscsi.cpp	d[i].scsi == SCSI_GOOD ? 1 : 0	true ? 1 : 1
+pvscsi.cpp	fWrites[target] == fFlushed[target] || 	
+pvscsi.cpp	if (fWrites[target] != fFlushed[target]) { os.log	if (0) { os.log
+pvscsi.cpp	for (int s; up() && (s = ownOut(true)) >= 0;) (void)recover(s, NULL);	;
 pvscsi.cpp	release(d[i].slot);	;
 pvscsi.cpp	if (fSlot[s].state == TAKEN || fSlot[s].state == ENDED) freeSlot(s);	freeSlot(s);
 pvscsi.cpp	t.serial = ++fSerial;	t.serial = 1;
@@ -92,6 +91,7 @@ pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	;
 pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	if (d.what == PV_DONE) memset(fHangs, 0, sizeof(fHangs));
 pvscsi.cpp	if (fHangs[target] && (int32_t)(serial - fHangSerial[target]) <= 0) return false;	;
 pvscsi.cpp	silence();\n\tos.master(os.ctx, false);\n\tuint32_t n = was	silence();\n\tuint32_t n = was
+pvscsi.cpp	if (fHangs[target] <= PV_HUNG) fHangs[target]++;	fHangs[target] = fHangs[target] >= PV_HUNG ? 1 : fHangs[target] + 1;
 pvscsi.cpp	tries[target] >= 2) continue	tries[target] >= 1) continue
 pvscsi.cpp	ownOut(t < ms / 10) < 0	ownOut(true) < 0
 pvscsi.cpp	ownOut(t < ms / 10) < 0	ownOut(false) < 0
@@ -100,5 +100,3 @@ pvscsi.cpp	fMsgCons = prod; all = fMaxTargets;	fMsgCons = prod;
 pvscsi.cpp	fMsgCons = prod; all = fMaxTargets;	all = fMaxTargets;
 pvscsi.cpp	for (int i = 0; i < 2 && !ok; i++) { silence(); ok = setup(); }	;
 pvscsi.cpp	m[n++].added = e.type == PVSCSI_MSG_DEV_ADDED;\n\t\t\t}\n\t\t\t__atomic_store_n(&fState->msg_cons_idx, fMsgCons, __ATOMIC_RELEASE);	m[n++].added = e.type == PVSCSI_MSG_DEV_ADDED;\n\t\t\t}
-pvscsi.cpp	fHangs[target] >= PV_HUNG ? ms / 10 : ms	ms
-pvscsi.cpp	if (fHangs[target] <= PV_HUNG) fHangs[target]++;	fHangs[target] = fHangs[target] >= PV_HUNG ? 1 : fHangs[target] + 1;
