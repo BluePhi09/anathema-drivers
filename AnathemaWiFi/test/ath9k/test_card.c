@@ -8,11 +8,12 @@
  */
 #include "../../src/ath9k/ath9k_sta.c"
 #include "../rtw89/os_host.h"
-int printf(const char *, ...); void exit(int) __attribute__((noreturn)); int usleep(unsigned); unsigned alarm(unsigned);
+int printf(const char *, ...); void exit(int) __attribute__((noreturn)); int usleep(unsigned); unsigned alarm(unsigned); void (*signal(int, void (*)(int)))(int); void _exit(int) __attribute__((noreturn)); int fflush(void *);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
 
 static int bad, checks;
-#define OK(c) do { checks++; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
+static const char *volatile at = "the start"; static volatile int at_line;
+#define OK(c) do { checks++; at = __func__; at_line = __LINE__; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
 
 /* ---- the card ---- */
 static const struct { u16 id; u32 srev; const char *name; } cards_known[] = { { 0x30, 0x1c13ff, "AR9380" }, { 0x32, 0x2401ff, "AR9485" }, { 0x33, 0x1c14ff, "AR9580" },
@@ -205,7 +206,7 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 	memcpy(b + 12, f, len); memset((u8 *)(b + 12) + len, 0xfc, 4);
 	memset(b, 0, 48);
 	b[1] = rate << 24 | 40; b[2] = len + 4; b[3] = received; b[5] = 40u << 24; b[0] = 0x168cu << 16 | 12;
-	b[11] = state ? state : end;
+	b[11] = state ? state | (end & (0x100 | 0x7f << 9)) : end;		/* a damaged one names its key as well */
 	received++;
 	if (lose_status && rnd(lose_status) == 0) { memset(b, 0, 48); lost_reports++; }
 	raise((high ? 1 : 2) | 0x1000000 | 0x80000000);
@@ -594,7 +595,7 @@ static bool begin(void)
 	feed = true;
 	return !r;
 }
-static void end(void) { rtw_sta_stop(); rtw_os_bus_master(NULL, false); feed = joined = false; no_irq = false; }
+static void end(void) { rtw_sta_stop(); OK(!host_master); feed = joined = false; no_irq = false; }
 static int plug(unsigned c)
 {
 	int r;
@@ -626,6 +627,7 @@ static void test_rom(unsigned c)			/* calibration nobody can read, and domains t
 	}
 	rom_domain = 0x60;
 }
+static void late(int s) { (void)s; printf("FAIL it stands still, after %s:%d\n", at, at_line); fflush(NULL); _exit(1); }
 extern char *getenv(const char *);
 int main(void)							/* CARDS=n: only the first n cards */
 {
@@ -638,7 +640,7 @@ int main(void)							/* CARDS=n: only the first n cards */
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread, NULL);
 	for (unsigned c = 0; c < (few ? (unsigned)(*few - '0') : ARRAY_SIZE(cards_known)); c++) {
-		alarm(90);
+		signal(14, late); alarm(90);
 		test_rom(c);
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
