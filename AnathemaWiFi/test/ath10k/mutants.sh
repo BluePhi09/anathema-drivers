@@ -41,8 +41,9 @@ try 'the bus on before the rings are in' base $K/pci.c '	ath10k_pci_retry_off(ar
 	ret = ath10k_pci_force_wake(ar);' '	ath10k_pci_bus(ar, true);
 	ret = ath10k_pci_force_wake(ar);'
 try 'the machine'"'"'s own board data is not looked for' variant $K/core.c 'if (hdr->type != ATH10K_SMBIOS_BDF_EXT_TYPE)' 'if (true)'
-try 'a second crash goes unnoticed' loop $K/mac.c '	atomic_set(&ar->pending_recovery, 0);' ''
-try 'a lost station is still pointed at' crash src/ath10k/ath10k_mac.c 'void ath10k_station_lost(void)
+try 'a second crash goes unnoticed' again $K/mac.c '{
+	atomic_set(&ar->pending_recovery, 0);' '{'
+try 'a lost station is still pointed at' again src/ath10k/ath10k_mac.c 'void ath10k_station_lost(void)
 {
 	M.sta = NULL;' 'void ath10k_station_lost(void)
 {'

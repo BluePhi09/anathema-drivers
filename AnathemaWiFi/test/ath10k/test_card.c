@@ -79,7 +79,8 @@ static volatile u32 lost; static void ev_lost(void *c) { lost++; }
 static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal, .beacon_loss = ev_lost };
 
 static unsigned master_on, master_off;
-static void on_master(int m) { m ? master_on++ : master_off++; card_rings(m ? "on" : "off"); }
+static bool master; static u32 held;				/* HELD: packets the driver still had when the bus was taken */
+static void on_master(int m) { m ? master_on++ : master_off++; if (master && !m) held = rtw_skb_outstanding(); master = m; card_rings(m ? "on" : "off"); }
 static void gone(int line)
 {
 	rtw_os_lock();
@@ -325,7 +326,10 @@ static void one_case(const char *c)
 	} else if (r) { OK(!"probe"); return; }
 	else if (IS("variant") || IS("cut")) { OK(host_heard > 0); if (!start_and_join()) end(); }
 	else if (IS("slow")) { if (!start_and_join()) { test_transmit(300); test_receive(1000); test_rekey(); end(); } }
-	else if (IS("base")) { OK((r = rtw_sta_start(NULL)) == 0); test_scan(); test_join(); test_transmit(1500); test_receive(1500); test_refused(); test_vanished(); end(); }
+	else if (IS("base")) { OK((r = rtw_sta_start(NULL)) == 0); test_scan(); test_join(); test_transmit(1500); test_receive(1500); test_refused(); test_vanished();
+		u32 before = rtw_skb_outstanding(); end(); printf("  the stop: %u packets before, %u when the bus went, %u after\n", before, held, rtw_skb_outstanding());
+		OK(before > 1100 && held + 100 > before);		/* the card's receive buffers were still there when it lost the bus */
+	}
 	else if (IS("crash") || IS("hung") || IS("stuck") || IS("hungstop")) {
 		if (!start_and_join()) { test_dies(IS("crash") ? 0 : IS("hung") ? 1 : IS("stuck") ? 2 : 3); end(); memset(&card_sw, 0, sizeof card_sw); if (!start_and_join()) end(); }
 	}
@@ -351,6 +355,12 @@ static void one_case(const char *c)
 			printf("  without interrupts: %u of 40 frames sent, reports taken in %d, died %u\n", card_nsent - from, rtw_skb_outstanding(), died);
 			OK(!died && card_nsent - from == 40);
 			end(); card_sw.mute = false; if (!start_and_join()) end();
+		}
+	} else if (IS("again")) {
+		if (!start_and_join()) {			/* it crashes again before anybody has joined: nothing may point at the station of the first time */
+			test_dies(0); end(); died = 0;
+			OK((r = rtw_sta_start(NULL)) == 0); test_dies(0); end();
+			if (!start_and_join()) end();
 		}
 	} else if (IS("loop")) {
 		if (!start_and_join()) {			/* it crashes, and then will not start for a while */

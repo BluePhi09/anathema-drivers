@@ -88,7 +88,9 @@ static void cpu_reset(void)
 	put32(DUMP, 0x400000 + DUMP + 16);
 	R(CORE_CTRL) = 2; R(FW_IND) = 0; R(IRQ_CAUSE) = 0; init_reads = card_sw.crash_loop ? 1 << 30 : 3;
 }
-void card_power_on(void) { memset(regs, 0, sizeof regs); R(CHIP_ID) = card_type->chip_id; cpu_reset(); card_sw = (struct card_switches){ 0 }; }
+void card_power_on(void) { memset(regs, 0, sizeof regs); R(CHIP_ID) = card_type->chip_id; cpu_reset(); card_sw = (struct card_switches){ 0 };
+	for (int n = 0; n < 8; n++) { R(CE(n) + SR) = R(CE(n) + DR) = 0xe0000000u + 0x1000u * (u32)n; R(CE(n) + SRN) = R(CE(n) + DRN) = 32; }	/* where the last system had its rings */
+}
 
 static void raise(int n) { R(CE(n) + IS) |= 1; if (R(CE(n) + IE) & 1) msi = true; }
 static u32 summary(void) { u32 s = 0; for (int i = 0; i < 8; i++) if (R(CE(i) + IS) & R(CE(i) + IE) & 1) s |= 256u << i; return s; }
@@ -426,6 +428,11 @@ int card_left(void) { return (int)(q_in - q_out); }
 /* every ring the card knows must be memory of the driver at the moment the bus is given or taken */
 void card_rings(const char *when)
 {
+	bool any = false; static u32 taken;		/* TAKEN: resets there had been when the bus was taken last */
+	for (int n = 0; n < 8; n++) any |= R(CE(n) + SR) || R(CE(n) + DR);
+	if (!any && !strcmp(when, "on")) FAULT("the bus is given before the card has a ring");
+	if (strcmp(when, "on")) taken = card_n.resets;
+	else if (card_n.resets == taken) FAULT("the bus is given to a card nobody has reset since it lost it");
 	for (int n = 0; n < 8; n++) {
 		if (R(CE(n) + SR) && !host_dma(R(CE(n) + SR), 8 * R(CE(n) + SRN))) FAULT("bus %s: engine %d sends from memory that isn't the driver's", when, n);
 		if (R(CE(n) + DR) && !host_dma(R(CE(n) + DR), 8 * R(CE(n) + DRN))) FAULT("bus %s: engine %d receives into memory that isn't the driver's", when, n);
