@@ -2259,6 +2259,9 @@ int ath10k_pci_hif_exchange_bmi_msg(struct ath10k *ar,
 		unsigned int unused_nbytes;
 		unsigned int unused_id;
 
+		/* ANX: it still has the addresses of both packets, and they go back below. Nothing is lost with the bus: a start that
+		 * got no answer here has failed, and the next one resets the card */
+		ath10k_pci_bus(ar, false);
 		ath10k_ce_cancel_send_next(ce_tx, NULL, &unused_buffer,
 					   &unused_nbytes, &unused_id);
 	} else {

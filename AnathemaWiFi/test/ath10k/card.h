@@ -12,10 +12,16 @@ struct card_rx {					/* one part (MSDU) of a received frame */
 	const uint8_t *body; uint32_t len;		/* from LLC on */
 	uint8_t da[6], sa[6];
 	bool first, last, decrypt_err, fcs_err, no_peer, raw, clear, no_pn, pad;	/* CLEAR: the card says it was not encrypted */
+	/* a card that is wrong: SAYS: the length it names, plus one; STRAY: an address of nobody; UNDONE: not filled yet; LLC: that in the packet
+	 * number's place; OFFLOAD: with the short header of frames the firmware answers itself */
+	uint32_t says; bool stray, undone, llc, offload;
 };
+void card_htt(const void *p, uint32_t len);			/* any message of the data path */
+extern const struct card_msg { uint8_t rx_ind, frag_ind, tx_done; } card_msg;
+uint32_t card_odd(const void *ar), card_waiting(const void *ar);	/* what the driver AR has counted, and frames it believes to be there */
 int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room */
 struct card_switches {
-	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word;
+	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word, no_bmi;
 	uint32_t report;			/* REPORT: status of the next send reports */
 };
 extern struct card_switches card_sw;

@@ -65,6 +65,8 @@ static struct sk_buff *whole(void)
 
 	if (!ieee80211_is_data_qos(h->frame_control) || first->len < front || (prot && !(IEEE80211_SKB_RXCB(first)->flag & RX_FLAG_DECRYPTED)))
 		return NULL;
+	if (prot && first->data[hl + 3] >> 6)		/* A-MSDUs come with the pairwise key, number 0, whatever the parts' addresses are */
+		return NULL;
 	skb_queue_walk(&M.part, p) {
 		struct ieee80211_hdr *q = (void *)p->data;
 		if (p->len < front || q->frame_control != h->frame_control || q->seq_ctrl != h->seq_ctrl || !ether_addr_equal(q->addr2, h->addr2) ||
@@ -126,9 +128,13 @@ void ath10k_rx(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struct sk_buf
 			refuse(s);
 			return;
 		}
-		if ((f & RX_FLAG_DECRYPTED) && !(iv[0] | iv[1] | iv[4] | iv[5] | iv[6] | iv[7]) && !M.said_no_pn) {
+		/* zeros, or something else in its place: a CCMP header always has the bit 0x20 [12.5.2.2], and LLC, which follows, has not */
+		if ((f & RX_FLAG_DECRYPTED) && (!(iv[3] & 0x20) || !(iv[0] | iv[1] | iv[4] | iv[5] | iv[6] | iv[7]))) {
+			if (!M.said_no_pn)
+				rtw_os_log("ath10k: a decrypted frame without a packet number: such frames are dropped\n");
 			M.said_no_pn = true;
-			rtw_os_log("ath10k: a decrypted frame without a packet number: such frames are dropped\n");
+			refuse(s);
+			return;
 		}
 	}
 	if (!(f & RX_FLAG_ALLOW_SAME_PN))

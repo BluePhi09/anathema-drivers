@@ -80,7 +80,8 @@ static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt,
 
 static unsigned master_on, master_off;
 static bool master; static u32 held;				/* HELD: packets the driver still had when the bus was taken */
-static void on_master(int m) { m ? master_on++ : master_off++; if (master && !m) held = rtw_skb_outstanding(); master = m; card_rings(m ? "on" : "off"); }
+static u32 held_first;						/* ... and when that happened first */
+static void on_master(int m) { m ? master_on++ : master_off++; if (master && !m) { held = rtw_skb_outstanding(); if (master_off == 1) held_first = held; } master = m; card_rings(m ? "on" : "off"); }
 static void gone(int line)
 {
 	rtw_os_lock();
@@ -174,6 +175,7 @@ static u32 make_hdr(u64 pn, u8 keyid, const u8 *da)
 	hdr[26] = (u8)pn; hdr[27] = (u8)(pn >> 8); hdr[29] = (u8)(0x20 | keyid << 6); put_unaligned_le32((u32)(pn >> 16), hdr + 30);
 	return 34;
 }
+static u32 ms_of(u64 from) { return (u32)((rtw_os_now_ns() - from) / 1000000); }
 static u64 pn;
 static int give(struct card_rx *r, int parts)
 {
@@ -249,6 +251,65 @@ static void test_refused(void)
 	rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1));	/* and it goes on */
 	printf("  refused %u, torn %u, put together %u\n", ath10k_mac_counts()->refused, ath10k_mac_counts()->torn, ath10k_mac_counts()->amsdu);
 }
+/* What a card may say that cannot be right: the frame goes, nothing else does, and the next one comes in */
+static void test_odd(void)
+{
+	static u8 body[1400]; struct card_rx r, p[3]; u32 n = 0, odd;
+	static const u8 all[6] = { 1, 0, 0x5e, 0, 0, 0xfb };
+	memcpy(body, "\xaa\xaa\x03\0\0\0\x08\0", 8); for (int i = 8; i < 1400; i++) body[i] = (u8)i;
+#define NEXT() do { rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1) && rx_len == 14 + 92 && !memcmp(rx_last + 14, body + 8, 92)); } while (0)
+	static const u32 lengths[] = { 5000, 65535, 4096, 3700, 2048, 1800, 23, 1, 0 };
+	NEXT();
+	for (u32 i = 0; i < ARRAY_SIZE(lengths); i++) {
+		odd = card_odd(S.hw->priv); rx_got = 0; r = one(body, 1300); r.says = lengths[i] + 1; OK(give(&r, 1) == 0); OK(quiet(0));
+		OK(card_odd(S.hw->priv) == odd + (lengths[i] != 0)); NEXT();
+	}
+	rx_got = 0; r = one(body, 100); r.raw = true; r.says = 27 + 1; OK(give(&r, 1) == 0); OK(quiet(0)); NEXT();
+	r = one(body, 100); hdr[24] |= 0x80;				/* the middle one of three, and the frame that follows in the same message */
+	for (int i = 0; i < 3; i++) { p[i] = r; p[i].first = !i; p[i].last = i == 2; }
+	p[1].says = 3001; rx_got = 0; OK(give(p, 3) == 0); OK(quiet(0)); NEXT();
+	p[0] = p[1] = one(body, 100); p[0].says = 3001; rx_got = 0; OK(give(p, 2) == 0); OK(quiet(1)); NEXT();
+	/* frames the firmware has answered itself have no descriptor; on a network with keys the station takes none of them */
+	for (u32 l = 2030; l < 4200; l++) { r = one(body, 100); r.offload = true; r.says = l + 1; if (give(&r, 1)) break; n++; }
+	OK(n == 4200 - 2030); rx_got = 0; OK(quiet(0)); NEXT();
+	r = one(body, 100); r.offload = true; rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(0)); NEXT();
+	/* no packet number, and what follows the header in its place */
+	host_awaits = "without a packet number"; host_heard = 0;
+	for (int i = 0; i < 20; i++) { r = one(body, 100); r.llc = true; rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(0)); }
+	OK(host_heard == 1); NEXT();
+	/* to everybody: the group key's own numbers; parts of an A-MSDU can't come with it */
+	for (u32 i = 1; i <= 3; i++) {
+		r = one(body, 100); make_hdr(i, 1, all); memcpy(r.da, all, 6); rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(1) && !memcmp(rx_last, all, 6));
+		rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(0));	/* the same once more */
+	}
+	for (int own = 0; own < 2; own++) {
+		r = one(body, 100); make_hdr(0x7fffffff0000ull + (u32)own, 1, all); hdr[24] |= 0x80;
+		for (int i = 0; i < 2; i++) { p[i] = r; memcpy(p[i].da, own && i ? card_mac : all, 6); p[i].first = !i; p[i].last = i; }
+		rx_got = 0; OK(give(p, 2) == 0); OK(quiet(0)); NEXT();
+	}
+	r = one(body, 100); make_hdr(4, 1, all); memcpy(r.da, all, 6); rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(1));
+	/* reports without addresses, which this firmware has no use for; and a report of more sent frames than it names */
+	static u8 e[64]; odd = card_odd(S.hw->priv);
+	memset(e, 0, sizeof e); e[0] = card_msg.frag_ind; rtw_os_lock(); card_htt(e, 24); rtw_os_unlock(); NEXT();
+	memset(e, 0, sizeof e); e[0] = card_msg.rx_ind; e[11] = 1; memset(e + 12, 3, 52); rtw_os_lock(); card_htt(e, 64); rtw_os_unlock(); NEXT();
+	OK(card_odd(S.hw->priv) == odd + 2); OK(!card_waiting(S.hw->priv));
+	host_awaits = "names more sent frames"; host_heard = 0; odd = card_odd(S.hw->priv);
+	memset(e, 0xff, sizeof e); e[0] = card_msg.tx_done; e[1] = 0; e[2] = 255; e[3] = 0xff; rtw_os_lock(); card_htt(e, 8); rtw_os_unlock();
+	for (int i = 0; i < 5000 && card_odd(S.hw->priv) == odd; i++) usleep(100);
+	OK(card_odd(S.hw->priv) == odd + 1); NEXT();
+	seconds(12, true); OK(!died); NEXT();
+	printf("  %u reports that could not be right, refused %u\n", card_odd(S.hw->priv), ath10k_mac_counts()->refused);
+}
+/* a buffer nobody gave the card, or one it hadn't filled: ath10k takes no frame any more after that, so the card must be started anew */
+static void test_out_of_step(bool stray)
+{
+	static u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 }; struct card_rx r = one(body, 100); u64 t0;
+	rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(1));
+	r = one(body, 100); if (stray) r.stray = true; else r.undone = true;
+	rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(0)); t0 = rtw_os_now_ns();
+	host_quiet = 1; for (int i = 0; i < 60 && !died; i++) seconds(1, true); host_quiet = 0;
+	OK(died == 1 && ms_of(t0) < 10000); printf("  noticed after %u ms\n", ms_of(t0));
+}
 /* The router is gone: this firmware counts the beacons and says so once. The station above asks the router then; ath10k reports again
  * after 3 s, unless a beacon came. The station's own count of beacons must stay out of it */
 static void test_vanished(void)
@@ -279,7 +340,6 @@ static void test_dies(int how)
 }
 
 /* ---- one fault each, in a run of its own (CASE=name): the driver must say so in finite time, give everything back and go on afterwards ---- */
-static u32 ms_of(u64 from) { return (u32)((rtw_os_now_ns() - from) / 1000000); }
 static int start_and_join(void) { int r; died = 0; OK((r = rtw_sta_start(NULL)) == 0); if (r) printf("  start: %d, last word: %s\n", r, host_last); else test_join(); return r; }
 static void end(void) { rtw_sta_stop(); rtw_os_bus_master(NULL, false); }
 /* a new key in the middle of transfers both ways: nothing is lost for good, and the packet numbers begin again with the new key */
@@ -312,11 +372,13 @@ static void one_case(const char *c)
 	if (IS("noready")) card_sw.no_ready = true;
 	if (IS("dead")) card_sw.crash_loop = true, card_power_on(), card_sw.crash_loop = true;
 	if (IS("slow")) card_sw.slow = true;
+	if (IS("nobmi")) card_sw.no_bmi = true, master_off = 0;
 	host_quiet = 1;
 	r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
 	host_quiet = 0;
 	printf("  %s: probe %d after %u ms, last word: %s\n", c, r, ms_of(t0), host_last);
-	if (IS("noready") || IS("dead")) {
+	if (IS("nobmi")) { OK(held_first == 2); printf("  %u packets out when the bus went\n", held_first); }	/* question and answer: still the card's until then */
+	if (IS("noready") || IS("dead") || IS("nobmi")) {
 		OK(r < 0 && ms_of(t0) < 30000); gone(__LINE__);
 		card_power_on(); r = probe(); OK(r == 0); if (r) return;			/* the next try finds a sound card */
 		if (!start_and_join()) end();
@@ -333,6 +395,8 @@ static void one_case(const char *c)
 	else if (IS("crash") || IS("hung") || IS("stuck") || IS("hungstop")) {
 		if (!start_and_join()) { test_dies(IS("crash") ? 0 : IS("hung") ? 1 : IS("stuck") ? 2 : 3); end(); memset(&card_sw, 0, sizeof card_sw); if (!start_and_join()) end(); }
 	}
+	else if (IS("odd")) { if (!start_and_join()) { test_odd(); end(); } }
+	else if (IS("stray") || IS("undone")) { if (!start_and_join()) { test_out_of_step(IS("stray")); end(); if (!start_and_join()) { test_receive(1500); end(); } } }
 	else if (IS("rekey")) { if (!start_and_join()) { test_rekey(); OK(!died); end(); } }
 	else if (IS("nokey")) {
 		if (!start_and_join()) {

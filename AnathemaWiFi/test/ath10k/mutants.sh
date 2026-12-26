@@ -16,7 +16,7 @@ try() {		# WHAT, the CASE that shows it, FILE, the text, what it becomes
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/san/*.o | grep -v "/$b\.o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
 	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-100}" "$m/t" > "$m/log" 2>&1; local rc=$?
 	if [ $rc = 0 ]; then echo "NOT caught: $1"; bad=1
-	elif grep -q '^FAIL\|^card:\|Sanitizer\|runtime error' "$m/log"; then echo "caught: $1: $(grep -m1 '^FAIL\|^card:\|Sanitizer\|runtime error' "$m/log" | cut -c1-110)"
+	elif grep -q '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log"; then echo "caught: $1: $(grep -m1 '^FAIL\|^card:\|Sanitizer\|runtime error\|fit behind' "$m/log" | cut -c1-110)"
 	else echo "ended with $rc, without a word: $1"; bad=1; fi
 }
 all() {		# a function, so that the shell has read all of it before the first one runs
@@ -47,6 +47,21 @@ try 'a lost station is still pointed at' again src/ath10k/ath10k_mac.c 'void ath
 {
 	M.sta = NULL;' 'void ath10k_station_lost(void)
 {'
+try 'a frame longer than its buffer' odd $K/htt_rx.c 'if (len <= (u32)ath10k_htt_rx_msdu_size(&ar->hw_params))' 'if (true)'
+try 'a frame as long as our buffer, not the card'"'"'s' odd $K/htt_rx.c 'if (len <= (u32)ath10k_htt_rx_msdu_size(&ar->hw_params))' 'if (len <= 3700)'
+try 'a frame shorter than its header' odd $K/htt_rx.c 'if (msdu->len < need) {' 'if (false) {'
+try 'an offloaded frame longer than its buffer' odd $K/htt_rx.c 'if (__le16_to_cpu(rx->msdu_len) > HTT_RX_BUF_SIZE - sizeof(*rx)) {' 'if (skb_tailroom(msdu) < __le16_to_cpu(rx->msdu_len)) {'
+try 'an address of nobody goes unnoticed' stray src/ath10k/ath10k_card.c 'if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {' 'if (false) {'
+try 'an unfinished frame goes unnoticed' undone src/ath10k/ath10k_card.c 'if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {' 'if (false) {'
+try 'LLC taken for a packet number' odd src/ath10k/ath10k_mac.c '!(iv[3] & 0x20) || ' ''
+try 'an A-MSDU with another key number' odd src/ath10k/ath10k_mac.c 'if (prot && first->data[hl + 3] >> 6)' 'if (false)'
+try 'a fragment without an address' odd $K/htt_rx.c '		if (htt->rx_ring.in_ord_rx) {
+			ath10k_htt_rx_odd(' '		if (false) {
+			ath10k_htt_rx_odd('
+try 'received frames without addresses' odd $K/htt_rx.c '		if (htt->rx_ring.in_ord_rx) {	/* ANX' '		if (false) {	/* ANX'
+try 'more sent frames than the report holds' odd $K/htt_rx.c 'if (msdu_count > room) {' 'if (false) {'
+try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_bus(ar, false);
+		ath10k_ce_cancel_send_next(' '		ath10k_ce_cancel_send_next('
 }
 all
 echo "$n mutants$([ $bad = 0 ] && echo ', all caught')"

@@ -28,6 +28,12 @@ bool rtw_firmware_silent(struct ieee80211_hw *hw)
 	struct ath10k *ar = hw->priv;
 	if (ar->state == ATH10K_STATE_WEDGED)
 		return true;
+	/* it named a buffer the driver doesn't know, or one it hadn't filled. ath10k takes no frame any more after that, for good; the card
+	 * goes on answering, so nothing else would notice */
+	if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {
+		ath10k_warn(ar, "the receive ring is out of step: the card is started anew\n");
+		return true;
+	}
 	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
 		lost_since = 0;
 		if (ar->state == ATH10K_STATE_ON)

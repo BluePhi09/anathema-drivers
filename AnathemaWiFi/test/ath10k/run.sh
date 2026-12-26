@@ -28,7 +28,7 @@ build() {	# DIRECTORY, OPT, SAN
 one() { ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-600}" "$1/test_card"; }
 run() {
 	[ -n "$CASES" ] || for c in ${ONLY:-6174 6174old 6164 9377}; do CARD=$c one "$1"; done
-	for c in ${CASES-variant cut noboard noready dead slow rekey nokey noscanend mute loop again}; do CARD=6174 CASE=$c one "$1"; done
+	for c in ${CASES-variant cut noboard noready dead slow rekey nokey noscanend mute loop again odd stray undone nobmi}; do CARD=6174 CASE=$c one "$1"; done
 }
 build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; run "$O/san"
 [ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; }

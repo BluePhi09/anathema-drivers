@@ -148,6 +148,10 @@ static void htc_up(int pipe, u8 eid, const void *p, u32 len)
 	u->pipe = (u8)pipe; u->len = (u16)(sizeof *h + len + tr); u->delay = card_sw.slow ? 40 : 2; q_in++;
 }
 static void htt_up(const void *p, u32 len) { htc_up(htt_in, ep_htt, p, len); }
+void card_htt(const void *p, u32 len) { htt_up(p, len); }
+const struct card_msg card_msg = { HTT_TLV_T2H_MSG_TYPE_RX_IND, HTT_TLV_T2H_MSG_TYPE_RX_FRAG_IND, HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND };
+u32 card_odd(const void *ar) { return ((const struct ath10k *)ar)->htt.rx_odd; }
+u32 card_waiting(const void *ar) { return (u32)atomic_read(&((struct ath10k *)ar)->htt.num_mpdus_ready); }
 static void wmi_up(u32 id, u16 tag, const void *p, u32 len, u16 tag2, const void *p2, u32 len2)
 {
 	u8 b[2048]; struct wmi_tlv *t = (void *)(b + 4);
@@ -322,6 +326,7 @@ static void bmi(const u8 *p, u32 len)
 {
 	u32 id = get_unaligned_le32(p), a = len >= 8 ? get_unaligned_le32(p + 4) : 0, n = len >= 12 ? get_unaligned_le32(p + 8) : 0; u8 r[256] = { 0 };
 	if (up || booting) { FAULT("boot loader command %u after the start", id); return; }
+	if (card_sw.no_bmi) return;
 	bool mem = a >= 0x400000 && a < 0x500000 && a - 0x400000 + n <= sizeof dram;
 	switch (id) {
 	case BMI_DONE: {
@@ -405,7 +410,7 @@ int card_receive(const struct card_rx *r, int parts)
 		struct htt_rx_desc_v1 *d = host_dma(a, rx.bufsize); u8 *p; u32 hl = r->hlen - (r->clear ? 0 : 8);
 		if (!d) { FAULT("receive buffer %x is no memory of the driver", a); return -1; }
 		memset(d, 0, sizeof *d); p = d->msdu_payload;
-		d->attention.flags = cpu_to_le32(1u << 31 | 3 | (r->fcs_err ? 1u << 30 : 0) | (r->decrypt_err ? 1u << 29 : 0) | (r->no_peer ? 8 : 0));
+		d->attention.flags = cpu_to_le32((r->undone ? 0 : 1u << 31) | 3 | (r->fcs_err ? 1u << 30 : 0) | (r->decrypt_err ? 1u << 29 : 0) | (r->no_peer ? 8 : 0));
 		d->mpdu_start.info0 = cpu_to_le32(enc << 28);
 		d->msdu_start.common.info1 = cpu_to_le32((r->raw ? 0u : 1u) << 8);
 		d->msdu_end.common.info0 = cpu_to_le32((r->first ? 1u << 14 : 0) | (r->last ? 1u << 15 : 0));
@@ -416,7 +421,12 @@ int card_receive(const struct card_rx *r, int parts)
 		if (r->raw) { memcpy(p, r->hdr, r->hlen); memcpy(p + r->hlen, r->body, r->len); memset(p + r->hlen + r->len, 0xee, 12); }
 		else { memcpy(p, r->hdr, 24); p[0] = 0x08; memcpy(p + 4, r->da, 6); memcpy(p + 16, r->sa, 6); memcpy(p + 24, r->body, r->len); }
 		if (offsetof(struct htt_rx_desc_v1, msdu_payload) + n > rx.bufsize) FAULT("a frame larger than its buffer");
-		e.d[i].msdu_paddr = cpu_to_le32(a); e.d[i].msdu_len = cpu_to_le16(n);
+		if (r->llc) memcpy(d->rx_hdr_status + ALIGN(hl, 4), r->body, 8);
+		if (r->offload) {				/* no descriptor: the short header, then the frame as it is */
+			struct htt_rx_offload_msdu *o = (void *)d; memset(d, 0, sizeof *d); n = 24 + r->len; o->msdu_len = cpu_to_le16(r->says ? r->says - 1 : n);
+			memcpy(o->payload, r->hdr, 24); memcpy(o->payload + 24, r->body, r->len); e.h.info |= HTT_RX_IN_ORD_IND_INFO_OFFLOAD_MASK;
+		}
+		e.d[i].msdu_paddr = cpu_to_le32(r->stray ? a + 0x20000000 : a); e.d[i].msdu_len = cpu_to_le16(r->says ? r->says - 1 : n);
 		rx.rd = (rx.rd + 1) & (rx.len - 1);
 	}
 	for (u32 i = 1; i < 16; i++) if (peer[i].used) e.h.peer_id = cpu_to_le16(i);

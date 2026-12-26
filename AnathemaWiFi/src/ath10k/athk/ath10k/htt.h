@@ -1900,6 +1900,7 @@ struct ath10k_htt {
 	 * used to avoid further failures
 	 */
 	bool rx_confused;
+	u32 rx_odd;		/* ANX: reports of the card that cannot be right */
 	atomic_t num_mpdus_ready;
 
 	/* This is used to group tx/rx completions separately and process them

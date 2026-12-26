@@ -667,6 +667,25 @@ ath10k_htt_rx_handle_amsdu_mon_64(struct ath10k_htt *htt,
 	return 0;
 }
 
+/* ANX: something in what the card reported cannot be right: counted, and said the 1st, 2nd, 4th, 8th... time */
+static void ath10k_htt_rx_odd(struct ath10k *ar, const char *what, u32 n)
+{
+	ar->htt.rx_odd++;
+	if (is_power_of_2(ar->htt.rx_odd))
+		ath10k_warn(ar, "%s (%u); %u such reports so far\n", what, n, ar->htt.rx_odd);
+}
+
+/* ANX: the length the card names for a frame. It was told how large the buffers are, and a longer frame cannot lie in one: skb_put()
+ * would panic, or hand out what an earlier frame left there. Such a frame stays in the list, empty, so that the others keep their
+ * places; ath10k_htt_rx_lengths_ok() then drops it and those that belong to it */
+static u32 ath10k_htt_rx_msdu_len(struct ath10k *ar, u32 len)
+{
+	if (len <= (u32)ath10k_htt_rx_msdu_size(&ar->hw_params))
+		return len;
+	ath10k_htt_rx_odd(ar, "dropping a received frame longer than its buffer", len);
+	return 0;
+}
+
 static int ath10k_htt_rx_pop_paddr32_list(struct ath10k_htt *htt,
 					  struct htt_rx_in_ord_ind *ev,
 					  struct sk_buff_head *list)
@@ -717,11 +736,12 @@ static int ath10k_htt_rx_pop_paddr32_list(struct ath10k_htt *htt,
 
 			skb_put(msdu, hw->rx_desc_ops->rx_desc_size);
 			skb_pull(msdu, hw->rx_desc_ops->rx_desc_size);
-			skb_put(msdu, __le16_to_cpu(msdu_desc->msdu_len));
+			skb_put(msdu, ath10k_htt_rx_msdu_len(ar, __le16_to_cpu(msdu_desc->msdu_len)));
 
 			if (!(__le32_to_cpu(rxd_attention->flags) &
 			      RX_ATTENTION_FLAGS_MSDU_DONE)) {
 				ath10k_warn(htt->ar, "tried to pop an incomplete frame, oops!\n");
+				__skb_queue_purge(list);	/* ANX: nobody else would */
 				return -EIO;
 			}
 		}
@@ -781,11 +801,12 @@ static int ath10k_htt_rx_pop_paddr64_list(struct ath10k_htt *htt,
 
 			skb_put(msdu, hw->rx_desc_ops->rx_desc_size);
 			skb_pull(msdu, hw->rx_desc_ops->rx_desc_size);
-			skb_put(msdu, __le16_to_cpu(msdu_desc->msdu_len));
+			skb_put(msdu, ath10k_htt_rx_msdu_len(ar, __le16_to_cpu(msdu_desc->msdu_len)));
 
 			if (!(__le32_to_cpu(rxd_attention->flags) &
 			      RX_ATTENTION_FLAGS_MSDU_DONE)) {
 				ath10k_warn(htt->ar, "tried to pop an incomplete frame, oops!\n");
+				__skb_queue_purge(list);	/* ANX: nobody else would */
 				return -EIO;
 			}
 		}
@@ -3103,6 +3124,7 @@ static void ath10k_htt_rx_tx_compl_ind(struct ath10k *ar,
 	struct ath10k_peer *peer;
 	u16 ppdu_info_offset = 0, peer_id;
 	u32 tx_duration;
+	size_t room;		/* ANX: 16-bit words from MSDUS to the end of the message */
 
 	switch (status) {
 	case HTT_DATA_TX_STATUS_NO_ACK:
@@ -3128,9 +3150,19 @@ static void ath10k_htt_rx_tx_compl_ind(struct ath10k *ar,
 	msdus = resp->data_tx_completion.msdus;
 	rssi_enabled = ath10k_is_rssi_enable(&ar->hw_params, resp);
 
+	/* ANX: the numbers must lie within the message. What comes behind them is left out if it doesn't: only strength and air time */
+	room = skb->len > (size_t)((u8 *)msdus - skb->data) ? (skb->len - (size_t)((u8 *)msdus - skb->data)) / 2 : 0;
+	if (msdu_count > room) {
+		ath10k_htt_rx_odd(ar, "a report names more sent frames than it holds", msdu_count);
+		msdu_count = room;
+		rssi_enabled = false;
+	}
+
 	if (rssi_enabled)
 		htt_pad = ath10k_tx_data_rssi_get_pad_bytes(&ar->hw_params,
 							    resp);
+	if (rssi_enabled && 2 * msdu_count + (msdu_count & 1) + htt_pad > room)	/* ANX */
+		rssi_enabled = false;
 
 	for (i = 0; i < msdu_count; i++) {
 		msdu_id = msdus[i];
@@ -3179,9 +3211,13 @@ static void ath10k_htt_rx_tx_compl_ind(struct ath10k *ar,
 	    (HTT_TX_CMPL_FLAG_PPID_PRESENT | HTT_TX_CMPL_FLAG_PA_PRESENT))
 		ppdu_info_offset += 2;
 
+	if (ppdu_info_offset + sizeof(*ppdu_info) / 2 > room)	/* ANX */
+		return;
 	ppdu_info = (struct htt_data_tx_compl_ppdu_dur *)&msdus[ppdu_info_offset];
 	num_airtime_records = FIELD_GET(HTT_TX_COMPL_PPDU_DUR_INFO0_NUM_ENTRIES_MASK,
 					__le32_to_cpu(ppdu_info->info0));
+	num_airtime_records = min_t(size_t, num_airtime_records,	/* ANX */
+				    (room - ppdu_info_offset - sizeof(*ppdu_info) / 2) / (sizeof(struct htt_data_tx_ppdu_dur) / 2));
 
 	for (i = 0; i < num_airtime_records; i++) {
 		struct htt_data_tx_ppdu_dur *ppdu_dur;
@@ -3380,8 +3416,9 @@ static void ath10k_htt_rx_h_rx_offload(struct ath10k *ar,
 		skb_put(msdu, sizeof(*rx));
 		skb_pull(msdu, sizeof(*rx));
 
-		if (skb_tailroom(msdu) < __le16_to_cpu(rx->msdu_len)) {
-			ath10k_warn(ar, "dropping frame: offloaded rx msdu is too long!\n");
+		/* ANX: against what the card was told of the buffer; that also leaves room for the 4 bytes below */
+		if (__le16_to_cpu(rx->msdu_len) > HTT_RX_BUF_SIZE - sizeof(*rx)) {
+			ath10k_htt_rx_odd(ar, "dropping an offloaded frame longer than its buffer", __le16_to_cpu(rx->msdu_len));
 			dev_kfree_skb_any(msdu);
 			continue;
 		}
@@ -3409,6 +3446,37 @@ static void ath10k_htt_rx_h_rx_offload(struct ath10k *ar,
 		ath10k_htt_rx_h_channel(ar, status, NULL, rx->vdev_id);
 		ath10k_htt_rx_h_queue_msdu(ar, status, msdu);
 	}
+}
+
+/* ANX: is every part of this frame long enough for the header that will be taken off it */
+static bool ath10k_htt_rx_lengths_ok(struct ath10k *ar, struct sk_buff_head *amsdu)
+{
+	struct ath10k_hw_params *hw = &ar->hw_params;
+	struct rx_msdu_start_common *start;
+	struct sk_buff *msdu;
+	u32 need;
+
+	skb_queue_walk(amsdu, msdu) {
+		start = ath10k_htt_rx_desc_get_msdu_start(hw, HTT_RX_BUF_TO_RX_DESC(hw,
+				(u8 *)msdu->data - hw->rx_desc_ops->rx_desc_size));
+		switch (MS(__le32_to_cpu(start->info1), RX_MSDU_START_INFO1_DECAP_FORMAT)) {
+		case RX_MSDU_DECAP_RAW:
+			need = sizeof(struct ieee80211_hdr_3addr) + FCS_LEN;
+			break;
+		case RX_MSDU_DECAP_NATIVE_WIFI:
+			need = sizeof(struct ieee80211_hdr_3addr);
+			break;
+		default:
+			need = sizeof(struct ethhdr);
+			break;
+		}
+		if (msdu->len < need) {
+			if (msdu->len)		/* (0: said already) */
+				ath10k_htt_rx_odd(ar, "dropping a received frame shorter than its header", msdu->len);
+			return false;
+		}
+	}
+	return true;
 }
 
 static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
@@ -3485,6 +3553,10 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 			 * better to report something than nothing though. This
 			 * should still give an idea about rx rate to the user.
 			 */
+			if (!ath10k_htt_rx_lengths_ok(ar, &amsdu)) {	/* ANX */
+				__skb_queue_purge(&amsdu);
+				break;
+			}
 			ath10k_htt_rx_h_ppdu(ar, &amsdu, status, vdev_id);
 			ath10k_htt_rx_h_filter(ar, &amsdu, status, NULL);
 			/* ANX: true, so the packet number and the protected bit stay: the station checks both, and drops a
@@ -4254,6 +4326,10 @@ bool ath10k_htt_t2h_msg_handler(struct ath10k *ar, struct sk_buff *skb)
 		break;
 	}
 	case HTT_T2H_MSG_TYPE_RX_IND:
+		if (htt->rx_ring.in_ord_rx) {	/* ANX: see HTT_T2H_MSG_TYPE_RX_FRAG_IND */
+			ath10k_htt_rx_odd(ar, "ignoring a report of received frames without their addresses", 0);
+			break;
+		}
 		if (ar->bus_param.dev_type != ATH10K_DEV_TYPE_HL) {
 			ath10k_htt_rx_proc_rx_ind_ll(htt, &resp->rx_ind);
 		} else {
@@ -4340,6 +4416,12 @@ bool ath10k_htt_t2h_msg_handler(struct ath10k *ar, struct sk_buff *skb)
 	case HTT_T2H_MSG_TYPE_RX_FRAG_IND: {
 		ath10k_dbg_dump(ar, ATH10K_DBG_HTT_DUMP, NULL, "htt event: ",
 				skb->data, skb->len);
+		/* ANX: these mean "the next buffer of the ring". A firmware that puts frames in order names buffers by address, and
+		 * where the next one lies is then not kept up: it would be a packet given away long ago */
+		if (htt->rx_ring.in_ord_rx) {
+			ath10k_htt_rx_odd(ar, "ignoring a report of a received fragment without its address", 1);
+			break;
+		}
 		atomic_inc(&htt->num_mpdus_ready);
 
 		return ath10k_htt_rx_proc_rx_frag_ind(htt,
