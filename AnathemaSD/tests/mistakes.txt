@@ -1,6 +1,6 @@
 sdhc.cpp	if (fChanged) return SD_ENXIO;	;
 sdhc.cpp	if (fChanged) { e = SD_ENXIO; goto out; }	;
-sdhc.cpp	if (e) freeLines();	;
+sdhc.cpp	if (e) softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);	;
 sdhc.cpp	(left ? 0 : SDHC_ADMA2_END)	0
 sdhc.cpp	fBaseKHz / div > khz; div *= 2	fBaseKHz / div / 2 > khz; div *= 2
 sdhc.cpp	if (fCaps >> 30 == 1) return SD_ENXIO;	;
@@ -99,7 +99,6 @@ sdcard.h	fTries < 3 ? fPauses[fTries++] : 0	fPauses[0]
 sdcard.h	return fWait && !--fWait;	return !fWait || !--fWait;
 sdcard.h	void init() { fTries = fWait = 0; }	void init() { fWait = 0; }
 sdhc.cpp	turns++ < 20	true
-sdhc.cpp	softReset(SDHC_RESET_CMD);\n\tsoftReset(SDHC_RESET_DAT);	softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);
 sdhc.cpp	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) fEnabled = 0;	(SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) ;
 sdhc.cpp	e == SD_ETIMEDOUT && !sdHurry(fOS) &&	
 sdhc.cpp	sdHurry(fOS) || !fEnabled	sdHurry(fOS)

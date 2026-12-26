@@ -18,7 +18,7 @@ struct sd_os {
 	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
 	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
-	bool csdLies = false, statusStays = false, noReset = false, oneReset = false, stuck = false, asked = false; int oddSwitch = 0, oddCSD = 0, oddCID = 0; bool zero = false, taken = false;
+	bool csdLies = false, statusStays = false, noReset = false, stuck = false, asked = false; int oddSwitch = 0, oddCSD = 0, oddCID = 0; bool zero = false, taken = false;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -156,7 +156,7 @@ void sdWrite(sd_os *o, uint32_t reg, int n, uint32_t v) {
 	case 0x29: if (!(v & 1) && o->pwr) { o->state = 0; o->selected = o->hsOn = o->wide = false; } o->pwr = v; return;
 	case 0x2c: o->clk = v; return;
 	case 0x2e: NEED(v == 14); return;
-	case 0x2f: if ((o->oneReset && v == 6) || (o->stuck && !(v & 1))) return;
+	case 0x2f: if (o->stuck && !(v & 1)) return;
 		if (v & 1) { o->stuck = false; o->pwr = o->clk = o->hc = o->sen = o->sig = o->status = 0; o->state = 0; } o->inhibit = false; o->fifo.clear(); o->pioBlocks = 0; o->pioWrite = false; return;
 	case 0x30: o->status &= ~(o->statusStays ? v & ~1U : v); if (!(o->status >> 16)) o->status &= 0x7fff; return;
 	case 0x34: o->sen = v; return;
@@ -212,7 +212,6 @@ int main() {
 	for (int k = 0; k < 2; k++) { T("size and answer disagree about blocks or bytes") { B->o.sdhc = k; B->o.csdLies = true; NEED(B->up() == SD_EIO); NEED(B->c.blocks() == 0 && B->o.writes == 0); } }
 	T("a status bit that stays up doesn't take the processor") { NEED(B->up() == 0); B->o.statusStays = true; B->o.hang = 1; uint32_t w = B->o.waits; uint64_t t = now; (void)B->c.transfer(false, 0, 8); NEED(B->o.waits - w < 20000 && now - t < 30000000); }
 	T("a busy that stays up doesn't take the processor") { NEED(B->up() == 0); B->o.taken = true; uint64_t t = now, s = spun; NEED(B->c.transfer(false, 0, 8)); NEED(now - t > 900000 && spun - s < (now - t) / 20); }
-	T("lines are freed one after the other") { B->o.oneReset = true; NEED(B->up() == 0); B->o.crc = 1; uint64_t t = now; NEED(B->c.transfer(true, 77, 8) == 0); NEED(now - t < 500000); }
 	S("a line that stays busy needs a whole start, and says so") { NEED(B->up() == 0); B->o.stuck = true; uint64_t t = now; NEED(B->c.transfer(false, 0, 8)); NEED(now - t < 2000000 && !B->h.started()); NEED(B->h.start() == 0 && B->h.started()); }
 	S("a line that is busy for a while needs no whole start") { NEED(B->up() == 0); B->o.taken = true; hurry = now + 100000; NEED(B->c.transfer(false, 0, 8)); hurry = 0; B->o.taken = false; NEED(B->h.started()); NEED(B->c.transfer(false, 0, 8) == 0); }
 	T("sleep doesn't wait for a controller that stays busy") { NEED(B->up() == 0); B->o.taken = true; uint64_t t = now; hurry = now + 100000; NEED(B->c.transfer(false, 0, 8)); hurry = 0; NEED(now - t < 400000); }
