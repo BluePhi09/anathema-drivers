@@ -7,17 +7,27 @@
 /* A store must be seen by the others before the next load: x86 does that only when told. */
 static inline void vmdFence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+/* The marks "switched off" and "one came meanwhile" change together, under a lock with take() and drop(), never with it held into a handler.
+ * Without it a ring that is still writing them down crosses the enable that takes them away: the device's interrupts stay out for good. */
+
 /* In the handler of an own vector. A switched-off user is remembered: the call may not be for it, and if it was, vmdOn() makes up for it.
  * The compare and swap keeps a vector that is just being unregistered from coming back to life. */
-template<class V> static inline void vmdRing(V *v) {
+template<class V, class L> static inline void vmdRing(V *v, L &lock) {
 	v->interruptActive = 1;
 	vmdFence();
 	if (v->interruptRegistered) {
-		if (v->interruptDisabledSoft || v->interruptDisabledHard) {
-			v->interruptDisabledHard = 1;
-			char one = 1;
-			__atomic_compare_exchange_n(&v->interruptRegistered, &one, (char)3, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-		} else {
+		bool off = v->interruptDisabledSoft || v->interruptDisabledHard;
+		if (off) {
+			lock.take();
+			off = v->interruptDisabledSoft || v->interruptDisabledHard;     /* still? */
+			if (off) {
+				v->interruptDisabledHard = 1;
+				char one = 1;
+				__atomic_compare_exchange_n(&v->interruptRegistered, &one, (char)3, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+			}
+			lock.drop();
+		}
+		if (!off) {
 			auto h = __atomic_load_n(&v->handler, __ATOMIC_ACQUIRE);        /* once: vmdSilence() or the family may change it */
 			if (h) h(v->target, v->refCon, v->nub, v->source);
 		}
@@ -29,13 +39,14 @@ template<class V> static inline void vmdOff(V *v) {
 	vmdFence();
 	while (v->interruptActive) __builtin_ia32_pause();
 }
-/* After the family's enableInterrupt(): true if a call was missed on the way, the family's enableVector() is then due. */
-template<class V> static inline bool vmdOn(V *v, bool wait) {
-	vmdFence();
-	if (wait) while (v->interruptActive) __builtin_ia32_pause();
-	if (v->interruptDisabledSoft || (!v->interruptDisabledHard && v->interruptRegistered != 3)) return false;
-	v->interruptDisabledHard = 0;
-	return true;
+/* After the family's enableInterrupt(): true if a call was missed on the way, the family's enableVector() is then due. Waits for no handler:
+ * a ring that comes after this one's turn with the lock sees the device switched on. */
+template<class V, class L> static inline bool vmdOn(V *v, L &lock) {
+	lock.take();
+	const bool due = !v->interruptDisabledSoft && (v->interruptDisabledHard || v->interruptRegistered == 3);
+	if (due) v->interruptDisabledHard = 0;
+	lock.drop();
+	return due;
 }
 /* Switched off and quiet already: whatever fires while the family wipes the vector gets a handler that does nothing. */
 template<class V, class H> static inline void vmdSilence(V *v, H nothing) { __atomic_store_n(&v->handler, nothing, __ATOMIC_SEQ_CST); }

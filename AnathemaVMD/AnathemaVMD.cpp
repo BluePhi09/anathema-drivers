@@ -69,6 +69,8 @@ private:
 	IOInterruptVector *of(IOService *nub, int source, IOInterruptVectorNumber *place);
 	static void nothing(void *, void *, IOService *, int) {}
 	VMDInside inside;
+	/* taken at interrupt level too */
+	struct Lock { IOSimpleLock *l; IOInterruptState s; void take() { IOInterruptState was = IOSimpleLockLockDisableInterrupt(l); s = was; } void drop() { IOInterruptState was = s; IOSimpleLockUnlockEnableInterrupt(l, was); } } lock;
 	unsigned first, count;
 	const OSSymbol *name;
 	uint8_t route[kChildVectors];           /* own vector of each child vector, 0xff = none */
@@ -86,11 +88,11 @@ AnathemaVMDInterrupts *AnathemaVMDInterrupts::make(unsigned first, unsigned coun
 	char n[48]; snprintf(n, sizeof n, "AnathemaVMDInterrupts-%llx", id);
 	c->name = OSSymbol::withCString(n); c->first = first; c->count = count;
 	memset(c->route, 0xff, sizeof c->route);
-	if (!c->name || !c->init(kChildVectors, kVectorBase, 0)) { c->release(); return nullptr; }
+	if (!c->name || !(c->lock.l = IOSimpleLockAlloc()) || !c->init(kChildVectors, kVectorBase, 0)) { c->release(); return nullptr; }
 	return c;
 }
 const OSSymbol *AnathemaVMDInterrupts::copyName(const IORegistryPlane *) const { name->retain(); return name; }
-void AnathemaVMDInterrupts::free(void) { OSSafeReleaseNULL(name); IOPCIMessagedInterruptController::free(); }
+void AnathemaVMDInterrupts::free(void) { OSSafeReleaseNULL(name); if (lock.l) { IOSimpleLockFree(lock.l); lock.l = nullptr; } IOPCIMessagedInterruptController::free(); }
 bool AnathemaVMDInterrupts::allocateInterruptVectors(IOService *device, uint32_t n, IORangeScalar *start) {
 	if (!IOPCIMessagedInterruptController::allocateInterruptVectors(device, n, start)) return false;
 	unsigned own = vmdPick(route, kChildVectors, first, count);
@@ -128,7 +130,7 @@ IOReturn AnathemaVMDInterrupts::enableInterrupt(IOService *nub, int source) {
 	IOReturn e = IOPCIMessagedInterruptController::enableInterrupt(nub, source);
 	IOInterruptVectorNumber n;
 	IOInterruptVector *v = of(nub, source, &n);
-	if (v && v->interruptRegistered && vmdOn(v, !getPlatform()->atInterruptLevel())) enableVector(n, v);
+	if (v && v->interruptRegistered && vmdOn(v, lock)) enableVector(n, v);
 	return e;
 }
 IOReturn AnathemaVMDInterrupts::unregisterInterrupt(IOService *nub, int source) {
@@ -144,8 +146,8 @@ void AnathemaVMDInterrupts::fired(unsigned own) {
 		/* A device with more vectors than it was given has a list of its own here, its length in refCon. */
 		if (IOInterruptVector *sub = (IOInterruptVector *)vectors[i].sharedController) {
 			unsigned n = (unsigned)(uintptr_t)vectors[i].refCon;
-			for (unsigned k = 0; k < n; k++) vmdRing(&sub[k]);
-		} else vmdRing(&vectors[i]);
+			for (unsigned k = 0; k < n; k++) vmdRing(&sub[k], lock);
+		} else vmdRing(&vectors[i], lock);
 	}
 	inside.leave(own);
 }

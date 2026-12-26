@@ -10,6 +10,8 @@
 #include <thread>
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
+struct Lock { std::atomic_flag f = ATOMIC_FLAG_INIT; void take() { while (f.test_and_set(std::memory_order_acquire)) __builtin_ia32_pause(); } void drop() { f.clear(std::memory_order_release); } };
+static Lock lock;
 typedef void (*Handler)(void *, void *, void *, int);
 static std::function<void()> atRead;            // runs once, just before the reading of the given number
 static int reads, stopAt = -1; static bool after;       // after: the reading sees what the other one did
@@ -29,7 +31,7 @@ template<class V> static void enableVector(V &v) { if (v.interruptRegistered == 
 // what the family does, in its order
 template<class V> static void enable(V &v, bool wait) {
 	if (v.interruptDisabledSoft) { v.interruptDisabledSoft = 0; while (wait && v.interruptActive) {} if (v.interruptDisabledHard) { v.interruptDisabledHard = 0; enableVector(v); } }
-	if (vmdOn(&v, wait)) enableVector(v);
+	if (vmdOn(&v, lock)) enableVector(v);
 }
 template<class V> static void disable(V &v) { v.interruptDisabledSoft = 1; while (v.interruptActive) {} vmdOff(&v); }
 template<class V> static void unregister(V &v, std::function<void()> between = nullptr) {
@@ -41,36 +43,41 @@ template<class V> static void unregister(V &v, std::function<void()> between = n
 
 int main() {
 	{	// normal: a call; switched off: none, but made up for
-		Plain v = {}; reg(v); vmdRing(&v); CHECK(!calls && v.interruptRegistered == 3);
+		Plain v = {}; reg(v); vmdRing(&v, lock); CHECK(!calls && v.interruptRegistered == 3);
 		enable(v, true); CHECK(calls == 1 && v.interruptRegistered == 1);
-		vmdRing(&v); CHECK(calls == 2);
-		disable(v); vmdRing(&v); CHECK(calls == 2); enable(v, true); CHECK(calls == 3); enable(v, true); CHECK(calls == 3);
+		vmdRing(&v, lock); CHECK(calls == 2);
+		disable(v); vmdRing(&v, lock); CHECK(calls == 2); enable(v, true); CHECK(calls == 3); enable(v, true); CHECK(calls == 3);
 		CHECK(!v.interruptActive);
+	}
+	{	// switched off again by somebody else before vmdOn() looks: still off, and the call is kept for the next time
+		Plain v = {}; reg(v); enable(v, true); calls = 0; disable(v); vmdRing(&v, lock);
+		CHECK(v.interruptDisabledHard);         // the family's enableInterrupt() goes by this mark
+		CHECK(!vmdOn(&v, lock) && !calls); enable(v, true); CHECK(calls == 1); calls = 0;
 	}
 	{	// the other device fires while this one is wiped: nobody is called, nothing stays behind
 		Plain v = {}; reg(v); enable(v, true); calls = late = 0;
-		unregister(v, [&] { vmdRing(&v); }); CHECK(!calls && !late && !v.interruptRegistered);
-		vmdRing(&v); CHECK(!calls);
-		dead = false; reg(v); enable(v, true); vmdRing(&v); CHECK(calls == 1);
+		unregister(v, [&] { vmdRing(&v, lock); }); CHECK(!calls && !late && !v.interruptRegistered);
+		vmdRing(&v, lock); CHECK(!calls);
+		dead = false; reg(v); enable(v, true); vmdRing(&v, lock); CHECK(calls == 1);
 	}
-	for (int at = 0; at < 2; at++) {              // wiped while the handler has just read that it is switched off, or looks for the second reason
+	for (int at = 0; at < 4; at++) {              // wiped while the handler has just read that it is switched off, or looks for the second reason
 		Step v = {}; reg(v); calls = late = 0; reads = 0; stopAt = at; dead = false; after = false;
 		if (at) v.interruptDisabledSoft = 0;
 		atRead = [&] { stopAt = -1; v.interruptRegistered = 0; v.interruptDisabledSoft = v.interruptDisabledHard = 0; v.handler = 0; v.target = 0; };
-		vmdRing(&v); stopAt = -1; CHECK(!calls && !v.interruptRegistered);
+		vmdRing(&v, lock); stopAt = -1; CHECK(!calls && !v.interruptRegistered);
 	}
 	{	// the same with a handler that saw "switched on" only because the flags were wiped already
 		Step v = {}; reg(v); calls = 0; reads = 0; stopAt = 1; after = true;
 		v.interruptDisabledSoft = 0;
 		atRead = [&] { stopAt = -1; v.interruptDisabledHard = 0; v.handler = 0; v.target = 0; v.interruptRegistered = 0; };
-		vmdRing(&v); CHECK(!calls);
+		vmdRing(&v, lock); CHECK(!calls);
 	}
 	{	// enableInterrupt() with the ring in the middle: whatever the order, one call at least
 		for (int sees = 0; sees < 2; sees++) {
 			Step v = {}; reg(v); reads = 0; calls = 0; stopAt = 0; dead = false; after = sees;
 			atRead = [&] { stopAt = -1; enable(v, false); };
-			vmdRing(&v); stopAt = -1;
-			if (vmdOn(&v, true)) enableVector(v);       // where the enabling processor goes on once the handler is through
+			vmdRing(&v, lock); stopAt = -1;
+			if (vmdOn(&v, lock)) enableVector(v);       // where the enabling processor goes on once the handler is through
 			CHECK(calls == 1);
 		}
 	}
@@ -80,7 +87,7 @@ int main() {
 		static Plain v; reg(v); v.interruptDisabledHard = v.interruptDisabledSoft = 0;
 		static std::atomic<long> go, done; static std::atomic<bool> off; static std::atomic<long> bad, seen;
 		v.handler = [](void *, void *, void *, int) { for (volatile int k = 30; k; k--) {} if (off.load(std::memory_order_relaxed)) bad++; seen.fetch_add(1, std::memory_order_relaxed); };
-		std::thread cpu([&] { for (long i = 1; i <= N; i++) { while (go.load(std::memory_order_acquire) < i) {} vmdRing(&v); done.store(i, std::memory_order_release); } });
+		std::thread cpu([&] { for (long i = 1; i <= N; i++) { while (go.load(std::memory_order_acquire) < i) {} vmdRing(&v, lock); done.store(i, std::memory_order_release); } });
 		long lost = 0;
 		for (long i = 1; i <= N; i++) {
 			const long before = seen;
