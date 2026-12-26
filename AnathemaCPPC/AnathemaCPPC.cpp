@@ -43,6 +43,7 @@ class AnathemaCPPC : public IOService {
     bool asleep;
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     IOReturn setPowerState(unsigned long state, IOService *) override;
 };
 OSDefineMetaClassAndStructors(AnathemaCPPC, IOService)
@@ -77,6 +78,12 @@ bool AnathemaCPPC::start(IOService *provider) {
     registerPowerDriver(this, states, 2);
     makeUsable();
     return true;
+}
+
+// unloaded by hand: the processor keeps its P-states, but nobody may call us for the next sleep any more
+void AnathemaCPPC::stop(IOService *provider) {
+    PMstop();
+    IOService::stop(provider);
 }
 
 // S3 resets the registers

@@ -6,6 +6,7 @@
 // interrupts off for the registers to be written, and returns after the firmware jumped to acpi_install_wake_handler's
 // address. The kernel restores the CPU, its local APIC, MTRRs and time base; everything else of the platform is ours.
 #include "anacpi.h"
+#include "sleep_guard.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <machine/machine_routines.h>
@@ -186,6 +187,18 @@ static void restoreLinks() {
 
 static bool gCanSleep;
 
+// After failures in a row the root domain is asked to stay awake, so a closed lid leaves the machine dark but running.
+// Not from sleepMachine itself: the root domain is in the middle of its sleep there.
+static SleepGuard gGuard;
+static thread_call_t gStayAwake;
+static void stayAwake(thread_call_param_t, thread_call_param_t) {
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    enum { kOn = 255 };         // kIOPMDriverAssertionLevelOn, which no header of the SDK defines
+    root->createPMAssertion(kIOPMDriverAssertionCPUBit, kOn, root, "AnathemaACPI: sleep fails");
+    IOLog("AnathemaACPI: sleep failed %d times in a row, not tried again before the next start\n", gGuard.failed);
+}
+static void tried(bool slept) { if (gGuard.tried(slept) && gStayAwake) thread_call_enter(gStayAwake); }
+
 void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
@@ -193,6 +206,7 @@ void AnathemaPlatform::startSleep(void) {
     bool machine = !AcpiGbl_ReducedHardware && ports && AcpiGbl_FACS && ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b));
     gCanSleep = machine && anacpiHasS3Block();
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
+    gStayAwake = thread_call_allocate(stayAwake, NULL);
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)
         IOLog("AnathemaACPI: %s can wake the machine (GPE 0x%x)%s\n", gWake[i].name, (unsigned)gWake[i].gpe, gWake[i].enabled ? ", enabled" : "");
@@ -205,15 +219,18 @@ void AnathemaPlatform::startSleep(void) {
 
 bool anacpiCanSleep(void) { return gCanSleep; }
 
-static bool gAlarmArmed;
+static bool gAlarmArmed, gStillAwake;
 static void enterS3(void *) {       // interrupts are off and stay off
     if (gAlarmArmed) {
         AcpiWriteBitRegister(ACPI_BITREG_RT_CLOCK_STATUS, ACPI_CLEAR_STATUS);
         AcpiWriteBitRegister(ACPI_BITREG_RT_CLOCK_ENABLE, ACPI_ENABLE_EVENT);
     }
     ACPI_STATUS s = AcpiEnterSleepState(ACPI_STATE_S3);
+    gStillAwake = true;
     kprintf("AnathemaACPI: still awake after the S3 request: %s\n", AcpiFormatException(s));
 }
+
+static void stayUp(void *) {}
 
 void AnathemaPlatform::sleepMachine(void) {
     static unsigned cycle;
@@ -228,11 +245,21 @@ void AnathemaPlatform::sleepMachine(void) {
     ACPI_STATUS s = vector ? AcpiEnterSleepStatePrep(ACPI_STATE_S3) : AE_NOT_FOUND;     // _PTS
     if (ACPI_FAILURE(s)) {
         kprintf("AnathemaACPI: cannot sleep: %s\n", AcpiFormatException(s));
+        // The kernel has halted the other CPUs, and only its own way out of a sleep gets them ready to start again: without
+        // it the PC restarted as they came back.
+        boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+        if (ioapic) ioapic->save();
+        acpi_sleep_kernel(stayUp, NULL);
+        if (ioapic) ioapic->restore();
+        ml_set_interrupts_enabled(interrupts);
+        if (vector) { AcpiLeaveSleepStatePrep(ACPI_STATE_S3); AcpiLeaveSleepState(ACPI_STATE_S3); }     // _WAK undoes half a _PTS
         restoreLinks(); armDevices(false);
+        tried(false);
         return;
     }
     int alarm = armAlarm(this);
     gAlarmArmed = alarm >= 0;
+    gStillAwake = false;
     kprintf("AnathemaACPI: sleep %u, entering S3\n", cycle);
 
     boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
@@ -261,6 +288,9 @@ void AnathemaPlatform::sleepMachine(void) {
     AcpiLeaveSleepState(ACPI_STATE_S3);     // _WAK, the run-time GPEs, the power button
     restoreLinks();
     armDevices(false);
+    bool slept = !gStillAwake && !anacpiNeverSlept();
+    if (!slept) kprintf("AnathemaACPI: sleep %u, this PC did not enter S3\n", cycle);
+    tried(slept);
 
     // The root domain reads these next. Without a type it takes the wake for one of its own and leaves the display off
     // (a dark wake), so everything that is not a timer counts as the user.

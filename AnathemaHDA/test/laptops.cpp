@@ -17,10 +17,12 @@ struct Codec { uint32_t vid; std::map<int, Node> n; };
 static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
 int gpuArg;
 static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
-uint64_t waited; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
+uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
+static int nonsense; static std::vector<Codec> everyChip;	// one answer in this many is anything at all
 static uint32_t verb(uint32_t v)
 {
+	if (nonsense && !(rand() % nonsense)) return rand() & 1 ? 0xffffffffu : (uint32_t)rand() * 3u >> rand() % 32;
 	int nid = v >> 20 & 0x7f; uint32_t id = v >> 8 & 0xfff, p = v & 0xff, x = 0;
 	if ((id >> 8) != 7 && (id >> 8) != 0xf) { p = v & 0xffff; id = (v >> 16 & 0xf) << 8; }
 	if (id == 0xf00 && nid == 0) return p == 0 ? chip.vid : p == 4 ? 0x10001 : 0;
@@ -51,7 +53,7 @@ void hostDelay()
 	static bool up;
 	if (dev && dev->regs) {
 		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
-		if (now && !up) resets++;
+		if (now && !up) { resets++; corbDone = 0; }
 		up = now;
 		if (now && thereAfter) dev->w16(HDA_STATESTS, resets >= thereAfter);
 	}
@@ -229,6 +231,7 @@ static void machine(uint32_t sub)
 	ok(said.find("timed out") == std::string::npos, "a verb timed out");
 }
 #include "screens.h"
+#include "faults.h"
 int main(int argc, char **argv)
 {
 	FILE *f = fopen(argv[1], "r"); if (argc > 2) { only = argv[2]; quiet = false; }
@@ -238,15 +241,17 @@ int main(int argc, char **argv)
 		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
 		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
 		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
-			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && a != 0x102806bb) continue;
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && a != 0x102806bb) continue;
 			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
 			if (a == 0x102806bb) desktop = chip;
+			everyChip.push_back(chip);
 			if (only && strcmp(only, s)) continue;
 			who = std::string(s) + " (" + std::to_string(now.vid & 0xf) + ")"; snprintf(o, sizeof o, "%08x ALC%x", a, now.vid & 0xffff); who = o;
 			int before = bad; machine(a); run++; failed += bad != before; dev = nullptr;
 		}
 	}
 	if (!only || !strcmp(only, "screens")) { int before = bad; run++; allScreens(); failed += bad != before; }
+	if (!only || !strcmp(only, "faults")) { int before = bad; run++; allFaults(); failed += bad != before; }
 	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
 	return bad || !run;
 }

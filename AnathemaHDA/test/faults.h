@@ -1,0 +1,102 @@
+// a chip that is lost, stuck, talks nonsense, or whose driver is stopped or gets no memory
+static UInt8 bad_regs[0x4000]; static IOPCIDevice *badPCI;
+static void newMachine()
+{
+	memset(bad_regs, 0, sizeof bad_regs); corbDone = 0; said.clear(); answers = -1; thereAfter = 0; nonsense = 0;
+	badPCI = new IOPCIDevice; badPCI->bar = bad_regs; badPCI->configWrite16(0, 0x8086);
+	*(UInt16 *)(bad_regs + HDA_GCAP) = 0x4401; *(UInt16 *)(bad_regs + HDA_STATESTS) = 1; bad_regs[HDA_CORBSIZE] = bad_regs[HDA_RIRBSIZE] = 0x42;
+	dev = new AnathemaHDADevice;
+}
+static void gone(const char *when)	// nothing of it may write into memory now
+{
+	ok(!(*(UInt32 *)(bad_regs + HDA_GCTL) & HDA_GCTL_CRST) && !(bad_regs[HDA_CORBCTL] & HDA_CORBCTL_CORBRUN) && !(bad_regs[HDA_RIRBCTL] & HDA_RIRBCTL_RIRBDMAEN) && !*(UInt32 *)(bad_regs + HDA_INTCTL),
+	   "%s: the controller still works (GCTL %x, CORBCTL %x, RIRBCTL %x)", when, *(UInt32 *)(bad_regs + HDA_GCTL), bad_regs[HDA_CORBCTL], bad_regs[HDA_RIRBCTL]);
+	dev = nullptr;
+}
+static int lines(const char *what) { int n = 0; for (size_t at = 0; (at = said.find(what, at)) != std::string::npos; at++) n++; return n; }
+static void again() { if (dev->again->armed) { dev->again->armed = false; AnathemaHDADevice::againTimer(dev, dev->again); } }
+static void allFaults()
+{
+	const Codec good = desktop; uint64_t t;
+	quiet = !only;
+	// the interrupt line stays up: off after a few looks, on again after pauses that grow, one line in the log
+	who = "stuck interrupt"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start");
+	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart();
+	UInt32 on = dev->intctl; int pause = 0;
+	for (int i = 0; i < 20; i++) {
+		*(UInt32 *)(bad_regs + HDA_INTSTS) = on | HDA_INTSTS_CIS;
+		if (AnathemaHDADevice::interruptFilter(dev, dev->irq)) AnathemaHDADevice::interrupt(dev, dev->irq, 1);
+		if (!ok(!dev->r32(HDA_INTCTL), "still on after look %d", i)) break;
+		ok(dev->again->armed && dev->again->ms >= pause && dev->again->ms <= 1000, "pause of %d ms after %d", dev->again->ms, pause); pause = dev->again->ms;
+		again(); ok(dev->r32(HDA_INTCTL) == on, "not on again");
+	}
+	ok(lines("does not go away") == 1, "%d lines", lines("does not go away"));
+	// all ones: no interrupt of ours, no time stamps
+	*(UInt32 *)(bad_regs + HDA_INTSTS) = 0xffffffff; UInt32 turns = out->wraps; memset((void *)(dev->regs + out->sd(0)), 0xff, 0x20);
+	ok(!AnathemaHDADevice::interruptFilter(dev, dev->irq) && out->wraps == turns, "takes all ones for its interrupt");
+	ok(out->getCurrentSampleFrame() < 65536, "a position outside the ring");
+	*(UInt32 *)(bad_regs + HDA_INTSTS) = 0; memset((void *)(dev->regs + out->sd(0)), 0, 0x20);
+
+	// it is lost while it plays, and comes back after a while
+	for (int how = 0; how < 2; how++) {
+		who = how ? "lost for good" : "lost in use"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start");
+		out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart(); IOAudioControl *vol = control(out, 1); said.clear();
+		answers = 0; t = waited; spun = 0;
+		for (int i = 0; i < 50; i++) turn(vol, vol->hi - i % 5);
+		ok(waited - t < 400000 && spun < 40000, "50 volume keys take %d ms, %d of them busy", int((waited - t) / 1000), int(spun / 1000));
+		ok(lines("does not answer any more") == 1, "%d lines", lines("does not answer any more"));
+		t = waited; for (int i = 0; i < 3; i++) again(); ok(waited - t < 1500000, "looking three times takes %d ms", int((waited - t) / 1000));
+		if (!how) {
+			answers = -1; again();
+			ok(!dev->asleep && (dev->r8(out->sd(HDA_SD_CTL)) & HDA_SD_CTL_RUN), "what played does not go on");
+			std::vector<int> pins; int heard = 0; for (auto &[nid, w] : chip.n) if ((w.w >> 20 & 15) == 4 && heardAt(nid) != kSilent) heard++;
+			ok(heard, "silent after it came back"); ok(!dev->again->armed, "still looking");
+		} else { for (int i = 0; i < 50; i++) again(); ok(!dev->again->armed, "it is looked for without end"); }
+		answers = -1;
+	}
+
+	// stopped, twice, and started without success
+	who = "stop"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start"); dev->engines[kAnaHDAOutput]->performAudioEngineStart();
+	dev->stop(badPCI); dev->stop(badPCI); t = waited; UInt32 r; ok(!dev->command(0x000f0000, &r) && waited == t, "a verb after the end");
+	dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr); dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
+	dev->release(); gone("stopped");
+	who = "failed start"; chip = good; newMachine(); answers = 0; t = waited; ok(!dev->initHardware(badPCI), "starts without a codec"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
+	dev->release(); gone("a start that failed");
+
+	// unloaded by hand: the next load finds the device, wherever it sits, and what macOS can reset is left to macOS
+	who = "loaded again";
+	for (int where = 0; where < 6; where++) {
+		static const char *const place[] = {"on bus 0", "with a reset of its own", "behind a bridge", "not at full power", "pulled out", "a driver only tried"};
+		chip = good; newMachine(); IOPCIBridge bus = {}; IOPCIDevice port = {}; bus.above = where == 2 ? &port : nullptr;
+		badPCI->above = &bus; badPCI->below = dev; badPCI->power = 2; badPCI->flr = where == 1;
+		ok(dev->initHardware(badPCI), "no start"); dev->ending = where != 5; dev->stop(badPCI);
+		if (where == 3) badPCI->power = 0;
+		badPCI->ending = where == 4; dev->detach(badPCI);
+		ok(badPCI->asked == (where == 0), "%s: %d resets asked for", place[where], badPCI->asked);
+		badPCI->power = 2; if (where != 3) ok(!badPCI->getResources(), "%s: the next load finds no device", place[where]);
+		dev->release(); gone("unloaded");
+	}
+
+	// nonsense from the codec, silence after some verbs, memory that runs out
+	who = "nonsense"; srand(getenv("SEED") ? atoi(getenv("SEED")) : 3);
+	for (int i = 0; i < 1500; i++) {
+		chip = everyChip[i % everyChip.size()]; newMachine(); nonsense = i % 3 ? 1 + i % 60 : 0; if (i % 5 == 0) answers = rand() % 900; if (i % 7 == 0) failAlloc = 1 + rand() % 120;
+		t = waited; alarm(20); bool up = dev->initHardware(badPCI);
+		if (up) for (int k = 0; k < ANA_HDA_ENGINES; k++) if (dev->engines[k]) { dev->engines[k]->performAudioEngineStart(); if (IOAudioControl *v = control(dev->engines[k], 1)) turn(v, v->hi); dev->engines[k]->performAudioEngineStop(); }
+		alarm(0); failAlloc = 0;
+		if (!ok(waited - t < 6000000, "round %d takes %d ms", i, int((waited - t) / 1000))) break;
+		dev->stop(badPCI); dev->release(); gone("nonsense");
+	}
+	nonsense = 0; answers = -1; chip = good;
+
+	// each single thing the start asks for is refused once
+	who = "no memory";
+	for (int n = 1;; n++) {
+		newMachine(); failAlloc = n; bool up = dev->initHardware(badPCI); const bool refused = !failAlloc; failAlloc = 0;
+		ok(up || lines("AnathemaHDA:") > 0, "refusal %d: the start fails without a word", n);
+		if (up) dev->stop(badPCI);
+		dev->release(); gone("no memory");
+		ok(badPCI->refs == 1, "refusal %d: the PCI device has %d holders afterwards, not 1", n, badPCI->refs);
+		if (!refused) { ok(n > 6, "only %d things were refused", n - 1); break; }
+	}
+}

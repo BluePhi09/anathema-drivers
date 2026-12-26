@@ -1,5 +1,6 @@
 #include "AnathemaHDA.h"
 #include "../shared/dma_low.h"
+#include "../shared/pci_again.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
@@ -22,7 +23,20 @@ static const SInt32 kStartQuarterDB = -80;	// volume before macOS has set one: -
 
 static const UInt32 kGiveUp = 8;		// verbs without an answer in a row: a codec that is gone would hold up the wake for 10 s
 
-#define WAIT_FOR(cond) ({ int w_ = 1000; while (!(cond) && --w_) IODelay(10); (cond); })
+static const UInt32 kStuckMs = 10, kStuckMostMs = 1000;
+static const UInt32 kAgainMs = 1000;		// after 1, 2, 4, 8 and 16 s it is looked for again
+static const UInt32 kAgainTimes = 5;
+
+// 10 ms at most. A chip that answers does so in the first; without one no processor should be kept busy for the rest
+static inline void waitStep(int i)
+{
+	if (i < 100)
+		IODelay(10);
+	else
+		IOSleep(1);
+}
+static const int kWaitSteps = 109;
+#define WAIT_FOR(cond) ({ for (int w_ = 0; w_ < kWaitSteps && !(cond); w_++) waitStep(w_); (cond); })
 
 // --- what azalia/ needs from us -----------------------------------------------
 
@@ -179,10 +193,10 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 		corb[wp] = v;
 		__asm__ volatile("sfence" ::: "memory");
 		w16(HDA_CORBWP, wp);
-		for (int i = 0; i < 1000 && !ok; i++) {
+		for (int i = 0; i < kWaitSteps && !ok; i++) {
 			w8(HDA_RIRBSTS, HDA_RIRBSTS_RIRBOIS | HDA_RIRBSTS_RINTFL);
 			if (!(ok = pollRing(resp, v >> 28)))
-				IODelay(10);
+				waitStep(i);
 		}
 		if (!ok && !spare) {
 			LOG("CORB/RIRB timed out, switching to immediate commands");
@@ -202,8 +216,13 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 	IOLockUnlock(cmdLock);
 	if (ok)
 		unanswered = 0;
-	else if (!spare && ++unanswered >= kGiveUp && waking)
+	else if (!spare && (++unanswered >= kGiveUp || r32(HDA_GCTL) == 0xffffffff) && (waking || irq) && !asleep) {
 		asleep = true;
+		if (!waking) {	// in use: on battery or by a fault its power went
+			LOG("the codec does not answer any more (GCTL %08x)", r32(HDA_GCTL));
+			lookAgain();
+		}
+	}
 	if (more && irq)	// its interrupt has been answered here
 		irq->signalInterrupt();
 	return ok;
@@ -219,9 +238,9 @@ bool AnathemaHDADevice::interruptFilter(OSObject *owner, IOFilterInterruptEventS
 
 	// a message is sent when the status goes from nothing to something, so leave nothing behind
 	for (int i = 0; i < 8; i++) {
-		UInt32 sts = d->r32(HDA_INTSTS) & d->intctl;
-		if (sts == 0xFFFFFFFF || !(sts & (HDA_INTSTS_SIS | HDA_INTSTS_CIS)))
-			break;
+		UInt32 raw = d->r32(HDA_INTSTS), sts = raw & d->intctl;
+		if (raw == 0xFFFFFFFF || !(sts & (HDA_INTSTS_SIS | HDA_INTSTS_CIS)))	// all ones: it has no power
+			return codecToo;
 		for (int k = 0; k < ANA_HDA_ENGINES; k++)
 			if (d->engines[k] && (sts & (1u << d->engines[k]->index)))
 				d->engines[k]->streamInterrupt();
@@ -230,7 +249,10 @@ bool AnathemaHDADevice::interruptFilter(OSObject *owner, IOFilterInterruptEventS
 			codecToo = true;
 		}
 	}
-	return codecToo;
+	// a line that stays up would keep a processor here for ever: off, and on again after a pause that grows
+	d->w32(HDA_INTCTL, 0);
+	d->stuck = true;
+	return true;
 }
 
 // on the work loop: what the codec had to say unasked
@@ -241,6 +263,13 @@ void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int
 
 	if (d->asleep)
 		return;
+	if (d->stuck) {
+		d->stuck = false;
+		if (!d->stuckPause)
+			LOG("an interrupt does not go away: pauses from now on");
+		d->stuckPause = d->stuckPause ? IOMin(d->stuckPause * 2, kStuckMostMs) : kStuckMs;
+		d->again->setTimeoutMS(d->stuckPause);
+	}
 	IOLockLock(d->cmdLock);
 	d->pollRing(nullptr);
 	IOLockUnlock(d->cmdLock);
@@ -270,6 +299,31 @@ void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
 		d->jacksChanged(false);
 }
 
+void AnathemaHDADevice::lookAgain()
+{
+	w32(HDA_INTCTL, 0);
+	lost = true;
+	tries = 0;
+	again->setTimeoutMS(kAgainMs);
+}
+
+void AnathemaHDADevice::againTimer(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (!d->asleep) {
+		d->w32(HDA_INTCTL, d->intctl);	// after a stuck interrupt
+	} else if (d->lost) {
+		if (d->bringBack(1)) {
+			for (int i = 0; i < ANA_HDA_ENGINES; i++)	// what played goes on
+				if (d->engines[i] && d->engines[i]->running)
+					d->engines[i]->performAudioEngineStart();
+		} else if (++d->tries < kAgainTimes) {
+			d->again->setTimeoutMS(kAgainMs << d->tries);
+		}
+	}
+}
+
 void AnathemaHDADevice::tearDownInterrupt()
 {
 	if (regs)
@@ -283,6 +337,11 @@ void AnathemaHDADevice::tearDownInterrupt()
 		jackDelay->cancelTimeout();
 		getWorkLoop()->removeEventSource(jackDelay);
 		OSSafeReleaseNULL(jackDelay);
+	}
+	if (again) {
+		again->cancelTimeout();
+		getWorkLoop()->removeEventSource(again);
+		OSSafeReleaseNULL(again);
 	}
 	if (screenDelay) {
 		screenDelay->cancelTimeout();
@@ -309,10 +368,13 @@ bool AnathemaHDADevice::setUpInterrupt()
 	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, interrupt, interruptFilter, pci, index);
 	jackDelay = IOTimerEventSource::timerEventSource(this, jackTimer);
 	screenDelay = IOTimerEventSource::timerEventSource(this, screenTimer);
-	if (!irq || !jackDelay || !screenDelay || getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
+	again = IOTimerEventSource::timerEventSource(this, againTimer);
+	if (!irq || !jackDelay || !screenDelay || !again || getWorkLoop()->addEventSource(again) != kIOReturnSuccess ||
+	    getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(screenDelay) != kIOReturnSuccess)
 		return false;
+	stuckPause = 0;
 	irq->enable();
 	intctl = HDA_INTCTL_GIE | HDA_INTCTL_CIE;
 	w32(HDA_INTCTL, intctl);
@@ -870,17 +932,24 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 			return false;
 		}
 	}
-	if (!IOAudioDevice::initHardware(provider))
+	if (!IOAudioDevice::initHardware(provider)) {
+		LOG("the audio family refused the start");
 		return false;
+	}
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	cmdLock = IOLockAlloc();
-	if (!pci || !cmdLock)
+	if (!pci || !cmdLock) {
+		LOG("no PCI device or no lock");
+		pci = nullptr;	// not retained yet: free() must not give it back
 		return false;
+	}
 	pci->retain();
 	setUpPCI();
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-	if (!map)
+	if (!map) {
+		LOG("the registers cannot be mapped");
 		return false;
+	}
 	regs = (volatile UInt8 *)map->getVirtualAddress();
 
 	if (!resetController()) {
@@ -952,27 +1021,13 @@ bool AnathemaHDADevice::wakeCodec()
 	return !asleep;
 }
 
-// System sleep takes the controller's and the codec's power. The family stops the engines before this and starts them
-// again after it, which programs the streams; the link, the rings and the codec are set up here. Idle and active are
-// the same to us.
-IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *)
+// the link, the rings and the codec from nothing
+bool AnathemaHDADevice::bringBack(int times)
 {
-	if (!irq || (from == kIOAudioDeviceSleep) == (to == kIOAudioDeviceSleep))
-		return kIOReturnSuccess;
-	if (to == kIOAudioDeviceSleep) {
-		jackDelay->cancelTimeout();
-		screenDelay->cancelTimeout();
-		w32(HDA_INTCTL, 0);
-		w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_UNSOL);
-		w8(HDA_CORBCTL, 0);
-		w8(HDA_RIRBCTL, 0);
-		asleep = true;	// a verb from now on would only time out, and leave us with immediate commands
-		return kIOReturnSuccess;
-	}
 	setUpPCI();
 	bool ok = false;
 	waking = true;
-	for (int i = 0; i < 3 && !ok; i++) {
+	for (int i = 0; i < times && !ok; i++) {
 		ok = resetController();
 		w32(HDA_INTCTL, 0);
 		unsolRead = unsolWrite;
@@ -984,15 +1039,41 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 	waking = false;
 	if (codecOpen)
 		wakeHDMI(ok);
-	asleep = !ok;	// then nothing waits for it, and the next sleep and wake is another chance
+	asleep = !ok;	// then nothing waits for it
+	lost = !ok;
 	if (ok) {
+		stuck = false;
 		w32(HDA_INTCTL, intctl);
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
 		if (hdmi.there())	// a graphics driver needs its time after a wake, and the output should not go meanwhile
 			screenDelay->setTimeoutMS(kScreenGoneMs);
-	} else {
+	}
+	return ok;
+}
+
+// System sleep takes the controller's and the codec's power. The family stops the engines before this and starts them
+// again after it, which programs the streams; the link, the rings and the codec are set up here. Idle and active are
+// the same to us.
+IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *)
+{
+	if (!irq || (from == kIOAudioDeviceSleep) == (to == kIOAudioDeviceSleep))
+		return kIOReturnSuccess;
+	if (to == kIOAudioDeviceSleep) {
+		jackDelay->cancelTimeout();
+		screenDelay->cancelTimeout();
+		again->cancelTimeout();
+		lost = false;
+		w32(HDA_INTCTL, 0);
+		w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_UNSOL);
+		w8(HDA_CORBCTL, 0);
+		w8(HDA_RIRBCTL, 0);
+		asleep = true;	// a verb from now on would only time out, and leave us with immediate commands
+		return kIOReturnSuccess;
+	}
+	if (!bringBack(3)) {
 		LOG("wake: the codec did not come back (GCTL %08x, STATESTS %04x)", r32(HDA_GCTL), r16(HDA_STATESTS));
+		lookAgain();
 	}
 	return kIOReturnSuccess;	// an error here would hold up the machine's wake
 }
@@ -1001,14 +1082,34 @@ void AnathemaHDADevice::stop(IOService *provider)
 {
 	IOAudioDevice::stop(provider);
 	tearDownInterrupt();
-	if (regs) {
-		w8(HDA_CORBCTL, 0);
-		w8(HDA_RIRBCTL, 0);
-	}
+	quiet();
+}
+
+void AnathemaHDADevice::detach(IOService *provider)
+{
+	IOAudioDevice::detach(provider);
+	anaPCIAgain(this, provider);
+}
+
+// it writes no answer and no sound any more into memory that goes, and nobody waits for it: also after a start that
+// failed, for which only free() is called
+void AnathemaHDADevice::quiet()
+{
+	asleep = true;
+	if (!regs || over)
+		return;
+	over = true;
+	w32(HDA_INTCTL, 0);
+	w8(HDA_CORBCTL, 0);
+	w8(HDA_RIRBCTL, 0);
+	w32(HDA_GCTL, 0);	// reset: the streams stop too, even one that ignored its own switch
+	WAIT_FOR(!(r32(HDA_GCTL) & HDA_GCTL_CRST));
+	pci->setBusMasterEnable(false);
 }
 
 void AnathemaHDADevice::free()
 {
+	quiet();
 	for (int i = 0; i < ANA_HDA_ENGINES; i++)
 		OSSafeReleaseNULL(engines[i]);
 	if (codecOpen)
@@ -1215,6 +1316,8 @@ void AnathemaHDAEngine::streamInterrupt()
 		// The interrupt may be late, and CoreAudio takes the time stamp for the moment the buffer started over:
 		// go back by as much as the stream has moved on since. The position may also still be short of the end.
 		SInt64 frames = hda->r32(sd(HDA_SD_LPIB)) / frameBytes;
+		if (frames > kFrames)	// no position in this ring
+			frames = 0;
 		if (frames > kFrames / 2)
 			frames -= kFrames;
 		UInt64 off = 0;

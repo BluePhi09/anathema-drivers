@@ -14,6 +14,7 @@ extern "C" {
 #include "accommon.h"
 void bcopy_phys(addr64_t from, addr64_t to, vm_size_t bytes);
 void ml_phys_write_word_64(addr64_t paddr, unsigned int data);
+unsigned int ml_phys_read_word_64(addr64_t paddr);
 vm_offset_t acpi_install_wake_handler(void);
 extern const uint8_t ana_s3_block[], ana_s3_block_end[], ana_s3_low[], ana_s3_low_end[];
 }
@@ -24,7 +25,7 @@ extern const uint8_t ana_s3_block[], ana_s3_block_end[], ana_s3_low[], ana_s3_lo
 #define LOW_PA 0x2900
 #define BLOCK_CODE 0x7000       // in the loader's block: behind the page tables, its GDT unused here
 
-// Offsets in the block's page that C fills in: 16 PM1 ports and values, 48 the regions, 304 the GDT, 344 its pointer.
+// Offsets in the block's page that C fills in: 16 PM1 ports and values, 44 whether S3 never came (written here), 48 the regions, 304 the GDT, 344 its pointer.
 __asm__(
 "   .data\n"
 "   .p2align 4\n"
@@ -61,11 +62,14 @@ __asm__(
 "   addl $16, %ebp\n decl %edx\n jmp 1b\n"
 "2: wbinvd\n"
 "   movl 16(%ebx), %edx\n movl 20(%ebx), %eax\n outw %ax, %dx\n"
+"   movl $5000000, %esi\n"                       // reads of a port take most of a microsecond: some seconds
 "   movl 24(%ebx), %edx\n testl %edx, %edx\n jz 3f\n movl 28(%ebx), %eax\n outw %ax, %dx\n"
-"3: pause\n"                                    // still here: WAK_STS says a wake event was there first
+"3: pause\n"                                    // still here: WAK_STS says a wake event was there first, or this PC
+                                               // does not do what its _S3 says: awake again, not dark for ever
 "   movl 32(%ebx), %edx\n inw %dx, %ax\n movl %eax, %ecx\n"
 "   movl 36(%ebx), %edx\n testl %edx, %edx\n jz 4f\n inw %dx, %ax\n orl %eax, %ecx\n"
-"4: testl $0x8000, %ecx\n jz 3b\n"
+"4: testl $0x8000, %ecx\n jnz Lwake\n decl %esi\n jnz 3b\n"
+"   movl $1, 44(%ebx)\n"                         // anacpiNeverSlept
 "Lwake:\n"
 "   cld\n"
 "   leal 48(%ebx), %ebp\n movl 40(%ebx), %edx\n"
@@ -166,6 +170,9 @@ uint64_t anacpiWakeVector(void) {
     ml_phys_write_word_64(page + 40, gRegionCount);
     return LOW_PA;
 }
+
+// after a sleep: the machine did not go to S3 when asked, and nothing had woken it either; it only gave up waiting
+bool anacpiNeverSlept(void) { return gBlock && ml_phys_read_word_64(gBlock + BLOCK_CODE + 44) == 1; }
 
 // the write that starts S3 (ACPICA's hook, with the values for PM1 control); it does not come back
 void anacpiEnterLow(uint32_t pm1a, uint32_t pm1b) {

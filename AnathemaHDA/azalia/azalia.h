@@ -489,6 +489,8 @@ extern "C" {
 #define HDA_MAX_CHANNELS	16
 #define HDA_MAX_SENSE_PINS	16
 #define HDA_MAX_CODECS		15
+#define AZ_NODES		256	/* Anathema: a node number is 7 bits, 8 with room */
+#define AZ_CONNS		31	/* connections kept: the mixers have a bit for each */
 
 #define AZ_MAX_VOL_SLAVES	16
 #define AZ_TAG_SPKR		0x01

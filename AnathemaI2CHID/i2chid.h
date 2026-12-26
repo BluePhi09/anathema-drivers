@@ -35,7 +35,8 @@ static inline void dw_w(DWBus *b, uint32_t r, uint32_t v) { b->write(b->ctx, r, 
 /* One wait for the bus. A transfer moves a byte every 25 to 90 us, so the first waits are short and `delay` spins; a bus
  * where nothing has moved for 2 ms is stuck more often than not, and spinning out its time limit would keep a processor
  * busy for 100 ms at every read. From DW_NAP_US on `delay` is to sleep. Returns the time waited so far. */
-enum { DW_SPIN_US = 25, DW_SPIN_FOR_US = 2000, DW_NAP_US = 1000, DW_ENABLE_LIMIT_US = 12500, DW_TRANSFER_LIMIT_US = 100000 };
+enum { DW_SPIN_US = 25, DW_SPIN_FOR_US = 2000, DW_NAP_US = 1000, DW_ENABLE_LIMIT_US = 12500, DW_TRANSFER_LIMIT_US = 100000,
+       DW_BYTE_LIMIT_US = 200 };      /* on top for each byte: a bus that crawls is as bad as one that stands still */
 static inline uint32_t dw_wait(DWBus *b, uint32_t waited) {
     uint32_t us = b->patient || waited >= DW_SPIN_FOR_US ? DW_NAP_US : DW_SPIN_US;
     b->delay(b->ctx, us);
@@ -79,7 +80,9 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
     b->stuck = false;
     if (!total) return 0;
     (void)dw_r(b, DW_CLR_INTR);
-    for (uint32_t waited = 0; waited < DW_TRANSFER_LIMIT_US;) {
+    const uint64_t most = DW_TRANSFER_LIMIT_US + (uint64_t)total * DW_BYTE_LIMIT_US;
+    uint64_t all = 0;
+    for (uint32_t waited = 0; waited < DW_TRANSFER_LIMIT_US && all < most;) {
         int moved = 0;
         while (sent < total && dw_r(b, DW_TXFLR) < tx_depth) {
             uint32_t cmd;
@@ -97,7 +100,9 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
         while (got < rn && dw_r(b, DW_RXFLR)) { r[got++] = (uint8_t)dw_r(b, DW_DATA_CMD); moved = 1; }
         if (dw_r(b, DW_TX_ABRT_SOURCE)) { (void)dw_r(b, DW_CLR_INTR); return 0; }    /* no acknowledge etc */
         if (sent == total && got == rn && !(dw_r(b, DW_STATUS) & 1)) return 1;
+        const uint32_t before = moved ? 0 : waited;
         waited = moved ? 0 : dw_wait(b, waited);
+        all += moved ? DW_SPIN_US : waited - before;
     }
     b->stuck = true;
     return 0;
