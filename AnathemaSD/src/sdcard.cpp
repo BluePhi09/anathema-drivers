@@ -120,6 +120,8 @@ int SDCard::identify()
 	else if (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_1_0 && SD_CSD_READ_BL_LEN(fCSD) >= 9 && SD_CSD_READ_BL_LEN(fCSD) <= 11)
 		blocks = (uint64_t)(SD_CSD_C_SIZE(fCSD) + 1) << (SD_CSD_C_SIZE_MULT(fCSD) + 2 + SD_CSD_READ_BL_LEN(fCSD) - 9);
 	else return SD_EINVAL;
+	/* Both say how the card counts, blocks or bytes. A wrong answer here would write to the wrong place. */
+	if (fHC != (SD_CSD_CSDVER(fCSD) == SD_CSD_CSDVER_2_0)) return SD_EIO;
 	fReadOnly = !fHost->writable() || SD_CSD_PERM_WRITE_PROTECT(fCSD) || SD_CSD_TMP_WRITE_PROTECT(fCSD) || !(ccc & SD_CSD_CCC_BW);
 
 	if ((e = cmd(MMC_SELECT_CARD, MMC_ARG_RCA(fRCA), SD_R1, r)) || (e = cmd(MMC_SEND_STATUS, MMC_ARG_RCA(fRCA), SD_R1, r))) return e;
