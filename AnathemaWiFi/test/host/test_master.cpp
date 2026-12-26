@@ -43,6 +43,7 @@ unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} cons
 #endif
 
 #include "two.h"
+#include "power_gone.h"
 
 static IOPCIDevice *pci;
 static int ons, offs, msis;
@@ -155,6 +156,7 @@ int main()
 		stopped = false; put(CSR_RESET, 0);
 		NEED(b->powerOn() != kWiFiOK && ons == 1, "%s: on %d times in a start", c.name, ons);
 		OFF("after a failed start");
+		NEED(powerGone(b, pci), "%s: a slot without power for a moment: no configuration afterwards", c.name);
 		allDowns(b);
 		downsDuring(b);
 		ons = 0; b->blockRadio(kRadioSwitchedOff);      /* a stopped card still reports its radio switch */
@@ -193,6 +195,7 @@ int main()
 	stopped = false;
 	NEED(b->powerOn() != kWiFiOK && ons == 1, "on %d times in a start", ons);
 	OFF("after a failed start");
+	NEED(powerGone(b, pci), "a slot without power for a moment: no configuration afterwards");
 	allDowns(b);
 	downsDuring(b);
 	b->parked = b->dmaOn = true; pci->cfg[kIOPCIConfigCommand] |= 4;
@@ -223,6 +226,8 @@ int main()
 	NEED(b->powerOn() == kWiFiOK && pci->master(), "no start");
 	b->powerOff();
 	OFF("after powerOff()");
+	NEED(powerGone(b, pci) && b->isPoweredOn(), "a slot without power for a moment: no configuration afterwards");
+	b->powerOff();
 	allDowns(b);
 	cardUp = [] { for (int i = 0; i < 40; i++) { if (i == 5) qwx_glue_bus_master(on); IOSleep(10); } return fails; };
 	downsDuring(b);

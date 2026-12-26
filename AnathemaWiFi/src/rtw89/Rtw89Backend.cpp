@@ -36,6 +36,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "rtw89_cards.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
@@ -150,6 +151,7 @@ private:
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
 	StartGate gate;                                         /* powerOn() or powerOff() runs: the driver may not be freed */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -673,7 +675,7 @@ void Rtw89Backend::unprobe()
 
 int Rtw89Backend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
 }
 
 int Rtw89Backend::start()

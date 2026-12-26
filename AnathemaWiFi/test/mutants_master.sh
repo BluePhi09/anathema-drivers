@@ -52,5 +52,8 @@ for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do
 	try $m 'gate.off(asleep, [this] { stopCard(); }, [] {});' 'stopCard();'
 done
 try QUALCOMM $W '		undo();' ''            # (the other two never get through a start here: nothing to undo)
+for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do
+	try $m 'back.start(pci, [this] { return start(); })' 'start()'
+done
 [ $bad = 0 ] && echo "mutants_master: $n of $n caught"
 exit $bad

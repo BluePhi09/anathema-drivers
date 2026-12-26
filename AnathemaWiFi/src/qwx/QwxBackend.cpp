@@ -45,6 +45,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/card_back.h"
 #include "../mlme/start_gate.h"
 
 extern "C" void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -187,6 +188,7 @@ public:
 	volatile bool asleep = false;
 	bool slept = false;                                     /* went to sleep with the card in use */
 	StartGate gate;                                         /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 
 	/* under cardLock */
@@ -1437,7 +1439,7 @@ int QwxBackend::sendEapol(const uint8_t *eapol, size_t len)
 
 int QwxBackend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
 }
 
 int QwxBackend::start()
