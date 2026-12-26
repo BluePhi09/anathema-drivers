@@ -175,7 +175,8 @@ rge_reset(struct rge_softc *sc)
 			break;
 	}
 	if (i == RGE_TIMEOUT) {
-		printf("%s: reset never completed!\n", sc->sc_dev.dv_xname);
+		if (!rge_gone(sc))
+			printf("%s: reset never completed!\n", sc->sc_dev.dv_xname);
 		return (ETIMEDOUT);
 	}
 
@@ -299,11 +300,13 @@ rge_phy_config(struct rge_softc *sc)
 	RGE_PHY_CLRBIT(sc, 0xa5d4, val);
 	rge_write_phy(sc, 0, MII_BMCR, BMCR_RESET | BMCR_AUTOEN |
 	    BMCR_STARTNEG);
-	for (i = 0; i < 2500; i++) {
+	for (i = 0; i < 2500 && !rge_dead(sc); i++) {
 		if (!(rge_read_phy(sc, 0, MII_BMCR) & BMCR_RESET))
 			break;
 		DELAY(1000);
 	}
+	if (rge_dead(sc))
+		return (ETIMEDOUT);
 	if (i == 2500) {
 		printf("%s: PHY reset failed\n", sc->sc_dev.dv_xname);
 		return (ETIMEDOUT);
@@ -997,7 +1000,7 @@ rge_patch_phy_mcu(struct rge_softc *sc, int set)
 		}
 		DELAY(100);
 	}
-	if (i == 1000)
+	if (i == 1000 && !rge_dead(sc))
 		printf("%s: timeout waiting to patch phy mcu\n",
 		    sc->sc_dev.dv_xname);
 }
@@ -1144,6 +1147,20 @@ rge_exit_oob(struct rge_softc *sc)
 	return (0);
 }
 
+/* how often to look whether an access has ended, once a microsecond; and what came of it */
+static int
+rge_tries(struct rge_softc *sc)
+{
+	return (rge_dead(sc) ? 1 : 20000);
+}
+
+static void
+rge_waited(struct rge_softc *sc, int i)
+{
+	if (i >= 20000)
+		sc->sc_waitfails++;
+}
+
 void
 rge_write_csi(struct rge_softc *sc, uint32_t reg, uint32_t val)
 {
@@ -1153,11 +1170,12 @@ rge_write_csi(struct rge_softc *sc, uint32_t reg, uint32_t val)
 	RGE_WRITE_4(sc, RGE_CSIAR, (reg & RGE_CSIAR_ADDR_MASK) |
 	    (RGE_CSIAR_BYTE_EN << RGE_CSIAR_BYTE_EN_SHIFT) | RGE_CSIAR_BUSY);
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		 DELAY(1);
 		 if (!(RGE_READ_4(sc, RGE_CSIAR) & RGE_CSIAR_BUSY))
 			break;
 	}
+	rge_waited(sc, i);
 
 	DELAY(20);
 }
@@ -1170,11 +1188,12 @@ rge_read_csi(struct rge_softc *sc, uint32_t reg)
 	RGE_WRITE_4(sc, RGE_CSIAR, (reg & RGE_CSIAR_ADDR_MASK) |
 	    (RGE_CSIAR_BYTE_EN << RGE_CSIAR_BYTE_EN_SHIFT));
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		 DELAY(1);
 		 if (RGE_READ_4(sc, RGE_CSIAR) & RGE_CSIAR_BUSY)
 			break;
 	}
+	rge_waited(sc, i);
 
 	DELAY(20);
 
@@ -1213,11 +1232,12 @@ rge_write_ephy(struct rge_softc *sc, uint16_t reg, uint16_t val)
 	tmp |= RGE_EPHYAR_BUSY | (val & RGE_EPHYAR_DATA_MASK);
 	RGE_WRITE_4(sc, RGE_EPHYAR, tmp);
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		DELAY(1);
 		if (!(RGE_READ_4(sc, RGE_EPHYAR) & RGE_EPHYAR_BUSY))
 			break;
 	}
+	rge_waited(sc, i);
 
 	DELAY(20);
 }
@@ -1231,12 +1251,13 @@ rge_read_ephy(struct rge_softc *sc, uint16_t reg)
 	val = (reg & RGE_EPHYAR_ADDR_MASK) << RGE_EPHYAR_ADDR_SHIFT;
 	RGE_WRITE_4(sc, RGE_EPHYAR, val);
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		DELAY(1);
 		val = RGE_READ_4(sc, RGE_EPHYAR);
 		if (val & RGE_EPHYAR_BUSY)
 			break;
 	}
+	rge_waited(sc, i);
 
 	DELAY(20);
 
@@ -1283,11 +1304,12 @@ rge_write_phy_ocp(struct rge_softc *sc, uint16_t reg, uint16_t val)
 	tmp |= RGE_PHYOCP_BUSY | val;
 	RGE_WRITE_4(sc, RGE_PHYOCP, tmp);
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		DELAY(1);
 		if (!(RGE_READ_4(sc, RGE_PHYOCP) & RGE_PHYOCP_BUSY))
 			break;
 	}
+	rge_waited(sc, i);
 }
 
 uint16_t
@@ -1299,12 +1321,13 @@ rge_read_phy_ocp(struct rge_softc *sc, uint16_t reg)
 	val = (reg >> 1) << RGE_PHYOCP_ADDR_SHIFT;
 	RGE_WRITE_4(sc, RGE_PHYOCP, val);
 
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < rge_tries(sc); i++) {
 		DELAY(1);
 		val = RGE_READ_4(sc, RGE_PHYOCP);
 		if (val & RGE_PHYOCP_BUSY)
 			break;
 	}
+	rge_waited(sc, i);
 
 	return (val & RGE_PHYOCP_DATA_MASK);
 }
@@ -1312,7 +1335,16 @@ rge_read_phy_ocp(struct rge_softc *sc, uint16_t reg)
 int
 rge_get_link_status(struct rge_softc *sc)
 {
-	return ((RGE_READ_2(sc, RGE_PHYSTAT) & RGE_PHYSTAT_LINK) ? 1 : 0);
+	uint16_t status = RGE_READ_2(sc, RGE_PHYSTAT);
+
+	return (status != 0xffff && (status & RGE_PHYSTAT_LINK) ? 1 : 0);
+}
+
+/* the card no longer answers: every register reads as ones */
+int
+rge_gone(struct rge_softc *sc)
+{
+	return (RGE_READ_4(sc, RGE_TXCFG) == 0xffffffff);
 }
 
 /* ---- if_rge.c, the parts that meet the OS: adapted to fixed buffers and the IOKit side ---- */
@@ -1582,7 +1614,10 @@ rge_init(struct rge_softc *sc)
 	uint32_t rxconf, val;
 	int i, num_miti;
 
+	sc->sc_waitfails = 0;
 	rge_stop(sc);
+	if (rge_gone(sc))
+		return (ENXIO);
 
 	/* Set MAC address. */
 	rge_set_macaddr(sc, sc->sc_enaddr);
@@ -1594,7 +1629,7 @@ rge_init(struct rge_softc *sc)
 	if (rge_chipinit(sc))
 		return (ETIMEDOUT);
 
-	if (rge_phy_config(sc))
+	if (rge_phy_config(sc) || rge_dead(sc))
 		return (ETIMEDOUT);
 
 	/* what the PHY says its microcode is now: a load that did not take shows here */
@@ -2270,7 +2305,7 @@ rge_intr(struct rge_softc *sc)
 		rv |= rge_txeof(sc);
 
 		if (status & RGE_ISR_SYSTEM_ERR) {
-			rge_init(sc);
+			rge_fault(sc);
 			sc->sc_txdone(sc->sc_ctx);	/* an output queue that waited for the old ring goes on */
 			return (1);
 		}
@@ -2303,6 +2338,8 @@ rge_intr(struct rge_softc *sc)
 		rge_setup_intr(sc, RGE_IMTYPE_SIM);
 	}
 
+	if (!rv && !(status & RGE_ISR_LINKCHG) && ++sc->sc_idleintrs > RGE_IDLE_INTRS)
+		return (claimed);	/* a status bit that never clears: rge_tick turns them on again */
 	RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
 
 	return (claimed);
@@ -2328,6 +2365,48 @@ void
 rge_tick(struct rge_softc *sc)
 {
 	sc->sc_link = rge_get_link_status(sc);
+	sc->sc_waitfails = 0;
+	if (sc->sc_idleintrs > RGE_IDLE_INTRS && sc->sc_running)
+		RGE_WRITE_4(sc, RGE_IMR, sc->rge_intrs);
+	sc->sc_idleintrs = 0;
+}
+
+/* The running chip reports a bus error or sends nothing any more: set it up again, at once the first time. If that did not
+ * help for ten seconds it stays off, and rge_recover tries again after growing pauses. */
+void
+rge_fault(struct rge_softc *sc)
+{
+	if (anaRetryFailed(&sc->sc_retry))
+		rge_init(sc);
+	else
+		rge_stop(sc);
+}
+
+/* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
+ * when it runs again, 1 when it has for ten seconds after the log said it does not, -1 when the log should say that (once). */
+int
+rge_recover(struct rge_softc *sc)
+{
+	int first;
+
+	if (sc->sc_running) {
+		if (!rge_gone(sc)) {
+			anaRetryGood(&sc->sc_retry);
+			if (sc->sc_goneSaid && !sc->sc_retry.wait) {
+				sc->sc_goneSaid = 0;
+				return (1);
+			}
+			return (0);
+		}
+		rge_stop(sc);
+	} else if (!anaRetryDue(&sc->sc_retry))
+		return (0);
+	else if (rge_init(sc) == 0)
+		return (2);
+	anaRetryFailed(&sc->sc_retry);
+	first = !sc->sc_goneSaid;
+	sc->sc_goneSaid = 1;
+	return (first ? -1 : 0);
 }
 
 /* the tally counter dump (rge_kstat_read) */

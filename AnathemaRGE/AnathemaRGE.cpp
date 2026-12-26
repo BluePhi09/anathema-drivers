@@ -248,7 +248,7 @@ void AnathemaRGE::freeDma(DmaBlock &b) {
 
 /* the link as the MAC reports it (rge_ifmedia_sts / rge_link_state) */
 void AnathemaRGE::updateLink() {
-    int fdx = 0, speed = enabled ? rge_link_speed(&sc, &fdx) : 0;
+    int fdx = 0, speed = enabled && sc.sc_running ? rge_link_speed(&sc, &fdx) : 0;
     if (speed == linkSpeed && (!speed || fdx == linkFdx)) return;
     linkSpeed = speed;
     linkFdx = fdx;
@@ -272,7 +272,7 @@ void AnathemaRGE::updateLink() {
  * ioreg -c AnathemaRGE). Runs on the work loop. The PHY is not read while there is a link, so not under traffic. */
 void AnathemaRGE::publishState(bool readPhy) {
     char s[400];
-    if (readPhy && enabled && !asleep) rge_phy_state(&sc, &phyState);
+    if (readPhy && enabled && !asleep && sc.sc_running) rge_phy_state(&sc, &phyState);
     snprintf(s, sizeof s, "link %d %s, ups %u, downs %u; in %u, out %u, missed by the chip %u, watchdog %u; interrupts %u, "
         "of the link %u, lost %u, polling %s; PHY %04x:%04x, microcode 0x%04x (found 0x%04x), status %04x/%04x, partner %04x/%04x",
         linkSpeed, !linkSpeed ? "none" : linkFdx ? "full" : "half", linkUps, linkDowns, framesIn, framesOut,
@@ -333,6 +333,18 @@ void AnathemaRGE::kickTx(IOInterruptEventSource *, int) {
 
 void AnathemaRGE::tick(IOTimerEventSource *src) {
     if (!enabled || asleep) return;
+    if (int r = rge_recover(&sc)) {
+        if (r < 0) LOG("the card %s, trying again now and then", rge_gone(&sc) ? "no longer answers" : "cannot be set up");
+        else if (r == 1) LOG("the card works again");
+        else bzero(&lost, sizeof lost);
+        txUnkicked = 0;
+        txDone();
+    }
+    if (!sc.sc_running) {     /* nothing to serve, no register to ask */
+        updateLink();
+        src->setTimeoutMS(1000);
+        return;
+    }
     /* A board whose MSI never arrives would otherwise look like a dead network: serve the chip from here instead */
     if (rge_lost_intr(&sc, &lost)) {
         lostSeen++;
@@ -357,11 +369,11 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
      * frames wait for it then. */
     if (sc.sc_timer > 0 && linkSpeed == 0) sc.sc_timer = RGE_TX_TIMEOUT;
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
+        if (!sc.sc_retry.wait) LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
             sc.rge_txq_prodidx, sc.rge_txq_considx, RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
         watchdogs++;
         if (stats) stats->outputErrors++;
-        rge_init(&sc);
+        rge_fault(&sc);
         txUnkicked = 0;
         txDone();   /* the ring is empty now, and no interrupt will tell a stalled queue */
     }
@@ -616,7 +628,7 @@ IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
     LOG("awake");
     if (enabled) {
         bzero(&lost, sizeof lost);
-        if (rge_init(&sc) != 0) LOG("init failed after sleep");
+        rge_init(&sc);      /* a card that is not back yet: rge_recover, once a second */
         noLinkFor = 0;
         timer->setTimeoutMS(1000);
         updateLink();
@@ -643,7 +655,7 @@ IOReturn AnathemaRGE::enable(IONetworkInterface *) {
     linkSpeed = 0;
     txUnkicked = 0;
     bzero(&lost, sizeof lost);
-    if (rge_init(&sc) != 0) LOG("init failed");
+    rge_init(&sc);          /* if it fails: rge_recover, once a second */
     LOG("enabled");
     rge_phy_state(&sc, &phyState);
     LOG("PHY %04x:%04x, microcode 0x%04x (found 0x%04x)%s", phyState.id >> 16, phyState.id & 0xffff, sc.rge_rcodenow,
