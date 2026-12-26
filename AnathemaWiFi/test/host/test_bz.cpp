@@ -14,8 +14,7 @@ static void fakeWr8(uint32_t r, uint8_t v);
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
 
-static const iwl_pci_dev kGl = { 0x272b, IWL_GEN3, 0, IWL_LTR_DELAY_NONE, 0, 0, 92, 0, IWL_DEV_MLD | IWL_DEV_BZ };
-static const iwl_pci_dev kBz = { 0xa840, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 93, 12000, IWL_DEV_MLD | IWL_DEV_BZ };
+static const iwl_pci_dev &kGl = *iwl_pci_lookup(0x272b), &kBz = *iwl_pci_lookup(0xa840);
 
 enum Fault { NONE, GONE, NO_CLOCK, NO_MASTER, NO_BOOT, NO_ACK };
 static struct Chip {
@@ -384,6 +383,21 @@ int main()
 	whole("BE201 (bz, step B from the CNVi)", kBz, 0x461, 0x01000900, "iwlwifi-bz-b0-fm-c0-93.ucode");
 	whole("BE201 (bz-u says A)", kBz, 0x461, 0x00000930, "iwlwifi-bz-b0-fm-c0-93.ucode");
 	whole("BE201 (bz-w)", kBz, 0x4b1, 0x00000901, "iwlwifi-bz-b0-fm-c0-93.ucode");
+	/* without the boot argument the card is left alone: no register read, one line; with it, taken */
+	for (int arg = -1; arg < 2; arg++) {               /* none, anxwifi7=0, anxwifi7=1 */
+		const bool on = arg == 1;
+		FakeClient c2;
+		IwlBackend *p = make(&c2, kGl, 0x472, 0x910);
+		drop(p);
+		chip.pci = fakePci({ "", 0x2725, 0x420, 0x10d000 });
+		chip.pci->configWrite16(kIOPCIConfigDeviceID, 0x272b);
+		iwl_fw_file_name(&kGl, 0x472, 0x112200, fakeFwName, sizeof fakeFwName);
+		chipReset(); chip.reads = 0; kitLogs = 0; kitBootArg = arg >= 0 ? "anxwifi7" : nullptr; kitBootVal = on;
+		auto *w = anxwifi_intel_create((IOService *)chip.pci, chip.pci, &c2);
+		NEED(!!w == !!on, "anxwifi7=%d: %s: %s", arg, w ? "taken" : "not taken", kitLastLog);
+		if (!on) NEED(!chip.reads && kitLogs == 1 && !chip.pci->master(), "left alone, but %d reads, %d lines", chip.reads, kitLogs);
+		if (w) drop((IwlBackend *)w);
+	}
 	commands(5, 8);
 	commands(4, 6);
 	FakeClient cl;

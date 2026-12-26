@@ -75,6 +75,22 @@ int main(void)
 		printf("FAIL MLD flag\n");
 		fails++;
 	}
+	/* Wi-Fi 7: the FM radio only; a Bz MAC may have others (GF, WH), which we have no firmware interface for */
+	fw(0x272b, 0x472, 0x112200, "iwlwifi-gl-c0-fm-c0-92.ucode");
+	fw(0xa840, 0x461, 0x112200, "iwlwifi-bz-b0-fm-c0-93.ucode");
+	fw(0x7740, 0x4b1, 0x112200, "iwlwifi-bz-b0-fm-c0-93.ucode");
+	fw(0xa840, 0x461, 0x10d000, NULL);
+	fw(0xa840, 0x461, 0x113100, NULL);
+	fw(0xa840, 0x441, 0x112200, NULL);                                     /* no other MAC behind these ids, */
+	fw(0x7e40, 0x461, 0x112200, NULL);                                     /* nor this MAC behind others */
+	fw(0x2725, 0x472, 0x112200, NULL);
+	name(0x272b, 0x00f4, 0x112200, "Intel Wi-Fi 7 BE200");
+	name(0xa840, 0x00e4, 0x112200, "Intel Wi-Fi 7 BE201");
+	{
+		char b[64];
+		const char *p = iwl_pnvm_file_name(iwl_pci_lookup(0x272b), 0x472, 0x112200, b, sizeof b);
+		if (!p || strcmp(p, "iwlwifi-gl-c0-fm-c0.pnvm")) { printf("FAIL pnvm %s\n", p ? p : "(none)"); fails++; }
+	}
 	fw(0x2725, 0x340, 0x10a100, NULL);
 	fw(0x2723, 0x420, 0x10d000, NULL);
 	{

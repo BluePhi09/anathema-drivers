@@ -56,4 +56,6 @@ try $I 'memcpy(chFlags, nvmFlags, sizeof chFlags);' 'LOG("x"); memcpy(chFlags, n
 try $G 'memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);' 'if (!alive && !fwSec[i].va[0]) memcpy(fwSec[i].va, fw.rt[i].data, fw.rt[i].len);'
 try $G 'for (unsigned i = 0; i < fw.n_paging; i++) ps->virtual_img[i] = fwSec[s++].pa;' ''
 for k in 1 2 3; do try $I 'bzero(&phy, sizeof phy);' 'memset(&phy, 0x55, sizeof phy);' $k; done
+try $I '|| !on) {' '&& !on) {'
+try $I 'if (d->flags & IWL_DEV_BZ) {' 'if (false) {'
 echo "mutants_bz: $n tried"; exit $bad

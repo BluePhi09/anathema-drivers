@@ -23,6 +23,7 @@
  * iwl_api.h.
  */
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -3729,6 +3730,14 @@ anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi
 		/* other transport generations have their own backends; none is wired here */
 		IOLog("AnathemaWiFi: 8086:%04x needs the gen%u transport, not in this backend\n", id, d->gen);
 		return nullptr;
+	}
+	if (d->flags & IWL_DEV_BZ) {
+		/* host tests only so far: without the argument the card is left alone, not even its registers are read */
+		uint32_t on = 0;
+		if (!PE_parse_boot_argn("anxwifi7", &on, sizeof on) || !on) {
+			IOLog("AnathemaWiFi: 8086:%04x is a Wi-Fi 7 card, untested so far: boot with anxwifi7=1 to try it\n", id);
+			return nullptr;
+		}
 	}
 	IwlBackend *b = d->gen == IWL_GEN1 ? new IwlGen1Backend(owner, pci, client, d) :
 	    new IwlBackend(owner, pci, client, d);

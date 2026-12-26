@@ -42,6 +42,13 @@ static inline void IOLog(const char *fmt, ...)
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
+/* the boot arguments of the made-up PC: none, unless a test names one with a number */
+inline const char *kitBootArg = nullptr; inline uint32_t kitBootVal = 0;
+static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
+{
+	if (!kitBootArg || strcmp(n, kitBootArg) || len != 4) return false;
+	memcpy(v, &kitBootVal, 4); return true;
+}
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }
 static inline void IOSleep(unsigned ms) { kitMayBlock("IOSleep"); kitNs += ms * 1000000ull; if (kitOnSleep) kitOnSleep(); }
 static inline void IODelay(unsigned us) { kitNs += us * 1000ull; }

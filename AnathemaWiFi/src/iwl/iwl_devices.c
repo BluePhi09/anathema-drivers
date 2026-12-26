@@ -35,6 +35,13 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x7a70, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, IWL_DEV_IMR },
 	{ 0x7e40, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
 	{ 0x2729, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
+	/* Wi-Fi 7 (cfg/bz.c, pcie/drv.c): the BE200 card, and the BE201's MAC in Lunar, Arrow and Panther Lake with an FM
+	 * radio. The newest firmware interface that still has the commands we send is 92 (Gl) and 93 (Bz). No real card has
+	 * run this yet: anxwifi_intel_create() takes them with the boot argument anxwifi7=1 only */
+	{ 0x272b, IWL_GEN3, 0, IWL_LTR_DELAY_NONE,   0, 0, 92, 0, IWL_DEV_MLD | IWL_DEV_BZ },
+	{ 0xa840, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 93, 12000, IWL_DEV_MLD | IWL_DEV_BZ },
+	{ 0x7740, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 93, 12000, IWL_DEV_MLD | IWL_DEV_BZ },
+	{ 0x4d40, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 93, 12000, IWL_DEV_MLD | IWL_DEV_BZ },
 	/* the 9000 family (cfg/9000.c, all that pcie/drv.c lists): the 9260 card, and the CNVi of Cannon/Whiskey/Coffee
 	 * Lake (9df0, a370) and Gemini Lake (30dc, 31dc) with a 9560, 9462 or 9461 radio module */
 	{ 0x2526, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 46, 0, 0 },
@@ -219,6 +226,8 @@ const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id)
 	if (rf == IWL_RF_TYPE_JF1)
 		return IWL_SUBDEVICE_RF_ID(subdevice) == IWL_RF_ID_JF1_DIV ? "Intel Wireless-AC 9462" :
 		    "Intel Wireless-AC 9461";
+	if (rf == IWL_RF_TYPE_FM)
+		return device == 0x272b ? "Intel Wi-Fi 7 BE200" : "Intel Wi-Fi 7 BE201";
 	if (rf == IWL_RF_TYPE_GF) {
 		switch (subdevice) {
 		case 0x1671: return "Killer Wi-Fi 6E AX1675s";
