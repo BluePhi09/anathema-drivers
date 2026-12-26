@@ -1,0 +1,23 @@
+#!/bin/bash
+# fw_file_test.sh FOLDER [mutants]: fw_file.cpp (SRC=FILE another one) unloaded while it waits, with real threads
+set -e; cd "$(dirname "$0")"; t=$1; mkdir -p "$t"; src=${SRC:-../fw_file.cpp}
+grep -v '^#include' "$src" > "$t/fw_file.inc"
+${CXX:-clang++} -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -I"$t" fw_file_test.cpp -lpthread -o "$t/fw_file_test"
+timeout 60 "$t/fw_file_test"
+[ "$2" = mutants ] || exit 0
+i=0 missed=0
+while IFS='|' read -r what edit; do i=$((i + 1)); mkdir -p "$t/m$i"; perl -0pe "$edit" "$src" > "$t/m$i/m.cpp"
+	cmp -s "$src" "$t/m$i/m.cpp" && { echo "VOID $i: $what changes nothing"; missed=$((missed + 1)); continue; }
+	if SRC=$t/m$i/m.cpp bash fw_file_test.sh "$t/m$i" > "$t/m$i/log" 2>&1; then echo "MISSED $i: $what"; missed=$((missed + 1)); else r=$?; echo "caught $i: $what: $([ $r = 124 ] && echo hangs || grep -m1 "FAIL\|ERROR" "$t/m$i/log" | cut -c1-110)"; fi
+done <<'M'
+does not wait for the thread|s/while \(gWaiters\)/while (0)/
+does not wake the thread|s/\t\tIOLockWakeup\(gLock, &gStop, false\);\n//
+thread does not look|s/&& !stopped\(\);\) \{/;) {/
+file not freed|s/IOFreeAligned\(const_cast[^\n]*\n/;\n/
+file freed, still offered|s/(IOFreeAligned\(const_cast[^\n]*\n)\t\t\tgData\[i\] = nullptr;/$1/
+property stays|s/w\.nub->removeProperty\(kMissing\);/;/
+card not given back|s/\tw\.nub->release\(\);\n//
+stop stays on|s/\t\tgStop = false;\n//
+lock not freed|s/\t\tIOLockFree\(gLock\);\n//
+M
+echo "fw_file mutants: $i tried, $missed missed"; [ $missed = 0 ]

@@ -5,7 +5,7 @@
  * A driver asks anx_fw_need() for every file its card wants, before it touches the card. If one is not in memory, the
  * driver's start() gives up as it does without firmware, and calls anxFwAwait(). A thread then waits for the files
  * (the Data volume comes later than the drivers, and the companion app may fetch them days later), checks size and
- * SHA-256 against the table the kext was built with, keeps them in memory for good and has the card matched again: the
+ * SHA-256 against the table the kext was built with, keeps them in memory until the kext is unloaded and has the card matched again: the
  * next start() finds them. So nothing in a driver waits, and no lock is held while a disk is read.
  * While files are missing, the card's IOPCIDevice has the property AnathemaFirmwareMissing with their names.
  */
@@ -38,6 +38,8 @@ void anx_fw_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 bool anx_fw_get(const char *name, const uint8_t **data, size_t *len);
 /* true: all of them are in memory. false: the missing ones are noted for anxFwAwait() */
 bool anx_fw_need(const char *const *names, unsigned count);
+/* from the kext's stop routine, when no object of the driver is left: ends the waiting threads and frees the files */
+void anxFwStop(void);
 #ifdef __cplusplus
 }
 #ifdef KERNEL
