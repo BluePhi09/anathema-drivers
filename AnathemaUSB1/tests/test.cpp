@@ -7,7 +7,7 @@ struct Rig {
 	Rig(bool ohci) { h = new Host(ohci); h->quietLog = !verbose; u = new Usb1; u->init(h, h->pool, h->pa, ohci); h->u = u; }
 	~Rig() { if (!h->stop) { h->stop = true; end(); } delete u; delete h; }
 	void run(unsigned ms) { uint64_t e = h->now + ms; while (h->now < e && !h->stop) { unsigned n = u->turn(); hostSleep(h, n < e - h->now ? n : (unsigned)(e - h->now)); } }
-	void end() { u->finish(); CHECK(!h->alive()); CHECK(h->fault || h->hurtMem || (h->ohci ? (h->r[OHCI_CONTROL] & 0xc0) != 0x80 : !(h->cmd & 1))); }
+	void end() { u->finish(); CHECK(!h->alive()); if (!h->fault && !h->hurtMem) CHECK(h->ohci ? !(h->r[OHCI_INTERRUPT_ENABLE] & (OHCI_MIE | OHCI_ALL_INTRS)) : !h->intr); CHECK(h->fault || h->hurtMem || (h->ohci ? (h->r[OHCI_CONTROL] & 0xc0) != 0x80 : !(h->cmd & 1))); }
 };
 static Bytes key(uint8_t k) { return Bytes { 0, 0, k, 0, 0, 0, 0, 0 }; }
 static Bytes move(uint8_t x) { return Bytes { 3, 0, x, 0, 1, 0, 0, 0, 0, 0 }; }
@@ -111,11 +111,46 @@ static void t_sizes()
 	ReportSizes s; srand(3);
 	for (int i = 0; i < 300000; i++) { Bytes b((size_t)rand() % 80); for (auto &x : b) x = (uint8_t)(rand() % 3 ? (int[]){ 0x75, 0x95, 0x81, 0x85, 0xa4, 0xb4, 8, 1 }[rand() % 8] : rand()); if (reportSizes(b.data(), (unsigned)b.size(), &s)) for (int k = 0; k < s.count; k++) CHECK(s.r[k].bytes <= kMaxReport); }
 }
+static void t_parse()     // the report descriptor's limits, each from both sides
+{
+	ReportSizes s; auto ok = [&](Bytes b) { return reportSizes(b.data(), (unsigned)b.size(), &s); };
+	CHECK(ok({ 0x75, 8, 0x95, 3, 0x81, 2 }) && s.count == 1 && s.r[0].bytes == 3 && !s.ids);
+	CHECK(ok({ 0x75, 8, 0x95, 3, 0xa4, 0x75, 1, 0x95, 9, 0xb4, 0x81, 2 }) && s.r[0].bytes == 3);        // pop brings size and count back
+	CHECK(ok({ 0x75, 8, 0x95, 1, 0x85, 1, 0xa4, 0x85, 2, 0xb4, 0x81, 2 }) && s.ids && s.count == 2 && s.r[1].id == 1 && s.r[1].bytes == 2);
+	CHECK(ok({ 0xa4, 0xa4, 0xa4, 0xa4, 0xb4, 0xb4, 0xb4, 0xb4 })); CHECK(!ok({ 0xa4, 0xa4, 0xa4, 0xa4, 0xa4 })); CHECK(!ok({ 0xb4 })); CHECK(!ok({ 0xa4, 0xb4, 0xb4 }));
+	CHECK(ok({ 0xfe, 1, 0, 9, 0x75, 8, 0x95, 2, 0x81, 2 }) && s.r[0].bytes == 2); CHECK(!ok({ 0xfe })); CHECK(!ok({ 0x85, 0 })); CHECK(!ok({ 0x76, 8 }));
+	CHECK(ok({ 0x75, 8, 0x95, kMaxReport - 1, 0x81, 2 }) && s.r[0].bytes == kMaxReport - 1); CHECK(!ok({ 0x75, 8, 0x96, 0, 1, 0x81, 2 })); CHECK(!ok({ 0x75, 33, 0x95, 1, 0x81, 2 })); CHECK(ok({ 0x75, 32, 0x95, 1, 0x81, 2 }));
+	for (int n : { 31, 32 }) { Bytes b { 0x75, 8, 0x95, 1 }; for (int i = 1; i <= n; i++) for (int x : { 0x85, i, 0x81, 2 }) b.push_back((uint8_t)x); CHECK(ok(b) == (n == 31)); }
+}
+static void t_deep()      // five hubs one behind the other are allowed, the sixth is not
+{
+	for (int hubs : { 5, 6 }) { Rig r(ohci); FakeDev *root = NULL, *last = NULL; for (int i = 0; i < hubs; i++) { auto *n = FakeDev::make("hub", false); if (last) last->kid[4] = n; else root = n; last = n; }
+		auto *k = FakeDev::make("kbd", true); last->kid[2] = k; r.h->plug(1, root); r.run(9000); CHECK(r.h->alive() == (hubs == 5)); if (hubs == 5) type(r, k, 5); r.h->unplug(1); r.run(3000); CHECK(!r.h->alive()); }
+}
+static void t_who()       // what macOS is told about a device
+{
+	Rig r(ohci); auto *k = FakeDev::make("kbd", true); k->vid = 0x1a2b; k->pid = 0x3c4d; k->build(); k->dev[12] = 0x34; k->dev[13] = 0x12;
+	for (int c : { 14, 3, 0x41, 0, 0x62, 0, 7, 0, 200, 0, 0x63, 1, 0x7e, 0 }) k->text.push_back((uint8_t)c);
+	r.h->plug(2, k); r.run(1200); auto *h = r.h->hid(0x3c4d); CHECK(h && h->vid == 0x1a2b && h->release == 0x1234); if (h->name != "Ab???~") DIE("name %s", h->name.c_str());
+	CHECK((h->loc & 0xffffff) == 2);
+}
+static void t_packet()    // the size of a device's packets: 8 for low speed; 8, 16, 32, 64 for full speed
+{
+	for (int slow = 0; slow < 2; slow++) for (int n : { 0, 7, 8, 9, 16, 32, 64, 128 }) { Rig r(ohci); auto *k = FakeDev::make("kbd", slow); k->mps0 = (uint8_t)n; k->build(); if (n < 8 || n > 64) k->mps0 = 8; r.h->plug(1, k); r.run(1500); CHECK(!!r.h->hid(1) == (n == 8 || (!slow && (n == 16 || n == 32 || n == 64)))); }
+}
+static void t_start()     // the state the controller is left in at the start; OHCI: how many ports it may say it has
+{
+	if (!ohci) { for (int sof : { 0, 0x43, 0xff }) { Rig r(false); r.h->sof = (uint8_t)sof; r.run(300); CHECK(r.u->up && r.h->sof == (sof == 0x43 ? 0x43 : 0x40)); } return; }
+	for (unsigned n : { 0u, 1u, 15u, 16u }) { Rig r(true); uint32_t &a = r.h->r[OHCI_RH_DESCRIPTOR_A]; r.h->nports = n > 15 ? 15 : n; a = (a & ~255u) | n; r.run(900); CHECK(r.u->up == (n == 1 || n == 15)); }
+	Rig r(true); uint32_t &a = r.h->r[OHCI_RH_DESCRIPTOR_A]; a = (a & 0xffffffu) | 100u << 24; r.h->r[OHCI_CONTROL_CURRENT_ED] = 0x1000; uint64_t t = 0;
+	for (int i = 0; i < 100 && !r.u->up; i++) { r.run(10); t = r.h->now; } CHECK(r.u->up && t - r.h->running >= 200);        // 100 x 2 ms until the ports have power
+	uint32_t iv = r.h->r[OHCI_FM_INTERVAL] & 0x3fff, ps = r.h->r[OHCI_PERIODIC_START]; CHECK(iv > 11900 && ps > iv * 85 / 100 && ps < iv * 95 / 100);
+}
 
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	struct { const char *n; void (*f)(); } all[] = { { "hand", t_hand }, { "sizes", t_sizes }, { "keys", t_keys }, { "mouse", t_mouse }, { "two", t_two }, { "replug", t_replug }, { "hub", t_hub }, { "light", t_light }, { "stick", t_stick },
+	struct { const char *n; void (*f)(); } all[] = { { "hand", t_hand }, { "sizes", t_sizes }, { "parse", t_parse }, { "deep", t_deep }, { "who", t_who }, { "packet", t_packet }, { "start", t_start }, { "keys", t_keys }, { "mouse", t_mouse }, { "two", t_two }, { "replug", t_replug }, { "hub", t_hub }, { "light", t_light }, { "stick", t_stick },
 		{ "sleep", t_sleep }, { "mute", t_mute }, { "stall", t_stall }, { "silent", t_silent }, { "dead", t_dead }, { "irq", t_irq }, { "pull", t_pull }, { "stop", t_stop }, { "lost", t_lost }, { "many", t_many }, { "odd", t_odd }, { "chaos", t_chaos } };
 	int n = 0; verbose = getenv("V");
 	for (int o = 0; o < 2; o++) for (auto &t : all) { if (argc > 1 && strcmp(argv[1], t.n)) continue; if (argc > 2 && atoi(argv[2]) != o) continue; ohci = o; printf("%s %s\n", o ? "OHCI" : "UHCI", t.n); t.f(); n++; }

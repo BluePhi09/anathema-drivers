@@ -20,7 +20,7 @@ struct FakeDev {
 	bool ls = false, enabled = false, plugged = true;
 	uint8_t addr = 0, newAddr = 0, config = 0, led = 0xff, mps0 = 8;
 	uint16_t vid = 0x1234, pid = 1;
-	Bytes dev, conf, rep, hubd;
+	Bytes dev, conf, rep, hubd, text;
 	std::deque<Bytes> in;                           // reports waiting
 	uint8_t tog = 0, epmps = 8;
 	Bytes setup, answer; size_t at = 0; bool stall0 = false, stallIn = false, answered = false;
@@ -75,7 +75,7 @@ struct FakeDev {
 	{
 		uint8_t t = setup[0], r = setup[1]; unsigned v = setup[2] | setup[3] << 8, i = setup[4] | setup[5] << 8, len = setup[6] | setup[7] << 8;
 		answer.clear(); at = 0; stall0 = false; answered = false;
-		if (t == 0x80 && r == 6) { if (v >> 8 == 1) answer = dev; else if (v >> 8 == 2) answer = conf; else stall0 = true; }
+		if (t == 0x80 && r == 6) { if (v >> 8 == 1) answer = dev; else if (v >> 8 == 2) answer = conf; else if (v >> 8 == 3 && (v & 255) == 1 && text.size()) answer = text; else stall0 = true; }
 		else if (t == 0x81 && r == 6 && v == 0x2200 && kind != "hub") answer = rep;
 		else if (t == 0 && r == 5) newAddr = (uint8_t)v;
 		else if (t == 0 && r == 9) { config = (uint8_t)v; tog = 0; }
@@ -135,7 +135,7 @@ struct FakeDev {
 	}
 };
 
-struct FakeHid { Bytes rep; std::vector<Bytes> got; bool alive = true; uint16_t vid, pid; uint32_t loc; };
+struct FakeHid { std::string name; uint16_t release = 0; Bytes rep; std::vector<Bytes> got; bool alive = true; uint16_t vid, pid; uint32_t loc; };
 struct Host {
 	bool ohci; unsigned nports;
 	alignas(4096) uint8_t pool[USB1_POOL];
@@ -151,6 +151,7 @@ struct Host {
 	// OHCI
 	std::map<unsigned, uint32_t> r; uint32_t done = 0; bool smm = false; int smmStuck = 0;
 	// faults: 1 all ones, 2 zero, 3 one read in `chance` nonsense, 4 nothing runs (the chip stands still)
+	uint64_t running = 0; unsigned lastLen = 0;
 	int fault = 0; unsigned chance = 50; bool hurtMem = false, loose = false;       // loose: after the first fault wrong addresses are no longer the driver's
 	 unsigned loseDone = 0; bool dma = true;
 	long frames = 0;
@@ -224,6 +225,8 @@ struct Host {
 			unsigned dp = (t[0] >> 19) & 3, mps = (e[0] >> 16) & 0x7ff;
 			uint32_t cbp = t[1], be = t[3]; unsigned left = cbp ? ((cbp ^ be) & 0xfffff000 ? 4096 - (cbp & 4095) + (be & 4095) + 1 : be - cbp + 1) : 0;
 			unsigned len = left < mps ? left : mps;
+			if (!loose && !((e[0] >> 7) & 15) && dp && t[3] && cbp && lastLen < left) DIE("room for %u bytes, %u were asked for", left, lastLen);
+			if (!loose && !((e[0] >> 7) & 15) && !dp && len == 8) lastLen = pool[cbp - pa + 6] | pool[cbp - pa + 7] << 8;
 			if (len > 64) { if (loose) return; DIE("packet of %u bytes", len); }
 			uint8_t *b = len ? (uint8_t *)mem(cbp, len) : pool; if (!b) return;
 			uint8_t tmp[64] = {}; memcpy(tmp, b, len);
@@ -331,7 +334,8 @@ struct Host {
 		case OHCI_INTERRUPT_ENABLE: r[reg] |= v; break;
 		case OHCI_INTERRUPT_DISABLE: r[OHCI_INTERRUPT_ENABLE] &= ~v; break;
 		case OHCI_HCCA: if (v & 255) DIE("HCCA"); r[reg] = v; break;
-		case OHCI_CONTROL: if ((v & 0xc0) == 0) for (unsigned i = 1; i <= nports; i++) { ps[i] &= ~2u; if (port[i]) port[i]->enabled = false; } r[reg] = v; break;
+		case OHCI_CONTROL: if ((v & 0xc0) == 0x80 && (r[OHCI_CONTROL] & 0xc0) != 0x80 && !fault && !hurtMem) { if (r[OHCI_HCCA] != pa) DIE("started without the HCCA"); running = now; }
+			if ((v & 0xc0) == 0) for (unsigned i = 1; i <= nports; i++) { ps[i] &= ~2u; if (port[i]) port[i]->enabled = false; } r[reg] = v; break;
 		default: r[reg] = v; }
 	}
 	FakeHid *hid(unsigned pid) { for (size_t i = hids.size(); i--;) if (hids[i]->alive && hids[i]->pid == pid) return hids[i]; return NULL; }
@@ -345,7 +349,7 @@ uint64_t hostNow(Host *h) { return h->now; }
 bool hostStopping(Host *h) { return h->stop; }
 bool hostBack(Host *h) { return h->back; }
 void hostLog(Host *h, const char *f, ...) { char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); h->logs.push_back(b); if (!h->quietLog) printf("   [%llu] %s\n", (unsigned long long)h->now, b); }
-void *hostHidNew(Host *h, const HidInfo *i) { FakeHid *x = new FakeHid; x->rep.assign(i->descriptor, i->descriptor + i->descriptorBytes); x->vid = i->vendor; x->pid = i->product; x->loc = i->location; h->hids.push_back(x); return x; }
+void *hostHidNew(Host *h, const HidInfo *i) { FakeHid *x = new FakeHid; x->rep.assign(i->descriptor, i->descriptor + i->descriptorBytes); x->vid = i->vendor; x->pid = i->product; x->loc = i->location; x->release = i->release; x->name = i->name ? i->name : ""; h->hids.push_back(x); return x; }
 void hostHidReport(Host *h, void *p, const uint8_t *d, unsigned n) { FakeHid *x = (FakeHid *)p; (void)h; if (!x->alive) DIE("report to a dead device"); x->got.push_back(Bytes(d, d + n)); }
 void hostHidGone(Host *h, void *p) { FakeHid *x = (FakeHid *)p; (void)h; if (!x->alive) DIE("ended twice"); x->alive = false; }
 bool hostNextOut(Host *h, OutReport *o) { if (h->outs.empty()) return false; *o = h->outs.front(); h->outs.pop_front(); return true; }
