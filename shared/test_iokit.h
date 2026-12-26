@@ -49,7 +49,7 @@ struct OSObject {
 #define OSDeclareDefaultStructors(T)
 #define OSDefineMetaClassAndStructors(T, S)
 struct OSString : OSObject { std::string s; static OSString *withCString(const char *c) { auto *o = new OSString; o->s = c; return o; } const char *getCStringNoCopy() const { return s.c_str(); } bool isEqualTo(const char *c) const { return s == c; } };
-struct OSSymbol : OSString {};
+struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { auto *o = new OSSymbol; o->s = c; return o; } };
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { auto *o = new OSNumber; o->v = n; return o; } uint32_t unsigned32BitValue() const { return (uint32_t)v; } uint64_t unsigned64BitValue() const { return v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; static OSData *withBytes(const void *p, size_t n) { auto *o = new OSData; o->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return o; } const void *getBytesNoCopy() const { return b.data(); } unsigned getLength() const { return (unsigned)b.size(); } };
 struct OSArray : OSObject {
@@ -84,6 +84,7 @@ static const char *const gIOInterruptSpecifiersKey = "s", *const gIOInterruptCon
 struct IOPMPowerState { unsigned long a, b, c, d, e[8]; };
 struct IOService : IORegistryEntry {
     IOService *under;
+    struct IOInterruptSource *_interruptSources;
     IOService *getProvider() const { return under; }
     virtual bool init() { return true; }
     virtual bool attach(IOService *p) { under = p; return true; }
@@ -115,7 +116,7 @@ struct IOACPIPlatformDevice : IOService {
     }
 };
 static uint32_t registers[1024];
-struct IOMemoryMap : OSObject { uintptr_t getVirtualAddress() { return (uintptr_t)registers; } size_t getLength() { return sizeof(registers); } };
+struct IOMemoryMap : OSObject { uintptr_t getVirtualAddress() { return (uintptr_t)registers; } virtual size_t getLength() { return sizeof(registers); } uint64_t getPhysicalAddress() { return 0xfed80000; } };
 struct IOMemoryDescriptor : OSObject {
     std::vector<uint8_t> b; size_t getLength() const { return b.size(); }
     static IOMemoryDescriptor *withPhysicalAddress(uint32_t, size_t, int) { return new IOMemoryDescriptor; }
