@@ -143,8 +143,40 @@ static void testCursor()
 	free(fb.cursorPlane);
 }
 
+struct Listener : OSObject { std::atomic<bool> alive{true}; std::atomic<int> calls{0}; };
+static std::atomic<int> deadCalls;
+static void vblank(OSObject *t, void *)
+{
+	Listener *l = (Listener *)t;
+	l->calls++;
+	usleep(50);
+	if (!l->alive) deadCalls++;
+}
+
+// the one who listens goes away while interrupts keep coming on another CPU
+static void testClient()
+{
+	AnathemaFB fb;
+	IOFilterInterruptEventSource src;
+	fb.irqSource = &src;
+	std::atomic<bool> end{false};
+	std::thread chip([&] { while (!end) AnathemaFB::irqFilter(&fb, nullptr); });
+	static Listener who[200];
+	for (Listener &l : who) {
+		void *ref = nullptr;
+		CHECK(fb.registerForInterruptType(kIOFBVBLInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
+		while (!l.calls) {}
+		CHECK(fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+		l.alive = false;
+	}
+	end = true;
+	chip.join();
+	CHECK(deadCalls == 0);
+}
+
 int main()
 {
 	testCursor();
+	testClient();
 	printf("glue: ok\n");
 }

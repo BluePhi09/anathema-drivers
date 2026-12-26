@@ -27,6 +27,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "refresh_pace.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
+#include "irq_client.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
@@ -100,7 +101,8 @@ class AnathemaFB : public IOFramebuffer {
 	uint32_t headCount;
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
-	struct IrqClient { IOSelect type; IOFBInterruptProc proc; OSObject *target; void *ref; bool on; } irqClient[2];
+	typedef FBIrqClient<IOFBInterruptProc, OSObject> IrqClient;
+	IrqClient irqClient[2];
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
@@ -410,8 +412,7 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 	if (ev & kIDEvVblank) {
 		fb->vblanks++;
 		fb->vblankAt = mach_absolute_time();
-		const IrqClient &c = fb->irqClient[0];
-		if (c.proc && c.on) c.proc(c.target, c.ref);
+		fb->irqClient[0].call();
 	}
 	return ev & kIDEvHotplug;
 }
@@ -435,8 +436,7 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
 	if (r == 3) {
 		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
-		const IrqClient &c = fb->irqClient[1];
-		if (c.proc && c.on) c.proc(c.target, c.ref);
+		fb->irqClient[1].call();
 	}
 }
 
@@ -445,13 +445,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
 	if (i < 0 || !(irqSource || (i == 1 && hw.kind == kFBSvga))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
-	if (irqClient[i].proc) return kIOReturnBusy;
-	irqClient[i].type = type;
-	irqClient[i].target = target;
-	irqClient[i].ref = ref;
-	irqClient[i].on = true;
-	__sync_synchronize();
-	irqClient[i].proc = proc;
+	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
 	return kIOReturnSuccess;
 }
@@ -459,7 +453,10 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
 IOReturn AnathemaFB::unregisterInterrupt(void *interruptRef)
 {
 	for (IrqClient &c : irqClient)
-		if (interruptRef == &c) { c.on = false; c.proc = nullptr; return kIOReturnSuccess; }
+		if (interruptRef == &c) {
+			if (!c.drop(IODelay)) FB_LOG("an interrupt client was let go while its call still ran");
+			return kIOReturnSuccess;
+		}
 	return IOFramebuffer::unregisterInterrupt(interruptRef);
 }
 
@@ -570,8 +567,7 @@ bool AnathemaFB::offerSize(uint32_t w, uint32_t h)
 	FB_LOG("svga: size %ux%u asked for: %s", w, h, ok ? "offered" : "refused");
 	if (!ok) return false;
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
-	const IrqClient &c = irqClient[1];
-	if (c.proc && c.on) c.proc(c.target, c.ref);
+	irqClient[1].call();
 	return true;
 }
 
