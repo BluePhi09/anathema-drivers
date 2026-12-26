@@ -105,5 +105,13 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
 done
+# and through qwx.c itself, from the chip's descriptor on
+mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_rxkey_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_rxkey_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
