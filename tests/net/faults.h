@@ -142,6 +142,15 @@ static void stuckBit() {
 	}
 	worst.clear(); alarm(0);
 }
+// 20000 messages a second that announce nothing: the filter turns them away, the work loop is not woken for each. Real frames still come through.
+// RGE takes every message and asks the chip on the work loop, as rge(4) does; irq=storm passes in macOS.
+static void storm() {
+	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); alarm(120); go(3000);
+	if (!irqMsi) return check(true, "no message interrupts here");
+	unsigned w = woken, a = isrs; for (int i = 0; i < 20000; i++) { *(volatile uint32_t *)(ram + msiPage) = 1; clockStep(50000); sources(true, i % 20 == 0); }
+	check(isrs - a >= 20000 && (woken - w < 1000 || !strcmp(chip->name, "rge")), "%u empty interrupts in a second wake the work loop %u times", isrs - a, woken - w);
+	check(works(), "works again"); worst.clear(); alarm(0);
+}
 // Five minutes without a single frame, then five with a few that aren't for us or are damaged: a healthy link, nothing may be restarted.
 static void quietLink() {
 	guards = true; signal(SIGALRM, noEnd); if (!drv) { if (!startIt()) return check(false, "start()"); upDown(true); } check(works(), "before it"); fresh();
@@ -179,5 +188,5 @@ static void permanent() {
 	powerCycle(); fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); worst.clear(); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"storm", storm}, {"nomem", noMemory}, {"twice", twice}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"storage", permanent},
 };

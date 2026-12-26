@@ -223,11 +223,12 @@ bool AnathemaBGE::interruptFilter(IOFilterInterruptEventSource *) {
     /* not sc_running: bge_init's COAL_NOW raises the first MSI before it is set, and in one-shot MSI mode the chip
      * sends no other until bge_intr has written the interrupt mailbox */
     if (!enabled) return false;
-    if (sc.bge_flags & BGE_MSI) return true;
-    /* a shared legacy line: ours if the status block moved or the chip says its interrupt is active */
-    uint32_t tag = sc.bge_status_block->bge_status_tag << 24;
+    /* ours if the status block moved or the chip says its interrupt is active, bge_intr's own test. For messages too: ones
+     * that announce nothing woke the work loop each time, and an interrupt storm kept a processor busy. */
     struct bge_softc *s = &sc;
-    return tag != sc.bge_lasttag || !(CSR_READ_4(s, BGE_PCI_PCISTATE) & BGE_PCISTATE_INTR_NOT_ACTIVE);
+    bool news = (sc.bge_flags & BGE_TAGGED_STATUS) ? (sc.bge_status_block->bge_status_tag << 24) != sc.bge_lasttag
+        : (sc.bge_status_block->bge_status & BGE_STATFLAG_UPDATED) != 0;
+    return news || !(CSR_READ_4(s, BGE_PCI_PCISTATE) & BGE_PCISTATE_INTR_NOT_ACTIVE);
 }
 
 void AnathemaBGE::interrupt(IOInterruptEventSource *, int) {

@@ -57,7 +57,7 @@ static uint8_t *ram; static const uint64_t ramSize = 256u << 20, msiPage = 0x800
 static uint64_t now, heap = heapBase; static const uint32_t barPA = 0xc0000000u;
 static FILE *trace; static std::string netDir;
 static uint8_t *bar[6]; static uint64_t barLen[6]; static uint32_t barAt[6]; static unsigned regs = 9;   // regs: the window with the registers
-static unsigned resets, bells, busOn, isrs; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
+static unsigned resets, bells, busOn, isrs, woken; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
 static std::map<uint64_t, uint64_t> live;     // our drivers' memory: address, length
 static std::string phase = "start";
 
@@ -252,7 +252,7 @@ static bool irqUp() {
 static void sources(bool interrupts, bool timers) {
 	if (!drv) return; auto *wl = drv->getWorkLoop(); if (!wl) return; bool irq = interrupts && irqUp(); if (irq) isrs++;
 	for (unsigned i = 0; i < 16; i++) { auto *e = wl->src[i]; if (!e || !e->enabled) continue;
-		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
+		if (auto *f = dynamic_cast<IOFilterInterruptEventSource *>(e)) { if (irq && f->filt(f->owner, f)) f->pending = true; if (f->pending) { f->pending = false; woken++; timed("interrupt", [&] { f->act(f->owner, f, 1); }); } }
 		else if (auto *k = dynamic_cast<IOInterruptEventSource *>(e)) { if ((k->prov && irq) || k->pending) { k->pending = false; timed("interrupt", [&] { k->act(k->owner, k, 1); }); } }
 		else if (auto *t = dynamic_cast<IOTimerEventSource *>(e)) { if (timers && t->due && t->due <= now) { t->due = 0; timed("timer", [&] { t->act(t->owner, t); }); } }
 	}
