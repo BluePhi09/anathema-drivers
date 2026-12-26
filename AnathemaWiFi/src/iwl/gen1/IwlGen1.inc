@@ -169,7 +169,7 @@ private:
 IwlGen1Backend::~IwlGen1Backend()
 {
 	ctlEnd();
-	powerOff();
+	stopCard();                             /* (powerOff() does nothing any more once the driver goes) */
 	for (unsigned i = 0; i < nPhyDb; i++)
 		IOFree(phyDb[i].data, phyDb[i].len);
 	nPhyDb = 0;
