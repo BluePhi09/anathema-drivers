@@ -1069,6 +1069,12 @@ static int rtw_pci_get_hw_rx_ring_nr(struct rtw_dev *rtwdev,
 	ring = &rtwpci->rx_rings[RTW_RX_QUEUE_MPDU];
 	tmp = rtw_read32(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ);
 	cur_wp = u32_get_bits(tmp, TRX_BD_HW_IDX_MASK);
+	/* Anathema: a card that is gone answers with all ones. No place in the
+	 * ring, so nothing has come in; taken for a count it never got down to 0,
+	 * and the poll function was called again without end.
+	 */
+	if (cur_wp >= ring->r.len)
+		return 0;
 	if (cur_wp >= ring->r.wp)
 		count = cur_wp - ring->r.wp;
 	else

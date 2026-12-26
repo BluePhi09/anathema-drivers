@@ -394,7 +394,9 @@ static void *irq_thread_main(void *x)
 			host_kicked = 0;
 			n.irqs += line;
 			r = rtw_lnx_interrupt(line);
-			while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			int again = 0;			/* (512 places in the ring, 64 frames a time) */
+			while (r & RTW_LNX_MORE && ++again < 10000) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+			if (again == 10000) FAULT("the interrupt thread does not come to an end%s", absent ? ", the card is gone" : "");
 		}
 		rtw_os_unlock();
 		usleep(20);
@@ -726,7 +728,7 @@ int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
 	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 };
-	unsigned long t; int r;
+	unsigned long t; int r; u32 before_gone;
 	const char *want = getenv("CHIP");
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 0; }
@@ -781,7 +783,10 @@ int main(void)
 		}
 		if (round == 5) {				/* a card that is pulled out with frames in it */
 			for (int i = 0; i < 1000 && !S.in_flight; i++) usleep(1000);
-			OK(S.in_flight); absent = true; host_quiet = 1;
+			OK(S.in_flight); host_quiet = 1;
+			rtw_os_lock(); absent = true; R(0xb4) |= 1; R(0xb0) |= 1; before_gone = n.irqs; rtw_os_unlock();	/* and an interrupt for a received frame */
+			for (int i = 0; i < 1000 && n.irqs == before_gone; i++) usleep(1000);
+			OK(n.irqs != before_gone);
 		}
 		if (round >= 3) {				/* the station's memory goes, and the driver has heard of it */
 			rtw_sta_leave(3); OK(!S.sta); OK(!rtw88_station());
