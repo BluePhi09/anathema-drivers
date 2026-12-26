@@ -1,7 +1,7 @@
 /* host test, built by test_restart.sh. SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <stdint.h>
-#include "../include/anx_restart.h"
+#include "../../AnathemaWiFi/include/anx_restart.h"
 
 static int bad, lines;
 #define CHECK(c) do { if (!(c)) { printf("restart: line %d: %s\n", __LINE__, #c); bad++; } } while (0)

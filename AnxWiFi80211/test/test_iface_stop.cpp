@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <type_traits>
-#include "../include/anx_restart.h"
+#include "../../AnathemaWiFi/include/anx_restart.h"
 
 static int bad, baseStops, detached, letGo;
 #define CHECK(c) do { if (!(c)) { printf("interface stop: line %d: %s\n", __LINE__, #c); bad++; } } while (0)

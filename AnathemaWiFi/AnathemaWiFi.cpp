@@ -24,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLocks.h>
 #include "include/wifi_backend.h"
+#include "include/anx_restart.h"
 #include "src/wpa/wpa.h"
 #include "../shared/fw_file.h"
 #include <sys/random.h>
@@ -167,8 +168,13 @@ private:
 	volatile bool linkUp = false;
 	volatile bool joining = false;
 	uint32_t joinAttempts = 0;
-	volatile bool recovering = false;     /* the firmware died: power it on again from joinTick */
-	uint32_t recoveries = 0, restartFails = 0;
+	/* what the backend's control thread reports, for joinTick: the running card failed / the card may run again */
+	volatile bool cardFailed = false, cardMayRun = false;
+	bool powerWanted = true;              /* off: switched off by the user */
+	uint64_t restartAt = 0;               /* when the stopped card is started again, uptime in ms; 0 = it is not */
+	AnxShortRuns shortRuns;
+	int restartFails = 0;
+	uint32_t recoveries = 0;
 	volatile uint32_t txStalls = 0, txWakes = 0;   /* TX ring full (output queue stalled), restarts */
 	uint64_t joinStarted = 0;
 	uint8_t txBuf[2048];
@@ -397,29 +403,59 @@ void AnathemaWiFi::free()
 	super::free();
 }
 
+static uint64_t uptimeMs()
+{
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &ns);
+	return ns / 1000000;
+}
+
 /* (re)join when the link is down: at start, after a deauthentication, after a failed attempt */
 void AnathemaWiFi::joinTick(IOTimerEventSource *t)
 {
 	if (!be)
 		return;
-	if (recovering) {
+	uint64_t ms = uptimeMs();
+	if (cardFailed) {
+		cardFailed = false;
+		/* restartFails: a start that failed says so here too */
+		if (powerWanted && !restartFails) {
+			unsigned wait = shortRuns.failed(ms);
+			if (shortRuns.count)
+				LOG("the card failed again soon after its restart (%d in a row): next start in %u s", shortRuns.count, wait / 1000);
+			restartAt = ms + wait;
+		}
+	}
+	if (cardMayRun) {
+		cardMayRun = false;
+		if (powerWanted)
+			restartAt = ms + 500;
+	}
+	if (restartAt > ms) {                           /* also when a join asked for the timer meanwhile */
+		t->setTimeoutMS((uint32_t)(restartAt - ms));
+		return;
+	}
+	if (restartAt) {
 		/* a firmware error stopped the backend: boot it again (as iwlmvm restarts the firmware) and rejoin */
-		recovering = false;
+		restartAt = 0;
 		recoveries++;
 		int r = be->powerOn();
 		LOG("restart of the card: power on %d (restart %u)", r, recoveries);
 		if (r == kWiFiErrRadioOff)
 			return;                         /* radioBlocked(0) comes when it may */
 		if (r) {
-			if (++restartFails < 5) {
-				recovering = true;
-				t->setTimeoutMS(2000);
+			unsigned wait = anxRestartWait(++restartFails);
+			if (wait) {
+				restartAt = uptimeMs() + wait;
+				t->setTimeoutMS(wait);
 			} else {
 				LOG("the firmware does not restart: giving up (net.anxwifi.power=1 tries again)");
 			}
 			return;
 		}
 		restartFails = 0;
+		shortRuns.startedWell(uptimeMs());
 		joinAttempts = 0;
 	}
 	if (!haveJoin || !be->isPoweredOn())
@@ -947,6 +983,12 @@ void AnathemaWiFi::eapolTick(IOTimerEventSource *)
 IOReturn AnathemaWiFi::applyPower(void *onp)
 {
 	bool on = onp != nullptr;
+	/* the user's word begins anew; a card switched off is not started again by us, one switched on is, if a start is due */
+	powerWanted = on;
+	restartFails = 0;
+	shortRuns.anew();
+	if (!on)
+		restartAt = 0;
 	if (on == be->isPoweredOn())
 		return kIOReturnSuccess;
 	if (!on) {
@@ -961,10 +1003,12 @@ IOReturn AnathemaWiFi::applyPower(void *onp)
 		return kIOReturnSuccess;
 	}
 	LOG("power on (sysctl)");
+	cardFailed = cardMayRun = false;        /* of the run before this one */
 	int r = be->powerOn();
 	LOG("power on: %d", r);
 	if (r)
 		return kIOReturnIOError;
+	restartAt = 0;
 	joinAttempts = 0;
 	if (haveJoin)
 		joinTimer->setTimeoutMS(100);
@@ -991,8 +1035,8 @@ void AnathemaWiFi::radioBlocked(int why)
 		linkChanged(kLinkDown, kWiFiErrRadioOff);
 		return;
 	}
-	recovering = true;
-	joinTimer->setTimeoutMS(500);
+	cardMayRun = true;
+	joinTimer->setTimeoutMS(1);
 }
 
 /* the backend stopped after a firmware error (from its control thread): drop the link, restart from joinTick */
@@ -1000,6 +1044,6 @@ void AnathemaWiFi::fatalError(int code)
 {
 	LOG("backend stopped (%d): restarting the firmware", code);
 	linkChanged(kLinkDown, code);
-	recovering = true;
-	joinTimer->setTimeoutMS(500);
+	cardFailed = true;
+	joinTimer->setTimeoutMS(1);
 }
