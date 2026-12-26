@@ -342,6 +342,23 @@ int main() {
     assert(a.take(t, p, 20, 0) && !a.frame.count && a.frame.button);
     assert(!a.take(t, p, 19, 0));
 
+    // the second report of a frame gets lost and the next frame has no finger: that is no rest of the first one
+    for (int news = 1; news < 4; news++) {                  // 1: a new scan time, 2: the button is up, 3: both
+        TouchAssembler b;
+        report(p, {{0, 100, 200}, {1, 300, 400}, {2, 500, 600}}, 1000, 5, true);
+        assert(!b.take(t, p, 20, 0));
+        report(p, {}, news & 1 ? 1080 : 1000, 0, !(news & 2));
+        assert(b.take(t, p, 20, 80) && !b.frame.count && b.frame.button == !(news & 2));
+    }
+    // but a rest it is with a finger on the pad, whatever the scan time says, and with fingers that go up in the same scan
+    for (int up = 0; up < 2; up++) {
+        TouchAssembler b;
+        report(p, {{0, 100, 200}, {1, 300, 400}, {2, 500, 600}}, 1000, 4, true);
+        assert(!b.take(t, p, 20, 0));
+        report(p, {{3, 700, 800, !up}}, up ? 1000 : 1001, 0);
+        assert(b.take(t, p, 20, 0) && b.frame.count == 4 && b.frame.button && b.frame.finger[3].tip == !up);
+    }
+
     // the corners are the sensor's, up is positive, 13 bits are enough, 1 mm is 50 counts
     AppleTrackpad m;
     m.pad = t;

@@ -184,11 +184,24 @@ struct TouchFrame {
 struct TouchAssembler {
     TouchFrame frame = {};
     unsigned missing = 0;
+    /* A report with a count of 0 while fingers are missing: the rest of the frame, or a new one without a finger, after the rest
+       got lost? Taken for the rest, a button let go of would stay down until the next touch. The reports of a frame have one
+       scan time; where it stands still, an empty report with another button is news. */
+    bool noRest(const Touchpad &t, const uint8_t *p, size_t n) const {
+        bool empty = true;
+        for (unsigned i = 0; i < t.slots; i++) {
+            const Touchpad::Slot &o = t.slot[i];
+            if (touch_get(p, n, o.tip)) return false;
+            empty = empty && !touch_get(p, n, o.x) && !touch_get(p, n, o.y);
+        }
+        if (t.scan.size && (uint16_t)touch_get(p, n, t.scan) != frame.scan) return true;
+        return empty && (bool)touch_get(p, n, t.button) != frame.button;
+    }
     /* true once the frame is whole; clock: 100 us, for a pad that does not send its own */
     bool take(const Touchpad &t, const uint8_t *p, size_t n, uint32_t clock) {
         if (n < t.bytes || p[0] != t.report) return false;
         const unsigned count = touch_get(p, n, t.count);
-        if (count || !missing) {                            /* a new frame, also when the last one was never finished */
+        if (count || !missing || noRest(t, p, n)) {                            /* a new frame, also when the last one was never finished */
             frame = TouchFrame{};
             missing = count < Touchpad::kSlots ? count : (unsigned)Touchpad::kSlots;
             frame.button = touch_get(p, n, t.button);
