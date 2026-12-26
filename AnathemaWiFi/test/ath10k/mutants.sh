@@ -12,7 +12,11 @@ try() {		# WHAT, the CASE that shows it, FILE, the text, what it becomes
 	local b x=; b=$(basename "$3" .c); [ "$b" != ath10k_mac ] || x=-DATH10K_EXTRA_C
 	F=$4 T=$5 perl -0777 -pe '$f = $ENV{F}; $n = () = /\Q$f\E/g; die if $n != 1; s/\Q$f\E/$ENV{T}/' "$3" > "$m/$b.c" 2>/dev/null || { echo "mutants: '$4' is not once in $3"; bad=1; return; }
 	n=$((n + 1))
-	nice -n 39 clang $B $D $x -I"$(dirname "$3")" -c "$m/$b.c" -o "$m/new.o" &&
+	if [ "$b" = rtw89_sta ]; then			# the station is part of test_card.c: the same three files side by side, one of them changed
+		mkdir -p "$m/src/rtw89" "$m/src/ath10k" "$m/test/ath10k" && mv "$m/$b.c" "$m/src/rtw89/" && cp src/ath10k/ath10k_sta.c "$m/src/ath10k/" &&
+		cp test/ath10k/test_card.c "$m/test/ath10k/" && b=test_card && N="-Isrc/rtw89/include -include src/ath10k/ath10k_names.h -Isrc/rtw89 -Isrc/ath10k -Itest/ath10k -Itest/rtw89" &&
+		nice -n 39 clang $B $N -c "$m/test/ath10k/test_card.c" -o "$m/new.o"
+	else nice -n 39 clang $B $D $x -I"$(dirname "$3")" -c "$m/$b.c" -o "$m/new.o"; fi &&
 	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/san/*.o | grep -v "/$b\.o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
 	CARD=6174 CASE=$2 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-100}" "$m/t" > "$m/log" 2>&1; local rc=$?
 	if [ $rc = 0 ]; then echo "NOT caught: $1"; bad=1
@@ -27,7 +31,7 @@ try 'packet numbers taken away' base $K/htt_rx.c '			ath10k_htt_rx_h_mpdu(ar, &a
 					     NULL, peer_id, frag);' '			ath10k_htt_rx_h_mpdu(ar, &amsdu, status, false, NULL,
 					     NULL, peer_id, frag);'
 try 'nothing for the station to trim' base src/ath10k/ath10k_mac.c '	if (!add_tail(s)) {' '	if (false) {'
-try 'a part addressed to us in a group frame' base src/ath10k/ath10k_mac.c "if (!(h->addr1[0] & 1) && iv[3] >> 6) {" 'if (false) {'
+try 'a part addressed to us in a group frame' odd src/ath10k/ath10k_mac.c "if (!(h->addr1[0] & 1) && iv[3] >> 6) {" 'if (false) {'
 try 'an A-MSDU without its first part' base $K/htt_rx.c '	if (!is_first)
 		return false;' ''
 try 'parts are not marked as an A-MSDU' base src/ath10k/ath10k_mac.c 'out->data[24] |= 0x80;' ''
@@ -54,6 +58,7 @@ try 'an offloaded frame longer than its buffer' odd $K/htt_rx.c 'if (__le16_to_c
 try 'an address of nobody goes unnoticed' stray src/ath10k/ath10k_card.c 'if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {' 'if (false) {'
 try 'an unfinished frame goes unnoticed' undone src/ath10k/ath10k_card.c 'if (ar->state == ATH10K_STATE_ON && ar->htt.rx_confused) {' 'if (false) {'
 try 'LLC taken for a packet number' odd src/ath10k/ath10k_mac.c '!(iv[3] & 0x20) || ' ''
+try 'the station itself takes a group key for us alone' odd src/rtw89/rtw89_sta.c 'if (!(h->addr1[0] & 1) && iv[3] >> 6) {' 'if (false) {'
 try 'an A-MSDU with another key number' odd src/ath10k/ath10k_mac.c 'if (prot && first->data[hl + 3] >> 6)' 'if (false)'
 try 'a fragment without an address' odd $K/htt_rx.c '		if (htt->rx_ring.in_ord_rx) {
 			ath10k_htt_rx_odd(' '		if (false) {

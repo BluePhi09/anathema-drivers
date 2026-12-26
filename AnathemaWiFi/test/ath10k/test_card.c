@@ -252,6 +252,38 @@ static void test_refused(void)
 	printf("  refused %u, torn %u, put together %u\n", ath10k_mac_counts()->refused, ath10k_mac_counts()->torn, ath10k_mac_counts()->amsdu);
 }
 /* What a card may say that cannot be right: the frame goes, nothing else does, and the next one comes in */
+/* A frame to us alone counts only under the pairwise key, number 0; one under a group key's number leaves all packet numbers as they
+ * are. Every way in: a frame of its own, the only part of an A-MSDU (the header is the group's, the driver writes the part's address
+ * over it), several parts, and past ath10k_rx() straight to the station, which has to refuse it itself */
+static void test_key_number(void)
+{
+	static u8 body[108]; static const u8 all[6] = { 1, 0, 0x5e, 0, 0, 0xfb }; struct card_rx r, p[2];
+	struct { struct anx_ccmp_replay p, g[4]; } was; u32 refused;
+	memcpy(body, "\xaa\xaa\x03\0\0\0\x08\0", 8); for (int i = 8; i < 108; i++) body[i] = (u8)i;
+#define SAME() (!memcmp(&was.p, &S.rx_ptk, sizeof was.p) && !memcmp(was.g, S.rx_gtk, sizeof was.g))
+#define OURS() do { rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1)); } while (0)
+	OURS();
+	memcpy(&was.p, &S.rx_ptk, sizeof was.p); memcpy(was.g, S.rx_gtk, sizeof was.g);
+	for (u8 k = 1; k < 4; k++) for (int way = 0; way < 4; way++) {
+		refused = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped; rx_got = 0;	/* by the driver, or by the station */
+		r = one(body, 100); pn--; make_hdr(0x7fffffff0000ull + k, k, way == 1 || way == 2 ? all : card_mac);
+		if (way == 1 || way == 2) hdr[24] |= 0x80;
+		if (way < 2) OK(give(&r, 1) == 0);
+		else if (way == 2) { for (int i = 0; i < 2; i++) { p[i] = r; p[i].first = !i; p[i].last = i; } OK(give(p, 2) == 0); }
+		else {
+			struct sk_buff *s = dev_alloc_skb(34 + 100 + 8); struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(s);
+			memset(st, 0, sizeof *st); st->flag = RX_FLAG_DECRYPTED; st->freq = 2412;
+			skb_put_data(s, hdr, 34); skb_put_data(s, body, 100); memset(skb_put(s, 8), 0, 8);
+			if (ieee80211_hw_check(S.hw, RX_INCLUDES_FCS)) memset(skb_put(s, 4), 0, 4);
+			rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock();
+		}
+		OK(quiet(0)); OK(SAME());
+		u32 now = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped;
+		if (now == refused) printf("  key number %u, way %d: not refused where it should be\n", k, way);
+		OK(now > refused);
+	}
+	for (int i = 0; i < 20; i++) OURS();
+}
 static void test_odd(void)
 {
 	static u8 body[1400]; struct card_rx r, p[3]; u32 n = 0, odd;
@@ -285,8 +317,10 @@ static void test_odd(void)
 	for (int own = 0; own < 2; own++) {
 		r = one(body, 100); make_hdr(0x7fffffff0000ull + (u32)own, 1, all); hdr[24] |= 0x80;
 		for (int i = 0; i < 2; i++) { p[i] = r; memcpy(p[i].da, own && i ? card_mac : all, 6); p[i].first = !i; p[i].last = i; }
-		rx_got = 0; OK(give(p, 2) == 0); OK(quiet(0)); NEXT();
+		u32 torn = ath10k_mac_counts()->torn; rx_got = 0; OK(give(p, 2) == 0); OK(quiet(0)); NEXT();
+		OK(ath10k_mac_counts()->torn == torn + 1);	/* given up here; the station would refuse it too */
 	}
+	test_key_number();
 	r = one(body, 100); make_hdr(4, 1, all); memcpy(r.da, all, 6); rx_got = 0; OK(give(&r, 1) == 0); OK(quiet(1));
 	/* reports without addresses, which this firmware has no use for; and a report of more sent frames than it names */
 	static u8 e[64]; odd = card_odd(S.hw->priv);
