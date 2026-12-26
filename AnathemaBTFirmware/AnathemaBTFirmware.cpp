@@ -459,8 +459,8 @@ void AnathemaBTFirmware::work()
 	/* while the device is open: closed first, it answers "not ready" (26C62). The reset ends the device object, and with
 	 * it us; didTerminate() closes */
 	IOReturn e = dev->reset();
-	if (e == kIOReturnSuccess)
-		return;
+	if (e == kIOReturnSuccess || e == kIOReturnNoDevice)
+		return;                 /* no device: this object of it is gone already, as it should be */
 	LOG("the device could not be reset: %x", e);
 	letGo();
 	/* somebody else may want it as it is; one that is gone takes no notice of this */
