@@ -16,9 +16,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaRAID</key>
@@ -40,6 +40,8 @@
 			<integer>50000</integer>
 		</dict>
 	</dict>
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOStorageFamily</key>
