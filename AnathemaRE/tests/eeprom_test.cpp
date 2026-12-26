@@ -66,8 +66,13 @@ static void pins(uint8_t v) {
 	ee.sel = on; ee.clk = clk;
 }
 
+static const uint8_t *idr;	/* what stands in the address registers instead, for the first idrLate reads (-1: for good) */
+static int idrLate;
+static bool restless;
 static uint32_t rd(int reg, int len) {
 	uint32_t v = 0; memcpy(&v, R + reg, len);
+	if (idr && reg >= RL_IDR0 && reg < RL_IDR0 + 6 && idrLate) { v = idr[reg - RL_IDR0]; if (idrLate > 0) idrLate--; }
+	if (restless && reg == RL_TXCFG) v = rnd();
 	if (reg == RL_EECMD) v = (v & ~RL_EE_DATAOUT) | (ee.bits >= 3 + ee.width && ee.left < 16 && (ee.out >> ee.left & 1));
 	if (oneIn && rnd() % oneIn == 0) switch (rnd() % 4) {
 		case 0: v = 0; break; case 1: v = ~0u; break; case 2: v = rnd(); break; case 3: v ^= 1u << rnd() % (len * 8);
@@ -102,27 +107,38 @@ static int attach(uint32_t txcfg, uint16_t product, int width) {
 
 int main(int argc, char **argv) {
 	static const uint16_t ids[] = { 0x8168, 0x8161, 0x2502, 0x2600, 0x8136, 0x8169, 0x8167, 0xc107, 0x4300, 0x4302, 0x0116, 0x000a };
-	/* 1. every value the revision can have, on every kind of card, all answers right */
-	printf("revision  8168-kind        old kinds\n");
+	/* 1. every value the revision can have, on every id, all answers right. Compare this list with an older driver's. */
 	seed = 1;
-	for (int i = 0; i < 64; i++) {
-		uint32_t rev = (uint32_t)(i >> 1) << 26 | (uint32_t)(i & 1) << 23;
+	for (uint16_t id : ids) for (int i = 0; i < 66; i++) {
+		bool modern = id == 0x8168 || id == 0x8161 || id == 0x2502 || id == 0x2600;
+		uint32_t rev = (uint32_t)(i >> 1) << 26 | (uint32_t)(i & 1) << 23, word = rev | 0x03000700;
+		if (i >= 64) word = rev = i == 64 ? 0 : ~0u;
 		const char *name = NULL;
-		for (const struct re_revision *r = re_revisions; r->re_name; r++) if ((r->re_chipid & RL_TXCFG_HWREV) == rev) { name = r->re_name; break; }
-		char say[2][40];
-		for (int old = 0; old < 2; old++) {
-			memset(&n, 0, sizeof n);
-			int r = attach(rev | 0x03000700, old ? 0x8169 : 0x8168, rev == 0 ? 8 : 6);
-			bool right = !memcmp(sc.sc_enaddr, addr, 6);
-			snprintf(say[old], sizeof say[old], "%s%s%s", r ? "refused" : "taken", n.touched ? " eeprom" : "", r || right ? "" : " ADDRESS");
-			if (!argv[1]) {
-				CHECK((r == 0) == (name != NULL)); CHECK(r || right);
-				CHECK(old || !n.touched); CHECK(!r || !n.touched);
-			}
-			CHECK(!n.write && !n.erase && !n.unlock);
+		for (const struct re_revision *r = re_revisions; r->re_name; r++) if ((r->re_chipid & RL_TXCFG_HWREV) == (rev & RL_TXCFG_HWREV)) { name = r->re_name; break; }
+		memset(&n, 0, sizeof n);
+		int r = attach(word, id, 6);
+		bool right = !memcmp(sc.sc_enaddr, addr, 6);
+		if (r) printf("%04x %08x refused\n", id, word);
+		else printf("%04x %08x taken, %s, flags %x mtu %d fifo %d mask %x start %x imtype %d, address from %s%s\n", id, word, name ? name : "unknown", sc.rl_flags,
+		    sc.rl_max_mtu, sc.sc_fifo != NULL, sc.rl_rxlenmask, sc.rl_txstart, sc.rl_imtype, n.touched ? "eeprom" : "registers", right ? "" : " WRONG");
+		if (!argv[1]) {
+			CHECK((r == 0) == (word != ~0u && (word != 0 || !modern) && (name != NULL || modern))); CHECK(r || right);
+			CHECK(!modern || !n.touched); CHECK(!r || !n.touched);
 		}
-		printf("%08x  %-16s %-16s %s\n", rev, say[0], say[1], name ? name : "-");
+		CHECK(!n.write && !n.erase && !n.unlock);
 	}
+	/* 1b. an 8168B, or an unknown 8168, whose registers hold no address: refused, and the EEPROM isn't asked; one that comes late is taken */
+	static const uint8_t none[][6] = { { 0 }, { 255, 255, 255, 255, 255, 255 }, { 0x53, 0x54, 0, 0x12, 0x34, 0x56 } };
+	for (uint32_t rev : { 0x30000000u, 0x38000000u, 0x38800000u, 0x6c000000u }) for (int k = 0; k < 6; k++) {
+		memset(&n, 0, sizeof n); idr = none[k % 3]; idrLate = k < 3 ? -1 : 30;
+		int r = attach(rev | 0x03000700, 0x8168, 6);
+		idr = NULL;
+		if (argv[1]) { printf("%08x, registers %02x:%02x..., %s: %s, address %02x:%02x:%02x:%02x:%02x:%02x\n", rev, none[k % 3][0], none[k % 3][1], k < 3 ? "for good" : "at first",
+		    r ? "refused" : "taken", sc.sc_enaddr[0], sc.sc_enaddr[1], sc.sc_enaddr[2], sc.sc_enaddr[3], sc.sc_enaddr[4], sc.sc_enaddr[5]); continue; }
+		CHECK((r == 0) == (k >= 3)); CHECK(r || !memcmp(sc.sc_enaddr, addr, 6)); CHECK(!n.touched);
+	}
+	/* 1c. a revision that is never the same twice */
+	for (uint16_t id : ids) if (!argv[1]) { restless = true; CHECK(attach(0x54100700, id, 6) != 0); restless = false; }
 	/* 2. a card that is not there */
 	for (uint32_t v : { 0u, 0xffffffffu }) for (uint16_t id : ids) {
 		memset(&n, 0, sizeof n); oneIn = 0; chip = v; attach(v, id, 6);
