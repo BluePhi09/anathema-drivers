@@ -66,9 +66,13 @@ const uint64_t MAX_HOST_TOTAL = 16ull << 30;
 
 // ---- device-level 3D state (under g->lock unless said) -------------------------------------------------------
 
+static void accountPut(VGPU *g, VGuestAccount *a);
+
 static void ctxUnref(VCtx *c)
 {
-	if (c && !--c->refs) IODelete(c, VCtx, 1);
+	if (!c || --c->refs) return;
+	accountPut(c->g, c->account);
+	IODelete(c, VCtx, 1);
 }
 
 // ---- shared syncs (ANVGPU_SYNC_EXPORT / IMPORT): the device's table of exported syncs, sorted by token ----------
@@ -308,7 +312,7 @@ static VGuestAccount *accountGet(VGPU *g, const void *program, uint32_t uid)
 	while (a && (a->program != program || a->uid != uid)) a = a->next;
 	if (!a) {
 		if (!(a = IONew(VGuestAccount, 1))) return nullptr;
-		*a = {program, uid, 0, 0, g->accounts, 0};
+		*a = {program, uid, 0, 0, g->accounts, 0, 0};
 		g->accounts = a;
 	}
 	a->refs++;
@@ -722,18 +726,15 @@ void vg3dDeviceLost(VGPU *g)
 
 // a fenced submission came back (or was abandoned): its ring has reached the fence, its syncs go up to their values,
 // the resources it kept busy are idle unless a later fence has them
-void vg3dComplete(VGPU *g, VReq *r)
+static void fenceDone(VGPU *g, VFence *f, uint32_t respType, bool onQueue)
 {
-	VFence *f = r->fence;
-	if (!f) return;
 	VCtx *c = f->ctx;
-	if (r->respType != OK_NODATA) {
+	if (respType != OK_NODATA) {
 		c->errors++;
-		if (r->respType) FB_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, r->respType);
+		if (respType) FB_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, respType);
 	}
 	if (f->ring < 64 && c->ringDone[f->ring] < f->id) c->ringDone[f->ring] = f->id;
-	if (g->fenceChains) g->fenceChains--;
-	if (c->destroyed && g->strandedChains) g->strandedChains--;
+	fenceBack(c->account, &g->fenceChains, &g->strandedChains, c->destroyed, onQueue);
 	c->fencesDone++;
 	if (c->pending) c->pending--;
 	for (uint32_t i = 0; i < f->nsig; i++) {
@@ -749,8 +750,14 @@ void vg3dComplete(VGPU *g, VReq *r)
 	if (f->busy) IODelete(f->busy, VRes *, f->nbusy);
 	ctxUnref(c);
 	IODelete(f, VFence, 1);
-	r->fence = nullptr;
 	IOLockWakeup(g->lock, &g->event, false);
+}
+
+void vg3dComplete(VGPU *g, VReq *r)
+{
+	VFence *f = r->fence;
+	r->fence = nullptr;
+	if (f) fenceDone(g, f, r->respType, true);
 }
 
 // a wired kernel copy of a user command stream, for the device to read
@@ -1654,6 +1661,7 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 	c->refs = 1;
 	c->id = (uint32_t)OSIncrementAtomic(&g->nextCtx) + 1;
 	c->gen = g->generation;
+	c->g = g;
 	ReqCtxCreate rq = {};
 	rq.h = vgHdr(CTX_CREATE, c->id);
 	rq.contextInit = capset & 0xff;
@@ -1664,6 +1672,10 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 		IOLockUnlock(lock);
 		return kIOReturnIOError;
 	}
+	IOLockLock(g->lock);
+	c->account = account;
+	account->refs++;
+	IOLockUnlock(g->lock);
 	ctx = c;
 	numRings = rings;
 	IOLockUnlock(lock);
@@ -2064,10 +2076,12 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 	bool small = x->cmd_size <= REQ_INLINE - sizeof(ReqSubmit);
 
 	// room on the queue first (and without the table lock: what frees room may be another thread's submission)
+	auto room = [&] {
+		return ctx->pending < FENCE_MAX_PER_CTX &&
+		       fenceRoom(g->accounts, account, g->fenceChains, fenceLimit(g->qsize, g->indirect));
+	};
 	IOLockLock(g->lock);
-	rc = ctx ? waitUntil(g, 5000000000ull, &closing, [&] {
-		return ctx->pending < FENCE_MAX_PER_CTX && g->fenceChains < FENCE_MAX_CHAINS;
-	}) : kIOReturnNotReady;
+	rc = ctx ? waitUntil(g, 5000000000ull, &closing, room) : kIOReturnNotReady;
 	IOLockUnlock(g->lock);
 	if (rc == kIOReturnTimeout) {
 		FB_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
@@ -2128,32 +2142,41 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		ctx->refs++;
 		f->ring = ring;
 		IOLockUnlock(lock);
-		VReq *r = vgReqGet(g);
+		rc = waitUntil(g, 5000000000ull, &closing, room);     // still? other threads were let through with this one
+		VReq *r = rc ? nullptr : vgReqGet(g);
 		f->id = ++g->nextFence;
-		ReqSubmit *s = (ReqSubmit *)r->va;
-		bzero(s, sizeof *s);
-		s->h = vgHdr(SUBMIT_3D, ctx->id);
-		s->h.flags = FLAG_FENCE | (numRings ? FLAG_RING_IDX : 0);
-		s->h.fence = f->id;
-		s->h.ring = (uint8_t)ring;
-		s->size = x->cmd_size;
-		if (small) memcpy(r->va + sizeof *s, inlineCmd, x->cmd_size);
-		r->reqLen = (uint32_t)sizeof *s + (small ? x->cmd_size : 0);
-		r->respLen = sizeof(Hdr);
-		if (cmd) { r->extra = cmd; r->extraLen = x->cmd_size; cmd = nullptr; }
-		r->kind = K_FENCE;
-		r->fence = f;
-		for (uint32_t i = 0; i < f->nbusy; i++) f->busy[i]->busyFence = f->id;
-		ctx->pending++;
 		*fenceOut = f->id;
-		f = nullptr;                 // the request owns it now
-		if (!vgPost(g, r)) {
-			// not queued (the device went away): finished as failed, so its syncs still go up
-			r->respType = 0;
-			vg3dComplete(g, r);
-			vgReqPut(g, r);
-			rc = kIOReturnNotResponding;
+		ctx->pending++;
+		if (r) {
+			ReqSubmit *s = (ReqSubmit *)r->va;
+			bzero(s, sizeof *s);
+			s->h = vgHdr(SUBMIT_3D, ctx->id);
+			s->h.flags = FLAG_FENCE | (numRings ? FLAG_RING_IDX : 0);
+			s->h.fence = f->id;
+			s->h.ring = (uint8_t)ring;
+			s->size = x->cmd_size;
+			if (small) memcpy(r->va + sizeof *s, inlineCmd, x->cmd_size);
+			r->reqLen = (uint32_t)sizeof *s + (small ? x->cmd_size : 0);
+			r->respLen = sizeof(Hdr);
+			if (cmd) { r->extra = cmd; r->extraLen = x->cmd_size; cmd = nullptr; }
+			r->kind = K_FENCE;
+			r->fence = f;
+			for (uint32_t i = 0; i < f->nbusy; i++) f->busy[i]->busyFence = f->id;
 		}
+		if (r && vgPost(g, r)) {
+			account->fences++;
+		} else {
+			// not queued. No room: as if it had never been tried, the program may try again. No request page or the
+			// device went away: finished as failed, so its syncs still go up.
+			if (rc) {
+				f->ring = 64;
+				for (uint32_t i = 0; i < f->nsig; i++) f->val[i] = 0;
+			}
+			fenceDone(g, f, 0, false);
+			if (r) vgReqPut(g, r);       // (forgets r->fence)
+			if (!rc) rc = kIOReturnNotResponding;
+		}
+		f = nullptr;                 // the request has it now, or it is gone
 		IOLockUnlock(g->lock);
 	} else {
 		IOLockUnlock(lock);
