@@ -104,10 +104,21 @@ static void heldFrames()
 	anaFrameDrop(h, e);
 }
 
+static void frameNeverDone()
+{
+	const uint64_t at = 5000000000ull;
+	assert(anaFlipOver(true, at, at) && !anaFlipOver(false, at, at) && !anaFlipOver(false, at - 1, at));
+	uint64_t now = at;
+	int polls = 0;
+	while (!anaFlipOver(false, now, at) && polls < 100000) now += 500000, polls++;
+	assert(polls == 2000);
+}
+
 int main()
 {
 	unloadRefused();
 	failedInit();
 	heldFrames();
+	frameNeverDone();
 	puts("AnathemaAccel faults: ok");
 }

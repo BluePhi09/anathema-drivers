@@ -48,3 +48,11 @@ template <class Surface, class Env> static inline void anaFrameDrop(AnaHeld<Surf
 	env.unlock();
 	if (s) s->release();
 }
+
+// A frame the framebuffer never says is shown: after this long it counts as shown, else our poll would ask 2000 times a second
+// for ever. Our framebuffers give up by themselves before (500 ms). now may be a little older than at: another thread's clock.
+static const uint64_t kAnaFlipMaxNs = 1000000000ull;
+static inline bool anaFlipOver(bool done, uint64_t nowNs, uint64_t atNs)
+{
+	return done || (nowNs > atNs && nowNs - atNs >= kAnaFlipMaxNs);
+}

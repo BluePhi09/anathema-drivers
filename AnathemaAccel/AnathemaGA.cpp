@@ -1516,8 +1516,14 @@ static bool dp_flipDone(DPState &p)
 	if (!seq || !p.fb) return true;
 	// (AnathemaFB says done as well when the host leaves the flip unanswered for 400 ms: vgPipeDone; AnathemaNouveau
 	// when the display engine has not latched it in 500 ms)
-	if (p.ops->done && !p.ops->done(p.fb, seq))
-		return false;
+	if (p.ops->done && !p.ops->done(p.fb, seq)) {
+		uint64_t now, at;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		absolutetime_to_nanoseconds(p.flipAt, &at);
+		if (!anaFlipOver(false, now, at)) return false;
+		static int never;
+		if (never++ < 8) IOLog("anathema-dp: %s never said that frame %llu is shown: given up\n", p.fb->getName(), seq);
+	}
 	// the family and the poll ask on different threads: only this flip is cleared, not one sent meanwhile
 	if (OSCompareAndSwap64(seq, 0, &p.flipSeq) && p.flipWaited) {
 		uint64_t ns = 0;
@@ -1549,8 +1555,8 @@ static uintptr_t dp_isTransactionComplete(void *self, uintptr_t, uintptr_t, uint
 }
 static void dp_txPoll(OSObject *pipe, IOTimerEventSource *t)
 {
-	// asks until the framebuffer says the frame is shown or given up. No limit of its own: the family asks again every
-	// few ms (its watchdog, once 300 ms have passed), and a count started over on each of those never ran out
+	// asks until the framebuffer says the frame is shown, or anaFlipOver gives it up. The limit counts from the flip: the
+	// family asks again every few ms (its watchdog, once 300 ms have passed), and a count started over on each never ran out
 	if (!dp_showHeld(pipe)) t->setTimeoutUS(500);   // still held (or the family is handing it over)
 	else if (!dp_flipDone(dps(pipe))) t->setTimeoutUS(500);
 	else fam_pipe_signalTransactionInterrupt(pipe, pipe);
