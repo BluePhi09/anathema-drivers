@@ -136,6 +136,8 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	}
 	mwr(barAt[b] + off, v, size);
 }
+static unsigned oddStart;              // the ring doesn't begin at 0 after a reset, and each time elsewhere: AQ's tail outlives it, Intel's head may on a broken chip
+static uint32_t startReg() { return chip->vendor == 0x8086 ? chip->bell - 8 : !strcmp(chip->name, "aq") ? chip->bell : ~0u; }
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	access(); regHits++;
 	uint64_t v = fault == kOnes || (fault == kRandom && rnd() % 16) ? 0 : mrd(barAt[b] + off, size);
@@ -146,6 +148,7 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	if (seldom && rnd() % 50 == 0) return oddValue((uint32_t)v) & (size >= 4 ? ~0u : (1u << (8 * size)) - 1);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
+	if (b == regs && oddStart && off == startReg()) return 5 + 9 * (resets - oddStart);
 	return v;
 }
 static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
@@ -414,8 +417,13 @@ int main(int argc, char **argv) {
 		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }
 	// 25 s, not 21: since 7fbf0265 the second wait is 10 s, and MSK, AQ and ALC also need their link in between (measured: second reset after 21.1 to 22.7 s)
 	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(25000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 25 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
+	if (startReg() != ~0u && on("odd-start")) { stuckForGood = bellStuck = true; oddStart = resets ? resets : 1; unsigned n = 0; std::string at; uint64_t t = now, last = 0;
+		for (int i = 0; i < 450; i++) { unsigned r = resets; keepQueueing(100); if (resets == r) continue; if (!last || now - last > 1000000000ull) { n++; at += " " + std::to_string((now - t) / 1000000000); } last = now; }   // a restart may reset the chip twice
+		oddStart = 0; stuckForGood = bellStuck = false;
+		check(n >= 2 && n <= 4, "resets that begin elsewhere and send nothing are no progress, the waits grow (%u in 45 s, after%s s)", n, at.c_str()); printf("note  odd-start: restarts after%s s\n", at.c_str()); go(1000); drv->disable(nif); enable(); traffic("after resets that began elsewhere"); }
 	if (on("stuck-ends")) {   // the watchdog's waits grow (tx_watch.h), but only while its resets bring nothing
 		auto untilReset = [&] { unsigned r = resets; uint64_t t = now; while (now - t < 60000000000ull && resets == r) keepQueueing(100); return (now - t) / 1e9; };
+		go(62000);   // a calm minute: the card's own pause (net_card.h) is as short again as after its first fault
 		bellStuck = true; untilReset(); linkWait(12000); wire.clear(); uint64_t h = now; while (now - h < 5000000000ull && wire.empty()) keepQueueing(100);   // until the first frame leaves: this one helped
 		check(!wire.empty(), "frames leave after the reset"); printf("note  helped after %.1f s, %zu frames\n", (now - h) / 1e9, wire.size()); drv->fq->flush();
 		bellStuck = true; double again = untilReset(); check(again <= 8, "after a reset that helped the next one comes after %.1f s, not later", again);

@@ -13,17 +13,17 @@
 
 struct AnaTxWatch {
 	uint32_t done, seconds, resets, inVain;     // inVain: resets in a row that brought nothing
-	bool fresh;                                // just reset: the ring starts at 0 again, which is no progress (anything else is)
+	uint32_t start;                             // where done begins after a reset; being there is no progress. 0, unless the driver takes it from the chip: then it writes that here
 
 	bool stalled(bool queued, uint32_t nowDone, bool held)
 	{
 		if (!queued || held || nowDone != done) {
-			if (nowDone != done && (!fresh || nowDone)) inVain = 0;
-			fresh = false; done = nowDone; seconds = 0; return false;
+			if (nowDone != done && nowDone != start) inVain = 0;
+			done = nowDone; seconds = 0; return false;
 		}
 		if (++seconds < (uint32_t)ANA_TX_TIMEOUT << inVain) return false;   // 5, 10, 20 ... 320 s
 		if (inVain < 6) inVain++;
-		seconds = 0; fresh = true;
+		seconds = 0;
 		resets++;
 		return true;
 	}

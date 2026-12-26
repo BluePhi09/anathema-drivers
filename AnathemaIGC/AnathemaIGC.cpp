@@ -264,6 +264,7 @@ void AnathemaIGC::initTransmitUnit() {
     IGC_WRITE_REG(&hw, IGC_TDBAL(0), (uint32_t)txRing.pa);
     IGC_WRITE_REG(&hw, IGC_TDT(0), 0);
     IGC_WRITE_REG(&hw, IGC_TDH(0), 0);
+    txWatch.start = IGC_READ_REG(&hw, IGC_TDH(0));   /* 0, unless the chip is broken: then that is no progress either */
 
     uint32_t txdctl = 0;
     txdctl |= 0x1f;          /* PTHRESH */

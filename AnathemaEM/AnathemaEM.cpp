@@ -499,6 +499,7 @@ void AnathemaEM::initTransmitUnit() {
     E1000_WRITE_REG(hw, TDBAL(0), (uint32_t)txRing.pa);
     E1000_WRITE_REG(hw, TDT(0), 0);
     E1000_WRITE_REG(hw, TDH(0), 0);
+    txWatch.start = E1000_READ_REG(hw, TDH(0));     /* 0, unless the chip is broken: then that is no progress either */
 
     /* copper only (the fibre and 80003ES2LAN gaps are not needed) */
     uint32_t tipg = DEFAULT_82543_TIPG_IPGT_COPPER;

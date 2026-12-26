@@ -1355,6 +1355,7 @@ void AnathemaAQ::txRingReset(bool start) {
 
 	txProd = AQ_READ_REG(SC, TX_DMA_DESC_TAIL_PTR_REG(0)) % kNumTx;
 	txCons = txProd;
+	txWatch.start = txCons;         /* the chip keeps its place across a reset: not always 0, and no progress */
 	AQ_WRITE_REG(SC, TX_DMA_DESC_WRWB_THRESH_REG(0), 0);
 
 	AQ_WRITE_REG_BIT(SC, AQ_INTR_IRQ_MAP_TX_REG(0), AQ_INTR_IRQ_MAP_TX_IRQMAP(0), kIrqVector);

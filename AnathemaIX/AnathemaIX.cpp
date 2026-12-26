@@ -286,6 +286,7 @@ void AnathemaIX::initTransmitUnits() {
     IXGBE_WRITE_REG(&hw, IXGBE_TDLEN(0), kNumTx * sizeof(union ixgbe_adv_tx_desc));
     IXGBE_WRITE_REG(&hw, IXGBE_TDH(0), 0);
     IXGBE_WRITE_REG(&hw, IXGBE_TDT(0), 0);
+    txWatch.start = IXGBE_READ_REG(&hw, IXGBE_TDH(0)); /* 0, unless the chip is broken: then that is no progress either */
 
     /* Disable Head Writeback */
     uint32_t txctrl = IXGBE_READ_REG(&hw, IXGBE_DCA_TXCTRL_82599(0));
