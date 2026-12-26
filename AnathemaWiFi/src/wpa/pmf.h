@@ -16,7 +16,8 @@ extern "C" {
 #endif
 
 enum { ANX_MMIE_LEN = 18, ANX_IGTK_LEN = 16 };
-enum { ANX_PMF_QUERY_RETRY_MS = 206, ANX_PMF_QUERY_MAX_MS = 1024, ANX_PMF_QUERY_PAUSE_MS = 10000 }; /* 201 and 1000 TU; our own pause */
+enum { ANX_PMF_QUERY_RETRY_MS = 206, ANX_PMF_QUERY_PAUSE_MS = 10000,
+	ANX_PMF_QUERY_TRIES = 5 };   /* 201 and 1000 TU; our own pause; how often it must have been asked before it is over */
 
 struct anx_pmf {
 	uint8_t own[6], bssid[6];
@@ -27,6 +28,7 @@ struct anx_pmf {
 	uint16_t trid;              /* ... and its transaction identifier */
 	uint64_t query_start, query_sent;
 	int queried;                /* query_start is valid */
+	int asked;                  /* questions sent in this query */
 	uint32_t forged, replayed, clear; /* dropped: bad MIC or no key; old packet number; not protected */
 };
 
@@ -53,6 +55,11 @@ enum anx_pmf_verdict anx_pmf_rx(struct anx_pmf *p, const uint8_t *f, size_t *len
 enum anx_pmf_tick { ANX_PMF_IDLE = 0, ANX_PMF_WAIT, ANX_PMF_SEND, ANX_PMF_LOST };
 /* while a query runs, every 50 ms or so: SEND = send OUT again, LOST = no answer in time, the association is over */
 enum anx_pmf_tick anx_pmf_poll(struct anx_pmf *p, uint64_t now_ms, uint8_t out[4]);
+
+/* an association answered with status 30, "refused temporarily; try again later": the access point still holds our old,
+ * protected association and is asking that one whether it lives. The milliseconds it wants us to wait, from the Timeout
+ * Interval element among IES, or 0 if it names none */
+uint32_t anx_pmf_comeback_ms(const uint8_t *ies, size_t len);
 
 /* 1 for a management frame that 802.11w protects (deauthentication, disassociation, robust action frames) */
 int anx_pmf_is_robust(const uint8_t *f, size_t len);

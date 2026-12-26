@@ -1,6 +1,7 @@
 /* host test: protected management frames (src/wpa/pmf.c) and the IGTK from the 4-way and group key handshakes (wpa.c)
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../src/crypto/crypto.h"
 #include "../src/crypto/cmac.h"
@@ -139,12 +140,36 @@ static void single(void)
 	CHECK(rx(&p, f, frame(f, 0xc0, own, r7, 2), 0, 9000, out) == ANX_PMF_DROP, "no new question within 10 s");
 	/* it has forgotten us */
 	CHECK(rx(&p, f, frame(f, 0xa0, own, r7, 2), 0, 12000, out) == ANX_PMF_ASK, "... after that again");
-	CHECK(anx_pmf_poll(&p, 13023, out) == ANX_PMF_SEND && anx_pmf_poll(&p, 13024, out) == ANX_PMF_LOST && anx_pmf_poll(&p, 13025, out) == ANX_PMF_IDLE, "no answer in 1000 TU: the association is over, once");
+	for (int i = 1; i < 5; i++)
+		CHECK(anx_pmf_poll(&p, 12000 + i * 206, out) == ANX_PMF_SEND, "asked again");
+	CHECK(anx_pmf_poll(&p, 13029, out) == ANX_PMF_WAIT && anx_pmf_poll(&p, 13030, out) == ANX_PMF_LOST && anx_pmf_poll(&p, 13031, out) == ANX_PMF_IDLE, "no answer in 1000 TU: the association is over, once");
+	/* a scan of four seconds: nobody could ask */
+	CHECK(rx(&p, f, frame(f, 0xc0, own, r7, 2), 0, 30000, out) == ANX_PMF_ASK, "a third query");
+	for (int i = 0; i < 4; i++)
+		CHECK(anx_pmf_poll(&p, 34000 + i * 206, out) == ANX_PMF_SEND, "not over before it was asked five times");
+	CHECK(anx_pmf_poll(&p, 34824, out) == ANX_PMF_LOST, "asked five times");
 
 	anx_pmf_start(&p, own, bss, 1);
 	CHECK(rx(&p, f, frame(f, 0xc0, own, r3, 2), 0, 0, out) == ANX_PMF_PASS, "before the keys a clear deauthentication counts");
 	anx_pmf_start(&p, own, bss, 0); anx_pmf_keyed(&p);
 	CHECK(rx(&p, f, frame(f, 0xc0, own, r3, 2), 0, 0, out) == ANX_PMF_PASS && anx_pmf_set_igtk(&p, 4, own, igtk, 16) < 0, "without protection everything is as before");
+}
+
+static void comeback(void)
+{
+	static const uint8_t ies[] = { 1, 2, 0x82, 0x84, 56, 5, 2, 9, 0, 0, 0, 56, 5, 3, 0xe8, 3, 0, 0 }, far[] = { 56, 5, 3, 255, 255, 255, 255 };
+	CHECK(anx_pmf_comeback_ms(ies, sizeof ies) == 1024, "come back in 1000 TU, not another kind of time");
+	for (size_t n = 0; n < sizeof ies; n++) {       /* cut anywhere, in memory that ends there */
+		uint8_t *c = malloc(n ? n : 1);
+		memcpy(c, ies, n);
+		CHECK(anx_pmf_comeback_ms(c, n) == 0, "an element cut short");
+		free(c);
+	}
+	uint8_t *s = malloc(3);
+	memcpy(s, "\x38\x01\x03", 3);
+	CHECK(anx_pmf_comeback_ms(s, 3) == 0, "a whole element too short for a time");
+	free(s);
+	CHECK(anx_pmf_comeback_ms(far, sizeof far) == UINT32_MAX, "an endless time");
 }
 
 static void negotiate(void)
@@ -223,7 +248,7 @@ static void handshake(void)
 
 int main(void)
 {
-	cmac(); group(); single(); negotiate(); handshake();
+	cmac(); group(); single(); negotiate(); comeback(); handshake();
 	printf(fails ? "test_pmf: %d FAILED\n" : "test_pmf: all ok\n", fails);
 	return fails != 0;
 }

@@ -9,7 +9,7 @@ while IFS='@' read -r file from to; do
 	[ -n "$file" ] || continue
 	cp src/wpa/pmf.c src/wpa/wpa.c "$t/src/wpa/"
 	F=$from T=$to perl -0pi -e 'BEGIN{($f,$r)=@ENV{qw(F T)}} $c=s/\Q$f\E/$r/; END{exit !$c}' "$t/src/wpa/$file" || { echo "NOT FOUND $from"; bad=1; continue; }
-	(cd "$t"; clang -w -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c test/test_pmf.c -o m) || { echo "DOES NOT BUILD $from"; bad=1; continue; }
+	(cd "$t"; clang -w -fsanitize=address -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac}.c src/wpa/{wpa,pmf}.c test/test_pmf.c -o m) || { echo "DOES NOT BUILD $from"; bad=1; continue; }
 	n=$((n + 1))
 	if "$t/m" >"$t/out"; then echo "NOT NOTICED $from"; bad=1; fi
 done <<'M'
@@ -32,6 +32,10 @@ pmf.c@memcmp(r + o, bip, 4) != 0@0
 pmf.c@case 7:         /* HT */@
 pmf.c@if (*len < HDR + 4)@if (0)
 pmf.c@out[1] = SA_QUERY_RESP;@
+pmf.c@p->asked >= ANX_PMF_QUERY_TRIES@now - p->query_start >= 1024
+pmf.c@len >= 2 + (size_t)e[1]; len@1; len
+pmf.c@&& e[1] == 5 &&@&&
+pmf.c@ && e[2] == TIMEOUT_COMEBACK@
 wpa.c@return w->igtk_id == 4 || w->igtk_id == 5;@return 1;
 wpa.c@memcpy(w->igtk_ipn, d + 8, 6);@
 wpa.c@0x80, 0x00,                             /* cap@0x00, 0x00, /* cap

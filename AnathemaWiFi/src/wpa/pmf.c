@@ -26,7 +26,7 @@
 
 enum { SUB_DISASSOC = 0xa0, SUB_DEAUTH = 0xc0, SUB_ACTION = 0xd0, SUB_ACTION_NOACK = 0xe0 };
 enum { CAT_SA_QUERY = 8, SA_QUERY_REQ = 0, SA_QUERY_RESP = 1 };
-enum { HDR = 24, ELEM_MMIE = 76, FC1_PROTECTED = 0x40, FC1_ORDER = 0x80 };
+enum { HDR = 24, ELEM_MMIE = 76, ELEM_TIMEOUT = 56, TIMEOUT_COMEBACK = 3, FC1_PROTECTED = 0x40, FC1_ORDER = 0x80 };
 enum { RSNCAP_MFPR = 0x40, RSNCAP_MFPC = 0x80 };
 
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -215,7 +215,7 @@ enum anx_pmf_verdict anx_pmf_rx(struct anx_pmf *p, const uint8_t *f, size_t *len
 		if ((sub != SUB_DEAUTH && sub != SUB_DISASSOC) || *len < HDR + 2 || (le16(b) != 6 && le16(b) != 7) ||
 		    (p->queried && now - p->query_start < ANX_PMF_QUERY_PAUSE_MS))
 			return ANX_PMF_DROP;
-		p->query = p->queried = 1;
+		p->query = p->queried = p->asked = 1;
 		p->trid = trid;
 		p->query_start = p->query_sent = now;
 		query_body(p, out);
@@ -241,13 +241,27 @@ enum anx_pmf_tick anx_pmf_poll(struct anx_pmf *p, uint64_t now, uint8_t out[4])
 {
 	if (!p->query)
 		return ANX_PMF_IDLE;
-	if (now - p->query_start >= ANX_PMF_QUERY_MAX_MS) {
+	if (now - p->query_sent < ANX_PMF_QUERY_RETRY_MS)
+		return ANX_PMF_WAIT;
+	/* the questions are counted, not the time: during a scan nobody asks and nobody hears, and a forged frame at its
+	 * start would end the association with it */
+	if (p->asked >= ANX_PMF_QUERY_TRIES) {
 		p->query = 0;
 		return ANX_PMF_LOST;
 	}
-	if (now - p->query_sent < ANX_PMF_QUERY_RETRY_MS)
-		return ANX_PMF_WAIT;
+	p->asked++;
 	p->query_sent = now;
 	query_body(p, out);
 	return ANX_PMF_SEND;
+}
+
+uint32_t anx_pmf_comeback_ms(const uint8_t *e, size_t len)
+{
+	for (; len >= 2 && len >= 2 + (size_t)e[1]; len -= 2 + (size_t)e[1], e += 2 + (size_t)e[1])
+		if (e[0] == ELEM_TIMEOUT && e[1] == 5 && e[2] == TIMEOUT_COMEBACK) {
+			uint64_t tu = e[3] | e[4] << 8 | e[5] << 16 | (uint64_t)e[6] << 24;
+			uint64_t ms = tu * 1024 / 1000;
+			return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+		}
+	return 0;
 }
