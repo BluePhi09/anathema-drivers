@@ -706,7 +706,9 @@ int Rtw89Backend::powerOn()
 	dropTx();
 	struct rtw_xnu_counts c;
 	rtw_xnu_counts(&c);
-	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
+	WiFiCapabilities who;			/* asked for, not fwName: the other chips on this code have files of their own, or none */
+	getCapabilities(&who);
+	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", strcmp(who.firmware, "none") ? who.firmware : who.chip, nowMs() - t0,
 	    c.msi ? "MSI" : "no MSI", c.irqs, c.polled);
 	up = true;
 	return kWiFiOK;

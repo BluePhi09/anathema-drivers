@@ -7,6 +7,7 @@
  */
 #ifndef RTW88_NAMES_H
 #define RTW88_NAMES_H
+#define RTW_LOG_NAME "rtw88"
 #define rtw89_fw_images r88_rtw89_fw_images
 #define rtw_address_speaks r88_rtw_address_speaks
 #define rtw_address_told r88_rtw_address_told

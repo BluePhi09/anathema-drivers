@@ -20,4 +20,9 @@ WIFI_REPORT_TEST=report-realtek sh ../../wifi-report.sh "$o" >/dev/null || f=1
 has '10ec:c852 rev 01 subsystem 1a3b:5600'; has 'realtek: Firmware version 0.27.138.1'; has 'card started, firmware 0.27.138.1'; has 'networks found: 14 in the last (9 on 5 GHz, strongest -41 dBm)'
 has 'joins tried: 1, worked: 1'; has 'joined, channel 11'; has 'after 30 s: channel 36, 80 MHz wide'; has 'realtek: something about (address) here'
 if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
+# Realtek's Wi-Fi 5 cards and Atheros's: the same code under other names
+WIFI_REPORT_TEST=report-realtek-wifi5 sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '10ec:c821 rev 01'; has 'realtek: Firmware version 24.11.0'; has 'card started, firmware 24.11.0, 712 ms'; has 'networks found: 4 in the last'
+has 'realtek: something about (address) here'; has 'atheros: no answer from the chip'
+if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f

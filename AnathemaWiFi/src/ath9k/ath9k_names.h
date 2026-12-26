@@ -7,6 +7,7 @@
  */
 #ifndef ATH9K_NAMES_H
 #define ATH9K_NAMES_H
+#define RTW_LOG_NAME "ath9k"
 #define rtw89_fw_images k9_rtw89_fw_images
 #define rtw_address_speaks k9_rtw_address_speaks
 #define rtw_address_told k9_rtw_address_told
