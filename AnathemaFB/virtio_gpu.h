@@ -88,7 +88,7 @@ struct VGPU {
 	uint64_t nextFence;
 	uint32_t timelineFence;          // the last fence number used on the device's own timeline (no ring; vgPost)
 	bool testLostFence;              // boot-arg anfb_lostfence=1 (a test)
-	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
+	uint32_t fenceChains;            // chains on the queue for fenced submissions (fenceLimit)
 	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
 	volatile SInt64 nextConn;        // connection ids (kept ranges are owned by id, never by a reusable pointer)
@@ -123,6 +123,7 @@ struct VGPU {
 	struct VHeld { IOMemoryDescriptor *md; uint64_t len; uint32_t res; VGuestAccount *account; VHeld *next; bool import; } *held;
 	IOLock *importLock;              // one program's memory is wired and looked at at a time (no other lock is held then)
 	uint64_t heldAsked;              // when it last left that question unanswered
+	uint32_t heldPause;              // seconds from then to the next question (askAgainIn)
 	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
 	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
 	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
@@ -154,7 +155,7 @@ enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX 
 // (virglrenderer's vkr_context_submit_fence refuses the ring, the render server's context loop ends), and from then
 // on every fenced request of that context stays on the queue, also after CTX_DESTROY (anvgpu-ring-test: the first
 // connection's request was still out when the second connection closed). Such chains are counted, never reused.
-enum { FENCE_MAX_CHAINS = 192, FENCE_MAX_PER_CTX = 64 };
+enum { FENCE_MAX_PER_CTX = 64 };
 enum { K_SYNC = 0, K_ASYNC = 1, K_FENCE = 2 };
 
 struct VFence {
@@ -191,6 +192,8 @@ struct VCtx {
 	bool lost, destroyed;
 	uint64_t ringDone[64];
 	uint64_t fencesDone, errors;
+	struct VGPU *g;
+	struct VGuestAccount *account;   // its program's, kept until the last fence is back
 };
 
 struct VSync {
