@@ -79,13 +79,11 @@ struct re_fifo {
 #define RL_NEXT_TX_DESC(sc, x)	(((x) + 1) % (sc)->rl_tx_desc_cnt)
 #define RL_NEXT_RX_DESC(sc, x)	(((x) + 1) % (sc)->rl_rx_desc_cnt)
 
-#define EE_SET(x)					\
-	CSR_WRITE_1(sc, RL_EECMD,			\
-		CSR_READ_1(sc, RL_EECMD) | x)
-
-#define EE_CLR(x)					\
-	CSR_WRITE_1(sc, RL_EECMD,			\
-		CSR_READ_1(sc, RL_EECMD) & ~x)
+/*
+ * AnathemaRE: the EEPROM's pins, always written as a whole. re(4) reads the register back and changes one bit: a wrong
+ * answer while the read command is clocked in turned it into an erase, a write or the unlock of the user's EEPROM.
+ */
+#define EE_PINS(x)	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_PROGRAM | (x))
 
 #define RL_FRAMELEN(mtu)				\
 	(mtu + ETHER_HDR_LEN + ETHER_CRC_LEN +		\
@@ -187,7 +185,7 @@ ether_crc32_be(const uint8_t *buf, size_t len)
 static void
 re_eeprom_putbyte(struct rl_softc *sc, int addr)
 {
-	int	d, i;
+	int	d, i, in;
 
 	d = addr | (RL_9346_READ << sc->rl_eewidth);
 
@@ -196,14 +194,12 @@ re_eeprom_putbyte(struct rl_softc *sc, int addr)
 	 */
 
 	for (i = 1 << (sc->rl_eewidth + 3); i; i >>= 1) {
-		if (d & i)
-			EE_SET(RL_EE_DATAIN);
-		else
-			EE_CLR(RL_EE_DATAIN);
+		in = RL_EE_SEL | ((d & i) ? RL_EE_DATAIN : 0);
+		EE_PINS(in);
 		DELAY(100);
-		EE_SET(RL_EE_CLK);
+		EE_PINS(in | RL_EE_CLK);
 		DELAY(150);
-		EE_CLR(RL_EE_CLK);
+		EE_PINS(in);
 		DELAY(100);
 	}
 }
@@ -226,11 +222,11 @@ re_eeprom_getword(struct rl_softc *sc, int addr, u_int16_t *dest)
 	 * Start reading bits from EEPROM.
 	 */
 	for (i = 0x8000; i; i >>= 1) {
-		EE_SET(RL_EE_CLK);
+		EE_PINS(RL_EE_SEL | RL_EE_CLK);
 		DELAY(100);
 		if (CSR_READ_1(sc, RL_EECMD) & RL_EE_DATAOUT)
 			word |= i;
-		EE_CLR(RL_EE_CLK);
+		EE_PINS(RL_EE_SEL);
 		DELAY(100);
 	}
 
@@ -246,18 +242,18 @@ re_read_eeprom(struct rl_softc *sc, uint8_t *dest, int off, int cnt)
 	int		i;
 	u_int16_t	word = 0;
 
-	CSR_SETBIT_1(sc, RL_EECMD, RL_EEMODE_PROGRAM);
+	EE_PINS(0);
 
 	DELAY(100);
 
 	for (i = 0; i < cnt; i++) {
-		CSR_SETBIT_1(sc, RL_EECMD, RL_EE_SEL);
+		EE_PINS(RL_EE_SEL);
 		re_eeprom_getword(sc, off + i, &word);
-		CSR_CLRBIT_1(sc, RL_EECMD, RL_EE_SEL);
+		EE_PINS(0);
 		memcpy(dest + (i * 2), &word, sizeof(word));
 	}
 
-	CSR_CLRBIT_1(sc, RL_EECMD, RL_EEMODE_PROGRAM);
+	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_OFF);
 }
 
 int
@@ -460,6 +456,46 @@ re_load_rings(struct rl_softc *sc)
 }
 
 /*
+ * AnathemaRE: only the old kinds, by their PCI id, may have their address read from the EEPROM. The 8168/8111 family
+ * (Killer's E2500 and E2600 too) has it in its registers, whatever the revision says.
+ */
+static bool
+re_may_use_eeprom(struct rl_softc *sc)
+{
+	return (sc->sc_product != RT_DEVICEID_8168 && sc->sc_product != 0x8161 &&
+	    sc->sc_product != 0x2502 && sc->sc_product != 0x2600 && sc->sc_product != 0xffff);
+}
+
+/*
+ * AnathemaRE: TXCFG with the chip's revision, the same twice in a row and one we know; false: not a card to touch.
+ * 0 is the first 8169's revision and all ones look like an 8169SBL's, so a card that is not there is told by the whole word.
+ */
+static bool
+re_read_revision(struct rl_softc *sc, uint32_t *txcfg)
+{
+	const struct re_revision *rr;
+	uint32_t	v, last = 0xffffffff;
+	int		i;
+
+	for (i = 0; i < 20; i++, last = v) {
+		v = CSR_READ_4(sc, RL_TXCFG);
+		if (i > 0)
+			DELAY(100);
+		if (v != last || v == 0xffffffff)
+			continue;
+		if (v == 0 && (!re_may_use_eeprom(sc) || CSR_READ_4(sc, RL_IDR0) == 0))
+			continue;
+		for (rr = re_revisions; rr->re_name != NULL; rr++)
+			if ((rr->re_chipid & RL_TXCFG_HWREV) == (v & RL_TXCFG_HWREV)) {
+				*txcfg = v;
+				return (true);
+			}
+	}
+	*txcfg = v;
+	return (false);
+}
+
+/*
  * Attach the interface: identify the chip and set its flags, reset it, read
  * the station address and wake the PHY. The DMA memory, the interrupt and the
  * network interface are the IOKit side's (AnathemaRE.cpp); it calls this with
@@ -475,8 +511,13 @@ re_attach(struct rl_softc *sc)
 	const struct re_revision *rr;
 	const char	*re_name = NULL;
 
-	sc->sc_hwrev = CSR_READ_4(sc, RL_TXCFG) & RL_TXCFG_HWREV;
-	sc->sc_fifo = re_fifo_find(CSR_READ_4(sc, RL_TXCFG));
+	uint32_t txcfg;
+	if (!re_read_revision(sc, &txcfg)) {
+		RE_LOG(sc, "%04x: chip revision 0x%08x is not one this driver knows, the card is left alone", sc->sc_product, txcfg);
+		return (-1);
+	}
+	sc->sc_hwrev = txcfg & RL_TXCFG_HWREV;
+	sc->sc_fifo = re_fifo_find(txcfg);
 
 	switch (sc->sc_hwrev) {
 	case RL_HWREV_8139CPLUS:
@@ -666,7 +707,7 @@ re_attach(struct rl_softc *sc)
 
 	re_config_imtype(sc, sc->rl_imtype);
 
-	if (sc->rl_flags & RL_FLAG_PAR) {
+	if ((sc->rl_flags & RL_FLAG_PAR) || !re_may_use_eeprom(sc)) {
 		/*
 		 * XXX Should have a better way to extract station
 		 * address from EEPROM.

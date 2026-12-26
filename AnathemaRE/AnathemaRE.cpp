@@ -469,7 +469,7 @@ bool AnathemaRE::start(IOService *provider) {
          * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
          */
         if (re_gone(&sc)) { LOG("the card does not answer"); goto fail; }
-        re_attach(&sc);
+        if (re_attach(&sc) != 0) goto fail;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRE::interruptFilter),
