@@ -1,6 +1,7 @@
 #!/bin/bash
 # raid-part.sh: a read that is spread over several drives (AnathemaRAID): what is reported when one piece fails or comes back short?
 # Compiles the driver's own Request and part() with a few stand-ins. A short piece that is reported as good must never become good data.
+# SPDX-License-Identifier: MIT
 set -e; cd "$(dirname "$0")/.."; t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 f=${1:-AnathemaRAID/AnathemaRAID.cpp}
 awk '/^struct AnathemaRAIDArray::Request/,/^};/ {print} /^void AnathemaRAIDArray::part\(/,/^}/ {print}' "$f" > "$t/part.inc"

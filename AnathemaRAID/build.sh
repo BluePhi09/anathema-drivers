@@ -1,5 +1,6 @@
 #!/bin/bash
 # builds AnathemaRAID.kext (x86_64) against the SDK's Kernel.framework headers
+# SPDX-License-Identifier: MIT
 set -e
 cd "$(dirname "$0")"
 SDK=$(xcrun --sdk macosx --show-sdk-path); H=$SDK/System/Library/Frameworks/Kernel.framework/Headers

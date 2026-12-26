@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /* Our own kext start/stop glue, replacing the SDK's libkmod.a / libkmodc++.a so the
  * prebuilt kext carries no Apple object code. Same behaviour: call _realmain/_antimain
  * (both 0 here, IOKit does the work) and expose the current kext's identity. */

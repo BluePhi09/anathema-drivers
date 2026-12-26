@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include <mach/mach_types.h>
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
