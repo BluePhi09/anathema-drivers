@@ -18,7 +18,10 @@ static IOBufferMemoryDescriptor *checked(IOBufferMemoryDescriptor *md, vm_size_t
 	IOByteCount seg = 0;
 	addr64_t pa = md ? md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone) : 0;
 	if (md && (seg < capacity || !anaDmaIsBelow(ANA_DMA_4G, pa, capacity))) {
-		IOLog("AnathemaUSB2: %s: %llu bytes at 0x%llx, not below 4 GB\n", who, (uint64_t)capacity, pa);
+		// one line in all: a machine short of memory gets here with every transfer
+		static uint32_t said;
+		if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+			IOLog("AnathemaUSB2: %s: %llu bytes at 0x%llx, not below 4 GB\n", who, (uint64_t)capacity, pa);
 		OSSafeReleaseNULL(md);
 	}
 	return md;
@@ -155,6 +158,35 @@ static bool reachesAbove(const IOMemoryDescriptor *m, uint64_t offset, uint64_t 
 	return false;
 }
 
+// synchronize(kForceDoubleBuffer) answers "success" without a copy when the command's specification has no address limit:
+// prepare() then never looks at the pages. The limit is looked at when the memory is set, so both are set again.
+class IODMACommandLow : public IODMACommand {
+public:
+	static bool copies(IODMACommand *c) { return c->getIOMemoryDescriptor() != c->getMemoryDescriptor(); }
+	static IOReturn limit(IODMACommand *c, UInt64 offset, UInt64 length)
+	{
+		IODMACommandLow *l = static_cast<IODMACommandLow *>(c);
+		SegmentOptions o = {};
+		o.fStructSize = sizeof(o);
+		o.fNumAddressBits = 32;
+		o.fMaxSegmentSize = l->fMaxSegmentSize;
+		o.fMaxTransferSize = l->fMaxTransferSize;
+		o.fAlignment = l->fAlignMask + 1;
+		o.fAlignmentLength = l->fAlignMaskLength + 1;
+		o.fAlignmentInternalSegments = l->fAlignMaskInternalSegments + 1;
+		IOMemoryDescriptor *md = const_cast<IOMemoryDescriptor *>(c->getMemoryDescriptor());
+		md->retain();
+		// the public way to a new specification; what it prepares is given up at once
+		IOReturn ret = c->IODMACommand::prepareWithSpecification(l->fOutSeg, &o, l->fMappingOptions & ~kIterateOnly, NULL,
+		    offset, length, false, false);
+		if (ret == kIOReturnSuccess) ret = c->IODMACommand::complete(false, false);
+		if (ret == kIOReturnSuccess) ret = c->IODMACommand::clearMemoryDescriptor(false);
+		if (ret == kIOReturnSuccess) ret = c->IODMACommand::setMemoryDescriptor(md, false);
+		md->release();
+		return ret;
+	}
+};
+
 IOReturn lowPrepare(IODMACommand *c, UInt64 offset, UInt64 length, bool flush, bool sync)
 {
 	IOReturn ret = applePrepare(c, offset, length, flush, sync);
@@ -164,6 +196,17 @@ IOReturn lowPrepare(IODMACommand *c, UInt64 offset, UInt64 length, bool flush, b
 		IODMACommand *none = NULL;
 		if (!__atomic_compare_exchange_n(&s, &none, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
 		ret = c->synchronize(IODMACommand::kForceDoubleBuffer);
+		if (ret == kIOReturnSuccess && !IODMACommandLow::copies(c)) {
+			appleComplete(c, false, false);
+			ret = IODMACommandLow::limit(c, offset, length);
+			if (ret == kIOReturnSuccess) ret = applePrepare(c, offset, length, flush, sync);
+			if (ret == kIOReturnSuccess && !IODMACommandLow::copies(c)) ret = c->synchronize(IODMACommand::kForceDoubleBuffer);
+			// never let the controller have half an address: it would write into foreign memory
+			if (ret == kIOReturnSuccess && !IODMACommandLow::copies(c)) {
+				appleComplete(c, false, false);
+				ret = kIOReturnNoResources;
+			}
+		}
 		__atomic_store_n(&s, (IODMACommand *)NULL, __ATOMIC_RELEASE);
 		return ret;
 	}
