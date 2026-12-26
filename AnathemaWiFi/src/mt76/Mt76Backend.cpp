@@ -367,6 +367,7 @@ public:
 	void dmaEnable();
 	void resetRings();
 	void interrupt(int count = 1);
+	uint32_t look();
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
@@ -888,11 +889,16 @@ void Mt76Backend::interrupt(int count)
 	if (!dmaOn)
 		return;
 	irqCount++;
-	if (anaStormCount(&storm, nowMs() * 1000000, count, pci, irq)) {
+	if (anaStormCount(&storm, nowMs() * 1000000, count, look(), pci, irq)) {
 		poller->setTimeoutMS(1);
 		if (storm.times == 1)
 			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
 	}
+}
+
+/* what the card reports is cleared and its rings are read: how much there was */
+uint32_t Mt76Backend::look()
+{
 	/* quiet while we work: the enable afterwards interrupts again for anything that came meanwhile */
 	wr(MT_WFDMA0_HOST_INT_ENA, 0);
 	uint32_t sta = rd(MT_WFDMA0_HOST_INT_STA) & irqMask;
@@ -901,18 +907,24 @@ void Mt76Backend::interrupt(int count)
 		uint32_t c = rd(MT_MCU_CMD);
 		wr(MT_MCU_CMD, c);
 	}
-	rxPass();
+	uint32_t n = rxPass() + !!(sta & MT_INT_MCU_CMD);
 	if (dmaOn)
 		wr(MT_WFDMA0_HOST_INT_ENA, irqMask);
+	return n;
 }
 
 void Mt76Backend::pollTick(IOTimerEventSource *t)
 {
 	if (!dmaOn)
 		return;
+	/* a card that was kept from interrupting may do so again before the look, or what comes in between is lost */
+	bool quiet = storm.end, storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq);
 	for (auto &r : rx)
 		rxHole(r);
-	if (rxPass()) {
+	if (quiet) {
+		look();
+		pollOnly = 0;
+	} else if (rxPass()) {
 		pollFound++;
 		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
@@ -926,7 +938,7 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		LOG("the card's interrupt arrives again");
 	}
 	irqSeen = irqCount;
-	t->setTimeoutMS(anaStormTick(&storm, nowMs() * 1000000, pci, irq) ? 1 : irq && !irqDead ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !irqDead ? 100 : 5);
 }
 
 /* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and

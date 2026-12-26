@@ -257,7 +257,7 @@ public:
 
 	void lock() { IOLockLock(cardLock); }
 	void unlock() { IOLockUnlock(cardLock); }
-	void service(bool timer);
+	uint32_t service(bool timer);
 	void interrupt(int count);
 	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t channel);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv);
@@ -974,8 +974,9 @@ static void showNotes(IOPCIDevice *pci)
 
 void QwxBackend::interrupt(int count)
 {
+	uint32_t found = service(false);
 	/* (also while it is off: then it stays quiet until start(), which has the timer running from the beginning) */
-	if (anaStormCount(&storm, nowNs(), count, pci, irq)) {
+	if (anaStormCount(&storm, nowNs(), count, found, pci, irq)) {
 		if (up) {
 			lock();
 			pollAt = nowMs() + 1;
@@ -985,17 +986,17 @@ void QwxBackend::interrupt(int count)
 		if (storm.times == 1)
 			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
 	}
-	service(false);
 }
 
-void QwxBackend::service(bool timer)
+/* how much there was to do: frames, and rounds that had work for the rings without any */
+uint32_t QwxBackend::service(bool timer)
 {
 	if (timer)
 		anaStormTick(&storm, nowNs(), pci, irq);
 	lock();
 	if (!card) {
 		unlock();
-		return;
+		return 0;
 	}
 	uint64_t now = nowMs();
 	inIntr = true;
@@ -1030,9 +1031,11 @@ void QwxBackend::service(bool timer)
 	txSpace = false;
 	unlock();
 
+	uint32_t found = passes;
 	while (list) {
 		struct mbuf *m = list;
 		list = qwx_frame_next(m);
+		found++;
 		uint64_t note = qwx_frame_noted(m);
 		int len;
 		const uint8_t *f = qwx_frame_data(m, &len);
@@ -1050,6 +1053,7 @@ void QwxBackend::service(bool timer)
 		post(ev);
 	if (space)
 		client->wifiTxSpace();
+	return found;
 }
 
 void QwxBackend::post(uint32_t ev)

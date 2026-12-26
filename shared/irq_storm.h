@@ -4,16 +4,17 @@
 // told not to send any (the enable bit of its message capability, in its configuration space) and the driver's timer looks
 // at the rings every millisecond; then it may interrupt again, and if it still storms the same starts anew.
 //
-//   interrupt function   if (anaStormCount(&storm, now, count, pci, irq)) timer->setTimeoutMS(1);
-//   timer function       next = anaStormTick(&storm, now, pci, irq) ? 1 : what it was;
+//   interrupt function   found = look at the rings; if (anaStormCount(&storm, now, count, found, pci, irq)) timer->setTimeoutMS(1);
+//   timer function       next = anaStormTick(&storm, now, pci, irq) ? 1 : what it was; THEN look at the rings and clear what
+//                        the card reports: a message it wanted to send before that is lost and does not come again
 //   starting the card    anaStormOver() before the interrupt is needed
 //   detaching            anaStormOver(&storm, pci, nullptr): the next driver finds the card as macOS set it up
-// All in the work loop or while nothing of it runs; times in nanoseconds. The same rule stands in rtw89_xnu.cpp.
+// All in the work loop or while nothing of it runs; times in nanoseconds.
 #pragma once
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
-// more than this in a second is no traffic we know of; if it is, a look every millisecond is quick enough for it
+// so many messages in a second beyond the pieces of work found. Not the messages alone: a fast link may well have more
 enum { kAnaStormIrqs = 8000, kAnaStormSeconds = 5 };
 
 struct AnaStorm {
@@ -41,14 +42,16 @@ static inline void anaStormOver(AnaStorm *s, IOPCIDevice *pci, IOInterruptEventS
 	if (irq) irq->enable();
 }
 
-// COUNT: macOS makes one call of the interrupts that came since the last one. True: a storm began just now
-static inline bool anaStormCount(AnaStorm *s, uint64_t now, int count, IOPCIDevice *pci, IOInterruptEventSource *irq)
+// COUNT: macOS makes one call of the interrupts that came since the last one. FOUND: frames and reports that were there.
+// True: a storm began just now
+static inline bool anaStormCount(AnaStorm *s, uint64_t now, int count, uint32_t found, IOPCIDevice *pci, IOInterruptEventSource *irq)
 {
 	if (now - s->burstAt >= 1000000000ull) {
 		s->burstAt = now;
 		s->burst = 0;
 	}
-	s->burst += count > 0 ? (uint32_t)count : 1;
+	uint32_t came = count > 0 ? (uint32_t)count : 1;
+	s->burst += came > found ? came - found : 0;
 	if (s->burst <= kAnaStormIrqs || s->end || !irq) return false;
 	s->end = now + kAnaStormSeconds * 1000000000ull;
 	s->times++;

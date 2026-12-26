@@ -24,6 +24,7 @@
 #include "rtw89_sta.h"
 #include "../../../shared/dma_low.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm.h"
 #include "../../../shared/pci_quiet.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
@@ -53,70 +54,40 @@ struct Os {
 	volatile bool polling;
 	bool irqDead;
 	uint32_t irqs, polled;
-	uint32_t burst;			/* interrupts since burstAt */
-	uint64_t burstAt, stormEnd;	/* until then the interrupt is off, 0: it isn't */
-	bool stormSaid;
+	AnaStorm storm;
 } card;
 
 volatile UInt32 taken;
 
-enum { kPollMs = 100, kPollOnlyMs = 5, kStormMs = 1 };
-/* A card that interrupts without end, masked or not, costs two processors. More than this in a second is no Wi-Fi traffic we know of; if it
- * is, reading the rings every millisecond is quick enough for it */
-enum { kStormIrqs = 8000, kStormSeconds = 5 };
+enum { kPollMs = 100, kPollOnlyMs = 5 };
 
 struct DmaMem { IOBufferMemoryDescriptor *md; IODMACommand *cmd; };
 
-/* the interrupt thread. HARD: there is or may be an interrupt to look at */
-bool work(bool hard)
+/* the interrupt thread. HARD: there is or may be an interrupt to look at. How much there was to do */
+uint32_t work(bool hard)
 {
-	int r, all = 0;
+	uint32_t r, all = 0;
 	do {
 		IOLockLock(card.lock);
 		r = rtw_lnx_interrupt(hard);
 		IOLockUnlock(card.lock);
 		hard = false;
-		all |= r;
+		all += r >> 8;
 		card.service(card.ctx);
 	} while (r & RTW_LNX_MORE);
-	return all & RTW_LNX_WORK;
-}
-
-/* disable() only keeps an interrupt from us, macOS still takes every one of them (one processor's worth in a storm):
- * the card itself has to send none. A register that reads all ones is a card that is gone; coming back restores it. */
-void cardInterrupts(bool on)
-{
-	uint8_t at = 0;
-	if (!card.pci->findPCICapability(kIOPCIMSICapability, &at) || !at)
-		return;
-	uint16_t control = card.pci->configRead16(at + 2);
-	if (control == 0xffff || (!on && !(control & 1)))
-		return;
-	if (!on)                                /* (without messages it would use its wire) */
-		card.pci->configWrite16(kIOPCIConfigCommand, card.pci->configRead16(kIOPCIConfigCommand) | 0x400);
-	card.pci->configWrite16(at + 2, on ? control | 1 : control & ~1);
+	return all;
 }
 
 /* COUNT: macOS makes one call of the interrupts that came since the last one */
 void onIrq(OSObject *, IOInterruptEventSource *, int count)
 {
-	uint64_t now = rtw_os_now_ns();
 	card.irqs++;
-	if (now - card.burstAt >= 1000000000ull) {
-		card.burstAt = now;
-		card.burst = 0;
+	uint32_t found = work(true);
+	if (card.polling && anaStormCount(&card.storm, rtw_os_now_ns(), count, found, card.pci, card.irq)) {
+		card.poller->setTimeoutMS(1);
+		if (card.storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
 	}
-	card.burst += count > 0 ? (uint32_t)count : 1;
-	if (card.burst > kStormIrqs && card.polling && card.irq && !card.stormEnd) {
-		card.stormEnd = now + kStormSeconds * 1000000000ull;
-		card.irq->disable();
-		cardInterrupts(false);
-		card.poller->setTimeoutMS(kStormMs);
-		if (!card.stormSaid)
-			LOG("the card interrupts without end: polling for %d s each time", kStormSeconds);
-		card.stormSaid = true;
-	}
-	work(true);
 }
 
 /* rtw_os_kick(): the driver scheduled its poll function from another thread; rtw_xnu_kick(): there are events */
@@ -125,21 +96,15 @@ void onSoft(OSObject *, IOInterruptEventSource *, int) { work(false); }
 /* a backstop for a lost interrupt, and the only way without one */
 void onTimer(OSObject *, IOTimerEventSource *)
 {
+	/* a card that was kept from interrupting may do so again before the look, or what comes in between is lost */
+	bool storming = anaStormTick(&card.storm, rtw_os_now_ns(), card.pci, card.irq);
 	if (work(true) && ++card.polled >= 20 && card.irq && !card.irqDead && !card.irqs) {
 		/* (an interrupt that never comes must not go unnoticed behind this) */
 		card.irqDead = true;
 		LOG("the card has had work %u times and never interrupted: polling only", card.polled);
 	}
-	if (card.stormEnd && rtw_os_now_ns() >= card.stormEnd) {
-		card.stormEnd = 0;
-		card.burst = 0;
-		card.burstAt = rtw_os_now_ns();
-		cardInterrupts(true);
-		if (card.irq)
-			card.irq->enable();
-	}
 	if (card.polling)
-		card.poller->setTimeoutMS(card.stormEnd ? kStormMs : card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
+		card.poller->setTimeoutMS(storming ? 1 : card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
 }
 
 void worker(void *which, wait_result_t)
@@ -276,8 +241,7 @@ void rtw_xnu_run(bool on)
 void rtw_xnu_detach(void)
 {
 	rtw_xnu_run(false);
-	if (card.stormEnd)
-		cardInterrupts(true);           /* (as macOS left it, for the next driver) */
+	anaStormOver(&card.storm, card.pci, nullptr);   /* (as macOS left it, for the next driver) */
 	if (card.irq) { card.irq->disable(); card.wl->removeEventSource(card.irq); OSSafeReleaseNULL(card.irq); }
 	if (card.poller) { card.wl->removeEventSource(card.poller); OSSafeReleaseNULL(card.poller); }
 	if (card.soft) { card.soft->disable(); card.wl->removeEventSource(card.soft); }

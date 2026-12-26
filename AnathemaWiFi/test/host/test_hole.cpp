@@ -130,7 +130,13 @@ int main()
 		auto *o = OSTypeAlloc(AnxMt76Target); o->initTarget(c.b);
 		c.b->irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxMt76Target *)o)->be->interrupt(n); });
 		c.b->poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
-		checks++; bad += stormTest("mt76", c.b->pci, c.b->irq, c.b->poller, &c.b->storm);
+		static Card *on;
+		on = &c;
+		c.b->irqMask = MT_INT_RX_DONE(0);
+		checks++; bad += stormTest("mt76",
+		    [](int n) { for (; n; n--) on->put(0, ok); on->reg(MT_WFDMA0_HOST_INT_STA) = 1u << 31 | MT_INT_RX_DONE(0); },
+		    [] { RxRing &r = on->b->rx[0]; return (int)(on->reg(r.reg + 12) != r.tail || on->reg(MT_WFDMA0_HOST_INT_STA) >> 31); },
+		    c.b->pci, c.b->irq, c.b->poller, &c.b->storm);
 	}
 	printf("test_hole: %d checks, %d bad\n", checks, bad);
 	return bad != 0;

@@ -119,7 +119,9 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
-# a card that interrupts without end (test/host/storm.h: test_hole and test_lost_qwx)
+# a card that interrupts without end (test/host/storm.h: test_hole, test_lost_qwx, test_storm_rtw)
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" test/host/test_storm_rtw.cpp -o "$t/test_storm_rtw"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_storm_rtw"
 OBJS_MT=$OBJS_MT OBJS_QWX=$O INC=$t/rekey bash test/mutants_storm.sh
 # a slot that lost its power: what is kept and when it is written back
 bash test/card_back.sh
