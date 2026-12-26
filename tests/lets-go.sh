@@ -11,6 +11,16 @@ while IFS= read -r f; do
 	awk '/[ *]probe\(/ { on = 1 } !on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q -e '->open(this' ||
 		{ awk '/[ *]probe\(/ { on = 1 } on { print } on && /^( {4}|\t)?\}/ { on = 0 }' "$f" | grep -q 'close(this)' ||
 			{ echo "$f: probe() opens its device and never closes it"; bad=1; }; continue; }
+	# AnathemaDriveGuard opens the drive in look(), a helper of probe(): it reads the drive's mark, closes it, and probe() then says no, so nothing
+	# of it stays on the drive and IOKit never calls didTerminate(). That stays true only while probe() alone calls look() and look() closes on every way out.
+	if [ "$f" = AnathemaDriveGuard/AnathemaDriveGuard.cpp ]; then
+		look=$(body look "$f")
+		[ "$(grep -c -e '->open(this' "$f")" = 1 ] && grep -q -e '->open(this' <<< "$look" &&
+			[ "$(grep -cE '\blook\(' "$f")" = 2 ] && body probe "$f" | grep -qE '\blook\(' &&
+			awk '/->open\(this/ { o = 1; next } /close\(this\)/ { c = o; exit } o && /return/ && !/if \(!open\) return|\[\]\(/ { exit } END { exit !c }' <<< "$look" ||
+			{ echo "$f: look() doesn't close the drive on every way out, or not only probe() calls it"; bad=1; }
+		continue
+	fi
 	# the functions that IOKit calls then, up to the closing brace, or a helper of ours that they call; not stop() and free(), which come too late
 	gone=$(body 'didTerminate|willTerminate|shutDownGated' "$f")
 	helpers=$(grep -oE '\b[A-Za-z_]+\(' <<< "$gone" | tr -d '(' | sort -u | grep -vxE 'didTerminate|willTerminate|stop|free|start|probe|close|if|for|while|switch|return' | paste -sd '|')
