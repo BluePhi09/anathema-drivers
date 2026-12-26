@@ -45,7 +45,7 @@
 
 /* rge_mac_type and the descriptor/register definitions */
 #include "if_rgereg.h"
-#include "../shared/chip_retry.h"
+#include "../shared/net_card.h"
 
 /* Ring sizes and buffers: OpenBSD uses 1024-entry rings with an mbuf cluster per RX slot; here every slot owns a
  * fixed 2 KB DMA buffer that frames are copied through. 1024 receive slots hold 5 ms of full frames at 2.5 Gbit/s
@@ -147,7 +147,7 @@ struct rge_softc {
 	int			sc_waitfails;	/* accesses of this setup that never ended: see rge_dead */
 	int			sc_goneSaid;	/* the log has the line about it */
 	uint32_t		sc_idleintrs;	/* interrupts without work since the last tick */
-	struct AnaRetry		sc_retry;	/* when to set a stopped chip up again */
+	struct AnaCard		sc_card;	/* how long a call may still wait, and when to set a stopped chip up again */
 	int			sc_pcie_off;	/* PCI Express capability, 0 if none */
 };
 
@@ -179,6 +179,7 @@ static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
 }
 
 /* rge.cpp */
+int rge_begin(struct rge_softc *sc, uint32_t ms);
 /* A PHY, CSI or EPHY access that never ends takes 20 ms, and a setup makes thousands of them. After this many in one setup
  * the chip counts as dead: the rest return at once and rge_init fails. */
 #define RGE_DEAD_WAITS	8

@@ -19,7 +19,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "../shared/pci_quiet.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -89,6 +89,8 @@ public:
 private:
     struct rge_softc sc;
     IOPCIDevice *pci;
+    AnaPCIBack back;
+    uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
     IOWorkLoop *workLoop;
@@ -333,6 +335,7 @@ void AnathemaRGE::kickTx(IOInterruptEventSource *, int) {
 
 void AnathemaRGE::tick(IOTimerEventSource *src) {
     if (!enabled || asleep) return;
+    if (anaPCIBack(&back, pci, bar, sc.sc_running)) LOG("the card lost its power, its settings are back");
     if (int r = rge_recover(&sc)) {
         if (r < 0) LOG("the card %s, trying again now and then", rge_gone(&sc) ? "no longer answers" : "cannot be set up");
         else if (r == 1) LOG("the card works again");
@@ -369,7 +372,7 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
      * frames wait for it then. */
     if (sc.sc_timer > 0 && linkSpeed == 0) sc.sc_timer = RGE_TX_TIMEOUT;
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        if (!sc.sc_retry.wait) LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
+        if (!sc.sc_card.pause) LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
             sc.rge_txq_prodidx, sc.rge_txq_considx, RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
         watchdogs++;
         if (stats) stats->outputErrors++;
@@ -438,6 +441,7 @@ bool AnathemaRGE::start(IOService *provider) {
     /* rge(4) maps the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    bar = map ? kIOPCIConfigBaseAddress2 : kIOPCIConfigBaseAddress1;
     if (!map) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
     if (!map) { LOG("cannot map the register BAR"); return false; }
     sc.rge_regs = (volatile uint8_t *)map->getVirtualAddress();
@@ -536,6 +540,7 @@ bool AnathemaRGE::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -614,6 +619,7 @@ IOReturn AnathemaRGE::registerWithPolicyMaker(IOService *policyMaker) {
 
 /* The chip loses its setup and microcode when the machine sleeps: stop it before, set it up again after. */
 IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     if (!attached || asleep == !up) return kIOReturnSuccess;
     if (!up) {
         quiesce();
@@ -769,6 +775,7 @@ IOReturn AnathemaRGE::selectMedium(const IONetworkMedium *medium) {
     }
     setSelectedMedium(medium);
     if (enabled && !asleep) {
+        rge_begin(&sc, 500);
         rge_ifmedia_upd(&sc);
         updateLink();
     }

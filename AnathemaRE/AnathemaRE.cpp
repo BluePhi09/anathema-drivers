@@ -14,7 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "../shared/pci_quiet.h"
+#include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -84,6 +84,8 @@ public:
 private:
     struct rl_softc sc;
     IOPCIDevice *pci;
+    AnaPCIBack back;
+    uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
     IOWorkLoop *workLoop;
@@ -310,7 +312,7 @@ bool AnathemaRE::lostInterrupt(bool confirm) {
 /* A chip that stands still: one line with what it says of itself, then start it anew, and the output queue too */
 void AnathemaRE::resetChip(const char *why) {
     unsigned int c = sc.rl_txq_considx;
-    if (!sc.sc_retry.wait) LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
+    if (!sc.sc_card.pause) LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
         "imr %04x cmd %02x poll %02x txcfg %08x rxcfg %08x timer %08x/%08x phy %02x", why, sc.rl_txq_prodidx, c,
         OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked, kickPending ? " (pending)" : "",
         sc.rl_rx_considx, OSSwapLittleToHostInt32(sc.rl_rx_list[sc.rl_rx_considx].rl_cmdstat), CSR_READ_2(&sc, RL_ISR),
@@ -336,6 +338,7 @@ void AnathemaRE::publishState() {
 
 void AnathemaRE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (anaPCIBack(&back, pci, bar, sc.sc_running)) LOG("the card lost its power, its settings are back");
     if (int r = re_recover(&sc)) {
         if (r < 0) LOG("the card %s, trying again now and then", re_gone(&sc) ? "no longer answers" : "cannot be set up");
         else if (r == 1) LOG("the card works again");
@@ -413,6 +416,7 @@ bool AnathemaRE::start(IOService *provider) {
     pci->setMemoryEnable(true);
     /* re(4): the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    bar = map ? kIOPCIConfigBaseAddress2 : kIOPCIConfigBaseAddress1;
     if (!map) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
     if (!map) { LOG("cannot map the register BAR"); goto fail; }
 
@@ -500,6 +504,7 @@ bool AnathemaRE::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -659,6 +664,7 @@ IOReturn AnathemaRE::setPowerState(unsigned long state, IOService *) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
     asleep = state == 0;
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     return IOPMAckImplied;
 }
 
@@ -714,6 +720,7 @@ IOReturn AnathemaRE::selectMedium(const IONetworkMedium *medium) {
     }
     setSelectedMedium(medium);
     if (enabled) {
+        re_begin(&sc, 500);
         rgephy_service(&sc, MII_MEDIACHG);
         updateLink();
     }

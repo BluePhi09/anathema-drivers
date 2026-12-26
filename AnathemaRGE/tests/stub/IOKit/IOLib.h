@@ -5,3 +5,4 @@
 #include <string.h>
 #define IOLog printf
 void IODelay(unsigned us);
+void IOSleep(unsigned ms);

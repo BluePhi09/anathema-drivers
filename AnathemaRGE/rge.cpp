@@ -42,7 +42,7 @@
 #include "rge_var.h"
 #include "rge_fw.h"
 
-#define DELAY(us)		IODelay(us)
+#define DELAY(us)		anaWait(&sc->sc_card, (us))
 #define printf			IOLog
 #define nitems(a)		(sizeof(a) / sizeof((a)[0]))
 #ifndef MIN
@@ -1147,11 +1147,21 @@ rge_exit_oob(struct rge_softc *sc)
 	return (0);
 }
 
+/* at the start of every call that waits: the card may keep it this many milliseconds; 0: the card no longer answers */
+int
+rge_begin(struct rge_softc *sc, uint32_t ms)
+{
+#ifndef RGE_HOST_TEST
+	sc->sc_card.alive = (volatile uint32_t *)(sc->rge_regs + RGE_TXCFG);
+#endif
+	return (anaBegin(&sc->sc_card, ms));
+}
+
 /* how often to look whether an access has ended, once a microsecond; and what came of it */
 static int
 rge_tries(struct rge_softc *sc)
 {
-	return (rge_dead(sc) ? 1 : 20000);
+	return (rge_dead(sc) || !anaInTime(&sc->sc_card) ? 1 : 20000);
 }
 
 static void
@@ -1414,7 +1424,7 @@ rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), voi
 	for (i = 1; i < 16; i++)
 		head[i] = rd(ctx, i * 4);
 	wr(ctx, pm + 4, csr & 0x00001e00);	/* D0; PME_En and the write-1-to-clear PME status stay out of it */
-	DELAY(10000);
+	IOSleep(10);
 	for (i = 15; i > 1; i--)
 		if (i != 2 && rd(ctx, i * 4) != head[i])
 			wr(ctx, i * 4, head[i]);
@@ -1472,6 +1482,8 @@ rge_attach(struct rge_softc *sc)
 	uint32_t hwrev;
 	uint8_t eaddr[ETHER_ADDR_LEN];
 
+	if (!rge_begin(sc, 3000))
+		return (ENXIO);
 	/* Determine hardware revision */
 	hwrev = RGE_READ_4(sc, RGE_TXCFG) & RGE_TXCFG_HWREV;
 	sc->rge_hwrev = hwrev;
@@ -1616,7 +1628,7 @@ rge_init(struct rge_softc *sc)
 
 	sc->sc_waitfails = 0;
 	rge_stop(sc);
-	if (rge_gone(sc))
+	if (!rge_begin(sc, 3000))
 		return (ENXIO);
 
 	/* Set MAC address. */
@@ -1629,7 +1641,7 @@ rge_init(struct rge_softc *sc)
 	if (rge_chipinit(sc))
 		return (ETIMEDOUT);
 
-	if (rge_phy_config(sc) || rge_dead(sc))
+	if (rge_phy_config(sc) || rge_dead(sc) || !anaInTime(&sc->sc_card))
 		return (ETIMEDOUT);
 
 	/* what the PHY says its microcode is now: a load that did not take shows here */
@@ -1644,6 +1656,13 @@ rge_init(struct rge_softc *sc)
 	    RGE_JUMBO_MTU + ETHER_HDR_LEN + 32);
 
 	rge_load_rings(sc);
+	/* a card that takes no writes still has other addresses: it must not transfer */
+	if (RGE_READ_4(sc, RGE_RXDESC_ADDR_LO) != (uint32_t)sc->rge_rx_list_pa ||
+	    RGE_READ_4(sc, RGE_RXDESC_ADDR_HI) != (uint32_t)(sc->rge_rx_list_pa >> 32) ||
+	    RGE_READ_4(sc, RGE_TXDESC_ADDR_LO) != (uint32_t)sc->rge_tx_list_pa ||
+	    RGE_READ_4(sc, RGE_TXDESC_ADDR_HI) != (uint32_t)(sc->rge_tx_list_pa >> 32) ||
+	    !anaInTime(&sc->sc_card))
+		return (ETIMEDOUT);
 	if (sc->sc_busmaster)
 		sc->sc_busmaster(sc->sc_ctx, 1);
 
@@ -1851,6 +1870,7 @@ rge_init(struct rge_softc *sc)
 void
 rge_stop(struct rge_softc *sc)
 {
+	rge_begin(sc, 500);
 	sc->sc_timer = 0;
 	sc->sc_running = 0;
 	sc->rge_timerintr = 0;
@@ -2364,6 +2384,7 @@ rge_phy_state(struct rge_softc *sc, struct rge_phystate *p)
 void
 rge_tick(struct rge_softc *sc)
 {
+	rge_begin(sc, 500);
 	sc->sc_link = rge_get_link_status(sc);
 	sc->sc_waitfails = 0;
 	if (sc->sc_idleintrs > RGE_IDLE_INTRS && sc->sc_running)
@@ -2372,18 +2393,18 @@ rge_tick(struct rge_softc *sc)
 }
 
 /* The running chip reports a bus error or sends nothing any more: set it up again, at once the first time. If that did not
- * help for ten seconds it stays off, and rge_recover tries again after growing pauses. */
+ * help for a minute it stays off, and rge_recover tries again after growing pauses. */
 void
 rge_fault(struct rge_softc *sc)
 {
-	if (anaRetryFailed(&sc->sc_retry))
+	if (anaFailed(&sc->sc_card))
 		rge_init(sc);
 	else
 		rge_stop(sc);
 }
 
 /* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
- * when it runs again, 1 when it has for ten seconds after the log said it does not, -1 when the log should say that (once). */
+ * when it runs again, 1 when it has for a minute after the log said it does not, -1 when the log should say that (once). */
 int
 rge_recover(struct rge_softc *sc)
 {
@@ -2391,19 +2412,19 @@ rge_recover(struct rge_softc *sc)
 
 	if (sc->sc_running) {
 		if (!rge_gone(sc)) {
-			anaRetryGood(&sc->sc_retry);
-			if (sc->sc_goneSaid && !sc->sc_retry.wait) {
+			anaFine(&sc->sc_card);
+			if (sc->sc_goneSaid && !sc->sc_card.pause) {
 				sc->sc_goneSaid = 0;
 				return (1);
 			}
 			return (0);
 		}
 		rge_stop(sc);
-	} else if (!anaRetryDue(&sc->sc_retry))
+	} else if (!anaAgain(&sc->sc_card))
 		return (0);
 	else if (rge_init(sc) == 0)
 		return (2);
-	anaRetryFailed(&sc->sc_retry);
+	anaFailed(&sc->sc_card);
 	first = !sc->sc_goneSaid;
 	sc->sc_goneSaid = 1;
 	return (first ? -1 : 0);

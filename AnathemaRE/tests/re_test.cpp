@@ -20,9 +20,11 @@ static bool quiet;	/* reset, and no right to transfer given since */
 static uint32_t &reg32(int r) { return *(uint32_t *)(R + r); }
 static uint32_t stuck;
 static bool gone, frozen;	/* pulled or without power: only ones; or its registers stand still */
+static int pullAt;	/* pulled at this wait from now on, 0: not */
 static uint64_t waited; static int resets;	/* microseconds spun with the work loop held */
 void IODelay(unsigned us) {
 	waited += us;
+	if (pullAt && --pullAt == 0) gone = true;
 	if (gone) { memset(R, 0xff, sizeof R); return; }
 	if (frozen) { reg32(RL_PHYAR) = stuck; return; }
 	if (R[RL_COMMAND] & RL_CMD_RESET) resets++;
@@ -35,6 +37,7 @@ void IODelay(unsigned us) {
 	reg32(RL_PHYAR) ^= RL_PHYAR_BUSY;
 	if (R[RL_COMMAND] & RL_CMD_RESET) { R[RL_COMMAND] = 0; quiet = true; }
 }
+void IOSleep(unsigned ms) { IODelay(ms * 1000); }
 static void input(void *, const uint8_t *, int, int) {}
 static void txdone(void *) { done++; }
 static void ierror(void *) {}
@@ -43,7 +46,7 @@ static void oerror(void *, int) {}
 /* the chip may only transfer by itself between "reset, our ring addresses in" and the reset after the stop */
 static int master, turnedOn, turnedOff;
 static void busmaster(void *, int on) {
-	if (gone || frozen) { CHECK(!on || !gone); master = on; return; }
+	if (gone || frozen) { CHECK(!on || !sc.sc_card.gone); master = on; return; }
 	CHECK(quiet && R[RL_COMMAND] == 0);
 	if (on) { quiet = false; uint32_t a[4]; memcpy(a, R + RL_TXLIST_ADDR_LO, 8); memcpy(a + 2, R + RL_RXLIST_ADDR_LO, 8);
 		CHECK(a[0] == (uint32_t)sc.rl_tx_list_pa && a[1] == sc.rl_tx_list_pa >> 32 && a[2] == (uint32_t)sc.rl_rx_list_pa && a[3] == sc.rl_rx_list_pa >> 32); turnedOn++; }
@@ -107,31 +110,42 @@ static void faults() {
 	memset(R, 0xff, sizeof R); CHECK(re_recover(&sc) == -1 && !sc.sc_running);
 	int lines = 0, tries = 0;
 	for (int t = 0; t < 600; t++) { uint64_t w = waited; memset(R, 0xff, sizeof R); lines += re_recover(&sc) != 0; tries += waited != w; CHECK(waited - w < 100000); }
-	CHECK(lines == 0 && tries > 5 && tries < 20);
+	CHECK(lines == 0 && tries == 0);	/* one look at a register a second, no setup */
 	memset(R, 0xff, sizeof R); re_stop(&sc); re_stop(&sc);
 	gone = false; memcpy(R, was, sizeof R); reg32(RL_ERIAR) = 0; quiet = true; R[RL_COMMAND] = 0;
 	int back = 0; for (int t = 0; t < 61 && !back; t++) back = re_recover(&sc) == 2;
 	CHECK(back && sc.sc_running);
-	int said = 0; for (int t = 0; t < 30; t++) said += re_recover(&sc) == 1;
-	CHECK(said == 1 && !sc.sc_retry.wait);
+	int said = 0; for (int t = 0; t < 90; t++) said += re_recover(&sc) == 1;
+	CHECK(said == 1 && !sc.sc_card.pause);
 	/* standing still */
 	for (int busy = 0; busy < 2; busy++) {
 		frozen = true; stuck = reg32(RL_PHYAR) = busy ? RL_PHYAR_BUSY : 0; waited = 0;
 		CHECK(re_init(&sc) != 0 && !sc.sc_running && !master);
-		if (waited > 300000) printf("  frozen: %llu ms\n", (unsigned long long)waited / 1000);
-		CHECK(waited < 300000);
-		frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running);
+		if (waited > 500000) printf("  frozen: %llu ms\n", (unsigned long long)waited / 1000);
+		CHECK(waited < 500000);
+		lines = tries = 0; sc.sc_card.pause = sc.sc_card.next = 0; sc.sc_goneSaid = 0;
+		for (int t = 0; t < 600; t++) { uint64_t w = waited; lines += re_recover(&sc) != 0; tries += waited != w; }
+		CHECK(lines == 1 && tries > 5 && tries < 20);
+		frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running); sc.sc_card.pause = 0; sc.sc_goneSaid = 0;
 	}
+	/* pulled in the middle of the setup: a setup that saw it must not say that the card runs */
+	int saw = 0;
+	for (int n = 1; n < 4000; n++) {
+		pullAt = n; int r = re_init(&sc); saw += sc.sc_card.gone; CHECK(!sc.sc_card.gone || (r != 0 && !sc.sc_running));
+		bool end = pullAt; pullAt = 0; gone = false; memcpy(R, was, sizeof R); reg32(RL_ERIAR) = 0; quiet = true; R[RL_COMMAND] = 0;
+		if (end) break;
+	}
+	CHECK(saw > 5); CHECK(re_init(&sc) == 0 && sc.sc_running);
 	/* one access lost now and then is no reason to stop */
 	for (int t = 0; t < 20; t++) { sc.sc_waitfails++; re_tick(&sc); re_tick(&sc); re_tick(&sc); CHECK(re_recover(&sc) == 0 && sc.sc_running); }
 	frozen = true; stuck = reg32(RL_PHYAR) = 0; waited = 0; re_tick(&sc); re_tick(&sc); CHECK(waited < 100000 && re_recover(&sc) == -1 && !sc.sc_running);
-	sc.sc_goneSaid = 0; sc.sc_retry = AnaRetry(); frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running);
+	sc.sc_goneSaid = 0; sc.sc_card.pause = 0; frozen = false; R[RL_COMMAND] = 0; quiet = true; CHECK(re_init(&sc) == 0 && sc.sc_running);
 	/* a bus error that never clears */
-	resets = 0; sc.sc_retry = AnaRetry();
+	resets = 0; sc.sc_card.pause = 0;
 	for (int t = 0; t < 120; t++) { for (int i = 0; i < 100; i++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_SYSTEM_ERR; re_intr(&sc); } re_recover(&sc); }
 	CHECK(resets > 4 && resets < 80);
 	/* a bit that never clears and brings nothing: off after a while, on again with the tick */
-	sc.sc_retry = AnaRetry(); CHECK(re_init(&sc) == 0);
+	sc.sc_card.pause = 0; CHECK(re_init(&sc) == 0);
 	int n = 0; uint16_t *imr = (uint16_t *)(R + RL_IMR);
 	for (*imr = 1; n < 200000 && *imr; n++) { *(uint16_t *)(R + RL_ISR) = RL_ISR_TX_ERR; re_intr(&sc); }
 	CHECK(n < 30000);

@@ -79,7 +79,6 @@
 #include <IOKit/IOLib.h>
 #include "re_var.h"
 
-#define DELAY(us)	IODelay(us)
 #define RE_LOG(sc, fmt, ...) IOLog("%s: " fmt "\n", (sc)->sc_name, ##__VA_ARGS__)
 
 static inline int

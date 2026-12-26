@@ -71,7 +71,6 @@ struct re_fifo {
 	const struct re_eri *eri;	/* when to fetch and to store, levels for pause frames */
 };
 
-#define DELAY(us)	IODelay(us)
 #define htole32(x)	OSSwapHostToLittleInt32(x)
 #define letoh32(x)	OSSwapLittleToHostInt32(x)
 #define swap32(x)	OSSwapInt32(x)
@@ -617,6 +616,7 @@ re_attach(struct rl_softc *sc)
 	 * Reset the adapter, then our (empty) rings in place of whatever addresses the last owner left: from here on it does
 	 * no harm if somebody else lets the chip transfer (macOS does while the interrupt is registered).
 	 */
+	re_begin(sc, 1000);
 	re_reset(sc);
 	re_load_rings(sc);
 
@@ -1019,6 +1019,7 @@ re_txeof(struct rl_softc *sc)
 void
 re_tick(struct rl_softc *sc)
 {
+	re_begin(sc, 500);
 	if (sc->sc_waitfails == sc->sc_waitseen)
 		sc->sc_waitfails = 0;
 	sc->sc_waitseen = sc->sc_waitfails;
@@ -1068,7 +1069,7 @@ re_intr(struct rl_softc *sc)
 
 		if (status & RL_ISR_SYSTEM_ERR) {
 			sc->sc_resets++;
-			if (!sc->sc_retry.wait)
+			if (!sc->sc_card.pause)
 				RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
 			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
 			re_fault(sc);
@@ -1299,7 +1300,7 @@ re_init(struct rl_softc *sc)
 	 */
 	sc->sc_waitfails = 0;
 	re_stop(sc);
-	if (re_gone(sc))
+	if (!re_begin(sc, 1500))
 		return (-1);
 
 	/* Put controller into known state. */
@@ -1350,6 +1351,13 @@ re_init(struct rl_softc *sc)
 	re_tx_list_init(sc);
 
 	re_load_rings(sc);
+	/* a card that takes no writes still has other addresses: it must not transfer */
+	if (CSR_READ_4(sc, RL_RXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_RXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_tx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_tx_list_pa) ||
+	    !anaInTime(&sc->sc_card))
+		return (-1);
 
 	/*
 	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
@@ -1426,7 +1434,7 @@ re_init(struct rl_softc *sc)
 
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	rgephy_service(sc, MII_MEDIACHG);
-	if (sc->sc_waitfails >= RE_DEAD_WAITS) {
+	if (sc->sc_waitfails >= RE_DEAD_WAITS || !anaInTime(&sc->sc_card)) {
 		re_stop(sc);
 		return (-1);
 	}
@@ -1435,18 +1443,18 @@ re_init(struct rl_softc *sc)
 }
 
 /* The running chip reports a bus error or stands still: set it up again, at once the first time. If that did not help for
- * ten seconds it stays off, and re_recover tries again after growing pauses. */
+ * a minute it stays off, and re_recover tries again after growing pauses. */
 void
 re_fault(struct rl_softc *sc)
 {
-	if (anaRetryFailed(&sc->sc_retry))
+	if (anaFailed(&sc->sc_card))
 		re_init(sc);
 	else
 		re_stop(sc);
 }
 
 /* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
- * when it runs again, 1 when it has for ten seconds after the log said it does not, -1 when the log should say that (once). */
+ * when it runs again, 1 when it has for a minute after the log said it does not, -1 when the log should say that (once). */
 int
 re_recover(struct rl_softc *sc)
 {
@@ -1455,19 +1463,19 @@ re_recover(struct rl_softc *sc)
 	if (sc->sc_running) {
 		/* no PHY access ends any more: the registers stand still */
 		if (!re_gone(sc) && sc->sc_waitfails < RE_DEAD_WAITS) {
-			anaRetryGood(&sc->sc_retry);
-			if (sc->sc_goneSaid && !sc->sc_retry.wait) {
+			anaFine(&sc->sc_card);
+			if (sc->sc_goneSaid && !sc->sc_card.pause) {
 				sc->sc_goneSaid = 0;
 				return (1);
 			}
 			return (0);
 		}
 		re_stop(sc);
-	} else if (!anaRetryDue(&sc->sc_retry))
+	} else if (!anaAgain(&sc->sc_card))
 		return (0);
 	else if (re_init(sc) == 0)
 		return (2);
-	anaRetryFailed(&sc->sc_retry);
+	anaFailed(&sc->sc_card);
 	first = !sc->sc_goneSaid;
 	sc->sc_goneSaid = 1;
 	return (first ? -1 : 0);
@@ -1482,6 +1490,7 @@ re_stop(struct rl_softc *sc)
 {
 	int	i;
 
+	re_begin(sc, 500);
 	sc->sc_timer = 0;
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	sc->rl_timerintr = 0;
