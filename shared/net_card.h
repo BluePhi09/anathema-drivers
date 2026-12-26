@@ -45,7 +45,9 @@ static inline void anaWait(struct AnaCard *c, uint32_t us)
 	if ((c->spun += us) < 1000) return;
 	c->spun = 0;
 	c->gone = !anaAnswers(c);
-	if (!c->gone && ++c->busy > 20) IOSleep(1);
+	if (c->gone || ++c->busy <= 20) return;
+	c->left -= 1000 < c->left ? 1000 : c->left;
+	IOSleep(1);
 }
 
 /* it did not start, or stopped answering; true: say so in the log */
