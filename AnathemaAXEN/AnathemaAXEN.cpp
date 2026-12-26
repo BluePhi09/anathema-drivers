@@ -173,6 +173,7 @@ private:
     uint32_t deaf;              /* seconds in a row without an answer */
     bool rxOdd;                 /* a second ago the receiver read as switched off */
     volatile bool haltIn, haltOut, haltIntr, txStuck, linkAsk;
+    bool aborted;               /* clear all pipes before the next start */
     uint32_t haltsIn, haltsOut;
     volatile uint32_t emptyRx, burstIntr;
     uint64_t lastSecond;
@@ -489,6 +490,7 @@ void AnathemaAXEN::armIntr() {
 }
 
 void AnathemaAXEN::abortPipes() {
+    aborted = true;
     /* no forClient: transfers from io() are not filed under our client, so naming it aborts nothing */
     if (pipeIn) pipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
     if (pipeIntr) pipeIntr->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
@@ -665,6 +667,9 @@ bool AnathemaAXEN::up() {
     if (!chipInit()) return false;
     upStep = 3;
     write1(AX_REG_UNK28, 0x01);
+    /* A pipe whose transfers were aborted can take new ones and never complete any (seen in macOS after 20 s of NAKs):
+     * clear them all, which starts the data toggle over at both ends */
+    if (aborted) haltIn = haltOut = haltIntr = true;
     if (haltIn && unhalt(pipeIn, addrIn)) haltIn = false;
     if (haltOut && unhalt(pipeOut, addrOut)) haltOut = false;
     if (haltIntr && pipeIntr && unhalt(pipeIntr, addrIntr)) haltIntr = false;
@@ -672,7 +677,7 @@ bool AnathemaAXEN::up() {
     upStep = haltIn || haltOut ? 4 : 5;
     if (cut || haltIn || haltOut || !receiverOn(read2(AX_REG_RX_CTL)) || cut) return false;
     upStep = 0;
-    rxOdd = false;
+    aborted = rxOdd = false;
     deaf = haltsIn = haltsOut = emptyRx = burstIntr = 0;
     txStuck = linkHint = false;
     running = true;

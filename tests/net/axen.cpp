@@ -33,7 +33,7 @@ static void bug(const char *f, ...) { bugs++; va_list a; va_start(a, f); printf(
 // ---- the chip
 struct Adapter {
 	uint8_t reg[256]; uint16_t phy[32]; bool link = true;
-	bool silent = false, gone = false, off = false; int slow = 0, odd = 0; bool haltIn = false, haltOut = false, haltIntr = false, deafOut = false, noClear = false, flood = false;   // haltX: every transfer there fails
+	bool silent = false, gone = false, off = false; int slow = 0, odd = 0; bool haltIn = false, haltOut = false, haltIntr = false, deafOut = false, noClear = false, wedge = false, flood = false;   // haltX: every transfer there fails
 	int requests = 0, armed = 0;
 	void reset() { memset(reg, 0, sizeof(reg)); memset(phy, 0, sizeof(phy)); reg[2] = 4; const uint8_t mac[6] = {2, 0, 0, 1, 2, 3}; memcpy(reg + 0x10, mac, 6); }
 	bool rxOn() { return !off && (reg[0x0b] & 0x80); }
@@ -55,10 +55,11 @@ struct IOUSBHostPipe : IOUSBHostIOSource {
 		if (chip.gone) return kIOReturnNoDevice; if (halted) return kUSBHostReturnPipeStalled; if (fakeFail()) return kIOReturnNoMemory;
 		chip.armed++; q.push_back({md, len, c, now + 50000, ms ? now + ms * 1000000ull : ~0ull}); return 0; }
 	void end(IOReturn r, uint32_t n) { Io i = q.front(); q.pop_front(); i.c->action(i.c->owner, i.c->parameter, r, n); }
-	IOReturn abort(IOOptionBits, IOReturn r, IOService * = NULL) { for (size_t n = q.size(); n--; ) end(r, 0); return 0; }
+	bool stuck = false;		// seen in macOS with QEMU's adapter: after a fault and an abort the pipe takes transfers and never completes one, until it is cleared
+	IOReturn abort(IOOptionBits, IOReturn r, IOService * = NULL) { stuck |= chip.wedge && q.size(); for (size_t n = q.size(); n--; ) end(r, 0); return 0; }
 	// what IOUSBHostPipe.h promises: aborts what is pending; with a request it asks the chip too, and the kernel's own request waits five seconds
 	IOReturn clearStall(bool ask) {
-		abort(0, kIOReturnAborted); if (chip.gone) return kIOReturnNoDevice; halted = false; if (!ask) return 0;
+		abort(0, kIOReturnAborted); if (chip.gone) return kIOReturnNoDevice; halted = stuck = false; if (!ask) return 0;
 		chip.requests++; if (chip.silent || chip.slow > 5000) { pass(5000000000ull); return kIOReturnTimeout; } pass(chip.slow ? chip.slow * 1000000ull : 100000);
 		if (chip.odd == 4 || chip.noClear) return kUSBHostReturnPipeStalled; chipHalted = false; return 0; }
 	void fail(IOReturn r) { halted = true; if (r == kUSBHostReturnPipeStalled && !chip.noClear) chipHalted = true; end(r, 0); }
@@ -83,8 +84,8 @@ static void pump() {
 	auto *intr = pipes[0], *in = pipes[1], *out = pipes[2]; if (!in || !out) return;
 	for (auto *p : pipes) if (p && chip.gone) while (p->q.size()) { p->halted = true; p->end(kIOReturnNoDevice, 0); }
 	if (chip.gone) return;
-	if (intr && intr->q.size() && now - lastIntr > 100000000) { lastIntr = now; if (chip.haltIntr || intr->chipHalted) intr->fail(kUSBHostReturnPipeStalled); else if (!chip.silent) { uint32_t w[2] = {chip.link ? 1u << 16 : 0, 0}; memcpy(intr->q.front().md->va, w, 8); intr->end(0, 8); } }
-	if (in->q.size()) {
+	if (intr && intr->q.size() && !intr->stuck && now - lastIntr > 100000000) { lastIntr = now; if (chip.haltIntr || intr->chipHalted) intr->fail(kUSBHostReturnPipeStalled); else if (!chip.silent) { uint32_t w[2] = {chip.link ? 1u << 16 : 0, 0}; memcpy(intr->q.front().md->va, w, 8); intr->end(0, 8); } }
+	if (in->q.size() && !in->stuck) {
 		if (chip.haltIn || in->chipHalted) in->fail(kUSBHostReturnPipeStalled);
 		else if (chip.flood) { memset(in->q.front().md->va, 0, 64); in->end(0, 0); }
 		else if (toHost.size() && !chip.silent) { auto f = toHost.front(); toHost.pop_front(); if (chip.rxOn()) {
@@ -156,6 +157,7 @@ int main(int c, char **v) {
 	// QEMU's adapter answers the clear-halt request itself with a stall, for good, though its endpoints work again
 	for (int e = 0; e < 3; e++) { static const char *k[] = {"in", "out", "in and out"}; what = std::string("clear-halt refused by the chip, endpoint ") + k[e]; if (!begin(what.c_str())) continue;
 		chip.noClear = true; if (e != 1) chip.haltIn = true; if (e) chip.haltOut = true; send(100); go(6000); chip.haltIn = chip.haltOut = false; after(10, kLimit, 10); chip.noClear = false; }
+	if (begin("silent, then the aborted pipes stay stuck")) { chip.silent = chip.wedge = true; go(20000); chip.silent = false; after(20, kLimit, 10); chip.wedge = false; }
 	if (begin("silent with a halted endpoint")) { chip.haltIn = true; go(5); chip.haltIn = false; chip.silent = true; for (int i = 0; i < 12; i++) { send(100); go(1000); } chip.silent = false; after(12, kLimit, 10); }
 	for (int o = 1; o <= 4; o++) { static const char *k[] = {"", "ones", "zero", "random", "refused"}; what = std::string("odd values: ") + k[o]; if (!begin(what.c_str())) continue; chip.odd = o; go(20000); chip.odd = 0; after(70, kLimit, 15); }
 	if (begin("one odd value")) { UInt32 l = dut->link; int n = 0; for (int i = 0; i < 40; i++) { chip.odd = 1 + i % 3; go(3); chip.odd = 0; go(997); n += dut->link != l; } CHECK(!n, "the link went down %d times", n); after(1, kLimit, 4); }
