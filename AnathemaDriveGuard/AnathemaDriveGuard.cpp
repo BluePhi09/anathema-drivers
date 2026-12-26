@@ -241,9 +241,11 @@ public:
 			media->setProperty(kWhose, whose);
 			media->setProperty(kMount, kOSBooleanFalse);
 			LOG("%s: member of a RAID (%s): its volumes aren't mounted by themselves", media->getName(), whose);
+			if (!gLock) return nullptr;
 			IOLockLock(gLock);
 			const bool known = rootKnown;
-			if (!known) early->setObject(media);     // AnathemaDriveGuardRoot goes on with it
+			// AnathemaDriveGuardRoot goes on with it. Locked now it could be the start drive, which wouldn't start then.
+			if (!known && !(early && early->setObject(media))) LOG("%s: no memory: not mounted by itself, but it can be written to", media->getName());
 			IOLockUnlock(gLock);
 			if (known) settle(media);
 		}
@@ -259,6 +261,7 @@ class AnathemaDriveGuardRoot : public IOService {
 public:
 	bool start(IOService *p) override {
 		if (!IOService::start(p)) return false;
+		if (!gLock) return true;
 		IOLockLock(gLock);
 		rootKnown = true;
 		OSArray *a = early;
