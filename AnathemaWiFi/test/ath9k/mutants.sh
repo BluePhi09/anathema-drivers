@@ -47,9 +47,13 @@ try 'a session is asked for with frames still under way' 'if (under_way(p->tid &
 try 'a used receive buffer never goes back to the card' 'while (g->in < g->depth) {' 'while (false) {'
 try 'the header says a wrong key number' '0x20 | key->keyidx << 6' '0x20 | 1 << 6'
 H="-O1 -g -std=gnu11 -w -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -I src/ath9k/hal -I src/ath9k/hal/ar9300 -I src/ath9k"
+try 'a chip that reports faults without an end is set up for ever' 'if (++A->faults > 5)' 'if (false)'
 S=src/ath9k/ath9k_hal_glue.c
 try 'a card without calibration is taken' 'if (AH9300(h->ah)->calibration_data_source == calibration_data_none) {' 'if (false) {'
 try 'a domain the list does not know refuses the card' 'CTRY_DEFAULT, WORLD_DOMAIN, AH_TRUE' 'CTRY_DEFAULT, SKU_NONE, AH_TRUE'
+S=src/ath9k/hal/ar9300/ar9300_attach.c
+try 'a card that says it is part of a system on a chip is believed' 'case AR_SREV_VERSION_WASP:
+        case AR_SREV_VERSION_SCORPION:' 'case AR_SREV_VERSION_SCORPION:'
 S=src/ath9k/hal/ar9300/ar9300_eeprom.c
 try 'an over-long calibration block is read' 'if (compression_header_length + osize + compression_checksum_length > (int) sizeof(word)) {' 'if (0) {'
 [ $bad = 0 ] && echo "ath9k mutants: $n of $n caught"

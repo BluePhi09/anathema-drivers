@@ -20,7 +20,8 @@ static const struct { u16 id; u32 srev; const char *name; } cards_known[] = { { 
 	{ 0x34, 0x2802ff, "AR9462" }, { 0x36, 0x2c00ff, "QCA9565" }, { 0x37, 0x2401ff, "AR1111" } };
 static u32 regs[sizeof host_bar / 4], srev, outside, faults;
 #define R(a) regs[(a) / 4]
-#define FAULT(f, ...) do { if (faults++ < 20) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
+static u32 odd, dies_at, nread, faulty_chip;	/* ODD: one answer in so many is nonsense; DIES_AT: only ones from this read on; FAULTY_CHIP: so many times it reports a fault */
+#define FAULT(f, ...) do { if (!odd && faults++ < 20) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
 static u32 txq[10][8], txn[10], tx_wait, ts_at, rxq[2][256], rxn[2], isr;		/* the queues are first in, first out */
 static struct { u8 d[2400]; u32 len, key, air, aes; bool has_key; } sent[2048]; static u32 nsent, received, no_room;
 static bool answers = true, no_irq, stuck, stuck_for_good, dead; static u32 lose_report, lose_status, lost_reports, seed = 1, slow = 3;
@@ -32,7 +33,7 @@ static void give(u32 *q, u32 *n, u32 max, u32 v, const char *what)
 }
 static u32 get(u32 *q, u32 *n) { u32 v = q[0]; memmove(q, q + 1, --*n * 4); return v; }
 static void raise(u32 bits) { isr |= bits; }
-static bool line(void) { return !dead && !no_irq && R(0x24) & 1 && isr & R(0xa0); }
+static bool line(void) { return !dead && !no_irq && R(0x24) & 1 && (isr & R(0xa0) || faulty_chip); }
 
 /* ---- the access point ---- */
 static const u8 ap[6] = { 2, 0, 0, 0, 0, 9 }, me[6] = { 0, 3, 0x7f, 0x11, 0x22, 0x33 };
@@ -123,6 +124,14 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 	return !ack_lost;
 }
 
+static void nonsense(u32 *t, int words, int done)		/* one word of a report, or all of them; DONE keeps its lowest bit most of the time */
+{
+	int all = rnd(8) == 0;
+	if (!all && rnd(3)) return;
+	for (int i = 0, one = (int)rnd((u32)words); i < words; i++)
+		if (all || i == one) t[i] = rnd(6) ? (u32)rnd(0x8000) << 17 ^ (u32)rnd(0x8000) << 8 ^ rnd(0x8000) : ~0u;
+	if (rnd(4)) t[done] |= 1;
+}
 static void tx_report(int q, u32 id, u32 t2, u32 t3, u32 t8, u64 map)
 {
 	u32 *t = ts_at >= R(0x830) && ts_at + 36 <= R(0x834) ? host_dma(ts_at, 36) : NULL;
@@ -132,6 +141,7 @@ static void tx_report(int q, u32 id, u32 t2, u32 t3, u32 t8, u64 map)
 	memset(t, 0, 36);
 	t[1] = id << 16; t[2] = t2; t[3] = t3; t[5] = (u32)map; t[6] = (u32)(map >> 32); t[7] = 40u << 24; t[8] = t8 | 1;
 	t[0] = 0x168cu << 16 | 1u << 15 | (u32)q << 8 | 9;
+	if (odd) nonsense(t, 9, 8);
 	ts_at = ts_at + 36 >= R(0x834) ? R(0x830) : ts_at + 36;
 	raise(0x40 | 0x80000 | 0x40000000);
 }
@@ -208,6 +218,7 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 	b[1] = rate << 24 | 40; b[2] = len + 4; b[3] = received; b[5] = 40u << 24; b[0] = 0x168cu << 16 | 12;
 	b[11] = state ? state | (end & (0x100 | 0x7f << 9)) : end;		/* a damaged one names its key as well */
 	received++;
+	if (odd) nonsense(b, 12, 11);
 	if (lose_status && rnd(lose_status) == 0) { memset(b, 0, 48); lost_reports++; }
 	raise((high ? 1 : 2) | 0x1000000 | 0x80000000);
 }
@@ -218,14 +229,16 @@ u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 off = (u32)((const char *)p - host_bar);
 	if (size != 4 || off & 3 || off >= sizeof host_bar) { outside++; return ~0u; }
+	if (dies_at && ++nread >= dies_at) dead = true;
 	if (dead) return ~0u;
+	if (odd && rnd(odd) == 0) return rnd(4) ? (u32)rnd(0x8000) << 17 ^ (u32)rnd(0x8000) << 8 ^ rnd(0x8000) : rnd(2) ? 0 : ~0u;
 	switch (off) {
 	case 0x4020: return srev;
 	case 0x15f18: return 4;							/* the cells were read */
 	case 0x80: return isr;
 	case 0xc0: { u32 v = isr; isr = 0; return v; }
-	case 0x4038: return isr & R(0xa0) ? 2 : 0;
-	case 0x4028: return 0;
+	case 0x4038: return isr & R(0xa0) || faulty_chip ? 2 : 0;
+	case 0x4028: if (!faulty_chip) return 0; faulty_chip -= faulty_chip != ~0u; return 0x20;
 	case 0x840: return 0;
 	case 0x7044: return regs[0x7040 / 4] & 1 ? 2 : 1;
 	case 0x7000: return regs[off / 4] & 3;
@@ -630,12 +643,13 @@ static bool begin(void)
 	return !r;
 }
 static void end(void) { rtw_sta_stop(); OK(!host_master); feed = joined = false; no_irq = false; }
+static u32 say_srev;
 static int plug(unsigned c)
 {
 	int r;
 	rtw_os_lock();
 	dead = stuck = stuck_for_good = no_irq = false; lose_report = lose_status = 0; died = 0;
-	memset(regs, 0, sizeof regs); off_with_you(); srev = cards_known[c].srev; rom_burn(cards_known[c].id); master_on = 0; memset(&net, 0, sizeof net);
+	memset(regs, 0, sizeof regs); off_with_you(); srev = say_srev ? say_srev : cards_known[c].srev; rom_burn(cards_known[c].id); master_on = 0; memset(&net, 0, sizeof net);
 	rtw_os_unlock();
 	r = rtw_sta_probe(NULL, 0x168c, cards_known[c].id, 0x168c, cards_known[c].id, &ev, NULL);
 	return r;
@@ -661,6 +675,83 @@ static void test_rom(unsigned c)			/* calibration nobody can read, and domains t
 	}
 	rom_domain = 0x60;
 }
+static void test_no_card(unsigned c)		/* parts of a system on a chip, and nothing known: refused without a look at that system's memory */
+{
+	static const u32 versions[] = { 0x200, 0x300, 0x400, 0x500, 0, 0x1000, 0xfffc0 };
+	for (unsigned i = 0; i < ARRAY_SIZE(versions); i++) {
+		int r;
+		say_srev = versions[i] << 12 | 0x3ff;
+		r = plug(c); OK(r != 0); if (!r) rtw_sta_remove(); gone(__LINE__);
+		say_srev = 0;
+	}
+}
+static void test_dies(unsigned c)		/* it falls silent at one read after the other, from the first of the probe to the joined station */
+{
+	u32 probe, start, n = 0, refused = 0;
+	host_quiet = 1;
+	dies_at = ~0u; nread = 0; if (found(c)) { probe = nread; OK(rtw_sta_start(NULL) == 0); rtw_os_lock(); start = nread; rtw_os_unlock(); rtw_sta_stop(); rtw_sta_remove(); } else return;
+	gone(__LINE__);
+	for (u32 k = 1; k < start; k += 1 + start / 150 + rnd(start / 150 + 1), n++) {
+		int r;
+		dies_at = k; nread = 0; alarm(20);
+		r = plug(c);
+		if (r) refused++; else { rtw_sta_start(NULL); usleep(300); rtw_sta_poll(); rtw_sta_stop(); rtw_sta_remove(); }
+		dies_at = 0; dead = false; gone(__LINE__);
+	}
+	printf("  silent from one of %u places on (%u reads for the probe, %u with the start): refused %u times\n", n, probe, start, refused);
+	OK(refused && refused < n);
+	host_quiet = 0;
+}
+static void test_odd(unsigned c, u32 rounds)	/* registers and reports full of nonsense: whatever comes of it, no wild access, no standing still, and all of it can be taken down */
+{
+	u32 refused = 0, given = 0;
+	host_quiet = 1;
+	for (u32 k = 0; k < rounds; k++) {
+		struct rtw_sta_scan all = { 0 };
+		bool late_on = k & 1;			/* from the probe on, or only once it runs */
+		int r;
+		alarm(60); seed = 77 + k * 1009 + c;
+		if (!late_on) odd = 3000 >> k % 4;
+		r = plug(c);
+		if (r) { refused++; odd = 0; gone(__LINE__); continue; }
+		if (rtw_sta_start(NULL) == 0) {
+			odd = 40 << k % 5;
+			feed = true; ht = k & 2;
+			rtw_sta_scan(&all);
+			for (int i = 0; i < 300 && !died; i++) { usleep(100); if (i % 50 == 0) second(); }
+			rtw_sta_scan_abort();
+			given += !!died; feed = false;
+		}
+		rtw_sta_stop(); rtw_sta_remove(); odd = 0; gone(__LINE__);
+	}
+	ht = false; host_quiet = 0;
+	printf("  nonsense for %u rounds: refused %u times, given up %u times\n", rounds, refused, given);
+}
+static void test_odd_joined(void)		/* the same with frames going both ways; keys and sessions are there */
+{
+	static u8 f[1700];
+	host_quiet = 1; odd = 300;
+	for (int i = 0; i < 2000 && !died; i++) {
+		rtw_os_lock(); if (!dead) card_rx_as(f, data_in(f, (u32)i, (u16)(in_sn + i) & 0xfff, in_pn + 1 + (u32)i, i % 7 == 0), 0x80 | rnd(128), key_word(ptk), 0, i & 1); rtw_os_unlock();
+		send_one(i % 3 ? 0 : 5); if (i % 100 == 0) second(); else usleep(50);
+	}
+	printf("  nonsense while joined: %s\n", died ? "given up" : "still there");
+	for (int i = 0; i < 100 && !died; i++) send_one(0);
+}
+static void test_fatal(void)			/* a chip that reports a fault each time it was set up anew: given up in the end */
+{
+	u32 seconds = 0;
+	OK(drained(3000)); fresh();
+	host_quiet = 1; rtw_os_lock(); faulty_chip = 3; rtw_os_unlock();
+	for (int i = 0; i < 4; i++) second();
+	OK(!died && !faulty_chip); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100);	/* three of them are lived through */
+	for (int i = 0; i < 40; i++) second();
+	rtw_os_lock(); faulty_chip = ~0u; rtw_os_unlock();
+	for (; !died && seconds < 30; seconds++) second();
+	OK(died == 1);
+	printf("  a fault reported without an end: given up after %u looks\n", seconds);
+	rtw_os_lock(); faulty_chip = 0; rtw_os_unlock(); host_quiet = 0;
+}
 static void late(int s) { (void)s; printf("FAIL it stands still, after %s:%d\n", at, at_line); fflush(NULL); _exit(1); }
 extern char *getenv(const char *);
 int main(void)							/* CARDS=n: only the first n cards */
@@ -675,7 +766,7 @@ int main(void)							/* CARDS=n: only the first n cards */
 	pthread_create(&t, NULL, irq_thread, NULL);
 	for (unsigned c = 0; c < (few ? (unsigned)(*few - '0') : ARRAY_SIZE(cards_known)); c++) {
 		signal(14, late); alarm(90);
-		test_rom(c);
+		test_rom(c); test_no_card(c); test_dies(c); test_odd(c, 40); alarm(90); fflush(NULL);
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
 		if (begin()) end();
@@ -701,6 +792,9 @@ int main(void)							/* CARDS=n: only the first n cards */
 		if (found(c) && begin()) { test_join(true); test_dead(false, false); end(); rtw_sta_remove(); gone(__LINE__); }
 		if (found(c) && begin()) { test_join(true); test_dead(true, false); end(); rtw_sta_remove(); gone(__LINE__); host_quiet = 0; }
 		if (found(c) && begin()) { test_join(true); test_stuck(true); end(); rtw_sta_remove(); gone(__LINE__); }
+		host_quiet = 0;
+		if (found(c) && begin()) { test_join(true); test_fatal(); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (found(c) && begin()) { test_join(true); if (joined) test_odd_joined(); end(); rtw_sta_remove(); odd = 0; gone(__LINE__); }
 		host_quiet = 0;
 	}
 	OK(!outside); OK(!faults);
