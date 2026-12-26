@@ -37,8 +37,8 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int aThread;
 static thread_t current_thread() { return (thread_t)&aThread; }
 
-struct OSObject { int refs = 1; void release() { if (!--refs) delete this; } virtual ~OSObject() {} };
-struct IOMemoryDescriptor : OSObject {
+class OSObject { public: int refs = 1; void release() { if (!--refs) delete this; } virtual ~OSObject() {} };
+class IOMemoryDescriptor : public OSObject { public:
 	std::vector<uint8_t> b;
 	IOReturn prepare(int) { return 0; }
 	void complete(int) {}
@@ -184,14 +184,12 @@ static void testBiggerMonitor()
 	intelFree(&h);
 }
 
-static FBHW *racing;
 static bool touched;
 static void testClockRace()
 {
 	FBHW h;
 	up(&h);
 	CHECK(intelSetMode(&h, 0));
-	racing = &h;
 	// the display goes off on another CPU as soon as nobody holds the registers: from then on a read of the pipe may hang the PC
 	otherCPU = [] {
 		if (!reg(CLOCK)) touched = touched || reg(CUR_BASE) || reg(CUR_CTL) || reg(PLANE_SURF) != 0x1000;
