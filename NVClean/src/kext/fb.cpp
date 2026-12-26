@@ -986,7 +986,7 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 IOReturn NVCleanFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
     // block numbers start at 1
-    if (!data || !length || block < 1 || block * 128 > s->edidLen) return kIOReturnBadArgument;
+    if (!data || !length || block < 1 || block > s->edidLen / 128) return kIOReturnBadArgument;
     IOByteCount n = *length < 128 ? *length : 128;
     memcpy(data, s->edid + (block - 1) * 128, n);
     *length = n;
