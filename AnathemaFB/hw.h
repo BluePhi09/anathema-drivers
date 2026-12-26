@@ -13,7 +13,7 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
 
 #include "fbmode.h"
 
@@ -66,6 +66,8 @@ struct FBHW {
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
+	void *svga;                    // VMware: the card's state (hw_svga.cpp)
+	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
@@ -93,6 +95,19 @@ bool bochsSetMode(FBHW *h, uint32_t idx);
 bool bochsWake(FBHW *h);
 
 // hw_virtio.cpp
+bool svgaProbe(FBHW *h);
+bool svgaStart(FBHW *h);
+bool svgaSetMode(FBHW *h, uint32_t idx);
+void svgaSleep(FBHW *h);
+bool svgaWake(FBHW *h);
+void svgaRefresh(FBHW *h, bool *sent);
+bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
+bool svgaOwnWatch(FBHW *h, bool on);
+struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
+void svgaStats(FBHW *h, SvgaStats *st);
+void svgaStop(FBHW *h);
+void svgaFree(FBHW *h);
+
 bool virtioProbe(FBHW *h);
 uint32_t virtioScanouts(FBHW *h);
 bool virtioAttachHead(FBHW *h, FBHW *primary, uint32_t index);
@@ -132,6 +147,7 @@ bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Hasw
 bool intelPower(FBHW *h, bool on);
 void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
+bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
 int intelReplug(FBHW *h);
 // the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)

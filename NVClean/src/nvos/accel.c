@@ -70,6 +70,21 @@ void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 #define USERD_GP_GET    0x88            /* Nvc46fControl */
 #define USERD_GP_PUT    0x8c
 
+/* Most lines here can be had by a program as often as it likes (a refused call, a channel made or killed), so the log takes 600 of them, as
+ * for several killed channels in full, and then one a second. */
+static int mayLog(void)
+{
+    static NvU64 at;                        /* what the lines so far have used up, a second each */
+    const NvU64 now = mk_now_ns() + 600 * 1000000000ull;
+    NvU64 was = __atomic_load_n(&at, __ATOMIC_RELAXED), next;
+    do {
+        next = (was + 600 * 1000000000ull < now ? now - 600 * 1000000000ull : was) + 1000000000ull;
+        if (next > now) return 0;
+    } while (!__atomic_compare_exchange_n(&at, &was, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return 1;
+}
+#define mk_log(...) do { if (mayLog()) mk_log(__VA_ARGS__); } while (0)
+
 typedef struct vmap { NvU64 va, size, off; NvHandle hDma, hMem; int ownDma; } vmap;
 typedef struct sparse { NvU64 va, size; NvHandle hDma; int small; } sparse_t;      /* small: 4 KiB pages only */
 
@@ -101,7 +116,7 @@ struct nvc_accel_chan {
     NvU64 gpu;                          /* its GPU VA */
     NvU32 put;                          /* next GPFIFO entry */
     NvU64 seq;                          /* last completion value pushed; stored before the doorbell rings */
-    NvU64 done;                         /* 32-bit releases: the last one read that made sense */
+    NvU64 done;                         /* the last release read that made sense */
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
@@ -1256,21 +1271,19 @@ int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem
     return AGPU_OK;
 }
 
-/* 64-bit releases are read as they are. A 32-bit one says how far it is behind the last value pushed: less than SLOTS
- * (nvc_accel_chan_room), also where the low half wraps. The completion thread calls this without the channel's lock, so
+/* The card's value says how far it is behind the last one pushed: less than SLOTS (nvc_accel_chan_room), also where the low half of a
+ * 32-bit release wraps. The completion thread calls this without the channel's lock, so
  * the card's value is read first: its submission was in ch->seq before the doorbell rang, and what is read after it is
  * not older. A value that still makes no sense, newer than anything pushed or too old, counts as nothing new. It must
  * never be widened to a huge one: every later fence of the channel would signal at once (seen on a GB206: a copy was
- * "done" while its data was still on the way). */
+ * "done" while its data was still on the way). That goes for 64-bit releases as well: the value lies where the program's own work
+ * on the card can write it, and with one past the last push the ring never has room again. */
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
 {
-    NvU64 seq, done;
-    NvU32 sem, behind;
-    if (nvc_r->sem64) return *(volatile NvU64 *)(ch->cpu + CHAN_SEM);
-    done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
-    sem = __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
-    seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE);
-    behind = (NvU32)seq - sem;
+    const NvU64 done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
+    const NvU64 sem = nvc_r->sem64 ? __atomic_load_n((NvU64 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE)
+                                   : __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
+    const NvU64 seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE), behind = nvc_r->sem64 ? seq - sem : (NvU32)seq - (NvU32)sem;
     if (behind >= SLOTS || behind > seq || seq - behind <= done) return done;
     __atomic_store_n(&ch->done, seq - behind, __ATOMIC_RELAXED);
     return seq - behind;
@@ -1293,13 +1306,35 @@ uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
     return GPFIFO_ENTRIES - 1 - used;
 }
 
+/* The card is gone (fell off the bus, lost its power): then nothing it owes comes any more, and nobody writes an error notifier either: RM only
+ * gives the card up (osHandleGpuLost). A single lost read is nothing (cardlost.h), so all ones five times, a second apart: the desktop's
+ * own watch, which starts the PC again, needs three and goes first. Asked only while somebody waits for work. */
+#define GONE_LOOKS 5
+static int cardGone(void)
+{
+    static volatile NvU32 *reg;
+    static NvU64 next;
+    static NvU32 silent;
+    NvU64 now, at = __atomic_load_n(&next, __ATOMIC_ACQUIRE);
+    NvU32 n = __atomic_load_n(&silent, __ATOMIC_ACQUIRE);
+    if (n >= GONE_LOOKS) return 1;
+    if ((now = mk_now_ns()) < at || !nvc_the_dev ||
+        !__atomic_compare_exchange_n(&next, &at, now + 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
+    if (!reg) reg = mk_map_phys(nvc_the_dev->desc.bar[0].phys, 4, MK_CACHE_UNCACHED);
+    n = nvc_card_given_up() || (reg && *reg == 0xffffffffu) ? n + 1 : 0;
+    if (n == GONE_LOOKS) mk_log("accel: the card is gone: every channel ends here");
+    __atomic_store_n(&silent, n, __ATOMIC_RELEASE);
+    return n >= GONE_LOOKS;
+}
+
 int nvc_accel_chan_error(nvc_accel_chan *ch)
 {
+    if (!ch->dead && cardGone()) ch->dead = 1;
     /* NvNotification {timeStamp[2], info32 (the Xid), info16, status}: RM writes status 0xffff when it kills the channel */
     if (!ch->dead && ch->err && *(volatile NvU16 *)(ch->err + 14) == 0xffff) {
         ch->dead = 1;
         mk_log("accel: channel 0x%x killed by RM: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
-        mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
+        if (mayLog()) mk_trace_error("accel: channel 0x%x killed: Xid %u", ch->hChan, *(volatile NvU32 *)(ch->err + 8));
     }
     return ch->dead;
 }
@@ -1437,3 +1472,5 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
     mk_free(u, sizeof(*u));
     mk_log("stuck: end");
 }
+
+#undef mk_log                               /* the host checks include this file */

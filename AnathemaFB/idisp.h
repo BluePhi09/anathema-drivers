@@ -77,11 +77,14 @@ struct IDisp {
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
+	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
+	uint32_t irqCount;
+	bool irqOff;
 	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off
 	void *gtCtx;
 };
 
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8 };
 
 // ---- pure maths (unit tested against i915's values)
 struct IDPll { uint32_t ctl, kHz; };
@@ -119,4 +122,5 @@ bool idClockOn(IDisp *d);                  // the running output's clock is on. 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug);
 void idIrqDisable(IDisp *d);
 void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off
-uint32_t idIrq(IDisp *d);                  // acknowledges, returns kIDEv*; 0: not ours
+uint32_t idIrq(IDisp *d, uint64_t ms = 0);  // ms: the time now.
+                                                           // acknowledges, returns kIDEv*; 0: not ours

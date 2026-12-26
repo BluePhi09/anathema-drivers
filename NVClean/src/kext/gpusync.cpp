@@ -47,6 +47,7 @@ struct GFenceCtx {
     uint64_t next, completed;
     bool lost;
     GBind *binds, *last;    // ascending seq
+    uint32_t pending;       // how many
 };
 enum { kStep = 512, kStepFew = 64 };     // few: on the completion thread, for each channel
 
@@ -348,6 +349,7 @@ static bool drain(GFenceCtx *c, uint32_t most, bool all)
         if (!due && !all) return false;
         if (i == most) return true;
         c->binds = b->next;
+        c->pending--;
         if (!c->binds) c->last = nullptr;
         if (due) signalLocked(b->s, b->point);
         unrefLocked(b->s);
@@ -370,6 +372,7 @@ void gsync_fence_ctx_destroy(GFenceCtx *c)
 uint64_t gsync_fence_next(GFenceCtx *c) { IOLockLock(gs); uint64_t v = ++c->next; IOLockUnlock(gs); return v; }
 uint64_t gsync_fence_completed(GFenceCtx *c) { IOLockLock(gs); uint64_t v = c->completed; IOLockUnlock(gs); return v; }
 bool gsync_fence_is_lost(GFenceCtx *c) { IOLockLock(gs); bool v = c->lost; IOLockUnlock(gs); return v; }
+uint32_t gsync_fence_pending(GFenceCtx *c) { IOLockLock(gs); uint32_t v = c->pending; IOLockUnlock(gs); return v; }
 
 bool gsync_fence_complete(GFenceCtx *c, uint64_t seq)
 {
@@ -410,6 +413,7 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
         return true;
     }
     s->refs++;
+    c->pending++;
     if (point > s->submitted) { s->submitted = point; tell(s); }     // GSYNC_WAIT_SUBMITTED
     if (c->last && c->last->seq <= seq) { c->last->next = b; c->last = b; }     // as good as always: there can be a million before it
     else {                      // two threads' EXECs crossed on their way here

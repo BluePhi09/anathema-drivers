@@ -3,12 +3,22 @@
 set -e
 cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -r "$T"' EXIT
+bash ./glue_parts.sh "$T"
+# hw_test.cpp brings the bit of IOKit it needs itself
+for f in IOKit/IOLib.h IOKit/IOMemoryDescriptor.h IOKit/IOBufferMemoryDescriptor.h IOKit/pci/IOPCIDevice.h IOKit/IOReturn.h IOKit/IOLocks.h IOKit/IOPlatformExpert.h libkern/OSAtomic.h; do
+	mkdir -p "$T/kit/${f%/*}"; : > "$T/kit/$f"
+done
 for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
-	for t in "test.cpp" "busymarks_test.cpp" "flip_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp"; do
+	for t in "test.cpp" "svga_test.cpp" "vmrpc_test.cpp" "busymarks_test.cpp" "flip_test.cpp" "glue_test.cpp -pthread -I$T" "hw_test.cpp -I$T/kit" "guest_account_test.cpp" "user_copy_test.cpp" "v3d_checks_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp"; do
 		echo "== ${CXX:-c++} $o ${t%% *}"
 		# shellcheck disable=SC2086
-		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-multichar $o $t -o "$T/t"
+		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-multichar -mno-red-zone $o $t -o "$T/t"
 		"$T/t"
 	done
+	# the virtio driver's own code against a device that is gone, silent or odd, and without memory (hosttest/ stands in for IOKit)
+	echo "== ${CXX:-c++} $o virtio_fault_test.cpp"
+	# shellcheck disable=SC2086
+	${CXX:-c++} -std=gnu++17 -Wall -Werror -Wno-multichar -Wno-address-of-packed-member -Ihosttest $o virtio_fault_test.cpp edid.cpp -o "$T/t"
+	"$T/t"
 done
 echo "all ok"

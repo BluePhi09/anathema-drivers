@@ -39,6 +39,9 @@
 		<key>com.apple.kpi.mach</key>
 		<string>9.0</string>
 	</dict>
+	<!-- an unload by hand is refused before anything is torn down: WindowServer, framebuffers and timers use this kext -->
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 </dict>

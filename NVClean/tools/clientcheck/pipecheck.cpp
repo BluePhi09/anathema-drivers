@@ -306,6 +306,31 @@ int main()
         scan_destroy(p);
     }
     speed = 1;
+
+    /* a copy that hangs in the card: the end takes its 10 s, not for ever, and the thread still finds its pipe afterwards */
+    {
+        p = scan_create(two, 128, 128, 512);
+        IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+        md->length = sizeof two[0];
+        md->bytes = (uint8_t *)malloc(md->length);
+        memset(md->bytes, 0x55, md->length);
+        AnaScanoutFrame f = {};
+        f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+        copying = 0; copyMs = 2000; speed = 50;
+        CHECK(scan_show(p, &f) == kIOReturnSuccess);
+        while (!copying) usleep(100);
+        const uint64_t t0 = realNs();
+        scan_destroy(p);
+        const uint64_t took = realNs() - t0;
+        if (took > 1500000000ull) { fails++; fprintf(stderr, "pipecheck: FAILED: the end waited %llu ms for a copy that hangs\n", (unsigned long long)took / 1000000); }
+        else for (int i = 0; i < 5000 && !p->ended; i++) usleep(1000);
+        copyMs = 0; speed = 1;
+        if (took <= 1500000000ull) {
+            CHECK(p->ended && md->getRetainCount() == 1);
+            scan_destroy(p);                                // only here: what was left behind, or the leak check complains
+        }
+        md->release();
+    }
     if (!fails) puts("pipecheck: ok");
     return fails != 0;
 }

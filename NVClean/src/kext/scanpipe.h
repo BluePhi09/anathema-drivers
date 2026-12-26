@@ -8,7 +8,7 @@
 struct ScanPipe;
 // va: the lit surface's kernel mapping, 32-bit pixels, pitch bytes a row. NULL when there is no memory or no thread.
 ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch);
-void scan_destroy(ScanPipe *p);                     // ends the thread; no frame is touched after it returns
+void scan_destroy(ScanPipe *p);                     // ends the thread. One stuck in a copy for 10 s is left behind with p and its frame
 // These follow AnaScanoutOps' rules of the same names. p may be NULL.
 IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f);
 bool scan_done(ScanPipe *p, uint64_t seq);

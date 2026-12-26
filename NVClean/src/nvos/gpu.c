@@ -582,14 +582,14 @@ fail:
 
 /* Nothing of ours calls into RM for this GPU any more: no interrupt (one being handled is waited for), no work item.
  * Linux does both between rm_disable_adapter and rm_shutdown_adapter (nv_shutdown_adapter). */
-static void quiet(nvc_dev *d)
+static int quiet(nvc_dev *d)
 {
     struct os_work_queue *q = d->queue;
     mk_mutex_lock(irq_lock);
     irq_on = 0;
     mk_mutex_unlock(irq_lock);
     d->nv.queue = d->queue = NULL;
-    if (q) nvc_work_queue_destroy(q);       /* runs what is queued first */
+    return q ? nvc_work_queue_destroy(q) : 0;       /* runs what is queued first */
 }
 
 /* The once-a-second timer arms itself again: the first wait lets a callback finish, the second takes back what it armed. */
@@ -610,7 +610,9 @@ void nvc_gpu_stop(void)
         nvc_stage("GPU stop");
         rm_disable_adapter(NULL, &d->nv);
     }
-    quiet(d);
+    /* RM still works on the card in there and holds d: nothing is taken away under it. nvc_the_dev stays, which refuses
+     * another start of the card, and the kext is never unloaded (gpu.cpp) */
+    if (quiet(d) != 0) { mk_console("nvclean: the NVIDIA card's driver is stuck and is left alone until the next restart"); return; }
     if (d->started) {
         rm_shutdown_adapter(NULL, &d->nv);
         d->started = 0;
@@ -621,7 +623,7 @@ void nvc_gpu_stop(void)
     if (d->event_locks) { rm_destroy_event_locks(NULL, &d->nv); d->event_locks = 0; }
     rc_timer_end(d);                        /* RM may have started it again meanwhile */
     if (d->rc_timer) { mk_timer_free(d->rc_timer); d->rc_timer = NULL; }
-    os_flush_work_queue(nvc_global_queue, NV_TRUE);     /* where items went after quiet() */
+    if (os_flush_work_queue(nvc_global_queue, NV_TRUE) != NV_OK) return;    /* where items went after quiet(); as above */
     nvc_the_dev = NULL;
     mk_free(d, sizeof(*d));
     /* rm_init_rm stays: RM's global state is kept for a later start, as Linux keeps it while the module is loaded */

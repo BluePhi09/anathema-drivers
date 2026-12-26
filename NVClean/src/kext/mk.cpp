@@ -576,7 +576,10 @@ void mk_timer_free(mk_timer *t)
 {
     if (!t) return;
     thread_call_cancel(t->tc);
-    if (!thread_call_free(t->tc)) mk_log("timer %p was armed again while being freed", t);
+    if (!thread_call_free(t->tc)) {
+        mk_log("timer %p was armed again while being freed: kept", t);
+        return;                 // it is going to run, and timerMain reads t
+    }
     IOFree(t, sizeof(*t));
 }
 

@@ -63,6 +63,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
 	AnaBusyMarks marks;                    // surfaces the 3D side still draws into
 };
@@ -265,7 +266,7 @@ bool intelProbe(FBHW *h)
 		h->stride = (iRd(h, PLANE_STRIDE + po) & 0x3ff) * 64;
 		h->surfOffset = surf;
 	}
-	if (!h->stride || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
+	if (h->stride < m.srcW * 4 || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
 		FB_LOG("intel: firmware surface outside the aperture (off 0x%llx stride %u)", h->surfOffset, h->stride);
 		return false;
 	}
@@ -288,10 +289,12 @@ static void listModes(FBHW *h)
 	FBMode all[FB_MAX_MODES - 1];
 	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, all, FB_MAX_MODES - 1);
 	const FBMode &fw = h->native;
+	// the screen memory is as large as the first monitor's modes needed: another one gets what fits into it
+	const uint64_t room = in->fb ? in->fbBytes : h->apertureLen / 4;
 	h->modeCount = 0;
 	in->fwMode = in->d.cold ? 0 : ~0u;              // cold: the firmware has none
 	for (uint32_t i = 0; i < n; i++) {
-		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > h->apertureLen / 4) continue;
+		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > room) continue;
 		uint32_t a = all[i].refreshMilliHz(), b = fw.refreshMilliHz();
 		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500 && !in->d.cold)
 			in->fwMode = h->modeCount;
@@ -416,11 +419,19 @@ static void showing(FBHW *h, bool ours, uint32_t idx, uint32_t stride)
 }
 
 // ---- the display pipe's frames (flip.h): Haswell only
-static uint32_t planeLive(void *c) { return iRd((FBHW *)c, PLANE_SURFLIVE + pipeOff(((FBHW *)c)->pipe)); }
-static void planeSet(void *c, uint32_t a) { iWr((FBHW *)c, PLANE_SURF + pipeOff(((FBHW *)c)->pipe), a); }
+static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
+// Another CPU may turn the display off at any time, and a register of a pipe without a clock may never answer: the look at the
+// clock and the access are one, under the lock
+static uint32_t planeRd(FBHW *h, uint32_t r) { RegLock l(h); return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : (uint32_t)h->surfOffset; }
+static uint32_t planeLive(void *c) { return planeRd((FBHW *)c, PLANE_SURFLIVE); }
+static void planeSet(void *c, uint32_t a)
+{
+	FBHW *h = (FBHW *)c;
+	RegLock l(h);
+	if (planeRuns(h)) iWr(h, PLANE_SURF + pipeOff(h->pipe), a);
+}
 static FlipPlane plane(FBHW *h) { return FlipPlane{h, planeLive, planeSet}; }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
-static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
 
 static const uint32_t FLIP_LINE = 8192 * 4;     // the plane's widest
 struct Surface { IOMemoryDescriptor *md; uint64_t base; };
@@ -433,6 +444,7 @@ static bool readSurface(void *c, uint64_t at, void *to, uint32_t n)     // by th
 static bool flipMake(FBHW *h)          // flipLock held
 {
 	Intel *in = I(h);
+	if (in->stopped) return false;
 	if (in->flip.n) return true;
 	if (h->kind != kFBIntelHSW || in->flipBytes) return false;            // tried before
 	if (!in->flipLine && !(in->flipLine = (uint32_t *)IOMalloc(FLIP_LINE))) return false;
@@ -545,7 +557,7 @@ IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f)
 			OSSynchronizeIO();                                              // write combining buffers out before the plane may read
 			__asm__ volatile("sfence" ::: "memory");
 			// monitor off: nothing to show it on, and the mode set that turns it on begins with software's screen
-			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, iRd(h, PLANE_SURF + pipeOff(h->pipe)), nowNS()) : 0;
+			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, planeRd(h, PLANE_SURF), nowNS()) : 0;
 			r = kIOReturnSuccess;
 		}
 	}
@@ -619,9 +631,11 @@ void intelIrqEnable(FBHW *h, bool on)
 	else idIrqDisable(&I(h)->d);
 }
 
-uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d); }     // interrupt context
+uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
+bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }
+
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx)
 {
 	RegLock l(h);
@@ -651,7 +665,9 @@ int intelReplug(FBHW *h)
 	for (uint32_t i = 0; i < h->modeCount; i++)
 		if (h->modes[i].hActive == running.hActive && h->modes[i].vActive == running.vActive &&
 		    h->modes[i].refreshMilliHz() / 1000 == running.refreshMilliHz() / 1000) { h->curMode = i; return 3; }
-	if (h->modeCount < FB_MAX_MODES) { h->curMode = h->modeCount; h->modes[h->modeCount++] = running; }
+	if (h->modeCount < FB_MAX_MODES) h->modeCount++;           // what runs is always in the list, on a full one in another's place
+	h->curMode = h->modeCount - 1 - (h->modeCount - 1 == in->fwMode);
+	h->modes[h->curMode] = running;
 	return 3;
 }
 
@@ -702,6 +718,7 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 {
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
+	RegLock l(h);                                  // the clock must not go between the look at it and the last access
 	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
@@ -724,10 +741,18 @@ void intelStop(FBHW *h)
 	OSSafeReleaseNULL(h->curBuf);
 	Intel *in = I(h);
 	if (!in) return;
-	intelFlipHome(h, true);
-	if (in->flip.n) {
+	if (!in->flipLock) return;
+	// the pipe's thread may still come: from here on it finds no screens
+	FlipPlane p = plane(h);
+	IOLockLock(in->flipLock);
+	flipHome(&in->flip, &p, planeRuns(h));
+	const int n = in->flip.n;
+	in->flip.n = 0;
+	in->stopped = true;
+	IOLockUnlock(in->flipLock);
+	if (n) {
 		IOSleep(50);                               // three blanks: the chip has left our screens
-		for (int i = 0; i < in->flip.n; i++) {
+		for (int i = 0; i < n; i++) {
 			ggttUnbind(h, in->flip.addr[i], (uint32_t)(in->flipBytes / 4096), SCREEN_GUARD);
 			OSSafeReleaseNULL(in->flipMem[i]);
 		}

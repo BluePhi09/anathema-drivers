@@ -75,6 +75,33 @@ static void completion(nvc_accel_chan *ch)
     doorbell = real;
 }
 
+/* 64-bit releases (Turing, Ampere) lie where the program's own work can write them, too: only what was pushed counts, and it never goes back */
+static void completion64(nvc_accel_chan *ch)
+{
+    static const struct { NvU64 seq, sem, want; } t[] = {
+        { 0x500000005, 0x500000003, 0x500000003 }, { 0x500000005, 0x500000006, 0x500000003 }, { 0x500000005, ~0ull, 0x500000003 },
+        { 0x500000005, 0, 0x500000003 }, { 0x500000005, 5, 0x500000003 }, { 0x500000005, 0x500000002, 0x500000003 },
+        { 0x500000005, 0x500000005, 0x500000005 }, { 0x500000006, 0x500000007, 0x500000005 } };
+    const nvc_regs *was = nvc_r;
+    nvc_regs r = *nvc_r;
+    const NvU64 seq = ch->seq, done = ch->done;
+    volatile NvU64 *sem = (volatile NvU64 *)(ch->cpu + CHAN_SEM);
+    const NvU64 word = *sem;
+    r.sem64 = 1;
+    nvc_r = &r;
+    ch->done = 0;
+    for (int i = 0; i < (int)(sizeof t / sizeof t[0]); i++) {
+        ch->seq = t[i].seq; *sem = t[i].sem;
+        const NvU64 got = nvc_accel_chan_completed(ch);
+        if (got == t[i].want && nvc_accel_chan_room(ch)) continue;
+        printf("accelcheck: 64 bit: pushed 0x%llx, the card says 0x%llx: completed 0x%llx, want 0x%llx, room %u\n", (unsigned long long)t[i].seq,
+               (unsigned long long)t[i].sem, (unsigned long long)got, (unsigned long long)t[i].want, nvc_accel_chan_room(ch));
+        fails++;
+    }
+    ch->seq = seq; ch->done = done; *sem = word;
+    nvc_r = was;
+}
+
 int main(void)
 {
     static const uint32_t cls[1] = { 0xce97 }, sub[1] = { 0 };
@@ -106,7 +133,7 @@ int main(void)
     }
     CHECK(!mapped());
     CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
-    if (ch) { completion(ch); nvc_accel_chan_free(c, ch); }
+    if (ch) { completion(ch); completion64(ch); nvc_accel_chan_free(c, ch); }
     /* refusals of its CPU mappings reach the caller and leave nothing behind */
     idle = count(0);
     failMap = NV_ERR_NO_MEMORY;

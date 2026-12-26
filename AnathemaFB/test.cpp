@@ -30,6 +30,10 @@ int main()
 	assert(fbProbeWay(virtio[0], virtio[1], true, 0) == kFBWayOff);
 	assert(fbProbeWay(virtio[0], virtio[1], true, 4) == kFBWayOff);
 	assert(fbProbeWay(virtio[0], virtio[1], true, 5) == kFBWayArg);
+	// VMware's card is a VM's too: taken, also with the anfb=5 every installation writes; its neighbours are not ours
+	assert(fbProbeWay(0x15ad, 0x0405, false, 0) == kFBWayDefault && fbProbeWay(0x15ad, 0x0405, true, 0) == kFBWayOff);
+	assert(fbProbeWay(0x15ad, 0x0405, true, 5) == kFBWayArg && fbFlagsOf(kFBWayDefault, 0x15ad, 0x0405, 0) == 1);
+	assert(fbProbeWay(0x15ad, 0x0710, false, 0) == kFBWayOptIn && fbProbeWay(0x1af4, 0x0405, false, 0) == kFBWayOptIn);
 	// real displays stay opt-in: nothing changes for them without anfb bit 0
 	for (const auto &d : others) {
 		assert(fbProbeWay(d[0], d[1], false, 0) == kFBWayOptIn);

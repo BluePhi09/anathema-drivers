@@ -8,7 +8,7 @@ static int bad;
 int main()
 {
 	const uint64_t M = 1 << 20, G = 1ull << 30;
-	VGuestAccount server = {&server, 88, 1, 0, nullptr, 0}, a = {&a, 501, 1, 0, &server, 0}, b = {&b, 501, 1, 0, &a, 0}, c = {&c, 502, 1, 0, &b, 0};
+	VGuestAccount server = {&server, 88, 1, 0, nullptr, 0, 0}, a = {&a, 501, 1, 0, &server, 0, 0}, b = {&b, 501, 1, 0, &a, 0, 0}, c = {&c, 502, 1, 0, &b, 0, 0};
 	auto room = [&](VGuestAccount &x, uint64_t total, uint64_t len, uint64_t display = 0) {
 		return guestRoom(&c, &x, server.bytes + a.bytes + b.bytes + c.bytes + display, total, len);
 	};
@@ -30,11 +30,11 @@ int main()
 	// WindowServer started again while the pages of the one before are still with the device: no limit for its user
 	a.bytes = b.bytes = 0;
 	server.bytes = 512 * M;
-	VGuestAccount again = {&again, 88, 1, 0, &c, 0};
+	VGuestAccount again = {&again, 88, 1, 0, &c, 0, 0};
 	CHECK(guestRoom(&again, &again, 512 * M, G, 512 * M) && !guestRoom(&again, &again, 512 * M, G, 512 * M + 4096));
 	CHECK(!room(a, G, ~0ull) && !room(server, G, ~0ull - 4095));             // no wrap
 	// how many blobs over a program's own memory
-	VGuestAccount d = {&d, 501, 1, 0, &c, 0}, e = {&e, 501, 1, 0, &d, 0};
+	VGuestAccount d = {&d, 501, 1, 0, &c, 0, 0}, e = {&e, 501, 1, 0, &d, 0, 0};
 	CHECK(importRoom(&e, &a));
 	a.imports = GUEST_IMPORTS_PROGRAM - 1;
 	CHECK(importRoom(&e, &a));
@@ -44,6 +44,30 @@ int main()
 	CHECK(!importRoom(&e, &e) && importRoom(&e, &server) && !importRoom(&e, &c));  // all users together: three quarters
 	server.imports = GUEST_IMPORTS_PROGRAM;
 	CHECK(!importRoom(&e, &server));                                               // everything together
+	// fences: never the whole queue, whatever its size (two descriptors each, three without indirect tables)
+	for (uint32_t q = 8; q <= 256; q *= 2) CHECK(fenceLimit(q, true) <= q / 4 * 3 && fenceLimit(q, false) * 3 <= q / 4 * 3 && fenceLimit(q, false));
+	const uint32_t most = fenceLimit(256, true);
+	uint32_t queued = 0, stranded = 0;
+	VGuestAccount *prog[] = {&a, &b, &c, &d};
+	for (int i = 0; i < 1000; i++)                                                 // four programs, no answer to any
+		if (fenceRoom(&e, prog[i % 4], queued, most)) { prog[i % 4]->fences++; queued++; }
+	CHECK(queued == most / 4 * 3 && !fenceRoom(&e, &e, queued, most) && fenceRoom(&e, &server, queued, most));
+	while (fenceRoom(&e, &server, queued, most)) { server.fences++; queued++; }
+	CHECK(queued == most);
+	const uint32_t was = a.fences;
+	for (int i = 0; i < 100; i++) fenceBack(&a, &queued, &stranded, false, false); // not taken by the queue: nothing comes back
+	CHECK(queued == most && a.fences == was);
+	stranded = 1;
+	fenceBack(&a, &queued, &stranded, true, true);
+	CHECK(queued == most - 1 && a.fences == was - 1 && !stranded);
+	a.fences = b.fences = c.fences = d.fences = 0;
+	for (queued = 0; fenceRoom(&e, &a, queued, most); queued++) a.fences++;        // one alone: half
+	CHECK(a.fences == most / 2 && fenceRoom(&e, &b, queued, most));
+	// the host-visible region: a program takes all it can get, the desktop still gets some
+	uint64_t left = 256 * M;
+	while (regionRoom(&a, left, 256 * M, 4 * M)) left -= 4 * M;
+	CHECK(left == 32 * M && regionRoom(&server, left, 256 * M, 32 * M) && !regionRoom(&server, left, 256 * M, 33 * M));
+	CHECK(!regionRoom(&a, left, 256 * M, ~0ull) && !regionRoom(&server, left, 256 * M, ~0ull));
 	// resources the device did not answer for: 1 never gets an answer, 2 and 3 do, and all three are asked for
 	struct Held { int res; Held *next; } h3 = {3, nullptr}, h2 = {2, &h3}, h1 = {1, &h2}, *held = &h1;
 	int asked = 0;

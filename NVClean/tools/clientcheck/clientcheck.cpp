@@ -62,7 +62,8 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
-extern int model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
 extern "C" int model_slow_ms, model_solid, model_next_any;
 }
@@ -156,8 +157,10 @@ void IOLockLock(IOLock *l) { if (pthread_mutex_lock(&l->m)) { fail("a lock taken
 void IOLockUnlock(IOLock *l) { leaving(l); CHECK(!pthread_mutex_unlock(&l->m)); held--; }
 void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
 int IOLockSleep(IOLock *l, void *, int) { CHECK(held == 1); leaving(l); pthread_cond_wait(&l->c, &l->m); taken(l); return THREAD_AWAKENED; }
-int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int)
+static std::atomic<pthread_t> signalled{};       // this thread has a signal: a sleep that can be interrupted ends at once
+int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int how)
 {
+    if (how == THREAD_ABORTSAFE && signalled.load() == pthread_self()) return THREAD_INTERRUPTED;
     timespec t = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
     CHECK(held == 1);
     leaving(l);
@@ -327,9 +330,11 @@ uint32_t mk_stack_low(void) { return 1; }
 // what the driver holds against a user: ms of the card's time, and how often one of his programs was told to take turns
 static std::atomic<uint64_t> charged[2048];
 static std::atomic<int> turns[2048];
+static std::atomic<int> accelLines;
 void mk_log(const char *fmt, ...)
 {
     va_list ap;
+    if (!strncmp(fmt, "accel: ", 7) || !strncmp(fmt, "stuck: ", 7)) accelLines++;
     if (strstr(fmt, "of user %u ke")) {
         va_start(ap, fmt); (void)va_arg(ap, const char *); (void)va_arg(ap, int);
         const uint32_t u = va_arg(ap, uint32_t) & 2047;
@@ -1210,6 +1215,90 @@ static void noMemoryToBind(int)
     CHECK(!waitPoints(&p, 1, 2000000000ull));
     CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(C));
 }
+// the card is gone: whoever waits for its work gets an answer, also where RM hasn't noticed; before, nothing ever ended these waits
+static void *execMany(void *rc) { while (!(*(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, nullptr, 0))); return nullptr; }
+static bool endsIn(pthread_t th, int s) { timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += s; return !pthread_timedjoin_np(th, nullptr, &t); }
+static void cardIsGone(int rmKnows)
+{
+    uint32_t h = 0, rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!syncNew(&h) && !chanNew(&raceCh));
+    if (rmKnows) { model_given_up = 1; model_hang = 1; } else model_fall_off();
+    agpu_sync s = { AGPU_SYNC_TIMELINE, h, 1 };
+    CHECK(!execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, &s, 1));
+    CHECK(!pthread_create(&th, nullptr, execMany, &rc));        // until the ring is full, and then it waits for room
+    agpu_sync_point p = { h, 0, 1 };
+    CHECK(waitPoints(&p, 1, 1000000000ull) == (uint32_t)kIOReturnTimeout);         // a lost read or two are nothing
+    CHECK(!waitPoints(&p, 1, 9000000000ull));
+    if (!endsIn(th, 9)) { CHECK(!"EXEC still waits for room"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnNoDevice);
+    CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
+// EXEC waits for room behind work that doesn't end: a signal alone changes nothing, but a program that is killed gets out
+static void killedInExec(int)
+{
+    uint32_t rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!chanNew(&raceCh));
+    model_hang = 1;
+    CHECK(!pthread_create(&th, nullptr, execMany, &rc));
+    usleep(700000);
+    CHECK(!rc);                                 // the ring is full by now
+    signalled = th;
+    usleep(300000);
+    CHECK(!rc);
+    if (!endsIn(th, 4)) { CHECK(!"EXEC can't be ended"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnAborted);
+    signalled = 0;
+    model_hang = 0;
+    CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
+// points to signal behind work that doesn't end are kernel memory: a channel has a limit for them
+static std::atomic<bool> enough{false};
+static void *execSignals(void *rc)
+{
+    static agpu_sync s[256];
+    for (int i = 0; i < 256; i++) s[i] = { AGPU_SYNC_TIMELINE, 1, 1 };
+    while (!enough && !(*(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, s, 256))) ;
+    return nullptr;
+}
+static void manySignals(int)
+{
+    uint32_t h = 0, rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!syncNew(&h) && h == 1 && !chanNew(&raceCh));
+    const long before = allocs;
+    model_hang = 1;
+    CHECK(!pthread_create(&th, nullptr, execSignals, &rc));
+    usleep(1000000);
+    if (allocs - before > 5000) { CHECK(!"a channel's signals fill the kernel's memory"); printf("clientcheck: %ld allocations\n", (long)allocs - before); }
+    CHECK(!chanEnd((uint64_t)raceCh));
+    if (!endsIn(th, 9)) { CHECK(!"EXEC doesn't end with its channel"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnNoDevice);
+    model_hang = 0; rc = 0;
+    CHECK(!chanNew(&raceCh));                   // work that does end: nobody is held up for good
+    CHECK(!pthread_create(&th, nullptr, execSignals, &rc));
+    usleep(300000);
+    CHECK(!rc);
+    enough = true;
+    if (!endsIn(th, 9)) { CHECK(!"EXEC doesn't go on"); fflush(stdout); _exit(1); }
+    CHECK(!rc && !chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
+// a program that makes channels, or has them killed, in a loop doesn't fill the log
+static void logFlood(int)
+{
+    int32_t ch;
+    openVm();
+    accelLines = 0;
+    const uint64_t t0 = now();
+    for (int i = 0; i < 1500; i++) if (chanNew(&ch) || chanEnd((uint64_t)ch)) { CHECK(!"channels come and go"); break; }
+    const int most = 602 + (int)((now() - t0) / 1000000000ull);
+    if (accelLines > most) { CHECK(!"the log is flooded"); printf("clientcheck: %d lines, at most %d wanted\n", (int)accelLines, most); }
+    CHECK(accelLines > 0 && !IOServiceClose(C));
+}
 // a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
 static void stuckDevice(int)
 {
@@ -2033,6 +2122,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
+        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 }, { "many signals", manySignals, 0 }, { "log flood", logFlood, 0 },
 #if LIMITS
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
@@ -2049,7 +2139,7 @@ int main(int argc, char **argv)
 #endif
 #endif
     };
-    int part[64], np = 0;
+    int part[72], np = 0;
     if (const char *only = getenv("PART")) {        // one of them alone
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;

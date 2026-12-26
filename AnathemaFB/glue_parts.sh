@@ -1,0 +1,15 @@
+#!/bin/bash
+# cuts the functions glue_test.cpp runs out of AnathemaFB.cpp, into the folder $1
+set -e
+cd "$(dirname "$0")"
+# start(): until the framebuffer runs
+sed -n '/^bool AnathemaFB::start(/,/kFBVirtio || hw.kind == kFBSvga) {/p' AnathemaFB.cpp | sed '$d' > "$1/fb_parts.inc"
+[ -s "$1/fb_parts.inc" ] || { echo "glue_parts: no start in AnathemaFB.cpp"; exit 1; }
+printf '\treturn true;\n}\n' >> "$1/fb_parts.inc"
+for f in irqFilter plugSettled registerForInterruptType unregisterInterrupt getDDCBlock setCursorImage; do
+	sed -n "/^[a-zA-Z]* AnathemaFB::$f(/,/^}/p" AnathemaFB.cpp > "$1/one.inc"
+	[ -s "$1/one.inc" ] || { echo "glue_parts: no $f in AnathemaFB.cpp"; exit 1; }
+	cat "$1/one.inc" >> "$1/fb_parts.inc"
+done
+grep 'struct IrqClient {\|typedef FBIrqClient\|IrqClient irqClient\[2\];' AnathemaFB.cpp > "$1/fb_client.inc"
+[ -s "$1/fb_client.inc" ] || { echo "glue_parts: no irqClient in AnathemaFB.cpp"; exit 1; }
