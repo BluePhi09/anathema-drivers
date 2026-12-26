@@ -1,0 +1,69 @@
+pvscsi.cpp	e.context != context((int)s)	false
+pvscsi.cpp	s >= PV_SLOTS || 	
+pvscsi.cpp	fSlot[s].state != POSTED || 	
+pvscsi.cpp	if (rq >= 32 || cq >= 32 ||	if (0 &&
+pvscsi.cpp	} else silence();	}
+pvscsi.cpp	n == 0xffffffff || !n ? 16	!n ? 16
+pvscsi.cpp	!fUp || fBroken || t.state != TAKEN	t.state != TAKEN
+pvscsi.cpp	c.segments > PV_SG || 	
+pvscsi.cpp	 || (c.bytes && !c.segments)	
+pvscsi.cpp	c.cdbLen > 16 || 	
+pvscsi.cpp	if (c.segments == 1) {	if (c.segments) {
+pvscsi.cpp	e->flags |= PVSCSI_FLAG_CMD_WITH_SG_LIST;	;
+pvscsi.cpp	e->sense_len = PV_SENSE;	;
+pvscsi.cpp	memset(e, 0, sizeof(*e));	;
+pvscsi.cpp	isRW(c.cdb[0]) ? PVSCSI_REG_OFFSET_KICK_RW_IO : PVSCSI_REG_OFFSET_KICK_NON_RW_IO	PVSCSI_REG_OFFSET_KICK_RW_IO
+pvscsi.cpp	os.write(os.ctx, isRW(	if (fReqProd & 7) os.write(os.ctx, isRW(
+pvscsi.cpp	e.data_len < t.bytes ? e.data_len : t.bytes	t.bytes
+pvscsi.cpp	e.data_len < t.bytes ? e.data_len : t.bytes	e.data_len
+pvscsi.cpp	if (d.scsi == SCSI_GOOD && !e.data_len) d.moved = t.bytes;	;
+pvscsi.cpp	case BTSTAT_DATA_UNDERRUN:\n\t\td.what = PV_DONE;	case BTSTAT_DATA_UNDERRUN:\n\t\td.what = PV_ERROR;
+pvscsi.cpp	default: d.what = PV_ERROR; break;	default: d.what = PV_DONE; break;
+pvscsi.cpp	case BTSTAT_SELTIMEO: d.what = PV_NO_DEVICE; break;	
+pvscsi.cpp	(d.scsi == SCSI_BUSY || d.scsi == SCSI_FULL)	false
+pvscsi.cpp	e.sense_len < PV_SENSE ? e.sense_len : (uint32_t)PV_SENSE	e.sense_len
+pvscsi.cpp	if (d.what != PV_DONE) d.moved = 0;	;
+pvscsi.cpp	if (t.late && d.what != PV_DONE && d.what != PV_NO_DEVICE) d.what = PV_TIMED_OUT;	if (t.late) d.what = PV_TIMED_OUT;
+pvscsi.cpp	if (t.late && d.what != PV_DONE && d.what != PV_NO_DEVICE) d.what = PV_TIMED_OUT;	;
+pvscsi.cpp	if (isWrite(t.op)) fWrites[t.target]++; // failed	// failed
+pvscsi.cpp	fFlushed[t.target] = t.writes;	fFlushed[t.target] = fWrites[t.target];
+pvscsi.cpp	 && d.what == PV_DONE && d.scsi == SCSI_GOOD) {	) {
+pvscsi.cpp	if (prod - fCmpCons > PV_CMPS) {	if (0) {
+pvscsi.cpp	__atomic_store_n(&fState->cmp_cons_idx, fCmpCons, __ATOMIC_RELEASE);	;
+pvscsi.cpp	__atomic_store_n(&fState->msg_cons_idx, fMsgCons, __ATOMIC_RELEASE);	;
+pvscsi.cpp	e.type > PVSCSI_MSG_DEV_REMOVED || 	
+pvscsi.cpp	 || e.target >= fMaxTargets	
+pvscsi.cpp	e.type == PVSCSI_MSG_DEV_ADDED	true
+pvscsi.cpp	fReqProd = fCmpCons = fMsgCons = 0;	
+pvscsi.cpp	fBroken = false;	
+pvscsi.cpp	fRingsPA / PV_PAGE	(uint32_t)fRingsPA / PV_PAGE
+pvscsi.cpp	ppn + 1 + PV_RING_PAGES + i	ppn + PV_RING_PAGES + i
+pvscsi.cpp	os.write(os.ctx, PVSCSI_REG_OFFSET_INTR_MASK, 0);	;
+pvscsi.cpp	command(PVSCSI_CMD_ADAPTER_RESET, NULL, 0);	;
+pvscsi.cpp	fBroken ? 0 : collect(fAll, PV_SLOTS)	0
+pvscsi.cpp	return n + collectLost(fAll + n, PV_SLOTS - n);	return n;
+pvscsi.cpp	t.late ? PV_TIMED_OUT : PV_LOST	PV_LOST
+pvscsi.cpp	t.late ? PV_TIMED_OUT : PV_LOST	PV_DONE
+pvscsi.cpp	if (ok) enableInterrupts(); else silence();	;
+pvscsi.cpp	hand(fAll, n);\n\treturn ok;	return ok;
+pvscsi.cpp	(void)service();                        // the answer	// the answer
+pvscsi.cpp	 || t.owner != owner	
+pvscsi.cpp	a.context = context(s);	a.context = s;
+pvscsi.cpp	r.target = target;	;
+pvscsi.cpp	if (gone(s, serial, 1000)) return true;	(void)gone(s, serial, 1000);
+pvscsi.cpp	if (gone(s, serial, 2000)) return true;	return true;
+pvscsi.cpp	(void)restart();\n\treturn true;	return true;
+pvscsi.cpp	if (gone(s, serial, 1000)) return true;	if (fSlot[s].state != POSTED) return true;
+pvscsi.cpp	if (fWrites[target] == fFlushed[target]) continue;	;
+pvscsi.cpp	if (!fOwnResult) {	if (0) {
+pvscsi.cpp	if (!gone(s, serial, ms)) (void)recover(s, NULL);	(void)gone(s, serial, ms);
+pvscsi.cpp	d.scsi == SCSI_GOOD ? 1 : 0	true ? 1 : 0
+pvscsi.cpp	release(d[i].slot);	;
+pvscsi.cpp	if (fSlot[s].state == TAKEN || fSlot[s].state == ENDED) freeSlot(s);	freeSlot(s);
+pvscsi.cpp	t.serial = ++fSerial;	t.serial = 1;
+pvscsi.cpp	if (fUp && fFrees)	if (fFrees)
+pvscsi.cpp	fFrees)	fFrees > 1)
+pvscsi.cpp	case 0x0a: case 0x2a: case 0x8a: case 0xaa:\n	case 0x0a:\n
+pvscsi.cpp	if (broken) (void)restart();\n\telse messages();	messages();
+pvscsi.cpp	hand(d, n);\n\t\tall += n;	if (n) hand(d, 1);\n\t\tall += n;
+pvscsi.cpp	uint32_t n = was ? endAll() : 0;	uint32_t n = 0;
