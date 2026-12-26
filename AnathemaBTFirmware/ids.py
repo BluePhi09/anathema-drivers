@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
 """The USB ids in Info.plist. ids.py makes Info.plist anew; ids.py list prints them (for crates/anathema-core/data/firmware.json).
-Intel's and Realtek's from the tables in FreeBSD's usr.sbin/bluetooth/iwmbtfw/main.c and rtlbtfw/main.c."""
+Intel's, Realtek's and Qualcomm's from the tables in FreeBSD's usr.sbin/bluetooth: iwmbtfw/main.c, rtlbtfw/main.c and ath3kfw/main.c."""
 import os, plistlib, sys
 
 INTEL = {'7260': [0x07dc, 0x0a2a, 0x0aa7], '8260': [0x0a2b, 0x0aaa, 0x0025, 0x0026, 0x0029], '9260': [0x0032, 0x0033, 0x0035, 0x0036]}
@@ -18,6 +18,13 @@ MEDIATEK = {'0489:e0c8': 'MT7921', '0489:e0cd': 'MT7921 or MT7922', '0489:e0d8':
             '13d3:3602': 'MT7925', '13d3:3604': 'MT7925', '13d3:3622': 'MT7921 or MT7922'}
 
 
+# FreeBSD, usr.sbin/bluetooth/ath3kfw/main.c, ath3k_list, in its order; all of them marked as AR3012 there. 0489:e036 and e03c are its
+# "AR5BBU22 with sflash". One each, never by the class: other Qualcomm chips take their firmware in another way
+QUALCOMM = {0x0489: [0xe04e, 0xe04d, 0xe056, 0xe057, 0xe05f, 0xe036, 0xe03c], 0x04c5: [0x1330], 0x04ca: [0x3004, 0x3005, 0x3006, 0x3008, 0x300b],
+    0x0930: [0x0219, 0x0220], 0x0b05: [0x17d0], 0x0cf3: [0x0036, 0x3004, 0x3005, 0x3008, 0x311d, 0x311e, 0x311f, 0x3121, 0x817a, 0xe004, 0xe005,
+    0xe006, 0xe003], 0x13d3: [0x3362, 0x3375, 0x3393, 0x3402]}
+
+
 def plist():
     def row(**k):
         return {'CFBundleIdentifier': ID, 'IOClass': 'AnathemaBTFirmware', 'IOProviderClass': 'IOUSBHostDevice', 'IOProbeScore': 200000, **k}
@@ -27,13 +34,15 @@ def plist():
             p[f'{"Intel" if v == 0x8087 else "Realtek"} {v:04x}:{i:04x}'] = row(idVendor=v, idProduct=i)
     for i, chip in MEDIATEK.items():
         p[f'MediaTek {i}'] = row(idVendor=int(i[:4], 16), idProduct=int(i[5:], 16), AnathemaMediaTek=True)
+    for v, ids in QUALCOMM.items():
+        p[f'Qualcomm {v:04x}'] = row(idVendor=v, idProductArray=ids, AnathemaQualcomm=True)      # one row for all: the collection has little room for descriptions
     p['Realtek and MediaTek Bluetooth class'] = row(bDeviceClass=0xe0, bDeviceSubClass=1, bDeviceProtocol=1, AnathemaOwnIdsOnly=True)
     # a row with idVendor and a class is never matched (26C62), so probe() looks at the vendor
     p['MediaTek, class told by the interfaces'] = row(bDeviceClass=0xef, bDeviceSubClass=2, bDeviceProtocol=1, AnathemaLookInside=True)
     lib = {'com.apple.iokit.IOUSBHostFamily': '1.0.1'}
     lib.update({'com.apple.kpi.' + k: '9.0' for k in ('bsd', 'iokit', 'libkern', 'mach', 'unsupported')})
     return {'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'AnathemaBTFirmware', 'CFBundleIdentifier': ID, 'CFBundleInfoDictionaryVersion': '6.0',
-            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.1.0', 'CFBundleVersion': '1.1.0',
+            'CFBundleName': 'AnathemaBTFirmware', 'CFBundlePackageType': 'KEXT', 'CFBundleShortVersionString': '1.2.0', 'CFBundleVersion': '1.2.0',
             'IOKitPersonalities': p, 'OSBundleLibraries': lib, 'OSBundleRequired': 'Root'}
 
 
@@ -42,6 +51,7 @@ if __name__ == '__main__':
         for k, v in INTEL.items():
             print(k, *(f'8087:{i:04x}' for i in v))
         print('mediatek 0e8d:0000-ffff', *MEDIATEK)
+        print('qualcomm', *(f'{v:04x}:{i:04x}' for v, l in QUALCOMM.items() for i in l))
         print('realtek 0bda:0000-ffff', *(f'{v:04x}:{i:04x}' for v, l in sorted(REALTEK.items()) for i in l))
     else:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Info.plist'), 'wb') as f:

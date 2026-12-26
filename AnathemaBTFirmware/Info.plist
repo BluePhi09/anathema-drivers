@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.0</string>
+	<string>1.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1.1.0</string>
+	<string>1.2.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>Intel 8087:0025</key>
@@ -371,6 +371,165 @@
 			<integer>1</integer>
 			<key>bDeviceSubClass</key>
 			<integer>2</integer>
+		</dict>
+		<key>Qualcomm 0489</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>57422</integer>
+				<integer>57421</integer>
+				<integer>57430</integer>
+				<integer>57431</integer>
+				<integer>57439</integer>
+				<integer>57398</integer>
+				<integer>57404</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>1161</integer>
+		</dict>
+		<key>Qualcomm 04c5</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>4912</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>1221</integer>
+		</dict>
+		<key>Qualcomm 04ca</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>12292</integer>
+				<integer>12293</integer>
+				<integer>12294</integer>
+				<integer>12296</integer>
+				<integer>12299</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>1226</integer>
+		</dict>
+		<key>Qualcomm 0930</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>537</integer>
+				<integer>544</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>2352</integer>
+		</dict>
+		<key>Qualcomm 0b05</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>6096</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>2821</integer>
+		</dict>
+		<key>Qualcomm 0cf3</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>54</integer>
+				<integer>12292</integer>
+				<integer>12293</integer>
+				<integer>12296</integer>
+				<integer>12573</integer>
+				<integer>12574</integer>
+				<integer>12575</integer>
+				<integer>12577</integer>
+				<integer>33146</integer>
+				<integer>57348</integer>
+				<integer>57349</integer>
+				<integer>57350</integer>
+				<integer>57347</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>3315</integer>
+		</dict>
+		<key>Qualcomm 13d3</key>
+		<dict>
+			<key>AnathemaQualcomm</key>
+			<true/>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.btfirmware</string>
+			<key>IOClass</key>
+			<string>AnathemaBTFirmware</string>
+			<key>IOProbeScore</key>
+			<integer>200000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>idProductArray</key>
+			<array>
+				<integer>13154</integer>
+				<integer>13173</integer>
+				<integer>13203</integer>
+				<integer>13314</integer>
+			</array>
+			<key>idVendor</key>
+			<integer>5075</integer>
 		</dict>
 		<key>Realtek 0489:e085</key>
 		<dict>

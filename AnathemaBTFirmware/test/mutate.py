@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Mistakes put into the core one by one; the host test has to notice each. mutate.py FIRMWARE [jobs]; ONLY_MTK=1: MediaTek's alone"""
+"""Mistakes put into the core one by one; the host test has to notice each. mutate.py FIRMWARE [jobs]; ONLY=mtk or ONLY=qca: that maker's alone"""
 import os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-C, I, R, T = 'btfw.c', 'btfw_intel.c', 'btfw_rtl.c', 'btfw_mtk.c'
+C, I, R, T, Q = 'btfw.c', 'btfw_intel.c', 'btfw_rtl.c', 'btfw_mtk.c', 'btfw_qca.c'
 M = [
     (C, 'b->evt_len > want', 'b->evt_len > want + 1'),
     (C, ' && btfw_le16(b->evt + 3) == opcode', ''),
@@ -83,8 +83,32 @@ M = [
     (T, 'r = m >= 1 && !state[0] ? 0 : -1;', 'r = -1;'),
     (T, 'a[7] != 4 || a[8] != 4 : a[6]', 'a[6] : a[6]'),
     (T, '\t\tsubsystem_reset(b);\n', '\t\tif (r == 12345)\n\t\t\tsubsystem_reset(b);\n'),
+    (C, 'b->maker == BTFW_INTEL || b->maker == BTFW_REALTEK) &&', '1) &&'),
+    (Q, 'b->release > 1', 'b->release > 2'),
+    (Q, 'have && !memcmp(last, to, len)', 'have'),
+    (Q, 'if (n != (int)len) {', 'if (n < 0) {'),
+    (Q, '{ 26, 40, 19 }', '{ 40, 26, 19 }'),
+    (Q, 'v[VERSION_CLOCK] < sizeof mhz ? mhz[v[VERSION_CLOCK]] : 0', 'mhz[v[VERSION_CLOCK] % 3]'),
+    (Q, 'b->ops->known(b->ctx, b->files[0]) && ', ''),
+    (Q, ' && b->ops->known(b->ctx, b->files[1])', ''),
+    (Q, 'btfw_le32(v + 4)', 'btfw_le32(v + 8)'),
+    (Q, '\t\t} while (n == (int)l && at < len);', '\t\t} while (at < len);'),
+    (Q, 'if (n == HEAD)\n', ''),
+    (Q, 'if (l && n == (int)l)', 'if (1)'),
+    (Q, 'len - at < PIECE ? len - at : PIECE', 'len - at < PIECE + 4 ? len - at : PIECE + 4'),
+    (Q, 'plen <= HEAD + 8', 'plen <= HEAD - 8'),
+    (Q, 'slen <= HEAD)', 'slen < HEAD)'),
+    (Q, 'if (rom != b->chip)', 'if (0)'),
+    (Q, 'build <= b->build', 'build < b->build'),
+    (Q, 'if (!(state & STATE_PATCHED))', 'if (1)'),
+    (Q, 'if (send(b, b->files[0], patch, plen))', 'if (send(b, b->files[0], patch, plen) == 7)'),
+    (Q, 'if (send(b, b->files[1], settings, slen))', 'if (send(b, b->files[1], settings, slen) == 7)'),
+    (Q, '(state & STATE_MODE) == STATE_NORMAL || ', ''),
+    (Q, 'STATE_MODE = 0x3f', 'STATE_MODE = 0x7f'),
+    (Q, 'if (tell(b, REQ_FINISH) < 0)', 'if (0)'),
+    (Q, '!ready && i < 3', '!ready && i < 1'),
 ]
-ONLY = [i for i, m in enumerate(M) if m[0] == T or not os.environ.get('ONLY_MTK')]
+ONLY = [i for i, m in enumerate(M) if os.environ.get('ONLY', '') in ('', m[0][5:8])]
 
 def one(i):
     f, a, b = M[i]

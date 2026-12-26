@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /*
- * btfw: brings the firmware of Intel, Realtek and MediaTek USB Bluetooth controllers into the chip, so that a standard Bluetooth
- * controller is left behind. The chip-independent C part: it knows no IOKit, the host tests run the same code.
- * Notices of the code this is ported from: btfw_intel.c, btfw_rtl.c, btfw_mtk.c.
+ * btfw: brings the firmware of Intel, Realtek, MediaTek and Qualcomm USB Bluetooth controllers into the chip, so that a standard
+ * Bluetooth controller is left behind. The chip-independent C part: it knows no IOKit, the host tests run the same code.
+ * Notices of the code this is ported from: btfw_intel.c, btfw_rtl.c, btfw_mtk.c, btfw_qca.c.
  */
 #ifndef ANX_BTFW_H
 #define ANX_BTFW_H
@@ -21,7 +21,7 @@ enum btfw_state {
 	BTFW_FAILED,            /* it does not answer as expected */
 };
 
-enum btfw_maker { BTFW_INTEL, BTFW_REALTEK, BTFW_MEDIATEK };
+enum btfw_maker { BTFW_INTEL, BTFW_REALTEK, BTFW_MEDIATEK, BTFW_QUALCOMM };
 
 /* What the core needs from outside. Numbers of bytes, or < 0 for an error; BTFW_TIMEOUT for that one.
  * event() returns one transfer of the interrupt endpoint, which can be a part of an event. */
@@ -55,7 +55,9 @@ struct btfw {
 	int kind;                               /* for btfw_load() */
 	uint8_t hw_variant, sbe_type, rom_version;
 	uint16_t lmp_subversion;
-	uint32_t chip, sent;                    /* MediaTek */
+	uint32_t chip, sent;                    /* MediaTek; Qualcomm: the version of its ROM */
+	uint32_t build;                         /* Qualcomm: how new its ROM is */
+	uint16_t release;                       /* Qualcomm: bcdDevice, to be filled in after btfw_init() */
 	/* the event being read */
 	uint8_t evt[2 + 255];
 	uint32_t evt_len;
@@ -65,7 +67,9 @@ struct btfw {
 void btfw_init(struct btfw *b, const struct btfw_ops *ops, void *ctx, enum btfw_maker maker, uint16_t product);
 /* asks the chip what it is; changes nothing in it */
 enum btfw_state btfw_identify(struct btfw *b);
-/* after BTFW_NEEDS, with all files there. 0: loaded; the device wants a USB reset now, MediaTek's must not get one */
+/* after BTFW_NEEDS, with all files there. 0: loaded; the device wants a USB reset now, MediaTek's must not get one,
+ * and Qualcomm's starts anew by itself. BTFW_NOT_NEEDED: nothing sent, what the chip has is as new */
+#define BTFW_NOT_NEEDED 1
 int btfw_load(struct btfw *b);
 
 /* linux-firmware has several names for one file ("Link:" in its WHENCE): the name of the file itself */
@@ -84,6 +88,8 @@ enum btfw_state btfw_rtl_identify(struct btfw *b);
 int btfw_rtl_load(struct btfw *b);
 enum btfw_state btfw_mtk_identify(struct btfw *b);
 int btfw_mtk_load(struct btfw *b);
+enum btfw_state btfw_qca_identify(struct btfw *b);
+int btfw_qca_load(struct btfw *b);
 int btfw_mtk_check(struct btfw *b, const uint8_t *fw, size_t len);
 /* the part of a Realtek file for this chip, 0 or -1. *out: from ops->alloc(*out_len), room for `extra` bytes more */
 int btfw_rtl_patch(struct btfw *b, const uint8_t *fw, size_t len, size_t extra, uint8_t **out, size_t *out_len);

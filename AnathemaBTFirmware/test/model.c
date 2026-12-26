@@ -53,13 +53,14 @@ bool model_set(struct model *m, const char *k, const char *s)
 #define IS(x) (!strcmp(k, #x))
 #define NUM(x) if (IS(x)) { m->x = (__typeof__(m->x))v; return true; }
 	if (IS(kind)) {
-		m->kind = !strcmp(s, "7260") ? M_7260 : !strcmp(s, "8260") ? M_8260 : !strcmp(s, "tlv") ? M_TLV : !strcmp(s, "mtk") ? M_MTK : M_RTL;
+		m->kind = !strcmp(s, "7260") ? M_7260 : !strcmp(s, "8260") ? M_8260 : !strcmp(s, "tlv") ? M_TLV : !strcmp(s, "mtk") ? M_MTK : !strcmp(s, "qca") ? M_QCA : M_RTL;
 		return true;
 	}
 	if (IS(version)) { hex(m->version, 10, s); return true; }
 	NUM(vid) NUM(pid) NUM(revid) NUM(cnvi_top) NUM(cnvr_top) NUM(cnvi_bt) NUM(sbe) NUM(cce) NUM(lmp) NUM(hci_rev) NUM(hci_ver)
 	NUM(rom) NUM(key) NUM(packet) NUM(delay) NUM(stray) NUM(stubborn) NUM(liar) NUM(lose) NUM(bad) NUM(junk) NUM(gone) NUM(running)
-	NUM(chip) NUM(revision) NUM(flavor) NUM(busy) NUM(empty)
+	NUM(chip) NUM(revision) NUM(flavor) NUM(busy) NUM(empty) NUM(clock) NUM(forget) NUM(eager)
+	if (IS(mode)) { m->mode = m->state = (uint8_t)v; return true; }
 	return false;
 }
 
@@ -370,11 +371,101 @@ static void mediatek(struct model *m, uint16_t op, const uint8_t *cmd, uint32_t 
 	mtk_reply(m, 1, 2);
 }
 
+/* Qualcomm Atheros AR3012. Its own requests, all of them without value and index: 1 the first 20 bytes of a file (the rest comes on
+ * the bulk pipe), 5 the state, 7 "normal mode", 9 the versions, 10 "be the finished device": it leaves the bus and comes back. */
+enum { Q_PATCH = 0x80, Q_SETTINGS = 0x40, Q_MODE = 0x3f, Q_NORMAL = 0x0e, Q_HEAD = 20 };
+
+static int qualcomm(struct model *m, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t len)
+{
+	static const struct { uint8_t type, len; } form[11] = { [1] = { 0x40, Q_HEAD }, [5] = { 0xc0, 1 }, [7] = { 0x40, 0 }, [9] = { 0xc0, 20 }, [10] = { 0x40, 0 } };
+	int n = (int)++m->answers;
+	if (value || index || request > 10 || !form[request].type || form[request].type != type || form[request].len != len) {
+		violation(m, "request %02x %02x %04x %04x, %u bytes", type, request, value, index, len);
+		return M_STALL;
+	}
+	if (m->down)
+		violation(m, "request %u after %zu of %zu bytes", request, m->got, m->want);
+	if (n == m->lose)
+		return M_TIMEOUT;
+	if (type == 0x40 && n == m->bad)
+		return M_STALL;
+	if (request == 5)
+		buf[0] = m->running ? Q_PATCH | Q_SETTINGS | Q_NORMAL : m->state;
+	else if (request == 9) {
+		memset(buf, 0, 20);
+		put32(buf, m->chip);
+		put32(buf + 4, m->revision);
+		put32(buf + 8, m->flavor);
+		buf[12] = m->clock;
+	} else if (m->running) {
+		violation(m, "request %u to a finished device", request);
+	} else if (request == 1) {
+		bool second = m->state & Q_PATCH;
+		const uint8_t *f = second ? m->fw2 : m->fw;
+		size_t fl = second ? m->fw2_len : m->fw_len;
+		trace(m, 'q', buf, len);
+		m->want = le32(buf + 8);
+		if (f && (memcmp(buf, f, Q_HEAD) || m->want != fl - Q_HEAD))
+			violation(m, "not the head of the %s", second ? "settings" : "patch");
+		m->down = true;
+		m->hole = false;
+		m->got = 0;
+	} else if (request == 7) {
+		if ((m->state & (Q_PATCH | Q_SETTINGS)) != (Q_PATCH | Q_SETTINGS) || (m->state & Q_MODE) == Q_NORMAL)
+			violation(m, "normal mode in state %02x", m->state);
+		m->state = (uint8_t)((m->state & ~Q_MODE) | Q_NORMAL);
+	} else if ((m->state & Q_MODE) != Q_NORMAL)
+		violation(m, "to be the finished device in state %02x", m->state);
+	if (!m->running && (request == 10 || (request == 7 && m->eager))) {
+		m->away = true;
+		m->running = !m->stubborn;
+		if (m->stubborn)
+			m->state = m->mode;
+	}
+	if (type == 0xc0 && n == m->bad)
+		buf[0] ^= 0x91;
+	if (n == m->junk)
+		return type == 0x40 ? M_TIMEOUT : (int)len - 1;        /* done, but nobody hears of it; or an answer cut short */
+	return (int)len;
+}
+
+static int qualcomm_data(struct model *m, const uint8_t *d, uint32_t len)
+{
+	bool second = m->state & Q_PATCH;
+	const uint8_t *f = second ? m->fw2 : m->fw;
+	int n = (int)++m->answers;
+	if (!m->down || !len || len > m->want - m->got || len > 4096 || (len % 64 && len != m->want - m->got)) {
+		if (!m->hole)
+			violation(m, "%u bytes of a file, %zu of %zu are here", len, m->got, m->want);
+		return M_STALL;
+	}
+	if (n == m->lose)
+		return M_TIMEOUT;
+	if (n == m->bad)
+		return M_STALL;
+	if (f && !m->hole && memcmp(f + Q_HEAD + m->got, d, len))
+		violation(m, "wrong bytes from %zu", m->got);
+	trace(m, 'b', d, len);
+	if (n == m->junk) {
+		len /= 2;
+		m->hole = true;         /* nobody can be told over USB: all that follows lies in the wrong place, and is not the driver's fault */
+	}
+	m->got += len;
+	m->pieces++;
+	if (m->got == m->want) {
+		m->down = false;
+		m->state |= second ? Q_SETTINGS : Q_PATCH;
+	}
+	return (int)len;
+}
+
 int model_setup(struct model *m, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t len)
 {
 	uint32_t reg = (uint32_t)value << 16 | index;
 	if (gone(m))
 		return M_GONE;
+	if (m->kind == M_QCA)
+		return qualcomm(m, type, request, value, index, buf, len);
 	if (m->kind != M_MTK)
 		return M_STALL;
 	if (type == 0xc0 && request == 1 && value == 48 && !index && len == 64) {
@@ -415,7 +506,7 @@ int model_setup(struct model *m, uint8_t type, uint8_t request, uint16_t value, 
 
 static bool gone(struct model *m)
 {
-	return m->gone && (int)++m->transfers >= m->gone;
+	return m->away || (m->gone && (int)++m->transfers >= m->gone);
 }
 
 int model_control(struct model *m, const uint8_t *cmd, uint32_t len)
@@ -428,6 +519,13 @@ int model_control(struct model *m, const uint8_t *cmd, uint32_t len)
 	}
 	uint16_t op = le16(cmd);
 	bool harmless = op == 0xfc05 || op == 0xfc0d || op == 0x1001 || op == 0x0c03 || op == 0xfc6d || op == 0xfc61;
+	if (m->kind == M_QCA) {
+		if (m->running)
+			status(m, op, op != 0x0c03);
+		else
+			violation(m, "command %04x to the ROM", op);
+		return m->running ? (int)len : M_STALL;
+	}
 	if (m->nev && !m->stray && !m->delay && !m->bad && !m->junk)
 		violation(m, "command %04x before the last answer was read", op);
 	if (!harmless)
@@ -495,6 +593,10 @@ int model_bulk_out(struct model *m, const uint8_t *d, uint32_t len)
 	int n = (int)++m->answers;
 	if (gone(m))
 		return M_GONE;
+	if (m->kind == M_QCA) {
+		m->answers--;
+		return qualcomm_data(m, d, len);
+	}
 	trace(m, 'b', d, len);
 	if (m->kind == M_RTL || m->kind == M_7260 || m->running || m->loaded)
 		violation(m, "bulk data out of place");
@@ -551,6 +653,9 @@ void model_usb_reset(struct model *m)
 {
 	m->resets++;
 	m->nev = m->nin = 0;
+	m->away = m->down = false;
+	if (m->forget)
+		m->state = m->mode;
 	if (m->running)
 		return;
 	/* half a firmware is none */
@@ -558,4 +663,11 @@ void model_usb_reset(struct model *m)
 	m->pieces = m->at_section = m->reply_len = 0;
 	m->asked = false;
 	m->loaded = m->booting = m->manufacturer = m->last = m->failed = false;
+}
+
+void model_power_off(struct model *m)
+{
+	m->running = false;
+	m->state = m->mode;
+	model_usb_reset(m);
 }

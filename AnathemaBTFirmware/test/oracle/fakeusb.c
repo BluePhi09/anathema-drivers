@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* FreeBSD's iwmbtfw or rtlbtfw, unchanged, on our model. SCENARIO="key=value ..." says which chip; one line of result. */
+/* FreeBSD's iwmbtfw, rtlbtfw or ath3kfw, unchanged, on our model. SCENARIO="key=value ..." says which chip; one line of result. */
 #include "../model.h"
 #include "libusb.h"
 #include <stdio.h>
@@ -27,7 +27,12 @@ int libusb_init(libusb_context **c)
 		if (!v)
 			continue;
 		*v++ = 0;
-		if (!strcmp(w, "file")) {
+		if (!strcmp(w, "file2")) {
+			FILE *f = fopen(v, "rb");
+			static uint8_t b[1 << 16];
+			m.fw2_len = f ? fread(b, 1, sizeof b, f) : 0;
+			m.fw2 = b;
+		} else if (!strcmp(w, "file")) {
 			FILE *f = fopen(v, "rb");
 			static uint8_t b[4 << 20];
 			m.fw_len = f ? fread(b, 1, sizeof b, f) : 0;
@@ -40,6 +45,7 @@ int libusb_init(libusb_context **c)
 	atexit(done);
 	return 0;
 }
+void libusb_set_debug(libusb_context *c, int l) { (void)c; (void)l; }
 void libusb_exit(libusb_context *c) { (void)c; }
 ssize_t libusb_get_device_list(libusb_context *c, libusb_device ***l) { (void)c; *l = devs; return 1; }
 void libusb_free_device_list(libusb_device **l, int u) { (void)l; (void)u; }
@@ -48,7 +54,7 @@ uint8_t libusb_get_device_address(libusb_device *d) { (void)d; return 2; }
 int libusb_get_device_descriptor(libusb_device *d, struct libusb_device_descriptor *o)
 {
 	(void)d;
-	*o = (struct libusb_device_descriptor){ m.vid, m.pid, 0xe0, 1, 1 };
+	*o = (struct libusb_device_descriptor){ m.vid, m.pid, 0xe0, 1, 1, m.running ? 2 : 1 };
 	return 0;
 }
 int libusb_get_active_config_descriptor(libusb_device *d, struct libusb_config_descriptor **o)
@@ -78,6 +84,8 @@ static int result(int n, int *t)
 int libusb_control_transfer(libusb_device_handle *h, uint8_t rt, uint8_t r, uint16_t v, uint16_t i, unsigned char *d, uint16_t n, unsigned ms)
 {
 	(void)h; (void)ms;
+	if (m.kind == M_QCA)
+		return result(model_setup(&m, rt, r, v, i, d, n), 0);
 	if (rt != 0x20 || r || v || i)
 		abort();
 	return result(model_control(&m, d, n), 0);
