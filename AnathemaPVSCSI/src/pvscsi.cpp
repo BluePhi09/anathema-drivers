@@ -33,6 +33,16 @@
 #include "pvscsi.h"
 #include <string.h>
 
+int pvMemoryBar(const uint32_t bars[6])
+{
+	for (int i = 0; i < 6; i++) {
+		if (bars[i] & 1) continue;
+		bool wide = (bars[i] & 6) == 4 && i < 5;	// 64 bits: the next register is the upper half
+		if ((bars[i] & ~15u) || (wide && bars[i + 1])) return i;
+	}
+	return -1;
+}
+
 enum { SCSI_GOOD = 0, SCSI_BUSY = 8, SCSI_CHECK = 2, SCSI_FULL = 0x28, OP_SYNC_10 = 0x35, OP_SYNC_16 = 0x91 };
 enum { BATCH = 16 };
 
