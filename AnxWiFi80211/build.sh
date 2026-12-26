@@ -53,6 +53,8 @@ cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/
 [ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 # RTW88_FW_DIR=dir with linux-firmware's rtw88/*_fw.bin, unpacked: RTL8821CE, 8822BE, 8822CE, 8723DE
 [ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }
+# Atheros AR9380, 9485, 9580, 9462, QCA9565, AR1111: no firmware, always in
+[ -n "${NO_INTEL:-}" ] || { . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue

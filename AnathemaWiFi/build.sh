@@ -45,6 +45,8 @@ HAVE=
 [ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 # RTW88_FW_DIR=dir with linux-firmware's rtw88/*_fw.bin, unpacked: RTL8821CE, 8822BE, 8822CE, 8723DE
 [ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }
+# Atheros AR9380, 9485, 9580, 9462, QCA9565, AR1111: no firmware, always in
+. $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl

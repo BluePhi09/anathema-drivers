@@ -242,6 +242,28 @@ Limits, besides those above for all cards:
 - When the access point moves to another channel, the driver leaves and joins it again there: some seconds without a network.
 - Power saving is off.
 
+## Atheros AR9485 and its relatives
+
+A backend for the Wi-Fi 4 cards of older laptops, `../AnathemaWiFi/src/ath9k`: AR9380, AR9485, AR9580, AR9462, QCA9565 and AR1111 (PCI
+168c:0030, 0032, 0033, 0034, 0036, 0037). Below it is Atheros's own hardware layer as FreeBSD carries it (ISC), above it the station the
+Realtek backend uses. No firmware and no switch: both builds always have it. Tests, without a card or macOS: `test/ath9k/run.sh`, and
+`test/ath9k/mutants.sh`, which takes out one rule of the driver at a time and expects the tests to notice.
+
+**Never ran on a card, nor in macOS. Tested only against a made-up card in a host program**: attach, scan, join, encrypted frames both ways,
+aggregates with losses, new keys, lost reports and interrupts, a transmitter that stands still, a card pulled out. That proves the driver's
+own logic and that it keeps to the rules we know, not that a radio is heard. The older cards of the same maker (AR9285, AR9287 and earlier) are other
+chips and not covered.
+
+**Radio rules.** The card's own calibration memory names its region and its highest power, and both are kept. Channels 12, 13 and all of 5 GHz
+only where an access point is heard. A region code the hardware layer doesn't know gets a worldwide one (WORA_WORLD). A card whose calibration can't be
+read is refused: without it address and power would be guesses.
+
+Limits, besides those above for all cards:
+
+- One Atheros card at a time. WPA2 with CCMP only.
+- The antenna isn't shared with Bluetooth: on the combined cards (AR9462, QCA9565) Wi-Fi may suffer while Bluetooth is busy.
+- Power saving is off. Neighbours with 802.11b only aren't protected by CTS.
+
 ## How it was written: clean room
 
 The native driver has to subclass and call Apple's private IO80211Family, IOSkywalkFamily and corecapture
