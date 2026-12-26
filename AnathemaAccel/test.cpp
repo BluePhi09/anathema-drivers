@@ -106,6 +106,9 @@ int main()
 	}
 	// the icon agents draw every icon of a first login: on the processor's device the Dock came twice as late. Only if the user names them
 	assert(!anaProcessorDevice(false, false, "iconservicesagent", false, 64) && anaProcessorDevice(false, false, "iconservicesagent", true, 64));
+	// the video decoder's service copies its pictures itself, unless the user names it; nobody else loses the device by this
+	assert(anaCopiesItself("VTDecoderXPCService", false) && !anaCopiesItself("VTDecoderXPCService", true));
+	for (const char *app : {"WindowServer", "VTEncoderXPCService", "com.apple.WebKit.GPU", "Safari", ""}) assert(!anaCopiesItself(app, false));
 	// only the icon agents leave, never while the driver works, and not before a minute without work
 	assert(anaLeaveIn("Maps", 1e6, false) < 0 && anaLeaveIn("WindowServer", 1e6, false) < 0);
 	assert(anaLeaveIn("iconservicesagent", 60, false) == 0 && anaLeaveIn("iconservicesagent", 1e6, true) == kLeaveAfter);
