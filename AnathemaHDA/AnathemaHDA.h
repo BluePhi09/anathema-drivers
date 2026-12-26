@@ -36,6 +36,7 @@ public:
 	bool initHardware(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free() override;
+	IOReturn performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *microseconds) override;
 
 	// one verb to the codec; azalia's azalia_comresp ends here
 	bool command(UInt32 verb, UInt32 *resp);
@@ -72,6 +73,8 @@ private:
 	bool openCodec();
 	void eapdToVerb();
 	void setUpRouting();
+	void askForJackEvents();
+	bool wakeCodec();
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
 	void setOutputPin(nid_t pin, bool on);
 	void applyOutput();
@@ -105,6 +108,9 @@ private:
 	volatile UInt64 *rirb = nullptr;
 	UInt16 corbEntries = 0, rirbEntries = 0, rirbRead = 0;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
+	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
+	bool waking = false;
+	UInt32 unanswered = 0;	// verbs in a row
 	UInt32 unsol[16];	// unsolicited responses not looked at yet
 	UInt32 unsolWrite = 0, unsolRead = 0;
 

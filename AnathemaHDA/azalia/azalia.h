@@ -741,6 +741,7 @@ int	azalia_codec_enable_unsol(codec_t *);
 /* Anathema: static in azalia.c */
 int	azalia_codec_init(codec_t *);
 int	azalia_codec_delete(codec_t *);
+int	azalia_resume_codec(codec_t *);
 int	azalia_mixer_default(codec_t *);
 int	azalia_codec_connect_stream(codec_t *, int, int, uint32_t);
 int	azalia_codec_disconnect_stream(codec_t *, int);
