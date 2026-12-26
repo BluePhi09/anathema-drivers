@@ -435,7 +435,8 @@ static int qualcomm_data(struct model *m, const uint8_t *d, uint32_t len)
 	const uint8_t *f = second ? m->fw2 : m->fw;
 	int n = (int)++m->answers;
 	if (!m->down || !len || len > m->want - m->got || len > 4096 || (len % 64 && len != m->want - m->got)) {
-		violation(m, "%u bytes of a file, %zu of %zu are here", len, m->got, m->want);
+		if (!m->hole)
+			violation(m, "%u bytes of a file, %zu of %zu are here", len, m->got, m->want);
 		return M_STALL;
 	}
 	if (n == m->lose)

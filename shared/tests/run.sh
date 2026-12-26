@@ -12,7 +12,7 @@ python3 -I ../fw_pins.py "$t/pins.c"
 ${CC:-cc} -Wall -Wextra -Werror -fsanitize=address,undefined -I.. fw_check_test.c ../fw_check.c "$t/pins.c" -o "$t/fw"
 # a kext gets the files of its own cards only, and not more than fw_file.cpp has places for
 for k in AnathemaWiFi AnxWiFi80211 AnathemaBTFirmware; do python3 -I ../fw_pins.py "$t/$k.c" $k; done
-[ "$(grep -c '{ "\(ibt-\|rtl\)' "$t/AnathemaBTFirmware.c")" = "$(grep -c '{ "' "$t/AnathemaBTFirmware.c")" ]
+[ "$(grep -c '{ "\(ibt-\|rtl\|BT_RAM_CODE_\|AthrBT_\|ramps_\)' "$t/AnathemaBTFirmware.c")" = "$(grep -c '{ "' "$t/AnathemaBTFirmware.c")" ]
 ! grep -q '"ibt-' "$t/AnathemaWiFi.c" "$t/AnxWiFi80211.c"
 [ "$(sed -n 's/.*kMaxPins = \([0-9]*\).*/\1/p' ../fw_file.cpp)" = "$(sed -n 's/.*<= \([0-9]*\):.*kMaxPins/\1/p' ../fw_pins.py)" ]
 "$t/fw" $(python3 -I -c '
@@ -36,10 +36,10 @@ for k in ("AnathemaWiFi", "AnxWiFi80211"):
     # AnxWiFi80211, which people get, takes the cards whose drivers are ready and no others
     want = set(have) if k == "AnathemaWiFi" else {i for c in d["cards"] if c.get("on", True) for i in c.get("pci", []) if i in have}
     assert ids == want, (k, ids ^ want)
-# the Bluetooth driver: the same for USB; its class entry stands for all of Realtek's own
+# the Bluetooth driver: the same for USB; its class entry stands for all of Realtek's and MediaTek's own
 p = plistlib.load(open("../../AnathemaBTFirmware/Info.plist", "rb"))["IOKitPersonalities"].values()
 usb = [i for c in d["cards"] for i in c.get("usb", [])]
-ids = {f"{q['idVendor']:04x}:{q['idProduct']:04x}" if "idVendor" in q else "0bda:0000-ffff" for q in p}
+ids = {f"{q['idVendor']:04x}:{i:04x}" for q in p if "idVendor" in q for i in q.get("idProductArray") or [q["idProduct"]]} | ({"0bda:0000-ffff", "0e8d:0000-ffff"} if any("AnathemaOwnIdsOnly" in q for q in p) else set())
 assert len(usb) == len(set(usb)) and ids == set(usb), ids ^ set(usb)
 print("ok,", len(have), "cards,", len(usb), "USB ids,", len(files), "files")
 P
