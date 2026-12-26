@@ -3,7 +3,7 @@
  * it joins and leaves moving on to the driver. Without that a PC that once landed on a far one (the near one was off,
  * or lost its first answers) stays there for as long as the far one is just audible.
  * The rule, for every maker's card alike:
- *   - our own signal, averaged, is kWeak or less: only then anything is looked for (what Apple documents for a Mac);
+ *   - our own signal is kWeak or less, averaged and at the last reading (the average is late): only then anything is looked for (what Apple documents for a Mac);
  *   - a scan of our own hears the same name with the same protection at least kBetter stronger, twice running;
  *   - then the link is given up, and told to macOS as a lost one: it joins the strongest again by itself;
  *   - after a move a pause, which doubles, so that an access point that comes and goes doesn't take the PC with it.
@@ -40,6 +40,7 @@ struct AnxBackToStrong {
 	bool linked = false, open = false;
 	uint8_t name[32] = {}, nameLen = 0, own[6] = {};
 	int avg = 0;                    /* our signal, dBm times 16; 0: not measured yet */
+	int last = 0;                   /* the last reading alone */
 	int readings = 0;               /* in it, up to 4: a first one that is off must not weigh more than the next */
 	uint32_t channels[8] = {};      /* where this name was heard, one bit each */
 	bool others = false;            /* another access point of this name was heard at all */
@@ -64,6 +65,8 @@ struct AnxBackToStrong {
 	struct { uint8_t bssid[6]; uint32_t wait; uint64_t untilMs; } refuser[kRefusers] = {};
 
 	int signal() const { return (avg - 8) / 16; }
+	/* somebody who has just come nearer to our own access point has the weak past still in the average */
+	bool weak() const { return signal() <= kWeak && last <= kWeak; }
 
 	void joined(const uint8_t *ssid, uint8_t len, bool isOpen, const uint8_t *bssid, uint64_t now)
 	{
@@ -92,7 +95,7 @@ struct AnxBackToStrong {
 		strayMs = strayLen == len && !memcmp(stray, name, sizeof stray) ? strayUntilMs : 0;
 		open = isOpen;
 		memcpy(own, bssid, 6);
-		avg = readings = 0;
+		avg = readings = last = 0;
 		hits = 0;
 		lookWait = kLookMs;
 		allWait = kAllMs;
@@ -110,9 +113,10 @@ struct AnxBackToStrong {
 	{
 		if (off || !linked || rssi >= 0)
 			return false;
+		last = rssi;
 		readings += readings < 4;
 		avg = ((readings - 1) * avg + 16 * rssi) / readings;
-		if (signal() > kWeak) {
+		if (!weak()) {
 			hits = 0;
 			if (signal() >= kFine)
 				lookWait = kLookMs;
@@ -185,7 +189,7 @@ struct AnxBackToStrong {
 	{
 		bool counts = listening;
 		listening = false;
-		if (!counts || !avg || signal() > kWeak || now < notBeforeMs || now < strayMs)
+		if (!counts || !avg || !weak() || now < notBeforeMs || now < strayMs)
 			return false;
 		/* the weaker of two readings may be a moment's: both must be that much behind */
 		int mine = ownHeard && ownHeard > signal() ? ownHeard : signal();

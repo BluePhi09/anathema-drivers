@@ -45,6 +45,7 @@ the switch does nothing|H|s/off \|\| !linked/!linked/;s/linked && !off/linked/
 macOS hears the real reason|S|s/\t\tif \(moving && phase == kConnected\)\n\t\t\treason = 4;[^\n]*\n//
 the loss is told before the card has left|S|s/\tbe->disconnect\(3\);\n\}\n/\tbe->disconnect(3); onLink(kLinkDown, 4);\n}\n/
 a card that never says it left|S|s/if \(moving && uptimeMs\(\) - movingMs > 8000\)/if (false)/
+only the average counts, not the last reading|H|s/ && last <= kWeak//
 a scan of macOS is refused during a look|S|s/scanWaits = r == kWiFiErrBusy && looking/scanWaits = false/
 a waiting scan never starts|S|s/if \(scanActive && scanWaits\) \{\n\t\t\tscanWaits = false;/if (false) {/
 a waiting scan waits for ever for a lost look|S|s/\t\tif \(scanActive && scanWaits\)\n\t\t\tstopScan\(\);\n//

@@ -200,10 +200,18 @@ int main()
 	  run(8 * hour); CHECK(f.m.in == A); CHECK(f.m.lost == 1); CHECK(f.m.refused == 0); CHECK(f.c.card.scans < 8); }
 	{ Flat f("switched off", -40, -80); f.c.back.off = true; f.onB(); int n = f.c.card.scans; run(hour); CHECK(f.m.in == B); CHECK(f.c.card.scans == n); }
 	{ Flat f("-73: good enough", -40, -73); f.onB(); int n = f.c.card.scans; run(2 * hour); CHECK(f.m.in == B); CHECK(f.c.card.scans == n); }
+	for (uint32_t t = 0; t <= 45000; t += 2500) {
+		Flat f("came nearer to our own a moment ago", -40, -80); f.ap(A).on = false; f.onB(); run(t); f.ap(B).rssi = -73; f.ap(A).on = true; run(10 * min); CHECK(f.m.in == B); CHECK(f.m.lost == 0); }
 	{ Flat f("8 dB better only", -70, -78); f.onB(); int n = f.c.card.scans, all = f.c.card.allScans; run(hour); CHECK(f.m.in == B); CHECK(f.m.lost == 0);
 	  CHECK(f.c.card.scans - n > 60 && f.c.card.scans - n < 130); CHECK(f.c.card.allScans - all >= 10 && f.c.card.allScans - all < 20); }
 	{ Flat f("one weak reading", -40, -65); f.onB(); int n = f.c.card.scans; f.c.card.jitter = -20; run(5000); f.c.card.jitter = 0; run(25000); CHECK(f.m.in == B); CHECK(f.c.card.scans <= n + 1); n = f.c.card.scans;
 	  for (int i = 0; i < 20; i++) { f.c.card.jitter = -20; run(5000); f.c.card.jitter = 0; run(25000); } CHECK(f.m.in == B); CHECK(f.c.card.scans == n); }
+	{ scene = "the rule by itself"; AnxBackToStrong b; const uint8_t us[6] = { B }; b.joined((const uint8_t *)"home", 4, false, us, 1000);
+	  CHECK(b.tick(-90, 6000)); CHECK(!b.tick(-60, 11000)); CHECK(!b.tick(-60, 16000)); CHECK(!b.tick(-76, 21000));   /* a first reading that is off */
+	  b.joined((const uint8_t *)"home", 4, false, us, 30000); CHECK(b.tick(-80, 35000));
+	  WiFiScanResult r; memset(&r, 0, sizeof r); r.bssid[0] = A; r.channel = 11; r.rssi = -40; r.security = kWiFiSecWPA2PSK; r.ssidLen = 4; memcpy(r.ssid, "home", 4);
+	  auto scan = [&](uint64_t t) { b.begin(); b.heard(r, t); return b.ended(false, t); };
+	  CHECK(!scan(35000)); CHECK(!scan(35200)); CHECK(!scan(35400)); CHECK(scan(39500)); }                          /* scans on top of each other are one look */
 	{ Flat f("other protection, other name", -40, -80); f.ap(A).sec = kWiFiSecOpen; f.onB(); run(10 * min); CHECK(f.m.lost == 0); f.ap(A).sec = kWiFiSecWPA2PSK; f.ap(A).ssid = "hers"; run(10 * min); CHECK(f.m.lost == 0); }
 	{ Flat f("open network", -40, -80, kWiFiSecOpen); f.onB(); f.ap(A).sec = kWiFiSecWEP; run(5 * min); CHECK(f.m.lost == 0); f.ap(A).sec = kWiFiSecOpen; run(6 * min); CHECK(f.m.in == A); }
 	{ Flat f("heard once only", -40, -80); f.onB(); f.ap(A).on = false;
