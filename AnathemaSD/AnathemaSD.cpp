@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT
+// SD card slots behind a standard SD host controller (PCI class 08/05). src/sdhc.cpp drives the controller and src/sdcard.cpp
+// the card, both from OpenBSD; here is what macOS needs: a disk without a medium per slot, one thread per slot that alone
+// touches the slot's registers, sleep, shutdown and removal.
+//
+// Nothing is written to a card unless macOS hands us a write. An unknown or broken card is left without power.
+#include <IOKit/IOFilterInterruptEventSource.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOBlockStorageDriver.h>
+#include <IOKit/storage/IOMedia.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+#include <kern/thread.h>
+#include "../shared/anx_off.h"
+#include "../shared/dma_low.h"
+#include "../shared/pci_quiet.h"
+#include "src/sdhc.h"
+
+#define LOG(fmt, ...) IOLog("AnathemaSD: " fmt "\n", ##__VA_ARGS__)
+
+struct sd_os {
+    IOPCIDevice *pci;
+    volatile uint8_t *regs;
+    IOLock *lock;
+    bool woken;                 // by the interrupt, a request or the controller; under `lock`
+    uint32_t misses;            // waits in a row that no interrupt ended
+};
+
+uint32_t sdRead(sd_os *os, uint32_t reg, int n) {
+    volatile uint8_t *p = os->regs + reg;
+    return n == 1 ? *p : n == 2 ? *(volatile uint16_t *)p : *(volatile uint32_t *)p;
+}
+void sdWrite(sd_os *os, uint32_t reg, int n, uint32_t v) {
+    volatile uint8_t *p = os->regs + reg;
+    if (n == 1) *p = (uint8_t)v; else if (n == 2) *(volatile uint16_t *)p = (uint16_t)v; else *(volatile uint32_t *)p = v;
+}
+uint32_t sdCfgRead(sd_os *os, uint32_t reg, int n) { return n == 1 ? os->pci->extendedConfigRead8(reg) : os->pci->extendedConfigRead32(reg); }
+void sdCfgWrite(sd_os *os, uint32_t reg, int n, uint32_t v) {
+    if (n == 1) os->pci->extendedConfigWrite8(reg, (uint8_t)v); else os->pci->extendedConfigWrite32(reg, v);
+}
+void sdDelay(uint32_t us) { IODelay(us); }
+void sdSleep(uint32_t ms) { IOSleep(ms); }
+uint64_t sdNow() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns / 1000; }
+void sdLog(const char *fmt, ...) {
+    char s[160];
+    va_list a;
+    va_start(a, fmt); vsnprintf(s, sizeof(s), fmt, a); va_end(a);
+    LOG("%s", s);
+}
+void sdWaitIrq(sd_os *os, uint32_t ms) {
+    // Interrupts that never come (some laptops route them wrongly) would cost 10 ms a step: look every millisecond then.
+    if (ms == 10 && os->misses > 16) ms = 1;
+    AbsoluteTime end;
+    clock_interval_to_deadline(ms, kMillisecondScale, &end);
+    IOLockLock(os->lock);
+    if (!os->woken && IOLockSleepDeadline(os->lock, &os->woken, end, THREAD_UNINT) == THREAD_TIMED_OUT) os->misses++;
+    else os->misses = 0;
+    os->woken = false;
+    IOLockUnlock(os->lock);
+}
+
+struct SDRequest {
+    SDRequest *next;
+    IOMemoryDescriptor *buffer;
+    uint64_t block, count;
+    IOStorageCompletion completion;
+};
+
+class AnathemaSDSlot : public IOBlockStorageDevice {
+    OSDeclareDefaultStructors(AnathemaSDSlot)
+public:
+    // the controller's side
+    bool setUp(IOPCIDevice *pci, IOMemoryMap *map, uint32_t flags, int number);
+    bool run();
+    bool interrupted();                                 // primary interrupt: only masks and says whether it was ours
+    void wake();
+    void pause();                                       // returns with the slot quiet: no power, no transfer; requests wait
+    void resume();
+    void end();                                         // the thread is gone when this returns
+    void free() override;
+
+    // the disk
+    IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
+    IOReturn doEjectMedia() override;
+    IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
+    UInt32   doGetFormatCapacities(UInt64 *capacities, UInt32 max) const override {
+        if (capacities && max) *capacities = blocks * SDCARD_BLOCK;
+        return 1;
+    }
+    IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override { return dead ? kIOReturnNotAttached : kIOReturnSuccess; }  // a write is answered when the card has it
+    char *getVendorString() override { return (char *)"Built-in"; }
+    char *getProductString() override { return (char *)"SD Card Reader"; }
+    char *getRevisionString() override { return (char *)"1.0"; }
+    char *getAdditionalDeviceInfoString() override { return (char *)""; }
+    IOReturn reportBlockSize(UInt64 *size) override { *size = SDCARD_BLOCK; return kIOReturnSuccess; }
+    IOReturn reportEjectability(bool *yes) override { *yes = true; return kIOReturnSuccess; }
+    IOReturn reportRemovability(bool *yes) override { *yes = true; return kIOReturnSuccess; }
+    IOReturn reportMaxValidBlock(UInt64 *max) override {
+        if (!online || !blocks) return kIOReturnNoMedia;
+        *max = blocks - 1;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMediaState(bool *present, bool *changed) override { *present = online; if (changed) *changed = false; return kIOReturnSuccess; }
+    IOReturn reportWriteProtection(bool *yes) override { *yes = readOnly; return kIOReturnSuccess; }
+    IOReturn getWriteCacheState(bool *on) override { *on = false; return kIOReturnSuccess; }
+    IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+
+private:
+    static void entry(void *self, wait_result_t) { ((AnathemaSDSlot *)self)->loop(); }
+    void loop();
+    void look();
+    void goOnline();
+    void goOffline(const char *why);
+    void afterSleep();
+    void serve(SDRequest *r);
+
+    sd_os os;
+    SDHCHost host;
+    SDCard card;
+    IOMemoryMap *map;
+    IOBufferMemoryDescriptor *memory;
+    int number;
+    uint64_t blocks;
+    SDRequest *first, *last;                            // under os.lock, like the next two lines
+    bool wantPause, paused, wantEnd, ended, running, registered;
+    bool ejectWanted;
+    volatile bool online, readOnly, dead;
+    bool ejected, failed;                               // the thread's own
+};
+OSDefineMetaClassAndStructors(AnathemaSDSlot, IOBlockStorageDevice)
+
+bool AnathemaSDSlot::setUp(IOPCIDevice *pci, IOMemoryMap *m, uint32_t flags, int n) {
+    if (!IOBlockStorageDevice::init(NULL)) return false;
+    map = m; map->retain();
+    number = n;
+    os.pci = pci;
+    os.regs = (volatile uint8_t *)map->getVirtualAddress();
+    os.lock = IOLockAlloc();
+    memory = anaDmaBelow(ANA_DMA_4G, SDCARD_CHUNK + PAGE_SIZE);
+    if (!os.lock || !memory) return false;
+    uint64_t pa = memory->getPhysicalAddress();
+    uint8_t *va = (uint8_t *)memory->getBytesNoCopy();
+    if (!anaDmaIsBelow(ANA_DMA_4G, pa, SDCARD_CHUNK + PAGE_SIZE)) { LOG("slot %d: no memory below 4 GB, copying by hand", n); flags |= SDHC_F_NODMA; }
+    host.init(&os, flags, va, pa, (uint32_t *)(va + SDCARD_CHUNK), pa + SDCARD_CHUNK);
+    card.init(&host);
+    if (host.attach() || host.start()) return false;
+    LOG("slot %d: version %u, capabilities 0x%08x, base clock %u MHz, %s", n, host.version() + 1, host.caps(), host.baseKHz() / 1000,
+        host.usesDMA() ? "ADMA2" : "no DMA");
+
+    OSDictionary *d = OSDictionary::withCapacity(2);
+    const OSSymbol *sd = OSSymbol::withCString(kIOPropertyPhysicalInterconnectTypeSecureDigital), *in = OSSymbol::withCString(kIOPropertyInternalKey);
+    if (d && sd && in) {
+        d->setObject(kIOPropertyPhysicalInterconnectTypeKey, sd);
+        d->setObject(kIOPropertyPhysicalInterconnectLocationKey, in);
+        setProperty(kIOPropertyProtocolCharacteristicsKey, d);
+    }
+    OSSafeReleaseNULL(d); OSSafeReleaseNULL(sd); OSSafeReleaseNULL(in);
+    if ((d = OSDictionary::withCapacity(3))) {
+        OSString *s;
+        if ((s = OSString::withCString(getVendorString()))) { d->setObject(kIOPropertyVendorNameKey, s); s->release(); }
+        if ((s = OSString::withCString(getProductString()))) { d->setObject(kIOPropertyProductNameKey, s); s->release(); }
+        if ((s = OSString::withCString(getRevisionString()))) { d->setObject(kIOPropertyProductRevisionLevelKey, s); s->release(); }
+        setProperty(kIOPropertyDeviceCharacteristicsKey, d);
+        d->release();
+    }
+    setProperty("IOMaximumBlockCountRead", 2048, 64);
+    setProperty("IOMaximumBlockCountWrite", 2048, 64);
+    return true;
+}
+
+bool AnathemaSDSlot::run() {
+    thread_t t;
+    retain();                                           // the thread's
+    if (kernel_thread_start(entry, this, &t) != KERN_SUCCESS) { release(); return false; }
+    thread_deallocate(t);
+    running = true;
+    return true;
+}
+
+bool AnathemaSDSlot::interrupted() {
+    uint32_t s = sdRead(&os, 0x30, 4);
+    if (s == 0xffffffff || !(s & sdRead(&os, 0x38, 4))) return false;
+    sdWrite(&os, 0x38, 4, 0);                           // the thread asks for the next one itself
+    return true;
+}
+
+void AnathemaSDSlot::wake() {
+    IOLockLock(os.lock);
+    os.woken = true;
+    IOLockWakeup(os.lock, &os.woken, true);
+    IOLockUnlock(os.lock);
+}
+
+void AnathemaSDSlot::pause() {
+    IOLockLock(os.lock);
+    if (running && !wantEnd) {
+        wantPause = true;
+        os.woken = true;
+        IOLockWakeup(os.lock, &os.woken, true);
+        while (!paused && !ended) IOLockSleep(os.lock, &paused, THREAD_UNINT);
+    }
+    IOLockUnlock(os.lock);
+}
+
+void AnathemaSDSlot::resume() {
+    IOLockLock(os.lock);
+    wantPause = false;
+    IOLockWakeup(os.lock, &wantPause, false);
+    IOLockUnlock(os.lock);
+}
+
+void AnathemaSDSlot::end() {
+    if (!os.lock) return;
+    dead = true;
+    IOLockLock(os.lock);
+    wantEnd = true;
+    wantPause = false;
+    os.woken = true;
+    IOLockWakeup(os.lock, &os.woken, true);
+    IOLockWakeup(os.lock, &wantPause, false);
+    while (running && !ended) IOLockSleep(os.lock, &paused, THREAD_UNINT);
+    IOLockUnlock(os.lock);
+}
+
+void AnathemaSDSlot::free() {
+    OSSafeReleaseNULL(memory);
+    OSSafeReleaseNULL(map);
+    if (os.lock) { IOLockFree(os.lock); os.lock = NULL; }
+    IOBlockStorageDevice::free();
+}
+
+void AnathemaSDSlot::loop() {
+    IOLockLock(os.lock);
+    while (!wantEnd) {
+        if (wantPause) {
+            IOLockUnlock(os.lock);
+            host.quiet();
+            IOLockLock(os.lock);
+            paused = true;
+            IOLockWakeup(os.lock, &paused, false);
+            while (wantPause) IOLockSleep(os.lock, &wantPause, THREAD_UNINT);
+            paused = false;
+            if (wantEnd) break;
+            IOLockUnlock(os.lock);
+            afterSleep();
+            IOLockLock(os.lock);
+            continue;
+        }
+        SDRequest *r = first;
+        if (r) { first = r->next; if (!first) last = NULL; }
+        bool eject = !r && ejectWanted;
+        if (eject) ejectWanted = false;
+        IOLockUnlock(os.lock);
+        if (r) serve(r);
+        else if (eject) {
+            online = false; ejected = true;
+            card.forget();
+            host.power(false);
+        } else {
+            look();
+            // First the card, then the disk: a card that is in at the start is there from the beginning.
+            if (!registered) { registered = true; registerService(); }
+            host.idleWait(500);                         // cards are also found when the interrupt isn't
+        }
+        IOLockLock(os.lock);
+    }
+    IOLockUnlock(os.lock);
+    host.quiet();
+    online = false;
+    for (;;) {
+        IOLockLock(os.lock);
+        SDRequest *r = first;
+        if (r) first = r->next; else { last = NULL; ended = true; IOLockWakeup(os.lock, &paused, false); }
+        IOLockUnlock(os.lock);
+        if (!r) break;
+        serve(r);                                       // answers "no medium"
+    }
+    release();
+    (void)thread_terminate(current_thread());
+}
+
+void AnathemaSDSlot::goOnline() {
+    blocks = card.blocks();
+    readOnly = card.readOnly();
+    online = true;
+    LOG("slot %d: %s, %llu MB, %u bit at %u MHz%s", number, card.name(), blocks >> 11, card.wide() ? 4 : 1, card.khz() / 1000, readOnly ? ", read only" : "");
+    setProperty("Card", card.name());
+    setProperty("Card Clock (kHz)", card.khz(), 32);
+    if (registered) messageClients(kIOMessageMediaStateHasChanged, (void *)(uintptr_t)kIOMediaStateOnline);
+}
+
+void AnathemaSDSlot::goOffline(const char *why) {
+    if (online) {
+        online = false;
+        LOG("slot %d: %s", number, why);
+        messageClients(kIOMessageMediaStateHasChanged, (void *)(uintptr_t)kIOMediaStateOffline);
+    }
+    card.forget();
+    removeProperty("Card");
+    removeProperty("Card Clock (kHz)");
+}
+
+void AnathemaSDSlot::look() {
+    bool changed = host.cardChanged(), here = host.present();
+    if (changed || !here) {
+        if (online) goOffline("card removed");
+        if (failed || ejected || !here) host.power(false);
+        ejected = failed = false;
+    }
+    if (!here || online || ejected || failed) return;
+    int e = SD_OK;
+    for (int i = 0; i < 2; i++) {
+        e = card.identify();
+        if (!e) { goOnline(); return; }
+        if (e == SD_ENXIO) return;                      // out again already: look() is back in half a second
+    }
+    failed = true;
+    host.power(false);
+    LOG("slot %d: this card can't be used (%d)", number, e);
+}
+
+void AnathemaSDSlot::afterSleep() {
+    if (host.start()) { goOffline("the controller doesn't answer after sleep"); return; }
+    if (!online) return;
+    // The same card goes on where it was, also under a mounted volume. Any other one is a new medium.
+    uint32_t cid[4];
+    uint64_t was = blocks;
+    bool ro = readOnly;
+    memcpy(cid, card.cid(), sizeof(cid));
+    for (int i = 0; i < 20 && !host.present(); i++) IOSleep(50);
+    for (int i = 0; i < 2; i++)
+        if (host.present() && !card.identify() && card.sameCard(cid) && card.blocks() == was && card.readOnly() == ro) return;
+    goOffline("not the same card after sleep");
+}
+
+void AnathemaSDSlot::serve(SDRequest *r) {
+    uint64_t done = 0, bytes = r->count * SDCARD_BLOCK;
+    bool write = r->buffer->getDirection() == kIODirectionOut;
+    IOReturn ret = online ? r->buffer->prepare() : kIOReturnNoMedia;
+    if (ret == kIOReturnSuccess) {
+        while (done < bytes && ret == kIOReturnSuccess) {
+            uint32_t n = (uint32_t)(bytes - done < SDCARD_CHUNK ? bytes - done : SDCARD_CHUNK);
+            if (write && r->buffer->readBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
+            int e = card.transfer(write, r->block + done / SDCARD_BLOCK, n / SDCARD_BLOCK);
+            if (!e && !write && r->buffer->writeBytes(done, host.buffer(), n) != n) { ret = kIOReturnVMError; break; }
+            switch (e) {
+            case SD_OK:     done += n; break;
+            case SD_ENXIO:  ret = kIOReturnNoMedia; break;
+            case SD_EROFS:  ret = kIOReturnNotWritable; break;
+            case SD_EINVAL: ret = kIOReturnBadArgument; break;
+            default:        ret = kIOReturnIOError; LOG("slot %d: %s of %u blocks at %llu failed (%d)", number, write ? "write" : "read", n / SDCARD_BLOCK, r->block + done / SDCARD_BLOCK, e);
+            }
+        }
+        r->buffer->complete();
+    }
+    IOStorage::complete(&r->completion, ret, done);
+    IOFree(r, sizeof(*r));
+}
+
+IOReturn AnathemaSDSlot::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *, IOStorageCompletion *completion) {
+    if (dead) return kIOReturnNotAttached;
+    if (!online) return kIOReturnNoMedia;
+    if (!buffer || !nblks || block >= blocks || nblks > blocks - block || buffer->getLength() < nblks * SDCARD_BLOCK) return kIOReturnBadArgument;
+    if (readOnly && buffer->getDirection() == kIODirectionOut) return kIOReturnNotWritable;
+    SDRequest *r = (SDRequest *)IOMalloc(sizeof(*r));
+    if (!r) return kIOReturnNoMemory;
+    r->next = NULL; r->buffer = buffer; r->block = block; r->count = nblks; r->completion = *completion;
+    IOLockLock(os.lock);
+    if (wantEnd) { IOLockUnlock(os.lock); IOFree(r, sizeof(*r)); return kIOReturnNotAttached; }
+    if (last) last->next = r; else first = r;
+    last = r;
+    os.woken = true;
+    IOLockWakeup(os.lock, &os.woken, true);
+    IOLockUnlock(os.lock);
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaSDSlot::doEjectMedia() {
+    IOLockLock(os.lock);
+    ejectWanted = true;
+    os.woken = true;
+    IOLockWakeup(os.lock, &os.woken, true);
+    IOLockUnlock(os.lock);
+    return kIOReturnSuccess;
+}
+
+#define MAX_SLOTS 6
+
+class AnathemaSD : public IOService {
+    OSDeclareDefaultStructors(AnathemaSD)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+    void free() override;
+    IOReturn setPowerState(unsigned long state, IOService *) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
+
+private:
+    bool setupInterrupt();
+    bool filter(IOFilterInterruptEventSource *);
+    void interrupt(IOInterruptEventSource *, int);
+    void tearDown();
+    void pauseAll();
+    void resumeAll();
+
+    IOPCIDevice *pci;
+    IOWorkLoop *workLoop;
+    IOFilterInterruptEventSource *irq;
+    AnathemaSDSlot *slot[MAX_SLOTS];
+    int slots;
+    uint32_t flags;
+    bool pm, asleep, down;
+};
+OSDefineMetaClassAndStructors(AnathemaSD, IOService)
+
+IOService *AnathemaSD::probe(IOService *provider, SInt32 *score) {
+    IOPCIDevice *p = OSDynamicCast(IOPCIDevice, provider);
+    // Realtek's readers with this class speak another language than the standard's.
+    if (!p || p->configRead16(kIOPCIConfigVendorID) == 0x10ec) return NULL;
+    return IOService::probe(provider, score);
+}
+
+bool AnathemaSD::start(IOService *provider) {
+    if (anxOff("AnathemaSD") || !IOService::start(provider)) return false;
+    pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || !pci->open(this)) { pci = NULL; IOService::stop(provider); return false; }
+    pci->retain();
+    uint32_t id = pci->configRead32(kIOPCIConfigVendorID);
+    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    pci->setMemoryEnable(true);
+    anaPCIQuiet(pci);
+
+    if (id == 0x05501524) flags |= SDHC_F_NOPWR0;                       // ENE
+    if (id == 0xe8221180 || id == 0xe8231180) flags |= SDHC_F_RICOH;
+    if (id == 0x975517a0) flags |= SDHC_F_GL9755;
+    if ((pci->configRead32(kIOPCIConfigRevisionID) >> 8 & 0xff) != 1) flags |= SDHC_F_NODMA;
+    sd_os cfg = {};
+    cfg.pci = pci;
+    SDHCHost::pciQuirks(&cfg, flags);
+
+    uint8_t info = pci->configRead8(0x40);                              // slot information register: how many, first BAR
+    int want = (info >> 4 & 7) + 1, bar = info & 7;
+    LOG("%04x:%04x revision %02x, %d slot%s", id & 0xffff, id >> 16, pci->configRead8(kIOPCIConfigRevisionID), want, want > 1 ? "s" : "");
+    for (; want > 0 && bar < 6; want--, bar++) {
+        uint32_t reg = kIOPCIConfigBaseAddress0 + 4 * bar, v = pci->configRead32(reg);
+        if (!v || (v & 1)) break;
+        IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(reg);
+        if (map && map->getLength() >= 0x100) {
+            AnathemaSDSlot *s = OSTypeAlloc(AnathemaSDSlot);
+            if (s && s->setUp(pci, map, flags, slots)) slot[slots++] = s;
+            else { LOG("BAR %d: no card slot for us", bar); OSSafeReleaseNULL(s); }
+        }
+        OSSafeReleaseNULL(map);
+        if ((v & 6) == 4) bar++;                                        // 64-bit BARs take two
+    }
+    if (!slots) { tearDown(); IOService::stop(provider); return false; }
+
+    // Every slot has been reset and has our memory: now the interrupt, which switches bus mastering on by itself.
+    if (!setupInterrupt()) LOG("no interrupt, looking by the clock");
+    anaPCIMaster(pci, true);
+    for (int i = 0; i < slots; i++) if (!slot[i]->attach(this) || !slot[i]->run()) LOG("slot %d doesn't start", i);
+
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, states, 2);
+    pm = true;
+    registerService();
+    return true;
+}
+
+bool AnathemaSD::setupInterrupt() {
+    int type = 0, index = 0;
+    const char *kind = "line";
+    if (pci->configureInterrupts(kIOInterruptTypePCIMessaged, 1, 1) == kIOReturnSuccess)
+        for (int i = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
+            if (type & kIOInterruptTypePCIMessaged) { index = i; kind = "message"; break; }
+    workLoop = IOWorkLoop::workLoop();
+    if (!workLoop) return false;
+    irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaSD::interrupt),
+        OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaSD::filter), pci, index);
+    if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { OSSafeReleaseNULL(irq); return false; }
+    irq->enable();
+    setProperty("Interrupt", kind);
+    return true;
+}
+
+bool AnathemaSD::filter(IOFilterInterruptEventSource *) {
+    bool ours = false;
+    for (int i = 0; i < slots; i++) if (slot[i]->interrupted()) ours = true;
+    return ours;
+}
+
+void AnathemaSD::interrupt(IOInterruptEventSource *, int) { for (int i = 0; i < slots; i++) slot[i]->wake(); }
+
+void AnathemaSD::pauseAll() {
+    if (asleep) return;
+    asleep = true;
+    for (int i = 0; i < slots; i++) slot[i]->pause();
+    if (irq) irq->disable();
+    anaPCIQuiet(pci);
+}
+
+void AnathemaSD::resumeAll() {
+    if (!asleep || down) return;
+    asleep = false;
+    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    pci->setMemoryEnable(true);
+    sd_os cfg = {};
+    cfg.pci = pci;
+    SDHCHost::pciQuirks(&cfg, flags);
+    if (irq) irq->enable();
+    anaPCIMaster(pci, true);
+    for (int i = 0; i < slots; i++) slot[i]->resume();
+}
+
+IOReturn AnathemaSD::setPowerState(unsigned long state, IOService *) {
+    if (!pci || down) return IOPMAckImplied;
+    if (state) resumeAll(); else pauseAll();
+    return IOPMAckImplied;
+}
+
+void AnathemaSD::systemWillShutdown(IOOptionBits specifier) {
+    if (pci && !down && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) {
+        pauseAll();
+        down = true;
+        LOG("quiet for shutdown");
+    }
+    IOService::systemWillShutdown(specifier);
+}
+
+// Threads, then the chip, then its memory; the device is still open. Also after a start that failed half way.
+void AnathemaSD::tearDown() {
+    down = true;
+    for (int i = 0; i < slots; i++) slot[i]->end();
+    if (irq) { irq->disable(); if (workLoop) workLoop->removeEventSource(irq); }
+    if (pci) {
+        anaPCIQuiet(pci);
+        if (pci->isOpen(this)) pci->close(this);
+    }
+}
+
+bool AnathemaSD::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+    if (provider == pci) tearDown();                    // IOKit calls stop() only once nobody holds the device open any more
+    return IOService::didTerminate(provider, options, defer);
+}
+
+void AnathemaSD::stop(IOService *provider) {
+    if (pm) { pm = false; PMstop(); }
+    tearDown();
+    IOService::stop(provider);
+}
+
+void AnathemaSD::free() {
+    for (int i = 0; i < slots; i++) OSSafeReleaseNULL(slot[i]);
+    OSSafeReleaseNULL(irq);
+    OSSafeReleaseNULL(workLoop);
+    OSSafeReleaseNULL(pci);
+    IOService::free();
+}
