@@ -2,8 +2,8 @@
 # host tests of the Realtek driver, for the RTL8852CE and the RTL8852AE. RTW89_FW=directory with linux-firmware's
 # rtw89/rtw8852c_fw-2.bin and rtw8852a_fw-1.bin (unpacked): without a chip's file only our helpers are tested. O=directory for the
 # objects (kept, so that a second run is quick)
-set -e
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
+. test/red.sh; trap 'red_end test/rtw89/run.sh; exit $?' EXIT
 R=src/rtw89; O=${O:-$(mktemp -d)}; mkdir -p "$O"
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -fno-omit-frame-pointer -I$R/include
  -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-address-of-packed-member
