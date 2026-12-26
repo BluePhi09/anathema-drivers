@@ -329,6 +329,11 @@ static void again() {
     pic->handleInterrupt(nullptr, nullptr, kAnIOAPICBase + client[0].data.n);
 #endif
 }
+// what the driver has learned of its pins, if it keeps that
+template <class P> auto forget(P *p, int) -> decltype(p->sc_known[0], void()) { p->sc_eoi = 0; for (auto &k : p->sc_known) k = false; for (auto &c : p->sc_pin_cfg) c = 0; }
+template <class P> void forget(P *, long) {}
+template <class P> auto keep(P *p, int) -> decltype(p->amdgpio_save(), void()) { p->amdgpio_save(); }
+template <class P> void keep(P *, long) {}
 static void level(int i, bool yes) {
 #ifdef AMD
     pic->sc_flags[client[i].data.n] = yes ? LR_GPIO_LEVEL : LR_GPIO_EDGE;
@@ -347,6 +352,7 @@ static void fresh() {
         pic->vectors = (IOInterruptVector *)calloc(kAnIOAPICMaxGSI, sizeof(IOInterruptVector));
     }
     pic->sc_lock->held = false;
+    forget(pic, 0);
     memset((void *)pic->vectors, 0, kAnIOAPICMaxGSI * sizeof(IOInterruptVector));
     for (int i = 0; i < kAnIOAPICMaxGSI; i++) hw.entry[i] = 0;
 #else
@@ -411,7 +417,7 @@ static void come1() { reg(client[1]); enable(client[1]); }
 static void leave1() { pic->unregisterInterrupt(&client[1], 0); }
 #ifdef AMD
 // its setPowerState: the other CPUs still run at the first half and run again at the second
-static void save() { pic->amdgpio_save(); }
+static void save() { keep(pic, 0); }
 static void wake() { for (int i = 0; i < kAnIOAPICMaxGSI; i++) hw.entry[i] = 0; pic->amdgpio_restore(); }
 static void nap() { save(); wake(); }
 static void saveEnableWake0() { save(); enable0(); wake(); }

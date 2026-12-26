@@ -33,6 +33,11 @@
 #define AMDGPIO_CONF_TXSTATE		0x00400000
 #define AMDGPIO_CONF_TXSTATE_EN		0x00800000
 #define AMDGPIO_CONF_INT_STS		0x10000000
+/* cleared by writing a one; the name is AMD's (Processor Programming Reference) */
+#define AMDGPIO_CONF_WAKE_STS		0x20000000
+/* what the pin tells, the rest is how it is set up */
+#define AMDGPIO_CONF_STATUS		(AMDGPIO_CONF_RXSTATE | \
+    AMDGPIO_CONF_INT_STS | AMDGPIO_CONF_WAKE_STS)
 #define AMDGPIO_IRQ_MASTER_EOI		0x20000000
 #define AMDGPIO_IRQ_BITS		46
 #define AMDGPIO_IRQ_PINS		4
@@ -91,18 +96,66 @@ amdgpio_intr_conf(uint32_t reg, uint32_t flags)
 }
 
 /*
+ * A read can give a wrong value, also several times in a row. A setting is
+ * taken for true, and may be written back, only after this many equal reads.
+ */
+#ifndef AMDGPIO_SAME
+#define AMDGPIO_SAME	24
+#endif
+#define AMDGPIO_READS	256		/* and this many at most */
+
+/*
+ * The bits of a register outside `ignore`, once they hold still. Returns 0 if
+ * they don't, or if nothing but ones comes: the chip does not answer.
+ */
+static inline int
+amdgpio_settled(const struct amdgpio_regs *r, uint32_t off, uint32_t ignore,
+    uint32_t *settings)
+{
+	uint32_t last = amdgpio_read(r, off), v;
+	int i, same = 1;
+
+	for (i = 1; i < AMDGPIO_READS && same < AMDGPIO_SAME; i++) {
+		v = amdgpio_read(r, off);
+		if (((v ^ last) & ~ignore) == 0 &&
+		    (v == 0xffffffff) == (last == 0xffffffff))
+			same++;
+		else
+			same = 1;
+		last = v;
+	}
+	if (same < AMDGPIO_SAME || last == 0xffffffff)
+		return 0;
+	*settings = last & ~ignore;
+	return 1;
+}
+
+/*
+ * Is v really what the register holds? Ends at the first read that says no,
+ * so it may be asked at interrupt level.
+ */
+static inline int
+amdgpio_holds(const struct amdgpio_regs *r, uint32_t off, uint32_t v)
+{
+	int i;
+
+	for (i = 1; i < AMDGPIO_SAME; i++)
+		if ((amdgpio_read(r, off) ^ v) & ~AMDGPIO_CONF_RXSTATE)
+			return 0;
+	return 1;
+}
+
+/*
  * Signal end of interrupt. The controller sends no other interrupt, of any
  * pin, before it has seen one; one too many only makes it look at its pins
- * again.
+ * again. eoi is the master register's settings with AMDGPIO_IRQ_MASTER_EOI,
+ * 0 as long as they are not known: no pin of ours is open then.
  */
 static inline void
-amdgpio_eoi(const struct amdgpio_regs *r)
+amdgpio_eoi(const struct amdgpio_regs *r, uint32_t eoi)
 {
-	uint32_t reg = amdgpio_read(r, AMDGPIO_IRQ_MASTER);
-
-	if (reg != 0xffffffff)		/* no answer */
-		amdgpio_write(r, AMDGPIO_IRQ_MASTER,
-		    reg | AMDGPIO_IRQ_MASTER_EOI);
+	if (eoi)
+		amdgpio_write(r, AMDGPIO_IRQ_MASTER, eoi);
 }
 
 /*
@@ -111,7 +164,7 @@ amdgpio_eoi(const struct amdgpio_regs *r)
  * signalled. Returns whether pin_intr took any.
  */
 static inline int
-amdgpio_intr(const struct amdgpio_regs *r, int npins,
+amdgpio_intr(const struct amdgpio_regs *r, uint32_t eoi, int npins,
     int (*pin_intr)(void *, int), void *arg)
 {
 	uint64_t status;
@@ -134,7 +187,7 @@ amdgpio_intr(const struct amdgpio_regs *r, int npins,
 		}
 	}
 
-	amdgpio_eoi(r);
+	amdgpio_eoi(r, eoi);
 
 	return rc;
 }

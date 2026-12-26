@@ -26,13 +26,13 @@ int main() {
     f.reg[AMDGPIO_IRQ_STS / 4] = 1u << 2 | 1u << 15;
     f.reg[AMDGPIO_IRQ_STS / 4 + 1] = 1u << (45 - 32);
     f.reg[AMDGPIO_IRQ_MASTER / 4] = 0x8000;
-    assert(amdgpio_intr(&regs, 184, took, &f) == 1);
+    assert(amdgpio_intr(&regs, 0x8000 | AMDGPIO_IRQ_MASTER_EOI, 184, took, &f) == 1);
     std::vector<int> want = {8, 9, 10, 11, 60, 61, 62, 180, 181, 182, 183};
     assert(f.seen == want);
     assert(f.reg[AMDGPIO_IRQ_MASTER / 4] == (0x8000 | AMDGPIO_IRQ_MASTER_EOI));   // the end of interrupt, always
     f.seen.clear();
     f.reg[AMDGPIO_IRQ_STS / 4] = 0; f.reg[AMDGPIO_IRQ_STS / 4 + 1] = 0; f.reg[AMDGPIO_IRQ_MASTER / 4] = 0;
-    assert(amdgpio_intr(&regs, 184, took, &f) == 0 && f.seen.empty());
-    assert(f.reg[AMDGPIO_IRQ_MASTER / 4] == AMDGPIO_IRQ_MASTER_EOI);
+    assert(amdgpio_intr(&regs, 0x8000 | AMDGPIO_IRQ_MASTER_EOI, 184, took, &f) == 0 && f.seen.empty());
+    assert(f.reg[AMDGPIO_IRQ_MASTER / 4] == (0x8000 | AMDGPIO_IRQ_MASTER_EOI));   // what the driver keeps, not what was read
     puts("amdgpio: ok");
 }
