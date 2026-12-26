@@ -724,8 +724,14 @@ void AnathemaIGC::tick(IOTimerEventSource *src) {
     anaFine(&card);
     hw.mac.get_link_status = true;
     updateLinkStatus();
-    txeof();
-    rxeof();
+    /* As if its interrupt had come: a message that got lost leaves its cause latched and its vector masked, and then the
+     * card never sends another. */
+    if (intrMode == kIntrMSI) {
+        uint32_t icr = IGC_READ_REG(&hw, IGC_ICR);
+        if (icr != 0xFFFFFFFF) __sync_fetch_and_or(&pendingIcr, icr);
+    }
+    if (intrMode == kIntrLegacy) { txeof(); rxeof(); }
+    else interrupt(irq, 0);
     if (anaHole(&hole, rxNext, passedBy())) {
         LOG("receive reports got lost at buffer %u: chip reset", rxNext);
         if (stats) stats->inputErrors++;

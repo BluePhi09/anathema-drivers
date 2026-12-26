@@ -208,7 +208,7 @@ struct IOPCIDevice : IOService {
 	IOMemoryMap *mapDeviceMemoryWithRegister(int reg, IOOptionBits = 0); IODeviceMemory *getDeviceMemoryWithRegister(int reg);
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }
 	IOReturn getInterruptType(int i, int *type) { if (i > 1) return kIOReturnNoResources; *type = i ? kIOInterruptTypePCIMessaged : 0; if (i && !findPCICapability(5)) return kIOReturnNoResources; return 0; }
-	IOReturn configureInterrupts(int, int, int, int = 0) { return 0; }
+	IOReturn configureInterrupts(int type, int, int, int = 0) { return type == kIOInterruptTypePCIMessagedX ? kIOReturnUnsupported : 0; }
 	UInt8 getBusNumber() { return 0; } UInt8 getDeviceNumber() { return 4; } UInt8 getFunctionNumber() { return 0; }
 };
 

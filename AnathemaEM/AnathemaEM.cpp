@@ -1226,8 +1226,15 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     if (((E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_LU) != 0) != linkActive) sc.hw.get_link_status = 1;
     em_check_for_link(&sc.hw);
     updateLinkStatus();
-    txeof();
-    rxeof();
+    /* As if its interrupt had come: a message that got lost leaves its cause latched and its vector masked, and then the
+     * card never sends another. */
+    if (intrMode == kIntrMSI) {
+        uint32_t icr = E1000_READ_REG(&sc.hw, ICR);
+        if (icr != 0xFFFFFFFF) __sync_fetch_and_or(&pendingIcr, icr);
+    }
+    if (intrMode == kIntrLegacy) { txeof(); rxeof(); }
+    else interrupt(irq, 0);
+    readCounters();
     if (anaHole(&hole, rxNext, passedBy())) {
         LOG("receive reports got lost at buffer %u: chip reset", rxNext);
         if (stats) stats->inputErrors++;

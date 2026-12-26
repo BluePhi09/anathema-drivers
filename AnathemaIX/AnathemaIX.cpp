@@ -956,8 +956,11 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
     }
     anaFine(&card);
     updateLinkStatus();
-    txeof();
-    rxeof();
+    /* As if its interrupt had come: a message that got lost leaves its cause latched and its vector masked, and then the
+     * card never sends another. */
+    if (intrMode == kIntrMSI) queueFilter(irq);
+    if (intrMode == kIntrMSIX2) linkInterrupt(linkIrq, 0);
+    queueInterrupt(irq, 0);
     if (anaHole(&hole, rxNext, passedBy())) {
         LOG("receive reports got lost at buffer %u: chip reset", rxNext);
         if (stats) stats->inputErrors++;
