@@ -98,7 +98,7 @@ enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturn
 enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
 	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
-enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigSubSystemID = 0x2e };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress2 = 0x18, kIOPCIConfigSubSystemID = 0x2e };
 enum { kIODirectionIn = 1, kIOMemoryMapperNone = 0x800, kIOMapReadOnly = 0x1000, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10 };
 
 struct OSObject {
@@ -119,7 +119,8 @@ struct OSObject {
 struct IOService : OSObject {};
 struct IONotifier : OSObject { void remove() { release(); } };
 typedef IOReturn (*IOServiceInterestHandler)(void *, void *, UInt32, IOService *, void *, vm_size_t);
-static inline IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHandler, void *, void * = nullptr) { return new IONotifier; }
+inline IOServiceInterestHandler kitSleepWake = nullptr; inline void *kitSleepWakeOf = nullptr;
+static inline IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHandler h, void *of, void * = nullptr) { kitSleepWake = h; kitSleepWakeOf = of; return new IONotifier; }
 struct sleepWakeNote { unsigned long returnValue; };
 
 inline void *kernel_task = nullptr;
@@ -168,6 +169,8 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
 	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
+inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
+inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
 	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
@@ -175,10 +178,14 @@ struct IOPCIDevice : IOService {
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
 	void configWrite16(int o, UInt16 v) { cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
-	bool setBusMasterEnable(bool) { return true; } bool setMemoryEnable(bool) { return true; }
+	UInt32 extendedConfigRead8(int o) { return cfg[o & 255]; } UInt32 extendedConfigRead16(int o) { return configRead16(o & 254); } UInt32 extendedConfigRead32(int o) { return configRead32(o & 252); }
+	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
+	bool master() { return cfg[kIOPCIConfigCommand] & 4; }
+	bool setBusMasterEnable(bool on) { bool was = master(); cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
+	bool setMemoryEnable(bool) { return true; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
 	IOReturn configureInterrupts(int, int, int) { return 0; }
-	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessagedX; return 0; }
+	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX; return 0; }
 };
 struct IOEventSource : OSObject { bool on = true; void enable() { on = true; } void disable() { on = false; } };
 struct IOTimerEventSource : IOEventSource {
@@ -188,8 +195,11 @@ struct IOTimerEventSource : IOEventSource {
 	void cancelTimeout() { due = 0; }
 };
 struct IOInterruptEventSource : IOEventSource {
-	typedef void (*Action)(OSObject *, IOInterruptEventSource *, int); OSObject *owner = nullptr; Action act = nullptr;
-	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *, int) { auto *t = new IOInterruptEventSource; t->owner = o; t->act = a; return t; }
+	typedef void (*Action)(OSObject *, IOInterruptEventSource *, int); OSObject *owner = nullptr; Action act = nullptr; void interruptOccurred(void *, void *, int) {}
+	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *p = nullptr, int = 0)
+	{
+		if (auto *pci = dynamic_cast<IOPCIDevice *>(p)) { if (kitOnMsi) kitOnMsi(); pci->cfg[kIOPCIConfigCommand] |= 4; }      /* as macOS 27.3 */
+	        auto *t = new IOInterruptEventSource; t->owner = o; t->act = a; return t; }
 };
 struct IOWorkLoop : OSObject {
 	int gate = 0;

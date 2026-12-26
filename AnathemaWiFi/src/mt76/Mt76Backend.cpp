@@ -30,6 +30,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+/* RootDomain.h uses these three, and 27's public headers define them nowhere */
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+typedef uint64_t IOPMDriverAssertionID;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -43,6 +49,7 @@
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/pci_quiet.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
@@ -127,6 +134,7 @@ enum : uint32_t {
 	EV_FW_ERROR = 1u << 8,
 	EV_COUNTRY = 1u << 9,      /* setCountry(): program the new limits */
 	EV_SLOT = 1u << 10,        /* the access point changed the slot time */
+	EV_WOKE = 1u << 11,        /* the machine slept, and the card was in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -257,6 +265,10 @@ public:
 	bool scanning = false;
 	uint8_t scanSeq = 0;
 	volatile bool radioOff = false;         /* the machine's radio switch */
+	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
+	bool slept = false;                     /* ... and the front end wants it back afterwards */
+	IONotifier *sleepWake = nullptr;
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
 	uint64_t radioPollAt = 0;
 	volatile bool scanAborted = false;
@@ -557,7 +569,7 @@ bool Mt76Backend::attach()
 	remapLock = IOSimpleLockAlloc();
 	if (!mcuLock || !evLock || !txLock || !pnLock || !remapLock)
 		return false;
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x100000) {
@@ -580,6 +592,13 @@ bool Mt76Backend::attach()
 	target = OSTypeAlloc(AnxMt76Target);
 	if (!target || !target->initTarget(this))
 		return false;
+	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
+	if (ownChip(false) && ownChip(true)) {
+		dmaDisable();
+		wfsysReset();
+		wr(MT_WFDMA0_HOST_INT_ENA, 0);
+		ownChip(false);
+	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxMt76Target *)o)->be->interrupt(); }, pci, irqIndex);
@@ -588,19 +607,52 @@ bool Mt76Backend::attach()
 			OSSafeReleaseNULL(irq);
 		}
 	}
+	anaPCIQuiet(pci);
 	poller = IOTimerEventSource::timerEventSource(target,
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
 	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and shutdown: the card stays on then");
 	LOG("MediaTek 14c3:%04x, BAR0 %llu KiB, interrupt %s", devId, (unsigned long long)map->getLength() / 1024,
 	    irq ? "MSI" : "none (polling)");
 	return true;
 }
 
+/* sleep, shutdown, restart: the card off before the machine goes on, as IwlBackend::onSleepWake */
+IOReturn Mt76Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	Mt76Backend *b = (Mt76Backend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->slept = b->up || b->parked;
+		b->asleep = true;
+		__sync_synchronize();
+		b->powerOff();
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
+}
+
 Mt76Backend::~Mt76Backend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
@@ -610,6 +662,7 @@ Mt76Backend::~Mt76Backend()
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	for (auto &r : rx) freeDma(r.bufs);
@@ -1438,6 +1491,7 @@ void Mt76Backend::stopDevice()
 	dmaDisable();
 	wfsysReset();
 	ownChip(false);
+	anaPCIQuiet(pci);
 	devAdded = false;
 }
 
@@ -1449,6 +1503,10 @@ int Mt76Backend::powerOn()
 		return kWiFiErrRadioOff;
 	if (!patchFile || !ramFile)
 		return kWiFiErrUnsupported;
+	if (asleep) {                           /* the front end tries again after an error: not now */
+		slept = true;
+		return kWiFiErrIO;
+	}
 	IOLockLock(evLock);
 	events = 0;
 	IOLockUnlock(evLock);
@@ -1473,6 +1531,7 @@ int Mt76Backend::powerOn()
 	if (!dmaDisable())
 		goto out;
 	resetRings();
+	anaPCIMaster(pci, true);
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	if (irq)
 		irq->enable();
@@ -1530,6 +1589,7 @@ void Mt76Backend::powerOff()
 	dmaDisable();
 	wfsysReset();
 	ownChip(false);
+	anaPCIQuiet(pci);
 	scanning = false;
 	devAdded = false;
 }
@@ -3110,18 +3170,18 @@ void Mt76Backend::ctlMain(void *arg, wait_result_t)
 void Mt76Backend::ctlLoop()
 {
 	while (!quitting) {
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT, 1000);
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
+		    EV_WOKE, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
+		if ((got & EV_WOKE) && !up && !parked)
+			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");
 				txStop(kGateShut, [] { IOSleep(1); });
 				up = false;
-				dmaOn = false;
-				wr(MT_WFDMA0_HOST_INT_ENA, 0);
-				if (irq)
-					irq->disable();
+				stopDevice();
 				staAdded = bssSet = keysSet = rocHeld = devAdded = false;
 				scanning = false;
 				if (linkState != kLinkDown)

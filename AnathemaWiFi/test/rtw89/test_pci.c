@@ -64,7 +64,7 @@ static bool card_rx(int q, u32 type, u32 dw1, u32 dw3, const void *p, u32 len)
 		irq_raise(1u << 19);
 		return false;
 	}
-	if (!(bd = host_dma((u64)R(rxr[q].base + 4) << 32 | (R(rxr[q].base) + rxhw[q] * 8), 8))) {
+	if (!host_master || !(bd = host_dma((u64)R(rxr[q].base + 4) << 32 | (R(rxr[q].base) + rxhw[q] * 8), 8))) {
 		FAULT("receive queue %d: descriptor %u isn't in memory", q, rxhw[q]);
 		return false;
 	}
@@ -213,7 +213,7 @@ static void card_tx(int ch)
 		const u8 *bd = host_dma((u64)R(txr[ch].base + 4) << 32 | (R(txr[ch].base) + txhw[ch] * 8), 8), *b;
 		u16 len = bd ? get_unaligned_le16(bd) : 0, opt = bd ? get_unaligned_le16(bd + 2) : 0;
 		u32 size, off, np, got = 0;
-		if (!bd || !(opt & 1u << 14) || !(b = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(bd + 4), len)) || len < 16) {
+		if (!host_master || !bd || !(opt & 1u << 14) || !(b = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(bd + 4), len)) || len < 16) {
 			FAULT("channel %d: descriptor %u, %u bytes, options %x", ch, txhw[ch], len, opt);
 			return;
 		}
@@ -445,13 +445,26 @@ static int probe(void)
 }
 
 
+/* the card may use the bus only while its rings are memory of ours: switched on behind them, off before they go */
+static unsigned master_on, master_off;
+static void on_master(int on)
+{
+	on ? master_on++ : master_off++;
+	for (int i = 0; i < 15 && (on || R(0x1220)); i++) {
+		u32 base = i < 13 ? txr[i].base : rxr[i - 13].base;
+		if (!host_dma((u64)R(base + 4) << 32 | R(base), 8)) {
+			bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", on ? "on" : "off too late", base);
+		}
+	}
+}
+
 /* everything the driver had is given back */
 static void gone(int line)
 {
 	rtw_os_lock();
 	bool ok = rtw_skb_outstanding() == 0;
 	rtw_skb_free_all();
-	ok &= host_dma_blocks == 0;
+	ok &= host_dma_blocks == 0 && !host_master;
 	if (!ok) printf("  left behind: %u packets, %u blocks\n", rtw_skb_outstanding(), host_dma_blocks);
 	rtw_os_unlock();
 	checks++;
@@ -816,7 +829,7 @@ int main(void)
 	host_fw_dir = getenv("RTW89_FW");
 	if (!host_fw_dir)
 		return 0;
-	make_efuse();
+	make_efuse(); host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread_main, NULL);
 	if (getenv("RTW89_TRACE")) {
@@ -846,10 +859,10 @@ int main(void)
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
 		}
-		rtw_sta_stop();
+		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
 		hold = false;
 	}
-	rtw_sta_remove(); gone(__LINE__);
+	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 	exit(bad || faults);
 }
