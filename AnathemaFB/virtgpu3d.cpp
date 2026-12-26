@@ -38,6 +38,7 @@
 
 extern "C" vm_map_t get_task_map(task_t);     // com.apple.kpi.unsupported, like vm_protect and mach_vm_region
 extern "C" unsigned long long ml_phys_read_double_64(addr64_t);
+extern "C" void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);   // com.apple.kpi.unsupported, in no public header
 extern "C" uint64_t physmap_base;             // where the kernel sees all of physical memory (osfmk/x86_64/pmap.c)
 
 using namespace vgpu;
@@ -894,8 +895,13 @@ struct Machine {
 		                                   __ATOMIC_SEQ_CST);
 	}
 	void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
-	boolean_t irqOff() { return ml_set_interrupts_enabled(FALSE); }
-	void irqOn(boolean_t was) { ml_set_interrupts_enabled(was); }
+	// Every processor comes to the action with interrupts off and leaves when all have been through it; the calling
+	// thread's does the work. Interrupts must be on and no spin lock held (mapRes holds an IOLock).
+	template <class F> void alone(const F &f)
+	{
+		struct Call { const F &f; thread_t who; } c = {f, current_thread()};
+		mp_rendezvous_no_intrs([](void *p) { Call *c = (Call *)p; if (current_thread() == c->who) c->f(); }, &c);
+	}
 	bool touch(uint64_t va) { uint8_t c; return !copyin(va, &c, 1); }
 	void pause() { IODelay(2); }
 };

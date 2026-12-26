@@ -14,8 +14,10 @@ static const uint64_t VA = 0x00007f12345fe000ull, PA = 0x0000008000200000ull, NE
 struct Fake {
 	std::map<uint64_t, uint64_t> mem;               // physical words
 	uint64_t next = 0x10000, c3 = 0x1000 | 5, c4 = 0, patv = 0x0007010600070106ull;
-	int off = 0, flushed = 0, touched = 0, paused = 0, cased = 0;
+	int off = 0, flushed = 0, touched = 0, paused = 0, cased = 0, stops = 0;
 	std::function<void()> onTouch = [] {}, onPause = [] {}, beforeCas = [] {};
+	std::function<void()> others;                   // what another processor does next, as soon as it can
+	bool holds = true;                              // alone() really stops them
 	bool readable = true;
 	uint64_t cr3() { CHECK(off); return c3; }
 	uint64_t cr4() { return c4; }
@@ -26,13 +28,14 @@ struct Fake {
 		CHECK(off);
 		cased++;
 		beforeCas();
+		if (!holds) run();
 		if (mem[a] != o) return false;
 		mem[a] = n;
 		return true;
 	}
 	void invlpg(uint64_t) { flushed++; }
-	int irqOff() { off++; return 7; }
-	void irqOn(int s) { CHECK(s == 7); off--; }
+	void run() { if (others) { auto o = others; others = nullptr; o(); } }
+	template <class F> void alone(const F &f) { CHECK(!off); off++; stops++; f(); off--; run(); }
 	bool touch(uint64_t) { CHECK(!off); touched++; onTouch(); return readable; }
 	void pause() { CHECK(!off); paused++; onPause(); }
 
@@ -80,7 +83,7 @@ int main()
 		CHECK(r.why && r.pages == 4 && f.touched == 1 && f.e(4) == 0 && (f.e(5) & PCD));
 		f.readable = true;
 		r = make(f, VA, PA, 10);
-		CHECK(r.why && r.pages == 4 && f.touched < 50);
+		CHECK(r.why && r.pages == 4 && f.touched < 200 && f.stops < 30);
 	}
 	// entries that aren't what xnu makes for this mapping: they and all behind them stay
 	for (uint64_t odd : {(PA + 3 * 4096ull) | (NEW & ~(uint64_t)W), (PA + 3 * 4096ull) | (NEW & ~(uint64_t)U), (PA + 4 * 4096ull) | NEW,
@@ -109,6 +112,33 @@ int main()
 		f.patv = 0x0007010600070106ull;
 		CHECK(make(f, VA + 8, PA, 4).why && make(f, VA, PA + 8, 4).why);
 		CHECK(!f.cased && (f.e(0) & PCD));
+	}
+	// The table freed under the walk: another processor enters a 2 MB page in its place, and the page the table was in
+	// becomes somebody else's, with a word equal to the entry. With the others stopped that word stays; without
+	// (interrupts off here only, as it was first) it is changed, which shows that this test can see it.
+	for (bool holds : {true, false}) {
+		Fake f;
+		f.map(8);
+		f.holds = holds;
+		f.readable = false;
+		uint64_t up = f.at(VA, 21), word = f.at(VA), big = 0x40000000ull | P | W | U | LARGE;
+		f.others = [&] { f.mem[up] = big; f.mem[word] = PA | NEW; f.mem[word + 8] = (PA + 4096) | NEW; };
+		Result r = make(f, VA, PA, 1024);
+		CHECK(r.why && f.mem[up] == big);
+		CHECK((f.mem[word] == (PA | NEW)) == holds);
+		CHECK((f.mem[word + 8] == ((PA + 4096) | NEW)) == holds);
+	}
+	{	// pages brought in together: not one stop of all processors per page
+		Fake f;
+		f.onTouch = [&] { uint32_t i = f.touched - 1; f.e(i) = (PA + i * 4096ull) | NEW; };
+		Result r = make(f, VA, PA, 500);
+		CHECK(!r.why && r.pages == 500 && f.touched == 500 && f.stops == 4);   // two tables, each: nothing there, then all
+	}
+	{	// the first page comes, the second can't be read: the first is still done
+		Fake f;
+		f.onTouch = [&] { if (f.touched == 1) f.e(0) = PA | NEW; else f.readable = false; };
+		Result r = make(f, VA, PA, 2);
+		CHECK(r.why && r.pages == 1 && f.e(0) == (PA | (NEW & ~(uint64_t)PCD)));
 	}
 	{	// unmapped between the look and the write: stays unmapped
 		Fake f;

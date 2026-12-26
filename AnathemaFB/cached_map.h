@@ -12,12 +12,16 @@
 // What is changed: PCD, in the 4 KB entries of the new mapping, before the client knows its address. An entry must be
 // exactly what xnu makes for this mapping (present, writable, the program's, the expected page, PCD alone); anything else
 // ends it there and stays as it is: slower, still right.
-//  - Another thread may unmap the range meanwhile (it can guess the address). The write is a compare-exchange from the
-//    entry just judged, so an entry xnu has removed is never put back; one xnu holds locked (bit 52, pmap_x86_common.c
-//    PTE_LOCK) is waited for, not touched.
-//  - The table itself belongs to the running task and goes with it, but for one case: xnu frees an emptied one when a
-//    2 MB page is entered in its place. So each stretch is walked anew from CR3 with interrupts off, and even a table
-//    given away in between only loses PCD in a word that equals the whole entry.
+//  - Tables freed under the walk: xnu frees an emptied table when a 2 MB page is entered in its place, and tells no other
+//    processor (pmap_x86_common.c, the superpage part of pmap_enter_options), so interrupts off here would not be enough:
+//    the host can hold this processor between the look and the write for as long as it likes, and by then the page may be
+//    anybody's. So the walk runs with every other processor stopped (mp_rendezvous_no_intrs). One stopped before xnu
+//    cleared the upper entry has not freed the table yet, one stopped after it leaves a walk that finds nothing there.
+//    The rendezvous gives up (panic) after four lock timeouts, 128 s with our loader's slto_us; xnu's own TLB flushes
+//    have 32 s in the same VM.
+//  - Another thread may unmap the range between two stretches (it can guess the address): each stretch walks anew from
+//    CR3. The write is a compare-exchange from the entry just judged, because the processor's page walkers set accessed
+//    and dirty whenever they like. An entry xnu holds locked (bit 52, PTE_LOCK) is waited for, not touched.
 //  - The TLB: only this processor's entry is dropped. Another processor could hold an uncached one only if it touched
 //    the address before the client was told it; that one reads and writes as every access did before this change
 //    (uncached beside the host's cached mapping: coherent, 0 stale words measured), and xnu's unmap drops it everywhere.
@@ -40,8 +44,9 @@ struct Result {
 	uint64_t entry;                  // the entry it ended at
 };
 
-// M: cr3(), cr4(), pat(), physical read(addr), cas(addr, old, new), invlpg(va), irqOff()/irqOn(state), touch(va), pause()
-// One stretch inside one table, interrupts off: at most `max` pages from va.
+// M: cr3(), cr4(), pat(), physical read(addr), cas(addr, old, new), invlpg(va), touch(va), pause(), and alone(f): runs f
+// once, here, while no other processor runs anything.
+// One stretch inside one table, only inside alone(): at most `max` pages from va.
 template <class M> Step stretch(M &m, uint64_t va, uint64_t pa, uint32_t max, uint32_t *done, uint64_t *entry)
 {
 	uint64_t t = m.cr3();
@@ -81,17 +86,22 @@ template <class M> Result make(M &m, uint64_t va, uint64_t pa, uint32_t pages)
 	for (uint32_t tries = 0; r.pages < pages;) {
 		uint32_t n = 0, left = pages - r.pages;
 		uint64_t at = va + r.pages * 4096ull;
-		auto irq = m.irqOff();
-		Step s = stretch(m, at, pa + r.pages * 4096ull, left < 64 ? left : 64, &n, &r.entry);
-		m.irqOn(irq);
+		uint32_t room = 512 - ((at >> 12) & 511);                                        // to the end of the table
+		if (left > room) left = room;
+		Step s = ODD;
+		m.alone([&] { s = stretch(m, at, pa + r.pages * 4096ull, left, &n, &r.entry); });
 		r.pages += n;
 		if (s == OK) { tries = 0; continue; }
 		if (n) tries = 0;
-		at = va + r.pages * 4096ull;
 		if (s == ODD) { r.why = "an entry is not as expected"; return r; }
 		if (++tries > 20) { r.why = s == BUSY ? "an entry stayed locked" : "a page didn't stay"; return r; }
-		if (s == BUSY) m.pause();
-		else if (!m.touch(at)) { r.why = "a page can't be read"; return r; }             // a read brings it in
+		if (s == BUSY) { m.pause(); continue; }
+		for (uint32_t i = n; i < left; i++)              // a read brings a page in; all at once, stopping everybody is dear
+			if (!m.touch(at + i * 4096ull)) {
+				if (i > n) break;                        // (the pages before it still get their turn)
+				r.why = "a page can't be read";
+				return r;
+			}
 	}
 	return r;
 }
