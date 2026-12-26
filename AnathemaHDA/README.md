@@ -23,8 +23,16 @@ Logs the codec, every jack with its DAC or ADC, plugs going in and out, and each
 
 Build into the stick: `M27_HDA=1` with `70-stick.sh` or `70-stick-portable.sh` (off by default).
 
-Not done: sleep/wake, HDMI/DisplayPort audio (needs a graphics driver to power the display codec), front panels that
-need their own jack logic, more than one codec, compressed S/PDIF.
+After a sleep the controller, the rings and the codec are set up again, with the volumes as they were.
+
+Sound over HDMI and DisplayPort (`hdmi.cpp`): each screen that takes it is an output of its own with the screen's
+name, 2 channels at 48 kHz, and comes and goes with the cable. This side needs a display driver that hands the
+screen's description (ELD) to the sound codec and turns sound on in its mode; with only the firmware's picture no
+screen is offered. Intel's Skylake codec (8086:2809) so far; graphics cards only with the boot argument
+`anahda_gpu=1`. Shown on made-up codecs only, on no real one yet: `test/screens.h` (`test/laptops.sh screens`), and in macOS 27.3 in QEMU
+with a model of Intel's display codec, where the output came and went with the cable, had the screen's name and played.
+
+Not done: front panels that need their own jack logic, a second analog codec, surround and compressed formats.
 
 `test/run.sh` runs `azalia/` on the build host against a recorded codec (`/proc/asound/card*/codec#*` of a Linux system)
 and prints which DAC, ADC and amplifier it picks for each jack: a quick look at another board's codec.
@@ -32,3 +40,7 @@ and prints which DAC, ADC and amplifier it picks for each jack: a quick look at 
 Test in QEMU with `-audiodev wav,id=a0,path=out.wav -device intel-hda -device hda-duplex,audiodev=a0`, or with Anthem's
 QEMU and its model of the Realtek ALC1220 (`-device intel-hda,id=hda,device-id=0x06c8 -device
 hda-alc1220,bus=hda.0,audiodev=a0`), which is silent unless the path is really set up.
+
+`test/laptops.sh` runs the driver itself on the codecs of 52 laptops (ALC255, 256, 257, 294; `test/laptops.txt`) and two
+desktops: speakers, headphones in and out, volume, mute, microphones, a sleep. It proves what the driver asks of the
+codec, not that a given laptop is heard; the amplifiers some laptops have beside the codec (I2C, SPI) are not in it.
