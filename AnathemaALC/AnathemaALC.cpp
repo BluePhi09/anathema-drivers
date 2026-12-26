@@ -1116,6 +1116,7 @@ private:
     int idleIntrs;
     AnaPCIBack back;
     AnaRxWatch rxWatch;
+    int dryAt;                  /* second(): where we waited while the card had no buffer left, or -1 */
     const char *intrName;
 
     bool allocDma(DmaBlock &b, size_t bytes);
@@ -1453,6 +1454,7 @@ bool AnathemaALC::alc_init_locked() {
     sc->alc_running = true;
     idleIntrs = 0;
     rxWatch = AnaRxWatch();
+    dryAt = -1;
 
     sc->alc_flags &= ~ALC_FLAG_LINK;
     /* Switch to the current media. */
@@ -1907,7 +1909,16 @@ void AnathemaALC::second() {
             [this](uint32_t i) { return !(le32toh(((volatile struct rx_rdesc *)sc->alc_rr_ring)[i].status) & RRD_VALID); })) {
         if (look == kRxServe) { sc->alc_morework = 1; interrupt(NULL, 0); }
         else fault("receiving stands still");
+        if (!sc->alc_running) return;
     }
+    /* All reports lost: our ring looks idle for ever, but the card has taken every buffer it was given and waits for more.
+     * Only "every": a chip may count buffers it has merely fetched ahead. */
+    int at = CSR_READ_2(sc, ALC_MBOX_RD01_CONS_IDX) == sc->alc_rx_cons ? sc->alc_rr_cons : -1;
+    __sync_synchronize();
+    if (at >= 0 && (le32toh(((volatile struct rx_rdesc *)sc->alc_rr_ring)[at].status) & RRD_VALID) != 0) at = -1;
+    bool dry = at >= 0 && at == dryAt;
+    dryAt = dry ? -1 : at;
+    if (dry) { fault("receive reports got lost"); return; }
     txDone();
 }
 
