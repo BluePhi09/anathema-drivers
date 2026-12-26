@@ -42,7 +42,7 @@ int main(int argc, char **argv)
 		execlp(argv[1], "qemu-system-x86_64", "-M", "pc,memory-backend=m", "-accel", "tcg", "-S", "-m", "256", "-object", o.c_str(), "-display", "none", "-nodefaults", "-qtest", "stdio", "-qtest-log", "/dev/null", "-drive", disk.c_str(), "-drive", "driver=null-co,read-zeroes=on,size=1G,latency-ns=3000000000,if=none,id=slow", "-device", "pvscsi,id=pv,addr=4", "-device", "scsi-hd,bus=pv.0,scsi-id=0,drive=d", "-device", "scsi-hd,bus=pv.0,scsi-id=2,drive=slow", (char *)0); _exit(1); }
 	close(a[0]); close(b[1]); out = fdopen(a[1], "w"); in = fdopen(b[0], "r");
 	auto cfg = [](uint32_t o, uint32_t v) { q("outl 0xcf8 0x%x", 0x80000000 | 4 << 11 | o); q("outl 0xcfc 0x%x", v); }; cfg(0x10, BAR); cfg(4, 6);
-	PvOS os{}; os.read = rd; os.write = wr; os.lock = os.unlock = [](void *) {}; os.sleepMs = [](void *, uint32_t ms) { usleep(ms * 1000); }; os.done = done; os.log = say; os.changed = [](void *, uint32_t t, bool add) { printf("   target %u %s\n", t, add ? "added" : "removed"); };
+	PvOS os{}; os.read = rd; os.write = wr; os.lock = os.unlock = [](void *) {}; os.sleepMs = [](void *, uint32_t ms) { usleep(ms * 1000); }; os.done = done; os.log = say; os.master = [](void *, bool on) { q("outl 0xcf8 0x%x", 0x80000000 | 4 << 11 | 4); q("outl 0xcfc 0x%x", on ? 6 : 2); }; os.lost = [](void *) { printf("   lost\n"); }; os.hung = [](void *, uint32_t t) { printf("   target %u hung\n", t); }; os.changed = [](void *, uint32_t t, bool add) { printf("   target %u %s\n", t, add ? "added" : "removed"); };
 	pv.init(os, mem + (1 << 20), 1 << 20, mem + (2 << 20), 2 << 20); bool up = pv.start(); pv.enableInterrupts(); printf("start %d, %u targets\n", up, pv.maxTargets()); if (!up) { kill(p, 9); unlink(shm.c_str()); return 1; }
 	run("inquiry", 0, S("\x12\0\0\0\x24\0"), 8, 36); printf("   '%.28s'\n", mem + (16 << 20) + 8); WANT(back == 1 && last.what == PV_DONE && last.scsi == 0 && last.moved == 36);
 	run("inquiry, longer buffer", 0, S("\x12\0\0\0\xff\0"), 8, 4096); run("inquiry, no disk there", 1, S("\x12\0\0\0\x24\0"), 8, 36); WANT(last.what == PV_NO_DEVICE);
@@ -60,7 +60,7 @@ int main(int argc, char **argv)
 	run("write", 0, S("\x2a\0\0\0\x08\0\0\0\x08\0"), 16, 4096); { auto n = pv.count.flushes; bool ok = pv.flush(3000); printf("own flush %d\n", ok); WANT(ok && pv.count.flushes > n); }
 	run("attention after reset", 2, S("\x28\0\0\0\0\0\0\0\x08\0"), 8, 4096);
 	{ back = 0; post(2, S("\x28\0\0\0\0\0\0\0\x08\0"), 8, 4096); double t = now(); pv.stop(); printf("stop with one under way: %.2f s, back %d what %d\n", now() - t, back, last.what); WANT(back == 1 && last.what != PV_DONE); memset(u, 0x77, 4096); usleep(3300000); int ok = 1; for (int i = 0; i < 4096; i++) ok &= u[i] == 0x77; printf("   memory left alone afterwards: %d\n", ok); WANT(ok); }
-	printf("start again %d\n", pv.start()); run("unit ready after it", 0, S("\0\0\0\0\0\0"), 4, 0); run("unit ready after it", 0, S("\0\0\0\0\0\0"), 4, 0);
+	{ bool ok = pv.bringUp(1000); printf("start again %d\n", ok); WANT(ok); } run("unit ready after it", 0, S("\0\0\0\0\0\0"), 4, 0); run("unit ready after it", 0, S("\0\0\0\0\0\0"), 4, 0); WANT(back == 1 && last.what == PV_DONE && last.scsi == 0);
 	kill(p, 9); waitpid(p, 0, 0); unlink(shm.c_str());
 	printf(wrong ? "%d WRONG\n" : "AnathemaPVSCSI: all right on QEMU's device\n", wrong);
 	return wrong != 0;

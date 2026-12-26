@@ -53,6 +53,7 @@ enum {
 	PV_SENSE_ROOM = 256,
 	PV_SLOTS_BYTES = PV_SLOTS * (PV_SG * 16 + PV_SENSE_ROOM),
 	PV_TARGETS = 256,
+	PV_HUNG = 4,
 };
 
 enum PvWhat {
@@ -97,6 +98,10 @@ struct PvOS {
 	// Without the lock. done() must release() the slot, after it has what it needs of the sense data.
 	void (*done)(void *, const PvDone &);
 	void (*changed)(void *, uint32_t target, bool added);
+	void (*master)(void *, bool on);        // may the device reach memory? Off once this returns
+	// With the lock. The controller is gone or never comes up again; memory is out of its reach already.
+	void (*lost)(void *);
+	void (*hung)(void *, uint32_t target);  // this disk answered nothing PV_HUNG time-outs in a row
 	void (*log)(void *, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
 
@@ -105,6 +110,9 @@ public:
 	// both blocks contiguous for the device, page-aligned, zeroed
 	void init(const PvOS &os, void *rings, uint64_t ringsPA, void *slots, uint64_t slotsPA);
 
+	bool bringUp(uint32_t ms);              // from any state; waits this long for a device that isn't there yet
+	bool absent();                          // its registers read as ones: pulled out, or without power
+	bool lose();                            // if absent: all commands given back, up() is false; in the gate
 	void silence();                         // reset, no interrupts: before the first start and at the end
 	bool start();                           // rings, messages; bus mastering must be on
 	void enableInterrupts();
@@ -150,7 +158,8 @@ private:
 	int16_t fFree[PV_SLOTS];
 	uint32_t fFrees, fBusy, fMaxTargets, fSerial;
 	uint32_t fReqProd, fCmpCons, fMsgCons;  // ours; the device's copies are written from them, never read back
-	uint32_t fWrites[PV_TARGETS], fFlushed[PV_TARGETS];
+	uint32_t fWrites[PV_TARGETS], fFlushed[PV_TARGETS], fHangSerial[PV_TARGETS];
+	uint8_t fHangs[PV_TARGETS];
 	bool fUp, fMessages, fBroken;
 	int fOwnResult;
 	PvDone fAll[PV_SLOTS];                   // too large for a kernel stack
@@ -158,10 +167,11 @@ private:
 	void command(uint32_t cmd, const void *data, uint32_t bytes);
 	bool setup();
 	bool restart();
-	uint32_t endAll();
+	uint32_t endAll(bool dead = false);
+	bool overdue(uint32_t target, uint32_t serial);
 	uint64_t context(int slot) const { return (uint64_t)fSlot[slot].serial << 32 | (uint32_t)(slot + 1); }
 	uint32_t collect(PvDone *out, uint32_t max);
-	uint32_t collectLost(PvDone *out, uint32_t max);
+	uint32_t collectLost(PvDone *out, uint32_t max, bool dead);
 	bool judge(const struct pvscsi_ring_cmp_desc &e, PvDone &d);
 	void hand(const PvDone *d, uint32_t n);
 	void messages();

@@ -139,6 +139,42 @@ bool Pvscsi::setup()
 	return true;
 }
 
+// Only the lowest four bits of this register exist, so ones are no answer of the device's. Three times: a single bad
+// read must cost nobody the disks.
+bool Pvscsi::absent()
+{
+	for (int i = 0; i < 3; i++) if (os.read(os.ctx, PVSCSI_REG_OFFSET_INTR_STATUS) != 0xffffffff) return false;
+	return true;
+}
+
+// After sleep a device can take a while until it answers, and its first try can fail.
+bool Pvscsi::bringUp(uint32_t ms)
+{
+	for (uint32_t t = 0; t < ms && absent(); t += 10) os.sleepMs(os.ctx, 10);
+	for (int i = 0; i < 2 && !absent(); i++) {
+		silence();
+		os.master(os.ctx, true);        // it writes into the rings while it takes them; the reset made it forget all others
+		if (start()) return true;
+		os.master(os.ctx, false);
+		os.sleepMs(os.ctx, 100);
+	}
+	return false;
+}
+
+bool Pvscsi::lose()
+{
+	os.lock(os.ctx);
+	if (!fUp || !absent()) { os.unlock(os.ctx); return false; }
+	os.log(os.ctx, "the controller is gone, %u commands under way", fBusy);
+	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
+	os.master(os.ctx, false);
+	uint32_t n = endAll(true);
+	os.lost(os.ctx);
+	os.unlock(os.ctx);
+	hand(fAll, n);
+	return true;
+}
+
 bool Pvscsi::start()
 {
 	os.lock(os.ctx);
@@ -278,6 +314,7 @@ bool Pvscsi::judge(const struct pvscsi_ring_cmp_desc &e, PvDone &d)
 	if (t.late && d.what != PV_DONE && d.what != PV_NO_DEVICE) d.what = PV_TIMED_OUT;
 
 	if (isWrite(t.op)) fWrites[t.target]++; // failed ones too: a part may be in the cache
+	if (d.what == PV_DONE) fHangs[t.target] = 0;
 	if ((t.op == OP_SYNC_10 || t.op == OP_SYNC_16) && d.what == PV_DONE && d.scsi == SCSI_GOOD) {
 		fFlushed[t.target] = t.writes;
 		count.flushes++;
@@ -308,7 +345,7 @@ uint32_t Pvscsi::collect(PvDone *out, uint32_t max)
 }
 
 // with the lock, after a reset: the device has forgotten these
-uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max)
+uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max, bool dead)
 {
 	uint32_t n = 0;
 	for (int s = 0; s < PV_SLOTS && n < max; s++) {
@@ -316,7 +353,7 @@ uint32_t Pvscsi::collectLost(PvDone *out, uint32_t max)
 		if (t.state != POSTED) continue;
 		PvDone &d = out[n++];
 		memset(&d, 0, sizeof(d));
-		d.slot = s; d.owner = t.owner; d.what = t.late ? PV_TIMED_OUT : PV_LOST;
+		d.slot = s; d.owner = t.owner; d.what = dead ? PV_NO_DEVICE : t.late ? PV_TIMED_OUT : PV_LOST;
 		if (isWrite(t.op)) fWrites[t.target]++;
 		t.state = ENDED;
 		__atomic_store_n(&fBusy, fBusy - 1, __ATOMIC_RELAXED);
@@ -374,10 +411,10 @@ uint32_t Pvscsi::service()
 }
 
 // With the lock, after silence(): the last answers from before the reset still count, all else is lost. Into fAll.
-uint32_t Pvscsi::endAll()
+uint32_t Pvscsi::endAll(bool dead)
 {
 	uint32_t n = fBroken ? 0 : collect(fAll, PV_SLOTS);
-	return n + collectLost(fAll + n, PV_SLOTS - n);
+	return n + collectLost(fAll + n, PV_SLOTS - n, dead);
 }
 
 // The controller starts anew. Nothing is handed back before it runs again: whoever gets a command back sends the next.
@@ -388,10 +425,16 @@ bool Pvscsi::restart()
 	os.log(os.ctx, "controller reset, %u commands under way", fBusy);
 	count.resets++;
 	silence();
-	uint32_t n = endAll();
+	uint32_t n = fBroken ? 0 : collect(fAll, PV_SLOTS);     // setup() clears the ring
 	bool ok = setup();
 	__atomic_store_n(&fUp, ok, __ATOMIC_RELAXED);
-	if (ok) enableInterrupts(); else silence();
+	if (ok) enableInterrupts();
+	else {                                  // it didn't take the reset, perhaps: keep it from the memory given back now
+		silence();
+		os.master(os.ctx, false);
+		os.lost(os.ctx);
+	}
+	n += collectLost(fAll + n, PV_SLOTS - n, !ok);
 	os.unlock(os.ctx);
 	hand(fAll, n);
 	return ok;
@@ -403,6 +446,7 @@ void Pvscsi::stop()
 	bool was = fUp;
 	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
 	silence();
+	os.master(os.ctx, false);
 	uint32_t n = was ? endAll() : 0;
 	os.unlock(os.ctx);
 	hand(fAll, n);
@@ -415,20 +459,32 @@ bool Pvscsi::gone(int s, uint32_t serial, uint32_t ms)
 		os.lock(os.ctx);
 		bool there = fSlot[s].state == POSTED && fSlot[s].serial == serial;
 		os.unlock(os.ctx);
-		if (!there || t >= ms) return !there;
+		if (!there || lose()) return true;
+		if (t >= ms) return false;
 		os.sleepMs(os.ctx, 1);
 	}
+}
+
+// With the lock. Commands sent together run out of time together: only one sent after the last count is a new one.
+bool Pvscsi::overdue(uint32_t target, uint32_t serial)
+{
+	if (fHangs[target] && (int32_t)(serial - fHangSerial[target]) <= 0) return false;
+	fHangSerial[target] = fSerial;
+	if (fHangs[target] <= PV_HUNG) fHangs[target]++;
+	return fHangs[target] == PV_HUNG;
 }
 
 // First the one command, then its disk, then the bus, then the controller. Never given back before the device let go.
 bool Pvscsi::recover(int s, void *owner)
 {
 	(void)service();                        // the answer may be there and only its interrupt missing
+	if (lose()) return true;
 	os.lock(os.ctx);
 	Slot &t = fSlot[s];
 	if (!fUp || t.state != POSTED || t.owner != owner) { os.unlock(os.ctx); return false; }
 	t.late = true;
 	uint32_t serial = t.serial, target = t.target;
+	bool hung = overdue(target, serial);
 	os.log(os.ctx, "target %u: command %02x took too long, taking it back", target, t.op);
 	struct pvscsi_cmd_desc_abort_cmd a;
 	memset(&a, 0, sizeof(a));
@@ -436,6 +492,7 @@ bool Pvscsi::recover(int s, void *owner)
 	count.aborts++;
 	command(PVSCSI_CMD_ABORT_CMD, &a, sizeof(a));
 	os.unlock(os.ctx);
+	if (hung) { os.log(os.ctx, "target %u: answers nothing any more, given up", target); os.hung(os.ctx, target); }
 	if (gone(s, serial, 1000)) return true;
 
 	os.lock(os.ctx);
@@ -470,7 +527,8 @@ bool Pvscsi::waitIdle(uint32_t ms)
 {
 	for (uint32_t t = 0;; t++) {
 		(void)service();
-		if (!busy() || t >= ms) return !busy();
+		if (!busy() || lose()) return true;
+		if (t >= ms) return false;
 		os.sleepMs(os.ctx, 1);
 	}
 }
@@ -488,7 +546,8 @@ bool Pvscsi::flush(uint32_t ms)
 		c.target = target; c.cdbLen = 10; c.cdb[0] = OP_SYNC_10; c.tag = 0x20; c.flags = PVSCSI_FLAG_CMD_DIR_NONE;
 		fSlot[s].own = true; fOwnResult = 0;
 		if (!post(s, c)) { release(s); return false; }
-		if (!gone(s, serial, ms)) (void)recover(s, NULL);
+		// one given up is asked too, it may have written data in its cache, but not for long at every sleep
+		if (!gone(s, serial, fHangs[target] >= PV_HUNG ? ms / 10 : ms)) (void)recover(s, NULL);
 		if (!fOwnResult) { os.log(os.ctx, "target %u: the last flush failed", target); ok = false; }
 	}
 	return ok;

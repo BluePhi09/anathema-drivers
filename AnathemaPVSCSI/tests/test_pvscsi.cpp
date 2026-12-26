@@ -40,6 +40,7 @@ struct Device {
 	std::mt19937 rnd{1};
 	// faults
 	bool noMessages = false, badRings = false, deafAbort = false, deafDevice = false, deafBus = false, late = false, answersAtReset = false;
+	int ones = 0;                                   // so many reads give ones; -1: pulled out
 	uint32_t maxTargets = TARGETS;
 	int swallow = 0;
 	uint16_t host = 0, scsi = 0; int64_t moved = -1; uint32_t faults = 0; uint32_t senseLen = 18; uint8_t code = 0x70, key = 3;
@@ -63,6 +64,7 @@ struct Device {
 	uint32_t read(uint32_t r)
 	{
 		std::lock_guard<std::recursive_mutex> g(m);
+		if (ones) { if (ones > 0) ones--; return ~0u; }
 		if (r == PVSCSI_REG_OFFSET_COMMAND_STATUS) return status;
 		if (r == PVSCSI_REG_OFFSET_INTR_STATUS) return intr;
 		CHECK(0, "read of register %x", r);
@@ -71,6 +73,7 @@ struct Device {
 	void write(uint32_t r, uint32_t v)
 	{
 		std::lock_guard<std::recursive_mutex> g(m);
+		if (ones) return;
 		switch (r) {
 		case PVSCSI_REG_OFFSET_INTR_STATUS: intr &= ~v; return;
 		case PVSCSI_REG_OFFSET_INTR_MASK: CHECK(!(v & ~15u)); CHECK(!v || statePPN, "interrupts without rings"); mask = v; return;
@@ -183,7 +186,7 @@ struct Device {
 	bool finish(int which = -1)
 	{
 		std::lock_guard<std::recursive_mutex> g(m);
-		if (work.empty()) return false;
+		if (work.empty() || ones < 0) return false;
 		size_t i = which >= 0 ? (size_t)which : rnd() % work.size();
 		pvscsi_ring_req_desc r = work[i]; work.erase(work.begin() + i);
 		if (r.target >= TARGETS || r.lun[1]) { complete(r.context, 0, 0, BTSTAT_SELTIMEO, 0); return true; }
@@ -218,7 +221,8 @@ struct Rig {
 	std::vector<std::string> logs;
 	std::function<void(Job *)> back;
 	std::function<void()> onSleep;
-	uint32_t slept = 0;
+	uint32_t slept = 0, lost = 0;
+	std::vector<uint32_t> hung;
 	int held = 0;
 	__attribute__((format(printf, 2, 3))) static void say(void *c, const char *f, ...)
 	{
@@ -236,10 +240,14 @@ struct Rig {
 		os.sleepMs = [](void *c, uint32_t) { Rig *r = (Rig *)c; r->slept++; if (r->onSleep) r->onSleep(); };
 		os.done = [](void *c, const PvDone &d) {
 			Rig *r = (Rig *)c; Job *j = (Job *)d.owner; CHECK(j, "nobody's command"); CHECK(!j->back, "given back twice"); CHECK(d.slot == j->slot);
+			CHECK(!r->lost || !r->dev.master, "memory given back that a lost controller may still reach");
 			j->d = d; memcpy(j->sense, d.sense ? d.sense : (const uint8_t *)"", d.sense ? d.senseLen : 0); j->times++;
 			r->lend(j, false); r->pv.release(d.slot); __atomic_store_n(&j->back, true, __ATOMIC_RELEASE);
 			if (r->back) r->back(j); };
 		os.changed = [](void *c, uint32_t t, bool a) { ((Rig *)c)->events.push_back({t, a}); };
+		os.master = [](void *c, bool on) { ((Rig *)c)->dev.master = on && !((Rig *)c)->dev.ones; };
+		os.lost = [](void *c) { Rig *r = (Rig *)c; r->lost++; CHECK(!r->pv.up()); };
+		os.hung = [](void *c, uint32_t t) { CHECK(!((Rig *)c)->held); ((Rig *)c)->hung.push_back(t); };
 		os.log = say;
 		pv.init(os, dev.mem, PA, dev.mem + PV_RINGS_BYTES, PA + PV_RINGS_BYTES);
 	}
@@ -372,6 +380,56 @@ static void flushing()
 	for (int i = 0; i < 2 * PV_SLOTS; i++) { CHECK(r.send(&w)); r.all(); CHECK(r.pv.flush(100), "%d", i); }
 	CHECK(r.send(&w)); CHECK(!r.pv.waitIdle(0)); CHECK(r.pv.waitIdle(100)); CHECK(good(w));
 }
+// pulled out, or without power: registers read as ones and nothing is ever answered again
+static void pulled()
+{
+	const PvWhat gone = PV_NO_DEVICE;
+	{ Rig r; r.up(); Job a = rw(r, true, 1, 0, 8, 0), b = rw(r, false, 2, 0, 8, 8192), c = rw(r, true, 1, 8, 8, 16384); CHECK(r.send(&a)); CHECK(r.send(&b)); CHECK(r.send(&c));
+	  r.dev.finish(0); r.dev.ones = -1;     // the first one was answered before
+	  CHECK(r.pv.lose()); CHECK(good(a) && b.back && c.back && b.d.what == gone && c.d.what == gone && !b.d.moved); CHECK(r.lost == 1 && !r.pv.up() && !r.pv.busy()); CHECK(!r.pv.lose()); CHECK(!r.send(&b)); CHECK(!r.pv.count.resets); }
+	{ Rig r; r.up(); Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); for (int n = 1; n < 3; n++) { r.dev.ones = n; CHECK(!r.pv.lose(), "one bad read"); r.dev.ones = 0; } r.all(); CHECK(good(a)); }
+	{ Rig r; r.up(); Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); r.dev.ones = -1; CHECK(r.pv.recover(a.slot, &a)); CHECK(a.back && a.d.what == gone && !r.slept && !r.pv.count.aborts, "%u", r.slept); }
+	{ Rig r; r.up(); r.dev.deafAbort = true; r.dev.swallow = 1; Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); r.onSleep = [&] { if (r.slept == 5) r.dev.ones = -1; }; CHECK(r.pv.recover(a.slot, &a)); CHECK(a.back && r.slept < 10 && !r.pv.count.deviceResets, "%u", r.slept); }
+	{ Rig r; r.up(); Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); r.dev.ones = -1; CHECK(r.pv.waitIdle(10000)); CHECK(a.back && !r.slept, "%u", r.slept); }
+	{ Rig r; r.up(); Job a = rw(r, true, 1, 0, 8, 0), b = rw(r, true, 2, 0, 8, 8192); CHECK(r.send(&a)); CHECK(r.send(&b)); r.all(); r.dev.ones = -1; CHECK(!r.pv.flush(10000), "a flush nobody carried out"); CHECK(!r.slept && r.lost == 1); }
+	{ // alive, but it takes no rings any more after the reset
+	  Rig r; r.up(); r.dev.deafAbort = r.dev.deafDevice = r.dev.deafBus = true; r.dev.swallow = 1; Job a = rw(r, true, 1, 0, 8, 0), b = rw(r, true, 2, 0, 8, 8192); CHECK(r.send(&a)); CHECK(r.send(&b)); r.dev.badRings = true;
+	  CHECK(r.pv.recover(a.slot, &a)); CHECK(a.back && b.back && a.d.what == gone && b.d.what == gone); CHECK(r.lost == 1 && !r.pv.up());
+	  r.dev.badRings = false; r.dev.held.clear(); r.lost = 0; CHECK(r.pv.bringUp(0)); r.pv.enableInterrupts(); CHECK(r.send(&b)); r.all(); CHECK(good(b), "doesn't come back"); }
+}
+// after sleep: late, refusing once, or not there at all
+static void waking()
+{
+	{ Rig r; r.up(); r.pv.stop(); r.dev.master = false; r.dev.ones = -1; r.onSleep = [&] { if (r.slept == 150) r.dev.ones = 0; }; CHECK(r.pv.bringUp(3000)); CHECK(r.slept == 150, "%u", r.slept);
+	  r.pv.enableInterrupts(); Job a = rw(r, true, 1, 0, 8, 0); CHECK(r.send(&a)); r.all(); CHECK(good(a)); }
+	{ Rig r; r.up(); r.pv.stop(); r.dev.badRings = true; r.onSleep = [&] { r.dev.badRings = false; }; CHECK(r.pv.bringUp(3000)); CHECK(r.slept == 1); }
+	{ Rig r; r.up(); r.pv.stop(); r.dev.ones = -1; CHECK(!r.pv.bringUp(3000)); CHECK(r.slept == 300 && !r.pv.up() && !r.dev.master); r.pv.stop(); }
+	{ Rig r; r.up(); r.pv.stop(); r.dev.badRings = true; CHECK(!r.pv.bringUp(3000)); CHECK(!r.pv.up() && !r.dev.master); }
+}
+// one disk of several says nothing any more: after some rounds of time-outs it is given up, the others stay
+static void hanging()
+{
+	for (int deaf = 0; deaf < 2; deaf++) {
+		Rig r; r.up(); r.dev.deafAbort = r.dev.deafDevice = r.dev.deafBus = deaf;
+		Job w = rw(r, true, 1, 0, 8, 65536); CHECK(r.send(&w)); r.all();       // something to flush
+		for (int round = 1; round <= 2 * PV_HUNG; round++) {        // the second half: said once only
+			CHECK(r.hung.empty() == (round <= PV_HUNG), "given up in round %d", round);
+			Job a[3], n = rw(r, true, 2, 0, 8, 40960); r.dev.swallow = 3; for (int i = 0; i < 3; i++) { a[i] = rw(r, true, 1, i * 8, 8, i * 8192); CHECK(r.send(&a[i])); }
+			CHECK(r.send(&n)); r.all(); CHECK(good(n));
+			for (auto &j : a) { r.pv.recover(j.slot, &j); CHECK(j.back && j.d.what != PV_DONE); }
+			r.dev.held.clear();
+			if (round == 2) { CHECK(r.send(&n)); r.all(); CHECK(good(n)); }     // an answer of another disk changes nothing
+		}
+		CHECK(r.hung == std::vector<uint32_t>{1}, "%zu", r.hung.size()); r.dev.swallow = 1; r.slept = 0; r.dev.deafAbort = r.dev.deafDevice = r.dev.deafBus = false; r.onSleep = [&] { r.dev.finish(); };
+		CHECK(!r.pv.flush(1000)); CHECK(r.slept < 150, "%u ms for a disk given up", r.slept); CHECK(r.hung.size() == 1, "given up twice"); r.dev.held.clear();
+		CHECK(r.pv.flush(1000)); CHECK(r.dev.medium[1] == r.dev.cache[1]);
+	}
+	Rig r; r.up();                                  // slow, but it answers now and then
+	for (int i = 0; i < 4 * PV_HUNG; i++) {
+		Job a = rw(r, true, 1, 0, 8, 0); r.dev.swallow = 1; CHECK(r.send(&a)); CHECK(r.pv.recover(a.slot, &a)); if (i % 3 == 2) { CHECK(r.send(&a)); r.all(); CHECK(good(a)); }
+	}
+	CHECK(r.hung.empty());
+}
 static void hotplug()
 {
 	Rig r; r.up(); r.dev.message(0, 2); r.dev.message(1, 2); r.dev.message(0, 3); r.dev.message(7, 1); r.dev.message(0, 900); r.pv.service();
@@ -440,7 +498,7 @@ int main(int, char **)
 {
 	alarm(100);
 #define RUN(f) do { gTest = #f; f; } while (0)
-	RUN(memoryBar()); RUN(basics()); RUN(starting()); RUN(answers()); RUN(limits()); RUN(strange()); RUN(recovery()); RUN(flushing()); RUN(hotplug());
+	RUN(memoryBar()); RUN(basics()); RUN(starting()); RUN(answers()); RUN(limits()); RUN(strange()); RUN(recovery()); RUN(flushing()); RUN(pulled()); RUN(waking()); RUN(hanging()); RUN(hotplug());
 	for (uint32_t s = 1; s <= 6; s++) RUN(random(s));
 	RUN(threads());
 	puts("AnathemaPVSCSI: all tests passed"); return 0;
