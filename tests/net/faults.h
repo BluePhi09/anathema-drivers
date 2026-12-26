@@ -67,6 +67,14 @@ static void blankConfig() {           // back from a loss of power, and nobody w
 	guards = true; signal(SIGALRM, noEnd); nextFault = kOnes; command = ccfg(4, 2) & ~4u; fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
 	check(works(), "before it"); breakIt(kOnes); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space");
 }
+static void flood() {                 // messages without end: no mask in the chip helps, only the one at the card's PCI side
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (!irqMsi) { printf("note  a wired line: see held\n"); return; }
+	check(works(), "before it"); uint64_t l = logged, a = filtered; storm = stuckIrq = true; use(30000); a = filtered - a; quietLog("flood", l, 3);
+	check(a < 40000, "messages without end for 30 s: %llu taken, at most 40000", (unsigned long long)a);
+	storm = false; check(works(), "works meanwhile"); storm = true; upDown(false); a = filtered; use(10000); a = filtered - a; check(a < 8000, "interface down, 10 s: %llu taken, at most 8000", (unsigned long long)a); upDown(true);
+	check(works(), "down and up meanwhile"); storm = stuckIrq = false; go(20000); a = isrs; check(works(), "works afterwards"); check(isrs > a, "and takes interrupts again"); costs("flood"); alarm(0);
+}
+
 static void idleLoss() {              // it loses its power while nobody sends: nothing but a look at the chip tells
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; check(works(), "before it"); go(3000); powerCycle(); go(12000);
 	wire.clear(); up.clear(); uint32_t a = serial; serial += 20; for (uint32_t i = a; i < serial; i++) { inject(i); go(3); usleep(300); } for (int i = 0; i < 20; i++) { go(20); usleep(1000); }
@@ -76,9 +84,10 @@ static void flaky() {                 // one read in 50 is nonsense, for 30 s: w
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; IOEthernetAddress group[2] = {{{1, 0, 0x5e, 0, 0, 1}}, {{0x33, 0x33, 0, 0, 0, 1}}};
 	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
 	for (int round = 1; round <= 8; round++) {
-		if (!works()) { check(false, "round %d: before it", round); return; } uint64_t l = logged; breakIt(kSome);
+		if (!works()) { check(false, "round %d: before it", round); return; } uint64_t l = logged; uint32_t held[5]; for (int i = 0; i < 5; i++) held[i] = chip->holds[i] ? (uint32_t)mrd(barAt[regs] + chip->holds[i], 4) : 0; breakIt(kSome);
 		for (int i = 0; i < 30; i++) { use(1000); timed("setMulticastList", [&] { drv->setMulticastMode(true); drv->setMulticastList(group, 1 + i % 2); }); if (i % 10 == 5) timed("setPromiscuousMode", [&] { drv->setPromiscuousMode(i == 15); }); }
 		heal(); std::string n = "nonsense now and then, round " + std::to_string(round); quietLog(n.c_str(), l, 60); again(n.c_str()); costs(n.c_str());
+		for (int i = 0; i < 5; i++) if (chip->holds[i]) { uint32_t v = (uint32_t)mrd(barAt[regs] + chip->holds[i], 4); check(v == held[i], "%s: register %x holds %08x, before it %08x", n.c_str(), chip->holds[i], v, held[i]); }
 	}
 	alarm(0);
 }
@@ -147,5 +156,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };

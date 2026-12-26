@@ -35,14 +35,15 @@ struct Chip {
 	bool keeps;                          // must be able to transfer until its reset is done: bus mastering on from start() to stop() or shutdown
 	bool rstWhole;                       // the reset is a command: the whole value counts, not a bit
 	bool offloads;                       // the scenarios offload and jumbo
+	uint32_t holds[5];                   // settings that stay as the driver left them once the link is up (scenario flaky)
 };
 enum : uint32_t { BAR1 = 1u << 24 };     // a register in another window than the first
 static const Chip chips[] = {
-	{"e1000", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
-	{"i219", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, true},
+	{"e1000", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, false, false, false, {0x400, 0x18}},
+	{"i219", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, true, false, false, {0x400, 0xf00, 0x18}},
 	{"igb", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
-	{"igc", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 29, 8, 1u << 4},
-	{"ix", 0x8086, {{0x6000, 0x6004}, {0x1000, 0x1004}}, 0x6018, 4, 0, 1u << 26 | 1u << 3, 0xce00, 1},
+	{"igc", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 29, 8, 1u << 4, false, false, false, {0x400, 0x18}},
+	{"ix", 0x8086, {{0x6000, 0x6004}, {0x1000, 0x1004}}, 0x6018, 4, 0, 1u << 26 | 1u << 3, 0xce00, 1, false, false, false, {0x4240, 0x5080, 0x4a80, 0x18}},
 	{"aq", 0x1d6a, {{0x7c00, 0x7c04}, {0x5b00, 0x5b04}}, 0x7c10, 4, 0x7c08, 1u << 31, 0, 0},   // the ring switched on again: its reset differs per firmware
 	{"bge", 0x14e4, {{0x3c3c, 0x3c38}, {0x2454, 0x2450}}, 0x304, 4, 0x6804, 1, 0x46c, 1},
 	{"msk", 0x11ab, {{0x6d8, 0x6dc}, {0x458, 0x45c}}, 0x6e4, 2, 4, 1, 0, 0},
@@ -55,6 +56,7 @@ static const Chip *chip;
 static int qs = -1, qmp = -1, net = -1, bad, checks;
 static uint8_t *ram; static const uint64_t ramSize = 256u << 20, msiPage = 0x8000, heapBase = 16u << 20;
 static uint64_t now, heap = heapBase; static const uint32_t barPA = 0xc0000000u;
+void clock_get_uptime(uint64_t *t) { *t = now; }
 static FILE *trace; static std::string netDir;
 static uint8_t *bar[6]; static uint64_t barLen[6]; static uint32_t barAt[6]; static unsigned regs = 9;   // regs: the window with the registers
 static unsigned resets, bells, busOn, isrs; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
@@ -115,11 +117,12 @@ static void noteCfg(unsigned off, uint32_t v, int size) {
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 #include "nvm.h"
+static void wasReset() { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	access(); regHits++; if (fault != kFine && fault != kStale && fault != kSome) return;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	for (auto &r : chip->ring) for (uint32_t x : {r.lo, r.hi}) if (x && x == ((b - regs) << 24 | off)) noted[x] = (uint32_t)v;
-	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
+	if (b == regs + (chip->rst >> 24) && off == (chip->rst & 0xffffff) && (chip->rstWhole ? v == chip->rstMask : (v & chip->rstMask) != 0)) wasReset();
 	if (nvmWrite(b, off, size, v)) return;
 	if (b == regs) {
 		told[off]++;
@@ -140,7 +143,10 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 static struct { bool write; unsigned bar; uint32_t off; int size; uint8_t *page; } step;
 static bool port(mcontext_t &m) {         // inl and outl trap too: the chip's I/O ports, at the same faults as its registers
 	uint8_t *p = (uint8_t *)m.gregs[REG_RIP]; uint32_t at = (uint16_t)m.gregs[REG_RDX]; if ((*p != 0xed && *p != 0xef) || at < 0xc000 || at >= 0xc600) return false;
-	access(); regHits++; if (*p == 0xef) { if (fault == kFine || fault == kStale || fault == kSome) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
+	access(); regHits++; if (*p == 0xef) {
+		static uint32_t reg; uint32_t v = (uint32_t)m.gregs[REG_RAX];   // Intel's 82540 is reset here: the register's number, then its value
+		if (chip->vendor == 0x8086) { if (!(at & 63)) reg = v; else if ((at & 63) == 4 && reg == chip->rst && (v & chip->rstMask)) wasReset(); }
+		if (fault == kFine || fault == kStale || fault == kSome) qt("outl 0x%x 0x%x", at, (uint32_t)m.gregs[REG_RAX]); }
 	else m.gregs[REG_RAX] = mangle(0xf0000000u | at, (uint32_t)qt("inl 0x%x", at), 4);
 	m.gregs[REG_RIP]++; return true;
 }
@@ -254,8 +260,12 @@ static std::vector<virtio_net_hdr> wireHdr;
 static void pump() { static uint8_t b[70000]; ssize_t n; const size_t h = tap ? sizeof(virtio_net_hdr) : 0;
 	while ((n = recv(net, b, sizeof(b), MSG_DONTWAIT)) > (ssize_t)h) { wire.emplace_back(b + h, b + n); if (tap) { wireHdr.emplace_back(); memcpy(&wireHdr.back(), b, h); } } }
 static uint64_t filtered;                       // interrupts that reached a driver's filter
+static bool messagesOpen() {                    // MSI on, and not masked where the card has a mask
+	UInt8 at = 0; if (!nub->findPCICapability(kIOPCIMSICapability, &at)) return false; uint32_t c = ccfg(at + 2, 2);
+	return (c & 1) && !((c & 0x100) && (ccfg(at + (c & 0x80 ? 16 : 12), 4) & 1));
+}
 static bool irqUp() {
-	if (stuckIrq) return true;
+	if (stuckIrq) return !irqMsi || messagesOpen();
 	if (irqMsi) { volatile uint32_t *p = (volatile uint32_t *)(ram + msiPage); if (!*p) return false; *p = 0; return true; }
 	uint32_t c = ccfg(4, 4); return (c & (1u << 19)) && !(c & 0x400);
 }
@@ -353,7 +363,7 @@ static void setupDevice(uint32_t command) { nvmId = (uint16_t)ccfg(2, 2);
 }
 static bool up1() { nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; if (!drv->probe(nub, &s)) { check(false, "probe refused the chip"); return false; }
 	bool ok = drv->start(nub); check(ok, "start()"); if (!ok) { drv->release(); drv = NULL; return false; }
-	drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
+	if (!chip->keeps) check(!master(), "after start(): bus mastering off"); drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
 static void enable() { check(drv->enable(nif) == kIOReturnSuccess, "enable()"); if (drv->fq) drv->fq->running = true; }
 static void quiet(const char *what, bool last = false) { if (last || !chip->keeps) check(!master(), "%s: bus mastering off", what); }
 // goneAway: IOKit's way for a card that is taken out: stop() comes only once nobody holds the device open any more

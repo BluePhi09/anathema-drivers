@@ -212,6 +212,7 @@ struct IOPCIDevice : IOService {
 	UInt8 getBusNumber() { return 0; } UInt8 getDeviceNumber() { return 4; } UInt8 getFunctionNumber() { return 0; }
 };
 
+void clock_get_uptime(uint64_t *t); static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 struct IOEventSource : OSObject { IOService *owner = NULL; bool enabled = true, added = false; virtual void enable() { enabled = true; } virtual void disable() { enabled = false; } };
 struct IOTimerEventSource : IOEventSource {
 	typedef void (*Action)(OSObject *, IOTimerEventSource *); Action act; uint64_t due = 0;
