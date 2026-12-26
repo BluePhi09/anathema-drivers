@@ -125,6 +125,7 @@ ACPI_STATUS AcpiOsCreateSemaphore(UINT32, UINT32 initial, ACPI_SEMAPHORE *out) {
     Sema *s = IONew(Sema, 1);
     if (!s) return AE_NO_MEMORY;
     s->lock = IOLockAlloc(); s->units = initial;
+    if (!s->lock) { IODelete(s, Sema, 1); return AE_NO_MEMORY; }
     *out = s;
     return AE_OK;
 }
