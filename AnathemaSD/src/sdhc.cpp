@@ -158,7 +158,7 @@ void SDHCHost::quiet()
 }
 
 bool SDHCHost::answers() { return sdRead(fOS, SDHC_PRESENT_STATE, 4) != 0xffffffff; }
-bool SDHCHost::started() { return sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled; }
+bool SDHCHost::started() { return fEnabled && sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled; }
 
 bool SDHCHost::present()
 {

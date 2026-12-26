@@ -87,7 +87,8 @@ sdhc.cpp	if (++turns > 64) sdSleep(1); 	;
 sdhc.cpp	if (sdHurry(fOS)) return SD_ETIMEDOUT;	;
 sdhc.cpp	\tif (!answers()) return SD_ENXIO;\n	;
 sdhc.cpp	if (!(fEnabled & SDHC_COMMAND_COMPLETE) || !answers()) return SD_ENXIO;	;
-sdhc.cpp	return sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled;	return true;
+sdhc.cpp	return fEnabled && sdRead(fOS, SDHC_NINTR_STATUS_EN, 4) == fEnabled;	return true;
+sdhc.cpp	return fEnabled && sdRead(	return sdRead(
 sdcard.cpp	for (int i = 0; i < 3; i++) if (host->answers()	for (int i = 0; i < 1; i++) if (host->answers()
 sdcard.cpp	fUp = host->answers() && !host->start();	fUp = host->answers();
 sdcard.cpp	\thost->hush(true);	;

@@ -18,7 +18,7 @@ struct sd_os {
 	bool in = true, writable = true, sdhc = true, v2 = true, mmc = false, locked = false, tmpWP = false, hs = true, hsNot = false;
 	bool lostIrq = false, noStop = false, swap = false;
 	int crc = 0, crcAt50 = 0, wpHit = 0, eccHit = 0, timeoutBit = 0, pullIn = -1, slowWrite = 0, lateBuffer = 0, hang = 0;
-	bool csdLies = false, statusStays = false, noReset = false, taken = false;
+	bool csdLies = false, statusStays = false, noReset = false, zero = false, taken = false;
 	uint32_t serial = 0x1234;
 	// state
 	uint32_t r[64] = {}, sen = 0, sig = 0, status = 0, adma = 0, blk = 0, arg = 0;
@@ -120,6 +120,7 @@ static void command(sd_os *o, uint32_t v) {
 
 uint32_t sdRead(sd_os *o, uint32_t reg, int n) {
 	if (o->gone) return 0xffffffffU >> (32 - 8 * n);
+	if (o->zero) return 0;
 	switch (reg) {
 	case 0x10: case 0x14: case 0x18: case 0x1c: return o->r[reg / 4];
 	case 0x20: { NEED(!o->pioWrite && o->pos + 4 <= o->fifo.size() && o->pioBlocks); uint32_t v; memcpy(&v, &o->fifo[o->pos], 4); o->pos += 4;
@@ -232,6 +233,7 @@ int main() {
 	T("controller gone") { NEED(B->up() == 0); B->o.gone = true; uint64_t t = now; NEED(B->c.transfer(false, 0, 8) == SD_ENXIO); NEED(!B->h.present()); B->h.quiet(); NEED(now - t < 1000000); }
 	T("sleep and wake") { NEED(B->up() == 0); uint32_t cid[4]; memcpy(cid, B->c.cid(), 16); B->h.quiet(); NEED(!B->o.pwr && !B->o.sig && !B->o.clk); NEED(B->h.start() == 0); NEED(B->c.identify() == 0); NEED(B->c.sameCard(cid)); B->sweep(); }
 	faults();
+	S("a bus of zeros never looks started, also not after a try") { NEED(B->up() == 0); B->o.zero = true; NEED(!B->h.started()); for (int i = 0; i < 3; i++) { NEED(B->h.start()); NEED(!B->h.started()); } B->o.zero = false; restart(&B->o); B->well(67); }
 	S("tries that repeat themselves say nothing") { NEED(B->up() == 0); B->o.noReset = true; B->alive.lost(); said = 0; for (int i = 0; i < 40; i++) NEED(B->look() == SDAlive::DOWN); NEED(!said); NEED(B->h.start() && said == 1); B->o.noReset = false; restart(&B->o); B->well(66); }
 	puts("all good");
 }
