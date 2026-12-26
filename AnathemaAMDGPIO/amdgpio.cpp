@@ -61,7 +61,12 @@ class AnathemaAMDGPIO : public IOInterruptController {
 
 	IOMemoryMap *sc_map;
 	volatile uint8_t *sc_base;
-	IOSimpleLock *sc_lock;		/* read-modify-write of a pin's register */
+	/*
+	 * a pin's register, and that its mask agrees with the kernel's notes
+	 * (interruptDisabledSoft, interruptDisabledHard); taken at interrupt
+	 * level, no call out with it held
+	 */
+	IOSimpleLock *sc_lock;
 	const OSSymbol *sc_name;
 	int sc_npins;
 	bool sc_asleep;
@@ -120,6 +125,7 @@ class AnathemaAMDGPIO : public IOInterruptController {
 		return pin;
 	}
 
+	bool pin_wanted(int pin);
 	int amdgpio_pin_intr(int pin);
 	static int
 	pin_intr_cb(void *arg, int pin)
@@ -158,6 +164,8 @@ public:
 	void disableVectorHard(IOInterruptVectorNumber,
 	    IOInterruptVector *) override;
 	void enableVector(IOInterruptVectorNumber, IOInterruptVector *) override;
+	IOReturn enableInterrupt(IOService *nub, int source) override;
+	IOReturn disableInterrupt(IOService *nub, int source) override;
 };
 
 OSDefineMetaClassAndStructors(AnathemaAMDGPIO, IOInterruptController)
@@ -269,7 +277,16 @@ AnathemaAMDGPIO::amdgpio_restore()
 	for (pin = 0; pin < sc_npins; pin++) {
 		if (pin == AMDGPIO_NO_PIN || !vectors[pin].interruptRegistered)
 			continue;
-		write4(pin * 4, sc_pin_cfg[pin]);
+		/*
+		 * the client may have enabled its pin since the save, or be
+		 * awake before us: the mask is what the notes say now
+		 */
+		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+		uint32_t reg = sc_pin_cfg[pin] & ~AMDGPIO_CONF_INT_MASK;
+		if (!vectors[pin].interruptDisabledHard)
+			reg |= AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN;
+		write4(pin * 4, reg);
+		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
 }
 
@@ -351,6 +368,73 @@ AnathemaAMDGPIO::disableVectorHard(IOInterruptVectorNumber pin,
 	update4(pin, AMDGPIO_CONF_INT_MASK, 0);
 }
 
+/* the way from a client's interrupt to its vector, as IOKit goes it itself */
+struct AnInterruptSources : IOService {
+	static IOInterruptVectorNumber
+	vector(IOService *nub, int source)
+	{
+		return *(const IOInterruptVectorNumber *)
+		    (nub->*&AnInterruptSources::_interruptSources)[source]
+		    .vectorData->getBytesNoCopy();
+	}
+};
+
+/*
+ * IOInterruptController's own clears the soft mark and then looks whether the
+ * interrupt routine is at work. On x86 the look can be over before the other
+ * CPU sees the mark: it then masks the pin, and nobody unmasks it any more.
+ */
+IOReturn
+AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
+{
+	IOInterruptVectorNumber pin = AnInterruptSources::vector(nub, source);
+	IOInterruptVector *vector = &vectors[pin];
+
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+	if (vector->interruptDisabledSoft) {
+		vector->interruptDisabledSoft = 0;
+		if (vector->interruptDisabledHard) {
+			vector->interruptDisabledHard = 0;
+			write4(pin * 4, read4(pin * 4) |
+			    AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN);
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	return kIOReturnSuccess;
+}
+
+/* the mark has to be out before IOKit's looks for a handler at work */
+IOReturn
+AnathemaAMDGPIO::disableInterrupt(IOService *nub, int source)
+{
+	vectors[AnInterruptSources::vector(nub, source)]
+	    .interruptDisabledSoft = 1;
+	__asm__ volatile("mfence" ::: "memory");
+	return IOInterruptController::disableInterrupt(nub, source);
+}
+
+/*
+ * Is the pin's client to be called now? If it has disabled the pin, mask it.
+ * unregisterInterrupt takes the soft mark away before the handler, but masks
+ * the pin first: a late interrupt of a masked pin is nobody's.
+ */
+bool
+AnathemaAMDGPIO::pin_wanted(int pin)
+{
+	IOInterruptVector *vector = &vectors[pin];
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+	uint32_t reg = read4(pin * 4);
+	bool open = reg & AMDGPIO_CONF_INT_MASK;
+	bool wanted = open && !vector->interruptDisabledSoft;
+
+	if (open && !wanted) {
+		vector->interruptDisabledHard = 1;
+		write4(pin * 4, reg & ~AMDGPIO_CONF_INT_MASK);
+	}
+	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	return wanted;
+}
+
 int
 AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 {
@@ -367,7 +451,8 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 		if (!(reg & AMDGPIO_CONF_INT_MASK))
 			return 0;	/* masked: enableVector brings it back */
 		vector->interruptActive = 1;
-		if (!vector->interruptDisabledSoft) {
+		__asm__ volatile("mfence" ::: "memory");
+		if (pin_wanted(pin)) {
 			vector->handler(vector->target, vector->refCon,
 			    vector->nub, vector->source);
 			/*
@@ -375,14 +460,8 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 			 * until its work loop has run: it would come back at
 			 * once if left unmasked.
 			 */
-			if (vector->interruptDisabledSoft &&
-			    !(sc_flags[pin] & LR_GPIO_MODE)) {
-				vector->interruptDisabledHard = 1;
-				disableVectorHard(pin, vector);
-			}
-		} else {
-			vector->interruptDisabledHard = 1;
-			disableVectorHard(pin, vector);
+			if (!(sc_flags[pin] & LR_GPIO_MODE))
+				pin_wanted(pin);
 		}
 		vector->interruptActive = 0;
 
@@ -391,7 +470,11 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 		rc = 1;
 	} else {
 		/* Mask unhandled interrupt */
-		update4(pin, AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN, 0);
+		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+		if (!vector->interruptRegistered)	/* nor since */
+			write4(pin * 4, read4(pin * 4) &
+			    ~(AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN));
+		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
 
 	return rc;
