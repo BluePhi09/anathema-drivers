@@ -25,4 +25,9 @@ WIFI_REPORT_TEST=report-realtek-wifi5 sh ../../wifi-report.sh "$o" >/dev/null ||
 has '10ec:c821 rev 01'; has 'realtek: Firmware version 24.11.0'; has 'card started, firmware 24.11.0, 712 ms'; has 'networks found: 4 in the last'
 has 'realtek: something about (address) here'; has 'atheros: no answer from the chip'
 if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
+# Qualcomm's: the same again
+WIFI_REPORT_TEST=report-qualcomm sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '168c:003e rev 32'; has 'card started, firmware WLAN.RM.4.4.1-00309-, 773 ms'; has 'networks found: 4 in the last'; has 'the card did not start (-110)'
+has 'qualcomm: error: firmware crashed!'; has 'qualcomm: warning: removing stale peer (address) from vdev_id 0'
+if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f

@@ -2046,7 +2046,7 @@ static int ath10k_download_cal_nvmem(struct ath10k *ar, const char *cell_name)
 	ret = ath10k_download_board_data(ar, buf, len);
 	kfree(buf);
 #else
-	ret = -EOPNOTSUPP;
+	return -EOPNOTSUPP;	/* Anathema: a PC has no such cells; nothing failed, nothing to say (it came six times at each start) */
 #endif
 	if (ret)
 		ath10k_warn(ar, "failed to download calibration data from nvmem-cell '%s': %d\n",

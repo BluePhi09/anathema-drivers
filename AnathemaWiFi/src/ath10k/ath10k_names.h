@@ -7,6 +7,7 @@
  */
 #ifndef ATH10K_NAMES_H
 #define ATH10K_NAMES_H
+#define RTW_LOG_NAME "ath10k"
 /* fields ath10k uses and Realtek's drivers don't (../rtw89/rtw89_80211.h). The station code sees them too: the same layout everywhere */
 #define RTW_MORE_FIELDS
 #define RTW_MORE_CHANNEL int max_antenna_gain;

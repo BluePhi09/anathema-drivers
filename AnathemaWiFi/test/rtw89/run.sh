@@ -24,6 +24,9 @@ nice -n 39 clang -g -O1 -w -fsanitize=address,undefined -c src/iwl/bss_params.c 
 nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${SENDING_FLAGS:-} -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sending.cpp -o "$O/test_sending.o"
 nice -n 39 clang++ -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,rtw89_watch,os_host,sending_card,bss_params,test_sending}.o -lpthread -o "$O/test_sending"
 ASAN_OPTIONS=detect_leaks=0 "$O/test_sending"
+# sleep in the middle of a start
+nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$O/inc" -Isrc/iwl test/host/test_sleep_start.cpp "$O/bss_params.o" -lpthread -o "$O/test_sleep_start"
+ASAN_OPTIONS=detect_leaks=0 timeout 60 "$O/test_sleep_start"
 [ -z "${RTW89_FW:-}" ] || O=$O bash test/rtw89/mutants_lost.sh
 # RTW89_TRACE_TO=file: the commands of one session, to compare with a trace of Linux
 [ -z "${RTW89_TRACE_TO:-}" ] || ASAN_OPTIONS=detect_leaks=0 RTW89_TRACE=$RTW89_TRACE_TO "$O/test_pci"

@@ -25,10 +25,14 @@ build() {	# DIRECTORY, OPT, SAN
 		xargs -P "${J:-6}" -I% sh -c '% || exit 255'
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/*.o -lpthread -o "$1/test_card"
 }
+said() {	# the shared code's lines name this card
+	! grep -aq 'rtw89: ' "$1/test_card" || { echo "FAIL a line of the shared code calls this card rtw89"; return 1; }
+	echo "ok   the shared code's lines say ath10k"
+}
 one() { ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout "${LIMIT:-600}" "$1/test_card"; }
 run() {
 	[ -n "$CASES" ] || for c in ${ONLY:-6174 6174old 6164 9377}; do CARD=$c one "$1"; done
 	for c in ${CASES-variant cut noboard noready dead slow rekey nokey noscanend mute loop again odd stray undone nobmi}; do CARD=6174 CASE=$c one "$1"; done
 }
-build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; run "$O/san"
+build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; said "$O/san"; run "$O/san"
 [ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; }

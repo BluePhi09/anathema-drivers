@@ -145,6 +145,8 @@ private:
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
+	volatile bool starting = false;                         /* powerOn() is at work on the card */
+	int start();
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -664,10 +666,21 @@ int Rtw89Backend::powerOn()
 {
 	if (up)
 		return kWiFiOK;
-	if (asleep) {                           /* the front end tries again after an error: not now */
+	/* said before looking at asleep; onSleepWake() sets that before it looks at this: one of the two sees the other */
+	starting = true;
+	__sync_synchronize();
+	int r = kWiFiErrIO;
+	if (asleep)                             /* the front end tries again after an error: not now */
 		slept = true;
-		return kWiFiErrIO;
-	}
+	else
+		r = start();
+	__sync_synchronize();
+	starting = false;
+	return r;
+}
+
+int Rtw89Backend::start()
+{
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -686,9 +699,9 @@ int Rtw89Backend::powerOn()
 			return kWiFiErrRadioOff;
 		}
 		r = rtw_sta_start(userMacSet ? userMac : nullptr);
-		if (r && again) {
+		if (r && again && !asleep) {
 			/* the card may have been without power, or its firmware dead: from the beginning, once */
-			LOG("the Realtek card did not start (%d): once more from its reset", r);
+			LOG("the card did not start (%d): once more from its reset", r);
 			unprobe();
 			r = probe();
 			if (!r)
@@ -696,7 +709,7 @@ int Rtw89Backend::powerOn()
 		}
 	}
 	if (r) {
-		LOG("the Realtek card did not start (%d)", r);
+		LOG("the card did not start (%d)", r);
 		unprobe();
 		rtw_xnu_run(false);
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
@@ -1251,12 +1264,20 @@ IOReturn Rtw89Backend::onSleepWake(void *self, void *, UInt32 what, IOService *,
 {
 	Rtw89Backend *b = (Rtw89Backend *)self;
 	if (what == kIOMessageSystemWillSleep || what == kIOMessageSystemWillPowerOff || what == kIOMessageSystemWillRestart) {
-		b->slept = b->up || b->awaitRadio;
 		b->asleep = true;
 		__sync_synchronize();
+		/* a start under way comes to its end first: it takes a second, and works with all that unprobe() frees */
+		bool cut = b->starting;
+		for (int i = 0; i < 1500 && b->starting; i++)
+			IOSleep(10);
+		if (cut || b->up || b->awaitRadio)
+			b->slept = true;
 		b->powerOff();
 		rtw_xnu_run(false);
-		b->unprobe();
+		if (b->starting)
+			LOG("sleep: the card is still being started");  /* off the bus it fails, and the next start begins with a reset */
+		else
+			b->unprobe();
 	} else if (what == kIOMessageSystemHasPoweredOn) {
 		b->asleep = false;
 		if (b->slept)
