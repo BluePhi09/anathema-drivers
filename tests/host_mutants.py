@@ -19,7 +19,7 @@ M = {
     "RE": [
         ("re.cpp", "rval == 0xff ? 0 : rval", "rval"),
         ("re.cpp", "sc->sc_waitfails >= RE_DEAD_WAITS", "0"),
-        ("re.cpp", " || !anaInTime(&sc->sc_card)) {", ") {"),
+        ("re.cpp", " ||\n\t    !anaInTime(&sc->sc_card))\n\t\treturn (-1);", ")\n\t\treturn (-1);"),
         ("re.cpp", "	if (anaFailed(&sc->sc_card))\n		re_init(sc);\n	else\n		re_stop(sc);", "	re_init(sc);"),
         ("re.cpp", " && sc->sc_waitfails < RE_DEAD_WAITS", ""),
         ("re.cpp", "	if (sc->sc_waitfails == sc->sc_waitseen)\n		sc->sc_waitfails = 0;\n", ""),
