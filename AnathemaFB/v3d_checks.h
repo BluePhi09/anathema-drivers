@@ -25,3 +25,21 @@ static inline VRangeNext rangeNext(bool hostHas, bool taskHas)
 {
 	return hostHas ? RANGE_LOST : taskHas ? RANGE_WAITS : RANGE_FREE;
 }
+
+// Is [off, off + need) in the blob at [at, at + len)? Then where in it, for SET_SCANOUT_BLOB, which has 32 bits for that.
+static inline bool blobOffset(uint64_t off, uint64_t need, uint64_t at, uint64_t len, uint32_t *where)
+{
+	if (off < at || need > len || off - at > len - need || off - at > 0xffffffffull) return false;
+	*where = (uint32_t)(off - at);
+	return true;
+}
+
+// The place for a new entry of a table that was unlocked while the entry was made: the one that was chosen, another one when
+// something is there by now, n when all are taken.
+template <class T> static inline uint32_t placeFor(const T *t, uint32_t n, uint32_t chosen)
+{
+	if (chosen < n && !t[chosen].surface) return chosen;
+	uint32_t i = 0;
+	while (i < n && t[i].surface) i++;
+	return i;
+}

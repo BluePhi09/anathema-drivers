@@ -284,9 +284,10 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
 		uint64_t off = f.pa - g->shmPhys;
 		for (uint32_t i = 0; i < g->blobAtN && !found; i++) {
 			const VGPU::VBlobAt &a = g->blobAt[i];
-			if (off < a.off || off + f.need > a.off + a.len) continue;
+			uint32_t at = 0;
+			if (!blobOffset(off, f.need, a.off, a.len, &at)) continue;
 			s->res = a.res;
-			s->offset = off - a.off;
+			s->offset = at;
 			found = true;
 		}
 	}
@@ -547,8 +548,10 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 	b.surface = f.surface;
 	b.used = now;
 	IOLockLock(g->lock);
-	g->surfBlobs[slot] = b;
+	slot = placeFor(g->surfBlobs, SURF_BLOBS, slot);         // (another output can have taken it meanwhile)
+	if (slot < SURF_BLOBS) g->surfBlobs[slot] = b;
 	IOLockUnlock(g->lock);
+	if (slot == SURF_BLOBS) { surfBlobFree(g, b); return false; }
 	static int logged;
 	if (logged++ < 8)
 		FB_LOG("virtgpu: display pipe: surface pages as guest blob %u (%llu KiB in %u runs)", b.res, len >> 10, runs);

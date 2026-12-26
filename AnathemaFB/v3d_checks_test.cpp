@@ -21,6 +21,20 @@ int main()
 	// a range goes back only when neither the host nor a program can still have it
 	CHECK(rangeNext(false, false) == RANGE_FREE && rangeNext(false, true) == RANGE_WAITS);
 	CHECK(rangeNext(true, false) == RANGE_LOST && rangeNext(true, true) == RANGE_LOST);
+	// where a frame is in a blob: 32 bits
+	uint32_t at = 7;
+	CHECK(blobOffset(0x3000, 0x1000, 0x2000, 0x2000, &at) && at == 0x1000);
+	CHECK(!blobOffset(0x3000, 0x1001, 0x2000, 0x2000, &at) && !blobOffset(0x1000, 0x1000, 0x2000, 0x2000, &at));
+	CHECK(!blobOffset(0x3000, ~0ull, 0x2000, 0x2000, &at));
+	CHECK(blobOffset(0xffffffffull, 1, 0, 1ull << 33, &at) && at == 0xffffffffu);
+	CHECK(!blobOffset(1ull << 32, 0x1000, 0, 1ull << 33, &at));
+	// two outputs made an entry for the same empty place at the same time
+	struct { const void *surface; } t[3] = {};
+	CHECK(placeFor(t, 3, 1) == 1);
+	t[1].surface = &t;
+	CHECK(placeFor(t, 3, 1) == 0);
+	t[0].surface = t[2].surface = &t;
+	CHECK(placeFor(t, 3, 1) == 3);
 	puts(bad ? "3d checks: FAILED" : "3d checks: ok");
 	return bad != 0;
 }
