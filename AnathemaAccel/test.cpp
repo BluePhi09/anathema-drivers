@@ -106,6 +106,13 @@ int main()
 	}
 	// plain panels: Weather, and only where the processor draws
 	assert(anaPlainPanels(true, "Weather") && !anaPlainPanels(false, "Weather") && !anaPlainPanels(true, "Maps") && !anaPlainPanels(true, ""));
+	// every panel of it that captures: the cards, the edges under title bar and search field, tips. Not the one that only measures
+	assert(anaPlainKind("DynamicGridView", true) == kPlainCard && anaPlainKind("DynamicGridView", false) == kPlainCard);
+	assert(anaPlainKind("backgroundGroup-0x00007fb772767770", true) == kPlainEdge && anaPlainKind("backgroundGroup-0x1", false) == kPlainEdge);
+	assert(anaPlainKind(nullptr, true) == kPlainOwn && anaPlainKind(nullptr, false) == kSeeThrough && anaPlainKind("", false) == kSeeThrough);
+	// the small texts' light boxes come from both together, each alone is drawn right
+	assert(anaLightBox("plusL", "vibrantColorMatrix"));
+	assert(!anaLightBox(nullptr, "vibrantColorMatrix") && !anaLightBox("plusL", "gaussianBlur") && !anaLightBox("plusD", "vibrantColorMatrix"));
 	// the icon agents draw every icon of a first login: on the processor's device the Dock came twice as late. Only if the user names them
 	assert(!anaProcessorDevice(false, false, "iconservicesagent", false, 64) && anaProcessorDevice(false, false, "iconservicesagent", true, 64));
 	// the video decoder's service copies its pictures itself, unless the user names it; nobody else loses the device by this
