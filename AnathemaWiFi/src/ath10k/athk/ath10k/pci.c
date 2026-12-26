@@ -2148,6 +2148,13 @@ void ath10k_pci_flush(struct ath10k *ar)
 	ath10k_pci_buffer_cleanup(ar);
 }
 
+/* ANX: may the card use the bus. Only between "our rings are in" and "it was reset": it would go on writing where the last system, or the
+ * last start, had its buffers */
+static void ath10k_pci_bus(struct ath10k *ar, bool on)
+{
+	rtw_os_bus_master(ath10k_pci_priv(ar)->pdev->os, on);
+}
+
 static void ath10k_pci_hif_stop(struct ath10k *ar)
 {
 	struct ath10k_pci *ar_pci = ath10k_pci_priv(ar);
@@ -2174,6 +2181,7 @@ static void ath10k_pci_hif_stop(struct ath10k *ar)
 	 * before proceeding with cleanup.
 	 */
 	ath10k_pci_safe_chip_reset(ar);
+	ath10k_pci_bus(ar, false);	/* ANX: before its memory goes */
 
 	ath10k_pci_flush(ar);
 
@@ -2901,6 +2909,16 @@ static int ath10k_pci_chip_reset(struct ath10k *ar)
 	return ar_pci->pci_hard_reset(ar);
 }
 
+/* ANX: the RETRY_TIMEOUT register, as in ath10k_pci_resume() */
+static void ath10k_pci_retry_off(struct pci_dev *pdev)
+{
+	u32 val;
+
+	pci_read_config_dword(pdev, 0x40, &val);
+	if ((val & 0x0000ff00) != 0)
+		pci_write_config_dword(pdev, 0x40, val & 0xffff00ff);
+}
+
 static int ath10k_pci_hif_power_up(struct ath10k *ar,
 				   enum ath10k_firmware_mode fw_mode)
 {
@@ -2908,6 +2926,14 @@ static int ath10k_pci_hif_power_up(struct ath10k *ar,
 	int ret;
 
 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot hif power up\n");
+
+	/* ANX: the machine may have slept since; there is no other call for that here (see ath10k_pci_resume()) */
+	ath10k_pci_retry_off(ar_pci->pdev);
+	ret = ath10k_pci_force_wake(ar);
+	if (ret) {
+		ath10k_err(ar, "failed to wake up device: %d\n", ret);
+		return ret;
+	}
 
 	pcie_capability_read_word(ar_pci->pdev, PCI_EXP_LNKCTL,
 				  &ar_pci->link_ctl);
@@ -2942,6 +2968,8 @@ static int ath10k_pci_hif_power_up(struct ath10k *ar,
 		goto err_sleep;
 	}
 
+	ath10k_pci_bus(ar, true);	/* ANX: not before it has our rings; from here on it is asked through them */
+
 	ret = ath10k_pci_init_config(ar);
 	if (ret) {
 		ath10k_err(ar, "failed to setup init config: %d\n", ret);
@@ -2957,6 +2985,7 @@ static int ath10k_pci_hif_power_up(struct ath10k *ar,
 	return 0;
 
 err_ce:
+	ath10k_pci_bus(ar, false);	/* ANX */
 	ath10k_pci_ce_deinit(ar);
 
 err_sleep:
@@ -2970,6 +2999,7 @@ void ath10k_pci_hif_power_down(struct ath10k *ar)
 	/* Currently hif_power_up performs effectively a reset and hif_stop
 	 * resets the chip as well so there's no point in resetting here.
 	 */
+	ath10k_pci_bus(ar, false);	/* ANX: also where hif_stop was never reached */
 }
 
 static int ath10k_pci_hif_suspend(struct ath10k *ar)
@@ -3492,8 +3522,6 @@ static int ath10k_pci_claim(struct ath10k *ar)
 		goto err_region;
 	}
 
-	pci_set_master(pdev);
-
 #if defined(__FreeBSD__)
 	linuxkpi_pcim_want_to_use_bus_functions(pdev);
 #endif
@@ -3655,7 +3683,7 @@ static int ath10k_pci_probe(struct pci_dev *pdev,
 	case QCA6164_2_1_DEVICE_ID:
 	case QCA6174_2_1_DEVICE_ID:
 		hw_rev = ATH10K_HW_QCA6174;
-		pci_ps = true;
+		pci_ps = false;	/* ANX: the card stays awake, no power saving yet */
 		pci_soft_reset = ath10k_pci_warm_reset;
 		pci_hard_reset = ath10k_pci_qca6174_chip_reset;
 		targ_cpu_to_ce_addr = ath10k_pci_qca6174_targ_cpu_to_ce_addr;
@@ -3683,7 +3711,7 @@ static int ath10k_pci_probe(struct pci_dev *pdev,
 		break;
 	case QCA9377_1_0_DEVICE_ID:
 		hw_rev = ATH10K_HW_QCA9377;
-		pci_ps = true;
+		pci_ps = false;	/* ANX */
 		pci_soft_reset = ath10k_pci_warm_reset;
 		pci_hard_reset = ath10k_pci_qca6174_chip_reset;
 		targ_cpu_to_ce_addr = ath10k_pci_qca6174_targ_cpu_to_ce_addr;
@@ -3876,7 +3904,7 @@ static SIMPLE_DEV_PM_OPS(ath10k_pci_pm_ops,
 			 ath10k_pci_pm_resume);
 #endif
 
-static struct pci_driver ath10k_pci_driver = {
+struct pci_driver ath10k_pci_driver = {	/* ANX: not static, ath10k_card.c starts it */
 	.name = "ath10k_pci",
 	.id_table = ath10k_pci_id_table,
 	.probe = ath10k_pci_probe,

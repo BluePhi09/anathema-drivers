@@ -4793,6 +4793,41 @@ out:
 }
 
 /* Must not be called with conf_mutex held as workers can use that also. */
+/* ANX: the station code gives the card up and frees the station without another word. Nothing here may point at it after this; no command
+ * waits any more. (Its two works are never started: the calls that do so aren't in ath10k_mac.c's table) */
+void ath10k_lose_station(struct ath10k *ar, struct ieee80211_sta *sta)
+{
+	struct ath10k_peer *peer;
+	int tid;
+
+	set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+	wake_up(&ar->wmi.tx_credits_wq);
+	wake_up(&ar->htt.empty_tx_wq);
+	if (!sta)
+		return;
+
+	spin_lock_bh(&ar->data_lock);
+	list_for_each_entry(peer, &ar->peers, list)
+		if (peer->sta == sta) {
+			peer->sta = NULL;
+			memset(peer->keys, 0, sizeof(peer->keys));
+		}
+	spin_unlock_bh(&ar->data_lock);
+
+	for (tid = 0; tid < ARRAY_SIZE(sta->txq); tid++)
+		ath10k_mac_txq_unref(ar, sta->txq[tid]);
+}
+
+/* ANX: ath10k waits for reconfig_complete() after a crash, and until then takes no notice of another one. The station code starts everything
+ * anew instead: with the start the old story is over */
+void ath10k_forget_recovery(struct ath10k *ar, bool worked)
+{
+	atomic_set(&ar->pending_recovery, 0);
+	if (worked)
+		atomic_set(&ar->fail_cont_count, 0);
+	complete(&ar->driver_recovery);
+}
+
 void ath10k_drain_tx(struct ath10k *ar)
 {
 	lockdep_assert_not_held(&ar->conf_mutex);

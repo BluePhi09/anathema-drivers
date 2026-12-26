@@ -351,7 +351,10 @@ struct ath10k_mac_ops {
 	void *get_et_sset_count, *get_et_stats, *get_et_strings;
 };
 struct ieee80211_hw *ath10k_alloc_hw(size_t priv, const struct ath10k_mac_ops *ops);
+struct napi_struct;
+void ath10k_rx(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struct sk_buff *s, struct napi_struct *napi);
 #ifndef ATH10K_EXTRA_C
+#define ieee80211_rx_napi ath10k_rx				/* what the card took off comes back on first */
 #define ieee80211_ops ath10k_mac_ops
 #undef ieee80211_alloc_hw
 #define ieee80211_alloc_hw ath10k_alloc_hw

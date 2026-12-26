@@ -3662,9 +3662,10 @@ int ath10k_core_register(struct ath10k *ar,
 {
 	ar->bus_param = *bus_params;
 
-	queue_work(ar->workqueue, &ar->register_work);
+	/* ANX: here and now. Whoever starts this driver wants to know whether the card works, and may take it away again if not */
+	ath10k_core_register_work(&ar->register_work);
 
-	return 0;
+	return test_bit(ATH10K_FLAG_CORE_REGISTERED, &ar->dev_flags) ? 0 : -EIO;
 }
 EXPORT_SYMBOL(ath10k_core_register);
 
