@@ -45,10 +45,10 @@ static inline bool importRoom(const VGuestAccount *all, const VGuestAccount *a)
 
 // Fenced submissions on the device's queue. One stays there until its fence is reached, or for good when the host never answers it (a
 // hung GPU, a context the host's renderer dropped), so they may fill three quarters of the queue at most: the rest is the display's.
-// A request holds two descriptors, one of 64 KiB and more without indirect tables usually three.
+// A request holds one descriptor with indirect tables (vgPost), without them two, one of 64 KiB and more usually three.
 static inline uint32_t fenceLimit(uint32_t queueSize, bool indirect)
 {
-	return queueSize / 4 * 3 / (indirect ? 2 : 3);
+	return queueSize / 4 * 3 / (indirect ? 1 : 3);
 }
 
 // Room for one more? A program may have half of the limit, the programs of all users three quarters of it together.

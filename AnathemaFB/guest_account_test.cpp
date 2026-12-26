@@ -45,7 +45,7 @@ int main()
 	server.imports = GUEST_IMPORTS_PROGRAM;
 	CHECK(!importRoom(&e, &server));                                               // everything together
 	// fences: never the whole queue, whatever its size (two descriptors each, three without indirect tables)
-	for (uint32_t q = 8; q <= 256; q *= 2) CHECK(fenceLimit(q, true) * 2 <= q / 4 * 3 && fenceLimit(q, false) * 3 <= q / 4 * 3 && fenceLimit(q, false));
+	for (uint32_t q = 8; q <= 256; q *= 2) CHECK(fenceLimit(q, true) <= q / 4 * 3 && fenceLimit(q, false) * 3 <= q / 4 * 3 && fenceLimit(q, false));
 	const uint32_t most = fenceLimit(256, true);
 	uint32_t queued = 0, stranded = 0;
 	VGuestAccount *prog[] = {&a, &b, &c, &d};

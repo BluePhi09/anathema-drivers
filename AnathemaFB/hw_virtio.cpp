@@ -511,7 +511,8 @@ bool vgPost(VGPU *g, VReq *r)
 	if (g->asleep || g->stopped) return false;
 	uint32_t runs = r->extra ? extraRuns(r, nullptr, nullptr) : 0;
 	uint32_t total = runs + 2;
-	bool ind = g->indirect && runs;
+	// (a 3D submission may stay queued for as long as its work runs: one descriptor, so that fenceLimit counts requests)
+	bool ind = g->indirect && (runs || r->kind == K_FENCE);
 	if (runs == ~0u || (ind ? total > IND_MAX : total > g->qsize)) {
 		FB_LOG("virtio: a request of %llu bytes needs %u descriptors, more than the queue takes", r->extraLen, total);
 		return false;

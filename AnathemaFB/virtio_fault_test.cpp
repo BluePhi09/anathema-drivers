@@ -258,6 +258,34 @@ static void oddRegion()
 	}
 }
 
+// case 7: 3D work the host never finishes fills three quarters of the queue; the picture still goes out
+static void unfinishedWork()
+{
+	blobs = false; plug();
+	FBHW h;
+	CHECK(beginServed(h) && virtioStart(&h), "start");
+	answers = false;                        // (what is posted now stays on the queue)
+	IOLockLock(dev->lock);
+	vgReap(dev);
+	uint16_t free0 = dev->numFree;
+	uint32_t n = dev->qsize / 4 * 3, posted = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		VReq *r = vgReqGet(dev);
+		if (!r) break;
+		*(Hdr *)r->va = vgHdr(0x0207);
+		r->reqLen = r->respLen = sizeof(Hdr); r->kind = K_FENCE;
+		if (!vgPost(dev, r)) { vgReqPut(dev, r); break; }
+		posted++;
+	}
+	IOLockUnlock(dev->lock);
+	CHECK(posted == n && free0 - dev->numFree == (int)n, "%u of %u submissions queued on %d descriptors", posted, n, free0 - dev->numFree);
+	uint64_t t = kit::now;
+	((uint32_t *)headOf(&h)->fbva)[5] ^= 1;
+	bool sent = false;
+	CHECK(virtioRefresh(&h, &sent) && sent && secs(t) < 1, "the picture waits %.0f s for 3D", secs(t));
+	end(h);
+}
+
 // cases 1 and 8: a start that failed is undone by free alone; the device must be off before its memory goes
 static void failedStart()
 {
@@ -427,7 +455,7 @@ int main(int argc, char **argv)
 {
 	const char *only = argc > 1 ? argv[1] : "";
 	struct { const char *n; std::function<void()> f; } t[] = {
-		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion},
+		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
 		{"asleep", asleep}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
