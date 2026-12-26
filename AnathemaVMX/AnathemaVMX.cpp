@@ -193,6 +193,8 @@ private:
     bool noTso, noLro, forwarding, lro;
     bool legacy, activeMask, needReset, saidOdd;
     bool versions;       /* the device was told which versions we speak; it forgets that when it loses its power */
+    bool counts;         /* it has written its counters for us before, see askCounters() */
+    uint32_t silent;     /* seconds in a row it did not */
     AnaCard card;        /* is it there, when to try again */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     const char *intrName;
@@ -220,6 +222,9 @@ private:
     bool wantLro() const { return !noLro && !promisc && !forwarding; }
     bool isForwarding();
     void updateLink();
+    void askCounters();
+    bool counted();
+    bool takesUs();
     bool hwInit();
     void hwStop();
     void maskIntr();
@@ -453,6 +458,35 @@ void AnathemaVMX::maskIntr() {
     wr0(VMXNET3_BAR0_IMASK(0), 1);
 }
 
+/*
+ * Does the device still work for us? Its registers can't tell: what we gave it can't be read back, and one that lost its power
+ * for a moment, or whose registers never change again, answers like a healthy one. But only a device that knows where our memory
+ * is can write its counters there, so it is asked for them once a second, as FreeBSD's vmxnet3_update_admin_status does. The
+ * place is filled with ones first. A device that never wrote any is not judged by it.
+ */
+void AnathemaVMX::askCounters() {
+    memset(&ts->stats, 0xff, sizeof(ts->stats));
+    writeCmd(VMXNET3_CMD_GET_STATS);
+}
+
+bool AnathemaVMX::counted() {
+    ringBarrier();
+    const uint8_t *p = (const uint8_t *)&ts->stats;
+    for (size_t i = 0; i < sizeof(ts->stats); i++)
+        if (p[i] != 0xff) return counts = true;
+    return false;
+}
+
+/* right after its start, so that no link is announced for nothing */
+bool AnathemaVMX::takesUs() {
+    askCounters();
+    for (int i = 0; !counted(); i++) {
+        if (i == 20) return !counts;
+        anaWait(&card, 1000);
+    }
+    return true;
+}
+
 /* vmxnet3_stop */
 void AnathemaVMX::hwStop() {
     running = false;
@@ -486,7 +520,16 @@ bool AnathemaVMX::hwInit() {
         updateLink();
         return false;
     }
+    if (!takesUs()) {
+        if (anaFailed(&card)) LOG("the device does not take our settings, trying again now and then");
+        hwStop();
+        versions = false;
+        updateLink();
+        return false;
+    }
     running = true;
+    silent = 0;
+    askCounters();
     wr0(VMXNET3_BAR0_RXH1(0), 0);
     wr0(VMXNET3_BAR0_RXH2(0), 0);
     ringBarrier();
@@ -796,6 +839,16 @@ void AnathemaVMX::tick(IOTimerEventSource *src) {
         if (anaFailed(&card)) LOG("the device does not answer any more");
         running = versions = false;
         updateLink();
+    }
+    if (running && !needReset) {
+        silent = counted() || !counts ? 0 : silent + 1;
+        if (silent >= 2) {
+            if (anaFailed(&card)) LOG("the device lost its settings, starting it again");
+            running = versions = false;
+            updateLink();
+        } else {
+            askCounters();
+        }
     }
     if (running) {
         interrupt(NULL, 0);
