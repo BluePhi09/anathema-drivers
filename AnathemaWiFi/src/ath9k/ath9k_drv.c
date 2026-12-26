@@ -71,7 +71,7 @@ struct ath9k {
 	struct { u8 key[16], mac[6]; bool on; } keys[PAIR_SLOT + 1];
 	u8 bssid[6];
 	u16 aid, own_sn;
-	bool up, muted, gone, mastered, irq, assoc, all_beacons, short_slot, cal_done, restarting;
+	bool up, muted, gone, mastered, irq, assoc, all_beacons, short_slot, cal_done, restarting, fatal;
 	u8 pumping, again;
 	s8 signal;
 	u64 heard_ns, cal_ns;
@@ -116,12 +116,9 @@ static struct buf *take_first(struct list *l)
 }
 static void put_by_sn(struct tid *t, struct buf *b)
 {
-	struct buf **at = &t->waiting.first, *last = NULL;
-	while (*at && a9k_sn_diff(b->sn, (*at)->sn) < 2048) {
-		last = *at;
+	struct buf **at = &t->waiting.first;
+	while (*at && a9k_sn_diff(b->sn, (*at)->sn) < 2048)
 		at = &(*at)->next;
-	}
-	(void)last;
 	b->next = *at;
 	*at = b;
 	if (!b->next)
@@ -203,11 +200,7 @@ static void tell(void)
 }
 
 /* ---- sending ---- */
-static u16 basic_code(struct a9k_choice *c)
-{
-	*c = (struct a9k_choice){ { A9K_BASIC, A9K_BASIC, A9K_BASIC, A9K_BASIC }, { 10, 0, 0, 0 } };
-	return 0;
-}
+static void basic_code(struct a9k_choice *c) { *c = (struct a9k_choice){ { A9K_BASIC, A9K_BASIC, A9K_BASIC, A9K_BASIC }, { 10, 0, 0, 0 } }; }
 static struct a9k_rate plain_rate(void)
 {
 	static const struct a9k_rate one = { 0x1b, .cck = true, .kbps100 = 10 }, six = { 0x0b, .kbps100 = 60 };
@@ -276,7 +269,6 @@ static bool own_frame(struct sk_buff *skb, u8 kind, u8 ac)
 static bool send_bar(u8 tid)
 {
 	struct tid *t = &A->t[tid];
-	struct queue *q = &A->q[t->ac];
 	struct buf *b = buf_get(true);
 	struct a9k_choice c;
 	u16 v;
@@ -296,7 +288,6 @@ static bool send_bar(u8 tid)
 	b->tid = tid;
 	t->bar = false;
 	basic_code(&c);
-	(void)q;
 	send_ppdu(t->ac, b, 1, &c, NULL, 0);
 	return true;
 }
@@ -715,7 +706,7 @@ static int channel(u16 freq, bool ht, int ht40, int max_dbm)
 /* throw everything away that isn't on the air yet, and what is as well */
 static void drop_all(const char *why)
 {
-	bool busy = false, have = false;
+	bool busy = false;
 	struct buf *b;
 	if (A->up)
 		tx_reports();
@@ -735,7 +726,6 @@ static void drop_all(const char *why)
 				finish(b, false);
 		A->pumping--;
 	}
-	(void)have;
 	pump();
 	tell();
 }
@@ -755,7 +745,7 @@ static irqreturn_t interrupt(int irq, void *arg)
 	}
 	if (what & A9K_INT_FATAL) {
 		mod_delayed_work(NULL, &A->tick, 0);
-		A->again |= 2;
+		A->fatal = true;
 	}
 	/* off until the rings are read; switched on again it says at once what came meanwhile */
 	a9k_hal_int_off(A->hal);
@@ -800,6 +790,10 @@ static void tick(struct work_struct *w)
 	ieee80211_queue_delayed_work(A->hw, &A->tick, TICK_MS);
 	if (!a9k_hal_there(A->hal))
 		return gone("no answer");
+	if (A->fatal) {
+		A->fatal = false;
+		return restart("the chip reports a fatal fault");
+	}
 	/* a lost interrupt costs a tenth of a second, not the connection */
 	napi_schedule(&A->napi);
 	rtw_os_kick();
@@ -1250,3 +1244,298 @@ static const struct ieee80211_ops ops = {
 	.add_chanctx = op_add_ctx, .remove_chanctx = op_remove_ctx, .change_chanctx = op_change_ctx, .assign_vif_chanctx = op_assign,
 	.unassign_vif_chanctx = op_unassign, .sta_statistics = op_statistics,
 };
+
+/* ---- the world's rules: the station's table first, then what the card's own memory forbids ---- */
+static void world(struct wiphy *w, struct regulatory_request *q)
+{
+	(void)q;
+	for (int b = 0; b < 2; b++) {
+		struct ieee80211_supported_band *band = w->bands[b ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ];
+		for (int i = 0; band && i < band->n_channels; i++) {
+			struct ieee80211_channel *c = &band->channels[i];
+			if (c->max_reg_power & 0x100)
+				c->flags |= IEEE80211_CHAN_NO_IR;
+			if (c->max_reg_power & 0x200)
+				c->flags |= IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR;
+			c->max_power = min(c->max_power, c->max_reg_power & 0xff);
+		}
+	}
+}
+
+static struct ieee80211_rate bitrates[12] = {
+	{ .bitrate = 10 }, { .bitrate = 20 }, { .bitrate = 55 }, { .bitrate = 110 }, { .bitrate = 60 }, { .bitrate = 90 }, { .bitrate = 120 }, { .bitrate = 180 },
+	{ .bitrate = 240 }, { .bitrate = 360 }, { .bitrate = 480 }, { .bitrate = 540 },
+};
+static int bands(void)
+{
+	struct a9k_channel *c = rtw_kzalloc(sizeof *c * 80);
+	int n = c ? a9k_hal_channels(A->hal, c, 80) : 0, all = 0;
+	for (int b = 0; b < 2; b++) {
+		struct ieee80211_supported_band *band = &A->band[b];
+		struct ieee80211_sta_ht_cap *h = &band->ht_cap;
+		bool wide = false;
+		band->band = b ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+		band->channels = A->chan[b];
+		band->bitrates = bitrates + (b ? 4 : 0);
+		band->n_bitrates = b ? 8 : 12;
+		for (int i = 0; i < n; i++) {
+			struct ieee80211_channel *x = &A->chan[b][band->n_channels];
+			if ((c[i].freq > 5000) != b || band->n_channels == 40)
+				continue;
+			x->band = band->band;
+			x->center_freq = c[i].freq;
+			x->hw_value = (u16)(b ? (c[i].freq - 5000) / 5 : c[i].freq == 2484 ? 14 : (c[i].freq - 2407) / 5);
+			/* what the card itself says; world() puts it on top of the table's */
+			x->max_reg_power = (c[i].max_dbm > 0 ? c[i].max_dbm : 0) | (c[i].passive ? 0x100 : 0) | (c[i].radar ? 0x200 : 0);
+			x->max_power = c[i].max_dbm;
+			x->flags = (c[i].ht40_up ? 0 : IEEE80211_CHAN_NO_HT40PLUS) | (c[i].ht40_down ? 0 : IEEE80211_CHAN_NO_HT40MINUS);
+			wide |= c[i].ht40_up || c[i].ht40_down;
+			band->n_channels++;
+		}
+		if (A->info.ht) {
+			h->ht_supported = true;
+			h->cap = (u16)((wide ? IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 : 0) | (A->info.ht20_sgi ? IEEE80211_HT_CAP_SGI_20 : 0) |
+				       (A->info.rx_stbc ? 1 << IEEE80211_HT_CAP_RX_STBC_SHIFT : 0) | (b ? 0 : IEEE80211_HT_CAP_DSSSCCK40));
+			h->ampdu_factor = 3;
+			h->ampdu_density = 6;
+			for (int i = 0; i < __builtin_popcount(A->info.rx_chains) && i < 3; i++)
+				h->mcs.rx_mask[i] = 0xff;
+			h->mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+		}
+		if (band->n_channels)
+			A->hw->wiphy->bands[band->band] = band;
+		all += band->n_channels;
+	}
+	kfree(c);
+	return all ? 0 : -EIO;
+}
+
+/* memory for the card: in pieces of more than a page (a single page may come from above 4 GB whatever one asks for), each looked at */
+static u8 *chunk(size_t n, u32 *bus)
+{
+	u64 at = 0;
+	u8 *p;
+	if (A->n_dma == ARRAY_SIZE(A->dma) || !(p = rtw_os_dma_alloc(n, &at, &A->dma[A->n_dma])))
+		return NULL;
+	A->n_dma++;
+	if (at + n > 0x100000000ull || (at & 127)) {
+		LOG("memory at 0x%llx is out of the card's reach\n", (unsigned long long)at);
+		return NULL;
+	}
+	*bus = (u32)at;
+	return p;
+}
+static bool memory(void)
+{
+	u32 bus = 0, left = 0;
+	u8 *p = NULL;
+	for (int i = 0; i < BUFS; i++, p += BUF_SIZE, bus += BUF_SIZE, left -= BUF_SIZE) {
+		if (!left && !(left = CHUNK, p = chunk(CHUNK, &bus)))
+			return false;
+		A->bufs[i].va = p;
+		A->bufs[i].bus = bus;
+	}
+	left = 0;
+	for (int i = 0; i < BUFS; i++, p += A9K_DESC_STRIDE, bus += A9K_DESC_STRIDE, left -= A9K_DESC_STRIDE) {
+		if (!left && !(left = CHUNK, p = chunk(CHUNK, &bus)))
+			return false;
+		A->bufs[i].desc = p;
+		A->bufs[i].desc_bus = bus;
+		buf_put(&A->bufs[i]);
+	}
+	left = 0;
+	for (int i = 0; i < RX_ALL; i++, p += RX_SIZE, bus += RX_SIZE, left -= RX_SIZE) {
+		struct rx_ring *g = &A->rx[i >= RX_HIGH];
+		if (!left && !(left = CHUNK, p = chunk(CHUNK, &bus)))
+			return false;
+		g->b[g->size++] = (struct rx_buf){ p, bus };
+	}
+	for (int low = 0; low < 2; low++)
+		A->rx[low].depth = min(A->info.rx_depth[low], A->rx[low].size);
+	if (!(p = chunk(CHUNK, &bus)))
+		return false;
+	a9k_hal_status_ring(A->hal, p, bus, TS_ENTRIES);
+	return true;
+}
+
+static void clean_up(void)
+{
+	struct ieee80211_hw *hw = A->hw;
+	if (A->mastered || A->hal)
+		rtw_os_bus_master(A->pdev->os, false);
+	if (A->irq)
+		devm_free_irq(&A->pdev->dev, A->pdev->irq, A);
+	if (A->hal)
+		a9k_hal_detach(A->hal);
+	while (A->n_dma)
+		rtw_os_dma_free(A->dma[--A->n_dma]);
+	A = NULL;
+	ieee80211_free_hw(hw);
+}
+
+static int probe_card(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	static const struct ieee80211_iface_limit limit = { 1, BIT(NL80211_IFTYPE_STATION) };
+	static const struct ieee80211_iface_combination combination = { &limit, 1, 1, 1 };
+	static const struct { int aifs, lo, hi, txop; } usual[A9K_QUEUES] = { { 3, 15, 1023, 0 }, { 7, 15, 1023, 0 }, { 2, 7, 15, 3008 }, { 2, 3, 7, 1504 } };
+	struct ieee80211_hw *hw;
+	int ret;
+	(void)id;
+	if (A)
+		return -EBUSY;
+	if (!(hw = ieee80211_alloc_hw(sizeof *A, &ops)))
+		return -ENOMEM;
+	A = hw->priv;
+	A->hw = hw;
+	A->pdev = pdev;
+	A->signal = -95;
+	pci_set_drvdata(pdev, hw);
+	if ((ret = a9k_hal_attach(&A->hal, pdev->os, pdev->device, &A->info))) {
+		LOG("the chip doesn't let itself be set up: %d\n", ret);
+		A->hal = NULL;
+		clean_up();
+		return -EIO;
+	}
+	LOG("AR9300 family, card %04x, chip %x revision %x, chains %x/%x, %pM\n", pdev->device, A->info.mac_version, A->info.mac_revision,
+	    A->info.tx_chains, A->info.rx_chains, A->info.mac);
+	for (int i = 0; i < TIDS; i++)
+		A->t[i].ac = A9K_AC_BE;
+	for (int ac = 0; ac < A9K_QUEUES; ac++) {
+		struct queue *q = &A->q[ac];
+		if ((q->hw = a9k_hal_queue(A->hal, ac)) < 0)
+			goto no;
+		q->aifs = usual[ac].aifs; q->cw_min = usual[ac].lo; q->cw_max = usual[ac].hi; q->txop = usual[ac].txop;
+	}
+	ret = -ENOMEM;
+	if (!memory())
+		goto fail;
+	if ((ret = bands()))
+		goto fail;
+	INIT_DELAYED_WORK(&A->tick, tick);
+	INIT_DELAYED_WORK(&A->scan_work, scan_step);
+	netif_napi_add(NULL, &A->napi, poll);
+	ieee80211_hw_set(hw, SIGNAL_DBM);
+	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
+	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+	if (A->info.ht)
+		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	hw->queues = 4;
+	hw->max_rx_aggregation_subframes = hw->max_tx_aggregation_subframes = 64;
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	hw->wiphy->available_antennas_tx = A->info.tx_chains;
+	hw->wiphy->available_antennas_rx = A->info.rx_chains;
+	hw->wiphy->max_scan_ssids = 4;
+	hw->wiphy->max_scan_ie_len = 512;
+	hw->wiphy->iface_combinations = &combination;
+	hw->wiphy->n_iface_combinations = 1;
+	hw->wiphy->reg_notifier = world;
+	memcpy(hw->wiphy->perm_addr, A->info.mac, 6);
+	strscpy(hw->wiphy->fw_version, "none", sizeof hw->wiphy->fw_version);
+	if ((ret = devm_request_threaded_irq(&pdev->dev, pdev->irq, interrupt, NULL, 0, "ath9k", A)))
+		goto fail;
+	A->irq = true;
+	if ((ret = ieee80211_register_hw(hw)))
+		goto fail;
+	return 0;
+no:	ret = -EIO;
+fail:	LOG("not set up: %d\n", ret);
+	clean_up();
+	return ret;
+}
+static void remove_card(struct pci_dev *pdev)
+{
+	(void)pdev;
+	if (!A)
+		return;
+	ieee80211_unregister_hw(A->hw);
+	if (A->up)
+		op_stop(A->hw, false);
+	cancel_delayed_work_sync(&A->tick);
+	cancel_delayed_work_sync(&A->scan_work);
+	clean_up();
+}
+static void shutdown_card(struct pci_dev *pdev)
+{
+	(void)pdev;
+	if (A)
+		op_stop(A->hw, false);
+}
+
+/* the station gives the card up and frees everything it had lent us, without another word: nothing of it may be touched afterwards */
+void ath9k_given_up(struct ieee80211_hw *hw);
+void ath9k_given_up(struct ieee80211_hw *hw)
+{
+	if (!A || hw != A->hw)
+		return;
+	if (A->up)
+		op_stop(hw, false);
+	else {
+		cancel_delayed_work(&A->tick);
+		cancel_delayed_work(&A->scan_work);
+		drop_all("given up");
+	}
+	A->gone = true;
+	A->scan.req = NULL;
+	A->sta = NULL;
+	A->vif = NULL;
+	for (int i = 0; i < TIDS; i++)
+		A->t[i].txq = NULL;
+}
+
+/* ---- what the station asks about the card ---- */
+void rtw_watch_start(struct ieee80211_hw *hw);
+bool rtw_firmware_silent(struct ieee80211_hw *hw);
+u8 rtw_command_number(struct ieee80211_hw *hw);
+bool rtw_address_told(u8 since);
+bool rtw_address_speaks(void);
+bool rtw_mute(struct ieee80211_hw *hw);
+bool rtw_tx_idle(struct ieee80211_hw *hw);
+u32 rtw_take_back(struct ieee80211_hw *hw);
+void rtw_watch_start(struct ieee80211_hw *hw) { (void)hw; }
+bool rtw_firmware_silent(struct ieee80211_hw *hw) { (void)hw; return A && A->gone; }	/* it has none; but it can stop answering */
+u8 rtw_command_number(struct ieee80211_hw *hw) { (void)hw; return 0; }
+bool rtw_address_told(u8 since) { (void)since; return true; }			/* a key is a few registers: it counts at once */
+bool rtw_address_speaks(void) { return true; }
+bool rtw_mute(struct ieee80211_hw *hw)
+{
+	(void)hw;
+	A->muted = true;
+	if (A->up)
+		a9k_hal_tx_stop(A->hal, ~0u);
+	return A->up && a9k_hal_there(A->hal);
+}
+bool rtw_tx_idle(struct ieee80211_hw *hw)
+{
+	(void)hw;
+	for (int ac = 0; ac < A9K_QUEUES && A->up; ac++)
+		if (a9k_hal_tx_pending(A->hal, A->q[ac].hw))
+			return false;
+	return true;
+}
+u32 rtw_take_back(struct ieee80211_hw *hw)
+{
+	u32 n = 0;
+	(void)hw;
+	if (!A->up)
+		return 0;
+	tx_reports();
+	A->pumping++;
+	for (int ac = 0; ac < A9K_QUEUES; ac++)
+		while (A->q[ac].n && !a9k_hal_tx_pending(A->hal, A->q[ac].hw)) {
+			n += A->q[ac].p[A->q[ac].head].n;
+			ppdu_done((u8)ac, NULL);
+		}
+	A->pumping--;
+	pump();
+	return n;
+}
+
+/* ---- the cards ---- */
+static const struct pci_device_id cards[] = {
+	{ PCI_DEVICE(0x168c, 0x0030) }, { PCI_DEVICE(0x168c, 0x0032) }, { PCI_DEVICE(0x168c, 0x0033) },
+	{ PCI_DEVICE(0x168c, 0x0034) }, { PCI_DEVICE(0x168c, 0x0036) }, { PCI_DEVICE(0x168c, 0x0037) }, {}
+};
+static const struct pci_driver driver = { .name = "ath9k", .id_table = cards, .probe = probe_card, .remove = remove_card, .shutdown = shutdown_card };
+extern const struct pci_driver *const ath9k_pci_driver_any;
+const struct pci_driver *const ath9k_pci_driver_any = &driver;
