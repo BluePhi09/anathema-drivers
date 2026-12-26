@@ -249,8 +249,9 @@ A backend for the Wi-Fi 4 cards of older laptops, `../AnathemaWiFi/src/ath9k`: A
 Realtek backend uses. No firmware and no switch: both builds always have it. Tests, without a card or macOS: `test/ath9k/run.sh`, and
 `test/ath9k/mutants.sh`, which takes out one rule of the driver at a time and expects the tests to notice.
 
-**Never ran on a card, nor in macOS. Tested only against a made-up card in a host program**: attach, scan, join, encrypted frames both ways,
-aggregates with losses, new keys, lost reports and interrupts, a transmitter that stands still, a card pulled out. That proves the driver's
+**Never ran on a card. Tested only against a made-up card in a host program**: attach, scan, join, encrypted frames both ways,
+aggregates with losses, new keys, lost reports and interrupts, a transmitter that stands still, a card pulled out. In macOS 27.3 it was only
+seen to load (AnathemaWiFi) and to refuse a device of QEMU's that is no Wi-Fi card (test build that took it for one). That proves the driver's
 own logic and that it keeps to the rules we know, not that a radio is heard. The older cards of the same maker (AR9285, AR9287 and earlier) are other
 chips and not covered.
 
