@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -r "$T"' EXIT
 bash ./glue_parts.sh "$T"
 # hw_test.cpp brings the bit of IOKit it needs itself
-for f in IOKit/IOLib.h IOKit/IOMemoryDescriptor.h IOKit/IOBufferMemoryDescriptor.h IOKit/pci/IOPCIDevice.h IOKit/IOReturn.h libkern/OSAtomic.h; do
+for f in IOKit/IOLib.h IOKit/IOMemoryDescriptor.h IOKit/IOBufferMemoryDescriptor.h IOKit/pci/IOPCIDevice.h IOKit/IOReturn.h IOKit/IOLocks.h IOKit/IOPlatformExpert.h libkern/OSAtomic.h; do
 	mkdir -p "$T/kit/${f%/*}"; : > "$T/kit/$f"
 done
 for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do

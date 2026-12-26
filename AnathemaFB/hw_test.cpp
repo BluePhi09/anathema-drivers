@@ -18,7 +18,7 @@ typedef int IOInterruptState;
 typedef struct Thread *thread_t;
 typedef int task_t;
 enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1 };
-enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress2 = 0x18, kIOMapInhibitCache = 1, kIOMapWriteCombineCache = 2,
+enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress1 = 0x14, kIOPCIConfigBaseAddress2 = 0x18, kIOMapInhibitCache = 1, kIOMapWriteCombineCache = 2,
        kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryIncoherentIOFlush = 1, kIOMemoryMapperNone = 0 };
 static const task_t kernel_task = 0;
 static void IOLog(const char *, ...) {}
@@ -51,9 +51,10 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
 	void *getBytesNoCopy() { return b.data(); }
 };
-struct IOMemoryMap : OSObject {};
+struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
 struct IODeviceMemory : OSObject { uint64_t pa = 0xd0000000, len = 256u << 20; uint64_t getPhysicalAddress() { return pa; } uint64_t getLength() { return len; } };
-struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } void setMemoryEnable(bool) {} };
+struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } void setMemoryEnable(bool) {}
+	void setIOEnable(bool) {} uint32_t configRead32(int) { return 0; } IOMemoryMap *mapDeviceMemoryWithRegister(int, int) { return nullptr; } };
 
 struct IOLock {};
 static IOLock aLock;
@@ -72,6 +73,24 @@ static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = 
 #include "hw_intel.cpp"
 namespace vga {                      // its register names are Intel's too
 #include "hw_bochs.cpp"
+}
+#include "edid_make.h"
+#include "svga_core.h"
+#include <new>
+struct PE_Video { uint64_t v_baseAddr, v_width, v_height; };
+struct IOPlatformExpert { int getConsoleInfo(PE_Video *) { return 1; } };
+struct IOService { static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
+#define IOMallocPageable(n, a) malloc(n)
+#define IOFreePageable(p, n) free(p)
+static const int page_size = 4096;
+// a VMware card behind its two ports; away: it answers with ones, as one that has no power yet
+static uint32_t cardReg[1024], cardAt;
+static bool cardAway;
+static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!cardAway) cardReg[cardAt] = v; } else cardAt = v; }
+static uint32_t in32(uint16_t) { return cardAway ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
+#define SVGA_TEST_PORTS
+namespace vmw {
+#include "hw_svga.cpp"
 }
 
 static std::vector<uint32_t> regs;
@@ -236,6 +255,33 @@ static void testBochs()
 	CHECK(!vga::bochsProbe(&h));
 }
 
+// a card that answers only some time after the wake gets its mode then; one that never answers is left alone after ten tries
+static void testSvgaWake()
+{
+	static uint32_t ring[65536 / 4];
+	for (uint32_t late : {0u, 200u, 100000u}) {
+		FBHW h = FBHW{};
+		vmw::Svga s;
+		memset(cardReg, 0, sizeof(cardReg));
+		cardReg[kSvgaRegMaxWidth] = 2560; cardReg[kSvgaRegMaxHeight] = 1600; cardReg[kSvgaRegVramSize] = 16 << 20;
+		cardReg[kSvgaRegMemSize] = sizeof(ring); cardReg[kSvgaRegMemRegs] = 293;
+		s.io.port = 0x10; s.io.fifo = ring; s.io.fifoBytes = sizeof(ring); s.lock = &aLock; s.card.vram = 16 << 20;
+		h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
+		h.modes[0].srcW = 1280; h.modes[0].srcH = 800; h.modeCount = 1;
+		CHECK(vmw::svgaWake(&h));
+		vmw::svgaSleep(&h);
+		cardReg[kSvgaRegEnable] = cardReg[kSvgaRegWidth] = 0;
+		cardAway = late;
+		CHECK(vmw::svgaWake(&h) == !late);
+		bool sent = false;
+		for (uint32_t i = 0; i < 1000; i++) { if (i == late) cardAway = false; vmw::svgaRefresh(&h, &sent); }
+		CHECK(s.card.up == (late < 1000) && s.card.vram == 16u << 20);
+		CHECK(late > 1000 || (cardReg[kSvgaRegWidth] == 1280 && cardReg[kSvgaRegEnable] & 1));
+		CHECK(!s.again && !s.wakes);
+		cardAway = false;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -244,5 +290,6 @@ int main(int argc, char **argv)
 	if (!only || only == 3) testClockRace();
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
+	if (!only || only == 6) testSvgaWake();
 	printf("hw: ok\n");
 }

@@ -6,8 +6,10 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 
+#ifndef SVGA_TEST_PORTS          // hw_test.cpp plays the card behind them
 static inline void out32(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
 static inline uint32_t in32(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+#endif
 
 struct SvgaPorts {
 	uint16_t port;
@@ -32,9 +34,10 @@ struct Svga {
 	uint32_t asked;                // first of the three mode places for sizes asked for
 	uint32_t last;                 // which of them was used last
 	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
+	uint32_t wakes;                // tries left for a card that did not come back after a sleep
 	SvgaStats st;
 	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), drawnW(0), drawnH(0), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
-	         watching(false), asked(0), last(2), again(0), resets(0), st() {}
+	         watching(false), asked(0), last(2), again(0), resets(0), wakes(0), st() {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
@@ -108,6 +111,7 @@ static bool setMode(FBHW *h, uint32_t idx)
 	if (!s->card.setMode(m.srcW, m.srcH)) { FB_LOG("svga: mode %ux%u refused", m.srcW, m.srcH); return false; }
 	h->stride = s->card.stride;
 	h->curMode = idx;
+	s->wakes = 0;
 	// Rows of another width would stand there torn until WindowServer draws, and with the display dark it doesn't.
 	// Waking up in the same size keeps the picture.
 	if (s->vram && (s->drawnW != m.srcW || s->drawnH != m.srcH)) bzero(s->vram, (size_t)m.srcW * m.srcH * 4);
@@ -199,16 +203,25 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh)
 	return true;
 }
 
+static bool wakeCard(FBHW *h)
+{
+	Svga *s = S(h);
+	const uint32_t vram = s->card.vram;
+	const bool ok = s->card.probe() && s->card.vram >= vram;
+	s->card.vram = vram;                                           // never more than what was mapped at the start
+	return ok && setMode(h, h->curMode);
+}
+
 bool svgaWake(FBHW *h)
 {
 	h->pci->setMemoryEnable(true);
 	h->pci->setIOEnable(true);
 	Svga *s = S(h);
 	IOLockLock(s->lock);
-	const uint32_t vram = s->card.vram;
-	const bool ok = s->card.probe() && s->card.vram >= vram;
-	s->card.vram = vram;                                           // never more than what was mapped at the start
-	const bool set = ok && setMode(h, h->curMode);
+	const bool set = wakeCard(h);
+	// macOS sets no mode after a wake, so without another try the picture stood still from here on
+	s->wakes = set ? 0 : 10;
+	s->again = set ? 0 : 60;
 	IOLockUnlock(s->lock);
 	return set;
 }
@@ -218,7 +231,7 @@ void svgaSleep(FBHW *h)
 	Svga *s = S(h);
 	IOLockLock(s->lock);
 	s->card.up = false;            // no command until svgaWake has made a new ring
-	s->again = 0;
+	s->again = s->wakes = 0;
 	IOLockUnlock(s->lock);
 }
 
@@ -227,7 +240,12 @@ void svgaRefresh(FBHW *h, bool *sent)
 {
 	Svga *s = S(h);
 	IOLockLock(s->lock);
-	if (!s->card.up && s->again && !--s->again) setMode(h, h->curMode);
+	if (!s->card.up && s->again && !--s->again) {
+		if (!s->wakes) setMode(h, h->curMode);
+		else if (wakeCard(h)) { FB_LOG("svga: the card is back after the sleep"); }
+		else if (--s->wakes) s->again = 60;
+		else FB_LOG("svga: the card did not come back after the sleep");
+	}
 	if (s->card.up && !s->watching) {
 		const uint64_t t0 = mach_absolute_time();
 		SvgaRect r[16] = {{0, 0, s->card.width, s->card.height}};
