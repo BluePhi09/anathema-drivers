@@ -23,11 +23,12 @@ struct AnxBackToStrong {
 	enum : int { kWeak = -75, kBetter = 12, kFine = -70 };
 	enum : uint32_t {
 		kLookMs = 10000, kLookMaxMs = 30000,    /* between two looks; longer each time one finds nothing */
-		kAgainMs = 5000,                        /* the second look after a first that found one */
+		kAgainMs = 4000,                        /* the second look after a first that found one: the next tick */
 		kAllMs = 30000, kAllMaxMs = 300000,     /* between two looks on every channel, not only where the name was heard */
 		kPauseMs = 60000, kPauseMaxMs = 600000, /* after a move */
 		kCalmMs = 1800000,                      /* no move for this long: the next pause is a short one again */
 		kLeftAloneMs = 600000, kLeftAloneMaxMs = 36000000,
+		kHelpMs = 10000,                        /* macOS is shown the way to the new one no longer than this */
 		kCameBackMs = 20000,                    /* macOS takes a second or two; later than this it wasn't macOS by itself */
 		kLookLostMs = 15000,                    /* a card that never says that its scan has ended */
 	};
@@ -54,6 +55,8 @@ struct AnxBackToStrong {
 	/* the moves */
 	uint8_t target[6] = {};
 	bool moved = false, awaiting = false;
+	bool helping = false;
+	uint8_t bestChannel = 0, targetChannel = 0;
 	uint64_t movedMs = 0, notBeforeMs = 0;
 	uint32_t pause = kPauseMs;
 	uint8_t stray[32] = {}, strayLen = 0;   /* the network macOS did not come back to: it may be told not to join it itself */
@@ -78,7 +81,7 @@ struct AnxBackToStrong {
 			else
 				forgive(target);
 		}
-		awaiting = false;
+		awaiting = helping = false;
 		if (!same) {
 			memset(channels, 0, sizeof channels);
 			others = false;
@@ -100,7 +103,7 @@ struct AnxBackToStrong {
 	/* the link is over, whoever ended it: a scan that still runs decides nothing any more */
 	void gone() { linked = listening = false; hits = 0; }
 	/* somebody left, or switched off: when the next join comes says nothing about the last move */
-	void left() { gone(); awaiting = false; }
+	void left() { gone(); awaiting = helping = false; }
 
 	/* every 5 s while connected, with the signal in dBm (0: the card doesn't know). True: look now, with request() */
 	bool tick(int rssi, uint64_t now)
@@ -135,6 +138,21 @@ struct AnxBackToStrong {
 				q->channels[q->nChannels++] = (uint8_t)c;
 	}
 
+	/*
+	 * After a loss macOS first listens on the channel it was on, and joins again what it hears there: the weak one
+	 * we just left. So its scans take in the channel of the new one; of two it hears it takes the stronger.
+	 */
+	void lead(anxwifi::WiFiScanRequest *q, uint64_t now)
+	{
+		helping = helping && now - movedMs < kHelpMs;
+		if (!helping || !q->nChannels || q->nChannels >= anxwifi::kWiFiMaxScanChannels)
+			return;         /* 0: every channel */
+		for (int i = 0; i < q->nChannels; i++)
+			if (q->channels[i] == targetChannel)
+				return;
+		q->channels[q->nChannels++] = targetChannel;
+	}
+
 	/* a scan starts, ours or one macOS asked for */
 	void begin() { listening = linked && !off; ownHeard = best = 0; }
 	/* it was cut short: what it didn't hear says nothing */
@@ -158,6 +176,7 @@ struct AnxBackToStrong {
 		if ((best && r.rssi <= best) || leftAlone(r.bssid, now))
 			return;
 		best = r.rssi;
+		bestChannel = r.channel;
 		memcpy(bestBssid, r.bssid, 6);
 	}
 
@@ -197,9 +216,10 @@ struct AnxBackToStrong {
 			pause = kPauseMs;
 		notBeforeMs = now + pause;
 		pause = 2 * pause > kPauseMaxMs ? (uint32_t)kPauseMaxMs : 2 * pause;
-		moved = awaiting = true;
+		moved = awaiting = helping = true;
 		movedMs = now;
 		memcpy(target, bestBssid, 6);
+		targetChannel = bestChannel;
 		hits = 0;
 		return true;
 	}

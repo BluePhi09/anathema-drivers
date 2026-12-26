@@ -26,6 +26,9 @@ the threshold is 5 dB lower|H|s/kWeak = -75/kWeak = -82/
 7 dB are enough|H|s/kBetter = 12/kBetter = 7/
 one look is enough|H|s/\+\+hits < 2/++hits < 1/
 no pause|H|s/notBeforeMs = now \+ pause;//
+both looks in one tick's time|H|s/kAgainMs = 4000/kAgainMs = 100/
+the way to the new one is not shown|H|s/moved = awaiting = helping = true/moved = awaiting = true/
+its channel is not added|S|s/\tback.lead\(&q, uptimeMs\(\)\);\n//
 the pause never grows|H|s/pause = 2 \* pause > kPauseMaxMs[^;]*;//
 the pause never shrinks again|H|s/now - movedMs >= kCalmMs/false/
 one weak reading is enough|H|s/avg = \(\(readings[^;]*;/avg = 16 * rssi;/

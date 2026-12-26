@@ -1370,6 +1370,7 @@ IOReturn AnxWiFiController::reqScan(const uint8_t *d)
 	    *(const uint32_t *)(d + kSR_SSIDCount), q.passive, uptimeMs(), &name);
 	if (q.ssidLen)
 		memcpy(q.ssid, name, q.ssidLen);
+	back.lead(&q, uptimeMs());
 	int r = be->startScan(q);
 	scanWaits = r == kWiFiErrBusy && looking;
 	if (scanWaits)

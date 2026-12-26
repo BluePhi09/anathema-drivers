@@ -95,8 +95,9 @@ struct AnxWiFiController {
 struct Mac {
 	std::vector<Ap> found; std::map<uint8_t, uint64_t> no; uint8_t in = 0; int lost = 0, joins = 0, scansDone = 0, aborted = 0, reason = -1, deauths = 0;
 	bool autoJoin = true, joining = false, menu = false; uint8_t only = 0; uint64_t lostMs = 0, gap = 0; std::vector<uint64_t> lostAt;
-	int scan() { static uint8_t d[kSR_Size]; memset(d, 0, sizeof d); found.clear(); return ctl->reqScan(d); }
-	void look() { if (in || joining || !autoJoin || !ctl->radioOn) return; if (scan()) after(500, [this] { look(); }); }
+	uint8_t last = 0; bool narrow = false;       /* after a loss it listens on the channel it was on first, and takes what is there (seen in macOS 27.3) */
+	int scan(uint8_t ch = 0) { static uint8_t d[kSR_Size]; memset(d, 0, sizeof d); found.clear(); if (ch) { *(uint32_t *)(d + kSR_ChanCount) = 1; ((apple80211_channel *)(d + kSR_Channels))->channel = ch; } return ctl->reqScan(d); }
+	void look() { if (in || joining || !autoJoin || !ctl->radioOn) return; uint8_t ch = narrow ? last : 0; if (scan(ch)) after(500, [this] { look(); }); else narrow = false; }
 	void join(Ap a)
 	{
 		static uint8_t d[kAC_Size]; memset(d, 0, sizeof d);
@@ -123,8 +124,8 @@ struct Mac {
 		else if (ev == kEvConnectComplete) {
 			joining = false;
 			if (((anx_ev_connect_complete *)d)->status) { no[ctl->joinBssid[5]] = now + 30000; after(500, [this] { look(); }); }
-			else { in = ctl->joinBssid[5]; if (lostMs) gap = now - lostMs; }
-		} else if (ev == kEvLinkStatus && !((anx_ev_link_status *)d)->link_up && in) { in = 0; lost++; lostMs = now; lostAt.push_back(now); after(700, [this] { look(); }); }
+			else { in = ctl->joinBssid[5]; last = ctl->curChannel; if (lostMs) gap = now - lostMs; }
+		} else if (ev == kEvLinkStatus && !((anx_ev_link_status *)d)->link_up && in) { in = 0; lost++; lostMs = now; narrow = true; lostAt.push_back(now); after(700, [this] { look(); }); }
 	}
 };
 static Mac *mac;
@@ -210,11 +211,12 @@ int main()
 	{ Flat f("on and off every 30 s", -40, -80); f.onB(); size_t losses = 0; std::vector<uint64_t> moves; uint64_t from = now;
 	  for (int i = 0; i < 240; i++) { bool on = i % 2 == 0; if (on) f.ap(A).on = true; else f.off(A); int l = f.c.card.leaves; for (int k = 0; k < 300; k++) { run(100); if (f.c.card.leaves > l) { moves.push_back(now); l = f.c.card.leaves; } } }
 	  CHECK(now - from == 120 * min); if (getenv("SAY")) for (auto t : moves) printf("move at %llu s\n", (unsigned long long)(t - from) / 1000); CHECK(moves.size() >= 5 && moves.size() <= 16); for (size_t i = 6; i < moves.size(); i++) CHECK(moves[i] - moves[i - 1] >= 10 * min); for (size_t i = 1; i < moves.size(); i++) CHECK(moves[i] - moves[i - 1] >= (i < 2 ? 1 : 2) * min); (void)losses; }
+	{ Flat f("gone when we move", -40, -80); f.onB(); UNTIL(f.c.moving); f.ap(A).on = false; run(15000); CHECK(f.m.in == B); CHECK(f.m.gap < 8000); }
 	{ Flat f("goes away after each move", -40, -80); f.onB(); uint64_t from = now; int n = f.c.card.leaves;
 	  while (now - from < 2 * hour) { UNTIL(f.m.in == A); run(5000); f.off(A); run(10000); f.ap(A).on = true; } CHECK(f.c.card.leaves - n >= 8 && f.c.card.leaves - n <= 17); }
 	{ Flat f("back to a short pause", -40, -80); f.onB(); run(20000); CHECK(f.m.in == A);
-	  for (int i = 0; i < 4; i++) { f.off(A); run(8000); CHECK(f.m.in == B); f.ap(A).on = true; run(11 * min); CHECK(f.m.in == A); }
-	  run(hour); f.off(A); run(8000); f.ap(A).on = true; run(40000); CHECK(f.m.in == A); f.off(A); run(8000); f.ap(A).on = true; run(100000); CHECK(f.m.in == A); }
+	  for (int i = 0; i < 4; i++) { f.off(A); run(12000); CHECK(f.m.in == B); f.ap(A).on = true; run(11 * min); CHECK(f.m.in == A); }
+	  run(hour); f.off(A); run(12000); f.ap(A).on = true; run(40000); CHECK(f.m.in == A); f.off(A); run(12000); f.ap(A).on = true; run(100000); CHECK(f.m.in == A); }
 	{ Flat f("the near one refuses", -40, -80); f.onB(); f.ap(A).refuses = true; run(24 * hour); CHECK(f.m.in == B); CHECK(f.m.lost >= 1 && f.m.lost <= 6);
 	  Ap third = { C, 6, -45, true, "home", kWiFiSecWPA2PSK, false }; air.push_back(third); run(10 * min); CHECK(f.m.in == C); }
 	{ Flat f("no automatic joining", -40, -80); f.onB(); f.m.autoJoin = false; run(5 * min); CHECK(f.m.in == 0); CHECK(f.m.lost == 1);
