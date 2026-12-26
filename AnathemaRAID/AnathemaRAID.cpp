@@ -339,9 +339,12 @@ struct AnathemaRAIDArray::Request {
 	volatile SInt64 bytes;
 };
 
-void AnathemaRAIDArray::part(void *target, void *, IOReturn status, UInt64 done)
+// wanted: the length of this piece. A piece that is reported as good but came short (0 bytes from a drive that is being taken out, say) would
+// leave a hole in the middle, and the sum below would then vouch for the wrong bytes: it is an error.
+void AnathemaRAIDArray::part(void *target, void *wanted, IOReturn status, UInt64 done)
 {
 	Request *r = (Request *)target;
+	if (status == kIOReturnSuccess && done != (UInt64)(uintptr_t)wanted) status = kIOReturnUnderrun;
 	if (status != kIOReturnSuccess) OSCompareAndSwap(0, (UInt32)status, (volatile UInt32 *)&r->error);
 	OSAddAtomic64((SInt64)done, &r->bytes);
 	if (OSDecrementAtomic(&r->left) != 1) return;
@@ -378,7 +381,7 @@ void AnathemaRAIDArray::read(IOService *client, UInt64 at, IOMemoryDescriptor *b
 		if (n > length - p) n = length - p;
 		IOMemoryDescriptor *b = IOSubMemoryDescriptor::withSubRange(buffer, p, n, buffer->getDirection());
 		if (!b) { OSCompareAndSwap(0, (UInt32)kIOReturnNoMemory, (volatile UInt32 *)&r->error); break; }
-		IOStorageCompletion c = { r, part, nullptr };
+		IOStorageCompletion c = { r, part, (void *)(uintptr_t)n };
 		OSIncrementAtomic(&r->left);
 		member[disk]->media->read(member[disk], where, b, &plain, &c);
 		b->release();                               // the drive's request holds it as long as it needs it
