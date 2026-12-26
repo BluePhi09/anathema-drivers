@@ -49,6 +49,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm.h"
 #include "../../../shared/pci_quiet.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
@@ -221,6 +222,7 @@ public:
 	IOWorkLoop *wl = nullptr;
 	IOInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *poller = nullptr;
+	AnaStorm storm = {};
 	AnxMt76Target *target = nullptr;
 	int irqIndex = -1;
 	volatile bool up = false;
@@ -364,7 +366,7 @@ public:
 	bool dmaDisable();
 	void dmaEnable();
 	void resetRings();
-	void interrupt();
+	void interrupt(int count = 1);
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
@@ -667,7 +669,7 @@ bool Mt76Backend::attach()
 	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxMt76Target *)o)->be->interrupt(); }, pci, irqIndex);
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxMt76Target *)o)->be->interrupt(n); }, pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
 			OSSafeReleaseNULL(irq);
@@ -735,6 +737,7 @@ Mt76Backend::~Mt76Backend()
 			IOSleep(10);
 	}
 	stopCard();
+	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -880,11 +883,16 @@ void Mt76Backend::dmaEnable()
 
 /* ---- interrupt and receive ---------------------------------------------------------------------------------- */
 
-void Mt76Backend::interrupt()
+void Mt76Backend::interrupt(int count)
 {
 	if (!dmaOn)
 		return;
 	irqCount++;
+	if (anaStormCount(&storm, nowMs() * 1000000, count, pci, irq)) {
+		poller->setTimeoutMS(1);
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
 	/* quiet while we work: the enable afterwards interrupts again for anything that came meanwhile */
 	wr(MT_WFDMA0_HOST_INT_ENA, 0);
 	uint32_t sta = rd(MT_WFDMA0_HOST_INT_STA) & irqMask;
@@ -918,7 +926,7 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		LOG("the card's interrupt arrives again");
 	}
 	irqSeen = irqCount;
-	t->setTimeoutMS(irq && !irqDead ? 100 : 5);
+	t->setTimeoutMS(anaStormTick(&storm, nowMs() * 1000000, pci, irq) ? 1 : irq && !irqDead ? 100 : 5);
 }
 
 /* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and
@@ -1645,6 +1653,7 @@ int Mt76Backend::start()
 	resetRings();
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
+	anaStormOver(&storm, pci, irq);
 	if (irq)
 		irq->enable();
 	dmaEnable();

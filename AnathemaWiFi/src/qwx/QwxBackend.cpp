@@ -40,6 +40,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "qwx_glue.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm.h"
 #include "../../../shared/pci_quiet.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
@@ -182,6 +183,7 @@ public:
 	IOWorkLoop *wl = nullptr;
 	IOInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *poller = nullptr;
+	AnaStorm storm = {};
 	AnxQwxTarget *target = nullptr;
 	IOLock *cardLock = nullptr;
 	IOLock *evLock = nullptr;
@@ -256,6 +258,7 @@ public:
 	void lock() { IOLockLock(cardLock); }
 	void unlock() { IOLockUnlock(cardLock); }
 	void service(bool timer);
+	void interrupt(int count);
 	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t channel);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv);
 
@@ -836,7 +839,7 @@ bool QwxBackend::attach()
 	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxQwxTarget *)o)->be->service(false); },
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxQwxTarget *)o)->be->interrupt(n); },
 		    pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
@@ -919,6 +922,7 @@ QwxBackend::~QwxBackend()
 			IOSleep(10);
 	}
 	stopCard();
+	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -968,8 +972,26 @@ static void showNotes(IOPCIDevice *pci)
 
 /* ---- the interrupt and the timer (the work loop's thread) ------------------------------------------------ */
 
+void QwxBackend::interrupt(int count)
+{
+	/* (also while it is off: then it stays quiet until start(), which has the timer running from the beginning) */
+	if (anaStormCount(&storm, nowNs(), count, pci, irq)) {
+		if (up) {
+			lock();
+			pollAt = nowMs() + 1;
+			poller->setTimeoutMS(1);
+			unlock();
+		}
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
+	service(false);
+}
+
 void QwxBackend::service(bool timer)
 {
+	if (timer)
+		anaStormTick(&storm, nowNs(), pci, irq);
 	lock();
 	if (!card) {
 		unlock();
@@ -994,7 +1016,7 @@ void QwxBackend::service(bool timer)
 			irqDead = true;
 			LOG("the card has had work %u times and never interrupted: polling only", pollFinds);
 		}
-		uint32_t next = irq && !irqDead ? 100 : 5;
+		uint32_t next = storm.end ? 1 : irq && !irqDead ? 100 : 5;
 		pollAt = now + next;
 		poller->setTimeoutMS(next);
 		qwx_card_timeouts(card, now);
@@ -1467,6 +1489,7 @@ int QwxBackend::start()
 	events = 0;
 	req = REQ_NONE;
 	IOLockUnlock(evLock);
+	anaStormOver(&storm, pci, irq);
 	lock();
 	pollAt = nowMs() + 5;
 	poller->setTimeoutMS(5);

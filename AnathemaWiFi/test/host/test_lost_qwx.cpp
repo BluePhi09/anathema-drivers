@@ -10,6 +10,7 @@
 #include <map>
 #include "../../src/qwx/QwxBackend.cpp"
 #include "../../src/mlme/tx_meter.h"
+#include "storm.h"
 struct FakeClient : WiFiBackendClient {
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
@@ -157,6 +158,15 @@ int main()
 		T(longest <= o.most + (late ? 700 : 0), "a key took %llu ms", (unsigned long long)longest);
 		printf("%s%s: %llu ms at most, %lu sent, %lu lost, %lu thrown away, refused %u, anew %u of 20\n", o.what, late ? ", one frame overtaken" : "",
 		    (unsigned long long)longest, card.sent, card.lost, thrown, down, anew);
+	}
+	{       /* and a card that interrupts without end */
+		FakeClient cl; IOPCIDevice pci; card = {};
+		QwxBackend &b = *new QwxBackend(&pci, &pci, &cl);
+		b.card = &card; b.cardLock = IOLockAlloc(); b.evLock = IOLockAlloc(); card.b = &b; b.up = true;
+		auto *o = OSTypeAlloc(AnxQwxTarget); o->initTarget(&b);
+		b.irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxQwxTarget *)o)->be->interrupt(n); });
+		b.poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
+		bad += stormTest("qwx", &pci, b.irq, b.poller, &b.storm);
 	}
 	printf(bad ? "%d FAILED\n" : "test_lost_qwx: ok\n", bad);
 	return bad != 0;

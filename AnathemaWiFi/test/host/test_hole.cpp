@@ -6,6 +6,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "../../src/mt76/Mt76Backend.cpp"
+#include "storm.h"
 struct FakeClient : WiFiBackendClient {
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
@@ -123,6 +124,13 @@ int main()
 		}
 		c.put(q, ok); c.b->interrupt();
 		T(c.heard(), "deaf at the end");
+	}
+	{       /* and a card that interrupts without end */
+		Card c;
+		auto *o = OSTypeAlloc(AnxMt76Target); o->initTarget(c.b);
+		c.b->irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxMt76Target *)o)->be->interrupt(n); });
+		c.b->poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
+		checks++; bad += stormTest("mt76", c.b->pci, c.b->irq, c.b->poller, &c.b->storm);
 	}
 	printf("test_hole: %d checks, %d bad\n", checks, bad);
 	return bad != 0;
