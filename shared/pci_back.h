@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // A PCI device that lost its power for a moment, or was slower than macOS after waking (which restores the configuration space once,
-// at that moment), answers its ID again but has no addresses: its registers read all ones for ever. This puts back what a
-// driver needs. Keep: when the device is set up, and again before sleep. Back: whenever the registers read all ones; it does
-// nothing to a device that is gone, is another one, or has its addresses.
+// at that moment), answers its ID again but has no addresses: its registers read all ones for ever (zeros on some virtual machines' buses). This puts back what a
+// driver needs. Keep: when the device is set up, and again before sleep. Back: whenever the registers read all ones
+// or the device has lost what the driver set; it does nothing to a device that is gone, is another one, or has its addresses.
 // Not put back: MSI-X, whose table is in the device's own memory. Such a driver has to look by the clock from then on.
 #pragma once
 #include <IOKit/pci/IOPCIDevice.h>

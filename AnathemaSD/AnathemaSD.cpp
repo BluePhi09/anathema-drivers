@@ -378,7 +378,8 @@ void AnathemaSDSlot::goOffline(const char *why) {
 
 // Only while the registers read all ones: see shared/pci_back.h.
 void AnathemaSDSlot::configBack() {
-    if (!host->answers() && anaPCIBack(os.pci, &kept) && standard) SDHCHost::pciQuirks(&os, pciFlags);
+    // Without its addresses it isn't asked at all, and then a bus gives ones or, in some virtual machines, zeros.
+    if (!(host->answers() && host->started()) && anaPCIBack(os.pci, &kept) && standard) SDHCHost::pciQuirks(&os, pciFlags);
 }
 
 void AnathemaSDSlot::look() {
@@ -415,7 +416,8 @@ void AnathemaSDSlot::look() {
 
 void AnathemaSDSlot::afterSleep() {
     // Some are slower than macOS. Longer than this no request waits for it; look() goes on trying.
-    for (int i = 0; i < 40 && !host->answers() && !stopping(); i++) { configBack(); IOSleep(50); }
+    configBack();
+    for (int i = 0; i < 40 && !host->answers() && !stopping(); i++) { IOSleep(50); configBack(); }
     if (host->start()) {
         LOG("slot %d: the controller doesn't answer after sleep, trying again from time to time", number);
         alive.lost();
