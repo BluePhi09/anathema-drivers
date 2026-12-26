@@ -29,7 +29,8 @@ Sound over HDMI and DisplayPort (`hdmi.cpp`): each screen that takes it is an ou
 name, 2 channels at 48 kHz, and comes and goes with the cable. This side needs a display driver that hands the
 screen's description (ELD) to the sound codec and turns sound on in its mode; with only the firmware's picture no
 screen is offered. Intel's Skylake codec (8086:2809) so far; graphics cards only with the boot argument
-`anahda_gpu=1`. Shown on a made-up codec only, on no real one yet (`test/screens.h`, `test/laptops.sh screens`).
+`anahda_gpu=1`. Shown on made-up codecs only, on no real one yet: `test/screens.h` (`test/laptops.sh screens`), and in macOS 27.3 in QEMU
+with a model of Intel's display codec, where the output came and went with the cable, had the screen's name and played.
 
 Not done: front panels that need their own jack logic, a second analog codec, surround and compressed formats.
 
