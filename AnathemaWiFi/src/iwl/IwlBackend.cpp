@@ -73,6 +73,7 @@ enum {
 	kCmdQueueSize = 32,       /* TFDs in the command queue */
 	kCmdBufSize = 4096,       /* per command slot: header + payload */
 	kDataQueueSize = 256,     /* TFDs in the data queue */
+	kEmptyIrqs = 32,          /* so many interrupts without a cause in a row, then they are slowed down */
 	kWritePtrMod = 256,       /* where the device's TX write pointers wrap (22000 family) */
 	kTxBufSize = 2048,        /* per data slot: command header, TX command, MAC header, payload */
 	kMaxScan = 128,           /* scan results kept; a flat among neighbours has more than 50 access points */
@@ -307,6 +308,7 @@ public:
 	uint64_t coolAt = 0, switchAt = 0;
 	/* are there interrupts at all? (a device without them still works, slowly, through the poll) */
 	uint32_t irqCount = 0, pollFound = 0;
+	uint32_t irqEmpty = 0;                /* interrupts in a row that had no cause to show */
 	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
 	bool irqOn = false;
 	void irqSwitch(bool on)
@@ -1327,7 +1329,12 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	if (hw & MSIX_HW_INT_CAUSES_REG_CT_KILL)
 		post(EV_CT_KILL);
 	rxHandle();
-	/* MSI-X auto-masks the vector after it fires: unmask vector 0 */
+	/* MSI-X auto-masks the vector after it fires: unmask vector 0. But not at once if there was nothing to see time and
+	 * again: a card whose causes cannot be read (it answers zeros) keeps them, sends the next message the moment the
+	 * vector opens, and a processor does nothing else any more. pollTick() opens it then */
+	irqEmpty = fh || hw ? 0 : irqEmpty + 1;
+	if (irq && irqEmpty >= kEmptyIrqs)
+		return;
 	wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
 }
 
@@ -1349,6 +1356,10 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 			irqCount = n;                   /* (it counts the card's own) */
 		} else {
 			rxHandle();
+			if (irqEmpty >= kEmptyIrqs && irqOn && !fwDead) {
+				irqEmpty = kEmptyIrqs - 1;      /* one more try, until there is a cause again */
+				wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
+			}
 		}
 		if (rxRead != before)
 			pollFound++;
