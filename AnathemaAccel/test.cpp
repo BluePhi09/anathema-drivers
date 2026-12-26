@@ -97,13 +97,15 @@ int main()
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {
 		for (const char *app : {"Maps", "Weather", "Journal", "Games", "Preview", "FindMy", "Freeform", "Setup Assistant"}) {
-			assert(anaProcessorDevice(false, false, app, false, n) == (n > 4 || strcmp(app, "Weather"))); // Weather is too heavy for four
+			assert(anaProcessorDevice(false, false, app, false, n) == (n > 2 || strcmp(app, "Weather"))); // Weather on two was never tried
 			assert(anaProcessorDevice(false, false, app, true, n)); // the user's own choice counts everywhere
 			assert(!anaProcessorDevice(true, false, app, true, n) && !anaProcessorDevice(false, true, app, true, n));
 		}
 		for (const char *app : {"Safari", "Notes", "Map", "Maps2", "", "WindowServer"}) assert(!anaProcessorDevice(false, false, app, false, n));
 		assert(anaProcessorDevice(false, false, "Blender", true, n));
 	}
+	// plain panels: Weather, and only where the processor draws
+	assert(anaPlainPanels(true, "Weather") && !anaPlainPanels(false, "Weather") && !anaPlainPanels(true, "Maps") && !anaPlainPanels(true, ""));
 	// the icon agents draw every icon of a first login: on the processor's device the Dock came twice as late. Only if the user names them
 	assert(!anaProcessorDevice(false, false, "iconservicesagent", false, 64) && anaProcessorDevice(false, false, "iconservicesagent", true, 64));
 	// the video decoder's service copies its pictures itself, unless the user names it; nobody else loses the device by this
