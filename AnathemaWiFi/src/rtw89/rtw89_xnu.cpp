@@ -450,6 +450,7 @@ int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 }
 
 void rtw_os_kick(void) { rtw_xnu_kick(); }
-void rtw_os_bus_master(void *, bool on) { anaPCIMaster(card.pci, on); }
+/* (polling: not for a start that goes on after rtw_xnu_run(false), as the machine goes down) */
+void rtw_os_bus_master(void *, bool on) { anaPCIMaster(card.pci, on && card.polling); }
 
 } /* extern "C" */

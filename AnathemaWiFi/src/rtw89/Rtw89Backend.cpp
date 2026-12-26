@@ -34,6 +34,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "rtw89_xnu.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
 
@@ -145,8 +146,7 @@ private:
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
-	volatile bool starting = false;                         /* powerOn() is at work on the card */
-	int start();
+	StartGate gate;                                         /* powerOn() or powerOff() runs: the driver may not be freed */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -208,6 +208,8 @@ private:
 	bool txDrained(uint32_t ms);
 	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && (txDrained(2000) || (rtw_sta_drop(), txDrained(500))); }
 
+	int start();
+	void stopCard();
 	int probe();
 	void unprobe();
 	int restartIfNeeded();
@@ -616,13 +618,16 @@ Rtw89Backend::~Rtw89Backend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlRunning) {
 		quitting = true;
 		post(EV_QUIT);
 		while (ctlRunning)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	unprobe();
 	if (osUp)
 		rtw_xnu_detach();
@@ -664,23 +669,13 @@ void Rtw89Backend::unprobe()
 
 int Rtw89Backend::powerOn()
 {
-	if (up)
-		return kWiFiOK;
-	/* said before looking at asleep; onSleepWake() sets that before it looks at this: one of the two sees the other */
-	starting = true;
-	__sync_synchronize();
-	int r = kWiFiErrIO;
-	if (asleep)                             /* the front end tries again after an error: not now */
-		slept = true;
-	else
-		r = start();
-	__sync_synchronize();
-	starting = false;
-	return r;
+	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
 }
 
 int Rtw89Backend::start()
 {
+	if (up)
+		return kWiFiOK;
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -728,6 +723,11 @@ int Rtw89Backend::start()
 }
 
 void Rtw89Backend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [this] { unprobe(); });
+}
+
+void Rtw89Backend::stopCard()
 {
 	awaitRadio = false;
 	if (!up)
@@ -1259,25 +1259,27 @@ void Rtw89Backend::fatal()
 }
 
 /* Asleep the card has no power: its firmware and all its registers are gone. So it is stopped before and given up entirely; on
- * waking the front end hears of a fatal error, which it answers with powerOn(), and that begins with the card's reset. */
+ * waking the front end hears of a fatal error, which it answers with powerOn(), and that begins with the card's reset. A start or
+ * stop that runs, or the control thread giving up a dead card, ends first: what they use is freed here. */
 IOReturn Rtw89Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
 {
 	Rtw89Backend *b = (Rtw89Backend *)self;
 	if (what == kIOMessageSystemWillSleep || what == kIOMessageSystemWillPowerOff || what == kIOMessageSystemWillRestart) {
 		b->asleep = true;
 		__sync_synchronize();
-		/* a start under way comes to its end first: it takes a second, and works with all that unprobe() frees */
-		bool cut = b->starting;
-		for (int i = 0; i < 1500 && b->starting; i++)
-			IOSleep(10);
-		if (cut || b->up || b->awaitRadio)
-			b->slept = true;
-		b->powerOff();
+		bool over = b->gate.wait();
+		b->slept |= !over || b->up || b->awaitRadio;
+		if (over) {
+			b->stopCard();
+			__sync_synchronize();
+			for (int i = 0; i < 300 && b->ctlBusy; i++)
+				IOSleep(10);
+		}
 		rtw_xnu_run(false);
-		if (b->starting)
-			LOG("sleep: the card is still being started");  /* off the bus it fails, and the next start begins with a reset */
-		else
+		if (over && !b->ctlBusy)
 			b->unprobe();
+		else
+			LOG("the card is still being %s as the machine goes down: its memory is left alone", over ? "stopped" : "started or stopped");
 	} else if (what == kIOMessageSystemHasPoweredOn) {
 		b->asleep = false;
 		if (b->slept)
