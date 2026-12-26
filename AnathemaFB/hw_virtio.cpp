@@ -202,6 +202,15 @@ static bool barRange(VGPU *g, uint8_t bar, uint64_t *base, uint64_t *len)
 	return true;
 }
 
+// a region the device names is inside its BAR, on whole pages and within what a page table can name (52 bits). Its
+// offset and length are 64 bits the host writes: a sum that wraps would be memory before the BAR, and programs map this
+static bool regionInside(uint64_t base, uint64_t blen, uint64_t o, uint64_t len)
+{
+	const uint64_t top = 1ull << 52;
+	return len && len <= blen && o <= blen - len && base < top && o < top - base && len <= top - base - o &&
+	       !((base + o) & (PAGE_SIZE - 1));
+}
+
 // the vendor capabilities (ID 0x09) name the BAR and offset of each register window; walked by hand from the
 // capability pointer, in whatever order the device links them. The shared memory one (type 8, 64-bit offset and
 // length) is the host-visible region 3D blobs are mapped into; it is never mapped into the kernel.
@@ -222,12 +231,12 @@ static bool findCaps(VGPU *g)
 				uint64_t o = off | ((uint64_t)g->pci->configRead32(p + 16) << 32);
 				uint64_t len = g->pci->configRead32(p + 12) | ((uint64_t)g->pci->configRead32(p + 20) << 32);
 				uint64_t base = 0, blen = 0;
-				if (barRange(g, bar, &base, &blen) && len && o + len <= blen) {
+				if (barRange(g, bar, &base, &blen) && regionInside(base, blen, o, len)) {
 					g->shmPhys = base + o;
 					g->shmLen = len;
 				} else {
 					FB_LOG("virtio: host-visible region (BAR %u, 0x%llx bytes at 0x%llx) is not inside its BAR (%s)", bar,
-					       len, o, blen ? "too small" : "not assigned");
+					       len, o, blen ? "too small, or not on whole pages" : "not assigned");
 				}
 			}
 		}

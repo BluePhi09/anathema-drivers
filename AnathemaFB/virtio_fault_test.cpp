@@ -229,6 +229,35 @@ static void oddDoorbell()
 	end(h);
 }
 
+// case 6: the memory programs map (the host-visible region) lies outside its BAR, or not on whole pages
+static void oddRegion()
+{
+	const uint64_t bar4 = 0x800000000ull;
+	struct { uint64_t off, len; bool good; } t[] = {
+		{0, 1u << 30, true}, {0x10000, 0x1000, true},
+		{~0ull - 0xfff, 0x2000, false},         // the page before the BAR
+		{0ull - (bar4 - 0x100000), 0x1000, false}, // the first MiB of memory
+		{0x800, 0x1000, false}, {0, 0, false}, {1ull << 52, 0x1000, false}, {0, ~0ull, false}};
+	for (auto &x : t) {
+		blobs = false; plug();
+		uint32_t w[] = {(uint32_t)bar4 | 0xc, (uint32_t)(bar4 >> 32)};
+		memcpy(pci.cfg + 0x20, w, 8);
+		pci.cfg[4] |= 2;                    // memory space on
+		pci.cfg[0xa1] = 0xc0;               // after the last of plug()'s
+		cap(pci, 0xc0, 0, CAP_SHM, (uint32_t)x.off, (uint32_t)x.len, (uint32_t)(x.off >> 32));
+		uint32_t hi = (uint32_t)(x.len >> 32);
+		memcpy(pci.cfg + 0xc0 + 20, &hi, 4);
+		pci.cfg[0xc4] = 4; pci.cfg[0xc5] = SHM_HOST_VISIBLE;
+		FBHW h;
+		CHECK(beginServed(h), "start");
+		uint64_t base = 0, len = 0;
+		virtioHostVisible(&h, &base, &len);
+		CHECK(x.good ? base == bar4 + x.off && len == x.len : !len, "region 0x%llx+0x%llx taken as 0x%llx+0x%llx",
+		      (unsigned long long)x.off, (unsigned long long)x.len, (unsigned long long)base, (unsigned long long)len);
+		end(h);
+	}
+}
+
 // cases 1 and 8: a start that failed is undone by free alone; the device must be off before its memory goes
 static void failedStart()
 {
@@ -398,7 +427,7 @@ int main(int argc, char **argv)
 {
 	const char *only = argc > 1 ? argv[1] : "";
 	struct { const char *n; std::function<void()> f; } t[] = {
-		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell},
+		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
 		{"asleep", asleep}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
