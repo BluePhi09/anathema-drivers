@@ -13,14 +13,14 @@
 #include <unistd.h>
 static int bad, quiet = 1;
 #define CHECK(c) do { if (!(c)) { bad++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
-static uint32_t reg[0x20000 / 4], reads[0x20000 / 4], srev;
+static uint32_t reg[0x80000 / 4], reads[0x80000 / 4], srev;
 static unsigned long gone, total, waited, outside, broken;
 uint32_t a9k_os_read32(void *os, unsigned off)
 {
 	(void)os;
 	total++;
-	if (gone && total > gone) { reads[off / 4 % (0x20000 / 4)]++; return 0xffffffff; }
-	if (off >= 0x20000 || off & 3) { if (!outside++) printf("read outside: %x\n", off); return 0xffffffff; }
+	if (gone && total > gone) { reads[off / 4 % (0x80000 / 4)]++; return 0xffffffff; }
+	if (off >= 0x80000 || off & 3) { if (!outside++) printf("read outside: %x\n", off); return 0xffffffff; }
 	reads[off / 4]++;
 	switch (off) {
 	case 0x4020: return srev;
@@ -31,7 +31,7 @@ uint32_t a9k_os_read32(void *os, unsigned off)
 	}
 	return reg[off / 4];
 }
-void a9k_os_write32(void *os, unsigned off, uint32_t v) { (void)os; if (off >= 0x20000 || off & 3) { if (!outside++) printf("write outside: %x\n", off); } else reg[off / 4] = v; }
+void a9k_os_write32(void *os, unsigned off, uint32_t v) { (void)os; if (off >= 0x80000 || off & 3) { if (!outside++) printf("write outside: %x\n", off); } else reg[off / 4] = v; }
 void *a9k_os_zalloc(size_t n) { return calloc(1, n); }
 void a9k_os_free(void *p) { free(p); }
 void a9k_os_vlog(const char *w, const char *f, va_list ap) { if (!quiet) { printf("hal: %s", w ? w : ""); vprintf(f, ap); } }
@@ -41,7 +41,7 @@ static void most_read(void)
 {
 	for (int k = 0; k < 6; k++) {
 		int m = 0;
-		for (int i = 1; i < 0x20000 / 4; i++) if (reads[i] > reads[m]) m = i;
+		for (int i = 1; i < 0x80000 / 4; i++) if (reads[i] > reads[m]) m = i;
 		printf("  %05x read %u times, is %08x\n", m * 4, reads[m], reg[m]);
 		reads[m] = 0;
 	}
@@ -83,7 +83,7 @@ int main(int argc, char **argv)
 		printf("  %d channels, %d resets failed\n", n, failed);
 		CHECK(!failed);
 		/* the card is pulled out in the middle of a reset: everything reads as ones; it must come back, with an error or without */
-		for (gone = 1; gone < 6000; gone += 397) {
+		for (gone = 1; gone < 6000; gone += 7) {
 			alarm(5); total = waited = 0;
 			(void)a9k_hal_reset(h, ch[0].freq, true, 0, false);
 			if (waited > 2000000) { printf("  gone after %lu reads: %lu us\n", gone, waited); bad++; }

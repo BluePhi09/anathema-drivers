@@ -1263,6 +1263,7 @@ int32_t ar9300_tx_gain_index_get(struct ath_hal *ah)
 
 HAL_BOOL ar9300_internal_regulator_apply(struct ath_hal *ah)
 {
+    int tries = 1000;	/* ANX: a card that was pulled out never answers; the original waits for ever */
     struct ath_hal_9300 *ahp = AH9300(ah);
     int internal_regulator = ar9300_eeprom_get(ahp, EEP_INTERNAL_REGULATOR);
     int reg_pmu1, reg_pmu2, reg_pmu1_set, reg_pmu2_set;
@@ -1379,7 +1380,7 @@ HAL_BOOL ar9300_internal_regulator_apply(struct ath_hal *ah)
 
             OS_REG_WRITE(ah, reg_PMU1, reg_pmu1_set);   /* 0x638c8376 */
             reg_pmu1 = OS_REG_READ(ah, reg_PMU1);
-            while (reg_pmu1 != reg_pmu1_set) {
+            while ((reg_pmu1 != reg_pmu1_set) && tries-- > 0) {
                 OS_REG_WRITE(ah, reg_PMU1, reg_pmu1_set);  /* 0x638c8376 */
                 OS_DELAY(10);
                 reg_pmu1 = OS_REG_READ(ah, reg_PMU1);
@@ -1389,7 +1390,7 @@ HAL_BOOL ar9300_internal_regulator_apply(struct ath_hal *ah)
                  (OS_REG_READ(ah, reg_PMU2) & (~0xFFC00000)) | (4 << 26);
             OS_REG_WRITE(ah, reg_PMU2, reg_pmu2_set);
             reg_pmu2 = OS_REG_READ(ah, reg_PMU2);
-            while (reg_pmu2 != reg_pmu2_set) {
+            while ((reg_pmu2 != reg_pmu2_set) && tries-- > 0) {
                 OS_REG_WRITE(ah, reg_PMU2, reg_pmu2_set);
                 OS_DELAY(10);
                 reg_pmu2 = OS_REG_READ(ah, reg_PMU2);
@@ -1398,7 +1399,7 @@ HAL_BOOL ar9300_internal_regulator_apply(struct ath_hal *ah)
                  (OS_REG_READ(ah, reg_PMU2) & (~0x00200000)) | (1 << 21);
             OS_REG_WRITE(ah, reg_PMU2, reg_pmu2_set);
             reg_pmu2 = OS_REG_READ(ah, reg_PMU2);
-            while (reg_pmu2 != reg_pmu2_set) {
+            while ((reg_pmu2 != reg_pmu2_set) && tries-- > 0) {
                 OS_REG_WRITE(ah, reg_PMU2, reg_pmu2_set);
                 OS_DELAY(10);
                 reg_pmu2 = OS_REG_READ(ah, reg_PMU2);
@@ -1424,19 +1425,19 @@ HAL_BOOL ar9300_internal_regulator_apply(struct ath_hal *ah)
         if (AR_SREV_HORNET(ah) || AR_SREV_POSEIDON(ah)) {
             OS_REG_RMW_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM, 0x0);
             reg_pmu2 = OS_REG_READ_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM);
-            while (reg_pmu2) {
+            while ((reg_pmu2) && tries-- > 0) {
                 OS_DELAY(10);
                 reg_pmu2 = OS_REG_READ_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM);
             }
             OS_REG_RMW_FIELD(ah, reg_PMU1, AR_PHY_PMU1_PWD, 0x1);
             reg_pmu1 = OS_REG_READ_FIELD(ah, reg_PMU1, AR_PHY_PMU1_PWD);
-            while (!reg_pmu1) {
+            while ((!reg_pmu1) && tries-- > 0) {
                 OS_DELAY(10);
                 reg_pmu1 = OS_REG_READ_FIELD(ah, reg_PMU1, AR_PHY_PMU1_PWD);
             }
             OS_REG_RMW_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM, 0x1);
             reg_pmu2 = OS_REG_READ_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM);
-            while (!reg_pmu2) {
+            while ((!reg_pmu2) && tries-- > 0) {
                 OS_DELAY(10);
                 reg_pmu2 = OS_REG_READ_FIELD(ah, reg_PMU2, AR_PHY_PMU2_PGM);
             }
