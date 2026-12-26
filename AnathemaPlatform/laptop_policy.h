@@ -2,8 +2,7 @@
 #pragma once
 #include <stdint.h>
 
-// ---- lid. A closed lid darkens the screen and does not put the PC to sleep: whether a PC wakes again is up to its
-// firmware, and one that does not takes the unsaved work with it. (boot-arg anlid_sleep=1: the root domain decides.)
+// ---- lid: when a closed one sends the screen dark. Whether the PC sleeps as well is LidGlue's business (laptop_glue.h).
 enum LidAction { kLidNothing, kLidDark, kLidLight };
 struct LidPolicy {
     enum { kAskAgainAfter = 60, kMostAsks = 3 };
@@ -29,13 +28,16 @@ struct LidPolicy {
         asks++; last = seconds;
         return kLidDark;
     }
+    // The PC slept with the lid closed and is awake again: the screen may light for that, and is darkened anew.
+    void woke(uint64_t seconds) { if (closed == 1 && asks) { asks = 1; last = seconds; } }
 };
 
 // ---- battery. macOS warns of a low one and leaves the rest to an Apple controller no PC has: it would run until the
 // power fails. `empty` is the moment to shut down in order.
 struct EmptyPolicy {
     enum { kEmptyPercent = 3, kCriticalPercent = 7, kJump = 15, kReadings = 3, kSeconds = 20, kSecondsAfterJump = 120 };
-    int last = -1;              // percent at the last reading
+    int last = -1;              // percent at the last reading worth believing
+    bool jumped = false;        // fell to that at once, or was the first: doubtful until a reading confirms it
     int low = 0;                // empty readings in a row
     uint64_t since = 0, need = 0;       // when they began, and how long they have to last
     bool empty = false;
@@ -43,16 +45,18 @@ struct EmptyPolicy {
     // critical: the firmware's own word for it, believed only of a battery that is low anyway.
     // otherCharge: the highest charge of any other battery, -1 without one: many laptops empty one after the other.
     bool step(bool discharging, bool online, bool critical, int percent, uint32_t millivolt, int otherCharge, uint64_t seconds) {
-        int before = last;
+        if (!millivolt) { low = 0; return empty = false; }      // not a reading: `last` stays
+        if (last < 0 || last - percent > kJump) jumped = true;
+        else if (percent > kEmptyPercent) jumped = false;
         last = percent;
-        bool now = discharging && !online && millivolt && otherCharge <= kEmptyPercent
+        bool now = discharging && !online && otherCharge <= kEmptyPercent
                 && (percent <= kEmptyPercent || (critical && percent <= kCriticalPercent));
         if (!now) { low = 0; return empty = false; }
         // From much more to nothing within one reading, or empty at the first one: a controller that answers zeros looks
         // the same, and somebody who has just switched on needs time to connect the charger.
-        if (!low) { since = seconds; need = before < 0 || before - percent > kJump ? kSecondsAfterJump : kSeconds; }
+        if (!low) { since = seconds; need = jumped ? kSecondsAfterJump : kSeconds; }
         if (low < kReadings) low++;         // firmware events can bring many readings at once: they do not count as time
         return empty = low >= kReadings && seconds - since >= need;
     }
-    void unknown() { last = -1; low = 0; empty = false; }     // no battery, or no reading
+    void unknown() { *this = EmptyPolicy(); }     // no battery, no reading, or asleep since
 };
