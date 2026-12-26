@@ -552,6 +552,32 @@ static void test_strangers(void)
 	  rx(air(0x4a88, me, ap, ap, 79, b, sizeof b, RX_FLAG_DECRYPTED, 5180)); OK(got_data == 4); }
 }
 
+/* A frame to us alone counts only under the pairwise key, number 0: one under the group key, which everybody on the network has,
+ * is dropped before its packet number is remembered, in a block ack session and without one */
+static void keyed(const u8 *to, u8 tid, u16 sn, u64 pn, u8 key, u8 mark)
+{
+	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, (u8)(0x20 | key << 6), (u8)(pn >> 16), (u8)(pn >> 24), (u8)(pn >> 32), (u8)(pn >> 40),
+	    0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
+	rx(air(0x4288, to, ap, ap, sn, b, sizeof b, RX_FLAG_DECRYPTED, 5180));
+}
+static void test_key_number(void)
+{
+	static const u8 everybody[6] = { 255, 255, 255, 255, 255, 255 };
+	session(3000, 64); got_data = 0;
+	for (u8 tid = 0; tid < 6; tid += 5) {				/* 5 has no session */
+		u64 pn = 100000; int before;
+		keyed(me, tid, 3000, pn, 0, 1); OK(got_data == 1);
+		keyed(everybody, tid, 100, pn, 1, 2); OK(got_data == 2);
+		for (u8 k = 1; k < 4; k++) keyed(me, tid, (u16)(3000 + k), 0x7fffffffff00ull + k, k, 3);
+		OK(got_data == 2); before = got_data;
+		for (int i = 1; i <= 20; i++) keyed(me, tid, (u16)(3000 + i), pn + i, 0, 4);
+		if (got_data != before + 20) printf("  TID %u: %d of 20 pairwise frames came in afterwards\n", tid, got_data - before);
+		OK(got_data == before + 20); before = got_data;
+		for (int i = 1; i <= 20; i++) keyed(everybody, tid, (u16)(100 + i), pn + i, 1, 5);
+		OK(got_data == before + 20); got_data = 0;
+	}
+}
+
 /* every size of a window, round the end of the numbers, in a mixed order that the window allows: all of it comes out, in order */
 static void test_windows(void)
 {
@@ -658,7 +684,7 @@ static void test_join(void)
 	for (int i = 0; i < 20000 && got_data == 3; i++) usleep(100);
 	OK(got_data == 4 && S.rx_ba[0].r.head == 1605);				/* after the wait it goes on without 1603 */
 	rx_data(0, 1605 + 70, 90, 15); OK(got_data == 4 && S.rx_ba[0].r.head == 1605 + 70 - 63);
-	test_strangers(); test_windows(); test_new_key();
+	test_strangers(); test_windows(); test_key_number(); test_new_key();
 	rtw_sta_leave(0); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
 	n = rtw_sta_join(&b); if (n) printf("  joined again: %d, %s\n", n, S.dead ? "the card is dead" : "it lives"); OK(n == 0); rtw_sta_leave(0);
