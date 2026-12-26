@@ -1077,6 +1077,9 @@ static void spied_remove(struct pci_dev *p)		/* a work that is due all the time 
 {
 	INIT_WORK(&dev->ba_work, spy_fn); rtw_work_queue(&dev->ba_work, 0, false);
 	real_drv->remove(p);
+	/* our own works, queued after ieee80211_unregister_hw() took them out: nothing we know of does that today, but the next probe would wipe them in the list */
+	struct work_struct *ours[] = { &S.scan_work.work.w, &S.mlme.work.w, &S.ba_work.work.w, &S.reorder_work.work.w };
+	for (u32 i = 0; i < ARRAY_SIZE(ours); i++) OK(rtw_work_queue(ours[i], 60000, true));
 }
 
 static void walk(void)			/* both threads go through their lists */
@@ -1127,22 +1130,34 @@ static void crash_sending(struct rtw_sta_bss *b)
 	rtw_sta_remove(); gone(__LINE__); walk();
 }
 
+static const struct ieee80211_ops *real_ops;
+static struct work_struct *of_vif[4];
+static void queue_of_vif(void) { for (u32 i = 0; i < ARRAY_SIZE(of_vif); i++) OK(rtw_work_queue(of_vif[i], 60000, true)); }
+static void late_stop(struct ieee80211_hw *hw, bool suspend)	/* the interface's works, queued after the driver's remove_interface cancelled them: as above, only our own rule is left to find them */
+{
+	real_ops->stop(hw, suspend);
+	queue_of_vif();
+}
+
 /* every work there is, still queued as the card is given up */
 static void works_left(struct rtw_sta_bss *b)
 {
-	struct rtw89_vif_link *l;
+	struct rtw89_vif_link *l; struct ieee80211_ops ops;
 	OK(probe() == 0); joined(b);
 	rtw_os_lock();
 	l = rtw89_vif_get_link_inst((struct rtw89_vif *)S.vif->drv_priv, 0);
-	struct work_struct *of_vif[] = { &l->update_beacon_work.w, &l->csa_beacon_work.work.w, &l->mcc_gc_detect_beacon_work.work.w, &((struct rtw89_vif *)S.vif->drv_priv)->roc.roc_work.work.w };
-	for (u32 i = 0; i < ARRAY_SIZE(of_vif); i++) OK(rtw_work_queue(of_vif[i], 60000, true));
+	of_vif[0] = &l->update_beacon_work.w; of_vif[1] = &l->csa_beacon_work.work.w; of_vif[2] = &l->mcc_gc_detect_beacon_work.work.w;
+	of_vif[3] = &((struct rtw89_vif *)S.vif->drv_priv)->roc.roc_work.work.w;
+	queue_of_vif();
+	real_ops = S.hw->ops; ops = *real_ops; ops.stop = late_stop; S.hw->ops = &ops;
 	rtw_os_unlock();
 	rtw_sta_stop(); rtw_os_bus_master(NULL, false); walk();
 	rtw_os_lock();
+	S.hw->ops = real_ops;
 	struct work_struct *of_dev[] = { &dev->ba_work, &dev->txq_work, &dev->txq_reinvoke_work.work, &dev->forbid_ba_work.work, &dev->load_firmware_work, &dev->ser.ser_hdl_work, &dev->ser.ser_alarm_work.work,
 		&dev->track_work.work.w, &dev->track_ps_work.work.w, &dev->chanctx_work.work.w, &dev->coex_act1_work.work.w, &dev->coex_bt_devinfo_work.work.w, &dev->coex_rfk_chk_work.work.w,
 		&dev->cfo_track_work.work.w, &dev->mcc_prepare_done_work.work.w, &dev->tx_wait_work.work.w, &dev->antdiv_work.work.w, &dev->c2h_work.w, &dev->ips_work.w, &dev->cancel_6ghz_probe_work.w,
-		&dev->btc.eapol_notify_work.w, &dev->btc.arp_notify_work.w, &dev->btc.dhcp_notify_work.w, &dev->btc.icmp_notify_work.w, &S.scan_work.work.w, &S.mlme.work.w };
+		&dev->btc.eapol_notify_work.w, &dev->btc.arp_notify_work.w, &dev->btc.dhcp_notify_work.w, &dev->btc.icmp_notify_work.w, &S.scan_work.work.w, &S.mlme.work.w, &S.ba_work.work.w, &S.reorder_work.work.w };
 	for (u32 i = 0; i < ARRAY_SIZE(of_dev); i++) { rtw_work_queue(of_dev[i], 60000, true); OK(of_dev[i]->pending); }
 	rtw_os_unlock();
 	rtw_sta_remove(); gone(__LINE__); walk();
@@ -1154,10 +1169,11 @@ static void works_left(struct rtw_sta_bss *b)
 	rtw_os_unlock();
 	rtw_sta_remove(); S.drv = (void *)real_drv;
 	gone(__LINE__); OK(!late_runs); walk();
+	OK(probe() == 0); walk();		/* and the next start, which wipes our own */
+	rtw_sta_remove(); gone(__LINE__); walk();
 }
 
 /* the card is given up in the middle of leaving, while the driver waits for the answer to a key */
-static const struct ieee80211_ops *real_ops;
 static int dying_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ieee80211_vif *v, struct ieee80211_sta *s, struct ieee80211_key_conf *k)
 {
 	if (cmd == DISABLE_KEY && !S.dead) ieee80211_restart_hw(hw);
