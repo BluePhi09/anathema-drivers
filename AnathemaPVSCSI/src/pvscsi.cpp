@@ -74,9 +74,12 @@ void Pvscsi::init(const PvOS &o, void *rings, uint64_t ringsPA, void *slots, uin
 
 void Pvscsi::command(uint32_t cmd, const void *data, uint32_t bytes)
 {
-	const uint32_t *w = (const uint32_t *)data;
 	os.write(os.ctx, PVSCSI_REG_OFFSET_COMMAND, cmd);
-	for (uint32_t i = 0; i < bytes / 4; i++) os.write(os.ctx, PVSCSI_REG_OFFSET_COMMAND_DATA, w[i]);
+	for (uint32_t i = 0; i < bytes; i += 4) {
+		uint32_t w;                     // copied, not read through another type: clang -O2 sent an empty structure then
+		memcpy(&w, (const uint8_t *)data + i, 4);
+		os.write(os.ctx, PVSCSI_REG_OFFSET_COMMAND_DATA, w);
+	}
 }
 
 void Pvscsi::silence()

@@ -5,6 +5,8 @@ cd "$(dirname "$0")"; O=$(mktemp -d "${TMPDIR:-/var/tmp}/anapv.XXXXXX"); trap 'r
 CXX="${CXX:-g++} -std=gnu++17 -g -pthread -Wno-format-zero-length"
 $CXX -O1 -Wall -Wextra -fsanitize=address,undefined test_pvscsi.cpp ../src/pvscsi.cpp -o "$O/t"
 timeout 200 "$O/t"; GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 200 "$O/t"
+# as the kext is built: clang at -O2 takes liberties that g++ at -O1 doesn't
+clang++ -std=gnu++17 -O2 -pthread -w test_pvscsi.cpp ../src/pvscsi.cpp -o "$O/t2"; timeout 200 "$O/t2"
 [ "$1" = quick ] && exit 0
 one() {	# number, line of mistakes.txt: file, what to replace, what by
 	IFS=$'\001' read -r file from to <<<"${2//$'\t'/$'\001'}"

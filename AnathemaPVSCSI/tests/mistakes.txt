@@ -57,7 +57,7 @@ pvscsi.cpp	if (gone(s, serial, 1000)) return true;	if (fSlot[s].state != POSTED)
 pvscsi.cpp	if (fWrites[target] == fFlushed[target]) continue;	;
 pvscsi.cpp	if (!fOwnResult) {	if (0) {
 pvscsi.cpp	if (!gone(s, serial, ms)) (void)recover(s, NULL);	(void)gone(s, serial, ms);
-pvscsi.cpp	d.scsi == SCSI_GOOD ? 1 : 0	true ? 1 : 0
+pvscsi.cpp	d[i].scsi == SCSI_GOOD ? 1 : 0	true ? 1 : 1
 pvscsi.cpp	release(d[i].slot);	;
 pvscsi.cpp	if (fSlot[s].state == TAKEN || fSlot[s].state == ENDED) freeSlot(s);	freeSlot(s);
 pvscsi.cpp	t.serial = ++fSerial;	t.serial = 1;

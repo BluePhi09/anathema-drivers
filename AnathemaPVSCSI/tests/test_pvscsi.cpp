@@ -154,7 +154,7 @@ struct Device {
 			CHECK(r.context, "context 0"); for (auto &w : work) CHECK(w.context != r.context, "context used twice"); for (auto &w : held) CHECK(w.context != r.context, "context used twice");
 			uint32_t dir = r.flags & 0x1c; CHECK(dir == 4 || dir == 8 || dir == 16, "direction %x", r.flags); CHECK(!(r.flags & ~0x1du));
 			CHECK((dir == 4) == !r.data_len); CHECK(r.cdb_len >= 6 && r.cdb_len <= 16); CHECK(!r.bus); CHECK(r.tag >= 0x20 && r.tag <= 0x22);
-			CHECK(!r.lun[0] && !r.lun[2]); for (auto u : r.unused) CHECK(!u);
+			CHECK(!r.lun[0] && !r.lun[2]); for (int i = r.cdb_len; i < 16; i++) CHECK(!r.cdb[i], "rest of an older command"); for (auto u : r.unused) CHECK(!u);
 			CHECK(r.sense_len && r.sense_len <= 256); at(r.sense_addr, r.sense_len);
 			bool isrw = r.cdb[0] == 0x28 || r.cdb[0] == 0x2a; CHECK(isrw == rw, "wrong bell for %02x", r.cdb[0]);
 			if (swallow > 0) { swallow--; held.push_back(r); } else work.push_back(r);
@@ -203,7 +203,7 @@ struct Device {
 	void message(uint32_t type, uint32_t target)
 	{
 		std::lock_guard<std::recursive_mutex> g(m);
-		CHECK(msgN); pvscsi_ring_msg_dev_status_changed e{}; e.type = type; e.target = target;
+		CHECK(msgN); CHECK(msgProd - state()->msg_cons_idx < msgN, "message ring full"); pvscsi_ring_msg_dev_status_changed e{}; e.type = type; e.target = target;
 		memcpy(at(msgP[msgProd % msgN / 32] * 4096 + msgProd % 32 * 128, 128), &e, 128); state()->msg_prod_idx = ++msgProd; raise(4);
 	}
 };
@@ -287,7 +287,8 @@ static void starting()
 	{ Rig r; r.dev.noMessages = true; r.dev.maxTargets = ~0u; r.up(); CHECK(r.dev.mask == 3); CHECK(r.pv.maxTargets() == 16); Job j = plain(0); CHECK(r.send(&j, 0x00 + 0x35)); r.all(); CHECK(good(j)); }
 	{ Rig r; r.dev.maxTargets = 65; r.up(); CHECK(r.pv.maxTargets() == 65); }
 	{ Rig r; r.up(); Job j = rw(r, false, 0, 0, 8, 0); CHECK(r.send(&j)); r.pv.stop(); CHECK(j.back && j.d.what == PV_LOST && j.d.moved == 0); CHECK(!r.dev.statePPN && !r.dev.mask); CHECK(!r.pv.up());
-	  Job k = plain(0); CHECK(!r.send(&k, 0x35), "sent after stop"); r.up(); CHECK(r.send(&k, 0x35)); r.all(); CHECK(good(k)); }
+	  Job k = plain(0); CHECK(!r.send(&k, 0x35), "sent after stop");
+	  r.up(); int s = r.pv.take(&k); r.pv.stop(); PvCmd c{}; c.cdbLen = 10; c.cdb[0] = 0x35; c.tag = 0x20; c.flags = 4; CHECK(!r.pv.post(s, c), "sent after stop, with a slot from before"); r.pv.release(s); r.up(); CHECK(r.send(&k, 0x35)); r.all(); CHECK(good(k)); }
 }
 static void answers()
 {
@@ -312,6 +313,7 @@ static void limits()
 	for (int i = 0; i < PV_SLOTS; i++) CHECK(r.send(&v[i], 0x35), "%d", i);
 	CHECK(!r.send(&v[PV_SLOTS], 0x35)); r.all(); for (int i = 0; i < PV_SLOTS; i++) CHECK(good(v[i]) && v[i].times == 1);
 	Job big = rw(r, true, 0, 0, 256, 0, 128); CHECK(r.send(&big)); r.all(); CHECK(good(big));
+	for (int i = 0; i < 300; i++) { Job l = plain(0); l.slot = r.pv.take(&l); PvCmd c{}; c.cdbLen = i < 256 ? 16 : 10; c.tag = 0x20; c.flags = 4; memset(c.cdb, 0xee, c.cdbLen); c.cdb[0] = 0x35; CHECK(r.pv.post(l.slot, c)); r.all(); CHECK(good(l)); }
 	int s = r.pv.take(&big); PvCmd c{}; c.cdbLen = 10; c.flags = 16; c.bytes = 512; c.segments = 129; CHECK(!r.pv.post(s, c)); c.segments = 0; CHECK(!r.pv.post(s, c), "data without memory"); c.segments = 1; c.cdbLen = 17; CHECK(!r.pv.post(s, c)); r.pv.release(s); r.pv.release(s);
 	std::vector<int> all; for (int i; (i = r.pv.take(&big)) >= 0;) all.push_back(i);
 	CHECK(all.size() == PV_SLOTS, "%zu slots", all.size()); std::sort(all.begin(), all.end()); for (int i = 0; i < PV_SLOTS; i++) CHECK(all[i] == i);
@@ -360,6 +362,7 @@ static void flushing()
 	// one that failed doesn't count
 	CHECK(r.send(&w)); r.all(); r.dev.faults = 1; r.dev.scsi = 2; CHECK(!r.pv.flush(100)); r.dev.scsi = 0; CHECK(r.pv.flush(100)); CHECK(r.dev.syncs == 4);
 	CHECK(r.send(&w)); r.all(); r.dev.swallow = 1; CHECK(!r.pv.flush(50)); CHECK(!r.pv.busy()); CHECK(r.pv.flush(50));
+	for (int i = 0; i < 2 * PV_SLOTS; i++) { CHECK(r.send(&w)); r.all(); CHECK(r.pv.flush(100), "%d", i); }
 	CHECK(r.send(&w)); CHECK(!r.pv.waitIdle(0)); CHECK(r.pv.waitIdle(100)); CHECK(good(w));
 }
 static void hotplug()
@@ -414,7 +417,7 @@ static void threads()
 		}
 		__atomic_fetch_sub(&left, 1, __ATOMIC_ACQ_REL); });
 	std::thread dev([&] { while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) if (!r.dev.finish()) usleep(5); });
-	int n = 0; while (__atomic_load_n(&left, __ATOMIC_ACQUIRE)) { r.pv.service(); if (++n % 500 == 0) { std::lock_guard<std::recursive_mutex> g(r.m); r.dev.state()->cmp_prod_idx = 9999; } usleep(10); }
+	int n = 0; while (__atomic_load_n(&left, __ATOMIC_ACQUIRE)) { r.pv.service(); if (++n % 500 == 0) { std::lock_guard<std::recursive_mutex> g(r.m), h(r.dev.m); r.dev.state()->cmp_prod_idx = r.dev.cmpProd + 5000; } usleep(10); }
 	for (auto &t : v) t.join();
 	__atomic_store_n(&stop, true, __ATOMIC_RELEASE); dev.join(); CHECK(!r.pv.busy()); CHECK(r.pv.count.resets > 0);
 }
