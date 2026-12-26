@@ -108,6 +108,9 @@ private:
 	volatile UInt64 *rirb = nullptr;
 	UInt16 corbEntries = 0, rirbEntries = 0, rirbRead = 0;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
+	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
+	bool waking = false;
+	UInt32 unanswered = 0;	// verbs in a row
 	UInt32 unsol[16];	// unsolicited responses not looked at yet
 	UInt32 unsolWrite = 0, unsolRead = 0;
 

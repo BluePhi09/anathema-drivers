@@ -4,6 +4,7 @@
 // what a codec's undocumented parts make of it: only a real laptop can.
 #define private public
 #define protected public
+#include <unistd.h>
 #include "../AnathemaHDA.cpp"
 #undef private
 #undef protected
@@ -14,6 +15,7 @@ struct Node { uint32_t w = 0, pin = 0, ai = 0, ao = 0, pcm = 0, cfg = 0x411111f0
 	Node() { memset(in, 0x80, sizeof in); memset(out, 0x80, sizeof out); } };
 struct Codec { uint32_t vid; std::map<int, Node> n; };
 static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
+uint64_t waited; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
 static uint32_t verb(uint32_t v)
 {
@@ -42,10 +44,19 @@ static uint32_t verb(uint32_t v)
 }
 void hostDelay()
 {
+	static bool up;
+	if (dev && dev->regs) {
+		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
+		if (now && !up) resets++;
+		up = now;
+		if (now && thereAfter) dev->w16(HDA_STATESTS, resets >= thereAfter);
+	}
+	if (!answers) return;
 	if (!dev || !dev->corb || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
 	while (corbDone != dev->r16(HDA_CORBWP)) {
 		corbDone = (corbDone + 1) % 256;
 		UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256;
+		if (answers > 0) answers--;
 		dev->rirb[wp] = verb(dev->corb[corbDone]);
 		dev->w16(HDA_RIRBWP, wp);
 	}
@@ -100,6 +111,7 @@ static void plug(int pin, bool in)
 static IOAudioControl *control(AnathemaHDAEngine *e, int kind) { if (e && e->controls) for (auto *c : *e->controls) if (c->kind == kind) return c; return nullptr; }
 static void turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; c->v = v; c->h(c->t, c, o, v); }
 
+static void (*inBetween)();
 static void nap(uint16_t *statests)	// macOS stops the engines first and starts them again afterwards
 {
 	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
@@ -107,6 +119,7 @@ static void nap(uint16_t *statests)	// macOS stops the engines first and starts 
 	dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr);
 	memset((void *)dev->regs, 0, 0x100); *(UInt16 *)(dev->regs + HDA_GCAP) = 0x4401; *statests = 1; dev->regs[HDA_CORBSIZE] = dev->regs[HDA_RIRBSIZE] = 0x42; corbDone = 0;
 	dev->pci->cfg[0x42] = 0x51;
+	if (inBetween) inBetween();
 	for (auto &[nid, w] : chip.n) { Node f; f.w = w.w; f.pin = w.pin; f.ai = w.ai; f.ao = w.ao; f.pcm = w.pcm; f.c = w.c; f.plugged = w.plugged; w = f; }
 	dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
 	out->performAudioEngineStart();
@@ -177,6 +190,31 @@ static void machine(uint32_t sub)
 	if (speakers.size()) ok(heardAt(speakers[0]) == gains[0], "after sleep: the speakers' volume was %d, is %d", gains[0], heardAt(speakers[0]));
 	for (int p : phones) { plug(p, true); check("after sleep, headphones in", true, false); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept with headphones in", true, false); plug(p, false); check("after sleep, headphones out", alone, false); }
 	if (phones.size()) { chip.n[phones[0]].plugged = false; turn(mute, 1); nap((uint16_t *)(regs + HDA_STATESTS)); check("slept muted", false, true); turn(mute, 0); check("slept muted, then unmuted", alone, false); }
+	// a codec that fails after the wake: macOS must not wait for it, and the next sleep brings it back
+	UInt16 *there = (uint16_t *)(regs + HDA_STATESTS); uint64_t t;
+	auto fails = [&](const char *how, int answer, int shows) {
+		for (int again = 0; again < 2; again++) {
+			said.clear(); resets = 0; answers = answer; thereAfter = shows; t = waited; nap(there); t = waited - t;
+			ok(t < 1500000, "%s: the wake took %d ms", how, int(t / 1000));
+			ok(said.find("did not come back") != std::string::npos, "%s: the log does not say so", how);
+			ok(out->performAudioEngineStart() != 0 && !(dev->r8(out->sd(HDA_SD_CTL)) & HDA_SD_CTL_RUN), "%s: the output runs without a codec", how);
+			if (dev->nInputs) { ok(dev->engines[kAnaHDAInput]->performAudioEngineStart() != 0, "%s: an input runs without a codec", how); dev->engines[kAnaHDAInput]->performAudioEngineStop(); }
+			t = waited; if (vol) { turn(vol, vol->hi - 9 - again); } turn(mute, 1); turn(mute, 0); ok(waited - t < 20000, "%s: a volume key takes %d ms", how, int((waited - t) / 1000));
+		}
+		said.clear(); resets = 0; answers = -1; thereAfter = 0; nap(there); check(how, alone, false);
+		ok(!dev->immediate, "%s: left with immediate commands", how);
+	};
+	fails("no codec there after the wake", -1, 100); fails("a codec that never answers", 0, 0); fails("a codec that stops answering", 20, 0); fails("a codec that stops answering late", 90, 0);
+	resets = 0; thereAfter = 2; nap(there); check("a codec that shows up at the second reset", alone, false); thereAfter = 0;
+	// what comes while everything sleeps: a volume key, a plug's timer, an interrupt; the registers give all ones or nothing
+	inBetween = [] { answers = 0; if (IOAudioControl *v = control(dev->engines[kAnaHDAOutput], 1)) turn(v, v->hi - 12); dev->jackDelay->armed = false; AnathemaHDADevice::jackTimer(dev, nullptr);
+		UInt8 keep[0x100]; memcpy(keep, (void *)dev->regs, 0x100); memset((void *)dev->regs, 0xff, 0x100); AnathemaHDADevice::interrupt(dev, nullptr, 0); memcpy((void *)dev->regs, keep, 0x100); answers = -1; };
+	said.clear(); nap(there); inBetween = nullptr; check("a volume key while asleep", alone, false);
+	if (vol && speakers.size()) { int g = heardAt(speakers[0]); turn(vol, vol->hi - 12); ok(heardAt(speakers[0]) == g, "the volume set while asleep is lost"); }
+	ok(!dev->immediate && said.find("timed out") == std::string::npos, "a verb went out while asleep");
+	ok(!phones.size() || said.find("headphones in:") == std::string::npos, "a plug was seen while asleep");
+	{ UInt16 n = dev->rirbEntries, r = dev->rirbRead; UInt8 keep[0x100]; memcpy(keep, regs, 0x100); memset(regs, 0xff, 0x100); dev->rirbEntries = 16; dev->rirbRead = 0; alarm(5); dev->pollRing(nullptr); alarm(0); dev->rirbEntries = n; dev->rirbRead = r; memcpy(regs, keep, 0x100); }
+	said.clear();
 	for (int p : inmics) records(p, "internal microphone", true);
 	for (int p : exmics) records(p, "microphone jack", false);
 	for (int i = 0; i < dev->nInputs; i++) for (int k = 0; k < i; k++) ok(dev->inputs[i].pin != dev->inputs[k].pin, "pin %02x is offered twice", dev->inputs[i].pin);

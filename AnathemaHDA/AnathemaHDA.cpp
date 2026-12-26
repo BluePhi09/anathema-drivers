@@ -16,6 +16,8 @@ static const UInt32 kJackSettleMs = 150;	// a plug being pushed in makes and bre
 static const int kMicBoostSteps = 2;		// of the pin's own steps (10 dB each on Realtek's)
 static const SInt32 kStartQuarterDB = -80;	// volume before macOS has set one: -20 dB
 
+static const UInt32 kGiveUp = 8;		// verbs without an answer in a row: a codec that is gone would hold up the wake for 10 s
+
 #define WAIT_FOR(cond) ({ int w_ = 1000; while (!(cond) && --w_) IODelay(10); (cond); })
 
 // --- what azalia/ needs from us -----------------------------------------------
@@ -138,7 +140,10 @@ bool AnathemaHDADevice::setupRings()
 // takes what has arrived: unsolicited responses are kept for later, an answer is returned. With cmdLock held.
 bool AnathemaHDADevice::pollRing(UInt32 *resp)
 {
-	while ((r16(HDA_RIRBWP) & HDA_RIRBWP_RIRBWP) != rirbRead) {
+	for (;;) {
+		UInt16 raw = r16(HDA_RIRBWP), wp = raw & HDA_RIRBWP_RIRBWP;
+		if (raw == 0xffff || wp >= rirbEntries || wp == rirbRead)	// all ones: the controller has no power
+			return false;
 		rirbRead = (rirbRead + 1) % rirbEntries;
 		UInt64 e = rirb[rirbRead];
 		if ((e >> 32) & RIRB_RESP_UNSOL) {
@@ -148,13 +153,15 @@ bool AnathemaHDADevice::pollRing(UInt32 *resp)
 			return true;
 		}
 	}
-	return false;
 }
 
 bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp)
 {
 	bool ok = false;
 
+	// a volume set meanwhile is kept, and wakeCodec() gives it to the codec
+	if (asleep)
+		return false;
 	IOLockLock(cmdLock);
 	if (!immediate) {
 		UInt32 late;
@@ -185,6 +192,10 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp)
 	}
 	bool more = unsolRead != unsolWrite;
 	IOLockUnlock(cmdLock);
+	if (ok)
+		unanswered = 0;
+	else if (++unanswered >= kGiveUp && waking)
+		asleep = true;
 	if (more && irq)	// its interrupt has been answered here
 		irq->signalInterrupt();
 	return ok;
@@ -220,6 +231,8 @@ void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int
 	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
 	bool jacks = false;
 
+	if (d->asleep)
+		return;
 	IOLockLock(d->cmdLock);
 	d->pollRing(nullptr);
 	IOLockUnlock(d->cmdLock);
@@ -235,7 +248,10 @@ void AnathemaHDADevice::interrupt(OSObject *owner, IOInterruptEventSource *, int
 
 void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
 {
-	((AnathemaHDADevice *)owner)->jacksChanged(false);
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (!d->asleep)	// a pin that doesn't answer counts as plugged in
+		d->jacksChanged(false);
 }
 
 void AnathemaHDADevice::tearDownInterrupt()
@@ -759,7 +775,9 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 // after its power was gone: what openCodec and initHardware did, with the volumes macOS has set since
 bool AnathemaHDADevice::wakeCodec()
 {
-	if (azalia_resume_codec(&codec) || azalia_mixer_default(&codec))
+	uint32_t vid = 0;
+	if (azalia_comresp(&codec, CORB_NID_ROOT, CORB_GET_PARAMETER, COP_VENDOR_ID, &vid) || vid != codec.vid ||
+	    azalia_resume_codec(&codec) || azalia_mixer_default(&codec))
 		return false;
 	eapdToVerb();
 	SInt32 volume[2] = { volumes[0], volumes[1] };
@@ -775,7 +793,7 @@ bool AnathemaHDADevice::wakeCodec()
 	}
 	jacksChanged(true);	// plugs may have moved in the meantime
 	askForJackEvents();
-	return true;
+	return !asleep;
 }
 
 // System sleep takes the controller's and the codec's power. The family stops the engines before this and starts them
@@ -791,13 +809,22 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 		w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_UNSOL);
 		w8(HDA_CORBCTL, 0);
 		w8(HDA_RIRBCTL, 0);
+		asleep = true;	// a verb from now on would only time out, and leave us with immediate commands
 		return kIOReturnSuccess;
 	}
 	setUpPCI();
-	bool ok = resetController();
-	w32(HDA_INTCTL, 0);
-	unsolRead = unsolWrite;
-	ok = ok && (r16(HDA_STATESTS) & (1u << codec.address)) && setupRings() && wakeCodec();
+	bool ok = false;
+	waking = true;
+	for (int i = 0; i < 3 && !ok; i++) {
+		ok = resetController();
+		w32(HDA_INTCTL, 0);
+		unsolRead = unsolWrite;
+		immediate = asleep = false;
+		unanswered = 0;
+		ok = ok && (r16(HDA_STATESTS) & (1u << codec.address)) && setupRings() && wakeCodec();
+	}
+	waking = false;
+	asleep = !ok;	// then nothing waits for it, and the next sleep and wake is another chance
 	if (ok) {
 		w32(HDA_INTCTL, intctl);
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
@@ -1042,6 +1069,8 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	UInt32 ctl = sd(HDA_SD_CTL), bytes = kFrames * frameBytes;
 	uint16_t fmt = 0;
 
+	if (hda->asleep)	// the codec did not come back
+		return kIOReturnOffline;
 	if (azalia_params2fmt(rate, bits, channels, &fmt))
 		return kIOReturnUnsupported;
 	stopStream();

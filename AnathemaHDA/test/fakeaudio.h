@@ -16,7 +16,7 @@ typedef int IOReturn; typedef uint32_t IOOptionBits; typedef uint64_t IOByteCoun
 #define PAGE_MASK 4095
 #define IOMin(a, b) ((a) < (b) ? (a) : (b))
 #define IOMax(a, b) ((a) > (b) ? (a) : (b))
-enum { kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4 };
+enum { kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
 enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryMapperNone = 0x800, kIOInterruptTypePCIMessaged = 0x10000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigBaseAddress0 = 0x10 };
 #define FOURCC(a, b, c, d) ((UInt32)(a) << 24 | (b) << 16 | (c) << 8 | (d))
@@ -38,8 +38,9 @@ enum IOAudioDevicePowerState { kIOAudioDeviceSleep, kIOAudioDeviceIdle, kIOAudio
 extern bool quiet; extern std::string said;
 extern void hostDelay();	// the machine moves on whenever the driver waits
 static inline void IOLog(const char *f, ...) { char b[400]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); said += b; if (!quiet) fputs(b, stdout); }
-static inline void IODelay(unsigned) { hostDelay(); }
-static inline void IOSleep(unsigned) { hostDelay(); }
+extern uint64_t waited;	// microseconds
+static inline void IODelay(unsigned us) { waited += us; hostDelay(); }
+static inline void IOSleep(unsigned ms) { waited += ms * 1000; hostDelay(); }
 static inline void *IOMalloc(size_t n) { return malloc(n); }
 static inline void IOFree(void *p, size_t) { free(p); }
 static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
