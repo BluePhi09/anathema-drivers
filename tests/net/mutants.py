@@ -13,7 +13,7 @@ def of(drv, tree):
     if on: out.append(("left on after the interrupt", [(f"{d}/{d}.cpp", on, on.split("\n")[0])]))
     shut = "if (provider == pci && provider->isOpen(this)) provider->close(this);"
     if shut in main: out.append(("a card taken out stays open", [(f"{d}/{d}.cpp", shut, "")]))
-    if drv == "EM": out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", "    if (hardwareInit() != 0) { LOG(\"unable", "    if (!registerInterrupt(provider)) goto fail;\n    if (hardwareInit() != 0) { LOG(\"unable")]))
+    if drv == "EM": out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", "    if (hardwareInit() != 0) { LOGNEW(\"unable", "    if (!registerInterrupt(provider)) goto fail;\n    if (hardwareInit() != 0) { LOGNEW(\"unable")]))
     first = {"AQ": ("\tchooseInterrupt();\n\tirqmode", "\tchooseInterrupt();\n\tif (!registerInterrupt(provider)) goto fail;\n\tirqmode"),
              "ALC": ("    alc_phy_reset_816x(sc);\n", "    if (!setupInterrupt(provider)) goto fail;\n    alc_phy_reset_816x(sc);\n")}.get(drv)
     if first: out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", *first)]))

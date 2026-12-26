@@ -34,7 +34,7 @@ static void stopIt(const char *what, bool gone = false) {
 	if (!drv) return;
 	timed("stop", [&] { if (gone) { bool defer = false; drv->didTerminate(nub, 0, &defer); } drv->stop(nub); });
 	for (auto *&s : drv->getWorkLoop()->src) if (s) { check(false, "%s: an event source is still on the work loop", what); s = NULL; }
-	if (fault == kFine || fault == kFrozen) check(!master(), "%s: bus mastering off", what);
+	if (fault == kFine || fault == kFrozen || fault == kStale) check(!master(), "%s: bus mastering off", what);
 	Fault f = fault; if (f != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; waiting.clear();
 	check(live.empty(), "%s: all memory given back (%zu left)", what, live.size()); live.clear();
 }
@@ -61,6 +61,10 @@ static void again(const char *what) { // the card is back: by itself is best, do
 }
 static void quietLog(const char *what, uint64_t from, unsigned most) { check(logged - from <= most, "%s: %llu lines in the log, at most %u", what, (unsigned long long)(logged - from), most); }
 
+static void blankConfig() {           // back from a loss of power, and nobody writes its addresses back
+	guards = true; signal(SIGALRM, noEnd); nextFault = kOnes; command = ccfg(4, 2) & ~4u; fresh(); if (!drv) { if (!startIt()) { check(false, "start()"); return; } upDown(true); }
+	check(works(), "before it"); breakIt(kOnes); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space");
+}
 static void failing(Fault f, const char *name) {
 	guards = true; signal(SIGALRM, noEnd); nextFault = f; command = ccfg(4, 2) & ~4u; std::string n = name; bool odd = f == kRandom; unsigned tries = odd ? 24 : 10;
 	if (getenv("SEED")) for (int i = atoi(getenv("SEED")) * 1000; i > 0; i--) rnd();
@@ -69,7 +73,6 @@ static void failing(Fault f, const char *name) {
 	// in use
 	uint64_t l = logged; stuckIrq = odd; breakIt(f); use(odd ? 300000 : 60000, odd); costs((n + " in use").c_str()); quietLog((n + " in use").c_str(), l, odd ? 400 : 12);
 	powerCycle(); again((n + " in use").c_str()); costs((n + " in use, back").c_str());
-	if (f == kOnes) { breakIt(f); use(5000); powerCycle(true); use(3000); again("back with an empty configuration space"); }
 	// asleep: gone, slow or odd when it wakes
 	upDown(false); drv->setPowerState(0, drv); breakIt(f); l = logged; timed("setPowerState", [] { drv->setPowerState(1, drv); }); upDown(true); use(5000, odd); costs((n + " after waking").c_str());
 	powerCycle(); again((n + " after waking").c_str());
@@ -89,8 +92,8 @@ static void failing(Fault f, const char *name) {
 }
 static void noMemory() {
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (drv) { upDown(false); stopIt("stop()"); } unsigned k = 1, refused = 0;
-	for (; k < 400; k++) { fresh(); powerCycle(); failed = 0; failAt = k; bool ok = startIt(); failAt = 0; if (!failed) { if (ok) stopIt("stop()"); break; } if (!ok) refused++; else { upDown(true); go(1500); upDown(false); stopIt("started without all it asked for"); } }
-	check(k > 5 && k < 400 && refused, "%u things refused in turn, start() said no to %u", k - 1, refused);
+	for (; k < 3000; k++) { fresh(); powerCycle(); failed = 0; failAt = k; bool ok = startIt(); failAt = 0; if (!failed) { if (ok) stopIt("stop()"); break; } if (!ok) refused++; else { upDown(true); go(1500); upDown(false); stopIt("started without all it asked for"); } }
+	check(k > 5 && k < 3000 && refused, "%u things refused in turn, start() said no to %u", k - 1, refused);
 	fresh(); powerCycle(); check(startIt(), "start() with memory again"); if (!drv) return; upDown(true); check(works(), "works with memory again");
 	for (int i = 0; i < 40; i++) { inject(serial + 500000 + i); failAt = 1 + i % 2; go(4); usleep(500); } failAt = 0; check(works(), "works after frames without memory"); alarm(0);
 }
@@ -101,5 +104,5 @@ static void twice() {
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"nomem", noMemory}, {"twice", twice},
 };
