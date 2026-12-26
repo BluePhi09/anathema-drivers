@@ -40,6 +40,7 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_back.sh "$t" -fsanitize=address,undefined
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 "$t/test_beacon"

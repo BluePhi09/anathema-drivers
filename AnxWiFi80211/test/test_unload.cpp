@@ -266,6 +266,7 @@ struct AnxWiFiController : IO80211Controller {
 	AnxWiFiBus *bus = nullptr; IOPCIDevice *pci = nullptr; IO80211WorkQueue *wq = nullptr;
 	CCPipe *logPipe = nullptr, *dataPipe = nullptr; CCStream *logStream = nullptr, *dataStream = nullptr;
 	CCFaultReporter *faultReporter = nullptr; IO80211FaultReporter *faultWrapper = nullptr;
+	struct { bool off = false; } back;
 	bool useMock = false, baseStarted = false, pipesStarted = false, logStarted = false, dataStarted = false;
 	bool ifaceStarted = false, ifaceInFamily = false, ifaceAttached = false, going = false;
 	Backend *be = nullptr; Iface *iface = nullptr;
