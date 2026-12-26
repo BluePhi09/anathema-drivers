@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // pci_back.h against a made-up configuration space
 #include <stdio.h>
+#include <initializer_list>
 #include "../pci_back.h"
 int logs;
 
@@ -28,6 +29,18 @@ struct Card : IOPCIDevice {
 	bool asBefore() { was[4] &= ~4; bool same = !memcmp(space, was, sizeof was); was[4] |= 4; return same; }        // but for bus mastering
 };
 
+struct XCard : Card {                                    // on MSI-X, as the RTL8125: two interrupts in use, one of them masked
+	uint32_t tableWas[4 + 40 * 4]; int size;
+	explicit XCard(int n) : Card(0x0180), size(n) {
+		msix = 0xb0; set(0xb0, 0x11, 1); set(0xb2, 0x8000 | (n - 1), 2); set(0xb4, 16 | 4, 4); for (int r = 0x54; r < 0x64; r += 4) set(r, 0, 4);
+		blank(); for (int i = 0; i < 2 && i < n; i++) { uint32_t *v = memory + 4 + i * 4; v[0] = 0xfee00000 + i * 0x1000; v[1] = i; v[2] = 0x4071 + i; v[3] = i; }
+		memcpy(was, space, sizeof was); memcpy(tableWas, memory, sizeof memory);
+	}
+	void blank() { memset(memory, 0, 16); for (int i = 0; i < 40; i++) { uint32_t *v = memory + 4 + i * 4; v[0] = v[1] = v[2] = 0; v[3] = 1; } }
+	void gone() { lost(); empty(); blank(); set(0xb2, size - 1, 2); }
+	bool tableBefore() { return !memcmp(memory, tableWas, sizeof memory); }
+};
+
 int main() {
 	static const int kControls[] = {0x0181, 0x0081, 0x0101, 0x0001};
 	for (int control : kControls) {    // the way it should go, twice; every shape of the message interrupt
@@ -51,8 +64,21 @@ int main() {
 	{ Card c; c.tick(true); c.empty(); c.deaf = true; CHECK(!c.tick(false)); CHECK(!(c.at(4, 2) & 6)); }            // takes nothing
 	for (int n = 1; n < 40; n++) { Card c; c.dropsAt = n; c.tick(true); bool all = c.there; c.dropsAt = 0;          // gone while it is being read
 		CHECK(c.b.saved == all); c.empty(); if (!all) { CHECK(!c.tick(false)); CHECK(!c.writes); } }
-	{ Card c; c.msix = 0xb0; c.set(0xb0, 0x11, 1); c.set(0xb2, 0x8003, 2); logs = 0; c.tick(true); c.tick(true); CHECK(!c.b.saved); CHECK(logs == 1);
-	  c.empty(); CHECK(!c.tick(false)); CHECK(!c.writes); }       // MSI-X in use
+	for (int size : {1, 4, 32, 40}) {                               // MSI-X: the table in the card's memory comes back too
+		XCard c(size); CHECK(!c.tick(true)); CHECK(!c.tick(true)); CHECK(c.maps == 1 && !c.mapped && !c.writes);
+		for (int n = 1; n <= 2; n++) {
+			c.gone(); c.noMap = 1; CHECK(!c.tick(false)); CHECK(!(c.at(4, 2) & 6) && c.at(0x18, 4) == 4);     // no memory for the map: later
+			c.noMap = 0; CHECK(c.tick(false)); CHECK(c.asBefore()); CHECK(c.tableBefore()); CHECK(!c.mapped); CHECK(!c.early);
+			CHECK(c.turn[0].control == 0xc000u + size - 1 && !c.turn[0].table && (c.turn[0].command & 6) == 2);
+			CHECK(c.turn[1].control == 0x8000u + size - 1 && c.turn[1].table); int w = c.writes; CHECK(!c.tick(false)); CHECK(c.writes == w); c.set(4, 0x0406, 2);
+	} }
+	{ XCard c(4); c.tick(true); anaPCIBackForget(&c.b); c.set(0xb2, 3, 2); c.tick(true); int m = c.maps; c.gone(); CHECK(c.tick(false)); CHECK(c.maps == m && !c.memory[4]); }  // macOS took MSI-X away
+	{ XCard c(4); c.noMap = 1; c.tick(true); CHECK(!c.b.saved); c.noMap = 0; c.tick(true); CHECK(c.b.saved); }      // no memory while it is kept
+	{ XCard c(4); c.length = 16 + 63; c.tick(true); CHECK(!c.b.saved && !c.mapped); }                                // a table that ends outside
+	{ XCard c(4); c.length = 16 + 64; c.tick(true); CHECK(c.b.saved); }
+	{ XCard c(4); c.set(0xb4, 0x16, 4); c.tick(true); CHECK(!c.b.saved && !c.maps); }                                // a BAR there is none of
+	{ XCard c(4); c.tick(true); c.gone(); c.deaf = true; CHECK(!c.tick(false)); CHECK(!c.mapped); for (int k = 0; k < 4; k++) CHECK(c.memory[4 + k] == (k == 3)); }
+	{ XCard c(4); c.tick(true); anaPCIBackForget(&c.b); c.memory[4 + 2] = 0x4999; memcpy(c.tableWas, c.memory, sizeof c.memory); c.tick(true); c.gone(); CHECK(c.tick(false)); CHECK(c.tableBefore()); }
 	{ Card c; c.msix = 0xb0; c.set(0xb0, 0x11, 1); c.set(0xb2, 0x0003, 2); c.tick(true); CHECK(c.b.saved); }        // there, not in use
 	{ Card c; c.msi = c.pcie = 0; c.tick(true); c.empty(); CHECK(c.tick(false)); CHECK(c.at(0x54, 4) == 0 && c.at(0x18, 4) == 0x81100004); }
 	{ Card c; c.tick(true); anaPCIBackForget(&c.b); c.set(0x18, 0x90000004, 4); c.tick(true); c.empty(); CHECK(c.tick(false)); CHECK(c.at(0x18, 4) == 0x90000004); }  // after sleep
