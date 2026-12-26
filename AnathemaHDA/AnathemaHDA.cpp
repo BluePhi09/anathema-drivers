@@ -931,17 +931,24 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 			return false;
 		}
 	}
-	if (!IOAudioDevice::initHardware(provider))
+	if (!IOAudioDevice::initHardware(provider)) {
+		LOG("the audio family refused the start");
 		return false;
+	}
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	cmdLock = IOLockAlloc();
-	if (!pci || !cmdLock)
+	if (!pci || !cmdLock) {
+		LOG("no PCI device or no lock");
+		pci = nullptr;	// not retained yet: free() must not give it back
 		return false;
+	}
 	pci->retain();
 	setUpPCI();
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-	if (!map)
+	if (!map) {
+		LOG("the registers cannot be mapped");
 		return false;
+	}
 	regs = (volatile UInt8 *)map->getVirtualAddress();
 
 	if (!resetController()) {

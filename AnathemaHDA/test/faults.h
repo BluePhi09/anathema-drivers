@@ -74,4 +74,15 @@ static void allFaults()
 		dev->stop(badPCI); dev->release(); gone("nonsense");
 	}
 	nonsense = 0; answers = -1; chip = good;
+
+	// each single thing the start asks for is refused once
+	who = "no memory";
+	for (int n = 1;; n++) {
+		newMachine(); failAlloc = n; bool up = dev->initHardware(badPCI); const bool refused = !failAlloc; failAlloc = 0;
+		ok(up || lines("AnathemaHDA:") > 0, "refusal %d: the start fails without a word", n);
+		if (up) dev->stop(badPCI);
+		dev->release(); gone("no memory");
+		ok(badPCI->refs == 1, "refusal %d: the PCI device has %d holders afterwards, not 1", n, badPCI->refs);
+		if (!refused) { ok(n > 6, "only %d things were refused", n - 1); break; }
+	}
 }
