@@ -410,6 +410,7 @@ int card_receive(const struct card_rx *r, int parts)
 		d->ppdu_start.info0 = 4;			/* 11a/g rates */
 		d->ppdu_start.info1 = cpu_to_le32(0xb);
 		memcpy(d->rx_hdr_status, r->hdr, hl); if (!r->clear && !r->no_pn) memcpy(d->rx_hdr_status + ALIGN(hl, 4), r->hdr + hl, 8);
+		if (!r->raw && !(r->first && r->last)) { u8 *q = d->rx_hdr_status + ALIGN(hl, 4) + (r->clear ? 0 : 8); memcpy(q, r->da, 6); memcpy(q + 6, r->sa, 6); q[12] = (u8)(r->len >> 8); q[13] = (u8)r->len; }
 		if (r->raw) { memcpy(p, r->hdr, r->hlen); memcpy(p + r->hlen, r->body, r->len); memset(p + r->hlen + r->len, 0xee, 12); }
 		else { memcpy(p, r->hdr, 24); p[0] = 0x08; memcpy(p + 4, r->da, 6); memcpy(p + 16, r->sa, 6); memcpy(p + 24, r->body, r->len); }
 		if (offsetof(struct htt_rx_desc_v1, msdu_payload) + n > rx.bufsize) FAULT("a frame larger than its buffer");

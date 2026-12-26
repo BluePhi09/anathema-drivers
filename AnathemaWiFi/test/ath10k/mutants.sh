@@ -19,6 +19,7 @@ try() {		# WHAT, the CASE that shows it, FILE, the text, what it becomes
 	elif grep -q '^FAIL\|^card:\|Sanitizer\|runtime error' "$m/log"; then echo "caught: $1: $(grep -m1 '^FAIL\|^card:\|Sanitizer\|runtime error' "$m/log" | cut -c1-110)"
 	else echo "ended with $rc, without a word: $1"; bad=1; fi
 }
+all() {		# a function, so that the shell has read all of it before the first one runs
 try 'the upload from memory the card cannot reach' base $K/pci.c 'treq = skb_put_data(qskb, req, req_len);' 'treq = req;'
 try 'no elements in the probe requests' base $K/mac.c 'if (!hw_req->ies.ies[i] ||' 'if (true ||'
 try 'the queue is not on the schedule' base src/ath10k/ath10k_mac.c '	ieee80211_schedule_txq(hw, q);' ''
@@ -27,13 +28,14 @@ try 'packet numbers taken away' base $K/htt_rx.c '			ath10k_htt_rx_h_mpdu(ar, &a
 					     NULL, peer_id, frag);'
 try 'nothing for the station to trim' base src/ath10k/ath10k_mac.c '	if (!add_tail(s)) {' '	if (false) {'
 try 'a part addressed to us in a group frame' base src/ath10k/ath10k_mac.c "if (!(h->addr1[0] & 1) && iv[3] >> 6) {" 'if (false) {'
-try 'a part without its beginning' base src/ath10k/ath10k_mac.c 'else if (skb_queue_empty(&M.part)) {' 'else if (false) {'
+try 'an A-MSDU without its first part' base $K/htt_rx.c '	if (!is_first)
+		return false;' ''
 try 'parts are not marked as an A-MSDU' base src/ath10k/ath10k_mac.c 'out->data[24] |= 0x80;' ''
 try 'a missed beacon is not reported' base $K/mac.c '	ieee80211_beacon_loss(vif);' ''
 try 'only one report of a router gone' base $K/mac.c '	ieee80211_connection_loss(vif);' ''
 try 'a silent firmware is not asked' hung src/ath10k/ath10k_card.c '			ath10k_wmi_echo(ar, ECHO_ID);' ''
 try 'a lost interrupt stays lost' mute src/ath10k/ath10k_card.c '			napi_schedule(&ar->napi);' '			;'
-try 'commands into a card that is down' hung $K/htc.c ' || htc->ar->state == ATH10K_STATE_RESTARTING' ''
+try 'commands into a card that is down' crash $K/htc.c ' || htc->ar->state == ATH10K_STATE_RESTARTING' ''
 try 'the bus stays on when it stops' base $K/pci.c '	ath10k_pci_bus(ar, false);	/* ANX: before its memory goes */' ''
 try 'the bus on before the rings are in' base $K/pci.c '	ath10k_pci_retry_off(ar_pci->pdev);
 	ret = ath10k_pci_force_wake(ar);' '	ath10k_pci_bus(ar, true);
@@ -44,5 +46,7 @@ try 'a lost station is still pointed at' crash src/ath10k/ath10k_mac.c 'void ath
 {
 	M.sta = NULL;' 'void ath10k_station_lost(void)
 {'
+}
+all
 echo "$n mutants$([ $bad = 0 ] && echo ', all caught')"
 exit $bad

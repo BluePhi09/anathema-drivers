@@ -239,6 +239,12 @@ static void test_refused(void)
 	hdr[24] |= 0x80; rx_got = 0;
 	OK(give(p, 3) == 0); OK(quiet(3) && rx_len == 14 + 192 && rx_last[14] == 0x42 && rx_last[14 + 191] == 0x42 && !memcmp(rx_last, card_mac, 6));
 	OK(ath10k_mac_counts()->amsdu == before + 1);
+	pn++; put_unaligned_le16((u16)pn, hdr + 26);			/* its first part is missing: nobody could judge what the rest is */
+	rx_got = 0; OK(give(p + 1, 2) == 0); OK(quiet(0));
+	/* a stranger can turn a frame into an A-MSDU by flipping one bit that nothing protects; the first part's address is then the beginning of LLC */
+	pn++; put_unaligned_le16((u16)pn, hdr + 26); memcpy(p[0].da, "\xaa\xaa\x03\0\0", 6);
+	rx_got = 0; OK(give(p, 3) == 0); OK(quiet(0));
+	hdr[24] &= 0x7f;
 	rx_got = 0; r = one(body, 100); OK(give(&r, 1) == 0); OK(quiet(1));	/* and it goes on */
 	printf("  refused %u, torn %u, put together %u\n", ath10k_mac_counts()->refused, ath10k_mac_counts()->torn, ath10k_mac_counts()->amsdu);
 }
