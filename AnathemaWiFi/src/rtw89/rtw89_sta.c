@@ -36,7 +36,7 @@ struct mlme { struct sk_buff_head q; struct wiphy_work work; };
 static struct sta_ctx {
 	struct rtw_sta_events ev; void *evctx;
 	struct pci_dev pdev; const struct pci_driver *drv;
-	struct ieee80211_hw *hw; bool registered, started, joined, authorized, assoc, dead;
+	struct ieee80211_hw *hw; size_t priv_size; bool registered, started, joined, authorized, assoc, dead;
 	struct ieee80211_vif *vif; struct ieee80211_sta *sta; struct ieee80211_chanctx_conf *ctx;
 	enum ieee80211_sta_state state;
 	u8 zero_mac[8];
@@ -243,6 +243,7 @@ struct ieee80211_hw *ieee80211_alloc_hw(size_t priv, const struct ieee80211_ops 
 		kfree(hw);
 		return NULL;
 	}
+	S.priv_size = priv;
 	hw->wiphy->hw = hw;
 	hw->wiphy->rts_threshold = ~0U;
 	hw->ops = ops;
@@ -256,6 +257,7 @@ void ieee80211_free_hw(struct ieee80211_hw *hw)
 	if (S.hw == hw)
 		S.hw = NULL;
 	rtw_wiphy = NULL;
+	rtw_works_forget(hw->priv, S.priv_size);
 	kfree(hw->priv);
 	kfree(hw->wiphy);
 	kfree(hw);
@@ -1748,7 +1750,7 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 static bool leave(int reason)
 {
 	u8 body[2] = { (u8)reason, (u8)(reason >> 8) };
-	bool anew;
+	bool anew, given;
 	if (!S.sta && !S.ctx)
 		return false;
 	S.authorized = S.changing = false;
@@ -1780,7 +1782,7 @@ static bool leave(int reason)
 		S.tx_ba[t].tries = 0;
 	}
 	skb_queue_purge(&S.mlme.q);
-	if (S.dead)
+	if ((given = S.dead))
 		rtw_given_up(S.hw, S.sta);		/* while the keys and the station are still there */
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
@@ -1810,6 +1812,8 @@ static bool leave(int reason)
 		kfree(S.ctx);
 		S.ctx = NULL;
 	}
+	if (S.dead && !given)				/* it died while we waited for it above */
+		rtw_given_up(S.hw, S.sta);
 	if (S.sta) {
 		for (int t = 0; t < NTIDS; t++)
 			kfree(S.sta->txq[t]);
@@ -1986,6 +1990,7 @@ void rtw_sta_remove(void)
 	if (S.drv)
 		S.drv->remove(&S.pdev);
 	S.drv = NULL;
+	rtw_works_forget(&S, sizeof S);			/* the next probe wipes it */
 	rtw_napi_forget();
 	rtw_devm_free_all();
 	rtw_os_unlock();
@@ -2006,8 +2011,10 @@ void rtw_sta_info(uint8_t mac[6], char fw[32], unsigned *bands)
 
 static void vif_free(void)
 {
-	if (S.vif)
+	if (S.vif) {
+		rtw_works_forget(S.vif, sizeof *S.vif + (size_t)S.hw->vif_data_size);
 		kfree(S.vif->txq);
+	}
 	kfree(S.vif);
 	S.vif = NULL;
 }

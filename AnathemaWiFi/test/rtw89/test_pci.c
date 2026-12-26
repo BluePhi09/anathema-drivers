@@ -8,6 +8,7 @@
  */
 #include "../../src/rtw89/rtw89_sta.c"
 #include "../../src/rtw89/linux/core.h"
+#include "../../src/rtw89/linux/ser.h"
 #include "../../src/rtw89/linux/fw.h"
 #include "../../src/rtw89/linux/mac.h"
 #include "../../src/rtw89/linux/pci.h"
@@ -272,7 +273,7 @@ static void card_wrote(u32 a, u32 old)
 			return;
 		}
 	switch (a) {
-	case 0x04: R(a) &= ~(1u << 8); R(a) |= 1u << 17; break;		/* on at once */
+	case 0x04: R(a) &= ~(1u << 8 | 1u << 9); R(a) |= 1u << 17; break;	/* on, or off, at once */
 	case 0x270:							/* the serial bus to the crystal: done; the efuse behind it is empty */
 		if (R(a) >> 31) {
 			u32 v = R(a) & 0x7fffffff, mode = v >> 24 & 3, off = v & 0xff;
@@ -912,6 +913,114 @@ static void give_up_scanning(void)
 	OK(scan_ends == 2 && scan_error == 0);
 }
 
+/* ---- works left behind. The driver's memory is freed while the two worker threads live on: whatever is still queued is freed memory in
+ * their lists, and the next look at the list is a panic ---- */
+#define card_time(us) usleep(us)		/* (the card has its own thread) */
+static volatile int walked, late_runs;
+static void walk_fn(struct work_struct *w) { walked++; }
+static void walk_wiphy_fn(struct wiphy *y, struct wiphy_work *w) { walked++; }
+static void spy_fn(struct work_struct *w) { if (!dev->fw.req.firmware) late_runs++; else rtw_work_queue(w, 1, false); }
+
+static void walk(void)			/* both threads go through their lists */
+{
+	static struct work_struct a; static struct wiphy_work b;
+	rtw_os_lock();
+	walked = 0;
+	INIT_WORK(&a, walk_fn); wiphy_work_init(&b, walk_wiphy_fn);
+	rtw_work_queue(&a, 0, false); rtw_work_queue(&b.w, 0, false);
+	rtw_os_unlock();
+	for (int i = 0; i < 20000 && walked < 2; i++) card_time(100);
+	OK(walked == 2);
+}
+
+static void joined(struct rtw_sta_bss *b)
+{
+	static const u8 key[16] = { 7, 7 };
+	OK(rtw_sta_start(NULL) == 0);
+	a_beacon();
+	OK(rtw_sta_join(b) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+}
+
+/* the firmware crashes during a fast upload: the driver stops the core by itself (level 2), frames still wait, and only then is the card given up */
+static void crash_sending(struct rtw_sta_bss *b)
+{
+	u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	bool armed = false, stopped = false; int after = 0;
+	OK(probe() == 0); joined(b);
+	rtw_os_lock();
+	hold = true;
+	rtw89_sta_get_link_inst((struct rtw89_sta *)S.sta->drv_priv, 0)->max_agg_wait = 4;	/* as the card's report of a fast rate sets it */
+	rtw89_ser_notify(dev, MAC_AX_ERR_L2_ERR_AH_DMA);
+	rtw_os_unlock();
+	for (int i = 0; i < 40000 && !armed && after < 200; i++) {
+		for (int k = 0; k < 4; k++) rtw_sta_tx(eth, 60);
+		rtw_os_lock();
+		dev->stats.tx_tfc_lv = RTW89_TFC_HIGH;
+		stopped = !test_bit(RTW89_FLAG_RUNNING, dev->flags);
+		after += stopped;
+		armed = stopped && dev->txq_reinvoke_work.work.pending;
+		if (armed) mod_delayed_work(dev->txq_wq, &dev->txq_reinvoke_work, 60000);	/* the thread that is due comes late */
+		rtw_os_unlock();
+		card_time(100);
+	}
+	for (int i = 0; i < 40000 && !S.dead; i++) card_time(100);		/* the driver has asked for a restart: only then is it stopped from outside */
+	OK(stopped); OK(!armed); OK(S.dead); printf("  crash while sending: core stopped, %d looks later, FW_RDY %d\n", after, test_bit(RTW89_FLAG_FW_RDY, dev->flags));
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false); hold = false;
+	rtw_sta_remove(); gone(__LINE__); walk();
+}
+
+/* every work there is, still queued as the card is given up */
+static void works_left(struct rtw_sta_bss *b)
+{
+	struct rtw89_vif_link *l;
+	OK(probe() == 0); joined(b);
+	rtw_os_lock();
+	l = rtw89_vif_get_link_inst((struct rtw89_vif *)S.vif->drv_priv, 0);
+	struct work_struct *of_vif[] = { &l->update_beacon_work.w, &l->csa_beacon_work.work.w, &l->mcc_gc_detect_beacon_work.work.w, &((struct rtw89_vif *)S.vif->drv_priv)->roc.roc_work.work.w };
+	for (u32 i = 0; i < ARRAY_SIZE(of_vif); i++) OK(rtw_work_queue(of_vif[i], 60000, true));
+	rtw_os_unlock();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false); walk();
+	rtw_os_lock();
+	struct work_struct *of_dev[] = { &dev->ba_work, &dev->txq_work, &dev->txq_reinvoke_work.work, &dev->forbid_ba_work.work, &dev->load_firmware_work, &dev->ser.ser_hdl_work, &dev->ser.ser_alarm_work.work,
+		&dev->track_work.work.w, &dev->track_ps_work.work.w, &dev->chanctx_work.work.w, &dev->coex_act1_work.work.w, &dev->coex_bt_devinfo_work.work.w, &dev->coex_rfk_chk_work.work.w,
+		&dev->cfo_track_work.work.w, &dev->mcc_prepare_done_work.work.w, &dev->tx_wait_work.work.w, &dev->antdiv_work.work.w, &dev->c2h_work.w, &dev->ips_work.w, &dev->cancel_6ghz_probe_work.w,
+		&dev->btc.eapol_notify_work.w, &dev->btc.arp_notify_work.w, &dev->btc.dhcp_notify_work.w, &dev->btc.icmp_notify_work.w, &S.scan_work.work.w, &S.mlme.work.w };
+	for (u32 i = 0; i < ARRAY_SIZE(of_dev); i++) { rtw_work_queue(of_dev[i], 60000, true); OK(of_dev[i]->pending); }
+	rtw_os_unlock();
+	rtw_sta_remove(); gone(__LINE__); walk();
+	/* and one that queues itself again and again must not run on what is freed already */
+	OK(probe() == 0);
+	rtw_os_lock();
+	late_runs = 0; INIT_WORK(&dev->ba_work, spy_fn); rtw_work_queue(&dev->ba_work, 0, false);
+	rtw_os_unlock();
+	rtw_sta_remove();
+	gone(__LINE__); OK(!late_runs); walk();
+}
+
+/* the card is given up in the middle of leaving, while the driver waits for the answer to a key */
+static const struct ieee80211_ops *real_ops;
+static int dying_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ieee80211_vif *v, struct ieee80211_sta *s, struct ieee80211_key_conf *k)
+{
+	if (cmd == DISABLE_KEY && !S.dead) ieee80211_restart_hw(hw);
+	return real_ops->set_key(hw, cmd, v, s, k);
+}
+static void dies_leaving(struct rtw_sta_bss *b)
+{
+	struct ieee80211_ops ops; u32 id;
+	OK(probe() == 0); joined(b);
+	rtw_os_lock();
+	id = rtw89_sta_get_link_inst((struct rtw89_sta *)S.sta->drv_priv, 0)->mac_id;
+	list_add_tail(&((struct rtw89_txq *)S.sta->txq[0]->drv_priv)->list, &dev->ba_list);
+	real_ops = S.hw->ops; ops = *real_ops; ops.set_key = dying_set_key; S.hw->ops = &ops;
+	rtw_os_unlock();
+	rtw_sta_leave(0);
+	rtw_os_lock();
+	OK(S.dead); OK(!dev->assoc_link_on_macid[id] && list_empty(&dev->ba_list) && !dev->total_sta_assoc);
+	S.hw->ops = real_ops;
+	rtw_os_unlock();
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__); walk();
+}
+
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
@@ -959,7 +1068,12 @@ int main(void)
 	for (int i = 0; i < 300; i++) { u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 }; rtw_sta_tx(eth, 60); host_kicked = 1; usleep(1000); }
 	OK(n.irqs - were >= 50); OK(rx_got == 5000 && rx_wrong == 0);
 	rtw_sta_poll(); rtw_sta_stop(); rtw_os_bus_master(NULL, false);
-	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
+	rtw_sta_remove(); gone(__LINE__); walk(); OK(master_on >= 3 && master_off >= 3);
+	vanished = false; last_irqs = 0;
+	{ int only = getenv("WORKS") ? *getenv("WORKS") - 48 : 0;	/* 1, 2, 3: one of them */
+	if (!only || only == 1) crash_sending(&b);
+	if (!only || only == 2) works_left(&b);
+	if (!only || only == 3) dies_leaving(&b); }
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 	exit(bad || faults);
 }
