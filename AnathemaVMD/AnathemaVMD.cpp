@@ -35,6 +35,7 @@
 #include "pcifamily.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "vmd_chip.h"
+#include "../shared/anx_off.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -158,7 +159,7 @@ void AnathemaVMD::fired(OSObject *me, void *, IOService *, int source) {
 	if (v->interrupts) v->interrupts->fired(source - v->firstSource);
 }
 bool AnathemaVMD::start(IOService *provider) {
-	if (!IOService::start(provider)) return false;
+	if (anxOff("vmd") || !IOService::start(provider)) return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return false;
 	pci->retain();
