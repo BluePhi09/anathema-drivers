@@ -431,11 +431,13 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
 	int r = 0;
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
-		*(int *)res = intelReplug(&((AnathemaFB *)o)->hw);
+		AnathemaFB *fb = (AnathemaFB *)o;
+		if (!fb->poweredOff) *(int *)res = intelReplug(&fb->hw);
 		return kIOReturnSuccess;
 	};
 	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
 	else look(fb, &r, nullptr, nullptr, nullptr);
+	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
 	if (r == 3) {
 		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);

@@ -192,10 +192,26 @@ static void testClient()
 	CHECK(deadCalls == 0);
 }
 
+static void testPlugAsleep()
+{
+	AnathemaFB fb;
+	IOTimerEventSource t;
+	fb.plugTimer = &t;
+	fb.poweredOff = true;
+	replugs = 0;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 0 && t.ms);         // not at a chip that is off, but later
+	fb.poweredOff = false;
+	t.ms = 0;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 1 && !t.ms);
+}
+
 int main()
 {
 	testCursor();
 	testClient();
 	testStartRefused();
+	testPlugAsleep();
 	printf("glue: ok\n");
 }
