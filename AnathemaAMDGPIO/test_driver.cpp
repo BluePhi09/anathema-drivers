@@ -2,10 +2,7 @@
 #include "../shared/test_iokit.h"
 #include <thread>
 
-static int failAt, asked;               // the failAt-th thing that is asked for is not there
-static bool refused() { return ++asked == failAt; }
 static int held;                        // what start took and free has to give back
-#define IOLockAlloc() (refused() ? nullptr : IOLockAlloc())
 #define IONew(T, n) (refused() ? nullptr : (held++, (T *)malloc(sizeof(T) * (n))))      // not cleared, as in the kernel
 #define IODelete(p, T, n) (held--, ::free(p))
 struct IOSimpleLock {}; typedef int IOInterruptState;
@@ -64,9 +61,11 @@ struct IOInterruptController : IOService {
 static int bad;
 static void ok(bool yes, const char *what) { printf("%-90s %s\n", what, yes ? "ok" : "FAILED"); bad += !yes; }
 static AnathemaAMDGPIO *make(Nub *nub) {
-    auto *d = new AnathemaAMDGPIO; d->attach(nub);
-    if (d->start(nub)) return d;
-    d->detach(nub); d->release(); return nullptr;
+    auto *d = new AnathemaAMDGPIO; if (d->attach(nub)) {
+        if (d->start(nub)) return d;
+        d->detach(nub);
+    }
+    d->release(); return nullptr;
 }
 static int calls;
 static void called(void *, void *, IOService *, int) { calls++; }
