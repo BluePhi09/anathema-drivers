@@ -14,6 +14,7 @@ struct Fake {
     uint8_t next = 0;
     int nak = 0;
     bool stuck = false;             // a device holds the clock line: nothing moves, and it can't be switched off
+    uint32_t crawl = 0, from = 0;   // a device that holds the clock line for so many us at every byte
     uint32_t spun = 0, slept = 0;   // what the driver waited, in us
 };
 static uint32_t rd(void *c, uint32_t r) {
@@ -22,10 +23,14 @@ static uint32_t rd(void *c, uint32_t r) {
     case DW_COMP_TYPE: return DW_MAGIC;
     case DW_COMP_PARAM: return 7u << 16 | 7u << 8;          // 8 deep fifos
     case DW_ENABLE_STATUS: return f->stuck && !f->commands.empty() ? 1 : f->reg[DW_ENABLE / 4];
-    case DW_RXFLR: return (uint32_t)f->rx.size();
+    case DW_RXFLR: {
+        const uint32_t us = f->spun + f->slept;
+        if (f->rx.empty()) f->from = us;
+        return f->crawl ? !f->rx.empty() && us - f->from >= f->crawl : (uint32_t)f->rx.size();
+    }
     case DW_TXFLR: return f->stuck ? (uint32_t)f->commands.size() : 0;
     case DW_STATUS: return f->stuck && !f->commands.empty();
-    case DW_DATA_CMD: { assert(!f->rx.empty()); uint8_t v = f->rx.front(); f->rx.pop_front(); return v; }
+    case DW_DATA_CMD: { assert(!f->rx.empty()); uint8_t v = f->rx.front(); f->rx.pop_front(); f->from = f->spun + f->slept; return v; }
     case DW_TX_ABRT_SOURCE: return (uint32_t)f->nak;
     default: return f->reg[r / 4];
     }
@@ -52,6 +57,10 @@ static void checkPause() {
     assert(!dw_init(&b, 0x15) && b.stuck && f.spun <= 2000 && f.slept >= 10000);     // still held: not even switched off
     f.spun = f.slept = 0; f.stuck = false; f.commands.clear();
     assert(dw_init(&b, 0x15) && dw_transfer(&b, w, 2, r, 30) && !b.stuck && !f.spun && !f.slept);
+    f.crawl = 20000; f.spun = f.slept = 0; f.commands.clear();                      // each byte in time, all of them 0.6 s
+    assert(!dw_transfer(&b, w, 2, r, 30) && b.stuck && f.spun + f.slept < 2 * DW_TRANSFER_LIMIT_US);
+    f.crawl = 0; f.rx.clear();
+    assert(dw_init(&b, 0x15) && dw_transfer(&b, w, 2, r, 30) && !b.stuck);
     f.nak = 1;
     assert(!dw_transfer(&b, w, 2, r, 30) && !b.stuck);                              // a refusal is no time-out
 
