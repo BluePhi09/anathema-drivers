@@ -90,8 +90,10 @@ void a9k_os_free(void *p) { kfree(p); }
 void a9k_os_vlog(const char *what, const char *f, __builtin_va_list ap)
 {
 	char s[160];
+	if (!A || !A->info.mac_version)
+		return;			/* while it looks for the card's calibration it tells every place it tries */
 	vsnprintf(s, sizeof s, f, ap);
-	rtw_os_log("ath9k: %s%s", what ? what : "", s);
+	rtw_os_log("ath9k: %s%s%s", what ? what : "", what ? ": " : "", s);
 }
 void ath9k_os_broken(const char *what) { LOG("the hardware layer contradicts itself: %s\n", what); }
 void ath9k_os_delay_us(unsigned us) { rtw_os_delay_us(us); }
@@ -1396,8 +1398,8 @@ static int probe_card(struct pci_dev *pdev, const struct pci_device_id *id)
 		clean_up();
 		return -EIO;
 	}
-	LOG("AR9300 family, card %04x, chip %x revision %x, chains %x/%x, %pM\n", pdev->device, A->info.mac_version, A->info.mac_revision,
-	    A->info.tx_chains, A->info.rx_chains, A->info.mac);
+	LOG("AR9300 family, card %04x, chip %x revision %x, chains %x/%x, %02x:%02x:%02x:%02x:%02x:%02x\n", pdev->device, A->info.mac_version, A->info.mac_revision,
+	    A->info.tx_chains, A->info.rx_chains, A->info.mac[0], A->info.mac[1], A->info.mac[2], A->info.mac[3], A->info.mac[4], A->info.mac[5]);
 	for (int i = 0; i < TIDS; i++)
 		A->t[i].ac = A9K_AC_BE;
 	for (int ac = 0; ac < A9K_QUEUES; ac++) {
