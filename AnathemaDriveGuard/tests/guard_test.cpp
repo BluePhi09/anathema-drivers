@@ -93,6 +93,70 @@ int main()
 		T(locked(a), "the start drive has an old mark, and the real member isn't locked");
 	}
 	{
+		// what can't be read. Each drive is there from the start, so the start drive isn't known yet when they are looked at
+		newStart();
+		Drive start = make("start", false), a = make("member, its mark unreadable", true), b = make("the same, once", true), c = make("no mark, unreadable near the end", false),
+			d = make("no mark, one block too many", false), e = make("member, one block too many", true), f = make("no mark, can't be opened", false), g = make("blocks of 520", false, 520);
+		a.drive->broken = b.drive->broken = SIZE - 1024;
+		b.drive->failures = 1;
+		c.drive->broken = SIZE - 16 * 512;
+		for (auto *p : {&start, &d, &e}) p->drive->broken = SIZE - 512;
+		memmove(&e.drive->d[SIZE - 1536], &e.drive->d[SIZE - 1024], 512);
+		memset(&e.drive->d[SIZE - 1024], 0, 512);
+		f.drive->openFails = true;
+		start.drive->openFails = true;
+		for (auto *p : {&start, &a, &b, &c, &d, &e, &f, &g}) appears(*p);
+		startedFrom(start.vol);
+		T(ordinary(start), "a start drive that can't be read is locked");
+		T(locked(a), "a member whose mark can't be read");
+		T(locked(b) && b.drive->props[kWhose] && ((OSString *)b.drive->props[kWhose])->isEqualTo("Intel RST"), "a mark that can be read at the second try");
+		T(locked(c), "a drive that can't be read where marks are");
+		T(ordinary(d), "a stick that counts one block too many isn't an ordinary one any more");
+		T(locked(e), "a member that counts one block too many");
+		T(locked(f), "a drive that can't be opened");
+		T(locked(g), "a drive with blocks that the guard can't take");
+	}
+	{
+		newStart();
+		Drive start = make("start", false), a = make("fine, then unreadable", false), b = make("fine, then in a RAID", false), c = make("broken and slow", false);
+		appears(start);
+		startedFrom(start.vol);
+		appears(a); appears(b);
+		a.drive->broken = SIZE - 1024;
+		appears(a);
+		T(ordinary(a), "a drive found fine is locked because one read failed later");
+		a.drive->openFails = true;
+		appears(a);
+		T(ordinary(a), "a drive found fine is locked because somebody has it open");
+		memcpy(&b.drive->d[SIZE - 1024], "Intel Raid ISM Cfg Sig. 1.3.00", 30);
+		appears(b);
+		T(locked(b), "a drive that was fine and has a mark now");
+		c.drive->broken = SIZE - 1024;
+		c.drive->slow = 30000;
+		const uint64_t before = gNow;
+		appears(c);
+		T(locked(c) && gNow - before < 40000, "a broken drive holds the start up for more than one of its time-outs");
+	}
+	{
+		// what a person puts in and takes out
+		newStart();
+		Drive start = make("start", false), stick = make("stick", false), dock = make("member in a dock", true), cd = make("CD", false, 2048), image = make("disk image of a member", true), ram = make("RAM disk", true);
+		for (auto *p : {&stick, &dock, &cd, &image}) p->drive->ejectable = true;
+		for (auto *m : {cd.drive, cd.part, cd.vol}) m->_isWritable = false;
+		cd.drive->broken = SIZE - 2048;
+		for (auto *p : {&image, &ram}) {
+			auto *d = new OSDictionary;
+			d->m["Physical Interconnect Location"] = new OSString(p == &ram ? "RAM" : "File");
+			p->drive->up[0]->setProperty("Protocol Characteristics", d);
+		}
+		for (auto *p : {&start, &stick, &dock, &cd, &image, &ram}) appears(*p);
+		startedFrom(start.vol);
+		T(ordinary(stick), "a USB stick isn't an ordinary one any more");
+		T(locked(dock), "a member in a dock that calls itself removable");
+		T(!cd.drive->props.count(kMount) && !cd.drive->props.count(kLocked), "a CD is taken for a member");
+		T(ordinary(image) && ordinary(ram), "a disk image or RAM disk is taken for a member");
+	}
+	{
 		newStart("0");
 		Drive start = make("start", false), a = make("member", true);
 		appears(a);
