@@ -2,7 +2,8 @@
  * When a card may use the bus (shared/pci_quiet.h), each driver's own source on kit.h, one maker per build (-DINTEL,
  * -DMEDIATEK, -DQUALCOMM, -DREALTEK): off after attach, whatever the firmware left; the card stopped before its interrupt is
  * registered, which switches it on; on at a start only behind the card's reset; off after a failed start, after powerOff()
- * and at sleep, shutdown and restart, and then no start. How far a start gets here: until its firmware should answer.
+ * and at sleep, shutdown and restart, and then no start; the same when that comes while a start or stop waits. How far a start
+ * gets here: until its firmware should answer.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -41,6 +42,8 @@ unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} cons
 }
 #endif
 
+#include "two.h"
+
 static IOPCIDevice *pci;
 static int ons, offs, msis;
 static bool stopped;                    /* the card was reset (Realtek: its transfers stopped) and got nothing since */
@@ -73,6 +76,65 @@ template <class B> static void allDowns(B *b)
 	downFor(b, &b->up, kIOMessageSystemWillPowerOff, "at shutdown");
 	downFor(b, &b->up, kIOMessageSystemWillRestart, "at a restart");
 }
+
+/* the news comes on macOS's thread at wait N of a start or, STOPS, of powerOff(); HANGS: that wait takes longer than macOS may be held up */
+template <class B> static bool downDuring(B *of, int n, bool hangs, bool stops = false)
+{
+	static B *b; b = of; static bool inside;
+	static UInt32 what; what = n % 3 == 1 ? kIOMessageSystemWillSleep : n % 3 ? kIOMessageSystemWillPowerOff : kIOMessageSystemWillRestart;
+	static bool told; told = false;
+	static uint64_t took; took = 0;
+	static void (*slept)(); static void (*master)(bool);
+	slept = kitOnSleep; master = kitOnMaster;
+	kitOnSleep = [] { slept(); twoSlept(); if (!twoSecond && twoWaits >= 5) b->ctlBusy = false; };
+	kitOnMaster = [](bool on) { NEED(!on || !told, "wait %d: bus mastering on after macOS went on", twoWaits); master(on); };
+	b->slept = false;
+	twoBegin(n, [] {
+		uint64_t t = kitNs;
+		sleepWakeNote note = { 30000000 };
+		kitSleepWake(kitSleepWakeOf, nullptr, what, nullptr, &note, sizeof note);
+		OFF("when macOS goes on during a start or stop");
+		NEED(!inside || twoHangs || kitNs - t >= 5000000000ull, "wait %d: macOS goes on at once, and the start or stop still runs", twoAt);
+		told = true; took = kitNs - t;
+	}, hangs);
+	int r = 0; inside = true;
+	if (stops) { b->up = b->ctlBusy = true; b->powerOff(); b->ctlBusy = false; }    /* the control thread needs a while */
+	else r = b->powerOn();
+	inside = false;
+	bool came = twoEnd();
+	kitOnSleep = slept; kitOnMaster = master;
+	if (came) {
+		OFF("after a start during which the machine went down");
+		NEED(told && !b->up, "wait %d: the card runs while the machine sleeps (%d)", n, r);
+		NEED(took < 16000000000ull, "wait %d: macOS was held up for %llu ms", n, took / 1000000ull);
+		b->events = 0;
+		kitSleepWake(kitSleepWakeOf, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+		NEED(!b->asleep && (b->events & EV_WOKE || (stops && !hangs)), "wait %d: the front end does not hear of the waking", n);
+		b->events = 0;
+	} else {
+		b->powerOff();
+	}
+	return came;
+}
+template <class B> static void downsDuring(B *b)
+{
+	int last = 0, count = 0;
+	for (int hangs = 0; hangs < 2; hangs++)
+		for (int n = 1; downDuring(b, n, hangs); n += 1 + n / 8) { last = n; count++; }
+	NEED(count > 4, "a start has no waits");
+	int stops = 0;
+	for (int hangs = 0; hangs < 2; hangs++)
+		for (int n = 1; downDuring(b, n, hangs, true); n += 1 + n / 8) stops++;
+	NEED(stops > 1, "a stop has no waits");
+	/* the front end asks for a start in the middle of the sleep, for a card that was off before: refused, and made up for */
+	b->up = b->slept = false; b->events = 0;
+	kitSleepWake(kitSleepWakeOf, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+	NEED(b->powerOn() != kWiFiOK, "a start while the machine sleeps");
+	kitSleepWake(kitSleepWakeOf, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+	NEED(b->events & EV_WOKE, "a start that sleep refused is forgotten");
+	b->events = 0;
+	printf("sleep during a start: %d times, up to wait %d; during a stop: %d times\n", count, last, stops);
+}
 #endif
 
 int main()
@@ -94,6 +156,7 @@ int main()
 		NEED(b->powerOn() != kWiFiOK && ons == 1, "%s: on %d times in a start", c.name, ons);
 		OFF("after a failed start");
 		allDowns(b);
+		downsDuring(b);
 		ons = 0; b->blockRadio(kRadioSwitchedOff);      /* a stopped card still reports its radio switch */
 		NEED(ons == 1 && pci->master(), "%s: the radio switch cannot report", c.name);
 		b->powerOff();
@@ -131,6 +194,7 @@ int main()
 	NEED(b->powerOn() != kWiFiOK && ons == 1, "on %d times in a start", ons);
 	OFF("after a failed start");
 	allDowns(b);
+	downsDuring(b);
 	b->parked = b->dmaOn = true; pci->cfg[kIOPCIConfigCommand] |= 4;
 	b->stopDevice(); b->parked = false;
 	OFF("after stopDevice()");
@@ -160,6 +224,10 @@ int main()
 	b->powerOff();
 	OFF("after powerOff()");
 	allDowns(b);
+	cardUp = [] { for (int i = 0; i < 40; i++) { if (i == 5) qwx_glue_bus_master(on); IOSleep(10); } return fails; };
+	downsDuring(b);
+	fails = EIO;
+	downsDuring(b);
 	/* the firmware gives up: the control thread stops the card, and tells the front end last (which ends the thread here) */
 	b->up = true; pci->cfg[kIOPCIConfigCommand] |= 4;
 	cl.fatal = [](int) { OFF("after a firmware error"); on->quitting = true; };
@@ -184,6 +252,8 @@ int main()
 	rtw_xnu_run(false);
 	OFF("after powerOff()");
 	rtw_os_bus_master(nullptr, true);
+	OFF("for a start that goes on after the machine went down");
+	rtw_xnu_run(true); rtw_os_bus_master(nullptr, true);
 	card.threads = 0; rtw_xnu_detach();
 	OFF("when the driver goes");
 #endif

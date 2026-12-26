@@ -26,19 +26,31 @@ I=src/iwl/IwlBackend.cpp M=src/mt76/Mt76Backend.cpp Q=src/qwx/QwxBackend.cpp R=s
 G='anaPCIQuiet(pci);'
 try INTEL $I $'	stopMaster();\n	swReset();\n	if (irqIndex' '	if (irqIndex'
 for k in 2 3 4 5; do try INTEL $I "$G" ';' $k; done
-try INTEL $I 'anaPCIMaster(pci, true);' ';'
+try INTEL $I 'anaPCIMaster(pci, !gate.late());' ';'
 try INTEL $I $'	irqSwitch(true);\n	poller' $'	anaPCIMaster(pci, true);\n	irqSwitch(true);\n	poller'
 try INTEL src/iwl/gen1/IwlGen1.inc "$G" ';'
 try MEDIATEK $M $'		wfsysReset();\n		wr(MT' '		wr(MT'
 for k in 2 3 4 5; do try MEDIATEK $M "$G" ';' $k; done
-try MEDIATEK $M $'	resetRings();\n	anaPCIMaster(pci, true);' $'	anaPCIMaster(pci, true);\n	resetRings();'
+try MEDIATEK $M $'	resetRings();\n	anaPCIMaster(pci, !gate.late());' $'	anaPCIMaster(pci, true);\n	resetRings();'
 try MEDIATEK $M 'case kIOMessageSystemWillRestart:' ''
-try MEDIATEK $M $'	if (asleep) {' '	if (false) {'
 try QUALCOMM $Q '*reset = was | 1;' ''
 try QUALCOMM $Q $'*reset = was & ~1u;' ''
 for k in 2 4 6; do try QUALCOMM $Q "$G" ';' $k; done
 try REALTEK $R '*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);' ''
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 2
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 3
+try REALTEK $R 'on && card.polling' 'on'
+# sleep, shutdown and restart while a start runs (start_gate.h)
+W=src/mlme/start_gate.h
+for m in INTEL MEDIATEK QUALCOMM; do
+	try $m $W 'busy() && ms' 'false && ms'
+	try $m $W 'return state == kLate;' 'return false;'
+	for k in 1 2; do try $m $W '			slept = true;'  ';' $k; done
+	try $m $W '		if (!asleep)' '		if (true)'
+done
+for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do
+	try $m 'gate.off(asleep, [this] { stopCard(); }, [] {});' 'stopCard();'
+done
+try QUALCOMM $W '		undo();' ''            # (the other two never get through a start here: nothing to undo)
 [ $bad = 0 ] && echo "mutants_master: $n of $n caught"
 exit $bad

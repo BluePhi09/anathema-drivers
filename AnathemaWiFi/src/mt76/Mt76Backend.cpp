@@ -53,6 +53,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/rx_rules.h"
@@ -176,6 +177,8 @@ public:
 	bool attach();
 
 	int powerOn() override;
+	int start();
+	void stopCard();
 	void powerOff() override;
 	bool isPoweredOn() const override { return up; }
 	void getCapabilities(WiFiCapabilities *caps) const override;
@@ -267,6 +270,7 @@ public:
 	volatile bool radioOff = false;         /* the machine's radio switch */
 	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                     /* ... and the front end wants it back afterwards */
+	StartGate gate;                         /* powerOn() or powerOff() runs */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
@@ -630,10 +634,16 @@ IOReturn Mt76Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, 
 	case kIOMessageSystemWillSleep:
 	case kIOMessageSystemWillPowerOff:
 	case kIOMessageSystemWillRestart:
-		b->slept = b->up || b->parked;
 		b->asleep = true;
 		__sync_synchronize();
-		b->powerOff();
+		if (b->gate.wait()) {                    /* a start or stop that runs ends first */
+			b->slept |= b->up || b->parked;
+			b->stopCard();
+		} else {
+			LOG("the card is still being started or stopped as the machine goes down");
+			b->slept = true;
+			anaPCIQuiet(b->pci);
+		}
 		break;
 	case kIOMessageSystemHasPoweredOn:
 		b->asleep = false;
@@ -653,13 +663,16 @@ Mt76Backend::~Mt76Backend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
 		for (int i = 0; i < 200 && ctlThread; i++)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -1497,16 +1510,17 @@ void Mt76Backend::stopDevice()
 
 int Mt76Backend::powerOn()
 {
+	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+}
+
+int Mt76Backend::start()
+{
 	if (up)
 		return kWiFiOK;
 	if (parked)
 		return kWiFiErrRadioOff;
 	if (!patchFile || !ramFile)
 		return kWiFiErrUnsupported;
-	if (asleep) {                           /* the front end tries again after an error: not now */
-		slept = true;
-		return kWiFiErrIO;
-	}
 	IOLockLock(evLock);
 	events = 0;
 	IOLockUnlock(evLock);
@@ -1531,7 +1545,7 @@ int Mt76Backend::powerOn()
 	if (!dmaDisable())
 		goto out;
 	resetRings();
-	anaPCIMaster(pci, true);
+	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	if (irq)
 		irq->enable();
@@ -1559,6 +1573,11 @@ out:
 }
 
 void Mt76Backend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [] {});
+}
+
+void Mt76Backend::stopCard()
 {
 	if (!up && !parked)
 		return;
