@@ -17,6 +17,11 @@ nice -n 39 clang $F -c test/rtw89/test_$t.c -o "$O/test.o"
 nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,rtw89_watch,os_host,test}.o -lpthread -o "$O/test_$t"
 ASAN_OPTIONS=detect_leaks=0 "$O/test_$t"
 done
+# what a card can say that cannot be: indexes, lengths and counts (a card that is gone reads as all ones)
+nice -n 39 clang $F -c $R/rtw89_sta.c -o "$O/sta.o"
+nice -n 39 clang $F -I$R/linux -c test/rtw89/test_bounds.c -o "$O/test.o"
+nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,rtw89_watch,os_host,sta,test}.o -lpthread -o "$O/test_bounds"
+ASAN_OPTIONS=detect_leaks=0 "$O/test_bounds"
 # the backend on top of it, while keys change and the link ends (ASan with real threads and no leaks looked for, as above)
 sh test/host/forward.sh "$O/inc"
 nice -n 39 clang $F -c test/rtw89/sending_card.c -o "$O/sending_card.o"
