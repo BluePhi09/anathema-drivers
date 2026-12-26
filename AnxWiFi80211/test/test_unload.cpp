@@ -51,6 +51,8 @@ typedef Obj OSObject;
 struct Source : Obj { using Obj::Obj; bool posted = false; virtual void fire() {} };
 struct IOWorkLoop : Obj {
 	using Obj::Obj;
+	typedef std::function<IOReturn()> Action;
+	IOReturn runAction(Action f, OSObject *) { gate++; IOReturn r = f(); gate--; return r; }
 	int gate = 0; std::vector<std::function<void()>> queued; std::vector<Source *> chain;
 	bool inGate() { return gate > 0; }
 	void removeEventSource(void *) {}
@@ -195,7 +197,9 @@ struct AnxWiFiBus : IOService {
 	IOWorkLoop *getWorkLoop() override { return wq; }
 	void free() override { OSSafeReleaseNULL(wq); OSSafeReleaseNULL(pci); IOService::free(); }
 };
-struct Timer { void cancelTimeout() {} void release() {} };
+struct Timer { void cancelTimeout() {} void disable() {} void release() {} };
+typedef Timer IOTimerEventSource;
+#define OSMemberFunctionCast(T, self, f) T([=] { return (self->*(f))(); })
 struct Backend { void disconnect(int) {} void powerOff() {} };
 /* the family's glue: its event sources and it hold each other; its stop() comes over the work loop */
 struct Glue : Obj {
@@ -263,7 +267,7 @@ struct AnxWiFiController : IO80211Controller {
 	CCPipe *logPipe = nullptr, *dataPipe = nullptr; CCStream *logStream = nullptr, *dataStream = nullptr;
 	CCFaultReporter *faultReporter = nullptr; IO80211FaultReporter *faultWrapper = nullptr;
 	bool useMock = false, baseStarted = false, pipesStarted = false, logStarted = false, dataStarted = false;
-	bool ifaceStarted = false, ifaceInFamily = false, ifaceAttached = false;
+	bool ifaceStarted = false, ifaceInFamily = false, ifaceAttached = false, going = false;
 	Backend *be = nullptr; Iface *iface = nullptr;
 	Timer *nameTimer = nullptr, *repostTimer = nullptr, *joinTimer = nullptr, *testTimer = nullptr, *restartTimer = nullptr, *lqmTimer = nullptr, *evSource = nullptr;
 	void detachInterface(Iface *i, bool) { if (i->provider) i->terminate(); }
@@ -272,6 +276,7 @@ struct AnxWiFiController : IO80211Controller {
 	IOWorkLoop *getWorkQueue() { return wq; }
 	IO80211FaultReporter *getFaultReporterFromDriver() override;
 	bool createWorkQueue(), createCoreCapture(), start(IOService *) override;
+	IOReturn quietGated();
 	void stopCoreCapture(), teardown(IOService *), free() override;
 	void stop(IOService *p) override { teardown(p); }
 };

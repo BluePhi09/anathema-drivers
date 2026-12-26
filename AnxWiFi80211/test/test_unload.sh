@@ -56,6 +56,7 @@ grep -v '^#' "$osrc" > "$t/sleep_open.inc"
   body "$src" 'void AnxWiFiController::stopCoreCapture(' || true
   body "$src" 'IO80211FaultReporter *AnxWiFiController::getFaultReporterFromDriver('
   body "$src" 'bool AnxWiFiController::start(' | sed '/^	evSource = IOInterruptEventSource/,$d'; printf '\treturn true;\n}\n'
+  body "$src" 'IOReturn AnxWiFiController::quietGated(' || true
   body "$src" 'void AnxWiFiController::teardown('; } > "$t/unload.inc"
 only=; for f in "$@"; do [ "$f" = -DBUILD_ONLY ] && only=1; done
 ${CXX:-clang++} -std=gnu++17 -Wall -Werror -g "$@" -I"$t" test_unload.cpp -o "$t/test_unload"
