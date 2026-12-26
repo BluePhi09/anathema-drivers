@@ -7,6 +7,7 @@
 /* The highest register is below 0x18000 (the radio at 0x16000), on the AR9462 below 0x24000: Ath9kBackend.cpp asks for that one */
 constexpr size_t kBarNeeded = 0x18000;
 constexpr uint8_t kBar = kIOPCIConfigBaseAddress0;
+constexpr const char *kMaker = "Atheros";
 
 /* Receiving and sending off, if an earlier system left the chip awake. The clock's status at 0x7044 can be read while the rest
  * sleeps (AR_RTC_STATUS: 2 is on); what sleeps transfers nothing, and its registers must not be touched */
