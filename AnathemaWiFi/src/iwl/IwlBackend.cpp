@@ -82,6 +82,7 @@ enum {
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */      /* scan results older than this are not joined without a fresh scan */
 	kTxQuietMs = 100,         /* waiting for an empty queue: no report for so long, then an empty frame goes behind the last */
 	kTxStuckMs = 10000,       /* frames in the ring and no TX response for this long: the firmware hangs */
+	kSwitchLookMs = 3000,     /* the radio switch is off: look at it this often, besides its interrupt */
 	kCoolDownMs = 60000,      /* after the firmware reported a critical temperature: try again then */
 	kMaxIes = 2304,           /* a beacon's elements: as long as a management frame can be */
 	kMissedBeaconsLost = 20,  /* consecutive missed beacons the firmware reports that mean the same */
@@ -298,7 +299,7 @@ public:
 		IOSimpleLockUnlock(txLock);
 	}
 	int blocked = 0;                      /* kRadio*: why the radio is off against our will */
-	uint64_t coolAt = 0;
+	uint64_t coolAt = 0, switchAt = 0;
 	/* are there interrupts at all? (a device without them still works, slowly, through the poll) */
 	uint32_t irqCount = 0, pollFound = 0;
 	bool irqOn = false;
@@ -3513,6 +3514,14 @@ void IwlBackend::ctlLoop()
 			radioSwitch();
 			if (!up)
 				continue;
+		}
+		/* "off" may have been one wrong read, or the switch moved while the card could not say so: no interrupt comes then,
+		 * and the radio stayed off until the user switched Wi-Fi off and on */
+		if (blocked == kRadioSwitchedOff && !up && !asleep && nowMs() >= switchAt) {
+			switchAt = nowMs() + kSwitchLookMs;
+			if (!radioOff())
+				radioSwitch();
+			continue;
 		}
 		if (blocked == kRadioTooHot && nowMs() >= coolAt) {
 			blocked = 0;

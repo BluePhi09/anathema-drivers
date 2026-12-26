@@ -33,6 +33,7 @@ static struct Chip {
 static uint32_t &R(uint32_t r) { return chip.r[r / 4]; }
 static bool awake() { return chip.macAt && kitNs >= chip.macAt; }
 
+static bool switchOff;                                  /* the card says that its radio switch is off */
 static void chipReset()
 {
 	/* the wake bit and the clock stay (nobody promises that a reset clears them): the stop has to */
@@ -40,7 +41,7 @@ static void chipReset()
 	uint32_t strap[4] = { R(0x30), R(0x34), R(0x38), R(0x3c) };
 	memset(chip.r, 0, sizeof chip.r);
 	memcpy(&chip.r[0x30 / 4], strap, 16);
-	R(0x24) = 0x08000000 | keep;                   /* the radio switch is on */
+	R(0x24) = (switchOff ? 0 : 0x08000000) | keep; /* the radio switch is on */
 	R(0x2804) = R(0x280c) = 0xffffffff;
 	chip.prph.clear();
 	chip.running = false;
@@ -379,6 +380,32 @@ static void commands(uint8_t phyVer, uint8_t mccVer)
 	printf("commands, PHY_CONTEXT %u, country answer %u: ok\n", phyVer, mccVer);
 }
 
+/* the switch read "off" once, is on again, and no interrupt says so: the driver finds out by itself, once */
+struct SwitchClient : FakeClient { int freed = 0; void wifiRadioBlocked(int why) override { freed += !why; } };
+static IwlBackend *swB; static uint64_t swEnd;
+static void loopFor(IwlBackend *b, unsigned seconds)     /* the control thread's loop, on the kit's clock */
+{
+	swB = b; swEnd = kitNs + seconds * 1000000000ull;
+	kitOnSleep = [] { if (kitNs >= swEnd) swB->quitting = true; };
+	b->ctlLoop();
+	kitOnSleep = nullptr; b->quitting = false;
+}
+static void switchBack()
+{
+	SwitchClient c;
+	IwlBackend *b = make(&c, kGl, 0x472, 0x910);
+	NEED(b, "not taken");
+	switchOff = true; R(0x24) &= ~0x08000000u;
+	int r = b->powerOn();
+	NEED(r == kWiFiErrRadioOff, "switched off, but powerOn says %d", r);
+	loopFor(b, 10);
+	NEED(!c.freed, "still off, but called free");
+	switchOff = false; R(0x24) |= 0x08000000;
+	loopFor(b, 10);
+	NEED(c.freed == 1, "the switch is on again without an interrupt: said %d times in 10 s", c.freed);
+	drop(b);
+}
+
 int main()
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
@@ -404,6 +431,7 @@ int main()
 	}
 	commands(5, 8);
 	commands(4, 6);
+	switchBack();
 	FakeClient cl;
 	NEED(!make(&cl, kGl, 0x472, 0x910, GONE), "a card that reads all ones was taken");
 	NEED(!make(&cl, kBz, 0x461, 0x01000900, NO_CLOCK), "a card without a clock was taken");
