@@ -79,6 +79,8 @@
 #include "alc/if_alcreg.h"
 #include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaALC: " fmt "\n", ##__VA_ARGS__)
 
@@ -107,7 +109,6 @@
 #define ALC_FLAG_E2X00          0x8000
 #define ALC_FLAG_LINK           0x10000
 
-#define ALC_TX_TIMEOUT      5
 #define ALC_RESET_TIMEOUT   100
 #define ALC_TIMEOUT         1000
 #define ALC_PHY_TIMEOUT     10000
@@ -212,7 +213,6 @@ struct alc_softc {
     uint32_t alc_rcb;
     int alc_expcap;
     int alc_flags;
-    int alc_watchdog_timer;
     int alc_process_limit;
     int alc_morework;
     int alc_int_rx_mod;
@@ -1046,6 +1046,12 @@ public:
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -1076,7 +1082,8 @@ private:
     DmaBlock txRing, rxRing, rrRing, cmbBlk, smbBlk, txBuf, rxBuf;
     IOEthernetAddress macAddr;
     uint32_t mchash[2];
-    bool promisc, allMulti;
+    bool promisc, allMulti, asleep;
+    AnaTxWatch txWatch;   /* in place of alc_watchdog_timer */
     bool linkReported;
     const char *intrName;
 
@@ -1236,6 +1243,8 @@ void AnathemaALC::alc_init_locked() {
     CSR_WRITE_4(sc, ALC_SMB_BASE_ADDR_HI, ALC_ADDR_HI(paddr));
     CSR_WRITE_4(sc, ALC_SMB_BASE_ADDR_LO, ALC_ADDR_LO(paddr));
 
+    /* The chip was reset and holds our ring addresses. */
+    anaPCIMaster(pci, true);
     /* Tell hardware that we're ready to load DMA blocks. */
     CSR_WRITE_4(sc, ALC_DMA_BLOCK, DMA_BLOCK_LOAD);
 
@@ -1393,7 +1402,6 @@ void AnathemaALC::alc_stop() {
     /* Mark the interface down and cancel the watchdog timer. */
     sc->alc_running = false;
     sc->alc_flags &= ~ALC_FLAG_LINK;
-    sc->alc_watchdog_timer = 0;
     alc_update_stats();
     /* Disable interrupts. */
     CSR_WRITE_4(sc, ALC_INTR_MASK, 0);
@@ -1411,6 +1419,8 @@ void AnathemaALC::alc_stop() {
     /* Disable L0s/L1s */
     alc_aspm_816x(sc, 0);
     sc->alc_tx_cnt = 0;
+    /* The next start resets the chip before it may transfer again. */
+    anaPCIQuiet(pci);
 }
 
 /* alc_mediachange_locked: PHY_RESET then mii_mediachg, i.e. atphy_reset and atphy_service(MII_MEDIACHG) */
@@ -1503,9 +1513,6 @@ void AnathemaALC::alc_txeof() {
         sc->alc_tx_cnt--;
     }
     sc->alc_tx_cons = cons;
-    /* Unarm watchdog timer only when there is no pending frames in Tx queue. */
-    if (sc->alc_tx_cnt == 0)
-        sc->alc_watchdog_timer = 0;
 }
 
 /* alc_encap and alc_start_tx for one frame, copied into the slot's buffer: one descriptor, EOP set */
@@ -1560,8 +1567,6 @@ UInt32 AnathemaALC::outputPacket(mbuf_t m, void *) {
     __sync_synchronize();
     /* Kick. Assume we're using normal Tx priority queue. */
     CSR_WRITE_2(sc, ALC_MBOX_TD_PRI0_PROD_IDX, (uint16_t)sc->alc_tx_prod);
-    /* Set a timeout in case the chip goes out to lunch. */
-    sc->alc_watchdog_timer = ALC_TX_TIMEOUT;
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
 }
@@ -1665,14 +1670,11 @@ int AnathemaALC::alc_rxintr(int count) {
     return (count > 0 ? 0 : EAGAIN);
 }
 
-/* alc_watchdog */
+/* alc_watchdog, counted from the last frame sent: a timer set anew by every frame queued never ends */
 void AnathemaALC::alc_watchdog() {
-    if (sc->alc_watchdog_timer == 0 || --sc->alc_watchdog_timer)
+    if (!txWatch.stalled(sc->alc_tx_cnt > 0, sc->alc_tx_cons, (sc->alc_flags & ALC_FLAG_LINK) == 0))
         return;
-    if ((sc->alc_flags & ALC_FLAG_LINK) == 0)
-        LOG("watchdog timeout (lost link)");
-    else
-        LOG("watchdog timeout -- resetting");
+    LOG("watchdog timeout -- resetting");
     if (stats) stats->outputErrors++;
     sc->alc_running = false;
     alc_init_locked();
@@ -1768,6 +1770,7 @@ void AnathemaALC::tick(IOTimerEventSource *src) {
      * release transmitted buffers by kicking Tx completion
      * handler. This limits the maximum reclamation delay to a hz.
      */
+    interrupt(NULL, 0);   /* anything a lost MSI left behind: without it, one lost and nothing is received any more */
     alc_txeof();
     alc_watchdog();
     if (queue && sc->alc_tx_cnt + 1 < ALC_TX_RING_CNT - 3) queue->service(IOBasicOutputQueue::kServiceAsync);
@@ -1824,6 +1827,7 @@ bool AnathemaALC::setupInterrupt(IOService *provider) {
         provider, chosen);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     return true;
 }
 
@@ -1847,7 +1851,7 @@ bool AnathemaALC::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1926,8 +1930,6 @@ bool AnathemaALC::start(IOService *provider) {
     sc->alc_process_limit = ALC_PROC_DEFAULT;
     sc->mii_media = kMediaAuto;
 
-    if (!setupInterrupt(provider)) { LOG("could not set up interrupt handler."); goto fail; }
-
     /* alc_dma_alloc */
     if (!allocDma(txRing, ALC_TX_RING_SZ) || !allocDma(rxRing, ALC_RX_RING_SZ) || !allocDma(rrRing, ALC_RR_RING_SZ) ||
         !allocDma(cmbBlk, ALC_CMB_SZ) || !allocDma(smbBlk, ALC_SMB_SZ) ||
@@ -1944,6 +1946,15 @@ bool AnathemaALC::start(IOService *provider) {
     sc->alc_cmb_paddr = cmbBlk.pa;
     sc->alc_smb = (struct smb *)smbBlk.va;
     sc->alc_smb_paddr = smbBlk.pa;
+
+    /* The reset leaves the last owner's ring addresses in: ours first, then the interrupt (shared/pci_quiet.h). */
+    CSR_WRITE_4(sc, ALC_TX_BASE_ADDR_HI, ALC_ADDR_HI(sc->alc_tx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_TDL_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_tx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_TDH_HEAD_ADDR_LO, 0);
+    CSR_WRITE_4(sc, ALC_RX_BASE_ADDR_HI, ALC_ADDR_HI(sc->alc_rx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_RD0_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_rx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_RRD0_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_rr_ring_paddr));
+    if (!setupInterrupt(provider)) { LOG("could not set up interrupt handler."); goto fail; }
 
     /* Load station address. */
     alc_get_macaddr_816x(sc);
@@ -2012,6 +2023,7 @@ void AnathemaALC::stop(IOService *provider) {
     if (sc && sc->alc_res) alc_phy_down(sc);
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     super::stop(provider);
 }
@@ -2058,6 +2070,30 @@ IOReturn AnathemaALC::disable(IONetworkInterface *) {
     linkReported = false;
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
+ */
+IOReturn AnathemaALC::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaALC::setPowerState(unsigned long state, IOService *) {
+    if (state && pci && asleep) {
+        pci->setMemoryEnable(true);
+        if (sc && sc->alc_res) alc_phy_reset_816x(sc);   /* alc_resume */
+        LOG("awake");
+    } else if (!state && !asleep) {
+        LOG("going to sleep%s", sc && sc->alc_running ? " with the interface still enabled" : "");
+    }
+    asleep = state == 0;
+    return IOPMAckImplied;
 }
 
 IOReturn AnathemaALC::getHardwareAddress(IOEthernetAddress *addr) {

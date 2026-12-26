@@ -40,6 +40,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "qwx_glue.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/pci_quiet.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -753,6 +754,8 @@ void qwx_glue_scan_done(void *os, int failed)
 }
 void qwx_glue_reg_changed(void *os) { report((QwxBackend *)os, EV_REG); }
 void qwx_glue_beacon_miss(void *os) { report((QwxBackend *)os, EV_BEACON_MISS); }
+void qwx_glue_bus_master(void *os) { anaPCIMaster(((QwxBackend *)os)->pci, true); }
+
 void qwx_glue_fw_crash(void *os) { report((QwxBackend *)os, EV_FW_ERROR); }
 
 void qwx_glue_tx_done(void *os)
@@ -786,13 +789,26 @@ bool QwxBackend::attach()
 	if (!cardLock || !evLock || !wl || !target || !target->initTarget(this))
 		return false;
 
-	pci->setMemoryEnable(true);                             /* (bus mastering: powerOn()) */
+	anaPCIQuiet(pci);                                       /* (on: qwx_glue_bus_master()) */
+	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x100000) {
 		LOG("no usable BAR0");
 		return false;
 	}
 
+	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then
+	 * (its global reset, PCIE_SOC_GLOBAL_RESET, as qwx_pci_soc_global_reset() does before each start) */
+	volatile uint32_t *reset = (volatile uint32_t *)(map->getVirtualAddress() + 0x3008);
+	uint32_t was = *reset;
+	if (was != 0xffffffff) {
+		*reset = was | 1;
+		(void)*reset;
+		IOSleep(10);
+		*reset = was & ~1u;
+		(void)*reset;
+		IOSleep(10);
+	}
 	int irqIndex = -1;
 	for (int i = 0, type = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++) {
 		if ((type & kIOInterruptTypePCIMessaged) && irqIndex < 0)
@@ -812,6 +828,7 @@ bool QwxBackend::attach()
 	} else {
 		LOG("no message-signalled interrupt: polling only");
 	}
+	anaPCIQuiet(pci);
 	poller = IOTimerEventSource::timerEventSource(target,
 	    [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
@@ -875,6 +892,7 @@ QwxBackend::~QwxBackend()
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();
@@ -1413,7 +1431,6 @@ int QwxBackend::powerOn()
 		slept = true;
 		return kWiFiErrIO;
 	}
-	pci->setBusMasterEnable(true);
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -1433,7 +1450,7 @@ int QwxBackend::powerOn()
 	}
 	unlock();
 	if (r) {
-		pci->setBusMasterEnable(false);
+		anaPCIQuiet(pci);
 		LOG("the Qualcomm card did not start (%d)", r);
 		showNotes(pci);
 		return r == EWOULDBLOCK ? kWiFiErrTimeout : kWiFiErrIO;
@@ -1465,7 +1482,7 @@ void QwxBackend::powerOff()
 	lock();
 	qwx_card_down(card);
 	unlock();
-	pci->setBusMasterEnable(false);
+	anaPCIQuiet(pci);
 	poller->cancelTimeout();
 	LOG("off: %u interrupts, %u times work found by polling", irqs, pollFinds);
 	scanning = keysSet = false;
@@ -2122,6 +2139,7 @@ void QwxBackend::ctlLoop()
 			lock();
 			qwx_card_dead(card);
 			qwx_card_down(card);
+			anaPCIQuiet(pci);
 			unlock();
 			if (linkState != kLinkDown)
 				setLink(kLinkDown, kWiFiErrIO);

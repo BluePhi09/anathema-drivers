@@ -2,6 +2,7 @@
 // The part of IOKit and the mbuf KPI our network drivers use, as a Linux program: enough to run a driver's own source
 // file against a chip model in QEMU (harness.cpp). Every <IOKit/...> include ends up here (run.py makes the forwarders).
 #pragma once
+#define KERNEL 1   /* our own headers hide what needs the kernel behind it */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -54,6 +55,11 @@ typedef int boolean_t;
 #define IFM_10G_KR 0x10002
 #define IFM_10G_KX4 0x10003
 #define IFM_1000_KX 0x10004
+/* boot arguments: only anx_off is ever set (harness.cpp) */
+#ifdef __cplusplus
+extern "C"
+#endif
+int PE_parse_boot_argn(const char *name, void *value, int len);
 static inline void read_random(void *p, unsigned n) { memset(p, 0x5a, n); }
 
 #define OSReadLittleInt16(b, o) (*(volatile uint16_t *)((uintptr_t)(b) + (o)))

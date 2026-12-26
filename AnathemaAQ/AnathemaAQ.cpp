@@ -102,6 +102,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -254,6 +256,16 @@ public:
 
 	IOReturn enable(IONetworkInterface *netif) override;
 	IOReturn disable(IONetworkInterface *netif) override;
+	IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+	IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+	void systemWillShutdown(IOOptionBits specifier) override {
+		anaNetShutdown(this, workLoop, specifier);
+		IOEthernetController::systemWillShutdown(specifier);
+	}
+	bool asleep;
+	void configureChip();
+	void restartChip();
+	AnaTxWatch txWatch;
 	UInt32 outputPacket(mbuf_t m, void *param) override;
 
 	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -309,7 +321,8 @@ private:
 
 	bool allocDma(DmaBlock &b, size_t bytes);
 	void freeDma(DmaBlock &b);
-	bool setupInterrupt(IOService *provider);
+	void chooseInterrupt();
+	bool registerInterrupt(IOService *provider);
 
 	int fwReboot();
 	int macSoftReset(enum aq_fw_bootloader_mode *mode);
@@ -1335,6 +1348,7 @@ void AnathemaAQ::rxRingReset(bool start) {
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_HEADER_EN, 0);
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_PAYLOAD_EN, 0);
 
+	anaPCIMaster(pci, true);   /* the chip was reset, or stopped by down(), and holds the addresses of both our rings */
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DESC_REG(0), RX_DMA_DESC_EN, 1);
 }
 
@@ -1433,6 +1447,9 @@ void AnathemaAQ::down() {
 	txRingReset(false);
 	rxRingReset(false);
 	invalidateRxDescCache();
+	IODelay(100);
+	/* no reset here: it restarts the chip's firmware, which takes seconds and the link */
+	anaPCIQuiet(pci);
 }
 
 /* ---- data path */
@@ -1594,10 +1611,19 @@ void AnathemaAQ::interrupt(IOInterruptEventSource *, int) {
 
 /* once a second: link changes and anything a lost interrupt left behind */
 void AnathemaAQ::tick(IOTimerEventSource *src) {
+	if (asleep) { src->setTimeoutMS(1000); return; }
 	updateLinkStatus();
 	if (enabled) {
 		txeof();
 		rxeof();
+		/* pause frames are not negotiated (AQ_FC_NONE), so only a missing link may hold frames back */
+		if (txWatch.stalled(txProd != txCons, txCons, !linkActive)) {
+			LOG("watchdog: nothing sent for %d s, tail %u head %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons);
+			if (stats) stats->outputErrors++;
+			down();
+			restartChip();
+			up();
+		}
 		if (queue && txFree() > 0)
 			queue->service(IOBasicOutputQueue::kServiceAsync);
 	}
@@ -1616,7 +1642,7 @@ IOWorkLoop *AnathemaAQ::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaAQ::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 /* MSI-X with one vector, else MSI, else the legacy line (OpenBSD tries them in the same order) */
-bool AnathemaAQ::setupInterrupt(IOService *provider) {
+void AnathemaAQ::chooseInterrupt() {
 	intrMode = kIntrLegacy;
 	intrIndex = 0;
 	UInt32 want = 0;
@@ -1632,6 +1658,10 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 			break;
 		}
 	}
+}
+
+/* After the chip's first reset: macOS lets the card transfer from here on, whatever we set before (shared/pci_quiet.h) */
+bool AnathemaAQ::registerInterrupt(IOService *provider) {
 	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
 	    OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaAQ::interrupt),
 	    OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaAQ::interruptFilter),
@@ -1639,6 +1669,7 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 	if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess)
 		return false;
 	irq->enable();
+	anaPCIQuiet(pci);
 	return true;
 }
 
@@ -1659,7 +1690,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
 	if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1674,7 +1705,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	tx = (struct aq_tx_desc *)txRing.va;
 	rx = (union aq_rx_desc *)rxRing.va;
 
-	if (!setupInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
+	chooseInterrupt();
 	irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
 	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
 
@@ -1682,6 +1713,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	if (hwReset() != 0) goto fail;
 	if (getMacAddr() != 0) goto fail;
 	if (hwInit(irqmode) != 0) goto fail;
+	if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
 
 	timer = IOTimerEventSource::timerEventSource(this,
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaAQ::tick));
@@ -1712,29 +1744,7 @@ bool AnathemaAQ::start(IOService *provider) {
 		setCurrentMedium(mediumAuto);
 	}
 
-	/* interrupt moderation, as OpenBSD's attach: up to 20k interrupts a second, in 2 us units */
-	if (aq2) {
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MIN, 20);
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MAX, 200);
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_EN, 1);
-	} else {
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MIN, 20);
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MAX, 200);
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_EN, 1);
-	}
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MIN, 6);
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MAX, 60);
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_EN, 1);
-	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_WRWB_EN, 0);
-	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_MODERATE_EN, 1);
-	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_WRWB_EN, 0);
-	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_MODERATE_EN, 1);
-
-	/* the link is negotiated from attach on, as OpenBSD does (aq_set_linkmode(AQ_LINK_AUTO): 100M to 10G, so 10M
-	 * only when asked for) */
-	linkRequest = product->rates & AQ_LINK_ALL;
-	setLinkMode(linkRequest, AQ_FC_NONE);
-	enableIntr(true, false);
+	configureChip();
 
 	queue = getOutputQueue();
 	if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
@@ -1764,12 +1774,14 @@ void AnathemaAQ::stop(IOService *provider) {
 		netif->release();
 		netif = NULL;
 	}
+	/* first: the tick reads and writes registers whether the interface is up or not */
+	if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
 	if (regs) {
 		if (enabled) down();
 		enableIntr(false, false);
 	}
-	if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
 	if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+	anaPCIQuiet(pci);
 	if (pci) pci->close(this);
 	regs = NULL;
 	super::stop(provider);
@@ -1794,6 +1806,33 @@ bool AnathemaAQ::configureInterface(IONetworkInterface *interface) {
 	return true;
 }
 
+/* the rest of aq_attach that is chip state: interrupt moderation, link negotiation */
+void AnathemaAQ::configureChip() {
+	/* interrupt moderation, as OpenBSD's attach: up to 20k interrupts a second, in 2 us units */
+	if (aq2) {
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MIN, 20);
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MAX, 200);
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_EN, 1);
+	} else {
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MIN, 20);
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MAX, 200);
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_EN, 1);
+	}
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MIN, 6);
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MAX, 60);
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_EN, 1);
+	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_WRWB_EN, 0);
+	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_MODERATE_EN, 1);
+	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_WRWB_EN, 0);
+	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_MODERATE_EN, 1);
+
+	/* the link is negotiated from attach on, as OpenBSD does (aq_set_linkmode(AQ_LINK_AUTO): 100M to 10G, so 10M
+	 * only when asked for) */
+	linkRequest = product->rates & AQ_LINK_ALL;
+	setLinkMode(linkRequest, AQ_FC_NONE);
+	enableIntr(true, false);
+}
+
 IOReturn AnathemaAQ::enable(IONetworkInterface *) {
 	if (enabled) return kIOReturnSuccess;
 	up();
@@ -1809,6 +1848,41 @@ IOReturn AnathemaAQ::disable(IONetworkInterface *) {
 	queue->setCapacity(0);
 	down();
 	return kIOReturnSuccess;
+}
+
+/* the chip from nothing, firmware included, as start() does it */
+void AnathemaAQ::restartChip() {
+	int irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
+	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
+	if ((product->aq2 ? aq2FwReboot() : fwReboot()) != 0 || hwReset() != 0 || hwInit(irqmode) != 0)
+		LOG("the chip did not start again");
+	else
+		configureChip();
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
+ * The chip's firmware and everything attach set up is gone as well: that part of attach runs again here.
+ */
+IOReturn AnathemaAQ::registerWithPolicyMaker(IOService *policyMaker) {
+	static IOPMPowerState states[2] = {
+		{kIOPMPowerStateVersion1, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+	};
+	return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaAQ::setPowerState(unsigned long state, IOService *) {
+	if (state && asleep) {
+		pci->setMemoryEnable(true);
+		restartChip();
+		LOG("awake");
+	} else if (!state && !asleep) {
+		LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+	}
+	asleep = state == 0;
+	return IOPMAckImplied;
 }
 
 IOReturn AnathemaAQ::getHardwareAddress(IOEthernetAddress *addr) {

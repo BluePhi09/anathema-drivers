@@ -79,11 +79,16 @@ static void rule(const char *when, bool noneIsFine = false) {   // the one rule:
 		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
 	}
 }
+static unsigned touched;      // accesses of the driver to its card
+static const char *bootArg;   // what anx_off= says at this start
+int PE_parse_boot_argn(const char *name, void *value, int len) { if (!bootArg || strcmp(name, "anx_off")) return 0; strlcpy((char *)value, bootArg, len); return 1; }
 static void noteCfg(unsigned off, uint32_t v, int size) {
+	touched++;
 	if (trace) fprintf(trace, "cfg %02x %d %x\n", off, size, v);
 	if (off <= 4 && off + size > 4) { bool on = (v >> (8 * (4 - off))) & 4; if (on && !busOn) rule("switched on"); busOn = on; }
 }
 static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
+	touched++;
 	if (trace) fprintf(trace, "w%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs) {
 		if (off == chip->rst && (v & chip->rstMask)) { resets++; if (bellStuck && !stuckForGood) bellStuck = false; }
@@ -92,6 +97,7 @@ static void onWrite(unsigned b, uint32_t off, int size, uint64_t v) {
 	mwr(barAt[b] + off, v, size);
 }
 static uint64_t onRead(unsigned b, uint32_t off, int size) {
+	touched++;
 	uint64_t v = mrd(barAt[b] + off, size);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
@@ -246,6 +252,10 @@ int main(int argc, char **argv) {
 	nub = new IOPCIDevice; setupDevice(2);
 	auto T = [&](const char *m) { if (trace) fprintf(trace, "== %s\n", m); };
 
+	if (!trace && strstr(",alc,aq,bge,ix,msk,", (std::string(",") + chip->name + ",").c_str()) && on("switched-off")) {   // anx_off: the card stays as it is
+		bootArg = chip->name; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0;
+		check(drv->probe(nub, &s) && !drv->start(nub), "anx_off=%s: start() refuses", chip->name); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", chip->name, touched);
+		drv->release(); drv = NULL; bootArg = NULL; }
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");
 	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
@@ -264,6 +274,10 @@ int main(int argc, char **argv) {
 		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
 		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
+	if (on("lost-irq")) { unsigned r = resets; uint32_t a = serial; serial += 20; wire.clear(); up.clear();   // the second look, once a second, finds what no interrupt announced
+		for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3, false); usleep(300); } go(8000, false); unsigned o = countGood(wire, true, a, serial), in = countGood(up, false, a, serial);
+		check(resets == r && o == 20 && in == 20, "no interrupt arrives: %u of 20 frames sent, %u received, %u resets", o, in, resets - r);
+		if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0; traffic("after lost interrupts"); }
 	if (on("restart")) { unsigned r = resets; drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); if (chip->keeps) check(resets > r, "told to restart: the chip is reset"); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
 		for (int i = 0; i < 8; i++) inject(900000 + i); go(100, false, false); usleep(20000); foreign("after the restart");
 		if (!up1()) return 1; enable(); traffic("the next system"); }
