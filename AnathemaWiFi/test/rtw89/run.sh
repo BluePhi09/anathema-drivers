@@ -28,6 +28,10 @@ nice -n 39 clang -fsanitize=address,undefined $OBJ "$O/sta.o" "$O/test.o" -lpthr
 nice -n 39 clang $F -I$R/linux -c test/rtw89/test_bounds.c -o "$O/test.o"
 nice -n 39 clang -fsanitize=address,undefined ${OBJ/"$O/pci.o"/} "$O/sta.o" "$O/test.o" -lpthread -o "$O/test_bounds"
 "$O/test_bounds"
+# the RTL8852A's fuse bank is chosen only from an answer that can be right
+nice -n 39 clang $F -I$R/linux -c test/rtw89/test_fuse.c -o "$O/test.o"
+nice -n 39 clang -fsanitize=address,undefined ${OBJ/"$O/efuse.o"/} "$O/sta.o" "$O/test.o" -lpthread -o "$O/test_fuse"
+"$O/test_fuse"
 nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -I"$O/inc" test/rtw89/test_select.cpp -lpthread -o "$O/test_select"
 "$O/test_select"
 for card in 8852C 8852A; do

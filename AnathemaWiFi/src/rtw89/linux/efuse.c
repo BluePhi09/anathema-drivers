@@ -42,18 +42,23 @@ enum rtw89_efuse_mss_dev_type {
 static int rtw89_switch_efuse_bank(struct rtw89_dev *rtwdev,
 				   enum rtw89_efuse_bank bank)
 {
-	u8 val;
+	u32 val, again;
 
 	if (rtwdev->chip->chip_id != RTL8852A)
 		return 0;
 
-	val = rtw89_read32_mask(rtwdev, R_AX_EFUSE_CTRL_1,
-				B_AX_EF_CELL_SEL_MASK);
-	if (bank == val)
+	/* ANX: the register also holds what blowing fuses needs and is written back whole, so what is read must be believable: a
+	 * card that is gone answers all ones, a broken one something else each time. Then nothing is written.
+	 */
+	val = rtw89_read32(rtwdev, R_AX_EFUSE_CTRL_1);
+	again = rtw89_read32(rtwdev, R_AX_EFUSE_CTRL_1);
+	if (val == ~0u || val != again)
+		return -EIO;
+	if (bank == u32_get_bits(val, B_AX_EF_CELL_SEL_MASK))
 		return 0;
 
-	rtw89_write32_mask(rtwdev, R_AX_EFUSE_CTRL_1, B_AX_EF_CELL_SEL_MASK,
-			   bank);
+	rtw89_write32(rtwdev, R_AX_EFUSE_CTRL_1,
+		      u32_replace_bits(val, bank, B_AX_EF_CELL_SEL_MASK));
 
 	val = rtw89_read32_mask(rtwdev, R_AX_EFUSE_CTRL_1,
 				B_AX_EF_CELL_SEL_MASK);
@@ -193,7 +198,9 @@ static int __rtw89_dump_physical_efuse_map(struct rtw89_dev *rtwdev, u8 *map,
 	if (!map || dump_size == 0)
 		return 0;
 
-	rtw89_switch_efuse_bank(rtwdev, RTW89_EFUSE_BANK_WIFI);
+	ret = rtw89_switch_efuse_bank(rtwdev, RTW89_EFUSE_BANK_WIFI);
+	if (ret == -EIO)	/* ANX: no believable answer */
+		return ret;
 
 	if (dav) {
 		ret = rtw89_dump_physical_efuse_map_dav(rtwdev, map, dump_addr, dump_size);
