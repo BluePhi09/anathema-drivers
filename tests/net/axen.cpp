@@ -33,7 +33,7 @@ static void bug(const char *f, ...) { bugs++; va_list a; va_start(a, f); printf(
 // ---- the chip
 struct Adapter {
 	uint8_t reg[256]; uint16_t phy[32]; bool link = true;
-	bool silent = false, gone = false, off = false; int slow = 0, odd = 0; bool haltIn = false, haltOut = false, haltIntr = false, deafOut = false, flood = false;   // haltX: every transfer there fails
+	bool silent = false, gone = false, off = false; int slow = 0, odd = 0; bool haltIn = false, haltOut = false, haltIntr = false, deafOut = false, noClear = false, flood = false;   // haltX: every transfer there fails
 	int requests = 0, armed = 0;
 	void reset() { memset(reg, 0, sizeof(reg)); memset(phy, 0, sizeof(phy)); reg[2] = 4; const uint8_t mac[6] = {2, 0, 0, 1, 2, 3}; memcpy(reg + 0x10, mac, 6); }
 	bool rxOn() { return !off && (reg[0x0b] & 0x80); }
@@ -60,8 +60,8 @@ struct IOUSBHostPipe : IOUSBHostIOSource {
 	IOReturn clearStall(bool ask) {
 		abort(0, kIOReturnAborted); if (chip.gone) return kIOReturnNoDevice; halted = false; if (!ask) return 0;
 		chip.requests++; if (chip.silent || chip.slow > 5000) { pass(5000000000ull); return kIOReturnTimeout; } pass(chip.slow ? chip.slow * 1000000ull : 100000);
-		if (chip.odd == 4) return kUSBHostReturnPipeStalled; chipHalted = false; return 0; }
-	void fail(IOReturn r) { halted = true; if (r == kUSBHostReturnPipeStalled) chipHalted = true; end(r, 0); }
+		if (chip.odd == 4 || chip.noClear) return kUSBHostReturnPipeStalled; chipHalted = false; return 0; }
+	void fail(IOReturn r) { halted = true; if (r == kUSBHostReturnPipeStalled && !chip.noClear) chipHalted = true; end(r, 0); }
 };
 static IOUSBHostPipe *pipes[3]; static std::deque<std::vector<uint8_t>> toHost; static std::vector<std::vector<uint8_t>> up, wire; static std::deque<mbuf_t> waiting; static bool serviceAsked;
 struct IOUSBHostDevice : IOService { StandardUSB::DeviceDescriptor d{0x0b95, 0x1790, 0x100}; const StandardUSB::DeviceDescriptor *getDeviceDescriptor() { return &d; } };
@@ -153,6 +153,9 @@ int main(int c, char **v) {
 	if (begin("slow answers when enabled", false)) { chip.slow = 300; took([] { dut->enable(netif); }); go(10000); chip.slow = 0; after(70, kLimit, 10); }
 	for (int e = 0; e < 3; e++) for (int s : {1, 10000}) { static char n[64]; snprintf(n, sizeof(n), "endpoint %s stalls for %d ms", e == 0 ? "in" : e == 1 ? "out" : "interrupt", s); if (!begin(n)) continue; bool &h = e == 0 ? chip.haltIn : e == 1 ? chip.haltOut : chip.haltIntr; h = true; send(100); go(s < 200 && e == 2 ? 200 : s); h = false; after(s == 1 ? 1 : 6, kLimit, 10); }
 	for (int s : {1, 3000, 20000}) { what = "everything stalls for " + std::to_string(s) + " ms"; if (!begin(what.c_str())) continue; chip.odd = 4; chip.haltIn = chip.haltOut = chip.haltIntr = true; send(100); go(s); chip.odd = 0; chip.haltIn = chip.haltOut = chip.haltIntr = false; after(s < 10000 ? 10 : 20, kLimit, 10); }
+	// QEMU's adapter answers the clear-halt request itself with a stall, for good, though its endpoints work again
+	for (int e = 0; e < 3; e++) { static const char *k[] = {"in", "out", "in and out"}; what = std::string("clear-halt refused by the chip, endpoint ") + k[e]; if (!begin(what.c_str())) continue;
+		chip.noClear = true; if (e != 1) chip.haltIn = true; if (e) chip.haltOut = true; send(100); go(6000); chip.haltIn = chip.haltOut = false; after(10, kLimit, 10); chip.noClear = false; }
 	if (begin("silent with a halted endpoint")) { chip.haltIn = true; go(5); chip.haltIn = false; chip.silent = true; for (int i = 0; i < 12; i++) { send(100); go(1000); } chip.silent = false; after(12, kLimit, 10); }
 	for (int o = 1; o <= 4; o++) { static const char *k[] = {"", "ones", "zero", "random", "refused"}; what = std::string("odd values: ") + k[o]; if (!begin(what.c_str())) continue; chip.odd = o; go(20000); chip.odd = 0; after(70, kLimit, 15); }
 	if (begin("one odd value")) { UInt32 l = dut->link; int n = 0; for (int i = 0; i < 40; i++) { chip.odd = 1 + i % 3; go(3); chip.odd = 0; go(997); n += dut->link != l; } CHECK(!n, "the link went down %d times", n); after(1, kLimit, 4); }

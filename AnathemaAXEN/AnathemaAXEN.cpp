@@ -155,6 +155,8 @@ private:
     volatile bool linkHint;     /* the interrupt endpoint's view of the link */
     /* transfer counters, published as the "AXEN Counters" property once a second for ioreg */
     volatile uint32_t nRxArm, nRxDone, nRxFail, nTxDone, nTxFail, nIntrDone, nIntrFail;
+    /* why it does not run, published with them: the log says each trouble only once */
+    volatile uint32_t nUp, upStep, reqErr, haltErr, nUnhalt, nSeconds;
     void publishCounters();
 
     IOEthernetAddress macAddr;
@@ -247,6 +249,7 @@ IOReturn AnathemaAXEN::request(StandardUSB::DeviceRequest &req, void *buf) {
     spent(t);
     if (r == kIOReturnSuccess && done != req.wLength) r = kIOReturnUnderrun;
     if (r == kIOReturnSuccess) return r;
+    reqErr = r;
     /* "I do not know this one" costs nothing and says nothing about the next request. Anything else does. */
     if (r != kUSBHostReturnPipeStalled && r != kIOReturnUnderrun) cut = true;
     if (!said && !gone && !asleep) LOG("request 0x%02x index 0x%x value 0x%x failed: 0x%x", req.bRequest, req.wIndex, req.wValue, r);
@@ -624,6 +627,11 @@ bool AnathemaAXEN::unhalt(IOUSBHostPipe *pipe, uint8_t address) {
     uint64_t t = mach_absolute_time();
     IOReturn r = pipe->clearStall(true);    /* gives every pending transfer back, too */
     spent(t);
+    nUnhalt++;
+    haltErr = r;
+    /* the chip itself refuses the request (QEMU's adapter always does): our side can still start over. If the endpoint
+     * is halted after all, the next transfer says so and kMaxHalts counts it */
+    if (r == kUSBHostReturnPipeStalled) r = pipe->clearStall(false);
     if (r == kIOReturnSuccess) return true;
     if (r != kUSBHostReturnPipeStalled) cut = true;
     if (!said && !gone && !asleep) LOG("endpoint 0x%02x stays halted: 0x%x", address, r);
@@ -650,14 +658,20 @@ bool AnathemaAXEN::clearHalts() {
 bool AnathemaAXEN::up() {
     uint8_t mac[8];
     begin(2000);
+    nUp++;
+    upStep = 1;
     if (cmd(AX_CMD_READ6, 6, AX_REG_NODE_ID, mac) != kIOReturnSuccess) return false;   /* is anybody there? */
+    upStep = 2;
     if (!chipInit()) return false;
+    upStep = 3;
     write1(AX_REG_UNK28, 0x01);
     if (haltIn && unhalt(pipeIn, addrIn)) haltIn = false;
     if (haltOut && unhalt(pipeOut, addrOut)) haltOut = false;
     if (haltIntr && pipeIntr && unhalt(pipeIntr, addrIntr)) haltIntr = false;
     setRxFilter();
+    upStep = haltIn || haltOut ? 4 : 5;
     if (cut || haltIn || haltOut || !receiverOn(read2(AX_REG_RX_CTL)) || cut) return false;
+    upStep = 0;
     rxOdd = false;
     deaf = haltsIn = haltsOut = emptyRx = burstIntr = 0;
     txStuck = linkHint = false;
@@ -721,6 +735,7 @@ void AnathemaAXEN::tick(IOTimerEventSource *src) {
         linkAsk = false;
         emptyRx = burstIntr = 0;
         second();
+        nSeconds++;
         publishCounters();
     } else if (linkAsk) {
         linkAsk = false;
@@ -736,8 +751,10 @@ void AnathemaAXEN::publishCounters() {
     const struct { const char *k; uint32_t v; } c[] = {
         {"rx armed", nRxArm}, {"rx done", nRxDone}, {"rx failed", nRxFail}, {"tx done", nTxDone},
         {"tx failed", nTxFail}, {"intr done", nIntrDone}, {"intr failed", nIntrFail},
+        {"seconds", nSeconds}, {"runs", running}, {"off", (uint32_t)(gone | asleep << 1)}, {"pause", (uint32_t)card.pause}, {"starts", nUp}, {"start stopped at", upStep},
+        {"halted", (uint32_t)(haltIn | haltOut << 1 | haltIntr << 2)}, {"halts cleared", nUnhalt}, {"last halt answer", haltErr}, {"last request error", reqErr},
     };
-    OSDictionary *d = OSDictionary::withCapacity(8);
+    OSDictionary *d = OSDictionary::withCapacity(16);
     if (!d) return;
     for (auto &e : c) {
         OSNumber *n = OSNumber::withNumber(e.v, 32);
