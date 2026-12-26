@@ -394,6 +394,15 @@ int main(int argc, char **argv) {
 		for (uint32_t i = a; i < serial; i++) { queueFrame(i); inject(i); go(3, false); usleep(300); } go(8000, false); unsigned o = countGood(wire, true, a, serial), in = countGood(up, false, a, serial);
 		check(resets == r && o == 20 && in == 20, "no interrupt arrives: %u of 20 frames sent, %u received, %u resets", o, in, resets - r);
 		if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0; traffic("after lost interrupts"); }
+	if (on("hole")) {      // what the card reported never arrived in memory, or arrives a second time
+		auto lose = [&](unsigned n, bool twice) { std::vector<uint8_t> was(ram + heapBase, ram + heap);
+			for (unsigned i = 0; i < n; i++) { inject(940000 + i); if (i % 16 == 15) usleep(1500); } usleep(20000);
+			if (!twice) { memcpy(ram + heapBase, &was[0], was.size()); return; }
+			std::vector<uint8_t> then(ram + heapBase, ram + heap); go(20, true, false); for (size_t i = 0; i < then.size(); i++) if (then[i] != was[i]) ram[heapBase + i] = then[i]; };
+		struct { unsigned n; bool twice; const char *what; } kinds[] = {{1, false, "one report lost"}, {5000, false, "all reports lost"}, {3, true, "three reports twice"}};
+		linkWait(12000); for (auto &k : kinds) { lose(k.n, k.twice); for (int i = 0; i < 4; i++) { go(700); inject(950000 + i); usleep(2000); } go(3000); traffic(k.what); }
+	}
+	if (on("lost-irq")) { linkWait(12000); go(1200); inject(960000); usleep(5000); if (irqMsi) *(volatile uint32_t *)(ram + msiPage) = 0; go(1200, false); unsigned n = isrs; for (int i = 0; i < 5; i++) { inject(960001 + i); usleep(3000); go(20, true, false); } check(isrs >= n + 3, "interrupts go on after one that was lost (%u for 5 frames)", isrs - n); }
 	if (on("large") && tap) {      // frames of 64 KB go down whole and come up whole
 		static const L4 t4 = {false, false, 0, 12, 0}, t6 = {true, false, 0, 12, 0}; linkWait(12000);
 		for (auto &k : {t4, t6}) for (size_t n : {3000, 20000, 65000}) {
