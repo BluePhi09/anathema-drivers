@@ -101,7 +101,7 @@ struct nvc_accel_chan {
     NvU64 gpu;                          /* its GPU VA */
     NvU32 put;                          /* next GPFIFO entry */
     NvU64 seq;                          /* last completion value pushed; stored before the doorbell rings */
-    NvU64 done;                         /* 32-bit releases: the last one read that made sense */
+    NvU64 done;                         /* the last release read that made sense */
     NvU32 token;                        /* work-submit token for the doorbell */
     NvU32 prologueDwords;
     int prologueDone, dead;
@@ -1256,21 +1256,19 @@ int nvc_accel_chan_bind(nvc_accel_conn *c, nvc_accel_chan *ch, nvc_accel_bo *mem
     return AGPU_OK;
 }
 
-/* 64-bit releases are read as they are. A 32-bit one says how far it is behind the last value pushed: less than SLOTS
- * (nvc_accel_chan_room), also where the low half wraps. The completion thread calls this without the channel's lock, so
+/* The card's value says how far it is behind the last one pushed: less than SLOTS (nvc_accel_chan_room), also where the low half of a
+ * 32-bit release wraps. The completion thread calls this without the channel's lock, so
  * the card's value is read first: its submission was in ch->seq before the doorbell rang, and what is read after it is
  * not older. A value that still makes no sense, newer than anything pushed or too old, counts as nothing new. It must
  * never be widened to a huge one: every later fence of the channel would signal at once (seen on a GB206: a copy was
- * "done" while its data was still on the way). */
+ * "done" while its data was still on the way). That goes for 64-bit releases as well: the value lies where the program's own work
+ * on the card can write it, and with one past the last push the ring never has room again. */
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch)
 {
-    NvU64 seq, done;
-    NvU32 sem, behind;
-    if (nvc_r->sem64) return *(volatile NvU64 *)(ch->cpu + CHAN_SEM);
-    done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
-    sem = __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
-    seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE);
-    behind = (NvU32)seq - sem;
+    const NvU64 done = __atomic_load_n(&ch->done, __ATOMIC_RELAXED);
+    const NvU64 sem = nvc_r->sem64 ? __atomic_load_n((NvU64 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE)
+                                   : __atomic_load_n((NvU32 *)(ch->cpu + CHAN_SEM), __ATOMIC_ACQUIRE);
+    const NvU64 seq = __atomic_load_n(&ch->seq, __ATOMIC_ACQUIRE), behind = nvc_r->sem64 ? seq - sem : (NvU32)seq - (NvU32)sem;
     if (behind >= SLOTS || behind > seq || seq - behind <= done) return done;
     __atomic_store_n(&ch->done, seq - behind, __ATOMIC_RELAXED);
     return seq - behind;
