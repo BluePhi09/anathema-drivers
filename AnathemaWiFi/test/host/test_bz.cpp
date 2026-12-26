@@ -338,6 +338,10 @@ static void commands(uint8_t phyVer, uint8_t mccVer)
 	auto ask = [&] { kitLogs = 0; return b->updateCountry('D' << 8 | 'E', 1); };
 	answer(51, 51);
 	NEED(ask() == kWiFiOK && b->channelOk(36) && b->channelOk(13) && strstr(kitLastLog, "51 channels"), "a good answer: %s", kitLastLog);
+	for (uint32_t all : { 110u, 115u, 140u }) {     /* what the BE200's firmware lists: 115, far more than the 51 we use */
+		answer(all, all);
+		NEED(ask() == kWiFiOK && b->channelOk(36) && b->channelOk(13), "an answer with %u channels refused: %s", all, kitLastLog);
+	}
 	struct { uint32_t claims, there; int cut; } wrong[] = { { 52, 51, 0 }, { 0xffffffff, 51, 0 }, { 0x40000033, 51, 0 }, { 0, 0, 0 }, { 0, 0, 5 }, { 1, 0, 0 } };
 	for (auto &x : wrong) {
 		answer(51, 51); ask();

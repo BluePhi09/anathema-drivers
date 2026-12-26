@@ -223,7 +223,8 @@ public:
 	uint32_t events = 0;
 	uint16_t cmdWaitSeq = 0;
 	bool cmdWaiting = false;
-	uint8_t cmdResp[1024];
+	static constexpr uint32_t kCmdRespSize = 1024;
+	uint8_t cmdResp[kCmdRespSize];
 	uint32_t cmdRespLen = 0;
 
 	/* control thread and its requests */
@@ -2156,7 +2157,7 @@ int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 	bzero(&mc, sizeof mc);
 	mc.mcc = mcc;
 	mc.source_id = source;
-	uint8_t rsp[sizeof(iwl_mcc_update_resp_v8) + 4 * 110];
+	uint8_t rsp[kCmdRespSize];              /* all that arrived: 110 channels on an AX210, 115 on a BE200, we use the first 51 */
 	uint32_t n = sizeof rsp;
 	const uint8_t ver = iwl_fw_notif_version(&fw, LONG_GROUP, MCC_UPDATE_CMD, 4);
 	iwl_mcc_answer a;
