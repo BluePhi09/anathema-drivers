@@ -57,6 +57,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 #include "../wpa/rx_rules.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
@@ -150,6 +151,7 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 9,      /* setCountry(): program the new limits */
 	EV_SLOT = 1u << 10,        /* the access point changed the slot time */
 	EV_WOKE = 1u << 11,        /* the machine slept, and the card was in use before */
+	EV_NUMBERS = 1u << 12,     /* the packet numbers are lost (replay_row.h) */
 	EV_QUIT = 1u << 31,
 };
 
@@ -321,6 +323,7 @@ public:
 	uint32_t lastRxKbps = 0;
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
+	struct anx_replay_row row = {};         /* pnLock */
 	struct anx_ccmp_replay rxGtk[4] = {};   /* by the group key's number */
 	int gtkIdx = -1;                        /* the newest group key, -1 for none */
 	/* does the chip say which key it used? Nothing yet, this key by its number, or something else once since the join */
@@ -434,6 +437,7 @@ public:
 	void openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken);
 	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
 	bool groupFresh(int keyId, int ctr, uint64_t pn);
+	bool numbersLost(bool group, int ctr, bool fresh);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -2198,6 +2202,15 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 	deliver(rxEth, 14 + payload, f[4] & 1, qos ? f[24] & 0x0f : 0, qos, decrypted, keyId, pn, havePn);
 }
 
+/* a frame whose number was looked at (pnLock held). True: nothing gets in any more, the link has to be made anew */
+bool Mt76Backend::numbersLost(bool group, int ctr, bool fresh)
+{
+	if (!fresh)
+		return anx_replay_row_refused(&row, group, ctr, nowMs());
+	anx_replay_row_note(&row, group, ctr, 1);
+	return false;
+}
+
 /* Is this group frame new? With one group key in the chip (startGroupKey) its counter is the right one also when the chip
  * does not say which key it used: 0 is never a group key's number. With an older one beside it, only the number tells them
  * apart, and a frame without one is dropped. A chip that names a key it was not given is not believed either. */
@@ -2208,6 +2221,7 @@ bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 	int idx = gtkIdx;
 	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
 	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
+	bool lost = known && numbersLost(true, ctr, fresh);
 	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
 	if (idx >= 0 && odd)
 		gtkSays = kGtkStrict;                   /* until the next join */
@@ -2218,6 +2232,8 @@ bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 	if (tell)
 		said = true;
 	IOSimpleLockUnlock(pnLock);
+	if (lost)
+		post(EV_NUMBERS);
 	if (tell)
 		LOG("group key %d: the chip marks its frames with key number %d%s", idx, keyId, known ? "" : ", dropped");
 	return fresh;
@@ -2249,7 +2265,10 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 		} else {
 			IOSimpleLockLock(pnLock);
 			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
+			bool lost = numbersLost(false, ctr, fresh);
 			IOSimpleLockUnlock(pnLock);
+			if (lost)
+				post(EV_NUMBERS);
 		}
 		if (!fresh) {
 			stats.rxDropped++;
@@ -3003,6 +3022,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	aid = 0;
 	IOSimpleLockLock(pnLock);
 	anx_ccmp_replay_reset(&rxPtk, 0);
+	anx_replay_row_anew(&row);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
 	gtkIdx = -1;
@@ -3026,7 +3046,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	IOLockLock(evLock);
-	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
 	assocDone = false;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
@@ -3372,7 +3392,7 @@ void Mt76Backend::ctlMain(void *arg, wait_result_t)
 void Mt76Backend::ctlLoop()
 {
 	while (!quitting) {
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
 		    EV_WOKE, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
@@ -3419,6 +3439,10 @@ void Mt76Backend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown)
 			doDisconnect(deauthReason, false);
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
+		}
 		if ((got & EV_SLOT) && linkState != kLinkDown) {
 			setTiming(cur.r.channel > 14, shortSlot);
 			LOG("the access point's slot time is now %u us", shortSlot ? 9 : 20);
