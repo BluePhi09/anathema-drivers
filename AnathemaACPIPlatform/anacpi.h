@@ -12,6 +12,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pci/IOPCIBridge.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
 #include <mach/machine.h>
+#include <kern/thread_call.h>
+#include "storm.h"
 
 void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
@@ -170,6 +172,12 @@ public:
     // may be called with it held.
     IOSimpleLock *lock;
     volatile bool open[kAnIOAPICMaxGSI];    // the pin is not masked
+    AnStorm storms[kAnIOAPICMaxGSI];
+    volatile bool hushed[kAnIOAPICMaxGSI];  // masked for a while, whatever `open` says: storm.h
+    bool told[kAnIOAPICMaxGSI];
+    thread_call_t again;                    // ends the pauses
+    void hush(UInt32 gsi, uint32_t ms);
+    static void reopen(thread_call_param_t me, thread_call_param_t);
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
     void route(UInt32 gsi, bool masked);        // with the lock held

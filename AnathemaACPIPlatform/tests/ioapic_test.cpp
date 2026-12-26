@@ -258,6 +258,17 @@ IOReturn IOInterruptController::unregisterInterrupt(IOService *nub, int source) 
 }
 #endif
 
+// what the pauses need: a clock that stands until told, and one call
+static uint64_t gNow; static bool gAgain; static uint32_t gPause;
+typedef void *thread_call_param_t;
+struct ThreadCall; typedef ThreadCall *thread_call_t;
+enum { kMillisecondScale = 1000000 };
+[[maybe_unused]] static uint64_t mach_absolute_time() { return gNow; }
+[[maybe_unused]] static void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { gPause = n; *out = gNow + (uint64_t)n * scale; }
+[[maybe_unused]] static void thread_call_enter_delayed(thread_call_t, uint64_t) { gAgain = true; }
+[[maybe_unused]] static int gLines;
+#define IOLog(...) ((void)gLines++)
+
 #include "ioapic.inc"           // the code under test
 
 // ---------------------------------------------------------------- the clients
@@ -468,6 +479,48 @@ static int orders() {
     return bad;
 }
 
+// ---------------------------------------------------------------- storm: a line that stays up
+
+#ifndef AMD
+static int stuck(long most, uint64_t apart = 1000) {     // interrupts until the pin is masked
+    long n = 0;
+    while (!masked(client[0].data.n) && n < most) { gNow += apart; h0(); n++; }
+    return (int)n;
+}
+static int storm() {
+    int bad = 0;
+    auto ok = [&](bool yes, const char *what) { printf("%-80s %s\n", what, yes ? "ok" : "FAILED"); bad += !yes; };
+    fresh(); gNow = 1000000000000;
+    level(0, true); reg(client[0]); enable(client[0]);
+    pic->again = (thread_call_t)1;
+    int first = stuck(100000), gsi = client[0].data.n;
+    ok(masked(gsi) && gAgain, "a level interrupt that comes back at once for ever is given a pause");
+    disable(client[0]); enable(client[0]);
+    ok(masked(gsi), "which its driver does not end");
+    uint32_t longest = 0; int most = 0;
+    for (int i = 0; i < 10 && gAgain; i++) {
+        gAgain = false; gNow += gPause * 1000000ull;
+        AnathemaIOAPIC::reopen(pic, nullptr);
+        if (masked(gsi)) most = 1 << 30;
+        int n = stuck(100000); if (n > most) most = n;
+        if (gPause > longest) longest = gPause;
+    }
+    ok(first <= 20001 && most <= 1002, "after it the line is tried again, and off again sooner");
+    ok(longest == 100, "for a tenth of a second at most, others may be on that line");
+    ok(gLines == 1, "one line in the log");
+    if (!masked(gsi)) stuck(100000);
+    disable(client[0]); pic->vectors[gsi].interruptDisabledHard = 1; pic->lockedRoute(gsi, true); pic->reopen(pic, nullptr);
+    ok(masked(gsi), "a pin that is closed meanwhile stays closed");
+    fresh(); memset(pic->storms, 0, sizeof(pic->storms)); level(0, true); reg(client[0]); enable(client[0]);
+    ok(stuck(300000, 25000) == 300000, "a busy device, 40000 a second, is left alone");
+    long burst = 0; for (int i = 0; i < 300 && !masked(gsi); i++) { stuck(900); gNow += 100000; burst++; }
+    ok(burst == 300, "and so is one that comes in bursts");
+    fresh(); level(0, false); reg(client[0]); enable(client[0]);
+    ok(stuck(100000) == 100000, "an edge is not taken away: it would not come again");
+    return bad;
+}
+#endif
+
 // ---------------------------------------------------------------- threads: one takes the interrupts, the others are drivers
 
 static int threads(int seconds, int drivers) {
@@ -534,6 +587,9 @@ static int threads(int seconds, int drivers) {
 
 int main(int argc, char **argv) {
     std::string how = argc > 1 ? argv[1] : "orders";
+#ifndef AMD
+    if (how == "storm") { int bad = storm(); printf("%s storm: %s\n", OF, bad ? "FAILED" : "ok"); return bad != 0; }
+#endif
     int bad = how == "threads" ? threads(argc > 2 ? atoi(argv[2]) : 3, 1) + threads(argc > 2 ? atoi(argv[2]) : 3, 2) : orders();
     printf("%s %s: %s\n", OF, how.c_str(), bad ? "FAILED" : "ok");
     return bad != 0;
