@@ -52,6 +52,7 @@ static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
 #undef bcopy
 #define bcopy(a, b, n) memmove(b, a, n)
 static inline void clock_get_uptime(AbsoluteTime *t) { static AbsoluteTime n; *t = waited * 1000 + (n += 1); }	// nanoseconds
+static inline void absolutetime_to_nanoseconds(UInt64 t, UInt64 *n) { *n = t; }
 static inline void nanoseconds_to_absolutetime(UInt64 n, UInt64 *t) { *t = n; }
 
 struct OSObject { int refs = 1; virtual ~OSObject() {} virtual void free() { delete this; } void retain() { refs++; } void release() { if (!--refs) free(); }
@@ -90,7 +91,8 @@ struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
 	bool marked, flr; int power, resets, asked; int getPowerState() override { return power; }
 	void detachFromChild(IOService *c) override { if (!ending && c->ending) marked = true; IOService::detachFromChild(c); }
 	IOReturn getResources() { asked++; if (power != 2) return -1; if (marked && !below) { marked = false; resets++; if (!flr && !dynamic_cast<IOPCIDevice *>(above->above)) return -1; } return 0; }
-	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
+	bool msi = false;	// a message interrupt at 0x60, 64-bit address, no mask: as Intel's sound chips have it
+	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id == kIOPCIMSICapability && msi) { *o = 0x60; return id; } if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
 	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
 	void configWrite32(int o, UInt32 v) { configWrite16(o, v); configWrite16(o + 2, v >> 16); if (o == 0x10 && v && addressed) addressed(); } void (*addressed)();

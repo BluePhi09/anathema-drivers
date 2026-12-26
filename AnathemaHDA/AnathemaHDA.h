@@ -19,6 +19,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
 #include "../shared/pci_back.h"
+#include "../shared/irq_storm.h"
 #include "azalia/azalia.h"
 #include "hdmi.h"
 
@@ -94,6 +95,8 @@ private:
 	bool wakeCodec();
 	bool bringBack(int times);
 	void lookAgain();
+	void rest();
+	void endRest();
 	void quiet();
 	static void againTimer(OSObject *owner, IOTimerEventSource *src);
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
@@ -139,6 +142,11 @@ private:
 	bool over = false;	// stopped for good
 	volatile bool stuck = false;	// an interrupt that stayed up
 	UInt32 stuckPause = 0;
+	struct AnaStorm storm = {};	// interrupts without end
+	bool resting = false;	// its messages are off, the timer looks instead
+	UInt16 msiControl = 0;	// and what they were
+	UInt32 restMs = 0;
+	UInt64 restUntil = 0;
 	UInt32 unanswered = 0;	// verbs in a row
 	UInt32 unsol[16];	// unsolicited responses not looked at yet
 	UInt8 unsolFrom[16] = {};	// and the codecs they came from
