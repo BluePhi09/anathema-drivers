@@ -217,6 +217,7 @@ public:
     static void prepareEvents(void *handle, IOACPIPlatformDevice *nub);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual bool terminate(IOOptionBits) APPLE_KEXT_OVERRIDE { return false; }     // kextunload: every device hangs on this
     virtual bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual const char *deleteList(void) APPLE_KEXT_OVERRIDE;
     virtual const char *excludeList(void) APPLE_KEXT_OVERRIDE;
