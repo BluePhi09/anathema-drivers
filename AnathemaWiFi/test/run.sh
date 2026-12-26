@@ -36,7 +36,8 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_sca
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
-for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
+# (ath9k and rtw88 are Rtw89Backend.cpp under another name)
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
 sh test/host/forward.sh "$t/inc"
