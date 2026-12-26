@@ -417,12 +417,14 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 		fb->vblankAt = mach_absolute_time();
 		fb->irqClient[0].call();
 	}
-	return ev & kIDEvHotplug;
+	return ev & (kIDEvHotplug | kIDEvStorm);
 }
 
 void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 {
-	((AnathemaFB *)owner)->plugTimer->setTimeoutMS(500);
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (intelIrqOff(&fb->hw)) FB_LOG("intel: the display interrupt doesn't stop: off, no vblank or hot plug events any more");
+	fb->plugTimer->setTimeoutMS(500);
 }
 
 void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)

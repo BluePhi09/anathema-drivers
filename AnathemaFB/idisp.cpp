@@ -1001,7 +1001,7 @@ static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
-	if (d->gen != kIDHaswell || d->pipe < 0) return;
+	if (d->gen != kIDHaswell || d->pipe < 0 || d->irqOff) return;
 	hotplug = hotplug && d->ddi >= 1 && d->ddi <= 3;
 	uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0), sde = hotplug ? 1u << (20 + d->ddi) : 0;
 	wr(d, DEIER, 0);
@@ -1048,7 +1048,7 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	post(d, DEIER);
 }
 
-uint32_t idIrq(IDisp *d)
+uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
 	if (!ier) return 0;
@@ -1071,6 +1071,12 @@ uint32_t idIrq(IDisp *d)
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
 	}
 	if (d->gt && !gone) d->gt(d->gtCtx);
+	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
+	if (iir && !gone && ++d->irqCount > 5000) {    // vblanks come 240 times a second at most: rather none than a CPU that does nothing else
+		idIrqDisable(d);
+		d->irqOff = true;
+		return kIDEvStorm;
+	}
 	wr(d, DEIER, ier);
 	post(d, DEIER);
 	if (d->irqHpd) wr(d, SDEIER, d->irqHpd);

@@ -514,6 +514,27 @@ static void testGen9()
 	CHECK(idReadSink(&d) && !memcmp(d.sink.edid, kEdid, 128), "no EDID");
 }
 
+// a cause that doesn't clear: the interrupt comes again at once, for ever
+static void testStorm()
+{
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	idIrqEnable(&d, true, true);
+	for (uint32_t i = 0; i < 200000; i++) {        // 144 a second for a long time is none
+		s.r[0x44008] = 1;
+		CHECK(idIrq(&d, i * 7) == kIDEvVblank, "%u", i);
+	}
+	uint32_t n = 0, ev = 0;
+	for (; n < 100000 && s.r[0x4400C] >> 31; n++) {
+		s.r[0x44008] = 1;
+		ev = idIrq(&d, 2000000 + n / 100);
+	}
+	CHECK(n > 1000 && n < 10000 && (ev & kIDEvStorm) && !s.r[0x4400C] && s.r[0x44004] == ~0u, "%u interrupts", n);
+	idIrqEnable(&d, true, true);
+	CHECK(!s.r[0x4400C], "on again");
+}
+
 int main()
 {
 	FBMode m[FB_MAX_MODES];
@@ -528,6 +549,7 @@ int main()
 	testHalfDead(m, n);
 	testKeepFirmware();
 	testIrq();
+	testStorm();
 	testGen9();
 	puts("idisp: ok");
 	return 0;
