@@ -43,7 +43,8 @@
 static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 27.3 KDK");
 
 static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;   // the display's wait per frame (AnathemaNouveau's)
-static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
+static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20,
+                      kPendingMax = 4096;       // a channel's points that wait for its work, about: 32 bytes of kernel memory each
 
 // What one object costs the kernel besides its pages, RM's own objects for it included: an estimate that errs upwards. It is what
 // keeps small objects from being free of charge.
@@ -1619,8 +1620,8 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     if (!rc && c->gone) rc = kIOReturnNoDevice;
     if (!rc) {
         IOLockLock(c->lock);
-        // room in the ring: one entry per push plus the kernel's completion entry
-        while (!rc && nvc_accel_chan_room(c->nv) < e->push_count + 2) {
+        // room in the ring: one entry per push plus the kernel's completion entry; and not too many points to signal behind it
+        while (!rc && (nvc_accel_chan_room(c->nv) < e->push_count + 2 || gsync_fence_pending(c->fence) + sig.n > kPendingMax)) {
             if (nvc_accel_chan_error(c->nv) || closing || c->gone) { rc = kIOReturnNoDevice; break; }
             IOLockUnlock(c->lock);
             // A millisecond. A program that is killed gets out here. NVK doesn't ask again after EINTR, so a signal alone ends only a

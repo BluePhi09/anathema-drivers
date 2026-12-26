@@ -1253,6 +1253,38 @@ static void killedInExec(int)
     model_hang = 0;
     CHECK(!chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
 }
+// points to signal behind work that doesn't end are kernel memory: a channel has a limit for them
+static std::atomic<bool> enough{false};
+static void *execSignals(void *rc)
+{
+    static agpu_sync s[256];
+    for (int i = 0; i < 256; i++) s[i] = { AGPU_SYNC_TIMELINE, 1, 1 };
+    while (!enough && !(*(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, nullptr, 0, s, 256))) ;
+    return nullptr;
+}
+static void manySignals(int)
+{
+    uint32_t h = 0, rc = 0;
+    pthread_t th;
+    openVm();
+    CHECK(!syncNew(&h) && h == 1 && !chanNew(&raceCh));
+    const long before = allocs;
+    model_hang = 1;
+    CHECK(!pthread_create(&th, nullptr, execSignals, &rc));
+    usleep(1000000);
+    if (allocs - before > 5000) { CHECK(!"a channel's signals fill the kernel's memory"); printf("clientcheck: %ld allocations\n", (long)allocs - before); }
+    CHECK(!chanEnd((uint64_t)raceCh));
+    if (!endsIn(th, 9)) { CHECK(!"EXEC doesn't end with its channel"); fflush(stdout); _exit(1); }
+    CHECK(rc == (uint32_t)kIOReturnNoDevice);
+    model_hang = 0; rc = 0;
+    CHECK(!chanNew(&raceCh));                   // work that does end: nobody is held up for good
+    CHECK(!pthread_create(&th, nullptr, execSignals, &rc));
+    usleep(300000);
+    CHECK(!rc);
+    enough = true;
+    if (!endsIn(th, 9)) { CHECK(!"EXEC doesn't go on"); fflush(stdout); _exit(1); }
+    CHECK(!rc && !chanEnd((uint64_t)raceCh) && !IOServiceClose(C));
+}
 // a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
 static void stuckDevice(int)
 {
@@ -2076,7 +2108,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
-        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 },
+        { "the card falls off the bus", cardIsGone, 0 }, { "RM gives the card up", cardIsGone, 1 }, { "killed in EXEC", killedInExec, 0 }, { "many signals", manySignals, 0 },
 #if LIMITS
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
