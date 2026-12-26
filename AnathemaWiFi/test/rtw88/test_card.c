@@ -500,23 +500,34 @@ static u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
 static u8 beacon[24 + 12 + 36] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
 	[36] = 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
 
+/* the driver's own word that a ring is full (the linker sends the call by here) */
+static bool ring_full;
+void __real_ieee80211_stop_queue(struct ieee80211_hw *hw, int ac);
+void __wrap_ieee80211_stop_queue(struct ieee80211_hw *hw, int ac) { ring_full = true; __real_ieee80211_stop_queue(hw, ac); }
+static u32 numbered(u8 *eth, u32 i)
+{
+	const u32 len = 60 + i % 1455;
+	put_unaligned_le32(i, eth + 40);
+	for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+	return len;
+}
 static void test_transmit(void)
 {
 	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
 	u32 from = nsent, next = 0, unread = 0, busy = 0; u64 last_pn = 0;
 	u32 left = 0, waited = 0;
 	/* to the last frame, and without the look every second, which would hide that the queue had stopped. That it does stop: the card
-	 * is late with its first interrupt, and may have as many frames as its ring holds */
-	bool full = false;
-	rtw_os_lock(); lose = true; S.meter.limit = S.meter.most; rtw_os_unlock();
-	for (u32 i = 0; i < 6000 || from != nsent || (left && waited < 10000); ) {
+	 * reports nothing until the driver says that the ring is full, and may have as many frames as it holds. No room at the station alone
+	 * doesn't mean that: on a busy PC it's there before the driver's thread gets a turn, and so it is here, every time */
+	bool full = false; u32 i = 0;
+	rtw_os_lock(); lose = true; ring_full = false; S.meter.limit = S.meter.most;
+	while (i < 6000 && !tx_eth(eth, numbered(eth, i))) i++;
+	rtw_os_unlock();
+	for (; i < 6000 || from != nsent || (left && waited < 10000); ) {
 		if (i < 6000) {
-			u32 len = 60 + i % 1455;
-			put_unaligned_le32(i, eth + 40);
-			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
-			int r = rtw_sta_tx(eth, len);
-			if (r == -EBUSY && lose) { rtw_os_lock(); full = S.in_flight > 200; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; rtw_os_unlock(); }
-			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
+			int r = rtw_sta_tx(eth, numbered(eth, i));
+			if (r == -EBUSY && lose && ring_full) { rtw_os_lock(); full = S.in_flight > 200; lose = false; for (int q = 0; q < 4; q++) R(0xb4) |= 1u << txr[q].irq; rtw_os_unlock(); }
+			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 200000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d\n", i, nsent, r); return; }
 		}
 		rtw_os_lock();
 		for (; from != nsent; from++) {
@@ -723,7 +734,7 @@ int main(void)
 	unsigned long t; int r;
 	const char *want = getenv("CHIP");
 	host_fw_dir = getenv("RTW88_FW");
-	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 0; }
+	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }
 	for (unsigned i = 0; want && i < ARRAY_SIZE(chips); i++) if (!strcmp(chips[i].name, want)) C = &chips[i];
 	if (rtw_os_firmware(C->fw, &fwfile, &fwlen)) { printf("no %s\n", C->fw); return 1; }
 	if (C->id == 0xb822 || C->id == 0xc821) beacon[0] = 0x80;
