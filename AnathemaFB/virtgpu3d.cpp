@@ -26,6 +26,7 @@
 #include "user_copy.h"
 #include "v3d_checks.h"
 #include "../shared/user_memory.h"
+#include "cached_map.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
@@ -48,6 +49,9 @@ static bool progLog()
 #define PROG_LOG(...) do { if (progLog()) FB_LOG(__VA_ARGS__); } while (0)    // what a program can cause
 
 extern "C" vm_map_t get_task_map(task_t);     // com.apple.kpi.unsupported, like vm_protect and mach_vm_region
+extern "C" unsigned long long ml_phys_read_double_64(addr64_t);
+extern "C" void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);   // com.apple.kpi.unsupported, in no public header
+extern "C" uint64_t physmap_base;             // where the kernel sees all of physical memory (osfmk/x86_64/pmap.c)
 
 using namespace vgpu;
 
@@ -886,6 +890,37 @@ static int refsNow(IOMemoryDescriptor *md)
 	if (!p) return 0;
 	p->release();
 	return refs - 1;                   // without the probe
+}
+
+// Host memory the device calls cached, mapped cached for the calling task: why and how is in cached_map.h.
+struct Machine {
+	uint64_t cr3() { uint64_t v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
+	uint64_t cr4() { uint64_t v; __asm__ volatile("mov %%cr4, %0" : "=r"(v)); return v; }
+	uint64_t pat() { uint32_t a, d; __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(0x277)); return (uint64_t)d << 32 | a; }
+	uint64_t read(uint64_t at) { return ml_phys_read_double_64(at); }
+	bool cas(uint64_t at, uint64_t was, uint64_t now)
+	{
+		return __atomic_compare_exchange_n((volatile uint64_t *)(physmap_base + at), &was, now, false, __ATOMIC_SEQ_CST,
+		                                   __ATOMIC_SEQ_CST);
+	}
+	void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
+	// Every processor comes to the action with interrupts off and leaves when all have been through it; the calling
+	// thread's does the work. Interrupts must be on and no spin lock held (mapRes holds an IOLock).
+	template <class F> void alone(const F &f)
+	{
+		struct Call { const F &f; thread_t who; } c = {f, current_thread()};
+		mp_rendezvous_no_intrs([](void *p) { Call *c = (Call *)p; if (current_thread() == c->who) c->f(); }, &c);
+	}
+	bool touch(uint64_t va) { uint8_t c; return !copyin(va, &c, 1); }
+	void pause() { IODelay(2); }
+};
+
+static cachedmap::Result mapCached(task_t task, uint64_t va, uint64_t pa, uint32_t pages)
+{
+	// (the walk starts at the running task's table)
+	if (current_task() != task) return {0, "asked for by another task", 0};
+	Machine m;
+	return cachedmap::make(m, va, pa, pages);
 }
 
 // The client's mapping m of md is about to be released: true when nothing of it can outlive the release (see above).
@@ -2105,6 +2140,16 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 		IOOptionBits opt = kIOMapAnywhere | (cache == MAP_CACHE_WC ? kIOMapWriteCombineCache :
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
+		if (e->map && cache == MAP_CACHE_CACHED) {
+			uint32_t all = (uint32_t)(e->span >> PAGE_SHIFT);
+			cachedmap::Result c = mapCached(task, e->map->getAddress(), g->shmPhys + e->shmOff, all);
+			static uint32_t told;
+			if (told < 8 && (c.why || !told)) {
+				told++;
+				FB_LOG("virtgpu: resource %u: %u of %u pages of cached host memory mapped cached%s%s (entry 0x%llx)", e->res->id,
+				       c.pages, all, c.why ? ", the rest stays slow: " : "", c.why ?: "", (unsigned long long)c.entry);
+			}
+		}
 		// What the mapping should add is one reference. Counted from the base, not just measured now: a blob mapped
 		// again after a mapping of it was kept (unmap, map) would otherwise count the kept reference as its own, and
 		// its range could come back while that is still mapped; and another thread's short-lived reference (msync
