@@ -1,6 +1,6 @@
 /* macOS moves the pointer only for a place that is new to it. A finger that comes down exactly where the last one was, with
- * a mouse moved in between, would click where the mouse is (macOS 27.3, QEMU panel: 3 of 3 taps). Such a press is handed on
- * one step of the panel's own axes beside it, everything else as the panel said it.
+ * a mouse moved in between, clicks at the finger, but the pointer stays where the mouse is (macOS 27.3, QEMU panel: 3 of 3
+ * taps). Such a press is handed on one step of the panel's own axes beside it, everything else as the panel said it.
  * No kernel dependencies, no lock: one caller at a time. Tests: test_driver.cpp. */
 #pragma once
 #define TOUCH_AGAIN 1

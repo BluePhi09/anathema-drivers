@@ -234,8 +234,8 @@ static void mouse(bool button) { static uint8_t x; pad.waiting.push_back({2, (ui
 
 // ---------------------------------------------------------------- the scenes
 /* A touch screen, two fingers a report: id, then for each tip, contact, x and y, then how many. And macOS behind it: it moves
- * the pointer when the place of a finger is another than the last one it heard, whatever a mouse did since, and a press
- * clicks where the pointer is (seen in macOS 27.3 with the QEMU panel) */
+ * the pointer when the place of a finger is another than the last one it heard, whatever a mouse did since (seen in macOS
+ * 27.3 with the QEMU panel; the click itself goes to the finger either way) */
 enum { kPanelX = 4095, kPanelY = 2559 };
 static const std::vector<uint8_t> kPanel = {0x05,0x0d,0x09,0x04,0xa1,1,0x85,1,
     0x05,0x0d,0x09,0x22,0xa1,2,0x15,0,0x25,1,0x75,1,0x95,1,0x09,0x42,0x81,2,0x95,7,0x81,3,0x75,8,0x95,1,0x25,127,0x09,0x51,0x81,2,
@@ -247,7 +247,7 @@ struct Desk {
     AnathemaI2CHID *d; size_t read = 0;
     int px = 0, py = 0; bool down = false;          // the pointer
     int lx[2] = {}, ly[2] = {}; bool lt[2] = {};    // what it heard last of each finger
-    int presses = 0, cx = 0, cy = 0;                // where the last press was
+    int presses = 0, cx = 0, cy = 0;                // where the pointer was at the last press
     bool outside = false; unsigned changed = 0;     // reports that are not what the panel said
     std::vector<uint8_t> said;
     void mouse(int x, int y) { px = x; py = y; }
@@ -272,7 +272,7 @@ struct Desk {
     }
     void tap(int x, int y, int which = 0) { for (int i = 0; i < 5; i++) touch(which, true, x, y); touch(which, false, x, y); }
     bool at(int x, int y) const { return abs(px - x) <= 1 && abs(py - y) <= 1; }
-    bool clicked(int x, int y) const { return abs(cx - x) <= 1 && abs(cy - y) <= 1; }
+    bool pointed(int x, int y) const { return abs(cx - x) <= 1 && abs(cy - y) <= 1; }
 };
 
 static int failed;
@@ -655,30 +655,30 @@ int main(int argc, char **) {
     {
         Machine m(&kPanel); m.wire();
         Desk k{m.d};
-        k.tap(1000, 700); check(k.clicked(1000, 700) && !k.changed, "the first tap, passed on as the panel said it");
+        k.tap(1000, 700); check(k.pointed(1000, 700) && !k.changed, "the first tap, passed on as the panel said it");
         int right = 0;
-        for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(1000, 700); right += k.clicked(1000, 700); }
-        printf("    %d of 3 taps at the finger\n", right);
-        check(right == 3 && k.presses == 4, "three more there click there");
+        for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(1000, 700); right += k.pointed(1000, 700); }
+        printf("    %d of 3 taps with the pointer at the finger\n", right);
+        check(right == 3 && k.presses == 4, "three more there take the pointer there");
         right = 0;
         for (int c = 0; c < 4; c++) {
             const int x = c & 1 ? kPanelX : 0, y = c & 2 ? kPanelY : 0;
-            for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(x, y); right += k.clicked(x, y); }
+            for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(x, y); right += k.pointed(x, y); }
         }
         check(right == 12 && !k.outside, "in the four corners too, and never outside the glass");
-        k.tap(500, 500, 1); k.mouse(3000, 2000); k.tap(500, 500, 1); check(k.clicked(500, 500), "as the panel's second finger");
+        k.tap(500, 500, 1); k.mouse(3000, 2000); k.tap(500, 500, 1); check(k.pointed(500, 500), "as the panel's second finger");
         k.tap(1000, 700); k.mouse(3000, 2000);
         for (int i = 0; i <= 100; i++) k.touch(0, true, 1000 + i * 5, 700 + i * 3);
-        check(k.clicked(1000, 700) && k.at(1500, 1000) && k.down, "a drag that starts there takes hold there");
+        check(k.pointed(1000, 700) && k.at(1500, 1000) && k.down, "a drag that starts there has the pointer from the start");
         k.touch(0, false, 1500, 1000); check(!k.down && k.at(1500, 1000), "and ends at the finger");
         k.mouse(3000, 2000); bool still = true;
         for (int i = 0; i < 150; i++) { k.touch(0, true, 1500, 1000); still &= k.at(1500, 1000) && k.down; }
-        k.touch(0, false, 1500, 1000); check(still && k.clicked(1500, 1000) && !k.down, "a long press there stays there");
+        k.touch(0, false, 1500, 1000); check(still && k.pointed(1500, 1000) && !k.down, "a long press there stays there");
         k.tap(800, 900); m.d->setPowerState(0, nullptr); m.d->setPowerState(1, nullptr); m.tick();
-        k.mouse(3000, 2000); k.tap(800, 900); check(k.clicked(800, 900), "after sleep too");
+        k.mouse(3000, 2000); k.tap(800, 900); check(k.pointed(800, 900), "after sleep too");
         k.changed = 0; right = 0; const int had = k.presses;
         for (int i = 0; i < 5; i++) { k.mouse(3000, 2000); k.tap(1000 + i, 700); }
-        for (int i = 0; i < 3; i++) { k.touch(0, false, 0, 0, true); k.mouse(3000, 2000); k.tap(1000, 700); right += k.clicked(1000, 700); }
+        for (int i = 0; i < 3; i++) { k.touch(0, false, 0, 0, true); k.mouse(3000, 2000); k.tap(1000, 700); right += k.pointed(1000, 700); }
         check(!k.changed && right == 3 && k.presses == had + 8, "a touch elsewhere, or after an empty report, is passed on as it is");
     }
 #ifdef TOUCH_AGAIN
