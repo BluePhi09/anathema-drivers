@@ -16,6 +16,7 @@ done
 for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o "$O/$f.o"; OBJ="$OBJ $O/$f.o"; done
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
 sh test/host/forward.sh "$O/inc"
+bash ../AnxWiFi80211/test/test_iface_stop.sh "$O"
 nice -n 39 clang -g -O1 -w -fsanitize=address,undefined -c src/iwl/bss_params.c -o "$O/bss_params.o"
 export ASAN_OPTIONS=detect_leaks=0
 # the list of cards, against Realtek's tables and the Info.plists
@@ -38,6 +39,11 @@ for card in 8852C 8852A; do
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${SENDING_FLAGS:-} $D -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sending.cpp -o "$O/test_sending.o"
 	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sending_card,bss_params,test_sending}.o -lpthread -o "$O/test_sending"
 	env ${fw:+RTW89_FW="$fw"} "$O/test_sending"
+	# and the machine going to sleep, or the driver being unloaded, while the card starts
+	nice -n 39 clang $F $D -c test/rtw89/sleeping_card.c -o "$O/sleeping_card.o"
+	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $D -I"$O" -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sleep_start.cpp -o "$O/test_sleep_start.o"
+	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sleeping_card,bss_params,test_sleep_start}.o -lpthread -o "$O/test_sleep_start"
+	env ${fw:+RTW89_FW="$fw"} "$O/test_sleep_start"
 	# RTW89_TRACE_TO=file: the commands of one session of the RTL8852CE, to compare with a trace of Linux
 	[ -z "${RTW89_TRACE_TO:-}" ] || [ $card != 8852C ] || RTW89_FW=$fw RTW89_TRACE=$RTW89_TRACE_TO "$O/test_pci"
 	[ -z "$fw" ] || CARD=$card OBJ=$OBJ O=$O RTW89_FW=$fw bash test/rtw89/mutants_lost.sh

@@ -45,6 +45,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/start_gate.h"
 
 extern "C" void qwx_os_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(fmt, ...) qwx_os_printf("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
@@ -151,6 +152,8 @@ public:
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 
 	int powerOn() override;
+	int start();
+	void stopCard();
 	void powerOff() override;
 	bool isPoweredOn() const override { return up; }
 	void getCapabilities(WiFiCapabilities *caps) const override;
@@ -183,6 +186,7 @@ public:
 	volatile bool up = false;
 	volatile bool asleep = false;
 	bool slept = false;                                     /* went to sleep with the card in use */
+	StartGate gate;                                         /* powerOn() or powerOff() runs */
 	IONotifier *sleepWake = nullptr;
 
 	/* under cardLock */
@@ -754,7 +758,7 @@ void qwx_glue_scan_done(void *os, int failed)
 }
 void qwx_glue_reg_changed(void *os) { report((QwxBackend *)os, EV_REG); }
 void qwx_glue_beacon_miss(void *os) { report((QwxBackend *)os, EV_BEACON_MISS); }
-void qwx_glue_bus_master(void *os) { anaPCIMaster(((QwxBackend *)os)->pci, true); }
+void qwx_glue_bus_master(void *os) { QwxBackend *b = (QwxBackend *)os; anaPCIMaster(b->pci, !b->gate.late()); }
 
 void qwx_glue_fw_crash(void *os) { report((QwxBackend *)os, EV_FW_ERROR); }
 
@@ -860,10 +864,16 @@ IOReturn QwxBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, v
 	case kIOMessageSystemWillSleep:
 	case kIOMessageSystemWillPowerOff:
 	case kIOMessageSystemWillRestart:
-		b->slept = b->up;
 		b->asleep = true;
 		__sync_synchronize();
-		b->powerOff();
+		if (b->gate.wait()) {                    /* a start or stop that runs ends first */
+			b->slept |= b->up;
+			b->stopCard();
+		} else {
+			LOG("the card is still being started or stopped as the machine goes down");
+			b->slept = true;
+			anaPCIQuiet(b->pci);
+		}
 		break;
 	case kIOMessageSystemHasPoweredOn:
 		b->asleep = false;
@@ -883,13 +893,16 @@ QwxBackend::~QwxBackend()
 {
 	if (sleepWake)
 		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
 		for (int i = 0; i < 3000 && ctlThread; i++)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -1424,14 +1437,15 @@ int QwxBackend::sendEapol(const uint8_t *eapol, size_t len)
 
 int QwxBackend::powerOn()
 {
+	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+}
+
+int QwxBackend::start()
+{
 	if (up)
 		return kWiFiOK;
 	if (!card)
 		return kWiFiErrIO;
-	if (asleep) {                                   /* (the front end tries again after an error: not now) */
-		slept = true;
-		return kWiFiErrIO;
-	}
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
@@ -1463,6 +1477,11 @@ int QwxBackend::powerOn()
 }
 
 void QwxBackend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [] {});
+}
+
+void QwxBackend::stopCard()
 {
 	if (!up)
 		return;
