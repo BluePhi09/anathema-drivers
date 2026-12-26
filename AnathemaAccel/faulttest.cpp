@@ -4,7 +4,10 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
 #include "dpframe.h"
 
 static std::string file(const char *path)
@@ -31,9 +34,80 @@ static void failedInit()
 	assert(!anaFamilyBool(0xffffff8012345600));     // false, with an address left over in the register
 }
 
+// The family and the poll at the same time on one pipe; the family lets go of a frame's surface when it likes.
+struct Surface {
+	std::atomic<int> refs{1};
+	int pixels = 7;
+	void retain() { refs++; }
+	void release() { if (!--refs) delete this; }
+};
+struct Env {
+	std::mutex &m;
+	std::atomic<int> &showing;
+	bool may;
+	int shown = 0;
+	void lock() { m.lock(); }
+	bool tryLock() { return m.try_lock(); }
+	void unlock() { m.unlock(); }
+	bool ready(Surface *s) { return may && s->pixels == 7; }        // (reads it: the sanitizer sees a freed one)
+	void show(Surface *s)
+	{
+		assert(!showing++);     // two at a time would release the mapping the other one copies into
+		assert(s->pixels == 7);
+		std::this_thread::yield();
+		shown++;
+		showing--;
+	}
+};
+static void heldFrames()
+{
+	std::mutex m;
+	std::atomic<int> showing{0};
+	AnaHeld<Surface> h{};
+	Env no{m, showing, false}, yes{m, showing, true};
+	// held, and the family drops its transaction (mode change) before the poll comes
+	Surface *s = new Surface;
+	anaFrameComes(h, no, s, true);
+	s->release();
+	assert(!anaFrameTry(h, no) && !no.shown);
+	assert(anaFrameTry(h, yes) && yes.shown == 1);
+	assert(anaFrameTry(h, yes) && yes.shown == 1);  // once
+	// held, and the framebuffer goes: never shown
+	s = new Surface;
+	anaFrameComes(h, no, s, true);
+	s->release();
+	anaFrameDrop(h, no);
+	assert(anaFrameTry(h, yes) && yes.shown == 1);
+	// while one thread shows, the other must hear neither "shown" nor get at the frame
+	s = new Surface;
+	anaFrameComes(h, no, s, true);
+	m.lock();
+	assert(!anaFrameTry(h, yes));
+	m.unlock();
+	anaFrameDrop(h, no);
+	s->release();
+	std::atomic<bool> end{false};
+	std::thread poll([&] {
+		Env e{m, showing, true};
+		while (!end) anaFrameTry(h, e);
+	});
+	Env e{m, showing, true};
+	for (int i = 0; i < 20000; i++) {
+		Surface *f = new Surface;
+		anaFrameComes(h, e, f, i % 4 != 0);
+		if (i % 3) anaFrameTry(h, e);
+		f->release();
+		if (i % 16 == 0) anaFrameDrop(h, e);
+	}
+	end = true;
+	poll.join();
+	anaFrameDrop(h, e);
+}
+
 int main()
 {
 	unloadRefused();
 	failedInit();
+	heldFrames();
 	puts("AnathemaAccel faults: ok");
 }
