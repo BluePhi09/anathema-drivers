@@ -189,5 +189,10 @@
 #define wiphy_lock a10_wiphy_lock
 #define wiphy_rfkill_set_hw_state a10_wiphy_rfkill_set_hw_state
 #define wiphy_unlock a10_wiphy_unlock
+/* (these four are rtw88's own additions too) */
+#define ieee80211_stop_queue a10_ieee80211_stop_queue
+#define ieee80211_wake_queue a10_ieee80211_wake_queue
+#define mutex_lock a10_mutex_lock
+#define mutex_unlock a10_mutex_unlock
 #endif
 #endif

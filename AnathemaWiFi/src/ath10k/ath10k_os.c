@@ -285,3 +285,21 @@ void ath10k_print_driver_info(struct ath10k *ar)
 	ath10k_debug_print_board_info(ar);
 	ath10k_debug_print_boot_info(ar);
 }
+
+/* ---- firmware ----
+ * "ath10k/QCA6174/hw3.0/board-2.bin" lies on the disk, and in the list of files with their hashes, as "qca6174-hw3.0-board-2.bin" */
+#undef request_firmware
+int request_firmware(const struct firmware **fw, const char *name, struct device *d);
+int ath10k_request_firmware(const struct firmware **fw, const char *name, struct device *d)
+{
+	char flat[64];
+	size_t i;
+	if (!memcmp(name, "ath10k/", 7))	/* (the shortest of them are longer) */
+		name += 7;
+	for (i = 0; name[i] && i < sizeof flat - 1; i++)
+		flat[i] = name[i] == '/' ? '-' : name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i];
+	if (name[i])
+		return -ENOENT;
+	flat[i] = 0;
+	return a10_request_firmware(fw, flat, d);
+}
