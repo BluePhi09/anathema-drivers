@@ -131,6 +131,13 @@ int SDHCHost::softReset(uint8_t mask)
 	return SD_ETIMEDOUT;
 }
 
+/* One after the other: some controllers do nothing at all when both are asked for in one write. */
+void SDHCHost::freeLines()
+{
+	softReset(SDHC_RESET_CMD);
+	softReset(SDHC_RESET_DAT);
+}
+
 int SDHCHost::start()
 {
 	sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, 0);
@@ -149,7 +156,7 @@ int SDHCHost::start()
 void SDHCHost::quiet()
 {
 	sdWrite(fOS, SDHC_NINTR_SIGNAL_EN, 4, 0);
-	softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);
+	freeLines();
 	power(false);
 	sdWrite(fOS, SDHC_CLOCK_CTL, 2, 0);
 	softReset(SDHC_RESET_ALL);
@@ -298,7 +305,7 @@ int SDHCHost::command(struct sd_cmd *c)
 	c->stopResp = 0;
 	c->resp[0] = c->resp[1] = c->resp[2] = c->resp[3] = 0;
 	if (bytes > SDCARD_CHUNK || (c->blklen & 3) || c->blocks > SDHC_BLOCK_COUNT_MAX) return SD_EINVAL;
-	if (sdHurry(fOS)) return SD_ETIMEDOUT;
+	if (sdHurry(fOS) || !fEnabled) return SD_ETIMEDOUT;
 
 	if (c->blocks > 1) mode |= SDHC_MULTI_BLOCK_MODE | SDHC_BLOCK_COUNT_ENABLE | SDHC_AUTO_CMD12_ENABLE;
 	if (c->flags & SD_CMD_READ) mode |= SDHC_READ_MODE;
@@ -311,7 +318,12 @@ int SDHCHost::command(struct sd_cmd *c)
 
 	/* CMD12 is the one command that may go out while data lines are busy. */
 	int e = waitState(SDHC_CMD_INHIBIT_CMD | (c->op == 12 ? 0 : SDHC_CMD_INHIBIT_DAT), 1000);
-	if (e) goto out;
+	if (e) {
+		/* A second is enough for any card. Still not free after this: only a whole start helps, and started() says so from now on. */
+		freeLines();
+		if (e == SD_ETIMEDOUT && !sdHurry(fOS) && (sdRead(fOS, SDHC_PRESENT_STATE, 4) & (SDHC_CMD_INHIBIT_CMD | SDHC_CMD_INHIBIT_DAT))) fEnabled = 0;
+		return e;
+	}
 	intr();
 	if (fChanged) { e = SD_ENXIO; goto out; }
 	fStatus = fError = 0;
@@ -349,7 +361,7 @@ int SDHCHost::command(struct sd_cmd *c)
 		if (!e && c->blocks > 1) c->stopResp = sdRead(fOS, SDHC_RESPONSE + 12, 4);      /* where the controller puts CMD12's answer */
 	}
 out:
-	if (e) softReset(SDHC_RESET_CMD | SDHC_RESET_DAT);
+	if (e) freeLines();
 	return e;
 }
 

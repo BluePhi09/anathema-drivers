@@ -58,6 +58,7 @@ public:
 
 private:
 	int  softReset(uint8_t mask);
+	void freeLines();
 	int  waitState(uint32_t mask, uint32_t ms);
 	int  waitIntr(uint32_t want, uint32_t ms);
 	int  pio(struct sd_cmd *c);

@@ -134,7 +134,7 @@ private:
     void goOnline();
     void goOffline(const char *why);
     void afterSleep();
-    void serve(SDRequest *r);
+    bool serve(SDRequest *r);
     void configBack();
 
     sd_os os;
@@ -328,7 +328,8 @@ void AnathemaSDSlot::loop() {
         bool eject = !r && ejectWanted;
         if (eject) ejectWanted = false;
         IOLockUnlock(os.lock);
-        if (r) serve(r);
+        // As long as macOS has more requests nobody would look, and each would wait for a controller that isn't there any more.
+        if (r) { if (!serve(r)) look(); }
         else if (eject) {
             online = false; ejected = true;
             card.forget();
@@ -454,7 +455,8 @@ void AnathemaSDSlot::afterSleep() {
     goOffline("not the same card after sleep");
 }
 
-void AnathemaSDSlot::serve(SDRequest *r) {
+// False when the reason may be the slot or the controller.
+bool AnathemaSDSlot::serve(SDRequest *r) {
     uint64_t done = 0, bytes = r->count * SDCARD_BLOCK;
     bool write = r->buffer->getDirection() == kIODirectionOut;
     IOReturn ret = online ? r->buffer->prepare() : kIOReturnNoMedia;
@@ -479,6 +481,7 @@ void AnathemaSDSlot::serve(SDRequest *r) {
     }
     IOStorage::complete(&r->completion, ret, done);
     IOFree(r, sizeof(*r));
+    return ret != kIOReturnIOError && (ret != kIOReturnNoMedia || !online);
 }
 
 IOReturn AnathemaSDSlot::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *, IOStorageCompletion *completion) {
