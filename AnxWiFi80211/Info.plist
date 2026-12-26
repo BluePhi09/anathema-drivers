@@ -54,7 +54,7 @@
 			<key>IOClass</key>
 			<string>AnxWiFiBus</string>
 			<key>IOPCIMatch</key>
-			<string>0xc85210ec</string>
+			<string>0xc85210ec 0xb82110ec 0xc82110ec 0xb82210ec 0xc82210ec 0xc82f10ec 0xd72310ec</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>

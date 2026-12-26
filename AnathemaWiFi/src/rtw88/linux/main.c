@@ -20,6 +20,7 @@
 #include "sar.h"
 #include "sdio.h"
 #include "led.h"
+#include "../rtw88_card.h"	/* ANX */
 
 bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
@@ -1340,7 +1341,7 @@ int rtw_wait_firmware_completion(struct rtw_dev *rtwdev)
 	if (!fw->firmware)
 		ret = -EINVAL;
 
-	if (chip->wow_fw_name) {
+	if (0) {	/* ANX: that one is never loaded (rtw_core_init) */
 		fw = &rtwdev->wow_fw;
 		wait_for_completion(&fw->completion);
 		if (!fw->firmware)
@@ -1438,6 +1439,7 @@ err_off:
 	rtw_mac_power_off(rtwdev);
 
 err:
+	rtw88_bus(rtwdev, false);	/* ANX */
 	return ret;
 }
 EXPORT_SYMBOL(rtw_power_on);
@@ -1954,6 +1956,7 @@ err_off:
 	rtw_mac_power_off(rtwdev);
 
 err:
+	rtw88_bus(rtwdev, false);	/* ANX */
 	return ret;
 }
 
@@ -2199,7 +2202,7 @@ int rtw_core_init(struct rtw_dev *rtwdev)
 		goto out;
 	}
 
-	if (chip->wow_fw_name) {
+	if (0) {	/* ANX: macOS never asks this card to wake it, so its other firmware isn't needed */
 		ret = rtw_load_firmware(rtwdev, RTW_WOWLAN_FW);
 		if (ret) {
 			rtw_warn(rtwdev, "no wow firmware loaded\n");

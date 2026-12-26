@@ -12,7 +12,7 @@ SRC=src
 B=build; rm -rf "$B"; mkdir -p "$B"
 # WIFI_FW=files: no firmware in the kext, and all four makers' drivers: the files are read from the installed system
 FWS=()
-if [ "${WIFI_FW:-}" = files ]; then QWX_FW_DIR=none; MT76_FW_DIR=none; RTW89_FW_DIR=none
+if [ "${WIFI_FW:-}" = files ]; then QWX_FW_DIR=none; MT76_FW_DIR=none; RTW89_FW_DIR=none; RTW88_FW_DIR=none
 elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
 else for n in $(python3 -I $SRC/iwl/fw_blob.py --names); do
 	for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
@@ -43,6 +43,8 @@ HAVE=
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
 # RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's file: Realtek RTL8852CE
 [ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
+# RTW88_FW_DIR=dir with linux-firmware's rtw88/*_fw.bin, unpacked: RTL8821CE, 8822BE, 8822CE, 8723DE
+[ -z "${RTW88_FW_DIR:-}" ] || { . $SRC/rtw88/build.inc; HAVE="$HAVE -DANX_HAVE_RTW88"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl
