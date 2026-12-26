@@ -44,7 +44,12 @@
  * - It stays: clients hold pins, and IOKit has no way to take an interrupt
  *   controller back. An unload is refused.
  * - A register that reads as all ones is a chip that does not answer: no
- *   client is called for it, and it is not written back after a sleep.
+ *   client is called for it.
+ * - OpenBSD changes a register by reading it and writing it back. One wrong
+ *   read would then stay in the pin for good, so here a pin's settings are
+ *   read once, until they hold still (amdgpio_settled), and kept; every write
+ *   is made from what was kept. The same for the master register. As long as
+ *   they are not known the pin stays off, and each enable looks again.
  * - Read and write of pins (acpi_gpio read_pin, write_pin) are not ported:
  *   nothing here uses them yet.
  */
@@ -80,7 +85,12 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	uint32_t sc_pin_count[kMaxPins];
 	uint32_t sc_flags[kMaxPins];	/* GpioInt flags of each pin's handler */
 	bool sc_missed[kMaxPins];	/* an edge came while disabled */
-	uint32_t sc_pin_cfg[kMaxPins];	/* saved over a sleep */
+	bool sc_known[kMaxPins];	/* sc_pin_cfg is */
+	/* what the pin is set to, without AMDGPIO_CONF_STATUS (sc_lock) */
+	uint32_t sc_pin_cfg[kMaxPins];
+	uint32_t sc_eoi;		/* see amdgpio_eoi */
+	int sc_strange;			/* pins without a client it may still
+					 * look at in this interrupt */
 	struct amdgpio_regs sc_regs;
 
 	uint32_t
@@ -105,24 +115,28 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	}
 
 	/*
-	 * A one written to the status bit clears it. An edge pin's is only
-	 * for pin_wanted to clear, before the client is called: an edge that
-	 * comes later has to stay. A level pin says it again by itself.
+	 * Write a pin's settings, with sc_lock held. A one written to the
+	 * status bit clears it. An edge pin's is only for pin_wanted to clear,
+	 * before the client is called: an edge that comes later has to stay.
+	 * A level pin says it again by itself.
 	 */
-	uint32_t
-	keep_edge(int pin, uint32_t reg)
+	void
+	write_pin(int pin, uint32_t status = 0)
 	{
-		return (sc_flags[pin] & LR_GPIO_MODE) ?
-		    reg & ~AMDGPIO_CONF_INT_STS : reg;
+		if (!sc_known[pin])
+			return;
+		if (!(sc_flags[pin] & LR_GPIO_MODE))
+			status |= AMDGPIO_CONF_INT_STS;
+		write4(pin * 4, sc_pin_cfg[pin] | status);
 	}
 
-	/* reg = (reg & ~clear) | set, safe against the interrupt routine */
+	/* change a pin's settings, safe against the interrupt routine */
 	void
 	update4(int pin, uint32_t clear, uint32_t set)
 	{
 		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
-		write4(pin * 4,
-		    (keep_edge(pin, read4(pin * 4)) & ~clear) | set);
+		sc_pin_cfg[pin] = (sc_pin_cfg[pin] & ~clear) | set;
+		write_pin(pin);
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
 
@@ -145,6 +159,7 @@ class AnathemaAMDGPIO : public IOInterruptController {
 	}
 
 	bool pin_wanted(int pin);
+	bool learn(int pin);
 	void pin_call(int pin);
 	int amdgpio_pin_intr(int pin);
 	void amdgpio_missed();
@@ -154,7 +169,6 @@ class AnathemaAMDGPIO : public IOInterruptController {
 		return ((AnathemaAMDGPIO *)arg)->amdgpio_pin_intr(pin);
 	}
 
-	void amdgpio_save();
 	void amdgpio_restore();
 	void report();
 
@@ -301,7 +315,6 @@ IOReturn
 AnathemaAMDGPIO::setPowerState(unsigned long state, IOService *)
 {
 	if (!state && !sc_asleep) {
-		amdgpio_save();
 		sc_asleep = true;
 	} else if (state && sc_asleep) {
 		amdgpio_restore();
@@ -310,16 +323,10 @@ AnathemaAMDGPIO::setPowerState(unsigned long state, IOService *)
 	return IOPMAckImplied;
 }
 
-void
-AnathemaAMDGPIO::amdgpio_save()
-{
-	int pin;
-
-	for (pin = 0; pin < sc_npins; pin++)
-		if (pin != AMDGPIO_NO_PIN)
-			sc_pin_cfg[pin] = read4(pin * 4);
-}
-
+/*
+ * Nothing is saved before the sleep: what a pin is set to is known, the mask
+ * of a client that enables it meanwhile or is awake before us included.
+ */
 void
 AnathemaAMDGPIO::amdgpio_restore()
 {
@@ -328,19 +335,11 @@ AnathemaAMDGPIO::amdgpio_restore()
 	for (pin = 0; pin < sc_npins; pin++) {
 		if (pin == AMDGPIO_NO_PIN || !vectors[pin].interruptRegistered)
 			continue;
-		if (sc_pin_cfg[pin] == 0xffffffff)
-			continue;	/* it did not answer at the save */
-		/*
-		 * the client may have enabled its pin since the save, or be
-		 * awake before us: the mask is what the notes say now
-		 */
 		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
-		uint32_t reg = sc_pin_cfg[pin] & ~AMDGPIO_CONF_INT_MASK;
-		if (!vectors[pin].interruptDisabledHard)
-			reg |= AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN;
-		write4(pin * 4, reg);
+		write_pin(pin);
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
+	amdgpio_eoi(&sc_regs, sc_eoi);	/* one may have been due before */
 }
 
 IOReturn
@@ -376,6 +375,9 @@ AnathemaAMDGPIO::registerInterrupt(IOService *nub, int source, void *target,
 	    (flags & LR_GPIO_POLARITY) == LR_GPIO_ACTLO ? "active low" :
 	    (flags & LR_GPIO_POLARITY) == LR_GPIO_ACTBOTH ? "both" :
 	    "active high", nub->getName(), r);
+	if (r == kIOReturnSuccess && !sc_known[pin])
+		IOLog("AnathemaAMDGPIO: pin %d does not say how it is set up, "
+		    "off until it does\n", pin);
 	return r;
 }
 
@@ -401,14 +403,47 @@ AnathemaAMDGPIO::getVectorType(IOInterruptVectorNumber pin,
 	    kIOInterruptTypeLevel;
 }
 
+/*
+ * Are the settings of the pin and of the master register known? If not, read
+ * them, at most AMDGPIO_READS times each and without the lock. A pin that
+ * becomes known is turned off, for enableInterrupt to open it.
+ */
+bool
+AnathemaAMDGPIO::learn(int pin)
+{
+	uint32_t master, cfg;
+
+	if (sc_known[pin])
+		return true;
+	if (!sc_eoi) {
+		if (!amdgpio_settled(&sc_regs, AMDGPIO_IRQ_MASTER,
+		    AMDGPIO_IRQ_MASTER_EOI, &master))
+			return false;
+		sc_eoi = master | AMDGPIO_IRQ_MASTER_EOI;
+	}
+	if (!amdgpio_settled(&sc_regs, pin * 4, AMDGPIO_CONF_STATUS, &cfg))
+		return false;
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
+	if (!sc_known[pin]) {
+		sc_pin_cfg[pin] = amdgpio_intr_conf(cfg, sc_flags[pin]);
+		sc_known[pin] = true;
+		/* what it latched so far was for nobody */
+		write_pin(pin, AMDGPIO_CONF_INT_STS);
+	}
+	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	return true;
+}
+
 /* amdgpio_intr_establish, without enabling the interrupt */
 void
 AnathemaAMDGPIO::initVector(IOInterruptVectorNumber pin, IOInterruptVector *)
 {
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
 	sc_missed[pin] = false;		/* the last client's */
-	write4(pin * 4, amdgpio_intr_conf(read4(pin * 4), sc_flags[pin]));
+	sc_pin_cfg[pin] = amdgpio_intr_conf(sc_pin_cfg[pin], sc_flags[pin]);
+	write_pin(pin, AMDGPIO_CONF_INT_STS);
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
+	learn(pin);
 }
 
 /* amdgpio_intr_enable */
@@ -444,6 +479,11 @@ struct AnInterruptSources : IOService {
  * CPU sees the mark: it then masks the pin, and nobody unmasks it any more.
  * An edge that came meanwhile has been taken from the pin and is not repeated:
  * the interrupt routine is sent for once more, and finds it in the notes.
+ *
+ * The end of interrupt is written here too. It is the interrupt routine's, but
+ * if that one got lost the routine never runs again, for no pin, and a client
+ * that enables its pin once more is the only one left to say it. The pin is
+ * written whatever the notes say, for a write can get lost as well.
  */
 IOReturn
 AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
@@ -451,13 +491,16 @@ AnathemaAMDGPIO::enableInterrupt(IOService *nub, int source)
 	IOInterruptVectorNumber pin = AnInterruptSources::vector(nub, source);
 	IOInterruptVector *vector = &vectors[pin];
 
+	bool known = learn(pin);
 	IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
 	if (vector->interruptDisabledSoft) {
 		vector->interruptDisabledSoft = 0;
-		if (vector->interruptDisabledHard) {
+		if (known) {
 			vector->interruptDisabledHard = 0;
-			write4(pin * 4, keep_edge(pin, read4(pin * 4)) |
-			    AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN);
+			sc_pin_cfg[pin] |=
+			    AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN;
+			write_pin(pin);
+			amdgpio_eoi(&sc_regs, sc_eoi);
 		}
 	}
 	bool again = sc_missed[pin];
@@ -492,19 +535,22 @@ AnathemaAMDGPIO::pin_wanted(int pin)
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 		return false;
 	}
-	bool open = reg & AMDGPIO_CONF_INT_MASK;
+	bool open = sc_pin_cfg[pin] & AMDGPIO_CONF_INT_MASK;
 	bool wanted = open && !vector->interruptDisabledSoft;
 
 	if (wanted) {
 		sc_missed[pin] = false;
 		if (sc_flags[pin] & LR_GPIO_MODE)
-			write4(pin * 4, reg);		/* see keep_edge */
+			write_pin(pin, (reg & AMDGPIO_CONF_WAKE_STS) |
+			    AMDGPIO_CONF_INT_STS);
 	}
 	if (open && !wanted) {
 		vector->interruptDisabledHard = 1;
 		if (sc_flags[pin] & LR_GPIO_MODE)
 			sc_missed[pin] = true;
-		write4(pin * 4, reg & ~AMDGPIO_CONF_INT_MASK);
+		sc_pin_cfg[pin] &= ~AMDGPIO_CONF_INT_MASK;
+		write_pin(pin, (reg & AMDGPIO_CONF_WAKE_STS) |
+		    AMDGPIO_CONF_INT_STS);
 	}
 	IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	return wanted;
@@ -552,19 +598,33 @@ AnathemaAMDGPIO::amdgpio_pin_intr(int pin)
 		return 0;
 
 	sc_pin_count[pin]++;
-	if (vector->interruptRegistered) {
-		if (!(reg & AMDGPIO_CONF_INT_MASK))
-			return 0;	/* masked: enableVector brings it back */
+	if (vector->interruptRegistered && sc_known[pin]) {
+		if (!(sc_pin_cfg[pin] & AMDGPIO_CONF_INT_MASK)) {
+			/*
+			 * masked: enableInterrupt brings it back. If the pin
+			 * says it is not, that write got lost.
+			 */
+			if (reg & AMDGPIO_CONF_INT_MASK)
+				update4(pin, 0, 0);
+			return 0;
+		}
 		pin_call(pin);
 
 		/* Clear a level interrupt */
 		update4(pin, 0, 0);
 		rc = 1;
-	} else {
-		/* Mask unhandled interrupt */
+	} else if ((reg & (AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN)) &&
+	    sc_strange > 0) {
+		/*
+		 * Mask unhandled interrupt. The pin may belong to the firmware
+		 * or another driver: only what it surely holds is written back.
+		 */
+		sc_strange--;
+		if (!amdgpio_holds(&sc_regs, pin * 4, reg))
+			return 0;
 		IOInterruptState s = IOSimpleLockLockDisableInterrupt(sc_lock);
-		if (!vector->interruptRegistered)	/* nor since */
-			write4(pin * 4, read4(pin * 4) &
+		if (!vector->interruptRegistered || !sc_known[pin])	/* nor since */
+			write4(pin * 4, reg &
 			    ~(AMDGPIO_CONF_INT_MASK | AMDGPIO_CONF_INT_EN));
 		IOSimpleLockUnlockEnableInterrupt(sc_lock, s);
 	}
@@ -584,7 +644,8 @@ IOReturn
 AnathemaAMDGPIO::handleInterrupt(void *, IOService *, int)
 {
 	sc_count++;
-	amdgpio_intr(&sc_regs, sc_npins, pin_intr_cb, this);
+	sc_strange = 4;			/* the others at the next one */
+	amdgpio_intr(&sc_regs, sc_eoi, sc_npins, pin_intr_cb, this);
 	amdgpio_missed();
 	return kIOReturnSuccess;
 }

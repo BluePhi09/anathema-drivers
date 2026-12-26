@@ -359,5 +359,34 @@ int main() {
     // without a mouse collection the descriptor stays as it is
     uint8_t only[] = {0x05,0x0d,0x09,0x05,0xa1,0x01,0xc0};
     assert(hid_mouse_only(only, sizeof(only)) == sizeof(only));
+    // the mice of a descriptor: a digitizer is none, a report counts once, one without an id is 0
+    uint8_t ids[4] = {9, 9, 9, 9};
+    assert(hid_mice(only, sizeof(only), ids, 4) == 0);
+    const uint8_t noId[] = {0x05,1,0x09,2,0xa1,1,0x75,8,0x81,6,0xc0}, tablet[] = {0x05,1,0x09,2,0xa1,1,0x85,3,0x75,1,0x81,2,0x75,16,0x81,2,0x75,8,0x81,6,0xc0};
+    assert(hid_mice(noId, sizeof(noId), ids, 4) == 1 && ids[0] == 0);
+    assert(hid_mice(tablet, sizeof(tablet), ids, 4) == 0);      // buttons, a place, a wheel
+    const uint8_t two[] = {0x05,0x0d,0x09,0x05,0xa1,1,0x85,4,0x81,2,0xc0, 0x05,1,0x09,2,0xa1,1,0x85,2,0x09,1,0xa1,0,0x81,2,0x81,6,0xc0,0xc0,
+                           0x05,1,0x09,6,0xa1,1,0x85,5,0x81,2,0xc0, 0x05,1,0x09,2,0xa1,1,0x85,7,0xb1,2,0x81,6,0xc0};
+    assert(hid_mice(two, sizeof(two), ids, 4) == 2 && ids[0] == 2 && ids[1] == 7);
+    assert(hid_mice(two, sizeof(two), ids, 1) == 1);
+    for (size_t n = 0; n < sizeof(two); n++) hid_mice(std::vector<uint8_t>(two, two + n).data(), n, ids, 4);
+    // another try for an interrupt: the pauses, and what counts as working
+    InputRetry retry = {};
+    for (uint32_t ms = 30000; ms <= 960000; ms *= 2) assert(retry_lost(&retry, 0) == ms);
+    assert(!retry_lost(&retry, 0) && !retry_lost(&retry, kRetryLong - 1) && retry_lost(&retry, kRetryLong) == 30000);
+    auto run = [&](int good, int late) {        // of every good + late reports; what it says, and after how many
+        retry_start(&retry);
+        for (int i = 0;; i++) {
+            const RetrySays s = retry_look(&retry, i % (good + late) < good ? kInputInterrupt : kInputClock, true);
+            retry_look(&retry, kInputClock, false);
+            if (s != kRetryGoesOn) return s == kRetryWorks ? i + 1 : -(i + 1);
+        }
+    };
+    assert(run(1, 0) == 64 && run(1, 1) == 64 && run(1, 3) == -64 && run(0, 1) == -16);
+    retry_start(&retry);
+    for (int i = 1; i < 200; i++) assert(retry_look(&retry, kInputInterrupt, false) == kRetryGoesOn);
+    assert(retry_look(&retry, kInputInterrupt, false) == kRetryFails);
+    retry_start(&retry);
+    for (int i = 1; i < 390; i++) assert(retry_look(&retry, kInputInterrupt, i == 195) == kRetryGoesOn);
     puts("i2chid: ok");
 }
