@@ -29,6 +29,7 @@
 #include "surffence.h"
 #include "accelstate.h"
 #include "cardlost.h"
+#include "cardsleep.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
 #include "../../../shared/screen_rights.h"
@@ -42,6 +43,7 @@ static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27
 enum { kBootMode = 1, kNativeMode = 2 };
 static volatile bool desktopOffered;     // offerPipe, until accelOff
 class NVCleanFB;
+struct SleepIo;                 // cardsleep.h
 static NVCleanFB *theFB;                 // the one whose card is being started, retained until that is over (ranLate)
 static volatile bool lateSeen;           // the card's start ran into its time limit
 static bool cardLeft;                    // it was not started at all
@@ -62,6 +64,7 @@ struct Mode {
 
 class NVCleanFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NVCleanFB)
+    friend struct SleepIo;
     struct State {
         IOPCIDevice *pci;
         nvc_gpu_desc desc;
@@ -85,6 +88,11 @@ class NVCleanFB : public IOFramebuffer {
         int serverEnded;
         volatile UInt32 restarting;     // cardLost
         bool offered;                   // the accelerator has been asked for (offerCard)
+        bool sleeps;                    // nvc_sleep=1 and nobody draws on the card: it is stopped for a system sleep
+        bool powerOff;
+        uint32_t sleepBoot0;            // what the card said it is before the sleep
+        volatile bool startOver;        // the start-up thread is through with the display
+        CardSleep<struct SleepIo> sleep;
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
@@ -262,6 +270,8 @@ bool NVCleanFB::start(IOService *provider)
     s->offerPipe = (accel || s->forced) && mk_boot_arg("nvc_accel", 1) && mk_boot_arg("nvc_pipe", 1) && mk_boot_arg("anametal", 1) &&
                    s->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", s->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
+    s->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1, s->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0)});
+    if (s->sleeps) mk_log("nvc_sleep=1: the machine may sleep; the card is stopped before and started again after it (never tried on a real card)");
     persist_init(this);
     desktopOffered = desktopCard = s->offerPipe;
     if (s->offerPipe) nameAccelerator();
@@ -277,6 +287,7 @@ bool NVCleanFB::start(IOService *provider)
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     s->gpu = NVCleanGPU::create(pci, &s->desc);
+    if (s->gpu && s->sleeps) s->gpu->keepClientsOut();
     if (!s->gpu || !s->gpu->attach(pci)) {
         accelOff("the driver has no service for the card", true);
         screen_start_pending(false);
@@ -350,6 +361,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         if (!wasOpen) picture_again("with the display lit", false);     // before a waiting open goes on
         screen_start_pending(false);
         mk_breadcrumb("display up");
+        fb->s->startOver = true;        // before displayChanged, which needs the gate that a sleep under way holds (SleepIo::lit)
         if (wasOpen) fb->displayChanged();
         mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
         persist_result("ok");
@@ -366,6 +378,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         mk_console("nvclean: the card started but no display could be lit; going on with the firmware's display (its picture may be cleared)");
         persist_result("failed");
     }
+    fb->s->startOver = true;
     if (!lateSeen && theFB == fb) { theFB = nullptr; fb->release(); }   // the start is over in time: the timer is off, ranLate can't come any more
     fb->release();
 }
@@ -861,15 +874,20 @@ IOReturn NVCleanFB::enableController()
     // IOFramebuffer::open calls this before anyone gets a mapping of the framebuffer. Nothing may write through BAR1
     // while the GPU starts (mk_screen_hold), so the open waits for it.
     screen_opening();
-    // As IONDRVFramebuffer does for a boot display: off, doze, on. The card is not brought back after a system sleep
-    // yet, so it keeps the machine from sleeping.
+    // As IONDRVFramebuffer does for a boot display: off, doze, on. The card keeps the machine from sleeping, because
+    // bringing it back has never been tried on a real one: nvc_sleep=1 (cardsleep.h) takes that flag away.
+    static IOPMPowerState canSleep[3] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
     static IOPMPowerState states[3] = {
         { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
         { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0,
           0, 0, 0 },
     };
-    registerPowerDriver(this, states, 3);
+    registerPowerDriver(this, s && s->sleeps ? canSleep : states, 3);
     temporaryPowerClampOn();
     changePowerStateTo(1);
     return kIOReturnSuccess;
@@ -976,10 +994,54 @@ IOReturn NVCleanFB::setAttributeForConnection(IOIndex index, IOSelect attribute,
     return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 
-// Power states from enableController's table: the head stays lit (no sleep and wake of the card yet).
+struct SleepIo {
+    NVCleanFB *fb;
+    NVCleanFB::State *s;
+    nvc_display d;
+    uint32_t boot0;
+    bool lit()
+    {
+        for (unsigned i = 0; !s->startOver && i < 1200; i++) IOSleep(100);     // the start has a time limit of its own
+        return s->startOver && s->cur == kNativeMode && s->gpu && s->gpu->isUp();
+    }
+    void hold() { mk_screen_hold_asleep(); }
+    void release() { mk_screen_release(); }
+    void displayOff() { nvc_display_stop(); }
+    void cardStop() { s->gpu->rest(); }
+    bool answers() { const uint32_t v = nvc_card_look(&s->desc); return v != 0xffffffff && v == boot0; }
+    bool cardStart() { return s->gpu->startAgain(); }
+    bool displayOn() { return nvc_display_start(&d) == 0; }
+    bool mayRetry() { return !nvc_start_late(); }
+    void redraw() { fb->displayUp(d); fb->displayChanged(); }
+    void lost() { mk_log("wake: the card did not come back; the screen stays dark until the next start"); persist_result("lost after a sleep"); }
+    void ms(unsigned n) { IOSleep(n); }
+};
+
+// Power states from enableController's table: the head stays lit, but over a system sleep with nvc_sleep=1. 0 is the system's
+// sleep, 1 and 2 are the doze and on.
 IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
-    if (attribute == kIOPowerAttribute) return kIOReturnSuccess;
+    if (attribute == kIOPowerAttribute) {
+        if (!s || !s->sleeps || (value == 0) == s->powerOff) return kIOReturnSuccess;
+        s->powerOff = value == 0;
+        SleepIo *io = (SleepIo *)IOMallocZero(sizeof(SleepIo));
+        if (!io) return kIOReturnNoMemory;
+        io->fb = this; io->s = s;
+        if (s->powerOff) {
+            s->sleepBoot0 = nvc_card_look(&s->desc);
+            handleEvent(kIOFBNotifyWillSleep, (void *)true);
+            if (s->sleep.down(*io)) mk_log("sleep: the card is stopped");
+            handleEvent(kIOFBNotifyDidSleep);
+        } else {
+            io->boot0 = s->sleepBoot0;
+            const uint64_t t0 = mk_now_ns();
+            handleEvent(kIOFBNotifyWillWake);
+            if (s->sleep.up(*io)) mk_log("wake: the card is started and lit again after %llu ms", (unsigned long long)((mk_now_ns() - t0) / 1000000));
+            handleEvent(kIOFBNotifyDidWake, (void *)true);
+        }
+        IOFree(io, sizeof(SleepIo));
+        return kIOReturnSuccess;
+    }
     return IOFramebuffer::setAttribute(attribute, value);
 }
 

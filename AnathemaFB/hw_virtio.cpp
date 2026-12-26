@@ -29,7 +29,15 @@
 // queued without waiting; setup and mode changes wait for their own command. Nothing spins a vCPU on a refresh.
 #include "virtio_gpu.h"
 #include "probe_policy.h"
+#include "virtio_park.h"
 #include <pexpert/pexpert.h>
+// The SDK's IOPMAssertionTypes.h is empty but for its licence, and RootDomain.h needs these names. The widths are those in
+// the kernel's own symbols (createPMAssertion(y, j, ...), setPMAssertionLevel(y, j)); on is 255 as in the public IOPMLib.h
+typedef uint64_t IOPMDriverAssertionType, IOPMDriverAssertionID;
+typedef uint32_t IOPMDriverAssertionLevel;
+enum : uint32_t { kIOPMDriverAssertionLevelOff = 0, kIOPMDriverAssertionLevelOn = 255 };
+enum : uint64_t { kIOPMUndefinedDriverAssertionID = 0 };
+#include <IOKit/pwr_mgt/RootDomain.h>
 
 bool anvgpu3dOn(bool offered)
 {
@@ -216,6 +224,20 @@ static bool regionInside(uint64_t base, uint64_t blen, uint64_t o, uint64_t len)
 // the vendor capabilities (ID 0x09) name the BAR and offset of each register window; walked by hand from the
 // capability pointer, in whatever order the device links them. The shared memory one (type 8, 64-bit offset and
 // length) is the host-visible region 3D blobs are mapped into; it is never mapped into the kernel.
+struct ParkIO {
+	VGPU *g;
+	uint8_t cfg8(int o) { return g->pci->configRead8((IOByteCount)o); }
+	uint16_t cfg16(int o) { return g->pci->configRead16((IOByteCount)o); }
+	void setCfg16(int o, uint16_t v) { g->pci->configWrite16((IOByteCount)o, v); }
+	void busOn() { g->pci->setMemoryEnable(true); g->pci->setBusMasterEnable(true); }
+	uint8_t status() { return c8(g, C_STATUS); }
+	void setStatus(uint8_t v) { w8(g, C_STATUS, v); }
+	bool queueOn(int q) { w16(g, C_QSEL, (uint16_t)q); return c16(g, C_QEN) == 1; }
+	uint64_t queueAt(int q) { w16(g, C_QSEL, (uint16_t)q); return c32(g, C_QDESC) | (uint64_t)c32(g, C_QDESC + 4) << 32; }
+	void ms(uint32_t n) { IOSleep(n); }
+	void programs(bool go) { vgHoldMaps(g, !go); }           // (under g->lock)
+};
+
 static bool findCaps(VGPU *g)
 {
 	uint8_t p = g->pci->configRead8(0x34) & 0xfc;
@@ -505,12 +527,23 @@ static uint32_t extraRuns(VReq *r, Desc *d, uint16_t *ids)
 	return n;
 }
 
+// The device rests with its state (S3): what there is to send goes out after the wake. Under g->lock, which is let go
+// meanwhile; the generation has changed if the state was lost after all.
+void vgAwake(VGPU *g)
+{
+	while (g->parked && !g->stopped) sleepShort(g, 10000);
+}
+
+// Nothing is sent: stopped, or asleep. A device that rests with its state, or is about to, is not off: a 3D submission
+// refused then would be lost, although the program's context lives on.
+static bool vgOff(const VGPU *g) { return g->stopped || (g->asleep && !g->parking && !g->parked); }
+
 // A request and its response take two descriptors; a long one (more device-readable runs after the request) goes in
 // an indirect table in its own page where the device offers that, so every request holds at most two descriptors of
 // the queue. Waits for free descriptors when the queue is full.
 bool vgPost(VGPU *g, VReq *r)
 {
-	if (g->asleep || g->stopped) return false;
+	if (vgOff(g)) return false;
 	uint32_t runs = r->extra ? extraRuns(r, nullptr, nullptr) : 0;
 	uint32_t total = runs + 2;
 	// (a 3D submission may stay queued for as long as its work runs: one descriptor, so that fenceLimit counts requests)
@@ -521,6 +554,8 @@ bool vgPost(VGPU *g, VReq *r)
 	}
 	uint32_t need = ind ? 1 : total;
 	uint32_t gen = g->generation;
+	vgAwake(g);
+	if (gen != g->generation || vgOff(g)) return false;
 	// Bounded: a host that answers nothing would otherwise hold whoever draws (WindowServer) here for good. The
 	// display and control side waits as long as for an answer (2 s), then not at all until the device answers
 	// something again (stuck); a 3D submission, which is lost if it fails, gets a minute.
@@ -535,7 +570,9 @@ bool vgPost(VGPU *g, VReq *r)
 			return false;
 		}
 		sleepShort(g, 1000);
-		if (gen != g->generation || g->asleep || g->stopped) return false;
+		if (gen != g->generation || vgOff(g)) return false;
+		vgAwake(g);
+		if (gen != g->generation || vgOff(g)) return false;
 	}
 	Desc *d = descs(g);
 	uint16_t ids[QMAX];
@@ -859,8 +896,12 @@ bool virtioProbe(FBHW *h)
 	g->lock = IOLockAlloc();
 	g->wakeLock = IOLockAlloc();
 	g->importLock = IOLockAlloc();
-	if (!g->lock || !g->wakeLock || !g->importLock) return false;
+	g->awakeLock = IOLockAlloc();
+	if (!g->lock || !g->wakeLock || !g->importLock || !g->awakeLock) return false;
 	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
+	ParkIO io = {g};
+	g->pmcsr = parkOffered(io);
+	if (g->pmcsr) FB_LOG("virtio: the device can keep its state over a sleep");
 	if (!bringUp(g, false)) return false;
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
 	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
@@ -1660,6 +1701,97 @@ void virtioStop(FBHW *h)
 	}
 }
 
+// Everything on the queues answered, the device goes to rest with its state. Work that takes longer than 5 s, or a device
+// that doesn't offer it: the sleep is as before, and the state is lost.
+static void park(VGPU *g)
+{
+	if (!g->pmcsr) return;
+	IOLockLock(g->lock);
+	uint64_t end;
+	clock_interval_to_deadline(5000, kMillisecondScale, &end);
+	g->parked = true;                                        // nothing new from here on
+	g->parking = false;
+	for (;;) {
+		vgReap(g);
+		uint32_t cq = 0;
+		if (g->cqOK) {
+			IOSimpleLockLock(g->cursorLock);
+			uint32_t usedOff = (16u * g->cqSize + 6 + 2u * g->cqSize + 3) & ~3u;
+			cq = (uint16_t)(g->cqAvail - *(volatile uint16_t *)(g->cqva + usedOff + 2));
+			IOSimpleLockUnlock(g->cursorLock);
+		}
+		if (g->numFree == g->qsize && !cq) break;
+		if (mach_absolute_time() >= end) {
+			FB_LOG("virtio: sleep: %u descriptors still with the host after 5 s: its state will be lost", g->qsize - g->numFree);
+			g->parked = false;
+			break;
+		}
+		sleepShort(g, 1000);
+	}
+	ParkIO io = {g};
+	if (g->parked && !parkDown(io, g->pmcsr)) {
+		FB_LOG("virtio: sleep: the device does not go to D3: its state will be lost");
+		g->parked = false;
+	}
+	IOLockWakeup(g->lock, &g->event, false);
+	IOLockUnlock(g->lock);
+}
+
+// true: it woke with its state, and everything that waited goes on. False: it has to be set up from the start
+static bool unpark(VGPU *g)
+{
+	if (!g->parked) return false;
+	ParkIO io = {g};
+	uint64_t queues[2] = {g->qpa, g->cqOK ? g->cqpa : 0};
+	IOLockLock(g->lock);
+	bool kept = parkUp(io, g->pmcsr, queues, 2);
+	IOLockUnlock(g->lock);
+	if (!kept) {
+		FB_LOG("virtio: wake: the device promised to keep its state and has not (status 0x%x)", c8(g, C_STATUS));
+		g->pmcsr = 0;                                    // no second try with the programs' 3D: they keep the machine awake
+		vgAwake3D(g, 0);
+		return false;
+	}
+	if (g->irqMode == VGPU_IRQ_MSI) vgSetQueueVector(g, 0);
+	IOLockLock(g->lock);
+	g->asleep = g->parked = false;                           // (together: who waited must not find it asleep)
+	vgReap(g);
+	IOLockWakeup(g->lock, &g->event, false);
+	IOLockUnlock(g->lock);
+	FB_LOG("virtio: wake: the device kept its state, 3D contexts go on");
+	return true;
+}
+
+// A 3D context comes (1) or is gone (-1), or the device's promise has changed (0): sleep is refused while a sleep would
+// take contexts away. The assertion holds against every kind of sleep but the ones for heat and an empty battery.
+struct AwakeIO {
+	VGPU *g;
+	bool prevent(bool on)
+	{
+		IOPMrootDomain *rd = IOService::getPMRootDomain();
+		const IOPMDriverAssertionLevel level = on ? kIOPMDriverAssertionLevelOn : kIOPMDriverAssertionLevelOff;
+		if (!rd) return false;
+		if (g->awakeId) return rd->setPMAssertionLevel(g->awakeId, level) == kIOReturnSuccess;
+		g->awakeId = rd->createPMAssertion(kIOPMDriverAssertionCPUBit, level, g->pci, "net.anathema.fb.virtio-3d-lost-in-sleep");
+		return g->awakeId != kIOPMUndefinedDriverAssertionID;
+	}
+	void say()
+	{
+		FB_LOG("virtio: no sleep while a program uses 3D: this virtual graphics card would lose the program's state (QEMU: "
+		       "x-pcie-pm-no-soft-reset=on behind a pcie-root-port keeps it)");
+	}
+};
+
+void vgAwake3D(VGPU *g, int change)
+{
+	AwakeIO io = {g};
+	IOLockLock(g->awakeLock);
+	if (change > 0) awakeTake(io, g->awake, g->pmcsr != 0);
+	else if (change < 0) awakeDrop(io, g->awake, g->pmcsr != 0);
+	else awakeSettle(io, g->awake, g->pmcsr != 0);
+	IOLockUnlock(g->awakeLock);
+}
+
 // S3, each output in turn: nothing is sent from here on
 void virtioSleep(FBHW *h)
 {
@@ -1667,16 +1799,22 @@ void virtioSleep(FBHW *h)
 	VHead *v = headOf(h);
 	if (!g || !v) return;
 	IOLockLock(g->wakeLock);
+	const bool first = !g->asleep;
 	IOLockLock(g->lock);
 	g->asleep = true;
+	g->parking = first && g->pmcsr;
 	IOLockUnlock(g->lock);
 	v->wakes = 0;
+	// a refresh that had begun is through; one that waits for a resting device holds this lock until the wake
+	if (!g->parked) {
+		IOLockLock(v->modeLock);
+		IOLockUnlock(v->modeLock);
+	}
+	if (first) park(g);
 	IOLockUnlock(g->wakeLock);
-	IOLockLock(v->modeLock);                                 // a refresh that had begun is through
-	IOLockUnlock(v->modeLock);
 }
 
-// The host has forgotten everything: the first output to wake sets the device up, each one makes its resource again.
+// Unless the device kept its state (unpark), the host has forgotten everything: the first output to wake sets the device up, each one makes its resource again.
 // The picture is still in our memory and goes out whole.
 static bool wakeHead(FBHW *h, bool retry)
 {
@@ -1690,7 +1828,7 @@ static bool wakeHead(FBHW *h, bool retry)
 	v->wakes = retry ? v->wakes - 1 : ok ? 10 : 0;
 	const uint32_t left = v->wakes;
 	v->wokeAt = mach_absolute_time();
-	if (ok && g->asleep) {
+	if (ok && g->asleep && !(g->keptState = unpark(g))) {
 		g->pci->setMemoryEnable(true);
 		resetDevice(g);                                  // before the pages of what was on the queue are used again
 		g->pci->setBusMasterEnable(true);
@@ -1698,6 +1836,7 @@ static bool wakeHead(FBHW *h, bool retry)
 		abandonAll(g);
 		g->generation++;
 		vg3dDeviceLost(g);
+		g->parked = false;                               // who waited finds a new generation and gives up
 		IOLockUnlock(g->lock);
 		ok = bringUp(g, true, retry);
 		IOLockLock(g->lock);
@@ -1705,16 +1844,23 @@ static bool wakeHead(FBHW *h, bool retry)
 		g->stuck = g->silent = false;
 		IOLockUnlock(g->lock);
 		if (ok && g->virgl) vg3dDeviceUp(g);
+		// whether it is up or not: their contexts are gone, and nobody may wait for the memory for good
+		IOLockLock(g->lock);
+		vgHoldMaps(g, false);
+		IOLockUnlock(g->lock);
 	}
 	IOLockUnlock(g->wakeLock);
 	if (!ok) return false;
-	createBlob(g, v);
-	// the device forgot the cursor resource too: the image goes up again
+	if (!g->keptState) createBlob(g, v);
+	// a device that was set up again forgot the cursor resource too: the image goes up again
 	if (g->cursorLock && v->stage) {
 		IOSimpleLockLock(g->cursorLock);
-		bool had = v->cursorRes != 0 || v->stagePending;
-		v->cursorRes = 0;
-		v->shownOnDevice = false;
+		bool had = v->stagePending;
+		if (!g->keptState) {
+			had = had || v->cursorRes != 0;
+			v->cursorRes = 0;
+			v->shownOnDevice = false;
+		}
 		if (had) v->stagePending = true;
 		IOSimpleLockUnlock(g->cursorLock);
 		if (had && v->cursorCall) thread_call_enter(v->cursorCall);
@@ -1792,6 +1938,8 @@ void virtioFree(FBHW *h)
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	if (g->importLock) IOLockFree(g->importLock);
+	if (g->awakeId) IOService::getPMRootDomain()->releasePMAssertion(g->awakeId);
+	if (g->awakeLock) IOLockFree(g->awakeLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
 	IODelete(g, VGPU, 1);

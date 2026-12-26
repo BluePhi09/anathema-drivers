@@ -957,6 +957,47 @@ struct VKept {
 	uint64_t checkedAt;              // mach_absolute_time of the last check
 };
 
+// Programs' mappings of host blobs over a sleep (virtio_park.h). A held one loses its pages, and who touches it sleeps in
+// the page fault until it is let go; that is how IOKit does it for device memory (IOMemoryDescriptor::redirect, which
+// IOFramebuffer uses for a card's memory over its power changes). Under g->lock.
+void vgHoldMaps(VGPU *g, bool hold)
+{
+	if (g->mapsHeld == hold) return;
+	g->mapsHeld = hold;
+	uint32_t n = 0;
+	for (VGPU::VHostMap *m = g->hostMaps; m; m = m->next, n++) m->md->redirect(nullptr, hold);
+	FB_LOG("virtgpu: %u mapped host blobs %s", n, hold ? "held" : "let go");
+}
+
+static bool hostMapAdd(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *m = IONew(VGPU::VHostMap, 1);
+	if (!m) return false;
+	IOLockLock(g->lock);
+	m->md = md;
+	m->next = g->hostMaps;
+	g->hostMaps = m;
+	if (g->mapsHeld) md->redirect(nullptr, true);
+	IOLockUnlock(g->lock);
+	return true;
+}
+
+// before the descriptor is released or put on the kept list
+static void hostMapRemove(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *gone = nullptr;
+	IOLockLock(g->lock);
+	for (VGPU::VHostMap **p = &g->hostMaps; *p; p = &(*p)->next) {
+		if ((*p)->md != md) continue;
+		gone = *p;
+		*p = gone->next;
+		if (g->mapsHeld) md->redirect(nullptr, false);
+		break;
+	}
+	IOLockUnlock(g->lock);
+	if (gone) IODelete(gone, VGPU::VHostMap, 1);
+}
+
 static void keptFree(VKept *k)
 {
 	while (k) {
@@ -1683,7 +1724,9 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 	rq.contextInit = capset & 0xff;
 	snprintf(rq.name, sizeof rq.name, "anvgpu-%u", c->id);
 	rq.nlen = (uint32_t)strlen(rq.name);
+	vgAwake3D(g, 1);
 	if (!vgCommand(g, &rq, sizeof rq, sizeof(Hdr), OK_NODATA, "context create")) {
+		vgAwake3D(g, -1);
 		IODelete(c, VCtx, 1);
 		IOLockUnlock(lock);
 		return kIOReturnIOError;
@@ -1904,6 +1947,7 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 	if (live) pipeForget(g, e->res->id);                   // off the display first: nothing may show it after this
 	releaseMap(e);
 	if (e->hostMd) {
+		hostMapRemove(g, e->hostMd);
 		// the host's mapping goes first (an older generation's is gone with the device's reset); the range is free
 		// again unless a task may still have it mapped
 		bool unmapped = !live;
@@ -2050,6 +2094,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			e->hostMd = IOMemoryDescriptor::withPhysicalAddress(g->shmPhys + off, e->span, kIODirectionInOut);
 			e->shmOff = off;
 			e->rangeLen = rangeLen;
+			if (e->hostMd && !hostMapAdd(g, e->hostMd)) OSSafeReleaseNULL(e->hostMd);
 			if (e->hostMd) blobAtAdd(g, off, e->span, e->res->id);
 			if (!e->hostMd) { IOLockUnlock(lock); return kIOReturnNoMemory; }      // unmapped on destroy
 			uint32_t cache = mi.mapInfo & MAP_CACHE_MASK;
@@ -2169,12 +2214,18 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		ctx->refs++;
 		f->ring = ring;
 		IOLockUnlock(lock);
-		rc = waitUntil(g, 5000000000ull, &gate.closing, room);     // still? other threads were let through with this one
-		VReq *r = rc ? nullptr : vgReqGet(g);
+		// still room? Other threads were let through with this one. And the device awake, before the number is given: a
+		// fence is queued in the order of the numbers.
+		VReq *r = nullptr;
+		do {
+			vgAwake(g);
+			rc = waitUntil(g, 5000000000ull, &gate.closing, room);
+			if (!rc && !r && !(r = vgReqGet(g))) break;
+		} while (!rc && (g->parked || !room()));
 		f->id = ++g->nextFence;
 		*fenceOut = f->id;
 		ctx->pending++;
-		if (r) {
+		if (r && !rc) {
 			ReqSubmit *s = (ReqSubmit *)r->va;
 			bzero(s, sizeof *s);
 			s->h = vgHdr(SUBMIT_3D, ctx->id);
@@ -2190,7 +2241,7 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 			r->fence = f;
 			for (uint32_t i = 0; i < f->nbusy; i++) f->busy[i]->busyFence = f->id;
 		}
-		if (r && vgPost(g, r)) {
+		if (r && !rc && ctx->gen == g->generation && vgPost(g, r)) {
 			account->fences++;
 		} else {
 			// not queued. No room: as if it had never been tried, the program may try again. No request page or the
@@ -2733,6 +2784,7 @@ void AnathemaVirtGPUUserClient::closeAll()
 			d.h = vgHdr(CTX_DESTROY, c->id);
 			vgCommand(g, &d, sizeof(Hdr), sizeof(Hdr), OK_NODATA, "context destroy");
 		}
+		vgAwake3D(g, -1);
 		IOLockLock(g->lock);
 		ctxUnref(c);
 		IOLockUnlock(g->lock);

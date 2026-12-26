@@ -4,6 +4,7 @@
 #pragma once
 #include "hw.h"
 #include "AnaBusyMarks.h"
+#include "virtio_awake.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -76,7 +77,16 @@ struct VGPU {
 	uint32_t refs;                   // framebuffers sharing this device
 	bool asleep;                     // S3: the device is off until the first output wakes it (written under lock too)
 	bool stopped;                    // output 0 stopped: the device is reset for good (under lock)
+	uint8_t pmcsr;                   // the power register of a device that keeps its state over a sleep (virtio_park.h), or 0
+	bool parking;                    // asleep, but on its way to rest with its state: what is sent still goes out (under lock)
+	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
+	bool keptState;                  // the last wake found the state still there
+	struct VHostMap { IOMemoryDescriptor *md; VHostMap *next; } *hostMaps;   // host blobs programs may have mapped (under lock)
+	bool mapsHeld;                   // their mappings are held: the device's memory is not there (under lock; virtio_park.h)
 	IOLock *wakeLock;
+	IOLock *awakeLock;               // for the two below; taken last, the kernel is called with it held
+	AwakeHold awake;                 // 3D contexts, and whether they keep the machine awake (virtio_awake.h)
+	uint64_t awakeId;                // the kernel's assertion against sleep, 0 before the first
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
 	void *scanoutOwner[16];          // the 3D connection showing its own blob on that output (direct scanout)
@@ -216,6 +226,7 @@ struct VRes {
 VReq *vgReqGet(VGPU *g);                                                  // waits for a free page; nullptr: none in 2 s
 void vgReqPut(VGPU *g, VReq *r);
 bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
+void vgAwake(VGPU *g);                            // waits while the device rests with its state (S3)
 bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)
 void vgReap(VGPU *g);
 // one command, waited for (takes the lock itself); the response is copied to out (respLen bytes). gotType: the response's
@@ -262,3 +273,5 @@ void vg3dComplete(VGPU *g, VReq *r);                                      // a f
 void vg3dPublish(IOService *fb, VGPU *g);                                 // the user-visible service
 void vg3dUnpublish(VGPU *g);
 void vg3dDeviceLost(VGPU *g);                                             // S3: every context is gone
+void vgAwake3D(VGPU *g, int change);                                      // a 3D context comes (1) or is gone (-1): may the machine sleep?
+void vgHoldMaps(VGPU *g, bool hold);                                      // programs that touch a mapped host blob wait, over a sleep (under g->lock)

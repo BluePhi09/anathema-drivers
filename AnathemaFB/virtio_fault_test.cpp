@@ -145,9 +145,11 @@ static double secs(uint64_t since) { return (double)(kit::now - since) / 1e9; }
 
 // ---- the 3D side, not under test here
 void vg3dDeviceUp(VGPU *) {}
-void vg3dComplete(VGPU *, VReq *) {}
+static int fencesDone;
+void vg3dComplete(VGPU *, VReq *) { fencesDone++; }
 static int lost;
 void vg3dDeviceLost(VGPU *) { lost++; }
+void vgHoldMaps(VGPU *g, bool hold) { g->mapsHeld = hold; }
 bool vgSurfaceBlob(VGPU *, const VPipeFrame &, VScanout *) { return false; }
 void vgSurfaceBlobRefused(VGPU *, uint32_t) {}
 bool vgPipeLookup(VGPU *, const VPipeFrame &f, VScanout *s) { s->res = 77; (void)f; return true; }
@@ -406,6 +408,62 @@ static void asleep()
 	dev = nullptr;
 }
 
+// Sleep with a device that keeps its state (virtio_park.h): a 3D submission of a program that goes on meanwhile is neither
+// refused nor lost, it goes out after the wake. If the state is lost after all, it fails, and doesn't wait for good.
+static FBHW *sleeper;
+static uint64_t wakeAt;
+static int woke;
+static bool submit(VGPU *g)
+{
+	IOLockLock(g->lock);
+	VReq *r = vgReqGet(g);
+	Hdr *s = (Hdr *)r->va;                  // (what is submitted does not matter here)
+	*s = vgHdr(SUBMIT_3D, 1);
+	r->reqLen = sizeof *s; r->respLen = sizeof(Hdr); r->kind = K_FENCE;
+	bool ok = vgPost(g, r);
+	if (!ok) vgReqPut(g, r);
+	IOLockUnlock(g->lock);
+	return ok;
+}
+static void keeps(bool keeps)
+{
+	blobs = false; plug();
+	pci.cfg[0xa1] = 0xc0; pci.cfg[0xc0] = 1; pci.cfg[0xc4] = PARK_NO_SOFT_RESET;
+	FBHW h;
+	CHECK(beginServed(h) && virtioStart(&h), "start");
+	VGPU *g = (VGPU *)h.virt;
+	CHECK(g->pmcsr == 0xc4, "power register at 0x%x", g->pmcsr);
+	kit::pass(1000000);
+	// on its way to rest (another thread, while virtioSleep waits for a refresh): still sent
+	g->asleep = g->parking = true;
+	fencesDone = 0;
+	CHECK(submit(g), "refused on the way to rest");
+	kit::pass(1000000);
+	g->asleep = g->parking = false;
+	// (the test's device has one set of queue registers: the first queue's)
+	g->cqOK = false;
+	reg<uint64_t>(C_QDESC, g->qpa);
+	lost = 0;
+	virtioSleep(&h);
+	CHECK(g->parked && (pci.cfg[0xc4] & 3) == PARK_D3HOT && fencesDone == 1, "not at rest, %d done", fencesDone);
+	if (!keeps) powerUp();
+	sleeper = &h; wakeAt = kit::now + 50000000; woke = 0;
+	kit::idle = [] {
+		if (!woke && kit::now >= wakeAt) { woke = 1; woke = virtioWake(sleeper) ? 2 : 3; }
+		serve();
+	};
+	bool sent = submit(g);
+	kit::pass(1000000);
+	IOLockLock(g->lock); vgReap(g); IOLockUnlock(g->lock);
+	CHECK(woke == 2 && !g->asleep && !g->parked && !g->mapsHeld, "woke %d", woke);
+	CHECK(sent == keeps && fencesDone == (keeps ? 2 : 1), "keeps %d: sent %d, %d done", keeps, sent, fencesDone);
+	CHECK(lost == !keeps, "state lost %d times", lost);
+	bool pic = false;
+	((uint32_t *)headOf(&h)->fbva)[5] ^= 1;
+	CHECK(virtioRefresh(&h, &pic) && pic, "no picture after the wake");
+	end(h);
+}
+
 // case 3: the device answers only some seconds after the wake (all ones or all zeros until then): the picture comes back by itself
 static void lateAfterWake()
 {
@@ -489,7 +547,7 @@ int main(int argc, char **argv)
 	struct { const char *n; std::function<void()> f; } t[] = {
 		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
-		{"asleep", asleep}, {"latewake", lateAfterWake}, {"nomem", noMemory}};
+		{"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;

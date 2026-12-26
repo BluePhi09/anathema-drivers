@@ -131,6 +131,7 @@ struct IOPCIDevice {
 	uint8_t configRead8(int o) { return cfg[o & 255]; }
 	uint16_t configRead16(int o) { uint16_t v; memcpy(&v, cfg + (o & 254), 2); return v; }
 	uint32_t configRead32(int o) { uint32_t v; memcpy(&v, cfg + (o & 252), 4); return v; }
+	void configWrite16(int o, uint16_t v) { memcpy(cfg + (o & 254), &v, 2); }
 	bool setMemoryEnable(bool) { return true; }
 	bool setBusMasterEnable(bool on) { bool was = master; master = on; return was; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int, int)

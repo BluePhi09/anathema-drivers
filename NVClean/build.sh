@@ -49,6 +49,8 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/accelstatecheck" "$HERE/tools/accelsta
 "$W/accelstatecheck"
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/strikescheck" "$HERE/tools/strikescheck.cpp"
 "$W/strikescheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/sleepcheck" "$HERE/tools/sleepcheck.cpp"
+"$W/sleepcheck"
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpiccheck.cpp"
 "$W/bootpiccheck"
 bash "$HERE/tools/faultcheck/run.sh" "$W"

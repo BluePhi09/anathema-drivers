@@ -81,6 +81,9 @@ public:
     bool begin(UpFn fn, void *ctx, RecordFn record = nullptr);     // starts the start-up thread; fn runs on it when the GPU is up or failed
     void end();                         // before detach
     bool isUp() const { return up; }
+    void keepClientsOut() { noClients = true; }     // before begin: the card will be stopped for a sleep (cardsleep.h)
+    void rest();                        // before a system sleep, with the display off: resource manager and GSP stopped
+    bool startAgain();                  // after it, as at boot; false: undone
     void free() override;
     // The GPU user client (gpuclient.cpp, AnathemaGPU.h): type AGPU_CLIENT_TYPE once the GPU is up.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -97,6 +100,7 @@ private:
     void *upCtx;
     bool up;
     volatile bool ended;
+    bool noClients;
     bool setUpInterrupt();
     static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
     static void interruptBack(OSObject *owner, IOTimerEventSource *timer);
