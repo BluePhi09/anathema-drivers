@@ -152,6 +152,8 @@ int main(int c, char **v) {
 	if (begin("slow answers")) { chip.slow = 300; go(20000); chip.slow = 0; after(70, kLimit, 10); }
 	if (begin("slow answers when enabled", false)) { chip.slow = 300; took([] { dut->enable(netif); }); go(10000); chip.slow = 0; after(70, kLimit, 10); }
 	for (int e = 0; e < 3; e++) for (int s : {1, 10000}) { static char n[64]; snprintf(n, sizeof(n), "endpoint %s stalls for %d ms", e == 0 ? "in" : e == 1 ? "out" : "interrupt", s); if (!begin(n)) continue; bool &h = e == 0 ? chip.haltIn : e == 1 ? chip.haltOut : chip.haltIntr; h = true; send(100); go(s < 200 && e == 2 ? 200 : s); h = false; after(s == 1 ? 1 : 6, kLimit, 10); }
+	for (int s : {1, 3000, 20000}) { what = "everything stalls for " + std::to_string(s) + " ms"; if (!begin(what.c_str())) continue; chip.odd = 4; chip.haltIn = chip.haltOut = chip.haltIntr = true; send(100); go(s); chip.odd = 0; chip.haltIn = chip.haltOut = chip.haltIntr = false; after(s < 10000 ? 10 : 20, kLimit, 10); }
+	if (begin("silent with a halted endpoint")) { chip.haltIn = true; go(5); chip.haltIn = false; chip.silent = true; for (int i = 0; i < 12; i++) { send(100); go(1000); } chip.silent = false; after(12, kLimit, 10); }
 	for (int o = 1; o <= 4; o++) { static const char *k[] = {"", "ones", "zero", "random", "refused"}; what = std::string("odd values: ") + k[o]; if (!begin(what.c_str())) continue; chip.odd = o; go(20000); chip.odd = 0; after(70, kLimit, 15); }
 	if (begin("one odd value")) { UInt32 l = dut->link; int n = 0; for (int i = 0; i < 40; i++) { chip.odd = 1 + i % 3; go(3); chip.odd = 0; go(997); n += dut->link != l; } CHECK(!n, "the link went down %d times", n); after(1, kLimit, 4); }
 	if (begin("chip lost its settings")) { chip.reset(); after(5, kLimit, 6); }
