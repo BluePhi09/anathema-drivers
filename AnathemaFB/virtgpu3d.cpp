@@ -723,7 +723,6 @@ void vg3dDeviceUp(VGPU *g)
 // (called with g->lock held, by the wake path)
 void vg3dDeviceLost(VGPU *g)
 {
-	FB_LOG("virtgpu: the device was set up again: every 3D context is gone");
 	g->blobAtN = 0;
 	// the display pipe's surface blobs went with the device: their pages are free to unwire (no RESOURCE_UNREF)
 	for (uint32_t i = 0; i < SURF_BLOBS; i++) {

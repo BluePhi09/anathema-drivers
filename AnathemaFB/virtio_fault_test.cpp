@@ -28,7 +28,8 @@ bool may(const char *what)
 // ---- the device: one BAR of 16 KiB (common, device, isr, notify), nothing mapped after it
 enum { BAR = 0x4000, DEVCFG = 0x1000, ISR = 0x2000, NOTIFY = 0x3000 };
 static uint8_t *bar;
-static volatile bool gone;             // every read is ones, writes go nowhere
+static volatile bool gone;             // every read is `nobody`, writes go nowhere
+static uint8_t nobody = 0xff;          // (QEMU: a missing card ones, an address nothing is mapped at zeros)
 static bool answers = true, blobs, refuseBlob;
 static uint32_t served, scanouts = 1;
 static uint32_t loseType;              // commands of this type are never answered
@@ -46,12 +47,12 @@ static void fault(int sig, siginfo_t *si, void *c)
 		mprotect(bar, BAR, PROT_READ | PROT_WRITE);
 		u->uc_mcontext.gregs[REG_EFL] |= 0x100;     // one instruction, then the trap below
 	} else {
-		memset(bar, 0xff, BAR);
+		memset(bar, nobody, BAR);
 		mprotect(bar, BAR, PROT_READ);
 		u->uc_mcontext.gregs[REG_EFL] &= ~0x100ll;
 	}
 }
-static void vanish() { memset(bar, 0xff, BAR); gone = true; mprotect(bar, BAR, PROT_READ); }
+static void vanish(uint8_t reads = 0xff) { nobody = reads; mprotect(bar, BAR, PROT_READ | PROT_WRITE); memset(bar, nobody, BAR); gone = true; mprotect(bar, BAR, PROT_READ); }
 template <typename T> static void reg(uint32_t o, T v) { memcpy(bar + o, &v, sizeof v); }
 
 static VGPU *dev;
@@ -496,6 +497,53 @@ static void lateAfterWake()
 	}
 }
 
+// The device loses its power while the machine runs and comes back empty after `away` seconds: no addresses, or with them. The picture
+// comes back by itself, on every output, however long it took, and nobody waits for the device meanwhile.
+static void lostAwake(int away, bool addresses, uint8_t unmapped = 0xff)
+{
+	blobs = false; scanouts = 2; plug();
+	const uint32_t id = 0x10501af4, at = 0x81100004;
+	memcpy(pci.cfg, &id, 4); memcpy(pci.cfg + 0x10, &at, 4); pci.cfg[4] = 6;
+	FBHW h, h2 = FBHW{};
+	CHECK(beginServed(h) && virtioStart(&h) && virtioAttachHead(&h2, &h, 1) && virtioStart(&h2), "start");
+	auto look = [&](int n) { uint64_t worst = 0; for (int i = 0; i < n; i++) { uint64_t t = kit::now; ((uint32_t *)headOf(&h)->fbva)[5]++; ((uint32_t *)headOf(&h2)->fbva)[5]++; virtioRefresh(&h, nullptr); virtioRefresh(&h2, nullptr); if (kit::now - t > worst) worst = kit::now - t; kit::pass(16000000); } return (double)worst / 1e9; };
+	look(100);
+	const unsigned l = kit::lines;
+	const int lost0 = lost;
+	IOPCIDevice was = pci;
+	vanish(); memset(pci.cfg, 0xff, sizeof pci.cfg);
+	const double worst = look(away * 60);
+	CHECK(worst < 2.5, "a refresh took %.1f s", worst);
+	CHECK(dev->asleep, "still thought to be there");
+	memcpy(pci.cfg, was.cfg, sizeof pci.cfg);
+	if (addresses) { mprotect(bar, BAR, PROT_READ | PROT_WRITE); gone = false; powerUp(); }
+	else { vanish(unmapped); memset(pci.cfg + 0x10, 0, 24); pci.cfg[4] = 0; }
+	for (int i = 0; i < 600; i++) {
+		look(1);
+		uint32_t b; memcpy(&b, pci.cfg + 0x10, 4);
+		if (gone && b == at && (pci.cfg[4] & 2)) { mprotect(bar, BAR, PROT_READ | PROT_WRITE); gone = false; powerUp(); }
+	}
+	for (FBHW *x : {&h, &h2}) {
+		bool sent = false;
+		((uint32_t *)headOf(x)->fbva)[5]++;
+		CHECK(!dev->asleep && virtioRefresh(x, &sent) && sent && !headOf(x)->wakes, "away %d s, addresses %d, unmapped reads %02x, output %u: no picture after the device came back", away, addresses, unmapped, headOf(x)->index);
+		kit::pass(16000000);
+	}
+	CHECK(pci.master, "bus mastering is off");
+	CHECK(lost == lost0 + 1 || away > 1, "the programs' 3D contexts were not given up");
+	CHECK(kit::lines - l < 16, "%u log lines", kit::lines - l);
+	// lost and then asleep: only the wake brings it back
+	vanish(); look(70);
+	virtioSleep(&h); virtioSleep(&h2);
+	mprotect(bar, BAR, PROT_READ | PROT_WRITE); gone = false; powerUp();
+	look(400);
+	CHECK(dev->asleep, "woken in the middle of a sleep");
+	CHECK(virtioWake(&h) && virtioWake(&h2), "wake");
+	virtioStop(&h2); virtioFree(&h2);
+	end(h);
+	scanouts = 1;
+}
+
 // case 8: every allocation fails once, then from there on all of them
 static void noMemory()
 {
@@ -547,7 +595,7 @@ int main(int argc, char **argv)
 	struct { const char *n; std::function<void()> f; } t[] = {
 		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
-		{"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"nomem", noMemory}};
+		{"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;
