@@ -20,6 +20,7 @@ static u64 seed = 1;
 static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return (u32)(seed >> 16); }
 
 /* what a register reads as */
+const char *__ubsan_default_options(void) { return "halt_on_error=1:print_stacktrace=1"; }	/* a wrong place in a table is a failure, wherever it lies */
 static enum { TRUE_WORD, FLIPPED, RANDOM, ONES, ZEROS, FROZEN, SLOW } odd; static u32 odd_every, odd_reads, odd_only, slow_looks;
 u32 host_mmio_read(const volatile void *p, int size)
 {
@@ -314,9 +315,11 @@ static void odd_short(void)
 	begin("no packets for a scan");
 	for (int k = 0; k < 8; k++) {				/* all but K are taken, and there is no block for new ones */
 		static struct sk_buff *held[4096]; int n = 0;
-		lines = host_logs; rtw_os_lock(); host_dma_fail = -1;
+		lines = host_logs; rtw_os_lock();
+		while (n < 16) held[n++] = dev_alloc_skb(1000);	/* (first, or there may be fewer than K free ones just then) */
+		host_dma_fail = -1;
 		while (n < 4096 && (held[n] = dev_alloc_skb(1000))) n++;
-		OK(n > 8 && n < 4096);
+		OK(n < 4096);
 		for (int i = 0; i < k && n; i++) kfree_skb(held[--n]);
 		rtw_os_unlock(); scan();
 		rtw_os_lock(); while (n) kfree_skb(held[--n]);

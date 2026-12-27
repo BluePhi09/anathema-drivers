@@ -344,7 +344,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	if (absent)						/* pulled out, or fallen off the bus */
 		return ~0u >> (32 - 8 * size);
-	if (lies && !(++lie % lies))				/* one answer in LIES is wrong */
+	if (lies && (!(++lie % lies) || a == 0x383))		/* one answer in LIES is wrong, and always the one about the ring's length */
 		return (lie * 2654435761u ^ 0x5bd1e995u) >> (32 - 8 * size);
 	if (deaf_reg && a == RXBASE)
 		return 0;

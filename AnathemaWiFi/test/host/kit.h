@@ -7,6 +7,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #pragma once
+#include <sched.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -71,20 +72,21 @@ static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64
 static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { return __sync_bool_compare_and_swap(p, a, b); }
 
 /* ---- locks ---- */
-struct IOLock { int held; };
+struct IOLock { int held; const void *by; };	/* by: which real thread; a test may have more than one, and those wait for each other */
+inline thread_local char kitSelf;
 struct IOSimpleLock { int held; };
 typedef int IOInterruptState;
 static inline IOLock *IOLockAlloc() { return new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
-static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
-static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; }
+static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held || l->by != &kitSelf, "mutex taken twice"); while (__sync_lock_test_and_set(&l->held, 1)) sched_yield(); l->by = &kitSelf; }
+static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->by = nullptr; __sync_lock_release(&l->held); }
 enum { THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
 {
 	kitMayBlock("IOLockSleepDeadline"); KIT_CHECK(l->held, "sleep without the mutex");
-	l->held = 0;
+	l->by = nullptr; __sync_lock_release(&l->held);
 	if (kitOnSleep) kitOnSleep();
-	kitNs += 1000000; l->held = 1;
+	kitNs += 1000000; while (__sync_lock_test_and_set(&l->held, 1)) sched_yield(); l->by = &kitSelf;
 	return kitNs >= until ? THREAD_TIMED_OUT : THREAD_AWAKENED;
 }
 static inline void IOLockWakeup(IOLock *, void *, bool) {}
