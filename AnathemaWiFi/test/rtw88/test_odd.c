@@ -113,6 +113,46 @@ static void well(void)
 	OK(nsent - from >= 20); if (nsent - from < 20) printf("  after %s: %u of 20 frames, %s", part, nsent - from, host_last);
 }
 static void on_again(void) { rtw_sta_leave(3); rtw_sta_stop(); rtw_os_bus_master(NULL, false); }
+/* does the driver fetch what the card received? */
+static bool fetches(void)
+{
+	u8 b[sizeof beacon + 4] = { 0 }; bool done = false;
+	memcpy(b, beacon, sizeof beacon);
+	for (int i = 0; i < 20; i++) { rtw_os_lock(); card_rx(0, 0, 0, 4, b, sizeof b); rtw_os_unlock(); usleep(200); }
+	for (int i = 0; i < 20000 && !done; i++) { rtw_os_lock(); done = (R(0x3b4) & 0xfff) == rxhw; rtw_os_unlock(); usleep(100); }
+	return done;
+}
+/* found and started while some answers are wrong; once they are right, off and on is enough, and it hears the air again */
+static void odd_starts(void)
+{
+	static const u32 every[] = { 20, 50, 200 };
+	u32 found = 0, up = 0, deaf = 0;
+	for (int i = 0; i < 60; i++) {
+		int r;
+		on_again(); rtw_sta_remove(); gone(__LINE__);
+		begin("starts"); odd_every = every[i % 3]; odd = i % 2 ? RANDOM : FLIPPED;
+		if ((r = TIMED("probe", probe()))) { gone(__LINE__); r = TIMED("probe", probe()); }
+		if (r) { odd = TRUE_WORD; gone(__LINE__); OK(probe() == 0); }
+		else { found++; if (!TIMED("start", rtw_sta_start(NULL))) { up++; fetches(); traffic(20); look(3); } }
+		lines = host_logs; well();
+		if (!fetches()) { OK(!"frames are fetched"); deaf++; printf("  starts %d: deaf after off and on, card %u, driver %u, %s", i, rxhw, R(0x3b4) & 0xfff, host_last); }
+	}
+	printf("  found %u of 60 times, started %u times; deaf afterwards %u times\n", found, up, deaf);
+}
+
+/* RTL8822C, 2.4 GHz: which antenna and width the receiver uses is read back and picks a place in a table (the address sanitizer looks) */
+static void odd_paths(void)
+{
+	static const u32 at[] = { 0x9b0, 0x1a2c };
+	if (C->id != 0xc822) return;
+	for (int k = 0; k < 2; k++) {
+		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0);
+		begin("paths"); odd_every = 1; odd_only = at[k]; odd = ONES;
+		for (int i = 0; i < 40; i++) { rtw_os_lock(); R(0x1a5c) = i / 8 % 2 ? 0 : 5000; rtw_os_unlock(); look(1); }
+		OK(odd_reads > 0); odd_reads = 0; R(0x1a5c) = 0;
+		well();
+	}
+}
 
 static void odd_drain(void) { for (int i = 0; i < 5000; i++) { rtw_os_lock(); bool all = !irq_line(); rtw_os_unlock(); if (all) return; usleep(20); } }
 
@@ -288,7 +328,7 @@ static void odd_short(void)
 int main(void)
 {
 	static const struct { const char *name; void (*run)(void); } parts[] = { { "messages", odd_messages }, { "frames", odd_frames }, { "indexes", odd_indexes },
-		{ "registers", odd_registers }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
+		{ "registers", odd_registers }, { "starts", odd_starts }, { "paths", odd_paths }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
 	const char *want = getenv("CHIP"), *only = getenv("ODD"); unsigned long t;
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }
