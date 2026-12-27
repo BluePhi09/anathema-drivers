@@ -11284,8 +11284,10 @@ static int rtw89_h2c_tx_and_wait(struct rtw89_dev *rtwdev, struct sk_buff *skb,
 	lockdep_assert_wiphy(rtwdev->hw->wiphy);
 
 	prep = rtw89_wait_for_cond_prep(wait, cond);
-	if (IS_ERR(prep))
+	if (IS_ERR(prep)) {
+		dev_kfree_skb_any(skb);		/* Anathema: was lost */
 		goto out;
+	}
 
 	ret = rtw89_h2c_tx(rtwdev, skb, false);
 	if (ret) {

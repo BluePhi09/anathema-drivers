@@ -7641,7 +7641,11 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
 		return ret;
 	}
 
-	rtw89_phy_dm_init_data(rtwdev);
+	ret = rtw89_phy_dm_init_data(rtwdev);
+	if (ret) {
+		rtw89_core_unregister_hw(rtwdev);
+		return ret;
+	}
 	rtw89_debugfs_init(rtwdev);
 
 	return 0;
