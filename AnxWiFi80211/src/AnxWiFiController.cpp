@@ -888,13 +888,15 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 		iface->post(kEvConnectComplete, &c, sizeof c);
 		phase = kConnected;
 		joinTimer->cancelTimeout();
-		WiFiLinkInfo now;
-		bzero(&now, sizeof now);
-		be->getLinkInfo(&now);                  /* a driver may take WPA2 where macOS asked for WPA3 */
-		ALOG("joined (%s)", !joinSecured ? "open" : now.security == kWiFiSecWPA2PSK ? "WPA2-PSK" : joinSAE ? "WPA3" : "WPA2-PSK");
+		WiFiLinkInfo link;
+		bzero(&link, sizeof link);
+		be->getLinkInfo(&link);                 /* a driver may take WPA2 where macOS asked for WPA3 */
+		const bool wpa3 = joinSecured && joinSAE && link.security != kWiFiSecWPA2PSK;
+		ALOG("joined (%s)", !joinSecured ? "open" : wpa3 ? "WPA3" : "WPA2-PSK");
 		lqmStart();
 		moving = false;
 		back.joined(joinName, testJoined ? 0 : joinNameLen, !joinSecured, joinBssid, uptimeMs());
+		back.wpa3 = wpa3;
 		if (testJoined) {
 			/* the base 454 handler sends synchronously, which panics on the work loop thread (IO80211Glue, like
 			 * 49 in run clean-m5); run it in the gate from a thread call instead (run clean-t3) */

@@ -10,6 +10,7 @@
 #include <vector>
 #include "apple80211_types.h"
 #include "wifi_backend.h"
+#include "join_key.h"
 #include "anx_scan_plan.h"
 #include "anx_back_to_strong.h"
 #include "fatal.inc"
@@ -61,7 +62,8 @@ struct Card {
 	void scanEnds();
 	void step(int left) { after(10, [this, left] { if (aborted || left <= 1) scanEnds(); else step(left - 1); }); }
 	Ap *ap(uint8_t id) { for (auto &a : air) if (a.id == id) return &a; return nullptr; }
-	int getLinkInfo(WiFiLinkInfo *i) { memset(i, 0, sizeof *i); if (Ap *a = ap(in)) { i->rssi = (int8_t)(a->rssi + jitter); i->channel = a->ch; i->bssid[5] = in; } return 0; }
+	int getLinkInfo(WiFiLinkInfo *i) { memset(i, 0, sizeof *i); if (Ap *a = ap(in)) { i->rssi = (int8_t)(a->rssi + jitter); i->channel = a->ch; i->bssid[5] = in; i->security = link; } return 0; }
+	uint32_t link = 0;                      /* what the driver joined with, 0: it does not say */
 	int getStats(WiFiStats *s) { memset(s, 0, sizeof *s); return 0; }
 	void vanish() { if (in) { in = 0; loss(4); } }
 	void loss(int r);
@@ -71,9 +73,10 @@ struct IOTimerEventSource { uint64_t at = 0; std::function<void()> f; unsigned g
 	void cancelTimeout() { gen++; } };
 struct Interface { void post(int ev, void *d, size_t l); };
 struct AnxWiFiController {
+	WiFiCapabilities caps = [] { WiFiCapabilities c{}; c.securities = ~0u; return c; }();
 	Card card, *be = &card; Interface i, *iface = &i; IOTimerEventSource jt, lt, *joinTimer = &jt, *lqmTimer = &lt;
 	bool radioOn = true, scanActive = false, scanWaits = false, looking = false, moving = false, testJoined = false;
-	bool joinSecured = false, sent211 = false, leaving = false;
+	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
 	uint64_t lookingMs = 0, movingMs = 0; uint32_t lqmCount = 0; WiFiStats lqmPrev{}; void *testCall = nullptr;
 	static void testLinkUpCall(void *, void *) {}
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0, curChannel = 0, lastChannel = 6;
@@ -101,9 +104,9 @@ struct Mac {
 	void join(Ap a)
 	{
 		static uint8_t d[kAC_Size]; memset(d, 0, sizeof d);
-		*(uint32_t *)(d + kAC_AuthUpper) = a.sec ? (uint32_t)kAuthUpperWPA2PSK : (uint32_t)kAuthUpperNone;
+		*(uint32_t *)(d + kAC_AuthUpper) = a.sec & kWiFiSecWPA3SAE ? (uint32_t)kAuthUpperWPA3SAE : a.sec ? (uint32_t)kAuthUpperWPA2PSK : (uint32_t)kAuthUpperNone;
 		*(uint32_t *)(d + kAC_SSIDLen) = (uint32_t)strlen(a.ssid); memcpy(d + kAC_SSID, a.ssid, strlen(a.ssid));
-		apple80211_key *k = (apple80211_key *)(d + kAC_Key); k->cipher = 6; k->key_len = 32;
+		apple80211_key *k = (apple80211_key *)(d + kAC_Key); k->cipher = 6; k->key_len = 32; k->key[0] = 1; if (a.sec & kWiFiSecWPA3SAE) { k->cipher = 10; k->key_len = 8; memcpy(k->key, "password", 8); }
 		*(uint32_t *)(d + kAC_CandCount) = 1; d[kAC_Cands + 4 + 5] = a.id; d[kAC_Cands + 0x10] = a.ch;
 		joining = true; joins++;
 		if (ctl->reqAssociate(d)) { joining = false; refused++; after(1000, [this] { look(); }); }
@@ -213,6 +216,9 @@ int main()
 	  auto scan = [&](uint64_t t) { b.begin(); b.heard(r, t); return b.ended(false, t); };
 	  CHECK(!scan(35000)); CHECK(!scan(35200)); CHECK(!scan(35400)); CHECK(scan(39500)); }                          /* scans on top of each other are one look */
 	{ Flat f("other protection, other name", -40, -80); f.ap(A).sec = kWiFiSecOpen; f.onB(); run(10 * min); CHECK(f.m.lost == 0); f.ap(A).sec = kWiFiSecWPA2PSK; f.ap(A).ssid = "hers"; run(10 * min); CHECK(f.m.lost == 0); }
+	{ Flat f("WPA3 alone", -40, -80, kWiFiSecWPA3SAE); f.onB(); run(6 * min); CHECK(f.m.in == A); }
+	{ Flat f("WPA3 and WPA2, by WPA2", -40, -80, kWiFiSecWPA3SAE | kWiFiSecWPA2PSK); f.c.card.link = kWiFiSecWPA2PSK; f.ap(A).sec = kWiFiSecWPA2PSK; f.onB(); run(6 * min); CHECK(f.m.in == A); }
+	{ Flat f("WPA3, a neighbour with WPA2", -40, -80, kWiFiSecWPA3SAE); f.ap(A).sec = kWiFiSecWPA2PSK; f.onB(); run(10 * min); CHECK(f.m.lost == 0); }
 	{ Flat f("open network", -40, -80, kWiFiSecOpen); f.onB(); f.ap(A).sec = kWiFiSecWEP; run(5 * min); CHECK(f.m.lost == 0); f.ap(A).sec = kWiFiSecOpen; run(6 * min); CHECK(f.m.in == A); }
 	{ Flat f("heard once only", -40, -80); f.onB(); f.ap(A).on = false;
 	  for (int i = 0; i < 60; i++) { UNTIL(f.c.looking); f.ap(A).on = i % 2; UNTIL(!f.c.looking); f.ap(A).on = false; } CHECK(f.m.lost == 0); }

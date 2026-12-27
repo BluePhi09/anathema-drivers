@@ -34,6 +34,8 @@ the pause never shrinks again|H|s/now - movedMs >= kCalmMs/false/
 one weak reading is enough|H|s/avg = \(\(readings[^;]*;/avg = 16 * rssi;/
 the first reading weighs as much as all before|H|s/\(\(readings - 1\) \* avg \+ 16 \* rssi\) \/ readings/(avg ? 3 * avg + 16 * rssi : 64 * rssi) \/ 4/
 other protection counts|H|s/if \(open \? [^\n]*\n\t\t\treturn;/(void)0;/
+WPA3 is not known|S|s/back.wpa3 = wpa3;//
+WPA2 after WPA3 failed is taken for WPA3|S|s/ && link.security != kWiFiSecWPA2PSK//
 other names count|H|s/ \|\| memcmp\(r.ssid, name, nameLen\)//
 a refusing one is tried again and again|H|s/else if \(memcmp\(bssid, target, 6\)\)\n\t\t\t\tleaveAlone\(target, now\);//
 a network macOS does not come back to is left again|H|s/strayUntilMs = now \+ kLeftAloneMaxMs/strayUntilMs = 0/
