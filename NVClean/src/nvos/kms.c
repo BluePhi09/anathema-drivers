@@ -16,6 +16,7 @@
 #include "nvUnixVersion.h"
 #include "plug.h"
 #ifdef NVC_TEST_MONITOR
+#include "../../../../../common/sdk/nvidia/inc/nvos.h"
 #include "nv-kernel-rmapi-ops.h"
 #include "ctrl/ctrl0073.h"
 #endif
