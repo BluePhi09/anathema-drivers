@@ -86,6 +86,11 @@ static void twoDevices(const char *name)
 		answers = -1; for (auto &[nid, w] : chip.n) { Node f; f.w = w.w; f.pin = w.pin; f.ai = w.ai; f.ao = w.ao; f.pcm = w.pcm; f.c = w.c; f.plugged = w.plugged; w = f; }
 		*(UInt16 *)(bad_regs + HDA_STATESTS) = 1; for (int i = 0; i < 9; i++) again(); go(); ok(!dev->asleep, "%s: not back", when); s = level(kSpk);
 		ok(streamAt(kSpk) == out->tag && streamAt(kLine) == line->tag && level(kLine) == l, "%s: streams %d %d, line at %d, was %d", when, streamAt(kSpk), streamAt(kLine), level(kLine), l); } }
+	// without power while nothing plays: nobody notices until the next sound, which has to be heard
+	for (UInt32 gone : { 0u, 0xffffffffu }) for (int both = 0; both < 2; both++) { when = gone ? "no answer while quiet" : "reset while quiet"; line = lineOut(); if (!ok(line, "%s: no line out", when)) return;
+		out->stopAudioEngine(); line->stopAudioEngine(); if (both) line->startAudioEngine(); for (auto &[nid, w] : chip.n) { Node f; f.w = w.w; f.pin = w.pin; f.ai = w.ai; f.ao = w.ao; f.pcm = w.pcm; f.c = w.c; f.plugged = w.plugged; w = f; }
+		*(UInt32 *)(bad_regs + HDA_GCTL) = gone; hostDelay(); *(UInt16 *)(bad_regs + HDA_STATESTS) = 1; ok(out->startAudioEngine() == kIOReturnSuccess, "%s: no start", when); if (!both) line->startAudioEngine(); go();
+		ok(!dev->asleep && streamAt(kSpk) == out->tag && streamAt(kLine) == line->tag && level(kSpk) == s && level(kLine) == l, "%s: streams %d %d, levels %d %d", when, streamAt(kSpk), streamAt(kLine), level(kSpk), level(kLine)); }
 	when = "pulled out asleep"; sleepNow(false); ok(!lineOut(), "%s: the line out stays", when); ok(streamAt(kSpk) == out->tag && level(kSpk) == s, "%s: speaker", when);
 	when = "put in asleep"; sleepNow(true); line = lineOut(); if (!ok(line, "%s: no line out", when)) return; line->startAudioEngine(); ok(level(kLine) == l && level(kSpk) == s, "%s: volumes", when);
 	when = "a loose plug"; said.clear(); uint64_t t = waited; for (int i = 0; i < 100; i++) { event(kLine, i & 1); go(200); } int n = ::lines("is a device now"); t = (waited - t) / 1000000; go(); SOUND(kSpk);

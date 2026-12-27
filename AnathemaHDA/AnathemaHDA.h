@@ -102,6 +102,7 @@ private:
 	bool wakeCodec();
 	bool bringBack(int times);
 	void lookAgain();
+	bool goOn();
 	void rest();
 	void endRest();
 	void quiet();

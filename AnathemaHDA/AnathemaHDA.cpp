@@ -358,14 +358,19 @@ void AnathemaHDADevice::againTimer(OSObject *owner, IOTimerEventSource *)
 		d->endRest();
 		d->w32(HDA_INTCTL, d->intctl);	// after a stuck interrupt too
 	} else if (d->lost) {
-		if (d->bringBack(1)) {
-			for (int i = 0; i < ANA_HDA_ENGINES; i++)	// what played goes on
-				if (d->engines[i] && d->engines[i]->running)
-					d->engines[i]->performAudioEngineStart();
-		} else if (++d->tries < kAgainTimes) {
+		if (!d->goOn() && ++d->tries < kAgainTimes)
 			d->again->setTimeoutMS(kAgainMs << d->tries);
-		}
 	}
+}
+
+bool AnathemaHDADevice::goOn()
+{
+	if (!bringBack(1))
+		return false;
+	for (int i = 0; i < ANA_HDA_ENGINES; i++)	// what played goes on
+		if (engines[i] && engines[i]->running)
+			engines[i]->performAudioEngineStart();
+	return true;
 }
 
 void AnathemaHDADevice::tearDownInterrupt()
@@ -1651,6 +1656,14 @@ IOReturn AnathemaHDAEngine::begin()
 	}
 	if (azalia_params2fmt(rate, bits, channels, &fmt))
 		return kIOReturnUnsupported;
+	UInt32 g = hda->r32(HDA_GCTL);
+	if (!running && (g == 0xffffffff || !(g & HDA_GCTL_CRST))) {	// its power went while nothing played, so nobody saw it
+		LOG("the controller was reset or is gone (GCTL %08x)", g);
+		hda->asleep = true;
+		hda->lookAgain();
+		if (!hda->goOn())
+			return kIOReturnOffline;
+	}
 	stopStream();
 	hda->w8(ctl, HDA_SD_CTL_SRST);
 	WAIT_FOR(hda->r8(ctl) & HDA_SD_CTL_SRST);
