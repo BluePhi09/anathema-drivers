@@ -1155,9 +1155,10 @@ void AnathemaHDADevice::silentTimer(OSObject *owner, IOTimerEventSource *)
 		e->fresh = false;
 		if (e->wraps || d->r32(e->sd(HDA_SD_LPIB)))
 			continue;
-		UInt32 at = d->pch ? d->pipes() : 0;
-		LOG("%s is silent: its stream %u stands still, it is not on the link (CTL %02x, PPCTL %08x)", e->sourceName(), e->index,
-		    d->r8(e->sd(HDA_SD_CTL)), at ? d->r32(at + kPPCTL) : 0);
+		UInt32 at = d->pch ? d->pipes() : 0, dsp = at ? d->r32(at + kPPCTL) : 0;
+		LOG("%s is silent: its stream %u stands still, %s (CTL %02x, PPCTL %08x)", e->sourceName(), e->index,
+		    e->index < 16 && (dsp & (1u << e->index)) ? "the sound processor has it, not the link" : "the controller does not play it",
+		    d->r8(e->sd(HDA_SD_CTL)), dsp);
 	}
 }
 

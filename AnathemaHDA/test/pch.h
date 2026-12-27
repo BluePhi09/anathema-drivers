@@ -78,7 +78,7 @@ static void allPch(const char *plistName)
 	// a stream that goes elsewhere while all else is well: one line for each start, and none after a stop or a sleep
 	who = "51ca, silent"; newPch(); ok(dev->initHardware(badPCI), "no start"); AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
 	ppctl() = 0xffff; bad_regs[out->sd(HDA_SD_LPIB)] = 0; out->performAudioEngineStart(); *(UInt32 *)(bad_regs + out->sd(HDA_SD_LPIB)) = 0; hostDelay(); look(); look();
-	ok(lines("is silent") == 1, "%d lines", lines("is silent")); out->performAudioEngineStop();
+	ok(lines("is silent") == 1 && lines("the sound processor has it"), "%d lines", lines("is silent")); out->performAudioEngineStop();
 	out->performAudioEngineStart(); out->performAudioEngineStop(); look(); ok(lines("is silent") == 1, "silent after a stop");
 	out->performAudioEngineStart(); nap(); ok(!dev->silentDelay->armed, "looks at a stream in the sleep"); unload("silent");
 
