@@ -480,6 +480,14 @@ AcpiPsCompleteOp (
 
     /* Close this Op (will result in parse subtree deletion) */
 
+    /*
+     * Anathema: when an argument failed, OpInfo is the argument's, and this
+     * op was not deleted.
+     */
+    if (*Op && ACPI_FAILURE (Status) && !ACPI_CNTL_EXCEPTION (Status))
+    {
+        WalkState->OpInfo = AcpiPsGetOpcodeInfo ((*Op)->Common.AmlOpcode);
+    }
     Status2 = AcpiPsCompleteThisOp (WalkState, *Op);
     if (ACPI_FAILURE (Status2))
     {

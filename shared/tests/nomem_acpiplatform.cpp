@@ -49,10 +49,22 @@ struct Dict : OSObject {
     void free() override { for (auto &p : m) p.second->release(); OSObject::free(); }
 };
 #define OSDictionary Dict
+// TABLES=FOLDER: a real PC's tables (below); its memory, ports and PCI registers read as FILL (0, 255, or -1 for any value)
+static int fill; static bool realTables;
+static uint32_t filler() { return fill < 0 ? (uint32_t)random() * 3 : fill * 0x01010101u; }
+static uint64_t itsMemory(uint64_t pa, uint64_t len) {
+    if (!realTables || (pa >= 0x500000000000ull && pa < 0x800000000000ull)) return pa;     // the tables themselves lie in this process
+    const uint64_t base = 0x200000000000ull; pa &= (1ull << 40) - 1;
+    for (uint64_t p = pa & ~4095ull; p < pa + (len ? len : 1) && p < pa + (1 << 24); p += 4096) {
+        auto *m = (uint32_t *)mmap((void *)(base + p), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (m != MAP_FAILED) for (int i = 0; i < 1024; i++) m[i] = filler();
+    }
+    return base + pa;
+}
 struct Map : OSObject { uintptr_t at; uintptr_t getVirtualAddress() { return at; } };
 struct Memory : OSObject {
     uint64_t at; int tag;
-    static Memory *withAddressRange(uint64_t pa, uint64_t, unsigned, task_t) { if (refused()) return nullptr; auto *m = new Memory; m->at = pa; return m; }
+    static Memory *withAddressRange(uint64_t pa, uint64_t len, unsigned, task_t) { if (refused()) return nullptr; auto *m = new Memory; m->at = itsMemory(pa, len); return m; }
     Map *map(int = 0) { if (refused()) return nullptr; auto *m = new Map; m->at = at; return m; }        // an address here is one in this process
     void setTag(int t) { tag = t; }
 };
@@ -125,7 +137,7 @@ static int OSIncrementAtomic(volatile int32_t *p) { const int was = *p; *p = was
 
 // the ports: the fixed registers of the FADT below, ACPI mode already on; everything else reads as nothing
 enum { kPM1Event = 0x600, kPM1Control = 0x604, kPMTimer = 0x608, kGPE = 0x620 };
-static uint32_t in32(uint16_t p) { return p == kPM1Control ? 1 : 0; } static uint16_t in16(uint16_t p) { return in32(p); } static uint8_t in8(uint16_t p) { return in32(p); }
+static uint32_t in32(uint16_t p) { return p == kPM1Control ? 1 : realTables && (p < kPM1Event || p >= kGPE + 8) ? filler() : 0; } static uint16_t in16(uint16_t p) { return in32(p); } static uint8_t in8(uint16_t p) { return in32(p); }
 static void out8(uint16_t, uint8_t) {} static void out16(uint16_t, uint16_t) {} static void out32(uint16_t, uint32_t) {}
 
 #undef __linux__
@@ -153,7 +165,7 @@ void anacpiUsesLink(void *) {} bool anacpiCanSleep(void) { return true; } void a
 #ifdef HAS_PCI_READY
 bool anacpiPCIReady(void) { return !refused(); }
 #endif
-uint32_t anacpiConfigRead(unsigned, unsigned, unsigned, unsigned, unsigned) { return ~0u; }
+uint32_t anacpiConfigRead(unsigned, unsigned, unsigned, unsigned, unsigned width) { return realTables ? filler() & (width < 32 ? (1u << width) - 1 : ~0u) : ~0u; }
 void anacpiConfigWrite(unsigned, unsigned, unsigned, unsigned, uint64_t, unsigned) {}
 void AnathemaPlatform::startNVRAM(void) {} void AnathemaPlatform::startSleep(void) {} void AnathemaPlatform::sleepMachine(void) {}
 IOReturn AnathemaPlatform::setDeviceWakeEnable(Nub *, bool) { return 0; }
@@ -198,7 +210,7 @@ static Aml table(const char *sig, const Aml &body) {
     ACPI_TABLE_HEADER h = {}; memcpy(h.Signature, sig, 4); h.Length = sizeof(h) + body.size(); h.Revision = 2; memcpy(h.OemId, "MADEUP", 6); memcpy(h.OemTableId, "NOMEMORY", 8);
     Aml t((char *)&h, sizeof(h)); t += body; uint8_t sum = 0; for (char c : t) sum += c; t[9] = -sum; return t;
 }
-static Aml tables[6];
+static Aml tables[6]; static std::vector<Aml> itsTables;
 static uint64_t at(const Aml &t) { return (uint64_t)(uintptr_t)t.data(); }
 static uint64_t firmware() {
     const Aml nested = package(4, bytes({1}) + package(2, bytes({1}) + text("in")) + buffer(bytes({7, 8})) + text("two"));
@@ -223,19 +235,28 @@ static uint64_t firmware() {
             // wrong() changes the methods up to here; its seeds stay the same if new ones come below
             method("STMB", 0, buffer(bytes({7})) + bytes({0xa4, 1})) +                                      // Buffer () {7}; Return (1)
             method("STMP", 0, package(2, bytes({1}) + text("two")) + bytes({0xa4, 1})) +                    // Package () {1, "two"}; Return (1)
+            method("ENDB", 0, buffer(bytes({7}))) + method("ENDP", 0, package(2, bytes({1}) + text("two"))) +
+            method("CALB", 0, bytes({}) + "ENDB" + bytes({0xa4, 1})) + method("CALP", 0, bytes({}) + "ENDP" + bytes({0xa4, 1})) +    // ENDB (); Return (1)
             method("RETP", 0, bytes({0xa4}) + nested) +     // Return (Package () {1, Package () {1, "in"}, Buffer () {7, 8}, "two"})
+            method("CALM", 0, bytes({}) + "STMB" + bytes({0xa4, 1})) + method("CALR", 0, bytes({0xa4}) + "RETP") +           // STMB (); Return (1)   Return (RETP ())
             method("NAMP", 0, name("XPKG", nested) + bytes({0xa4}) + "XPKG") +
             method("NAMB", 0, name("XBUF", buffer(bytes({7, 8}))) + bytes({0xa4}) + "XBUF") +                // Name (XBUF, Buffer () {7, 8}); Return (XBUF)
             method("NAMR", 0, name("XREF", "PKG0") + bytes({0xa4, 1}))));                                   // Name (XREF, PKG0); Return (1)
     tables[0] = table("DSDT", sb);
+    if (const char *dir = getenv("TABLES")) {
+        realTables = true; fill = atoi(getenv("FILL") ?: "0");
+        auto file = [&](const std::string &n) { Aml s; if (FILE *f = fopen((std::string(dir) + "/" + n).c_str(), "rb")) { char b[4096]; for (size_t k; (k = fread(b, 1, sizeof(b), f)); ) s.append(b, k); fclose(f); } return s; };
+        tables[0] = file("DSDT"); if (tables[0].size() < 36) { printf("no DSDT in %s\n", dir); exit(1); }
+        for (const char *from : { "SSDT", "dynamic/SSDT" }) for (int i = 0; i < 64; i++) { Aml s = file(from + std::to_string(i)); if (s.size() >= 36) itsTables.push_back(s); }
+    }
     tables[1] = Aml(64, 0); memcpy(&tables[1][0], "FACS", 4); tables[1][4] = 64;
     ACPI_TABLE_FADT f = {}; f.Facs = 0; f.XFacs = at(tables[1]); f.XDsdt = at(tables[0]); f.SciInterrupt = 9;
     f.Pm1aEventBlock = kPM1Event; f.Pm1EventLength = 4; f.Pm1aControlBlock = kPM1Control; f.Pm1ControlLength = 2; f.PmTimerBlock = kPMTimer; f.PmTimerLength = 4;
     f.Gpe0Block = kGPE; f.Gpe0BlockLength = 8;
     tables[2] = table("FACP", Aml((char *)&f + sizeof(f.Header), sizeof(f) - sizeof(f.Header))); tables[2][8] = 5; { uint8_t s = 0; tables[2][9] = 0; for (char c : tables[2]) s += c; tables[2][9] = -s; }
     tables[3] = table("APIC", bytes({0, 0, 0xe0, 0xfe, 1, 0, 0, 0,  0, 8, 0, 0, 1, 0, 0, 0,  0, 8, 1, 1, 1, 0, 0, 0,  1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0,  2, 10, 0, 9, 9, 0, 0, 0, 13, 0}));
-    uint64_t entries[2] = { at(tables[2]), at(tables[3]) };
-    tables[4] = table("XSDT", Aml((char *)entries, sizeof(entries)));
+    std::vector<uint64_t> entries = { at(tables[2]), at(tables[3]) }; for (auto &s : itsTables) entries.push_back(at(s));
+    tables[4] = table("XSDT", Aml((char *)entries.data(), entries.size() * 8));
     ACPI_TABLE_RSDP r = {}; memcpy(r.Signature, "RSD PTR ", 8); memcpy(r.OemId, "MADEUP", 6); r.Revision = 2; r.Length = sizeof(r); r.XsdtPhysicalAddress = at(tables[4]);
     { uint8_t s = 0; for (int i = 0; i < 20; i++) s += ((uint8_t *)&r)[i]; r.Checksum = -s; s = 0; for (unsigned i = 0; i < sizeof(r); i++) s += ((uint8_t *)&r)[i]; r.ExtendedChecksum = -s; }
     tables[5] = Aml((char *)&r, sizeof(r));
@@ -365,9 +386,41 @@ static int wrong(int n, int from1, bool quiet) {
     return crashed + hung;
 }
 
+// TABLES=FOLDER with DSDT, SSDTn and dynamic/SSDTn (as in Linux' /sys/firmware/acpi/tables): the driver starts on them, which runs
+// their _INI, _STA, _REG, _PRT and _CRS; then each method is called, in a process of its own. Only crashes count: the
+// memory behind the tables isn't the PC's. Such tables belong to the PC's maker: never into the repository.
+static int realOne() {
+    signal(SIGALRM, [](int) { __sanitizer_print_stack_trace(); _exit(99); }); alarm(120);
+    const bool yes = startIt(); alarm(0);
+    static std::vector<std::pair<std::string, int>> methods; static int objects;
+    AcpiWalkNamespace(ACPI_TYPE_ANY, ACPI_ROOT_OBJECT, 64, [](ACPI_HANDLE h, UINT32, void *, void **) -> ACPI_STATUS {
+        char b[512]; ACPI_BUFFER n = { sizeof(b), b }; ACPI_DEVICE_INFO *i; objects++;
+        if (ACPI_SUCCESS(AcpiGetObjectInfo(h, &i))) { if (i->Type == ACPI_TYPE_METHOD && ACPI_SUCCESS(AcpiGetName(h, ACPI_FULL_PATHNAME, &n))) methods.push_back({ b, i->ParamCount }); AcpiOsFree(i); }
+        return AE_OK; }, nullptr, nullptr, nullptr);
+    printf("%s: start %s, %zu devices, %d objects\n", getenv("TABLES"), yes ? "ok" : "refused", nubs.size(), objects);
+    int crashed = 0, hung = 0, failed = 0, waits = 0;
+    for (auto &m : methods) {
+        if (const char *only = getenv("ONLY")) if (m.first != only) continue;
+        fflush(stdout); const pid_t p = fork();
+        if (!p) {
+            limit(); alarm(20); if (!loud) freopen("/dev/null", "w", stderr); srandom(1);
+            ACPI_OBJECT a[7]; for (auto &x : a) { x.Type = ACPI_TYPE_INTEGER; x.Integer.Value = 1; } ACPI_OBJECT_LIST l = { (UINT32)m.second, a };
+            int bad = 0;
+            for (int i = 0; i < 3; i++) { ACPI_BUFFER r = { ACPI_ALLOCATE_BUFFER, nullptr }; try { bad = ACPI_FAILURE(AcpiEvaluateObject(nullptr, (char *)m.first.c_str(), &l, &r)); later(); } catch (Panic) { _exit(strstr(lastLog, "waits for what never comes") ? 95 : 98); } if (r.Pointer) AcpiOsFree(r.Pointer); AcpiPurgeCachedObjects(); }     // what is freed is freed: ASan sees who still uses it
+            _exit(bad ? 96 : 0);
+        }
+        int st = 0, ms = 0; while (!waitpid(p, &st, WNOHANG)) { usleep(500); if ((ms += 1) == 60000) kill(p, SIGKILL); }
+        const int c = ms >= 60000 ? 99 : WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (c == 96) failed++; else if (c == 95) waits++; else if (c == 99) { hung++; printf("no end within 20 s: %s\n", m.first.c_str()); } else if (c) { crashed++; printf("CRASHED: %s (%d)\n", m.first.c_str(), c); }
+    }
+    printf("%zu methods called 3 times each: %d crashed, %d without an end, %d wait for an event, %d answered with an error\n", methods.size(), crashed, hung, waits, failed);
+    return !yes || crashed;
+}
+
 int main(int argc, char **) {
     loud = getenv("LOUD") != nullptr; setvbuf(stdout, nullptr, _IOLBF, 0);
     root = deviceTree(firmware());
+    if (realTables) return realOne();
     if (const char *n = getenv("START")) {      // one place of the start (negative: and all later ones), here: for a debugger
         limit(); asked = 0; if (failOn = atoi(n) < 0; !failOn) onRefusal = __sanitizer_print_stack_trace;
         failOn = atoi(n) < 0; failAt = place = abs(atoi(n)); static Result r, good; startRound(&r, &good);
@@ -392,10 +445,11 @@ int main(int argc, char **) {
     answers("PICK", "chosen", { list });
     {
         const std::string good = show([] { OSObject *o = nullptr; ask("RETP", &o); return o; }()); CHECK(good.find("in") != std::string::npos && good.find("two") != std::string::npos, "RETP: %s", good.c_str());
-        answers("RETP", good.c_str()); answers("NAMP", good.c_str());
+        answers("RETP", good.c_str()); answers("CALR", good.c_str()); answers("NAMP", good.c_str());
         answers("NAMB", show([] { OSObject *o = nullptr; ask("NAMB", &o); return o; }()).c_str());
     }
-    answers("STMB", "1"); answers("STMP", "1");         // a statement of its own has no parent: read address 0xa
+    answers("STMB", "1"); answers("STMP", "1");
+        answers("CALB", "1"); answers("CALP", "1"); answers("CALM", "1");         // in a method that another one calls it has no parent: read address 0xa
     {   // each run took one off PKG0's count: gone after the first, and the next run used it
         const std::string was = show([] { OSObject *o = nullptr; ask("PKG0", &o); return o; }());
         answers("NAMR", "1"); OSObject *o = nullptr; const IOReturn r = ask("PKG0", &o); CHECK(!r && show(o) == was, "PKG0 after NAMR: 0x%x, %s", r, show(o).c_str());

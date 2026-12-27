@@ -91,7 +91,7 @@ AcpiDsBuildInternalPackageObj (
     /* Find the parent of a possibly nested package */
 
     Parent = Op->Common.Parent;
-    while (Parent && /* Anathema: none for a statement of its own */
+    while (Parent && /* Anathema: none in a method another one called */
           ((Parent->Common.AmlOpcode == AML_PACKAGE_OP) ||
            (Parent->Common.AmlOpcode == AML_VARIABLE_PACKAGE_OP)))
     {

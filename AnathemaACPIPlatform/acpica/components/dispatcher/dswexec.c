@@ -615,8 +615,8 @@ AcpiDsExecEndOp (
         case AML_TYPE_CREATE_OBJECT:
 
             /*
-             * Anathema: a Buffer or Package that is a statement of its own in
-             * a method has no parent.
+             * Anathema: a Buffer or Package that is a statement of its own has
+             * no parent in a method that another one called.
              */
             if (!Op->Common.Parent)
             {
@@ -624,6 +624,13 @@ AcpiDsExecEndOp (
                 if (WalkState->ResultObj)
                 {
                     Status = AcpiDsResultPush (WalkState->ResultObj, WalkState);
+                    if (ACPI_FAILURE (Status))
+                    {
+                        /* Anathema: it leaked */
+
+                        AcpiUtRemoveReference (WalkState->ResultObj);
+                        WalkState->ResultObj = NULL;
+                    }
                 }
                 break;
             }
@@ -671,6 +678,13 @@ AcpiDsExecEndOp (
             if (WalkState->ResultObj)
             {
                 Status = AcpiDsResultPush (WalkState->ResultObj, WalkState);
+                if (ACPI_FAILURE (Status))
+                {
+                    /* Anathema: it leaked */
+
+                    AcpiUtRemoveReference (WalkState->ResultObj);
+                    WalkState->ResultObj = NULL;
+                }
             }
             break;
 
