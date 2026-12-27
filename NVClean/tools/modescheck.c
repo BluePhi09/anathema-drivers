@@ -41,13 +41,22 @@ int main(void)
     IS(l.n, 2); IS(l.m[0].preferred, 1); IS(l.m[1].preferred, 0);
     /* the same rate on another picture size is another mode */
     modes_clear(&l, 4); add(&l, 1280, 1080, 60000, 0, 0, 60000); modes_number(&l); IS(l.m[0].id, 7);
-    /* a monitor of very many: 32, with the lit one and its own among them, no number twice */
+    /* a monitor of very many: 64, with the lit one and its own among them, no number twice */
     modes_clear(&l, 5);
-    for (i = 0; i < 60; i++) add(&l, 2560, 1440, 100000 + i * 1000, 0, 0, 24000);
+    for (i = 0; i < 100; i++) add(&l, 2560, 1440, 100000 + i * 1000, 0, 0, 24000);
     add(&l, 2560, 1440, 60000, 0, 1, 24000); add(&l, 2560, 1440, 24000, 0, 0, 24000);
     modes_number(&l);
-    IS(l.n, MODES_MAX); IS(l.m[0].t.mhz, 24000); IS(l.m[1].preferred, 1); IS(l.m[2].t.mhz, 159000);
+    IS(l.n, MODES_MAX); IS(l.m[0].t.mhz, 24000); IS(l.m[1].preferred, 1); IS(l.m[2].t.mhz, 199000);
     for (i = 0; i < l.n; i++) for (k = 0; k < i; k++) if (l.m[i].id == l.m[k].id) { printf("modescheck: a number twice\n"); bad++; }
+    /* sizes: the lit one (size and rate), the monitor's own, then the larger ones, each with its rates */
+    modes_clear(&l, 5); add(&l, 1280, 720, 60000, 0, 0, 60000); add(&l, 800, 600, 75000, 0, 0, 60000); add(&l, 1920, 1080, 60000, 0, 1, 60000);
+    add(&l, 1280, 720, 120000, 0, 0, 60000); add(&l, 1920, 1080, 144000, 0, 0, 60000); add(&l, 720, 1280, 60000, 0, 0, 60000); add(&l, 1280, 720, 60010, 0, 0, 60000);
+    modes_number(&l);
+    IS(l.n, 6); IS(l.m[0].w, 1280); IS(l.m[0].t.mhz, 60000); IS(l.m[1].preferred, 1); IS(l.m[1].w, 1920); IS(l.m[2].t.mhz, 144000); IS(l.m[3].t.mhz, 120000);
+    IS(l.m[4].w, 720); IS(l.m[5].w, 800); IS(modes_lit(&l, 1920, 1080, 60000) == &l.m[1], 1);
+    /* none is its own choice: one of the lit size, not a small one that is nearer to 60 Hz */
+    modes_clear(&l, 5); add(&l, 1920, 1080, 75000, 0, 0, 75000); add(&l, 800, 600, 60000, 0, 0, 75000); add(&l, 1920, 1080, 50000, 0, 0, 75000); modes_number(&l);
+    IS(l.n, 3); IS(l.m[1].t.mhz, 50000); IS(l.m[1].preferred, 1); IS(l.m[2].preferred, 0);
     /* more than there is room to remember: never an old number */
     for (top = 0, i = 0; i < 400; i++) {
         modes_clear(&l, 6 + i); add(&l, 800 + i, 600, 60000, 0, 1, 60000); modes_number(&l);

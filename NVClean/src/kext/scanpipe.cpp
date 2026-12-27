@@ -50,7 +50,8 @@ struct ScanPipe {
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
-    bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
+    bool goHome, home;                  // scan_home, scan_rest: asked for, and done (atSecond says how it went)
+    bool over;                          // scan_home: for good
     bool atSecond;                      // which is shown; pictures are made in the other one
     ScanFlip flip;
     uint64_t asks, askedAgain;          // flips asked for again on a quiet desktop: since the last frame, since the start
@@ -202,12 +203,12 @@ static void worker(void *ctx)
             uint64_t t;
             if (p->atSecond && p->flip.on) blank(p, &t);
             if ((p->atSecond || flipOpen(p)) && nvc_display_flip(0) == 0) p->atSecond = false;
-            p->flip.on = false;
             IOLockLock(p->lock);
-            p->home = true;
+            p->home = p->goHome;                        // scan_resume may have been quicker: scan_rest had waited long enough
             IOLockWakeup(p->lock, &p->home, false);
             continue;
         }
+        if (p->home && !p->over) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }     // scan_rest: the newest frame waits
         if (!p->q.take(&p->cur)) {
             // The desktop may stay quiet from here: if the last picture's flip never happens, nobody would see that picture. Asked for again
             // after a second, three times at most
@@ -224,6 +225,7 @@ static void worker(void *ctx)
             continue;
         }
         p->asks = 0;
+        const bool home = p->home;                      // a frame begun before scan_rest ends as it began
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
@@ -234,7 +236,7 @@ static void worker(void *ctx)
             gaveUp = true;
         }
         const uint64_t t1 = mk_now_ns();
-        if (!p->cardAsked) {
+        if (!p->cardAsked && !home) {
             p->cardAsked = true;
             if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
                 CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
@@ -248,7 +250,7 @@ static void worker(void *ctx)
         }
         bool twin = false;
         uint64_t blanked = 0;
-        bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        bool card = p->card && !home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
         const uint64_t shown = p->atSecond ? p->second : 0, other = p->second - shown;     // the same without a second one: 0
         if (card) {
             const bool hidden = hiddenFree(p, &blanked);
@@ -272,7 +274,7 @@ static void worker(void *ctx)
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
+        const bool ok = !p->dark && !home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
         const uint64_t t2 = mk_now_ns();
         const bool hold = card && !p->begun && p->held;
         if (ok && !hold && !p->begun) p->begun = true;
@@ -402,9 +404,12 @@ uint64_t scan_shown(ScanPipe *p) { return p ? __atomic_load_n(&p->shownAll, __AT
 
 void scan_look(ScanPipe *p, uint32_t *points)
 {
+    IOLockLock(p->lock);
+    const uint32_t w = p->w, h = p->h, pitch = p->pitch;        // of one size (scan_resize)
+    IOLockUnlock(p->lock);
     for (uint32_t i = 0; i < SCAN_POINTS; i++) {
-        const uint32_t x = (2 * (i % 32) + 1) * p->w / 64, y = (2 * (i / 32) + 1) * p->h / 36;
-        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * p->pitch + x * 4) & 0xffffff;
+        const uint32_t x = (2 * (i % 32) + 1) * w / 64, y = (2 * (i / 32) + 1) * h / 36;
+        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * pitch + x * 4) & 0xffffff;
     }
 }
 
@@ -417,19 +422,47 @@ bool scan_begun(ScanPipe *p)
     return begun;
 }
 
-bool scan_home(ScanPipe *p)
+static bool goHome(ScanPipe *p, bool over)
 {
-    if (!p) return true;
     // Longer than the two copies the thread may have under way: a copy that waits behind a program's draw is no dead card, and the PC is
     // restarted when this fails (fb.cpp, cardLost).
     uint64_t until;
     clock_interval_to_deadline((uint32_t)(2 * card_copy_limit_ns() / 1000000) + 1000, 1000000, &until);
     IOLockLock(p->lock);
     p->goHome = true;
+    p->over |= over;
     IOLockWakeup(p->lock, &p->q, false);
     while (!p->home && IOLockSleepDeadline(p->lock, &p->home, until, THREAD_UNINT) != THREAD_TIMED_OUT) { }
     const bool ok = p->home && !p->atSecond;
     IOLockUnlock(p->lock);
+    return ok;
+}
+
+bool scan_rest(ScanPipe *p) { return !p || goHome(p, false); }
+
+void scan_resize(ScanPipe *p, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    if (!p) return;
+    IOLockLock(p->lock);
+    p->w = width; p->h = height; p->pitch = pitch;
+    CardCopy *card = p->card;
+    IOLockUnlock(p->lock);
+    card_copy_resize(card, width, height, pitch);       // its lock isn't taken under the pipe's anywhere else either
+}
+
+void scan_resume(ScanPipe *p)
+{
+    if (!p) return;
+    IOLockLock(p->lock);
+    if (!p->over) p->goHome = p->home = false;
+    IOLockWakeup(p->lock, &p->q, false);
+    IOLockUnlock(p->lock);
+}
+
+bool scan_home(ScanPipe *p)
+{
+    if (!p) return true;
+    const bool ok = goHome(p, true);
     mk_log("display pipe: over; the framebuffer's own surface is %s", ok ? "on the screen" : "NOT on the screen");
     return ok;
 }

@@ -24,6 +24,8 @@ bool card_twin_stale(CardCopy *c, uint32_t sid);
 // *twin: it came from the surface's twin.
 // to: where in the lit memory the picture goes (0, or nvc_display_second).
 bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin);
+// The lit surface has another size from now on. Twins made for the one before are gone: a smaller one would be read past its end.
+void card_copy_resize(CardCopy *c, uint32_t width, uint32_t height, uint32_t pitch);
 uint64_t card_copy_limit_ns(void);          // how long card_copy may take; whoever waits for its thread waits longer
 bool card_copy_dead(const CardCopy *c);     // it failed once: never again in this run
 #endif

@@ -10,7 +10,7 @@
 #ifndef NVCLEAN_MODES_H
 #define NVCLEAN_MODES_H
 
-enum { MODES_MAX = 32, MODES_KNOWN = 256, MODES_FIRST = 2 /* 1 is the firmware's mode */, MODES_SAME_MHZ = 20 };
+enum { MODES_MAX = 64, MODES_KNOWN = 256, MODES_FIRST = 2 /* 1 is the firmware's mode */, MODES_SAME_MHZ = 20 };
 enum { MODE_INTERLACED = 1, MODE_DOUBLESCAN = 2, MODE_HPOS = 4, MODE_HNEG = 8, MODE_VPOS = 16, MODE_VNEG = 32 };
 
 typedef struct {
@@ -20,11 +20,12 @@ typedef struct {
     uint32_t flags, width_mm, height_mm;
 } nvc_timing;
 
-typedef struct { int32_t id; uint32_t w, h; int preferred; nvc_timing t; } nvc_listed;
+typedef struct { int32_t id; uint32_t w, h; int preferred; nvc_timing t; uint32_t pitch; /* bytes per row in the surface, kms.c */ } nvc_listed;
 
 typedef struct {
     uint32_t serial;                            /* nvc_display_serial() of the monitor it is about */
     uint32_t n;
+    uint32_t lit_w, lit_h;                      /* the picture on the screen; 0: not added yet */
     nvc_listed m[MODES_MAX];
     int32_t next;                               /* the next number nobody had; 0: none given yet */
     uint32_t known;
@@ -45,34 +46,39 @@ static inline int modes_usable(const nvc_timing *t)
            !(t->flags & (MODE_INTERLACED | MODE_DOUBLESCAN));
 }
 
-static inline void modes_clear(nvc_modelist *l, uint32_t serial) { l->n = 0; l->serial = serial; }
+static inline void modes_clear(nvc_modelist *l, uint32_t serial) { l->n = l->lit_w = l->lit_h = 0; l->serial = serial; }
 
-/* a before b: the one that is lit now, the monitor's own choice, then the faster ones */
-static inline int modes_before(const nvc_listed *a, const nvc_listed *b, uint32_t lit_mhz)
+/* a before b: the one that is lit now, the monitor's own choice, then the larger ones, then the faster ones */
+static inline int modes_before(const nvc_modelist *l, const nvc_listed *a, const nvc_listed *b, uint32_t lit_mhz)
 {
-    const int la = a->t.mhz == lit_mhz, lb = b->t.mhz == lit_mhz;
+    const int la = a->t.mhz == lit_mhz && a->w == l->lit_w && a->h == l->lit_h, lb = b->t.mhz == lit_mhz && b->w == l->lit_w && b->h == l->lit_h;
+    const uint64_t pa = (uint64_t)a->w * a->h, pb = (uint64_t)b->w * b->h;
     if (la != lb) return la;
     if (a->preferred != b->preferred) return a->preferred;
+    if (pa != pb) return pa > pb;
+    if (a->w != b->w) return a->w > b->w;
     return a->t.mhz > b->t.mhz;
 }
 
-/* One more, in its place. The list is full: the last one goes. lit_mhz: the rate that is on the screen, which must be in the list. */
+/* One more, in its place. The list is full: the last one goes. lit_mhz: the rate that is on the screen, which must be in the list; the first mode with
+ * that rate is taken for the lit one, so whoever fills the list adds it first. */
 static inline void modes_add(nvc_modelist *l, uint32_t w, uint32_t h, const nvc_timing *t, int preferred, uint32_t lit_mhz)
 {
     nvc_listed x;
     uint32_t i, k;
     if (!w || !h || !modes_usable(t)) return;
-    x.id = 0; x.w = w; x.h = h; x.preferred = preferred != 0; x.t = *t;
+    x.id = 0; x.w = w; x.h = h; x.preferred = preferred != 0; x.t = *t; x.pitch = 0;
+    if (!l->lit_w && t->mhz == lit_mhz) { l->lit_w = w; l->lit_h = h; }
     for (i = 0; i < l->n; i++) {
         if (!modes_same(&l->m[i], w, h, t->mhz)) continue;
         x.preferred |= l->m[i].preferred;
         l->m[i].preferred = x.preferred;
-        if (!modes_before(&x, &l->m[i], lit_mhz)) return;
+        if (!modes_before(l, &x, &l->m[i], lit_mhz)) return;
         for (k = i; k + 1 < l->n; k++) l->m[k] = l->m[k + 1];
         l->n--;
         break;
     }
-    for (i = 0; i < l->n && !modes_before(&x, &l->m[i], lit_mhz); i++) { }
+    for (i = 0; i < l->n && !modes_before(l, &x, &l->m[i], lit_mhz); i++) { }
     if (i >= MODES_MAX) return;
     if (l->n < MODES_MAX) l->n++;
     for (k = l->n - 1; k > i; k--) l->m[k] = l->m[k - 1];
@@ -83,7 +89,7 @@ static inline void modes_add(nvc_modelist *l, uint32_t w, uint32_t h, const nvc_
 static inline void modes_number(nvc_modelist *l)
 {
     uint32_t i, k = 0;
-    for (i = 0; i < l->n && !l->m[i].preferred; i++) if (modes_apart(l->m[i].t.mhz, 60000) < modes_apart(l->m[k].t.mhz, 60000)) k = i;
+    for (i = 0; i < l->n && !l->m[i].preferred; i++) if (l->m[i].w == l->m[0].w && l->m[i].h == l->m[0].h && modes_apart(l->m[i].t.mhz, 60000) < modes_apart(l->m[k].t.mhz, 60000)) k = i;
     if (i == l->n && l->n) l->m[k].preferred = 1;
     if (!l->next) l->next = MODES_FIRST;
     for (i = 0; i < l->n; i++) {

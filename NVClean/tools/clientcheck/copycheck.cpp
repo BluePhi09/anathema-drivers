@@ -52,7 +52,8 @@ int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out) { return -1; }
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *bo) {  }
 int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t bo_offset, uint64_t va, uint64_t size, uint32_t kind) { return -1; }
-int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size) { return -1; }
+static int unmapped;
+int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size) { unmapped++; return 0; }
 int nvc_accel_class_list(nvc_accel_conn *c, uint32_t engines, uint32_t *classes, uint32_t max, uint32_t *n) { return -1; }
 int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *classes, const uint32_t *subchannels, uint32_t n, int first, nvc_accel_chan **out) { return -1; }
 void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch) {  }
@@ -93,6 +94,17 @@ int main()
     CHECK(!card_copy_dead(&c));
     CHECK(once(&c, 1, 0, &ms) && ms < 200);                 // and the next one is by the card again
     CHECK(!once(&c, 0, 50, &ms) && ms < 1000 && card_copy_dead(&c));       // a lost channel: at once
+    /* another size: the twins of the old one are gone, a copy that doesn't fit isn't made; a dead copy keeps its twins mapped */
+    static CardCopy r;
+    make(&r);
+    card_copy_resize(&r, 32, 8, 128);
+    CHECK(r.w == 32 && r.h == 8 && r.pitch == 128 && !r.twin[0].sid && unmapped == 1);
+    r.twin[0].sid = 7; r.twin[0].order = 1;
+    card_copy_resize(&r, 64, 32, 256);
+    { bool twin; const uint64_t n = seqs; CHECK(!card_copy(&r, 7, nullptr, 0, 256, 0, &twin) && seqs == n && !r.dead); }
+    card_copy_resize(&c, 32, 8, 128);
+    CHECK(c.w == 32 && c.twin[0].sid == 7 && c.twin[0].fresh && unmapped == 2);
+    card_copy_resize(nullptr, 1, 1, 4);
     make(&silent);
     CHECK(!once(&silent, 0, 0, &ms) && ms >= 2900 && ms < 6000 && card_copy_dead(&silent));      // a card that never answers: not for ever
     if (!fails) puts("copycheck: ok");
