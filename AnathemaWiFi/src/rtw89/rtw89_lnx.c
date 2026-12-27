@@ -474,11 +474,20 @@ void complete_all(struct completion *c)
 		(void)rtw_os_wait(chan, (end) && (end) - __now < NSEC_PER_SEC ? (end) - __now : NSEC_PER_SEC); } \
 	__ok; })
 
+#define STOOD_NS (NSEC_PER_SEC / 2)		/* so much too late is no ordinary delay */
 unsigned long wait_for_completion_timeout(struct completion *c, unsigned long ms)
 {
 	u64 now = rtw_os_now_ns(), end = ms > 1UL << 40 ? 0 : now + ms * NSEC_PER_MSEC + 1;
-	if (!WAIT(c, c->done, end))
-		return 0;
+	if (!WAIT(c, c->done, end)) {
+		/* The PC stood still over the end of the wait (a paused VM, a long hold of all processors). The answer may be in the card with
+		 * nobody to take it yet: once more, and only once */
+		now = rtw_os_now_ns();
+		if (now - end < STOOD_NS)
+			return 0;
+		end = now + ms * NSEC_PER_MSEC + 1;
+		if (!WAIT(c, c->done, end))
+			return 0;
+	}
 	if (c->done < UINT_MAX / 2)
 		c->done--;
 	now = rtw_os_now_ns();

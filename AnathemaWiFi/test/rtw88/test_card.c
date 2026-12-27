@@ -743,11 +743,16 @@ static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unloc
 static void second_with_beacon(void) { u32 m = mgmt_seen; for (int i = 0; i < 100000 && mgmt_seen == m; i++) usleep(100); second(); }
 /* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it, and gets
  * more time for it (the made-up one never does, as one that lost its state); for all others the station code has to notice */
+#include "../rtw89/stand.h"
+void rtw88_command_taken(bool taken);
+static void commands_unanswered(void) { for (int i = 0; i < 5; i++) rtw88_command_taken(false); }
+static void commands_answered(void) { rtw88_command_taken(true); }
 static void test_ap_silent(void)
 {
 	struct rtw_sta_scan all = { 0 };
 	unsigned long t; u32 seconds = 0;
 	bool own = S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER;
+	test_stand(commands_unanswered, commands_answered);
 	silent = false; feed = true; pthread_create(&t, NULL, air, NULL);
 	lost = 0;
 	for (int i = 0; i < 20; i++) second_with_beacon();

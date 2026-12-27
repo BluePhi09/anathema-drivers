@@ -22,6 +22,9 @@ try() {
 	{ one "$r/$n" "$@" && touch "$r/$n.ok"; rm -rf "${r:?}/$n"; } &
 }
 C=src/rtw88/rtw88_card.c M=src/rtw88/rtw88_mac.c P=src/rtw88/linux/pci.c
+try src/rtw89/rtw89_lnx.c 'an answer that a stand cut off is lost' 'if (now - end < STOOD_NS)' 'if (true)'
+try src/rtw89/rtw89_lnx.c 'every wait is made twice' 'if (now - end < STOOD_NS)' 'if (false)'
+try src/rtw89/rtw89_sta.c 'one look is enough for a silent firmware' 'now - S.silent_at >= NSEC_PER_SEC / 2' 'true'
 try $P 'the bus before the rings are in' 'rtw_pci_reset_trx_ring(rtwdev);' 'rtw88_bus(rtwdev, true); rtw_pci_reset_trx_ring(rtwdev);'
 try $P 'the bus stays on after a stop' 'rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */' ''
 try $P 'the bus goes only after the memory' 'rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */' 'rtw_pci_dma_release(rtwdev, rtwpci); rtw88_bus(rtwdev, false);'
