@@ -37,11 +37,15 @@ MISTAKES = [        # "": in vmd_ring.h
     ("	OSSafeReleaseNULL(b);\n", ""),
     ("	if (opened && provider == pci) {", "	undo(); if (opened && provider == pci) {"),
     ("		if (asleep) return nullptr; ", "		"),
-    ("{ returned(); asleep = false; }", "asleep = false;"),
-    ("		pci->restoreDeviceState();\n", ""),
+    ("{ if (!returned()) return kIOPMAckImplied; asleep = false; }", "asleep = false;"),
+    ("if (!returned()) return kIOPMAckImplied;", "returned();"),
+    ("			pci->restoreDeviceState();\n		} else if", "		} else if"),
+    ("i < 250;", "i < 10;"),
+    ("		if (state >= 0 && !(state & kPCIPMCSPowerStateMask)) {\n", "		if (pm) pci->configWrite16(pm + 4, kPCIPMCSPowerStateD0);\n		if (true) {\n"),
+    (" && !gone)", ")"),
     ("		if (placed()) asleep = true;\n		else {", "		asleep = true; if (0) {"),
     ("d3 = false; pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);", "d3 = false;"),
-    ("running && keep)", "running && d3)"),
+    ("running && keep &&", "running && d3 &&"),
     ("if (!--tries) return false;", "return false;"),
 ]
 if __name__ == "__main__":

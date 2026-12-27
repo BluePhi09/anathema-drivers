@@ -177,15 +177,18 @@ int main() {
 	{   // sleep without S3
 		auto night = [&](AnathemaVMD *d) { d->setPowerState(1, pci); pci->sleeps(); const int was = pci->pmcs; IOPCIAddressSpace a {}; a.es.busNum = d->first;
 			ok(!d->at(a, 0) == (was == 3), "nobody touches the config window in D3, everybody may otherwise"); pci->wakes(); d->setPowerState(2, pci);
-			ok(pci->dead || d->at(a, 0), "the drives' config space is back"); return was; };
+			ok(!d->at(a, 0) == (pci->dead || pci->pmcs), "the drives' config space is back, or closed if the VMD isn't"); return was; };
 		AnathemaVMD *d = begin(); ok(d && !night(d) && !pci->saves && !d->d3, "with S3 all stays as it was"); end(d);
 		platform()->idle = true;
 		d = begin(); ok(d->d3 && night(d) == 3 && night(d) == 3 && !pci->restores && pci->saves == 2, "in D3, twice, back at once"); 
 		pci->odd = 2; ok(night(d) == 3 && d->d3, "two odd answers before sleep are asked again"); end(d);
 		d = begin(); pci->odd = 3; pci->saves = 0; ok(night(d) == 0 && !d->d3 && pci->saves == 1, "odd answers before sleep: it stays on"); pci->odd = 0; ok(night(d) == 0 && pci->saves == 2, "from then on, and the copy is still renewed"); end(d);
 		d = begin(); pci->slow = 4; ok(night(d) == 3 && !pci->pmcs && pci->placed() && !d->d3, "late: written back again"); ok(night(d) == 0, "and stays on from then"); end(d);
+		d = begin(); pci->slow = 60; pci->restores = 0; ok(night(d) == 3 && !pci->pmcs && pci->placed() && !d->d3, "more than a second late: back"); ok(pci->restores == 1, "written back once, not while it still sleeps"); end(d);
 		d = begin(); d->setPowerState(1, pci); d->setPowerState(2, pci); ok(d->d3 && !d->asleep, "a sleep given up halfway"); 
-		d->setPowerState(1, pci); pci->sleeps(); pci->dead = true; pci->wakes(); d->setPowerState(2, pci); ok(!d->d3 && !d->asleep, "never back: it ends, and stays on"); pci->dead = false; pci->on(); pci->restoreDeviceState(); end(d);
+		d->setPowerState(1, pci); pci->sleeps(); pci->dead = true; pci->wakes(); d->setPowerState(2, pci); ok(!d->d3 && d->asleep, "never back: it ends, and the window stays closed");
+		pci->dead = false; pci->on(); const int copies = pci->saves; d->setPowerState(1, pci); ok(pci->saves == copies, "the good copy isn't overwritten with an empty one");
+		pci->wakes(); d->setPowerState(2, pci); ok(!d->asleep && pci->placed(), "back after a later sleep"); end(d);
 		platform()->idle = false; pci->pmcs = 0; platform()->pump();
 	}
 	clean("nothing left after sleeping");

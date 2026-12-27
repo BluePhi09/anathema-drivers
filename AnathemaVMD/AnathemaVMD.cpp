@@ -205,7 +205,7 @@ private:
 	static void fired(OSObject *, void *, IOService *, int);
 	void undo();
 	bool wake();
-	void returned();
+	bool returned();
 	bool placed();
 	void stayOn() { d3 = false; pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0); setProperty("SleepsInD3", false); }
 	bool startBridge();
@@ -306,31 +306,36 @@ bool AnathemaVMD::placed() {
 	return true;
 }
 /* Back from D3: IOPCIFamily has written D0 and our config space once, without looking whether it took. A VMD that needed longer has an empty
- * one then, and every drive behind it would be lost: ask, and have it all written again. A chip that did this once stays on from now on:
- * a warm laptop is better than a start disk that comes back late. */
-void AnathemaVMD::returned() {
-	for (int i = 0; i < 10; i++) {
+ * one then, and every drive behind it would be lost: ask until it says D0, and only then have it all written again. A chip that did this once
+ * stays on from now on: a warm laptop is better than a start disk that comes back late. After 5 s it counts as gone: everything behind us
+ * waits for this answer. */
+bool AnathemaVMD::returned() {
+	for (int i = 0; i < 250; i++) {
 		UInt8 pm = 0;
 		const int state = pci->findPCICapability(kIOPCICapabilityIDPowerManagement, &pm) && pm ? steady(pm + 4) : -1;
-		if (state >= 0 && !(state & kPCIPMCSPowerStateMask) && placed()) {
-			if (i) { LOG("came back late from D3: it stays on in the sleeps to come"); stayOn(); }
-			return;
-		}
-		if (pm) pci->configWrite16(pm + 4, kPCIPMCSPowerStateD0);
+		if (state >= 0 && !(state & kPCIPMCSPowerStateMask)) {
+			if (placed()) {
+				if (i) { LOG("came back late from D3, %d ms: it stays on in the sleeps to come", i * 20); stayOn(); }
+				return true;
+			}
+			pci->restoreDeviceState();
+		} else if (pm) pci->configWrite16(pm + 4, kPCIPMCSPowerStateD0);
 		IOSleep(20);
-		pci->restoreDeviceState();
 	}
-	LOG("not back from D3"); stayOn();
+	LOG("not back from D3: the drives behind it are gone until a restart"); stayOn();
+	return false;
 }
 /* IOPCIFamily has put back our BARs and vectors by now; the VMD's own register isn't among what it saves. */
 IOReturn AnathemaVMD::setPowerState(unsigned long state, IOService *) {
+	const bool gone = asleep;                               /* it never came back from the last sleep: the copy from before is the good one */
 	if (state < 2 && running && d3 && !asleep) {
 		if (placed()) asleep = true;
 		else { LOG("odd answers before sleep: it stays on"); stayOn(); }
 	}
 	/* A copy that can be written back more than once. IOPCIFamily no longer renews such a one by itself, so also when we stay on. */
-	if (state < 2 && running && keep) pci->saveDeviceState(kIOPCIConfigShadowPermanent);
-	if (state == 2 && asleep) { returned(); asleep = false; }
+	if (state < 2 && running && keep && !gone) pci->saveDeviceState(kIOPCIConfigShadowPermanent);
+	/* Not back: the config window stays closed and nothing is switched on. Its BARs may be empty, it would answer at address 0. */
+	if (state == 2 && asleep) { if (!returned()) return kIOPMAckImplied; asleep = false; }
 	if (state == 2 && running && wake()) LOG("on");
 	return kIOPMAckImplied;
 }
