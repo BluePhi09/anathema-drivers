@@ -61,6 +61,8 @@ cc -std=gnu11 -O1 -Wall -Wextra -o "$W/doubtcheck" "$HERE/tools/doubtcheck.c" -l
 "$W/doubtcheck"
 cc -std=gnu11 -O1 -Wall -Wextra -o "$W/plugcheck" "$HERE/tools/plugcheck.c"
 "$W/plugcheck"
+cc -std=gnu11 -O1 -Wall -Wextra -o "$W/modescheck" "$HERE/tools/modescheck.c"
+"$W/modescheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/plugsim"
 "$W/out/nvos/plugsim"
 bash "$HERE/tools/doubtports.sh" "$W/ogkm"

@@ -111,9 +111,12 @@ static void twinDrop(CardCopy *c, uint32_t i)
 
 int card_twin_set(CardCopy *c, const void *owner, uint32_t sid, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch)
 {
-    if (!sid || va & 3 || pitch & 3 || pitch < c->w * 4 || size > kSlotSize - 65536 || size < (uint64_t)pitch * (c->h - 1) + c->w * 4)
-        return AGPU_EINVAL;
+    if (!sid || va & 3 || pitch & 3 || size > kSlotSize - 65536) return AGPU_EINVAL;
     IOLockLock(c->lock);
+    if (pitch < c->w * 4 || size < (uint64_t)pitch * (c->h - 1) + c->w * 4) {      // under the lock: card_copy_resize
+        IOLockUnlock(c->lock);
+        return AGPU_EINVAL;
+    }
     int e = c->dead ? AGPU_ENODEV : AGPU_OK;
     uint32_t at = 0;
     for (uint32_t i = 0; i < kTwins; i++) if (c->twin[i].order < c->twin[at].order) at = i;     // free ones have 0
@@ -289,12 +292,24 @@ uint64_t card_copy_long(CardCopy *c, uint64_t *awayNs, char *who, size_t n)
     return ns;
 }
 
+void card_copy_resize(CardCopy *c, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    if (!c) return;
+    IOLockLock(c->lock);
+    for (uint32_t i = 0; i < kTwins; i++) {
+        if (c->dead) c->twin[i].fresh = true;           // the failed copy may still read it: it stays mapped
+        else twinDrop(c, i);
+    }
+    c->w = width; c->h = height; c->pitch = pitch;
+    IOLockUnlock(c->lock);
+}
+
 bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin)
 {
     *twin = false;
-    if (!c || !c->w || !c->h || to + (uint64_t)c->pitch * c->h > c->litSize) return false;
+    if (!c) return false;
     IOLockLock(c->lock);
-    const bool ok = !c->dead && copyLocked(c, sid, md, off, stride, to, twin);
+    const bool ok = !c->dead && c->w && c->h && to + (uint64_t)c->pitch * c->h <= c->litSize && copyLocked(c, sid, md, off, stride, to, twin);
     IOLockUnlock(c->lock);
     return ok;
 }

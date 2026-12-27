@@ -1658,7 +1658,7 @@ static uint64_t vblPeriodNS(IOFramebuffer *fb, uint64_t current)
 		uint64_t total = (uint64_t)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
 		if (d.pixelClock && total) {
 			uint64_t p = total * 1000000000ull / d.pixelClock;
-			if (p >= 4000000 && p <= 50000000) ns = p;    // 20..250 Hz, else keep 60
+			if (p >= 1800000 && p <= 50000000) ns = p;    // 20..540 Hz, else keep 60
 		}
 	}
 	if (ns != current)

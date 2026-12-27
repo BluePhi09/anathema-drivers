@@ -18,6 +18,7 @@ int mk_vsnprintf(char *b, size_t n, const char *f, va_list ap) { return vsnprint
 mk_mutex *mk_mutex_alloc(void) { mk_mutex *m = calloc(1, sizeof(*m)); pthread_mutex_init(&m->m, NULL); pthread_cond_init(&m->c, NULL); return m; }
 void mk_mutex_free(mk_mutex *m) { free(m); }
 void mk_mutex_lock(mk_mutex *m) { pthread_mutex_lock(&m->m); }
+int mk_mutex_trylock(mk_mutex *m) { return !pthread_mutex_trylock(&m->m); }
 void mk_mutex_unlock(mk_mutex *m) { pthread_mutex_unlock(&m->m); }
 /* as in the kernel a wake-up that comes before the wait is lost, and the lock isn't needed to send one */
 int mk_mutex_sleep(mk_mutex *m, void *ev, uint64_t us)
@@ -51,7 +52,17 @@ void mk_stack_mark(void) {}
 void mk_stack_probe(const char *w) { (void)w; }
 void mk_trace_sync(int a, int b) { (void)a; (void)b; }
 #define SAY(f) void f(const char *fmt, ...) { va_list ap; if (!talk) return; va_start(ap, fmt); printf("%8.3f ", (double)(mk_now_ns() / 1000000 % 10000000) / 1000); vprintf(fmt, ap); va_end(ap); putchar('\n'); }
-SAY(mk_log) SAY(mk_trace) SAY(mk_trace_all) SAY(mk_trace_error) SAY(mk_trace_pin) SAY(mk_trace_pin_error)
+/* the driver's log; the test counts the lines that have `look_for` in them */
+static const char *volatile look_for;
+static volatile int found;
+void mk_log(const char *fmt, ...)
+{
+    char b[512]; va_list ap; const char *f = look_for;
+    va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+    if (f && strstr(b, f)) found++;
+    if (talk) printf("%8.3f %s\n", (double)(mk_now_ns() / 1000000 % 10000000) / 1000, b);
+}
+SAY(mk_trace) SAY(mk_trace_all) SAY(mk_trace_error) SAY(mk_trace_pin) SAY(mk_trace_pin_error)
 
 struct mk_timer { int x; };
 mk_timer *mk_timer_alloc(mk_thread_fn *f, void *a) { (void)f; (void)a; return calloc(1, sizeof(struct mk_timer)); }
@@ -80,18 +91,36 @@ int nvc_sync_lines(void) { return 0; }
 NvBool nvKmsModuleLoad(void) { return 1; }
 void *nvKmsOpen(NvU32 pid, enum NvKmsClientType t, nvkms_per_open_handle_t *p) { (void)pid; (void)t; return p; }
 void nvKmsClose(void *p) { (void)p; }
-/* A set of a head as it reaches the modesetting core: the size it fetches, and where that goes on the monitor. */
+/* the calls under the kernel API. A set of a head as it reaches the modesetting core: the size it fetches, and where that goes on the monitor;
+ * and the core's words about a mode, which go where the request says, if it says so */
+static const char *volatile core_says;
 NvBool nvKmsIoctl(void *p, NvU32 c, NvU64 a, const size_t n)
 {
-    const struct NvKmsSetModeParams *s = (const void *)(NvUPtr)a;
-    NvU32 h;
     (void)p;
-    if (c != NVKMS_IOCTL_SET_MODE || n != sizeof(*s)) return 0;
-    h = (NvU32)__builtin_ctz(s->request.disp[0].requestedHeadsBitMask);
-    core_in = s->request.disp[0].head[h].viewPortSizeIn;
-    if (s->request.disp[0].head[h].viewPortOutSpecified) core_out = s->request.disp[0].head[h].viewPortOut;
-    else { memset(&core_out, 0, sizeof(core_out)); core_out.width = s->request.disp[0].head[h].mode.timings.hVisible; core_out.height = s->request.disp[0].head[h].mode.timings.vVisible; }
+    if (c == NVKMS_IOCTL_VALIDATE_MODE_INDEX) {
+        struct NvKmsValidateModeIndexParams *v = (void *)(uintptr_t)a;
+        if (v->request.pInfoString && core_says) snprintf((char *)(uintptr_t)v->request.pInfoString, v->request.infoStringSize, "%s", core_says);
+        return 1;
+    }
+    if (c != NVKMS_IOCTL_SET_MODE || n != sizeof(struct NvKmsSetModeParams)) return 0;
+    const struct NvKmsSetModeOneDispRequest *d = &((const struct NvKmsSetModeParams *)(uintptr_t)a)->request.disp[0];
+    const NvU32 h = (NvU32)__builtin_ctz(d->requestedHeadsBitMask);
+    core_in = d->head[h].viewPortSizeIn;
+    if (d->head[h].viewPortOutSpecified) core_out = d->head[h].viewPortOut;
+    else { memset(&core_out, 0, sizeof(core_out)); core_out.width = d->head[h].mode.timings.hVisible; core_out.height = d->head[h].mode.timings.vVisible; }
     return 1;
 }
 void nvKmsKapiHandleEventQueueChange(struct NvKmsKapiDevice *d) { (void)d; }
 NvS32 os_string_compare(const char *a, const char *b) { return strcmp(a, b); }
+
+struct run { mk_thread_fn *fn; void *arg; };
+static void *run_it(void *x) { struct run r = *(struct run *)x; free(x); r.fn(r.arg); return NULL; }
+int mk_thread_start(mk_thread_fn *fn, void *arg)
+{
+    struct run *r = malloc(sizeof(*r));
+    pthread_t t;
+    r->fn = fn; r->arg = arg;
+    if (pthread_create(&t, NULL, run_it, r)) { free(r); return -1; }
+    pthread_detach(t);
+    return 0;
+}

@@ -246,9 +246,11 @@ typedef struct {
     uint16_t v_active, v_sync_start, v_sync_end, v_total;
     uint8_t h_sync_pos, v_sync_pos;
 } nvc_mode;
+#include "modes.h"
 
 typedef struct {
     nvc_mode mode;
+    nvc_timing shown;                           /* the monitor's timing; its size is not the picture's when the card scales */
     uint64_t phys;                              /* CPU physical address of the surface (in BAR1) */
     void *va;                                   /* kernel mapping, write-combined */
     uint32_t pitch;
@@ -289,13 +291,20 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
 uint32_t nvc_display_serial(void);
 int nvc_display_seen(void);                 /* a monitor is lit and still there */
-int nvc_display_look(nvc_display *out, int any_size);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: the picture keeps its size, scaled if need be */
+int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: the picture keeps its size, scaled if need be */
 int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
+/* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
+ * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
+int nvc_display_modes(nvc_modelist *l, const nvc_display *d);
+/* Changes to want, a mode of l whose picture has d's size; d is told what is shown then. 0: done. -1: refused, nothing has changed. -2: failed; the mode before is back,
+ * or the screen is dark and nvc_display_look finds the monitor again. */
+int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);

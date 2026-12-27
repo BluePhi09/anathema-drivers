@@ -51,6 +51,8 @@ void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
 bool card_copy_dead(const CardCopy *c) { return !c; }
 uint64_t card_copy_long(CardCopy *, uint64_t *awayNs, char *who, size_t n) { *awayNs = 0; if (n) *who = 0; return 0; }
 void nvc_link_now(uint32_t *gen, uint32_t *lanes) { *gen = 3; *lanes = 16; }
+static uint32_t resized;
+void card_copy_resize(CardCopy *, uint32_t w, uint32_t h, uint32_t pitch) { resized = w * 1000 + h + pitch; }
 static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
 static uint64_t cardSecond;
 static int flips, pictureOver, shownSecond;
@@ -59,8 +61,10 @@ static std::atomic<int> lateMs, dropFlips, dropReports, onScreen, flipTo = -1, u
 static std::atomic<uint64_t> flipAt;
 static void displayRuns(void) { if (flipTo >= 0 && mk_now_ns() >= flipAt) { onScreen = flipTo.load(); flipTo = -1; } }
 static bool flipRefused;
+static std::atomic<int> flipMs;             // how long the call for a flip takes
 static std::atomic<int> copyMs, copying;     // how long a copy waits behind other programs' draws
-uint64_t card_copy_limit_ns(void) { return 3000000000ull; }
+static uint64_t limitNs = 3000000000ull;
+uint64_t card_copy_limit_ns(void) { return limitNs; }
 bool card_copy(CardCopy *, uint32_t, IOMemoryDescriptor *md, uint64_t, uint32_t, uint64_t to, bool *) { if (!cardTo) return false; if (copyMs) { copying = 1; usleep(copyMs * 1000); } displayRuns(); torn += onScreen == (to ? 1 : 0); memcpy(cardTo + to, md->bytes, md->length); return true; }
 void picture_over(void) { pictureOver++; }
 int card_twin_set(CardCopy *c, const void *, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t) { __atomic_add_fetch(&c->asked, 1, __ATOMIC_RELAXED); return 0; }
@@ -88,6 +92,7 @@ uint64_t nvc_display_second(void) { return cardSecond; }
 int nvc_display_flip(int second)
 {
     if (flipRefused || !cardSecond) return -1;
+    if (flipMs) usleep(flipMs * 1000);
     displayRuns();
     flips++; shownSecond = second; unreported = 0;
     if (dropFlips) { dropFlips--; unreported = 1; return 0; }
@@ -337,6 +342,85 @@ int main()
             CHECK(saidLate >= 1 && p->late.shown == 1 && p->late.worstNs >= kScanGiveUpNs);      // and once it came, how late
             scan_destroy(p);                                // only here: what was left behind, or the leak check complains
         }
+        md->release();
+    }
+    /* another size: the first surface is on the screen, nothing is copied while the pipe rests, the newest frame waits and is shown in the new
+       size afterwards; by the card and by the processor; a rest that the card is too slow for ends without a pipe that stands still */
+    for (int byCard = 0; byCard < 2; byCard++) for (int frames = 1; frames < 4; frames++) {
+        onScreen = 0; flipTo = -1; unreported = 0; shownSecond = 0; lateMs = 0; limitNs = 3000000000ull;
+        cardTo = byCard ? (uint8_t *)two : nullptr;
+        memset(two, 0, sizeof two);
+        p = scan_create(two, 128, 128, 512);
+        const auto give = [&](uint32_t w, uint32_t h, uint8_t colour, AnaScanoutFrame *f) {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = w * h * 4;
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, colour, md->length);
+            *f = {};
+            f->sid = 7; f->w = w; f->h = h; f->stride = w * 4; f->format = 0x42475241; f->md = md; f->surface = md;
+            CHECK(scan_show(p, f) == kIOReturnSuccess);
+            return md;
+        };
+        const auto wait = [&](IOMemoryDescriptor *md, AnaScanoutFrame *f) {
+            const uint64_t t0 = realNs();
+            while ((md->getRetainCount() != 1 || !scan_done(p, f->seq)) && realNs() - t0 < 1000000000ull) usleep(50);
+            CHECK(md->getRetainCount() == 1);
+            md->release();
+        };
+        AnaScanoutFrame f;
+        for (int i = 0; i < frames; i++) wait(give(128, 128, 0x40 + i, &f), &f);
+        displayRuns();
+        CHECK(scan_rest(p));
+        displayRuns();
+        CHECK(!onScreen);
+        memset(two, 0, sizeof two);
+        const uint64_t before = scan_shown(p);
+        IOMemoryDescriptor *md = give(64, 32, 0x77, &f);
+        usleep(20000);
+        CHECK(scan_shown(p) == before && !two[0][0] && !two[1][0]);
+        scan_resize(p, 64, 32, 256);
+        CHECK(resized == 64 * 1000 + 32 + 256);
+        scan_resume(p);
+        wait(md, &f);
+        displayRuns();
+        const uint8_t *at = (uint8_t *)two[onScreen];
+        CHECK(scan_shown(p) == before + 1 && at[0] == 0x77 && at[32 * 256 - 1] == 0x77 && !at[32 * 256]);
+        for (int i = 0; i < 4; i++) { wait(give(64, 32, 0x50 + i, &f), &f); displayRuns(); CHECK(((uint8_t *)two[onScreen])[100] == 0x50 + i); }
+        CHECK(scan_home(p));                                // for good: a resume after it starts nothing
+        scan_resume(p);
+        const uint64_t last = scan_shown(p);
+        wait(give(64, 32, 0x60, &f), &f);
+        CHECK(scan_shown(p) == last);
+        scan_destroy(p);
+    }
+    {
+        cardTo = (uint8_t *)two; onScreen = 0; flipTo = -1; unreported = 0; shownSecond = 0;
+        p = scan_create(two, 128, 128, 512);
+        AnaScanoutFrame f = {};
+        const auto show = [&] {
+            IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
+            md->length = sizeof two[0];
+            md->bytes = (uint8_t *)malloc(md->length);
+            memset(md->bytes, 0x44, md->length);
+            f = {};
+            f.sid = 7; f.w = 128; f.h = 128; f.stride = 512; f.format = 0x42475241; f.md = md; f.surface = md;
+            CHECK(scan_show(p, &f) == kIOReturnSuccess);
+            return md;
+        };
+        IOMemoryDescriptor *md = show();
+        while (!scan_done(p, f.seq)) usleep(50);
+        md->release();
+        flipMs = 1500; limitNs = 0;                         // the way home takes 1.5 s, scan_rest waits 1 s
+        CHECK(!scan_rest(p));
+        scan_resume(p);
+        usleep(800000);
+        flipMs = 0; limitNs = 3000000000ull;
+        const uint64_t before = scan_shown(p);
+        md = show();
+        const uint64_t t0 = realNs();
+        while (scan_shown(p) == before && realNs() - t0 < 1000000000ull) usleep(50);
+        CHECK(scan_shown(p) == before + 1);
+        scan_destroy(p);
         md->release();
     }
     if (!fails) puts("pipecheck: ok");
