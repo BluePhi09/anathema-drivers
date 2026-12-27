@@ -8,6 +8,7 @@ static int bad;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
 
 struct Chip {
+	int late;
 	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next, early; uint32_t earlyIn, highIs; bool armed, held;
 	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
 	uint32_t &otg(uint32_t o) { return r[0x34c0 + o + 0x80 * pipe]; }
@@ -48,6 +49,8 @@ static void wr(void *x, uint32_t o, uint32_t v)
 static void dly(void *x, uint32_t us)
 {
 	Chip *c = (Chip *)x;
+	static int waits;
+	if (c->late && ++waits % c->late == 0) us += 3000;        // the processor was elsewhere
 	for (c->us += us; !c->frozen && c->us - c->frameAt >= 16667; c->frameAt += 16667) frame(c);
 	if (!c->frozen && c->us - c->frameAt >= c->earlyIn) scanned(c);
 }
@@ -188,6 +191,10 @@ int main()
 		CHECK(d.mode.hBlank == 280 && d.mode.vBlank == 45 && d.mode.hSyncOff == 88 && d.mode.hSyncW == 44 && d.mode.vSyncOff == 4 && d.mode.vSyncW == 5);
 		CHECK(d.strideBytes == 7680 && d.fwAddr == 0xf400100000ULL);
 		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 147000 && d.mode.pclkKHz < 150000 && c.writes == 0);
+		for (c.late = 100; c.late < 400; c.late += 7) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
+		c.late = 1;                                         // never on time: a rate all the same
+		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 100000 && d.mode.pclkKHz < 200000);
+		c.late = 0;
 		CHECK(adCrc(&d, &rg, &b) == kADOk && c.otg(0x1b68) == 0);
 		CHECK(adFlip(&d, 0xf512345000ULL) == kADOk && !adFlipDone(&d));
 		CHECK(adFlip(&d, 0xf412346000ULL) == kADBusy);

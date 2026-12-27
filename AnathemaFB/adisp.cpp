@@ -104,11 +104,14 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 {
 	if (!d->taken) return kADNoPicture;
 	uint32_t f = hr(d, kFrame), first = 0;
-	uint64_t t0 = 0;
-	// from one change of the counter to the tenth after it; every frame gets 100 ms
-	for (int n = 0; n <= 10; n++) {
+	uint64_t t0 = 0, t = 0;
+	// from one change of the counter to the tenth after it; every frame gets 100 ms. A change seen late, because the processor was elsewhere, is no
+	// end to measure from (3 ms are 4 % at 120 Hz): then the next one, at most 40 in all
+	for (int n = 0, from = -1; n <= 40; n++) {
 		uint32_t g = f;
+		uint64_t before = 0;
 		for (int i = 0; g == f && i < 2000; i++) {
+			before = nowUs(d->io.ctx);
 			d->io.delay(d->io.ctx, 50);
 			g = hr(d, kFrame);
 			if (g == kGone && gone(d)) return kADGone;
@@ -116,9 +119,12 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 		}
 		if (g == f) return kADStuck;
 		f = g;
-		if (!n) { t0 = nowUs(d->io.ctx); first = f; }
+		t = nowUs(d->io.ctx);
+		const bool sharp = t - before < 300;
+		if (from >= 0) { if (n >= from + 10 && (sharp || n >= from + 30)) break; }
+		else if (sharp || n == 10) { from = n; t0 = t; first = f; }
 	}
-	const uint64_t us = nowUs(d->io.ctx) - t0, px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank);
+	const uint64_t us = t - t0, px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank);
 	const uint32_t frames = (f - first) & 0xffffff;
 	if (!us || frames > 1000) return kADStuck;
 	const uint64_t kHz = px * frames * 1000 / us;
