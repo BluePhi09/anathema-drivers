@@ -537,6 +537,9 @@ static void testIrq()
 	CHECK(!idIrqCheck(&d), "bits of the mask that aren't there");
 	s.r[0x44008] = 1;
 	CHECK(idIrqCheck(&d) && idIrq(&d) == kIDEvVblank && !idIrqCheck(&d), "a lost message");
+	idIrq(&d);
+	s.r[0x44008] = 1;
+	CHECK(!idIrqCheck(&d) && idIrq(&d) == kIDEvVblank, "a vblank on its way: nothing had stopped");
 	inGT = 0;
 	s.gone = true;
 	CHECK(!idIrqCheck(&d), "a chip that is gone");

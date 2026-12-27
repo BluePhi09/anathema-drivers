@@ -1108,6 +1108,13 @@ static void interrupts()
 		CHECK(idIrq(&d) == kIDEvVblank && d.dry == 1 && !c.at(c.pi(8)), "underruns counted: %u", d.dry);
 		c.vblank();
 		CHECK(idIrq(&d) == kIDEvVblank && d.dry == 1 && !idIrqCheck(&d), "and only once: %u", d.dry);
+		// looked at between a vblank and its handler: nothing had stopped, and the vblank isn't lost
+		c.vblank();
+		CHECK(idIrq(&d) == kIDEvVblank, "interrupts come");
+		c.vblank();
+		CHECK(!idIrqCheck(&d) && idIrq(&d) == kIDEvVblank, "a vblank on its way");
+		c.vblank();
+		CHECK(!idIrqCheck(&d) && idIrqCheck(&d) && !idIrqCheck(&d), "one whose message got lost: at the second look");
 		// a cause that never clears
 		uint32_t n = 0, ev = 0;
 		while (n < 20000 && !(ev & kIDEvStorm)) { c.vblank(); ev = idIrq(&d, 5); n++; }

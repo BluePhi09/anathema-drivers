@@ -685,7 +685,12 @@ bool idi::gen9IrqCheck(IDisp *d)
 	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
 	const uint32_t saw[6] = {m, rd(d, pipeIrq(d, IMR)), rd(d, pipeIrq(d, IER)), rd(d, pipeIrq(d, IIR)), sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
-	if (m >> 31 && !(m & (masterPipe(d) | MASTER_PCH)) && saw[1] == ~(want ? want | UNDERRUN : 0) && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd) return false;
+	// an event that waits is a lost message only if none came since the last look; else it may just be on its way, and
+	// setting up again would swallow it
+	const bool waits = m & (masterPipe(d) | MASTER_PCH), came = d->irqs != d->irqsLooked;
+	d->irqsLooked = d->irqs;
+	const bool good = m >> 31 && saw[1] == ~(want ? want | UNDERRUN : 0) && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd;
+	if (good && (!waits || came)) return false;
 	for (int i = 0; i < 6; i++) d->irqSaw[i] = saw[i];
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
