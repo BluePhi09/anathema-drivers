@@ -2215,8 +2215,9 @@ void rtw_sta_stop(void)
 void rtw_sta_poll(void)
 {
 	ENTER();
-	/* (while it runs, the driver looks by itself every two seconds) */
-	if (S.registered && !S.dead && S.hw->ops->rfkill_poll)
+	/* (while it runs, the driver looks by itself every two seconds.) A card that was given up and is stopped is looked at too: this is the
+	 * only way back for one that stands still for the switch */
+	if (S.registered && (!S.dead || !S.started) && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
 	if (S.started && !S.dead && rtw_firmware_silent(S.hw)) {
 		rtw_os_log(RTW_LOG_NAME ": the firmware has stopped answering\n");

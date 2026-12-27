@@ -19,6 +19,7 @@ enum { ANX_ROW = 16, ANX_ROW_SECONDS = 5, ANX_ROW_MOST = 640 };
 struct anx_replay_row {
 	uint8_t row[2][ANX_CCMP_NCTR];          /* refused since the last one taken: [0] pairwise key, [1] group key */
 	uint16_t seconds, wait;                 /* WAIT: 0 before the first time */
+	uint64_t at;                            /* anx_replay_row_refused() */
 };
 
 /* a new link */
@@ -54,5 +55,15 @@ static inline int anx_replay_row_second(struct anx_replay_row *r)
 	if (r->wait > ANX_ROW_MOST)
 		r->wait = ANX_ROW_MOST;
 	return 1;
+}
+
+/* both in one, for a driver without a tick of its own where frames come in: a frame refused at NOW (milliseconds) */
+static inline int anx_replay_row_refused(struct anx_replay_row *r, int group, int counter, uint64_t now)
+{
+	anx_replay_row_note(r, group, counter, 0);
+	if (now - r->at < 1000)
+		return 0;
+	r->at = now;
+	return anx_replay_row_second(r);
 }
 #endif

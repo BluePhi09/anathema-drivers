@@ -376,6 +376,7 @@ static const struct { u32 at, set, clear; } done[] = {
 	{ 0x1c15c, 1u << 31, 0 }, { 0x1c180, 1u << 31, 0 } };
 static u32 polled_at, polls;
 static volatile bool vanished; static volatile int last_irqs;	/* off the bus (pulled, no power): reads are all ones, writes go nowhere */
+static volatile bool all_zero;			/* reads are zeros, writes arrive */
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -387,6 +388,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	if (vanished)
 		return ~0u >> (32 - 8 * size);
+	if (all_zero)
+		return 0;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if ((a & ~3u) == 0x30) {
 		u32 at = R(0x30) >> 16 & 0x7ff;
@@ -405,6 +408,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 			R(done[i].at) = (R(done[i].at) & ~done[i].clear) | done[i].set;
 	v = 0;
 	memcpy(&v, card + a, (size_t)size);
+	if (a == 0x60 && (R(0x2d4) >> 4 & 15) != 15)
+		v &= ~2u;					/* the pin of the radio switch: an input only when made one */
 	return v;
 }
 

@@ -5426,6 +5426,11 @@ void ath10k_wmi_event_vdev_resume_req(struct ath10k *ar, struct sk_buff *skb)
 	ath10k_dbg(ar, ATH10K_DBG_WMI, "WMI_VDEV_RESUME_REQ_EVENTID\n");
 }
 
+/* Memory for the firmware, in one piece: the card names how much. Its files
+ * ask for some hundred kilobytes; more than this is no request.
+ */
+#define ATH10K_WMI_CHUNK_MAX	(64 * 1024 * 1024)
+
 static int ath10k_wmi_alloc_chunk(struct ath10k *ar, u32 req_id,
 				  u32 num_units, u32 unit_len)
 {
@@ -5433,6 +5438,13 @@ static int ath10k_wmi_alloc_chunk(struct ath10k *ar, u32 req_id,
 	u32 pool_size;
 	int idx = ar->wmi.num_mem_chunks;
 	void *vaddr;
+
+	if (!unit_len || unit_len > ATH10K_WMI_CHUNK_MAX ||
+	    num_units > ATH10K_WMI_CHUNK_MAX / round_up(unit_len, 4)) {
+		ath10k_warn(ar, "firmware asks for %u x %u bytes of memory: refused\n",
+			    num_units, unit_len);
+		return -EINVAL;
+	}
 
 	pool_size = num_units * round_up(unit_len, 4);
 	vaddr = dma_alloc_coherent(ar->dev, pool_size, &paddr, GFP_KERNEL);
@@ -5695,6 +5707,14 @@ static void ath10k_wmi_event_service_ready_work(struct work_struct *work)
 	/* TODO: Adjust max peer count for cases like WMI_SERVICE_RATECTRL_CACHE
 	 * and WMI_SERVICE_IRAM_TIDS, etc.
 	 */
+
+	for (i = 0; i < num_mem_reqs; ++i) {
+		if (!arg.mem_reqs[i]) {
+			ath10k_warn(ar, "firmware asks for memory %u times and names %d\n",
+				    num_mem_reqs, i);
+			return;
+		}
+	}
 
 	allocated = ath10k_wmi_is_host_mem_allocated(ar, arg.mem_reqs,
 						     num_mem_reqs);

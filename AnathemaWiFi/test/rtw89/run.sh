@@ -53,6 +53,10 @@ for card in 8852C 8852A; do
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $D -I"$O" -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sleep_start.cpp -o "$O/test_sleep_start.o"
 	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sleeping_card,bss_params,test_sleep_start}.o -lpthread -o "$O/test_sleep_start"
 	env ${fw:+RTW89_FW="$fw"} "$O/test_sleep_start"
+	# the radio switch, and a card whose registers read zero for a while
+	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $D -I"$O" -I"$O/inc" -Isrc/iwl -c test/rtw89/test_radio.cpp -o "$O/test_radio.o"
+	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sleeping_card,bss_params,test_radio}.o -lpthread -o "$O/test_radio"
+	env ${fw:+RTW89_FW="$fw"} "$O/test_radio"
 	# RTW89_TRACE_TO=file: the commands of one session of the RTL8852CE, to compare with a trace of Linux
 	[ -z "${RTW89_TRACE_TO:-}" ] || [ $card != 8852C ] || RTW89_FW=$fw RTW89_TRACE=$RTW89_TRACE_TO "$O/test_pci"
 	[ -z "$fw" ] || CARD=$card OBJ=$OBJ O=$O RTW89_FW=$fw bash test/rtw89/mutants_lost.sh

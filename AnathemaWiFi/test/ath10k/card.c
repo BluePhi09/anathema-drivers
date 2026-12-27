@@ -171,7 +171,7 @@ static void wmi_up(u32 id, u16 tag, const void *p, u32 len, u16 tag2, const void
 }
 static void service_ready(void)
 {
-	struct { u8 id[4]; struct wmi_tlv t1; struct wmi_tlv_svc_rdy_ev ev; struct wmi_tlv t2; struct hal_reg_capabilities reg; struct wmi_tlv t3; __le32 map[64]; struct wmi_tlv t4; } __packed m;
+	struct { u8 id[4]; struct wmi_tlv t1; struct wmi_tlv_svc_rdy_ev ev; struct wmi_tlv t2; struct hal_reg_capabilities reg; struct wmi_tlv t3; __le32 map[64]; struct wmi_tlv t4, t5; struct wlan_host_mem_req req; } __packed m;
 	static const u16 has[] = { WMI_TLV_SERVICE_RX_FULL_REORDER, WMI_TLV_SERVICE_STA_PWRSAVE };	/* (no management frames by WMI: none of the firmware files has that) */
 	memset(&m, 0, sizeof m);
 	m.id[0] = (u8)WMI_TLV_SERVICE_READY_EVENTID; put_unaligned_le32(WMI_TLV_SERVICE_READY_EVENTID, m.id);
@@ -185,7 +185,12 @@ static void service_ready(void)
 	m.t3.tag = cpu_to_le16(WMI_TLV_TAG_ARRAY_UINT32); m.t3.len = cpu_to_le16(sizeof m.map);
 	for (u32 i = 0; i < ARRAY_SIZE(has); i++) m.map[has[i] / 4] |= cpu_to_le32(1u << has[i] % 4);	/* (four to a word: so the driver reads it) */
 	m.t4.tag = cpu_to_le16(WMI_TLV_TAG_ARRAY_STRUCT);
-	htc_up(wmi_in, ep_wmi, &m, sizeof m);
+	if (card_sw.wants.says) {
+		m.ev.num_mem_reqs = cpu_to_le32(card_sw.wants.says); m.t4.len = cpu_to_le16(sizeof m.t5 + sizeof m.req);
+		m.t5.tag = cpu_to_le16(WMI_TLV_TAG_STRUCT_WLAN_HOST_MEM_REQ); m.t5.len = cpu_to_le16(sizeof m.req);
+		m.req.req_id = cpu_to_le32(1); m.req.num_units = cpu_to_le32(card_sw.wants.units); m.req.unit_size = cpu_to_le32(card_sw.wants.size);
+	}
+	htc_up(wmi_in, ep_wmi, &m, card_sw.wants.says ? sizeof m : offsetof(typeof(m), t5));
 }
 void card_beacon_now(uint32_t freq)
 {

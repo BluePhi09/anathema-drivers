@@ -5,7 +5,9 @@ import re, sys
 from pathlib import Path
 S = Path(__file__).resolve().parent.parent / "src"
 names = {h.stem: dict(re.findall(r"^#define ((?:rtw|rtw89)_\w+)[ \t]+(\w+)", h.read_text(), re.M)) for h in sorted(S.glob("*/*_names.h"))}
-every = set().union(*names.values())
+own = set(re.findall(r"\b(rtw_sta_\w+)\(", re.sub(r"/\*.*?\*/", "", (S / "rtw89/rtw89_sta.h").read_text(), flags=re.S)))        # also a name that ALL forgot
+if len(own) < 15: sys.exit(f"only {len(own)} functions found in rtw89_sta.h")
+every = own.union(*names.values())
 bad = [f"{h}: {n} is rtw89's own" for h, d in names.items() for n in sorted(every - set(d))]
 seen = {}
 for h, d in names.items():
