@@ -428,7 +428,7 @@ int main(int argc, char **argv) {
 		go(62000);   // a calm minute: the card's own pause (net_card.h) is as short again as after its first fault
 		bellStuck = true; untilReset(); linkWait(12000); wire.clear(); uint64_t h = now; while (now - h < 5000000000ull && wire.empty()) keepQueueing(100);   // until the first frame leaves: this one helped
 		check(!wire.empty(), "frames leave after the reset"); printf("note  helped after %.1f s, %zu frames\n", (now - h) / 1e9, wire.size()); drv->fq->flush();
-		bellStuck = true; double again = untilReset(); check(again <= 8, "after a reset that helped the next one comes after %.1f s, not later", again);
+		bellStuck = true; double again = untilReset(); check(again <= 9, "after a reset that helped the next one comes after %.1f s, not later", again);   // 5 s and the link, up to 3 s and more (MSK 8.0x); a wait that has grown is 10 s and the link
 		linkWait(12000); go(2000); drv->fq->flush(); traffic("after the second reset");
 		stuckForGood = bellStuck = true; untilReset(); double second = untilReset(); linkWait(12000);
 		for (int i = 0; i < 6000 && waiting.size() < 600; i++) queueFrame(serial++);   // the ring is full, new frames wait in the queue and ring no bell: only the watchdog can help
