@@ -28,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "refresh_pace.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
+#include "../AnathemaPlatform/laptop_glue.h"      // edid_external
 #include "irq_client.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -188,6 +189,18 @@ public:
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
 	                       UInt32 *displayType) override;
 	bool builtIn();
+	void monitorSeen(bool there);
+	bool monitorIn;                // at the last look
+	uint64_t goneAt;               // uptime in ms when the monitor was found pulled, 0: it's there, or macOS has been told
+	uint64_t darkAt;               // when the screen went dark, 0: it's lit
+	uint64_t swapAt;               // when macOS was told, late, of a pull whose monitor is back already, 0: nothing to tell
+	uint64_t uptimeMS();
+	uint32_t pullLeft();
+	void monitorBack();
+	uint32_t swapLeft();
+	bool onlyScreen();
+	bool sessionLocked();
+	bool noMonitor();
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
@@ -416,6 +429,91 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 	t->setTimeoutMS(1000);
 }
 
+// AnathemaPlatform looks for it (laptop_glue.h): with the lid closed only a monitor counts that was seen in its socket seconds ago
+#define kReportsUnplug "AnathemaReportsUnplug"
+
+// after every look at the socket: when it was, or nothing if the monitor is gone or nobody can tell
+void AnathemaFB::monitorSeen(bool there)
+{
+	if (there) setProperty(kReportsUnplug, (unsigned long long)(uptimeMS() / 1000), 64);
+	else removeProperty(kReportsUnplug);
+}
+
+uint64_t AnathemaFB::uptimeMS()
+{
+	clock_sec_t s;
+	clock_nsec_t ns;
+	clock_get_system_nanotime(&s, &ns);
+	return s * 1000ull + ns / 1000000;
+}
+
+// Is there no other display macOS could turn to? With the lid shut the laptop's own doesn't count, macOS is about to drop it.
+bool AnathemaFB::onlyScreen()
+{
+	IOPMrootDomain *root = getPMRootDomain();
+	OSObject *shut = root ? root->copyProperty(kAppleClamshellStateKey) : nullptr;
+	const bool lid = shut == kOSBooleanTrue;
+	OSSafeReleaseNULL(shut);
+	if (lid) return true;
+	OSDictionary *matching = IOService::serviceMatching("IODisplayConnect");
+	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
+	bool other = false;
+	while (IOService *e = it && !other ? OSDynamicCast(IOService, it->getNextObject()) : nullptr) other = e->getProvider() != this;
+	OSSafeReleaseNULL(it);
+	return !other;
+}
+
+// Is no desktop open on this computer's screen? Sessions as WindowServer tells the kernel; if it told nothing: not known, no
+bool AnathemaFB::sessionLocked()
+{
+	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+	OSObject *o = root ? root->copyProperty("IOConsoleUsers") : nullptr;
+	OSArray *users = OSDynamicCast(OSArray, o);
+	bool locked = users != nullptr;
+	for (unsigned i = 0; users && i < users->getCount(); i++) {
+		OSDictionary *u = OSDynamicCast(OSDictionary, users->getObject(i));
+		if (!u || (u->getObject("kCGSSessionOnConsoleKey") == kOSBooleanTrue && u->getObject("kCGSessionLoginDoneKey") == kOSBooleanTrue
+		           && u->getObject("CGSSessionScreenIsLocked") != kOSBooleanTrue)) locked = false;
+	}
+	OSSafeReleaseNULL(o);
+	return locked;
+}
+
+// How long macOS still has to believe in a pulled monitor, ms (asked again then). When its last display goes, loginwindow no
+// longer locks for a screen that turns dark, also not for a lid shut later: whoever put the monitor back had the open desktop.
+// So the last one goes only when the screen has been dark for some seconds and the session is locked: right after a login on a
+// busy PC the lock came more than three seconds after the dark
+uint32_t AnathemaFB::pullLeft()
+{
+	const uint64_t kLockFirst = 4000, kLocked = 3000, now = uptimeMS();
+	if (!goneAt) return 0;
+	if (now - goneAt < kLockFirst) return (uint32_t)(kLockFirst - (now - goneAt));
+	if (darkAt && now - darkAt >= kLocked && sessionLocked()) return 0;
+	return onlyScreen() ? 1000 : 0;
+}
+
+// A monitor is in the socket again, or another one. If macOS believed in the old one all the time it hears of the pull first,
+// but not between the dark and the lock: that lock would never come
+void AnathemaFB::monitorBack()
+{
+	if (goneAt && uptimeMS() - goneAt >= 4000 && (!darkAt || sessionLocked())) swapAt = uptimeMS();
+	goneAt = 0;
+	irqClient[1].call();                                       // macOS asks getAttributeForConnection whether one is there
+}
+
+uint32_t AnathemaFB::swapLeft()
+{
+	const uint64_t kSwap = 1500, since = swapAt ? uptimeMS() - swapAt : kSwap;
+	return since < kSwap ? (uint32_t)(kSwap - since) : 0;
+}
+
+// what macOS is told
+bool AnathemaFB::noMonitor()
+{
+	return swapAt || (hw.intel && intelNoMonitor(&hw) && !pullLeft());
+}
+
 void AnathemaFB::startInterrupts()
 {
 	// MSI if the device offers it: index 0 is the legacy line, shared with others
@@ -444,12 +542,14 @@ void AnathemaFB::startInterrupts()
 		FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
 		setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
 	}
+	monitorSeen(intelMonitorThere(&hw));
 	if (uint32_t ms = intelLookAgain(&hw)) plugTimer->setTimeoutMS(ms);
 }
 
 void AnathemaFB::stopInterrupts()
 {
 	if (!plugTimer) return;
+	monitorSeen(false);
 	if (irqSource) {
 		intelIrqEnable(&hw, false);
 		irqSource->disable();
@@ -488,23 +588,36 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
 	int r = 0;
+	fb->monitorIn = false;
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
 		AnathemaFB *fb = (AnathemaFB *)o;
 		if (fb->poweredOff) return kIOReturnSuccess;
 		*(int *)res = fb->plugAsked || intelSocketsChanged(&fb->hw) ? intelReplug(&fb->hw) : 5;
+		fb->monitorIn = intelMonitorThere(&fb->hw);
 		return kIOReturnSuccess;
 	};
 	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
 	else look(fb, &r, nullptr, nullptr, nullptr);
+	fb->monitorSeen(fb->monitorIn);                            // before macOS hears of it
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
-	if (uint32_t ms = intelLookAgain(&fb->hw)) fb->plugTimer->setTimeoutMS(ms);
-	if (r > 3) return;                                         // still no monitor, or nothing has changed
-	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
-	if (r == 3) {
-		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+	if (r == 1) fb->goneAt = fb->uptimeMS();
+	if (fb->swapAt && (r == 1 || !fb->swapLeft())) {           // pulled again meanwhile: macOS needs its display for the lock
+		fb->swapAt = 0;
 		fb->irqClient[1].call();
 	}
+	if (r == 3) {
+		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+		fb->monitorBack();
+	}
+	const uint32_t swap = fb->swapLeft(), left = swap ? swap : fb->pullLeft(), ms = intelLookAgain(&fb->hw);
+	if (left || ms) fb->plugTimer->setTimeoutMS(left && (!ms || left < ms) ? left : ms);
+	if (r > 3 && fb->goneAt && !left) {                        // dark and locked by now
+		fb->goneAt = 0;
+		fb->irqClient[1].call();
+	}
+	if (r > 3) return;                                         // still no monitor, or nothing to tell
+	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "a monitor");
 }
 
 IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
@@ -856,6 +969,7 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
+	if (hw.intel) monitorSeen(false);                          // it may be pulled now, and nobody looks
 	FB_LOG("sleep: output %u off", hw.head);
 }
 
@@ -868,6 +982,7 @@ void AnathemaFB::hardwareWake()
 	          intelSetsModes(&hw) && intelPower(&hw, true);
 	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;
+	if (plugTimer) plugTimer->setTimeoutMS(2000);              // pulled during the sleep: no interrupt told
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
 
@@ -954,6 +1069,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
 		}
 	}
+	if (attribute == kIOPowerAttribute) darkAt = value >= 2 ? 0 : darkAt ? darkAt : uptimeMS();
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {
@@ -979,10 +1095,12 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 }
 
 // This adapter has a laptop's panel with a backlight in the ACPI tables: AnathemaPlatform's service "backlight" says
-// which adapter that is (device and function on bus 0).
+// which adapter that is (device and function on bus 0). Not a monitor in a socket of its own that is watched: idisp drives a
+// single pipe, so the panel is off and shows nothing of it.
 bool AnathemaFB::builtIn()
 {
 	if (!hw.pci || hw.pci->getBusNumber()) return false;
+	if (hw.kind == kFBIntelHSW && intelSeesUnplug(&hw) && edid_external(hw.edid, hw.edidLen)) return false;
 	OSDictionary *matching = IOService::nameMatching("backlight");
 	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
 	OSSafeReleaseNULL(matching);
@@ -1012,7 +1130,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	switch (attribute) {
 	case kConnectionEnable:
 	case kConnectionCheckEnable:
-		if (value) *value = !(hw.intel && intelNoMonitor(&hw));
+		if (value) *value = !noMonitor();
 		return kIOReturnSuccess;
 	case kConnectionFlags:
 		if (value) *value = builtIn() ? kIOConnectionBuiltIn : 0;

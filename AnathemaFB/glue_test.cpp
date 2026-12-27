@@ -80,6 +80,11 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static bool there = true;
+static bool intelMonitorThere(FBHW *) { return there; }
+static bool empty;
+static bool intelNoMonitor(FBHW *) { return empty; }
+#define kReportsUnplug "AnathemaReportsUnplug"
 static bool changed;
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
@@ -113,7 +118,19 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
-	bool poweredOff = false;
+	bool poweredOff = false, monitorIn = false, seen = false;
+	void monitorSeen(bool there) { seen = there; }
+	uint64_t goneAt = 0, ms = 5000;
+	uint64_t uptimeMS() { return ms; }
+	uint64_t darkAt = 0, swapAt = 0;
+	bool only = false;
+	bool onlyScreen() { return only; }
+	bool locked = true;
+	bool sessionLocked() { return locked; }
+	uint32_t pullLeft();
+	void monitorBack();
+	uint32_t swapLeft();
+	bool noMonitor();
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
@@ -231,6 +248,147 @@ static void testPlugAsleep()
 	lookIn = 0;
 }
 
+// macOS hears of a pulled monitor and of one that came, not of one that was back before anybody was told
+static void testPlugTold()
+{
+	AnathemaFB fb;
+	IOTimerEventSource t;
+	Listener l;
+	void *ref;
+	fb.plugTimer = &t;
+	fb.hw.kind = kFBIntelHSW;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
+	const int says[5] = {4, 3, 2, 4, 5}, calls[5] = {0, 1, 1, 1, 1};
+	for (int i = 0; i < 5; i++) {
+		fb.plugAsked = true;
+		replugSays = says[i];
+		AnathemaFB::plugSettled(&fb, &t);
+		CHECK(l.calls == calls[i]);
+	}
+	// pulled: the lid's rule hears of it at once, macOS four seconds later, once
+	const int before = l.calls;
+	replugSays = 1;
+	lookIn = 9000;                                             // the next look is later than macOS has to hear
+	fb.plugAsked = true;
+	there = false;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen && l.calls == before && fb.pullLeft() == 4000 && t.ms == 4000);
+	replugSays = 4;
+	fb.ms += 3999;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before && fb.pullLeft() == 1);
+	fb.ms += 1;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 1 && !fb.pullLeft());
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 1);
+	// put back before macOS heard: told of a monitor, never that it was gone
+	replugSays = 1;
+	fb.plugAsked = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	replugSays = 3;
+	there = true;
+	fb.plugAsked = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 2 && !fb.pullLeft());
+	replugSays = 4;
+	fb.ms += 9000;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 2);
+	// the lid's rule: seen at this look, or not; asleep nobody looks
+	CHECK(fb.seen);
+	there = false;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen);
+	there = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(fb.seen);
+	fb.poweredOff = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen);
+	fb.poweredOff = false;
+	// the only screen: macOS keeps it until it was dark for three seconds, however long that takes
+	fb.hw.intel = (decltype(fb.hw.intel))&fb;
+	int calls1 = l.calls;
+	auto look = [&](int says, uint64_t later) { replugSays = says; fb.ms += later; fb.plugAsked = true; AnathemaFB::plugSettled(&fb, &t); };
+	fb.only = empty = true;
+	there = false;
+	lookIn = 0;
+	look(1, 0);
+	look(4, 4000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	look(4, 600000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	fb.darkAt = fb.ms;
+	look(4, 2999);
+	CHECK(l.calls == calls1 && !fb.noMonitor());
+	fb.locked = false;                                         // a slow lock: macOS keeps the screen until it's there
+	look(4, 60000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	fb.locked = true;
+	look(4, 1);
+	CHECK(l.calls == calls1 + 1 && fb.noMonitor());
+	fb.darkAt = 0;                                             // lit by a key: it stays told
+	look(4, 1000);
+	CHECK(l.calls == calls1 + 1 && fb.noMonitor());
+	empty = false;
+	there = true;
+	look(3, 1000);
+	CHECK(l.calls == calls1 + 2 && !fb.noMonitor() && !fb.swapAt);
+	// back while macOS still believed in it: gone for a moment, then there, since it may be another one
+	empty = true;
+	look(1, 1000);
+	look(4, 9000);
+	CHECK(l.calls == calls1 + 2);
+	empty = false;
+	look(3, 1000);
+	CHECK(l.calls == calls1 + 3 && fb.noMonitor() && t.ms == 1500 && fb.seen);
+	look(5, 1499);
+	CHECK(l.calls == calls1 + 3 && fb.noMonitor() && t.ms == 1);
+	look(5, 1);
+	CHECK(l.calls == calls1 + 4 && !fb.noMonitor());
+	// back between the dark and the lock: macOS hears of no pull; lit or locked it does
+	for (int i = 0; i < 3; i++) {
+		empty = true;
+		fb.darkAt = i < 2 ? fb.ms : 0;
+		fb.locked = i == 1;
+		look(1, 0);
+		fb.ms += 4000;
+		if (i == 1) fb.darkAt = fb.ms;
+		empty = false;
+		look(3, 0);
+		CHECK(!!fb.swapAt == (i > 0) && fb.noMonitor() == (i > 0));
+		look(5, 1500);
+		CHECK(!fb.swapAt && !fb.noMonitor());
+	}
+	// pulled again while macOS thinks it gone: it has its display back at once, for the lock
+	fb.darkAt = 0;
+	fb.locked = false;
+	empty = true;
+	look(1, 0);
+	empty = false;
+	look(3, 5000);
+	CHECK(fb.swapAt && fb.noMonitor());
+	empty = true;
+	calls1 = l.calls;
+	look(1, 100);
+	CHECK(l.calls == calls1 + 1 && !fb.swapAt && !fb.noMonitor());
+	empty = false;
+	look(3, 1000);
+	fb.locked = true;
+	calls1 = l.calls - 4;
+	// another screen, or dark already: as before
+	fb.only = false;
+	empty = true;
+	look(1, 0);
+	look(4, 4000);
+	CHECK(l.calls == calls1 + 5 && fb.noMonitor());
+	fb.hw.intel = nullptr;
+	empty = false;
+	replugSays = 3;
+	fb.unregisterInterrupt(ref);
+}
+
 static void testEdidBlock()
 {
 	AnathemaFB fb;
@@ -266,6 +424,7 @@ int main()
 	testClient();
 	testStartRefused();
 	testPlugAsleep();
+	testPlugTold();
 	testEdidBlock();
 	printf("glue: ok\n");
 }

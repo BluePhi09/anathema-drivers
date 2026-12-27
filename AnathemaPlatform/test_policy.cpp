@@ -26,7 +26,7 @@ static void lid() {
       assert(p.step(false, true, true, 1001) == kLidLight); }
     { LidPolicy p; int n = 0; p.step(false, true, false, 0); p.step(true, true, false, 1); p.step(false, true, false, 2);
       p.step(true, true, true, 3); for (int s = 4; s < 1000; s++) n += p.step(true, true, false, s) == kLidDark;
-      assert(n == LidPolicy::kMostAsks - 1); }                                      // each closing counts anew
+      assert(n == 8 + LidPolicy::kMostAsks - 1); }                              // each closing counts anew: every 8 s for a minute, then as below
     { LidPolicy p; int n = 0; p.step(true, true, false, 0); p.step(false, true, false, 1); p.step(true, true, false, 2);
       for (int s = 3; s < 1000; s++) n += p.step(true, true, false, s) == kLidDark;
       p.step(false, true, false, 1000); p.step(true, true, false, 1001);
@@ -38,6 +38,33 @@ static void lid() {
       p.step(false, true, false, 10000); assert(p.step(true, true, false, 10001) == kLidDark); }
     { LidPolicy p; p.step(false, true, false, 0); p.step(true, true, false, 1);    // a display plugged in while closed
       for (int s = 2; s < 1000; s++) assert(p.step(true, true, true, s) == kLidNothing); }
+    // the other display is pulled while the lid is closed: dark at the next look, whatever was before
+    { LidPolicy p; p.step(false, true, true, 1); assert(p.step(true, true, true, 2) == kLidNothing && p.step(true, true, false, 3) == kLidDark);
+      assert(p.step(true, true, false, 4) == kLidNothing && p.step(true, true, false, 63) == kLidDark); }
+    // WindowServer starts anew at the pull and lights the screen each time: dark again within 8 s for a minute, then as ever
+    { LidPolicy p; p.step(false, true, true, 1); p.step(true, true, true, 2); int n = 0, late = 0, prev = 100;
+      for (int s = 100; s < 160; s++) if (p.step(true, true, false, s) == kLidDark) { assert(s - prev <= 8); prev = s; n++; }
+      assert(n == 8 && prev == 156);
+      for (int s = 160; s < 2000; s++) if (p.step(true, true, false, s) == kLidDark) { assert(s - prev >= 60); prev = s; late++; }
+      assert(late == 2); }
+    { LidPolicy p; assert(p.step(true, true, true, 1) == kLidNothing && p.step(true, true, true, 2) == kLidNothing);     // closed at the start
+      assert(p.step(true, true, false, 3) == kLidDark); }
+    { LidPolicy p; assert(p.step(true, true, true, 1) == kLidNothing && p.step(true, true, false, 2) == kLidDark); }
+    { LidPolicy p; assert(p.step(true, true, false, 1) == kLidNothing && p.step(true, true, true, 9) == kLidNothing);    // the display came later
+      assert(p.step(true, true, false, 10) == kLidDark); }
+    { LidPolicy p; p.step(false, true, true, 0); int n = 0;                         // in and out: no last time
+      for (int s = 1; s < 100; s++) n += p.step(true, true, s % 2 != 0, s) == kLidDark;
+      assert(n == 49); }
+    { LidPolicy p; p.step(false, true, true, 0); p.step(true, true, true, 1);       // pulled while the display is off: dark once it is lit
+      for (int s = 2; s < 50; s++) assert(p.step(true, false, false, s) == kLidNothing);
+      assert(p.step(true, true, false, 50) == kLidDark); }
+    { LidPolicy p; p.step(false, true, true, 0); p.step(true, true, true, 1); p.woke(100);      // a wake: the display is found again, or it was pulled
+      for (int s = 100; s < 110; s++) assert(p.step(true, true, false, s) == kLidNothing);
+      assert(p.step(true, true, true, 110) == kLidNothing && p.step(true, true, true, 200) == kLidNothing);
+      p.woke(300); for (int s = 300; s < 315; s++) assert(p.step(true, true, false, s) == kLidNothing);
+      assert(p.step(true, true, false, 315) == kLidDark); }
+    { LidPolicy p; p.step(true, true, true, 1); p.step(false, true, true, 2); p.step(true, true, false, 3);     // of this closing only
+      assert(p.step(true, true, false, 4) == kLidNothing); }
 }
 static uint64_t now = 1000;
 static bool read(EmptyPolicy &p, int percent, bool critical = false, int other = -1, uint32_t mv = 11000, bool discharging = true, bool online = false) {

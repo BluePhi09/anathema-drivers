@@ -161,7 +161,9 @@ uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
 int intelReplug(FBHW *h);
-bool intelNoMonitor(FBHW *h);           // started without one: what macOS draws goes nowhere yet
+bool intelNoMonitor(FBHW *h);           // started without one, or it was pulled: what macOS draws goes nowhere
+bool intelSeesUnplug(FBHW *h);          // a pulled monitor can be noticed here
+bool intelMonitorThere(FBHW *h);        // and it isn't pulled, as far as the chip says now
 uint32_t intelLookAgain(FBHW *h);       // ms until the next look at the sockets, 0: the interrupt says when
 bool intelSocketsChanged(FBHW *h);
 // the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)
