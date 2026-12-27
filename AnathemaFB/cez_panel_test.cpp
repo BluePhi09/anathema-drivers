@@ -177,8 +177,14 @@ int main()
 		if (k) amdFlipServer(&h, false);
 		sw("gone=0"); if (k) software(20); live(1500); OK(!A(&h)->p.d.dead);
 		if (k) { live(700); OK(seen(20)); amdFlipServer(&h, true); }
-		for (int i = 30; i < 40; i++) { OK(show(i)); OK(seen(i)); } down();
+		for (int i = 30; i < 40; i++) { OK(show(i)); OK(seen(i)); }
+		amdFlipServer(&h, false); software(41); live(700); OK(seen(41) && panel().offset == HOME); amdStop(&h); OK(panel().offset == HOME); down();
 	}
+	// away while the screen is off, and while flips were given up
+	{ OK(up("away while the screen is off")); const uint32_t l0 = panel().lamp; OK(show(1)); OK(amdPower(&h, false)); sw("gone=1"); show(2); live(1500); OK(A(&h)->p.d.dead);
+	  sw("gone=0"); live(1500); OK(!A(&h)->p.d.dead && black() && !panel().lamp); show(3); OK(black()); OK(amdPower(&h, true)); live(300); OK(seen(3) && panel().lamp == l0); OK(show(4) && seen(4)); down(); }
+	OK(up("away while stuck")); OK(show(1)); sw("noflip=-1"); show(2, false); live(300); OK(A(&h)->p.stuck); sw("gone=1"); show(3); live(1500); sw("noflip=0"); sw("gone=0"); live(300); live(1500);
+	OK(!A(&h)->p.d.dead); for (int i = 4; i < 9; i++) { OK(show(i)); OK(seen(i)); } OK(!A(&h)->p.stuck); down();      // frame 3 had no card to go to
 	// it comes back dark: nothing is written to it
 	OK(up("back, but dark")); OK(show(1)); sw("gone=1"); show(2); live(1500); sw("gone=0"); sw("dark=1"); { const uint32_t w = writes; live(3000); show(3); OK(writes == w && A(&h)->p.d.dead); } down();
 
