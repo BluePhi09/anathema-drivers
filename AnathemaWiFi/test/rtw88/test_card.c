@@ -332,7 +332,7 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls, lies, lie; static bool deaf_reg;
+static u32 polled_at, polls, lies, lie; static bool deaf_reg, two_radios;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -448,7 +448,7 @@ struct ieee80211_sta *rtw88_station(void);
 static int probe(void)
 {
 	on = false; memset(card, 0, sizeof card); reset_card(); memset(txhw, 0, sizeof txhw); rxhw = 0;
-	R(0xf0) = 1u << 12; R(0x04) = 1u << 17;
+	R(0xf0) = 1u << 12 | (u32)two_radios << 27; R(0x04) = 1u << 17;
 	return rtw_sta_probe(NULL, 0x10ec, C->id, 0x10ec, C->id, &ev, NULL);
 }
 

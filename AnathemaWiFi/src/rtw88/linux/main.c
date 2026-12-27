@@ -1927,7 +1927,8 @@ static int rtw_chip_parameter_setup(struct rtw_dev *rtwdev)
 	hal->chip_version = rtw_read32(rtwdev, REG_SYS_CFG1);
 	hal->cut_version = BIT_GET_CHIP_VER(hal->chip_version);
 	hal->mp_chip = (hal->chip_version & BIT_RTL_ID) ? 0 : 1;
-	if (hal->chip_version & BIT_RF_TYPE_ID) {
+	/* ANX: not for a chip that has only one: its second radio has no tables */
+	if (hal->chip_version & BIT_RF_TYPE_ID && chip->rf_tbl[RF_PATH_B]) {
 		hal->rf_type = RF_2T2R;
 		hal->rf_path_num = 2;
 		hal->antenna_tx = BB_PATH_AB;
