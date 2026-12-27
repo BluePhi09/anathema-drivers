@@ -18,6 +18,8 @@ static void nap(int ms) { usleep((useconds_t)(ms * 1000 / SPEED)); }
 enum { SOCKETS = 4 };
 static volatile struct { int there, noedid; NvU32 w, h; } sock[SOCKETS];
 static volatile int asks, sets, fail_sets, lose_flips, pull_in_set = -1, freed;
+static struct NvKmsSize core_in;       /* what reached the modesetting core at the last set */
+static struct NvKmsRect core_out;
 static volatile NvU32 mask, last_sw, last_dw, last_dh, on_heads;
 static void (*volatile cb)(const struct NvKmsKapiEvent *);
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
@@ -76,9 +78,22 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
         report(which(c->modeSetConfig.displays[0]));                    /* the link's training stirs up a report of its own */
         if (pull_in_set >= 0) { plugit(pull_in_set, 0); pull_in_set = -1; }
         if (fail_sets) return 0;
+        {   /* kapi's part: the head fetches the mode's size, whatever the layer has */
+            struct NvKmsSetModeParams *s = calloc(1, sizeof(*s));
+            const struct NvKmsKapiDisplayModeTimings *t = &c->modeSetConfig.mode.timings;
+            s->request.disp[0].requestedHeadsBitMask = 1u << h;
+            s->request.disp[0].head[h].mode.timings.hVisible = t->hVisible; s->request.disp[0].head[h].mode.timings.vVisible = t->vVisible;
+            s->request.disp[0].head[h].viewPortSizeIn.width = t->hVisible; s->request.disp[0].head[h].viewPortSizeIn.height = t->vVisible;
+            nvkms_ioctl_from_kapi_try_pmlock(&(struct nvkms_per_open){ 0 }, NVKMS_IOCTL_SET_MODE, s, sizeof(*s));
+            free(s);
+            /* seen on a RTX 3070: a chip with a scaler behind the head has none for a layer, NVKMS turns the set down */
+            if (l->srcWidth != l->dstWidth || l->srcHeight != l->dstHeight || l->dstX || l->dstY || core_in.width != l->srcWidth || core_in.height != l->srcHeight) {
+                r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; return 0;
+            }
+            if (core_out.x + core_out.width > t->hVisible || core_out.y + core_out.height > t->vVisible) { printf("plugsim: a picture outside the monitor\n"); bad++; }
+        }
         on_heads |= 1u << h;
-        last_sw = l->srcWidth; last_dw = l->dstWidth; last_dh = l->dstHeight;
-        if ((NvU32)l->dstX + l->dstWidth > c->modeSetConfig.mode.timings.hVisible || (NvU32)l->dstY + l->dstHeight > c->modeSetConfig.mode.timings.vVisible) { printf("plugsim: a picture outside the monitor\n"); bad++; }
+        last_sw = core_in.width; last_dw = core_out.width; last_dh = core_out.height;
         return 1;
     }
     { struct NvKmsKapiEvent e; memset(&e, 0, sizeof(e)); e.type = NVKMS_EVENT_TYPE_FLIP_OCCURRED; e.u.flipOccurred.head = h; e.u.flipOccurred.layer = NVKMS_KAPI_LAYER_PRIMARY_IDX;

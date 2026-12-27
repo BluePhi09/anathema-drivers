@@ -80,6 +80,18 @@ int nvc_sync_lines(void) { return 0; }
 NvBool nvKmsModuleLoad(void) { return 1; }
 void *nvKmsOpen(NvU32 pid, enum NvKmsClientType t, nvkms_per_open_handle_t *p) { (void)pid; (void)t; return p; }
 void nvKmsClose(void *p) { (void)p; }
-NvBool nvKmsIoctl(void *p, NvU32 c, NvU64 a, const size_t n) { (void)p; (void)c; (void)a; (void)n; return 0; }
+/* A set of a head as it reaches the modesetting core: the size it fetches, and where that goes on the monitor. */
+NvBool nvKmsIoctl(void *p, NvU32 c, NvU64 a, const size_t n)
+{
+    const struct NvKmsSetModeParams *s = (const void *)(NvUPtr)a;
+    NvU32 h;
+    (void)p;
+    if (c != NVKMS_IOCTL_SET_MODE || n != sizeof(*s)) return 0;
+    h = (NvU32)__builtin_ctz(s->request.disp[0].requestedHeadsBitMask);
+    core_in = s->request.disp[0].head[h].viewPortSizeIn;
+    if (s->request.disp[0].head[h].viewPortOutSpecified) core_out = s->request.disp[0].head[h].viewPortOut;
+    else { memset(&core_out, 0, sizeof(core_out)); core_out.width = s->request.disp[0].head[h].mode.timings.hVisible; core_out.height = s->request.disp[0].head[h].mode.timings.vVisible; }
+    return 1;
+}
 void nvKmsKapiHandleEventQueueChange(struct NvKmsKapiDevice *d) { (void)d; }
 NvS32 os_string_compare(const char *a, const char *b) { return strcmp(a, b); }

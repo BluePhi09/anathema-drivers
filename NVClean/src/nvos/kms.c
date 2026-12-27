@@ -227,9 +227,29 @@ static const char *ioctl_name(NvU32 cmd)
     }
 }
 
+/* A picture of another size than the monitor's mode is scaled by the head: it fetches w x h and puts them at out. kapi always asks for the
+ * mode's size and has no word for this; the scaler of a layer is no way, as NVKMS reports none on a chip whose heads have one (Turing and
+ * later: seen on a RTX 3070, the mode set is turned down). So it is written into kapi's mode set on its way. w 0: nothing to scale. */
+static struct { NvU32 head, w, h; plug_rect out; } head_view;
+
+static void scale_head(struct NvKmsSetModeParams *m)
+{
+    struct NvKmsSetModeOneDispRequest *d = &m->request.disp[0];
+    struct NvKmsSetModeOneHeadRequest *r = &d->head[head_view.head];
+    if (!head_view.w || !(d->requestedHeadsBitMask & 1u << head_view.head)) return;
+    r->viewPortSizeIn.width = (NvU16)head_view.w;
+    r->viewPortSizeIn.height = (NvU16)head_view.h;
+    r->viewPortOut.x = (NvU16)head_view.out.x;
+    r->viewPortOut.y = (NvU16)head_view.out.y;
+    r->viewPortOut.width = (NvU16)head_view.out.w;
+    r->viewPortOut.height = (NvU16)head_view.out.h;
+    r->viewPortOutSpecified = NV_TRUE;
+}
+
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *p, NvU32 cmd, void *params, const size_t size)
 {
     NvBool r;
+    if (cmd == NVKMS_IOCTL_SET_MODE && size == sizeof(struct NvKmsSetModeParams)) scale_head(params);
     /* before the call, so that the synchronous record names the call the machine was in (numbers: nvkms-api.h) */
     if (cmd == NVKMS_IOCTL_GET_NEXT_EVENT) mk_trace("nvkms: next event");
     else mk_trace_all("nvkms ioctl %u (%s)", cmd, ioctl_name(cmd));
@@ -426,10 +446,10 @@ static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 o
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
                     const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh)
 {
-    const plug_rect at = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
     struct NvKmsKapiHeadRequestedConfig *h = &req->headRequestedConfig[head];
     struct NvKmsKapiLayerRequestedConfig *l = &h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
     NvU32 i;
+    int ok;
     mk_memset(req, 0, sizeof(*req));
     mk_memset(reply, 0, sizeof(*reply));
     req->headsMask = 1u << head;
@@ -456,12 +476,16 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     l->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
     l->config.srcWidth = (NvU16)sw;
     l->config.srcHeight = (NvU16)sh;
-    l->config.dstX = (NvS16)at.x;
-    l->config.dstY = (NvS16)at.y;
-    l->config.dstWidth = (NvU16)at.w;
-    l->config.dstHeight = (NvU16)at.h;
+    l->config.dstWidth = (NvU16)sw;
+    l->config.dstHeight = (NvU16)sh;
     l->config.minPresentInterval = 1;
-    return kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    head_view.head = head;
+    head_view.out = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
+    head_view.h = sh;
+    head_view.w = sw != best->timings.hVisible || sh != best->timings.vVisible ? sw : 0;
+    ok = kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    head_view.w = 0;
+    return ok;
 }
 
 /* a flip is the same request with nothing changed but the primary layer's surface */
