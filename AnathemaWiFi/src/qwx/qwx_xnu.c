@@ -514,6 +514,7 @@ qwx_card_dead(struct qwx_softc *sc)
 	set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
 }
 
+int qwx_card_is_dead(struct qwx_softc *sc) { return test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) != 0; }
 uint64_t qwx_card_tx_errors(struct qwx_softc *sc) { return sc->sc_ic.ic_if.if_oerrors; }
 
 void

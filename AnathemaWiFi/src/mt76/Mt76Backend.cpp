@@ -229,6 +229,7 @@ public:
 	AnxMt76Target *target = nullptr;
 	int irqIndex = -1;
 	volatile bool up = false;
+	bool fwDied = false;                    /* it said so before the card was up; under evLock */
 	uint32_t chipId = 0, chipRev = 0;
 	const struct anx_mt76_fw_image *patchFile = nullptr, *ramFile = nullptr;
 	char fwVersion[64] = {};
@@ -1708,6 +1709,9 @@ int Mt76Backend::start()
 	if (!dmaDisable())
 		goto out;
 	resetRings();
+	IOLockLock(evLock);
+	fwDied = false;
+	IOLockUnlock(evLock);
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	anaStormOver(&storm, pci, irq);
@@ -1728,7 +1732,14 @@ int Mt76Backend::start()
 			return kWiFiErrRadioOff;
 		}
 	}
-	up = true;
+	IOLockLock(evLock);
+	up = !fwDied;                           /* in one step: an assert is either seen here or posted by handleEvent() */
+	IOLockUnlock(evLock);
+	if (!up) {
+		LOG("the firmware failed while it was being started");
+		r = kWiFiErrIO;
+		goto out;
+	}
 	LOG("%s ready (chip 0x%04x rev 0x%02x)", chipId == 0x7922 ? "MT7922" : "MT7921", chipId, chipRev);
 	return kWiFiOK;
 out:
@@ -1989,11 +2000,19 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 			post(EV_BEACON_LOSS);           /* the control thread knows whether the machine stood still */
 		return;
 	case MCU_EVENT_COREDUMP:
-		if (up) {
+	{
+		IOLockLock(evLock);
+		bool tell = up || !fwDied;              /* a dump comes in many pieces */
+		if (up)
+			events |= EV_FW_ERROR;
+		else
+			fwDied = true;                  /* start() looks at it before the card counts as up */
+		IOLockWakeup(evLock, &events, false);
+		IOLockUnlock(evLock);
+		if (tell)
 			LOG("firmware assert: %.*s", (int)(n > 80 ? 80 : n), (const char *)d);
-			post(EV_FW_ERROR);
-		}
 		return;
+	}
 	case MCU_EVENT_SCHED_SCAN_DONE: case MCU_EVENT_DBG_MSG: case MCU_EVENT_TX_DONE: case MCU_EVENT_RSSI_NOTIFY:
 	case MCU_EVENT_LP_INFO:
 		return;

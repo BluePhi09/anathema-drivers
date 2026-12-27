@@ -1526,6 +1526,11 @@ int QwxBackend::start()
 	poller->setTimeoutMS(5);
 	uint64_t t0 = nowMs();
 	int r = qwx_card_up(card, userMacSet ? userMac : nullptr);
+	if (!r && qwx_card_is_dead(card)) {     /* it failed after its last answer: ctlLoop() drops that news while the card is not up */
+		LOG("the firmware failed while it was being started");
+		qwx_card_down(card);
+		r = EIO;
+	}
 	if (!r) {
 		memcpy(permMac, qwx_card_mac(card), 6);
 		memcpy(mac, userMacSet ? userMac : permMac, 6);
@@ -1533,6 +1538,7 @@ int QwxBackend::start()
 		fiveGHz = qwx_card_has_5ghz(card);
 		snprintf(fwName, sizeof fwName, "%s 0x%08x", qwx_card_name(card), qwx_card_fwver(card));
 		txFull = txSpace = false;
+		up = true;                      /* before the lock goes: the next interrupt may bring the news that it failed */
 	}
 	unlock();
 	if (r) {
@@ -1543,7 +1549,6 @@ int QwxBackend::start()
 	}
 	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
 	    irq ? "MSI" : "no MSI", irqs, pollFinds);
-	up = true;
 	return kWiFiOK;
 }
 

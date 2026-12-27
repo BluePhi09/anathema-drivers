@@ -29,5 +29,7 @@ try QwxBackend.cpp 'a flush gets no time after a stand' 'nowMs() - stood;' 'nowM
 try qwx_xnu.c 'the watchdog counts the stand' 'sc->sc_tx_done_at += now - sc->sc_looked_at;' ''
 try qwx_xnu.c 'every look starts the time anew' 'now - sc->sc_looked_at > 1000' '1'
 try qwx_xnu.c 'overtaken frames are taken back at once' 'sc->sc_tx_look_at = now + 1000;		/* (nor' '/* (nor'
+try QwxBackend.cpp 'a start does not ask whether the firmware failed' 'if (!r && qwx_card_is_dead(card)) {' 'if (false) {'
+try QwxBackend.cpp 'up only when the news may be gone' 'up = true;                      /*' 'unlock(); up = true; lock(); /*'
 [ $bad = 0 ] && echo "mutants_stall_qwx: $n of $n caught"
 exit $bad

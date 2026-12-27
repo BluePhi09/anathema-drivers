@@ -31,6 +31,8 @@ inline int kitLogs = 0;                          /* lines the driver has logged 
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
 inline bool kitDmaPageHigh = false;             /* a piece of one page or less lies above 4 GiB, whatever the mask (as in macOS 27.3) */
+inline long kitCalls = 0, kitFail = 0;          /* the same for locks, work loops, event sources, threads and IOMalloc */
+static inline bool kitRefused() { return ++kitCalls == kitFail; }
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
 inline void (*kitOnSleep)() = nullptr;          /* the fake card's chance to answer while the driver waits */
@@ -55,6 +57,7 @@ static inline void IODelay(unsigned us) { kitNs += us * 1000ull; }
 static inline void *IOMalloc(size_t n)
 {
 	kitMayBlock("IOMalloc");
+	if (kitRefused()) return nullptr;
 	size_t *p = (size_t *)malloc(n + 16); p[0] = n; memset(p + 2, 0xa5, n); kitMallocLive++; return p + 2;
 }
 static inline void IOFree(void *v, size_t n)
@@ -72,12 +75,13 @@ static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { re
 
 /* ---- locks ---- */
 struct IOLock { int held; };
+inline void (*kitOnUnlock)(IOLock *);            /* another thread that had waited for it */
 struct IOSimpleLock { int held; };
 typedef int IOInterruptState;
-static inline IOLock *IOLockAlloc() { return new IOLock{}; }
+static inline IOLock *IOLockAlloc() { return kitRefused() ? nullptr : new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
 static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
-static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; }
+static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; if (kitOnUnlock) kitOnUnlock(l); }
 enum { THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
 {
@@ -88,7 +92,7 @@ static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
 	return kitNs >= until ? THREAD_TIMED_OUT : THREAD_AWAKENED;
 }
 static inline void IOLockWakeup(IOLock *, void *, bool) {}
-static inline IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock{}; }
+static inline IOSimpleLock *IOSimpleLockAlloc() { return kitRefused() ? nullptr : new IOSimpleLock{}; }
 static inline void IOSimpleLockFree(IOSimpleLock *l) { KIT_CHECK(!l->held, "spin lock freed while held"); delete l; }
 static inline void IOSimpleLockLock(IOSimpleLock *l) { KIT_CHECK(!l->held, "spin lock taken twice"); l->held = 1; kitSpin++; }
 static inline void IOSimpleLockUnlock(IOSimpleLock *l) { KIT_CHECK(l->held, "spin lock not held"); l->held = 0; kitSpin--; }
@@ -100,7 +104,7 @@ typedef void (*thread_continue_t)(void *, wait_result_t); typedef struct kitThre
 enum { KERN_SUCCESS = 0 };
 inline thread_local thread_t kitThread = (thread_t)16;  /* who runs; a test that plays the driver's own thread says 32 */
 static inline thread_t current_thread() { return kitThread; }
-static inline int kernel_thread_start(thread_continue_t, void *, thread_t *t) { *t = (thread_t)32; return KERN_SUCCESS; }
+static inline int kernel_thread_start(thread_continue_t, void *, thread_t *t) { if (kitRefused()) return -1; *t = (thread_t)32; return KERN_SUCCESS; }
 static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}
 
@@ -219,7 +223,7 @@ struct IOPCIDevice : IOService {
 struct IOEventSource : OSObject { bool on = true; void enable() { on = true; } void disable() { on = false; } };
 struct IOTimerEventSource : IOEventSource {
 	typedef void (*Action)(OSObject *, IOTimerEventSource *); OSObject *owner = nullptr; Action act = nullptr; uint64_t due = 0;
-	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { auto *t = new IOTimerEventSource; t->owner = o; t->act = a; return t; }
+	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { if (kitRefused()) return nullptr; auto *t = new IOTimerEventSource; t->owner = o; t->act = a; return t; }
 	IOReturn setTimeoutMS(UInt32 ms) { due = kitNs + ms * 1000000ull; return 0; }
 	void cancelTimeout() { due = 0; }
 };
@@ -233,7 +237,7 @@ struct IOInterruptEventSource : IOEventSource {
 struct IOWorkLoop : OSObject {
 	int gate = 0;
 	typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
-	static IOWorkLoop *workLoop() { return new IOWorkLoop; }
+	static IOWorkLoop *workLoop() { return kitRefused() ? nullptr : new IOWorkLoop; }
 	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *) { return 0; }
 	bool inGate() { return gate > 0; } bool onThread() { return gate > 0; }
 	void closeGate() { kitMayBlock("closeGate"); gate++; } void openGate() { gate--; }

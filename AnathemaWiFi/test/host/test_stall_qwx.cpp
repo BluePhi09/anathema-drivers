@@ -92,6 +92,24 @@ int main()
 		b.ctlLoop();
 		T(b.linkState == kLinkUp && b.up, "link %d, up %d", b.linkState, (int)b.up);
 	}
+	/* the firmware fails while it is started, after its last answer: the news must be seen by the start, or heard by the control thread */
+	for (int late : { 0, 1, 2 }) {
+		FakeClient cl; IOPCIDevice pci; static QwxBackend *b; static int when; when = late; cardDead = false;
+		b = &fresh(cl, pci, "the firmware fails during the start", 0, 0);
+		b->up = false; b->wl = new IOWorkLoop; b->poller = new IOTimerEventSource;
+		cardUp = [] { if (when == 1) { cardDead = true; b->post(EV_FW_ERROR); } return 0; };
+		kitOnUnlock = [](IOLock *l) { if (when == 2 && l == b->cardLock) { when = 0; cardDead = true; b->post(EV_FW_ERROR); if (!b->up) b->events = 0; /* as ctlLoop() */ } };
+		int r = b->start();
+		kitOnUnlock = nullptr; cardUp = nullptr;
+		T(late == 1 ? r != 0 && !b->up : !r && b->up, "case %d: start says %d, up %d", late, r, (int)b->up);
+		if (late == 2) {
+			static int told; told = 0; cl.fatal = [](int) { told++; };
+			kitOnSleep = [] { b->quitting = !b->up; };
+			b->ctlLoop();
+			T(!b->up && told == 1, "nobody heard it: up %d, told %d times", (int)b->up, told);
+		}
+		cardDead = false;
+	}
 	printf(bad ? "%d FAILED\n" : "test_stall_qwx: ok\n", bad);
 	return bad != 0;
 }

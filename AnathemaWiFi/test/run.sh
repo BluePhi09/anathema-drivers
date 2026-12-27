@@ -103,6 +103,10 @@ OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_stall.cpp $O -o "$t/test_stall"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_stall"
 OBJS=$O INC=$t/rekey bash test/mutants_stall.sh
+# a whole start: the firmware fails at each command of it, and each request for a lock, a thread or an event source is refused once
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_start_mt76.cpp $O -o "$t/test_start_mt76"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_start_mt76"
+OBJS=$O INC=$t/rekey bash test/mutants_start.sh
 # and a "filled" word of the receive rings that never arrives
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_hole.cpp $O -o "$t/test_hole"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_hole"
