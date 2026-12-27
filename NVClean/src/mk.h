@@ -255,6 +255,7 @@ typedef struct {
     uint64_t size;
     uint8_t edid[512];
     uint32_t edid_len;
+    int dark;                                   /* no monitor: nobody sees it (kms.c) */
 } nvc_display;
 
 /* The time limit for the whole start, seconds (boot-arg nvc_timeout, default 100, at least 10). */
@@ -287,6 +288,11 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+/* Monitors that come and go while the display is up: kms.c */
+int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
+int nvc_display_seen(void);                 /* a monitor is lit and still there */
+int nvc_display_look(nvc_display *out, int any_size);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: only in the size there is */
+int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);

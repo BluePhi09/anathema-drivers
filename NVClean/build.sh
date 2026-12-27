@@ -59,6 +59,8 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/cutaddrcheck" "$HERE/tools/cutaddrchec
 "$W/cutaddrcheck"
 cc -std=gnu11 -O1 -Wall -Wextra -o "$W/doubtcheck" "$HERE/tools/doubtcheck.c" -lpthread
 "$W/doubtcheck"
+cc -std=gnu11 -O1 -Wall -Wextra -o "$W/plugcheck" "$HERE/tools/plugcheck.c"
+"$W/plugcheck"
 bash "$HERE/tools/doubtports.sh" "$W/ogkm"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/accelcheck"
 "$W/out/nvos/accelcheck"

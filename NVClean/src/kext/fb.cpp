@@ -92,6 +92,7 @@ class NVCleanFB : public IOFramebuffer {
         bool powerOff;
         uint32_t sleepBoot0;            // what the card said it is before the sleep
         volatile bool startOver;        // the start-up thread is through with the display
+        IOBufferMemoryDescriptor *noScreen;     // no picture from the firmware: what macOS draws into until the card is up
         CardSleep<struct SleepIo> sleep;
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
@@ -114,6 +115,7 @@ class NVCleanFB : public IOFramebuffer {
     uint32_t pipeOpens();
     void serverOpens();
     static void accelWatch(void *ctx);
+    static void plugWatch(void *ctx);
     static const AnaScanoutOps scanoutOps;
     static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
@@ -209,8 +211,13 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     // The firmware's framebuffer must be this card's (in BAR1): it is what we show until the native mode is lit.
     mk_screen sc;
     if (!mk_boot_screen(&sc)) {
-        mk_log("no usable boot screen (no linear framebuffer from the firmware): not taking the card");
-        return nullptr;
+        // A PC started with its monitor off or unplugged. Another graphics device may be the one with the monitor: then as before.
+        if (mk_other_display(pci)) {
+            mk_log("no usable boot screen (no linear framebuffer from the firmware), and there is another graphics device: not taking the card");
+            return nullptr;
+        }
+        mk_log("no picture from the firmware: the card is taken, a monitor that comes later is lit then");
+        return IOFramebuffer::probe(provider, score) ? this : nullptr;
     }
     if (sc.base < d.bar[1].phys || sc.base >= d.bar[1].phys + d.bar[1].size || sc.depth != 32) {
         mk_log("the boot screen (0x%llx, %u bpp) is not in this card's BAR1: not taking it", sc.base, sc.depth);
@@ -255,7 +262,14 @@ bool NVCleanFB::start(IOService *provider)
     mk_console("nvclean: framebuffer starting; GPU start %s", s->desc.bars_ok ? "follows" : "skipped (BARs not usable)");
 
     mk_screen sc;
-    mk_boot_screen(&sc);
+    if (!mk_boot_screen(&sc)) {
+        sc = { 0, 1920, 1080, 32, 1920 * 4 };
+        s->noScreen = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+                                                                       (vm_size_t)sc.pitch * sc.height, 0xfffffffffffff000ULL);
+        if (!s->noScreen) { mk_log("no memory for a screen without a monitor: not taking the card"); return false; }
+        bzero(s->noScreen->getBytesNoCopy(), (size_t)sc.pitch * sc.height);
+        sc.base = s->noScreen->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    }
     Mode &b = s->boot;
     b.w = sc.width; b.h = sc.height; b.pitch = sc.pitch; b.phys = sc.base;
     // the firmware does not say its timing: a plausible 60 Hz one for the boot mode
@@ -340,6 +354,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     nvc_display d;
+    bool lit = false;
     // The card has not hung: said when the display's part, which can hang as well, is over too. ranLate says the other thing.
     const auto over = [fb](bool ok) { if (!lateSeen && !cardLeft) persist_accel_card(false, ok || !fb->s->offerPipe); };   // !ok: accelOff writes it
     if (!up) {
@@ -365,7 +380,9 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         mk_breadcrumb("display up");
         fb->s->startOver = true;        // before displayChanged, which needs the gate that a sleep under way holds (SleepIo::lit)
         if (wasOpen) fb->displayChanged();
-        mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
+        if (d.dark) mk_console("nvclean: the NVIDIA card is up at %ux%u; no monitor yet", d.mode.width, d.mode.height);
+        else mk_console("nvclean: %ux%u lit on the NVIDIA card", d.mode.width, d.mode.height);
+        lit = true;
         persist_result("ok");
         over(true);
         nvc_gputest_start();        // nothing without nvc_gputest=1; waits by itself until the desktop is there
@@ -381,7 +398,43 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         persist_result("failed");
     }
     fb->s->startOver = true;
+    if (lit) {
+        fb->retain();
+        if (mk_thread_start(plugWatch, fb)) { fb->release(); mk_log("no thread to look for monitors that come later"); }
+    }
     if (!lateSeen && theFB == fb) { theFB = nullptr; fb->release(); }   // the start is over in time: the timer is off, ranLate can't come any more
+    fb->release();
+}
+
+// Monitors that are switched on or plugged in later, and one that was pulled and comes back: they get the picture there is, in the size it has.
+// NVKMS reports a change. In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
+// nothing moves, as reading a monitor's EDID holds up the flips.
+void NVCleanFB::plugWatch(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    nvc_display *d = (nvc_display *)IOMallocZero(sizeof(nvc_display));
+    uint64_t worst = 0;
+    while (d && !s->stopped) {
+        const bool seen = nvc_display_seen();
+        if (!nvc_display_wait(seen ? 10000000 : 2000000) && seen) {
+            const uint64_t n = scan_shown(s->pipe);
+            IOSleep(500);
+            if (n != scan_shown(s->pipe)) continue;
+        }
+        if (s->stopped) break;
+        const uint64_t t0 = mk_now_ns();
+        const int found = nvc_display_look(d, 0);
+        const uint64_t took = mk_now_ns() - t0;
+        if (took > worst + worst / 2) { worst = took; mk_log("looking at the monitors took %llu us", took / 1000); }
+        if (!found || nvc_display_light(d)) continue;
+        const bool other = d->edid_len != s->edidLen || memcmp(d->edid, s->edid, d->edid_len);
+        fb->displayUp(*d);
+        if (other) fb->displayChanged();
+        persist_lit(d->mode.width, d->mode.height, d->mode.refresh_mhz);
+        mk_console("nvclean: a monitor came: %ux%u lit on the NVIDIA card", d->mode.width, d->mode.height);
+    }
+    if (d) IOFree(d, sizeof(nvc_display));
     fb->release();
 }
 
@@ -409,7 +462,8 @@ void NVCleanFB::displayUp(const nvc_display &d)
     // The kernel's console follows at the release, at the surface's kernel mapping. If the framebuffer is open,
     // IOFramebuffer moves the console itself when it reads the new mode (displayChanged).
     PE_Video v = {};
-    if (!screen_is_open() && getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
+    mk_screen sc;
+    if (!screen_is_open() && mk_boot_screen(&sc) && getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
         v.v_baseAddr = (unsigned long)d.va;
         v.v_rowBytes = n.pitch;
         v.v_width = n.w;
@@ -849,7 +903,7 @@ void NVCleanFB::stop(IOService *provider)
 
 void NVCleanFB::free()
 {
-    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); IOFree(s, sizeof(State)); s = nullptr; }
+    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
 }
 
