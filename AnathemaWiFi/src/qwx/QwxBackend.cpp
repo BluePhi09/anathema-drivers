@@ -285,10 +285,10 @@ public:
 	bool numberFresh(struct anx_ccmp_replay *r, bool group, int counter, uint64_t pn)
 	{
 		if (anx_ccmp_replay_check(r, counter, pn)) {
-			anx_replay_row_note(&row, group, counter, 1);
+			anx_replay_row_note(&row, r, group, counter, pn, 1);
 			return true;
 		}
-		if (anx_replay_row_refused(&row, group, counter, nowMs()))
+		if (anx_replay_row_refused(&row, r, group, counter, pn, nowMs()))
 			post(EV_NUMBERS);
 		return false;
 	}

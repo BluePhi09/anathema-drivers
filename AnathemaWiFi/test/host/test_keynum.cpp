@@ -143,7 +143,6 @@ int main()
 		T(good == 40, "way %d: %u of 40 group frames, under the old and the new key", way, good);
 		T(rx(b, me, 0, base + 20, way) == 0 && rx(b, all, 1, base + 20, way) == 0, "way %d: a replay was handed on", way);
 	}
-#if !defined(INTEL)
 	/* one frame whose number was damaged, far too high: all after it are refused, for ever. Said once after 5 s, never before, and one good
 	 * frame in between starts the count anew. Pairwise and group alike */
 	for (int group = 0; group < 2; group++) {
@@ -163,8 +162,14 @@ int main()
 		for (int i = 0; i < 4; i++) early += second(20);
 		for (int i = 0; i < 5; i++) said += second(20);
 		T(!taken && !early && said == 1, "group %d: after a damaged number %u taken, said %u times too early, %u times then", group, taken, early, said);
+		/* recorded frames, sent again on a quiet link, are refused and bring no new link about */
+		anx_ccmp_replay_reset(group ? &b->rxGtk[key] : &b->rxPtk, 0);
+		anx_replay_row_anew(&b->row); b->row.wait = 0;
+		for (pn = 5000; pn < 5400;) second(20);
+		taken = said = 0;
+		for (int i = 0; i < 40; i++) { pn = 5000 + 20 * (i % 20); said += second(20); }
+		T(!taken && !said, "group %d: %u recorded frames taken, a new link said %u times", group, taken, said);
 	}
-#endif
 #if defined(MEDIATEK)
 	/* last: after such a number the driver doesn't believe this chip's numbers until the next join */
 	T(rx(b, all, 3, 5000) == 0, "a group frame under a key nobody gave was handed on");

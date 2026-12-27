@@ -60,6 +60,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -123,6 +124,7 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
+	EV_NUMBERS = 1u << 17,    /* the packet numbers are lost (replay_row.h) */
 	EV_QUIT = 1u << 31,
 };
 
@@ -339,6 +341,7 @@ public:
 	 * a few instructions, with nothing called under it) */
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
+	struct anx_replay_row row = {};
 	struct anx_ccmp_replay rxGtk[4] = {};
 
 	WiFiStats stats{};
@@ -1834,8 +1837,16 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
 		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		int ctr = anx_ccmp_replay_counter(f, len);
+		uint64_t pn = anx_ccmp_hdr_pn(ch), now = nowMs();
+		int fresh = anx_ccmp_replay_check(rc, ctr, pn), lost = 0;
+		if (fresh)
+			anx_replay_row_note(&row, rc, f[4] & 1, ctr, pn, 1);
+		else
+			lost = anx_replay_row_refused(&row, rc, f[4] & 1, ctr, pn, now);
 		IOSimpleLockUnlock(pnLock);
+		if (lost)
+			post(EV_NUMBERS);
 		if (!fresh) {
 			stats.rxDropped++;
 			stats.dropReplayed++;
@@ -2979,6 +2990,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
+	anx_replay_row_anew(&row);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
@@ -3004,7 +3016,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	/* stay on the channel for the exchange (iwl_mvm_protect_assoc / session protection) */
 	IOLockLock(evLock);
-	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
+	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
 	assocDone = false;
 	answerWanted = 0xb0;
 	earlyEapolLen = 0;
@@ -3484,7 +3496,7 @@ void IwlBackend::ctlLoop()
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE | EV_NUMBERS, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_WOKE) {
@@ -3540,6 +3552,10 @@ void IwlBackend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown) {
 			doDisconnect(deauthReason, false);
+		}
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
 		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();

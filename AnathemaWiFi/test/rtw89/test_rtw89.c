@@ -524,21 +524,39 @@ static void forged(u16 fc, u16 sn, u64 pn, u32 flags)			/* a frame in the access
 	rx(air(fc, me, ap, ap, sn, b, sizeof b, flags, 5180));
 }
 
-/* One wrong bit in the numbers of one frame, as a failing card or bus leaves it: a few frames are lost, not everything until the next key */
+/* One wrong bit in the numbers of one frame, as a failing card or bus leaves it. In the sequence number: a few frames are lost. In
+ * the packet number: the counter never goes back within a key, so nothing more is taken, and the link has to be made anew */
 static void test_wrong_bit(void)
 {
 	u64 pn = S.rx_ptk.last[0] + 1000; u16 sn = 300; unsigned worst = 0;
+	for (int bit = 0; bit < 7; bit++) {
+		unsigned from = got_data;
+		u64 bad = pn ^ 1ull << (14 + 5 * bit);
+		session(sn, 64);
+		rx_data(0, sn, bad, 1); usleep(20000); rtw_os_lock(); rtw_os_unlock();
+		OK(got_data == from + 1 && S.rx_ptk.last[0] == bad);
+		for (int s = 0; s < 6; s++) {
+			for (int i = 0; i < 20; i++) rx_data(0, (u16)(sn + 1 + i), pn + 1 + i, 1);	/* genuine or not, one cannot tell */
+			usleep(20000); rtw_os_lock();
+			OK(!S.numbers_lost && S.rx_ptk.last[0] == bad);
+			if (s == 5) OK(S.row.row[0][0] == ANX_ROW);
+			anx_replay_row_anew(&S.row); rtw_os_unlock();
+		}
+		OK(got_data == from + 1);
+		pn += 1000;
+		rtw_os_lock(); anx_ccmp_replay_reset(&S.rx_ptk, 0); rtw_os_unlock();	/* the new link's key */
+	}
 	session(sn, 64);
-	for (int bit = 0; bit < 7 + 12; bit++) {
+	for (int bit = 0; bit < 12; bit++) {
 		unsigned from = got_data, lost;
 		for (int i = 0; i < 40; i++, sn++, pn++)
-			rx_data(0, i == 5 && bit >= 7 ? sn ^ (u16)(1 << (bit - 7)) : sn & 0xfff, i == 5 && bit < 7 ? pn ^ 1ull << (14 + 5 * bit) : pn, 1);
+			rx_data(0, i == 5 ? sn ^ (u16)(1 << bit) : sn & 0xfff, pn, 1);
 		usleep(150000); rtw_os_lock(); rtw_os_unlock();
 		lost = 40 - min_t(unsigned, got_data - from, 40);
-		if (lost > 5) printf("  %s, bit %d: %u of 40 frames lost\n", bit < 7 ? "packet number" : "sequence number", bit < 7 ? 14 + 5 * bit : bit - 7, lost);
+		if (lost > 5) printf("  sequence number, bit %d: %u of 40 frames lost\n", bit, lost);
 		worst = max_t(unsigned, worst, lost);
 	}
-	printf("  one wrong bit in a frame's numbers: at most %u of 40 frames lost\n", worst);
+	printf("  one wrong bit in a frame's sequence number: at most %u of 40 frames lost\n", worst);
 	OK(worst <= 5);
 }
 

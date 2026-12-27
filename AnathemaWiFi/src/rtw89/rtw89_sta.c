@@ -980,11 +980,11 @@ static void deliver(struct sk_buff *s)
 		if ((group ? !S.gtk[iv[3] >> 6] : !S.ptk) ||
 		    !anx_ccmp_replay_check(r, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv))) {
 			S.st.rx_replayed++;
-			anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 0);
+			anx_replay_row_note(&S.row, r, group, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv), 0);
 			kfree_skb(s);
 			return;
 		}
-		anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 1);
+		anx_replay_row_note(&S.row, r, group, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv), 1);
 		hl += 8;
 		skb_trim(s, s->len - 8);
 	} else if (S.secure) {
@@ -1037,10 +1037,10 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	r = h->addr1[0] & 1 ? &S.rx_gtk[iv[3] >> 6] : &S.rx_ptk;
 	c = anx_ccmp_replay_counter(s->data, s->len);
 	*pn = anx_ccmp_hdr_pn(iv);
-	if (c >= 0 && (*pn > r->last[c] || anx_ccmp_replay_stray(r, c, *pn)))
+	if (c >= 0 && *pn > r->last[c])
 		return true;
 	S.st.rx_replayed++;
-	anx_replay_row_note(&S.row, h->addr1[0] & 1, c, 0);
+	anx_replay_row_note(&S.row, r, h->addr1[0] & 1, c, *pn, 0);
 	return false;
 }
 

@@ -446,7 +446,7 @@ public:
 	void openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken);
 	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
 	bool groupFresh(int keyId, int ctr, uint64_t pn);
-	bool numbersLost(bool group, int ctr, bool fresh);
+	bool numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -2272,11 +2272,11 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 }
 
 /* a frame whose number was looked at (pnLock held). True: nothing gets in any more, the link has to be made anew */
-bool Mt76Backend::numbersLost(bool group, int ctr, bool fresh)
+bool Mt76Backend::numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh)
 {
 	if (!fresh)
-		return anx_replay_row_refused(&row, group, ctr, nowMs());
-	anx_replay_row_note(&row, group, ctr, 1);
+		return anx_replay_row_refused(&row, r, group, ctr, pn, nowMs());
+	anx_replay_row_note(&row, r, group, ctr, pn, 1);
 	return false;
 }
 
@@ -2290,7 +2290,7 @@ bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 	int idx = gtkIdx;
 	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
 	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
-	bool lost = known && numbersLost(true, ctr, fresh);
+	bool lost = known && numbersLost(&rxGtk[gtkBeside ? keyId : idx], true, ctr, pn, fresh);
 	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
 	if (idx >= 0 && odd)
 		gtkSays = kGtkStrict;                   /* until the next join */
@@ -2334,7 +2334,7 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 		} else {
 			IOSimpleLockLock(pnLock);
 			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
-			bool lost = numbersLost(false, ctr, fresh);
+			bool lost = numbersLost(&rxPtk, false, ctr, pn, fresh);
 			IOSimpleLockUnlock(pnLock);
 			if (lost)
 				post(EV_NUMBERS);

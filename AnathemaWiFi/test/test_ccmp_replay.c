@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <stdio.h>
 #include <string.h>
-#include "../src/wpa/ccmp_replay.h"
+#include "../src/wpa/replay_row.h"
 
 static int fails;
 static void check(const char *what, int ok)
@@ -124,6 +124,48 @@ int main(void)
 	check("an unknown counter is refused", !anx_ccmp_replay_check(&r, -1, 99) &&
 	    !anx_ccmp_replay_check(&r, ANX_CCMP_NCTR, 99));
 
+	/* one damaged number, far too high: no counter ever goes back; the link is made anew after some seconds. Recorded frames
+	 * never bring that about, however many, on however quiet a link */
+	for (int bit = 5; bit < 48; bit++) {
+		struct anx_replay_row row = { 0 };
+		int said = 0, early = 0, taken = 0;
+		uint64_t pn;
+		anx_ccmp_replay_reset(&r, 0);
+		anx_ccmp_replay_late(&r, 0, 0);
+		for (pn = 1; pn < 1000; pn++)
+			anx_replay_row_note(&row, &r, 0, 0, pn, rx(&r, 0, pn));
+		for (int s = 0; s < 60; s++) {
+			for (int i = 1; i < 1000; i++) {
+				int ok = rx(&r, 0, (uint64_t)i);
+				taken += ok;
+				anx_replay_row_note(&row, &r, 0, 0, (uint64_t)i, ok);
+			}
+			early += anx_replay_row_second(&row);
+		}
+		if (taken || early) printf("  %d recorded frames taken, %d new links\n", taken, early), fails++;
+		taken = rx(&r, 0, pn ^ 1ull << bit);             /* (a flip that makes it smaller is refused) */
+		for (int s = 0; s < 8; s++) {
+			for (int i = 0; i < 20; i++) {
+				int ok = rx(&r, 0, ++pn);
+				anx_replay_row_note(&row, &r, 0, 0, pn, ok);
+			}
+			said += anx_replay_row_second(&row);
+			early += said && s < 4;
+		}
+		if (early || said > 1 || (bit >= 8 && taken && !said)) printf("  bit %d: new link said %d times, %d too early\n", bit, said, early), fails++;
+		for (int i = 1; i < 1000; i++)
+			if (rx(&r, 0, (uint64_t)i)) printf("  bit %d: %d taken twice\n", bit, i), fails++;
+	}
+	/* sixteen refused ones and then silence are no reason yet */
+	{
+		struct anx_replay_row row = { 0 };
+		int said = 0;
+		anx_ccmp_replay_reset(&r, 0);
+		rx(&r, 0, 1ull << 40);
+		for (int i = 1; i < 21; i++) anx_replay_row_note(&row, &r, 0, 0, (uint64_t)i, rx(&r, 0, (uint64_t)i));
+		for (int s = 0; s < 60; s++) said += anx_replay_row_second(&row);
+		check("a few refused frames, then silence: the link stays", !said);
+	}
 	puts(fails ? "FAILED" : "all passed");
 	return fails != 0;
 }
