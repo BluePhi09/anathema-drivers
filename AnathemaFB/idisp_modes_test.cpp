@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <map>
+#include <numeric>
 
 #define CHECK(c, ...) do { if (!(c)) { printf("line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); puts(""); exit(1); } } while (0)
 
@@ -216,6 +217,16 @@ static void testRates()
 		IDPll p, i915;
 		CHECK(idHswWrpll(k * 1000, &p, 333) && idHswWrpll(k * 1000, &i915), "%u", k);
 		CHECK(abs((int)p.kHz - (int)k) * 1000.0 / k <= 0.333, "%u becomes %u", k, p.kHz);
+		Wire w;
+		w.e = e.b; w.len = 256;
+		IDisp d = chip(&w, kIDHaswell, kIDHDMI);
+		CHECK(idReadSink(&d), "sink");
+		FBMode f = *find(m, n, 1920, 1080, 60000);        // the same through a mode: its rate is what the budget comes from
+		f.pclkKHz = k;
+		IDState st;
+		CHECK(idCompute(&d, f, IDSurface{0x8000000, 7680}, &st), "%u", k);
+		const double hz = k * 1e3 / (f.hActive + f.hBlank) / (f.vActive + f.vBlank);
+		CHECK(fabs(setHz(st, false) / hz - 1) < 340e-6, "%u: %.3f is set at %.3f", k, hz, setHz(st, false));
 	}
 	CHECK(idVic(*find(m, n, 1920, 1080, 59940)) == 16 && idVic(*find(m, n, 1920, 1080, 23976)) == 32 && idVic(*find(m, n, 1920, 1080, 120000)) == 63, "codes");
 	CHECK(idVic(*find(m, n, 3840, 2160, 30000)) == 95, "%u", idVic(*find(m, n, 3840, 2160, 30000)));
@@ -296,6 +307,26 @@ static void testSink()
 		memcpy(s.edid, e.b, s.edidLen);
 		idEdidSink(&s);
 		CHECK(s.maxTMDSkHz == x.max && s.hdmi == x.hdmi && s.hdmi2 == x.hdmi2 && s.fullRangeSel == x.range, "case %d: %u %d %d %d", (int)(&x - t), s.maxTMDSkHz, s.hdmi, s.hdmi2, s.fullRangeSel);
+	}
+	// a data block that says it is longer than the TV block: what is behind belongs to the next one
+	{
+		EB x;
+		ebBase(&x, 5);
+		uint8_t fill[122];
+		int n = 0;
+		while (n < 122) { const int k = 122 - n > 32 ? 32 : 122 - n; fill[n] = (uint8_t)(0x80 | (k - 1)); memset(fill + n + 1, 0, (size_t)k - 1); n += k; }
+		ebCta(&x, fill, 122);
+		uint8_t *b = x.b + 128;
+		b[2] = 127;
+		b[126] = 0xe2;
+		for (int v = 0; v < 256; v++) { b[5] = (uint8_t)v; if (!(uint8_t)std::accumulate(b, b + 127, 0)) break; }   // its sum is 0
+		b[127] = 0;
+		IDSink s = {};
+		s.edidLen = 384;
+		memcpy(s.edid, x.b, 256);
+		s.edid[256] = 0x40;
+		idEdidSink(&s);
+		CHECK(!s.fullRangeSel, "read past the block");
 	}
 	// 4:2:0 only: neither chip sends it
 	EB e;

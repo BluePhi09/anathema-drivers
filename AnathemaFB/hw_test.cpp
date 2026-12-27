@@ -931,6 +931,25 @@ static void testManyModes()
 	CHECK(most == 800 + 8 * 99 && least == 800 + 8 * (100 - (FB_MAX_MODES - 3)));
 	intelStop(&h);
 	intelFree(&h);
+	// the firmware's further down, and the small ones last: they don't push a larger one out
+	firmware(&h, 700, 600, 2816);
+	offeredN = 0;
+	offered[offeredN++] = rate(1920, 1080, 60000);
+	for (uint32_t i = 0; i < 100; i++) { offered[offeredN++] = rate(i == 5 ? 700 : 1600 - 8 * i, 600, 60000); }
+	CHECK(intelProbe(&h) && intelStart(&h) && I(&h)->fwMode == 6 && h.modes[6].hActive == 700);
+	least = 9999;
+	for (uint32_t i = 0; i < h.modeCount; i++) if (i != 6) least = h.modes[i].hActive < least ? h.modes[i].hActive : least;
+	CHECK(h.modeCount == FB_MAX_MODES - 1 && least == 1600 - 8 * (FB_MAX_MODES - 3));
+	offered[offeredN++] = rate(2048, 1080, 60000);
+	offered[offeredN++] = rate(2056, 1080, 60000);
+	for (uint32_t i = 0; i < 60; i++) offered[offeredN < 127 ? offeredN++ : 126] = rate(2064 + 8 * i, 1080, 60000);
+	intelStop(&h);
+	intelFree(&h);
+	firmware(&h, 700, 600, 2816);
+	CHECK(intelProbe(&h) && intelStart(&h) && I(&h)->fwMode == 6 && h.modes[6].hActive == 700 && h.modes[0].hActive == 1920);
+	intelStop(&h);
+	intelFree(&h);
+	offeredN = 102;
 	// none is the firmware's: its own one has the last place
 	firmware(&h, 1000, 700, 4032);
 	CHECK(intelProbe(&h) && intelStart(&h) && h.modeCount == FB_MAX_MODES && I(&h)->fwMode == FB_MAX_MODES - 1 && h.modes[FB_MAX_MODES - 1].hActive == 1000);
