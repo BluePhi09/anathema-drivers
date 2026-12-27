@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include "xb/xb.h"
 #include "lkpi/xkpi_fbguard.h"
+#include "lkpi/xkpi_screens.h"
 #include "xkpi_chip.h"
 
 _Static_assert(XKPI_PIPES == XKPI_FBGUARD_PIPES, "pipes");
@@ -22,6 +23,8 @@ static resource_size_t mmio_len;
 static uint32_t dcn_base, mmhub_base;	/* dword offsets of DCN's segment 2 and of MMHUB's segment */
 static struct xkpi_pipe before[XKPI_FBGUARD_PIPES];
 static struct xkpi_fbguard_out plan;
+static struct xkpi_screens screens;	/* AnathemaFB may flip the panel to these */
+static uint64_t vram_mc;
 static uint32_t mmhub_before[8];
 static int ready;
 
@@ -314,10 +317,45 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	printf("AnathemaRadeon: guard: %s%s\n", plan.ok ? "" : "cannot protect the panel: ", plan.why);
 	if (!plan.ok)
 		return (0);
+	vram_mc = in.fb_base_mc;
+	/* adisp knows DCN 2.1 only, and one lit pipe */
+	for (i = 0; xkpi_chip->gc == XKPI_GC9 && plan.scanning == 1 && i < XKPI_FBGUARD_PIPES; i++)
+		if (before[i].otg_enabled && !before[i].hubp_blank && before[i].format == 8 && before[i].addr >= vram_mc &&
+		    before[i].addr - vram_mc < plan.reserve_end &&
+		    xkpi_screens_plan(&screens, plan.reserve_end, in.vram_size, before[i].pitch, before[i].height)) {
+			plan.reserve_end = screens.off + screens.n * screens.room;
+			printf("AnathemaRadeon: guard: %u screens of %#llx bytes for flips at VRAM %#llx\n", screens.n,
+			    (unsigned long long)screens.room, (unsigned long long)screens.off);
+			break;
+		}
 	if (plan.reserve_end != 0)
 		xkpi_fbguard_set_efifb(in.aper_base, plan.reserve_end, gw, gh, grow);
 	ready = 1;
 	return (1);
+}
+
+/* the pipes as before, but for a flip of the pipe that was lit to one of our own screens */
+static int
+same_or_ours(const struct xkpi_pipe *now)
+{
+	struct xkpi_pipe n[XKPI_FBGUARD_PIPES];
+	int i;
+
+	memcpy(n, now, sizeof(n));
+	for (i = 0; i < XKPI_FBGUARD_PIPES; i++)
+		if (before[i].otg_enabled && !before[i].hubp_blank && xkpi_screens_ours(&screens, vram_mc, n[i].addr))
+			n[i].addr = before[i].addr;
+	return (xkpi_fbguard_same(before, n));
+}
+
+/* where they are, once amdgpu has kept its hands off them (xkpi_guard_verify); 0: none */
+int xkpi_guard_screens(uint64_t *off, uint64_t *room);
+int
+xkpi_guard_screens(uint64_t *off, uint64_t *room)
+{
+	*off = screens.off;
+	*room = screens.room;
+	return (ready ? (int)screens.n : 0);
 }
 
 /* what the one live pipe scans out right now, and how much of VRAM amdgpu keeps away from; 0 when that is not one plain 32-bit pipe */
@@ -328,7 +366,7 @@ xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, ui
 	struct xkpi_pipe now[XKPI_FBGUARD_PIPES];
 	int i, live = -1;
 
-	if (!ready || !read_pipes(now) || !xkpi_fbguard_same(before, now))
+	if (!ready || !read_pipes(now) || !same_or_ours(now))
 		return (0);
 	for (i = 0; i < XKPI_FBGUARD_PIPES; i++) {
 		if (!now[i].otg_enabled || now[i].hubp_blank)
@@ -339,7 +377,7 @@ xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, ui
 	}
 	if (live < 0 || now[live].format != 8)	/* 8: ARGB8888, what the firmware left */
 		return (0);
-	*addr = now[live].addr;
+	*addr = before[live].addr;	/* the firmware's screen, also while one of ours is shown */
 	*pitch = now[live].pitch;
 	*w = now[live].width;
 	*h = now[live].height;
@@ -361,7 +399,7 @@ xkpi_guard_check(const char *when)
 		printf("AnathemaRadeon: guard %s: DCN registers not readable\n", when);
 		return (0);
 	}
-	same = xkpi_fbguard_same(before, now);
+	same = same_or_ours(now);
 	printf("AnathemaRadeon: guard %s: scanout %s\n", when, same ? "unchanged" : "CHANGED");
 	if (!same)
 		log_pipes(when, now);
