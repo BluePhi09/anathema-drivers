@@ -20,16 +20,18 @@ class AnathemaFBAperture : public IOMemoryDescriptor
 	OSDeclareDefaultStructors(AnathemaFBAperture)
 	IOMemoryDescriptor *plain;      // the range as it is, never exchanged by itself
 	IOMemoryMap *mine;              // our own mapping: the handle for the exchange
+	bool out;                       // the memory is exchanged: macOS draws into the RAM
 	// An exchange leaves `mine` with another descriptor, the mappings made before stay listed with theirs: all that ever gave one
 	static const uint32_t kGave = 16;
 	IOMemoryDescriptor *gave[kGave];
 	uint32_t gaves;
 	IOLock *lock;                   // no mapping is made during an exchange
 	friend class AnathemaFBColourScreen;
+	friend struct Screen;           // colour_screen_test.cpp
 	IOMemoryDescriptor *now() { return mine->getMemoryDescriptor(); }
 	void block(bool yes) { for (uint32_t i = 0; i < gaves; i++) gave[i]->redirect(nullptr, yes); }
 public:
-	static AnathemaFBAperture *make(IOMemoryDescriptor *range);
+	static AnathemaFBAperture *make(IOMemoryDescriptor *range, IOByteCount bytes);
 	void free() override;
 	addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options = 0) override;
 	IOReturn prepare(IODirection d = kIODirectionNone) override { return plain->prepare(d); }
@@ -68,20 +70,23 @@ class AnathemaFBColourScreen : public OSObject
 
 	static void tick(OSObject *owner, IOTimerEventSource *t);
 	static IOReturn setOnLoop(OSObject *me, void *range, void *mode, void *out, void *);
+	static IOReturn vramOnLoop(OSObject *me, void *whole, void *out, void *, void *);
 	static IOReturn stopOnLoop(OSObject *me, void *, void *, void *, void *);
 	static IOReturn wakeOnLoop(OSObject *me, void *on, void *, void *, void *);
 	bool on();
-	bool off();
+	bool off(bool show);            // show: bring what was drawn last to the screen
 	void drop();
 	bool exchange(IOMemoryDescriptor *with, bool readBack);
 	bool onCard();                  // our mapping leads to the card's memory
 	bool look(bool all);
 	uint64_t age();
+	IOByteCount picture(IOMemoryDescriptor *range);     // as much of it as the present mode shows
 public:
 	static AnathemaFBColourScreen *make(IOService *owner, const char *who);
 	void free() override;
 	// The range macOS is to map, for a mode of 32-bit pixels. Takes the reference on `range`, returns one.
 	IODeviceMemory *aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes);
+	IODeviceMemory *vram(IODeviceMemory *whole);     // for getVRAMRange, after aperture()
 	IOReturn setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data);
 	void setAwake(bool yes);        // no: the card's memory is not to be touched; yes: everything is drawn anew
 	void stop();                    // macOS's mappings point to the card again, the timer is gone

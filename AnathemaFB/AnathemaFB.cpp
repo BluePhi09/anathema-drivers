@@ -675,7 +675,8 @@ IOReturn AnathemaFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, 
 
 IODeviceMemory *AnathemaFB::getVRAMRange()
 {
-	return vramRange(hw.surfMax);
+	IODeviceMemory *range = vramRange(hw.surfMax);
+	return colours ? colours->vram(range) : range;
 }
 
 // What CoreDisplay asks about the mode while it sets up the display pipe ("Invalid end point size", spec 14): only

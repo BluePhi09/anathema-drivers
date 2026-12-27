@@ -4,21 +4,26 @@
 #include "colour_screen.cpp"
 #include <assert.h>
 
-namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
-std::set<IOMemoryMap *> IOMemoryMap::all;
+namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; int task; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
+std::set<IOMemoryMap *> IOMemoryMap::all; int IOMemoryMap::made; IOMemoryMap *IOMemoryMap::last;
 std::vector<Mem> IODeviceMemory::cards;
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 struct Screen {
 	static const uint32_t W = 64, H = 16, S = 80 * 4;
 	IOService *owner = new IOService; AnathemaFBColourScreen *c; Mem vram; IODeviceMemory *ap = nullptr; IOMemoryMap *ws = nullptr, *cursor = nullptr;
-	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true, false, part ? 16u << 20 : S * h}); IODeviceMemory::cards = { vram }; return d; }
-	bool part = false;      // macOS's range is a part of a longer descriptor, as Apple's boot driver gives it
+	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true, false, part ? 16u << 20 : S * h, d->pager}); IODeviceMemory::cards = { vram }; return d; }
+	bool part = false;      // as Apple's boot driver: a part of a longer descriptor, 128 bytes longer than the picture; its video memory is the picture
+	uint32_t rows = H;
 	Screen(uint32_t h = H, bool part = false) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * h)), part(part) { if (c) map(h); }
-	void map(uint32_t h = H) { IODeviceMemory *old = ap; ap = c->aperture(range(h), W, h, S); if (old) old->release(); open(ws, 1); open(cursor, kernel_task); }
-	void open(IOMemoryMap *&m, int task) { OSSafeReleaseNULL(m); m = ap->createMappingInTask(task, 0, 0); if (m) m->touch(); }
+	void map(uint32_t h = H) { IODeviceMemory *old = ap; rows = h; auto *d = range(h); if (part) d->_length += 128; ap = c->aperture(d, W, h, S); if (old) old->release(); open(ws, 1); open(cursor, kernel_task); }
+	// macOS: the cursor through the aperture, WindowServer through the whole video memory
+	IODeviceMemory *video() { auto *d = range(part ? rows : H * 4); d->phase = phase; return c->vram(d); }
+	addr64_t phase = 0;     // the picture does not lie at the start of the video memory
+	void open(IOMemoryMap *&m, int task) { OSSafeReleaseNULL(m); kit::task = task; IOMemoryDescriptor *d = task ? video() : (ap->retain(), ap); kit::task = kernel_task; m = d->createMappingInTask(task, 0, 0); d->release(); if (m) m->touch(); }
 	void run(uint32_t ms) { const uint64_t end = kit::now + ms * 1000000ull; while (c->timer->at && c->timer->at <= end) { if (kit::now < c->timer->at) kit::now = c->timer->at; c->timer->at = 0; c->timer->fn(c, c->timer); } if (kit::now < end) kit::now = end; }
 	void draw(IOMemoryMap *m, uint32_t x, uint32_t y, uint32_t v) { if (m) ((uint32_t *)(m->touch() + y * S))[x] = v; }
+	IOMemoryDescriptor *left() { return c->aper->plain; }
 	bool still() { return !c->timer->at; }
 	uint32_t card(uint32_t x, uint32_t y) { return ((uint32_t *)(vram->data() + y * S))[x] & 0xffffff; }
 	void table(bool invert) { uint16_t t[768]; for (int i = 0; i < 768; i++) t[i] = (uint16_t)(invert ? 65535 - i % 256 * 257 : i % 256 * 257); c->setTable(3, 256, 16, t); }
@@ -58,6 +63,14 @@ int main()
 		s.table(true);
 	}
 	CHECK(!kit::live);
+	IOMemoryDescriptor *plain;
+	{   // the driver lets go after a table was in use, macOS still draws: its mapping is faulted in again (the pages were taken away)
+		Screen s; s.table(true); s.run(1000); s.table(false); s.run(1000);
+		s.open(s.ws, 1); plain = s.left(); s.c->stop(); s.ap->release(); s.ap = nullptr;
+		for (IOMemoryMap *m : IOMemoryMap::all) m->inTable = false;
+		s.draw(s.ws, 1, 1, 0x112233); CHECK(s.card(1, 1) == 0x112233);
+	}
+	plain->release(); CHECK(!kit::live);                   // left behind on purpose, and nothing else
 	{ Screen s(8); s.table(true); s.run(1000); s.vram->resize(Screen::S * 16); s.map(16); s.draw(s.ws, 2, 12, 0x010203); s.run(1000); CHECK(s.card(2, 12) == 0xfefdfc); }
 	CHECK(!kit::live);
 	{ Screen s(Screen::H, true); s.draw(s.ws, 3, 3, 0x102030); s.table(true); s.run(1000); CHECK(s.owner->shown && s.card(3, 3) == 0xefdfcf); s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(3, 3) == 0x102030); }
@@ -67,6 +80,14 @@ int main()
 		s.table(true); s.run(1000); CHECK(s.card(1, 1) == 0xefdfcf);
 		s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(1, 1) == 0x445566);
 		kit::drawing = nullptr;
+	}
+	{   // the kernel asks for the size of the video memory; a picture elsewhere in it: the range as it is
+		Screen s; IODeviceMemory *d = s.video(); CHECK(d->_length == Screen::S * Screen::H * 4); d->release();
+		kit::task = 1; d = s.video(); CHECK(d->_length == Screen::S * Screen::H); d->release();
+		s.phase = 4096; d = s.video(); CHECK(d->_length == Screen::S * Screen::H * 4); d->release(); kit::task = kernel_task;
+	}
+	{
+		Screen s(Screen::H, true); kit::task = 1; IODeviceMemory *d = s.video(); kit::task = kernel_task; CHECK(d == s.ap && d->_length == Screen::S * Screen::H); d->release();
 	}
 	// a table before there is a picture, a fade that never stands still, more WindowServers than are remembered
 	{ Screen s; s.c->stop(); s.table(true); s.run(1000); s.map(); s.draw(s.ws, 1, 1, 0x0f0f0f); s.run(1000); CHECK(s.card(1, 1) == 0xf0f0f0); }
@@ -97,5 +118,13 @@ int main()
 		}
 		CHECK(!kit::live);
 	}
+	static IOMemoryDescriptor *stay[2];
+	for (int how = 1; how <= 2; how++) {   // xnu refuses the way back while the driver goes: the card's pager stays, nothing of another's is destroyed
+		Screen s; s.table(true); s.run(1000); stay[how - 1] = s.left();
+		kit::refuse = how; s.c->stop(); s.ap->release(); s.ap = nullptr; kit::refuse = 0;
+		for (IOMemoryMap *m : IOMemoryMap::all) m->inTable = false;
+		s.draw(s.ws, 1, 1, 0x112233);
+	}
+	CHECK(stay[0]->refs == 1 && stay[1]->refs == 1);
 	printf("colour_screen: ok, %d places without memory\n", n - 2);
 }

@@ -20,6 +20,7 @@ public:
 	void free() override;
 	IOReturn enableController() override;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
+	IODeviceMemory *getVRAMRange() override;
 	IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data) override;
 	IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data, bool sync) override;
 };
@@ -63,6 +64,12 @@ IOReturn AnathemaBootScreen::enableController()
 		setProperty(kIOFBGammaHeaderSizeKey, 0ULL, 32);
 	}
 	return rc;
+}
+
+IODeviceMemory *AnathemaBootScreen::getVRAMRange()
+{
+	IODeviceMemory *range = IONDRVFramebuffer::getVRAMRange();
+	return colours ? colours->vram(range) : range;
 }
 
 IODeviceMemory *AnathemaBootScreen::getApertureRange(IOPixelAperture aperture)

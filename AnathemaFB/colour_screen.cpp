@@ -4,23 +4,18 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/OSAtomic.h>
 
-#ifdef COLOUR_TRACE
-#define CS_STEP(x) IOLog("colours step: %s\n", x)
-#else
-#define CS_STEP(x) do { } while (0)
-#endif
 #define CS_LOG(fmt, ...) IOLog("%s: colours: " fmt "\n", who, ##__VA_ARGS__)
 
 OSDefineMetaClassAndStructors(AnathemaFBAperture, IOMemoryDescriptor)
 OSDefineMetaClassAndStructors(AnathemaFBColourScreen, OSObject)
 
-AnathemaFBAperture *AnathemaFBAperture::make(IOMemoryDescriptor *range)
+AnathemaFBAperture *AnathemaFBAperture::make(IOMemoryDescriptor *range, IOByteCount bytes)
 {
 	AnathemaFBAperture *a = OSTypeAlloc(AnathemaFBAperture);
 	if (!a) return nullptr;
 	if (!a->init()) { a->release(); return nullptr; }
 	a->_flags = kIOMemoryTypePhysical64 | kIODirectionInOut | kIOMemoryMapperNone;
-	a->_length = range->getLength();
+	a->_length = bytes;
 	// a range of its own: Apple's boot driver hands out a part of the whole video memory's descriptor, whose memory object is as
 	// long as that, and xnu exchanges only two objects of the same length
 	IOByteCount n = 0;
@@ -38,9 +33,10 @@ AnathemaFBAperture *AnathemaFBAperture::make(IOMemoryDescriptor *range)
 
 void AnathemaFBAperture::free()
 {
+	bool used = out;                             // the way back failed: the pager would destroy the object macOS still draws into
 	OSSafeReleaseNULL(mine);
-	while (gaves) gave[--gaves]->release();
-	OSSafeReleaseNULL(plain);
+	while (gaves) { IOMemoryDescriptor *d = gave[--gaves]; used |= d != plain && d->getRetainCount() > 1; d->release(); }
+	if (!used) OSSafeReleaseNULL(plain);         // else left behind: a mapping made after a way back needs its pager and does not hold it
 	if (lock) IOLockFree(lock);
 	IOMemoryDescriptor::free();
 }
@@ -130,7 +126,7 @@ void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 		if (s->on()) { s->policy.on = true; s->policy.failed = 0; }
 		else s->policy.failed++;
 		break;
-	case FBColourPolicy::kOff: s->policy.on = !s->off(); break;
+	case FBColourPolicy::kOff: s->policy.on = !s->off(true); break;
 	case FBColourPolicy::kLook: changed = s->look(all); break;
 	case FBColourPolicy::kNothing: break;
 	}
@@ -167,12 +163,11 @@ bool AnathemaFBColourScreen::onCard()
 bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 {
 	IOLockLock(aper->lock);
-	CS_STEP("flag");
 	aper->block(true);
-	CS_STEP("block");
 	aper->mine->redirect((IOMemoryDescriptor *)nullptr, 0, 0ULL);
 	aper->block(true);
-	CS_STEP("blocked");
+	// xnu's block empties the page tables of `mine` only while that belongs to the physical range, which ends with the first try
+	if (aper->now() != aper->plain) { aper->now()->redirect(nullptr, true); aper->now()->redirect(nullptr, false); }
 	if (readBack) {
 		const uint8_t *from = (const uint8_t *)screen->getVirtualAddress();
 		uint8_t *to = (uint8_t *)ram->getBytesNoCopy();      // the RAM until the exchange, the card's memory after it
@@ -181,17 +176,13 @@ bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 			memcpy(to + (size_t)y * stride, sent + (size_t)y * w, (size_t)w * 4);
 		}
 	}
-	CS_STEP("exchange");
 	aper->mine->retain();
 	const IOReturn rc = aper->mine->redirect(with, 0, 0ULL);
 	if (rc == kIOReturnSuccess) aper->mine->release();    // else xnu's makeMapping has let go of it once
-	CS_STEP("exchanged");
 	aper->block(false);
-	CS_STEP("open");
 	IOLockUnlock(aper->lock);
-	CS_STEP("look");
-	const bool done = onCard() == (with == aper->plain);
-	CS_STEP(done ? "done" : "not done");
+	const bool done = onCard() != (with == ram);
+	if (done) aper->out = with == ram;
 	if (!done) CS_LOG("the memory was not exchanged: 0x%x", rc);
 	return done;
 }
@@ -219,24 +210,25 @@ bool AnathemaFBColourScreen::on()
 }
 
 // false: the memory stays exchanged, and what macOS draws keeps going through the table that changes nothing
-bool AnathemaFBColourScreen::off()
+bool AnathemaFBColourScreen::off(bool show)
 {
-	look(true);                                  // the table changes nothing now: the screen is macOS's picture again
-	IOMemoryDescriptor *was = aper->now();
-	was->retain();
-	if (!exchange(aper->plain, false)) { was->release(); return false; }
-	// what was drawn between the last look and the exchange
-	if (IOMemoryMap *m = was->createMappingInTask(kernel_task, 0, kIOMapAnywhere)) {
-		const uint8_t *from = (const uint8_t *)m->getVirtualAddress();
-		uint8_t *to = (uint8_t *)screen->getVirtualAddress();
-		for (uint32_t y = 0; y < h; y++) {
-			const uint32_t *a = (const uint32_t *)(from + (size_t)y * stride), *b = sent + (size_t)y * w;
-			if (!svgaSame(a, b, w))
-				for (uint32_t x = 0; x < w; x++) if (a[x] != b[x]) ((volatile uint32_t *)(to + (size_t)y * stride))[x] = a[x];
-		}
-		m->release();
+	if (show) look(true);                                  // the table changes nothing now: the screen is macOS's picture again
+	// Never for aper->plain: for a physical range xnu builds a new descriptor and faults it in during the exchange. That fails,
+	// and freeing the descriptor then waits for the request this very thread holds: macOS stands still. The card's memory object
+	// is behind the RAM's own mapping now, so a descriptor over that address gives back the very object the RAM was exchanged
+	// for. (Not another mapping of the card: its pager would later destroy the object it was made with, whoever has that then.)
+	IOMemoryDescriptor *card = IOMemoryDescriptor::withAddressRange((IOVirtualAddress)ram->getBytesNoCopy(), aper->plain->getLength(), kIODirectionInOut, kernel_task);
+	const bool done = card && exchange(card, false);
+	OSSafeReleaseNULL(card);                     // `mine` holds it
+	if (!done) return false;
+	// what was drawn between the last look and the exchange; behind the RAM's own mapping is the RAM again
+	const uint8_t *from = (const uint8_t *)ram->getBytesNoCopy();
+	uint8_t *to = (uint8_t *)screen->getVirtualAddress();
+	for (uint32_t y = 0; show && y < h; y++) {
+		const uint32_t *a = (const uint32_t *)(from + (size_t)y * stride), *b = sent + (size_t)y * w;
+		if (!svgaSame(a, b, w))
+			for (uint32_t x = 0; x < w; x++) if (a[x] != b[x]) ((volatile uint32_t *)(to + (size_t)y * stride))[x] = a[x];
 	}
-	was->release();
 	drop();
 	owner->setProperty("AnathemaFBColourTable", false);
 	CS_LOG("table no longer in use");
@@ -281,6 +273,36 @@ IODeviceMemory *AnathemaFBColourScreen::aperture(IODeviceMemory *range, uint32_t
 	return (IODeviceMemory *)(IOMemoryDescriptor *)a;     // as IODeviceMemory::withRange does: that class has no members
 }
 
+// WindowServer does not map the aperture but the video memory (kIOFBVRAMMemory), on its own thread: it gets the same object,
+// if the picture lies at the start of that memory. A kernel thread asks only to hold back or let through the mappings of the
+// range itself around sleep (IOMemoryDescriptor::redirect): it gets that range.
+IODeviceMemory *AnathemaFBColourScreen::vram(IODeviceMemory *whole)
+{
+	if (!whole || current_task() == kernel_task) return whole;
+	AnathemaFBAperture *a = nullptr;
+	loop->runAction(vramOnLoop, this, whole, &a);
+	if (!a) return whole;
+	whole->release();
+	return (IODeviceMemory *)(IOMemoryDescriptor *)a;
+}
+
+// Apple's boot driver makes its aperture 128 bytes longer than the picture, and so longer than the video memory it reports.
+IOByteCount AnathemaFBColourScreen::picture(IOMemoryDescriptor *range)
+{
+	const uint64_t bytes = (uint64_t)stride * h;
+	return bytes < range->getLength() ? bytes : range->getLength();
+}
+
+IOReturn AnathemaFBColourScreen::vramOnLoop(OSObject *me, void *whole, void *out, void *, void *)
+{
+	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
+	IOMemoryDescriptor *d = (IOMemoryDescriptor *)whole;
+	if (!s->aper || s->aper->getLength() > d->getLength() || s->aper->getPhysicalSegment(0, nullptr) != d->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone)) return kIOReturnUnsupported;
+	s->aper->retain();
+	*(AnathemaFBAperture **)out = s->aper;
+	return kIOReturnSuccess;
+}
+
 // Asked again for the mode we have: the same object, macOS's mappings of it are still in use. A new mode: macOS maps the
 // new range, and the old mappings keep the memory they have until macOS lets go of them.
 IOReturn AnathemaFBColourScreen::setOnLoop(OSObject *me, void *range, void *mode, void *out, void *)
@@ -288,14 +310,15 @@ IOReturn AnathemaFBColourScreen::setOnLoop(OSObject *me, void *range, void *mode
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
 	const ColourMode *m = (const ColourMode *)mode;
 	IOMemoryDescriptor *d = (IOMemoryDescriptor *)range;
-	if (!s->aper || s->w != m->w || s->h != m->h || s->stride != m->stride || s->aper->plain->getLength() != d->getLength() ||
+	if (!s->aper || s->w != m->w || s->h != m->h || s->stride != m->stride || s->aper->plain->getLength() != s->picture(d) ||
 	    s->aper->getPhysicalSegment(0, nullptr) != d->getPhysicalSegment(0, nullptr)) {
+		if (s->policy.on) s->off(false);         // the old mode's picture has no place on the screen any more
 		s->drop();
 		s->policy.on = false;
 		s->policy.failed = 0;
 		OSSafeReleaseNULL(s->aper);
 		s->w = m->w; s->h = m->h; s->stride = m->stride;
-		if (m->w && m->h && m->stride >= m->w * 4) s->aper = AnathemaFBAperture::make(d);
+		if (m->w && m->h && m->stride >= m->w * 4) s->aper = AnathemaFBAperture::make(d, s->picture(d));
 		if (s->aper) s->timer->setTimeoutUS(FBColourPolicy::kStandUS);
 	}
 	if (s->aper) { s->aper->retain(); *(AnathemaFBAperture **)out = s->aper; }
@@ -318,7 +341,7 @@ IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
 	s->timer->cancelTimeout();
-	if (s->policy.on) { s->use.identity(); s->off(); s->policy.on = false; s->drop(); }
+	if (s->policy.on) { s->use.identity(); s->off(true); s->policy.on = false; s->drop(); }
 	OSSafeReleaseNULL(s->aper);
 	return kIOReturnSuccess;
 }
