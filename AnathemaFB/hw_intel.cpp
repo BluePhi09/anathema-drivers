@@ -701,6 +701,9 @@ void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx)
 	idIrqGT(&I(h)->d, fn, ctx);
 }
 
+#ifdef IDISP_TEST_LATE
+bool idTestPlugged(uint32_t seconds) { return nowNS() > seconds * 1000000000ull; }
+#endif
 bool intelNoMonitor(FBHW *h) { return I(h) && I(h)->none; }
 
 // How long until the next look at the sockets, ms; 0: the interrupt says when. Without a monitor there is always a next one: an
