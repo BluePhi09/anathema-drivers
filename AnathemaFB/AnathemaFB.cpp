@@ -34,6 +34,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 #include "../shared/screen_rights.h"
 #include "../shared/intel_desk.h"
+#include "../shared/mirror_end.h"
 #include <sys/proc.h>
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
@@ -102,6 +103,10 @@ class AnathemaFB : public IOFramebuffer {
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
+	AnathemaFB *first;             // output 0, for the others (it outlives them); there null
+	MirrorEnd mirrorEnd;           // output 0's, for all
+	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
+	static uint64_t nowNS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 	uint32_t headCount;
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
@@ -265,6 +270,7 @@ bool AnathemaFB::initHead(AnathemaFB *primary, uint32_t index)
 {
 	bzero(&hw, sizeof(hw));
 	headCount = 0;
+	first = primary;
 	return virtioAttachHead(&hw, &primary->hw, index);
 }
 
@@ -371,6 +377,10 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		virtioRefresh(&fb->hw, &sent);
 		virtioCollect(&fb->hw);
 		if (virtioPlugLook(&fb->hw)) fb->virtioPlugged();
+		if (!fb->poweredOff && fb->mirror().due(fb->hw.head, nowNS())) {
+			FB_LOG("output %u: mirroring has ended, macOS is asked to draw this display in full", fb->hw.head);
+			fb->irqClient[1].call();
+		}
 		const uint32_t m = fb->hw.curMode;
 		if (m < FB_MAX_MODES) fb->pace.rate(fb->hw.modes[m].refreshMilliHz());
 	}
@@ -827,6 +837,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	FB_LOG("output %u: mode %u (%ux%u) %s", hw.head, (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
+	if (ok) mirror().newMode(hw.head, nowNS());
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -955,6 +966,7 @@ IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOU
 
 IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
+	if (attribute == kIOMirrorAttribute && value) mirror().inMirror(hw.head);      // and on to the family, as before
 	if (attribute == kIOWindowServerActiveAttribute) {
 		// WindowServer says whether it draws this display with the CPU (unaccelerated) or the GPU (accelerated, frames
 		// flipped in by the accelerator's display pipe), and when it moves between the two. IOFramebuffer keeps the
