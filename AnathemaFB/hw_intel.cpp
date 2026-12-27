@@ -713,6 +713,8 @@ void intelIrqEnable(FBHW *h, bool on)
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
 
 bool intelIrqCheck(FBHW *h) { RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
+uint32_t intelDry(FBHW *h) { return I(h) ? I(h)->d.dry : 0; }
+const uint32_t *intelIrqSaw(FBHW *h) { return I(h)->d.irqSaw; }
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
 bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }

@@ -120,6 +120,7 @@ class AnathemaFB : public IOFramebuffer {
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
 	uint32_t irqBack;
+	uint32_t drySeen, drySaid;
 	uint64_t vblanks, vblankAt;    // counted in the interrupt
 	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
 	void startInterrupts();
@@ -420,9 +421,16 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 		fb->gtStormsSaid = fb->gtStorms;
 		if (fb->gtStormsSaid <= 8) FB_LOG("intel: the 3D interrupt didn't stop: off for a while (%u)", fb->gtStormsSaid);
 	}
+	if (const uint32_t dry = intelDry(&fb->hw); dry != fb->drySeen) {
+		if (fb->drySaid++ < 8) FB_LOG("intel: FIFO UNDERRUN in %u frames (%u in all)", dry - fb->drySeen, dry);
+		fb->drySeen = dry;
+	}
 	if (!fb->poweredOff) {
 		intelFlipCheck(&fb->hw);
-		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
+		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) {
+			const uint32_t *w = intelIrqSaw(&fb->hw);
+			FB_LOG("intel: interrupts had stopped: on again (%08x, pipe %08x %08x %08x, sockets %08x %08x)", w[0], w[1], w[2], w[3], w[4], w[5]);
+		}
 	}
 	t->setTimeoutMS(1000);
 }

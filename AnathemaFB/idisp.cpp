@@ -1152,10 +1152,13 @@ bool idIrqCheck(IDisp *d)
 	}
 	const uint32_t ier = rd(d, DEIER);
 	if (ier == ~0u) return false;                  // no chip answers: next time
-	bool bad = ier != want || (rd(d, DEIIR) & want & ~DE_MASTER);
+	bool bad = ier != want;
 	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || (rd(d, SDEIMR) & d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
 	if (d->gt && !d->gtOff) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
-	if (!bad) return false;
+	// an event that waits is a lost message only if none came since the last look; else it may just be on its way
+	const bool waits = rd(d, DEIIR) & want & ~DE_MASTER, came = d->irqs != d->irqsLooked;
+	d->irqsLooked = d->irqs;
+	if (!bad && !waits) return false;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
 	if (d->irqBits) {
@@ -1169,13 +1172,14 @@ bool idIrqCheck(IDisp *d)
 	}
 	wr(d, DEIER, want);                            // off and on: what stands there makes a new message
 	post(d, DEIER);
-	return true;
+	return bad || !came;
 }
 
 uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
 	if (!ier) return 0;
+	d->irqs++;
 	if (d->gen == kIDGen9) return gen9Irq(d, ms);
 	wr(d, DEIER, ier & ~DE_MASTER);
 	post(d, DEIER);
