@@ -561,6 +561,7 @@ void cez_host_lock(void) { pthread_mutex_lock(&chip_lock); }
 void cez_host_unlock(void) { pthread_mutex_unlock(&chip_lock); }
 struct cez *cez_host_chip(void) { return (chip); }
 void *cez_host_pci(void) { return (&xb_host_pci); }
+int cez_host_software(void) { return (xb_host_lost); }
 unsigned int cez_host_errors(void) { return (nerr); }
 
 static void *

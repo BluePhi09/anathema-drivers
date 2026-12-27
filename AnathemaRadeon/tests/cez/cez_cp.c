@@ -35,7 +35,7 @@ static uint32_t *hqd(struct ring *r, uint32_t reg) { return (&r->hq->hqd[reg - H
 static void
 stop(struct ring *r)
 {
-	r->on = r->depth = r->hung = r->waiting = 0;
+	r->on = r->depth = r->hung = r->waiting = r->dropping = 0;
 	r->skip = 0;
 }
 
@@ -107,7 +107,9 @@ cez_kill_vmid(struct cez *c, int vmid)
 		}
 }
 
-/* CP_VMID_RESET: what the graphics ring runs for these VMIDs is dropped (gfx_v9_0_reset_kgq) */
+/* CP_VMID_RESET: what the graphics ring runs for these VMIDs is dropped (gfx_v9_0_reset_kgq), and so is everything behind it, whoever it
+ * belongs to: on a real 5900HS (2026-12-27) the next program's job was passed over, its fence too, and only the driver's own fence with
+ * EXECUTE was written. What exactly ends that is not known; here it is that fence. */
 void
 cez_vmid_reset(struct cez *c, uint32_t mask)
 {
@@ -117,11 +119,13 @@ cez_vmid_reset(struct cez *c, uint32_t mask)
 		return;
 	if (r->depth > 0 && (mask >> r->ib[0].vmid & 1)) {
 		if (((c->how & CEZ_RING_FAILS) && r->hung) || r->hung == 3)
-			return;
+			return;		/* the request stands, even after a reset of the block */
 		r->depth = r->hung = r->waiting = 0;
+		r->dropping = 1;
 		c->st.queue_resets++;
 		c->op.kick(c->ctx);
 	}
+	c->r[GC_CP_VMID_RESET] = 0;
 }
 
 /* GRBM_SOFT_RESET, bit 0 the command processors, bit 16 the shader units and the rest of the block. Both processors have to be halted before.
@@ -467,6 +471,9 @@ pm4(struct cez *c, struct ring *r, int op, const uint32_t *p, uint32_t n, int vm
 		r->ib[r->depth++] = (struct ib){ u64(p[0], p[1]), p[2] & 0xfffff, 0, (int)i };
 		if (vmid == 0)
 			c->st.ibs[i]++;
+		/* a guess, not seen: a request left over from before the block's reset stops the next program that gets this VMID */
+		if (r->type == R_GFX && (c->r[GC_CP_VMID_RESET] >> i & 1))
+			r->hung = 2, r->hung_vmid = (int)i;
 		return (DONE);
 	case 0x98:					/* INVALIDATE_TLBS */
 		if (vmid != 0)
@@ -755,6 +762,13 @@ step(struct cez *c, struct ring *r)
 			dead(c, r, "part of this packet was not written before the write pointer moved over it", d[0]);
 			return (0);
 		}
+	if (r->dropping && r->depth == 0) {
+		if ((d[0] >> 8 & 0xff) != 0x49 || !(d[1] >> 28 & 1)) {
+			consume(c, r, n);
+			goto report;
+		}
+		r->dropping = 0;
+	}
 	if (r->type == R_SDMA)
 		res = sdma(c, r, d, n, vmid);
 	else

@@ -13,6 +13,7 @@
 #include "cez_host.h"
 #include "cez_tests.h"
 #include "../../user/AnathemaRadeonUser.h"
+#include <CoreFoundation/CoreFoundation.h>
 
 static struct cez_stats none;
 const struct cez_stats *cez_stats(struct cez *c) { return (&none); }
@@ -23,6 +24,28 @@ void cez_host_lock(void) { }
 void cez_host_unlock(void) { }
 unsigned int cez_host_errors(void) { return (0); }
 unsigned long cez_host_pages(void) { return (0); }
+
+/* AnathemaMetalOff on a Radeon's PCI function (xb_pci_lost) */
+int
+cez_host_software(void)
+{
+	io_iterator_t it = 0;
+	io_service_t s;
+	int n = 0;
+
+	IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AnathemaRadeon"), &it);
+	while ((s = IOIteratorNext(it)) != 0) {
+		CFTypeRef v = IORegistryEntrySearchCFProperty(s, kIOServicePlane, CFSTR("AnathemaMetalOff"), NULL,
+		    kIORegistryIterateParents | kIORegistryIterateRecursively);
+
+		n += v == kCFBooleanTrue;
+		if (v != NULL)
+			CFRelease(v);
+		IOObjectRelease(s);
+	}
+	return (n);
+}
+
 int xkpi_gpu_is_lost(void) { return (0); }	/* then no program gets in any more, and the test fails at that */
 
 uint64_t

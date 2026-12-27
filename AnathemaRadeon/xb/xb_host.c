@@ -458,6 +458,8 @@ xb_pci_write(void *dev, uint16_t off, int width, uint32_t value)
 }
 
 void xb_pci_enable(void *dev, int memory, int bus_master) { }
+int xb_host_lost;
+void xb_pci_lost(void *dev, const char *why) { xb_host_lost++; printf("xb: card lost, software draws: %s\n", why); }
 int xb_pci_has_mapper(void *dev) { return 0; }
 void *xb_irq_register(void *dev, void (*handler)(void *), void *arg, int *is_msi) { *is_msi = 1; return (void *)1; }
 void xb_irq_enable(void *irq) { }

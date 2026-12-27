@@ -86,13 +86,19 @@ buf_cpu(struct prog *p, struct buf *b)
 }
 
 static int
-buf_gpu(struct prog *p, struct buf *b, uint64_t va, int op)
+buf_gpu_flags(struct prog *p, struct buf *b, uint64_t va, int op, uint32_t flags)
 {
 	struct drm_amdgpu_gem_va v = { .handle = b->h, .operation = op, .va_address = va, .map_size = b->size,
-	    .flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE };
+	    .flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE | flags };
 
 	b->va = va;
 	return (CALL(p, 0x48, v));
+}
+
+static int
+buf_gpu(struct prog *p, struct buf *b, uint64_t va, int op)
+{
+	return (buf_gpu_flags(p, b, va, op, 0));
 }
 
 static int
@@ -329,7 +335,8 @@ t_again(void)
 	for (k = 0; k < 3; k++)
 		CHECK(buf_all(&b, &ib[k], 4096, GTT, VA(1 + k)) == 0);
 	for (i = 1; i <= n && !bad; i++) {
-		CHECK(prog_open(&a) == 0 && buf_all(&a, &ia, 4096, GTT, VA(1)) == 0 && buf_all(&a, &d, 4096, GTT, VA(3)) == 0);
+		CHECK(prog_open(&a) == 0 && buf_all(&a, &ia, 4096, GTT, VA(1)) == 0 && buf_new(&a, &d, 4096, GTT, 0) == 0 && buf_cpu(&a, &d) == 0 &&
+		    buf_gpu_flags(&a, &d, VA(3), AMDGPU_VA_OP_MAP, AMDGPU_VM_MTYPE_UC) == 0);	/* cached, a real chip never saw the 1 written below */
 		if (bad)
 			return;
 		uint32_t w[] = { 0xc0053c00, 0x13, (uint32_t)d.va, (uint32_t)(d.va >> 32), 1, ~0u, 4, 0xc0033700, 0, 0x28eb, 0, 0x1234 };
@@ -623,6 +630,7 @@ t_lost(void)
 	printf("lost: its next job: %d; a new program: %d\n", r, i);
 	CHECK(i != 0);
 	CHECK(cez_stats(cez_host_chip())->mode2_resets == 0);
+	CHECK(cez_host_software() == 1);
 	xkpi_gate_close(a.cl);
 	xkpi_gate_close(b.cl);
 }
@@ -672,10 +680,14 @@ t_closed(void)
 	uint32_t n;
 	int how, named, i;
 
-	CHECK(prog_open(&p) == 0 && buf_all(&p, &ib[0], 4096, GTT, VA(1)) == 0 && buf_all(&p, &ib[1], 4096, GTT, VA(3)) == 0 && buf_all(&p, &d, 4096, GTT, VA(2)) == 0);
 	for (how = 0; how < 8 && !bad; how++) {
 		unsigned int errors = cez_host_errors();
+		int r[2] = { 0, 0 };
 
+		/* a connection for each round: one whose job stopped the ring at the missing memory is out, and rightly. The processor must see what
+		 * is written to d below, so that one is not cached for it */
+		CHECK(prog_open(&p) == 0 && buf_all(&p, &ib[0], 4096, GTT, VA(1)) == 0 && buf_all(&p, &ib[1], 4096, GTT, VA(3)) == 0 &&
+		    buf_new(&p, &d, 4096, GTT, 0) == 0 && buf_cpu(&p, &d) == 0 && buf_gpu_flags(&p, &d, VA(2), AMDGPU_VA_OP_MAP, AMDGPU_VM_MTYPE_UC) == 0);
 		named = how >> 2;
 		CHECK(buf_new(&p, &b, 65536, GTT, 0) == 0 && buf_gpu(&p, &b, VA(8), AMDGPU_VA_OP_MAP) == 0);
 		d.p[0] = 0;
@@ -697,13 +709,14 @@ t_closed(void)
 		}
 		usleep(200000);
 		d.p[0] = 1;
-		wait_for(&p, GFX, 0, seq[0], 3000);
+		r[0] = wait_for(&p, GFX, 0, seq[0], 8000);
 		if (how & 2)
-			wait_for(&p, GFX, 0, seq[1], 3000);
-		printf("closed: %s, %s%s: %u errors\n", how & 1 ? "unmapped and closed" : "closed", named ? "named" : "not named",
-		    how & 2 ? ", a second job after it" : "", cez_host_errors() - errors);
+			r[1] = wait_for(&p, GFX, 0, seq[1], 8000);
+		CHECK(r[0] != ETIME && r[1] != ETIME);
+		printf("closed: %s, %s%s: %u errors, results %d %d\n", how & 1 ? "unmapped and closed" : "closed", named ? "named" : "not named",
+		    how & 2 ? ", a second job after it" : "", cez_host_errors() - errors, r[0], r[1]);
+		xkpi_gate_close(p.cl);
 	}
-	xkpi_gate_close(p.cl);
 }
 
 /* a program that dies with work under way and more in the queue */

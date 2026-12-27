@@ -221,6 +221,8 @@ summary(void)
 	}
 }
 
+void *xkpi_xb;	/* xb's handle for the card, for xkpi_gpu_lost */
+
 int
 xkpi_main(void *dev, const char *mode)
 {
@@ -231,6 +233,7 @@ xkpi_main(void *dev, const char *mode)
 	int k, r, unload = 0;
 	unsigned int mask;
 
+	xkpi_xb = dev;
 	xkpi_init(0);
 	k = xb_firmware_count();
 	printf("AnathemaRadeon: firmware: %d files embedded%s\n", k,

@@ -498,6 +498,40 @@ uint32_t xb_pci_read(void *dev, uint16_t offset, int width) { return aks_pci_rea
 void xb_pci_write(void *dev, uint16_t offset, int width, uint32_t value) { aks_pci_write((aks_device *)dev, offset, (uint8_t)width, value); }
 void xb_pci_enable(void *dev, int memory, int bus_master) { aks_pci_enable((aks_device *)dev, memory, bus_master); }
 
+// As NVClean's and AnathemaHSW's nvc_accel_mark_off: the accelerators on the card lose the Metal layer's name and the pipes, and AnathemaGA
+// sees the mark at every open and at the end of its start. The names go before the mark: once AnathemaGA sees it, it may name the layer
+// again for programs drawn by the processor (AnathemaMetalApps), and that name stays.
+static void
+desktop_names_off(IOPCIDevice *pci)
+{
+	OSIterator *it = pci->getChildIterator(gIOServicePlane);
+
+	while (IORegistryEntry *e = it ? OSDynamicCast(IORegistryEntry, it->getNextObject()) : NULL) {
+		if (!e->metaCast("AnathemaGA") || e->getProperty("AnathemaMetalApps"))
+			continue;
+		e->removeProperty("MetalPluginName");
+		e->removeProperty("MetalPluginClassName");
+		e->removeProperty("IOAccelDisplayPipeCapabilities");
+	}
+	OSSafeReleaseNULL(it);
+}
+
+void
+xb_pci_lost(void *dev, const char *why)
+{
+	static volatile UInt32 marked;
+	IOPCIDevice *pci = ((aks_device *)dev)->pci;
+
+	if (!OSCompareAndSwap(0, 1, &marked) || pci->getProperty("AnathemaMetalOff"))
+		return;		// the second one: AnathemaGA or the Metal layer gave the card up before, with its own reason
+	pci->setProperty("AnathemaMetalOffWhy", why);
+	desktop_names_off(pci);
+	pci->setProperty("AnathemaMetalOff", true);
+	pci->setProperty("AnathemaMetal", false);
+	desktop_names_off(pci);	// an AnathemaGA that was starting in between
+	IOLog("AnathemaRadeon: the desktop is drawn in software until the PC restarts: %s\n", why);
+}
+
 int
 xb_pci_has_mapper(void *dev)
 {

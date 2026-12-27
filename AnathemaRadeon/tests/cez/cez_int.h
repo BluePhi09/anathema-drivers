@@ -34,6 +34,7 @@ struct ring {
 	int waiting;
 	uint32_t wait[7];	/* the packet it stands at */
 	uint32_t skip;		/* COND_EXEC: dwords to pass over */
+	int dropping;		/* after CP_VMID_RESET: passes over whatever stands in the ring, up to a fence with EXECUTE */
 	struct queue *hq;
 	uint32_t last_op;
 };

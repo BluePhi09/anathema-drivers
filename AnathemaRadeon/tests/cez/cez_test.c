@@ -10,6 +10,7 @@
 #include "cez_tests.h"
 
 int xkpi_main(void *dev, const char *mode);
+int xkpi_gpu_is_lost(void);
 
 static void put(const char *s) { fputs(s, stdout); }
 
@@ -53,6 +54,10 @@ main(int argc, char **argv)
 		bad = cez_test(argv[2]);
 	report();
 	bad += cez_host_errors() != 0;
+	if (cez_host_software() != xkpi_gpu_is_lost()) {	/* software drawing exactly when the card is lost, and said once */
+		printf("lost: %d, sent back to software: %d times\n", xkpi_gpu_is_lost(), cez_host_software());
+		bad = 1;
+	}
 	printf("cez %s %s: %s\n", argv[1], argc > 2 ? argv[2] : "", r == 0 && !bad ? "ok" : "FAILED");
 	fflush(stdout);
 	_exit(r != 0 || bad);

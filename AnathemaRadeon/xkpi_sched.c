@@ -409,51 +409,28 @@ job_timedout(struct drm_sched_job *s_job)
 	return (r);
 }
 
-/* The graphics ring's reset. amdgpu ends it with a test that waits a tenth of a second, and takes a failure for a ring that is lost. But the
- * ring goes on with the job behind the one that was dropped, and that may take its time, or hang as well: a program can have two there. So
- * the next one gets the time every job gets, or none when its program is out, and is dropped in its turn. */
+/* The graphics ring's reset (CP_VMID_RESET). On a real Cezanne (2026-12-27) it frees the ring from a job that waits for ever, but passes over
+ * everything behind that job as well, whoever it belongs to. gfx_v9_0_reset_kgq then writes the number of the newest job as done, and so
+ * another program was told that its picture was drawn when nothing had run. That number goes to a place of its own here: the ring's own says
+ * what has really ended, and xkpi_ring_done lets the rest run again. If the ring doesn't come back (a tenth of a second, its test), nobody
+ * behind is to blame: the block's reset is next, and takes the request back that still stands in the register. */
 static const struct amdgpu_ring_funcs *gfx_funcs;
 
 static int
 gfx_reset(struct amdgpu_ring *ring, unsigned int vmid)
 {
-	struct drm_sched_job *j;
-	uint64_t t0;
-	uint32_t seq, next;
-	int i, r, pid, system, who;
-	u32 pasid;
+	u64 own = ring->fence_drv.gpu_addr;
+	int r;
+	u32 pasid, wb;
 
 	if (xkpi_fault_of(ring, &pasid))	/* CP_VMID_RESET doesn't free the processor from that: seen on a real Cezanne */
 		return (-EIO);
-	for (i = 0; i < 4; i++) {
-		r = gfx_funcs->reset(ring, vmid);
-		if (r == 0)
-			return (0);
-		t0 = xb_uptime_ns();
-		for (who = 0;;) {
-			seq = le32_to_cpu(READ_ONCE(*ring->fence_drv.cpu_addr));
-			if ((int32_t)(seq - ring->fence_drv.sync_seq) >= 0)
-				return (amdgpu_ring_test_ring(ring));
-			next = 0;
-			spin_lock(&ring->sched.job_list_lock);
-			list_for_each_entry(j, &ring->sched.pending_list, list) {
-				struct amdgpu_job *job = to_amdgpu_job(j);
-
-				if (job->hw_fence.ops == NULL || (int32_t)((uint32_t)job->hw_fence.seqno - seq) <= 0)
-					continue;
-				next = (uint32_t)job->hw_fence.seqno;
-				vmid = job->vmid;
-				who = whose(job->pasid, xb_uptime_ns() - t0 > 5000000000ull, &pid, &system);
-				break;
-			}
-			spin_unlock(&ring->sched.job_list_lock);
-			if (next == 0 || who == 2 || xb_uptime_ns() - t0 > 5000000000ull)
-				break;
-			xb_sleep_ns(1000000);
-		}
-		if (next == 0)
-			break;
-	}
+	if (amdgpu_device_wb_get(ring->adev, &wb) != 0)
+		return (-ENOMEM);
+	ring->fence_drv.gpu_addr = ring->adev->wb.gpu_addr + wb * 4;	/* the scheduler stands still: nobody else writes fences to this ring */
+	r = gfx_funcs->reset(ring, vmid);
+	ring->fence_drv.gpu_addr = own;
+	amdgpu_device_wb_free(ring->adev, wb);
 	return (r);
 }
 
@@ -484,9 +461,11 @@ xkpi_sched_ops_setup(void)
 }
 
 extern int xkpi_keep_pages;	/* lkpi/lx_page.c */
+extern void *xkpi_xb;		/* xkpi_amdgpu.c */
 
 /* amdgpu_job.c, when neither step helped: amdgpu would reset the whole GPU now. It isn't tried, so nobody may take it for done: the way in
- * for programs shuts, everything under way ends with an error, and since the shader may still run, no page goes back to macOS. */
+ * for programs shuts, everything under way ends with an error, and since the shader may still run, no page goes back to macOS. The desktop
+ * goes over to software drawing: WindowServer ends over the errors, and the next one must not find this card again. */
 int xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx);
 int
 xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx)
@@ -501,6 +480,7 @@ xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_
 		return (-EIO);
 	xkpi_keep_pages = 1;
 	xkpi_gate_shut();
+	xb_pci_lost(xkpi_xb, "the graphics part of the Radeon hung and could not be freed");	/* before a job ends with an error */
 	printf("AnathemaRadeon: THE GPU HANGS and could not be freed. The whole GPU is not reset on this chip. Programs can't use it until "
 	    "the PC restarts\n");
 	for (i = 0; i < adev->num_rings; i++) {
@@ -592,9 +572,8 @@ again:
 	}
 }
 
-/* amdgpu_job.c, after a queue's reset and before it gives up what was on the ring. The graphics ring only drops the guilty program's commands
- * and has run what stood behind them by then (gfx_v9_0_reset_kgq ends with a ring test), so those jobs are done, not lost. A compute
- * queue starts anew: another program's job behind the guilty one has not begun, and runs again. */
+/* amdgpu_job.c, after a queue's reset and before it gives up what was on the ring. What the graphics ring did end by then counts (gfx_reset).
+ * On both kinds another program's job behind the guilty one has not begun, and runs again. */
 void xkpi_sched_stop(struct drm_gpu_scheduler *sched, struct drm_sched_job *bad);
 void
 xkpi_sched_stop(struct drm_gpu_scheduler *sched, struct drm_sched_job *bad)

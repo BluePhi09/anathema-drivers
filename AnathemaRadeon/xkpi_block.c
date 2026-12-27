@@ -190,6 +190,12 @@ registers(struct amdgpu_device *adev, struct amdgpu_ip_block *gfx)
 	WREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET, v & ~bits);
 	RREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET);
 	udelay(50);
+	/* a request of the ring's own reset that could not be carried out. That it outlives this reset is a guess, so its value is logged */
+	v = RREG32_SOC15(GC, 0, mmCP_VMID_RESET);
+	if (v != 0) {
+		printf("AnathemaRadeon: CP_VMID_RESET still asks for %#x, taken back\n", v);
+		WREG32_SOC15(GC, 0, mmCP_VMID_RESET, 0);
+	}
 	now[0] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_LO), now[1] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_HI), now[2] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_CNTL);
 	printf("AnathemaRadeon: after it: GRBM_STATUS %#x, STATUS2 %#x; the compute firmware's place %s (%#x %#x %#x, before %#x %#x %#x)\n",
 	    RREG32_SOC15(GC, 0, mmGRBM_STATUS), RREG32_SOC15(GC, 0, mmGRBM_STATUS2), memcmp(ic, now, sizeof(ic)) == 0 ? "is as it was" : "CHANGED",

@@ -10,6 +10,7 @@ void cez_host_lock(void);
 void cez_host_unlock(void);
 void *cez_host_pci(void);
 unsigned int cez_host_errors(void);
+int cez_host_software(void);		/* 1: the desktop was sent back to software drawing */
 uint64_t cez_host_mem(void);		/* the machine's memory, in MiB */
 unsigned long cez_host_pages(void);	/* pages the driver holds now */
 

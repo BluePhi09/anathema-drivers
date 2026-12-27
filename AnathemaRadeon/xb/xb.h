@@ -110,6 +110,9 @@ void xb_pci_info(void *dev, struct xb_pci_info *info);
 uint32_t xb_pci_read(void *dev, uint16_t offset, int width);
 void xb_pci_write(void *dev, uint16_t offset, int width, uint32_t value);
 void xb_pci_enable(void *dev, int memory, int bus_master);
+/* The card is lost until the PC restarts: the desktop drawn on it goes back to software (AnathemaMetalOff on the PCI function, which
+ * AnathemaGA looks at). why: plain words for the log. The first call counts. Any thread that may sleep. */
+void xb_pci_lost(void *dev, const char *why);
 int xb_pci_has_mapper(void *dev);	/* an IOMMU translates this device's DMA (then bus != physical) */
 /* the device's interrupt: MSI when it has one. handler runs in a thread (the work loop), never at interrupt
  * level; the source starts disabled. */

@@ -598,7 +598,7 @@ cez_wreg(struct cez *c, uint32_t reg, uint32_t v)
 		if ((v & 7) == 3 && !(c->how & CEZ_SOFT_FAILS))
 			cez_kill_vmid(c, v & 1 << 7 ? (int)(v >> 28) : -1);
 		return;
-	case GC_CP_VMID_RESET: c->r[reg] = 0; cez_vmid_reset(c, v & 0xffff); return;
+	case GC_CP_VMID_RESET: c->r[reg] = v; cez_vmid_reset(c, v & 0xffff); return;
 	case GC_GRBM_SOFT_RESET: s = v & ~c->r[reg]; c->r[reg] = v; if (s & (1 | 1 << 16)) cez_grbm_reset(c, s); return;
 	}
 	c->r[reg] = v;
