@@ -9,6 +9,7 @@ static int bad;
 
 struct Chip {
 	int late;
+	uint32_t stop, seed;                 // the processor is taken away before or after any step, one time in `stop`, for up to 40 ms
 	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next, early; uint32_t earlyIn, highIs; bool armed, held;
 	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
 	uint32_t &otg(uint32_t o) { return r[0x34c0 + o + 0x80 * pipe]; }
@@ -26,7 +27,8 @@ static void frame(Chip *c)
 	const bool sees = c->otg(0x1b6a) == 1920u << 16 && c->otg(0x1b6b) == 1080u << 16 && c->otg(0x1b6c) == 1920u << 16 && c->otg(0x1b6d) == 1080u << 16;
 	if (c->otg(0x1b68) & 1) { c->otg(0x1b6e) = sees ? c->hubp(0x621) * 3 : 0; c->otg(0x1b6f) = 7; }
 }
-static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; }
+static void away(Chip *c);
+static uint32_t rd1(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; }
 	if (c->gone || o >= 0x6000) return 0xffffffff;
 	// a low half read holds its high half still for the next read of that one
 	if (o == 0x34c0 + 0x621u + 0xdc * c->pipe || o == 0x34c0 + 0x622u + 0xdc * c->pipe) return 0;      // SURFACE_INUSE on a laptop's panel the firmware lit (read 2026-12-27)
@@ -54,7 +56,14 @@ static void dly(void *x, uint32_t us)
 	for (c->us += us; !c->frozen && c->us - c->frameAt >= 16667; c->frameAt += 16667) frame(c);
 	if (!c->frozen && c->us - c->frameAt >= c->earlyIn) scanned(c);
 }
-static uint64_t now(void *x) { return ((Chip *)x)->us; }
+static void away(Chip *c)
+{
+	if (!c->stop || (c->seed = c->seed * 1103515245u + 12345) / 65536 % c->stop) return;
+	const int late = c->late;
+	c->late = 0; dly(c, 200 + (c->seed >> 8) % 40000); c->late = late;
+}
+static uint32_t rd(void *x, uint32_t o) { away((Chip *)x); const uint32_t v = rd1(x, o); away((Chip *)x); return v; }
+static uint64_t now(void *x) { away((Chip *)x); const uint64_t t = ((Chip *)x)->us; away((Chip *)x); return t; }
 
 static Chip c;
 static ADisp d;
@@ -192,6 +201,15 @@ int main()
 		CHECK(d.strideBytes == 7680 && d.fwAddr == 0xf400100000ULL);
 		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 147000 && d.mode.pclkKHz < 150000 && c.writes == 0);
 		for (c.late = 100; c.late < 400; c.late += 7) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
+		c.late = 0;
+		for (c.seed = 1, c.stop = 2000; c.stop > 20; c.stop -= c.stop / 8) for (int i = 0; i < 40; i++) {
+			CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > (c.stop > 90 ? 146800 : 145500) && d.mode.pclkKHz < (c.stop > 90 ? 150200 : 151500));
+		}
+		c.stop = 0;
+		for (int i = 1; i < 300; i++) {                      // one to three odd answers in the middle of it
+			c.oddAt = 0x34c0 + 0x1b4c + 0x80 * p; c.odd = 0; dly(&c, i * 77); c.odd = 1 + i % 3;
+			CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
+		}
 		c.late = 1;                                         // never on time: a rate all the same
 		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 100000 && d.mode.pclkKHz < 200000);
 		c.late = 0;

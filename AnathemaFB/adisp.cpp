@@ -100,34 +100,47 @@ ADResult adTakeOver(ADisp *d)
 	return kADOk;
 }
 
+// A change of the frame counter: it happened between lo, before the last look that showed the old number, and hi, after the first that showed the new one
+struct Edge { uint64_t lo, hi; uint32_t f; };
+static uint64_t mid(const Edge &e) { return e.lo + (e.hi - e.lo) / 2; }
+
 ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 {
 	if (!d->taken) return kADNoPicture;
-	uint32_t f = hr(d, kFrame), first = 0;
-	uint64_t t0 = 0, t = 0;
-	// from one change of the counter to the tenth after it; every frame gets 100 ms. A change seen late, because the processor was elsewhere, is no
-	// end to measure from (3 ms are 4 % at 120 Hz): then the next one, at most 40 in all
-	for (int n = 0, from = -1; n <= 40; n++) {
+	// The processor may be taken away between any two steps here, for longer than a frame. That makes the time in which a change must have happened
+	// longer, never wrong: so the two changes count that leave the least doubt about the rate. At least 10 frames, at most 40, 100 ms for each
+	Edge e[41];
+	uint64_t best = ~0ull, period = 0, t = nowUs(d->io.ctx);        // ns
+	uint32_t f = sr(d, kFrame);
+	for (int i = 0; i < 8 && f >> 24; i++) f = sr(d, kFrame);
+	if (gone(d)) return kADGone;
+	for (int n = 0; n <= 40; n++) {
 		uint32_t g = f;
-		uint64_t before = 0;
+		e[n].lo = t;
 		for (int i = 0; g == f && i < 2000; i++) {
-			before = nowUs(d->io.ctx);
 			d->io.delay(d->io.ctx, 50);
+			const uint64_t before = nowUs(d->io.ctx);
 			g = hr(d, kFrame);
+			e[n].hi = nowUs(d->io.ctx);
+			if (g == f) { e[n].lo = before; continue; }
+			t = before;
 			if (g == kGone && gone(d)) return kADGone;
-			if (g == kGone) g = f;
+			const uint32_t again = hr(d, kFrame);
+			if (g >> 24 || again >> 24 || again - g > 100) g = f;            // an odd answer: it says nothing about when
 		}
 		if (g == f) return kADStuck;
-		f = g;
-		t = nowUs(d->io.ctx);
-		const bool sharp = t - before < 300;
-		if (from >= 0) { if (n >= from + 10 && (sharp || n >= from + 30)) break; }
-		else if (sharp || n == 10) { from = n; t0 = t; first = f; }
+		e[n].f = f = g;
+		for (int i = 0; i < n; i++) {
+			const uint32_t frames = (f - e[i].f) & 0xffffff;
+			const uint64_t us = mid(e[n]) - mid(e[i]), doubt = (e[n].hi - e[n].lo + e[i].hi - e[i].lo) * 500000;       // half of both, millionths
+			if (!frames || us < frames * 2000ull || us > frames * 50000ull || doubt / us >= best) continue;             // 20 to 500 Hz
+			best = doubt / us;
+			period = us * 1000 / frames;
+		}
+		if (n >= 10 && best < 1000) break;
 	}
-	const uint64_t us = t - t0, px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank);
-	const uint32_t frames = (f - first) & 0xffffff;
-	if (!us || frames > 1000) return kADStuck;
-	const uint64_t kHz = px * frames * 1000 / us;
+	if (!period) return kADStuck;
+	const uint64_t px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank), kHz = px * 1000000 / period;
 	if (kHz < 10000 || kHz > 2000000) return kADStuck;
 	d->mode.pclkKHz = (uint32_t)kHz;
 	return kADOk;
