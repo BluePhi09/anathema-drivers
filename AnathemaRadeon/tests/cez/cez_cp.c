@@ -129,7 +129,7 @@ cez_vmid_reset(struct cez *c, uint32_t mask)
 }
 
 /* GRBM_SOFT_RESET, bit 0 the command processors, bit 16 the shader units and the rest of the block. Both processors have to be halted before.
- * Afterwards nothing runs until the driver has written the rings, the queues and the interrupts anew. The firmware stays (deduced from
+ * Afterwards nothing runs until the driver has written the rings, the queues and the interrupts anew, but the queues' places stay taken. The firmware stays (deduced from
  * gfx_v8_0_post_soft_reset, which loads none; not seen on a chip). */
 void
 cez_grbm_reset(struct cez *c, uint32_t bits)
@@ -154,7 +154,7 @@ cez_grbm_reset(struct cez *c, uint32_t bits)
 	}
 	if (!(bits & 1))
 		return;
-	memset(c->hq, 0, sizeof(c->hq));
+	/* the queues' registers stay as they are, ACTIVE as well (real Cezanne, 2026-12-27): MAP_QUEUES below */
 	for (reg = GC_CP_RB0_BASE; reg <= GC_CP_RB0_CNTL + 0x20; reg++)
 		c->r[reg] = 0;
 	c->r[GC_CP_RB0_BASE_HI] = c->r[GC_CP_RB_DOORBELL_CONTROL] = c->r[GC_CP_INT_CNTL_RING0] = 0;
@@ -418,6 +418,10 @@ pm4(struct cez *c, struct ring *r, int op, const uint32_t *p, uint32_t n, int vm
 	case 0x49:					/* RELEASE_MEM */
 		if (n < 7)
 			return (BAD);
+		if (r->no_report && vmid == 0) {
+			r->no_report = 0;
+			return (DONE);
+		}
 		a = u64(p[2], p[3]);
 		i = p[1] >> 29 & 7;
 		buf[0] = p[4], buf[1] = p[5];
@@ -493,7 +497,7 @@ pm4(struct cez *c, struct ring *r, int op, const uint32_t *p, uint32_t n, int vm
 		return (DONE);
 	case 0xa2: {					/* MAP_QUEUES */
 		uint32_t mqd[NHQD + 128], me = p[0] >> 18 & 1 ? 2 : 1, pipe = p[0] >> 16 & 3, q = p[0] >> 13 & 7;
-		uint32_t *h = c->hq[me][pipe][q].hqd;
+		uint32_t *h = c->hq[me][pipe][q].hqd, taken = h[GC_CP_HQD_ACTIVE - HQD_FIRST] & 1;
 
 		a = u64(p[2], p[3]);
 		if ((a & 0xff) != 0 || cez_vm(c, r->hub, 0, a, mqd, sizeof(mqd), 0, "queue descriptor") != 0)
@@ -509,6 +513,10 @@ pm4(struct cez *c, struct ring *r, int op, const uint32_t *p, uint32_t n, int vm
 		if (cez_ring_of(c, (int)me, (int)pipe, (int)q) != NULL && cez_ring_of(c, (int)me, (int)pipe, (int)q)->on)
 			cez_err(c, "queue %u.%u.%u is mapped twice", me, pipe, q);
 		cez_queue_map(c, (int)me, (int)pipe, (int)q, 1);
+		/* Mapped onto a place still active: on a real Cezanne about one reset in ten left the end of pipe's read position ahead of its write
+		 * position, and the queue's next job ended without its fence and interrupt. Here every tenth, so that a test can count on it */
+		if (taken && c->st.gfx_resets % 10 == 0 && (r = cez_ring_of(c, (int)me, (int)pipe, (int)q)) != NULL)
+			r->no_report = 1;
 		return (DONE);
 	}
 	case 0xa3:					/* UNMAP_QUEUES by doorbell */

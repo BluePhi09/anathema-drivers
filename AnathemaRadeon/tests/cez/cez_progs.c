@@ -354,6 +354,8 @@ t_again(void)
 		t0 = ms();
 		for (k = 0; k < 3; k++) {
 			r = wait_for(&b, k == 2 ? COMP : GFX, 0, sb[k], 8000);
+			if (r != 0 || db.p[k] != (uint32_t)i)
+				printf("again: round %d, the other program's job %d (%s): %d, memory %#x\n", i, k, k == 2 ? "compute" : k ? "behind the hung one" : "before it", r, db.p[k]);
 			CHECK(r == 0 && db.p[k] == (uint32_t)i);
 			told += r != 0;
 		}

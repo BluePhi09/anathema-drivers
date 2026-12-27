@@ -399,6 +399,8 @@ job_timedout(struct drm_sched_job *s_job)
 	}
 	clear_bit(ring->idx, &stopped);
 	guilty = pasid;
+	if (!refused)
+		xkpi_standing(ring);
 	r = amdgpu_sched_ops.timedout_job(s_job);
 	/* After a queue's reset the scheduler has the job again, and may have freed it by now. After the end of its waves, and when nothing
 	 * helped, amdgpu leaves it off the list, and nobody would free it */

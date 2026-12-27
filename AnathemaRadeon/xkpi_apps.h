@@ -48,6 +48,7 @@ void xkpi_fault_call(struct amdgpu_ring *ring);			/* xkpi_sched.c: look at the r
 int xkpi_is_out(u32 pasid);
 int xkpi_ring_restart(struct amdgpu_ring *ring, u32 pasid);
 int xkpi_block_reset(struct amdgpu_device *adev, struct amdgpu_job *bad, u32 pasid);
+void xkpi_standing(struct amdgpu_ring *ring);
 void xkpi_gate_shut(void);		/* xkpi_gate.c: no new connection, no new work */
 
 #endif

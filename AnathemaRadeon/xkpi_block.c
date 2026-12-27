@@ -167,15 +167,93 @@ others(struct amdgpu_device *adev, struct amdgpu_ring *hung, struct amdgpu_job *
 	return (n);
 }
 
+/* The compute queues the processor holds as active, a bit each: two processors, four pipes, eight queues */
+static u64
+active(struct amdgpu_device *adev)
+{
+	u64 m = 0;
+	int i;
+
+	mutex_lock(&adev->srbm_mutex);
+	for (i = 0; i < 64; i++) {
+		soc15_grbm_select(adev, 1 + (i >> 5), i >> 3 & 3, i & 7, 0, 0);
+		if ((RREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE) & 1) != 0)
+			m |= 1ull << i;
+	}
+	soc15_grbm_select(adev, 0, 0, 0, 0, 0);
+	mutex_unlock(&adev->srbm_mutex);
+	return (m);
+}
+
+/* The reset stops the compute processor but leaves its queues' places active (all of them on a real Cezanne, 2026-12-27). The kernel's queue then
+ * mapped ours onto occupied places, and once in about ten resets the place for reports (end of pipe) kept the old queue's position: a job had done
+ * its work, nobody was told, and its program was taken for the guilty one. So each place is given up by hand, as gfx_v9_0_kiq_fini_register does
+ * when a queue doesn't answer; only while the processors are halted. Not amdgpu's way through its queue of the kernel: that has no processor now */
+static void
+give_up(struct amdgpu_device *adev, struct amdgpu_ring *r)
+{
+	soc15_grbm_select(adev, r->me, r->pipe, r->queue, 0, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_DEQUEUE_REQUEST, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_IQ_TIMER, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_IB_CONTROL, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_PERSISTENT_STATE, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_PQ_DOORBELL_CONTROL, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_PQ_RPTR, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_PQ_WPTR_HI, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_PQ_WPTR_LO, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_EOP_RPTR, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_EOP_WPTR, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_EOP_WPTR_MEM, 0);
+}
+
+/* a queue that stands: on which packet, and for a compute queue what its processor holds of it */
+void
+xkpi_standing(struct amdgpu_ring *r)
+{
+	struct amdgpu_device *adev = r->adev;
+	static const struct { const char *name; u32 reg; } q[] = {	/* offsets as SOC15_REG_ENTRY has them */
+#define Q(n) { #n, mm##n }
+		Q(CP_HQD_ACTIVE), Q(CP_HQD_VMID), Q(CP_HQD_PQ_RPTR), Q(CP_HQD_PQ_WPTR_LO), Q(CP_HQD_IB_RPTR), Q(CP_HQD_IB_CONTROL), Q(CP_HQD_EOP_RPTR), Q(CP_HQD_EOP_WPTR), Q(CP_HQD_EOP_WPTR_MEM),
+		Q(CP_HQD_EOP_EVENTS), Q(CP_HQD_EOP_CONTROL), Q(CP_HQD_DEQUEUE_REQUEST), Q(CP_HQD_ERROR), Q(CP_HQD_HQ_STATUS0), Q(CP_HQD_PERSISTENT_STATE), Q(CP_HQD_PQ_CONTROL)
+#undef Q
+	};
+	u32 rp, w[24];
+	int k;
+
+	if (xkpi_chip->gc != XKPI_GC9 || !user_ring(r))
+		return;
+	rp = amdgpu_ring_get_rptr(r) & r->buf_mask;
+	for (k = 0; k < ARRAY_SIZE(w); k++)
+		w[k] = le32_to_cpu(r->ring[(rp + k - 16) & r->buf_mask]);
+	printf("AnathemaRadeon: %s stands: fence %u of %u, read %#x, written %#x; from 16 words before the read place: "
+	    "%x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x | %x %x %x %x %x %x %x %x\n", r->name, le32_to_cpu(*r->fence_drv.cpu_addr), r->fence_drv.sync_seq, rp, (u32)r->wptr & r->buf_mask,
+	    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23]);
+	if (r->funcs->type != AMDGPU_RING_TYPE_COMPUTE)
+		return;
+	printf("AnathemaRadeon: compute: CPC STATUS %#x BUSY %#x STALLED %#x, CPF STATUS %#x BUSY %#x STALLED %#x, GRBM_STATUS %#x STATUS2 %#x, VMID_RESET %#x\n",
+	    RREG32_SOC15(GC, 0, mmCP_CPC_STATUS), RREG32_SOC15(GC, 0, mmCP_CPC_BUSY_STAT), RREG32_SOC15(GC, 0, mmCP_CPC_STALLED_STAT1),
+	    RREG32_SOC15(GC, 0, mmCP_CPF_STATUS), RREG32_SOC15(GC, 0, mmCP_CPF_BUSY_STAT), RREG32_SOC15(GC, 0, mmCP_CPF_STALLED_STAT1),
+	    RREG32_SOC15(GC, 0, mmGRBM_STATUS), RREG32_SOC15(GC, 0, mmGRBM_STATUS2), RREG32_SOC15(GC, 0, mmCP_VMID_RESET));
+	mutex_lock(&adev->srbm_mutex);
+	soc15_grbm_select(adev, r->me, r->pipe, r->queue, 0, 0);
+	for (k = 0; k < ARRAY_SIZE(q); k++)
+		printf("AnathemaRadeon: %s: %s %#x\n", r->name, q[k].name, RREG32(adev->reg_offset[GC_HWIP][0][mmCP_HQD_ACTIVE_BASE_IDX] + q[k].reg));
+	soc15_grbm_select(adev, 0, 0, 0, 0, 0);
+	mutex_unlock(&adev->srbm_mutex);
+}
+
 static int
 registers(struct amdgpu_device *adev, struct amdgpu_ip_block *gfx)
 {
 	u32 bits = GRBM_SOFT_RESET__SOFT_RESET_CP_MASK | GRBM_SOFT_RESET__SOFT_RESET_GFX_MASK, v, ic[3], now[3];
+	u64 before, after;
 	int i, r;
 
 	printf("AnathemaRadeon: the graphics block before its reset: GRBM_STATUS %#x, STATUS2 %#x, CP_STAT %#x, CP_STALLED %#x %#x %#x\n",
 	    RREG32_SOC15(GC, 0, mmGRBM_STATUS), RREG32_SOC15(GC, 0, mmGRBM_STATUS2), RREG32_SOC15(GC, 0, mmCP_STAT),
 	    RREG32_SOC15(GC, 0, mmCP_STALLED_STAT1), RREG32_SOC15(GC, 0, mmCP_STALLED_STAT2), RREG32_SOC15(GC, 0, mmCP_STALLED_STAT3));
+	before = active(adev);
 	ic[0] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_LO), ic[1] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_HI), ic[2] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_CNTL);
 	/* the order of gfx_v9_0_soft_reset: RLC, then both processors, then the reset. That function takes from GRBM_STATUS what to reset; here it is
 	 * always both, since waves may still run whose program is gone */
@@ -196,6 +274,15 @@ registers(struct amdgpu_device *adev, struct amdgpu_ip_block *gfx)
 		printf("AnathemaRadeon: CP_VMID_RESET still asks for %#x, taken back\n", v);
 		WREG32_SOC15(GC, 0, mmCP_VMID_RESET, 0);
 	}
+	after = active(adev);
+	mutex_lock(&adev->srbm_mutex);
+	for (i = 0; i < adev->gfx.num_compute_rings; i++)
+		give_up(adev, &adev->gfx.compute_ring[i]);
+	give_up(adev, &adev->gfx.kiq[0].ring);
+	soc15_grbm_select(adev, 0, 0, 0, 0, 0);
+	mutex_unlock(&adev->srbm_mutex);
+	printf("AnathemaRadeon: compute queues active: %#llx, after the reset %#llx, given up by hand: left %#llx\n",
+	    (unsigned long long)before, (unsigned long long)after, (unsigned long long)active(adev));
 	now[0] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_LO), now[1] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_HI), now[2] = RREG32_SOC15(GC, 0, mmCP_CPC_IC_BASE_CNTL);
 	printf("AnathemaRadeon: after it: GRBM_STATUS %#x, STATUS2 %#x; the compute firmware's place %s (%#x %#x %#x, before %#x %#x %#x)\n",
 	    RREG32_SOC15(GC, 0, mmGRBM_STATUS), RREG32_SOC15(GC, 0, mmGRBM_STATUS2), memcmp(ic, now, sizeof(ic)) == 0 ? "is as it was" : "CHANGED",
@@ -303,6 +390,9 @@ xkpi_block_reset(struct amdgpu_device *adev, struct amdgpu_job *bad, u32 pasid)
 	/* what is on the other queues gets half a second to end */
 	while ((n = others(adev, hung, bad, pasid)) != 0 && xb_uptime_ns() - t0 < 500000000ull)
 		xb_sleep_ns(1000000);
+	for (i = 0; n != 0 && i < adev->num_rings; i++)
+		if (user_ring(adev->rings[i]) && adev->rings[i] != hung && amdgpu_fence_count_emitted(adev->rings[i]) != 0)
+			xkpi_standing(adev->rings[i]);
 
 	sx_xlock(&kiq_lock);
 	WRITE_ONCE(resetter, curthread);
