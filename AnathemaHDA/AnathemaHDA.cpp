@@ -19,6 +19,7 @@ static const UInt32 kLineAgainMs = 2000;		// a loose plug must not make devices 
 static const UInt32 kScreenGoneMs = 2000;	// a change of resolution takes the screen away for a moment
 static const UInt32 kScreenAgainMs = 300;	// its description is being written
 static const int kUnreadLooks = 10;
+static const UInt32 kSilentMs = 200;	// a stream on the link has long moved by then
 static const int kMicBoostSteps = 2;		// of the pin's own steps (10 dB each on Realtek's)
 static const SInt32 kStartQuarterDB = -80;	// volume before macOS has set one: -20 dB
 
@@ -104,17 +105,118 @@ void AnathemaHDADevice::freeDMA(IOBufferMemoryDescriptor *&m)
 	}
 }
 
+// HD Audio in Intel's 700 series on-package chipset: 8086:51c8 to 51cf (763122-001, "Device and Revision ID"). With its
+// sound processor on, the firmware gives it class 0401 (764889-001 p. 164: the sub class is the firmware's to write), which
+// says nothing about what it is, so Info.plist matches these ids and no other device of that class. FreeBSD's hdac_probe
+// takes the ids it knows the same way. Page numbers below are the PDF's
+static const UInt32 kPCH = 0x51c88086, kPCHMask = 0xfff8ffff;
+enum { kLLCH = 0x14, kPipesId = 3, kPPCTL = 4, kCGCTL = 0x48, kMiscGating = 0x40 };
+
+static UInt32 streamsOf(UInt16 cap)	// as many as INTCTL has bits for
+{
+	return IOMin(30, HDA_GCAP_ISS(cap) + HDA_GCAP_OSS(cap) + HDA_GCAP_BSS(cap));
+}
+
+// The rings' and every stream's RUN bit have to read 0 before the reset bit is cleared (764889 p. 198); FreeBSD's
+// hdac_reset stops them too. The firmware may have left them on
+void AnathemaHDADevice::stopDMA()
+{
+	UInt32 g = r32(HDA_GCTL), left = 0;
+	if (g == 0xffffffff || !(g & HDA_GCTL_CRST))	// no power, or in reset
+		return;
+	w8(HDA_CORBCTL, 0);
+	w8(HDA_RIRBCTL, 0);
+	for (UInt32 i = 0, n = streamsOf(r16(HDA_GCAP)); i < n; i++) {
+		UInt32 ctl = HDA_SD_BASE + 0x20 * i + HDA_SD_CTL;
+		if (!(r8(ctl) & HDA_SD_CTL_RUN))
+			continue;
+		w8(ctl, 0);
+		if (!WAIT_FOR(!(r8(ctl) & HDA_SD_CTL_RUN)))
+			left |= 1u << i;
+	}
+	if (!WAIT_FOR(!(r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN) && !(r8(HDA_RIRBCTL) & HDA_RIRBCTL_RIRBDMAEN)) || left)
+		LOG("does not stop before the reset: CORBCTL %02x, RIRBCTL %02x, streams %08x", r8(HDA_CORBCTL), r8(HDA_RIRBCTL), left);
+}
+
 bool AnathemaHDADevice::resetController()
 {
+	UInt32 gating = ungated ? pci->configRead32(kCGCTL) : 0;
+	bool hold = gating != 0xffffffff && (gating & kMiscGating), ok;
+
+	stopDMA();
+	if (hold)
+		pci->configWrite32(kCGCTL, gating & ~kMiscGating);
 	w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_CRST);
-	if (!WAIT_FOR(!(r32(HDA_GCTL) & HDA_GCTL_CRST)))
-		return false;
-	IODelay(200);
-	w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST);
-	if (!WAIT_FOR(r32(HDA_GCTL) & HDA_GCTL_CRST))
-		return false;
-	IOSleep(2);	// codecs need 521 us to enumerate
-	return true;
+	if ((ok = WAIT_FOR(!(r32(HDA_GCTL) & HDA_GCTL_CRST)))) {
+		IODelay(200);
+		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST);
+		if ((ok = WAIT_FOR(r32(HDA_GCTL) & HDA_GCTL_CRST)))
+			IOSleep(2);	// codecs need 521 us to enumerate
+	}
+	if (hold)
+		pci->configWrite32(kCGCTL, gating);
+	if (ok && pch)
+		streamsToLink();
+	return ok;
+}
+
+// The registers of the processing pipes, 0: it has none. Found through the list of extras (764889 p. 200 and 261)
+UInt32 AnathemaHDADevice::pipes()
+{
+	UInt32 at = r16(kLLCH);
+	for (int i = 0; i < 16 && at >= 0x80 && !(at & 3) && at + 8 <= map->getLength(); i++) {
+		UInt32 head = r32(at);
+		if (head == 0xffffffff)
+			break;
+		if (((head >> 16) & 0xfff) == kPipesId)
+			return at;
+		at = head & 0xffff;
+	}
+	return 0;
+}
+
+// A stream whose bit is set in PPCTL goes to the sound processor instead of the link, and without its firmware nowhere
+// (764889 p. 262). 0 is the register's default and sends them all past it. The bits may only change with the stream
+// stopped and reset
+void AnathemaHDADevice::streamsToLink()
+{
+	UInt32 at = pipes(), was = at ? r32(at + kPPCTL) : 0;
+	if (!was || was == 0xffffffff)
+		return;
+	for (UInt32 i = 0, n = IOMin(16, streamsOf(r16(HDA_GCAP))); i < n; i++) {
+		UInt32 ctl = HDA_SD_BASE + 0x20 * i + HDA_SD_CTL;
+		if (!(was & (1u << i)))
+			continue;
+		w8(ctl, HDA_SD_CTL_SRST);
+		WAIT_FOR(r8(ctl) & HDA_SD_CTL_SRST);
+		w8(ctl, 0);
+		WAIT_FOR(!(r8(ctl) & HDA_SD_CTL_SRST));
+	}
+	w32(at + kPPCTL, 0);
+	LOG("the sound processor had the streams, now the link has them (PPCTL %08x, was %08x)", r32(at + kPPCTL), was);
+}
+
+bool AnathemaHDADevice::ringsAnswer()
+{
+	UInt32 there = r16(HDA_STATESTS) & 0x7fff, id = 0;
+	return there && command((UInt32)__builtin_ctz(there) << 28 | CORB_GET_PARAMETER << 8 | COP_VENDOR_ID, &id, true);
+}
+
+// Rings that stay silent after a reset: perhaps the reset got lost. Once more with clock saving off, which 335193 p. 255
+// leaves to the driver (config 48h, bit 6). 764889 does not describe that register for this chip and no public document
+// asks for this, so a controller that answers never has it written. Without success the immediate commands are tried
+void AnathemaHDADevice::checkRings()
+{
+	if (!pch || ringsAnswer() || ungated || r32(HDA_GCTL) == 0xffffffff)
+		return;
+	ungated = true;
+	bool ok = resetController();
+	w32(HDA_INTCTL, 0);
+	ungated = setupRings() && ok && ringsAnswer();
+	if (!gateTold)
+		LOG("the rings were silent after the reset; with clock saving off (48h: %08x) they %s", pci->configRead32(kCGCTL),
+		    ungated ? "answer" : "still are");
+	gateTold = true;
 }
 
 static UInt16 ringSize(UInt8 reg, UInt8 *sel)
@@ -397,6 +499,11 @@ void AnathemaHDADevice::tearDownInterrupt()
 		getWorkLoop()->removeEventSource(screenDelay);
 		OSSafeReleaseNULL(screenDelay);
 	}
+	if (silentDelay) {
+		silentDelay->cancelTimeout();
+		getWorkLoop()->removeEventSource(silentDelay);
+		OSSafeReleaseNULL(silentDelay);
+	}
 	endRest();	// now nothing can ask for another; the next driver finds its messages as we did
 }
 
@@ -419,11 +526,13 @@ bool AnathemaHDADevice::setUpInterrupt()
 	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, interrupt, interruptFilter, pci, index);
 	jackDelay = IOTimerEventSource::timerEventSource(this, jackTimer);
 	screenDelay = IOTimerEventSource::timerEventSource(this, screenTimer);
+	silentDelay = IOTimerEventSource::timerEventSource(this, silentTimer);
 	again = IOTimerEventSource::timerEventSource(this, againTimer);
-	if (!irq || !jackDelay || !screenDelay || !again || getWorkLoop()->addEventSource(again) != kIOReturnSuccess ||
+	if (!irq || !jackDelay || !screenDelay || !silentDelay || !again || getWorkLoop()->addEventSource(again) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess ||
-	    getWorkLoop()->addEventSource(screenDelay) != kIOReturnSuccess)
+	    getWorkLoop()->addEventSource(screenDelay) != kIOReturnSuccess ||
+	    getWorkLoop()->addEventSource(silentDelay) != kIOReturnSuccess)
 		return false;
 	stuckPause = restMs = 0;
 	anaStormFrom(&storm);
@@ -1032,6 +1141,26 @@ void AnathemaHDADevice::screenTimer(OSObject *owner, IOTimerEventSource *)
 		d->screensChanged();
 }
 
+// a stream that nobody takes stands still without any error, and all else looks well
+void AnathemaHDADevice::silentTimer(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (d->asleep || d->r32(HDA_GCTL) == 0xffffffff)
+		return;
+	for (int i = 0; i < ANA_HDA_ENGINES; i++) {
+		AnathemaHDAEngine *e = d->engines[i];
+		if (!e || !e->running || !e->fresh)
+			continue;
+		e->fresh = false;
+		if (e->wraps || d->r32(e->sd(HDA_SD_LPIB)))
+			continue;
+		UInt32 at = d->pch ? d->pipes() : 0;
+		LOG("%s is silent: its stream %u stands still, it is not on the link (CTL %02x, PPCTL %08x)", e->sourceName(), e->index,
+		    d->r8(e->sd(HDA_SD_CTL)), at ? d->r32(at + kPPCTL) : 0);
+	}
+}
+
 bool AnathemaHDADevice::showScreen(int pin, const AnaHDMIScreen &is)
 {
 	int s = 0;
@@ -1204,6 +1333,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		return false;
 	}
 	pci->retain();
+	pch = (pci->configRead32(kIOPCIConfigVendorID) & kPCHMask) == kPCH;
 	setUpPCI();
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map) {
@@ -1212,6 +1342,13 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	}
 	regs = (volatile UInt8 *)map->getVirtualAddress();
 
+	// its class does not promise anything: version 1.x and an output, or it is left as it is (764889 p. 195-196)
+	if (pch && (r8(HDA_VMAJ) != 1 || r16(HDA_GCAP) == 0xffff || !HDA_GCAP_OSS(r16(HDA_GCAP)))) {
+		LOG("not an HD Audio controller: GCAP %04x, version %u", r16(HDA_GCAP), r8(HDA_VMAJ));
+		regs = nullptr;
+		pci->setBusMasterEnable(false);
+		return false;
+	}
 	if (!resetController()) {
 		LOG("controller reset failed");
 		return false;
@@ -1222,6 +1359,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		LOG("no output stream or no command rings");
 		return false;
 	}
+	checkRings();
 	bool analog = openCodec();
 	if (analog) {
 		eapdToVerb();
@@ -1305,8 +1443,13 @@ bool AnathemaHDADevice::bringBack(int times)
 		unsolRead = unsolWrite;
 		immediate = asleep = false;
 		unanswered = 0;
-		ok = ok && (r16(HDA_STATESTS) & (1u << (codecOpen ? codec.address : hdmi.address))) && setupRings() &&
-		     (codecOpen ? wakeCodec() : wakeHDMI(true));
+		UInt16 bit = 1u << (codecOpen ? codec.address : hdmi.address);
+		if (!ok || !(pch || (r16(HDA_STATESTS) & bit)) || !(ok = setupRings())) {
+			ok = false;
+			continue;
+		}
+		checkRings();
+		ok = (r16(HDA_STATESTS) & bit) && (codecOpen ? wakeCodec() : wakeHDMI(true));
 	}
 	waking = false;
 	if (codecOpen)
@@ -1338,6 +1481,7 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 	if (to == kIOAudioDeviceSleep) {
 		jackDelay->cancelTimeout();
 		screenDelay->cancelTimeout();
+		silentDelay->cancelTimeout();
 		again->cancelTimeout();
 		lost = false;
 		w32(HDA_INTCTL, 0);
@@ -1377,8 +1521,7 @@ void AnathemaHDADevice::quiet()
 		return;
 	over = true;
 	w32(HDA_INTCTL, 0);
-	w8(HDA_CORBCTL, 0);
-	w8(HDA_RIRBCTL, 0);
+	stopDMA();
 	w32(HDA_GCTL, 0);	// reset: the streams stop too, even one that ignored its own switch
 	WAIT_FOR(!(r32(HDA_GCTL) & HDA_GCTL_CRST));
 	pci->setBusMasterEnable(false);
@@ -1719,10 +1862,11 @@ IOReturn AnathemaHDAEngine::begin()
 	}
 
 	wraps = fifoErrors = 0;
-	running = true;
+	running = fresh = true;
 	hda->streamInterrupt(index, true);
 	hda->w8(ctl, HDA_SD_CTL_DEIE | HDA_SD_CTL_FEIE | HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN);
 	takeTimeStamp(false);
+	hda->silentDelay->setTimeoutMS(kSilentMs);
 	LOG("%s starts: %u Hz, %u bits, %u channels (format %04x)", sourceName(), rate, bits, channels, fmt);
 	return kIOReturnSuccess;
 }

@@ -1,7 +1,9 @@
 # AnathemaHDA: onboard audio
 
 27 ships no AppleHDA (not in the 25G342, 26B131 or 26C5056a KDKs), so this is our own driver for Intel High
-Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamily`.
+Definition Audio controllers (PCI class 0403). Intel's 700 series on-package chipset
+(8086:51c8 to 51cf) is taken whatever its class is: with its sound processor on it says 0401. That part is shown in host tests
+(`test/laptops.sh pch`) and on a QEMU model only, on no real laptop yet. It sits on 27's x86 `IOAudioFamily`.
 
 - `azalia/`: the codec side, from OpenBSD's `azalia(4)` (two-clause BSD, see `THIRD_PARTY.md`): the widgets, which DAC
   goes with which jack, pin set-up (direction, microphone bias, EAPD), amplifiers, quirks, unsolicited events. Kept as
