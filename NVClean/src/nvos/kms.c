@@ -1372,8 +1372,8 @@ static void set_thread(void *arg)
         rc = 0;
         say_mode(d, &mode, want->w, want->h);
         d->pitch = pitch;
-        DLOG("display: %ux%u at %u.%03u Hz (%llu ms)", mode.timings.hVisible, mode.timings.vVisible, mhz / 1000, mhz % 1000,
-             (unsigned long long)ms_since(t0));
+        DLOG("display: %ux%u at %u.%03u Hz (%llu ms), picture %ux%u pitch %u, second +0x%llx", mode.timings.hVisible, mode.timings.vVisible, mhz / 1000,
+             mhz % 1000, (unsigned long long)ms_since(t0), want->w, want->h, pitch, (unsigned long long)surf2_off);
     } else {
         rc = -2;
         back = 1;
