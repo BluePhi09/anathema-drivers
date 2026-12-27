@@ -32,7 +32,7 @@ typedef int wait_result_t, thread_t, IOHIDReportType;
 enum { kIOReturnSuccess = 0, KERN_SUCCESS = 0, kIOReturnNoMemory = -1, kIOReturnUnsupported = -2, kIOReturnBadArgument = -3, kIOReturnVMError = -4, kIOReturnNotAttached = -5, kIOReturnBusy = -6, kIOReturnNoResources = -7, kIOPMAckImplied = 0 };
 enum { kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOPMPowerOn = 2, kMillisecondScale = 1000000, THREAD_UNINT = 0, THREAD_TIMED_OUT = 1, THREAD_AWAKENED = 0 };
 enum { kIOHIDReportTypeInput, kIOHIDReportTypeOutput, kIOHIDReportTypeFeature, kIOInterruptTypePCIMessaged = 0x10000, kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2 };
-enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigRevisionID = 8, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress4 = 0x20, kIOPCIConfigInterruptLine = 0x3c, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 16 };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigStatus = 6, kIOPCIConfigRevisionID = 8, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress4 = 0x20, kIOPCIConfigInterruptLine = 0x3c, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 16 };
 #define PAGE_SIZE 4096
 #define PAGE_MASK 4095
 static int kernel_task; static const void *const gIOServicePlane = NULL;
@@ -78,11 +78,12 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	void free() override;
 };
 struct IOMemoryMap : OSObject { uint64_t getVirtualAddress() { return 0; } uint64_t getLength() { return 0x1000; } };
+static std::atomic<bool> gPin, gPinOff;     // our pin raised for no reason; switched off in the configuration space
 struct IOPCIDevice : IOService {
 	bool isopen = false, master = false; std::map<int, uint32_t> c;
 	bool open(IOService *) { return isopen = true; } void close(IOService *) { isopen = false; }
-	uint32_t configRead32(int o) { return o == 0 ? 0x24d28086 : o == 8 ? (gOhci ? 0x0c031001 : 0x0c030001) : c[o]; } uint16_t configRead16(int o) { return o == 4 ? master * 4 : (uint16_t)configRead32(o & ~3); } uint8_t configRead8(int o) { return (uint8_t)c[o]; }
-	void configWrite32(int o, uint32_t v) { c[o] = v; } void configWrite16(int o, uint16_t v) { c[o] = v; } void configWrite8(int o, uint8_t v) { c[o] = v; }
+	uint32_t configRead32(int o) { return o == 0 ? 0x24d28086 : o == 8 ? (gOhci ? 0x0c031001 : 0x0c030001) : c[o]; } uint16_t configRead16(int o) { return o == 6 ? (gPin ? 8 : 0) : o == 4 ? master * 4 | (gPinOff ? 0x400 : 0) : (uint16_t)configRead32(o & ~3); } uint8_t configRead8(int o) { return (uint8_t)c[o]; }
+	void configWrite32(int o, uint32_t v) { c[o] = v; } void configWrite16(int o, uint16_t v) { if (o == 4) gPinOff = v & 0x400; else c[o] = v; } void configWrite8(int o, uint8_t v) { c[o] = v; }
 	void setMemoryEnable(bool) {} void setIOEnable(bool) {} void setBusMasterEnable(bool on) { std::lock_guard<std::recursive_mutex> g(gM); master = on; modelMaster(on); }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return refuse("map") ? NULL : new IOMemoryMap; }
 	IOReturn getInterruptType(int i, int *t) { *t = 0; return i ? kIOReturnNoResources : 0; }
@@ -91,7 +92,7 @@ struct IOPCIDevice : IOService {
 #define IO(W, T) T ioRead##W(uint16_t r, IOMemoryMap *) { std::lock_guard<std::recursive_mutex> g(gM); return (T)modelRead(r, W / 8); } void ioWrite##W(uint16_t r, T v, IOMemoryMap *) { std::lock_guard<std::recursive_mutex> g(gM); modelWrite(r, W / 8, v); }
 	IO(8, uint8_t) IO(16, uint16_t) IO(32, uint32_t)
 };
-static IOPCIDevice *gPci;
+static IOPCIDevice *gPci; static std::atomic<unsigned> gBurst; static void IODelay(unsigned) {}
 void IOBufferMemoryDescriptor::free() { if (pool) { if (gPci->master) DIE("the lists went back while the controller may read memory"); memset(getBytesNoCopy(), 0xee, 32768); } delete this; }
 struct Mmio { unsigned r; operator uint32_t() const { std::lock_guard<std::recursive_mutex> g(gM); return modelRead(r, 4); } void operator=(uint32_t v) const { std::lock_guard<std::recursive_mutex> g(gM); modelWrite(r, 4, v); } };
 #define MMIO(x) Mmio { (unsigned)(x) }
@@ -104,10 +105,13 @@ static IOFilterInterruptEventSource *gIrq;
 IOFilterInterruptEventSource *IOFilterInterruptEventSource::filterInterruptEventSource(OSObject *o, A a, F f, IOService *, int) { if (refuse("interrupt")) return NULL; auto *e = new IOFilterInterruptEventSource; e->owner = o; e->a = a; e->f = f; std::lock_guard<std::recursive_mutex> g(gM); gIrq = e; return e; }
 void IOFilterInterruptEventSource::free() { { std::lock_guard<std::recursive_mutex> g(gM); gIrq = NULL; } delete this; }
 struct IOWorkLoop : OSObject { typedef IOReturn (*Run)(OSObject *, void *, void *, void *, void *); IOReturn runAction(Run f, OSObject *o, void *a) { return f(o, a, NULL, NULL, NULL); } static IOWorkLoop *workLoop() { return refuse("work loop") ? NULL : new IOWorkLoop; } IOReturn addEventSource(IOEventSource *) { return refuse("event source") ? kIOReturnNoMemory : 0; } void removeEventSource(IOEventSource *) {} };
+static std::atomic<unsigned> gBurstsSeen;
 static void pump()
 {
 	std::lock_guard<std::recursive_mutex> g(gM); modelTick();
 	if (gIrq && gIrq->on && modelLine()) { if (gIrq->f(gIrq->owner, gIrq)) gIrq->a(gIrq->owner, gIrq, 1); else DIE("our own interrupt was declined"); }
+	// a line that never falls: ours (gPin), or a neighbour's
+	if (gIrq && gIrq->on && (!gPin || !gPinOff)) for (unsigned i = 0; i < gBurst; i++) { gBurstsSeen++; if (gIrq->f(gIrq->owner, gIrq)) gIrq->a(gIrq->owner, gIrq, 1); }
 }
 static void IOSleep(unsigned ms) { while (ms--) pump(); }
 static void clock_get_uptime(uint64_t *t) { std::lock_guard<std::recursive_mutex> g(gM); *t = modelNow() * 1000000; }
@@ -159,7 +163,7 @@ static void end(bool started)
 	if (gLive) DIE("%d things were not given back (refused: %s)", (int)gLive, gRefused.c_str());
 }
 static void types(uint8_t k) { size_t n; { std::lock_guard<std::recursive_mutex> g(gM); n = IOHIDDevice::got.size(); modelKey(k); modelKey(0); } wait(300); std::lock_guard<std::recursive_mutex> g(gM); auto &v = IOHIDDevice::got; if (v.size() != n + 2 || v[n] != k || v[n + 1]) DIE("key %u did not arrive (refused: %s)", k, gRefused.c_str()); }
-static void fresh() { { std::lock_guard<std::recursive_mutex> g(gM); modelNew(gOhci); } gPci->c.clear(); gPci->master = gPci->isopen = false; IOHIDDevice::keyboards = 0; IOHIDDevice::got.clear(); gRefused = ""; gHit = 0; }
+static void fresh() { { std::lock_guard<std::recursive_mutex> g(gM); modelNew(gOhci); } gPci->c.clear(); gPci->master = gPci->isopen = false; gPinOff = false; IOHIDDevice::keyboards = 0; IOHIDDevice::got.clear(); gRefused = ""; gHit = 0; }
 #define LOCKED(...) do { std::lock_guard<std::recursive_mutex> g(gM); __VA_ARGS__; } while (0)
 int main(int argc, char **)
 {
@@ -189,6 +193,12 @@ int main(int argc, char **)
 		// refused for ever: a few lines in ten minutes; and with memory again it comes by itself
 		gWhat = std::string(o ? "ohci" : "uhci") + ", refused for ever"; fresh(); CHECK(begin()); gLog.clear(); LOCKED(gNoHid = true; modelPlug()); wait(600000); CHECK(IOHIDDevice::keyboards == 0); if (gLog.size() > 7) DIE("a log flood");
 		LOCKED(gNoHid = false); wait(12000); CHECK(IOHIDDevice::keyboards == 1); types(9); end(true);
+		// the line of our pin never falls: ours is switched off, once; a neighbour's storm on the same line is left alone
+		for (int ours = 0; ours < 2; ours++) {
+			gWhat = std::string(o ? "ohci" : "uhci") + (ours ? ", pin stuck" : ", a busy neighbour"); fresh(); CHECK(begin()); LOCKED(modelPlug()); wait(1500); gLog.clear(); LOCKED(gPin = ours; gBurst = 400); wait(1000);
+			CHECK(gPinOff == (bool)ours); unsigned was = gBurstsSeen; types(10); wait(1000); CHECK((gBurstsSeen > was) == !ours); if (lines("pin is stuck") != (unsigned)ours || gLog.size() != (unsigned)ours) DIE("wrong lines in the log");
+			CHECK(drv->setPowerState(0, NULL) == 0); CHECK(drv->setPowerState(1, NULL) == 0); wait(1500); CHECK(gPinOff == (bool)ours); types(11); CHECK(gLog.size() == (unsigned)ours); LOCKED(gBurst = 0); types(12); end(true); gPin = false;
+		}
 		printf("%s: start refused cleanly %u, by the clock %u; plugging in: %u refusals tried again, %u keyboards work; 50 reports lost, the next arrive\n", o ? "ohci" : "uhci", refusedStart, clocked, lateOnce, lateKey);
 	}
 	printf("shell passed\n");

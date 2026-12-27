@@ -46,8 +46,11 @@ struct Host {
 	IOPCIDevice *ehci; IOMemoryMap *ehciMap; volatile uint32_t *ports; unsigned portCount;
 	HandPort hand[15];
 	uint64_t handAt; unsigned handSearches;
+	volatile uint32_t declined;     // interrupts on our pin's line we had no reason for, since the thread last looked
+	bool pinOff;                    // our pin is switched off in the configuration space, for good
 	unsigned untaken;               // input devices macOS did not take
 
+	void watchPin();
 	void watchPorts();
 	void dropPorts();
 	void poke() { IOLockLock(lock); kick = true; IOLockWakeup(lock, this, false); IOLockUnlock(lock); }
@@ -149,8 +152,30 @@ void hostSleep(Host *h, unsigned ms)
 		h->kick = false;
 		IOLockUnlock(h->lock);
 		h->storm = 0;
+		if (h->declined > 1000) h->watchPin();
+		h->declined = 0;
 		if (kicked && (h->u->up || hostStopping(h))) return;
 	}
+}
+static bool noReason(Host *h)
+{
+	if (h->ohci) { uint32_t st = hostRead(h, OHCI_INTERRUPT_STATUS, 4); return st == 0xffffffff || !(st & hostRead(h, OHCI_INTERRUPT_ENABLE, 4)); }
+	uint32_t st = hostRead(h, UHCI_STS, 2);
+	return st == 0xffff || !(st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH);
+}
+// The line is shared: the storm may be a busy neighbour's, whose driver needs it. Ours only if the configuration space says our
+// pin is raised and our registers name no reason, time after time. Then the pin is switched off and the clock does the work.
+void Host::watchPin()
+{
+	if (pinOff || u->asleep) return;
+	for (int i = 0; i < 5; i++) {
+		if (!noReason(this) || !(pci->configRead16(kIOPCIConfigStatus) & 8) || !noReason(this)) return;
+		IODelay(20);
+	}
+	if (pci->configRead16(kIOPCIConfigVendorID) == 0xffff) return;
+	pinOff = u->clocked = true;
+	pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 1u << 10);
+	hostLog(this, "the interrupt pin is stuck: switched off, looking by the clock");
 }
 void hostLog(Host *h, const char *fmt, ...)
 {
@@ -176,7 +201,7 @@ bool hostBack(Host *h)
 		h->pci->configWrite16(0xc0, 0x8f00);            // the firmware's keyboard emulation: off, its marks cleared
 		h->pci->configWrite16(0xc0, 0x2000);            // the interrupt goes to the system, not to the firmware
 	}
-	h->pci->configWrite16(kIOPCIConfigCommand, h->pci->configRead16(kIOPCIConfigCommand) & ~(1u << 10));
+	h->pci->configWrite16(kIOPCIConfigCommand, (h->pci->configRead16(kIOPCIConfigCommand) & ~(1u << 10)) | (h->pinOff ? 1u << 10 : 0));
 	// the lists' address must be ours before the controller may read memory: the core resets the chip first
 	hostWrite(h, h->ohci ? OHCI_INTERRUPT_DISABLE : UHCI_INTR, h->ohci ? 4 : 2, h->ohci ? OHCI_MIE | OHCI_ALL_INTRS : 0);
 	if (h->ohci) {
@@ -334,15 +359,15 @@ class AnathemaUSB1 : public IOService {
 	static bool filter(OSObject *o, IOFilterInterruptEventSource *)
 	{
 		Host &h = ((AnathemaUSB1 *)o)->h;
-		if (!h.live) return false;
+		if (!h.live) { h.declined++; return false; }
 		if (h.ohci) {
 			uint32_t on = hostRead(&h, OHCI_INTERRUPT_ENABLE, 4), st = hostRead(&h, OHCI_INTERRUPT_STATUS, 4);
-			if (st == 0xffffffff || !(on & OHCI_MIE) || !(st & on & (OHCI_WDH | OHCI_UE))) return false;
+			if (st == 0xffffffff || !(on & OHCI_MIE) || !(st & on & (OHCI_WDH | OHCI_UE))) { h.declined++; return false; }
 			*(volatile uint32_t *)(h.map->getVirtualAddress() + OHCI_INTERRUPT_DISABLE) = OHCI_MIE;         // on again in doneQueue()
 			h.stuck = hostRead(&h, OHCI_INTERRUPT_ENABLE, 4) & OHCI_MIE ? h.stuck + 1 : 0;
 		} else {
 			uint32_t st = hostRead(&h, UHCI_STS, 2);
-			if (st == 0xffff || !(st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH)) return false;
+			if (st == 0xffff || !(st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH)) { h.declined++; return false; }
 			hostWrite(&h, UHCI_STS, 2, st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH);
 			h.stuck = hostRead(&h, UHCI_STS, 2) & st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH ? h.stuck + 1 : 0;
 		}
