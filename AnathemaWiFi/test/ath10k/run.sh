@@ -22,7 +22,7 @@ build() {	# DIRECTORY, OPT, SAN
 	  echo "$C $D src/ath10k/athk/regd.c -o $1/regd.o"
 	  for f in src/ath10k/ath10k_os src/ath10k/ath10k_card test/ath10k/card; do echo "$C $D $f.c -o $1/$(basename $f).o"; done
 	  echo "$C $D -DATH10K_EXTRA_C src/ath10k/ath10k_mac.c -o $1/ath10k_mac.o"
-	  for f in src/rtw89/rtw89_lnx test/rtw89/os_host test/ath10k/test_card; do echo "$C $N $f.c -o $1/$(basename $f).o"; done; } |
+	  for f in src/rtw89/rtw89_lnx test/rtw89/os_host test/host/unset test/ath10k/test_card; do echo "$C $N $f.c -o $1/$(basename $f).o"; done; } |
 		xargs -P "${J:-6}" -I% sh -c '% || exit 255'
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/*.o -lpthread -o "$1/test_card"
 }

@@ -6,6 +6,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#define SENT_EXTERN
+#include "../host/unset.h"
 #include "../../src/rtw89/rtw89_sta.c"
 #include "../../src/rtw89/linux/core.h"
 #include "../../src/rtw89/linux/ser.h"
@@ -244,8 +246,10 @@ static void card_tx(int ch)
 			FAULT("channel %d: descriptor %u, %u bytes, options %x", ch, txhw[ch], len, opt);
 			return;
 		}
+		sentLook("descriptor", bd, 8);
 		txhw[ch] = (txhw[ch] + 1) % count;
 		if (ch == 12) {
+			sentKind("command", b, len, 0, 4);
 			card_command(b, len);
 			continue;
 		}
@@ -255,6 +259,7 @@ static void card_tx(int ch)
 		if (!(w0 & 1u << 7) || (int)(w0 >> 16 & 15) != ch || !(seq & 0x8000) || !np || off + 8 + (IV ? 8 : 6 * np) != len || size > 1700)
 			FAULT("channel %d: page %08x %08x %08x, number %x, %u bytes", ch, w0, w1, w2, seq, len);
 		u32 at = nsent % 2048;
+		sentLook("frame's page", b, len);
 		for (u32 i = 0; i < np; i++) {
 #ifdef CARD_8852A			/* one piece: length, 0x8000 | 1 | upper address bits, address */
 			const u8 *a = b + off + 8;
@@ -270,6 +275,7 @@ static void card_tx(int ch)
 				FAULT("channel %d: piece %u of %u, %u bytes", ch, i, np, l);
 				return;
 			}
+			sentLook("frame", p, l);
 			memcpy(sent[at].d + got, p, l);
 			got += l;
 		}
@@ -1299,5 +1305,5 @@ int main(void)
 	if (!only || only == 2) works_left(&b);
 	if (!only || only == 3) dies_leaving(&b); }
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
-	exit(bad || faults);
+	exit(sentEnd("rtw89 unset", 500) || bad || faults);
 }

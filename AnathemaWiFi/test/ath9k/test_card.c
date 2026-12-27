@@ -6,6 +6,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#define SENT_EXTERN
+#include "../host/unset.h"
 #include "../../src/ath9k/ath9k_sta.c"
 #include "../rtw89/os_host.h"
 int printf(const char *, ...); void exit(int) __attribute__((noreturn)); int usleep(unsigned); unsigned alarm(unsigned); void (*signal(int, void (*)(int)))(int); void _exit(int) __attribute__((noreturn)); int fflush(void *);
@@ -157,11 +159,12 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 	for (u32 at = get(txq[q], &txn[q]), n = 0; at; n++) {
 		const u32 *d = host_dma(at, 96);
 		if (!d || at & 3 || d[0] >> 16 != 0x168c || n > 64) { FAULT("queue %d: no descriptor at %x", q, at); return; }
+		sentLook("descriptor", d, 96);
 		u32 len = 0, k = nsent++ % 2048, slot = d[12] >> 13 & 0x7f, word = 0; u8 *f = sent[k].d;
 		for (int i = 0; i < 4; i++) {
 			u32 l = d[3 + 2 * i] >> 16 & 0xfff; const u8 *b = l ? host_dma(d[2 + 2 * i], l) : NULL;
 			if (l && (!b || len + l > sizeof sent[k].d)) { FAULT("queue %d: the frame at %x+%u is no memory", q, d[2 + 2 * i], l); return; }
-			if (l) memcpy(f + len, b, l);
+			if (l) { sentLook("frame", b, l); memcpy(f + len, b, l); }
 			len += l;
 		}
 		sent[k].len = len; sent[k].key = slot; sent[k].air = d[11] & 0xfff; sent[k].aes = d[17] >> 26 & 7; sent[k].has_key = d[11] >> 30 & 1;
@@ -186,7 +189,7 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 		}
 		last = !more; parts++;
 		taken += ap_takes(f, len, word);
-		at = d[1];
+		{ u32 next = d[1]; if (next) sentLookOver(d, 96); at = next; }		/* the last one's link is still to be written */
 	}
 	if (aggr) {
 		if (bytes != claimed || !last || parts < 2) FAULT("an aggregate of %u frames, %u bytes, says %u", parts, bytes, claimed);
@@ -840,5 +843,5 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 	}
 	OK(!outside); OK(!faults);
 	printf("ath9k: %d checks, %d failed\n", checks, bad);
-	exit(bad != 0);
+	exit(sentEnd("ath9k unset", 500) || bad);
 }

@@ -10,10 +10,10 @@ card() {	# DIRECTORY, OPT, SAN
 	local F="-DRTW_HOST_MMIO -std=gnu11 -g $2 $3 -fno-strict-aliasing -fno-omit-frame-pointer
 	 -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-missing-braces -Wno-initializer-overrides -include src/ath9k/ath9k_names.h -Isrc/rtw89/include"
 	O=$1 OPT=$2 SAN=$3 bash test/ath9k/hal.sh
-	for f in src/rtw89/rtw89_lnx.c test/rtw89/os_host.c src/ath9k/ath9k_drv.c src/ath9k/ath9k_rate.c test/ath9k/test_card.c; do
+	for f in src/rtw89/rtw89_lnx.c test/rtw89/os_host.c test/host/unset.c src/ath9k/ath9k_drv.c src/ath9k/ath9k_rate.c test/ath9k/test_card.c; do
 		nice -n 39 clang $F -c $f -o "$1/card/$(basename $f .c).o" &
 	done
-	for i in 1 2 3 4 5; do wait -n; done
+	for i in 1 2 3 4 5 6; do wait -n; done
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/card/*.o $(ls "$1"/hal/*.o) -lpthread -o "$1/test_card"
 	ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 1200 $LOW "$1/test_card"
 }

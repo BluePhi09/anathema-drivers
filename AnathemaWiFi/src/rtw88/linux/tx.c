@@ -522,7 +522,7 @@ rtw_tx_write_data_rsvd_page_get(struct rtw_dev *rtwdev,
 	u32 length;
 
 	tx_pkt_desc_sz = chip->tx_pkt_desc_sz;
-	length = size + tx_pkt_desc_sz;
+	length = max_t(u32, size, sizeof(struct ieee80211_hdr_3addr)) + tx_pkt_desc_sz;
 	skb = dev_alloc_skb(length);
 	if (!skb) {
 		rtw_err(rtwdev, "failed to alloc write data rsvd page skb\n");
@@ -530,6 +530,8 @@ rtw_tx_write_data_rsvd_page_get(struct rtw_dev *rtwdev,
 	}
 
 	skb_reserve(skb, tx_pkt_desc_sz);
+	/* Anathema: the dummy page is 1 byte, the head is made from the receiver's address behind it: an older frame's in a used packet */
+	memset(skb->data, 0, sizeof(struct ieee80211_hdr_3addr));
 	skb_put_data(skb, buf, size);
 	rtw_tx_rsvd_page_pkt_info_update(rtwdev, pkt_info, skb, RSVD_BEACON);
 

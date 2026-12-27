@@ -1207,13 +1207,13 @@ int ath10k_htt_mgmt_tx(struct ath10k_htt *htt, struct sk_buff *msdu)
 	     ieee80211_has_protected(hdr->frame_control)) {
 		peer_addr = hdr->addr1;
 		if (is_multicast_ether_addr(peer_addr)) {
-			skb_put(msdu, sizeof(struct ieee80211_mmie_16));
+			skb_put_zero(msdu, sizeof(struct ieee80211_mmie_16));
 		} else {
 			if (skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP ||
 			    skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP_256)
-				skb_put(msdu, IEEE80211_GCMP_MIC_LEN);
+				skb_put_zero(msdu, IEEE80211_GCMP_MIC_LEN);
 			else
-				skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+				skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		}
 	}
 
@@ -1290,7 +1290,7 @@ static int ath10k_htt_tx_hl(struct ath10k_htt *htt, enum ath10k_hw_txrx_mode txm
 		     ieee80211_is_deauth(hdr->frame_control) ||
 		     ieee80211_is_disassoc(hdr->frame_control)) &&
 		     ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+			skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		}
 	}
 
@@ -1382,6 +1382,17 @@ out:
 	return res;
 }
 
+/* The card reads whole words: up to three bytes behind the frame go to it too,
+ * and the packet is a used one, so they would be an older frame's.
+ */
+static void ath10k_htt_tx_clear_tail(struct sk_buff *msdu, int prefetch_len)
+{
+	int tail = prefetch_len - (int)msdu->len;
+
+	if (tail > 0 && skb_tailroom(msdu) >= tail)
+		memset(skb_tail_pointer(msdu), 0, tail);
+}
+
 static int ath10k_htt_tx_32(struct ath10k_htt *htt,
 			    enum ath10k_hw_txrx_mode txmode,
 			    struct sk_buff *msdu)
@@ -1414,6 +1425,7 @@ static int ath10k_htt_tx_32(struct ath10k_htt *htt,
 
 	prefetch_len = min(htt->prefetch_len, msdu->len);
 	prefetch_len = roundup(prefetch_len, 4);
+	ath10k_htt_tx_clear_tail(msdu, prefetch_len);
 
 	txbuf = htt->txbuf.vaddr_txbuff_32 + msdu_id;
 	txbuf_paddr = htt->txbuf.paddr +
@@ -1426,11 +1438,11 @@ static int ath10k_htt_tx_32(struct ath10k_htt *htt,
 		     ieee80211_is_deauth(hdr->frame_control) ||
 		     ieee80211_is_disassoc(hdr->frame_control)) &&
 		     ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+			skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		} else if (!(skb_cb->flags & ATH10K_SKB_F_NO_HWCRYPT) &&
 			   txmode == ATH10K_HW_TXRX_RAW &&
 			   ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+			skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		}
 	}
 
@@ -1619,6 +1631,7 @@ static int ath10k_htt_tx_64(struct ath10k_htt *htt,
 
 	prefetch_len = min(htt->prefetch_len, msdu->len);
 	prefetch_len = roundup(prefetch_len, 4);
+	ath10k_htt_tx_clear_tail(msdu, prefetch_len);
 
 	txbuf = htt->txbuf.vaddr_txbuff_64 + msdu_id;
 	txbuf_paddr = htt->txbuf.paddr +
@@ -1631,11 +1644,11 @@ static int ath10k_htt_tx_64(struct ath10k_htt *htt,
 		     ieee80211_is_deauth(hdr->frame_control) ||
 		     ieee80211_is_disassoc(hdr->frame_control)) &&
 		     ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+			skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		} else if (!(skb_cb->flags & ATH10K_SKB_F_NO_HWCRYPT) &&
 			   txmode == ATH10K_HW_TXRX_RAW &&
 			   ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+			skb_put_zero(msdu, IEEE80211_CCMP_MIC_LEN);
 		}
 	}
 

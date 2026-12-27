@@ -7,6 +7,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#define SENT_EXTERN
+#include "../host/unset.h"
 #include "../../src/rtw88/rtw88_sta.c"
 #include "../rtw89/os_host.h"
 int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned); int strcmp(const char *, const char *);
@@ -103,6 +105,7 @@ static void card_page(void)
 		FAULT("beacon queue: %u bytes to page %x", len, at / 128);
 		return;
 	}
+	sentLook("page's descriptor", bd, 16); sentLook("page's head", b[0], C->tx_desc); sentLook("page", b[1], len);
 	memcpy(txbuf + at, b[0], C->tx_desc); memcpy(txbuf + at + C->tx_desc, b[1], len);
 	n.pages++;
 	if (fw_fault != 3) { if (C->old) R(0x208) |= 1u << 16; else R16(0x204) |= 0x8000; }
@@ -225,6 +228,8 @@ static void card_tx(int q)
 			return;
 		}
 		txhw[q] = (txhw[q] + 1) % count;
+		sentLook("descriptor", bd, 16); sentLook(q == 6 ? "command's head" : "frame's head", d, C->tx_desc);
+		if (q == 6) sentKind("command", p, len, 0, 3); else sentLook("frame", p, len);
 		memcpy(w, d, 40);
 		if ((w[0] & 0xffff) != len || (w[0] >> 16 & 0xff) != (q == 6 ? 0 : C->tx_desc) || (get_unaligned_le16(bd + 2) & 0x7fff) != (len + C->tx_desc + 127) / 128 || len > sizeof sent[0].d)
 			FAULT("queue %s: %08x %08x for %u bytes, %u units", txr[q].name, w[0], w[1], len, get_unaligned_le16(bd + 2));
@@ -966,5 +971,5 @@ int main(void)
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("rtw88 %s: %d checks, %d failed, %u complaints of the card\n", C->name, checks, bad, faults);
-	exit(bad || faults);
+	exit(sentEnd("rtw88 unset", 500) || bad || faults);
 }

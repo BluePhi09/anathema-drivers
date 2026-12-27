@@ -409,6 +409,13 @@ int main(int argc, char **argv) {
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");
 	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
+	if (on("short")) {   // ARP and TCP ACKs are shorter than Ethernet's 60 bytes: what fills them up must be zeroes, not the frame that lay in the buffer before
+		linkWait(12000); for (int i = 0; i < 1100; i++) { auto *m = new fake_mbuf; m->d.assign(1500, 0xa5); memcpy(&m->d[0], &frame(true, 0)[0], 14); waiting.push_back(m); drain(); if (i % 16 == 15) { go(2); usleep(200); } }
+		for (int i = 0; i < 100 && !waiting.empty(); i++) { drain(); go(20); usleep(500); } go(200); wire.clear(); unsigned sent = 0, came = 0, old = 0;
+		for (size_t n = 14; n < 60; n++) { auto *m = new fake_mbuf; m->d = frame(true, 1); m->d.resize(n); if (n > 14) m->d[14] = (uint8_t)n; waiting.push_back(m); drain(); go(5); usleep(500); sent++; }
+		for (int i = 0; i < 20 && wire.size() < sent; i++) { go(50); usleep(2000); }
+		for (auto &w : wire) { size_t n = w.size() > 14 && w[14] ? w[14] : 14; came++; for (size_t i = n; i < w.size(); i++) if (w[i]) { old++; break; } }
+		check(came >= sent - 1 && !old, "short: %u of %u short frames sent, %u with something else than zeroes behind them", came, sent, old); }
 	if (on("down-up")) { drv->disable(nif); quiet("after disable()"); drv->disable(nif); quiet("after a second disable()"); enable(); traffic("after down, down, up"); }
 	if (on("idle")) { drv->disable(nif); enable(); linkWait(12000); unsigned r = resets; go(70000); check(resets == r, "a minute after enable() without a frame to send is no fault (%u resets)", resets - r); r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
 	if (on("sleep")) { bool pm = drv->registerWithPolicyMaker(drv) == kIOReturnSuccess; check(pm, "the driver takes part in sleep");

@@ -1240,7 +1240,7 @@ static struct sk_buff *rtw_get_rsvd_page_skb(struct ieee80211_hw *hw,
 		if (!skb_new)
 			return NULL;
 
-		skb_put(skb_new, 1);
+		skb_put_zero(skb_new, 1);	/* Anathema: a used packet, the byte would be an older frame's */
 		return skb_new;
 	}
 

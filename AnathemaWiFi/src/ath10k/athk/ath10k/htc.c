@@ -1191,6 +1191,8 @@ struct sk_buff *ath10k_htc_alloc_skb(struct ath10k *ar, int size)
 		return NULL;
 
 	skb_reserve(skb, sizeof(struct ath10k_htc_hdr));
+	/* a used packet: what a message leaves out must not be an older one's */
+	memset(skb->data, 0, size);
 
 	/* FW/HTC requires 4-byte aligned streams */
 	if (!IS_ALIGNED((unsigned long)skb->data, 4))

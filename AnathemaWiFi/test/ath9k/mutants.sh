@@ -12,7 +12,7 @@ try() {		# WHAT, the text, what it becomes. S: the file, H: its flags; an object
 	n=$((n + 1))
 	local o; o=$(basename $S .c).o
 	nice -n 39 clang $H -I"$(dirname $S)" -c "$m/$(basename $S)" -o "$m/new.o" &&
-	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/card/{rtw89_lnx,os_host,ath9k_drv,ath9k_rate,test_card}.o "$O"/hal/*.o | grep -v "/$o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
+	nice -n 39 clang -fsanitize=address,undefined "$m/new.o" $(ls "$O"/card/{rtw89_lnx,os_host,unset,ath9k_drv,ath9k_rate,test_card}.o "$O"/hal/*.o | grep -v "/$o\$") -lpthread -o "$m/t" || { echo "does not build: $1"; bad=1; return; }
 	CARDS=1 ASAN_OPTIONS=detect_leaks=0 timeout ${T:-200} $LOW "$m/t" > "$m/log" 2>&1; local rc=$?
 	case $rc in
 	0) echo "NOT caught: $1"; bad=1 ;;
