@@ -106,6 +106,7 @@
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -334,6 +335,7 @@ private:
 
 	bool allocDma(DmaBlock &b, size_t bytes);
 	void freeDma(DmaBlock &b);
+	AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
 	void chooseInterrupt();
 	bool registerInterrupt(IOService *provider);
 
@@ -414,6 +416,7 @@ bool AnathemaAQ::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaAQ::freeDma(DmaBlock &b) {
+	if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
 	b.va = NULL;
@@ -1873,6 +1876,7 @@ bool AnathemaAQ::start(IOService *provider) {
 
 	if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
 	anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+	anaKeepBack(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1973,6 +1977,7 @@ void AnathemaAQ::stop(IOService *provider) {
 	}
 	if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
 	anaPCIQuiet(pci);
+	anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaAQ");
 	if (pci) pci->close(this);
 	regs = NULL;
 	super::stop(provider);

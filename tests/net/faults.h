@@ -33,21 +33,27 @@ static void use(unsigned ms, bool odd = false) {
 	for (unsigned i = 0; i < ms; i += 10) { if (i % 200 == 0 && waiting.size() < 600) timed("outputPacket", [] { queueFrame(serial++); });
 		if (odd) nonsense(); alarm(20); clockStep(10000000); pump(); for (int k = 0; storm && k < 199; k++) sources(true, false); sources(true, true); if (serviceAsked) drain(); }
 }
-static void fresh() { alarm(120); if (live.empty()) heap = heapBase; }
+static const uint64_t kSetMost = 40 << 20;     // more memory than any of our drivers asks for
+static void fresh() { alarm(120); if (live.empty() || live.begin()->first - heapBase > kSetMost) heap = heapBase; else heap = (live.rbegin()->first + live.rbegin()->second + 8191) & ~4095ull; }
+static void settled(const char *what) {   // the driver is gone: nothing is left, or, where the card gave no sensible answer, what it kept
+	if (fault == kOnes || fault == kRandom) { left = live; return; }
+	for (auto &l : live) if (!left.count(l.first)) { check(false, "%s: all memory given back (%zu left)", what, live.size() - left.size()); live = left; return; }
+}
 static void stopIt(const char *what, bool gone = false) {
 	if (!drv) return;
 	timed("stop", [&] { if (gone) { bool defer = false; drv->didTerminate(nub, 0, &defer); } drv->stop(nub); });
 	for (auto *&s : drv->getWorkLoop()->src) if (s) { check(false, "%s: an event source is still on the work loop", what); s = NULL; }
 	if (fault == kFine || fault == kFrozen || fault == kStale) check(!master(), "%s: bus mastering off", what);
 	Fault f = fault; if (f != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; waiting.clear();
-	check(live.empty(), "%s: all memory given back (%zu left)", what, live.size()); live.clear();
+	settled(what);
 }
 static bool startIt() {               // true: started
 	nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; bool ok = false;
-	timed("start", [&] { ok = drv->probe(nub, &s) && drv->start(nub); });
+	bool well = fault == kFine && !faultAt; timed("start", [&] { ok = drv->probe(nub, &s) && drv->start(nub); });
+	if (ok && well && !chip->keeps) { check(left.empty(), "the card is back: what was kept is given back (%zu left)", left.size()); }
 	if (ok) { drv->registerWithPolicyMaker(drv); return true; }
 	check(!nub->isopen, "a start that failed closes the card");
-	if (fault != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; check(live.empty(), "a start that failed gives all memory back (%zu left)", live.size()); live.clear(); return false;
+	if (fault != kFine) ccfgw(4, ccfg(4, 2) & ~4u, 2); drv->release(); drv = NULL; settled("a start that failed"); return false;
 }
 static void upDown(bool up) {
 	if (up) timed("enable", [] { drv->enable(nif); if (drv->fq) drv->fq->running = true; }); else { timed("disable", [] { drv->disable(nif); }); if (drv->fq) drv->fq->running = false; }
@@ -168,6 +174,28 @@ static void takenOut() {
 	}
 	powerCycle(); check(startIt(), "the card is back"); if (!drv) return; upDown(true); check(works(), "the card is back and works"); alarm(0);
 }
+// The same, but the card doesn't confirm that it is quiet and it isn't: nothing may be given back then, until a card answers in
+// that place again; and it has to end if none ever does
+static void leaveUnheard(const char *what) {
+	std::map<uint64_t, uint64_t> had = live; for (auto &m : left) had.erase(m.first); uint64_t l = logged; nub->inactive = mute = true;
+	timed("stop", [&] { bool defer = false; drv->didTerminate(nub, 0, &defer); drv->stop(nub); }); check(master(), "%s: the test's card still transfers", what);
+	drv->release(); drv = NULL; waiting.clear(); size_t n = 0; for (auto &m : had) n += live.count(m.first);
+	check(n == had.size() && n, "%s: the card may still write to it: %zu of %zu pieces kept", what, n, had.size()); check(logged - l >= 1 && logged - l <= 3, "%s: said once (%llu lines)", what, (unsigned long long)(logged - l));
+	left = live; nub->inactive = mute = false; powerCycle(); fresh();
+}
+static void unconfirmed() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; const uint32_t place = nub->space.bits; size_t one = 0;
+	if (!drv) { powerCycle(); if (!startIt()) return check(false, "start()"); upDown(true); }
+	one = live.size(); leaveUnheard("in use, no answer");
+	if (!startIt()) return check(false, "start() after it"); upDown(true); check(works(), "the card is back and works");      // startIt() looks whether the first ones are back
+	if (!chip->keeps) check(live.size() == one, "one set of memory, not two (%zu, %zu)", live.size(), one);
+	for (int i = 1; i <= 7; i++) { leaveUnheard("another place each time"); check(left.size() <= 4 * one, "%d cards left like this: %zu pieces kept, at most %zu", i, left.size(), 4 * one); nub->space.bits = place + (i << 11);
+		std::map<uint64_t, uint64_t> l = left; left.clear(); bool ok = startIt(); for (auto &m : l) if (live.count(m.first)) left.insert(m); if (!ok) return check(false, "start %d", i); check(left.size() == l.size(), "another place: what was kept stays kept (%zu of %zu)", left.size(), l.size()); upDown(true); go(100); }
+	upDown(false); stopIt("stop()"); alarm(0);
+	for (int i = 1; i < 7; i++) { nub->space.bits = place + (i << 11); std::map<uint64_t, uint64_t> l = left; left.clear(); fresh(); bool ok = startIt(); for (auto &m : l) if (live.count(m.first)) left.insert(m); if (!ok) return check(false, "start in place %d", i); stopIt("stop()"); }
+	if (!chip->keeps) check(left.empty(), "all the places have a card again: nothing is kept (%zu left)", left.size()); nub->space.bits = place;
+	fresh(); check(startIt(), "start() at the end"); if (!drv) return; upDown(true); check(works(), "works at the end"); alarm(0);
+}
 static void twice() {
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (!drv) { powerCycle(); if (!startIt()) return check(false, "start()"); upDown(true); }
 	drv->stop(nub); stopIt("stop() twice, in use"); powerCycle(); fresh();
@@ -264,5 +292,5 @@ static void slowFirmware() {
 	slowTill = 0; worst.clear(); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"taken-out", takenOut}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"empties", empties}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware}, {"storage", permanent},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"taken-out", takenOut}, {"unconfirmed", unconfirmed}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"empties", empties}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware}, {"storage", permanent},
 };

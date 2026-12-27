@@ -16,6 +16,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
@@ -120,6 +121,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     void updateLink();
     void updateStats();
     bool interruptFilter(IOFilterInterruptEventSource *src);
@@ -223,6 +225,7 @@ bool AnathemaRE::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaRE::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -428,6 +431,7 @@ bool AnathemaRE::start(IOService *provider) {
 
     sleepsD3 = anaPCISleepD3(pci);
     pci->setBusMasterEnable(false);     /* on in re_init, once the chip has our ring addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     /* re(4): the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -551,6 +555,7 @@ void AnathemaRE::stop(IOService *provider) {
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaRE");
     if (pci) pci->close(this);
     super::stop(provider);
 }

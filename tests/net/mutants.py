@@ -8,6 +8,12 @@ def of(drv, tree):
     out.append(("bus mastering never goes off", [(Q, "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);")]) if drv != "RE" else
                ("bus mastering never goes off", [(f"{d}/{d}.cpp", "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);"), (Q, "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);")]))
     out.append(("left on when the card is taken out in order", [(Q, "if (pci->isInactive()) pci->configWrite16(pci->space, kIOPCIConfigCommand, command);", "if (pci->isInactive()) ;")]))
+    K, stop = "shared/pci_keep.h", next(l for l in main.split("\n") if l.strip().startswith("anaKeepAsk("))
+    out += [("no answer from the card is not asked about", [(f"{d}/{d}.cpp", stop + "\n", "")]),
+            ("memory is given back without the card's word", [(K, "if (!keep->time || !md) return false;", "return false;")]),
+            ("kept for ever, also when the card is back", [(K, "if (!anaKeptList || !anaPCIConfirmsQuiet(pci)) return;", "return;")]),
+            ("any card gives it back", [(K, "return k->card == card;", "return true;")]),
+            ("no end to what is kept", [(K, "return time - k->time >= kAnaKeptMost;", "return false;")])]
     if "anaPCIQuiet(pci);   /* on again" in main:
         out.append(("on from the start, as before", [(f"{d}/{d}.cpp", "anaPCIQuiet(pci);   /* on again", "pci->setBusMasterEnable(true);   /* on again")]))
     on = next((x for x in ("    irq->enable();\n    anaPCIQuiet(pci);", "    irq->enable();\n    busMaster(false);", "    irq->enable();\n    if (!keepsMaster()) anaPCIQuiet(pci);", "\tirq->enable();\n\tanaPCIQuiet(pci);") if x in main), None)

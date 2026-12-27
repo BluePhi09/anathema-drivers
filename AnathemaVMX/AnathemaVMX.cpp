@@ -44,6 +44,7 @@
 #include "../shared/net_card.h"
 #include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -216,6 +217,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     bool allocPool(BufPool &p, uint32_t count, uint32_t size);
     void freePool(BufPool &p);
     bool setupInterrupts(IOService *provider);
@@ -278,6 +280,7 @@ bool AnathemaVMX::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaVMX::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -1009,6 +1012,7 @@ bool AnathemaVMX::start(IOService *provider) {
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     anaPCIQuiet(pci);   /* on again once the device is reset and has our addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     map0 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     map1 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
@@ -1091,6 +1095,7 @@ void AnathemaVMX::stop(IOService *provider) {
     irqOn(true);             /* the next driver finds the device's messages as we did */
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, shared.md != NULL, "AnathemaVMX");
     if (pci) pci->close(this);
     super::stop(provider);
 }

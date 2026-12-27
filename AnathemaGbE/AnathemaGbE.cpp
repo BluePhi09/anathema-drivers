@@ -18,6 +18,7 @@
 #include "../shared/net_card.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -143,6 +144,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
 
     bool phyId(uint32_t *id);
     void kmrnWrite(uint32_t off, uint16_t val);
@@ -203,6 +205,7 @@ bool AnathemaGbE::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaGbE::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -625,7 +628,10 @@ bool AnathemaGbE::start(IOService *provider) {
 
     sleepsD3 = anaPCISleepD3(pci);
     if (keepsMaster()) pci->setBusMasterEnable(true);
-    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    else {
+        anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+        anaKeepBack(pci);
+    }
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -720,6 +726,7 @@ void AnathemaGbE::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaGbE");
     if (pci) pci->close(this);
     super::stop(provider);
 }
