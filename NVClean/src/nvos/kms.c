@@ -895,6 +895,9 @@ int nvc_display_wait(uint64_t us)
     static NvU32 seen;
     int told;
     if (!plug_lock) { mk_sleep_ms((NvU32)(us / 1000)); return 0; }
+#ifdef NVC_TEST_MONITOR
+    testmon_wait(&us);
+#endif
     mk_mutex_lock(plug_lock);
     if (seen == plug_events) mk_mutex_sleep(plug_lock, (void *)&plug_events, us);
     told = seen != plug_events;

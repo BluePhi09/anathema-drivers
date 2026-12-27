@@ -66,3 +66,23 @@ static void testmon_params(NvKmsKapiDisplay display, struct NvKmsKapiDynamicDisp
     dyn->edid.bufferSize = 256;
     dyn->overrideEdid = dyn->forceConnected = NV_TRUE;
 }
+
+/* A socket tells NVKMS when a monitor comes or goes; ours cannot, so the wait for that ends here instead. */
+static void testmon_wait(uint64_t *us)
+{
+    static int last = -1;
+    if (!testmon || mk_boot_arg("nvc_testmon", ~0ULL) == ~0ULL) return;
+    for (;;) {
+        const int now = testmon_there();
+        if (now != last) {
+            last = now;
+            mk_mutex_lock(plug_lock);
+            plug_events++;
+            mk_mutex_unlock(plug_lock);
+            return;
+        }
+        if (*us <= 200000) return;
+        mk_sleep_ms(200);
+        *us -= 200000;
+    }
+}
