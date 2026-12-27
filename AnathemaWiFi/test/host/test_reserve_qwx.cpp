@@ -36,6 +36,16 @@ int main()
 		R(pl->props.size() == 1, "load %d: the memory isn't left for the next one", load);
 		unload();
 	}
+	/* a card that ran and is taken out of its slot: ones for an answer, and macOS has ended its device */
+	takeReserve();
+	{
+		FakeClient cl; IOPCIDevice pci;
+		QwxBackend *b = new QwxBackend(nullptr, &pci, &cl); b->ran = true;
+		kitCfg = [](int, UInt16) -> UInt16 { return 0xffff; }; pci.inactive = true;
+		delete b; kitCfg = nullptr;
+		R(pl->props.size() == 1 && leftLoose, "taken out: %d left, loose %d", (int)pl->props.size(), leftLoose);
+		unload();
+	}
 	/* a card that ran and doesn't confirm */
 	takeReserve();
 	{

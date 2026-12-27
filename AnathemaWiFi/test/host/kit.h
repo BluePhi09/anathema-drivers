@@ -131,6 +131,7 @@ struct OSObject {
 /* (the platform object: properties that outlive a driver) */
 struct IOService : OSObject {
 	std::map<std::string, OSObject *> props;
+	bool inactive = false; bool isInactive() const { return inactive; }
 	static IOService *getPlatform() { static IOService *p = new IOService; return p; }
 	void removeProperty(const char *k) { auto i = props.find(k); if (i != props.end()) { i->second->release(); props.erase(i); } }
 	bool setProperty(const char *k, OSObject *o) { o->retain(); removeProperty(k); props[k] = o; return true; }

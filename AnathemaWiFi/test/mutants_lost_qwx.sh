@@ -23,8 +23,9 @@ try 'what the watchdog took back is forgotten' 'return !doubt;' 'return true;'
 try 'the empty frame is sent once' 'i < 3; i++' 'i < 1; i++'
 WHICH=reserve
 try 'the memory goes with the kext' 'leaveReserve(true);' ';'
-try 'not left again when the card has gone' 'leaveReserve(!loose);' 'leaveReserve(false);'
-try 'left though a card may write to it' 'leaveReserve(!loose);' ';'
+try 'not left again when the card has gone' 'leaveReserve(!loose || pci->isInactive());' 'leaveReserve(false);'
+try 'left though a card may write to it' 'leaveReserve(!loose || pci->isInactive());' ';'
+try 'a card that is gone counts as one that may write' ' || pci->isInactive()' ''
 try 'anything under that name is taken' 'OSSafeReleaseNULL(o);' ';'
 [ $bad = 0 ] && echo "mutants_lost_qwx: $n of $n caught"
 exit $bad

@@ -517,7 +517,9 @@ static DmaMem *newDma(size_t size, size_t align)
  * and by then not even its image could be had in one piece (seen with 3 GB of memory).
  * It outlives this kext: an unload by hand would lose it, and minutes after the start there is no second one. The platform
  * object of macOS holds its IODMACommand (which holds the memory; the registry shows neither addresses nor contents of one),
- * and the next load takes it from there. Not when the card didn't confirm that it is off the bus: that piece may be written to.
+ * and the next load takes it from there. Not when the card stays and didn't confirm
+ * that it is off the bus: that piece may be written to. A card that macOS is taking out of its slot never confirms (its
+ * configuration space reads as ones from then on), but the next card there comes after a reset, and only a card uses this memory.
  */
 static DmaMem *reserve;
 static const char kReserveKey[] = "AnathemaWiFi card memory";
@@ -995,7 +997,7 @@ QwxBackend::~QwxBackend()
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	const bool off = anaPCIOff(pci), loose = !off && (ran || leftLoose);
 	leftLoose = loose;
-	leaveReserve(!loose);
+	leaveReserve(!loose || pci->isInactive());
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();
