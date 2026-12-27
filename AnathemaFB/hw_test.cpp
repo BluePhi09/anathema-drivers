@@ -124,6 +124,7 @@ bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
 void idIrqEnable(IDisp *, bool, bool) {}
 void idIrqDisable(IDisp *) {}
+bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 
@@ -178,6 +179,39 @@ static void testStop()
 	intelStop(&h);
 	CHECK(intelFlipShow(&h, &f) != kIOReturnSuccess);       // the pipe's thread comes late: its screens are gone
 	CHECK(!intelFlipMemory(&h) && intelFlipDone(&h, 1));
+	intelStop(&h);
+	intelFree(&h);
+	surface->release();
+}
+
+// WindowServer leaves the display pipe while the chip doesn't answer: its clock can't be told, and what is written is lost
+static void testSilentHome(bool clockSeen)
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	AnaScanoutFrame f = {};
+	f.md = surface;
+	f.w = 1920;
+	f.h = 1080;
+	f.stride = 1920 * 4;
+	const uint32_t home = (uint32_t)h.surfOffset;
+	CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && reg(PLANE_SURF) != home);
+	reg(PLANE_SURFLIVE) = reg(PLANE_SURF);
+	const std::vector<uint32_t> before = regs;
+	if (!clockSeen) reg(CLOCK) = 0;
+	intelFlipHome(&h, true);
+	intelFlipCheck(&h);
+	regs = before;                                          // all of it was lost
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == home);
+	reg(PLANE_SURFLIVE) = home;
+	intelFlipCheck(&h);
+	reg(PLANE_SURF) = reg(PLANE_SURFLIVE) = 0x123000;       // there once: a later mode set's plane is its own business
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == 0x123000);
 	intelStop(&h);
 	intelFree(&h);
 	surface->release();
@@ -291,5 +325,6 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
+	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }
 	printf("hw: ok\n");
 }

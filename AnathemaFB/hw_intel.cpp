@@ -63,6 +63,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	uint32_t flipLost;                     // the tick's alone
 	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
 	AnaBusyMarks marks;                    // surfaces the 3D side still draws into
@@ -492,8 +493,19 @@ void intelFlipHome(FBHW *h, bool program)
 	if (!in || !in->flipLock) return;
 	FlipPlane p = plane(h);
 	IOLockLock(in->flipLock);
-	flipHome(&in->flip, &p, program && planeRuns(h));
+	flipHome(&in->flip, planeRuns(h) ? &p : nullptr, program);
 	IOLockUnlock(in->flipLock);
+}
+
+void intelFlipCheck(FBHW *h)
+{
+	Intel *in = I(h);
+	if (!in || !in->flipLock) return;
+	FlipPlane p = plane(h);
+	IOLockLock(in->flipLock);
+	const bool again = !in->stopped && planeRuns(h) && flipAgain(&in->flip, &p), home = in->flip.front < 0;
+	IOLockUnlock(in->flipLock);
+	if (again && in->flipLost++ % 60 == 0) FB_LOG("intel: the plane doesn't show %s: asked again", home ? "software's screen" : "the last frame");
 }
 
 IOMemoryDescriptor *intelFlipMemory(FBHW *h)
@@ -557,7 +569,7 @@ IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f)
 			OSSynchronizeIO();                                              // write combining buffers out before the plane may read
 			__asm__ volatile("sfence" ::: "memory");
 			// monitor off: nothing to show it on, and the mode set that turns it on begins with software's screen
-			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, planeRd(h, PLANE_SURF), nowNS()) : 0;
+			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, (uint32_t)h->surfOffset, nowNS()) : 0;
 			r = kIOReturnSuccess;
 		}
 	}
@@ -627,11 +639,14 @@ bool intelPower(FBHW *h, bool on)
 void intelIrqEnable(FBHW *h, bool on)
 {
 	if (!intelSetsModes(h)) return;
+	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
 	else idIrqDisable(&I(h)->d);
 }
 
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
+
+bool intelIrqCheck(FBHW *h) { RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
 bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }

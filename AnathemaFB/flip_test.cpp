@@ -43,6 +43,24 @@ int main()
 	flipHome(&f, &p, true);
 	assert(pl.asked == 0x40000 && flipDone(&f, &p, s, now) && f.front == -1);
 	int w = pl.writes;
+	// the write home is lost, more than once; then the plane takes it, and is left alone from then on
+	assert(flipAgain(&f, &p) && pl.writes == ++w);                   // live is still the frame
+	pl.asked = pl.live;                                              // lost again
+	assert(flipAgain(&f, &p) && pl.asked == 0x40000);
+	pl.live = 0xffffffff;                                            // the chip doesn't answer: no proof
+	assert(flipAgain(&f, &p));
+	pl.live = pl.asked;
+	w = pl.writes;
+	assert(!flipAgain(&f, &p) && !f.homing);
+	pl.live = 0x123000;                                              // somebody else's mode set
+	assert(!flipAgain(&f, &p) && pl.writes == w);
+	flipTo(&f, &p, 1, 0x40000, now);                                 // a lost last frame
+	pl.asked = pl.live;
+	assert(flipAgain(&f, &p) && pl.asked == f.addr[1]);
+	flipHome(&f, &p, true);
+	flipHome(&f, &p, false);                                         // the caller sets the plane: not our business any more
+	assert(!flipAgain(&f, &p));
+	w = pl.writes;
 	flipTo(&f, &p, 0, 0x80000, now);                                 // another home after a mode set
 	flipHome(&f, &p, false);
 	assert(pl.writes == w + 1 && f.home == 0x80000);

@@ -109,6 +109,10 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
+	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
+	IOTimerEventSource *flipTimer;
+	static void flipTick(OSObject *owner, IOTimerEventSource *t);
+	uint32_t irqBack;
 	uint64_t vblanks, vblankAt;    // counted in the interrupt
 	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
 	void startInterrupts();
@@ -313,6 +317,10 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
+	if (hw.kind == kFBIntelHSW && (flipLoop = IOWorkLoop::workLoop())) {
+		flipTimer = IOTimerEventSource::timerEventSource(this, flipTick);
+		if (flipTimer && flipLoop->addEventSource(flipTimer) == kIOReturnSuccess) flipTimer->setTimeoutMS(1000);
+	}
 	if (hw.kind == kFBSvga) startTools();
 	sleepWake = registerPrioritySleepWakeInterest(systemPower, this);
 	// read by the start-up job that greys Sleep out where the display refuses it (anathema-sleep-switch)
@@ -354,6 +362,12 @@ void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	stopInterrupts();
+	if (flipTimer) {
+		flipTimer->cancelTimeout();
+		if (flipLoop) flipLoop->removeEventSource(flipTimer);         // waits for a tick that runs
+	}
+	OSSafeReleaseNULL(flipTimer);
+	OSSafeReleaseNULL(flipLoop);
 	stopTools();
 	// programs' connections first: they show frames on the outputs freed below
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
@@ -372,6 +386,16 @@ void AnathemaFB::stop(IOService *provider)
 	else if (hw.kind == kFBSvga) svgaStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
+}
+
+void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (!fb->poweredOff) {
+		intelFlipCheck(&fb->hw);
+		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
+	}
+	t->setTimeoutMS(1000);
 }
 
 void AnathemaFB::startInterrupts()

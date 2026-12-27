@@ -161,6 +161,8 @@ bool intelMark(FBHW *h, uint32_t sid, uint64_t seq, bool start);    // the 3D si
 bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
 void intelMarksReset(FBHW *h);                                     // another WindowServer
 void intelFlipHome(FBHW *h, bool program);                         // software's screen again
+bool intelIrqCheck(FBHW *h);
+void intelFlipCheck(FBHW *h);                                      // once a second: the plane shows what was asked for
 
 // shared helpers (AnathemaFB.cpp)
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len);
