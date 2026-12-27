@@ -78,6 +78,9 @@ try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_b
 try 'a card that is gone is asked for ever' goes $K/pci.c '	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every' '	if (false) {	/* ANX: "every'
 try 'it has sent what it was never given' ahead $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
 		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))' '		if (false)'
+try 'the second try for a buffer comes in the middle of the reset' nomem $K/pci.c '	ath10k_pci_rx_retry_sync(ar);
+
+	cancel_work_sync(&ar_pci->dump_work);' '	cancel_work_sync(&ar_pci->dump_work);'
 try 'memory for the firmware, as much as it says' wants $K/wmi.c 'num_units > ATH10K_WMI_CHUNK_MAX / round_up(unit_len, 4)' 'false'
 try 'memory for the firmware in pieces of any size' wants $K/wmi.c '!unit_len || unit_len > ATH10K_WMI_CHUNK_MAX ||' '!unit_len ||'
 try 'memory for the firmware in pieces of nothing' wants $K/wmi.c '!unit_len || unit_len >' 'unit_len >'

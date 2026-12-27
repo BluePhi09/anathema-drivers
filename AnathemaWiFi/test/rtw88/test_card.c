@@ -390,11 +390,46 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	card_wrote(a & ~3u, old);
 }
 
+/* the air fills the ring during a start, before the driver can fetch frames; and the interrupt thread's look every 100 ms falls into it */
+static bool early; static u32 early_frames;
+static void frames_early(void)
+{
+	static const u8 f[40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	if (!early || !running || !(R(0x100) & 2) || !host_master || R(0xb0)) return;
+	early = false;
+	while (card_rx(0, 0, 0, 0, f, sizeof f)) early_frames++;
+	rtw_lnx_interrupt(1);
+}
+/* the news of a frame got lost, whatever the way, and then the ring ran full */
+static void ring_ran_full(void)
+{
+	static const u8 f[40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	rtw_os_lock();
+	while (card_rx(0, 0, 0, 0, f, sizeof f)) {}
+	R(0xb4) &= ~1u;
+	rtw_os_unlock();
+}
+/* as the look every 100 ms does. How many frames wait after it */
+static u32 frames_wait(void)
+{
+	u32 left = 0;
+	for (int i = 0; i < 20; i++) {
+		rtw_os_lock();
+		for (int r = rtw_lnx_interrupt(1); r & RTW_LNX_MORE;) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+		left = (rxhw + (R16(RXNUM) & 0xfff) - (R16(RXIDX) & 0xfff)) % (R16(RXNUM) & 0xfff);
+		rtw_os_unlock();
+		if (!left) break;
+		usleep(1000);
+	}
+	return left;
+}
+
 /* the interrupt thread, as in rtw89_xnu.cpp */
 static void *irq_thread_main(void *x)
 {
 	for (;;) {
 		rtw_os_lock();
+		frames_early();
 		bool line = irq_line();
 		if (line || host_kicked) {
 			int r;
@@ -871,10 +906,18 @@ int main(void)
 			fw_fault = 0; host_quiet = 0;
 		}
 		if (round == 1) { lie = 0; ring_lies = 200; }
+		early = round == 2; early_frames = 0;
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
+		if (round == 2) {
+			u32 left = frames_wait();
+			printf("  %u frames came during the start, %u of them wait for ever\n", early_frames, left);
+			OK(!early && early_frames > 100); OK(left == 0);
+			ring_ran_full(); left = frames_wait();
+			printf("  the ring ran full without a word: %u frames wait for ever\n", left); OK(left == 0);
+		}
 		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
 		if (round == 0) { test_scan(false); test_wrong_answers(); }
 		if (round == 1 || round == 2) OK(!rtw_sta_start_anew());	/* the new start has settled it */
