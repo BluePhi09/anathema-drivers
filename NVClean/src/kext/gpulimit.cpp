@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <sys/proc.h>
 #include "gpulimit.h"
 #include "../mk.h"
 #ifdef AGPU_USER_QUARTERS             // so many quarters of the total for one user's programs together; undefined: no limit for a user
@@ -15,7 +16,9 @@ uint32_t AGPU_USER_ID(kauth_cred_t);
 
 struct GAccount {
     GAccount *next;
-    task_t task;            // referenced: no other program gets its address while the account is there
+    task_t task;            // whose it is, with pid. Never followed: it may be gone
+    int pid;                // so that a later program whose task has the same address gets an account of its own
+    bool open;              // connected: holds a reference to task
     bool windowServer;
     uint64_t used[GL_KINDS];
 #ifdef AGPU_USER_QUARTERS
@@ -95,9 +98,7 @@ static GAccount *emptyLocked(GAccount *a)
 
 static void freeAccount(GAccount *a)
 {
-    if (!a) return;
-    if (a->task) task_deallocate(a->task);
-    IOFree(a, sizeof(*a));
+    if (a) IOFree(a, sizeof(*a));
 }
 
 GAccount *glimit_open(task_t task, bool windowServer)
@@ -105,15 +106,16 @@ GAccount *glimit_open(task_t task, bool windowServer)
     GAccount *fresh = (GAccount *)IOMallocZero(sizeof(GAccount)), *a, *gone = nullptr;
     if (!fresh) return nullptr;
     fresh->task = task;
+    fresh->pid = proc_selfpid();                      // the opening program calls
 #ifdef AGPU_USER_QUARTERS
-    fresh->uid = AGPU_USER_ID(kauth_cred_get());      // the opening program calls
+    fresh->uid = AGPU_USER_ID(kauth_cred_get());
 #endif
     fresh->windowServer = windowServer;
-    if (task) task_reference(task);
     IOLockLock(gl);
-    for (a = accounts; a && a->task != task; a = a->next) ;
+    for (a = accounts; a && (a->task != task || a->pid != fresh->pid); a = a->next) ;
     if (!a) { a = fresh; fresh = nullptr; a->next = accounts; accounts = a; }
     if (!takeLocked(a, GL_CLIENTS, 1)) { gone = emptyLocked(a); a = nullptr; }
+    else if (!a->open) { a->open = true; if (task) task_reference(task); }
     IOLockUnlock(gl);
     freeAccount(fresh);
     freeAccount(gone);
@@ -128,16 +130,24 @@ bool glimit_take(GAccount *a, GLimit what, uint64_t n)
     return ok;
 }
 
-void glimit_give(GAccount *a, GLimit what, uint64_t n)
+static void give(GAccount *a, GLimit what, uint64_t n, bool connection)
 {
-    if (!n) return;             // the caller may have given back the last of it already: then a is gone
+    task_t task = nullptr;
     IOLockLock(gl);
     bool sane = n <= a->used[what] && n <= used[what];
     if (sane) { a->used[what] -= n; used[what] -= n; if (!a->windowServer) usedByOthers[what] -= n; }
+    if (connection && a->open && !a->used[GL_CLIENTS]) { a->open = false; task = a->task; }
     GAccount *gone = emptyLocked(a);
     IOLockUnlock(gl);
     if (!sane) mk_trace_error("gpulimit: more of kind %d given back than was taken", (int)what);
     freeAccount(gone);
+    if (task) task_deallocate(task);
 }
 
-void glimit_close(GAccount *a) { glimit_give(a, GL_CLIENTS, 1); }
+// n of 0: the caller may have given back the last of it already: then a is gone
+void glimit_give(GAccount *a, GLimit what, uint64_t n) { if (n) give(a, what, n, false); }
+
+// The task goes with the last connection, whatever stays in the account: what a driver keeps for good (nvc_accel_keep_pages) would keep the
+// task for good too. launchd takes a login session for ended when loginwindow's task is freed, not when the process exits: the old session went on
+// and the next login waited for ever, with a desktop that nothing could lock (HD 4600, 2026-12-27).
+void glimit_close(GAccount *a) { give(a, GL_CLIENTS, 1, true); }

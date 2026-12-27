@@ -2,7 +2,8 @@
 //
 // A program is a task: its connections share one account. Everything that a program can make the kernel or the card hold is
 // taken from its account first and given back when it is really gone. A buffer that is closed but still mapped by the program
-// keeps its pages, so it stays in the account; so does a connection's account after the last close, until nothing is left in it.
+// keeps its pages, so it stays in the account; so does a connection's account after the last close, until nothing is left in it. The
+// task itself is held only while the program is connected: an account may stay for good, a task must not (glimit_close).
 // SPDX-License-Identifier: MIT
 #ifndef NVCLEAN_GPULIMIT_H
 #define NVCLEAN_GPULIMIT_H

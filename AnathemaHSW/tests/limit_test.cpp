@@ -2,7 +2,7 @@
 #include <initializer_list>
 #include "../../NVClean/src/kext/gpulimit.cpp"
 #include "../hsw_user.h"
-uint32_t testUser[3];
+uint32_t testUser[3]; int testTasks, testPid = 1;
 uint32_t hswUserOf(kauth_cred_t c) { return hswUserId(c[0], c[1], c[2]); }
 void mk_log(const char *, ...) {}
 void mk_trace_error(const char *, ...) { abort(); }
@@ -11,6 +11,7 @@ static int fails;
 static GAccount *open(uintptr_t task, uint32_t uid) { testUser[0] = testUser[1] = testUser[2] = uid; return glimit_open((task_t)task); }
 int main()
 {
+	setbuf(stdout, nullptr);
 	const uint64_t G = 1ull << 30;
 	glimit_init(); glimit_set(GL_SYSTEM, 4 * G, 8 * G); glimit_set(GL_VIDEO, 1, 1); glimit_set(GL_CHANNELS, 16, 256); glimit_set(GL_CLIENTS, 8, 120);    // a PC with 16 GB
 	GAccount *a = open(16, 501), *b = open(32, 501), *w = open(48, 88);
@@ -30,6 +31,18 @@ int main()
 	glimit_close(w2); glimit_close(w); glimit_close(a); glimit_close(b);
 	for (int k = 0; k < GL_KINDS; k++) CHECK(!glimit_used((GLimit)k));
 	CHECK(!accounts);
+	CHECK(!testTasks);
+	// A driver that gave up keeps buffers for good, and their cost: the program's task must go all the same. launchd ends a login session when
+	// loginwindow's task is freed, not when the process ends (HD 4600, 2026-12-27: the next login waited for ever and nothing locked the screen)
+	glimit_set(GL_SYSTEM, G, 8 * G); testPid = 7;
+	GAccount *k = open(16, 501), *k2 = open(16, 501); CHECK(k && k == k2 && glimit_take(k, GL_SYSTEM, G - 4096) && testTasks == 1);
+	glimit_close(k); CHECK(testTasks == 1);                 // still connected once
+	glimit_close(k2); CHECK(!testTasks && glimit_used(GL_SYSTEM) == G - 4096);
+	k2 = open(16, 501); CHECK(k2 == k && testTasks == 1 && !glimit_take(k2, GL_SYSTEM, 8192));        // connecting anew doesn't get it round its limit
+	glimit_close(k2); CHECK(!testTasks);
+	testPid = 8; GAccount *other = open(16, 501); CHECK(other && other != k && testTasks == 1 && glimit_take(other, GL_SYSTEM, G));     // a later program at the same address
+	glimit_give(other, GL_SYSTEM, G); glimit_close(other); CHECK(!testTasks);
+	glimit_give(k, GL_SYSTEM, G - 4096); CHECK(!accounts && !testTasks && !glimit_used(GL_SYSTEM));
 	puts(fails ? "limit: FAILED" : "limit: all passed");
 	return fails != 0;
 }

@@ -5,11 +5,14 @@
 // ---- lid: when a closed one sends the screen dark. Whether the PC sleeps as well is LidGlue's business (laptop_glue.h).
 enum LidAction { kLidNothing, kLidDark, kLidLight };
 struct LidPolicy {
-    enum { kAskAgainAfter = 60, kMostAsks = 3, kSettles = 8 };
+    enum { kAskAgainAfter = 60, kMostAsks = 3, kSettles = 8, kWakes = 15, kPulledAgain = 8 };
     int closed = -1;            // not read yet
     int asks = 0;               // times since the lid closed that the screen was, or could have been, sent dark; 0 = it was closed at the start
     uint64_t last = 0;          // when, in seconds
     uint64_t opened = 0;        // when, 0: long ago
+    bool there = false;         // another display was in use since the lid closed
+    uint64_t gone = 0;          // when that one was pulled last, 0: never
+    uint64_t awake = 0;         // the last wake, 0: none
 
     // Just opened: WindowServer may turn the display off once more half a second later, by a timer from before the sleep,
     // and whoever opened the lid would look at a black screen.
@@ -23,6 +26,14 @@ struct LidPolicy {
             if (before == 1) { opened = seconds; return kLidLight; }
             return settling(seconds) && !lit ? kLidLight : kLidNothing;
         }
+        // The other display is gone: whoever pulled it leaves a session that nobody sees. Also when the lid was closed at the
+        // start, and however often it was sent dark before. A wake finds its displays again within some seconds.
+        if (external) there = true;
+        else if (there && lit && !(awake && seconds - awake < kWakes)) {
+            there = false;
+            asks = 1; last = gone = seconds;
+            return kLidDark;
+        }
         // Closed when the driver started: in a dock, or a switch that always says closed. Leave the screen alone.
         if (before == -1) return kLidNothing;
         if (before == 0) {
@@ -30,14 +41,17 @@ struct LidPolicy {
             return external ? kLidNothing : kLidDark;
         }
         // A key or the pad touched by the lid lights the screen, and nothing would darken it: the installation turns the
-        // idle timer off; or the other display was unplugged. Not for ever, since somebody may be using a display that
+        // idle timer off. Not for ever, since somebody may be using a display that
         // macOS does not know of.
-        if (!asks || asks >= kMostAsks || !lit || external || seconds - last < kAskAgainAfter) return kLidNothing;
-        asks++; last = seconds;
+        // Right after a pull it's asked sooner: a WindowServer that is just starting (a graphics driver gave up) lights the screen again.
+        const bool fresh = gone && seconds - gone < kAskAgainAfter;
+        if (!asks || asks >= kMostAsks || !lit || external || seconds - last < (fresh ? kPulledAgain : kAskAgainAfter)) return kLidNothing;
+        if (!fresh) asks++;
+        last = seconds;
         return kLidDark;
     }
     // The PC slept with the lid closed and is awake again: the screen may light for that, and is darkened anew.
-    void woke(uint64_t seconds) { if (closed == 1 && asks) { asks = 1; last = seconds; } }
+    void woke(uint64_t seconds) { awake = seconds; if (closed == 1 && asks) { asks = 1; last = seconds; } }
 };
 
 // ---- battery. macOS warns of a low one and leaves the rest to an Apple controller no PC has: it would run until the

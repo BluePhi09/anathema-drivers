@@ -92,6 +92,9 @@ struct VGPU {
 	AwakeHold awake;                 // 3D contexts, and whether they keep the machine awake (virtio_awake.h)
 	uint64_t awakeId;                // the kernel's assertion against sleep, 0 before the first
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
+	uint64_t plugAt;                 // output 0's last look for a display change, and how many there were
+	volatile uint32_t plugGen;
+	bool plugMissed;                 // one was seen, but the question about it had no answer
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
 	void *scanoutOwner[16];          // the 3D connection showing its own blob on that output (direct scanout)
 

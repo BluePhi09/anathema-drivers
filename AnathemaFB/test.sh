@@ -9,7 +9,7 @@ for f in IOKit/IOLib.h IOKit/IOMemoryDescriptor.h IOKit/IOBufferMemoryDescriptor
 	mkdir -p "$T/kit/${f%/*}"; : > "$T/kit/$f"
 done
 for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
-	for t in "test.cpp" "svga_test.cpp" "vmrpc_test.cpp" "busymarks_test.cpp" "flip_test.cpp" "cached_map_test.cpp" "park_test.cpp" "awake_test.cpp" "sleep_order_test.cpp" "glue_test.cpp -pthread -I$T" "hw_test.cpp -I$T/kit" "guest_account_test.cpp" "user_copy_test.cpp" "v3d_checks_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp"; do
+	for t in "test.cpp" "svga_test.cpp" "vmrpc_test.cpp" "busymarks_test.cpp" "flip_test.cpp" "cached_map_test.cpp" "park_test.cpp" "awake_test.cpp" "sleep_order_test.cpp" "glue_test.cpp -pthread -I$T" "hw_test.cpp -I$T/kit" "guest_account_test.cpp" "user_copy_test.cpp" "v3d_checks_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp idisp_gen9.cpp" "idisp_gen9_test.cpp idisp.cpp idisp_edid.cpp idisp_gen9.cpp" "idisp_modes_test.cpp idisp.cpp idisp_edid.cpp idisp_gen9.cpp"; do
 		echo "== ${CXX:-c++} $o ${t%% *}"
 		# shellcheck disable=SC2086
 		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-multichar -mno-red-zone $o $t -o "$T/t"
@@ -19,6 +19,12 @@ for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=
 	echo "== ${CXX:-c++} $o virtio_fault_test.cpp"
 	# shellcheck disable=SC2086
 	${CXX:-c++} -std=gnu++17 -Wall -Werror -Wno-multichar -Wno-address-of-packed-member -Ihosttest $o virtio_fault_test.cpp edid.cpp -o "$T/t"
+	"$T/t"
+done
+for o in -O2 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
+	echo "== ${CC:-cc} $o edid_modes_test.c"
+	# shellcheck disable=SC2086
+	${CC:-cc} -std=c11 -Wall -Wextra -Werror $o ../shared/tests/edid_modes_test.c -o "$T/t"
 	"$T/t"
 done
 echo "all ok"

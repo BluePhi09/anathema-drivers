@@ -46,8 +46,8 @@ struct FBHW {
 	int ddiMode;                   // Intel: TRANS_DDI_FUNC_CTL mode field (0 HDMI, 1 DVI, 2 DP SST, 3 DP MST, 4 FDI)
 	FBMode native;                 // the timing the firmware left running (Intel) / the boot mode
 
-	// EDID (up to 2 blocks)
-	uint8_t edid[256];
+	// EDID (Intel: up to 4 blocks, the others 2)
+	uint8_t edid[512];
 	uint32_t edidLen;
 
 	// modes offered, index + 1 = IODisplayModeID
@@ -77,7 +77,8 @@ struct FBHW {
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
-       kANFBModes = 32 };              // Haswell: real mode sets (idisp); without it the firmware's timing stays
+       kANFBModes = 32,                // Haswell: real mode sets (idisp); without it the firmware's timing stays
+       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -126,6 +127,11 @@ bool virtioStart(FBHW *h);
 bool virtioSetMode(FBHW *h, uint32_t idx);
 uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
+bool virtioNoMonitor(FBHW *h);
+const uint8_t *virtioEdidBlock(FBHW *h, uint32_t n);
+bool virtioPlugLook(FBHW *h);                                       // from the refresh: ask virtioReplug
+enum { kVPlugLater, kVPlugSame, kVPlugOut, kVPlugIn };
+int virtioReplug(FBHW *h);                                          // under IOFramebuffer's lock
 bool virtioRefresh(FBHW *h, bool *sent = nullptr);      // *sent: the framebuffer had changed and went out
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
@@ -156,12 +162,18 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
+bool intelWake(FBHW *h);          // intelPower(on) out of a system sleep
+bool intelInterrupts(FBHW *h);    // a vertical blank from the chip; hot plug only with real mode sets
+bool intelSwitches(FBHW *h);      // Gen9 with kANFBGen9Off: only the output's power, at the firmware's timing
+bool intelDark(FBHW *h);          // it was to come on and didn't, and another try makes sense (a DisplayPort monitor that is slow or off)
 void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
 int intelReplug(FBHW *h);
-bool intelNoMonitor(FBHW *h);           // started without one: what macOS draws goes nowhere yet
+bool intelNoMonitor(FBHW *h);           // started without one, or it was pulled: what macOS draws goes nowhere
+bool intelSeesUnplug(FBHW *h);          // a pulled monitor can be noticed here
+bool intelMonitorThere(FBHW *h);        // and it isn't pulled, as far as the chip says now
 uint32_t intelLookAgain(FBHW *h);       // ms until the next look at the sockets, 0: the interrupt says when
 bool intelSocketsChanged(FBHW *h);
 // the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)
@@ -176,6 +188,8 @@ bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
 void intelMarksReset(FBHW *h);                                     // another WindowServer
 void intelFlipHome(FBHW *h, bool program);                         // software's screen again
 bool intelIrqCheck(FBHW *h);
+uint32_t intelDry(FBHW *h);               // frames with a FIFO underrun so far
+const uint32_t *intelIrqSaw(FBHW *h);     // the six words it found, for the log
 void intelFlipCheck(FBHW *h);                                      // once a second: the plane shows what was asked for
 
 // shared helpers (AnathemaFB.cpp)

@@ -134,9 +134,12 @@ static inline bool edid_external(const uint8_t *e, size_t length) {
 // nothing: a panel may hang on either chip of a laptop with two, and an external screen on the panel's.
 // builtIn: its driver says so, but AnathemaFB says it of every screen on the panel's chip. A single one of those, or the
 // firmware's screen, may be shown on the panel as well.
-// unplug: its driver says (kReportsUnplugKey = Yes on the framebuffer) that it notices when the monitor is pulled. Without that the
-// screen stays "in use" for ever, and a laptop taken off its monitor with the lid closed would run on, unlocked, without any screen.
+// unplug: its driver has just seen the monitor in its socket: kReportsUnplugKey on the framebuffer is the time of that look, in
+// seconds of uptime. A word that stayed (Yes) would outlive a driver that stopped looking. Without it the screen stays "in use" for
+// ever, and a laptop taken off its monitor with the lid closed would run on, unlocked, without any screen.
 #define kReportsUnplugKey "AnathemaReportsUnplug"
+enum { kLookedWithin = 8 };         // AnathemaFB looks every 2 s
+static inline bool monitor_seen(uint64_t looked, uint64_t seconds) { return looked && seconds - looked <= kLookedWithin; }
 struct Screen { bool builtIn, firmware, external, unplug; };
 static inline bool other_screen(const Screen *s, int count) {
     for (int i = 0; i < count; i++)
@@ -159,8 +162,8 @@ struct LidGlue {
     }
     template <class H> void poll(H &h) {
         uint64_t open = 1;
-        if (!h.lid(&open)) return;
-        bool closed = open == 0, look = closed && policy.closed >= 0;       // little to look up while it is open, 1 s after 1 s
+        if (!h.lid(&open)) { if (policy.closed != 1) return; open = 0; }       // no answer: a closed one stays closed
+        bool closed = open == 0, look = closed;       // little to look up while it is open, 1 s after 1 s
         int before = policy.closed;
         if (awoke) policy.woke(h.seconds());
         LidAction what = policy.step(closed, (look || policy.settling(h.seconds())) && h.screenPower() > 1, look && h.external(), h.seconds());
