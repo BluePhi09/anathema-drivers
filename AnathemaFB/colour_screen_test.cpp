@@ -1,0 +1,98 @@
+// host test of colour_screen.cpp: what is on the card while tables come and go, macOS draws, starts WindowServer anew, sleeps,
+// changes the mode or lets go of the driver; without memory, and when xnu does not exchange. The kit ends the test at a hang.
+#include "hosttest/colour/colour_kit.h"
+#include "colour_screen.cpp"
+#include <assert.h>
+
+namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
+std::set<IOMemoryMap *> IOMemoryMap::all;
+#define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+struct Screen {
+	static const uint32_t W = 64, H = 16, S = 80 * 4;
+	IOService *owner = new IOService; AnathemaFBColourScreen *c; Mem vram; IODeviceMemory *ap = nullptr; IOMemoryMap *ws = nullptr, *cursor = nullptr;
+	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true}); return d; }
+	Screen(uint32_t h = H) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * h)) { if (c) map(h); }
+	void map(uint32_t h = H) { IODeviceMemory *old = ap; ap = c->aperture(range(h), W, h, S); if (old) old->release(); open(ws, 1); open(cursor, kernel_task); }
+	void open(IOMemoryMap *&m, int task) { OSSafeReleaseNULL(m); m = ap->createMappingInTask(task, 0, 0); if (m) m->touch(); }
+	void run(uint32_t ms) { const uint64_t end = kit::now + ms * 1000000ull; while (c->timer->at && c->timer->at <= end) { if (kit::now < c->timer->at) kit::now = c->timer->at; c->timer->at = 0; c->timer->fn(c, c->timer); } if (kit::now < end) kit::now = end; }
+	void draw(IOMemoryMap *m, uint32_t x, uint32_t y, uint32_t v) { if (m) ((uint32_t *)(m->touch() + y * S))[x] = v; }
+	bool still() { return !c->timer->at; }
+	uint32_t card(uint32_t x, uint32_t y) { return ((uint32_t *)(vram->data() + y * S))[x] & 0xffffff; }
+	void table(bool invert) { uint16_t t[768]; for (int i = 0; i < 768; i++) t[i] = (uint16_t)(invert ? 65535 - i % 256 * 257 : i % 256 * 257); c->setTable(3, 256, 16, t); }
+	~Screen() { if (c) c->stop(); OSSafeReleaseNULL(ws); OSSafeReleaseNULL(cursor); OSSafeReleaseNULL(ap); OSSafeReleaseNULL(c); owner->release(); }
+};
+
+static Screen *drawn;
+int main()
+{
+	{
+		Screen s;
+		s.draw(s.ws, 3, 3, 0x102030);
+		CHECK(s.card(3, 3) == 0x102030);
+		s.table(false); s.run(1000);
+		CHECK(s.still() && !s.owner->shown);                             // nothing between macOS and the card, no timer
+		for (int round = 0; round < 3; round++) {                              // on and off and on: old mappings still count
+			s.draw(s.ws, 3, 3, 0x102030);
+			s.table(true); s.run(1000);
+			CHECK(s.owner->shown && s.card(3, 3) == 0xefdfcf);
+			s.draw(s.ws, 4, 3, 0xffffff); s.draw(s.cursor, 5, 3, 0x0000ff); s.run(100);
+			CHECK(s.card(4, 3) == 0 && s.card(5, 3) == 0xffff00);
+			s.open(s.ws, 1); s.draw(s.ws, 6, 3, 0x00ff00); s.run(100);             // WindowServer starts anew meanwhile
+			CHECK(s.card(6, 3) == 0xff00ff && s.card(3, 3) == 0xefdfcf);
+			s.c->setAwake(false); s.draw(s.ws, 7, 3, 0x010101); s.run(500); CHECK(s.card(7, 3) != 0xfefefe);
+			memset(s.vram->data(), 0x55, s.vram->size());                          // the card forgot its picture
+			s.c->setAwake(true); s.run(100);
+			CHECK(s.card(7, 3) == 0xfefefe && s.card(3, 3) == 0xefdfcf);
+			s.table(false); s.run(100); CHECK(s.card(3, 3) == 0x102030);
+			s.draw(s.ws, 8, 3, 0x123456); s.run(1000);
+			CHECK(!s.owner->shown && s.still() && s.card(8, 3) == 0x123456 && s.card(4, 3) == 0xffffff);
+			s.draw(s.ws, 9, 3, 0xabcdef); s.draw(s.cursor, 10, 3, 0xfedcba);
+			CHECK(s.card(9, 3) == 0xabcdef && s.card(10, 3) == 0xfedcba);          // straight to the card again
+			for (int x = 4; x < 11; x++) s.draw(s.ws, x, 3, 0);
+		}
+		s.table(true); s.run(1000); s.draw(s.ws, 1, 1, 0x112233);
+		s.c->stop(); CHECK(s.card(1, 1) == 0x112233 && !s.owner->shown);       // stopped with the table on: right colours stay
+		s.table(true);
+	}
+	CHECK(!kit::live);
+	{ Screen s(8); s.table(true); s.run(1000); s.vram->resize(Screen::S * 16); s.map(16); s.draw(s.ws, 2, 12, 0x010203); s.run(1000); CHECK(s.card(2, 12) == 0xfefdfc); }
+	CHECK(!kit::live);
+	{   // drawn at the last moment before the memory is exchanged, both ways
+		Screen s; drawn = &s;
+		kit::drawing = [] { drawn->draw(drawn->ws, 1, 1, drawn->owner->shown ? 0x445566 : 0x102030); };
+		s.table(true); s.run(1000); CHECK(s.card(1, 1) == 0xefdfcf);
+		s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(1, 1) == 0x445566);
+		kit::drawing = nullptr;
+	}
+	// a table before there is a picture, a fade that never stands still, more WindowServers than are remembered
+	{ Screen s; s.c->stop(); s.table(true); s.run(1000); s.map(); s.draw(s.ws, 1, 1, 0x0f0f0f); s.run(1000); CHECK(s.card(1, 1) == 0xf0f0f0); }
+	{ Screen s; for (int i = 0; i < 40; i++) { s.table(true); s.run(50); CHECK(!s.owner->shown); } }
+	{ Screen s; for (int i = 0; i < 40; i++) { s.table(true); s.run(700); s.open(s.ws, 1); s.table(false); s.run(700); } }
+	CHECK(!kit::live);
+	// xnu does not exchange, silently (1) or with an error (2), when it goes on and when it goes off
+	for (int how = 1; how <= 2; how++) for (int when = 0; when < 2; when++) {
+		{
+			Screen s;
+			s.draw(s.ws, 1, 1, 0x102030);
+			if (when) { s.table(true); s.run(1000); }
+			kit::refuse = how; s.table(!when); s.run(3000);
+			CHECK(s.card(1, 1) == 0x102030);
+			s.draw(s.ws, 2, 1, 0x445566); s.run(100); CHECK(s.card(2, 1) == 0x445566);   // never twice through the table, nothing lost
+			kit::refuse = 0; if (when) { s.run(1000); CHECK(!s.owner->shown); s.draw(s.ws, 2, 2, 0x778899); CHECK(s.card(2, 2) == 0x778899); }
+		}
+		CHECK(!kit::live);
+	}
+	// no memory, at every place, once and from there on
+	int n = 1;
+	for (bool hit = true; hit; n++) for (int k = 0; k < 2; k++) {
+		{
+			kit::failAt = n; kit::keep = k;
+			Screen s;
+			if (s.c) { s.draw(s.ws, 1, 1, 0x102030); s.table(true); s.run(2000); CHECK(!s.ws || s.card(1, 1) == 0x102030 || s.card(1, 1) == 0xefdfcf); s.table(false); s.run(2000); CHECK(!s.ws || s.card(1, 1) == 0x102030); }
+			hit = kit::failAt <= 0; kit::failAt = 0; kit::keep = false;
+		}
+		CHECK(!kit::live);
+	}
+	printf("colour_screen: ok, %d places without memory\n", n - 2);
+}

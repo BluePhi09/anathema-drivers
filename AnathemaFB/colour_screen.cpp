@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MIT
+#include "colour_screen.h"
+#include "svga_core.h"
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/OSAtomic.h>
+
+#define CS_LOG(fmt, ...) IOLog("%s: colours: " fmt "\n", who, ##__VA_ARGS__)
+
+OSDefineMetaClassAndStructors(AnathemaFBAperture, IOMemoryDescriptor)
+OSDefineMetaClassAndStructors(AnathemaFBColourScreen, OSObject)
+
+AnathemaFBAperture *AnathemaFBAperture::make(IOMemoryDescriptor *range)
+{
+	AnathemaFBAperture *a = OSTypeAlloc(AnathemaFBAperture);
+	if (!a) return nullptr;
+	if (!a->init()) { a->release(); return nullptr; }
+	a->_flags = kIOMemoryTypePhysical64 | kIODirectionInOut | kIOMemoryMapperNone;
+	a->_length = range->getLength();
+	range->retain();
+	a->plain = range;
+	// not kIOMapUnique: that would be a memory object of its own, and the exchange would miss macOS's mappings
+	a->lock = IOLockAlloc();
+	if (a->lock) a->mine = range->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (!a->mine) { a->release(); return nullptr; }
+	range->retain();
+	a->gave[a->gaves++] = range;
+	return a;
+}
+
+void AnathemaFBAperture::free()
+{
+	OSSafeReleaseNULL(mine);
+	while (gaves) gave[--gaves]->release();
+	OSSafeReleaseNULL(plain);
+	if (lock) IOLockFree(lock);
+	IOMemoryDescriptor::free();
+}
+
+addr64_t AnathemaFBAperture::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options)
+{
+	return plain->getPhysicalSegment(offset, length, options);
+}
+
+IOMemoryMap *AnathemaFBAperture::makeMapping(IOMemoryDescriptor *, task_t task, IOVirtualAddress at, IOOptionBits options,
+                                             IOByteCount offset, IOByteCount length)
+{
+	IOLockLock(lock);
+	IOMemoryDescriptor *d = now();
+	uint32_t i = 0;
+	while (i < gaves && gave[i] != d) i++;
+	if (i == gaves && gaves < kGave) { d->retain(); gave[gaves++] = d; }
+	// a mapping nobody could take the memory from later is not made (16 WindowServers that each started with a table in use)
+	IOMemoryMap *m = i < kGave ? d->makeMapping(d, task, at, options, offset, length) : nullptr;
+	IOLockUnlock(lock);
+	return m;
+}
+
+AnathemaFBColourScreen *AnathemaFBColourScreen::make(IOService *owner, const char *who)
+{
+	AnathemaFBColourScreen *s = OSTypeAlloc(AnathemaFBColourScreen);
+	if (!s) return nullptr;
+	if (!s->init()) { s->release(); return nullptr; }
+	s->who = who;
+	s->owner = owner;
+	s->awake = true;
+	s->next.identity();
+	s->use.identity();
+	s->lock = IOLockAlloc();
+	s->loop = IOWorkLoop::workLoop();
+	s->timer = IOTimerEventSource::timerEventSource(s, tick);
+	if (!s->lock || !s->loop || !s->timer || s->loop->addEventSource(s->timer) != kIOReturnSuccess) { s->release(); return nullptr; }
+	return s;
+}
+
+void AnathemaFBColourScreen::free()
+{
+	if (timer) { timer->cancelTimeout(); if (loop) loop->removeEventSource(timer); }
+	OSSafeReleaseNULL(timer);
+	OSSafeReleaseNULL(loop);
+	drop();
+	OSSafeReleaseNULL(aper);
+	if (lock) IOLockFree(lock);
+	OSObject::free();
+}
+
+uint64_t AnathemaFBColourScreen::age()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - nextAt, &ns);
+	return ns / 1000;
+}
+
+IOReturn AnathemaFBColourScreen::setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data)
+{
+	IOLockLock(lock);                            // no memory is asked for: a table that ends an inversion must always get in
+	const bool ok = next.set(channels, count, width, data), changes = next.active;
+	if (ok) { nextAt = mach_absolute_time(); fresh = true; }
+	const bool say = logged < 6 || (!ok && logged < 40);
+	if (say) logged++;
+	IOLockUnlock(lock);
+	if (ok) timer->setTimeoutUS(1);
+	if (say) CS_LOG("table %u x %u of %u bits: %s", channels, count, width, !ok ? "refused" : changes ? "changes the picture" : "changes nothing");
+	return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+
+void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
+{
+	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
+	if (!s->aper || !s->awake) return;           // the next mode, or waking, starts the timer again
+	const uint64_t t0 = mach_absolute_time();
+	IOLockLock(s->lock);
+	const bool all = s->fresh;
+	if (all) { s->use = s->next; s->fresh = false; }
+	const uint64_t age = s->age();
+	IOLockUnlock(s->lock);
+	bool changed = false;
+	switch (s->policy.next(s->use.active, age)) {
+	case FBColourPolicy::kOn:
+		if (s->on()) { s->policy.on = true; s->policy.failed = 0; }
+		else s->policy.failed++;
+		break;
+	case FBColourPolicy::kOff: s->policy.on = !s->off(); break;
+	case FBColourPolicy::kLook: changed = s->look(all); break;
+	case FBColourPolicy::kNothing: break;
+	}
+	uint32_t us = s->policy.waitUS(s->use.active, age);
+	if (s->policy.on) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		us = s->pace.sleepUS(changed, ns / 1000);
+	}
+	if (us) t->setTimeoutUS(us);
+}
+
+// xnu logs an exchange that failed inside and reports success, so look: does a byte the screen does not show come back?
+bool AnathemaFBColourScreen::onCard()
+{
+	volatile uint32_t *a = (volatile uint32_t *)aper->mine->getVirtualAddress(), *b = (volatile uint32_t *)screen->getVirtualAddress();
+	const uint32_t was = *a;
+	bool same = true;
+	for (uint32_t i = 1; i <= 4 && same; i++) {     // four values, macOS may draw this pixel at the same time
+		const uint32_t v = (was & 0xffffff) | ((was >> 24) ^ i) << 24;
+		*a = v;
+		OSSynchronizeIO();
+		same = *b >> 24 == v >> 24;
+	}
+	*a = was;
+	return same;
+}
+
+// Puts `with` behind every mapping of the aperture. Everybody who draws waits meanwhile; readBack: what the screen shows is
+// copied into `sent` and the RAM in that time.
+// The order matters. The flag on the descriptors (block) empties the page tables of all their mappings, which xnu's own block
+// does not do for a card's memory; what was touched again until that one stands is emptied a second time. Taking the flag back
+// faults the kernel's mappings in at once, with xnu's memory lock held: with the block standing that waits for itself for ever.
+bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
+{
+	IOLockLock(aper->lock);
+	aper->block(true);
+	aper->mine->redirect((IOMemoryDescriptor *)nullptr, 0, 0ULL);
+	aper->block(true);
+	if (readBack) {
+		const uint8_t *from = (const uint8_t *)screen->getVirtualAddress();
+		uint8_t *to = (uint8_t *)ram->getBytesNoCopy();      // the RAM until the exchange, the card's memory after it
+		for (uint32_t y = 0; y < h; y++) {
+			memcpy(sent + (size_t)y * w, from + (size_t)y * stride, (size_t)w * 4);
+			memcpy(to + (size_t)y * stride, sent + (size_t)y * w, (size_t)w * 4);
+		}
+	}
+	aper->mine->retain();
+	const IOReturn rc = aper->mine->redirect(with, 0, 0ULL);
+	if (rc == kIOReturnSuccess) aper->mine->release();    // else xnu's makeMapping has let go of it once
+	aper->block(false);
+	IOLockUnlock(aper->lock);
+	const bool done = onCard() == (with == aper->plain);
+	if (!done) CS_LOG("the memory was not exchanged: 0x%x", rc);
+	return done;
+}
+
+bool AnathemaFBColourScreen::on()
+{
+	const size_t bytes = (size_t)aper->getLength(), pixels = (size_t)w * h * 4;
+	if (bytes < (size_t)stride * h) return false;
+	ram = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryPageable | kIOMemoryKernelUserShared, bytes, page_size);
+	sent = (uint32_t *)IOMallocAligned(pixels, 64);
+	line = (uint32_t *)IOMallocAligned((size_t)w * 4, 64);
+	screen = aper->plain->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapUnique | kIOMapWriteCombineCache);
+	const uint64_t t0 = mach_absolute_time();
+	if (!ram || !sent || !line || !screen || !exchange(ram, true)) {
+		CS_LOG("no table: memory %d, copy %d, screen %d", ram != nullptr, sent != nullptr, screen != nullptr);
+		drop();
+		return false;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	look(true);
+	owner->setProperty("AnathemaFBColourTable", true);
+	CS_LOG("table in use, %ux%u, drawing stood still for %llu us", w, h, (unsigned long long)(ns / 1000));
+	return true;
+}
+
+// false: the memory stays exchanged, and what macOS draws keeps going through the table that changes nothing
+bool AnathemaFBColourScreen::off()
+{
+	look(true);                                  // the table changes nothing now: the screen is macOS's picture again
+	IOMemoryDescriptor *was = aper->now();
+	was->retain();
+	if (!exchange(aper->plain, false)) { was->release(); return false; }
+	// what was drawn between the last look and the exchange
+	if (IOMemoryMap *m = was->createMappingInTask(kernel_task, 0, kIOMapAnywhere)) {
+		const uint8_t *from = (const uint8_t *)m->getVirtualAddress();
+		uint8_t *to = (uint8_t *)screen->getVirtualAddress();
+		for (uint32_t y = 0; y < h; y++) {
+			const uint32_t *a = (const uint32_t *)(from + (size_t)y * stride), *b = sent + (size_t)y * w;
+			if (!svgaSame(a, b, w))
+				for (uint32_t x = 0; x < w; x++) if (a[x] != b[x]) ((volatile uint32_t *)(to + (size_t)y * stride))[x] = a[x];
+		}
+		m->release();
+	}
+	was->release();
+	drop();
+	owner->setProperty("AnathemaFBColourTable", false);
+	CS_LOG("table no longer in use");
+	return true;
+}
+
+void AnathemaFBColourScreen::drop()
+{
+	if (sent) IOFreeAligned(sent, (size_t)w * h * 4);
+	if (line) IOFreeAligned(line, (size_t)w * 4);
+	sent = line = nullptr;
+	OSSafeReleaseNULL(screen);
+	OSSafeReleaseNULL(ram);
+}
+
+// Brings what macOS drew since the last look to the screen. all: every pixel (another table, or the card forgot).
+bool AnathemaFBColourScreen::look(bool all)
+{
+	const uint8_t *from = (const uint8_t *)aper->mine->getVirtualAddress();
+	uint8_t *to = (uint8_t *)screen->getVirtualAddress();
+	SvgaRect r[64];
+	uint32_t n = svgaChanged(from, stride, sent, w, h, r, 64);
+	if (all) { r[0] = { 0, 0, w, h }; n = 1; }
+	for (uint32_t i = 0; i < n; i++)
+		for (uint32_t y = r[i].y; y < r[i].y + r[i].h; y++) {
+			use.row(line, sent + (size_t)y * w + r[i].x, r[i].w);
+			memcpy(to + (size_t)y * stride + (size_t)r[i].x * 4, line, (size_t)r[i].w * 4);
+		}
+	return n != 0;
+}
+
+struct ColourMode { uint32_t w, h, stride; };
+
+IODeviceMemory *AnathemaFBColourScreen::aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes)
+{
+	if (!range) return nullptr;
+	ColourMode m = { width, height, rowBytes };
+	AnathemaFBAperture *a = nullptr;
+	loop->runAction(setOnLoop, this, range, &m, &a);
+	if (!a) return range;
+	range->release();
+	return (IODeviceMemory *)(IOMemoryDescriptor *)a;     // as IODeviceMemory::withRange does: that class has no members
+}
+
+// Asked again for the mode we have: the same object, macOS's mappings of it are still in use. A new mode: macOS maps the
+// new range, and the old mappings keep the memory they have until macOS lets go of them.
+IOReturn AnathemaFBColourScreen::setOnLoop(OSObject *me, void *range, void *mode, void *out, void *)
+{
+	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
+	const ColourMode *m = (const ColourMode *)mode;
+	IOMemoryDescriptor *d = (IOMemoryDescriptor *)range;
+	if (!s->aper || s->w != m->w || s->h != m->h || s->stride != m->stride || s->aper->plain->getLength() != d->getLength() ||
+	    s->aper->getPhysicalSegment(0, nullptr) != d->getPhysicalSegment(0, nullptr)) {
+		s->drop();
+		s->policy.on = false;
+		s->policy.failed = 0;
+		OSSafeReleaseNULL(s->aper);
+		s->w = m->w; s->h = m->h; s->stride = m->stride;
+		if (m->w && m->h && m->stride >= m->w * 4) s->aper = AnathemaFBAperture::make(d);
+		if (s->aper) s->timer->setTimeoutUS(FBColourPolicy::kStandUS);
+	}
+	if (s->aper) { s->aper->retain(); *(AnathemaFBAperture **)out = s->aper; }
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaFBColourScreen::wakeOnLoop(OSObject *me, void *on, void *, void *, void *)
+{
+	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
+	s->awake = on != nullptr;
+	if (!s->awake) return kIOReturnSuccess;
+	IOLockLock(s->lock);
+	s->fresh = true;                             // the card may have forgotten its picture
+	IOLockUnlock(s->lock);
+	s->timer->setTimeoutUS(1);
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *, void *)
+{
+	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
+	s->timer->cancelTimeout();
+	if (s->policy.on) { s->use.identity(); s->off(); s->policy.on = false; s->drop(); }
+	OSSafeReleaseNULL(s->aper);
+	return kIOReturnSuccess;
+}
+
+void AnathemaFBColourScreen::setAwake(bool yes) { loop->runAction(wakeOnLoop, this, yes ? this : nullptr); }
+void AnathemaFBColourScreen::stop() { loop->runAction(stopOnLoop, this); }

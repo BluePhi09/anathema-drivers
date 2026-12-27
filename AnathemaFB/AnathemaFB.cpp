@@ -26,6 +26,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "sleep_order.h"
 #include "virtio_gpu.h"
 #include "refresh_pace.h"
+#include "colour_screen.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
 #include "irq_client.h"
@@ -72,6 +73,7 @@ class AnathemaFB : public IOFramebuffer {
 	// only sees guest memory that is transferred, so the frame goes to the host on this timer
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
+	AnathemaFBColourScreen *colours;       // colour tables, where the card shows the memory macOS draws into and nothing else does
 	// VMware: the host tells the size of the VM's window (vmrpc_core.h). A loop of its own: offering a size waits for IOFramebuffer
 	IOWorkLoop *toolsLoop;
 	IOTimerEventSource *toolsTimer;
@@ -148,6 +150,7 @@ public:
 
 	IOReturn enableController() override;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
+	IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
 	IOItemCount getDisplayModeCount() override { return listedModes(); }
@@ -286,6 +289,11 @@ bool AnathemaFB::start(IOService *provider)
 		if (!cursorTmp || !cursorPlane) hw.hwCursor = false;
 	}
 	if (!ok) return false;
+	// Intel with Metal shows frames that never pass through the memory macOS draws into with the processor
+	if ((hw.kind == kFBBochs || (hw.intel && !metalOn())) && (colours = AnathemaFBColourScreen::make(this, "AnathemaFB"))) {
+		setProperty(kIOFBGammaWidthKey, 16, 32);
+		setProperty(kIOFBGammaCountKey, 256, 32);
+	}
 	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
@@ -353,6 +361,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
+	if (colours) colours->stop();        // before the chip lets go of the memory it shows
 	stopInterrupts();
 	stopTools();
 	// programs' connections first: they show frames on the outputs freed below
@@ -485,6 +494,7 @@ void AnathemaFB::free()
 	intelFree(&hw);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
+	OSSafeReleaseNULL(colours);
 	stopTools();
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -653,7 +663,14 @@ void AnathemaFB::publishModeSize()
 IODeviceMemory *AnathemaFB::getApertureRange(IOPixelAperture aperture)
 {
 	if (aperture != kIOFBSystemAperture) return nullptr;
-	return vramRange((uint64_t)hw.stride * hw.modes[hw.curMode].srcH);
+	const FBMode &m = hw.modes[hw.curMode];
+	IODeviceMemory *range = vramRange((uint64_t)hw.stride * m.srcH);
+	return colours ? colours->aperture(range, m.srcW, m.srcH, hw.stride) : range;
+}
+
+IOReturn AnathemaFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)
+{
+	return colours ? colours->setTable(channels, count, width, data) : IOFramebuffer::setGammaTable(channels, count, width, data);
 }
 
 IODeviceMemory *AnathemaFB::getVRAMRange()
@@ -797,6 +814,7 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
+	if (colours) colours->setAwake(false);
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
@@ -813,6 +831,7 @@ void AnathemaFB::hardwareWake()
 	          intelSetsModes(&hw) && intelPower(&hw, true);
 	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;
+	if (colours) colours->setAwake(true);
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
 

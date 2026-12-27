@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT
+// Colour tables ("Invert colors", Night Shift) for a framebuffer macOS draws straight into and whose card has no table we
+// can set. Without a table nothing is between macOS and the screen. While one is in use, the memory behind macOS's mappings
+// is exchanged for ordinary RAM (IOMemoryMap::redirect), and a timer brings what changed there through the table to the screen.
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOLib.h>
+#include "colour.h"
+#include "colour_policy.h"
+#include "refresh_pace.h"
+
+// What getApertureRange returns in place of the plain range: every mapping made of it belongs to the memory object that is
+// exchanged, also one made while a table is in use (a WindowServer that starts anew).
+class AnathemaFBAperture : public IOMemoryDescriptor
+{
+	OSDeclareDefaultStructors(AnathemaFBAperture)
+	IOMemoryDescriptor *plain;      // the range as it is, never exchanged by itself
+	IOMemoryMap *mine;              // our own mapping: the handle for the exchange
+	// An exchange leaves `mine` with another descriptor, the mappings made before stay listed with theirs: all that ever gave one
+	static const uint32_t kGave = 16;
+	IOMemoryDescriptor *gave[kGave];
+	uint32_t gaves;
+	IOLock *lock;                   // no mapping is made during an exchange
+	friend class AnathemaFBColourScreen;
+	IOMemoryDescriptor *now() { return mine->getMemoryDescriptor(); }
+	void block(bool yes) { for (uint32_t i = 0; i < gaves; i++) gave[i]->redirect(nullptr, yes); }
+public:
+	static AnathemaFBAperture *make(IOMemoryDescriptor *range);
+	void free() override;
+	addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options = 0) override;
+	IOReturn prepare(IODirection d = kIODirectionNone) override { return plain->prepare(d); }
+	IOReturn complete(IODirection d = kIODirectionNone) override { return plain->complete(d); }
+	IOMemoryMap *makeMapping(IOMemoryDescriptor *owner, task_t task, IOVirtualAddress at, IOOptionBits options,
+	                         IOByteCount offset, IOByteCount length) override;
+protected:
+	// never reached, makeMapping goes to the range itself; the kernel does not export its own under the headers' names
+	IOReturn doMap(vm_map_t, IOVirtualAddress *, IOOptionBits, IOByteCount, IOByteCount) override { return kIOReturnUnsupported; }
+	IOReturn doUnmap(vm_map_t, IOVirtualAddress, IOByteCount) override { return kIOReturnUnsupported; }
+};
+
+class AnathemaFBColourScreen : public OSObject
+{
+	OSDeclareDefaultStructors(AnathemaFBColourScreen)
+	friend struct Screen;            // colour_screen_test.cpp
+	IOWorkLoop *loop;
+	IOTimerEventSource *timer;
+	IOLock *lock;                   // next, nextAt, fresh: setTable comes from another thread
+	FBColour next, use;
+	uint64_t nextAt;
+	bool fresh, awake;
+	FBColourPolicy policy;
+	FBRefreshPace pace;
+	const char *who;
+	uint32_t logged;
+	IOService *owner;
+
+	AnathemaFBAperture *aper;       // the present one
+	uint32_t w, h, stride;
+	uint32_t *sent;                 // what the screen shows, before the table
+	uint32_t *line;
+	IOBufferMemoryDescriptor *ram;
+	IOMemoryMap *screen;            // the card's memory, whatever macOS's mappings point to
+
+	static void tick(OSObject *owner, IOTimerEventSource *t);
+	static IOReturn setOnLoop(OSObject *me, void *range, void *mode, void *out, void *);
+	static IOReturn stopOnLoop(OSObject *me, void *, void *, void *, void *);
+	static IOReturn wakeOnLoop(OSObject *me, void *on, void *, void *, void *);
+	bool on();
+	bool off();
+	void drop();
+	bool exchange(IOMemoryDescriptor *with, bool readBack);
+	bool onCard();                  // our mapping leads to the card's memory
+	bool look(bool all);
+	uint64_t age();
+public:
+	static AnathemaFBColourScreen *make(IOService *owner, const char *who);
+	void free() override;
+	// The range macOS is to map, for a mode of 32-bit pixels. Takes the reference on `range`, returns one.
+	IODeviceMemory *aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes);
+	IOReturn setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data);
+	void setAwake(bool yes);        // no: the card's memory is not to be touched; yes: everything is drawn anew
+	void stop();                    // macOS's mappings point to the card again, the timer is gone
+};
