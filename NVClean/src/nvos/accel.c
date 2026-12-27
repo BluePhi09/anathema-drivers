@@ -457,17 +457,7 @@ uint64_t nvc_accel_features(void)
     return f;
 }
 
-static NvU32 boot0(void)
-{
-    volatile NvU32 *p;
-    NvU32 v;
-    if (!nvc_the_dev) return 0;
-    p = mk_map_phys(nvc_the_dev->desc.bar[0].phys, 4, MK_CACHE_UNCACHED);
-    if (!p) return 0;
-    v = *p;
-    mk_unmap((void *)p);
-    return v;
-}
+static NvU32 boot0(void) { return nvc_the_dev ? nvc_card_id() : 0; }
 
 static int fbInfo(nvc_accel_conn *c, NvU32 index, NvU64 *v)
 {
@@ -1238,7 +1228,7 @@ int nvc_accel_chan_run(nvc_accel_chan *ch, int on)
     mk_memset(&sched, 0, sizeof(sched));
     sched.bEnable = on ? NV_TRUE : NV_FALSE;
     if (uControl(ch->c, ch->hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sched, sizeof(sched))) return AGPU_EIO;
-    if (on) *doorbell = ch->token;              /* a ring while it was off may be lost; one too many does nothing */
+    if (on && nvc_card_here()) *doorbell = ch->token;   /* a ring while it was off may be lost; one too many does nothing */
     return AGPU_OK;
 }
 
@@ -1364,7 +1354,7 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 {
     NvU64 s = ch->seq + 1, sem = ch->gpu + CHAN_SEM;
     NvU32 slot = (NvU32)(s % SLOTS), *k = (NvU32 *)(ch->cpu + CHAN_SLOTS + slot * SLOT_SIZE), i, w = 0;
-    if (ch->dead) return AGPU_ENODEV;
+    if (ch->dead || !nvc_card_here()) return AGPU_ENODEV;           /* nothing is written yet: a job the card can't get is refused, not lost */
     if (!ch->prologueDone && ch->prologueDwords) gpEntry(ch, ch->gpu + CHAN_PROLOGUE, ch->prologueDwords * 4, 0);
     ch->prologueDone = 1;
     for (i = 0; i < n; i++) gpEntry(ch, p[i].va, p[i].va_len, p[i].flags & AGPU_EXEC_PUSH_NO_PREFETCH);

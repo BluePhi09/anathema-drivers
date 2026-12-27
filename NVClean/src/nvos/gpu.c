@@ -143,6 +143,7 @@ int nvc_card_gone(const nvc_gpu_desc *desc)
 uint32_t nvc_card_look(const nvc_gpu_desc *desc)
 {
     static volatile NvU32 *p;               /* one card draws the desktop, one thread asks, once a second: mapped once and kept */
+    if (nvc_card_id()) return nvc_card_ask();
     if (!p) p = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
     return p ? *p : 0;                      /* no mapping says nothing about the card */
 }
@@ -473,6 +474,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nv->dma_mask = ~0ULL;
     mk_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
 
+    nvc_card_watch_begin(desc);             /* card.c: before RM's first look at a register */
     d->queue = nvc_work_queue_create("nvc-gpu-queue");
     if (!d->queue) goto fail;
     nv->queue = d->queue;
@@ -655,6 +657,7 @@ void nvc_stack_report(const char *when)
     NvU32 n[MK_STACK_KINDS], least[MK_STACK_KINDS];
     int i;
     for (i = 0; i < MK_STACK_KINDS; i++) least[i] = mk_stack_least(i, &n[i]);
+    nvc_card_figures(1);
     mk_trace_pin("stack %s, least bytes never used: interrupts %u of %u calls, work items %u of %u, timers %u of %u", when,
                  least[MK_STACK_IRQ], n[MK_STACK_IRQ], least[MK_STACK_WORK], n[MK_STACK_WORK], least[MK_STACK_TIMER],
                  n[MK_STACK_TIMER]);

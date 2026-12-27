@@ -61,27 +61,61 @@ static int level(NvU32 mask)
     return -1;
 }
 
+/* A client of ours with the card's device and subdevice. */
+static NvU32 client(NvHandle *c)
+{
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS id;
+    NV0080_ALLOC_PARAMETERS dev;
+    NV2080_ALLOC_PARAMETERS sub;
+    NvU32 st;
+    if ((st = alloc(0, 0, 0, NV01_ROOT, c))) return st;
+    mk_memset(&id, 0, sizeof(id));
+    id.gpuId = nvc_the_dev->nv.gpu_id;
+    if ((st = control(*c, *c, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof(id)))) return st;
+    mk_memset(&dev, 0, sizeof(dev));
+    dev.deviceId = id.deviceInstance;
+    dev.hClientShare = *c;
+    if ((st = alloc(*c, *c, H_DEV, NV01_DEVICE_0, &dev))) return st;
+    mk_memset(&sub, 0, sizeof(sub));
+    return alloc(*c, H_DEV, H_SUB, NV20_SUBDEVICE_0, &sub);
+}
+
+/* The temperature: GSP reads it, RM has no copy, so an answer shows that both ways between RM and GSP work. */
+static NvU32 thermal(NvHandle c, NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *t)
+{
+    mk_memset(t, 0, sizeof(*t));
+    t->clientAPIVersion = THERMAL_SYSTEM_API_VER;
+    t->clientAPIRevision = THERMAL_SYSTEM_API_REV;
+    t->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
+    t->instructionListSize = 1;
+    t->instructionList[0].opcode = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE;
+    return control(c, H_SUB, NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, t, sizeof(*t));
+}
+
+/* On card.c's thread, one at a time. Only RM's words for a card that doesn't answer count; another refusal is an answer. */
+NvU32 nvc_gsp_answers(void)
+{
+    static NvHandle c;
+    NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *t = mk_alloc(sizeof(*t));
+    NvU32 st = 0;
+    if (!t) return 0;
+    if (!c && (st = client(&c))) c = 0;
+    if (!st) st = thermal(c, t);
+    mk_free(t, sizeof(*t));
+    if (st == NV_ERR_GPU_IS_LOST || st == NV_ERR_TIMEOUT || st == NV_ERR_RESET_REQUIRED || st == NV_ERR_GPU_IN_FULLCHIP_RESET) return st;
+    if (st) mk_log("card: RM refused the call to its processor (0x%x)", st);
+    return 0;
+}
+
 static void perf_thread(void *arg)
 {
     const NvU32 every = (NvU32)(NvUPtr)arg;
     NvHandle c = 0;
-    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS id;
-    NV0080_ALLOC_PARAMETERS dev;
-    NV2080_ALLOC_PARAMETERS sub;
     NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *t = mk_alloc(sizeof(*t));
     NvU32 st = 1;
     int lastP = -2, lastT = -1000, lastS = -1;
 
-    if (!t || !nvc_the_dev || alloc(0, 0, 0, NV01_ROOT, &c)) goto fail;
-    mk_memset(&id, 0, sizeof(id));
-    id.gpuId = nvc_the_dev->nv.gpu_id;
-    if ((st = control(c, c, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &id, sizeof(id)))) goto fail;
-    mk_memset(&dev, 0, sizeof(dev));
-    dev.deviceId = id.deviceInstance;
-    dev.hClientShare = c;
-    if ((st = alloc(c, c, H_DEV, NV01_DEVICE_0, &dev))) goto fail;
-    mk_memset(&sub, 0, sizeof(sub));
-    if ((st = alloc(c, H_DEV, H_SUB, NV20_SUBDEVICE_0, &sub))) goto fail;
+    if (!t || !nvc_the_dev || (st = client(&c))) goto fail;
     while (nvc_accel_ready()) {
         NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS p = { 0 };
         NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS s;
@@ -90,13 +124,7 @@ static void perf_thread(void *arg)
         mk_memset(&s, 0, sizeof(s));
         sp = control(c, H_SUB, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &p, sizeof(p));
         ss = control(c, H_SUB, NV2080_CTRL_CMD_PERF_GET_POWERSTATE, &s, sizeof(s));
-        mk_memset(t, 0, sizeof(*t));
-        t->clientAPIVersion = THERMAL_SYSTEM_API_VER;
-        t->clientAPIRevision = THERMAL_SYSTEM_API_REV;
-        t->clientInstructionSizeOf = sizeof(NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION);
-        t->instructionListSize = 1;
-        t->instructionList[0].opcode = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE;
-        stt = control(c, H_SUB, NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, t, sizeof(*t));
+        stt = thermal(c, t);
         temp = stt || t->instructionList[0].result ? -999 : t->instructionList[0].operands.getStatusSensorReading.value;
         if (level(p.currPstate) != lastP || temp > lastT + 3 || temp < lastT - 3 || (int)s.powerStateInfo.powerState != lastS) {
             lastP = level(p.currPstate); lastT = temp; lastS = (int)s.powerStateInfo.powerState;
