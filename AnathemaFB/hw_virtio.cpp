@@ -1835,7 +1835,9 @@ static bool wakeHead(FBHW *h, bool retry)
 	if (ok && g->asleep && !(g->keptState = unpark(g))) {
 		g->pci->setMemoryEnable(true);
 		// (not at the wake itself: macOS is still giving out the addresses then)
-		if (retry && c8(g, C_STATUS) == 0xff && g->back && anaPCIBack(g->back, g->pci, g->regBar, false))
+		// The status is not asked first: an address that nothing answers at reads zeros as well as ones (QEMU after a wake).
+		// anaPCIBack() itself writes only if the card is the same one and has no address.
+		if (retry && g->back && anaPCIBack(g->back, g->pci, g->regBar, false))
 			FB_LOG("virtio: the device had lost its addresses, written back");
 		resetDevice(g);                                  // before the pages of what was on the queue are used again
 		g->pci->setBusMasterEnable(true);
@@ -1843,6 +1845,7 @@ static bool wakeHead(FBHW *h, bool retry)
 		abandonAll(g);
 		g->generation++;
 		vg3dDeviceLost(g);
+		if (!retry) FB_LOG("virtio: every 3D context is gone: the device forgot them");
 		g->parked = false;                               // who waited finds a new generation and gives up
 		IOLockUnlock(g->lock);
 		ok = bringUp(g, true, retry);
