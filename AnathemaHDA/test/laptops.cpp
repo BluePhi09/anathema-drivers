@@ -5,6 +5,9 @@
 #define private public
 #define protected public
 #include <unistd.h>
+static int oddReads; static unsigned long long oddState = 1, oddCount;	// so many percent of the driver's register reads give anything at all
+template <class T> static T oddRead(T v) { if (!oddReads) return v; oddState = oddState * 6364136223846793005ull + 1442695040888963407ull; if ((oddState >> 33) % 100 >= oddReads) return v; oddCount++; return T(oddState >> 24); }
+#define ANA_HDA_READ(v) oddRead(v)
 #include "../AnathemaHDA.cpp"
 #undef private
 #undef protected
@@ -54,10 +57,14 @@ static bool pchTurn();
 void hostDelay()
 {
 	static bool up;
+	struct Real { int was = oddReads; Real() { oddReads = 0; } ~Real() { oddReads = was; } } real;	// the machine itself reads right
 	if (pchTurn()) return;
 	if (dev && dev->regs) {
 		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
-		if (now && !up) { resets++; corbDone = 0; }
+		if (now && !up) {	// a reset clears the rings' registers; what sizes they can have stays
+			resets++; corbDone = 0; dev->w8(HDA_CORBCTL, 0); dev->w8(HDA_RIRBCTL, 0); dev->w16(HDA_CORBWP, 0); dev->w16(HDA_RIRBWP, 0);
+			dev->w8(HDA_CORBSIZE, 0x42); dev->w8(HDA_RIRBSIZE, 0x42);
+		}
 		up = now;
 		if (now && thereAfter) dev->w16(HDA_STATESTS, resets >= thereAfter);
 	}
@@ -168,6 +175,7 @@ static void machine(uint32_t sub)
 	*(UInt16 *)(regs + HDA_GCAP) = 0x4401; *(UInt16 *)(regs + HDA_STATESTS) = 1; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
 	dev = new AnathemaHDADevice;
 	if (!ok(dev->initHardware(pci), "the driver does not start")) { if (quiet) fputs(said.c_str(), stdout); return; }
+
 	ok(pci->cfg[0x42] == 0x52 && !(pci->cfg[0x44] & 7), "the AMD controller does not snoop");
 	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
 	ok(out->performAudioEngineStart() == 0, "the output does not start");

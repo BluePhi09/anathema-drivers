@@ -82,7 +82,7 @@ static inline bool PE_parse_boot_argn(const char *, void *v, int) { *(int *)v = 
 struct IOTimerEventSource : IOEventSource { bool armed; int ms; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return noMemory() ? nullptr : new IOTimerEventSource; }
 	void setTimeoutMS(int t) { armed = true; ms = t; } void cancelTimeout() { armed = false; } };
 struct IOMemoryMap : OSObject { UInt64 getLength() { return 0x4000; } uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
-struct IOService : OSObject { IOService *above, *below; bool ending; bool isInactive() { return ending; } IOService *getProvider() { return above; } IOService *getChildEntry(int) { return below; }
+struct IOService : OSObject { std::string left; void setProperty(const char *k, bool) { left = k; } bool getProperty(const char *k) { return left == k; } IOService *above, *below; bool ending; bool isInactive() { return ending; } IOService *getProvider() { return above; } IOService *getChildEntry(int) { return below; }
 	virtual int getPowerState() { return 2; } virtual void detachFromChild(IOService *) { below = nullptr; } virtual void detach(IOService *p) { p->detachFromChild(this); } };
 enum { gIOServicePlane, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 0x10 };
 struct IOPCIBridge : IOService {};
@@ -113,6 +113,7 @@ struct IOAudioSelectorControl : IOAudioControl { static IOAudioSelectorControl *
 struct OSArray { std::vector<OSObject *> v; unsigned getCount() { return v.size(); } OSObject *getObject(unsigned i) { return v[i]; }
 	void setObject(OSObject *o) { o->retain(); v.push_back(o); } void removeObject(unsigned i) { OSObject *o = v[i]; v.erase(v.begin() + i); o->release(); } };
 struct IOAudioEngine : IOService { std::vector<IOAudioControl *> *controls; UInt32 index_; bool started, inactive; std::string *description;
+	static std::vector<IOAudioEngine *> &shown() { static std::vector<IOAudioEngine *> v; return v; } virtual void registerService(IOOptionBits = 0) { shown().push_back(this); }
 	virtual void setIndex(UInt32 i) { index_ = i; } virtual IOReturn performAudioEngineStart() { return 0; } virtual IOReturn performAudioEngineStop() { return 0; }
 	IOReturn startAudioEngine() { IOReturn r = performAudioEngineStart(); started = !r; return r; } void stopAudioEngine() { if (started) performAudioEngineStop(); started = false; }
 	void terminate() { inactive = true; release(); }	// the reference of its place in the registry
@@ -121,7 +122,8 @@ struct IOAudioEngine : IOService { std::vector<IOAudioControl *> *controls; UInt
 	IOReturn addAudioStream(IOAudioStream *) { return 0; } void takeTimeStamp(bool = true, AbsoluteTime * = nullptr) {}
 	void addDefaultAudioControl(IOAudioControl *c) { c->retain(); if (!controls) controls = new std::vector<IOAudioControl *>; controls->push_back(c); } };
 struct IOAudioDevice : IOService { IOWorkLoop loop; OSArray *audioEngines; std::string *deviceName; virtual bool initHardware(IOService *) { return true; } virtual void stop(IOService *) {} IOWorkLoop *getWorkLoop() { return &loop; }
-	IOReturn activateAudioEngine(IOAudioEngine *e) { if (!e->initHardware(this)) return -1; if (!audioEngines) audioEngines = new OSArray; e->retain(); audioEngines->setObject(e); e->setIndex(audioEngines->getCount() - 1); return 0; }
+	void deactivateAllAudioEngines() { if (audioEngines) { for (auto *o : audioEngines->v) { ((IOAudioEngine *)o)->inactive = true; o->release(); } audioEngines->v.clear(); } }
+	IOReturn activateAudioEngine(IOAudioEngine *e) { if (!e->initHardware(this)) return -1; if (!audioEngines) audioEngines = new OSArray; e->retain(); audioEngines->setObject(e); e->setIndex(audioEngines->getCount() - 1); e->registerService(); return 0; }
 	void setDeviceName(const char *s) { deviceName = new std::string(s); } void setDeviceShortName(const char *) {} void setManufacturerName(const char *) {} void setDeviceModelName(const char *) {} void setDeviceTransportType(UInt32) {} };
 template <class... A> static inline void IOAF_Float32ToNativeInt16(A...) {}
 template <class... A> static inline void IOAF_Float32ToNativeInt32(A...) {}
