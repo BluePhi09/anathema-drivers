@@ -10,14 +10,20 @@ struct APanel {
 	uint32_t scr[3], home;    // offsets from there: ours, and the firmware's screen
 	int n;                    // 3, or 0: none (AnathemaRadeon hasn't given any)
 	int front;                // the one asked for last, -1: the firmware's
-	uint64_t seq, askedNS;    // the last frame, and when it was asked for
+	uint64_t seq, askedNS;    // the last frame, and when it (or the way home) was asked for
 	uint64_t shown;           // frames seen on the screen
-	bool stuck;               // a flip never came: no more of them, frames are drawn into what is on the screen
+	uint32_t newest;          // where the newest picture is: the last frame's screen, or the firmware's, where software draws
+	bool soft;                // software draws, not the display pipe
+	bool going;               // asked for (a frame, or the way home) and not seen on the screen yet
+	bool stuck;               // that never came: no more flips, frames are drawn into what is on the screen
+	int gaveUp;               // how often
 };
 
 static const uint64_t kAPGiveUpNS = 100000000;    // a frame takes 21 ms at 48 Hz
+static const uint64_t kAPAgainNS = 1000000000;    // stuck: the way home is asked for again
+static const int kAPGiveUps = 5;                  // a chip that takes flips again gets them again, this often
 
-enum APDone { kAPDone, kAPWait, kAPStuck };       // kAPStuck: said once, the caller draws the last frame again
+enum APDone { kAPDone, kAPWait, kAPStuck };       // kAPStuck: said once each time
 
 static inline void apInit(APanel *p, uint64_t vram)
 {
@@ -26,7 +32,10 @@ static inline void apInit(APanel *p, uint64_t vram)
 	p->n = 0;
 	p->front = -1;
 	p->seq = p->askedNS = p->shown = 0;
-	p->stuck = false;
+	p->newest = p->home;
+	p->soft = true;
+	p->going = p->stuck = false;
+	p->gaveUp = 0;
 }
 
 static inline bool apScreens(APanel *p, uint64_t off, uint64_t room, uint64_t need, uint64_t window)
@@ -55,41 +64,84 @@ static inline bool apTarget(APanel *p, uint32_t *at)
 	return true;
 }
 
-static inline void apStuck(APanel *p)
+static inline void apStuck(APanel *p, uint64_t now)
 {
 	adHome(&p->d);
-	p->stuck = true;
+	p->stuck = p->going = true;
 	p->front = -1;
+	p->askedNS = now;
+	p->gaveUp++;
 }
 
-// The frame drawn at `at` is whole. 0: nothing to wait for (drawn in place, or the flip before is still on its way: *busy)
+// Has the chip done what it was told last?
+static inline APDone apLook(APanel *p, uint64_t now)
+{
+	if (!p->going) return kAPDone;
+	const bool there = adFlipDone(&p->d);
+	if (p->d.dead) return kAPDone;                              // gone: nobody waits for it
+	if (there) {
+		p->going = false;
+		if (p->front >= 0) p->shown = p->seq;
+		return kAPDone;
+	}
+	if (now - p->askedNS < (p->stuck ? kAPAgainNS : kAPGiveUpNS)) return kAPWait;
+	if (!p->stuck) { apStuck(p, now); return kAPStuck; }
+	adHome(&p->d);
+	p->askedNS = now;
+	return kAPWait;
+}
+
+// Before a frame is drawn: flips again, once the chip went home after all
+static inline void apAgain(APanel *p) { if (p->stuck && !p->going && p->gaveUp < kAPGiveUps) p->stuck = false; }
+
+// The frame drawn at `at` is whole. 0: nothing to wait for (drawn in place, or not taken: *busy, then it is stuck and the frame is to be drawn again)
 static inline uint64_t apShow(APanel *p, uint32_t at, uint64_t now, bool *busy)
 {
 	*busy = false;
+	p->soft = false;
 	int i = p->stuck ? -1 : p->n - 1;
 	while (i >= 0 && p->scr[i] != at) i--;
+	if (i >= 0) {
+		const ADResult r = adFlip(&p->d, p->vram + at);
+		if (r == kADBusy) { *busy = true; apStuck(p, now); return 0; }
+		if (r != kADOk) return 0;
+	}
+	p->newest = at;
 	if (i < 0) return 0;
-	const ADResult r = adFlip(&p->d, p->vram + at);
-	if (r == kADBusy) { *busy = true; return 0; }
-	if (r != kADOk) return 0;
 	p->front = i;
 	p->askedNS = now;
+	p->going = true;
 	return ++p->seq;
 }
 
 static inline APDone apDone(APanel *p, uint64_t seq, uint64_t now)
 {
-	if (!seq || seq != p->seq || p->front < 0 || p->stuck) return kAPDone;
-	if (adFlipDone(&p->d)) { p->shown = seq; return kAPDone; }
-	if (p->d.dead) return kAPDone;                              // gone: nobody waits for it
-	if (now - p->askedNS < kAPGiveUpNS) return kAPWait;
-	apStuck(p);
-	return kAPStuck;
+	const bool its = seq && seq == p->seq && p->front >= 0;
+	const APDone d = apLook(p, now);
+	return d == kAPWait && !its ? kAPDone : d;
 }
 
-static inline void apHome(APanel *p)
+// Software draws from now on, in the firmware's screen
+static inline void apHome(APanel *p, uint64_t now)
 {
+	p->soft = true;
+	p->newest = p->home;
 	if (p->front < 0) return;
 	p->front = -1;
+	p->going = true;
+	p->askedNS = now;
 	adHome(&p->d);
 }
+
+// Stuck, and the chip shows another picture than the newest one: that has to be copied there, or the screen stands still. Software's
+// picture again and again, it goes on drawing; a frame once (apCopied)
+static inline bool apBehind(APanel *p, uint32_t *from, uint32_t *to)
+{
+	ADState s;
+	if (!p->stuck || !p->n || adState(&p->d, &s) != kADOk || s.inUse == p->vram + p->newest) return false;
+	*from = p->newest;
+	for (int i = -1; i < p->n; i++)
+		if (s.inUse == p->vram + (*to = i < 0 ? p->home : p->scr[i])) return true;
+	return false;                                               // not ours to draw in
+}
+static inline void apCopied(APanel *p, uint32_t to) { if (!p->soft) p->newest = to; }

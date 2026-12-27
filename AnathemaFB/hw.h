@@ -157,7 +157,10 @@ bool amdWake(FBHW *h);
 IOMemoryDescriptor *amdFlipMemory(FBHW *h);                        // not retained; null: AnathemaRadeon gave no screens
 IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool amdFlipDone(FBHW *h, uint64_t seq);
+void amdFlipPush(FBHW *h);                                         // the pipe has copied a frame into amdFlipMemory's
 void amdFlipHome(FBHW *h);
+void amdFlipServer(FBHW *h, bool gpu);                             // WindowServer: the display pipe draws, or software
+uint32_t amdLook(FBHW *h);                                         // called again after so many ms
 
 // hw_intel.cpp
 FBKind intelKind(uint16_t did);

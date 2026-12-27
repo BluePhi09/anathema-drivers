@@ -159,22 +159,31 @@ AnathemaRadeon::probe(IOService *provider, SInt32 *score)
 {
 	if (aks_boot_arg("radeon", mode, sizeof(mode)) <= 0 || strcmp(mode, "off") == 0)
 		return NULL;
-	return IOService::probe(provider, score);
+	IOService *s = IOService::probe(provider, score);
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	uint32_t apps = 0;
+	// WindowServer's open waits from here on, or it would find the desktop's screen before the GPU
+	if (s != NULL && pci != NULL && PE_parse_boot_argn("radeonapps", &apps, sizeof(apps)) &&
+	    radeonDeskAsked(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID), apps))
+		pci->setProperty(kRadeonDeskWait, true);
+	return s;
 }
 
 bool
 AnathemaRadeon::start(IOService *provider)
 {
 	thread_t t;
-	uint32_t apps = 0;
 
-	if (!IOService::start(provider))
+	if (!IOService::start(provider)) {
+		provider->setProperty(kRadeonDeskWait, false);
 		return false;
+	}
 	device.pci = OSDynamicCast(IOPCIDevice, provider);
 	device.workLoop = IOWorkLoop::workLoop();
 	device.maps = OSArray::withCapacity(4);
 	if (device.pci == NULL || device.workLoop == NULL || device.maps == NULL) {
 		IOLog("AnathemaRadeon: no PCI device or work loop\n");
+		provider->setProperty(kRadeonDeskWait, false);
 		return false;
 	}
 	device.pci->retain();
@@ -182,9 +191,6 @@ AnathemaRadeon::start(IOService *provider)
 	xb_xnu_init();
 	IOLog("AnathemaRadeon: radeon=%s, %02x:%02x.%x\n", mode, device.pci->getBusNumber(),
 	    device.pci->getDeviceNumber(), device.pci->getFunctionNumber());
-	// WindowServer's open waits from here on, or it would find the desktop's screen before the GPU
-	if (PE_parse_boot_argn("radeonapps", &apps, sizeof(apps)) && (apps == 1 || apps == 2) && radeonPanelChip(device.pci->configRead16(kIOPCIConfigVendorID), device.pci->configRead16(kIOPCIConfigDeviceID)))
-		device.pci->setProperty(kRadeonDeskWait, true);
 	// amdgpu's init takes seconds and may wait on the GPU: not on IOKit's matching thread
 	retain();
 	if (kernel_thread_start(run, this, &t) != KERN_SUCCESS) {
@@ -206,12 +212,15 @@ AnathemaRadeon::offerDesk()
 	const int have = xkpi_desk_state(&s.off, &s.room);
 	if (!radeonPanelChip(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)))
 		return;
-	OSData *d = have & 1 ? OSData::withBytes(&s, sizeof(s)) : NULL;
+	const bool late = pci->getProperty(kIntelDeskLate) != NULL;
+	const RadeonOffer offer = radeonDeskOffer(have, late);
+	OSData *d = offer.screens ? OSData::withBytes(&s, sizeof(s)) : NULL;
 	if (d != NULL)
 		pci->setProperty(kRadeonScreensKey, d);
 	OSSafeReleaseNULL(d);
-	IOLog("AnathemaRadeon: desk: screens %s, programs %s\n", have & 1 ? "there" : "none", have & 2 ? "may" : "may not");
-	if ((have & 3) != 3)
+	IOLog("AnathemaRadeon: desk: screens %s, programs %s%s\n", have & 1 ? "there" : "none", have & 2 ? "may" : "may not",
+	    late ? "; too late, WindowServer is there already: software in this start" : "");
+	if (!offer.gpu)
 		return;
 	setProperty("AnathemaGPU3D", true);
 	pci->setProperty(kRadeonGPUKey, true);

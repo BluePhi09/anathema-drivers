@@ -17,10 +17,11 @@ struct Amd {
 	APanel p;
 	IOLock *lock;
 	IOMemoryMap *homeMap, *scrMap;                  // write combined
-	IOBufferMemoryDescriptor *wire;                 // the accelerator family wants pages it can wire; nothing is drawn there
+	IOBufferMemoryDescriptor *wire;                 // the accelerator family wants pages it can wire, and copies frames there that we don't take (amdFlipPush)
 	uint32_t *line;
 	bool stopped, tried;                            // tried: there are no screens to be had, said once
-	uint64_t said;
+	uint64_t said, softNS;                          // softNS: when WindowServer said that software draws now
+	uint32_t row, from, to;                         // the copy into the screen shown (amdLook)
 };
 static Amd *A(FBHW *h) { return (Amd *)h->amd; }
 
@@ -36,6 +37,7 @@ static void wr(void *c, uint32_t r, uint32_t v)
 }
 static void wait(void *, uint32_t us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+static const uint64_t kLateFrameNS = 500000000, kLookNS = 5000000;
 static uint64_t nowUs(void *) { return nowNS() / 1000; }
 
 static IOMemoryMap *window(FBHW *h, uint64_t off, uint64_t len)
@@ -62,9 +64,10 @@ bool amdProbe(FBHW *h)
 	d.io = {h, rd, wr, wait};
 	d.base = kDcnSeg2;
 	ADResult r = adTakeOver(&d);
-	if (r == kADOk) r = adMeasure(&d, nowUs);
+	for (int i = 0; i < 3 && r == kADOk && (r = adMeasure(&d, nowUs)) == kADStuck && i < 2; i++) r = kADOk;
 	if (r != kADOk) { FB_LOG("radeon: no picture of the firmware's to take over (%d)", r); return false; }
-	const uint32_t lo = rd(h, kVramBase), hi = rd(h, kVramTop);
+	uint32_t lo = rd(h, kVramBase), hi = rd(h, kVramTop);
+	for (int i = 0; i < 8 && (lo != rd(h, kVramBase) || hi != rd(h, kVramTop)); i++) lo = rd(h, kVramBase), hi = rd(h, kVramTop);
 	const uint64_t base = (uint64_t)(lo & 0xffffff) << 24, bytes = (uint64_t)d.strideBytes * d.mode.srcH;
 	if (lo == 0xffffffffu || hi == 0xffffffffu || !(hi & 0xffffff) || d.fwAddr - base > h->apertureLen ||
 	    bytes > h->apertureLen - (d.fwAddr - base) || d.mode.srcW * 4 > kLine) {
@@ -96,7 +99,7 @@ static bool screens(FBHW *h)
 	OSData *o = OSDynamicCast(OSData, h->pci->getProperty(kRadeonScreensKey));
 	if (a->stopped || !o || o->getLength() != sizeof(RadeonScreens)) return false;
 	if (a->p.n) return true;
-	if (a->tried || a->p.stuck) return false;
+	if (a->tried) return false;
 	a->tried = true;
 	RadeonScreens s;
 	memcpy(&s, o->getBytesNoCopy(), sizeof s);
@@ -119,31 +122,72 @@ static uint8_t *at(FBHW *h, uint32_t off)
 struct Surface { IOMemoryDescriptor *md; uint64_t base; };
 static bool readSurface(void *c, uint64_t from, void *to, uint32_t n) { Surface *s = (Surface *)c; return s->md->readBytes(s->base + from, to, n) == n; }
 
+static APDone look(Amd *a)       // lock held
+{
+	const uint64_t frame = a->p.seq;
+	const bool home = a->p.front < 0;
+	const APDone d = apLook(&a->p, nowNS());
+	if (d != kAPStuck) return d;
+	if (home) FB_LOG("radeon: the way back to the firmware's screen never came: software's picture is copied into the one shown");
+	else FB_LOG("radeon: frame %llu never came on the screen (%d. time): frames are drawn into the picture shown", frame, a->p.gaveUp);
+	return d;
+}
+
+// lock held, screens there. A frame on its way to the panel; false: the surface can't be read
+static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, uint32_t rows, int format, uint64_t *seq)
+{
+	Amd *a = A(h);
+	uint32_t to;
+	*seq = 0;
+	// The frame before, or the way home, comes first. The others may have the lock meanwhile; it ends when that is given up
+	while (look(a) == kAPWait && !a->p.stuck) {
+		IOLockUnlock(a->lock);
+		IOSleep(1);
+		IOLockLock(a->lock);
+	}
+	// a last frame that comes after software took over would hide everything software draws from then on
+	if (a->stopped || (a->softNS && nowNS() - a->softNS < kLateFrameNS)) return true;
+	apAgain(&a->p);
+	// a card that is gone takes frames and shows none: nothing waits for it
+	for (int i = 0; i < 2 && apTarget(&a->p, &to); i++) {
+		bool busy;
+		if (!flipCopy(at(h, to), h->stride, h->modes[0].srcW, h->modes[0].srcH, from, stride, w, rows, format, a->line)) return false;
+		__asm__ volatile("sfence" ::: "memory");
+		*seq = apShow(&a->p, to, nowNS(), &busy);
+		if (!busy) break;
+	}
+	return true;
+}
+
 IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f)
 {
 	Amd *a = A(h);
 	const int format = flipFormat(f->format);
 	if (!format || f->addressFormat || f->compression || !f->md || f->md->prepare(kIODirectionOut) != kIOReturnSuccess) return kIOReturnUnsupported;
 	IOReturn r = kIOReturnUnsupported;
-	uint32_t to = 0;
-	bool busy = false;
 	IOLockLock(a->lock);
-	if (f->mdOffset < f->md->getLength() && (screens(h) || (a->p.stuck && a->homeMap))) {
-		for (int i = 0; a->p.front >= 0 && i < 120 && apDone(&a->p, a->p.seq, nowNS()) == kAPWait; i++) IOSleep(1);
-		const FBMode &m = h->modes[0];
+	if (f->mdOffset < f->md->getLength() && screens(h)) {
 		Surface src = {f->md, f->mdOffset};
 		const FlipSource from = {&src, readSurface, f->md->getLength() - f->mdOffset};
-		// a card that is gone takes frames and shows none: nothing waits for it
-		if (!apTarget(&a->p, &to)) { f->seq = 0; r = kIOReturnSuccess; }
-		else if (flipCopy(at(h, to), h->stride, m.srcW, m.srcH, &from, f->stride, f->w, f->h, format, a->line)) {
-			__asm__ volatile("sfence" ::: "memory");
-			f->seq = apShow(&a->p, to, nowNS(), &busy);
-			r = kIOReturnSuccess;
-		}
+		if (put(h, &from, f->stride, f->w, f->h, format, &f->seq)) r = kIOReturnSuccess;
 	}
 	IOLockUnlock(a->lock);
 	f->md->complete(kIODirectionOut);
 	return r;
+}
+
+// The display pipe copied a frame we didn't take into amdFlipMemory's
+void amdFlipPush(FBHW *h)
+{
+	Amd *a = A(h);
+	uint64_t seq;
+	IOLockLock(a->lock);
+	if (screens(h) && a->wire) {
+		Surface src = {a->wire, 0};
+		const FlipSource from = {&src, readSurface, a->wire->getLength()};
+		put(h, &from, h->stride, h->modes[0].srcW, h->modes[0].srcH, 1, &seq);
+	}
+	IOLockUnlock(a->lock);
 }
 
 bool amdFlipDone(FBHW *h, uint64_t seq)
@@ -151,23 +195,12 @@ bool amdFlipDone(FBHW *h, uint64_t seq)
 	Amd *a = A(h);
 	if (!seq) return true;
 	IOLockLock(a->lock);
-	const int was = a->p.front;
-	const APDone d = apDone(&a->p, seq, nowNS());
-	uint32_t to;
-	if (d == kAPStuck) {
-		FB_LOG("radeon: frame %llu never came on the screen: no more flips, frames are drawn into the picture shown", seq);
-		// that frame, drawn where the chip looks: it may be the last one for a while
-		if (apTarget(&a->p, &to) && to != a->p.scr[was])
-			for (uint32_t y = 0; y < h->native.srcH; y++) {
-				memcpy(a->line, at(h, a->p.scr[was]) + (uint64_t)y * h->stride, h->native.srcW * 4);
-				memcpy(at(h, to) + (uint64_t)y * h->stride, a->line, h->native.srcW * 4);
-			}
-	}
-	const bool say = d == kAPDone && a->p.shown == seq && (seq == 1 || seq % 3600 == 0) && a->said != seq;
+	const bool wait = look(a) == kAPWait && seq == a->p.seq && a->p.front >= 0;
+	const bool say = !wait && a->p.shown == seq && (seq == 1 || seq % 3600 == 0) && a->said != seq;
 	if (say) a->said = seq;
 	IOLockUnlock(a->lock);
 	if (say) FB_LOG("radeon: %llu frames of the display pipe shown", seq);
-	return d != kAPWait;
+	return !wait;
 }
 
 void amdFlipHome(FBHW *h)
@@ -175,15 +208,54 @@ void amdFlipHome(FBHW *h)
 	Amd *a = A(h);
 	if (!a || !a->lock) return;
 	IOLockLock(a->lock);
-	if (!a->stopped) apHome(&a->p);
+	if (!a->stopped) apHome(&a->p, nowNS());
 	IOLockUnlock(a->lock);
+}
+
+// WindowServer says who draws from now on
+void amdFlipServer(FBHW *h, bool gpu)
+{
+	Amd *a = A(h);
+	if (!a || !a->lock) return;
+	IOLockLock(a->lock);
+	a->softNS = gpu ? 0 : nowNS();
+	IOLockUnlock(a->lock);
+	if (!gpu) amdFlipHome(h);
+}
+
+// Every so many ms (the answer): did the last flip come through, and if none does any more, the newest picture into the screen that is shown.
+// 5 ms at a time: the processor reads that memory slowly
+uint32_t amdLook(FBHW *h)
+{
+	Amd *a = A(h);
+	uint32_t ms = 200, from, to;
+	IOLockLock(a->lock);
+	if (!a->stopped) {
+		look(a);
+		if (a->p.going) ms = 10;
+		if (a->homeMap && a->scrMap && apBehind(&a->p, &from, &to)) {
+			ms = 10;
+			if (from != a->from || to != a->to) { a->from = from; a->to = to; a->row = 0; }
+			const uint32_t bytes = h->native.srcW * 4, rows = h->native.srcH;
+			for (const uint64_t t0 = nowNS(); a->row < rows && nowNS() - t0 < kLookNS;)
+				for (uint32_t i = 0; i < 16 && a->row < rows; i++, a->row++) {
+					memcpy(a->line, at(h, from) + (uint64_t)a->row * h->stride, bytes);
+					memcpy(at(h, to) + (uint64_t)a->row * h->stride, a->line, bytes);
+				}
+			__asm__ volatile("sfence" ::: "memory");
+			if (a->row >= rows) { a->row = 0; apCopied(&a->p, to); }
+		} else a->row = 0;
+	}
+	IOLockUnlock(a->lock);
+	return ms;
 }
 
 IOMemoryDescriptor *amdFlipMemory(FBHW *h)
 {
 	Amd *a = A(h);
 	IOLockLock(a->lock);
-	if (screens(h) && !a->wire) a->wire = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, round_page(h->surfMax), page_size);
+	if (screens(h) && !a->wire && (a->wire = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, round_page(h->surfMax), page_size)))
+		memset(a->wire->getBytesNoCopy(), 0, a->wire->getLength());
 	IOMemoryDescriptor *md = a->p.n ? a->wire : nullptr;
 	IOLockUnlock(a->lock);
 	return md;
@@ -206,7 +278,14 @@ bool amdWake(FBHW *h)
 	d.io = a->p.d.io;
 	d.base = a->p.d.base;
 	const bool ok = adTakeOver(&d) == kADOk && d.pipe == a->p.d.pipe && d.fwAddr == a->p.d.fwAddr && d.strideBytes == h->stride && d.mode.srcW == h->native.srcW && d.mode.srcH == h->native.srcH;
-	if (ok) { d.mode = a->p.d.mode; a->p.d = d; a->p.front = -1; }
+	if (ok) {
+		d.mode = a->p.d.mode;
+		a->p.d = d;
+		a->p.front = -1;
+		a->p.going = a->p.stuck = false;
+		a->p.gaveUp = 0;                        // it starts afresh
+		a->p.newest = a->p.home;
+	}
 	a->stopped = !ok;
 	IOLockUnlock(a->lock);
 	return ok;

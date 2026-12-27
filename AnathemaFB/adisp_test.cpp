@@ -8,7 +8,7 @@ static int bad;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
 
 struct Chip {
-	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; int pipe; uint64_t next; bool armed;
+	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next; bool armed;
 	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
 	uint32_t &otg(uint32_t o) { return r[0x34c0 + o + 0x80 * pipe]; }
 };
@@ -18,7 +18,7 @@ static void frame(Chip *c)
 	if (c->armed && !c->deaf) { c->hubp(0x621) = (uint32_t)c->next; c->hubp(0x622) = (uint32_t)(c->next >> 32); c->hubp(0x61b) &= ~0x100u; c->armed = false; }
 	if (c->otg(0x1b68) & 1) { c->otg(0x1b6e) = c->hubp(0x621) * 3; c->otg(0x1b6f) = 7; }
 }
-static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; return c->gone || o >= 0x6000 ? 0xffffffff : c->r[o]; }
+static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; } return c->gone || o >= 0x6000 ? 0xffffffff : c->r[o]; }
 static void wr(void *x, uint32_t o, uint32_t v)
 {
 	Chip *c = (Chip *)x;
@@ -73,14 +73,14 @@ static void panel()
 		CHECK(q == (uint64_t)i && !busy && apDone(&p, q, ns()) == kAPWait);
 		uint32_t next = 0;
 		CHECK(apTarget(&p, &next) && next != at && VRAM + next != inUse());
-		CHECK(apShow(&p, next, ns(), &busy) == 0 && busy);          // one at a time
 		dly(&c, 17000);
 		CHECK(apDone(&p, q, ns()) == kAPDone && p.shown == q && inUse() == VRAM + at);
 	}
-	apHome(&p); dly(&c, 17000);
+	apHome(&p, ns()); dly(&c, 17000);
 	CHECK(inUse() == VRAM + p.home && p.front == -1);
 	const int w = c.writes;
-	apHome(&p);
+	CHECK(apLook(&p, ns()) == kAPDone && !p.going);
+	apHome(&p, ns());
 	CHECK(c.writes == w);
 
 	// a flip that never comes through: said once, the old picture stays, and the next frames go where the chip looks
@@ -92,8 +92,40 @@ static void panel()
 	dly(&c, 99000); CHECK(apDone(&p, q, ns()) == kAPWait);
 	dly(&c, 2000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.stuck && apDone(&p, q, ns()) == kAPDone);
 	CHECK(apTarget(&p, &at) && at == seen && apShow(&p, at, ns(), &busy) == 0 && !busy);
-	c.deaf = false; dly(&c, 17000);                             // the way home came through late
+	uint32_t from = 0, to = 0;
+	CHECK(!apBehind(&p, &from, &to) && p.newest == seen);
+	c.deaf = false; dly(&c, 17000);                             // the way home came through late: the picture has to follow it
 	CHECK(inUse() == VRAM + p.home && apTarget(&p, &at) && at == p.home);
+	CHECK(apLook(&p, ns()) == kAPDone && apBehind(&p, &from, &to) && from == seen && to == p.home);
+	apCopied(&p, to); CHECK(!apBehind(&p, &from, &to));
+	for (int i = 2; i <= kAPGiveUps + 1; i++) {                 // flips again, but not for ever
+		apAgain(&p); CHECK(p.stuck == (i > kAPGiveUps));
+		if (p.stuck) break;
+		CHECK(apTarget(&p, &at) && at != p.home); q = apShow(&p, at, ns(), &busy); CHECK(q);
+		c.deaf = true; dly(&c, 101000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.gaveUp == i);
+		c.deaf = false; dly(&c, 17000); CHECK(apLook(&p, ns()) == kAPDone);
+	}
+	// a flip while one is on its way, waited for by nobody: the frame goes where the chip looks
+	panelUp(&p);
+	CHECK(apTarget(&p, &at) && apShow(&p, at, ns(), &busy) == 1 && apTarget(&p, &at) && apShow(&p, at, ns(), &busy) == 0 && busy && p.stuck);
+	CHECK(apTarget(&p, &at) && at == p.home && apShow(&p, at, ns(), &busy) == 0 && !busy && p.newest == p.home);
+	dly(&c, 17000);
+	panelUp(&p); c.deaf = true; adFlip(&p.d, VRAM + p.scr[1]);  // the same with nothing under way that we know of
+	CHECK(!p.going && apShow(&p, p.scr[0], ns(), &busy) == 0 && busy && apLook(&p, ns()) == kAPWait);
+	apAgain(&p); CHECK(p.stuck);                                // no flip before the way home came through
+	c.deaf = false; dly(&c, 17000);
+	// software draws and the way home never comes through: its screen is to be copied, again and again; the way home is asked for once a second
+	panelUp(&p);
+	CHECK(apTarget(&p, &at)); q = apShow(&p, at, ns(), &busy); dly(&c, 17000); CHECK(apDone(&p, q, ns()) == kAPDone);
+	const uint32_t last = at;
+	c.deaf = true; apHome(&p, ns());
+	CHECK(apLook(&p, ns()) == kAPWait && !apBehind(&p, &from, &to));
+	dly(&c, 101000); CHECK(apLook(&p, ns()) == kAPStuck);
+	for (int i = 0; i < 3; i++) { CHECK(apBehind(&p, &from, &to) && from == p.home && to == last); apCopied(&p, to); }
+	const int n0 = c.writes;
+	for (int i = 0; i < 30; i++) { dly(&c, 100000); CHECK(apLook(&p, ns()) == kAPWait); }
+	CHECK(c.writes == n0 + 9);                                  // three registers each time
+	c.deaf = false; dly(&c, 17000); CHECK(apLook(&p, ns()) == kAPDone && !apBehind(&p, &from, &to));
 
 	// the card is gone in the middle of a flip: nobody waits, nothing is drawn or written
 	panelUp(&p);
@@ -101,8 +133,24 @@ static void panel()
 	c.gone = true;
 	const int g = c.writes;
 	CHECK(apDone(&p, q, ns()) == kAPDone && !apTarget(&p, &at) && apShow(&p, at, ns(), &busy) == 0 && !busy);
-	apHome(&p);
+	apHome(&p, ns());
 	CHECK(c.writes == g);
+
+	// one odd answer from any register, at any moment: the card isn't given up, nothing odd is written, the frame comes on the screen
+	const uint32_t regs[] = {0x34c0 + 0x1b4c + 0x80, 0x34c0 + 0x61b + 0xdc, 0x34c0 + 0x60a + 0xdc, 0x34c0 + 0x60b + 0xdc, 0x34c0 + 0x607 + 0xdc, 0x34c0 + 0x621 + 0xdc, 0x34c0 + 0x622 + 0xdc, 0x34c0 + 0x5f3 + 0xdc, 0x34c0 + 0x1b2a + 0x80};
+	for (uint32_t o : regs) {
+		lit(1); c.oddAt = o; c.odd = 1;
+		CHECK(adTakeOver(&d) == kADOk && d.strideBytes == 7680 && d.fwAddr == VRAM + 0x100000 && !d.fwFlip);
+		p.d = d; apInit(&p, VRAM); CHECK(apScreens(&p, OFF, ROOM, NEED, WIN));
+		for (int i = 1; i < 8; i++) {
+			if (i & 1) c.odd = 1;
+			CHECK(apTarget(&p, &at)); if (i & 2) c.odd = 1;
+			q = apShow(&p, at, ns(), &busy); CHECK(q == (uint64_t)i && !busy);
+			dly(&c, 17000); if (i & 4) c.odd = 1;
+			while (apDone(&p, q, ns()) == kAPWait) dly(&c, 1000);
+			CHECK(!p.stuck && !p.d.dead && inUse() == VRAM + at && c.hubp(0x61b) == 0);
+		}
+	}
 
 	// screens that can't be: over the firmware's, past the window, too small, crooked; without any, frames go to the firmware's
 	const uint64_t no[][3] = {{0x100000, ROOM, WIN}, {0x8e8000, ROOM, WIN}, {OFF, ROOM, OFF + 3 * ROOM - 1}, {OFF, NEED - 0x1000, WIN}, {OFF + 1, ROOM, WIN}, {~0xfffull, ROOM, WIN}, {OFF, ~0xfffull, WIN}};

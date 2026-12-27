@@ -40,8 +40,9 @@ static const uint32_t REGS = 0x80000, WIN = 64u << 20, HOME = 0x100000, OFF = 0x
 static const uint64_t VRAM = 0xf400000000ULL;
 static uint32_t regs[REGS / 4];
 static std::vector<uint8_t> mem;
-static uint64_t ns, frameAt;
+static uint64_t ns, frameAt, oddUntil;
 static bool frozen, deaf, gone;
+static uint32_t oddWas, tick = 1;               // tick: us between two looks at the clock
 static uint32_t &R(uint32_t o) { return regs[0x34c0 + o]; }
 static void pass(uint64_t us)
 {
@@ -50,12 +51,13 @@ static void pass(uint64_t us)
 		R(0x1b4c) = (R(0x1b4c) + 1) & 0xffffff;
 		if (!deaf) { R(0x621) = R(0x60a); R(0x622) = R(0x60b); }
 	}
+	if (oddUntil && ns >= oddUntil) { oddUntil = 0; R(0x1b4c) = oddWas; }
 	// no access is trapped here: "pending" is what isn't on the screen yet
 	if (!gone) R(0x61b) = (R(0x61b) & ~0x100u) | (R(0x621) != R(0x60a) || R(0x622) != R(0x60b) ? 0x100 : 0);
 }
 static void IODelay(unsigned us) { pass(us); }
 static void IOSleep(unsigned m) { pass(m * 1000); }
-static uint64_t mach_absolute_time() { pass(1); return ns; }
+static uint64_t mach_absolute_time() { pass(tick); return ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *o) { *o = t; }
 
 struct OSObject { int refs = 1; virtual ~OSObject() {} void retain() { refs++; } void release() { if (!--refs) delete this; } };
@@ -74,7 +76,8 @@ struct IOMemoryDescriptor : OSObject {
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	std::vector<uint8_t> v;
-	static IOBufferMemoryDescriptor *withOptions(int, uint64_t len, uint64_t) { auto d = new IOBufferMemoryDescriptor; d->v.resize(len); d->p = d->v.data(); d->n = len; return d; }
+	void *getBytesNoCopy() { return p; }
+	static IOBufferMemoryDescriptor *withOptions(int, uint64_t len, uint64_t) { auto d = new IOBufferMemoryDescriptor; d->v.assign(len, 0xa5); d->p = d->v.data(); d->n = len; return d; }
 };
 struct IODeviceMemory { uint64_t getPhysicalAddress() { return 0xe0000000; } uint64_t getLength() { return WIN; } };
 struct IOPCIDevice {
@@ -85,6 +88,11 @@ struct IOPCIDevice {
 };
 class IOService;
 #include "hw_amd.cpp"
+#ifdef AMD_TEST_OLD          // against the source before these four existed: what AnathemaFB.cpp did then
+static uint32_t amdLook(FBHW *) { return 200; }
+static void amdFlipPush(FBHW *) {}
+static void amdFlipServer(FBHW *h, bool gpu) { if (!gpu) amdFlipHome(h); }
+#endif
 
 static IOPCIDevice pci;
 static FBHW h;
@@ -102,7 +110,7 @@ static void up(bool give)
 {
 	memset(regs, 0, sizeof regs);
 	mem.assign(WIN, 0);
-	frozen = deaf = gone = false;
+	frozen = deaf = gone = false; oddUntil = 0;
 	logged.clear();
 	for (int i = 1; i < 4; i++) R(0x5f3 + 0xdc * i) = 1;
 	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W - 1; R(0x60a) = R(0x621) = HOME; R(0x60b) = R(0x622) = 0xf4;
@@ -114,12 +122,94 @@ static void up(bool give)
 	pci.screens->b.assign((uint8_t *)&s, (uint8_t *)(&s + 1));
 	if (!give) { pci.screens->release(); pci.screens = nullptr; }
 }
+static void down();
+static void live(int ms) { for (int next = 0; ms > 0; ms--) { if (--next <= 0) next = (int)amdLook(&h); IOSleep(1); } }      // with AnathemaFB's timer
+static void drawIn(uint8_t *to, uint32_t c) { for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) ((uint32_t *)to)[y * W + x] = 0xff000000 | ((c + x * 3 + y * 5) & 0xffffff); }
+static void shown(uint32_t i) { AnaScanoutFrame f = frame(i); CHECK(amdFlipShow(&h, &f) == 0); while (!amdFlipDone(&h, f.seq)) IOSleep(1); }
+// what a person in front of the panel would take for a crash
+static void person()
+{
+	AnaScanoutFrame f;
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // flips dead for good, then WindowServer goes back to software
+	shown(1); deaf = true;
+	f = frame(2); CHECK(amdFlipShow(&h, &f) == 0); while (!amdFlipDone(&h, f.seq)) live(1);
+	live(100); CHECK(screenIs(2));
+	amdFlipServer(&h, false);
+	for (uint32_t i = 10; i < 16; i++) { drawIn(mem.data() + HOME, i * 999); live(60); CHECK(screenIs(i * 999)); }
+	deaf = false; live(1100); CHECK(R(0x621) == HOME && screenIs(15 * 999));
+	amdFlipServer(&h, true); live(20); shown(20); CHECK(screenIs(20) && R(0x621) != HOME);       // and flips again
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // only the way home is dead
+	shown(1); deaf = true; amdFlipServer(&h, false); drawIn(mem.data() + HOME, 77); live(250); CHECK(screenIs(77));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the last frame before a still picture, right after the pipe came back
+	shown(1); amdFlipHome(&h); f = frame(2); CHECK(amdFlipShow(&h, &f) == 0); live(60); CHECK(screenIs(2));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the way home comes late, with the last frame drawn elsewhere
+	shown(1); deaf = true; shown(2); live(30); deaf = false; live(400); CHECK(R(0x621) == HOME && screenIs(2));
+	f = frame(3); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 3); live(20); CHECK(screenIs(3));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // a frame we don't take, copied by the accelerator
+	shown(1); f = frame(5); f.compression = 1; CHECK(amdFlipShow(&h, &f) == kIOReturnUnsupported);
+	drawIn(amdFlipMemory(&h)->p, 5); amdFlipPush(&h); live(20); CHECK(screenIs(5));
+	amdSleep(&h); drawIn(amdFlipMemory(&h)->p, 6); amdFlipPush(&h); CHECK(R(0x60a) == HOME);
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // one odd answer: all ones for half a millisecond
+	shown(1); oddWas = R(0x1b4c); R(0x1b4c) = 0xffffffff; oddUntil = ns + 500000;
+	f = frame(2); CHECK(amdFlipShow(&h, &f) == 0); live(40); shown(3); CHECK(screenIs(3));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // a frame that was still under way when software took over
+	shown(1); amdFlipServer(&h, false); live(30); f = frame(2); CHECK(amdFlipShow(&h, &f) == 0); live(30);
+	drawIn(mem.data() + HOME, 88); live(300); CHECK(screenIs(88));
+	amdFlipServer(&h, true); shown(3); CHECK(screenIs(3));
+	down();
+}
+static void stuckAgain()
+{
+	AnaScanoutFrame f;
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // given up too often: no more flips, until a sleep starts the chip afresh
+	for (int i = 0; i < 8; i++) { deaf = false; live(20); f = frame(i); CHECK(amdFlipShow(&h, &f) == 0); deaf = true; R(0x621) = HOME; pass(1); live(300); deaf = false; live(1100); }
+	f = frame(9); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 0 && screenIs(9));
+	amdSleep(&h); pass(17000); CHECK(amdWake(&h)); f = frame(10); CHECK(amdFlipShow(&h, &f) == 0 && f.seq && R(0x60a) != HOME); live(20); CHECK(screenIs(10));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the chip says "still flipping" with nothing under way: the frame is drawn into the picture shown
+	shown(1); deaf = true; R(0x60a) += 0x1000; pass(1); f = frame(2); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 0); live(10); CHECK(screenIs(2));
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the copy takes many turns, and half way through it is another one
+	shown(1); deaf = true; amdFlipServer(&h, false); drawIn(mem.data() + HOME, 50); live(130); CHECK(screenIs(50)); drawIn(mem.data() + HOME, 52);
+	tick = 500; amdLook(&h); amdLook(&h); tick = 1; CHECK(!screenIs(50) && !screenIs(52));
+	amdFlipServer(&h, true); f = frame(51); CHECK(amdFlipShow(&h, &f) == 0 && screenIs(51));
+	deaf = false; pass(17000); CHECK(R(0x621) == HOME); live(300); CHECK(screenIs(51));
+	CHECK(amdLook(&h) == 200);                                  // copied once, and nothing more to do
+	drawIn(amdFlipMemory(&h)->p, 3);
+	down();
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));
+	{ IOMemoryDescriptor *m = amdFlipMemory(&h); bool clean = true; for (uint64_t i = 0; i < m->n; i++) clean &= !m->p[i]; CHECK(clean); }     // the kernel's old memory isn't handed on
+	down();
+}
 static void down() { amdStop(&h); amdFree(&h); OSSafeReleaseNULL(h.mmioMap); CHECK(maps == 0 && surf->wired == 0); }
 
 int main()
 {
 	surf = IOBufferMemoryDescriptor::withOptions(0, W * 4 * H, 4096);
 	AnaScanoutFrame f;
+	person();
+#ifndef AMD_TEST_OLD
+	stuckAgain();
+	for (int have = 0; have < 4; have++) for (int l = 0; l < 2; l++) {
+		const RadeonOffer o = radeonDeskOffer(have, l);
+		CHECK(o.screens == ((have & 1) && !l) && o.gpu == (have == 3 && !l));
+	}
+	CHECK(radeonDeskAsked(0x1002, 0x1638, 1) && radeonDeskAsked(0x1002, 0x1638, 2) && !radeonDeskAsked(0x1002, 0x1638, 0) && !radeonDeskAsked(0x1002, 0x1637, 1));
+#endif
 
 	up(true);                                                   // the desktop, 60 frames, each read back from what the chip shows
 	CHECK(amdProbe(&h) && amdStart(&h) && h.surfOffset == HOME && h.stride == 7680 && h.modeCount == 1 && amdFlipMemory(&h));
@@ -139,10 +229,11 @@ int main()
 	deaf = true;
 	f = frame(2); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 2);
 	int ms = 0; while (!amdFlipDone(&h, f.seq) && ms < 1000) { IOSleep(1); ms++; }
-	CHECK(ms >= 90 && ms <= 110 && screenIs(2) && logged.find("never came") != std::string::npos);
+	live(200); CHECK(ms >= 90 && ms <= 110 && screenIs(2) && logged.find("never came") != std::string::npos);
 	for (uint32_t i = 3; i < 8; i++) { f = frame(i); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 0 && screenIs(i)); }
 	deaf = false; pass(20000);
-	f = frame(9); CHECK(amdFlipShow(&h, &f) == 0 && screenIs(9) && R(0x621) == HOME);
+	CHECK(R(0x621) == HOME);
+	f = frame(9); CHECK(amdFlipShow(&h, &f) == 0); live(20); CHECK(screenIs(9));
 	down();
 
 	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the card gone with a flip on its way

@@ -195,7 +195,7 @@ public:
 	bool isConsoleDevice() override;
 
 	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
-	static const AnaScanoutOps scanoutOps, intelOps;
+	static const AnaScanoutOps scanoutOps, intelOps, amdOps;
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
@@ -309,13 +309,13 @@ bool AnathemaFB::start(IOService *provider)
 		if (hw.kind == kFBAmd) amdStop(&hw);
 		return false;
 	}
-	if (hw.kind == kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs || hw.kind == kFBAmd) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
 			refreshTimer->setTimeoutUS(FBRefreshPace::kStillUS);
 		else
-			FB_LOG("virtio: no refresh timer, the host will not see updates");
+			FB_LOG("no refresh timer: updates are not sent to a host, a stuck screen is not seen");
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
@@ -345,6 +345,10 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	if (fb->hw.kind == kFBBochs) {
 		bochsLook(&fb->hw);
 		t->setTimeoutMS(kBochsLookMs);
+		return;
+	}
+	if (fb->hw.kind == kFBAmd) {
+		t->setTimeoutMS(amdLook(&fb->hw));
 		return;
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
@@ -897,7 +901,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		bool take = metalOn() && st <= kIOWSAA_Sleep;
 		// also when Metal went off meanwhile: software draws into its own screen, which has to be the one shown
 		if (hw.kind == kFBIntelHSW && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) intelFlipHome(&hw, true);
-		if (hw.kind == kFBAmd && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) amdFlipHome(&hw);
+		if (hw.kind == kFBAmd) amdFlipServer(&hw, st == kIOWSAA_Accelerated || st == kIOWSAA_To_Accelerated);
 		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
 		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
 		       take ? "accepted" : "left to IOFramebuffer (Metal off)");
@@ -1119,11 +1123,18 @@ const AnaScanoutOps AnathemaFB::intelOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
-// be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
+// The laptop Radeon: a frame show() declines is copied into ordinary pages (cached, so no device memory), and flush() shows them
+const AnaScanoutOps AnathemaFB::amdOps = {
+	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies,
+	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
+};
+
+// "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu and the Radeon
+// need to be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
 IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && fb->hw.kind == kFBAmd && fb->metalOn()) amdFlipPush(&fb->hw);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }
@@ -1234,7 +1245,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	}
 	if (name->isEqualTo(kAnaScanoutGetOps)) {
 		if (!p1) return kIOReturnBadArgument;
-		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW || hw.kind == kFBAmd ? &intelOps : &scanoutOps;
+		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : hw.kind == kFBAmd ? &amdOps : &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
 		return kIOReturnSuccess;
 	}
