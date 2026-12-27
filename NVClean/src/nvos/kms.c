@@ -372,7 +372,8 @@ int nvc_mock_display_start(nvc_display *out)
     mock_second = mk_boot_arg("nvc_pipeflip", 0) == 1 ? size : 0;
     size += mock_second;
     off = mk_boot_arg("nvc_mock_surface", 0);
-    if (!off) off = (sc.base - bar1 + (NvU64)sc.pitch * sc.height + 0xffff) & ~0xffffULL;
+    if (off == 1) off = 0;      /* over the boot screen: a mock that only knows the firmware's place shows it too */
+    else if (!off) off = (sc.base - bar1 + (NvU64)sc.pitch * sc.height + 0xffff) & ~0xffffULL;
     if (nvc_mock_at("surface")) { DFAIL("display: mock: injected failure at stage surface"); goto done; }
     if (off + size > bsize) {
         DFAIL("display: mock: surface at BAR1+0x%llx (%llu bytes) not usable in a BAR1 of %llu bytes",

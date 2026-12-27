@@ -11,7 +11,7 @@
  *      nvc_mock_bar1_at=OFFSET; each also read through PRAMIN (BAR1 is in physical mode: offset = video memory). The
  *      words are put back afterwards (0x10000 is inside the boot screen);
  *   2. a display start without the modesetting core (kms.c): a surface at nvc_mock_surface=OFFSET, by default the
- *      first 64 KiB boundary after the boot screen, at the boot mode, then the real hand-over;
+ *      first 64 KiB boundary after the boot screen, 1 for the boot screen's own place, at the boot mode, then the real hand-over;
  *   3. every stage is a numbered step, so nvc_pause and nvc_stop=N work and take today's undo path;
  *   4. nvc_mock_fail=STAGE fails a stage as if RM had returned an error, nvc_mock_hang=STAGE blocks there until the
  *      start's time limit fires. Stages: start, bar1test, surface, pattern, modeset.

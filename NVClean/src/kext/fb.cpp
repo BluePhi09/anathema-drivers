@@ -30,6 +30,7 @@
 #include "accelstate.h"
 #include "cardlost.h"
 #include "cardsleep.h"
+#include "../../../shared/pci_back.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
 #include "../../../shared/screen_rights.h"
@@ -93,6 +94,8 @@ class NVCleanFB : public IOFramebuffer {
         uint32_t sleepBoot0;            // what the card said it is before the sleep
         volatile bool startOver;        // the start-up thread is through with the display
         CardSleep<struct SleepIo> sleep;
+        AnaPCIBack back;                // the card's addresses, from before the sleep
+        volatile bool looking;          // comeBack runs
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
@@ -105,6 +108,7 @@ class NVCleanFB : public IOFramebuffer {
     static void gpuUp(void *ctx, bool up);
     void displayUp(const nvc_display &d);
     void displayChanged();
+    void tellFamily(IOIndex event, bool there);
     void offerDisplay(const nvc_display &d);
     void offerCard(const char *when);
     void nameAccelerator();
@@ -114,6 +118,7 @@ class NVCleanFB : public IOFramebuffer {
     uint32_t pipeOpens();
     void serverOpens();
     static void accelWatch(void *ctx);
+    static void comeBack(void *ctx);
     static const AnaScanoutOps scanoutOps;
     static NVCleanFB *self(IOService *fb) { return OSDynamicCast(NVCleanFB, fb); }
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
@@ -152,6 +157,7 @@ public:
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
     IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
+    IOReturn setPowerState(unsigned long state, IOService *who) override;
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
     bool hasDDCConnect(IOIndex) override { return s->edidLen >= 128; }
     IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
@@ -271,6 +277,10 @@ bool NVCleanFB::start(IOService *provider)
                    s->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", s->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     s->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1, s->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0)});
+    if (s->sleeps) {        // for a card that is already gone at the first sleep
+        s->sleepBoot0 = nvc_card_look(&s->desc);
+        anaPCIBack(&s->back, s->pci, kIOPCIConfigBaseAddress0, s->sleepBoot0 != 0xffffffff);
+    }
     // read by the start-up job that greys Sleep out where the display refuses it (anathema-sleep-switch)
     setProperty("AnathemaSystemSleep", s->sleeps ? kOSBooleanTrue : kOSBooleanFalse);
     if (s->sleeps) mk_log("nvc_sleep=1: the machine may sleep; the card is stopped before and started again after it (never tried on a real card)");
@@ -621,7 +631,13 @@ void NVCleanFB::systemWillShutdown(IOOptionBits spec)
 void NVCleanFB::close()
 {
     if (s) s->serverHere = 0;       // the watch writes it down: the caller may be a program that is being taken down
+    // The family may paint the screen black here, with the gate held. After a wake without the card that held a restart up for
+    // 44 to 84 s (QEMU). As in tellFamily: without the pointer it leaves it out.
+    volatile unsigned char *const picture = fFrameBuffer;
+    const bool there = !s || (s->sleep.state == kCardAwake && nvc_card_look(&s->desc) != 0xffffffff);
+    if (!there) { mk_log("closed: no card, the screen is not painted black"); fFrameBuffer = nullptr; }
     IOFramebuffer::close();
+    if (!there && !fFrameBuffer) fFrameBuffer = picture;
 }
 
 static void endServer(int pid)
@@ -1010,14 +1026,63 @@ struct SleepIo {
     void release() { mk_screen_release(); }
     void displayOff() { nvc_display_stop(); }
     void cardStop() { s->gpu->rest(); }
-    bool answers() { const uint32_t v = nvc_card_look(&s->desc); return v != 0xffffffff && v == boot0; }
+    bool looks() { const uint32_t v = nvc_card_look(&s->desc); return v != 0xffffffff && v == boot0; }
+    // macOS gives a card up that was away when it wanted to write the addresses back, at this wake and all later ones
+    bool answers() { return looks() || (anaPCIBack(&s->back, s->pci, kIOPCIConfigBaseAddress0, false) && looks()); }
     bool cardStart() { return s->gpu->startAgain(); }
     bool displayOn() { return nvc_display_start(&d) == 0; }
     bool mayRetry() { return !nvc_start_late(); }
     void redraw() { fb->displayUp(d); fb->displayChanged(); }
+    void away()
+    {
+        mk_log("wake: the card does not answer; the screen stays dark until it does");
+        persist_result("away after a sleep");
+        if (s->looking) return;
+        s->looking = true;
+        fb->retain();
+        if (mk_thread_start(NVCleanFB::comeBack, fb)) { s->looking = false; fb->release(); }
+    }
     void lost() { mk_log("wake: the card did not come back; the screen stays dark until the next start"); persist_result("lost after a sleep"); }
     void ms(unsigned n) { IOSleep(n); }
 };
+
+// A card that was away at the wake is asked once a second, with the controller's gate held: no sleep begins in between.
+void NVCleanFB::comeBack(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    IOWorkLoop *gate = fb->getControllerWorkLoop();
+    SleepIo *io = gate ? (SleepIo *)IOMallocZero(sizeof(SleepIo)) : nullptr;
+    if (!io) { s->looking = false; fb->release(); return; }
+    io->fb = fb; io->s = s; io->boot0 = s->sleepBoot0;
+    do IOSleep(1000);
+    while (gate->runAction([](OSObject *, void *a, void *, void *, void *) -> IOReturn {
+        SleepIo *io = (SleepIo *)a;
+        State *s = io->s;
+        if (!s->stopped && !s->powerOff && s->sleep.state == kCardAway && io->answers() && s->sleep.up(*io))
+            mk_log("the card answers again: it is started and lit");
+        if (!s->stopped && s->sleep.state == kCardAway) return kIOReturnNotReady;
+        s->looking = false;     // with the gate held: the next wake that misses the card starts a new one
+        return kIOReturnSuccess;
+    }, fb, io) == kIOReturnNotReady);
+    IOFree(io, sizeof(SleepIo));
+    fb->release();
+}
+
+// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the function
+// belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
+IOReturn NVCleanFB::setPowerState(unsigned long state, IOService *who) { return IOFramebuffer::setPowerState(state, who); }
+
+// The family copies the whole picture out of the card's memory before a sleep and back into it after one, with the gate held.
+// Where no card answers, every word of that is a bus time-out, or in a VM a trip to the host: 40 s for one screen.
+// Without the pointer it leaves the picture out; everybody else asks for null first and waits for the gate.
+void NVCleanFB::tellFamily(IOIndex event, bool there)
+{
+    volatile unsigned char *const picture = fFrameBuffer;
+    if (!there) { mk_log("%s: no card, no picture copied", event == kIOFBNotifyWillSleep ? "sleep" : "wake"); fFrameBuffer = nullptr; }
+    handleEvent(event, (void *)true);
+    if (!there && !fFrameBuffer) fFrameBuffer = picture;
+}
 
 // Power states from enableController's table: the head stays lit, but over a system sleep with nvc_sleep=1. 0 is the system's
 // sleep, 1 and 2 are the doze and on.
@@ -1030,8 +1095,14 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
         if (!io) return kIOReturnNoMemory;
         io->fb = this; io->s = s;
         if (s->powerOff) {
-            s->sleepBoot0 = nvc_card_look(&s->desc);
-            handleEvent(kIOFBNotifyWillSleep, (void *)true);
+            const uint32_t v = nvc_card_look(&s->desc);
+            const bool there = s->sleep.state == kCardAwake && v != 0xffffffff;
+            if (there) {
+                s->sleepBoot0 = v;
+                anaPCIBackForget(&s->back);
+                anaPCIBack(&s->back, s->pci, kIOPCIConfigBaseAddress0, true);
+            }
+            tellFamily(kIOFBNotifyWillSleep, there);
             if (s->sleep.down(*io)) mk_log("sleep: the card is stopped");
             handleEvent(kIOFBNotifyDidSleep);
         } else {
@@ -1039,7 +1110,7 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
             const uint64_t t0 = mk_now_ns();
             handleEvent(kIOFBNotifyWillWake);
             if (s->sleep.up(*io)) mk_log("wake: the card is started and lit again after %llu ms", (unsigned long long)((mk_now_ns() - t0) / 1000000));
-            handleEvent(kIOFBNotifyDidWake, (void *)true);
+            tellFamily(kIOFBNotifyDidWake, s->sleep.state == kCardAwake && io->answers());
         }
         IOFree(io, sizeof(SleepIo));
         return kIOReturnSuccess;

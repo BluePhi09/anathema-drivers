@@ -14,7 +14,7 @@ struct SleepFacts {
 };
 static inline bool sleepAllowed(const SleepFacts &f) { return f.asked && !f.drawsOnCard && !f.tests; }
 
-enum CardState { kCardAwake, kCardResting, kCardLost };
+enum CardState { kCardAwake, kCardResting, kCardAway, kCardLost };
 enum { kWakeTries = 2, kWakeAnswerMs = 2000 };
 
 // Io:
@@ -27,6 +27,7 @@ enum { kWakeTries = 2, kWakeAnswerMs = 2000 };
 //   bool displayOn()       a new surface, lit; false: undone by itself
 //   bool mayRetry()        false once the start's time limit has passed: the thread's work may still be on the card
 //   void redraw()          the family reads mode and surface again and WindowServer draws anew
+//   void away()            said once: the card does not answer; up() may be called again when it does
 //   void lost()            said once, when the screen stays dark
 //   void ms(unsigned)      waits
 template <class Io> struct CardSleep {
@@ -46,11 +47,16 @@ template <class Io> struct CardSleep {
     // true: the display is lit again
     bool up(Io &io)
     {
-        if (state != kCardResting) return false;
+        if (state != kCardResting && state != kCardAway) return false;
         for (unsigned i = 0; i < kWakeTries; i++) {
             unsigned waited = 0;
             while (!io.answers() && waited < kWakeAnswerMs) { io.ms(50); waited += 50; }
-            if (waited >= kWakeAnswerMs) break;     // nothing is written to a card that is not there
+            if (waited >= kWakeAnswerMs) {          // nothing is written to a card that is not there
+                if (i) break;                       // it went away under a start: not again and again
+                if (state == kCardResting) io.away();
+                state = kCardAway;                  // nothing runs on it, so it can be started whenever it comes back
+                return false;
+            }
             if (io.cardStart()) {
                 if (io.displayOn()) {
                     state = kCardAwake;
