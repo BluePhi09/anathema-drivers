@@ -36,7 +36,7 @@ static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = {
 #define RXBASE 0x338
 #define RXNUM 0x382
 #define RXIDX 0x3b4
-static u32 txhw[7], rxhw, rxtag;
+static u32 txhw[7], rxhw, rxtag, index_lie;		/* index_lie: 0x1000 | what the next question about the receive index gets */
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
 static u32 old_at;				/* 8723D: the next byte of the firmware */
 static bool on, running, hung, stuck, absent, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
@@ -356,6 +356,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	v = 0;
 	memcpy(&v, card + a, (size_t)size);
+	if (a == 0x3b4 && size == 4 && index_lie) { v = (v & 0xffff) | (index_lie & 0xfff) << 16; index_lie = 0; }
 	return v;
 }
 void host_mmio_write(volatile void *p, int size, u32 v)
@@ -624,6 +625,30 @@ static void test_receive(void)
 	numbers_go_wrong(f, i);
 }
 
+/* one wrong answer about the card's place in the ring: we go ahead of the card, once round the ring through frames we have had. Under a new
+ * key they'd count as new, with high numbers, and shut out all that comes after them */
+static void old_frames_again(u8 *f)
+{
+	static const u8 key[16] = { 7, 7, 1, 2, 3 };
+	u32 i = 0, had, full = 0;
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0); rtw_os_lock(); had = rx_got; index_lie = 0x1000 | (rxhw + 300) % 512; R(0xb4) |= 1; rtw_os_unlock();
+	for (int k = 0; k < 2000 && index_lie; k++) usleep(100);
+	OK(!index_lie); usleep(20000);
+	if (rx_got != had) printf("  %u old frames taken once more\n", rx_got - had);
+	OK(rx_got == had); rx_next = 0; rx_wrong = 0;
+	for (; i < 1200; i++) {
+		u32 len = 4 + i % 1500;
+		put_unaligned_le16((u16)(i << 4), f + 22); f[26] = (u8)(i + 1); f[27] = (u8)((i + 1) >> 8); f[29] = 0x20; put_unaligned_le32(0, f + 30);
+		put_unaligned_le32(i, f + 42); for (u32 b = 4; b < len; b++) f[42 + b] = (u8)(i * 7 + b);
+		rtw_os_lock(); bool in = card_rx(4u << 20, 0, 0, 4, f, 42 + len + 8 + 4); rtw_os_unlock();
+		if (!in) { if (++full > 20000) break; i--; usleep(100); }
+	}
+	usleep(20000);
+	if (rx_got != had + 1200 || rx_wrong) printf("  after it %u of 1200 new frames, %u wrong\n", rx_got - had, rx_wrong);
+	OK(rx_got == had + 1200 && !rx_wrong);
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0);
+}
+
 static bool silent;
 static void *air(void *x)					/* a beacon from time to time */
 {
@@ -820,7 +845,7 @@ int main(void)
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_ap_silent(); test_hang(); }
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); { u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 }; memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8); old_frames_again(f); } test_interrupts_lost(); test_ap_silent(); test_hang(); }
 			else if (round == 3) test_session();
 			else if (round == 4) test_stuck();
 			else stuck = true;
