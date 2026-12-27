@@ -498,9 +498,13 @@ static bool link_up(void)
 	}
 	return false;
 }
+/* while the driver sleeps its own threads have their turn, as on a busy PC: a second try for a buffer, due 50 ms after the first, then comes in
+ * the middle of whatever goes on, the reset at the end above all */
+static __thread bool tester;
+static void turns(void) { if (tester) host_settle(); }
 static void test_nomem(void)
 {
-	host_quiet = 1;
+	host_quiet = 1; tester = true; host_on_sleep = turns;
 	for (int what = 0; what < 2; what++) {
 		int *fail = what ? &host_mem_fail : &host_dma_fail; int k = 1, stage = 0, lived = 0, failed[3] = { 0 };
 		for (; k < 20000; k += k < 60 ? 1 : 1 + k / 23) {
@@ -528,7 +532,7 @@ static void test_nomem(void)
 		}
 		OK(!died); OK(link_up()); end(); rtw_sta_remove(); gone(__LINE__);
 	}
-	host_quiet = 0;
+	host_quiet = 0; host_on_sleep = NULL;
 }
 /* the firmware asks for memory, as some do: what it can mean is given, anything else is refused before macOS is asked */
 static void test_wants(void)
