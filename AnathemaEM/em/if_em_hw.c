@@ -7310,7 +7310,10 @@ em_phy_no_cable_workaround(struct em_hw *hw) {
 	uint16_t data, phy_reg;
 
 	/* disable Rx path while enabling workaround */
-	em_read_phy_reg(hw, I2_DFT_CTRL, &phy_reg);
+	/* a read that fails leaves the value unset: never write that back */
+	ret_val = em_read_phy_reg(hw, I2_DFT_CTRL, &phy_reg);
+	if (ret_val)
+		return ret_val;
 	ret_val = em_write_phy_reg(hw, I2_DFT_CTRL, phy_reg | (1 << 14));
 	if (ret_val)
 		return ret_val;
@@ -7343,13 +7346,17 @@ em_phy_no_cable_workaround(struct em_hw *hw) {
 		goto out;
 
 	/* Write PHY register values back to h/w defaults */
-	em_read_phy_reg(hw, I2_SMBUS_CTRL, &data);
+	ret_val = em_read_phy_reg(hw, I2_SMBUS_CTRL, &data);
+	if (ret_val)
+		goto out;
 	data &= ~(0x7F << 5);
 	ret_val = em_write_phy_reg(hw, I2_SMBUS_CTRL, data);
 	if (ret_val)
 		goto out;
 
-	em_read_phy_reg(hw, I2_MODE_CTRL, &data);
+	ret_val = em_read_phy_reg(hw, I2_MODE_CTRL, &data);
+	if (ret_val)
+		goto out;
 	data |= (1 << 13);
 	ret_val = em_write_phy_reg(hw, I2_MODE_CTRL, data);
 	if (ret_val)
@@ -7359,7 +7366,9 @@ em_phy_no_cable_workaround(struct em_hw *hw) {
 	 * 776.20 and 776.23 are not documented in
 	 * i217-ethernet-controller-datasheet.pdf...
 	 */
-	em_read_phy_reg(hw, PHY_REG(776, 20), &data);
+	ret_val = em_read_phy_reg(hw, PHY_REG(776, 20), &data);
+	if (ret_val)
+		goto out;
 	data &= ~(0x3FF << 2);
 	data |= (0x8 << 2);
 	ret_val = em_write_phy_reg(hw, PHY_REG(776, 20), data);
@@ -7370,7 +7379,9 @@ em_phy_no_cable_workaround(struct em_hw *hw) {
 	if (ret_val)
 		goto out;
 
-	em_read_phy_reg(hw, I2_PCIE_POWER_CTRL, &data);
+	ret_val = em_read_phy_reg(hw, I2_PCIE_POWER_CTRL, &data);
+	if (ret_val)
+		goto out;
 	ret_val = em_write_phy_reg(hw, I2_PCIE_POWER_CTRL, data & ~(1 << 10));
 	if (ret_val)
 		goto out;

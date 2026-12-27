@@ -30,6 +30,8 @@ def of(drv, tree):
         out.append(("the last owner's rings stay in", [(f"{d}/{d}.cpp", "\n".join(lines) + "\n", "")]))
     port, off = {"ALC": (d, "    anaPCIQuiet(pci);\n}\n\n/* alc_mediachange"), "AQ": (d, "the link */\n\tanaPCIQuiet(pci);"), "IX": (d, "stop_adapter(&hw);\n    anaPCIQuiet(pci);"),
                  "GbE": (d, "    if (!keepsMaster()) anaPCIQuiet(pci);\n    if (hw.mac !="), "BGE": ("bge", "sc->sc_busmaster(sc->sc_ctx, 0);"), "MSK": ("msk", "sc_if->sk_busmaster(sc_if->sk_ctx, 0);"), "VMX": (d, "(void)rd1(VMXNET3_BAR1_CMD);\n    anaPCIQuiet(pci);")}.get(drv, (d, ""))
+    pad = {"RGE": ("rge", "\t\tmemset(buf + len, 0, padlen);\n"), "BGE": ("bge", "\t\tbzero(sc->bge_tx_buf[cur] + len,\n\t\t    ETHER_MIN_LEN - ETHER_CRC_LEN - len);\n")}.get(drv)
+    if pad: out.append(("old memory behind a short frame", [(f"{d}/{pad[0]}.cpp", pad[1], "")]))
     if off: out.append(("left on when the interface goes down", [(f"{d}/{port}.cpp", off, off.replace("if (!keepsMaster()) anaPCIQuiet(pci);", "").replace("anaPCIQuiet(pci);", "").replace("sc->sc_busmaster(sc->sc_ctx, 0)", "(void)0").replace("sc_if->sk_busmaster(sc_if->sk_ctx, 0)", "(void)0"))]))
     if "    interrupt(NULL, 0);" in main: out.append(("nobody looks after a lost interrupt", [(f"{d}/{d}.cpp", "    interrupt(NULL, 0);", "")]))
     if "if (anxOff(" in main: out.append(("anx_off is ignored", [(f"{d}/{d}.cpp", "if (anxOff(", "if (0 && anxOff(")]))
